@@ -161,12 +161,12 @@ Set `MEDIA` to the prepared input directory. Use the pinned AVM build and libvma
 ```sh
 python3 scripts/auto_baseline.py --case observer --input call --crf 30 --threads 1 \
   --media "$MEDIA" --avmdec "$AVMDEC" --base "$BASE" --head "$HEAD" \
-  --before "$BIN/before" --after "$BIN/after" --probe "$BIN/probe" \
-  --output target/observer-call-t1-q30
+  --before "$BIN/before" --after "$BIN/after" --probe "$BIN/probe" --output target/observer-call-t1-q30
 ```
 
 Use `--case baseline` for P5, P6, P7 and observe-only P6. Run the full manifest grid at 1 and 10 threads.
-Use `--profile` on macOS to collect separate heap and VM allocation histories. Allow space for the complete allocation log.
+Use `--profile` on macOS. Reserve space for the heap and VM history. Use the reported peak and its display resolution.
+Use stack totals only for diagnosis. If the resolution prevents a decision, leave the memory result open.
 On Linux, report peak live bytes separately. RSS does not measure live allocation.
 
 The two anchors use the same unmodified release. Process time includes startup, report output and process exit.

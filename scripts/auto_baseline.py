@@ -317,19 +317,25 @@ def conditions(snapshots, activity=()):
 
 
 def profile_counts(lines):
-    live = 0
-    operations = None
-    peak = False
+    grouped = 0
+    header = operations = None
     for line in lines:
         if line.startswith("High water mark of allocated heap + VM memory:"):
-            peak = True
+            header = re.match(r"\s*((\d+(?:[.,]\d+)?)\s+([kKMGT]?)B)\b", line.partition(":")[2])
         if entry := re.match(r"^\d+ calls? for (\d+) bytes?:", line):
-            live += int(entry[1])
-        if totals := re.search(r"Total heap \+ VM memory operations: [\d,.]+\s+allocations:\s+([\d,.]+)", line):
+            grouped += int(entry[1])
+        if totals := re.search(r"Total heap \+ VM memory operations:\s+[\d,.]+\s+allocations:\s+([\d,.]+)", line):
             operations = int(re.sub(r"[,.]", "", totals[1]))
-    if not (peak and live and operations):
-        raise ValueError("The allocation profile has no high water mark or allocation count.")
-    return dict(peak_live_bytes=live, allocations=operations, allocation_scope="heap+VM")
+    if not (header and grouped and operations):
+        raise ValueError("Check the high water mark, stack groups and allocation count in the profile.")
+    number = header[2].replace(",", ".")
+    value = float(number)
+    if value <= 0:
+        raise ValueError("Check the high water mark in the profile.")
+    unit = 1024 ** ("", "K", "M", "G", "T").index(header[3].upper())
+    resolution = math.ceil(unit / 10 ** len(number.partition(".")[2]))
+    return dict(peak_live_bytes=round(value * unit), peak_live_resolution_bytes=resolution,
+                peak_live_display=header[1], grouped_live_bytes=grouped, allocations=operations, allocation_scope="heap+VM")
 
 
 def profile(args, mode, work):
@@ -418,7 +424,7 @@ def provenance(args, manifest, binaries, host):
             build[key][path] = hashlib.sha256(data).hexdigest()
     clocks = dict(process_ns="All unprofiled runs, including startup, report output and process exit.",
                   wall_ns="Probe only. Creation through drain. The legacy report supplies stock-policy latency.",
-                  peak_live_bytes="Separate heap and VM profiles." if args.profile else "No allocation profile requested.",
+                  peak_live_bytes="Reported heap and VM peak. Use the display resolution. Stack totals are diagnostic." if args.profile else "No allocation profile requested.",
                   decode_ns="Stock decode --output-format raw --threads T -o - with stdout discarded.",
                   quality="One strict validation and AVM comparison per identical IVF. Separate --frame-hash frame check.",
                   missing="Profiles have no timing. Unmodified releases have no internal event, queue or retry counters.")

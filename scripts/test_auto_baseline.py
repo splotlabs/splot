@@ -128,14 +128,28 @@ class Records(unittest.TestCase):
         with self.assertRaises(ValueError):
             read(rows[:-2])
 
-    def test_profile_sums_live_bytes_once_and_handles_locale_separators(self):
+    def test_profile_keeps_the_reported_peak_separate_from_stack_totals(self):
         profile = ["High water mark of allocated heap + VM memory: 32 kB",
-                   "Total heap + VM memory operations: 2,020  allocations: 1,012  deallocations: 1,008",
+                   "Total heap + VM memory operations:  2,020  allocations: 1,012  deallocations: 1,008",
                    "1 call for 16384 bytes: first", "3 calls for 16384 bytes: second"]
         result = baseline.profile_counts(profile)
         self.assertEqual((result["peak_live_bytes"], result["allocations"]), (32768, 1012))
-        with self.assertRaises(ValueError):
-            baseline.profile_counts(profile[1:])
+        self.assertEqual(result["grouped_live_bytes"], 32768)
+        self.assertEqual(result["peak_live_resolution_bytes"], 1024)
+        sample = ["High water mark of allocated heap + VM memory: 282,5 MB  at malloc stack log record index 3.949.636",
+                  "Total heap + VM memory operations: 5.929.600  allocations: 2.964.884  deallocations: 2.964.716",
+                  "14703 calls for 296358901 bytes: grouped"]
+        result = baseline.profile_counts(sample)
+        self.assertEqual((result["peak_live_bytes"], result["peak_live_resolution_bytes"]), (296222720, 104858))
+        self.assertEqual((result["grouped_live_bytes"], result["allocations"]), (296358901, 2964884))
+        self.assertEqual(result["peak_live_display"], "282,5 MB")
+        sample[0] = "High water mark of allocated heap + VM memory: 1.78 GB"
+        self.assertEqual(baseline.profile_counts(sample)["peak_live_bytes"], 1911260447)
+        for incomplete in (profile[1:], profile[:2], profile[:1] + profile[2:],
+                           ["High water mark of allocated heap + VM memory: unknown", *profile[1:]],
+                           ["High water mark of allocated heap + VM memory: 0 MB", *profile[1:]]):
+            with self.assertRaises(ValueError):
+                baseline.profile_counts(incomplete)
 
 
 class Protocol(unittest.TestCase):
