@@ -220,7 +220,7 @@ fn rejected_split_trials_distinguish_unsupported_choices_from_coding_errors() {
         setup,
         counts: Mutex::default(),
     });
-    let worker = Worker::new(Some(frame.clone()));
+    let worker = Worker::new(Some(Arc::clone(&frame)));
     for result in [
         Ok(crate::rd::RdCost::default()),
         Err(TileWriterError::Unsupported("tool")),
