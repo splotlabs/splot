@@ -336,6 +336,9 @@ fn repeats_have_no_search_and_reconfiguration_advances_generation_after_drain() 
         encoder.send_frame(first_frame(&cfg)).unwrap();
     }
     cfg.width = 80;
+    cfg.preset_overrides = ["mini_gop_size", "bitrate_mini_gop_size", "lookahead_frames"]
+        .map(|field| (field.to_owned(), "1".to_owned()))
+        .to_vec();
     let drained = encoder.reconfigure(cfg.clone()).unwrap();
     assert_eq!(drained.len(), 4);
     encoder.send_frame(first_frame(&cfg)).unwrap();
@@ -348,6 +351,9 @@ fn repeats_have_no_search_and_reconfiguration_advances_generation_after_drain() 
     for (a, id) in study.attempts.iter().zip([(0, 0), (1, 4)]) {
         assert_eq!((a.generation, a.plan.display_index), id);
     }
+    assert!(study.attempts[0].wave.horizon > 1);
+    let wave = study.attempts[1].wave;
+    assert_eq!((wave.horizon, wave.overlap, wave.tpl), (1, false, 0));
 }
 
 #[test]
