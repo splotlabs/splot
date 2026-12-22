@@ -581,7 +581,7 @@ fn time_cdef_segment<T: crate::ReconSample, const PACKED: bool>(
                     },
                     &mut out,
                     |(yo, uo, vo)| {
-                        segment_with::<_, _, _, PACKED>(
+                        segment_with(
                             $simd,
                             $quads,
                             &segment,
