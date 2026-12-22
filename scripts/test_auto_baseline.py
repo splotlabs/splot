@@ -1,0 +1,148 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+"""Check the Auto baseline files and measurement rules (ENC-PERF-HARNESS)."""
+
+import hashlib
+import json
+import math
+from pathlib import Path
+import struct
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import auto_baseline as baseline
+
+
+class Records(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / "record"
+
+    def test_payload_excludes_headers_and_rejects_truncation_or_an_extra_packet(self):
+        data = b"DKIF\x00\x00\x20\x00AV02" + bytes(20) + struct.pack("<IQ", 3, 0) + b"abc"
+        self.path.write_bytes(data)
+        self.assertEqual(baseline.ivf(self.path, 1), (24, hashlib.sha256(b"abc").hexdigest()))
+        for bad in (data[:-1], data + struct.pack("<IQ", 1, 1) + b"x", b""):
+            self.path.write_bytes(bad)
+            with self.assertRaises(ValueError):
+                baseline.ivf(self.path, 1)
+
+    def test_pool_the_error_and_keep_missing_and_saturated_scores_out(self):
+        metrics = [dict(mse_y=1, mse_cb=0, mse_cr=2, vmaf=100, float_ms_ssim=0.25),
+                   dict(mse_y=7, mse_cb=0, mse_cr=2, vmaf=100, float_ms_ssim=0.75)]
+        for fmt, peak in [("420jpeg", 255), ("420p10", 1023)]:
+            scores = baseline.scores({"format": fmt, "class": "camera"}, metrics)
+            self.assertAlmostEqual(scores["psnr_y"], 20 * math.log10(peak / 2))
+            self.assertEqual(scores["float_ms_ssim"], 0.5)
+            self.assertEqual(set(scores["excluded"]), {"psnr_cb", "vmaf"})
+        del metrics[1]["vmaf"], metrics[0]["mse_cr"]
+        mixed = baseline.scores({"format": "420jpeg", "class": "mixed"}, metrics)
+        self.assertTrue(mixed["vmaf_diagnostic_only"])
+        self.assertIn("vmaf", mixed["excluded"])
+        self.assertIn("psnr_cr", mixed["excluded"])
+
+    def test_hidden_frame_retry_tip_and_show_existing(self):
+        run = dict(event="run", mode="Observe", wall_ns=200, peak_queue=3, frames=3)
+        first = dict(event="source", generation=0, display=0, submit_ns=10, packet_ns=80, show_slot=-1)
+        second = dict(first, display=1, submit_ns=30, packet_ns=120)
+        third = dict(first, display=2, submit_ns=52, packet_ns=144, show_slot=0)
+        tree = dict(event="attempt", generation=0, display=0, coding=0, retry=0, qindex=90,
+                    recoded=True, tip=False, type="Key", layer=0, shown=True, implicit=False,
+                    slots=0, refresh=255, wave=0, jobs=1, overlap=False, horizon=2, window=2,
+                    tpl=0, filtered=False, Written=[1], Committed=[0], Replaced=[1])
+        final = dict(tree, retry=1, qindex=100, recoded=False, Committed=[1], Replaced=[0])
+        hidden = dict(final, display=2, coding=1, retry=0, shown=False, type="Inter")
+        tip = dict(tree, display=1, coding=2, recoded=False, tip=True, type="Inter")
+        rows = [run, first, second, third, tree, final, hidden, tip]
+
+        def read(records):
+            self.path.write_text("".join(json.dumps(r) + "\n" for r in records))
+            return baseline.events(self.path, 3)[0]
+
+        timing = read(rows)
+        self.assertEqual((timing["first_packet_ns"], timing["p50_ns"], timing["p99_ns"]), (80, 90, 92))
+        self.assertEqual(timing["retries"], 1)
+        for index, change in [(1, dict(submit_ns=81)), (3, dict(show_slot=-1)), (4, dict(Committed=[1])),
+                              (5, dict(display=1)), (5, dict(retry=2)), (6, dict(coding=0)),
+                              (6, dict(generation=1)), (7, dict(Replaced=[0])), (7, dict(shown=False))]:
+            invalid = rows.copy()
+            invalid[index] = dict(rows[index], **change)
+            with self.subTest(index=index, change=change), self.assertRaises(ValueError):
+                read(invalid)
+        with self.assertRaises(ValueError):
+            read(rows[:-2])
+
+    def test_profile_sums_live_bytes_once_and_handles_locale_separators(self):
+        profile = ["High water mark of allocated heap + VM memory: 32 kB",
+                   "Total heap + VM memory operations: 2,020  allocations: 1,012  deallocations: 1,008",
+                   "1 call for 16384 bytes: first", "3 calls for 16384 bytes: second"]
+        result = baseline.profile_counts(profile)
+        self.assertEqual((result["peak_live_bytes"], result["allocations"]), (32768, 1012))
+        with self.assertRaises(ValueError):
+            baseline.profile_counts(profile[1:])
+
+
+class Protocol(unittest.TestCase):
+    def test_select_one_cpu_per_performance_core_and_four_efficient_cores(self):
+        with tempfile.TemporaryDirectory() as temp, patch.object(baseline.linux, "CPU_ROOT", Path(temp)):
+            for cpu in range(12):
+                topology = Path(temp) / f"cpu{cpu}" / "topology"
+                topology.mkdir(parents=True)
+                first = 2 * (cpu // 2)
+                (topology / "core_id").write_text(str(first // 2))
+                (topology / "physical_package_id").write_text("0")
+                (topology / "thread_siblings_list").write_text(f"{first},{first + 1}")
+            cpus = dict(p=list(range(1, 12)), e=list(range(12, 20)))
+            host = dict(allowed_cpus=list(range(1, 20)), topology=cpus, eligible_cpus=cpus)
+            self.assertEqual(baseline.topology(host, 1), [1])
+            self.assertEqual(baseline.topology(host, 10), [1, 2, 4, 6, 8, 10, 12, 13, 14, 15])
+            host["eligible_cpus"] = dict(p=[3], e=[])
+            self.assertEqual(baseline.topology(host, 1), [3])
+            with self.assertRaises(ValueError):
+                baseline.topology(host, 10)
+
+    def test_rounds_reverse_all_policies_and_use_identical_anchors(self):
+        for case in ("observer", "baseline"):
+            scheduled = list(baseline.schedule(case))
+            rounds = [[spec for pair, spec in scheduled if pair == p] for p in range(5)]
+            self.assertEqual(rounds[1][:-1], rounds[0])
+            self.assertEqual(rounds[1][0][1:], rounds[1][-1][1:])
+            self.assertEqual(rounds[1][0][1:], ("before", 6))
+            for p in (1, 2, 3):
+                self.assertEqual(rounds[p], rounds[p + 1][::-1])
+
+    def test_thermal_power_and_background_activity_can_block_a_fast_run(self):
+        mac = dict(concurrent=0, thermal="Note: No thermal warning level has been recorded",
+                   power_mode=2, power_source="AC Power")
+        self.assertEqual(baseline.conditions([mac]), [])
+        busy = dict(mac, thermal="CPU_Speed_Limit = 50", power_source="Battery Power", concurrent=1)
+        self.assertEqual(set(baseline.conditions([mac, busy])), {"power", "thermal", "concurrent"})
+        linux = dict(concurrent=0, external_power_online=[1], thermal_throttle={"package_throttle_count": 0},
+                     frequency={"scaling_governor": "performance"})
+        self.assertEqual(baseline.conditions([linux]), [])
+        hot = dict(linux, thermal_throttle={"package_throttle_count": 1})
+        self.assertEqual(baseline.conditions([linux, hot]), ["thermal"])
+
+
+    def test_control_noise_and_drift_do_not_rely_on_the_candidate(self):
+        def summary(anchors):
+            snapshots = [dict(concurrent=0, thermal="Note: No thermal warning level has been recorded",
+                              power_mode=2, power_source="AC Power")] * 2
+            records = []
+            for p, (left, right) in enumerate(anchors, 1):
+                for key, t in [("a", left), ("b", right), ("legacy", 100), ("observe", 102)]:
+                    records.append(dict(variant=key, pair=p, status="timed", process_ns=t,
+                                        wall_ns=t, snapshots=snapshots))
+            return baseline.comparison(records)
+
+        equal = summary([(100, 100)] * 4)
+        self.assertEqual(equal["flags"], [])
+        self.assertAlmostEqual(equal["observer_wall_delta_pct"]["median"], 2)
+        self.assertEqual(summary([(100, 102)] * 4)["flags"], [])
+        self.assertEqual(summary([(100, 110)] * 4)["flags"], ["A/A"])
+        self.assertEqual(summary([(100, 100)] * 2 + [(105, 105)] * 2)["flags"], ["drift"])
+        with self.assertRaises(ValueError):
+            summary([(100, 100)] * 3)

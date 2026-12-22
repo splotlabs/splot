@@ -138,6 +138,44 @@ If the paired 95% interval against a legal shuffle includes zero, test the simpl
 Require an upper 95% bound below zero against the best fixed control on both hosts at both thread counts.
 Record failure, uncertainty or missing evidence in the issue with the raw report. Keep only independently qualified changes.
 
+### Native training measurements
+
+Run one input, thread count and CRF per directory. The runner accepts only the three training baselines.
+Use clean checkouts for the base and candidate commits. Use the same toolchain and repository build flags.
+Set `BIN` to an absolute directory outside the build trees. Store each release before the next build.
+
+```sh
+# Base checkout
+cargo fast
+cp target/release/splot "$BIN/before"
+# Candidate checkout
+cargo fast
+cp target/release/splot "$BIN/after"
+cargo fast --features splot-encode/search-observer
+cp target/release/splot "$BIN/probe"
+```
+
+Set `BASE` and `HEAD` to the full commit IDs. Both commits must be available to Git.
+Set `MEDIA` to the prepared input directory. Use the pinned AVM build and libvmaf 3.2.0.
+
+```sh
+python3 scripts/auto_baseline.py --case observer --input call --crf 30 --threads 1 \
+  --media "$MEDIA" --avmdec "$AVMDEC" --base "$BASE" --head "$HEAD" \
+  --before "$BIN/before" --after "$BIN/after" --probe "$BIN/probe" \
+  --output target/observer-call-t1-q30
+```
+
+Use `--case baseline` for P5, P6, P7 and observe-only P6. Run the full manifest grid at 1 and 10 threads.
+Use `--profile` on macOS to collect separate heap and VM allocation histories. Allow space for the complete allocation log.
+On Linux, report peak live bytes separately. RSS does not measure live allocation.
+
+The two anchors use the same unmodified release. Process time includes startup, report output and process exit.
+The probe also times encoder creation through drain. Its legacy mode supplies stock-policy latencies and retry counts.
+The runner checks packet equality by preset. It checks each distinct reconstruction against AVM.
+A separate encode carries reconstruction hashes for fatal verification. Its metadata does not affect the timed bitrate.
+Inspect `summary.json` and the raw records. Check for other activity throughout the batch.
+Use `--repeat 1` and a new directory for the one permitted repeat. Keep both sets of records.
+
 ### Results template
 
 Publish these files for each host. Use one raw row per execution, including warm-ups and failed runs.

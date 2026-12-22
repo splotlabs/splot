@@ -1,0 +1,532 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+"""Run one native Auto training comparison (ENC-PERF-HARNESS)."""
+
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import random
+import re
+import shutil
+import statistics
+import struct
+import subprocess
+import tempfile
+import time
+
+import auto_corpus as corpus
+import kernel_linux as linux
+import kernel_macos as mac
+from kernel_provenance import load
+
+
+def command(*args):
+    return subprocess.check_output(args, text=True, stderr=subprocess.PIPE).strip()
+
+
+def compact(data):
+    return json.dumps(data, sort_keys=True, allow_nan=False, separators=(",", ":"))
+
+
+def topology(host, threads):
+    cores = {}
+    for cpu in host["eligible_cpus"]["p"]:
+        info = linux.core_location("p", cpu, host["allowed_cpus"], host["topology"])
+        if info["status"] != "selected":
+            raise ValueError(f"Unknown topology for CPU {cpu}.")
+        cores.setdefault((info["package_id"], info["core_id"]), cpu)
+    efficient = host["eligible_cpus"]["e"]
+    p_count = min(threads, 6)
+    e_count = threads - p_count
+    if len(cores) < p_count or len(efficient) < e_count:
+        raise ValueError(f"Give the runner access to {p_count} P-cores and {e_count} E-cores.")
+    return list(cores.values())[:p_count] + efficient[:e_count]
+
+
+def machine(binaries, threads):
+    if platform.system() == "Darwin":
+        data = mac.preflight(binaries)
+        if (data["status"] != "ok" or mac.sysctl_flag("kern.hv_vmm_present") is True
+                or set(data["binary_architectures"].values()) != {"arm64"}):
+            raise ValueError("Use native arm64 binaries on an Apple M2 Max.")
+        return dict(data, worker_count=threads, memory=mac.sysctl("hw.memsize"),
+                    p_cores=mac.sysctl("hw.perflevel0.physicalcpu"),
+                    e_cores=mac.sysctl("hw.perflevel1.physicalcpu"))
+    if platform.system() != "Linux":
+        raise ValueError("Run on native macOS or Linux.")
+    data = linux.preflight("p")
+    if (data["architecture"] != "x86_64" or "hypervisor" in data["available_features"]
+            or not {"fma", "avx2"}.issubset(data["available_features"])
+            or len(data["cpu_model"]) != 1 or not re.search(r"\bi7-12700H\b", data["cpu_model"][0])
+            or any("x86-64" not in command("file", "-Lb", path) for path in binaries.values())):
+        raise ValueError("Use native x86-64 binaries on a physical Core i7-12700H.")
+    cpus = topology(data, threads)
+    return dict(data, worker_count=threads, affinity=cpus, toolchain=command("rustc", "-vV"),
+                memory=os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"))
+
+
+def context(host):
+    if "affinity" in host:
+        return linux.power_snapshot(host["affinity"][0])
+    return dict(mac.context_snapshot(), thermal=mac.probe("/usr/bin/pmset", "-g", "therm"))
+
+
+def commands(case):
+    if case == "observer":
+        return [("a", "before", 6), ("off", "after", 6), ("observe", "probe", 6),
+                ("legacy", "probe", 6), ("b", "before", 6)]
+    return [("a", "before", 6), ("p5", "before", 5), ("p7", "before", 7),
+            ("observe", "probe", 6), ("legacy", "probe", 6),
+            ("time5", "probe", 5), ("time7", "probe", 7), ("b", "before", 6)]
+
+
+def schedule(case):
+    runs = commands(case)
+    for variant in runs[:-1]:
+        yield 0, variant
+    for pair in range(1, 5):
+        for variant in runs if pair % 2 else reversed(runs):
+            yield pair, variant
+
+
+def measure(args, host, log, mode=None):
+    env = dict(os.environ, SPLOT_SIMD="auto", LC_ALL="C")
+    env.pop("SPLOT_SEARCH_REPORT", None)
+    if mode:
+        env["SPLOT_SEARCH_REPORT"] = mode
+    if "affinity" in host:
+        args = ["taskset", "--cpu-list", ",".join(map(str, host["affinity"])), *args]
+    with log.open("wb") as stream:
+        start = time.monotonic_ns()
+        with subprocess.Popen(args, env=env, stdout=subprocess.DEVNULL, stderr=stream) as child:
+            _, status, usage = os.wait4(child.pid, 0)
+            elapsed = time.monotonic_ns() - start
+            child.returncode = os.waitstatus_to_exitcode(status)
+    if child.returncode:
+        raise RuntimeError(f"{Path(args[0]).name} failed. Read {log}.")
+    rss = usage.ru_maxrss * (1 if host.get("system") == "Darwin" else 1024)
+    return dict(process_ns=elapsed, peak_rss_bytes=rss, cpu_ns=round((usage.ru_utime + usage.ru_stime) * 1e9))
+
+
+def ivf(path, frames):
+    with path.open("rb") as stream:
+        header = stream.read(32)
+        if len(header) != 32 or header[:12] != b"DKIF\x00\x00\x20\x00AV02":
+            raise ValueError("The encoder did not produce AV2 IVF.")
+        packets = hashlib.sha256()
+        size = 0
+        for index in range(frames):
+            block = stream.read(12)
+            if len(block) != 12:
+                raise ValueError("A packet header is missing.")
+            n, display = struct.unpack("<IQ", block)
+            if not n or display != index or n > path.stat().st_size - stream.tell():
+                raise ValueError("Check the IVF packet timestamp and payload length.")
+            size += n
+            packets.update(stream.read(n))
+        if stream.read(1):
+            raise ValueError("The IVF file has extra data.")
+    return size * 8, packets.hexdigest()
+
+
+def events(path, frames):
+    rows = [load(line) for line in path.read_text().splitlines() if line.startswith('{"event":')]
+    if (not rows or rows[0]["event"] != "run" or rows[0]["frames"] != frames
+            or any(r["event"] not in ("source", "attempt") for r in rows[1:])):
+        raise ValueError("The run record is missing or incomplete. Build with search-observer.")
+    run = rows[0]
+    sources = [r for r in rows[1:] if r["event"] == "source"]
+    trials = [r for r in rows[1:] if r["event"] == "attempt"]
+    if [r["display"] for r in sources] != list(range(frames)):
+        raise ValueError("Source observations are missing or out of order.")
+    expected = {(r["generation"], r["display"]) for r in sources}
+    committed = set()
+    retry = 0
+    graph = [[r["generation"], r["display"], r["show_slot"]] for r in sources]
+    pending = None
+    for r in trials:
+        key = r["generation"], r["display"]
+        if (key not in expected or key in committed or r["retry"] != retry
+                or (pending is not None and pending != key) or r["coding"] != len(committed)):
+            raise ValueError("The coding attempts do not match the input.")
+        if r["recoded"]:
+            pending = key
+            retry += 1
+        else:
+            pending = None
+            committed.add(key)
+            retry = 0
+        if r["tip"] and not r["shown"]:
+            raise ValueError("A hidden frame has a TIP output.")
+        if run["mode"] == "Observe":
+            replaced = r["tip"] or r["recoded"]
+            if r["Written"] != r["Replaced" if replaced else "Committed"] or any(r["Committed" if replaced else "Replaced"]):
+                raise ValueError("A replaced or committed block count differs.")
+        graph.append([r[k] for k in ("generation", "display", "coding", "retry", "qindex", "recoded", "tip",
+                                     "type", "layer", "shown", "implicit", "slots", "refresh", "wave", "jobs",
+                                     "overlap", "horizon", "window", "tpl", "filtered")])
+    repeats = {(r["generation"], r["display"]) for r in sources if r["show_slot"] >= 0}
+    hidden = {(r["generation"], r["display"]) for r in trials if not r["shown"] and not r["recoded"]}
+    if retry or expected != committed | repeats or not hidden <= repeats or not trials:
+        raise ValueError("The encoder did not finish every input.")
+    latencies = sorted(r["packet_ns"] - r["submit_ns"] for r in sources)
+    if (latencies[0] < 0 or run["wall_ns"] <= 0 or min(r["submit_ns"] for r in sources) < 0
+            or max(r["packet_ns"] for r in sources) > run["wall_ns"]):
+        raise ValueError("The packet timestamps are inconsistent.")
+    timing = dict(wall_ns=run["wall_ns"], first_packet_ns=min(r["packet_ns"] for r in sources),
+                  p50_ns=latencies[math.ceil(0.50 * frames) - 1], p99_ns=latencies[math.ceil(0.99 * frames) - 1],
+                  peak_queue=run["peak_queue"], retries=sum(r["recoded"] for r in trials),
+                  fps=frames * 1e9 / run["wall_ns"], plan_sha256=hashlib.sha256(compact(graph).encode()).hexdigest())
+    return timing, rows
+
+
+def packet_quality(path, source, clip, frames, host, binaries, work):
+    recon, raw = work / "recon.y4m", work / "avm.yuv"
+    stock, avm = binaries["before"], binaries["avmdec"]
+    log = work / "verify.log"
+    measure([stock, "validate", "--strict", "--summary-only", path], host, log)
+    measure([avm, "--threads=1", "--rawvideo", "-o", raw, path], host, log)
+    measure([stock, "decode", path, "--threads", str(host["worker_count"]),
+             "--output-format", "y4m", "-o", recon], host, log)
+    length = corpus.frame_bytes(clip)
+    with raw.open("rb") as oracle, recon.open("rb") as output:
+        fields = output.readline().split()
+        width, height = clip["size"]
+        if (fields[0] != b"YUV4MPEG2" or f"W{width}".encode() not in fields
+                or f"H{height}".encode() not in fields or (b"C420p10" in fields) != (clip["format"] == "420p10")):
+            raise ValueError("The decoded Y4M format differs from the source.")
+        for i in range(frames):
+            if corpus.read_frame(output, length) != oracle.read(length):
+                raise ValueError(f"Splot and AVM output differ at frame {i}.")
+        if output.read(1) or oracle.read(1):
+            raise ValueError("The decoder output contains extra samples.")
+    reconstruction = corpus.digest(raw)
+    raw.unlink()
+    model = "vmaf_4k_v0.6.1" if width >= 3840 else "vmaf_v0.6.1"
+    result = work / "scores.json"
+    measure(["vmaf", "-r", source, "-d", recon, "-m", f"version={model}", "--feature", "float_ms_ssim",
+             "--feature", "psnr=enable_mse=true", "--threads", "1", "--json", "--quiet", "-o", result], host, log)
+    report = json.loads(result.read_text())
+    recon.unlink()
+    if report["version"] != "3.2.0" or [row["frameNum"] for row in report["frames"]] != list(range(frames)):
+        raise ValueError("Check the libvmaf version and the number of frames.")
+    return dict(reconstruction_sha256=reconstruction, model=model, avm_equal=True,
+                **scores(clip, [r["metrics"] for r in report["frames"]]))
+
+
+def scores(clip, metrics):
+    peak = 1023 if clip["format"] == "420p10" else 255
+    result = {}
+    excluded = {}
+    for plane in ("y", "cb", "cr"):
+        name = f"psnr_{plane}"
+        errors = [m.get(f"mse_{plane}") for m in metrics]
+        if any(e is None or not math.isfinite(e) or e < 0 for e in errors):
+            excluded[name] = "A frame error is missing or invalid."
+            continue
+        if (error := statistics.mean(errors)) > 0:
+            result[name] = 10 * math.log10(peak * peak / error)
+        else:
+            excluded[name] = "Zero pooled error."
+    for name, ceiling in (("float_ms_ssim", 1.0), ("vmaf", 100.0)):
+        values = [m.get(name) for m in metrics]
+        if any(v is None or not math.isfinite(v) for v in values):
+            excluded[name] = "A frame score is missing or nonfinite."
+        elif (mean := statistics.mean(values)) >= ceiling:
+            excluded[name] = "The mean score is saturated."
+        else:
+            result[name] = mean
+    result["vmaf_diagnostic_only"] = clip["class"] != "camera"
+    result["excluded"] = excluded
+    return result
+
+
+def competing_jobs():
+    jobs = {"avmenc", "avmdec", "rustc", "rustdoc", "clippy-driver", "cargo", "splot", "studio_engine",
+            "clang", "ffmpeg", "vmaf", "xcodebuild"}
+    count = 0
+    for line in command("ps", "-A", "-o", "pcpu=,comm=").splitlines():
+        cpu, path = line.split(None, 1)
+        name = Path(path).name
+        if (name in jobs or name.startswith(("splot-", "splot_"))) and float(cpu.replace(",", ".")) >= 10:
+            count += 1
+    return count
+
+
+def snapshot(host):
+    return dict(context(host), concurrent=competing_jobs())
+
+
+def conditions(snapshots):
+    problems = []
+    if any(s["concurrent"] for s in snapshots):
+        problems.append("concurrent")
+    if "thermal" in snapshots[0]:
+        if any(s["power_source"] != "AC Power" or s["power_mode"] is None
+               or s["power_mode"] != snapshots[0]["power_mode"] for s in snapshots):
+            problems.append("power")
+        if any(not s["thermal"] or any(line and not line.startswith("Note: No ")
+               for line in s["thermal"].splitlines()) for s in snapshots):
+            problems.append("thermal")
+    else:
+        def policy(s):
+            f = s.get("frequency", {})
+            return [s.get("intel_pstate/no_turbo"), f.get("scaling_governor"), f.get("energy_performance_preference")]
+        if any(1 not in s.get("external_power_online", []) or policy(s) != policy(snapshots[0])
+               or not s.get("frequency") for s in snapshots):
+            problems.append("power")
+        if any(not s.get("thermal_throttle") or s["thermal_throttle"] != snapshots[0]["thermal_throttle"]
+               for s in snapshots):
+            problems.append("thermal")
+    return problems
+
+
+def profile_counts(lines):
+    live = 0
+    operations = None
+    peak = False
+    for line in lines:
+        if line.startswith("High water mark of allocated heap + VM memory:"):
+            peak = True
+        if entry := re.match(r"^\d+ calls? for (\d+) bytes?:", line):
+            live += int(entry[1])
+        if totals := re.search(r"Total heap \+ VM memory operations: [\d,.]+\s+allocations:\s+([\d,.]+)", line):
+            operations = int(re.sub(r"[,.]", "", totals[1]))
+    if not (peak and live and operations):
+        raise ValueError("The allocation profile has no high water mark or allocation count.")
+    return dict(peak_live_bytes=live, allocations=operations, allocation_scope="heap+VM")
+
+
+def profile(args, mode, work):
+    graph = work / "run.memgraph"
+    log = work / "profile.log"
+    env = dict(os.environ, SPLOT_SIMD="auto", LC_ALL="C", MallocStackLogging="full",
+               MallocStackLoggingDirectory=str(work))
+    env.pop("SPLOT_SEARCH_REPORT", None)
+    if mode:
+        env["SPLOT_SEARCH_REPORT"] = mode
+    with log.open("wb") as stream:
+        subprocess.run(["/usr/bin/leaks", "--fullStackHistory", f"--outputGraph={graph}", "--atExit", "--", *args],
+                       env=env, stdout=stream, stderr=stream, check=True)
+    with subprocess.Popen(["/usr/bin/malloc_history", graph, "-highWaterMark", "-allBySize"],
+                          stdout=subprocess.PIPE, text=True) as child:
+        stats = profile_counts(child.stdout)
+    if child.returncode:
+        raise RuntimeError("The allocation history is incomplete.")
+    graph.unlink()
+    return stats
+
+
+def comparison(rows):
+    samples = [s for s in rows if s["status"] == "timed"]
+    groups = [{s["variant"]: s for s in samples if s["pair"] == p} for p in range(1, 5)]
+    if (len(samples) != 4 * len(groups[0]) or not all(
+            set(g) == set(groups[0]) and {"a", "b", "legacy", "observe"} <= set(g) for g in groups)):
+        raise ValueError("Four complete pairs with both anchors are necessary.")
+    med = statistics.median
+    anchor = [[g[v]["process_ns"] for v in ("a", "b")] for g in groups]
+    noise = med(abs(y - x) * 100 / x for x, y in anchor)
+    first = med(anchor[0] + anchor[1])
+    drift = (med(anchor[2] + anchor[3]) - first) * 100 / first
+    flags = conditions([rows[0]["snapshots"][0]] + [r["snapshots"][-1] for r in rows])
+    if noise > 2:
+        flags.append("A/A")
+    if abs(drift) > 2:
+        flags.append("drift")
+    medians = {}
+    deltas = {}
+    for key in groups[0]:
+        medians[key] = {field: med(g[key][field] for g in groups)
+                        for field in ("process_ns", "process_fps", "cpu_ns", "peak_rss_bytes", "decode_ns", "wall_ns",
+                                      "fps", "first_packet_ns", "p50_ns", "p99_ns", "peak_queue", "retries")
+                        if field in groups[0][key]}
+        values = [100 * (g[key]["process_ns"] / med(anchors) - 1) for g, anchors in zip(groups, anchor)]
+        deltas[key] = paired(values)
+    observed = [100 * (g["observe"]["wall_ns"] / g["legacy"]["wall_ns"] - 1) for g in groups]
+    return dict(flags=flags, aa_pct=noise, drift_pct=drift, medians=medians,
+                process_delta_pct=deltas, observer_wall_delta_pct=paired(observed))
+
+
+def paired(values):
+    rng = random.Random(2654)
+    draws = sorted(statistics.median(rng.choices(values, k=len(values))) for _ in range(10_000))
+    return dict(median=statistics.median(values), forward=statistics.median(values[::2]),
+                reverse=statistics.median(values[1::2]), interval=[draws[249], draws[9749]])
+
+
+def provenance(args, manifest, binaries, host):
+    avm = subprocess.run([binaries["avmdec"], "--help"], capture_output=True, text=True)
+    identity = next((line.strip() for line in (avm.stdout + avm.stderr).splitlines()
+                     if "AOMedia Project AV2 Decoder" in line), "")
+    if "g" + manifest["avm_revision"][:10] not in identity:
+        raise ValueError("Build avmdec from the manifest revision.")
+    version = subprocess.check_output(["vmaf", "--version"], text=True, stderr=subprocess.STDOUT).strip()
+    if version != "3.2.0":
+        raise ValueError("Use libvmaf 3.2.0.")
+    if any(os.environ.get(key) for key in ("RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS")):
+        raise ValueError("Build and run with the repository Rust flags.")
+    build = {}
+    for key in ("before", "after", "probe"):
+        rev = args.base if key == "before" else args.head
+        if not re.fullmatch("[0-9a-f]{40}", rev) or command("git", "rev-parse", "--verify", rev + "^{commit}") != rev:
+            raise ValueError(f"Supply the exact {key} commit SHA.")
+        argv = ["cargo", "fast"]
+        if key == "probe":
+            argv += ["--features", "splot-encode/search-observer"]
+        build[key] = dict(commit=rev, argv=argv, version=command(binaries[key], "--version"))
+        for path in ("Cargo.lock", ".cargo/config.toml", "rust-toolchain.toml"):
+            data = subprocess.check_output(["git", "show", f"{rev}:{path}"])
+            build[key][path] = hashlib.sha256(data).hexdigest()
+    clocks = dict(process_ns="All unprofiled runs, including startup, report output and process exit.",
+                  wall_ns="Probe only. Creation through drain. The legacy report supplies stock-policy latency.",
+                  peak_live_bytes="Separate heap and VM profiles." if args.profile else "No allocation profile requested.",
+                  decode_ns="Stock decode --output-format raw --threads T -o - with stdout discarded.",
+                  quality="One strict validation and AVM comparison per identical IVF. Separate --frame-hash frame check.",
+                  missing="Profiles have no timing. Unmodified releases have no internal event, queue or retry counters.")
+    return dict(measurements=clocks, protocol=manifest["version"], manifest_sha256=corpus.digest(corpus.MANIFEST),
+                driver_sha256=corpus.digest(Path(__file__)), split="train", case=args.case, build=build,
+                flags="native release, .cargo/config.toml", cargo=command("cargo", "-V"), host=host,
+                avm_revision=manifest["avm_revision"], avm=identity, vmaf=version,
+                sha256={k: corpus.digest(v) for k, v in binaries.items()}, limits=manifest["limits"],
+                simd_policy="auto", timestamp=datetime.now(timezone.utc).isoformat())
+
+
+def batch(args, manifest, binaries, host, work, samples, frames):
+    clip = manifest["train"][args.input]
+    source = args.media / f"{args.input}.y4m"
+    count = manifest["frames"]
+    stream = work / "run.ivf"
+    log = work / "encode.log"
+    identity = {"input": args.input, "input_sha256": clip["sha256"], "title": clip["title"], "class": clip["class"],
+                "threads": args.threads, "crf": args.crf, "frames": count, "graph": "continuous",
+                "seed": None, "repeat": args.repeat}
+    settings = ["--threads", str(args.threads), "--limit", str(count), "--crf", str(args.crf)]
+    outputs = {}
+    plans = {}
+    records = []
+    start_context = snapshot(host)
+    variants = list(schedule(args.case))
+    if args.profile:
+        variants.extend((-1, spec) for spec in commands(args.case)[:-1])
+    for index, (pair, (name, binary, preset)) in enumerate(variants):
+        mode = ("observe" if name == "observe" else "legacy") if binary == "probe" else None
+        run_id = f"{args.case}-{args.input}-t{args.threads}-q{args.crf}-r{args.repeat}-{index}"
+        argv = ["encode", source.name, "--preset", str(preset), *settings, "-o", stream.name]
+        record = dict(identity, run_id=run_id, pair=pair, order=index, variant=name, preset=preset, report=mode,
+                      argv=[binary, *argv], status="profile" if pair < 0 else "warm" if pair == 0 else "timed")
+        args_encode = [binaries[binary], "encode", source, *argv[2:-1], stream]
+        try:
+            if pair < 0:
+                record.update(profile(args_encode, mode, work))
+            else:
+                record.update(measure(args_encode, host, log, mode))
+                record["process_fps"] = count * 1e9 / record["process_ns"]
+                if mode:
+                    timing, rows = events(log, count)
+                    if rows[0]["mode"].lower() != mode:
+                        raise ValueError("The search report has the wrong mode.")
+                    if plans.setdefault(preset, timing["plan_sha256"]) != timing["plan_sha256"]:
+                        raise ValueError(f"The frame plan changed at P{preset}.")
+                    record.update(timing, simd=rows[0]["simd"])
+                    if timing["wall_ns"] > record["process_ns"]:
+                        raise ValueError("The reported wall time exceeds the process time.")
+                    for row in rows:
+                        frames.write(compact(dict(row, run_id=run_id)) + "\n")
+                    frames.flush()
+            digest = corpus.digest(stream)
+            payload, packet_hash = ivf(stream, count)
+            record.update(ivf_sha256=digest, packet_sha256=packet_hash, payload_bits=payload,
+                          bps=payload * clip["fps"] / count)
+            if preset not in outputs:
+                copy = work / f"p{preset}.ivf"
+                copy.hardlink_to(stream)
+                outputs[preset] = digest, copy
+            elif digest != outputs[preset][0]:
+                raise ValueError(f"The {name} packet bytes changed at P{preset}.")
+            if pair >= 0:
+                decode = [binaries["before"], "decode", stream, "--output-format", "raw",
+                          "--threads", str(args.threads), "-o", "-"]
+                record["decode_ns"] = measure(decode, host, work / "decode.log")["process_ns"]
+                end_context = snapshot(host)
+                record["snapshots"] = [start_context, end_context]
+                start_context = end_context
+            stream.unlink()
+        except Exception as error:
+            record.update(status="failed", failure=type(error).__name__)
+            raise
+        finally:
+            records.append(record)
+            samples.write(compact(record) + "\n")
+            samples.flush()
+        print(run_id, record["status"], name, record.get("process_ns", "-"), flush=True)
+
+    scores_by_preset = {}
+    for preset, (digest, output) in outputs.items():
+        quality = packet_quality(output, source, clip, count, host, binaries, work)
+        check = [binaries["probe"], "encode", source, "--preset", str(preset), *settings,
+                 "--frame-hash", "frame", "-o", stream]
+        measure(check, host, log, "observe" if preset == 6 else "legacy")
+        verified = work / "checked.yuv"
+        measure([binaries["avmdec"], "--threads=1", "--verify=fatal", "--rawvideo", "-o", verified, stream],
+                host, work / "verify.log")
+        if corpus.digest(verified) != quality["reconstruction_sha256"]:
+            raise ValueError(f"The encoder hash check changed the P{preset} reconstruction.")
+        scores_by_preset[preset] = dict(quality, hash_stream_sha256=corpus.digest(stream), ivf_sha256=digest)
+        stream.unlink()
+        verified.unlink()
+    for record in records:
+        record.update(scores_by_preset[record["preset"]])
+    return records
+
+
+def main():
+    manifest = corpus.catalog()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--case", required=True, choices=["baseline", "observer"])
+    parser.add_argument("--input", required=True, choices=manifest["baseline"])
+    parser.add_argument("--threads", required=True, type=int, choices=manifest["threads"])
+    parser.add_argument("--crf", required=True, type=int, help="Use the manifest grid or a supplemental CRF.")
+    parser.add_argument("--repeat", type=int, choices=[0, 1], default=0)
+    parser.add_argument("--profile", action="store_true", help="Collect separate macOS allocation histories.")
+    for key in ("media", "output", "before", "after", "probe", "avmdec"):
+        parser.add_argument("--" + key, required=True, type=Path)
+    for key in ("base", "head"):
+        parser.add_argument("--" + key, required=True)
+    args = parser.parse_args()
+    if not 1 <= args.crf <= 63:
+        parser.error("Use a CRF from 1 to 63.")
+    binaries = {k: getattr(args, k).resolve() for k in ("before", "after", "probe", "avmdec")}
+    host = machine(binaries, args.threads)
+    if args.profile and host.get("system") != "Darwin":
+        parser.error("Use a separate allocation profiler on Linux.")
+    clip = manifest["train"][args.input]
+    if corpus.digest(args.media / f"{args.input}.y4m") != clip["sha256"]:
+        parser.error("The training input hash differs. Prepare it again in an empty directory.")
+    info = provenance(args, manifest, binaries, host)
+    root = args.output.resolve()
+    root.mkdir(parents=True)
+    (root / "run.json").write_text(json.dumps(info, indent=2, allow_nan=False) + "\n")
+    raw = root / "samples.jsonl"
+    with tempfile.TemporaryDirectory(dir=root) as work, raw.open("w") as samples, (root / "frames.jsonl").open("w") as frames:
+        try:
+            records = batch(args, manifest, binaries, host, Path(work), samples, frames)
+        except Exception:
+            for log in Path(work).glob("*.log"):
+                shutil.copyfile(log, root / log.name)
+            raise
+    updated = root / "complete.jsonl"
+    updated.write_text("".join(compact(r) + "\n" for r in records))
+    updated.replace(raw)
+    result = comparison([r for r in records if r["status"] != "profile"])
+    (root / "summary.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
+    print("Flags", result["flags"], flush=True)
+
+
+if __name__ == "__main__":
+    main()
