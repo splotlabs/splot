@@ -615,7 +615,7 @@ pub fn run(req: &CliEncodeRequest) -> Result<(), String> {
         None => return Err("the input has no frames".to_owned()),
     }
     #[cfg(feature = "search-observer")]
-    if let Some(study) = &encoder.study {
+    if let Some(study) = &mut encoder.study {
         let mut report = BufWriter::new(io::stderr().lock());
         study
             .write(&mut report)

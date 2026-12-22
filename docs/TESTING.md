@@ -166,20 +166,20 @@ SPLOT_SEARCH_REPORT=observe target/search-observer/release/splot encode target/a
 Only this build reads `SPLOT_SEARCH_REPORT`. The probes preserve encoder decisions. Request block traces separately.
 Use `legacy` for timing and plans, or `observe` for all counters. Use `candidate`, `screen`, `motion` or `budget` for one group.
 
-The report goes to standard error after drain. It holds up to 4096 inputs and 4096 coding attempts.
-If either limit is exceeded, the command finishes the output and fails without a report. Reject incomplete reports.
-The run clock includes encoder creation, input, output and drain. It excludes report serialization.
-The peak queue counts submissions without a returned packet.
-Match sources by generation and display index. Packets returned together by `reconfigure` have one receipt time.
-A nonnegative `show_slot` identifies show-existing output.
+After drain, the observer checks the staged counts before it writes to standard error. It holds up to 4096 inputs and 4096 coding attempts.
+If the run exceeds either limit, the command finishes the output and fails without a report. Reject incomplete reports.
+The run clock covers encoder creation, input, output and drain. It excludes report serialization.
+With `--two-pass`, the clock excludes the first pass. Use an external timer for both passes.
+The peak queue counts submissions without a returned packet. Packets from one `reconfigure` call share one receipt time.
+Match sources by generation and display index. A nonnegative `show_slot` identifies show-existing output.
 Match attempts by generation, coding index and retry. A retry or TIP output replaces the normal tree.
+`primary_slot` identifies the planned reference slot (−1 if absent). The frame can still start with default CDFs.
 Charge each attempt, including hidden frames. Count only `Committed` as output blocks.
 
 The run fractions use all fresh leaf searches and cache hits, including chroma-only leaves and discarded partitions.
 They measure entry to staged inter, multiple choices, permitted palette, motion and fresh search.
 Use `CapacityBlocks` to find full lists with proposals left. Check the legality of each alternative separately.
-Compare actual palette, copy and motion searches separately from eligibility.
-The setup time covers motion search construction and the block vector index.
+Separate eligibility from search counts. Setup time includes motion search construction and the block vector index.
 
 Choice arrays use intra, palette, IntraBC, near, new, global, compound, skip and warp order.
 For staged search (`fast_md = 1`), `Generated` counts proposals before class ranking.

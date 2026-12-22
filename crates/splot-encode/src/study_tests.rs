@@ -54,7 +54,7 @@ fn run(
     (packets, encoder.study, trace)
 }
 
-fn check_attempts(study: &Study, trace: &DecisionTrace, packets: &[Packet]) {
+fn check_attempts(study: &mut Study, trace: &DecisionTrace, packets: &[Packet]) {
     assert_eq!(trace.status, DecisionTraceStatus::Complete);
     let mut attempts = study.attempts.iter();
     let mut reported = 0;
@@ -129,7 +129,7 @@ fn observation_preserves_packets_hashes_and_trace_on_different_schedules() {
         let (actual, study, events) = run(&cfg, Some(scope), batch, capture);
         assert!(expected == actual, "{scope:?} {threads}");
         assert!(samples == decode(&bytes(&actual)));
-        let study = study.unwrap();
+        let mut study = study.unwrap();
         assert_eq!(study.received, 10);
         if scope == Scope::Legacy {
             assert!(study.attempts.iter().all(|a| a.work.is_none()));
@@ -138,7 +138,7 @@ fn observation_preserves_packets_hashes_and_trace_on_different_schedules() {
         if capture {
             assert_eq!(trace, events);
         }
-        check_attempts(&study, trace.as_ref().unwrap(), &actual);
+        check_attempts(&mut study, trace.as_ref().unwrap(), &actual);
         let seen = |metric: Metric| {
             study.attempts.iter().any(|a| {
                 a.work.as_ref().unwrap().1.events[metric as usize].is_some_and(|(_, n)| n > 0)
@@ -171,8 +171,8 @@ fn extended_partitions_charge_cached_evaluations_separately_from_fresh_trials() 
         ("ext_three_way_margin".into(), "255".into()),
     ];
     let (packets, study, trace) = run(&cfg, Some(Scope::Observe), 3, true);
-    let study = study.unwrap();
-    check_attempts(&study, &trace.unwrap(), &packets);
+    let mut study = study.unwrap();
+    check_attempts(&mut study, &trace.unwrap(), &packets);
     assert!(study.attempts.iter().any(|a| {
         let (setup, counts) = a.work.as_deref().unwrap();
         setup.fast_md == 1 && counts.get(Metric::Reused) > 0
@@ -192,8 +192,8 @@ fn chroma_only_searches_count_as_fresh_leaves_without_motion() {
     .into();
     let (packets, study, trace) = run(&cfg, Some(Scope::Observe), 1, true);
     let trace = trace.unwrap();
-    let study = study.unwrap();
-    check_attempts(&study, &trace, &packets);
+    let mut study = study.unwrap();
+    check_attempts(&mut study, &trace, &packets);
     assert!(
         trace
             .events
@@ -230,8 +230,8 @@ fn rejected_split_trials_distinguish_unsupported_choices_from_coding_errors() {
         worker.split_trial(LeafChoice::DC, &result);
     }
     drop(worker);
-    let counts = frame.counts.lock().unwrap();
-    counts.staged(&mut Vec::new()).unwrap();
+    let mut counts = frame.counts.lock().unwrap();
+    counts.finish_staged().unwrap();
     assert_eq!(counts.get(Metric::SplitTrial), 4);
     assert_eq!(counts.get(Metric::Unsupported), 2);
     assert_eq!(counts.get(Metric::CodingFailure), 1);
@@ -307,10 +307,10 @@ fn low_buffer() -> Config {
 #[test]
 fn retries_charge_work_and_only_final_trees_reach_the_packets() {
     let (packets, study, trace) = run(&low_buffer(), Some(Scope::Observe), 1, true);
-    let study = study.unwrap();
+    let mut study = study.unwrap();
     assert!(study.attempts.iter().any(|a| a.recoded));
     assert!(study.attempts.iter().any(|a| !a.plan.show_frame));
-    check_attempts(&study, &trace.unwrap(), &packets);
+    check_attempts(&mut study, &trace.unwrap(), &packets);
 }
 
 #[test]
@@ -347,9 +347,9 @@ fn tip_replaces_the_normal_tree() {
         ("tip_refinemv".to_owned(), "false".to_owned()),
     ];
     let (packets, study, trace) = run(&cfg, Some(Scope::Observe), 1, true);
-    let study = study.unwrap();
+    let mut study = study.unwrap();
     assert!(study.attempts.iter().any(|a| a.tip));
-    check_attempts(&study, &trace.unwrap(), &packets);
+    check_attempts(&mut study, &trace.unwrap(), &packets);
 }
 
 #[test]
@@ -432,7 +432,7 @@ fn a_full_report_does_not_interrupt_drain_or_the_next_sequence() {
         encoder.flush().unwrap();
         assert!(encoder.receive_packet().unwrap().is_some());
         assert!(encoder.receive_packet().unwrap().is_none());
-        let study = encoder.study.unwrap();
+        let mut study = encoder.study.unwrap();
         assert!(study.sources.len() <= limit && study.attempts.len() <= limit);
         let mut output = Vec::new();
         let error = study.write(&mut output).unwrap_err();
@@ -460,4 +460,38 @@ fn reject_incomplete_or_duplicate_receipts_without_overwriting_the_first_time() 
             .to_string()
             .contains("source frame")
     );
+}
+
+#[test]
+fn report_rejects_bad_counts_in_the_last_attempt_before_writing() {
+    let (_, study, _) = run(&config(), Some(Scope::Observe), 1, false);
+    let mut study = study.unwrap();
+    let (setup, counts) = study
+        .attempts
+        .last_mut()
+        .unwrap()
+        .work
+        .as_deref_mut()
+        .unwrap();
+    assert_eq!(setup.fast_md, 1);
+    counts.add(Metric::Blocks, 1);
+    let mut output = Vec::new();
+    let error = study.write(&mut output).unwrap_err();
+    assert!(error.to_string().contains("staged search counts"));
+    assert!(output.is_empty());
+}
+
+#[test]
+fn report_names_the_planned_slot_even_with_default_cdfs() {
+    let mut cfg = config();
+    cfg.preset_overrides = ["cdf_carry", "primary_default_cdfs"]
+        .map(|field| (field.to_owned(), "true".to_owned()))
+        .into();
+    let (packets, study, _) = run(&cfg, Some(Scope::Observe), 1, false);
+    assert_eq!(packets, run(&cfg, None, 1, false).0);
+    let mut output = Vec::new();
+    study.unwrap().write(&mut output).unwrap();
+    let rows = String::from_utf8(output).unwrap();
+    assert!(rows.contains(r#""primary_slot":0"#));
+    assert!(!rows.contains(r#""primary":"#));
 }

@@ -37,7 +37,8 @@ impl Scope {
             }
             Scope::Candidate => matches!(
                 metric,
-                Metric::InterShortlist
+                Metric::Preselection
+                    | Metric::InterShortlist
                     | Metric::Multiple
                     | Metric::CapacityBlocks
                     | Metric::ZeroSatd
@@ -92,6 +93,7 @@ impl Scope {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Metric {
+    Preselection,
     Blocks,
     Reused,
     ReuseUnsupported,
@@ -180,7 +182,7 @@ impl Counts {
         self.events[metric as usize].map_or(0, |(_, n)| n)
     }
 
-    fn staged(&self, out: &mut impl Write) -> io::Result<()> {
+    fn finish_staged(&mut self) -> io::Result<()> {
         let n = |stage: Stage| self.choices[stage as usize].iter().sum::<u64>();
         let removed = [
             Metric::Margin,
@@ -204,11 +206,9 @@ impl Counts {
         {
             return Err(io::Error::other("The staged search counts do not agree."));
         }
-        write!(
-            out,
-            r#","Preselection":{}"#,
-            n(Stage::Generated) - n(Stage::Shortlisted) - removed
-        )
+        let preselection = n(Stage::Generated) - n(Stage::Shortlisted) - removed;
+        self.events[Metric::Preselection as usize] = Some((Metric::Preselection, preselection));
+        Ok(())
     }
 
     fn emit(&self, out: &mut impl Write, replaced: bool) -> io::Result<()> {
@@ -398,7 +398,8 @@ impl FrameWork {
 #[derive(Debug)]
 pub(crate) struct Setup {
     role: crate::preset::FrameKind,
-    primary: Option<u32>,
+    /// Planned reference slot. A frame can keep this slot and start with default CDFs.
+    primary_slot: Option<u32>,
     refs: Vec<u32>,
     screen: bool,
     integer_mv: bool,
@@ -417,7 +418,7 @@ pub(crate) struct Setup {
 impl Setup {
     pub(crate) fn new(
         core: &splot_core::headers::frame::FrameHeaderCore,
-        primary: Option<u32>,
+        primary_slot: Option<u32>,
         inputs: &crate::fast_md::FastMdInputs<'_>,
         (bv_index, motion_setup_ns): (bool, u128),
         single_pass: bool,
@@ -426,7 +427,7 @@ impl Setup {
         let inter = core.inter.as_ref();
         Self {
             role: inputs.context.frame,
-            primary,
+            primary_slot,
             refs: inter.map_or_else(Vec::new, |i| i.ref_frame_idx.to_vec()),
             screen: inter
                 .and_then(|i| i.allow_screen_content_tools)
@@ -459,9 +460,9 @@ impl Setup {
     fn emit(&self, out: &mut impl Write) -> io::Result<()> {
         write!(
             out,
-            r#","role":"{:?}","primary":{},"refs":{:?},"screen":{},"integer_mv":{},"ibc":{},"warp":{},"palette":{},"bv_index":{},"motion_setup_ns":{},"hash_index":{},"pyramid":{},"fast_md":{},"single_pass":{},"wavefront_tiles":{}"#,
+            r#","role":"{:?}","primary_slot":{},"refs":{:?},"screen":{},"integer_mv":{},"ibc":{},"warp":{},"palette":{},"bv_index":{},"motion_setup_ns":{},"hash_index":{},"pyramid":{},"fast_md":{},"single_pass":{},"wavefront_tiles":{}"#,
             self.role,
-            self.primary.map_or(-1, i64::from),
+            self.primary_slot.map_or(-1, i64::from),
             self.refs,
             self.screen,
             self.integer_mv,
@@ -652,7 +653,7 @@ impl Study {
         self.retry = if recoded { self.retry + 1 } else { 0 };
     }
 
-    pub(crate) fn write(&self, out: &mut impl Write) -> io::Result<()> {
+    pub(crate) fn write(&mut self, out: &mut impl Write) -> io::Result<()> {
         let elapsed = self.start.elapsed().as_nanos();
         if let Some(reason) = self.failure {
             return Err(io::Error::other(reason));
@@ -661,6 +662,17 @@ impl Study {
             return Err(io::Error::other(
                 "Drain the encoder before you write the search report.",
             ));
+        }
+        if matches!(self.scope, Scope::Candidate | Scope::Observe) {
+            for (setup, counts) in self
+                .attempts
+                .iter_mut()
+                .filter_map(|a| a.work.as_deref_mut())
+            {
+                if setup.fast_md == 1 {
+                    counts.finish_staged()?;
+                }
+            }
         }
         write!(
             out,
@@ -744,9 +756,6 @@ impl Study {
             )?;
             if let Some(work) = &a.work {
                 work.0.emit(out)?;
-                if work.0.fast_md == 1 && matches!(self.scope, Scope::Candidate | Scope::Observe) {
-                    work.1.staged(out)?;
-                }
                 work.1.emit(out, a.recoded || a.tip)?;
             }
             writeln!(out, "}}")?;
