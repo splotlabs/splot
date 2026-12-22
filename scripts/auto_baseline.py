@@ -5,6 +5,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -213,38 +214,74 @@ def events(path, frames):
     return timing, rows
 
 
-def packet_quality(path, source, clip, frames, host, binaries, work):
-    recon, raw = work / "recon.y4m", work / "avm.yuv"
-    stock, avm = binaries["before"], binaries["avmdec"]
-    log = work / "verify.log"
-    measure([stock, "validate", "--strict", "--summary-only", path], host, log)
-    measure([avm, "--threads=1", "--rawvideo", "-o", raw, path], host, log)
-    measure([stock, "decode", path, "--threads", str(host["worker_count"]),
-             "--output-format", "y4m", "-o", recon], host, log)
-    length = corpus.frame_bytes(clip)
-    with raw.open("rb") as oracle, recon.open("rb") as output:
-        fields = output.readline().split()
+@contextmanager
+def save_record(stream, record):
+    try:
+        yield
+    except BaseException as error:
+        record.update(status="failed", failure=type(error).__name__)
+        raise
+    finally:
+        stream.write(compact(record) + "\n")
+        stream.flush()
+
+
+def verify(clip, identity, settings, host, work, checks):
+    preset = identity["preset"]
+    source = identity["input"] + ".y4m"
+    path = f"p{preset}.ivf"
+    raw, recon = work / "avm.yuv", work / "recon.y4m"
+
+    @contextmanager
+    def check(phase, argv, mode=None, **data):
+        record = dict(identity, run_id=f"{identity['run_id']}-{phase}", phase=phase, argv=argv,
+                      report=mode, status="passed", **data)
+        with save_record(checks, record):
+            measure(argv, host, work / f"{phase}.log", mode, cwd=work)
+            yield record
+
+    with check("strict", ["./splot-before", "validate", "--strict", "--summary-only", path]):
+        pass
+    with check("avm", ["./avmdec", "--threads=1", "--rawvideo", "-o", raw.name, path]) as row:
+        reconstruction = row["reconstruction_sha256"] = corpus.digest(raw)
+    with check("decode", ["./splot-before", "decode", path, "--threads", str(identity["threads"]),
+                          "--output-format", "y4m", "-o", recon.name]):
         width, height = clip["size"]
-        if (fields[0] != b"YUV4MPEG2" or f"W{width}".encode() not in fields
-                or f"H{height}".encode() not in fields or (b"C420p10" in fields) != (clip["format"] == "420p10")):
-            raise ValueError("The decoded Y4M format differs from the source.")
-        for i in range(frames):
-            if corpus.read_frame(output, length) != oracle.read(length):
-                raise ValueError(f"Splot and AVM output differ at frame {i}.")
-        if output.read(1) or oracle.read(1):
-            raise ValueError("The decoder output contains extra samples.")
-    reconstruction = corpus.digest(raw)
+        length = corpus.frame_bytes(clip)
+        with raw.open("rb") as oracle, recon.open("rb") as output:
+            fields = output.readline().split()
+            if (not fields or fields[0] != b"YUV4MPEG2" or f"W{width}".encode() not in fields
+                    or f"H{height}".encode() not in fields or (b"C420p10" in fields) != (clip["format"] == "420p10")):
+                raise ValueError("The decoded Y4M format differs from the source.")
+            for i in range(identity["frames"]):
+                if corpus.read_frame(output, length) != oracle.read(length):
+                    raise ValueError(f"Splot and AVM output differ at frame {i}.")
+            if output.read(1) or oracle.read(1):
+                raise ValueError("The decoder output contains extra samples.")
     raw.unlink()
     model = "vmaf_4k_v0.6.1" if width >= 3840 else "vmaf_v0.6.1"
     result = work / "scores.json"
-    measure(["vmaf", "-r", source, "-d", recon, "-m", f"version={model}", "--feature", "float_ms_ssim",
-             "--feature", "psnr=enable_mse=true", "--threads", "1", "--json", "--quiet", "-o", result], host, log)
-    report = json.loads(result.read_text())
+    with check("quality", ["vmaf", "-r", source, "-d", recon.name, "-m", f"version={model}",
+                           "--feature", "float_ms_ssim", "--feature", "psnr=enable_mse=true", "--threads", "1",
+                           "--json", "--quiet", "-o", result.name]):
+        report = json.loads(result.read_text())
+        if (report["version"] != "3.2.0"
+                or [r["frameNum"] for r in report["frames"]] != list(range(identity["frames"]))):
+            raise ValueError("Check the libvmaf version and the number of frames.")
+        quality = scores(clip, [r["metrics"] for r in report["frames"]])
     recon.unlink()
-    if report["version"] != "3.2.0" or [row["frameNum"] for row in report["frames"]] != list(range(frames)):
-        raise ValueError("Check the libvmaf version and the number of frames.")
-    return dict(reconstruction_sha256=reconstruction, model=model, avm_equal=True,
-                **scores(clip, [r["metrics"] for r in report["frames"]]))
+    stream, verified = work / "run.ivf", work / "checked.yuv"
+    mode = "observe" if preset == 6 else "legacy"
+    with check("hash-encode", ["./splot-probe", "encode", source, "--preset", str(preset), *settings,
+                               "--frame-hash", "frame", "-o", stream.name], mode) as row:
+        digest = row["hash_stream_sha256"] = corpus.digest(stream)
+    with check("hash-verify", ["./avmdec", "--threads=1", "--verify=fatal", "--rawvideo", "-o",
+                               verified.name, stream.name], hash_stream_sha256=digest):
+        if corpus.digest(verified) != reconstruction:
+            raise ValueError(f"The encoder hash check changed the P{preset} reconstruction.")
+    stream.unlink()
+    verified.unlink()
+    return dict(reconstruction_sha256=reconstruction, model=model, avm_equal=True, hash_stream_sha256=digest, **quality)
 
 
 def scores(clip, metrics):
@@ -437,14 +474,14 @@ def provenance(args, manifest, binaries, host):
                 simd_policy="auto", timestamp=datetime.now(timezone.utc).isoformat())
 
 
-def batch(args, manifest, binaries, host, work, samples, frames):
+def batch(args, manifest, binaries, host, work, samples, frames, checks):
     clip = manifest["train"][args.input]
     source = args.media / f"{args.input}.y4m"
     count = manifest["frames"]
     stream = work / "run.ivf"
     log = work / "encode.log"
-    for binary in ("before", "after", "probe"):
-        (work / binary).symlink_to(binaries[binary])
+    for binary, path in binaries.items():
+        (work / (binary if binary == "avmdec" else "splot-" + binary)).symlink_to(path)
     (work / source.name).symlink_to(source.resolve())
     identity = {"input": args.input, "input_sha256": clip["sha256"], "title": clip["title"], "class": clip["class"],
                 "threads": args.threads, "crf": args.crf, "frames": count, "graph": "continuous",
@@ -457,13 +494,14 @@ def batch(args, manifest, binaries, host, work, samples, frames):
     variants = list(schedule(args.case))
     if args.profile:
         variants.extend((-1, spec) for spec in commands(args.case)[:-1])
+    batch_id = f"{args.case}-{args.input}-t{args.threads}-q{args.crf}-r{args.repeat}"
     for index, (pair, (name, binary, preset)) in enumerate(variants):
         mode = ("observe" if name == "observe" else "legacy") if binary == "probe" else None
-        run_id = f"{args.case}-{args.input}-t{args.threads}-q{args.crf}-r{args.repeat}-{index}"
-        argv = [f"./{binary}", "encode", source.name, "--preset", str(preset), *settings, "-o", stream.name]
+        run_id = f"{batch_id}-{index}"
+        argv = [f"./splot-{binary}", "encode", source.name, "--preset", str(preset), *settings, "-o", stream.name]
         record = dict(identity, run_id=run_id, pair=pair, order=index, variant=name, preset=preset, report=mode,
                       argv=argv, status="profile" if pair < 0 else "warm" if pair == 0 else "timed")
-        try:
+        with save_record(samples, record):
             if pair < 0:
                 record.update(profile(argv, mode, work))
             else:
@@ -489,41 +527,26 @@ def batch(args, manifest, binaries, host, work, samples, frames):
             if preset not in outputs:
                 copy = work / f"p{preset}.ivf"
                 copy.hardlink_to(stream)
-                outputs[preset] = digest, copy
-            elif digest != outputs[preset][0]:
+                outputs[preset] = digest
+            elif digest != outputs[preset]:
                 raise ValueError(f"The {name} packet bytes changed at P{preset}.")
             if pair >= 0:
-                decode = [binaries["before"], "decode", stream, "--output-format", "raw",
+                decode = ["./splot-before", "decode", stream.name, "--output-format", "raw",
                           "--threads", str(args.threads), "-o", "-"]
-                cost = measure(decode, host, work / "decode.log", monitor=True)
+                record["decode_argv"] = decode
+                cost = measure(decode, host, work / "decode.log", cwd=work, monitor=True)
                 record.update(decode_ns=cost["process_ns"], decode_activity=cost["activity"])
                 end_context = snapshot(host)
                 record["snapshots"] = [start_context, end_context]
                 start_context = end_context
             stream.unlink()
-        except BaseException as error:
-            record.update(status="failed", failure=type(error).__name__)
-            raise
-        finally:
-            records.append(record)
-            samples.write(compact(record) + "\n")
-            samples.flush()
+        records.append(record)
         print(run_id, record["status"], name, record.get("process_ns", "-"), flush=True)
 
     scores_by_preset = {}
-    for preset, (digest, output) in outputs.items():
-        quality = packet_quality(output, source, clip, count, host, binaries, work)
-        check = [binaries["probe"], "encode", source, "--preset", str(preset), *settings,
-                 "--frame-hash", "frame", "-o", stream]
-        measure(check, host, log, "observe" if preset == 6 else "legacy")
-        verified = work / "checked.yuv"
-        measure([binaries["avmdec"], "--threads=1", "--verify=fatal", "--rawvideo", "-o", verified, stream],
-                host, work / "verify.log")
-        if corpus.digest(verified) != quality["reconstruction_sha256"]:
-            raise ValueError(f"The encoder hash check changed the P{preset} reconstruction.")
-        scores_by_preset[preset] = dict(quality, hash_stream_sha256=corpus.digest(stream), ivf_sha256=digest)
-        stream.unlink()
-        verified.unlink()
+    for preset, digest in outputs.items():
+        stream_id = dict(identity, run_id=f"{batch_id}-p{preset}", preset=preset, ivf_sha256=digest)
+        scores_by_preset[preset] = verify(clip, stream_id, settings, host, work, checks)
     for record in records:
         record.update(scores_by_preset[record["preset"]])
     return records
@@ -557,9 +580,10 @@ def main():
     root.mkdir(parents=True)
     (root / "run.json").write_text(json.dumps(info, indent=2, allow_nan=False) + "\n")
     raw = root / "samples.jsonl"
-    with tempfile.TemporaryDirectory(dir=root) as work, raw.open("w") as samples, (root / "frames.jsonl").open("w") as frames:
+    with (tempfile.TemporaryDirectory(dir=root) as work, raw.open("w") as samples,
+          (root / "frames.jsonl").open("w") as frames, (root / "validation.jsonl").open("w") as checks):
         try:
-            records = batch(args, manifest, binaries, host, Path(work), samples, frames)
+            records = batch(args, manifest, binaries, host, Path(work), samples, frames, checks)
         except BaseException:
             for log in Path(work).glob("*.log"):
                 shutil.copyfile(log, root / log.name)

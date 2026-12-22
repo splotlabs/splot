@@ -147,12 +147,12 @@ Set `BIN` to an absolute directory outside the build trees. Store each release b
 ```sh
 # Base checkout
 cargo fast
-cp target/release/splot "$BIN/before"
+cp target/release/splot "$BIN/splot-before"
 # Candidate checkout
 cargo fast
-cp target/release/splot "$BIN/after"
+cp target/release/splot "$BIN/splot-after"
 cargo fast --features splot-encode/search-observer --target-dir target/search-observer
-cp target/search-observer/release/splot "$BIN/probe"
+cp target/search-observer/release/splot "$BIN/splot-probe"
 ```
 
 Set `BASE` and `HEAD` to full commit IDs. Both candidate builds must use `HEAD` with the observer feature available.
@@ -161,7 +161,7 @@ Set `MEDIA` to the prepared input directory. Use the pinned AVM build and libvma
 ```sh
 python3 scripts/auto_baseline.py --case observer --input call --crf 30 --threads 1 \
   --media "$MEDIA" --avmdec "$AVMDEC" --base "$BASE" --head "$HEAD" \
-  --before "$BIN/before" --after "$BIN/after" --probe "$BIN/probe" --output target/observer-call-t1-q30
+  --before "$BIN/splot-before" --after "$BIN/splot-after" --probe "$BIN/splot-probe" --output target/observer-call-t1-q30
 ```
 
 Use `--case baseline` for P5, P6, P7 and observe-only P6. Run the full manifest grid at 1 and 10 threads.
@@ -174,6 +174,7 @@ The probe also times encoder creation through drain. Its legacy mode supplies st
 The runner links the binaries and input in a temporary directory. It uses the recorded relative arguments there.
 It checks packets and plans for each preset. Only the P6 observe runs check repeated search counts.
 The runner compares each reconstruction with AVM. It adds hashes in a separate encode for fatal verification.
+The file `validation.jsonl` gives the arguments, preset, phase and outcome of each check. Keep failed batches.
 Inspect `summary.json` and the raw records. Repeat an unstable batch once with `--repeat 1` in a new directory. Keep both sets.
 
 ### Results template

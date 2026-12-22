@@ -10,6 +10,7 @@ import json
 import math
 from pathlib import Path
 import struct
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -35,9 +36,10 @@ class Records(unittest.TestCase):
         binaries = dict.fromkeys(("before", "after", "probe"), tool.resolve())
         samples = io.StringIO()
         with patch.object(baseline, "snapshot", return_value={}), self.assertRaises(RuntimeError):
-            baseline.batch(args, baseline.corpus.catalog(), binaries, {}, self.path, samples, io.StringIO())
+            baseline.batch(args, baseline.corpus.catalog(), binaries, {}, self.path, samples, io.StringIO(), io.StringIO())
         sample = json.loads(samples.getvalue())
         self.assertEqual(sample["status"], "failed")
+        self.assertEqual(sample["argv"][0], "./splot-before")
         self.assertEqual(sample["argv"], (self.path / "encode.log").read_text().splitlines())
         self.assertNotIn(str(media), samples.getvalue())
 
@@ -54,19 +56,61 @@ class Records(unittest.TestCase):
                   patch.object(baseline, "schedule", return_value=[(pair, variant)]),
                   patch.object(baseline, "profile" if pair < 0 else "measure", side_effect=KeyboardInterrupt),
                   self.assertRaises(KeyboardInterrupt)):
-                baseline.batch(args, baseline.corpus.catalog(), binaries, {}, work, samples, io.StringIO())
+                baseline.batch(args, baseline.corpus.catalog(), binaries, {}, work, samples, io.StringIO(), io.StringIO())
             sample = json.loads(samples.getvalue())
             self.assertEqual((sample["status"], sample["failure"]), ("failed", "KeyboardInterrupt"))
 
     def test_measure_samples_activity_and_excludes_the_child(self):
-        tools = "123 95.0 /bin/splot\n124 90.0 /bin/rustc\n125 2.0 /bin/splot"
+        tools = ("123 95.0 splot-before\n124 90.0 /bin/rustc\n125 2.0 /bin/splot\n126 10.0 splot-probe\n"
+                 "127 15.0 splot-after\n128 20.0 probe\n129 30.0 before\n130 50.0 after")
         with patch.object(baseline, "command", return_value=tools):
-            self.assertEqual(baseline.competing_jobs(123), 1)
-            self.assertEqual(baseline.competing_jobs(), 2)
-        with patch.object(baseline, "competing_jobs", return_value=1):
-            cost = baseline.measure(["sleep", "0.1"], {}, self.path, monitor=True)
+            self.assertEqual(baseline.competing_jobs(123), 3)
+            self.assertEqual(baseline.competing_jobs(), 4)
+
+        ready = self.path.with_name("sampled")
+
+        def signal(pid):
+            ready.touch()
+            return 1
+
+        wait = ("import os, sys, time\n"
+                "end = time.monotonic() + 10\n"
+                "while not os.path.exists(sys.argv[1]):\n"
+                "    if time.monotonic() > end: sys.exit(1)\n"
+                "    time.sleep(0.01)")
+        with patch.object(baseline, "competing_jobs", side_effect=signal):
+            cost = baseline.measure([sys.executable, "-c", wait, ready], {}, self.path, monitor=True)
         self.assertEqual(cost["activity"][0]["concurrent"], 1)
         self.assertLess(cost["activity"][0]["offset_ns"], cost["process_ns"])
+
+    def test_reconstruction_failure_reports_preset_and_phase(self):
+        clip = {"format": "420jpeg", "size": [2, 2], "class": "camera"}
+        identity = dict(run_id="call-p6", input="call", frames=1, threads=1, preset=6, ivf_sha256="hash")
+        for stage, error in (("hash-encode", KeyboardInterrupt), ("hash-verify", RuntimeError),
+                             ("hash-verify", ValueError)):
+            with self.subTest(stage=stage, error=error):
+                checks = io.StringIO()
+                (self.path.parent / "avm.yuv").write_bytes(bytes(6))
+                (self.path.parent / "recon.y4m").write_bytes(b"YUV4MPEG2 W2 H2\nFRAME\n" + bytes(6))
+                (self.path.parent / "scores.json").write_text('{"version":"3.2.0","frames":[{"frameNum":0,"metrics":{}}]}')
+                (self.path.parent / "run.ivf").touch()
+                (self.path.parent / "checked.yuv").write_bytes(b"different")
+
+                def measure(argv, host, log, *args, **kwargs):
+                    flag = "--frame-hash" if stage == "hash-encode" else "--verify=fatal"
+                    if error != ValueError and flag in argv:
+                        raise error
+
+                with patch.object(baseline, "measure", side_effect=measure), self.assertRaises(error):
+                    baseline.verify(clip, identity, [], {}, self.path.parent, checks)
+                rows = [json.loads(line) for line in checks.getvalue().splitlines()]
+                self.assertEqual(len(rows), 5 if stage == "hash-encode" else 6)
+                self.assertEqual(len({r["run_id"] for r in rows}), len(rows))
+                self.assertTrue(all(r["status"] == "passed" for r in rows[:-1]))
+                last = rows[-1]
+                self.assertEqual((last["preset"], last["phase"], last["status"], last["failure"]),
+                                 (6, stage, "failed", error.__name__))
+                self.assertNotIn(str(self.path.parent), checks.getvalue())
 
     def test_payload_excludes_headers_and_rejects_truncation_or_an_extra_packet(self):
         data = b"DKIF\x00\x00\x20\x00AV02" + bytes(20) + struct.pack("<IQ", 3, 0) + b"abc"
