@@ -28,9 +28,8 @@ cargo xtask fuzz --time 30
 cargo xtask ci
 ```
 
-`cargo xtask fuzz` requires nightly and `cargo-fuzz`. A command fails when a
-tool that it needs is missing. CI runs registered fuzz-target smoke jobs
-separately.
+`cargo xtask fuzz` requires nightly and `cargo-fuzz`; a missing tool fails the
+command. CI runs registered fuzz-target smoke jobs separately.
 
 ## Auto experiment v1 (ENC-PERF-HARNESS)
 
