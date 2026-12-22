@@ -88,7 +88,7 @@ test_fns! {
         let u = common::temporal_units(SUBPEL);
         assert_eq!(dec.send_data(&[&u[0][..25], &u[1][2..]].concat(), DataProps::default().with_user_data(18)).unwrap(), SendStatus::Accepted);
         dec.drain();
-        assert!(matches!(dec.get_picture(), Err(DecodeError::UnsupportedFeature { unsupported: u }) if u.reason() == "missing_random_access_frame"));
+        assert!(matches!(dec.get_picture(), Err(DecodeError::MalformedSource { issue }) if issue.rule_id() == Some("missing_random_access_frame")));
         let r = cap.take().unwrap();
         assert!(r.status == St::DecodeFailed && r.prediction.is_none());
     }

@@ -395,6 +395,21 @@ impl DecodeSourceIssue {
     fn_items! {
         const fn new(kind: DecodeSourceIssueKind, rule_id: Option<&'static str>, spec_section: Option<&'static str>, offset: Option<ByteOffset>, frame_index: Option<usize>, message: String) -> Self => Self { kind, rule_id, spec_section, offset, frame_index, message };
     }
+    pub(crate) const fn unit_rule(
+        rule_id: &'static str,
+        offset: Option<ByteOffset>,
+        spec: &'static str,
+        msg: String,
+    ) -> Self {
+        Self::new(
+            DecodeSourceIssueKind::FrameUnitConformanceError,
+            Some(rule_id),
+            Some(spec),
+            offset,
+            None,
+            msg,
+        )
+    }
     issue_ctors! { sequence_header_parse => SequenceHeaderParseError; sequence_header_conformance => SequenceHeaderConformanceError; obu_payload_parse => ObuPayloadParseError; tile_payload => TilePayloadParseError; }
     issue_ctors! { framed frame_header_conformance => FrameHeaderConformanceError; frame_unit_conformance => FrameUnitConformanceError; }
     pub_getters! {

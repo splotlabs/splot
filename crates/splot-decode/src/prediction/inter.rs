@@ -97,7 +97,6 @@ const SPEC_FRAME_HEADER_INFO_SEMANTICS: &str = "6.17.2";
 const SPEC_TILE_GROUP: &str = "5.19";
 const SPEC_MODE_INFO: &str = "5.20.7.6";
 const SPEC_MV: &str = "7.11";
-const SPEC_MC: &str = "7.13.3.18";
 const SPEC_TIP_TEMPORAL_SCALE: &str = "7.10.1";
 const ROW_LISTS: usize = 8;
 const _: () = assert!(ReferenceSlot::MAX_SLOTS <= u16::BITS as usize);
@@ -1031,7 +1030,7 @@ inter_fns! {
         }
         Ok(())
     };
-    fn validate_frame_header_parse_status(
+    pub(crate) fn validate_frame_header_parse_status(
         core: &FrameHeaderCore, offset: ByteOffset, frame_index: Option<usize>,
         truncated_message: &'static str, unsupported_message: &'static str,
     ) -> Result<()> => {

@@ -20,7 +20,7 @@ use splot_recon::{CurrentFrameWorkspace, DecodedFrameInfo, PlaneId, PlaneSize, R
 
 use super::inflight::{FrameSlotWriter, RefFrameSlot};
 use crate::error::{DecodeError, Result};
-use crate::pipeline::unsupported;
+use crate::pipeline::invariant;
 use crate::support::decode_buffers::DecodeBuffers;
 
 const UNCLAIMED: usize = usize::MAX;
@@ -648,9 +648,9 @@ def_fns! {
         prefix_rows(layout)
     };
     #[inline] fn taken_workspace() -> DecodeError =>
-        unsupported("decoded_frame_progress_taken", None, "internal invariant violation: a pending frame's filtered workspace was read after the freeze took it");
+        invariant("a pending frame's filtered workspace was read after the freeze took it");
     #[inline] fn live_direct_lease() -> DecodeError =>
-        unsupported("decoded_frame_progress_live_direct_lease", None, "internal invariant violation: a pending frame froze while a filter stripe still owned its direct destination");
+        invariant("a pending frame froze while a filter stripe still owned its direct destination");
 }
 
 #[cfg(test)]

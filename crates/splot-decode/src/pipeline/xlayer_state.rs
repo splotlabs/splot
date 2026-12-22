@@ -28,7 +28,7 @@ use super::output_effects::{
 };
 use super::output_schedule::OutputScheduler;
 use super::stream_schedule::{key_frame_activation, mfh_sequence_association};
-use super::{unsupported_at, unsupported_feature_at};
+use super::{invariant, nonconforming, unsupported_feature_at};
 use crate::bitstream::ops_plan::validate_ops_semantics;
 use crate::bitstream::stream_plan::DecodeSourceIssue;
 use crate::error::{DecodeError, Result};
@@ -89,10 +89,10 @@ impl InBandLongTermPrelude {
             self.validate_required_with(&core.ref_long_term_ids, off, |id, fidx| reference.retains_hidden_long_term_reference(id, fidx));
         pub(super) fn validate_required_with(&self, req_ids: &[u32], off: ByteOffset, mut retained: impl FnMut(u32, usize) -> bool) -> Result<()> => {
             if req_ids.is_empty() { return Ok(()); }
-            let err = |reason, msg| unsupported_feature_at(reason, off, msg, "7.3.9.1");
+            let err = |rule, msg| nonconforming(rule, off, msg, "7.3.9.1");
             for &id in req_ids {
                 if !self.frames.iter().any(|f| f.long_term_id == id) {
-                    return Err(err("random_access_long_term_reference_missing", "each ref_long_term_id must name a preceding in-band key frame in the random-access temporal unit"));
+                    return Err(unsupported_feature_at("random_access_long_term_reference_missing", off, "each ref_long_term_id must name a preceding in-band key frame in the random-access temporal unit", "7.3.9.1"));
                 }
                 if self.frames.iter().any(|f| f.long_term_id == id && !f.hidden) {
                     return Err(err("random_access_long_term_reference_visible", "in-band long-term reference key frames must disable immediate and implicit output"));
@@ -245,9 +245,9 @@ impl XLayerTable {
             if let Some(f) = &mut self.first && f.xlayer_id == xlayer { return Some(f); }
             self.rest.iter_mut().find(|l| l.xlayer_id == xlayer)
         };
-        fn missing_active_layer(off: ByteOffset) -> DecodeError => unsupported_at("missing_random_access_frame", off, "decode runtime requires an active extended layer");
-        pub(super) fn active(&self, xlayer: ExtendedLayerId, off: ByteOffset) -> Result<&XLayerState> => self.get(xlayer).ok_or_else(|| Self::missing_active_layer(off));
-        pub(super) fn active_mut(&mut self, xlayer: ExtendedLayerId, off: ByteOffset) -> Result<&mut XLayerState> => self.get_mut(xlayer).ok_or_else(|| Self::missing_active_layer(off));
+        fn missing_active_layer() -> DecodeError => invariant("a frame reached the decoder before its extended layer was active");
+        pub(super) fn active(&self, xlayer: ExtendedLayerId) -> Result<&XLayerState> => self.get(xlayer).ok_or_else(Self::missing_active_layer);
+        pub(super) fn active_mut(&mut self, xlayer: ExtendedLayerId) -> Result<&mut XLayerState> => self.get_mut(xlayer).ok_or_else(Self::missing_active_layer);
         #[expect(clippy::too_many_arguments)]
         pub(super) fn init_layer(
             &mut self, xlayer_id: ExtendedLayerId, prefix: &[ObuEnvelope<'_>], sequence: SequenceHeader,
@@ -590,7 +590,7 @@ impl XLayerTable {
             let (xlayer, mlayer) = (env.header.extended_layer_id, env.header.embedded_layer_id);
             if activate && !self.rest.is_empty() { self.global_lcr_group_change = Some(env.offset); }
             let layer = self.first.iter_mut().chain(&mut self.rest).find(|l| l.xlayer_id == xlayer)
-                .ok_or_else(|| unsupported_feature_at("missing_random_access_frame", env.offset, "frame requires an active extended layer", "7.4"))?;
+                .ok_or_else(Self::missing_active_layer)?;
             let mut out = layer.output_effect_state.finish_frame(mlayer);
             let msdo_stream = self.global.active_msdo.as_ref().is_some_and(|m| m.contains_xlayer(xlayer.get()));
             if let Some(atlas) = self.layer_atlases.get_mut(usize::from(xlayer.get())).and_then(Option::as_mut) {

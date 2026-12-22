@@ -8,15 +8,12 @@ use std::sync::Arc;
 
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::{BitDepthIdc, SequenceHeader};
-use splot_core::span::ByteOffset;
 use splot_core::types::{EmbeddedLayerId, ObuType};
 use splot_recon::{BitDepth, PlanePool};
 
 use super::frame_tasks::GrainTask;
-use super::{
-    DecodeSession, FrameStore, PipelineDecodedFrame, PipelineFrame, unsupported, unsupported_at,
-};
-use crate::error::Result;
+use super::{DecodeSession, FrameStore, PipelineDecodedFrame, PipelineFrame, invariant};
+use crate::error::{DecodeHeaderStateError, Result};
 use crate::output::film_grain::DisplayStorage;
 use crate::support::pipeline_limits::{checked_add, decoded_frame_storage_budget};
 use crate::{DecodeLimitName, DecodeOptions};
@@ -196,7 +193,7 @@ impl OutputScheduler {
 
 def_fns! {
     pub(super) fn missing_display_frame() -> crate::error::DecodeError =>
-        unsupported("displayed_frame_index_unavailable", None, "decode pipeline output ordering references a decoded frame that is unavailable");
+        invariant("the output order references a decoded frame that is unavailable");
     pub(super) fn charge_emitted_outputs(options: &DecodeOptions, frames: &FrameStore, emitted_count: usize, queue: &mut EmissionQueue<'_>, newly: &[usize]) -> Result<()> => {
         if !newly.is_empty() {
             let req = options.output_frame_limit().map_or(u64::MAX, std::num::NonZeroU64::get);
@@ -240,8 +237,8 @@ def_fns! {
     };
     pub(super) fn ensure_retained_frame_byte_limits(limits: crate::DecodeLimits, retained: u64, frame: &PipelineFrame) -> Result<u64> =>
         ensure_retained_frame_byte_limits_for_bytes(limits, retained, retained_decoded_frame_bytes(frame)?);
-    pub(super) fn ensure_retained_frame_byte_limits_for_core(limits: crate::DecodeLimits, retained: u64, core: &FrameHeaderCore, seq: &SequenceHeader, off: ByteOffset) -> Result<()> => {
-        let sz = core.frame_size.ok_or_else(|| unsupported_at("missing_frame_size_for_retained_limit", off, "decode pipeline requires parsed frame dimensions before charging retained decoded-frame bytes"))?;
+    pub(super) fn ensure_retained_frame_byte_limits_for_core(limits: crate::DecodeLimits, retained: u64, core: &FrameHeaderCore, seq: &SequenceHeader) -> Result<()> => {
+        let sz = core.frame_size.ok_or(DecodeHeaderStateError::MissingFrameSize)?;
         let bd = match seq.general.bit_depth_idc { BitDepthIdc::Eight => BitDepth::Eight, BitDepthIdc::Ten => BitDepth::Ten };
         let bytes = decoded_frame_storage_budget(sz, seq.general.chroma_format_idc, bytes_per_sample(bd))?.decoded_bytes;
         ensure_retained_frame_byte_limits_for_bytes(limits, retained, bytes)?;

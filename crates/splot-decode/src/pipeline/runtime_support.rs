@@ -10,9 +10,9 @@ use crate::DecodeLimitName;
 use crate::bitstream::stream_plan::DecodeSourceIssue;
 use crate::bitstream::tile_payload::{
     FrameCandidateTileBoundaryError as TileErr, FrameCandidateTileMalformed as TileMal,
-    FrameCandidateTileUnsupportedReason,
+    FrameCandidateTileUnsupportedReason, TilePayloadBoundaryError as Boundary,
 };
-use crate::error::{DecodeError, DecodeUnsupportedFeature, Result};
+use crate::error::{DecodeError, DecodeHeaderStateError, DecodeUnsupportedFeature, Result};
 use crate::support::pipeline_limits::decoded_frame_storage_budget;
 
 use super::bytes_per_sample;
@@ -21,21 +21,16 @@ const SPEC_SECTION: &str = "7.1";
 
 def_fns! {
     pub(super) fn decode_tile_boundary_error(error: TileErr, offset: ByteOffset) -> DecodeError => match error {
-        TileErr::Limit(source) => DecodeError::Limit { source },
-        TileErr::Malformed(mal) => unsupported(match mal {
-            TileMal::CandidateEnvelopeMismatch { field } => field.reason(),
-            TileMal::ObuSizeSmallerThanHeader { .. } => "obu_size_smaller_than_header",
-            TileMal::SourceRangeOutOfBounds { .. } => "source_range_out_of_bounds",
-            TileMal::TileGroupStructureIncomplete => "tile_group_structure_incomplete",
-            TileMal::TileGroupStructureInvalid => "tile_group_structure_invalid",
-            TileMal::TileGroupPayloadRangeInvalid => "tile_group_payload_range_invalid",
-            TileMal::TileGroupRangeInvalid { .. } => "tile_group_range_invalid",
-            TileMal::TileGroupPositionMismatch { .. } => "tile_group_position_mismatch",
-        }, None, "decode runtime could not derive a source-backed tile payload boundary"),
-        TileErr::MissingFact { .. } => unsupported("missing_tile_fact", None, "decode runtime requires complete parser-derived tile facts"),
+        TileErr::Limit(source) | TileErr::Boundary(Boundary::Limit(source)) => DecodeError::Limit { source },
+        TileErr::Malformed(TileMal::CandidateEnvelopeMismatch { .. } | TileMal::ObuSizeSmallerThanHeader { .. } | TileMal::SourceRangeOutOfBounds { .. }) =>
+            invariant("a planned tile group does not match its OBU"),
+        TileErr::Malformed(error) => malformed_tile_payload(offset, "5.19", error),
+        TileErr::Boundary(Boundary::Malformed(error)) => malformed_tile_payload(offset, "5.20.1", error),
+        TileErr::Boundary(Boundary::Symbol(error)) => malformed_tile_payload(offset, "5.20.1", error),
+        TileErr::MissingFact { fact } => invariant(fact),
         TileErr::Unsupported { reason: FrameCandidateTileUnsupportedReason::BackwardReferenceUpdate } =>
             unsupported_with_spec("backward_reference_update", Some(offset), "decode runtime requires active use_bru == 1 frames with bru_inactive == 0", "5.20.2.1"),
-        TileErr::Unsupported { .. } | TileErr::Boundary(_) => unsupported("unsupported_tile_boundary", None, "decode runtime requires source-backed tile work units"),
+        TileErr::Unsupported { .. } | TileErr::Boundary(Boundary::Unsupported(_) | Boundary::Cdf(_)) => invariant("a tile group reached the tile planner without a decodable frame header"),
     };
 
     pub(crate) fn ensure_runtime_limits(limits: crate::DecodeLimits, width: u32, height: u32, tile_payload_bytes: u64, bit_depth: BitDepth, chroma_format: ChromaFormatIdc) -> Result<()> => {
@@ -61,6 +56,16 @@ def_fns! {
         unsupported(reason, Some(byte_offset), message);
     pub(crate) fn unsupported_feature_at(reason: &'static str, byte_offset: ByteOffset, message: &'static str, spec_section: &'static str) -> DecodeError =>
         unsupported_with_spec(reason, Some(byte_offset), message, spec_section);
+    /// Input that parses but breaks the OBU order, an availability rule or a semantic constraint of `spec_section`.
+    pub(crate) fn nonconforming(rule_id: &'static str, byte_offset: impl Into<Option<ByteOffset>>, message: &str, spec_section: &'static str) -> DecodeError =>
+        DecodeError::MalformedSource { issue: DecodeSourceIssue::unit_rule(rule_id, byte_offset.into(), spec_section, message.to_owned()) };
+    /// An OBU that does not parse; syntax that the parser does not have yet stays an unsupported feature.
+    pub(crate) fn unparsable(byte_offset: ByteOffset, spec_section: &'static str, error: splot_core::Error) -> DecodeError => match error {
+        splot_core::Error::Unimplemented { feature } => unsupported_feature_at(feature, byte_offset, "the parser does not cover this syntax", spec_section),
+        error => DecodeError::MalformedSource { issue: DecodeSourceIssue::obu_payload_parse(byte_offset, spec_section, error.to_string()) },
+    };
+    /// Decoder state that no input can cause.
+    pub(crate) fn invariant(detail: &'static str) -> DecodeError => DecodeHeaderStateError::InvalidPipelineState { detail }.into();
     #[doc(hidden)]
     pub fn malformed_tile_payload(byte_offset: ByteOffset, spec_section: &'static str, error: impl core::fmt::Display) -> DecodeError =>
         DecodeError::MalformedSource { issue: DecodeSourceIssue::tile_payload(byte_offset, spec_section, error.to_string()) };

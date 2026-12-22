@@ -889,7 +889,7 @@ impl<T: SplitSample> StripeFilterRunner<T> {
             let mut jobs = self.jobs.lock();
             for job in batch {
                 let st = job.stripe();
-                *jobs.get_mut(st).ok_or_else(|| super::unsupported("inter_admission_filter_index", None, "scheduled filter stripe index is out of range"))? = Some(job);
+                *jobs.get_mut(st).ok_or_else(|| super::invariant("a scheduled filter stripe index is out of range"))? = Some(job);
                 self.stage.publish(st);
                 published += 1;
             }

@@ -16,7 +16,7 @@ use splot_recon::{
 use super::frame_engine::finish::WalkStage;
 use super::frame_progress::{FrameProgress, PublishedFrame};
 use super::frame_tasks::RowPools;
-use super::{PipelineDecodedFrame, unsupported};
+use super::{PipelineDecodedFrame, invariant};
 use crate::error::{DecodeError, DecodeHeaderStateError, Result};
 use crate::filters::wienerns_lr::FrameFilterRecords;
 use crate::prediction::inter::reference::HeldFrameSamples;
@@ -366,8 +366,8 @@ def_fns! {
         ring.push(InflightEntry { frame_index: fidx, slot: erase(slot.share()), report: Arc::clone(&report) });
         Ok((erase(slot), PendingFinish { writer, report: FinishReportWriter { cell: report, outcome: FinishOutcome::default() } }))
     };
-    fn unsettled_slot() -> DecodeError => unsupported("decoded_frame_samples_unavailable", None, "internal invariant violation: a decoded frame handle was read before its samples landed");
-    fn failed_slot() -> DecodeError => unsupported("decoded_frame_filter_phase_failed", None, "internal invariant violation: a decoded frame handle was read after its filter phase failed");
+    fn unsettled_slot() -> DecodeError => invariant("a decoded frame handle was read before its samples landed");
+    fn failed_slot() -> DecodeError => invariant("a decoded frame handle was read after its filter phase failed");
 }
 
 #[cfg(test)]

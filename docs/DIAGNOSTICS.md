@@ -470,6 +470,10 @@ unset unless the underlying parser exposes one AV2 section precisely enough to
 cite. Runtime tile syntax errors use `source_issue_kind: tile_payload_parse_error`
 and preserve the tile syntax section and byte offset.
 Runtime frame-header conformance errors use `source_issue_kind: frame_header_conformance_error`; the primary-reference relationship check preserves its AV2 § 6.17 attribution, IVF frame index, and frame-header byte offset.
+Runtime OBU-order, availability, and semantic violations use
+`source_issue_kind: frame_unit_conformance_error` with a stable `parser_rule_id`
+such as `unexpected_xlayer_order`. An OBU payload that does not parse uses
+`obu_payload_parse_error` and keeps the parser message.
 
 An IVF FourCC other than `AV02` is reported through `decode/malformed-source`
 with `source_issue_kind: ivf_unsupported_codec` and
@@ -502,7 +506,7 @@ A valid caller-provided frame rate resolves either condition. The operation is s
 publication code must not include nondeterministic temporary filename suffixes
 in diagnostic details.
 
-Tile-payload-boundary `decode/unsupported-feature` metadata is crate-private
-until a later runtime decode path surfaces it through CLI diagnostics. The
-boundary retains the stable unsupported reason, optional tile number, byte
-offset, and message needed by its internal error path.
+`decode/unsupported-feature` covers only input that the specification allows. A
+stream that references a sequence header, multi-frame header, or long-term
+reference frame that it does not carry stays in this class: § 7.3.8 and § 7.3.9
+allow external provision, which the decoder does not have.
