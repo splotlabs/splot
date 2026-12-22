@@ -85,24 +85,24 @@ type Steps = [Option<Step>; MAX_STEPS];
 /// The most symbols one transform partition or type takes.
 const MAX_STEPS: usize = 3;
 const NO_STEPS: Steps = [None; MAX_STEPS];
-/// The distinct luma types a block can code with their symbols; at most one
-/// entry per [`TxType`].
-type TxTypeOptions = FixedStack<(TxType, Steps), 16>;
+/// The distinct luma types a block can code, in symbol order.
+pub(crate) type LumaTxTypes = FixedStack<TxType, 16>;
 
-/// `options` with `tx_type` and its `steps` when the type is not in it yet.
-fn push_new_type(options: &mut TxTypeOptions, tx_type: TxType, steps: Steps) -> Result<()> {
-    if options.iter().any(|&(seen, _)| seen == tx_type) || options.try_push((tx_type, steps)) {
+/// Adds the type of value `tx_type` when it is not in `types` yet.
+fn push_new_type(types: &mut LumaTxTypes, tx_type: usize) -> Result<()> {
+    let tx_type = super::intra::tx_type_from_value(tx_type)?;
+    if types.contains(&tx_type) || types.try_push(tx_type) {
         Ok(())
     } else {
         Err(EncoderSyntaxError::Unsupported("transform type count"))
     }
 }
 
-/// [`TxTypeOptions`] of the single type `tx_type` that codes no symbol.
-fn only_type(tx_type: TxType) -> TxTypeOptions {
-    let mut options = TxTypeOptions::filled((tx_type, NO_STEPS));
-    options.try_push((tx_type, NO_STEPS));
-    options
+/// [`LumaTxTypes`] of the single type `tx_type`.
+pub(crate) fn only_type(tx_type: TxType) -> LumaTxTypes {
+    let mut types = LumaTxTypes::filled(tx_type);
+    types.try_push(tx_type);
+    types
 }
 
 fn inline_steps(steps: &[Step]) -> Result<Steps> {
@@ -164,37 +164,22 @@ impl IntraTileSyntax {
         Ok(())
     }
 
-    /// The luma types of `tx` with `eob`: only an inferred IDTX for an intra
-    /// FSC leaf.
-    fn luma_type_options(&mut self, tx: &TransformBlock, eob: usize) -> Result<TxTypeOptions> {
-        if self.planned_fsc() && !self.leaf_is_inter() {
-            return Ok(only_type(TxType::Idtx));
-        }
-        if self.tools.lossless && tx.plane == 0 {
-            return self.lossless_tx_type_options(tx);
-        }
-        self.luma_tx_type_options(tx, eob)
-    }
-
     /// The luma types of lossless block `tx` (§ 5.20.8.2): `DCT_DCT` when
     /// intra; when inter, `DCT_DCT` or IDTX as `lossless_inter_tx_type` 0 or 1
     /// for a 4x4 block, else an inferred IDTX. Kept out of line so the lossy
     /// type search keeps its code.
     #[cold]
     #[inline(never)]
-    fn lossless_tx_type_options(&self, tx: &TransformBlock) -> Result<TxTypeOptions> {
+    fn lossless_tx_types(&self, tx: &TransformBlock) -> LumaTxTypes {
         if !self.leaf_is_inter() {
-            return Ok(only_type(TxType::DctDct));
+            return only_type(TxType::DctDct);
         }
         if tx.tx_size != 0 {
-            return Ok(only_type(TxType::Idtx));
+            return only_type(TxType::Idtx);
         }
-        let mut out = TxTypeOptions::filled((TxType::DctDct, NO_STEPS));
-        for (tx_type, value) in [(TxType::DctDct, 0), (TxType::Idtx, 1)] {
-            let step = (TileCdfSelector::LosslessInterTxType, value);
-            push_new_type(&mut out, tx_type, inline_steps(&[step])?)?;
-        }
-        Ok(out)
+        let mut types = only_type(TxType::DctDct);
+        types.try_push(TxType::Idtx);
+        types
     }
 
     /// Whether `leaf` of a lossless frame may code `lossless_tx_size = 1`
@@ -240,50 +225,21 @@ impl IntraTileSyntax {
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError`] for a chroma block or without a planned leaf.
-    pub fn allowed_luma_tx_types(&mut self, tx: &TransformBlock) -> Result<Vec<TxType>> {
-        Ok(self
-            .luma_type_options(tx, 2)?
-            .iter()
-            .map(|&(tx_type, _)| tx_type)
-            .collect())
-    }
-
-    /// The offered luma types in symbol order, written into caller-owned storage.
-    ///
-    /// # Errors
-    /// As [`Self::allowed_luma_tx_types`].
-    pub fn allowed_luma_tx_types_into<'b>(
-        &mut self,
-        tx: &TransformBlock,
-        storage: &'b mut [TxType; 16],
-    ) -> Result<&'b [TxType]> {
+    pub(crate) fn allowed_luma_tx_types(&mut self, tx: &TransformBlock) -> Result<LumaTxTypes> {
         if self.planned_fsc() && !self.leaf_is_inter() {
-            storage[0] = TxType::Idtx;
-            return Ok(&storage[..1]);
+            return Ok(only_type(TxType::Idtx));
         }
-        if !self.tools.lossless && tx.plane == 0 {
-            let reduced = self.tools.reduced_tx_set;
-            let is_inter = self.leaf_is_inter();
-            let tx_set = transform_set_from_flags(reduced, false, 0, tx.tx_size, is_inter)
-                .map_err(rule("transform set"))?;
-            if dct_forced(is_inter, 0, 2, false, reduced, tx_set) {
-                storage[0] = TxType::DctDct;
-                return Ok(&storage[..1]);
-            }
+        if self.tools.lossless && tx.plane == 0 {
+            return Ok(self.lossless_tx_types(tx));
         }
-        let options = self.luma_type_options(tx, 2)?;
-        let offered = &mut storage[..options.len()];
-        for (slot, &(kind, _)) in offered.iter_mut().zip(options.iter()) {
-            *slot = kind;
-        }
-        Ok(offered)
+        self.lossy_luma_tx_types(tx, 2)
     }
 
     /// The type the decoder infers for luma block `tx` with `eob`, or `None`
     /// when it reads a coded type.
     ///
     /// # Errors
-    /// Returns [`EncoderSyntaxError`] for a chroma block or without a planned leaf.
+    /// Returns [`EncoderSyntaxError`] for a chroma block.
     pub fn inferred_luma_tx_type(
         &mut self,
         tx: &TransformBlock,
@@ -292,20 +248,27 @@ impl IntraTileSyntax {
         if self.planned_fsc() && !self.leaf_is_inter() {
             return Ok(Some(TxType::Idtx));
         }
-        if !self.tools.lossless && tx.plane == 0 {
-            let is_inter = self.leaf_is_inter();
-            let tx_set =
-                transform_set_from_flags(self.tools.reduced_tx_set, false, 0, tx.tx_size, is_inter)
-                    .map_err(rule("transform set"))?;
-            if dct_forced(is_inter, 0, eob, false, self.tools.reduced_tx_set, tx_set) {
-                return Ok(Some(TxType::DctDct));
-            }
+        if self.tools.lossless && tx.plane == 0 {
+            let types = self.lossless_tx_types(tx);
+            return Ok((types.len() == 1).then(|| types[0]));
         }
-        let options = self.luma_type_options(tx, eob)?;
-        Ok(match &options[..] {
-            [(tx_type, steps)] if steps.iter().all(Option::is_none) => Some(*tx_type),
-            _ => None,
-        })
+        let (_, forced) = self.lossy_tx_set(tx, eob)?;
+        Ok(forced.then_some(TxType::DctDct))
+    }
+
+    /// The transform set of luma block `tx` with `eob` of a lossy segment, and
+    /// whether the decoder infers `DCT_DCT` instead of reading a type of it.
+    fn lossy_tx_set(&self, tx: &TransformBlock, eob: usize) -> Result<(usize, bool)> {
+        if tx.plane != 0 {
+            return Err(EncoderSyntaxError::Unsupported(
+                "coded transform type of a chroma block",
+            ));
+        }
+        let (reduced, is_inter) = (self.tools.reduced_tx_set, self.leaf_is_inter());
+        let tx_set = transform_set_from_flags(reduced, false, 0, tx.tx_size, is_inter)
+            .map_err(rule("transform set"))?;
+        let forced = dct_forced(is_inter, 0, eob, false, reduced, tx_set);
+        Ok((tx_set, forced))
     }
 
     pub fn code_luma_tx_type<E: From<EncoderSyntaxError>>(
@@ -570,26 +533,18 @@ impl IntraTileSyntax {
             return Ok((target == TxType::Idtx).then_some(NO_STEPS));
         }
         if self.tools.lossless && tx.plane == 0 {
-            return Ok(self
-                .lossless_tx_type_options(tx)?
-                .iter()
-                .copied()
-                .find(|&(t, _)| t == target)
-                .map(|(_, s)| s));
+            let types = self.lossless_tx_types(tx);
+            let value = types.iter().position(|&kind| kind == target);
+            return Ok(value.map(|value| {
+                let step = (TileCdfSelector::LosslessInterTxType, value);
+                [(types.len() > 1).then_some(step), None, None]
+            }));
         }
-        if tx.plane != 0 {
-            return Err(EncoderSyntaxError::Unsupported(
-                "coded transform type of a chroma block",
-            ));
-        }
-        let reduced = self.tools.reduced_tx_set;
-        let is_inter = self.leaf_is_inter();
-        let tx_set = transform_set_from_flags(reduced, false, 0, tx.tx_size, is_inter)
-            .map_err(rule("transform set"))?;
-        if dct_forced(is_inter, 0, eob, false, reduced, tx_set) {
+        let (tx_set, forced) = self.lossy_tx_set(tx, eob)?;
+        if forced {
             return Ok((target == TxType::DctDct).then_some(NO_STEPS));
         }
-        if is_inter {
+        if self.leaf_is_inter() {
             let mut found = None;
             let mut row_error = None;
             let mut type_error = None;
@@ -672,24 +627,15 @@ impl IntraTileSyntax {
         Ok(None)
     }
 
-    /// Every type luma block `tx` with `eob` can carry and the symbols that
-    /// select it, inverting `read_active_luma_transform_type`; one inferred
-    /// `DCT_DCT` without symbols when `dct_forced`.
-    fn luma_tx_type_options(&mut self, tx: &TransformBlock, eob: usize) -> Result<TxTypeOptions> {
-        if tx.plane != 0 {
-            return Err(EncoderSyntaxError::Unsupported(
-                "coded transform type of a chroma block",
-            ));
-        }
-        let reduced = self.tools.reduced_tx_set;
-        let is_inter = self.leaf_is_inter();
-        let tx_set = transform_set_from_flags(reduced, false, 0, tx.tx_size, is_inter)
-            .map_err(rule("transform set"))?;
-        if dct_forced(is_inter, 0, eob, false, reduced, tx_set) {
+    /// Every type luma block `tx` with `eob` of a lossy segment can carry, in
+    /// the order of the symbols that `read_active_luma_transform_type` reads.
+    fn lossy_luma_tx_types(&mut self, tx: &TransformBlock, eob: usize) -> Result<LumaTxTypes> {
+        let (tx_set, forced) = self.lossy_tx_set(tx, eob)?;
+        if forced {
             return Ok(only_type(TxType::DctDct));
         }
-        let mut out = TxTypeOptions::filled((TxType::DctDct, NO_STEPS));
-        if is_inter {
+        let mut out = LumaTxTypes::filled(TxType::DctDct);
+        if self.leaf_is_inter() {
             let mut row_error = None;
             let mut type_error = None;
             inter_tx_type_symbols(
@@ -702,10 +648,8 @@ impl IntraTileSyntax {
                         0
                     })
                 },
-                |tx_type, steps| {
-                    let pushed = super::intra::tx_type_from_value(tx_type)
-                        .and_then(|tx_type| push_new_type(&mut out, tx_type, inline_steps(steps)?));
-                    if let Err(error) = pushed {
+                |tx_type, _| {
+                    if let Err(error) = push_new_type(&mut out, tx_type) {
                         type_error.get_or_insert(error);
                     }
                 },
@@ -714,43 +658,25 @@ impl IntraTileSyntax {
             if let Some(error) = row_error.or(type_error) {
                 return Err(error);
             }
-            if let Some(dct) = out
-                .iter()
-                .position(|&(tx_type, _)| tx_type == TxType::DctDct)
-            {
+            if let Some(dct) = out.iter().position(|&kind| kind == TxType::DctDct) {
                 out[..=dct].rotate_right(1);
             }
             return Ok(out);
         }
         let tx_size_sqr = tx_size_sqr(tx.tx_size)?;
-        let mut push = |tx_type: usize, steps: Steps| -> Result<()> {
-            push_new_type(&mut out, super::intra::tx_type_from_value(tx_type)?, steps)
-        };
         if matches!(
             tx_set,
             TX_SET_WIDE_64 | TX_SET_HIGH_64 | TX_SET_WIDE_32 | TX_SET_HIGH_32
         ) {
             let shape = long_tx_set_shape(tx_set);
-            let row = TileCdfSelector::IntraTxTypeLong { tx_size_sqr };
-            let arity = self.arity(row)?;
+            let arity = self.arity(TileCdfSelector::IntraTxTypeLong { tx_size_sqr })?;
             for is_long_side_dct in [1, 0] {
                 if shape.long_side_dct_is_forced && is_long_side_dct == 0 {
                     continue;
                 }
                 for index in 0..arity {
-                    let long_side = (
-                        TileCdfSelector::IsLongSideDct { is_inter: 0 },
-                        is_long_side_dct,
-                    );
-                    let steps = if shape.long_side_dct_is_forced {
-                        [Some((row, index)), None, None]
-                    } else {
-                        [Some(long_side), Some((row, index)), None]
-                    };
-                    push(
-                        long_tx_type_from_index(shape, is_long_side_dct, index),
-                        steps,
-                    )?;
+                    let tx_type = long_tx_type_from_index(shape, is_long_side_dct, index);
+                    push_new_type(&mut out, tx_type)?;
                 }
             }
         } else {
@@ -763,7 +689,7 @@ impl IntraTileSyntax {
             for index in 0..self.arity(row)? {
                 let tx_type = md_idx_luma_tx_type(tx.tx_size, context, index)
                     .map_err(rule("transform type"))?;
-                push(tx_type, [Some((row, index)), None, None])?;
+                push_new_type(&mut out, tx_type)?;
             }
         }
         Ok(out)
@@ -771,7 +697,8 @@ impl IntraTileSyntax {
 
     /// The number of symbols a CDF row codes.
     fn arity(&mut self, selector: TileCdfSelector) -> Result<usize> {
-        Ok(self.tile_row(selector)?.len().saturating_sub(1))
+        let row = self.cdfs.encoder_row_mut(selector);
+        Ok(row.map_err(rule("CDF row"))?.len().saturating_sub(1))
     }
 }
 

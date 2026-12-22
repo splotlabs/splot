@@ -8,7 +8,6 @@
 use splot_core::coefficient::{COEFF_BASE_RANGE, NUM_BASE_LEVELS};
 use splot_core::tables::conversion::{TX_SIZE_SQR, TX_SIZE_SQR_UP};
 
-use super::rollback::CdfRow;
 use super::{CoeffLevels, EncoderSyntaxError, IntraTileSyntax, Result, TransformBlock, TxType};
 use splot_decode::codec_shared::tile_payload::cdf::CoeffCdfSelector;
 use splot_decode::codec_shared::tile_payload::cdf::coeff_context::{
@@ -94,7 +93,7 @@ impl IntraTileSyntax {
     }
 
     fn coeff_row(&mut self, selector: CoeffCdfSelector) -> Result<&mut [u16]> {
-        self.logged_row(CdfRow::Coeff(selector), "FSC coefficient row", |cdfs| {
+        self.logged_row("FSC coefficient row", |cdfs| {
             cdfs.coeff_rows_mut().row_mut(selector)
         })
     }

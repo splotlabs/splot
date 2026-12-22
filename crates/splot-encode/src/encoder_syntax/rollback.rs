@@ -14,6 +14,7 @@
 //! superblock-sized and saved whole. A snapshot enters the node's superblock
 //! row in every windowed grid first, so no trial moves a window.
 
+use core::cell::RefCell;
 use core::ops::Range;
 
 use splot_recon::{PlaneId, PlaneRect};
@@ -22,115 +23,44 @@ use super::intra::Recon;
 use super::{EncoderSyntaxError, IntraTileSyntax, PartitionNode, Result, rule};
 use splot_decode::codec_shared::tile::SB_ROW_WINDOW_ABOVE_ROWS;
 use splot_decode::codec_shared::tile_payload::block_decoded_state::TileBlockDecodedState;
-use splot_decode::codec_shared::tile_payload::cdf::coeff_context::CoeffBaseSelection;
-use splot_decode::codec_shared::tile_payload::cdf::{
-    CoeffBaseRow, CoeffCdfSelector, TileCdfSelector, TileCdfSubset,
-};
+use splot_decode::codec_shared::tile_payload::cdf::TileCdfSubset;
 use splot_decode::codec_shared::tile_payload::intra_joint_modes::{
     CollocatedLuma, IntraFacts, LumaPalette,
 };
 
-const BLOCK_DECODED_MAX_PLANES: usize = 3;
-
-struct BlockDecodedSnapshot {
-    ranges: [(u8, u8); BLOCK_DECODED_MAX_PLANES],
-    words: BlockDecodedWords,
-}
-
-enum BlockDecodedWords {
-    Inline([u64; 8]),
-    Heap(Vec<u64>),
-}
-
-#[inline]
-fn snapshot_block_decoded_rows(
-    state: &TileBlockDecodedState,
-    luma_rows: &Range<usize>,
-) -> BlockDecodedSnapshot {
-    let mut ranges = [(0u8, 0u8); BLOCK_DECODED_MAX_PLANES];
-    let mut total = 0usize;
+/// The `BlockDecoded` rows of each plane that luma 4x4 `rows` reach.
+fn block_decoded_rows(state: &TileBlockDecodedState, rows: &Range<usize>) -> [Range<usize>; 3] {
     let sb_mask = state.sb_size4().saturating_sub(1);
-    let num_planes = state.num_planes();
-    for (plane, range) in ranges.iter_mut().enumerate().take(num_planes) {
-        let sub_y = state.sub_y(plane);
-        let limit = state.plane_rows(plane);
-        let (start, end) = if luma_rows.is_empty() || limit == 0 {
-            (0, 0)
-        } else {
-            let y0 = (luma_rows.start & sb_mask) >> sub_y;
-            let y1 = ((((luma_rows.end - 1) & sb_mask) >> sub_y) + 1).min(limit);
-            if y0 <= y1 { (y0, y1) } else { (0, limit) }
-        };
-        *range = (start as u8, end as u8);
-        total += end - start;
-    }
-    let mut words = if total <= 8 {
-        BlockDecodedWords::Inline([0; 8])
-    } else {
-        BlockDecodedWords::Heap(Vec::with_capacity(total))
-    };
-    let mut pos = 0usize;
-    for (plane, &(start, end)) in ranges.iter().enumerate().take(num_planes) {
-        let slice = &state.raw_rows(plane)[usize::from(start)..usize::from(end)];
-        match &mut words {
-            BlockDecodedWords::Inline(buf) => {
-                buf[pos..pos + slice.len()].copy_from_slice(slice);
-                pos += slice.len();
-            }
-            BlockDecodedWords::Heap(vec) => vec.extend_from_slice(slice),
+    core::array::from_fn(|plane| {
+        if plane >= state.num_planes() || rows.is_empty() || state.plane_rows(plane) == 0 {
+            return 0..0;
         }
-    }
-    BlockDecodedSnapshot { ranges, words }
+        let (sub_y, limit) = (state.sub_y(plane), state.plane_rows(plane));
+        let start = (rows.start & sb_mask) >> sub_y;
+        let end = ((((rows.end - 1) & sb_mask) >> sub_y) + 1).min(limit);
+        if start <= end { start..end } else { 0..limit }
+    })
 }
 
-#[inline]
-fn restore_block_decoded_rows(state: &mut TileBlockDecodedState, snapshot: &BlockDecodedSnapshot) {
-    let words = match &snapshot.words {
-        BlockDecodedWords::Inline(buf) => buf.as_slice(),
-        BlockDecodedWords::Heap(vec) => vec.as_slice(),
-    };
-    let mut pos = 0usize;
-    for (plane, &(start, end)) in snapshot.ranges.iter().enumerate().take(state.num_planes()) {
-        let dst = &mut state.raw_rows_mut(plane)[usize::from(start)..usize::from(end)];
-        dst.copy_from_slice(&words[pos..pos + dst.len()]);
-        pos += dst.len();
-    }
-}
-
-/// A CDF row of the tile, by the accessor that reaches it.
-#[derive(Clone, Copy, Debug)]
-pub(super) enum CdfRow {
-    Tile(TileCdfSelector),
-    Coeff(CoeffCdfSelector),
-    Base(CoeffBaseSelection, usize, usize),
-    Br(usize, bool, usize),
-}
-
-impl CdfRow {
-    fn get(self, cdfs: &mut TileCdfSubset) -> Result<&mut [u16]> {
-        match self {
-            Self::Tile(selector) => cdfs.encoder_row_mut(selector).map_err(rule("CDF row")),
-            Self::Coeff(selector) => cdfs
-                .coeff_rows_mut()
-                .row_mut(selector)
-                .map_err(rule("coeff_base_eob row")),
-            Self::Base(selection, tx_size, quantizer) => Ok(
-                match cdfs
-                    .coeff_rows_mut()
-                    .base_row(selection, tx_size, quantizer)
-                    .map_err(rule("coeff_base row"))?
-                {
-                    CoeffBaseRow::Base(row) => row.as_mut_slice(),
-                    CoeffBaseRow::Lf(row) => row.as_mut_slice(),
-                },
-            ),
-            Self::Br(plane, is_lf, ctx) => cdfs
-                .coeff_rows_mut()
-                .br_row(plane, is_lf, ctx)
-                .map(<[u16; _]>::as_mut_slice)
-                .map_err(rule("coeff_br row")),
+fn restore_block_decoded_rows(
+    state: &mut TileBlockDecodedState,
+    rows: &Range<usize>,
+    mut words: &[u64],
+) {
+    for (plane, rows) in block_decoded_rows(state, rows).into_iter().enumerate() {
+        let (saved, rest) = words.split_at(rows.len());
+        if !rows.is_empty() {
+            state.raw_rows_mut(plane)[rows].copy_from_slice(saved);
         }
+        words = rest;
     }
+}
+
+/// The offset and the length of a row in the table of the tile CDFs.
+type RowSpan = (usize, usize);
+
+fn row_at(cdfs: &mut TileCdfSubset, (offset, len): RowSpan) -> Result<&mut [u16]> {
+    cdfs.encoder_row_at(offset, len).ok_or(STALE)
 }
 
 /// The contents each CDF row had when a trial first reached it after the
@@ -140,7 +70,7 @@ impl CdfRow {
 /// the journal past any live mark holds each row reached since then with its
 /// contents at the mark as the oldest entry.
 pub(super) struct CdfJournal {
-    entries: Vec<(CdfRow, usize)>,
+    entries: Vec<RowSpan>,
     saved: Vec<u16>,
     stamps: Vec<u32>,
     epoch: u32,
@@ -171,20 +101,9 @@ impl CdfJournal {
         self.recording
     }
 
-    /// The row of `key`, logged first.
-    fn row<'a>(&mut self, cdfs: &'a mut TileCdfSubset, key: CdfRow) -> Result<&'a mut [u16]> {
-        let recording = self.recording;
-        let base = if recording { cdfs.rows_span().0 } else { 0 };
-        let row = key.get(cdfs)?;
-        if recording {
-            self.log(base, key, row);
-        }
-        Ok(row)
-    }
-
-    /// Logs `row`, the row of `key` in the table at `base`, unless this epoch has.
+    /// Logs `row` of the table at `base`, unless this epoch has.
     #[inline]
-    pub(super) fn log(&mut self, base: usize, key: CdfRow, row: &[u16]) {
+    pub(super) fn log(&mut self, base: usize, row: &[u16]) {
         if !self.recording {
             return;
         }
@@ -195,7 +114,7 @@ impl CdfJournal {
             }
             *stamp = self.epoch;
         }
-        self.entries.push((key, self.saved.len()));
+        self.entries.push((slot, row.len()));
         self.saved.extend_from_slice(row);
     }
 
@@ -224,48 +143,50 @@ impl CdfJournal {
 
     pub(super) fn rollback(&mut self, cdfs: &mut TileCdfSubset, mark: usize) -> Result<()> {
         while self.entries.len() > mark {
-            let Some((key, start)) = self.entries.pop() else {
+            let Some(span) = self.entries.pop() else {
                 break;
             };
-            let row = key.get(cdfs)?;
-            row.copy_from_slice(self.saved.get(start..start + row.len()).ok_or(STALE)?);
+            let start = self.saved.len().checked_sub(span.1).ok_or(STALE)?;
+            row_at(cdfs, span)?.copy_from_slice(&self.saved[start..]);
             self.saved.truncate(start);
         }
         self.next_epoch();
         Ok(())
     }
 
-    /// Each row reached since `mark` once, with its current contents.
+    /// Appends each row reached since `mark` once, with its current contents.
     fn rows_since(
         &mut self,
         cdfs: &mut TileCdfSubset,
         mark: usize,
-    ) -> Result<(Vec<CdfRow>, Vec<u16>)> {
+        (spans, rows): (&mut Vec<RowSpan>, &mut Vec<u16>),
+    ) -> Result<()> {
         self.next_epoch();
-        let (base, _) = cdfs.rows_span();
-        let (mut keys, mut rows) = (Vec::new(), Vec::new());
-        for index in mark..self.entries.len() {
-            let key = self.entries[index].0;
-            let row = key.get(cdfs)?;
-            let slot = row.as_ptr().addr().wrapping_sub(base) / size_of::<u16>();
-            if let Some(stamp) = self.stamps.get_mut(slot) {
+        for &span in self.entries.iter().skip(mark) {
+            if let Some(stamp) = self.stamps.get_mut(span.0) {
                 if *stamp == self.epoch {
                     continue;
                 }
                 *stamp = self.epoch;
             }
-            keys.push(key);
-            rows.extend_from_slice(row);
+            spans.push(span);
+            rows.extend_from_slice(row_at(cdfs, span)?);
         }
         self.next_epoch();
-        Ok((keys, rows))
+        Ok(())
     }
 
     /// Writes rows from [`Self::rows_since`] back, logging each.
-    fn replay(&mut self, cdfs: &mut TileCdfSubset, keys: &[CdfRow], rows: &[u16]) -> Result<()> {
-        let mut rows = rows;
-        for &key in keys {
-            let row = self.row(cdfs, key)?;
+    fn replay(
+        &mut self,
+        cdfs: &mut TileCdfSubset,
+        spans: &[RowSpan],
+        mut rows: &[u16],
+    ) -> Result<()> {
+        let (base, _) = cdfs.rows_span();
+        for &span in spans {
+            let row = row_at(cdfs, span)?;
+            self.log(base, row);
             let (saved, rest) = rows.split_at_checked(row.len()).ok_or(STALE)?;
             row.copy_from_slice(saved);
             rows = rest;
@@ -311,6 +232,48 @@ struct Cells {
     collocated: Vec<CollocatedLuma>,
 }
 
+/// The samples of one rectangle of each plane, in plane order.
+#[derive(Default, PartialEq)]
+struct Samples {
+    rects: Vec<(PlaneId, PlaneRect)>,
+    data: Vec<u16>,
+}
+
+/// The variable-size contents of a snapshot. A dropped set is empty and
+/// waits on its thread for the next snapshot, so a search allocates only
+/// for its deepest nesting.
+#[derive(Default)]
+struct Buffers {
+    spans: Vec<RowSpan>,
+    rows: Vec<u16>,
+    cells: Cells,
+    palettes: Vec<LumaPalette>,
+    block_decoded: Vec<u64>,
+    samples: Samples,
+}
+
+std::thread_local! {
+    static SPARE_BUFFERS: RefCell<Vec<Buffers>> = const { RefCell::new(Vec::new()) };
+}
+
+impl Buffers {
+    fn take() -> Self {
+        SPARE_BUFFERS.with_borrow_mut(Vec::pop).unwrap_or_default()
+    }
+
+    fn clear(&mut self) {
+        self.spans.clear();
+        self.rows.clear();
+        self.cells.bytes.clear();
+        self.cells.intra_facts.clear();
+        self.cells.collocated.clear();
+        self.palettes.clear();
+        self.block_decoded.clear();
+        self.samples.rects.clear();
+        self.samples.data.clear();
+    }
+}
+
 /// One direction of a cell copy: into a [`Cells`] list or back out of one.
 enum Pass<'a, T> {
     Save(&'a mut Vec<T>),
@@ -344,14 +307,12 @@ impl<T: Copy> Pass<'_, T> {
 pub struct SyntaxSnapshot {
     generation: u64,
     mark: usize,
-    forward: (Vec<CdfRow>, Vec<u16>),
     rows: Range<usize>,
     cols: Range<usize>,
-    cells: Cells,
-    palettes: (usize, Vec<LumaPalette>),
-    block_decoded: BlockDecodedSnapshot,
+    /// The palettes before the node; [`Buffers::palettes`] follow them.
+    palettes: usize,
     sdp: super::SdpPartitionState,
-    samples: Vec<(PlaneId, PlaneRect, Vec<u16>)>,
+    buffers: Buffers,
     inter: super::inter::InterSnapshot,
     /// The segment counters and active leaf segment.
     segment: super::segment::SegmentSnapshot,
@@ -359,12 +320,20 @@ pub struct SyntaxSnapshot {
     check: Option<Box<WholeState>>,
 }
 
+impl Drop for SyntaxSnapshot {
+    fn drop(&mut self) {
+        let mut buffers = core::mem::take(&mut self.buffers);
+        buffers.clear();
+        let _ = SPARE_BUFFERS.try_with(|spare| spare.borrow_mut().push(buffers));
+    }
+}
+
 /// Every piece of state a snapshot saves only in part.
 #[cfg(debug_assertions)]
 #[derive(PartialEq)]
 struct WholeState {
     /// The samples of the snapshot cells widened by [`CHECK_MARGIN`].
-    samples: Vec<(PlaneId, PlaneRect, Vec<u16>)>,
+    samples: Samples,
     cdfs: TileCdfSubset,
     coeff: super::TileCoeffContextState,
     mi_sizes: super::TileMiSizeState,
@@ -388,7 +357,7 @@ impl IntraTileSyntax {
     /// Returns [`EncoderSyntaxError::Rule`] for a node outside the frame.
     pub fn snapshot(&mut self, node: PartitionNode) -> Result<SyntaxSnapshot> {
         let mark = self.journal.mark();
-        self.save(node, mark, (Vec::new(), Vec::new()), None, None)
+        self.save(node, mark, Buffers::take(), None)
     }
 
     /// [`Self::snapshot`] of the state a trial reached from `start`, a live
@@ -402,14 +371,11 @@ impl IntraTileSyntax {
         node: PartitionNode,
     ) -> Result<SyntaxSnapshot> {
         self.check_live(start)?;
-        let forward = self.journal.rows_since(&mut self.cdfs, start.mark)?;
-        self.save(
-            node,
-            start.mark,
-            forward,
-            Some(&start.inter),
-            Some(start.palettes.0),
-        )
+        let mut buffers = Buffers::take();
+        let forward = (&mut buffers.spans, &mut buffers.rows);
+        self.journal
+            .rows_since(&mut self.cdfs, start.mark, forward)?;
+        self.save(node, start.mark, buffers, Some(start))
     }
 
     /// Puts a [`Self::snapshot`] back.
@@ -419,18 +385,22 @@ impl IntraTileSyntax {
     pub fn restore(&mut self, snapshot: &SyntaxSnapshot) -> Result<()> {
         self.check_live(snapshot)?;
         self.journal.rollback(&mut self.cdfs, snapshot.mark)?;
-        let (keys, rows) = &snapshot.forward;
-        self.journal.replay(&mut self.cdfs, keys, rows)?;
-        if !self.visit_cells(&snapshot.rows, &snapshot.cols, None, &snapshot.cells) {
+        let saved = &snapshot.buffers;
+        self.journal
+            .replay(&mut self.cdfs, &saved.spans, &saved.rows)?;
+        if !self.visit_cells(&snapshot.rows, &snapshot.cols, None, &saved.cells) {
             return Err(STALE);
         }
         let palettes = self.mi_sizes.palettes_mut();
-        palettes.truncate(snapshot.palettes.0);
-        palettes.extend_from_slice(&snapshot.palettes.1);
-        restore_block_decoded_rows(&mut self.recon.block_decoded, &snapshot.block_decoded);
+        palettes.truncate(snapshot.palettes);
+        palettes.extend_from_slice(&saved.palettes);
+        restore_block_decoded_rows(
+            &mut self.recon.block_decoded,
+            &snapshot.rows,
+            &saved.block_decoded,
+        );
         self.sdp = snapshot.sdp;
-        self.recon
-            .restore_samples(self.backend, &snapshot.samples)?;
+        self.recon.restore_samples(self.backend, &saved.samples)?;
         self.inter_restore(&snapshot.inter);
         self.restore_segment(snapshot.segment);
         #[cfg(debug_assertions)]
@@ -464,9 +434,8 @@ impl IntraTileSyntax {
         &mut self,
         node: PartitionNode,
         mark: usize,
-        forward: (Vec<CdfRow>, Vec<u16>),
-        since: Option<&super::inter::InterSnapshot>,
-        palettes_since: Option<usize>,
+        mut buffers: Buffers,
+        since: Option<&SyntaxSnapshot>,
     ) -> Result<SyntaxSnapshot> {
         let (w, h) = node.dimensions()?;
         let (x, y) = (node.col4() * 4, node.row4() * 4);
@@ -479,36 +448,34 @@ impl IntraTileSyntax {
         let cols =
             node.col4().min(chroma.col()) & !sub_x..(node.col4() + w / 4).max(chroma.col() + n4w);
         self.intra_facts.grid_mut().enter_row(rows.start);
-        let mut cells = Cells::default();
-        self.visit_cells(&rows, &cols, Some(&mut cells), &Cells::default());
-        let samples = self
-            .recon
-            .save_samples(cell_area(&rows, &cols, 0), (sub_x, sub_y))?;
+        self.visit_cells(&rows, &cols, Some(&mut buffers.cells), &Cells::default());
+        let area = cell_area(&rows, &cols, 0);
+        self.recon
+            .save_samples(area, (sub_x, sub_y), &mut buffers.samples)?;
         #[cfg(debug_assertions)]
         let check = self
             .journal
             .sample()
             .then(|| Box::new(self.whole_state(&rows, &cols)));
-        let palettes = {
-            let all = self.mi_sizes.palettes_mut();
-            match palettes_since {
-                Some(kept) if kept <= all.len() => (kept, all[kept..].to_vec()),
-                _ => (all.len(), Vec::new()),
+        let all = self.mi_sizes.palettes_mut();
+        let palettes = since.map_or(all.len(), |start| start.palettes.min(all.len()));
+        buffers.palettes.extend_from_slice(&all[palettes..]);
+        let state = &self.recon.block_decoded;
+        for (plane, rows) in block_decoded_rows(state, &rows).into_iter().enumerate() {
+            if !rows.is_empty() {
+                let words = &state.raw_rows(plane)[rows];
+                buffers.block_decoded.extend_from_slice(words);
             }
-        };
-        let block_decoded = snapshot_block_decoded_rows(&self.recon.block_decoded, &rows);
+        }
         Ok(SyntaxSnapshot {
             generation: self.journal.generation,
             mark,
-            forward,
             rows,
             cols,
-            cells,
             palettes,
-            block_decoded,
             sdp: self.sdp,
-            samples,
-            inter: self.inter_snapshot((x, y, w, h), since),
+            buffers,
+            inter: self.inter_snapshot((x, y, w, h), since.map(|start| &start.inter)),
             segment: self.segment_snapshot(),
             #[cfg(debug_assertions)]
             check,
@@ -563,11 +530,13 @@ impl IntraTileSyntax {
 
     #[cfg(debug_assertions)]
     fn whole_state(&self, rows: &Range<usize>, cols: &Range<usize>) -> WholeState {
+        let mut samples = Samples::default();
+        let area = cell_area(rows, cols, CHECK_MARGIN);
+        let _ = self
+            .recon
+            .save_samples(area, self.subsampling(), &mut samples);
         WholeState {
-            samples: self
-                .recon
-                .save_samples(cell_area(rows, cols, CHECK_MARGIN), self.subsampling())
-                .unwrap_or_default(),
+            samples,
             cdfs: self.cdfs.clone(),
             coeff: self.coeff.clone(),
             mi_sizes: self.mi_sizes.clone(),
@@ -602,7 +571,7 @@ pub struct SuperblockEdge {
     rows: Range<usize>,
     cols: Range<usize>,
     cells: Cells,
-    samples: Vec<(PlaneId, PlaneRect, Vec<u16>)>,
+    samples: Samples,
     inter: Option<super::encoder_leaf::GridEdge>,
     cdfs: TileCdfSubset,
 }
@@ -627,12 +596,13 @@ impl IntraTileSyntax {
         let end = row4 + h / 4;
         let rows = end.saturating_sub(SB_ROW_WINDOW_ABOVE_ROWS).max(row4)..end;
         let cols = col4..col4 + w / 4;
-        let mut cells = Cells::default();
+        let (mut cells, mut samples) = (Cells::default(), Samples::default());
         self.visit_cells(&rows, &cols, Some(&mut cells), &Cells::default());
+        let area = (col4 * 4, row4 * 4, w, h);
+        self.recon
+            .save_samples(area, self.subsampling(), &mut samples)?;
         Ok(SuperblockEdge {
-            samples: self
-                .recon
-                .save_samples((col4 * 4, row4 * 4, w, h), self.subsampling())?,
+            samples,
             inter: self
                 .inter
                 .as_ref()
@@ -678,15 +648,15 @@ impl IntraTileSyntax {
 }
 
 impl Recon {
-    /// The samples of the luma rectangle `(x, y, width, height)`, clipped to
-    /// storage. In a subsampled axis the chroma rectangle starts at the 8-sample
+    /// Appends the samples of the luma rectangle `(x, y, width, height)`, clipped
+    /// to storage, to `samples`. In a subsampled axis the chroma rectangle starts at the 8-sample
     /// luma origin, which a has-chroma leaf at an odd 4x4 position codes.
     fn save_samples(
         &self,
         (x, y, w, h): (usize, usize, usize, usize),
         (sub_x, sub_y): (usize, usize),
-    ) -> Result<Vec<(PlaneId, PlaneRect, Vec<u16>)>> {
-        let mut samples = Vec::with_capacity(3);
+        samples: &mut Samples,
+    ) -> Result<()> {
         let planes = if self.workspace.info().pixel_format().is_monochrome() {
             1
         } else {
@@ -718,29 +688,33 @@ impl Recon {
                 continue;
             }
             let rect = PlaneRect::new(px, py, pw, ph).map_err(rule("snapshot rect"))?;
-            let mut saved = Vec::with_capacity(pw * ph);
+            samples.data.reserve(pw * ph);
             for row in self
                 .workspace
                 .rect_rows(plane, rect)
                 .map_err(rule("snapshot rows"))?
             {
-                saved.extend_from_slice(row);
+                samples.data.extend_from_slice(row);
             }
-            samples.push((plane, rect, saved));
+            samples.rects.push((plane, rect));
         }
-        Ok(samples)
+        Ok(())
     }
 
     /// Puts [`Self::save_samples`] back and drops the planned leaf.
     fn restore_samples(
         &mut self,
         backend: splot_core::simd::SimdBackend,
-        samples: &[(PlaneId, PlaneRect, Vec<u16>)],
+        samples: &Samples,
     ) -> Result<()> {
         self.set_leaf(None);
-        for (plane, rect, samples) in samples {
+        let mut data = &samples.data[..];
+        for &(plane, rect) in &samples.rects {
+            let len = rect.width() * rect.height();
+            let (saved, rest) = data.split_at_checked(len).ok_or(STALE)?;
+            data = rest;
             self.workspace
-                .write_rect_with(backend, *plane, *rect, samples, rect.width())
+                .write_rect_with(backend, plane, rect, saved, rect.width())
                 .map_err(rule("restore rows"))?;
         }
         Ok(())

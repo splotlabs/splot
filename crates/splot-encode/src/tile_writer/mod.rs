@@ -17,6 +17,7 @@ use core::ops::Range;
 use crate::encoder_syntax::{
     AMVD_STEPS, CoeffLevels, EncoderReferences, EncoderSyntaxError, FrameStart, IntraTileSyntax,
     LeafBlock, PartitionNode, RowReferences, TileEnd, TransformBlock, TxPartition, WarpModel,
+    only_type,
 };
 use crate::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig, SymbolSink};
 use crate::write::WriteError;
@@ -1470,18 +1471,17 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         prediction: &[u16],
         out: &mut Vec<i32>,
     ) -> Result<(TxType, Ist, u8)> {
-        let mut storage = [TxType::DctDct; _];
         let tx_types = if coder.prefers_dct_only()
             && self.syntax.leaf_is_inter()
             && !self.syntax.uses_tcq(tx)
             && !self.syntax.uses_fsc(tx)
         {
-            &storage[..1]
+            only_type(TxType::DctDct)
         } else {
-            self.syntax.allowed_luma_tx_types_into(tx, &mut storage)?
+            self.syntax.allowed_luma_tx_types(tx)?
         };
         let (mut tx_type, mut ist, mut cctx) =
-            coder.code_luma_into(self.syntax, tx, prediction, tx_types, out)?;
+            coder.code_luma_into(self.syntax, tx, prediction, &tx_types, out)?;
         if !tx_types.contains(&tx_type) {
             return Err(TileWriterError::Unsupported(
                 "luma transform type outside the offered types",
