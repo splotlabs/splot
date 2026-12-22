@@ -2714,6 +2714,12 @@ ivf_sha256 = "d370d395e22a33a56a654a632be0c9d7cb93e1703555e766a517e6b9fb09080a"
 avm_raw_sha256 = "ae890672cd415805f7918762ae9af6df45881d1a4628a75293d738783d38501e"
 
 [[fixture]]
+id = "syn-lossless-segment0-inter-32x32-q90"
+features = ["coeff.lossless_nonzero", "container.ivf", "frame.inter", "frame.key_closed_loop", "frame.multi_frame", "frame.reference_refresh", "frame.segmentation", "obu.frame_header", "obu.sequence_header", "obu.temporal_delimiter", "obu.tile_group", "output.raw_i420", "quant.base_q", "quant.lossless_segment", "seq.bit_depth.8", "seq.chroma.420", "seq.layers.single", "tile.single", "transform.lossless_tx4x4"]
+ivf_sha256 = "879790a9b7f5824ca063218c928ef2df568f99dd1ca40e85ca33e367f99f7d5d"
+avm_raw_sha256 = "a8104b1ec19ea46a9ad5fa93bfc5847d3c22da2065bf9e02d12a43adcd30c993"
+
+[[fixture]]
 id = "syn-lossless-segments-inter-edge-166x102-q180"
 features = ["coeff.lossless_nonzero", "container.ivf", "frame.inter", "frame.key_closed_loop", "frame.multi_frame", "frame.reference_refresh", "frame.segmentation", "obu.frame_header", "obu.sequence_header", "obu.temporal_delimiter", "obu.tile_group", "output.raw_i420", "quant.base_q", "quant.lossless_segment", "seq.bit_depth.8", "seq.chroma.420", "seq.layers.single", "tile.single", "transform.lossless_tx4x4"]
 ivf_sha256 = "3b2833c8a72bcc53328f3d954cffa771082ab8c69443804c0f798513e01bfb57"

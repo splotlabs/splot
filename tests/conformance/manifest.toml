@@ -2753,6 +2753,11 @@ description = "AVM-encoded 6-frame 130x210 8-bit 4:2:0 stream of a project-gener
 expect = "clean"
 
 [[vector]]
+path = "vectors/valid/syn-lossless-segment0-inter-32x32-q90.ivf"
+description = "AVM-encoded 2-frame 32x32 8-bit 4:2:0 stream of a project-generated moving texture (avmenc built with CONFIG_MIXED_LOSSLESS_ENCODE=1 and a local segment map that alternates segments 0 and 1 per 8x8 block, --profile=0 --sb-size=64 --aq-mode=1 --deltaq-mode=0 --cpu-used=2 --end-usage=q --qp=90 --max-partition-size=8 --enable-intrabc=0): segment 0 is lossless (qindex 0) and segment 1 is lossy in both frames, so the lossy inter blocks code the § 5.20.6.2 transform partition although LosslessArray[0] is 1; the parse of the inter frame fails when segment 0 decides. avmdec (CONFIG_INSPECTION=0) produces raw SHA-256 a8104b1ec19ea46a9ad5fa93bfc5847d3c22da2065bf9e02d12a43adcd30c993; validates clean."
+expect = "clean"
+
+[[vector]]
 path = "vectors/valid/syn-lossless-segments-inter-edge-166x102-q180.ivf"
 description = "AVM-encoded 6-frame 166x102 8-bit 4:2:0 stream of a project-generated moving texture (avmenc built with CONFIG_MIXED_LOSSLESS_ENCODE=1, --profile=0 --sb-size=64 --aq-mode=1 --deltaq-mode=0 --cpu-used=6 --end-usage=q --qp=180): the key frame and the inter frame shown last code lossless segments in every superblock, and in the inter frames 96 luma and 24 chroma 4x4 transform units of lossless blocks start at or past MiCols / MiRows (§ 5.20.7.23, § 5.20.7.24). avmdec (CONFIG_INSPECTION=0) produces raw SHA-256 0c0f7299970d50ac75dd89046e3bd4b9f2cfb7260691ae12795c19647fd1d865; validates clean."
 expect = "clean"

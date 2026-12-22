@@ -138,7 +138,7 @@ impl InterResidualReader<'_, '_> {
             let multi_chunk = wc > 1 || hc > 1;
             let mi_size_chunk = if multi_chunk { BlockSize::new(BLOCK_64X64).map_err(|_| residual_geometry_error())? } else { frontier.b_size };
             let luma_tx_size = self.read_tx_size(lossless)?;
-            let selectable = inter_luma_tx_records_are_selectable(residual_uses_selectable_tx_partitions(self.core), lossless);
+            let selectable = reads_luma_tx_partition(self.core, lossless);
             if selectable && (frontier.r >= mi_rows || frontier.c >= mi_cols) {
                 return Err(DecodeHeaderStateError::InvalidSelectableTransformRecords.into());
             }
@@ -230,14 +230,11 @@ inter_fns! {
     });
     fn chroma_parse_group_start(cx: usize, cy: usize, wc: usize, hc: usize, sx: bool, sy: bool, lossless: bool) -> Option<(usize, usize)> =>
         ((!(sx && wc > 1 && !lossless) || cx.is_multiple_of(2)) && (!(sy && hc > 1 && !lossless) || cy.is_multiple_of(2))).then_some((cx, cy));
-    fn residual_uses_selectable_tx_partitions(core: &FrameHeaderCore) -> bool => {
-        let tx_select = match &core.inter_tail {
-            Some(t) => t.tx_mode == TxMode::Select,
-            None => core.intra_tail.as_ref().is_some_and(|t| t.tx_mode == TxMode::Select),
-        };
-        tx_select && core.lossless_info.as_ref().is_some_and(|l| !l.lossless_array[0])
+    /// Whether the § 5.20.6.2 partition is coded, for a block whose own segment is `lossless` or not.
+    fn reads_luma_tx_partition(core: &FrameHeaderCore, lossless: bool) -> bool => {
+        let tx_mode = core.inter_tail.as_ref().map(|t| t.tx_mode).or_else(|| core.intra_tail.as_ref().map(|t| t.tx_mode));
+        tx_mode == Some(TxMode::Select) && !lossless
     };
-    fn inter_luma_tx_records_are_selectable(selectable_tx_partitions: bool, lossless: bool) -> bool => selectable_tx_partitions && !lossless;
     fn luma_chunk_end(block_end4: usize, chunk_start4: usize, mi_limit: usize) -> usize =>
         block_end4.min(chunk_start4 + CHUNK_64_N4).min(mi_limit);
     fn plane_end4(mi_limit: usize, subsampling: bool) -> usize =>
