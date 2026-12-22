@@ -163,7 +163,7 @@ impl<T: ReconSample> DirectStripeTarget<T> {
     def_fns! {
         pub(crate) fn get(&self, plane: PlaneId) -> Option<&DirectPlaneTarget<T>> => self.planes[plane.index()].as_ref();
         pub(crate) fn get_mut(&mut self, plane: PlaneId) -> Option<&mut DirectPlaneTarget<T>> => self.planes[plane.index()].as_mut();
-        pub(crate) fn take(&mut self, plane: PlaneId) -> Option<DirectPlaneTarget<T>> => self.planes[plane.index()].take();
+        #[cfg(test)] pub(crate) fn take(&mut self, plane: PlaneId) -> Option<DirectPlaneTarget<T>> => self.planes[plane.index()].take();
         pub(crate) fn planes_mut(&mut self) -> [&mut Option<DirectPlaneTarget<T>>; 3] => { let [y, u, v] = &mut self.planes; [y, u, v] };
     }
 }
@@ -171,6 +171,12 @@ impl<T: ReconSample> DirectStripeTarget<T> {
 impl<T: ReconSample> DirectStripeLease<T> {
     def_fns! {
         pub(crate) fn take_target(&mut self) -> Option<DirectStripeTarget<T>> => self.target.take();
+        /// Runs `write` on the stripe's rows as a workspace band. `write` must not move the band out, because its rows are free again after the call.
+        pub(crate) fn with_band[R](self, write: impl FnOnce(&mut CurrentFrameWorkspace<T>) -> Result<R>) -> Result<R> => {
+            let target = self.target.as_ref().ok_or_else(live_direct_lease)?;
+            let mut band = self.progress.lend_band(target.planes.each_ref().map(|p| p.as_ref().map(|p| (p.origin_y(), p.end_y()))))?;
+            write(&mut band)
+        };
         pub(crate) fn submit(mut self) -> bool => { drop(self.target.take()); self.submitted = self.progress.publish_direct(self.stripe); self.submitted };
     }
 }
@@ -292,6 +298,21 @@ impl<T: ReconSample> FrameProgress<T> {
             if start_sample.checked_add(len)? > st.len { return None; }
             let samples = NonNull::new(st.samples.as_ptr().wrapping_add(start_sample))?;
             Some(DirectPlaneRegion { samples, len, width: st.size.width(), stride: st.stride, frame_height: st.height, origin_y: start, end_y: end })
+        };
+        /// Lends rows `start..end` of a plane, with their stride. The caller holds them alone until the rows are dropped.
+        fn lend_rows(self: &Arc<Self>, plane: PlaneId, start: usize, end: usize) -> Option<(splot_recon::LentRows<T>, usize)> => {
+            let region = self.direct_region(plane, start, end)?;
+            // SAFETY: `direct_region` checked the rows against the storage that `self` keeps alive. A frontier lends only rows past `final_luma_rows` that no other lease covers, and a stripe lease lends only its own stripe.
+            Some((unsafe { splot_recon::LentRows::lend(region.samples, region.len, Arc::clone(self) as Arc<dyn Send + Sync>) }, region.stride))
+        };
+        fn lend_band(self: &Arc<Self>, ranges: [Option<(usize, usize)>; 3]) -> Result<CurrentFrameWorkspace<T>> => {
+            let mut planes = [None, None, None];
+            for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
+                let Some((start, end)) = ranges[plane.index()] else { continue };
+                let (rows, stride) = self.lend_rows(plane, start, end).ok_or_else(live_direct_lease)?;
+                planes[plane.index()] = Some((rows, start, stride));
+            }
+            Ok(CurrentFrameWorkspace::lend_band(self.info, planes)?)
         };
         fn readable_rows(&self, plane: PlaneId, rows: usize) -> usize =>
             if plane == PlaneId::Y { rows } else if rows == self.luma_height { rows.div_ceil(1 << self.subsampling_y) } else { rows >> self.subsampling_y };
@@ -430,25 +451,16 @@ impl<T: ReconSample> FrontierRows<T> {
         pub(crate) fn plane_stride(&self, plane: PlaneId) -> Option<usize> => Some(self.progress.planes[plane.index()]?.stride);
         pub(crate) const fn final_luma_rows(&self) -> usize => self.final_luma_rows;
         fn shift(&self, plane: PlaneId) -> usize => usize::from(plane != PlaneId::Y) * self.progress.subsampling_y;
-        fn span(&self, plane: PlaneId, start: usize, end: usize) -> Option<(*mut T, usize)> => {
-            let st = self.progress.planes[plane.index()]?;
-            let send = end.checked_mul(st.stride)?;
-            if start > end || end > st.height || send > st.len { return None; }
-            let sstart = start * st.stride;
-            Some((st.samples.as_ptr().wrapping_add(sstart), send - sstart))
-        };
         pub(crate) fn with_plane_rows_mut[R](&mut self, plane: PlaneId, start: usize, end: usize, f: impl FnOnce(&mut [T], usize, usize, usize, usize) -> R) -> Option<R> => {
             if (start << self.shift(plane)) < self.final_luma_rows || end > self.commit_start[plane.index()]
                 || self.deblock_lease.is_some_and(|(_, dp, ds, de)| dp == plane && start < de && ds < end)
             {
                 return None;
             }
-            let (wid, hgt) = self.plane_size(plane)?;
-            let stride = self.progress.planes[plane.index()]?.stride;
-            let (samples, len) = self.span(plane, start, end)?;
+            let region = self.progress.direct_region(plane, start, end)?;
             // SAFETY: rows from `final_luma_rows` up to `commit_start` are owned exclusively by this frontier; freeze/reset refuse while it lives.
-            let samples = unsafe { slice::from_raw_parts_mut(samples, len) };
-            Some(f(samples, stride, wid, hgt, start))
+            let samples = unsafe { slice::from_raw_parts_mut(region.samples.as_ptr(), region.len) };
+            Some(f(samples, region.stride, region.width, region.frame_height, start))
         };
         pub(crate) fn copy_rows_from(&mut self, src: &CurrentFrameWorkspace<T>, luma_rows: core::ops::Range<usize>) -> splot_recon::Result<()> => {
             let geom = || splot_recon::ReconError::ArithmeticOverflow { context: "deblocked source row geometry" };
@@ -479,9 +491,9 @@ impl<T: ReconSample> FrontierRows<T> {
         pub(crate) fn append_rows(&self, plane: PlaneId, start: usize, end: usize, out: &mut splot_recon::PlaneBuf<T>) -> Option<()> => {
             let scale = 1 << self.shift(plane);
             if start < self.released_luma_rows.div_ceil(scale) || end > self.final_luma_rows.div_ceil(scale) { return None; }
-            let (samples, len) = self.span(plane, start, end)?;
+            let region = self.progress.direct_region(plane, start, end)?;
             // SAFETY: final rows at or past `released_luma_rows` are viewed by no stripe or reader, and no deblock pass writes below `final_luma_rows`.
-            let rows = unsafe { slice::from_raw_parts(samples, len) };
+            let rows = unsafe { slice::from_raw_parts(region.samples.as_ptr(), region.len) };
             out.append_samples(rows);
             Some(())
         };
@@ -497,20 +509,6 @@ impl<T: ReconSample> FrontierRows<T> {
                 let pre = self.precompute_leases.iter().map(|&(_, top, _)| top >> sh).min().unwrap_or(usize::MAX);
                 self.commit_start[plane.index()] = self.commit_starts[plane.index()].min(pre);
             }
-        };
-        fn build_lent_band(&self, ranges: [Option<(usize, usize)>; 3]) -> Result<CurrentFrameWorkspace<T>> => {
-            let mut spans = [None, None, None];
-            for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
-                let (Some(st), Some((start, end))) = (self.progress.planes[plane.index()], ranges[plane.index()]) else { continue };
-                let (samples, len) = self.span(plane, start, end).ok_or_else(live_direct_lease)?;
-                spans[plane.index()] = Some((NonNull::new(samples).ok_or_else(live_direct_lease)?, len, start, st.stride));
-            }
-            let lender: Arc<dyn Send + Sync> = self.progress.clone();
-            let planes = spans.map(|sp| sp.map(|(samples, len, start, stride)| {
-                // SAFETY: these rows are at or past `final_luma_rows`, disjoint from all active leases, and exclusive to this frontier; `lender` keeps storage alive and live band keeps frontier claimed.
-                (unsafe { splot_recon::LentRows::lend(samples, len, Arc::clone(&lender)) }, start, stride)
-            }));
-            Ok(CurrentFrameWorkspace::lend_band(self.progress.info, planes)?)
         };
         pub(crate) fn try_lend_commit_rows(&mut self, top: usize, rows: usize) -> Result<Option<CurrentFrameWorkspace<T>>> => {
             if self.commit_lease.is_some() { return Err(live_direct_lease()); }
@@ -530,7 +528,7 @@ impl<T: ReconSample> FrontierRows<T> {
                 starts[plane.index()] = start;
                 ranges[plane.index()] = Some((start, end));
             }
-            let band = self.build_lent_band(ranges)?;
+            let band = self.progress.lend_band(ranges)?;
             self.commit_starts = starts;
             self.commit_range = Some((top, bottom));
             self.commit_lease = band.lent_luma_addr();
@@ -559,7 +557,7 @@ impl<T: ReconSample> FrontierRows<T> {
                 }
                 ranges[plane.index()] = Some((start, end));
             }
-            let band = self.build_lent_band(ranges)?;
+            let band = self.progress.lend_band(ranges)?;
             let addr = band.lent_luma_addr().ok_or_else(live_direct_lease)?;
             self.precompute_leases.push((addr, top, bottom));
             self.update_commit_starts();
@@ -579,12 +577,8 @@ impl<T: ReconSample> FrontierRows<T> {
                 return None;
             }
             let (wid, hgt) = self.plane_size(plane)?;
-            let stride = self.progress.planes[plane.index()]?.stride;
-            let (samples, len) = self.span(plane, start, end)?;
-            let samples = NonNull::new(samples)?;
+            let (samples, stride) = self.progress.lend_rows(plane, start, end)?;
             let addr = samples.as_ptr().addr();
-            // SAFETY: rows from `final_luma_rows` up to `commit_start` are exclusive to this frontier while deblock runs; `progress` keeps storage alive.
-            let samples = unsafe { splot_recon::LentRows::lend(samples, len, Arc::clone(&self.progress) as Arc<dyn Send + Sync>) };
             self.deblock_lease = Some((addr, plane, start, end));
             Some(DeblockPlaneLease { samples, stride, width: wid, height: hgt, y_origin: start })
         };

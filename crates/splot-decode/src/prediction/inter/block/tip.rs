@@ -271,18 +271,13 @@ impl<T: ReconSample> TipOutputStages<T> {
             let slot = self.output.bands.get(index).filter(|_| index < self.band_count()).ok_or(DecodeHeaderStateError::InvalidInterTipPredictionState)?;
             let rect = slot.rect;
             let mut band = slot.work.lock();
-            let mut lease = self.progress.direct_stripe(index).ok_or(DecodeHeaderStateError::InvalidInterTipPredictionState)?;
-            let mut target = lease.take_target().ok_or(DecodeHeaderStateError::InvalidInterTipPredictionState)?;
-            let mut planes = { use splot_recon::PlaneId::{U, V, Y}; [Y, U, V].map(|p| target.take(p)) };
-            let [y, u, v] = planes.each_mut().map(|p| p.as_mut().map(|p| { let s = p.stride(); (p.samples_mut(), s) }));
-            let mut surface = splot_recon::CurrentFrameRect::from_bands(self.info, rect, [y, u, v])?;
-            let mut sink = CurrentFrameSurface::Rect(&mut surface);
-            self.predict_band(backend, &mut band, rect, &mut sink, sequence, core, reference)?;
+            let lease = self.progress.direct_stripe(index).ok_or(DecodeHeaderStateError::InvalidInterTipPredictionState)?;
+            lease.with_band(|rows| self.predict_band(backend, &mut band, rect, &mut CurrentFrameSurface::Frame(rows), sequence, core, reference))?;
             self.fold(index, &band.records)
         };
         fn predict_band(
             &self, backend: splot_core::simd::SimdBackend, band: &mut TipOutputBand, rect: splot_recon::PlaneRect,
-            sink: &mut CurrentFrameSurface<'_, '_, T>, sequence: &SequenceHeader, core: &FrameHeaderCore, reference: &InterReferenceState<T>,
+            sink: &mut CurrentFrameSurface<'_, T>, sequence: &SequenceHeader, core: &FrameHeaderCore, reference: &InterReferenceState<T>,
         ) -> Result<()> => {
             let inter = core.inter.as_ref().ok_or(DecodeHeaderStateError::MissingInterControlRegion)?;
             band.records.clear();
@@ -399,11 +394,11 @@ inter_fns! {
         }
         Ok(())
     };
-    pub fn predict_block_u16(backend: splot_core::simd::SimdBackend, scratch: &mut TipReconstructScratch, sink: &mut CurrentFrameSurface<'_, '_, u16>, records: &mut Vec<TemporalMotionBlock>, predict: bool, placed: &PlacedInterBlock, frame: &TipFramePlan, temporal: &TemporalMvContext, references: [ReferenceSamples<'_, u16>; 2]) -> Result<()> => mc::with_mc_scratch(|mc| predict_block(backend, scratch, sink, Some(records), predict, (placed.geom(), placed.block.mv), frame, temporal, references, ByteOffset::new(0), mc));
+    pub fn predict_block_u16(backend: splot_core::simd::SimdBackend, scratch: &mut TipReconstructScratch, sink: &mut CurrentFrameSurface<'_, u16>, records: &mut Vec<TemporalMotionBlock>, predict: bool, placed: &PlacedInterBlock, frame: &TipFramePlan, temporal: &TemporalMvContext, references: [ReferenceSamples<'_, u16>; 2]) -> Result<()> => mc::with_mc_scratch(|mc| predict_block(backend, scratch, sink, Some(records), predict, (placed.geom(), placed.block.mv), frame, temporal, references, ByteOffset::new(0), mc));
     /// Derives one § 7.13.3.2 TIP block's units and, with `records`, every unit's § 7.22 temporal record; with `predict`, it also predicts the block into `sink`.
     pub(super) fn predict_block[T: ReconSample](
         backend: splot_core::simd::SimdBackend, scratch: &mut TipReconstructScratch,
-        sink: &mut CurrentFrameSurface<'_, '_, T>, mut records: Option<&mut Vec<TemporalMotionBlock>>,
+        sink: &mut CurrentFrameSurface<'_, T>, mut records: Option<&mut Vec<TemporalMotionBlock>>,
         predict: bool, (geom, mv): (PlacedInterGeometry, MotionVector), frame: &TipFramePlan, temporal: &TemporalMvContext,
         references: [ReferenceSamples<'_, T>; 2], tile_offset: ByteOffset, mc: &mut mc::McScratch,
     ) -> Result<()> => {

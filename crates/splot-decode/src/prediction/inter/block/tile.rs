@@ -821,7 +821,7 @@ inter_fns! {
         luma.checked_add(chroma).ok_or_else(|| DecodeHeaderStateError::InvalidBlockGeometry.into())
     };
     fn precompute_recon_row[T: ReconSample](
-        backend: splot_core::simd::SimdBackend, row: &mut ReconRow, surface: &mut CurrentFrameSurface<'_, '_, T>, tile_offset: ByteOffset,
+        backend: splot_core::simd::SimdBackend, row: &mut ReconRow, surface: &mut CurrentFrameSurface<'_, T>, tile_offset: ByteOffset,
         (scratch, motion_blocks): (&mut deferred_recon::InterReconScratch<T>, &mut Vec<TemporalMotionBlock>),
         block_decoded: &TileBlockDecodedState, (temporal, context): (&TemporalMvContext, &TileDecodeContext<'_, T>),
     ) -> bool => {

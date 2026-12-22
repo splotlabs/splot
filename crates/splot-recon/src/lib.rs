@@ -311,9 +311,9 @@ pub use wienerns_filter::{
     wiener_ns_filter_luma_block_padded_into_with,
 };
 pub use workspace::{
-    CurrentFrameIntraEdges, CurrentFramePlane, CurrentFrameRect, CurrentFrameSurface,
-    CurrentFrameWorkspace, InterIntraMode, IntraBlockFrame, OwnedFrameRect, PaddedPlaneMut,
-    wedge_mask_into_with, wedge_mask_rows, wedge_mask_strided, wedge_mask_unit,
+    CurrentFrameIntraEdges, CurrentFramePlane, CurrentFrameSurface, CurrentFrameWorkspace,
+    InterIntraMode, IntraBlockFrame, OwnedFrameRect, PaddedPlaneMut, wedge_mask_into_with,
+    wedge_mask_rows, wedge_mask_strided, wedge_mask_unit,
 };
 pub use y4m::{
     Y4mChromaTag, Y4mError, Y4mFrameFormat, Y4mFrameHeader, Y4mFrameRate, Y4mResult,

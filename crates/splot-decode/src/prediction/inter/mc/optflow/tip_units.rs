@@ -73,7 +73,7 @@ impl TipUnits {
 
 mc_fns! {
     pub(crate) fn refine_tip_units[T: ReconSample](
-        backend: SimdBackend, sink: &CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>,
+        backend: SimdBackend, sink: &CurrentFrameSurface<'_, T>, block: &CompoundMcBlock<'_, T>,
         candidates: &[[MotionVector; 2]], units: &mut TipUnits, (columns, unit_size): (usize, usize), offset: ByteOffset,
     ) -> Result<()> => {
         if candidates.is_empty() || columns == 0 { return Err(ReconError::ZeroDimension { field: "TIP compound motion grid" }.into()); }
@@ -120,7 +120,7 @@ mc_fns! {
 
     #[inline(never)]
     fn search_tip_units[T: ReconSample](
-        backend: SimdBackend, sink: &CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>,
+        backend: SimdBackend, sink: &CurrentFrameSurface<'_, T>, block: &CompoundMcBlock<'_, T>,
         candidates: &[[MotionVector; 2]], (cells, search): (&mut Vec<MotionCell>, &mut super::super::refinemv::TipSearchScratch),
         (columns, unit_size): (usize, usize), offset: ByteOffset,
     ) -> Result<()> => {
@@ -136,7 +136,7 @@ mc_fns! {
     };
 
     pub(crate) fn predict_tip_units[T: ReconSample](
-        backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, '_, T>, block: &CompoundMcBlock<'_, T>,
+        backend: SimdBackend, sink: &mut CurrentFrameSurface<'_, T>, block: &CompoundMcBlock<'_, T>,
         candidates: &mut Vec<[MotionVector; 2]>, units: &mut TipUnits, (columns, unit_size): (usize, usize), offset: ByteOffset,
     ) -> Result<()> => {
         let CompoundBlend::Average { implicit_mask, cwp_weight } = block.blend else {

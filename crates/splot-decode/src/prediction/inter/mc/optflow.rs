@@ -312,7 +312,7 @@ impl<T: ReconSample> MotionGridPass<'_, '_, T> {
 
     pub(super) fn run_planes<const RUNS: bool, const TIP: bool>(
         &self,
-        sink: &mut CurrentFrameSurface<'_, '_, T>,
+        sink: &mut CurrentFrameSurface<'_, T>,
         luma_cell: (usize, usize),
         chroma_cell: Option<(usize, usize)>,
         program: &mut GridProgram,
