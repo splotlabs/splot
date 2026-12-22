@@ -203,7 +203,6 @@ def_fns! {
                 if (first_new + off) as u64 >= req { break; }
                 queue.drain_settled(frames)?;
                 let frame = frames.get(fidx).ok_or_else(missing_display_frame)?;
-                if let Err(err) = frame.validate_output_effects() { queue.flush(frames)?; return Err(err); }
                 let grain = match (frame.output_grain(options), queue.session.rows()) {
                     (None, _) => None,
                     (Some(grain), Some(rows)) if options.limits().max_reference_store_bytes() == crate::DecodeLimitThreshold::Unlimited => {
@@ -321,9 +320,6 @@ mod tests {
     use crate::pipeline::inflight::PipelineFrameSlot;
     use crate::pipeline::output_effects::FrameOutputEffects;
     use crate::prediction::inter::{MotionFieldHandle, MotionFieldLayout};
-    use splot_core::headers::metadata::{
-        MetadataHdrCll, MetadataPayload, MetadataType, MetadataUnit,
-    };
     use splot_recon::SharedFrame;
     use std::sync::Arc;
 
@@ -357,7 +353,7 @@ mod tests {
     }
 
     #[test]
-    fn emission_queue_grain_cancellation_and_refusal_ordering() {
+    fn emission_queue_grain_cancellation_and_error_ordering() {
         let frames = FrameStore::from(vec![Some(grain_frame())]);
         let par = session(2);
         let mut emitted = false;
@@ -392,17 +388,6 @@ mod tests {
         assert!(task.done());
         drop(writer);
         assert!(frames.get(0).unwrap().frame.is_sole_handle());
-
-        let mut refused = FrameOutputEffects::empty();
-        refused.metadata = vec![MetadataUnit { metadata_type: MetadataType::HdrMdcv, payload_size: 4, payload: MetadataPayload::HdrCll(MetadataHdrCll { max_cll: 0, max_fall: 0 }) }];
-        let frames = FrameStore::from(vec![Some(settled(8, FrameOutputEffects::empty())), Some(settled(16, refused))]);
-        let s1 = session(1);
-        let mut widths = Vec::new();
-        let mut emit = |f: &PipelineFrame, _, _: &mut DisplayStorage| { widths.push(f.frame.info().coded_luma_size().width()); Ok(()) };
-        let mut q = EmissionQueue::new(&s1, Arc::default(), OutputProgress::Buffered, &mut emit);
-        assert!(charge_emitted_outputs(&DecodeOptions::default(), &frames, 2, &mut q, &[0, 1]).is_err());
-        drop(q);
-        assert_eq!(widths, [8]);
     }
 
     #[test]

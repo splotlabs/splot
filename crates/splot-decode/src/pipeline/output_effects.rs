@@ -15,9 +15,7 @@ use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::layer_config_record::{
     LayerConfigurationRecord, parse_layer_config_record,
 };
-use splot_core::headers::metadata::{
-    MetadataUnit, parse_metadata_group, parse_metadata_short, type_matches_payload,
-};
+use splot_core::headers::metadata::{MetadataUnit, parse_metadata_group, parse_metadata_short};
 use splot_core::headers::operating_point_set::{OperatingPointSet, parse_operating_point_set};
 use splot_core::headers::quantizer_matrix::{
     FundamentalQmTransform, QuantizerMatrixLevel, parse_quantizer_matrix,
@@ -74,12 +72,6 @@ impl FrameOutputEffects {
             let ticks = timing.num_ticks_per_picture_minus_1.map_or(1, |m| m.saturating_add(1));
             let denominator = timing.num_units_in_display_tick.saturating_mul(ticks);
             if denominator == 0 { fallback } else { PipelineFrameRate { numerator: timing.time_scale, denominator } }
-        };
-        pub(crate) fn validate_for_output(&self) -> Result<()> => {
-            if self.metadata.iter().any(|u| !type_matches_payload(u.metadata_type, &u.payload)) {
-                return Err(invariant("an attached metadata payload does not match its metadata_type"));
-            }
-            Ok(())
         };
     }
 }

@@ -7,7 +7,7 @@ use splot_core::span::ByteOffset;
 use splot_recon::BitDepth;
 
 use crate::DecodeLimitName;
-use crate::bitstream::stream_plan::DecodeSourceIssue;
+use crate::bitstream::stream_plan::{DecodeSourceIssue, DecodeSourceIssueKind};
 use crate::bitstream::tile_payload::{
     FrameCandidateTileBoundaryError as TileErr, FrameCandidateTileMalformed as TileMal,
     FrameCandidateTileUnsupportedReason, TilePayloadBoundaryError as Boundary,
@@ -58,7 +58,7 @@ def_fns! {
         unsupported_with_spec(reason, Some(byte_offset), message, spec_section);
     /// Input that parses but breaks the OBU order, an availability rule or a semantic constraint of `spec_section`.
     pub(crate) fn nonconforming(rule_id: &'static str, byte_offset: impl Into<Option<ByteOffset>>, message: &str, spec_section: &'static str) -> DecodeError =>
-        DecodeError::MalformedSource { issue: DecodeSourceIssue::unit_rule(rule_id, byte_offset.into(), spec_section, message.to_owned()) };
+        DecodeError::MalformedSource { issue: DecodeSourceIssue::new(DecodeSourceIssueKind::FrameUnitConformanceError, Some(rule_id), Some(spec_section), byte_offset.into(), None, message.to_owned()) };
     /// An OBU that does not parse; syntax that the parser does not have yet stays an unsupported feature.
     pub(crate) fn unparsable(byte_offset: ByteOffset, spec_section: &'static str, error: splot_core::Error) -> DecodeError => match error {
         splot_core::Error::Unimplemented { feature } => unsupported_feature_at(feature, byte_offset, "the parser does not cover this syntax", spec_section),

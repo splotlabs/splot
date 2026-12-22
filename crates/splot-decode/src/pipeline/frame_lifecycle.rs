@@ -98,7 +98,6 @@ impl PipelineFrame {
         pub(crate) fn slot_ten(&self) -> Result<RefFrameSlot<u16>> => self.frame.ten().ok_or_else(mismatched_slot_storage);
         pub(crate) fn byte_len(&self) -> Result<usize> => Ok(splot_recon::visible_byte_len(self.frame.info())?);
         pub(crate) fn output_grain(&self, options: &crate::DecodeOptions) -> Option<&ActiveFilmGrain> => self.display_grain.as_ref().filter(|_| !options.skip_film_grain());
-        pub(crate) fn validate_output_effects(&self) -> Result<()> => self.output_effects.validate_for_output();
         pub(crate) fn ready_frame(&self) -> Result<PipelineDecodedFrame> => self.frame.ready();
         #[cfg(feature = "block-evidence")]
         pub(crate) fn wait_ready_frame(&self) -> Result<PipelineDecodedFrame> => self.frame.wait_ready();

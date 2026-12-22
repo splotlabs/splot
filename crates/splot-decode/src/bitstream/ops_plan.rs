@@ -168,6 +168,7 @@ ops_fns! {
 mod tests {
     use super::*;
     use crate::pipeline::output_effects::parse_ops_obu;
+    use splot_core::headers::operating_point_set::OpsSeqProfileTierLevelInfo;
 
     macro_rules! eqs { ($($a:expr => $b:expr);* $(;)?) => { $(assert_eq!($a, $b);)* }; }
 
@@ -212,14 +213,14 @@ mod tests {
 
         let mut reserved = [2, 4].map(|i| parse_ops_obu(obus[i]).unwrap());
         reserved[1].local_reserved_2bits = Some(3);
-        for ptl in reserved[0]
-            .payloads
-            .iter_mut()
-            .flat_map(|p| &mut p.xlayer_entries)
-            .filter_map(|e| e.ptl_info.as_mut())
-        {
-            ptl.reserved_2bits = 3;
-        }
+        reserved[0].payloads[0].xlayer_entries[0].ptl_info = Some(OpsSeqProfileTierLevelInfo {
+            target_xlayer_id: x3,
+            seq_profile_idc: splot_core::headers::sequence::ProfileIdc::from_bits(0),
+            level_idx: 0,
+            tier_flag: false,
+            mlayer_count: 1,
+            reserved_2bits: 3,
+        });
         for ops in &reserved {
             let mut found = 0;
             validate_ops_core(ops, |_| None, |_| found += 1);
