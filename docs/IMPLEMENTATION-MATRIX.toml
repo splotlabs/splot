@@ -3374,6 +3374,8 @@ diagnostics = [
     "frame-header/context-update-tile-id-out-of-range",
     "frame-header/ccso-ext-filter-reserved",
     "frame-header/ccso-max-band-out-of-range",
+    "frame-header/ccso-ref-not-reusable",
+    "frame-header/lr-ref-without-frame-filters",
 ]
 
 [[feature]]
