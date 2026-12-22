@@ -8581,7 +8581,6 @@ perf = "not-applicable"
 [feature.proof]
 tests = [
     "crates/splot-decode/src/tile/block_context.rs",
-    "crates/splot-decode/src/support/capability_tests.rs",
     "crates/splot-decode/src/pipeline/general_intra_unit_tests.rs",
     "crates/splot-decode/src/residual/pipeline.rs",
     "crates/splot-decode/src/filters/cdef.rs",
