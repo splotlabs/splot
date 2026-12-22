@@ -299,7 +299,7 @@ pub(crate) fn decode_key_frame(
 def_fns! {
     pub(crate) fn row_scheduler(threads: NonZeroUsize, backend: splot_core::simd::SimdBackend) -> Result<Option<Arc<DecoderRowScheduler>>> => {
         if threads.get() <= 1 { return Ok(None); }
-        Ok(Some(Arc::new(DecoderRowScheduler::new_with(threads, move |wl| {
+        Ok(Some(Arc::new(DecoderRowScheduler::new(threads, move |wl| {
             wl.run(|work, claim, worker| splot_core::in_scope!(backend, work.run_with_backend(backend, claim, worker)));
         })?)))
     };

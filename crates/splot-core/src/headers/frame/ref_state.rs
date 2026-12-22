@@ -107,17 +107,17 @@ impl RefSlotFacts {
         matches!(self.frame_type, FrameType::Key | FrameType::IntraOnly)
     }
     /// Extracts per-plane Wiener-NS frame filter class counts from parsed `lr_params`.
-    pub fn lr_class_counts(lr_params: Option<&LrParams>) -> [u8; 3] {
+    ///
+    /// Returns `None` when luma copies its filters from a reference with an unknown class count.
+    pub fn lr_class_counts(lr_params: Option<&LrParams>) -> Option<[u8; 3]> {
         let mut counts = [0; 3];
-        for (c, p) in counts
-            .iter_mut()
-            .zip(lr_params.into_iter().flat_map(|lr| &lr.planes))
-        {
+        let planes = lr_params.into_iter().flat_map(|lr| &lr.planes);
+        for (plane, (c, p)) in counts.iter_mut().zip(planes).enumerate() {
             if p.frame_filters_on {
-                *c = p.num_filter_classes.unwrap_or(1);
+                *c = if plane == 0 { p.num_filter_classes? } else { 1 };
             }
         }
-        counts
+        Some(counts)
     }
 }
 impl RefSlotState {

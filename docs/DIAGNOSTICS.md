@@ -480,7 +480,7 @@ with `source_issue_kind: ivf_unsupported_codec` and
 not an unimplemented AV2 feature.
 
 `decode/resource-limit` includes `detail_kind`, `limit_name`, `limit`, `actual`,
-`unit`, `byte_offset`, and `bit_offset`. Resource limits are `splot` policy over
+and `unit`. Resource limits are `splot` policy over
 measured planner values, not AV2 conformance failures; policy-only limits such
 as `max_input_bytes` leave `spec_section` unset.
 

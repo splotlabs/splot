@@ -265,7 +265,7 @@ def_fns! {
         let hdr = obus[pos].header;
         let mut start = pos + 1;
         while obus.get(start).is_some_and(|e| {
-            e.header.obu_type == hdr.obu_type
+            e.header.obu_type == ObuType::Padding || e.header.obu_type == hdr.obu_type
                 && e.header.extended_layer_id == hdr.extended_layer_id
                 && e.header.embedded_layer_id == hdr.embedded_layer_id
                 && e.header.temporal_layer_id == hdr.temporal_layer_id
