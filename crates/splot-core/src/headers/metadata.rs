@@ -419,17 +419,17 @@ fn parse_metadata_payload<O: SyntaxObserver>(
         MetadataType::HdrMdcv => P::HdrMdcv(parse_hdr_mdcv(sr)?),
         MetadataType::Timecode => P::Timecode(parse_timecode(sr)?),
         MetadataType::BandingHints => P::BandingHints(parse_banding_hints(sr)?),
-        MetadataType::IccProfile => {
+        MetadataType::IccProfile => P::IccProfile(sr.in_struct("metadata_icc_profile", Some("5.17.9"), |sr| {
             emit_opaque_bytes(sr, "icc_profile_data_payload_bytes", payload_size);
-            P::IccProfile(MetadataIccProfile { payload_len: payload_size })
-        }
+            Ok(MetadataIccProfile { payload_len: payload_size })
+        })?),
         MetadataType::ScanType => P::ScanType(sr.in_struct("metadata_scan_type", Some("5.17.10"), |sr| {
             sr_lets! { sr; u8(5) mps_pic_struct_type, u8(2) mps_source_scan_type_idc, flag mps_duplicate_flag, }
             Ok(MetadataScanType { mps_pic_struct_type, mps_source_scan_type_idc, mps_duplicate_flag })
         })?),
-        MetadataType::TemporalPointInfo => P::TemporalPointInfo(MetadataTemporalPointInfo {
-            frame_presentation_time: sr.read_leb128("frame_presentation_time")?,
-        }),
+        MetadataType::TemporalPointInfo => P::TemporalPointInfo(sr.in_struct("metadata_temporal_point_info", Some("5.17.11"), |sr| {
+            Ok(MetadataTemporalPointInfo { frame_presentation_time: sr.read_leb128("frame_presentation_time")? })
+        })?),
         MetadataType::DecodedFrameHash => P::DecodedFrameHash(parse_decoded_frame_hash(sr)?),
         MetadataType::UserDataUnregistered => P::UserDataUnregistered(
             sr.in_struct("metadata_user_data_unregistered", Some("5.17.13"), |sr| {

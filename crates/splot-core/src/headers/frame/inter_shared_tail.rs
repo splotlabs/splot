@@ -207,13 +207,18 @@ fn parse_inter_tail_arms<O: SyntaxObserver>(
 ) -> Result<()> {
     let inter = &seq.inter;
     let tx_mode = read_tx_mode_with_reader(sr, coded_lossless)?;
-    let reference_select = sr.read_flag("reference_select")?;
-    let skip_mode_present = sr.read_flag_or(
-        frame_type != FrameType::Switch,
-        "skip_mode_present",
-        "FrameType == SWITCH_FRAME",
-        false,
-    )?;
+    let reference_select = sr.in_struct("frame_reference_mode", Some("5.18.8.3"), |sr| {
+        sr.read_flag("reference_select")
+    })?;
+    let skip_mode_present = sr.in_struct("skip_mode_params", Some("5.18.8.2"), |sr| {
+        let allowed = frame_type != FrameType::Switch;
+        sr.read_flag_or(
+            allowed,
+            "skip_mode_present",
+            "FrameType == SWITCH_FRAME",
+            false,
+        )
+    })?;
     let allow_bawp = sr.read_flag_or(inter.enable_bawp, "allow_bawp", "!enable_bawp", false)?;
     let delta_warp = control
         .frame_enabled_motion_modes

@@ -289,13 +289,12 @@ fn parse_film_grain_model<O: SyntaxObserver>(
             ["cr_mult", "cr_luma_mult", "cr_offset"],
         )?;
         sr_flags!(sr, m; overlap_flag, clip_to_restricted_range);
-        sr_flag_or!(
-            sr,
-            m.mc_identity,
+        m.mc_identity = sr.read_flag_or(
             m.clip_to_restricted_range,
+            "fg_mc_identity",
             "!clip_to_restricted_range",
-            false
-        );
+            false,
+        )?;
         sr_flags!(sr, m; film_grain_block_size);
         Ok(())
     })

@@ -401,12 +401,7 @@ impl InterParse<'_> {
             c.ref_frame_idx = idxs;
         }
         if self.ctx.is_bridge {
-            let (bw, bh) = read_explicit_frame_dims(
-                sr,
-                self.seq,
-                "bridge_frame_width_minus_1",
-                "bridge_frame_height_minus_1",
-            )?;
+            let (bw, bh) = read_explicit_frame_dims(sr, self.seq, true)?;
             let Some((rw, rh)) = self
                 .ctx
                 .bridge_frame_ref_idx
@@ -419,12 +414,7 @@ impl InterParse<'_> {
         } else if size_ov && self.ctx.frame_type != FrameType::Switch {
             c.frame_size = self.parse_frame_size_with_refs(sr, &c.ref_frame_idx)?;
         } else if size_ov {
-            let (w, h) = read_explicit_frame_dims(
-                sr,
-                self.seq,
-                "frame_width_minus_1",
-                "frame_height_minus_1",
-            )?;
+            let (w, h) = read_explicit_frame_dims(sr, self.seq, false)?;
             c.frame_size = Some(FrameSize::new(w, h));
         } else if let Some(size) = self.ctx.default_frame_size {
             c.frame_size = Some(size);
@@ -633,12 +623,7 @@ impl InterParse<'_> {
                     return Ok(ref_dims(self.refs, idx).map(|(w, h)| FrameSize::new(w, h)));
                 }
             }
-            let (w, h) = read_explicit_frame_dims(
-                sr,
-                self.seq,
-                "frame_width_minus_1",
-                "frame_height_minus_1",
-            )?;
+            let (w, h) = read_explicit_frame_dims(sr, self.seq, false)?;
             Ok(Some(FrameSize::new(w, h)))
         })
     }

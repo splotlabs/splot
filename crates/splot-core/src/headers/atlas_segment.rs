@@ -188,7 +188,7 @@ pub(crate) fn parse_atlas_segment_with_reader<O: SyntaxObserver>(
 ) -> Result<AtlasSegment> {
     use AtlasSegmentErrorKind as K;
     sr.in_struct("atlas_segment_info_obu", Some("5.9"), |sr| {
-        let atlas_segment_id = sr.read_bits_u8("ats_atlas_segment_id", 3)?;
+        let atlas_segment_id = sr.read_bits_u8("atlas_segment_id", 3)?;
         let pos = sr.pos();
         let mode_idc = sr.read_uvlc("ats_atlas_segment_mode_idc")?;
         let mode = match AtlasSegmentMode::from_idc(mode_idc) {

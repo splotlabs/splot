@@ -166,11 +166,9 @@ pub(crate) fn parse_tile_group_prefix_with_reader<O: SyntaxObserver>(
             true,
         )?;
         let frame_header = if frame_header_present_flag && is_first_tile_group {
-            Some(parse_frame_header_prefix_with_reader(
-                sr,
-                obu_type,
-                first_picture_in_tu,
-            )?)
+            Some(sr.in_struct("frame_header_info", Some("5.18.2"), |sr| {
+                parse_frame_header_prefix_with_reader(sr, obu_type, first_picture_in_tu)
+            })?)
         } else {
             None
         };

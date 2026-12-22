@@ -4,10 +4,16 @@
 //! Stream facts through the public API, as an external crate uses it.
 #![expect(clippy::unwrap_used, reason = "fails the test")]
 
-use splot_parser::splot_core::obu::{ObuPayload, ParsedObu, PayloadStatus};
+use splot_parser::splot_core::obu::{
+    ObuPayload, ParsedObu, PayloadStatus, dispatch_obu_payload_observed,
+    read_obu_header_from_slice_observed,
+};
 use splot_parser::splot_core::span::ByteOffset;
-use splot_parser::splot_core::syntax::{SyntaxLimits, SyntaxRecorder};
+use splot_parser::splot_core::syntax::{
+    RecordedScope, SyntaxEvent, SyntaxLimits, SyntaxRecorder, SyntaxTrace,
+};
 use splot_parser::splot_core::types::{EmbeddedLayerId, ExtendedLayerId, ObuType};
+use std::collections::BTreeSet;
 mod common;
 
 use common::{obu_type, units, vectors};
@@ -372,9 +378,68 @@ fn delimiters_and_sequence_headers_can_come_from_outside_the_stream() {
     assert_eq!(run(&mut parser), unknown);
 }
 
+/// Checks that the spec section of each scope has the names of the scope and of its elements.
+fn check_names(trace: SyntaxTrace, seen: &mut BTreeSet<(String, String)>) {
+    const SPEC: &str = include_str!("../../../docs/spec/av2/1.0.0/05-syntax-structures.md");
+    let mut sections = vec!["5.2.1".to_owned()];
+    for event in trace.events {
+        let name = match event {
+            SyntaxEvent::EnterScope(RecordedScope::Structure { name, spec_section }) => {
+                sections.push(spec_section.unwrap().into_owned());
+                name
+            }
+            SyntaxEvent::EnterScope(_) => {
+                sections.push(sections.last().unwrap().clone());
+                continue;
+            }
+            SyntaxEvent::ExitScope => {
+                sections.pop();
+                continue;
+            }
+            SyntaxEvent::FieldRead(field) => field.name,
+            SyntaxEvent::FieldAbsent(field) => field.name,
+            _ => continue,
+        };
+        let section = sections.last().unwrap();
+        if seen.insert((section.clone(), name.to_string())) {
+            let (_, text) = SPEC.split_once(&format!("# § {section} ")).unwrap();
+            let text = text.split("# § ").next().unwrap();
+            let mut words = text.split(|c: char| !c.is_alphanumeric() && c != '_');
+            let found = words.any(|word| Some(word) == name.split('[').next());
+            assert!(found, "{name} is not in § {section}");
+        }
+    }
+}
+
+#[test]
+fn generated_payloads_give_names_of_the_spec() {
+    let (mut names, mut state) = (BTreeSet::new(), 1_u64);
+    for _ in 0..1 << 14 {
+        let mut random = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            state.to_be_bytes()
+        };
+        let [extended_layer, obu_type, mask, ..] = random();
+        let payload: Vec<u8> = (0..256).map(|_| random()[0] & mask).collect();
+        let header = [
+            0x80 | obu_type & 0x7C,
+            if extended_layer & 1 == 0 { 0 } else { 31 },
+        ];
+        let mut recorder = SyntaxRecorder::new(SyntaxLimits::new(1 << 20, 64));
+        let start = ByteOffset::new(0);
+        let header = read_obu_header_from_slice_observed(&header, start, &mut recorder).unwrap();
+        let _ = dispatch_obu_payload_observed(header, &payload, start, &mut recorder);
+        check_names(recorder.finish(), &mut names);
+    }
+    assert!(names.len() > 500);
+}
+
 #[test]
 fn syntax_observation_does_not_change_the_facts() {
     let (mut traced_frames, mut changes) = (0, 0);
+    let mut names = BTreeSet::new();
     for folder in ["valid", "invalid"] {
         let mut files: Vec<_> = std::fs::read_dir(vectors().join(folder))
             .unwrap()
@@ -402,6 +467,7 @@ fn syntax_observation_does_not_change_the_facts() {
                         assert_eq!(end, core.consumed_bits + tile_bit, "{name}");
                         traced_frames += 1;
                     }
+                    check_names(trace, &mut names);
                 }
                 let [end, traced_end] = [&mut plain, &mut traced].map(Parser::end_temporal_unit);
                 assert_eq!(format!("{traced_end:?}"), format!("{end:?}"));

@@ -14,8 +14,7 @@ use splot_core::obu::{
 };
 use splot_core::span::{BitSpan, ByteOffset};
 use splot_core::syntax::{
-    RecordedScope, SyntaxDescriptor, SyntaxEvent, SyntaxLimits, SyntaxRecorder, SyntaxTrace,
-    SyntaxValue,
+    SyntaxDescriptor, SyntaxEvent, SyntaxLimits, SyntaxRecorder, SyntaxTrace, SyntaxValue,
 };
 use splot_core::types::{
     EmbeddedLayerId, ExtendedLayerId, GLOBAL_XLAYER_ID, ObuType, TemporalLayerId,
@@ -36,35 +35,6 @@ fn hdr(obu_type: ObuType, xlayer: ExtendedLayerId) -> ObuHeader {
     }
 }
 
-const SPEC: &str = include_str!("../../../docs/spec/av2/1.0.0/05-syntax-structures.md");
-
-fn has_word(text: &str, word: &str) -> bool {
-    text.match_indices(word).any(|(at, _)| {
-        let is_word = |c: char| c.is_alphanumeric() || c == '_';
-        !text[..at].ends_with(is_word) && !text[at + word.len()..].starts_with(is_word)
-    })
-}
-
-fn assert_names_match_spec(trace: &SyntaxTrace) {
-    let read = trace.fields_read().map(|f| &f.name);
-    for name in read.chain(trace.fields_absent().map(|f| &f.name)) {
-        assert!(has_word(SPEC, name), "{name} is not a name in the spec");
-    }
-    for event in &trace.events {
-        let SyntaxEvent::EnterScope(RecordedScope::Structure {
-            name,
-            spec_section: Some(section),
-        }) = event
-        else {
-            continue;
-        };
-        let heading = format!("{section} ");
-        let mut sections = SPEC.split("# § ");
-        let found = sections.any(|text| text.starts_with(&heading) && has_word(text, name));
-        assert!(found, "{name} is not in § {section}");
-    }
-}
-
 fn assert_scopes_balanced(trace: &SyntaxTrace) {
     let mut depth: isize = 0;
     for event in &trace.events {
@@ -78,7 +48,6 @@ fn assert_scopes_balanced(trace: &SyntaxTrace) {
         }
     }
     assert_eq!(depth, 0, "unclosed scope in trace");
-    assert_names_match_spec(trace);
 }
 
 fn assert_contiguous_reads(trace: &SyntaxTrace, expected_total_bits: u64) {
@@ -433,18 +402,5 @@ fn all_other_obu_header_parsers_emit_balanced_traces() {
         let trace = rec.finish();
         assert_scopes_balanced(&trace);
         assert!(trace.fields_read().count() > 0, "{ty:?} emitted no reads");
-    }
-    for metadata_type in 1..=11 {
-        let mut payload = [0; 48];
-        (payload[0], payload[1], payload[47]) = (0x01, metadata_type, 0x80);
-        let mut rec = SyntaxRecorder::with_default_limits();
-        dispatch_obu_payload_observed(
-            hdr(ObuType::MetadataShort, x0),
-            &payload,
-            ByteOffset::new(0),
-            &mut rec,
-        )
-        .unwrap_or_else(|e| panic!("metadata type {metadata_type} failed: {e}"));
-        assert_scopes_balanced(&rec.finish());
     }
 }
