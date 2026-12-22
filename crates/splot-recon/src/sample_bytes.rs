@@ -6,18 +6,10 @@
 
 use std::io::{self, Write};
 
+use splot_core::simd::SimdBackend;
+
 use crate::error::ovf;
 use crate::{BitDepth, DecodedFrame, DecodedFrameInfo, Plane, ReconSample, Result};
-
-macro_rules! with_sample_simd {
-    ($simd:ident => $body:expr) => {
-        if let Some(backend) = crate::auto_backend() {
-            splot_core::with_simd!(backend, $simd => $body)
-        } else {
-            fearless_simd::dispatch!(fearless_simd::Level::baseline(), $simd => $body)
-        }
-    };
-}
 
 const fn bytes_per_sample(bd: BitDepth) -> usize {
     match bd {
@@ -43,18 +35,18 @@ fn visit_converted<S: fearless_simd::Simd, T: ReconSample>(
 }
 
 impl<T: ReconSample> DecodedFrame<T> {
-    /// Writes canonical decoded output sample bytes to `writer`.
-    pub fn write_raw<W: Write + ?Sized>(&self, writer: &mut W) -> io::Result<()> {
+    /// Writes canonical decoded output sample bytes to `writer` using `be`.
+    pub fn write_raw<W: Write + ?Sized>(&self, be: SimdBackend, writer: &mut W) -> io::Result<()> {
         for plane in self.planes() {
-            write_visible_plane(self.bit_depth(), plane.as_plane_ref(), writer)?;
+            write_visible_plane(be, self.bit_depth(), plane.as_plane_ref(), writer)?;
         }
         Ok(())
     }
     crate::pub_getters! {
-        "Visits visible Y, U and V samples in raw output order (1 byte/sample for 8-bit, 2 LE bytes for 10-bit)."
-        fn for_each_visible_byte_chunk(&self, mut visit: impl FnMut(&[u8])) => {
+        "Visits visible Y, U and V samples in raw output order (1 byte/sample for 8-bit, 2 LE bytes for 10-bit) using `backend`."
+        fn for_each_visible_byte_chunk(&self, backend: SimdBackend, mut visit: impl FnMut(&[u8])) => {
             let (bd, mut chunk) = (self.bit_depth(), [0u8; 4096]);
-            with_sample_simd!(simd => for plane in self.planes() { for row in plane.visible_rows() { if bd == BitDepth::Eight && let Some(bytes) = T::u8_slice(row) { visit(bytes); } else { visit_converted(simd, bd, row, &mut chunk, &mut visit); } } });
+            splot_core::with_simd!(backend, simd => for plane in self.planes() { for row in plane.visible_rows() { if bd == BitDepth::Eight && let Some(bytes) = T::u8_slice(row) { visit(bytes); } else { visit_converted(simd, bd, row, &mut chunk, &mut visit); } } });
         };
     }
     fn planes(&self) -> impl Iterator<Item = &Plane<T>> {
@@ -71,14 +63,15 @@ crate::pub_getters! {
     };
 }
 
-/// Writes the visible plane in raw output order.
+/// Writes the visible plane in raw output order using `backend`.
 pub fn write_visible_plane<T: ReconSample, W: Write + ?Sized>(
+    backend: SimdBackend,
     bd: BitDepth,
     plane: crate::PlaneRef<'_, T>,
     writer: &mut W,
 ) -> io::Result<()> {
     let (bps, mut batch, mut filled) = (bytes_per_sample(bd), [0u8; 16 * 1024], 0);
-    with_sample_simd!(simd => {
+    splot_core::with_simd!(backend, simd => {
         for row in plane.visible_rows() {
             for samples in row.chunks(batch.len() / bps) {
                 let len = samples.len() * bps;
@@ -243,6 +236,7 @@ fn kernel_timing_output_bytes() {
                 let mut next = 1;
                 for row in source.chunks_exact(stride) {
                     for_each_sample_byte_chunk(
+                        host,
                         BitDepth::Eight,
                         &black_box(row)[1..=width],
                         |bytes| {
@@ -352,8 +346,9 @@ fn kernel_timing_output_words() {
     }
 }
 
-/// Passes the § 6.16.13 hash input bytes of `samples` to `update` in chunks.
+/// Passes the § 6.16.13 hash input bytes of `samples` to `update` in chunks using `backend`.
 pub fn for_each_sample_byte_chunk<T: ReconSample>(
+    backend: SimdBackend,
     bd: BitDepth,
     samples: &[T],
     mut update: impl FnMut(&[u8]),
@@ -366,7 +361,7 @@ pub fn for_each_sample_byte_chunk<T: ReconSample>(
         return;
     }
     let mut chunk = [0u8; CHUNK_BYTES];
-    with_sample_simd!(simd => visit_converted(simd, bd, samples, &mut chunk, &mut update));
+    splot_core::with_simd!(backend, simd => visit_converted(simd, bd, samples, &mut chunk, &mut update));
 }
 
 #[cfg(test)]
@@ -396,14 +391,14 @@ mod tests {
         v: Vec<T>,
     ) -> DecodedFrame<T> {
         let info = DecodedFrameInfo::new(OutputIndex::new(0), bd, Mono, sz(g.0, g.1), vis).unwrap();
-        DecodedFrame::try_new(info, FramePlanes::new(pl(g, vis, v), None, None)).unwrap()
+        crate::test_frame(info, FramePlanes::new(pl(g, vis, v), None, None)).unwrap()
     }
     fn emit<T: ReconSample>(f: &DecodedFrame<T>) -> Vec<u8> {
-        let mut out = Vec::new();
-        f.write_raw(&mut out).unwrap();
+        let (be, mut out) = (crate::test_backend(), Vec::new());
+        f.write_raw(be, &mut out).unwrap();
         assert_eq!(visible_byte_len(f.info()).unwrap(), out.len());
         let mut rem = out.as_slice();
-        f.for_each_visible_byte_chunk(|c| rem = rem.strip_prefix(c).unwrap());
+        f.for_each_visible_byte_chunk(be, |c| rem = rem.strip_prefix(c).unwrap());
         assert!(rem.is_empty());
         out
     }
@@ -431,7 +426,7 @@ mod tests {
     fn visible_plane_layouts_match_golden_vectors() {
         let row: Vec<_> = (0..4097).map(|i| (i % 251) as u8).collect();
         let mut rem = row.as_slice();
-        for_each_sample_byte_chunk(B8, &row, |c| {
+        for_each_sample_byte_chunk(crate::test_backend(), B8, &row, |c| {
             rem = rem.strip_prefix(c).unwrap();
         });
         assert!(rem.is_empty());
@@ -461,7 +456,7 @@ mod tests {
 
         let i10 = DecodedFrameInfo::new(OutputIndex::new(0), B10, Yuv420, sz(2, 2), rc(0, 0, 2, 2))
             .unwrap();
-        let f10 = DecodedFrame::try_new(
+        let f10 = crate::test_frame(
             i10,
             FramePlanes::new(
                 pl((2, 2, 2), rc(0, 0, 2, 2), vec![1u16, 0x0102, 511, 1023]),
@@ -487,7 +482,7 @@ mod tests {
             let info =
                 DecodedFrameInfo::new(OutputIndex::new(0), B8, fmt, sz(3, h), rc(0, 0, 3, h))
                     .unwrap();
-            let f = DecodedFrame::try_new(
+            let f = crate::test_frame(
                 info,
                 FramePlanes::new(
                     pl((3, h, 3), rc(0, 0, 3, h), yv),
@@ -512,7 +507,8 @@ mod tests {
             writes: 0,
             bytes: Vec::new(),
         };
-        f10.write_raw(&mut w).unwrap();
+        let be = crate::test_backend();
+        f10.write_raw(be, &mut w).unwrap();
         assert_eq!((w.writes, w.bytes.as_slice()), (3, &want10[..]));
         let mut fw = Writer {
             fail: true,
@@ -520,13 +516,17 @@ mod tests {
             bytes: Vec::new(),
         };
         assert_eq!(
-            compact.write_raw(&mut fw).unwrap_err().kind(),
+            compact.write_raw(be, &mut fw).unwrap_err().kind(),
             io::ErrorKind::BrokenPipe
         );
     }
 
     #[test]
     fn fill_sample_bytes_matches_scalar_oracle_across_lane_boundaries() {
+        use splot_core::simd::{SimdPolicy, resolve_backend};
+        let backends: Vec<_> = core::iter::once(crate::test_backend())
+            .chain(resolve_backend(SimdPolicy::Sse2))
+            .collect();
         let mut st = 0x517c_c1b7_2722_0a95u64;
         let mut next = |bound: u64| {
             st ^= st << 13;
@@ -552,19 +552,15 @@ mod tests {
                         B8 => words.iter().map(|&s| s as u8).collect(),
                         B10 => words.iter().flat_map(|s| s.to_le_bytes()).collect(),
                     };
-                    for backend in [crate::auto_backend(), None] {
+                    for &backend in &backends {
                         let mut got = vec![0xaa; words.len() * bytes_per_sample(depth)];
-                        if let Some(b) = backend {
-                            splot_core::with_simd!(b, simd => fill_sample_bytes_simd(simd, depth, &words, &mut got));
-                        } else {
-                            fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => fill_sample_bytes_simd(simd, depth, &words, &mut got));
-                        }
+                        splot_core::with_simd!(backend, simd => fill_sample_bytes_simd(simd, depth, &words, &mut got));
                         assert_eq!(got, want, "{depth:?} len={len}");
                     }
                     if depth == B8 {
                         let bytes: Vec<u8> = words.iter().map(|&v| v as u8).collect();
-                        let mut got = Vec::new();
-                        for_each_sample_byte_chunk(B8, &bytes, |c| got.extend(c.iter().copied()));
+                        let mut got = Vec::<u8>::new();
+                        for_each_sample_byte_chunk(backends[0], B8, &bytes, |c| got.extend(c));
                         assert_eq!(got, bytes);
                     }
                 }

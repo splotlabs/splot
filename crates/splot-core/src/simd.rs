@@ -173,12 +173,6 @@ pub struct SimdBackend {
     wide: WideToken,
 }
 impl SimdBackend {
-    /// Resolves and caches the active host SIMD backend under [`SimdPolicy::Auto`].
-    #[inline]
-    pub fn auto() -> Option<Self> {
-        static BACKEND: OnceLock<Option<SimdBackend>> = OnceLock::new();
-        *BACKEND.get_or_init(|| resolve_backend(SimdPolicy::Auto).ok())
-    }
     /// Observation tag of the widest level this backend runs.
     pub const fn kind(self) -> SelectedBackend {
         if self.wide.is_some() {
@@ -529,7 +523,6 @@ mod tests {
             other => other,
         };
         assert_eq!((base.kind(), auto.scope(|| base)), (expected_base, base));
-        assert_eq!(SimdBackend::auto(), Some(auto));
         #[cfg(target_arch = "x86_64")]
         {
             let avx2 = CpuCapabilities::from_flags(true, true, false, false);

@@ -74,7 +74,7 @@ helpers! {
     fn settled_frame() -> DecodedFrame<u8> {
         let mut ws = CurrentFrameWorkspace::new(info(WIDTH, HEIGHT), 0u8).expect("workspace");
         for row in 0..HEIGHT { ws.fill_rect(PlaneId::Y, PlaneRect::new(0, row, WIDTH, 1).expect("row rect"), (row % 251) as u8).expect("row fill"); }
-        ws.freeze().expect("frozen frame")
+        ws.freeze(crate::test_support::test_backend()).expect("frozen frame")
     }
 
     fn published_progress(published: usize) -> (RefFrameSlot<u8>, FrameSlotWriter<u8>) {
@@ -128,7 +128,7 @@ test_fns! {
         let mut ws = CurrentFrameWorkspace::new(crop_info, 0u8).unwrap();
         ws.set_reconstructed_sample(PlaneId::Y, 0, 0, 31).unwrap();
         ws.set_reconstructed_sample(PlaneId::Y, 271, 271, 201).unwrap();
-        let cropped = ws.freeze().unwrap();
+        let cropped = ws.freeze(crate::test_support::test_backend()).unwrap();
         let r_crop = ReferencePlanes::settled(&cropped);
         let v_crop = r_crop.plane_view(PlaneId::Y, ALL_ROWS, OFFSET).unwrap();
         assert_eq!(((v_crop.width(), v_crop.height()), v_crop.row(0)[0], v_crop.row(271)[271]), ((272, 272), 31, 201));

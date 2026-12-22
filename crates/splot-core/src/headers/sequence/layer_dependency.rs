@@ -25,12 +25,14 @@ const fn layer_map_bit(
 impl MLayerDependencyMap {
     /// Builds the § 5.4.1 default fill over all `MAX_NUM_MLAYERS x MAX_NUM_MLAYERS` entries.
     pub fn default_for(max_mlayer_id: EmbeddedLayerId) -> Self {
-        let max_mlayer = usize::from(max_mlayer_id.get()).min(MAX_NUM_MLAYERS - 1);
-        let mut map = [0u8; MAX_NUM_MLAYERS];
-        for (curr, row) in map.iter_mut().enumerate().take(max_mlayer + 1) {
-            *row = ((1u16 << (curr + 1)) - 1) as u8;
-        }
-        Self(map)
+        let max = usize::from(max_mlayer_id.get());
+        Self(core::array::from_fn(|i| {
+            if i <= max {
+                u8::MAX >> (MAX_NUM_MLAYERS - 1 - i)
+            } else {
+                0
+            }
+        }))
     }
     /// Returns `MLayerDependencyMap[curr][reference]`.
     #[inline]
@@ -50,26 +52,17 @@ impl MLayerDependencyMap {
         }
     }
     /// Derives `MLayerPresenceMap` (AV2 § 5.4.1): reflexive-transitive closure of dependencies.
+    /// Each byte starts with its own layer present. A one in the low bit of each
+    /// dependent byte copies the lower layers into that byte by multiplication.
     pub fn presence_map(&self) -> MLayerPresenceMap {
-        let mut presence = [0u8; MAX_NUM_MLAYERS];
-        for mlayer_id in 0..MAX_NUM_MLAYERS {
-            let deps = self.0[mlayer_id] | (1u8 << mlayer_id);
-            let mut row = 0u8;
-            for ref_mlayer in 0..MAX_NUM_MLAYERS {
-                let bit = 1u8 << ref_mlayer;
-                if deps & bit != 0 {
-                    row |= bit;
-                    let inherited = if ref_mlayer == mlayer_id {
-                        row
-                    } else {
-                        presence[ref_mlayer]
-                    };
-                    row |= inherited & (bit - 1);
-                }
-            }
-            presence[mlayer_id] = row;
+        let mut rows = u64::from_le_bytes(self.0) | 0x8040_2010_0804_0201;
+        for layer in 1..MAX_NUM_MLAYERS - 1 {
+            let inherited = (rows >> (8 * layer)) & ((1 << layer) - 1);
+            let users =
+                (rows >> layer) & (u64::from_le_bytes([1; MAX_NUM_MLAYERS]) << (8 * (layer + 1)));
+            rows |= inherited * users;
         }
-        MLayerPresenceMap(presence)
+        MLayerPresenceMap(rows.to_le_bytes())
     }
 }
 /// Derived `MLayerPresenceMap[mlayerId][refMlayer]` (AV2 § 5.4.1).
@@ -101,16 +94,12 @@ impl MLayerPresenceMap {
 pub struct TLayerDependencyMap([u16; MAX_NUM_MLAYERS]);
 impl TLayerDependencyMap {
     /// Builds the § 5.4.1 default fill over all `MAX_NUM_MLAYERS x MAX_NUM_TLAYERS^2` entries.
+    /// Each nibble is a row of the triangular temporal dependency map.
     pub fn default_for(max_tlayer_id: TemporalLayerId, max_mlayer_id: EmbeddedLayerId) -> Self {
         let max_t = usize::from(max_tlayer_id.get()).min(MAX_NUM_TLAYERS - 1);
-        let max_m = usize::from(max_mlayer_id.get()).min(MAX_NUM_MLAYERS - 1);
-        let mut plane = 0u16;
-        for t in 0..=max_t {
-            plane |= ((1u16 << (t + 1)) - 1) << (t * MAX_NUM_TLAYERS);
-        }
-        let mut map = [0u16; MAX_NUM_MLAYERS];
-        map[..=max_m].fill(plane);
-        Self(map)
+        let max_m = usize::from(max_mlayer_id.get());
+        let plane = [0x1, 0x31, 0x731, 0xf731][max_t];
+        Self(core::array::from_fn(|i| if i <= max_m { plane } else { 0 }))
     }
     /// Returns `TLayerDependencyMap[mlayer][curr][reference]`.
     #[inline]
@@ -190,21 +179,18 @@ pub(super) fn parse_dependency_maps<O: SyntaxObserver>(
             false,
         )?;
         for m_layer in 0..=max_mlayer_id.get() {
+            let signaled = m_layer == 0 || multi_tlayer_dependency_map_present_flag;
             sr.in_loop_item("m_layer", usize::from(m_layer), |sr| {
                 for curr_tlayer in 1..=max_tlayer_id.get() {
                     sr.in_loop_item("curr_tlayer", usize::from(curr_tlayer), |sr| {
+                        if !signaled {
+                            return Ok(());
+                        }
                         for ref_tlayer in (0..=curr_tlayer).rev() {
-                            let bit = if multi_tlayer_dependency_map_present_flag || m_layer == 0 {
+                            let bit =
                                 sr.in_loop_item("ref_tlayer", usize::from(ref_tlayer), |sr| {
                                     sr.read_flag("tlayer_dependency_map")
-                                })?
-                            } else {
-                                tlayer_dependency_map.depends_on(
-                                    EmbeddedLayerId::from_bits(0),
-                                    TemporalLayerId::from_bits(curr_tlayer),
-                                    TemporalLayerId::from_bits(ref_tlayer),
-                                )
-                            };
+                                })?;
                             tlayer_dependency_map.set(m_layer, curr_tlayer, ref_tlayer, bit);
                         }
                         Ok(())
@@ -212,6 +198,11 @@ pub(super) fn parse_dependency_maps<O: SyntaxObserver>(
                 }
                 Ok(())
             })?;
+        }
+        if !multi_tlayer_dependency_map_present_flag {
+            let max = usize::from(max_mlayer_id.get()).min(MAX_NUM_MLAYERS - 1);
+            let first = tlayer_dependency_map.0[0];
+            tlayer_dependency_map.0[..=max].fill(first);
         }
     }
     Ok(DependencyMaps {

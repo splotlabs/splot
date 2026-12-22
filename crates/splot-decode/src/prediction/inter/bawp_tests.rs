@@ -66,7 +66,7 @@ helpers! {
     fn flat_frame(fmt: PixelFormat, w: usize, h: usize, fills: [u8; 3]) -> TestResult<DecodedFrame<u8>> {
         let mk = |pw, ph, fill| -> TestResult<Plane<u8>> { Ok(Plane::from_vec(PlaneSize::new(pw, ph)?, pw, PlaneRect::new(0, 0, pw, ph)?, vec![fill; pw * ph])?) };
         let (cw, ch) = (w.div_ceil(1 << fmt.subsampling_x()), h.div_ceil(1 << fmt.subsampling_y()));
-        Ok(DecodedFrame::try_new(frame_info(fmt, w, h)?, FramePlanes::new(mk(w, h, fills[0])?, Some(mk(cw, ch, fills[1])?), Some(mk(cw, ch, fills[2])?)))?)
+        Ok(DecodedFrame::try_new(crate::test_support::test_backend(), frame_info(fmt, w, h)?, FramePlanes::new(mk(w, h, fills[0])?, Some(mk(cw, ch, fills[1])?), Some(mk(cw, ch, fills[2])?)))?)
     }
 
     fn published_reference(w: usize, h: usize, rows: usize, fill: u8) -> TestResult<(RefFrameSlot<u8>, FrameSlotWriter<u8>)> {

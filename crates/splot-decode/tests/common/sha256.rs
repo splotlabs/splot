@@ -4,8 +4,9 @@
 use std::fmt::Write as _;
 
 pub(crate) fn picture_digest(frame: super::PictureFrame<'_>) -> String {
+    let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto).unwrap();
     let mut bytes = Vec::new();
-    frame.for_each_visible_byte_chunk(|chunk| bytes.extend_from_slice(chunk));
+    frame.for_each_visible_byte_chunk(backend, |chunk| bytes.extend_from_slice(chunk));
     sha256_hex(&bytes)
 }
 

@@ -1084,7 +1084,11 @@ impl IntraTileSyntax {
             .map(|inter| inter.tile.temporal_records(self.backend))
             .unwrap_or_default();
         let segment_ids = self.segments.map(|segments| segments.ids);
-        let frame = self.recon.workspace.freeze().map_err(rule("frame"))?;
+        let frame = self
+            .recon
+            .workspace
+            .freeze(self.backend)
+            .map_err(rule("frame"))?;
         Ok((
             frame,
             TileEnd {
@@ -1491,6 +1495,7 @@ impl FastIntraEdges {
         match y_mode {
             IntraMode::Dc => {
                 let dc = predict_intra_dc_rect_value(
+                    self.backend,
                     self.bit_depth,
                     self.size,
                     IntraDcEdges::new(Some(&self.left[1..=h]), Some(&self.above[1..=w])),
@@ -1499,6 +1504,7 @@ impl FastIntraEdges {
                 out.fill(dc);
             }
             IntraMode::Vertical => predict_intra_cardinal_directional_rect_into(
+                self.backend,
                 self.bit_depth,
                 self.size,
                 IntraCardinalDirection::Vertical,
@@ -1508,6 +1514,7 @@ impl FastIntraEdges {
             )
             .map_err(rule("fast intra vertical"))?,
             IntraMode::Horizontal => predict_intra_cardinal_directional_rect_into(
+                self.backend,
                 self.bit_depth,
                 self.size,
                 IntraCardinalDirection::Horizontal,

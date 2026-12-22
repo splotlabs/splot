@@ -18,19 +18,43 @@ pub const MIN_FRAME_DIMENSION: u32 = 16;
 pub_enums! {
     /// Interoperability point signaled by a non-Configurable profile (Annex A.2 Table A.1).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum InteroperabilityPoint { Iop0, Iop1, Iop2 }
+    pub enum InteroperabilityPoint {
+        /// Interoperability point of profile 0.
+        Iop0,
+        /// Interoperability point of profiles 1, 3 and 4.
+        Iop1,
+        /// Interoperability point of profile 2.
+        Iop2,
+    }
 }
 pub_structs! {
     /// Frame and tile maxima for a table-mapped level (Annex A.4).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct FrameLevelLimits {
-        pub max_pic_size: u64, pub max_width: u32, pub max_height: u32,
-        pub max_tiles: u32, pub max_header_rate: u32, pub max_tile_cols: u32,
+        /// `MaxPicSize`: luma samples in a frame.
+        pub max_pic_size: u64,
+        /// `MaxHSize`: luma samples in a row.
+        pub max_width: u32,
+        /// `MaxVSize`: luma samples in a column.
+        pub max_height: u32,
+        /// `MaxTiles` in a frame.
+        pub max_tiles: u32,
+        /// `MaxHeaderRate`: frame headers per second in the Main tier; the High tier permits 3 times as many.
+        pub max_header_rate: u32,
+        /// `MaxTileCols` in a frame.
+        pub max_tile_cols: u32,
     }
     /// Display-rate, decode-rate and bitrate maxima for a level (Annex A.4).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct LevelRateLimits {
-        pub max_display_rate: u64, pub max_decode_rate: u64, pub main_kbps: u32, pub high_kbps: Option<u32>,
+        /// `MaxDisplayRate`: luma samples per second in the output.
+        pub max_display_rate: u64,
+        /// `MaxDecodeRate`: luma samples per second, with the frames that are not output.
+        pub max_decode_rate: u64,
+        /// Main tier bitrate in units of 1000 bits per second.
+        pub main_kbps: u32,
+        /// High tier bitrate in units of 1000 bits per second; `None` when the level has no High tier.
+        pub high_kbps: Option<u32>,
     }
 }
 impl InteroperabilityPoint {

@@ -60,10 +60,20 @@ impl fmt::Display for BitOffset {
 pub_structs! {
     /// Contiguous byte span in a bitstream.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct ByteSpan { pub start: ByteOffset, pub len: u64 }
+    pub struct ByteSpan {
+        /// Position of the first byte.
+        pub start: ByteOffset,
+        /// Length in bytes.
+        pub len: u64,
+    }
     /// Contiguous bit span relative to an observed bitstream unit.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-    pub struct BitSpan { pub start_bit: u64, pub bit_len: u64 }
+    pub struct BitSpan {
+        /// Position of the first bit, from 0 at the start of the unit.
+        pub start_bit: u64,
+        /// Length in bits.
+        pub bit_len: u64,
+    }
 }
 impl ByteSpan {
     /// Creates a [`ByteSpan`].

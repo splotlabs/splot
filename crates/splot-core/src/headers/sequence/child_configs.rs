@@ -2,6 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! AV2 § 5.4.x sequence-header child config structures and parsers.
+#![expect(
+    missing_docs,
+    reason = "the names without a description are syntax elements of §§ 5.4.2 to 5.4.10"
+)]
 
 use crate::bitio::BitReader;
 use crate::error::{Error, Result};
@@ -20,28 +24,53 @@ pub const MAX_REF_FRAMES: usize = 16;
 pub_enums! {
     /// Sequence superblock size, derived per `get_seq_sb_size()` (AV2 § 5.18.7.6).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum SuperblockSize { Block64x64, Block128x128, Block256x256 }
+    pub enum SuperblockSize {
+        /// 64x64 luma samples.
+        Block64x64,
+        /// 128x128 luma samples.
+        Block128x128,
+        /// 256x256 luma samples.
+        Block256x256,
+    }
     /// DRL reordering mode (AV2 § 5.4.6).
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-    pub enum DrlReorder { #[default] Disabled, Constraint, Always }
+    pub enum DrlReorder {
+        /// `disable_drl_reorder` is 1.
+        #[default] Disabled,
+        /// `constrain_drl_reorder` is 1.
+        Constraint,
+        /// Both flags are 0.
+        Always,
+    }
     /// `CdefOnSkipTxfm` mode (AV2 § 5.4.10).
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-    pub enum CdefOnSkipTxfm { #[default] Adaptive, AlwaysOn, Disabled }
+    pub enum CdefOnSkipTxfm {
+        /// Each frame signals `cdef_on_skip_txfm_frame_enable`.
+        #[default] Adaptive,
+        /// CDEF filters skipped transform blocks in all frames.
+        AlwaysOn,
+        /// CDEF does not filter skipped transform blocks.
+        Disabled,
+    }
 }
 pub_structs! {
     /// `sequence_partition_config()` (AV2 § 5.4.3 / § 6.4.3).
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
     pub struct SequencePartitionConfig {
-        pub use_256x256_superblock: bool, pub use_128x128_superblock: bool,
-        pub enable_sdp: bool, pub enable_extended_sdp: bool,
-        pub enable_ext_partitions: bool, pub enable_uneven_4way_partitions: bool,
-        pub reduce_pb_aspect_ratio: bool, pub max_pb_aspect_ratio: u32,
+        pub use_256x256_superblock: bool, pub use_128x128_superblock: bool, pub enable_sdp: bool,
+        pub enable_extended_sdp: bool, pub enable_ext_partitions: bool,
+        pub enable_uneven_4way_partitions: bool, pub reduce_pb_aspect_ratio: bool,
+        /// `MaxPbAspectRatio`: 2, 4 or 8.
+        pub max_pb_aspect_ratio: u32,
     }
     /// `sequence_segment_config()` (AV2 § 5.4.4 / § 6.4.4).
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
     pub struct SequenceSegmentConfig {
-        pub enable_ext_seg: bool, pub max_segments: u8,
+        pub enable_ext_seg: bool,
+        /// `MaxSegments`: 16 with `enable_ext_seg`, or 8.
+        pub max_segments: u8,
         pub seq_seg_info_present_flag: bool, pub seq_allow_seg_info_change: Option<bool>,
+        /// `None` without `seq_seg_info_present_flag`.
         pub segment_info: Option<SegmentInfo>,
     }
     /// `sequence_intra_config()` (AV2 § 5.4.5 / § 6.4.5).
@@ -58,16 +87,19 @@ pub_structs! {
         pub seq_enabled_motion_modes: [bool; MOTION_MODES],
         pub seq_frame_motion_modes_present_flag: bool, pub enable_six_param_warp_delta: bool,
         pub enable_masked_compound: bool, pub enable_ref_frame_mvs: bool,
-        pub reduced_ref_frame_mvs_mode: bool, pub order_hint_bits: u8,
-        pub enable_refmvbank: bool, pub drl_reorder: DrlReorder,
-        pub explicit_ref_frame_map: bool, pub num_ref_frames: u8,
+        pub reduced_ref_frame_mvs_mode: bool,
+        pub order_hint_bits: u8,
+        pub enable_refmvbank: bool,
+        /// Mode from `disable_drl_reorder` and `constrain_drl_reorder`.
+        pub drl_reorder: DrlReorder,
+        pub explicit_ref_frame_map: bool,
+        pub num_ref_frames: u8,
         pub long_term_frame_id_bits: u8, pub seq_max_drl_bits_minus_1: u32,
         pub allow_frame_max_drl_bits: bool, pub seq_max_bvp_drl_bits_minus_1: u32,
-        pub allow_frame_max_bvp_drl_bits: bool, pub num_same_ref_compound: u8,
-        pub enable_tip: bool, pub enable_tip_output: bool, pub enable_tip_hole_fill: bool,
-        pub enable_mv_traj: bool, pub enable_bawp: bool, pub enable_cwp: bool,
-        pub enable_imp_msk_bld: bool, pub enable_df_sub_pu: bool,
-        pub enable_tip_explicit_qp: bool, pub enable_opfl_refine: u8,
+        pub allow_frame_max_bvp_drl_bits: bool, pub num_same_ref_compound: u8, pub enable_tip: bool,
+        pub enable_tip_output: bool, pub enable_tip_hole_fill: bool, pub enable_mv_traj: bool,
+        pub enable_bawp: bool, pub enable_cwp: bool, pub enable_imp_msk_bld: bool,
+        pub enable_df_sub_pu: bool, pub enable_tip_explicit_qp: bool, pub enable_opfl_refine: u8,
         pub enable_refinemv: bool, pub enable_tip_refinemv: bool, pub enable_bru: bool,
         pub enable_adaptive_mvd: bool, pub enable_mvd_sign_derive: bool,
         pub enable_flex_mvres: bool, pub enable_global_motion: bool,
@@ -96,17 +128,28 @@ pub_structs! {
     pub struct SequenceFilterConfig {
         pub disable_loopfilters_across_tiles: bool, pub enable_cdef: bool, pub enable_gdf: bool,
         pub gdf_unit_matches_sb_size: bool, pub enable_restoration: bool,
-        pub lr_pc_wiener_disabled: bool, pub lr_wiener_nonsep_disabled: bool,
-        pub lr_uv_pc_wiener_disabled: bool, pub lr_tools_uv_present: bool,
-        pub lr_uv_wiener_nonsep_disabled: bool, pub enable_ccso: bool,
-        pub ccso_unit_matches_sb_size: bool, pub cdef_on_skip_txfm: CdefOnSkipTxfm,
+        /// `lr_tools_disable[0][RESTORE_PC_WIENER]`.
+        pub lr_pc_wiener_disabled: bool,
+        /// `lr_tools_disable[0][RESTORE_WIENER_NONSEP]`.
+        pub lr_wiener_nonsep_disabled: bool,
+        /// `lr_tools_disable[1][RESTORE_PC_WIENER]`.
+        pub lr_uv_pc_wiener_disabled: bool,
+        pub lr_tools_uv_present: bool,
+        /// `lr_tools_disable[1][RESTORE_WIENER_NONSEP]`.
+        pub lr_uv_wiener_nonsep_disabled: bool,
+        pub enable_ccso: bool, pub ccso_unit_matches_sb_size: bool,
+        pub cdef_on_skip_txfm: CdefOnSkipTxfm,
         pub df_par_bits_minus_2: u8,
     }
     /// `sequence_tile_config()` (AV2 § 5.4.2 / § 6.4.2).
     #[derive(Debug, Clone, Default, PartialEq, Eq)]
     pub struct SequenceTileConfig {
         pub seq_tile_info_present_flag: bool, pub allow_tile_info_change: Option<bool>,
-        pub params: Option<TileParams>, pub seq_sb_col_starts: std::sync::Arc<[u32]>,
+        /// Tile layout; `None` when it is not signaled or the level is reserved.
+        pub params: Option<TileParams>,
+        /// First superblock column of each tile column; empty without `params`.
+        pub seq_sb_col_starts: std::sync::Arc<[u32]>,
+        /// First superblock row of each tile row; empty without `params`.
         pub seq_sb_row_starts: std::sync::Arc<[u32]>,
     }
 }

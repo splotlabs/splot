@@ -18,21 +18,52 @@ pub_structs! {
     /// Parsed IVF file header.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     pub struct IvfHeader {
-        pub version: u16, pub header_len: u16, pub fourcc: [u8; 4],
-        pub width: u16, pub height: u16, pub timebase_denominator: u32,
-        pub timebase_numerator: u32, pub frame_count: u32, pub unused: u32,
+        /// Container version; [`IvfHeader::new`] writes 0.
+        pub version: u16,
+        /// Bytes before the first frame header, 32 or more.
+        pub header_len: u16,
+        /// Codec tag, `AV02` for AV2.
+        pub fourcc: [u8; 4],
+        /// Picture width in pixels.
+        pub width: u16,
+        /// Picture height in pixels.
+        pub height: u16,
+        /// Dividend of the timestamp rate: `timebase_denominator / timebase_numerator` units per second.
+        pub timebase_denominator: u32,
+        /// Divisor of the timestamp rate.
+        pub timebase_numerator: u32,
+        /// Frame count from the file; the parser does not compare it with the frames.
+        pub frame_count: u32,
+        /// Last four bytes of the fixed header, not interpreted.
+        pub unused: u32,
     }
     /// One IVF frame record and its payload.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct IvfFrame<'a> {
-        pub index: usize, pub header_offset: ByteOffset, pub payload_offset: ByteOffset,
-        pub size: u32, pub pts: u64, pub payload: &'a [u8],
+        /// Position in the file, from 0.
+        pub index: usize,
+        /// Position of the 12-byte frame header.
+        pub header_offset: ByteOffset,
+        /// Position of the first payload byte.
+        pub payload_offset: ByteOffset,
+        /// Payload length in bytes from the frame header.
+        pub size: u32,
+        /// Presentation timestamp in timebase units of the file header.
+        pub pts: u64,
+        /// Annex B data of the frame.
+        pub payload: &'a [u8],
     }
     /// Partial IVF parse result.
     #[derive(Debug)]
     pub struct PartialIvfParse<'a> {
-        pub header: Option<IvfHeader>, pub frames: Vec<IvfFrame<'a>>,
-        pub warnings: Vec<IvfWarning>, pub error: Option<IvfError>,
+        /// File header; `None` when it did not parse.
+        pub header: Option<IvfHeader>,
+        /// Frames before the first error.
+        pub frames: Vec<IvfFrame<'a>>,
+        /// Problems that did not stop the parse.
+        pub warnings: Vec<IvfWarning>,
+        /// Problem that stopped the parse; `None` when the parse reached the end.
+        pub error: Option<IvfError>,
     }
 }
 impl IvfHeader {
@@ -133,6 +164,7 @@ error_enums! {
     /// Errors produced by the IVF container parser.
     #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
     #[non_exhaustive]
+    #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum IvfError {
         #[error("truncated IVF header at byte {offset}: needed {needed} more byte(s)")] TruncatedHeader { offset: ByteOffset, needed: usize },
         #[error("invalid IVF signature: expected DKIF, found 0x{:02X}{:02X}{:02X}{:02X}", .signature[0], .signature[1], .signature[2], .signature[3])] InvalidSignature { offset: ByteOffset, signature: [u8; 4] },
@@ -168,7 +200,15 @@ pub_enums! {
     #[derive(Debug, Clone, PartialEq, Eq)]
     #[non_exhaustive]
     pub enum IvfWarning {
-        TrailingPartialFrameHeader { frame_index: usize, offset: ByteOffset, needed: usize },
+        /// The file ends in the middle of a 12-byte frame header.
+        TrailingPartialFrameHeader {
+            /// Index that the incomplete frame would have.
+            frame_index: usize,
+            /// Position of the end of the file.
+            offset: ByteOffset,
+            /// Bytes that are missing from the frame header.
+            needed: usize,
+        },
     }
 }
 impl IvfWarning {

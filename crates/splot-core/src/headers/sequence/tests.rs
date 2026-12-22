@@ -195,28 +195,26 @@ fn dependency_maps_default_fill_when_flags_absent() {
             && !h.tlayer_dependency_present_flag
             && !h.multi_tlayer_dependency_map_present_flag
     );
-    let (m, t) = (h.mlayer_dependency_map, h.tlayer_dependency_map);
-    for (c, r, ok) in [
-        (0, 0, true),
-        (1, 0, true),
-        (1, 1, true),
-        (0, 1, false),
-        (2, 0, false),
-        (2, 2, false),
-    ] {
-        assert_eq!(m.depends_on(ml(c), ml(r)), ok);
-    }
-    for (mi, c, r, ok) in [
-        (0, 2, 0, true),
-        (1, 2, 0, true),
-        (1, 2, 2, true),
-        (0, 1, 2, false),
-        (2, 1, 0, false),
-    ] {
-        assert_eq!(t.depends_on(ml(mi), tl(c), tl(r)), ok);
-    }
-    for r in 0..MAX_NUM_TLAYERS as u8 {
-        assert!(!t.depends_on(ml(0), tl(3), tl(r)));
+    let m = MLayerDependencyMap::default_for(ml(1));
+    let t = TLayerDependencyMap::default_for(tl(2), ml(1));
+    assert_eq!((h.mlayer_dependency_map, h.tlayer_dependency_map), (m, t));
+    for max_m in 0..8 {
+        let map = MLayerDependencyMap::default_for(ml(max_m));
+        for max_t in 0..4 {
+            let time = TLayerDependencyMap::default_for(tl(max_t), ml(max_m));
+            for layer in 0..8 {
+                for r in 0..8 {
+                    let present = layer <= max_m && r <= layer;
+                    assert_eq!(map.depends_on(ml(layer), ml(r)), present);
+                }
+                for c in 0..4 {
+                    for r in 0..4 {
+                        let allowed = layer <= max_m && c <= max_t && r <= c;
+                        assert_eq!(time.depends_on(ml(layer), tl(c), tl(r)), allowed);
+                    }
+                }
+            }
+        }
     }
 }
 #[test]
@@ -237,18 +235,19 @@ fn mlayer_dependency_override_bit_order() {
 }
 #[test]
 fn mlayer_presence_map_closes_transitive_dependency() {
-    let mut dep = MLayerDependencyMap::default_for(ml(2));
-    dep.set(1, 1, false);
-    dep.set(2, 0, false);
-    assert!(
-        !dep.depends_on(ml(2), ml(0))
-            && dep.depends_on(ml(2), ml(1))
-            && dep.depends_on(ml(1), ml(0))
-    );
-    let p = dep.presence_map();
-    for c in 0..=2u8 {
-        for r in 0..=2u8 {
-            assert_eq!(p.is_present(ml(c), ml(r)), c >= r);
+    for step in [1u8, 2, 3, 7] {
+        let mut dep = MLayerDependencyMap::default_for(ml(0));
+        for c in step..8 {
+            dep.set(c, c - step, true);
+        }
+        assert!(dep.depends_on(ml(step), ml(0)));
+        assert!(!dep.depends_on(ml(step), ml(step)));
+        let presence = dep.presence_map();
+        for c in 0..8 {
+            for r in 0..8 {
+                let reachable = c >= r && r % step == c % step;
+                assert_eq!(presence.is_present(ml(c), ml(r)), reachable);
+            }
         }
     }
     let mut ci = MLayerDependencyMap::default_for(ml(3));

@@ -121,7 +121,7 @@ def_fns! {
             IntraCardinalDirection::Vertical => IntraDirectionalAngleEdges::above(synth_edge(above, left, noneighbour_above(tg.bit_depth), tg.size.width(), &mut synth)?),
             IntraCardinalDirection::Horizontal => IntraDirectionalAngleEdges::left(synth_edge(left, above, noneighbour_left(tg.bit_depth), tg.size.height(), &mut synth)?),
         };
-        predict_intra_block(be, ws, scratch, block, tg, |out, stride| sr::predict_intra_cardinal_directional_rect_into(tg.bit_depth, tg.size, dir, card_edges, out, stride).map_err(Into::into))
+        predict_intra_block(be, ws, scratch, block, tg, |out, stride| sr::predict_intra_cardinal_directional_rect_into(be, tg.bit_depth, tg.size, dir, card_edges, out, stride).map_err(Into::into))
     };
 
     fn build_cardinal_luma_mrl_edge['a, T: ReconSample](ws: &CurrentFrameWorkspace<T>, tg: BlockTarget, dir: IntraCardinalDirection, (mrl_idx, above_idx): (usize, usize), av: IntraEdgeAvailability, buf: &'a mut [T; 64]) -> Res<IntraDirectionalAngleEdges<'a, T>> => {
@@ -147,11 +147,11 @@ def_fns! {
             let sec = resize_intra_scratch(&mut scratch.intra_prediction, PlaneId::Y, tg.size.sample_count())?;
             let mut edge = [T::default(); 64];
             let edges = build_cardinal_luma_mrl_edge(ws, tg, dir, (0, 0), av, &mut edge)?;
-            sr::predict_intra_cardinal_directional_rect_into(tg.bit_depth, tg.size, dir, edges, sec, tg.size.width())?;
+            sr::predict_intra_cardinal_directional_rect_into(be, tg.bit_depth, tg.size, dir, edges, sec, tg.size.width())?;
         }
         let mut edge = [T::default(); 64];
         let edges = build_cardinal_luma_mrl_edge(ws, tg, dir, (mrl.mrl_index, mrl.above_mrl_index), av, &mut edge)?;
-        commit_mrl_luma_block(be, ws, scratch, block, tg, blend, |out, stride| sr::predict_intra_cardinal_directional_rect_into(tg.bit_depth, tg.size, dir, edges, out, stride).map_err(Into::into))
+        commit_mrl_luma_block(be, ws, scratch, block, tg, blend, |out, stride| sr::predict_intra_cardinal_directional_rect_into(be, tg.bit_depth, tg.size, dir, edges, out, stride).map_err(Into::into))
     };
 
     pub(crate) fn build_one_sided_idif_edge_for_side[T: ReconSample](be: SimdBackend, ws: &CurrentFrameWorkspace<T>, plane_id: PlaneId, (px, py): (usize, usize), (wid, hgt): (usize, usize), above: bool, num4_far: usize, (mrl_idx, above_mrl_idx): (usize, usize), av: IntraEdgeAvailability, bd: BitDepth, flt: OneSidedEdgeFilter, edge: &mut OneSidedIdifEdge<T>) -> Res => {

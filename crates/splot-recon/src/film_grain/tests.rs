@@ -8,9 +8,9 @@ use splot_core::types::ObuType;
 
 use super::template::tests::scalar_templates;
 use super::{
-    ActiveFilmGrain, GrainGeometry, SCALING_LUT_LEN, Stripe, apply_film_grain,
-    apply_film_grain_into_with, init_scaling_lut, output_ranges, plane_axis_lengths, round2,
-    scale_lut, scaling_points_for_plane, stripe_count, stripe_row_slice,
+    ActiveFilmGrain, GrainGeometry, SCALING_LUT_LEN, Stripe, apply_film_grain_into_with,
+    init_scaling_lut, output_ranges, plane_axis_lengths, round2, scale_lut,
+    scaling_points_for_plane, stripe_count, stripe_row_slice,
 };
 use crate::{
     BitDepth, DecodedFrame, DecodedFrameInfo, FramePlaneSamples, FramePlanes, OutputIndex,
@@ -138,7 +138,16 @@ fn frame_at_depth<T: ReconSample>(
         PlaneRect::new(0, 0, width, height).unwrap(),
     )
     .unwrap();
-    DecodedFrame::try_new(info, FramePlanes::new(y_plane, u_plane, v_plane)).unwrap()
+    crate::test_frame(info, FramePlanes::new(y_plane, u_plane, v_plane)).unwrap()
+}
+
+fn apply_film_grain<T: ReconSample>(
+    frame: &DecodedFrame<T>,
+    model: &FilmGrainModel,
+    seed: u16,
+) -> crate::Result<DecodedFrame<T>> {
+    let spare = FramePlaneSamples::default();
+    apply_film_grain_into_with(crate::test_backend(), frame, model, seed, spare)
 }
 
 fn output_samples<T: ReconSample>(frame: &DecodedFrame<T>) -> Vec<u16> {

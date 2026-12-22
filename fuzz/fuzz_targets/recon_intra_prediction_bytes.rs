@@ -3,15 +3,13 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use splot_core::simd::{SimdBackend, SimdPolicy, resolve_backend};
+use splot_core::simd::SimdBackend;
 use splot_fuzz::FuzzInput;
-use splot_fuzz::recon::{bit_depth, pixel_format, sample, samples};
+use splot_fuzz::recon::{backend, bit_depth, pixel_format, sample, samples};
 use splot_recon::*;
 
 fuzz_target!(|data: &[u8]| {
-    let Ok(backend) = resolve_backend(SimdPolicy::Auto) else {
-        return;
-    };
+    let backend = backend();
     let mut input = FuzzInput::new(data);
     let sel = input.byte();
     let bd = bit_depth(sel);
@@ -86,7 +84,7 @@ fn run_case<T: ReconSample>(be: SimdBackend, input: &mut FuzzInput<'_>, bd: BitD
         );
         match op {
             0 => {
-                let _ = predict_intra_dc_rect_value(bd, sz, dc);
+                let _ = predict_intra_dc_rect_value(be, bd, sz, dc);
                 let sum = |edge: Option<&[T]>| {
                     edge.map(|e| e.iter().map(|v| u32::from(v.to_u16())).sum::<u32>())
                 };
@@ -127,7 +125,8 @@ fn run_case<T: ReconSample>(be: SimdBackend, input: &mut FuzzInput<'_>, bd: BitD
                 } else {
                     IntraCardinalDirection::Horizontal
                 };
-                let _ = predict_intra_cardinal_directional_rect_into(bd, sz, d, dir, &mut out, s);
+                let _ =
+                    predict_intra_cardinal_directional_rect_into(be, bd, sz, d, dir, &mut out, s);
             }
             4 => {
                 let _ = predict_intra_ibp_dc_rect_into_with(be, bd, sz, dc, &mut out, s);
@@ -176,7 +175,7 @@ fn predict_ws_dc<T: ReconSample>(
         IntraDcEdges::new(edges.left_samples(), edges.above_samples()),
         sz.width(),
     );
-    if let Ok(value) = predict_intra_dc_rect_value(bd, sz, dc) {
+    if let Ok(value) = predict_intra_dc_rect_value(be, bd, sz, dc) {
         out.fill(value);
         let _ = ws.write_rect_block_with(be, p, x, y, sz, &out);
     }
@@ -239,5 +238,5 @@ fn run_workspace<T: ReconSample>(
             let _ = ws.samples(p).map(<[T]>::len);
         }
     }
-    let _ = ws.freeze();
+    let _ = ws.freeze(be);
 }

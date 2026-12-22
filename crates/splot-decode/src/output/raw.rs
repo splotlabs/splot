@@ -7,10 +7,10 @@ use std::io::Write;
 
 use splot_recon::{DecodedFrame, ReconSample};
 
-use crate::DecodeOptions;
 use crate::bitstream::byte_stream::UnitSource;
 use crate::error::{DecodeOutputError, DecodeOutputOperation, Result};
 use crate::pipeline::PipelineDecodedFrame;
+use crate::{DecodeOptions, SimdBackend};
 
 pub(crate) fn write_raw_stream_from_plan(
     source: &mut dyn UnitSource,
@@ -18,7 +18,7 @@ pub(crate) fn write_raw_stream_from_plan(
     session: &crate::pipeline::DecodeSession,
     writer: &mut (dyn Write + Send),
 ) -> Result<()> {
-    let mut seen_xlayer = None;
+    let (backend, mut seen_xlayer) = (session.backend(), None);
     crate::pipeline::emit_frames(
         source,
         options,
@@ -28,8 +28,8 @@ pub(crate) fn write_raw_stream_from_plan(
         |output, frame, pool| {
             super::track_flat_output_xlayer(&mut seen_xlayer, output.extended_layer_id)?;
             match &frame {
-                PipelineDecodedFrame::Eight(f) => write_raw_frame(f.get(), writer)?,
-                PipelineDecodedFrame::Ten(f) => write_raw_frame(f.get(), writer)?,
+                PipelineDecodedFrame::Eight(f) => write_raw_frame(backend, f.get(), writer)?,
+                PipelineDecodedFrame::Ten(f) => write_raw_frame(backend, f.get(), writer)?,
             }
             frame.recycle_display(output, options, pool);
             Ok(())
@@ -54,11 +54,12 @@ pub(crate) fn discard_raw_stream_from_plan(
     )
 }
 fn write_raw_frame<T: ReconSample>(
+    backend: SimdBackend,
     frame: &DecodedFrame<T>,
     writer: &mut (dyn Write + Send),
 ) -> Result<()> {
     frame
-        .write_raw(writer)
+        .write_raw(backend, writer)
         .map_err(|s| DecodeOutputError::io(DecodeOutputOperation::WriteRawStream, s).into())
 }
 #[cfg(test)]

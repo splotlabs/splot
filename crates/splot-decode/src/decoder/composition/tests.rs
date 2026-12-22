@@ -39,7 +39,7 @@ helpers! {
     }
     fn compose_raw(comp: &mut AtlasCompositor, lay: &AtlasLayout, pics: &[Picture]) -> Vec<u8> {
         let mut raw = Vec::new();
-        comp_call(comp, lay, pics).unwrap().write_raw(&mut raw).unwrap();
+        comp_call(comp, lay, pics).unwrap().write_raw(pics[0].simd_backend(), &mut raw).unwrap();
         raw
     }
     fn decode_atlas_fixture(bytes: &[u8], policy: SimdPolicy) -> Vec<Picture> {
