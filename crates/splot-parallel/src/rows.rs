@@ -21,7 +21,7 @@ use crate::scoped::AbortOnUnwind;
 pub use crate::stage::{ParallelStage, Stage, StripeStage};
 use crate::wake::{IdleWake, Line, WaitOutcome, WaitSignal, WakeTarget, bind_waker};
 
-/// One row of one stage, chosen by [`FrameWork::claim`] and run by [`FrameWork::run`].
+/// One row of one stage, chosen by [`FrameWork::claim`] and run by the closure given to [`WorkerLoop::run`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Claim {
     /// The frame's own stage index.
@@ -38,8 +38,6 @@ pub trait FrameWork: Send + Sync {
     fn claim_critical(&self) -> Option<Claim> {
         None
     }
-    /// Runs the claimed row, publishes its progress, and finishes or retries its stage cursor.
-    fn run(&self, claim: Claim, worker: usize);
     /// Whether every stage has finished, including after a failure.
     fn done(&self) -> bool;
 }
@@ -51,10 +49,6 @@ impl<W: FrameWork + ?Sized> FrameWork for Arc<W> {
 
     fn claim_critical(&self) -> Option<Claim> {
         (**self).claim_critical()
-    }
-
-    fn run(&self, claim: Claim, worker: usize) {
-        (**self).run(claim, worker);
     }
 
     fn done(&self) -> bool {
@@ -470,7 +464,7 @@ impl<W: FrameWork + Clone> Core<W> {
     }
 }
 
-/// Worker-thread handle passed to [`RowScheduler::new_with`] so each worker can enter its own compile-time execution context before draining jobs.
+/// Worker-thread handle passed to [`RowScheduler::new`] so each worker can enter its own compile-time execution context before draining jobs.
 pub struct WorkerLoop<W: FrameWork + Clone + 'static> {
     core: Arc<Core<W>>,
     index: usize,
@@ -489,6 +483,8 @@ where
 
 impl<W: FrameWork + Clone + 'static> WorkerLoop<W> {
     /// Binds this thread to its scheduler and runs claimed work via `execute` until shutdown.
+    ///
+    /// `execute` runs the claimed row, publishes its progress, and finishes or retries its stage cursor.
     ///
     /// A panic in `execute` aborts the process: the row would never finish, so the driver would wait for ever.
     #[inline]
@@ -514,19 +510,11 @@ impl<W: FrameWork + Clone + 'static> core::fmt::Debug for RowScheduler<W> {
 }
 
 impl<W: FrameWork + Clone + 'static> RowScheduler<W> {
-    /// Starts `threads` workers named `splot-row-{i}`.
-    ///
-    /// # Errors
-    /// Returns [`ParallelError::ThreadSpawn`] when a thread cannot start.
-    pub fn new(threads: NonZeroUsize) -> Result<Self, ParallelError> {
-        Self::new_with(threads, |worker_loop| worker_loop.run(FrameWork::run))
-    }
-
     /// Starts `threads` workers named `splot-row-{i}` and enters `start` on each worker thread.
     ///
     /// # Errors
     /// Returns [`ParallelError::ThreadSpawn`] when a thread cannot start.
-    pub fn new_with<F>(threads: NonZeroUsize, start: F) -> Result<Self, ParallelError>
+    pub fn new<F>(threads: NonZeroUsize, start: F) -> Result<Self, ParallelError>
     where
         F: FnOnce(WorkerLoop<W>) + Clone + Send + 'static,
     {
@@ -611,6 +599,16 @@ mod tests {
         NonZeroUsize::new(n).unwrap()
     }
 
+    trait RunRow: FrameWork {
+        fn run(&self, claim: Claim);
+    }
+    fn scheduler<W: RunRow + ?Sized + 'static>(workers: usize) -> RowScheduler<Arc<W>> {
+        RowScheduler::new(threads(workers), |w| {
+            w.run(|f: &Arc<W>, claim, _| f.run(claim));
+        })
+        .unwrap()
+    }
+
     struct BarrierBurst {
         stage: ParallelStage,
         barrier: Arc<Barrier>,
@@ -635,13 +633,15 @@ mod tests {
                 .claim(|_| true)
                 .map(|row| Claim { stage: 0, row })
         }
-        fn run(&self, claim: Claim, _: usize) {
+        fn done(&self) -> bool {
+            self.stage.is_finished()
+        }
+    }
+    impl RunRow for BarrierBurst {
+        fn run(&self, claim: Claim) {
             self.barrier.wait();
             self.ran.fetch_add(1, Ordering::AcqRel);
             self.stage.finish(claim.row);
-        }
-        fn done(&self) -> bool {
-            self.stage.is_finished()
         }
     }
 
@@ -672,7 +672,12 @@ mod tests {
                 })
                 .map(|row| Claim { stage: 0, row })
         }
-        fn run(&self, claim: Claim, _: usize) {
+        fn done(&self) -> bool {
+            self.stage.is_finished()
+        }
+    }
+    impl RunRow for Chain {
+        fn run(&self, claim: Claim) {
             self.log.lock().push((self.id, claim.row));
             self.done_rows.publish(if self.fail_at == Some(claim.row) {
                 WatermarkCell::FAILED
@@ -680,9 +685,6 @@ mod tests {
                 claim.row + 1
             });
             self.stage.finish(claim.row);
-        }
-        fn done(&self) -> bool {
-            self.stage.is_finished()
         }
     }
     fn chain(
@@ -737,7 +739,7 @@ mod tests {
 
     #[test]
     fn wake_fanout_and_overlapping_notify_many() {
-        let sched = RowScheduler::<Arc<BarrierBurst>>::new(threads(4)).unwrap();
+        let sched = scheduler::<BarrierBurst>(4);
         for use_notify in [true, false] {
             wait_parked(&sched, 4);
             let burst = BarrierBurst::new(4, 4);
@@ -789,17 +791,19 @@ mod tests {
             };
             Some(Claim { stage: 0, row })
         }
-        fn run(&self, _: Claim, _: usize) {
-            self.ran.fetch_add(1, Ordering::AcqRel);
-        }
         fn done(&self) -> bool {
             self.ran.load(Ordering::Acquire) == 2
+        }
+    }
+    impl RunRow for LateRow {
+        fn run(&self, _: Claim) {
+            self.ran.fetch_add(1, Ordering::AcqRel);
         }
     }
 
     #[test]
     fn row_queued_while_the_only_worker_parks_still_runs() {
-        let sched = RowScheduler::<Arc<LateRow>>::new(threads(1)).unwrap();
+        let sched = scheduler::<LateRow>(1);
         wait_parked(&sched, 1);
         let frame = Arc::new(LateRow {
             wake: sched.wake(),
@@ -822,11 +826,13 @@ mod tests {
         fn claim(&self) -> Option<Claim> {
             (!self.0.swap(true, Ordering::AcqRel)).then_some(Claim { stage: 0, row: 0 })
         }
-        fn run(&self, _: Claim, _: usize) {
-            panic!("row job");
-        }
         fn done(&self) -> bool {
             false
+        }
+    }
+    impl RunRow for PanicRow {
+        fn run(&self, _: Claim) {
+            panic!("row job");
         }
     }
 
@@ -834,7 +840,7 @@ mod tests {
     fn row_job_panic_aborts_instead_of_hanging_the_driver() {
         const CHILD: &str = "SPLOT_ROW_PANIC_CHILD";
         if std::env::var_os(CHILD).is_some() {
-            let sched = RowScheduler::<Arc<PanicRow>>::new(threads(1)).unwrap();
+            let sched = scheduler::<PanicRow>(1);
             sched.push(Arc::new(PanicRow(AtomicBool::new(false))));
             sched.wait(|| false);
         }
@@ -861,7 +867,7 @@ mod tests {
     #[test]
     fn wavefront_retires_propagates_failure_and_isolates_schedulers() {
         let (sched, log, mut frames) = (
-            RowScheduler::new(threads(4)).unwrap(),
+            scheduler::<dyn RunRow>(4),
             Arc::new(Mutex::new(Vec::new())),
             Vec::<Arc<Chain>>::new(),
         );
@@ -874,7 +880,7 @@ mod tests {
                 &log,
                 None,
             );
-            sched.push(Arc::clone(&f) as Arc<dyn FrameWork>);
+            sched.push(Arc::clone(&f) as Arc<dyn RunRow>);
             frames.push(f);
         }
         sched.wait(|| frames.iter().all(|f| Arc::strong_count(f) == 1));
@@ -883,15 +889,12 @@ mod tests {
         let fl = Arc::new(Mutex::new(Vec::new()));
         let f0 = chain(0, 3, None, |_| 0, &fl, Some(1));
         let f1 = chain(1, 3, Some(Arc::clone(&f0.done_rows)), |r| r + 2, &fl, None);
-        sched.push(Arc::clone(&f0) as Arc<dyn FrameWork>);
-        sched.push(Arc::clone(&f1) as Arc<dyn FrameWork>);
+        sched.push(Arc::clone(&f0) as Arc<dyn RunRow>);
+        sched.push(Arc::clone(&f1) as Arc<dyn RunRow>);
         sched.wait(|| Arc::strong_count(&f0) == 1 && Arc::strong_count(&f1) == 1);
         assert_eq!(f0.done_rows.current(), WatermarkCell::FAILED);
 
-        let (sa, sb) = (
-            RowScheduler::<Arc<Chain>>::new(threads(2)).unwrap(),
-            RowScheduler::<Arc<Chain>>::new(threads(2)).unwrap(),
-        );
+        let (sa, sb) = (scheduler::<Chain>(2), scheduler::<Chain>(2));
         let (la, lb) = (
             Arc::new(Mutex::new(Vec::new())),
             Arc::new(Mutex::new(Vec::new())),
@@ -935,10 +938,10 @@ mod tests {
         );
         assert!(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                RowScheduler::<Arc<dyn FrameWork>>::new_with(threads(2), move |w| {
+                RowScheduler::<Arc<dyn RunRow>>::new(threads(2), move |w| {
                     let slot = &first;
                     if let Some(_g) = slot.0.take().unwrap().try_lock_for(Duration::from_secs(5)) {
-                        w.run(FrameWork::run);
+                        w.run(|f, claim, _| f.run(claim));
                         done.store(true, Ordering::Release);
                     }
                 })
@@ -952,7 +955,7 @@ mod tests {
         }
         assert!(finished.load(Ordering::Acquire));
 
-        let sched = RowScheduler::<Arc<Chain>>::new(threads(4)).unwrap();
+        let sched = scheduler::<Chain>(4);
         let (wake, log) = (sched.wake(), Arc::new(Mutex::new(Vec::new())));
         let mut ring: Vec<Arc<Chain>> = (0..2)
             .map(|id| chain(id, 2, None, |_| 0, &log, None))
@@ -969,7 +972,7 @@ mod tests {
         }
         assert_eq!(sched.in_flight(), 0);
 
-        let sched2 = Arc::new(RowScheduler::<Arc<Chain>>::new(threads(2)).unwrap());
+        let sched2 = Arc::new(scheduler::<Chain>(2));
         wait_parked(&sched2, 2);
         let cell = Arc::new(crate::CompletionCell::<usize>::new());
         let (sbg, cbg) = (Arc::clone(&sched2), Arc::clone(&cell));
