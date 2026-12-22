@@ -114,18 +114,6 @@ fn embedded_layers_have_inherited_default_and_unknown_content() {
     assert_eq!(info(&parser, 2).color, None);
     assert_eq!(parser.stream_info(X0, m(3)), None);
 
-    let mut parser = Parser::new();
-    parser.expect_external_configuration();
-    observe(&mut parser, unit);
-    assert!(matches!(
-        parser.content_interpretation(X0, m(0)),
-        Content::Signaled { .. }
-    ));
-    assert_eq!(
-        parser.content_interpretation(X0, m(2)),
-        Content::Unavailable
-    );
-
     let inherits = units("syn-mlayer2-reproducible-8bit.obu");
     let mut parser = Parser::new();
     observe(

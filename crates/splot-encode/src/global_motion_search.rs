@@ -21,8 +21,8 @@
 use crate::write::BitWriter;
 use crate::write::global_motion::write_global_param;
 use splot_recon::{
-    BitDepth, InterpolationFilter, PlaneSlice, SubpelPredictParams, WarpPredictBlockParams,
-    WarpShear, subpel_predict_block_into_with, warp_predict_block_into_with,
+    BitDepth, InterpolationFilter, PlaneSlice, PreparedWarpPrediction, SubpelPredictParams,
+    WarpPredictBlockParams, subpel_predict_block_into_with,
 };
 
 use crate::global_motion::{
@@ -264,40 +264,35 @@ fn block_sad(
 /// The luma SAD of the decoder's block warp with `params` over the cost grid;
 /// `None` for a model whose shear the decoder refuses.
 fn warp_sad(frames: &LumaPair<'_>, params: &[i32; 6]) -> Option<u64> {
-    WarpShear::new(*params)?;
     let backend = crate::simd_backend()?;
     let view = PlaneSlice::from_contiguous(frames.reference, frames.width, frames.height).ok()?;
-    let max = i32::from(frames.bit_depth.max_sample());
+    let block = WarpPredictBlockParams {
+        warp_params: *params,
+        block_x: 0,
+        block_y: 0,
+        subsampling_x: 0,
+        subsampling_y: 0,
+        reference_scale_x: UNSCALED,
+        reference_scale_y: UNSCALED,
+        first_x: 0,
+        first_y: 0,
+        last_x: frames.width as i32 - 1,
+        last_y: frames.height as i32 - 1,
+        bit_depth: frames.bit_depth,
+    };
+    let warp = PreparedWarpPrediction::new(&block).ok()?;
     let mut predicted = [0; 64];
     let mut sad = 0;
     for y in (0..frames.height.saturating_sub(7)).step_by(COST_GRID) {
         for x in (0..frames.width.saturating_sub(7)).step_by(COST_GRID) {
-            let block = WarpPredictBlockParams {
-                warp_params: *params,
-                block_x: x as i32,
-                block_y: y as i32,
-                subsampling_x: 0,
-                subsampling_y: 0,
-                reference_scale_x: UNSCALED,
-                reference_scale_y: UNSCALED,
-                first_x: 0,
-                first_y: 0,
-                last_x: frames.width as i32 - 1,
-                last_y: frames.height as i32 - 1,
-                bit_depth: frames.bit_depth,
-            };
-            warp_predict_block_into_with(backend, &view, &block, false, &mut predicted).ok()?;
-            let mut clamped = [0u16; 64];
-            for (dst, &b) in clamped.iter_mut().zip(&predicted) {
-                *dst = b.clamp(0, max) as u16;
-            }
-            let dims = BlockDims::new(8, 8).ok()?;
+            warp.predict_clipped_into_with(backend, &view, [x, y, 8, 8], &mut predicted, 8)
+                .ok()?;
             sad += u64::from(kernels().sad(
                 &frames.current[y * frames.width + x..],
                 frames.width,
-                &clamped,
+                &predicted,
                 8,
-                dims,
+                BlockDims::SQUARE_8,
             ));
         }
     }
@@ -513,24 +508,62 @@ mod tests {
             .collect()
     }
 
+    fn run_grid(
+        current: &[u16],
+        reference: &[u16],
+        motion: &[BlockMotion],
+        sad_per_bit: u64,
+        seed: u64,
+    ) -> Option<[i32; 6]> {
+        let frames = LumaPair {
+            current,
+            reference,
+            width: 256,
+            height: 192,
+            bit_depth: BitDepth::Eight,
+        };
+        estimate(
+            &frames,
+            (motion, &[1000; 16 * 12]),
+            ((16, 12), 16),
+            sad_per_bit,
+            seed,
+        )
+    }
+
+    #[test]
+    fn warp_cost_reads_complete_cells_at_frame_stride() {
+        for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+            let peak = bit_depth.max_sample();
+            let current: Vec<_> = (0..25 * 24).map(|p| (p * 13) & peak).collect();
+            let reference = [peak; 25 * 24];
+            let frames = LumaPair {
+                current: &current,
+                reference: &reference,
+                width: 25,
+                height: 24,
+                bit_depth,
+            };
+            let sad = current
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % 25 % 16 < 8 && i / 25 % 16 < 8)
+                .map(|(_, &v)| u64::from(peak - v))
+                .sum();
+            assert_eq!(warp_sad(&frames, &IDENTITY), Some(sad));
+            assert_eq!(
+                warp_sad(&frames, &[8192, -24576, 66560, -512, 512, 66560]),
+                Some(sad)
+            );
+            assert_eq!(warp_sad(&frames, &[0; 6]), None);
+        }
+    }
+
     fn run(params: [f64; 6]) -> Option<[i32; 6]> {
         let (width, height, cols, rows) = (256, 192, 16, 12);
         let (current, reference) = warped(width, height, params);
-        let frames = LumaPair {
-            current: &current,
-            reference: &reference,
-            width,
-            height,
-            bit_depth: BitDepth::Eight,
-        };
         let motion = lookahead_vectors(params, (cols, rows));
-        estimate(
-            &frames,
-            (&motion, &vec![1000; cols * rows]),
-            ((cols, rows), 16),
-            64,
-            3,
-        )
+        run_grid(&current, &reference, &motion, 64, 3)
     }
 
     /// A zoom with a rotation and a shear gives back an `AFFINE` model within
@@ -581,27 +614,13 @@ mod tests {
                 current[y * w + x] = reference[y * w + x];
             }
         }
-        let frames = LumaPair {
-            current: &current,
-            reference: &reference,
-            width: w,
-            height: h,
-            bit_depth: BitDepth::Eight,
-        };
         let mut motion = lookahead_vectors(params, (cols, rows));
         for row in 3..9 {
             for col in 4..12 {
                 motion[row * cols + col].mv = (0, 0);
             }
         }
-        let found = estimate(
-            &frames,
-            (&motion, &vec![1000; cols * rows]),
-            ((cols, rows), 16),
-            3045,
-            3,
-        )
-        .unwrap();
+        let found = run_grid(&current, &reference, &motion, 3045, 3).unwrap();
         assert!(corner_motion(&found, w, h) >= MIN_CORNER_SAMPLES);
         assert_eq!(
             (found[4], found[5]),
@@ -645,21 +664,8 @@ mod tests {
         }
         let zoom_mv = lookahead_vectors(zoom, (cols, rows));
         motion[..cols * 4].copy_from_slice(&zoom_mv[..cols * 4]);
-        let frames = LumaPair {
-            current: &partial,
-            reference: &reference,
-            width: w,
-            height: h,
-            bit_depth: BitDepth::Eight,
-        };
         assert_eq!(
-            estimate(
-                &frames,
-                (&motion, &vec![1000; cols * rows]),
-                ((cols, rows), 16),
-                3045,
-                5,
-            ),
+            run_grid(&partial, &reference, &motion, 3045, 5),
             None,
             "33% inlier zoom must be rejected"
         );
@@ -709,21 +715,8 @@ mod tests {
                 pan_mv[row * cols + col] = fg_mv[row * cols + col];
             }
         }
-        let parallax_frames = LumaPair {
-            current: &parallax,
-            reference: &reference,
-            width: w,
-            height: h,
-            bit_depth: BitDepth::Eight,
-        };
         assert_eq!(
-            estimate(
-                &parallax_frames,
-                (&pan_mv, &vec![1000; cols * rows]),
-                ((cols, rows), 16),
-                3045,
-                9,
-            ),
+            run_grid(&parallax, &reference, &pan_mv, 3045, 9),
             None,
             "pan with foreground parallax must not beat descended translation by margin"
         );

@@ -102,13 +102,13 @@ impl ContentState {
     }
 
     /// Applies the resets and the OBUs of a complete temporal unit.
-    pub(crate) fn end_temporal_unit(&mut self, external: bool) {
+    pub(crate) fn end_temporal_unit(&mut self) {
         let declared = core::mem::take(&mut self.declared);
         match core::mem::take(&mut self.reset) {
             PendingReset::Absent => {}
             PendingReset::WithoutHeader => self.active = None,
             PendingReset::Usable(reset) => {
-                let layers = resolve(&reset, declared, external);
+                let layers = resolve(&reset, declared);
                 self.active = Some((reset, layers));
             }
         }
@@ -140,7 +140,6 @@ impl ContentState {
 fn resolve(
     reset: &ContentReset,
     mut declared: [Option<LayerContent>; MAX_NUM_MLAYERS],
-    external: bool,
 ) -> Vec<LayerContent> {
     let present = core::array::from_fn(|i| declared[i].is_some());
     let sources = reset.presence.content_interpretation_sources(present);
@@ -149,7 +148,6 @@ fn resolve(
     for (own, source) in declared.iter_mut().zip(sources).take(count) {
         let content = match (own.take(), source) {
             (Some(content), _) => content,
-            (None, _) if external => LayerContent::Unavailable,
             (None, None) => LayerContent::Unspecified(Vec::new()),
             (None, Some(source)) => {
                 let mut content = layers[usize::from(source.get())].clone();
