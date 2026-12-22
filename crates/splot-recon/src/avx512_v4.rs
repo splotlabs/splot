@@ -217,8 +217,6 @@ v4_entries! {
     fn optflow_unit_8x8_u16(first: (&[u16], usize), second: (&[u16], usize), bit_depth: BitDepth, distances: [i32; 2], threshold: u32, sums: &mut OptflowSums, lane: usize) -> bool => crate::optflow::avx512::optflow_unit_8x8_u16_v4;
     fn optflow_tile_u8(preds: [&[u8]; 2], starts: [usize; 2], stride: usize, size: [usize; 2], distances: [i32; 2], downshift: u32, quarters: bool) -> OptflowSums => crate::optflow::avx512::optflow_tile_u8_v4;
     fn optflow_tile_u16(preds: [&[u16]; 2], starts: [usize; 2], stride: usize, size: [usize; 2], distances: [i32; 2], downshift: u32, max: u16, quarters: bool) -> OptflowSums => crate::optflow::avx512::optflow_tile_u16_v4;
-    fn average_u8(primary: &mut [u8], secondary: &[u8]) => crate::intra::average_u8_v4;
-    fn average_u16(primary: &mut [u16], secondary: &[u16]) => crate::intra::average_u16_v4;
     fn dequant_block(params: &DequantBlockParams, qm_weights: &[u8], quant: &[i32], out: &mut [i32]) => crate::dequant_process::dequant_block_v4;
     fn dequant_cctx_pair(params: [&DequantBlockParams; 2], qm_weights: [Option<&[u8]>; 2], quant: [&[i32]; 2], rotation: [i32; 2], u_out: &mut [i32], v_out: &mut [i32]) => crate::dequant_process::cctx::dequant_cctx_pair_v4;
     fn tip_fill_holes(planes: &mut [[i32; 324]; 3], rows: usize, cols: usize) => crate::tip_v4::fill_tip_holes_v4_impl;

@@ -209,40 +209,27 @@ pub use gdf_filter::{
 pub use geometry::{OutputIndex, PlaneRect, PlaneSize};
 pub use intra::{
     IntraDcEdges, IntraRectBlockSize, average_intra_predictions_strided_with,
-    average_intra_predictions_with, average_intra_predictions_with_kernels,
-    predict_intra_dc_rect_into, predict_intra_dc_rect_value, predict_intra_palette_into_with,
+    predict_intra_dc_rect_value, predict_intra_palette_into_with,
 };
 pub use intra_basic::{IntraPaethEdges, predict_intra_paeth_rect_into_with};
 pub use intra_dc_math::resolve_divisor;
-pub use intra_dc_subsampled::{
-    predict_intra_dc_subsampled_rect_into, predict_intra_dc_subsampled_rect_value,
-    predict_intra_dc_value_from_edge_sums,
-};
+pub use intra_dc_subsampled::predict_intra_dc_value_from_edge_sums;
 pub use intra_dip::{IntraDipEdges, predict_intra_dip_rect_into_with};
 pub use intra_directional::{IntraCardinalDirection, predict_intra_cardinal_directional_rect_into};
 pub use intra_directional_angle::{
     IntraDirectionalAngle, IntraDirectionalAngleEdges, IntraDirectionalAngleIdifEdges,
     IntraMiddleDirectionalAngle, IntraMiddleDirectionalAngleEdges,
-    IntraMiddleDirectionalAngleIdifEdges, IntraMiddleDirectionalAngleIdifMrlEdges,
-    filter_intra_edge_corner, predict_intra_directional_angle_rect_into_with,
-    predict_intra_directional_angle_rect_into_with_kernels,
+    IntraMiddleDirectionalAngleIdifEdges, filter_intra_edge_corner,
+    predict_intra_directional_angle_rect_into_with,
     predict_intra_directional_angle_rect_one_sided_idif_into_with,
-    predict_intra_directional_angle_rect_one_sided_idif_into_with_kernels,
-    predict_intra_directional_angle_rect_one_sided_idif_mrl_into_with,
-    predict_intra_directional_angle_rect_one_sided_idif_mrl_into_with_kernels,
     predict_intra_middle_directional_angle_rect_idif_into_with,
-    predict_intra_middle_directional_angle_rect_idif_into_with_kernels,
-    predict_intra_middle_directional_angle_rect_idif_mrl_into_with,
-    predict_intra_middle_directional_angle_rect_idif_mrl_into_with_kernels,
     predict_intra_middle_directional_angle_rect_into_with,
-    predict_intra_middle_directional_angle_rect_into_with_kernels,
 };
 pub use intra_edge_filter::apply_intra_edge_filter_with;
 pub use intra_ibp_angular::{apply_ibp_dr_blend_rect_strided_with, apply_ibp_dr_blend_rect_with};
 pub use intra_ibp_dc::predict_intra_ibp_dc_rect_into_with;
 pub use intra_smooth::{
-    IntraSmoothEdges, IntraSmoothFrameRequest, IntraSmoothMode,
-    predict_intra_smooth_rect_into_with, predict_intra_smooth_rect_into_with_kernels,
+    IntraSmoothEdges, IntraSmoothFrameRequest, IntraSmoothMode, predict_intra_smooth_rect_into_with,
 };
 pub use inverse_transform::{InverseTransform1dType, inverse_transform_1d};
 pub use inverse_transform_2d::{

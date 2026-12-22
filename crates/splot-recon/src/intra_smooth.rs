@@ -52,33 +52,10 @@ impl<'a, T: ReconSample> IntraSmoothEdges<'a, T> {
     }
 }
 
-/// Writes rectangular AV2 §7.13.2.13 smooth prediction into caller storage using caller-selected `backend`.
-#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-pub fn predict_intra_smooth_rect_into_with<T: ReconSample>(
-    backend: SimdBackend,
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    mode: IntraSmoothMode,
-    edges: IntraSmoothEdges<'_, T>,
-    output: &mut [T],
-    stride_samples: usize,
-) -> Result<()> {
-    predict_intra_smooth_rect_into_with_kernels(
-        backend,
-        KernelSelection::default(),
-        bit_depth,
-        size,
-        mode,
-        edges,
-        output,
-        stride_samples,
-    )
-}
-
 /// Writes rectangular AV2 §7.13.2.13 smooth prediction into caller storage using `backend` and `kernels`.
 #[expect(clippy::too_many_arguments)]
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-pub fn predict_intra_smooth_rect_into_with_kernels<T: ReconSample>(
+pub fn predict_intra_smooth_rect_into_with<T: ReconSample>(
     backend: SimdBackend,
     kernels: KernelSelection,
     bit_depth: BitDepth,
@@ -984,6 +961,7 @@ mod tests {
 
     #[test]
     fn smooth_golden_vectors_stride_validation_and_lane_oracle() {
+        let ks = KernelSelection::default();
         let be = crate::test_backend();
         let (left, above) = ([20u8, 40, 60, 80, 100], [10u8, 30, 50, 70, 90]);
         for (mode, want) in [
@@ -1007,7 +985,17 @@ mod tests {
             ),
         ] {
             let mut out = [99u8; 24];
-            smooth(be, B8, rs(2, 2), mode, SmE::new(&left, &above), &mut out, 6).unwrap();
+            smooth(
+                be,
+                ks,
+                B8,
+                rs(2, 2),
+                mode,
+                SmE::new(&left, &above),
+                &mut out,
+                6,
+            )
+            .unwrap();
             for row in 0..4 {
                 assert_eq!(
                     (&out[row * 6..row * 6 + 4], &out[row * 6 + 4..row * 6 + 6]),
@@ -1018,7 +1006,16 @@ mod tests {
         let (mut o8, mut o16) = ([9u8; 16], [0u16; 16]);
         for (lt, ab) in [(&[1u8; 4][..], &[1u8; 5][..]), (&[1; 5], &[1; 4])] {
             assert!(matches!(
-                smooth(be, B8, rs(2, 2), SmM::Smooth, SmE::new(lt, ab), &mut o8, 4),
+                smooth(
+                    be,
+                    ks,
+                    B8,
+                    rs(2, 2),
+                    SmM::Smooth,
+                    SmE::new(lt, ab),
+                    &mut o8,
+                    4
+                ),
                 Err(ReconError::BufferLengthMismatch { .. })
             ));
         }
@@ -1027,6 +1024,7 @@ mod tests {
             assert!(matches!(
                 smooth(
                     be,
+                    ks,
                     B8,
                     rs(2, 2),
                     SmM::Smooth,
@@ -1051,6 +1049,7 @@ mod tests {
         assert!(matches!(
             smooth(
                 be,
+                ks,
                 B10,
                 rs(2, 2),
                 SmM::Smooth,
@@ -1066,6 +1065,7 @@ mod tests {
         assert!(matches!(
             smooth(
                 be,
+                ks,
                 B8,
                 rs(2, 2),
                 SmM::Smooth,
@@ -1078,6 +1078,7 @@ mod tests {
         assert!(matches!(
             smooth(
                 be,
+                ks,
                 B8,
                 rs(2, 2),
                 SmM::Smooth,
@@ -1090,6 +1091,7 @@ mod tests {
         assert!(matches!(
             smooth(
                 be,
+                ks,
                 B8,
                 rs(6, 6),
                 SmM::Smooth,
@@ -1129,7 +1131,7 @@ mod tests {
                         let stride = sz.width() + 3;
                         for &kernels in &selections {
                             let mut act = vec![0u16; stride * sz.height()];
-                            predict_intra_smooth_rect_into_with_kernels(
+                            predict_intra_smooth_rect_into_with(
                                 be,
                                 kernels,
                                 bd,
@@ -1162,7 +1164,7 @@ mod tests {
                                     ab.iter().map(|&v| v as u8).collect(),
                                 );
                                 let mut nar = vec![0u8; act.len()];
-                                predict_intra_smooth_rect_into_with_kernels(
+                                predict_intra_smooth_rect_into_with(
                                     be,
                                     kernels,
                                     bd,

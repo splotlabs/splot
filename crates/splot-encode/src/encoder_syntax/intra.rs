@@ -1539,6 +1539,7 @@ impl FastIntraEdges {
                 };
                 predict_intra_smooth_rect_into_with(
                     self.backend,
+                    splot_recon::KernelSelection::default(),
                     self.bit_depth,
                     self.size,
                     mode,
@@ -1561,6 +1562,7 @@ impl FastIntraEdges {
                 };
                 predict_intra_directional_angle_rect_into_with(
                     self.backend,
+                    splot_recon::KernelSelection::default(),
                     self.bit_depth,
                     self.size,
                     angle,
@@ -1578,6 +1580,7 @@ impl FastIntraEdges {
                 };
                 predict_intra_middle_directional_angle_rect_into_with(
                     self.backend,
+                    splot_recon::KernelSelection::default(),
                     self.bit_depth,
                     self.size,
                     angle,

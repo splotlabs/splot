@@ -87,9 +87,11 @@ fn run_case<T: ReconSample>(be: SimdBackend, input: &mut FuzzInput<'_>, bd: BitD
         match op {
             0 => {
                 let _ = predict_intra_dc_rect_value(bd, sz, dc);
-                let _ = predict_intra_dc_rect_into(bd, sz, dc, &mut out, s);
-                let _ = predict_intra_dc_subsampled_rect_value(bd, sz, dc);
-                let _ = predict_intra_dc_subsampled_rect_into(bd, sz, dc, &mut out, s);
+                let sum = |edge: Option<&[T]>| {
+                    edge.map(|e| e.iter().map(|v| u32::from(v.to_u16())).sum::<u32>())
+                };
+                let (left, above) = (sum(dc.left_samples()), sum(dc.above_samples()));
+                let _ = predict_intra_dc_value_from_edge_sums::<T>(bd, sz, left, above);
             }
             1 => {
                 if let Some(tl) = sample::<T>(input, bd) {
@@ -112,6 +114,7 @@ fn run_case<T: ReconSample>(be: SimdBackend, input: &mut FuzzInput<'_>, bd: BitD
                 ][usize::from(sel % 3)];
                 let _ = predict_intra_smooth_rect_into_with(
                     be,
+                    KernelSelection::default(),
                     bd,
                     sz,
                     m,
@@ -138,7 +141,14 @@ fn run_case<T: ReconSample>(be: SimdBackend, input: &mut FuzzInput<'_>, bd: BitD
                     IntraDirectionalAngle::D203,
                 ][usize::from(sel % 3)];
                 let _ = predict_intra_directional_angle_rect_into_with(
-                    be, bd, sz, ang, dir, &mut out, s,
+                    be,
+                    KernelSelection::default(),
+                    bd,
+                    sz,
+                    ang,
+                    dir,
+                    &mut out,
+                    s,
                 );
             }
             _ => {
@@ -152,7 +162,14 @@ fn run_case<T: ReconSample>(be: SimdBackend, input: &mut FuzzInput<'_>, bd: BitD
                     (sel & 16 != 0).then_some(as_),
                 );
                 let _ = predict_intra_middle_directional_angle_rect_into_with(
-                    be, bd, sz, ang, e, &mut out, s,
+                    be,
+                    KernelSelection::default(),
+                    bd,
+                    sz,
+                    ang,
+                    e,
+                    &mut out,
+                    s,
                 );
             }
         }
@@ -175,15 +192,12 @@ fn predict_ws_dc<T: ReconSample>(
         IntraDcEdges::new(edges.left_samples(), edges.above_samples()),
         sz.width(),
     );
-    let _ = predict_intra_dc_rect_value(bd, sz, dc);
-    for res in [
-        predict_intra_dc_rect_into(bd, sz, dc, &mut out, w),
-        predict_intra_dc_subsampled_rect_into(bd, sz, dc, &mut out, w),
-        predict_intra_ibp_dc_rect_into_with(be, bd, sz, dc, &mut out, w),
-    ] {
-        if res.is_ok() {
-            let _ = ws.write_rect_block_with(be, p, x, y, sz, &out);
-        }
+    if let Ok(value) = predict_intra_dc_rect_value(bd, sz, dc) {
+        out.fill(value);
+        let _ = ws.write_rect_block_with(be, p, x, y, sz, &out);
+    }
+    if predict_intra_ibp_dc_rect_into_with(be, bd, sz, dc, &mut out, w).is_ok() {
+        let _ = ws.write_rect_block_with(be, p, x, y, sz, &out);
     }
 }
 
