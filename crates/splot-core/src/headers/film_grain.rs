@@ -125,7 +125,7 @@ fn read_updates<O: SyntaxObserver>(
 ) -> Result<(u8, u32)> {
     sr.in_struct("film_grain_obu", Some("5.14"), |sr| {
         let flags = sr.read_bits_u8("fgm_update_flags", 8)?;
-        let chroma_idc = sr.read_uvlc("fgm_chroma_format_idc")?;
+        let chroma_idc = sr.read_uvlc("fgm_chroma_idc")?;
         let count = flags.count_ones() as usize;
         if models.len() < count {
             models.resize_with(count, || FilmGrainSlotUpdate {
@@ -177,14 +177,14 @@ fn read_ar_coeffs<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     coeffs: &mut Vec<i32>,
     present: bool,
-    coeff_name: &'static str,
+    (bits_name, coeff_name): (&'static str, &'static str),
     count: usize,
 ) -> Result<()> {
     coeffs.clear();
     if !present {
         return Ok(());
     }
-    let bits_coef = sr.read_bits("bits_per_coeff_minus_5", 2)? + 5;
+    let bits_coef = sr.read_bits(bits_name, 2)? + 5;
     let midpoint = 1i32 << (bits_coef - 1);
     coeffs.reserve_exact(count);
     for i in 0..count {
@@ -211,7 +211,7 @@ fn parse_film_grain_model<O: SyntaxObserver>(
             sr,
             &mut m.point_y,
             "num_y_points",
-            "point_y_value_increment",
+            "point_y_value",
             "point_y_scaling",
         )?;
         if monochrome || m.chroma_scaling_from_luma {
@@ -227,14 +227,14 @@ fn parse_film_grain_model<O: SyntaxObserver>(
                 sr,
                 &mut m.point_cb,
                 "num_cb_points",
-                "point_cb_value_increment",
+                "point_cb_value",
                 "point_cb_scaling",
             )?;
             m.num_cr_points = read_scaling_points(
                 sr,
                 &mut m.point_cr,
                 "num_cr_points",
-                "point_cr_value_increment",
+                "point_cr_value",
                 "point_cr_scaling",
             )?;
         }
@@ -247,21 +247,21 @@ fn parse_film_grain_model<O: SyntaxObserver>(
             sr,
             &mut m.ar_coeffs_y,
             m.num_y_points > 0,
-            "ar_coeffs_y_plus_128",
+            ("bits_per_ar_coeff_y_minus_5", "ar_coeffs_y"),
             luma,
         )?;
         read_ar_coeffs(
             sr,
             &mut m.ar_coeffs_cb,
             m.chroma_scaling_from_luma || m.num_cb_points > 0,
-            "ar_coeffs_cb_plus_128",
+            ("bits_per_ar_coeff_cb_minus_5", "ar_coeffs_cb"),
             chroma,
         )?;
         read_ar_coeffs(
             sr,
             &mut m.ar_coeffs_cr,
             m.chroma_scaling_from_luma || m.num_cr_points > 0,
-            "ar_coeffs_cr_plus_128",
+            ("bits_per_ar_coeff_cr_minus_5", "ar_coeffs_cr"),
             chroma,
         )?;
         sr_u8!(sr, m.ar_coeff_shift_minus_6, 2);

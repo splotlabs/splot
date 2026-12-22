@@ -254,7 +254,7 @@ pub(crate) fn parse_tile_group_structure_with_reader<O: SyntaxObserver>(
     sz: u64,
     bru_tile_active: Option<&mut Vec<bool>>,
 ) -> Result<TileGroupStructure> {
-    sr.in_struct("tile_group_header", Some("5.19"), |sr| {
+    sr.in_struct("tile_group_obu", Some("5.19"), |sr| {
         let num_tiles = layout.num_tiles;
         let mut s = TileGroupStructure::whole_frame(num_tiles);
         let result = (|| -> Result<()> {

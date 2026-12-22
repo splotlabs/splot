@@ -134,7 +134,7 @@ pub(super) fn parse_frame_wiener_ns_filter<O: SyntaxObserver>(
         }
         let mut merged = crate::tile::InlineVec::<bool, MAX_WIENER_NS_CLASSES>::default();
         for c in 0..num_classes {
-            let flag = sr.in_loop_item("class", c, |sr| sr.read_flag("wiener_ns_merged"))?;
+            let flag = sr.in_loop_item("class", c, |sr| sr.read_flag("merged_param"))?;
             merged
                 .push(flag)
                 .ok_or(crate::error::Error::Unimplemented {
@@ -169,7 +169,7 @@ pub(super) fn parse_frame_wiener_ns_filter<O: SyntaxObserver>(
                         val = if tap_present(pi, usize::from(subset.unwrap_or(0)), j) {
                             let min = i32::from(WIENER_NS_TAPS_MIN[pi][j]);
                             let k = u32::from(WIENER_NS_TAPS_K[pi][j]);
-                            sr.read_subexp("wiener_ns_coeff", |r| {
+                            sr.read_subexp("FrameLrWienerNs", |r| {
                                 decode_signed_subexp_with_ref(
                                     r,
                                     min,
@@ -397,13 +397,12 @@ fn read_match_indices<O: SyntaxObserver>(
     for c in 0..num_classes {
         let m = sr.in_loop_item("class", c, |sr| {
             let pred = predict_group(c, &out, counts);
-            let group = if only_group_available(counts, pred)
-                || sr.read_bit("wiener_ns_match_group_diff")? == 0
+            let group = if only_group_available(counts, pred) || sr.read_bit("use_alt_group")? == 0
             {
                 pred
             } else if let Some(z) = first_zero_group(counts, pred) {
                 3usize.saturating_sub(pred + z)
-            } else if sr.read_bit("wiener_ns_match_group_bit")? != 0 {
+            } else if sr.read_bit("group_bit")? != 0 {
                 [2usize, 2, 1][pred]
             } else {
                 [1usize, 0, 0][pred]
@@ -413,7 +412,7 @@ fn read_match_indices<O: SyntaxObserver>(
             if n == 1 {
                 Ok(base)
             } else {
-                let d = sr.read_subexp("wiener_ns_match_index", |r| {
+                let d = sr.read_subexp("matchIndices", |r| {
                     decode_signed_subexp_with_ref(
                         r,
                         base as i32,

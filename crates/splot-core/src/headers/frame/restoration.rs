@@ -298,9 +298,9 @@ pub(crate) fn parse_lr_params_for_inter_with_reader<O: SyntaxObserver>(
                 >> read_lr_size_shift(
                     sr,
                     geometry.sb_size,
-                    "lr_use_half_size",
-                    "lr_use_max_size",
-                    "lr_use_quarter_size",
+                    "lr_luma_use_half_size",
+                    "lr_luma_use_max_size",
+                    "lr_luma_use_quarter_size",
                 )?;
         }
         if uses_chroma_lr {
@@ -308,9 +308,9 @@ pub(crate) fn parse_lr_params_for_inter_with_reader<O: SyntaxObserver>(
                 >> read_lr_size_shift(
                     sr,
                     geometry.sb_size,
-                    "lr_uv_use_half_size",
-                    "lr_uv_use_max_size",
-                    "lr_uv_use_quarter_size",
+                    "lr_chroma_use_half_size",
+                    "lr_chroma_use_max_size",
+                    "lr_chroma_use_quarter_size",
                 )?;
         }
         lr_size[2] = lr_size[1];

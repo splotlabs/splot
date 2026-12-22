@@ -559,7 +559,7 @@ impl InterParse<'_> {
     ) -> Result<bool> {
         let mode = if is_tip && inter.enable_tip_output {
             TipFrameMode::AsOutput
-        } else if sr.read_flag("use_tip_frame_as_ref")? {
+        } else if sr.read_flag("tip_frame_mode")? {
             TipFrameMode::AsRef
         } else {
             TipFrameMode::Disabled
@@ -601,18 +601,18 @@ impl InterParse<'_> {
             c.tip_global_wtd_index = Some(0);
         }
         if mode == TipFrameMode::AsOutput {
-            c.tip_global_mv = Some(if sr.read_flag("tip_global_mv_zero")? {
+            c.tip_global_mv = Some(if sr.read_flag("tip_mv_zero")? {
                 TipGlobalMv::default()
             } else {
-                sr_lets! { sr; u8(4) row = "tip_global_mv_row_abs", u8(4) col = "tip_global_mv_col_abs", }
+                sr_lets! { sr; u8(4) row = "tip_mv_row", u8(4) col = "tip_mv_col", }
                 TipGlobalMv {
-                    row: read_tip_mv_sign(sr, "tip_global_mv_row_sign", i32::from(row))?,
-                    col: read_tip_mv_sign(sr, "tip_global_mv_col_sign", i32::from(col))?,
+                    row: read_tip_mv_sign(sr, "tip_mv_row_sign", i32::from(row))?,
+                    col: read_tip_mv_sign(sr, "tip_mv_col_sign", i32::from(col))?,
                 }
             });
-            c.tip_interpolation_filter = Some(if sr.read_flag("tip_interpolation_filter_sharp")? {
+            c.tip_interpolation_filter = Some(if sr.read_flag("tip_sharp")? {
                 InterpolationFilter::EighttapSharp
-            } else if sr.read_flag("tip_interpolation_filter_regular")? {
+            } else if sr.read_flag("tip_regular")? {
                 InterpolationFilter::Eighttap
             } else {
                 InterpolationFilter::EighttapSmooth

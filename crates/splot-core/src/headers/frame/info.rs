@@ -262,11 +262,11 @@ pub(super) fn read_order_hint<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
     core: &mut FrameHeaderCore,
     seq: &SequenceHeader,
-    bits: u8,
+    (name, bits): (&'static str, u8),
     refs: Option<&ReferenceHeaderState>,
     layers: FrameLayerIds,
 ) -> Result<()> {
-    let lsb = sr.read_bits("order_hint_lsb", u32::from(bits))?;
+    let lsb = sr.read_bits(name, u32::from(bits))?;
     core.order_hint_lsb = Some(lsb);
     core.order_hint = get_disp_order_hint(
         core.obu_type,
@@ -598,7 +598,7 @@ impl CoreCtx<'_> {
                 sr,
                 core,
                 self.seq,
-                inter.order_hint_bits,
+                ("order_hint", inter.order_hint_bits),
                 self.refs,
                 self.layers,
             )?;
@@ -847,7 +847,7 @@ impl CoreCtx<'_> {
             sr,
             core,
             self.seq,
-            inter.order_hint_bits,
+            ("order_hint", inter.order_hint_bits),
             self.refs,
             self.layers,
         )?;

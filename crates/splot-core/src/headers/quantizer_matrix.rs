@@ -157,7 +157,7 @@ pub(crate) fn parse_quantizer_matrix_with_reader<O: SyntaxObserver>(
             u32::from(qm_bit_map),
             NUM_CUSTOM_QMS as u8,
             |sr, level| {
-                let is_default = sr.read_flag("is_default_qm")?;
+                let is_default = sr.read_flag("qm_is_default_flag")?;
                 let matrices = sr.read_if(!is_default, |sr| {
                     parse_user_defined_qm_level(sr, num_planes)
                 })?;
@@ -206,13 +206,13 @@ fn user_defined_qm<O: SyntaxObserver>(
     sr.in_struct("user_defined_qm", Some("5.4.11"), |sr| {
         let (width, height) = FundamentalQmTransform::ALL[t].dimensions();
         let (w, h) = (width as usize, height as usize);
-        let values = if plane > 0 && sr.read_flag("copy_from_previous_plane")? {
+        let values = if plane > 0 && sr.read_flag("qm_copy_from_previous_plane")? {
             transforms[t].planes[plane - 1].values.clone()
         } else {
             if plane == 0 {
-                sr.inferred_bool("copy_from_previous_plane", "plane == 0", false);
+                sr.inferred_bool("qm_copy_from_previous_plane", "plane == 0", false);
             }
-            if t == 2 && sr.read_flag("is_transpose_of_8x4")? {
+            if t == 2 && sr.read_flag("qm_4x8_is_transpose_of_8x4")? {
                 let src = &transforms[1].planes[plane];
                 let sw = src.width as usize;
                 let mut v = vec![0u8; w * h];
@@ -223,7 +223,7 @@ fn user_defined_qm<O: SyntaxObserver>(
                 }
                 v
             } else {
-                let symmetric = t == 0 && sr.read_flag("symmetric")?;
+                let symmetric = t == 0 && sr.read_flag("qm_8x8_is_symmetric")?;
                 let mut vals = vec![0u8; w * h];
                 let (mut quant, mut repeat) = (INITIAL_QM_QUANT, false);
                 for &pos in diagonal_scan_2d(w, h) {

@@ -81,11 +81,11 @@ pub(crate) fn parse_buffer_removal_timing_with_reader<O: SyntaxObserver>(
             let br_ops_id = sr.read_bits_u8("br_ops_id", 4)?;
             let br_ops_cnt = sr.read_bits_u8("br_ops_cnt", 3)?;
             let op_times = sr.read_loop_vec("op", usize::from(br_ops_cnt), |sr, idx| {
-                let decoder_model_present = sr.read_flag("br_decoder_model_present_flag")?;
+                let decoder_model_present = sr.read_flag("br_decoder_model_present_op_flag")?;
                 let br_time_op = if decoder_model_present {
                     Some(sr.read_rg("br_time_op", 4)?)
                 } else {
-                    sr.absent("br_time_op", "!br_decoder_model_present_flag");
+                    sr.absent("br_time_op", "!br_decoder_model_present_op_flag");
                     None
                 };
                 Ok(BufferRemovalOpTiming {
