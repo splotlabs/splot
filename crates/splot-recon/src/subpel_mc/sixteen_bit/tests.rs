@@ -11,14 +11,7 @@ const ROWS: usize = 48;
 
 #[test]
 fn word_lanes_predict_and_compound_match_portable() {
-    let mut selections = vec![crate::wide_kernels::KernelSelection::default()];
-    #[cfg(target_arch = "x86_64")]
-    if let Some(_v4) = crate::wide_kernels::test_support::native_avx512()
-        && let Ok(res) = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Avx512)
-    {
-        selections.push(crate::wide_kernels::KernelSelection::of(res));
-    }
-    for kernels in selections {
+    for kernels in crate::wide_kernels::test_support::kernel_selections() {
         check_word_lanes(kernels);
     }
 }

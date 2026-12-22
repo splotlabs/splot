@@ -405,7 +405,7 @@ impl<P: LineSample> PaddedEdge<P> {
         })
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[cfg_attr(target_arch = "x86_64", expect(clippy::too_many_arguments))]
     #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn line<S: Simd>(

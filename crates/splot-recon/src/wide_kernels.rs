@@ -121,12 +121,26 @@ impl KernelSelection {
     }
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(test)]
 pub(crate) mod test_support {
+    use super::KernelSelection;
+    #[cfg(target_arch = "x86_64")]
     use splot_core::simd::{Avx512V4, SimdPolicy, resolve_backend};
+
+    /// The baseline selection, then the AVX-512 one on a host that has it.
+    pub(crate) fn kernel_selections() -> impl Iterator<Item = KernelSelection> {
+        #[cfg(target_arch = "x86_64")]
+        let wide = native_avx512()
+            .and_then(|_| resolve_backend(SimdPolicy::Avx512).ok())
+            .map(KernelSelection::of);
+        #[cfg(not(target_arch = "x86_64"))]
+        let wide = None;
+        core::iter::once(KernelSelection::default()).chain(wide)
+    }
 
     /// The host's `x86-64-v4` AVX-512 proof token; a run with
     /// `SPLOT_REQUIRE_AVX512` set fails on a host without one.
+    #[cfg(target_arch = "x86_64")]
     pub(crate) fn native_avx512() -> Option<Avx512V4> {
         let native = resolve_backend(SimdPolicy::Avx512)
             .ok()
