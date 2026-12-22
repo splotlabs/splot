@@ -36,9 +36,7 @@
 
 use std::sync::LazyLock;
 
-use fearless_simd::{
-    Level, Simd, SimdBase, SimdCombine, SimdInt, SimdSplit, dispatch, i32x4, i32x8,
-};
+use fearless_simd::{Simd, SimdBase, SimdCombine, SimdInt, SimdSplit, i32x4, i32x8};
 
 use splot_recon::{
     BitDepth, InverseTransform1dType, InverseTransform2dDim, inverse_transform_1d, transform_shift,
@@ -399,9 +397,9 @@ impl ForwardTransform2d {
         let (tmp, pair_buf) = scratch.split_at_mut(len);
         if self.pairs_samples() {
             pair_sum_simd(self, residual, &mut pair_buf[..len]);
-            dispatch!(Level::baseline(), simd => forward_fast_dct_2d(simd, self, &pair_buf[..len], tmp, coeffs));
+            super::encode_simd!(simd => forward_fast_dct_2d(simd, self, &pair_buf[..len], tmp, coeffs));
         } else {
-            dispatch!(Level::baseline(), simd => forward_fast_dct_2d(simd, self, residual, tmp, coeffs));
+            super::encode_simd!(simd => forward_fast_dct_2d(simd, self, residual, tmp, coeffs));
         }
         Ok(())
     }
@@ -492,7 +490,20 @@ fn pair_sum_scalar(tx: &ForwardTransform2d, residual: &[i32], out: &mut [i32]) {
 /// Sums row pairs directly when only the height is 64. A 64-sample width
 /// also requires adding the even and odd columns.
 fn pair_sum_simd(tx: &ForwardTransform2d, residual: &[i32], out: &mut [i32]) {
-    dispatch!(Level::baseline(), simd => pair_sum_kernel(simd, tx, residual, out));
+    let w = tx.coeff_width();
+    let h = tx.coeff_height();
+    let stride = w << usize::from(tx.pair_width);
+    if splot_recon::encode_v4::misc::pair_sum_v4(
+        crate::kernel_selection(),
+        stride,
+        (w, h),
+        (tx.pair_width, tx.pair_height),
+        residual,
+        out,
+    ) {
+        return;
+    }
+    super::encode_simd!(simd => pair_sum_kernel(simd, tx, residual, out));
 }
 
 /// Adds corresponding columns of each source row pair into one output row.
@@ -622,7 +633,7 @@ pub(super) fn forward_simd(
     if tx.pairs_samples() {
         forward_paired_simd(tx, residual, coeffs);
     } else {
-        dispatch!(Level::baseline(), simd => forward_kernel(simd, tx, residual, coeffs));
+        super::encode_simd!(simd => forward_kernel(simd, tx, residual, coeffs));
     }
     Ok(())
 }
@@ -634,7 +645,7 @@ fn forward_paired_simd(tx: &ForwardTransform2d, residual: &[i32], coeffs: &mut [
         scratch.resize(len, 0);
     }
     pair_sum_simd(tx, residual, &mut scratch[..len]);
-    dispatch!(Level::baseline(), simd => forward_kernel(simd, tx, &scratch[..len], coeffs));
+    super::encode_simd!(simd => forward_kernel(simd, tx, &scratch[..len], coeffs));
     PAIR_SCRATCH.set(scratch);
 }
 
@@ -1189,7 +1200,7 @@ pub(crate) fn forward_lossless_4x4(
     residual: &[i32; 16],
     dpcm: Option<splot_recon::DpcmDirection>,
 ) -> [i32; 16] {
-    dispatch!(Level::baseline(), simd => walsh_hadamard_kernel(simd, residual, dpcm))
+    super::encode_simd!(simd => walsh_hadamard_kernel(simd, residual, dpcm))
 }
 
 /// [`forward_lossless_4x4`]: the column pass runs on the four row vectors at
@@ -1222,7 +1233,7 @@ fn walsh_hadamard_kernel<S: Simd>(
 }
 
 #[inline]
-fn dct_ii_4<S: Simd>(v: &mut [i32x4<S>], rot: &[(i32, i32); 15]) {
+fn dct_ii_4<S: Simd, V: SimdInt<S, Element = i32>>(v: &mut [V], rot: &[(i32, i32); 15]) {
     let e0 = v[0] + v[3];
     let e1 = v[1] + v[2];
     let d0 = v[0] - v[3];
@@ -1235,7 +1246,10 @@ fn dct_ii_4<S: Simd>(v: &mut [i32x4<S>], rot: &[(i32, i32); 15]) {
 }
 
 #[inline]
-fn dct_ii_8_core<S: Simd>(mut v: [i32x4<S>; 8], rot: &[(i32, i32); 15]) -> [i32x4<S>; 8] {
+fn dct_ii_8_core<S: Simd, V: SimdInt<S, Element = i32> + core::ops::Neg<Output = V>>(
+    mut v: [V; 8],
+    rot: &[(i32, i32); 15],
+) -> [V; 8] {
     for i in 0..4 {
         let (a, b) = (v[i], v[7 - i]);
         v[i] = a + b;
@@ -1254,7 +1268,10 @@ fn dct_ii_8_core<S: Simd>(mut v: [i32x4<S>; 8], rot: &[(i32, i32); 15]) -> [i32x
 }
 
 #[inline]
-fn dct_ii_16_core<S: Simd>(vals: &mut [i32x4<S>], rot: &[(i32, i32); 15]) -> [i32x4<S>; 16] {
+fn dct_ii_16_core<S: Simd, V: SimdInt<S, Element = i32> + core::ops::Neg<Output = V>>(
+    vals: &mut [V],
+    rot: &[(i32, i32); 15],
+) -> [V; 16] {
     for i in 0..8 {
         let (left, right) = (vals[i], vals[15 - i]);
         vals[i] = left + right;
@@ -1298,9 +1315,9 @@ fn dct_ii_16_core<S: Simd>(vals: &mut [i32x4<S>], rot: &[(i32, i32); 15]) -> [i3
 }
 
 #[inline]
-fn dct_ii_32_scaled<S: Simd>(
-    vals: &mut [i32x4<S>],
-    out: &mut [i32x4<S>],
+fn dct_ii_32_scaled<S: Simd, V: SimdInt<S, Element = i32> + core::ops::Neg<Output = V>>(
+    vals: &mut [V],
+    out: &mut [V],
     dc_scale: i32,
     ac_scale: i32,
     round: i32,
@@ -1338,11 +1355,11 @@ fn dct_ii_32_scaled<S: Simd>(
 }
 
 #[inline]
-fn fast_dct_1d<S: Simd>(
+fn fast_dct_1d<S: Simd, V: SimdInt<S, Element = i32> + core::ops::Neg<Output = V>>(
     simd: S,
     matrix: &ForwardMatrix,
-    vals: &mut [i32x4<S>],
-    out: &mut [i32x4<S>],
+    vals: &mut [V],
+    out: &mut [V],
     round: i32,
     shift: u32,
     rot: &[(i32, i32); 15],
@@ -1376,45 +1393,102 @@ fn forward_fast_dct_2d_with_tmp<S: Simd, const N: usize>(
     let (w, h) = (tx.coeff_width(), tx.coeff_height());
     let rot = &*GIVENS_ROT;
     let (row_round, col_round) = (round_offset(tx.row_shift), round_offset(tx.col_shift));
-    let mut row_vals = [i32x4::splat(simd, 0); N];
-    let mut row_out = [i32x4::splat(simd, 0); N];
-    for (in_strip, out_strip) in input
-        .chunks_exact(4 * w)
-        .zip(tmp_slice.chunks_exact_mut(4 * w))
-    {
-        for (c, slot) in row_vals[..w].chunks_exact_mut(4).enumerate() {
-            slot.copy_from_slice(&load_block4(simd, in_strip, w, c * 4));
+    if h >= 8 {
+        let mut row_vals = [i32x8::splat(simd, 0); N];
+        let mut row_out = [i32x8::splat(simd, 0); N];
+        for (in_strip, out_strip) in input
+            .chunks_exact(8 * w)
+            .zip(tmp_slice.chunks_exact_mut(8 * w))
+        {
+            let (in_top, in_bot) = in_strip.split_at(4 * w);
+            for (c, slot) in row_vals[..w].chunks_exact_mut(4).enumerate() {
+                let (a, b) = (
+                    load_block4(simd, in_top, w, c * 4),
+                    load_block4(simd, in_bot, w, c * 4),
+                );
+                for k in 0..4 {
+                    slot[k] = a[k].combine(b[k]);
+                }
+            }
+            fast_dct_1d(
+                simd,
+                tx.row,
+                &mut row_vals[..w],
+                &mut row_out[..w],
+                row_round,
+                tx.row_shift,
+                rot,
+            );
+            let (out_top, out_bot) = out_strip.split_at_mut(4 * w);
+            for (c, cols) in row_out[..w].as_chunks::<4>().0.iter().enumerate() {
+                let split = cols.map(SimdSplit::split);
+                store_block4(split.map(|(lo, _)| lo), out_top, w, c * 4);
+                store_block4(split.map(|(_, hi)| hi), out_bot, w, c * 4);
+            }
         }
-        fast_dct_1d(
-            simd,
-            tx.row,
-            &mut row_vals[..w],
-            &mut row_out[..w],
-            row_round,
-            tx.row_shift,
-            rot,
-        );
-        for (c, cols) in row_out[..w].as_chunks::<4>().0.iter().enumerate() {
-            store_block4(*cols, out_strip, w, c * 4);
+    } else {
+        let mut row_vals = [i32x4::splat(simd, 0); N];
+        let mut row_out = [i32x4::splat(simd, 0); N];
+        for (in_strip, out_strip) in input
+            .chunks_exact(4 * w)
+            .zip(tmp_slice.chunks_exact_mut(4 * w))
+        {
+            for (c, slot) in row_vals[..w].chunks_exact_mut(4).enumerate() {
+                slot.copy_from_slice(&load_block4(simd, in_strip, w, c * 4));
+            }
+            fast_dct_1d(
+                simd,
+                tx.row,
+                &mut row_vals[..w],
+                &mut row_out[..w],
+                row_round,
+                tx.row_shift,
+                rot,
+            );
+            for (c, cols) in row_out[..w].as_chunks::<4>().0.iter().enumerate() {
+                store_block4(*cols, out_strip, w, c * 4);
+            }
         }
     }
-    let mut col_vals = [i32x4::splat(simd, 0); N];
-    let mut col_out = [i32x4::splat(simd, 0); N];
-    for strip in (0..w).step_by(4) {
-        for (slot, row) in col_vals[..h].iter_mut().zip(tmp_slice.chunks_exact(w)) {
-            *slot = i32x4::from_slice(simd, &row[strip..strip + 4]);
+    if w >= 8 {
+        let mut col_vals = [i32x8::splat(simd, 0); N];
+        let mut col_out = [i32x8::splat(simd, 0); N];
+        for strip in (0..w).step_by(8) {
+            for (slot, row) in col_vals[..h].iter_mut().zip(tmp_slice.chunks_exact(w)) {
+                *slot = i32x8::from_slice(simd, &row[strip..strip + 8]);
+            }
+            fast_dct_1d(
+                simd,
+                tx.col,
+                &mut col_vals[..h],
+                &mut col_out[..h],
+                col_round,
+                tx.col_shift,
+                rot,
+            );
+            for (out_row, &v) in coeffs.chunks_exact_mut(w).zip(&col_out[..h]) {
+                v.store_slice(&mut out_row[strip..strip + 8]);
+            }
         }
-        fast_dct_1d(
-            simd,
-            tx.col,
-            &mut col_vals[..h],
-            &mut col_out[..h],
-            col_round,
-            tx.col_shift,
-            rot,
-        );
-        for (out_row, &v) in coeffs.chunks_exact_mut(w).zip(&col_out[..h]) {
-            v.store_slice(&mut out_row[strip..strip + 4]);
+    } else {
+        let mut col_vals = [i32x4::splat(simd, 0); N];
+        let mut col_out = [i32x4::splat(simd, 0); N];
+        for strip in (0..w).step_by(4) {
+            for (slot, row) in col_vals[..h].iter_mut().zip(tmp_slice.chunks_exact(w)) {
+                *slot = i32x4::from_slice(simd, &row[strip..strip + 4]);
+            }
+            fast_dct_1d(
+                simd,
+                tx.col,
+                &mut col_vals[..h],
+                &mut col_out[..h],
+                col_round,
+                tx.col_shift,
+                rot,
+            );
+            for (out_row, &v) in coeffs.chunks_exact_mut(w).zip(&col_out[..h]) {
+                v.store_slice(&mut out_row[strip..strip + 4]);
+            }
         }
     }
 }

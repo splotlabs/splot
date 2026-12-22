@@ -10,10 +10,11 @@ use crate::error::len_err;
 #[cfg(test)]
 use crate::inverse_transform_2d::inverse_transform_2d;
 use crate::inverse_transform_2d::{
-    InverseTransform2d, InverseTransform2dDim, inverse_transform_2d_with_scratch_and_backend,
+    InverseTransform2d, InverseTransform2dDim,
+    inverse_transform_2d_with_scratch_and_backend_kernels,
 };
 use crate::transform_params::{TransformPass, get_transform_1d_type, transform_shift};
-use crate::{BitDepth, ReconError, Result};
+use crate::{BitDepth, KernelSelection, ReconError, Result};
 
 const MAX_ADJ_DIM: usize = 32;
 const MIN_LOG2_DIM: u32 = 2;
@@ -180,6 +181,7 @@ pub fn inverse_transform_2d_outer_with_scratch_and_backend(
     let adj_pels = adj_w * adj_h;
     inverse_transform_2d_outer_adjusted_inner(
         backend,
+        KernelSelection::default(),
         params,
         dequant,
         &mut residual[..adj_pels],
@@ -220,9 +222,31 @@ pub fn inverse_transform_2d_outer_adjusted_with(
     residual: &mut [i32],
     transform_scratch: &mut [i32; 32 * 32],
 ) -> Result<()> {
+    inverse_transform_2d_outer_adjusted_with_kernels(
+        backend,
+        KernelSelection::default(),
+        params,
+        dequant,
+        residual,
+        transform_scratch,
+    )
+}
+
+/// Applies AV2 § 7.15.4 through the adjusted-size residual using `backend` and `kernels`.
+#[doc(hidden)]
+#[inline]
+pub fn inverse_transform_2d_outer_adjusted_with_kernels(
+    backend: SimdBackend,
+    kernels: KernelSelection,
+    params: &InverseTransform2dOuter,
+    dequant: &[i32],
+    residual: &mut [i32],
+    transform_scratch: &mut [i32; 32 * 32],
+) -> Result<()> {
     let (adj_w, adj_h, _, _) = validated_outer(params, dequant.len(), residual.len(), true)?;
     inverse_transform_2d_outer_adjusted_inner(
         backend,
+        kernels,
         params,
         dequant,
         residual,
@@ -251,8 +275,10 @@ fn validated_outer(
     Ok((adj_w, adj_h, orig_w, orig_h))
 }
 
+#[expect(clippy::too_many_arguments)]
 fn inverse_transform_2d_outer_adjusted_inner(
     backend: SimdBackend,
+    kernels: KernelSelection,
     params: &InverseTransform2dOuter,
     dequant: &[i32],
     residual: &mut [i32],
@@ -271,8 +297,9 @@ fn inverse_transform_2d_outer_adjusted_inner(
         return Ok(());
     }
 
-    inverse_transform_2d_with_scratch_and_backend(
+    inverse_transform_2d_with_scratch_and_backend_kernels(
         backend,
+        kernels,
         &params.inner(),
         dequant,
         residual,

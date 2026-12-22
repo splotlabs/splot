@@ -157,6 +157,23 @@ fn kernel_timing_primary_residual() {
                     true
                 });
             }
+            #[cfg(target_arch = "x86_64")]
+            if side >= 16
+                && let Some(v4) = res.avx512_v4_token()
+            {
+                let v4fix = Fixture {
+                    implementation: if depth == BitDepth::Eight {
+                        "transform.residual.i16.avx512"
+                    } else {
+                        "transform.residual.i32.avx512"
+                    },
+                    source: KernelSource::NativeSimd("avx512"),
+                    ..fix
+                };
+                direct_case("avx512", &v4fix, tx, &coefs, |cs, out, scr| {
+                    crate::avx512_v4::itx_residual(v4, &shape, None, cs, depth, out, scr)
+                });
+            }
         }
     }
 }

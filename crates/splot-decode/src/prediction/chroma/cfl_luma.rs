@@ -725,13 +725,11 @@ macro_rules! cfl_rows {
                 for luma in $luma.chunks_exact($width) {
                     $(
                         let out = $out.get_mut(..$width).unwrap_or_default();
-                        for (out, luma) in out
-                            .as_chunks_mut::<16>()
-                            .0
-                            .iter_mut()
-                            .zip(luma.chunks_exact(16))
-                        {
-                            *out = $samples(luma);
+                        let out_chunks = out.as_chunks_mut::<16>().0;
+                        let luma_chunks = luma.as_chunks::<16>().0;
+                        let groups = out_chunks.len().min(luma_chunks.len());
+                        for g in 0..groups {
+                            out_chunks[g] = $samples(&luma_chunks[g]);
                         }
                         $out = core::mem::take(&mut $out)
                             .get_mut($stride..)

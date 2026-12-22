@@ -212,9 +212,25 @@ fn map_row_with_noise<T: Copy + Default, const N: usize>(
 
 #[expect(clippy::inline_always)]
 #[inline(always)]
-pub(super) fn scale_index_row<S: Simd>(simd: S, scale: &mut [i16], index: &[i16], lut: &ScaleLut) {
+pub(super) fn scale_index_row<S: Simd>(
+    simd: S,
+    kernels: crate::KernelSelection,
+    scale: &mut [i16],
+    index: &[i16],
+    lut: &ScaleLut,
+) {
+    let extra_bits = lut.bit_depth - 8;
+    #[cfg(target_arch = "x86_64")]
+    if let Some(v4) = kernels.avx512_v4()
+        && let ScaleTable::Bytes { table, .. } = &lut.table
+        && scale.len().min(index.len()) >= 32
+    {
+        crate::avx512_v4::film_grain_scale_index(v4, scale, index, table, extra_bits);
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = kernels;
     splot_core::in_scope!(simd, {
-        let extra_bits = lut.bit_depth - 8;
         let zero = i16x16::splat(simd, 0);
         let load_clamped = |src: &[i16; 64]| {
             let parts = src.as_chunks::<16>().0;
@@ -267,12 +283,32 @@ fn add_flat_noise_lanes<S: Simd, L: GrainLanes>(
 #[inline(always)]
 pub(super) fn add_luma_noise_row<S: Simd, T: ReconSample>(
     simd: S,
+    kernels: crate::KernelSelection,
     dst: &mut [T],
     src: &[T],
     lut: &ScaleLut,
     noise: &[i16],
     params: NoiseParams,
 ) -> Result<()> {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(v4) = kernels.avx512_v4() {
+        let len = dst.len().min(src.len()).min(noise.len());
+        let min_len = if matches!(lut.table, ScaleTable::Wide { .. }) {
+            16
+        } else {
+            32
+        };
+        if len >= min_len {
+            validate_noise_max::<T>(params.max)?;
+            if let (Some(dst), Some(src)) = (T::u8_slice_mut(dst), T::u8_slice(src)) {
+                crate::avx512_v4::film_grain_add_luma_u8(v4, dst, src, lut, noise, params);
+                return Ok(());
+            } else if let (Some(dst), Some(src)) = (T::u16_slice_mut(dst), T::u16_slice(src)) {
+                crate::avx512_v4::film_grain_add_luma_u16(v4, dst, src, lut, noise, params);
+                return Ok(());
+            }
+        }
+    }
     splot_core::in_scope!(simd, {
         match &lut.table {
             ScaleTable::Flat(flat) => {
@@ -298,13 +334,19 @@ pub(super) fn add_luma_noise_row<S: Simd, T: ReconSample>(
                     Ok(())
                 }
             }
-            ScaleTable::Wide { planes, tail } => add_wide_scale_noise_row(
+            ScaleTable::Wide {
+                planes,
+                coarse,
+                tail,
+            } => add_wide_scale_noise_row(
                 simd,
+                kernels,
                 dst,
                 src,
                 None,
                 noise,
                 planes,
+                coarse,
                 *tail,
                 lut.bit_depth,
                 params,
@@ -410,17 +452,41 @@ fn lookup_i32_64<S: Simd>(simd: S, planes: &[[u8x64<S>; 4]; 4], index: u8x64<S>)
 #[inline(always)]
 pub(super) fn add_wide_scale_noise_row<S: Simd, T: ReconSample>(
     simd: S,
+    kernels: crate::KernelSelection,
     dst: &mut [T],
     src: &[T],
     index: Option<&[i16]>,
     noise: &[i16],
     raw_planes: &[[u8; 256]; 4],
+    coarse: &[i32; super::SCALING_LUT_LEN],
     tail: i32,
     bit_depth: u8,
     params: NoiseParams,
 ) -> Result<()> {
+    validate_noise_max::<T>(params.max)?;
+    #[cfg(target_arch = "x86_64")]
+    if let Some(v4) = kernels.avx512_v4() {
+        let mut len = dst.len().min(src.len()).min(noise.len());
+        if let Some(index) = index {
+            len = len.min(index.len());
+        }
+        if len >= 16 {
+            if let (Some(dst), Some(src)) = (T::u8_slice_mut(dst), T::u8_slice(src)) {
+                crate::avx512_v4::film_grain_add_wide_u8(
+                    v4, dst, src, index, noise, coarse, bit_depth, params,
+                );
+                return Ok(());
+            } else if let (Some(dst), Some(src)) = (T::u16_slice_mut(dst), T::u16_slice(src)) {
+                crate::avx512_v4::film_grain_add_wide_u16(
+                    v4, dst, src, index, noise, coarse, bit_depth, params,
+                );
+                return Ok(());
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (kernels, coarse);
     splot_core::in_scope!(simd, {
-        validate_noise_max::<T>(params.max)?;
         if let (Some(dst), Some(src)) = (T::u8_slice_mut(dst), T::u8_slice(src)) {
             add_wide_scale_noise_lanes(
                 simd, dst, src, index, noise, raw_planes, tail, bit_depth, params,

@@ -3,14 +3,14 @@
 
 //! The kernels a decoder selects once, at its start, beyond those its backend runs.
 
-#[cfg(target_arch = "x86_64")]
-use {crate::IntraRectBlockSize, fearless_simd::Avx512, std::sync::OnceLock};
+#[cfg(all(test, target_arch = "x86_64"))]
+use {crate::IntraRectBlockSize, splot_core::simd::Avx512V4, std::sync::OnceLock};
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(test, target_arch = "x86_64"))]
 pub(crate) type PaethFn<O> = fn(IntraRectBlockSize, (&[O], &[O], u16), &mut [O], usize);
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(test, target_arch = "x86_64"))]
 pub(crate) type PaletteFn<O> = fn([u8; 16], Option<[u8; 16]>, &[u8], &mut [O]) -> u8;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(test, target_arch = "x86_64"))]
 pub(crate) type IstSumsFn = fn(
     &[[i16; 2 * crate::secondary_transform::IST_8X8_WIDTH];
          crate::secondary_transform::IST_8X8_HEIGHT / 2],
@@ -18,17 +18,15 @@ pub(crate) type IstSumsFn = fn(
     bool,
 ) -> [i32; crate::secondary_transform::IST_8X8_WIDTH];
 
+#[cfg(all(test, target_arch = "x86_64"))]
 macro_rules! wide_kernels {
-    ($( $field:ident($($arg:ident),*): $pointer:ty => $kernel:expr; )*) => {
+    ($( $field:ident: $pointer:ty => $binder:path; )*) => {
         /// One entry per kernel and sample type.
-        #[cfg(target_arch = "x86_64")]
         pub(crate) struct WideKernels {
             $(pub(crate) $field: $pointer,)*
         }
 
-        #[cfg(target_arch = "x86_64")]
         impl WideKernels {
-            #[cfg(test)]
             fn cases(selection: catalog::Selection, wide: Option<&Self>) {
                 $(<$pointer as catalog::RegisteredFixture>::cases(
                     &catalog::Row { selection, field: stringify!($field) }, wide.map(|set| set.$field)
@@ -36,36 +34,28 @@ macro_rules! wide_kernels {
             }
 
             /// The set for `token`, bound on first use.
-            pub(crate) fn of(token: Avx512) -> &'static Self {
+            pub(crate) fn of(token: Avx512V4) -> &'static Self {
                 static SET: OnceLock<WideKernels> = OnceLock::new();
-                SET.get_or_init(|| {
-                    $(
-                        fearless_simd::kernel!(
-                            fn $field(_proof: Avx512) -> $pointer {
-                                |$($arg),*| $kernel(Avx512::assume_supported(), $($arg),*)
-                            }
-                        );
-                    )*
-                    Self { $($field: $field(token),)* }
-                })
+                SET.get_or_init(|| Self { $($field: $binder(token),)* })
             }
         }
     };
 }
 
+#[cfg(all(test, target_arch = "x86_64"))]
 wide_kernels! {
-    paeth_u8(size, edges, output, stride): PaethFn<u8> => crate::intra_basic::paeth_rows_wide;
-    paeth_u16(size, edges, output, stride): PaethFn<u16> => crate::intra_basic::paeth_rows_wide;
-    palette_u8(low, high, map, output): PaletteFn<u8> => crate::intra::palette_lanes_wide;
-    palette_u16(low, high, map, output): PaletteFn<u16> => crate::intra::palette_lanes_wide;
-    ist_8x8_sums(pairs, coefs, wide): IstSumsFn => crate::secondary_transform::ist_8x8_sums_wide;
+    paeth_u8: PaethFn<u8> => crate::avx512_v4::bind_paeth_u8;
+    paeth_u16: PaethFn<u16> => crate::avx512_v4::bind_paeth_u16;
+    palette_u8: PaletteFn<u8> => crate::avx512_v4::bind_palette_u8;
+    palette_u16: PaletteFn<u16> => crate::avx512_v4::bind_palette_u16;
+    ist_8x8_sums: IstSumsFn => crate::avx512_v4::bind_ist_8x8_sums;
 }
 
-/// What a decoder selected beyond its backend: the AVX-512 kernels when it selected AVX-512, nothing otherwise.
+/// What a decoder selected beyond its backend: the `x86-64-v4` AVX-512 proof token when selected, nothing otherwise.
 #[derive(Clone, Copy, Default)]
 pub struct KernelSelection {
     #[cfg(target_arch = "x86_64")]
-    wide: Option<&'static WideKernels>,
+    avx512_v4: Option<splot_core::simd::Avx512V4>,
 }
 
 impl PartialEq for KernelSelection {
@@ -86,11 +76,11 @@ impl core::fmt::Debug for KernelSelection {
 impl KernelSelection {
     /// The selection of a decoder that resolved `backend`.
     #[must_use]
-    pub fn of(backend: splot_core::simd::ResolvedBackend) -> Self {
+    pub const fn of(backend: splot_core::simd::ResolvedBackend) -> Self {
         #[cfg(target_arch = "x86_64")]
         {
             Self {
-                wide: backend.avx512_token().map(WideKernels::of),
+                avx512_v4: backend.avx512_v4_token(),
             }
         }
         #[cfg(not(target_arch = "x86_64"))]
@@ -101,14 +91,27 @@ impl KernelSelection {
     }
 
     #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(crate) const fn avx512_v4(self) -> Option<splot_core::simd::Avx512V4> {
+        self.avx512_v4
+    }
+
+    #[cfg(all(test, target_arch = "x86_64"))]
     pub(crate) fn wide(self) -> Option<&'static WideKernels> {
-        self.wide
+        self.avx512_v4.map(WideKernels::of)
+    }
+
+    /// Whether this selection enables `x86-64-v4` AVX-512 kernels.
+    #[doc(hidden)]
+    #[inline]
+    pub const fn has_avx512_v4(self) -> bool {
+        self.holds_avx512()
     }
 
     const fn holds_avx512(self) -> bool {
         #[cfg(target_arch = "x86_64")]
         {
-            self.wide.is_some()
+            self.avx512_v4.is_some()
         }
         #[cfg(not(target_arch = "x86_64"))]
         {
@@ -120,12 +123,14 @@ impl KernelSelection {
 
 #[cfg(all(test, target_arch = "x86_64"))]
 pub(crate) mod test_support {
-    use fearless_simd::{Avx512, Level};
+    use splot_core::simd::{Avx512V4, SimdPolicy, resolve_backend};
 
-    /// The host's AVX-512 token; a run with `SPLOT_REQUIRE_AVX512` set fails
-    /// on a host without one.
-    pub(crate) fn native_avx512() -> Option<Avx512> {
-        let native = Level::new().as_avx512();
+    /// The host's `x86-64-v4` AVX-512 proof token; a run with
+    /// `SPLOT_REQUIRE_AVX512` set fails on a host without one.
+    pub(crate) fn native_avx512() -> Option<Avx512V4> {
+        let native = resolve_backend(SimdPolicy::Avx512)
+            .ok()
+            .and_then(splot_core::simd::ResolvedBackend::avx512_v4_token);
         assert!(
             native.is_some() || std::env::var_os("SPLOT_REQUIRE_AVX512").is_none(),
             "SPLOT_REQUIRE_AVX512 is set on a host without AVX-512"
@@ -142,11 +147,12 @@ mod tests {
     /// A decoder holds the AVX-512 kernels exactly when it selected AVX-512.
     #[test]
     fn selection_follows_the_resolved_policy() {
+        assert_eq!(core::mem::size_of::<KernelSelection>(), 1);
         let forced = resolve_backend(SimdPolicy::Avx2).expect("x86-64-v3 host");
         assert_eq!(KernelSelection::of(forced), KernelSelection::default());
         let auto = resolve_backend(SimdPolicy::Auto).expect("supported host");
         assert_eq!(
-            KernelSelection::of(auto).wide().is_some(),
+            KernelSelection::of(auto).avx512_v4().is_some(),
             auto.kind() == SelectedBackend::Avx512
         );
         if let Ok(wide) = resolve_backend(SimdPolicy::Avx512) {

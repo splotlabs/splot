@@ -69,11 +69,12 @@ mc_fns! {
             count += 1;
         }
         if candidates.iter().flatten().any(|(p, t, _)| sink.rect_mut(*p, *t).is_none()) { return Ok(false); }
+        let kernels = sink.kernels();
         for (plane, target, scalings) in candidates.into_iter().flatten() {
             let (views, params) = (super::compound_plane_views(block, plane, scalings, target.height(), offset)?, scalings.map(|s| s.subpel_params(block.interp, target.width(), target.height(), bit_depth)));
             let Some((out, stride)) = sink.rect_mut(plane, target) else { return Ok(false); };
             let pred0 = if narrow { Pred0Scratch::Narrow(&mut mc.mask.preds[0]) } else { Pred0Scratch::Vec(&mut mc.compound_predictions[0]) };
-            predict_compound_average_into(backend, views, &params, cwp_weight, pred0, None, out, stride)?;
+            predict_compound_average_into(backend, kernels, views, &params, cwp_weight, pred0, None, out, stride)?;
         }
         Ok(true)
     };

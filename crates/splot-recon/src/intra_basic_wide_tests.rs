@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
-use crate::wide_kernels::{WideKernels, test_support::native_avx512};
+use crate::wide_kernels::test_support::native_avx512;
 use std::hint::black_box;
 
 fn inputs<T: ReconSample>(width: usize, max: u32) -> (Vec<T>, Vec<T>, u16) {
@@ -19,8 +19,10 @@ fn inputs<T: ReconSample>(width: usize, max: u32) -> (Vec<T>, Vec<T>, u16) {
 }
 
 fn check<O: IntraLaneSample + PartialEq + core::fmt::Debug>(max: u32) {
-    let native = native_avx512();
-    for (lw, lh) in [(5u8, 3u8), (5, 6), (6, 4), (6, 6)] {
+    let Some(v4) = native_avx512() else {
+        return;
+    };
+    for (lw, lh) in [(4u8, 2u8), (4, 3), (4, 4), (5, 3), (5, 6), (6, 4), (6, 6)] {
         let (width, height) = (1usize << lw, 1usize << lh);
         let size = IntraRectBlockSize::new(lw, lh).unwrap();
         let (stride, len) = (width + 3, (width + 3) * (height - 1) + width);
@@ -46,19 +48,9 @@ fn check<O: IntraLaneSample + PartialEq + core::fmt::Debug>(max: u32) {
             let (mut narrow, mut wide) = (vec![O::default(); len], vec![O::default(); len]);
             baseline_simd!(simd => {
                 paeth_rows(simd, size, &left, &above, top_left, &mut narrow, stride);
-                paeth_rows_wide(simd, size, (&left, &above, top_left), &mut wide, stride);
             });
-            assert_eq!(wide, narrow, "{width}x{height} pat {pat}");
-            if let Some(simd) = native {
-                let mut wide = vec![O::default(); len];
-                O::wide_paeth(WideKernels::of(simd))(
-                    size,
-                    (&left, &above, top_left),
-                    &mut wide,
-                    stride,
-                );
-                assert_eq!(wide, narrow, "native {width}x{height} pat {pat}");
-            }
+            O::run_paeth_v4(v4, size, (&left, &above, top_left), &mut wide, stride);
+            assert_eq!(wide, narrow, "native {width}x{height} pat {pat}");
         }
     }
 }
@@ -74,7 +66,7 @@ impl<O: IntraLaneSample + Eq + core::fmt::Debug> crate::wide_kernels::catalog::R
 {
     fn cases(row: &crate::wide_kernels::catalog::Row, entry: Option<Self>) {
         use crate::kernel_timing::fingerprint;
-        for (lw, lh) in [(5, 3), (5, 5), (6, 4), (6, 6)] {
+        for (lw, lh) in [(4, 2), (4, 3), (4, 4), (5, 3), (5, 5), (6, 4), (6, 6)] {
             let size = IntraRectBlockSize::new(lw, lh).unwrap();
             let (width, height) = (size.width(), size.height());
             let (stride, length, depth) = (

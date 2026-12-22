@@ -13,6 +13,8 @@ use crate::{
     PlaneSize, ReconError, ReconSample, Result,
 };
 
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod avx512;
 mod scale;
 mod template;
 use scale::{add_luma_noise_row, add_wide_scale_noise_row, scale_index_row};
@@ -34,10 +36,11 @@ pub fn apply_film_grain<T: ReconSample>(
     model: &FilmGrainModel,
     grain_seed: u16,
 ) -> Result<DecodedFrame<T>> {
-    let backend = crate::auto_backend().ok_or(ovf("film grain SIMD backend"))?;
+    let resolved = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
+        .map_err(|_| ovf("film grain SIMD backend"))?;
     apply_film_grain_into_with(
-        backend,
-        crate::KernelSelection::default(),
+        resolved.backend(),
+        crate::KernelSelection::of(resolved),
         frame,
         model,
         grain_seed,
@@ -50,14 +53,14 @@ pub fn apply_film_grain<T: ReconSample>(
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn apply_film_grain_into_with<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    _kernels: crate::KernelSelection,
+    kernels: crate::KernelSelection,
     frame: &DecodedFrame<T>,
     model: &FilmGrainModel,
     grain_seed: u16,
     spare: FramePlaneSamples<T>,
 ) -> Result<DecodedFrame<T>> {
     splot_core::with_simd!(backend, simd =>
-        apply_film_grain_simd(simd, frame, model, grain_seed, spare)
+        apply_film_grain_simd(simd, kernels, frame, model, grain_seed, spare)
     )
 }
 
@@ -96,6 +99,7 @@ impl<'a, T: ReconSample> SourcePlane<'a, T> {
 
 fn apply_film_grain_simd<S: Simd, T: ReconSample>(
     simd: S,
+    kernels: crate::KernelSelection,
     frame: &DecodedFrame<T>,
     model: &FilmGrainModel,
     grain_seed: u16,
@@ -131,6 +135,7 @@ fn apply_film_grain_simd<S: Simd, T: ReconSample>(
     }
     let [y, u, v] = synthesize(
         simd,
+        kernels,
         &sources[..num_planes],
         &geometry,
         &ActiveFilmGrain { model, grain_seed },
@@ -209,7 +214,7 @@ struct PlaneNoise {
 }
 
 #[derive(Clone, Copy)]
-struct ChromaMix {
+pub(crate) struct ChromaMix {
     luma_mult: i16,
     mult: i16,
     offset: i32,
@@ -231,6 +236,7 @@ pub(crate) struct FilmGrainScratch {
 
 fn synthesize<S: Simd, T: ReconSample>(
     simd: S,
+    kernels: crate::KernelSelection,
     sources: &[SourcePlane<'_, T>],
     geometry: &GrainGeometry,
     grain: &ActiveFilmGrain<'_>,
@@ -334,6 +340,83 @@ fn synthesize<S: Simd, T: ReconSample>(
                     max: plane_noise.max,
                     extra_bits: bit_depth - 8,
                 };
+                #[cfg(target_arch = "x86_64")]
+                if let Some(v4) = kernels.avx512_v4()
+                    && plane_width >= 128
+                {
+                    let row_start = luma_num << stripe_shift;
+                    let rows =
+                        (1 << stripe_shift).min(geometry.heights[plane].saturating_sub(row_start));
+                    if rows > 0 && plane_width * rows >= 4096 {
+                        validate_noise_max::<T>(params.max)?;
+                        let cfg = avx512::StripeV4Params {
+                            plane,
+                            plane_width,
+                            luma_width: geometry.widths[0],
+                            row_start,
+                            rows,
+                            sub_x: geometry.sub_x,
+                            sub_y: geometry.sub_y,
+                            luma_size,
+                            overlap: model.overlap_flag && luma_num > 0,
+                            grain_range,
+                            noise_params: params,
+                            mix: plane_noise.mix,
+                        };
+                        let fresh_stripe = stripes[current].plane(plane);
+                        let old_stripe = stripes[current ^ 1].plane(plane);
+                        if let (Some(src_s), Some(luma_s), Some(dst_s)) = (
+                            T::u8_slice(sources[plane].samples),
+                            T::u8_slice(sources[0].samples),
+                            T::u8_slice_mut(&mut outputs[plane].samples),
+                        ) {
+                            crate::avx512_v4::film_grain_stripe_u8(
+                                v4,
+                                src_s,
+                                sources[plane].stride,
+                                luma_s,
+                                sources[0].stride,
+                                dst_s,
+                                outputs[plane].stride,
+                                fresh_stripe,
+                                old_stripe,
+                                stripe_width,
+                                &mut scratch.noise,
+                                &mut scratch.index,
+                                &plane_noise.lut,
+                                cfg,
+                            );
+                            continue;
+                        } else if let (Some(src_s), Some(luma_s), Some(dst_s)) = (
+                            T::u16_slice(sources[plane].samples),
+                            T::u16_slice(sources[0].samples),
+                            T::u16_slice_mut(&mut outputs[plane].samples),
+                        ) {
+                            crate::avx512_v4::film_grain_stripe_u16(
+                                v4,
+                                src_s,
+                                sources[plane].stride,
+                                luma_s,
+                                sources[0].stride,
+                                dst_s,
+                                outputs[plane].stride,
+                                fresh_stripe,
+                                old_stripe,
+                                stripe_width,
+                                &mut scratch.noise,
+                                &mut scratch.index,
+                                &plane_noise.lut,
+                                cfg,
+                            );
+                            continue;
+                        }
+                    }
+                }
+                let row_kernels = if plane_width >= 128 {
+                    kernels
+                } else {
+                    crate::KernelSelection::default()
+                };
                 for stripe_row in 0..(1 << stripe_shift) {
                     let row = (luma_num << stripe_shift) + stripe_row;
                     if row >= geometry.heights[plane] {
@@ -359,7 +442,15 @@ fn synthesize<S: Simd, T: ReconSample>(
                                 _ => [23, 22],
                             };
                             let blended = &mut scratch.noise[..plane_width];
-                            blend_noise_row(simd, blended, old, fresh, weights, grain_range);
+                            blend_noise_row(
+                                simd,
+                                row_kernels,
+                                blended,
+                                old,
+                                fresh,
+                                weights,
+                                grain_range,
+                            );
                             blended
                         } else {
                             fresh
@@ -370,13 +461,14 @@ fn synthesize<S: Simd, T: ReconSample>(
                         &plane_noise.lut,
                     );
                     if plane == 0 {
-                        add_luma_noise_row(simd, output, src, lut, noise_row, params)?;
+                        add_luma_noise_row(simd, row_kernels, output, src, lut, noise_row, params)?;
                         continue;
                     }
                     let luma = sources[0].row(row << geometry.sub_y);
                     let index = &mut scratch.index[..plane_width];
                     chroma_index_row(
                         simd,
+                        row_kernels,
                         index,
                         src,
                         luma,
@@ -387,16 +479,30 @@ fn synthesize<S: Simd, T: ReconSample>(
                     match &lut.table {
                         ScaleTable::Flat(_) | ScaleTable::Bytes { .. } => {
                             let scale = &mut scratch.scale[..plane_width];
-                            scale_index_row(simd, scale, index, lut);
-                            add_noise_row(simd, output, src, scale, noise_row, params)?;
+                            scale_index_row(simd, row_kernels, scale, index, lut);
+                            add_noise_row(
+                                simd,
+                                row_kernels,
+                                output,
+                                src,
+                                scale,
+                                noise_row,
+                                params,
+                            )?;
                         }
-                        ScaleTable::Wide { planes, tail } => add_wide_scale_noise_row(
+                        ScaleTable::Wide {
+                            planes,
+                            coarse,
+                            tail,
+                        } => add_wide_scale_noise_row(
                             simd,
+                            row_kernels,
                             output,
                             src,
                             Some(index),
                             noise_row,
                             planes,
+                            coarse,
                             *tail,
                             lut.bit_depth,
                             params,
@@ -466,11 +572,12 @@ pub(super) enum ScaleTable {
     },
     Wide {
         planes: Box<[[u8; 256]; 4]>,
+        coarse: Box<[i32; SCALING_LUT_LEN]>,
         tail: i32,
     },
 }
 
-struct ScaleLut {
+pub(crate) struct ScaleLut {
     table: ScaleTable,
     bit_depth: u8,
 }
@@ -498,6 +605,7 @@ impl ScaleLut {
             }));
             ScaleTable::Wide {
                 planes,
+                coarse: Box::new(*coarse),
                 tail: coarse[256],
             }
         } else if bytes.iter().all(|&b| b == bytes[0]) {
@@ -535,8 +643,10 @@ impl ScaleLut {
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 fn chroma_index_row<S: Simd, T: ReconSample>(
     simd: S,
+    kernels: crate::KernelSelection,
     index: &mut [i16],
     chroma: &[T],
     luma: &[T],
@@ -550,6 +660,24 @@ fn chroma_index_row<S: Simd, T: ReconSample>(
         return Err(len_err(needed, luma.len()));
     }
     let max_index = (1_i32 << bit_depth) - 1;
+    #[cfg(target_arch = "x86_64")]
+    if let Some(v4) = kernels.avx512_v4()
+        && columns >= 32
+    {
+        if let (Some(chroma), Some(luma)) = (T::u8_slice(chroma), T::u8_slice(luma)) {
+            crate::avx512_v4::film_grain_chroma_index_u8(
+                v4, index, chroma, luma, sub_x, mix, max_index,
+            );
+            return Ok(());
+        } else if let (Some(chroma), Some(luma)) = (T::u16_slice(chroma), T::u16_slice(luma)) {
+            crate::avx512_v4::film_grain_chroma_index_u16(
+                v4, index, chroma, luma, sub_x, mix, max_index,
+            );
+            return Ok(());
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = kernels;
     if let (Some(chroma), Some(luma)) = (T::u8_slice(chroma), T::u8_slice(luma)) {
         chroma_index_lanes(simd, index, chroma, luma, sub_x, mix, max_index);
     } else if let (Some(chroma), Some(luma)) = (T::u16_slice(chroma), T::u16_slice(luma)) {
@@ -709,7 +837,7 @@ fn chroma_index_lanes<S: Simd, L: GrainLanes>(
 }
 
 #[derive(Clone, Copy)]
-struct NoiseParams {
+pub(crate) struct NoiseParams {
     shift: u8,
     min: i32,
     max: i32,
@@ -732,6 +860,7 @@ fn validate_noise_max<T: ReconSample>(max: i32) -> Result<()> {
 #[inline(always)]
 fn add_noise_row<S: Simd, T: ReconSample>(
     simd: S,
+    kernels: crate::KernelSelection,
     dst: &mut [T],
     src: &[T],
     scale: &[i16],
@@ -739,6 +868,20 @@ fn add_noise_row<S: Simd, T: ReconSample>(
     params: NoiseParams,
 ) -> Result<()> {
     validate_noise_max::<T>(params.max)?;
+    #[cfg(target_arch = "x86_64")]
+    if let Some(v4) = kernels.avx512_v4()
+        && dst.len().min(src.len()).min(scale.len()).min(noise.len()) >= 32
+    {
+        if let (Some(dst), Some(src)) = (T::u8_slice_mut(dst), T::u8_slice(src)) {
+            crate::avx512_v4::film_grain_add_noise_u8(v4, dst, src, scale, noise, params);
+            return Ok(());
+        } else if let (Some(dst), Some(src)) = (T::u16_slice_mut(dst), T::u16_slice(src)) {
+            crate::avx512_v4::film_grain_add_noise_u16(v4, dst, src, scale, noise, params);
+            return Ok(());
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = kernels;
     if let (Some(dst), Some(src)) = (T::u8_slice_mut(dst), T::u8_slice(src)) {
         add_noise_lanes(simd, dst, src, scale, noise, params);
     } else if let (Some(dst), Some(src)) = (T::u16_slice_mut(dst), T::u16_slice(src)) {
@@ -814,14 +957,31 @@ fn add_noise_lanes<S: Simd, L: GrainLanes>(
 
 fn blend_noise_row<S: Simd>(
     simd: S,
+    kernels: crate::KernelSelection,
     output: &mut [i16],
     old: &[i16],
     new: &[i16],
     weights: [i16; 2],
     (grain_min, grain_max): (i32, i32),
 ) {
+    let len = output.len().min(old.len()).min(new.len());
+    #[cfg(target_arch = "x86_64")]
+    if let Some(v4) = kernels.avx512_v4()
+        && len >= 32
+    {
+        crate::avx512_v4::film_grain_blend_row(
+            v4,
+            output,
+            old,
+            new,
+            weights,
+            (grain_min, grain_max),
+        );
+        return;
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = kernels;
     splot_core::in_scope!(simd, {
-        let len = output.len().min(old.len()).min(new.len());
         let low = i16x16::splat(simd, grain_min as i16);
         let high = i16x16::splat(simd, grain_max as i16);
         let blend = |old: &[i16; 16], new: &[i16; 16]| {
@@ -870,7 +1030,7 @@ fn blend_noise_row<S: Simd>(
     });
 }
 
-const SCALING_LUT_LEN: usize = 257;
+pub(crate) const SCALING_LUT_LEN: usize = 257;
 
 fn scaling_points_for_plane(model: &FilmGrainModel, plane: usize) -> &[FilmGrainScalingPoint] {
     if plane == 0 || model.chroma_scaling_from_luma {

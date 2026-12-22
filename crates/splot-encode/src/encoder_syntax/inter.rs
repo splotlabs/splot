@@ -125,9 +125,8 @@ impl EncoderReferences {
         let buffer =
             RuntimeReferenceBuffer::new(usize::from(slots)).map_err(rule("reference buffer"))?;
         let state = settled_state(&buffer, &[])?;
-        let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
-            .map_err(|_| EncoderSyntaxError::Unsupported("SIMD backend"))?
-            .backend();
+        let backend =
+            crate::simd_backend().ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
         Ok(Self {
             sequence: seq.clone(),
             buffer,

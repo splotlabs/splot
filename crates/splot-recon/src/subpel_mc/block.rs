@@ -10,9 +10,10 @@ use super::{
 };
 use crate::PlaneSlice;
 use crate::format::ReconSample;
+use crate::wide_kernels::KernelSelection;
 use fearless_simd::{Simd, SimdBase, i8x16, prelude::*, u8x16, u16x8};
 
-pub(super) enum Sink<'a> {
+pub(crate) enum Sink<'a> {
     Put {
         output: &'a mut [u8],
         stride: usize,
@@ -210,7 +211,7 @@ pub(super) static PASSES: [Passes; NUM_FILTER_TYPES] = {
     table
 };
 
-pub(super) struct Block<'a, T> {
+pub(crate) struct Block<'a, T> {
     pub(super) source: &'a [T],
     pub(super) stride: usize,
     pub(super) origin: usize,
@@ -309,7 +310,7 @@ macro_rules! retained {
 retained!(u8, WINDOW_U8, u8x16, 16);
 retained!(u16, WINDOW_U16, u16x8, 8);
 #[derive(Clone, Copy)]
-pub(super) struct Window {
+pub(crate) struct Window {
     pub(super) horizontal: Option<&'static Taps>,
     pub(super) vertical: Option<&'static Taps>,
     pub(super) column: i32,
@@ -631,6 +632,7 @@ fn emulated<T: Sample, Res>(
 
 pub(super) fn predict<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
+    kernels_sel: KernelSelection,
     reference: &PlaneSlice<'_, T>,
     params: &SubpelPredictParams,
     mut sink: Sink<'_>,
@@ -664,22 +666,22 @@ pub(super) fn predict<T: ReconSample>(
         if let Some(origin) = window.origin(reference.geometry(), bounds) {
             if let Some(src) = T::u8_slice(reference.samples()) {
                 let blk = window.block(src, reference.stride_samples(), origin);
-                kernels(backend, &blk, &mut sink, scratch);
+                kernels(backend, kernels_sel, &blk, &mut sink, scratch);
                 return;
             }
             if let Some(src) = T::u16_slice(reference.samples()) {
                 let blk = window.block(src, reference.stride_samples(), origin);
-                kernels(backend, &blk, &mut sink, scratch);
+                kernels(backend, kernels_sel, &blk, &mut sink, scratch);
                 return;
             }
         }
         if let Some(view) = reference.as_u8() {
             emulated(backend, window, view, bounds, 0, |block| {
-                kernels(backend, block, &mut sink, scratch);
+                kernels(backend, kernels_sel, block, &mut sink, scratch);
             });
         } else if let Some(view) = reference.as_u16() {
             emulated(backend, window, view, bounds, 0, |block| {
-                kernels(backend, block, &mut sink, scratch);
+                kernels(backend, kernels_sel, block, &mut sink, scratch);
             });
         }
         return;
@@ -705,14 +707,15 @@ pub(super) fn with_stage<R>(
 
 pub(super) fn kernels<T: Sample>(
     backend: splot_core::simd::SimdBackend,
+    kernels_sel: KernelSelection,
     block: &Block<'_, T>,
     sink: &mut Sink<'_>,
     scratch: Option<&mut [i16]>,
 ) {
     if block.stride >= reach(block.w)
-        && (super::eight_bit::predict(backend, block, sink)
-            || super::sixteen_bit::predict(backend, block, sink)
-            || (block.w == 2 && two_columns(backend, block, sink)))
+        && (super::eight_bit::predict(backend, kernels_sel, block, sink)
+            || super::sixteen_bit::predict(backend, kernels_sel, block, sink)
+            || (block.w == 2 && two_columns(backend, kernels_sel, block, sink)))
     {
         return;
     }
@@ -722,6 +725,7 @@ pub(super) fn kernels<T: Sample>(
 #[inline(never)]
 fn two_columns<T: Sample>(
     backend: splot_core::simd::SimdBackend,
+    kernels_sel: KernelSelection,
     block: &Block<'_, T>,
     sink: &mut Sink<'_>,
 ) -> bool {
@@ -735,7 +739,13 @@ fn two_columns<T: Sample>(
         let rows = (top, band.h);
         match sink {
             Sink::Put { output, stride } => keep_two(output, *stride, rows, |output| {
-                kernels(backend, band, &mut Sink::Put { output, stride: 4 }, None);
+                kernels(
+                    backend,
+                    kernels_sel,
+                    band,
+                    &mut Sink::Put { output, stride: 4 },
+                    None,
+                );
             }),
             Sink::PutWide {
                 output,
@@ -744,6 +754,7 @@ fn two_columns<T: Sample>(
             } => keep_two(output, *stride, rows, |out| {
                 kernels(
                     backend,
+                    kernels_sel,
                     band,
                     &mut Sink::PutWide {
                         output: out,
@@ -804,8 +815,10 @@ pub(super) fn is_cell(
 
 #[expect(clippy::inline_always)]
 #[inline(always)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn compound<T: Sample, O: ReconSample>(
     backend: splot_core::simd::SimdBackend,
+    kernels_sel: KernelSelection,
     references: [&PlaneSlice<'_, T>; 2],
     windows: [Window; 2],
     bounds: [[i32; 4]; 2],
@@ -830,15 +843,33 @@ pub(super) fn compound<T: Sample, O: ReconSample>(
             references[1].stride_samples(),
             second,
         );
-        return compound_blocks(backend, [&first, &second], clip, output, stride);
+        return compound_blocks(
+            backend,
+            kernels_sel,
+            [&first, &second],
+            clip,
+            output,
+            stride,
+        );
     }
-    compound_emulated(backend, references, windows, bounds, clip, output, stride)
+    compound_emulated(
+        backend,
+        kernels_sel,
+        references,
+        windows,
+        bounds,
+        clip,
+        output,
+        stride,
+    )
 }
 
 #[cold]
 #[inline(never)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn compound_emulated<T: Sample, O: ReconSample>(
     backend: splot_core::simd::SimdBackend,
+    kernels_sel: KernelSelection,
     references: [&PlaneSlice<'_, T>; 2],
     windows: [Window; 2],
     bounds: [[i32; 4]; 2],
@@ -850,7 +881,7 @@ pub(super) fn compound_emulated<T: Sample, O: ReconSample>(
         windows[0].direct_padded_block(references[0], bounds[0]),
         windows[1].direct_padded_block(references[1], bounds[1]),
     ) {
-        return compound_blocks(backend, [&a, &b], clip, output, stride);
+        return compound_blocks(backend, kernels_sel, [&a, &b], clip, output, stride);
     }
     let cell = windows.iter().all(|w| {
         w.w == windows[0].w && is_cell(usize::from(w.w), usize::from(w.h), w.horizontal, w.vertical)
@@ -858,6 +889,7 @@ pub(super) fn compound_emulated<T: Sample, O: ReconSample>(
     if cell
         && clamped_cell(
             backend,
+            kernels_sel,
             references,
             &windows,
             bounds,
@@ -868,11 +900,22 @@ pub(super) fn compound_emulated<T: Sample, O: ReconSample>(
     {
         return true;
     }
-    copied(backend, references, &windows, bounds, clip, output, stride)
+    copied(
+        backend,
+        kernels_sel,
+        references,
+        &windows,
+        bounds,
+        clip,
+        output,
+        stride,
+    )
 }
 
+#[expect(clippy::too_many_arguments)]
 pub(super) fn copied<T: Sample, O: ReconSample>(
     backend: splot_core::simd::SimdBackend,
+    kernels_sel: KernelSelection,
     references: [&PlaneSlice<'_, T>; 2],
     windows: &[Window; 2],
     bounds: [[i32; 4]; 2],
@@ -882,15 +925,17 @@ pub(super) fn copied<T: Sample, O: ReconSample>(
 ) -> bool {
     with_block(backend, &windows[0], references[0], bounds[0], 0, |a| {
         with_block(backend, &windows[1], references[1], bounds[1], 1, |b| {
-            compound_blocks(backend, [a, b], clip, output, stride)
+            compound_blocks(backend, kernels_sel, [a, b], clip, output, stride)
         })
     })
     .flatten()
     .unwrap_or(false)
 }
 
+#[expect(clippy::too_many_arguments)]
 fn clamped_cell<T: Sample, O: ReconSample>(
     backend: splot_core::simd::SimdBackend,
+    kernels_sel: KernelSelection,
     references: [&PlaneSlice<'_, T>; 2],
     windows: &[Window; 2],
     bounds: [[i32; 4]; 2],
@@ -904,7 +949,14 @@ fn clamped_cell<T: Sample, O: ReconSample>(
     ) {
         let views = [first, second];
         return super::eight_bit::compound_windows(
-            backend, views, windows, bounds, clip.0, output, stride,
+            backend,
+            kernels_sel,
+            views,
+            windows,
+            bounds,
+            clip.0,
+            output,
+            stride,
         );
     }
     if let ([Some(first), Some(second)], Some(output)) = (
@@ -913,7 +965,14 @@ fn clamped_cell<T: Sample, O: ReconSample>(
     ) {
         let views = [first, second];
         return super::sixteen_bit::compound_windows(
-            backend, views, windows, bounds, clip, output, stride,
+            backend,
+            kernels_sel,
+            views,
+            windows,
+            bounds,
+            clip,
+            output,
+            stride,
         );
     }
     false
@@ -923,6 +982,7 @@ fn clamped_cell<T: Sample, O: ReconSample>(
 #[inline(always)]
 pub(super) fn compound_blocks<T: Sample, O: ReconSample>(
     backend: splot_core::simd::SimdBackend,
+    kernels_sel: KernelSelection,
     blocks: [&Block<'_, T>; 2],
     (forward, max): (i32, u16),
     output: &mut [O],
@@ -953,7 +1013,14 @@ pub(super) fn compound_blocks<T: Sample, O: ReconSample>(
             return true;
         }
         let blocks = [blocks[0].with_source(first), blocks[1].with_source(second)];
-        super::eight_bit::compound(backend, [&blocks[0], &blocks[1]], forward, output, stride);
+        super::eight_bit::compound(
+            backend,
+            kernels_sel,
+            [&blocks[0], &blocks[1]],
+            forward,
+            output,
+            stride,
+        );
         return true;
     }
     if let (Some(first), Some(second), Some(output)) = (
@@ -989,17 +1056,25 @@ pub(super) fn compound_blocks<T: Sample, O: ReconSample>(
                 );
                 return true;
             }
-            if super::sixteen_bit::compound(backend, blocks, (forward, max), output, stride) {
+            if super::sixteen_bit::compound(
+                backend,
+                kernels_sel,
+                blocks,
+                (forward, max),
+                output,
+                stride,
+            ) {
                 return true;
             }
         }
     }
-    two_pass(backend, blocks, (forward, max), output, stride)
+    two_pass(backend, kernels_sel, blocks, (forward, max), output, stride)
 }
 
 #[inline(never)]
 pub(super) fn two_pass<T: Sample, O: ReconSample>(
     backend: splot_core::simd::SimdBackend,
+    kernels_sel: KernelSelection,
     blocks: [&Block<'_, T>; 2],
     (forward, max): (i32, u16),
     output: &mut [O],
@@ -1014,6 +1089,7 @@ pub(super) fn two_pass<T: Sample, O: ReconSample>(
         return with_compound_pred0_narrow(w * h, |pred0| {
             kernels(
                 backend,
+                kernels_sel,
                 blocks[0],
                 &mut Sink::PrepNarrow {
                     output: pred0,
@@ -1039,7 +1115,7 @@ pub(super) fn two_pass<T: Sample, O: ReconSample>(
             } else {
                 return false;
             };
-            kernels(backend, blocks[1], &mut sink, None);
+            kernels(backend, kernels_sel, blocks[1], &mut sink, None);
             true
         });
     }
@@ -1062,12 +1138,13 @@ pub(super) fn two_pass<T: Sample, O: ReconSample>(
         } else {
             return false;
         };
-        kernels(backend, blocks[1], &mut sink, None);
+        kernels(backend, kernels_sel, blocks[1], &mut sink, None);
         true
     };
     with_compound_pred0(w * h, |pred0| {
         kernels(
             backend,
+            kernels_sel,
             blocks[0],
             &mut Sink::Prep {
                 output: pred0,

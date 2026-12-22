@@ -9,7 +9,7 @@
 //! form takes eight samples at a time in `i32` lanes, carries them across the
 //! rows of a unit, and moves them to `i64` sums before they can overflow.
 
-use fearless_simd::{Level, Simd, SimdBase, dispatch, i32x4, i32x8};
+use fearless_simd::{Simd, SimdBase, i32x4, i32x8};
 
 use super::{
     fresh_lanes, load_last_i32x4, load_last_i32x8, load_last_u16_as_i32, load_u16_as_i32,
@@ -250,7 +250,7 @@ impl<const N: usize> WienerAccumulator<N> {
     pub(crate) fn add(&mut self, features: &[&[i32]; N], target: &[i32], stats: &mut WienerStats) {
         let len = target.len();
         stats.samples += len as u64;
-        dispatch!(Level::baseline(), simd => {
+        super::encode_simd!(simd => {
             let mut x = 0;
             while x + LANES <= len {
                 let (f, t) = group_at::<_, i32x8<_>, LANES, N>(simd, features, target, x);
@@ -328,7 +328,7 @@ impl<const N: usize> WienerClassAccumulator<N> {
         stats: &mut [WienerStats],
     ) {
         let len = target.len();
-        dispatch!(Level::baseline(), simd => {
+        super::encode_simd!(simd => {
             for (i, &class) in cells.iter().enumerate().take(len / CELL) {
                 let (f, t) = group_at::<_, i32x4<_>, CELL, N>(simd, features, target, i * CELL);
                 self.add_cell(simd, usize::from(class), (&f, t), CELL, stats);
@@ -408,6 +408,19 @@ fn drain_into<const L: usize, const N: usize>(
 /// `plus + minus - 2 * centre` per sample into `out`, the length of the
 /// shortest input: the symmetric tap pair feature of the Wiener-NS fit.
 pub(crate) fn pair_features(plus: &[u16], minus: &[u16], centre: &[u16], out: &mut Vec<i32>) {
+    let n = plus.len().min(minus.len()).min(centre.len());
+    if out.len() != n {
+        out.resize(n, 0);
+    }
+    if splot_recon::encode_v4::misc::pair_features_v4(
+        crate::kernel_selection(),
+        plus,
+        minus,
+        centre,
+        &mut out[..n],
+    ) {
+        return;
+    }
     feature_rows::<PairFeature, 3>([plus, minus, centre], out);
 }
 
@@ -454,7 +467,7 @@ fn feature_rows<F: Feature<K>, const K: usize>(rows: [&[u16]; K], out: &mut Vec<
     if out.len() != n {
         out.resize(n, 0);
     }
-    dispatch!(Level::baseline(), simd => {
+    super::encode_simd!(simd => {
         let out = &mut out[..n];
         let mut x = 0;
         while x + LANES <= n {
@@ -501,6 +514,14 @@ pub(super) fn pair_features_scalar(
 
 /// `a - b` per sample into `out`, the length of the shorter input.
 pub(crate) fn differences(a: &[u16], b: &[u16], out: &mut Vec<i32>) {
+    let n = a.len().min(b.len());
+    if out.len() != n {
+        out.resize(n, 0);
+    }
+    if splot_recon::encode_v4::misc::differences_v4(crate::kernel_selection(), a, b, &mut out[..n])
+    {
+        return;
+    }
     feature_rows::<Difference, 2>([a, b], out);
 }
 

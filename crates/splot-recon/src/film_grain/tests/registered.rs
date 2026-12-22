@@ -276,6 +276,7 @@ fn stripes<S: Simd>(simd: S, selection: Selection, depth: u8) {
             |dst| {
                 blend_noise_row(
                     simd,
+                    crate::KernelSelection::of(selection.1),
                     dst,
                     black_box(&old),
                     black_box(&new),

@@ -360,6 +360,7 @@ impl Encoder {
     /// # Errors
     /// Returns a configuration error from [`Config::validate`], or a coding
     /// error when the frame coder cannot be set up for `config`.
+    #[cold]
     pub fn new(config: Config) -> Result<Self> {
         let presets = config.validated_presets(|_, _| {})?;
         let rate_control = rate_controller(&config)?;
@@ -374,6 +375,7 @@ impl Encoder {
     /// # Errors
     /// Returns a configuration error from [`Config::validate`], or a coding
     /// error when the frame coder cannot be set up for `config`.
+    #[cold]
     pub fn with_rate_controller(
         config: Config,
         rate_control: Box<dyn RateController + Send>,
@@ -382,6 +384,8 @@ impl Encoder {
         Self::open(config, &presets, rate_control, true)
     }
 
+    #[cold]
+    #[inline(never)]
     fn open(
         config: Config,
         [normal, screen]: &[PresetParams; 2],
@@ -446,6 +450,7 @@ impl Encoder {
         Self::with_parts_level(config, resized, params, coder, rate_control, handles, level)
     }
 
+    #[cold]
     fn with_parts_level(
         config: Config,
         resized: Option<Config>,
@@ -995,9 +1000,12 @@ impl Encoder {
         });
         self.lookahead
             .prefetch_pairs(&plan_motion_pairs(&plan, coded_before, dpb_multi_ref));
+        let extra_q = u16::from(self.config.bit_depth.bits() - 8) * 24;
+        let base_q8 = self.base_qindex_estimate().saturating_sub(extra_q).min(255) as u8;
         let tpl_opts = tpl::TplOptions {
             dpb_multi_ref,
             pyramid_qp: self.tpl_pyramid >= 2,
+            base_q8: Some(base_q8),
         };
         let model = tpl::analyze_with(&mut self.lookahead, &plan, coded_before, blocks, tpl_opts);
         self.cancel.check()?;
@@ -1585,14 +1593,25 @@ impl Encoder {
 
     /// The last frame qindex, or before the first frame the base qindex of
     /// a constant-qp or constant-quality configuration (a mid qindex else).
-    fn qindex_estimate(&self) -> u16 {
-        self.last_qindex.unwrap_or(match self.config.rate_control {
-            RateControlMode::ConstantQp { qp } => qp,
+    fn config_qindex(&self) -> Option<u16> {
+        match self.config.rate_control {
+            RateControlMode::ConstantQp { qp } => Some(qp),
             RateControlMode::Crf { crf } | RateControlMode::CappedCrf { crf, .. } => {
-                Crf { crf }.base_qindex(self.config.bit_depth)
+                Some(Crf { crf }.base_qindex(self.config.bit_depth))
             }
-            _ => max_qindex(self.config.bit_depth) / 2,
-        })
+            _ => None,
+        }
+    }
+
+    fn base_qindex_estimate(&self) -> u16 {
+        self.config_qindex()
+            .unwrap_or_else(|| self.qindex_estimate())
+    }
+
+    fn qindex_estimate(&self) -> u16 {
+        self.last_qindex
+            .or_else(|| self.config_qindex())
+            .unwrap_or_else(|| max_qindex(self.config.bit_depth) / 2)
     }
 
     /// Commits `coded`, the frame `frame` coded as `gop_frame` at `qp`, and
