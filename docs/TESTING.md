@@ -151,8 +151,8 @@ cp target/release/splot "$BIN/before"
 # Candidate checkout
 cargo fast
 cp target/release/splot "$BIN/after"
-cargo fast --features splot-encode/search-observer
-cp target/release/splot "$BIN/probe"
+cargo fast --features splot-encode/search-observer --target-dir target/search-observer
+cp target/search-observer/release/splot "$BIN/probe"
 ```
 
 Set `BASE` and `HEAD` to the full commit IDs. Both commits must be available to Git.

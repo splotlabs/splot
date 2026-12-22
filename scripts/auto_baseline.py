@@ -382,7 +382,7 @@ def provenance(args, manifest, binaries, host):
             raise ValueError(f"Supply the exact {key} commit SHA.")
         argv = ["cargo", "fast"]
         if key == "probe":
-            argv += ["--features", "splot-encode/search-observer"]
+            argv += ["--features", "splot-encode/search-observer", "--target-dir", "target/search-observer"]
         build[key] = dict(commit=rev, argv=argv, version=command(binaries[key], "--version"))
         for path in ("Cargo.lock", ".cargo/config.toml", "rust-toolchain.toml"):
             data = subprocess.check_output(["git", "show", f"{rev}:{path}"])
