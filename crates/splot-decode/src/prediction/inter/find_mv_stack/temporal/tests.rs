@@ -536,7 +536,8 @@ test_fns! {
             let refs = tip_pair(0, 1, -1, 1, ref_offset);
             let mut expected = field.clone();
             reference_prepare_tip_field(&mut expected, refs, step, unit, fill_holes);
-            crate::test_support::with_auto_backend!(b => prepare_tip_field(b, &mut field, refs, step, unit, fill_holes)).unwrap();
+            let ks = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto).map_or_else(|_| splot_recon::KernelSelection::default(), splot_recon::KernelSelection::of);
+            crate::test_support::with_auto_backend!(b => prepare_tip_field(b, ks, &mut field, refs, step, unit, fill_holes)).unwrap();
             assert_eq!(field, expected, "case {case}: step {step} unit {unit} holes {fill_holes}");
         }
     }

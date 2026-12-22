@@ -240,9 +240,7 @@ pub fn gdf_errors_with_recorder(
         .filter
         .is_some_and(|filter| filter.disable_loopfilters_across_tiles);
     let mut errors = vec![0i16; width * height];
-    let backend = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
-        .map_err(|_| EncoderSyntaxError::Unsupported("SIMD backend"))?
-        .backend();
+    let backend = crate::simd_backend().ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
     let mut output = Vec::new();
     for range in splot_decode::codec_shared::filters::gdf::stripe_ranges(core, height) {
         let (start, end) = range.map_err(rule("GDF stripe"))?;

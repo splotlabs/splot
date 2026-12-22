@@ -314,17 +314,18 @@ def_fns! {
         let (available_left_samples, available_above_samples) = av.available_sample_limits();
         let req = SmoothIntraPredictionRequest { plane_id: tg.plane_id, x: tg.x, y: tg.y, block_size: tg.size, mode, available_left_samples, available_above_samples, num4_above_right, num4_below_left, bit_depth: tg.bit_depth };
         let edges = smooth_prediction_edges(ws, req)?;
-        predict_intra_block(be, ws, scratch, block, tg, |out, stride| predict_smooth_from_edges(be, req, &edges, out, stride))
+        let kernels = ws.kernels();
+        predict_intra_block(be, ws, scratch, block, tg, |out, stride| predict_smooth_from_edges(be, kernels, req, &edges, out, stride))
     };
 
     pub(crate) fn predict_intra_smooth_over_available_edges_into[T: ReconSample](be: SimdBackend, ws: &CurrentFrameWorkspace<T>, req: SmoothIntraPredictionRequest, pred: &mut [T]) -> Res => {
         let edges = smooth_prediction_edges(ws, req)?;
-        predict_smooth_from_edges(be, req, &edges, pred, req.block_size.width())
+        predict_smooth_from_edges(be, ws.kernels(), req, &edges, pred, req.block_size.width())
     };
 
-    fn predict_smooth_from_edges[T: ReconSample](be: SimdBackend, req: SmoothIntraPredictionRequest, [left_edge, above_edge]: &[[T; SMOOTH_EDGE_CAPACITY]; 2], out: &mut [T], stride: usize) -> Res => {
+    fn predict_smooth_from_edges[T: ReconSample](be: SimdBackend, kernels: sr::KernelSelection, req: SmoothIntraPredictionRequest, [left_edge, above_edge]: &[[T; SMOOTH_EDGE_CAPACITY]; 2], out: &mut [T], stride: usize) -> Res => {
         let sz = req.block_size;
-        sr::predict_intra_smooth_rect_into_with(be, req.bit_depth, sz, req.mode, IntraSmoothEdges::new(&left_edge[..=sz.height()], &above_edge[..=sz.width()]), out, stride)?;
+        sr::predict_intra_smooth_rect_into_with_kernels(be, kernels, req.bit_depth, sz, req.mode, IntraSmoothEdges::new(&left_edge[..=sz.height()], &above_edge[..=sz.width()]), out, stride)?;
         Ok(())
     };
 

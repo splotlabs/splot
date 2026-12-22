@@ -14,6 +14,7 @@ use crate::util::{
 
 const BANNED_CRATES: &str = "zerocopy bytes bytemuck safe-transmute rkyv memmap2 smallvec arrayvec";
 const AUDITED_UNSAFE: &[&str] = &[
+    "crates/splot-recon/src/avx512_v4.rs",
     "crates/splot-recon/src/plane_buf.rs",
     "crates/splot-recon/src/gather.rs",
     "crates/splot-recon/src/subpel_mc/eight_bit/neon/dot.rs",

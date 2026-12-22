@@ -6,8 +6,8 @@
 //! samples, and the normalized result.
 
 use fearless_simd::{
-    Level, Simd, SimdBase as _, SimdCvtFloat as _, SimdCvtTruncate as _, SimdIntWiden as _,
-    SimdNarrow as _, SimdSplit as _, SimdWiden as _, dispatch, f64x4, u16x8, u32x8, u32x16, u64x4,
+    Simd, SimdBase as _, SimdCvtFloat as _, SimdCvtTruncate as _, SimdIntWiden as _,
+    SimdNarrow as _, SimdSplit as _, SimdWiden as _, f64x4, u16x8, u32x8, u32x16, u64x4,
 };
 
 use super::{load_last_u16_as_u32, load_last_u32x8, load_u16_as_u32, store_last};
@@ -60,7 +60,7 @@ pub(crate) fn weights_simd(
 ) {
     let decay = u64::from(decay.max(1));
     let last = STEPS * decay;
-    dispatch!(Level::baseline(), simd => {
+    super::encode_simd!(simd => {
         let e = u32x16::load_array_ref(simd, errors);
         let d = u32x16::load_array_ref(simd, distances);
         let (lo, hi) = e.widening_mul(d);
@@ -92,7 +92,7 @@ pub(crate) fn accumulate_scalar(pred: &[u16], weight: u32, accum: &mut [u32]) {
 pub(crate) fn accumulate_simd(pred: &[u16], weight: u32, accum: &mut [u32]) {
     let len = pred.len().min(accum.len());
     let (pred, accum) = (&pred[..len], &mut accum[..len]);
-    dispatch!(Level::baseline(), simd => {
+    super::encode_simd!(simd => {
         let last = (!len.is_multiple_of(LANES)).then(|| {
             let samples = load_last_u16_as_u32(simd, pred);
             let acc = load_last_u32x8(simd, accum);
@@ -133,7 +133,7 @@ pub(crate) fn normalize_simd(accum: &[u32], count: u32, out: &mut [u16]) {
     let (accum, out) = (&accum[..len], &mut out[..len]);
     let count = count.max(1);
     let (half, divisor) = (u64::from(count / 2), f64::from(count));
-    dispatch!(Level::baseline(), simd => {
+    super::encode_simd!(simd => {
         for (out, sums) in (&mut out.chunks_exact_mut(LANES)).zip(accum.chunks_exact(LANES)) {
             quotients(u32x8::from_slice(simd, sums), half, divisor).store_slice(out);
         }

@@ -5,7 +5,7 @@
 
 use fearless_simd::{
     Bytes as _, Simd, SimdBase as _, SimdInt as _, SimdNarrow as _, SimdWiden as _, i16x16, i32x4,
-    i32x8, u8x16, u16x8, u16x16, u32x4, u32x8, u64x2,
+    i32x8, u8x16, u8x32, u16x8, u16x16, u32x4, u32x8, u64x2,
 };
 
 use splot_core::simd::SimdBackend;
@@ -113,7 +113,7 @@ pub(crate) fn add_residual_rows_in_place_with<T: ReconSample>(
                         4 => add(&src[..4], &mut dst[..4]),
                         8 if $lanes == 16 => add(&src[..8], &mut dst[..8]),
                         12 => add(&src[..12], &mut dst[..12]),
-                        16 if $lanes == 16 => add(&src[..16], &mut dst[..16]),
+                        16 => add(&src[..16], &mut dst[..16]),
                         32 if $lanes == 16 => add(&src[..32], &mut dst[..32]),
                         _ if $lanes == 8 => {
                             let (full, tail) = dst.as_chunks_mut::<$lanes>();
@@ -276,6 +276,27 @@ fn add_residual_u8_lanes<S: Simd>(
 }
 
 #[inline]
+pub(crate) fn add_constant_u8_rows_with_kernels(
+    backend: SimdBackend,
+    kernels: crate::KernelSelection,
+    samples: &mut [u8],
+    geometry: (usize, usize, usize, usize),
+    residual: i32,
+) {
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = kernels;
+    #[cfg(target_arch = "x86_64")]
+    if let Some(v4) = kernels.avx512_v4()
+        && geometry.2 >= 64
+        && geometry.2.is_multiple_of(64)
+        && crate::avx512_v4::add_constant_u8_rows(v4, samples, geometry, residual)
+    {
+        return;
+    }
+    add_constant_u8_rows_with(backend, samples, geometry, residual);
+}
+
+#[inline]
 pub(crate) fn add_constant_u8_rows_with(
     backend: SimdBackend,
     samples: &mut [u8],
@@ -285,11 +306,19 @@ pub(crate) fn add_constant_u8_rows_with(
     let mag = residual.unsigned_abs().min(255) as u8;
     let (plus, minus) = if residual < 0 { (0, mag) } else { (mag, 0) };
     splot_core::with_simd!(backend, simd => {
-        let (plus, minus) = (u8x16::splat(simd, plus), u8x16::splat(simd, minus));
-        add_constant_rows::<u8, 16>(samples, geometry, |v| {
-            let v = simd.saturating_add_u8x16(u8x16::load_array(simd, v), plus);
-            simd.saturating_sub_u8x16(v, minus).into()
-        });
+        if geometry.2 >= 32 {
+            let (plus, minus) = (u8x32::splat(simd, plus), u8x32::splat(simd, minus));
+            add_constant_rows::<u8, 32>(samples, geometry, |v| {
+                let v = simd.saturating_add_u8x32(u8x32::load_array(simd, v), plus);
+                simd.saturating_sub_u8x32(v, minus).into()
+            });
+        } else {
+            let (plus, minus) = (u8x16::splat(simd, plus), u8x16::splat(simd, minus));
+            add_constant_rows::<u8, 16>(samples, geometry, |v| {
+                let v = simd.saturating_add_u8x16(u8x16::load_array(simd, v), plus);
+                simd.saturating_sub_u8x16(v, minus).into()
+            });
+        }
     });
 }
 
@@ -308,15 +337,27 @@ pub(crate) fn add_constant_u16_rows_with(
         0
     };
     splot_core::with_simd!(backend, simd => {
-        let (plus, minus, max) = (
-            u16x8::splat(simd, plus),
-            u16x8::splat(simd, minus),
-            u16x8::splat(simd, max_sample),
-        );
-        add_constant_rows::<u16, 8>(samples, geometry, |v| {
-            let v = simd.saturating_add_u16x8(u16x8::load_array(simd, v), plus);
-            simd.min_u16x8(simd.saturating_sub_u16x8(v, minus), max).into()
-        });
+        if geometry.2 >= 16 {
+            let (plus, minus, max) = (
+                u16x16::splat(simd, plus),
+                u16x16::splat(simd, minus),
+                u16x16::splat(simd, max_sample),
+            );
+            add_constant_rows::<u16, 16>(samples, geometry, |v| {
+                let v = simd.saturating_add_u16x16(u16x16::load_array(simd, v), plus);
+                simd.min_u16x16(simd.saturating_sub_u16x16(v, minus), max).into()
+            });
+        } else {
+            let (plus, minus, max) = (
+                u16x8::splat(simd, plus),
+                u16x8::splat(simd, minus),
+                u16x8::splat(simd, max_sample),
+            );
+            add_constant_rows::<u16, 8>(samples, geometry, |v| {
+                let v = simd.saturating_add_u16x8(u16x8::load_array(simd, v), plus);
+                simd.min_u16x8(simd.saturating_sub_u16x8(v, minus), max).into()
+            });
+        }
     });
 }
 

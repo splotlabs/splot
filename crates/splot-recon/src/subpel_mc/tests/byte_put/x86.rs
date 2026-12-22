@@ -36,7 +36,15 @@ pub(super) fn cells(
             ("dispatch", &gen_id, true),
             KernelSource::generic(isa),
             (&exp, ()),
-            |out| eight_bit::put(backend, black_box(first), out, st),
+            |out| {
+                eight_bit::put(
+                    backend,
+                    crate::wide_kernels::KernelSelection::default(),
+                    black_box(first),
+                    out,
+                    st,
+                );
+            },
         );
         return;
     };
@@ -149,6 +157,59 @@ pub(super) fn cells(
             )
         },
     );
+    if let Some(v4) = crate::wide_kernels::test_support::native_avx512()
+        && bw == 8
+    {
+        let src512 = KernelSource::NativeSimd("avx512");
+        case.measure(
+            "byte-put",
+            ("avx512-cell", "subpel.byte-put.cell.avx512", false),
+            src512,
+            (&exp, true),
+            |out| crate::avx512_v4::subpel_u8_put(v4, black_box(first), out, st),
+        );
+        case.measure(
+            "compound-direct",
+            ("avx512-cell", "subpel.compound.cell.avx512", false),
+            src512,
+            (&cexp, true),
+            |out| {
+                crate::avx512_v4::subpel_u8_compound_cell(v4, black_box(blocks), FORWARD, out, st)
+            },
+        );
+        clamped.measure(
+            "cell-windows",
+            ("avx512", "subpel.cell-windows.avx512", false),
+            src512,
+            (&wexp, true),
+            |out| {
+                crate::avx512_v4::subpel_u8_compound_windows(
+                    v4,
+                    [&view; 2],
+                    black_box(&wins),
+                    [BOUNDS; 2],
+                    FORWARD,
+                    out,
+                    st,
+                )
+            },
+        );
+        clamped.measure(
+            "cell-program",
+            ("avx512", "subpel.cell-program.avx512", false),
+            src512,
+            (&wexp, [[1, 0, 0, 0], [0; 4]]),
+            |out| {
+                crate::avx512_v4::subpel_u8_program(
+                    v4,
+                    &mut [Some(([&view; 2], out, st)), None],
+                    &key,
+                    black_box(&cells),
+                    (FORWARD, 255),
+                )
+            },
+        );
+    }
 }
 
 pub(super) fn bilinear(

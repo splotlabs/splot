@@ -49,6 +49,7 @@ fn ccso_tile_clamp_and_lossless_preservation() {
     crate::test_support::with_auto_backend!(backend => {
         ccso_apply_plane(
             backend,
+            splot_recon::KernelSelection::default(),
             &mut dst,
             fp,
             0,

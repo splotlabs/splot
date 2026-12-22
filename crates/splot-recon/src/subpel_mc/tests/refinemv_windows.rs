@@ -83,39 +83,49 @@ fn check<T: ReconSample, P: ReconSample + Into<u16>>(
         win
     });
     let (shift, pair) = (u32::from(bd.bits() - 8), [&exp[0][..], &exp[1][..]]);
-    for allow in [false, true] {
-        let (off, hit) = scalar_search(pair, sz, allow, shift);
-        let ctr = allow && P::u16_slice(&[]).is_some() && hit;
-        let centre = |i: usize| {
-            (2..sz[1] - 2).contains(&(i / sz[0])) && (2..sz[0] - 2).contains(&(i % sz[0]))
-        };
-        let mut wins = [[P::default(); REFINEMV_SEARCH_AREA]; 2];
-        for (win, ev) in wins.iter_mut().zip(&exp) {
-            for (i, &sample) in ev.iter().enumerate().filter(|&(i, _)| centre(i)) {
-                win[i] = P::try_from_u16(sample).unwrap();
+    let mut selections = vec![crate::wide_kernels::KernelSelection::default()];
+    #[cfg(target_arch = "x86_64")]
+    if let Some(_v4) = crate::wide_kernels::test_support::native_avx512()
+        && let Ok(res) = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Avx512)
+    {
+        selections.push(crate::wide_kernels::KernelSelection::of(res));
+    }
+    for kernels in selections {
+        for allow in [false, true] {
+            let (off, hit) = scalar_search(pair, sz, allow, shift);
+            let ctr = allow && P::u16_slice(&[]).is_some() && hit;
+            let centre = |i: usize| {
+                (2..sz[1] - 2).contains(&(i / sz[0])) && (2..sz[0] - 2).contains(&(i % sz[0]))
+            };
+            let mut wins = [[P::default(); REFINEMV_SEARCH_AREA]; 2];
+            for (win, ev) in wins.iter_mut().zip(&exp) {
+                for (i, &sample) in ev.iter().enumerate().filter(|&(i, _)| centre(i)) {
+                    win[i] = P::try_from_u16(sample).unwrap();
+                }
             }
-        }
-        assert_eq!(
-            refinemv_search_windows_with(
-                be,
-                planes.each_ref(),
-                starts,
-                sz,
-                allow,
-                bd,
-                wins.each_mut()
-            ),
-            Some(off)
-        );
-        for (win, ev) in wins.iter().zip(&exp) {
-            assert!(
-                win[..ev.len()]
-                    .iter()
-                    .map(|&sv| sv.into())
-                    .zip(ev)
-                    .enumerate()
-                    .all(|(i, (av, &bv))| (ctr && !centre(i)) || av == bv)
+            assert_eq!(
+                refinemv_search_windows_with_kernels(
+                    be,
+                    kernels,
+                    planes.each_ref(),
+                    starts,
+                    sz,
+                    allow,
+                    bd,
+                    wins.each_mut()
+                ),
+                Some(off)
             );
+            for (win, ev) in wins.iter().zip(&exp) {
+                assert!(
+                    win[..ev.len()]
+                        .iter()
+                        .map(|&sv| sv.into())
+                        .zip(ev)
+                        .enumerate()
+                        .all(|(i, (av, &bv))| (ctr && !centre(i)) || av == bv)
+                );
+            }
         }
     }
     for (view, (prm, ev)) in vs.iter().zip(ps.iter().zip(&exp)) {
@@ -230,6 +240,28 @@ fn kernel_timing_refinemv_bytes() {
             tok,
             search_window::avx2::window,
             search_window::avx2::search,
+        );
+    }
+    #[cfg(target_arch = "x86_64")]
+    if let (Some(v4), Some(tok)) = (resolved.avx512_v4_token(), be.avx2_token()) {
+        byte_cases(
+            sel,
+            ("avx512", "avx512", KernelSource::NativeSimd("avx512")),
+            v4,
+            |v4, src, at, sz, ph, out| {
+                if sz[0] == 16 {
+                    let _ = crate::avx512_v4::refinemv_window_u8(v4, src, at, sz, ph, out);
+                } else {
+                    search_window::avx2::window(tok, src, at, sz, ph, out);
+                }
+            },
+            |v4, windows, geom, allow_center| {
+                if geom[0] == 16 {
+                    crate::avx512_v4::refinemv_search_bytes(v4, windows, geom, allow_center)
+                } else {
+                    search_window::avx2::search(tok, windows, geom, allow_center)
+                }
+            },
         );
     }
 }

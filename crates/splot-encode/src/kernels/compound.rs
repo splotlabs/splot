@@ -9,8 +9,8 @@
 //! mask is scored from the per-sample terms `d·e` and `e²` without blending.
 
 use fearless_simd::{
-    Bytes as _, Level, Simd, SimdBase, SimdCombine as _, SimdIntWiden as _, SimdNarrow as _,
-    SimdSplit as _, SimdWiden as _, dispatch, i32x8, i64x4, u8x16, u16x8, u16x16,
+    Bytes as _, Simd, SimdBase, SimdCombine as _, SimdIntWiden as _, SimdNarrow as _,
+    SimdSplit as _, SimdWiden as _, i32x8, i64x4, u8x16, u16x8, u16x16,
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -61,7 +61,7 @@ pub(crate) fn terms_simd(
     de: &mut [i32],
     ee: &mut [i32],
 ) -> [i64; 3] {
-    dispatch!(Level::baseline(), simd => terms_kernel(simd, s, (p0, p1), de, ee))
+    super::encode_simd!(simd => terms_kernel(simd, s, (p0, p1), de, ee))
 }
 
 #[inline]
@@ -141,7 +141,7 @@ pub(crate) fn mask_moments_scalar(mask: &[u8], de: &[i32], ee: &[i32]) -> [i64; 
 /// [`mask_moments_scalar`] in eight lanes, sixteen mask samples per load. Every product is of two values
 /// that fit `i32` (`m·m` is below `2^16`), so it is one widening multiply.
 pub(crate) fn mask_moments_simd(mask: &[u8], de: &[i32], ee: &[i32]) -> [i64; 3] {
-    dispatch!(Level::baseline(), simd => mask_moments_kernel(simd, WideProducts::for_level(simd.level()), mask, de, ee))
+    super::encode_simd!(simd => mask_moments_kernel(simd, WideProducts::for_level(simd.level()), mask, de, ee))
 }
 
 #[inline]
@@ -306,7 +306,16 @@ pub(crate) fn diff_mask_scalar(p0: &[u16], p1: &[u16], shift: u32, out: &mut [u8
 
 /// [`diff_mask_scalar`] over sixteen samples at a time.
 pub(crate) fn diff_mask_simd(p0: &[u16], p1: &[u16], shift: u32, out: &mut [u8]) {
-    dispatch!(Level::baseline(), simd => diff_mask_kernel(simd, p0, p1, shift, out));
+    if splot_recon::encode_v4::misc::compound_diff_mask_v4(
+        crate::kernel_selection(),
+        p0,
+        p1,
+        shift,
+        out,
+    ) {
+        return;
+    }
+    super::encode_simd!(simd => diff_mask_kernel(simd, p0, p1, shift, out));
 }
 
 #[inline]

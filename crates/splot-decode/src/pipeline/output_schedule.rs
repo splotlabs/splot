@@ -212,12 +212,12 @@ def_fns! {
                     (Some(grain), Some(rows)) if options.limits().max_reference_store_bytes() == crate::DecodeLimitThreshold::Unlimited => {
                         let depth = queue.session.frame_delay().get().min(rows.threads());
                         if queue.pending.len() >= depth { queue.drain(frames, depth - 1)?; }
-                        Some(GrainTask::schedule(rows, frame, grain, &mut queue.display))
+                        Some(GrainTask::schedule(rows, frame, grain, splot_recon::KernelSelection::of(queue.session.backend()), &mut queue.display))
                     }
                     (Some(grain), _) => {
                         queue.flush(frames)?;
                         frame.wait_settled()?;
-                        let samples = frame.ready_frame()?.apply_grain(queue.session.backend().backend(), Some(grain), &queue.display.pool, queue.display.spares.pop())?;
+                        let samples = frame.ready_frame()?.apply_grain(queue.session.backend().backend(), splot_recon::KernelSelection::of(queue.session.backend()), Some(grain), &queue.display.pool, queue.display.spares.pop())?;
                         (queue.emit)(frame, samples, &mut queue.display)?;
                         continue;
                     }

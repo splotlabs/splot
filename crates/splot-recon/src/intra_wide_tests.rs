@@ -17,11 +17,21 @@ fn map(len: usize, colors: usize) -> Vec<u8> {
     (0..len).map(|i| ((i * 5 + i / 7) % colors) as u8).collect()
 }
 
-fn check<P: PaletteSample + Default + Clone + PartialEq + core::fmt::Debug>(wide_samples: bool) {
+fn check<P: PaletteSample + crate::ReconSample + Default + Clone + PartialEq + core::fmt::Debug>(
+    wide_samples: bool,
+) {
     let native = native_avx512();
     let (low, high) = tables(&COLORS);
     let high = wide_samples.then_some(high);
-    for (len, colors) in [(64, 2), (128, 8), (256, 5), (4096, 8)] {
+    for (len, colors) in [
+        (16, 4),
+        (32, 7),
+        (48, 8),
+        (64, 2),
+        (128, 8),
+        (256, 5),
+        (4096, 8),
+    ] {
         for pat in 0..4u8 {
             let indices: Vec<u8> = match pat {
                 0 => vec![0; len],
@@ -31,19 +41,53 @@ fn check<P: PaletteSample + Default + Clone + PartialEq + core::fmt::Debug>(wide
                     .collect(),
                 _ => map(len, colors),
             };
-            let (mut narrow, mut wide) = (vec![P::default(); len], vec![P::default(); len]);
-            let (max, wide_max) = baseline_simd!(simd => (
-                palette_lanes(simd, low, high, &indices, &mut narrow),
-                palette_lanes_wide(simd, low, high, &indices, &mut wide),
-            ));
-            assert_eq!((wide_max, &wide), (max, &narrow), "{len} samples pat {pat}");
-            if let Some(simd) = native {
+            let expected: Vec<P> = indices
+                .iter()
+                .map(|&idx| {
+                    let color = COLORS[usize::from(idx)];
+                    P::try_from_u16(if wide_samples { color } else { color & 255 }).unwrap()
+                })
+                .collect();
+            let expected_max = indices.iter().copied().max().unwrap_or(0);
+            let mut narrow = vec![P::default(); len];
+            let max = baseline_simd!(simd => palette_lanes(simd, low, high, &indices, &mut narrow));
+            assert_eq!(
+                (max, &narrow),
+                (expected_max, &expected),
+                "{len} samples pat {pat}"
+            );
+            if len.is_multiple_of(64)
+                && let Some(v4) = native
+            {
                 let mut wide = vec![P::default(); len];
-                assert_eq!(
-                    P::wide_palette(WideKernels::of(simd))(low, high, &indices, &mut wide),
-                    max
-                );
+                assert_eq!(P::run_palette_v4(v4, low, high, &indices, &mut wide), max);
                 assert_eq!(wide, narrow, "native {len} samples pat {pat}");
+            }
+        }
+    }
+    for len in [16usize, 48, 64, 128, 256] {
+        for bad_idx in [8u8, 128, 255] {
+            for pos in [0, 15, 16, 31, 32, 63, len - 1] {
+                if pos >= len {
+                    continue;
+                }
+                let mut indices = map(len, 8);
+                indices[pos] = bad_idx;
+                let mut narrow = vec![P::default(); len];
+                let max =
+                    baseline_simd!(simd => palette_lanes(simd, low, high, &indices, &mut narrow));
+                assert_eq!(max, bad_idx, "bad_idx {bad_idx} at {pos}/{len}");
+                if len.is_multiple_of(64)
+                    && let Some(v4) = native
+                {
+                    let mut wide = vec![P::default(); len];
+                    assert_eq!(
+                        P::run_palette_v4(v4, low, high, &indices, &mut wide),
+                        bad_idx,
+                        "native bad_idx {bad_idx} at {pos}/{len}"
+                    );
+                    assert_eq!(wide, narrow, "native out bad_idx {bad_idx} at {pos}/{len}");
+                }
             }
         }
     }

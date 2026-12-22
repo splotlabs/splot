@@ -241,7 +241,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
                 let (output, output_stride) = lr_block_destination(post_lr, clipped)?;
                 let params = WienerNsChromaFilter { window: *window, output_stride, coeffs: &coeffs };
                 if params.reads_luma() && !luma_ds_ready {
-                    with_lr_rows(buf, luma_source, bounds, (block_x.checked_mul(1 << sub_x).ok_or_else(err)?, block_y.checked_mul(1 << sub_y).ok_or_else(err)?), (clipped.width.checked_shl(sub_x as u32).ok_or_else(err)?, clipped.height.checked_shl(sub_y as u32).ok_or_else(err)?), (WIENER_NS_CHROMA_TAP_RADIUS << sub_x, WIENER_NS_CHROMA_TAP_RADIUS << sub_y), &mut |l_rows, _, _| { let _ = wiener_ns_chroma_luma_window_with(backend, &params.window, l_rows, chroma).map_err(|e| lr_err(e, Some(plane_id)))?; Ok(()) })?;
+                    with_lr_rows(buf, luma_source, bounds, (block_x.checked_mul(1 << sub_x).ok_or_else(err)?, block_y.checked_mul(1 << sub_y).ok_or_else(err)?), (clipped.width.checked_shl(sub_x as u32).ok_or_else(err)?, clipped.height.checked_shl(sub_y as u32).ok_or_else(err)?), (WIENER_NS_CHROMA_TAP_RADIUS << sub_x, WIENER_NS_CHROMA_TAP_RADIUS << sub_y), &mut |l_rows, _, _| { let _ = wiener_ns_chroma_luma_window_with(backend, self.progress.kernels(), &params.window, l_rows, chroma).map_err(|e| lr_err(e, Some(plane_id)))?; Ok(()) })?;
                     luma_ds_ready = true;
                 }
                 with_lr_rows(buf, source, bounds, (block_x, block_y), (clipped.width, clipped.height), (WIENER_NS_CHROMA_TAP_RADIUS, WIENER_NS_CHROMA_TAP_RADIUS), &mut |c_rows, _, _| wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with(backend, output, &params, (c_rows, 0), chroma).map_err(|e| lr_err(e, Some(plane_id))))?;

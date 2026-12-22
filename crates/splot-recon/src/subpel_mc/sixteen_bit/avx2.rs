@@ -9,7 +9,7 @@ use super::super::block::{Block, Sink, Taps};
 use super::super::rows::{self, Average, Out, Prep, Put};
 pub(super) use cells::{compound_cell, compound_windows, program};
 
-mod cells;
+pub(super) mod cells;
 use core::arch::x86_64::*;
 use core::cell::Cell;
 use fearless_simd::{
@@ -566,7 +566,7 @@ fn ring_tap16<const V: usize>(
     }
 }
 
-fn eighths(taps: &Taps) -> Option<(i16, i16)> {
+pub(super) fn eighths(taps: &Taps) -> Option<(i16, i16)> {
     let (first, second) = (taps.full[0] as i16, (taps.full[0] >> 16) as i16);
     let bilinear = taps.count == 1 && first > 0 && second > 0 && first + second == 128;
     (bilinear && first % 8 == 0 && second % 8 == 0).then_some((first / 8, second / 8))
