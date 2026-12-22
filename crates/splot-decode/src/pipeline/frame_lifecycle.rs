@@ -11,7 +11,7 @@ use splot_core::headers::film_grain::{
     FilmGrainModel, FilmGrainSlotUpdate, MAX_FILM_GRAIN, parse_film_grain_updates,
 };
 use splot_core::headers::frame::{
-    FilmGrainConfig, FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus, FrameType,
+    FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus, FrameType,
     ReferenceHeaderState, parse_frame_header_core,
 };
 use splot_core::headers::sequence::{
@@ -161,7 +161,7 @@ impl FilmGrainSlots {
             Ok(())
         };
         pub(super) fn active_for_core(&self, env: ObuEnvelope<'_>, core: &FrameHeaderCore, seq: &SequenceHeader, off: ByteOffset) -> Result<Option<ActiveFilmGrain>> => {
-            let Some(cfg) = film_grain_config_for_core(core).filter(|c| c.apply_grain) else { return Ok(None) };
+            let Some(cfg) = core.film_grain.filter(|c| c.apply_grain) else { return Ok(None) };
             let err = |reason, msg, spec| unsupported_feature_at(reason, off, msg, spec);
             let fgm_id = cfg.fgm_id.ok_or_else(|| err("film_grain_config_missing_fgm_id", "apply_grain frames must carry fgm_id for load_grain_model", "5.18.10.1"))?;
             let grain_seed = cfg.grain_seed.ok_or_else(|| err("film_grain_config_missing_seed", "apply_grain frames must carry grain_seed for film-grain synthesis", "5.18.10.1"))?;
@@ -217,9 +217,6 @@ def_fns! {
         PipelineFrameSlot::Eight(_) => unsupported("unsupported_8bit_reference_for_10bit_decode", None, "inter decode pipeline requires reference frames to match the active 10-bit storage"),
         PipelineFrameSlot::Ten(_) => unsupported("unsupported_10bit_reference_retention", None, missing_capability_message!("reference.retention bit_depth=10")),
     };
-    fn film_grain_config_for_core(core: &FrameHeaderCore) -> Option<FilmGrainConfig> => core.intra_tail.as_ref().map(|t| t.film_grain)
-        .or(core.sef_film_grain).or_else(|| core.inter.as_ref().and_then(|i| i.tip_film_grain))
-        .or(core.bridge_film_grain).or_else(|| core.inter_tail.as_ref().map(|t| t.film_grain));
     pub(crate) fn parse_sequence(env: ObuEnvelope<'_>) -> Result<SequenceHeader> => parse_sequence_reusing(env, None);
     pub(super) fn parse_sequence_reusing(env: ObuEnvelope<'_>, prev: Option<&SequenceHeader>) -> Result<SequenceHeader> => {
         let mut reader = BitReader::new(env.payload, env.payload_offset());

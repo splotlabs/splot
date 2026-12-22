@@ -910,7 +910,7 @@ fn frame_header_core_inter_fixture_reaches_inter_header_complete() {
             tail.allow_warpmv_mode,
             tail.reduced_tx_set,
             tail.global_motion.use_global_motion,
-            tail.film_grain.apply_grain
+            c.film_grain.unwrap().apply_grain
         ),
         (TxMode::Largest, false, false, false, false, 0, false, false)
     );

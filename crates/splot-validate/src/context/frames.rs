@@ -298,10 +298,8 @@ fn frame_core_checks(
         frame_ccso_params_checks(ccso, obu, rep);
     }
     let fg_slot = c
-        .sef_film_grain
-        .as_ref()
-        .or_else(|| c.intra_tail.as_ref().map(|t| &t.film_grain))
-        .and_then(|fg| frame_fg_ref_checks(*fg, &st.fg_avail, seq, opt, obu, rep));
+        .film_grain
+        .and_then(|fg| frame_fg_ref_checks(fg, &st.fg_avail, seq, opt, obu, rep));
     if let (Some(nref), Some(rf)) = (
         seq.inter.as_ref().map(|i| u32::from(i.num_ref_frames)),
         c.refresh_frame_flags,

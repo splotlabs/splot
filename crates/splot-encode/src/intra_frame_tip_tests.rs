@@ -649,6 +649,10 @@ fn with_grain(bytes: &[u8], model: &FilmGrainModel, seed: u16) -> Vec<u8> {
     raw_bytes(grained.iter().map(Vec::as_slice), BitDepth::Eight)
 }
 
+fn is_tip_output(core: &FrameHeaderCore) -> bool {
+    core.inter.as_ref().and_then(|inter| inter.tip_frame_mode) == Some(TipFrameMode::AsOutput)
+}
+
 /// With film grain, TIP output frames code `apply_grain` with a seed and
 /// decode to the TIP recon plus the § 7.21.7 grain of the key frame's model
 /// and that seed, so grain never reaches the recon.
@@ -668,9 +672,10 @@ fn tip_output_frames_decode_with_film_grain() {
     let frame_len = 72 * 40 * 3 / 2;
     let mut tips = 0;
     for core in &cores {
-        let Some(grain) = core.inter.as_ref().and_then(|inter| inter.tip_film_grain) else {
+        if !is_tip_output(core) {
             continue;
-        };
+        }
+        let grain = core.film_grain.unwrap();
         assert_eq!((grain.apply_grain, grain.fgm_id), (true, Some(0)));
         let index = core.display_order_hint().unwrap() as usize;
         let span = index * frame_len..(index + 1) * frame_len;
@@ -694,11 +699,7 @@ fn avm_decodes_grain_tip_output_like_splot() {
         return;
     };
     let (units, _, cores) = tip_grain_stream();
-    assert!(cores.iter().any(|core| {
-        core.inter
-            .as_ref()
-            .is_some_and(|inter| inter.tip_film_grain.is_some())
-    }));
+    assert!(cores.iter().any(is_tip_output));
     let avm = avm_decode(
         &avmdec,
         std::slice::from_ref(&units),

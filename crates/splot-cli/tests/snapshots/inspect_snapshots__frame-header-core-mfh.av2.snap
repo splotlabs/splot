@@ -198,10 +198,10 @@ expression: "inspect_json(\"frame-header-core-mfh.av2\")"
         "allow_bawp": false,
         "allow_warpmv_mode": false,
         "reduced_tx_set": 2,
-        "use_global_motion": false,
-        "film_grain": {
-          "apply_grain": false
-        }
+        "use_global_motion": false
+      },
+      "film_grain": {
+        "apply_grain": false
       },
       "consumed_bits": 27
     },

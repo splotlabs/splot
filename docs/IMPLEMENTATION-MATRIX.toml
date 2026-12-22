@@ -3726,7 +3726,7 @@ avm_diff = "done"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/frame/tail.rs::tests::parse_intra_tail_full_lossy_with_grain", "crates/splot-core/src/headers/frame/global_motion.rs::tests", "crates/splot-decode/src/reference/buffer_tests.rs::retained_products_error_paths_lr_taps_and_ccso_sb_reuse", "crates/splot-decode/src/prediction/inter/tests.rs::global_motion_fixtures_match_reference_hashes", "crates/splot-encode/src/write/frame_tail.rs::tests::intra_tail_inference_true_is_rejected"]
+tests = ["crates/splot-core/src/headers/frame/tail.rs::tests::parse_intra_tail_lossy_and_lossless", "crates/splot-core/src/headers/frame/global_motion.rs::tests", "crates/splot-decode/src/reference/buffer_tests.rs::retained_products_error_paths_lr_taps_and_ccso_sb_reuse", "crates/splot-decode/src/prediction/inter/tests.rs::global_motion_fixtures_match_reference_hashes", "crates/splot-encode/src/write/frame_tail.rs::tests::intra_tail_inference_true_is_rejected"]
 commands = ["cargo test -p splot-core global_motion --locked", "cargo test -p splot-decode global_motion --locked", "cargo xtask conformance", "cargo xtask check-reference-evidence"]
 fixtures = ["tests/fixtures/frame-header-core.av2", "tests/conformance/vectors/valid/syn-2frame-global-translation-64x64-q80.ivf", "tests/conformance/vectors/valid/syn-2frame-global-rotzoom-64x64-q80.ivf", "tests/conformance/vectors/valid/syn-2frame-global-affine-64x64-q80.ivf"]
 diagnostics = []
