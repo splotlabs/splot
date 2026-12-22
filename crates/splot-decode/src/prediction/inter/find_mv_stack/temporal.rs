@@ -627,15 +627,8 @@ impl TemporalMvContext {
             banded.layout = target_layout;
             banded.bands.resize_with(banded.bands.len().max(target_layout.band_count()), TemporalBandSlot::default);
             for band in &mut banded.bands {
-                if let Some(Some(mut res)) = band.published.take() {
-                    if res.spare_trajectories.is_none() {
-                        res.spare_trajectories = band.spare.get_mut().as_mut().and_then(|s| s.spare_trajectories.take());
-                    }
-                    *band.spare.get_mut() = Some(res);
-                }
-                if let Some(fields) = band.trajectories.get_mut().take() {
-                    band_plan::recycle_fields(self.buffers.as_deref(), &mut band.spare.get_mut().get_or_insert_with(Default::default).spare_trajectories, fields);
-                }
+                if let Some(Some(res)) = band.published.take() { *band.spare.get_mut() = Some(res); }
+                if let (Some(fields), Some(buffers)) = (band.trajectories.get_mut().take(), &self.buffers) { buffers.give_trajectory_fields(fields); }
             }
             Some(TemporalBandPlan { projections: prepared, config, layout: target_layout, tip, tip_mode, fill_tip_holes })
         };
