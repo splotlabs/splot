@@ -122,7 +122,7 @@ mod tests {
 
     #[test]
     fn reconstruct_zero_dc_prefix_secondary_and_backend_parity() {
-        let be = splot_core::simd::SimdBackend::auto().unwrap();
+        let be = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto).unwrap();
         let base = be.without_avx512();
         for (log2, na, no) in [(2u32, 16usize, 16usize), (6, 1024, 4096)] {
             let tx = InverseTransform2dOuter::resolve(

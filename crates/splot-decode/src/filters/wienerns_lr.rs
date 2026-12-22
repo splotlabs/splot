@@ -114,7 +114,7 @@ def_fns! {
         use splot_core::headers::frame::FrameRestorationType as Frt;
         core.lr_params.as_ref().and_then(|lr| lr.planes.first()).is_some_and(|p| {
             matches!(p.restoration_type, Frt::PcWiener | Frt::Switchable)
-                || (p.restoration_type == Frt::WienerNonsep && p.frame_filters_on && p.num_filter_classes.unwrap_or(1) > 1)
+                || (p.restoration_type == Frt::WienerNonsep && p.frame_filters_on && p.num_filter_classes.is_some_and(|n| n > 1))
         })
     };
     pub(crate) fn selectable_symbol_read_error(offset: ByteOffset, spec_section: &'static str) -> DecodeError =>

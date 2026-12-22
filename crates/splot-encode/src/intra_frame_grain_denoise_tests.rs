@@ -7,8 +7,8 @@
 use super::grain_streams::{decode_pictures, encode_units, grain_updates};
 use super::*;
 use crate::config::FilmGrainBlockSize;
+use crate::grain::apply_film_grain;
 use splot_decode::Picture;
-use splot_recon::apply_film_grain;
 
 /// A textured scene with additive seeded noise of half-range `half_range` (on
 /// the 8-bit scale) and optional causal AR spatial correlation.
@@ -130,6 +130,7 @@ fn denoise_streams_save_bits_decode_to_recon_plus_grain_and_stay_thread_determin
         splot_recon::Plane::from_vec(size, size.width(), rect, data.to_vec()).unwrap()
     };
     let recon_df = splot_recon::DecodedFrame::try_new(
+        crate::test_simd_backend(),
         info,
         splot_recon::FramePlanes::new(
             make_plane(luma_size, &recon_bytes[..y_len]),

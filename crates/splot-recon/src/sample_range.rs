@@ -50,10 +50,6 @@ impl<'a, T: ReconSample> CheckedRows<'a, T> {
 }
 
 #[inline]
-pub(crate) fn samples_exceed<T: ReconSample>(samples: &[T], max: u16) -> bool {
-    max < T::MAX_VALUE && T::u16_slice(samples).is_some_and(|s| u16_samples_exceed(s, max))
-}
-#[inline]
 pub(crate) fn samples_exceed_with<T: ReconSample>(
     backend: SimdBackend,
     samples: &[T],
@@ -61,13 +57,6 @@ pub(crate) fn samples_exceed_with<T: ReconSample>(
 ) -> bool {
     max < T::MAX_VALUE
         && T::u16_slice(samples).is_some_and(|s| u16_samples_exceed_with(backend, s, max))
-}
-#[inline]
-pub(crate) fn u16_samples_exceed(samples: &[u16], max: u16) -> bool {
-    match crate::auto_backend() {
-        Some(backend) => u16_samples_exceed_with(backend, samples, max),
-        None => samples.iter().any(|&s| s > max),
-    }
 }
 #[inline]
 pub(crate) fn u16_samples_exceed_with(backend: SimdBackend, samples: &[u16], max: u16) -> bool {

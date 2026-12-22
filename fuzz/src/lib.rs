@@ -113,6 +113,7 @@ impl io::Write for FailAfterBytes {
 
 #[cfg(feature = "recon")]
 pub mod recon {
+    use splot_core::simd::{SimdBackend, SimdPolicy, resolve_backend};
     use splot_recon::{
         BitDepth, DecodedFrame, DecodedFrameInfo, FramePlanes, OutputIndex, PixelFormat, Plane,
         PlaneRect, PlaneSize, ReconSample,
@@ -120,6 +121,9 @@ pub mod recon {
 
     use crate::FuzzInput;
 
+    pub fn backend() -> SimdBackend {
+        resolve_backend(SimdPolicy::Auto).expect("auto backend")
+    }
     pub fn bit_depth(s: u8) -> BitDepth {
         [BitDepth::Eight, BitDepth::Ten][usize::from(s & 1)]
     }
@@ -291,6 +295,7 @@ pub mod recon {
                     .map_or(Some(None), |m| m.build::<T>(self.bd, pad_var).map(Some))
             };
             DecodedFrame::try_new(
+                backend(),
                 info,
                 FramePlanes::new(
                     self.y.build::<T>(self.bd, pad_var)?,

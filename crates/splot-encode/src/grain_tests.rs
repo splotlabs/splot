@@ -7,8 +7,7 @@
 use super::*;
 use crate::config::Config;
 use splot_recon::{
-    BitDepth, DecodedFrame, DecodedFrameInfo, FramePlanes, OutputIndex, Plane, PlaneRect,
-    PlaneSize, apply_film_grain,
+    BitDepth, DecodedFrame, DecodedFrameInfo, FramePlanes, OutputIndex, Plane, PlaneRect, PlaneSize,
 };
 
 const WIDTH: usize = 128;
@@ -107,7 +106,12 @@ fn grained(
     let chroma_planes = (!chroma.is_monochrome()).then(|| (plane(1), plane(2)));
     let (u, v) = chroma_planes.map_or((None, None), |(u, v)| (Some(u), Some(v)));
     let info = DecodedFrameInfo::new(OutputIndex::new(0), bit_depth, chroma, size, rect).unwrap();
-    let frame = DecodedFrame::try_new(info, FramePlanes::new(plane(0), u, v)).unwrap();
+    let frame = DecodedFrame::try_new(
+        crate::test_simd_backend(),
+        info,
+        FramePlanes::new(plane(0), u, v),
+    )
+    .unwrap();
     crate::intra_frame::visible_planes(&apply_film_grain(&frame, model, 0x1234).unwrap()).unwrap()
 }
 
@@ -887,11 +891,12 @@ fn denoise_residual_fit_matches_source_noise_and_rejects_clean_texture() {
                 (None, None)
             };
             let df = splot_recon::DecodedFrame::try_new(
+                crate::test_simd_backend(),
                 info,
                 splot_recon::FramePlanes::new(make(0, sizes[0]), u, v),
             )
             .unwrap();
-            let grained = splot_recon::apply_film_grain(&df, &model, 0x1357).unwrap();
+            let grained = apply_film_grain(&df, &model, 0x1357).unwrap();
             grained
                 .as_frame_ref()
                 .plane(splot_recon::PlaneId::Y)
@@ -912,11 +917,12 @@ fn denoise_residual_fit_matches_source_noise_and_rejects_clean_texture() {
                 (None, None)
             };
             let df = splot_recon::DecodedFrame::try_new(
+                crate::test_simd_backend(),
                 info,
                 splot_recon::FramePlanes::new(make(0, sizes[0]), u, v),
             )
             .unwrap();
-            let grained = splot_recon::apply_film_grain(&df, &model, 0x1357).unwrap();
+            let grained = apply_film_grain(&df, &model, 0x1357).unwrap();
             grained
                 .as_frame_ref()
                 .plane(splot_recon::PlaneId::Y)

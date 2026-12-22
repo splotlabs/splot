@@ -179,10 +179,10 @@ that caused display, and the sequence header in effect when the frame was
 coded. Each location contains the `DataProps::user_data` token and the byte
 offset of the OBU header within its submitted temporal unit.
 
-`Picture::decoded_frame()` borrows the samples and geometry. To match the CLI hash,
-enable `skip_film_grain` and feed the chunks from `PictureFrame::for_each_visible_byte_chunk`
-to SHA-256 in order. For batch decoding, `DecodeContext::decode_frame_report_bytes` and
-`decode_frame_report_reader` skip film grain and store each callback result in `frame.value`.
+`Picture::decoded_frame()` borrows the samples and geometry. To match the CLI hash, enable
+`skip_film_grain` and feed the chunks from `PictureFrame::for_each_visible_byte_chunk`, run on
+`Picture::simd_backend()`, to SHA-256 in order. For batches, `DecodeContext::decode_frame_report_bytes`
+and `decode_frame_report_reader` skip film grain and store each callback result in `frame.value`.
 
 **Parser only.** [`splot-parser`](./crates/splot-parser/src/lib.rs) finds temporal units and
 reads headers, stream information and random access points, without the decoder or the

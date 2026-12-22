@@ -186,39 +186,106 @@ pub type TileStarts = InlineVec<u32, MAX_TILE_STARTS>;
 pub_structs! {
     /// Superblock column/row starts produced by `uniform_spacing()` (§ 5.18.7.5).
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct TileSpacing { pub starts: TileStarts, pub count: u32 }
+    pub struct TileSpacing {
+        /// First superblock of each tile.
+        pub starts: TileStarts,
+        /// Number of tiles.
+        pub count: u32,
+    }
     /// Inputs to [`parse_tile_layout`] (§ 5.18.7.3).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct TileParamsInput {
-        pub frame_width: u32, pub frame_height: u32,
-        pub uniform_sb_size: SuperblockSize, pub sb_size: SuperblockSize,
-        pub is_bridge: bool, pub seq_tier: Tier, pub seq_level_idx: LevelIdx,
+        /// `FrameWidth` in luma samples.
+        pub frame_width: u32,
+        /// `FrameHeight` in luma samples.
+        pub frame_height: u32,
+        /// Superblock size for uniform spacing, which is that of the sequence.
+        pub uniform_sb_size: SuperblockSize,
+        /// Superblock size of the frame.
+        pub sb_size: SuperblockSize,
+        /// `IsBridge`: the spacing is uniform and no syntax element is read for it.
+        pub is_bridge: bool,
+        /// Tier for the tile size limits.
+        pub seq_tier: Tier,
+        /// Level for the tile size limits; 31 gives no limits.
+        pub seq_level_idx: LevelIdx,
     }
     /// Parsed `tile_params()` result (§ 5.18.7.3).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct TileParams {
-        pub tile_cols: u32, pub tile_rows: u32, pub tile_cols_log2: u8, pub tile_rows_log2: u8,
-        pub sb_cols: u32, pub sb_rows: u32, pub uniform_spacing: bool,
-        pub covers_cols: bool, pub covers_rows: bool,
+        /// Number of tile columns, 1 to [`MAX_TILE_COLS`].
+        pub tile_cols: u32,
+        /// Number of tile rows, 1 to [`MAX_TILE_ROWS`].
+        pub tile_rows: u32,
+        /// `TileColsLog2`, rounded up.
+        pub tile_cols_log2: u8,
+        /// `TileRowsLog2`, rounded up.
+        pub tile_rows_log2: u8,
+        /// Frame width in superblocks, rounded up.
+        pub sb_cols: u32,
+        /// Frame height in superblocks, rounded up.
+        pub sb_rows: u32,
+        /// `uniform_tile_spacing_flag`.
+        pub uniform_spacing: bool,
+        /// The last tile column ends exactly at the frame edge.
+        pub covers_cols: bool,
+        /// The last tile row ends exactly at the frame edge.
+        pub covers_rows: bool,
     }
     /// Full `tile_params()` result with superblock start arrays (§ 5.18.7.3).
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct TileLayout {
-        pub params: TileParams, pub sb_col_starts: TileStarts, pub sb_row_starts: TileStarts, pub sb_shift2: u32,
+        /// Counts and sizes.
+        pub params: TileParams,
+        /// First superblock column of each tile column.
+        pub sb_col_starts: TileStarts,
+        /// First superblock row of each tile row.
+        pub sb_row_starts: TileStarts,
+        /// Shift from the units of the starts to units of 4x4 luma samples.
+        pub sb_shift2: u32,
     }
     /// Inputs to [`reuse_tile_params`] (§ 5.18.7.4).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct ReuseTileParamsInput<'a> {
+        /// The sequence header uses uniform spacing, so only its log2 counts apply.
         pub uniform_spacing: bool,
-        pub seq_sb_row_starts: &'a [u32], pub seq_tile_rows: u32, pub seq_tile_rows_log2: u8,
-        pub seq_sb_col_starts: &'a [u32], pub seq_tile_cols: u32, pub seq_tile_cols_log2: u8,
-        pub seq_sb_size: SuperblockSize, pub sb_size: SuperblockSize, pub mi_cols: u32, pub mi_rows: u32,
+        /// First superblock row of each tile row in the sequence header.
+        pub seq_sb_row_starts: &'a [u32],
+        /// Tile rows in the sequence header.
+        pub seq_tile_rows: u32,
+        /// Log2 of the tile rows in the sequence header, for uniform spacing.
+        pub seq_tile_rows_log2: u8,
+        /// First superblock column of each tile column in the sequence header.
+        pub seq_sb_col_starts: &'a [u32],
+        /// Tile columns in the sequence header.
+        pub seq_tile_cols: u32,
+        /// Log2 of the tile columns in the sequence header, for uniform spacing.
+        pub seq_tile_cols_log2: u8,
+        /// Superblock size of the sequence.
+        pub seq_sb_size: SuperblockSize,
+        /// Superblock size of the frame.
+        pub sb_size: SuperblockSize,
+        /// `MiCols`: frame width in units of 4x4 luma samples.
+        pub mi_cols: u32,
+        /// `MiRows`: frame height in units of 4x4 luma samples.
+        pub mi_rows: u32,
     }
     /// Result of [`reuse_tile_params`] (§ 5.18.7.4).
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct ReuseTileParams {
-        pub sb_row_starts: TileStarts, pub tile_rows: u32, pub tile_rows_log2: u8,
-        pub sb_col_starts: TileStarts, pub tile_cols: u32, pub tile_cols_log2: u8,
+        /// First superblock row of each tile row.
+        pub sb_row_starts: TileStarts,
+        /// Number of tile rows, 1 to [`MAX_TILE_ROWS`].
+        pub tile_rows: u32,
+        /// `TileRowsLog2`, rounded up.
+        pub tile_rows_log2: u8,
+        /// First superblock column of each tile column.
+        pub sb_col_starts: TileStarts,
+        /// Number of tile columns, 1 to [`MAX_TILE_COLS`].
+        pub tile_cols: u32,
+        /// `TileColsLog2`, rounded up.
+        pub tile_cols_log2: u8,
+        /// Shift from the units of the starts to units of 4x4 luma samples.
         pub sb_shift2: u32,
     }
 }

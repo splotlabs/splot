@@ -62,42 +62,83 @@ pub_structs! {
     /// Explicit inputs for [`parse_frame_header_core`] (AV2 § 5.18.2).
     #[derive(Debug, Clone, Copy)]
     pub struct FrameHeaderParseInput<'a> {
-        pub obu_type: ObuType, pub obu_mlayer_id: EmbeddedLayerId,
-        pub obu_tlayer_id: TemporalLayerId, pub first_picture_in_tu: bool,
+        /// Type of the OBU that contains the header.
+        pub obu_type: ObuType,
+        /// Embedded layer of the OBU.
+        pub obu_mlayer_id: EmbeddedLayerId,
+        /// Temporal layer of the OBU.
+        pub obu_tlayer_id: TemporalLayerId,
+        /// The frame is in the first picture of its temporal unit.
+        pub first_picture_in_tu: bool,
+        /// Sequence header; without it, only the activation fields are parsed.
         pub active_sequence: Option<&'a SequenceHeader>,
+        /// Multi-frame header that `cur_mfh_id` selects; not used when that ID is 0.
         pub mfh_record: Option<&'a MultiFrameHeaderRecord>,
+        /// Reference slots; without them, the values that depend on them stay `None`.
         pub reference_state: Option<&'a ReferenceHeaderState>,
     }
     /// State-aware core parse of `frame_header_info()` (AV2 § 5.18.2).
     #[derive(Debug, Clone, PartialEq, Eq)]
     #[non_exhaustive]
+    #[expect(
+        missing_docs,
+        reason = "the other fields are syntax elements, structures and variables of § 5.18.2"
+    )]
     pub struct FrameHeaderCore {
-        pub obu_type: ObuType, pub status: FrameHeaderParseStatus, pub is_first: bool,
-        pub is_key_frame: bool, pub is_regular: bool, pub is_bridge: bool, pub starts_cvs: bool,
+        /// Type of the OBU that contains the header.
+        pub obu_type: ObuType,
+        /// How far the parser got.
+        pub status: FrameHeaderParseStatus,
+        /// Closed-loop or open-loop key frame.
+        pub is_key_frame: bool,
+        pub is_regular: bool,
+        pub is_bridge: bool,
+        /// Closed-loop key frame that is the first picture in its temporal unit.
+        pub starts_cvs: bool,
         pub cur_mfh_id: MfhId, pub seq_header_id_in_frame_header: Option<u32>,
+        /// `None` with a multi-frame header, or when the ID is out of range.
         pub referenced_sequence_header_id: Option<SequenceHeaderId>,
         pub show_existing_frame: Option<bool>, pub frame_type: Option<FrameType>,
         pub frame_is_intra: Option<bool>, pub immediate_output_frame: Option<bool>,
         pub implicit_output_frame: Option<bool>, pub disable_cdf_update: Option<bool>,
-        pub order_hint_lsb: Option<u32>, pub order_hint: Option<u32>,
+        /// `OrderHintLsbs`: the signaled low bits of `OrderHint`.
+        pub order_hint_lsb: Option<u32>,
+        /// `OrderHint`; `None` when the reference slots are not known.
+        pub order_hint: Option<u32>,
         pub refresh_frame_flags: Option<u32>, pub frame_size: Option<FrameSize>,
         pub frame_size_override_flag: Option<bool>, pub bridge_frame_ref_idx: Option<u32>,
         pub frame_to_show_map_idx: Option<u32>, pub derive_sef_order_hint: Option<bool>,
         pub allow_screen_content_tools: Option<bool>, pub force_integer_mv: Option<bool>,
         pub allow_intrabc: Option<bool>, pub intrabc: Option<IntrabcParams>,
-        pub forbidden_ref_long_term_id: bool, pub restricted_prediction_switch: Option<bool>,
-        pub long_term_id: Option<i32>, pub ref_long_term_ids: Vec<u32>,
+        /// A `ref_long_term_id` has the reserved value with all bits set.
+        pub forbidden_ref_long_term_id: bool,
+        pub restricted_prediction_switch: Option<bool>,
+        /// `long_term_id_plus_1 - 1`; -1 for no ID.
+        pub long_term_id: Option<i32>,
+        /// `ref_long_term_id` for each key reference frame.
+        pub ref_long_term_ids: Vec<u32>,
         pub tile_info: Option<TileInfo>, pub quantization_params: Option<QuantizationParams>,
         pub segmentation_params: Option<SegmentationParams>,
         pub setup_qm_params: Option<SetupQmParams>, pub delta_q_params: Option<DeltaQParams>,
+        /// Lossless segments and the quantizer matrix level of each segment.
         pub lossless_info: Option<LosslessInfo>,
         pub deblocking_filter_params: Option<DeblockingFilterParams>,
         pub gdf_params: Option<GdfParams>, pub cdef_params: Option<CdefParams>,
         pub lr_params: Option<LrParams>, pub ccso_params: Option<CcsoParams>,
-        pub intra_tail: Option<FrameHeaderTail>, pub inter_tail: Option<InterTail>,
+        /// Fields after the CCSO parameters of an intra frame.
+        pub intra_tail: Option<FrameHeaderTail>,
+        /// Fields after the CCSO parameters of an inter frame.
+        pub inter_tail: Option<InterTail>,
+        /// `film_grain_config()` (§ 5.18.10.1).
         pub film_grain: Option<FilmGrainConfig>,
-        pub sef_trailing_bits: Option<SefTrailingBits>, pub inter: Option<InterControl>,
-        pub reached_qm_reset: bool, pub consumed_bits: u64,
+        /// Result of the trailing bits check; only for a frame that shows an existing one.
+        pub sef_trailing_bits: Option<SefTrailingBits>,
+        /// Fields between the order hint and the quantizers; only for inter and bridge frames.
+        pub inter: Option<InterControl>,
+        /// The frame resets the quantizer matrices to the default ones.
+        pub reached_qm_reset: bool,
+        /// Payload bits that the parser read.
+        pub consumed_bits: u64,
     }
 }
 impl FrameHeaderCore {
@@ -343,7 +384,7 @@ pub fn init_core_from_prefix(
         ($($f:ident),* $(,)?) => {
             FrameHeaderCore {
                 obu_type, status: FrameHeaderParseStatus::ActivationFieldsOnly,
-                is_first: p.is_first, is_key_frame: p.is_key_frame, is_regular: p.is_regular,
+                is_key_frame: p.is_key_frame, is_regular: p.is_regular,
                 is_bridge: p.is_bridge,
                 starts_cvs: obu_type == ObuType::ClosedLoopKey && first_picture_in_tu,
                 cur_mfh_id: p.cur_mfh_id,

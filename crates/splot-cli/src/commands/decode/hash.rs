@@ -10,7 +10,7 @@ use anyhow::{Context as _, Result};
 use serde::ser::SerializeMap as _;
 use serde::{Serialize, Serializer};
 use sha2::{Digest, Sha256};
-use splot_decode::{DecodeFrameReport, DecodeFrameSummary, PictureFrame};
+use splot_decode::{DecodeFrameReport, DecodeFrameSummary, PictureFrame, SimdBackend};
 
 use crate::commands::atlas::PictureAtlasView;
 
@@ -18,9 +18,9 @@ const VARIANT: &str = "raw_intermediate_output";
 const ALGORITHM: &str = "splot-dfh-sha256-v1";
 const BYTE_STREAM: &str = "av2-output-samples-v1";
 
-pub(super) fn digest(frame: PictureFrame<'_>) -> String {
+pub(super) fn digest(backend: SimdBackend, frame: PictureFrame<'_>) -> String {
     let mut h = Sha256::new();
-    frame.for_each_visible_byte_chunk(|b| h.update(b));
+    frame.for_each_visible_byte_chunk(backend, |b| h.update(b));
     let mut hex = String::with_capacity(64);
     for b in h.finalize() {
         let _ = write!(hex, "{b:02x}");

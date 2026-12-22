@@ -803,13 +803,21 @@ fn inspect_frame_obu(
     };
     let immediate = core.immediate_output_frame.unwrap_or(false);
     let implicit = core.implicit_output_frame.unwrap_or(false);
-    if let (Some(lsb), Some(full), Some(refresh), Some((base_q_idx, delta_q_u_ac, delta_q_v_ac))) = (
+    if let (
+        Some(lsb),
+        Some(full),
+        Some(refresh),
+        Some((base_q_idx, delta_q_u_ac, delta_q_v_ac)),
+        Some(frame_type),
+        Some(lr_frame_filter_class_counts),
+    ) = (
         core.order_hint_lsb,
         resolved_full_hint,
         core.refresh_frame_flags,
         ReferenceHeaderState::effective_quantizer(Some(ref_order), &core),
+        core.frame_type,
+        RefSlotFacts::lr_class_counts(core.lr_params.as_ref()),
     ) {
-        let frame_type = core.frame_type.unwrap_or(FrameType::Key);
         let is_key_or_switch = is_key_or_switch(frame_type);
         let (num_total_refs, saved_hints, saved_gm) = core.saved_global_motion_state();
         let facts = RefSlotFacts {
@@ -824,7 +832,7 @@ fn inspect_frame_obu(
             immediate_output_frame: immediate,
             frame_type,
             long_term_id: core.long_term_id.and_then(|id| u32::try_from(id).ok()),
-            lr_frame_filter_class_counts: RefSlotFacts::lr_class_counts(core.lr_params.as_ref()),
+            lr_frame_filter_class_counts,
             mlayer_id: obu.header.embedded_layer_id.get(),
             tlayer_id: obu.header.temporal_layer_id.get(),
             num_total_refs,

@@ -2,6 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! AV2 layer configuration record OBU syntax model (AV2 v1.0.0 § 5.8).
+#![expect(
+    missing_docs,
+    reason = "the names without a description are the `lcr_*` syntax elements of § 5.8"
+)]
 
 use crate::error::{Error, LayerConfigRecordErrorKind, Result};
 use crate::headers::sequence::{CroppingWindow, ProfileIdc};
@@ -14,42 +18,65 @@ pub_enums! {
     /// Parsed `layer_config_record_obu()` syntax (AV2 § 5.8).
     #[derive(Debug, Clone, PartialEq, Eq)]
     #[non_exhaustive]
-    pub enum LayerConfigurationRecord { Global(LcrGlobalInfo), Local(LcrLocalInfo) }
+    pub enum LayerConfigurationRecord {
+        /// Record for all extended layers: `obu_xlayer_id` is 31.
+        Global(LcrGlobalInfo),
+        /// Record for the extended layer of the OBU.
+        Local(LcrLocalInfo),
+    }
 }
 pub_structs! {
     /// `lcr_global_info()` (AV2 § 5.8.1).
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct LcrGlobalInfo {
         pub global_config_record_id: u8, pub xlayer_map: u32, pub aggregate_info_present: bool,
-        pub seq_ptl_info_present: bool, pub global_payload_present: bool,
-        pub dependent_xlayers_flag: bool, pub global_atlas_id_present: bool,
-        pub global_purpose_id: u8, pub doh_constraint_flag: bool,
+        /// `lcr_seq_profile_tier_level_info_present_flag`.
+        pub seq_ptl_info_present: bool,
+        pub global_payload_present: bool, pub dependent_xlayers_flag: bool,
+        pub global_atlas_id_present: bool, pub global_purpose_id: u8, pub doh_constraint_flag: bool,
         pub enforce_tile_alignment_flag: bool, pub global_atlas_id: Option<u8>,
         pub reserved_zero_3bits: u8, pub reserved_zero_5bits: u8,
+        /// `None` without `aggregate_info_present`.
         pub aggregate_info: Option<crate::headers::AggregateInfo>,
+        /// One entry for each bit set in `xlayer_map`; empty without `seq_ptl_info_present`.
         pub seq_ptl_infos: Vec<LcrSeqProfileTierLevelInfo>,
+        /// One entry for each bit set in `xlayer_map`; empty without `global_payload_present`.
         pub payloads: Vec<LcrGlobalPayload>,
     }
     /// `lcr_local_info(xlayerId)` (AV2 § 5.8.2).
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct LcrLocalInfo {
-        pub xlayer_id: u8, pub global_id: u8, pub local_id: u8,
-        pub profile_tier_level_info_present: bool, pub local_atlas_id_present: bool,
-        pub seq_ptl_info: Option<LcrSeqProfileTierLevelInfo>, pub local_atlas_id: Option<u8>,
-        pub reserved_zero_3bits: u8, pub reserved_zero_5bits: u8, pub xlayer_info: LcrXlayerInfo,
+        /// `obu_xlayer_id` of the OBU.
+        pub xlayer_id: u8,
+        pub global_id: u8, pub local_id: u8, pub profile_tier_level_info_present: bool,
+        pub local_atlas_id_present: bool,
+        /// `None` without `profile_tier_level_info_present`.
+        pub seq_ptl_info: Option<LcrSeqProfileTierLevelInfo>,
+        pub local_atlas_id: Option<u8>, pub reserved_zero_3bits: u8, pub reserved_zero_5bits: u8,
+        /// Properties of the layer.
+        pub xlayer_info: LcrXlayerInfo,
     }
     /// `lcr_seq_profile_tier_level_info(i)` (AV2 § 5.8.4).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct LcrSeqProfileTierLevelInfo {
-        pub xlayer_id: u8, pub seq_profile_idc: ProfileIdc, pub max_level_idx: u8,
-        pub tier_flag: bool, pub max_mlayer_count: u8, pub reserved_2bits: u8,
+        /// Extended layer that the entry is for.
+        pub xlayer_id: u8,
+        pub seq_profile_idc: ProfileIdc, pub max_level_idx: u8, pub tier_flag: bool,
+        pub max_mlayer_count: u8, pub reserved_2bits: u8,
     }
     /// `lcr_global_payload(n, sz)` (AV2 § 5.8.5).
     #[derive(Debug, Clone, PartialEq, Eq)]
     #[non_exhaustive]
     pub struct LcrGlobalPayload {
-        pub xlayer_id: u8, pub data_size: u32, pub num_dependent_xlayer_map: Option<u32>,
-        pub xlayer_info: LcrXlayerInfo, pub remaining_payload_bits: u64,
+        /// Extended layer that the entry is for.
+        pub xlayer_id: u8,
+        /// `lcr_data_size`: length of the payload in bytes.
+        pub data_size: u32,
+        pub num_dependent_xlayer_map: Option<u32>,
+        /// Properties of the layer.
+        pub xlayer_info: LcrXlayerInfo,
+        /// Bits of the payload after the known syntax, which the parser skips.
+        pub remaining_payload_bits: u64,
     }
     /// `lcr_xlayer_info(isGlobal, xId)` (AV2 § 5.8.6).
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +84,7 @@ pub_structs! {
         pub rep_info: Option<LcrRepInfo>, pub purpose_id: Option<u8>,
         pub color_info: Option<LcrXlayerColorInfo>,
         pub embedded_layer_info: Option<LcrEmbeddedLayerInfo>,
+        /// `None` for a local record, or with `embedded_layer_info`.
         pub xlayer_atlas: Option<LcrXlayerAtlasRef>,
     }
     /// `lcr_rep_info(isGlobal, xId)` (AV2 § 5.8.7).
@@ -73,7 +101,10 @@ pub_structs! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[non_exhaustive]
     pub struct LcrXlayerColorInfo {
-        pub color_description_idc: u32, pub primaries: Option<(u8, u8, u8)>, pub full_range_flag: bool,
+        pub color_description_idc: u32,
+        /// Color primaries, transfer characteristics and matrix coefficients; `None` for a preset.
+        pub primaries: Option<(u8, u8, u8)>,
+        pub full_range_flag: bool,
     }
     /// Else-branch atlas reference of `lcr_xlayer_info()` (AV2 § 5.8.6).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,15 +113,21 @@ pub_structs! {
     }
     /// `lcr_embedded_layer_info(isGlobal, xId)` (AV2 § 5.8.8).
     #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct LcrEmbeddedLayerInfo { pub mlayer_map: u8, pub layers: Vec<LcrEmbeddedLayer> }
+    pub struct LcrEmbeddedLayerInfo {
+        pub mlayer_map: u8,
+        /// One entry for each bit set in `mlayer_map`.
+        pub layers: Vec<LcrEmbeddedLayer>,
+    }
     /// One embedded layer of `lcr_embedded_layer_info()` (AV2 § 5.8.8).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct LcrEmbeddedLayer {
-        pub mlayer_index: u8, pub tlayer_map: u8, pub atlas_segment_id: Option<u8>,
-        pub priority_order: Option<u8>, pub rendering_method: Option<u8>, pub layer_type: u8,
-        pub auxiliary_type: Option<u8>, pub view_type: u8, pub view_id: Option<u8>,
-        pub dependent_layer_map: Option<u32>, pub same_sh_max_resolution_flag: bool,
-        pub max_expected_width: Option<u32>, pub max_expected_height: Option<u32>,
+        /// Embedded layer that the entry is for.
+        pub mlayer_index: u8,
+        pub tlayer_map: u8, pub atlas_segment_id: Option<u8>, pub priority_order: Option<u8>,
+        pub rendering_method: Option<u8>, pub layer_type: u8, pub auxiliary_type: Option<u8>,
+        pub view_type: u8, pub view_id: Option<u8>, pub dependent_layer_map: Option<u32>,
+        pub same_sh_max_resolution_flag: bool, pub max_expected_width: Option<u32>,
+        pub max_expected_height: Option<u32>,
     }
 }
 impl LayerConfigurationRecord {
