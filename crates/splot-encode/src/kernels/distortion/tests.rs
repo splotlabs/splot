@@ -35,6 +35,14 @@ fn blocks() -> impl Strategy<Value = (BlockDims, usize, Vec<u16>, usize, Vec<u16
 
 proptest! {
     #[test]
+    fn lookahead_satd_matches_scalar(sa in 8usize..128, sb in 8usize..128, seed in any::<u32>()) {
+        let (a, b) = (test_samples(7 * sa + 8, 8, seed), test_samples(7 * sb + 8, 8, !seed));
+        let bytes = |v: &[u16]| v.iter().map(|&x| x as u8).collect::<Vec<_>>();
+        let satd = super::satd8x8((&bytes(&a), sa), (&bytes(&b), sb));
+        prop_assert_eq!(satd, ScalarKernels.satd(&a, sa, &b, sb, BlockDims::SQUARE_8));
+    }
+
+    #[test]
     fn simd_matches_scalar((dims, sa, a, sb, b) in blocks()) {
         prop_assert_eq!(SimdKernels.sad(&a, sa, &b, sb, dims), ScalarKernels.sad(&a, sa, &b, sb, dims));
         prop_assert_eq!(SimdKernels.sse(&a, sa, &b, sb, dims), ScalarKernels.sse(&a, sa, &b, sb, dims));
@@ -105,14 +113,9 @@ fn four_by_four_handles_strides_and_short_rows_at_full_sample_range() {
     }
     for a in [&src[..], &src[..30]] {
         for b in [&pred[..], &pred[..36]] {
-            assert_eq!(
-                SimdKernels.sad(a, 9, b, 11, dims),
-                ScalarKernels.sad(a, 9, b, 11, dims)
-            );
-            assert_eq!(
-                SimdKernels.sse(a, 9, b, 11, dims),
-                ScalarKernels.sse(a, 9, b, 11, dims)
-            );
+            let (simd, scalar) = (SimdKernels, ScalarKernels);
+            assert_eq!(simd.sad(a, 9, b, 11, dims), scalar.sad(a, 9, b, 11, dims));
+            assert_eq!(simd.sse(a, 9, b, 11, dims), scalar.sse(a, 9, b, 11, dims));
             for out_len in [0, 3, 4, 12, 15, 16, 21] {
                 let (mut simd, mut scalar) = (vec![-77; out_len], vec![-77; out_len]);
                 SimdKernels.residual(a, 9, b, 11, dims, &mut simd);
@@ -153,11 +156,7 @@ fn constant_difference_values() {
         ] {
             assert_eq!(u64::from(k.sad(&a, w, &b, w, dims)), 3 * n);
             assert_eq!(k.sse(&a, w, &b, w, dims), 9 * n);
-            assert_eq!(
-                k.satd(&a, w, &b, w, dims),
-                3 * n,
-                "flat SATD equals SAD at {w}x{h}"
-            );
+            assert_eq!(k.satd(&a, w, &b, w, dims), 3 * n, "flat SATD at {w}x{h}");
         }
     }
 }

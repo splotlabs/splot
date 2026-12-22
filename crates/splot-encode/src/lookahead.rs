@@ -23,7 +23,7 @@ use crate::config::Config;
 use crate::frame::SourceFrame;
 use crate::hme::{self, FrameMotion, Plane, Pyramid};
 use crate::kernels::motion::{Motion, sad8x8};
-use crate::kernels::{BlockDims, kernels};
+use crate::kernels::{kernels, satd8x8};
 use crate::preset::PresetParams;
 
 /// The open-loop motion of `(frame, reference)` pairs of display indices.
@@ -436,37 +436,27 @@ impl Lookahead {
     fn intra_costs(&self, plane: &Plane) -> Vec<u32> {
         self.map_rows(|row| {
             let mut costs = Vec::with_capacity(self.cols);
-            let mut prediction = [0u16; BLOCK * BLOCK];
+            let mut prediction = [0u8; BLOCK * BLOCK];
             for col in 0..self.cols {
                 let (x, y) = ((col * BLOCK) as i32, (row * BLOCK) as i32);
-                let Some(source) = plane.block8(x, y) else {
+                let Some(source) = plane.block(x, y, BLOCK, BLOCK) else {
                     costs.push(0);
                     continue;
                 };
-                let above: [u16; BLOCK] = if let Some(row) = plane.block(x, y - 1, BLOCK, 1) {
-                    core::array::from_fn(|i| u16::from(row[i]))
-                } else {
-                    core::array::from_fn(|i| u16::from(plane.sample(x + i as i32, y - 1)))
-                };
-                let left: [u16; BLOCK] =
-                    core::array::from_fn(|i| u16::from(plane.sample(x - 1, y + i as i32)));
-                let dc = (above
-                    .iter()
-                    .chain(&left)
-                    .map(|&s| u32::from(s))
-                    .sum::<u32>()
-                    + BLOCK as u32)
-                    / (2 * BLOCK as u32);
+                let above: [u8; BLOCK] = plane
+                    .block(x, y - 1, BLOCK, 1)
+                    .and_then(|r| r.first_chunk())
+                    .copied()
+                    .unwrap_or_else(|| core::array::from_fn(|i| plane.sample(x + i as i32, y - 1)));
+                let left: [u8; BLOCK] = core::array::from_fn(|i| plane.sample(x - 1, y + i as i32));
+                let sum: u16 = above.iter().chain(&left).map(|&s| u16::from(s)).sum();
+                let dc = ((sum + BLOCK as u16) / (2 * BLOCK as u16)) as u8;
                 let best = if self.fast_analysis {
-                    let dc = dc as u16;
                     let (mut sad_dc, mut sad_v, mut sad_h) = (0u64, 0u64, 0u64);
-                    for y in 0..BLOCK {
-                        let l = left[y];
-                        let row_off = y * BLOCK;
-                        for x in 0..BLOCK {
-                            let s = source[row_off + x];
+                    for (row, l) in source.chunks(plane.stride).zip(left) {
+                        for (&s, top) in row.iter().zip(above) {
                             sad_dc += u64::from(s.abs_diff(dc));
-                            sad_v += u64::from(s.abs_diff(above[x]));
+                            sad_v += u64::from(s.abs_diff(top));
                             sad_h += u64::from(s.abs_diff(l));
                         }
                     }
@@ -475,7 +465,7 @@ impl Lookahead {
                     let mut best = u64::MAX;
                     for mode in 0..3 {
                         match mode {
-                            0 => prediction.fill(dc as u16),
+                            0 => prediction.fill(dc),
                             1 => {
                                 for dst in prediction.chunks_exact_mut(BLOCK) {
                                     dst.copy_from_slice(&above);
@@ -487,11 +477,7 @@ impl Lookahead {
                                 }
                             }
                         }
-                        let cost =
-                            kernels().satd(&source, BLOCK, &prediction, BLOCK, BlockDims::SQUARE_8);
-                        if cost < best {
-                            best = cost;
-                        }
+                        best = best.min(satd8x8((source, plane.stride), (&prediction, BLOCK)));
                     }
                     best
                 };
@@ -524,14 +510,8 @@ impl Lookahead {
             for col in 0..self.cols {
                 let at = ((col * BLOCK) as i32, (row * BLOCK) as i32);
                 let parent = blocks.get(row * stride + col);
-                let cost = if self.fast_analysis {
-                    parent.filter(|f| f.sad != u32::MAX).and_then(|f| {
-                        let mv = scaled(f);
-                        let src = planes.0.block(at.0, at.1, BLOCK, BLOCK)?;
-                        let pred = planes.1.block(at.0 + mv[0], at.1 + mv[1], BLOCK, BLOCK)?;
-                        let [sad] = sad8x8((src, planes.0.stride), (pred, planes.1.stride), [0]);
-                        Some((sad + (sad >> 2), mv))
-                    })
+                let chosen = if self.fast_analysis {
+                    parent.filter(|f| f.sad != u32::MAX).map(scaled)
                 } else {
                     let sub =
                         |i: usize| sub_blocks.get((2 * row + i / 2) * sub_stride + 2 * col + i % 2);
@@ -550,19 +530,20 @@ impl Lookahead {
                         .iter()
                         .filter_map(|&centre| hme::best_near(planes, at, centre))
                         .min_by_key(|&(sad, _)| sad)
-                        .and_then(|(_, mv)| {
-                            let source = planes.0.block8(at.0, at.1)?;
-                            let prediction = planes.1.block8(at.0 + mv[0], at.1 + mv[1])?;
-                            let satd = kernels().satd(
-                                &source,
-                                BLOCK,
-                                &prediction,
-                                BLOCK,
-                                BlockDims::SQUARE_8,
-                            );
-                            Some((u32::try_from(satd).unwrap_or(u32::MAX), mv))
-                        })
+                        .map(|(_, mv)| mv)
                 };
+                let cost = chosen.and_then(|mv| {
+                    let src = planes.0.block(at.0, at.1, BLOCK, BLOCK)?;
+                    let pred = planes.1.block(at.0 + mv[0], at.1 + mv[1], BLOCK, BLOCK)?;
+                    let (a, b) = ((src, planes.0.stride), (pred, planes.1.stride));
+                    let cost = if self.fast_analysis {
+                        let [sad] = sad8x8(a, b, [0]);
+                        sad + (sad >> 2)
+                    } else {
+                        u32::try_from(satd8x8(a, b)).unwrap_or(u32::MAX)
+                    };
+                    Some((cost, mv))
+                });
                 out.push(cost.map_or(
                     BlockMotion {
                         cost: u32::MAX,
