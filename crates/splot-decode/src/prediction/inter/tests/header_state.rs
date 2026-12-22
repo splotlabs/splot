@@ -621,7 +621,7 @@ test_fns! {
         }
 
         let frame5_obu = frame_tg_obu(BRU_INACTIVE_REFRESH_8BIT_FIXTURE, "bru refresh", 5);
-        let frame5_cand = plan_fixture(BRU_INACTIVE_REFRESH_8BIT_FIXTURE, &options).frame_candidates_all().nth(5).unwrap().clone();
+        let frame5_cand = frame_candidates(BRU_INACTIVE_REFRESH_8BIT_FIXTURE, &options).unwrap().remove(5);
         let (mut sequence, _) = fixture_sequence_and_key_core(BRU_INACTIVE_REFRESH_8BIT_FIXTURE);
         let mut reference = inter::InterReferenceState::<u8>::with_slot_count(8).unwrap();
         reference.header_state = ReferenceHeaderState::empty(8);

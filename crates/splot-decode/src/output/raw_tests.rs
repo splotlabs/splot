@@ -17,9 +17,8 @@ use crate::test_support::sha256::{picture_digest, sha256_hex};
 use crate::test_support::{MINIMAL_FIXTURE, empty_avmenc_ivf, minimal_fixture_with_timebase as tb};
 use crate::{
     DecodeContext, DecodeDiagnosticDetails as Det, DecodeDiagnosticReport, DecodeError as E,
-    DecodeLayerSelection, DecodeLimitName, DecodeLimitThreshold as LimT, DecodeLimits,
-    DecodeOptions as Opt, DecodeOutputOperation, DecodePlannedObuRole, DecodeRuntimeConfig,
-    DecodeSourceIssue, DecodeSourceIssueKind as IssueK, OUTPUT_ERROR_RULE_ID,
+    DecodeLimitName, DecodeLimitThreshold as LimT, DecodeLimits, DecodeOptions as Opt,
+    DecodeOutputOperation, DecodeRuntimeConfig, DecodeSourceIssue, DecodeSourceIssueKind as IssueK, OUTPUT_ERROR_RULE_ID,
     TemporalLayerSelection as TSel,
 };
 
@@ -198,17 +197,6 @@ fn raw_annex_b_payload_decodes_to_exact_raw_bytes() {
 }
 #[test]
 fn higher_declared_temporal_layer_decodes_selected_base_layer_to_reference_output() {
-    let plan = DecodeContext::plan_bytes(TL_DECL, Opt::DEFAULT).unwrap();
-    assert_eq!(plan.selected_layer(), DecodeLayerSelection::default());
-    assert_eq!((plan.obu_count(), plan.frame_candidate_count()), (3, 1));
-    assert!(plan.frame_candidates_all().all(|c| {
-        let h = c.header();
-        (
-            h.temporal_layer_id.get(),
-            h.embedded_layer_id.get(),
-            h.extended_layer_id.get(),
-        ) == (0, 0, 0)
-    }));
     let ParsedBitstream::Ivf(p) = parse_bitstream_partial(TL_DECL) else {
         unreachable!()
     };
@@ -238,32 +226,16 @@ fn higher_declared_temporal_layer_decodes_selected_base_layer_to_reference_outpu
 fn non_base_temporal_layer_is_selected_by_default_and_filtered_under_base_only() {
     let sha = "ce03721c5041e45d02106592c6c55db2bcda0d651568729b92f4ef5d4a665774";
     let base_o = Opt::DEFAULT.with_temporal_layer_selection(TSel::BASE_ONLY);
-    let bp = DecodeContext::plan_bytes(TL_STREAM, base_o).unwrap();
-    let unsel: Vec<_> = bp
-        .obus()
-        .filter(|o| o.role() == DecodePlannedObuRole::UnselectedLayer)
-        .collect();
-    assert_eq!(
-        bp.selected_layer(),
-        DecodeLayerSelection::default().with_temporal_selection(TSel::BASE_ONLY)
-    );
-    assert_eq!((bp.obu_count(), bp.frame_candidate_count()), (5, 1));
-    assert_eq!(
-        (unsel.len(), unsel[0].header().temporal_layer_id.get()),
-        (1, 1)
-    );
     let br = rep1(TL_STREAM, &base_o);
     assert_eq!((br.frames.len(), br.frames[0].value.as_str()), (1, sha));
     assert_eq!(raw1(TL_STREAM, &base_o).len(), 6144);
-    let ap = DecodeContext::plan_bytes(TL_STREAM, Opt::DEFAULT).unwrap();
-    assert_eq!((ap.obu_count(), ap.frame_candidate_count()), (5, 2));
     let ar = rep1(TL_STREAM, &Opt::DEFAULT);
     assert_eq!((ar.frames.len(), ar.frames[0].value.as_str()), (2, sha));
     assert_eq!(raw_ok(1, TL_STREAM).len(), 12288);
 }
 #[test]
 fn higher_declared_temporal_layer_fixture_eof_fails_closed() {
-    let err = DecodeContext::plan_bytes(&TL_DECL[..TL_DECL.len() - 1], Opt::DEFAULT).unwrap_err();
+    let err = raw_err_empty(1, &TL_DECL[..TL_DECL.len() - 1], &Opt::DEFAULT);
     assert!(matches!(err, E::MalformedSource { .. }));
 }
 #[test]

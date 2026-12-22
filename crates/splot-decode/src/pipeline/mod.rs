@@ -81,11 +81,10 @@ use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, ObuType};
 #[cfg(test)]
 use splot_recon::DecodedFrame;
 
-use crate::DecodeIvfFrameContext as IvfFrameContext;
 use crate::bitstream::byte_stream::{
     SourceBytes, SourceUnit, UnitBytes, UnitSource, recycle, runtime_obus, store_obu, unit_obus,
 };
-use crate::bitstream::stream_plan::CandidateScan;
+use crate::bitstream::stream_plan::{CandidateScan, DecodeIvfFrameContext as IvfFrameContext};
 use crate::bitstream::tile_payload::{
     FrameQmScope, FrameUserQmLevels, FrameUserQmScope, GeneralIntraBlockModeError,
     GeneralIntraResidualError,

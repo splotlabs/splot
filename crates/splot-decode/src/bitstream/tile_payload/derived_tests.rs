@@ -5,7 +5,7 @@ use super::input::{
     EnvelopeField, FrameCandidateTileMalformed as M, FrameCandidateTileUnsupportedReason as U,
 };
 use super::*;
-use crate::{DecodeContext, DecodeLimitThreshold, DecodeOptions, DecodeRuntimeConfig};
+use crate::{DecodeLimitThreshold, DecodeOptions};
 use FrameCandidateTileBoundaryError as E;
 use splot_core::annexb::{ObuEnvelope, parse_annex_b_obus};
 use splot_core::bitio::BitReader;
@@ -14,7 +14,6 @@ use splot_core::headers::sequence::{SequenceHeader, parse_sequence_header};
 use splot_core::ivf::{IvfHeader, write_ivf_frame, write_ivf_header};
 use splot_core::stream::{ParsedBitstream, parse_bitstream_partial};
 use splot_core::types::{EmbeddedLayerId, ObuType, TemporalLayerId};
-use splot_parallel::ThreadCount;
 
 const COL1: &[u32] = &[0, 16];
 const COL2: &[u32] = &[0, 16, 32];
@@ -60,8 +59,7 @@ fn derive<'a>(
     f: FrameCandidateTileFacts<'_>,
     lim: DecodeLimits,
 ) -> PlanRes<'a> {
-    let sp = DecodeContext::plan_bytes(bytes, DecodeOptions::default()).unwrap();
-    let cand = sp.frame_candidates_all().next().unwrap();
+    let cand = &crate::test_support::frame_candidates(bytes, &DecodeOptions::default()).unwrap()[0];
     let cdf = FrameCandidateCdfFacts::new(false, false);
     let i = FrameCandidateTileBoundaryInput::new(cand, bytes.into(), env, pos, f, cdf, lim);
     plan_derived_tile_payload_boundary(&i)
@@ -93,7 +91,7 @@ fn parsed_fixture() -> Fixture {
 }
 
 #[test]
-fn derived_boundary_single_multi_ivf_parser_facts_and_determinism() {
+fn derived_boundary_single_multi_ivf_and_parser_facts() {
     let base_f = |nc| facts(ObuType::ClosedLoopKey, (true, false, nc), 1, COL1, None);
     let (pos, bytes) = (
         TileGroupPositionFacts::new(true, true),
@@ -159,13 +157,6 @@ fn derived_boundary_single_multi_ivf_parser_facts_and_determinism() {
         (cf.enable_fsc, cf.enable_intra_ist, cf.enable_inter_ist, cf.enable_chroma_dctonly, cf.enable_cctx, cf.reduced_tx_part_set()) => (tq.enable_fsc, tq.enable_intra_ist, tq.enable_inter_ist, tq.enable_chroma_dctonly, tq.enable_cctx, tq.reduced_tx_part_set);
         (cf.reduced_tx_set, cf.base_q_idx, cf.allow_tcq, cf.allow_parity_hiding, cf.lossless_for_segment(0)) => (usize::from(tail.reduced_tx_set), q.base_q_idx, ll.allow_tcq, ll.allow_parity_hiding, Some(ll.lossless_array[0]));
     }
-    let rts = [
-        DecodeRuntimeConfig::default(),
-        DecodeRuntimeConfig::new(ThreadCount::from(1)),
-        DecodeRuntimeConfig::new(ThreadCount::from(3)),
-    ];
-    let ps = rts.map(|_| der_u(&bytes, base_f(false)).unwrap());
-    ok! { ps[0] == ps[1] && ps[1] == ps[2]; }
 }
 
 #[test]

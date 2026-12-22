@@ -82,13 +82,13 @@ fn seed_corpus(root: &Path, targets: &[String]) -> Result<(usize, usize)> {
         write_seed(root, target, "minimal-fixture-unmutated", &[0x80, 0x00])?;
     }
     for (name, bytes) in &fixtures {
-        seed_prefixed(root, name, bytes, "", &format!("fixture-{name}"))?;
+        seed_prefixed(root, name, bytes, "")?;
         write_seed(root, "parse_ivf", &format!("ivf-{name}"), &ivf_wrap(bytes))?;
     }
     for (name, bytes) in &conformance {
         let cname = format!("conf-{name}");
         write_seed(root, "parse_ivf", &cname, bytes)?;
-        seed_prefixed(root, name, bytes, "conf-", &cname)?;
+        seed_prefixed(root, name, bytes, "conf-")?;
         if let Some(obu) = ivf_dewrap(bytes) {
             let tag = format!("{cname}.obu");
             write_seed(root, "parse_obu", &tag, &obu)?;
@@ -98,7 +98,7 @@ fn seed_corpus(root: &Path, targets: &[String]) -> Result<(usize, usize)> {
     Ok((fixtures.len(), conformance.len()))
 }
 
-fn seed_prefixed(root: &Path, name: &str, bytes: &[u8], tag: &str, plan_name: &str) -> Result<()> {
+fn seed_prefixed(root: &Path, name: &str, bytes: &[u8], tag: &str) -> Result<()> {
     for (mode, pfx) in [("strict", &[0x01u8][..]), ("hls", EXTERNAL_HLS)] {
         write_seed(
             root,
@@ -107,12 +107,6 @@ fn seed_prefixed(root: &Path, name: &str, bytes: &[u8], tag: &str, plan_name: &s
             &[pfx, bytes].concat(),
         )?;
     }
-    write_seed(
-        root,
-        "decode_plan_bytes",
-        plan_name,
-        &[&[0xFFu8][..], bytes].concat(),
-    )?;
     let (raw, rname) = ([&[0x00u8][..], bytes].concat(), format!("{tag}raw-{name}"));
     for target in RUNTIME_TARGETS {
         write_seed(root, target, &rname, &raw)?;
@@ -248,10 +242,6 @@ mod tests {
         chk(
             "validate_bytes/hls-sample.av2",
             &[EXTERNAL_HLS, &fx].concat(),
-        );
-        chk(
-            "decode_plan_bytes/fixture-sample.av2",
-            &[0xFF, 0x10, 0x20, 0x30],
         );
         chk(
             "decode_runtime_hash_bytes/raw-sample.av2",

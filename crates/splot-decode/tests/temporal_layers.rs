@@ -17,9 +17,9 @@ use splot_core::annexb::parse_annex_b_obus;
 use splot_core::obu::ObuHeader;
 use splot_core::types::{ExtendedLayerId, ObuType as O, TemporalLayerId};
 use splot_decode::{
-    DataProps, DecodeContext, DecodeError as E, DecodeLimitThreshold as LimT, DecodeLimits,
-    DecodeOptions as Opt, DecodePlannedObuRole, Decoder, DecoderSettings as Set, FrameDelay,
-    SendStatus, TemporalLayerSelection as TSel, ThreadCount,
+    DataProps, DecodeError as E, DecodeLimitThreshold as LimT, DecodeLimits, DecodeOptions as Opt,
+    Decoder, DecoderSettings as Set, FrameDelay, SendStatus, TemporalLayerSelection as TSel,
+    ThreadCount,
 };
 
 macro_rules! fx {
@@ -68,7 +68,7 @@ helpers! {
 }
 
 test_fns! {
-    fn single_and_extended_tlayer1_obu_headers_plan_and_decode_identically() {
+    fn single_and_extended_tlayer1_obu_headers_decode_identically() {
         let base = temporal_units(DEP_8).concat();
         let ext = rewrite_hdrs(DEP_8, |h| {
             if !h.obu_type.requires_global_xlayer() {
@@ -78,12 +78,10 @@ test_fns! {
         });
         let tl1 = TemporalLayerId::from_bits(1);
         for (stream, is_ext, exp) in [(&base, false, &[0x1Du8][..]), (&ext, true, &[0x9D, 0x03])] {
-            let plan = DecodeContext::plan_bytes(stream, Opt::DEFAULT).unwrap();
-            let pl = plan.obus().find(|o| o.header().temporal_layer_id == tl1).unwrap();
             let obus = parse_annex_b_obus(stream).unwrap();
             let env = obus.iter().find(|o| o.header.temporal_layer_id == tl1).unwrap();
             let st = env.payload_offset().get() as usize - usize::from(env.header.header_size_bytes);
-            assert_eq!((&stream[st..st + exp.len()], pl.header().has_header_extension, pl.header().extended_layer_id.get(), pl.role()), (exp, is_ext, if is_ext { 3 } else { 0 }, DecodePlannedObuRole::InterFrameCandidate));
+            assert_eq!((&stream[st..st + exp.len()], env.header.has_header_extension, env.header.extended_layer_id.get()), (exp, is_ext, if is_ext { 3 } else { 0 }));
         }
         assert_eq!(raw_tl(&ext, TSel::All), raw_tl(&base, TSel::All));
         let pics = sdec(&ext, &Set::default().with_temporal_layer_selection(TSel::All)).unwrap();
@@ -103,10 +101,6 @@ test_fns! {
         let repro_sp_shas = &["535b93ba28e4d92a65d75326e0dc2fb0a6eb4955ceb392f3f876083aa99bb43d", "1077c54b2139ff8a21fec211f9f4cc8faad617e29204bd9880cf5dcba758d2aa", "0d2d4dfbdf487bfb1718192237e6f24613e0b96b2189b9153e2dc93436e109d0", "0e331e9ac7b9e28bef285a74965c6d85dff2aeecbdb9210e147abf29fee2e042", "24c25b58ab6195f1602e1afd7dc43ae1eb3b44bc6416ab91a469c2a51299c75a"];
         for (fx, shas) in [(SPARSE, SPARSE_SHAS), (REPRO_SP, repro_sp_shas)] {
             for (sel, mask) in tl4 { verify(fx, shas, &[0, 1, 2, 3, 0], sel, mask); }
-            let plan = DecodeContext::plan_bytes(fx, tl_opt(m(8))).unwrap();
-            assert_eq!(plan.obus().filter(|o| o.role().is_frame_candidate()).map(|o| o.header().temporal_layer_id.get()).collect::<Vec<_>>(), [0, 2, 3, 0]);
-            let sk: Vec<_> = plan.obus().filter(|o| o.header().temporal_layer_id.get() == 1).collect();
-            assert_eq!((sk.len(), sk[0].role()), (1, DecodePlannedObuRole::UnselectedLayer));
         }
     }
 
@@ -128,7 +122,6 @@ test_fns! {
     fn reject_invalid_selections_dependencies_and_truncated_continuations() {
         for inv in [tl_tgt(4), TSel::OutputMask(0), TSel::OutputMask(0x10)] {
             let o = tl_opt(inv);
-            assert!(matches!(DecodeContext::plan_bytes(DEP_8, o), Err(E::InvalidTemporalSelection { .. })));
             assert!(matches!(report_with(1, 1, DEP_8, &o), Err(E::InvalidTemporalSelection { .. })));
             assert!(matches!(Decoder::new(Set::default().with_temporal_layer_selection(inv)), Err(E::InvalidTemporalSelection { .. })));
         }

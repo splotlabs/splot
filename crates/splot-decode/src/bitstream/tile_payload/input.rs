@@ -24,8 +24,7 @@ use super::{
 };
 use crate::bitstream::byte_stream::SourceBytes;
 use crate::{
-    DecodeLimitError, DecodeLimitName, DecodeLimitOp, DecodeLimits, DecodeObuSourceKind,
-    DecodePlannedObu,
+    DecodeLimitError, DecodeLimitName, DecodeLimitOp, DecodeLimits, DecodePlannedObu,
 };
 
 type Res<T> = Result<T, FrameCandidateTileBoundaryError>;
@@ -68,7 +67,7 @@ error_enums! {
         #[error("tile-payload boundary failed after derivation: {0}")] Boundary(#[from] TilePayloadBoundaryError),
     }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub(crate) enum EnvelopeField { PayloadSource, Offset, Size, Header, PayloadLen, Payload, IvfFrame }
+    pub(crate) enum EnvelopeField { PayloadSource, Offset, Size, Header, PayloadLen, Payload }
     #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
     pub(crate) enum FrameCandidateTileMalformed {
         #[error("candidate/envelope mismatch for {}", field.name())] CandidateEnvelopeMismatch { field: EnvelopeField },
@@ -115,8 +114,8 @@ impl TileFactsKind {
 }
 impl EnvelopeField {
     crate_getters! {
-        const fn name(self) -> &'static str => match self { Self::PayloadSource => "payload_source", Self::Offset => "offset", Self::Size => "size", Self::Header => "header", Self::PayloadLen => "payload_len", Self::Payload => "payload", Self::IvfFrame => "ivf_frame" };
-        pub(crate) const fn reason(self) -> &'static str => match self { Self::PayloadSource => "payload_source_mismatch", Self::Offset => "candidate_offset_mismatch", Self::Size => "candidate_size_mismatch", Self::Header => "candidate_header_mismatch", Self::PayloadLen => "candidate_payload_len_mismatch", Self::Payload => "candidate_payload_mismatch", Self::IvfFrame => "ivf_frame_mismatch" };
+        const fn name(self) -> &'static str => match self { Self::PayloadSource => "payload_source", Self::Offset => "offset", Self::Size => "size", Self::Header => "header", Self::PayloadLen => "payload_len", Self::Payload => "payload" };
+        pub(crate) const fn reason(self) -> &'static str => match self { Self::PayloadSource => "payload_source_mismatch", Self::Offset => "candidate_offset_mismatch", Self::Size => "candidate_size_mismatch", Self::Header => "candidate_header_mismatch", Self::PayloadLen => "candidate_payload_len_mismatch", Self::Payload => "candidate_payload_mismatch" };
     }
 }
 
@@ -336,11 +335,6 @@ fn validate_candidate(
     env: ObuEnvelope<'_>,
 ) -> Res<()> {
     use EnvelopeField as F;
-    if !cand.role().is_frame_candidate() && !cand.role().is_frame_continuation() {
-        return Err(E::Unsupported {
-            reason: U::CandidateNotFrame,
-        });
-    }
     for (ok, field) in [
         (cand.offset() == env.offset, F::Offset),
         (cand.size() == env.size, F::Size),
@@ -370,27 +364,17 @@ fn validate_candidate(
         u64::from(env.size),
         DecodeLimitName::MaxInputBytes,
     )?;
-    match cand.source_kind() {
-        DecodeObuSourceKind::AnnexB => {
-            if cand.ivf_frame().is_some() {
-                return mismatch(F::IvfFrame);
-            }
-        }
-        DecodeObuSourceKind::Ivf => {
-            let Some(frame) = cand.ivf_frame() else {
-                return mismatch(F::IvfFrame);
-            };
-            let fstart = frame.frame_payload_offset().get();
-            let fend = add_u64(
-                fstart,
-                u64::from(frame.frame_payload_size()),
-                DecodeLimitName::MaxInputBytes,
-            )?;
-            if env.offset.get() < fstart || obu_end > fend {
-                return Err(E::Malformed(M::SourceRangeOutOfBounds {
-                    range: "ivf_frame_payload",
-                }));
-            }
+    if let Some(frame) = cand.ivf_frame() {
+        let fstart = frame.frame_payload_offset().get();
+        let fend = add_u64(
+            fstart,
+            u64::from(frame.frame_payload_size()),
+            DecodeLimitName::MaxInputBytes,
+        )?;
+        if env.offset.get() < fstart || obu_end > fend {
+            return Err(E::Malformed(M::SourceRangeOutOfBounds {
+                range: "ivf_frame_payload",
+            }));
         }
     }
     Ok(())

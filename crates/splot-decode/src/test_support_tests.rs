@@ -8,8 +8,10 @@ use splot_recon::{
     PixelFormat, Plane, PlaneId, PlaneRect, PlaneSize, ReconSample,
 };
 
-use crate::PictureFrame;
+use crate::bitstream::byte_stream::{ReaderUnits, UnitSource, unit_obus};
+use crate::bitstream::stream_plan::CandidateScan;
 use crate::pipeline::frame_progress::{FrameProgress, FrontierRows};
+use crate::{DecodeOptions, DecodePlannedObu, PictureFrame};
 
 #[path = "../tests/common/sha256.rs"]
 pub(crate) mod sha256;
@@ -31,6 +33,26 @@ macro_rules! with_auto_backend {
     }};
 }
 pub(crate) use with_auto_backend;
+
+/// The frame candidates that the decode loop finds in `bytes`, in stream order.
+pub(crate) fn frame_candidates(
+    bytes: &[u8],
+    options: &DecodeOptions,
+) -> crate::Result<Vec<DecodePlannedObu>> {
+    let mut units = ReaderUnits::new(bytes, options.limits());
+    let (mut scan, mut buffers) = (CandidateScan::new(options), Vec::new());
+    let (mut found, mut eof) = (Vec::new(), 0);
+    while let Some(unit) = units.next_unit(&mut buffers)? {
+        let view = unit.bytes.view();
+        let mut obus = unit_obus(view);
+        while let Some(candidate) = scan.next(&mut obus, unit.ivf_frame, options.limits())? {
+            found.push(candidate);
+        }
+        eof = view.end();
+    }
+    scan.finish_eof(splot_core::span::ByteOffset::new(eof))?;
+    Ok(found)
+}
 
 pub(crate) const MINIMAL_FIXTURE: &[u8] =
     include_bytes!("../../../tests/conformance/vectors/valid/syn-flat-intra-64x64-minimal.ivf");

@@ -8180,13 +8180,6 @@
       "outcome": "success"
     },
     {
-      "path": "fuzz/fuzz_targets/decode_plan_bytes.rs",
-      "sha256": "5349f20570ce69763068c684b35663da35c0af8de528b25feb9cc9d3b7ef7530",
-      "scope_kind": "fuzz",
-      "feature_ids": [],
-      "outcome": "success"
-    },
-    {
       "path": "fuzz/fuzz_targets/decode_runtime_hash_bytes.rs",
       "sha256": "0b73904cc58b1bae742263839543fcb9e6ae9ada6a046e1c74ac753c8ff1068e",
       "scope_kind": "fuzz",

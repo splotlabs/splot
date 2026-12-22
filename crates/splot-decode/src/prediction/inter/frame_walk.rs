@@ -162,7 +162,7 @@ inter_fns! {
         let initial_cdfs = if let Some(storage) = initial_cdf_storage {
             resolve_initial_frame_cdfs_reusing(core, sequence, reference, candidate, offset, storage)?
         } else {
-            resolve_initial_frame_cdfs(core, sequence, reference, Some(candidate), offset)?
+            resolve_initial_frame_cdfs(core, sequence, reference, candidate.ivf_frame_index(), offset)?
         };
         let frame_size = geometry.frame_size();
         let (frame_width, frame_height) = (frame_size.width, frame_size.height);

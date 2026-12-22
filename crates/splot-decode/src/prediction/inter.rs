@@ -32,7 +32,7 @@ use crate::pipeline::frame_engine::finish::{FilterSinkSetup, FrameWalk, WalkStag
 use crate::pipeline::inflight::RefFrameSlot;
 use crate::pipeline::{derive_visible_luma_rect, ensure_runtime_limits};
 pub use crate::reference::buffer::RefSlots;
-use crate::{DecodeIvfFrameContext, DecodeOptions, DecodePlannedObu, DecodeSourceIssue, Result};
+use crate::{DecodeOptions, DecodePlannedObu, DecodeSourceIssue, Result};
 
 macro_rules! inter_allocation {
     ($context:literal $(,)?) => {
@@ -471,7 +471,7 @@ inter_fns! {
     ) -> Result<(Arc<FrameCdfSubset>, Arc<FrameSegmentIdMap>)> => {
         let frame_size = geometry.frame_size();
         ensure_runtime_limits(options.limits(), frame_size.width, frame_size.height, 0, geometry.info().bit_depth(), sequence.general.chroma_format_idc)?;
-        let frame_cdfs = resolve_initial_frame_cdfs(core, sequence, reference, Some(candidate), candidate.offset())?;
+        let frame_cdfs = resolve_initial_frame_cdfs(core, sequence, reference, candidate.ivf_frame_index(), candidate.offset())?;
         publish_empty_products(products, &frame_cdfs, geometry.mi_dimensions())
     };
     #[expect(clippy::too_many_arguments)]
@@ -501,7 +501,7 @@ inter_fns! {
             frame_size, sb_h4, current_order_hint, reference_order_hint,
             bru_ref_hints.as_deref().unwrap_or(&single_hint),
         ).ok_or(inter_allocation!("bridge temporal motion field"))?;
-        let frame_cdfs = resolve_initial_frame_cdfs(&core, sequence, reference, Some(candidate), offset)?;
+        let frame_cdfs = resolve_initial_frame_cdfs(&core, sequence, reference, candidate.ivf_frame_index(), offset)?;
         let visible = derive_visible_luma_rect(sequence, frame_size.width, frame_size.height)?;
         let frame = bridge::reconstruct(backend, &source, partition, frame_is_intra, frame_size, visible, 0, offset)?;
         let (frame_cdfs, segment_ids) = publish_empty_products(products, &frame_cdfs, segment_id_map_dimensions(&core)?)?;
@@ -541,10 +541,10 @@ inter_fns! {
     /// The CDFs frame `core` starts from (§ 5.18.2 `set_primary_ref_frame_and_ctx`): the defaults, or the saved CDFs of the primary reference blended with the secondary one.
     pub fn resolve_initial_frame_cdfs(
         core: &FrameHeaderCore, sequence: &SequenceHeader, reference: &ReferenceMetadata,
-        candidate: Option<&DecodePlannedObu>, offset: ByteOffset,
+        ivf_frame_index: Option<usize>, offset: ByteOffset,
     ) -> Result<Arc<FrameCdfSubset>> => match frame_cdf_load(core, sequence, reference) {
         ResolvedCdfLoad::Default => Ok(Arc::new(FrameCdfSubset::default_for_base_q(core.quantization_params.map_or(0, |q| q.base_q_idx)))),
-        ResolvedCdfLoad::OutOfRangePrimary { index, reference_count } => Err(primary_out_of_range(candidate, offset, index, reference_count)),
+        ResolvedCdfLoad::OutOfRangePrimary { index, reference_count } => Err(primary_out_of_range(ivf_frame_index, offset, index, reference_count)),
         ResolvedCdfLoad::LoadSlot { primary, blend: None } => reference.cdfs_for_slot(primary),
         ResolvedCdfLoad::LoadSlot { primary, blend: Some(blend) } => {
             let primary = reference.cdfs_for_slot(primary)?;
@@ -553,10 +553,9 @@ inter_fns! {
             Ok(Arc::new(cdfs))
         }
     };
-    fn primary_out_of_range(candidate: Option<&DecodePlannedObu>, offset: ByteOffset, index: u8, reference_count: usize) -> DecodeError =>
+    fn primary_out_of_range(ivf_frame_index: Option<usize>, offset: ByteOffset, index: u8, reference_count: usize) -> DecodeError =>
         malformed_frame_header(
-            offset, candidate.and_then(DecodePlannedObu::ivf_frame).map(DecodeIvfFrameContext::frame_index),
-            SPEC_HEADER_SEMANTICS,
+            offset, ivf_frame_index, SPEC_HEADER_SEMANTICS,
             format!("primary reference index {index} is outside the active {reference_count}-entry map"),
         );
     fn resolve_initial_frame_cdfs_reusing(
@@ -565,7 +564,7 @@ inter_fns! {
     ) -> Result<Arc<FrameCdfSubset>> => {
         let cdf_load = frame_cdf_load(core, sequence, reference);
         let blended = match cdf_load {
-            ResolvedCdfLoad::OutOfRangePrimary { index, reference_count } => return Err(primary_out_of_range(Some(candidate), offset, index, reference_count)),
+            ResolvedCdfLoad::OutOfRangePrimary { index, reference_count } => return Err(primary_out_of_range(candidate.ivf_frame_index(), offset, index, reference_count)),
             ResolvedCdfLoad::Default => None,
             ResolvedCdfLoad::LoadSlot { primary, blend: None } => return reference.cdfs_for_slot(primary),
             ResolvedCdfLoad::LoadSlot { primary, blend: Some(blend) } => Some((reference.cdfs_for_slot(primary)?, reference.cdfs_for_slot(blend)?)),

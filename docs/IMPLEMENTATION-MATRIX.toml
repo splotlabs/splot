@@ -14367,7 +14367,7 @@ diagnostics = []
 
 [[feature]]
 id = "DECODE-STREAM-STATE-PLANNER"
-name = "Parsed decode stream planner"
+name = "Decode stream traversal and layer selection"
 category = "infrastructure"
 kind = "infrastructure"
 spec_sections = ["5.2.1", "5.4.1", "6.2.2", "6.4.1", "7.1", "7.3", "7.4", "Annex F.3.2", "Annex F.3.3"]
@@ -14387,7 +14387,7 @@ module = "crates/splot-decode/src/bitstream/stream_plan.rs"
 change_id = "decode-stream-state-planner"
 owner = "decoder"
 risk = "medium"
-notes = "The planner retains source offsets and resolves operating points and layer dependencies. The decoder stores each extended layer separately. Each picture retains the atlas layout and segment associations that applied at decode time."
+notes = "Stream traversal retains source offsets and resolves operating points and layer dependencies. The decoder stores each extended layer separately. Each picture retains the atlas layout and segment associations that applied at decode time."
 
 [feature.status]
 mapped = "done"
@@ -14435,7 +14435,7 @@ diagnostics = ["decode/unsupported-feature"]
 
 [[feature]]
 id = "DECODE-BYTE-STREAM-PLANNER"
-name = "Byte-consuming decode stream planner"
+name = "Bounded decode input reader"
 category = "infrastructure"
 kind = "infrastructure"
 spec_sections = ["4.11.6", "Annex B.2", "Annex B.3", "5.2.1", "5.2.2", "5.3", "6.2.1", "6.2.2", "7.1", "7.3"]
@@ -14456,7 +14456,7 @@ module = "crates/splot-decode/src/bitstream/byte_stream.rs"
 change_id = "decode-byte-stream-planner"
 owner = "decoder"
 risk = "medium"
-notes = "The byte planner bounds input, OBU, IVF-record, and selected-frame counts while traversing Annex B or IVF. Complete empty records count toward limits; IVF dimensions/counts are advisory. Non-AV02 codecs are unsupported input, truncation is malformed, and reserved OBUs are counted before runtime no-op removal. Planning and downstream decode remain separate APIs."
+notes = "The reader bounds input, OBU, IVF-record, and selected-frame counts while traversing Annex B or IVF. Complete empty records count toward limits; IVF dimensions/counts are advisory. Non-AV02 codecs are unsupported input, truncation is malformed, and reserved OBUs are counted before runtime no-op removal."
 
 [feature.status]
 mapped = "done"
@@ -14474,9 +14474,8 @@ perf = "not-applicable"
 tests = [
     "crates/splot-decode/src/bitstream/byte_stream.rs::tests",
     "crates/splot-decode/src/bitstream/stream_plan/tests.rs::tests::non_base_temporal_filtering_limits_and_eof",
-    "crates/splot-decode/src/bitstream/stream_plan/tests.rs::tests::ivf_plan_warnings_malformed_and_error_precedence",
-    "crates/splot-decode/src/bitstream/stream_plan/tests.rs::tests::planner_limits_enforced_for_stream_and_bytes",
-    "crates/splot-decode/src/bitstream/stream_plan/tests.rs::tests::byte_planning_is_deterministic_across_thread_policies",
+    "crates/splot-decode/src/bitstream/stream_plan/tests.rs::tests::ivf_frame_context_malformed_input_and_error_precedence",
+    "crates/splot-decode/src/bitstream/stream_plan/tests.rs::tests::limits_enforced_for_annex_b_and_ivf",
     "crates/splot-decode/src/bitstream/stream_plan/tests.rs::tests::reserved_obus_and_frame_candidates_and_continuations",
     "crates/splot-decode/src/pipeline/mod_tests.rs::obu_limits_reserved_filtering_and_frame_unit_ordering",
     "crates/splot-decode/src/output/raw_tests.rs::advisory_ivf_metadata_and_empty_record_preserve_raw_output",
@@ -14487,7 +14486,6 @@ commands = [
     "cargo test -p splot-core annexb --locked",
     "cargo test -p splot-core ivf --locked",
     "cargo test -p splot-decode --locked",
-    "cargo check --manifest-path fuzz/Cargo.toml --bins",
     "cargo xtask check-dependency-direction",
     "cargo xtask check-concurrency-policy",
     "cargo xtask check-decoder-support",
@@ -14496,11 +14494,9 @@ fixtures = [
     "crates/splot-core/src/annexb.rs",
     "crates/splot-core/src/ivf.rs",
     "crates/splot-decode/src/bitstream/byte_stream.rs",
-    "crates/splot-decode/src/context.rs",
     "crates/splot-decode/src/bitstream/stream_plan/tests.rs",
     "tests/conformance/vectors/valid/syn-2frame-reserved-obu-64x64.ivf",
     "tests/conformance/vectors/valid/syn-ivf-advisory-empty-record-64x64.ivf",
-    "fuzz/fuzz_targets/decode_plan_bytes.rs",
 ]
 diagnostics = ["decode/unsupported-feature", "decode/malformed-source", "decode/resource-limit"]
 
@@ -14714,7 +14710,7 @@ perf = "not-applicable"
 [feature.proof]
 tests = [
     "crates/splot-decode/src/bitstream/tile_payload/derived_tests.rs::derived_boundary_rejections_limits_and_bru_gating",
-    "crates/splot-decode/src/bitstream/tile_payload/derived_tests.rs::derived_boundary_single_multi_ivf_parser_facts_and_determinism",
+    "crates/splot-decode/src/bitstream/tile_payload/derived_tests.rs::derived_boundary_single_multi_ivf_and_parser_facts",
 ]
 commands = [
     "cargo test -p splot-core frame_header_core --locked",
@@ -16985,7 +16981,7 @@ avm_diff = "done"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-decode/src/prediction/inter/tests/header_state.rs::complete_intra_only_tile_group_is_admitted_for_regular_and_leading_carriers", "crates/splot-decode/src/prediction/inter/tests/header_state.rs::contradictory_intra_only_tile_group_state_is_typed", "crates/splot-decode/src/prediction/inter/tests/header_state.rs::truncated_inter_header_regions_are_malformed_source_diagnostics", "crates/splot-decode/src/prediction/inter/tests/header_state.rs::intra_only_tile_group_never_enters_split_inter_walk", "crates/splot-decode/src/bitstream/tile_payload/derived_tests.rs::derived_boundary_single_multi_ivf_parser_facts_and_determinism", "crates/splot-decode/src/output/raw.rs::tests::intra_only_tile_group_fixture_matches_exact_raw_bytes", "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest"]
+tests = ["crates/splot-decode/src/prediction/inter/tests/header_state.rs::complete_intra_only_tile_group_is_admitted_for_regular_and_leading_carriers", "crates/splot-decode/src/prediction/inter/tests/header_state.rs::contradictory_intra_only_tile_group_state_is_typed", "crates/splot-decode/src/prediction/inter/tests/header_state.rs::truncated_inter_header_regions_are_malformed_source_diagnostics", "crates/splot-decode/src/prediction/inter/tests/header_state.rs::intra_only_tile_group_never_enters_split_inter_walk", "crates/splot-decode/src/bitstream/tile_payload/derived_tests.rs::derived_boundary_single_multi_ivf_and_parser_facts", "crates/splot-decode/src/output/raw.rs::tests::intra_only_tile_group_fixture_matches_exact_raw_bytes", "crates/splot-cli/tests/decoder_oracle.rs::decoder_oracle_corpus_matches_manifest"]
 commands = ["cargo test -p splot-decode intra_only --locked", "cargo xtask conformance", "cargo xtask decoder-fixtures verify", "cargo test -p splot-cli --test decoder_oracle --locked", "cargo xtask check-decoder-support", "cargo xtask check-feature-status"]
 fixtures = ["tests/conformance/vectors/valid/syn-2frame-intra-only-mono-16x16-q255.ivf"]
 diagnostics = ["decode/malformed-source"]

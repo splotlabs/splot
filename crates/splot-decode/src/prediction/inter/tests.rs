@@ -20,10 +20,8 @@ use crate::pipeline::{
     PipelineDecodedFrame, decode_frames_from_plan, decode_frames_from_plan_on_threads,
 };
 use crate::reference::buffer::RefSlots;
-use crate::{
-    DecodeContext, DecodeLimitName, DecodeLimitThreshold, DecodeLimits, DecodeOptions,
-    DecodeStreamPlan,
-};
+use crate::test_support::frame_candidates;
+use crate::{DecodeLimitName, DecodeLimitThreshold, DecodeLimits, DecodeOptions, DecodePlannedObu};
 use splot_core::headers::frame::{
     FrameHeaderCore, FrameHeaderParseStatus, FrameType, QuantizationParams, RefIdxBuf,
     RefSlotFacts, RefSlotState, ReferenceHeaderState, TipFrameMode,
@@ -79,7 +77,6 @@ fixtures! {
 const FLAT_YUV: (u8, u8, u8) = (100, 120, 130);
 
 helpers! {
-    fn plan_fixture(bytes: &[u8], options: &DecodeOptions) -> DecodeStreamPlan { DecodeContext::plan_bytes(bytes, *options).expect("plan") }
     pub(super) fn decode_fixture(bytes: &[u8]) -> Vec<PipelineDecodedFrame> { decode_fixture_on_threads(bytes, 1) }
     fn decode_fixture_on_threads(bytes: &[u8], threads: usize) -> Vec<PipelineDecodedFrame> {
         decode_frames_from_plan_on_threads(bytes, &DecodeOptions::default(), threads).expect("decode")
@@ -137,19 +134,18 @@ helpers! {
     struct InterFixture<'a> {
         sequence: SequenceHeader,
         core: FrameHeaderCore,
-        candidate: &'a crate::DecodePlannedObu,
+        candidate: &'a DecodePlannedObu,
         envelope: splot_core::annexb::ObuEnvelope<'a>,
         state: super::InterReferenceState<u8>,
     }
     fn parse_inter_fixture<'a>(
-        bytes: &[u8], options: &DecodeOptions, plan: &'a DecodeStreamPlan,
+        bytes: &[u8], options: &DecodeOptions, candidates: &'a [DecodePlannedObu],
         parsed: &'a ParsedIvfBitstream<'a>, key_obus: &[splot_core::annexb::ObuEnvelope<'_>],
     ) -> Result<InterFixture<'a>> {
         use crate::pipeline as pl;
         let [_, seq_env, key_env] = pl::require_minimal_obu_order(key_obus)?;
         let sequence = pl::parse_sequence(seq_env)?;
-        let mut cands = plan.frame_candidates_all();
-        let key_cand = cands.next().unwrap();
+        let [key_cand, inter_cand, ..] = candidates else { panic!("inter fixture has two frames"); };
         let rate = pl::PipelineFrameRate::from_ivf_header(parsed.header.unwrap());
         let key_frame = pl::decode_key_frame(bytes, options, key_cand, key_env, &sequence, rate, None)?;
         let key_core = pl::parse_frame_core(key_env, &sequence)?;
@@ -158,7 +154,6 @@ helpers! {
         let hdr = key_env.header;
         let upd = pl::frame_ref_update_from_core(&key_core, key_env.offset, hdr.embedded_layer_id, hdr.temporal_layer_id)?;
         ref_buf.update(0, &upd, pl::is_key_or_switch(&key_core));
-        let inter_cand = cands.next().unwrap();
         let inter_frame = parsed.frames.iter().find(|f| f.obus.iter().any(|o| o.offset == inter_cand.offset())).unwrap();
         let pos = pl::frame_position(&inter_frame.obus, inter_cand)?;
         let prefix = pl::frame_prefix(&inter_frame.obus, pos)?;
@@ -170,8 +165,8 @@ helpers! {
     }
     fn decode_inter_frame_after_core_mutation(bytes: &[u8], mutate: impl FnOnce(&mut FrameHeaderCore)) -> Result<SharedFrame<u8>> {
         let opts = DecodeOptions::default();
-        let (plan, parsed) = (plan_fixture(bytes, &opts), parse_ivf_fixture(bytes, "inter"));
-        let mut fx = parse_inter_fixture(bytes, &opts, &plan, &parsed, &parsed.frames[0].obus)?;
+        let (candidates, parsed) = (frame_candidates(bytes, &opts)?, parse_ivf_fixture(bytes, "inter"));
+        let mut fx = parse_inter_fixture(bytes, &opts, &candidates, &parsed, &parsed.frames[0].obus)?;
         mutate(&mut fx.core);
         super::validate_inter_frame_core(&fx.core, &fx.sequence)?;
         let mut products = super::FrameProductWriters::fresh().unwrap();
@@ -191,8 +186,8 @@ helpers! {
     }
     pub(super) fn parse_inter_core_for_validation(bytes: &[u8]) -> Result<(SequenceHeader, FrameHeaderCore, ByteOffset)> {
         let opts = DecodeOptions::default();
-        let (plan, parsed) = (plan_fixture(bytes, &opts), parse_ivf_fixture(bytes, "inter"));
-        let fx = parse_inter_fixture(bytes, &opts, &plan, &parsed, &parsed.frames[0].obus[..3])?;
+        let (candidates, parsed) = (frame_candidates(bytes, &opts)?, parse_ivf_fixture(bytes, "inter"));
+        let fx = parse_inter_fixture(bytes, &opts, &candidates, &parsed, &parsed.frames[0].obus[..3])?;
         Ok((fx.sequence, fx.core, fx.envelope.offset))
     }
     fn unsupported_reason(err: &DecodeError) -> &'static str {
@@ -237,7 +232,7 @@ helpers! {
         let recs = [(key.frame.pts, key.frame.payload), (first.frame.pts, &p), (last.frame.pts, last.frame.payload)];
         let repacked = repack_multiref(hdr, &recs);
         let opts = DecodeOptions::default();
-        assert_eq!(plan_fixture(&repacked, &opts).frame_candidate_count(), 3);
+        assert_eq!(frame_candidates(&repacked, &opts).unwrap().len(), 3);
         assert_eq!(unsupported_reason(&decode_frames_from_plan(&repacked, &opts).unwrap_err()), "unexpected_inter_obu_order");
     }
     fn assert_multiref_limit(limits: DecodeLimits, name: DecodeLimitName, actual: u64, max: u64) {
@@ -420,7 +415,7 @@ test_fns! {
     }
     fn opfl_refine_all_fixture_rejects_truncated_payload() {
         let t = &OPFL_REFINE_ALL_FIXTURE[..OPFL_REFINE_ALL_FIXTURE.len() - 1];
-        assert!(matches!(DecodeContext::plan_bytes(t, DecodeOptions::default()), Err(DecodeError::MalformedSource { .. })));
+        assert!(matches!(decode_frames_from_plan(t, &DecodeOptions::default()), Err(DecodeError::MalformedSource { .. })));
     }
     fn choose_primary_ref_frame_skips_non_inter_slots() {
         for (is_i, exp) in [(false, 7), (true, 0)] {
@@ -510,7 +505,7 @@ test_fns! {
         let with_tail = [base[0], base[1], base[2], base[3], (4, multiref_seq(&key))];
         for recs in [base.as_slice(), with_tail.as_slice()] {
             let repacked = repack_multiref(hdr, recs);
-            assert_eq!(plan_fixture(&repacked, &opts).frame_candidate_count(), 4);
+            assert_eq!(frame_candidates(&repacked, &opts).unwrap().len(), 4);
             decode_frames_from_plan(&repacked, &opts).unwrap();
         }
     }

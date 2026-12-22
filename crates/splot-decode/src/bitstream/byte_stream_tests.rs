@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
-use crate::{DecodeLimitThreshold, DecodeSourceIssueKind, DecodeUnsupportedReason};
+use crate::{DecodeLimitThreshold, DecodeOptions};
 use splot_core::ivf::{IvfHeader, write_ivf_frame, write_ivf_header};
 
 macro_rules! eqs { ($($a:expr => $b:expr);* $(;)?) => { $(assert_eq!($a, $b);)* }; }
@@ -59,18 +59,6 @@ fn ivf_annex_b_unit_reading_limits_and_scratch_trimming() {
     let ivf_in = ivf(&[(0, &[1, 8, 1, 4])]);
     for bytes in [ivf_in.as_slice(), &[1, 8, 5, 16][..]] {
         ok! { matches!(units(bytes, &lim_b).unwrap_err(), DecodeError::Limit { source } if source.name() == DecodeLimitName::MaxInputBytes); }
-    }
-    let lim_obu = lim_o(|l| l.with_max_obus(max(1)));
-    let lim_fr = lim_o(|l| l.with_max_frames_to_decode(max(1)));
-    ok! {
-        matches!(plan_byte_stream(&[1, 8, 5, 16], &lim_obu).unwrap_err(), DecodeError::Limit { source } if source.name() == DecodeLimitName::MaxObus);
-        matches!(plan_byte_stream(&[2, 0xD0, 3, 1, 8], &lim_obu).unwrap_err(), DecodeError::UnsupportedStructure { unsupported } if unsupported.reason() == DecodeUnsupportedReason::InvalidLayerScope);
-    }
-    for bytes in [[1, 0x14, 5, 0x10], [1, 0x1D, 5, 0x10]] {
-        ok! { matches!(plan_byte_stream(&bytes, &def).unwrap_err(), DecodeError::MalformedSource { issue } if issue.kind() == DecodeSourceIssueKind::AnnexBParseError); }
-    }
-    for bytes in [&[1, 0x10, 1, 0x10, 5, 0x10][..], &[1, 0x10, 1, 0x38]] {
-        ok! { matches!(plan_byte_stream(bytes, &lim_fr).unwrap_err(), DecodeError::Limit { source } if source.name() == DecodeLimitName::MaxFramesToDecode); }
     }
     let (kf, sm, md) = (
         vec![0xAA; 512 * 1024],
