@@ -238,6 +238,31 @@ fn decode_hash_and_null_reject_an_output_path() {
     }
     assert_eq!(out_p.read(), b"output sentinel");
 }
+#[cfg(unix)]
+#[test]
+fn decode_writes_through_a_symlink_and_keeps_the_file_mode() {
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
+    let (dir, other) = (Tmp::dir("symlink"), Tmp::dir("symlink-target"));
+    let v = conformance_vector("syn-flat-intra-64x64-minimal.ivf");
+    let (link, target) = (dir.join("out.raw"), other.join("target.raw"));
+    std::fs::write(&target, b"old").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+    symlink(&target, &link).unwrap();
+    let decode = || {
+        run_flags(
+            &["decode", v.to_str().unwrap(), "-o", link.to_str().unwrap()],
+            "--output-format raw",
+        )
+    };
+    assert_eq!(decode().status.code(), Some(0));
+    let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+    assert!(link.is_symlink() && mode & 0o7777 == 0o640);
+    assert_eq!(std::fs::read(&target).unwrap().len(), 64 * 64 * 3 / 2);
+    assert!(read_dir_names(&dir).len() == 1 && read_dir_names(&other).len() == 1);
+    std::fs::remove_file(&target).unwrap();
+    assert_eq!(decode().status.code(), Some(1));
+    assert!(link.is_symlink() && read_dir_names(&other).is_empty());
+}
 #[test]
 fn decode_null_output_format_reports_its_diagnostic_mode() {
     let out = dec(
