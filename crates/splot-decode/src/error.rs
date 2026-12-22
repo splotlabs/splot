@@ -117,13 +117,7 @@ pub_enums! {
     /// Stable decode output operation that failed.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     #[non_exhaustive]
-    pub enum DecodeOutputOperation {
-        SerializeY4m, WriteY4mStream, WriteRawStream, ResolveY4mOutputPath, ResolveRawOutputPath,
-        CreateY4mTempFile, CreateRawTempFile, WriteY4mTempFile, WriteRawTempFile,
-        FlushY4mTempFile, FlushRawTempFile, SyncY4mTempFile, SyncRawTempFile,
-        RenameY4mOutput, RenameRawOutput, SyncY4mOutputDirectory, SyncRawOutputDirectory,
-        CleanupY4mTempFile, CleanupRawTempFile,
-    }
+    pub enum DecodeOutputOperation { SerializeY4m, WriteY4mStream, WriteRawStream }
     /// Output serialization or caller-writer failure from a decode API.
     #[derive(Debug, thiserror::Error)]
     #[non_exhaustive]
@@ -171,15 +165,7 @@ impl fmt::Display for DecodeUnsupportedFeature {
 }
 crate::impl_reason_labels!(pub DecodeOutputOperation {
     SerializeY4m => "serialize_y4m", WriteY4mStream => "write_y4m_stream",
-    WriteRawStream => "write_raw_stream", ResolveY4mOutputPath => "resolve_y4m_output_path",
-    ResolveRawOutputPath => "resolve_raw_output_path", CreateY4mTempFile => "create_y4m_temp_file",
-    CreateRawTempFile => "create_raw_temp_file", WriteY4mTempFile => "write_y4m_temp_file",
-    WriteRawTempFile => "write_raw_temp_file", FlushY4mTempFile => "flush_y4m_temp_file",
-    FlushRawTempFile => "flush_raw_temp_file", SyncY4mTempFile => "sync_y4m_temp_file",
-    SyncRawTempFile => "sync_raw_temp_file", RenameY4mOutput => "rename_y4m_output",
-    RenameRawOutput => "rename_raw_output", SyncY4mOutputDirectory => "sync_y4m_output_directory",
-    SyncRawOutputDirectory => "sync_raw_output_directory", CleanupY4mTempFile => "cleanup_y4m_temp_file",
-    CleanupRawTempFile => "cleanup_raw_temp_file",
+    WriteRawStream => "write_raw_stream",
 });
 impl fmt::Display for DecodeOutputOperation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

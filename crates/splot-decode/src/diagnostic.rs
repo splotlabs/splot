@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Library-owned diagnostic adaptation for decode planner results.
+//! Library-owned diagnostic adaptation for decode results.
 
 use crate::{
     DecodeDiagnostic, DecodeError as E, DecodeLimitName, DecodeSeverity,
@@ -35,7 +35,7 @@ pub_structs! {
         pub limit_name: &'static str, pub limit: Option<u64>, pub actual: Option<u64>,
         pub unit: &'static str, pub byte_offset: Option<u64>, pub bit_offset: Option<u64>,
     }
-    /// Details for planner-level `decode/unsupported-feature`.
+    /// Details for structure-level `decode/unsupported-feature`.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct DecodeUnsupportedStructureDetails {
         pub unsupported_reason: &'static str, pub obu_type: &'static str, pub byte_offset: u64,
@@ -106,18 +106,23 @@ impl DecodeDiagnosticReport {
                         unsupported_reason: u.reason(), byte_offset: u.byte_offset().map(splot_core::span::ByteOffset::get),
                     }),
                 ),
-                E::Output { source } => (
-                    OUTPUT_ERROR_RULE_ID, None, "decode output could not be serialized or written.",
-                    D::OutputError(DecodeOutputErrorDetails {
-                        operation: source.operation().as_str(), source_kind: source.source_kind(), source_message: source.source_message(),
-                    }),
-                ),
+                E::Output { source } => return Some(Self::output_error(DecodeOutputErrorDetails {
+                    operation: source.operation().as_str(), source_kind: source.source_kind(), source_message: source.source_message(),
+                })),
                 E::Pool { .. } | E::QueueReservation { .. } | E::HeaderState { .. } | E::Reconstruction { .. }
                 | E::ReferenceState { .. } | E::Input { .. } | E::State { .. } | E::UnsupportedBackend { .. }
                 | E::InvalidTemporalSelection { .. } | E::InvalidEmbeddedSelection { .. }
                 | E::InvalidExtendedSelection { .. } | E::InvalidOperatingPointSelection { .. } => return None,
             };
             Some(Self { diagnostic: DecodeDiagnostic { rule_id, severity: DecodeSeverity::Error, spec_section, message }, details })
+        }
+        /// Reports a failed output operation of the decoder or of its caller, for example the creation of the output file.
+        #[must_use]
+        pub fn output_error(details: DecodeOutputErrorDetails) -> Self => {
+            Self {
+                diagnostic: DecodeDiagnostic { rule_id: OUTPUT_ERROR_RULE_ID, severity: DecodeSeverity::Error, spec_section: None, message: "decode output could not be serialized or written." },
+                details: D::OutputError(details),
+            }
         }
     }
 }

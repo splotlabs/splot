@@ -20,7 +20,7 @@ use splot_core::span::ByteOffset;
 use splot_core::stream_reader::DEFAULT_MAX_UNIT_BYTES;
 use splot_decode::{
     DecodeContext, DecodeDiagnosticDetails, DecodeDiagnosticReport, DecodeError, DecodeOptions,
-    DecodeOutputError, DecodeOutputOperation, DecodeRuntimeConfig, EmbeddedLayerId,
+    DecodeOutputError, DecodeOutputErrorDetails, DecodeRuntimeConfig, EmbeddedLayerId,
     EmbeddedLayerSelection, ExtendedLayerId, ExtendedLayerSelection, ExternalAtlases,
     OperatingPointSelection, TemporalLayerId, TemporalLayerSelection, Y4mFrameRate,
 };
@@ -344,19 +344,21 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
     }
     let output = args.output.as_deref();
     let result = match (fmt, output) {
-        (DecodeOutputFormat::Null, _) => ctx.decode_discard_reader(input, options),
+        (DecodeOutputFormat::Null, _) => ctx
+            .decode_discard_reader(input, options)
+            .map_err(RunError::Decode),
         (DecodeOutputFormat::Hash, _) => {
             match ctx.decode_frame_report_reader(input, options, hash::digest) {
                 Ok(report) => {
                     hash::render(&report, args.json)?;
                     return Ok(ExitCode::SUCCESS);
                 }
-                Err(error) => Err(error),
+                Err(error) => Err(RunError::Decode(error)),
             }
         }
-        (DecodeOutputFormat::Raw, Some(p)) if cfg!(unix) && p == Path::new("/dev/null") => {
-            ctx.decode_discard_reader(input, options)
-        }
+        (DecodeOutputFormat::Raw, Some(p)) if cfg!(unix) && p == Path::new("/dev/null") => ctx
+            .decode_discard_reader(input, options)
+            .map_err(RunError::Decode),
         (DecodeOutputFormat::Raw, Some(p)) => {
             publish_output(p, 1, &options, |w, o| ctx.decode_raw_reader(input, o, w))
         }
@@ -371,12 +373,19 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     };
     let report = match &error {
-        DecodeError::Input { source } => anyhow::bail!(
+        RunError::Decode(DecodeError::Input { source }) => anyhow::bail!(
             "failed to read input file: {}: {source}",
             args.input.display()
         ),
-        _ => DecodeDiagnosticReport::from_decode_error(&error)
+        RunError::Decode(error) => DecodeDiagnosticReport::from_decode_error(error)
             .ok_or_else(|| anyhow::anyhow!("failed to plan decode input: {error}"))?,
+        RunError::OutputFile(error) => {
+            DecodeDiagnosticReport::output_error(DecodeOutputErrorDetails {
+                operation: error.operation,
+                source_kind: "io",
+                source_message: error.source.to_string(),
+            })
+        }
     };
     if args.json {
         let to_err = matches!(fmt, DecodeOutputFormat::Y4m | DecodeOutputFormat::Raw)
@@ -396,28 +405,58 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
     Ok(ExitCode::from(1))
 }
 
-fn artifact_op(a: usize, op: usize) -> DecodeOutputOperation {
-    use DecodeOutputOperation as D;
-    const OPS: [[D; 8]; 2] = [
+/// A failed operation on the output file.
+#[derive(Debug)]
+struct OutputFileError {
+    operation: &'static str,
+    source: io::Error,
+}
+
+impl core::fmt::Display for OutputFileError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let (operation, source) = (self.operation, &self.source);
+        write!(f, "decode output failed: {operation} failed: {source}")
+    }
+}
+
+impl core::error::Error for OutputFileError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+enum RunError {
+    Decode(DecodeError),
+    OutputFile(OutputFileError),
+}
+
+impl From<OutputFileError> for RunError {
+    fn from(error: OutputFileError) -> Self {
+        Self::OutputFile(error)
+    }
+}
+
+fn artifact_op(a: usize, op: usize) -> &'static str {
+    const OPS: [[&str; 8]; 2] = [
         [
-            D::WriteY4mStream,
-            D::ResolveY4mOutputPath,
-            D::CreateY4mTempFile,
-            D::WriteY4mTempFile,
-            D::FlushY4mTempFile,
-            D::SyncY4mTempFile,
-            D::RenameY4mOutput,
-            D::CleanupY4mTempFile,
+            "write_y4m_stream",
+            "resolve_y4m_output_path",
+            "create_y4m_temp_file",
+            "write_y4m_temp_file",
+            "flush_y4m_temp_file",
+            "sync_y4m_temp_file",
+            "rename_y4m_output",
+            "cleanup_y4m_temp_file",
         ],
         [
-            D::WriteRawStream,
-            D::ResolveRawOutputPath,
-            D::CreateRawTempFile,
-            D::WriteRawTempFile,
-            D::FlushRawTempFile,
-            D::SyncRawTempFile,
-            D::RenameRawOutput,
-            D::CleanupRawTempFile,
+            "write_raw_stream",
+            "resolve_raw_output_path",
+            "create_raw_temp_file",
+            "write_raw_temp_file",
+            "flush_raw_temp_file",
+            "sync_raw_temp_file",
+            "rename_raw_output",
+            "cleanup_raw_temp_file",
         ],
     ];
     OPS[a][op]
@@ -431,12 +470,21 @@ fn publish_output(
         &mut (dyn io::Write + Send),
         DecodeOptions,
     ) -> core::result::Result<(), DecodeError>,
-) -> core::result::Result<(), DecodeError> {
+) -> core::result::Result<(), RunError> {
     publish_output_with(
         path,
         artifact,
-        |w, indep| write(w, options.with_independent_input(indep)),
-        |e| matches!(e, DecodeError::Output { source: DecodeOutputError::Io { source, .. } } if source.kind() == io::ErrorKind::BrokenPipe),
+        |w, indep| write(w, options.with_independent_input(indep)).map_err(RunError::Decode),
+        |e| {
+            let source = match e {
+                RunError::OutputFile(e) => &e.source,
+                RunError::Decode(DecodeError::Output {
+                    source: DecodeOutputError::Io { source, .. },
+                }) => source,
+                RunError::Decode(_) => return false,
+            };
+            source.kind() == io::ErrorKind::BrokenPipe
+        },
     )
 }
 
@@ -457,7 +505,7 @@ pub(super) fn publish_composite(
     )
 }
 
-fn publish_output_with<E: From<DecodeError>>(
+fn publish_output_with<E: From<OutputFileError>>(
     path: &Path,
     artifact: usize,
     write: impl FnOnce(&mut (dyn io::Write + Send), bool) -> Result<(), E>,
@@ -510,11 +558,11 @@ struct AtomicOutput<'a> {
     final_name: &'a OsStr,
     artifact: usize,
     temp: Option<(BufWriter<File>, PathBuf)>,
-    write_error: Option<DecodeError>,
+    write_error: Option<OutputFileError>,
 }
 
 impl AtomicOutput<'_> {
-    fn create_temp(&self) -> Result<(BufWriter<File>, PathBuf), DecodeError> {
+    fn create_temp(&self) -> Result<(BufWriter<File>, PathBuf), OutputFileError> {
         let (nonce, (temp_label, path_name)) = (
             OUTPUT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed),
             [("y4m", "Y4M"), ("raw", "raw")][self.artifact],
@@ -546,7 +594,7 @@ impl AtomicOutput<'_> {
             }),
         ))
     }
-    fn open(&mut self) -> Result<&mut BufWriter<File>, DecodeError> {
+    fn open(&mut self) -> Result<&mut BufWriter<File>, OutputFileError> {
         let (file, _) = match self.temp {
             Some(ref mut t) => t,
             None => self.temp.insert(self.create_temp()?),
@@ -567,7 +615,7 @@ impl AtomicOutput<'_> {
                 io::Error::other(msg)
             })
     }
-    fn finish(self) -> Result<(), DecodeError> {
+    fn finish(self) -> Result<(), OutputFileError> {
         let (mut file, path) = match self.temp {
             Some(t) => t,
             None => self.create_temp()?,
@@ -602,7 +650,7 @@ impl io::Write for AtomicOutput<'_> {
     }
 }
 
-fn write_stream_output<E: From<DecodeError>>(
+fn write_stream_output<E: From<OutputFileError>>(
     output: impl io::Write + Send,
     artifact: usize,
     write: impl FnOnce(&mut (dyn io::Write + Send), bool) -> Result<(), E>,
@@ -622,7 +670,7 @@ fn is_stdout_path(path: &Path) -> bool {
     matches!(path.to_str(), Some("-" | "/dev/stdout"))
 }
 
-fn cleanup_temp_file<E: From<DecodeError>>(path: &Path, a: usize, err: E) -> E {
+fn cleanup_temp_file<E: From<OutputFileError>>(path: &Path, a: usize, err: E) -> E {
     match fs::remove_file(path) {
         Ok(()) => err,
         Err(s) if s.kind() == io::ErrorKind::NotFound => err,
@@ -630,8 +678,8 @@ fn cleanup_temp_file<E: From<DecodeError>>(path: &Path, a: usize, err: E) -> E {
     }
 }
 
-fn output_io(op: DecodeOutputOperation, source: io::Error) -> DecodeError {
-    DecodeOutputError::io(op, source).into()
+fn output_io(operation: &'static str, source: io::Error) -> OutputFileError {
+    OutputFileError { operation, source }
 }
 
 pub(super) fn read_external_atlases(paths: &[PathBuf]) -> Result<ExternalAtlases> {
