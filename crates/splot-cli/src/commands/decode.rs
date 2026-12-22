@@ -69,7 +69,7 @@ pub(crate) struct DecodeArgs {
     external_atlas: Vec<PathBuf>,
     /// Input AV2 bitstream.
     input: PathBuf,
-    /// Output path for the selected artifact; `-` writes to stdout.
+    /// Output path for the Y4M or raw artifact; `-` writes to stdout.
     #[arg(short = 'o', long, required_unless_present = "output_format")]
     output: Option<PathBuf>,
     /// Override the Y4M frame rate as `NUM:DEN`; required for raw Annex B Y4M output.
@@ -312,6 +312,9 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
     let fmt = args.output_format.unwrap_or(DecodeOutputFormat::Y4m);
     if args.frame_rate.is_some() && fmt != DecodeOutputFormat::Y4m {
         anyhow::bail!("--frame-rate is only valid with Y4M output");
+    }
+    if args.output.is_some() && matches!(fmt, DecodeOutputFormat::Hash | DecodeOutputFormat::Null) {
+        anyhow::bail!("-o cannot be used with hash or null");
     }
     let options = DecodeOptions::default()
         .with_output_frame_limit(args.limit)
