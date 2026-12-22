@@ -22,7 +22,7 @@ use splot_parallel::WorkerPool;
 use crate::config::Config;
 use crate::frame::SourceFrame;
 use crate::hme::{self, FrameMotion, Plane, Pyramid};
-use crate::kernels::motion::Motion;
+use crate::kernels::motion::{Motion, sad8x8};
 use crate::kernels::{BlockDims, kernels};
 use crate::preset::PresetParams;
 
@@ -523,69 +523,46 @@ impl Lookahead {
             let mut out: Vec<BlockMotion> = Vec::with_capacity(self.cols);
             for col in 0..self.cols {
                 let at = ((col * BLOCK) as i32, (row * BLOCK) as i32);
-                if self.fast_analysis {
-                    let chosen = blocks
-                        .get(row * stride + col)
-                        .filter(|f| f.sad != u32::MAX)
-                        .and_then(|f| {
-                            let mv = scaled(f);
+                let parent = blocks.get(row * stride + col);
+                let cost = if self.fast_analysis {
+                    parent.filter(|f| f.sad != u32::MAX).and_then(|f| {
+                        let mv = scaled(f);
+                        let src = planes.0.block(at.0, at.1, BLOCK, BLOCK)?;
+                        let pred = planes.1.block(at.0 + mv[0], at.1 + mv[1], BLOCK, BLOCK)?;
+                        let [sad] = sad8x8((src, planes.0.stride), (pred, planes.1.stride), [0]);
+                        Some((sad + (sad >> 2), mv))
+                    })
+                } else {
+                    let sub =
+                        |i: usize| sub_blocks.get((2 * row + i / 2) * sub_stride + 2 * col + i % 2);
+                    let found = [parent].into_iter().chain((0..4).map(sub));
+                    let left = (col > 0)
+                        .then(|| out[out.len() - 1].mv)
+                        .map(|(x, y)| [x, y]);
+                    let (mut centres, mut count) = ([[0; 2]; 6], 0);
+                    for centre in found.flatten().map(scaled).chain(left) {
+                        if !centres[..count].contains(&centre) {
+                            centres[count] = centre;
+                            count += 1;
+                        }
+                    }
+                    centres[..count]
+                        .iter()
+                        .filter_map(|&centre| hme::best_near(planes, at, centre))
+                        .min_by_key(|&(sad, _)| sad)
+                        .and_then(|(_, mv)| {
                             let source = planes.0.block8(at.0, at.1)?;
                             let prediction = planes.1.block8(at.0 + mv[0], at.1 + mv[1])?;
-                            let sad = kernels().sad(
+                            let satd = kernels().satd(
                                 &source,
                                 BLOCK,
                                 &prediction,
                                 BLOCK,
                                 BlockDims::SQUARE_8,
                             );
-                            let cost = sad.saturating_add(sad >> 2);
-                            Some((cost, mv))
-                        });
-                    out.push(chosen.map_or(
-                        BlockMotion {
-                            cost: u32::MAX,
-                            mv: (0, 0),
-                        },
-                        |(cost, mv)| BlockMotion {
-                            cost,
-                            mv: (mv[0], mv[1]),
-                        },
-                    ));
-                    continue;
-                }
-                let sub =
-                    |i: usize| sub_blocks.get((2 * row + i / 2) * sub_stride + 2 * col + i % 2);
-                let found = [blocks.get(row * stride + col)]
-                    .into_iter()
-                    .chain((0..4).map(sub));
-                let left = (col > 0)
-                    .then(|| out[out.len() - 1].mv)
-                    .map(|(x, y)| [x, y]);
-                let (mut centres, mut count) = ([[0; 2]; 6], 0);
-                for centre in found.flatten().map(scaled).chain(left) {
-                    if !centres[..count].contains(&centre) {
-                        centres[count] = centre;
-                        count += 1;
-                    }
-                }
-                let mut chosen: Option<(u32, [i32; 2])> = None;
-                for &centre in &centres[..count] {
-                    if let Some(near) = hme::best_near(planes, at, centre)
-                        && chosen.is_none_or(|(sad, _)| near.0 < sad)
-                    {
-                        chosen = Some(near);
-                    }
-                }
-                let cost = chosen.and_then(|(sad, mv)| {
-                    if self.fast_analysis {
-                        return Some((sad, mv));
-                    }
-                    let source = planes.0.block8(at.0, at.1)?;
-                    let prediction = planes.1.block8(at.0 + mv[0], at.1 + mv[1])?;
-                    let satd =
-                        kernels().satd(&source, BLOCK, &prediction, BLOCK, BlockDims::SQUARE_8);
-                    Some((u32::try_from(satd).unwrap_or(u32::MAX), mv))
-                });
+                            Some((u32::try_from(satd).unwrap_or(u32::MAX), mv))
+                        })
+                };
                 out.push(cost.map_or(
                     BlockMotion {
                         cost: u32::MAX,
