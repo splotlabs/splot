@@ -79,13 +79,8 @@ fn output_adapters_and_bitstream_fixtures_enforce_pipeline_contracts() {
     let off = ivf.frames.iter().flat_map(|f| &f.obus).find(|o| o.header.obu_type == ObuType::ContentInterpretation).unwrap().payload_offset().get() as usize;
     bytes[off] |= 0b01;
     let (ctx, opts) = (ctx1(), DecodeOptions::default());
-    for res in [
-        ctx.decode_frame_report_bytes(&bytes, opts, picture_digest).map(drop),
-        ctx.decode_raw_bytes(&bytes, opts, Vec::new()),
-        ctx.decode_y4m_bytes(&bytes, opts, Vec::new()),
-    ] {
-        assert_eq!(refusal(res), Some((true, "content_interpretation_reserved_bits")));
-    }
+    let y4m = |bytes| { let mut out = Vec::new(); ctx.decode_y4m_bytes(bytes, opts, &mut out).map(|()| out) };
+    assert_eq!(y4m(&bytes).unwrap(), y4m(OUTPUT_CI).unwrap());
 
     assert_eq!(DecodeContext::plan_bytes(MULTI_TG, opts).unwrap().frame_candidate_count(), 1);
     let PipelineDecodedFrame::Eight(f) = decode_frame_from_plan(MULTI_TG, &opts).unwrap() else { panic!("expected 8-bit"); };

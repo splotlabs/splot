@@ -76,9 +76,6 @@ impl FrameOutputEffects {
             if denominator == 0 { fallback } else { PipelineFrameRate { numerator: timing.time_scale, denominator } }
         };
         pub(crate) fn validate_for_output(&self) -> Result<()> => {
-            if self.content_interpretation.is_some_and(|c| c.reserved_2bit != 0) {
-                return Err(nonconforming("content_interpretation_reserved_bits", None, "content interpretation reserved bits must be zero", "6.14"));
-            }
             if self.metadata.iter().any(|u| !type_matches_payload(u.metadata_type, &u.payload)) {
                 return Err(invariant("an attached metadata payload does not match its metadata_type"));
             }
