@@ -36,7 +36,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use parking_lot::Mutex;
-use splot_core::obu::ObuHeader;
+use splot_core::{obu::ObuHeader, simd::SimdBackend};
 use splot_recon::{BitDepth, PlaneId, PlaneRect};
 
 use crate::bitstream::tile_payload::{DecodeBlockFrontier, TilePartitionCall};
@@ -178,7 +178,7 @@ pub_structs! {
         reports: VecDeque<BlockEvidenceReport>, last_report: Option<BlockEvidenceReport>,
     }
     pub(crate) struct BlockEvidenceState {
-        request: BlockEvidenceRequest, state: Mutex<CaptureState>, stopped: AtomicBool,
+        request: BlockEvidenceRequest, backend: SimdBackend, state: Mutex<CaptureState>, stopped: AtomicBool,
     }
     #[derive(Clone)]
     pub(crate) struct BlockEvidenceRecorder {
@@ -233,9 +233,9 @@ impl BlockEvidenceCapture {
 }
 impl BlockEvidenceState {
     def_fns! {
-        pub(crate) fn new(request: BlockEvidenceRequest) -> Self => {
+        pub(crate) fn new(request: BlockEvidenceRequest, backend: SimdBackend) -> Self => {
             let state = CaptureState { remaining_events: request.max_events, remaining_bytes: request.max_bytes, ..CaptureState::default() };
-            Self { request, state: Mutex::new(state), stopped: AtomicBool::new(false) }
+            Self { request, backend, state: Mutex::new(state), stopped: AtomicBool::new(false) }
         };
         fn cancelled(&self) -> bool => self.request.cancelled.as_ref().is_some_and(|check| check());
         fn mark_stopped(&self, state: &mut CaptureState, status: BlockEvidenceStatus) => {
@@ -352,7 +352,7 @@ impl BlockEvidenceState {
                 let first = if coefficients.is_some() || self.request.frame_limit != NonZeroUsize::MIN { 1 } else { 32 };
                 let cap = cur.saturating_mul(2).max(first).min(limit);
                 if st.records.len() != cur || st.records.try_reserve_exact(cap - cur).is_ok() {
-                    match coefficients.map(|(id, unit, ctx)| unit.capture_coefficients(id, ctx)).transpose() {
+                    match coefficients.map(|(id, unit, ctx)| unit.capture_coefficients(self.backend, id, ctx)).transpose() {
                         Ok(captured) => { st.coefficients = captured; st.records.push(*record); return; }
                         Err(status) => status,
                     }
@@ -436,12 +436,10 @@ mod tests {
     #[test]
     fn record_storage_stays_within_the_byte_budget() {
         let limit = 33;
-        let state = Arc::new(BlockEvidenceState::new(BlockEvidenceRequest::new(
-            |_| true,
-            None,
-            usize::MAX,
-            limit * size_of::<BlockEvidenceRecord>(),
-        )));
+        let max_bytes = limit * size_of::<BlockEvidenceRecord>();
+        let request = BlockEvidenceRequest::new(|_| true, None, usize::MAX, max_bytes);
+        let backend = crate::test_support::test_backend();
+        let state = Arc::new(BlockEvidenceState::new(request, backend));
         let area = PlaneRect::new(0, 0, 4, 4).unwrap();
         let recorder = state.start_walk(area, (false, false));
         let record = BlockEvidenceRecord {

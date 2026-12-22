@@ -344,7 +344,6 @@ fn class_of(subset: usize, sym: bool, coeffs: &[i16]) -> Result<WienerNsFrameFil
     Ok(WienerNsFrameFilterClass {
         match_index: 0,
         merged: false,
-        ref_bank: 0,
         subset: Some(subset as u8),
         wiener_ns_uv_sym: sym,
         coeffs: WienerNsCoeffs::from_iter_checked(coeffs.iter().copied()).ok_or_else(bad_bank)?,
