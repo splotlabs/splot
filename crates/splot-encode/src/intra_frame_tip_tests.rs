@@ -786,7 +786,7 @@ fn tip_bawp_stream(
     qp: u16,
     threads: usize,
     mvd_tools: [bool; 3],
-) -> (Vec<u8>, Vec<u8>, Vec<FrameHeaderCore>, [usize; 4]) {
+) -> (Vec<u8>, Vec<u8>, Vec<FrameHeaderCore>, [usize; 5]) {
     let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
         tip_newmv: true,
         tip_amvd: true,
@@ -802,7 +802,7 @@ fn tip_bawp_stream(
     };
     config.threads = splot_parallel::ThreadCount::from(threads);
     let coder = IntraFrameCoder::with_preset(&config, preset).unwrap();
-    crate::tile_writer::CODED_SINGLE.set([0; 4]);
+    crate::tile_writer::CODED_SINGLE.set([0; 5]);
     crate::mode_decision::TIP_NEWMV_ON_NEAR.set(0);
     let noisy = |config: &Config, index: u32| {
         super::grain_streams::with_noise(config, &zooming_frame(config, index), 3 + index)
@@ -857,6 +857,23 @@ fn tip_amvd_decodes_on_any_thread_count() {
             "{threads} threads"
         );
     }
+}
+
+/// The staged leaf list (`fast_md = 1`) codes TIP `NEARMV` leaves, and the
+/// stream decodes to the encoder recon.
+#[test]
+fn the_staged_leaf_list_codes_tip_leaves() {
+    let preset = Box::leak(Box::new(PresetParams {
+        fast_md: crate::preset::Levels::all(1),
+        ..*with_tip(1)
+    }));
+    let mut config = config(136, 72, BitDepth::Ten, 6, 110);
+    config.threads = splot_parallel::ThreadCount::from(1);
+    let coder = IntraFrameCoder::with_preset(&config, preset).unwrap();
+    crate::tile_writer::CODED_SINGLE.set([0; 5]);
+    let (units, expected, ..) = super::carry::planned_stream_of(&config, coder, zooming_frame, 110);
+    assert!(crate::tile_writer::CODED_SINGLE.get()[4] > 0);
+    assert_same_samples(&decode(&units), &expected, "staged TIP");
 }
 
 /// AVM decodes the TIP `NEWMV` and BAWP variant stream like splot.
