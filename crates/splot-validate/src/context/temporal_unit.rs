@@ -241,9 +241,9 @@ impl ValidatorContext {
         }
         let cmvs_win = self.cmvs.current_cmvs_start_tu_index();
         self.cmvs.complete_temporal_unit(done, |d| rep.push(d));
-        self.resolve_deferred_cmvs_checks(opt, rep);
-        self.resolve_glcr_group_agreement(done, opt, rep);
-        self.commit_iop_pending(done, eos, opt, rep);
+        self.resolve_deferred_cmvs_checks(rep);
+        self.resolve_glcr_group_agreement(done, rep);
+        self.commit_iop_pending(done, eos, rep);
         self.complete_msdo_tu(rep);
         self.rap.complete_tu(done, opt, rep);
         if eos {
@@ -261,7 +261,7 @@ impl ValidatorContext {
         self.celu
             .set_doh_flag_active(self.doh_flag_active(cmvs_win));
         self.celu.reset_temporal_unit(rep);
-        self.resolve_ci_first_celu(done, opt, rep);
+        self.resolve_ci_first_celu(done, rep);
         if !eos {
             self.dist_m.advance_tu();
         }
@@ -533,11 +533,6 @@ fn rap_suppressed(key: RapHlsKey, ext: &ExternalHlsMode) -> bool {
             }
             RapHlsKey::Ops(x, id) => o.operating_points.contains_key(&(XId::from_bits(x), id)),
             _ => false,
-        },
-        ExternalHlsMode::Provided(set) => match key {
-            RapHlsKey::Seq(_, id) => set.has_sequence_header(id),
-            RapHlsKey::Ops(x, id) => set.has_operating_point_set(x, id),
-            _ => true,
         },
     }
 }

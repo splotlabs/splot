@@ -229,22 +229,6 @@ pub(crate) fn check_msg(data: &[u8], id: &str, needle: &str) {
     assert_err_msg(&validate(data), id, needle);
 }
 
-pub(crate) fn ext_hls_empty() -> ValidationOptions {
-    ext_hls_seqs(&[])
-}
-pub(crate) fn ext_hls_seq(id: u32) -> ValidationOptions {
-    ext_hls_seqs(&[id])
-}
-pub(crate) fn ext_hls_seqs(ids: &[u32]) -> ValidationOptions {
-    let set = ids
-        .iter()
-        .fold(crate::options::ExternalHlsSet::new(), |s, &id| {
-            s.with_sequence_header_id(id)
-        });
-    ValidationOptions {
-        external_hls: crate::options::ExternalHlsMode::Provided(set),
-    }
-}
 pub(crate) fn sequence_header_payload_with_decoder_model_info() -> Vec<u8> {
     sequence_header_payload_with_decoder_model_sum(0, 0, 0)
 }

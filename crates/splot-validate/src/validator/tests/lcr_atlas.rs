@@ -71,14 +71,6 @@ fn lcr_atlas_cases_1() {
         "lcr/local-id-zero" => [td(), local_lcr_obu(3, 0, 0, None)] => true;
     }
     chk!(noerrs &["hls/unavailable-layer-configuration-record", "lcr/global-xlayer-map-missing-xlayer"]; td(), global_lcr_obu(5, 0b1000, None), &seq35);
-    let ext = ext_hls_empty();
-    for (data, id) in [
-        (&local_bad_g, "lcr/global-lcr-unavailable"),
-        (&local_bad_a, "atlas/local-atlas-unavailable"),
-        (&missing_x, "lcr/global-xlayer-map-missing-xlayer"),
-    ] {
-        assert_no_err(&validate_opts(data, &ext), id);
-    }
     chk!(warn "lcr/reserved-bits-nonzero"; td(), global_lcr_flag_obu(0, 0b1_0001));
     chk!(warn "lcr/dependent-xlayers-flag-nonzero"; td(), global_lcr_flag_obu(1, 0));
 }

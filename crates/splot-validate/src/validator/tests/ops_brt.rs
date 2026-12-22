@@ -7,7 +7,6 @@ use super::*;
 
 #[test]
 fn ops_brt_cases_1() {
-    use crate::options::{ExternalHlsMode, ExternalHlsSet, ValidationOptions};
     let lops = local_ops_obu(2, false, 0, 1, 0, false, 0);
     chk_cases! {
         "ops/local-reserved-bits-nonzero" => [td(), local_ops_obu(2, false, 0, 1, 0b10, false, 0)] => true;
@@ -47,26 +46,4 @@ fn ops_brt_cases_1() {
     ]);
     assert_err_count(&r, "brt/ops-count-mismatch", 1);
     assert_err_count(&r, "brt/unavailable-operating-point-set", 0);
-
-    let d = obus![td(), brt_dependent_obu(31, 5, 1)];
-    let mk = |set| ValidationOptions {
-        external_hls: ExternalHlsMode::Provided(set),
-    };
-    assert_err_count(
-        &validate_opts(
-            &d,
-            &mk(ExternalHlsSet::new().with_operating_point_set(31, 5)),
-        ),
-        "brt/unavailable-operating-point-set",
-        0,
-    );
-    assert_err(
-        &validate_opts(
-            &d,
-            &mk(ExternalHlsSet::new()
-                .with_sequence_header_id(0)
-                .with_operating_point_set(31, 4)),
-        ),
-        "brt/unavailable-operating-point-set",
-    );
 }

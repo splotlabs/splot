@@ -76,14 +76,9 @@ impl ValidatorContext {
         &mut self,
         obu: &Env<'_>,
         rec: &LayerConfigurationRecord,
-        opt: &Opt,
         rep: &mut Rep,
     ) {
-        let (x, off, dec) = (
-            obu.header.extended_layer_id,
-            obu.offset,
-            !opt.has_external_hls(),
-        );
+        let (x, off) = (obu.header.extended_layer_id, obu.offset);
         match rec {
             LayerConfigurationRecord::Global(info) => {
                 let gid = info.global_config_record_id;
@@ -128,7 +123,7 @@ impl ValidatorContext {
                             x,
                             off,
                         );
-                    } else if dec {
+                    } else {
                         emit_err!(rep, off, "lcr/global-lcr-unavailable", "7.3.8.3"; "local layer configuration record for obu_xlayer_id {} references lcr_global_id {}, but no global layer configuration record with that id is available in-band (external HLS is disabled)", x.get(), info.global_id);
                     }
                 }
@@ -136,7 +131,7 @@ impl ValidatorContext {
                     if aid < 8 && (self.hls.local_atlases[usize::from(x.get())] & (1u8 << aid)) != 0
                     {
                         self.rap.note_ref(RapHlsKey::Atlas(x.get(), aid), x, off);
-                    } else if dec {
+                    } else {
                         emit_err!(rep, off, "atlas/local-atlas-unavailable", "7.3.8.4"; "local layer configuration record for obu_xlayer_id {} references lcr_local_atlas_id {}, but no local atlas segment OBU with that id is available in-band for that extended layer (external HLS is disabled)", x.get(), aid);
                     }
                 }
@@ -163,16 +158,16 @@ impl ValidatorContext {
         }
     }
 
-    pub(super) fn check_seq_lcr_ref(&self, obu: &Env<'_>, id: u8, opt: &Opt, rep: &mut Rep) {
+    pub(super) fn check_seq_lcr_ref(&self, obu: &Env<'_>, id: u8, rep: &mut Rep) {
         let x = obu.header.extended_layer_id;
         if id == 0 || self.hls.llcr_parents.contains_key(&(x, id)) {
             return;
         }
         if let Some(xm) = self.hls.glcr_map(id) {
             let bit = x.get();
-            check_err!(!opt.has_external_hls() && bit < 31 && xm & (1u32 << bit) == 0 => rep, obu.offset, "lcr/global-xlayer-map-missing-xlayer", "6.4.1"; "sequence header for obu_xlayer_id {bit} references global layer configuration record {id} via seq_lcr_id, but that xlayer is not set in its lcr_xlayer_map (0x{xm:08x})");
+            check_err!(bit < 31 && xm & (1u32 << bit) == 0 => rep, obu.offset, "lcr/global-xlayer-map-missing-xlayer", "6.4.1"; "sequence header for obu_xlayer_id {bit} references global layer configuration record {id} via seq_lcr_id, but that xlayer is not set in its lcr_xlayer_map (0x{xm:08x})");
         } else {
-            check_err!(!opt.has_external_hls() => rep, obu.offset, "hls/unavailable-layer-configuration-record", "7.3.8.3"; "sequence header references seq_lcr_id {id}, but no local layer configuration record in obu_xlayer_id {} and no global layer configuration record with that id is available in-band (external HLS is disabled)", x.get());
+            emit_err!(rep, obu.offset, "hls/unavailable-layer-configuration-record", "7.3.8.3"; "sequence header references seq_lcr_id {id}, but no local layer configuration record in obu_xlayer_id {} and no global layer configuration record with that id is available in-band (external HLS is disabled)", x.get());
         }
     }
 
@@ -198,12 +193,9 @@ impl ValidatorContext {
         ));
     }
 
-    pub(super) fn resolve_glcr_group_agreement(&mut self, tu: u64, opt: &Opt, rep: &mut Rep) {
+    pub(super) fn resolve_glcr_group_agreement(&mut self, tu: u64, rep: &mut Rep) {
         let keys = core::mem::take(&mut self.glcr_keys_in_tu);
         let facts = opt_or!(self.cmvs.last_completed);
-        if opt.has_external_hls() {
-            return;
-        }
         let act_g = keys != 0
             && self
                 .active_glcr_ref
@@ -320,10 +312,7 @@ impl ValidatorContext {
         }
     }
 
-    pub(super) fn check_activated_lcr(&mut self, x: XId, opt: &Opt, rep: &mut Rep) {
-        if opt.has_external_hls() {
-            return;
-        }
+    pub(super) fn check_activated_lcr(&mut self, x: XId, rep: &mut Rep) {
         let (sid, g) = opt_or!(self.confirmed_activation_for(x));
         let assoc = opt_or!(self.lcr_assoc.get(&(x, sid)));
         let (is_g, lid, xv, sv) = (assoc.0, assoc.1, x.get(), sid.get());
@@ -393,30 +382,14 @@ impl ValidatorContext {
         }
     }
 
-    pub(super) fn observe_ops(
-        &mut self,
-        obu: &Env<'_>,
-        ops: &OperatingPointSet,
-        opt: &Opt,
-        rep: &mut Rep,
-    ) {
+    pub(super) fn observe_ops(&mut self, obu: &Env<'_>, ops: &OperatingPointSet, rep: &mut Rep) {
         self.check_ops_semantics(obu, ops, rep);
         check_ops_level_tier_value_space(obu, ops, rep);
-        self.check_ops_delay_sums(obu, ops, opt, rep);
+        self.check_ops_delay_sums(obu, ops, rep);
         let entries = ops_explicit_entries(ops);
-        if !ext_declares_seq(opt) {
-            for e in &entries {
-                if let Some((id, g)) = self.agreement_activation_for(e.xlayer_id) {
-                    Self::check_ops_entry(
-                        &mut self.dep_once,
-                        obu.offset,
-                        ops.ops_id,
-                        e,
-                        id,
-                        &g,
-                        rep,
-                    );
-                }
+        for e in &entries {
+            if let Some((id, g)) = self.agreement_activation_for(e.xlayer_id) {
+                Self::check_ops_entry(&mut self.dep_once, obu.offset, ops.ops_id, e, id, &g, rep);
             }
         }
         let defines = ops.ops_cnt > 0;
@@ -483,16 +456,7 @@ impl ValidatorContext {
         }
     }
 
-    fn check_ops_delay_sums(
-        &mut self,
-        obu: &Env<'_>,
-        ops: &OperatingPointSet,
-        opt: &Opt,
-        rep: &mut Rep,
-    ) {
-        if opt.has_external_hls() {
-            return;
-        }
+    fn check_ops_delay_sums(&mut self, obu: &Env<'_>, ops: &OperatingPointSet, rep: &mut Rep) {
         let scope = (
             self.cvs.gen_epoch(ops.xlayer_id),
             self.ops.effective_reset_generation(ops.xlayer_id) + u64::from(ops.reset_flag),
@@ -544,10 +508,7 @@ impl ValidatorContext {
         }
     }
 
-    pub(super) fn check_seq_delay_sum(&mut self, x: XId, off: Off, opt: &Opt, rep: &mut Rep) {
-        if opt.has_external_hls() {
-            return;
-        }
+    pub(super) fn check_seq_delay_sum(&mut self, x: XId, off: Off, rep: &mut Rep) {
         let (sid, g) = opt_or!(self.agreement_activation_for(x));
         let xi = usize::from(x.get());
         let Some(info) = g.decoder_model_info else {
@@ -568,7 +529,6 @@ impl ValidatorContext {
         &mut self,
         obu: &Env<'_>,
         brt: &splot_core::headers::buffer_removal_timing::BufferRemovalTiming,
-        opt: &Opt,
         rep: &mut Rep,
     ) {
         let (id, cnt) = opt_or!(brt.ops_reference());
@@ -584,7 +544,7 @@ impl ValidatorContext {
                 emit_err!(rep, obu.offset, "brt/ops-count-mismatch", "6.11"; "OBU_BUFFER_REMOVAL_TIMING references ops_id {id} for obu_xlayer_id {} with br_ops_cnt {cnt}, but the active operating point set ({def}) has ops_cnt {rcnt}", x.get());
             }
         } else {
-            check_err!(!matches!(&opt.external_hls, ExternalHlsMode::Provided(s) if s.has_operating_point_set(x.get(), id)) => rep, obu.offset, "brt/unavailable-operating-point-set", "7.3.8.5"; "OBU_BUFFER_REMOVAL_TIMING references ops_id {id} for obu_xlayer_id {}, but no operating point set with that id is available in-band or declared as external HLS", x.get());
+            emit_err!(rep, obu.offset, "brt/unavailable-operating-point-set", "7.3.8.5"; "OBU_BUFFER_REMOVAL_TIMING references ops_id {id} for obu_xlayer_id {}, but no operating point set with that id is available in-band or declared as external HLS", x.get());
         }
     }
 
@@ -601,7 +561,6 @@ impl ValidatorContext {
         &mut self,
         obu: &Env<'_>,
         msdo: Option<MultistreamDecoderOperation>,
-        opt: &Opt,
         rep: &mut Rep,
     ) {
         (self.allocs.saw_msdo, self.allocs.latest) = (true, msdo);
@@ -625,14 +584,11 @@ impl ValidatorContext {
         }
         self.msdo_max = Some((ceilings, msdo.multistream_doh_constraint_flag, obu.offset));
         for x in self.confirmed_x.iter() {
-            self.check_substream_max(x, opt, rep);
+            self.check_substream_max(x, rep);
         }
     }
 
-    pub(super) fn check_substream_max(&mut self, x: XId, opt: &Opt, rep: &mut Rep) {
-        if ext_declares_seq(opt) {
-            return;
-        }
+    pub(super) fn check_substream_max(&mut self, x: XId, rep: &mut Rep) {
         let (cs, _, moff) = opt_or!(self.msdo_max.as_ref());
         let (c, moff) = (opt_or!(cs[usize::from(x.get())]), *moff);
         let (sid, g) = opt_or!(self.confirmed_activation_for(x));
@@ -672,10 +628,7 @@ impl ValidatorContext {
             })
     }
 
-    pub(super) fn resolve_deferred_cmvs_checks(&mut self, opt: &Opt, rep: &mut Rep) {
-        if ext_declares_seq(opt) {
-            return;
-        }
+    pub(super) fn resolve_deferred_cmvs_checks(&mut self, rep: &mut Rep) {
         if self.cmvs.committed_inside()
             && let Some(moff) = self.msdo_max.as_ref().filter(|m| !m.1).map(|m| m.2)
         {
@@ -724,9 +677,9 @@ impl ValidatorContext {
         }
     }
 
-    pub(super) fn check_monotonic_order(&mut self, x: XId, off: Off, opt: &Opt, rep: &mut Rep) {
+    pub(super) fn check_monotonic_order(&mut self, x: XId, off: Off, rep: &mut Rep) {
         let verdict = self.cmvs.monotonic_verdict();
-        if ext_declares_seq(opt) || matches!(verdict, MonotonicVerdict::Skip) {
+        if matches!(verdict, MonotonicVerdict::Skip) {
             return;
         }
         let (_, g) = opt_or!(self.agreement_activation_for(x));

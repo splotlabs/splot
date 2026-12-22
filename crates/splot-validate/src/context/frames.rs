@@ -35,7 +35,7 @@ impl ValidatorContext {
             self.activate_glcr_ref(x, sid);
         }
         let xi = usize::from(x.get());
-        check_err!(!ext_declares_seq(opt) && self.confirmed_x.contains(x) && frame.previous_sequence.is_some_and(|p| p != sid) && self.confirmed_cvs[xi] == self.cvs.started_tu[xi] => rep, off, "hls/multiple-active-sequence-headers", "7.3.6"; "obu_xlayer_id {} activates sequence header {} while sequence header {} is still active for the same coded video sequence; only one sequence header may remain active until a CLK starts a new coded video sequence", x.get(), sid.get(), frame.previous_sequence.map_or(0, SeqId::get));
+        check_err!(self.confirmed_x.contains(x) && frame.previous_sequence.is_some_and(|p| p != sid) && self.confirmed_cvs[xi] == self.cvs.started_tu[xi] => rep, off, "hls/multiple-active-sequence-headers", "7.3.6"; "obu_xlayer_id {} activates sequence header {} while sequence header {} is still active for the same coded video sequence; only one sequence header may remain active until a CLK starts a new coded video sequence", x.get(), sid.get(), frame.previous_sequence.map_or(0, SeqId::get));
         let (prev, newly) = (frame.previous_sequence, self.confirmed_x.insert(x));
         (self.confirmed_cvs[xi], self.confirmed_tu[xi]) =
             (self.cvs.started_tu[xi], Some(self.cvs.tu_index));
@@ -55,15 +55,15 @@ impl ValidatorContext {
         }
         let is_clk = ty == ObuType::ClosedLoopKey;
         if prev != Some(sid) || newly {
-            self.on_seq_activation(x, off, opt, rep);
+            self.on_seq_activation(x, off, rep);
         } else if is_clk {
-            self.note_iop_activation(x, off, opt);
+            self.note_iop_activation(x, off);
         }
-        if (prev != Some(sid) || newly || is_clk) && !ext_declares_seq(opt) {
+        if prev != Some(sid) || newly || is_clk {
             self.retro_distinct_m(x, off.saturating_add(1), rep);
         }
-        self.check_monotonic_order(x, off, opt, rep);
-        self.check_seq_delay_sum(x, off, opt, rep);
+        self.check_monotonic_order(x, off, rep);
+        self.check_seq_delay_sum(x, off, rep);
         self.apply_qm_reset(obu, first_pic, Some(sid), frame.core());
         let (Some(parsed), Some(seq)) = (&frame.header, self.parser.sequence(x, sid)) else {
             return;
@@ -80,7 +80,6 @@ impl ValidatorContext {
             mfh,
             &mut self.allocs,
             self.hls.layer_mut(x),
-            opt,
             rep,
         );
         if let Some(slot) = fg_slot {
@@ -180,13 +179,12 @@ impl ValidatorContext {
                 emit_err!(rep, off, "frame-header/cur-mfh-id-out-of-range", "6.17"; "cur_mfh_id {} must be less than MAX_MFH_NUM ({MAX_MFH_NUM})", cur.get());
             }
             SequenceReference::MultiFrameHeaderUnavailable(cur) => {
-                check_err!(!opt.has_external_hls() => rep, off, "hls/unavailable-multi-frame-header", "7.3.8.7"; "frame header references cur_mfh_id {}, but no multi-frame header with that id is available in-band (external HLS is disabled)", cur.get());
+                emit_err!(rep, off, "hls/unavailable-multi-frame-header", "7.3.8.7"; "frame header references cur_mfh_id {}, but no multi-frame header with that id is available in-band (external HLS is disabled)", cur.get());
             }
         }
     }
 }
 
-#[expect(clippy::too_many_arguments)]
 fn frame_core_checks(
     obu: &Env<'_>,
     parsed: Result<&FrameHeaderCore, &Error>,
@@ -194,7 +192,6 @@ fn frame_core_checks(
     mfh: Option<&MultiFrameHeaderRecord>,
     allocs: &mut FrameAllocations,
     st: &LayerHls,
-    opt: &Opt,
     rep: &mut Rep,
 ) -> (Option<u8>, u16) {
     let (off, ty) = (obu.offset, obu.header.obu_type);
@@ -293,7 +290,7 @@ fn frame_core_checks(
     let qm_mask = c
         .setup_qm_params
         .as_ref()
-        .map_or(0, |qm| frame_qm_ref_checks(qm, seq, &st.qm, opt, obu, rep));
+        .map_or(0, |qm| frame_qm_ref_checks(qm, seq, &st.qm, obu, rep));
     if let Some(ccso) = c.ccso_params.as_ref() {
         frame_ccso_params_checks(ccso, obu, rep);
     }
@@ -301,7 +298,7 @@ fn frame_core_checks(
         .sef_film_grain
         .as_ref()
         .or_else(|| c.intra_tail.as_ref().map(|t| &t.film_grain))
-        .and_then(|fg| frame_fg_ref_checks(*fg, &st.fg_avail, seq, opt, obu, rep));
+        .and_then(|fg| frame_fg_ref_checks(*fg, &st.fg_avail, seq, obu, rep));
     if let (Some(nref), Some(rf)) = (
         seq.inter.as_ref().map(|i| u32::from(i.num_ref_frames)),
         c.refresh_frame_flags,

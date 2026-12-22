@@ -15,6 +15,11 @@ const RUNTIME_TARGETS: [&str; 3] = [
     "decode_runtime_raw_bytes",
     "decode_runtime_y4m_bytes",
 ];
+/// The options of `validate_bytes`: strict, and a snapshot of 24 bytes with a sequence header.
+const EXTERNAL_HLS: &[u8] = &[
+    0x03, 24, 0x17, 0x04, 0x80, 0x0A, 0x00, 0x15, 0x7F, 0xFC, 0x1E, 0x60, 0x00, 0x00, 0x0E, 0x6E,
+    0xE6, 0xA0, 0x9A, 0xBF, 0x1B, 0xBF, 0x52, 0x6E, 0x65, 0x69,
+];
 const STATIC_SEEDS: &[(&str, &str, &[u8])] = &[
     (
         "symbol_decoder_bytes",
@@ -94,7 +99,7 @@ fn seed_corpus(root: &Path, targets: &[String]) -> Result<(usize, usize)> {
 }
 
 fn seed_prefixed(root: &Path, name: &str, bytes: &[u8], tag: &str, plan_name: &str) -> Result<()> {
-    for (mode, pfx) in [("strict", &[0x01u8][..]), ("hls", &[0x03, 0xFF])] {
+    for (mode, pfx) in [("strict", &[0x01u8][..]), ("hls", EXTERNAL_HLS)] {
         write_seed(
             root,
             "validate_bytes",
@@ -242,7 +247,7 @@ mod tests {
         );
         chk(
             "validate_bytes/hls-sample.av2",
-            &[0x03, 0xFF, 0x10, 0x20, 0x30],
+            &[EXTERNAL_HLS, &fx].concat(),
         );
         chk(
             "decode_plan_bytes/fixture-sample.av2",
@@ -264,7 +269,7 @@ mod tests {
         chk(&format!("parse_ivf/conf-{c}"), &ivf);
         chk(
             &format!("validate_bytes/conf-hls-{c}"),
-            &[&[0x03u8, 0xFF][..], &ivf].concat(),
+            &[EXTERNAL_HLS, &ivf].concat(),
         );
         chk(&format!("parse_obu/conf-{c}.obu"), &[0x77, 0x88, 0x99]);
         chk(

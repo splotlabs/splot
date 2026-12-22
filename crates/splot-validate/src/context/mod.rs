@@ -188,24 +188,24 @@ impl ValidatorContext {
         };
         if let Some(S::SequenceHeader(seq)) = syntax {
             if facts.sequence.is_some() {
-                self.observe_sequence_header(obu, seq, facts.replaced.as_deref(), opt, rep);
+                self.observe_sequence_header(obu, seq, facts.replaced.as_deref(), rep);
             }
         } else if ty != ObuType::SequenceHeader {
             if let Some(frame) = &facts.frame {
                 self.observe_frame_bearing_obu(obu, &facts, frame, opt, rep);
             }
-            self.validate_active_sequence_limits(obu, opt, rep);
+            self.validate_active_sequence_limits(obu, rep);
         }
-        self.count_distinct_mlayer(obu, opt, rep);
+        self.count_distinct_mlayer(obu, rep);
         match syntax {
             Some(S::ContentInterpretation(ci)) => self.observe_ci(obu, *ci, rep),
             Some(S::MultiFrameHeader(mfh)) => {
                 self.observe_mfh(obu, mfh, facts.sequence, tail_ok, opt, rep);
             }
-            Some(S::LayerConfigurationRecord(r)) if tail_ok => self.observe_lcr(obu, r, opt, rep),
+            Some(S::LayerConfigurationRecord(r)) if tail_ok => self.observe_lcr(obu, r, rep),
             Some(S::AtlasSegment(a)) if tail_ok => self.observe_atlas(obu, a.atlas_segment_id),
-            Some(S::OperatingPointSet(ops)) if tail_ok => self.observe_ops(obu, ops, opt, rep),
-            Some(S::BufferRemovalTiming(brt)) if tail_ok => self.observe_brt(obu, brt, opt, rep),
+            Some(S::OperatingPointSet(ops)) if tail_ok => self.observe_ops(obu, ops, rep),
+            Some(S::BufferRemovalTiming(brt)) if tail_ok => self.observe_brt(obu, brt, rep),
             Some(S::QuantizationMatrix(qm)) if tail_ok => self.observe_qm(obu, qm, rep),
             Some(S::FilmGrain(fg)) if tail_ok => self.observe_fg(obu, fg, rep),
             Some(S::MetadataShort(s)) => {
@@ -227,8 +227,8 @@ impl ValidatorContext {
                     }
                 }
             }
-            Some(S::Msdo(msdo)) if tail_ok => self.observe_msdo(obu, Some(*msdo), opt, rep),
-            _ if ty == ObuType::Msdo => self.observe_msdo(obu, None, opt, rep),
+            Some(S::Msdo(msdo)) if tail_ok => self.observe_msdo(obu, Some(*msdo), rep),
+            _ if ty == ObuType::Msdo => self.observe_msdo(obu, None, rep),
             _ => {}
         }
         if facts.frame.is_some() {
