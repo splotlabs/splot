@@ -447,6 +447,42 @@ test_fns! {
             assert!((0..ev.symbols.len()).any(|i| ev.transform_for(i) == Some(tx)));
         }
     }
+
+    fn one_pass_entropy_costs_match_single_block_captures() {
+        let costs_of = |r: &BlockEvidenceRecord| if let Data::EntropyCosts(c) = r.data { Some((r.id, [c.block, c.shared_uv, c.y, c.u, c.v].map(|g| (g.reads, g.unpriced_reads, g.bypass_bits, g.bits)))) } else { None };
+        let req = |evs| Req::new(|_| true, None, evs, usize::MAX).with_kind(Kind::Blocks).with_entropy_costs();
+        let (mut shared, mut chroma_tree) = (0, false);
+        for fx in [TILES, FILTERS, SDP, fx!("syn-cctx-444-intra-128x128.ivf")] {
+            let (rep, pics) = capture(fx, 4, req(100_000));
+            assert!(rep.status == St::Complete && rep.entropy.is_none() && pic_hashes(&pics) == base_hashes(fx));
+            let blocks: HashSet<_> = rep.records.iter().filter(|r| matches!(r.data, Data::Block(_))).map(|r| r.id).collect();
+            let costs: Vec<_> = rep.records.iter().filter_map(costs_of).collect();
+            assert!(costs.len() == blocks.len() && costs.iter().all(|(id, _)| blocks.contains(id)));
+            for (id, got) in costs {
+                let (rep, _) = capture(fx, 1, Req::new(|_| true, None, usize::MAX, usize::MAX).with_entropy(EntScope::Block(id)));
+                let ev = rep.entropy.unwrap();
+                let mut exp = [(0, 0, 0, 0.0); 5];
+                for (i, s) in ev.symbols.iter().enumerate() {
+                    let group = match ev.transform_for(i).map(|t| t.plane) {
+                        None => usize::from(s.syntax.is_some_and(|x| x.key == "cctx_type")),
+                        Some(plane) => 2 + plane.index(),
+                    };
+                    exp[group].0 += 1;
+                    exp[group].2 += u32::from(s.bypass_bits);
+                    exp[group].3 += s.estimated_bits().unwrap();
+                }
+                assert_eq!((rep.status, got), (St::Complete, exp), "{id:?}");
+                shared += got[1].0;
+                chroma_tree |= id.tree == Tree::Chroma && got[3].0 > 0;
+            }
+        }
+        assert!(shared > 0 && chroma_tree);
+
+        let (rep, pics) = capture(TILES, 4, req(3));
+        assert!(rep.status == St::Truncated && rep.records.len() == 3 && pic_hashes(&pics) == base_hashes(TILES));
+        let (rep, _) = capture(TILES, 1, req(100).with_kind(Kind::Blocks));
+        assert!(rep.records.iter().all(|r| costs_of(r).is_none()));
+    }
 }
 
 #[path = "block_evidence/filtering.rs"]
