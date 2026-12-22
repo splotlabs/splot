@@ -477,7 +477,7 @@ test_fns! {
                 for reorder in [DrlReorder::Disabled, DrlReorder::Constraint, DrlReorder::Always] {
                     for limit in [1, 3, MAX_REF_MV_STACK_SIZE] {
                         let b = Some((&bank, limit));
-                        let single = |need| find_mv_stack_upto(&grid, &block, mk(5), b, (reorder, false), (None, None), need).entries();
+                        let single = |need| find_mv_stack_upto(&grid, &block, mk(5), b, (reorder, false), (None, OrderHintMvContext::new(0, &[], 0)), need).entries();
                         let compound = |need| find_compound_mv_stack_upto(&grid, &pair, [mk(5), mk(-5)], b, reorder, None, need).entries();
                         let (full, full_pair) = (single(ALL_CANDIDATES), compound(ALL_CANDIDATES));
                         for need in 0..MAX_REF_MV_STACK_SIZE {

@@ -787,32 +787,6 @@ impl TemporalMvContext {
     ) -> Option<MotionVector> {
         self.view().motion_field_mv(ref_frame, y8, x8)
     }
-
-    #[cfg(test)]
-    pub(super) fn derive_spatial_mv(
-        &self,
-        dst_ref: i8,
-        candidate_ref: i8,
-        candidate_mv: MotionVector,
-        y8: usize,
-        x8: usize,
-    ) -> Option<MotionVector> {
-        self.view()
-            .derive_spatial_mv(dst_ref, candidate_ref, candidate_mv, y8, x8)
-    }
-
-    #[cfg(test)]
-    pub(super) fn derive_compound_spatial_mvs(
-        &self,
-        dst_refs: [i8; 2],
-        candidate_ref: i8,
-        candidate_mv: MotionVector,
-        y8: usize,
-        x8: usize,
-    ) -> Option<[MotionVector; 2]> {
-        self.view()
-            .derive_compound_spatial_mvs(dst_refs, candidate_ref, candidate_mv, y8, x8)
-    }
 }
 
 impl TemporalProjectionSource {

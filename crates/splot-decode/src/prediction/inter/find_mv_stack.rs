@@ -943,6 +943,7 @@ pub(crate) fn find_mv_stack(
     (temporal, order_hints): (Option<&TemporalMvContext>, Option<OrderHintMvContext<'_>>),
 ) -> MvStack {
     let temporal = temporal.map(TemporalMvContext::view);
+    let order_hints = order_hints.unwrap_or(OrderHintMvContext::new(0, &[], 0));
     let hints = (temporal.as_ref(), order_hints);
     find_mv_stack_upto(grid, block, global_mv, bank, reorder, hints, ALL_CANDIDATES)
 }
@@ -954,7 +955,7 @@ pub(crate) fn find_mv_stack_upto(
     global_mv: MotionVector,
     bank: Option<(&RefMvBank, usize)>,
     reorder: (DrlReorder, bool),
-    (temporal, order_hints): (Option<&TemporalMvView<'_>>, Option<OrderHintMvContext<'_>>),
+    (temporal, order_hints): (Option<&TemporalMvView<'_>>, OrderHintMvContext<'_>),
     need: usize,
 ) -> MvStack {
     let scan = SpatialScan::new(grid, block, temporal);
@@ -971,7 +972,7 @@ pub(crate) fn find_independent_list_candidates(
     bank: Option<(&RefMvBank, usize)>,
     drl_reorder: DrlReorder,
     temporal_first: [bool; 2],
-    (temporal, order_hints): (Option<&TemporalMvView<'_>>, Option<OrderHintMvContext<'_>>),
+    (temporal, order_hints): (Option<&TemporalMvView<'_>>, OrderHintMvContext<'_>),
     indices: [usize; 2],
 ) -> [MotionVector; 2] {
     let scan = SpatialScan::new(grid, block, temporal);
