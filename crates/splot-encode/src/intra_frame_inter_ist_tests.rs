@@ -91,10 +91,10 @@ fn inter_ist_and_ddt_streams_decode_to_the_encoder_recon() {
 /// threads.
 #[test]
 fn inter_ist_rd_streams_decode_to_the_encoder_recon_on_any_thread_count() {
-    let (mut chosen, mut differs) = (0, false);
+    let mut differs = false;
     for (width, height, bit_depth, qp) in [
-        (136, 72, BitDepth::Eight, 150),
-        (72, 40, BitDepth::Ten, 190),
+        (136, 72, BitDepth::Eight, 160),
+        (72, 40, BitDepth::Ten, 200),
     ] {
         let stream = |rd: bool, threads: usize| {
             let mut config = config(width, height, bit_depth, 6, 90);
@@ -109,7 +109,10 @@ fn inter_ist_rd_streams_decode_to_the_encoder_recon_on_any_thread_count() {
         };
         IST_RD_OTHER.set(0);
         let (units, expected, _, _) = stream(true, 1);
-        chosen += IST_RD_OTHER.get();
+        assert!(
+            IST_RD_OTHER.get() > 0,
+            "{bit_depth:?}: RD never chose another kernel than the energy one"
+        );
         assert_same_samples(&decode(&units), &expected, &format!("{bit_depth:?}"));
         differs |= stream(false, 1).0 != units;
         {
@@ -118,10 +121,6 @@ fn inter_ist_rd_streams_decode_to_the_encoder_recon_on_any_thread_count() {
         }
     }
     assert!(differs, "RD over the kernels coded the same streams");
-    assert!(
-        chosen > 0,
-        "RD never chose another kernel than the energy one"
-    );
 }
 
 /// A tiled stream with inter IST codes the same bytes on 1, 2 and 8 threads.

@@ -1,0 +1,391 @@
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+# SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+# ENC-PERF-HARNESS. Each SHA-256 covers the complete Y4M input, display frames [0, frames).
+# IVF names refer to tests/conformance/ewouth-av2.toml. Y4M paths are relative to https://media.xiph.org/video/derf/.
+version = 1
+frames = 65
+avm_revision = "01803db6afa5a0616702a3814fc5934ab9e99adf"
+baseline = ["call", "dance", "crowd-camera"]
+crf = [18, 24, 30, 36, 42, 48]
+threads = [1, 10]
+
+[limits]
+profile = "p6-crf"
+status = "provisional"
+time_tolerance_pct = 2
+class_bd_rate_pct = 1
+title_bd_rate_pct = 3
+first_packet_pct = 5
+p99_pct = 5
+peak_memory_pct = 5
+decode_time_pct = 2
+
+[probe.low-buffer]
+input = "call"
+args = ["--rc", "cbr", "--bitrate", "300", "--buffer", "100", "--initial-buffer", "50", "--low-delay"]
+
+[probe.reconfigure]
+input = "cuts"
+args = ["--sequence-change", "32:640x360"]
+
+[train.sky]
+title = "sky"
+class = "camera"
+size = [640, 360]
+fps = 25
+format = "420jpeg"
+source = "BlueSky_360p25_v2_qp110_130f.ivf"
+sha256 = "ff091b55c7627ba6eb66391c1bfe41d311c0db55ed44f7ca2fd7813bd721c4a8"
+
+[train.dance]
+title = "dance"
+class = "camera"
+size = [1920, 1080]
+fps = 30
+format = "420p10"
+source = "RitualDance_1920x1080_60fps_10bit_420_qp160_120f.ivf"
+sha256 = "8523965b38c0cba57a2924b2a1b1e112ad73c706f5df2079e9cdd15ff6bfc010"
+
+[train.bike]
+title = "bike"
+class = "camera"
+size = [1920, 1080]
+fps = 30
+format = "420jpeg"
+source = "MountainBike_1920x1080_30fps_8bit_qp135_130f.ivf"
+sha256 = "e5f0164b96a21d6489cda0231c1da59acc9a34c28d1c28eabc42caabe87db299"
+
+[train.arena]
+title = "arena"
+class = "game"
+size = [1920, 1080]
+fps = 60
+format = "420jpeg"
+source = "DOTA2_1920x1080_60_8bit_420_qp135_130f.ivf"
+sha256 = "5e9668ac5ef06ba69f7100a70457e210bf187d49b46b064c58b80a960fcd0f50"
+
+[train.glass]
+title = "glass"
+class = "animation"
+size = [1920, 1080]
+fps = 24
+format = "420jpeg"
+source = "GlassHalf_1920x1080p_24p_8bit_420_qp135_130f.ivf"
+sha256 = "b0dc5f80bf40b6f52b8c2b1080940bef5659097a1c53b65bbdb5c7f55abe45f0"
+
+[train.ocean]
+title = "ocean"
+class = "grain"
+size = [1920, 1080]
+fps = 60
+format = "420jpeg"
+source = "Noise_Ocean_1920x1080_60fps_qp135_130f.ivf"
+sha256 = "1e0832bfe310d795061b3810d48b5f08ba4049d887f845366bfe231f0a86bbce"
+
+[train.crowd]
+title = "crowd"
+class = "camera"
+size = [3840, 2160]
+fps = 50
+format = "420"
+source = "y4m/crowd_run_2160p50.y4m"
+sha256 = "0c0c5b89bd488fd978f35602eb9e71c6418530143fe26a59d343b6b51da2cb57"
+
+[train.debug]
+title = "crowd"
+class = "text"
+size = [1920, 1080]
+fps = 30
+format = "420jpeg"
+source = "Debugging_1920x1080_30fps_8bit_420_screen_qp135_130f.ivf"
+sha256 = "20c957d92aec6107234d451d466159e4cb7fc2099333328d846f0db09e96983b"
+
+[train.call]
+title = "crowd"
+class = "webcam"
+size = [480, 270]
+fps = 60
+format = "420jpeg"
+source = "FourPeople_480x270_60_qp110_130f.ivf"
+sha256 = "eb9662ea4c1f9e0807be71061ee4a30dcef156aad572118652a281084c0af46b"
+
+[train.crowd-camera]
+title = "crowd"
+class = "mixed"
+size = [3840, 2160]
+fps = 50
+format = "420jpeg"
+recipe = "camera"
+inputs = ["crowd", "debug", "call"]
+sha256 = "cdcf15ece46b0ed9d63cf21b0bfa4f4703ce60f68062d5403508d81dabcdabf0"
+
+[train.crowd-slate]
+title = "crowd"
+class = "mixed"
+size = [3840, 2160]
+fps = 50
+format = "420jpeg"
+recipe = "slate"
+inputs = ["crowd", "debug", "call"]
+sha256 = "ee9e1fefe5357d179e62df501b4ee27fee2fc5fd9190913f7d0df12ce2494df7"
+
+[train.crowd-screen]
+title = "crowd"
+class = "mixed"
+size = [3840, 2160]
+fps = 50
+format = "420jpeg"
+recipe = "screen"
+inputs = ["crowd", "debug", "call"]
+sha256 = "f357d23a36ed142ef5c2078a445a13c987179c6845d008323975fb240c640a81"
+
+[train.cuts]
+title = "sky"
+class = "transition"
+size = [640, 360]
+fps = 25
+format = "420jpeg"
+recipe = "cuts"
+inputs = ["sky"]
+sha256 = "3b0c3f41505ce06fbd1f14779c9f6c5282ddc9e5dc2184d4a4ae07dc70eb7a95"
+
+[train.logo]
+title = "logo"
+class = "negative"
+size = [3840, 2160]
+fps = 50
+format = "420jpeg"
+recipe = "logo"
+sha256 = "a1863eee88078fcd86a0a42811be7f6c45ba0a25f14903e61542d7bc56cda5ab"
+
+[train.pan]
+title = "grid"
+class = "motion"
+size = [320, 180]
+fps = 30
+format = "420jpeg"
+recipe = "pan"
+sha256 = "452ada76d0683c05e3d130c302968c3a564c94c9299fb196673889c95781dd4e"
+
+[train.zoom]
+title = "grid"
+class = "motion"
+size = [320, 180]
+fps = 30
+format = "420jpeg"
+recipe = "zoom"
+sha256 = "cb07ba6a5f3d4ba4201cb5cbbc399943e7a8d8f83207febb14b02ddc86ae4d76"
+
+[train.rotation]
+title = "grid"
+class = "motion"
+size = [320, 180]
+fps = 30
+format = "420jpeg"
+recipe = "rotation"
+sha256 = "2ee5ca94e9332d53f8c4840d949749885a3a33e9f3a2b7cb76c0ed44244660b1"
+
+[validation.boat]
+title = "boat"
+class = "camera"
+size = [1920, 1080]
+fps = 30
+format = "420p10"
+source = "Boat_1920x1080_60fps_10bit_420_qp135_300f.ivf"
+sha256 = "2ed41993a7d360819744121c075b639e189004cb84df46f4552e41033a1238dc"
+
+[validation.trees]
+title = "trees"
+class = "camera"
+size = [1920, 1080]
+fps = 30
+format = "420jpeg"
+source = "TreesAndGrass_1920_1080_30fps_8bit_qp135_130f.ivf"
+sha256 = "aaf18dcc01c8cc8dcbe99f29b4d461cd82f2a780591f61dddd88c85402bd6eeb"
+
+[validation.truck]
+title = "truck"
+class = "game"
+size = [1920, 1080]
+fps = 60
+format = "420jpeg"
+source = "EuroTruckSimulator2_1920x1080p60_qp135_130f.ivf"
+sha256 = "b60c22d56f82d65a8ab87f34e5899970078d9db9291018b568892cba215dd4cf"
+
+[validation.crayon]
+title = "crayon"
+class = "animation"
+size = [1920, 1080]
+fps = 30
+format = "420jpeg"
+source = "Noise_AnimationCrayon_1920x1080_2398fps_qp135_130f.ivf"
+sha256 = "e9d689f90820ce1182c52c98f1713f4b4e440e9833a66203c891f784fbec344a"
+
+[validation.park]
+title = "park"
+class = "camera"
+size = [3840, 2160]
+fps = 50
+format = "420"
+source = "y4m/park_joy_2160p50.y4m"
+sha256 = "fed41b0ac44e13de54dcf95b02eae3f3c14388a2d96cbc55814a257ab3c482be"
+
+[validation.sheet]
+title = "park"
+class = "text"
+size = [1920, 1080]
+fps = 30
+format = "420jpeg"
+source = "Spreadsheet_1920x1080_30fps_8bit_420_130f_screen_qp135_130f.ivf"
+sha256 = "7fc03b3736ebda4a43c48ac6176c9d02373fd270868b20c157622f5d3bb3bc51"
+
+[validation.pair]
+title = "park"
+class = "webcam"
+size = [1280, 720]
+fps = 60
+format = "420jpeg"
+source = "KristenAndSara_1280x720_60_qp135_600f.ivf"
+sha256 = "ee4fa97a763ce7c4225e8e2cc2b59f3e4df74bb9f8ef35fb824635e1a7cb83ff"
+
+[validation.park-camera]
+title = "park"
+class = "mixed"
+size = [3840, 2160]
+fps = 50
+format = "420jpeg"
+recipe = "camera"
+inputs = ["park", "sheet", "pair"]
+sha256 = "0425564218b4eca54e5e22ecebb14ffb2b5c72e40bb930062ac8a4e3b38d1829"
+
+[validation.park-slate]
+title = "park"
+class = "mixed"
+size = [3840, 2160]
+fps = 50
+format = "420jpeg"
+recipe = "slate"
+inputs = ["park", "sheet", "pair"]
+sha256 = "ca2c9915ee4d0a4bda2d3b3366bf647011fa0f31cbf4c3b45cfc060584f6c094"
+
+[validation.park-screen]
+title = "park"
+class = "mixed"
+size = [3840, 2160]
+fps = 50
+format = "420jpeg"
+recipe = "screen"
+inputs = ["park", "sheet", "pair"]
+sha256 = "67ee6a67c6a6d2b38e843ba819046864519d25cd0d74c45d453669c3e2f4c70a"
+
+[final.concert]
+title = "concert"
+class = "camera"
+size = [1920, 1080]
+fps = 25
+format = "420jpeg"
+source = "Artistic_Concert_1920x1080_25fps_qp135_130f.ivf"
+sha256 = "2260dffe4a1eab9741fac5b7fa39284215e955dc534a551c1a6706e197db8cd5"
+
+[final.market]
+title = "market"
+class = "camera"
+size = [1920, 1080]
+fps = 30
+format = "420p10"
+source = "FoodMarket_1920x1080_60fps_10bit_420_qp135_600f.ivf"
+sha256 = "36493e457312dc87bbbe7a982f19776d88228c98e920783f6f78f03991207093"
+
+[final.barscene]
+title = "barscene"
+class = "camera"
+size = [4096, 2160]
+fps = 60
+format = "420p10"
+source = "Chimera/Netflix_BarScene_4096x2160_60fps_10bit_420.y4m"
+sha256 = "10ea6d9446d799527fb3181fce30e81e5f8195e2f8f6990eb627bf61f82fdac8"
+
+[final.witcher]
+title = "witcher"
+class = "game"
+size = [1920, 1080]
+fps = 60
+format = "420jpeg"
+source = "WITCHER3_1920x1080_60_8bit_420_qp135_130f.ivf"
+sha256 = "32ecfae38e539e152b950b31446ae43ef395a50eea40c26ed9243190365c411b"
+
+[final.face]
+title = "face"
+class = "animation"
+size = [1920, 1080]
+fps = 24
+format = "420p10"
+source = "SolLevanteFace_sdr_1920x1080_24_10bit_qp135_130f.ivf"
+sha256 = "fdb5781c6ca45445d2b3463151eb0d46899f201c46fe9da3b0908e62a90e22d2"
+
+[final.soccer]
+title = "soccer"
+class = "grain"
+size = [1920, 1080]
+fps = 50
+format = "420jpeg"
+source = "Noise_Soccer_1920x1080_50fps_qp135_130f.ivf"
+sha256 = "36f9057371d89ba9aef385fbfe329efda5efc716f3a276da18b8a87d1ad37302"
+
+[final.ducks]
+title = "ducks"
+class = "camera"
+size = [3840, 2160]
+fps = 50
+format = "420"
+source = "y4m/ducks_take_off_2160p50.y4m"
+sha256 = "fc47f904d848a9f0ade7d3a8425a61e1d254007e020f74a0bc50dbf6300fa799"
+
+[final.wiki]
+title = "ducks"
+class = "text"
+size = [1920, 1080]
+fps = 30
+format = "420jpeg"
+source = "Wikipedia_1920x1080p30_screen_qp135_130f.ivf"
+sha256 = "fe4e4c8e67bbd6e83650b260b0e1e35a5757e856b2f42dc55ce6560ebb49a16f"
+
+[final.johnny]
+title = "ducks"
+class = "webcam"
+size = [1280, 720]
+fps = 60
+format = "420jpeg"
+source = "Johnny_1280x720_60_qp135_600f.ivf"
+sha256 = "4b09c86ecb477f7ff49f6a42fd6fdc41eaccf501eef6a7bc4017bbaccb95491d"
+
+[final.ducks-camera]
+title = "ducks"
+class = "mixed"
+size = [3840, 2160]
+fps = 50
+format = "420jpeg"
+recipe = "camera"
+inputs = ["ducks", "wiki", "johnny"]
+sha256 = "e80e822609d4d3796f71b9c1355bc1618383083f8f693d1956331f5fafc3c504"
+
+[final.ducks-slate]
+title = "ducks"
+class = "mixed"
+size = [3840, 2160]
+fps = 50
+format = "420jpeg"
+recipe = "slate"
+inputs = ["ducks", "wiki", "johnny"]
+sha256 = "b51b77070b95d82099ec1a455b048cb31a543926b52eea10e9f620a5541ee762"
+
+[final.ducks-screen]
+title = "ducks"
+class = "mixed"
+size = [3840, 2160]
+fps = 50
+format = "420jpeg"
+recipe = "screen"
+inputs = ["ducks", "wiki", "johnny"]
+sha256 = "fb4039376762a68037f44d392d0b0b608d890c7125be9d6bd38495446546015d"

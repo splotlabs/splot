@@ -1086,7 +1086,7 @@ fn hole_fill_choose_stream(
     bit_depth: BitDepth,
     preset: &'static PresetParams,
 ) -> (Vec<u8>, Vec<u8>, Vec<FrameHeaderCore>, IntraFrameCoder) {
-    let mut config = config(136, 72, bit_depth, 6, 180);
+    let mut config = config(136, 72, bit_depth, 6, 195);
     config.chroma = chroma;
     config.tiles = TileLayout::Uniform {
         cols_log2: 1,
@@ -1094,7 +1094,7 @@ fn hole_fill_choose_stream(
     };
     config.threads = splot_parallel::ThreadCount::from(threads);
     let coder = IntraFrameCoder::with_preset(&config, preset).unwrap();
-    super::carry::planned_stream_frames(&config, coder, hole_fill_choice_frame, 180, 9)
+    super::carry::planned_stream_frames(&config, coder, hole_fill_choice_frame, 195, 9)
 }
 
 /// `(tip_frame_mode, allow_tip_hole_fill)` of every TIP frame in `cores`.
