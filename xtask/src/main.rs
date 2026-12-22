@@ -263,7 +263,7 @@ fn run_ci(fast: bool, only: Option<CiGroup>, exclude_tests: &[String]) -> Result
     if runs(CiGroup::Checks) {
         run_checks(fast)?;
     }
-    if !fast && runs(CiGroup::Evidence) {
+    if !fast && runs(CiGroup::Evidence) && !exclude_tests.iter().any(|p| p == "splot-decode") {
         run_block_evidence()?;
     }
     if !fast && runs(CiGroup::Tests) {

@@ -5336,7 +5336,7 @@ perf = "pending"
 
 [feature.proof]
 tests = ["crates/splot-encode/src/ext_partition_tests.rs::ext_partitions_decode_to_the_encoder_recon_on_any_thread_count", "crates/splot-encode/src/ext_partition_tests.rs::search_codes_three_way_and_uneven_four_way_partitions", "crates/splot-encode/src/ext_partition_tests.rs::sequence_flags_follow_the_preset_level", "crates/splot-encode/src/ext_partition_tests.rs::avm_decodes_ext_partitions_like_splot", "crates/splot-encode/src/rd/partition_tests.rs::extended_margins_gate_the_three_and_four_way_trials", "crates/splot-encode/src/rd/partition_tests.rs::exhaustive_search_is_optimal"]
-commands = ["cargo test -p splot-encode ext_partitions --locked", "cargo test -p splot-encode partition_tests --locked", "SPLOT_AVM_DECODER=avmdec cargo test -p splot-encode avm_decodes_ext_partitions --locked -- --ignored"]
+commands = ["cargo test -p splot-encode ext_partitions --locked", "cargo test -p splot-encode partition_tests --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode avm_decodes_ext_partitions --locked -- --ignored"]
 fixtures = []
 diagnostics = []
 
@@ -6806,7 +6806,7 @@ perf = "pending"
 
 [feature.proof]
 tests = ["crates/splot-encode/src/sdp_tests.rs::sdp_streams_decode_to_the_encoder_recon_on_any_thread_count", "crates/splot-encode/src/sdp_tests.rs::sdp_search_codes_chroma_trees_that_merge_luma_nodes", "crates/splot-encode/src/sdp_tests.rs::free_sdp_chroma_trees_decode_on_any_thread_count", "crates/splot-encode/src/intra_frame_ext_sdp_tests.rs::extended_sdp_regions_decode_on_any_thread_count", "crates/splot-encode/src/intra_frame_ext_sdp_tests.rs::the_facade_codes_region_type_where_the_decoder_reads_it", "crates/splot-encode/src/intra_frame_ext_sdp_tests.rs::avm_decodes_extended_sdp_streams_like_splot", "crates/splot-encode/src/sdp_tests.rs::avm_decodes_sdp_streams_like_splot", "crates/splot-encode/src/tile_writer/tests.rs::sdp_key_frames_decode_to_the_encoder_recon", "crates/splot-encode/src/tile_writer/tests.rs::sdp_chroma_tree_follows_the_luma_tree_rules", "crates/splot-encode/src/tile_writer/tests.rs::rejects_sdp_tree_mismatches", "crates/splot-encode/src/tile_writer/tests.rs::sdp_chroma_leaves_refuse_luma_only_syntax", "crates/splot-encode/src/tile_writer/tests.rs::avm_decodes_random_key_frames_like_splot"]
-commands = ["cargo test -p splot-encode sdp --locked", "SPLOT_AVM_DECODER=avmdec cargo test -p splot-encode avm_decodes_random_key_frames --locked -- --ignored", "SPLOT_AVM_DECODER=avmdec cargo test -p splot-encode avm_decodes_sdp_streams --locked -- --ignored", "SPLOT_AVM_DECODER=avmdec cargo test -p splot-encode avm_decodes_extended_sdp_streams --locked -- --ignored"]
+commands = ["cargo test -p splot-encode sdp --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode avm_decodes_random_key_frames --locked -- --ignored", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode avm_decodes_sdp_streams --locked -- --ignored", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode avm_decodes_extended_sdp_streams --locked -- --ignored"]
 fixtures = []
 diagnostics = []
 
@@ -6838,7 +6838,7 @@ perf = "pending"
 
 [feature.proof]
 tests = ["crates/splot-encode/src/sb256_tests.rs::sb256_streams_decode_to_the_encoder_recon_on_any_thread_count", "crates/splot-encode/src/sb256_tests.rs::sb256_search_codes_256_wide_inter_leaves", "crates/splot-encode/src/sb256_tests.rs::avm_decodes_sb256_streams_like_splot", "crates/splot-encode/src/headers/inter_stream_tests.rs::inter_headers_parse_with_the_reference_state"]
-commands = ["cargo test -p splot-encode sb256 --locked", "SPLOT_AVM_DECODER=avmdec cargo test -p splot-encode avm_decodes_sb256 --locked -- --ignored"]
+commands = ["cargo test -p splot-encode sb256 --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode avm_decodes_sb256 --locked -- --ignored"]
 fixtures = []
 diagnostics = []
 
@@ -6966,7 +6966,7 @@ perf = "pending"
 
 [feature.proof]
 tests = ["crates/splot-encode/src/intra_frame_warp_tests.rs::warp_streams_decode_to_the_encoder_recon", "crates/splot-encode/src/intra_frame_warp_tests.rs::warp_streams_match_on_any_thread_count", "crates/splot-encode/src/intra_frame_warp_tests.rs::zoom_frames_code_warp_leaves", "crates/splot-encode/src/intra_frame_warp_tests.rs::warp_search_keeps_the_cheapest_models_under_the_bar", "crates/splot-encode/src/intra_frame_warp_tests.rs::two_model_warp_streams_decode_to_the_encoder_recon", "crates/splot-encode/src/warp.rs::tests::the_gate_follows_the_warp_win_ratio", "crates/splot-encode/src/intra_frame_warp_tests.rs::integer_mv_warp_streams_decode_to_the_encoder_recon", "crates/splot-encode/src/intra_frame_warp_tests.rs::avm_decodes_warp_streams_like_splot", "crates/splot-encode/src/intra_frame_tests.rs::random_inter_leaves_decode_to_the_writer_recon", "crates/splot-encode/src/headers/inter_stream_tests.rs::warp_frames_code_their_motion_modes_and_allow_warpmv_mode"]
-commands = ["cargo test -p splot-encode warp --locked", "SPLOT_AVM_DECODER=avmdec cargo test -p splot-encode avm_decodes_warp --locked -- --ignored"]
+commands = ["cargo test -p splot-encode warp --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode avm_decodes_warp --locked -- --ignored"]
 fixtures = []
 diagnostics = []
 
@@ -6998,7 +6998,7 @@ perf = "not-applicable"
 
 [feature.proof]
 tests = ["crates/splot-encode/src/grain_tests.rs::white_noise_synthesizes_its_deviation", "crates/splot-encode/src/grain_tests.rs::correlated_noise_synthesizes_its_correlation", "crates/splot-encode/src/grain_tests.rs::chroma_noise_that_follows_luma_indexes_by_luma", "crates/splot-encode/src/grain_tests.rs::equal_noise_takes_chroma_scaling_from_luma", "crates/splot-encode/src/grain_tests.rs::quiet_sources_get_no_grain", "crates/splot-encode/src/grain_tests.rs::chroma_420_pads_the_plane_without_points", "crates/splot-encode/src/grain_tests.rs::textured_frame_isolates_flat_noise", "crates/splot-encode/src/grain_tests.rs::content_description_derives_clip_and_mc_identity", "crates/splot-encode/src/grain_tests.rs::grain_modes_calibrate_block_size_overlap_and_clipping", "crates/splot-encode/src/grain_tests.rs::slot_model_distance_handles_shifts_lags_and_thresholds", "crates/splot-encode/src/grain_tests.rs::slot_table_reuses_evicts_lru_and_enforces_layer_and_leading_rules", "crates/splot-encode/src/grain_tests.rs::denoise_residual_fit_matches_source_noise_and_rejects_clean_texture", "crates/splot-encode/src/grain_denoise.rs::flat_frames_stay_exact_across_formats_and_bit_depths", "crates/splot-encode/src/grain_denoise.rs::denoiser_removes_white_and_correlated_noise_without_dc_drift_or_seams", "crates/splot-encode/src/intra_frame_grain_tests.rs::fitted_lags_decode_to_the_recon_plus_grain", "crates/splot-encode/src/intra_frame_grain_tests.rs::grain_streams_decode_to_the_recon_plus_grain", "crates/splot-encode/src/intra_frame_grain_tests.rs::grain_modes_decode_to_the_recon_plus_grain", "crates/splot-encode/src/intra_frame_grain_tests.rs::every_output_frame_gets_its_own_grain", "crates/splot-encode/src/intra_frame_grain_denoise_tests.rs::denoise_streams_save_bits_decode_to_recon_plus_grain_and_stay_thread_deterministic", "crates/splot-encode/src/intra_frame_grain_denoise_tests.rs::denoise_combines_with_modes_slot_updates_and_single_picture", "crates/splot-encode/src/intra_frame_grain_denoise_tests.rs::avm_decodes_grain_denoise_streams_like_splot", "crates/splot-encode/src/intra_frame_grain_update_tests.rs::grain_slot_update_populates_reuses_skips_clean_and_evicts_lru", "crates/splot-encode/src/intra_frame_grain_update_tests.rs::grain_slot_update_respects_temporal_layers_and_open_loop_keys", "crates/splot-encode/src/intra_frame_grain_tests.rs::avm_decodes_grain_streams_like_splot", "crates/splot-encode/src/intra_frame_grain_tests.rs::avm_decodes_grain_modes_like_splot", "crates/splot-encode/src/intra_frame_grain_update_tests.rs::avm_decodes_grain_slot_update_like_splot", "crates/splot-encode/src/intra_frame_tip_tests.rs::tip_output_frames_decode_with_film_grain", "crates/splot-encode/src/intra_frame_tip_tests.rs::avm_decodes_grain_tip_output_like_splot", "crates/splot-encode/src/headers/stream_tests.rs::film_grain_slots_and_fgm_ids_round_trip", "crates/splot-encode/src/headers/inter_stream_tests.rs::show_existing_frame_obu_parses_complete", "crates/splot-encode/src/headers/inter_stream_tests.rs::film_grain_headers_code_the_seed_and_the_model", "crates/splot-cli/tests/encode_decode_roundtrip.rs::film_grain_modes_validate_and_decode", "crates/splot-cli/tests/encode_decode_roundtrip.rs::film_grain_update_validates_and_decodes", "crates/splot-cli/tests/encode_decode_roundtrip.rs::denoise_noise_level_validates_and_decodes"]
-commands = ["cargo test -p splot-encode grain --locked", "cargo test -p splot-cli --test encode_decode_roundtrip denoise_noise_level_validates_and_decodes --locked", "SPLOT_AVM_DECODER=avmdec cargo test -p splot-encode avm_decodes_grain --locked -- --ignored"]
+commands = ["cargo test -p splot-encode grain --locked", "cargo test -p splot-cli --test encode_decode_roundtrip denoise_noise_level_validates_and_decodes --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode avm_decodes_grain --locked -- --ignored"]
 fixtures = []
 diagnostics = []
 
@@ -7030,7 +7030,7 @@ perf = "todo"
 
 [feature.proof]
 tests = ["crates/splot-encode/src/intra_frame_tests.rs::random_inter_leaves_decode_to_the_writer_recon", "crates/splot-encode/src/intra_frame_tests.rs::avm_decodes_inter_frames_like_splot", "crates/splot-encode/src/intra_frame_compound_tests.rs::compound_type_streams_decode_on_any_thread_count", "crates/splot-encode/src/intra_frame_compound_tests.rs::compound_types_off_disable_the_sequence_tools", "crates/splot-encode/src/intra_frame_compound_tests.rs::forced_compound_types_decode_on_any_thread_count", "crates/splot-encode/src/intra_frame_compound_tests.rs::searched_compound_types_decode_on_any_thread_count", "crates/splot-encode/src/kernels/compound.rs::tests::simd_matches_scalar", "crates/splot-encode/src/kernels/compound.rs::tests::moments_score_the_blend", "crates/splot-encode/src/compound_search.rs::tests::closed_form_costs_equal_the_blend_error", "crates/splot-encode/src/intra_frame_compound_tests.rs::avm_decodes_compound_types_like_splot", "crates/splot-encode/src/encoder_syntax/encoder_leaf/blend.rs::tests::wedge_symbols_read_back_to_their_index", "crates/splot-encode/src/headers/stream_tests.rs::every_tool_flag_reaches_the_parsed_header"]
-commands = ["cargo test -p splot-encode compound --locked", "SPLOT_AVM_DECODER=avmdec cargo test -p splot-encode avm_decodes_ --locked -- --ignored"]
+commands = ["cargo test -p splot-encode compound --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode avm_decodes_ --locked -- --ignored"]
 fixtures = []
 diagnostics = []
 
@@ -7062,7 +7062,7 @@ perf = "pending"
 
 [feature.proof]
 tests = ["crates/splot-encode/src/write/global_motion.rs::tests::global_params_round_trip_through_the_reader", "crates/splot-encode/src/write/global_motion.rs::tests::rejects_values_the_reader_cannot_produce", "crates/splot-encode/src/headers/inter_stream_tests.rs::global_motion_models_round_trip_through_the_parser", "crates/splot-encode/src/headers/inter_stream_tests.rs::global_motion_predict_codes_their_ref_and_the_same_models", "crates/splot-encode/src/intra_frame_gm_tests.rs::global_motion_predict_changes_only_the_parameter_bits", "crates/splot-encode/src/intra_frame_gm_tests.rs::global_motion_streams_decode_to_the_encoder_recon", "crates/splot-encode/src/intra_frame_gm_tests.rs::global_motion_streams_match_on_any_thread_count", "crates/splot-encode/src/intra_frame_gm_tests.rs::the_encoder_estimates_and_codes_global_motion", "crates/splot-encode/src/intra_frame_gm_tests.rs::global_global_leaves_store_the_model_of_each_global_list", "crates/splot-encode/src/intra_frame_gm_tests.rs::avm_decodes_global_motion_streams_like_splot", "crates/splot-encode/src/intra_frame_tests.rs::random_inter_leaves_decode_to_the_writer_recon", "crates/splot-encode/src/global_motion.rs::tests::ransac_recovers_a_rotation_zoom_among_outliers", "crates/splot-encode/src/global_motion.rs::tests::ransac_refuses_noise_and_the_identity"]
-commands = ["cargo test -p splot-core global_motion --locked", "cargo test -p splot-encode global_motion --locked", "SPLOT_AVM_DECODER=avmdec cargo test -p splot-encode avm_decodes_global_motion --locked -- --ignored"]
+commands = ["cargo test -p splot-core global_motion --locked", "cargo test -p splot-encode global_motion --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode avm_decodes_global_motion --locked -- --ignored"]
 fixtures = []
 diagnostics = []
 
@@ -7094,7 +7094,7 @@ perf = "todo"
 
 [feature.proof]
 tests = ["crates/splot-encode/src/intra_frame_tests.rs::random_inter_leaves_decode_to_the_writer_recon", "crates/splot-encode/src/intra_frame_tests.rs::avm_decodes_inter_frames_like_splot", "crates/splot-encode/src/intra_frame_compound_tests.rs::interintra_streams_decode_on_any_thread_count", "crates/splot-encode/src/intra_frame_compound_tests.rs::avm_decodes_interintra_like_splot", "crates/splot-encode/src/intra_frame_compound_tests.rs::forced_interintra_at_tile_edges_decodes", "crates/splot-encode/src/headers/stream_tests.rs::every_tool_flag_reaches_the_parsed_header"]
-commands = ["cargo test -p splot-encode interintra --locked", "SPLOT_AVM_DECODER=avmdec cargo test -p splot-encode avm_decodes_interintra --locked -- --ignored"]
+commands = ["cargo test -p splot-encode interintra --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode avm_decodes_interintra --locked -- --ignored"]
 fixtures = []
 diagnostics = []
 
@@ -7126,7 +7126,7 @@ perf = "todo"
 
 [feature.proof]
 tests = ["crates/splot-encode/src/intra_frame_tests.rs::random_inter_leaves_decode_to_the_writer_recon", "crates/splot-encode/src/intra_frame_tests.rs::avm_decodes_inter_frames_like_splot", "crates/splot-encode/src/intra_frame_compound_tests.rs::bawp_streams_decode_on_any_thread_count", "crates/splot-encode/src/intra_frame_compound_tests.rs::avm_decodes_bawp_streams_like_splot", "crates/splot-encode/src/intra_frame_compound_tests.rs::bawp_templates_fit_only_inside_the_reference", "crates/splot-encode/src/encoder_syntax/encoder_leaf/blend.rs::tests::bawp_templates_stay_inside_the_plane", "crates/splot-encode/src/headers/stream_tests.rs::every_tool_flag_reaches_the_parsed_header", "crates/splot-encode/src/intra_frame_tip_tests.rs::tip_newmv_and_bawp_variants_decode_on_any_thread_count"]
-commands = ["cargo test -p splot-encode bawp --locked", "SPLOT_AVM_DECODER=avmdec cargo test -p splot-encode avm_decodes_bawp --locked -- --ignored"]
+commands = ["cargo test -p splot-encode bawp --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode avm_decodes_bawp --locked -- --ignored"]
 fixtures = []
 diagnostics = []
 
@@ -7190,7 +7190,7 @@ perf = "partial"
 
 [feature.proof]
 tests = ["crates/splot-encode/src/rd/stages.rs::tests::budgets_keep_the_cheapest_of_each_class_and_ties_keep_the_earlier", "crates/splot-encode/src/rd/stages.rs::tests::open_limits_keep_everything", "crates/splot-encode/src/intra_frame_mds_tests.rs::staged_streams_decode_on_any_thread_count", "crates/splot-encode/src/intra_frame_mds_tests.rs::open_limits_drop_no_candidate", "crates/splot-encode/src/intra_frame_mds_tests.rs::open_budgets_code_the_unstaged_stream", "crates/splot-encode/src/intra_frame_mds_tests.rs::mds1_streams_decode_on_any_thread_count", "crates/splot-encode/src/intra_frame_mds_tests.rs::full_trials_255_code_the_old_full_trial_stream", "crates/splot-encode/src/intra_frame_mds_tests.rs::avm_decodes_staged_streams_like_splot", "crates/splot-encode/src/intra_frame_mds_tests.rs::skip_early_breakout_triggers_on_static_and_skips_high_residual", "crates/splot-encode/src/intra_frame_mds_tests.rs::skip_early_breakout_streams_decode_on_any_thread_count", "crates/splot-encode/src/intra_frame_mds_tests.rs::avm_decodes_skip_early_breakout_like_splot", "crates/splot-encode/src/intra_frame_compound_tests.rs::batched_near_near_vectors_match_the_decoder", "crates/splot-encode/src/preset.rs::tests::every_field_is_monotone_from_slow_to_fast"]
-commands = ["cargo test -p splot-encode mds --locked", "SPLOT_AVM_DECODER=avmdec cargo test -p splot-encode avm_decodes_staged --locked -- --ignored"]
+commands = ["cargo test -p splot-encode mds --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode avm_decodes_staged --locked -- --ignored"]
 fixtures = []
 diagnostics = []
 
@@ -7222,7 +7222,7 @@ perf = "partial"
 
 [feature.proof]
 tests = ["crates/splot-encode/src/rd/partition_tests.rs::levels_limit_the_searched_blocks", "crates/splot-encode/src/rd/partition_tests.rs::first_pass_levels_split_where_the_quadrants_cost_less", "crates/splot-encode/src/rd/partition_tests.rs::a_forced_partition_outside_the_window_still_codes", "crates/splot-encode/src/rd/partition_tests.rs::hme_depth_floor_zero_matches_plain_first_pass_levels", "crates/splot-encode/src/rd/partition_tests.rs::hme_depth_floor_clamps_uniform_low_sad_and_blocks_deeper_splits", "crates/splot-encode/src/rd/partition_tests.rs::hme_depth_floor_rejects_hot_quadrant_and_high_sad", "crates/splot-encode/src/rd/partition_tests.rs::hme_depth_floor_handles_frame_edge_forced_split", "crates/splot-encode/src/intra_frame_mds_tests.rs::two_pass_streams_decode_on_any_thread_count", "crates/splot-encode/src/intra_frame_mds_tests.rs::avm_decodes_two_pass_streams_like_splot", "crates/splot-encode/src/intra_frame_mds_tests.rs::hme_depth_floor_streams_decode_on_any_thread_count", "crates/splot-encode/src/intra_frame_mds_tests.rs::avm_decodes_hme_depth_floor_like_splot", "crates/splot-encode/src/preset.rs::tests::every_field_is_monotone_from_slow_to_fast"]
-commands = ["cargo test -p splot-encode two_pass --locked", "SPLOT_AVM_DECODER=avmdec cargo test -p splot-encode avm_decodes_two_pass --locked -- --ignored"]
+commands = ["cargo test -p splot-encode two_pass --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode avm_decodes_two_pass --locked -- --ignored"]
 fixtures = []
 diagnostics = []
 
@@ -7318,7 +7318,7 @@ perf = "partial"
 
 [feature.proof]
 tests = ["crates/splot-encode/src/temporal_filter_tests.rs::filtering_removes_noise_along_the_motion", "crates/splot-encode/src/temporal_filter_tests.rs::neighbours_follow_the_frame_kind_and_the_noise", "crates/splot-encode/src/temporal_filter_tests.rs::only_key_and_hidden_base_frames_are_filtered", "crates/splot-encode/src/temporal_filter_tests.rs::a_filter_that_moves_the_frame_too_far_is_not_used", "crates/splot-encode/src/temporal_filter_tests.rs::worker_pools_filter_alike", "crates/splot-encode/src/temporal_filter_tests.rs::the_noise_level_grows_with_the_noise", "crates/splot-encode/src/kernels/temporal_filter.rs::tests::weights_match_scalar", "crates/splot-encode/src/kernels/temporal_filter.rs::tests::accumulate_matches_scalar", "crates/splot-encode/src/kernels/temporal_filter.rs::tests::normalize_matches_scalar", "crates/splot-encode/src/intra_frame_tf_tests.rs::filtered_streams_decode_to_the_encoder_recon_on_any_thread_count", "crates/splot-encode/src/intra_frame_tf_tests.rs::a_zero_count_or_strength_codes_the_unfiltered_stream", "crates/splot-encode/src/intra_frame_tf_tests.rs::avm_decodes_filtered_streams_like_splot", "crates/splot-encode/src/preset.rs::tests::every_field_is_monotone_from_slow_to_fast"]
-commands = ["cargo test -p splot-encode temporal_filter --locked", "cargo test -p splot-encode tf:: --locked", "SPLOT_AVM_DECODER=avmdec cargo test -p splot-encode avm_decodes_filtered --locked -- --ignored"]
+commands = ["cargo test -p splot-encode temporal_filter --locked", "cargo test -p splot-encode tf:: --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode avm_decodes_filtered --locked -- --ignored"]
 fixtures = []
 diagnostics = []
 
@@ -7382,7 +7382,7 @@ perf = "partial"
 
 [feature.proof]
 tests = ["crates/splot-encode/src/intra_frame_mds_tests.rs::reference_intra_skip_streams_decode_on_any_thread_count", "crates/splot-encode/src/intra_frame_mds_tests.rs::avm_decodes_reference_intra_skip_streams_like_splot", "crates/splot-encode/src/preset.rs::tests::every_field_is_monotone_from_slow_to_fast"]
-commands = ["cargo test -p splot-encode reference_intra --locked", "SPLOT_AVM_DECODER=avmdec cargo test -p splot-encode avm_decodes_reference_intra --locked -- --ignored"]
+commands = ["cargo test -p splot-encode reference_intra --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode avm_decodes_reference_intra --locked -- --ignored"]
 fixtures = []
 diagnostics = []
 
@@ -7478,7 +7478,7 @@ perf = "done"
 
 [feature.proof]
 tests = ["crates/splot-encode/src/intra_tools_tests.rs::fast_decode_streams_decode_to_the_encoder_recon_on_any_thread_count", "crates/splot-encode/src/intra_tools_tests.rs::avm_decodes_fast_decode_frames_like_splot", "crates/splot-encode/src/loop_filter_tests.rs::cdef_strengths_cap_the_coded_sets", "crates/splot-encode/src/preset.rs::tests::every_field_is_monotone_from_slow_to_fast"]
-commands = ["cargo test -p splot-encode fast_decode --locked", "SPLOT_AVM_DECODER=avmdec cargo test -p splot-encode avm_decodes_fast_decode --locked -- --ignored"]
+commands = ["cargo test -p splot-encode fast_decode --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode avm_decodes_fast_decode --locked -- --ignored"]
 fixtures = []
 diagnostics = []
 
@@ -7542,7 +7542,7 @@ perf = "done"
 
 [feature.proof]
 tests = ["crates/splot-encode/src/tpl.rs::tests::ssim_lambda_follows_the_block_variance", "crates/splot-encode/src/intra_frame_delta_q_tests.rs::ssim_tuned_streams_decode_to_the_encoder_recon_on_any_thread_count", "crates/splot-encode/src/intra_frame_delta_q_tests.rs::avm_decodes_delta_q_frames_like_splot", "crates/splot-encode/src/intra_tools_tests.rs::ac_energy_loss_charges_lost_texture", "crates/splot-encode/src/intra_tools_tests.rs::vq_tuned_frames_decode_to_the_encoder_recon_on_any_thread_count", "crates/splot-encode/src/intra_tools_tests.rs::avm_decodes_vq_tuned_frames_like_splot", "crates/splot-encode/src/preset.rs::tests::every_field_is_monotone_from_slow_to_fast"]
-commands = ["cargo test -p splot-encode tuned --locked", "SPLOT_AVM_DECODER=avmdec cargo test -p splot-encode avm_decodes_vq --locked -- --ignored"]
+commands = ["cargo test -p splot-encode tuned --locked", "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode avm_decodes_vq --locked -- --ignored"]
 fixtures = []
 diagnostics = []
 
@@ -7771,8 +7771,8 @@ perf = "not-applicable"
 [feature.proof]
 tests = []
 commands = [
-    "python3 scripts/check-encoder-avm.py .work/ewouth-av2 --avmdec avmdec",
-    "SPLOT_AVM_DECODER=avmdec cargo test -p splot-encode --lib --locked -- avm --ignored",
+    "python3 scripts/check-encoder-avm.py .work/ewouth-av2 --avmdec <avm>/build/avmdec",
+    "SPLOT_AVM_DECODER=<avm>/build/avmdec cargo test -p splot-encode --lib --locked -- avm --ignored",
 ]
 fixtures = ["tests/conformance/ewouth-av2.toml"]
 diagnostics = []

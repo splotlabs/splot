@@ -81,6 +81,14 @@ input_sha256 = "{hashlib.sha256(self.data).hexdigest()}"
         self.assertEqual(self.requests, ["TLS"] * 3)
         self.assertFalse(self.sample.exists())
 
+    def test_fetch_checks_the_given_directory_not_a_nested_one(self):
+        nested = self.root / "samples"
+        nested.mkdir()
+        (nested / self.sample.name).write_bytes(self.data)
+        self.sample.write_bytes(b"wrong")
+        with self.assertRaisesRegex(SystemExit, "input SHA-256 differs"):
+            self.fetch(self.data)
+
     def test_retry_replaces_partial_data(self):
         self.fetch(self.data, stalls=1)
         self.assertEqual(self.sample.read_bytes(), self.data)

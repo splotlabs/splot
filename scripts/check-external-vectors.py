@@ -228,7 +228,7 @@ def check(corpus, root, splot, thread_override=None, fetch=None, parallel=False,
             revision = subprocess.check_output(["git", "-C", root, "rev-parse", "HEAD"], text=True).strip()
             if revision != manifest["revision"]:
                 raise SystemExit(f"The sample revision differs: expected {manifest['revision']}, got {revision}.")
-        if (root / "samples").is_dir():
+        if not fetch and (root / "samples").is_dir():
             root = root / "samples"
         if fetch:
             by_path = {s["path"]: s for s in manifest["stream"]}
@@ -318,7 +318,7 @@ if __name__ == "__main__":
     parser.add_argument("--shard", type=parse_shard, metavar="I/N",
                         help="check part I of N equal parts of the EwoutH streams")
     parser.add_argument("--fetch", action="append", metavar="PATH",
-                        help="download and verify only this stream; no decode")
+                        help="download this stream to ROOT and verify it; no decode")
     args = parser.parse_args()
     if args.shard and (args.corpus != "ewouth-av2" or args.fetch):
         parser.error("--shard needs the ewouth-av2 corpus and excludes --fetch")
