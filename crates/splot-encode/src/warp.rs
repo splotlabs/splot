@@ -205,6 +205,9 @@ impl Scorer<'_, '_> {
                     }),
                     ..modes
                 };
+                if self.scored.iter().any(|&(_, seen)| seen == candidate) {
+                    continue;
+                }
                 if let Some(cost) = self.score(candidate)?
                     && cost < best
                 {
@@ -255,6 +258,9 @@ impl Scorer<'_, '_> {
                     },
                     ..modes
                 };
+                if self.scored.iter().any(|&(_, seen)| seen == candidate) {
+                    continue;
+                }
                 if let Some(cost) = self.score(candidate)?
                     && cost < best
                 {

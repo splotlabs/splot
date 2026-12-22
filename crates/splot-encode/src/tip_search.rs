@@ -61,6 +61,7 @@ impl TrialCoder<'_, '_> {
         let mut best: Option<(u64, InterModes)> = None;
         let mut center = start.1;
         let step_min = self.syntax.mv_step();
+        let mut seen = Vec::with_capacity(64);
         for step in STEPS.into_iter().filter(|&step| step >= step_min) {
             for _ in 0..MOVES {
                 let mut moved = false;
@@ -76,9 +77,10 @@ impl TrialCoder<'_, '_> {
                     else {
                         continue;
                     };
-                    if best.is_some_and(|(_, seen)| seen.mv == coded.mv) {
+                    if seen.contains(&coded.mv) {
                         continue;
                     }
+                    seen.push(coded.mv);
                     let Some(cost) = self.tip_cost(leaf, motion, InterPrediction::Single(coded))?
                     else {
                         continue;
@@ -94,7 +96,8 @@ impl TrialCoder<'_, '_> {
                 }
             }
         }
-        let Some((_, found)) = best.filter(|(_, found)| !tip.near.contains(&found.mv)) else {
+        let Some((found_cost, found)) = best.filter(|(_, found)| !tip.near.contains(&found.mv))
+        else {
             #[cfg(test)]
             TIP_NEWMV_ON_NEAR.set(TIP_NEWMV_ON_NEAR.get() + usize::from(best.is_some()));
             return Ok(None);
@@ -120,7 +123,9 @@ impl TrialCoder<'_, '_> {
         if !self.preset.tip_amvd || !self.syntax.adaptive_mvd() {
             return Ok(Some(coded));
         }
-        self.tip_amvd_choice(leaf, motion, tip, coded).map(Some)
+        let known_cost = (coded.drl == found.drl).then_some(found_cost);
+        self.tip_amvd_choice(leaf, motion, tip, coded, known_cost)
+            .map(Some)
     }
 
     /// Adaptive-MVD bracketing search for a TIP `NEWMV` around `coded`.
@@ -132,12 +137,15 @@ impl TrialCoder<'_, '_> {
         motion: &MotionSearch,
         tip: &SingleMvs,
         coded: InterModes,
+        known_cost: Option<u64>,
     ) -> Result<InterModes> {
-        let mut best = (
-            self.tip_cost(leaf, motion, InterPrediction::Single(coded))?
+        let initial_cost = match known_cost {
+            Some(c) => c,
+            None => self
+                .tip_cost(leaf, motion, InterPrediction::Single(coded))?
                 .unwrap_or(u64::MAX),
-            coded,
-        );
+        };
+        let mut best = (initial_cost, coded);
         let template = InterModes {
             amvd: true,
             ..coded

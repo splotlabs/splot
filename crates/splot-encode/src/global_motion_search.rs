@@ -67,8 +67,6 @@ type Model = [f64; 6];
 /// the textured blocks of side `block` (`(cols, rows)` of them, `intra` their
 /// intra SATDs); `sad_per_bit` (Q8) weighs the parameter bits; `seed` makes
 /// the sampling deterministic.
-#[cold]
-#[inline(never)]
 pub(crate) fn estimate(
     frames: &LumaPair<'_>,
     (motion, intra): (&[BlockMotion], &[u32]),
@@ -79,6 +77,7 @@ pub(crate) fn estimate(
     let scale = (block / crate::lookahead::BLOCK) as i32;
     let mut pairs = Vec::new();
     let mut predicted = vec![0u16; block * block];
+    let mut seen = Vec::new();
     for row in 0..rows {
         for col in 0..cols {
             let index = row * cols + col;
@@ -90,15 +89,33 @@ pub(crate) fn estimate(
             }
             let (x, y) = (col * block, row * block);
             let start = (found.mv.0 * scale * 8, found.mv.1 * scale * 8);
-            if let Some((dx, dy)) =
-                refine_vector(frames, (x, y, block), start, scale * 8, &mut predicted)
-            {
+            if let Some((dx, dy)) = refine_vector(
+                frames,
+                (x, y, block),
+                start,
+                scale * 8,
+                &mut predicted,
+                &mut seen,
+            ) {
                 let (cx, cy) = (x as f64 + block as f64 / 2.0, y as f64 + block as f64 / 2.0);
                 pairs.push([cx, cy, cx + f64::from(dx) / 8.0, cy + f64::from(dy) / 8.0]);
             }
         }
     }
     let inliers = ransac(pairs, seed)?;
+    let rotzoom_ls = least_squares(&inliers, true);
+    let affine_ls = least_squares(&inliers, false);
+    let model_corner = |[m2, m3, m4, m5, _, _]: &Model| {
+        let (w, h) = (frames.width as f64, frames.height as f64);
+        ((m2 - 1.0).abs() * w + m3.abs() * h).max(m4.abs() * w + (m5 - 1.0).abs() * h) / 2.0
+    };
+    let max_ls_corner = rotzoom_ls
+        .as_ref()
+        .map_or(0.0, model_corner)
+        .max(affine_ls.as_ref().map_or(0.0, model_corner));
+    if max_ls_corner < MIN_CORNER_SAMPLES * 0.5 {
+        return None;
+    }
     let bits = |params: &[i32; 6]| param_bits(params).map(|b| b * sad_per_bit / 256);
     let zero = warp_sad(frames, &IDENTITY)?;
     let n = inliers.len() as f64;
@@ -112,9 +129,8 @@ pub(crate) fn estimate(
     });
     let baseline = zero.min(translation);
     let mut best: Option<(u64, [i32; 6])> = None;
-    for rotzoom in [true, false] {
-        let Some(start) = least_squares(&inliers, rotzoom).and_then(|m| quantize(m, rotzoom))
-        else {
+    for (rotzoom, model_ls) in [(true, rotzoom_ls), (false, affine_ls)] {
+        let Some(start) = model_ls.and_then(|m| quantize(m, rotzoom)) else {
             continue;
         };
         let cost = |params: &[i32; 6]| Some(warp_sad(frames, params)? + bits(params)?);
@@ -146,10 +162,13 @@ fn refine_vector(
     start: (i32, i32),
     range: i32,
     predicted: &mut [u16],
+    seen: &mut Vec<(i32, i32)>,
 ) -> Option<(i32, i32)> {
     if x + side > frames.width || y + side > frames.height {
         return None;
     }
+    seen.clear();
+    seen.push(start);
     let mut best = (block_sad(frames, (x, y, side), start, predicted)?, start);
     let mut step = range.max(8);
     while step >= 2 {
@@ -168,9 +187,13 @@ fn refine_vector(
                 (1, -1),
             ] {
                 let mv = (mx + dx * step, my + dy * step);
-                if (mv.0 - start.0).abs() > range + 8 || (mv.1 - start.1).abs() > range + 8 {
+                if (mv.0 - start.0).abs() > range + 8
+                    || (mv.1 - start.1).abs() > range + 8
+                    || seen.contains(&mv)
+                {
                     continue;
                 }
+                seen.push(mv);
                 if let Some(sad) = block_sad(frames, (x, y, side), mv, predicted)
                     && sad < best.0
                 {
@@ -191,6 +214,28 @@ fn block_sad(
     (mx, my): (i32, i32),
     predicted: &mut [u16],
 ) -> Option<u64> {
+    let dims = BlockDims::new(side, side).ok()?;
+    let src = frames.current.get(y * frames.width + x..)?;
+    if mx.trailing_zeros() >= 3 && my.trailing_zeros() >= 3 {
+        let rx = isize::try_from(x).ok()? + isize::try_from(mx >> 3).ok()?;
+        let ry = isize::try_from(y).ok()? + isize::try_from(my >> 3).ok()?;
+        if rx >= 0
+            && ry >= 0
+            && (rx as usize) + side <= frames.width
+            && (ry as usize) + side <= frames.height
+        {
+            let reference = frames
+                .reference
+                .get(ry as usize * frames.width + rx as usize..)?;
+            return Some(u64::from(kernels().sad(
+                src,
+                frames.width,
+                reference,
+                frames.width,
+                dims,
+            )));
+        }
+    }
     let view = PlaneSlice::from_contiguous(frames.reference, frames.width, frames.height).ok()?;
     let params = SubpelPredictParams {
         interp: InterpolationFilter::EightTap,
@@ -207,8 +252,6 @@ fn block_sad(
         bit_depth: frames.bit_depth,
     };
     subpel_predict_block_into_with(crate::simd_backend()?, &view, &params, predicted).ok()?;
-    let dims = BlockDims::new(side, side).ok()?;
-    let src = frames.current.get(y * frames.width + x..)?;
     Some(u64::from(kernels().sad(
         src,
         frames.width,
@@ -244,12 +287,18 @@ fn warp_sad(frames: &LumaPair<'_>, params: &[i32; 6]) -> Option<u64> {
                 bit_depth: frames.bit_depth,
             };
             warp_predict_block_into_with(backend, &view, &block, false, &mut predicted).ok()?;
-            for (r, pred) in predicted.chunks_exact(8).enumerate() {
-                let row = &frames.current[(y + r) * frames.width + x..][..8];
-                for (&a, &b) in row.iter().zip(pred) {
-                    sad += u64::from((i32::from(a) - b.clamp(0, max)).unsigned_abs());
-                }
+            let mut clamped = [0u16; 64];
+            for (dst, &b) in clamped.iter_mut().zip(&predicted) {
+                *dst = b.clamp(0, max) as u16;
             }
+            let dims = BlockDims::new(8, 8).ok()?;
+            sad += u64::from(kernels().sad(
+                &frames.current[y * frames.width + x..],
+                frames.width,
+                &clamped,
+                8,
+                dims,
+            ));
         }
     }
     Some(sad)

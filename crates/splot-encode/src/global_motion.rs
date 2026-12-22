@@ -85,10 +85,10 @@ pub(crate) fn estimate(
         };
         for reference in references {
             if level >= 2 {
-                let Some(motion) = lookahead.motion_blocks_only(display, reference) else {
+                let (Some(now), Some(then)) = (sources(display), sources(reference)) else {
                     continue;
                 };
-                let (Some(now), Some(then)) = (sources(display), sources(reference)) else {
+                let Some(motion) = lookahead.motion_blocks_only(display, reference) else {
                     continue;
                 };
                 let size = now.plane_sizes()[0];
@@ -211,14 +211,23 @@ pub(super) fn select_inliers<M: PartialEq>(
             if best.as_ref() == Some(&model) {
                 continue;
             }
-            // Even a perfect suffix cannot win if the prefix explains too few pairs.
-            let (prefix, suffix) = pairs.split_at(pairs.len() - most / 2);
-            let score = |part: &[Pair]| part.iter().filter(|pair| fits(&model, pair)).count();
-            let score_prefix = score(prefix);
-            if score_prefix + suffix.len() <= most {
+            let max_misses = pairs.len() - most - 1;
+            let mut misses = 0;
+            let mut count = 0;
+            for pair in &pairs {
+                if fits(&model, pair) {
+                    count += 1;
+                } else {
+                    misses += 1;
+                    if misses > max_misses {
+                        count = 0;
+                        break;
+                    }
+                }
+            }
+            if count == 0 {
                 continue;
             }
-            let count = score_prefix + score(suffix);
             if count == pairs.len() {
                 return Some(pairs);
             }
