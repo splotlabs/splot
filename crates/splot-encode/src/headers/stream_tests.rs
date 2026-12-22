@@ -443,7 +443,6 @@ fn wiener_ns_bank_reaches_the_parsed_header() {
     let class = |match_index, merged, subset, coeffs: [i16; 16]| WienerNsFrameFilterClass {
         match_index,
         merged,
-        ref_bank: 0,
         subset,
         wiener_ns_uv_sym: false,
         coeffs: WienerNsCoeffs::from_iter_checked(coeffs).unwrap(),
@@ -530,7 +529,6 @@ fn chroma_wiener_ns_banks_reach_the_parsed_header() {
         classes: splot_core::tile::InlineVec::from_iter_checked([WienerNsFrameFilterClass {
             match_index: 0,
             merged: false,
-            ref_bank: 0,
             subset: Some(subset),
             wiener_ns_uv_sym: sym,
             coeffs: WienerNsCoeffs::from_iter_checked(coeffs).unwrap(),

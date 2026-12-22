@@ -5,6 +5,7 @@
 #![allow(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 
 use crate::{BitDepth, DecodedFrame, PixelFormat, PlaneSize, ReconSample};
+use splot_core::simd::SimdBackend;
 use std::{
     io::{self, Write},
     num::NonZeroU32,
@@ -174,8 +175,12 @@ impl<W: Write> Y4mWriter<W> {
         "Flushes the wrapped writer." fn flush(&mut self) -> Y4mResult<()> => { self.writer.flush()?; Ok(()) };
         "Consumes the Y4M writer and returns the wrapped writer." fn into_inner(self) -> W => self.writer;
     }
-    /// Appends one decoded frame to the stream, rejecting format mismatches before writing.
-    pub fn write_frame<T: ReconSample>(&mut self, frame: &DecodedFrame<T>) -> Y4mResult<()> {
+    /// Appends one decoded frame to the stream using `backend`, rejecting format mismatches before writing.
+    pub fn write_frame<T: ReconSample>(
+        &mut self,
+        backend: SimdBackend,
+        frame: &DecodedFrame<T>,
+    ) -> Y4mResult<()> {
         let actual = Y4mFrameFormat::from_frame(frame);
         if actual != self.frame_format {
             return Err(Y4mError::StreamParameterMismatch {
@@ -184,7 +189,7 @@ impl<W: Write> Y4mWriter<W> {
             });
         }
         Y4mFrameHeader::new().write_to(&mut self.writer)?;
-        frame.write_raw(&mut self.writer)?;
+        frame.write_raw(backend, &mut self.writer)?;
         self.frames_written += 1;
         Ok(())
     }
@@ -214,7 +219,7 @@ mod tests {
         vis: PlaneRect,
         p: FramePlanes<T>,
     ) -> DecodedFrame<T> {
-        DecodedFrame::try_new(
+        crate::test_frame(
             DecodedFrameInfo::new(OutputIndex::new(0), bd, fmt, s, vis).unwrap(),
             p,
         )
@@ -239,7 +244,7 @@ mod tests {
         let mut out = Vec::new();
         Y4mWriter::from_frame(&mut out, f, fps())
             .unwrap()
-            .write_frame(f)
+            .write_frame(crate::test_backend(), f)
             .unwrap();
         out
     }
@@ -329,8 +334,8 @@ mod tests {
         let mut bytes = Vec::new();
         {
             let mut w = Y4mWriter::from_frame(&mut bytes, &f1, fps()).unwrap();
-            w.write_frame(&f1).unwrap();
-            w.write_frame(&f2).unwrap();
+            w.write_frame(crate::test_backend(), &f1).unwrap();
+            w.write_frame(crate::test_backend(), &f2).unwrap();
             assert_eq!(w.frames_written(), 2);
         }
         assert_eq!(
@@ -353,9 +358,9 @@ mod tests {
         let mut bytes = Vec::new();
         {
             let mut w = Y4mWriter::from_frame(&mut bytes, &f1, fps()).unwrap();
-            w.write_frame(&f1).unwrap();
+            w.write_frame(crate::test_backend(), &f1).unwrap();
             assert!(
-                matches!(w.write_frame(&mismatch), Err(Y4mError::StreamParameterMismatch { expected, actual }) if *expected == Y4mFrameFormat::from_frame(&f1) && *actual == Y4mFrameFormat::from_frame(&mismatch))
+                matches!(w.write_frame(crate::test_backend(), &mismatch), Err(Y4mError::StreamParameterMismatch { expected, actual }) if *expected == Y4mFrameFormat::from_frame(&f1) && *actual == Y4mFrameFormat::from_frame(&mismatch))
             );
         }
         assert_eq!(
@@ -378,7 +383,7 @@ mod tests {
             )
             .unwrap();
             assert!(
-                matches!(w.write_frame(&f), Err(Y4mError::Io { source }) if source.kind() == io::ErrorKind::BrokenPipe)
+                matches!(w.write_frame(crate::test_backend(), &f), Err(Y4mError::Io { source }) if source.kind() == io::ErrorKind::BrokenPipe)
             );
             assert_eq!(w.frames_written(), 0);
             if fail_on == 1 {

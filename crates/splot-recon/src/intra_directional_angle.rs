@@ -271,13 +271,22 @@ pub fn predict_intra_directional_angle_rect_into_with<T: ReconSample>(
     output: &mut [T],
     stride_samples: usize,
 ) -> Result<()> {
-    let edge = validate_inputs(bit_depth, size, angle, edges, output.len(), stride_samples)?;
-    write_prediction(
+    validate_common::<T>(bit_depth, size, output.len(), stride_samples)?;
+    let edge = (if angle.uses_above_edge() {
+        edges.above
+    } else {
+        edges.left
+    })
+    .ok_or(param_err("missing directional intra edge"))?;
+    validate_intra_edge_samples(backend, edge, size.width() + size.height(), bit_depth)?;
+    dispatch_one_sided(
         backend,
         bit_depth,
         size,
         angle,
+        lines::LineFilter::Bilinear,
         edge,
+        0,
         output,
         stride_samples,
     )
@@ -294,8 +303,8 @@ pub fn predict_intra_middle_directional_angle_rect_into_with<T: ReconSample>(
     output: &mut [T],
     stride_samples: usize,
 ) -> Result<()> {
-    let [left, above] =
-        validate_middle_inputs(bit_depth, size, edges, output.len(), stride_samples)?;
+    validate_common::<T>(bit_depth, size, output.len(), stride_samples)?;
+    let [left, above] = validate_middle_edges(backend, bit_depth, size, edges)?;
     dispatch_middle(
         backend,
         bit_depth,
@@ -321,14 +330,8 @@ pub fn predict_intra_middle_directional_angle_rect_idif_into_with<T: ReconSample
     output: &mut [T],
     stride_samples: usize,
 ) -> Result<()> {
-    let [left, above] = validate_middle_idif_mrl_inputs(
-        bit_depth,
-        size,
-        edges,
-        mrl_index,
-        output.len(),
-        stride_samples,
-    )?;
+    validate_common::<T>(bit_depth, size, output.len(), stride_samples)?;
+    let [left, above] = validate_middle_idif_edges(backend, bit_depth, size, edges, mrl_index)?;
     dispatch_middle(
         backend,
         bit_depth,
@@ -354,23 +357,18 @@ pub fn predict_intra_directional_angle_rect_one_sided_idif_into_with<T: ReconSam
     output: &mut [T],
     stride_samples: usize,
 ) -> Result<()> {
-    let edge = validate_one_sided_idif_inputs(
-        bit_depth,
-        size,
-        angle,
-        edges,
-        mrl_index,
-        output.len(),
-        stride_samples,
-    )?;
-    write_one_sided_idif_prediction(
+    validate_common::<T>(bit_depth, size, output.len(), stride_samples)?;
+    let edge = validate_one_sided_idif_edge(backend, bit_depth, size, angle, edges, mrl_index)?;
+    dispatch_one_sided(
         backend,
         bit_depth,
         size,
         angle,
+        lines::LineFilter::Idif,
         edge,
         mrl_index,
-        (output, stride_samples),
+        output,
+        stride_samples,
     )
 }
 
@@ -402,25 +400,6 @@ fn validate_common<T: ReconSample>(
     Ok(())
 }
 
-fn validate_inputs<T: ReconSample>(
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    angle: IntraDirectionalAngle,
-    edges: IntraDirectionalAngleEdges<'_, T>,
-    output_len: usize,
-    stride_samples: usize,
-) -> Result<&[T]> {
-    validate_common::<T>(bit_depth, size, output_len, stride_samples)?;
-    let edge = (if angle.uses_above_edge() {
-        edges.above
-    } else {
-        edges.left
-    })
-    .ok_or(param_err("missing directional intra edge"))?;
-    validate_intra_edge_samples(edge, size.width() + size.height(), bit_depth)?;
-    Ok(edge)
-}
-
 /// Keeps every left index of a middle block at -1 or above.
 const _: () = {
     let mut angle = 1;
@@ -431,34 +410,30 @@ const _: () = {
     }
 };
 
-fn validate_middle_inputs<T: ReconSample>(
+fn validate_middle_edges<T: ReconSample>(
+    backend: SimdBackend,
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     edges: IntraMiddleDirectionalAngleEdges<'_, T>,
-    output_len: usize,
-    stride_samples: usize,
 ) -> Result<[&[T]; 2]> {
-    validate_common::<T>(bit_depth, size, output_len, stride_samples)?;
     let left = edges
         .left_with_minus_one
         .ok_or(param_err("missing middle directional intra left edge"))?;
     let above = edges
         .above_with_minus_one
         .ok_or(param_err("missing middle directional intra above edge"))?;
-    validate_intra_edge_samples(left, size.height() + 1, bit_depth)?;
-    validate_intra_edge_samples(above, size.width() + 1, bit_depth)?;
+    validate_intra_edge_samples(backend, left, size.height() + 1, bit_depth)?;
+    validate_intra_edge_samples(backend, above, size.width() + 1, bit_depth)?;
     Ok([left, above])
 }
 
-fn validate_middle_idif_mrl_inputs<T: ReconSample>(
+fn validate_middle_idif_edges<T: ReconSample>(
+    backend: SimdBackend,
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     edges: IntraMiddleDirectionalAngleIdifEdges<'_, T>,
     mrl_index: usize,
-    output_len: usize,
-    stride_samples: usize,
 ) -> Result<[&[T]; 2]> {
-    validate_common::<T>(bit_depth, size, output_len, stride_samples)?;
     let left = edges
         .left_idif
         .ok_or(param_err("missing middle directional MRL IDIF left edge"))?;
@@ -471,6 +446,7 @@ fn validate_middle_idif_mrl_inputs<T: ReconSample>(
             .ok_or(ovf(context))
     };
     validate_intra_edge_samples(
+        backend,
         left,
         req(
             size.height(),
@@ -479,6 +455,7 @@ fn validate_middle_idif_mrl_inputs<T: ReconSample>(
         bit_depth,
     )?;
     validate_intra_edge_samples(
+        backend,
         above,
         req(
             size.width(),
@@ -487,32 +464,6 @@ fn validate_middle_idif_mrl_inputs<T: ReconSample>(
         bit_depth,
     )?;
     Ok([left, above])
-}
-
-fn write_prediction<T: ReconSample>(
-    backend: SimdBackend,
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    angle: IntraDirectionalAngle,
-    edge: &[T],
-    output: &mut [T],
-    stride_samples: usize,
-) -> Result<()> {
-    if angle == IntraDirectionalAngle::D45 {
-        copy_diagonal(size, &edge[1..], output, stride_samples);
-        return Ok(());
-    }
-    dispatch_one_sided(
-        backend,
-        bit_depth,
-        size,
-        angle,
-        lines::LineFilter::Bilinear,
-        edge,
-        0,
-        output,
-        stride_samples,
-    )
 }
 
 fn copy_diagonal<T: Copy>(size: IntraRectBlockSize, edge: &[T], output: &mut [T], stride: usize) {
@@ -536,6 +487,14 @@ fn dispatch_one_sided<T: ReconSample>(
     output: &mut [T],
     stride_samples: usize,
 ) -> Result<()> {
+    if angle == IntraDirectionalAngle::D45 {
+        let first = match filter {
+            lines::LineFilter::Bilinear => 1,
+            lines::LineFilter::Idif => 3 + mrl_index,
+        };
+        copy_diagonal(size, &edge[first..], output, stride_samples);
+        return Ok(());
+    }
     if let (Some(edge), Some(output)) = (T::u8_slice(edge), T::u8_slice_mut(output)) {
         return write_one_sided_lines(
             backend,
@@ -587,16 +546,14 @@ fn write_one_sided_lines<P: lines::LineSample>(
     )
 }
 
-fn validate_one_sided_idif_inputs<T: ReconSample>(
+fn validate_one_sided_idif_edge<T: ReconSample>(
+    backend: SimdBackend,
     bit_depth: BitDepth,
     size: IntraRectBlockSize,
     angle: IntraDirectionalAngle,
     edges: IntraDirectionalAngleIdifEdges<'_, T>,
     mrl_index: usize,
-    output_len: usize,
-    stride_samples: usize,
 ) -> Result<&[T]> {
-    validate_common::<T>(bit_depth, size, output_len, stride_samples)?;
     if edges.is_above != angle.uses_above_edge() {
         return Err(param_err("mismatched one-sided IDIF directional edge"));
     }
@@ -608,7 +565,7 @@ fn validate_one_sided_idif_inputs<T: ReconSample>(
         .checked_add(4)
         .and_then(|v| v.checked_add(mrl_ext))
         .ok_or(ovf("one-sided directional angle IDIF edge length"))?;
-    validate_intra_edge_samples(edge, edge_len, bit_depth)?;
+    validate_intra_edge_samples(backend, edge, edge_len, bit_depth)?;
     let max_base = one_sided_max_base(size, mrl_index)?;
     let (scaled, offset) = match angle.branch() {
         DirectionalAngleBranch::Above { .. } => (size.height() - 1, size.width() - 1),
@@ -641,32 +598,6 @@ fn one_sided_max_base(size: IntraRectBlockSize, mrl_index: usize) -> Result<i32>
         })
         .ok_or(ovf("one-sided directional angle maxBase"))?;
     i32::try_from(max_base).map_err(|_| ovf("one-sided directional angle maxBase range"))
-}
-
-fn write_one_sided_idif_prediction<T: ReconSample>(
-    backend: SimdBackend,
-    bit_depth: BitDepth,
-    size: IntraRectBlockSize,
-    angle: IntraDirectionalAngle,
-    edge: &[T],
-    mrl_index: usize,
-    (output, stride_samples): (&mut [T], usize),
-) -> Result<()> {
-    if angle == IntraDirectionalAngle::D45 {
-        copy_diagonal(size, &edge[3 + mrl_index..], output, stride_samples);
-        return Ok(());
-    }
-    dispatch_one_sided(
-        backend,
-        bit_depth,
-        size,
-        angle,
-        lines::LineFilter::Idif,
-        edge,
-        mrl_index,
-        output,
-        stride_samples,
-    )
 }
 
 fn dispatch_middle<T: ReconSample>(

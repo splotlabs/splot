@@ -42,24 +42,48 @@ pub_enums! {
     /// `MV_PRECISION_*` (AV2 § 3 / § 5.18.2).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[non_exhaustive]
-    pub enum MvPrecision { OnePel, HalfPel, QuarterPel, EighthPel }
+    pub enum MvPrecision {
+        /// Steps of one luma sample.
+        OnePel,
+        /// Steps of 1/2 luma sample.
+        HalfPel,
+        /// Steps of 1/4 luma sample.
+        QuarterPel,
+        /// Steps of 1/8 luma sample.
+        EighthPel,
+    }
     /// `TIP_FRAME_*` (AV2 § 3 / § 5.18.2).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[non_exhaustive]
-    pub enum TipFrameMode { Disabled, AsRef, AsOutput, Other(u8) }
+    pub enum TipFrameMode {
+        /// `TIP_FRAME_DISABLED`: the frame has no interpolated frame.
+        Disabled,
+        /// `TIP_FRAME_AS_REF`: blocks can refer to the interpolated frame.
+        AsRef,
+        /// `TIP_FRAME_AS_OUTPUT`: the interpolated frame is the decoded frame.
+        AsOutput,
+    }
     /// Why the inter control-region parse stopped (coverage stop, never truncation).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[non_exhaustive]
     pub enum InterStop {
-        UnmodeledDerivation, PoisonedReferenceState, ReachedSharedTail,
-        BruInactiveOrBridgeReturn, TipAsOutputReturn,
+        /// A value needs reference slots or a multi-frame header that are not available.
+        UnmodeledDerivation,
+        /// The state of a reference slot is not known.
+        PoisonedReferenceState,
+        /// This part is complete, and the tile and quantizer syntax follows.
+        ReachedSharedTail,
+        /// The syntax ends early for `bru_inactive` or a bridge frame.
+        BruInactiveOrBridgeReturn,
+        /// The syntax ends early for `TIP_FRAME_AS_OUTPUT`.
+        TipAsOutputReturn,
     }
 }
 enum_labels! {
     /// Returns a stable snake-case label.
     MvPrecision.label { Self::OnePel => "one_pel", Self::HalfPel => "half_pel", Self::QuarterPel => "quarter_pel", Self::EighthPel => "eighth_pel" }
     /// Returns a stable snake-case label.
-    TipFrameMode.label { Self::Disabled => "disabled", Self::AsRef => "as_ref", Self::AsOutput => "as_output", Self::Other(_) => "other" }
+    TipFrameMode.label { Self::Disabled => "disabled", Self::AsRef => "as_ref", Self::AsOutput => "as_output" }
     /// Returns a stable snake-case label.
     InterStop.label {
         Self::UnmodeledDerivation => "unmodeled_derivation", Self::PoisonedReferenceState => "poisoned_reference_state",
@@ -71,29 +95,56 @@ pub_structs! {
     /// `TipGlobalMv` from the TIP-as-output frame-header arm (§ 5.18.2).
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
     #[non_exhaustive]
-    pub struct TipGlobalMv { pub row: i32, pub col: i32 }
+    pub struct TipGlobalMv {
+        /// Vertical part.
+        pub row: i32,
+        /// Horizontal part.
+        pub col: i32,
+    }
     /// Parsed non-intra control region (AV2 § 5.18.2).
     #[derive(Debug, Clone, Default, PartialEq, Eq)]
     #[non_exhaustive]
+    #[expect(
+        missing_docs,
+        reason = "the other fields are syntax elements and variables of § 5.18.2"
+    )]
     pub struct InterControl {
-        pub stop: Option<InterStop>, pub signal_primary_ref_frame: Option<bool>,
-        pub disable_cross_frame_cdf_init: Option<bool>, pub disable_cdf_update: Option<bool>,
-        pub primary_ref_frame: Option<u8>, pub bridge_frame_overwrite_flag: Option<bool>,
-        pub refresh_frame_flags: Option<u32>, pub explicit_ref_frame_map: Option<bool>,
-        pub num_total_refs: Option<u32>, pub ref_frame_idx: RefIdxBuf, pub order_hints: RefIdxBuf,
-        pub frame_size: Option<FrameSize>, pub use_bru: Option<bool>, pub bru_ref: Option<u32>,
-        pub bru_inactive: Option<bool>, pub use_ref_frame_mvs: Option<bool>,
-        pub tmvp_sample_step_minus_1: Option<bool>, pub tip_frame_mode: Option<TipFrameMode>,
-        pub allow_tip_hole_fill: Option<bool>, pub tip_global_wtd_index: Option<u8>,
+        /// Point where the parse stopped; `None` when the data ended earlier.
+        pub stop: Option<InterStop>,
+        pub signal_primary_ref_frame: Option<bool>, pub disable_cross_frame_cdf_init: Option<bool>,
+        pub disable_cdf_update: Option<bool>,
+        /// Index in `ref_frame_idx`; 7 for none and 8 when the decoder selects it.
+        pub primary_ref_frame: Option<u8>,
+        pub bridge_frame_overwrite_flag: Option<bool>, pub refresh_frame_flags: Option<u32>,
+        pub explicit_ref_frame_map: Option<bool>,
+        pub num_total_refs: Option<u32>,
+        /// Reference slot for each reference, signaled or derived (§ 7.7).
+        pub ref_frame_idx: RefIdxBuf,
+        /// `OrderHints` for each reference.
+        pub order_hints: RefIdxBuf,
+        /// Signaled, default or reference frame size.
+        pub frame_size: Option<FrameSize>,
+        pub use_bru: Option<bool>, pub bru_ref: Option<u32>, pub bru_inactive: Option<bool>,
+        pub use_ref_frame_mvs: Option<bool>, pub tmvp_sample_step_minus_1: Option<bool>,
+        pub tip_frame_mode: Option<TipFrameMode>, pub allow_tip_hole_fill: Option<bool>,
+        pub tip_global_wtd_index: Option<u8>,
+        /// `TipGlobalMv`; `None` when the frame does not use TIP syntax.
         pub tip_global_mv: Option<TipGlobalMv>,
+        /// Filter for the interpolated frame.
         pub tip_interpolation_filter: Option<InterpolationFilter>,
         pub allow_df_sub_pu: Option<bool>, pub apply_deblocking_filter_tip: Option<bool>,
-        pub opfl_refine_type: Option<u32>, pub max_drl_bits_minus_1: Option<u32>,
-        pub mv_precision: Option<MvPrecision>, pub force_integer_mv: Option<bool>,
+        pub opfl_refine_type: Option<u32>,
+        /// Value after the `change_drl` adjustment, or that of the sequence.
+        pub max_drl_bits_minus_1: Option<u32>,
+        pub mv_precision: Option<MvPrecision>,
+        pub force_integer_mv: Option<bool>,
+        /// Filter for all blocks, or [`InterpolationFilter::Switchable`].
         pub interpolation_filter: Option<InterpolationFilter>,
         pub frame_enabled_motion_modes: Option<[bool; MOTION_MODES]>,
         pub allow_screen_content_tools: Option<bool>, pub allow_intrabc: Option<bool>,
-        pub max_bvp_drl_bits_minus_1: Option<u32>, pub has_invalid_ref_frame_idx: bool,
+        pub max_bvp_drl_bits_minus_1: Option<u32>,
+        /// A `ref_frame_idx` is not less than `NumRefFrames`.
+        pub has_invalid_ref_frame_idx: bool,
     }
 }
 impl MvPrecision {

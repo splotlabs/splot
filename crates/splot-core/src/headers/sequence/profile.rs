@@ -8,7 +8,20 @@ pub_enums! {
     /// AV2 profile named by `seq_profile_idc` / `multistream_profile_idc` (Annex A.2 Table A.1).
     #[derive(Debug, Clone, Copy)]
     pub enum ProfileIdc {
-        Main420Ip0, Main420Ip1, Main420Ip2, Main422Ip1, Main444Ip1, Reserved(u8), Configurable,
+        /// Value 0: 4:2:0, interoperability point 0.
+        Main420Ip0,
+        /// Value 1: 4:2:0, interoperability point 1.
+        Main420Ip1,
+        /// Value 2: 4:2:0, interoperability point 2.
+        Main420Ip2,
+        /// Value 3: 4:2:2, interoperability point 1.
+        Main422Ip1,
+        /// Value 4: 4:4:4, interoperability point 1.
+        Main444Ip1,
+        /// Values 5 to 30.
+        Reserved(u8),
+        /// Value 31: no defined profile fits, and other syntax elements give the limits (Annex A).
+        Configurable,
     }
 }
 impl ProfileIdc {

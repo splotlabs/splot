@@ -344,7 +344,7 @@ impl<'a, T: ReconSample> FrameRef<'a, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{BitDepth, DecodedFrame, FramePlanes, OutputIndex, PixelFormat, ReconError};
+    use crate::{BitDepth, FramePlanes, OutputIndex, PixelFormat, ReconError};
 
     #[test]
     fn plane_views_and_frame_ref_roundtrip_and_validate() {
@@ -395,7 +395,7 @@ mod tests {
             &[8]
         );
         let mk = |w, v: u8| Plane::from_vec(sz(w, w), w, rc(0, 0, w, w), vec![v; w * w]).unwrap();
-        let frm = DecodedFrame::try_new(
+        let frm = crate::test_frame(
             fi(PixelFormat::Yuv420),
             FramePlanes::new(mk(4, 7), Some(mk(2, 8)), Some(mk(2, 9))),
         )

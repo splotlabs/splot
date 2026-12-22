@@ -51,11 +51,11 @@ helpers! {
     }
     fn run<T: ReconSample>(mut ws: CurrentFrameWorkspace<T>, p: CompoundMcBlock<'_, T>) -> DecodedFrame<T> {
         dispatch(&mut CurrentFrameSurface::Frame(&mut ws), &p, false);
-        ws.freeze().expect("freeze")
+        ws.freeze(crate::test_support::test_backend()).expect("freeze")
     }
     fn run1<T: ReconSample>(mut ws: CurrentFrameWorkspace<T>, p: CompoundMcBlock<'_, T>) -> DecodedFrame<T> {
         dispatch(&mut CurrentFrameSurface::Frame(&mut ws), &p, true);
-        ws.freeze().expect("freeze")
+        ws.freeze(crate::test_support::test_backend()).expect("freeze")
     }
     fn vis<T: ReconSample>(f: &DecodedFrame<T>, p: P) -> Vec<T> {
         f.plane(p).unwrap().visible_rows().flat_map(|r| r.iter().copied()).collect()
@@ -110,7 +110,7 @@ helpers! {
         } else {
             FramePlanes::new(mk(lsz, width, lrc, py), Some(mk(csz, cw, crc, pu)), Some(mk(csz, cw, crc, pv)))
         };
-        DecodedFrame::try_new(info, planes).unwrap()
+        DecodedFrame::try_new(crate::test_support::test_backend(), info, planes).unwrap()
     }
     fn check_weighted_row<T: ReconSample>(bd: BD) {
         for width in [1usize, 3, 4, 6, 8, 17, 24] {
@@ -209,7 +209,7 @@ test_fns! {
                 let rows = if rect.luma_y == 0 { &rows[1..] } else { &rows[..] };
                 staged.begin(rows).unwrap();
                 staged.direct_stripe(rows.len() - 1).unwrap().with_band(|band| { dispatch(&mut CurrentFrameSurface::Frame(band), &blk, true); Ok(()) }).unwrap();
-                eq_planes(&direct.freeze().unwrap(), &std::sync::Arc::into_inner(staged).unwrap().freeze().unwrap());
+                eq_planes(&direct.freeze(crate::test_support::test_backend()).unwrap(), &std::sync::Arc::into_inner(staged).unwrap().freeze().unwrap());
             }
         }
     }
@@ -289,7 +289,7 @@ test_fns! {
         let info = DecodedFrameInfo::new(OutputIndex::new(0), BD::Eight, PF::Monochrome, PlaneSize::new(10, 10).unwrap(), PlaneRect::new(0, 0, 10, 10).unwrap()).unwrap().with_storage_luma_size(PlaneSize::new(16, 16).unwrap()).unwrap();
         let mut pad = CurrentFrameWorkspace::new(info, 20u8).unwrap();
         pad.write_rect_with(tb, P::Y, PlaneRect::new(12, 12, 4, 4).unwrap(), &[100; 16], 4).unwrap();
-        let pad = pad.freeze().unwrap();
+        let pad = pad.freeze(crate::test_support::test_backend()).unwrap();
         for (is_c, exp) in [(false, 100u8), (true, 60)] {
             let mut out = CurrentFrameWorkspace::new(info, 0u8).unwrap();
             let blk = if is_c {

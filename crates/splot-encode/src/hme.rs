@@ -481,7 +481,8 @@ fn search_superblock(
 
 /// Scores the `side x side` block at `origin` at every vector within
 /// `radius` of `centre`, in rows of [`WAYS`] positions from the window's
-/// left edge, and keeps each sub-block's best in `tree`.
+/// left edge, and keeps each sub-block's best in `tree`. It stops when the
+/// whole block matches, because no later vector is better.
 fn scan(
     (current, reference): (&Plane, &Plane),
     (x, y): (i32, i32),
@@ -497,7 +498,11 @@ fn scan(
     let grid = side / 8;
     let mut sums = [[0; WAYS]; 85];
     let groups = (2 * radius + WAYS as i32) / WAYS as i32;
+    let whole = OFFSETS[grid.ilog2() as usize];
     for dy in -radius..=radius {
+        if tree[whole].sad == 0 {
+            return;
+        }
         for group in 0..groups {
             let mv = [centre[0] - radius + group * WAYS as i32, centre[1] + dy];
             let (Ok(mv_x), Ok(mv_y)) = (i16::try_from(mv[0]), i16::try_from(mv[1])) else {

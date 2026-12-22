@@ -51,12 +51,17 @@ pub use tile_group::{TileGroupHeaderPrefix, parse_tile_group_prefix};
 pub_structs! {
     /// Aggregate profile/level/tier/interop metadata shared by LCR (§ 5.8.3) and OPS (§ 5.11.1).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[expect(
+        missing_docs,
+        reason = "the fields are the `lcr_*` and `ops_*` syntax elements of §§ 5.8.3 and 5.11.1"
+    )]
     pub struct AggregateInfo {
         pub config_idc: u8, pub aggregate_level_idx: u8,
         pub max_tier_flag: bool, pub max_interop: u8,
     }
     /// Decoder-model buffer delay metadata shared by sequence header (§ 5.4.13) and OPS (§ 5.11.3).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[expect(missing_docs, reason = "the fields are the syntax elements of §§ 5.4.13 and 5.11.3")]
     pub struct DecoderModelInfo {
         pub decoder_buffer_delay: u32, pub encoder_buffer_delay: u32, pub low_delay_mode_flag: bool,
     }

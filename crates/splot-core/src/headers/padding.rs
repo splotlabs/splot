@@ -14,7 +14,12 @@ use crate::syntax::{
 pub_structs! {
     /// Parsed `padding_obu()` syntax (AV2 § 5.16).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub struct PaddingObu { pub padding_len: usize, pub trailing_len: usize }
+    pub struct PaddingObu {
+        /// Number of `obu_padding_byte` values: the bytes before the last one that is not 0.
+        pub padding_len: usize,
+        /// Bytes from the last byte that is not 0 to the end of the payload.
+        pub trailing_len: usize,
+    }
 }
 /// Parses `padding_obu()` from `payload` (AV2 § 5.16 / § 6.15).
 ///

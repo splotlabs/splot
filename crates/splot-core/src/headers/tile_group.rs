@@ -13,57 +13,123 @@ pub_structs! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[non_exhaustive]
     pub struct TileGroupHeaderPrefix {
-        pub is_first_tile_group: bool, pub frame_header_present_flag: bool,
-        pub frame_header: Option<FrameHeaderPrefix>, pub consumed_bits: u64,
+        /// `is_first_tile_group`: the first tile group of the frame.
+        pub is_first_tile_group: bool,
+        /// A frame header, or a copy of it, is in this tile group.
+        pub frame_header_present_flag: bool,
+        /// Prefix of the first frame header; `None` in later tile groups.
+        pub frame_header: Option<FrameHeaderPrefix>,
+        /// Payload bits before the end of the prefix.
+        pub consumed_bits: u64,
     }
     /// Frame tile layout supplied to [`parse_tile_group_structure`] (AV2 § 5.18.7.2).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[non_exhaustive]
     pub struct TileGroupLayout {
-        pub num_tiles: u32, pub tile_cols_log2: u8, pub tile_rows_log2: u8,
+        /// `TileCols * TileRows`.
+        pub num_tiles: u32,
+        /// `TileColsLog2`: with `tile_rows_log2`, the length of `tg_start` and `tg_end` in bits.
+        pub tile_cols_log2: u8,
+        /// `TileRowsLog2`: see `tile_cols_log2`.
+        pub tile_rows_log2: u8,
     }
     /// Parse of `tile_group_obu()` § 5.19 structure after optional `frame_header()`.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct TileGroupStructure {
-        pub tile_start_and_end_present_flag: bool, pub tg_start: u32, pub tg_end: u32,
-        pub outcome: TileGroupStructureOutcome, pub header_bytes: Option<u64>,
+        /// The tile group signals its first and last tile.
+        pub tile_start_and_end_present_flag: bool,
+        /// `TileNum` of the first tile in the group.
+        pub tg_start: u32,
+        /// `TileNum` of the last tile in the group.
+        pub tg_end: u32,
+        /// Whether the parser reached the tile data.
+        pub outcome: TileGroupStructureOutcome,
+        /// Payload bytes before the tile data; `None` when the header is truncated.
+        pub header_bytes: Option<u64>,
+        /// Bytes of tile data; `None` when the header is truncated.
         pub payload_size: Option<u64>,
     }
     /// Byte framing of one tile inside `tile_group_payload()` (AV2 § 5.20.1).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct TileFraming {
-        pub tile_num: u32, pub size_field_offset: Option<u64>,
-        pub tile_data_offset: u64, pub tile_size: u64,
+        /// Index of the tile in the frame, row by row.
+        pub tile_num: u32,
+        /// Position of the size field in the tile data; `None` when the tile has no such field.
+        pub size_field_offset: Option<u64>,
+        /// Position of the first coded byte in the tile data.
+        pub tile_data_offset: u64,
+        /// Coded size in bytes, without the size field.
+        pub tile_size: u64,
     }
     /// Result of parsing § 5.20.1 per-tile framing over `tile_group_payload()`.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct TileGroupFraming {
-        pub tiles: Vec<TileFraming>, pub defect: Option<TileFramingDefect>,
+        /// Tiles before the first defect.
+        pub tiles: Vec<TileFraming>,
+        /// Defect that stopped the parse, if any.
+        pub defect: Option<TileFramingDefect>,
     }
 }
 pub_enums! {
     /// How far [`parse_tile_group_structure`] reached through the § 5.19 modeled region.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[non_exhaustive]
-    pub enum TileGroupStructureOutcome { Complete, Truncated }
+    pub enum TileGroupStructureOutcome {
+        /// The header is complete.
+        Complete,
+        /// The OBU ends in the header.
+        Truncated,
+    }
     /// Provable § 5.20.1 tile-framing defect decidable from framing alone.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[non_exhaustive]
     pub enum TileFramingDefect {
-        SizeFieldTruncated { tile_num: u32, size_field_offset: u64, available: u64 },
-        ZeroSizeTile { tile_num: u32, tile_data_offset: u64 },
+        /// The tile data ends in a size field.
+        SizeFieldTruncated {
+            /// Index of the tile in the frame, row by row.
+            tile_num: u32,
+            /// Position of the size field in the tile data.
+            size_field_offset: u64,
+            /// Bytes from that position to the end.
+            available: u64,
+        },
+        /// No bytes are left for the last tile.
+        ZeroSizeTile {
+            /// Index of the tile in the frame, row by row.
+            tile_num: u32,
+            /// Position in the tile data where the tile must start.
+            tile_data_offset: u64,
+        },
+        /// A size field gives more bytes than the tile data has.
         TileSizeOverflowsPayload {
-            tile_num: u32, size_field_offset: u64, tile_size: u64,
-            tile_size_bytes: u64, remaining: u64,
+            /// Index of the tile in the frame, row by row.
+            tile_num: u32,
+            /// Position of the size field in the tile data.
+            size_field_offset: u64,
+            /// Coded size in bytes from the size field.
+            tile_size: u64,
+            /// Length of the size field.
+            tile_size_bytes: u64,
+            /// Bytes from the start of the size field to the end.
+            remaining: u64,
         },
     }
     /// Outcome of comparing `frame_header_copy()` against a recorded first header (§ 5.18.1).
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     #[non_exhaustive]
     pub enum FrameHeaderCopyOutcome {
+        /// All bits are equal.
         Matches,
-        Mismatch { mismatch_bit: u64 },
-        Truncated { available_bits: u64 },
+        /// A bit is different.
+        Mismatch {
+            /// Index of the first different bit.
+            mismatch_bit: u64,
+        },
+        /// The payload ends before the copy is complete.
+        Truncated {
+            /// Bits of the copy that are available.
+            available_bits: u64,
+        },
     }
 }
 enum_labels! {

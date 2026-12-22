@@ -1044,7 +1044,8 @@ mod tests {
             ));
         }
         assert_eq!(blk, [0; 16]);
-        let backends = [crate::test_backend(), SimdBackend::auto().unwrap()];
+        let auto = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto).unwrap();
+        let backends = [auto.without_avx512(), auto];
         for (bw, bh, cnt, krn, tr) in [
             (4, 4, 8, 0, false),
             (8, 8, 24, 3, true),

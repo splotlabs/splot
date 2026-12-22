@@ -139,7 +139,7 @@ fn frame(
             )
             .unwrap();
     }
-    workspace.freeze().unwrap()
+    workspace.freeze(crate::test_simd_backend()).unwrap()
 }
 
 /// `MiCols * MI_SIZE` (or `MiRows * MI_SIZE`) of a frame `size` samples wide
@@ -466,7 +466,6 @@ fn candidates_restore_like_the_full_chain() {
             classes: splot_core::tile::InlineVec::from_iter_checked([WienerNsFrameFilterClass {
                 match_index: 0,
                 merged: false,
-                ref_bank: 0,
                 subset: Some(0),
                 wiener_ns_uv_sym: false,
                 coeffs: WienerNsCoeffs::from_iter_checked(coeffs).unwrap(),
