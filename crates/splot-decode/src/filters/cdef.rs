@@ -154,27 +154,26 @@ impl CdefSkipGrid {
 impl CdefLookup<'_> {
     def_fns! {
         #[inline]
-        fn block_planes(&self, r: usize, c: usize, has_chroma: bool) -> Result<Option<CdefSegmentBlock>, CdefError> => {
+        fn block_planes(&self, r: usize, c: usize) -> Result<Option<CdefSegmentBlock>, CdefError> => {
             if let Some(skip_grid) = self.skip_grid && skip_grid.all_skipped_8x8(r, c)? { return Ok(None); }
             let (ll, cl) = self.lossless_grid.map_or((false, false), |g| g.cdef_planes(r, c));
-            if ll && (!has_chroma || cl) { return Ok(None); }
-            Ok(Some(CdefSegmentBlock { luma: !ll, chroma: !cl }))
+            Ok((!ll).then_some(CdefSegmentBlock { luma: true, chroma: !cl }))
         };
         #[inline(always)]
-        fn segment_planes(&self, r: usize, c: usize, has_chroma: bool) -> Result<[CdefSegmentBlock; CDEF_SEGMENT_BLOCKS], CdefError> => {
+        fn segment_planes(&self, r: usize, c: usize) -> Result<[CdefSegmentBlock; CDEF_SEGMENT_BLOCKS], CdefError> => {
             if self.lossless_grid.is_none() {
                 if self.skip_grid.is_none() { return Ok([CdefSegmentBlock { luma: true, chroma: true }; CDEF_SEGMENT_BLOCKS]); }
                 if let Some(sk) = self.skip_grid.and_then(|g| g.segment_skipped(r, c)) {
                     return Ok(sk.map(|s| CdefSegmentBlock { luma: !s, chroma: !s }));
                 }
             }
-            self.segment_planes_slow(r, c, has_chroma)
+            self.segment_planes_slow(r, c)
         };
         #[cold] #[inline(never)]
-        fn segment_planes_slow(&self, r: usize, c: usize, has_chroma: bool) -> Result<[CdefSegmentBlock; CDEF_SEGMENT_BLOCKS], CdefError> => {
+        fn segment_planes_slow(&self, r: usize, c: usize) -> Result<[CdefSegmentBlock; CDEF_SEGMENT_BLOCKS], CdefError> => {
             let mut blocks = [CdefSegmentBlock::default(); CDEF_SEGMENT_BLOCKS];
             for (block, planes) in blocks.iter_mut().enumerate() {
-                if let Some(filtered) = self.block_planes(r, c + STEP4 * block, has_chroma)? { *planes = filtered; }
+                if let Some(filtered) = self.block_planes(r, c + STEP4 * block)? { *planes = filtered; }
             }
             Ok(blocks)
         };
@@ -255,7 +254,7 @@ def_fns! {
                         c = until;
                         continue;
                     }
-                    if let Some(planes) = lookup.block_planes(r, c, has_chroma)? {
+                    if let Some(planes) = lookup.block_planes(r, c)? {
                         compute_cdef_block(backend, lookup, (r, c, row_span, col_span), params.ok_or(CdefError::Geometry)?, planes, &mut scratch.pad, &src, (dst_y.as_mut(), dst_u.as_mut(), dst_v.as_mut()))?;
                     }
                     c += STEP4;
@@ -328,7 +327,7 @@ def_fns! {
             _ => None,
         };
         let Some(Some(unit)) = lookup.units.get(strength_index) else { return Ok(false); };
-        let mut blocks = lookup.segment_planes(r, c, dst_u.is_some())?;
+        let mut blocks = lookup.segment_planes(r, c)?;
         for (block, at) in blocks.iter_mut().zip((c..).step_by(STEP4)) {
             if !run.contains(&at) { *block = CdefSegmentBlock::default(); }
         }
