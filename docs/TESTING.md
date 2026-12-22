@@ -166,8 +166,7 @@ python3 scripts/auto_baseline.py --case observer --input call --crf 30 --threads
 
 Use `--case baseline` for P5, P6, P7 and observe-only P6. Run the full manifest grid at 1 and 10 threads.
 Use `--profile` on macOS. Reserve space for the heap and VM history. Use the reported peak and its display resolution.
-Use stack totals only for diagnosis. If the resolution prevents a decision, leave the memory result open.
-On Linux, report peak live bytes separately. RSS does not measure live allocation.
+Use stack totals only for diagnosis. Leave unresolved peaks open. On Linux, report peak live bytes separately from RSS.
 
 The two anchors use the same unmodified release. Process time includes startup, report output and process exit.
 The probe also times encoder creation through drain. Its legacy mode supplies stock-policy latencies and retry counts.
