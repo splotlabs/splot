@@ -27,6 +27,10 @@ pub struct PresetParams {
     /// tall, whose inter frames search 256x256 leaves (intra frames keep
     /// 128x128 superblocks, § 6.4.3).
     pub max_block_log2: u8,
+    /// log2 of the smallest superblock size, `6` or `7`: `7` codes 128x128
+    /// superblocks also when `max_block_log2` is less. Screen content uses `7`
+    /// at p3-p5.
+    pub min_sb_log2: u8,
     /// The smallest frame height, at least 64, that codes 256x256
     /// superblocks when `max_block_log2` is `8`.
     pub sb256_min_height: u16,
@@ -1203,6 +1207,7 @@ impl PresetParams {
             };
         }
         check!(max_block_log2)?;
+        check!(min_sb_log2)?;
         if self.intrabc_morph && !self.bawp {
             return Err(PresetError::OutOfRange {
                 field: "intrabc_morph",
@@ -1299,9 +1304,11 @@ impl PresetParams {
             u8::from(self.gdf_unit_sb),
             PresetIntegerRange::new(
                 0,
-                i32::from(self.gdf_candidates > 0 && self.max_block_log2 <= 6),
+                i32::from(
+                    self.gdf_candidates > 0 && self.max_block_log2.max(self.min_sb_log2) <= 6,
+                ),
             ),
-            " (1 needs gdf_candidates and 64x64 superblocks, max_block_log2 at most 6: \
+            " (1 needs gdf_candidates and 64x64 superblocks, max_block_log2 and min_sb_log2 at most 6: \
              § 5.4.10 codes gdf_unit_matches_sb_size with enable_gdf at BLOCK_64X64)",
         )?;
         check!(tpl_delta_q)?;
@@ -1707,6 +1714,8 @@ preset_table! {
                                [    2,     2,     2,     3,     3,     3,     3,     3,     4,     4,     4]]),
         "Largest square block size to search, as a base-2 logarithm." [2, 8]
         max_block_log2:        [    8,     8,     8,     7,     7,     7,     6,     6,     6,     6,     6],
+        "Smallest superblock size, as a base-2 logarithm. Superblocks also hold the largest block size to search." [6, 7]
+        min_sb_log2:           [    6,     6,     6,     6,     6,     6,     6,     6,     6,     6,     6],
         "Minimum frame height in samples for 256x256 superblocks. Requires max_block_log2 of 8." [64, u16::MAX as i32]
         sb256_min_height:      [  720,   720,   720,   720,   720,   720,   720,   720,   720,   720,   720],
         "Code reduce_pb_aspect_ratio: leaves at most this aspect ratio, 2 or 4. Zero keeps every aspect ratio." [0, 4]
@@ -2169,8 +2178,8 @@ preset_table! {
     }
 }
 
-/// [`PRESETS`] with the screen-content tools on and SDP off, for a sequence
-/// whose first frame looks like screen content. `none_breakout` off: it
+/// [`PRESETS`] with the screen-content tools on and extended SDP off, for a
+/// sequence whose first frame looks like screen content. `none_breakout` off: it
 /// ends blocks before their IntraBC leaves on screen content. `leaf_reuse`
 /// off on screen content.
 pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
@@ -2192,11 +2201,11 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             lossless_fsc: 2,
             lossless_palette: true,
             lossless_intrabc: true,
-            sdp: false,
             sdp_chroma_search: 0,
             extended_sdp: 0,
             min_block_log2: Levels::all(if fast { 3 } else { 2 }),
             max_block_log2: if i >= 3 { 6 } else { rows[i].max_block_log2 },
+            min_sb_log2: if i >= 3 && i < 6 { 7 } else { 6 },
             none_breakout: Levels::all(0),
             breakout_area: Levels::all(255),
             leaf_reuse: Levels::all(0),
@@ -2227,9 +2236,6 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             } else {
                 Levels::all(255)
             },
-            reference_layers: if fast { 0 } else { u8::MAX },
-            tf_frames: Levels::all(0),
-            tpl_pyramid: 0,
             ssim_aq: 0,
             mds0_budgets: Levels::all(if fast { [1, 1, 1] } else { [255; 3] }),
             light_leaf: Levels::all(255),
