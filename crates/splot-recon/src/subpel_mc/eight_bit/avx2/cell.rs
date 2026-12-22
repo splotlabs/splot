@@ -27,16 +27,16 @@ const NARROW_ROWS: [u8; 32] = {
 };
 
 #[derive(Clone, Copy)]
-struct Reads {
-    base: u32,
-    stride: u32,
-    rows: Option<[u32; 16]>,
-    start: i8,
-    high: i8,
+pub(in crate::subpel_mc::eight_bit) struct Reads {
+    pub(in crate::subpel_mc::eight_bit) base: u32,
+    pub(in crate::subpel_mc::eight_bit) stride: u32,
+    pub(in crate::subpel_mc::eight_bit) rows: Option<[u32; 16]>,
+    pub(in crate::subpel_mc::eight_bit) start: i8,
+    pub(in crate::subpel_mc::eight_bit) high: i8,
 }
 
 impl Reads {
-    fn of(block: &Block<'_, u8>, size: usize) -> Option<Self> {
+    pub(in crate::subpel_mc::eight_bit) fn of(block: &Block<'_, u8>, size: usize) -> Option<Self> {
         if block.w != size || !is_cell(size, block.h, block.horizontal, block.vertical) {
             return None;
         }
@@ -44,7 +44,7 @@ impl Reads {
         Some(Self::in_place(block.origin as u32, stride))
     }
 
-    const fn in_place(base: u32, stride: u32) -> Self {
+    pub(in crate::subpel_mc::eight_bit) const fn in_place(base: u32, stride: u32) -> Self {
         Self {
             base,
             stride,
@@ -56,7 +56,7 @@ impl Reads {
 }
 
 /// The stride of a plane whose samples [`Reads`] can address.
-fn read_stride([stride, .., len]: Geometry) -> Option<u32> {
+pub(in crate::subpel_mc::eight_bit) fn read_stride([stride, .., len]: Geometry) -> Option<u32> {
     u32::try_from(len).ok()?;
     u32::try_from(stride).ok().filter(|&stride| stride >= 16)
 }
@@ -139,7 +139,7 @@ fn groups<const W: usize, const G: usize, const PUT: bool, const N: usize>(
 }
 
 #[inline]
-fn output_stride(stride: usize) -> Option<u32> {
+pub(in crate::subpel_mc::eight_bit) fn output_stride(stride: usize) -> Option<u32> {
     u32::try_from(stride)
         .ok()
         .filter(|&stride| stride <= u32::MAX / 8)
@@ -442,7 +442,7 @@ fn run_program<const W: usize, const G: usize, const N: usize>(
 
 #[expect(clippy::inline_always, reason = "one bounds check per window")]
 #[inline(always)]
-fn rows_of<'a, const C: bool>(
+pub(in crate::subpel_mc::eight_bit) fn rows_of<'a, const C: bool>(
     source: &'a [u8],
     reads: &Reads,
     rows: usize,

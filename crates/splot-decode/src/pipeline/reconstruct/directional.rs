@@ -75,22 +75,23 @@ def_fns! {
         let build_edge = |cur: &CurrentFrameWorkspace<T>, cur_mrl: OneSidedMrl, flt: OneSidedEdgeFilter, idif: &mut OneSidedIdifEdge<T>| {
             build_one_sided_idif_edge_for_side(be, cur, tg.plane_id, (tg.x, tg.y), (wid, hgt), above, num4_far, (cur_mrl.mrl_index, if is_luma { cur_mrl.above_mrl_index } else { 0 }), av, tg.bit_depth, flt, idif)
         };
+        let kernels = ws.kernels();
         let blend = is_luma && mrl.secondary_mrl && (wid != 4 || hgt != 4);
         if blend {
             let sec = resize_intra_scratch(&mut scratch.intra_prediction, PlaneId::Y, tg.size.sample_count())?;
             let mut idif = IdifEdge::empty();
             build_edge(ws, OneSidedMrl::default(), OneSidedEdgeFilter::default(), &mut idif)?;
-            sr::predict_intra_directional_angle_rect_one_sided_idif_mrl_into_with(be, tg.bit_depth, tg.size, angle, idif_edges(above, &idif), 0, sec, wid)?;
+            sr::predict_intra_directional_angle_rect_one_sided_idif_mrl_into_with_kernels(be, kernels, tg.bit_depth, tg.size, angle, idif_edges(above, &idif), 0, sec, wid)?;
         }
         let mut idif = IdifEdge::empty();
         build_edge(ws, mrl, if blend { OneSidedEdgeFilter::default() } else { edge_filter }, &mut idif)?;
         commit_mrl_luma_block(be, ws, scratch, block, tg, blend, |out, stride| {
             if is_luma {
-                sr::predict_intra_directional_angle_rect_one_sided_idif_mrl_into_with(be, tg.bit_depth, tg.size, angle, idif_edges(above, &idif), mrl.mrl_index, out, stride)?;
+                sr::predict_intra_directional_angle_rect_one_sided_idif_mrl_into_with_kernels(be, kernels, tg.bit_depth, tg.size, angle, idif_edges(above, &idif), mrl.mrl_index, out, stride)?;
             } else {
                 let run = &idif[2..2 + wid + hgt];
                 let edges = if above { IntraDirectionalAngleEdges::above(run) } else { IntraDirectionalAngleEdges::left(run) };
-                sr::predict_intra_directional_angle_rect_into_with(be, tg.bit_depth, tg.size, angle, edges, out, stride)?;
+                sr::predict_intra_directional_angle_rect_into_with_kernels(be, kernels, tg.bit_depth, tg.size, angle, edges, out, stride)?;
             }
             Ok(())
         })
@@ -98,6 +99,7 @@ def_fns! {
 
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn reconstruct_one_sided_ibp_luma_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, scratch: &mut GeneralIntraReconScratch<T>, block: CoeffBlock<'_>, tg: BlockTarget, p_angle: u16, primary_far: usize, primary_filter: OneSidedEdgeFilter, secondary: IbpSecondary, av: IntraEdgeAvailability) -> Res => {
+        let kernels = ws.kernels();
         let (wid, hgt) = (tg.size.width(), tg.size.height());
         let zone1 = p_angle < 90;
         let ((above_far, above_flt), (left_far, left_flt)) = if zone1 { ((primary_far, primary_filter), (secondary.num4_far, secondary.edge_filter)) } else { ((secondary.num4_far, secondary.edge_filter), (primary_far, primary_filter)) };
@@ -108,10 +110,10 @@ def_fns! {
         let (above, left) = (IntraDirectionalAngleIdifEdges::above(&above_idif), IntraDirectionalAngleIdifEdges::left(&left_idif));
         let (prim_edges, sec_edges) = if zone1 { (above, left) } else { (left, above) };
         let sec = resize_intra_scratch(&mut scratch.intra_prediction, PlaneId::Y, wid * hgt)?;
-        sr::predict_intra_directional_angle_rect_one_sided_idif_into_with(be, tg.bit_depth, tg.size, IntraDirectionalAngle::try_from_p_angle(secondary.second_angle)?, sec_edges, sec, wid)?;
+        sr::predict_intra_directional_angle_rect_one_sided_idif_into_with_kernels(be, kernels, tg.bit_depth, tg.size, IntraDirectionalAngle::try_from_p_angle(secondary.second_angle)?, sec_edges, sec, wid)?;
         let prim_angle = IntraDirectionalAngle::try_from_p_angle(p_angle)?;
         predict_blended_block(be, ws, scratch, block, tg, |out, stride, sec| {
-            sr::predict_intra_directional_angle_rect_one_sided_idif_into_with(be, tg.bit_depth, tg.size, prim_angle, prim_edges, out, stride)?;
+            sr::predict_intra_directional_angle_rect_one_sided_idif_into_with_kernels(be, kernels, tg.bit_depth, tg.size, prim_angle, prim_edges, out, stride)?;
             sr::apply_ibp_dr_blend_rect_strided_with(be, tg.size, p_angle, out, stride, sec).map_err(Into::into)
         })
     };
@@ -236,11 +238,12 @@ def_fns! {
             make(av.left, &left, hgt, flts.left, &mut left_idif)?;
             make(av.above, &above, wid, flts.above, &mut above_idif)?;
         }
+        let kernels = ws.kernels();
         predict_intra_block(be, ws, scratch, block, tg, |out, stride| {
             if matches!(tg.plane_id, PlaneId::Y) {
-                sr::predict_intra_middle_directional_angle_rect_idif_into_with(be, tg.bit_depth, tg.size, angle, IntraMiddleDirectionalAngleIdifEdges::both(&left_idif, &above_idif), out, stride)?;
+                sr::predict_intra_middle_directional_angle_rect_idif_into_with_kernels(be, kernels, tg.bit_depth, tg.size, angle, IntraMiddleDirectionalAngleIdifEdges::both(&left_idif, &above_idif), out, stride)?;
             } else {
-                sr::predict_intra_middle_directional_angle_rect_into_with(be, tg.bit_depth, tg.size, angle, IntraMiddleDirectionalAngleEdges::both(&left_idif[1..hgt + 2], &above_idif[1..wid + 2]), out, stride)?;
+                sr::predict_intra_middle_directional_angle_rect_into_with_kernels(be, kernels, tg.bit_depth, tg.size, angle, IntraMiddleDirectionalAngleEdges::both(&left_idif[1..hgt + 2], &above_idif[1..wid + 2]), out, stride)?;
             }
             Ok(())
         })
@@ -248,16 +251,17 @@ def_fns! {
 
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn reconstruct_middle_luma_mrl_block[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, scratch: &mut GeneralIntraReconScratch<T>, block: CoeffBlock<'_>, tg: BlockTarget, p_angle: u16, mrl: OneSidedMrl, is_sb_boundary: bool, av: IntraEdgeAvailability) -> Res => {
+        let kernels = ws.kernels();
         let blend = mrl.secondary_mrl && (tg.size.width() != 4 || tg.size.height() != 4);
         if blend {
             let sec = resize_intra_scratch(&mut scratch.intra_prediction, PlaneId::Y, tg.size.sample_count())?;
             let (mut left_idif, mut above_idif) = (IdifEdge::empty(), IdifEdge::empty());
             let angle = build_middle_luma_mrl_edges(ws, p_angle, (tg.x, tg.y), tg.size, (0, 0), false, av, tg.bit_depth, &mut left_idif, &mut above_idif)?;
-            sr::predict_intra_middle_directional_angle_rect_idif_mrl_into_with(be, tg.bit_depth, tg.size, angle, IntraMiddleDirectionalAngleIdifMrlEdges::both(&left_idif, &above_idif), 0, sec, tg.size.width())?;
+            sr::predict_intra_middle_directional_angle_rect_idif_mrl_into_with_kernels(be, kernels, tg.bit_depth, tg.size, angle, IntraMiddleDirectionalAngleIdifMrlEdges::both(&left_idif, &above_idif), 0, sec, tg.size.width())?;
         }
         let (mut left_idif, mut above_idif) = (IdifEdge::empty(), IdifEdge::empty());
         let angle = build_middle_luma_mrl_edges(ws, p_angle, (tg.x, tg.y), tg.size, (mrl.mrl_index, mrl.above_mrl_index), is_sb_boundary, av, tg.bit_depth, &mut left_idif, &mut above_idif)?;
-        commit_mrl_luma_block(be, ws, scratch, block, tg, blend, |out, stride| sr::predict_intra_middle_directional_angle_rect_idif_mrl_into_with(be, tg.bit_depth, tg.size, angle, IntraMiddleDirectionalAngleIdifMrlEdges::both(&left_idif, &above_idif), mrl.mrl_index, out, stride).map_err(Into::into))
+        commit_mrl_luma_block(be, ws, scratch, block, tg, blend, |out, stride| sr::predict_intra_middle_directional_angle_rect_idif_mrl_into_with_kernels(be, kernels, tg.bit_depth, tg.size, angle, IntraMiddleDirectionalAngleIdifMrlEdges::both(&left_idif, &above_idif), mrl.mrl_index, out, stride).map_err(Into::into))
     };
 
     #[expect(clippy::too_many_arguments)]

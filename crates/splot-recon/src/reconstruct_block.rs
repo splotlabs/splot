@@ -6,7 +6,7 @@
 
 use splot_core::simd::SimdBackend;
 
-use crate::dequant_process::{DequantBlockParams, dequantize_block_with};
+use crate::dequant_process::{DequantBlockParams, dequantize_block_with_kernels};
 use crate::inverse_transform_2d_outer::{InverseTransform2dOuter, inverse_transform_2d_outer_with};
 use crate::reconstruct::reconstruct_add_residual_with;
 use crate::secondary_transform::{
@@ -89,7 +89,7 @@ pub fn dequantize_with_secondary_and_backend(
     dequant: &mut [i32],
 ) -> Result<usize> {
     let Some(secondary) = secondary else {
-        return dequantize_block_with(backend, params, quant, dequant);
+        return dequantize_block_with_kernels(backend, kernels, params, quant, dequant);
     };
     if params.qm.is_none()
         && (params.tx_width, params.tx_height) == (secondary.w, secondary.h)
@@ -105,7 +105,7 @@ pub fn dequantize_with_secondary_and_backend(
             SecondaryOutput::Full(dequant),
         );
     }
-    let coded = dequantize_block_with(backend, params, quant, dequant)?;
+    let coded = dequantize_block_with_kernels(backend, kernels, params, quant, dequant)?;
     secondary_inverse_transform_prefix_with(backend, kernels, dequant, coded, secondary)
 }
 
@@ -316,13 +316,28 @@ mod tests {
             }),
             ..par
         };
-        let run_dq = |sel| {
-            let mut dq = vec![0; 64];
-            let len =
-                dequantize_with_secondary_and_backend(be, sel, &qp, &quant, Some(&sec), &mut dq)
-                    .unwrap();
+        let run_dq = |sel, p: &DequantBlockParams, q: &[i32], s| {
+            let mut dq = vec![i32::MIN; p.tx_width * p.tx_height];
+            let len = dequantize_with_secondary_and_backend(be, sel, p, q, s, &mut dq).unwrap();
+            assert!(dq[len..].iter().all(|&v| v == i32::MIN));
             (len, Vec::from(&dq[..len])) // splot-copy-ok: test comparison slice
         };
-        assert_eq!(run_dq(ks), run_dq(crate::KernelSelection::default()));
+        for (p, s) in [(&par, None), (&qp, None), (&qp, Some(&sec))] {
+            assert_eq!(
+                run_dq(ks, p, &quant, s),
+                run_dq(crate::KernelSelection::default(), p, &quant, s)
+            );
+        }
+        let p32 = dq_params(32, 4, 140, BitDepth::Ten);
+        let q32 = DequantBlockParams { qm: qp.qm, ..p32 };
+        let quant32: Vec<i32> = (0..128).map(|idx| ((idx * 29) % 83) - 41).collect();
+        for p in [&p32, &q32] {
+            for qlen in [33usize, 47, 48, 49] {
+                assert_eq!(
+                    run_dq(ks, p, &quant32[..qlen], None),
+                    run_dq(crate::KernelSelection::default(), p, &quant32[..qlen], None)
+                );
+            }
+        }
     }
 }

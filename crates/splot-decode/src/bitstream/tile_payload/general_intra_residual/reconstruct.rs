@@ -12,7 +12,7 @@ use splot_recon::{
     IntraRectBlockSize, InverseTransform2dOuter, InverseTransformAdd, KernelSelection, PlaneId,
     ReconError, ReconSample, SecondaryInverseTransform, SecondaryQuant, TransformClass,
     coefficient_scan_slice, dequant_coefficient, dequantize_with_secondary_and_backend,
-    inverse_transform_2d_outer_adjusted_with, secondary_inverse_transform_scan_with, tx_class,
+    secondary_inverse_transform_scan_with, tx_class,
 };
 
 use super::{
@@ -160,9 +160,11 @@ pub(crate) fn add_coeff_block_residual_with<T: ReconSample>(
                 return Ok(());
             }
         } else if let Some(flat) = FlatDequant::new(dc_q, ac_q, denom)
+            && let kernels = sink.kernels()
             && let Some((dst, stride)) = sink.residual_rect_mut(target.plane_id, x, y, size)?
-            && fused.add_with(
+            && fused.add_with_kernels(
                 backend,
+                kernels,
                 block.quant,
                 (Some(flat), bit_depth),
                 dst,
@@ -412,8 +414,9 @@ fn block_residual<'s>(
         }
     }
     let res = &mut sc.residual[..setup.adjusted];
-    inverse_transform_2d_outer_adjusted_with(
+    splot_recon::inverse_transform_2d_outer_adjusted_with_kernels(
         backend,
+        kernels,
         &transform,
         &dequant[..coded],
         res,

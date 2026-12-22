@@ -190,11 +190,6 @@ fn fast_first_pass_screen_levels(
     (preset, context): (&PresetParams, PresetContext),
 ) -> Option<FastSplitMask> {
     let min_side = (1usize << preset.min_block_log2.at(context)).clamp(8, 64);
-    let min_side = if qindex >= 96 || context.frame == FrameKind::Leaf {
-        min_side.max(16)
-    } else {
-        min_side
-    };
     let noise = if qindex >= 132 {
         u64::from((qindex - 112) >> 4).max(1)
     } else {
@@ -238,11 +233,7 @@ fn fast_first_pass_screen_square(
     mask: &mut FastSplitMask,
 ) -> Option<(u64, bool)> {
     let area = (s * s) as u64;
-    if s <= min_side
-        || s <= 8
-        || sad <= (area >> 4)
-        || (s >= 16 && noise > 0 && sad <= area.saturating_mul(noise))
-    {
+    if s <= min_side || s <= 8 || sad <= (area >> 4) {
         return Some((sad, false));
     }
     if s >= 32
@@ -281,17 +272,25 @@ fn fast_first_pass_screen_square(
         max_child_sad = max_child_sad.max(csad);
         child_split |= csplit;
     }
-    let noise_area = area.saturating_mul(1 + noise);
-    let non_uniform = sad > noise_area
+    let half_area = (half * half) as u64;
+    let noise_area = if s >= 32 {
+        area.saturating_mul(2)
+    } else {
+        area.saturating_mul(1 + noise)
+    };
+    let non_uniform = sad > (area >> 3)
         && max_child_sad
             > min_child_sad
                 .saturating_mul(3)
-                .saturating_add(noise_area >> 1);
+                .saturating_add(half_area >> 1);
     let split = child_split
         || non_uniform
+        || sad > noise_area
         || sad
-            > area.saturating_mul(if noise > 0 {
-                if s == 16 { 6 } else { 4 }
+            > area.saturating_mul(if s == 16 && noise == 0 {
+                1
+            } else if noise > 0 {
+                4
             } else {
                 2
             });
@@ -437,6 +436,14 @@ fn fast_first_pass_square(
             let horz_ok = pair_ok(0, 1) && pair_ok(2, 3);
             let vert_ok = pair_ok(0, 2) && pair_ok(1, 3);
             let uniform_motion = horz_ok && vert_ok;
+            let area = (s * s) as u64;
+            if !screen
+                && uniform_motion
+                && ((s == 64 && (is_leaf || is_mid) && sad <= area.saturating_mul(2))
+                    || (s == 32 && is_leaf && sad <= area))
+            {
+                return Some((leaf, sad, true, best_mv));
+            }
             let homogeneous =
                 max_child_sad <= min_child_sad.saturating_mul(2).saturating_add(half_area);
             let split_gain = if screen {
@@ -458,16 +465,16 @@ fn fast_first_pass_square(
                     }
                 } else if s == 32 {
                     if is_leaf {
-                        if qindex >= 112 || uniform_motion {
+                        if qindex >= 144 || uniform_motion {
+                            sad >> 4
+                        } else {
+                            0
+                        }
+                    } else if is_mid {
+                        if uniform_motion || qindex >= 144 {
                             sad >> 3
                         } else {
                             sad >> 4
-                        }
-                    } else if is_mid {
-                        if uniform_motion || qindex >= 120 {
-                            sad >> 2
-                        } else {
-                            sad >> 3
                         }
                     } else if uniform_motion {
                         sad >> 4
@@ -475,12 +482,8 @@ fn fast_first_pass_square(
                         0
                     }
                 } else if s == 16 {
-                    if is_leaf {
-                        sad >> 2
-                    } else if is_mid {
-                        if qindex >= 96 { sad >> 2 } else { sad >> 3 }
-                    } else if qindex >= 112 || uniform_motion {
-                        sad >> 3
+                    if is_leaf || is_mid || qindex >= 128 || uniform_motion {
+                        sad >> 4
                     } else {
                         0
                     }

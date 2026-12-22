@@ -17,18 +17,18 @@ use core::arch::x86_64::*;
 use fearless_simd::{Avx2, i32x8};
 
 #[derive(Clone, Copy)]
-struct Reads {
-    base: usize,
-    stride: usize,
-    top: i32,
-    first: i32,
-    last: i32,
-    start: i16,
-    high: i16,
+pub(in crate::subpel_mc::sixteen_bit) struct Reads {
+    pub(in crate::subpel_mc::sixteen_bit) base: usize,
+    pub(in crate::subpel_mc::sixteen_bit) stride: usize,
+    pub(in crate::subpel_mc::sixteen_bit) top: i32,
+    pub(in crate::subpel_mc::sixteen_bit) first: i32,
+    pub(in crate::subpel_mc::sixteen_bit) last: i32,
+    pub(in crate::subpel_mc::sixteen_bit) start: i16,
+    pub(in crate::subpel_mc::sixteen_bit) high: i16,
 }
 
 impl Reads {
-    const fn in_place(base: usize, stride: usize) -> Self {
+    pub(in crate::subpel_mc::sixteen_bit) const fn in_place(base: usize, stride: usize) -> Self {
         Self {
             base,
             stride,
@@ -41,10 +41,15 @@ impl Reads {
     }
 }
 
-type Placed = (Reads, bool, Option<&'static Taps>, Option<&'static Taps>);
+pub(in crate::subpel_mc::sixteen_bit) type Placed =
+    (Reads, bool, Option<&'static Taps>, Option<&'static Taps>);
 
 #[inline]
-fn place<const W: usize>(window: &Window, geometry: Geometry, bounds: [i32; 4]) -> Option<Placed> {
+pub(in crate::subpel_mc::sixteen_bit) fn place<const W: usize>(
+    window: &Window,
+    geometry: Geometry,
+    bounds: [i32; 4],
+) -> Option<Placed> {
     let small = |taps: Option<&Taps>| W == 8 || taps.is_none_or(|taps| taps.count <= 2);
     if usize::from(window.w) != W || !small(window.horizontal) || !small(window.vertical) {
         return None;

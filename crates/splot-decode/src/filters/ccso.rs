@@ -111,6 +111,7 @@ def_fns! {
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn ccso_filter_strip<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
+    kernels: splot_recon::KernelSelection,
     mut dst: [Option<PlaneStripMut<'_, T>>; CCSO_PLANES],
     deblocked_y: PlaneStrip<'_, T>,
     grid: &CcsoUnitGrid,
@@ -131,6 +132,7 @@ pub(crate) fn ccso_filter_strip<T: ReconSample>(
         {
             ccso_apply_plane(
                 backend,
+                kernels,
                 destination,
                 deblocked_y,
                 plane,
@@ -153,6 +155,7 @@ pub(crate) fn ccso_filter_strip<T: ReconSample>(
 #[inline(never)]
 fn ccso_apply_plane<D: ReconSample, L: ReconSample>(
     backend: splot_core::simd::SimdBackend,
+    kernels: splot_recon::KernelSelection,
     destination: &mut PlaneStripMut<'_, D>,
     curr_luma: PlaneStrip<'_, L>,
     plane: usize,
@@ -283,6 +286,7 @@ fn ccso_apply_plane<D: ReconSample, L: ReconSample>(
             });
             if !ccso_filter_unit_with(
                 backend,
+                kernels,
                 &mut planes,
                 y_span,
                 x_span,

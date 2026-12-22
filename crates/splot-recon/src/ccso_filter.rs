@@ -8,6 +8,9 @@ use splot_core::simd::SimdBackend;
 
 use crate::ReconSample;
 
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod avx512;
+
 /// Maximum LUT entry count across all AV2 CCSO edge/band configurations (`3 * 3 * 8 <= 80`).
 pub const CCSO_LUT_LEN: usize = 80;
 
@@ -127,6 +130,7 @@ impl CcsoProbe {
 )]
 pub fn ccso_filter_unit_observed_with<D: ReconSample, L: ReconSample>(
     backend: SimdBackend,
+    kernels: crate::KernelSelection,
     planes: &mut CcsoUnitPlanes<'_, D, L>,
     y_range: (usize, usize),
     x_range: (usize, usize),
@@ -140,6 +144,7 @@ pub fn ccso_filter_unit_observed_with<D: ReconSample, L: ReconSample>(
     let Some(probe) = probe else {
         return ccso_filter_unit_with(
             backend,
+            kernels,
             planes,
             y_range,
             x_range,
@@ -152,7 +157,7 @@ pub fn ccso_filter_unit_observed_with<D: ReconSample, L: ReconSample>(
     };
     probe.sample = None;
     let bounds = (y_range, x_range, luma_y_clamp, tile_clamp, sub_y, bo_only);
-    let valid = filter_unit::<_, _, true>(backend, planes, bounds, config, Some(probe));
+    let valid = filter_unit::<_, _, true>(backend, kernels, planes, bounds, config, Some(probe));
     if !valid {
         probe.sample = None;
     }
@@ -166,6 +171,7 @@ pub fn ccso_filter_unit_observed_with<D: ReconSample, L: ReconSample>(
 #[inline(never)]
 pub fn ccso_filter_unit_with<D: ReconSample, L: ReconSample>(
     backend: SimdBackend,
+    kernels: crate::KernelSelection,
     planes: &mut CcsoUnitPlanes<'_, D, L>,
     y_range: (usize, usize),
     x_range: (usize, usize),
@@ -176,7 +182,7 @@ pub fn ccso_filter_unit_with<D: ReconSample, L: ReconSample>(
     config: &CcsoRowConfig,
 ) -> bool {
     let bounds = (y_range, x_range, luma_y_clamp, tile_clamp, sub_y, bo_only);
-    filter_unit::<_, _, false>(backend, planes, bounds, config, None)
+    filter_unit::<_, _, false>(backend, kernels, planes, bounds, config, None)
 }
 
 #[expect(
@@ -186,6 +192,7 @@ pub fn ccso_filter_unit_with<D: ReconSample, L: ReconSample>(
 #[inline(always)]
 fn filter_unit<D: ReconSample, L: ReconSample, const OBSERVE: bool>(
     backend: SimdBackend,
+    kernels: crate::KernelSelection,
     planes: &mut CcsoUnitPlanes<'_, D, L>,
     bounds: CcsoUnitBounds,
     config: &CcsoRowConfig,
@@ -211,6 +218,91 @@ fn filter_unit<D: ReconSample, L: ReconSample, const OBSERVE: bool>(
     if tile_clamp.1 >= luma_w {
         return false;
     }
+    #[cfg(target_arch = "x86_64")]
+    if !OBSERVE
+        && let Some(v4) = kernels.avx512_v4()
+        && config.sub_x <= 1
+    {
+        let (sub_x, (min, max), sub_y, bo_only) = (config.sub_x, tile_clamp, bounds.4, bounds.5);
+        let radius = if bo_only {
+            0
+        } else {
+            config.sample_offsets[0]
+                .0
+                .unsigned_abs()
+                .max(config.sample_offsets[1].0.unsigned_abs())
+        };
+        let safe_start = (min + radius).div_ceil(1 << sub_x);
+        let first = if x_range.0 < safe_start {
+            (x_range.0 + GROUP).max(safe_start).min(x_range.1)
+        } else {
+            x_range.0
+        };
+        let last = x_range
+            .1
+            .min((max + 1).min(luma_w).saturating_sub(radius) >> sub_x);
+        let end = first + (last.saturating_sub(first) / GROUP) * GROUP;
+        if end > first {
+            let mut v4_end = first;
+            if let (Some(dst16), Some(luma16)) =
+                (D::u16_slice_mut(planes.dst), L::u16_slice(planes.luma))
+            {
+                if !crate::avx512_v4::ccso_unit_u16(
+                    v4,
+                    dst16,
+                    planes.dst_geom,
+                    luma16,
+                    planes.luma_geom,
+                    y_range,
+                    (first, end),
+                    luma_y_clamp,
+                    sub_y,
+                    bo_only,
+                    config,
+                ) {
+                    return false;
+                }
+                v4_end = end;
+            }
+            if v4_end > first {
+                let left_ok = first == x_range.0
+                    || filter_unit::<D, L, false>(
+                        backend,
+                        crate::KernelSelection::default(),
+                        planes,
+                        (
+                            y_range,
+                            (x_range.0, first),
+                            luma_y_clamp,
+                            tile_clamp,
+                            sub_y,
+                            bo_only,
+                        ),
+                        config,
+                        None,
+                    );
+                let right_ok = v4_end == x_range.1
+                    || filter_unit::<D, L, false>(
+                        backend,
+                        crate::KernelSelection::default(),
+                        planes,
+                        (
+                            y_range,
+                            (v4_end, x_range.1),
+                            luma_y_clamp,
+                            tile_clamp,
+                            sub_y,
+                            bo_only,
+                        ),
+                        config,
+                        None,
+                    );
+                return left_ok && right_ok;
+            }
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = kernels;
     splot_core::with_simd!(backend, simd => match config.sub_x {
         0 => ccso_unit_lanes::<_, D, L, 0, 32, OBSERVE>(simd, planes, bounds, config, probe),
         1 => ccso_unit_lanes::<_, D, L, 1, 64, OBSERVE>(simd, planes, bounds, config, probe),
@@ -642,6 +734,7 @@ mod tests {
                 let mut run = |probe: &mut CcsoProbe, clamp| {
                     ccso_filter_unit_observed_with(
                         crate::test_backend(),
+                        crate::KernelSelection::default(),
                         &mut CcsoUnitPlanes {
                             dst: &mut output,
                             dst_geom: (65, 65, 0),
@@ -728,7 +821,7 @@ mod tests {
                             offset_lut: lut,
                             lut_blocks: total.div_ceil(16),
                         };
-                        for width in [1usize, 3, 15, 16, 17, 31, 32, 33, 49, 65] {
+                        for width in [1usize, 3, 15, 16, 17, 31, 32, 33, 49, 64, 65, 128] {
                             let (luma_w, rows, luma_rows) = ((width << sub_x) + 4, 2usize, 4usize);
                             let (clamp, y_clamp) = ((0, luma_w - 1), (0, luma_rows - 1));
                             let spans = [
@@ -780,57 +873,72 @@ mod tests {
                                             &cfg,
                                         );
                                     }
-                                    macro_rules! call {
-                                        ($dst:expr, $luma:expr, $lw:expr, $tc:expr, $bo:expr) => {
-                                            ccso_filter_unit_with(
-                                                backend,
-                                                &mut CcsoUnitPlanes {
-                                                    dst: $dst,
-                                                    dst_geom: (width, width, 1),
-                                                    luma: $luma,
-                                                    luma_geom: ($lw, $lw, 0, luma_rows),
-                                                },
-                                                (1, 1 + rows),
-                                                span,
-                                                y_clamp,
-                                                $tc,
-                                                0,
-                                                $bo,
-                                                &cfg,
-                                            )
-                                        };
-                                    }
-                                    let mut got16 = base.clone();
-                                    assert!(call!(&mut got16, &luma, luma_w, clamp, bo_only));
-                                    assert_eq!(got16, want);
-                                    if span.0 == 0
-                                        && (width == 1 || (width == 32 && sub_x == 0))
-                                        && bo_only
-                                        && pat == 0
-                                    {
-                                        let lw = if width == 32 { 32 } else { luma_w };
-                                        for (bad, ok) in
-                                            [((1, 0), false), ((0, lw), false), ((0, lw - 1), true)]
+                                    let auto_k = crate::KernelSelection::of(
+                                        splot_core::simd::resolve_backend(
+                                            splot_core::simd::SimdPolicy::Auto,
+                                        )
+                                        .unwrap(),
+                                    );
+                                    for kernels in [crate::KernelSelection::default(), auto_k] {
+                                        macro_rules! call {
+                                            ($dst:expr, $luma:expr, $lw:expr, $tc:expr, $bo:expr) => {
+                                                ccso_filter_unit_with(
+                                                    backend,
+                                                    kernels,
+                                                    &mut CcsoUnitPlanes {
+                                                        dst: $dst,
+                                                        dst_geom: (width, width, 1),
+                                                        luma: $luma,
+                                                        luma_geom: ($lw, $lw, 0, luma_rows),
+                                                    },
+                                                    (1, 1 + rows),
+                                                    span,
+                                                    y_clamp,
+                                                    $tc,
+                                                    0,
+                                                    $bo,
+                                                    &cfg,
+                                                )
+                                            };
+                                        }
+                                        let mut got16 = base.clone();
+                                        assert!(call!(&mut got16, &luma, luma_w, clamp, bo_only));
+                                        assert_eq!(got16, want);
+                                        if span.0 == 0
+                                            && (width == 1 || (width == 32 && sub_x == 0))
+                                            && bo_only
+                                            && pat == 0
                                         {
-                                            assert_eq!(
-                                                call!(
-                                                    &mut base.clone(),
-                                                    &luma[..luma_rows * lw],
-                                                    lw,
-                                                    bad,
-                                                    true
-                                                ),
-                                                ok
+                                            let lw = if width == 32 { 32 } else { luma_w };
+                                            for (bad, ok) in [
+                                                ((1, 0), false),
+                                                ((0, lw), false),
+                                                ((0, lw - 1), true),
+                                            ] {
+                                                assert_eq!(
+                                                    call!(
+                                                        &mut base.clone(),
+                                                        &luma[..luma_rows * lw],
+                                                        lw,
+                                                        bad,
+                                                        true
+                                                    ),
+                                                    ok
+                                                );
+                                            }
+                                        }
+                                        if bits == 8 {
+                                            let l8: Vec<u8> =
+                                                luma.iter().map(|&val| val as u8).collect();
+                                            let mut got8: Vec<u8> =
+                                                base.iter().map(|&val| val as u8).collect();
+                                            assert!(call!(&mut got8, &l8, luma_w, clamp, bo_only));
+                                            assert!(
+                                                got8.iter()
+                                                    .map(|&val| u16::from(val))
+                                                    .eq(want.iter().copied())
                                             );
                                         }
-                                    }
-                                    if bits == 8 {
-                                        let l8: Vec<u8> =
-                                            luma.iter().map(|&val| val as u8).collect();
-                                        let mut got8: Vec<u8> =
-                                            base.iter().map(|&val| val as u8).collect();
-                                        assert!(call!(&mut got8, &l8, luma_w, clamp, bo_only));
-                                        assert!(got8.iter().map(|&val| u16::from(val)).eq(want));
                                     }
                                 }
                             }

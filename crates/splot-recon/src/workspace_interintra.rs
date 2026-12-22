@@ -32,11 +32,14 @@ fn apply_bawp_avx2<T: ReconSample>(
     kind: BawpByteRows,
     rows: &mut [T],
     (st, wid): (usize, usize),
-    (alpha, beta): (i16, i32),
+    (alpha, beta, max): (i16, i32, i32),
 ) -> Result<()> {
-    let bytes =
-        T::u8_slice_mut(rows).ok_or(crate::error::bad_depth::<T>(crate::BitDepth::Eight))?;
-    bawp_u8_avx2(token, bytes, st, (wid, kind), alpha, beta);
+    if let Some(bytes) = T::u8_slice_mut(&mut *rows) {
+        bawp_u8_avx2(token, bytes, st, (wid, kind), alpha, beta);
+        return Ok(());
+    }
+    let words = T::u16_slice_mut(rows).ok_or(crate::error::bad_depth::<T>(crate::BitDepth::Ten))?;
+    bawp_u16_avx2(token, words, st, (wid, kind), alpha, beta, max);
     Ok(())
 }
 
@@ -44,15 +47,23 @@ impl BawpKernel {
     #[inline]
     fn select<T: ReconSample>(be: SimdBackend, wid: usize, hgt: usize, max: i32) -> Self {
         #[cfg(target_arch = "x86_64")]
-        if T::MAX_VALUE == 255
-            && max == 255
-            && let Some(tok) = be.avx2_token()
-        {
-            let rows = match wid {
-                4 if hgt.is_multiple_of(4) => Some(BawpByteRows::Four),
-                8 if hgt.is_multiple_of(2) => Some(BawpByteRows::Eight),
-                _ if wid.is_multiple_of(16) => Some(BawpByteRows::Wide),
-                _ => None,
+        if let Some(tok) = be.avx2_token() {
+            let rows = if T::MAX_VALUE == 255 && max == 255 {
+                match wid {
+                    4 if hgt.is_multiple_of(4) => Some(BawpByteRows::Four),
+                    8 if hgt.is_multiple_of(2) => Some(BawpByteRows::Eight),
+                    _ if wid.is_multiple_of(16) => Some(BawpByteRows::Wide),
+                    _ => None,
+                }
+            } else if T::MAX_VALUE > 255 {
+                match wid {
+                    4 if hgt.is_multiple_of(2) => Some(BawpByteRows::Four),
+                    8 => Some(BawpByteRows::Eight),
+                    _ if wid.is_multiple_of(8) => Some(BawpByteRows::Wide),
+                    _ => None,
+                }
+            } else {
+                None
             };
             if let Some(rows) = rows {
                 return Self::Avx2(tok, rows);
@@ -274,6 +285,11 @@ crate::pub_getters! {
     };
     "Writes the § 7.13.3.30 subsampled wedge mask of a `luma` block into packed `mask` using `backend`."
     fn wedge_mask_into_with(be: SimdBackend, mask: &mut [u8], (wid, hgt): (usize, usize), (lw, lh): (usize, usize), (idx, sign): (usize, bool), (sx, sy): (u32, u32)) -> Result<()> => {
+        wedge_mask_into_with_kernels(be, crate::KernelSelection::default(), mask, (wid, hgt), (lw, lh), (idx, sign), (sx, sy))
+    };
+    "Writes the § 7.13.3.30 subsampled wedge mask of a `luma` block into packed `mask` using `backend` and `kernels`."
+    #[doc(hidden)]
+    fn wedge_mask_into_with_kernels(be: SimdBackend, kernels: crate::KernelSelection, mask: &mut [u8], (wid, hgt): (usize, usize), (lw, lh): (usize, usize), (idx, sign): (usize, bool), (sx, sy): (u32, u32)) -> Result<()> => {
         let (win, sy) = (wedge_mask_window(lw, lh, idx, sign)?, if sx == 0 { 0 } else { sy });
         let fits = wid > 0 && (wid << sx) <= lw && (hgt << sy) <= lh && (sx == 0 || wid.is_multiple_of(4));
         let mask = mask.get_mut(..wid * hgt).filter(|_| fits).ok_or(ovf("wedge plane mask size"))?;
@@ -281,7 +297,7 @@ crate::pub_getters! {
             for (row, src) in mask.chunks_exact_mut(wid).zip(win.chunks(MASK_MASTER_SIZE)) {
                 row.copy_from_slice(&src[..wid]); // splot-copy-ok: wedge mask row from the master mask
             }
-        } else { crate::blend_mask::subsample_mask_with(be, win, MASK_MASTER_SIZE, mask, wid, sy); }
+        } else { crate::blend_mask::subsample_mask_with_kernels(be, kernels, win, MASK_MASTER_SIZE, mask, wid, sy); }
         Ok(())
     };
 }
@@ -295,7 +311,7 @@ macro_rules! with_bawp_kernel {
             }),
             #[cfg(target_arch = "x86_64")]
             BawpKernel::Avx2(tok, kind) => {
-                let $apply = |rows: &mut [_], geom, (alpha, beta, _)| apply_bawp_avx2(tok, kind, rows, geom, (alpha, beta));
+                let $apply = |rows: &mut [_], geom, params| apply_bawp_avx2(tok, kind, rows, geom, params);
                 $body
             }
         }
@@ -306,25 +322,29 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
     crate::pub_getters! {
         "Blends intra prediction over in-storage inter prediction with the § 7.13.3.29 smooth mask."
         #[allow(clippy::too_many_arguments)] fn blend_smooth_interintra_rect_with(&mut self, be: SimdBackend, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize, mode: InterIntraMode, intra: &[T]) -> Result<()> => {
+            let kernels = self.kernels();
             let (rc, target) = self.interintra_target_rect(pl, x, y, sz, intra.len())?;
             let wts = II_SCALED_WEIGHTS.get(usize::from(6u8.saturating_sub(sz.log2_width().max(sz.log2_height())))).ok_or(ovf("interintra mask block size"))?;
             let (base, col): (&[u8; 64], bool) = match mode { InterIntraMode::Dc => (&[32; 64], false), InterIntraMode::Vertical => (&[0; 64], true), InterIntraMode::Horizontal => (wts, false), InterIntraMode::Smooth => (wts, true) };
-            target.blend_interintra(be, rc, sz.width(), intra, wts.iter().map(move |&wt| (&base[..], if col { wt } else { 0 })))
+            target.blend_interintra_block((be, kernels), rc, sz.width(), intra, (&base[..], 0, col.then_some(&wts[..])), wts.iter().map(move |&wt| (&base[..], if col { wt } else { 0 })))
         };
         "Blends intra prediction over in-storage inter prediction with the § 7.13.3.27 wedge mask."
         #[allow(clippy::too_many_arguments)] fn blend_wedge_interintra_rect_with(&mut self, be: SimdBackend, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize, lw: usize, lh: usize, idx: usize, sx: u32, sy: u32, intra: &[T]) -> Result<()> => {
+            let kernels = self.kernels();
             let (rc, target) = self.interintra_target_rect(pl, x, y, sz, intra.len())?;
             let (wid, hgt) = (sz.width(), sz.height());
             if sx == 0 {
                 if wid > lw || hgt > lh { return Err(ovf("interintra wedge mask size")); }
-                return target.blend_interintra(be, rc, wid, intra, wedge_mask_rows(lw, lh, idx, false)?.map(|row| (row, 0)));
+                let win = wedge_mask_window(lw, lh, idx, false)?;
+                return target.blend_interintra_block((be, kernels), rc, wid, intra, (win, MASK_MASTER_SIZE, None), win.chunks(MASK_MASTER_SIZE).map(|row| (row, 0)));
             }
             let area = wid * hgt;
-            let mut run = |mask: &mut [u8]| -> Result<()> { wedge_mask_into_with(be, mask, (wid, hgt), (lw, lh), (idx, false), (sx, sy))?; target.blend_interintra(be, rc, wid, intra, mask.chunks_exact(wid).map(|row| (row, 0))) };
+            let mut run = |mask: &mut [u8]| -> Result<()> { wedge_mask_into_with_kernels(be, kernels, mask, (wid, hgt), (lw, lh), (idx, false), (sx, sy))?; target.blend_interintra_block((be, kernels), rc, wid, intra, (mask, wid, None), mask.chunks_exact(wid).map(|row| (row, 0))) };
             if area <= 256 { let mut small = [0; 256]; run(&mut small[..area]) } else { let mut mask = [0; 32 * 64]; run(mask.get_mut(..area).ok_or(ovf("interintra wedge mask size"))?) }
         };
         "Applies AV2 § 7.13.3.25 BAWP `Clip1((orig * alpha + beta) >> 8)` in place over `rect`."
         fn apply_bawp_rect_with(&mut self, be: SimdBackend, pl: PlaneId, rc: crate::PlaneRect, alpha: i16, beta: i32) -> Result<()> => {
+            let kernels = self.kernels();
             let max = i32::from(self.info().bit_depth().max_sample());
             let target = self.plane_mut(pl)?;
             let sz = target.storage_size();
@@ -334,6 +354,27 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
             if !wid.is_multiple_of(4) { return Err(ovf("bawp rectangle width")); }
             let first = target.band_row(rc.y(), hgt)? * st + rc.x();
             let rows = target.samples.get_mut(first..first + (hgt - 1) * st + wid).ok_or(ovf("bawp rectangle rows"))?;
+            #[cfg(not(target_arch = "x86_64"))]
+            let _ = kernels;
+            #[cfg(target_arch = "x86_64")]
+            if let Some(v4) = kernels.avx512_v4()
+                && wid >= 16
+            {
+                if max == 255
+                    && wid >= 32
+                    && wid.is_multiple_of(32)
+                    && let Some(bytes) = T::u8_slice_mut(&mut *rows)
+                    && crate::avx512_v4::bawp_u8(v4, bytes, st, wid, hgt, alpha, beta)
+                {
+                    return Ok(());
+                }
+                if wid.is_multiple_of(16)
+                    && let Some(words) = T::u16_slice_mut(&mut *rows)
+                    && crate::avx512_v4::bawp_u16(v4, words, st, wid, hgt, alpha, beta, max)
+                {
+                    return Ok(());
+                }
+            }
             with_bawp_kernel!(BawpKernel::select::<T>(be, wid, hgt, max), apply => apply(rows, (st, wid), (alpha, beta, max)))
         };
     }
@@ -352,12 +393,13 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
 }
 
 impl<T: ReconSample> CurrentFramePlane<T> {
-    fn blend_interintra<'m>(
+    fn blend_interintra_block<'m>(
         &mut self,
-        be: SimdBackend,
+        (be, kernels): (SimdBackend, crate::KernelSelection),
         rc: crate::PlaneRect,
         intra_st: usize,
         intra: &[T],
+        raw_mask: (&[u8], usize, Option<&[u8]>),
         masks: impl Iterator<Item = (&'m [u8], u8)>,
     ) -> Result<()> {
         let (err, st, wid, hgt) = (
@@ -375,9 +417,43 @@ impl<T: ReconSample> CurrentFramePlane<T> {
             .get(..(hgt - 1) * intra_st + wid)
             .filter(|_| intra_st >= wid)
             .ok_or(err)?;
-        if let (Some(rows), Some(intra)) = (T::u8_slice_mut(rows), T::u8_slice(intra)) {
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (kernels, raw_mask);
+        if let (Some(rows), Some(intra)) = (T::u8_slice_mut(&mut *rows), T::u8_slice(intra)) {
+            #[cfg(target_arch = "x86_64")]
+            if let Some(v4) = kernels.avx512_v4()
+                && wid >= 32
+                && wid.is_multiple_of(32)
+                && crate::avx512_v4::interintra_u8_block(
+                    v4,
+                    rows,
+                    st,
+                    intra,
+                    intra_st,
+                    (wid, hgt),
+                    raw_mask,
+                )
+            {
+                return Ok(());
+            }
             splot_core::with_simd!(be, simd => blend_interintra_rows::<_, 16>((rows, st), (intra, intra_st), wid, masks, |row, intr, msk| blend_interintra_u8(simd, row, intr, msk)));
         } else if let (Some(rows), Some(intra)) = (T::u16_slice_mut(rows), T::u16_slice(intra)) {
+            #[cfg(target_arch = "x86_64")]
+            if let Some(v4) = kernels.avx512_v4()
+                && wid >= 32
+                && wid.is_multiple_of(32)
+                && crate::avx512_v4::interintra_u16_block(
+                    v4,
+                    rows,
+                    st,
+                    intra,
+                    intra_st,
+                    (wid, hgt),
+                    raw_mask,
+                )
+            {
+                return Ok(());
+            }
             splot_core::with_simd!(be, simd => blend_interintra_rows::<_, 8>((rows, st), (intra, intra_st), wid, masks, |row, intr, msk| blend_interintra_u16(simd, row, intr, msk)));
         }
         Ok(())
@@ -526,6 +602,75 @@ fearless_simd::kernel!(
                         .0
                     {
                         *lanes = scale(u8x16::from_slice(tok, lanes).into());
+                    }
+                }
+            }
+        }
+    }
+);
+
+#[cfg(target_arch = "x86_64")]
+fearless_simd::kernel!(
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn bawp_u16_avx2(
+        tok: Avx2,
+        rows: &mut [u16],
+        st: usize,
+        geometry: (usize, BawpByteRows),
+        alpha: i16,
+        beta: i32,
+        max: i32,
+    ) {
+        use core::arch::x86_64::*;
+        use fearless_simd::{SimdFrom, u16x8};
+        let (wid, kind) = geometry;
+        let (alpha_v, beta_v) = (_mm256_set1_epi32(i32::from(alpha)), _mm256_set1_epi32(beta));
+        let (zero, max_v) = (_mm256_setzero_si256(), _mm256_set1_epi32(max));
+        let scale = |src: __m128i| -> [u16; 8] {
+            let v = _mm256_cvtepu16_epi32(src);
+            let scaled =
+                _mm256_srai_epi32::<8>(_mm256_add_epi32(_mm256_mullo_epi32(v, alpha_v), beta_v));
+            let clamped = _mm256_min_epi32(_mm256_max_epi32(scaled, zero), max_v);
+            let packed = _mm_packus_epi32(
+                _mm256_castsi256_si128(clamped),
+                _mm256_extracti128_si256::<1>(clamped),
+            );
+            u16x8::simd_from(tok, packed).into()
+        };
+        let mut rest = rows;
+        match kind {
+            BawpByteRows::Four => {
+                while !rest.is_empty() {
+                    let lane = |idx| {
+                        rest.get(idx * st..)
+                            .and_then(<[u16]>::first_chunk::<4>)
+                            .map_or(0i64, |&src| {
+                                i64::from(src[0])
+                                    | (i64::from(src[1]) << 16)
+                                    | (i64::from(src[2]) << 32)
+                                    | (i64::from(src[3]) << 48)
+                            })
+                    };
+                    let out = scale(_mm_set_epi64x(lane(1), lane(0)));
+                    if let Some(s) = rest.first_chunk_mut::<4>() {
+                        *s = [out[0], out[1], out[2], out[3]];
+                    }
+                    if let Some(s) = rest.get_mut(st..).and_then(<[u16]>::first_chunk_mut::<4>) {
+                        *s = [out[4], out[5], out[6], out[7]];
+                    }
+                    rest = rest.get_mut(2 * st..).unwrap_or_default();
+                }
+            }
+            BawpByteRows::Eight | BawpByteRows::Wide => {
+                for line in rest.chunks_mut(st) {
+                    for lanes in line
+                        .get_mut(..wid)
+                        .unwrap_or_default()
+                        .as_chunks_mut::<8>()
+                        .0
+                    {
+                        *lanes = scale(u16x8::load_array_ref(tok, lanes).into());
                     }
                 }
             }

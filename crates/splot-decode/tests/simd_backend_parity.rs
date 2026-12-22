@@ -88,6 +88,22 @@ struct ContextOutputs {
     y4m: Vec<u8>,
 }
 
+#[cfg(target_arch = "x86_64")]
+fn host_avx512_v4() -> bool {
+    fearless_simd::Level::new().as_avx2().is_some()
+        && std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("fma")
+        && std::arch::is_x86_feature_detected!("bmi1")
+        && std::arch::is_x86_feature_detected!("bmi2")
+        && std::arch::is_x86_feature_detected!("f16c")
+        && std::arch::is_x86_feature_detected!("lzcnt")
+        && std::arch::is_x86_feature_detected!("avx512f")
+        && std::arch::is_x86_feature_detected!("avx512dq")
+        && std::arch::is_x86_feature_detected!("avx512cd")
+        && std::arch::is_x86_feature_detected!("avx512bw")
+        && std::arch::is_x86_feature_detected!("avx512vl")
+}
+
 fn forced_policies() -> [(SimdPolicy, SelectedBackend, bool); 4] {
     #[cfg(target_arch = "x86_64")]
     let (sse2, avx2, avx512) = {
@@ -95,7 +111,7 @@ fn forced_policies() -> [(SimdPolicy, SelectedBackend, bool); 4] {
         (
             fearless_simd::Level::baseline().as_avx2().is_none() && level.as_sse2().is_some(),
             level.as_avx2().is_some(),
-            level.as_avx512().is_some(),
+            host_avx512_v4(),
         )
     };
     #[cfg(not(target_arch = "x86_64"))]
@@ -301,7 +317,7 @@ fn forced_and_auto_policies_match_across_sync_streaming_and_worker_counts() {
     #[cfg(target_arch = "x86_64")]
     assert_eq!(
         auto_ctx.selected_backend(),
-        if fearless_simd::Level::new().as_avx512().is_some() {
+        if host_avx512_v4() {
             SelectedBackend::Avx512
         } else if fearless_simd::Level::new().as_avx2().is_some() {
             SelectedBackend::Avx2
@@ -321,7 +337,7 @@ fn forced_and_auto_policies_match_across_sync_streaming_and_worker_counts() {
     if std::env::var_os("SPLOT_REQUIRE_AVX512").is_some() {
         assert!(
             policies.contains(&(SimdPolicy::Avx512, SelectedBackend::Avx512)),
-            "qualification requires the full fearless_simd AVX-512 token on this host"
+            "qualification requires x86-64-v4 AVX-512 on this host"
         );
     }
     for &(name, bytes) in FIXTURES {

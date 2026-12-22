@@ -189,10 +189,12 @@ fn time_chroma<T: LumaSimdSource + ChromaOutputSample + Eq + core::fmt::Debug>(d
             source: KernelSource::Composite,
             production_dispatch: true,
         };
+        let kernels = crate::KernelSelection::of(resolved);
         let origin_i = origin as isize - R as isize;
         let mut scratch = WienerNsChromaScratch::default();
         if work != "filter" {
-            wiener_ns_chroma_luma_window_with(backend, &window, &lrows, &mut scratch).unwrap();
+            wiener_ns_chroma_luma_window_with(backend, kernels, &window, &lrows, &mut scratch)
+                .unwrap();
         }
         if work == "downsample" {
             scratch.luma_ds.fill(depth.max_sample() + 1);
@@ -201,7 +203,8 @@ fn time_chroma<T: LumaSimdSource + ChromaOutputSample + Eq + core::fmt::Debug>(d
                 &fixture,
                 &mut scratch,
                 |scratch| {
-                    wiener_ns_chroma_luma_window_with(backend, &window, &lrows, scratch).unwrap();
+                    wiener_ns_chroma_luma_window_with(backend, kernels, &window, &lrows, scratch)
+                        .unwrap();
                 },
                 |scratch, ()| {
                     let ctx = luma_context(&window).unwrap();
@@ -282,7 +285,8 @@ fn time_chroma<T: LumaSimdSource + ChromaOutputSample + Eq + core::fmt::Debug>(d
         let mut state = (vec![guard; stride * h], scratch);
         let run = |(out, scratch): &mut (Vec<T>, WienerNsChromaScratch)| {
             if work == "filter" && reads_luma {
-                wiener_ns_chroma_luma_window_with(backend, &window, &lrows, scratch).unwrap();
+                wiener_ns_chroma_luma_window_with(backend, kernels, &window, &lrows, scratch)
+                    .unwrap();
             }
             wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with(
                 backend,
@@ -310,7 +314,7 @@ fn check_chroma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
     let mut scratch = WienerNsChromaScratch::default();
     for (sub_x, sub_y) in [(1u8, 1u8), (1, 0), (0, 0)] {
         for ds_idx in 0..=3u8 {
-            for (width, height) in [(1, 1), (4, 4), (7, 5), (17, 9)] {
+            for (width, height) in [(1, 1), (4, 4), (7, 5), (17, 9), (28, 2), (29, 3)] {
                 let (cpw, cph, stride) = (width + 2 * R, height + 2 * R, width + 3);
                 let (lpw, lph) = (cpw << sub_x, cph << sub_y);
                 for kind in 0..4u8 {
@@ -345,29 +349,41 @@ fn check_chroma<T: ReconSample + Eq + core::fmt::Debug>(depth: BitDepth) {
                         mi_rows: ((4 + height + 8) << sub_y).div_ceil(4),
                         cfl_ds_filter_index: ds_idx,
                     };
-                    wiener_ns_chroma_luma_window_with(backend, &window, &lrows, &mut scratch)
-                        .unwrap();
-                    for coeffs in [&coeffs_with_luma, &coeffs_chroma_only, &extremes] {
-                        let params = WienerNsChromaFilter {
-                            window,
-                            output_stride: stride,
-                            coeffs,
-                        };
-                        let [mut ref_out, mut got_out] =
-                            core::array::from_fn(|_| vec![T::default(); height * stride]);
-                        reference_chroma(&mut ref_out, &params, &crows, &lrows);
-                        wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with(
+                    let auto_k = crate::KernelSelection::of(
+                        splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto)
+                            .unwrap(),
+                    );
+                    for kernels in [crate::KernelSelection::default(), auto_k] {
+                        wiener_ns_chroma_luma_window_with(
                             backend,
-                            &mut got_out,
-                            &params,
-                            (&crows, 0),
-                            &scratch,
+                            kernels,
+                            &window,
+                            &lrows,
+                            &mut scratch,
                         )
                         .unwrap();
-                        assert_eq!(
-                            got_out, ref_out,
-                            "chroma {width}x{height} {depth:?} sub=({sub_x},{sub_y}) ds={ds_idx} kind={kind}"
-                        );
+                        for coeffs in [&coeffs_with_luma, &coeffs_chroma_only, &extremes] {
+                            let params = WienerNsChromaFilter {
+                                window,
+                                output_stride: stride,
+                                coeffs,
+                            };
+                            let [mut ref_out, mut got_out] =
+                                core::array::from_fn(|_| vec![T::default(); height * stride]);
+                            reference_chroma(&mut ref_out, &params, &crows, &lrows);
+                            wiener_ns_filter_chroma_block_padded_with_luma_ds_into_with(
+                                backend,
+                                &mut got_out,
+                                &params,
+                                (&crows, 0),
+                                &scratch,
+                            )
+                            .unwrap();
+                            assert_eq!(
+                                got_out, ref_out,
+                                "chroma {width}x{height} {depth:?} sub=({sub_x},{sub_y}) ds={ds_idx} kind={kind}"
+                            );
+                        }
                     }
                 }
             }
@@ -408,13 +424,15 @@ fn wiener_ns_chroma_rejects_invalid_inputs() {
         coeffs: &coeffs,
     };
     let mut out = vec![0u16; 16];
+    let kernels = crate::KernelSelection::default();
     assert!(matches!(
-        wiener_ns_chroma_luma_window_with(backend, &window, &bad_rows, &mut scratch),
+        wiener_ns_chroma_luma_window_with(backend, kernels, &window, &bad_rows, &mut scratch),
         Err(ReconError::SampleOutOfRange { .. })
     ));
     assert!(matches!(
         wiener_ns_chroma_luma_window_with(
             backend,
+            kernels,
             &WienerNsChromaLumaWindow {
                 cfl_ds_filter_index: 4,
                 ..window
@@ -436,6 +454,7 @@ fn wiener_ns_chroma_rejects_invalid_inputs() {
     ));
     wiener_ns_chroma_luma_window_with(
         backend,
+        kernels,
         &WienerNsChromaLumaWindow {
             bit_depth: BitDepth::Eight,
             ..window

@@ -218,7 +218,7 @@ const fn pair_shuffles(half_rows: bool) -> [[u8; 32]; 4] {
     out
 }
 
-const LANE_SHUFFLES: [[u8; 32]; 4] = pair_shuffles(false);
+pub(super) const LANE_SHUFFLES: [[u8; 32]; 4] = pair_shuffles(false);
 const HALF_SHUFFLES: [[u8; 32]; 4] = pair_shuffles(true);
 
 pub(in crate::subpel_mc) trait RowStart:
@@ -267,6 +267,7 @@ macro_rules! shapes {
     };
 }
 
+pub(super) use shapes;
 pub(in crate::subpel_mc) mod cell;
 
 fearless_simd::kernel! {
@@ -751,7 +752,7 @@ fn load16(t: Avx2, bytes: &[u8; 16]) -> __m128i {
     u8x16::load_array_ref(t, bytes).into()
 }
 
-static SKIPPED: Taps = Taps {
+pub(super) static SKIPPED: Taps = Taps {
     start: 0,
     count: 0,
     dot: [0; 8],

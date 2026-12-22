@@ -3,9 +3,15 @@
 
 //! Basic/PAETH intra prediction primitive.
 
-use fearless_simd::{Bytes as _, Select as _, Simd, SimdBase, i16x16, u64x4};
 #[cfg(target_arch = "x86_64")]
-use fearless_simd::{i16x32, u16x32};
+use core::arch::x86_64::{
+    __m256i, __m512i, _mm256_castsi256_si128, _mm256_cvtepu8_epi16, _mm256_extracti128_si256,
+    _mm256_set1_epi16, _mm512_abs_epi16, _mm512_add_epi16, _mm512_broadcast_i64x4,
+    _mm512_castsi256_si512, _mm512_castsi512_si256, _mm512_cmple_epi16_mask, _mm512_cvtepi16_epi8,
+    _mm512_cvtepu8_epi16, _mm512_extracti64x4_epi64, _mm512_inserti64x4,
+    _mm512_mask_cmple_epi16_mask, _mm512_mask_mov_epi16, _mm512_set1_epi16, _mm512_sub_epi16,
+};
+use fearless_simd::{Bytes as _, Select as _, Simd, SimdBase, i16x16, u64x4};
 use splot_core::simd::SimdBackend;
 
 use crate::KernelSelection;
@@ -35,7 +41,7 @@ impl<'a, T: ReconSample> IntraPaethEdges<'a, T> {
 
 #[inline]
 pub(crate) fn paeth_kernel(kernels: KernelSelection, size: IntraRectBlockSize) -> KernelSelection {
-    if size.width() >= 32 {
+    if size.width() >= 16 {
         kernels
     } else {
         KernelSelection::default()
@@ -56,8 +62,8 @@ fn run_paeth<O: IntraLaneSample>(
 ) {
     let selection = paeth_kernel(kernels, size);
     #[cfg(target_arch = "x86_64")]
-    if let Some(wide) = selection.wide() {
-        return O::wide_paeth(wide)(size, (left, above, top_left), output, stride_samples);
+    if let Some(v4) = selection.avx512_v4() {
+        return O::run_paeth_v4(v4, size, (left, above, top_left), output, stride_samples);
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = selection;
@@ -169,40 +175,164 @@ fn paeth_rows<S: Simd, O: IntraLaneSample>(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[expect(clippy::inline_always)]
-#[inline(always)]
-pub(crate) fn paeth_rows_wide<S: Simd, O: IntraLaneSample>(
-    simd: S,
-    size: IntraRectBlockSize,
-    (left, above, top_left): (&[O], &[O], u16),
-    output: &mut [O],
-    stride_samples: usize,
-) {
-    let (width, height) = (size.width(), size.height());
-    debug_assert!(width <= 64);
-    let top_left = i16x32::splat(simd, top_left as i16);
-    let mut columns = [(top_left, top_left, top_left); 2];
-    for (column, above) in columns.iter_mut().zip(above.as_chunks::<32>().0) {
-        let above = above.map(ReconSample::to_u16);
-        let above = u16x32::load_array_ref(simd, &above).bitcast::<i16x32<S>>();
-        *column = (above, (above - top_left).abs(), above - top_left - top_left);
-    }
-    for (row, &left) in left.iter().take(height).enumerate() {
-        let left = i16x32::splat(simd, left.to_u16() as i16);
-        let p_top = (left - top_left).abs();
-        let target = &mut output[row * stride_samples..row * stride_samples + width];
-        for (target, &(above, p_left, base)) in
-            target.as_chunks_mut::<32>().0.iter_mut().zip(&columns)
-        {
-            let p_top_left = (base + left).abs();
-            let take_left = p_left.simd_le(p_top) & p_left.simd_le(p_top_left);
-            let take_top = p_top.simd_le(p_top_left);
-            let value = take_left.select(left, take_top.select(above, top_left));
-            let (low, high) = simd.split_u16x32(value.bitcast());
-            O::store32(simd, low, high, target);
-        }
-    }
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn paeth_step_v4(
+    above: __m512i,
+    p_left: __m512i,
+    above_minus_2tl: __m512i,
+    left: __m512i,
+    p_top: __m512i,
+    top_left: __m512i,
+) -> __m512i {
+    let p_top_left = _mm512_abs_epi16(_mm512_add_epi16(above_minus_2tl, left));
+    let take_top = _mm512_cmple_epi16_mask(p_top, p_top_left);
+    let top_or_tl = _mm512_mask_mov_epi16(top_left, take_top, above);
+    let le_top = _mm512_cmple_epi16_mask(p_left, p_top);
+    let take_left = _mm512_mask_cmple_epi16_mask(le_top, p_left, p_top_left);
+    _mm512_mask_mov_epi16(top_or_tl, take_left, left)
 }
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn paeth_load16_u8(src: &[u8; 16]) -> __m256i {
+    _mm256_cvtepu8_epi16(crate::avx512_v4::load_u8x16(src))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn paeth_load32_u8(src: &[u8; 32]) -> __m512i {
+    _mm512_cvtepu8_epi16(crate::avx512_v4::load_u8x32(src))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn paeth_store32_u8(dst: &mut [u8; 32], val: __m512i) {
+    crate::avx512_v4::store_u8x32(dst, _mm512_cvtepi16_epi8(val));
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn paeth_store16_pair_u8(output: &mut [u8], row0: usize, stride: usize, val: __m512i) {
+    let packed = _mm512_cvtepi16_epi8(val);
+    crate::avx512_v4::store_u8x16_at(output, row0, _mm256_castsi256_si128(packed));
+    crate::avx512_v4::store_u8x16_at(output, row0 + stride, _mm256_extracti128_si256::<1>(packed));
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn paeth_store16_pair_u16(output: &mut [u16], row0: usize, stride: usize, val: __m512i) {
+    crate::avx512_v4::store_u16x16_at(output, row0, _mm512_castsi512_si256(val));
+    crate::avx512_v4::store_u16x16_at(output, row0 + stride, _mm512_extracti64x4_epi64::<1>(val));
+}
+
+#[cfg(target_arch = "x86_64")]
+macro_rules! impl_paeth_v4 {
+    ($fn_name:ident, $ty:ty, $load16:path, $load32:path, $store16_pair:path, $store32:path) => {
+        #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+        pub(crate) fn $fn_name(
+            size: IntraRectBlockSize,
+            (left, above, top_left): (&[$ty], &[$ty], u16),
+            output: &mut [$ty],
+            stride_samples: usize,
+        ) {
+            let (width, height) = (size.width(), size.height());
+            debug_assert!(matches!(width, 16 | 32 | 64));
+            let tl = _mm512_set1_epi16(top_left as i16);
+            if width == 16 {
+                let Some(ab_chunk) = above.first_chunk::<16>() else {
+                    return;
+                };
+                let above512 = _mm512_broadcast_i64x4($load16(ab_chunk));
+                let p_left = _mm512_abs_epi16(_mm512_sub_epi16(above512, tl));
+                let base = _mm512_sub_epi16(_mm512_sub_epi16(above512, tl), tl);
+                for (pair, &[l0, l1]) in left
+                    .get(..height)
+                    .unwrap_or_default()
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .enumerate()
+                {
+                    let left512 = _mm512_inserti64x4::<1>(
+                        _mm512_castsi256_si512(_mm256_set1_epi16(l0 as i16)),
+                        _mm256_set1_epi16(l1 as i16),
+                    );
+                    let p_top = _mm512_abs_epi16(_mm512_sub_epi16(left512, tl));
+                    let val = paeth_step_v4(above512, p_left, base, left512, p_top, tl);
+                    $store16_pair(output, 2 * pair * stride_samples, stride_samples, val);
+                }
+                return;
+            }
+            if width == 32 {
+                let Some(ab_chunk) = above.first_chunk::<32>() else {
+                    return;
+                };
+                let a0 = $load32(ab_chunk);
+                let pl0 = _mm512_abs_epi16(_mm512_sub_epi16(a0, tl));
+                let b0 = _mm512_sub_epi16(_mm512_sub_epi16(a0, tl), tl);
+                for (row, &l) in left.iter().take(height).enumerate() {
+                    let lv = _mm512_set1_epi16(l as i16);
+                    let pt = _mm512_abs_epi16(_mm512_sub_epi16(lv, tl));
+                    if let Some(dst) = output
+                        .get_mut(row * stride_samples..)
+                        .and_then(<[$ty]>::first_chunk_mut::<32>)
+                    {
+                        $store32(dst, paeth_step_v4(a0, pl0, b0, lv, pt, tl));
+                    }
+                }
+                return;
+            }
+            let ab_chunks = above.as_chunks::<32>().0;
+            if ab_chunks.len() < 2 {
+                return;
+            }
+            let a0 = $load32(&ab_chunks[0]);
+            let pl0 = _mm512_abs_epi16(_mm512_sub_epi16(a0, tl));
+            let b0 = _mm512_sub_epi16(_mm512_sub_epi16(a0, tl), tl);
+            let a1 = $load32(&ab_chunks[1]);
+            let pl1 = _mm512_abs_epi16(_mm512_sub_epi16(a1, tl));
+            let b1 = _mm512_sub_epi16(_mm512_sub_epi16(a1, tl), tl);
+            for (row, &l) in left.iter().take(height).enumerate() {
+                let lv = _mm512_set1_epi16(l as i16);
+                let pt = _mm512_abs_epi16(_mm512_sub_epi16(lv, tl));
+                if let Some(dst) = output
+                    .get_mut(row * stride_samples..)
+                    .and_then(<[$ty]>::first_chunk_mut::<64>)
+                {
+                    let chunks = dst.as_chunks_mut::<32>().0;
+                    $store32(&mut chunks[0], paeth_step_v4(a0, pl0, b0, lv, pt, tl));
+                    $store32(&mut chunks[1], paeth_step_v4(a1, pl1, b1, lv, pt, tl));
+                }
+            }
+        }
+    };
+}
+
+#[cfg(target_arch = "x86_64")]
+impl_paeth_v4!(
+    paeth_rows_v4_u8,
+    u8,
+    paeth_load16_u8,
+    paeth_load32_u8,
+    paeth_store16_pair_u8,
+    paeth_store32_u8
+);
+
+#[cfg(target_arch = "x86_64")]
+impl_paeth_v4!(
+    paeth_rows_v4_u16,
+    u16,
+    crate::avx512_v4::load_u16x16,
+    crate::avx512_v4::load_u16x32,
+    paeth_store16_pair_u16,
+    crate::avx512_v4::store_u16x32
+);
 
 #[inline]
 fn paeth_lanes<S: Simd>(above: i16x16<S>, left: i16x16<S>, top_left: i16x16<S>) -> i16x16<S> {

@@ -5,8 +5,8 @@
 
 use splot_core::simd::SimdBackend;
 use splot_recon::{
-    BitDepth, CCTX_MTX, CurrentFrameSurface, IntraRectBlockSize, PlaneId, ReconSample,
-    dequantize_cctx_pair_with, inverse_transform_2d_outer_adjusted_with,
+    BitDepth, CCTX_MTX, CurrentFrameSurface, IntraRectBlockSize, KernelSelection, PlaneId,
+    ReconSample, dequantize_cctx_pair_with_kernels,
     inverse_transform_2d_outer_with_scratch_and_backend, reconstruct_add_residual_with,
 };
 
@@ -47,6 +47,7 @@ pub fn reconstruct_cctx_pair_with<T: ReconSample>(
         let setups = setup_cctx_pair(&mut quantizer, blocks, log2_size, (qindex, use_ddt, bd));
         let dequants = dequantize_cctx_pair(
             backend,
+            KernelSelection::default(),
             blocks,
             [&setups[0], &setups[1]],
             [&mut sc.dequant, &mut sc.dequant_pair],
@@ -93,6 +94,7 @@ pub(crate) fn add_cctx_pair_residual_in_place_with<T: ReconSample>(
     );
     let dequants = dequantize_cctx_pair(
         backend,
+        surface.kernels(),
         blocks,
         [&setups[0], &setups[1]],
         [&mut sc.dequant, &mut sc.dequant_pair],
@@ -108,14 +110,24 @@ pub(crate) fn add_cctx_pair_residual_in_place_with<T: ReconSample>(
         if let Some(fused) = residual_capture_path!(
             setup.fused_pre_dequant(),
             setup.fused_pre_dequant().filter(|_| !capture)
-        ) && let Some((dst, stride)) = surface.residual_rect_mut(plane, x, y, size)?
-            && fused.add_with(backend, dequant, (None, bd), dst, stride, &mut sc.transform)
+        ) && let kernels = surface.kernels()
+            && let Some((dst, stride)) = surface.residual_rect_mut(plane, x, y, size)?
+            && fused.add_with_kernels(
+                backend,
+                kernels,
+                dequant,
+                (None, bd),
+                dst,
+                stride,
+                &mut sc.transform,
+            )
         {
             continue;
         }
         let res = &mut sc.residual[..setup.adjusted];
-        inverse_transform_2d_outer_adjusted_with(
+        splot_recon::inverse_transform_2d_outer_adjusted_with_kernels(
             backend,
+            surface.kernels(),
             &setup.transform()?,
             dequant,
             res,
@@ -132,6 +144,7 @@ pub(crate) fn add_cctx_pair_residual_in_place_with<T: ReconSample>(
 
 fn dequantize_cctx_pair<'a>(
     backend: SimdBackend,
+    kernels: KernelSelection,
     [u_blk, v_blk]: [CoeffBlock<'_>; 2],
     [u_s, v_s]: [&ReconstructBlockSetup; 2],
     [u_out, v_out]: [&'a mut [i32]; 2],
@@ -142,8 +155,9 @@ fn dequantize_cctx_pair<'a>(
     };
     let quant = [coded_quant(u_blk, u_s)?, coded_quant(v_blk, v_s)?];
     let (u_out, v_out) = (&mut u_out[..u_s.adjusted], &mut v_out[..v_s.adjusted]);
-    let coded = dequantize_cctx_pair_with(
+    let coded = dequantize_cctx_pair_with_kernels(
         backend,
+        kernels,
         [&u_s.params, &v_s.params],
         quant,
         rot,
@@ -204,18 +218,18 @@ mod tests {
                 );
                 let blks = [bu.view(&quant[..ul]), bv.view(&quant[..vl])];
                 let (width, got) = crate::test_support::with_auto_backend!(bk => (
-                    dequantize_cctx_pair_with(bk, ps, coded, CCTX_MTX[4], [&mut wu, &mut wv]).unwrap(),
-                    dequantize_cctx_pair(bk, blks, ss, [&mut au, &mut av], 5).unwrap(),
+                    splot_recon::dequantize_cctx_pair_with(bk, ps, coded, CCTX_MTX[4], [&mut wu, &mut wv]).unwrap(),
+                    dequantize_cctx_pair(bk, KernelSelection::default(), blks, ss, [&mut au, &mut av], 5).unwrap(),
                 ));
                 ok! { got == [&wu[..width], &wv[..width]] && (au, av) == (wu, wv); }
             }
         }
         let (mut out_u, mut out_v) = ([7; 64], [9; 64]);
         for bad in [0, 7] {
-            let res = crate::test_support::with_auto_backend!(bk => dequantize_cctx_pair(bk, [block(1, 4, 60).view(&quant[..4]); 2], ss, [&mut out_u, &mut out_v], bad));
+            let res = crate::test_support::with_auto_backend!(bk => dequantize_cctx_pair(bk, KernelSelection::default(), [block(1, 4, 60).view(&quant[..4]); 2], ss, [&mut out_u, &mut out_v], bad));
             ok! { matches!(res, Err(GeneralIntraResidualError::InvalidReconstructionState { context: "CCTX type" })); }
         }
-        let res = crate::test_support::with_auto_backend!(bk => dequantize_cctx_pair(bk, [block(1, 4, 60).view(&quant[..4]), block(1, 4, 59).view(&quant[..4])], ss, [&mut out_u, &mut out_v], 1));
+        let res = crate::test_support::with_auto_backend!(bk => dequantize_cctx_pair(bk, KernelSelection::default(), [block(1, 4, 60).view(&quant[..4]), block(1, 4, 59).view(&quant[..4])], ss, [&mut out_u, &mut out_v], 1));
         ok! { matches!(res, Err(GeneralIntraResidualError::QuantLength { expected: 64, actual: 63 })); (out_u, out_v) == ([7; 64], [9; 64]); }
     }
 }
