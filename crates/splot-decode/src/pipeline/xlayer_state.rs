@@ -12,7 +12,7 @@ use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::layer_config_record::{LayerConfigurationRecord, LcrGlobalInfo};
 use splot_core::headers::sequence::{ProfileIdc, SequenceHeader, SequenceHeaderId, Tier};
 use splot_core::hls::{MfhId, MultistreamDecoderOperation, parse_msdo};
-use splot_core::hls_state::ancillary::{MetadataAction, MetadataPersistence, MetadataScopeStore};
+use splot_core::hls_state::ancillary::MetadataScopeStore;
 use splot_core::hls_state::msdo::{
     ActiveMsdo, MsdoLcrViolation, MsdoViolation, check_msdo_global_lcr_agreement as check_msdo_lcr,
     validate_msdo_fields,
@@ -130,18 +130,13 @@ impl GlobalHlsState {
             self.last_celu_xlayer = None; self.tu_order_hint_bits = None; self.tu_output_order_hint = None;
             self.global_metadata.expire_no_persistence();
         };
-        fn record_metadata_action(&mut self, action: &MetadataAction) => self.global_metadata.apply_global(action, self.tu_index);
         fn sync_effects(&self, effects: &mut OutputEffectState) => {
             effects.set_tu_index(self.tu_index);
             for (id, slot) in self.global_lcrs.iter().enumerate() {
                 if let Some((_, _, info)) = slot { effects.apply_global_lcr(id as u8, info.xlayer_map); }
             }
             effects.global_ops_counts = self.global_ops_counts;
-            for item in self.global_metadata.items() {
-                if matches!(item.persistence, MetadataPersistence::Global | MetadataPersistence::Basic | MetadataPersistence::Enhanced) || item.tu_index == self.tu_index {
-                    effects.apply_metadata_action(GLOBAL_XLAYER_ID, item.to_action());
-                }
-            }
+            effects.replay_global_metadata(&self.global_metadata);
         };
         fn any_doh_constrained(&self) -> bool =>
             self.active_msdo.as_ref().is_some_and(|a| a.msdo.multistream_doh_constraint_flag) || self.routed_global_lcrs().any(|r| r.doh_constraint_flag);
@@ -463,8 +458,8 @@ impl XLayerTable {
                     ObuType::MetadataShort | ObuType::MetadataGroup => {
                         self.global.tu_saw_non_msdo_prefix = true;
                         parse_metadata_obu(*env, false, |act| {
-                            self.global.record_metadata_action(&act);
-                            for eff in self.effect_states_mut() { eff.apply_metadata_action(GLOBAL_XLAYER_ID, act.clone()); }
+                            self.global.global_metadata.apply(&act, None, self.global.tu_index)?;
+                            self.effect_states_mut().try_for_each(|eff| eff.apply_metadata_action(&act))
                         })?;
                     }
                     _ => {}
@@ -608,8 +603,8 @@ impl XLayerTable {
                     match env.header.obu_type {
                         ObuType::Padding => {}
                         ObuType::MetadataShort | ObuType::MetadataGroup => parse_metadata_obu(*env, true, |act| {
-                            self.global.record_metadata_action(&act);
-                            for l in self.iter_mut() { l.output_effect_state.apply_metadata_action(GLOBAL_XLAYER_ID, act.clone()); }
+                            self.global.global_metadata.apply(&act, None, self.global.tu_index)?;
+                            self.iter_mut().try_for_each(|l| l.output_effect_state.apply_metadata_action(&act))
                         })?,
                         _ => if let Some(l) = self.get_mut(target) { l.output_effect_state.observe_suffix_obu(*env)?; },
                     }
