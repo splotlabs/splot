@@ -3561,7 +3561,7 @@ commands = [
     "cargo test -p splot-validate",
 ]
 fixtures = ["tests/fixtures/frame-header-core.av2"]
-diagnostics = ["frame-header/qm-plane-count-mismatch", "frame-header/qm-level-unavailable", "frame-header/qm-mlayer-dependency-missing", "frame-header/qm-tlayer-dependency-missing"]
+diagnostics = ["frame-header/qm-plane-count-mismatch", "frame-header/qm-level-unavailable", "frame-header/qm-mlayer-dependency-missing", "frame-header/qm-tlayer-dependency-missing", "frame-header/qm-index-out-of-range"]
 
 [[feature]]
 id = "AV2-5.18.7-SEGMENTATION-TILING"
@@ -3726,7 +3726,7 @@ avm_diff = "done"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-core/src/headers/frame/tail.rs::tests::parse_intra_tail_full_lossy_with_grain", "crates/splot-core/src/headers/frame/global_motion.rs::tests", "crates/splot-decode/src/reference/buffer_tests.rs::retained_products_error_paths_lr_taps_and_ccso_sb_reuse", "crates/splot-decode/src/prediction/inter/tests.rs::global_motion_fixtures_match_reference_hashes", "crates/splot-encode/src/write/frame_tail.rs::tests::intra_tail_inference_true_is_rejected"]
+tests = ["crates/splot-core/src/headers/frame/tail.rs::tests::parse_intra_tail_lossy_and_lossless", "crates/splot-core/src/headers/frame/global_motion.rs::tests", "crates/splot-decode/src/reference/buffer_tests.rs::retained_products_error_paths_lr_taps_and_ccso_sb_reuse", "crates/splot-decode/src/prediction/inter/tests.rs::global_motion_fixtures_match_reference_hashes", "crates/splot-encode/src/write/frame_tail.rs::tests::intra_tail_inference_true_is_rejected"]
 commands = ["cargo test -p splot-core global_motion --locked", "cargo test -p splot-decode global_motion --locked", "cargo xtask conformance", "cargo xtask check-reference-evidence"]
 fixtures = ["tests/fixtures/frame-header-core.av2", "tests/conformance/vectors/valid/syn-2frame-global-translation-64x64-q80.ivf", "tests/conformance/vectors/valid/syn-2frame-global-rotzoom-64x64-q80.ivf", "tests/conformance/vectors/valid/syn-2frame-global-affine-64x64-q80.ivf"]
 diagnostics = []
@@ -7718,7 +7718,7 @@ module = "crates/splot-encode/src/mode_decision.rs"
 change_id = "enc-leaf-reuse-guard"
 owner = "encoder"
 risk = "medium"
-notes = "Speed. The partition memo keys a node by its block and its partition-call context, so a block reached by two partition paths (HORZ then VERT, VERT then HORZ) was searched in full twice: 29-33% of the leaf evaluations at paris p3/p6 and niklas p6 (census of main 96f5c4659). TrialCoder keeps the choice of each searched block, keyed by position and block size and matched with LeafBlock::same_block (the same decode_block call: position, size, chroma reference, tree part, region). A later visit codes that choice with one final trial when the preset field leaf_reuse keeps it: 1 = inter choices (every row), 2 = every choice, 0 = search again. A choice the new context cannot code (a facade or writer Unsupported error) is rolled back and the block is searched. Reusing intra choices carries the loss (inter frames: paris/park_joy p6 f10 +0.39%/+1.21% with 2, -0.09%/+0.17% with 1; key frames with 2 cost +0.24%/+0.97% through the references), so no row reuses them. Measured 2026-11-20 vs main 58d6f1424 content (flat qp 85-190, keyint 30, f10): p6 paris -0.09% at 0.828x instructions, park_joy +0.17% at 0.826x, niklas +0.35% at 0.848x; paris p0 -0.17% at 0.829x, p3 +0.20% at 0.872x, p8 +0.04% at 0.859x, p10 +0.19% at 0.831x; paris f30 p6 +0.72% at 0.808x; CRF 16-40 p6 f10 paris -0.88% at 0.834x, park_joy +0.69% at 0.844x, niklas +0.19% at 0.864x. Re-ranking the kept choice against the new context's GLOBALMV/NEARMV candidates lost more (paris f30 +0.91% at 0.842x). Encoder recon equals splot decode and avmdec (park_joy 8- and 10-bit p6); streams are identical at 1/2/8 threads at p6/p8/p10."
+notes = "Speed. The partition memo keys a node by its block and its partition-call context, so a block reached by two partition paths (HORZ then VERT, VERT then HORZ) was searched in full twice: 29-33% of the leaf evaluations at paris p3/p6 and niklas p6 (census of main 96f5c4659). Since 2026-12-22 the memo matches these two paths, because a node stores the chroma reference that it uses; the reuse below covers the paths that the memo does not match, for example the extended shapes, and the fast coder of p3 to p9 does not read the field. TrialCoder keeps the choice of each searched block, keyed by position and block size and matched with LeafBlock::same_block (the same decode_block call: position, size, chroma reference, tree part, region). A later visit codes that choice with one final trial when the preset field leaf_reuse keeps it: 1 = inter choices (every row), 2 = every choice, 0 = search again. A choice the new context cannot code (a facade or writer Unsupported error) is rolled back and the block is searched. Reusing intra choices carries the loss (inter frames: paris/park_joy p6 f10 +0.39%/+1.21% with 2, -0.09%/+0.17% with 1; key frames with 2 cost +0.24%/+0.97% through the references), so no row reuses them. Measured 2026-11-20 vs main 58d6f1424 content (flat qp 85-190, keyint 30, f10): p6 paris -0.09% at 0.828x instructions, park_joy +0.17% at 0.826x, niklas +0.35% at 0.848x; paris p0 -0.17% at 0.829x, p3 +0.20% at 0.872x, p8 +0.04% at 0.859x, p10 +0.19% at 0.831x; paris f30 p6 +0.72% at 0.808x; CRF 16-40 p6 f10 paris -0.88% at 0.834x, park_joy +0.69% at 0.844x, niklas +0.19% at 0.864x. Re-ranking the kept choice against the new context's GLOBALMV/NEARMV candidates lost more (paris f30 +0.91% at 0.842x). Encoder recon equals splot decode and avmdec (park_joy 8- and 10-bit p6); streams are identical at 1/2/8 threads at p6/p8/p10."
 
 [feature.status]
 mapped = "done"
@@ -11935,7 +11935,6 @@ tests = [
     "crates/splot-decode/src/output/report.rs::tests::limits_reference_store_bounds_and_mt_order_hint_wrap_parity",
     "crates/splot-cli/tests/decode_cli.rs::decode_hash_json_success_for_minimal_fixture",
     "crates/splot-cli/tests/decode_cli.rs::decode_hash_json_success_creates_no_implicit_output_file",
-    "crates/splot-cli/tests/decode_cli.rs::decode_hash_json_success_leaves_existing_output_path_untouched",
     "crates/splot-cli/tests/decode_cli.rs::decode_hash_json_success_hashes_are_thread_deterministic",
     "crates/splot-cli/tests/decode_cli.rs::decode_hash_empty_ivf_emits_success_report_without_frames",
 ]
@@ -20949,7 +20948,7 @@ module = "crates/splot-cli/src/commands/decode.rs"
 change_id = "decode-hash-output-cli-contract"
 owner = "cli"
 risk = "medium"
-notes = "--output-format hash computes SHA-256 in the CLI before film grain synthesis. The null mode decodes requested frames with film grain and discards them. Neither mode requires an output file. The -o option alone selects Y4M. Raw and Y4M require a path. All modes use the supported decoder runtime."
+notes = "--output-format hash computes SHA-256 in the CLI before film grain synthesis. The null mode decodes requested frames with film grain and discards them. Neither mode accepts -o. The -o option alone selects Y4M. Raw and Y4M require a path. All modes use the supported decoder runtime."
 
 [feature.status]
 mapped = "done"
@@ -20970,9 +20969,8 @@ tests = [
     "crates/splot-cli/tests/decode_cli.rs::decode_hash_output_format_missing_input_is_operational_error",
     "crates/splot-cli/tests/decode_cli.rs::decode_hash_output_format_json_emits_same_diagnostic",
     "crates/splot-cli/tests/decode_cli.rs::decode_invalid_output_format_is_usage_error",
-    "crates/splot-cli/tests/decode_cli.rs::decode_hash_output_format_with_output_path_does_not_touch_file",
+    "crates/splot-cli/tests/decode_cli.rs::decode_hash_and_null_reject_an_output_path",
     "crates/splot-cli/tests/decode_cli.rs::decode_null_output_format_discards_supported_frame",
-    "crates/splot-cli/tests/decode_cli.rs::decode_null_output_format_with_output_path_does_not_touch_file",
     "crates/splot-cli/tests/decode_cli.rs::decode_null_output_format_reports_its_diagnostic_mode",
     "crates/splot-cli/tests/decode_cli.rs::decode_without_output_selection_is_usage_error",
     "crates/splot-cli/tests/decode_y4m_cli.rs::decode_explicit_y4m_output_format_requires_output_path",

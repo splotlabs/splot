@@ -60,7 +60,7 @@ fn sized_pan_stream(
     preset: &'static PresetParams,
     speed: u32,
 ) -> (Vec<Vec<u8>>, Vec<u8>, Vec<FrameLr>) {
-    let mut config = config(width, height, BitDepth::Ten, 6, 190);
+    let mut config = config(width, height, BitDepth::Ten, 6, 185);
     config.chroma = chroma;
     config.tiles = TileLayout::Uniform {
         cols_log2: 1,
@@ -76,7 +76,7 @@ fn sized_pan_stream(
                 &coder.state,
                 &panning_frame(&config, index * speed),
                 &plan,
-                190,
+                185,
                 &[],
             )
             .unwrap();

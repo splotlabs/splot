@@ -41,7 +41,7 @@ helpers! {
         BawpSyntax { enabled: true, chroma, avail_up, avail_left, ..BawpSyntax::default() }
     }
 
-    fn run_bawp(ws: &mut CurrentFrameWorkspace<u8>, reference: ReferenceSamples<'_, u8>, (x, y, w, h): (usize, usize, usize, usize), syntax: BawpSyntax) -> TestResult {
+    fn run_bawp(ws: &mut CurrentFrameWorkspace<u8>, reference: ReferenceSamples<'_, u8>, (x, y, w, h): (usize, usize, usize, usize), mv: MotionVector, syntax: BawpSyntax) -> crate::Result<()> {
         let placed = PlacedInterBlock {
             luma: [x, y, w, h].map(|v| v as u32), chroma_luma: [x, y, w, h].map(|v| v as u32),
             predict_chroma: false, sub8x8_chroma: false, interintra_chroma: false,
@@ -52,8 +52,7 @@ helpers! {
                 interintra: None, compound_blend: CompoundBlend::default(), optflow_distances: None, residual: None,
             },
         };
-        crate::test_support::with_auto_backend!(b => apply_bawp(b, ws, reference, placed.geom(), syntax, MotionVector::ZERO, splot_core::span::ByteOffset::new(0)))?;
-        Ok(())
+        crate::test_support::with_auto_backend!(b => apply_bawp(b, ws, reference, placed.geom(), syntax, mv, splot_core::span::ByteOffset::new(0)))
     }
 
     fn frame_info(fmt: PixelFormat, w: usize, h: usize) -> TestResult<DecodedFrameInfo> {
@@ -155,8 +154,7 @@ test_fns! {
 
     fn intrabc_morph_pred_adapts_available_and_edge_clipped_blocks() -> TestResult {
         for (dims, fill, edge, rect, avail, mv, checks) in [
-            ((8, 8), 77u8, None, (0, 0, 4, 4), (false, false), MotionVector::ZERO, &[(0, 0, 77u8)][..]),
-            ((160, 160), 40, Some((24..40, 23)), (16, 16, 128, 128), (true, true), MotionVector { row: 64, col: 64 }, &[(16, 16, 60), (143, 143, 60)]),
+            ((160, 160), 40u8, Some((24..40, 23)), (16, 16, 128, 128), (true, true), MotionVector { row: 64, col: 64 }, &[(16, 16, 60u8), (143, 143, 60)][..]),
             ((48, 36), 40, Some((16..32, 15)), (16, 16, 16, 20), (true, true), MotionVector { row: -64, col: -64 }, &[(16, 16, 20), (31, 35, 20), (32, 16, 40)]),
         ] {
             let mut ws = workspace(PixelFormat::Yuv420, dims.0, dims.1, fill)?;
@@ -170,25 +168,37 @@ test_fns! {
             crate::test_support::with_auto_backend!(b => apply_intrabc_morph_pred(b, &mut ws, target, avail, mv))?;
             for &(x, y, expected) in checks { assert_eq!(ws.reconstructed_sample(PlaneId::Y, x, y)?, expected); }
         }
+        let mut ws = workspace(PixelFormat::Yuv420, 8, 8, 77)?;
+        let outside = crate::test_support::with_auto_backend!(b => apply_intrabc_morph_pred(b, &mut ws, PlaneRect::new(0, 0, 4, 4)?, (false, false), MotionVector::ZERO));
+        assert!(matches!(outside, Err(crate::DecodeError::HeaderState { .. })), "{outside:?}");
         Ok(())
     }
 
     fn inter_bawp_adapts_luma_and_enforces_published_row_bound() -> TestResult {
-        for (dims, fill, ref_fill, rect, syntax, checks) in [
-            ((8, 8), 91u8, [12u8, 34, 56], (0, 0, 4, 4), bawp_syntax(false, false, false), &[(0, 0, 91u8)][..]),
-            ((160, 160), 40, [20, 20, 20], (16, 16, 128, 128), bawp_syntax(false, true, true), &[(16, 16, 60), (143, 143, 60), (15, 15, 40)]),
-        ] {
-            let (mut ws, reference) = (workspace(PixelFormat::Yuv420, dims.0, dims.1, fill)?, flat_frame(PixelFormat::Yuv420, dims.0, dims.1, ref_fill)?);
-            run_bawp(&mut ws, ReferencePlanes::settled(&reference), rect, syntax)?;
-            for &(x, y, expected) in checks { assert_eq!(ws.reconstructed_sample(PlaneId::Y, x, y)?, expected); }
+        let (mut ws, reference) = (workspace(PixelFormat::Yuv420, 160, 160, 40)?, flat_frame(PixelFormat::Yuv420, 160, 160, [20; 3])?);
+        run_bawp(&mut ws, ReferencePlanes::settled(&reference), (16, 16, 128, 128), MotionVector::ZERO, bawp_syntax(false, true, true))?;
+        for (x, y, expected) in [(16, 16, 60), (143, 143, 60), (15, 15, 40)] { assert_eq!(ws.reconstructed_sample(PlaneId::Y, x, y)?, expected); }
+        for (least, chroma) in [(-56, false), (-48, true)] {
+            for (row, col, inside) in [
+                (0, 0, true), (least, least, true), (128, 128, true),
+                (least - 8, 0, false), (0, least - 8, false), (136, 0, false), (0, 136, false),
+            ] {
+                let (mut ws, reference) = (workspace(PixelFormat::Yuv420, 32, 32, 40)?, flat_frame(PixelFormat::Yuv420, 32, 32, [20; 3])?);
+                let res = run_bawp(&mut ws, ReferencePlanes::settled(&reference), (8, 8, 8, 8), MotionVector { row, col }, bawp_syntax(chroma, true, true));
+                match res {
+                    Ok(()) => assert!(inside, "({row}, {col})"),
+                    Err(crate::DecodeError::MalformedSource { issue }) => assert!(!inside && issue.spec_section() == Some("7.13.3.25"), "({row}, {col}): {issue}"),
+                    Err(err) => return Err(err.into()),
+                }
+            }
         }
         let needed = bawp_reference_luma_rows(16, 128, 0) as usize;
         assert_eq!(needed, 32);
-        let run_with_rows = |rows| -> TestResult<(CurrentFrameWorkspace<u8>, TestResult)> {
+        let run_with_rows = |rows| -> TestResult<(CurrentFrameWorkspace<u8>, crate::Result<()>)> {
             let (slot, _writer) = published_reference(160, 160, rows, 20)?;
             let frame = PublishedFrame::of_slot(&slot).ok_or("published frame")?;
             let mut ws = workspace(PixelFormat::Yuv420, 160, 160, 40)?;
-            let res = run_bawp(&mut ws, ReferencePlanes::leaked(HeldFrameSamples::Filtering(frame)), (16, 16, 128, 128), bawp_syntax(false, true, true));
+            let res = run_bawp(&mut ws, ReferencePlanes::leaked(HeldFrameSamples::Filtering(frame)), (16, 16, 128, 128), MotionVector::ZERO, bawp_syntax(false, true, true));
             Ok((ws, res))
         };
         let (ws_ok, ok_res) = run_with_rows(needed)?;
@@ -201,7 +211,7 @@ test_fns! {
 
     fn inter_bawp_uses_full_resolution_444_chroma_geometry() -> TestResult {
         let (mut ws, reference) = (workspace(PixelFormat::Yuv444, 16, 16, 40)?, flat_frame(PixelFormat::Yuv444, 16, 16, [20; 3])?);
-        run_bawp(&mut ws, ReferencePlanes::settled(&reference), (4, 4, 8, 8), bawp_syntax(true, true, true))?;
+        run_bawp(&mut ws, ReferencePlanes::settled(&reference), (4, 4, 8, 8), MotionVector::ZERO, bawp_syntax(true, true, true))?;
         assert_eq!((ws.reconstructed_sample(PlaneId::U, 4, 4)?, ws.reconstructed_sample(PlaneId::V, 4, 4)?, ws.reconstructed_sample(PlaneId::U, 2, 2)?), (60, 60, 40));
         Ok(())
     }

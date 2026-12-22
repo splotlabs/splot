@@ -8,16 +8,14 @@ use splot_core::bitio::BitReader;
 use splot_core::headers::frame::{FrameHeaderPrefix, parse_frame_header_prefix};
 use splot_core::headers::sequence::SequenceHeaderId;
 use splot_core::hls::{MfhId, parse_multi_frame_header};
-use splot_core::span::ByteOffset;
 use splot_core::types::{GLOBAL_XLAYER_ID, ObuType};
 
-use super::{unsupported, unsupported_at};
+use super::{invariant, nonconforming, unparsable, unsupported, unsupported_at};
 use crate::DecodePlannedObu;
 use crate::bitstream::stream_plan::{
     ActiveLayerFilter, DecodeSourceIssue, is_coded_frame_obu, is_tile_group_continuation,
 };
 use crate::error::{DecodeError, Result};
-use crate::support::missing_capability_message;
 
 pub_structs! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -91,7 +89,7 @@ def_fns! {
                 ObuType::TemporalDelimiter => { saw_msdo = false; saw_after = false; last_xl = None; }
                 ObuType::Msdo => {
                     if saw_msdo || saw_after {
-                        return Err(unsupported_at("unexpected_msdo_order", env.offset, "OBU_MSDO must appear at most once immediately after OBU_TEMPORAL_DELIMITER"));
+                        return Err(nonconforming("unexpected_msdo_order", env.offset, "OBU_MSDO must appear at most once immediately after OBU_TEMPORAL_DELIMITER", "7.3.7"));
                     }
                     saw_msdo = true;
                 }
@@ -105,7 +103,7 @@ def_fns! {
                     }
                     let id = hdr.extended_layer_id.get();
                     if let Some(prev) = last_xl && id < prev {
-                        return Err(unsupported_at("unexpected_xlayer_order", env.offset, "coded extended layer units must appear in ascending obu_xlayer_id order"));
+                        return Err(nonconforming("unexpected_xlayer_order", env.offset, "coded extended layer units must appear in ascending obu_xlayer_id order", "7.3.7"));
                     }
                     last_xl = Some(id);
                     saw_after = true;
@@ -115,14 +113,7 @@ def_fns! {
         Ok((has_rap, has_clk))
     };
     pub(crate) fn frame_position(obus: &[ObuEnvelope<'_>], cand: &DecodePlannedObu) -> Result<usize> =>
-        obus.binary_search_by_key(&cand.offset(), |e| e.offset).map_err(|_| {
-            let (reason, msg) = if cand.obu_type() == ObuType::ClosedLoopKey {
-                ("missing_key_ivf_obu", "the planned key candidate offset was not found in the parsed IVF payloads")
-            } else {
-                ("missing_inter_ivf_obu", "the planned inter candidate offset was not found in the parsed IVF payloads")
-            };
-            unsupported_at(reason, cand.offset(), msg)
-        });
+        obus.binary_search_by_key(&cand.offset(), |e| e.offset).map_err(|_| invariant("a planned frame is not in its parsed temporal unit"));
     pub(crate) fn frame_prefix['a](obus: &'a [ObuEnvelope<'a>], pos: usize) -> Result<&'a [ObuEnvelope<'a>]> => {
         let frame = obus[pos];
         let start = if let Some(prev) = obus[..pos].iter().rposition(|e| is_coded_frame_obu(e.header.obu_type)) {
@@ -131,25 +122,25 @@ def_fns! {
             0
         } else {
             obus[..pos].iter().rposition(|e| e.header.obu_type == ObuType::TemporalDelimiter)
-                .ok_or_else(|| unsupported_at("missing_inter_temporal_delimiter", frame.offset, missing_capability_message!("inter.ivf_frame_unit_order")))?
+                .ok_or_else(|| nonconforming("missing_inter_temporal_delimiter", frame.offset, "a temporal unit must begin with a temporal delimiter", "7.3.7"))?
         };
         Ok(&obus[start..pos])
     };
     pub(super) fn key_frame_activation(env: ObuEnvelope<'_>) -> Result<FrameHeaderPrefix> => {
         let mut reader = BitReader::new(env.payload, env.payload_offset());
         if reader.read_bit().ok() != Some(1) {
-            return Err(unsupported_at("tile_group_prefix_parse", env.offset, "decode runtime requires a parseable first tile-group prefix"));
+            return Err(nonconforming("non_first_tile_group", env.offset, "a coded frame must begin with is_first_tile_group equal to 1", "7.3.3"));
         }
         parse_frame_header_prefix(&mut reader, env.header.obu_type, None)
-            .map_err(|_| unsupported_at("frame_header_parse", env.offset, "decode runtime requires a parseable key frame header"))
+            .map_err(|e| unparsable(env.offset, "5.18.2", e))
     };
     pub(super) fn mfh_sequence_association(env: ObuEnvelope<'_>) -> Result<(MfhId, SequenceHeaderId)> => {
         let mut reader = BitReader::new(env.payload, env.payload_offset());
         let mfh = parse_multi_frame_header(&mut reader)
-            .map_err(|_| unsupported_at("multi_frame_header_parse", env.offset, "decode requires a complete multi-frame header OBU"))?;
+            .map_err(|e| unparsable(env.offset, "5.7", e))?;
         let id = MfhId::from_raw(mfh.mfh_id_minus_1.saturating_add(1));
         let Some(seq) = SequenceHeaderId::try_new(mfh.mfh_seq_header_id).filter(|_| id.in_range()) else {
-            return Err(unsupported_at("multi_frame_header_sequence_unavailable", env.offset, "multi-frame header OBU requires valid MFH and sequence header IDs"));
+            return Err(nonconforming("multi_frame_header_id_range", env.offset, "multi-frame and sequence-header ids must be in range", "6.7"));
         };
         Ok((id, seq))
     };
@@ -180,18 +171,18 @@ def_fns! {
         Ok(None)
     };
     fn require_key_ivf_obu_order(obus: &[ObuEnvelope<'_>]) -> Result<()> => {
-        let (_, idx) = require_frame_unit(obus, &[ObuType::ClosedLoopKey, ObuType::OpenLoopKey], "missing_key_frame", missing_capability_message!("frame.sequence repeated_key_frame_unit"))?;
+        let (_, idx) = require_frame_unit(obus, &[ObuType::ClosedLoopKey, ObuType::OpenLoopKey], "missing_key_frame", "a key temporal unit must begin with a closed-loop or open-loop key frame")?;
         require_inter_frame_units(obus, idx.suffix_end, "unexpected_leading_obu_after_key")
     };
-    pub(super) fn require_inter_frame_units(obus: &[ObuEnvelope<'_>], mut idx: usize, reason: &'static str) -> Result<()> => {
+    pub(super) fn require_inter_frame_units(obus: &[ObuEnvelope<'_>], mut idx: usize, rule: &'static str) -> Result<()> => {
         while idx < obus.len() {
             if obus[idx].header.obu_type == ObuType::TemporalDelimiter { idx += 1; }
             idx = skip_frame_prefix_obus(obus, idx);
             let Some(env) = obus.get(idx).copied() else {
-                return Err(unsupported_at(reason, obus.last().map_or(ByteOffset::new(0), |e| e.offset), missing_capability_message!("inter.ivf_frame_unit_order")));
+                return Err(nonconforming(rule, obus.last().map(|e| e.offset), "a frame unit has no coded frame", "7.3.5"));
             };
             if !is_coded_frame_obu(env.header.obu_type) {
-                return Err(unsupported_at(reason, env.offset, missing_capability_message!("obu.order minimal_frame_unit")));
+                return Err(nonconforming(rule, env.offset, "an OBU breaks the frame unit order", "7.3.5"));
             }
             idx = skip_frame_suffix_obus(obus, idx + 1);
         }
@@ -216,14 +207,14 @@ def_fns! {
             && env.payload.first().is_some_and(|b| b & 0x80 != 0);
     pub(super) fn require_inter_obu_order(obus: &[ObuEnvelope<'_>]) -> Result<()> => {
         let Some(&first) = obus.first() else { return Ok(()) };
-        require_obu_type(first, ObuType::TemporalDelimiter, "unexpected_inter_obu_order")?;
+        require_temporal_delimiter(first, "unexpected_inter_obu_order")?;
         require_inter_frame_units(obus, 1, "unexpected_inter_obu_order")
     };
     pub(super) fn require_leading_frame_unit['a](obus: &[ObuEnvelope<'a>]) -> Result<([ObuEnvelope<'a>; 3], usize)> => {
         validate_tu_multistream_order(obus)?;
         match require_frame_unit(
             obus, &[ObuType::ClosedLoopKey, ObuType::OpenLoopKey, ObuType::RasFrame],
-            "missing_random_access_frame", "decode runtime requires a closed-loop key, open-loop key, or RAS random-access frame",
+            "missing_random_access_frame", "decoding must start at a closed-loop key, open-loop key or RAS frame",
         ) {
             Ok((unit, idx)) => Ok((unit, idx.suffix_end)),
             Err(err) => find_multistream_leading_rap_unit(obus).map_or(Err(err), |found| Ok((found, obus.len()))),
@@ -248,12 +239,12 @@ def_fns! {
         }
         None
     };
-    fn require_frame_unit['a](obus: &[ObuEnvelope<'a>], frames: &[ObuType], reason: &'static str, msg: &'static str) -> Result<([ObuEnvelope<'a>; 3], MinimalFrameUnitIndices)> => {
+    fn require_frame_unit['a](obus: &[ObuEnvelope<'a>], frames: &[ObuType], rule: &'static str, msg: &'static str) -> Result<([ObuEnvelope<'a>; 3], MinimalFrameUnitIndices)> => {
+        if let Some(&first) = obus.first() { require_temporal_delimiter(first, "missing_temporal_delimiter")?; }
         let idx = minimal_frame_unit_indices(obus)?;
         let unit = [obus[0], obus[idx.sequence], obus[idx.frame]];
-        require_obu_type(unit[0], ObuType::TemporalDelimiter, "missing_temporal_delimiter")?;
-        require_obu_type(unit[1], ObuType::SequenceHeader, "missing_sequence_header")?;
-        if !frames.contains(&unit[2].header.obu_type) { return Err(unsupported_at(reason, unit[2].offset, msg)); }
+        if unit[1].header.obu_type != ObuType::SequenceHeader { return Err(unsupported_at("missing_sequence_header", unit[1].offset, "decode runtime requires an in-band sequence header before the first frame")); }
+        if !frames.contains(&unit[2].header.obu_type) { return Err(nonconforming(rule, unit[2].offset, msg, "7.4.1")); }
         Ok((unit, idx))
     };
     fn is_pre_sequence_obu(env: &ObuEnvelope<'_>) -> bool => matches!(
@@ -282,8 +273,8 @@ def_fns! {
         }) { start += 1; }
         &obus[start..skip_frame_suffix_obus(obus, start)]
     };
-    pub(super) fn require_obu_type(env: ObuEnvelope<'_>, expected: ObuType, reason: &'static str) -> Result<()> =>
-        if env.header.obu_type == expected { Ok(()) } else { Err(unsupported_at(reason, env.offset, missing_capability_message!("obu.order minimal_frame_unit"))) };
+    fn require_temporal_delimiter(env: ObuEnvelope<'_>, rule: &'static str) -> Result<()> =>
+        if env.header.obu_type == ObuType::TemporalDelimiter { Ok(()) } else { Err(nonconforming(rule, env.offset, "a temporal unit must begin with a temporal delimiter", "7.3.7")) };
 }
 
 #[cfg(test)]
@@ -291,6 +282,7 @@ mod tests {
     use super::*;
     use crate::bitstream::byte_stream::{UnitBytes, runtime_obus, unit_obus};
     use crate::{DecodeOptions, ExtendedLayerSelection};
+    use splot_core::span::ByteOffset;
     use splot_core::types::ExtendedLayerId;
     macro_rules! t_items { ($($i:item)*) => { $($i)* }; }
     t_items! {

@@ -12,14 +12,12 @@ fn pack(bits: &[bool]) -> Vec<u8> {
 }
 prop_compose! {
     fn arbitrary_input()(
-        coded_lossless in any::<bool>(),
         film_grain_params_present in any::<bool>(),
         single_picture_header_flag in any::<bool>(),
         immediate_output_frame in any::<bool>(),
         implicit_output_frame in any::<bool>(),
     ) -> FrameTailInput {
         FrameTailInput {
-            coded_lossless,
             film_grain_params_present,
             single_picture_header_flag,
             immediate_output_frame,
@@ -64,15 +62,15 @@ proptest! {
     }
     #[test]
     fn intra_tail_round_trips(
-        input in arbitrary_input(),
+        coded_lossless in any::<bool>(),
         bits in proptest::collection::vec(any::<bool>(), 0..32),
     ) {
         let packed = pack(&bits);
-        if let Ok(tail) = parse_intra_tail(&mut reader_at_zero(&packed), &input) {
+        if let Ok(tail) = parse_intra_tail(&mut reader_at_zero(&packed), coded_lossless) {
             let mut writer = BitWriter::new();
-            write_intra_tail(&mut writer, &tail, &input).unwrap();
+            write_intra_tail(&mut writer, &tail, coded_lossless).unwrap();
             let written = writer.into_bytes();
-            let reparsed = parse_intra_tail(&mut reader_at_zero(&written), &input).unwrap();
+            let reparsed = parse_intra_tail(&mut reader_at_zero(&written), coded_lossless).unwrap();
             prop_assert_eq!(reparsed, tail);
         }
     }

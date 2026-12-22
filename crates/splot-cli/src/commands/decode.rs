@@ -69,7 +69,7 @@ pub(crate) struct DecodeArgs {
     external_atlas: Vec<PathBuf>,
     /// Input AV2 bitstream.
     input: PathBuf,
-    /// Output path for the selected artifact; `-` writes to stdout.
+    /// Output path for the Y4M or raw artifact; `-` writes to stdout.
     #[arg(short = 'o', long, required_unless_present = "output_format")]
     output: Option<PathBuf>,
     /// Override the Y4M frame rate as `NUM:DEN`; required for raw Annex B Y4M output.
@@ -313,6 +313,9 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
     if args.frame_rate.is_some() && fmt != DecodeOutputFormat::Y4m {
         anyhow::bail!("--frame-rate is only valid with Y4M output");
     }
+    if args.output.is_some() && matches!(fmt, DecodeOutputFormat::Hash | DecodeOutputFormat::Null) {
+        anyhow::bail!("-o cannot be used with hash or null");
+    }
     let options = DecodeOptions::default()
         .with_output_frame_limit(args.limit)
         .with_y4m_frame_rate_override(args.frame_rate)
@@ -466,13 +469,19 @@ fn publish_output_with<E: From<DecodeError>>(
     if is_stdout_path(path) {
         return write_stream_output(io::stdout(), artifact, write, ignore_err);
     }
-    if fs::metadata(path).is_ok_and(|m| !m.is_file() && !m.is_dir()) {
+    let existing = fs::metadata(path).ok().filter(|m| !m.is_dir());
+    if existing.as_ref().is_some_and(|m| !m.is_file()) {
         let f = OpenOptions::new()
             .write(true)
             .open(path)
             .map_err(|s| output_io(artifact_op(artifact, 0), s))?;
         return write_stream_output(f, artifact, write, ignore_err);
     }
+    let resolved = (existing.is_some() || path.is_symlink())
+        .then(|| fs::canonicalize(path))
+        .transpose()
+        .map_err(|s| output_io(artifact_op(artifact, 1), s))?;
+    let path = resolved.as_deref().unwrap_or(path);
     let final_name = path.file_name().filter(|n| !n.is_empty()).ok_or_else(|| {
         let label = ["Y4M", "raw"][artifact];
         output_io(
@@ -490,6 +499,7 @@ fn publish_output_with<E: From<DecodeError>>(
     let mut output = AtomicOutput {
         parent,
         final_name,
+        permissions: existing.map(|m| m.permissions()),
         artifact,
         temp: None,
         write_error: None,
@@ -508,6 +518,7 @@ fn publish_output_with<E: From<DecodeError>>(
 struct AtomicOutput<'a> {
     parent: &'a Path,
     final_name: &'a OsStr,
+    permissions: Option<fs::Permissions>,
     artifact: usize,
     temp: Option<(BufWriter<File>, PathBuf)>,
     write_error: Option<DecodeError>,
@@ -531,7 +542,15 @@ impl AtomicOutput<'_> {
             }
             let path = self.parent.join(name);
             match OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(f) => return Ok((BufWriter::new(f), path)),
+                Ok(f) => {
+                    if let Some(permissions) = self.permissions.clone()
+                        && let Err(s) = f.set_permissions(permissions)
+                    {
+                        let err = output_io(artifact_op(self.artifact, 2), s);
+                        return Err(cleanup_temp_file(&path, self.artifact, err));
+                    }
+                    return Ok((BufWriter::new(f), path));
+                }
                 Err(s) if s.kind() == io::ErrorKind::AlreadyExists => last_collision = Some(s),
                 Err(s) => return Err(output_io(artifact_op(self.artifact, 2), s)),
             }

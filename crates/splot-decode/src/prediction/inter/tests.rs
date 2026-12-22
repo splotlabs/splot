@@ -156,7 +156,7 @@ helpers! {
         let nrefs = usize::from(sequence.inter.as_ref().unwrap().num_ref_frames);
         let mut ref_buf = crate::reference::buffer::RuntimeReferenceBuffer::new(nrefs)?;
         let hdr = key_env.header;
-        let upd = pl::frame_ref_update_from_core(&key_core, key_env.offset, hdr.embedded_layer_id, hdr.temporal_layer_id)?;
+        let upd = pl::frame_ref_update_from_core(&key_core, hdr.embedded_layer_id, hdr.temporal_layer_id)?;
         ref_buf.update(0, &upd, pl::is_key_or_switch(&key_core));
         let inter_cand = cands.next().unwrap();
         let inter_frame = parsed.frames.iter().find(|f| f.obus.iter().any(|o| o.offset == inter_cand.offset())).unwrap();
@@ -195,9 +195,9 @@ helpers! {
         let fx = parse_inter_fixture(bytes, &opts, &plan, &parsed, &parsed.frames[0].obus[..3])?;
         Ok((fx.sequence, fx.core, fx.envelope.offset))
     }
-    fn unsupported_reason(err: &DecodeError) -> &'static str {
-        let DecodeError::UnsupportedFeature { unsupported } = err else { panic!("expected unsupported-feature error, got {err}"); };
-        unsupported.reason()
+    fn broken_rule(err: &DecodeError) -> Option<&'static str> {
+        let DecodeError::MalformedSource { issue } = err else { panic!("expected malformed source, got {err}"); };
+        issue.rule_id()
     }
     fn luma_coeff_block(quant: &[i32], eob: usize, cctx_type: Option<usize>) -> LumaCoeffBlock {
         use crate::bitstream::tile_payload::TransformTool;
@@ -238,7 +238,7 @@ helpers! {
         let repacked = repack_multiref(hdr, &recs);
         let opts = DecodeOptions::default();
         assert_eq!(plan_fixture(&repacked, &opts).frame_candidate_count(), 3);
-        assert_eq!(unsupported_reason(&decode_frames_from_plan(&repacked, &opts).unwrap_err()), "unexpected_inter_obu_order");
+        assert_eq!(broken_rule(&decode_frames_from_plan(&repacked, &opts).unwrap_err()), Some("unexpected_inter_obu_order"));
     }
     fn assert_multiref_limit(limits: DecodeLimits, name: DecodeLimitName, actual: u64, max: u64) {
         let err = decode_frames_from_plan(MULTIREF_FIXTURE, &DecodeOptions::new(limits)).unwrap_err();
@@ -366,7 +366,7 @@ test_fns! {
         let (delim, tile) = first.frame.payload.split_at(obu_end(&first, 0));
         let tail = [tile, last.frame.payload].concat();
         let repacked = repack_multiref(hdr, &[(key.frame.pts, key.frame.payload), (first.frame.pts, delim), (last.frame.pts, &tail)]);
-        assert_eq!(unsupported_reason(&decode_frames_from_plan(&repacked, &DecodeOptions::default()).unwrap_err()), "unexpected_inter_obu_order");
+        assert_eq!(broken_rule(&decode_frames_from_plan(&repacked, &DecodeOptions::default()).unwrap_err()), Some("unexpected_inter_obu_order"));
     }
     fn multiref_runtime_rejects_state_obu_before_following_inter_candidate() { assert_state_obu_rejected(true); }
     fn multiref_runtime_rejects_state_obu_after_inter_candidate_before_next_frame() { assert_state_obu_rejected(false); }

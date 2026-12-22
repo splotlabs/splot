@@ -19,6 +19,7 @@ pub use error::{FrameDelayParseError, ParallelError, ThreadCountParseError};
 pub use frame_delay::FrameDelay;
 pub use pool::WorkerPool;
 pub use rows::{Claim, FrameWork, RowScheduler, RowWake, WorkerLoop};
+pub use scoped::AbortOnUnwind;
 pub use stage::{ParallelStage, Stage, StripeStage};
 pub use thread_count::ThreadCount;
 pub use wake::{run_on_thread, spawn_thread};

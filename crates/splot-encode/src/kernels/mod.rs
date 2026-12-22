@@ -64,7 +64,7 @@ pub(crate) mod wiener;
 use fearless_simd::{
     Bytes as _, Simd, SimdBase as _, SimdCombine as _, SimdFrom as _, SimdWiden as _,
 };
-use fearless_simd::{i16x8, i32x4, i32x8, u8x16, u16x8, u16x16, u32x4, u32x8, u64x2};
+use fearless_simd::{i16x8, i32x4, i32x8, u8x16, u8x32, u16x8, u16x16, u32x4, u32x8, u64x2};
 pub(crate) use forward_transform::{ForwardTransform2d, forward_lossless_4x4};
 pub(crate) use quantize::Quantizer;
 use splot_recon::SecondaryTransformLayout;
@@ -273,27 +273,14 @@ fn load_last_u8x16<S: Simd>(simd: S, row: &[u8]) -> u8x16<S> {
     load_last_128(simd, row, pack_top_u8_16)
 }
 
-/// Loads the final 32 bytes of `row` as two 16-byte vectors in registers.
+/// Loads the final 32 bytes of `row` in registers (zero-padded below when shorter).
 #[expect(
     clippy::inline_always,
     reason = "keeps the load in the caller's target-feature scope"
 )]
 #[inline(always)]
-fn load_last_u8x32<S: Simd>(simd: S, row: &[u8]) -> (u8x16<S>, u8x16<S>) {
-    if let Some(chunk) = row.last_chunk::<32>() {
-        let (lo, hi) = chunk.split_at(16);
-        (u8x16::from_slice(simd, lo), u8x16::from_slice(simd, hi))
-    } else if let Some(hi) = row.last_chunk::<16>() {
-        (
-            u64x2::simd_from(simd, pack_top_u8_16(&row[..row.len() - 16])).bitcast(),
-            u8x16::load_array_ref(simd, hi),
-        )
-    } else {
-        (
-            u8x16::splat(simd, 0),
-            u64x2::simd_from(simd, pack_top_u8_16(row)).bitcast(),
-        )
-    }
+fn load_last_u8x32<S: Simd>(simd: S, row: &[u8]) -> u8x32<S> {
+    load_last_256::<_, u8x16<_>, _, _, 16, 32>(simd, row, pack_top_u8_16)
 }
 
 /// Loads the final 8 `u16` values of `row` in registers (zero-padded below when shorter).
@@ -1003,11 +990,7 @@ mod tail_tests {
         dispatch!(Level::baseline(), simd => {
             for len in 0..=32 {
                 assert_eq!(<[u8; 16]>::from(load_last_u8x16(simd, &u8s[..len])), expected(&u8s[..len]));
-                let (lo, hi) = load_last_u8x32(simd, &u8s[..len]);
-                let mut got32 = [0u8; 32];
-                got32[..16].copy_from_slice(&<[u8; 16]>::from(lo));
-                got32[16..].copy_from_slice(&<[u8; 16]>::from(hi));
-                assert_eq!(got32, expected(&u8s[..len]));
+                assert_eq!(<[u8; 32]>::from(load_last_u8x32(simd, &u8s[..len])), expected(&u8s[..len]));
                 assert_eq!(<[u16; 16]>::from(load_last_u16x16(simd, &u16s[..len])), expected(&u16s[..len]));
             }
             for len in 0..=16 {

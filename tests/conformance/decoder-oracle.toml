@@ -2714,6 +2714,12 @@ ivf_sha256 = "d370d395e22a33a56a654a632be0c9d7cb93e1703555e766a517e6b9fb09080a"
 avm_raw_sha256 = "ae890672cd415805f7918762ae9af6df45881d1a4628a75293d738783d38501e"
 
 [[fixture]]
+id = "syn-lossless-segment0-inter-32x32-q90"
+features = ["coeff.lossless_nonzero", "container.ivf", "frame.inter", "frame.key_closed_loop", "frame.multi_frame", "frame.reference_refresh", "frame.segmentation", "obu.frame_header", "obu.sequence_header", "obu.temporal_delimiter", "obu.tile_group", "output.raw_i420", "quant.base_q", "quant.lossless_segment", "seq.bit_depth.8", "seq.chroma.420", "seq.layers.single", "tile.single", "transform.lossless_tx4x4"]
+ivf_sha256 = "879790a9b7f5824ca063218c928ef2df568f99dd1ca40e85ca33e367f99f7d5d"
+avm_raw_sha256 = "a8104b1ec19ea46a9ad5fa93bfc5847d3c22da2065bf9e02d12a43adcd30c993"
+
+[[fixture]]
 id = "syn-lossless-segments-inter-edge-166x102-q180"
 features = ["coeff.lossless_nonzero", "container.ivf", "frame.inter", "frame.key_closed_loop", "frame.multi_frame", "frame.reference_refresh", "frame.segmentation", "obu.frame_header", "obu.sequence_header", "obu.temporal_delimiter", "obu.tile_group", "output.raw_i420", "quant.base_q", "quant.lossless_segment", "seq.bit_depth.8", "seq.chroma.420", "seq.layers.single", "tile.single", "transform.lossless_tx4x4"]
 ivf_sha256 = "3b2833c8a72bcc53328f3d954cffa771082ab8c69443804c0f798513e01bfb57"
@@ -2802,6 +2808,12 @@ id = "syn-gdf-xtile-lr-10bit-512x256-q190"
 features = ["container.ivf", "frame.inter", "frame.key_closed_loop", "frame.multi_frame", "frame.reference_refresh", "loop.cdef", "loop.gdf", "loop.gdf_multitile", "loop.loop_restoration", "loop.lr_multitile", "obu.frame_header", "obu.sequence_header", "obu.temporal_delimiter", "obu.tile_group", "output.raw_i420", "quant.base_q", "seq.bit_depth.10", "seq.chroma.420", "seq.layers.single", "tile.multiple"]
 ivf_sha256 = "3a04ee0eb15b335ef8b9581a1fca6e7d85b26e90532d552a1422949d47e24640"
 avm_raw_sha256 = "9de2ea1de5750b2320de95adff4e1ed98c0cdef68d4289de8ce20b8c234de5f8"
+
+[[fixture]]
+id = "syn-cdef-lossless-segments-64x64-q170"
+features = ["coeff.lossless_nonzero", "container.ivf", "frame.key_closed_loop", "frame.segmentation", "loop.cdef", "loop.deblock", "obu.frame_header", "obu.sequence_header", "obu.temporal_delimiter", "obu.tile_group", "output.raw_i420", "quant.base_q", "quant.lossless_segment", "seq.bit_depth.8", "seq.chroma.420", "seq.layers.single", "tile.single", "transform.lossless_tx4x4"]
+ivf_sha256 = "c93d03010441ea0f48f960bb024f19b954b9c0db5154f1a7f0a8ab4b3666e717"
+avm_raw_sha256 = "016ff7a7d62cb058162080cce9bbe911c067d18e3bca501d207d00e84be58755"
 
 [[fixture]]
 id = "syn-gdf-lossless-segments-lr-10bit-384x256-q180"

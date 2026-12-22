@@ -298,28 +298,6 @@ mod tests {
                 }
             }
         }
-
-        for &len in &[256usize, 289, 480, 513] {
-            let top: Vec<u8> = (0..2 * len + 3)
-                .map(|_| crate::lcg_next(&mut seed) as u8)
-                .collect();
-            let bot: Vec<u8> = (0..2 * len + 5)
-                .map(|_| crate::lcg_next(&mut seed) as u8)
-                .collect();
-            let mut out = vec![0u8; len];
-            let ran = motion::downscale_row_v4(ks, &top, &bot, &mut out);
-            assert_eq!(ran, expect_v4, "downscale len={len}");
-            if ran {
-                for i in 0..len {
-                    let exp = ((u16::from(top[2 * i])
-                        + u16::from(top[2 * i + 1])
-                        + u16::from(bot[2 * i])
-                        + u16::from(bot[2 * i + 1]))
-                        >> 2) as u8;
-                    assert_eq!(out[i], exp, "downscale len={len} i={i}");
-                }
-            }
-        }
     }
 
     #[test]

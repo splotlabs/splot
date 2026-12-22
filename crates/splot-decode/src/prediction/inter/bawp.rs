@@ -6,13 +6,11 @@
 use fearless_simd::{prelude::*, u16x16};
 use splot_core::simd::SimdBackend;
 use splot_core::span::ByteOffset;
-use splot_recon::{
-    CurrentFramePlane, CurrentFrameWorkspace, IntraRectBlockSize, PlaneId, PlaneRect, ReconSample,
-};
+use splot_recon::{CurrentFramePlane, CurrentFrameWorkspace, PlaneId, PlaneRect, ReconSample};
 
 use super::reference::ReferenceSamples;
 use super::{BawpSyntax, MotionVector, PlacedInterGeometry};
-use crate::Result;
+use crate::{DecodeHeaderStateError, Result};
 
 const SHIFT: u32 = 8;
 const MAX_TEMPLATE_EXTENT: usize = 16;
@@ -184,18 +182,13 @@ bw! {
     };
 
     pub(crate) fn apply_intrabc_morph_pred[T: ReconSample](backend: SimdBackend, workspace: &mut CurrentFrameWorkspace<T>, target: PlaneRect, (avail_up, avail_left): (bool, bool), mv: MotionVector) -> Result<()> => {
-        let (Some(ry), Some(rx)) = (fullpel_ref_pos(target.y(), to_fullmv(mv.row)), fullpel_ref_pos(target.x(), to_fullmv(mv.col))) else { return Ok(()); };
-        if rx < 1 || ry < 1 { return Ok(()); }
         let plane = workspace.plane(PlaneId::Y)?;
-        let [Ok(pw), Ok(ph), Ok(bw), Ok(bh)] = [plane.storage_size().width(), plane.storage_size().height(), target.width(), target.height()].map(i32::try_from) else { return Ok(()); };
-        let (Some(rr), Some(rb)) = (rx.checked_add(bw), ry.checked_add(bh)) else { return Ok(()); };
-        if rr > pw || rb > ph { return Ok(()); }
-        let dims @ (w, h, _, _) = bawp_template_counts(target.width(), target.height(), true, avail_up, avail_left);
-        if morph_dimensions_size(w, h).is_none() { return Ok(()); }
-        let Some(current) = CurrentTemplate::new(plane, (target.x(), target.y()), dims)? else { return Ok(()); };
-        let (Ok(rx), Ok(ry)) = (usize::try_from(rx), usize::try_from(ry)) else { return Ok(()); };
-        let Some(reference) = CurrentTemplate::new(plane, (rx, ry), dims).ok().flatten() else { return Ok(()); };
-        let Some(stats) = collect_template_stats(backend, [&reference, &current], dims) else { return Ok(()); };
+        let (size, inv) = (plane.storage_size(), || DecodeHeaderStateError::InvalidInterBlockModeState);
+        let (rx, bw) = template_span(target.x(), target.width(), size.width(), mv.col, 0).ok_or_else(inv)?;
+        let (ry, bh) = template_span(target.y(), target.height(), size.height(), mv.row, 0).ok_or_else(inv)?;
+        let dims = bawp_template_counts(bw, bh, true, avail_up, avail_left);
+        let templates = CurrentTemplate::new(plane, (rx, ry), dims)?.zip(CurrentTemplate::new(plane, (target.x(), target.y()), dims)?);
+        let stats = templates.and_then(|(reference, current)| collect_template_stats(backend, [&reference, &current], dims)).ok_or_else(inv)?;
         let alpha = stats.implicit_alpha();
         workspace.apply_bawp_rect_with(backend, PlaneId::Y, target, alpha, stats.beta(alpha))?;
         Ok(())
@@ -205,17 +198,12 @@ bw! {
         let (px, py, pw, ph) = (placed.luma_x() >> sx, placed.luma_y() >> sy, placed.luma_w() >> sx, placed.luma_h() >> sy);
         let last_row = (bawp_reference_luma_rows(placed.luma_y(), placed.luma_h(), mv.row) >> sy).saturating_sub(1) as i32;
         let ref_samples = reference.plane_view(plane, last_row, tile_offset)?;
-        let (Some(ry), Some(rx)) = (fullpel_ref_pos(placed.luma_y(), to_fullmv(mv.row)).map(|y| y >> sy), fullpel_ref_pos(placed.luma_x(), to_fullmv(mv.col)).map(|x| x >> sx)) else { return Ok(luma_alpha); };
-        let [Ok(rw), Ok(rh), Ok(pxi), Ok(pyi), Ok(pwi), Ok(phi)] = [ref_samples.width(), ref_samples.height(), px, py, pw, ph].map(i32::try_from) else { return Ok(luma_alpha); };
-        let (bw, bh) = (pwi.min(rw - pxi), phi.min(rh - pyi));
-        if bw <= 0 || bh <= 0 || !pw.is_power_of_two() || !ph.is_power_of_two() { return Ok(luma_alpha); }
-        let (Some(rr), Some(rb)) = (rx.checked_add(bw), ry.checked_add(bh)) else { return Ok(luma_alpha); };
-        if rx < 1 || ry < 1 || rr > rw || rb > rh { return Ok(luma_alpha); }
-        let (Ok(wfc), Ok(hfc), Ok(rx), Ok(ry)) = (usize::try_from(bw), usize::try_from(bh), usize::try_from(rx), usize::try_from(ry)) else { return Ok(luma_alpha); };
-        let dims @ (w, h, _, _) = bawp_template_counts(wfc, hfc, plane == PlaneId::Y, bawp.avail_up, bawp.avail_left);
-        if morph_dimensions_size(w, h).is_none() { return Ok(luma_alpha); }
-        let Some(current) = CurrentTemplate::new(workspace.plane(plane)?, (px, py), dims)? else { return Ok(luma_alpha); };
-        let Some(stats) = CurrentTemplate::of_reference(ref_samples, (rx, ry), h).and_then(|reference| collect_template_stats(backend, [&reference, &current], dims)) else { return Ok(luma_alpha); };
+        let outside = || crate::pipeline::malformed_tile_payload(tile_offset, "7.13.3.25", "the BAWP reference template is outside the frame");
+        let (rx, bw) = template_span(placed.luma_x(), placed.luma_w(), ref_samples.width(), mv.col, sx).ok_or_else(outside)?;
+        let (ry, bh) = template_span(placed.luma_y(), placed.luma_h(), ref_samples.height(), mv.row, sy).ok_or_else(outside)?;
+        let dims @ (_, h, _, _) = bawp_template_counts(bw, bh, plane == PlaneId::Y, bawp.avail_up, bawp.avail_left);
+        let templates = CurrentTemplate::of_reference(ref_samples, (rx, ry), h).zip(CurrentTemplate::new(workspace.plane(plane)?, (px, py), dims)?);
+        let stats = templates.and_then(|(reference, current)| collect_template_stats(backend, [&reference, &current], dims)).ok_or(DecodeHeaderStateError::InvalidInterBlockModeState)?;
         let alpha = if plane != PlaneId::Y {
             if stats.count == 0 { 1 << SHIFT } else { luma_alpha }
         } else if bawp.explicit {
@@ -226,10 +214,12 @@ bw! {
         Ok(if plane == PlaneId::Y { alpha } else { luma_alpha })
     };
 
-    fn morph_dimensions_size(w: usize, h: usize) -> Option<IntraRectBlockSize> => {
-        (w.is_power_of_two() && h.is_power_of_two()).then(|| IntraRectBlockSize::new(u8::try_from(w.trailing_zeros()).ok()?, u8::try_from(h.trailing_zeros()).ok()?).ok()).flatten()
+    /// The § 7.13.3.25 reference position and in-frame extent of a block on one axis, when its template lies inside the plane.
+    fn template_span(origin: usize, len: usize, limit: usize, mv: i32, sub: u32) -> Option<(usize, usize)> => {
+        let pos = usize::try_from(i32::try_from(origin).ok()?.checked_add(to_fullmv(mv))? >> sub).ok()?;
+        let extent = limit.checked_sub(origin >> sub)?.min(len >> sub);
+        (pos > 0 && extent > 0 && pos.checked_add(extent)? <= limit).then_some((pos, extent))
     };
-    fn fullpel_ref_pos(origin: usize, delta: i32) -> Option<i32> => i32::try_from(origin).ok()?.checked_add(delta);
     fn bawp_template_counts(bw: usize, bh: usize, luma: bool, avail_up: bool, avail_left: bool) -> (usize, usize, usize, usize) => {
         let cap = if luma { 16 } else { 8 };
         let (w, h) = (match cap.min(bw) { 12 => 8, v => v }, match cap.min(bh) { 12 => 8, v => v });

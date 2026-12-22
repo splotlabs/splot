@@ -128,7 +128,7 @@ fn inflight_ring_harvest_failure_ordering_and_scratch_recycling() {
     let mut rf = InflightRing::new(nz(4), pool(), 1);
     for (idx, reason) in [(2, "later_failure"), (1, "earlier_failure")] {
         let (w, mut rep) = pending_entry(&mut rf, idx);
-        rep.outcome.error = Some(Box::new(move |_| unsupported(reason, None, "test filter phase failure")));
+        rep.outcome.error = Some(Box::new(move |_| invariant(reason)));
         drop((w, rep));
     }
     rf.harvest_all(&mut pools);
@@ -154,12 +154,15 @@ fn inflight_ring_harvest_failure_ordering_and_scratch_recycling() {
     assert!(eight.frame_filter_records_capacity() >= 64 && cg >= 32 && cs >= 8 && ts >= 128);
     assert_eq!(u16::pools(&mut pools).scratch.frame_filter_records_capacity(), 0);
 
-    let mut rfail = InflightRing::new(nz(2), pool(), 1);
-    let (_slot, finish) = reserve_pending_slot(decoded_frame(4, 4).info(), true, PipelineFrameSlot::Eight, &mut rfail, &mut crate::pipeline::FrameStore::new(2), 0).unwrap();
-    finish.fail(unsupported("reported_finish_failure", None, "test"));
-    assert!(rfail.entries.front().is_some_and(|e| e.report.is_set()));
-    rfail.harvest_all(&mut pools);
-    assert!(format!("{:?}", rfail.take_failure().unwrap()).contains("reported_finish_failure"));
+    let settle: [fn(PendingFinish<u8>, DecodeError); 2] = [|f, err| f.fail(err), |f, err| f.freeze_written(move |_| Err(err))];
+    for fail in settle {
+        let mut rfail = InflightRing::new(nz(2), pool(), 1);
+        let (_slot, finish) = reserve_pending_slot(decoded_frame(4, 4).info(), true, PipelineFrameSlot::Eight, &mut rfail, &mut crate::pipeline::FrameStore::new(2), 0).unwrap();
+        fail(finish, invariant("reported_finish_failure"));
+        assert!(rfail.entries.front().is_some_and(|e| e.report.is_set()));
+        rfail.harvest_all(&mut pools);
+        assert!(format!("{:?}", rfail.take_failure().unwrap()).contains("reported_finish_failure"));
+    }
 }
 
 #[test]

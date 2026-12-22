@@ -162,7 +162,7 @@ fn search_picks_mrl_lines() {
     let trees = search_frame(
         &coder,
         &plan,
-        &synthetic_frame(&config, 3),
+        &synthetic_frame(&config, 8),
         config.bit_depth,
     );
     for index in 1..=3 {

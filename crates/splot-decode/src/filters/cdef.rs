@@ -154,27 +154,26 @@ impl CdefSkipGrid {
 impl CdefLookup<'_> {
     def_fns! {
         #[inline]
-        fn block_planes(&self, r: usize, c: usize, has_chroma: bool) -> Result<Option<CdefSegmentBlock>, CdefError> => {
+        fn block_planes(&self, r: usize, c: usize) -> Result<Option<CdefSegmentBlock>, CdefError> => {
             if let Some(skip_grid) = self.skip_grid && skip_grid.all_skipped_8x8(r, c)? { return Ok(None); }
             let (ll, cl) = self.lossless_grid.map_or((false, false), |g| g.cdef_planes(r, c));
-            if ll && (!has_chroma || cl) { return Ok(None); }
-            Ok(Some(CdefSegmentBlock { luma: !ll, chroma: !cl }))
+            Ok((!ll).then_some(CdefSegmentBlock { luma: true, chroma: !cl }))
         };
         #[inline(always)]
-        fn segment_planes(&self, r: usize, c: usize, has_chroma: bool) -> Result<[CdefSegmentBlock; CDEF_SEGMENT_BLOCKS], CdefError> => {
+        fn segment_planes(&self, r: usize, c: usize) -> Result<[CdefSegmentBlock; CDEF_SEGMENT_BLOCKS], CdefError> => {
             if self.lossless_grid.is_none() {
                 if self.skip_grid.is_none() { return Ok([CdefSegmentBlock { luma: true, chroma: true }; CDEF_SEGMENT_BLOCKS]); }
                 if let Some(sk) = self.skip_grid.and_then(|g| g.segment_skipped(r, c)) {
                     return Ok(sk.map(|s| CdefSegmentBlock { luma: !s, chroma: !s }));
                 }
             }
-            self.segment_planes_slow(r, c, has_chroma)
+            self.segment_planes_slow(r, c)
         };
         #[cold] #[inline(never)]
-        fn segment_planes_slow(&self, r: usize, c: usize, has_chroma: bool) -> Result<[CdefSegmentBlock; CDEF_SEGMENT_BLOCKS], CdefError> => {
+        fn segment_planes_slow(&self, r: usize, c: usize) -> Result<[CdefSegmentBlock; CDEF_SEGMENT_BLOCKS], CdefError> => {
             let mut blocks = [CdefSegmentBlock::default(); CDEF_SEGMENT_BLOCKS];
             for (block, planes) in blocks.iter_mut().enumerate() {
-                if let Some(filtered) = self.block_planes(r, c + STEP4 * block, has_chroma)? { *planes = filtered; }
+                if let Some(filtered) = self.block_planes(r, c + STEP4 * block)? { *planes = filtered; }
             }
             Ok(blocks)
         };
@@ -255,7 +254,7 @@ def_fns! {
                         c = until;
                         continue;
                     }
-                    if let Some(planes) = lookup.block_planes(r, c, has_chroma)? {
+                    if let Some(planes) = lookup.block_planes(r, c)? {
                         compute_cdef_block(backend, lookup, (r, c, row_span, col_span), params.ok_or(CdefError::Geometry)?, planes, &mut scratch.pad, &src, (dst_y.as_mut(), dst_u.as_mut(), dst_v.as_mut()))?;
                     }
                     c += STEP4;
@@ -328,11 +327,11 @@ def_fns! {
             _ => None,
         };
         let Some(Some(unit)) = lookup.units.get(strength_index) else { return Ok(false); };
-        let mut blocks = lookup.segment_planes(r, c, dst_u.is_some())?;
+        let mut blocks = lookup.segment_planes(r, c)?;
         for (block, at) in blocks.iter_mut().zip((c..).step_by(STEP4)) {
             if !run.contains(&at) { *block = CdefSegmentBlock::default(); }
         }
-        if blocks.iter().all(|b| !b.luma && !b.chroma) { return Ok(true); }
+        if blocks.iter().all(|b| !b.luma) { return Ok(true); }
         if luma_used {
             let lo = (left + CDEF_TAP_REACH, top + CDEF_TAP_REACH - y_plane.origin_y);
             let ok = if let Some(y) = S::u16_slice(y_plane.samples) { scratch.luma.gather_with(backend, y, y_plane.width, y_plane.stride, lo) }
@@ -364,7 +363,7 @@ def_fns! {
         if block_w == 0 || block_h == 0 { return Ok(()); }
         let [pri_base, sec_str, uv_pri, uv_sec] = [params.y_pri, params.y_sec, params.uv_pri, params.uv_sec].map(|s| s << lookup.coeff_shift);
         let luma_interior = block_is_interior((x0, y0), (block_w, block_h), (mi_col_start * MI_SIZE, mi_row_start * MI_SIZE), ((mi_cols * MI_SIZE).min(luma_snap.width), (mi_rows * MI_SIZE).min(luma_snap.frame_height)));
-        let luma_pad_ready = luma_interior && planes.luma && (sec_str != 0 || pri_base != 0);
+        let luma_pad_ready = luma_interior && (sec_str != 0 || pri_base != 0);
         let mut luma_flat = false;
         if luma_pad_ready {
             gather_pad(backend, luma_snap, pad, (x0 - CDEF_TAP_REACH, y0 - CDEF_TAP_REACH), (block_w + 2 * CDEF_TAP_REACH, block_h + 2 * CDEF_TAP_REACH), 0)?;
@@ -381,7 +380,7 @@ def_fns! {
             cdef_direction_padded_with(backend, pad, lookup.coeff_shift)
         };
         let [y_filter, uv_filter] = cdef_strengths(params, lookup.coeff_shift, (lookup.sub_x, lookup.sub_y)).filters(y_dir, var);
-        if let Some(dst_y) = dst_y && planes.luma && (y_filter.pri_str != 0 || sec_str != 0) && !luma_flat {
+        if let Some(dst_y) = dst_y && (y_filter.pri_str != 0 || sec_str != 0) && !luma_flat {
             if luma_pad_ready { filter_pad_into(backend, dst_y, pad, (x0, y0, block_w, block_h), &y_filter, false)?; }
             else { filter_plane_block(backend, luma_snap, bounds, (0, 0), &y_filter, pad, dst_y)?; }
         }

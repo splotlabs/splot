@@ -73,6 +73,16 @@ pub(crate) fn syntax_error_diagnostic(error: &Error) -> Option<Diagnostic> {
             ("qm/quant-delta-out-of-range", "6.4.11"),
             format!("quant_delta {quant_delta} must be in -128..=127"),
         ),
+        Error::InvalidQmIndex {
+            qm_index,
+            pic_qm_num_minus_1,
+            ..
+        } => (
+            ("frame-header/qm-index-out-of-range", "6.17.2"),
+            format!(
+                "qm_index {qm_index} must be less than or equal to pic_qm_num_minus_1 ({pic_qm_num_minus_1})"
+            ),
+        ),
         Error::InvalidPadding { kind: k, .. } => kmap!(k =>
             Pad::AllZeroPayload => "padding/all-zero-payload", "5.16";
             Pad::InvalidTrailingBits => "padding/invalid-trailing-bits", "5.16";
