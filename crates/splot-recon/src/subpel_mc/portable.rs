@@ -175,15 +175,17 @@ pub(super) fn copy_compound_u16<S: Simd>(
             i32::from(max),
         );
         let blend = |a: i16x8<S>, b: i16x8<S>| -> u16x8<S> {
-            if forward == 8 {
-                let (au, bu) = (a.bitcast::<u16x8<S>>(), b.bitcast::<u16x8<S>>());
-                return ((au | bu) - ((au ^ bu) >> 1)).min(max_v);
-            }
-            let ((a0, a1), (b0, b1)) = (a.widening_mul(f_v), b.widening_mul(b_v));
-            ((a0 + b0 + 8) >> 4)
-                .clamp(0, max_i32)
-                .narrow(((a1 + b1 + 8) >> 4).clamp(0, max_i32))
-                .bitcast()
+            splot_core::in_scope!(simd, {
+                if forward == 8 {
+                    let (au, bu) = (a.bitcast::<u16x8<S>>(), b.bitcast::<u16x8<S>>());
+                    return ((au | bu) - ((au ^ bu) >> 1)).min(max_v);
+                }
+                let ((a0, a1), (b0, b1)) = (a.widening_mul(f_v), b.widening_mul(b_v));
+                ((a0 + b0 + 8) >> 4)
+                    .clamp(0, max_i32)
+                    .narrow(((a1 + b1 + 8) >> 4).clamp(0, max_i32))
+                    .bitcast()
+            })
         };
         for row in 0..h {
             let (s0, s1, out_row) = (blocks[0].start(row), blocks[1].start(row), row * stride);

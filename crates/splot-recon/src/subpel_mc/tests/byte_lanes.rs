@@ -507,15 +507,7 @@ fn check_reg<T: ReconSample + PartialEq + core::fmt::Debug>(bd: BitDepth) {
                         }
                         assert!(prog.push([row, col], pls));
                     }
-                    let mut selections = vec![crate::wide_kernels::KernelSelection::default()];
-                    #[cfg(target_arch = "x86_64")]
-                    if let Some(_v4) = crate::wide_kernels::test_support::native_avx512()
-                        && let Ok(res) =
-                            splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Avx512)
-                    {
-                        selections.push(crate::wide_kernels::KernelSelection::of(res));
-                    }
-                    for kernels in selections {
+                    for kernels in crate::wide_kernels::test_support::kernel_selections() {
                         got.fill(T::default());
                         let m = subpel_compound_cells_with_kernels(
                             crate::test_backend(),
@@ -535,14 +527,7 @@ fn check_reg<T: ReconSample + PartialEq + core::fmt::Debug>(bd: BitDepth) {
 }
 
 fn check_byte_lanes() {
-    let mut selections = vec![crate::wide_kernels::KernelSelection::default()];
-    #[cfg(target_arch = "x86_64")]
-    if let Some(_v4) = crate::wide_kernels::test_support::native_avx512()
-        && let Ok(res) = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Avx512)
-    {
-        selections.push(crate::wide_kernels::KernelSelection::of(res));
-    }
-    for kernels in selections {
+    for kernels in crate::wide_kernels::test_support::kernel_selections() {
         check_byte_lanes_with(kernels);
     }
 }

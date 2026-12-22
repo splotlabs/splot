@@ -321,17 +321,19 @@ impl<'p> PreparedWarpPrediction<'p> {
                 &self.shear,
                 INTER_ROUND1_NON_COMPOUND,
                 |row, rounded| {
-                    if row < section_h {
-                        let start = (local_y + row) * stride + local_x;
-                        let (low, high) = rounded.split();
-                        store_clipped_row(
-                            simd,
-                            &mut output[start..start + section_w],
-                            low.saturating_narrow(high),
-                            max_sample,
-                        );
-                    }
-                    Ok(())
+                    splot_core::in_scope!(simd, {
+                        if row < section_h {
+                            let start = (local_y + row) * stride + local_x;
+                            let (low, high) = rounded.split();
+                            store_clipped_row(
+                                simd,
+                                &mut output[start..start + section_w],
+                                low.saturating_narrow(high),
+                                max_sample,
+                            );
+                        }
+                        Ok(())
+                    })
                 },
             )
         })
@@ -1465,17 +1467,19 @@ fn build_output<S: Simd>(
         return Ok(());
     }
     let weights = |offset| {
-        if shear.gamma == 0 {
-            uniform_weights(simd, projected.sy4 + offset)
-        } else {
-            column_weights(
-                simd,
-                core::array::from_fn(|col| {
-                    let phase = projected.sy4 + shear.gamma * (col as i32 - 4);
-                    warp_taps(simd, phase + offset)
-                }),
-            )
-        }
+        splot_core::in_scope!(simd, {
+            if shear.gamma == 0 {
+                uniform_weights(simd, projected.sy4 + offset)
+            } else {
+                column_weights(
+                    simd,
+                    core::array::from_fn(|col| {
+                        let phase = projected.sy4 + shear.gamma * (col as i32 - 4);
+                        warp_taps(simd, phase + offset)
+                    }),
+                )
+            }
+        })
     };
     let invariant = (shear.delta == 0).then(|| weights(0));
     for row in 0..WARPED_BLOCK_SIZE {

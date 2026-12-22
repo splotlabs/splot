@@ -641,39 +641,43 @@ pub(super) mod generic {
         [h_phase, v_phase]: [u16; 2],
         output: &mut [u16],
     ) -> Option<()> {
-        let parts = W / 8 - 1;
-        let lanes = u16x16::load_array(simd, core::array::from_fn(|lane| lane as u16));
-        let (first, last) = (lanes.simd_eq(0), lanes.simd_eq(15));
-        let horizontal = |line: &[u16]| -> Option<[u16x16<S>; 2]> {
-            let line = line.get(..=W)?;
-            let mut filtered = [lanes; 2];
-            for (part, filtered) in filtered.iter_mut().enumerate().take(parts) {
-                let load = |at: usize| {
-                    let lanes = line.get(8 * part + at..)?.first_chunk::<16>()?;
-                    Some(u16x16::load_array_ref(simd, lanes))
-                };
-                let (mut left, mut right) = (load(0)?, load(1)?);
-                if part == 0 {
-                    left = first.select(right, left);
+        splot_core::in_scope!(simd, {
+            let parts = W / 8 - 1;
+            let lanes = u16x16::load_array(simd, core::array::from_fn(|lane| lane as u16));
+            let (first, last) = (lanes.simd_eq(0), lanes.simd_eq(15));
+            let horizontal = |line: &[u16]| -> Option<[u16x16<S>; 2]> {
+                splot_core::in_scope!(simd, {
+                    let line = line.get(..=W)?;
+                    let mut filtered = [lanes; 2];
+                    for (part, filtered) in filtered.iter_mut().enumerate().take(parts) {
+                        let load = |at: usize| {
+                            let lanes = line.get(8 * part + at..)?.first_chunk::<16>()?;
+                            Some(u16x16::load_array_ref(simd, lanes))
+                        };
+                        let (mut left, mut right) = (load(0)?, load(1)?);
+                        if part == 0 {
+                            left = first.select(right, left);
+                        }
+                        if part + 1 == parts {
+                            right = last.select(left, right);
+                        }
+                        *filtered = left * (16 - h_phase) + right * h_phase;
+                    }
+                    Some(filtered)
+                })
+            };
+            let mut lines = source.chunks(stride);
+            let mut top = horizontal(source)?;
+            for row in output.as_chunks_mut::<W>().0 {
+                let bottom = horizontal(lines.next()?)?;
+                for part in 0..parts {
+                    let slot = row.get_mut(8 * part..)?.first_chunk_mut::<16>()?;
+                    blend_word_rows(top[part], bottom[part], v_phase).store_array(slot);
                 }
-                if part + 1 == parts {
-                    right = last.select(left, right);
-                }
-                *filtered = left * (16 - h_phase) + right * h_phase;
+                top = bottom;
             }
-            Some(filtered)
-        };
-        let mut lines = source.chunks(stride);
-        let mut top = horizontal(source)?;
-        for row in output.as_chunks_mut::<W>().0 {
-            let bottom = horizontal(lines.next()?)?;
-            for part in 0..parts {
-                let slot = row.get_mut(8 * part..)?.first_chunk_mut::<16>()?;
-                blend_word_rows(top[part], bottom[part], v_phase).store_array(slot);
-            }
-            top = bottom;
-        }
-        Some(())
+            Some(())
+        })
     }
 
     #[expect(clippy::inline_always, reason = "per refine-MV window")]

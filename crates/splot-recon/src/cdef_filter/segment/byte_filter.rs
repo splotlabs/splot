@@ -110,10 +110,16 @@ pub(super) fn cdef_filter_rows_u8_quad<
             macro_rules! tap {
                 ($view:expr, $constrain:expr) => {{
                     if MODE == QUAD_DIFFS || MODE == QUAD_DIFFS_I8 {
-                        let diff = |half: usize| {
-                            let tap =
-                                cdef_row_pair::<S, STRIDE, SPAN>(simd, $view, first + 2 * half)?;
-                            Some((tap - centers[half]).bitcast::<i16x16<S>>())
+                        let diff = {
+                            #[inline(always)]
+                            |half: usize| {
+                                let tap = cdef_row_pair::<S, STRIDE, SPAN>(
+                                    simd,
+                                    $view,
+                                    first + 2 * half,
+                                )?;
+                                Some((tap - centers[half]).bitcast::<i16x16<S>>())
+                            }
                         };
                         let diffs = [diff(0)?, diff(1)?];
                         let diff = quads.narrow(simd, diffs);
@@ -123,8 +129,8 @@ pub(super) fn cdef_filter_rows_u8_quad<
                         if MODE == QUAD_DIFFS_I8 {
                             $constrain.apply_diff(simd, quads, diff)
                         } else {
-                            let magnitude =
-                                quads.pack(simd, diffs.map(|diff| diff.abs().bitcast()));
+                            let magnitude = [diffs[0].abs().bitcast(), diffs[1].abs().bitcast()];
+                            let magnitude = quads.pack(simd, magnitude);
                             $constrain.apply_magnitude(simd, quads, diff, magnitude)
                         }
                     } else {
