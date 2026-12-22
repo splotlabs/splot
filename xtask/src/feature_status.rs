@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::util::{
     collect_files, count_by, display_path, extract_rust_strings, fail_if_nonempty, has_word,
     is_diagnostic_id, is_valid_feature_id, load_toml, md_count_table, md_escape, md_join_or,
-    md_table_rows, read_text, write_report,
+    md_table_rows, missing_paths, read_text, write_report,
 };
 
 const MATRIX_PATH: &str = "docs/IMPLEMENTATION-MATRIX.toml";
@@ -101,10 +101,11 @@ struct Feature {
     proof: Proof,
 }
 
+/// `tests` and `fixtures` are repository paths. The check fails when one does not exist.
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Proof {
     tests: Vec<String>,
-    commands: Vec<String>,
     fixtures: Vec<String>,
     diagnostics: Vec<String>,
 }
@@ -121,7 +122,6 @@ impl Feature {
     }
     fn proof_empty(&self) -> bool {
         self.proof.tests.is_empty()
-            && self.proof.commands.is_empty()
             && self.proof.fixtures.is_empty()
             && self.proof.diagnostics.is_empty()
     }
@@ -547,20 +547,13 @@ pub(crate) fn run_check_feature_status(root: &Path) -> Result<()> {
         .iter()
         .flat_map(|f| f.replaces.iter().cloned())
         .collect();
-    let mut problems = check_intrinsic(&matrix);
+    let mut problems = check_intrinsic(root, &matrix);
     let token_ok = |t: &str| {
         known.contains(t)
             || replaced.contains(t)
             || ALLOWLISTED_TOKENS.contains(&t)
             || known.iter().any(|id| is_suffixed(t, id))
     };
-    for f in matrix
-        .feature
-        .iter()
-        .filter(|f| f.has_active_impl() && !root.join(&f.module).exists())
-    {
-        problems.push(format!("{}: module `{}` does not exist", f.id, f.module));
-    }
     let needle = ["TODO", "(spec"].concat();
     for path in collect_files(root, &["rs", "md", "toml", "yml", "yaml"])? {
         let (text, disp) = (read_text(&path)?, display_path(root, &path));
@@ -629,7 +622,7 @@ pub(crate) fn run_check_feature_status(root: &Path) -> Result<()> {
     Ok(())
 }
 
-fn check_intrinsic(matrix: &Matrix) -> Vec<String> {
+fn check_intrinsic(root: &Path, matrix: &Matrix) -> Vec<String> {
     let mut problems = Vec::new();
     if matrix.version != SUPPORTED_MATRIX_VERSION {
         problems.push(format!(
@@ -677,6 +670,11 @@ fn check_intrinsic(matrix: &Matrix) -> Vec<String> {
                 f.id
             ));
         }
+        let module = f.has_active_impl().then_some(&f.module);
+        let proof = f.proof.tests.iter().chain(&f.proof.fixtures);
+        for path in missing_paths(root, proof.chain(module).map(String::as_str)) {
+            problems.push(format!("{}: path `{path}` does not exist", f.id));
+        }
     }
     problems
 }
@@ -722,13 +720,14 @@ sources = []\ncrate = \"splot-core\"\nmodule = \"crates/splot-core/src/obu.rs\"\
 owner = \"core\"\nrisk = \"high\"\nnotes = \"ok\"\n[feature.status]\nmapped = \"done\"\ntypes = \"done\"\n\
 parse = \"done\"\nvalidate = \"partial\"\nwrite = \"todo\"\nencode = \"not-applicable\"\ndecode_check = \"done\"\n\
 tests = \"done\"\navm_diff = \"pending\"\nperf = \"not-applicable\"\n[feature.proof]\n\
-tests = [\"crates/splot-core/src/obu.rs::tests\"]\ncommands = [\"cargo test -p splot-core obu\"]\nfixtures = []\ndiagnostics = []\n";
+tests = [\"crates/splot-core/src/obu.rs\"]\nfixtures = []\ndiagnostics = []\n";
     const SAMPLE_INDEX: &str = "| Section | Title | File | Page |\n|---|---|---|---|\n\
 | `§ 5.2.2` | OBU header syntax | [05-syntax-structures.md](05-syntax-structures.md#s-5-2-2) | 53 |\n\
 | `Annex B` | Length delimited bitstream format | [annex-b.md](annex-b.md#s-annex-b) | 1112 |\n";
 
     fn intrinsic(text: &str) -> Vec<String> {
-        check_intrinsic(&toml::from_str(text).expect("sample parses"))
+        let root = crate::workspace_root().expect("xtask runs from the workspace");
+        check_intrinsic(&root, &toml::from_str(text).expect("sample parses"))
     }
 
     #[test]
@@ -758,6 +757,21 @@ tests = [\"crates/splot-core/src/obu.rs::tests\"]\ncommands = [\"cargo test -p s
             ),
             (r#"owner = "core""#, r#"owner = "codec""#, "unknown owner"),
             ("AV2-5.2.2-OBU-HEADER", "av2-bad", "id regex"),
+            (
+                r#"tests = ["crates/splot-core/src/obu.rs"]"#,
+                r#"tests = ["crates/splot-core/src/obu.rs::tests"]"#,
+                "path `crates/splot-core/src/obu.rs::tests` does not exist",
+            ),
+            (
+                "fixtures = []",
+                r#"fixtures = ["tests/fixtures/gone.obu"]"#,
+                "path `tests/fixtures/gone.obu` does not exist",
+            ),
+            (
+                r#"module = "crates/splot-core/src/obu.rs""#,
+                r#"module = "crates/splot-core/src/gone.rs""#,
+                "path `crates/splot-core/src/gone.rs` does not exist",
+            ),
         ] {
             assert!(
                 intrinsic(&SAMPLE.replace(old, new))
@@ -765,15 +779,7 @@ tests = [\"crates/splot-core/src/obu.rs::tests\"]\ncommands = [\"cargo test -p s
                     .any(|p| p.contains(needle))
             );
         }
-        let no_proof = SAMPLE
-            .replace(
-                r#"tests = ["crates/splot-core/src/obu.rs::tests"]"#,
-                "tests = []",
-            )
-            .replace(
-                r#"commands = ["cargo test -p splot-core obu"]"#,
-                "commands = []",
-            );
+        let no_proof = SAMPLE.replace(r#"tests = ["crates/splot-core/src/obu.rs"]"#, "tests = []");
         assert!(
             intrinsic(&no_proof)
                 .iter()

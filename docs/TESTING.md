@@ -205,13 +205,13 @@ adds include the prediction copy. The zero case measures the add call alone.
 When a feature stage becomes `done`, record proof in
 `docs/IMPLEMENTATION-MATRIX.toml`:
 
-- test modules or integration tests;
-- reproducible commands;
+- paths of the files with the tests;
 - fixtures or vector paths;
 - diagnostic rule ids, when relevant.
 
 `cargo xtask check-feature-status` rejects code stages marked `done` without
-proof.
+proof and paths that do not exist. `cargo xtask check-decoder-support` does the
+same for `docs/DECODER-SUPPORT-MATRIX.toml`.
 
 ## Parser Rule
 
