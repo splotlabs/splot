@@ -84,18 +84,6 @@ fn ibp_weights(p_angle: u16) -> Result<IbpWeights> {
     Ok(weights)
 }
 
-/// Blends opposite-zone directional predictions in place using caller-selected `backend`.
-#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-pub fn apply_ibp_dr_blend_rect_with<T: ReconSample>(
-    backend: SimdBackend,
-    size: IntraRectBlockSize,
-    p_angle: u16,
-    primary: &mut [T],
-    second: &[T],
-) -> Result<()> {
-    apply_ibp_dr_blend_rect_strided_with(backend, size, p_angle, primary, size.width(), second)
-}
-
 /// Blends opposite-zone directional predictions in place with strided `primary` using `backend`. The caller checks the § 7.13.2.7 `useIBP` condition.
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn apply_ibp_dr_blend_rect_strided_with<T: ReconSample>(
@@ -140,7 +128,8 @@ pub(crate) fn apply_ibp_dr_blend_rect<T: ReconSample>(
     primary: &mut [T],
     second: &[T],
 ) -> Result<()> {
-    apply_ibp_dr_blend_rect_with(crate::test_backend(), size, p_angle, primary, second)
+    let backend = crate::test_backend();
+    apply_ibp_dr_blend_rect_strided_with(backend, size, p_angle, primary, size.width(), second)
 }
 
 #[inline]

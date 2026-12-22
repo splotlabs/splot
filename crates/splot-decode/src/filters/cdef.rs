@@ -340,8 +340,8 @@ def_fns! {
             ok.then_some(()).ok_or(CdefError::Workspace)?;
         }
         if let Some((u, v, cw, cs, co)) = chroma {
-            let ok = if let (Some(u), Some(v)) = (S::u16_slice(u), S::u16_slice(v)) { scratch.pair.gather_with(backend, u, v, cw, cs, co) }
-                else if let (Some(u), Some(v)) = (S::u8_slice(u), S::u8_slice(v)) { scratch.pair.gather_bytes_with(backend, u, v, cw, cs, co) }
+            let ok = if let (Some(u), Some(v)) = (S::u16_slice(u), S::u16_slice(v)) { scratch.pair.gather_with(backend, [u, v], cw, cs, co) }
+                else if let (Some(u), Some(v)) = (S::u8_slice(u), S::u8_slice(v)) { scratch.pair.gather_bytes_with(backend, [u, v], cw, cs, co) }
                 else { false };
             ok.then_some(()).ok_or(CdefError::Workspace)?;
         }

@@ -105,7 +105,7 @@ fn gather_segment_u8_quad_and_rejections_match_oracle() {
     let v_plane: Vec<u16> = (0..240)
         .map(|idx| 300 + ((idx % 24) * (idx % 24)) as u16)
         .collect();
-    assert!(pair.gather_with(backend, &u_plane, &v_plane, 24, 24, (3, 3)));
+    assert!(pair.gather_with(backend, [&u_plane, &v_plane], 24, 24, (3, 3)));
     for blk in 0..CDEF_SEGMENT_BLOCKS {
         let span = |plane: &[u16]| {
             let [lo, hi] = window_bounds(
@@ -124,11 +124,11 @@ fn gather_segment_u8_quad_and_rejections_match_oracle() {
     ] {
         assert!(!luma.gather_with(backend, &samples[..len], lw, stride, orig));
         assert_eq!(luma.range(3), Some([0, u16::MAX]));
-        assert!(!pair.gather_with(backend, &samples, &samples[..len], 24, stride, orig));
+        assert!(!pair.gather_with(backend, [&samples, &samples[..len]], 24, stride, orig));
         assert_eq!(pair.range(3), Some(u16::MAX));
     }
     assert!(!luma.gather_with(backend, &samples, width, width - 1, (4, 3)));
-    assert!(!pair.gather_with(backend, &samples, &samples, 24, 23, (3, 3)));
+    assert!(!pair.gather_with(backend, [&samples, &samples], 24, 23, (3, 3)));
     assert!(luma.block(4).is_none() && pair.block(usize::MAX).is_none());
     let unit = CdefUnitFilters::new(&CdefStrengths {
         y_pri: 4,
@@ -240,7 +240,7 @@ fn gather_segment_u8_quad_and_rejections_match_oracle() {
                 let want = reference_segment([&ly, &lu, &lv], &st, blocks);
                 let (mut oy, mut ou, mut ov) = ([7u16; 320], [7u16; 80], [7u16; 80]);
                 assert!(luma.gather_with(backend, &ly, width, stride, (4, 3)));
-                assert!(pair.gather_with(backend, &lu, &lv, 22, 24, (3, 3)));
+                assert!(pair.gather_with(backend, [&lu, &lv], 22, 24, (3, 3)));
                 assert!(cdef_filter_segment_with(
                     backend,
                     &luma,
@@ -253,7 +253,7 @@ fn gather_segment_u8_quad_and_rejections_match_oracle() {
                 if shift == 0 {
                     let (mut oy8, mut ou8, mut ov8) = ([7u8; 320], [7u8; 80], [7u8; 80]);
                     assert!(luma.gather_bytes_with(backend, &l8, width, stride, (4, 3)));
-                    assert!(pair.gather_bytes_with(backend, &u8_s, &v8_s, 22, 24, (3, 3)));
+                    assert!(pair.gather_bytes_with(backend, [&u8_s, &v8_s], 22, 24, (3, 3)));
                     assert!(cdef_filter_segment_with(
                         backend,
                         &luma,
@@ -351,13 +351,13 @@ fn segment_filter_requires_its_sample_size_and_holds_every_signalled_strength() 
         assert!(match size {
             1 =>
                 luma.gather_bytes_with(backend, &bytes, 44, 48, (4, 3))
-                    && pair.gather_bytes_with(backend, &bytes, &bytes, 22, 24, (3, 3)),
+                    && pair.gather_bytes_with(backend, [&bytes, &bytes], 22, 24, (3, 3)),
             2 =>
                 luma.gather_with(backend, &words, 44, 48, (4, 3))
-                    && pair.gather_with(backend, &words, &words, 22, 24, (3, 3)),
+                    && pair.gather_with(backend, [&words, &words], 22, 24, (3, 3)),
             _ =>
                 !luma.gather_with(backend, &[], 44, 48, (4, 3))
-                    && !pair.gather_with(backend, &[], &[], 22, 24, (3, 3)),
+                    && !pair.gather_with(backend, [&[], &[]], 22, 24, (3, 3)),
         });
         for (y_sec, uv_sec, held) in [(2, 0, true), (0, 1, true), (20, 0, false), (0, 20, false)] {
             let unit = unit((0, y_sec), (0, uv_sec), 4);
@@ -492,15 +492,14 @@ fn time_cdef_segment<T: crate::ReconSample, const PACKED: bool>(
         assert!(segment.gather_bytes_with(backend, T::u8_slice(&yp).unwrap(), 44, 48, (4, 3)));
         assert!(pair.gather_bytes_with(
             backend,
-            T::u8_slice(&up).unwrap(),
-            T::u8_slice(&vp).unwrap(),
+            [T::u8_slice(&up).unwrap(), T::u8_slice(&vp).unwrap()],
             22,
             24,
             (3, 3)
         ));
     } else {
         assert!(segment.gather_with(backend, word(&yp), 44, 48, (4, 3)));
-        assert!(pair.gather_with(backend, word(&up), word(&vp), 22, 24, (3, 3)));
+        assert!(pair.gather_with(backend, [word(&up), word(&vp)], 22, 24, (3, 3)));
     }
     let st = CdefStrengths {
         y_pri: 6,

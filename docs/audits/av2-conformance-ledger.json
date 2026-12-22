@@ -7565,8 +7565,7 @@
         "RECON-WORKSPACE-DIRECTIONAL-ANGLE-PREDICTION",
         "RECON-Y4M-OUTPUT-WRITER",
         "XTASK-DECODER-CONFORMANCE-COVERAGE",
-        "XTASK-DECODER-SUPPORT-STATUS",
-        "XTASK-LOCAL-REFERENCE-EVIDENCE-MANIFEST"
+        "XTASK-DECODER-SUPPORT-STATUS"
       ],
       "outcome": "success"
     },
@@ -8096,7 +8095,6 @@
         "XTASK-DOC-BUDGET",
         "XTASK-FEATURE-STATUS",
         "XTASK-GEN-TABLES",
-        "XTASK-LOCAL-REFERENCE-EVIDENCE-MANIFEST",
         "XTASK-SOURCE-LINES",
         "XTASK-VALIDATOR-MODULE-SPLIT"
       ],
@@ -10932,9 +10930,7 @@
       "path": "xtask/src/reference_evidence.rs",
       "sha256": "6892cc4c9e26d47828cece9822bd3b7dc57c25105cf2757ae0c95fca9b4d33f3",
       "scope_kind": "workspace:xtask",
-      "feature_ids": [
-        "XTASK-LOCAL-REFERENCE-EVIDENCE-MANIFEST"
-      ],
+      "feature_ids": [],
       "outcome": "success"
     },
     {
