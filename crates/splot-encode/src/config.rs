@@ -471,9 +471,8 @@ impl Config {
 
     /// The preset overrides of [`Self::fast_decode`]: 64x64 superblocks, no
     /// Wiener-NS or GDF, and at most two CDEF strength sets.
-    pub const FAST_DECODE: [(&str, &str); 6] = [
+    pub const FAST_DECODE: [(&str, &str); 5] = [
         ("max_block_log2", "6"),
-        ("min_sb_log2", "6"),
         ("wiener_ns", "0"),
         ("wiener_ns_chroma", "0"),
         ("gdf_candidates", "0"),

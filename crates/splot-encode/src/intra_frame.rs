@@ -166,7 +166,7 @@ impl IntraFrameCoder {
                     chroma: config.chroma,
                 },
             )?,
-            sb_size: match preset.max_block_log2.max(preset.min_sb_log2) {
+            sb_size: match preset.max_block_log2 {
                 8.. if config.height >= u32::from(preset.sb256_min_height) => {
                     SuperblockSize::Block256x256
                 }
