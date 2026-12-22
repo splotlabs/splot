@@ -354,7 +354,7 @@ impl GopFrame {
 
     /// [`Self::temporal_unit`] with optional § 5.18.2 / § 5.19 BRU parameters
     /// and per-tile `bru_tile_active` flags.
-    #[expect(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments, reason = "the parts of one temporal unit")]
     pub(crate) fn temporal_unit_with_bru(
         &self,
         seq: &SequenceHeader,

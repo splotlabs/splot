@@ -24,7 +24,6 @@ use crate::error::Result;
 use crate::{DecodeOptions, DecodePlannedObu};
 
 def_fns! {
-    #[expect(clippy::too_many_arguments)]
     pub(crate) fn derive_tile_plan_with['p](cand: &DecodePlannedObu, bytes: SourceBytes<'p>, seq: &SequenceHeader, core: &FrameHeaderCore, options: &DecodeOptions, kind: TileFactsKind, initial_cdfs: Option<&Arc<FrameCdfSubset>>, scratch: &mut TilePayloadScratch) -> Result<DecodeTilePayloadPlan<'p>> => {
         let env = planned_envelope(bytes, cand)?;
         let tq = seq.transform_quant_entropy.as_ref().ok_or_else(|| unsupported_at("missing_tq_entropy_config", env.offset, "decode runtime requires sequence transform/quant/entropy config"))?;

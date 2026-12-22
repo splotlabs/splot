@@ -203,7 +203,7 @@ fn large_leaves_collisions_slot_reset_and_non_intrabc_sb64() {
     let a = slot.ensure_active().unwrap().unwrap();
     assert!(!a.is_coded(0, 0) && !a.is_coded(16, 32) && a.buffers().cur() == (0, 2) && a.buffers().stored() == [None; 4]);
 
-    #[expect(clippy::type_complexity)]
+    #[expect(clippy::type_complexity, reason = "a table of test cases")]
     let cases: &[&[(usize, usize, usize, usize, bool)]] = &[
         &[(0, 0, 16, 16, false)],
         &[(0, 0, 16, 8, false), (8, 0, 16, 8, false)],

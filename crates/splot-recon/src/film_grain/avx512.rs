@@ -470,7 +470,6 @@ macro_rules! impl_grain_sample_v4 {
 
         #[inline]
         #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-        #[expect(clippy::too_many_arguments)]
         fn $chroma_fused_inner(
             dst: &mut [$ty],
             src: &[$ty],
@@ -751,7 +750,6 @@ macro_rules! impl_grain_sample_v4 {
         }
 
         #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-        #[expect(clippy::too_many_arguments)]
         pub(crate) fn $apply_stripe(
             src_samples: &[$ty],
             src_stride: usize,

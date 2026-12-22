@@ -175,7 +175,7 @@ impl<'a, T: ReconSample> PlaneSlice<'a, T> {
         "Returns the number of published readable rows." const fn readable_rows(&self) -> usize => self.readable_rows as usize;
         "Returns `(border_x, border_top, border_bottom)` in samples." const fn borders(&self) -> (u16, u16, u16) => { let b = (self.origin_and_border >> 24) as u16; (b, b, if self.readable_rows == self.layout.height { b } else { 0 }) };
         "Returns the sample offset of coded `(0, 0)` within the backing allocation." const fn coded_origin(&self) -> usize => (self.origin_and_border & ORIGIN_MASK) as usize;
-        "Returns the sample buffer starting at coded `(0, 0)`, including row stride padding." #[allow(clippy::inline_always)] #[inline(always)] const fn samples(&self) -> &'a [T] => self.samples;
+        "Returns the sample buffer starting at coded `(0, 0)`, including row stride padding." #[inline(always)] const fn samples(&self) -> &'a [T] => self.samples;
         "Iterates over visible rows, excluding stride padding."
         fn visible_rows(&self) -> PlaneRefRows<'a, T> => { let r = self.visible_rect(); let h = self.readable_rows().saturating_sub(r.y()).min(r.height()); PlaneRefRows { samples: self.samples(), stride_samples: self.stride_samples(), visible_rect: PlaneRect::new_unchecked(r.x(), r.y(), r.width(), h), next_row: 0 } };
         "Row `row` of the view (`width()` samples), clamped to the readable rows."
@@ -183,7 +183,6 @@ impl<'a, T: ReconSample> PlaneSlice<'a, T> {
         "Returns the `width()` samples of `row`, or `None` past the published prefix."
         #[must_use] fn readable_row(&self, row: usize) -> Option<&'a [T]> => (row < self.readable_rows()).then(|| self.samples().get(row * self.stride_samples()..)?.get(..self.width())).flatten();
     }
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(crate) fn geometry(&self) -> [usize; 4] {
         [
@@ -307,8 +306,8 @@ impl<'a, T: ReconSample> PlaneMut<'a, T> {
         "Borrows `samples` as an exclusive plane view." fn new(s: &'a mut [T], st: usize, vis: PlaneRect) -> Result<Self> => Ok(Self::from_parts(s, st, validate_plane_view(s.len(), st, vis)?, vis));
         "Returns the borrowed sample buffer starting at coded `(0, 0)`." const fn samples(&self) -> &[T] => self.samples;
         "Consumes the view, returning the sample slice from coded `(0, 0)` with `'a`." fn into_samples(self) -> &'a mut [T] => self.samples;
-        "Returns the mutable sample buffer starting at coded `(0, 0)`." #[allow(clippy::inline_always)] #[inline(always)] fn samples_mut(&mut self) -> &mut [T] => self.samples;
-        "Returns `(samples, stride)` for an in-place block predictor." #[allow(clippy::inline_always)] #[inline(always)] fn prediction_target(&mut self) -> (&mut [T], usize) => (self.samples, self.layout.stride_samples as usize);
+        "Returns the mutable sample buffer starting at coded `(0, 0)`." #[inline(always)] fn samples_mut(&mut self) -> &mut [T] => self.samples;
+        "Returns `(samples, stride)` for an in-place block predictor." #[inline(always)] fn prediction_target(&mut self) -> (&mut [T], usize) => (self.samples, self.layout.stride_samples as usize);
         "Borrows this plane immutably as a `PlaneSlice`." fn as_plane_ref(&self) -> PlaneSlice<'_, T> => PlaneSlice::from_parts(self.samples, self.stride_samples(), self.storage_size(), self.visible_rect());
     }
 }

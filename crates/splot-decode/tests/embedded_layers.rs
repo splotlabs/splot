@@ -3,7 +3,7 @@
 
 //! Embedded enhancement layer (`D-3`) decode, 2D dependency selection, streaming,
 
-#![expect(clippy::unwrap_used)]
+#![expect(clippy::unwrap_used, reason = "fails the test")]
 
 mod common;
 

@@ -164,7 +164,6 @@ macro_rules! v4_entries {
         $(
             $(#[$meta])*
             #[inline(never)]
-            #[allow(clippy::too_many_arguments)]
             pub(crate) fn $name(_proof: Avx512V4, $($arg: $ty),*) $(-> $ret)? {
                 unsafe { $target($($arg),*) } // SAFETY: `_proof` proves x86-64-v4 support and target is a safe target_feature fn.
             }

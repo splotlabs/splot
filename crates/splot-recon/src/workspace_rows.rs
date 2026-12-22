@@ -176,7 +176,6 @@ pub struct IntraBlockFrame<'a, T: ReconSample> {
     rows_below: usize,
 }
 impl<'a, T: ReconSample> IntraBlockFrame<'a, T> {
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn of(
         target: &'a mut CurrentFramePlane<T>,

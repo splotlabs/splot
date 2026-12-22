@@ -507,7 +507,6 @@ impl InverseTransformAdd {
     /// Adds the transform of `coeffs` at `bit_depth` to the block at the start of `dst`, whose rows are `stride` apart, using `backend` and `kernels`.
     #[doc(hidden)]
     #[expect(clippy::inline_always, reason = "measured: once per transform block")]
-    #[expect(clippy::too_many_arguments)]
     #[inline(always)]
     pub fn add_with_kernels<T: ReconSample>(
         &self,
@@ -742,7 +741,6 @@ impl InverseTransformAdd {
     }
 
     /// Adds the secondary and primary inverse transforms using either row-major coefficients or the active primary-scan prefix, using `backend`.
-    #[expect(clippy::too_many_arguments)]
     #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
     pub fn add_secondary_quant_with<T: ReconSample>(
         &self,
@@ -1142,7 +1140,6 @@ pub(super) fn run(
     true
 }
 
-#[allow(clippy::inline_always)]
 #[inline(always)]
 fn transform<S: Simd>(
     simd: S,
@@ -1221,7 +1218,6 @@ fn transform<S: Simd>(
     }
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn row_dispatch<S: Simd>(simd: S, row: Pass1d, w: usize, rows: Rows<'_>, out: &mut [i32]) {
     match row {
@@ -1338,7 +1334,6 @@ fn rescaled<S: Simd>(v: i32x8<S>, rescale: bool) -> i32x8<S> {
     }
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn row_input<S: Simd>(v: i32x8<S>, rescale: bool, bound: i32) -> i32x8<S> {
     let v = rescaled(v, rescale);
@@ -1379,7 +1374,6 @@ impl Rows<'_> {
     }
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn row_pass<S: Simd, V: Lanes<S>, const N: usize, const SPLIT: bool, const REV: bool>(
     simd: S,
@@ -1501,7 +1495,6 @@ impl<S: Simd> Lanes<S> for i32x4<S> {
         self * k
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn put(
         simd: S,
@@ -1543,7 +1536,6 @@ impl<S: Simd> Lanes<S> for i32x8<S> {
         self * k
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn put(
         simd: S,
@@ -1568,7 +1560,6 @@ fn col_input_rows(height: usize, coded: usize) -> usize {
     }
 }
 
-#[allow(clippy::inline_always)]
 #[inline(always)]
 fn col_dispatch<S: Simd, V: Lanes<S>>(
     simd: S,
@@ -1606,7 +1597,6 @@ fn col_dispatch<S: Simd, V: Lanes<S>>(
     }
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn col_pass<S: Simd, V: Lanes<S>, const M: usize, const SPLIT: bool, const REV: bool>(
     simd: S,
@@ -1682,8 +1672,6 @@ fn col_pass<S: Simd, V: Lanes<S>, const M: usize, const SPLIT: bool, const REV: 
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
-
     use super::*;
 
     #[cfg(target_arch = "x86_64")]

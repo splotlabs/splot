@@ -20,7 +20,6 @@ use crate::prediction::inter::{
 use crate::{DecodeOptions, DecodePlannedObu, Result};
 
 def_fns! {
-    #[expect(clippy::too_many_arguments)]
     pub(crate) fn walk_intra_frame[T: ReconSample](be: splot_core::simd::SimdBackend, scratch: &mut InterDecodeScratch<T>, cand: &DecodePlannedObu, bytes: crate::bitstream::byte_stream::SourceBytes<'_>, core: std::sync::Arc<FrameHeaderCore>, seq: &SequenceHeader, options: &DecodeOptions, bd: BitDepth, products: &mut FrameProductWriters) -> Result<FrameWalk<T>> => {
         let off = cand.offset();
         let err = |reason, msg| unsupported_at(reason, off, msg);

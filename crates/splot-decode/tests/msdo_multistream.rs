@@ -3,7 +3,7 @@
 
 //! Multistream MSDO lifecycle, OPS selection, unaligned random access, and CMVS reset tests.
 
-#![expect(clippy::unwrap_used)]
+#![expect(clippy::unwrap_used, reason = "fails the test")]
 
 macro_rules! helpers { ($($item:item)*) => { $($item)* }; }
 macro_rules! test_fns { ($(fn $n:ident() $b:block)*) => { $(#[test] fn $n() $b)* }; }

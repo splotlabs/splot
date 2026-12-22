@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Stream facts through the public API, as an external crate uses it.
-#![expect(clippy::unwrap_used)]
+#![expect(clippy::unwrap_used, reason = "fails the test")]
 
 use splot_parser::splot_core::obu::{ObuPayload, ParsedObu, PayloadStatus};
 use splot_parser::splot_core::span::ByteOffset;

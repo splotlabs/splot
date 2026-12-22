@@ -317,7 +317,6 @@ fn dequant_block_prefix(
     Ok(quant_len.next_multiple_of(tx_width))
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn dequantize_groups<S: Simd>(
     simd: S,
@@ -384,7 +383,6 @@ fn dequantize_groups<S: Simd>(
     Ok(())
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn group_quantizers<S: Simd>(
     simd: S,
@@ -472,7 +470,6 @@ fn qm_weighted_lanes<S: Simd>(simd: S, q: u32x8<S>, m: i32x8<S>) -> u32x8<S> {
     })
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 pub(crate) fn dequant_lanes<S: Simd>(
     simd: S,

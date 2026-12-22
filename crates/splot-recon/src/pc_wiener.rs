@@ -148,7 +148,6 @@ pub struct PcWienerFilter<'a> {
 /// Executes padded PC-Wiener classification on range-checked `source` rows using startup-selected `backend`.
 /// # Errors
 /// Returns an error on invalid parameters, geometry, or storage, or when `source` was checked against another bit depth.
-#[expect(clippy::too_many_arguments)]
 #[inline]
 pub fn pc_wiener_classify_grid_padded_classes_into_with<'a, 'g, T, FT>(
     backend: SimdBackend,
@@ -283,7 +282,6 @@ fn padded_source_region<'a, T: ReconSample>(
     Ok((sliced, region_col))
 }
 
-#[expect(clippy::too_many_arguments)]
 fn classify_grid_from_cache<'g>(
     backend: SimdBackend,
     params: &PcWienerClassifyParams,
@@ -397,7 +395,6 @@ fn classify_grid_from_cache<'g>(
     })
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn window_rows<S: Simd>(simd: S, outer: &[u16], window: &mut [u16]) {
     let (a, b) = outer.split_at(outer.len() / 2);
@@ -521,7 +518,6 @@ impl PooledPlan {
     }
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn pooled_feature_row<'a, S: Simd, T: LumaSimdSource>(
     simd: S,
@@ -573,7 +569,6 @@ fn pooled_feature_row<'a, S: Simd, T: LumaSimdSource>(
     Some(())
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn pooled_chunk<'a, S: Simd, T: LumaSimdSource, const REACH: usize>(
     simd: S,
@@ -614,7 +609,6 @@ fn zero_padded<T: Copy + Default, const N: usize>(samples: &[T]) -> [T; N] {
         .unwrap_or_else(|| crate::sample_range::zero_padded_group::<T, N>(samples))
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn pooled_lanes<S: Simd, T: LumaSimdSource, const REACH: usize>(
     simd: S,
@@ -645,7 +639,6 @@ fn clipped_features<S: Simd, T: LumaSimdSource>(simd: S, rows: [&[T; 18]; 4]) ->
         .map(|sums| <[i32; 8]>::from(sums)[0] as u16)
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn pooled_sums<S: Simd, T: LumaSimdSource, const REACH: usize>(
     simd: S,
@@ -663,7 +656,6 @@ fn pooled_sums<S: Simd, T: LumaSimdSource, const REACH: usize>(
     ]
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn second_derivative_lanes<S: Simd, T: LumaSimdSource>(
     simd: S,
@@ -769,7 +761,6 @@ fn finish_class_lanes<S: Simd>(
 }
 
 /// The columns of the 4x4 matrix whose rows are `rows`.
-#[expect(clippy::inline_always)]
 #[inline(always)]
 pub fn transpose4<S: Simd>([r0, r1, r2, r3]: [i32x4<S>; 4]) -> [i32x4<S>; 4] {
     let wide = |rows: i32x4<S>| rows.bitcast::<i64x2<S>>();
@@ -965,7 +956,10 @@ fn filter_pc_wiener_padded<
                 (end, run) = flat.split(c0, params.width);
                 continue;
             }
-            #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
+            #[cfg_attr(
+                not(target_arch = "x86_64"),
+                allow(unused_mut, reason = "x86-64 alone changes it")
+            )]
             let mut stop = end;
             #[cfg(target_arch = "x86_64")]
             if let Some((t, classes)) = bytes {

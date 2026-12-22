@@ -151,7 +151,6 @@ pub(crate) fn overlapped<T: Copy + Default>(samples: &[T]) -> [T; 16] {
     }
 }
 
-#[allow(clippy::inline_always)]
 #[inline(always)]
 pub(crate) fn zero_padded_group<T: Copy + Default, const N: usize>(tail: &[T]) -> [T; N] {
     #[inline]

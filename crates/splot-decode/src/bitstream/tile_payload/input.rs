@@ -196,7 +196,6 @@ impl<'a> FrameCandidateTileFacts<'a> {
     }
 
     #[cfg(test)]
-    #[expect(clippy::too_many_arguments)]
     pub(crate) const fn new_for_test(
         obu_type: ObuType,
         frame_is_intra: bool,

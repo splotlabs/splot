@@ -231,7 +231,6 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
                 })
             })
         };
-        #[expect(clippy::too_many_arguments)]
         fn compute_chroma_lr_blocks['s, 'l](&self, backend: splot_core::simd::SimdBackend, grids: &ResolvedGrids<'_>, clipped: &WienerNsLrSourceBlock, bounds: &LoopRestorationSourceBounds, (block_x, block_y): (isize, isize), (sub_x, sub_y): (usize, usize), window: &WienerNsChromaLumaWindow, pair: [ChromaPairItem; 2], sources: [Option<LrPlaneSources<'s, T>>; 2], mut dsts: [Option<&mut PlaneStripMut<'_, T>>; 2], luma_source: LrPlaneSources<'l, T>, scratch: &mut LrSourceScratch) -> Result<()> => {
             let (err, LrSourceScratch { primary, primary8, chroma, .. }) = (super::lr_pipeline_state_error, scratch);
             let (buf, mut luma_ds_ready) = (T::depth_vec(primary8, primary), false);
@@ -249,7 +248,6 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
             }
             Ok(())
         };
-        #[expect(clippy::too_many_arguments)]
         fn compute_luma_lr_block['s](&self, backend: splot_core::simd::SimdBackend, grids: &ResolvedGrids<'_>, block: &WienerNsLrSourceBlock, bounds: &LoopRestorationSourceBounds, (block_x, block_y): (isize, isize), source: LrPlaneSources<'s, T>, qindex: u32, kind: LumaLrKind<'_>, post_lr: &mut PlaneStripMut<'_, T>, scratch: &mut LrSourceScratch) -> Result<()> => {
             let (err, (output, output_stride)) = (super::lr_pipeline_state_error, lr_block_destination(post_lr, block)?);
             let (tap_radius, cls_args) = match kind {
@@ -294,7 +292,6 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
             }
             Ok(())
         };
-        #[expect(clippy::too_many_arguments)]
         fn luma_lr_cell_subclasses['a](&self, backend: splot_core::simd::SimdBackend, tx_skip_grid: Option<&super::super::WienerNsLrTxSkipGrid>, block: &WienerNsLrSourceBlock, (window, origin_x, origin_y): (CheckedRows<'_, T>, isize, isize), qindex: u32, num_classes: usize, filter_set_index: usize, classify: &mut PcWienerClassifyScratch, cell_subclasses: &'a mut Vec<u8>) -> Result<&'a [u8]> => {
             let tx_skip_grid = tx_skip_grid.ok_or_else(super::lr_pipeline_state_error)?;
             let (params, cell_cols, cell_rows, subclass_table) = self.luma_classify_setup(block, qindex, num_classes, filter_set_index)?;

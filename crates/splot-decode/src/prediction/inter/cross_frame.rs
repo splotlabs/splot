@@ -37,7 +37,6 @@ impl RankedRef {
 }
 
 cf_fn! {
-    #[expect(clippy::too_many_arguments)]
     pub(crate) fn resolve_cdf_load(
         sig: Option<bool>, pref: Option<u8>, disable: Option<bool>, ridx: &[u32], rs: &ReferenceHeaderState,
         qp: u32, oh: i32, avg: bool, avg_ty: u8,

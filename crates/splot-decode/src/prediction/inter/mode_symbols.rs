@@ -67,7 +67,7 @@ impl InterModeSymbols for TileModeSymbols<'_, '_> {
     }
 }
 
-#[expect(clippy::inline_always)]
+#[expect(clippy::inline_always, reason = "runs for each inter block")]
 #[inline(always)]
 pub(crate) fn read_single_ref(
     cdfs: &mut TileCdfSubset,

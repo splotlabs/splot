@@ -324,7 +324,6 @@ impl<T: ReconSample + Send + 'static> PendingFinish<T> {
 }
 
 def_fns! {
-    #[expect(clippy::too_many_arguments)]
     pub(super) fn settle_walk_stage[T: super::frame_tasks::SplitSample](
         be: splot_core::simd::SimdBackend, stage: WalkStage<T>, erase: fn(RefFrameSlot<T>) -> PipelineFrameSlot,
         rows: Option<&super::frame_tasks::DecoderRowScheduler>, pools: &mut RowPools, ring: &mut InflightRing,

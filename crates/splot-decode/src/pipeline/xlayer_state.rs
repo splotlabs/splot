@@ -248,7 +248,6 @@ impl XLayerTable {
         fn missing_active_layer(off: ByteOffset) -> DecodeError => unsupported_at("missing_random_access_frame", off, "decode runtime requires an active extended layer");
         pub(super) fn active(&self, xlayer: ExtendedLayerId, off: ByteOffset) -> Result<&XLayerState> => self.get(xlayer).ok_or_else(|| Self::missing_active_layer(off));
         pub(super) fn active_mut(&mut self, xlayer: ExtendedLayerId, off: ByteOffset) -> Result<&mut XLayerState> => self.get_mut(xlayer).ok_or_else(|| Self::missing_active_layer(off));
-        #[expect(clippy::too_many_arguments)]
         pub(super) fn init_layer(
             &mut self, xlayer_id: ExtendedLayerId, prefix: &[ObuEnvelope<'_>], sequence: SequenceHeader,
             seq_off: ByteOffset, sequence_location: crate::ObuLocation, num_refs: usize,

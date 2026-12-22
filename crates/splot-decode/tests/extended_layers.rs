@@ -3,7 +3,7 @@
 
 //! Multi-extended-layer decode isolation, selection, streaming, resource-budget, and conformance tests.
 
-#![expect(clippy::unwrap_used)]
+#![expect(clippy::unwrap_used, reason = "fails the test")]
 
 mod common;
 #[path = "extended_layers/regenerated.rs"]

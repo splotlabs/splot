@@ -3,7 +3,7 @@
 
 //! End-to-end `splot decode` CLI contract tests.
 
-#![expect(clippy::unwrap_used, clippy::expect_used)]
+#![expect(clippy::unwrap_used, clippy::expect_used, reason = "fails the test")]
 
 use std::path::{Path, PathBuf};
 use std::process::Output;

@@ -184,7 +184,6 @@ impl GeneralIntraBlockModes {
     }
 }
 
-#[expect(clippy::too_many_arguments)]
 fn decode_general_intra_luma_block_mode_with_fsc_context(
     wu: &mut DecodeTileWorkUnit,
     symbols: &mut SymbolDecoder<'_>,
@@ -245,7 +244,6 @@ fn decode_general_intra_luma_block_mode_with_fsc_context(
     Ok(luma)
 }
 
-#[expect(clippy::too_many_arguments)]
 pub(crate) fn decode_general_intra_block_modes_with_fsc_context(
     wu: &mut DecodeTileWorkUnit,
     symbols: &mut SymbolDecoder<'_>,
@@ -411,7 +409,6 @@ fn read_palette_colors_y(
     Ok(colors)
 }
 
-#[expect(clippy::too_many_arguments)]
 pub(crate) fn decode_general_intra_chroma_block_mode(
     wu: &mut DecodeTileWorkUnit,
     symbols: &mut SymbolDecoder<'_>,

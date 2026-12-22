@@ -199,7 +199,6 @@ fn solve_mhccp<const N: usize>(
     })
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn eliminate<const I: usize, const N: usize>(
     c: &mut [[i32; MHCCP_PARAM_COUNT]; MHCCP_PARAM_COUNT],
@@ -338,7 +337,6 @@ struct PlaneLanes<S: Simd> {
 }
 
 impl<S: Simd> PlaneLanes<S> {
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn store8<P: PredictedSample, const WIDE: bool>(
         self,
@@ -384,7 +382,6 @@ fn adapt_lanes<S: Simd>(simd: S, param: i32x8<S>, bits: i32, v: i32x8<S>) -> i32
     })
 }
 
-#[expect(clippy::too_many_arguments)]
 #[inline]
 fn predict_rows<S: Simd, P: PredictedSample, const N: usize, const WIDE: bool>(
     simd: S,

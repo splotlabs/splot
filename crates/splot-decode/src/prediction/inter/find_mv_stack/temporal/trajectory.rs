@@ -337,7 +337,6 @@ impl BandGeometry {
 
 impl<'s> OwnedTrajectoryBand<'s> {
     fms_fns! {
-        #[expect(clippy::too_many_arguments)]
         pub(super) fn new(width8: usize, height8: usize, row_base: usize, row_count: usize, reference_count: usize, step: usize, unit_size8: usize, fields: Option<OwnedTrajectoryFields>, scratch: &'s mut OwnedTrajectoryScratch) -> crate::Result<Self> => {
             let alloc = || crate::DecodeError::from(splot_recon::ReconError::WorkspaceAllocationFailed { plane: splot_recon::PlaneId::Y, context: "inter temporal trajectory band" });
             let geometry = BandGeometry::new((width8, height8), row_base..row_base + row_count, reference_count, step, unit_size8)
@@ -458,7 +457,6 @@ impl TrajectoryBand<'_> {
             }
             Some(reached)
         };
-        #[expect(clippy::too_many_arguments)]
         pub(super) fn observe_projection(&mut self, source: usize, end: Option<usize>, y8: usize, x8: usize, mv: MotionVector, source_to_current: i32, reference_offset: i32, backward: bool) => {
             let (geometry, ro) = (self.geometry, reference_offset.abs());
             if ro > super::MAX_FRAME_DISTANCE || y8 >= geometry.height8 || x8 >= geometry.width8 { return; }

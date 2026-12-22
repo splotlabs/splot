@@ -87,7 +87,6 @@ fn prepare_optflow_deltas<P: ReconSample>(
 }
 
 /// Derives AV2 § 7.13.3.9 optical-flow deltas for each `unit_size` square using `backend`.
-#[expect(clippy::too_many_arguments)]
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn derive_optflow_mv_deltas_into_with<'a, P: ReconSample>(
     backend: SimdBackend,
@@ -115,7 +114,6 @@ pub fn derive_optflow_mv_deltas_into_with<'a, P: ReconSample>(
 }
 
 /// Derives AV2 § 7.13.3.9 optical-flow deltas for each `unit_size` square using `backend` and `kernels`.
-#[expect(clippy::too_many_arguments)]
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn derive_optflow_mv_deltas_into_with_kernels<'a, P: ReconSample>(
     backend: SimdBackend,
@@ -280,7 +278,6 @@ const LAST_LANE: [u8; 16] = [
     14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15,
 ];
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn tile_sums<S: Simd, P: ReconSample, const W: usize, const H: usize>(
     simd: S,
@@ -340,7 +337,6 @@ fn tile_sums<S: Simd, P: ReconSample, const W: usize, const H: usize>(
     units
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn horizontal_gradient<S: Simd, const W: usize>(row: i16x16<S>) -> i16x16<S> {
     let simd = row.simd;
@@ -363,7 +359,6 @@ fn horizontal_gradient<S: Simd, const W: usize>(row: i16x16<S>) -> i16x16<S> {
     })
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn tile_8x8<S: Simd, P: ReconSample>(
     simd: S,
@@ -394,7 +389,6 @@ fn tile_8x8<S: Simd, P: ReconSample>(
     units
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn sample_row<S: Simd, P: ReconSample>(simd: S, pred: &[P], at: usize, max: u16) -> u16x16<S> {
     let at = at.min(pred.len().saturating_sub(16));
@@ -409,7 +403,6 @@ fn sample_row<S: Simd, P: ReconSample>(simd: S, pred: &[P], at: usize, max: u16)
     u16x16::load_array(simd, words.unwrap_or_default()).min(u16x16::splat(simd, max))
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn sample_pair<S: Simd, P: ReconSample>(
     simd: S,
@@ -425,7 +418,6 @@ fn sample_pair<S: Simd, P: ReconSample>(
     row_pair(simd, [first, second]).min(u16x16::splat(simd, max))
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn row_pair<S: Simd, P: ReconSample>(simd: S, [first, second]: [&[P; 8]; 2]) -> u16x16<S> {
     if let (Some(first), Some(second)) = (P::u8_slice(first), P::u8_slice(second)) {
@@ -559,7 +551,6 @@ fn unit_8x8<S: Simd>(
     })
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn unit_sad_8x8<S: Simd>(simd: S, first: &[i16x16<S>; 4], second: &[i16x16<S>; 4]) -> u16 {
     first
@@ -571,7 +562,6 @@ fn unit_sad_8x8<S: Simd>(simd: S, first: &[i16x16<S>; 4], second: &[i16x16<S>; 4
         .reduce_sum()
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn whole_8x8_of<S: Simd>(
     simd: S,
@@ -613,7 +603,6 @@ fn split_rows<S: Simd>(simd: S, pairs: &[i16x16<S>; 4]) -> [i16x8<S>; 8] {
     })
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn pair_sums<S: Simd>(
     simd: S,
@@ -630,7 +619,6 @@ fn pair_sums<S: Simd>(
     )
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn weighted_difference_row<S: Simd, V: SimdInt<S, Element = i16>>(
     left: V,
@@ -681,7 +669,6 @@ macro_rules! gradient_lanes {
     }};
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn gradient_16<S: Simd>(
     near: [i16x16<S>; 2],
@@ -691,7 +678,6 @@ fn gradient_16<S: Simd>(
     gradient_lanes!(i16x16<S>, near, far, round)
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn edge_round<S: Simd>(magnitude: u16x16<S>, edges: u64) -> u16x16<S> {
     mask16x16::from_bitmask(magnitude.simd, edges)
@@ -764,7 +750,6 @@ fn solve_units<S: Simd>(simd: S, sums: &OptflowSums, distances: [i32; 2]) -> [[[
 }
 
 /// The § 7.13.3.22 `Div_Lut` entries at `index`.
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn reciprocal<S: Simd>(index: i32x8<S>) -> i32x8<S> {
     let divisor = (index + 128).to_float::<f32x8<S>>();
@@ -772,7 +757,6 @@ fn reciprocal<S: Simd>(index: i32x8<S>) -> i32x8<S> {
 }
 
 /// `ilog2(value | 1)`; clearing the bit eight below the top keeps the `f32` conversion from rounding up.
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn msb<S: Simd>(value: i32x8<S>) -> i32x8<S> {
     let float = (value & !(value >> 8)).to_float::<f32x8<S>>();
@@ -780,7 +764,6 @@ fn msb<S: Simd>(value: i32x8<S>) -> i32x8<S> {
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-#[allow(clippy::inline_always)]
 #[inline(always)]
 fn rows_8x8_sums<S: Simd>(
     simd: S,
@@ -807,7 +790,6 @@ fn rows_8x8_sums<S: Simd>(
     halves
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn whole_8x8<S: Simd>([top, bottom]: [[i32x8<S>; 5]; 2]) -> [i32; 5] {
     splot_core::simd::lanes_from_fn(
@@ -816,7 +798,6 @@ fn whole_8x8<S: Simd>([top, bottom]: [[i32x8<S>; 5]; 2]) -> [i32; 5] {
     )
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn accumulate_unit_sums<S: Simd>(
     sums: &mut [i32x8<S>; 5],
@@ -884,7 +865,6 @@ mod neon_sums {
     }
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn column_halves<S: Simd>(lanes: i32x8<S>) -> [i32; 2] {
     let (first, second) = lanes.split();
@@ -900,7 +880,6 @@ fn column_halves<S: Simd>(lanes: i32x8<S>) -> [i32; 2] {
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-#[allow(clippy::inline_always)]
 #[inline(always)]
 fn clamped_neighbours<S: Simd, V: SimdBase<S>, const LAST: usize>(
     samples: V,
@@ -914,7 +893,6 @@ fn clamped_neighbours<S: Simd, V: SimdBase<S>, const LAST: usize>(
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-#[allow(clippy::inline_always)]
 #[inline(always)]
 fn row_8x8_gradients<S: Simd, const ROW: usize>(rows: &[i16x8<S>; 8]) -> (i16x8<S>, i16x8<S>) {
     let reversed = rows[ROW].reverse();
@@ -933,7 +911,6 @@ fn row_8x8_gradients<S: Simd, const ROW: usize>(rows: &[i16x8<S>; 8]) -> (i16x8<
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-#[allow(clippy::inline_always)]
 #[inline(always)]
 fn gradient_i16<S: Simd>(
     near: [i16x8<S>; 2],

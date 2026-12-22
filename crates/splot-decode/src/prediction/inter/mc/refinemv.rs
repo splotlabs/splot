@@ -55,7 +55,7 @@ pub(super) fn scaled_area_bounds(
     }
 }
 
-#[expect(clippy::inline_always)]
+#[expect(clippy::inline_always, reason = "runs for each reference area")]
 #[inline(always)]
 pub(super) fn unscaled_area_bounds(
     [x16, y16]: [i32; 2],

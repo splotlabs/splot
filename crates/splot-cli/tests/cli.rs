@@ -3,7 +3,7 @@
 
 //! End-to-end CLI tests against the committed fixtures.
 
-#![expect(clippy::expect_used)]
+#![expect(clippy::expect_used, reason = "fails the test")]
 
 mod common;
 use common::{

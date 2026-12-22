@@ -123,7 +123,6 @@ pub fn refinemv_search_windows_with<T: ReconSample, P: ReconSample>(
 /// [`refinemv_search_windows_with`] using caller-selected `kernels`.
 #[doc(hidden)]
 #[must_use]
-#[expect(clippy::too_many_arguments)]
 #[inline]
 pub fn refinemv_search_windows_with_kernels<T: ReconSample, P: ReconSample>(
     backend: SimdBackend,

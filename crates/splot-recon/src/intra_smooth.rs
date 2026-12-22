@@ -76,7 +76,6 @@ pub fn predict_intra_smooth_rect_into_with<T: ReconSample>(
 }
 
 /// Writes rectangular AV2 §7.13.2.13 smooth prediction into caller storage using `backend` and `kernels`.
-#[expect(clippy::too_many_arguments)]
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_smooth_rect_into_with_kernels<T: ReconSample>(
     backend: SimdBackend,
@@ -319,8 +318,6 @@ fn predict_smooth_fallback<T: ReconSample>(
     );
 }
 
-#[expect(clippy::too_many_arguments)]
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn predict_edges<T: ReconSample>(
     backend: SimdBackend,
@@ -382,7 +379,6 @@ fn above_lanes<T: Copy>(above: &[T], width: usize, lanes: &mut [T; LANE_LEN]) {
     }
 }
 
-#[expect(clippy::too_many_arguments)]
 #[inline(never)]
 fn predict_smooth_lanes(
     backend: SimdBackend,

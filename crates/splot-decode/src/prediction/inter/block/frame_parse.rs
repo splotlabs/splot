@@ -18,7 +18,7 @@ pub(in crate::prediction::inter) struct PausedTile(
     Box<tile::TileParser<splot_core::symbol::SymbolDecoderState>>,
 );
 
-#[expect(clippy::large_enum_variant)]
+#[expect(clippy::large_enum_variant, reason = "callers take it apart at once")]
 pub(in crate::prediction::inter) enum TileParseStep {
     Paused(PausedTile),
     Finished(tile::ParsedTile),
@@ -83,7 +83,6 @@ impl InterFrameParser {
             };
             Ok(OpenTile { params: self.setup.params.clone(), start })
         };
-        #[expect(clippy::too_many_arguments)]
         pub(in crate::prediction::inter) fn parse_chunks_while(
             &mut self, tile: &mut DecodeTileWorkUnit, tile_bytes: &[u8], sequence: &SequenceHeader,
             core: &FrameHeaderCore, previous_segment_ids: Option<&SegmentIdMapHandle>,
@@ -104,7 +103,6 @@ impl InterFrameParser {
                 TileParseStep::Finished(p) => { self.single_parsed = Some(p); Ok(true) }
             }
         };
-        #[expect(clippy::too_many_arguments)]
         pub(crate) fn finish(
             self, work_units: &mut Vec<DecodeTileWorkUnit>, mut records: crate::filters::wienerns_lr::FrameFilterRecords,
             core: Arc<FrameHeaderCore>, disable_across: bool, previous_segment_ids: Option<&SegmentIdMapHandle>,
@@ -147,7 +145,6 @@ impl InterFrameParser {
 
 impl OpenTile {
     inter_fns! {
-        #[expect(clippy::too_many_arguments)]
         pub(in crate::prediction::inter) fn parse_chunks_while(
             self, tile: &mut DecodeTileWorkUnit, tile_bytes: &[u8], sequence: &SequenceHeader,
             core: &FrameHeaderCore, previous_segment_ids: Option<&SegmentIdMapHandle>,
@@ -224,7 +221,6 @@ inter_fns! {
             return Ok(TileParseStep::Paused(PausedTile(Box::new(parser.suspend()))));
         }
     };
-    #[expect(clippy::too_many_arguments)]
     pub(in crate::prediction::inter) fn prepare_scheduled_recon[T: ReconSample](
         reusable: &mut tile::ScheduledTileWorkspace<T>, temporal: &mut Arc<TemporalMvContext>,
         workers: Arc<tile::InterReconScratchPool<T>>,

@@ -197,7 +197,7 @@ fn get_disp_order_hint(
     }
     lsb.checked_add((((max_disp - thresh) >> bits) + 1).checked_shl(bits)?)
 }
-#[expect(clippy::unnecessary_wraps)]
+#[expect(clippy::unnecessary_wraps, reason = "callers return it as their own")]
 pub(super) fn stop_unsupported(core: &mut FrameHeaderCore, feature_id: &'static str) -> Result<()> {
     core.status = FrameHeaderParseStatus::UnsupportedUntilFeature { feature_id };
     Ok(())
