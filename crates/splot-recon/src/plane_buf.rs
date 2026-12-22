@@ -58,10 +58,36 @@ impl<T: ReconSample> PlaneBuf<T> {
     fn extra_blocks(&self, add: usize) -> usize {
         Self::blocks_for(self.len.saturating_add(add)).saturating_sub(self.blocks.len())
     }
+    /// Whether an empty buffer now holds `len` zero samples in storage the allocator zeroed.
     fn try_zeroed(&mut self, len: usize, val: T) -> bool {
-        self.blocks.capacity() == 0
-            && val.to_u16() == 0
-            && matches!(self.grow_samples(len, true), Err(true))
+        let blocks = Self::blocks_for(len);
+        if self.blocks.capacity() != 0 || val.to_u16() != 0 || blocks == 0 {
+            return false;
+        }
+        let Ok(layout) = core::alloc::Layout::array::<Block>(blocks) else {
+            return false;
+        };
+        unsafe {
+            let ptr = std::alloc::alloc_zeroed(layout); // SAFETY: `blocks` is not zero, so the layout has a size.
+            if ptr.is_null() {
+                return false;
+            }
+            #[expect(clippy::cast_ptr_alignment, reason = "allocated with this alignment")]
+            let raw = core::ptr::slice_from_raw_parts_mut(ptr.cast::<Block>(), blocks); // SAFETY: ptr came from alloc_zeroed(layout); splot-copy-ok: adopt zeroed allocation
+            self.blocks = Box::from_raw(raw).into_vec();
+        }
+        self.len = len;
+        true
+    }
+    /// Backs `add` samples after the held ones; the caller writes them before it raises `len`.
+    fn grow(&mut self, add: usize) -> &mut [MaybeUninit<T>] {
+        self.reserve_exact(add);
+        let blocks = self.blocks.len() + self.extra_blocks(add);
+        unsafe {
+            self.blocks.set_len(blocks); // SAFETY: reserve_exact backs these blocks, and a block may stay uninitialized.
+            let tail = self.blocks.as_mut_ptr().cast::<MaybeUninit<T>>();
+            core::slice::from_raw_parts_mut(tail.add(self.len), add) // SAFETY: the blocks hold `len + add` samples.
+        }
     }
     crate::pub_getters! {
         "The held samples." #[must_use] fn as_slice(&self) -> &[T] => self;
@@ -70,46 +96,11 @@ impl<T: ReconSample> PlaneBuf<T> {
         "Empties the buffer; capacity is kept." const fn clear(&mut self) => self.len = 0;
         "Shortens the buffer to `len` samples; capacity is kept." fn truncate(&mut self, len: usize) => self.len = self.len.min(len);
         "Resizes to `len` samples, filling new ones with `value`, reporting allocation failure."
-        fn try_resize(&mut self, len: usize, value: T) -> Result<(), TryReserveError> => { if len > self.len && !self.try_zeroed(len, value) { self.try_reserve_exact(len - self.len)?; if let Ok(tail) = self.grow_samples(len, false) { tail.fill(MaybeUninit::new(value)); } } self.len = len; Ok(()) };
+        fn try_resize(&mut self, len: usize, value: T) -> Result<(), TryReserveError> => { if len > self.len && !self.try_zeroed(len, value) { self.try_reserve_exact(len - self.len)?; } self.resize(len, value); Ok(()) };
         "Resizes to `len` samples, filling new ones with `value`."
-        fn resize(&mut self, len: usize, value: T) => { if len > self.len && !self.try_zeroed(len, value) && let Ok(tail) = self.grow_samples(len, false) { tail.fill(MaybeUninit::new(value)); } self.len = len; };
+        fn resize(&mut self, len: usize, value: T) => { if len > self.len && !self.try_zeroed(len, value) { self.grow(len - self.len).fill(MaybeUninit::new(value)); } self.len = len; };
         "Appends a copy of `samples`."
-        fn append_samples(&mut self, samples: &[T]) => { let len = self.len + samples.len(); if let Ok(tail) = self.grow_samples(len, false) { tail.write_copy_of_slice(samples); } self.len = len; };
-    }
-    fn grow_samples(&mut self, len: usize, zeroed: bool) -> Result<&mut [MaybeUninit<T>], bool> {
-        let blocks = Self::blocks_for(len);
-        let zeroed_layout = if zeroed {
-            if blocks == 0 || self.blocks.capacity() != 0 {
-                return Err(false);
-            }
-            Some(core::alloc::Layout::array::<Block>(blocks).map_err(|_| false)?)
-        } else {
-            if blocks > self.blocks.len() {
-                self.blocks.reserve_exact(blocks - self.blocks.len());
-            }
-            None
-        }; // SAFETY: alloc_zeroed returns valid zeroed Block storage; reserve_exact backs uninitialized blocks.
-        unsafe {
-            if let Some(layout) = zeroed_layout {
-                let ptr = std::alloc::alloc_zeroed(layout);
-                if ptr.is_null() {
-                    return Err(false);
-                }
-                #[expect(clippy::cast_ptr_alignment, reason = "allocated with this alignment")]
-                let raw = core::ptr::slice_from_raw_parts_mut(ptr.cast::<Block>(), blocks); // SAFETY: ptr came from alloc_zeroed(layout); splot-copy-ok: adopt zeroed allocation
-                self.blocks = Box::from_raw(raw).into_vec();
-                return Err(true);
-            }
-            if blocks > self.blocks.len() {
-                self.blocks.set_len(blocks);
-            }
-            let out = self
-                .blocks
-                .as_mut_ptr()
-                .cast::<MaybeUninit<T>>()
-                .add(self.len);
-            Ok(core::slice::from_raw_parts_mut(out, len - self.len)) // SAFETY: reserve_exact guarantees capacity >= blocks >= len.
-        }
+        fn append_samples(&mut self, samples: &[T]) => { self.grow(samples.len()).write_copy_of_slice(samples); self.len += samples.len(); };
     }
 }
 macro_rules! impl_slice_deref {
@@ -184,8 +175,8 @@ impl<T: Copy> LentRows<T> {
 impl_slice_deref!(
     LentRows,
     Copy,
-    |self| unsafe { core::slice::from_raw_parts(self.samples.as_ptr(), self.len) }, // SAFETY: `lend`'s caller keeps the `len` samples live and exclusive to this value, and `&self` shares them.
-    |self| unsafe { core::slice::from_raw_parts_mut(self.samples.as_ptr(), self.len) } // SAFETY: `lend`'s caller keeps the `len` samples live and exclusive to this value, and `&mut self` is unique.
+    |self| unsafe { core::slice::from_raw_parts(self.samples.as_ptr(), self.len) }, // SAFETY: `lend`'s caller keeps the `len` samples live and exclusive to this value, as `PlaneSamples` does for its own rows, and `&self` shares them.
+    |self| unsafe { core::slice::from_raw_parts_mut(self.samples.as_ptr(), self.len) } // SAFETY: `lend`'s caller keeps the `len` samples live and exclusive to this value, as `PlaneSamples` does for its own rows, and `&mut self` is unique.
 );
 impl<T> fmt::Debug for LentRows<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -193,6 +184,10 @@ impl<T> fmt::Debug for LentRows<T> {
     }
 }
 
+/// Coded rows and the buffer that holds them.
+///
+/// `rows` points into `owned`, or into a lender's allocation while `owned` has none. Every
+/// method that may move the blocks of `owned` or reach them directly replaces `rows` before it returns.
 pub(crate) struct PlaneSamples<T: 'static> {
     rows: LentRows<T>,
     owned: PlaneBuf<T>,
@@ -239,24 +234,27 @@ impl<T: ReconSample> PlaneSamples<T> {
         self.rows = Self::coded_rows(&mut self.owned, origin, len);
         res
     }
+    /// The backing from `lead` on, with its length; the coded rows become `len` samples from
+    /// `origin` in it. `None` when they do not fit.
     pub(crate) fn backing_mut_for_publication(
         &mut self,
         lead: usize,
         origin: usize,
         len: usize,
-    ) -> (NonNull<T>, usize) {
+    ) -> Option<(NonNull<T>, usize)> {
         let slice = if self.owned.capacity() == 0 {
             &mut self.rows[..]
         } else {
-            &mut self.owned[lead..]
+            self.owned.get_mut(lead..)?
         };
         let total = slice.len();
-        debug_assert!(origin.saturating_add(len) <= total);
-        let base = NonNull::from(slice).cast::<T>();
-        if let Some(samples) = NonNull::new(base.as_ptr().wrapping_add(origin)) {
-            (self.rows.samples, self.rows.len) = (samples, len);
+        if origin.checked_add(len)? > total {
+            return None;
         }
-        (base, total)
+        let base = NonNull::from(slice).cast::<T>();
+        self.rows.samples = NonNull::new(base.as_ptr().wrapping_add(origin))?;
+        self.rows.len = len;
+        Some((base, total))
     }
     pub(crate) fn lent(rows: LentRows<T>) -> Self {
         Self {

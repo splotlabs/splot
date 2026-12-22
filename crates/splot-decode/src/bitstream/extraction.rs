@@ -31,6 +31,7 @@ pub_enums! {
     /// Why the decoder cannot establish the requested output.
     #[derive(Debug, thiserror::Error)]
     #[non_exhaustive]
+    #[expect(missing_docs, reason = "each variant's error message describes it")]
     pub enum ExtractionError {
         #[error("The caller cancelled the replay.")] Cancelled,
         #[error("The input exceeds the replay limit.")] Limit,
@@ -56,8 +57,20 @@ pub_structs! {
     #[derive(Debug, Clone, PartialEq, Eq)]
     #[non_exhaustive]
     pub struct OutputUnit {
-        pub index: usize, pub payload: std::ops::Range<u64>, pub pts: Option<u64>,
-        pub coded: u64, pub display: u64, pub sequence: u64, pub content_interpretation: Option<u64>,
+        /// Zero-based index of the unit in the source.
+        pub index: usize,
+        /// Byte range of the length-prefixed OBUs, without the IVF record header.
+        pub payload: std::ops::Range<u64>,
+        /// Timestamp of the IVF record; `None` for a raw Annex B source.
+        pub pts: Option<u64>,
+        /// Offset of the OBU header that starts the coded frame.
+        pub coded: u64,
+        /// Offset of the OBU header that shows the frame; equal to `coded` for a direct output.
+        pub display: u64,
+        /// Offset of the active sequence header, which can be in an earlier unit.
+        pub sequence: u64,
+        /// Offset of the content interpretation OBU in effect; `None` when there is none.
+        pub content_interpretation: Option<u64>,
         /// Coded offsets from the active reference map. A candidate need not supply pixels.
         pub candidates: Vec<u64>,
         /// This closed-loop key activates a sequence header in this unit.
@@ -66,7 +79,12 @@ pub_structs! {
     /// Evidence through a selected output in the original stream.
     #[derive(Debug)]
     pub struct OutputEvidence {
-        pub units: Vec<OutputUnit>, pub ivf: Option<IvfHeader>, pub target: Picture,
+        /// Units from the start of the source through the selected output, in stream order.
+        pub units: Vec<OutputUnit>,
+        /// File header of an IVF source; `None` for a raw Annex B source.
+        pub ivf: Option<IvfHeader>,
+        /// Decoded picture of the selected output.
+        pub target: Picture,
         /// Index in `units` of the verified independent start for the selected output.
         pub verified_start: usize,
     }

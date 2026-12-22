@@ -362,12 +362,12 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
         (DecodeOutputFormat::Raw, Some(p)) if cfg!(unix) && p == Path::new("/dev/null") => ctx
             .decode_discard_reader(input, options)
             .map_err(RunError::Decode),
-        (DecodeOutputFormat::Raw, Some(p)) => {
-            publish_output(p, 1, &options, |w, o| ctx.decode_raw_reader(input, o, w))
-        }
-        (DecodeOutputFormat::Y4m, Some(p)) => {
-            publish_output(p, 0, &options, |w, o| ctx.decode_y4m_reader(input, o, w))
-        }
+        (DecodeOutputFormat::Raw, Some(p)) => publish_output(p, Artifact::Raw, &options, |w, o| {
+            ctx.decode_raw_reader(input, o, w)
+        }),
+        (DecodeOutputFormat::Y4m, Some(p)) => publish_output(p, Artifact::Y4m, &options, |w, o| {
+            ctx.decode_y4m_reader(input, o, w)
+        }),
         (DecodeOutputFormat::Y4m | DecodeOutputFormat::Raw, None) => {
             anyhow::bail!("decode output target was not resolved")
         }
@@ -439,35 +439,56 @@ impl From<OutputFileError> for RunError {
     }
 }
 
-fn artifact_op(a: usize, op: usize) -> &'static str {
-    const OPS: [[&str; 8]; 2] = [
-        [
-            "write_y4m_stream",
-            "resolve_y4m_output_path",
-            "create_y4m_temp_file",
-            "write_y4m_temp_file",
-            "flush_y4m_temp_file",
-            "sync_y4m_temp_file",
-            "rename_y4m_output",
-            "cleanup_y4m_temp_file",
-        ],
-        [
-            "write_raw_stream",
-            "resolve_raw_output_path",
-            "create_raw_temp_file",
-            "write_raw_temp_file",
-            "flush_raw_temp_file",
-            "sync_raw_temp_file",
-            "rename_raw_output",
-            "cleanup_raw_temp_file",
-        ],
-    ];
-    OPS[a][op]
+/// The kind of samples an output file holds.
+#[derive(Clone, Copy)]
+enum Artifact {
+    Y4m,
+    Raw,
+}
+
+/// One operation on an output file.
+#[derive(Clone, Copy)]
+enum Step {
+    WriteStream,
+    ResolvePath,
+    CreateTemp,
+    WriteTemp,
+    FlushTemp,
+    SyncTemp,
+    Rename,
+    CleanupTemp,
+}
+
+impl Artifact {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Y4m => "Y4M",
+            Self::Raw => "raw",
+        }
+    }
+
+    const fn error(self, step: Step, source: io::Error) -> OutputFileError {
+        let (y4m, raw) = match step {
+            Step::WriteStream => ("write_y4m_stream", "write_raw_stream"),
+            Step::ResolvePath => ("resolve_y4m_output_path", "resolve_raw_output_path"),
+            Step::CreateTemp => ("create_y4m_temp_file", "create_raw_temp_file"),
+            Step::WriteTemp => ("write_y4m_temp_file", "write_raw_temp_file"),
+            Step::FlushTemp => ("flush_y4m_temp_file", "flush_raw_temp_file"),
+            Step::SyncTemp => ("sync_y4m_temp_file", "sync_raw_temp_file"),
+            Step::Rename => ("rename_y4m_output", "rename_raw_output"),
+            Step::CleanupTemp => ("cleanup_y4m_temp_file", "cleanup_raw_temp_file"),
+        };
+        let operation = match self {
+            Self::Y4m => y4m,
+            Self::Raw => raw,
+        };
+        OutputFileError { operation, source }
+    }
 }
 
 fn publish_output(
     path: &Path,
-    artifact: usize,
+    artifact: Artifact,
     options: &DecodeOptions,
     write: impl FnOnce(
         &mut (dyn io::Write + Send),
@@ -497,7 +518,7 @@ pub(super) fn publish_composite(
 ) -> Result<()> {
     publish_output_with(
         path,
-        1,
+        Artifact::Raw,
         |w, _| write(w),
         |e| {
             e.chain().any(|c| {
@@ -510,7 +531,7 @@ pub(super) fn publish_composite(
 
 fn publish_output_with<E: From<OutputFileError>>(
     path: &Path,
-    artifact: usize,
+    artifact: Artifact,
     write: impl FnOnce(&mut (dyn io::Write + Send), bool) -> Result<(), E>,
     ignore_err: impl FnOnce(&E) -> bool,
 ) -> Result<(), E> {
@@ -522,18 +543,18 @@ fn publish_output_with<E: From<OutputFileError>>(
         let f = OpenOptions::new()
             .write(true)
             .open(path)
-            .map_err(|s| output_io(artifact_op(artifact, 0), s))?;
+            .map_err(|s| artifact.error(Step::WriteStream, s))?;
         return write_stream_output(f, artifact, write, ignore_err);
     }
     let resolved = (existing.is_some() || path.is_symlink())
         .then(|| fs::canonicalize(path))
         .transpose()
-        .map_err(|s| output_io(artifact_op(artifact, 1), s))?;
+        .map_err(|s| artifact.error(Step::ResolvePath, s))?;
     let path = resolved.as_deref().unwrap_or(path);
     let final_name = path.file_name().filter(|n| !n.is_empty()).ok_or_else(|| {
-        let label = ["Y4M", "raw"][artifact];
-        output_io(
-            artifact_op(artifact, 1),
+        let label = artifact.label();
+        artifact.error(
+            Step::ResolvePath,
             io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("{label} output path must include a file name"),
@@ -567,17 +588,16 @@ struct AtomicOutput<'a> {
     parent: &'a Path,
     final_name: &'a OsStr,
     permissions: Option<fs::Permissions>,
-    artifact: usize,
+    artifact: Artifact,
     temp: Option<(BufWriter<File>, PathBuf)>,
     write_error: Option<OutputFileError>,
 }
 
 impl AtomicOutput<'_> {
     fn create_temp(&self) -> Result<(BufWriter<File>, PathBuf), OutputFileError> {
-        let (nonce, (temp_label, path_name)) = (
-            OUTPUT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed),
-            [("y4m", "Y4M"), ("raw", "raw")][self.artifact],
-        );
+        let nonce = OUTPUT_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let label = self.artifact.label();
+        let temp_label = label.to_ascii_lowercase();
         let mut last_collision = None;
         for attempt in 0..64 {
             let name: OsString = format!(
@@ -594,21 +614,21 @@ impl AtomicOutput<'_> {
                     if let Some(permissions) = self.permissions.clone()
                         && let Err(s) = f.set_permissions(permissions)
                     {
-                        let err = output_io(artifact_op(self.artifact, 2), s);
+                        let err = self.artifact.error(Step::CreateTemp, s);
                         return Err(cleanup_temp_file(&path, self.artifact, err));
                     }
                     return Ok((BufWriter::new(f), path));
                 }
                 Err(s) if s.kind() == io::ErrorKind::AlreadyExists => last_collision = Some(s),
-                Err(s) => return Err(output_io(artifact_op(self.artifact, 2), s)),
+                Err(s) => return Err(self.artifact.error(Step::CreateTemp, s)),
             }
         }
-        Err(output_io(
-            artifact_op(self.artifact, 2),
+        Err(self.artifact.error(
+            Step::CreateTemp,
             last_collision.unwrap_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::AlreadyExists,
-                    format!("could not allocate a unique {path_name} temporary output name"),
+                    format!("could not allocate a unique {label} temporary output name"),
                 )
             }),
         ))
@@ -622,12 +642,12 @@ impl AtomicOutput<'_> {
     }
     fn io_op<T>(
         &mut self,
-        op_idx: usize,
+        step: Step,
         f: impl FnOnce(&mut BufWriter<File>) -> io::Result<T>,
     ) -> io::Result<T> {
-        let op = artifact_op(self.artifact, op_idx);
+        let artifact = self.artifact;
         self.open()
-            .and_then(|w| f(w).map_err(|s| output_io(op, s)))
+            .and_then(|w| f(w).map_err(|s| artifact.error(step, s)))
             .map_err(|err| {
                 let msg = err.to_string();
                 self.write_error = Some(err);
@@ -641,16 +661,16 @@ impl AtomicOutput<'_> {
         };
         let res = file
             .flush()
-            .map_err(|s| output_io(artifact_op(self.artifact, 4), s))
+            .map_err(|s| self.artifact.error(Step::FlushTemp, s))
             .and_then(|()| {
                 file.get_ref()
                     .sync_all()
-                    .map_err(|s| output_io(artifact_op(self.artifact, 5), s))
+                    .map_err(|s| self.artifact.error(Step::SyncTemp, s))
             });
         drop(file);
         res.and_then(|()| {
             fs::rename(&path, self.parent.join(self.final_name))
-                .map_err(|s| output_io(artifact_op(self.artifact, 6), s))
+                .map_err(|s| self.artifact.error(Step::Rename, s))
         })
         .map_err(|e| cleanup_temp_file(&path, self.artifact, e))?;
         if let Ok(dir) = File::open(self.parent) {
@@ -662,23 +682,23 @@ impl AtomicOutput<'_> {
 
 impl io::Write for AtomicOutput<'_> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.io_op(3, |f| f.write(bytes))
+        self.io_op(Step::WriteTemp, |f| f.write(bytes))
     }
     fn flush(&mut self) -> io::Result<()> {
-        self.io_op(4, io::Write::flush)
+        self.io_op(Step::FlushTemp, io::Write::flush)
     }
 }
 
 fn write_stream_output<E: From<OutputFileError>>(
     output: impl io::Write + Send,
-    artifact: usize,
+    artifact: Artifact,
     write: impl FnOnce(&mut (dyn io::Write + Send), bool) -> Result<(), E>,
     ignore_err: impl FnOnce(&E) -> bool,
 ) -> Result<(), E> {
     let mut out = BufWriter::new(output);
     match write(&mut out, false).and_then(|()| {
         out.flush()
-            .map_err(|s| E::from(output_io(artifact_op(artifact, 0), s)))
+            .map_err(|s| E::from(artifact.error(Step::WriteStream, s)))
     }) {
         Err(e) if ignore_err(&e) => Ok(()),
         r => r,
@@ -689,16 +709,12 @@ fn is_stdout_path(path: &Path) -> bool {
     matches!(path.to_str(), Some("-" | "/dev/stdout"))
 }
 
-fn cleanup_temp_file<E: From<OutputFileError>>(path: &Path, a: usize, err: E) -> E {
+fn cleanup_temp_file<E: From<OutputFileError>>(path: &Path, artifact: Artifact, err: E) -> E {
     match fs::remove_file(path) {
         Ok(()) => err,
         Err(s) if s.kind() == io::ErrorKind::NotFound => err,
-        Err(s) => output_io(artifact_op(a, 7), s).into(),
+        Err(s) => artifact.error(Step::CleanupTemp, s).into(),
     }
-}
-
-fn output_io(operation: &'static str, source: io::Error) -> OutputFileError {
-    OutputFileError { operation, source }
 }
 
 pub(super) fn read_external_atlases(paths: &[PathBuf]) -> Result<ExternalAtlases> {

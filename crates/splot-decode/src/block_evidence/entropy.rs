@@ -22,7 +22,12 @@ pub_enums! {
     /// An entropy observation scope within the selected coded frame.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     #[non_exhaustive]
-    pub enum BlockEntropyScope { Block(BlockEvidenceId), Transform(BlockTransformId) }
+    pub enum BlockEntropyScope {
+        /// Reads of one coding block, without its parent partition.
+        Block(BlockEvidenceId),
+        /// Coefficient reads of one transform, without the transform partition syntax.
+        Transform(BlockTransformId),
+    }
 }
 impl BlockEntropyScope {
     fn block(self) -> BlockEvidenceId {
@@ -37,8 +42,13 @@ pub_structs! {
     #[derive(Debug)]
     #[non_exhaustive]
     pub struct BlockEntropyEvidence {
-        pub scope: BlockEntropyScope, pub tile_payload_bytes: u64,
-        pub symbols: Vec<EntropySymbol>, pub end_ordinal: u64,
+        pub scope: BlockEntropyScope,
+        /// Size of the tile payload that contains the scope.
+        pub tile_payload_bytes: u64,
+        /// Reads in decode order, from the requested start ordinal.
+        pub symbols: Vec<EntropySymbol>,
+        /// Exclusive end ordinal of the scope, also when the budget left out some symbols.
+        pub end_ordinal: u64,
         stopped: Option<EntropyCaptureStop>,
     }
 }
