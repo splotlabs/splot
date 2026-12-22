@@ -5,12 +5,15 @@ use std::sync::Arc;
 
 use splot_core::symbol::{EntropyCaptureStop, EntropyObserver};
 pub use splot_core::symbol::{
-    EntropyCdf, EntropyCoding, EntropyState, EntropySymbol, EntropySyntax,
+    EntropyCdf, EntropyCoding, EntropyCost, EntropyCosts, EntropyState, EntropySymbol,
+    EntropySyntax,
 };
 use splot_core::tables::conversion::{TX_HEIGHT, TX_WIDTH};
 use splot_recon::{PlaneId, PlaneRect};
 
-use super::{BlockEvidenceId, BlockEvidenceStatus, BlockEvidenceTile, BlockTransformId};
+use super::{
+    BlockEvidenceData, BlockEvidenceId, BlockEvidenceStatus, BlockEvidenceTile, BlockTransformId,
+};
 use crate::bitstream::tile_payload::DecodeBlockFrontier;
 
 /// The AV2 revision for captured entropy operations.
@@ -83,6 +86,10 @@ impl BlockEvidenceTile<'_> {
         frontier: &DecodeBlockFrontier,
     ) -> Option<(BlockEntropyScope, EntropyObserver)> {
         let state = &self.recorder.state;
+        if state.request.entropy_costs {
+            let scope = BlockEntropyScope::Block(self.block_id(frontier)?);
+            return Some((scope, EntropyObserver::new(0, 0, || false)));
+        }
         let scope = state.request.entropy?;
         if scope.block().tile != self.tile || self.block_id(frontier)? != scope.block() {
             return None;
@@ -104,6 +111,11 @@ impl BlockEvidenceTile<'_> {
         observer: EntropyObserver,
     ) {
         let capture = observer.into_capture();
+        if self.recorder.state.request.entropy_costs {
+            let block = scope.block();
+            let costs = BlockEvidenceData::EntropyCosts(capture.costs);
+            return self.record(block, None, block.coded, costs);
+        }
         if matches!(scope, BlockEntropyScope::Transform(_)) && capture.end_ordinal == 0 {
             return;
         }
