@@ -644,6 +644,8 @@ impl RunCtx<'_, '_> {
             XLayerTable::apply_non_global_prefix(prefix, xlayer, &layer.sequence, &mut layer.output_effect_state, &mut layer.film_grain_slots)?;
             let first_in_tu = layer.begin_coded_picture();
             layer.scheduler.prepare_for_frame(kind, first_in_tu, self.newly);
+            if self.charge_batch()? { return Ok(true); }
+            let layer = self.xlayers.active_mut(xlayer, env.offset)?;
             layer.reference.prepare_for_frame(kind, first_in_tu);
             let oh_bits = layer.sequence.inter.as_ref().map_or(0, |iv| iv.order_hint_bits);
             let core = with_sample!(layer.sequence, T, {
