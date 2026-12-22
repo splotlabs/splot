@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
+use crate::KernelSelection;
 use crate::error::ReconError;
 use subpel_predict_block_compound_average_fast_validated_strided_into_with as fast_avg;
 use subpel_predict_block_compound_average_strided_into_with as avg_into;
@@ -93,7 +94,15 @@ fn pred_comp<T: ReconSample>(
 ) -> Result<Vec<i32>> {
     validate_subpel_params(prm)?;
     let mut out = vec![0; prm.w * prm.h];
-    comp_into(crate::test_backend(), view, prm, None, &mut out, prm.w)?;
+    comp_into(
+        crate::test_backend(),
+        KernelSelection::default(),
+        view,
+        prm,
+        None,
+        &mut out,
+        prm.w,
+    )?;
     Ok(out)
 }
 
@@ -309,7 +318,16 @@ fn strided_published_vertical_only_and_u8_paths_match_oracle() {
         );
         strided_into(be, &uview, &prm, &mut exp, st).unwrap();
         strided_into(be, &uview, &prm, &mut act, st).unwrap();
-        comp_into(be, &uview, &prm, None, &mut comp, bw).unwrap();
+        comp_into(
+            be,
+            KernelSelection::default(),
+            &uview,
+            &prm,
+            None,
+            &mut comp,
+            bw,
+        )
+        .unwrap();
         assert_eq!(comp, reference_subpel_compound(&wide, 80, 72, &prm));
         for row in 0..bh {
             let er = &exp[row * st..row * st + bw];
@@ -333,6 +351,7 @@ fn strided_published_vertical_only_and_u8_paths_match_oracle() {
 
 #[test]
 fn compound_and_validation_match_oracle() {
+    let ks = KernelSelection::default();
     let be = crate::test_backend();
     let s16: Vec<u16> = (0..1152)
         .map(|i| ((i * 73 + (i / 48) * 29) % 1024) as u16)
@@ -357,7 +376,7 @@ fn compound_and_validation_match_oracle() {
     assert!(strided_into(be, &v8, &p4, &mut [0u8; 32], 3).is_err());
     assert!(strided_into(be, &v8, &p4, &mut [0u8; 15], 4).is_err());
     assert!(subpel_predict_block_into_with(be, &v16, &p4, &mut [0u16; 15]).is_err());
-    assert!(comp_into(be, &v16, &p4, None, &mut [0i32; 64], 3).is_err());
+    assert!(comp_into(be, ks, &v16, &p4, None, &mut [0i32; 64], 3).is_err());
     assert!(
         PlaneSlice::from_contiguous(&s16[..15], 4, 4).is_err()
             && PlaneSlice::from_contiguous(&s16[..0], 0, 4).is_err()
@@ -404,7 +423,7 @@ fn compound_and_validation_match_oracle() {
             };
             let pred1 = reference_subpel_compound(&s16, 48, 24, &prm);
             let mut c10_n = vec![0i16; bw * bh];
-            comp_into(be, &v16, &prm, None, &mut c10_n, bw).unwrap();
+            comp_into(be, ks, &v16, &prm, None, &mut c10_n, bw).unwrap();
             assert!(
                 c10_n
                     .iter()
@@ -415,7 +434,7 @@ fn compound_and_validation_match_oracle() {
                 bit_depth: BitDepth::Eight,
                 ..prm
             };
-            assert!(comp_into(be, &v16, &p8_bad, None, &mut c10_n, bw).is_err());
+            assert!(comp_into(be, ks, &v16, &p8_bad, None, &mut c10_n, bw).is_err());
             let p8 = SubpelPredictParams {
                 bit_depth: BitDepth::Eight,
                 ..prm
@@ -432,10 +451,10 @@ fn compound_and_validation_match_oracle() {
                     vec![u8::MAX; st * bh],
                     vec![u8::MAX; st * bh],
                 );
-                avg_into(be, &v16, &prm, &pred0, wt, None, &mut o16, st).unwrap();
-                avg_into(be, &v16, &prm, &pred0_10_n, wt, None, &mut o16_n, st).unwrap();
-                avg_into(be, &v8, &p8, &pred0, wt, None, &mut o8a, st).unwrap();
-                avg_into(be, &v8, &p8, &pred0_n, wt, None, &mut o8n, st).unwrap();
+                avg_into(be, ks, &v16, &prm, &pred0, wt, None, &mut o16, st).unwrap();
+                avg_into(be, ks, &v16, &prm, &pred0_10_n, wt, None, &mut o16_n, st).unwrap();
+                avg_into(be, ks, &v8, &p8, &pred0, wt, None, &mut o8a, st).unwrap();
+                avg_into(be, ks, &v8, &p8, &pred0_n, wt, None, &mut o8n, st).unwrap();
                 for row in 0..bh {
                     assert_eq!(
                         &o16[row * st..row * st + bw],
@@ -498,8 +517,8 @@ fn compound_and_validation_match_oracle() {
         12,
     )
     .unwrap();
-    assert!(fast_avg(be, &v16, &p0, &v16, &p1, 12, &mut o16, 19).unwrap());
-    assert!(fast_avg(be, &v8, &p0b, &v8, &p1b, 12, &mut o8, 19).unwrap());
+    assert!(fast_avg(be, ks, &v16, &p0, &v16, &p1, 12, &mut o16, 19).unwrap());
+    assert!(fast_avg(be, ks, &v8, &p0b, &v8, &p1b, 12, &mut o8, 19).unwrap());
     for row in 0..8 {
         assert_eq!(&o16[row * 19..row * 19 + 16], &w16[row * 16..row * 16 + 16]);
         assert!(
@@ -511,7 +530,7 @@ fn compound_and_validation_match_oracle() {
     }
     let bad = SubpelPredictParams { step_x: 1100, ..p0 };
     assert_eq!(
-        fast_avg(be, &v16, &p0, &v16, &bad, 8, &mut o16, 19),
+        fast_avg(be, ks, &v16, &p0, &v16, &bad, 8, &mut o16, 19),
         Ok(false)
     );
 }

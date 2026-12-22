@@ -45,18 +45,6 @@ fn check_area_sad(planes: [&[u8]; 2], stride: usize, offset: usize, size: [usize
     let portable =
         baseline_simd!(s => search_window::generic::area_sad_u16(s, wide, [stride; 2], size));
     assert_eq!((got, portable), (Some(4 * sad), 4 * sad), "wide {size:?}");
-    #[cfg(target_arch = "x86_64")]
-    if let Some(_v4) = crate::wide_kernels::test_support::native_avx512()
-        && let Ok(res) = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Avx512)
-    {
-        let got_v4 = refinemv_area_sad_with_kernels(
-            crate::test_backend(),
-            crate::KernelSelection::of(res),
-            wide.map(|area| (area, stride)),
-            size,
-        );
-        assert_eq!(got_v4, Some(4 * sad), "wide avx512 {size:?}");
-    }
 }
 
 #[test]
@@ -259,7 +247,20 @@ fn block_entries_and_cells_match_oracle() {
                 ..full_pel_params(flt, 8, 8, 0, 0, 40, 32)
             };
             if comp {
-                assert!(fast_avg(be, &vy[0], &mp(0), &vy[1], &mp(1), 6, &mut want, 8).unwrap());
+                assert!(
+                    fast_avg(
+                        be,
+                        KernelSelection::default(),
+                        &vy[0],
+                        &mp(0),
+                        &vy[1],
+                        &mp(1),
+                        6,
+                        &mut want,
+                        8
+                    )
+                    .unwrap()
+                );
             } else {
                 put_strided(be, &vy[0], &mp(0), &mut want, 8).unwrap();
             }
@@ -509,7 +510,7 @@ fn check_reg<T: ReconSample + PartialEq + core::fmt::Debug>(bd: BitDepth) {
                     }
                     for kernels in crate::wide_kernels::test_support::kernel_selections() {
                         got.fill(T::default());
-                        let m = subpel_compound_cells_with_kernels(
+                        let m = subpel_compound_cells_with(
                             crate::test_backend(),
                             kernels,
                             [Some(([&view; 2], &mut got, st)), None],

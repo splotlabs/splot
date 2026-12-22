@@ -155,11 +155,9 @@ mod y4m;
 
 pub use atlas_blend::{AtlasAlphaRow, AtlasSample};
 pub use blend_mask::{
-    blend_diff_weighted_i16_with, blend_diff_weighted_u8_with, blend_diff_weighted_u8_with_kernels,
-    blend_diff_weighted_wide_with, blend_diff_weighted_wide_with_kernels,
+    blend_diff_weighted_i16_with, blend_diff_weighted_u8_with, blend_diff_weighted_wide_with,
     blend_mask_strided_i16_with, blend_mask_strided_u8_with, blend_mask_strided_wide_with,
-    blend_mask_u8_with, blend_mask_u8_with_kernels, blend_mask_wide_with,
-    blend_mask_wide_with_kernels,
+    blend_mask_u8_with, blend_mask_wide_with,
 };
 pub use ccso_filter::{
     CCSO_LUT_LEN, CCSO_OFFSET, CcsoLuma, CcsoProbe, CcsoRowConfig, CcsoSample, CcsoUnitPlanes,
@@ -261,8 +259,7 @@ pub use loop_restoration::{
     LoopRestorationSourceSample,
 };
 pub use optflow::{
-    OptflowScratch, OptflowSums, derive_optflow_mv_deltas_into_with,
-    derive_optflow_mv_deltas_into_with_kernels, optflow_unit_8x8_with,
+    OptflowScratch, OptflowSums, derive_optflow_mv_deltas_into_with, optflow_unit_8x8_with,
     optflow_unit_8x8_with_kernels, optflow_unit_delta, solve_optflow_units_with,
 };
 pub use pc_wiener::{
@@ -293,16 +290,12 @@ pub use subpel_mc::{
     BilinearOverlapCarry, COMPOUND_BIAS_10BIT, CellPlacement, CompoundCells, CompoundPredictor,
     HorizontalFilter, InterpolationFilter, REFINEMV_NEIGHBORS, REFINEMV_SEARCH_AREA, SearchPlane,
     SubpelPredictParams, UnscaledPut, bilinear_area_with, cells_inside, refinemv_area_sad_with,
-    refinemv_area_sad_with_kernels, refinemv_search_windows_with,
-    refinemv_search_windows_with_kernels, refinemv_window_centre_with, subpel_compound_block_with,
-    subpel_compound_cells_with, subpel_compound_cells_with_kernels,
+    refinemv_search_windows_with, refinemv_search_windows_with_kernels,
+    refinemv_window_centre_with, subpel_compound_block_with, subpel_compound_cells_with,
     subpel_predict_bilinear_u8_with,
     subpel_predict_block_compound_average_fast_validated_strided_into_with,
-    subpel_predict_block_compound_average_fast_validated_strided_into_with_kernels,
     subpel_predict_block_compound_average_strided_into_with,
-    subpel_predict_block_compound_average_strided_into_with_kernels,
-    subpel_predict_block_compound_intermediate_into_with,
-    subpel_predict_block_compound_intermediate_into_with_kernels, subpel_predict_block_into_with,
+    subpel_predict_block_compound_intermediate_into_with, subpel_predict_block_into_with,
     subpel_predict_block_strided_into_with, subpel_predict_block_strided_into_with_kernels,
     subpel_put_block_with,
 };

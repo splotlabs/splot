@@ -9,9 +9,9 @@ use splot_recon::{
     PreparedWarpPrediction, ReconError, ReconSample, SubpelPredictParams, UnscaledPut,
     WARPED_BLOCK_SIZE, WarpPredictBlockParams, WarpShear, ext_warp_predict_block_with,
     refinemv_window_centre_with,
-    subpel_predict_block_compound_average_fast_validated_strided_into_with_kernels,
-    subpel_predict_block_compound_average_strided_into_with_kernels,
-    subpel_predict_block_compound_intermediate_into_with_kernels,
+    subpel_predict_block_compound_average_fast_validated_strided_into_with,
+    subpel_predict_block_compound_average_strided_into_with,
+    subpel_predict_block_compound_intermediate_into_with,
     subpel_predict_block_strided_into_with_kernels, subpel_put_block_with,
 };
 
@@ -413,7 +413,7 @@ mc_fns! {
         cwp_weight: i16, pred0_scratch: Pred0Scratch<'_>, intermediate_scratch: Option<&mut [i16]>,
         output: &mut [T], output_stride: usize,
     ) -> splot_recon::Result<()> => {
-        if subpel_predict_block_compound_average_fast_validated_strided_into_with_kernels(
+        if subpel_predict_block_compound_average_fast_validated_strided_into_with(
             backend, kernels, first, &params[0], second, &params[1], cwp_weight, output, output_stride,
         )? { return Ok(()); }
         predict_compound_average_slow(backend, kernels, [first, second], params, cwp_weight, pred0_scratch, intermediate_scratch, output, output_stride)
@@ -430,8 +430,8 @@ mc_fns! {
         macro_rules! run {
             ($pred0:expr) => {{
                 let p0 = $pred0;
-                subpel_predict_block_compound_intermediate_into_with_kernels(backend, kernels, first, &params[0], intermediate_scratch.as_deref_mut(), p0, params[0].w)?;
-                subpel_predict_block_compound_average_strided_into_with_kernels(backend, kernels, second, &params[1], p0, cwp_weight, intermediate_scratch, output, output_stride)
+                subpel_predict_block_compound_intermediate_into_with(backend, kernels, first, &params[0], intermediate_scratch.as_deref_mut(), p0, params[0].w)?;
+                subpel_predict_block_compound_average_strided_into_with(backend, kernels, second, &params[1], p0, cwp_weight, intermediate_scratch, output, output_stride)
             }};
         }
         match pred0_scratch {
@@ -482,7 +482,7 @@ mc_fns! {
                 None => reference.plane_view(plane, compound_last_row(scaling.start_y, scaling.step_y, bh, scaling.last_y), offset)?,
             };
             let params = scaling.subpel_params(interp, bw, bh, bd);
-            subpel_predict_block_compound_intermediate_into_with_kernels(backend, kernels, view, &params, None, samples, bw)?;
+            subpel_predict_block_compound_intermediate_into_with(backend, kernels, view, &params, None, samples, bw)?;
             return Ok(scaling);
         };
         let view = warp_plane_view(reference, plane, (px, py, bw, bh), warp, (sx, sy), scaling, offset)?;

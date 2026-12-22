@@ -63,7 +63,7 @@ helpers! {
             Depth::Narrow => {
                 let n = preds.each_ref().map(|p| p.iter().map(|&v| v as i16).collect::<Vec<_>>());
                 let mut out = vec![0u8; len];
-                splot_recon::blend_mask_u8_with(b, &mut out, stride, [&n[0], &n[1]], mask, (w, h));
+                splot_recon::blend_mask_u8_with(b, splot_recon::KernelSelection::default(), &mut out, stride, [&n[0], &n[1]], mask, (w, h));
                 out.into_iter().map(u16::from).collect()
             }
             Depth::NarrowTen => {
@@ -74,12 +74,12 @@ helpers! {
             }
             Depth::WideEight => {
                 let mut out = vec![0u8; len];
-                splot_recon::blend_mask_wide_with(b, &mut out, stride, refs, mask, (w, h), BitDepth::Eight);
+                splot_recon::blend_mask_wide_with(b, splot_recon::KernelSelection::default(), &mut out, stride, refs, mask, (w, h), BitDepth::Eight);
                 out.into_iter().map(u16::from).collect()
             }
             Depth::WideTen => {
                 let mut out = vec![0u16; len];
-                splot_recon::blend_mask_wide_with(b, &mut out, stride, refs, mask, (w, h), BitDepth::Ten);
+                splot_recon::blend_mask_wide_with(b, splot_recon::KernelSelection::default(), &mut out, stride, refs, mask, (w, h), BitDepth::Ten);
                 out
             }
         })
@@ -102,12 +102,12 @@ helpers! {
             }
             Depth::WideEight => {
                 let mut out = vec![0u8; len];
-                blend_diff_weighted_wide_with(b, &mut out, stride, refs, (w, h), shape, Some(chroma));
+                blend_diff_weighted_wide_with(b, splot_recon::KernelSelection::default(), &mut out, stride, refs, (w, h), shape, Some(chroma));
                 out.into_iter().map(u16::from).collect()
             }
             Depth::WideTen => {
                 let mut out = vec![0u16; len];
-                blend_diff_weighted_wide_with(b, &mut out, stride, refs, (w, h), shape, Some(chroma));
+                blend_diff_weighted_wide_with(b, splot_recon::KernelSelection::default(), &mut out, stride, refs, (w, h), shape, Some(chroma));
                 out
             }
         })

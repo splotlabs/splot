@@ -399,32 +399,10 @@ where
     [first, second]
 }
 
-/// Runs a `CompoundCells` program of `size`-square cells into each plane using `backend`. With the plane size `frame` of § 7.13.3.22 implicit masks, a sample that only one reference covers takes that reference alone.
+/// Runs a `CompoundCells` program of `size`-square cells into each plane using `backend` and `kernels`. With the plane size `frame` of § 7.13.3.22 implicit masks, a sample that only one reference covers takes that reference alone.
 #[doc(hidden)]
 #[inline]
 pub fn subpel_compound_cells_with<T: ReconSample, O: ReconSample>(
-    backend: SimdBackend,
-    planes: [Option<CellPlane<'_, '_, T, O>>; 2],
-    interp: InterpolationFilter,
-    size_frame: (usize, Option<(usize, usize)>),
-    cells: &mut CompoundCells,
-    weight_depth: (i16, crate::format::BitDepth),
-) -> Written {
-    subpel_compound_cells_with_kernels(
-        backend,
-        KernelSelection::default(),
-        planes,
-        interp,
-        size_frame,
-        cells,
-        weight_depth,
-    )
-}
-
-/// Runs a `CompoundCells` program of `size`-square cells into each plane using `backend` and `kernels`.
-#[doc(hidden)]
-#[inline]
-pub fn subpel_compound_cells_with_kernels<T: ReconSample, O: ReconSample>(
     backend: SimdBackend,
     kernels: KernelSelection,
     mut planes: [Option<CellPlane<'_, '_, T, O>>; 2],

@@ -86,38 +86,10 @@ fn prepare_optflow_deltas<P: ReconSample>(
     }))
 }
 
-/// Derives AV2 § 7.13.3.9 optical-flow deltas for each `unit_size` square using `backend`.
-#[expect(clippy::too_many_arguments)]
-#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-pub fn derive_optflow_mv_deltas_into_with<'a, P: ReconSample>(
-    backend: SimdBackend,
-    preds: [&[P]; 2],
-    starts: [usize; 2],
-    stride: usize,
-    [width, height]: [usize; 2],
-    unit_size: usize,
-    bit_depth: BitDepth,
-    distances: [i32; 2],
-    scratch: &'a mut OptflowScratch,
-) -> Result<&'a [[[i32; 2]; 2]]> {
-    derive_optflow_mv_deltas_into_with_kernels(
-        backend,
-        KernelSelection::default(),
-        preds,
-        starts,
-        stride,
-        [width, height],
-        unit_size,
-        bit_depth,
-        distances,
-        scratch,
-    )
-}
-
 /// Derives AV2 § 7.13.3.9 optical-flow deltas for each `unit_size` square using `backend` and `kernels`.
 #[expect(clippy::too_many_arguments)]
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-pub fn derive_optflow_mv_deltas_into_with_kernels<'a, P: ReconSample>(
+pub fn derive_optflow_mv_deltas_into_with<'a, P: ReconSample>(
     backend: SimdBackend,
     kernels: KernelSelection,
     preds: [&[P]; 2],
@@ -955,6 +927,7 @@ mod tests {
         let mut sc = OptflowScratch::default();
         derive_optflow_mv_deltas_into_with(
             crate::test_backend(),
+            KernelSelection::default(),
             [p0, p1],
             [0; 2],
             8,
@@ -1052,7 +1025,7 @@ mod tests {
                                 oracle::spec_deltas([&ws[0], &ws[1]], starts, st, sz, n, bd, dist);
                             let ps = [&ws[0][..], &ws[1][..]];
                             for &kernels in &selections {
-                                let got = derive_optflow_mv_deltas_into_with_kernels(
+                                let got = derive_optflow_mv_deltas_into_with(
                                     b, kernels, ps, starts, st, sz, n, bd, dist, &mut sc,
                                 );
                                 assert_eq!(got.unwrap(), &want[..]);
@@ -1061,7 +1034,7 @@ mod tests {
                                         p.iter().map(|&s| s.min(255) as u8).collect::<Vec<_>>()
                                     });
                                     let ps = [&bs[0][..], &bs[1][..]];
-                                    let got = derive_optflow_mv_deltas_into_with_kernels(
+                                    let got = derive_optflow_mv_deltas_into_with(
                                         b, kernels, ps, starts, st, sz, n, bd, dist, &mut sc,
                                     );
                                     assert_eq!(got.unwrap(), &want[..]);
@@ -1146,6 +1119,7 @@ mod tests {
         ] {
             let res = derive_optflow_mv_deltas_into_with(
                 b,
+                KernelSelection::default(),
                 [p0, &p[..]],
                 [0; 2],
                 st,
