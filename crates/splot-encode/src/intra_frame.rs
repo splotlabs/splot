@@ -1645,6 +1645,9 @@ pub(crate) struct SourceResidualCoder<'a> {
     pub(crate) pair: [Vec<i32>; 2],
     /// The row costs and the trellis buffers reused across blocks.
     rates: (RowCaches, TcqScratch),
+    /// The memo of the current superblock, in a coder that searches trees and
+    /// transform partitions.
+    pub(crate) types: Option<tx_choice::TypeMemo>,
     /// The reconstruction buffers of the transform-type and CCTX costs.
     pub(crate) recon: tx_choice::ReconScratch,
     pub(crate) palette: PaletteSearch,
@@ -1700,6 +1703,7 @@ impl<'a> SourceResidualCoder<'a> {
             levels_buf: vec![0; 2048],
             pair: Default::default(),
             rates: Default::default(),
+            types: None,
             recon: tx_choice::ReconScratch::default(),
             palette: PaletteSearch::default(),
             intrabc: None,
@@ -1762,12 +1766,8 @@ impl ResidualCoder for SourceResidualCoder<'_> {
     ) -> core::result::Result<(TxType, Ist, u8), TileWriterError> {
         let plan =
             tx_choice::plan_luma_types(self.preset, tx_types, syntax.leaf_is_inter(), self.trial);
-        if plan.direct_only(self.candidate) {
-            let dtx = TransformBlock {
-                tx_type: tx_types[0],
-                ..*tx
-            };
-            return self.code_into(syntax, &dtx, prediction, out);
+        if let Some(tx) = plan.direct(self.candidate, tx) {
+            return self.code_into(syntax, &tx, prediction, out);
         }
         let d = self.code_luma(syntax, tx, prediction, tx_types)?;
         *out = d.levels;
@@ -1785,12 +1785,12 @@ impl ResidualCoder for SourceResidualCoder<'_> {
     ) -> core::result::Result<TransformDecision, TileWriterError> {
         let plan =
             tx_choice::plan_luma_types(self.preset, tx_types, syntax.leaf_is_inter(), self.trial);
-        if plan.direct_only(self.candidate) {
-            let tx = TransformBlock {
-                tx_type: tx_types[0],
-                ..*tx
-            };
+        if let Some(tx) = plan.direct(self.candidate, tx) {
             return self.code(syntax, &tx, prediction);
+        }
+        let key = self.type_key(syntax, (tx, prediction), &plan);
+        if let Some(known) = self.code_known_type(syntax, (tx, prediction), (key, &plan))? {
+            return Ok(known);
         }
         let scalar = self.scalar;
         self.scalar |= plan.scalar_types;
@@ -1891,6 +1891,12 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         self.scalar = scalar;
         let (_, decision, winner_eob) =
             best.ok_or(TileWriterError::Shape("no luma transform type"))?;
+        let chosen = TransformBlock {
+            tx_type: decision.tx_type,
+            ist: decision.ist,
+            ..*tx
+        };
+        self.remember_type(key, &chosen);
         #[cfg(test)]
         if !self.trial && plan.ist_rd && decision.ist != Ist::OFF {
             let plain = TransformBlock {
@@ -1921,11 +1927,6 @@ impl ResidualCoder for SourceResidualCoder<'_> {
             }
         }
         if plan.scalar_types {
-            let chosen = TransformBlock {
-                tx_type: decision.tx_type,
-                ist: decision.ist,
-                ..*tx
-            };
             return self.code(syntax, &chosen, prediction);
         }
         self.fast_zero_cache.set_last_eob(winner_eob);
