@@ -4,14 +4,23 @@
 //! AV2 reconstruction primitives and frame/workspace storage.
 //! Licensed under PolyForm Noncommercial 1.0.0; commercial use requires a separate written license.
 
+#![expect(
+    clippy::inline_always,
+    reason = "a kernel helper compiles for the target features of its kernel only when it inlines there"
+)]
+#![expect(
+    clippy::too_many_arguments,
+    reason = "a kernel takes its backend, planes, strides and block geometry as separate values"
+)]
+
 macro_rules! pub_getters {
     () => {};
-    ($doc:literal #[allow(clippy::inline_always)] #[inline(always)] const fn $n:ident($($a:tt)*) -> $t:ty => $b:expr; $($r:tt)*) => {
-        #[doc = $doc] #[allow(clippy::inline_always)] #[inline(always)] pub const fn $n($($a)*) -> $t { $b }
+    ($doc:literal #[inline(always)] const fn $n:ident($($a:tt)*) -> $t:ty => $b:expr; $($r:tt)*) => {
+        #[doc = $doc] #[inline(always)] pub const fn $n($($a)*) -> $t { $b }
         crate::pub_getters! { $($r)* }
     };
-    ($doc:literal #[allow(clippy::inline_always)] #[inline(always)] fn $n:ident($($a:tt)*) -> $t:ty => $b:expr; $($r:tt)*) => {
-        #[doc = $doc] #[allow(clippy::inline_always)] #[inline(always)] pub fn $n($($a)*) -> $t { $b }
+    ($doc:literal #[inline(always)] fn $n:ident($($a:tt)*) -> $t:ty => $b:expr; $($r:tt)*) => {
+        #[doc = $doc] #[inline(always)] pub fn $n($($a)*) -> $t { $b }
         crate::pub_getters! { $($r)* }
     };
     ($doc:literal $(#[$m:meta])* const fn $n:ident($($a:tt)*) -> $t:ty => $b:expr; $($r:tt)*) => {

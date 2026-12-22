@@ -34,7 +34,10 @@ const fn scan_offset(w: usize, h: usize) -> usize {
     60 * (w - 4) + w * (h - 4)
 }
 
-#[expect(clippy::many_single_char_names)]
+#[expect(
+    clippy::many_single_char_names,
+    reason = "the size, position and index"
+)]
 const fn build_scan(two_d: bool) -> [u16; SCAN_TABLE_LEN] {
     let mut out = [0u16; SCAN_TABLE_LEN];
     let mut idx = 0;
@@ -141,7 +144,10 @@ mod tests {
 
     const _CONST_CLASS_CHECK: () = assert!(matches!(tx_class(10), V));
 
-    #[expect(clippy::many_single_char_names)]
+    #[expect(
+        clippy::many_single_char_names,
+        reason = "the size, position and index"
+    )]
     fn reference_scan(w: usize, h: usize, class: TransformClass) -> Vec<u16> {
         let mut out = vec![0u16; w * h];
         match class {

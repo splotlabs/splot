@@ -3,8 +3,8 @@
 
 //! Drives the C ABI like a C host and checks parity against the Rust decoder.
 
-#![allow(unsafe_code)]
-#![expect(clippy::unwrap_used, clippy::panic)]
+#![allow(unsafe_code, reason = "the tests call the C ABI")]
+#![expect(clippy::unwrap_used, clippy::panic, reason = "fails the test")]
 
 mod common;
 use common::{

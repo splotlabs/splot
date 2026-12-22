@@ -207,7 +207,7 @@ pub fn write_delta_q_params(
 ///
 /// # Errors
 /// Returns [`WriteError`] if the model is non-canonical or a field is out of range.
-#[expect(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "the inputs of the AV2 syntax")]
 pub fn write_lossless_info(
     writer: &mut BitWriter,
     info: &LosslessInfo,

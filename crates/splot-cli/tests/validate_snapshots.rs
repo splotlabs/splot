@@ -3,7 +3,7 @@
 
 //! Text and JSON output-control snapshots (CLI-VALIDATE-OUTPUT-CONTROLS).
 
-#![expect(clippy::expect_used)]
+#![expect(clippy::expect_used, reason = "fails the test")]
 
 mod common;
 

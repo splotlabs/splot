@@ -354,7 +354,6 @@ def_fns! {
         Ok(act)
     };
 
-    #[expect(clippy::too_many_arguments)]
     fn walk_and_settle[T: SplitSample](
         backend: splot_core::simd::SimdBackend, rows: Option<&DecoderRowScheduler>, pools: &mut frame_tasks::RowPools,
         ring: &mut inflight::InflightRing, frames: &mut FrameStore, cand: &DecodePlannedObu, bytes: SourceBytes<'_>,
@@ -376,7 +375,6 @@ def_fns! {
         Ok((slot, walk.core, products, frames.settle_motion(walk.motion_field)?))
     };
 
-    #[expect(clippy::too_many_arguments)]
     fn push_split_inter[T: SplitSample](
         pools: &mut frame_tasks::RowPools, rows: &DecoderRowScheduler, ring: &mut inflight::InflightRing, frames: &mut FrameStore,
         options: &DecodeOptions, seq: &SequenceHeader, shared_seq: &mut Option<Arc<SequenceHeader>>, cand: &DecodePlannedObu,
@@ -406,7 +404,6 @@ def_fns! {
         Ok((slot, core, pubs, motion))
     };
 
-    #[expect(clippy::too_many_arguments)]
     fn decode_key_frame_with_effects(
         rows: Option<&DecoderRowScheduler>, backend: splot_core::simd::SimdBackend, pools: &mut frame_tasks::RowPools,
         ring: &mut inflight::InflightRing, frames: &mut FrameStore, split: Option<(&UnitBytes, &mut Option<Arc<SequenceHeader>>)>,
@@ -519,7 +516,6 @@ impl RunCtx<'_, '_> {
             self.xlayers.observe_global_obus(prefix, false, rap, clk, lcr)?;
             self.drain_cmvs()
         };
-        #[expect(clippy::too_many_arguments)]
         fn commit_frame(
             &mut self, frame: PipelineFrame, fidx: usize, core: &FrameHeaderCore, cand: &DecodePlannedObu, unit: &UnitBytes,
             first_in_tu: bool, emit_ok: bool, refresh_key_or_init: bool, tip_qp: bool, capture_before: bool,
@@ -572,7 +568,6 @@ impl RunCtx<'_, '_> {
             }
             Ok(())
         };
-        #[expect(clippy::too_many_arguments)]
         fn decode_unit['b](
             &mut self, input: &SourceUnit, all_obus: &[ObuEnvelope<'b>], selected: &mut Vec<ObuEnvelope<'b>>, mut filtered: bool,
             first: DecodePlannedObu, mut rest: impl Iterator<Item = Result<ObuEnvelope<'b>>>, scan: &mut CandidateScan,
@@ -630,7 +625,6 @@ impl RunCtx<'_, '_> {
             }
             Ok(())
         };
-        #[expect(clippy::too_many_arguments)]
         fn decode_sef(
             &mut self, obus: &[ObuEnvelope<'_>], pos: usize, prefix: &[ObuEnvelope<'_>], env: ObuEnvelope<'_>,
             ivf_idx: Option<usize>, frame_rate: PipelineFrameRate, props: crate::DataProps, display: ObuLocation,
@@ -695,7 +689,6 @@ impl RunCtx<'_, '_> {
             self.reclaim()?;
             Ok(false)
         };
-        #[expect(clippy::too_many_arguments)]
         fn decode_inter(
             &mut self, input: &SourceUnit, obus: &[ObuEnvelope<'_>], pos: usize, prefix: &[ObuEnvelope<'_>],
             cand: &DecodePlannedObu, env: ObuEnvelope<'_>, ivf_idx: Option<usize>, frame_rate: PipelineFrameRate,
@@ -794,7 +787,6 @@ impl RunCtx<'_, '_> {
             self.commit_frame(frame, fidx, &core, cand, &input.bytes, first_in_tu, emit_ok, is_key_or_switch(&core) || init_layer, tip_qp, true)?;
             Ok(false)
         };
-        #[expect(clippy::too_many_arguments)]
         fn decode_key(
             &mut self, input: &SourceUnit, obus: &[ObuEnvelope<'_>], all_obus: &[ObuEnvelope<'_>], pos: usize,
             prefix: &[ObuEnvelope<'_>], cand: &DecodePlannedObu, env: ObuEnvelope<'_>, checked_rap: Option<(bool, bool)>,

@@ -66,7 +66,7 @@ pub(crate) struct FastMdInputs<'a> {
 
 /// Resolves the superblock quantizer target and lambda from `sb_quant` and
 /// `segments`, returning `(lambda, delta_q_target, block_qindex)`.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "borrows the state in parts")]
 pub(crate) fn resolve_superblock_quant(
     syntax: &mut IntraTileSyntax,
     coder: &mut SourceResidualCoder<'_>,
@@ -728,7 +728,7 @@ fn choose_leaf_candidates(
 
 /// Fast inter leaf selection: `SkipMode`, `GLOBALMV`, `NEARMV`, `NEWMV` (`ref 0`,
 /// plus secondary references when allowed), and intra gate when inter SATD is high.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, reason = "borrows the state in parts")]
 #[inline(never)]
 fn choose_inter_leaf(
     syntax: &mut IntraTileSyntax,

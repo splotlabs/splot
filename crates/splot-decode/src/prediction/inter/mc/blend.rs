@@ -49,7 +49,6 @@ impl ImplicitMaskBlend {
 }
 
 mc_fns! {
-    #[expect(clippy::too_many_arguments)]
     pub(super) fn blend_compound_average[T: ReconSample](
         backend: SimdBackend, kernels: KernelSelection, pred0: &[i32], pred1: &[i32], bit_depth: splot_recon::BitDepth,
         w: usize, h: usize, blend: CompoundBlend, scaling0: PlaneScaling, scaling1: PlaneScaling,
@@ -80,11 +79,9 @@ mc_fns! {
         blend_nonuniform_implicit_mask(backend, pred0, pred1, (bit_depth, w), scalings.map(|s| [s.start_x, s.start_y]), (frame_w, frame_h), output, stride)
     };
 
-    #[expect(clippy::too_many_arguments)]
     pub(super) fn blend_nonuniform_implicit_mask[T: ReconSample](backend: SimdBackend, pred0: &[i32], pred1: &[i32], (bit_depth, width): (splot_recon::BitDepth, usize), starts: [[i32; 2]; 2], frame: (usize, usize), output: &mut [T], output_stride: usize) -> splot_recon::Result<()> =>
         if let Some(out) = BlendOut::of(output) { blend_nonuniform_raw(backend, pred0, pred1, (bit_depth, width), starts, frame, out, output_stride) } else { Ok(()) };
 
-    #[expect(clippy::too_many_arguments)]
     fn blend_nonuniform_raw(backend: SimdBackend, pred0: &[i32], pred1: &[i32], (bit_depth, width): (splot_recon::BitDepth, usize), starts: [[i32; 2]; 2], (frame_w, frame_h): (usize, usize), output: BlendOut<'_>, output_stride: usize) -> splot_recon::Result<()> => {
         if output.len() == 0 { return Ok(()); }
         let (blend, stride, ref_starts) = (ImplicitMaskBlend::new(bit_depth, frame_w, frame_h), output_stride.max(1), starts.map(|[x, y]| (x >> 10, y >> 10)));

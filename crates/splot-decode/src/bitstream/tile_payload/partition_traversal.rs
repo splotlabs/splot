@@ -131,7 +131,7 @@ pub_structs! {
     pub struct TilePartitionCall {
         r: u16, c: u16, pub b_size: BlockSize, tree_type: PartitionTreeType, flags: u8,
     }
-    #[expect(clippy::struct_field_names)]
+    #[expect(clippy::struct_field_names, reason = "the prefix names the unit")]
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct TilePartitionBounds {
         mi_row_start: usize, mi_row_end: usize, mi_col_start: usize, mi_col_end: usize,
@@ -157,7 +157,6 @@ impl TilePartitionLoopRestorationFrameState {
 
 impl TilePartitionFrameFacts {
     crate_getters! {
-        #[expect(clippy::too_many_arguments)]
         pub(crate) fn new(
             mi_rows: usize, mi_cols: usize, sb_size: usize, num_planes: usize,
             subsampling_x: bool, subsampling_y: bool, frame_is_intra: bool, enable_sdp: bool,
@@ -212,7 +211,6 @@ impl TilePartitionCall {
             r: r as u16, c: c as u16, b_size, tree_type: PartitionTreeType::Shared,
             flags: call_flag(has_chroma, CALL_HAS_CHROMA) | CALL_CFL_ALLOWED_IN_SDP | CALL_EXTENDED_SDP_ALLOWED,
         };
-        #[expect(clippy::too_many_arguments)]
         pub(crate) const fn child(r: usize, c: usize, b_size: BlockSize, parent_size: Option<BlockSize>, chroma_offset: bool, has_chroma: bool, tree_type: PartitionTreeType, ext_sdp: bool, intra_region: bool) -> Self {
             let parent = match parent_size { Some(p) => CALL_HAS_PARENT | call_flag(p.index() == BLOCK_64X64, CALL_PARENT_64X64), None => 0 };
             Self {

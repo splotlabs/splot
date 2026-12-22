@@ -16,7 +16,6 @@ use crate::secondary_transform::{
 use crate::{ReconSample, Result};
 
 /// Reconstructs one transform block from its decoded quantized coefficients using `backend`.
-#[expect(clippy::too_many_arguments)]
 pub fn reconstruct_transform_block_residual_with<T: ReconSample>(
     backend: SimdBackend,
     prediction: &[T],
@@ -42,7 +41,6 @@ pub fn reconstruct_transform_block_residual_with<T: ReconSample>(
 }
 
 /// Reconstructs one transform block with an optional AV2 § 7.15.3 secondary inverse transform using `backend` and the wider kernels of `kernels`.
-#[expect(clippy::too_many_arguments)]
 pub fn reconstruct_transform_block_residual_with_secondary_and_backend<T: ReconSample>(
     backend: SimdBackend,
     kernels: crate::KernelSelection,

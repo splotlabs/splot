@@ -144,7 +144,6 @@ pub fn subpel_compound_block_with<T: ReconSample>(
     [luma_put, chroma_put]
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn windows(
     interp: InterpolationFilter,
@@ -154,7 +153,6 @@ fn windows(
     (first.rect == second.rect).then_some(([a, b], [a_bounds, b_bounds]))
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn compound_pair<T: ReconSample>(
     backend: SimdBackend,
@@ -204,7 +202,6 @@ fn compound_pair<T: ReconSample>(
         && compound_windows(backend, kernels, v, windows, bounds, clip, v_out, v_stride)
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn put_pair<T: ReconSample>(
     backend: SimdBackend,
@@ -274,9 +271,7 @@ fn put_wide(
     block::kernels(backend, kernels, block, sink, None);
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
-#[expect(clippy::too_many_arguments)]
 fn put_window<T: ReconSample>(
     backend: SimdBackend,
     kernels: crate::wide_kernels::KernelSelection,
@@ -311,7 +306,6 @@ fn put_window<T: ReconSample>(
 
 #[cold]
 #[inline(never)]
-#[expect(clippy::too_many_arguments)]
 fn put_emulated<T: ReconSample>(
     backend: SimdBackend,
     kernels: crate::wide_kernels::KernelSelection,

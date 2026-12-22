@@ -70,7 +70,7 @@ pub trait MvSymbols {
 }
 
 impl MvSymbols for SymbolDecoder<'_> {
-    #[expect(clippy::inline_always)]
+    #[expect(clippy::inline_always, reason = "runs for each motion vector symbol")]
     #[inline(always)]
     fn symbol(
         &mut self,

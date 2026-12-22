@@ -3,7 +3,7 @@
 
 //! Round-trip agreement (`ENC-BITSTREAM-WRITER`): re-emitting canonical fixtures is byte-exact.
 
-#![expect(clippy::expect_used, clippy::panic)]
+#![expect(clippy::expect_used, clippy::panic, reason = "fails the test")]
 
 use std::path::{Path, PathBuf};
 

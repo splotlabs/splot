@@ -173,7 +173,6 @@ pub fn deblock_vertical_edges_with<T: ReconSample>(
 }
 
 /// Filters a vertical edge band over `live.len()` columns 4 samples apart using caller-selected `backend`.
-#[expect(clippy::too_many_arguments)]
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn deblock_vertical_edge_band_with<T: ReconSample>(
     backend: SimdBackend,
@@ -245,7 +244,6 @@ fn band<E: EdgeSample>(
 }
 
 #[inline]
-#[expect(clippy::too_many_arguments)]
 fn band_lanes<S: Simd, E: EdgeSample>(
     simd: S,
     samples: &mut [E],
@@ -332,7 +330,6 @@ trait EdgeSample: Copy + Default {
 }
 
 impl EdgeSample for u8 {
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn load16<S: Simd>(simd: S, samples: &[Self], at: usize) -> i16x16<S> {
         let bytes = fearless_simd::u8x16::from_slice(simd, &samples[at..at + LANES]);
@@ -340,7 +337,6 @@ impl EdgeSample for u8 {
         simd.combine_u16x8(low, high).bitcast()
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn store16<S: Simd>(simd: S, samples: &mut [Self], at: usize, values: i16x16<S>) {
         let (low, high) = simd.split_u16x16(values.bitcast());
@@ -348,7 +344,6 @@ impl EdgeSample for u8 {
             .store_slice(&mut samples[at..at + LANES]);
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn load_columns<S: Simd>(
         simd: S,
@@ -374,7 +369,6 @@ impl EdgeSample for u8 {
         out
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn store_columns<S: Simd>(
         simd: S,
@@ -404,7 +398,6 @@ impl EdgeSample for u8 {
     }
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn line_pair<S: Simd>(
     simd: S,
@@ -422,13 +415,11 @@ fn line_pair<S: Simd>(
 }
 
 impl EdgeSample for u16 {
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn load16<S: Simd>(simd: S, samples: &[Self], at: usize) -> i16x16<S> {
         u16x16::from_slice(simd, &samples[at..at + LANES]).bitcast()
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn store16<S: Simd>(_simd: S, samples: &mut [Self], at: usize, values: i16x16<S>) {
         values
@@ -436,7 +427,6 @@ impl EdgeSample for u16 {
             .store_slice(&mut samples[at..at + LANES]);
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn load_columns<S: Simd>(
         simd: S,
@@ -453,7 +443,6 @@ impl EdgeSample for u16 {
         portable::transpose8(simd, rows)
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn store_columns<S: Simd>(
         simd: S,
@@ -837,7 +826,6 @@ mod portable {
     impl<S: Simd, F: Fn(S, i16x8<S>, i16x8<S>) -> i16x8<S> + Copy> Step<S> for F {}
 
     #[cfg(any(test, not(target_arch = "aarch64")))]
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn ramp_step<S: Simd>(simd: S, delta: i16x8<S>, weight: i16x8<S>) -> i16x8<S> {
         let (low, high) = simd.widening_mul_i16x8(delta, weight);
@@ -847,7 +835,6 @@ mod portable {
     pub(super) struct Ramp<S: Simd>(pub(super) [i16x8<S>; 5]);
 
     impl<S: Simd> Ramp<S> {
-        #[expect(clippy::inline_always)]
         #[inline(always)]
         pub(super) fn spread(&self, simd: S, pattern: &[u8; 16]) -> [i16x8<S>; 5] {
             let pattern = u8x16::from_slice(simd, pattern);
@@ -861,7 +848,6 @@ mod portable {
         }
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn transpose8<S: Simd>(simd: S, x: [i16x8<S>; 8]) -> [i16x8<S>; 8] {
         let a = [
@@ -896,7 +882,6 @@ mod portable {
         ]
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn transpose_bytes<S: Simd>(simd: S, [a, b, c, d]: [u8x16<S>; 4]) -> [u8x16<S>; 4] {
         let quads = |x: u8x16<S>, y: u8x16<S>| {
@@ -916,7 +901,6 @@ mod portable {
         ]
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn load_lines<S: Simd, E: EdgeSample>(
         simd: S,
@@ -943,7 +927,6 @@ mod portable {
         }
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn store_lines<S: Simd, E: EdgeSample>(
         simd: S,
@@ -968,7 +951,6 @@ mod portable {
         }
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn sides<S: Simd>(simd: S, low: i16x8<S>, high: i16x8<S>) -> i16x8<S> {
         let pattern = u8x16::from_slice(simd, &SIDES);
@@ -976,7 +958,6 @@ mod portable {
             .bitcast()
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn still<S: Simd>(simd: S, rows: &[i16x8<S>; ROWS]) -> bool {
         let s = |j: usize| rows[REACH - 2 + j];
@@ -984,7 +965,6 @@ mod portable {
         !simd.any_true_mask16x8(inner.simd_gt(i16x8::splat(simd, 2)))
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn lookup<S: Simd>(simd: S, table: &[i16; 8], index: i16x8<S>) -> i16x8<S> {
         let bytes = (index * 0x0202 + 0x0100).bitcast::<u8x16<S>>();
@@ -992,7 +972,6 @@ mod portable {
         simd.swizzle_dyn_within_blocks_u8x16(table, bytes).bitcast()
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn decide<S: Simd>(
         simd: S,
@@ -1114,7 +1093,6 @@ mod portable {
         })
     }
 
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     pub(super) fn filter<S: Simd, const WIDEST: usize, const N: usize>(
         simd: S,

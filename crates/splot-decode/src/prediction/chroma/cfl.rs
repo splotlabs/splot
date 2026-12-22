@@ -79,7 +79,6 @@ pred_fns! {
     #[inline]
     fn ensure_len[T: Default + Copy](buf: &mut Vec<T>, len: usize) => { if buf.len() < len { buf.resize(len, T::default()); } };
 
-    #[expect(clippy::too_many_arguments)]
     pub(crate) fn reconstruct_general_intra_chroma_cfl_into[T: ReconSample](backend: SimdBackend, scratch: &mut GeneralIntraReconScratch<T>, workspace: &mut CurrentFrameWorkspace<T>, blocks: &[(PlaneId, CoeffBlock<'_>)], x: usize, y: usize, size: IntraRectBlockSize, qindex: u32, cfl_params: CflParams, cfl_ds_filter_index: u8, sb_mib: usize, neighbours: NeighbourAvailability, bit_depth: BitDepth) -> Res<()> => {
         let geometry = CflBlock::from_size(x, y, size, qindex, sb_mib, bit_depth);
         let mut run = |planes: &[CflPlane<'_>]| reconstruct_cfl_planes(backend, scratch, workspace, planes, geometry, cfl_params, cfl_ds_filter_index);

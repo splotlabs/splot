@@ -88,7 +88,7 @@ inter_structs! {
 }
 
 /// Outcome of one scheduled tile parse step.
-#[expect(clippy::large_enum_variant)]
+#[expect(clippy::large_enum_variant, reason = "callers take it apart at once")]
 pub enum TileParseOutcome {
     Paused,
     TileDone,
@@ -150,7 +150,6 @@ impl FrameDecodeGeometry {
 }
 
 inter_fns! {
-    #[expect(clippy::too_many_arguments)]
     pub(super) fn derive_inter_walk_prologue['payload](
         candidate: &DecodePlannedObu, bytes: SourceBytes<'payload>, core: &FrameHeaderCore,
         sequence: &SequenceHeader, options: &DecodeOptions, reference: &ReferenceMetadata,
@@ -236,7 +235,6 @@ inter_fns! {
 }
 
 inter_fns! {
-    #[expect(clippy::too_many_arguments)]
     fn start_inter_frame_walk(
         mut records: FrameFilterRecords, candidate: DecodePlannedObu, core: Arc<FrameHeaderCore>,
         sequence: Arc<SequenceHeader>, options: &DecodeOptions, reference: &ReferenceMetadata,

@@ -561,7 +561,6 @@ impl TemporalMvContext {
             trajectories: self.banded.as_ref().and_then(|b| b.bands.get(band)).and_then(|s| s.trajectories.lock().take()),
         };
 
-        #[expect(clippy::too_many_arguments)]
         pub(crate) fn refresh_from_references(
             &mut self, backend: splot_core::simd::SimdBackend, mi_dims: (usize, usize), current_order_hint: u32,
             config: TemporalProjectionConfig, ref_frame_idx: &[u32],
@@ -599,7 +598,6 @@ impl TemporalMvContext {
             Ok(())
         };
 
-        #[expect(clippy::too_many_arguments)]
         pub(crate) fn begin_banded_refresh(
             &mut self, target_layout: MotionFieldLayout, current_order_hint: u32, config: TemporalProjectionConfig,
             ref_frame_idx: &[u32], ref_state: &splot_core::headers::frame::ReferenceHeaderState,
@@ -820,7 +818,6 @@ impl TemporalMvContext {
 
 impl TemporalProjectionSource {
     fms_fns! {
-        #[expect(clippy::too_many_arguments)]
         pub fn new(source: &TemporalMotionFieldMetadata, layout: MotionFieldLayout, source_order_hint: u32, current_order_hint: u32, source_ref: usize, side: usize, target_ref: Option<usize>, ref_order_hints: &[Option<u32>]) -> Option<Self> => {
             if layout.width8() == 0 { return None; }
             debug_assert!(source.ref_order_hints.len() <= MAX_SORTED_REFS);

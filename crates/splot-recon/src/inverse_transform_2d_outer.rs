@@ -275,7 +275,6 @@ fn validated_outer(
     Ok((adj_w, adj_h, orig_w, orig_h))
 }
 
-#[expect(clippy::too_many_arguments)]
 fn inverse_transform_2d_outer_adjusted_inner(
     backend: SimdBackend,
     kernels: KernelSelection,

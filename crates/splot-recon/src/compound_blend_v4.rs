@@ -58,7 +58,6 @@ fn blend16_equal(
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-#[expect(clippy::too_many_arguments)]
 fn blend_uniform_v4<const IS_U8: bool>(
     pred0: &[i32],
     pred1: &[i32],

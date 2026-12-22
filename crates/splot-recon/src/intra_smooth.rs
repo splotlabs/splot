@@ -76,7 +76,6 @@ pub fn predict_intra_smooth_rect_into_with<T: ReconSample>(
 }
 
 /// Writes rectangular AV2 §7.13.2.13 smooth prediction into caller storage using `backend` and `kernels`.
-#[expect(clippy::too_many_arguments)]
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn predict_intra_smooth_rect_into_with_kernels<T: ReconSample>(
     backend: SimdBackend,
@@ -319,8 +318,6 @@ fn predict_smooth_fallback<T: ReconSample>(
     );
 }
 
-#[expect(clippy::too_many_arguments)]
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn predict_edges<T: ReconSample>(
     backend: SimdBackend,
@@ -382,7 +379,6 @@ fn above_lanes<T: Copy>(above: &[T], width: usize, lanes: &mut [T; LANE_LEN]) {
     }
 }
 
-#[expect(clippy::too_many_arguments)]
 #[inline(never)]
 fn predict_smooth_lanes(
     backend: SimdBackend,
@@ -1099,14 +1095,7 @@ mod tests {
             ),
             Err(ReconError::ArithmeticOverflow { .. })
         ));
-        #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))]
-        let mut selections = vec![KernelSelection::default()];
-        #[cfg(target_arch = "x86_64")]
-        if let Some(_v4) = crate::wide_kernels::test_support::native_avx512() {
-            let resolved = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Avx512)
-                .expect("avx512 host");
-            selections.push(KernelSelection::of(resolved));
-        }
+        let selections: Vec<_> = crate::wide_kernels::test_support::kernel_selections().collect();
         let mut st = 0x9e37_79b9_7f4a_7c15u64;
         for bd in [B8, B10] {
             let (max, span) = (bd.max_sample(), u64::from(bd.max_sample()) + 1);

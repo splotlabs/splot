@@ -13,7 +13,6 @@ use crate::Result;
 use crate::bitstream::tile_payload::TileBlockDecodedState;
 
 inter_fns! {
-    #[expect(clippy::too_many_arguments)]
     pub(super) fn replay_recon_row[T: ReconSample](
         backend: SimdBackend, sync_superblocks: &[ReconSuperblock], row: &mut ReconRow, temporal: &mut Vec<TemporalMotionBlock>,
         expected_ordinal: &mut usize, decoded_any: &mut bool, motion_owed: bool,

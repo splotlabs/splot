@@ -52,7 +52,11 @@ impl TileCdfSubset {
         Ok(self.read_partition_entry_symbol(selector, symbols)?.get() != 0)
     }
 
-    #[cfg_attr(not(debug_assertions), expect(clippy::inline_always), inline(always))]
+    #[cfg_attr(
+        not(debug_assertions),
+        expect(clippy::inline_always, reason = "runs for each partition symbol"),
+        inline(always)
+    )]
     pub(crate) fn read_partition_entry_symbol(
         &mut self,
         selector: TileCdfSelector,

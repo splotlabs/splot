@@ -3,7 +3,7 @@
 
 //! The decision trace through the public encoder API.
 
-#![expect(clippy::unwrap_used)]
+#![expect(clippy::unwrap_used, reason = "fails the test")]
 
 use std::collections::BTreeSet;
 use std::num::NonZeroUsize;

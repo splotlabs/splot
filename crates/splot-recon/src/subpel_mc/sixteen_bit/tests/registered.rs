@@ -388,7 +388,6 @@ fn register_cell_routes(
 struct WordCase<'a>(&'a str, &'a str, [usize; 2], InterpolationFilter);
 
 impl WordCase<'_> {
-    #[expect(clippy::too_many_arguments)]
     fn check<O: Copy + Eq + Debug + Into<i32>, R: Eq + Debug>(
         &self,
         sink: &str,

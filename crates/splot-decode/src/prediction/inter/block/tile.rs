@@ -329,7 +329,6 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
             let Ok(suspended) = self.map_walk::<_, core::convert::Infallible>(|w| Ok(w.suspend()));
             suspended
         };
-        #[expect(clippy::too_many_arguments)]
         fn new(
             tile: &mut DecodeTileWorkUnit, tile_bytes: &'payload [u8], context: &TileParseContext<'_>,
             cdef_state: CdefState, gdf_state: GdfState, ccso_state: CcsoState,
@@ -415,7 +414,6 @@ impl<'payload> TileParser<SymbolDecoder<'payload>> {
             self.output,
             TileParseState { mv_grid: self.mv_grid, coeff_ctx: self.coeff_ctx, luma_tx_types: self.luma_tx_types, filter_records: self.filter_records, traversal: crate::bitstream::tile_payload::TileTraversalStorage::default(), spent_filters: None },
         );
-        #[expect(clippy::too_many_arguments)]
         pub(super) fn scheduled(
             tile: &mut DecodeTileWorkUnit, tile_bytes: &'payload [u8], context: &TileParseContext<'_>,
             cdef_state: CdefState, gdf_state: GdfState, ccso_state: CcsoState,
@@ -922,7 +920,6 @@ inter_fns! {
     };
     fn no_decoded_block_error() -> crate::DecodeError => DecodeHeaderStateError::InvalidInterTileTraversalState.into();
     pub(crate) fn invalid_inter_tile_scheduling_state() -> crate::DecodeError => DecodeHeaderStateError::InvalidInterTileSchedulingState.into();
-    #[expect(clippy::too_many_arguments)]
     pub(super) fn decode_tiles[T: ReconSample](
         backend: splot_core::simd::SimdBackend, mut scratch: TileDecodeScratch<T>,
         frame_filter_records: &mut crate::filters::wienerns_lr::FrameFilterRecords,

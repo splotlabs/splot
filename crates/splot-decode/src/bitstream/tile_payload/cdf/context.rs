@@ -93,7 +93,11 @@ impl SquareSplitContextInput {
     crate_getters! {
         pub(crate) const fn from_neighbours(b_size: BlockSize, above: Option<u8>, left: Option<u8>) -> Self => Self { b_size, above: match above { Some(v) => v, None => 0 }, left: match left { Some(v) => v, None => 0 } };
     }
-    #[cfg_attr(not(debug_assertions), expect(clippy::inline_always), inline(always))]
+    #[cfg_attr(
+        not(debug_assertions),
+        expect(clippy::inline_always, reason = "runs for each partition node"),
+        inline(always)
+    )]
     pub(crate) fn do_square_split_selector(self) -> TileCdfSelector {
         let adj = usize::from(self.b_size.index() == BLOCK_256X256_INDEX);
         TileCdfSelector::DoSquareSplit {
@@ -134,7 +138,11 @@ fn neighbour(
             len: u32::try_from(line.len()).unwrap_or(u32::MAX),
         })
 }
-#[cfg_attr(not(debug_assertions), expect(clippy::inline_always), inline(always))]
+#[cfg_attr(
+    not(debug_assertions),
+    expect(clippy::inline_always, reason = "runs for each partition node"),
+    inline(always)
+)]
 fn split_context(b_size: BlockSize, adj: usize, left: u8, above: u8) -> usize {
     partition_context(
         adj,

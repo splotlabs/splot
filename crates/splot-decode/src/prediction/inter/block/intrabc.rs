@@ -48,7 +48,6 @@ enum IntrabcLumaSource {
 
 impl IntrabcReconPrediction {
     inter_fns! {
-        #[expect(clippy::too_many_arguments)]
         pub fn derive(core: &FrameHeaderCore, frontier: &DecodeBlockFrontier, morph_avail: (bool, bool), n4w: usize, n4h: usize, info: IntrabcInfo, (sub_x, sub_y): (u32, u32), tile_offset: ByteOffset) -> Result<Self> => {
             let chroma_mi = frontier.has_chroma.then(|| { let c = frontier.chroma_ref_geometry(); (c.row(), c.col()) });
             let luma = derive_intrabc_luma_prediction_geometry(core, IntrabcBlockGeometry::from_frontier(frontier, n4w, n4h), chroma_mi, info, tile_offset)?;

@@ -482,8 +482,11 @@ fn compound_many<const P: usize>(
     kernels: KernelSelection,
     pairs: [[&Block<'_, u8>; 2]; P],
     forward: i32,
-    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))] mut outputs: [(&mut [u8], usize);
-        P],
+    #[cfg_attr(
+        not(target_arch = "x86_64"),
+        allow(unused_mut, reason = "x86-64 alone changes it")
+    )]
+    mut outputs: [(&mut [u8], usize); P],
 ) {
     #[cfg(target_arch = "x86_64")]
     if let Some(v4) = kernels.avx512_v4()
@@ -519,7 +522,6 @@ pub(super) fn compound_pair(
 }
 
 #[expect(clippy::inline_always, reason = "inlined AVX2 hot path")]
-#[expect(clippy::too_many_arguments)]
 #[inline(always)]
 fn compound_windows_base(
     backend: SimdBackend,
@@ -545,7 +547,6 @@ fn compound_windows_base(
     )
 }
 
-#[expect(clippy::too_many_arguments)]
 pub(super) fn compound_windows(
     backend: SimdBackend,
     kernels: KernelSelection,

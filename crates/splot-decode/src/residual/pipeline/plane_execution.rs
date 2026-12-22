@@ -82,7 +82,6 @@ impl ResidualPlaneArena {
     pe_fns! {
         pub(crate) const fn new() -> Self => Self { planes: Vec::new(), units: Vec::new(), palette_maps: Vec::new(), frame: FrameTileCtx::new(0, 0, BitDepth::Eight, ChromaFormatIdc::Yuv420) };
         pub(crate) fn clear(&mut self) => { self.planes.clear(); self.units.clear(); self.palette_maps.clear(); };
-        #[expect(clippy::too_many_arguments)]
         pub(crate) fn parse(
             &mut self, leaf: &LeafResidualFacts, input: ResidualPlanInput, work_unit: &mut DecodeTileWorkUnit,
             symbols: &mut SymbolDecoder<'_>, coeff_ctx: &mut TileCoeffContextState,
@@ -234,7 +233,7 @@ impl ResidualPlanePlan {
             }
             Ok(ParsedResidualPlaneKind::Units { range: unit_range(start, env.units.len())?, palette_color_map })
         };
-        #[cfg_attr(not(debug_assertions), expect(clippy::inline_always), inline(always))]
+        #[cfg_attr(not(debug_assertions), expect(clippy::inline_always, reason = "runs for each transform unit"), inline(always))]
         fn parse_unit(&self, env: &mut ParseEnv<'_, '_, '_>, block: &PlaneCoeffBlock, middle: bool, log2: (u32, u32)) -> Result<(), GeneralIntraResidualError> => {
             let site = coeff_block_site(block, env.coeff_ctx)?;
             let mut coeffs = decode_general_intra_plane_coeffs(env.work_unit, env.symbols, env.coeff_ctx, env.coeffs_arena, block, &site)?;

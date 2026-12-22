@@ -66,7 +66,6 @@ pred_fns! {
         Ok(OneSidedEdgeFilter { strength, num_px, corner_opposite })
     };
 
-    #[expect(clippy::too_many_arguments)]
     pub(crate) fn unit_edge_filter_for_plane[T: ReconSample](ctx: IntraEdgeCtx, workspace: &CurrentFrameWorkspace<T>, plane_id: PlaneId, p_angle: i32, role: UnitEdgeRole, edges: IntraEdgeAvailability, x: usize, y: usize, w: u32, h: u32) -> core::result::Result<OneSidedEdgeFilter, GeneralIntraResidualError> => {
         if !ctx.enable_intra_edge_filter { return Ok(OneSidedEdgeFilter::default()); }
         let mut spec = one_sided_edge_spec(ctx.above_smooth, ctx.left_smooth, p_angle, role);
@@ -75,7 +74,6 @@ pred_fns! {
         assemble_unit_edge_filter(workspace, plane_id, &spec, x, y, w, h)
     };
 
-    #[expect(clippy::too_many_arguments)]
     pub(crate) fn unit_middle_edge_filters[T: ReconSample](ctx: IntraEdgeCtx, workspace: &CurrentFrameWorkspace<T>, plane_id: PlaneId, p_angle: i32, apply_ibp: bool, edges: IntraEdgeAvailability, x: usize, y: usize, w: u32, h: u32) -> core::result::Result<TwoSidedMiddleEdgeFilters, GeneralIntraResidualError> => {
         if !ctx.enable_intra_edge_filter {
             return Ok(TwoSidedMiddleEdgeFilters { above: OneSidedEdgeFilter::default(), left: OneSidedEdgeFilter::default() });

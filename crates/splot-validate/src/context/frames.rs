@@ -201,7 +201,7 @@ impl ValidatorContext {
     }
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, reason = "borrows the state in parts")]
 fn frame_core_checks(
     obu: &Env<'_>,
     parsed: Result<&FrameHeaderCore, &Error>,

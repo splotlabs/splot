@@ -199,14 +199,21 @@ mod tests {
     use crate::validator::Validator;
     use proptest::prelude::*;
     use splot_core::ivf::{IvfHeader, write_ivf_frame, write_ivf_header};
-    use std::io::Cursor;
 
     fn sig(r: &ValidationReport) -> Vec<String> {
         r.diagnostics.iter().map(ToString::to_string).collect()
     }
+    /// Gives one byte for each read, so each field and payload needs refills.
+    struct ShortReads<'a>(&'a [u8]);
+    impl Read for ShortReads<'_> {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            let len = out.len().min(1);
+            self.0.read(&mut out[..len])
+        }
+    }
     fn streamed_sig(data: &[u8]) -> Vec<String> {
         sig(&legacy_report(run_stream(
-            TemporalUnitReader::with_max_unit_bytes(Cursor::new(data.to_vec()), usize::MAX),
+            TemporalUnitReader::with_max_unit_bytes(ShortReads(data), usize::MAX),
             &ValidationOptions::default(),
             None,
             || false,
@@ -266,12 +273,12 @@ mod tests {
         }
         let d = ivf(&[&[0x01, 0x08]]);
         assert_eq!(
-            sig(&v.validate_reader(Cursor::new(d.clone())).unwrap()),
+            sig(&v.validate_reader(ShortReads(&d)).unwrap()),
             sig(&v.validate_bytes(&d))
         );
         let big = [&[0xE8u8, 0x07][..], &[0u8; 8]].concat();
         let err = legacy_report(run_stream(
-            TemporalUnitReader::with_max_unit_bytes(Cursor::new(big), 16),
+            TemporalUnitReader::with_max_unit_bytes(&big[..], 16),
             &ValidationOptions::default(),
             None,
             || false,

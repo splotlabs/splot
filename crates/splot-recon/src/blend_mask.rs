@@ -8,7 +8,6 @@ use splot_core::simd::SimdBackend;
 
 use crate::{BitDepth, ReconSample};
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn blend_i16_simd<S: Simd, O: NarrowOut, const TEN_BIT: bool>(
     simd: S,
@@ -200,7 +199,6 @@ pub fn blend_diff_weighted_u8_with(
 
 /// Derives the § 7.13.3.28 difference-weight mask and blends the luma block (§ 7.13.3.30) using `kernels`.
 #[doc(hidden)]
-#[expect(clippy::too_many_arguments)]
 #[inline]
 pub fn blend_diff_weighted_u8_with_kernels(
     backend: SimdBackend,
@@ -300,7 +298,6 @@ pub fn blend_mask_wide_with<O: ReconSample>(
 
 /// `blend_mask_wide_with` using caller-selected `kernels`.
 #[doc(hidden)]
-#[expect(clippy::too_many_arguments)]
 pub fn blend_mask_wide_with_kernels<O: ReconSample>(
     backend: SimdBackend,
     kernels: crate::KernelSelection,
@@ -382,7 +379,6 @@ pub fn blend_diff_weighted_wide_with<O: ReconSample>(
 
 /// `blend_diff_weighted_wide_with` using caller-selected `kernels`.
 #[doc(hidden)]
-#[expect(clippy::too_many_arguments)]
 pub fn blend_diff_weighted_wide_with_kernels<O: ReconSample>(
     backend: SimdBackend,
     kernels: crate::KernelSelection,
@@ -425,7 +421,6 @@ pub fn blend_diff_weighted_wide_with_kernels<O: ReconSample>(
     });
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn blend_i16<S: Simd, const TEN_BIT: bool>(p0: i16x8<S>, p1: i16x8<S>, mask: i16x8<S>) -> u16x8<S> {
     let simd = p1.simd;
@@ -467,12 +462,10 @@ trait NarrowOut: Copy + Default {
 }
 
 impl NarrowOut for u8 {
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn put<S: Simd>(values: u16x8<S>, output: &mut [u8; LANES]) {
         *output = to_bytes(values);
     }
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn put16<S: Simd>(a: u16x8<S>, b: u16x8<S>, output: &mut [u8; 16]) {
         a.narrow(b).store_array(output);
@@ -480,12 +473,10 @@ impl NarrowOut for u8 {
 }
 
 impl NarrowOut for u16 {
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn put<S: Simd>(values: u16x8<S>, output: &mut [u16; LANES]) {
         *output = values.to_array();
     }
-    #[expect(clippy::inline_always)]
     #[inline(always)]
     fn put16<S: Simd>(a: u16x8<S>, b: u16x8<S>, output: &mut [u16; 16]) {
         a.combine(b).store_array(output);
@@ -702,7 +693,6 @@ fn small_block<P: Copy + Default, O: Copy + Default, const W: usize>(
     }
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn diff_block<S: Simd, P: Copy, O: Copy>(
     simd: S,

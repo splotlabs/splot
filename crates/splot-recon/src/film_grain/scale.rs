@@ -14,7 +14,6 @@ use super::{
     store_last_group, validate_noise_max,
 };
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn load_four<S: Simd, T, V, const N: usize, const M: usize>(simd: S, src: &[T; M]) -> [V; 4]
 where
@@ -24,13 +23,11 @@ where
     core::array::from_fn(|k| V::load_array_ref(simd, &parts[k]))
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn load_byte_tables<S: Simd>(simd: S, table: &[u8; 256]) -> [u8x64<S>; 4] {
     load_four(simd, table)
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn lookup_256<S: Simd>(simd: S, [a, b, c, d]: &[u8x64<S>; 4], index: u8x64<S>) -> u8x64<S> {
     let in_half = index & u8x64::splat(simd, 127);
@@ -43,7 +40,6 @@ fn lookup_256<S: Simd>(simd: S, [a, b, c, d]: &[u8x64<S>; 4], index: u8x64<S>) -
         )
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn widen_u8_64<S: Simd>(simd: S, values: u8x64<S>) -> [i16x16<S>; 4] {
     let (lo, hi) = simd.split_u8x64(values);
@@ -52,14 +48,12 @@ fn widen_u8_64<S: Simd>(simd: S, values: u8x64<S>) -> [i16x16<S>; 4] {
     [v0.bitcast(), v1.bitcast(), v2.bitcast(), v3.bitcast()]
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn flatten_pairs<S: Simd>(pairs: [(i32x8<S>, i32x8<S>); 4]) -> [i32x8<S>; 8] {
     let [(a0, a1), (b0, b1), (c0, c1), (d0, d1)] = pairs;
     [a0, a1, b0, b1, c0, c1, d0, d1]
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn widen_i16_64<S: Simd>(simd: S, values: &[i16; 64]) -> [i32x8<S>; 8] {
     let parts = values.as_chunks::<16>().0;
@@ -68,13 +62,11 @@ fn widen_i16_64<S: Simd>(simd: S, values: &[i16; 64]) -> [i32x8<S>; 8] {
     }))
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn load_u16_64<S: Simd>(simd: S, src: &[u16; 64]) -> [u16x16<S>; 4] {
     load_four(simd, src)
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn clamp_u16_indices_64<S: Simd>(simd: S, indices: [u16x16<S>; 4], shift: u32) -> u8x64<S> {
     let max_x = u16x16::splat(simd, 255);
@@ -85,7 +77,6 @@ fn clamp_u16_indices_64<S: Simd>(simd: S, indices: [u16x16<S>; 4], shift: u32) -
     )
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn lookup_scale_u16_64<S: Simd>(
     simd: S,
@@ -119,7 +110,6 @@ fn lookup_scale_u16_64<S: Simd>(
     })
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn apply_noise_u16_64<S: Simd>(
     simd: S,
@@ -143,7 +133,6 @@ fn apply_noise_u16_64<S: Simd>(
     }
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn store_i16_blocks<S: Simd, const K: usize, const N: usize>(
     values: [i16x16<S>; K],
@@ -155,7 +144,6 @@ fn store_i16_blocks<S: Simd, const K: usize, const N: usize>(
     }
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn map_row_to_i16<T: Copy + Default, const N: usize>(
     dst: &mut [i16],
@@ -181,7 +169,6 @@ fn map_row_to_i16<T: Copy + Default, const N: usize>(
     }
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn map_row_with_noise<T: Copy + Default, const N: usize>(
     dst: &mut [T],
@@ -210,7 +197,6 @@ fn map_row_with_noise<T: Copy + Default, const N: usize>(
     }
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 pub(super) fn scale_index_row<S: Simd>(
     simd: S,
@@ -257,7 +243,6 @@ pub(super) fn scale_index_row<S: Simd>(
     });
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn add_flat_noise_lanes<S: Simd, L: GrainLanes>(
     simd: S,
@@ -279,7 +264,6 @@ fn add_flat_noise_lanes<S: Simd, L: GrainLanes>(
     });
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 pub(super) fn add_luma_noise_row<S: Simd, T: ReconSample>(
     simd: S,
@@ -355,7 +339,6 @@ pub(super) fn add_luma_noise_row<S: Simd, T: ReconSample>(
     })
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn add_luma_noise_u8<S: Simd>(
     simd: S,
@@ -390,7 +373,6 @@ fn add_luma_noise_u8<S: Simd>(
     })
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn add_luma_noise_u16<S: Simd>(
     simd: S,
@@ -415,7 +397,6 @@ fn add_luma_noise_u16<S: Simd>(
     })
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn zip_i32_16<S: Simd>(
     simd: S,
@@ -435,7 +416,6 @@ fn zip_i32_16<S: Simd>(
     (simd.combine_i32x4(v0, v1), simd.combine_i32x4(v2, v3))
 }
 
-#[expect(clippy::inline_always)]
 #[inline(always)]
 fn lookup_i32_64<S: Simd>(simd: S, planes: &[[u8x64<S>; 4]; 4], index: u8x64<S>) -> [i32x8<S>; 8] {
     let qs = planes.each_ref().map(|plane| {
@@ -448,7 +428,6 @@ fn lookup_i32_64<S: Simd>(simd: S, planes: &[[u8x64<S>; 4]; 4], index: u8x64<S>)
     }))
 }
 
-#[expect(clippy::inline_always, clippy::too_many_arguments)]
 #[inline(always)]
 pub(super) fn add_wide_scale_noise_row<S: Simd, T: ReconSample>(
     simd: S,
@@ -500,7 +479,6 @@ pub(super) fn add_wide_scale_noise_row<S: Simd, T: ReconSample>(
     })
 }
 
-#[expect(clippy::inline_always, clippy::too_many_arguments)]
 #[inline(always)]
 fn add_wide_scale_noise_lanes<S: Simd, L: GrainLanes>(
     simd: S,
@@ -543,7 +521,6 @@ fn add_wide_scale_noise_lanes<S: Simd, L: GrainLanes>(
     });
 }
 
-#[expect(clippy::inline_always, clippy::too_many_arguments)]
 #[inline(always)]
 fn apply_wide_scale_block<S: Simd, L: GrainLanes>(
     simd: S,
