@@ -2152,7 +2152,7 @@ mod tests {
         };
         let reference = make_plane(EDGE, 16, 16, 0);
         let source = make_plane(0, 160, 112, 0);
-        let tables = SourceHashTables::of_plane(&reference, true).map(Arc::new);
+        let tables = SourceHashTables::of_luma(reference.visible().unwrap(), true).map(Arc::new);
         let idx = InterHashIndex::build(&source, [tables], true, false).unwrap();
         let hit = idx.search(&source, &reference, 0, (160, 112, 16, 16), &|_, _| 0);
         assert_eq!(hit, Some(((-144, -96), 0, 0)));
