@@ -85,6 +85,38 @@ fn avm_decodes_cfl_filters_like_splot() {
     }
 }
 
+/// A coarser quantizer never makes the key frame of a text page larger: the
+/// first pass knows that small leaves copy earlier glyphs, so it does not
+/// merge them into large leaves with a residual.
+#[test]
+fn text_key_frame_size_falls_with_the_quantizer() {
+    let config = config(256, 128, BitDepth::Eight, 6, 90);
+    let random = |seed: usize| (seed as u32 + 1).wrapping_mul(2_654_435_761) >> 13;
+    let glyph = |x: usize, y: usize| {
+        let letter = random(y / 16 * 32 + x / 8) as usize % 26;
+        let stroke = random(letter * 64 + y % 16 / 2 * 4 + x % 8 / 2);
+        let ink = (2..14).contains(&(y % 16)) && x % 8 < 6 && stroke % 5 < 2;
+        if ink { 20 } else { 235 }
+    };
+    let planes = [
+        (0..256 * 128).map(|at| glyph(at % 256, at / 256)).collect(),
+        vec![128; 128 * 64],
+        vec![128; 128 * 64],
+    ];
+    let page = SourceFrame::new(&config, 0, planes).unwrap();
+    let plan = crate::gop::plan(0, config.keyint);
+    let sizes = [128, 160, 176, 192].map(|qindex| {
+        let mut coder =
+            IntraFrameCoder::with_preset(&config, &crate::preset::SCREEN_PRESETS[6]).unwrap();
+        let coded = coder.encode_frame(&page, &plan, qindex).unwrap();
+        coded.temporal_unit.len()
+    });
+    assert!(
+        sizes.is_sorted_by(|fine, coarse| fine >= coarse),
+        "{sizes:?}"
+    );
+}
+
 /// Preset 9, fast enough for debug tests, with `set` applied.
 fn preset_with(set: impl FnOnce(&mut PresetParams)) -> &'static PresetParams {
     let mut preset = *crate::test_support::tool_row(9);

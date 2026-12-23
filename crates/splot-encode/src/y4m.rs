@@ -7,7 +7,9 @@ use std::io::{self, Read};
 
 use splot_recon::PixelFormat;
 
+use crate::config::Config;
 use crate::content::{ChromaSamplePosition, ContentDescription};
+use crate::frame::SourceFrame;
 
 /// Longest accepted stream or frame header line, in bytes.
 const MAX_HEADER_LEN: usize = 4096;
@@ -217,6 +219,40 @@ impl<R: Read> Y4mReader<R> {
     /// Returns a [`Y4mError`] for I/O failures, a malformed frame header, or a
     /// truncated frame.
     pub fn read_frame(&mut self) -> Result<Option<[Vec<u16>; 3]>, Y4mError> {
+        let wide = self.header.bytes_per_sample() == 2;
+        let planes = self.read_planes()?;
+        Ok(planes.map(|planes| {
+            planes.map(|bytes| {
+                if wide {
+                    words(bytes)
+                } else {
+                    bytes.iter().map(|&sample| u16::from(sample)).collect()
+                }
+            })
+        }))
+    }
+
+    /// Reads the next frame for an encoder of `config`, which has the size,
+    /// chroma format and bit depth of the stream. Returns `None` at the end of
+    /// the stream.
+    pub(crate) fn read_source(
+        &mut self,
+        config: &Config,
+        pts: u64,
+    ) -> Result<Option<crate::Result<SourceFrame>>, Y4mError> {
+        let header = self.header;
+        let planes = self.read_planes()?;
+        Ok(planes.map(|planes| {
+            if header.bytes_per_sample() == 2 {
+                return SourceFrame::new(config, pts, planes.map(words));
+            }
+            let sizes = header.plane_sizes();
+            SourceFrame::from_u8(config, pts, [0, 1, 2].map(|p| (planes[p], sizes[p].0)))
+        }))
+    }
+
+    /// The bytes of the Y, U and V planes of the next frame.
+    fn read_planes(&mut self) -> Result<Option<[&[u8]; 3]>, Y4mError> {
         let Some(line) = read_line(&mut self.reader)? else {
             return Ok(None);
         };
@@ -242,18 +278,17 @@ impl<R: Read> Y4mReader<R> {
 
         let mut rest = self.buffer.as_slice();
         Ok(Some(sizes.map(|(width, height)| {
-            let (bytes, tail) = rest.split_at(width * height * bytes_per_sample);
+            let (plane, tail) = rest.split_at(width * height * bytes_per_sample);
             rest = tail;
-            if bytes_per_sample == 2 {
-                bytes
-                    .chunks_exact(2)
-                    .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-                    .collect()
-            } else {
-                bytes.iter().map(|&sample| u16::from(sample)).collect()
-            }
+            plane
         })))
     }
+}
+
+/// The little-endian 16-bit samples of `bytes`.
+fn words(bytes: &[u8]) -> Vec<u16> {
+    let pairs = bytes.as_chunks().0.iter();
+    pairs.map(|&pair| u16::from_le_bytes(pair)).collect()
 }
 
 /// Reads one `\n`-terminated line without the newline. Returns `None` at a
@@ -405,6 +440,8 @@ fn parse_colorspace(value: &str) -> Option<(PixelFormat, u8, Option<Y4mChromaSit
 
 #[cfg(test)]
 mod tests {
+    use splot_recon::BitDepth;
+
     use super::*;
 
     fn read(input: &[u8]) -> Result<Y4mReader<&[u8]>, Y4mError> {
@@ -458,6 +495,32 @@ mod tests {
         assert_eq!(reader.header().format, PixelFormat::Yuv444);
         assert_eq!(reader.header().bit_depth, 10);
         assert_eq!(reader.read_frame()?, Some([vec![1023], vec![512], vec![1]]));
+        Ok(())
+    }
+
+    #[test]
+    fn source_frames_have_the_samples_of_the_stream() -> Result<(), Box<dyn std::error::Error>> {
+        for (tag, chroma, bit_depth) in [
+            ("420jpeg", PixelFormat::Yuv420, BitDepth::Eight),
+            ("422", PixelFormat::Yuv422, BitDepth::Eight),
+            ("mono", PixelFormat::Monochrome, BitDepth::Eight),
+            ("444p10", PixelFormat::Yuv444, BitDepth::Ten),
+        ] {
+            let mut input = format!("YUV4MPEG2 W5 H3 F1:1 C{tag}\n").into_bytes();
+            let frame_bytes = read(&input)?.header().frame_bytes();
+            input.extend_from_slice(b"FRAME\n");
+            input.extend((0..frame_bytes).map(|i| match bit_depth {
+                BitDepth::Eight => (i * 37) as u8,
+                BitDepth::Ten => [(i * 5) as u8, 3][i % 2],
+            }));
+            let mut config = Config::new(5, 3);
+            (config.chroma, config.bit_depth) = (chroma, bit_depth);
+            let planes = read(&input)?.read_frame()?.ok_or("no frame")?;
+            let mut reader = read(&input)?;
+            let frame = reader.read_source(&config, 7)?.ok_or("no frame")??;
+            assert_eq!(frame, SourceFrame::new(&config, 7, planes)?, "{tag}");
+            assert!(reader.read_source(&config, 8)?.is_none(), "{tag}");
+        }
         Ok(())
     }
 

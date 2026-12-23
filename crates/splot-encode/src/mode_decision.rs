@@ -1771,7 +1771,7 @@ pub(crate) fn two_pass_partition(
     let (luma, stride, ..) = coder.source.luma();
     let levels = select_first_pass_levels(
         motion.map(|_| open_loop),
-        (luma, stride),
+        ((luma, stride), coder.intrabc),
         root.dimensions()
             .ok()
             .map(|(w, _)| (root.col4() * 4, root.row4() * 4, w)),
