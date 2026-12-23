@@ -1883,7 +1883,12 @@ fn search_frame_at(
         SourceResidualCoder::new(&padded, u32::from(qindex), bit_depth, &coder.preset, lambda);
     residual.context = coder.preset_context(plan, u32::from(qindex));
     let (luma, stride, width, height) = padded.luma();
-    let bv_search = crate::intrabc::BvSearch::new(luma, stride, (width, height));
+    let bv_search = crate::intrabc::BvSearch::new(
+        luma,
+        stride,
+        (width, height),
+        writer.syntax().superblock_size4() * 4,
+    );
     residual.intrabc = (core.allow_intrabc == Some(true)).then_some(&bv_search);
     let (mut trees, mut counts) = (Vec::new(), [0; 2]);
     while writer.next_superblock_root().is_some() {

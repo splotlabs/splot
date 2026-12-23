@@ -1027,7 +1027,12 @@ fn intrabc_drl_streams_code_far_reference_vectors() {
         let mut residual =
             SourceResidualCoder::new(&padded, 90, BitDepth::Eight, &tiled_coder.preset, lambda);
         let (luma, stride, width, height) = padded.luma();
-        let bv_search = crate::intrabc::BvSearch::new(luma, stride, (width, height));
+        let bv_search = crate::intrabc::BvSearch::new(
+            luma,
+            stride,
+            (width, height),
+            writer.syntax().superblock_size4() * 4,
+        );
         residual.intrabc = Some(&bv_search);
         while writer.next_superblock_root().is_some() {
             let (tree, _) = writer
@@ -1105,7 +1110,12 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
     let mut residual =
         SourceResidualCoder::new(&padded, 90, BitDepth::Eight, &coder.preset, lambda);
     let (luma, stride, width, height) = padded.luma();
-    let bv_search = crate::intrabc::BvSearch::new(luma, stride, (width, height));
+    let bv_search = crate::intrabc::BvSearch::new(
+        luma,
+        stride,
+        (width, height),
+        writer.syntax().superblock_size4() * 4,
+    );
     residual.intrabc = Some(&bv_search);
     for _ in 0..6 {
         let tree = PartitionTree::Leaf(LeafChoice::largest(crate::encoder_syntax::IntraModes::DC));
@@ -1274,7 +1284,8 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
     let mut residual_hit =
         SourceResidualCoder::new(&padded_hit, 90, BitDepth::Eight, &coder.preset, lambda);
     let (hluma, hstride, hw, hh) = padded_hit.luma();
-    let hit_search = crate::intrabc::BvSearch::new(hluma, hstride, (hw, hh));
+    let hit_search =
+        crate::intrabc::BvSearch::new(hluma, hstride, (hw, hh), syntax.superblock_size4() * 4);
     residual_hit.intrabc = Some(&hit_search);
     let mut predicted = Vec::new();
     let mut hit_default = Vec::new();
@@ -1319,7 +1330,8 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
     let mut residual_unique =
         SourceResidualCoder::new(&padded_unique, 90, BitDepth::Eight, &coder.preset, lambda);
     let (uluma, ustride, uw, uh) = padded_unique.luma();
-    let unique_search = crate::intrabc::BvSearch::new(uluma, ustride, (uw, uh));
+    let unique_search =
+        crate::intrabc::BvSearch::new(uluma, ustride, (uw, uh), syntax.superblock_size4() * 4);
     residual_unique.intrabc = Some(&unique_search);
     let mut off = Vec::new();
     crate::intrabc::intrabc_choices(
