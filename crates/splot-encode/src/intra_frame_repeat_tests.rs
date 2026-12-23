@@ -46,28 +46,16 @@ fn repeat_config(mut config: Config, overrides: &[(&str, &str)]) -> Config {
 /// and the encoder recon of the frame each one
 /// outputs, in display order. `frame` makes the source of a content index.
 fn repeat_stream(config: &Config, content: &[u32], frame: Source) -> (Vec<Vec<u8>>, Vec<u8>) {
-    let recons: Arc<Mutex<BTreeMap<u64, Vec<u8>>>> = Arc::default();
-    let coder = Recording {
-        coder: IntraFrameCoder::new(config).unwrap(),
-        bit_depth: config.bit_depth,
-        recons: Arc::clone(&recons),
-    };
-    let mut encoder = Encoder::with_coder(config.clone(), Box::new(coder)).unwrap();
-    let mut packets = Vec::new();
-    for (display, &index) in content.iter().enumerate() {
+    let sources = (0..).zip(content).map(|(display, &index)| {
         let planes = frame(config, index).planes().clone();
-        let source = SourceFrame::new(config, display as u64, planes).unwrap();
-        encoder.send_frame(source).unwrap();
-        packets.extend(core::iter::from_fn(|| encoder.receive_packet().unwrap()));
-    }
-    encoder.flush().unwrap();
-    packets.extend(core::iter::from_fn(|| encoder.receive_packet().unwrap()));
+        SourceFrame::new(config, display, planes).unwrap()
+    });
+    let (packets, recons) = encode_layers(config, sources);
     let mut pts: Vec<u64> = packets.iter().map(|packet| packet.pts).collect();
     pts.sort_unstable();
     assert_eq!(pts, (0..content.len() as u64).collect::<Vec<_>>());
-    let recons = recons.lock().unwrap();
     let expected = (0..content.len() as u64)
-        .flat_map(|display| recons.range(..=display).next_back().unwrap().1.clone())
+        .flat_map(|display| recons.range(..=(display, 0)).next_back().unwrap().1.clone())
         .collect();
     (
         packets.into_iter().map(|packet| packet.data).collect(),
