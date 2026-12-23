@@ -94,6 +94,7 @@ pub(crate) type CodedReference = (
         splot_core::types::EmbeddedLayerId,
         splot_core::types::TemporalLayerId,
     ),
+    Option<std::sync::Arc<crate::screen::SourceHashTables>>,
 );
 
 /// The output of a [`FrameCoder`] for one frame.

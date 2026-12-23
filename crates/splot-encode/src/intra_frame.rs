@@ -57,6 +57,7 @@ use crate::preset::{CoeffLevel, FrameKind, PresetContext, PresetParams, Resoluti
 use crate::rate_control::FrameType;
 use crate::rd::coeff_rate::{CdfCoeffRates, RateSink, RowCaches, block_rate};
 use crate::rd::{Bits, Lambda, RdCost};
+use crate::screen::SourceHashTables;
 use crate::tile_writer::coeffs::eob;
 use crate::tile_writer::{
     KeyFrameTileWriter, ResidualCoder, SuperblockDecision, TileWriterError, TransformDecision,
@@ -80,6 +81,8 @@ pub(crate) struct IntraFrameCoder {
     pub(crate) bit_depth: BitDepth,
     pub(crate) chroma: PixelFormat,
     preset: PresetParams,
+    /// Whether inter frames search the block hashes of the coded sources.
+    hashes_sources: bool,
     /// What the next frame in coding order codes against.
     pub(crate) state: CodedState,
     /// The global atlas and local LCR/OPS OBUs placed before every key-frame
@@ -339,6 +342,10 @@ impl IntraFrameCoder {
             bit_depth: config.bit_depth,
             chroma: config.chroma,
             preset: *preset,
+            hashes_sources: preset.palette
+                && preset.fsc
+                && !config.single_picture
+                && config.keyint.get() > 1,
             tile_groups: config.tile_groups.get(),
             tiles,
             pool,
@@ -1284,6 +1291,11 @@ impl IntraFrameCoder {
             (&self.pre_seq_obus, &key_obus, self.xlayer),
             bru_params.zip(bru_tile_active.as_deref()),
         )?;
+        let source_hashes = (self.hashes_sources && plan.refresh_frame_flags != 0)
+            .then(|| SourceHashTables::new(source, preset))
+            .flatten()
+            .map(Arc::new);
+        let layers = (plan.mlayer, plan.tlayer);
         let coded = CodedFrame {
             temporal_unit,
             recon: SharedFrame::new(recon),
@@ -1291,7 +1303,7 @@ impl IntraFrameCoder {
             display_index: plan.display_index,
             film_grain_model: !grain_obu_empty,
             next: None,
-            reference: Some((core, initial, cdfs, ccso_blocks, (plan.mlayer, plan.tlayer))),
+            reference: Some((core, initial, cdfs, ccso_blocks, layers, source_hashes)),
             tip_output: None,
             bru_inactive: None,
             bru_source: (self.params.tools.bru && plan.refresh_frame_flags & 1 == 1)
