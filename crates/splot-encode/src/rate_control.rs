@@ -8,9 +8,8 @@
 //! frames predict from get a finer quantizer. [`Vbr`] and [`Cbr`] pick a base
 //! qindex per lookahead window so that the predicted bits of the window meet
 //! the budget, and add the same offsets. Their frame-size model is
-//! `bits = k * complexity / step(qindex)` with one `k` for key frames and one
-//! per mini-GOP layer (the deepest shared), learnt from the coded bits. All
-//! decisions are integer arithmetic.
+//! `bits = k * complexity / step(qindex)`. They learn separate values of `k`
+//! for flat and detailed frames in each class. All decisions use integers.
 
 use std::collections::VecDeque;
 
@@ -46,9 +45,8 @@ pub struct FramePlanInfo {
     /// Lookahead estimate of the frame's coding cost: the sum of its blocks'
     /// best SATD on the downscaled luma, each at least a floor.
     pub complexity: u64,
-    /// The complexity of a frame whose blocks all cost the floor. A frame
-    /// below twice this is flat: its size is mostly headers and says little
-    /// about the size of detailed frames.
+    /// The complexity of a frame whose blocks all cost the floor. Below
+    /// twice this value, the controller uses the model for flat frames.
     pub min_complexity: u64,
     /// The lookahead's suggested change to the base qindex: negative for
     /// frames that later frames predict from.
@@ -249,7 +247,7 @@ struct PlannedFrame {
     frame_index: u64,
     /// The model class.
     class: usize,
-    /// `0` for a flat frame.
+    flat: bool,
     complexity: u64,
     bit_depth: BitDepth,
     budget: u64,
@@ -264,11 +262,7 @@ pub struct Vbr {
     horizon: i64,
     /// Largest underspend and overspend the drift holds.
     drift_limits: (i64, i64),
-    model_q8: [u64; CLASSES],
-    learnt: [bool; CLASSES],
-    /// The mean coded size of the flat frames of each class, once one is
-    /// coded: mostly headers, whatever the qindex.
-    flat_bits: [Option<u64>; CLASSES],
+    model_q8: [[Option<u64>; 2]; CLASSES],
     /// Bits spent minus bits budgeted so far, within `drift_limits`.
     drift: i64,
     base: u16,
@@ -302,9 +296,7 @@ impl Vbr {
             frame_bits,
             horizon,
             drift_limits,
-            model_q8: INITIAL_MODEL_Q8,
-            learnt: [false; CLASSES],
-            flat_bits: [None; CLASSES],
+            model_q8: [[None; 2]; CLASSES],
             drift: 0,
             base: 128,
             longest_window: 0,
@@ -344,10 +336,13 @@ impl Vbr {
     }
 
     fn predict(&self, info: &FramePlanInfo, qindex: u16) -> u64 {
-        if let Some(bits) = self.flat_bits[class(info)].filter(|_| is_flat(info)) {
-            return bits;
-        }
-        let model = u128::from(self.model_q8[class(info)]);
+        let class = class(info);
+        let [detail, flat] = self.model_q8[class];
+        let k = flat
+            .filter(|_| is_flat(info))
+            .or(detail)
+            .unwrap_or(INITIAL_MODEL_Q8[class]);
+        let model = u128::from(k);
         let bits = (model * u128::from(info.complexity.max(1))
             / u128::from(step(qindex, info.bit_depth)))
             >> 8;
@@ -403,19 +398,18 @@ impl RateController for Vbr {
         if self.planned.len() >= 64 {
             self.planned.pop_front();
         }
-        let flat = is_flat(info);
         self.planned.push_back(PlannedFrame {
             frame_index: info.frame_index,
             class: class(info),
-            complexity: if flat { 0 } else { info.complexity },
+            flat: is_flat(info),
+            complexity: info.complexity,
             bit_depth: info.bit_depth,
             budget: self.budget(info.display_index),
         });
         with_offset(self.base, info.qindex_offset, info.bit_depth)
     }
 
-    /// Adds the frame to the drift, and learns its class's `k`, or the mean
-    /// size of the class's flat frames for a flat frame.
+    /// Adds the frame to the drift and updates its rate model.
     fn update(&mut self, stats: &FrameStats) {
         let planned = self
             .planned
@@ -425,6 +419,7 @@ impl RateController for Vbr {
         self.spend(stats.bits, planned.map_or(self.frame_bits, |p| p.budget));
         let Some(PlannedFrame {
             class,
+            flat,
             complexity,
             bit_depth,
             ..
@@ -432,23 +427,11 @@ impl RateController for Vbr {
         else {
             return;
         };
-        if complexity == 0 {
-            let mean = self.flat_bits[class].map_or(stats.bits, |bits| {
-                (bits.saturating_mul(3).saturating_add(stats.bits)) / 4
-            });
-            self.flat_bits[class] = Some(mean);
-            return;
-        }
         let observed = ((u128::from(stats.bits) * u128::from(step(stats.qp, bit_depth))) << 8)
             / u128::from(complexity.max(1));
-        let model = u128::from(self.model_q8[class]);
-        let blended = if self.learnt[class] {
-            (3 * model + observed) / 4
-        } else {
-            observed
-        };
-        self.model_q8[class] = u64::try_from(blended).unwrap_or(u64::MAX);
-        self.learnt[class] = true;
+        let model = &mut self.model_q8[class][usize::from(flat)];
+        let blended = model.map_or(observed, |k| (3 * u128::from(k) + observed) / 4);
+        *model = Some(u64::try_from(blended).unwrap_or(u64::MAX));
     }
 
     fn update_show_existing(&mut self, bits: u64) {
