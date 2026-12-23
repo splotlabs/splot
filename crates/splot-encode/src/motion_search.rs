@@ -312,6 +312,25 @@ impl MotionSearch {
         leaf_view(self.open_loop.get(ref_frame)?.as_ref()?, block)
     }
 
+    /// The reference samples of `block` and their stride at the lookahead
+    /// vector with the lowest SAD, or at the zero vector of reference 0 when
+    /// the lookahead has none; `None` when that reference is scaled.
+    pub(crate) fn open_loop_prediction(
+        &self,
+        block: (usize, usize, usize, usize),
+    ) -> Option<(&[u16], usize)> {
+        let (x, y, width, height) = block;
+        let (reference, mv) = (0..self.references.len())
+            .filter_map(|r| Some((r, self.open_loop_leaf(r, block)?)))
+            .min_by_key(|(_, leaf)| leaf.sad)
+            .and_then(|(r, leaf)| Some((r, leaf.seeds[0]?)))
+            .unwrap_or((0, MotionVector::default()));
+        let reference = self.references.get(reference).filter(|r| !r.scaled)?;
+        let (x, y) = (x as i32 + mv.col / FULL, y as i32 + mv.row / FULL);
+        let samples = reference.full.block(x, y, width, height)?;
+        Some((samples, reference.full.stride))
+    }
+
     /// The lookahead open-loop motion fields stored for each list reference.
     pub(crate) fn open_loop(&self) -> &[Option<Arc<FrameMotion>>] {
         &self.open_loop
@@ -1203,28 +1222,10 @@ impl MotionSearch {
         self.mv_sad_strided(syntax, ref_frame, block, mv, step)
     }
 
-    pub(crate) fn zero_sad(&self, block: (usize, usize, usize, usize), exact: bool) -> Option<u64> {
-        let (left, top, width, height) = block;
-        let reference = self.references.first().filter(|r| !r.scaled)?;
-        let src = self
-            .source
-            .full
-            .block(left as i32, top as i32, width, height)?;
-        let pred = reference
-            .full
-            .block(left as i32, top as i32, width, height)?;
-        let decimate =
-            usize::from(!exact && self.fast_me >= 2 && height >= 16 && height.is_multiple_of(2));
-        let dims = BlockDims::new(width, height >> decimate).ok()?;
-        Some(
-            u64::from(fullpel_sad(
-                src,
-                self.source.full.stride << decimate,
-                pred,
-                reference.full.stride << decimate,
-                dims,
-            )) << decimate,
-        )
+    /// The SAD of `block` at the zero vector of an unscaled reference 0.
+    pub(crate) fn zero_sad(&self, block: (usize, usize, usize, usize)) -> Option<u64> {
+        self.references.first().filter(|r| !r.scaled)?;
+        self.colocated_sad(block)
     }
 
     pub(crate) fn mv_sad_strided(

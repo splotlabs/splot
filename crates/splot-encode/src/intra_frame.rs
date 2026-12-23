@@ -99,7 +99,7 @@ pub(crate) struct IntraFrameCoder {
     presentation: crate::content::PresentationClock,
     /// [`crate::Config::multi_frame_header`].
     multi_frame_header: bool,
-    tiles: FrameTiles,
+    pub(crate) tiles: FrameTiles,
     /// [`crate::Config::tile_groups`].
     tile_groups: u32,
     /// Codes the frames of a wave and the tiles of a frame; `None` with one thread.
@@ -1540,7 +1540,7 @@ pub(crate) struct SourceResidualCoder<'a> {
     pub(crate) source: &'a PaddedSource,
     pub(crate) qindex: u32,
     /// The frame is coded lossless (`base_q_idx = 0`, § 5.18.6.1).
-    lossless: bool,
+    pub(crate) lossless: bool,
     pub(crate) bit_depth: BitDepth,
     preset: &'a PresetParams,
     pub(crate) lambda: Lambda,
