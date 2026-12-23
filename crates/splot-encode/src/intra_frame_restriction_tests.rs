@@ -181,10 +181,10 @@ fn max_pb_aspect_ratio_limits_every_coded_block() {
 #[test]
 fn chroma_dct_only_codes_dct_chroma_transforms() {
     let chroma = [PlaneId::U, PlaneId::V];
-    let off = key_frame_types(&stream(YUV420, 5, &[], 1).0, &chroma);
+    let off = key_frame_types(&stream(YUV420, 4, &[], 1).0, &chroma);
     assert!(off.iter().any(|&t| t != TxType::DctDct), "{off:?}");
     for format in [YUV420, YUV444] {
-        let units = checked_stream(format, 5, &[("chroma_dct_only", "1")]);
+        let units = checked_stream(format, 4, &[("chroma_dct_only", "1")]);
         let tq = sequence(&units).transform_quant_entropy;
         assert!(tq.enable_chroma_dctonly);
         let types = key_frame_types(&units, &chroma);
