@@ -24,8 +24,6 @@ use crate::encoder_syntax::{
 
 use crate::motion_search::MotionSearch;
 use crate::rd::coeff_rate::RateSink;
-#[cfg(feature = "search-observer")]
-use crate::study::{Metric, Worker};
 use crate::tile_writer::{InterPrediction, Result, snap_mv};
 
 /// The warp leaves per thousand inter leaves below which a layer stops coding
@@ -47,11 +45,8 @@ pub(crate) fn search(
     leaf: &LeafBlock,
     (ref_frame, found, beat): (usize, MotionVector, u64),
     keep: usize,
-    #[cfg(feature = "search-observer")] work: &Worker,
 ) -> Result<Vec<(u64, InterPrediction)>> {
     let Some(options) = syntax.warp_options(leaf, ref_frame)? else {
-        #[cfg(feature = "search-observer")]
-        work.add(Metric::WarpBlocked, 1);
         return Ok(Vec::new());
     };
     let mut scorer = Scorer {
@@ -61,8 +56,6 @@ pub(crate) fn search(
         rect: crate::mode_decision::leaf_rect(leaf)?,
         found,
         scored: Vec::new(),
-        #[cfg(feature = "search-observer")]
-        unsupported: 0,
         bases: [None; WARP_CANDIDATES + 1],
         predictions: Vec::new(),
         predicted: Vec::new(),
@@ -108,13 +101,6 @@ pub(crate) fn search(
         scorer.refine_delta(options.six_param)?;
         scorer.refine_vector()?;
     }
-    #[cfg(feature = "search-observer")]
-    {
-        work.add(Metric::WarpSearch, 1);
-        work.add(Metric::WarpScored, scorer.scored.len());
-        work.add(Metric::WarpUnsupported, scorer.unsupported);
-        work.add(Metric::WarpPredictions, scorer.predictions.len());
-    }
     let mut scored = scorer.scored;
     scored.sort_by_key(|&(cost, _)| cost);
     let mut out: Vec<(u64, InterPrediction)> = Vec::new();
@@ -138,8 +124,6 @@ struct Scorer<'a, 'b> {
     rect: (usize, usize, usize, usize),
     found: MotionVector,
     scored: Vec<(u64, WarpModes)>,
-    #[cfg(feature = "search-observer")]
-    unsupported: usize,
     /// The difference base of each `WARPMV` candidate, then the one every
     /// `WARP_NEWMV` model shares.
     bases: [Option<MotionVector>; WARP_CANDIDATES + 1],
@@ -159,13 +143,7 @@ impl Scorer<'_, '_> {
                 self.scored.push((cost, modes));
                 Ok(Some(cost))
             }
-            Err(EncoderSyntaxError::Unsupported(_)) => {
-                #[cfg(feature = "search-observer")]
-                {
-                    self.unsupported += 1;
-                }
-                Ok(None)
-            }
+            Err(EncoderSyntaxError::Unsupported(_)) => Ok(None),
             Err(error) => Err(error.into()),
         }
     }
