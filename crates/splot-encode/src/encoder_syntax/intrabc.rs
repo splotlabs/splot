@@ -8,6 +8,7 @@
 use core::ops::Range;
 
 use crate::symbol_encoder::SymbolSink;
+use splot_decode::codec_shared::filters::wienerns_lr::intrabc_ref_mv_stack::IntrabcRefMvs;
 
 use super::encoder_leaf::{EncoderInterTile, MvdCoding};
 use super::{
@@ -129,6 +130,10 @@ impl IntraTileSyntax {
     /// # Errors
     /// Returns [`EncoderSyntaxError`] when `leaf` codes no `use_intrabc`.
     pub fn intrabc_ref_bvs(&mut self, leaf: &LeafBlock) -> Result<Vec<MotionVector>> {
+        Ok(self.intrabc_stack(leaf)?.to_vec())
+    }
+
+    pub(crate) fn intrabc_stack(&mut self, leaf: &LeafBlock) -> Result<IntrabcRefMvs> {
         if !self.intrabc_allowed(leaf) {
             return Err(NO_INTRABC);
         }
@@ -331,7 +336,17 @@ impl IntraTileSyntax {
         modes: IntrabcModes,
         symbols: &mut impl SymbolSink,
     ) -> Result<()> {
-        let refs = self.intrabc_ref_bvs(leaf)?;
+        let refs = self.intrabc_stack(leaf)?;
+        self.write_intrabc_with_refs(leaf, modes, &refs, symbols)
+    }
+
+    pub(crate) fn write_intrabc_with_refs(
+        &mut self,
+        leaf: &LeafBlock,
+        modes: IntrabcModes,
+        refs: &IntrabcRefMvs,
+        symbols: &mut impl SymbolSink,
+    ) -> Result<()> {
         let reference = *refs.get(modes.drl).ok_or(NO_INTRABC)?;
         let tile = &self.inter_ref()?.tile;
         let contexts = tile.intrabc_contexts(&leaf.frontier).ok_or(NO_INTRABC)?;

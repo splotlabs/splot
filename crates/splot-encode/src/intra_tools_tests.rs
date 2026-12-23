@@ -1331,7 +1331,8 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
     let row = syntax.children(root, Partition::Horz).unwrap()[0];
     let node = syntax.children(row, Partition::Vert).unwrap()[0];
     let leaf = syntax.leaf(node).unwrap();
-    let refs = syntax.intrabc_ref_bvs(&leaf).unwrap();
+    let refs = syntax.intrabc_stack(&leaf).unwrap();
+    assert_eq!(&*refs, syntax.intrabc_ref_bvs(&leaf).unwrap());
     assert_eq!(refs.len(), 4);
     let vectors = syntax.intrabc_vectors(&leaf).unwrap();
     let adapting_rate =
@@ -1358,13 +1359,13 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
     let rate_zero = adapting_rate(syntax, refs[far], 0);
     let rate_far = adapting_rate(syntax, refs[far], far);
     assert_eq!(
-        crate::intrabc::intrabc_bv_rate(syntax, &leaf, refs[far], 0)
+        crate::intrabc::intrabc_bv_rate(syntax, &leaf, refs[far], 0, &refs)
             .unwrap()
             .unwrap(),
         rate_zero
     );
     assert_eq!(
-        crate::intrabc::intrabc_bv_rate(syntax, &leaf, refs[far], far)
+        crate::intrabc::intrabc_bv_rate(syntax, &leaf, refs[far], far, &refs)
             .unwrap()
             .unwrap(),
         rate_far
@@ -1374,7 +1375,7 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
         "zero-BVD at drl={far} ({rate_far:?}) should beat drl=0 + BVD ({rate_zero:?})"
     );
     assert_eq!(
-        crate::intrabc::best_drl_by_rate(syntax, &leaf, refs[far], refs.len())
+        crate::intrabc::best_drl_for_refs(syntax, &leaf, refs[far], &refs)
             .unwrap()
             .unwrap()
             .0,
@@ -1387,13 +1388,13 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
     let rate_near_zero = adapting_rate(syntax, near_far, 0);
     let rate_near_far = adapting_rate(syntax, near_far, far);
     assert_eq!(
-        crate::intrabc::intrabc_bv_rate(syntax, &leaf, near_far, 0)
+        crate::intrabc::intrabc_bv_rate(syntax, &leaf, near_far, 0, &refs)
             .unwrap()
             .unwrap(),
         rate_near_zero
     );
     assert_eq!(
-        crate::intrabc::intrabc_bv_rate(syntax, &leaf, near_far, far)
+        crate::intrabc::intrabc_bv_rate(syntax, &leaf, near_far, far, &refs)
             .unwrap()
             .unwrap(),
         rate_near_far
@@ -1403,7 +1404,7 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
         "small BVD at drl={far} ({rate_near_far:?}) should beat far BVD at drl=0 ({rate_near_zero:?})"
     );
     assert_eq!(
-        crate::intrabc::best_drl_by_rate(syntax, &leaf, near_far, refs.len())
+        crate::intrabc::best_drl_for_refs(syntax, &leaf, near_far, &refs)
             .unwrap()
             .unwrap()
             .0,
@@ -1416,7 +1417,7 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
     let (lx, ly) = (leaf.col4() * 4, leaf.row4() * 4);
     let mut hash_hit_case: Option<(MotionVector, usize)> = None;
     let bv_bits = |syntax: &mut _, bv| {
-        let bits = crate::intrabc::intrabc_bv_rate(syntax, &leaf, bv, 0).unwrap();
+        let bits = crate::intrabc::intrabc_bv_rate(syntax, &leaf, bv, 0, &refs).unwrap();
         bits.unwrap().0
     };
     for (unit, row, col) in [(8, 0, 100), (8, 5, 100), (2, 1, 41), (2, 5, 101)] {
@@ -1447,19 +1448,19 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
             let r0 = adapting_rate(syntax, bv, 0);
             let rf = adapting_rate(syntax, bv, l1_nearest);
             assert_eq!(
-                crate::intrabc::intrabc_bv_rate(syntax, &leaf, bv, 0)
+                crate::intrabc::intrabc_bv_rate(syntax, &leaf, bv, 0, &refs)
                     .unwrap()
                     .unwrap(),
                 r0
             );
             assert_eq!(
-                crate::intrabc::intrabc_bv_rate(syntax, &leaf, bv, l1_nearest)
+                crate::intrabc::intrabc_bv_rate(syntax, &leaf, bv, l1_nearest, &refs)
                     .unwrap()
                     .unwrap(),
                 rf
             );
             if r0 < rf {
-                let (picked, _) = crate::intrabc::best_drl_by_rate(syntax, &leaf, bv, refs.len())
+                let (picked, _) = crate::intrabc::best_drl_for_refs(syntax, &leaf, bv, &refs)
                     .unwrap()
                     .unwrap();
                 assert_eq!(picked, 0);
