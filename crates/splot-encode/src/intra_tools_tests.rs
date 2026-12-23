@@ -857,6 +857,90 @@ fn local_intrabc_streams_decode_when_the_last_superblock_is_cut() {
     }
 }
 
+/// A key frame of three superblock rows of `1 << sb_log2`, flat but for noise
+/// in the first 64x64 region that the last row repeats, coded on `threads`
+/// threads: the unit, the encoder recon and the count of leaves that copy
+/// from two superblock rows up.
+fn far_row_stream(
+    (threads, chroma, bit_depth): (usize, PixelFormat, BitDepth),
+    sb_log2: u8,
+) -> (Vec<u8>, Vec<u8>, usize) {
+    let up = 2u32 << sb_log2;
+    let mut config = config(256, 3 << sb_log2, bit_depth, 9, 90);
+    config.chroma = chroma;
+    config.threads = splot_parallel::ThreadCount::from(threads);
+    let max = bit_depth.max_sample();
+    let sizes = config.plane_sizes().unwrap();
+    let planes = core::array::from_fn(|plane| {
+        let (width, height) = sizes
+            .get(plane)
+            .map_or((1, 0), |size| (size.width() as u32, size.height() as u32));
+        let ink = |i: u32| {
+            let (x, y) = (i % width, i / width % up);
+            let noise = (y << 16 | x).wrapping_mul(0x9E37_79B1);
+            let noise = (noise ^ (noise >> 15)).wrapping_mul(0x85EB_CA6B);
+            plane == 0 && x < 64 && y < 64 && noise >> 31 == 1
+        };
+        (0..width * height)
+            .map(|i| if ink(i) { max / 8 } else { max / 2 })
+            .collect()
+    });
+    let source = SourceFrame::new(&config, 0, planes).unwrap();
+    let preset = local_intrabc_preset(true, sb_log2);
+    let mut coder = IntraFrameCoder::with_preset(&config, preset).unwrap();
+    let key = crate::gop::plan(0, config.keyint);
+    let far = |choice: &LeafChoice| {
+        choice
+            .intrabc
+            .is_some_and(|modes| modes.bv.row == -8 * up as i32 && modes.bv.col == 0)
+    };
+    let trees = search_frame(&coder, &key, &source, bit_depth);
+    let far = trees.iter().map(|tree| leaves(tree, far)).sum();
+    let coded = coder.encode_frame(&source, &key, 90).unwrap();
+    let recon = recon_bytes(&coded, bit_depth);
+    (coded.temporal_unit, recon, far)
+}
+
+/// IntraBC copies from a superblock row further up than the one above
+/// (§ 6.19.7.12 has no row limit): the streams decode to the encoder recon in
+/// every chroma format and both bit depths with 64x64 and 128x128
+/// superblocks, and 1, 2 and 8 threads write the same bytes.
+#[test]
+fn intrabc_copies_from_two_superblock_rows_up() {
+    for sb_log2 in [6, 7] {
+        each_case(CHROMAS, |chroma| {
+            for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+                let (units, recon, far) = far_row_stream((2, chroma, bit_depth), sb_log2);
+                let name = format!("{chroma:?} {bit_depth:?} sb {sb_log2}");
+                assert!(far > 0, "{name}");
+                assert_same_samples(&decode(&units), &recon, &name);
+            }
+        });
+        let bytes =
+            |threads| far_row_stream((threads, PixelFormat::Yuv420, BitDepth::Ten), sb_log2).0;
+        let one = bytes(1);
+        each_case([2, 8], |threads| {
+            assert!(bytes(threads) == one, "{threads} threads, sb {sb_log2}");
+        });
+    }
+}
+
+/// AVM decodes IntraBC copies from two superblock rows up like splot.
+#[test]
+#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+fn avm_decodes_intrabc_from_two_superblock_rows_up_like_splot() {
+    let Some(avmdec) = avm_decoder() else {
+        return;
+    };
+    for (sb_log2, bit_depth) in [(6, BitDepth::Eight), (7, BitDepth::Ten)] {
+        let (units, recon, far) = far_row_stream((2, PixelFormat::Yuv420, bit_depth), sb_log2);
+        assert!(far > 0, "sb {sb_log2}");
+        let size = (256, 3 << sb_log2);
+        let avm = avm_decode(&avmdec, &[units], size, bit_depth, "far-intrabc");
+        assert!(avm == recon, "far intrabc sb {sb_log2}: AVM output differs");
+    }
+}
+
 /// AVM decodes local-area IntraBC key frames to the encoder recon.
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
