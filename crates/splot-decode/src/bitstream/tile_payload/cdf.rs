@@ -42,11 +42,7 @@ pub use self::block_rows::{
     EobPtSize, MvCdfSelector, PB_MV_PRECISION_CDF_ROW_LEN,
 };
 pub use self::coeff_rows::{CoeffBaseRow, CoeffCdfRows, CoeffCdfSelector, CoeffLevelRows};
-#[cfg(any(debug_assertions, fuzzing, test))]
-pub(in crate::bitstream::tile_payload::cdf) use self::util::cdf_store_valid;
-pub(in crate::bitstream::tile_payload::cdf) use self::util::{
-    avg_cdf_store, blend_cdf_store, scale_cdf_store,
-};
+
 use self::util::{
     checked_context, checked_plane, checked_square_split_plane, tx_partition_type_array,
 };
@@ -176,10 +172,7 @@ impl TileCdfSubset {
     /// Averages every row 3:1 with `other`.
     #[inline]
     pub fn blend_three_to_one(&mut self, other: &Self) {
-        let own = self.rows.clone();
-        for (tile_num, rows) in (0..).zip([&*own, &*own, &*own, &*other.rows]) {
-            self.rows.avg_from_tile(tile_num, rows, 2);
-        }
+        self.rows.average::<true>(&other.rows, 0, 2);
     }
 }
 
@@ -599,28 +592,6 @@ impl TileCdfRows {
                 sel => self.block.row_mut(sel),
             }
         }
-    }
-    fn avg_from_tile(&mut self, tile_num: u32, tile: &Self, num_log2: u8) {
-        avg_cdf_store(
-            &mut self.store,
-            &tile.store,
-            &Self::BOUNDS,
-            tile_num,
-            num_log2,
-        );
-        self.block.avg_from_tile(tile_num, &tile.block, num_log2);
-    }
-    fn blend(&mut self, primary: &Self, saved: &Self) {
-        blend_cdf_store(&mut self.store, &primary.store, &saved.store, &Self::STATE);
-        self.block.blend(&primary.block, &saved.block);
-    }
-    fn scale_counts_for_frame_end_update(&mut self) {
-        scale_cdf_store(&mut self.store, &Self::STATE);
-        self.block.scale_counts_for_frame_end_update();
-    }
-    #[cfg(any(debug_assertions, fuzzing, test))]
-    pub(crate) fn rows_valid(&self) -> bool {
-        cdf_store_valid(&self.store, &Self::BOUNDS) && self.block.rows_valid()
     }
 }
 

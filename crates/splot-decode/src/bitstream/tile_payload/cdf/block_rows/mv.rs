@@ -18,13 +18,8 @@ use splot_core::tables::cdf::{
 };
 
 use super::super::block_read::{read_row, row_at};
-#[cfg(any(debug_assertions, fuzzing, test))]
-use super::super::cdf_store_valid;
 use super::super::util::checked_context;
-use super::super::{
-    CDF_ROW_LEN, CdfSelectorAxis, TileCdfArray, TileCdfError, avg_cdf_store, blend_cdf_store,
-    scale_cdf_store,
-};
+use super::super::{CDF_ROW_LEN, CdfSelectorAxis, TileCdfArray, TileCdfError};
 
 const MV_CONTEXTS: usize = 2;
 const SHELL_OFFSET_LOW_CLASS_BANKS: usize = 2;
@@ -241,14 +236,6 @@ impl MvCdfRows {
             S::AmvdIndex { comp } => read_row(sym, row_at(self.amvd_index(), comp)),
         };
         Some(out as u8)
-    }
-
-    crate_getters! {
-        pub(crate) fn average_from_tile(&mut self, tile: &Self, tile_num: u32, num_log2: u8) => avg_cdf_store(&mut self.store, &tile.store, &Self::BOUNDS, tile_num, num_log2);
-        pub(crate) fn blend(&mut self, primary: &Self, saved: &Self) => blend_cdf_store(&mut self.store, &primary.store, &saved.store, &Self::STATE);
-        #[cfg(any(debug_assertions, fuzzing, test))]
-        pub(crate) fn rows_valid(&self) -> bool => cdf_store_valid(&self.store, &Self::BOUNDS);
-        pub(crate) fn scale_counts(&mut self) => scale_cdf_store(&mut self.store, &Self::STATE);
     }
 
     fn joint_shell_class_row_mut(

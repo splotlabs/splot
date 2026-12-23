@@ -15,14 +15,9 @@ use splot_core::tables::cdf::{
 };
 
 use super::block_read::row_at;
-#[cfg(any(debug_assertions, fuzzing, test))]
-use super::cdf_store_valid;
 use super::coeff_context::CoeffBaseSelection;
 use super::util::checked_context;
-use super::{
-    CDF_ROW_LEN, CdfSelectorAxis, CoeffCdfQContext, TileCdfArray, TileCdfError, avg_cdf_store,
-    blend_cdf_store, scale_cdf_store,
-};
+use super::{CDF_ROW_LEN, CdfSelectorAxis, CoeffCdfQContext, TileCdfArray, TileCdfError};
 
 macro_rules! coeff_consts { ($($vis:vis $n:ident = $v:expr;)*) => { $($vis const $n: usize = $v;)* }; }
 coeff_consts! {
@@ -160,11 +155,7 @@ impl CoeffCdfRows {
         pub fn base_row(&mut self, sel: CoeffBaseSelection, tx_size: usize, tcq_ctx: usize) -> Result<CoeffBaseRow<'_>, TileCdfError> => self.level_rows(tx_size)?.base_row(sel, tcq_ctx);
         pub fn br_row(&mut self, plane: usize, is_lf: bool, ctx: usize) -> Result<&mut [u16; COEFF_BR_ROW_LEN], TileCdfError> => self.level_rows(0)?.br_row(plane, is_lf, ctx);
         pub(crate) fn level_rows(&mut self, tx_size: usize) -> Result<CoeffLevelRows<'_>, TileCdfError> => Ok(CoeffLevelRows { cdf: self, tx_size: checked_tx_size(TileCdfArray::CoeffBase, tx_size)? });
-        pub(crate) fn avg_from_tile(&mut self, tile_num: u32, tile: &Self, num_log2: u8) => avg_cdf_store(&mut self.store, &tile.store, &Self::BOUNDS, tile_num, num_log2);
-        pub(crate) fn blend(&mut self, primary: &Self, saved: &Self) => blend_cdf_store(&mut self.store, &primary.store, &saved.store, &Self::STATE);
-        #[cfg(any(debug_assertions, fuzzing, test))]
-        pub(crate) fn rows_valid(&self) -> bool => cdf_store_valid(&self.store, &Self::BOUNDS);
-        pub(crate) fn scale_counts_for_frame_end_update(&mut self) => scale_cdf_store(&mut self.store, &Self::STATE);
+
     }
     #[inline]
     pub fn row_mut(&mut self, selector: CoeffCdfSelector) -> Result<&mut [u16], TileCdfError> {
