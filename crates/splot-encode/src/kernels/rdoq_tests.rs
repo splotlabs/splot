@@ -117,8 +117,9 @@ fn block_rate(b: &RdoqBlock<'_>, levels: &[i32], rates: &mut impl CoeffRates) ->
     for c in (0..eob).rev() {
         let level = levels[usize::from(scan[c])].unsigned_abs();
         let costs = walk.costs(rates, c, c + 1 == eob, level, None);
-        rate += u64::from(costs.rate(level, walk.hr_level_avg).0);
-        walk.commit(c, level, &costs).unwrap();
+        let (bits, next) = costs.rate(level, walk.hr_level_avg);
+        rate += u64::from(bits);
+        walk.commit(c, level, &costs, next).unwrap();
     }
     rate
 }
@@ -364,9 +365,8 @@ fn parity_fixup_reports_an_unreachable_rule() {
     );
 }
 
-#[test]
-fn huge_lambda_codes_nothing() {
-    let b = RdoqBlock {
+fn small_block() -> RdoqBlock<'static> {
+    RdoqBlock {
         dc_q2: 64,
         ac_q2: 64,
         dq_denom: 1,
@@ -376,7 +376,37 @@ fn huge_lambda_codes_nothing() {
         plane: 0,
         tx_type: TxType::DctDct,
         qm: None,
-    };
+    }
+}
+
+#[test]
+fn ties_keep_the_later_end_of_block() {
+    for previous in [0, 1] {
+        let mut b = small_block();
+        let pos = usize::from(Walk::new(&b).unwrap().scan[previous]);
+        let mut expected = vec![0; 16];
+        expected[0] = previous as i32;
+        let before = block_rate(&b, &expected, &mut ApproxCoeffRates);
+        expected[pos] = -1;
+        let extra_rate = block_rate(&b, &expected, &mut ApproxCoeffRates) - before;
+        let tie_lambda = extra_rate << 16;
+        b.ac_q2 = 8 * extra_rate as u32;
+        b.dc_q2 = if previous == 0 { b.ac_q2 } else { 8 * 4096 };
+        let mut coeffs = vec![0; 16];
+        coeffs[0] = 4096;
+        coeffs[pos] = -(extra_rate as i32);
+        let price = |delta| run(&SimdKernels, &b, &coeffs, tie_lambda + delta);
+        assert_eq!(price(0), (expected.clone(), coeffs.clone(), previous + 1));
+        let shorter = price(1);
+        expected[pos] = 0;
+        coeffs[pos] = 0;
+        assert_eq!(shorter, (expected, coeffs, previous));
+    }
+}
+
+#[test]
+fn huge_lambda_codes_nothing() {
+    let b = small_block();
     let coeffs = [40, -24, 16, 9, 0, 3, -2, 1, 0, 0, 0, 0, 0, 0, 0, 1];
     assert!(run(&SimdKernels, &b, &coeffs, 0).2 > 0);
     assert_eq!(
@@ -387,56 +417,22 @@ fn huge_lambda_codes_nothing() {
 
 #[test]
 fn rejects_invalid_blocks() {
-    let mut b = RdoqBlock {
-        dc_q2: 64,
-        ac_q2: 64,
-        dq_denom: 1,
-        bit_depth: BitDepth::Eight,
-        log2_width: 6,
-        log2_height: 2,
-        plane: 0,
-        tx_type: TxType::DctDct,
-        qm: None,
-    };
-    let mut out = [0; 16];
-    let mut dq = [0; 16];
-    assert!(
-        rdoq(
-            &SimdKernels,
-            &b,
-            &[0; 16],
-            &mut ApproxCoeffRates,
-            1,
-            &mut out,
-            &mut dq
-        )
-        .is_err()
-    );
-    b.log2_width = 2;
-    assert!(
-        rdoq(
-            &SimdKernels,
-            &b,
-            &[0; 15],
-            &mut ApproxCoeffRates,
-            1,
-            &mut out,
-            &mut dq
-        )
-        .is_err()
-    );
-    assert!(
-        rdoq(
-            &SimdKernels,
-            &b,
-            &[0; 16],
-            &mut ApproxCoeffRates,
-            1,
-            &mut out[..8],
-            &mut dq
-        )
-        .is_err()
-    );
+    for (width, n, len) in [(6, 16, 16), (2, 15, 16), (2, 16, 8)] {
+        let mut b = small_block();
+        b.log2_width = width;
+        assert!(
+            rdoq(
+                &SimdKernels,
+                &b,
+                &[0; 16][..n],
+                &mut ApproxCoeffRates,
+                1,
+                &mut [0; 16][..len],
+                &mut [0; 16]
+            )
+            .is_err()
+        );
+    }
 }
 
 /// A smooth gradient plus noise, like an intra prediction residual.
