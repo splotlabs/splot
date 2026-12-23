@@ -2,7 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Screen-content detection: drawn content (text, UI, graphics) has few
-//! distinct values in blocks that are not flat, camera content has many.
+//! distinct values, far apart, in blocks that are not flat. Camera content has
+//! many, or few that are close together after a contrast stretch.
 
 use std::sync::{Arc, OnceLock};
 
@@ -686,14 +687,17 @@ fn lookup_table(
 
 /// The side of the luma blocks the detector counts.
 const BLOCK: usize = 8;
-/// A block that is not flat with at most this many luma values looks drawn.
+/// A block with at most this many luma values looks drawn when its range is
+/// also at least [`DRAWN_RANGE_8BIT`].
 const DRAWN_COLOURS: usize = 8;
+/// The least luma range (in 8-bit steps) of a drawn block.
+const DRAWN_RANGE_8BIT: u16 = 48;
 /// A luma range at most this (in 8-bit steps) is flat.
 const FLAT_RANGE_8BIT: u16 = 8;
 /// The share of drawn blocks among the blocks that are not flat, in 1/64,
-/// that marks screen content: measured 19/64 on screendata and 35/64 on
-/// desktop_credits, at most 1/64 on park_joy, paris, niklas and rush_hour.
-const SCREEN_SHARE_64: usize = 6;
+/// that marks screen content: measured at least 5.4/64 on 34 screen clips and
+/// screenshots, at most 2.4/64 on 86 camera, animation and game clips.
+const SCREEN_SHARE_64: usize = 4;
 
 /// Whether `frame` looks like screen content by the luma of its whole 8x8
 /// blocks.
@@ -703,7 +707,7 @@ pub(crate) fn is_screen_content(frame: &SourceFrame) -> bool {
     };
     let (width, height) = (luma.width(), luma.height());
     let samples = &frame.planes()[0];
-    let flat = FLAT_RANGE_8BIT << (frame.bit_depth().max_sample().count_ones() - 8);
+    let scale = frame.bit_depth().max_sample().count_ones() - 8;
     let mut block = [0u16; BLOCK * BLOCK];
     let (mut textured, mut drawn) = (0usize, 0usize);
     for y in (0..height / BLOCK * BLOCK).step_by(BLOCK) {
@@ -715,9 +719,10 @@ pub(crate) fn is_screen_content(frame: &SourceFrame) -> bool {
                 }
             }
             let (colours, range) = kernels().block_colours(&block, DRAWN_COLOURS);
-            if range > flat {
+            if range > FLAT_RANGE_8BIT << scale {
                 textured += 1;
-                drawn += usize::from(colours <= DRAWN_COLOURS);
+                let far_apart = range >= DRAWN_RANGE_8BIT << scale;
+                drawn += usize::from(colours <= DRAWN_COLOURS && far_apart);
             }
         }
     }
@@ -768,6 +773,12 @@ mod tests {
         });
         assert!(!is_screen_content(&noise));
         assert!(!is_screen_content(&frame(BitDepth::Ten, |_, _| 512)));
+        for (bit_depth, scale) in [(BitDepth::Eight, 1), (BitDepth::Ten, 4)] {
+            let stretched = frame(bit_depth, |x, y| {
+                (((x + 3 * y) % 7) as u16 * 2 + 100) * scale
+            });
+            assert!(!is_screen_content(&stretched), "{bit_depth:?}");
+        }
     }
 
     /// Sequence header of the stream the encoder writes for `frame` at `preset`.
