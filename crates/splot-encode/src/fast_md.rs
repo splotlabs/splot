@@ -18,6 +18,8 @@ use intra::{
 use partition::{FastLevels, select_fast_levels};
 
 use crate::mode_decision::estimate_search::EstimateResidualCoder;
+use crate::mode_decision::two_pass_partition;
+pub(crate) use staged::choose_leaf_shortlist;
 pub(crate) use zero::FastZeroCache;
 
 use std::collections::HashMap;
@@ -115,8 +117,8 @@ pub(crate) fn resolve_superblock_quant(
     Ok((lambda, target, block_qindex))
 }
 
-/// Runs fast mode decision under `PartitionSearch` (`fast_md >= 1` when
-/// single-pass direct coding is inactive).
+/// The partition tree of the superblock at `root`, searched at `inputs.level`
+/// (when single-pass direct coding is inactive).
 pub(crate) fn search_superblock(
     syntax: &mut IntraTileSyntax,
     coder: &mut SourceResidualCoder<'_>,
@@ -124,6 +126,15 @@ pub(crate) fn search_superblock(
     inputs: &FastMdInputs<'_>,
     root: PartitionNode,
 ) -> core::result::Result<PartitionTree, TileWriterError> {
+    if inputs.level == 0 {
+        return two_pass_partition(
+            syntax,
+            coder,
+            (inputs.preset, lambda),
+            (inputs.motion, inputs.open_loop),
+            (root, inputs.reference_intra),
+        );
+    }
     if syntax.leaf_segment_forces_globalmv() {
         return crate::segmentation::forced_globalmv_tree(syntax, root, inputs.preset);
     }

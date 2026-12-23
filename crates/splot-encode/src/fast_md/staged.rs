@@ -265,7 +265,7 @@ const fn single_list(choice: LeafChoice) -> ([LeafChoice; 4], usize) {
 
 /// Builds a class-diverse shortlist (`1..=4` candidates) for `fast_md = 1`.
 #[inline(never)]
-pub(super) fn choose_leaf_shortlist(
+pub(crate) fn choose_leaf_shortlist(
     syntax: &mut IntraTileSyntax,
     coder: &mut SourceResidualCoder<'_>,
     lambda: Lambda,

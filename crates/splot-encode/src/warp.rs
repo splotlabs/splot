@@ -12,9 +12,9 @@
 //! steps, where that lowers the luma SATD plus exact rate. The best models
 //! that beat the translational cost enter the leaf's RD trials.
 //!
-//! The gate keeps, per temporal layer, a decaying count of warp leaves and
-//! inter leaves of the frames that coded warp, and turns warp off for a
-//! layer whose frames rarely pick it; such a layer probes again every
+//! The gate of `warp = 2` keeps, per temporal layer, a decaying count of warp
+//! leaves and inter leaves of the frames that coded warp, and turns warp off
+//! for a layer whose frames rarely pick it; such a layer probes again every
 //! [`WARP_PROBE_FRAMES`] frames.
 
 use crate::encoder_syntax::{

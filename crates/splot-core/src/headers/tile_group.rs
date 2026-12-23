@@ -166,11 +166,9 @@ pub(crate) fn parse_tile_group_prefix_with_reader<O: SyntaxObserver>(
             true,
         )?;
         let frame_header = if frame_header_present_flag && is_first_tile_group {
-            Some(parse_frame_header_prefix_with_reader(
-                sr,
-                obu_type,
-                first_picture_in_tu,
-            )?)
+            Some(sr.in_struct("frame_header_info", Some("5.18.2"), |sr| {
+                parse_frame_header_prefix_with_reader(sr, obu_type, first_picture_in_tu)
+            })?)
         } else {
             None
         };
@@ -254,7 +252,7 @@ pub(crate) fn parse_tile_group_structure_with_reader<O: SyntaxObserver>(
     sz: u64,
     bru_tile_active: Option<&mut Vec<bool>>,
 ) -> Result<TileGroupStructure> {
-    sr.in_struct("tile_group_header", Some("5.19"), |sr| {
+    sr.in_struct("tile_group_obu", Some("5.19"), |sr| {
         let num_tiles = layout.num_tiles;
         let mut s = TileGroupStructure::whole_frame(num_tiles);
         let result = (|| -> Result<()> {

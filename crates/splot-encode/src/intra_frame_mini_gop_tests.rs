@@ -195,8 +195,8 @@ impl FrameCoder for WaveRecording {
 
 /// Under `reference_layers` the frames that no frame waits for code with the
 /// references of the next mini-GOP, up to a key frame. They keep the block
-/// importances of their own plan, and the encoder drops those of coded frames. A
-/// `warp` override ends a wave after each reference.
+/// importances of their own plan, and the encoder drops those of coded frames.
+/// `warp = 2` ends a wave after each reference.
 #[test]
 fn mini_gops_overlap_and_keep_the_plan_of_waiting_frames() {
     let expected: [&[u64]; 8] = [
@@ -210,7 +210,8 @@ fn mini_gops_overlap_and_keep_the_plan_of_waiting_frames() {
         &[26, 27, 28, 30, 31, 32],
     ];
     assert_eq!(coded_waves("0"), expected);
-    let warp = coded_waves("1");
+    assert_eq!(coded_waves("1"), expected);
+    let warp = coded_waves("2");
     let expected: [&[u64]; 5] = [&[0], &[8], &[4], &[1, 2, 3, 5, 6, 7], &[16]];
     assert_eq!(warp[..5], expected, "the warp gate reads each wave");
 }

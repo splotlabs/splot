@@ -307,7 +307,7 @@ const LCR_PTL_FIELDS: [&str; 5] = [
     "lcr_max_level_idx",
     "lcr_tier_flag",
     "lcr_max_mlayer_count",
-    "lcr_ptl_reserved_2bits",
+    "lsptli_reserved_2bits",
 ];
 fn parse_lcr_seq_profile_tier_level_info<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
@@ -395,7 +395,7 @@ fn parse_lcr_xlayer_info<O: SyntaxObserver>(
         let rep_info = sr.read_if(rep_present, parse_lcr_rep_info)?;
         let purpose_id = sr.read_opt_bits_u8(
             purpose_present,
-            "lcr_purpose_id",
+            "lcr_xlayer_purpose_id",
             7,
             "!lcr_xlayer_purpose_present_flag",
         )?;
@@ -408,9 +408,9 @@ fn parse_lcr_xlayer_info<O: SyntaxObserver>(
             )
         } else if is_global && atlas_present {
             sr_lets! { sr;
-                u8(8) atlas_segment_id = "lcr_atlas_segment_id",
-                u8(8) priority_order = "lcr_priority_order",
-                u8(8) rendering_method = "lcr_rendering_method",
+                u8(8) atlas_segment_id = "lcr_xlayer_atlas_segment_id",
+                u8(8) priority_order = "lcr_xlayer_priority_order",
+                u8(8) rendering_method = "lcr_xlayer_rendering_method",
             }
             (
                 None,
@@ -466,20 +466,20 @@ fn parse_lcr_xlayer_color_info<O: SyntaxObserver>(
     sr: &mut SyntaxReader<'_, '_, O>,
 ) -> Result<LcrXlayerColorInfo> {
     sr.in_struct("lcr_xlayer_color_info", Some("5.8.9"), |sr| {
-        let color_description_idc = sr.read_rg("lcr_color_description_idc", 2)?;
+        let color_description_idc = sr.read_rg("layer_color_description_idc", 2)?;
         let primaries = sr.read_rgb_u8(
             color_description_idc == 0,
-            "lcr_color_description_idc != 0",
+            "layer_color_description_idc != 0",
             [
-                "lcr_color_primaries",
-                "lcr_transfer_characteristics",
-                "lcr_matrix_coefficients",
+                "layer_color_primaries",
+                "layer_transfer_characteristics",
+                "layer_matrix_coefficients",
             ],
         )?;
         Ok(LcrXlayerColorInfo {
             color_description_idc,
             primaries,
-            full_range_flag: sr.read_flag("lcr_full_range_flag")?,
+            full_range_flag: sr.read_flag("layer_full_range_flag")?,
         })
     })
 }
@@ -492,7 +492,7 @@ fn parse_lcr_embedded_layer_info<O: SyntaxObserver>(
         let layers = sr.read_mask_vec("mlayer", u32::from(mlayer_map), 8, |sr, j| {
             let tlayer_map = sr.read_bits_u8("lcr_tlayer_map", MAX_NUM_TLAYERS)?;
             let (atlas_segment_id, priority_order, rendering_method) = if atlas_present {
-                sr_lets! { sr; u8(8) a = "lcr_atlas_segment_id", u8(8) p = "lcr_priority_order", u8(8) r = "lcr_rendering_method", }
+                sr_lets! { sr; u8(8) a = "lcr_layer_atlas_segment_id", u8(8) p = "lcr_priority_order", u8(8) r = "lcr_rendering_method", }
                 (Some(a), Some(p), Some(r))
             } else {
                 (None, None, None)

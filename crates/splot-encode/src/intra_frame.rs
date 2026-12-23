@@ -47,7 +47,7 @@ use crate::kernels::tcq::{TcqScratch, tcq};
 use crate::kernels::{ForwardTransform2d, Quantizer, kernels};
 use crate::level::removal_timing_obu;
 use crate::loop_filter::{CodedTile, FilteredFrame, FirstPass, FrameDecisions, finish_frame};
-use crate::mode_decision::two_pass_partition;
+use crate::mode_decision::refine_tree;
 use crate::motion_search::MotionSearch;
 pub(crate) use crate::padded_source::PaddedSource;
 use crate::palette::PaletteSearch;
@@ -896,10 +896,12 @@ impl IntraFrameCoder {
                 max_size,
             );
         }
-        tools.2.6 &= self.warp_gate.allows(plan.layer);
-        if self.preset.warp == 1 && self.preset.global_motion > 0 {
-            tools.2.6 &= crate::global_motion::turns(&self.global_models, plan.display_index);
-        }
+        tools.2.6 &= if self.preset.warp > 1 {
+            self.warp_gate.allows(plan.layer)
+        } else {
+            self.preset.global_motion == 0
+                || crate::global_motion::turns(&self.global_models, plan.display_index)
+        };
         tools.0.delta_q_res = (!sb_quant.is_empty()).then_some(self.preset.delta_q_res);
         let segments = if self.preset.segmentation > 0 {
             crate::segmentation::configure_frame(
@@ -1158,21 +1160,18 @@ impl IntraFrameCoder {
             coder.trace = trace.as_ref().and_then(|trace| {
                 trace.superblock(writer.tile(), root, (block_qindex, lambda, segment))
             });
-            let tree = writer
+            let mut tree = writer
                 .search_superblock(|syntax, root| {
-                    if fast_md_level > 0 {
-                        crate::fast_md::search_superblock(syntax, coder, lambda, &fast_inputs, root)
-                    } else {
-                        two_pass_partition(
-                            syntax,
-                            coder,
-                            (preset, lambda),
-                            (motion, open_loop_slice),
-                            (root, reference_intra.as_deref()),
-                        )
-                    }
+                    crate::fast_md::search_superblock(syntax, coder, lambda, &fast_inputs, root)
                 })
                 .map_err(coding("superblock search"))?;
+            if preset.leaf_refine.at(context) {
+                writer
+                    .search_superblock(|syntax, root| {
+                        refine_tree(syntax, coder, lambda, &fast_inputs, (root, &mut tree))
+                    })
+                    .map_err(coding("leaf refinement"))?;
+            }
             if let (Some(trace), Some(mut searched)) = (&trace, coder.trace.take()) {
                 searched.committed(writer.syntax(), root, &tree);
                 trace.collect(index, searched);
@@ -1636,6 +1635,9 @@ pub(crate) struct SourceResidualCoder<'a> {
     pub(crate) pair: [Vec<i32>; 2],
     /// The row costs and the trellis buffers reused across blocks.
     rates: (RowCaches, TcqScratch),
+    /// The memo of the current superblock, in a coder that searches trees and
+    /// transform partitions.
+    pub(crate) types: Option<tx_choice::TypeMemo>,
     /// The reconstruction buffers of the transform-type and CCTX costs.
     pub(crate) recon: tx_choice::ReconScratch,
     pub(crate) palette: PaletteSearch,
@@ -1651,7 +1653,7 @@ pub(crate) struct SourceResidualCoder<'a> {
     pub(crate) trace: Option<crate::trace::SearchTrace>,
     #[cfg(feature = "search-observer")]
     pub(crate) work: crate::study::Worker,
-    /// Per-superblock scratch buffers reused across [`two_pass_partition`] calls.
+    /// Per-superblock scratch buffers reused across the superblock searches.
     pub(crate) trial_scratch: crate::mode_decision::TrialScratch,
 }
 
@@ -1693,6 +1695,7 @@ impl<'a> SourceResidualCoder<'a> {
             levels_buf: vec![0; 2048],
             pair: Default::default(),
             rates: Default::default(),
+            types: None,
             recon: tx_choice::ReconScratch::default(),
             palette: PaletteSearch::default(),
             intrabc: None,
@@ -1762,12 +1765,8 @@ impl ResidualCoder for SourceResidualCoder<'_> {
     ) -> core::result::Result<(TxType, Ist, u8), TileWriterError> {
         let plan =
             tx_choice::plan_luma_types(self.preset, tx_types, syntax.leaf_is_inter(), self.trial);
-        if plan.direct_only(self.candidate) {
-            let dtx = TransformBlock {
-                tx_type: tx_types[0],
-                ..*tx
-            };
-            return self.code_into(syntax, &dtx, prediction, out);
+        if let Some(tx) = plan.direct(self.candidate, tx) {
+            return self.code_into(syntax, &tx, prediction, out);
         }
         let d = self.code_luma(syntax, tx, prediction, tx_types)?;
         *out = d.levels;
@@ -1785,12 +1784,12 @@ impl ResidualCoder for SourceResidualCoder<'_> {
     ) -> core::result::Result<TransformDecision, TileWriterError> {
         let plan =
             tx_choice::plan_luma_types(self.preset, tx_types, syntax.leaf_is_inter(), self.trial);
-        if plan.direct_only(self.candidate) {
-            let tx = TransformBlock {
-                tx_type: tx_types[0],
-                ..*tx
-            };
+        if let Some(tx) = plan.direct(self.candidate, tx) {
             return self.code(syntax, &tx, prediction);
+        }
+        let key = self.type_key(syntax, (tx, prediction), &plan);
+        if let Some(known) = self.code_known_type(syntax, (tx, prediction), (key, &plan))? {
+            return Ok(known);
         }
         let scalar = self.scalar;
         self.scalar |= plan.scalar_types;
@@ -1891,6 +1890,12 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         self.scalar = scalar;
         let (_, decision, winner_eob) =
             best.ok_or(TileWriterError::Shape("no luma transform type"))?;
+        let chosen = TransformBlock {
+            tx_type: decision.tx_type,
+            ist: decision.ist,
+            ..*tx
+        };
+        self.remember_type(key, &chosen);
         #[cfg(test)]
         if !self.trial && plan.ist_rd && decision.ist != Ist::OFF {
             let plain = TransformBlock {
@@ -1921,11 +1926,6 @@ impl ResidualCoder for SourceResidualCoder<'_> {
             }
         }
         if plan.scalar_types {
-            let chosen = TransformBlock {
-                tx_type: decision.tx_type,
-                ist: decision.ist,
-                ..*tx
-            };
             return self.code(syntax, &chosen, prediction);
         }
         self.fast_zero_cache.set_last_eob(winner_eob);

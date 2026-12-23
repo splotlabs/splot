@@ -301,7 +301,7 @@ impl Parser {
     /// [`SyntaxRecorder`](splot_core::syntax::SyntaxRecorder).
     ///
     /// The events of a frame OBU stop where the frame header or its modeled syntax ends. The
-    /// elements after `seq_header_id_in_frame_header` are not in the scope of the payload prefix.
+    /// elements after `seq_header_id_in_frame_header` are in a second `frame_header_info` scope.
     pub fn observe_syntax<'a, O: SyntaxObserver>(
         &mut self,
         obu: &ObuEnvelope<'a>,

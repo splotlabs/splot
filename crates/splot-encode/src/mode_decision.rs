@@ -1820,6 +1820,9 @@ pub(crate) fn two_pass_partition(
     scratch.scored.clear();
     scratch.leaves.clear();
     scratch.modes.clear();
+    if preset.tx_partition_search.at(coder.context) {
+        coder.types.get_or_insert_default().clear();
+    }
     let mut memo = core::mem::take(&mut scratch.memo);
     let mut trial = TrialCoder::with_scratch(syntax, coder, preset, lambda, motion, scratch);
     trial.reference_intra = reference_intra;
@@ -2440,6 +2443,9 @@ pub(crate) use compound_search::{
 pub(crate) mod estimate_search;
 #[path = "interintra_search.rs"]
 mod interintra_search;
+#[path = "leaf_refine.rs"]
+mod leaf_refine;
+pub(crate) use leaf_refine::refine_tree;
 #[path = "tip_search.rs"]
 mod tip_search;
 #[cfg(test)]

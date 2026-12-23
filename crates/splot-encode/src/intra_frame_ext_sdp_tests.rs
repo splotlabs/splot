@@ -9,7 +9,7 @@ use crate::encoder_syntax::{EncoderSyntaxError, IntraTileSyntax};
 use crate::preset::PresetContext;
 
 /// The qindex of every frame, where each format chooses regions.
-const QP: u16 = 145;
+const QP: u16 = 130;
 
 /// The chroma formats with chroma planes, which extended SDP needs.
 const FORMATS: [PixelFormat; 3] = [

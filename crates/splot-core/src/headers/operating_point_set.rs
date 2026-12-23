@@ -283,7 +283,7 @@ fn parse_global_mlayer_source<O: SyntaxObserver>(
 ) -> Result<OpsMlayerSource> {
     match mlayer_info_idc {
         Some(1) => Ok(OpsMlayerSource::Explicit(parse_ops_mlayer_info(sr)?)),
-        Some(2) if sr.read_flag("ops_explicit_mlayer_info_flag")? => {
+        Some(2) if sr.read_flag("ops_mlayer_explicit_info_flag")? => {
             Ok(OpsMlayerSource::Explicit(parse_ops_mlayer_info(sr)?))
         }
         Some(2) => Ok(OpsMlayerSource::Inherited {

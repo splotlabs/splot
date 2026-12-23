@@ -927,12 +927,12 @@ pub(super) fn compound_blocks<T: Sample, O: ReconSample>(
         O::u8_slice_mut(&mut *output),
     ) {
         if is_small_still
-            && super::cell::fullpel_u8(
+            && super::cell::fullpel(
                 backend,
                 [(first, blocks[0].stride), (second, blocks[1].stride)],
                 origins,
                 w,
-                forward,
+                (forward, max),
                 output,
                 stride,
             )
@@ -949,7 +949,7 @@ pub(super) fn compound_blocks<T: Sample, O: ReconSample>(
         O::u16_slice_mut(&mut *output),
     ) {
         if is_small_still
-            && super::cell::fullpel_u16(
+            && super::cell::fullpel(
                 backend,
                 [(first, blocks[0].stride), (second, blocks[1].stride)],
                 origins,

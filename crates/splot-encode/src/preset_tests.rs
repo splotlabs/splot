@@ -26,6 +26,7 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(at_most(&fast.intra_modes, &slow.intra_modes));
         assert!(at_most(&fast.intra_gate, &slow.intra_gate));
         assert!(at_most(&slow.chroma_fast, &fast.chroma_fast));
+        assert!(at_most(&fast.leaf_refine, &slow.leaf_refine));
         assert!(at_most(&slow.estimate_residual, &fast.estimate_residual));
         assert!(fast.reference_layers <= slow.reference_layers);
         assert!(at_most(

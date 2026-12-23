@@ -163,7 +163,7 @@ fn buffer_removal_timing_and_metadata_short_preserve_exact_bit_spans() {
                 BitSpan::new(5, 3)
             ),
             (
-                "br_decoder_model_present_flag",
+                "br_decoder_model_present_op_flag",
                 SyntaxDescriptor::F(1),
                 SyntaxValue::Bool(true),
                 BitSpan::new(8, 1)
@@ -175,7 +175,7 @@ fn buffer_removal_timing_and_metadata_short_preserve_exact_bit_spans() {
                 BitSpan::new(9, 5)
             ),
             (
-                "br_decoder_model_present_flag",
+                "br_decoder_model_present_op_flag",
                 SyntaxDescriptor::F(1),
                 SyntaxValue::Bool(false),
                 BitSpan::new(14, 1)

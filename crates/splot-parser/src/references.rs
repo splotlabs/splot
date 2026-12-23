@@ -156,6 +156,7 @@ impl Parser {
                 lr_frame_filter_class_counts: RefSlotFacts::lr_class_counts(
                     core.lr_params.as_ref(),
                 )?,
+                ccso_planes: RefSlotFacts::saved_ccso_planes(core.ccso_params.as_ref()),
                 mlayer_id: obu.header.embedded_layer_id.get(),
                 tlayer_id: obu.header.temporal_layer_id.get(),
                 num_total_refs,
