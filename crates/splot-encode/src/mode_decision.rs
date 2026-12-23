@@ -2365,6 +2365,9 @@ pub(crate) use compound_search::{
 pub(crate) mod estimate_search;
 #[path = "interintra_search.rs"]
 mod interintra_search;
+#[path = "leaf_refine.rs"]
+mod leaf_refine;
+pub(crate) use leaf_refine::refine_tree;
 #[path = "tip_search.rs"]
 mod tip_search;
 #[cfg(test)]

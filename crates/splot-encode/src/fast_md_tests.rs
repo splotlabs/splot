@@ -10,7 +10,7 @@ use crate::test_support::{
     all_filters_config, assert_same_samples, avm_decode, avm_decoder, decode, encode_base_layer,
     encode_units, moving_frames,
 };
-use crate::{BitDepth, Config, PixelFormat, Preset, RateControlMode, SourceFrame};
+use crate::{BitDepth, Config, PixelFormat, Preset, RateControlMode, SourceFrame, TileLayout};
 
 fn fast_md_config(
     bit_depth: BitDepth,
@@ -808,4 +808,61 @@ fn fast_md_level2_screen_leaf_tools_deterministic() {
     assert_eq!(u1, u2, "fast_md=2 screen Leaf tools must match 1T vs 2T");
     let decoded = decode(&u1.concat());
     assert_same_samples(&decoded, &r1.concat(), "fast_md2_screen_leaf_tools");
+}
+
+/// With `leaf_refine` the stream of each leaf search level, of wavefront
+/// tiles, of a lossless sequence and of a single picture changes, decodes to
+/// the encoder recon, and is the same on 1, 2 and 8 threads.
+#[test]
+fn refined_leaves_decode_alike_on_any_thread_count() {
+    type Case = (&'static str, fn(&mut Config));
+    let cases: [Case; 6] = [
+        ("fast_md=1", |cfg| cfg.bit_depth = BitDepth::Ten),
+        ("fast_md=0", |cfg| cfg.chroma = PixelFormat::Yuv444),
+        ("fast_md=2", |cfg| {
+            let tree = ("fast_partition".to_owned(), "0".to_owned());
+            cfg.preset_overrides.push(tree);
+        }),
+        ("wavefront=true", |cfg| {
+            cfg.width = 264;
+            cfg.tiles = TileLayout::Uniform {
+                cols_log2: 1,
+                rows_log2: 0,
+            };
+        }),
+        ("lossless_inter_tx=2", |cfg| {
+            cfg.chroma = PixelFormat::Yuv444;
+            cfg.rate_control = RateControlMode::ConstantQp { qp: 0 };
+        }),
+        ("sdp=true", |cfg| cfg.single_picture = true),
+    ];
+    for (tool, set) in cases {
+        let stream = |refine: &str, threads: usize| {
+            let mut cfg = Config::new(136, 72);
+            cfg.preset = Preset::new(5).unwrap();
+            cfg.rate_control = RateControlMode::ConstantQp { qp: 110 };
+            cfg.threads = splot_parallel::ThreadCount::from(threads);
+            cfg.preset_overrides = [tool, "mini_gop_size=4", "bitrate_mini_gop_size=4", refine]
+                .iter()
+                .filter_map(|item| item.split_once('='))
+                .map(|(field, value)| (field.to_owned(), value.to_owned()))
+                .collect();
+            set(&mut cfg);
+            let frames = moving_frames(&cfg, if cfg.single_picture { 1 } else { 5 });
+            let (units, recons) = encode_base_layer(&cfg, frames);
+            (units.concat(), recons.concat())
+        };
+        let (one, recon) = stream("leaf_refine=true", 1);
+        assert_same_samples(&decode(&one), &recon, tool);
+        for threads in [2, 8] {
+            assert!(
+                stream("leaf_refine=true", threads).0 == one,
+                "{tool}: {threads} threads"
+            );
+        }
+        assert!(
+            stream("leaf_refine=false", 1).0 != one,
+            "{tool}: no leaf changes"
+        );
+    }
 }
