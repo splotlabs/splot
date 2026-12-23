@@ -96,10 +96,9 @@ fn a_failed_decode_tells_how_far_it_came() {
     assert!(shown.starts_with("rule_id: "), "{shown}");
 }
 
-/// The bitrate that a decode of `input` shows at its end.
-fn shown_bitrate(input: &Tmp) -> String {
-    let flags = "--output-format null --progress on";
-    let shown = stderr(&run_flags_ok(&["decode", input.s()], flags));
+/// The bitrate that `command` shows at its end.
+fn shown_bitrate(command: &[&str], flags: &str) -> String {
+    let shown = stderr(&run_flags_ok(command, &format!("{flags} --progress on")));
     let end = shown.find("b/s").expect("a bitrate");
     let start = shown[..end].rfind("  ").expect("a separator");
     shown[start..end].to_owned()
@@ -107,9 +106,10 @@ fn shown_bitrate(input: &Tmp) -> String {
 
 #[test]
 fn decode_bitrate_ignores_the_timestamp_unit_and_the_layer_count() {
-    let vector = |name| std::fs::read(conformance_vector(name)).expect("read the vector");
-    let mut stream = vector("syn-3frame-multiref-64x64.ivf");
-    let expected = shown_bitrate(&Tmp::input("ivf", &stream));
+    let decoded = |input: &Tmp| shown_bitrate(&["decode", input.s()], "--output-format null");
+    let mut stream = std::fs::read(conformance_vector("syn-3frame-multiref-64x64.ivf"))
+        .expect("read the vector");
+    let expected = decoded(&Tmp::input("ivf", &stream));
     let units_per_second = 3000u32;
     stream[16..20].copy_from_slice(&units_per_second.to_le_bytes());
     let mut at = 32;
@@ -118,24 +118,19 @@ fn decode_bitrate_ignores_the_timestamp_unit_and_the_layer_count() {
         let size: [u8; 4] = stream[at..at + 4].try_into().expect("four bytes");
         at += 12 + u32::from_le_bytes(size) as usize;
     }
-    assert_eq!(shown_bitrate(&Tmp::input("ivf", &stream)), expected);
+    assert_eq!(decoded(&Tmp::input("ivf", &stream)), expected);
 
     let input = clip(4);
     let output = Tmp::out("ivf");
-    let settings = "--preset 10 --threads 2 --embedded-layers 2 --progress on";
-    let shown = stderr(&run_flags_ok(
-        &["encode", input.s(), "-o", output.s()],
-        settings,
-    ));
-    let bitrate = shown_bitrate(&output);
+    let settings = "--preset 10 --threads 2 --embedded-layers 2";
+    let encoded = shown_bitrate(&["encode", input.s(), "-o", output.s()], settings);
+    let decoded = decoded(&output);
     let number = |text: &str| -> f64 {
         let text = text.split_whitespace().next().expect("a number");
         text.parse().expect("a number")
     };
-    let end = shown.find("b/s").expect("a bitrate");
-    let start = shown[..end].rfind("  ").expect("a separator");
-    let ratio = number(&bitrate) / number(&shown[start..end]);
-    assert!((0.9..1.3).contains(&ratio), "{bitrate}: {shown}");
+    let ratio = number(&decoded) / number(&encoded);
+    assert!((0.9..1.3).contains(&ratio), "{decoded}: {encoded}");
 }
 
 #[test]
