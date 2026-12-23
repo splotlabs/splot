@@ -5099,7 +5099,7 @@ module = "xtask/src/encode_perf.rs"
 change_id = "encoder-m5-perf-harness"
 owner = "encoder"
 risk = "low"
-notes = "cargo xtask encode-perf encodes synthetic clips at fixed presets and prints the executed instructions. With --base REV it also measures the base splot binary on the same host (DynamoRIO, smallest of 3 runs) and fails when a row rises above 0.5%. An Encode-Perf-Accept: <clip-pN|all> +X% <reason> commit trailer raises that limit. --coverage reports the SIMD share of hot-kernel samples. cargo xtask bd-rate encodes four or more quantizer points with splot and an anchor (avmenc, or another splot binary with --baseline) and prints the luma BD-rate. The CI perf job measures the PR merge commit against its first parent, and only reports on main."
+notes = "cargo xtask encode-perf encodes synthetic clips at fixed presets and prints the executed instructions. With --base REV it also measures the base splot binary on the same host (DynamoRIO, smallest of 3 runs). Each row has the limits of a decode stream in PERF-REGRESSION-GATE: it fails above max(0.10%, 5 x the A/A spread of the base runs) and warns above 0.03%. There is no limit on the total, because preset 0 is almost all of it. An Encode-Perf-Accept: <clip-pN|all> +X% <reason> commit trailer raises that limit. --coverage reports the SIMD share of hot-kernel samples. cargo xtask bd-rate encodes four or more quantizer points with splot and an anchor (avmenc, or another splot binary with --baseline) and prints the luma BD-rate. The CI perf job measures the PR merge commit against its first parent, and only reports on main."
 
 [feature.status]
 mapped = "done"
