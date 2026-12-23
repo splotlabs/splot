@@ -1596,6 +1596,10 @@ fn inter_stream_of(
         unreachable!("these tests code at a constant qp")
     };
     let qindex = u32::from(qp);
+    let mut row = *crate::test_support::tool_row(config.preset.get());
+    for (field, value) in &config.preset_overrides {
+        row.set(field, value).unwrap();
+    }
     let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
         mvd_tools: [true; 3],
         opfl: true,
@@ -1606,7 +1610,7 @@ fn inter_stream_of(
         implicit_mask: true,
         interintra: true,
         bawp: true,
-        ..*crate::test_support::tool_row(config.preset.get())
+        ..row
     }));
     let mut coder = IntraFrameCoder::with_preset(config, preset).unwrap();
     let mut planner = crate::gop::GopPlanner::new(config.keyint, 4);

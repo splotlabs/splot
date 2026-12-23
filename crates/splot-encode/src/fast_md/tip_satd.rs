@@ -72,7 +72,9 @@ const fn unit(x: usize, y: usize) -> usize {
 
 /// The SATD of the TIP prediction `prediction` of `leaf`, whose vector is `mv`.
 /// TIP predicts no unit outside the frame, so no block that crosses its edge
-/// is kept.
+/// is kept. The TIP units of a block start at its corner, so only a block on
+/// the grid of its unit size has the units of the region. A three-way partition
+/// also makes blocks half a unit off that grid.
 pub(crate) fn tip_satd(
     syntax: &mut IntraTileSyntax,
     coder: &mut SourceResidualCoder<'_>,
@@ -80,10 +82,12 @@ pub(crate) fn tip_satd(
     (prediction, mv): (InterPrediction, MotionVector),
 ) -> crate::tile_writer::Result<Option<u64>> {
     let visible = coder.source.visible_luma()?;
+    let units16 = syntax.tip_16x16_units((width, height));
     let kept = width.max(height) <= REGION
+        && (left | top).is_multiple_of(if units16 { 16 } else { 8 })
         && left + width <= visible.0.next_multiple_of(8)
         && top + height <= visible.1.next_multiple_of(8);
-    let motion = (mv, syntax.tip_16x16_units((width, height)));
+    let motion = (mv, units16);
     let mut units = if kept {
         coder.tip_satds.units(motion, (left, top))
     } else {
