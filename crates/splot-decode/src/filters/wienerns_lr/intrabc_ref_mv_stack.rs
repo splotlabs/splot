@@ -6,9 +6,10 @@
 use splot_core::headers::sequence::DrlReorder;
 
 use super::intrabc_records::IntrabcRefSelection;
-use crate::prediction::inter::{FixedStack, MotionVector};
+use crate::prediction::inter::{FixedStack, MotionVector, find_mv_stack::REF_MV_BANK_SIZE};
 
-const REF_MV_BANK_SIZE: usize = 4;
+/// Ordered IntraBC references addressable by the current DRL syntax.
+pub type IntrabcRefMvs = FixedStack<MotionVector, REF_MV_BANK_SIZE>;
 const MAX_SMVP_AXIS_MI: usize = 16;
 const MI_SIZE: i32 = 4;
 const MAX_PR_NUM: u32 = 16;
@@ -55,19 +56,15 @@ impl SpatialIntrabcProbes {
 def_fns! {
     #[inline]
     fn merge_or_push_weighted(candidates: &mut SpatialBvStack, mv: MotionVector, weight: u16, comparisons: &mut u32) => {
-        let matched = (*comparisons < MAX_PR_NUM).then(|| {
-            let found = candidates.iter().position(|e| e.mv == mv);
-            *comparisons = comparisons.saturating_add(match found { Some(at) => at as u32 + 1, None => candidates.len() as u32 });
-            found
-        });
-        if let Some(Some(at)) = matched { candidates[at].weight = candidates[at].weight.saturating_add(weight); }
+        let matched = budgeted_match(candidates.iter().map(|e| e.mv), mv, comparisons);
+        if let Some(at) = matched { candidates[at].weight = candidates[at].weight.saturating_add(weight); }
         else { let pushed = candidates.try_push(WeightedBv { mv, weight }); debug_assert!(pushed, "spatial IntrABC scan exceeded MAX_SPATIAL_INTRABC_CANDIDATES"); }
     };
-    fn budgeted_dedup_finds(stack: &[MotionVector], cand: MotionVector, comparisons: &mut u32) -> bool => {
-        if *comparisons >= MAX_PR_NUM { return false; }
-        let found = stack.iter().position(|e| *e == cand);
-        *comparisons = comparisons.saturating_add(found.map_or(stack.len(), |i| i + 1) as u32);
-        found.is_some()
+    fn budgeted_match(mut entries: impl ExactSizeIterator<Item = MotionVector>, cand: MotionVector, comparisons: &mut u32) -> Option<usize> => {
+        if *comparisons >= MAX_PR_NUM { return None; }
+        let (len, found) = (entries.len(), entries.position(|mv| mv == cand));
+        *comparisons = comparisons.saturating_add(found.map_or(len, |i| i + 1) as u32);
+        found
     };
     pub fn capture_spatial_intrabc_probes(geometry: SpatialScanGeometry, is_coded: impl Fn(usize, usize) -> bool, block_base_col: impl Fn(usize, usize) -> Option<usize>) -> SpatialIntrabcProbes => {
         let (is_coded, serial) = (&is_coded, core::cell::Cell::new(0i32));
@@ -131,7 +128,7 @@ pub(crate) fn build_intrabc_ref_mv_stack_from_candidates(
         bank_candidates,
         geometry,
         enable_refmvbank,
-        spatial.iter().copied(),
+        IntrabcRefMvs::from_entries(spatial.iter().copied()),
         spatial_comparisons,
         REF_MV_BANK_SIZE,
     )
@@ -139,45 +136,45 @@ pub(crate) fn build_intrabc_ref_mv_stack_from_candidates(
 }
 
 def_fns! {
-    fn build_intrabc_ref_mv_stack(bank_candidates: &[MotionVector], geometry: IntrabcStackGeometry, enable_refmvbank: bool, spatial: impl IntoIterator<Item = MotionVector>, mut comparisons: u32, max_count: usize) -> FixedStack<MotionVector, REF_MV_BANK_SIZE> => {
+    #[inline]
+    fn build_intrabc_ref_mv_stack(bank_candidates: &[MotionVector], geometry: IntrabcStackGeometry, enable_refmvbank: bool, mut stack: IntrabcRefMvs, mut comparisons: u32, max_count: usize) -> IntrabcRefMvs => {
         let (block_w, block_h) = (i32::try_from(geometry.n4w.saturating_mul(4)).unwrap_or(i32::MAX), i32::try_from(geometry.n4h.saturating_mul(4)).unwrap_or(i32::MAX));
         let (mi_row, mi_col) = (i32::try_from(geometry.mi_row).unwrap_or(i32::MAX), i32::try_from(geometry.mi_col).unwrap_or(i32::MAX));
-        let (mut stack, max_count) = (FixedStack::<MotionVector, REF_MV_BANK_SIZE>::new(), max_count.min(REF_MV_BANK_SIZE));
-        for cand in spatial {
-            if stack.len() >= max_count { break; }
-            let _ = stack.try_push(cand);
-        }
         if enable_refmvbank {
             for &cand in bank_candidates {
                 if stack.len() >= max_count { break; }
-                if !budgeted_dedup_finds(&stack, cand, &mut comparisons) {
+                if budgeted_match(stack.iter().copied(), cand, &mut comparisons).is_none() {
                     let (ref_x, ref_y) = (mi_col * MI_SIZE + cand.col / 8, mi_row * MI_SIZE + cand.row / 8);
                     if ref_x > -block_w && ref_y > -block_h && ref_x < geometry.frame_w && ref_y < geometry.frame_h { let _ = stack.try_push(cand); }
                 }
             }
         }
         let sb = geometry.sb_samples;
-        for (dx, dy) in [(0, -sb), (-sb - INTRABC_DELAY_PIXELS, 0), (0, -block_h), (-block_w, 0)] {
-            if stack.len() >= max_count { break; }
+        for (dx, dy) in [(0, -sb), (-sb - INTRABC_DELAY_PIXELS, 0), (0, -block_h), (-block_w, 0)].into_iter().take(max_count - stack.len()) {
             let _ = stack.try_push(MotionVector { row: dy * 8, col: dx * 8 });
         }
         stack
     };
-    pub(crate) fn sort_nearest_max_weight_to_slot0(candidates: &mut [WeightedBv]) => {
-        let Some((first, rest)) = candidates.split_first() else { return; };
-        let (mut max_weight, mut max_idx) = (first.weight, 0usize);
-        for (offset, entry) in rest.iter().enumerate() {
-            if entry.weight > max_weight { (max_weight, max_idx) = (entry.weight, offset + 1); }
-        }
-        if max_idx != 0 { candidates.swap(0, max_idx); }
+    fn ordered_spatial(spatial: &SpatialIntrabcScan, drl_reorder: DrlReorder) -> impl Iterator<Item = MotionVector> + Clone + '_ => {
+        let entries = &spatial.candidates;
+        let nearest_len = spatial.nearest_len.min(entries.len());
+        let reorder = matches!(drl_reorder, DrlReorder::Always) || (matches!(drl_reorder, DrlReorder::Constraint) && nearest_len >= 4);
+        let top = if reorder && nearest_len > 1 {
+            entries[..nearest_len].iter().enumerate().min_by_key(|(_, bv)| core::cmp::Reverse(bv.weight)).map_or(0, |(i, _)| i)
+        } else { 0 };
+        entries.iter().enumerate().map(move |(i, bv)| {
+            if i == 0 { entries[top].mv } else if i == top { entries[0].mv } else { bv.mv }
+        })
+    };
+    /// Resolve every coded DRL slot. A neighbour beyond the retained prefix may still be promoted.
+    pub fn intrabc_ref_mv_stack(bank_candidates: &[MotionVector], geometry: IntrabcStackGeometry, spatial: &SpatialIntrabcScan, enable_refmvbank: bool, drl_reorder: DrlReorder, selection: IntrabcRefSelection) -> IntrabcRefMvs => {
+        let ordered = ordered_spatial(spatial, drl_reorder).take(selection.max_count());
+        build_intrabc_ref_mv_stack(bank_candidates, geometry, enable_refmvbank, IntrabcRefMvs::from_entries(ordered), spatial.comparisons, selection.max_count())
     };
     pub fn select_intrabc_ref_mv_from_candidates(bank_candidates: &[MotionVector], geometry: IntrabcStackGeometry, spatial: &SpatialIntrabcScan, enable_refmvbank: bool, drl_reorder: DrlReorder, selection: IntrabcRefSelection) -> MotionVector => {
-        let (mut ordered, nearest_len) = (spatial.candidates, spatial.nearest_len.min(spatial.candidates.len()));
-        if (matches!(drl_reorder, DrlReorder::Always) || (matches!(drl_reorder, DrlReorder::Constraint) && nearest_len >= 4)) && nearest_len > 1 {
-            sort_nearest_max_weight_to_slot0(&mut ordered[..nearest_len]);
-        }
-        let stack = build_intrabc_ref_mv_stack(bank_candidates, geometry, enable_refmvbank, ordered.iter().map(|e| e.mv), spatial.comparisons, selection.max_count());
-        stack[selection.index().min(REF_MV_BANK_SIZE - 1)]
+        let ordered = ordered_spatial(spatial, drl_reorder);
+        if let Some(mv) = ordered.clone().nth(selection.index()) { return mv; }
+        build_intrabc_ref_mv_stack(bank_candidates, geometry, enable_refmvbank, IntrabcRefMvs::from_entries(ordered), spatial.comparisons, selection.index() + 1)[selection.index()]
     };
 }
 

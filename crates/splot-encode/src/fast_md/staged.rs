@@ -245,7 +245,7 @@ pub(crate) fn choose_leaf_shortlist(
         return inter_shortlist(syntax, coder, lambda, inputs, leaf, rect, motion, samples);
     }
 
-    let (choice, _) = choose_intra_leaf(syntax, coder, lambda, inputs, leaf, samples)?;
+    let (choice, _) = choose_intra_leaf(syntax, coder, lambda, inputs, leaf, samples, None)?;
     Ok(single_list(choice))
 }
 

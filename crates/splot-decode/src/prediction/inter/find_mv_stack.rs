@@ -56,6 +56,9 @@ impl<T: Copy, const N: usize> FixedStack<T, N> {
     }
 }
 impl<T, const N: usize> FixedStack<T, N> {
+    /// Maximum number of entries.
+    pub const CAPACITY: usize = N;
+
     pub fn try_push(&mut self, entry: T) -> bool {
         let Some(slot) = self.entries.get_mut(self.len) else {
             return false;
@@ -657,7 +660,7 @@ pub(crate) fn find_warp_samples(
     samples
 }
 
-const REF_MV_BANK_SIZE: usize = 4;
+pub(crate) const REF_MV_BANK_SIZE: usize = 4;
 const BANK_REFS_PER_FRAME: i16 = 9;
 const MAX_RMB_SB_HITS: u8 = 64;
 const MAX_PR_NUM: usize = 16;

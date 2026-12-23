@@ -133,6 +133,7 @@ jobs:
       - *unoptimized-decoder
       - *unoptimized-kernels
       - run: cargo test -p splot-recon -p splot-decode --locked
+      - run: cargo test -p splot-encode --lib --locked kernels
 
   block-evidence:
     runs-on: ubuntu-latest

@@ -68,18 +68,8 @@ use fearless_simd::{
 };
 use fearless_simd::{i16x8, i32x4, i32x8, u8x16, u8x32, u16x8, u16x16, u32x4, u32x8, u64x2};
 pub(crate) use forward_transform::{ForwardTransform2d, forward_lossless_4x4};
-pub(crate) use quantize::Quantizer;
+pub(crate) use quantize::{Quantizer, limited_energy};
 use splot_recon::{ReconSample, SecondaryTransformLayout};
-
-/// The first sixteen samples of `samples` in `u16` lanes.
-#[expect(
-    clippy::inline_always,
-    reason = "keeps the load in the caller's target-feature scope"
-)]
-#[inline(always)]
-fn load16<S: Simd, T: ReconSample>(simd: S, samples: &[T]) -> u16x16<S> {
-    T::lanes(simd, &samples.as_chunks().0[0])
-}
 
 /// Loads the final 16 samples of `row` in `u16` lanes (zero-padded below when shorter).
 #[expect(
@@ -186,37 +176,6 @@ fn pack_top_16<T: Copy>(s: &[T], to_u16: impl Fn(T) -> u16) -> [u64; 2] {
         ]
     } else if let [one] = s {
         [0, u64::from(to_u16(*one)) << 48]
-    } else {
-        [0, 0]
-    }
-}
-
-/// Packs fewer than 8 `u16` values into the low lanes of two little-endian `u64` words.
-#[expect(
-    clippy::inline_always,
-    reason = "register-only short-row load inside a kernel tail"
-)]
-#[inline(always)]
-fn pack_low_u16_8(s: &[u16]) -> [u64; 2] {
-    let pack4 = |c: &[u16; 4]| {
-        u64::from(c[0])
-            | (u64::from(c[1]) << 16)
-            | (u64::from(c[2]) << 32)
-            | (u64::from(c[3]) << 48)
-    };
-    let pack2 = |c: &[u16; 2]| u64::from(c[0]) | (u64::from(c[1]) << 16);
-    let n = s.len();
-    if let (Some(head), Some(tail)) = (s.first_chunk::<4>(), s.last_chunk::<4>()) {
-        let hi = if n == 4 {
-            0
-        } else {
-            pack4(tail) >> ((8 - n) * 16)
-        };
-        [pack4(head), hi]
-    } else if let (Some(head), Some(tail)) = (s.first_chunk::<2>(), s.last_chunk::<2>()) {
-        [pack2(head) | (pack2(tail) << ((n - 2) * 16)), 0]
-    } else if let [one] = s {
-        [u64::from(*one), 0]
     } else {
         [0, 0]
     }
@@ -685,9 +644,9 @@ macro_rules! define_encoder_kernels {
     ) => {
         /// The encoder hot kernels.
         ///
-        /// Sample inputs are strided blocks: row `y` starts at `y * stride`, and each
-        /// slice must hold at least `(height - 1) * stride + width` samples with
-        /// `stride >= width`. Rows that a short slice does not hold are not counted.
+        /// Sample inputs are strided blocks of at most 10-bit samples: row `y` starts at
+        /// `y * stride`, and each slice holds at least `(height - 1) * stride + width`
+        /// samples with `stride >= width`.
         #[cfg_attr(
             not(test),
             expect(
@@ -756,10 +715,11 @@ define_encoder_kernels! {
 
     /// The SADs of `src` against the blocks of `pred` at each of the
     /// `out.len()` horizontal offsets `0, 1, ..` ([`distortion::sad_row_simd`]).
-    fn sad_row(
-        src: &[u16],
+    /// Each row of `pred` holds `out.len() - 1` samples past the block.
+    fn sad_row<A, B>(
+        src: &[A],
         src_stride: usize,
-        pred: &[u16],
+        pred: &[B],
         pred_stride: usize,
         dims: BlockDims,
         out: &mut [u32],
@@ -780,20 +740,20 @@ define_encoder_kernels! {
     /// Sum of absolute unnormalized Hadamard-transformed differences, so a flat
     /// difference gives the SAD. Blocks with both sides at least 8 use 8x8
     /// tiles; other blocks use 4x4 tiles.
-    fn satd(
-        src: &[u16],
+    fn satd<A, B>(
+        src: &[A],
         src_stride: usize,
-        pred: &[u16],
+        pred: &[B],
         pred_stride: usize,
         dims: BlockDims,
     ) -> u64 => (distortion::satd_scalar, distortion::satd_simd);
 
     /// The row-major `src - pred` of the block into `out` (`width * height`
-    /// values; a shorter `out` takes the rows that fit).
-    fn residual(
-        src: &[u16],
+    /// values).
+    fn residual<A, B>(
+        src: &[A],
         src_stride: usize,
-        pred: &[u16],
+        pred: &[B],
         pred_stride: usize,
         dims: BlockDims,
         out: &mut [i32],
@@ -1037,8 +997,6 @@ mod tail_tests {
                 assert_eq!(<[u32; 8]>::from(load_last_as_u32(simd, &u8s[..len])), last);
                 assert_eq!(<[u32; 8]>::from(load_last_as_u32(simd, &wide[..len])), last);
             }
-            assert_eq!(<[u16; 16]>::from(load16(simd, &u8s)), wide[..16]);
-            assert_eq!(<[u16; 16]>::from(load16(simd, &u16s)), u16s[..16]);
             let (mut stored, mut narrow) = ([7u16; 9], [7u8; 9]);
             store8(u16x8::from_slice(simd, &u16s[..8]), &mut stored);
             store8(u16x8::from_slice(simd, &wide[56..64]), &mut narrow);
@@ -1051,10 +1009,6 @@ mod tail_tests {
                 assert_eq!(<[i32; 4]>::from(load_last_i32x4(simd, &i32s[..len])), expected(&i32s[..len]));
             }
             for len in 0..8 {
-                let mut want = [0u16; 8];
-                want[..len].copy_from_slice(&u16s[..len]);
-                let got: [u16; 8] = u64x2::simd_from(simd, pack_low_u16_8(&u16s[..len])).bitcast::<u16x8<_>>().into();
-                assert_eq!(got, want);
                 let mut want_bytes = [0u8; 8];
                 want_bytes[8 - len..].copy_from_slice(&u8s[..len]);
                 assert_eq!(pack_top_u8_8(&u8s[..len]).to_le_bytes(), want_bytes);

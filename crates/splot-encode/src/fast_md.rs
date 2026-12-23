@@ -5,6 +5,7 @@
 //! without candidate trial coding, and single-pass direct coding when combined
 //! with `fast_partition >= 4`.
 
+mod first_pass;
 mod intra;
 mod partition;
 mod residual_model;
@@ -12,6 +13,7 @@ mod staged;
 mod tip_satd;
 mod zero;
 
+use first_pass::FirstPass;
 use intra::{
     INTER_INTRA_MODES, best_chroma_mode, choose_intra_leaf, maybe_pick_screen_intra,
     score_intra_modes, try_intrabc_leaf,
@@ -233,6 +235,7 @@ pub(crate) fn code_tile_single_pass(tile: SinglePassTile<'_>) -> Result<CodedTil
     let mut blocks = Vec::with_capacity(8);
     let mut intra_out = Vec::new();
     let mut luma_partitions = HashMap::new();
+    let mut first_pass = FirstPass::new(bit_depth).map_err(coding("first partition pass"))?;
     let depth = u32::from(bit_depth.bits()) - 8;
 
     while let Some(root) = writer.next_superblock_root() {
@@ -286,17 +289,29 @@ pub(crate) fn code_tile_single_pass(tile: SinglePassTile<'_>) -> Result<CodedTil
             continue;
         }
 
-        let levels = select_fast_levels(
-            inputs.level,
-            inputs.motion,
-            inputs.motion.map(|_| inputs.open_loop),
-            (coder.source.luma(), coder.intrabc),
-            root.dimensions()
-                .ok()
-                .map(|(w, _)| (root.col4() * 4, root.row4() * 4, w)),
-            (lambda, depth, block_qindex),
-            (inputs.preset, inputs.context),
-        );
+        let rect = root
+            .dimensions()
+            .ok()
+            .map(|(w, _)| (root.col4() * 4, root.row4() * 4, w));
+        let camera = !(inputs.preset.palette || inputs.preset.fsc || coder.lossless);
+        let levels = if let Some(rect) = rect.filter(|&(_, _, side)| camera && side <= 128) {
+            let presets = (inputs.preset, inputs.context);
+            FastLevels::Mask(
+                first_pass
+                    .split_mask(writer.syntax(), &coder, inputs.motion, rect, presets)
+                    .map_err(coding("first partition pass"))?,
+            )
+        } else {
+            select_fast_levels(
+                inputs.level,
+                inputs.motion,
+                inputs.motion.map(|_| inputs.open_loop),
+                (coder.source.luma(), coder.intrabc),
+                rect,
+                (lambda, depth, block_qindex),
+                (inputs.preset, inputs.context),
+            )
+        };
         luma_partitions.clear();
         let tree = writer
             .write_fast_superblock(inputs.row_refs, |walk, root| {
@@ -431,35 +446,21 @@ fn write_fast_node<S: crate::symbol_encoder::SymbolSink>(
     if walk.syntax.inter_frame()
         && !is_chroma_sdp
         && partition != Partition::None
+        && (state.inputs.preset.palette || state.inputs.preset.fsc)
         && let Ok((nw, nh)) = node.dimensions()
         && nw == nh
+        && nw <= 64
+        && (u32::from(state.inputs.preset.min_block_log2.at(state.inputs.context))
+            ..=u32::from(state.inputs.preset.max_block_log2))
+            .contains(&nw.ilog2())
+        && options.allows(Partition::None)
+        && codable_children(walk.syntax, node, Partition::None)?.is_some()
+        && state
+            .inputs
+            .motion
+            .is_some_and(|m| m.zero_sad((node.col4() * 4, node.row4() * 4, nw, nh)) == Some(0))
     {
-        let min_l2 = u32::from(state.inputs.preset.min_block_log2.at(state.inputs.context));
-        let max_l2 = u32::from(state.inputs.preset.max_block_log2);
-        let screen = state.inputs.preset.palette || state.inputs.preset.fsc;
-        let max_zero_sad = if state.inputs.level < 2 {
-            Some(if screen { 0 } else { (nw * nh) as u64 / 4 })
-        } else if screen {
-            Some(0)
-        } else if state.coder.qindex >= 112 {
-            Some((nw * nh) as u64 / 6)
-        } else if state.coder.qindex >= 96 && nw <= 32 {
-            Some((nw * nh) as u64 / 12)
-        } else {
-            None
-        };
-        if let Some(max_zero_sad) = max_zero_sad
-            && (state.inputs.level < 2 || nw <= 64)
-            && (min_l2..=max_l2).contains(&nw.ilog2())
-            && options.allows(Partition::None)
-            && codable_children(walk.syntax, node, Partition::None)?.is_some()
-            && state.inputs.motion.is_some_and(|m| {
-                m.zero_sad((node.col4() * 4, node.row4() * 4, nw, nh), screen)
-                    .is_some_and(|sad| sad <= max_zero_sad)
-            })
-        {
-            partition = Partition::None;
-        }
+        partition = Partition::None;
     }
     if !is_chroma_sdp && state.inputs.preset.sdp_chroma_search == 0 && !walk.syntax.inter_frame() {
         state.luma_partitions.insert(node_key(node)?, partition);
@@ -536,6 +537,13 @@ fn node_key(node: PartitionNode) -> crate::tile_writer::Result<(usize, usize, us
     Ok((node.row4(), node.col4(), w, h))
 }
 
+/// The part of the lambda that prices the screen candidates of an intra frame.
+/// The inter frames after it copy its samples with their loss. At 9 frames, 12,
+/// 25 and 50 save bits on text, credits and scrolled pages; 100 loses 4% on a
+/// fast scroll.
+const INTRA_SCREEN_LAMBDA_PCT: u16 = 25;
+
+/// The candidate of `cands` with the least cost of a real trial.
 #[inline(never)]
 fn pick_screen_leaf_rd(
     syntax: &mut IntraTileSyntax,
@@ -551,6 +559,11 @@ fn pick_screen_leaf_rd(
     state.coder.candidate = true;
     state.coder.scalar = true;
     let mut best_rd: Option<(u128, LeafChoice)> = None;
+    let lambda = if syntax.inter_frame() {
+        state.lambda
+    } else {
+        state.lambda.with_scale_pct(INTRA_SCREEN_LAMBDA_PCT)
+    };
     for (idx, &cand) in cands.iter().enumerate() {
         if idx > 0 {
             syntax.restore(&start)?;
@@ -566,7 +579,7 @@ fn pick_screen_leaf_rd(
                 distortion,
                 rate: sink.bits,
             }
-            .cost(state.lambda);
+            .cost(lambda);
             if best_rd.is_none_or(|(b, _)| cost < b) {
                 best_rd = Some((cost, cand));
             }
@@ -727,12 +740,7 @@ fn choose_leaf_candidates(
         );
     }
 
-    let (choice, cost) = choose_intra_leaf(syntax, coder, lambda, inputs, leaf, samples)?;
-    if let Some((buf, len)) = screen_cands {
-        buf[0] = choice;
-        *len = 1;
-    }
-    Ok((choice, cost))
+    choose_intra_leaf(syntax, coder, lambda, inputs, leaf, samples, screen_cands)
 }
 
 /// Fast inter leaf selection: `SkipMode`, `GLOBALMV`, `NEARMV`, `NEWMV` (`ref 0`,
@@ -1367,7 +1375,7 @@ fn choose_inter_leaf(
     if let Some((_, satd, bits, choice, _)) = best {
         return Ok((choice, rd_from_satd(lambda, satd, size, bits)));
     }
-    choose_intra_leaf(syntax, coder, lambda, inputs, leaf, samples)
+    choose_intra_leaf(syntax, coder, lambda, inputs, leaf, samples, None)
 }
 
 #[inline]

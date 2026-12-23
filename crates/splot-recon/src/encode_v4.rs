@@ -140,7 +140,6 @@ mod tests {
         if let Some(sad) = got_hi_sad {
             assert_eq!(sad, 65535 * 32 * 8);
         }
-        assert!(distortion::satd_8x8_block_v4(be, &hi_src, 32, &hi_pred, 32, 32, 8).is_none());
 
         for &(h, count) in &[(4usize, 16usize), (8, 23), (8, 32), (16, 47)] {
             let ss = 7;

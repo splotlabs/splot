@@ -376,6 +376,22 @@ pub(super) fn quantize_error_simd(
     )
 }
 
+/// The sums of `min(c * c, limit)` and of `c * c` over the `coeffs`, whose
+/// length is a multiple of eight.
+pub(crate) fn limited_energy(coeffs: &[i32], limit: f32) -> [f32; 2] {
+    super::encode_simd!(simd => {
+        let limit = f32x8::splat(simd, limit);
+        let mut sums = [f32x8::splat(simd, 0.0); 2];
+        for chunk in coeffs.as_chunks::<LANES>().0 {
+            let c = f32x8::float_from(i32x8::load_array_ref(simd, chunk));
+            let energy = c * c;
+            sums[0] += energy.min(limit);
+            sums[1] += energy;
+        }
+        sums.map(|sum| <[f32; LANES]>::from(sum).iter().sum())
+    })
+}
+
 /// `(|c| - |dq|)²` of eight lanes, summed into `acc`.
 #[inline]
 fn add_error<S: Simd>(acc: &mut u64x4<S>, c: i32x8<S>, dq: i32x8<S>) {

@@ -441,7 +441,7 @@ pub struct PresetParams {
     /// with these cells.
     pub pd_window: Levels<u8>,
     /// The first pass charges each square this many bits besides its
-    /// open-loop SAD.
+    /// residual.
     pub pd0_leaf_bits: u8,
     /// Open-loop adaptive partition depth floor, per frame kind (`0..=32`,
     /// `0` off): during the first partition pass (`pd_window != 255`), a
@@ -1720,7 +1720,7 @@ preset_table! {
                                [    2,     2,     2,     2,     2,     2,     3,     3,     3,     3,     3],
                                [    2,     2,     2,     2,     2,     2,     3,     4,     3,     3,     3]]),
         "Largest square block size to search, as a base-2 logarithm." [2, 8]
-        max_block_log2:        [    8,     8,     8,     7,     7,     7,     6,     6,     5,     5,     5],
+        max_block_log2:        [    8,     8,     8,     7,     7,     7,     6,     6,     6,     6,     6],
         "Minimum frame height in samples for 256x256 superblocks. Requires max_block_log2 of 8." [64, u16::MAX as i32]
         sb256_min_height:      [  720,   720,   720,   720,   720,   720,   720,   720,   720,   720,   720],
         "Code reduce_pb_aspect_ratio: leaves at most this aspect ratio, 2 or 4. Zero keeps every aspect ratio." [0, 4]
@@ -2187,7 +2187,9 @@ preset_table! {
 /// SDP off. `none_breakout` off: it ends blocks before their IntraBC leaves on
 /// screen content. `leaf_reuse` off, except on the frames of p0 and p1 that
 /// search every partition. p0 to p4 start from the p3 row: the other tools of
-/// p0 to p2 give screen content about 1% for each doubling of the work.
+/// p0 to p2 give screen content about 1% for each doubling of the work. The
+/// key frame of p8 has the partition search of p7, because the other frames
+/// predict from it: this saves 17% to 37% of the bits and doubles the work.
 pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
     let mut rows = PRESETS;
     let mut i = 0;
@@ -2214,7 +2216,11 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             lossless_intrabc: true,
             sdp_chroma_search: 0,
             extended_sdp: 0,
-            min_block_log2: Levels::all(if fast { 3 } else { 2 }),
+            min_block_log2: Levels::by_frame(match i {
+                0..=7 => [2; 4],
+                8 => [2, 3, 3, 3],
+                _ => [3; 4],
+            }),
             max_block_log2: 6,
             none_breakout: Levels::all(0),
             breakout_area: Levels::all(255),
@@ -2225,14 +2231,18 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             }),
             full_trials: if i < 3 { 2 } else { 0 },
             skip_early_breakout: Levels::all(0),
-            pd_window: Levels::all(if fast { 0 } else { 255 }),
+            pd_window: Levels::by_frame(match i {
+                0..=7 => [255; 4],
+                8 => [255, 0, 0, 0],
+                _ => [0; 4],
+            }),
             hme_depth_floor: Levels::all(if i < 10 { 0 } else { 8 }),
             fast_partition: Levels::by_frame(match i {
                 0 => [0, 0, 2, 2],
                 1 => [0, 2, 2, 2],
                 2..=6 => [2; 4],
                 7 => [2, 2, 4, 4],
-                8 => [3, 3, 4, 4],
+                8 => [2, 3, 4, 4],
                 _ => [4; 4],
             }),
             pd0_leaf_bits: if 3 <= i && i <= 7 {
