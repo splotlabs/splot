@@ -5,7 +5,7 @@
 //! frame coding, mode decision, motion search, and palette search.
 
 use crate::encoder_syntax::{TransformBlock, tx_log2};
-use crate::frame::SourceFrame;
+use crate::frame::{PlaneView, SourceFrame};
 use crate::kernels::{BlockDims, kernels};
 use crate::tile_writer::TileWriterError;
 use splot_recon::{PixelFormat, PlaneSize};
@@ -63,6 +63,13 @@ impl PaddedSource {
     /// Chroma horizontal and vertical subsampling shifts `(sub_x, sub_y)`.
     pub(crate) const fn subsampling(&self) -> (u8, u8) {
         self.subsampling
+    }
+
+    /// The view of each plane the source has.
+    pub(crate) fn views(&self) -> [Option<PlaneView<'_>>; 3] {
+        core::array::from_fn(|p| {
+            Some((self.planes[p].as_slice(), self.strides[p], self.visible[p]?))
+        })
     }
 
     /// The luma plane, its stride, and its padded `(width, height)`.

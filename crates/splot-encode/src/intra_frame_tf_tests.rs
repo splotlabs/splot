@@ -228,6 +228,38 @@ fn filtered_streams_decode_to_the_encoder_recon_on_any_thread_count() {
     );
 }
 
+/// The statistics compare the recon with the input frame, also where the
+/// encoder coded a filtered source.
+#[test]
+fn stats_compare_filtered_frames_with_the_input() {
+    let mut config = config(200, 136, BitDepth::Eight, 9, 160);
+    let sets = [ON[0], ("mini_gop_size", "2")];
+    config
+        .preset_overrides
+        .extend(sets.map(|(field, value)| (field.into(), value.into())));
+    let mut encoder = Encoder::new(config.clone()).unwrap();
+    for index in 0..3 {
+        encoder.send_frame(noisy_frame(&config, index)).unwrap();
+    }
+    encoder.flush().unwrap();
+    let packets: Vec<_> = core::iter::from_fn(|| encoder.receive_packet().unwrap()).collect();
+    let units: Vec<u8> = packets.iter().flat_map(|p| p.data.clone()).collect();
+    let decoded = decode(&units);
+    let stats: Vec<_> = packets.iter().flat_map(|p| &p.stats).collect();
+    assert_eq!(stats.len(), 3);
+    for stats in stats {
+        let input = noisy_frame(&config, stats.display_index as u32);
+        let recon = &decoded[stats.display_index as usize * (200 * 136 * 3 / 2)..];
+        let error = input.planes()[0]
+            .iter()
+            .zip(recon)
+            .map(|(&a, &b)| u64::from(a.abs_diff(b.into())).pow(2))
+            .sum();
+        let expected = crate::stats::psnr(error, 200 * 136, BitDepth::Eight);
+        assert_eq!(stats.psnr_y.to_bits(), expected.to_bits(), "{stats:?}");
+    }
+}
+
 /// A zero frame count or strength codes the stream of the filter off, and
 /// the preset rows filter key frames only.
 #[test]

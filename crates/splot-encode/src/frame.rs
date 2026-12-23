@@ -4,10 +4,13 @@
 //! Owned source frames: three tightly packed `u16` planes for every bit depth;
 //! the chroma planes of a monochrome frame are empty.
 
-use splot_recon::{BitDepth, DecodedFrame, PlaneId, PlaneSize, ReconSample};
+use splot_recon::{BitDepth, DecodedFrame, Plane, PlaneId, PlaneSize, ReconSample};
 
 use crate::config::Config;
 use crate::error::{Error, Result};
+
+/// The samples of a source plane, their stride and the visible size.
+pub(crate) type PlaneView<'a> = (&'a [u16], usize, PlaneSize);
 
 /// One input frame. Its plane sizes and bit depth come from the [`Config`] it was
 /// built for, and every sample is in range for that bit depth.
@@ -186,6 +189,14 @@ impl SourceFrame {
         &self.planes
     }
 
+    /// The view of each plane the frame has.
+    pub(crate) fn views(&self) -> [Option<PlaneView<'_>>; 3] {
+        core::array::from_fn(|p| {
+            let size = *self.plane_sizes().get(p)?;
+            Some((self.planes[p].as_slice(), size.width(), size))
+        })
+    }
+
     /// The frame with the planes `planes`, which have its plane sizes and
     /// sample range.
     pub(crate) fn with_planes(&self, planes: [Vec<u16>; 3]) -> Self {
@@ -208,24 +219,11 @@ fn check_samples(samples: &[u16], plane: usize, max: u16) -> Result<()> {
 }
 
 /// The visible samples of each plane, packed like [`SourceFrame`] planes.
-pub(crate) fn visible_planes(recon: &DecodedFrame<u16>) -> Result<[Vec<u16>; 3]> {
-    let view = recon.as_frame_ref();
-    let mut planes: [Vec<u16>; 3] = Default::default();
-    let ids = [PlaneId::Y, PlaneId::U, PlaneId::V];
-    let count = if recon.info().pixel_format().is_monochrome() {
-        1
-    } else {
-        3
-    };
-    for (out, id) in planes.iter_mut().zip(ids).take(count) {
-        let plane = view.plane(id).ok_or(Error::ReconSizeMismatch)?;
-        let vis = plane.visible_size();
-        out.reserve_exact(vis.width() * vis.height());
-        for row in plane.visible_rows() {
-            out.extend_from_slice(row);
-        }
-    }
-    Ok(planes)
+pub(crate) fn visible_planes<T: ReconSample>(frame: &DecodedFrame<T>) -> [Vec<u16>; 3] {
+    [PlaneId::Y, PlaneId::U, PlaneId::V].map(|id| {
+        let rows = frame.plane(id).into_iter().flat_map(Plane::visible_rows);
+        rows.flatten().map(|sample| sample.to_u16()).collect()
+    })
 }
 
 #[cfg(test)]

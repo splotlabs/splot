@@ -67,14 +67,13 @@ fn grain_stream(
         let mut coded = coder
             .code_frame(&coder.state, &source, &plan, 120, &[])
             .unwrap();
-        let frame = &coded.reference.as_ref().unwrap().1;
+        let frame = &coded.recon;
         let planes = if on {
             let seed = crate::gop::coded_grain_seed(plan.frame_index);
             visible_planes(&apply_film_grain(frame, model.as_ref().unwrap(), seed).unwrap())
         } else {
             visible_planes(frame)
         };
-        let planes = planes.unwrap();
         grained.extend(raw_bytes(
             planes.iter().map(Vec::as_slice),
             config.bit_depth,

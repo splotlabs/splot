@@ -299,6 +299,7 @@ fn check_equations(case: &Case, (width, height): (usize, usize)) {
     config.bit_depth = case.bit_depth;
     config.chroma = case.format;
     let source = SourceFrame::new(&config, 0, original.map(|plane| plane.samples)).unwrap();
+    let source = PaddedSource::new(&source, case.format, stored.0, stored.1);
     let input = StatsInput {
         source: &source,
         sources,
@@ -367,7 +368,8 @@ fn check_equations(case: &Case, (width, height): (usize, usize)) {
                     )
                 };
                 let m = s((0, 0));
-                let target = [i32::from(source.planes()[plane][y * size.0 + x]) - m];
+                let (samples, stride, _) = source.views()[plane].unwrap();
+                let target = [i32::from(samples[y * stride + x]) - m];
                 let pair = |tap: (isize, isize)| s(tap) + s((-tap.0, -tap.1)) - 2 * m;
                 let mut features = vec![Vec::new(); coeffs];
                 if plane == 0 {

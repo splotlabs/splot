@@ -27,21 +27,12 @@ pub struct FrameStats {
     pub psnr_v: f64,
 }
 
-/// PSNR in dB of `recon` against `source` for samples of `bit_depth`.
-/// Returns infinity when the planes are equal, and NaN when they are empty or
-/// differ in length.
-#[must_use]
-pub fn psnr(source: &[u16], recon: &[u16], bit_depth: BitDepth) -> f64 {
-    if source.len() != recon.len() {
-        return f64::NAN;
-    }
-    let squared_error: u64 = source
-        .iter()
-        .zip(recon)
-        .map(|(&a, &b)| u64::from(a.abs_diff(b)).pow(2))
-        .sum();
+/// PSNR in dB of a plane of `samples` samples of `bit_depth` that have the sum
+/// `squared_error` of squared differences. Returns infinity without an error,
+/// and NaN for an empty plane.
+pub(crate) fn psnr(squared_error: u64, samples: usize, bit_depth: BitDepth) -> f64 {
     let peak = f64::from(bit_depth.max_sample());
-    let mse = squared_error as f64 / source.len() as f64;
+    let mse = squared_error as f64 / samples as f64;
     10.0 * (peak * peak / mse).log10()
 }
 
@@ -51,9 +42,10 @@ mod tests {
 
     #[test]
     fn psnr_of_known_error() {
-        assert!(psnr(&[10, 20], &[10, 20], BitDepth::Eight).is_infinite());
+        assert!(psnr(0, 2, BitDepth::Eight).is_infinite());
+        assert!(psnr(0, 0, BitDepth::Eight).is_nan());
         // MSE 1 at 8 bits: 10 * log10(255^2).
-        let value = psnr(&[10, 20], &[11, 19], BitDepth::Eight);
+        let value = psnr(2, 2, BitDepth::Eight);
         assert!((value - 48.130_803_608).abs() < 1e-6, "{value}");
     }
 }

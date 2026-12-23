@@ -6,9 +6,7 @@
 
 use super::*;
 use crate::config::Config;
-use splot_recon::{
-    BitDepth, DecodedFrame, DecodedFrameInfo, FramePlanes, OutputIndex, Plane, PlaneRect, PlaneSize,
-};
+use splot_recon::BitDepth;
 
 const WIDTH: usize = 128;
 const HEIGHT: usize = 96;
@@ -83,36 +81,8 @@ fn grained(
     planes: &[Vec<u16>; 3],
     model: &FilmGrainModel,
 ) -> [Vec<u16>; 3] {
-    let size = PlaneSize::new(WIDTH, HEIGHT).unwrap();
-    let rect = PlaneRect::new(0, 0, WIDTH, HEIGHT).unwrap();
-    let plane = |index: usize| {
-        let (w, h) = if index == 0 {
-            (WIDTH, HEIGHT)
-        } else {
-            (
-                WIDTH >> chroma.subsampling_x(),
-                HEIGHT >> chroma.subsampling_y(),
-            )
-        };
-        let size = PlaneSize::new(w, h).unwrap();
-        Plane::from_vec(
-            size,
-            w,
-            PlaneRect::new(0, 0, w, h).unwrap(),
-            planes[index].clone(),
-        )
-        .unwrap()
-    };
-    let chroma_planes = (!chroma.is_monochrome()).then(|| (plane(1), plane(2)));
-    let (u, v) = chroma_planes.map_or((None, None), |(u, v)| (Some(u), Some(v)));
-    let info = DecodedFrameInfo::new(OutputIndex::new(0), bit_depth, chroma, size, rect).unwrap();
-    let frame = DecodedFrame::try_new(
-        crate::test_simd_backend(),
-        info,
-        FramePlanes::new(plane(0), u, v),
-    )
-    .unwrap();
-    crate::intra_frame::visible_planes(&apply_film_grain(&frame, model, 0x1234).unwrap()).unwrap()
+    let frame = crate::test_support::decoded_frame(bit_depth, chroma, WIDTH, planes.clone());
+    crate::frame::visible_planes(&apply_film_grain(&frame, model, 0x1234).unwrap())
 }
 
 /// The deviation and the horizontal lag-1 correlation of `noisy - clean`
@@ -906,22 +876,12 @@ fn denoise_residual_fit_matches_source_noise_and_rejects_clean_texture() {
                 .map(|&v| f64::from(v))
                 .collect::<Vec<_>>()
         } else {
-            let make = |p: usize, s: splot_recon::PlaneSize| {
-                let rect = splot_recon::PlaneRect::new(0, 0, s.width(), s.height()).unwrap();
-                splot_recon::Plane::from_vec(s, s.width(), rect, denoised.planes()[p].clone())
-                    .unwrap()
-            };
-            let (u, v) = if sizes.len() == 3 {
-                (Some(make(1, sizes[1])), Some(make(2, sizes[2])))
-            } else {
-                (None, None)
-            };
-            let df = splot_recon::DecodedFrame::try_new(
-                crate::test_simd_backend(),
-                info,
-                splot_recon::FramePlanes::new(make(0, sizes[0]), u, v),
-            )
-            .unwrap();
+            let df = crate::test_support::decoded_frame(
+                bit_depth,
+                chroma,
+                luma_size.width(),
+                denoised.planes().clone(),
+            );
             let grained = apply_film_grain(&df, &model, 0x1357).unwrap();
             grained
                 .as_frame_ref()

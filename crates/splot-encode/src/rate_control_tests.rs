@@ -16,7 +16,7 @@ use crate::intra_frame::IntraFrameCoder;
 use crate::lookahead::tests::frame;
 use crate::preset::Preset;
 use crate::test_support::{
-    assert_same_samples, avm_decode, avm_decoder, decode, each_case, raw_bytes, tool_overrides,
+    assert_same_samples, avm_decode, avm_decoder, decode, each_case, recon_bytes, tool_overrides,
 };
 
 fn plan(frame_index: u64, frame_type: FrameType, offset: i16) -> FramePlanInfo {
@@ -99,7 +99,7 @@ impl FrameCoder for Recording {
         let coded = self.coder.encode_wave(wave)?;
         *self.codings.lock().unwrap() += coded.len();
         for ((_, plan, _), frame) in wave.iter().zip(&coded) {
-            let recon = raw_bytes(frame.recon.iter().map(Vec::as_slice), self.bit_depth);
+            let recon = recon_bytes(frame, self.bit_depth);
             self.recons
                 .lock()
                 .unwrap()
