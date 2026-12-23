@@ -145,10 +145,13 @@ fn observation_preserves_packets_hashes_and_trace_on_different_schedules() {
                     .is_some_and(|(_, n)| n > 0)
             })
         };
-        assert_eq!(
-            seen(Metric::InterShortlist),
-            matches!(scope, Scope::Observe | Scope::Candidate)
-        );
+        for metric in [Metric::InterShortlist, Metric::InterPriceSkipped] {
+            assert_eq!(
+                seen(metric),
+                matches!(scope, Scope::Observe | Scope::Candidate),
+                "{metric:?}"
+            );
+        }
         assert_eq!(
             seen(Metric::MotionSearch),
             matches!(scope, Scope::Observe | Scope::Motion)

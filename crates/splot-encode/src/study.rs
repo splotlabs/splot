@@ -39,6 +39,7 @@ impl Scope {
                 metric,
                 Metric::Preselection
                     | Metric::InterShortlist
+                    | Metric::InterPriceSkipped
                     | Metric::Multiple
                     | Metric::CapacityBlocks
                     | Metric::ZeroSatd
@@ -109,6 +110,7 @@ pub(crate) enum Metric {
     Reused,
     ReuseUnsupported,
     InterShortlist,
+    InterPriceSkipped,
     Multiple,
     CapacityBlocks,
     ZeroSatd,
@@ -217,7 +219,8 @@ impl Counts {
         .map(|key| self.get(key))
         .iter()
         .sum::<u64>();
-        if n(Stage::Generated) < n(Stage::Shortlisted) + removed
+        if n(Stage::Generated)
+            < n(Stage::Shortlisted) + removed + self.get(Metric::InterPriceSkipped)
             || n(Stage::Shortlisted) + self.get(Metric::SplitTrial)
                 != n(Stage::Tried) + self.get(Metric::ResidualExit)
             || n(Stage::Tried)

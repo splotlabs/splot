@@ -222,6 +222,7 @@ Setup time includes motion search construction and the block vector index. The i
 
 Choice arrays use intra, palette, IntraBC, near, new, global, compound, skip and warp order.
 For staged search (`fast_md = 1`), `Generated` counts proposals. `Preselection` counts removals by class ranking or an exact early match.
+`InterPriceSkipped` counts the subset of `Preselection` where SATD rules out an inter proposal before the mode rate calculation.
 `Shortlisted` counts retained choices. `Tried` counts fresh RD trials, including extra transform splits.
 `Reused` counts successful cached evaluations. `ReuseUnsupported` counts rejected cached choices before a fresh search.
 `Scored` excludes unsupported trials and other errors (`CodingFailure`). Untried choices have no measured loss.

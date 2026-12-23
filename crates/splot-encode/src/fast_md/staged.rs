@@ -122,6 +122,8 @@ impl Slots {
         work.choice(Stage::Generated, LeafChoice::inter(pred));
         let last = second.as_deref().unwrap_or(slot);
         if satd >= also && last.is_some_and(|last| satd >= last.cost) {
+            #[cfg(feature = "search-observer")]
+            work.add(Metric::InterPriceSkipped, 1);
             return Ok((u64::MAX, u64::MAX));
         }
         let bits = price_inter_bits(syntax, leaf, pred, fallback_bits)?;
