@@ -557,7 +557,7 @@ fn cctx_cases(depth: BitDepth, coefficients: &[i32], reverse: &[i32]) {
         );
     }
     let frame = crate::cfl_filter::sited_frame(crate::PixelFormat::Yuv420, 1, depth);
-    let [luma, u, _] = frame.planes();
+    let [luma, u, _] = &frame.samples();
     let [luma_size, chroma_size, _] = frame.plane_sizes() else {
         unreachable!("The fixture uses three planes");
     };

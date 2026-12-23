@@ -133,7 +133,7 @@ pub use content::{
 };
 pub use encoder::{Encoder, Packet, PacketDelay, StatsSink};
 pub use error::{Error, Result};
-pub use frame::SourceFrame;
+pub use frame::{SourceFrame, SourcePlanes};
 pub use mux::{MuxOptions, MuxStream, mux_streams};
 pub use preset::{PRESETS, Preset, PresetError, PresetParams};
 pub use progress::Progress;

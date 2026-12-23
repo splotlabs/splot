@@ -3,7 +3,7 @@
 
 use splot_recon::ReconSample;
 
-use crate::kernels::{tail_lengths, test_samples};
+use crate::kernels::{bytes, tail_lengths, test_samples};
 use proptest::prelude::*;
 
 use super::super::{BlockDims, EncoderKernels, ScalarKernels, SimdKernels};
@@ -82,7 +82,6 @@ proptest! {
                 (test_samples(w, 10, !seed), test_samples(h, 10, seed >> 1), seed as u16 & 1023)
             };
             let [sad, satd] = if w == 8 {
-                let bytes = |v: &[u16]| v.iter().map(|&x| x as u8).collect::<Vec<_>>();
                 let (src, b) = (bytes(&a), test_samples(7 * sb + 8, 8, !seed));
                 let cost = super::satd8x8((&src[..], sa), (&bytes(&b)[..], sb));
                 prop_assert_eq!(cost, ScalarKernels.satd(&a, sa, &b, sb, dims));
@@ -156,27 +155,28 @@ fn rejects_unsupported_sizes() {
     assert!(BlockDims::new(4, 512).is_err());
 }
 
-fn check_sse_rows<A: ReconSample, B: ReconSample>() {
+/// Rows of two lengths, and the absolute differences of the shorter one.
+fn check_rows<A: ReconSample, B: ReconSample>() {
     for len in tail_lengths(16) {
         let (a, b): (Vec<A>, Vec<B>) = (samples(len, 1), samples(len + 3, 2));
-        assert_eq!(
-            SimdKernels.sse_row(&a, &b),
-            ScalarKernels.sse_row(&a, &b),
-            "{len}"
-        );
-        assert_eq!(
-            SimdKernels.sse_row(&b, &a),
-            ScalarKernels.sse_row(&b, &a),
-            "{len}"
-        );
+        let sse = ScalarKernels.sse_row(&a, &b);
+        assert_eq!(SimdKernels.sse_row(&a, &b), sse, "{len}");
+        assert_eq!(SimdKernels.sse_row(&b, &a), sse, "{len}");
+        let pairs = a.iter().zip(&b);
+        let diffs: Vec<_> = pairs
+            .map(|(a, b)| a.to_u16().abs_diff(b.to_u16()))
+            .collect();
+        let sum = diffs.iter().copied().map(u32::from).sum();
+        let max = diffs.into_iter().max().unwrap_or(0);
+        assert_eq!(super::abs_diff_row(&a, &b[..len]), (sum, max), "{len}");
     }
 }
 
 #[test]
-fn row_sse_matches_scalar_at_every_tail_length() {
-    check_sse_rows::<u8, u8>();
-    check_sse_rows::<u8, u16>();
-    check_sse_rows::<u16, u16>();
+fn row_kernels_match_scalar_at_every_tail_length() {
+    check_rows::<u8, u8>();
+    check_rows::<u8, u16>();
+    check_rows::<u16, u16>();
 }
 
 /// The largest difference of a sample type at the accumulator limits.
@@ -190,6 +190,8 @@ fn check_largest_difference<T: ReconSample>(value: u16) {
     );
     for len in [16, 17, 32_767, 32_768, 32_769, n] {
         assert_eq!(SimdKernels.sse_row(&a[..len], &b), square * len as u64);
+        let sum = u32::from(value) * len as u32;
+        assert_eq!(super::abs_diff_row(&a[..len], &b[..len]), (sum, value));
     }
     for (w, h) in [(256, 256), (128, 256), (256, 4), (4, 256), (8, 256)] {
         let dims = BlockDims::new(w, h).unwrap();

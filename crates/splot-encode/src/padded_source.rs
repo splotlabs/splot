@@ -5,10 +5,10 @@
 //! frame coding, mode decision, motion search, and palette search.
 
 use crate::encoder_syntax::{TransformBlock, tx_log2};
-use crate::frame::SourceFrame;
+use crate::frame::{SourceFrame, SourcePlanes};
 use crate::kernels::{BlockDims, kernels};
 use crate::tile_writer::TileWriterError;
-use splot_recon::{PixelFormat, PlaneSize, PlaneSlice};
+use splot_recon::{PixelFormat, PlaneSize, PlaneSlice, ReconSample};
 
 /// Source planes extended by edge replication to cover every coded block;
 /// the chroma planes of a monochrome source stay empty.
@@ -34,26 +34,13 @@ impl PaddedSource {
             width.div_ceil(1 << sub_x_u),
             width.div_ceil(1 << sub_x_u),
         ];
-        let planes = core::array::from_fn(|plane| {
-            let Some(&size) = sizes.get(plane) else {
-                return Vec::new();
-            };
-            let (w, h) = if plane == 0 {
-                (width, height)
-            } else {
-                (strides[plane], height.div_ceil(1 << sub_y_u))
-            };
-            let src = &source.planes()[plane];
-            let mut out = Vec::with_capacity(w * h);
-            for y in 0..h {
-                let row = &src[y.min(size.height() - 1) * size.width()..][..size.width()];
-                out.extend_from_slice(row);
-                out.resize(out.len() + w - size.width(), row[size.width() - 1]);
-            }
-            out
-        });
+        let heights = [height, height.div_ceil(1 << sub_y_u)];
+        let extents = core::array::from_fn(|plane| (strides[plane], heights[plane.min(1)]));
         Self {
-            planes,
+            planes: match source.planes() {
+                SourcePlanes::Eight(planes) => padded(source.views(planes), extents),
+                SourcePlanes::Ten(planes) => padded(source.views(planes), extents),
+            },
             strides,
             visible: core::array::from_fn(|p| sizes.get(p).copied()),
             subsampling: (sub_x, sub_y),
@@ -184,6 +171,27 @@ impl PaddedSource {
         let dims = BlockDims::new(w, h).map_err(TileWriterError::Kernel)?;
         Ok(ac_energy_loss((source, stride), recon, dims, psy_rd))
     }
+}
+
+/// The planes of `views` extended by edge replication to the widths and
+/// heights `extents`, in the `u16` samples of tile coding.
+fn padded<T: ReconSample>(
+    views: [Option<PlaneSlice<'_, T>>; 3],
+    extents: [(usize, usize); 3],
+) -> [Vec<u16>; 3] {
+    core::array::from_fn(|plane| {
+        let Some(view) = views[plane] else {
+            return Vec::new();
+        };
+        let (width, height) = extents[plane];
+        let mut out = Vec::with_capacity(width * height);
+        for y in 0..height {
+            let row = view.row(y);
+            out.extend(row.iter().map(|sample| sample.to_u16()));
+            out.resize(out.len() + width - row.len(), row[row.len() - 1].to_u16());
+        }
+        out
+    })
 }
 
 /// [`PaddedSource::ac_loss`] of the strided `source` block and the row-major

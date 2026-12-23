@@ -6,7 +6,7 @@
 
 use fearless_simd::{Simd, SimdBase as _, u32x8};
 
-use super::{last_group, load_last_u32x8, load_u16_as_u32, store_last};
+use super::{last_group, load_as_u32, load_last_u32x8, store_last};
 
 /// The block side the hashes cover.
 pub(crate) const HASH_SIDE: usize = 8;
@@ -94,7 +94,7 @@ fn row_hashes_kernel<S: Simd>(simd: S, row: &[u16], out: &mut [u32]) {
 fn row_group<S: Simd>(simd: S, samples: &[u16]) -> u32x8<S> {
     let mut hash = u32x8::splat(simd, 0);
     for (i, power) in ROW_POWERS.into_iter().enumerate() {
-        hash += load_u16_as_u32(simd, &samples[i..]) * power;
+        hash += load_as_u32(simd, &samples[i..]) * power;
     }
     hash
 }

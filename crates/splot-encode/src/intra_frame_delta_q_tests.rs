@@ -292,7 +292,7 @@ fn tpl_delta_q_streams_decode_to_the_encoder_recon_on_any_thread_count() {
 
 /// [`panning_frame`] with flat luma on its left half.
 pub(super) fn half_flat_frame(config: &Config, index: u32) -> SourceFrame {
-    let mut planes = panning_frame(config, index).planes().clone();
+    let mut planes = panning_frame(config, index).samples();
     let width = config.width as usize;
     for (i, sample) in planes[0].iter_mut().enumerate() {
         if i % width < width / 2 {

@@ -209,18 +209,19 @@ fn cfl_selection(depth: BitDepth) {
     ] {
         let selector = format!("cfl_filter_selection/{name}");
         let frame = crate::cfl_filter::sited_frame(chroma, 1, depth);
+        let sample_bytes = 1 + usize::from(depth != BitDepth::Eight);
         let case = |selector: &str, operation| {
             Workload::new(
                 depth,
                 selector,
                 operation,
                 format_args!(
-                    r#""luma_shape":[64,48],"chroma":"{name}","sample_bytes":2,"pattern":"sited-filter-1","tables":"shared-decoder","includes_scratch_allocation":false"#
+                    r#""luma_shape":[64,48],"chroma":"{name}","sample_bytes":{sample_bytes},"pattern":"sited-filter-1","tables":"shared-decoder","includes_scratch_allocation":false"#
                 ),
                 || {
                     fingerprint(
                         frame
-                            .planes()
+                            .samples()
                             .iter()
                             .flatten()
                             .flat_map(|x| x.to_le_bytes()),

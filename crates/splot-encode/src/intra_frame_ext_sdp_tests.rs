@@ -25,7 +25,7 @@ fn object_frame(config: &Config, index: u32) -> SourceFrame {
     if index == 0 {
         return frame;
     }
-    let mut planes = frame.planes().clone();
+    let mut planes = frame.samples();
     let max = config.bit_depth.max_sample();
     for (plane, samples) in planes.iter_mut().enumerate() {
         let (sx, sy) = match plane {
@@ -40,7 +40,7 @@ fn object_frame(config: &Config, index: u32) -> SourceFrame {
             }
         }
     }
-    frame.with_planes(planes)
+    SourceFrame::new(config, frame.pts(), planes).unwrap()
 }
 
 /// A key frame and two inter frames of [`object_frame`] at `extended_sdp`

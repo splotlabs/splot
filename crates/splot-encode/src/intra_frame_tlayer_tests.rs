@@ -456,7 +456,7 @@ fn explicit_output_temporal_layers_combine_with_switch_repeat_and_short_streams(
     .map(|(f, v)| (f.to_owned(), v.to_owned()))
     .collect();
     let rep_sources = (0..20u32).map(|i| {
-        let planes = panning_frame(&rep_cfg, i / 2).planes().clone();
+        let planes = panning_frame(&rep_cfg, i / 2).samples();
         SourceFrame::new(&rep_cfg, u64::from(i), planes).unwrap()
     });
     let (rep_packets, rep_recons) = encode_layers(&rep_cfg, rep_sources);
@@ -558,7 +558,7 @@ fn wide_order_hint_stream(overrides: &[(&str, &str)]) -> (Config, Vec<Packet>, V
     cfg.preset_overrides
         .extend(overrides.iter().map(|&(f, v)| (f.to_owned(), v.to_owned())));
     let (packets, expected) = carry::encoder_packets(&cfg, 270, |cfg, i| {
-        let planes = panning_frame(cfg, i % 16).planes().clone();
+        let planes = panning_frame(cfg, i % 16).samples();
         SourceFrame::new(cfg, u64::from(i), planes).unwrap()
     });
     (cfg, packets, expected)
@@ -628,7 +628,7 @@ fn wide_order_hint_keyint_above_255_decodes_with_temporal_layers_and_ras() {
     .collect();
     let rep_sources = (0..170u32).map(|i| {
         let idx = if i % 3 == 2 { i - 1 } else { i };
-        let planes = panning_frame(&rep_cfg, idx % 16).planes().clone();
+        let planes = panning_frame(&rep_cfg, idx % 16).samples();
         SourceFrame::new(&rep_cfg, u64::from(i), planes).unwrap()
     });
     let (rep_packets, rep_recons) = encode_layers(&rep_cfg, rep_sources);

@@ -193,7 +193,12 @@ fn still_options_code_or_are_refused() {
         let source = panning_frame(config, 0);
         let decoded = decode(&encoded_still(config, source.clone()));
         if config.is_lossless() {
-            let expected: Vec<u8> = source.planes().iter().flatten().map(|&s| s as u8).collect();
+            let expected: Vec<u8> = source
+                .samples()
+                .iter()
+                .flatten()
+                .map(|&s| s as u8)
+                .collect();
             assert_same_samples(&decoded, &expected, "lossless");
         } else {
             assert_eq!(decoded.len(), 64 * 64 * 3 / 2);

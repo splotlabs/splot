@@ -11,13 +11,14 @@ use crate::headers::{BruFrameParams, FrameFilterParams, KeyFrameTxParams};
 use splot_core::headers::frame::RESTRICTED_ORDER_HINT;
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::types::ExtendedLayerId;
-use splot_recon::{BitDepth, PixelFormat, PlaneId, PlaneRef};
+use splot_recon::{BitDepth, PixelFormat, PlaneId, PlaneRef, PlaneSlice, ReconSample};
 
 use crate::encoder::CodedFrame;
 use crate::error::Result;
-use crate::frame::SourceFrame;
+use crate::frame::{SourceFrame, SourcePlanes};
 use crate::gop::{FrameTools, GopFrame};
 use crate::intra_frame::coding;
+use crate::kernels::abs_diff_row;
 use crate::rate_control::FrameType;
 use crate::tile_writer::{KeyFrameTileWriter, LeafChoice, PartitionTree, SuperblockDecision};
 
@@ -211,97 +212,87 @@ pub(crate) fn plan_bru_frame(
     let sub_x = usize::from(chroma.subsampling_x());
     let sub_y = usize::from(chroma.subsampling_y());
 
-    let total = sb_rows * sb_cols;
-    let mut active = vec![false; total];
-    let mut active_count = 0usize;
-
-    for sb_row in 0..sb_rows {
-        let y0 = sb_row * sb_size;
-        let y1 = y0 + sb_size;
-        for sb_col in 0..sb_cols {
-            let x0 = sb_col * sb_size;
-            let x1 = x0 + sb_size;
-            let changed = sb_is_active(
-                source,
-                prev_src,
-                &ref_planes[..plane_count],
-                (x0, y0, x1, y1),
-                (sub_x, sub_y),
-                (avg_thresh, max_thresh),
-            );
-            if changed {
-                active[sb_row * sb_cols + sb_col] = true;
-                active_count += 1;
-            }
+    let refs = &ref_planes[..plane_count];
+    let grid = (sb_cols, sb_rows, sb_size);
+    let (sub, limits) = ((sub_x, sub_y), (avg_thresh, max_thresh));
+    let active = match source.planes() {
+        SourcePlanes::Eight(planes) => {
+            active_superblocks(source.views(planes), prev_src, refs, grid, sub, limits)
         }
-    }
-
-    if active_count == 0 {
+        SourcePlanes::Ten(planes) => {
+            active_superblocks(source.views(planes), prev_src, refs, grid, sub, limits)
+        }
+    };
+    if !active.contains(&true) {
         return BruFramePlan::Inactive;
     }
-    if active_count == total {
+    if !active.contains(&false) {
         return BruFramePlan::Off;
     }
     let sb_modes = build_bru_mode_grid(sb_rows, sb_cols, &active);
     BruFramePlan::Active { sb_modes, sb_cols }
 }
 
+/// [`sb_is_active`] of each superblock of the grid `(columns, rows, side)`.
+fn active_superblocks<T: ReconSample + PartialEq>(
+    source: [Option<PlaneSlice<'_, T>>; 3],
+    prev_src: Option<&SourceFrame>,
+    ref_planes: &[Option<PlaneRef<'_, u16>>],
+    (sb_cols, sb_rows, sb_size): (usize, usize, usize),
+    sub: (usize, usize),
+    limits: (u64, u16),
+) -> Vec<bool> {
+    let prev = prev_src.and_then(|prev| Some(prev.views(prev.planes_of()?)));
+    (0..sb_rows * sb_cols)
+        .map(|index| {
+            let (x0, y0) = (index % sb_cols * sb_size, index / sb_cols * sb_size);
+            let rect = (x0, y0, x0 + sb_size, y0 + sb_size);
+            sb_is_active(source, prev, ref_planes, rect, sub, limits)
+        })
+        .collect()
+}
+
 /// Returns whether the superblock covering luma `[y0..y1) x [x0..x1)` needs
 /// active coding rather than copying `bru_ref`.
 #[cold]
 #[inline(never)]
-fn sb_is_active(
-    source: &SourceFrame,
-    prev_src: Option<&SourceFrame>,
+fn sb_is_active<T: ReconSample + PartialEq>(
+    source: [Option<PlaneSlice<'_, T>>; 3],
+    prev: Option<[Option<PlaneSlice<'_, T>>; 3]>,
     ref_planes: &[Option<PlaneRef<'_, u16>>],
     (x0, y0, x1, y1): (usize, usize, usize, usize),
     (sub_x, sub_y): (usize, usize),
     (avg_thresh, max_thresh): (u64, u16),
 ) -> bool {
-    if let Some(prev) = prev_src
-        && sb_matches_source(
-            source,
-            prev,
-            ref_planes.len(),
-            (x0, y0, x1, y1),
-            (sub_x, sub_y),
-        )
+    if let Some(prev) = prev
+        && sb_matches_source(source, prev, (x0, y0, x1, y1), (sub_x, sub_y))
     {
         return false;
     }
     for (plane, ref_plane) in ref_planes.iter().enumerate() {
-        let Some(ref_plane) = ref_plane else {
+        let (Some(src), Some(ref_plane)) = (source[plane], ref_plane) else {
             return true;
         };
         let (sx, sy) = if plane == 0 { (0, 0) } else { (sub_x, sub_y) };
-        let size = source.plane_sizes()[plane];
         let (px0, py0) = (x0 >> sx, y0 >> sy);
-        let (px1, py1) = ((x1 >> sx).min(size.width()), (y1 >> sy).min(size.height()));
+        let (px1, py1) = ((x1 >> sx).min(src.width()), (y1 >> sy).min(src.height()));
         if px0 >= px1 || py0 >= py1 {
             continue;
         }
-        let src = &source.planes()[plane];
-        let src_stride = size.width();
         let rect = ref_plane.visible_rect();
         let ref_samples = ref_plane.samples();
         let ref_stride = ref_plane.stride_samples();
 
         let mut sad = 0u64;
-        let mut max_diff = 0u16;
         for y in py0..py1 {
-            let s_row = &src[y * src_stride + px0..y * src_stride + px1];
+            let s_row = &src.row(y)[px0..px1];
             let r_base = (rect.y() + y) * ref_stride + rect.x();
             let r_row = &ref_samples[r_base + px0..r_base + px1];
-            for (&a, &b) in s_row.iter().zip(r_row) {
-                let d = a.abs_diff(b);
-                if d > max_diff {
-                    max_diff = d;
-                    if max_diff > max_thresh {
-                        return true;
-                    }
-                }
-                sad += u64::from(d);
+            let (sum, max) = abs_diff_row(s_row, r_row);
+            if max > max_thresh {
+                return true;
             }
+            sad += u64::from(sum);
         }
         let area = ((px1 - px0) * (py1 - py0)) as u64;
         if sad > area * avg_thresh {
@@ -315,28 +306,24 @@ fn sb_is_active(
 /// between `source` and `prev`.
 #[cold]
 #[inline(never)]
-fn sb_matches_source(
-    source: &SourceFrame,
-    prev: &SourceFrame,
-    plane_count: usize,
+fn sb_matches_source<T: ReconSample + PartialEq>(
+    source: [Option<PlaneSlice<'_, T>>; 3],
+    prev: [Option<PlaneSlice<'_, T>>; 3],
     (x0, y0, x1, y1): (usize, usize, usize, usize),
     (sub_x, sub_y): (usize, usize),
 ) -> bool {
-    for plane in 0..plane_count {
+    for (plane, pair) in source.into_iter().zip(prev).enumerate() {
+        let (Some(src), Some(prev)) = pair else {
+            continue;
+        };
         let (sx, sy) = if plane == 0 { (0, 0) } else { (sub_x, sub_y) };
-        let size = source.plane_sizes()[plane];
         let (px0, py0) = (x0 >> sx, y0 >> sy);
-        let (px1, py1) = ((x1 >> sx).min(size.width()), (y1 >> sy).min(size.height()));
+        let (px1, py1) = ((x1 >> sx).min(src.width()), (y1 >> sy).min(src.height()));
         if px0 >= px1 || py0 >= py1 {
             continue;
         }
-        let stride = size.width();
-        let a = &source.planes()[plane];
-        let b = &prev.planes()[plane];
         for y in py0..py1 {
-            let start = y * stride + px0;
-            let end = y * stride + px1;
-            if a[start..end] != b[start..end] {
+            if src.row(y)[px0..px1] != prev.row(y)[px0..px1] {
                 return false;
             }
         }

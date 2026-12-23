@@ -119,7 +119,7 @@ fn the_search_picks_inter_tx_partitions() {
         config.chroma = chroma;
         let max = u32::from(config.bit_depth.max_sample());
         let frame = |index: u32| {
-            let mut planes = panning_frame(&config, index).planes().clone();
+            let mut planes = panning_frame(&config, index).samples();
             for (at, sample) in planes[0].iter_mut().enumerate() {
                 if at / 8 % 5 == 0 {
                     let noise = texture(at as i64, i64::from(index) * 7919, 0, max / 2);

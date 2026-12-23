@@ -386,7 +386,7 @@ fn ccso_classes_match_the_decoder_output(tiled: bool) {
                 sums.iter().map(|&(_, count)| count as usize).sum::<usize>(),
                 samples.width() * samples.height()
             );
-            let clamped = source.planes()[plane]
+            let clamped = source.samples()[plane]
                 .iter()
                 .filter(|&&out| out == max || out == 0)
                 .count() as i64;
