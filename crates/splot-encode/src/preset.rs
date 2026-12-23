@@ -94,19 +94,23 @@ pub struct PresetParams {
     /// every candidate a `DCT_DCT` deadzone trial and only a leaf's final
     /// trial runs both; `255` gives every candidate a full trial; between,
     /// MDS1 ranks every candidate by the deadzone trial and this many of
-    /// the best get the full trial (MDS2) that decides.
-    pub full_trials: u8,
+    /// the best get the full trial (MDS2) that decides. A `fast_md` 1 search
+    /// of the tree gives none, so at p3 to p5 the `4` of the key frame acts
+    /// only in `leaf_refine`.
+    pub full_trials: Levels<u8>,
     /// Luma transform-type search depth: depth `d` tries the first `2 * d +
     /// 1` types a block offers, most probable first. `0` codes every intra
     /// luma block with `DCT_DCT` and signals no type (`reduced_tx_set =
-    /// 2`). `8` at p0 and p1.
-    pub tx_type_depth: u8,
+    /// 2`). `8` at p0 and p1. A `fast_md` 1 search of the tree tries none, so
+    /// at p4 and p5 the `3` of the key frame acts only in `leaf_refine`.
+    pub tx_type_depth: Levels<u8>,
     /// Luma types per block that get the exact trial: `0` tries every offered
     /// type; `k` ranks the offered types by the plain deadzone levels (error in
     /// the coefficient domain plus their frozen rate) and tries the best `k`.
     /// `1` codes the type whose coefficients cost least in the price of the
-    /// first partition pass, without a trial. `2` at p4-p6, `1` at p10.
-    pub tx_type_model_keep: u8,
+    /// first partition pass, without a trial. `2` at p6 and for the inter frames
+    /// of p4 and p5, `1` at p10.
+    pub tx_type_model_keep: Levels<u8>,
     /// Residual-guided luma transform-type early exit (`0..=2`): `0` disables
     /// early exit; `1` evaluates `DCT_DCT` first when offered and skips the
     /// remaining types when its quantized `eob == 0`; `2` also skips when
@@ -1120,7 +1124,7 @@ impl PresetParams {
             tcq = Levels::all(false);
             tcq_search_trellis = false;
             tcq_type_trellis = false;
-            tx_type_depth = u8::from(self.lossless_inter_tx > 0);
+            tx_type_depth = Levels::all(u8::from(self.lossless_inter_tx > 0));
             tx_partition_search = Levels::all(false);
             inter_tx_split = 0;
             tpl_delta_q = 0;
@@ -1148,7 +1152,7 @@ impl PresetParams {
             auto_tiles = false;
         }
         if self.lossless_inter_tx > 0 {
-            force! { tx_type_model_keep = 0; }
+            force! { tx_type_model_keep = Levels::all(0); }
         }
     }
 
@@ -1855,7 +1859,11 @@ preset_table! {
     }
     Transform {
         "Number of ranked candidates that receive full quantization and transform search. Use 255 for all candidates or 0 for only the final leaf trial."
-        full_trials:           [    6,     6,     4,     0,     0,     0,     0,     0,     0,     0,     0],
+        full_trials:           frames([
+                               [    6,     6,     4,     4,     4,     4,     0,     0,     0,     0,     0],
+                               [    6,     6,     4,     0,     0,     0,     0,     0,     0,     0,     0],
+                               [    6,     6,     4,     0,     0,     0,     0,     0,     0,     0,     0],
+                               [    6,     6,     4,     0,     0,     0,     0,     0,     0,     0,     0]]),
         "Use rate-distortion optimized quantization."
         rdoq:                  [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Use rate-distortion optimized quantization for identity and one-dimensional transforms outside mode trials."
@@ -1876,9 +1884,17 @@ preset_table! {
         "Run the quantization trellis during luma transform search and before the chroma search."
         tcq_type_trellis:      [ true,  true,  true,  true,  true,  true,  true, false, false, false, false],
         "Depth of the luma transform-type search. Zero uses DCT_DCT for each intra luma block."
-        tx_type_depth:         [    8,     8,     3,     3,     2,     2,     2,     1,     1,     1,     2],
+        tx_type_depth:         frames([
+                               [    8,     8,     3,     3,     3,     3,     2,     1,     1,     1,     2],
+                               [    8,     8,     3,     3,     2,     2,     2,     1,     1,     1,     2],
+                               [    8,     8,     3,     3,     2,     2,     2,     1,     1,     1,     2],
+                               [    8,     8,     3,     3,     2,     2,     2,     1,     1,     1,     2]]),
         "Number of ranked luma transform types to test exactly. Zero tests all offered types. One codes the cheapest type without a test."
-        tx_type_model_keep:    [    0,     0,     0,     0,     2,     2,     2,     0,     0,     0,     1],
+        tx_type_model_keep:    frames([
+                               [    0,     0,     0,     0,     0,     0,     2,     0,     0,     0,     1],
+                               [    0,     0,     0,     0,     2,     2,     2,     0,     0,     0,     1],
+                               [    0,     0,     0,     0,     2,     2,     2,     0,     0,     0,     1],
+                               [    0,     0,     0,     0,     2,     2,     2,     0,     0,     0,     1]]),
         "Skip remaining luma transform types when DCT_DCT yields eob == 0 (1) or eob <= 1 (2). Zero disables early exit." [0, 2]
         tx_eob_skip:           [    0,     0,     0,     0,     0,     0,     0,     2,     2,     2,     2],
         "Code enable_chroma_dctonly: every chroma block uses DCT_DCT."
@@ -2264,7 +2280,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
                 1 => [2, 0, 0, 0],
                 _ => [0; 4],
             }),
-            full_trials: if i < 3 { 2 } else { 0 },
+            full_trials: Levels::all(if i < 3 { 2 } else { 0 }),
             skip_early_breakout: Levels::all(0),
             pd_window: Levels::by_frame(match i {
                 0..=7 => [255; 4],
@@ -2296,7 +2312,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             },
             chroma_lambda_pct: if i < 9 { 70 } else { 100 },
             lambda_pct: if fast { 100 } else { natural.lambda_pct },
-            tx_type_model_keep: 0,
+            tx_type_model_keep: Levels::all(0),
             cctx: i < 10,
             cfl_zero_alpha: i == 0,
             df_sub_pu: i == 0,
@@ -2366,7 +2382,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             }),
             light_leaf: Levels::all(255),
             fast_md: Levels::all(if i < 10 { 0 } else { 2 }),
-            tx_type_depth: [3, 3, 3, 3, 3, 2, 2, 2, 2, 1, 1][i],
+            tx_type_depth: Levels::all([3, 3, 3, 3, 3, 2, 2, 2, 2, 1, 1][i]),
             tx_partition_search: Levels::all(false),
             inter_tx_split: if i < 6 { 24 } else { 0 },
             cdef_strengths: if fast { 4 } else { 8 },
