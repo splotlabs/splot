@@ -80,14 +80,24 @@ fn wedge_masks(width: usize, height: usize) -> Option<&'static [u8]> {
 /// `4096` times the squared error of the blend that gives `p0` the mask
 /// `m / 64` and `p1` the rest, from `Σd²` and the mask moments
 /// `[Σm·de, Σm²·ee]`.
-const fn blend_cost(dd: i64, mde: i64, mmee: i64) -> i64 {
+pub(crate) const fn blend_cost(dd: i64, mde: i64, mmee: i64) -> i64 {
     4096 * dd - 128 * mde + mmee
 }
 
 /// [`blend_cost`] of the mask `64 - m`, from the totals `Σde`, `Σee` and
 /// the moments `[Σm·de, Σm·ee, Σm²·ee]` of `m`.
-const fn inverse_cost(dd: i64, (sde, see): (i64, i64), [mde, mee, mmee]: [i64; 3]) -> i64 {
+pub(crate) const fn inverse_cost(
+    dd: i64,
+    (sde, see): (i64, i64),
+    [mde, mee, mmee]: [i64; 3],
+) -> i64 {
     blend_cost(dd, 64 * sde - mde, 4096 * see - 128 * mee + mmee)
+}
+
+/// Whether the [`blend_cost`] of a mask can be below `cost`, from the least
+/// squared error `floor` of any mask, the last of the compound terms.
+pub(crate) const fn mask_can_beat(floor: i64, cost: i64) -> bool {
+    4096 * floor < cost
 }
 
 /// The reused buffers of [`TrialCoder::typed_variants`]: the source and the
@@ -227,7 +237,7 @@ impl TrialCoder<'_, '_> {
         }
         add(&mut best)?;
         let totals = (sde, see);
-        let run_masks = (types.wedge || types.masked) && 4096 * floor < average;
+        let run_masks = (types.wedge || types.masked) && mask_can_beat(floor, average);
         if run_masks && let Some(masks) = types.wedge.then(|| wedge_masks(rect.2, rect.3)).flatten()
         {
             for (index, wedge) in (0u8..).zip(masks.chunks_exact(s.len())) {

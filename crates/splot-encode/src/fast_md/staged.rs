@@ -18,7 +18,7 @@ use crate::encoder_syntax::{
 };
 use crate::intra_frame::SourceResidualCoder;
 use crate::kernels::{BlockDims, kernels};
-use crate::mode_decision::codable;
+use crate::mode_decision::{blend_cost, codable, inverse_cost, mask_can_beat};
 use crate::motion_search::MotionSearch;
 use crate::preset::FrameKind;
 use crate::rd::coeff_rate::RateSink;
@@ -26,16 +26,6 @@ use crate::rd::{Bits, Lambda};
 use crate::tile_writer::{InterMode, InterModes, LeafChoice, snap_mv, snap_prediction};
 
 const WEDGE_TYPES: usize = 68;
-
-#[inline]
-const fn blend_cost(dd: i64, mde: i64, mmee: i64) -> i64 {
-    4096 * dd - 128 * mde + mmee
-}
-
-#[inline]
-const fn inverse_cost(dd: i64, (sde, see): (i64, i64), [mde, mee, mmee]: [i64; 3]) -> i64 {
-    blend_cost(dd, 64 * sde - mde, 4096 * see - 128 * mee + mmee)
-}
 
 #[derive(Default)]
 struct CompoundScratch {
@@ -953,7 +943,7 @@ fn eval_compound_blend(
         motion.compound_inputs(syntax, (lists, best_comp.filter), rect, [src, p0, p1])?;
         de.resize(src.len(), 0);
         ee.resize(src.len(), 0);
-        let [dd, sde, see, _] =
+        let [dd, sde, see, floor] =
             kernels().compound_terms(src, (p0, p1), &mut de[..src.len()], &mut ee[..src.len()]);
         let avg_cost = blend_cost(dd, 32 * sde, 1024 * see);
         let mut best_blend: Option<(i64, CompoundType)> = None;
@@ -969,7 +959,9 @@ fn eval_compound_blend(
                 CompoundType::Average { cwp },
             );
         }
-        if try_wedge
+        let run_masks = mask_can_beat(floor, avg_cost);
+        if run_masks
+            && try_wedge
             && types.wedge
             && w.is_power_of_two()
             && h.is_power_of_two()
@@ -998,7 +990,7 @@ fn eval_compound_blend(
                 }
             }
         }
-        if types.masked {
+        if run_masks && types.masked {
             mask.resize(src.len(), 0);
             let shift = u32::from(coder.bit_depth.bits() - 8);
             kernels().diff_mask(p0, p1, shift, &mut mask[..src.len()]);
