@@ -217,6 +217,18 @@ fn divisor(qindex: u16, bit_depth: BitDepth, is_screen: bool) -> u64 {
     }
 }
 
+fn first_fitting_qindex(mut lo: u16, mut hi: u16, fits: impl Fn(u16) -> bool) -> u16 {
+    while lo < hi {
+        let q = lo.midpoint(hi);
+        if fits(q) {
+            hi = q;
+        } else {
+            lo = q + 1;
+        }
+    }
+    lo
+}
+
 /// Checks the settings of a bitrate mode; `buffer_ms` only for CBR.
 pub(crate) fn check_bitrate(
     bitrate_kbps: u32,
@@ -352,9 +364,7 @@ impl Vbr {
             Some(&own) if total > 0 => {
                 let share = u128::from(self.frame_bits) * bits.len() as u128 * u128::from(own)
                     / u128::from(total);
-                u64::try_from(share)
-                    .unwrap_or(MAX_FRAME_BITS)
-                    .min(MAX_FRAME_BITS)
+                share.min(u128::from(MAX_FRAME_BITS)) as u64
             }
             _ => self.frame_bits,
         }
@@ -399,7 +409,8 @@ impl RateController for Vbr {
     /// counts only the share of a key frame that its window repays, and moves
     /// the qindex at most by `SCREEN_QINDEX_STEPS`.
     fn plan_window(&mut self, window: &[FramePlanInfo]) {
-        let is_screen = window.first().is_some_and(|info| info.is_screen);
+        let first = window.first();
+        let is_screen = first.is_some_and(|info| info.is_screen);
         let is_first = self.longest_window == 0;
         let ending = window.len() < self.longest_window;
         self.longest_window = self.longest_window.max(window.len());
@@ -407,33 +418,26 @@ impl RateController for Vbr {
         let target = window.iter().fold(0i64, |sum, info| {
             sum.saturating_add(self.budget(info.display_index) as i64)
         });
-        let horizon = if ending {
-            frames
-        } else if is_screen {
-            frames.max(VBR_DEBT_FRAMES)
-        } else {
-            frames.max(self.horizon)
+        let horizon = match (ending, is_screen) {
+            (true, _) => frames,
+            (false, true) => frames.max(VBR_DEBT_FRAMES),
+            (false, false) => frames.max(self.horizon),
         };
         let repaid = i128::from(self.drift) * i128::from(frames) / i128::from(horizon.max(1));
         let budget = (target - repaid as i64).clamp(target / 4, target.saturating_mul(2));
-        let predicted = |base: u16| {
-            window.iter().fold(0u64, |sum, info| {
+        let max = first.map_or(1, |info| max_qindex(info.bit_depth));
+        let base = first_fitting_qindex(1, max, |base| {
+            let debit = |left: u64, info: &FramePlanInfo| {
                 let qindex = with_offset(base, info.qindex_offset, info.bit_depth);
                 let bits = self.predict(info, qindex);
-                let is_spread = is_screen && info.frame_type == FrameType::Key;
-                sum.saturating_add(if is_spread {
+                left.checked_sub(if is_screen && info.frame_type == FrameType::Key {
                     (u128::from(bits) * frames as u128 / horizon as u128) as u64
                 } else {
                     bits
                 })
-            })
-        };
-        let max = window
-            .first()
-            .map_or(u16::MAX, |info| max_qindex(info.bit_depth));
-        let base = (1..=max)
-            .find(|&base| predicted(base) <= budget as u64)
-            .unwrap_or(max);
+            };
+            window.iter().try_fold(budget as u64, debit).is_some()
+        });
         let (finer, coarser) = SCREEN_QINDEX_STEPS;
         self.base = if is_screen && !is_first {
             base.clamp(self.base.saturating_sub(finer), self.base + coarser)
@@ -466,20 +470,13 @@ impl RateController for Vbr {
             .find(|planned| planned.frame_index == stats.frame_index)
             .copied();
         self.spend(stats.bits, planned.map_or(self.frame_bits, |p| p.budget));
-        let Some(PlannedFrame {
-            class,
-            flat,
-            complexity,
-            bit_depth,
-            is_screen,
-            ..
-        }) = planned
-        else {
+        let Some(frame) = planned else {
             return;
         };
-        let divisor = u128::from(divisor(stats.qp, bit_depth, is_screen));
-        let observed = ((u128::from(stats.bits) * divisor) << 8) / u128::from(complexity.max(1));
-        let model = &mut self.model_q8[class][usize::from(flat)];
+        let divisor = u128::from(divisor(stats.qp, frame.bit_depth, frame.is_screen));
+        let observed =
+            ((u128::from(stats.bits) * divisor) << 8) / u128::from(frame.complexity.max(1));
+        let model = &mut self.model_q8[frame.class][usize::from(frame.flat)];
         let blended = model.map_or(observed, |k| (3 * u128::from(k) + observed) / 4);
         *model = Some(u64::try_from(blended).unwrap_or(u64::MAX));
     }
@@ -554,10 +551,13 @@ impl RateController for Cbr {
         let room = (self.buffer_bits + self.vbr.frame_bits)
             .saturating_sub(level)
             .min(self.buffer_bits);
-        while qindex < max_qindex(info.bit_depth) && self.vbr.predict(info, qindex) > room {
-            qindex += 1;
+        let max = max_qindex(info.bit_depth);
+        let mut bits = self.vbr.predict(info, qindex);
+        if bits > room && qindex < max {
+            qindex = first_fitting_qindex(qindex + 1, max, |q| self.vbr.predict(info, q) <= room);
+            bits = self.vbr.predict(info, qindex);
         }
-        let predicted = i64::try_from(self.vbr.predict(info, qindex)).unwrap_or(i64::MAX);
+        let predicted = i64::try_from(bits).unwrap_or(i64::MAX);
         self.pending = self
             .pending
             .saturating_add(predicted.saturating_sub(self.vbr.frame_bits as i64));
@@ -664,9 +664,9 @@ impl DecoderBuffer {
             u16::try_from(i64::from(qindex) + rise).unwrap_or(max)
         } else {
             let target = u128::from(step(qindex, bit_depth)) * u128::from(bits) / u128::from(room);
-            (qindex + 1..max)
-                .find(|&next| u128::from(step(next, bit_depth)) >= target)
-                .unwrap_or(max)
+            first_fitting_qindex(qindex + 1, max, |q| {
+                u128::from(step(q, bit_depth)) >= target
+            })
         };
         let extra = tries.len().saturating_sub(MAX_RECODES).min(15);
         Some(next.max(qindex.saturating_add(1 << extra)).min(max))
