@@ -2112,7 +2112,7 @@ preset_table! {
         "Number of frames to analyze before encoding. Use at least mini_gop_size." [1, u8::MAX as i32]
         lookahead_frames:      [    8,     8,     8,     8,     8,     8,     8,     8,     8,     8,     8],
         "Pyramid layers below the base that later frames may reference. Use 255 for every layer."
-        reference_layers:      [  255,   255,   255,   255,   255,   255,     2,     2,     2,     2,     0],
+        reference_layers:      [  255,   255,   255,   255,   255,   255,     2,     2,     2,     2,     1],
         "Block-level temporal model strength, in percent." [0, 200]
         tpl_delta_q:           [  100,   100,   100,   100,   100,   100,   100,   100,   100,   100,   100],
         "Adaptive mini-GOP sizing, DPB multi-ref TPL, and pyramid QP level (0 off, 1 dynamic GOP + DPB TPL, 2 + pyramid QP)." [0, 2]
