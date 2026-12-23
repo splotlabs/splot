@@ -4,11 +4,12 @@
 //! Edge-replicated source planes shared across frame coding, mode decision,
 //! motion search, and palette search.
 
-use crate::encoder_syntax::TransformBlock;
+use crate::encoder_syntax::{IntraTileSyntax, TransformBlock};
 use crate::frame::{SourceFrame, SourcePlanes};
 use crate::kernels::{BlockDims, kernels};
 use crate::tile_writer::TileWriterError;
 use splot_recon::{PixelFormat, PlaneSize, PlaneSlice, ReconSample};
+use std::sync::Arc;
 
 /// Source planes extended by edge replication to cover every coded block;
 /// the chroma planes of a monochrome source stay empty.
@@ -20,6 +21,21 @@ pub(crate) struct PaddedSource {
 }
 
 impl PaddedSource {
+    /// `source` extended over every superblock that starts in the frame of `syntax`.
+    pub(crate) fn for_tile(
+        source: &SourceFrame,
+        format: PixelFormat,
+        syntax: &IntraTileSyntax,
+    ) -> Arc<Self> {
+        let ((rows, cols), sb4) = (syntax.mi_dimensions(), syntax.superblock_size4());
+        Arc::new(Self::new(
+            source,
+            format,
+            (cols + sb4) * 4,
+            (rows + sb4) * 4,
+        ))
+    }
+
     pub(crate) fn new(
         source: &SourceFrame,
         format: PixelFormat,

@@ -1607,9 +1607,7 @@ fn derivable_sign(
             Err(error) => return Err(error.into()),
         }
     }
-    Err(TileWriterError::Unsupported(
-        "a NEWMV without a codable derived sign",
-    ))
+    Err(EncoderSyntaxError::Unsupported("a NEWMV without a codable derived sign").into())
 }
 
 /// `mv` moved to the nearest vector `base` plus a multiple of `step` per

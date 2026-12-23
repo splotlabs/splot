@@ -1001,8 +1001,7 @@ impl IntraFrameCoder {
         })?;
         let (mi_rows, mi_cols) = first.syntax().mi_dimensions();
         let sb = first.syntax().superblock_size4() * 4;
-        let extent = (mi_cols * 4 + sb, mi_rows * 4 + sb);
-        let padded = Arc::new(PaddedSource::new(source, self.chroma, extent.0, extent.1));
+        let padded = PaddedSource::for_tile(source, self.chroma, first.syntax());
         let lambda = Lambda::from_qindex(qindex, self.bit_depth).map_err(coding("lambda"))?;
         let lambda = lambda.with_scale_pct(u16::from(self.preset.lambda_pct));
         let open_loop = match &core.inter {
@@ -1571,8 +1570,6 @@ pub(crate) struct SourceResidualCoder<'a> {
     /// The memo of the current superblock, in a coder that searches trees and
     /// transform partitions.
     pub(crate) types: Option<tx_choice::TypeMemo>,
-    /// The residual buffers of the transform-type and CCTX costs.
-    pub(crate) decoded: tx_choice::DecodedResidual,
     pub(crate) palette: PaletteSearch,
     /// The block hashes of the frame source, in a frame with IntraBC.
     pub(crate) intrabc: Option<&'a BvSearch>,
@@ -1628,7 +1625,6 @@ impl<'a> SourceResidualCoder<'a> {
             pair: Default::default(),
             rates: Default::default(),
             types: None,
-            decoded: tx_choice::DecodedResidual::default(),
             palette: PaletteSearch::default(),
             intrabc: None,
             context: PresetContext::default(),

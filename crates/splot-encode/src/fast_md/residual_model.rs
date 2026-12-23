@@ -185,7 +185,8 @@ impl SourceResidualCoder<'_> {
             return Ok(syntax.samples.block_sse(tx)?);
         }
         let quant = (self.qindex, self.bit_depth);
-        tx_choice::decode_residual(syntax, tx, levels, quant, &mut self.decoded)?;
-        Ok(syntax.samples.residual_sse(tx, &self.decoded.residual)?)
+        let [residual, _, dequant] = &mut self.scratch;
+        tx_choice::decode_residual(syntax, tx, levels, quant, [residual, dequant])?;
+        Ok(syntax.samples.residual_sse(tx, residual)?)
     }
 }

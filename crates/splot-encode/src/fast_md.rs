@@ -19,7 +19,7 @@ use intra::{
 use partition::{FastLevels, select_fast_levels};
 
 use crate::mode_decision::estimate_search::EstimateResidualCoder;
-use crate::mode_decision::two_pass_partition;
+use crate::mode_decision::{codable, two_pass_partition};
 pub(crate) use staged::choose_leaf_shortlist;
 pub(crate) use tip_satd::{TIP_VECTORS, TipSatds, tip_satd};
 pub(crate) use zero::FastZeroCache;
@@ -557,7 +557,7 @@ fn pick_screen_leaf_rd(
         }
         let mut sink = RateSink::adapting();
         let mut trial = Walk::trial(syntax, &mut sink);
-        if let Ok(blocks) = trial.write_leaf(leaf, cand, state.coder, 0..3) {
+        if let Some(blocks) = codable(trial.write_leaf(leaf, cand, state.coder, 0..3))? {
             let mut distortion = 0u64;
             for tx in &blocks {
                 distortion += syntax.samples.block_sse(tx)?;
@@ -1708,7 +1708,7 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
                 self.coder.candidate = true;
                 let res = self.code_leaf(node, split_cand);
                 self.coder.candidate = prev_cand;
-                if let Ok(rd) = res
+                if let Some(rd) = codable(res)?
                     && rd.cost(self.lambda) < best_rd.cost(self.lambda)
                 {
                     best_rd = rd;
@@ -1762,7 +1762,7 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
         let prev_cand = core::mem::replace(&mut self.coder.candidate, true);
         let cost = self.code_leaf(node, choice);
         self.coder.candidate = prev_cand;
-        crate::mode_decision::codable(cost)
+        codable(cost)
     }
 
     #[inline(never)]

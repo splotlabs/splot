@@ -10,6 +10,7 @@ use crate::encoder_syntax::{
 };
 use crate::intra_frame::SourceResidualCoder;
 use crate::kernels::{BlockDims, kernels};
+use crate::mode_decision::codable;
 use crate::preset::FrameKind;
 use crate::rd::{Bits, Lambda, RdCost};
 use crate::tile_writer::{LeafChoice, ResidualCoder, TileWriterError};
@@ -113,7 +114,7 @@ pub(super) fn choose_intra_leaf(
                 angle_delta: delta,
                 ..base_mode
             };
-            if let Ok(satd) = intra_luma_satd(syntax, leaf, cand)
+            if let Some(satd) = codable(intra_luma_satd(syntax, leaf, cand))?
                 && satd < best_angle_satd
             {
                 best_angle_satd = satd;
@@ -136,7 +137,7 @@ pub(super) fn choose_intra_leaf(
                     mrl: Mrl { index, secondary },
                     ..base_mode
                 };
-                if let Ok(satd) = intra_luma_satd(syntax, leaf, cand)
+                if let Some(satd) = codable(intra_luma_satd(syntax, leaf, cand))?
                     && satd < best_satd
                 {
                     best_satd = satd;
@@ -314,15 +315,17 @@ pub(super) fn maybe_pick_screen_intra(
             let fast_eval = |syntax: &mut IntraTileSyntax,
                              coder: &mut SourceResidualCoder<'_>,
                              modes: IntraModes|
-             -> Option<(bool, u64)> {
-                let blocks = syntax.plan_leaf(leaf, modes).ok()?;
-                let tx = blocks.first().copied().filter(|t| t.plane == 0)?;
-                syntax.predict(0).ok()?;
+             -> crate::tile_writer::Result<Option<(bool, u64)>> {
+                let blocks = syntax.plan_leaf(leaf, modes)?;
+                let Some(&tx) = blocks.first().filter(|t| t.plane == 0) else {
+                    return Ok(None);
+                };
+                syntax.predict(0)?;
                 let prev_cand = coder.candidate;
                 coder.candidate = true;
                 let coded = coder.code(syntax, &tx);
                 coder.candidate = prev_cand;
-                let d = coded.ok()?;
+                let d = coded?;
                 let mut nz = 0u64;
                 let mut mag = 0u64;
                 for &v in &d.levels {
@@ -331,11 +334,12 @@ pub(super) fn maybe_pick_screen_intra(
                         mag += u64::from(v.unsigned_abs());
                     }
                 }
-                Some((d.levels.is_empty(), nz * 6 + mag))
+                Ok(Some((d.levels.is_empty(), nz * 6 + mag)))
             };
-            if let Some((dct_empty, c_dct)) = fast_eval(syntax, coder, dct_modes)
+            if let Some((dct_empty, c_dct)) =
+                codable(fast_eval(syntax, coder, dct_modes))?.flatten()
                 && !dct_empty
-                && let Some((_, c_fsc)) = fast_eval(syntax, coder, fsc_modes)
+                && let Some((_, c_fsc)) = codable(fast_eval(syntax, coder, fsc_modes))?.flatten()
                 && c_fsc.saturating_add(4) < c_dct
             {
                 choice.modes = fsc_modes;
@@ -345,16 +349,18 @@ pub(super) fn maybe_pick_screen_intra(
             let eval_mode = |syntax: &mut IntraTileSyntax,
                              coder: &mut SourceResidualCoder<'_>,
                              modes: IntraModes|
-             -> Option<u128> {
-                let blocks = syntax.plan_leaf(leaf, modes).ok()?;
-                let tx = blocks.first().copied().filter(|t| t.plane == 0)?;
-                syntax.predict(0).ok()?;
-                let d = coder.code(syntax, &tx).ok()?;
-                coder.luma_cost(syntax, &tx, &d.levels).ok()?
+             -> crate::tile_writer::Result<Option<u128>> {
+                let blocks = syntax.plan_leaf(leaf, modes)?;
+                let Some(&tx) = blocks.first().filter(|t| t.plane == 0) else {
+                    return Ok(None);
+                };
+                syntax.predict(0)?;
+                let d = coder.code(syntax, &tx)?;
+                coder.luma_cost(syntax, &tx, &d.levels)
             };
             if let (Some(c_dct), Some(c_fsc)) = (
-                eval_mode(syntax, coder, dct_modes),
-                eval_mode(syntax, coder, fsc_modes),
+                codable(eval_mode(syntax, coder, dct_modes))?.flatten(),
+                codable(eval_mode(syntax, coder, fsc_modes))?.flatten(),
             ) && c_fsc < c_dct
             {
                 choice.modes = fsc_modes;
@@ -417,7 +423,7 @@ pub(super) fn score_intra_modes(
                     y_mode,
                     ..IntraModes::DC
                 };
-                let Ok(cost) = intra_luma_satd(syntax, leaf, modes) else {
+                let Some(cost) = codable(intra_luma_satd(syntax, leaf, modes))? else {
                     continue;
                 };
                 cost

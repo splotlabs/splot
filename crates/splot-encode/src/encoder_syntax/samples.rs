@@ -10,6 +10,7 @@ use std::hash::{Hash as _, Hasher};
 use std::sync::Arc;
 
 use splot_core::headers::sequence::ChromaFormatIdc;
+use splot_core::simd::SimdBackend;
 use splot_decode::codec_shared::pipeline::general_intra::GeneralIntraReconScratch;
 use splot_recon::{
     BitDepth, CurrentFrameWorkspace, DecodedFrameInfo, OutputIndex, PixelFormat, PlaneRect,
@@ -23,13 +24,18 @@ use crate::padded_source::{PaddedSource, ac_energy_loss};
 
 const NO_SOURCE: EncoderSyntaxError = EncoderSyntaxError::Samples("no source frame");
 const NO_PLANE: EncoderSyntaxError = EncoderSyntaxError::Samples("no such source plane");
-const NO_BACKEND: EncoderSyntaxError = EncoderSyntaxError::Samples("no SIMD backend");
 const OUTSIDE: EncoderSyntaxError = EncoderSyntaxError::Samples("block outside the frame storage");
+
+/// Samples from the top left of a block on, and their stride.
+type Strided<'a> = (&'a [u16], usize);
+/// A width and a height.
+type Size = (usize, usize);
 
 /// The samples of one tile: its reconstruction and the frame it codes.
 pub(crate) struct TileSamples {
     pub(super) workspace: CurrentFrameWorkspace<u16>,
     pub(super) scratch: GeneralIntraReconScratch<u16>,
+    pub(super) backend: SimdBackend,
     /// The extended copy of a block that crosses the frame storage.
     clip: Vec<u16>,
     /// The reconstruction of a trial, which the frame does not keep.
@@ -45,6 +51,7 @@ impl TileSamples {
         (width, height): (usize, usize),
         chroma: ChromaFormatIdc,
         bit_depth: BitDepth,
+        backend: SimdBackend,
     ) -> Result<Self> {
         let storage = (width.next_multiple_of(8), height.next_multiple_of(8));
         let workspace = PlaneSize::new(width, height)
@@ -63,6 +70,7 @@ impl TileSamples {
         Ok(Self {
             workspace,
             scratch: GeneralIntraReconScratch::default(),
+            backend,
             clip: Vec::new(),
             trial: Vec::new(),
             source: None,
@@ -76,30 +84,20 @@ impl TileSamples {
 
     /// The squared error of `tx` over the visible samples.
     pub(crate) fn block_sse(&self, tx: &TransformBlock) -> Result<u64> {
-        let source = self.source.as_deref().ok_or(NO_SOURCE)?;
-        let size = extent(tx)?;
-        let (w, h) = source.visible_part(tx, size).ok_or(NO_PLANE)?;
-        visible_sse(
-            source.at(tx),
-            inside(&self.workspace, tx, (w, h))?,
-            size,
-            (w, h),
-        )
+        let (source, size, shown) = shown(self.source.as_deref(), tx)?;
+        visible_sse(source, inside(&self.workspace, tx, shown)?, size, shown)
     }
 
     /// [`Self::block_sse`] of `tx` with the row-major `residual` added, which
     /// the frame does not keep.
     pub(crate) fn residual_sse(&mut self, tx: &TransformBlock, residual: &[i32]) -> Result<u64> {
-        let source = self.source.as_deref().ok_or(NO_SOURCE)?;
-        let size = extent(tx)?;
-        let (w, h) = source.visible_part(tx, size).ok_or(NO_PLANE)?;
+        let (source, size, (w, h)) = shown(self.source.as_deref(), tx)?;
         let (samples, stride) = inside(&self.workspace, tx, (w, h))?;
-        let backend = crate::simd_backend().ok_or(NO_BACKEND)?;
         self.trial.resize(size.0 * size.1, 0);
         let rows = samples.chunks(stride).zip(residual.chunks(size.0)).take(h);
         for ((row, residual), out) in rows.zip(self.trial.chunks_mut(size.0)) {
             reconstruct_add_residual_with(
-                backend,
+                self.backend,
                 &row[..w],
                 &residual[..w],
                 self.workspace.info().bit_depth(),
@@ -107,43 +105,39 @@ impl TileSamples {
             )
             .map_err(rule("trial reconstruction"))?;
         }
-        visible_sse(source.at(tx), (&self.trial, size.0), size, (w, h))
+        visible_sse(source, (&self.trial, size.0), size, (w, h))
     }
 
     /// The row-major source less `tx` at the front of `out`; samples past the
     /// frame storage repeat its edge.
     pub(crate) fn block_residual(&mut self, tx: &TransformBlock, out: &mut Vec<i32>) -> Result<()> {
-        let source = self.source.as_deref().ok_or(NO_SOURCE)?;
-        let (w, h) = extent(tx)?;
-        let (samples, stride) = extended(&self.workspace, &mut self.clip, tx, (w, h))?;
-        let (source, source_stride) = source.at(tx);
-        if out.len() < w * h {
-            out.resize(w * h, 0);
+        let ((source, source_stride), size, _) = shown(self.source.as_deref(), tx)?;
+        let (samples, stride) = extended(&self.workspace, &mut self.clip, tx, size)?;
+        let len = size.0 * size.1;
+        if out.len() < len {
+            out.resize(len, 0);
         }
-        let out = &mut out[..w * h];
-        kernels().residual(source, source_stride, samples, stride, dims((w, h))?, out);
+        let out = &mut out[..len];
+        kernels().residual(source, source_stride, samples, stride, dims(size)?, out);
         Ok(())
     }
 
     /// The SATD of `tx`; samples past the frame storage repeat its edge.
     pub(crate) fn block_satd(&mut self, tx: &TransformBlock) -> Result<u64> {
-        let source = self.source.as_deref().ok_or(NO_SOURCE)?;
-        let size = extent(tx)?;
+        let ((source, source_stride), size, _) = shown(self.source.as_deref(), tx)?;
         let (samples, stride) = extended(&self.workspace, &mut self.clip, tx, size)?;
-        let (source, source_stride) = source.at(tx);
         Ok(kernels().satd(source, source_stride, samples, stride, dims(size)?))
     }
 
     /// The [`ac_energy_loss`] of `tx`; `0` for a block that crosses the edge of
     /// the visible frame.
     pub(crate) fn block_ac_loss(&self, tx: &TransformBlock, psy_rd: u8) -> Result<u64> {
-        let source = self.source.as_deref().ok_or(NO_SOURCE)?;
-        let size = extent(tx)?;
-        if source.visible_part(tx, size).ok_or(NO_PLANE)? != size {
+        let (source, size, shown) = shown(self.source.as_deref(), tx)?;
+        if shown != size {
             return Ok(0);
         }
         let samples = inside(&self.workspace, tx, size)?;
-        Ok(ac_energy_loss(source.at(tx), samples, dims(size)?, psy_rd))
+        Ok(ac_energy_loss(source, samples, dims(size)?, psy_rd))
     }
 
     /// Feeds the samples of `tx` that the frame stores to `state`.
@@ -157,13 +151,10 @@ impl TileSamples {
 
     /// Overwrites `tx` with the source, as a residual coded without loss would.
     pub(crate) fn copy_source(&mut self, tx: &TransformBlock) -> Result<()> {
-        let source = self.source.as_deref().ok_or(NO_SOURCE)?;
-        let (w, h) = extent(tx)?;
+        let ((samples, stride), (w, h), _) = shown(self.source.as_deref(), tx)?;
         let rect = PlaneRect::new(tx.x, tx.y, w, h).map_err(rule("source copy"))?;
-        let (samples, stride) = source.at(tx);
-        let backend = crate::simd_backend().ok_or(NO_BACKEND)?;
         self.workspace
-            .write_rect_with(backend, plane_id(tx.plane)?, rect, samples, stride)
+            .write_rect_with(self.backend, plane_id(tx.plane)?, rect, samples, stride)
             .map_err(rule("source copy"))
     }
 
@@ -181,23 +172,33 @@ impl TileSamples {
     }
 }
 
+/// The strided source samples of `tx`, its size, and the visible part of it.
+fn shown<'a>(
+    source: Option<&'a PaddedSource>,
+    tx: &TransformBlock,
+) -> Result<(Strided<'a>, Size, Size)> {
+    let (source, size) = (source.ok_or(NO_SOURCE)?, extent(tx)?);
+    let visible = source.visible_part(tx, size).ok_or(NO_PLANE)?;
+    Ok((source.at(tx), size, visible))
+}
+
 /// The width and height of `tx`.
-fn extent(tx: &TransformBlock) -> Result<(usize, usize)> {
+fn extent(tx: &TransformBlock) -> Result<Size> {
     let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
     Ok((1 << log2_w, 1 << log2_h))
 }
 
-fn dims((w, h): (usize, usize)) -> Result<BlockDims> {
+fn dims((w, h): Size) -> Result<BlockDims> {
     BlockDims::new(w, h).map_err(rule("block size"))
 }
 
 /// The squared error between two strided blocks of `size` over their `w x h`
 /// visible samples.
 fn visible_sse(
-    (source, source_stride): (&[u16], usize),
-    (samples, stride): (&[u16], usize),
-    size: (usize, usize),
-    (w, h): (usize, usize),
+    (source, source_stride): Strided<'_>,
+    (samples, stride): Strided<'_>,
+    size: Size,
+    (w, h): Size,
 ) -> Result<u64> {
     if (w, h) == size {
         return Ok(kernels().sse(source, source_stride, samples, stride, dims(size)?));
@@ -215,8 +216,8 @@ fn visible_sse(
 fn stored<'a>(
     workspace: &'a CurrentFrameWorkspace<u16>,
     tx: &TransformBlock,
-    (w, h): (usize, usize),
-) -> Result<(&'a [u16], usize, (usize, usize))> {
+    (w, h): Size,
+) -> Result<(&'a [u16], usize, Size)> {
     let plane = workspace
         .plane(plane_id(tx.plane)?)
         .map_err(rule("block samples"))?;
@@ -233,8 +234,8 @@ fn stored<'a>(
 fn inside<'a>(
     workspace: &'a CurrentFrameWorkspace<u16>,
     tx: &TransformBlock,
-    size: (usize, usize),
-) -> Result<(&'a [u16], usize)> {
+    size: Size,
+) -> Result<Strided<'a>> {
     let (samples, stride, part) = stored(workspace, tx, size)?;
     (part == size).then_some((samples, stride)).ok_or(OUTSIDE)
 }
@@ -245,8 +246,8 @@ fn extended<'a>(
     workspace: &'a CurrentFrameWorkspace<u16>,
     clip: &'a mut Vec<u16>,
     tx: &TransformBlock,
-    (w, h): (usize, usize),
-) -> Result<(&'a [u16], usize)> {
+    (w, h): Size,
+) -> Result<Strided<'a>> {
     let (samples, stride, (stored_w, stored_h)) = stored(workspace, tx, (w, h))?;
     if (stored_w, stored_h) == (w, h) {
         return Ok((samples, stride));
@@ -271,7 +272,6 @@ mod tests {
     use crate::frame::SourceFrame;
     use crate::kernels::{EncoderKernels as _, ScalarKernels};
     use crate::test_support::Rng;
-    use splot_recon::PlaneId;
     use std::hash::DefaultHasher;
 
     /// The `w x h` samples from `(x, y)` on; `(right, bottom)` limits the
@@ -293,23 +293,32 @@ mod tests {
     #[test]
     fn block_operations_match_extended_copies() {
         let mut rng = Rng::new(7);
-        for (chroma, idc) in [
-            (PixelFormat::Yuv420, ChromaFormatIdc::Yuv420),
-            (PixelFormat::Yuv422, ChromaFormatIdc::Yuv422),
+        for (chroma, idc, (width, height)) in [
+            (PixelFormat::Yuv420, ChromaFormatIdc::Yuv420, (76, 70)),
+            (PixelFormat::Yuv420, ChromaFormatIdc::Yuv420, (37, 27)),
+            (PixelFormat::Yuv422, ChromaFormatIdc::Yuv422, (35, 22)),
+            (PixelFormat::Yuv444, ChromaFormatIdc::Yuv444, (33, 18)),
+            (
+                PixelFormat::Monochrome,
+                ChromaFormatIdc::Monochrome,
+                (21, 38),
+            ),
         ] {
-            let mut config = Config::new(76, 70);
+            let mut config = Config::new(width, height);
             (config.chroma, config.bit_depth) = (chroma, BitDepth::Ten);
             let sizes = config.plane_sizes().unwrap();
             let planes: [Vec<u16>; 3] = core::array::from_fn(|p| {
-                let area = sizes[p].width() * sizes[p].height();
+                let area = sizes.get(p).map_or(0, |size| size.width() * size.height());
                 (0..area).map(|_| rng.below(1024) as u16).collect()
             });
             let frame = SourceFrame::new(&config, 0, planes.clone()).unwrap();
-            let mut tile = TileSamples::new((76, 70), idc, BitDepth::Ten).unwrap();
-            let padded = PaddedSource::new(&frame, chroma, 80 + 128, 72 + 128);
+            let backend = crate::test_simd_backend();
+            let (width, height) = (width as usize, height as usize);
+            let mut tile = TileSamples::new((width, height), idc, BitDepth::Ten, backend).unwrap();
+            let padded = PaddedSource::new(&frame, chroma, width + 135, height + 135);
             tile.set_source(Arc::new(padded));
-            let backend = crate::simd_backend().unwrap();
-            for (p, plane) in [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().enumerate() {
+            for (p, visible) in sizes.iter().enumerate() {
+                let plane = plane_id(p).unwrap();
                 let stored = tile.workspace.plane(plane).unwrap().storage_size();
                 let (width, height) = (stored.width(), stored.height());
                 let frame_recon: Vec<u16> = (0..width * height)
@@ -319,7 +328,7 @@ mod tests {
                 tile.workspace
                     .write_rect_with(backend, plane, rect, &frame_recon, width)
                     .unwrap();
-                let shown = (sizes[p].width(), sizes[p].height());
+                let shown = (visible.width(), visible.height());
                 for (tx_size, y, x) in (0..25).flat_map(|size| {
                     let rows = (0..height).step_by(4);
                     rows.flat_map(move |y| (0..width).step_by(4).map(move |x| (size, y, x)))

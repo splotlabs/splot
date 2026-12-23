@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Luma transform choices of the key-frame coder: the frame-header transform
-//! mode a preset codes, and the reconstruction a transform-type trial measures.
+//! mode a preset codes, and the decoded residual a transform-type trial measures.
 //! The RD search prices each choice with the writer's own syntax.
 
 use crate::encoder_syntax::{
@@ -271,22 +271,15 @@ pub(crate) fn record_tx_evals(count: usize) {
     TX_TYPE_EVALS.set(TX_TYPE_EVALS.get() + count);
 }
 
-/// The buffers of [`decode_residual`], reused across blocks.
-#[derive(Default)]
-pub(crate) struct DecodedResidual {
-    dequant: Vec<i32>,
-    pub(crate) residual: Vec<i32>,
-}
-
-/// Writes into `out.residual` the row-major residual of block `tx` (with its
-/// `tx_type` and `ist`) coded as `levels`, with the decoder's dequantization
-/// and inverse transforms.
+/// Writes the row-major residual of block `tx` (with its `tx_type` and `ist`)
+/// coded as `levels` at the front of `residual`, with the decoder's
+/// dequantization and inverse transforms.
 pub(crate) fn decode_residual(
     syntax: &IntraTileSyntax,
     tx: &TransformBlock,
     levels: &[i32],
     (qindex, bit_depth): (u32, BitDepth),
-    DecodedResidual { dequant, residual }: &mut DecodedResidual,
+    [residual, dequant]: [&mut Vec<i32>; 2],
 ) -> Result<()> {
     let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
     let (adj_w, adj_h) = adjusted_log2(tx.tx_size)?;
@@ -304,10 +297,13 @@ pub(crate) fn decode_residual(
         syntax.user_quant_matrices(),
         syntax.leaf_segment_id(),
     )?;
-    dequant.clear();
-    dequant.resize(1 << (adj_w + adj_h), 0);
-    residual.clear();
-    residual.resize(1 << (log2_w + log2_h), 0);
+    let sizes = [1 << (log2_w + log2_h), 1 << (adj_w + adj_h)];
+    let [residual, dequant] = [(residual, sizes[0]), (dequant, sizes[1])].map(|(buffer, len)| {
+        if buffer.len() < len {
+            buffer.resize(len, 0);
+        }
+        &mut buffer[..len]
+    });
     let backend = crate::simd_backend().ok_or(splot_recon::ReconError::ArithmeticOverflow {
         context: "SIMD backend",
     })?;

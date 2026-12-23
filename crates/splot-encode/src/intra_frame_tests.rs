@@ -91,9 +91,7 @@ fn install_source(
     source: &SourceFrame,
     chroma: PixelFormat,
 ) -> Arc<PaddedSource> {
-    let ((rows, cols), sb4) = (syntax.mi_dimensions(), syntax.superblock_size4());
-    let (width, height) = ((cols + sb4) * 4, (rows + sb4) * 4);
-    let padded = Arc::new(PaddedSource::new(source, chroma, width, height));
+    let padded = PaddedSource::for_tile(source, chroma, syntax);
     syntax.samples.set_source(Arc::clone(&padded));
     padded
 }

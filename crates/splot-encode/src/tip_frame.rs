@@ -139,14 +139,8 @@ fn probe_tip_sse(
         .map_err(coding("tile setup"))?;
         let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
         let sb4 = writer.syntax().superblock_size4();
-        let padded = padded.get_or_insert_with(|| {
-            Arc::new(PaddedSource::new(
-                source,
-                coder.chroma,
-                mi_cols * 4 + sb4 * 4,
-                mi_rows * 4 + sb4 * 4,
-            ))
-        });
+        let padded = padded
+            .get_or_insert_with(|| PaddedSource::for_tile(source, coder.chroma, writer.syntax()));
         writer.syntax_mut().samples.set_source(Arc::clone(padded));
         writer
             .probe_superblocks(|syntax, root| {

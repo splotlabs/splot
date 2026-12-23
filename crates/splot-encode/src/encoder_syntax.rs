@@ -145,7 +145,7 @@ pub enum EncoderSyntaxError {
         /// The decoder error.
         source: BoxedSource,
     },
-    /// A block operation without the samples or the backend it needs. Unlike
+    /// A block operation outside the samples of the tile. Unlike
     /// [`Self::Unsupported`], no search skips the candidate for it.
     #[error("tile samples: {0}")]
     Samples(&'static str),
@@ -1059,7 +1059,7 @@ impl IntraTileSyntax {
             bounds: TilePartitionBounds::new(rows.clone(), cols.clone()),
             chroma,
             sb_size4,
-            samples: samples::TileSamples::new(size, chroma, tools.bit_depth)?,
+            samples: samples::TileSamples::new(size, chroma, tools.bit_depth, backend)?,
             recon: intra::Recon::new(chroma, (rows.clone(), cols.clone()), sb_size4)?,
             tools,
             cdfs,

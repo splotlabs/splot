@@ -431,7 +431,7 @@ impl IntraTileSyntax {
         );
         self.sdp = snapshot.sdp;
         self.recon.set_leaf(None);
-        self.samples.restore(self.backend, &saved.samples)?;
+        self.samples.restore(&saved.samples)?;
         self.inter_restore(&region.inter);
         self.restore_segment(region.segment);
         #[cfg(debug_assertions)]
@@ -664,7 +664,7 @@ impl IntraTileSyntax {
             ));
         }
         self.recon.set_leaf(None);
-        self.samples.restore(self.backend, &edge.samples)?;
+        self.samples.restore(&edge.samples)?;
         if let (Some(inter), Some(grid)) = (&mut self.inter, &edge.inter) {
             inter.tile.import_edge(grid);
         }
@@ -737,14 +737,14 @@ impl TileSamples {
     }
 
     /// Puts what [`Self::save`] appended back.
-    fn restore(&mut self, backend: splot_core::simd::SimdBackend, samples: &Samples) -> Result<()> {
+    fn restore(&mut self, samples: &Samples) -> Result<()> {
         let mut data = &samples.data[..];
         for &(plane, rect) in &samples.rects {
             let len = rect.width() * rect.height();
             let (saved, rest) = data.split_at_checked(len).ok_or(STALE)?;
             data = rest;
             self.workspace
-                .write_rect_with(backend, plane, rect, saved, rect.width())
+                .write_rect_with(self.backend, plane, rect, saved, rect.width())
                 .map_err(rule("restore rows"))?;
         }
         Ok(())

@@ -982,15 +982,8 @@ pub(crate) fn choose_opfl_refine_type(
         let mut writer = KeyFrameTileWriter::with_start(sequence, core, references, &initial, tile)
             .map_err(coding("tile setup"))?;
         let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
-        let sb4 = writer.syntax().superblock_size4();
-        let padded = padded.get_or_insert_with(|| {
-            Arc::new(PaddedSource::new(
-                source,
-                chroma,
-                mi_cols * 4 + sb4 * 4,
-                mi_rows * 4 + sb4 * 4,
-            ))
-        });
+        let padded =
+            padded.get_or_insert_with(|| PaddedSource::for_tile(source, chroma, writer.syntax()));
         writer.syntax_mut().samples.set_source(Arc::clone(padded));
         if motion.is_none() {
             motion = MotionSearch::new_cached(
