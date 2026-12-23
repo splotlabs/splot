@@ -18,10 +18,8 @@ use core::cell::RefCell;
 use core::ops::Range;
 use std::rc::Rc;
 
-use splot_recon::{PlaneId, PlaneRect};
-
-use super::samples::TileSamples;
-use super::{EncoderSyntaxError, IntraTileSyntax, PartitionNode, Result, rule};
+use super::samples::SavedSamples;
+use super::{EncoderSyntaxError, IntraTileSyntax, PartitionNode, Result};
 use splot_decode::codec_shared::tile::SB_ROW_WINDOW_ABOVE_ROWS;
 use splot_decode::codec_shared::tile_payload::block_decoded_state::TileBlockDecodedState;
 use splot_decode::codec_shared::tile_payload::cdf::TileCdfSubset;
@@ -233,13 +231,6 @@ struct Cells {
     collocated: Vec<CollocatedLuma>,
 }
 
-/// The samples of one rectangle of each plane, in plane order.
-#[derive(Default, PartialEq)]
-struct Samples {
-    rects: Vec<(PlaneId, PlaneRect)>,
-    data: Vec<u16>,
-}
-
 /// The variable-size contents of a snapshot. A dropped set is empty and
 /// waits on its thread for the next snapshot, so a search allocates only
 /// for its deepest nesting.
@@ -250,7 +241,7 @@ struct Buffers {
     cells: Cells,
     palettes: Vec<LumaPalette>,
     block_decoded: Vec<u64>,
-    samples: Samples,
+    samples: SavedSamples,
 }
 
 std::thread_local! {
@@ -270,8 +261,7 @@ impl Buffers {
         self.cells.collocated.clear();
         self.palettes.clear();
         self.block_decoded.clear();
-        self.samples.rects.clear();
-        self.samples.data.clear();
+        self.samples.clear();
     }
 }
 
@@ -340,7 +330,7 @@ impl Drop for Region {
 #[derive(PartialEq)]
 struct WholeState {
     /// The samples of the snapshot cells widened by [`CHECK_MARGIN`].
-    samples: Samples,
+    samples: SavedSamples,
     cdfs: TileCdfSubset,
     coeff: super::TileCoeffContextState,
     mi_sizes: super::TileMiSizeState,
@@ -481,8 +471,7 @@ impl IntraTileSyntax {
         self.intra_facts.grid_mut().enter_row(rows.start);
         self.visit_cells(&rows, &cols, Some(&mut buffers.cells), &Cells::default());
         let area = cell_area(&rows, &cols, 0);
-        self.samples
-            .save(area, (sub_x, sub_y), &mut buffers.samples)?;
+        self.samples.save(area, &mut buffers.samples)?;
         #[cfg(debug_assertions)]
         let check = self.check_state(&rows, &cols);
         let all = self.mi_sizes.palettes_mut();
@@ -567,9 +556,9 @@ impl IntraTileSyntax {
 
     #[cfg(debug_assertions)]
     fn whole_state(&self, rows: &Range<usize>, cols: &Range<usize>) -> WholeState {
-        let mut samples = Samples::default();
+        let mut samples = SavedSamples::default();
         let area = cell_area(rows, cols, CHECK_MARGIN);
-        let _ = self.samples.save(area, self.subsampling(), &mut samples);
+        let _ = self.samples.save(area, &mut samples);
         WholeState {
             samples,
             cdfs: self.cdfs.clone(),
@@ -606,7 +595,7 @@ pub struct SuperblockEdge {
     rows: Range<usize>,
     cols: Range<usize>,
     cells: Cells,
-    samples: Samples,
+    samples: SavedSamples,
     inter: Option<super::encoder_leaf::GridEdge>,
     cdfs: TileCdfSubset,
 }
@@ -631,10 +620,10 @@ impl IntraTileSyntax {
         let end = row4 + h / 4;
         let rows = end.saturating_sub(SB_ROW_WINDOW_ABOVE_ROWS).max(row4)..end;
         let cols = col4..col4 + w / 4;
-        let (mut cells, mut samples) = (Cells::default(), Samples::default());
+        let (mut cells, mut samples) = (Cells::default(), SavedSamples::default());
         self.visit_cells(&rows, &cols, Some(&mut cells), &Cells::default());
         let area = (col4 * 4, row4 * 4, w, h);
-        self.samples.save(area, self.subsampling(), &mut samples)?;
+        self.samples.save(area, &mut samples)?;
         Ok(SuperblockEdge {
             samples,
             inter: self
@@ -679,74 +668,5 @@ impl IntraTileSyntax {
         } else {
             self.cdfs.copy_from(&edge.cdfs);
         }
-    }
-}
-
-impl TileSamples {
-    /// Appends the samples of the luma rectangle `(x, y, width, height)`, clipped
-    /// to storage, to `samples`. In a subsampled axis the chroma rectangle starts at the 8-sample
-    /// luma origin, which a has-chroma leaf at an odd 4x4 position codes.
-    fn save(
-        &self,
-        (x, y, w, h): (usize, usize, usize, usize),
-        (sub_x, sub_y): (usize, usize),
-        samples: &mut Samples,
-    ) -> Result<()> {
-        let planes = if self.workspace.info().pixel_format().is_monochrome() {
-            1
-        } else {
-            3
-        };
-        for (plane, (sx, sy)) in [
-            (PlaneId::Y, (0, 0)),
-            (PlaneId::U, (sub_x, sub_y)),
-            (PlaneId::V, (sub_x, sub_y)),
-        ]
-        .into_iter()
-        .take(planes)
-        {
-            let size = self
-                .workspace
-                .plane(plane)
-                .map_err(rule("snapshot plane"))?
-                .storage_size();
-            let (px, py) = ((x & !(4 * sx)) >> sx, (y & !(4 * sy)) >> sy);
-            let pw = (x + w)
-                .div_ceil(1 << sx)
-                .min(size.width())
-                .saturating_sub(px);
-            let ph = (y + h)
-                .div_ceil(1 << sy)
-                .min(size.height())
-                .saturating_sub(py);
-            if pw == 0 || ph == 0 {
-                continue;
-            }
-            let rect = PlaneRect::new(px, py, pw, ph).map_err(rule("snapshot rect"))?;
-            samples.data.reserve(pw * ph);
-            for row in self
-                .workspace
-                .rect_rows(plane, rect)
-                .map_err(rule("snapshot rows"))?
-            {
-                samples.data.extend_from_slice(row);
-            }
-            samples.rects.push((plane, rect));
-        }
-        Ok(())
-    }
-
-    /// Puts what [`Self::save`] appended back.
-    fn restore(&mut self, samples: &Samples) -> Result<()> {
-        let mut data = &samples.data[..];
-        for &(plane, rect) in &samples.rects {
-            let len = rect.width() * rect.height();
-            let (saved, rest) = data.split_at_checked(len).ok_or(STALE)?;
-            data = rest;
-            self.workspace
-                .write_rect_with(self.backend, plane, rect, saved, rect.width())
-                .map_err(rule("restore rows"))?;
-        }
-        Ok(())
     }
 }

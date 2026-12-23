@@ -9,7 +9,7 @@
 
 use std::sync::OnceLock;
 
-use splot_recon::InterpolationFilter;
+use splot_recon::{InterpolationFilter, ReconSample};
 
 use super::super::compound::CompoundTypes;
 use super::super::inter::INTRA_FRAME;
@@ -63,8 +63,8 @@ const fn inverse_cost(dd: i64, (sde, see): (i64, i64), [mde, mee, mmee]: [i64; 3
 /// The reused buffers of [`IntraTileSyntax::compound_costs`]: the two
 /// predictions of a block, their per-sample terms and a mask.
 #[derive(Default)]
-pub(super) struct CompoundScratch {
-    predictions: [Vec<u16>; 2],
+pub(super) struct CompoundScratch<T> {
+    predictions: [Vec<T>; 2],
     de: Vec<i32>,
     ee: Vec<i32>,
     mask: Vec<u8>,
@@ -117,7 +117,7 @@ impl IntraTileSyntax {
     }
 }
 
-impl TileSamples {
+impl<T: ReconSample> TileSamples<T> {
     /// [`IntraTileSyntax::compound_costs`] from the references of `lists`.
     fn compound_costs(&mut self, lists: Lists<'_>, query: &CompoundQuery) -> Result<CompoundCosts> {
         let mut predictions = core::mem::take(&mut self.compound.predictions);

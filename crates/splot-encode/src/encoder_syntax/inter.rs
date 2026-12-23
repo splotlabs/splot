@@ -23,8 +23,8 @@ use splot_recon::{BitDepth, InterIntraMode, InterpolationFilter, SharedFrame};
 
 use super::compound::InterPrediction;
 use super::{
-    EncoderSyntaxError, FrameStart, IntraTileSyntax, LeafBlock, Result, TileEnd, TransformBlock,
-    TxPartition, TxType, rule,
+    CodedSample, EncoderSyntaxError, FrameStart, IntraTileSyntax, LeafBlock, Result, TileEnd,
+    TransformBlock, TxPartition, TxType, rule,
 };
 use splot_decode::codec_shared::filters::ccso::CcsoUnitGrid;
 use splot_decode::codec_shared::pipeline::inflight::RefFrameSlot;
@@ -85,7 +85,7 @@ pub struct EncoderReferences {
     pub(super) sequence: SequenceHeader,
     pub(super) buffer: RuntimeReferenceBuffer,
     pub(super) frames: Vec<Option<SettledFrame>>,
-    pub(super) state: Arc<InterReferenceState<u16>>,
+    pub(super) state: Arc<InterReferenceState<CodedSample>>,
     /// An open-loop key frame was stored and no regular frame after it yet.
     pub(super) leading: bool,
     pub(super) backend: splot_core::simd::SimdBackend,
@@ -573,7 +573,7 @@ fn saved_cdfs(
 fn settled_state(
     buffer: &RuntimeReferenceBuffer,
     frames: &[Option<SettledFrame>],
-) -> Result<Arc<InterReferenceState<u16>>> {
+) -> Result<Arc<InterReferenceState<CodedSample>>> {
     let mut state = buffer
         .state_from(|slot, index| {
             let (frame, ..) = frames

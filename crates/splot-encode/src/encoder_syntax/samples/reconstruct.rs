@@ -9,8 +9,9 @@ use splot_decode::codec_shared::tile::block_context::FrameTileCtx;
 use splot_decode::codec_shared::tile_payload::{
     CoeffBlock, GeneralIntraResidualError, LumaTransformTypeContext, TileBlockDecodedState,
 };
+use splot_recon::ReconSample;
 
-use super::TileSamples;
+use super::{CodedSample, TileSamples};
 
 type Result<T> = core::result::Result<T, GeneralIntraResidualError>;
 
@@ -18,8 +19,8 @@ type Result<T> = core::result::Result<T, GeneralIntraResidualError>;
 pub(in crate::encoder_syntax) type UnitContext =
     (FrameTileCtx, (u32, IntraEdgeCtx, LumaTransformTypeContext));
 
-impl TileSamples {
-    fn step(&mut self, context: UnitContext) -> ReconStep<'_, u16> {
+impl<T: ReconSample> TileSamples<T> {
+    fn step(&mut self, context: UnitContext) -> ReconStep<'_, T> {
         let (frame, (qindex, intra_edge, luma_context)) = context;
         ReconStep {
             backend: self.backend,
@@ -31,7 +32,10 @@ impl TileSamples {
             luma_context,
         }
     }
+}
 
+/// The decoder has these entry points for one sample type only.
+impl TileSamples<CodedSample> {
     /// Predicts the transform unit of `plan`, a palette one from
     /// `palette_map`, and adds the residual of `block`.
     pub(in crate::encoder_syntax) fn reconstruct_unit(

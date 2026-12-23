@@ -10,11 +10,13 @@ mod compound;
 mod inter;
 mod reconstruct;
 mod references;
+mod saved;
 
 pub(crate) use compound::{CompoundBound, CompoundQuery};
 pub(super) use references::Lists;
+pub(super) use saved::SavedSamples;
 
-use std::hash::{Hash as _, Hasher};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use splot_core::headers::sequence::ChromaFormatIdc;
@@ -24,7 +26,7 @@ use splot_decode::codec_shared::prediction::inter::InterReferenceState;
 use splot_decode::codec_shared::prediction::inter::block::interintra::InterIntraScratch;
 use splot_recon::{
     BitDepth, CurrentFrameWorkspace, DecodedFrameInfo, OutputIndex, PixelFormat, PlaneRect,
-    PlaneSize,
+    PlaneSize, ReconSample,
 };
 
 use super::intra::plane_id;
@@ -36,8 +38,10 @@ const NO_SOURCE: EncoderSyntaxError = EncoderSyntaxError::Samples("no source fra
 const NO_PLANE: EncoderSyntaxError = EncoderSyntaxError::Samples("no such source plane");
 const OUTSIDE: EncoderSyntaxError = EncoderSyntaxError::Samples("block outside the frame storage");
 
+/// The sample type that tiles are coded in.
+pub(crate) type CodedSample = u16;
 /// Samples from the top left of a block on, and their stride.
-type Strided<'a> = (&'a [u16], usize);
+type Strided<'a, T> = (&'a [T], usize);
 /// A width and a height.
 type Size = (usize, usize);
 /// The left, top, width and height of a luma rectangle.
@@ -45,20 +49,20 @@ type Rect = (usize, usize, usize, usize);
 
 /// The samples of one tile: its reconstruction, the frames it predicts from
 /// and the frame it codes.
-pub(crate) struct TileSamples {
-    pub(super) workspace: CurrentFrameWorkspace<u16>,
-    scratch: GeneralIntraReconScratch<u16>,
+pub(crate) struct TileSamples<T: ReconSample = CodedSample> {
+    pub(super) workspace: CurrentFrameWorkspace<T>,
+    scratch: GeneralIntraReconScratch<T>,
     pub(super) backend: SimdBackend,
-    references: Arc<InterReferenceState<u16>>,
-    interintra: InterIntraScratch<u16>,
+    references: Arc<InterReferenceState<T>>,
+    interintra: InterIntraScratch<T>,
     /// The extended copy of a block that crosses the frame storage.
-    clip: Vec<u16>,
-    compound: compound::CompoundScratch,
+    clip: Vec<T>,
+    compound: compound::CompoundScratch<T>,
     /// `None` in a tile that measures nothing: a replay or a bridge frame.
-    source: Option<Arc<PaddedSource>>,
+    source: Option<Arc<PaddedSource<T>>>,
 }
 
-impl TileSamples {
+impl<T: ReconSample> TileSamples<T> {
     /// A frame of the decoder's geometry: `width x height` samples over
     /// `MiCols * 4 x MiRows * 4` storage that predicts from `references`,
     /// without a source.
@@ -67,7 +71,7 @@ impl TileSamples {
         chroma: ChromaFormatIdc,
         bit_depth: BitDepth,
         backend: SimdBackend,
-        references: Arc<InterReferenceState<u16>>,
+        references: Arc<InterReferenceState<T>>,
     ) -> Result<Self> {
         let storage = (width.next_multiple_of(8), height.next_multiple_of(8));
         let workspace = PlaneSize::new(width, height)
@@ -81,7 +85,7 @@ impl TileSamples {
                 )
             })
             .and_then(|info| info.with_storage_luma_size(PlaneSize::new(storage.0, storage.1)?))
-            .and_then(|info| CurrentFrameWorkspace::new(info, 0))
+            .and_then(|info| CurrentFrameWorkspace::new(info, T::default()))
             .map_err(rule("frame workspace"))?;
         Ok(Self {
             workspace,
@@ -96,7 +100,7 @@ impl TileSamples {
     }
 
     /// Measures the following blocks against `source`.
-    pub(crate) fn set_source(&mut self, source: Arc<PaddedSource>) {
+    pub(crate) fn set_source(&mut self, source: Arc<PaddedSource<T>>) {
         self.source = Some(source);
     }
 
@@ -148,10 +152,13 @@ impl TileSamples {
     }
 
     /// Feeds the samples of `tx` that the frame stores to `state`.
-    pub(crate) fn hash_block(&self, tx: &TransformBlock, state: &mut impl Hasher) -> Result<()> {
+    pub(crate) fn hash_block(&self, tx: &TransformBlock, state: &mut impl Hasher) -> Result<()>
+    where
+        T: Hash,
+    {
         let (samples, stride, (w, h)) = stored(&self.workspace, tx, extent(tx)?)?;
         for row in samples.chunks(stride).take(h) {
-            u16::hash_slice(&row[..w], state);
+            T::hash_slice(&row[..w], state);
         }
         Ok(())
     }
@@ -168,7 +175,7 @@ impl TileSamples {
     /// The row-major samples of `tx`; samples past the frame storage repeat
     /// its edge.
     #[cfg(test)]
-    pub(crate) fn copy(&self, tx: &TransformBlock) -> Result<Vec<u16>> {
+    pub(crate) fn copy(&self, tx: &TransformBlock) -> Result<Vec<T>> {
         let (w, h) = extent(tx)?;
         let mut clip = Vec::new();
         let (samples, stride) = extended(&self.workspace, &mut clip, tx, (w, h))?;
@@ -181,10 +188,10 @@ impl TileSamples {
 }
 
 /// The strided source samples of `tx`, its size, and the visible part of it.
-fn shown<'a>(
-    source: Option<&'a PaddedSource>,
+fn shown<'a, T: ReconSample>(
+    source: Option<&'a PaddedSource<T>>,
     tx: &TransformBlock,
-) -> Result<(Strided<'a>, Size, Size)> {
+) -> Result<(Strided<'a, T>, Size, Size)> {
     let (source, size) = (source.ok_or(NO_SOURCE)?, extent(tx)?);
     let visible = source.visible_part(tx, size).ok_or(NO_PLANE)?;
     Ok((source.at(tx), size, visible))
@@ -202,9 +209,9 @@ fn dims((w, h): Size) -> Result<BlockDims> {
 
 /// The squared error between two strided blocks of `size` over their `w x h`
 /// visible samples.
-fn visible_sse(
-    (source, source_stride): Strided<'_>,
-    (samples, stride): Strided<'_>,
+fn visible_sse<T: ReconSample>(
+    (source, source_stride): Strided<'_, T>,
+    (samples, stride): Strided<'_, T>,
     size: Size,
     (w, h): Size,
 ) -> Result<u64> {
@@ -221,11 +228,11 @@ fn visible_sse(
 
 /// The samples from the top left of `tx` on, their stride, and the part of
 /// `w x h` the frame stores there.
-fn stored<'a>(
-    workspace: &'a CurrentFrameWorkspace<u16>,
+fn stored<'a, T: ReconSample>(
+    workspace: &'a CurrentFrameWorkspace<T>,
     tx: &TransformBlock,
     (w, h): Size,
-) -> Result<(&'a [u16], usize, Size)> {
+) -> Result<(&'a [T], usize, Size)> {
     let plane = workspace
         .plane(plane_id(tx.plane)?)
         .map_err(rule("block samples"))?;
@@ -239,23 +246,23 @@ fn stored<'a>(
 }
 
 /// The samples of the `size` part of `tx` and their stride.
-fn inside<'a>(
-    workspace: &'a CurrentFrameWorkspace<u16>,
+fn inside<'a, T: ReconSample>(
+    workspace: &'a CurrentFrameWorkspace<T>,
     tx: &TransformBlock,
     size: Size,
-) -> Result<Strided<'a>> {
+) -> Result<Strided<'a, T>> {
     let (samples, stride, part) = stored(workspace, tx, size)?;
     (part == size).then_some((samples, stride)).ok_or(OUTSIDE)
 }
 
 /// The `w x h` samples of `tx` and their stride: in the frame, or in `clip`
 /// for a block that crosses the storage, with the last column and row repeated.
-fn extended<'a>(
-    workspace: &'a CurrentFrameWorkspace<u16>,
-    clip: &'a mut Vec<u16>,
+fn extended<'a, T: ReconSample>(
+    workspace: &'a CurrentFrameWorkspace<T>,
+    clip: &'a mut Vec<T>,
     tx: &TransformBlock,
     (w, h): Size,
-) -> Result<Strided<'a>> {
+) -> Result<Strided<'a, T>> {
     let (samples, stride, (stored_w, stored_h)) = stored(workspace, tx, (w, h))?;
     if (stored_w, stored_h) == (w, h) {
         return Ok((samples, stride));
