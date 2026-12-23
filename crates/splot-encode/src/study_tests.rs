@@ -157,6 +157,61 @@ fn observation_preserves_packets_hashes_and_trace_on_different_schedules() {
             seen(Metric::PartitionTrial),
             matches!(scope, Scope::Observe | Scope::Budget)
         );
+        assert!(seen(Metric::Merged));
+        assert_eq!(seen(Metric::MergeScored), seen(Metric::PartitionTrial));
+    }
+}
+
+#[test]
+fn fresh_fraction_includes_all_leaf_trials_in_the_partition_trace() {
+    use crate::trace::{Partition, PartitionOutcome};
+
+    for (level, md) in [(2, 0), (2, 1), (3, 1), (0, 1)] {
+        let mut cfg = config();
+        cfg.preset_overrides = vec![
+            ("screen_detect".into(), "0".into()),
+            ("fast_partition".into(), level.to_string()),
+            ("fast_md".into(), md.to_string()),
+        ];
+        let (_, study, trace) = run(&cfg, Some(Scope::Budget), 3, true);
+        let mut study = study.unwrap();
+        let trace = trace.unwrap();
+        assert_eq!(trace.status, DecisionTraceStatus::Complete);
+        let visits = trace
+            .events
+            .iter()
+            .filter(|event| {
+                let DecisionEvent::Partition(p) = event else {
+                    return false;
+                };
+                p.partition == Partition::None
+                    && matches!(
+                        p.outcome,
+                        PartitionOutcome::Selected | PartitionOutcome::Rejected
+                    )
+            })
+            .count();
+        let fresh: u64 = study
+            .attempts
+            .iter()
+            .map(|a| {
+                let report = a.work.as_ref().unwrap();
+                assert_eq!(report.setup.fast_partition, level);
+                report.partition.get(Metric::Blocks)
+            })
+            .sum();
+        let fraction = fresh as f64 / visits as f64;
+        let mut report = Vec::new();
+        study.write(&mut report).unwrap();
+        let rows = String::from_utf8(report).unwrap();
+        assert!(
+            rows.lines()
+                .next()
+                .unwrap()
+                .contains(&format!(r#""fresh_fraction":{fraction}"#)),
+            "level {level}, fast_md {md}"
+        );
+        assert_eq!(rows.contains(r#""MergeScored":"#), level == 2);
     }
 }
 

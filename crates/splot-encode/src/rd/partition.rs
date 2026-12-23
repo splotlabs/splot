@@ -10,6 +10,8 @@ use std::sync::Arc;
 use super::{Bits, Lambda, RdCost};
 use crate::hme::FrameMotion;
 use crate::preset::{PresetContext, PresetParams};
+#[cfg(feature = "search-observer")]
+use crate::study::Metric;
 use crate::tile_writer::{LeafChoice, Partition, PartitionTree, TileWriterError};
 use crate::trace::{PartitionOutcome, PartitionPruning};
 
@@ -63,6 +65,8 @@ pub(crate) trait PartitionSearch {
         node: Self::Node,
         choice: LeafChoice,
     ) -> Result<Option<RdCost>, Self::Error>;
+    #[cfg(feature = "search-observer")]
+    fn count_leaf(&mut self, metric: Metric);
     /// Whether the leaf coded last codes a nonzero coefficient in any plane.
     fn leaf_coded(&self) -> bool {
         true
@@ -637,7 +641,11 @@ fn search<S: PartitionSearch>(
             };
             let (mut cost, choice) = match (merged, leaf) {
                 (Some(merged), _) => merged,
-                (None, Some(choice)) => (coder.code_leaf(node, choice)?, choice),
+                (None, Some(choice)) => {
+                    #[cfg(feature = "search-observer")]
+                    coder.count_leaf(Metric::BoundReuse);
+                    (coder.code_leaf(node, choice)?, choice)
+                }
                 (None, None) => coder.evaluate_leaf(node)?,
             };
             leaf = Some(choice);
@@ -883,7 +891,14 @@ fn merge_leaf<S: PartitionSearch>(
         .flatten()
     {
         coder.restore(&start)?;
-        if let Some(cost) = coder.try_code_leaf(node, choice)?
+        let trial = coder.try_code_leaf(node, choice)?;
+        #[cfg(feature = "search-observer")]
+        coder.count_leaf(if trial.is_some() {
+            Metric::MergeScored
+        } else {
+            Metric::MergeUnsupported
+        });
+        if let Some(cost) = trial
             && best
                 .as_ref()
                 .is_none_or(|(best, ..)| cost.cost(lambda) < best.cost(lambda))
@@ -892,6 +907,12 @@ fn merge_leaf<S: PartitionSearch>(
         }
     }
     coder.restore(best.as_ref().map_or(&start, |(.., end)| end))?;
+    #[cfg(feature = "search-observer")]
+    coder.count_leaf(if best.is_some() {
+        Metric::Merged
+    } else {
+        Metric::MergeFallback
+    });
     Ok(best.map(|(cost, choice, _)| (cost, choice)))
 }
 

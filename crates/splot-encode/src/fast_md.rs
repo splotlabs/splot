@@ -1792,6 +1792,11 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
         self.coded
     }
 
+    #[cfg(feature = "search-observer")]
+    fn count_leaf(&mut self, metric: Metric) {
+        self.coder.work.add(metric, 1);
+    }
+
     fn try_code_leaf(
         &mut self,
         node: Self::Node,

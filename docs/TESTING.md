@@ -215,7 +215,7 @@ Match attempts by generation, coding index and retry. Only `recoded` or `tip` re
 `primary_slot` identifies the planned reference slot (−1 if absent). The frame can still start with default CDFs.
 Charge each attempt, including hidden frames. Count only `Committed` as output blocks.
 
-Run fractions cover fresh partition searches and cache hits, including chroma-only leaves and discarded partitions.
+Run fractions cover fresh leaf searches, cache hits, saved choices and successful merges, including discarded partitions and chroma-only leaves.
 They measure staged inter, multiple choices, permitted palette, motion and fresh search.
 Use `CapacityBlocks` to find full lists with proposals left. Check the legality of each alternative separately.
 Separate eligibility from search counts. Setup time includes motion search construction and the block vector index.
@@ -224,6 +224,9 @@ Choice arrays use intra, palette, IntraBC, near, new, global, compound, skip and
 For staged search (`fast_md = 1`), `Generated` counts proposals. `Preselection` counts removals by class ranking or an exact early match.
 `Shortlisted` counts retained choices. `Tried` counts fresh RD trials, including extra transform splits.
 `Reused` counts successful cached evaluations. `ReuseUnsupported` counts rejected cached choices before a fresh search.
+`fast_partition` gives the level for the frame. `BoundReuse` counts leaves that reuse a choice after an earlier search reached its cost limit.
+`Merged` counts leaves that use a choice from a smaller block. Only `observe` and `budget` report the individual trials and fallbacks.
+`MergeScored` and `MergeUnsupported` count trials. If none succeeds, `MergeFallback` counts the return to normal leaf evaluation.
 `Scored` excludes unsupported trials and other errors (`CodingFailure`). Untried choices have no measured loss.
 `Selected` counts search winners. `Written` counts syntax after leaf refinement and before replacement.
 For `fast_md = 0`, separate `EstimateTrial`, `DeadzoneTrial` and `FullTrial` from `SkipTrial` and `SkipExit`.
