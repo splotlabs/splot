@@ -136,6 +136,8 @@ Options:
           Start a new coded video sequence at input frame FRAME with dimensions WxH; repeat with strictly increasing frame indices > 0. Dimension changes require `--output-format annexb`
       --stats
           Print `frame,pts,qp,bits,psnr_y,psnr_u,psnr_v` CSV lines to stdout
+      --progress <WHEN>
+          Live status line on standard error: `auto` shows it on a terminal unless `--stats` prints there too, `on` always (one line every 10 seconds in a file or pipe), `off` never [default: auto] [possible values: auto, on, off]
   -h, --help
           Print help
   -V, --version

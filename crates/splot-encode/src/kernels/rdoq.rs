@@ -11,9 +11,9 @@
 //! coefficient and the exact § 7.14.4 reconstruction, in the scale of the
 //! forward transform output, and `R` is in 1/256 bit. Contexts see the levels
 //! already chosen at later scan positions, in the order the writer codes them.
-//! A forward pass then picks the `eob` with the lowest cost, and zeroes the
-//! levels after it. With `lambda_q8 == 0` the result is the round-to-nearest
-//! quantization.
+//! The same pass compares ending at the current coefficient with keeping
+//! the best later EOB. Ties keep the later EOB. At `lambda_q8 == 0`, this
+//! gives round-to-nearest quantization.
 //!
 //! The initial round-to-nearest quantization pass runs on
 //! [`EncoderKernels::quantize`] so [`super::SimdKernels`] vectorizes it, while
@@ -240,10 +240,6 @@ struct RdoqScratch {
     walk_levels: Option<CoeffLevels>,
     empty_levels: Option<CoeffLevels>,
     dirty: usize,
-    pick: Vec<u8>,
-    kept: Vec<u128>,
-    as_last: Vec<Option<u128>>,
-    zeroed: Vec<u128>,
 }
 
 impl RdoqScratch {
@@ -277,13 +273,6 @@ impl RdoqScratch {
 std::thread_local! {
     /// [`RdoqScratch`] kept between blocks; a nested call finds it empty.
     static RDOQ_SCRATCH: core::cell::Cell<RdoqScratch> = core::cell::Cell::default();
-}
-
-/// `buffer` as `len` copies of `value`, reusing its allocation.
-fn refill<T: Clone>(buffer: &mut Vec<T>, len: usize, value: T) -> &mut Vec<T> {
-    buffer.clear();
-    buffer.resize(len, value);
-    buffer
 }
 
 /// [`rdoq`] with its buffers in `scratch`.
@@ -328,81 +317,76 @@ fn rdoq_in<K: EncoderKernels + ?Sized, R: CoeffRates + ?Sized>(
         .empty_levels
         .as_ref()
         .ok_or_else(|| shape_error(block))?;
-    let pick = refill(&mut scratch.pick, eob, 0);
-    let kept = refill(&mut scratch.kept, eob, 0);
-    let as_last = refill(&mut scratch.as_last, eob, None);
-    let zeroed = refill(&mut scratch.zeroed, eob, 0);
+    let mut zero_suffix = 0;
+    let mut best_eob = eob;
+    let mut best_cost = 0u128;
     let loop_result = (|| -> Result<(), KernelError> {
         for c in (0..eob).rev() {
             let pos = usize::from(scan[c]);
             let is_last = c + 1 == eob;
             let level = levels[pos];
             let lo = level - level.signum();
-            let candidates = [
-                (level.unsigned_abs(), dequant[pos]),
-                (lo.unsigned_abs(), quantizer.dequant_at(pos, lo)),
-                (0, 0),
-            ];
             let distortion = |dq: i32| {
                 (i64::from(coeffs[pos]) - i64::from(dq))
                     .unsigned_abs()
                     .pow(2)
             };
-            zeroed[c] = cost(distortion(0), 0);
-            let costs = walk.costs(rates, c, is_last, candidates[0].0, None);
-            let mut best: Option<(u128, usize, u32)> = None;
-            for (k, &(level, dq)) in candidates.iter().enumerate() {
-                if (k > 0 && level == candidates[k - 1].0) || (is_last && level == 0) {
-                    continue;
+            let costs = walk.costs(rates, c, is_last, level.unsigned_abs(), None);
+            let price = |value: i32, dq| {
+                let (rate, next) = costs.rate(value.unsigned_abs(), walk.hr_level_avg);
+                (cost(distortion(dq), rate), value, dq, next)
+            };
+            let mut best = price(level, dequant[pos]);
+            let mut consider = |value, dq| {
+                let candidate = price(value, dq);
+                if candidate.0 < best.0 {
+                    best = candidate;
                 }
-                let j = cost(distortion(dq), costs.rate(level, walk.hr_level_avg).0);
-                if best.is_none_or(|(best_j, ..)| j < best_j) {
-                    best = Some((j, k, level));
-                }
+            };
+            if lo != 0 {
+                consider(lo, quantizer.dequant_at(pos, lo));
             }
-            let Some((j, k, level)) = best else { continue };
-            (pick[c], kept[c]) = (k as u8, j);
+            if !is_last && level != 0 {
+                consider(0, 0);
+            }
+            let (j, selected, dq, next) = best;
+            if selected != level {
+                levels[pos] = selected;
+                dequant[pos] = dq;
+            }
+            let level = selected.unsigned_abs();
+            best_cost += j;
             if level != 0 {
-                as_last[c] = Some(if is_last {
+                let last = if is_last {
                     j
                 } else {
                     let last = walk.costs(rates, c, true, level, Some(empty));
-                    cost(distortion(candidates[k].1), last.rate(level, 0).0)
-                });
+                    cost(distortion(dq), last.rate(level, 0).0)
+                };
+                let here = last + zero_suffix + cost(0, rates.eob(block, c + 1));
+                if is_last || here < best_cost {
+                    best_eob = c + 1;
+                    best_cost = here;
+                }
             }
-            walk.commit(c, level, &costs)?;
+            zero_suffix += cost(distortion(0), 0);
+            walk.commit(c, level, &costs, next)?;
         }
         Ok(())
     })();
     scratch.walk_levels = Some(walk.levels);
     loop_result?;
 
-    let mut suffix: u128 = zeroed.iter().sum();
-    let mut best = (0, suffix + cost(0, rates.eob(block, 0)));
-    let mut prefix = 0u128;
-    for c in 0..eob {
-        suffix -= zeroed[c];
-        if let Some(last) = as_last[c] {
-            let j = prefix + last + suffix + cost(0, rates.eob(block, c + 1));
-            if j <= best.1 {
-                best = (c + 1, j);
-            }
-        }
-        prefix += kept[c];
+    let cutoff = if zero_suffix + cost(0, rates.eob(block, 0)) < best_cost {
+        0
+    } else {
+        best_eob
+    };
+    for &pos in &scan[cutoff..eob] {
+        let pos = usize::from(pos);
+        (levels[pos], dequant[pos]) = (0, 0);
     }
-    for (c, &k) in pick.iter().enumerate() {
-        let pos = usize::from(scan[c]);
-        (levels[pos], dequant[pos]) = match k {
-            _ if c >= best.0 => (0, 0),
-            0 => continue,
-            1 => {
-                let lo = levels[pos] - levels[pos].signum();
-                (lo, quantizer.dequant_at(pos, lo))
-            }
-            _ => (0, 0),
-        };
-    }
-    Ok(best.0)
+    Ok(cutoff)
 }
 
 /// Moving one level of a block by one: the `J` delta, the row-major
@@ -469,13 +453,15 @@ pub(crate) fn parity_moves<R: CoeffRates + ?Sized>(
             let d = (i64::from(coeffs[pos]) - i64::from(dq))
                 .unsigned_abs()
                 .pow(2);
-            let rate = costs.as_ref().map_or(0, |(costs, hr)| costs.rate(m, *hr).0);
-            ((i128::from(d) << 16) + lambda * i128::from(rate), dq)
+            let (rate, next) = costs
+                .as_ref()
+                .map_or((0, 0), |(costs, hr)| costs.rate(m, *hr));
+            ((i128::from(d) << 16) + lambda * i128::from(rate), dq, next)
         };
-        let (kept, _) = price(level);
+        let (kept, _, next) = price(level);
         for m in [level + 1, level.wrapping_sub(1)] {
             if m < MAX_QUANT_MAGNITUDE && (m > 0 || c + 1 < eob) {
-                let (j, dequant) = price(m);
+                let (j, dequant, _) = price(m);
                 let level = sign * m as i32;
                 moves.push(ParityMove {
                     delta: j - kept,
@@ -486,7 +472,7 @@ pub(crate) fn parity_moves<R: CoeffRates + ?Sized>(
             }
         }
         if let (Some(walk), Some((costs, _))) = (&mut walk, &costs) {
-            walk.commit(c, level, costs)?;
+            walk.commit(c, level, costs, next)?;
         }
     }
     Ok(moves)
@@ -666,10 +652,16 @@ impl<'b> Walk<'b> {
 
     /// Records `level` at scan index `c` as the writer's grid and remainder state do.
     #[inline]
-    fn commit(&mut self, c: usize, level: u32, costs: &LevelCosts) -> Result<(), KernelError> {
+    fn commit(
+        &mut self,
+        c: usize,
+        level: u32,
+        costs: &LevelCosts,
+        next_hr: u32,
+    ) -> Result<(), KernelError> {
         let pos = usize::from(self.scan[c]);
         let capped = (level >> costs.shift).min(costs.max);
-        self.hr_level_avg = costs.rate(level, self.hr_level_avg).1;
+        self.hr_level_avg = next_hr;
         #[cfg(test)]
         {
             self.chosen[pos] = capped as u8;
