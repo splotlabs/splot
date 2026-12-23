@@ -358,14 +358,6 @@ fn load_last_i32x8<S: Simd>(simd: S, row: &[i32]) -> i32x8<S> {
     load_last_256::<_, i32x4<_>, _, _, 4, 8>(simd, row, |s| pack_top_32(s, |v| v as u32))
 }
 
-/// `row`, which has at most `N` samples, with zeros after it.
-#[inline]
-fn padded<T: Copy + Default, const N: usize>(row: &[T]) -> [T; N] {
-    let mut out = [T::default(); N];
-    copy_short(&mut out[..row.len()], row);
-    out
-}
-
 /// Integer lane types that have all-zero and all-ones mask constants.
 trait LaneMask: Copy {
     const ZERO: Self;
@@ -862,8 +854,8 @@ define_encoder_kernels! {
     fn block_colours<T>(block: &[T], limit: usize) -> (usize, u16)
         => (colours::colours_scalar, colours::colours_simd);
 
-    /// The index of the color of `colors` nearest each sample of `samples`
-    /// into `out` ([`colours::nearest_simd`]).
+    /// The index of the color of `colors`, ascending and at most 8, nearest
+    /// each sample of `samples` into `out` ([`colours::nearest_simd`]).
     fn nearest_colours<T>(samples: &[T], colors: &[u16], out: &mut [u8])
         => (colours::nearest_scalar, colours::nearest_simd);
 
@@ -971,18 +963,8 @@ fn samples<T: ReconSample>(len: usize, seed: u32) -> Vec<T> {
 fn test_rows<T: ReconSample, const N: usize>(len: usize) -> Vec<[Vec<T>; N]> {
     let random = (0..4).map(|seed| core::array::from_fn(|i| samples(len, (seed * N + i) as u32)));
     let greatest = T::try_from_u16(T::MAX_VALUE.min(1023)).unwrap();
-    let extremes = (0..1usize << N).map(|max| {
-        core::array::from_fn(|i| {
-            vec![
-                if max >> i & 1 == 1 {
-                    greatest
-                } else {
-                    T::default()
-                };
-                len
-            ]
-        })
-    });
+    let extremes = (0..1usize << N)
+        .map(|max| core::array::from_fn(|i| vec![[T::default(), greatest][max >> i & 1]; len]));
     random.chain(extremes).collect()
 }
 

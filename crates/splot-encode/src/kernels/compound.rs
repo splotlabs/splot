@@ -10,15 +10,14 @@
 
 use fearless_simd::{
     Bytes as _, Simd, SimdBase, SimdCombine as _, SimdInt as _, SimdIntWiden as _, SimdNarrow as _,
-    SimdSplit as _, SimdWiden as _, i32x8, i64x4, u8x16, u8x32, u16x8,
+    SimdSplit as _, SimdWiden as _, i32x8, i64x4, u8x16, u8x32, u16x8, u16x16,
 };
 use splot_recon::ReconSample;
 
 #[cfg(target_arch = "x86_64")]
 use super::pack_top_u8_8;
 use super::{
-    WideProducts, copy_short, fresh_lanes, lanes32, last_group, load_last_i32x8, load_last_u8x16,
-    padded, store_last,
+    WideProducts, fresh_lanes, lanes32, last_group, load_last_i32x8, load_last_u8x16, store_last,
 };
 #[cfg(target_arch = "x86_64")]
 use fearless_simd::{Avx2, SimdInto as _};
@@ -55,7 +54,8 @@ pub(crate) fn terms_scalar<T: ReconSample>(
     sums
 }
 
-/// [`terms_scalar`] in 16 lanes.
+/// [`terms_scalar`] in 16 lanes. A partial group is first: it writes zeros for
+/// its stale lanes, which the full groups then replace.
 pub(crate) fn terms_simd<T: ReconSample>(
     s: &[T],
     (p0, p1): (&[T], &[T]),
@@ -87,8 +87,9 @@ fn terms_kernel<S: Simd, T: ReconSample>(
     let mut sums = [i32x8::splat(simd, 0); 4];
     let mut group = {
         #[inline(always)]
-        |s: &[T; 16], p0: &[T; 16], p1: &[T; 16]| {
-            let [s, p0, p1] = [T::lanes(simd, s), T::lanes(simd, p0), T::lanes(simd, p1)];
+        |s: &[T; 16], p0: &[T; 16], p1: &[T; 16], fresh: u16x16<S>| {
+            let s = T::lanes(simd, s) & fresh;
+            let (p0, p1) = (T::lanes(simd, p0) & fresh, T::lanes(simd, p1) & fresh);
             let (d, e) = ((s - p1).cast_signed(), (p0 - p1).cast_signed());
             let r = (s - s.max(p0.min(p1)).min(p0.max(p1))).cast_signed();
             let (de, ee) = (d.widening_mul(e), e.widening_mul(e));
@@ -99,20 +100,23 @@ fn terms_kernel<S: Simd, T: ReconSample>(
             (de.0.combine(de.1), ee.0.combine(ee.1))
         }
     };
-    let (groups, s) = s.as_chunks();
-    let ((p0_groups, p0), (p1_groups, p1)) = (p0.as_chunks(), p1.as_chunks());
-    let ((de_groups, de), (ee_groups, ee)) = (de.as_chunks_mut(), ee.as_chunks_mut());
-    let preds = p0_groups.iter().zip(p1_groups);
-    let outs = de_groups.iter_mut().zip(ee_groups);
-    for ((s, (p0, p1)), (de, ee)) in groups.iter().zip(preds).zip(outs) {
-        let terms = group(s, p0, p1);
+    if !len.is_multiple_of(16) {
+        let [pad, pad0, pad1] = &mut [[T::default(); 16]; 3];
+        let (s, p0, p1) = (
+            last_group(s, pad),
+            last_group(p0, pad0),
+            last_group(p1, pad1),
+        );
+        let terms = group(s, p0, p1, u16x16::load_array(simd, fresh_lanes(len % 16)));
+        store_last(de, &terms.0.into());
+        store_last(ee, &terms.1.into());
+    }
+    let preds = p0.as_chunks().0.iter().zip(p1.as_chunks().0);
+    let outs = de.as_chunks_mut().0.iter_mut().zip(ee.as_chunks_mut().0);
+    for ((s, (p0, p1)), (de, ee)) in s.as_chunks().0.iter().zip(preds).zip(outs) {
+        let terms = group(s, p0, p1, u16x16::splat(simd, u16::MAX));
         terms.0.store_array(de);
         terms.1.store_array(ee);
-    }
-    if !s.is_empty() {
-        let terms = group(&padded(s), &padded(p0), &padded(p1));
-        copy_short(de, &terms.0.as_slice()[..de.len()]);
-        copy_short(ee, &terms.1.as_slice()[..ee.len()]);
     }
     sums.map(|sum| {
         let (lo, hi) = sum.widen();
@@ -295,6 +299,7 @@ fearless_simd::kernel!(
 /// depth above 8.
 #[cfg(test)]
 pub(crate) fn diff_mask_scalar<T: ReconSample>(p0: &[T], p1: &[T], shift: u32, out: &mut [u8]) {
+    let (p0, p1) = (&p0[..out.len()], &p1[..out.len()]);
     for ((o, &a), &b) in out.iter_mut().zip(p0).zip(p1) {
         let diff = a.to_u16().abs_diff(b.to_u16()) >> shift;
         *o = (38 + diff / 16).min(64) as u8;
@@ -304,6 +309,7 @@ pub(crate) fn diff_mask_scalar<T: ReconSample>(p0: &[T], p1: &[T], shift: u32, o
 /// [`diff_mask_scalar`] over 32 samples at a time. A sample of `8 + shift`
 /// bits adds at most 15, so no weight reaches the limit.
 pub(crate) fn diff_mask_simd<T: ReconSample>(p0: &[T], p1: &[T], shift: u32, out: &mut [u8]) {
+    let (p0, p1) = (&p0[..out.len()], &p1[..out.len()]);
     if let (Some(p0), Some(p1)) = (T::u16_slice(p0), T::u16_slice(p1))
         && splot_recon::encode_v4::misc::compound_diff_mask_v4(
             crate::simd_backend(),
@@ -340,14 +346,12 @@ fn diff_mask_kernel<S: Simd, T: ReconSample>(
             steps + DIFF_BASE
         }
     };
-    let (p0, p1) = (&p0[..out.len()], &p1[..out.len()]);
     let groups = p0.as_chunks().0.iter().zip(p1.as_chunks().0);
     for ((a, b), out) in groups.zip(out.as_chunks_mut().0) {
         weights(a, b).store_array(out);
     }
     if !out.len().is_multiple_of(32) {
-        let mut pads = [[T::default(); 32]; 2];
-        let [pad0, pad1] = &mut pads;
+        let [pad0, pad1] = &mut [[T::default(); 32]; 2];
         let last = weights(last_group(p0, pad0), last_group(p1, pad1));
         store_last(out, &last.into());
     }
@@ -396,8 +400,8 @@ mod tests {
                 check_diff_mask(&p0, &p1, 2);
             }
             for [p0, p1] in test_rows::<u8, 2>(len) {
-                let [wide0, wide1] = [&p0, &p1].map(|p| p.iter().map(|&x| x.into()).collect());
-                let (wide0, wide1): (Vec<u16>, Vec<u16>) = (wide0, wide1);
+                let [wide0, wide1] =
+                    [&p0, &p1].map(|p| p.iter().map(|&x| x.into()).collect::<Vec<u16>>());
                 let mask = check_diff_mask(&p0, &p1, 0);
                 assert_eq!(mask, check_diff_mask(&wide0, &wide1, 0));
             }

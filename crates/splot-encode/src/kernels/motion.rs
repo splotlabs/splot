@@ -441,9 +441,20 @@ fn luma16<S: Simd, T: ReconSample>(simd: S, row: &[T], x: usize, shift: u32) -> 
     if shift == 0
         && let Some(bytes) = T::u8_slice(row)
     {
-        return load_extended(bytes, x, |group| u8x16::load_array_ref(simd, group));
+        return load_extended(
+            bytes,
+            x,
+            #[inline(always)]
+            |group| u8x16::load_array_ref(simd, group),
+        );
     }
-    let (lo, hi) = (load_extended(row, x, |group| T::lanes(simd, group)) >> shift).split();
+    let samples = load_extended(
+        row,
+        x,
+        #[inline(always)]
+        |group| T::lanes(simd, group),
+    );
+    let (lo, hi) = (samples >> shift).split();
     lo.narrow(hi)
 }
 

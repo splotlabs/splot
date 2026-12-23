@@ -7,7 +7,7 @@
 use fearless_simd::{Simd, SimdBase as _, u32x8};
 use splot_recon::ReconSample;
 
-use super::{copy_short, load_as_u32, load_last_u32x8, padded, store_last};
+use super::{last_group, load_as_u32, load_last_u32x8, store_last};
 
 /// The block side the hashes cover.
 pub(crate) const HASH_SIDE: usize = 8;
@@ -78,9 +78,10 @@ fn row_hashes_kernel<S: Simd, T: ReconSample>(simd: S, row: &[T], out: &mut [u32
         row_groups(simd, row, out.as_chunks_mut().0);
     } else if count > 0 {
         let mut hashes = [[0; LANES]];
-        let row: [T; LANES + HASH_SIDE - 1] = padded(&row[..count + HASH_SIDE - 1]);
-        row_groups(simd, &row, &mut hashes);
-        copy_short(out, &hashes[0][..count]);
+        let mut pad = [T::default(); LANES + HASH_SIDE - 1];
+        let samples = last_group(&row[..count + HASH_SIDE - 1], &mut pad);
+        row_groups(simd, samples, &mut hashes);
+        store_last(out, &hashes[0]);
     }
 }
 

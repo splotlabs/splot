@@ -162,7 +162,7 @@ fn colours_kernel<S: Simd, T: ReconSample>(simd: S, block: &[T], limit: usize) -
 /// take the lower index.
 #[cfg(test)]
 pub(crate) fn nearest_scalar<T: ReconSample>(samples: &[T], colors: &[u16], out: &mut [u8]) {
-    for (sample, out) in samples.iter().zip(out) {
+    for (sample, out) in samples[..out.len()].iter().zip(out) {
         let distance = |&index: &usize| colors[index].abs_diff(sample.to_u16());
         *out = (0..colors.len()).min_by_key(distance).unwrap_or(0) as u8;
     }
@@ -170,9 +170,11 @@ pub(crate) fn nearest_scalar<T: ReconSample>(samples: &[T], colors: &[u16], out:
 
 /// [`nearest_scalar`] of at most eight ascending colors, 32 samples per step:
 /// an index is the number of midpoints between neighbours that a sample is
-/// above. The midpoint of equal colors is the one after them.
+/// above. The midpoint of equal colors is the one after them. Two colors have a
+/// kernel of their own, which loads one midpoint and not all that there can be.
 pub(crate) fn nearest_simd<T: ReconSample>(samples: &[T], colors: &[u16], out: &mut [u8]) {
     debug_assert!(colors.is_sorted() && colors.len() <= 8);
+    let samples = &samples[..out.len()];
     let mut mids = [i16::MAX as u16; 8];
     for (i, pair) in (0..7).zip(colors.windows(2)).rev() {
         mids[i] = if pair[0] == pair[1] {
@@ -227,7 +229,6 @@ fn nearest_kernel<S: Simd, T: ReconSample>(
             lo.relaxed_narrow(hi)
         }
     };
-    let samples = &samples[..out.len()];
     for (group, out) in samples.as_chunks().0.iter().zip(out.as_chunks_mut().0) {
         indices(group).store_array(out);
     }
