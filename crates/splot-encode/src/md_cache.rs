@@ -142,7 +142,7 @@ pub(crate) const fn screen_tools_enabled(preset: &PresetParams) -> bool {
 
 /// Whether coarse-to-fine staged mode decision is active for `preset` in `context`.
 pub(crate) fn staged_md_active(preset: &PresetParams, context: PresetContext) -> bool {
-    preset.full_trials == 0
+    preset.full_trials.at(context) == 0
         && (preset.tcq_type_trellis || preset.cctx)
         && (preset.none_breakout.at(context) > 0 || screen_tools_enabled(preset))
         && (screen_tools_enabled(preset)
