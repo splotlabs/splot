@@ -631,7 +631,7 @@ macro_rules! define_encoder_kernels {
     (
         $(
             $(#[$doc:meta])*
-            fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?
+            fn $name:ident $(<$($sample:ident),+>)? ($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?
                 => ($scalar:path, $simd:path);
         )*
     ) => {
@@ -651,14 +651,14 @@ macro_rules! define_encoder_kernels {
         pub(crate) trait EncoderKernels: Sync {
             $(
                 $(#[$doc])*
-                fn $name(&self, $($arg: $ty),*) $(-> $ret)?;
+                fn $name $(<$($sample: splot_recon::ReconSample),+>)? (&self, $($arg: $ty),*) $(-> $ret)?;
             )*
         }
 
         impl SimdKernels {
             $(
                 #[inline]
-                pub(crate) fn $name(&self, $($arg: $ty),*) $(-> $ret)? {
+                pub(crate) fn $name $(<$($sample: splot_recon::ReconSample),+>)? (&self, $($arg: $ty),*) $(-> $ret)? {
                     $simd($($arg),*)
                 }
             )*
@@ -667,7 +667,7 @@ macro_rules! define_encoder_kernels {
         impl EncoderKernels for SimdKernels {
             $(
                 #[inline]
-                fn $name(&self, $($arg: $ty),*) $(-> $ret)? {
+                fn $name $(<$($sample: splot_recon::ReconSample),+>)? (&self, $($arg: $ty),*) $(-> $ret)? {
                     Self::$name(self, $($arg),*)
                 }
             )*
@@ -676,7 +676,7 @@ macro_rules! define_encoder_kernels {
         #[cfg(test)]
         impl EncoderKernels for ScalarKernels {
             $(
-                fn $name(&self, $($arg: $ty),*) $(-> $ret)? {
+                fn $name $(<$($sample: splot_recon::ReconSample),+>)? (&self, $($arg: $ty),*) $(-> $ret)? {
                     $scalar($($arg),*)
                 }
             )*

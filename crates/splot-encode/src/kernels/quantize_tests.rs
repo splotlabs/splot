@@ -66,11 +66,23 @@ fn coefficients() -> impl Strategy<Value = Vec<i32>> {
     ]
 }
 
-fn run(k: &dyn EncoderKernels, q: &Quantizer, coeffs: &[i32]) -> (Vec<i32>, Vec<i32>, usize) {
+fn run(k: &impl EncoderKernels, q: &Quantizer, coeffs: &[i32]) -> (Vec<i32>, Vec<i32>, usize) {
     let mut levels = vec![0; coeffs.len()];
     let mut dequant = vec![0; coeffs.len()];
     let nonzero = k.quantize(q, coeffs, &mut levels, &mut dequant).unwrap();
     (levels, dequant, nonzero)
+}
+
+fn run_error(
+    k: &impl EncoderKernels,
+    q: &Quantizer,
+    coeffs: &[i32],
+) -> (Vec<i32>, Vec<i32>, (usize, u64)) {
+    let (mut levels, mut dequant) = (vec![0; coeffs.len()], vec![0; coeffs.len()]);
+    let found = k
+        .quantize_error(q, coeffs, &mut levels, &mut dequant)
+        .unwrap();
+    (levels, dequant, found)
 }
 
 proptest! {
@@ -81,15 +93,9 @@ proptest! {
 
     #[test]
     fn error_matches_scalar_and_the_plain_quantizer((q, ..) in quantizer(0u32..=128), coeffs in coefficients()) {
-        let error = |k: &dyn EncoderKernels| {
-            let mut levels = vec![0; coeffs.len()];
-            let mut dequant = vec![0; coeffs.len()];
-            let found = k.quantize_error(&q, &coeffs, &mut levels, &mut dequant).unwrap();
-            (levels, dequant, found)
-        };
-        let (levels, dequant, (nonzero, sse)) = error(&SimdKernels);
+        let (levels, dequant, (nonzero, sse)) = run_error(&SimdKernels, &q, &coeffs);
         prop_assert_eq!((levels.clone(), dequant.clone(), nonzero), run(&SimdKernels, &q, &coeffs));
-        prop_assert_eq!((levels, dequant, (nonzero, sse)), error(&ScalarKernels));
+        prop_assert_eq!((levels, dequant, (nonzero, sse)), run_error(&ScalarKernels, &q, &coeffs));
     }
 
     #[test]
@@ -136,11 +142,7 @@ proptest! {
     ) {
         let (levels, dequant, nonzero) = run(&SimdKernels, &q, &coeffs);
         prop_assert_eq!((levels.clone(), dequant.clone(), nonzero), run(&ScalarKernels, &q, &coeffs));
-        let error = |k: &dyn EncoderKernels| {
-            let (mut l, mut d) = (vec![0; coeffs.len()], vec![0; coeffs.len()]);
-            k.quantize_error(&q, &coeffs, &mut l, &mut d).unwrap()
-        };
-        prop_assert_eq!(error(&SimdKernels), error(&ScalarKernels));
+        prop_assert_eq!(run_error(&SimdKernels, &q, &coeffs), run_error(&ScalarKernels, &q, &coeffs));
         for (i, (&level, &dq)) in levels.iter().zip(&dequant).enumerate() {
             let q2 = qm_weighted_quantizer(if i == 0 { dc } else { ac }, i32::from(weights[i]));
             prop_assert_eq!(dq, dequant_coefficient(level, q2, denom, bd));

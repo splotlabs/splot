@@ -5,7 +5,7 @@ use super::{sse_row_scalar, sse_row_simd};
 use crate::kernels::{tail_lengths, test_samples};
 use proptest::prelude::*;
 
-use super::super::{BlockDims, EncoderKernels, ScalarKernels, SimdKernels, kernels};
+use super::super::{BlockDims, EncoderKernels, ScalarKernels, SimdKernels};
 
 fn side() -> impl Strategy<Value = usize> {
     (2u32..=8).prop_map(|log2| 1usize << log2)
@@ -153,6 +153,16 @@ fn residual_matches_scalar_across_widths_and_extremes() {
     }
 }
 
+fn check_flat_costs(kernels: &impl EncoderKernels, (w, h): (usize, usize)) {
+    let dims = BlockDims::new(w, h).unwrap();
+    let area = (w * h) as u64;
+    let [src, pred] = [300u16, 297].map(|sample| vec![sample; w * h]);
+    assert_eq!(u64::from(kernels.sad(&src, w, &pred, w, dims)), 3 * area);
+    assert_eq!(kernels.sse(&src, w, &pred, w, dims), 9 * area);
+    let satd = kernels.satd(&src, w, &pred, w, dims);
+    assert_eq!(satd, 3 * area, "flat SATD at {w}x{h}");
+}
+
 #[test]
 fn constant_difference_values() {
     for fast in [false, true] {
@@ -161,17 +171,9 @@ fn constant_difference_values() {
         let intra = super::intra_costs((&[1023u16; 64], 8), &[0; 8], &[0; 8], 0, fast);
         assert_eq!(intra, [64 * 1023; 3]);
     }
-    for (w, h) in [(4, 4), (8, 8), (16, 4), (128, 128), (256, 256)] {
-        let dims = BlockDims::new(w, h).unwrap();
-        let a = vec![300u16; w * h];
-        let b = vec![297u16; w * h];
-        let n = (w * h) as u64;
-        let scalar: &dyn EncoderKernels = &ScalarKernels;
-        for k in [scalar, &SimdKernels, kernels()] {
-            assert_eq!(u64::from(k.sad(&a, w, &b, w, dims)), 3 * n);
-            assert_eq!(k.sse(&a, w, &b, w, dims), 9 * n);
-            assert_eq!(k.satd(&a, w, &b, w, dims), 3 * n, "flat SATD at {w}x{h}");
-        }
+    for size in [(4, 4), (8, 8), (16, 4), (128, 128), (256, 256)] {
+        check_flat_costs(&ScalarKernels, size);
+        check_flat_costs(&SimdKernels, size);
     }
 }
 
