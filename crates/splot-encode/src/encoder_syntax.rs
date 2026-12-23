@@ -947,7 +947,6 @@ pub struct IntraTileSyntax {
     coeff: TileCoeffContextState,
     mi_sizes: TileMiSizeState,
     intra_facts: TileIntraFactsState,
-    y_mode_table: intra::YModeTable,
     inter: Option<inter::InterLeafState>,
     journal: CdfJournal,
     sdp: SdpPartitionState,
@@ -1058,7 +1057,6 @@ impl IntraTileSyntax {
             intra_facts: frame
                 .intra_facts(rows.clone(), cols.clone())
                 .map_err(rule("neighbour state"))?,
-            y_mode_table: intra::YModeTable::default(),
             inter,
             journal,
             sdp: SdpPartitionState::default(),
@@ -1328,7 +1326,7 @@ impl IntraTileSyntax {
     /// # Errors
     /// Returns [`EncoderSyntaxError::Rule`] for an invalid geometry.
     pub fn y_mode_index_cdf(&mut self, leaf: &LeafBlock) -> Result<&mut [u16]> {
-        let ctx = self.y_mode_ctx(leaf);
+        let ctx = self.intra_neighbours(leaf).y_mode_index_ctx();
         self.tile_row(TileCdfSelector::YModeIndex { ctx })
     }
 
@@ -1824,10 +1822,6 @@ impl IntraTileSyntax {
                 dc_category,
             })
             .map_err(rule("coefficient contexts"))
-    }
-
-    fn y_mode_ctx(&self, leaf: &LeafBlock) -> usize {
-        self.intra_neighbours(leaf).y_mode_index_ctx()
     }
 
     #[inline]
