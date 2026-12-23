@@ -1597,6 +1597,9 @@ fn inter_stream_of(
     for (field, value) in &config.preset_overrides {
         row.set(field, value).unwrap();
     }
+    if qp == 0 {
+        row.set_lossless();
+    }
     let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
         mvd_tools: [true; 3],
         opfl: true,
@@ -1638,6 +1641,9 @@ fn inter_stream_of(
         &coder.tiles,
         qindex,
     );
+    if qp == 0 {
+        tools.0.tx_mode = splot_core::headers::frame::TxMode::Only4x4;
+    }
     (tools.1, tools.2.2) = (true, true);
     tools.2.7 = gm::random_models(seed);
     let filters = FrameFilterParams::default();

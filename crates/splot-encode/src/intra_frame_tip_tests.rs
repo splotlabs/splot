@@ -643,18 +643,24 @@ fn check_tip_satds(
 /// Blocks of all sizes share the SATD of their TIP units, with 8x8 units and
 /// with 16x16 units, also at the frame edge and with a full cache. A block
 /// half a unit off the grid shares none; 4:4:4 has them for 8x8 units too.
+/// The 4x4 transform blocks of a lossless block (`qp` 0) hold no unit.
 #[test]
 fn kept_tip_satds_are_those_of_a_new_prediction() {
     use crate::fast_md::{TIP_VECTORS, TipSatds};
-    let cases = [(true, TIP_VECTORS), (false, TIP_VECTORS), (true, 1)];
-    let repeats = each_case(cases, |(refined, limit)| {
-        let mut config = config(184, 120, BitDepth::Eight, 9, 110);
+    let cases = [
+        (110, true, TIP_VECTORS),
+        (110, false, TIP_VECTORS),
+        (110, true, 1),
+        (0, true, TIP_VECTORS),
+    ];
+    let repeats = each_case(cases, |(qp, refined, limit)| {
+        let mut config = config(184, 120, BitDepth::Eight, 9, qp);
         config.chroma = PixelFormat::Yuv444;
         (config.preset_overrides).extend([
             ("tip_refinemv".into(), refined.to_string()),
             ("ext_partitions".into(), "2".into()),
         ]);
-        let source = PaddedSource::new(&zooming_frame(&config, 1), config.chroma, 184, 120);
+        let source = PaddedSource::new(&zooming_frame(&config, 1), config.chroma, 440, 376);
         let lambda = Lambda::from_qindex(110, config.bit_depth).unwrap();
         let preset = fast_p6();
         let coder = || SourceResidualCoder::new(&source, 110, config.bit_depth, &preset, lambda);
