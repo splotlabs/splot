@@ -27,7 +27,7 @@ use crate::kernels::bilinear::{fast_bilinear_predict, fast_bilinear_sad, rounded
 
 use crate::hme::{FrameMotion, Plane};
 use crate::intra_frame::PaddedSource;
-use crate::kernels::motion::{Motion, rounded_half_row, sad8x8};
+use crate::kernels::motion::{Motion, sad8x8};
 use crate::kernels::{BlockDims, kernels};
 use crate::preset::{PresetContext, PresetParams};
 use crate::rd::{Bits, Lambda, log2_q8};
@@ -74,8 +74,8 @@ struct Pyramid {
 impl Pyramid {
     fn build(full: Arc<Plane<u16>>, build_coarse: bool) -> Self {
         let coarse = build_coarse.then(|| {
-            let half = full.halved((EDGE >> 1) + 4, rounded_half_row);
-            let quarter = half.halved((EDGE >> 2) + 4, rounded_half_row);
+            let half = full.halved((EDGE >> 1) + 4);
+            let quarter = half.halved((EDGE >> 2) + 4);
             [half, quarter]
         });
         Self {

@@ -6,12 +6,12 @@
 //! each sample.
 
 use fearless_simd::{
-    Bytes as _, Select as _, Simd, SimdBase as _, SimdMask as _, SimdNarrow as _, SimdSplit as _,
-    i8x32, mask8x32, mask16x16, u8x16, u16x16,
+    Bytes as _, Simd, SimdBase as _, SimdInt as _, SimdMask as _, SimdNarrow as _, SimdSplit as _,
+    i8x32, i16x32, mask8x32, mask16x16, u8x32, u16x16,
 };
 use splot_recon::ReconSample;
 
-use super::{fresh_lanes, load_last_u16x16, load_last16, store_last};
+use super::{fresh_lanes, lanes32, last_group, load_last16, store_last};
 
 /// The most distinct values [`colours_simd`] tracks.
 pub(crate) const MAX_COLOURS: usize = 16;
@@ -158,218 +158,89 @@ fn colours_kernel<S: Simd, T: ReconSample>(simd: S, block: &[T], limit: usize) -
     (count, high.reduce_max() - low.reduce_min())
 }
 
-/// Writes the nearest color index over the common length of samples and output.
-/// Ties take the lower index, and an empty palette yields index zero.
+/// Writes the index of the color nearest each sample; ties and equal colors
+/// take the lower index.
 #[cfg(test)]
-pub(crate) fn nearest_scalar(samples: &[u16], colors: &[u16], out: &mut [u8]) {
-    for (&sample, out) in samples.iter().zip(out) {
-        let mut best = (u16::MAX, 0);
-        for (index, &color) in colors.iter().enumerate() {
-            let distance = sample.abs_diff(color);
-            if index == 0 || distance < best.0 {
-                best = (distance, index as u8);
-            }
-        }
-        *out = best.1;
+pub(crate) fn nearest_scalar<T: ReconSample>(samples: &[T], colors: &[u16], out: &mut [u8]) {
+    for (sample, out) in samples[..out.len()].iter().zip(out) {
+        let distance = |&index: &usize| colors[index].abs_diff(sample.to_u16());
+        *out = (0..colors.len()).min_by_key(distance).unwrap_or(0) as u8;
     }
 }
 
-/// [`nearest_scalar`] over sixteen samples per step. A sorted two-colour
-/// palette passes its one midpoint as a one-element array, which fixes the
-/// comparison count of each vector group.
-pub(crate) fn nearest_simd(samples: &[u16], colors: &[u16], out: &mut [u8]) {
-    super::encode_simd!(simd => nearest_kernel(simd, samples, colors, out));
-}
-
-#[inline]
-fn nearest_kernel<S: Simd>(simd: S, samples: &[u16], colors: &[u16], out: &mut [u8]) {
-    let len = samples.len().min(out.len());
-    let samples = &samples[..len];
-    let out = &mut out[..len];
-    if len == 0 {
-        return;
+/// [`nearest_scalar`] of at most eight ascending colors, 32 samples per step:
+/// an index is the number of midpoints between neighbours that a sample is
+/// above. The midpoint of equal colors is the one after them. Two colors have a
+/// kernel of their own, which loads one midpoint and not all that there can be.
+pub(crate) fn nearest_simd<T: ReconSample>(samples: &[T], colors: &[u16], out: &mut [u8]) {
+    debug_assert!(colors.is_sorted() && colors.len() <= 8);
+    let samples = &samples[..out.len()];
+    let mut mids = [i16::MAX as u16; 8];
+    for (i, pair) in (0..7).zip(colors.windows(2)).rev() {
+        mids[i] = if pair[0] == pair[1] {
+            mids[i + 1]
+        } else {
+            pair[0].midpoint(pair[1])
+        };
     }
-    if colors.len() < 2 {
-        out.fill(0);
-        return;
-    }
-    let first = colors[0];
-    let mids = if use_palette_midpoints(len) {
-        palette_midpoints(colors)
-    } else {
-        None
-    };
-    match mids {
-        Some(PaletteMidpoints::Pair(mid)) => {
-            if !splot_recon::encode_v4::misc::colours_nearest_sorted_v4(
-                crate::simd_backend(),
-                samples,
-                &[mid],
-                out,
-            ) {
-                map_sorted_palette(simd, samples, out, [mid]);
-            }
-        }
-        Some(PaletteMidpoints::Sorted { mids, count }) => {
-            if !splot_recon::encode_v4::misc::colours_nearest_sorted_v4(
-                crate::simd_backend(),
-                samples,
-                &mids[..count],
-                out,
-            ) {
-                map_sorted_palette(simd, samples, out, &mids[..count]);
-            }
-        }
-        None => nearest_distances(simd, samples, first, &colors[1..], out),
-    }
-}
-
-#[cfg(test)]
-pub(super) fn register_nearest(
-    case: &super::timings::registration::Workload<impl FnOnce() -> u64>,
-    values: &[u16],
-    palette: &[u16],
-    initial: impl Fn() -> Vec<u8>,
-) {
-    use super::{EncoderKernels as _, ScalarKernels, kernels};
-    use std::hint::black_box;
-
-    const PAIR: (&str, &str) = ("midpoints", "encoder-palette-midpoint");
-    const SORTED: (&str, &str) = ("midpoints", "encoder-palette-midpoints");
-    const DISTANCE: (&str, &str) = ("distance", "encoder-palette-distance");
-    let n = values.len();
-    let mids = palette_midpoints(palette);
-    let route = match mids {
-        Some(PaletteMidpoints::Pair(_)) => PAIR,
-        Some(PaletteMidpoints::Sorted { .. }) => SORTED,
-        None => DISTANCE,
-    };
-    let entry = if use_palette_midpoints(n) {
-        route.1
-    } else {
-        DISTANCE.1
-    };
-    let scalar = |dst: &mut Vec<u8>| ScalarKernels.nearest_colours(values, palette, &mut dst[..n]);
-    case.entry(entry, &initial, scalar, |dst| {
-        kernels().nearest_colours(black_box(values), black_box(palette), &mut dst[..n]);
-    });
-    if let Some(mids) = mids {
-        super::encode_simd!(token => {
-            match mids {
-                PaletteMidpoints::Pair(mid) => case.prepared(PAIR, &initial,
-                    |dst| map_sorted_palette(token, black_box(values), &mut dst[..n], black_box([mid])), scalar),
-                PaletteMidpoints::Sorted { mids, count } => case.prepared(SORTED, &initial,
-                    |dst| map_sorted_palette(token, black_box(values), &mut dst[..n], black_box(&mids[..count])), scalar),
-            }
-            case.bound(DISTANCE, initial,
-                |dst| nearest_distances(token, black_box(values), black_box(palette[0]), black_box(&palette[1..]), &mut dst[..n]), scalar);
-        });
-    }
-}
-
-#[derive(Clone, Copy)]
-enum PaletteMidpoints {
-    Pair(u16),
-    Sorted { mids: [u16; 7], count: usize },
-}
-
-#[inline]
-const fn use_palette_midpoints(len: usize) -> bool {
-    len > 2
-}
-
-#[inline]
-fn palette_midpoints(colors: &[u16]) -> Option<PaletteMidpoints> {
-    if colors.len() < 2 {
-        return None;
-    }
-    let (&first, rest) = colors.split_first()?;
-    if let [second] = rest
-        && first < *second
-    {
-        return Some(PaletteMidpoints::Pair(first.midpoint(*second)));
-    }
-    let mut mids = [0; 7];
-    let dst = mids.get_mut(..rest.len())?;
-    colors
-        .windows(2)
-        .zip(dst)
-        .all(|(pair, mid)| {
-            *mid = pair[0].midpoint(pair[1]);
-            pair[0] < pair[1]
-        })
-        .then_some(PaletteMidpoints::Sorted {
+    let mids = &mids[..colors.len().clamp(2, 8) - 1];
+    if let Some(samples) = T::u16_slice(samples)
+        && splot_recon::encode_v4::misc::colours_nearest_sorted_v4(
+            crate::simd_backend(),
+            samples,
             mids,
-            count: rest.len(),
-        })
-}
-
-#[inline]
-fn nearest_distances<S: Simd>(simd: S, samples: &[u16], first: u16, rest: &[u16], out: &mut [u8]) {
-    let mut outs = out.chunks_exact_mut(16);
-    for (chunk, out) in samples.chunks_exact(16).zip(&mut outs) {
-        nearest_group(simd, u16x16::from_slice(simd, chunk), first, rest).store_slice(out);
-    }
-    if !samples.len().is_multiple_of(16) {
-        let v = load_last_u16x16(simd, samples);
-        store_last(out, &nearest_group(simd, v, first, rest).into());
-    }
-}
-
-/// The index of the color of `first` and `rest` nearest each lane of `v`;
-/// the first of equally near colors.
-#[expect(
-    clippy::inline_always,
-    reason = "the loop and the final group call it; out of line it loses the target features"
-)]
-#[inline(always)]
-fn nearest_group<S: Simd>(simd: S, v: u16x16<S>, first: u16, rest: &[u16]) -> u8x16<S> {
-    let distance = |color: u16| v.max(color) - v.min(color);
-    let mut best = distance(first);
-    let mut index = u16x16::splat(simd, 0);
-    for (i, &color) in rest.iter().enumerate() {
-        let d = distance(color);
-        let closer = d.simd_lt(best);
-        best = closer.select(d, best);
-        index = closer.select(u16x16::splat(simd, u16::from((i + 1) as u8)), index);
-    }
-    let (lo, hi) = index.split();
-    lo.narrow(hi)
-}
-
-#[inline]
-/// Counts crossed palette midpoints, retaining the lower index on ties.
-fn map_sorted_palette<S: Simd>(
-    simd: S,
-    samples: &[u16],
-    out: &mut [u8],
-    midpoints: impl AsRef<[u16]>,
-) {
-    let indices = |v: u16x16<S>| {
-        let mut index = u16x16::splat(simd, 0);
-        for &mid in midpoints.as_ref() {
-            index -= v.simd_gt(mid).to_vector().bitcast::<u16x16<S>>();
-        }
-        let (lo, hi) = index.split();
-        *lo.narrow(hi)
-    };
-    let len = samples.len();
-    for (input, output) in samples
-        .as_chunks::<16>()
-        .0
-        .iter()
-        .zip(out.as_chunks_mut::<16>().0)
+            out,
+        )
     {
-        *output = indices(u16x16::load_array_ref(simd, input));
+        return;
     }
-    if !len.is_multiple_of(16) {
-        store_last(out, &indices(load_last_u16x16(simd, samples)));
+    super::encode_simd!(simd => match mids {
+        &[mid] => nearest_kernel(simd, samples, [mid], out),
+        _ => nearest_kernel(simd, samples, mids, out),
+    });
+}
+
+#[inline]
+fn nearest_kernel<S: Simd, T: ReconSample>(
+    simd: S,
+    samples: &[T],
+    mids: impl AsRef<[u16]>,
+    out: &mut [u8],
+) {
+    let indices = {
+        #[inline(always)]
+        |group: &[T; 32]| {
+            if let Some(group) = T::u8_slice(group) {
+                let v = (u8x32::from_slice(simd, group) ^ 0x80).cast_signed();
+                let mut index = i8x32::splat(simd, 0);
+                for &mid in mids.as_ref() {
+                    index -= v
+                        .simd_gt((mid.min(255) as u8 ^ 0x80).cast_signed())
+                        .to_vector();
+                }
+                return index.cast_unsigned();
+            }
+            let v = lanes32(simd, group).cast_signed();
+            let mut index = i16x32::splat(simd, 0);
+            for &mid in mids.as_ref() {
+                index -= v.simd_gt(mid.cast_signed()).to_vector();
+            }
+            let (lo, hi) = index.cast_unsigned().split();
+            lo.relaxed_narrow(hi)
+        }
+    };
+    for (group, out) in samples.as_chunks().0.iter().zip(out.as_chunks_mut().0) {
+        indices(group).store_array(out);
+    }
+    if !out.len().is_multiple_of(32) {
+        let last = indices(last_group(samples, &mut [T::default(); 32]));
+        store_last(out, &last.into());
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::kernels::{GUARDS, bytes, tail_lengths, test_samples};
+    use crate::kernels::{GUARDS, bytes, tail_lengths, test_rows, test_samples};
     use proptest::prelude::*;
 
     use super::*;
@@ -387,36 +258,40 @@ mod tests {
             prop_assert_eq!(colours_scalar(&block, limit), colours_simd(&block, limit));
         }
 
-        /// Sorted and arbitrary palettes with ties and independently sized buffers.
+        /// Every sample value against ascending colors, some of them equal.
         #[test]
         fn nearest_simd_matches_scalar(
-            samples in prop::collection::vec(prop_oneof![3 => 90u16..140, 1 => any::<u16>()], 0..80),
-            mut colors in prop::collection::vec(prop_oneof![90u16..140, any::<u16>()], 0..11),
-            out_len in 0usize..96,
-            sorted in any::<bool>(),
+            mut colors in prop::collection::vec(prop_oneof![90u16..100, 0u16..1024], 0..=8),
         ) {
-            if sorted {
-                colors.sort_unstable();
-                colors.dedup();
-            }
-            let (mut scalar, mut simd) = (vec![9; out_len], vec![9; out_len]);
-            nearest_scalar(&samples, &colors, &mut scalar);
-            nearest_simd(&samples, &colors, &mut simd);
-            prop_assert_eq!(scalar, simd);
+            colors.sort_unstable();
+            check_nearest(&(0..=255).collect::<Vec<u8>>(), &colors);
+            check_nearest(&(0..=1023).collect::<Vec<u16>>(), &colors);
         }
     }
 
+    fn check_nearest<T: ReconSample>(samples: &[T], colors: &[u16]) {
+        let len = samples.len();
+        let mut indices = [(); 2].map(|()| vec![99; len + GUARDS]);
+        nearest_simd(samples, colors, &mut indices[0][..len]);
+        nearest_scalar(samples, colors, &mut indices[1][..len]);
+        assert_eq!(indices[0], indices[1], "{len} {} {colors:?}", T::TYPE_NAME);
+    }
+
     #[test]
-    fn two_colour_midpoints_match_scalar_across_vector_boundaries() {
-        for colors in [[0, u16::MAX], [65_530, 65_534]] {
-            let mid = colors[0].midpoint(colors[1]);
-            let samples = core::array::from_fn::<_, 33, _>(|i| [mid - 1, mid, mid + 1][i % 3]);
-            for len in [2, 3, 15, 16, 17, 32, 33] {
-                let mut expected = [99; 35];
-                let mut actual = expected;
-                nearest_scalar(&samples[..len], &colors, &mut expected);
-                nearest_simd(&samples[..len], &colors, &mut actual);
-                assert_eq!(actual, expected);
+    fn nearest_simd_matches_scalar_at_every_length() {
+        for len in tail_lengths(32) {
+            for colors in [
+                &[][..],
+                &[7],
+                &[0, 1023],
+                &[3, 3, 90, 200, 255, 255, 600, 1023],
+            ] {
+                for [samples] in test_rows::<u8, 1>(len) {
+                    check_nearest(&samples, colors);
+                }
+                for [samples] in test_rows::<u16, 1>(len) {
+                    check_nearest(&samples, colors);
+                }
             }
         }
     }
@@ -434,20 +309,12 @@ mod tests {
         for bits in [8, 10] {
             for len in tail_lengths(16) {
                 let samples = test_samples(len, bits, 11);
-                let max = (1u16 << bits) - 1;
                 for limit in [1, 7, MAX_COLOURS] {
                     let expected = colours_scalar(&samples, limit);
                     assert_eq!(colours_simd(&samples, limit), expected);
                     if bits == 8 {
                         assert_eq!(colours_simd(&bytes(&samples), limit), expected);
                     }
-                }
-                for colors in [&[max / 2, 3, max, 0][..], &[0, max / 3, max][..]] {
-                    let (mut scalar, mut simd) = (vec![99; len + GUARDS], vec![99; len + GUARDS]);
-                    nearest_scalar(&samples, colors, &mut scalar);
-                    nearest_simd(&samples, colors, &mut simd);
-                    assert_eq!(simd, scalar, "{bits}-bit, {len}, {colors:?}");
-                    assert!(simd[len..].iter().all(|&guard| guard == 99));
                 }
             }
         }

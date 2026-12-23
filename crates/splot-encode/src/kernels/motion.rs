@@ -6,12 +6,12 @@
 
 use fearless_simd::{
     Bytes as _, Simd, SimdBase, SimdCombine as _, SimdInt, SimdIntWiden as _, SimdMask as _,
-    SimdNarrow as _, SimdSplit, SimdWiden as _, u8x16, u8x32, u16x8, u16x16, u32x4, u64x2,
+    SimdNarrow as _, SimdSplit as _, SimdWiden as _, u8x16, u8x32, u16x8, u16x16, u32x4, u64x2,
 };
 
 use splot_recon::ReconSample;
 
-use super::{load_last_u8x32, store_last};
+use super::{copy_short, lanes32};
 
 /// The positions one SAD call scores, one sample apart horizontally.
 pub(crate) const WAYS: usize = 4;
@@ -415,66 +415,23 @@ pub(super) fn keep_best_simd(sads: &[[u32; WAYS]], mv: [i16; 2], best: &mut [Mot
     });
 }
 
-/// Rounded 2×2 means for the columns all three slices hold.
-#[cfg(test)]
-pub(super) fn downscale_row_scalar(top: &[u8], bottom: &[u8], out: &mut [u8]) {
-    let rows = top.chunks_exact(2).zip(bottom.chunks_exact(2));
-    for ((a, b), dst) in rows.zip(out) {
-        let sum: u16 = a.iter().chain(b).copied().map(u16::from).sum();
-        *dst = ((sum + 2) / 4) as u8;
-    }
-}
-
-/// [`downscale_row_scalar`] in 16 lanes; a final group overlaps the one
-/// before it.
-pub(super) fn downscale_row_simd(top: &[u8], bottom: &[u8], out: &mut [u8]) {
-    let len = out.len().min(top.len() / 2).min(bottom.len() / 2);
-    let (top, bottom, out) = (&top[..2 * len], &bottom[..2 * len], &mut out[..len]);
-    super::encode_simd!(simd => {
-        let rows = top.chunks_exact(32).zip(bottom.chunks_exact(32));
-        for ((a, b), dst) in rows.zip(out.chunks_exact_mut(16)) {
-            box_mean_u8(u8x32::from_slice(simd, a), u8x32::from_slice(simd, b)).store_slice(dst);
-        }
-        if !len.is_multiple_of(16) {
-            let lanes = box_mean_u8(load_last_u8x32(simd, top), load_last_u8x32(simd, bottom));
-            store_last(out, &lanes.into());
-        }
-    });
-}
-
-#[inline]
-fn box_mean<S: Simd, V: SimdSplit<S>, A: SimdInt<S, Element = u16>>(
-    top: V,
-    bottom: V,
-    add: impl Fn(V::Split, V::Split) -> A,
-) -> A {
-    let pairs = |row: V| {
-        let (lo, hi) = row.split();
-        let (even, odd) = lo.deinterleave(hi);
-        add(even, odd)
-    };
-    (pairs(top) + pairs(bottom) + 2) >> 2
-}
-
-#[inline]
-fn box_mean_u8<S: Simd>(top: u8x32<S>, bottom: u8x32<S>) -> u8x16<S> {
-    let (lo, hi) = box_mean(top, bottom, |even, odd| {
-        let (lo, hi) = even.widening_add(odd);
-        lo.combine(hi)
-    })
-    .split();
-    lo.narrow(hi)
-}
-
 /// Loads the samples of `row` from `x`; its last sample fills the lanes past the end.
-#[inline]
-fn load_extended<T: Copy, V>(row: &[T], x: usize, load: impl Fn(&[T; 16]) -> V) -> V {
+#[expect(
+    clippy::inline_always,
+    reason = "keeps the load in the caller's target-feature scope"
+)]
+#[inline(always)]
+fn load_extended<T: Copy, V, const N: usize>(
+    row: &[T],
+    x: usize,
+    load: impl Fn(&[T; N]) -> V,
+) -> V {
     let src = &row[x.min(row.len())..];
     if let Some(group) = src.first_chunk() {
         load(group)
     } else {
-        let mut buf = [row[row.len() - 1]; 16];
-        buf[..src.len()].copy_from_slice(src);
+        let mut buf = [row[row.len() - 1]; N];
+        copy_short(&mut buf[..src.len()], src);
         load(&buf)
     }
 }
@@ -484,9 +441,20 @@ fn luma16<S: Simd, T: ReconSample>(simd: S, row: &[T], x: usize, shift: u32) -> 
     if shift == 0
         && let Some(bytes) = T::u8_slice(row)
     {
-        return load_extended(bytes, x, |group| u8x16::load_array_ref(simd, group));
+        return load_extended(
+            bytes,
+            x,
+            #[inline(always)]
+            |group| u8x16::load_array_ref(simd, group),
+        );
     }
-    let (lo, hi) = (load_extended(row, x, |group| T::lanes(simd, group)) >> shift).split();
+    let samples = load_extended(
+        row,
+        x,
+        #[inline(always)]
+        |group| T::lanes(simd, group),
+    );
+    let (lo, hi) = (samples >> shift).split();
     lo.narrow(hi)
 }
 
@@ -500,38 +468,88 @@ pub(crate) fn luma_row<T: ReconSample>(row: &[T], shift: u32, out: &mut [u8]) {
     });
 }
 
-/// Rounded 2×2 means of the [`luma_row`] of `top` and of `bottom`.
-pub(crate) fn half_luma_row<T: ReconSample>(top: &[T], bottom: &[T], shift: u32, out: &mut [u8]) {
-    debug_assert!(out.len().is_multiple_of(16));
-    super::encode_simd!(simd => {
-        let load = |row: &[T], x| {
-            luma16(simd, row, x, shift).combine(luma16(simd, row, x + 16, shift))
+/// [`half_row`] one sample at a time.
+#[cfg(test)]
+pub(crate) fn half_row_scalar<T: ReconSample, U: ReconSample>(
+    top: &[T],
+    bottom: &[T],
+    shift: u32,
+    out: &mut [U],
+) {
+    for (i, out) in out.iter_mut().enumerate() {
+        let pair = |row: &[T]| {
+            let at = |x: usize| row[x.min(row.len() - 1)].to_u16() >> shift;
+            at(2 * i) + at(2 * i + 1)
         };
-        for (i, dst) in out.chunks_exact_mut(16).enumerate() {
-            box_mean_u8(load(top, 32 * i), load(bottom, 32 * i)).store_slice(dst);
+        *out = U::try_from_u16((pair(top) + pair(bottom) + 2) / 4).unwrap();
+    }
+}
+
+/// Rounded 2×2 means of `top >> shift` and `bottom >> shift`, which fit `U`,
+/// each extended by its last sample. Samples of 8 bits have no `shift`.
+#[inline]
+pub(crate) fn half_row<T: ReconSample, U: ReconSample>(
+    top: &[T],
+    bottom: &[T],
+    shift: u32,
+    out: &mut [U],
+) {
+    debug_assert!(shift == 0 || T::MAX_VALUE > 255);
+    super::encode_simd!(simd => {
+        let means = {
+            #[inline(always)]
+            |a: &[T; 32], b: &[T; 32]| {
+                let sums = if let (Some(a), Some(b)) = (T::u8_slice(a), T::u8_slice(b)) {
+                    let (a, b) = (u8x32::from_slice(simd, a), u8x32::from_slice(simd, b));
+                    a.pairwise_widening_add() + b.pairwise_widening_add()
+                } else {
+                    let columns = (lanes32(simd, a) >> shift) + (lanes32(simd, b) >> shift);
+                    let sums = columns.cast_signed().pairwise_widening_add().cast_unsigned();
+                    let (lo, hi) = sums.split();
+                    lo.relaxed_narrow(hi)
+                };
+                (sums + 2) >> 2
+            }
+        };
+        let groups = top.as_chunks().0.iter().zip(bottom.as_chunks().0);
+        let full = groups.len().min(out.len() / 16);
+        for ((a, b), out) in groups.zip(out.as_chunks_mut().0) {
+            store16(means(a, b), out);
+        }
+        for x in (16 * full..out.len()).step_by(16) {
+            let x = x.min(out.len().saturating_sub(16));
+            let means = load_extended(
+                top,
+                2 * x,
+                #[inline(always)]
+                |a| load_extended(bottom, 2 * x, #[inline(always)] |b| means(a, b)),
+            );
+            let mut group = [U::default(); 16];
+            store16(means, &mut group);
+            let len = (out.len() - x).min(16);
+            copy_short(&mut out[x..][..len], &group[..len]);
         }
     });
 }
 
-/// Rounded 2×2 means for closed-loop motion search. Each input sample is at
-/// most 1023. Repeat the last column when the width is odd.
-pub(crate) fn rounded_half_row(top: &[u16], bottom: &[u16], out: &mut [u16]) {
-    super::encode_simd!(simd => {
-        for ((a, b), dst) in top.chunks(16).zip(bottom.chunks(16)).zip(out.chunks_mut(8)) {
-            let load = |row| load_extended(row, 0, |group| u16x16::load_array_ref(simd, group));
-            let means = box_mean(load(a), load(b), |x, y| x + y);
-            if dst.len() == 8 {
-                means.store_slice(dst);
-            } else {
-                dst.copy_from_slice(&means.as_slice()[..dst.len()]);
-            }
-        }
-    });
+/// Stores `values`, which fit `T`, in `out`.
+#[expect(
+    clippy::inline_always,
+    reason = "keeps the store in the caller's target-feature scope"
+)]
+#[inline(always)]
+fn store16<S: Simd, T: ReconSample>(values: u16x16<S>, out: &mut [T; 16]) {
+    if let Some(words) = T::u16_slice_mut(out) {
+        values.store_slice(words);
+    } else if let Some(bytes) = T::u8_slice_mut(out) {
+        let (lo, hi) = values.split();
+        lo.relaxed_narrow(hi).store_slice(bytes);
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::kernels::{GUARDS, bytes, tail_lengths, test_samples};
+    use crate::kernels::{GUARDS, bytes, test_rows, test_samples};
     use proptest::prelude::*;
 
     use super::*;
@@ -542,29 +560,41 @@ mod tests {
     fn luma_rows_match_scalar() {
         for (bits, shift) in [(8, 0), (10, 2)] {
             for len in 1..=100 {
-                let [top, bottom] = [5, 6].map(|seed| test_samples(len, bits, seed));
-                let at = |row: &[u16], x: usize| row[x.min(len - 1)] >> shift;
-                let full: Vec<u8> = (0..112).map(|x| at(&top, x) as u8).collect();
-                let half: Vec<u8> = (0..64)
-                    .map(|x| {
-                        let pair = |row| at(row, 2 * x) + at(row, 2 * x + 1);
-                        ((pair(&top) + pair(&bottom) + 2) >> 2) as u8
-                    })
+                let row = test_samples(len, bits, 5);
+                let full: Vec<u8> = (0..112)
+                    .map(|x| (row[x.min(len - 1)] >> shift) as u8)
                     .collect();
                 let mut out = [0; 112];
-                luma_row(&top, shift, &mut out);
+                luma_row(&row, shift, &mut out);
                 assert_eq!(out[..], full, "{bits}-bit, {len}");
-                half_luma_row(&top, &bottom, shift, &mut out[..64]);
-                assert_eq!(out[..64], half, "{bits}-bit, {len}");
                 if bits == 8 {
-                    let (top, bottom) = (bytes(&top), bytes(&bottom));
-                    luma_row(&top, shift, &mut out);
+                    luma_row(&bytes(&row), shift, &mut out);
                     assert_eq!(out[..], full, "bytes, {len}");
-                    half_luma_row(&top, &bottom, shift, &mut out[..64]);
-                    assert_eq!(out[..64], half, "bytes, {len}");
                 }
             }
         }
+    }
+
+    fn check_half_rows<T: ReconSample, U: ReconSample + PartialEq>(shift: u32) {
+        for len in 1..=100usize {
+            for [top, bottom] in test_rows::<T, 2>(len) {
+                for halved in [len / 2, len.div_ceil(2), 64] {
+                    let mut rows = [(); 2].map(|()| vec![U::default(); halved + GUARDS]);
+                    half_row(&top, &bottom, shift, &mut rows[0][..halved]);
+                    half_row_scalar(&top, &bottom, shift, &mut rows[1][..halved]);
+                    assert!(rows[0] == rows[1], "{len} to {halved} {}", T::TYPE_NAME);
+                }
+            }
+        }
+    }
+
+    /// Odd and even rows into outputs that end in and past them.
+    #[test]
+    fn half_rows_match_scalar() {
+        check_half_rows::<u8, u8>(0);
+        check_half_rows::<u8, u16>(0);
+        check_half_rows::<u16, u16>(0);
+        check_half_rows::<u16, u8>(2);
     }
 
     proptest! {
@@ -626,35 +656,6 @@ mod tests {
             keep_best_simd(&values, mv, &mut simd);
             prop_assert_eq!(scalar, simd);
         }
-
-        #[test]
-        fn rounded_half_matches_scalar(
-            rows in prop::collection::vec(
-                prop_oneof![Just((0, 0)), Just((1023, 1023)), (0u16..=1023, 0u16..=1023)], 1..66,
-            ),
-        ) {
-            let (top, bottom): (Vec<_>, Vec<_>) = rows.iter().copied().unzip();
-            let mut out = vec![0; rows.len().div_ceil(2)];
-            rounded_half_row(&top, &bottom, &mut out);
-            for (value, columns) in out.iter().zip(rows.chunks(2)) {
-                let (a, b) = columns[0];
-                let (c, d) = columns[columns.len() - 1];
-                prop_assert_eq!(*value, (a + b + c + d + 2) / 4);
-            }
-        }
-
-        /// Rows of any length, `top` and `bottom` of different lengths.
-        #[test]
-        fn downscale_matches_scalar(
-            top in prop::collection::vec(any::<u8>(), 0..80),
-            bottom in prop::collection::vec(any::<u8>(), 0..80),
-            out_len in 0usize..41,
-        ) {
-            let (mut scalar, mut simd) = (vec![9; out_len], vec![9; out_len]);
-            downscale_row_scalar(&top, &bottom, &mut scalar);
-            downscale_row_simd(&top, &bottom, &mut simd);
-            prop_assert_eq!(scalar, simd);
-        }
     }
 
     #[test]
@@ -683,58 +684,12 @@ mod tests {
             [Motion { sad: 0, mv: [1, 5] }, Motion { sad: 0, mv: [9, 9] }]
         );
         let mut half = [0; 3];
-        downscale_row_simd(&[0, 1, 0, 1, 255, 255], &[0, 0, 1, 0, 255, 254], &mut half);
-        assert_eq!(half, [0, 1, 255]);
-    }
-
-    #[test]
-    fn downscale_matches_scalar_at_every_tail_length() {
-        for len in tail_lengths(16).chain([256, 257, 289, 480, 513]) {
-            let row = |seed| -> Vec<u8> {
-                let mut pixels: Vec<_> = test_samples(2 * len + 1, 8, seed)
-                    .into_iter()
-                    .map(|x| x as u8)
-                    .collect();
-                if len >= 256 {
-                    pixels[..32].fill(0);
-                    pixels[32..64].fill(255);
-                    pixels[64..128].copy_from_slice(&[0, 255].repeat(32));
-                }
-                pixels
-            };
-            let (top, bottom) = (row(1), row(2));
-            let (mut scalar, mut simd) = (vec![9; len + GUARDS], vec![9; len + GUARDS]);
-            downscale_row_scalar(&top, &bottom, &mut scalar);
-            downscale_row_simd(&top, &bottom, &mut simd);
-            assert_eq!(simd, scalar, "{len}");
-            assert!(simd[len..].iter().all(|&guard| guard == 9));
-        }
-    }
-
-    #[test]
-    fn rounded_half_matches_scalar_at_lane_boundaries() {
-        for len in 1..=49 {
-            let random = |seed: u32| test_samples(len, 10, seed + len as u32);
-            let alt: Vec<_> = (0..len).map(|i| (i % 2) as u16 * 1023).collect();
-            let inverse = alt.iter().map(|&x| 1023 - x).collect();
-            let cases = [
-                ("zero", vec![0; len], vec![0; len]),
-                ("max", vec![1023; len], vec![1023; len]),
-                ("alt", alt, inverse),
-                ("rand", random(11), random(29)),
-            ];
-            for (name, top, bottom) in cases {
-                let mut out = vec![77; len.div_ceil(2)];
-                rounded_half_row(&top, &bottom, &mut out);
-                let expected: Vec<u16> = (0..out.len())
-                    .map(|x| {
-                        let i0 = 2 * x;
-                        let i1 = (i0 + 1).min(len - 1);
-                        (top[i0] + bottom[i0] + top[i1] + bottom[i1] + 2) / 4
-                    })
-                    .collect();
-                assert_eq!(out, expected, "{name} len={len}");
-            }
-        }
+        half_row(
+            &[0u8, 1, 0, 1, 255, 255],
+            &[0, 0, 1, 0, 255, 254],
+            0,
+            &mut half,
+        );
+        assert_eq!(half, [0u8, 1, 255]);
     }
 }
