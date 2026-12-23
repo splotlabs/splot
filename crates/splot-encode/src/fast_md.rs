@@ -146,7 +146,7 @@ pub(crate) fn search_superblock(
     let (luma, stride, ..) = coder.source.luma();
     let levels = select_first_pass_levels(
         inputs.motion.map(|_| inputs.open_loop),
-        (luma, stride),
+        ((luma, stride), coder.intrabc),
         root.dimensions()
             .ok()
             .map(|(w, _)| (root.col4() * 4, root.row4() * 4, w)),
@@ -290,7 +290,7 @@ pub(crate) fn code_tile_single_pass(tile: SinglePassTile<'_>) -> Result<CodedTil
             inputs.level,
             inputs.motion,
             inputs.motion.map(|_| inputs.open_loop),
-            coder.source.luma(),
+            (coder.source.luma(), coder.intrabc),
             root.dimensions()
                 .ok()
                 .map(|(w, _)| (root.col4() * 4, root.row4() * 4, w)),
