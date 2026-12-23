@@ -187,7 +187,7 @@ fn correlated_noise_synthesizes_its_correlation() {
             };
             let (width, block) = (WIDTH >> sub, 16 >> sub);
             let (source_sigma, source_rho) = measure(
-                frame.planes()[plane].as_slice(),
+                frame.samples()[plane].as_slice(),
                 &clean[plane],
                 (width, block),
                 0..width,
@@ -341,7 +341,7 @@ fn reduce_keeps_at_most_14_points() {
 fn textured_frame_isolates_flat_noise() {
     let chroma = PixelFormat::Yuv420;
     let (mut frame, mut clean) = noisy_frame(BitDepth::Eight, chroma, (0.5, 0.3), |_, _| 3.0);
-    let mut planes = frame.planes().clone();
+    let mut planes = frame.samples();
     for y in 0..HEIGHT {
         for x in 0..WIDTH {
             let (bx, by) = (x / 16, y / 16);
@@ -411,7 +411,7 @@ fn chroma_index_handles_constant_chroma_and_high_offset() {
 #[test]
 fn mixed_zero_and_noisy_blocks_keep_noise() {
     let (frame, _) = noisy_frame(BitDepth::Eight, PixelFormat::Yuv420, (0.0, 0.0), |_, _| 4.0);
-    let mut planes = frame.planes().clone();
+    let mut planes = frame.samples();
     for y in 0..HEIGHT {
         for x in 0..32 {
             planes[0][y * WIDTH + x] = 60;
@@ -851,7 +851,7 @@ fn denoise_residual_fit_matches_source_noise_and_rejects_clean_texture() {
         .unwrap();
         let synth_y = if bit_depth == BitDepth::Eight {
             let make = |p: usize, s: splot_recon::PlaneSize| {
-                let data: Vec<u8> = denoised.planes()[p].iter().map(|&v| v as u8).collect();
+                let data: Vec<u8> = denoised.samples()[p].iter().map(|&v| v as u8).collect();
                 let rect = splot_recon::PlaneRect::new(0, 0, s.width(), s.height()).unwrap();
                 splot_recon::Plane::from_vec(s, s.width(), rect, data).unwrap()
             };
@@ -880,7 +880,7 @@ fn denoise_residual_fit_matches_source_noise_and_rejects_clean_texture() {
                 bit_depth,
                 chroma,
                 luma_size.width(),
-                denoised.planes().clone(),
+                denoised.samples(),
             );
             let grained = apply_film_grain(&df, &model, 0x1357).unwrap();
             grained
@@ -893,14 +893,14 @@ fn denoise_residual_fit_matches_source_noise_and_rejects_clean_texture() {
                 .collect::<Vec<_>>()
         };
         let rms = |xs: &[f64]| (xs.iter().map(|v| v * v).sum::<f64>() / xs.len() as f64).sqrt();
-        let removed_y: Vec<f64> = noisy.planes()[0]
+        let removed_y: Vec<f64> = noisy.samples()[0]
             .iter()
-            .zip(&denoised.planes()[0])
+            .zip(&denoised.samples()[0])
             .map(|(&s, &d)| f64::from(s) - f64::from(d))
             .collect();
         let added_y: Vec<f64> = synth_y
             .iter()
-            .zip(&denoised.planes()[0])
+            .zip(&denoised.samples()[0])
             .map(|(&g, &d)| g - f64::from(d))
             .collect();
         let (std_removed, std_added) = (rms(&removed_y), rms(&added_y));

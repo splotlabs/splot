@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use super::super::{colours, motion, samples};
+use splot_recon::ReconSample;
+
+use super::super::{bytes, colours, motion, samples};
 use super::*;
 
 pub(super) fn register(depth: BitDepth, source: &[u16], prediction: &[u16]) {
@@ -58,6 +60,21 @@ fn compound_terms(depth: BitDepth, source: &[u16], prediction: &[u16]) {
     }
 }
 
+fn block_colours<T: ReconSample>(depth: BitDepth, name: &str, values: &[T]) {
+    let (n, sample_bytes) = (values.len(), size_of::<T>());
+    let case = Workload::new(
+        depth,
+        &format!("block_colours/{name}"),
+        "block-colours",
+        format_args!(
+            r#""samples":{n},"sample_bytes":{sample_bytes},"limit":8,"pixels_per_call":{n},"pattern":"{name}""#
+        ),
+        || fingerprint(values.iter().flat_map(|x| x.to_u16().to_le_bytes())),
+    );
+    pair!(case, "encoder-block-colours", || (), |kernel, ()| kernel
+        .block_colours(black_box(values), 8));
+}
+
 fn palette(depth: BitDepth, source: &[u16], prediction: &[u16]) {
     let four = source[..64]
         .iter()
@@ -72,18 +89,10 @@ fn palette(depth: BitDepth, source: &[u16], prediction: &[u16]) {
         ("single/17", &single[..]),
         ("late-limit/65", &late[..]),
     ] {
-        let n = values.len();
-        let case = Workload::new(
-            depth,
-            &format!("block_colours/{name}"),
-            "block-colours",
-            format_args!(
-                r#""samples":{n},"sample_bytes":2,"limit":8,"pixels_per_call":{n},"pattern":"{name}""#
-            ),
-            || fingerprint(values.iter().flat_map(|x| x.to_le_bytes())),
-        );
-        pair!(case, "encoder-block-colours", || (), |kernel, ()| kernel
-            .block_colours(black_box(values), 8));
+        match depth {
+            BitDepth::Eight => block_colours(depth, name, &bytes(values)),
+            BitDepth::Ten => block_colours(depth, name, values),
+        }
     }
     let max = depth.max_sample();
     nearest(depth, "", &source[..256], &prediction[..8]);
@@ -209,18 +218,19 @@ fn cfl_selection(depth: BitDepth) {
     ] {
         let selector = format!("cfl_filter_selection/{name}");
         let frame = crate::cfl_filter::sited_frame(chroma, 1, depth);
+        let sample_bytes = 1 + usize::from(depth != BitDepth::Eight);
         let case = |selector: &str, operation| {
             Workload::new(
                 depth,
                 selector,
                 operation,
                 format_args!(
-                    r#""luma_shape":[64,48],"chroma":"{name}","sample_bytes":2,"pattern":"sited-filter-1","tables":"shared-decoder","includes_scratch_allocation":false"#
+                    r#""luma_shape":[64,48],"chroma":"{name}","sample_bytes":{sample_bytes},"pattern":"sited-filter-1","tables":"shared-decoder","includes_scratch_allocation":false"#
                 ),
                 || {
                     fingerprint(
                         frame
-                            .planes()
+                            .samples()
                             .iter()
                             .flatten()
                             .flat_map(|x| x.to_le_bytes()),

@@ -181,7 +181,7 @@ fn encode_overriding(
         let scene = u32::from(index >= 17);
         let mut source = frame(config, index, 2 * index as usize, scene);
         if black_first && index == 0 {
-            let planes = source.planes().clone().map(|plane| vec![16; plane.len()]);
+            let planes = source.samples().map(|plane| vec![16; plane.len()]);
             source = SourceFrame::new(config, 0, planes).unwrap();
         }
         source

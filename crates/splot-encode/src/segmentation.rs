@@ -21,9 +21,9 @@ use crate::headers::{EncoderSegmentation, SegmentQmLevels};
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::ChromaFormatIdc;
 use splot_core::segment::MAX_SEGMENTS;
-use splot_recon::{BitDepth, InterpolationFilter, PlaneId};
+use splot_recon::{BitDepth, InterpolationFilter, PlaneId, PlaneSlice, ReconSample};
 
-use crate::frame::SourceFrame;
+use crate::frame::{SourceFrame, SourcePlanes};
 use crate::gop::GopFrame;
 use crate::preset::PresetParams;
 use crate::rate_control::FrameType;
@@ -136,15 +136,7 @@ pub(crate) fn plan_frame(
     if preset.segmentation == 0 {
         return None;
     }
-    let size = source.plane_sizes()[0];
-    let activity = tpl::ssim_lambda_log2(
-        &source.planes()[0],
-        (size.width(), size.height()),
-        bit_depth,
-        grid,
-        100,
-        None,
-    );
+    let activity = tpl::ssim_lambda_log2(source, grid, 100, None);
     let floor = 1 - qindex as i16;
     if preset.segmentation == 1 {
         let alt_q = tpl::SEGMENT_LAMBDA_LOG2.map(|log2| tpl::quant_of(log2).0.max(floor));
@@ -182,13 +174,15 @@ pub(crate) fn plan_frame(
         .collect();
 
     let (skip_mask, globalmv_mask) = if let Some(ref_frame) = skip_ref {
-        assign_static_segments(
-            &mut map,
-            source,
-            &ref_frame,
-            grid,
-            (qindex, bit_depth, chroma),
-        );
+        let quant = (qindex, bit_depth, chroma);
+        match source.planes() {
+            SourcePlanes::Eight(planes) => {
+                assign_static_segments(&mut map, source.views(planes), &ref_frame, grid, quant);
+            }
+            SourcePlanes::Ten(planes) => {
+                assign_static_segments(&mut map, source.views(planes), &ref_frame, grid, quant);
+            }
+        }
         (1u16 << SKIP_SEGMENT, 1u16 << GLOBALMV_SEGMENT)
     } else {
         (0, 0)
@@ -227,18 +221,19 @@ const fn ext_activity_segment(log2: i32, bins: u8) -> u8 {
 /// falls outside `src`/`ref_plane`.
 #[cold]
 #[inline(never)]
-fn plane_sad(
-    src: &[u16],
-    src_stride: usize,
+fn plane_sad<T: ReconSample>(
+    src: PlaneSlice<'_, T>,
     ref_plane: splot_recon::PlaneRef<'_, u16>,
     (x0, y0, w, h): (usize, usize, usize, usize),
 ) -> Option<u64> {
     let dims = crate::kernels::BlockDims::new(w, h).ok()?;
     let rect = ref_plane.visible_rect();
-    let ref_stride = ref_plane.stride_samples();
+    let (src_stride, ref_stride) = (src.stride_samples(), ref_plane.stride_samples());
     let src_start = y0.checked_mul(src_stride)?.checked_add(x0)?;
     let src_need = (h - 1).checked_mul(src_stride)?.checked_add(w)?;
-    let src_slice = src.get(src_start..src_start.checked_add(src_need)?)?;
+    let src_slice = src
+        .samples()
+        .get(src_start..src_start.checked_add(src_need)?)?;
     let ref_start = rect
         .y()
         .checked_add(y0)?
@@ -259,9 +254,9 @@ fn plane_sad(
 /// `skip_segment_ref`.
 #[cold]
 #[inline(never)]
-fn assign_static_segments(
+fn assign_static_segments<T: ReconSample>(
     map: &mut [u8],
-    source: &SourceFrame,
+    source: [Option<PlaneSlice<'_, T>>; 3],
     ref_frame: &splot_recon::SharedFrame<u16>,
     (sb_cols, sb_rows, sb_size): (usize, usize, usize),
     (qindex, bit_depth, chroma): (u32, BitDepth, ChromaFormatIdc),
@@ -270,9 +265,10 @@ fn assign_static_segments(
     let Some(ref_y) = frame_ref.plane(PlaneId::Y) else {
         return;
     };
-    let src_sizes = source.plane_sizes();
-    let src_planes = source.planes();
-    let (width, height) = (src_sizes[0].width(), src_sizes[0].height());
+    let Some(luma) = source[0] else {
+        return;
+    };
+    let (width, height) = (luma.width(), luma.height());
     let vis = ref_y.visible_size();
     if vis.width() < width || vis.height() < height {
         return;
@@ -286,8 +282,7 @@ fn assign_static_segments(
     let globalmv_thresh = u64::from((q8 / 12).clamp(4, 12));
     let (sub_x_flag, sub_y_flag) = chroma.subsampling();
     let (sub_x, sub_y) = (usize::from(sub_x_flag), usize::from(sub_y_flag));
-    let has_chroma = !chroma.is_monochrome() && src_planes.len() >= 3;
-    let chroma_planes = [(PlaneId::U, 1usize), (PlaneId::V, 2usize)];
+    let chroma_planes = [(PlaneId::U, source[1]), (PlaneId::V, source[2])];
 
     for sb_row in 0..sb_rows {
         let y0 = sb_row * sb_size;
@@ -300,20 +295,19 @@ fn assign_static_segments(
             if pixels == 0 {
                 continue;
             }
-            let Some(sad) = plane_sad(&src_planes[0], width, ref_y, (x0, y0, bw, bh)) else {
+            let Some(sad) = plane_sad(luma, ref_y, (x0, y0, bw, bh)) else {
                 continue;
             };
             let sad_8 = sad >> shift;
             let mut allow_skip =
                 sad == 0 || sad_8.saturating_mul(2) <= pixels.saturating_mul(skip_thresh);
             let mut allow_globalmv = allow_skip || sad_8 <= pixels.saturating_mul(globalmv_thresh);
-            if allow_globalmv && has_chroma {
-                for (plane_id, plane_idx) in chroma_planes {
-                    let Some(ref_c) = frame_ref.plane(plane_id) else {
+            if allow_globalmv {
+                for (plane_id, view) in chroma_planes {
+                    let (Some(samples), Some(ref_c)) = (view, frame_ref.plane(plane_id)) else {
                         continue;
                     };
-                    let c_size = src_sizes[plane_idx];
-                    let (cw, ch) = (c_size.width(), c_size.height());
+                    let (cw, ch) = (samples.width(), samples.height());
                     if cw == 0 || ch == 0 {
                         continue;
                     }
@@ -330,9 +324,7 @@ fn assign_static_segments(
                     if c_pixels == 0 {
                         continue;
                     }
-                    let Some(c_sad) =
-                        plane_sad(&src_planes[plane_idx], cw, ref_c, (cx0, cy0, cbw, cbh))
-                    else {
+                    let Some(c_sad) = plane_sad(samples, ref_c, (cx0, cy0, cbw, cbh)) else {
                         allow_skip = false;
                         allow_globalmv = false;
                         break;

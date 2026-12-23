@@ -75,7 +75,7 @@ fn case() -> impl Strategy<Value = (RdoqBlock<'static>, Vec<i32>, u64)> {
 }
 
 fn run(
-    k: &dyn EncoderKernels,
+    k: &impl EncoderKernels,
     b: &RdoqBlock<'_>,
     coeffs: &[i32],
     lambda: u64,

@@ -13,14 +13,17 @@ use crate::frame::visible_planes;
 use crate::gop::{GopFrame, GopPlanner, GopStep};
 use crate::intra_frame::IntraFrameCoder;
 use crate::preset::{PRESETS, PresetParams};
-use crate::{Config, Encoder, Packet, PixelFormat, Preset, RateControlMode, SourceFrame};
+use crate::{
+    Config, Encoder, Packet, PixelFormat, Preset, RateControlMode, SourceFrame, SourcePlanes,
+};
 use crate::{Result, grain};
 use splot_core::headers::frame::FrameSize;
 use splot_core::types::{ExtendedLayerId, ObuType};
 use splot_decode::{DecodeContext, DecodeOptions, DecodeRuntimeConfig, OperatingPointSelection};
 use splot_parallel::ThreadCount;
 use splot_recon::{
-    BitDepth, DecodedFrame, DecodedFrameInfo, FramePlanes, OutputIndex, Plane, PlaneRect, PlaneSize,
+    BitDepth, DecodedFrame, DecodedFrameInfo, FramePlanes, OutputIndex, Plane, PlaneRect,
+    PlaneSize, ReconSample,
 };
 
 /// Values of presets 6 to 10 that keep the tools and searches those rows give
@@ -206,6 +209,19 @@ pub(crate) fn encode_units(
         packets.push(pkt.data);
     }
     packets
+}
+
+impl SourceFrame {
+    /// The planes widened to `u16`, for tests that read both bit depths.
+    pub(crate) fn samples(&self) -> [Vec<u16>; 3] {
+        fn widen<T: ReconSample>(planes: [(&[T], usize); 3]) -> [Vec<u16>; 3] {
+            planes.map(|(samples, _)| samples.iter().map(|sample| sample.to_u16()).collect())
+        }
+        match self.planes() {
+            SourcePlanes::Eight(planes) => widen(planes),
+            SourcePlanes::Ten(planes) => widen(planes),
+        }
+    }
 }
 
 /// Planes as the decoder's raw output: `u8` samples at 8 bits, little-endian

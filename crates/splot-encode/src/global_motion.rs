@@ -111,17 +111,9 @@ pub(crate) fn estimate(
                 let Some(motion) = lookahead.motion_blocks_only(display, reference) else {
                     continue;
                 };
-                let size = now.plane_sizes()[0];
-                let frames = crate::global_motion_search::LumaPair {
-                    current: &now.planes()[0],
-                    reference: &then.planes()[0],
-                    width: size.width(),
-                    height: size.height(),
-                    bit_depth: now.bit_depth(),
-                };
                 let seed = display ^ reference.rotate_left(32);
                 let model = crate::global_motion_search::estimate(
-                    &frames,
+                    (now, then),
                     (&motion, &intra),
                     ((cols, rows), block),
                     sad_per_bit,

@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use super::super::{ccso, gdf, samples};
+use splot_recon::ReconSample;
+
+use super::super::{bytes, ccso, gdf, samples};
 use super::*;
 
 pub(super) fn register(depth: BitDepth, source: &[u16], prediction: &[u16]) {
     temporal(depth, &source[..256], &prediction[..256]);
+    match depth {
+        BitDepth::Eight => temporal_rows(depth, &bytes(&source[..256])),
+        BitDepth::Ten => temporal_rows(depth, &source[..256]),
+    }
     let (reference, center) = (samples(256, depth, 17), samples(256, depth, 72));
     restoration(depth, &source[..256], &reference, &center);
 }
@@ -46,6 +52,10 @@ fn temporal(depth: BitDepth, source: &[u16], prediction: &[u16]) {
             );
         });
     }
+}
+
+fn temporal_rows<T: ReconSample + PartialEq + Debug>(depth: BitDepth, source: &[T]) {
+    let sample_bytes = size_of::<T>();
     for (suffix, len, base) in [
         ("", 256, 0),
         ("/4", 4, 0),
@@ -61,7 +71,7 @@ fn temporal(depth: BitDepth, source: &[u16], prediction: &[u16]) {
         let initial = || vec![u32::MAX; len + 1];
         let restore = |out: &mut Vec<u32>| out[..len].fill(base);
         let fields = format!(
-            r#""samples":{len},"sample_bytes":2,"output_sample_bytes":4,"guard":{},"initial_sum":{base},"seed":1"#,
+            r#""samples":{len},"sample_bytes":{sample_bytes},"output_sample_bytes":4,"guard":{},"initial_sum":{base},"seed":1"#,
             u32::MAX
         );
         let case = Workload::new(
@@ -74,7 +84,7 @@ fn temporal(depth: BitDepth, source: &[u16], prediction: &[u16]) {
             ),
             || {
                 fingerprint(
-                    row.iter().flat_map(|x| x.to_le_bytes()).chain(
+                    row.iter().flat_map(|x| x.to_u16().to_le_bytes()).chain(
                         initial()
                             .into_iter()
                             .chain([base])
@@ -119,23 +129,23 @@ fn temporal(depth: BitDepth, source: &[u16], prediction: &[u16]) {
     ] {
         let row: Vec<_> = source[..len]
             .iter()
-            .map(|&x| u32::from(x) * count)
+            .map(|x| u32::from(x.to_u16()) * count)
             .collect();
-        let initial = || vec![u16::MAX; len + 1];
+        let initial = || vec![source[0]; len + 1];
         let case = Workload::new(
             depth,
             &format!("tf_normalize{suffix}"),
             "temporal-normalize",
             format_args!(
-                r#""samples":{len},"count":{count},"sample_bytes":4,"output_sample_bytes":2,"guard":{},"pixels_per_call":{len},"seed":1"#,
-                u16::MAX
+                r#""samples":{len},"count":{count},"sample_bytes":4,"output_sample_bytes":{sample_bytes},"guard":{},"pixels_per_call":{len},"seed":1"#,
+                source[0].to_u16()
             ),
             || {
                 fingerprint(
                     row.iter()
                         .copied()
                         .flat_map(u32::to_le_bytes)
-                        .chain(initial().into_iter().flat_map(u16::to_le_bytes)),
+                        .chain(initial().iter().flat_map(|x| x.to_u16().to_le_bytes())),
                 )
             },
         );

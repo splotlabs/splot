@@ -92,7 +92,7 @@ fn luma_psnr(sources: &[SourceFrame], decoded: &[u8], cfg: &Config) -> f64 {
     assert_eq!(decoded.len(), sources.len() * frame_bytes);
     let mut sse = 0.0f64;
     for (src, chunk) in sources.iter().zip(decoded.chunks_exact(frame_bytes)) {
-        let y_src = &src.planes()[0];
+        let y_src = &src.samples()[0];
         for (i, &orig) in y_src.iter().enumerate() {
             let rec = match cfg.bit_depth {
                 BitDepth::Eight => u16::from(chunk[i]),

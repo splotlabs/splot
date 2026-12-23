@@ -41,9 +41,9 @@ use std::cell::OnceCell;
 use std::sync::Arc;
 
 use splot_parallel::WorkerPool;
-use splot_recon::BitDepth;
+use splot_recon::{BitDepth, PlaneSlice, ReconSample};
 
-use crate::frame::SourceFrame;
+use crate::frame::{PlaneStorage, SourceFrame, SourcePlanes};
 use crate::gop::GopFrame;
 use crate::hme::{self, FrameMotion, SB};
 use crate::kernels::motion::Motion;
@@ -139,16 +139,24 @@ pub(crate) fn filter_frame(
     if neighbours.is_empty() {
         return None;
     }
-    let (planes, luma_sse) = filter(
-        centre,
-        &neighbours,
-        decay(noise, qindex, strength),
-        subsampling,
-        pool,
-    );
-    let size = centre.plane_sizes()[0];
+    let shift = 2 * u32::from(centre.bit_depth().bits() - 8);
+    let scale = (decay(noise, qindex, strength), shift);
+    let (planes, luma_sse) = match centre.planes() {
+        SourcePlanes::Eight(planes) => {
+            let views = centre.views(planes);
+            let (planes, sse) = filter(views, &neighbours, scale, subsampling, pool)?;
+            (PlaneStorage::Eight(planes), sse)
+        }
+        SourcePlanes::Ten(planes) => {
+            let views = centre.views(planes);
+            let (planes, sse) = filter(views, &neighbours, scale, subsampling, pool)?;
+            (PlaneStorage::Ten(planes), sse)
+        }
+    };
+    let sizes = centre.plane_sizes();
+    let size = sizes[0];
     let mse = luma_sse * 16 / (size.width() * size.height()) as u64;
-    (mse * KEEP_DIVISOR <= u64::from(qindex).pow(2)).then(|| centre.with_planes(planes))
+    (mse * KEEP_DIVISOR <= u64::from(qindex).pow(2)).then(|| centre.with_planes(sizes, planes))
 }
 
 /// The mean squared frame difference, in 1/16, that the lower quartile of the
@@ -185,82 +193,82 @@ fn decay(noise: u32, qindex: u16, strength: u8) -> u32 {
     u32::try_from(value.max(1)).unwrap_or(u32::MAX)
 }
 
-/// The filtered planes of `centre` and their luma SSE against it.
-fn filter(
-    centre: &SourceFrame,
+/// The planes that a frame has.
+type Views<'a, T> = [Option<PlaneSlice<'a, T>>; 3];
+
+/// The filtered planes of `centre` and their luma SSE against it on the 8-bit
+/// scale; `None` if a neighbour has another sample type. `scale` is the weight
+/// decay and the shift of squared errors to 8 bits.
+fn filter<T: ReconSample>(
+    centre: Views<'_, T>,
     neighbours: &[Neighbour<'_>],
-    decay: u32,
+    scale: (u32, u32),
     subsampling: [u8; 2],
     pool: Option<&WorkerPool>,
-) -> ([Vec<u16>; 3], u64) {
-    let sizes = centre.plane_sizes();
-    let mut planes: [Vec<u16>; 3] = core::array::from_fn(|p| {
-        sizes
-            .get(p)
-            .map_or(Vec::new(), |s| vec![0; s.width() * s.height()])
+) -> Option<([Vec<T>; 3], u64)> {
+    let neighbours: Vec<(Views<'_, T>, &FrameMotion)> = neighbours
+        .iter()
+        .map(|n| Some((n.frame.views(n.frame.planes_of()?), &*n.motion)))
+        .collect::<Option<_>>()?;
+    let height = centre[0]?.height();
+    let mut planes: [Vec<T>; 3] = centre.map(|view| {
+        view.map_or(Vec::new(), |plane| {
+            vec![T::default(); plane.width() * plane.height()]
+        })
     });
-    let mut rests: [&mut [u16]; 3] = planes.each_mut().map(Vec::as_mut_slice);
+    let mut rests: [&mut [T]; 3] = planes.each_mut().map(Vec::as_mut_slice);
     let mut strips = Vec::new();
-    for by in 0..sizes[0].height().div_ceil(SB) {
-        let strip: [&mut [u16]; 3] = core::array::from_fn(|p| {
+    for by in 0..height.div_ceil(SB) {
+        let strip: [&mut [T]; 3] = core::array::from_fn(|p| {
             let rest = core::mem::take(&mut rests[p]);
-            let Some(size) = sizes.get(p) else {
+            let Some(plane) = centre[p] else {
                 return rest;
             };
             let sy = if p == 0 { 0 } else { subsampling[1] };
-            let rows = (((by + 1) * SB) >> sy).min(size.height()) - ((by * SB) >> sy);
-            let (strip, after) = rest.split_at_mut(rows * size.width());
+            let rows = (((by + 1) * SB) >> sy).min(plane.height()) - ((by * SB) >> sy);
+            let (strip, after) = rest.split_at_mut(rows * plane.width());
             rests[p] = after;
             strip
         });
         strips.push((by, strip));
     }
-    let row = |(by, mut out): (usize, [&mut [u16]; 3])| {
-        filter_row(centre, neighbours, decay, subsampling, by, &mut out)
+    let row = |(by, mut out): (usize, [&mut [T]; 3])| {
+        filter_row(centre, &neighbours, scale, subsampling, by, &mut out)
     };
     let sse = match pool {
         Some(pool) => pool.sum_u64(strips, row),
         None => strips.into_iter().map(row).sum(),
     };
-    (planes, sse)
-}
-
-/// One plane of a frame: samples, width and height.
-type PlaneRef<'a> = (&'a [u16], usize, usize);
-
-/// The planes of `frame` with their sizes.
-fn plane_ref(frame: &SourceFrame, plane: usize) -> PlaneRef<'_> {
-    let size = frame.plane_sizes()[plane];
-    (
-        frame.planes()[plane].as_slice(),
-        size.width(),
-        size.height(),
-    )
+    Some((planes, sse))
 }
 
 /// Writes the filtered rows of block row `by` of each plane into `out`;
 /// returns their luma SSE.
-fn filter_row(
-    centre: &SourceFrame,
-    neighbours: &[Neighbour<'_>],
-    decay: u32,
+fn filter_row<T: ReconSample>(
+    centre: Views<'_, T>,
+    neighbours: &[(Views<'_, T>, &FrameMotion)],
+    (decay, shift): (u32, u32),
     subsampling: [u8; 2],
     by: usize,
-    out: &mut [&mut [u16]; 3],
+    out: &mut [&mut [T]; 3],
 ) -> u64 {
-    let plane_count = centre.plane_sizes().len();
-    let shift = 2 * u32::from(centre.bit_depth().bits() - 8);
-    let cols = centre.plane_sizes()[0].width().div_ceil(SB);
-    let (mut own, mut pred) = (vec![0u16; SB * SB], vec![0u16; SB * SB]);
+    let Some(luma) = centre[0] else {
+        return 0;
+    };
+    let cols = luma.width().div_ceil(SB);
+    let mut own = vec![T::default(); SB * SB];
+    let mut pred = own.clone();
     let mut accum = vec![0u32; SB * SB];
     let mut weights = vec![[0u32; QUADRANTS]; neighbours.len()];
     let mut vectors = vec![[None; QUADRANTS]; neighbours.len()];
     for bx in 0..cols {
         for (slot, neighbour) in vectors.iter_mut().zip(neighbours) {
-            *slot = quadrant_vectors(&neighbour.motion, (bx, by));
+            *slot = quadrant_vectors(neighbour.1, (bx, by));
         }
-        for p in 0..plane_count {
-            let (samples, width, height) = plane_ref(centre, p);
+        for (p, view) in centre.into_iter().enumerate() {
+            let Some(plane) = view else {
+                break;
+            };
             let (sx, sy) = if p == 0 {
                 (0, 0)
             } else {
@@ -269,12 +277,14 @@ fn filter_row(
             let (bw, bh, qw, qh) = (SB >> sx, SB >> sy, QUAD >> sx, QUAD >> sy);
             let (x0, y0) = ((bx * SB) >> sx, (by * SB) >> sy);
             let at = (x0 as isize, y0 as isize);
-            fetch((samples, width, height), at, (bw, bh), &mut own);
+            fetch(plane, at, (bw, bh), &mut own);
             accum[..bw * bh].fill(0);
             kernels().tf_accumulate(&own[..bw * bh], MAX_WEIGHT, &mut accum);
             let mut counts = [MAX_WEIGHT; QUADRANTS];
             for (n, vectors) in vectors.iter().enumerate() {
-                let neighbour_plane = plane_ref(neighbours[n].frame, p);
+                let Some(neighbour_plane) = neighbours[n].0[p] else {
+                    continue;
+                };
                 for (q, vector) in vectors.iter().enumerate() {
                     let mv = vector.map_or([0, 0], |(mv, _)| mv);
                     let round = |v: i16, s: u8| (isize::from(v) + isize::from(s)) >> s;
@@ -301,6 +311,7 @@ fn filter_row(
                     }
                 }
             }
+            let width = plane.width();
             for row in 0..out[p].len() / width {
                 let line = &mut out[p][row * width..][..width];
                 for (q, &count) in counts.iter().enumerate().skip(row / qh * GRID).take(GRID) {
@@ -315,13 +326,10 @@ fn filter_row(
             }
         }
     }
-    let (luma, width, _) = plane_ref(centre, 0);
     let sse = out[0]
-        .chunks(width)
+        .chunks(luma.width())
         .enumerate()
-        .map(|(row, filtered)| {
-            kernels().sse_row(filtered, &luma[(by * SB + row) * width..][..width])
-        })
+        .map(|(row, filtered)| kernels().sse_row(filtered, luma.row(by * SB + row)))
         .sum::<u64>();
     sse >> shift
 }
@@ -357,9 +365,9 @@ fn quadrant_vectors(
 /// The weight of each quadrant of the luma prediction `pred` of the block
 /// `own` (both 64x64, stride [`SB`]), at the `vectors` of
 /// [`quadrant_vectors`] and `decay`; `shift` scales squared errors to 8 bits.
-fn quadrant_weights(
-    own: &[u16],
-    pred: &[u16],
+fn quadrant_weights<T: ReconSample>(
+    own: &[T],
+    pred: &[T],
     vectors: &[Option<([i16; 2], u32)>; QUADRANTS],
     decay: u32,
     shift: u32,
@@ -393,27 +401,32 @@ fn quadrant_weights(
 
 /// Copies the `w x h` block of `plane` at `at`, replicating its edge
 /// samples, into `out` rows of `w`.
-fn fetch(plane: PlaneRef<'_>, at: (isize, isize), (w, h): (usize, usize), out: &mut [u16]) {
+fn fetch<T: ReconSample>(
+    plane: PlaneSlice<'_, T>,
+    at: (isize, isize),
+    (w, h): (usize, usize),
+    out: &mut [T],
+) {
     fetch_rows(plane, at, (w, h), w, out);
 }
 
 /// [`fetch`] into `out` rows of `stride`.
-fn fetch_rows(
-    (samples, width, height): PlaneRef<'_>,
+fn fetch_rows<T: ReconSample>(
+    plane: PlaneSlice<'_, T>,
     (x, y): (isize, isize),
     (w, h): (usize, usize),
     stride: usize,
-    out: &mut [u16],
+    out: &mut [T],
 ) {
-    let clamp = |v: isize, extent: usize| v.clamp(0, extent as isize - 1) as usize;
+    let width = plane.width();
     for row in 0..h {
-        let line = &samples[clamp(y + row as isize, height) * width..][..width];
+        let line = plane.row((y + row as isize).max(0) as usize);
         let dst = &mut out[row * stride..][..w];
         match usize::try_from(x) {
             Ok(left) if left + w <= width => dst.copy_from_slice(&line[left..left + w]),
             _ => {
                 for (col, sample) in dst.iter_mut().enumerate() {
-                    *sample = line[clamp(x + col as isize, width)];
+                    *sample = line[(x + col as isize).clamp(0, width as isize - 1) as usize];
                 }
             }
         }

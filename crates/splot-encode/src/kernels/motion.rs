@@ -469,25 +469,32 @@ fn box_mean_u8<S: Simd>(top: u8x32<S>, bottom: u8x32<S>) -> u8x16<S> {
     lo.narrow(hi)
 }
 
+/// Loads the samples of `row` from `x`; its last sample fills the lanes past the end.
 #[inline]
-fn load_extended<S: Simd>(simd: S, row: &[u16], x: usize) -> u16x16<S> {
+fn load_extended<T: Copy, V>(row: &[T], x: usize, load: impl Fn(&[T; 16]) -> V) -> V {
     let src = &row[x.min(row.len())..];
-    if src.len() >= 16 {
-        u16x16::from_slice(simd, &src[..16])
+    if let Some(group) = src.first_chunk() {
+        load(group)
     } else {
         let mut buf = [row[row.len() - 1]; 16];
         buf[..src.len()].copy_from_slice(src);
-        u16x16::load_array_ref(simd, &buf)
+        load(&buf)
     }
 }
 
 #[inline]
-fn luma16<S: Simd>(simd: S, row: &[u16], x: usize, shift: u32) -> u8x16<S> {
-    let (lo, hi) = (load_extended(simd, row, x) >> shift).split();
+fn luma16<S: Simd, T: ReconSample>(simd: S, row: &[T], x: usize, shift: u32) -> u8x16<S> {
+    if shift == 0
+        && let Some(bytes) = T::u8_slice(row)
+    {
+        return load_extended(bytes, x, |group| u8x16::load_array_ref(simd, group));
+    }
+    let (lo, hi) = (load_extended(row, x, |group| T::lanes(simd, group)) >> shift).split();
     lo.narrow(hi)
 }
 
-pub(crate) fn luma_row(row: &[u16], shift: u32, out: &mut [u8]) {
+/// `row >> shift`, which must fit 8 bits, extended by its last sample.
+pub(crate) fn luma_row<T: ReconSample>(row: &[T], shift: u32, out: &mut [u8]) {
     debug_assert!(out.len().is_multiple_of(16));
     super::encode_simd!(simd => {
         for (i, dst) in out.chunks_exact_mut(16).enumerate() {
@@ -496,10 +503,11 @@ pub(crate) fn luma_row(row: &[u16], shift: u32, out: &mut [u8]) {
     });
 }
 
-pub(crate) fn half_luma_row(top: &[u16], bottom: &[u16], shift: u32, out: &mut [u8]) {
+/// Rounded 2×2 means of the [`luma_row`] of `top` and of `bottom`.
+pub(crate) fn half_luma_row<T: ReconSample>(top: &[T], bottom: &[T], shift: u32, out: &mut [u8]) {
     debug_assert!(out.len().is_multiple_of(16));
     super::encode_simd!(simd => {
-        let load = |row: &[u16], x| {
+        let load = |row: &[T], x| {
             luma16(simd, row, x, shift).combine(luma16(simd, row, x + 16, shift))
         };
         for (i, dst) in out.chunks_exact_mut(16).enumerate() {
@@ -513,7 +521,8 @@ pub(crate) fn half_luma_row(top: &[u16], bottom: &[u16], shift: u32, out: &mut [
 pub(crate) fn rounded_half_row(top: &[u16], bottom: &[u16], out: &mut [u16]) {
     super::encode_simd!(simd => {
         for ((a, b), dst) in top.chunks(16).zip(bottom.chunks(16)).zip(out.chunks_mut(8)) {
-            let means = box_mean(load_extended(simd, a, 0), load_extended(simd, b, 0), |x, y| x + y);
+            let load = |row| load_extended(row, 0, |group| u16x16::load_array_ref(simd, group));
+            let means = box_mean(load(a), load(b), |x, y| x + y);
             if dst.len() == 8 {
                 means.store_slice(dst);
             } else {
@@ -525,10 +534,41 @@ pub(crate) fn rounded_half_row(top: &[u16], bottom: &[u16], out: &mut [u16]) {
 
 #[cfg(test)]
 mod tests {
-    use crate::kernels::{GUARDS, tail_lengths, test_samples};
+    use crate::kernels::{GUARDS, bytes, tail_lengths, test_samples};
     use proptest::prelude::*;
 
     use super::*;
+
+    /// Every row length around the vectors, both depths, an 8-bit row as
+    /// `u8` and as `u16`, and an output past the last sample.
+    #[test]
+    fn luma_rows_match_scalar() {
+        for (bits, shift) in [(8, 0), (10, 2)] {
+            for len in 1..=100 {
+                let [top, bottom] = [5, 6].map(|seed| test_samples(len, bits, seed));
+                let at = |row: &[u16], x: usize| row[x.min(len - 1)] >> shift;
+                let full: Vec<u8> = (0..112).map(|x| at(&top, x) as u8).collect();
+                let half: Vec<u8> = (0..64)
+                    .map(|x| {
+                        let pair = |row| at(row, 2 * x) + at(row, 2 * x + 1);
+                        ((pair(&top) + pair(&bottom) + 2) >> 2) as u8
+                    })
+                    .collect();
+                let mut out = [0; 112];
+                luma_row(&top, shift, &mut out);
+                assert_eq!(out[..], full, "{bits}-bit, {len}");
+                half_luma_row(&top, &bottom, shift, &mut out[..64]);
+                assert_eq!(out[..64], half, "{bits}-bit, {len}");
+                if bits == 8 {
+                    let (top, bottom) = (bytes(&top), bytes(&bottom));
+                    luma_row(&top, shift, &mut out);
+                    assert_eq!(out[..], full, "bytes, {len}");
+                    half_luma_row(&top, &bottom, shift, &mut out[..64]);
+                    assert_eq!(out[..64], half, "bytes, {len}");
+                }
+            }
+        }
+    }
 
     proptest! {
         /// Different source and reference samples and strides, grids up to

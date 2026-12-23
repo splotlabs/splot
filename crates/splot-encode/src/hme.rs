@@ -21,10 +21,11 @@
 
 use splot_parallel::WorkerPool;
 
-use crate::frame::SourceFrame;
+use crate::frame::{SourceFrame, SourcePlanes};
 use crate::kernels::kernels;
 use crate::kernels::motion::{Motion, WAYS, half_luma_row, luma_row, sad8x8};
 use crate::preset::PresetParams;
+use splot_recon::{PlaneSize, ReconSample};
 
 /// The side of a superblock, the unit of the search, in full samples.
 pub(crate) const SB: usize = 64;
@@ -217,9 +218,15 @@ pub(crate) fn best_near(
 /// covering whole superblocks.
 pub(crate) fn full_level(frame: &SourceFrame) -> Plane {
     let size = frame.plane_sizes()[0];
-    let (width, height) = (size.width(), size.height());
-    let luma = &frame.planes()[0];
     let shift = u32::from(frame.bit_depth().bits() - 8);
+    match frame.planes() {
+        SourcePlanes::Eight([(luma, _), ..]) => full_plane(luma, size, shift),
+        SourcePlanes::Ten([(luma, _), ..]) => full_plane(luma, size, shift),
+    }
+}
+
+fn full_plane<T: ReconSample>(luma: &[T], size: PlaneSize, shift: u32) -> Plane {
+    let (width, height) = (size.width(), size.height());
     Plane::build(
         width.div_ceil(SB) * SB,
         height.div_ceil(SB) * SB,
@@ -227,6 +234,21 @@ pub(crate) fn full_level(frame: &SourceFrame) -> Plane {
         |y, out| {
             let row = &luma[y.min(height - 1) * width..][..width];
             luma_row(row, shift, out);
+        },
+    )
+}
+
+/// The half level of [`full_plane`] without the full one.
+fn half_plane<T: ReconSample>(luma: &[T], size: PlaneSize, shift: u32) -> Plane {
+    let (width, height) = (size.width(), size.height());
+    Plane::build(
+        width.div_ceil(SB) * SB / 2,
+        height.div_ceil(SB) * SB / 2,
+        PAD / 2,
+        |y, out| {
+            let r0 = &luma[(2 * y).min(height - 1) * width..][..width];
+            let r1 = &luma[(2 * y + 1).min(height - 1) * width..][..width];
+            half_luma_row(r0, r1, shift, out);
         },
     )
 }
@@ -248,17 +270,11 @@ impl Pyramid {
     /// constructing a padded full-resolution `Plane`.
     pub(crate) fn from_source(frame: &SourceFrame) -> Self {
         let size = frame.plane_sizes()[0];
-        let (width, height) = (size.width(), size.height());
-        let luma = &frame.planes()[0];
         let shift = u32::from(frame.bit_depth().bits() - 8);
-        let full_w = width.div_ceil(SB) * SB;
-        let full_h = height.div_ceil(SB) * SB;
-        let half = Plane::build(full_w / 2, full_h / 2, PAD / 2, |y, out| {
-            let r0 = &luma[(2 * y).min(height - 1) * width..][..width];
-            let r1 = &luma[(2 * y + 1).min(height - 1) * width..][..width];
-            half_luma_row(r0, r1, shift, out);
-        });
-        Self::from_half(half)
+        Self::from_half(match frame.planes() {
+            SourcePlanes::Eight([(luma, _), ..]) => half_plane(luma, size, shift),
+            SourcePlanes::Ten([(luma, _), ..]) => half_plane(luma, size, shift),
+        })
     }
 
     fn from_half(half: Plane) -> Self {
@@ -693,7 +709,7 @@ pub(crate) mod tests {
         ten.bit_depth = BitDepth::Ten;
         let source = frame(&eight, 0, 0, 0);
         let planes = core::array::from_fn(|plane| {
-            let samples = &source.planes()[plane];
+            let samples = &source.samples()[plane];
             samples
                 .iter()
                 .enumerate()
