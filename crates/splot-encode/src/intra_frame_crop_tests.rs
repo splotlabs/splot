@@ -8,7 +8,7 @@ use splot_core::headers::sequence::CroppingWindow;
 
 /// The left and top offsets fall on a chroma sample (§ 6.17.4.4); the odd
 /// width and height give a chroma window of `(w + subX) >> subX` samples.
-const WINDOW: CroppingWindow = CroppingWindow {
+pub(super) const WINDOW: CroppingWindow = CroppingWindow {
     left: 4,
     right: 5,
     top: 2,
@@ -17,7 +17,7 @@ const WINDOW: CroppingWindow = CroppingWindow {
 
 /// `recon`, whole frames of `config` in display order, cut to `window` as
 /// § 7.21.2 outputs them.
-fn cropped(config: &Config, recon: &[u8], window: CroppingWindow) -> Vec<u8> {
+pub(super) fn cropped(config: &Config, recon: &[u8], window: CroppingWindow) -> Vec<u8> {
     let bytes = if config.bit_depth == BitDepth::Eight {
         1
     } else {

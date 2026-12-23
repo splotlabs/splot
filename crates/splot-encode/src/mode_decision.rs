@@ -352,7 +352,7 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         let candidates = if planes == ALL
             && !self.estimate
             && self.preset.tcq_type_trellis
-            && self.preset.tx_type_depth >= 2
+            && self.preset.tx_type_depth.at(self.coder.context) >= 2
             && !self.syntax.dpcm_allowed()
             && !md_cache::screen_tools_enabled(self.preset)
             && md_cache::staged_md_active(self.preset, self.coder.context)
@@ -375,7 +375,7 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         } else {
             candidates
         };
-        let candidate = self.preset.full_trials == 0;
+        let candidate = self.preset.full_trials.at(self.coder.context) == 0;
         let mut best: Option<(u128, LeafChoice)> = None;
         let traced = self.coder.trace.as_ref().map_or(0, SearchTrace::len);
         let mut winner = 0;
@@ -406,7 +406,7 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         planes: Range<usize>,
         start: &SyntaxSnapshot,
     ) -> Result<Vec<LeafChoice>> {
-        let keep = match self.preset.full_trials {
+        let keep = match self.preset.full_trials.at(self.coder.context) {
             u8::MAX => usize::MAX,
             keep => usize::from(keep),
         };
@@ -444,7 +444,7 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         planes: Range<usize>,
         start: &SyntaxSnapshot,
     ) -> Result<u128> {
-        let candidate = self.preset.full_trials == 0;
+        let candidate = self.preset.full_trials.at(self.coder.context) == 0;
         self.staged_trial_cost(leaf, choice, planes, start, candidate)
     }
 
