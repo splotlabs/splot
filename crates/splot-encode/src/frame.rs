@@ -213,14 +213,16 @@ impl SourceFrame {
         }
     }
 
-    /// [`SourceFrame::planes`] if the samples have type `T`, for a stage that
-    /// reads this frame together with a frame of that type.
+    /// [`SourceFrame::planes`] for a stage that reads this frame together with
+    /// a frame of samples `T`. All frames of one encoder have one bit depth.
     pub(crate) fn planes_of<T: ReconSample>(&self) -> Option<[(&[T], usize); 3]> {
         let planes: &dyn Any = match &self.planes {
             PlaneStorage::Eight(planes) => planes,
             PlaneStorage::Ten(planes) => planes,
         };
-        planes.downcast_ref().map(|planes| self.strided(planes))
+        let planes = planes.downcast_ref();
+        debug_assert!(planes.is_some(), "frames of two bit depths");
+        planes.map(|planes| self.strided(planes))
     }
 
     fn strided<'a, T>(&self, planes: &'a [Vec<T>; 3]) -> [(&'a [T], usize); 3] {

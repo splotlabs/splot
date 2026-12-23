@@ -343,12 +343,7 @@ impl MotionSearch {
         )))
     }
 
-    #[cfg(feature = "search-observer")]
-    pub(crate) fn has_hash_index(&self) -> bool {
-        self.hash_index.is_some()
-    }
-
-    #[cfg(any(test, feature = "search-observer"))]
+    #[cfg(test)]
     pub(crate) fn max_pyramid_level(&self) -> usize {
         self.source.max_level()
     }

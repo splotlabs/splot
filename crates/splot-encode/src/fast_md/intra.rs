@@ -183,8 +183,6 @@ pub(super) fn try_intrabc_leaf(
     let checker = syntax.intrabc_checker(leaf)?;
     let (luma, stride, ..) = coder.source.luma();
     let rect = (leaf.col4() * 4, leaf.row4() * 4, w, h);
-    #[cfg(feature = "search-observer")]
-    coder.work.add(crate::study::Metric::IbcSearch, 1);
     let ([row, col], sse) = search.search(
         (luma, stride),
         rect,
@@ -244,12 +242,9 @@ pub(super) fn maybe_pick_screen_intra(
     let allow_pal_here = inputs.level < 2
         || (!syntax.inter_frame() && w.max(h) <= 64)
         || (w.max(h) <= 32 && best_satd > (area >> 1));
-    let try_palette = inputs.preset.palette && allow_pal_here && syntax.palette_allowed(leaf);
-    #[cfg(feature = "search-observer")]
-    if try_palette {
-        coder.work.add(crate::study::Metric::PaletteSearch, 1);
-    }
-    if try_palette
+    if inputs.preset.palette
+        && allow_pal_here
+        && syntax.palette_allowed(leaf)
         && let Ok(distinct) = coder.palette.count(coder.source, leaf)
         && distinct >= 2
     {

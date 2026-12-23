@@ -413,19 +413,14 @@ fn warp_search_keeps_the_cheapest_models_under_the_bar() {
         writer
             .search_superblock(|syntax, root| {
                 let leaf = syntax.leaf(root)?;
-                let search = |syntax: &mut _, beat, keep| {
-                    crate::warp::search(
+                for keep in [1, 2] {
+                    let warps = crate::warp::search(
                         syntax,
                         &motion,
                         &leaf,
-                        (0, MotionVector::default(), beat),
+                        (0, MotionVector::default(), u64::MAX),
                         keep,
-                        #[cfg(feature = "search-observer")]
-                        &residual.work,
-                    )
-                };
-                for keep in [1, 2] {
-                    let warps = search(syntax, u64::MAX, keep)?;
+                    )?;
                     assert!(warps.len() <= keep);
                     assert!(warps.windows(2).all(|pair| pair[0].0 <= pair[1].0));
                     found += warps.len();
@@ -440,11 +435,23 @@ fn warp_search_keeps_the_cheapest_models_under_the_bar() {
                         assert_eq!(cost, coded, "{warp:?}");
                     }
                     if let Some(&(cost, _)) = warps.first() {
-                        let under = search(syntax, cost + 1, keep)?;
+                        let under = crate::warp::search(
+                            syntax,
+                            &motion,
+                            &leaf,
+                            (0, MotionVector::default(), cost + 1),
+                            keep,
+                        )?;
                         assert!(!under.is_empty() && under.iter().all(|&(c, _)| c <= cost));
                     }
                 }
-                let none = search(syntax, 0, 2)?;
+                let none = crate::warp::search(
+                    syntax,
+                    &motion,
+                    &leaf,
+                    (0, MotionVector::default(), 0),
+                    2,
+                )?;
                 assert!(none.is_empty());
                 Ok(PartitionTree::Leaf(LeafChoice::DC))
             })
