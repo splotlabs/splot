@@ -1528,13 +1528,14 @@ fn screen_fast_partition_retains_preferred_nsq_and_boundary_fallback() {
 /// `fast_partition` level 2 merges the coded quadrants of a square into the
 /// halves of `HORZ` and `VERT` without a leaf search of a half, except where a
 /// half cannot code the choices of its quadrants, and only in key frames and
-/// frames with `leaf_refine`.
+/// frames with `leaf_refine`. `VERT` codes nothing when `NONE` of the square
+/// costs less than the quadrants.
 #[test]
 fn quadrants_merge_into_the_cheaper_halves() {
     use crate::rd::partition::{Levels, search_guided};
     type Case = (
         &'static str,
-        [u64; 2],
+        [u64; 3],
         FrameKind,
         bool,
         Vec<(u32, u32)>,
@@ -1545,11 +1546,28 @@ fn quadrants_merge_into_the_cheaper_halves() {
     const COLUMNS: [Rect; 2] = [(0, 0, 4, 5), (16, 0, 4, 5)];
     const QUADRANTS: [Rect; 4] = [(0, 0, 4, 4), (16, 0, 4, 4), (0, 16, 4, 4), (16, 16, 4, 4)];
     let (key, leaf) = (FrameKind::Key, FrameKind::Leaf);
-    let cases: [Case; 6] = [
-        ("rows win", [150, 180], key, false, vec![], ROWS.into(), 0),
+    let cases: [Case; 7] = [
+        (
+            "square wins",
+            [150, 250, 10],
+            key,
+            false,
+            vec![],
+            vec![(0, 0, 5, 5)],
+            0,
+        ),
+        (
+            "rows win",
+            [1000, 150, 180],
+            key,
+            false,
+            vec![],
+            ROWS.into(),
+            0,
+        ),
         (
             "columns win",
-            [180, 150],
+            [1000, 180, 150],
             key,
             false,
             vec![],
@@ -1558,7 +1576,7 @@ fn quadrants_merge_into_the_cheaper_halves() {
         ),
         (
             "quadrants win",
-            [250, 250],
+            [1000, 250, 250],
             key,
             false,
             vec![],
@@ -1567,7 +1585,7 @@ fn quadrants_merge_into_the_cheaper_halves() {
         ),
         (
             "no choice codes",
-            [150, 250],
+            [1000, 150, 250],
             key,
             false,
             vec![(5, 4)],
@@ -1576,7 +1594,7 @@ fn quadrants_merge_into_the_cheaper_halves() {
         ),
         (
             "refined frame",
-            [150, 180],
+            [1000, 150, 180],
             leaf,
             true,
             vec![],
@@ -1585,7 +1603,7 @@ fn quadrants_merge_into_the_cheaper_halves() {
         ),
         (
             "frame without refinement",
-            [150, 180],
+            [1000, 150, 180],
             leaf,
             false,
             vec![],
@@ -1600,7 +1618,7 @@ fn quadrants_merge_into_the_cheaper_halves() {
         floors: Vec::new(),
         window: 2,
     };
-    for (name, [row, column], frame, leaf_refine, refused, expected, searched) in cases {
+    for (name, [square, row, column], frame, leaf_refine, refused, expected, searched) in cases {
         let preset = PresetParams {
             fast_partition: crate::preset::Levels::all(2),
             leaf_refine: crate::preset::Levels::all(leaf_refine),
@@ -1610,7 +1628,7 @@ fn quadrants_merge_into_the_cheaper_halves() {
         };
         let cost = |(.., w, h): Rect| RdCost {
             distortion: match (w, h) {
-                (5, 5) => 1000,
+                (5, 5) => square,
                 (5, 4) => row,
                 (4, 5) => column,
                 _ => 100,
