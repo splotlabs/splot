@@ -85,11 +85,11 @@ fn avm_decodes_cfl_filters_like_splot() {
     }
 }
 
-/// A coarser quantizer never makes the key frame of a text page larger: the
-/// first pass knows that small leaves copy earlier glyphs, so it does not
-/// merge them into large leaves with a residual.
+/// The key frame of a text page keeps its small leaves at coarse quantizers:
+/// the first pass knows that they copy earlier glyphs, so it does not merge
+/// them into large leaves with a residual.
 #[test]
-fn text_key_frame_size_falls_with_the_quantizer() {
+fn text_key_frame_keeps_small_leaves_at_coarse_quantizers() {
     let config = config(256, 128, BitDepth::Eight, 6, 90);
     let random = |seed: usize| (seed as u32 + 1).wrapping_mul(2_654_435_761) >> 13;
     let glyph = |x: usize, y: usize| {
@@ -105,16 +105,19 @@ fn text_key_frame_size_falls_with_the_quantizer() {
     ];
     let page = SourceFrame::new(&config, 0, planes).unwrap();
     let plan = crate::gop::plan(0, config.keyint);
-    let sizes = [128, 160, 176, 192].map(|qindex| {
+    for qindex in [160, 176, 192] {
         let mut coder =
             IntraFrameCoder::with_preset(&config, &crate::preset::SCREEN_PRESETS[6]).unwrap();
         let coded = coder.encode_frame(&page, &plan, qindex).unwrap();
-        coded.temporal_unit.len()
-    });
-    assert!(
-        sizes.is_sorted_by(|fine, coarse| fine >= coarse),
-        "{sizes:?}"
-    );
+        let sizes = super::restriction::block_sizes(&[coded.temporal_unit]);
+        let areas = sizes.iter().map(|(w, h)| w * h);
+        let large: usize = areas.clone().filter(|&area| area > 16 * 16).sum();
+        let total: usize = areas.sum();
+        assert!(
+            large * 10 < total,
+            "qindex {qindex}: {large} of {total} samples in leaves above 16x16"
+        );
+    }
 }
 
 /// Preset 9, fast enough for debug tests, with `set` applied.
