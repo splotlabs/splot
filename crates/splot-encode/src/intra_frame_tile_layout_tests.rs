@@ -190,45 +190,34 @@ fn the_auto_layout_codes_up_to_four_tiles_by_frame_size() {
 }
 
 /// The first frame selects the automatic layout: natural content codes its two
-/// tiles in two tile groups and drawn text codes one tile, with the same bytes
-/// on 1, 2 and 8 threads. The natural stream decodes to the encoder recon.
+/// tiles in two tile groups and drawn text codes one tile. Both streams decode
+/// to the encoder recon and code the same bytes on 1, 2 and 8 threads.
 #[test]
 fn the_auto_layout_follows_the_first_frame_and_fills_tile_groups() {
-    let config = |threads: usize| {
+    let stream = |frame: fn(&Config, u32) -> SourceFrame, threads: usize| {
         let mut config = config(640, 416, BitDepth::Eight, 8, 150);
         config.tile_groups = core::num::NonZeroU32::new(4).unwrap();
         config.threads = splot_parallel::ThreadCount::from(threads);
-        config
-    };
-    let stream = |frame: fn(&Config, u32) -> SourceFrame, threads| {
-        let config = config(threads);
-        let mut encoder = Encoder::new(config.clone()).unwrap();
-        for index in 0..3 {
-            encoder.send_frame(frame(&config, index)).unwrap();
-        }
-        encoder.flush().unwrap();
-        let mut units = Vec::new();
-        while let Some(packet) = encoder.receive_packet().unwrap() {
-            units.extend(packet.data);
-        }
-        units
+        let frames = (0..3).map(|index| frame(&config, index));
+        let (units, recon) = crate::test_support::encode_base_layer(&config, frames);
+        (units.concat(), recon.concat())
     };
     let text = super::intra_tools::screen_frame;
     for (frame, tiles) in [(panning_frame as fn(&Config, u32) -> _, 2), (text, 1)] {
-        let units = stream(frame, 1);
+        let (units, recon) = stream(frame, 1);
         let groups = super::tile_group::groups_per_frame(&units);
         assert!(
             groups.len() >= 3 && groups.iter().all(|&n| n == tiles),
             "{tiles} tiles: {groups:?}"
         );
+        assert_same_samples(&decode(&units), &recon, &format!("{tiles} tiles"));
         for threads in [2, 8] {
-            assert!(stream(frame, threads) == units, "{tiles} tiles: {threads}");
+            assert!(
+                stream(frame, threads).0 == units,
+                "{tiles} tiles: {threads}"
+            );
         }
     }
-    let config = config(1);
-    let (units, recon) = encode_frames(&config, (0..3).map(|index| panning_frame(&config, index)));
-    assert!(units.concat() == stream(panning_frame, 1));
-    assert_same_samples(&decode(&units.concat()), &recon, "two automatic tiles");
 }
 
 /// The encoder refuses explicit sizes that end beyond the frame edge or give
