@@ -126,46 +126,27 @@ impl SourceResidualCoder<'_> {
     ) -> core::result::Result<Ist, TileWriterError> {
         let sets = sets.min(syntax.ist_sets(tx)?);
         let mut scratch = core::mem::take(&mut self.scratch);
-        let [residual, coeffs, work] = &mut scratch;
-        let found = self.forward(
-            tx,
-            syntax,
-            syntax.uses_tcq(tx),
-            prediction,
-            residual,
-            coeffs,
-        );
+        let [residual, coeffs, _] = &mut scratch;
+        let tcq = syntax.uses_tcq(tx);
+        let found = self.forward(tx, syntax, tcq, prediction, residual, coeffs);
+        self.scratch = scratch;
+        let (_, forward) = found?;
+        let coeffs = &self.scratch[1][..forward.coeff_width() * forward.coeff_height()];
         let mut best = (0, Ist::OFF);
-        if let Ok((_, forward)) = &found {
-            let len = forward.coeff_width() * forward.coeff_height();
-            if work.len() < len {
-                work.resize(len, 0);
-            }
-            for set in 0..sets {
-                for sec_tx_type in 1..=3 {
-                    let ist = Ist { sec_tx_type, set };
-                    let Some(params) =
-                        syntax.secondary_transform(&TransformBlock { ist, ..*tx })?
-                    else {
-                        continue;
-                    };
-                    let layout = secondary_transform_layout(&params)?;
-                    work[..len].copy_from_slice(&coeffs[..len]);
-                    kernels()
-                        .forward_ist(&layout, &mut work[..len])
-                        .map_err(kernel)?;
-                    let energy: u64 = layout.inputs[..layout.n]
-                        .iter()
-                        .map(|&pos| u64::from(work[usize::from(pos)].unsigned_abs()).pow(2))
-                        .sum();
-                    if energy > best.0 {
-                        best = (energy, ist);
-                    }
+        for set in 0..sets {
+            for sec_tx_type in 1..=3 {
+                let ist = Ist { sec_tx_type, set };
+                let Some(params) = syntax.secondary_transform(&TransformBlock { ist, ..*tx })?
+                else {
+                    continue;
+                };
+                let layout = secondary_transform_layout(&params)?;
+                let energy = crate::kernels::ist::energy(&layout, coeffs).map_err(kernel)?;
+                if energy > best.0 {
+                    best = (energy, ist);
                 }
             }
         }
-        self.scratch = scratch;
-        found?;
         Ok(best.1)
     }
 
