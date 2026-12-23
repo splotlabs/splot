@@ -5,7 +5,9 @@
 //! that halves reach costs the least of a transform, an exact copy, and a
 //! palette, and the cheapest tree of halves is the partition.
 
-use super::first_pass::{FirstPass, LEVEL_COST, MAX_SIDE, Pass, coefficient_unit, sample_unit};
+use super::first_pass::{
+    FirstPass, LEVEL_COST, LEVEL_DISTORTION, MAX_SIDE, Pass, coefficient_unit, sample_unit,
+};
 use super::*;
 use crate::encoder_syntax::PALETTE_COLORS;
 use crate::intrabc::BvSearch;
@@ -25,13 +27,32 @@ const PALETTE_LITERALS: f32 = 15.0 * 256.0;
 /// The log2 of the cost of one quantizer step of error, `q^2`, over `lambda =
 /// 0.1155 * q^2` per bit.
 const STEP_LOG2: f32 = 11.114;
-/// The most distinct values of a palette block.
-const MAX_VALUES: usize = 64;
-/// The longest side of a palette block. A limit of 16 costs 1.6% more bits on
+/// The palettes of a search with trials. A `side` of 16 costs 1.6% more bits on
 /// one of four screen clips.
-const MAX_PALETTE_SIDE: usize = 32;
+const SEARCHED_PALETTES: Palettes = Palettes {
+    sizes: &[2, 4, PALETTE_COLORS],
+    values: 64,
+    side: 32,
+};
+/// The palettes that a single-pass leaf can take. A `side` of 32 costs 1% to 2%
+/// more bits on three of four screen clips and 2% to 9% more work on all.
+const SINGLE_PASS_PALETTES: Palettes = Palettes {
+    sizes: &[PALETTE_COLORS],
+    values: 32,
+    side: 16,
+};
 type Rect = (usize, usize, usize, usize);
 type Costed<T> = core::result::Result<T, TileWriterError>;
+
+/// The palettes that the pass prices.
+struct Palettes {
+    /// The numbers of colors, ascending.
+    sizes: &'static [usize],
+    /// The most distinct values of a block.
+    values: usize,
+    /// The longest side of a block.
+    side: usize,
+}
 
 /// The cheapest tree of one block.
 #[derive(Clone, Copy)]
@@ -81,20 +102,25 @@ impl ScreenTree {
         }
         let buffers = buffers.get_or_insert_with(|| FirstPass::new(coder.bit_depth));
         let origin = (root.col4() * 4, root.row4() * 4);
+        let (palettes, lambda_pct) = if preset.fast_md.at(context) >= 2 {
+            (&SINGLE_PASS_PALETTES, INTRA_SCREEN_LAMBDA_PCT)
+        } else {
+            (&SEARCHED_PALETTES, 100)
+        };
         let mut search = Search {
             pass: Pass::new(buffers, syntax, coder, (preset, context)),
             source: coder.source,
-            lambda: coder.lambda,
+            levels: LevelPrice::new(lambda_pct),
             syntax,
             copies: coder.intrabc,
-            palette: preset.palette,
+            palettes: preset.palette.then_some(palettes),
             tree: ScreenTree {
                 origin,
                 nodes: vec![None; 1024],
             },
         };
-        let rect = (origin.0, origin.1, MAX_SIDE, MAX_SIDE);
-        search.luma(rect)?;
+        search.pass.lambda = coder.lambda.with_scale_pct(lambda_pct);
+        search.luma((origin.0, origin.1, MAX_SIDE, MAX_SIDE))?;
         Ok(Some(search.tree))
     }
 }
@@ -102,10 +128,10 @@ impl ScreenTree {
 struct Search<'a> {
     pass: Pass<'a>,
     source: &'a PaddedSource,
-    lambda: Lambda,
+    levels: LevelPrice,
     syntax: &'a mut IntraTileSyntax,
     copies: Option<&'a BvSearch>,
-    palette: bool,
+    palettes: Option<&'static Palettes>,
     tree: ScreenTree,
 }
 
@@ -174,24 +200,29 @@ impl Search<'_> {
         if short < MAX_SIDE && self.copies.is_some_and(copied) {
             return Ok(COPY_COST);
         }
-        if !self.palette || short < 8 || long > MAX_PALETTE_SIDE || intra <= PALETTE_LITERALS {
-            return Ok(intra);
+        let fits = |palettes: &&Palettes| short >= 8 && long <= palettes.side;
+        match self.palettes.filter(fits) {
+            Some(palettes) if intra > PALETTE_LITERALS => self.palette(rect, intra, palettes),
+            _ => Ok(intra),
         }
-        self.palette(rect, intra)
     }
 
     /// The cost of `rect` as a palette leaf, or `limit` when that is lower. A
     /// palette is priced only when it can win at the rate of a smaller one.
-    fn palette(&mut self, rect: Rect, limit: f32) -> Costed<f32> {
-        let unit = sample_unit(self.lambda);
+    fn palette(&mut self, rect: Rect, limit: f32, palettes: &Palettes) -> Costed<f32> {
+        let unit = sample_unit(self.pass.lambda);
         let search = &mut self.pass.buffers.palette;
         let distinct = search.count_rect(self.source, rect)?;
-        if !(2..=MAX_VALUES).contains(&distinct) {
+        if !(2..=palettes.values).contains(&distinct) {
             return Ok(limit);
         }
         let (mut best, mut rate) = (limit, PALETTE_LITERALS);
-        let sizes = [2, 4, PALETTE_COLORS].into_iter();
-        for size in sizes.filter(|&size| size < 2 * distinct) {
+        let mut last = 0;
+        for size in palettes.sizes.iter().map(|&size| size.min(distinct)) {
+            if size == last {
+                break;
+            }
+            last = size;
             let Some(palette) = search.palette(size) else {
                 continue;
             };
@@ -199,7 +230,7 @@ impl Search<'_> {
             let loss: f32 = values
                 .map(|&(count, value)| {
                     let distance = f32::from(nearest(palette.colors(), value).1);
-                    count as f32 * level_cost(distance * distance * unit)
+                    count as f32 * self.levels.cost(distance * distance * unit)
                 })
                 .sum();
             if loss + rate < best {
@@ -215,35 +246,55 @@ impl Search<'_> {
     /// The cost of the residual of `rect` with one transform or with none,
     /// whichever is lower.
     fn residual(&mut self, rect: Rect) -> Costed<f32> {
-        let price = |coeffs: &[i32], size| level_sums(coeffs, coefficient_unit(self.lambda, size));
+        let (lambda, levels) = (self.pass.lambda, self.levels);
+        let price = |coeffs: &[i32], size| levels.sums(coeffs, coefficient_unit(lambda, size));
         let cost = self.pass.residual_cost(rect, price)?;
         if cost == 0.0 || rect.2.max(rect.3) == MAX_SIDE {
             return Ok(cost);
         }
         let residual = &self.pass.buffers.residual[..rect.2 * rect.3];
-        Ok(cost.min(level_sums(residual, sample_unit(self.lambda))[0]))
+        Ok(cost.min(levels.sums(residual, sample_unit(lambda))[0]))
     }
 }
 
-/// The sums over `values` of [`level_cost`] and of the energy, in units of
-/// `unit`.
-fn level_sums(values: &[i32], unit: f32) -> [f32; 2] {
-    let mut sums = [[0.0; 8]; 2];
-    for chunk in values.as_chunks::<8>().0 {
-        let energy = chunk.map(|value| value as f32 * value as f32 * unit);
-        for lane in 0..8 {
-            sums[0][lane] += level_cost(energy[lane]);
-            sums[1][lane] += energy[lane];
+/// The price of a level when the distortion counts at a share of the lambda.
+#[derive(Clone, Copy)]
+struct LevelPrice {
+    /// The price of a level of one step.
+    level: f32,
+    /// The log2 of the cost of one quantizer step of error.
+    step_log2: f32,
+}
+
+impl LevelPrice {
+    fn new(lambda_pct: u16) -> Self {
+        let weight = 100.0 / f32::from(lambda_pct);
+        Self {
+            level: LEVEL_COST as f32 + LEVEL_DISTORTION * (weight - 1.0),
+            step_log2: STEP_LOG2 + log2(weight),
         }
     }
-    sums.map(|lanes| lanes.iter().sum())
-}
 
-/// The cost of a coefficient or a sample whose energy costs `energy`: the
-/// energy, or a level of [`LEVEL_COST`] and two bits for each doubling, as an
-/// exponential Golomb code has.
-fn level_cost(energy: f32) -> f32 {
-    energy.min(LEVEL_COST as f32 + 256.0 * (log2(energy) - STEP_LOG2).max(0.0))
+    /// The cost of a coefficient or a sample whose energy costs `energy`: the
+    /// energy, or a level of one step and two bits for each doubling, as an
+    /// exponential Golomb code has.
+    fn cost(self, energy: f32) -> f32 {
+        energy.min(self.level + 256.0 * (log2(energy) - self.step_log2).max(0.0))
+    }
+
+    /// The sums over `values` of [`Self::cost`] and of the energy, in units of
+    /// `unit`.
+    fn sums(self, values: &[i32], unit: f32) -> [f32; 2] {
+        let mut sums = [[0.0; 8]; 2];
+        for chunk in values.as_chunks::<8>().0 {
+            let energy = chunk.map(|value| value as f32 * value as f32 * unit);
+            for lane in 0..8 {
+                sums[0][lane] += self.cost(energy[lane]);
+                sums[1][lane] += energy[lane];
+            }
+        }
+        sums.map(|lanes| lanes.iter().sum())
+    }
 }
 
 /// The base-2 logarithm from the bits of `value`, at most 0.09 too low.
@@ -315,24 +366,42 @@ mod tests {
         })
     }
 
+    fn text(x: usize, y: usize) -> u16 {
+        let (x, y) = (x / 2, y / 2);
+        if (x * x * 7 + y * y * 13 + x * y * 5) % 11 < 5 {
+            30
+        } else {
+            220
+        }
+    }
+
     /// Text of two values takes copies and palettes, and two copies of half a
     /// superblock when the whole superblock repeats. A flat area is one leaf, and a gradient has no palette.
     #[test]
     fn content_gives_the_partitions_of_a_screen_key_frame() {
-        let text = |x: usize, y: usize| {
-            let (x, y) = (x % SIDE / 2, y / 2);
-            if (x * x * 7 + y * y * 13 + x * y * 5) % 11 < 5 {
-                30
-            } else {
-                220
-            }
-        };
-        let [new, repeated] = leaves(text);
+        let [new, repeated] = leaves(|x, y| text(x % SIDE, y));
         assert!(new[2] > 0 && 2 * (new[1] + new[2]) > new[0], "{new:?}");
         assert_eq!(repeated, [2, 2, 0]);
         assert_eq!(leaves(|_, _| 90), [[1, 0, 0]; 2]);
         for gradient in leaves(|x, y| 40 + (x + y) as u16 / 2) {
             assert!(gradient[0] <= 4 && gradient[2] == 0, "{gradient:?}");
         }
+    }
+
+    /// The single pass of preset 10 codes the same halves, so text costs about
+    /// as much as with the trials of preset 9.
+    #[test]
+    fn a_single_pass_codes_text_at_the_rate_of_a_search() {
+        let [searched, single_pass] = [9, 10].map(|preset| {
+            let config = Config::new(WIDTH as u32, SIDE as u32);
+            let luma = (0..WIDTH * SIDE).map(|i| text(i % WIDTH, i / WIDTH));
+            let chroma = vec![128; WIDTH * SIDE / 4];
+            let source =
+                SourceFrame::new(&config, 0, [luma.collect(), chroma.clone(), chroma]).unwrap();
+            let mut coder = IntraFrameCoder::with_preset(&config, &SCREEN_PRESETS[preset]).unwrap();
+            let coded = coder.encode_frame(&source, &plan(0, config.keyint), 100);
+            coded.unwrap().temporal_unit.len()
+        });
+        assert!(4 * single_pass <= 5 * searched, "{single_pass} {searched}");
     }
 }

@@ -24,6 +24,8 @@ use crate::palette::PaletteSearch;
 /// transform size alone is between 1181 and 1223. The distortion is that of a
 /// uniform quantizer, `q^2 / 12`, over `lambda = 0.1155 * q^2` per bit.
 pub(super) const LEVEL_COST: u64 = 1385;
+/// The distortion in [`LEVEL_COST`].
+pub(super) const LEVEL_DISTORTION: f32 = 185.0;
 
 /// A square tries its quadrants when it costs more than this many leaves
 /// without a residual. At 4 the bound is exact, because four quadrants cost at
@@ -51,7 +53,7 @@ pub(super) struct Pass<'a> {
     pub(super) source: (&'a [u16], usize),
     pub(super) frame: (usize, usize),
     motion: Option<&'a MotionSearch>,
-    lambda: Lambda,
+    pub(super) lambda: Lambda,
     /// The cost of a leaf without a residual, in 1/256 bit.
     leaf_cost: u64,
     pub(super) min_side: usize,
