@@ -6,6 +6,7 @@
 
 use crate::encoder_syntax::{IntraTileSyntax, TransformBlock};
 use crate::frame::{SourceFrame, SourcePlanes};
+use crate::hme::Plane;
 use crate::kernels::{BlockDims, kernels};
 use crate::tile_writer::TileWriterError;
 use splot_recon::{PixelFormat, PlaneSize, PlaneSlice, ReconSample};
@@ -14,8 +15,7 @@ use std::sync::Arc;
 /// Source planes extended by edge replication to cover every coded block;
 /// the chroma planes of a monochrome source stay empty.
 pub(crate) struct PaddedSource {
-    planes: [Vec<u16>; 3],
-    strides: [usize; 3],
+    planes: [Arc<Plane<u16>>; 3],
     visible: [Option<PlaneSize>; 3],
     subsampling: (u8, u8),
 }
@@ -44,20 +44,13 @@ impl PaddedSource {
     ) -> Self {
         let sizes = source.plane_sizes();
         let (sub_x, sub_y) = (format.subsampling_x(), format.subsampling_y());
-        let (sub_x_u, sub_y_u) = (usize::from(sub_x), usize::from(sub_y));
-        let strides = [
-            width,
-            width.div_ceil(1 << sub_x_u),
-            width.div_ceil(1 << sub_x_u),
-        ];
-        let heights = [height, height.div_ceil(1 << sub_y_u)];
-        let extents = core::array::from_fn(|plane| (strides[plane], heights[plane.min(1)]));
+        let chroma = (width.div_ceil(1 << sub_x), height.div_ceil(1 << sub_y));
+        let extents = [(width, height), chroma, chroma];
         Self {
             planes: match source.planes() {
                 SourcePlanes::Eight(planes) => padded(source.views(planes), extents),
                 SourcePlanes::Ten(planes) => padded(source.views(planes), extents),
             },
-            strides,
             visible: core::array::from_fn(|p| sizes.get(p).copied()),
             subsampling: (sub_x, sub_y),
         }
@@ -73,8 +66,8 @@ impl PaddedSource {
         core::array::from_fn(|p| {
             let size = self.visible[p]?;
             PlaneSlice::from_strided(
-                &self.planes[p],
-                self.strides[p],
+                self.planes[p].samples(),
+                self.planes[p].stride,
                 size.width(),
                 size.height(),
             )
@@ -84,19 +77,18 @@ impl PaddedSource {
 
     /// The luma plane, its stride, and its padded `(width, height)`.
     pub(crate) fn luma(&self) -> (&[u16], usize, usize, usize) {
-        let stride = self.strides[0];
-        (
-            &self.planes[0],
-            stride,
-            stride,
-            self.planes[0].len() / stride,
-        )
+        let y = &self.planes[0];
+        (y.samples(), y.stride, y.width, y.height)
+    }
+
+    pub(crate) fn shared_luma(&self) -> Arc<Plane<u16>> {
+        Arc::clone(&self.planes[0])
     }
 
     /// The source samples at the top-left of `tx` and their stride.
     pub(crate) fn at(&self, tx: &TransformBlock) -> (&[u16], usize) {
-        let stride = self.strides[tx.plane];
-        (&self.planes[tx.plane][tx.y * stride + tx.x..], stride)
+        let plane = &self.planes[tx.plane];
+        (&plane.samples()[tx.y * plane.stride + tx.x..], plane.stride)
     }
 
     /// The visible luma width and height.
@@ -125,10 +117,10 @@ impl PaddedSource {
 fn padded<T: ReconSample>(
     views: [Option<PlaneSlice<'_, T>>; 3],
     extents: [(usize, usize); 3],
-) -> [Vec<u16>; 3] {
+) -> [Arc<Plane<u16>>; 3] {
     core::array::from_fn(|plane| {
         let Some(view) = views[plane] else {
-            return Vec::new();
+            return Arc::new(Plane::packed(Vec::new(), 0, 0));
         };
         let (width, height) = extents[plane];
         let mut out = Vec::with_capacity(width * height);
@@ -137,7 +129,7 @@ fn padded<T: ReconSample>(
             out.extend(row.iter().map(|sample| sample.to_u16()));
             out.resize(out.len() + width - row.len(), row[row.len() - 1].to_u16());
         }
-        out
+        Arc::new(Plane::packed(out, width, height))
     })
 }
 

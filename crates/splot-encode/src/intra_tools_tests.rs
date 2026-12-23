@@ -1919,8 +1919,8 @@ fn avm_decodes_chroma_lambda_frames_like_splot() {
 fn tx_eob_skip_skips_zero_and_dc_blocks_and_is_thread_deterministic() {
     let params_for = |skip: u8, keep: u8, tcq_type_trellis: bool| -> &'static PresetParams {
         Box::leak(Box::new(PresetParams {
-            tx_type_depth: 3,
-            tx_type_model_keep: keep,
+            tx_type_depth: Levels::all(3),
+            tx_type_model_keep: Levels::all(keep),
             tx_partition_search: Levels::all(true),
             tcq_type_trellis,
             tx_eob_skip: skip,
@@ -2050,8 +2050,8 @@ fn avm_decodes_tx_eob_skip_frames_like_splot() {
     };
     for level in [1u8, 2] {
         let params: &'static PresetParams = Box::leak(Box::new(PresetParams {
-            tx_type_depth: 3,
-            tx_type_model_keep: 2,
+            tx_type_depth: Levels::all(3),
+            tx_type_model_keep: Levels::all(2),
             tx_eob_skip: level,
             ..*crate::test_support::tool_row(9)
         }));
