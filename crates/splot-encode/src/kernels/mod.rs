@@ -880,7 +880,7 @@ define_encoder_kernels! {
 
     /// The hash of each eight-sample run of `row` into `out`
     /// ([`hash::row_hashes_simd`]).
-    fn row_hashes(row: &[u16], out: &mut [u32]) => (hash::row_hashes_scalar, hash::row_hashes_simd);
+    fn row_hashes<T>(row: &[T], out: &mut [u32]) => (hash::row_hashes_scalar, hash::row_hashes_simd);
 
     /// The 8x8 block hash of each position of eight row-hash runs into
     /// `out` ([`hash::column_hashes_simd`]).
