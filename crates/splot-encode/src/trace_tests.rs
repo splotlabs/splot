@@ -133,6 +133,8 @@ fn a_capture_ignores_frames_outside_its_request() {
 
 fn frame_of(trace: SearchTrace) -> FrameTrace {
     FrameTrace {
+        #[cfg(feature = "search-observer")]
+        work: None,
         seen: trace.seen,
         failed: trace.failed,
         events: trace.events,

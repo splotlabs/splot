@@ -89,9 +89,9 @@ For ten threads use one CPU per P-core and the four lowest numbered available E-
 Record topology and affinity. Never pool hosts or thread counts.
 
 Use AC power and a fixed power mode. Exclude competing builds and encodes.
+The runner samples activity at run boundaries and every second during encoding and decoding. It can miss short jobs.
 For each input, CRF and thread count, warm each binary and policy with one complete run.
-Run four paired rounds. Reverse the order of the variants on alternate rounds.
-Include two executions of the identical anchor per round for A/A noise.
+Run four paired rounds. Reverse the order each round. Run the same anchor twice per round to measure A/A noise.
 Keep all samples. Report paired medians, both orders, median absolute A/A change and the 95% interval.
 Flag thermal throttling, competing work, or median absolute A/A time above 2%.
 Flag a shift above 2% between the first and last halves of anchor times.
@@ -138,6 +138,44 @@ If the paired 95% interval against a legal shuffle includes zero, test the simpl
 Require an upper 95% bound below zero against the best fixed control on both hosts at both thread counts.
 Record failure, uncertainty or missing evidence in the issue with the raw report. Keep only independently qualified changes.
 
+### Native training measurements
+
+Run one input, thread count and CRF per directory. The runner accepts only the three training baselines.
+Supply clean builds with the same toolchain and repository flags. The runner does not build the binaries.
+Set `BIN` to an absolute directory outside the build trees. Store each release before the next build.
+
+```sh
+# Base checkout
+cargo fast
+cp target/release/splot "$BIN/splot-before"
+# Candidate checkout
+cargo fast
+cp target/release/splot "$BIN/splot-after"
+cargo fast --features splot-encode/search-observer --target-dir target/search-observer
+cp target/search-observer/release/splot "$BIN/splot-probe"
+```
+
+Set `BASE` and `HEAD` to full commit IDs. Both candidate builds must use `HEAD` with the observer feature available.
+Set `MEDIA` to the prepared input directory. Use the pinned AVM build and libvmaf 3.2.0.
+
+```sh
+python3 scripts/auto_baseline.py --case observer --input call --crf 30 --threads 1 \
+  --media "$MEDIA" --avmdec "$AVMDEC" --base "$BASE" --head "$HEAD" \
+  --before "$BIN/splot-before" --after "$BIN/splot-after" --probe "$BIN/splot-probe" --output target/observer-call-t1-q30
+```
+
+Use `--case baseline` for P5, P6, P7 and observe-only P6. Run the full manifest grid at 1 and 10 threads.
+Use `--profile` on macOS. Reserve space for the heap and VM history. Use the reported peak and its display resolution.
+Use stack totals only for diagnosis. Leave unresolved peaks open. On Linux, report peak live bytes separately from RSS.
+
+The two anchors use the same unmodified release. Process time includes startup, report output and process exit.
+The probe also times encoder creation through drain. Its legacy mode supplies stock-policy latencies and retry counts.
+The runner links the binaries and input in a temporary directory. It uses the recorded relative arguments there.
+It checks packets and plans for each preset. Only the P6 observe runs check repeated search counts.
+The runner compares reconstructions with AVM and verifies hashes in a separate encode. Keep failed batches.
+`validation.jsonl` links scheduled decodes to encode IDs. It retains each check and the scores from each completed quality check.
+Inspect `summary.json` and the raw records. Repeat an unstable batch once with `--repeat 1` in a new directory. Keep both sets.
+
 ### Results template
 
 Publish these files for each host. Use one raw row per execution, including warm-ups and failed runs.
@@ -152,6 +190,50 @@ Give the reason for every unavailable field. Include no source samples or privat
 | `samples.jsonl` output | Scores, packet and reconstruction hashes, status |
 | `frames.jsonl` | Run ID, generation, display index, submission and packet ns, coding index, attempt, outcome, qindex, role, references, setup and search counts |
 | `decision.md` | Raw links, reproduction command, approval, A/A noise, intervals, time match, curves, class means, worst cases, visual findings, correctness results, keep or stop and reasons |
+
+### Internal search report (ENC-CONTEXT-RECEIVE-PACKET)
+
+Build the measurement binary separately. Keep the unmodified release for cost and packet checks.
+
+```sh
+cargo test --locked -p splot-encode --features search-observer --lib study::tests
+cargo fast --features splot-encode/search-observer --target-dir target/search-observer
+SPLOT_SEARCH_REPORT=observe target/search-observer/release/splot encode target/auto/call.y4m --threads 1 --preset 6 --crf 30 --limit 65 -o target/auto/observed.ivf 2>target/auto/events.jsonl
+```
+
+Only this build reads `SPLOT_SEARCH_REPORT`. The probes preserve encoder decisions. Request block traces separately.
+Use `legacy` for timing and plans, or `observe` for all counters. Use `candidate`, `screen`, `motion` or `budget` for one group.
+
+For bitstream checks alone, unset `SPLOT_SEARCH_REPORT`. A requested report must reach standard error.
+After output completion, the observer checks the staged counts. It accepts up to 4096 inputs and 4096 coding attempts.
+Excess counts prevent reporting. A report failure returns an error but leaves the finished stream intact. Reject incomplete reports.
+The run clock covers encoder creation, input, output and drain. It excludes report serialization.
+With `--two-pass`, the clock excludes the first pass. Use an external timer for both passes.
+The peak queue counts submissions without a returned packet. Packets from one `reconfigure` call share one receipt time.
+Match sources by generation and display index. A nonnegative `show_slot` identifies show-existing output.
+Match attempts by generation, coding index and retry. Only `recoded` or `tip` replaces the normal tree. A final retry can commit.
+`primary_slot` identifies the planned reference slot (−1 if absent). The frame can still start with default CDFs.
+Charge each attempt, including hidden frames. Count only `Committed` as output blocks.
+
+Run fractions cover fresh partition searches and cache hits, including chroma-only leaves and discarded partitions.
+They measure staged inter, multiple choices, permitted palette, motion and fresh search.
+Use `CapacityBlocks` to find full lists with proposals left. Check the legality of each alternative separately.
+Separate eligibility from search counts. Setup time includes motion search construction and the block vector index.
+
+Choice arrays use intra, palette, IntraBC, near, new, global, compound, skip and warp order.
+For staged search (`fast_md = 1`), `Generated` counts proposals. `Preselection` counts removals by class ranking or an exact early match.
+`Shortlisted` counts retained choices. `Tried` counts fresh RD trials, including extra transform splits.
+`Reused` counts successful cached evaluations. `ReuseUnsupported` counts rejected cached choices before a fresh search.
+`Scored` excludes unsupported trials and other errors (`CodingFailure`). Untried choices have no measured loss.
+`Selected` counts search winners. `Written` counts syntax after leaf refinement and before replacement.
+For `fast_md = 0`, separate `EstimateTrial`, `DeadzoneTrial` and `FullTrial` from `SkipTrial` and `SkipExit`.
+Charge the extra searches in `refinement` separately. `Refined` counts leaves and `Changed` counts changes to the partition winner.
+`RankInput` covers the old choice, the staged list and transform splits. Check `RankUnsupported`, `RankPruned`, `RankEqual` and `RecodeTrial`.
+`PaletteSearch` counts color scans. `IbcSearch` counts block vector searches. Both include attempts that return no candidate.
+`MotionSearch` includes unsuccessful TIP NEWMV searches. `MotionCached` counts hits.
+`WarpReturned` counts staged searches whose first proposal has a usable luma SATD. Full search counts any nonempty result.
+Search arrays cover only palette and IntraBC in `screen` and only inter choices in `motion`. Other entries show zero without measurement.
+Missing counters mean zero only within the selected group. `Written`, `Committed` and `Replaced` include every choice category.
 
 ## Isolated SIMD kernels
 
