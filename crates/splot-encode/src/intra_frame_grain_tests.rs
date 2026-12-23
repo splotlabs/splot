@@ -333,6 +333,23 @@ fn ras_repeats_the_key_frame_grain_model() {
         ("long_term_id_bits".into(), "3".into()),
     ]);
     let units = encode_units(&cfg, (0..9).map(|i| grainy_frame(&cfg, 31 + i)));
+    let mut access = Vec::new();
+    for unit in &units {
+        let parsed = splot_core::annexb::parse_annex_b_obus_partial(unit);
+        assert!(parsed.error.is_none());
+        for (index, obu) in parsed.obus.iter().enumerate() {
+            let kind = obu.header.obu_type;
+            if matches!(kind, ObuType::ClosedLoopKey | ObuType::RasFrame) {
+                assert!(
+                    parsed.obus[..index]
+                        .iter()
+                        .any(|o| o.header.obu_type == ObuType::FilmGrain)
+                );
+                access.push(kind);
+            }
+        }
+    }
+    assert_eq!(access, [ObuType::ClosedLoopKey, ObuType::RasFrame]);
     let updates = grain_updates(&units);
     assert_eq!(updates.len(), 2);
     assert_eq!(updates[0], updates[1]);
