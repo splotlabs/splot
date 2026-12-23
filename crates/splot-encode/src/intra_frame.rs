@@ -1701,10 +1701,18 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         tx: &TransformBlock,
         tx_types: &[TxType],
     ) -> core::result::Result<TransformDecision, TileWriterError> {
-        let plan =
+        let mut plan =
             tx_choice::plan_luma_types(self.preset, tx_types, syntax.leaf_is_inter(), self.trial);
         if let Some(tx) = plan.direct(self.candidate, tx) {
             return self.code(syntax, &tx);
+        }
+        let cheapest;
+        if plan.keep == 1 && plan.offered.len() > 1 {
+            cheapest = [self.cheapest_type(syntax, tx, plan.offered)?];
+            plan.offered = &cheapest;
+            if let Some(tx) = plan.direct(false, tx) {
+                return self.code(syntax, &tx);
+            }
         }
         let key = self.type_key(syntax, tx, &plan)?;
         if let Some(known) = self.code_known_type(syntax, tx, (key, &plan))? {

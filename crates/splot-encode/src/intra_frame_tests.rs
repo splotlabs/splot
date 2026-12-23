@@ -524,28 +524,30 @@ fn type_model_stream(
         .collect()
 }
 
-/// The type model with two exact trials, with the in-loop filters of the p6
-/// row, decodes to the encoder recon at both bit depths and in 4:2:0 and
+/// The type model with one and with two kept types, with the in-loop filters of
+/// the p6 row, decodes to the encoder recon at both bit depths and in 4:2:0 and
 /// 4:4:4, with the same bytes on 1, 2 and 8 threads.
 #[test]
 fn type_model_streams_decode_to_the_encoder_recon_on_any_thread_count() {
     each_case(
         [
-            (72, 40, BitDepth::Eight, PixelFormat::Yuv420),
-            (48, 32, BitDepth::Ten, PixelFormat::Yuv420),
-            (40, 24, BitDepth::Eight, PixelFormat::Yuv444),
+            (2, 72, 40, BitDepth::Eight, PixelFormat::Yuv420),
+            (2, 48, 32, BitDepth::Ten, PixelFormat::Yuv420),
+            (2, 40, 24, BitDepth::Eight, PixelFormat::Yuv444),
+            (1, 72, 40, BitDepth::Eight, PixelFormat::Yuv420),
+            (1, 40, 24, BitDepth::Ten, PixelFormat::Yuv444),
         ],
-        |(width, height, bit_depth, chroma)| {
+        |(keep, width, height, bit_depth, chroma)| {
             let mut config = config(width, height, bit_depth, 6, 60);
             config.chroma = chroma;
-            let params = type_model_params(2);
+            let params = type_model_params(keep);
             let coded = type_model_stream(&config, params, 1);
             let units: Vec<u8> = coded.iter().flat_map(|f| f.temporal_unit.clone()).collect();
             let expected: Vec<u8> = coded
                 .iter()
                 .flat_map(|f| recon_bytes(f, bit_depth))
                 .collect();
-            let name = format!("{bit_depth:?} {chroma:?}");
+            let name = format!("keep {keep} {bit_depth:?} {chroma:?}");
             assert_same_samples(&decode(&units), &expected, &name);
             each_case([2], |threads| {
                 let other: Vec<u8> = type_model_stream(&config, params, threads)
