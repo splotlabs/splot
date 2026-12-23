@@ -141,7 +141,8 @@ impl Pass<'_> {
 
     /// `D / lambda + R` of the residual of `(x, y, s)` coded with one
     /// transform, in 1/256 bit: each coefficient costs its energy or
-    /// [`LEVEL_COST`], whichever is lower.
+    /// [`LEVEL_COST`], whichever is lower. The coefficients that a 64-point
+    /// transform drops cost their energy.
     fn residual_cost(
         &mut self,
         (x, y, s): (usize, usize, usize),
@@ -180,7 +181,6 @@ impl Pass<'_> {
         let [mut cost, coded] =
             limited_energy(coeffs, LEVEL_COST as f32 / in_bits).map(|energy| energy * in_bits);
         if s == MAX_SIDE {
-            // This transform drops the coefficients outside 32x32.
             let sse = kernels().sse(source, stride, prediction, pred_stride, dims);
             let per_bit = self.lambda.sse_per_bit_q16().max(1) as f32;
             cost += (sse as f32 * (16_777_216.0 / per_bit) - coded).max(0.0);
@@ -316,7 +316,6 @@ mod tests {
 
     #[test]
     fn only_the_squares_on_the_edge_of_two_motions_split() {
-        // The left 40 columns move by 3 samples, and the others by -5.
         let vector = |x: usize| if x < 40 { 3 } else { -5 };
         let moved = |x: usize, y: usize| texture((x as i32 + i32::from(vector(x))) as usize, y);
         let expected = [
