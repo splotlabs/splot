@@ -108,7 +108,9 @@ def watch_jobs(pid, start, stop):
     return readings
 
 
-def measure(args, host, log, mode=None, cwd=None, monitor=False):
+def measure(record, host, log, cwd=None, monitor=False):
+    args = record["argv"]
+    mode = record.get("report")
     env = dict(os.environ, SPLOT_SIMD="auto", LC_ALL="C")
     env.pop("SPLOT_SEARCH_REPORT", None)
     if mode:
@@ -130,13 +132,13 @@ def measure(args, host, log, mode=None, cwd=None, monitor=False):
                 raise
             finally:
                 stop.set()
+    record.update(returncode=child.returncode, process_ns=elapsed,
+                  peak_rss_bytes=usage.ru_maxrss * (1 if host.get("system") == "Darwin" else 1024),
+                  cpu_ns=round((usage.ru_utime + usage.ru_stime) * 1e9))
+    if readings is not None:
+        record["activity"] = readings.result()
     if child.returncode:
         raise RuntimeError(f"{tool} failed. Read {log.name} in the output directory.")
-    rss = usage.ru_maxrss * (1 if host.get("system") == "Darwin" else 1024)
-    cost = dict(process_ns=elapsed, peak_rss_bytes=rss, cpu_ns=round((usage.ru_utime + usage.ru_stime) * 1e9))
-    if readings is not None:
-        cost["activity"] = readings.result()
-    return cost
 
 
 def ivf(path, frames):
@@ -220,8 +222,11 @@ def save_record(stream, record):
     try:
         yield
     except BaseException as error:
-        record.update(status="failed", failure=type(error).__name__)
+        if "status" not in record:
+            record.update(status="failed", failure=type(error).__name__)
         raise
+    else:
+        record.setdefault("status", "passed")
     finally:
         stream.write(compact(record) + "\n")
         stream.flush()
@@ -236,9 +241,9 @@ def verify(clip, identity, settings, host, work, checks):
     @contextmanager
     def check(phase, argv, mode=None, **data):
         record = dict(identity, run_id=f"{identity['run_id']}-{phase}", phase=phase, argv=argv,
-                      report=mode, status="passed", **data)
+                      report=mode, **data)
         with save_record(checks, record):
-            measure(argv, host, work / f"{phase}.log", mode, cwd=work)
+            measure(record, host, work / f"{phase}.log", work)
             yield record
 
     with check("strict", ["./splot-before", "validate", "--strict", "--summary-only", path]):
@@ -501,12 +506,13 @@ def batch(args, manifest, binaries, host, work, samples, frames, checks):
         run_id = f"{batch_id}-{index}"
         argv = [f"./splot-{binary}", "encode", source.name, "--preset", str(preset), *settings, "-o", stream.name]
         record = dict(identity, run_id=run_id, pair=pair, order=index, variant=name, preset=preset, report=mode,
-                      argv=argv, status="profile" if pair < 0 else "warm" if pair == 0 else "timed")
+                      argv=argv)
         with save_record(samples, record):
             if pair < 0:
                 record.update(profile(argv, mode, work))
             else:
-                record.update(measure(argv, host, log, mode, cwd=work, monitor=True))
+                record["snapshots"] = [start_context]
+                measure(record, host, log, work, monitor=True)
                 record["process_fps"] = count * 1e9 / record["process_ns"]
                 if mode:
                     timing, rows = events(log, count)
@@ -531,18 +537,17 @@ def batch(args, manifest, binaries, host, work, samples, frames, checks):
                 outputs[preset] = digest
             elif digest != outputs[preset]:
                 raise ValueError(f"The {name} packet bytes changed at P{preset}.")
+            record["status"] = "profile" if pair < 0 else "warm" if pair == 0 else "timed"
             if pair >= 0:
-                record["snapshots"] = [start_context]
-        if pair >= 0:
-            decode = ["./splot-before", "decode", stream.name, "--output-format", "raw",
-                      "--threads", str(args.threads), "-o", "-"]
-            row = dict(identity, run_id=f"{run_id}-decode", encode_run_id=run_id, phase="scheduled-decode",
-                       preset=preset, ivf_sha256=digest, argv=decode, status="passed")
-            with save_record(checks, row):
-                row.update(measure(decode, host, work / "decode.log", cwd=work, monitor=True))
-            record.update(decode_argv=decode, decode_ns=row["process_ns"], decode_activity=row["activity"])
-            start_context = snapshot(host)
-            record["snapshots"].append(start_context)
+                decode = ["./splot-before", "decode", stream.name, "--output-format", "raw",
+                          "--threads", str(args.threads), "-o", "-"]
+                row = dict(identity, run_id=f"{run_id}-decode", encode_run_id=run_id, phase="scheduled-decode",
+                           preset=preset, ivf_sha256=digest, argv=decode)
+                with save_record(checks, row):
+                    measure(row, host, work / "decode.log", work, monitor=True)
+                record.update(decode_argv=decode, decode_ns=row["process_ns"], decode_activity=row["activity"])
+                start_context = snapshot(host)
+                record["snapshots"].append(start_context)
         stream.unlink()
         records.append(record)
         print(run_id, record["status"], name, record.get("process_ns", "-"), flush=True)

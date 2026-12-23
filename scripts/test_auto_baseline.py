@@ -24,6 +24,13 @@ class Records(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.path = Path(temp.name) / "record"
 
+    def check_failed_process(self, row, code):
+        self.assertEqual((row["status"], row["failure"]), ("failed", "RuntimeError"))
+        self.assertEqual(row["returncode"], code)
+        self.assertGreater(row["process_ns"], 0)
+        self.assertGreaterEqual(row["cpu_ns"], 0)
+        self.assertGreaterEqual(row["peak_rss_bytes"], 0)
+
     def test_failed_encoder_records_its_exact_arguments_without_private_paths(self):
         media = self.path.parent / "private media"
         media.mkdir()
@@ -39,7 +46,7 @@ class Records(unittest.TestCase):
               self.assertRaisesRegex(RuntimeError, r"Read encode\.log in the output directory\.")):
             baseline.batch(args, baseline.corpus.catalog(), binaries, {}, self.path, samples, io.StringIO(), io.StringIO())
         sample = json.loads(samples.getvalue())
-        self.assertEqual(sample["status"], "failed")
+        self.check_failed_process(sample, 1)
         self.assertEqual(sample["argv"][0], "./splot-before")
         self.assertEqual(sample["argv"], (self.path / "encode.log").read_text().splitlines())
         self.assertNotIn(str(media), samples.getvalue())
@@ -61,27 +68,45 @@ class Records(unittest.TestCase):
             sample = json.loads(samples.getvalue())
             self.assertEqual((sample["status"], sample["failure"]), ("failed", "KeyboardInterrupt"))
 
-    def test_scheduled_decoder_has_its_own_result(self):
+    def test_partial_batch_keeps_the_encode_and_the_separate_decoder_result(self):
         media = self.path.parent
         source = media / "call.y4m"
         manifest = baseline.corpus.catalog()
         source.write_bytes(b"DKIF\x00\x00\x20\x00AV02" + bytes(20) + b"".join(
             struct.pack("<IQ", 1, i) + b"x" for i in range(manifest["frames"])))
         tool = media / "tool"
-        tool.write_text('#!/bin/sh\nif [ "$1" = encode ]; then cp "$2" run.ivf; else exit 1; fi\n')
-        tool.chmod(0o700)
-        self.path.mkdir()
         args = Namespace(case="observer", input="call", media=media, threads=1, crf=30, repeat=0, profile=False)
-        samples, checks = io.StringIO(), io.StringIO()
-        with (patch.object(baseline, "snapshot", return_value={}),
-              self.assertRaisesRegex(RuntimeError, r"Read decode\.log")):
-            baseline.batch(args, manifest, {"before": tool}, {}, self.path, samples, io.StringIO(), checks)
-        encoded, decoded = json.loads(samples.getvalue()), json.loads(checks.getvalue())
-        self.assertEqual((encoded["status"], decoded["status"], decoded["failure"]), ("warm", "failed", "RuntimeError"))
-        self.assertEqual(decoded["encode_run_id"], encoded["run_id"])
-        self.assertEqual(decoded["ivf_sha256"], encoded["ivf_sha256"])
-        self.assertEqual(decoded["argv"][:3], ["./splot-before", "decode", "run.ivf"])
-        self.assertNotEqual(decoded["run_id"], encoded["run_id"])
+        for failure, log in (("decode", "decode"), ("validate", "strict")):
+            with self.subTest(failure=failure):
+                work = self.path / failure
+                work.mkdir(parents=True)
+                tool.write_text(f'#!/bin/sh\nif [ "$1" = {failure} ]; then exit 2; fi\n'
+                                'if [ "$1" = encode ]; then cp "$2" run.ivf; fi\n')
+                tool.chmod(0o700)
+                samples, checks = io.StringIO(), io.StringIO()
+                snapshots = [{"concurrent": 0}, {"concurrent": 4}]
+                with (patch.object(baseline, "snapshot", side_effect=snapshots),
+                      patch.object(baseline, "schedule", return_value=[(1, baseline.commands(args.case)[0])]),
+                      self.assertRaisesRegex(RuntimeError, rf"Read {log}\.log")):
+                    baseline.batch(args, manifest, {"before": tool}, {}, work, samples, io.StringIO(), checks)
+                encoded = json.loads(samples.getvalue())
+                rows = [json.loads(line) for line in checks.getvalue().splitlines()]
+                decoded, failed = rows[0], rows[-1]
+                self.assertEqual(encoded["status"], "timed")
+                self.assertEqual(decoded["encode_run_id"], encoded["run_id"])
+                self.assertEqual(decoded["ivf_sha256"], encoded["ivf_sha256"])
+                self.assertEqual(decoded["argv"][:3], ["./splot-before", "decode", "run.ivf"])
+                self.assertNotEqual(decoded["run_id"], encoded["run_id"])
+                if failure == "validate":
+                    self.assertEqual(encoded["snapshots"], snapshots)
+                    self.assertEqual(encoded["decode_ns"], decoded["process_ns"])
+                    self.assertEqual(encoded["decode_argv"], decoded["argv"])
+                    self.assertEqual(encoded["decode_activity"], decoded["activity"])
+                    self.assertEqual(decoded["status"], "passed")
+                else:
+                    self.assertEqual(decoded["status"], "failed")
+                    self.assertNotIn("decode_ns", encoded)
+                self.check_failed_process(failed, 2)
 
     def test_measure_samples_activity_and_excludes_the_child(self):
         tools = ("123 95.0 splot-before\n124 90.0 /bin/rustc\n125 2.0 /bin/splot\n126 10.0 splot-probe\n"
@@ -103,7 +128,8 @@ class Records(unittest.TestCase):
                 "    if time.monotonic() > end: sys.exit(1)\n"
                 "    time.sleep(0.01)")
         with patch.object(baseline, "competing_jobs", side_effect=signal):
-            cost = baseline.measure([sys.executable, "-c", wait, ready], {}, self.path, monitor=True)
+            cost = {"argv": [sys.executable, "-c", wait, ready]}
+            baseline.measure(cost, {}, self.path, monitor=True)
         self.assertEqual(cost["activity"][0]["concurrent"], 1)
         self.assertLess(cost["activity"][0]["offset_ns"], cost["process_ns"])
 
@@ -120,9 +146,9 @@ class Records(unittest.TestCase):
                 (self.path.parent / "run.ivf").touch()
                 (self.path.parent / "checked.yuv").write_bytes(b"different")
 
-                def measure(argv, host, log, *args, **kwargs):
+                def measure(record, host, log, *args, **kwargs):
                     flag = "--frame-hash" if stage == "hash-encode" else "--verify=fatal"
-                    if error != ValueError and flag in argv:
+                    if error != ValueError and flag in record["argv"]:
                         raise error
 
                 with patch.object(baseline, "measure", side_effect=measure), self.assertRaises(error):
