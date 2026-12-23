@@ -12,15 +12,18 @@ use crate::headers::{
 };
 use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
 use splot_recon::{
-    BitDepth, CurrentFrameWorkspace, DecodedFrameInfo, OutputIndex, PixelFormat, PlaneRect,
-    PlaneSize, WIENER_NS_CONFIG_UV, WIENER_NS_CONFIG_Y_PAIRS,
+    BitDepth, CurrentFrameWorkspace, DecodedFrame, DecodedFrameInfo, OutputIndex, PixelFormat,
+    PlaneId, PlaneRect, PlaneSize, WIENER_NS_CONFIG_UV, WIENER_NS_CONFIG_Y_PAIRS,
 };
 
 use std::collections::BTreeMap;
 
 use super::*;
-use crate::encoder_syntax::{RestorationSources, apply_loop_filters, apply_loop_restoration};
+use crate::encoder_syntax::{
+    FilterRecorder, RestorationSources, apply_loop_filters, apply_loop_restoration,
+};
 use crate::frame::SourceFrame;
+use crate::padded_source::PaddedSource;
 
 /// One plane of a test frame, row after row.
 struct Plane {
@@ -294,23 +297,19 @@ fn check_equations(case: &Case, (width, height): (usize, usize)) {
     let original: [Plane; 3] = planes(13, ((width, height), chroma_size))
         .try_into()
         .unwrap_or_else(|_| unreachable!());
-    let sources = Sources {
-        curr: &frame((width, height), (case.bit_depth, case.format), &curr),
-        cdef: &frame((width, height), (case.bit_depth, case.format), &cdef),
-    };
     let mut config = crate::Config::new(width as u32, height as u32);
     config.bit_depth = case.bit_depth;
     config.chroma = case.format;
     let original = original.map(|plane| plane.samples);
     let source = SourceFrame::new(&config, 0, original.clone()).unwrap();
     let padded = PaddedSource::new(&source, case.format, stored.0, stored.1);
-    let input = StatsInput {
-        source: &padded,
-        sources,
-        pool: None,
-        cfl: case.cfl,
-    };
-    let units = Units::new(&seq, &core, sources.cdef.info()).unwrap();
+    let [curr_frame, cdef_frame] =
+        [&curr, &cdef].map(|planes| frame((width, height), (case.bit_depth, case.format), planes));
+    let units = Units::new(&seq, &core, curr_frame.info()).unwrap();
+    let recorder = FilterRecorder::new(&seq, &core).unwrap();
+    let mut frames = FilterFrames::new(&seq, &recorder, &padded, curr_frame).unwrap();
+    frames.keep(Stage::Filtered, cdef_frame);
+    let input = (&frames, None);
     let mut by_unit: BTreeMap<(usize, usize, usize, usize), WienerStats> = BTreeMap::new();
     let mut classes = vec![WienerStats::new(LUMA_COEFFS); PC_WIENER_LUT_CLASSES];
     let tile_cols = info.mi_col_starts.len() - 1;
@@ -441,8 +440,7 @@ fn check_equations(case: &Case, (width, height): (usize, usize)) {
 #[test]
 fn candidates_restore_like_the_full_chain() {
     use crate::encoder_syntax::{
-        EncoderReferences, FilterRecorder, IntraTileSyntax, Ist, TransformBlock, TxType,
-        cdef_unit_grid,
+        EncoderReferences, IntraTileSyntax, Ist, TransformBlock, TxType, cdef_unit_grid,
     };
     use splot_core::headers::frame::{
         CdefStrengthSet, CdefStrengthSets, WienerNsCoeffs, WienerNsFrameFilterClass,

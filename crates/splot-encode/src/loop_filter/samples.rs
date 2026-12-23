@@ -22,6 +22,7 @@ use crate::padded_source::PaddedSource;
 
 mod ccso;
 mod gdf;
+mod wiener;
 
 /// The sample type of tile coding, whose frames the filters read and write.
 type Sample = u16;

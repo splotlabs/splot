@@ -611,7 +611,6 @@ pub(crate) fn finish_frame(
         seq,
         header,
         qindex,
-        source,
         recorder: &recorder,
         frames: FilterFrames::new(seq, &recorder, source, recon)?,
         info,
@@ -746,7 +745,6 @@ struct Search<'a> {
     seq: &'a SequenceHeader,
     header: HeaderBuilder<'a>,
     qindex: u32,
-    source: &'a PaddedSource,
     recorder: &'a FilterRecorder,
     frames: FilterFrames<'a>,
     info: DecodedFrameInfo,
@@ -909,27 +907,19 @@ impl Search<'_> {
                 {
                     self.filter(&params, &syntax)?;
                 }
-                let deblocked = self.frames.frame(Stage::Deblocked);
-                let off = self.frames.frame(Stage::Filtered);
                 let mut pc_classes = None;
-                let mut best = self.restoration_luma_rd(
-                    &candidate(unit),
-                    (preset, deblocked, off),
-                    &mut pc_classes,
-                )?;
+                let mut best =
+                    self.restoration_luma_rd(&candidate(unit), preset, &mut pc_classes)?;
                 for size in (1..unit_sizes).map(|k| unit << k).filter(|&s| s <= 512) {
                     if wienerns::units_fit_tiles(self.first_pass, size) {
-                        let trial = self.restoration_luma_rd(
-                            &candidate(size),
-                            (preset, deblocked, off),
-                            &mut pc_classes,
-                        )?;
+                        let trial =
+                            self.restoration_luma_rd(&candidate(size), preset, &mut pc_classes)?;
                         if trial.cost < best.cost {
                             best = trial;
                         }
                     }
                 }
-                let best = self.restoration_chroma_rd(best, (preset, deblocked, off), unit)?;
+                let best = self.restoration_chroma_rd(best, preset, unit)?;
                 (best.params, best.lr_on)
             } else if filter.lr_pc_wiener_disabled {
                 (candidate(unit), BTreeMap::new())
