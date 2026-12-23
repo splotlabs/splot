@@ -595,11 +595,23 @@ impl GopPlanner {
     }
 
     /// The number of frames the next [`Self::plan`] takes from `queued` input
-    /// frames: a key frame alone, a leading repeat alone, else a mini-GOP of
-    /// up to `mini_gop_size` coded frames that stops before the next key frame
-    /// and within half the order-hint window of the last shown reference.
-    /// `None` while too few frames are queued, unless the input has `ended`.
+    /// frames: [`Self::next_span`], but a mini-GOP that a key frame or the end
+    /// of the input cuts short takes the largest power of two, so that each of
+    /// its frames has its references at equal distances. A mini-GOP with
+    /// repeats or up to an open-loop key frame stays whole.
     pub(crate) fn next_len(&self, queued: usize, ended: bool) -> Option<usize> {
+        let span = self.next_span(queued, ended)?;
+        let whole = span as u64 >= self.mini_gop_size || self.sef_repeat || self.open_loop_next();
+        Some(if whole { span } else { 1 << span.ilog2() })
+    }
+
+    /// The same length without the split, for a window that cannot tell its
+    /// own end from the end of the input: a key frame alone, a leading repeat
+    /// alone, else a mini-GOP of up to `mini_gop_size` coded frames that stops
+    /// before the next key frame and within half the order-hint window of the
+    /// last shown reference. `None` while too few frames are queued, unless
+    /// the input has `ended`.
+    pub(crate) fn next_span(&self, queued: usize, ended: bool) -> Option<usize> {
         if queued == 0 {
             return None;
         }
