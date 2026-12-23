@@ -1219,6 +1219,22 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
     let (lw, lh) = leaf.dimensions().unwrap();
     let (lx, ly) = (leaf.col4() * 4, leaf.row4() * 4);
     let mut hash_hit_case: Option<(MotionVector, usize)> = None;
+    let bv_bits = |syntax: &mut _, bv| {
+        let bits = crate::intrabc::intrabc_bv_rate(syntax, &leaf, bv, 0).unwrap();
+        bits.unwrap().0
+    };
+    for (unit, row, col) in [(8, 0, 100), (8, 5, 100), (2, 1, 41), (2, 5, 101)] {
+        let bv = MotionVector {
+            row: refs[0].row - row * unit,
+            col: refs[0].col - col * unit,
+        };
+        let bits = bv_bits(syntax, bv) - bv_bits(syntax, refs[0]);
+        let approx = crate::rd::Bits::whole(crate::intrabc::approx_bvd_bits(bv, refs[0]));
+        assert!(
+            bits.abs_diff(approx.0) < crate::rd::Bits::whole(3).0,
+            "{bv:?}: {bits} against {approx:?}"
+        );
+    }
     for dy in -(ly as i32)..=0 {
         for dx in -(lx as i32)..=(256 - lx - lw) as i32 {
             let bv = MotionVector {

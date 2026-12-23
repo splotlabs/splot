@@ -8,7 +8,8 @@
 use std::sync::OnceLock;
 
 use crate::encoder_syntax::{
-    EncoderSyntaxError, IntraTileSyntax, IntrabcModes, IntrabcVectors, LeafBlock, MotionVector,
+    EncoderSyntaxError, IntraTileSyntax, IntrabcModes, IntrabcVectors, LeafBlock,
+    MV_PRECISION_EIGHTH_PEL, MotionVector, coded_difference,
 };
 
 use crate::intra_frame::SourceResidualCoder;
@@ -988,15 +989,14 @@ fn push_intrabc_candidate(
 /// Approximate bits of the difference of `bv` and `reference`, fitted to
 /// [`intrabc_bv_rate`] at the default CDFs. The split of the shell
 /// |row| + |col| costs about as many bits as its class, but few when the
-/// smaller part is at most one whole sample.
-fn approx_bvd_bits(bv: MotionVector, reference: MotionVector) -> u32 {
-    let (row, col) = (
-        bv.row.abs_diff(reference.row),
-        bv.col.abs_diff(reference.col),
-    );
-    let class = ((row + col) / 8).max(1).ilog2();
-    match row.min(col) / 8 {
-        _ if row + col == 0 => 0,
+/// smaller part is at most one unit of the coded precision.
+pub(crate) fn approx_bvd_bits(bv: MotionVector, reference: MotionVector) -> u32 {
+    let (precision, mvd) = coded_difference(bv, reference);
+    let shift = MV_PRECISION_EIGHTH_PEL - precision;
+    let [row, col] = [mvd.row, mvd.col].map(|part| part.unsigned_abs() >> shift);
+    let class = (row + col).max(1).ilog2();
+    match row.min(col) {
+        _ if bv == reference => 0,
         low @ 0..=1 => class + 5 + low,
         _ => 2 * class + 4,
     }

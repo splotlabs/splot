@@ -93,6 +93,7 @@ pub use inter::{
     AMVD_STEPS, EncoderReferences, INTERP_FILTERS, MV_PRECISION_EIGHTH_PEL, SingleMvs,
 };
 pub use intra::{Dip, IntraModes, Mrl};
+pub(crate) use intrabc::coded_difference;
 pub use intrabc::{IntrabcModes, IntrabcVectors};
 pub use palette::{PALETTE_COLORS, Palette};
 pub use parity::ParityHiding;
