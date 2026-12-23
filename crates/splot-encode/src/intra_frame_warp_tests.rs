@@ -391,10 +391,8 @@ fn warp_search_keeps_the_cheapest_models_under_the_bar() {
         .unwrap();
     let mut writer =
         KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
-    let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
-    let sb = writer.syntax().superblock_size4() * 4;
     let source = zooming_frame(&config, 1);
-    let padded = PaddedSource::new(&source, coder.chroma, mi_cols * 4 + sb, mi_rows * 4 + sb);
+    let padded = install_source(writer.syntax_mut(), &source, coder.chroma);
     let lambda = Lambda::from_qindex(90, config.bit_depth).unwrap();
     let motion = MotionSearch::new(
         writer.syntax(),
@@ -429,8 +427,8 @@ fn warp_search_keeps_the_cheapest_models_under_the_bar() {
                         syntax.price_inter_modes(&leaf, warp, &mut sink)?;
                         syntax.price_interp_filter(&leaf, warp, &mut sink)?;
                         let mut coded = motion.bits_cost(sink.bits);
-                        for (tx, samples) in syntax.luma_prediction(&leaf, warp)? {
-                            coded += padded.satd(&tx, &samples)?;
+                        for tx in syntax.luma_prediction(&leaf, warp)? {
+                            coded += syntax.samples.block_satd(&tx)?;
                         }
                         assert_eq!(cost, coded, "{warp:?}");
                     }

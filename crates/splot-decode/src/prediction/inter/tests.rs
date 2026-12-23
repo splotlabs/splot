@@ -13,7 +13,7 @@ use super::{
     CompoundOrderHint, MotionFieldHandle, TemporalMotionField, ccso_reference_slot,
     compound_is_joint_context_from_order_hints,
 };
-use crate::bitstream::tile_payload::{LumaCoeffBlock, reconstruct_cctx_pair_with};
+use crate::bitstream::tile_payload::{LumaCoeffBlock, cctx_pair_residuals_with};
 use crate::error::{DecodeError, DecodeHeaderStateError, Result};
 use crate::pipeline::frame_engine::finish::finish_walked_frame;
 use crate::pipeline::{
@@ -534,7 +534,8 @@ test_fns! {
         let mut uc = luma_coeff_block(&uq, 3, Some(5));
         uc.plane_tx_type = 6;
         let vc = all_zero_inter_coeff_block();
-        let want = crate::test_support::with_auto_backend!(b => reconstruct_cctx_pair_with(b, [uc.view(&uq), vc.view(&[])], [&pred[..]; 2], 101, (3, 2), 5, true, BitDepth::Eight)).unwrap();
+        let want = crate::test_support::with_auto_backend!(b => cctx_pair_residuals_with(b, [uc.view(&uq), vc.view(&[])], 101, (3, 2), 5, true, BitDepth::Eight)).unwrap();
+        let want = want.map(|res| res.iter().map(|r| (128 + r).clamp(0, 255) as u8).collect::<Vec<_>>());
         let rblks = [rblk(PlaneId::U, 6, 2, uc), rblk(PlaneId::Y, 0, 0, all_zero_inter_coeff_block()), rblk(PlaneId::V, 6, -2, vc)];
         crate::test_support::with_auto_backend!(b => super::add_inter_residual_to_workspace(b, &mut CurrentFrameSurface::Frame(&mut ws), &super::InterResidual { block_range: 0..3 }, &rblks, &uq, 101, false, true, BitDepth::Eight)).unwrap();
         assert_eq!([read_rect(&ws, PlaneId::U, rect), read_rect(&ws, PlaneId::V, rect)], want);

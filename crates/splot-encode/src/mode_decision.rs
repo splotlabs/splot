@@ -156,7 +156,7 @@ pub(crate) struct TrialCoder<'a, 'b> {
     /// The luma prediction SATD and mode and filter rate of the inter
     /// candidates of the current leaf whose search measured them.
     scored: Vec<(InterPrediction, u64, Bits)>,
-    /// The samples of one transform block, reused across blocks.
+    /// The predicted samples of one candidate, reused across candidates.
     samples: Vec<u16>,
     /// The intra cells of the primary reference: a leaf that can code inter
     /// and has none near skips the intra search.
@@ -270,13 +270,10 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         self.coded = walk.coded;
         let mut distortion = 0;
         for tx in blocks.iter().filter(|tx| planes.contains(&tx.plane)) {
-            self.syntax.reconstruction_into(tx, &mut self.samples)?;
-            distortion += self.coder.source.sse(tx, &self.samples)?;
+            let samples = &self.syntax.samples;
+            distortion += samples.block_sse(tx)?;
             if self.preset.psy_rd > 0 && tx.plane == 0 {
-                distortion += self
-                    .coder
-                    .source
-                    .ac_loss(tx, &self.samples, self.preset.psy_rd)?;
+                distortion += samples.block_ac_loss(tx, self.preset.psy_rd)?;
             }
         }
         Ok(RdCost {
@@ -302,8 +299,8 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
             if let Some(slot) = cost.get_mut(tx.plane)
                 && planes.contains(&tx.plane)
             {
-                self.syntax.predict_into(index, &mut self.samples)?;
-                *slot += self.coder.source.satd(tx, &self.samples)?;
+                self.syntax.predict(index)?;
+                *slot += self.syntax.samples.block_satd(tx)?;
             }
         }
         Ok(cost)
@@ -1041,12 +1038,13 @@ impl<'a> TrialCoder<'a, '_> {
         }
         let prediction = snap_prediction(self.syntax, leaf, prediction)?;
         let blocks = self.syntax.luma_prediction(leaf, prediction)?;
-        let Some((tx, samples)) = blocks.iter().find(|(tx, _)| tx.fills_block) else {
+        let Some(tx) = blocks.iter().find(|tx| tx.fills_block) else {
             return Ok(choice);
         };
+        let samples = self.syntax.samples.copy(tx)?;
         let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
         let rect = (tx.x, tx.y, 1 << log2_w, 1 << log2_h);
-        let quadrants = quadrant_sse(self.coder.source, rect, samples)?;
+        let quadrants = quadrant_sse(self.coder.source, rect, &samples)?;
         let total: u64 = quadrants.iter().sum();
         let max = quadrants.iter().copied().max().unwrap_or(0);
         if max * 64 <= total * u64::from(self.preset.inter_tx_split) {
@@ -1560,8 +1558,8 @@ impl<'a> TrialCoder<'a, '_> {
                 continue;
             };
             let mut satd = 0;
-            for (tx, samples) in &blocks {
-                satd += self.coder.source.satd(tx, samples)?;
+            for tx in &blocks {
+                satd += self.syntax.samples.block_satd(tx)?;
             }
             let mut sink = RateSink::adapting();
             self.syntax.price_inter_modes(leaf, prediction, &mut sink)?;

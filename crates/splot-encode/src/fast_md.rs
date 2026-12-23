@@ -22,7 +22,7 @@ use intra::{
 use partition::{FastLevels, select_fast_levels};
 
 use crate::mode_decision::estimate_search::EstimateResidualCoder;
-use crate::mode_decision::two_pass_partition;
+use crate::mode_decision::{codable, two_pass_partition};
 pub(crate) use screen_tree::ScreenTree;
 pub(crate) use staged::choose_leaf_shortlist;
 pub(crate) use tip_satd::{TIP_VECTORS, TipSatds, tip_satd};
@@ -557,14 +557,10 @@ fn pick_screen_leaf_rd(
         }
         let mut sink = RateSink::adapting();
         let mut trial = Walk::trial(syntax, &mut sink);
-        if let Ok(blocks) = trial.write_leaf(leaf, cand, state.coder, 0..3) {
+        if let Some(blocks) = codable(trial.write_leaf(leaf, cand, state.coder, 0..3))? {
             let mut distortion = 0u64;
             for tx in &blocks {
-                if syntax.reconstruction_into(tx, state.samples).is_ok()
-                    && let Ok(sse) = state.coder.source.sse(tx, state.samples)
-                {
-                    distortion += sse;
-                }
+                distortion += syntax.samples.block_sse(tx)?;
             }
             let cost = RdCost {
                 distortion,
@@ -1265,7 +1261,7 @@ fn choose_inter_leaf(
         }
         if leaf.has_chroma() && intra_choice.modes.palette.is_none() && (screen_tools || is_base) {
             intra_choice.modes.uv_mode =
-                best_chroma_mode(syntax, coder, leaf, intra_choice.modes, true, samples)?;
+                best_chroma_mode(syntax, coder, leaf, intra_choice.modes, true)?;
         }
         if let Some((buf, len)) = screen_cands
             && *len < buf.len()
@@ -1287,7 +1283,7 @@ fn choose_inter_leaf(
                 && !is_base
             {
                 intra_choice.modes.uv_mode =
-                    best_chroma_mode(syntax, coder, leaf, intra_choice.modes, true, samples)?;
+                    best_chroma_mode(syntax, coder, leaf, intra_choice.modes, true)?;
             }
             return Ok((intra_choice, intra_cost));
         }
@@ -1637,7 +1633,7 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
                 self.coder.candidate = true;
                 let res = self.code_leaf(node, split_cand);
                 self.coder.candidate = prev_cand;
-                if let Ok(rd) = res
+                if let Some(rd) = codable(res)?
                     && rd.cost(self.lambda) < best_rd.cost(self.lambda)
                 {
                     best_rd = rd;
@@ -1691,7 +1687,7 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
         let prev_cand = core::mem::replace(&mut self.coder.candidate, true);
         let cost = self.code_leaf(node, choice);
         self.coder.candidate = prev_cand;
-        crate::mode_decision::codable(cost)
+        codable(cost)
     }
 
     #[inline(never)]
@@ -1744,8 +1740,7 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
         self.coded = walk.coded;
         let mut distortion = 0;
         for tx in &blocks {
-            self.syntax.reconstruction_into(tx, &mut self.samples)?;
-            distortion += self.coder.source.sse(tx, &self.samples)?;
+            distortion += self.syntax.samples.block_sse(tx)?;
         }
         Ok(RdCost {
             distortion,

@@ -25,7 +25,7 @@ use crate::frame::{SourceFrame, SourcePlanes};
 use crate::kernels::kernels;
 use crate::kernels::motion::{Motion, WAYS, half_row, luma_row, sad8x8};
 use crate::preset::PresetParams;
-use splot_recon::{PlaneSize, ReconSample};
+use splot_recon::{PlaneSize, PlaneSlice, ReconSample};
 
 /// The side of a superblock, the unit of the search, in full samples.
 pub(crate) const SB: usize = 64;
@@ -99,9 +99,19 @@ impl<T: Copy + Default> Plane<T> {
             .then(|| &self.samples[py * self.stride + px..])
     }
 
-    /// Unpadded plane copied directly from a strided slice without redundant zero-initialization.
-    pub(crate) fn from_strided(src: &[T], src_stride: usize, width: usize, height: usize) -> Self {
-        Self::build_from_rows(width, height, 0, |y| &src[y * src_stride..][..width])
+    pub(crate) fn samples(&self) -> &[T] {
+        &self.samples
+    }
+
+    pub(crate) fn packed(samples: Vec<T>, width: usize, height: usize) -> Self {
+        debug_assert_eq!(samples.len(), width * height);
+        Self {
+            samples,
+            stride: width,
+            pad: 0,
+            width,
+            height,
+        }
     }
 
     /// Builds a padded plane from per-row slices without zero-initializing the
@@ -156,6 +166,12 @@ impl<T: Copy + Default> Plane<T> {
 }
 
 impl<T: ReconSample> Plane<T> {
+    /// The samples without the padding; `None` for a plane without samples.
+    pub(crate) fn visible(&self) -> Option<PlaneSlice<'_, T>> {
+        let samples = self.samples.get(self.pad * self.stride + self.pad..)?;
+        PlaneSlice::from_strided(samples, self.stride, self.width, self.height).ok()
+    }
+
     /// The plane of the rounded 2×2 means, padded by `pad`.
     pub(crate) fn halved(&self, pad: usize) -> Self {
         let (width, height) = (self.width.div_ceil(2), self.height.div_ceil(2));
