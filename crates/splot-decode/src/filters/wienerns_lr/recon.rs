@@ -214,18 +214,12 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
             progress.begin(&setup.ranges)?; Ok(OwnedFilterSetup { setup, progress })
         };
         /// Runs the full rolling loop-filter pipeline inline and returns the filtered frame with recycled records.
-        pub fn into_filtered_frame(self, backend: SimdBackend, core: Arc<FrameHeaderCore>, disable_loopfilters_across_tiles: bool, deblock_quant_deltas: DeblockQuantDeltas, writer: Option<FrameSlotWriter<T>>) -> FrozenFrame<T> => {
+        pub(crate) fn into_filtered_frame(self, backend: SimdBackend, core: Arc<FrameHeaderCore>, disable_loopfilters_across_tiles: bool, deblock_quant_deltas: DeblockQuantDeltas, writer: Option<FrameSlotWriter<T>>) -> FrozenFrame<T> => {
             let setup = self.into_owned_filter_setup(core, disable_loopfilters_across_tiles, writer.as_ref().map(FrameSlotWriter::progress_handle))?;
             OwnedFilterFrontier::start(setup, deblock_quant_deltas, None)?.run_inline(backend, None)?.finish(writer).0
         };
-    }
-}
-
-impl WienerNsLrReconSink<u16> {
-    def_fns! {
-        pub fn into_filtered_frame_u16(self, backend: SimdBackend, core: Arc<FrameHeaderCore>, disable_loopfilters_across_tiles: bool, deblock_quant_deltas: DeblockQuantDeltas) -> FrozenFrame<u16> => self.into_filtered_frame(backend, core, disable_loopfilters_across_tiles, deblock_quant_deltas, None);
         /// Runs loop restoration alone over post-CDEF/CCSO samples with § 7.20.2 rows from `deblocked`.
-        pub fn into_restored_frame(self, backend: SimdBackend, mut core: FrameHeaderCore, disable_loopfilters_across_tiles: bool, deblocked: &DecodedFrame<u16>) -> FrozenFrame<u16> => {
+        pub(crate) fn into_restored_frame(self, backend: SimdBackend, mut core: FrameHeaderCore, disable_loopfilters_across_tiles: bool, deblocked: &DecodedFrame<T>) -> FrozenFrame<T> => {
             let key = |i: splot_recon::DecodedFrameInfo| (i.bit_depth(), i.pixel_format(), i.coded_luma_size(), i.storage_luma_size());
             if key(deblocked.info()) != key(self.fields.info) { return Err(lr_pipeline_state_error()); }
             let mut ext = [None; 3];
@@ -729,7 +723,7 @@ def_fns! {
         CcsoError::Allocation(p) => filter_error(Some(*p), "CCSO lookup table"),
         _ => lr_pipeline_state_error(),
     };
-    pub fn lr_pipeline_state_error() -> crate::error::DecodeError => crate::error::DecodeHeaderStateError::InvalidLoopRestorationFilterState.into();
+    pub(crate) fn lr_pipeline_state_error() -> crate::error::DecodeError => crate::error::DecodeHeaderStateError::InvalidLoopRestorationFilterState.into();
     pub(crate) fn chroma_transform_deblock_block(x: usize, y: usize, chroma_tx: usize, shape: Option<TxShape>, (sub_x, sub_y): (u32, u32), qindex: u16, lossless: bool) -> Option<DeblockBlock> => {
         let shape = shape.or_else(|| TxShape::from_tx_size(chroma_tx))?;
         let (scale_x, scale_y) = (1usize.checked_shl(sub_x)?, 1usize.checked_shl(sub_y)?);

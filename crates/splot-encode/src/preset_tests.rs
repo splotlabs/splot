@@ -3,6 +3,7 @@
 
 use proptest::prelude::*;
 
+use super::LeafRefine::Off;
 use super::*;
 use crate::{Config, Encoder, SourceFrame};
 
@@ -32,7 +33,8 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(at_most(&slow.chroma_fast, &fast.chroma_fast));
         let (refined, full) = (slow.leaf_refine.values(), slow.fast_md.values());
         assert!(
-            (0..refined.len()).all(|i| !fast.leaf_refine.values()[i] || refined[i] || full[i] == 0)
+            (0..refined.len())
+                .all(|i| fast.leaf_refine.values()[i] == Off || refined[i] != Off || full[i] == 0)
         );
         assert!(at_most(&slow.estimate_residual, &fast.estimate_residual));
         assert!(fast.reference_layers <= slow.reference_layers);
@@ -288,6 +290,7 @@ fn set_overrides_one_field() -> core::result::Result<(), PresetError> {
     params.set("hme_ref_prune", "4")?;
     params.set("skip_early_breakout", "0,2,4,8")?;
     params.set("fast_md", "0,1,2,2")?;
+    params.set("leaf_refine", "1,true,2,false")?;
     params.set("tpl_pyramid", "2")?;
     let expected = PresetParams {
         gdf_candidates: 4,
@@ -303,6 +306,7 @@ fn set_overrides_one_field() -> core::result::Result<(), PresetError> {
         hme_ref_prune: 4,
         skip_early_breakout: Levels::by_frame([0, 2, 4, 8]),
         fast_md: Levels::by_frame([0, 1, 2, 2]),
+        leaf_refine: Levels::by_frame([LeafRefine::All, LeafRefine::All, LeafRefine::Splits, Off]),
         tpl_pyramid: 2,
         ..PRESETS[6]
     };
@@ -343,6 +347,7 @@ fn set_rejects_unknown_fields_and_bad_values() {
         ("motion_range", "65536"),
         ("rdoq", "2"),
         ("full_trials", "true"),
+        ("leaf_refine", "3"),
         ("rdoq", "yes"),
         ("tcq", "base"),
         ("tcq", "1,1"),

@@ -27,12 +27,13 @@ use std::sync::Arc;
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::tile::MI_SIZE_LOG2;
-use splot_recon::{CurrentFrameWorkspace, DecodedFrame, PlaneId, PlaneRect};
+use splot_recon::{CurrentFrameWorkspace, DecodedFrame, PlaneId, PlaneRect, ReconSample};
 
 use super::{
     EncoderSyntaxError, FrameStart, GdfFlags, IntraTileSyntax, LeafBlock, PartitionNode, Result,
     TransformBlock, rule, tile_count, tile_ranges, tx_log2,
 };
+use splot_decode::codec_shared::CodecSample;
 use splot_decode::codec_shared::filters::ccso::{CCSO_OFFSET, CcsoUnitGrid, ccso_sample_offsets};
 use splot_decode::codec_shared::filters::deblock::{ChromaDeblockRecords, DeblockBlock};
 use splot_decode::codec_shared::filters::wienerns_lr::tx_records::CdefState;
@@ -775,14 +776,14 @@ impl LrLayout {
 ///
 /// # Errors
 /// Returns [`EncoderSyntaxError::Rule`] when a filter stage rejects its inputs.
-pub fn apply_loop_filters(
+pub fn apply_loop_filters<T: CodecSample>(
     seq: &SequenceHeader,
     core: &FrameHeaderCore,
     recorder: &FilterRecorder,
-    frame: &DecodedFrame<u16>,
+    frame: &DecodedFrame<T>,
     (cdef_indices, ccso_blocks, gdf): (&[Option<usize>], &[Vec<u8>], Option<GdfFlags<'_>>),
     lr_on: &[(LrUnit, LrUnitType)],
-) -> Result<DecodedFrame<u16>> {
+) -> Result<DecodedFrame<T>> {
     let (backend, sink) = prepare_filter_sink(
         seq,
         core,
@@ -791,29 +792,25 @@ pub fn apply_loop_filters(
         (cdef_indices, ccso_blocks, gdf),
         lr_on,
     )?;
-    sink.into_filtered_frame_u16(
+    T::filter_frame(
         backend,
+        sink,
         Arc::new(core.clone()),
         seq.filter.disable_loopfilters_across_tiles,
         splot_decode::codec_shared::pipeline::deblock_quant_deltas(seq, core),
     )
-    .and_then(|(filtered, _)| {
-        filtered.ok_or_else(
-            splot_decode::codec_shared::filters::wienerns_lr::recon::lr_pipeline_state_error,
-        )
-    })
     .map_err(rule("loop filters"))
 }
 
 /// The § 7.20.2 (`docs/spec/av2/1.0.0/07-decoding-process.md`) source frames
 /// of [`apply_loop_restoration`].
 #[derive(Clone, Copy)]
-pub struct RestorationSources<'a> {
+pub struct RestorationSources<'a, T: ReconSample> {
     /// Deblocked frame read for the two rows past each restoration stripe and
     /// for lossless samples.
-    pub deblocked: &'a DecodedFrame<u16>,
+    pub deblocked: &'a DecodedFrame<T>,
     /// Post-CDEF/CCSO frame read inside each restoration stripe.
-    pub filtered: &'a DecodedFrame<u16>,
+    pub filtered: &'a DecodedFrame<T>,
 }
 
 /// Runs the decoder's loop restoration (§ 7.20,
@@ -825,13 +822,13 @@ pub struct RestorationSources<'a> {
 /// Returns [`EncoderSyntaxError::Unsupported`] when `sources.deblocked` and
 /// `sources.filtered` differ in sample geometry, or [`EncoderSyntaxError::Rule`]
 /// when loop restoration rejects its inputs.
-pub fn apply_loop_restoration(
+pub fn apply_loop_restoration<T: CodecSample>(
     seq: &SequenceHeader,
     core: &FrameHeaderCore,
     recorder: &FilterRecorder,
-    sources: RestorationSources<'_>,
+    sources: RestorationSources<'_, T>,
     lr_on: &[(LrUnit, LrUnitType)],
-) -> Result<DecodedFrame<u16>> {
+) -> Result<DecodedFrame<T>> {
     let (a, b) = (sources.deblocked.info(), sources.filtered.info());
     if a.bit_depth() != b.bit_depth()
         || a.pixel_format() != b.pixel_format()
@@ -850,30 +847,26 @@ pub fn apply_loop_restoration(
         (&[], &[], None),
         lr_on,
     )?;
-    sink.into_restored_frame(
+    T::restore_frame(
         backend,
+        sink,
         core.clone(),
         seq.filter.disable_loopfilters_across_tiles,
         sources.deblocked,
     )
-    .and_then(|(restored, _)| {
-        restored.ok_or_else(
-            splot_decode::codec_shared::filters::wienerns_lr::recon::lr_pipeline_state_error,
-        )
-    })
     .map_err(rule("loop restoration"))
 }
 
-fn prepare_filter_sink(
+fn prepare_filter_sink<T: ReconSample>(
     seq: &SequenceHeader,
     core: &FrameHeaderCore,
     recorder: &FilterRecorder,
-    frame: &DecodedFrame<u16>,
+    frame: &DecodedFrame<T>,
     (cdef_indices, ccso_blocks, gdf): (&[Option<usize>], &[Vec<u8>], Option<GdfFlags<'_>>),
     lr_on: &[(LrUnit, LrUnitType)],
 ) -> Result<(
     splot_core::simd::SimdBackend,
-    splot_decode::codec_shared::filters::wienerns_lr::recon::WienerNsLrReconSink<u16>,
+    splot_decode::codec_shared::filters::wienerns_lr::recon::WienerNsLrReconSink<T>,
 )> {
     let layouts = LrLayout::tiles(seq, core)?;
     let mut lr_source_blocks = Vec::new();
@@ -907,7 +900,8 @@ fn prepare_filter_sink(
         splot_decode::codec_shared::filters::cdef::CdefUnitGrid::new(rows, cols, cdef_indices)
             .map_err(rule("cdef_idx grid"))?;
     let backend = crate::simd_backend().ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
-    let mut workspace = CurrentFrameWorkspace::new(frame.info(), 0).map_err(rule("workspace"))?;
+    let mut workspace =
+        CurrentFrameWorkspace::new(frame.info(), T::default()).map_err(rule("workspace"))?;
     copy_luma_rect(
         backend,
         &mut workspace,
@@ -1036,11 +1030,11 @@ const IDENTITY_PC_WIENER_CLASSES: [u8; splot_recon::PC_WIENER_LUT_CLASSES] = {
 /// # Errors
 /// Returns [`EncoderSyntaxError::Rule`] when the transform records do not
 /// cover the frame or a classification step rejects its inputs.
-pub fn pc_wiener_cell_classes(
+pub fn pc_wiener_cell_classes<T: ReconSample>(
     seq: &SequenceHeader,
     core: &FrameHeaderCore,
     recorder: &FilterRecorder,
-    (deblocked, filtered): (&DecodedFrame<u16>, &DecodedFrame<u16>),
+    (deblocked, filtered): (&DecodedFrame<T>, &DecodedFrame<T>),
 ) -> Result<PcWienerClassMap> {
     let facts = minimal_partition_frame_facts(seq, core).map_err(rule("frame facts"))?;
     let (mi_rows, mi_cols) = (facts.mi_rows(), facts.mi_cols());
@@ -1129,7 +1123,7 @@ pub fn pc_wiener_cell_classes(
                         window.push(src[base_idx + sx]);
                     }
                 }
-                let row_ptrs: Vec<&[u16]> = window.chunks_exact(win_w).collect();
+                let row_ptrs: Vec<&[T]> = window.chunks_exact(win_w).collect();
                 let rows = splot_recon::CheckedRows::new_with(backend, &row_ptrs, params.bit_depth)
                     .map_err(rule("PC-Wiener classes"))?;
                 let cells = splot_recon::pc_wiener_classify_grid_padded_classes_into_with(
@@ -1181,16 +1175,17 @@ impl PcWienerClassMap {
 /// # Errors
 /// Returns [`EncoderSyntaxError`] when the frame has another tile count or the
 /// frames differ in geometry.
-pub fn merge_tiles(
+pub fn merge_tiles<T: ReconSample>(
     core: &FrameHeaderCore,
-    tiles: &[DecodedFrame<u16>],
-) -> Result<DecodedFrame<u16>> {
+    tiles: &[DecodedFrame<T>],
+) -> Result<DecodedFrame<T>> {
     let first = tiles
         .first()
         .filter(|_| tiles.len() == tile_count(core))
         .ok_or(EncoderSyntaxError::Unsupported("one frame per tile"))?;
     let backend = crate::simd_backend().ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
-    let mut workspace = CurrentFrameWorkspace::new(first.info(), 0).map_err(rule("workspace"))?;
+    let mut workspace =
+        CurrentFrameWorkspace::new(first.info(), T::default()).map_err(rule("workspace"))?;
     for (tile, frame) in tiles.iter().enumerate() {
         let (rows, cols) = tile_ranges(core, tile)?;
         copy_luma_rect(
@@ -1210,10 +1205,10 @@ pub fn merge_tiles(
 
 /// Copies the samples of `frame` over the luma rectangle `(x, y, width,
 /// height)`, and the chroma rectangles under it, into `workspace`.
-fn copy_luma_rect(
+fn copy_luma_rect<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
-    workspace: &mut CurrentFrameWorkspace<u16>,
-    frame: &DecodedFrame<u16>,
+    workspace: &mut CurrentFrameWorkspace<T>,
+    frame: &DecodedFrame<T>,
     (x, y, width, height): (usize, usize, usize, usize),
 ) -> Result<()> {
     let format = frame.info().pixel_format();
