@@ -259,10 +259,7 @@ impl FrameCoder for PyramidRecorder {
             if plan.layer == 0 {
                 bases.push(plan.display_index);
             }
-            recon.insert(
-                plan.display_index,
-                raw_bytes(frame.recon.iter().map(Vec::as_slice), self.bit_depth),
-            );
+            recon.insert(plan.display_index, recon_bytes(frame, self.bit_depth));
         }
         Ok(coded)
     }

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use super::*;
 use crate::encoder_syntax::LeafBlock;
+use crate::frame::visible_planes;
 use crate::headers::{FrameTiles, build_key_frame_header};
 
 use crate::config::{RateControlMode, TileLayout};
@@ -21,7 +22,7 @@ use crate::rate_control::FrameType;
 use crate::rd::partition::search_partition;
 use crate::test_support::{
     Rng, assert_same_samples, avm_decode, avm_decoder, decode, each_case, encode_layers, raw_bytes,
-    refs_for,
+    recon_bytes, refs_for,
 };
 use crate::tile_writer::{
     CompoundModes, InterMode, InterModes, InterPrediction, LeafChoice, MotionVector, PARTITIONS,
@@ -229,10 +230,6 @@ fn code_stream(config: &Config, seeds: &[u32]) -> Vec<CodedFrame> {
         .collect()
 }
 
-fn recon_bytes(coded: &CodedFrame, bit_depth: BitDepth) -> Vec<u8> {
-    raw_bytes(coded.recon.iter().map(Vec::as_slice), bit_depth)
-}
-
 /// `(width, height, bit depth, preset, qp)`: odd sizes, both superblock sizes
 /// (presets 0 to 6 code 128x128, 10 codes 64x64), and the qp extremes. The
 /// slow presets code small frames, so debug test runs stay short.
@@ -333,7 +330,7 @@ fn monochrome_streams_decode_to_the_encoder_recon_on_any_thread_count() {
         assert!(
             coded
                 .iter()
-                .all(|f| f.recon[1].is_empty() && f.recon[2].is_empty())
+                .all(|f| f.recon.info().pixel_format().is_monochrome())
         );
         let units: Vec<u8> = coded.iter().flat_map(|f| f.temporal_unit.clone()).collect();
         let expected: Vec<u8> = coded
@@ -1691,7 +1688,7 @@ fn inter_stream_of(
             (&[], &[], ExtendedLayerId::BASE),
         )
         .unwrap();
-    let planes = visible_planes(&recon).unwrap();
+    let planes = visible_planes(&recon);
     expected.extend(raw_bytes(
         planes.iter().map(Vec::as_slice),
         config.bit_depth,

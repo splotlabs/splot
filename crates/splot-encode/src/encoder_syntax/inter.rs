@@ -20,8 +20,7 @@ use splot_core::headers::sequence::SequenceHeader;
 use splot_core::span::ByteOffset;
 use splot_core::types::{EmbeddedLayerId, ObuType};
 use splot_recon::{
-    BitDepth, DecodedFrame, InterIntraMode, InterpolationFilter, PlaneSlice, SharedFrame,
-    SubpelPredictParams,
+    BitDepth, InterIntraMode, InterpolationFilter, PlaneSlice, SharedFrame, SubpelPredictParams,
 };
 
 use super::compound::InterPrediction;
@@ -181,7 +180,7 @@ impl EncoderReferences {
     pub fn update(
         &mut self,
         core: &FrameHeaderCore,
-        frame: DecodedFrame<u16>,
+        frame: SharedFrame<u16>,
         initial: &FrameStart,
         tiles: &[TileEnd],
         ccso_blocks: &[Vec<u8>],
@@ -224,7 +223,7 @@ impl EncoderReferences {
             self.frames.push(None);
         }
         self.frames[index] = Some((
-            SharedFrame::new(frame),
+            frame,
             cdfs,
             motion,
             Arc::new(core.clone()),

@@ -104,12 +104,13 @@ impl FrameCoder for SourceRecording {
     }
 }
 
-/// A filtered stream: its units, the encoder recon in display order, the
+/// A filtered stream: its units, their statistics, the encoder recon in display order, the
 /// loop filters coded in some frame, the display indices coded from a
 /// filtered source, the source each frame was coded from, and the display
 /// indices of the mini-GOP base frames (layer 0).
 struct Stream {
     units: Vec<Vec<u8>>,
+    stats: Vec<crate::FrameStats>,
     recon: Vec<u8>,
     tools: [bool; 5],
     filtered: Vec<u64>,
@@ -148,16 +149,20 @@ fn tf_stream_of(
         frames: Arc::clone(&coded),
     };
     let mut encoder = Encoder::with_coder(config.clone(), Box::new(coder)).unwrap();
-    let mut units = Vec::new();
+    let (mut units, mut stats) = (Vec::new(), Vec::new());
+    let mut push = |packet: crate::Packet| {
+        units.push(packet.data);
+        stats.extend(packet.stats);
+    };
     for index in 0..frames {
         encoder.send_frame(make(&config, index)).unwrap();
         while !bulk && let Some(packet) = encoder.receive_packet().unwrap() {
-            units.push(packet.data);
+            push(packet);
         }
     }
     encoder.flush().unwrap();
     while let Some(packet) = encoder.receive_packet().unwrap() {
-        units.push(packet.data);
+        push(packet);
     }
     let frames = coded.lock().unwrap();
     let filtered = frames
@@ -167,6 +172,7 @@ fn tf_stream_of(
         .collect();
     Stream {
         units,
+        stats,
         recon: frames.values().flat_map(|f| f.0.iter().copied()).collect(),
         tools: core::array::from_fn(|i| frames.values().any(|f| f.1[i])),
         filtered,
@@ -226,6 +232,31 @@ fn filtered_streams_decode_to_the_encoder_recon_on_any_thread_count() {
             });
         },
     );
+}
+
+/// The statistics compare the recon with the input frame, also where the
+/// encoder coded a filtered source.
+#[test]
+fn stats_compare_filtered_frames_with_the_input() {
+    let config = config(200, 136, BitDepth::Eight, 9, 160);
+    let stream = tf_stream(config.clone(), &[ON[0], ("mini_gop_size", "2")], 1);
+    assert_eq!(stream.filtered, [2, 4, 6, 8]);
+    assert_eq!(stream.stats.len(), 9);
+    for stats in stream.stats {
+        let input = noisy_frame(&config, stats.display_index as u32);
+        let mut recon = &stream.recon[stats.display_index as usize * (200 * 136 * 3 / 2)..];
+        let psnr = [stats.psnr_y, stats.psnr_u, stats.psnr_v];
+        for (plane, psnr) in input.planes().iter().zip(psnr) {
+            let coded = recon.split_off(..plane.len()).unwrap();
+            let error = plane
+                .iter()
+                .zip(coded)
+                .map(|(&a, &b)| u64::from(a.abs_diff(b.into())).pow(2))
+                .sum();
+            let expected = crate::stats::psnr(error, plane.len(), BitDepth::Eight);
+            assert_eq!(psnr.to_bits(), expected.to_bits(), "{stats:?}");
+        }
+    }
 }
 
 /// A zero frame count or strength codes the stream of the filter off, and

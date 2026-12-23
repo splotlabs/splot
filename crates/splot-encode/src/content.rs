@@ -25,7 +25,7 @@ use splot_core::headers::metadata::{
 use splot_core::headers::sequence::{SequenceHeader, TimingInfo};
 use splot_core::span::ByteOffset;
 use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, TemporalLayerId};
-use splot_recon::{BitDepth, PixelFormat, for_each_sample_byte_chunk};
+use splot_recon::{DecodedFrame, PixelFormat, PlaneId, for_each_sample_byte_chunk};
 
 use crate::config::Config;
 use crate::error::{Error, Result};
@@ -534,31 +534,33 @@ impl FrameMetadata {
 
 impl FrameHash {
     /// The suffix `metadata_decoded_frame_hash()` OBU (§ 5.17.12) of the
-    /// visible output `planes` at `bit_depth`, `hash_type` 0 (MD5) over the
+    /// visible planes of `recon` at `bit_depth`, `hash_type` 0 (MD5) over the
     /// § 6.16.13 sample bytes, in the frame's `(mlayer, tlayer)`; a
     /// `monochrome` frame hashes only Y.
     #[cold]
     #[inline(never)]
     pub(crate) fn obu(
         self,
-        planes: &[Vec<u16>; 3],
-        bit_depth: BitDepth,
-        monochrome: bool,
+        recon: &DecodedFrame<u16>,
         (xlayer, mlayer, tlayer): (ExtendedLayerId, EmbeddedLayerId, TemporalLayerId),
     ) -> Result<Vec<u8>> {
         let backend = crate::simd_backend().ok_or(Error::Unsupported {
             what: "SIMD backend",
         })?;
-        let planes = &planes[..if monochrome { 1 } else { 3 }];
+        let planes = [PlaneId::Y, PlaneId::U, PlaneId::V].map(|id| recon.plane(id));
         let mut frame = Md5::new();
         let mut plane_hashes = Vec::new();
-        for plane in planes {
+        for plane in planes.into_iter().flatten() {
             let mut hasher = Md5::new();
             let target = match self {
                 Self::Frame => &mut frame,
                 Self::PerPlane => &mut hasher,
             };
-            for_each_sample_byte_chunk(backend, bit_depth, plane, |bytes| target.update(bytes));
+            for row in plane.visible_rows() {
+                for_each_sample_byte_chunk(backend, recon.bit_depth(), row, |bytes| {
+                    target.update(bytes);
+                });
+            }
             if self == Self::PerPlane {
                 plane_hashes.push(hasher.finalize().into());
             }
@@ -567,7 +569,7 @@ impl FrameHash {
             hash_type: 0,
             per_plane: self == Self::PerPlane,
             has_grain: false,
-            is_monochrome: monochrome,
+            is_monochrome: recon.pixel_format().is_monochrome(),
             reserved: 0,
             frame_hash: (self == Self::Frame).then(|| frame.finalize().into()),
             plane_hashes,
