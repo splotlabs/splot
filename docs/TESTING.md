@@ -153,6 +153,50 @@ Give the reason for every unavailable field. Include no source samples or privat
 | `frames.jsonl` | Run ID, generation, display index, submission and packet ns, coding index, attempt, outcome, qindex, role, references, setup and search counts |
 | `decision.md` | Raw links, reproduction command, approval, A/A noise, intervals, time match, curves, class means, worst cases, visual findings, correctness results, keep or stop and reasons |
 
+### Internal search report (ENC-CONTEXT-RECEIVE-PACKET)
+
+Build the measurement binary separately. Keep the unmodified release for cost and packet checks.
+
+```sh
+cargo test --locked -p splot-encode --features search-observer --lib study::tests
+cargo fast --features splot-encode/search-observer --target-dir target/search-observer
+SPLOT_SEARCH_REPORT=observe target/search-observer/release/splot encode target/auto/call.y4m --threads 1 --preset 6 --crf 30 --limit 65 -o target/auto/observed.ivf 2>target/auto/events.jsonl
+```
+
+Only this build reads `SPLOT_SEARCH_REPORT`. The probes preserve encoder decisions. Request block traces separately.
+Use `legacy` for timing and plans, or `observe` for all counters. Use `candidate`, `screen`, `motion` or `budget` for one group.
+
+For bitstream checks alone, unset `SPLOT_SEARCH_REPORT`. A requested report must reach standard error.
+After output completion, the observer checks the staged counts. It accepts up to 4096 inputs and 4096 coding attempts.
+Excess counts prevent reporting. A report failure returns an error but leaves the finished stream intact. Reject incomplete reports.
+The run clock covers encoder creation, input, output and drain. It excludes report serialization.
+With `--two-pass`, the clock excludes the first pass. Use an external timer for both passes.
+The peak queue counts submissions without a returned packet. Packets from one `reconfigure` call share one receipt time.
+Match sources by generation and display index. A nonnegative `show_slot` identifies show-existing output.
+Match attempts by generation, coding index and retry. Only `recoded` or `tip` replaces the normal tree. A final retry can commit.
+`primary_slot` identifies the planned reference slot (−1 if absent). The frame can still start with default CDFs.
+Charge each attempt, including hidden frames. Count only `Committed` as output blocks.
+
+Run fractions cover fresh partition searches and cache hits, including chroma-only leaves and discarded partitions.
+They measure staged inter, multiple choices, permitted palette, motion and fresh search.
+Use `CapacityBlocks` to find full lists with proposals left. Check the legality of each alternative separately.
+Separate eligibility from search counts. Setup time includes motion search construction and the block vector index.
+
+Choice arrays use intra, palette, IntraBC, near, new, global, compound, skip and warp order.
+For staged search (`fast_md = 1`), `Generated` counts proposals. `Preselection` counts removals by class ranking or an exact early match.
+`Shortlisted` counts retained choices. `Tried` counts fresh RD trials, including extra transform splits.
+`Reused` counts successful cached evaluations. `ReuseUnsupported` counts rejected cached choices before a fresh search.
+`Scored` excludes unsupported trials and other errors (`CodingFailure`). Untried choices have no measured loss.
+`Selected` counts search winners. `Written` counts syntax after leaf refinement and before replacement.
+For `fast_md = 0`, separate `EstimateTrial`, `DeadzoneTrial` and `FullTrial` from `SkipTrial` and `SkipExit`.
+Charge the extra searches in `refinement` separately. `Refined` counts leaves and `Changed` counts changes to the partition winner.
+`RankInput` covers the old choice, the staged list and transform splits. Check `RankUnsupported`, `RankPruned`, `RankEqual` and `RecodeTrial`.
+`PaletteSearch` counts color scans. `IbcSearch` counts block vector searches. Both include attempts that return no candidate.
+`MotionSearch` includes unsuccessful TIP NEWMV searches. `MotionCached` counts hits.
+`WarpReturned` counts staged searches whose first proposal has a usable luma SATD. Full search counts any nonempty result.
+Search arrays cover only palette and IntraBC in `screen` and only inter choices in `motion`. Other entries show zero without measurement.
+Missing counters mean zero only within the selected group. `Written`, `Committed` and `Replaced` include every choice category.
+
 ## Isolated SIMD kernels
 
 Use `list --implementation ID` to see every matching selector. Reproduce saved results with the same host, build flags, profile, and SIMD policy.

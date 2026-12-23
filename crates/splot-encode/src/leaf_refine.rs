@@ -41,9 +41,13 @@ pub(crate) fn refine_tree(
     let mut trial =
         TrialCoder::with_scratch(syntax, coder, inputs.preset, lambda, inputs.motion, scratch);
     trial.reference_intra = inputs.reference_intra;
+    #[cfg(feature = "search-observer")]
+    trial.coder.work.swap_refinement();
     let refined = recode(&mut trial, root, tree, &mut |trial, node, choice| {
         trial.refine_leaf(node, choice, inputs)
     });
+    #[cfg(feature = "search-observer")]
+    trial.coder.work.swap_refinement();
     coder.trial_scratch = trial.into_scratch();
     refined.map(drop)
 }
@@ -80,6 +84,10 @@ impl TrialCoder<'_, '_> {
                     &leaf,
                     &mut self.samples,
                 )?;
+                #[cfg(feature = "search-observer")]
+                for &entry in &list[..count] {
+                    self.coder.work.choice(Stage::Shortlisted, entry);
+                }
                 self.code_ranked(at, &list[..count], 1, &mut best)?;
             }
             let splits: Vec<_> = self
@@ -94,6 +102,13 @@ impl TrialCoder<'_, '_> {
             self.code_ranked(at, &splits, CODED_SPLITS, &mut best)?;
         }
         self.restore(&best.after)?;
+        #[cfg(feature = "search-observer")]
+        {
+            self.coder.work.add(Metric::Refined, 1);
+            self.coder
+                .work
+                .add(Metric::Changed, usize::from(*choice != best.choice));
+        }
         *choice = best.choice;
         Ok(best.cost)
     }
@@ -117,13 +132,25 @@ impl TrialCoder<'_, '_> {
             };
             ranked.extend(cost.map(|cost| (cost, choice)));
         }
+        #[cfg(feature = "search-observer")]
+        {
+            let work = &self.coder.work;
+            work.add(Metric::RankInput, choices.len());
+            work.add(Metric::RankUnsupported, choices.len() - ranked.len());
+            work.add(Metric::RankPruned, ranked.len().saturating_sub(keep));
+        }
         ranked.sort_by_key(|&(cost, _)| cost);
         for (_, choice) in ranked.into_iter().take(keep) {
             if choice == best.choice {
+                #[cfg(feature = "search-observer")]
+                self.coder.work.add(Metric::RankEqual, 1);
                 continue;
             }
             self.restore(start)?;
-            let Some(cost) = codable(self.code_leaf(node, choice))? else {
+            let result = self.code_leaf(node, choice);
+            #[cfg(feature = "search-observer")]
+            self.coder.work.trial(Metric::RecodeTrial, choice, &result);
+            let Some(cost) = codable(result)? else {
                 continue;
             };
             if cost.cost(self.lambda) < best.cost.cost(self.lambda) {

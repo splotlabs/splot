@@ -182,6 +182,9 @@ impl TransformDecision {
 /// another type, the writer codes the block again through [`Self::code`] with
 /// `DCT_DCT`; all-zero levels simply take `DCT_DCT`.
 pub(crate) trait ResidualCoder {
+    #[cfg(feature = "search-observer")]
+    fn written(&self, _choice: LeafChoice) {}
+
     /// Whether this coder inspects the prediction buffer passed to [`Self::code`],
     /// [`Self::code_luma`], and [`Self::code_chroma_pair`]. Replay coders can
     /// return `false` to skip redundant workspace readbacks.

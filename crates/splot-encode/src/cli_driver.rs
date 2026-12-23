@@ -507,9 +507,15 @@ pub fn run(req: &CliEncodeRequest) -> Result<(), String> {
         })?;
         config.first_pass = first_pass(req, &config)?;
     }
+    #[cfg(feature = "search-observer")]
+    let study = crate::study::Study::from_env()?;
     let mut encoder = ctx(Encoder::new(config.clone()), || {
         "failed to create the encoder".to_owned()
     })?;
+    #[cfg(feature = "search-observer")]
+    {
+        encoder.study = study;
+    }
     let mut writer = None;
     let mut stdout = io::stdout().lock();
     if req.stats {
@@ -607,6 +613,14 @@ pub fn run(req: &CliEncodeRequest) -> Result<(), String> {
         }
         Some(Output::AnnexB(mut writer)) => writer.flush().map_err(|e| e.to_string())?,
         None => return Err("the input has no frames".to_owned()),
+    }
+    #[cfg(feature = "search-observer")]
+    if let Some(study) = &mut encoder.study {
+        let mut report = BufWriter::new(io::stderr().lock());
+        study
+            .write(&mut report)
+            .and_then(|()| report.flush())
+            .map_err(|error| error.to_string())?;
     }
     Ok(())
 }
