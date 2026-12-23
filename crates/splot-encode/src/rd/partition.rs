@@ -86,8 +86,7 @@ pub(crate) trait PartitionSearch {
     fn replays(&self, _tree: &PartitionTree) -> bool {
         true
     }
-    /// Preferred binary split (`Horz` or `Vert`) for a screen node when
-    /// directional row/column variance clearly favors one axis.
+    /// The binary split of a screen node that its row or column variance clearly favors.
     fn preferred_nsq(&self, _node: Self::Node) -> Option<Partition> {
         None
     }
@@ -1089,8 +1088,7 @@ fn filter_fast_candidates<S: PartitionSearch>(
                 .into_iter()
                 .find(|&p| candidates.iter().any(|&(c, _)| c == p))
         });
-        // `HORZ` and `VERT` of a square reach the same quadrants: the memo
-        // replays them, thus the second shape costs only its two halves.
+        // Both halvings of a square reach the same quadrants, which the memo replays.
         let nsq = if w == h && split == Some(Partition::Horz) {
             Some(Partition::Vert)
         } else {
