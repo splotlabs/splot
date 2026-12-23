@@ -264,12 +264,12 @@ def verify(clip, identity, settings, host, work, checks):
     result = work / "scores.json"
     with check("quality", ["vmaf", "-r", source, "-d", recon.name, "-m", f"version={model}",
                            "--feature", "float_ms_ssim", "--feature", "psnr=enable_mse=true", "--threads", "1",
-                           "--json", "--quiet", "-o", result.name]):
+                           "--json", "--quiet", "-o", result.name]) as row:
         report = json.loads(result.read_text())
         if (report["version"] != "3.2.0"
                 or [r["frameNum"] for r in report["frames"]] != list(range(identity["frames"]))):
             raise ValueError("Check the libvmaf version and the number of frames.")
-        quality = scores(clip, [r["metrics"] for r in report["frames"]])
+        quality = row["quality"] = scores(clip, [r["metrics"] for r in report["frames"]])
     recon.unlink()
     stream, verified = work / "run.ivf", work / "checked.yuv"
     mode = "observe" if preset == 6 else "legacy"
@@ -314,7 +314,7 @@ def scores(clip, metrics):
 
 def competing_jobs(ignore_pid=None):
     jobs = {"avmenc", "avmdec", "rustc", "rustdoc", "clippy-driver", "cargo", "splot", "studio_engine",
-            "clang", "ffmpeg", "vmaf", "xcodebuild"}
+            "clang", "ffmpeg", "vmaf", "xcodebuild", "SvtAv1EncApp", "SvtAv2EncApp", "svtav2"}
     count = 0
     for line in command("ps", "-A", "-o", "pid=,pcpu=,comm=").splitlines():
         pid, cpu, path = line.split(None, 2)
@@ -532,15 +532,18 @@ def batch(args, manifest, binaries, host, work, samples, frames, checks):
             elif digest != outputs[preset]:
                 raise ValueError(f"The {name} packet bytes changed at P{preset}.")
             if pair >= 0:
-                decode = ["./splot-before", "decode", stream.name, "--output-format", "raw",
-                          "--threads", str(args.threads), "-o", "-"]
-                record["decode_argv"] = decode
-                cost = measure(decode, host, work / "decode.log", cwd=work, monitor=True)
-                record.update(decode_ns=cost["process_ns"], decode_activity=cost["activity"])
-                end_context = snapshot(host)
-                record["snapshots"] = [start_context, end_context]
-                start_context = end_context
-            stream.unlink()
+                record["snapshots"] = [start_context]
+        if pair >= 0:
+            decode = ["./splot-before", "decode", stream.name, "--output-format", "raw",
+                      "--threads", str(args.threads), "-o", "-"]
+            row = dict(identity, run_id=f"{run_id}-decode", encode_run_id=run_id, phase="scheduled-decode",
+                       preset=preset, ivf_sha256=digest, argv=decode, status="passed")
+            with save_record(checks, row):
+                row.update(measure(decode, host, work / "decode.log", cwd=work, monitor=True))
+            record.update(decode_argv=decode, decode_ns=row["process_ns"], decode_activity=row["activity"])
+            start_context = snapshot(host)
+            record["snapshots"].append(start_context)
+        stream.unlink()
         records.append(record)
         print(run_id, record["status"], name, record.get("process_ns", "-"), flush=True)
 

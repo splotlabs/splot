@@ -61,12 +61,35 @@ class Records(unittest.TestCase):
             sample = json.loads(samples.getvalue())
             self.assertEqual((sample["status"], sample["failure"]), ("failed", "KeyboardInterrupt"))
 
+    def test_scheduled_decoder_has_its_own_result(self):
+        media = self.path.parent
+        source = media / "call.y4m"
+        manifest = baseline.corpus.catalog()
+        source.write_bytes(b"DKIF\x00\x00\x20\x00AV02" + bytes(20) + b"".join(
+            struct.pack("<IQ", 1, i) + b"x" for i in range(manifest["frames"])))
+        tool = media / "tool"
+        tool.write_text('#!/bin/sh\nif [ "$1" = encode ]; then cp "$2" run.ivf; else exit 1; fi\n')
+        tool.chmod(0o700)
+        self.path.mkdir()
+        args = Namespace(case="observer", input="call", media=media, threads=1, crf=30, repeat=0, profile=False)
+        samples, checks = io.StringIO(), io.StringIO()
+        with (patch.object(baseline, "snapshot", return_value={}),
+              self.assertRaisesRegex(RuntimeError, r"Read decode\.log")):
+            baseline.batch(args, manifest, {"before": tool}, {}, self.path, samples, io.StringIO(), checks)
+        encoded, decoded = json.loads(samples.getvalue()), json.loads(checks.getvalue())
+        self.assertEqual((encoded["status"], decoded["status"], decoded["failure"]), ("warm", "failed", "RuntimeError"))
+        self.assertEqual(decoded["encode_run_id"], encoded["run_id"])
+        self.assertEqual(decoded["ivf_sha256"], encoded["ivf_sha256"])
+        self.assertEqual(decoded["argv"][:3], ["./splot-before", "decode", "run.ivf"])
+        self.assertNotEqual(decoded["run_id"], encoded["run_id"])
+
     def test_measure_samples_activity_and_excludes_the_child(self):
         tools = ("123 95.0 splot-before\n124 90.0 /bin/rustc\n125 2.0 /bin/splot\n126 10.0 splot-probe\n"
-                 "127 15.0 splot-after\n128 20.0 probe\n129 30.0 before\n130 50.0 after")
+                 "127 15.0 splot-after\n128 20.0 probe\n129 30.0 before\n130 50.0 after\n"
+                 "131 30.0 SvtAv1EncApp\n132 57.0 /bin/svtav2")
         with patch.object(baseline, "command", return_value=tools):
-            self.assertEqual(baseline.competing_jobs(123), 3)
-            self.assertEqual(baseline.competing_jobs(), 4)
+            self.assertEqual(baseline.competing_jobs(123), 5)
+            self.assertEqual(baseline.competing_jobs(), 6)
 
         ready = self.path.with_name("sampled")
 
@@ -93,7 +116,7 @@ class Records(unittest.TestCase):
                 checks = io.StringIO()
                 (self.path.parent / "avm.yuv").write_bytes(bytes(6))
                 (self.path.parent / "recon.y4m").write_bytes(b"YUV4MPEG2 W2 H2\nFRAME\n" + bytes(6))
-                (self.path.parent / "scores.json").write_text('{"version":"3.2.0","frames":[{"frameNum":0,"metrics":{}}]}')
+                (self.path.parent / "scores.json").write_text('{"version":"3.2.0","frames":[{"frameNum":0,"metrics":{"vmaf":82}}]}')
                 (self.path.parent / "run.ivf").touch()
                 (self.path.parent / "checked.yuv").write_bytes(b"different")
 
@@ -108,6 +131,9 @@ class Records(unittest.TestCase):
                 self.assertEqual(len(rows), 5 if stage == "hash-encode" else 6)
                 self.assertEqual(len({r["run_id"] for r in rows}), len(rows))
                 self.assertTrue(all(r["status"] == "passed" for r in rows[:-1]))
+                quality = next(row["quality"] for row in rows if row["phase"] == "quality")
+                self.assertEqual(quality["vmaf"], 82)
+                self.assertIn("psnr_y", quality["excluded"])
                 last = rows[-1]
                 self.assertEqual((last["preset"], last["phase"], last["status"], last["failure"]),
                                  (6, stage, "failed", error.__name__))

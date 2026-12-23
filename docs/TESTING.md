@@ -172,8 +172,8 @@ The two anchors use the same unmodified release. Process time includes startup, 
 The probe also times encoder creation through drain. Its legacy mode supplies stock-policy latencies and retry counts.
 The runner links the binaries and input in a temporary directory. It uses the recorded relative arguments there.
 It checks packets and plans for each preset. Only the P6 observe runs check repeated search counts.
-The runner compares each reconstruction with AVM. It adds hashes in a separate encode for fatal verification.
-The file `validation.jsonl` gives the arguments, preset, phase and outcome of each check. Keep failed batches.
+The runner compares reconstructions with AVM and verifies hashes in a separate encode. Keep failed batches.
+`validation.jsonl` links scheduled decodes to encode IDs. It retains each check and the scores from each completed quality check.
 Inspect `summary.json` and the raw records. Repeat an unstable batch once with `--repeat 1` in a new directory. Keep both sets.
 
 ### Results template
