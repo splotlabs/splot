@@ -39,7 +39,7 @@ const STREAMS: [(&str, &str, u32); 5] = [
     ),
 ];
 const RUNS: usize = 3;
-const STREAM_FAIL_PCT: f64 = 0.10;
+const ROW_FAIL_PCT: f64 = 0.10;
 const NOISE_FACTOR: f64 = 5.0;
 const TOTAL_FAIL_PCT: f64 = 0.05;
 const WARN_PCT: f64 = 0.03;
@@ -171,12 +171,7 @@ pub(crate) fn run_perf(root: &Path, options: &PerfOptions) -> Result<()> {
             frames.map_or(String::new(), |f| f.to_string()),
             aa_pct.map_or(String::new(), |a| format!("{a:.4}%")),
         );
-        let ann = match verdict {
-            Verdict::Fail => "error",
-            Verdict::Warn | Verdict::Accepted => "warning",
-            Verdict::Ok => continue,
-        };
-        println!("::{ann}::perf {name}: {delta:+.3}% instructions ({verdict:?})");
+        annotate("perf", name, delta, verdict);
     }
     for (stream, pct, reason) in &base.accepts {
         let _ = writeln!(summary, "\nPerf-Accept: {stream} +{pct}% {reason}");
@@ -260,16 +255,17 @@ fn measure_runs(drrun: &Path, client: &Path, splot: &Path, args: &[OsString]) ->
         .collect()
 }
 
-/// Runs [`RUNS`] instruction-count samples across separate CPUs and returns the lowest count.
+/// Runs [`RUNS`] instruction-count samples across separate CPUs and returns the lowest count and the spread in percent.
 pub(crate) fn measure_parallel(
     drrun: &Path,
     client: &Path,
     splot: &Path,
     args_for_run: impl Fn(usize) -> Vec<OsString>,
-) -> Result<u64> {
+) -> Result<(u64, f64)> {
+    let lowest = |runs: &[u64]| Ok((min(runs)?, spread_pct(runs)?));
     let cpus = allowed_cpus()?;
     if cpus.len() < RUNS {
-        return min(&measure_runs(drrun, client, splot, &args_for_run(cpus[0]))?);
+        return lowest(&measure_runs(drrun, client, splot, &args_for_run(cpus[0]))?);
     }
     let children: Vec<_> = cpus
         .into_iter()
@@ -294,7 +290,7 @@ pub(crate) fn measure_parallel(
             )
         })
         .collect::<Result<_>>()?;
-    min(&results)
+    lowest(&results)
 }
 
 fn count_command(
@@ -402,7 +398,7 @@ pub(crate) fn accepted_pct(accepts: &[Accept], name: &str) -> f64 {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Verdict {
+pub(crate) enum Verdict {
     Ok,
     Warn,
     Accepted,
@@ -421,6 +417,23 @@ fn verdict(delta: f64, limit: f64, effective: f64) -> Verdict {
     }
 }
 
+/// Returns the limit and the verdict of one row, from the spread of its base runs and its accepted rise.
+pub(crate) fn judge_row(delta: f64, aa_pct: f64, accept: f64) -> (f64, Verdict) {
+    let limit = ROW_FAIL_PCT.max(NOISE_FACTOR * aa_pct);
+    let effective = limit.max(accept);
+    (effective, verdict(delta, limit, effective))
+}
+
+/// Prints a GitHub annotation for a row that is not [`Verdict::Ok`].
+pub(crate) fn annotate(gate: &str, row: &str, delta: f64, verdict: Verdict) {
+    let level = match verdict {
+        Verdict::Fail => "error",
+        Verdict::Warn | Verdict::Accepted => "warning",
+        Verdict::Ok => return,
+    };
+    println!("::{level}::{gate} {row}: {delta:+.3}% instructions ({verdict:?})");
+}
+
 fn judge(rows: &[Row], accepts: &[Accept]) -> Vec<Line> {
     let (base_total, head_total): (u64, u64) = (
         rows.iter().map(|r| r.2).sum(),
@@ -430,19 +443,10 @@ fn judge(rows: &[Row], accepts: &[Accept]) -> Vec<Line> {
     let mut lines: Vec<Line> = rows
         .iter()
         .map(|&(name, frames, base, head, aa_pct)| {
-            let limit = STREAM_FAIL_PCT.max(NOISE_FACTOR * aa_pct);
             let accept = accepted_pct(accepts, name);
             allowance += accept * base as f64 / base_total as f64;
-            let effective = limit.max(accept);
-            (
-                name,
-                Some(frames),
-                base,
-                head,
-                Some(aa_pct),
-                effective,
-                verdict(delta_pct(base, head), limit, effective),
-            )
+            let (limit, verdict) = judge_row(delta_pct(base, head), aa_pct, accept);
+            (name, Some(frames), base, head, Some(aa_pct), limit, verdict)
         })
         .collect();
     let effective = TOTAL_FAIL_PCT + allowance;
