@@ -18,21 +18,23 @@ struct BestLeaf {
     /// Whether it has a coded residual.
     coded: bool,
     after: SyntaxSnapshot,
+    kept: FrameDecisions,
 }
 
 /// Searches each leaf of `tree`, the searched tree at `root`, again in its
 /// final partition and neighbour context, and keeps the choice that costs
 /// least in a final coding. It uses the transform types that a full search of
-/// the tree found.
+/// the tree found. Returns the decisions of the final coding of the tree, so
+/// that the tile writer does not code it again.
 pub(crate) fn refine_tree(
     syntax: &mut IntraTileSyntax,
     coder: &mut SourceResidualCoder<'_>,
     lambda: Lambda,
     inputs: &FastMdInputs<'_>,
     (root, tree): (PartitionNode, &mut PartitionTree),
-) -> Result<()> {
+) -> Result<Option<FrameDecisions>> {
     if syntax.leaf_segment_forces_globalmv() {
-        return Ok(());
+        return Ok(None);
     }
     if inputs.level > 0 {
         coder.types.get_or_insert_default().clear();
@@ -43,27 +45,32 @@ pub(crate) fn refine_tree(
     let mut trial =
         TrialCoder::with_scratch(syntax, coder, inputs.preset, lambda, inputs.motion, scratch);
     trial.reference_intra = inputs.reference_intra;
+    trial.kept = Some(FrameDecisions::default());
+    let mut coded = FrameDecisions::default();
     let refined = recode(&mut trial, root, tree, &mut |trial, node, choice| {
-        trial.refine_leaf(node, choice, inputs)
+        let best = trial.refine_leaf(node, choice, inputs)?;
+        coded.extend(best.kept);
+        *choice = best.choice;
+        Ok(best.cost)
     });
     coder.trial_scratch = trial.into_scratch();
-    refined.map(drop)
+    refined.map(|_| Some(coded))
 }
 
 impl TrialCoder<'_, '_> {
-    /// Replaces `choice` of the leaf `node` with the cheapest final coding,
-    /// and codes it into the live state. `choice` competes with the full leaf
-    /// search, and in a luma leaf of an inter frame also with the best of the
-    /// staged list. Such a leaf replaces the full search with the compounds
-    /// when `intra_gate` puts the inter modes first and the leaf can code
-    /// `choice`. Last come the transform partitions; they split the residual,
-    /// so there an inter choice without one tries none.
+    /// Finds the cheapest final coding of the leaf `node` and leaves the live
+    /// state after it. `choice` competes with the full leaf search, and in a
+    /// luma leaf of an inter frame also with the best of the staged list. Such
+    /// a leaf replaces the full search with the compounds when `intra_gate`
+    /// puts the inter modes first and the leaf can code `choice`. Last come
+    /// the transform partitions; they split the residual, so there an inter
+    /// choice without one tries none.
     fn refine_leaf(
         &mut self,
         node: PartitionNode,
-        choice: &mut LeafChoice,
+        choice: &LeafChoice,
         inputs: &FastMdInputs<'_>,
-    ) -> Result<RdCost> {
+    ) -> Result<BestLeaf> {
         let leaf = self.syntax.leaf(node)?;
         let start = self.save(node, None)?;
         let at = (node, &leaf, &start);
@@ -86,6 +93,7 @@ impl TrialCoder<'_, '_> {
             choice: found,
             coded: self.coded,
             after: self.save(node, Some(&start))?,
+            kept: core::mem::take(self.kept.get_or_insert_default()),
         };
         if full || !inter {
             self.code_ranked(at, &[*choice], 1, &mut best)?;
@@ -122,8 +130,7 @@ impl TrialCoder<'_, '_> {
             self.code_ranked(at, &splits, CODED_SPLITS, &mut best)?;
         }
         self.restore(&best.after)?;
-        *choice = best.choice;
-        Ok(best.cost)
+        Ok(best)
     }
 
     /// The compounds of `leaf` that remain after the prediction cost stage,
@@ -178,6 +185,7 @@ impl TrialCoder<'_, '_> {
                     choice,
                     coded: self.coded,
                     after: self.save(node, Some(start))?,
+                    kept: core::mem::take(self.kept.get_or_insert_default()),
                 };
             }
         }
