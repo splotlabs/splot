@@ -143,7 +143,7 @@ impl EncoderReferences {
         };
 
         self.buffer.prepare_for_frame(core.obu_type, true);
-        let update = frame_ref_update_from_core(core, mlayer, tlayer)
+        let update = frame_ref_update_from_core(core, &self.sequence, mlayer, tlayer)
             .map_err(rule("bridge reference update"))?;
         let index = (0..=self.frames.len())
             .find(|&index| !self.buffer.retains(index))

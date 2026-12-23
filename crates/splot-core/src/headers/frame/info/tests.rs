@@ -752,6 +752,23 @@ fn frame_header_core_intra_tail_parses_full_structure_cluster() {
         (t.mi_col_starts.as_ref(), t.mi_row_starts.as_ref()),
         ([0, 256, 480].as_slice(), [0, 270].as_slice())
     );
+    for (tile_col, tile_row, sb_units, intra, log2) in [
+        (64, 128, false, true, 8),
+        (32, 64, false, true, 7),
+        (64, 16, false, true, 6),
+        (16, 16, true, true, 7),
+        (16, 16, true, false, 8),
+    ] {
+        let (mut c, mut seq) = (c.clone(), seq.clone());
+        c.frame_is_intra = Some(intra);
+        let t = c.tile_info.as_mut().unwrap();
+        t.mi_col_starts[1] = tile_col;
+        t.mi_row_starts = crate::tile::InlineVec::from_array(0, [0, tile_row, 270]);
+        t.tile_rows = 2;
+        seq.filter.ccso_unit_matches_sb_size = sb_units;
+        seq.partition.use_256x256_superblock = true;
+        assert_eq!(c.ccso_luma_size_log2(&seq), Some(log2));
+    }
     assert_eq!(c.quantization_params.unwrap().base_q_idx, 40);
     let seg = c.segmentation_params.unwrap();
     assert_eq!(
