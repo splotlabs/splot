@@ -111,7 +111,7 @@ enum BridgeAction {
 /// Emits zero or more chained `OBU_BRIDGE_FRAME`s (each shrinking at most 2x
 /// per axis per § 6.17.2) before coding a down-scaled inter frame `plan` at
 /// `target` dimensions, updating `coder.state.references` and clearing stale
-/// `slot_intra` / `slot_hash` entries for refreshed slots.
+/// `slot_intra` entries for refreshed slots.
 ///
 /// When at least one bridge OBU is emitted and `plan.opens_temporal_unit` is
 /// set, prepends `OBU_TEMPORAL_DELIMITER` to the returned bytes and clears
@@ -190,18 +190,7 @@ pub(crate) fn emit_bridges_for_frame(
             .map_err(coding("bridge reference update"))?;
 
         let refreshed = header.core.refresh_frame_flags.unwrap_or(0);
-        for (slot, (intra, hash)) in coder
-            .state
-            .slot_intra
-            .iter_mut()
-            .zip(coder.slot_hash.iter_mut())
-            .enumerate()
-        {
-            if (refreshed >> slot) & 1 == 1 {
-                *intra = None;
-                hash.clear();
-            }
-        }
+        coder.state.refresh_slots(refreshed, None);
         if let Some(dst) = overwrite_dst.take() {
             cur_slot = dst;
         }
