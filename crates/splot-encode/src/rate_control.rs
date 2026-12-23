@@ -398,9 +398,9 @@ impl RateController for Vbr {
     /// budget: the window's target minus the drift spread over at least
     /// `horizon` frames, within a quarter and twice the target. A window
     /// shorter than an earlier one holds the last frames of the input, which
-    /// repay the whole drift. Screen content repays over [`VBR_DEBT_FRAMES`],
+    /// repay the whole drift. Screen content repays over `VBR_DEBT_FRAMES`,
     /// counts only the share of a key frame that its window repays, and moves
-    /// the qindex at most by [`SCREEN_QINDEX_STEPS`].
+    /// the qindex at most by `SCREEN_QINDEX_STEPS`.
     fn plan_window(&mut self, window: &[FramePlanInfo]) {
         let is_screen = window.first().is_some_and(|info| info.is_screen);
         let is_first = self.longest_window == 0;
