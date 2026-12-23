@@ -1313,9 +1313,7 @@ impl IntraFrameCoder {
                     (qindex, tip, film_grain, tools.0.frame_size),
                     grain_obu,
                     &coded,
-                )
-                .ok()
-                .flatten()
+                )?
                 .unwrap_or(coded)
             }
             _ => coded,
