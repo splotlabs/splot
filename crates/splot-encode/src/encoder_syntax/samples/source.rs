@@ -104,7 +104,7 @@ impl TileSamples {
 
 /// The luma samples of `source` from the top left of `rect` on, and their
 /// stride.
-fn luma(source: Option<&PaddedSource>, (x, y, w, h): LumaRect) -> Result<Strided<'_>> {
+pub(super) fn luma(source: Option<&PaddedSource>, (x, y, w, h): LumaRect) -> Result<Strided<'_>> {
     let (luma, stride, width, height) = source.ok_or(NO_SOURCE)?.luma();
     if w == 0 || h == 0 || x + w > width || y + h > height {
         return Err(OUTSIDE);

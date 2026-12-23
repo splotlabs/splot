@@ -6,7 +6,10 @@
 //! The decoder's kernels write every prediction into the reconstruction, so a
 //! [`TransformBlock`] names it there and the block operations read it in place.
 
+mod fast_intra;
 mod source;
+
+pub(crate) use fast_intra::FastIntraBlock;
 
 use std::hash::{Hash as _, Hasher};
 use std::sync::Arc;

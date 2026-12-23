@@ -92,14 +92,8 @@ impl TrialCoder<'_, '_> {
         }
         if inter {
             self.restore(&start)?;
-            let (list, count) = choose_leaf_shortlist(
-                self.syntax,
-                self.coder,
-                self.lambda,
-                inputs,
-                &leaf,
-                &mut self.samples,
-            )?;
+            let (list, count) =
+                choose_leaf_shortlist(self.syntax, self.coder, self.lambda, inputs, &leaf)?;
             self.restore(&start)?;
             let mut choices = if full {
                 Vec::new()
