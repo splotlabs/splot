@@ -276,7 +276,9 @@ impl IntraTileSyntax {
         }
         let motion = self.inter_ref()?.tile.intrabc_motion(modes.drl);
         let intrabc = Some((modes.bv, modes.morph));
-        self.plan_motion_leaf(leaf, (motion, intrabc), (partition, split))
+        let mut blocks = Vec::with_capacity(8);
+        self.plan_motion_leaf(leaf, (motion, intrabc), (partition, split), &mut blocks)?;
+        Ok(blocks)
     }
 
     /// Writes `use_intrabc` of `leaf` and, for an IntraBC leaf (`skip` is

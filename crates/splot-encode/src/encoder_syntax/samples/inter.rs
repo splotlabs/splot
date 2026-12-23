@@ -7,12 +7,9 @@
 use splot_recon::PlaneId;
 
 use super::{
-    BlockDims, NO_SOURCE, OUTSIDE, Result, Strided, TileSamples, TransformBlock, dims, extended,
-    kernels, rule, shown,
+    BlockDims, NO_SOURCE, OUTSIDE, Rect, Result, Strided, TileSamples, TransformBlock, dims,
+    extended, kernels, rule, shown,
 };
-
-/// The left, top, width and height of a luma rectangle.
-type Rect = (usize, usize, usize, usize);
 
 impl TileSamples {
     /// The summed [`Self::block_sse`] of `blocks`.

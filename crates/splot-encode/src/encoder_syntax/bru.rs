@@ -95,10 +95,9 @@ impl IntraTileSyntax {
         state
             .tile
             .predict(
-                self.backend,
                 &leaf.frontier,
                 motion,
-                &mut self.samples.workspace,
+                &mut self.samples,
                 (&self.recon.block_decoded, self.tools.enable_ibp),
             )
             .map_err(rule("BRU leaf prediction"))?;
@@ -108,13 +107,7 @@ impl IntraTileSyntax {
             .map_err(rule("BRU skip contexts"))?;
         state
             .tile
-            .publish(
-                self.backend,
-                &leaf.frontier,
-                motion,
-                true,
-                &mut self.samples.workspace,
-            )
+            .publish(&leaf.frontier, motion, true, &mut self.samples)
             .map_err(rule("BRU leaf publish"))?;
         self.publish_non_intra_modes(leaf)?;
         filters.record_bru_leaf(self, leaf)?;

@@ -233,9 +233,8 @@ mod tests {
         let (width, height) = (width as usize, height as usize);
         let luma: Vec<u16> = (0..width * height).map(|_| next(200, 600)).collect();
         let frame = SourceFrame::new(&config, 0, [luma.clone(), Vec::new(), Vec::new()]).unwrap();
-        let backend = crate::test_simd_backend();
         let idc = ChromaFormatIdc::Monochrome;
-        let mut tile = TileSamples::new((width, height), idc, BitDepth::Ten, backend).unwrap();
+        let mut tile = super::super::tests::tile((width, height), idc);
         let padded = PaddedSource::new(&frame, config.chroma, width + 67, height + 66);
         tile.set_source(std::sync::Arc::new(padded));
         let weights: [i16; MAX_CWP_NUM as usize] = [8, 12, 4, 20, -4];

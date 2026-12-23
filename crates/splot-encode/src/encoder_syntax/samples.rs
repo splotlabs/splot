@@ -8,8 +8,10 @@
 
 mod compound;
 mod inter;
+mod references;
 
 pub(crate) use compound::{CompoundBound, CompoundQuery};
+pub(super) use references::Lists;
 
 use std::hash::{Hash as _, Hasher};
 use std::sync::Arc;
@@ -17,6 +19,8 @@ use std::sync::Arc;
 use splot_core::headers::sequence::ChromaFormatIdc;
 use splot_core::simd::SimdBackend;
 use splot_decode::codec_shared::pipeline::general_intra::GeneralIntraReconScratch;
+use splot_decode::codec_shared::prediction::inter::InterReferenceState;
+use splot_decode::codec_shared::prediction::inter::block::interintra::InterIntraScratch;
 use splot_recon::{
     BitDepth, CurrentFrameWorkspace, DecodedFrameInfo, OutputIndex, PixelFormat, PlaneRect,
     PlaneSize,
@@ -35,12 +39,17 @@ const OUTSIDE: EncoderSyntaxError = EncoderSyntaxError::Samples("block outside t
 type Strided<'a> = (&'a [u16], usize);
 /// A width and a height.
 type Size = (usize, usize);
+/// The left, top, width and height of a luma rectangle.
+type Rect = (usize, usize, usize, usize);
 
-/// The samples of one tile: its reconstruction and the frame it codes.
+/// The samples of one tile: its reconstruction, the frames it predicts from
+/// and the frame it codes.
 pub(crate) struct TileSamples {
     pub(super) workspace: CurrentFrameWorkspace<u16>,
     pub(super) scratch: GeneralIntraReconScratch<u16>,
     pub(super) backend: SimdBackend,
+    references: Arc<InterReferenceState<u16>>,
+    interintra: InterIntraScratch<u16>,
     /// The extended copy of a block that crosses the frame storage.
     clip: Vec<u16>,
     compound: compound::CompoundScratch,
@@ -50,12 +59,14 @@ pub(crate) struct TileSamples {
 
 impl TileSamples {
     /// A frame of the decoder's geometry: `width x height` samples over
-    /// `MiCols * 4 x MiRows * 4` storage, without a source.
+    /// `MiCols * 4 x MiRows * 4` storage that predicts from `references`,
+    /// without a source.
     pub(super) fn new(
         (width, height): (usize, usize),
         chroma: ChromaFormatIdc,
         bit_depth: BitDepth,
         backend: SimdBackend,
+        references: Arc<InterReferenceState<u16>>,
     ) -> Result<Self> {
         let storage = (width.next_multiple_of(8), height.next_multiple_of(8));
         let workspace = PlaneSize::new(width, height)
@@ -75,6 +86,8 @@ impl TileSamples {
             workspace,
             scratch: GeneralIntraReconScratch::default(),
             backend,
+            references,
+            interintra: InterIntraScratch::default(),
             clip: Vec::new(),
             compound: compound::CompoundScratch::default(),
             source: None,
@@ -266,7 +279,16 @@ mod tests {
     use crate::frame::SourceFrame;
     use crate::kernels::{EncoderKernels as _, ScalarKernels};
     use crate::test_support::Rng;
+    use splot_decode::codec_shared::reference::buffer::RuntimeReferenceBuffer;
     use std::hash::DefaultHasher;
+
+    /// The 10-bit samples of a tile without reference frames.
+    pub(super) fn tile(size: (usize, usize), chroma: ChromaFormatIdc) -> TileSamples {
+        let slots = RuntimeReferenceBuffer::new(1).unwrap();
+        let references = slots.state_from(|_, _| unreachable!("an empty slot"));
+        let (backend, references) = (crate::test_simd_backend(), Arc::new(references.unwrap()));
+        TileSamples::new(size, chroma, BitDepth::Ten, backend, references).unwrap()
+    }
 
     /// The `w x h` samples from `(x, y)` on; `(right, bottom)` limits the
     /// coordinates, so samples past it repeat its edge.
@@ -308,7 +330,7 @@ mod tests {
             let frame = SourceFrame::new(&config, 0, planes.clone()).unwrap();
             let backend = crate::test_simd_backend();
             let (width, height) = (width as usize, height as usize);
-            let mut tile = TileSamples::new((width, height), idc, BitDepth::Ten, backend).unwrap();
+            let mut tile = tile((width, height), idc);
             let padded = PaddedSource::new(&frame, chroma, width + 135, height + 135);
             tile.set_source(Arc::new(padded));
             for (p, visible) in sizes.iter().enumerate() {

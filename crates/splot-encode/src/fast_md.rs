@@ -34,8 +34,7 @@ use splot_recon::{BitDepth, InterpolationFilter, secondary_transform_layout};
 use crate::coded_state::{IntraCells, intra_leaves};
 use crate::encoder_syntax::{
     CompoundMode, CompoundModes, CompoundType, IntraMode, IntraTileSyntax, Ist, LeafBlock,
-    MotionVector, PartitionNode, RowReferences, SyntaxSnapshot, TransformBlock, TxPartition,
-    TxType,
+    MotionVector, PartitionNode, SyntaxSnapshot, TransformBlock, TxPartition, TxType,
 };
 use crate::error::{Error, Result, coding};
 use crate::headers::EncoderSegmentation;
@@ -67,7 +66,6 @@ pub(crate) struct FastMdInputs<'a> {
     pub(crate) motion: Option<&'a MotionSearch>,
     pub(crate) open_loop: &'a [Option<Arc<FrameMotion>>],
     pub(crate) reference_intra: Option<&'a IntraCells>,
-    pub(crate) row_refs: Option<&'a RowReferences<'a, u16>>,
     pub(crate) level: u8,
     /// Whether every reference is more than one frame away, as for the base
     /// frame of a mini-GOP with more than one frame. That whole mini-GOP
@@ -271,7 +269,7 @@ pub(crate) fn code_tile_single_pass(tile: SinglePassTile<'_>) -> Result<CodedTil
                     .map_err(coding("intra cells"))?;
             }
             decisions
-                .write_superblock_with_refs(
+                .write_superblock(
                     &mut writer,
                     (
                         SuperblockDecision {
@@ -283,7 +281,6 @@ pub(crate) fn code_tile_single_pass(tile: SinglePassTile<'_>) -> Result<CodedTil
                         None,
                     ),
                     &mut coder,
-                    inputs.row_refs,
                 )
                 .map_err(coding("superblock"))?;
             progress.superblock(superblocks);
@@ -315,7 +312,7 @@ pub(crate) fn code_tile_single_pass(tile: SinglePassTile<'_>) -> Result<CodedTil
         };
         luma_partitions.clear();
         let tree = writer
-            .write_fast_superblock(inputs.row_refs, |walk, root| {
+            .write_fast_superblock(|walk, root| {
                 if walk.syntax.sdp_roots(root).is_none() {
                     walk.write_lr_units(root)?;
                 }

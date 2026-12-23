@@ -49,12 +49,10 @@ use super::encoder_leaf::{
     EncoderSingleMotion, chroma_inter_tx_type, encoder_motion_field, encoder_skip_segment_ref,
     encoder_temporal_context,
 };
-pub(crate) use splot_decode::codec_shared::prediction::inter::RowReferences;
-pub(crate) use splot_decode::codec_shared::prediction::inter::block::compound_path::FrameRefFacts;
 use splot_decode::codec_shared::prediction::inter::{
     CcsoGridHandle, FrameCdfHandle, InterIntraPrediction, InterReferenceState, MotionFieldHandle,
     SINGLE_MODE_GLOBALMV, SINGLE_MODE_NEARMV, SINGLE_MODE_NEWMV, SegmentIdMapHandle, TIP_REF_FRAME,
-    TemporalMvContext, hold_row_references, inter_residual_units, resolve_initial_frame_cdfs,
+    TemporalMvContext, inter_residual_units, resolve_initial_frame_cdfs,
 };
 use splot_decode::codec_shared::reference::buffer::RuntimeReferenceBuffer;
 
@@ -89,7 +87,7 @@ pub struct EncoderReferences {
     pub(super) sequence: SequenceHeader,
     pub(super) buffer: RuntimeReferenceBuffer,
     pub(super) frames: Vec<Option<SettledFrame>>,
-    pub(super) state: InterReferenceState<u16>,
+    pub(super) state: Arc<InterReferenceState<u16>>,
     /// An open-loop key frame was stored and no regular frame after it yet.
     pub(super) leading: bool,
     pub(super) backend: splot_core::simd::SimdBackend,
@@ -530,34 +528,6 @@ impl EncoderReferences {
         )
         .map_err(rule("ccso reuse"))
     }
-
-    /// A fresh reference state for one tile.
-    fn tile_state(&self) -> Result<InterReferenceState<u16>> {
-        settled_state(&self.buffer, &self.frames)
-    }
-
-    /// Holds every reference frame's planes and scaling factors once per frame.
-    pub(crate) fn hold_row_references<'a>(
-        &'a self,
-        core: &FrameHeaderCore,
-        facts_slot: &'a mut Option<FrameRefFacts>,
-    ) -> Option<RowReferences<'a, u16>> {
-        let inter = core.inter.as_ref()?;
-        if inter.ref_frame_idx.is_empty() {
-            return None;
-        }
-        let facts = facts_slot.insert(FrameRefFacts::new(
-            core,
-            &self.state,
-            &inter.ref_frame_idx,
-            inter.ref_frame_idx.len(),
-        ));
-        Some(hold_row_references(
-            &self.state,
-            (&inter.ref_frame_idx, facts),
-            |_| true,
-        ))
-    }
 }
 
 /// The § 7.23 saved CDFs of the frame `core` of `sequence` that started from
@@ -605,7 +575,7 @@ fn saved_cdfs(
 fn settled_state(
     buffer: &RuntimeReferenceBuffer,
     frames: &[Option<SettledFrame>],
-) -> Result<InterReferenceState<u16>> {
+) -> Result<Arc<InterReferenceState<u16>>> {
     let mut state = buffer
         .state_from(|slot, index| {
             let (frame, ..) = frames
@@ -648,7 +618,7 @@ fn settled_state(
                 .map(|map| SegmentIdMapHandle::settled(Arc::clone(map)));
         }
     }
-    Ok(state)
+    Ok(Arc::new(state))
 }
 
 #[cold]
@@ -744,29 +714,18 @@ impl InterLeafState {
             if core.allow_intrabc != Some(true) {
                 return Ok(None);
             }
-            let tile = EncoderInterTile::new_intrabc(
-                seq,
-                core,
-                refs.tile_state()?,
-                tile,
-                (qindex, bit_depth),
-            )
-            .map_err(EncoderSyntaxError::Unsupported)?;
+            let tile =
+                EncoderInterTile::new_intrabc(seq, core, &refs.state, tile, (qindex, bit_depth))
+                    .map_err(EncoderSyntaxError::Unsupported)?;
             return Ok(Some(Self {
                 tile,
                 planned: None,
                 residual_cache: EncoderInterResidual::default(),
             }));
         }
-        let tile = EncoderInterTile::new(
-            seq,
-            core,
-            refs.tile_state()?,
-            temporal,
-            tile,
-            (qindex, bit_depth),
-        )
-        .map_err(EncoderSyntaxError::Unsupported)?;
+        let tile =
+            EncoderInterTile::new(seq, core, &refs.state, temporal, tile, (qindex, bit_depth))
+                .map_err(EncoderSyntaxError::Unsupported)?;
         Ok(Some(Self {
             tile,
             planned: None,
@@ -1073,33 +1032,18 @@ impl IntraTileSyntax {
         prediction: InterPrediction,
         partition: TxPartition,
     ) -> Result<Vec<TransformBlock>> {
-        self.plan_inter_leaf_partitioned_with_refs(leaf, prediction, partition, None)
-    }
-
-    pub(crate) fn plan_inter_leaf_partitioned_with_refs(
-        &mut self,
-        leaf: &LeafBlock,
-        prediction: InterPrediction,
-        partition: TxPartition,
-        row_refs: Option<&RowReferences<'_, u16>>,
-    ) -> Result<Vec<TransformBlock>> {
         let mut blocks = Vec::with_capacity(8);
-        self.plan_inter_leaf_partitioned_into_with_refs(
-            leaf,
-            prediction,
-            partition,
-            row_refs,
-            &mut blocks,
-        )?;
+        self.plan_inter_leaf_into(leaf, prediction, partition, &mut blocks)?;
         Ok(blocks)
     }
 
-    pub(crate) fn plan_inter_leaf_partitioned_into_with_refs(
+    /// [`Self::plan_inter_leaf_partitioned`] with the transform blocks in
+    /// place of the contents of `blocks`.
+    pub(crate) fn plan_inter_leaf_into(
         &mut self,
         leaf: &LeafBlock,
         prediction: InterPrediction,
         partition: TxPartition,
-        row_refs: Option<&RowReferences<'_, u16>>,
         blocks: &mut Vec<TransformBlock>,
     ) -> Result<()> {
         let split = self.partitioned_tx_size(leaf, partition)?;
@@ -1107,13 +1051,7 @@ impl IntraTileSyntax {
             return Err(EncoderSyntaxError::Unsupported("an inter block here"));
         }
         let motion = self.motion(leaf, prediction)?;
-        self.plan_motion_leaf_into_with_refs(
-            leaf,
-            (motion, None),
-            (partition, split),
-            row_refs,
-            blocks,
-        )
+        self.plan_motion_leaf(leaf, (motion, None), (partition, split), blocks)
     }
 
     /// Plans the leaf `leaf` of `motion` with the luma transform split by
@@ -1123,36 +1061,8 @@ impl IntraTileSyntax {
     pub(super) fn plan_motion_leaf(
         &mut self,
         leaf: &LeafBlock,
-        motion_and_intrabc: (EncoderMotion, Option<(MotionVector, bool)>),
-        partition_split: (TxPartition, Option<usize>),
-    ) -> Result<Vec<TransformBlock>> {
-        self.plan_motion_leaf_with_refs(leaf, motion_and_intrabc, partition_split, None)
-    }
-
-    pub(super) fn plan_motion_leaf_with_refs(
-        &mut self,
-        leaf: &LeafBlock,
-        motion_and_intrabc: (EncoderMotion, Option<(MotionVector, bool)>),
-        partition_split: (TxPartition, Option<usize>),
-        row_refs: Option<&RowReferences<'_, u16>>,
-    ) -> Result<Vec<TransformBlock>> {
-        let mut blocks = Vec::with_capacity(8);
-        self.plan_motion_leaf_into_with_refs(
-            leaf,
-            motion_and_intrabc,
-            partition_split,
-            row_refs,
-            &mut blocks,
-        )?;
-        Ok(blocks)
-    }
-
-    fn plan_motion_leaf_into_with_refs(
-        &mut self,
-        leaf: &LeafBlock,
         (motion, intrabc): (EncoderMotion, Option<(MotionVector, bool)>),
         (partition, split): (TxPartition, Option<usize>),
-        row_refs: Option<&RowReferences<'_, u16>>,
         blocks: &mut Vec<TransformBlock>,
     ) -> Result<()> {
         let (mi_rows, mi_cols) = self.mi_dimensions();
@@ -1163,23 +1073,19 @@ impl IntraTileSyntax {
         let chroma = self.chroma;
         let state = self.inter.as_mut().ok_or(INTRA_FRAME)?;
         state.recycle_planned();
-        let workspace = &mut self.samples.workspace;
-        let backend = self.backend;
         let mvs = if self.skip_pixel_recon && intrabc.is_none() {
-            state.tile.resolve_mvs_with_refs(&leaf.frontier, motion)
+            state.tile.resolve_mvs(&leaf.frontier, motion)
         } else {
             match intrabc {
-                None => state.tile.predict_with_refs(
-                    backend,
+                None => state.tile.predict(
                     &leaf.frontier,
                     motion,
-                    workspace,
+                    &mut self.samples,
                     (&self.recon.block_decoded, self.tools.enable_ibp),
-                    row_refs,
                 ),
                 Some((mv, morph)) => state
                     .tile
-                    .predict_intrabc(backend, &leaf.frontier, mv, morph, workspace)
+                    .predict_intrabc(&leaf.frontier, mv, morph, &mut self.samples)
                     .map(|()| [mv, MotionVector::default()]),
             }
         }
@@ -1409,12 +1315,7 @@ impl IntraTileSyntax {
         let _quant = self.tools.quant_scopes(segment);
         state
             .tile
-            .add_residual(
-                self.backend,
-                &planned.residual,
-                planned.use_intrabc,
-                &mut self.samples.workspace,
-            )
+            .add_residual(&planned.residual, planned.use_intrabc, &mut self.samples)
             .map_err(rule("inter residual"))
     }
 
@@ -1856,13 +1757,7 @@ impl IntraTileSyntax {
         }
         let resolved = state
             .tile
-            .publish(
-                self.backend,
-                &leaf.frontier,
-                planned.motion,
-                skip,
-                &mut self.samples.workspace,
-            )
+            .publish(&leaf.frontier, planned.motion, skip, &mut self.samples)
             .map_err(rule("motion resolution"))?;
         if resolved != planned.mvs {
             return Err(EncoderSyntaxError::Unsupported(
@@ -1890,9 +1785,9 @@ impl IntraTileSyntax {
     ) -> Result<R> {
         let ref_frame = i8::try_from(ref_frame)
             .map_err(|_| EncoderSyntaxError::Unsupported("reference index"))?;
-        self.inter_ref()?
-            .tile
-            .with_luma_subpel(ref_frame, rect, (mv, filter), read)
+        let lists = self.inter_ref()?.tile.lists();
+        self.samples
+            .with_luma_subpel(lists, ref_frame, rect, (mv, filter), read)
             .map_err(rule("sub-pixel prediction"))
     }
 

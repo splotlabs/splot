@@ -12,7 +12,6 @@ use splot_decode::codec_shared::prediction::inter::block::resolve::{
     WarpDeltaSyntax, WarpModelSource, WarpMotionSyntax,
 };
 use splot_decode::codec_shared::prediction::inter::block::warp::warp_delta_scale;
-use splot_recon::CurrentFrameSurface;
 
 /// `WARP_DELTA_NUM_SYMBOLS_HIGH` (§ 3).
 const WARP_DELTA_NUM_SYMBOLS_HIGH: u8 = 8;
@@ -336,6 +335,11 @@ impl PlacedWarp {
     pub(crate) const fn model(&self) -> (MotionVector, Option<[i32; 6]>) {
         (self.0.block.mv, self.0.block.warp_params[0])
     }
+
+    /// The block, which predicts its luma alone.
+    pub(crate) const fn block(&self) -> &PlacedInterBlock {
+        &self.0
+    }
 }
 
 impl EncoderInterTile {
@@ -357,23 +361,6 @@ impl EncoderInterTile {
             false,
             parsed,
         )))
-    }
-
-    /// Predicts the luma of `warp` into `workspace`, as the decoder predicts
-    /// its luma (§ 7.11.3).
-    pub(crate) fn predict_warp_luma(
-        &self,
-        backend: splot_core::simd::SimdBackend,
-        PlacedWarp(placed): &PlacedWarp,
-        workspace: &mut CurrentFrameWorkspace<u16>,
-    ) -> Result<()> {
-        prediction::reconstruct_pure_inter_block_u16(
-            backend,
-            &mut CurrentFrameSurface::Frame(workspace),
-            placed,
-            (&self.ref_frame_idx, &self.held_references(&placed.block)),
-            &self.reference,
-        )
     }
 
     /// The warp bank and the warp model of each 4x4 unit of a warp frame,
