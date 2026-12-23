@@ -9,12 +9,12 @@
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::SequenceHeader;
 use splot_decode::codec_shared::CodecSample;
-use splot_recon::{DecodedFrame, Plane, PlaneId, PlaneSlice, ReconSample};
+use splot_recon::{DecodedFrame, DecodedFrameInfo, Plane, PlaneId, PlaneSlice, ReconSample};
 
 use super::coding;
 use crate::encoder_syntax::{
     FilterRecorder, GdfFlags, LrUnit, LrUnitType, RestorationSources, apply_loop_filters,
-    apply_loop_restoration,
+    apply_loop_restoration, merge_tiles,
 };
 use crate::error::{Error, Result};
 use crate::kernels::kernels;
@@ -65,18 +65,23 @@ pub(super) struct Frames<'a, T: ReconSample> {
 }
 
 impl<'a> FilterFrames<'a> {
-    /// The frames of the reconstruction `recon`, coded with `seq` and with
-    /// the transforms of `recorder`, before any filter.
+    /// The frames before any filter: the `tiles` of the frame `core`, coded
+    /// with `seq` and with the transforms of `recorder`, become one
+    /// reconstruction.
     ///
     /// # Errors
     /// Returns [`Error::ReconSizeMismatch`] unless `source` has the planes and
-    /// sizes of `recon`.
+    /// sizes of the reconstruction.
     pub(super) fn new(
         seq: &'a SequenceHeader,
         recorder: &'a FilterRecorder,
         source: &'a PaddedSource,
-        recon: ReconFrame,
+        (core, tiles): (&FrameHeaderCore, Vec<ReconFrame>),
     ) -> Result<Self> {
+        let recon = match <[_; 1]>::try_from(tiles) {
+            Ok([recon]) => recon,
+            Err(tiles) => merge_tiles(core, &tiles).map_err(coding("tile merge"))?,
+        };
         let source = source.views();
         let shown = PLANE_IDS.map(|id| recon.plane(id).map(Plane::visible_size));
         if source.map(|plane| plane.map(|plane| plane.visible_size())) != shown {
@@ -95,9 +100,13 @@ impl<'a> FilterFrames<'a> {
 impl<T: CodecSample> Frames<'_, T> {
     /// The frame `stage` left: the last kept one up to `stage`, since a stage
     /// without one changed nothing.
-    pub(super) fn frame(&self, stage: Stage) -> &DecodedFrame<T> {
+    fn frame(&self, stage: Stage) -> &DecodedFrame<T> {
         let kept = self.kept[..stage as usize].iter().flatten().next_back();
         kept.unwrap_or(&self.recon)
+    }
+
+    pub(super) fn info(&self) -> DecodedFrameInfo {
+        self.recon.info()
     }
 
     /// Whether `stage` has a frame of its own.

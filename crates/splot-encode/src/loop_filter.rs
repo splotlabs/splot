@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 
 use crate::encoder_syntax::{
     EncoderReferences, FilterRecorder, FrameStart, GdfFlags, IntraTileSyntax, LeafBlock, LrUnit,
-    LrUnitType, Palette, RowReferences, TileEnd, TransformBlock, cdef_unit_grid, merge_tiles,
+    LrUnitType, Palette, RowReferences, TileEnd, TransformBlock, cdef_unit_grid,
 };
 use crate::headers::FrameFilterParams;
 use splot_core::headers::frame::{
@@ -487,19 +487,19 @@ impl CodedTile {
 }
 
 /// The tiles of a frame put together: the bytes and final CDFs of each tile,
-/// the merged reconstruction, filter records and coded filter choices, and the
-/// decisions of each tile.
+/// the merged filter records, and the reconstruction and decisions of each
+/// tile.
 struct MergedTiles {
     bytes: Vec<Vec<u8>>,
     cdfs: Vec<TileEnd>,
-    recon: ReconFrame,
+    recons: Vec<ReconFrame>,
     recorder: FilterRecorder,
     decisions: Vec<FrameDecisions>,
 }
 
 impl MergedTiles {
-    /// `tiles` of the frame `core`, in tile order.
-    fn new(core: &FrameHeaderCore, tiles: Vec<CodedTile>) -> Result<Self> {
+    /// The `tiles` of a frame, in tile order.
+    fn new(tiles: Vec<CodedTile>) -> Result<Self> {
         let mut bytes = Vec::with_capacity(tiles.len());
         let mut cdfs = Vec::with_capacity(tiles.len());
         let mut recons = Vec::with_capacity(tiles.len());
@@ -515,14 +515,10 @@ impl MergedTiles {
             }
             decisions.push(tile.decisions);
         }
-        let recon = match <[_; 1]>::try_from(recons) {
-            Ok([recon]) => recon,
-            Err(recons) => merge_tiles(core, &recons).map_err(coding("tile merge"))?,
-        };
         Ok(Self {
             bytes,
             cdfs,
-            recon,
+            recons,
             recorder: recorder.ok_or(Error::Unsupported {
                 what: "a frame without tiles",
             })?,
@@ -570,11 +566,11 @@ pub(crate) fn finish_frame(
     let MergedTiles {
         bytes,
         cdfs,
-        recon,
+        recons,
         recorder,
         decisions,
-        ..
-    } = MergedTiles::new(&pass.core, pass.tiles)?;
+    } = MergedTiles::new(pass.tiles)?;
+    let frames = FilterFrames::new(seq, &recorder, source, (&pass.core, recons))?;
     let qindex = pass
         .core
         .quantization_params
@@ -583,6 +579,7 @@ pub(crate) fn finish_frame(
         })?
         .base_q_idx;
     if qindex == 0 {
+        let recon = frames.into_frame(Stage::Recon);
         return Ok(FilteredFrame {
             core: pass.core,
             filters: FrameFilterParams::default(),
@@ -592,7 +589,7 @@ pub(crate) fn finish_frame(
             ccso_blocks: Vec::new(),
         });
     }
-    let info = recon.info();
+    let info = frames.info();
     let luma = info.coded_luma_size();
     let (cdef_rows, cdef_cols) =
         cdef_unit_grid((luma.height().div_ceil(4), luma.width().div_ceil(4)));
@@ -612,7 +609,7 @@ pub(crate) fn finish_frame(
         header,
         qindex,
         recorder: &recorder,
-        frames: FilterFrames::new(seq, &recorder, source, recon)?,
+        frames,
         info,
         cdef_zeros: vec![Some(0); cdef_rows * cdef_cols],
         lambda: Lambda::from_qindex(qindex, info.bit_depth())

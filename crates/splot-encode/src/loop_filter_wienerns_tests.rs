@@ -307,7 +307,8 @@ fn check_equations(case: &Case, (width, height): (usize, usize)) {
         [&curr, &cdef].map(|planes| frame((width, height), (case.bit_depth, case.format), planes));
     let units = Units::new(&seq, &core, curr_frame.info()).unwrap();
     let recorder = FilterRecorder::new(&seq, &core).unwrap();
-    let mut frames = FilterFrames::new(&seq, &recorder, &padded, curr_frame).unwrap();
+    let mut frames =
+        FilterFrames::new(&seq, &recorder, &padded, (&core, vec![curr_frame])).unwrap();
     frames.keep(Stage::Filtered, cdef_frame);
     let input = (&frames, None);
     let mut by_unit: BTreeMap<(usize, usize, usize, usize), WienerStats> = BTreeMap::new();
