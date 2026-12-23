@@ -145,7 +145,7 @@ impl<R: Read + Send> UnitSource for ReaderUnits<R> {
 
 bs_fns! {
     fn finish_reader_unit(buffers: &mut [Arc<Vec<u8>>], idx: usize, (unit_len, unit_offset, pts, index): (usize, ByteOffset, Option<u64>, usize), limits: &DecodeLimits, last_len: &mut usize) -> Result<Option<SourceUnit>> => {
-        let (mut props, mut ivf_frame) = (crate::DataProps::default(), None);
+        let (mut props, mut ivf_frame) = (crate::DataProps::default().with_user_data(unit_offset.get() + unit_len as u64), None);
         if let Some(pts) = pts {
             limits.ensure(DecodeLimitName::MaxIvfFrameRecords, index as u64 + 1)?;
             if unit_len == 0 { return Ok(None); }

@@ -687,6 +687,12 @@ impl FirstPass {
         })
     }
 
+    /// The handle that reads this pass's progress; see [`crate::Encoder::progress`].
+    #[must_use]
+    pub fn progress(&self) -> crate::Progress {
+        self.encoder.progress()
+    }
+
     /// Codes `frame`, the next input frame, built for the second pass's
     /// configuration. Request the same key frames in the second pass
     /// ([`crate::SourceFrame::with_key_frame`]): if not, a key frame gets the

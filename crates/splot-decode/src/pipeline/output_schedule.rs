@@ -99,7 +99,9 @@ impl<'a> EmissionQueue<'a> {
                 } else {
                     frame.ready_frame()?
                 };
+                let info = samples.info();
                 (self.emit)(frame, samples, &mut self.display)?;
+                if let Some(obs) = &self.session.observer { obs.observe_output(crate::OutputPictureEvent::new(&info, frame)); }
                 self.pending.pop_front();
             }
             Ok(())

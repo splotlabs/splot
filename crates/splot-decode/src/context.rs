@@ -7,12 +7,15 @@ use core::num::NonZeroUsize;
 use std::io::Read;
 
 use splot_core::simd::{SelectedBackend, SimdBackend};
+use splot_recon::{BitDepth, DecodedFrameInfo, PixelFormat};
 
 use crate::DecodeOptions;
 use crate::bitstream::byte_stream::{ReaderUnits, UnitSource};
 use crate::error::Result;
+use crate::pipeline::PipelineFrame;
+use crate::pipeline::frame_store::OutputPictureObserver;
 use crate::runtime::DecodeRuntimeConfig;
-use crate::{DecodeFrameReport, PictureFrame};
+use crate::{DecodeFrameReport, EmbeddedLayerId, ExtendedLayerId, PictureFrame};
 
 pub_structs! {
     /// A decode context.
@@ -20,6 +23,47 @@ pub_structs! {
     pub struct DecodeContext {
         runtime: DecodeRuntimeConfig, threads: NonZeroUsize,
         session: crate::pipeline::DecodeSession,
+    }
+    /// A picture that a [`DecodeContext`] wrote, reported or discarded.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[non_exhaustive]
+    pub struct OutputPictureEvent {
+        /// Visible width in luma samples.
+        pub width: usize,
+        /// Visible height in luma samples.
+        pub height: usize,
+        /// Sample bit depth.
+        pub bit_depth: BitDepth,
+        /// Chroma subsampling, or monochrome.
+        pub pixel_format: PixelFormat,
+        /// Extended layer of the picture.
+        pub extended_layer_id: ExtendedLayerId,
+        /// Embedded layer of the picture.
+        pub embedded_layer_id: EmbeddedLayerId,
+        /// Frames per second as `(numerator, denominator)`, from the timing info of the stream.
+        pub frame_rate: Option<(u32, u32)>,
+        /// Without a `frame_rate`: the IVF timestamp of that temporal unit, and the timestamp units per second as `(numerator, denominator)`. The timestamp is always 0 in an Annex B stream.
+        pub timestamp: Option<(i64, (u32, u32))>,
+        /// Input bytes up to the end of the temporal unit that coded or showed the picture.
+        pub input_end: u64,
+    }
+}
+impl OutputPictureEvent {
+    pub(crate) fn new(info: &DecodedFrameInfo, frame: &PipelineFrame) -> Self {
+        let (visible, rate) = (info.visible_luma_rect(), frame.frame_rate);
+        let rate = (rate.numerator, rate.denominator);
+        let timed = frame.output_effects.timing_rate().is_some();
+        Self {
+            width: visible.width(),
+            height: visible.height(),
+            bit_depth: info.bit_depth(),
+            pixel_format: info.pixel_format(),
+            extended_layer_id: frame.extended_layer_id,
+            embedded_layer_id: frame.embedded_layer_id,
+            frame_rate: timed.then_some(rate),
+            timestamp: (!timed).then_some((frame.props.pts, rate)),
+            input_end: frame.props.user_data,
+        }
     }
 }
 type StreamWriter = fn(
@@ -61,6 +105,15 @@ impl DecodeContext {
     #[must_use]
     pub fn with_external_atlases(mut self, atlases: crate::ExternalAtlases) -> Self {
         self.session.external_atlases = atlases;
+        self
+    }
+    /// Calls `observer` after each output picture, on the thread that called the decode function.
+    #[must_use]
+    pub fn with_output_observer(
+        mut self,
+        observer: impl Fn(OutputPictureEvent) + Send + Sync + 'static,
+    ) -> Self {
+        self.session.observer = Some(Box::new(OutputPictureObserver(observer)));
         self
     }
     pub_getters! {

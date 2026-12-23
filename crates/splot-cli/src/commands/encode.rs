@@ -3,6 +3,7 @@
 
 //! `splot encode` — encode a Y4M file to an AV2 IVF or Annex B stream.
 
+use std::io::{self, IsTerminal as _};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -10,13 +11,15 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::{Args, ValueEnum};
 use splot_encode::cli_driver::{
-    self, CliEncodeRequest, parse_content_light, parse_crop, parse_level, parse_mastering_display,
-    parse_preset_set, parse_sar, parse_sequence_change, parse_tiles,
+    self, CliEncodeRequest, EncodeEvent, parse_content_light, parse_crop, parse_level,
+    parse_mastering_display, parse_preset_set, parse_sar, parse_sequence_change, parse_tiles,
 };
 use splot_encode::{
     ChromaSamplePosition, Config, ContentLightLevel, CroppingWindow, FilmGrainBlockSize, FrameHash,
     LevelIdx, MasteringDisplay, Preset, ThreadCount, Tier, TileLayout, Tune,
 };
+
+use crate::progress::{Meter, ProgressMode, Status};
 
 /// Arguments for `splot encode`.
 #[derive(Args, Debug)]
@@ -214,6 +217,9 @@ pub(crate) struct EncodeArgs {
     /// Print `frame,pts,qp,bits,psnr_y,psnr_u,psnr_v` CSV lines to stdout.
     #[arg(long)]
     stats: bool,
+    /// Live status line on standard error: `auto` shows it on a terminal unless `--stats` prints there too, `on` always (one line every 10 seconds in a file or pipe), `off` never.
+    #[arg(long, value_enum, value_name = "WHEN", default_value_t)]
+    progress: ProgressMode,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -264,6 +270,54 @@ macro_rules! build_req {
     };
 }
 
+/// Gives `meter` the numbers of each pass and packet.
+fn event_observer(meter: &Meter, args: &EncodeArgs) -> impl FnMut(EncodeEvent<'_>) {
+    let (name, two_pass) = (args.input.display().to_string(), args.two_pass);
+    let (shared, mut coded, mut quantizers, mut noise) = (meter.shared(), 0.0, 0.0, 0.0);
+    move |event| match event {
+        EncodeEvent::Pass {
+            analysis,
+            config,
+            frames,
+            progress,
+        } => {
+            let rate = f64::from(config.frame_rate.0) / f64::from(config.frame_rate.1);
+            let mut status = Status::new(match (two_pass, analysis) {
+                (false, _) => "encode",
+                (true, true) => "pass 1/2",
+                (true, false) => "pass 2/2",
+            });
+            status.coded = Some((progress, f64::from(config.embedded_layers.max(1))));
+            status.total = frames;
+            status.rate = Some(rate);
+            let mut state = shared.lock();
+            state.begin(status);
+            if analysis || !two_pass {
+                state.notes.push(format!(
+                    "{name}: {}x{} {} {}-bit {rate:.2} fps, preset {}, {} threads",
+                    config.width,
+                    config.height,
+                    config.chroma.as_str(),
+                    config.bit_depth.bits(),
+                    config.preset.get(),
+                    config.threads.resolve(),
+                ));
+            }
+        }
+        EncodeEvent::Packet(packet) => {
+            for frame in &packet.stats {
+                coded += 1.0;
+                quantizers += f64::from(frame.qp);
+                noise += 10f64.powf(-frame.psnr_y / 10.0);
+            }
+            let status = &mut shared.lock().status;
+            status.frames += 1;
+            status.bytes += packet.data.len() as u64;
+            status.quality = Some((quantizers / coded, -10.0 * (noise / coded).log10()));
+        }
+    }
+}
+
 pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
     let req = build_req!(args;
         copy: [
@@ -289,6 +343,15 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
         chroma_sample_position: args.chroma_sample_position.map(Into::into),
         frame_hash: args.frame_hash.map(Into::into),
     );
-    cli_driver::run(&req).map_err(anyhow::Error::msg)?;
+    let csv_on_screen = args.stats && io::stdout().is_terminal();
+    let meter = Meter::start(args.progress, csv_on_screen, "encode")?;
+    let result = match &meter {
+        Some(meter) => cli_driver::run(&req, &mut event_observer(meter, args)),
+        None => cli_driver::run(&req, &mut |_| ()),
+    };
+    if let Some(meter) = meter {
+        meter.finish(result.is_ok());
+    }
+    result.map_err(anyhow::Error::msg)?;
     Ok(ExitCode::SUCCESS)
 }
