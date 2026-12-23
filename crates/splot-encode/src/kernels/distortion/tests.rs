@@ -210,6 +210,58 @@ fn row_kernels_match_scalar_at_every_tail_length() {
     check_rows::<u16, u16>();
 }
 
+/// The SSE after a residual, for whole blocks and for each visible part of
+/// them, with residuals past every limit of the sum.
+fn check_residual_sse<A: ReconSample, B: ReconSample>(max: u16) {
+    let mut rng = crate::test_support::Rng::new(u64::from(max));
+    let extremes = [
+        i32::MIN,
+        -70_000,
+        -32_768,
+        -1023,
+        1023,
+        32_767,
+        70_000,
+        i32::MAX,
+    ];
+    for (w, h) in [
+        (4, 4),
+        (4, 16),
+        (8, 4),
+        (8, 32),
+        (16, 8),
+        (32, 16),
+        (64, 64),
+    ] {
+        let dims = BlockDims::new(w, h).unwrap();
+        let (sa, sb) = (w + 5, w + 3);
+        let source: Vec<A> = samples((h - 1) * sa + w, 3);
+        let pred: Vec<B> = samples((h - 1) * sb + w, 4);
+        let residual: Vec<i32> = (0..w * h)
+            .map(|_| match rng.below(4) {
+                0 => extremes[rng.below(8) as usize],
+                _ => rng.below(1401) as i32 - 700,
+            })
+            .collect();
+        let sizes = [(w, h), (w - 1, h), (w, h - 1), (1, 1), (w / 2 + 1, h / 2)];
+        for visible in sizes.into_iter().chain((1..=w).map(|w| (w, 1))) {
+            let cost = |kernels: &dyn Fn(_, _) -> u64| kernels((&source[..], sa), (&pred[..], sb));
+            assert_eq!(
+                cost(&|a, b| SimdKernels.residual_sse(a, b, &residual, dims, visible, max)),
+                cost(&|a, b| ScalarKernels.residual_sse(a, b, &residual, dims, visible, max)),
+                "{w}x{h}, visible {visible:?}, max {max}"
+            );
+        }
+    }
+}
+
+#[test]
+fn residual_sse_matches_scalar_for_every_visible_part() {
+    check_residual_sse::<u8, u8>(255);
+    check_residual_sse::<u16, u16>(255);
+    check_residual_sse::<u16, u16>(1023);
+}
+
 /// The largest difference of a sample type at the accumulator limits.
 fn check_largest_difference<T: ReconSample>(value: u16) {
     let n = 65_537;
