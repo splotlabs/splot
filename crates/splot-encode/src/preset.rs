@@ -467,9 +467,10 @@ pub struct PresetParams {
     /// Chroma searches DC, the luma mode and CFL with derived alphas only.
     pub chroma_fast: Levels<bool>,
     /// The leaves of the chosen partition tree are searched again, with the
-    /// candidates of both leaf searches, and keep the choice with the lowest
-    /// cost at final quality. A frame coded in a single pass has no tree to
-    /// refine. On at p2-p4, and for key frames at p5.
+    /// staged list and the compounds in an inter frame and the full search
+    /// elsewhere, and keep the choice with the lowest cost at final quality. A
+    /// frame coded in a single pass has no tree to refine. On at p2-p4, and
+    /// for key frames at p5.
     pub leaf_refine: Levels<bool>,
     /// The partition and mode search costs each candidate by the SATD of its
     /// prediction and its exact mode rate, with source samples as the

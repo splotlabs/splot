@@ -15,6 +15,8 @@ const CODED_SPLITS: usize = 3;
 struct BestLeaf {
     cost: RdCost,
     choice: LeafChoice,
+    /// Whether it has a coded residual.
+    coded: bool,
     after: SyntaxSnapshot,
 }
 
@@ -53,10 +55,11 @@ pub(crate) fn refine_tree(
 }
 
 impl TrialCoder<'_, '_> {
-    /// Replaces `choice` of the leaf `node` with the cheapest of the choice of
-    /// the full leaf search, itself, the best of the staged list and the
-    /// transform partitions of the best of those; codes it into the live
-    /// state.
+    /// Replaces `choice` of the leaf `node` with the cheapest final coding,
+    /// and codes it into the live state. In an inter frame, `choice` of a luma
+    /// leaf competes with the best of the staged list and the compounds. In
+    /// every other leaf, and where the leaf cannot code `choice`, it competes
+    /// with the full leaf search. Last come the transform partitions.
     fn refine_leaf(
         &mut self,
         node: PartitionNode,
@@ -66,30 +69,48 @@ impl TrialCoder<'_, '_> {
         let leaf = self.syntax.leaf(node)?;
         let start = self.save(node, None)?;
         let at = (node, &leaf, &start);
-        let (cost, found) = self.evaluate_leaf(node)?;
+        let luma = !leaf.is_chroma_part();
+        let staged = luma && self.syntax.inter_frame();
+        let original = if staged {
+            codable(self.code_leaf(node, *choice))?
+        } else {
+            None
+        };
+        let (cost, found) = if let Some(cost) = original {
+            (cost, *choice)
+        } else {
+            self.restore(&start)?;
+            self.evaluate_leaf(node)?
+        };
         let mut best = BestLeaf {
             cost,
             choice: found,
+            coded: self.coded,
             after: self.save(node, Some(&start))?,
         };
-        self.code_ranked(at, &[*choice], 1, &mut best)?;
-        if !leaf.is_chroma_part() {
-            if self.syntax.inter_frame() {
-                self.restore(&start)?;
-                let (list, count) = choose_leaf_shortlist(
-                    self.syntax,
-                    self.coder,
-                    self.lambda,
-                    inputs,
-                    &leaf,
-                    &mut self.samples,
-                )?;
-                #[cfg(feature = "search-observer")]
-                for &entry in &list[..count] {
-                    self.coder.work.choice(Stage::Shortlisted, entry);
-                }
-                self.code_ranked(at, &list[..count], 1, &mut best)?;
+        if staged {
+            self.restore(&start)?;
+            let (list, count) = choose_leaf_shortlist(
+                self.syntax,
+                self.coder,
+                self.lambda,
+                inputs,
+                &leaf,
+                &mut self.samples,
+            )?;
+            #[cfg(feature = "search-observer")]
+            for &entry in &list[..count] {
+                self.coder.work.choice(Stage::Shortlisted, entry);
             }
+            self.restore(&start)?;
+            let mut choices = self.best_compounds(&leaf)?;
+            choices.extend_from_slice(&list[..count]);
+            self.code_ranked(at, &choices, 1, &mut best)?;
+        } else {
+            self.code_ranked(at, &[*choice], 1, &mut best)?;
+        }
+        // A transform partition splits the residual, and this leaf has none.
+        if luma && (best.coded || best.choice.inter.is_none()) {
             let splits: Vec<_> = self
                 .syntax
                 .luma_tx_partitions(&leaf)?
@@ -111,6 +132,23 @@ impl TrialCoder<'_, '_> {
         }
         *choice = best.choice;
         Ok(best.cost)
+    }
+
+    /// The compounds of `leaf` that remain after the prediction cost stage,
+    /// from one motion search in each reference.
+    fn best_compounds(&mut self, leaf: &LeafBlock) -> Result<Vec<LeafChoice>> {
+        if self.compound_motion(leaf)?.is_none() {
+            return Ok(Vec::new());
+        }
+        let (all_mvs, allowed, searches) = self.search_references(leaf)?;
+        let searched = all_mvs
+            .iter()
+            .enumerate()
+            .map(|reference| self.search_reference(leaf, reference, searches))
+            .collect::<Result<Vec<_>>>()?;
+        self.scored.clear();
+        let compounds = self.compound_candidates(leaf, &searched, allowed)?;
+        self.mds0(leaf, compounds)
     }
 
     /// Codes the `keep` of `choices` with the least trial cost from `start`,
@@ -157,6 +195,7 @@ impl TrialCoder<'_, '_> {
                 *best = BestLeaf {
                     cost,
                     choice,
+                    coded: self.coded,
                     after: self.save(node, Some(start))?,
                 };
             }
