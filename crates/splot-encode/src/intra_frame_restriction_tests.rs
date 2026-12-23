@@ -79,7 +79,7 @@ fn request(frames: usize, kind: BlockEvidenceKind) -> BlockEvidenceRequest {
 }
 
 /// The luma `(width, height)` of every coding block of `units`.
-fn block_sizes(units: &[Vec<u8>]) -> Vec<(usize, usize)> {
+pub(super) fn block_sizes(units: &[Vec<u8>]) -> Vec<(usize, usize)> {
     evidence(units, request(units.len(), BlockEvidenceKind::Blocks))
         .iter()
         .filter(|record| matches!(record.data, BlockEvidenceData::Block(_)))
