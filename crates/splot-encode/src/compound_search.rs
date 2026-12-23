@@ -159,11 +159,9 @@ impl TrialCoder<'_, '_> {
             mask,
         } = &mut self.compound;
         motion.compound_inputs(self.syntax, (lists, base.filter), rect, [s, p0, p1])?;
-        de.clear();
         de.resize(s.len(), 0);
-        ee.clear();
         ee.resize(s.len(), 0);
-        let [dd, sde, see] = kernels().compound_terms(s, (p0, p1), de, ee);
+        let [dd, sde, see, floor] = kernels().compound_terms(s, (p0, p1), de, ee);
         let closed = blend_cost(dd, 32 * sde, 1024 * see);
         let average = match (refined.as_deref(), switchable_optflow) {
             (Some(blocks), _) => {
@@ -229,25 +227,7 @@ impl TrialCoder<'_, '_> {
         }
         add(&mut best)?;
         let totals = (sde, see);
-        let needs_mask = types.wedge || types.masked;
-        // Each sample's best weight in 0..=1 bounds the cost of every mask from below.
-        let run_masks = if needs_mask {
-            let mut min_err = 0i64;
-            for ((&src, &a), &b) in s.iter().zip(p0.iter()).zip(p1.iter()) {
-                let d = i64::from(src) - i64::from(a);
-                let e = i64::from(b) - i64::from(a);
-                let de_i = d * e;
-                if de_i <= 0 {
-                    min_err += d * d;
-                } else if de_i >= e * e {
-                    let d1 = d - e;
-                    min_err += d1 * d1;
-                }
-            }
-            4096 * min_err < average
-        } else {
-            false
-        };
+        let run_masks = (types.wedge || types.masked) && 4096 * floor < average;
         if run_masks && let Some(masks) = types.wedge.then(|| wedge_masks(rect.2, rect.3)).flatten()
         {
             for (index, wedge) in (0u8..).zip(masks.chunks_exact(s.len())) {
@@ -261,7 +241,6 @@ impl TrialCoder<'_, '_> {
             add(&mut best)?;
         }
         if run_masks && types.masked {
-            mask.clear();
             mask.resize(s.len(), 0);
             let shift = u32::from(self.coder.bit_depth.bits() - 8);
             kernels().diff_mask(p0, p1, shift, mask);
@@ -1138,7 +1117,7 @@ mod tests {
         let p0: Vec<u16> = (0..width * height).map(|_| next(1024)).collect();
         let p1: Vec<u16> = (0..width * height).map(|_| 300 + next(500)).collect();
         let (mut de, mut ee) = (vec![0; s.len()], vec![0; s.len()]);
-        let [dd, sde, see] = kernels().compound_terms(&s, (&p0, &p1), &mut de, &mut ee);
+        let [dd, sde, see, _] = kernels().compound_terms(&s, (&p0, &p1), &mut de, &mut ee);
         let preds = (&p0[..], &p1[..]);
         let masks = wedge_masks(width, height).unwrap();
         for (index, mask) in masks.chunks_exact(s.len()).enumerate() {

@@ -66,7 +66,9 @@ use fearless_simd::{
     Bytes as _, Simd, SimdBase as _, SimdCombine as _, SimdFrom as _, SimdNarrow as _,
     SimdWiden as _,
 };
-use fearless_simd::{i16x8, i32x4, i32x8, u8x16, u8x32, u16x8, u16x16, u32x4, u32x8, u64x2};
+use fearless_simd::{
+    i16x8, i32x4, i32x8, u8x16, u8x32, u16x8, u16x16, u16x32, u32x4, u32x8, u64x2,
+};
 pub(crate) use forward_transform::{ForwardTransform2d, forward_lossless_4x4};
 pub(crate) use quantize::Quantizer;
 use splot_recon::{ReconSample, SecondaryTransformLayout};
@@ -83,6 +85,17 @@ fn load_last16<S: Simd, T: ReconSample>(simd: S, row: &[T]) -> u16x16<S> {
     }
     let (lo, hi) = load_last_u8x16(simd, T::u8_slice(row).unwrap_or_default()).widen();
     lo.combine(hi)
+}
+
+/// The samples of `group` in 16-bit lanes.
+#[expect(
+    clippy::inline_always,
+    reason = "keeps the loads in the caller's target-feature scope"
+)]
+#[inline(always)]
+fn lanes32<S: Simd, T: ReconSample>(simd: S, group: &[T; 32]) -> u16x32<S> {
+    let halves = group.as_chunks().0;
+    T::lanes(simd, &halves[0]).combine(T::lanes(simd, &halves[1]))
 }
 
 /// The first eight samples of `samples` in `u32` lanes.
@@ -355,6 +368,14 @@ fn load_last_i32x4<S: Simd>(simd: S, row: &[i32]) -> i32x4<S> {
 #[inline(always)]
 fn load_last_i32x8<S: Simd>(simd: S, row: &[i32]) -> i32x8<S> {
     load_last_256::<_, i32x4<_>, _, _, 4, 8>(simd, row, |s| pack_top_32(s, |v| v as u32))
+}
+
+/// `row`, which has at most `N` samples, with zeros after it.
+#[inline]
+fn padded<T: Copy + Default, const N: usize>(row: &[T]) -> [T; N] {
+    let mut out = [T::default(); N];
+    copy_short(&mut out[..row.len()], row);
+    out
 }
 
 /// Integer lane types that have all-zero and all-ones mask constants.
@@ -821,14 +842,14 @@ define_encoder_kernels! {
         coeffs: &mut [i32],
     ) -> Result<(), KernelError> => (ist::forward_scalar, ist::forward_simd);
 
-    /// `[Σd², Σd·e, Σe²]` of a source `s` and two predictions, with the
+    /// `[Σd², Σd·e, Σe², Σr²]` of a source `s` and two predictions, with the
     /// per-sample `d·e` and `e²` into `de` and `ee` ([`compound::terms_simd`]).
-    fn compound_terms(
-        s: &[u16],
-        preds: (&[u16], &[u16]),
+    fn compound_terms<T>(
+        s: &[T],
+        preds: (&[T], &[T]),
         de: &mut [i32],
         ee: &mut [i32],
-    ) -> [i64; 3] => (compound::terms_scalar, compound::terms_simd);
+    ) -> [i64; 4] => (compound::terms_scalar, compound::terms_simd);
 
     /// `[Σm·de, Σm·ee, Σm²·ee]` of a blend mask ([`compound::mask_moments_simd`]).
     fn mask_moments(mask: &[u8], de: &[i32], ee: &[i32]) -> [i64; 3]
@@ -836,7 +857,7 @@ define_encoder_kernels! {
 
     /// The difference-weighted mask of two predictions
     /// ([`compound::diff_mask_simd`]).
-    fn diff_mask(p0: &[u16], p1: &[u16], shift: u32, out: &mut [u8])
+    fn diff_mask<T>(p0: &[T], p1: &[T], shift: u32, out: &mut [u8])
         => (compound::diff_mask_scalar, compound::diff_mask_simd);
 
     /// `[Σ u², Σ v², Σ u·v]` of U and V coefficients ([`cctx::stats_simd`]).
@@ -949,6 +970,23 @@ fn test_samples(len: usize, bits: u32, seed: u32) -> Vec<u16> {
             }
         })
         .collect()
+}
+
+/// Groups of `N` rows of `len` samples of 8 bits for `u8` and 10 for `u16`:
+/// random rows, then all rows of only the least or the greatest sample.
+#[cfg(test)]
+fn test_rows<T: ReconSample, const N: usize>(len: usize) -> Vec<[Vec<T>; N]> {
+    let bits = if T::MAX_VALUE == 255 { 8 } else { 10 };
+    let row = |samples: Vec<u16>| -> Vec<T> {
+        let samples = samples.into_iter();
+        samples.map(|x| T::try_from_u16(x).unwrap()).collect()
+    };
+    let random = (0..4)
+        .map(|seed| core::array::from_fn(|i| row(test_samples(len, bits, (seed * N + i) as u32))));
+    let extremes = (0..1usize << N).map(|max| {
+        core::array::from_fn(|i| row(vec![(max >> i & 1) as u16 * ((1 << bits) - 1); len]))
+    });
+    random.chain(extremes).collect()
 }
 
 /// The low bytes of `samples`.

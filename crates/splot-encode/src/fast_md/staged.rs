@@ -953,7 +953,7 @@ fn eval_compound_blend(
         motion.compound_inputs(syntax, (lists, best_comp.filter), rect, [src, p0, p1])?;
         de.resize(src.len(), 0);
         ee.resize(src.len(), 0);
-        let [dd, sde, see] =
+        let [dd, sde, see, _] =
             kernels().compound_terms(src, (p0, p1), &mut de[..src.len()], &mut ee[..src.len()]);
         let avg_cost = blend_cost(dd, 32 * sde, 1024 * see);
         let mut best_blend: Option<(i64, CompoundType)> = None;

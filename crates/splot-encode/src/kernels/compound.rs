@@ -9,119 +9,115 @@
 //! mask is scored from the per-sample terms `d·e` and `e²` without blending.
 
 use fearless_simd::{
-    Bytes as _, Simd, SimdBase, SimdCombine as _, SimdIntWiden as _, SimdNarrow as _,
-    SimdSplit as _, SimdWiden as _, i32x8, i64x4, u8x16, u16x8, u16x16,
+    Bytes as _, Simd, SimdBase, SimdCombine as _, SimdInt as _, SimdIntWiden as _, SimdNarrow as _,
+    SimdSplit as _, SimdWiden as _, i32x8, i64x4, u8x16, u8x32, u16x8,
 };
+use splot_recon::ReconSample;
 
 #[cfg(target_arch = "x86_64")]
 use super::pack_top_u8_8;
 use super::{
-    WideProducts, fresh_lanes, load_last_i32x8, load_last_u8x16, load_last_u16_as_i32,
-    load_u16_as_i32, store_last,
+    WideProducts, copy_short, fresh_lanes, lanes32, last_group, load_last_i32x8, load_last_u8x16,
+    padded, store_last,
 };
 #[cfg(target_arch = "x86_64")]
 use fearless_simd::{Avx2, SimdInto as _};
 
 const LANES: usize = 8;
 /// `38` of the § 7.13.3.28 difference weight.
-const DIFF_BASE: u16 = 38;
-/// The full weight of a mask sample.
-pub(crate) const MASK_ONE: u16 = 64;
+const DIFF_BASE: u8 = 38;
 
-/// `[Σd², Σd·e, Σe²]` over the shorter of `s`, `p0`, `p1`, with `d·e` and
-/// `e²` of each sample into `de` and `ee`.
+/// Samples whose products fit the `i32` lanes of one sum.
+const BATCH: usize = 1 << 14;
+
+/// `[Σd², Σd·e, Σe², Σr²]` over the samples of a block, with `d·e` and `e²` of
+/// each sample into `de` and `ee`. `r` is the distance of the source from the
+/// interval between the two predictions, so `Σr²` is at most the squared error
+/// of any mask.
 #[cfg(test)]
-pub(crate) fn terms_scalar(
-    s: &[u16],
-    (p0, p1): (&[u16], &[u16]),
+pub(crate) fn terms_scalar<T: ReconSample>(
+    s: &[T],
+    (p0, p1): (&[T], &[T]),
     de: &mut [i32],
     ee: &mut [i32],
-) -> [i64; 3] {
-    let mut sums = [0i64; 3];
-    let samples = s
-        .iter()
-        .zip(p0)
-        .zip(p1)
-        .zip(de.iter_mut().zip(ee.iter_mut()));
-    for (((&s, &a), &b), (de, ee)) in samples {
-        let d = i32::from(s) - i32::from(b);
-        let e = i32::from(a) - i32::from(b);
-        (*de, *ee) = (d * e, e * e);
-        sums[0] += i64::from(d * d);
-        sums[1] += i64::from(d * e);
-        sums[2] += i64::from(e * e);
+) -> [i64; 4] {
+    let mut sums = [0; 4];
+    for i in 0..s.len() {
+        let [source, first, second] = [s, p0, p1].map(|row| i32::from(row[i].to_u16()));
+        let (d, e) = (source - second, first - second);
+        (de[i], ee[i]) = (d * e, e * e);
+        let nearest = source.clamp(first.min(second), first.max(second));
+        let terms = [d * d, d * e, e * e, (source - nearest).pow(2)];
+        for (sum, term) in sums.iter_mut().zip(terms) {
+            *sum += i64::from(term);
+        }
     }
     sums
 }
 
-/// [`terms_scalar`] in eight lanes.
-pub(crate) fn terms_simd(
-    s: &[u16],
-    (p0, p1): (&[u16], &[u16]),
+/// [`terms_scalar`] in 16 lanes.
+pub(crate) fn terms_simd<T: ReconSample>(
+    s: &[T],
+    (p0, p1): (&[T], &[T]),
     de: &mut [i32],
     ee: &mut [i32],
-) -> [i64; 3] {
+) -> [i64; 4] {
+    if s.len() > BATCH {
+        let ((s, s_rest), (p0, p0_rest)) = (s.split_at(BATCH), p0.split_at(BATCH));
+        let (p1, p1_rest) = p1.split_at(BATCH);
+        let (de, de_rest) = de.split_at_mut(BATCH);
+        let (ee, ee_rest) = ee.split_at_mut(BATCH);
+        let sums = terms_simd(s, (p0, p1), de, ee);
+        let rest = terms_simd(s_rest, (p0_rest, p1_rest), de_rest, ee_rest);
+        return core::array::from_fn(|i| sums[i] + rest[i]);
+    }
     super::encode_simd!(simd => terms_kernel(simd, s, (p0, p1), de, ee))
 }
 
 #[inline]
-fn terms_kernel<S: Simd>(
+fn terms_kernel<S: Simd, T: ReconSample>(
     simd: S,
-    s: &[u16],
-    (p0, p1): (&[u16], &[u16]),
+    s: &[T],
+    (p0, p1): (&[T], &[T]),
     de: &mut [i32],
     ee: &mut [i32],
-) -> [i64; 3] {
-    let len = s
-        .len()
-        .min(p0.len())
-        .min(p1.len())
-        .min(de.len())
-        .min(ee.len());
-    let (s, p0, p1) = (&s[..len], &p0[..len], &p1[..len]);
-    let (de, ee) = (&mut de[..len], &mut ee[..len]);
-    let mut acc = [i64x4::splat(simd, 0); 3];
-    let terms = |s: i32x8<S>, p0: i32x8<S>, p1: i32x8<S>| {
-        let diff = s - p1;
-        let gap = p0 - p1;
-        [diff * diff, diff * gap, gap * gap]
-    };
-    let add = |acc: &mut [i64x4<S>; 3], terms: [i32x8<S>; 3]| {
-        for (acc, term) in acc.iter_mut().zip(terms) {
-            *acc += term.pairwise_widening_add();
+) -> [i64; 4] {
+    let len = s.len();
+    let (p0, p1, de, ee) = (&p0[..len], &p1[..len], &mut de[..len], &mut ee[..len]);
+    let mut sums = [i32x8::splat(simd, 0); 4];
+    let mut group = {
+        #[inline(always)]
+        |s: &[T; 16], p0: &[T; 16], p1: &[T; 16]| {
+            let [s, p0, p1] = [T::lanes(simd, s), T::lanes(simd, p0), T::lanes(simd, p1)];
+            let (d, e) = ((s - p1).cast_signed(), (p0 - p1).cast_signed());
+            let r = (s - s.max(p0.min(p1)).min(p0.max(p1))).cast_signed();
+            let (de, ee) = (d.widening_mul(e), e.widening_mul(e));
+            sums[0] += d.pairwise_dot_product(d);
+            sums[1] += de.0 + de.1;
+            sums[2] += ee.0 + ee.1;
+            sums[3] += r.pairwise_dot_product(r);
+            (de.0.combine(de.1), ee.0.combine(ee.1))
         }
     };
-    let samples = s.as_chunks::<LANES>().0.iter();
-    let preds = p0
-        .as_chunks::<LANES>()
-        .0
-        .iter()
-        .zip(p1.as_chunks::<LANES>().0);
-    let outs = de.as_chunks_mut::<LANES>().0.iter_mut();
-    let outs = outs.zip(ee.as_chunks_mut::<LANES>().0);
-    for ((s, (p0, p1)), (de, ee)) in samples.zip(preds).zip(outs) {
-        let [dd, dev, eev] = terms(
-            load_u16_as_i32(simd, s),
-            load_u16_as_i32(simd, p0),
-            load_u16_as_i32(simd, p1),
-        );
-        dev.store_slice(de);
-        eev.store_slice(ee);
-        add(&mut acc, [dd, dev, eev]);
+    let (groups, s) = s.as_chunks();
+    let ((p0_groups, p0), (p1_groups, p1)) = (p0.as_chunks(), p1.as_chunks());
+    let ((de_groups, de), (ee_groups, ee)) = (de.as_chunks_mut(), ee.as_chunks_mut());
+    let preds = p0_groups.iter().zip(p1_groups);
+    let outs = de_groups.iter_mut().zip(ee_groups);
+    for ((s, (p0, p1)), (de, ee)) in groups.iter().zip(preds).zip(outs) {
+        let terms = group(s, p0, p1);
+        terms.0.store_array(de);
+        terms.1.store_array(ee);
     }
-    let fresh = len % LANES;
-    if fresh != 0 {
-        let [dd, dev, eev] = terms(
-            load_last_u16_as_i32(simd, s),
-            load_last_u16_as_i32(simd, p0),
-            load_last_u16_as_i32(simd, p1),
-        );
-        store_last(de, &dev.into());
-        store_last(ee, &eev.into());
-        let mask = i32x8::load_array(simd, fresh_lanes(fresh));
-        add(&mut acc, [dd & mask, dev & mask, eev & mask]);
+    if !s.is_empty() {
+        let terms = group(&padded(s), &padded(p0), &padded(p1));
+        copy_short(de, &terms.0.as_slice()[..de.len()]);
+        copy_short(ee, &terms.1.as_slice()[..ee.len()]);
     }
-    acc.map(SimdBase::reduce_sum)
+    sums.map(|sum| {
+        let (lo, hi) = sum.widen();
+        (lo + hi).reduce_sum()
+    })
 }
 
 /// `[Σm·de, Σm·ee, Σm²·ee]` of the mask `mask` over the terms of
@@ -298,144 +294,117 @@ fearless_simd::kernel!(
 /// `min(38 + (|p0 - p1| >> shift) / 16, 64)`, where `shift` is the bit
 /// depth above 8.
 #[cfg(test)]
-pub(crate) fn diff_mask_scalar(p0: &[u16], p1: &[u16], shift: u32, out: &mut [u8]) {
+pub(crate) fn diff_mask_scalar<T: ReconSample>(p0: &[T], p1: &[T], shift: u32, out: &mut [u8]) {
     for ((o, &a), &b) in out.iter_mut().zip(p0).zip(p1) {
-        *o = (DIFF_BASE + ((a.abs_diff(b) >> shift) >> 4)).min(MASK_ONE) as u8;
+        let diff = a.to_u16().abs_diff(b.to_u16()) >> shift;
+        *o = (38 + diff / 16).min(64) as u8;
     }
 }
 
-/// [`diff_mask_scalar`] over sixteen samples at a time.
-pub(crate) fn diff_mask_simd(p0: &[u16], p1: &[u16], shift: u32, out: &mut [u8]) {
-    if splot_recon::encode_v4::misc::compound_diff_mask_v4(
-        crate::simd_backend(),
-        p0,
-        p1,
-        shift,
-        out,
-    ) {
+/// [`diff_mask_scalar`] over 32 samples at a time. A sample of `8 + shift`
+/// bits adds at most 15, so no weight reaches the limit.
+pub(crate) fn diff_mask_simd<T: ReconSample>(p0: &[T], p1: &[T], shift: u32, out: &mut [u8]) {
+    if let (Some(p0), Some(p1)) = (T::u16_slice(p0), T::u16_slice(p1))
+        && splot_recon::encode_v4::misc::compound_diff_mask_v4(
+            crate::simd_backend(),
+            p0,
+            p1,
+            shift,
+            out,
+        )
+    {
         return;
     }
     super::encode_simd!(simd => diff_mask_kernel(simd, p0, p1, shift, out));
 }
 
 #[inline]
-fn diff_mask_kernel<S: Simd>(simd: S, p0: &[u16], p1: &[u16], shift: u32, out: &mut [u8]) {
-    const WIDE: usize = 16;
-    let len = p0.len().min(p1.len()).min(out.len());
-    let (a, b, out) = (&p0[..len], &p1[..len], &mut out[..len]);
-    let shift = shift + 4;
-    let weights = |a: &[u16; WIDE], b: &[u16; WIDE]| {
-        let a = u16x16::load_array_ref(simd, a);
-        let b = u16x16::load_array_ref(simd, b);
-        let diff = a.max(b) - a.min(b);
-        let (lo, hi) = ((diff >> shift) + DIFF_BASE).min(MASK_ONE).split();
-        *lo.narrow(hi)
-    };
-    if len < WIDE {
-        match len {
-            8..=15 => short_diff_mask::<8>(a, b, out, weights),
-            4..=7 => short_diff_mask::<4>(a, b, out, weights),
-            2..=3 => short_diff_mask::<2>(a, b, out, weights),
-            1 => short_diff_mask::<1>(a, b, out, weights),
-            _ => {}
-        }
-        return;
-    }
-    for ((a, b), dst) in a
-        .as_chunks::<WIDE>()
-        .0
-        .iter()
-        .zip(b.as_chunks::<WIDE>().0)
-        .zip(out.as_chunks_mut::<WIDE>().0)
-    {
-        *dst = weights(a, b);
-    }
-    if !len.is_multiple_of(WIDE)
-        && let (Some(a), Some(b), Some(dst)) =
-            (a.last_chunk(), b.last_chunk(), out.last_chunk_mut())
-    {
-        *dst = weights(a, b);
-    }
-}
-
-#[inline]
-fn short_diff_mask<const N: usize>(
-    a: &[u16],
-    b: &[u16],
+fn diff_mask_kernel<S: Simd, T: ReconSample>(
+    simd: S,
+    p0: &[T],
+    p1: &[T],
+    shift: u32,
     out: &mut [u8],
-    weights: impl FnOnce(&[u16; 16], &[u16; 16]) -> [u8; 16],
 ) {
-    let last = out.len() - N;
-    let load = |src: &[u16]| {
-        let mut lanes = [0; 16];
-        lanes[..N].copy_from_slice(&src[..N]);
-        lanes[N..2 * N].copy_from_slice(&src[last..]);
-        lanes
+    let weights = {
+        #[inline(always)]
+        |a: &[T; 32], b: &[T; 32]| {
+            let steps = if let (Some(a), Some(b)) = (T::u8_slice(a), T::u8_slice(b)) {
+                let (a, b) = (u8x32::from_slice(simd, a), u8x32::from_slice(simd, b));
+                (a.saturating_sub(b) | b.saturating_sub(a)) >> (4 + shift)
+            } else {
+                let diff = (lanes32(simd, a) - lanes32(simd, b)).cast_signed();
+                let (lo, hi) = (diff.unsigned_abs() >> (4 + shift)).split();
+                lo.relaxed_narrow(hi)
+            };
+            steps + DIFF_BASE
+        }
     };
-    let result = weights(&load(a), &load(b));
-    out[..N].copy_from_slice(&result[..N]);
-    out[last..].copy_from_slice(&result[N..2 * N]);
+    let (p0, p1) = (&p0[..out.len()], &p1[..out.len()]);
+    let groups = p0.as_chunks().0.iter().zip(p1.as_chunks().0);
+    for ((a, b), out) in groups.zip(out.as_chunks_mut().0) {
+        weights(a, b).store_array(out);
+    }
+    if !out.len().is_multiple_of(32) {
+        let mut pads = [[T::default(); 32]; 2];
+        let [pad0, pad1] = &mut pads;
+        let last = weights(last_group(p0, pad0), last_group(p1, pad1));
+        store_last(out, &last.into());
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::kernels::{GUARDS, tail_lengths, test_samples};
+    use crate::kernels::{GUARDS, bytes, tail_lengths, test_rows, test_samples};
     use proptest::prelude::*;
 
     use super::*;
 
+    fn check_terms<T: ReconSample>(len: usize) {
+        for [s, p0, p1] in test_rows::<T, 3>(len) {
+            let mut terms = [(); 2].map(|()| [(); 2].map(|()| vec![-9; len + GUARDS]));
+            let [[de, ee], [scalar_de, scalar_ee]] = &mut terms;
+            let sums = terms_simd(&s, (&p0, &p1), de, ee);
+            let scalar = terms_scalar(&s, (&p0, &p1), scalar_de, scalar_ee);
+            assert_eq!(sums, scalar, "{len} {}", T::TYPE_NAME);
+            assert!(terms[0] == terms[1], "{len} {}", T::TYPE_NAME);
+        }
+    }
+
+    /// Up to a 256x256 block, whose sums of extreme samples exceed `i32`.
     #[test]
-    fn diff_mask_writes_only_the_common_prefix() {
-        for shift in [0, 2] {
-            let max = (256u16 << shift) - 1;
-            let mut a: [u16; 1024] = core::array::from_fn(|i| (i * 73) as u16 & max);
-            let mut b: [u16; 1024] = core::array::from_fn(|i| max - ((i * 31) as u16 & max));
-            a[..4].copy_from_slice(&[0, max, max, 0]);
-            b[..4].copy_from_slice(&[max, 0, max, 0]);
-            for n in (0..=96).chain([256, 1024]) {
-                for (p0, p1, out_len) in [
-                    (&a[..n], &b[..], a.len()),
-                    (&a[..], &b[..n], b.len()),
-                    (&a[..], &b[..], n),
-                ] {
-                    let mut expected = [0xff; 1025];
-                    let mut actual = expected;
-                    diff_mask_scalar(p0, p1, shift, &mut expected[..out_len]);
-                    diff_mask_simd(p0, p1, shift, &mut actual[..out_len]);
-                    assert_eq!(actual, expected);
-                }
+    fn terms_match_scalar() {
+        for len in tail_lengths(16).chain([64, 4096, BATCH, BATCH + 17, 4 * BATCH]) {
+            check_terms::<u8>(len);
+            check_terms::<u16>(len);
+        }
+    }
+
+    fn check_diff_mask<T: ReconSample>(p0: &[T], p1: &[T], shift: u32) -> Vec<u8> {
+        let mut masks = [(); 2].map(|()| vec![0xff; p0.len() + GUARDS]);
+        diff_mask_simd(p0, p1, shift, &mut masks[0][..p0.len()]);
+        diff_mask_scalar(p0, p1, shift, &mut masks[1][..p0.len()]);
+        let [simd, scalar] = masks;
+        assert_eq!(simd, scalar, "{} {}", p0.len(), T::TYPE_NAME);
+        simd
+    }
+
+    #[test]
+    fn diff_masks_match_scalar() {
+        for len in tail_lengths(32).chain([256, 4096]) {
+            for [p0, p1] in test_rows::<u16, 2>(len) {
+                check_diff_mask(&p0, &p1, 2);
+            }
+            for [p0, p1] in test_rows::<u8, 2>(len) {
+                let [wide0, wide1] = [&p0, &p1].map(|p| p.iter().map(|&x| x.into()).collect());
+                let (wide0, wide1): (Vec<u16>, Vec<u16>) = (wide0, wide1);
+                let mask = check_diff_mask(&p0, &p1, 0);
+                assert_eq!(mask, check_diff_mask(&wide0, &wide1, 0));
             }
         }
     }
 
     proptest! {
-        /// Source and predictions of different 10-bit ranges, masks of every
-        /// weight, odd lengths and both bit-depth shifts.
-        #[test]
-        fn simd_matches_scalar(
-            s in prop::collection::vec(0u16..1024, 0..80),
-            p0 in prop::collection::vec(100u16..1024, 80),
-            p1 in prop::collection::vec(0u16..700, 80),
-            mask in prop::collection::vec(0u8..=64, 80),
-            shift in 0u32..3,
-        ) {
-            let len = s.len();
-            let (mut de, mut ee) = (vec![0; len], vec![0; len]);
-            let (mut de2, mut ee2) = (vec![0; len], vec![0; len]);
-            let scalar = terms_scalar(&s, (&p0, &p1), &mut de, &mut ee);
-            let simd = terms_simd(&s, (&p0, &p1), &mut de2, &mut ee2);
-            prop_assert_eq!(scalar, simd);
-            prop_assert_eq!((&de, &ee), (&de2, &ee2));
-            prop_assert_eq!(
-                mask_moments_scalar(&mask[..len], &de, &ee),
-                mask_moments_simd(&mask[..len], &de, &ee)
-            );
-            let (mut a, mut b) = (vec![0u8; len], vec![0u8; len]);
-            diff_mask_scalar(&p0[..len], &p1[..len], shift, &mut a);
-            diff_mask_simd(&p0[..len], &p1[..len], shift, &mut b);
-            prop_assert_eq!(a, b);
-        }
-
         /// Mask moments of any `u8` mask over any `i32` terms, of different
         /// lengths, need the full widening products.
         #[test]
@@ -448,7 +417,7 @@ mod tests {
         }
 
         /// The squared error of an explicit `m / 64` blend equals the moment
-        /// form of the module docs, scaled by 4096.
+        /// form of the module docs, scaled by 4096, and is at least the floor.
         #[test]
         fn moments_score_the_blend(
             s in prop::collection::vec(0u16..256, 1..40),
@@ -458,7 +427,7 @@ mod tests {
         ) {
             let len = s.len();
             let (mut de, mut ee) = (vec![0; len], vec![0; len]);
-            let [dd, _, _] = terms_simd(&s, (&p0, &p1), &mut de, &mut ee);
+            let [dd, _, _, floor] = terms_simd(&s, (&p0, &p1), &mut de, &mut ee);
             let [mde, _, mmee] = mask_moments_simd(&mask[..len], &de, &ee);
             let explicit: i64 = (0..len)
                 .map(|i| {
@@ -468,45 +437,25 @@ mod tests {
                 })
                 .sum();
             prop_assert_eq!(explicit, 4096 * dd - 128 * mde + mmee);
+            prop_assert!(4096 * floor <= explicit);
         }
     }
 
     #[test]
-    fn terms_and_moments_match_scalar_at_every_tail_length() {
-        for bits in [8, 10] {
-            for len in tail_lengths(2 * LANES) {
-                let s = test_samples(len, bits, 5);
-                let (p0, p1) = (
-                    test_samples(len + 2, bits, 6),
-                    test_samples(len + 1, bits, 7),
-                );
-                let (mut de, mut ee) = (vec![-9; len + GUARDS], vec![-9; len + GUARDS]);
-                let (mut de2, mut ee2) = (de.clone(), ee.clone());
-                let scalar = terms_scalar(&s, (&p0, &p1), &mut de, &mut ee);
-                let simd = terms_simd(&s, (&p0, &p1), &mut de2, &mut ee2);
-                assert_eq!(simd, scalar, "{bits}-bit, {len}");
-                assert_eq!((&de2, &ee2), (&de, &ee));
-                assert!(
-                    de2[len..]
-                        .iter()
-                        .chain(&ee2[len..])
-                        .all(|&guard| guard == -9)
-                );
-                let mask: Vec<u8> = test_samples(len, 8, 8).iter().map(|&m| m as u8).collect();
-                let wide: Vec<i32> = test_samples(len, 16, 9)
-                    .iter()
-                    .map(|&x| (i32::from(x) - 32_768).wrapping_mul(65_537))
-                    .collect();
-                let moments = |de: &[i32], ee: &[i32]| {
-                    assert_eq!(
-                        mask_moments_simd(&mask, de, ee),
-                        mask_moments_scalar(&mask, de, ee),
-                        "{bits}-bit, {len}"
-                    );
-                };
-                moments(&de, &ee);
-                moments(&wide, &wide[..].iter().rev().copied().collect::<Vec<_>>());
-            }
+    fn moments_match_scalar_at_every_tail_length() {
+        for len in tail_lengths(2 * LANES) {
+            let mask = bytes(&test_samples(len, 8, 8));
+            let [de, ee] = [9, 10].map(|seed| -> Vec<i32> {
+                let words = test_samples(len, 16, seed).into_iter();
+                words
+                    .map(|x| (i32::from(x) - 32_768).wrapping_mul(65_537))
+                    .collect()
+            });
+            assert_eq!(
+                mask_moments_simd(&mask, &de, &ee),
+                mask_moments_scalar(&mask, &de, &ee),
+                "{len}"
+            );
         }
     }
 }
