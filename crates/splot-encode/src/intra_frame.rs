@@ -1122,6 +1122,11 @@ impl IntraFrameCoder {
             reference_intra: reference_intra.as_deref(),
             row_refs: frame_row_refs,
             level: fast_md_level,
+            far_references: core.inter.as_ref().is_some_and(|inter| {
+                reference_pairs(plan, &inter.order_hints)
+                    .flatten()
+                    .all(|(display, reference)| display.abs_diff(reference) > 1)
+            }),
         };
         let wavefront = self.preset.wavefront
             && !single_pass
