@@ -396,6 +396,93 @@ fn reference_output<T: ReconSample>(
         .collect()
 }
 
+fn check_stripe(
+    (fmt, width, height): (PixelFormat, usize, usize),
+    model: &FilmGrainModel,
+    pattern: usize,
+    rng: &mut TestRng,
+) {
+    fn check<T: ReconSample>(
+        frame: &DecodedFrame<T>,
+        model: &FilmGrainModel,
+        seed: u16,
+        want: &[u16],
+    ) {
+        for backend in crate::wide_kernels::test_support::host_backends() {
+            let spare = FramePlaneSamples::default();
+            let got = apply_film_grain_into_with(backend, frame, model, seed, spare).unwrap();
+            assert_eq!(output_samples(&got), want, "grain seed {seed}");
+        }
+    }
+    let seed = rng.next() as u16;
+    let count = fmt
+        .chroma_size(PlaneSize::new(width, height).unwrap())
+        .unwrap()
+        .map_or(width * height, |cs| {
+            width * height + 2 * cs.width() * cs.height()
+        });
+    for depth in [BitDepth::Eight, BitDepth::Ten] {
+        let max_val = depth.max_sample();
+        let samples: Vec<_> = (0..count)
+            .map(|i| match pattern {
+                0 => 0,
+                1 => max_val,
+                2 => [0, max_val][i & 1],
+                _ => (rng.next() % (u32::from(max_val) + 1)) as u16,
+            })
+            .collect();
+        let wide = frame_at_depth::<u16>(width, height, fmt, depth, &samples);
+        let want = reference_output(&wide, model, seed);
+        check(&wide, model, seed, &want);
+        if depth == BitDepth::Eight {
+            let narrow = frame_at_depth::<u8>(width, height, fmt, depth, &samples);
+            check(&narrow, model, seed, &want);
+        }
+    }
+}
+
+#[test]
+fn short_grain_overlaps_match_scalar_and_preserve_guards() {
+    use splot_core::simd::{SimdPolicy, resolve_backend};
+    let mut rng = TestRng(0xa6c1_5f68_2843_f936);
+    for bound in [128i16, 512] {
+        let (lo, hi) = (-bound, bound - 1);
+        for pattern in 0..5 {
+            let mut noise = |phase: usize| {
+                core::array::from_fn::<_, 16, _>(|i| match pattern {
+                    0 => 0,
+                    1 => lo,
+                    2 => hi,
+                    3 => [lo, hi][(i + phase) & 1],
+                    _ => (rng.next() % (2 * bound) as u32) as i16 - bound,
+                })
+            };
+            let (old, new) = (noise(0), noise(1));
+            for len in 0..=16 {
+                for [a, b] in [[27i16, 17], [17, 27], [23, 22]] {
+                    let mut expected = [i16::MIN; 18];
+                    for i in 0..len {
+                        let sum =
+                            i32::from(old[i]) * i32::from(a) + i32::from(new[i]) * i32::from(b);
+                        expected[i + 1] = (((sum + 16) >> 5) as i16).clamp(lo, hi);
+                    }
+                    for policy in [SimdPolicy::Auto, SimdPolicy::Sse2, SimdPolicy::Avx2] {
+                        let Ok(be) = resolve_backend(policy) else {
+                            continue;
+                        };
+                        let mut out = [i16::MIN; 18];
+                        let range = (i32::from(lo), i32::from(hi));
+                        splot_core::with_simd!(be, simd => super::blend_noise_row(
+                            simd, be, &mut out[1..], &old[..len], &new, [a, b], range,
+                        ));
+                        assert_eq!(out, expected);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn film_grain_matches_oracle_across_formats_depths_and_tables() {
     let (mut rng, base) = (TestRng(0x883a_71d2_04ce_b519), film_grain_model());
@@ -418,45 +505,7 @@ fn film_grain_matches_oracle_across_formats_depths_and_tables() {
                 pt.scaling = rng.next() % 256;
             }
         }
-        let seed = rng.next() as u16;
-        let count = fmt
-            .chroma_size(PlaneSize::new(width, height).unwrap())
-            .unwrap()
-            .map_or(width * height, |cs| {
-                width * height + 2 * cs.width() * cs.height()
-            });
-        for depth in [BitDepth::Eight, BitDepth::Ten] {
-            let max_val = depth.max_sample();
-            let samples: Vec<u16> = (0..count)
-                .map(|idx| match case % 4 {
-                    0 => 0,
-                    1 => max_val,
-                    2 => {
-                        if idx & 1 == 0 {
-                            0
-                        } else {
-                            max_val
-                        }
-                    }
-                    _ => (rng.next() % (u32::from(max_val) + 1)) as u16,
-                })
-                .collect();
-            let wide = frame_at_depth::<u16>(width, height, fmt, depth, &samples);
-            let want = reference_output(&wide, &model, seed);
-            assert_eq!(
-                output_samples(&apply_film_grain(&wide, &model, seed).unwrap()),
-                want,
-                "case {case} {depth:?}"
-            );
-            if depth == BitDepth::Eight {
-                let narrow = frame_at_depth::<u8>(width, height, fmt, depth, &samples);
-                assert_eq!(
-                    output_samples(&apply_film_grain(&narrow, &model, seed).unwrap()),
-                    want,
-                    "case {case} u8"
-                );
-            }
-        }
+        check_stripe((fmt, width, height), &model, case % 4, &mut rng);
     }
     let samples: Vec<u16> = (0..64 * 48 * 3 / 2)
         .map(|idx| (idx * 19 % 256) as u16)
@@ -506,29 +555,10 @@ fn film_grain_rejects_scaling_above_eight_bits() {
 
 #[test]
 fn film_grain_large_stripe_matches_oracle() {
-    fn check<T: ReconSample>(
-        frame: &DecodedFrame<T>,
-        model: &FilmGrainModel,
-        seed: u16,
-        want: &[u16],
-        ctx: &str,
-    ) {
-        for backend in crate::wide_kernels::test_support::host_backends() {
-            let got = apply_film_grain_into_with(
-                backend,
-                frame,
-                model,
-                seed,
-                FramePlaneSamples::default(),
-            )
-            .unwrap();
-            assert_eq!(output_samples(&got), want, "{ctx}");
-        }
-    }
     let (mut rng, base) = (TestRng(0x5a17_9c31_d4e2_6b0f), film_grain_model());
     let pt = FilmGrainScalingPoint::new;
     let cases = [
-        (PixelFormat::Yuv420, 513, 65, false, 0u8, 0u8),
+        (PixelFormat::Yuv420, 513, 65, false, 0u8, 0usize),
         (PixelFormat::Yuv420, 513, 65, true, 1, 1),
         (PixelFormat::Yuv444, 128, 65, false, 2, 2),
         (PixelFormat::Yuv444, 129, 65, true, 0, 3),
@@ -550,36 +580,6 @@ fn film_grain_large_stripe_matches_oracle() {
         let n = pts.len() as u8;
         (model.num_y_points, model.num_cb_points, model.num_cr_points) = (n, n, n);
         (model.point_y, model.point_cb, model.point_cr) = (pts.clone(), pts.clone(), pts);
-        let seed = rng.next() as u16;
-        let count = fmt
-            .chroma_size(PlaneSize::new(width, height).unwrap())
-            .unwrap()
-            .map_or(width * height, |cs| {
-                width * height + 2 * cs.width() * cs.height()
-            });
-        for depth in [BitDepth::Eight, BitDepth::Ten] {
-            let max_val = depth.max_sample();
-            let samples: Vec<u16> = (0..count)
-                .map(|i| match pattern {
-                    0 => 0,
-                    1 => max_val,
-                    2 => [0, max_val][i & 1],
-                    _ => (rng.next() % (u32::from(max_val) + 1)) as u16,
-                })
-                .collect();
-            let wide = frame_at_depth::<u16>(width, height, fmt, depth, &samples);
-            let want = reference_output(&wide, &model, seed);
-            check(
-                &wide,
-                &model,
-                seed,
-                &want,
-                &format!("large {idx} u16 {depth:?}"),
-            );
-            if depth == BitDepth::Eight {
-                let narrow = frame_at_depth::<u8>(width, height, fmt, depth, &samples);
-                check(&narrow, &model, seed, &want, &format!("large {idx} u8"));
-            }
-        }
+        check_stripe((fmt, width, height), &model, pattern, &mut rng);
     }
 }

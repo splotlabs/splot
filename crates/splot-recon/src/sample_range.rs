@@ -100,21 +100,55 @@ fn u16_peak_exceeds<S: Simd>(simd: S, samples: &[u16], max: u16) -> bool {
     simd.any_true_mask16x16(peak.simd_gt(u16x16::splat(simd, max)))
 }
 
-pub(crate) fn overlapped<T: Copy + Default>(samples: &[T]) -> [T; 16] {
-    fn pair<T: Copy + Default, const W: usize>(samples: &[T]) -> [T; 16] {
-        let mut grp = [T::default(); 16];
-        if let (Some(head), Some(tail)) = (samples.first_chunk::<W>(), samples.last_chunk::<W>()) {
-            grp[..W].copy_from_slice(head); // splot-copy-ok: gather a short sample run
-            grp[W..2 * W].copy_from_slice(tail); // splot-copy-ok: gather a short sample run
-        }
-        grp
+#[inline]
+fn load_ends<T: Copy + Default, const N: usize>(samples: &[T]) -> [T; 16] {
+    let mut group = [T::default(); 16];
+    if let (Some(head), Some(tail)) = (samples.first_chunk::<N>(), samples.last_chunk::<N>()) {
+        group[..N].copy_from_slice(head); // splot-copy-ok: gather a short sample run
+        group[N..2 * N].copy_from_slice(tail); // splot-copy-ok: gather a short sample run
     }
+    group
+}
+
+/// Run a pointwise 16-lane operation on the ends of three equally short rows.
+/// Overlapping lanes see the original inputs before either end is published.
+#[inline(always)]
+pub(crate) fn map_tail<T: Copy + Default, A: Copy + Default>(
+    dst: &mut [T],
+    fg: &[T],
+    w: &[A],
+    f: impl FnOnce(&mut [T; 16], &[T; 16], &[A; 16]),
+) {
+    #[inline(always)]
+    fn apply<const N: usize, T: Copy + Default, A: Copy + Default>(
+        dst: &mut [T],
+        fg: &[T],
+        w: &[A],
+        f: impl FnOnce(&mut [T; 16], &[T; 16], &[A; 16]),
+    ) {
+        let mut out = load_ends::<_, N>(dst);
+        f(&mut out, &load_ends::<_, N>(fg), &load_ends::<_, N>(w));
+        let end = dst.len() - N;
+        dst[..N].copy_from_slice(&out[..N]); // splot-copy-ok: publish the start of a short sample run
+        dst[end..].copy_from_slice(&out[N..2 * N]); // splot-copy-ok: publish the end of a short sample run
+    }
+    debug_assert!(dst.len() < 16 && dst.len() == fg.len() && dst.len() == w.len());
+    match dst.len() {
+        0 => {}
+        1 => apply::<1, _, _>(dst, fg, w, f),
+        2..=3 => apply::<2, _, _>(dst, fg, w, f),
+        4..=8 => apply::<4, _, _>(dst, fg, w, f),
+        _ => apply::<8, _, _>(dst, fg, w, f),
+    }
+}
+
+fn overlapped<T: Copy + Default>(samples: &[T]) -> [T; 16] {
     match samples.len() {
         0 => [T::default(); 16],
-        1 => pair::<T, 1>(samples),
-        2..=3 => pair::<T, 2>(samples),
-        4..=7 => pair::<T, 4>(samples),
-        _ => pair::<T, 8>(samples),
+        1 => load_ends::<T, 1>(samples),
+        2..=3 => load_ends::<T, 2>(samples),
+        4..=7 => load_ends::<T, 4>(samples),
+        _ => load_ends::<T, 8>(samples),
     }
 }
 
