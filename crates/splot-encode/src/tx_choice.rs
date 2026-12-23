@@ -41,7 +41,7 @@ pub(crate) fn key_frame_tx_params(
         },
         reduced_tx_set: match preset.reduced_tx_set {
             set @ 0..=3 => set,
-            _ if preset.tx_type_depth == 0 => 2,
+            _ if preset.tx_type_depth.at(context) == 0 => 2,
             _ => 0,
         },
         allow_intrabc: preset.intrabc,
@@ -68,9 +68,9 @@ pub(crate) fn qm_level(preset: &PresetParams, qindex: u32, bit_depth: BitDepth) 
     Some(min + (qindex.min(range - 1) * u32::from(max - min + 1) / range) as u8)
 }
 
-/// The number of offered luma types `preset` tries: `2 * tx_type_depth + 1`.
-pub(crate) const fn tx_type_candidates(preset: &PresetParams) -> usize {
-    2 * preset.tx_type_depth as usize + 1
+/// The number of offered luma types `preset` tries in `context`: `2 * tx_type_depth + 1`.
+pub(crate) const fn tx_type_candidates(preset: &PresetParams, context: PresetContext) -> usize {
+    2 * preset.tx_type_depth.at(context) as usize + 1
 }
 
 /// Luma transform-type search plan for one transform block.
@@ -91,20 +91,21 @@ pub(crate) struct LumaTypePlan<'a> {
     pub(crate) eob_skip: u8,
 }
 
-/// Builds the luma transform-type search plan for `preset` and `tx_types`.
+/// Builds the luma transform-type search plan for `preset` in `context` and `tx_types`.
 pub(crate) fn plan_luma_types<'a>(
-    preset: &PresetParams,
+    (preset, context): (&PresetParams, PresetContext),
     tx_types: &'a [TxType],
     inter: bool,
     trial: bool,
 ) -> LumaTypePlan<'a> {
-    let count = tx_type_candidates(preset).min(tx_types.len());
+    let count = tx_type_candidates(preset, context).min(tx_types.len());
     let offered = &tx_types[..count];
-    let keep = match preset.tx_type_model_keep {
+    let deadzone_trial = trial && preset.full_trials.at(context) == 0;
+    let keep = match preset.tx_type_model_keep.at(context) {
         0 => count,
         keep => usize::from(keep).min(count),
     };
-    let keep = if trial && preset.full_trials == 0 && preset.tcq_type_trellis && keep > 2 {
+    let keep = if deadzone_trial && preset.tcq_type_trellis && keep > 2 {
         2
     } else {
         keep
@@ -126,7 +127,7 @@ pub(crate) fn plan_luma_types<'a>(
         ist_probe,
         ist_rd,
         scalar_types: (keep > 1 || ist_sets > 0)
-            && (!preset.tcq_type_trellis || (trial && preset.full_trials == 0 && count > 2)),
+            && (!preset.tcq_type_trellis || (deadzone_trial && count > 2)),
         eob_skip: preset.tx_eob_skip,
     }
 }
@@ -356,16 +357,23 @@ mod tests {
         assert!(tx_eob_skip_accepts(2, 1));
         assert!(!tx_eob_skip_accepts(2, 2));
 
-        let mut params = PRESETS[6];
+        let (mut params, context) = (PRESETS[6], PresetContext::default());
         let offered = [TxType::AdstAdst, TxType::DctDct, TxType::FlipadstDct];
-        assert!(!plan_luma_types(&params, &offered, false, false).can_eob_skip());
+        assert!(!plan_luma_types((&params, context), &offered, false, false).can_eob_skip());
 
         params.tx_eob_skip = 1;
-        assert!(plan_luma_types(&params, &offered, false, false).can_eob_skip());
-        assert!(!plan_luma_types(&params, &[TxType::DctDct], false, false).can_eob_skip());
+        assert!(plan_luma_types((&params, context), &offered, false, false).can_eob_skip());
         assert!(
-            !plan_luma_types(&params, &[TxType::AdstAdst, TxType::Idtx], false, false)
-                .can_eob_skip()
+            !plan_luma_types((&params, context), &[TxType::DctDct], false, false).can_eob_skip()
+        );
+        assert!(
+            !plan_luma_types(
+                (&params, context),
+                &[TxType::AdstAdst, TxType::Idtx],
+                false,
+                false
+            )
+            .can_eob_skip()
         );
     }
 }
