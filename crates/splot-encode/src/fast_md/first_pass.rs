@@ -23,7 +23,7 @@ const LEVEL_COST: u64 = 1385;
 
 /// A square tries its quadrants when it costs more than this many leaves
 /// without a residual. At 4 the bound is exact, because four quadrants cost at
-/// least four leaves. At 16 the bit rate stays within 0.1% for less work.
+/// least four leaves. At 16 preset 10 does 3% less work for 0.3% more bits.
 const SPLIT_FLOOR: u64 = 16;
 
 const MAX_SIDE: usize = 64;
