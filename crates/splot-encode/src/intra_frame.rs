@@ -1532,13 +1532,14 @@ pub(crate) fn map_tiles<T: Send, R: Send>(
     }
 }
 
-/// Whether every in-frame leaf of `partition` of `node` (`node` itself for
-/// `NONE`) may code an intra or an inter block.
+/// The children of `partition` of `node`, none for `NONE`; `None` when an
+/// in-frame leaf of them, or `node` itself for `NONE`, may code neither an
+/// intra nor an inter block.
 pub(crate) fn codable_children(
     syntax: &IntraTileSyntax,
     node: PartitionNode,
     partition: Partition,
-) -> core::result::Result<bool, TileWriterError> {
+) -> core::result::Result<Option<Vec<PartitionNode>>, TileWriterError> {
     let codable = |child: PartitionNode| -> core::result::Result<bool, TileWriterError> {
         if !syntax.in_frame(child) {
             return Ok(true);
@@ -1547,14 +1548,15 @@ pub(crate) fn codable_children(
         Ok(syntax.intra_allowed(&leaf) || syntax.inter_allowed(&leaf))
     };
     if partition == Partition::None {
-        return codable(node);
+        return Ok(codable(node)?.then(Vec::new));
     }
-    for child in syntax.children(node, partition)? {
+    let children = syntax.children(node, partition)?;
+    for &child in &children {
         if !codable(child)? {
-            return Ok(false);
+            return Ok(None);
         }
     }
-    Ok(true)
+    Ok(Some(children))
 }
 
 /// Transforms and quantizes the source residual of each transform block, by

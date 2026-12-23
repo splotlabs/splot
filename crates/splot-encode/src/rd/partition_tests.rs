@@ -7,7 +7,7 @@ use core::result::Result;
 
 use super::*;
 use crate::preset::{PRESETS, PresetParams};
-use crate::rd::partition::{PartitionSearch, search_partition};
+use crate::rd::partition::{Candidates, PartitionSearch, search_partition};
 use crate::tile_writer::LeafChoice;
 
 /// A block: left, top, log2 width, log2 height.
@@ -53,6 +53,33 @@ impl<F: Fn(Rect) -> RdCost> Synthetic<F> {
             refused: Vec::new(),
         }
     }
+
+    /// The partitions that the block codes, in the order of their list.
+    fn shapes(&self, (x, y, w, h): Rect) -> Vec<Partition> {
+        if self.horz_only.contains(&(x, y, w, h)) {
+            return vec![Partition::Horz];
+        }
+        if x + (1 << w) > self.size || y + (1 << h) > self.size {
+            return vec![Partition::Split];
+        }
+        let mut out = vec![Partition::None];
+        if !self.binary_only && w > 2 && h > 2 && w == h {
+            out.push(Partition::Split);
+        }
+        if h > 2 {
+            out.push(Partition::Horz);
+        }
+        if w > 2 {
+            out.push(Partition::Vert);
+        }
+        if h > 3 && w > 2 {
+            out.push(Partition::Horz3);
+        }
+        if h > 4 {
+            out.push(Partition::Horz4A);
+        }
+        out
+    }
 }
 
 impl<F: Fn(Rect) -> RdCost> PartitionSearch for Synthetic<F> {
@@ -74,32 +101,10 @@ impl<F: Fn(Rect) -> RdCost> PartitionSearch for Synthetic<F> {
         Ok(())
     }
 
-    fn partitions(&self, (x, y, w, h): Rect) -> Result<Vec<Partition>, Self::Error> {
-        if self.horz_only.contains(&(x, y, w, h)) {
-            return Ok(vec![Partition::Horz]);
-        }
-        if x + (1 << w) > self.size || y + (1 << h) > self.size {
-            return Ok(vec![Partition::Split]);
-        }
-        let mut out = vec![Partition::None];
-        if !self.binary_only && w > 2 && h > 2 && w == h {
-            out.push(Partition::Split);
-        }
-        if h > 2 {
-            out.push(Partition::Horz);
-        }
-        if w > 2 {
-            out.push(Partition::Vert);
-        }
-        if h > 3 && w > 2 {
-            out.push(Partition::Horz3);
-        }
-        if h > 4 {
-            out.push(Partition::Horz4A);
-        }
-        Ok(out)
+    fn partitions(&self, node: Rect) -> Result<Candidates<Rect>, Self::Error> {
+        let with_children = |partition| Ok((partition, self.children(node, partition)?));
+        self.shapes(node).into_iter().map(with_children).collect()
     }
-
     fn children(&self, (x, y, w, h): Rect, partition: Partition) -> Result<Vec<Rect>, Self::Error> {
         let (hw, hh) = (1 << (w - 1), 1 << (h - 1));
         Ok(match partition {
@@ -264,8 +269,7 @@ fn optimum_in<F: Fn(Rect) -> RdCost>(
         .cost(lambda)
     };
     coder
-        .partitions(node)
-        .unwrap()
+        .shapes(node)
         .into_iter()
         .filter(|&partition| extended || !is_extended(partition))
         .map(|partition| {
@@ -778,7 +782,7 @@ fn early_exit_optimum<F: Fn(Rect) -> RdCost>(
         return 0;
     }
     let is_extended = |p: Partition| matches!(p, Partition::Horz3 | Partition::Horz4A);
-    let mut partitions = coder.partitions(node).unwrap();
+    let mut partitions = coder.shapes(node);
     partitions.retain(|&p| extended || !is_extended(p));
     let long = if node.2 > node.3 {
         Partition::Vert

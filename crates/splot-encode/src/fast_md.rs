@@ -47,7 +47,8 @@ use crate::motion_search::MotionSearch;
 use crate::preset::{FrameKind, PresetContext, PresetParams};
 use crate::rd::coeff_rate::{CdfCoeffRates, RateSink, block_rate};
 use crate::rd::partition::{
-    PartitionMemo, PartitionSearch, search_guided_with_memo, select_first_pass_levels,
+    Candidates, PartitionMemo, PartitionSearch, SearchedLeaf, search_guided_with_memo,
+    select_first_pass_levels,
 };
 use crate::rd::{Bits, Lambda, RdCost};
 use crate::tile_writer::coeffs::eob;
@@ -418,7 +419,7 @@ fn write_fast_node<S: crate::symbol_encoder::SymbolSink>(
             ..=u32::from(state.inputs.preset.max_block_log2))
             .contains(&nw.ilog2())
         && options.allows(Partition::None)
-        && codable_children(walk.syntax, node, Partition::None)?
+        && codable_children(walk.syntax, node, Partition::None)?.is_some()
         && partition::is_flat_screen_luma(
             state.coder.source.luma(),
             (node.col4() * 4, node.row4() * 4, nw, nh),
@@ -451,7 +452,7 @@ fn write_fast_node<S: crate::symbol_encoder::SymbolSink>(
             && (state.inputs.level < 2 || nw <= 64)
             && (min_l2..=max_l2).contains(&nw.ilog2())
             && options.allows(Partition::None)
-            && codable_children(walk.syntax, node, Partition::None)?
+            && codable_children(walk.syntax, node, Partition::None)?.is_some()
             && state.inputs.motion.is_some_and(|m| {
                 m.zero_sad((node.col4() * 4, node.row4() * 4, nw, nh), screen)
                     .is_some_and(|sad| sad <= max_zero_sad)
@@ -607,7 +608,7 @@ fn pick_fast_partition(
             return Ok(None);
         }
         if p == Partition::None {
-            return Ok(codable_children(syntax, node, p)?.then_some((w.max(h) <= max_log2, true)));
+            return Ok(codable_children(syntax, node, p)?.map(|_| (w.max(h) <= max_log2, true)));
         }
         let mut fits_min = true;
         let mut all_floor = true;
@@ -1427,6 +1428,21 @@ struct FastPartitionCoder<'a, 'b> {
 }
 
 impl FastPartitionCoder<'_, '_> {
+    /// Saves the start of the leaf `node`; only its partition symbols come
+    /// between `before`, the live save of the node, and this one. The shortlist
+    /// comes later: it writes samples of the block and enters the vector banks
+    /// of its superblock.
+    fn save_leaf_start(
+        &mut self,
+        node: PartitionNode,
+        before: Option<&SyntaxSnapshot>,
+    ) -> crate::tile_writer::Result<SyntaxSnapshot> {
+        match before {
+            Some(before) => Ok(self.syntax.snapshot_after_partition(before)?),
+            None => self.save(node, None),
+        }
+    }
+
     fn record_luma(
         &mut self,
         node: PartitionNode,
@@ -1496,15 +1512,19 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
         self.inputs.context
     }
 
-    fn partitions(&self, node: Self::Node) -> crate::tile_writer::Result<Vec<Partition>> {
+    fn partitions(&self, node: Self::Node) -> crate::tile_writer::Result<Candidates<Self::Node>> {
         let options = self.syntax.partition_options(node)?;
         if let Some(implied) = options.implied().filter(|&p| options.allows(p)) {
-            return Ok(vec![implied]);
+            let children = match implied {
+                Partition::None => Vec::new(),
+                _ => self.syntax.children(node, implied)?,
+            };
+            return Ok(vec![(implied, children)]);
         }
         let mut allowed = Vec::with_capacity(PARTITIONS.len());
         for partition in PARTITIONS.into_iter().filter(|&p| options.allows(p)) {
-            if codable_children(self.syntax, node, partition)? {
-                allowed.push(partition);
+            if let Some(children) = codable_children(self.syntax, node, partition)? {
+                allowed.push((partition, children));
             }
         }
         if node.is_chroma_part()
@@ -1514,13 +1534,9 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
             let luma = node_key(node)
                 .ok()
                 .and_then(|k| self.luma_tree.get(&k).copied());
-            let merges: Vec<Partition> = allowed
-                .iter()
-                .copied()
-                .filter(|&p| p == Partition::None || Some(p) == luma)
-                .collect();
-            if !merges.is_empty() {
-                return Ok(merges);
+            let merges = |&(p, _): &(Partition, _)| p == Partition::None || Some(p) == luma;
+            if allowed.iter().any(merges) {
+                allowed.retain(merges);
             }
         }
         Ok(allowed)
@@ -1582,11 +1598,23 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
         Ok(Some(sink.bits))
     }
 
-    #[inline(never)]
     fn evaluate_leaf(
         &mut self,
         node: Self::Node,
     ) -> crate::tile_writer::Result<(RdCost, LeafChoice)> {
+        let (cost, choice, end) = self.evaluate_leaf_from(node, None)?;
+        if let Some(end) = &end {
+            self.restore(end)?;
+        }
+        Ok((cost, choice))
+    }
+
+    #[inline(never)]
+    fn evaluate_leaf_from(
+        &mut self,
+        node: Self::Node,
+        before: Option<&Self::Saved>,
+    ) -> crate::tile_writer::Result<SearchedLeaf<Self::Saved>> {
         let leaf = self.syntax.leaf(node)?;
         let key = (leaf.row4(), leaf.col4(), leaf.block_size());
         if let Some(choice) = self.leaves.get(&key).and_then(|seen| {
@@ -1594,14 +1622,14 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
                 .find(|(block, _)| block.same_block(&leaf))
                 .map(|&(_, choice)| choice)
         }) {
-            let start = self.save(node, None)?;
+            let start = self.save_leaf_start(node, before)?;
             let prev_cand = self.coder.candidate;
             self.coder.candidate = true;
             let rd = self.code_leaf(node, choice);
             self.coder.candidate = prev_cand;
             match rd {
                 Ok(rd_cost) => {
-                    return Ok((rd_cost, choice));
+                    return Ok((rd_cost, choice, None));
                 }
                 Err(
                     TileWriterError::Unsupported(_)
@@ -1614,9 +1642,10 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
                 Err(error) => return Err(error),
             }
         }
-        let (rd_cost, choice) = if self.inputs.level == 1 {
+        let (rd_cost, choice, end) = if self.inputs.level == 1 {
             let (lw, lh) = leaf.dimensions()?;
             let area = (lw * lh) as u64;
+            let start = self.save_leaf_start(node, before)?;
             let (shortlist, count) = staged::choose_leaf_shortlist(
                 self.syntax,
                 self.coder,
@@ -1631,15 +1660,13 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
                     .preset
                     .tx_partition_search
                     .at(self.inputs.context);
-            let mut start = (count > 1 || tx_split)
-                .then(|| self.save(node, None))
-                .transpose()?;
             let mut best: Option<(RdCost, LeafChoice, bool, Option<SyntaxSnapshot>)> = None;
             for (idx, &cand) in shortlist[..count].iter().enumerate() {
-                if idx > 0
-                    && let Some(ref saved) = start
-                {
-                    self.restore(saved)?;
+                if idx > 0 {
+                    if let Some((.., end @ None)) = &mut best {
+                        *end = Some(self.save(node, before.or(Some(&start)))?);
+                    }
+                    self.restore(&start)?;
                 }
                 let prev_cand = self.coder.candidate;
                 self.coder.candidate = true;
@@ -1661,17 +1688,8 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
                 let better = best
                     .as_ref()
                     .is_none_or(|(b_rd, ..)| rd.cost(self.lambda) < b_rd.cost(self.lambda));
-                if !coded && rd.distortion <= area && better && idx == 0 {
-                    best = Some((rd, cand, coded, None));
-                    break;
-                }
                 if better {
-                    let snap = if count > 1 || (coded && tx_split) {
-                        Some(self.save(node, start.as_ref())?)
-                    } else {
-                        None
-                    };
-                    best = Some((rd, cand, coded, snap));
+                    best = Some((rd, cand, coded, None));
                 }
                 if !coded && rd.distortion <= area {
                     break;
@@ -1692,11 +1710,10 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
                     tx_partition: tx_part,
                     ..best_choice
                 };
-                let saved = match start.take() {
-                    Some(s) => s,
-                    None => self.save(node, None)?,
-                };
-                self.restore(&saved)?;
+                if best_snap.is_none() {
+                    best_snap = Some(self.save(node, before.or(Some(&start)))?);
+                }
+                self.restore(&start)?;
                 let prev_cand = self.coder.candidate;
                 self.coder.candidate = true;
                 let res = self.code_leaf(node, split_cand);
@@ -1707,14 +1724,11 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
                     best_rd = rd;
                     best_choice = split_cand;
                     best_coded = self.coded;
-                    best_snap = Some(self.save(node, Some(&saved))?);
+                    best_snap = None;
                 }
             }
-            if let Some(ref snap) = best_snap {
-                self.restore(snap)?;
-            }
             self.coded = best_coded;
-            (best_rd, best_choice)
+            (best_rd, best_choice, best_snap)
         } else {
             let (mut choice, _) = choose_leaf(
                 self.syntax,
@@ -1735,7 +1749,7 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
             self.coder.candidate = true;
             let rd_cost = self.code_leaf(node, choice);
             self.coder.candidate = prev_cand;
-            (rd_cost?, choice)
+            (rd_cost?, choice, None)
         };
         let seen = self.leaves.entry(key).or_default();
         if let Some(entry) = seen.iter_mut().find(|(block, _)| block.same_block(&leaf)) {
@@ -1743,7 +1757,7 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
         } else {
             seen.push((leaf, choice));
         }
-        Ok((rd_cost, choice))
+        Ok((rd_cost, choice, end))
     }
 
     fn leaf_coded(&self) -> bool {
