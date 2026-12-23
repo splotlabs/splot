@@ -17,24 +17,22 @@
 //!
 //! Each 64x64 block of every plane is the rounded weighted mean of the frame
 //! (weight [`MAX_WEIGHT`]) and the motion-compensated neighbours. A
-//! neighbour's chroma weights cannot exceed its luma weight in each
-//! 16x16 luma quadrant, so a poor luma match limits all three planes.
+//! neighbour's weight is the same in all planes of a 16x16 luma quadrant.
 //! The quadrant takes the 16x16 vector when the four 16x16 SADs sum to at
 //! most [`SPLIT_EIGHTHS`] eighths of the 32x32 SAD, else the 32x32 vector.
 //! Its weight is `MAX_WEIGHT * exp(-floor(error * distance / decay) / 8)`
 //! from a table, zero beyond `exp(-8)`. `error` (in 1/16) is three quarters
-//! of the plane's mean squared prediction error in that quadrant plus a quarter
-//! of the error that the vector's luma SAD implies. `distance` is 16 up to
+//! of the quadrant's mean squared prediction error plus a quarter of the
+//! mean squared error that the vector's SAD implies. `distance` is 16 up to
 //! [`FREE_MV`] samples of vector length, then grows with it. `decay` grows
 //! with the noise, the square of the 8-bit-equivalent qindex and the
 //! preset's `tf_strength` of the frame kind, so errors below
 //! `decay / 8 / distance` keep the full weight.
 //!
-//! The filtered frame replaces the source for coding only: statistics and the
-//! rest of the encoder keep the source. A filtered frame whose luma mean
-//! squared error against the source is above `qindex² / KEEP_DIVISOR / 16`
-//! (the 8-bit-equivalent qindex) is not used: the frame codes its source,
-//! and a hidden frame is output by its show-existing frame either way.
+//! Coding can use the filtered frame. Statistics still use the source.
+//! Code the source if the luma MSE exceeds `qindex² / KEEP_DIVISOR / 16`
+//! at 8 bits. For each chroma plane in a 64x64 luma block, keep the source
+//! if its MSE in sixteenths exceeds the noise-dependent weight decay.
 //! Arithmetic is integer and per block, so the result does not depend on the
 //! thread count.
 
@@ -76,12 +74,6 @@ struct Neighbour<'a> {
     motion: Arc<FrameMotion>,
 }
 
-/// Whether frames of `plan` are filtered: key frames and hidden frames of
-/// mini-GOP layer 0.
-fn filters(plan: &GopFrame) -> bool {
-    plan.frame_type == FrameType::Key || (!plan.show_frame && plan.layer == 0)
-}
-
 /// The filtered frame of `plan` at `qindex` from the frames `sources`
 /// holds, with the `(neighbours per side, strength percent)` of `settings`
 /// (`[key frames, base frames]`); `None` when the frame is not filtered or
@@ -98,7 +90,8 @@ pub(crate) fn filter_frame(
 ) -> Option<SourceFrame> {
     let key = plan.frame_type == FrameType::Key;
     let (frames, strength) = settings[usize::from(!key)];
-    if frames == 0 || strength == 0 || !filters(plan) {
+    let hidden_base = !plan.show_frame && plan.layer == 0;
+    if frames == 0 || strength == 0 || !(key || hidden_base) {
         return None;
     }
     let display = plan.display_index;
@@ -274,8 +267,7 @@ fn filter_row<T: ReconSample>(
             accum[..bw * bh].fill(0);
             kernels().tf_accumulate(&own[..bw * bh], MAX_WEIGHT, &mut accum);
             let mut counts = [MAX_WEIGHT; QUADRANTS];
-            let dims = BlockDims::new(qw, qh).unwrap_or(BlockDims::SQUARE_8);
-            for ((planes, _), (vectors, limit)) in neighbours.iter().zip(&mut motion) {
+            for ((planes, _), (vectors, weights)) in neighbours.iter().zip(&mut motion) {
                 let Some(neighbour_plane) = planes[p] else {
                     continue;
                 };
@@ -290,12 +282,10 @@ fn filter_row<T: ReconSample>(
                     let start = qy * bw + qx;
                     fetch_rows(neighbour_plane, origin, (qw, qh), bw, &mut pred[start..]);
                 }
-                let weights = quadrant_weights(&own, &pred, vectors, decay, shift, dims);
                 if p == 0 {
-                    *limit = weights;
+                    *weights = quadrant_weights(&own, &pred, vectors, decay, shift);
                 }
-                for (q, weight) in weights.into_iter().enumerate() {
-                    let weight = weight.min(limit[q]);
+                for (q, &weight) in weights.iter().enumerate() {
                     if weight == 0 {
                         continue;
                     }
@@ -308,6 +298,8 @@ fn filter_row<T: ReconSample>(
                 }
             }
             let width = plane.width();
+            let w = bw.min(width - x0);
+            let mut sse = 0;
             for (row, line) in out[p].chunks_exact_mut(width).enumerate() {
                 for (q, &count) in counts.iter().enumerate().skip(row / qh * GRID).take(GRID) {
                     let x = x0 + q % GRID * qw;
@@ -317,6 +309,16 @@ fn filter_row<T: ReconSample>(
                     let len = qw.min(width - x);
                     let i = row * bw + q % GRID * qw;
                     kernels().tf_normalize(&accum[i..i + len], count, &mut line[x..x + len]);
+                }
+                if p != 0 {
+                    sse += kernels().sse_row(&line[x0..x0 + w], &own[row * bw..row * bw + w]);
+                }
+            }
+            if p != 0
+                && (sse >> shift) * 16 / (w * (out[p].len() / width)) as u64 > u64::from(decay)
+            {
+                for (line, row) in out[p].chunks_exact_mut(width).zip(own.chunks_exact(bw)) {
+                    line[x0..x0 + w].copy_from_slice(&row[..w]);
                 }
             }
         }
@@ -352,26 +354,25 @@ fn quadrant_vectors(
     out
 }
 
-/// The weights of a plane with quadrant size `dims`. The plane error
-/// and the luma motion error use the same units (1/16 at 8 bits).
+/// The weight of each quadrant of the luma prediction `pred` of the block
+/// `own` (both 64x64, stride [`SB`]), at the `vectors` of
+/// [`quadrant_vectors`] and `decay`; `shift` scales squared errors to 8 bits.
 fn quadrant_weights<T: ReconSample>(
     own: &[T],
     pred: &[T],
     vectors: &[Option<([i16; 2], u32)>; QUADRANTS],
     decay: u32,
     shift: u32,
-    dims: BlockDims,
 ) -> [u32; QUADRANTS] {
-    let stride = GRID * dims.width();
-    let shift = shift + (dims.width() * dims.height() / 16).trailing_zeros();
+    let dims = BlockDims::new(QUAD, QUAD).unwrap_or(BlockDims::SQUARE_8);
     let (mut errors, mut distances) = ([MAX_ERROR; QUADRANTS], [16; QUADRANTS]);
     for (q, vector) in vectors.iter().enumerate() {
         let Some((mv, block)) = *vector else {
             continue;
         };
-        let start = q / GRID * dims.height() * stride + q % GRID * dims.width();
-        let sse = kernels().sse(&own[start..], stride, &pred[start..], stride, dims);
-        let window = u32::try_from(sse >> shift).unwrap_or(MAX_ERROR);
+        let start = q / GRID * QUAD * SB + q % GRID * QUAD;
+        let sse = kernels().sse(&own[start..], SB, &pred[start..], SB, dims);
+        let window = u32::try_from((sse / 16) >> shift).unwrap_or(MAX_ERROR);
         errors[q] = ((3 * u64::from(window.min(MAX_ERROR)) + u64::from(block)) / 4) as u32;
         let (x, y) = (
             u32::from(mv[0].unsigned_abs()),

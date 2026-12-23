@@ -175,10 +175,8 @@ fn a_color_cut_at_constant_luma_keeps_the_key_frame_colors() {
     };
     let cut = clip(&config, 2, make, None);
     let key = plan(0, FrameType::Key);
-    assert_eq!(
-        cut.filter(&key, 80, 1, None).unwrap().planes(),
-        cut.frames[0].planes()
-    );
+    let filtered = cut.filter(&key, 80, 1, None).unwrap();
+    assert_eq!(filtered.planes(), cut.frames[0].planes());
 }
 
 /// The filter reads the nearest frames first, both sides of a base frame
