@@ -5,26 +5,32 @@
 //!
 //! The filter adds `sum(coeff[k] * f[k]) / 2^7` to the centre `m`, where
 //! `f[k]` is the tap difference of coefficient `k`. A least-squares fit of
-//! `source - m` needs `A = sum(f f^T)` and `b = sum(f (source - m))`. The SIMD
-//! form takes eight samples at a time in `i32` lanes, carries them across the
-//! rows of a unit, and moves them to `i64` sums before they can overflow.
+//! `source - m` needs `A = sum(f f^T)` and `b = sum(f (source - m))`: the
+//! products of every two of the signals `f[0], .., f[N - 1], source - m`.
+//!
+//! The unit of work is a cell of 4x4 samples, which has one § 7.20.4 class and
+//! fills one vector of `i16` lanes per signal. Cells of one class wait until a
+//! batch is full, and then each signal multiplies the ones after it with all
+//! sums in registers.
 
-use fearless_simd::{Simd, SimdBase, i32x4, i32x8};
+use fearless_simd::{Simd, SimdBase as _, SimdInt as _, SimdIntWiden as _, i16x16, i32x8, u16x16};
+use splot_recon::{ReconSample, WIENER_NS_CONFIG_UV, WIENER_NS_CONFIG_Y_PAIRS};
 
-use super::{
-    fresh_lanes, load_last_i32x4, load_last_i32x8, load_last_u16_as_i32, load_u16_as_i32,
-    store_last,
-};
+use super::distortion::load4x4;
 
-const LANES: usize = 8;
+/// Side of a cell.
+pub(crate) const CELL: usize = 4;
+/// Cells of a full batch: the most whose products of 10-bit samples, up to
+/// `(2 * 1023)^2`, sum to an `i32`.
+const BATCH: usize = 32;
 
 /// The normal-equation sums of a set of samples over `n` coefficients.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct WienerStats {
-    /// `sum(f[i] * f[j])` for `i <= j`, row by row.
-    a: Vec<i64>,
-    /// `sum(f[i] * (source - m))`.
-    pub(crate) b: Vec<i64>,
+    n: usize,
+    /// `sum(s[i] * s[(i + d) % (n + 1)])` for `d <= n / 2`, signal by signal.
+    /// As `n` is even, that is each pair of the `n + 1` signals once.
+    sums: Vec<i64>,
     /// Samples.
     pub(crate) samples: u64,
 }
@@ -33,693 +39,526 @@ impl WienerStats {
     /// Empty sums over `n` coefficients.
     pub(crate) fn new(n: usize) -> Self {
         Self {
-            a: vec![0; n * (n + 1) / 2],
-            b: vec![0; n],
+            n,
+            sums: vec![0; (n + 1) * (n / 2 + 1)],
             samples: 0,
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn seed_fixture(&mut self) {
-        self.a[0] = 1;
-        self.b[0] = 1;
-        self.samples = 1;
-    }
-
-    #[cfg(test)]
-    pub(super) fn fixture_bytes(&self) -> impl Iterator<Item = u8> + '_ {
-        self.a
-            .iter()
-            .chain(&self.b)
-            .flat_map(|x| x.to_le_bytes())
-            .chain(self.samples.to_le_bytes())
-    }
-
-    #[cfg(test)]
-    pub(super) fn restore_fixture(&mut self) {
-        self.a.fill(0);
-        self.b.fill(0);
-        self.samples = 0;
-    }
-
     /// The coefficient count.
     pub(crate) fn len(&self) -> usize {
-        self.b.len()
+        self.n
     }
 
-    /// `A[i][j]`.
+    /// The place in `sums` of the products of the signals `i` and `j`.
+    fn pair(&self, i: usize, j: usize) -> usize {
+        let (signals, reach) = (self.n + 1, self.n / 2 + 1);
+        let ahead = if i <= j { j - i } else { j + signals - i };
+        if ahead < reach {
+            i * reach + ahead
+        } else {
+            j * reach + signals - ahead
+        }
+    }
+
+    /// `A[i][j] = sum(f[i] * f[j])`.
     pub(crate) fn a(&self, i: usize, j: usize) -> i64 {
-        let (i, j) = (i.min(j), i.max(j));
-        self.a[i * self.len() - i * i.saturating_sub(1) / 2 + j - i]
+        self.sums[self.pair(i, j)]
+    }
+
+    /// `b[i] = sum(f[i] * (source - m))`.
+    pub(crate) fn b(&self, i: usize) -> i64 {
+        self.sums[self.pair(i, self.n)]
     }
 
     /// Adds the samples of `other`, which has the same coefficients.
     pub(crate) fn add(&mut self, other: &Self) {
-        for (sum, value) in self.a.iter_mut().zip(&other.a) {
-            *sum += value;
-        }
-        for (sum, value) in self.b.iter_mut().zip(&other.b) {
+        for (sum, value) in self.sums.iter_mut().zip(&other.sums) {
             *sum += value;
         }
         self.samples += other.samples;
     }
 }
 
-/// Accumulates samples `range` of the rows one at a time.
-#[cfg(test)]
-fn accumulate_samples(
-    features: &[&[i32]],
-    target: &[i32],
-    range: core::ops::Range<usize>,
-    stats: &mut WienerStats,
-) {
-    stats.samples += range.len() as u64;
-    for x in range {
-        let mut pair = 0;
-        for (i, fi) in features.iter().enumerate() {
-            stats.b[i] += i64::from(fi[x] * target[x]);
-            for fj in &features[i..] {
-                stats.a[pair] += i64::from(fi[x] * fj[x]);
-                pair += 1;
-            }
-        }
-    }
-}
-
-/// The scalar reference of [`WienerAccumulator`].
+/// Adds the samples of the rows one at a time.
 #[cfg(test)]
 pub(crate) fn accumulate_scalar(features: &[&[i32]], target: &[i32], stats: &mut WienerStats) {
-    accumulate_samples(features, target, 0..target.len(), stats);
-}
-
-/// Adds `f[i] * t` and `f[i] * f[j]` (`i <= j`) of `L` samples to the lane
-/// sums.
-#[expect(
-    clippy::inline_always,
-    reason = "the loop and the final group call it; out of line it loses the target features"
-)]
-#[inline(always)]
-fn add_products<S, V, const L: usize, const N: usize>(
-    simd: S,
-    (pairs, cross): (&mut [[[i32; L]; N]; N], &mut [[i32; L]; N]),
-    (f, t): (&[V; N], V),
-) where
-    S: Simd,
-    V: SimdBase<S, Element = i32, Array = [i32; L]>,
-{
-    let add = |lanes: &mut [i32; L], product: V| {
-        (V::load_array_ref(simd, lanes) + product).store_slice(lanes);
-    };
-    for i in 0..N {
-        add(&mut cross[i], f[i] * t);
-        for j in i..N {
-            add(&mut pairs[i][j], f[i] * f[j]);
-        }
-    }
-}
-
-/// The features and the target of the `L` samples at `x`.
-#[expect(
-    clippy::inline_always,
-    reason = "its vectors stay in registers only inlined"
-)]
-#[inline(always)]
-fn group_at<S, V, const L: usize, const N: usize>(
-    simd: S,
-    features: &[&[i32]; N],
-    target: &[i32],
-    x: usize,
-) -> ([V; N], V)
-where
-    S: Simd,
-    V: SimdBase<S, Element = i32, Array = [i32; L]>,
-{
-    let mut f = [V::splat(simd, 0); N];
-    for k in 0..N {
-        f[k] = V::from_slice(simd, &features[k][x..x + L]);
-    }
-    (f, V::from_slice(simd, &target[x..x + L]))
-}
-
-/// Loads the final `L` `i32` lanes of a row in registers.
-trait LastI32<S: Simd, const L: usize>:
-    SimdBase<S, Element = i32, Array = [i32; L]> + core::ops::BitAnd<Output = Self>
-{
-    fn load_last(simd: S, row: &[i32]) -> Self;
-}
-
-impl<S: Simd> LastI32<S, 8> for i32x8<S> {
-    #[expect(
-        clippy::inline_always,
-        reason = "keeps the load in the caller's target-feature scope"
-    )]
-    #[inline(always)]
-    fn load_last(simd: S, row: &[i32]) -> Self {
-        load_last_i32x8(simd, row)
-    }
-}
-
-impl<S: Simd> LastI32<S, 4> for i32x4<S> {
-    #[expect(
-        clippy::inline_always,
-        reason = "keeps the load in the caller's target-feature scope"
-    )]
-    #[inline(always)]
-    fn load_last(simd: S, row: &[i32]) -> Self {
-        load_last_i32x4(simd, row)
-    }
-}
-
-/// The final group of the first `len` samples of the rows, with the features
-/// of the lanes an earlier group took cleared, so they add nothing.
-#[expect(
-    clippy::inline_always,
-    reason = "its vectors stay in registers only inlined"
-)]
-#[inline(always)]
-fn last_samples<S, V, const L: usize, const N: usize>(
-    simd: S,
-    features: &[&[i32]; N],
-    target: &[i32],
-    len: usize,
-) -> ([V; N], V)
-where
-    S: Simd,
-    V: LastI32<S, L>,
-{
-    let keep = V::load_array(simd, fresh_lanes(len % L));
-    let mut f = [keep; N];
-    for k in 0..N {
-        f[k] = V::load_last(simd, &features[k][..len]) & keep;
-    }
-    (f, V::load_last(simd, &target[..len]))
-}
-
-/// The `i64` sum of `lanes`, which it zeroes.
-fn drain<const L: usize>(lanes: &mut [i32; L]) -> i64 {
-    core::mem::replace(lanes, [0; L])
-        .iter()
-        .map(|&lane| i64::from(lane))
-        .sum()
-}
-
-/// The SIMD accumulation over `N` coefficients: `i32` lane sums carried
-/// across rows, moved to `i64` before a lane can overflow.
-pub(crate) struct WienerAccumulator<const N: usize> {
-    pairs: [[[i32; LANES]; N]; N],
-    cross: [[i32; LANES]; N],
-    chunks: usize,
-    budget: usize,
-}
-
-impl<const N: usize> WienerAccumulator<N> {
-    /// An accumulator whose feature and target products are at most
-    /// `max_product` in magnitude.
-    pub(crate) fn new(max_product: u64) -> Self {
-        Self {
-            pairs: [[[0; LANES]; N]; N],
-            cross: [[0; LANES]; N],
-            chunks: 0,
-            budget: (i32::MAX as u64 / max_product.max(1)).max(1) as usize,
-        }
-    }
-
-    /// Accumulates the rows `features[k]` and `target`, which have the same
-    /// length, into the lanes; a final group adds the samples the whole
-    /// groups do not cover.
-    pub(crate) fn add(&mut self, features: &[&[i32]; N], target: &[i32], stats: &mut WienerStats) {
-        let len = target.len();
-        stats.samples += len as u64;
-        super::encode_simd!(simd => {
-            let mut x = 0;
-            while x + LANES <= len {
-                let (f, t) = group_at::<_, i32x8<_>, LANES, N>(simd, features, target, x);
-                self.add_group(simd, (&f, t), stats);
-                x += LANES;
+    stats.samples += target.len() as u64;
+    for x in 0..target.len() {
+        let signal = |i: usize| i64::from(features.get(i).map_or(target[x], |row| row[x]));
+        for i in 0..=features.len() {
+            for j in i..=features.len() {
+                let pair = stats.pair(i, j);
+                stats.sums[pair] += signal(i) * signal(j);
             }
-            if !len.is_multiple_of(LANES) {
-                let (f, t) = last_samples::<_, i32x8<_>, LANES, N>(simd, features, target, len);
-                self.add_group(simd, (&f, t), stats);
+        }
+    }
+}
+
+/// The signals of a cell, and past them again the first ones, so that the
+/// signals a signal multiplies follow it.
+type Cell<const ROWS: usize> = [[i16; CELL * CELL]; ROWS];
+
+/// The normal equations of one class of cells over `N` coefficients, with
+/// `REACH = N / 2 + 1` products per signal and `ROWS = N + REACH`.
+pub(crate) struct WienerAccumulator<const N: usize, const REACH: usize, const ROWS: usize> {
+    /// Room for up to [`BATCH`] cells, the first `waiting` of them taken.
+    cells: Vec<Cell<ROWS>>,
+    waiting: usize,
+    stats: WienerStats,
+}
+
+/// Accumulates the cells of [`add_luma`].
+pub(crate) type LumaAccumulator = WienerAccumulator<16, 9, 25>;
+/// Accumulates the cells of [`add_chroma`].
+pub(crate) type ChromaAccumulator = WienerAccumulator<18, 10, 28>;
+
+impl<const N: usize, const REACH: usize, const ROWS: usize> WienerAccumulator<N, REACH, ROWS> {
+    pub(crate) fn new() -> Self {
+        const { assert!(N.is_multiple_of(2) && REACH == N / 2 + 1 && ROWS == N + REACH) };
+        Self {
+            cells: Vec::new(),
+            waiting: 0,
+            stats: WienerStats::new(N),
+        }
+    }
+
+    /// Whether no cell arrived since the last [`Self::take`].
+    pub(crate) fn is_empty(&self) -> bool {
+        self.stats.samples == 0
+    }
+
+    /// The sums of the cells since the last call.
+    pub(crate) fn take(&mut self) -> WienerStats {
+        self.drain();
+        core::mem::replace(&mut self.stats, WienerStats::new(N))
+    }
+
+    /// The place of a new cell with `samples` visible samples.
+    #[inline]
+    fn next(&mut self, samples: usize) -> &mut Cell<ROWS> {
+        if self.waiting == self.cells.len() {
+            self.make_room();
+        }
+        self.stats.samples += samples as u64;
+        self.waiting += 1;
+        &mut self.cells[self.waiting - 1]
+    }
+
+    /// Doubles the room up to a batch, as few classes ever fill one, and
+    /// empties a full batch.
+    #[cold]
+    fn make_room(&mut self) {
+        let room = self.cells.len();
+        if room == BATCH {
+            self.drain();
+        } else {
+            let room = (2 * room).clamp(4, BATCH);
+            self.cells.resize(room, [[0; CELL * CELL]; ROWS]);
+        }
+    }
+
+    /// Adds the products of the waiting cells to the sums.
+    #[inline(never)]
+    fn drain(&mut self) {
+        let cells = &self.cells[..self.waiting];
+        if cells.is_empty() {
+            return;
+        }
+        super::encode_simd!(simd => {
+            for (i, sums) in self.stats.sums.as_chunks_mut::<REACH>().0.iter_mut().enumerate() {
+                let mut lanes = [i32x8::splat(simd, 0); REACH];
+                for cell in cells {
+                    let signal = i16x16::load_array_ref(simd, &cell[i]);
+                    for ahead in 0..REACH {
+                        let other = i16x16::load_array_ref(simd, &cell[i + ahead]);
+                        lanes[ahead] += signal.pairwise_dot_product(other);
+                    }
+                }
+                for (sum, lanes) in sums.iter_mut().zip(lanes) {
+                    *sum += i64::from(lanes.reduce_sum());
+                }
             }
         });
+        self.waiting = 0;
+    }
+}
+
+/// The rows of a row of cells: `window` holds the filter input from the reach
+/// of the taps, `(SIDE - CELL) / 2` samples, above and left of the first cell
+/// to as far below and right of the last one.
+pub(crate) struct CellRow<'a, T, const SIDE: usize> {
+    pub(crate) window: [&'a [T]; SIDE],
+    pub(crate) source: [&'a [T]; CELL],
+    /// Visible columns and rows. The equations leave out the other samples,
+    /// which the rows hold as well when a cell is visible in part.
+    pub(crate) visible: (usize, usize),
+}
+
+impl<'a, T: ReconSample, const SIDE: usize> CellRow<'a, T, SIDE> {
+    /// The cells with visible samples.
+    pub(crate) fn len(&self) -> usize {
+        self.visible.0.div_ceil(CELL)
     }
 
-    /// Adds the products of one group of samples to the lanes.
-    #[expect(
-        clippy::inline_always,
-        reason = "the loop and the final group call it; out of line it loses the target features"
-    )]
+    /// Calls `visit` with the index, the window and the source samples of
+    /// each cell, and its visible columns and rows.
+    #[expect(clippy::inline_always, reason = "retain SIMD target features")]
     #[inline(always)]
-    fn add_group<S: Simd>(
-        &mut self,
-        simd: S,
-        samples: (&[i32x8<S>; N], i32x8<S>),
-        stats: &mut WienerStats,
+    fn for_each(
+        &self,
+        mut visit: impl FnMut(usize, [&'a [T; SIDE]; SIDE], [&'a [T; CELL]; CELL], (usize, usize)),
     ) {
-        if self.chunks == self.budget {
-            self.flush(stats);
+        let width = CELL * self.len();
+        let window = self.window.map(|row| &row[..width + SIDE - CELL]);
+        let source = self.source.map(|row| &row[..width]);
+        for (i, x) in (0..width).step_by(CELL).enumerate() {
+            let visible = ((self.visible.0 - x).min(CELL), self.visible.1.min(CELL));
+            visit(i, cells_at(window, x), cells_at(source, x), visible);
         }
-        add_products::<_, i32x8<_>, LANES, N>(simd, (&mut self.pairs, &mut self.cross), samples);
-        self.chunks += 1;
-    }
-
-    /// Moves the lane sums into `stats`.
-    pub(crate) fn flush(&mut self, stats: &mut WienerStats) {
-        drain_into(&mut self.pairs, &mut self.cross, stats);
-        self.chunks = 0;
     }
 }
 
-/// Samples of a row that share a § 7.20.4 class: one 4x4 cell.
-const CELL: usize = 4;
-
-/// The SIMD accumulation of samples into per-class normal equations: each
-/// run of four samples of one cell adds to its class's `i32` lanes, which
-/// move to `i64` before they can overflow.
-pub(crate) struct WienerClassAccumulator<const N: usize> {
-    pairs: Vec<[[[i32; CELL]; N]; N]>,
-    cross: Vec<[[i32; CELL]; N]>,
-    chunks: Vec<usize>,
-    touched: Vec<usize>,
-    budget: usize,
+/// The `N` samples from column `x` of each row.
+#[expect(
+    clippy::inline_always,
+    reason = "its checks fold into those of the caller"
+)]
+#[inline(always)]
+fn cells_at<T, const N: usize>(rows: [&[T]; N], x: usize) -> [&[T; N]; N] {
+    rows.map(
+        #[inline(always)]
+        |row| &row[x..].as_chunks().0[0],
+    )
 }
 
-impl<const N: usize> WienerClassAccumulator<N> {
-    /// An accumulator of `classes` classes whose feature and target products
-    /// are at most `max_product` in magnitude.
-    pub(crate) fn new(classes: usize, max_product: u64) -> Self {
-        Self {
-            pairs: vec![[[[0; CELL]; N]; N]; classes],
-            cross: vec![[[0; CELL]; N]; classes],
-            chunks: vec![0; classes],
-            touched: Vec::new(),
-            budget: (i32::MAX as u64 / max_product.max(1)).max(1) as usize,
-        }
-    }
-
-    /// Accumulates the rows `features[k]` and `target`, whose samples
-    /// `4 * i .. 4 * i + 4` have class `cells[i]`, into the lanes; a final
-    /// cell adds the samples the whole cells do not cover.
-    pub(crate) fn add(
-        &mut self,
-        features: &[&[i32]; N],
-        target: &[i32],
-        cells: &[u8],
-        stats: &mut [WienerStats],
-    ) {
-        let len = target.len();
-        super::encode_simd!(simd => {
-            for (i, &class) in cells.iter().enumerate().take(len / CELL) {
-                let (f, t) = group_at::<_, i32x4<_>, CELL, N>(simd, features, target, i * CELL);
-                self.add_cell(simd, usize::from(class), (&f, t), CELL, stats);
-            }
-            let fresh = len % CELL;
-            if let Some(&class) = cells.get(len / CELL).filter(|_| fresh != 0) {
-                let (f, t) = last_samples::<_, i32x4<_>, CELL, N>(simd, features, target, len);
-                self.add_cell(simd, usize::from(class), (&f, t), fresh, stats);
-            }
-        });
-    }
-
-    /// Adds the products of the `count` samples of one cell to the lanes of
-    /// its class.
-    #[expect(
-        clippy::inline_always,
-        reason = "the loop and the final cell call it; out of line it loses the target features"
-    )]
-    #[inline(always)]
-    fn add_cell<S: Simd>(
-        &mut self,
-        simd: S,
-        class: usize,
-        samples: (&[i32x4<S>; N], i32x4<S>),
-        count: usize,
-        stats: &mut [WienerStats],
-    ) {
-        if self.chunks[class] == self.budget {
-            self.flush_class(class, stats);
-        }
-        if self.chunks[class] == 0 {
-            self.touched.push(class);
-        }
-        let lanes = (&mut self.pairs[class], &mut self.cross[class]);
-        add_products::<_, i32x4<_>, CELL, N>(simd, lanes, samples);
-        self.chunks[class] += 1;
-        stats[class].samples += count as u64;
-    }
-
-    /// Moves the lane sums of every class into `stats` and returns the classes
-    /// with samples since the last call, sorted.
-    pub(crate) fn flush(&mut self, stats: &mut [WienerStats]) -> Vec<usize> {
-        let mut touched = core::mem::take(&mut self.touched);
-        for &class in &touched {
-            self.flush_class(class, stats);
-        }
-        touched.sort_unstable();
-        touched.dedup();
-        touched
-    }
-
-    fn flush_class(&mut self, class: usize, stats: &mut [WienerStats]) {
-        drain_into(
-            &mut self.pairs[class],
-            &mut self.cross[class],
-            &mut stats[class],
-        );
-        self.chunks[class] = 0;
-    }
+/// The samples of the cell in the middle of `window`, moved by `(dy, dx)`.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn tap<S: Simd, T: ReconSample, const SIDE: usize>(
+    simd: S,
+    window: &[&[T; SIDE]; SIDE],
+    (dy, dx): (isize, isize),
+) -> u16x16<S> {
+    let reach = (SIDE - CELL) / 2;
+    let (y, x) = (reach.wrapping_add_signed(dy), reach.wrapping_add_signed(dx));
+    load4x4(
+        simd,
+        core::array::from_fn(
+            #[inline(always)]
+            |i| &window[y + i][x..].as_chunks().0[0],
+        ),
+    )
 }
 
-fn drain_into<const L: usize, const N: usize>(
-    pairs: &mut [[[i32; L]; N]; N],
-    cross: &mut [[i32; L]; N],
-    stats: &mut WienerStats,
+/// Stores signal `k` of a cell of `N` features.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn put<S: Simd, const N: usize, const ROWS: usize>(
+    cell: &mut Cell<ROWS>,
+    k: usize,
+    signal: u16x16<S>,
 ) {
-    let mut pair = 0;
-    for i in 0..N {
-        stats.b[i] += drain(&mut cross[i]);
-        for lanes in &mut pairs[i][i..] {
-            stats.a[pair] += drain(lanes);
-            pair += 1;
-        }
+    let signal = signal.cast_signed();
+    signal.store_array(&mut cell[k]);
+    if let Some(again) = cell.get_mut(N + 1 + k) {
+        signal.store_array(again);
     }
 }
 
-/// `plus + minus - 2 * centre` per sample into `out`, the length of the
-/// shortest input: the symmetric tap pair feature of the Wiener-NS fit.
-pub(crate) fn pair_features(plus: &[u16], minus: &[u16], centre: &[u16], out: &mut Vec<i32>) {
-    let n = plus.len().min(minus.len()).min(centre.len());
-    if out.len() != n {
-        out.resize(n, 0);
-    }
-    if splot_recon::encode_v4::misc::pair_features_v4(
-        crate::simd_backend(),
-        plus,
-        minus,
-        centre,
-        &mut out[..n],
-    ) {
+/// Calls `visit` with the index and the position of each tap. In a loop the
+/// positions would not be constants, and each load would check its bounds.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn each_tap(taps: &[(isize, isize, usize)], mut visit: impl FnMut(usize, (isize, isize))) {
+    let mut call = {
+        #[inline(always)]
+        |k: usize| {
+            if let Some(&(dy, dx, _)) = taps.get(k) {
+                visit(k, (dy, dx));
+            }
+        }
+    };
+    const { assert!(WIENER_NS_CONFIG_Y_PAIRS.len() <= 16 && WIENER_NS_CONFIG_UV.len() <= 16) };
+    call(0);
+    call(1);
+    call(2);
+    call(3);
+    call(4);
+    call(5);
+    call(6);
+    call(7);
+    call(8);
+    call(9);
+    call(10);
+    call(11);
+    call(12);
+    call(13);
+    call(14);
+    call(15);
+}
+
+/// Clears the samples of `cell` past its `columns` and `rows`.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn hide<S: Simd, const ROWS: usize>(
+    simd: S,
+    (columns, rows): (usize, usize),
+    cell: &mut Cell<ROWS>,
+) {
+    if (columns, rows) == (CELL, CELL) {
         return;
     }
-    feature_rows::<PairFeature, 3>([plus, minus, centre], out);
-}
-
-/// A Wiener-NS fit feature of `K` sample rows.
-trait Feature<const K: usize> {
-    /// The feature of the `i32` lanes of each row.
-    fn of<S: Simd>(rows: [i32x8<S>; K]) -> i32x8<S>;
-}
-
-/// [`pair_features`]: `plus + minus - 2 * centre`.
-struct PairFeature;
-
-impl Feature<3> for PairFeature {
-    #[expect(
-        clippy::inline_always,
-        reason = "one vector operation inside a kernel loop"
-    )]
-    #[inline(always)]
-    fn of<S: Simd>([plus, minus, centre]: [i32x8<S>; 3]) -> i32x8<S> {
-        plus + minus - centre * 2
+    let visible = |i: usize| -i16::from(i % CELL < columns && i / CELL < rows);
+    let visible = i16x16::load_array(simd, core::array::from_fn(visible));
+    for signal in cell {
+        (i16x16::load_array_ref(simd, signal) & visible).store_array(signal);
     }
 }
 
-/// [`differences`]: `a - b`.
-struct Difference;
-
-impl Feature<2> for Difference {
-    #[expect(
-        clippy::inline_always,
-        reason = "one vector operation inside a kernel loop"
-    )]
-    #[inline(always)]
-    fn of<S: Simd>([a, b]: [i32x8<S>; 2]) -> i32x8<S> {
-        a - b
-    }
+/// Adds each luma cell to the accumulator of its class: the features are
+/// `s(tap) + s(-tap) - 2m` over [`WIENER_NS_CONFIG_Y_PAIRS`].
+pub(crate) fn add_luma<T: ReconSample>(
+    row: &CellRow<'_, T, 12>,
+    classes: &[u8],
+    accumulators: &mut [LumaAccumulator],
+) {
+    super::encode_simd!(simd => row.for_each(
+        #[inline(always)]
+        |i, window, source, visible| {
+            let cell = accumulators[usize::from(classes[i])].next(visible.0 * visible.1);
+            let centre = tap(simd, &window, (0, 0));
+            each_tap(
+                &WIENER_NS_CONFIG_Y_PAIRS,
+                #[inline(always)]
+                |k, (dy, dx)| {
+                    let pair = tap(simd, &window, (dy, dx)) + tap(simd, &window, (-dy, -dx));
+                    put::<_, 16, 25>(cell, k, pair - (centre + centre));
+                },
+            );
+            put::<_, 16, 25>(cell, 16, load4x4(simd, source) - centre);
+            hide(simd, visible, cell);
+        },
+    ));
 }
 
-/// The feature `F` of each sample of the equal `rows` into `out`, sized to
-/// them: whole groups of 8 samples, then a final overlapping or register-packed
-/// group via [`store_last`].
-#[inline]
-fn feature_rows<F: Feature<K>, const K: usize>(rows: [&[u16]; K], out: &mut Vec<i32>) {
-    let n = rows.iter().map(|row| row.len()).min().unwrap_or(0);
-    if out.len() != n {
-        out.resize(n, 0);
-    }
-    super::encode_simd!(simd => {
-        let out = &mut out[..n];
-        let mut x = 0;
-        while x + LANES <= n {
-            let mut vecs = [i32x8::splat(simd, 0); K];
-            for k in 0..K {
-                vecs[k] = load_u16_as_i32(simd, &rows[k][x..x + LANES]);
-            }
-            F::of(vecs).store_slice(&mut out[x..x + LANES]);
-            x += LANES;
+/// Adds the cells of a chroma plane: the features are its
+/// `s(tap) + s(-tap) - 2m` over the pairs of [`WIENER_NS_CONFIG_UV`] and then
+/// `s(tap) - m` over all its taps in `luma`, the § 7.20.3 luma samples in the
+/// place of the window.
+pub(crate) fn add_chroma<T: ReconSample>(
+    row: &CellRow<'_, T, 8>,
+    luma: [&[T]; 8],
+    accumulator: &mut ChromaAccumulator,
+) {
+    super::encode_simd!(simd => row.for_each(
+        #[inline(always)]
+        |i, window, source, visible| {
+            let cell = accumulator.next(visible.0 * visible.1);
+            let luma = cells_at(luma, CELL * i);
+            let (centre, luma_centre) = (tap(simd, &window, (0, 0)), tap(simd, &luma, (0, 0)));
+            each_tap(
+                &WIENER_NS_CONFIG_UV,
+                #[inline(always)]
+                |k, (dy, dx)| {
+                    if k % 2 == 0 {
+                        let pair = tap(simd, &window, (dy, dx)) + tap(simd, &window, (-dy, -dx));
+                        put::<_, 18, 28>(cell, k / 2, pair - (centre + centre));
+                    }
+                    put::<_, 18, 28>(cell, WIENER_NS_CONFIG_UV.len() / 2 + k, tap(simd, &luma, (dy, dx)) - luma_centre);
+                },
+            );
+            put::<_, 18, 28>(cell, 18, load4x4(simd, source) - centre);
+            hide(simd, visible, cell);
+        },
+    ));
+}
+
+/// Calls `visit` with the source sample of each visible sample of `row`, its
+/// column, and the window moved by a tap.
+#[cfg(test)]
+fn each_sample<T: ReconSample, const SIDE: usize>(
+    row: &CellRow<'_, T, SIDE>,
+    mut visit: impl FnMut(i32, usize, &dyn Fn(&[&[T]; SIDE], (isize, isize)) -> i32),
+) {
+    let reach = (SIDE - CELL) / 2;
+    for y in 0..row.visible.1.min(CELL) {
+        for x in 0..row.visible.0 {
+            let tap = |window: &[&[T]; SIDE], (dy, dx): (isize, isize)| {
+                let row = window[(y + reach).wrapping_add_signed(dy)];
+                i32::from(row[(x + reach).wrapping_add_signed(dx)].to_u16())
+            };
+            visit(i32::from(row.source[y][x].to_u16()), x, &tap);
         }
-        if !n.is_multiple_of(LANES) {
-            let mut vecs = [i32x8::splat(simd, 0); K];
-            if n > LANES {
-                let at = n - LANES;
-                for k in 0..K {
-                    vecs[k] = load_u16_as_i32(simd, &rows[k][at..n]);
-                }
-                F::of(vecs).store_slice(&mut out[at..n]);
-            } else {
-                for k in 0..K {
-                    vecs[k] = load_last_u16_as_i32(simd, &rows[k][..n]);
-                }
-                store_last(out, &F::of(vecs).into());
-            }
-        }
+    }
+}
+
+/// The scalar reference of [`add_luma`].
+#[cfg(test)]
+pub(crate) fn add_luma_scalar<T: ReconSample>(
+    row: &CellRow<'_, T, 12>,
+    classes: &[u8],
+    stats: &mut [WienerStats],
+) {
+    each_sample(row, |source, x, tap| {
+        let centre = tap(&row.window, (0, 0));
+        let features = WIENER_NS_CONFIG_Y_PAIRS.map(|(dy, dx, _)| {
+            [tap(&row.window, (dy, dx)) + tap(&row.window, (-dy, -dx)) - 2 * centre]
+        });
+        accumulate_scalar(
+            &features.each_ref().map(<[i32; 1]>::as_slice),
+            &[source - centre],
+            &mut stats[usize::from(classes[x / CELL])],
+        );
     });
 }
 
+/// The scalar reference of [`add_chroma`].
 #[cfg(test)]
-pub(super) fn pair_features_scalar(
-    plus: &[u16],
-    minus: &[u16],
-    centre: &[u16],
-    out: &mut Vec<i32>,
+pub(crate) fn add_chroma_scalar<T: ReconSample>(
+    row: &CellRow<'_, T, 8>,
+    luma: [&[T]; 8],
+    stats: &mut WienerStats,
 ) {
-    out.clear();
-    out.extend(
-        plus.iter()
-            .zip(minus)
-            .zip(centre)
-            .map(|((&p, &m), &c)| i32::from(p) + i32::from(m) - 2 * i32::from(c)),
-    );
-}
-
-/// `a - b` per sample into `out`, the length of the shorter input.
-pub(crate) fn differences(a: &[u16], b: &[u16], out: &mut Vec<i32>) {
-    let n = a.len().min(b.len());
-    if out.len() != n {
-        out.resize(n, 0);
-    }
-    if splot_recon::encode_v4::misc::differences_v4(crate::simd_backend(), a, b, &mut out[..n]) {
-        return;
-    }
-    feature_rows::<Difference, 2>([a, b], out);
-}
-
-#[cfg(test)]
-pub(super) fn differences_scalar(a: &[u16], b: &[u16], out: &mut Vec<i32>) {
-    out.clear();
-    out.extend(a.iter().zip(b).map(|(&a, &b)| i32::from(a) - i32::from(b)));
+    each_sample(row, |source, _, tap| {
+        let centre = tap(&row.window, (0, 0));
+        let pairs = WIENER_NS_CONFIG_UV.iter().step_by(2).map(|&(dy, dx, _)| {
+            [tap(&row.window, (dy, dx)) + tap(&row.window, (-dy, -dx)) - 2 * centre]
+        });
+        let differences = WIENER_NS_CONFIG_UV
+            .iter()
+            .map(|&(dy, dx, _)| [tap(&luma, (dy, dx)) - tap(&luma, (0, 0))]);
+        let features: Vec<_> = pairs.chain(differences).collect();
+        let features: Vec<_> = features.iter().map(<[i32; 1]>::as_slice).collect();
+        accumulate_scalar(&features, &[source - centre], stats);
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::kernels::{tail_lengths, test_samples};
+    use crate::kernels::test_samples;
     use proptest::prelude::*;
 
-    /// `(coefficients, bound, rows of (features, target))`.
-    type Case = (usize, i32, Vec<(Vec<Vec<i32>>, Vec<i32>)>);
+    const CLASSES: usize = 3;
 
-    proptest! {
-        /// Asymmetric rows of different lengths, any sample value.
-        #[test]
-        fn feature_rows_match_scalar(
-            a in proptest::collection::vec(any::<u16>(), 0..80),
-            b in proptest::collection::vec(any::<u16>(), 0..80),
-            c in proptest::collection::vec(any::<u16>(), 0..80),
-        ) {
-            let (mut simd, mut scalar) = (vec![5], vec![6]);
-            pair_features(&a, &b, &c, &mut simd);
-            pair_features_scalar(&a, &b, &c, &mut scalar);
-            prop_assert_eq!(&simd, &scalar);
-            differences(&a, &c, &mut simd);
-            differences_scalar(&a, &c, &mut scalar);
-            prop_assert_eq!(simd, scalar);
-        }
+    /// Splits `plane` into `SIDE` rows.
+    fn rows<T, const SIDE: usize>(plane: &[T]) -> [&[T]; SIDE] {
+        let mut rows = plane.chunks_exact(plane.len() / SIDE);
+        core::array::from_fn(|_| rows.next().unwrap())
     }
 
-    fn case() -> impl Strategy<Value = Case> {
+    /// Adds a row of `classes.len()` cells whose samples `plane` returns by
+    /// their number, once as luma and once as chroma, and compares the sums
+    /// with the scalar references. Each row of samples ends where its slice
+    /// ends.
+    fn check<T: ReconSample>(
+        classes: &[u8],
+        visible: (usize, usize),
+        mut plane: impl FnMut(usize) -> Vec<u16>,
+    ) {
+        let width = CELL * classes.len();
+        let mut plane = |side: usize| -> Vec<T> {
+            let samples = plane(side * (width + side - CELL)).into_iter();
+            samples.map(|x| T::try_from_u16(x).unwrap()).collect()
+        };
+        let (luma, chroma, chroma_luma) = (plane(12), plane(8), plane(8));
+        let source = plane(CELL);
+        let row = CellRow {
+            window: rows(&luma),
+            source: rows(&source),
+            visible,
+        };
+        let mut accumulators: [_; CLASSES] = core::array::from_fn(|_| LumaAccumulator::new());
+        let mut expected: [_; CLASSES] = core::array::from_fn(|_| WienerStats::new(16));
+        for _ in 0..2 {
+            add_luma(&row, classes, &mut accumulators);
+            add_luma_scalar(&row, classes, &mut expected);
+        }
+        for (accumulator, expected) in accumulators.iter_mut().zip(&expected) {
+            assert_eq!(accumulator.is_empty(), expected.samples == 0);
+            assert_eq!(&accumulator.take(), expected, "luma {visible:?}");
+            assert_eq!(accumulator.take(), WienerStats::new(16));
+        }
+
+        let row = CellRow {
+            window: rows(&chroma),
+            source: rows(&source),
+            visible,
+        };
+        let mut accumulator = ChromaAccumulator::new();
+        let mut expected = WienerStats::new(18);
+        add_chroma(&row, rows(&chroma_luma), &mut accumulator);
+        add_chroma_scalar(&row, rows(&chroma_luma), &mut expected);
+        assert_eq!(accumulator.take(), expected, "chroma {visible:?}");
+    }
+
+    /// Classes of the cells, and visible columns and rows that reach the last.
+    fn cells() -> impl Strategy<Value = (Vec<u8>, (usize, usize))> {
         (
-            8u32..=12,
-            0usize..300,
-            1usize..4,
-            prop_oneof![Just(16usize), Just(18)],
+            proptest::collection::vec(0..CLASSES as u8, 1..40),
+            0..CELL,
+            1..=6usize,
         )
-            .prop_flat_map(|(bits, width, rows, n)| {
-                let max = (1i32 << bits) - 1;
-                let row = (
-                    proptest::collection::vec(
-                        proptest::collection::vec(-2 * max..=2 * max, width),
-                        n,
-                    ),
-                    proptest::collection::vec(-max..=max, width),
-                );
-                (Just(n), Just(max), proptest::collection::vec(row, rows))
+            .prop_map(|(classes, hidden, rows)| {
+                let columns = CELL * classes.len() - hidden;
+                (classes, (columns, rows))
             })
     }
 
-    fn run_n<const N: usize>(
-        max: i32,
-        rows: &[(Vec<Vec<i32>>, Vec<i32>)],
-    ) -> (WienerStats, WienerStats) {
-        let (mut scalar, mut simd) = (WienerStats::new(N), WienerStats::new(N));
-        let mut lanes = WienerAccumulator::<N>::new(4 * (max as u64).pow(2));
-        for (features, target) in rows {
-            let features: [&[i32]; N] = core::array::from_fn(|k| features[k].as_slice());
-            accumulate_scalar(&features, target, &mut scalar);
-            lanes.add(&features, target, &mut simd);
-        }
-        lanes.flush(&mut simd);
-        (scalar, simd)
-    }
-
-    fn run(n: usize, max: i32, rows: &[(Vec<Vec<i32>>, Vec<i32>)]) -> (WienerStats, WienerStats) {
-        if n == 16 {
-            run_n::<16>(max, rows)
-        } else {
-            run_n::<18>(max, rows)
-        }
-    }
-
     proptest! {
         #[test]
-        fn class_simd_matches_scalar(
-            (_, max, rows) in case(),
-            seed in any::<u64>(),
-        ) {
-            let classes = 7usize;
-            let mut state = seed | 1;
-            let mut next = move || {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                (state % classes as u64) as u8
-            };
-            let n = rows.first().map_or(16, |row| row.0.len());
-            let (mut scalar, mut simd) = (vec![WienerStats::new(n); classes], vec![WienerStats::new(n); classes]);
-            let mut touched = Vec::new();
-            if n == 16 {
-                let mut lanes = WienerClassAccumulator::<16>::new(classes, 4 * (max as u64).pow(2));
-                for (features, target) in &rows {
-                    let cells: Vec<u8> = (0..target.len().div_ceil(4)).map(|_| next()).collect();
-                    let features: [&[i32]; 16] = core::array::from_fn(|k| features[k].as_slice());
-                    for (x, &t) in target.iter().enumerate() {
-                        let one: [&[i32]; 16] = core::array::from_fn(|k| &features[k][x..=x]);
-                        accumulate_scalar(&one, &[t], &mut scalar[usize::from(cells[x / 4])]);
-                    }
-                    lanes.add(&features, target, &cells, &mut simd);
-                }
-                touched = lanes.flush(&mut simd);
-            }
-            prop_assert_eq!(&scalar, &simd);
-            prop_assert!(touched.windows(2).all(|pair| pair[0] < pair[1]));
-        }
-
-        #[test]
-        fn simd_matches_scalar((n, max, rows) in case()) {
-            let (scalar, simd) = run(n, max, &rows);
-            prop_assert_eq!(scalar, simd);
+        fn cells_match_scalar((classes, visible) in cells(), seed in any::<u32>()) {
+            let mut seeds = seed..;
+            check::<u8>(&classes, visible, |n| test_samples(n, 8, seeds.next().unwrap()));
+            check::<u16>(&classes, visible, |n| test_samples(n, 10, seeds.next().unwrap()));
         }
     }
 
-    /// Full-range 12-bit features of one sign over long rows reach the flush
-    /// bound without overflow.
     #[test]
-    fn extreme_rows_do_not_overflow() {
-        let width = 8 * 40 + 5;
-        let rows = vec![(vec![vec![8190; width]; 16], vec![-4095; width]); 3];
-        let (scalar, simd) = run(16, 4095, &rows);
-        assert_eq!(scalar, simd);
-        assert_eq!(scalar.a(0, 15), 8190i64.pow(2) * 3 * width as i64);
-    }
-
-    #[test]
-    fn simd_matches_scalar_at_every_tail_length() {
-        for bits in [8u32, 10] {
-            let max = (1i32 << bits) - 1;
-            for len in tail_lengths(2 * LANES) {
-                let row = |seed: u32, scale: i32| -> Vec<i32> {
-                    test_samples(len, bits, seed)
-                        .iter()
-                        .map(|&x| scale * (i32::from(x) - max / 2))
-                        .collect()
-                };
-                let rows: Vec<Vec<i32>> = (0..16).map(|k| row(k, 4)).collect();
-                let target = row(99, 2);
-                let features: [&[i32]; 16] = core::array::from_fn(|k| rows[k].as_slice());
-                let (mut scalar, mut simd) = (WienerStats::new(16), WienerStats::new(16));
-                let mut lanes = WienerAccumulator::<16>::new(4 * (max as u64).pow(2));
-                accumulate_scalar(&features, &target, &mut scalar);
-                lanes.add(&features, &target, &mut simd);
-                lanes.flush(&mut simd);
-                assert_eq!(simd, scalar, "{bits}-bit, {len}");
-                let cells: Vec<u8> = (0..len.div_ceil(CELL) as u8).map(|i| i % 3).collect();
-                let mut scalar = vec![WienerStats::new(16); 3];
-                for (x, &t) in target.iter().enumerate() {
-                    let one: [&[i32]; 16] = core::array::from_fn(|k| &features[k][x..=x]);
-                    accumulate_scalar(&one, &[t], &mut scalar[usize::from(cells[x / CELL])]);
-                }
-                let mut simd = vec![WienerStats::new(16); 3];
-                let mut lanes = WienerClassAccumulator::<16>::new(3, 4 * (max as u64).pow(2));
-                lanes.add(&features, &target, &cells, &mut simd);
-                let touched = lanes.flush(&mut simd);
-                assert_eq!(simd, scalar, "{bits}-bit, {len}");
-                assert_eq!(touched.len(), len.div_ceil(CELL).min(3));
-                let (a, b, c) = (
-                    test_samples(len, bits, 1),
-                    test_samples(len + 1, bits, 2),
-                    test_samples(len + 2, bits, 3),
-                );
-                let (mut simd, mut scalar) = (vec![5], vec![6]);
-                pair_features(&a, &b, &c, &mut simd);
-                pair_features_scalar(&a, &b, &c, &mut scalar);
-                assert_eq!(simd, scalar, "{bits}-bit, {len}");
-                differences(&c, &a, &mut simd);
-                differences_scalar(&c, &a, &mut scalar);
-                assert_eq!(simd, scalar, "{bits}-bit, {len}");
+    fn cells_match_scalar_at_every_visible_size() {
+        for columns in 1..=3 * CELL {
+            for rows in 1..=CELL {
+                let classes = &[2, 0, 1][..columns.div_ceil(CELL)];
+                let visible = (columns, rows);
+                check::<u8>(classes, visible, |n| test_samples(n, 8, n as u32));
+                check::<u16>(classes, visible, |n| test_samples(n, 10, n as u32));
             }
         }
     }
 
-    /// A class that only the last, partial cell of a row reaches is returned
-    /// by `flush` with its samples, as the caller copies and resets only the
-    /// returned classes.
+    /// Samples that change between the extremes from column to column, over
+    /// more than two batches of one class.
     #[test]
-    fn flush_returns_a_class_only_a_partial_cell_reaches() {
-        let rows: Vec<Vec<i32>> = (0..16)
-            .map(|k| (0..6).map(|x| k + x - 3).collect())
-            .collect();
-        let features: [&[i32]; 16] = core::array::from_fn(|k| rows[k].as_slice());
-        let target = [1, -2, 3, -4, 5, -6];
-        let mut stats = vec![WienerStats::new(16); 2];
-        let mut lanes = WienerClassAccumulator::<16>::new(2, 1 << 20);
-        lanes.add(&features, &target, &[0, 1], &mut stats);
-        assert_eq!(lanes.flush(&mut stats), [0, 1]);
-        let (mut whole, mut partial) = (WienerStats::new(16), WienerStats::new(16));
-        let cell = |x: core::ops::Range<usize>| -> [&[i32]; 16] {
-            core::array::from_fn(|k| &features[k][x.clone()])
-        };
-        accumulate_scalar(&cell(0..4), &target[..4], &mut whole);
-        accumulate_scalar(&cell(4..6), &target[4..], &mut partial);
-        assert_eq!(stats, [whole, partial]);
+    fn extreme_samples_match_scalar() {
+        let classes = [1; 2 * BATCH + 1];
+        let visible = (CELL * classes.len(), CELL);
+        for period in 1..=4 {
+            let stripes =
+                |max: u16| move |n: usize| (0..n).map(|x| max * (x / period % 2) as u16).collect();
+            check::<u8>(&classes, visible, stripes(255));
+            check::<u16>(&classes, visible, stripes(1023));
+        }
+    }
+
+    /// The largest products of 10-bit samples over full batches.
+    #[test]
+    fn batches_hold_the_largest_products() {
+        let cells = 2 * BATCH + 1;
+        let mut accumulator = ChromaAccumulator::new();
+        for _ in 0..cells {
+            for (k, signal) in accumulator.next(16).iter_mut().enumerate() {
+                *signal = [if k % 19 < 9 { 2046 } else { -2046 }; 16];
+            }
+        }
+        let (stats, largest) = (accumulator.take(), 2046i64.pow(2) * 16 * cells as i64);
+        assert_eq!(stats.samples, 16 * cells as u64);
+        for i in 0..18 {
+            for j in 0..18 {
+                let sign = if (i < 9) == (j < 9) { 1 } else { -1 };
+                assert_eq!(stats.a(i, j), sign * largest);
+            }
+            assert_eq!(stats.b(i), if i < 9 { -largest } else { largest });
+        }
     }
 }

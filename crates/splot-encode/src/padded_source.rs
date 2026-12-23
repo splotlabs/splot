@@ -77,6 +77,11 @@ impl PaddedSource {
         )
     }
 
+    /// The padded samples of `plane` and their stride.
+    pub(crate) fn padded(&self, plane: usize) -> (&[u16], usize) {
+        (&self.planes[plane], self.strides[plane])
+    }
+
     /// The source samples at the top-left of `tx` and their stride.
     pub(crate) fn at(&self, tx: &TransformBlock) -> (&[u16], usize) {
         let stride = self.strides[tx.plane];

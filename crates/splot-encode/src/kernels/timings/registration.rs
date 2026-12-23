@@ -291,7 +291,7 @@ pub(super) fn register(depth: BitDepth) {
     transform::register(depth, source, prediction, &residual);
     search::register(depth, source, prediction);
     statistics::register(depth, source, prediction);
-    wiener_cases::register(depth, source);
+    wiener_cases::register(depth);
 }
 
 fn distortion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) {
