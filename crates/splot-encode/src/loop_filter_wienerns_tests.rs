@@ -19,6 +19,7 @@ use splot_recon::{
 use std::collections::BTreeMap;
 
 use super::*;
+use crate::encoder_syntax::{RestorationSources, apply_loop_filters, apply_loop_restoration};
 use crate::frame::SourceFrame;
 
 /// One plane of a test frame, row after row.

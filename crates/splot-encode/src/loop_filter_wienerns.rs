@@ -16,11 +16,8 @@
 
 use std::collections::BTreeMap;
 
-#[cfg(test)]
-use crate::encoder_syntax::apply_loop_filters;
 use crate::encoder_syntax::{
-    LrLayout, LrSourceBlock, LrSymbol, LrUnit, LrUnitType, PcWienerClassMap, RestorationSources,
-    apply_loop_restoration, pc_wiener_cell_classes,
+    LrLayout, LrSourceBlock, LrSymbol, LrUnit, LrUnitType, PcWienerClassMap, pc_wiener_cell_classes,
 };
 use crate::headers::{FrameFilterParams, FrameWienerNs};
 use crate::symbol_encoder::adapt_cdf_u16;
@@ -37,7 +34,8 @@ use splot_recon::{
 };
 
 use super::ccso::rd;
-use super::{Search, coding};
+use super::samples::{Region, Stage};
+use super::{FilterSyntax, Search, coding};
 use crate::error::{Error, Result};
 use crate::intra_frame::map_tiles;
 use crate::kernels::wiener::{
@@ -123,6 +121,29 @@ impl Units {
             .filter(|(_, unit)| unit.plane == plane)
             .map(|&(_, unit)| (unit, kind))
             .collect()
+    }
+
+    /// The squared error of each unit in `coded`, and `0` past `plane` when
+    /// given, from the regions of the units that `measure` sums.
+    fn sse(
+        &self,
+        plane: Option<usize>,
+        measure: impl FnOnce(&[Region]) -> Result<Vec<u64>>,
+    ) -> Result<Vec<u64>> {
+        let units = || self.coded.iter().map(|&(_, unit)| unit).zip(&self.blocks);
+        let measured = |unit: LrUnit| plane.is_none_or(|plane| unit.plane == plane);
+        let regions: Vec<Region> = units()
+            .filter(|&(unit, _)| measured(unit))
+            .flat_map(|(unit, blocks)| blocks.iter().map(move |block| (unit, block.rect)))
+            .map(|(unit, r)| (unit.plane, (r.x(), r.y(), r.width(), r.height())))
+            .collect();
+        let mut sse = measure(&regions)?.into_iter();
+        Ok(units()
+            .map(|(unit, blocks)| {
+                let count = if measured(unit) { blocks.len() } else { 0 };
+                sse.by_ref().take(count).sum()
+            })
+            .collect())
     }
 
     /// The indices into `coded` of the units of `plane`.
@@ -216,20 +237,46 @@ impl<'a> Window<'a> {
 }
 
 impl Search<'_> {
+    /// The luma PC-Wiener units that lower the SSE of `params` (whose loop
+    /// restoration is on) with the CDEF and CCSO choices of `syntax`.
+    #[inline(never)]
+    pub(super) fn restoration(
+        &self,
+        params: &FrameFilterParams,
+        syntax: &FilterSyntax,
+    ) -> Result<BTreeMap<LrUnit, LrUnitType>> {
+        let core = self.header(params)?;
+        let units = Units::new(self.seq, &core, self.info)?;
+        let choices = (&syntax.cdef_indices[..], &syntax.ccso_blocks[..], None);
+        let sse = |lr_on: &[(LrUnit, LrUnitType)]| {
+            units.sse(None, |regions| {
+                let trial = self
+                    .frames
+                    .trial(Stage::Recon, &core, choices, lr_on, regions)?;
+                Ok(trial.0)
+            })
+        };
+        let all: Vec<_> = units
+            .coded
+            .iter()
+            .map(|&(_, unit)| (unit, LrUnitType::PcWiener))
+            .collect();
+        let (off, on) = (sse(&[])?, sse(&all)?);
+        let sse = on.into_iter().zip(off);
+        let better = all.into_iter().zip(sse).filter(|(_, (on, off))| on < off);
+        Ok(better.map(|(unit, _)| unit).collect())
+    }
+
     /// Luma loop restoration of `pc` (PC-Wiener or Wiener-NS at `pc`'s luma
     /// unit size), whichever costs least, over the precomputed CDEF/CCSO
     /// output `off`; restoration off returns no units. Each candidate runs the
     /// decoder's restoration alone on `off` while reading the two rows past
-    /// each stripe from `pre_cdef` (§ 7.20.2).
+    /// each stripe from `deblocked` (§ 7.20.2).
     #[inline(never)]
     pub(super) fn restoration_luma_rd(
         &self,
         pc: &FrameFilterParams,
-        (preset, pre_cdef, off): (
-            &PresetParams,
-            Option<&DecodedFrame<u16>>,
-            &DecodedFrame<u16>,
-        ),
+        (preset, deblocked, off): (&PresetParams, &DecodedFrame<u16>, &DecodedFrame<u16>),
         pc_classes: &mut Option<PcWienerClassMap>,
     ) -> Result<Choice> {
         let filter = self.seq.filter;
@@ -245,7 +292,7 @@ impl Search<'_> {
         let core = self.header(pc)?;
         let units = Units::new(self.seq, &core, off.info())?;
         let input = self.stats_input(Sources {
-            curr: pre_cdef.unwrap_or(off),
+            curr: deblocked,
             cdef: off,
         });
         let off_bits = self
@@ -254,10 +301,11 @@ impl Search<'_> {
                 ..*pc
             })?
             .consumed_bits;
-        let off_sse = self.unit_sse(off, &units, None);
+        let off_sse = units.sse(None, |regions| {
+            Ok(self.frames.sse(Stage::Filtered, regions))
+        })?;
         let deltas = |params: &FrameFilterParams, units: &Units, plane, kind| -> Result<Vec<i64>> {
-            let frame = self.restored(params, input.sources, &units.all(plane, kind))?;
-            let sse = self.unit_sse(&frame, units, Some(plane));
+            let sse = self.restored_sse(&self.header(params)?, units, (plane, kind))?;
             Ok(sse
                 .iter()
                 .zip(&off_sse)
@@ -452,11 +500,7 @@ impl Search<'_> {
     pub(super) fn restoration_chroma_rd(
         &self,
         mut best: Choice,
-        (preset, pre_cdef, off): (
-            &PresetParams,
-            Option<&DecodedFrame<u16>>,
-            &DecodedFrame<u16>,
-        ),
+        (preset, deblocked, off): (&PresetParams, &DecodedFrame<u16>, &DecodedFrame<u16>),
         base_luma_unit: u32,
     ) -> Result<Choice> {
         let filter = self.seq.filter;
@@ -474,7 +518,7 @@ impl Search<'_> {
             return Ok(best);
         }
         let input = self.stats_input(Sources {
-            curr: pre_cdef.unwrap_or(off),
+            curr: deblocked,
             cdef: off,
         });
         let off_bits = self
@@ -583,13 +627,13 @@ impl Search<'_> {
                 params.lr_chroma_wiener_ns[plane - 1] = Some(choice(rst_ref_pic_idx, &bank));
                 let core = self.header(&params)?;
                 let units = Units::new(self.seq, &core, off.info())?;
-                let frame = self.restored(
-                    &params,
-                    input.sources,
-                    &units.all(plane, LrUnitType::WienerNs),
-                )?;
-                let on = self.unit_sse(&frame, &units, Some(plane));
-                let before = before.get_or_insert_with(|| self.unit_sse(off, &units, Some(plane)));
+                let on = self.restored_sse(&core, &units, (plane, LrUnitType::WienerNs))?;
+                let before = match &mut before {
+                    Some(before) => before,
+                    none => none.insert(units.sse(Some(plane), |regions| {
+                        Ok(self.frames.sse(Stage::Filtered, regions))
+                    })?),
+                };
                 let mut options = forced(&units, &current.lr_on, plane);
                 for (index, (_, unit)) in units.coded.iter().enumerate() {
                     if unit.plane == plane {
@@ -658,28 +702,21 @@ impl Search<'_> {
         Ok(current)
     }
 
-    /// `sources.cdef` restored alone by the decoder with the restoration of
-    /// `params` on the units of `lr_on`, reading § 7.20.2
-    /// (`docs/spec/av2/1.0.0/07-decoding-process.md`) stripe borders from
-    /// `sources.curr`.
-    fn restored(
+    /// The squared error of the `units` of `plane`, all restored with `kind`
+    /// in the frame `core`, whose restoration alone the decoder runs.
+    fn restored_sse(
         &self,
-        params: &FrameFilterParams,
-        sources: Sources<'_>,
-        lr_on: &[(LrUnit, LrUnitType)],
-    ) -> Result<DecodedFrame<u16>> {
-        let core = self.header(params)?;
-        apply_loop_restoration(
-            self.seq,
-            &core,
-            self.recorder,
-            RestorationSources {
-                deblocked: sources.curr,
-                filtered: sources.cdef,
-            },
-            lr_on,
-        )
-        .map_err(coding("loop restoration"))
+        core: &FrameHeaderCore,
+        units: &Units,
+        (plane, kind): (usize, LrUnitType),
+    ) -> Result<Vec<u64>> {
+        units.sse(Some(plane), |regions| {
+            let (lr_on, choices) = (units.all(plane, kind), (&[][..], &[][..], None));
+            let trial = self
+                .frames
+                .trial(Stage::Filtered, core, choices, &lr_on, regions)?;
+            Ok(trial.0)
+        })
     }
 
     /// `rst_ref_pic_idx` of the primary reference when it holds frame
@@ -702,33 +739,6 @@ impl Search<'_> {
             counts[1] > 0 || counts[2] > 0
         };
         held.then_some(position)
-    }
-
-    /// The units' squared error in `frame`, in [`Units`] order (only units on
-    /// `plane_only` when given, `0` for others).
-    fn unit_sse(
-        &self,
-        frame: &DecodedFrame<u16>,
-        units: &Units,
-        plane_only: Option<usize>,
-    ) -> Vec<u64> {
-        units
-            .coded
-            .iter()
-            .zip(&units.blocks)
-            .map(|(&(_, unit), blocks)| {
-                if plane_only.is_some_and(|plane| unit.plane != plane) {
-                    return 0;
-                }
-                blocks
-                    .iter()
-                    .map(|block| {
-                        let r = block.rect;
-                        self.sse(frame, unit.plane, (r.x(), r.y(), r.width(), r.height()))
-                    })
-                    .sum()
-            })
-            .collect()
     }
 
     /// The [`StatsInput`] of the frame with source frames `sources`.

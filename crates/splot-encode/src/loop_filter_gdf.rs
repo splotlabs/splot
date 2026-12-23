@@ -24,8 +24,9 @@ use splot_core::symbol::Symbol;
 use splot_recon::{DecodedFrame, PlaneId};
 
 use super::ccso::rd;
+use super::samples::Stage;
 #[cfg(test)]
-use super::plane_sse;
+use super::samples::plane_sse;
 use super::{FilterSyntax, Search, coding};
 use crate::error::{Error, Result};
 use crate::intra_frame::map_tiles;
@@ -62,18 +63,21 @@ const HEADER_BITS: u32 = 4;
 impl Search<'_> {
     /// The GDF choice on top of `params` and `syntax`, from the first
     /// `candidates` entries of [`candidates`]; `None` keeps GDF off.
-    /// Reuses precomputed `deblocked` and optional `cdef_ccso` frames to avoid
-    /// re-running earlier filter stages.
+    /// Reads the kept deblocked frame, and the kept CDEF and CCSO output or a
+    /// new one.
     #[inline(never)]
     pub(super) fn gdf(
         &self,
         params: &FrameFilterParams,
         syntax: &FilterSyntax,
         count: usize,
-        deblocked: &DecodedFrame<u16>,
-        cdef_ccso: Option<&DecodedFrame<u16>>,
     ) -> Result<Option<(FrameGdf, Vec<u8>)>> {
-        let bit_depth = u32::from(self.recon.bit_depth().bits());
+        let deblocked = self.frames.frame(Stage::Deblocked);
+        let cdef_ccso = self
+            .frames
+            .has(Stage::Filtered)
+            .then(|| self.frames.frame(Stage::Filtered));
+        let bit_depth = u32::from(self.info.bit_depth().bits());
         let order = candidates(self.qindex, bit_depth);
         let chosen = &order[..count.min(order.len())];
         let Some(&(first_qc, first_scale)) = chosen.first() else {
@@ -109,7 +113,7 @@ impl Search<'_> {
                     self.seq,
                     &core,
                     self.recorder,
-                    self.recon,
+                    self.frames.frame(Stage::Recon),
                     (&syntax.cdef_indices, &syntax.ccso_blocks, None),
                     &[],
                 )
@@ -141,7 +145,7 @@ impl Search<'_> {
         let off = off_owned.as_ref().unwrap_or(cdef);
         let grid = GdfGrid::new(self.seq, &first).map_err(coding("gdf grid"))?;
         let all_on = grid.map_or_else(Vec::new, |grid| vec![1u8; grid.rows * grid.cols]);
-        let (source, height) = (self.source, self.recon.coded_luma_size().height());
+        let (source, height) = (self.source, self.info.coded_luma_size().height());
         let (seq, refs) = (self.seq, self.refs);
         let flags = GdfFlags {
             blocks: &all_on,
@@ -162,7 +166,7 @@ impl Search<'_> {
             }
         }
         let shift = 12 - bit_depth;
-        let max = self.recon.bit_depth().max_sample();
+        let max = self.info.bit_depth().max_sample();
         let per_qc = map_tiles(self.pool, qc_cores, |(qc, core)| {
             let (width, errors) =
                 gdf_errors_with_recorder(seq, &core, (deblocked, cdef), flags, Some(self.recorder))
@@ -201,7 +205,7 @@ impl Search<'_> {
                         seq,
                         &core,
                         self.recorder,
-                        self.recon,
+                        self.frames.frame(Stage::Recon),
                         (&syntax.cdef_indices, &syntax.ccso_blocks, Some(flags)),
                         &lr_on,
                     )
