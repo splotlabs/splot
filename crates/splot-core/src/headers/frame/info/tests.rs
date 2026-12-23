@@ -752,6 +752,17 @@ fn frame_header_core_intra_tail_parses_full_structure_cluster() {
         (t.mi_col_starts.as_ref(), t.mi_row_starts.as_ref()),
         ([0, 256, 480].as_slice(), [0, 270].as_slice())
     );
+    for (tile_col, sb_units, log2) in [
+        (64, false, 8),
+        (32, false, 7),
+        (16, false, 6),
+        (16, true, 7),
+    ] {
+        let (mut c, mut seq) = (c.clone(), seq.clone());
+        c.tile_info.as_mut().unwrap().mi_col_starts[1] = tile_col;
+        seq.filter.ccso_unit_matches_sb_size = sb_units;
+        assert_eq!(c.ccso_luma_size_log2(&seq), Some(log2));
+    }
     assert_eq!(c.quantization_params.unwrap().base_q_idx, 40);
     let seg = c.segmentation_params.unwrap();
     assert_eq!(

@@ -336,7 +336,7 @@ fn reuse_sources(input: &CcsoInput<'_>, grid: CcsoGrid, planes: usize) -> Result
             continue;
         };
         for (plane, saved) in saved.planes.iter().enumerate().take(planes) {
-            if !saved.ccso_planes {
+            if !refs.ccso_is_reusable(input.core, slot, plane, false) {
                 continue;
             }
             let triple = (

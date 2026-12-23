@@ -762,6 +762,7 @@ fn inspect_frame_obu(
         .map_or(seq.general.max_frame_height.get(), |s| s.height);
     let oh_bits = seq.inter.order_hint_bits;
     let dependencies = seq.general.mlayer_dependency_map;
+    let ccso_luma_size_log2 = core.ccso_luma_size_log2(seq);
     if let Some(tile_info) = core.tile_info.as_ref() {
         state.observed_max_tile_cols = state.observed_max_tile_cols.max(tile_info.tile_cols);
         state.observed_max_tiles = state
@@ -834,6 +835,7 @@ fn inspect_frame_obu(
             long_term_id: core.long_term_id.and_then(|id| u32::try_from(id).ok()),
             lr_frame_filter_class_counts,
             ccso_planes: RefSlotFacts::saved_ccso_planes(core.ccso_params.as_ref()),
+            ccso_luma_size_log2,
             mlayer_id: obu.header.embedded_layer_id.get(),
             tlayer_id: obu.header.temporal_layer_id.get(),
             num_total_refs,

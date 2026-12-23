@@ -518,7 +518,7 @@ impl RunCtx<'_, '_> {
         ) -> Result<()> => {
             let next_bytes = ensure_retained_frame_byte_limits(self.options.limits(), self.frames.retained_bytes, &frame)?;
             let hdr = cand.header();
-            let update = frame_ref_update_from_core(core, hdr.embedded_layer_id, hdr.temporal_layer_id)?;
+            let update = frame_ref_update_from_core(core, &self.xlayers.active(hdr.extended_layer_id)?.sequence, hdr.embedded_layer_id, hdr.temporal_layer_id)?;
             let prov = frame.provenance;
             self.frames.push(frame)?;
             self.session.observe_coded_frame(prov, cand, unit.view(), core, tip_qp);

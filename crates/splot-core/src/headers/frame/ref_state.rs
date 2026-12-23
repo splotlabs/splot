@@ -9,8 +9,10 @@ use super::global_motion::{
 };
 use super::info::{FrameHeaderCore, FrameType};
 use super::inter::TipFrameMode;
-use super::restoration::{CcsoParams, LrParams, SlotFrameFilterTaps};
-use crate::headers::sequence::{MAX_NUM_MLAYERS, MAX_REF_FRAMES, MLayerPresenceMap};
+use super::restoration::{CCSO_LUMA_SIZE_LOG2, CcsoParams, LrParams, SlotFrameFilterTaps};
+use crate::headers::sequence::{
+    MAX_NUM_MLAYERS, MAX_REF_FRAMES, MLayerPresenceMap, SequenceHeader,
+};
 use crate::types::{EmbeddedLayerId, ObuType};
 use std::sync::Arc;
 /// Identity global-motion state for a frame with no references (§ 7.23).
@@ -40,6 +42,8 @@ pub_structs! {
         pub lr_frame_filter_class_counts: [u8; 3],
         /// `SavedCcsoPlanes` for Y, U and V.
         pub ccso_planes: [bool; 3],
+        /// `SavedCcsoLumaSizeLog2`; `None` for a frame without `tile_info()`.
+        pub ccso_luma_size_log2: Option<u32>,
         pub mlayer_id: u8, pub tlayer_id: u8, pub num_total_refs: u32,
     }
     /// Canonical per-extended-layer § 7.23 reference-frame header state.
@@ -92,6 +96,7 @@ impl RefSlotFacts {
             long_term_id: None,
             lr_frame_filter_class_counts: [0; 3],
             ccso_planes: [false; 3],
+            ccso_luma_size_log2: None,
             mlayer_id: 0,
             tlayer_id: 0,
             num_total_refs: IDENTITY_GLOBAL_MOTION.0,
@@ -136,6 +141,33 @@ impl RefSlotFacts {
             ccso.and_then(|c| c.planes.get(plane))
                 .is_some_and(|p| p.ccso_planes)
         })
+    }
+    /// The AV2 § 6.17.7.8 requirement that `core` breaks when `plane` reuses the CCSO parameters
+    /// of this reference, or with `sb_reuse_ccso` its block flags.
+    pub fn ccso_reuse_defect(
+        &self,
+        core: &FrameHeaderCore,
+        seq: &SequenceHeader,
+        plane: usize,
+        sb_reuse_ccso: bool,
+    ) -> Option<&'static str> {
+        let mi_size = |width: u32, height: u32| (width.div_ceil(8), height.div_ceil(8));
+        let size = core.frame_size.map(|s| mi_size(s.width, s.height));
+        let luma_size_log2 = core.ccso_luma_size_log2(seq);
+        if self.ccso_planes.get(plane) != Some(&true) {
+            Some("SavedCcsoPlanes is 0")
+        } else if self.order_hint == RESTRICTED_ORDER_HINT {
+            Some("RefOrderHint is RESTRICTED_OH")
+        } else if !sb_reuse_ccso {
+            None
+        } else if size != Some(mi_size(self.width, self.height)) {
+            Some("RefMiRows or RefMiCols differs")
+        } else if luma_size_log2 != self.ccso_luma_size_log2 {
+            Some("SavedCcsoLumaSizeLog2 differs")
+        } else {
+            (luma_size_log2 != Some(CCSO_LUMA_SIZE_LOG2))
+                .then_some("CcsoLumaSizeLog2 is not CCSO_LUMA_SIZE_LOG2")
+        }
     }
 }
 impl RefSlotState {
