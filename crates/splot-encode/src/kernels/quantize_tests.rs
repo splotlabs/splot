@@ -7,7 +7,7 @@ use splot_recon::{
 };
 
 use super::super::{EncoderKernels, ScalarKernels, SimdKernels};
-use super::{MAX_LEVEL, Quantizer};
+use super::Quantizer;
 
 fn bit_depth(ten: bool) -> BitDepth {
     if ten { BitDepth::Ten } else { BitDepth::Eight }
@@ -101,7 +101,7 @@ proptest! {
         prop_assert_eq!(nonzero, levels.iter().filter(|&&l| l != 0).count());
         for (i, (&level, &dq)) in levels.iter().zip(&dequant).enumerate() {
             let q2 = if i == 0 { dc } else { ac };
-            prop_assert!(level.unsigned_abs() <= MAX_LEVEL);
+            prop_assert!(level.unsigned_abs() < crate::encoder_syntax::MAX_QUANT_MAGNITUDE);
             prop_assert!(u64::from(level.unsigned_abs()) * u64::from(q2) < 1 << 24);
             prop_assert_eq!(dq, dequant_coefficient(level, q2, denom, bd));
         }
@@ -193,27 +193,25 @@ fn denominator_follows_the_transform_area() {
 /// a mid, and the largest table steps.
 #[test]
 fn simd_matches_scalar_exhaustively() {
-    let cases = [
-        (BitDepth::Eight, 40),
-        (BitDepth::Eight, 41),
-        (BitDepth::Eight, 1600),
-        (BitDepth::Ten, 57),
-        (BitDepth::Ten, 64),
-        (BitDepth::Ten, 65),
-        (BitDepth::Ten, 245_760),
-        (BitDepth::Ten, (1 << 24) - 1),
-    ];
-    for (bd, q2) in cases {
-        for denom in [1, 2, 4, 8].into_iter().filter(|d| 8 * d <= q2) {
-            let q = Quantizer::new(q2, q2, denom, bd, 128).unwrap();
-            let bound = 1i32 << (7 + bd.bits());
-            let coeffs: Vec<i32> = (-bound - 8..=bound + 8).collect();
-            for chunk in coeffs.chunks(1024) {
-                assert_eq!(
-                    run(&SimdKernels, &q, chunk),
-                    run(&ScalarKernels, &q, chunk),
-                    "q2={q2} denom={denom}"
-                );
+    for (bd, steps) in [
+        (BitDepth::Eight, &[8, 40, 41, 1600][..]),
+        (BitDepth::Ten, &[57, 64, 65, 245_760, (1 << 24) - 1][..]),
+    ] {
+        for &q2 in steps {
+            for denom in [1, 2, 4, 8].into_iter().filter(|d| 8 * d <= q2) {
+                let q = Quantizer::new(q2, q2, denom, bd, 128).unwrap();
+                let bound = 1i32 << (7 + bd.bits());
+                let cap = run(&SimdKernels, &q, &[bound]).0[0];
+                assert_eq!(dequant_coefficient(cap, q2, denom, bd), bound - 1);
+                assert!(dequant_coefficient(cap - 1, q2, denom, bd) < bound - 1);
+                let coeffs: Vec<i32> = (-bound - 8..=bound + 8).collect();
+                for chunk in coeffs.chunks(1024) {
+                    assert_eq!(
+                        run(&SimdKernels, &q, chunk),
+                        run(&ScalarKernels, &q, chunk),
+                        "q2={q2} denom={denom}"
+                    );
+                }
             }
         }
     }
