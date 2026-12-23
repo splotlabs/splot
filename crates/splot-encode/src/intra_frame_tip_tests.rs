@@ -10,9 +10,6 @@ use crate::grain::apply_film_grain;
 use crate::preset::PresetParams;
 use splot_core::headers::FilmGrainModel;
 use splot_core::headers::frame::{FrameHeaderCore, TipFrameMode};
-use splot_recon::{
-    DecodedFrame, DecodedFrameInfo, FramePlanes, OutputIndex, Plane, PlaneRect, PlaneSize,
-};
 
 /// Preset 6 with `tip`.
 fn with_tip(tip: u8) -> &'static PresetParams {
@@ -698,30 +695,13 @@ fn tip_grain_stream() -> (Vec<u8>, Vec<u8>, Vec<FrameHeaderCore>) {
 /// The 72x40 4:2:0 8-bit frame `bytes` plus the § 7.21.7 grain of `model`
 /// and `seed`.
 fn with_grain(bytes: &[u8], model: &FilmGrainModel, seed: u16) -> Vec<u8> {
-    let plane = |offset: usize, (width, height): (usize, usize)| {
-        let samples = bytes[offset..offset + width * height]
-            .iter()
-            .map(|&sample| u16::from(sample))
-            .collect();
-        let size = PlaneSize::new(width, height).unwrap();
-        let rect = PlaneRect::new(0, 0, width, height).unwrap();
-        Plane::from_vec(size, width, rect, samples).unwrap()
-    };
-    let planes = FramePlanes::new(
-        plane(0, (72, 40)),
-        Some(plane(72 * 40, (36, 20))),
-        Some(plane(72 * 40 + 36 * 20, (36, 20))),
-    );
-    let info = DecodedFrameInfo::new(
-        OutputIndex::new(0),
-        BitDepth::Eight,
-        PixelFormat::Yuv420,
-        PlaneSize::new(72, 40).unwrap(),
-        PlaneRect::new(0, 0, 72, 40).unwrap(),
-    )
-    .unwrap();
-    let frame = DecodedFrame::try_new(crate::test_simd_backend(), info, planes).unwrap();
-    let grained = visible_planes(&apply_film_grain(&frame, model, seed).unwrap()).unwrap();
+    let samples: Vec<u16> = bytes.iter().map(|&sample| u16::from(sample)).collect();
+    let (y, uv) = samples.split_at(72 * 40);
+    let (u, v) = uv.split_at(36 * 20);
+    let planes = [y, u, v].map(<[u16]>::to_vec);
+    let frame =
+        crate::test_support::decoded_frame(BitDepth::Eight, PixelFormat::Yuv420, 72, planes);
+    let grained = visible_planes(&apply_film_grain(&frame, model, seed).unwrap());
     raw_bytes(grained.iter().map(Vec::as_slice), BitDepth::Eight)
 }
 

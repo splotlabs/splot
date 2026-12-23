@@ -15,9 +15,6 @@ publish.workspace = true
 [lints]
 workspace = true
 
-[features]
-search-observer = []
-
 [dependencies]
 fearless_simd.workspace = true
 md-5.workspace = true

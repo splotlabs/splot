@@ -24,8 +24,8 @@ use splot_recon::{DecodedFrame, PlaneId};
 
 use super::coding;
 use crate::error::{Error, Result};
-use crate::frame::SourceFrame;
 use crate::intra_frame::map_tiles;
+use crate::padded_source::PaddedSource;
 
 use crate::kernels::ccso::{BO_CLASSES, CcsoRow, CcsoStats, EDGE_CLASSES, accumulate_simd};
 use crate::rd::{Bits, Lambda, symbol_cost, unary_cost};
@@ -55,7 +55,7 @@ pub(super) struct CcsoInput<'a> {
     pub(super) start: &'a FrameStart,
     pub(super) deblocked: &'a DecodedFrame<u16>,
     pub(super) filtered: &'a DecodedFrame<u16>,
-    pub(super) source: &'a SourceFrame,
+    pub(super) source: &'a PaddedSource,
     pub(super) lambda: Lambda,
     pub(super) pool: Option<&'a WorkerPool>,
     /// The references whose saved parameters a plane may reuse, with
@@ -809,8 +809,8 @@ fn unit_row_stats(
                 usize::from(format.subsampling_y()),
             )
         };
-        let size = input.source.plane_sizes()[plane];
-        let source = &input.source.planes()[plane];
+        let source = input.source.views()[plane].ok_or_else(missing)?;
+        let size = source.visible_size();
         let filtered = input.filtered.plane(id).ok_or_else(missing)?;
         let unit_x = |col: usize| ((col << grid.luma_size_log2) >> sub_x).min(size.width());
         let top = (row << grid.luma_size_log2) >> sub_y;
@@ -846,7 +846,7 @@ fn unit_row_stats(
             }
             let stride = filtered.stride_samples();
             let (Some(source_row), Some(filtered_row)) = (
-                source.get(y * size.width()..(y + 1) * size.width()),
+                source.readable_row(y),
                 filtered
                     .samples()
                     .get(y * stride..y * stride + size.width()),

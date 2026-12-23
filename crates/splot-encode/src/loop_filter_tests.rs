@@ -19,12 +19,13 @@ use super::ccso::{CcsoInput, class_sums};
 use super::cdef_rate;
 use crate::config::{Config, RateControlMode, TileLayout};
 use crate::encoder::{CodedFrame, FrameCoder};
-use crate::frame::SourceFrame;
-use crate::intra_frame::{IntraFrameCoder, visible_planes};
+use crate::frame::{SourceFrame, visible_planes};
+use crate::intra_frame::IntraFrameCoder;
+use crate::padded_source::PaddedSource;
 use crate::preset::Preset;
 use crate::rd::Lambda;
 use crate::test_support::{
-    assert_same_samples, avm_decode, avm_decoder, decode, raw_bytes, tool_overrides,
+    assert_same_samples, avm_decode, avm_decoder, decode, recon_bytes, tool_overrides,
 };
 
 /// `(width, height, bit depth, preset, qp)`: both superblock sizes (presets 0
@@ -139,7 +140,7 @@ fn filtered_frames_decode_to_the_encoder_recon() {
         let name = format!("case {index} {case:?}");
         assert_same_samples(
             &decode(&coded.temporal_unit),
-            &raw_bytes(coded.recon.iter().map(Vec::as_slice), config.bit_depth),
+            &recon_bytes(&coded, config.bit_depth),
             &name,
         );
         let (_, core) = headers(&coded.temporal_unit);
@@ -217,13 +218,13 @@ fn gdf_skips_frames_with_a_lossless_segment() {
         info.has_lossless_segment = true;
     }
     assert!(super::gdf::has_lossless_segment(&core));
-    let (_, recon, ..) = coded.reference.unwrap();
+    let recon = &coded.recon;
     let refs = crate::encoder_syntax::EncoderReferences::new(&seq).unwrap();
     let flags = crate::encoder_syntax::GdfFlags {
         blocks: &[],
         refs: &refs,
     };
-    assert!(crate::encoder_syntax::gdf_errors(&seq, &core, (&recon, &recon), flags).is_err());
+    assert!(crate::encoder_syntax::gdf_errors(&seq, &core, (recon, recon), flags).is_err());
 }
 
 #[test]
@@ -331,7 +332,8 @@ fn ccso_classes_match_the_decoder_output(tiled: bool) {
     let (seq, _) = headers(&coded.temporal_unit);
     assert_eq!(seq.filter.disable_loopfilters_across_tiles, tiled);
     let view = seq.clone();
-    let (_, recon, start, ..) = coded.reference.unwrap();
+    let recon = &coded.recon;
+    let (_, start, ..) = coded.reference.unwrap();
     let cases = [
         ccso_plane((false, 2, false), (1, 0, 3), |k| ((k * 5 + 3) % 8) as u8),
         ccso_plane((false, 5, true), (0, 1, 1), |k| (7 - k % 8) as u8),
@@ -358,16 +360,17 @@ fn ccso_classes_match_the_decoder_output(tiled: bool) {
         assert!(grid.rows * grid.cols > 1, "{grid:?}");
         let on = vec![vec![1; grid.rows * grid.cols]; 3];
         let recorder = FilterRecorder::new(&seq, &core).unwrap();
-        let out =
-            apply_loop_filters(&seq, &core, &recorder, &recon, (&[], &on, None), &[]).unwrap();
-        let source = SourceFrame::new(&config, 0, visible_planes(&out).unwrap()).unwrap();
+        let out = apply_loop_filters(&seq, &core, &recorder, recon, (&[], &on, None), &[]).unwrap();
+        let source = SourceFrame::new(&config, 0, visible_planes(&out)).unwrap();
+        let (width, height) = (config.width as usize, config.height as usize);
+        let padded = PaddedSource::new(&source, config.chroma, width + 8, height + 8);
         let input = CcsoInput {
             seq: &seq,
             core: &core,
             start: &start,
-            deblocked: &recon,
-            filtered: &recon,
-            source: &source,
+            deblocked: recon,
+            filtered: recon,
+            source: &padded,
             lambda: Lambda::from_qindex(u32::from(qp), config.bit_depth).unwrap(),
             pool: None,
             reuse: None,
@@ -429,7 +432,7 @@ fn large_chroma_lr_units_decode_to_the_encoder_recon() {
         "{:?}",
         lr.loop_restoration_size
     );
-    let recon = raw_bytes(coded.recon.iter().map(Vec::as_slice), config.bit_depth);
+    let recon = recon_bytes(&coded, config.bit_depth);
     assert_same_samples(&decode(&coded.temporal_unit), &recon, "large chroma units");
     if let Some(avmdec) = avm_decoder() {
         let units = [coded.temporal_unit.clone()];
@@ -504,7 +507,7 @@ fn parallel_cdef_and_deblocking_match_across_thread_counts() {
                 "case {index} threads {threads}: temporal unit differs from 1T"
             );
             assert_eq!(
-                parallel.recon, baseline.recon,
+                *parallel.recon, *baseline.recon,
                 "case {index} threads {threads}: recon differs from 1T"
             );
         }
@@ -861,7 +864,7 @@ fn fast_filter_search_reduces_trials_decodes_and_is_thread_deterministic() {
                         "{label} level={level}: CDEF sets {sets} > {max_allowed}"
                     );
                 }
-                recon.extend(raw_bytes(coded.recon.iter().map(Vec::as_slice), bit_depth));
+                recon.extend(recon_bytes(&coded, bit_depth));
                 units.push(coded.temporal_unit);
             }
             assert_same_samples(

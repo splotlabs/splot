@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use splot_core::symbol::SymbolDecoder;
-use splot_recon::{PlaneSize, wedge_mask_unit};
+use splot_recon::{PlaneSize, wedge_unit_bounds};
 
 use super::super::CompoundOrderHint;
 use super::super::compound::{
@@ -377,14 +377,15 @@ inter_fns! {
             TemporalMotionBlock::append(backend, records, [mi_row, mi_col, width / 4, height / 4], refs, [block.mv, block.mv1], block.warp_params);
             return Ok(());
         }
+        let allowed = wedge_lists(block.compound_blend, width, height);
         splot_core::with_simd!(backend, simd => {
             for y in (0..height).step_by(8) {
                 let mut units = TemporalRecordRow::new(records, [mi_row + y / 4, mi_col, 2]);
                 for x in (0..width).step_by(8) {
-                    let mvs = if let Some(motion) = motion { motion.temporal_mvs_at_luma_offset(x, y)? } else {
+                    let mvs = if let Some(motion) = motion { motion.temporal_mvs_at_luma_offset(simd, x, y)? } else {
                         [(block.warp_params[0], block.mv), (block.warp_params[1], block.mv1)].map(|(params, mv)| params.map_or(mv, |p| super::super::find_mv_stack::warp_sub_mv_at(p, mi_row, mi_col, mi_row + y / 4, mi_col + x / 4)))
                     };
-                    let [first, second] = wedge_temporal_allowed_lists(backend, block.compound_blend, width, height, x, y)?;
+                    let [first, second] = allowed(x, y)?;
                     let refs = if first == second { refs } else { refs.only(u8::from(second)) };
                     units.push(1, refs.cell(simd, mvs));
                 }
@@ -393,36 +394,16 @@ inter_fns! {
             Ok(())
         })
     };
-    fn wedge_temporal_allowed_lists(backend: splot_core::simd::SimdBackend, blend: mc::CompoundBlend, luma_w: usize, luma_h: usize, x: usize, y: usize) -> Result<[bool; 2]> => match blend {
-        mc::CompoundBlend::Wedge { index, sign } => wedge_dominant_lists(backend, luma_w, luma_h, (index, sign), x, y),
-        _ => Ok([true; 2]),
-    };
-    #[cold]
-    #[inline(never)]
-    fn wedge_dominant_lists(backend: splot_core::simd::SimdBackend, luma_width: usize, luma_height: usize, (index, sign): (u8, bool), x: usize, y: usize) -> Result<[bool; 2]> => {
-        use fearless_simd::{prelude::*, u8x16, u8x32};
-        let unit = wedge_mask_unit(luma_width, luma_height, (usize::from(index), sign), (x, y))?;
-        let dominant = splot_core::with_simd!(backend, simd => {
-            if cfg!(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "popcnt")) {
-                let mut counts = [0; 2];
-                for lanes in unit.as_chunks::<32>().0 {
-                    let mask = u8x32::load_array_ref(simd, lanes);
-                    counts[0] += mask.simd_gt(u8x32::splat(simd, 60)).to_bitmask().count_ones() as u8;
-                    counts[1] += mask.simd_lt(u8x32::splat(simd, 4)).to_bitmask().count_ones() as u8;
-                }
-                counts
-            } else {
-                let (one, zero) = (u8x16::splat(simd, 1), u8x16::splat(simd, 0));
-                let (mut first, mut second) = (zero, zero);
-                for lanes in unit.as_chunks::<16>().0 {
-                    let mask = u8x16::load_array_ref(simd, lanes);
-                    first += mask.saturating_sub(u8x16::splat(simd, 60)).min(one);
-                    second += u8x16::splat(simd, 4).saturating_sub(mask).min(one);
-                }
-                [first.reduce_sum(), second.reduce_sum()]
-            }
-        });
-        Ok(if dominant[0] >= 60 { [true, false] } else if dominant[1] >= 60 { [false, true] } else { [true; 2] })
+    fn wedge_lists(blend: mc::CompoundBlend, w: usize, h: usize) -> impl Fn(usize, usize) -> Result<[bool; 2]> => {
+        let bounds = match blend {
+            mc::CompoundBlend::Wedge { index, sign } => Some(wedge_unit_bounds(w, h, usize::from(index), sign)),
+            _ => None,
+        };
+        move |x, y| {
+            let Some(unit) = &bounds else { return Ok([true; 2]); };
+            let [low, high] = unit.as_ref().map_err(|&err| err)?(x, y)?;
+            Ok([high >= 4, low <= 60])
+        }
     };
     pub(super) fn decode_skip_mode_inter_block(
         work_unit: &mut DecodeTileWorkUnit, symbols: &mut SymbolDecoder<'_>, sink: &mut super::InterLeafSink<'_>,
@@ -645,8 +626,7 @@ fn kernel_timing_wedge() {
     use std::hint::black_box;
 
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    let backend = resolved.without_avx512();
-    let id = format!("wedge.dominance.mask-scan.{}", backend.kind());
+    let id = "wedge.dominance.fifth-weight";
     let mut seen = [false; 3];
     for index in 0..68u8 {
         for (x, y) in [(0, 0), (8, 0), (0, 8), (8, 8)] {
@@ -682,19 +662,18 @@ fn kernel_timing_wedge() {
                 workload_id: &label,
                 descriptor: &descriptor,
                 input_fingerprint: fingerprint(mask),
-                implementation: &id,
-                source: KernelSource::Composite,
+                implementation: id,
+                source: KernelSource::Control,
                 requested_policy: policy.as_str(),
                 resolved_backend: resolved.name(),
                 production_dispatch: true,
             };
+            let blend = mc::CompoundBlend::Wedge { index, sign: false };
             checked_case(
                 &label,
                 &fixture,
                 &mut (),
-                |()| {
-                    wedge_dominant_lists(backend, 16, 16, black_box((index, false)), x, y).unwrap()
-                },
+                |()| wedge_lists(black_box(blend), 16, 16)(x, y).unwrap(),
                 |(), got| assert_eq!(got, expected, "{label}"),
             );
         }

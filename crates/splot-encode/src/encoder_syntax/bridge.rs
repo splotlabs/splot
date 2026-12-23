@@ -281,7 +281,7 @@ mod tests {
             let key_frame = patterned_u16_frame(320, 200, bit_depth, pixel_format);
             refs.update(
                 &key_core,
-                key_frame,
+                SharedFrame::new(key_frame),
                 &start,
                 &[tile],
                 &[],

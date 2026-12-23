@@ -20,7 +20,7 @@ use splot_recon::{BitDepth, PixelFormat};
 use super::*;
 use crate::preset::Preset;
 use crate::test_support::{
-    FrameLayout, assert_same_samples, avm_decode_segments, avm_decoder, decode, raw_bytes,
+    FrameLayout, assert_same_samples, avm_decode_segments, avm_decoder, decode, recon_bytes,
 };
 
 fn segment_config(
@@ -72,10 +72,6 @@ fn synthetic_frame(cfg: &Config, pts: u64) -> SourceFrame {
     SourceFrame::new(cfg, pts, planes).unwrap()
 }
 
-fn recon_raw_bytes(frame: &CodedFrame, bit_depth: BitDepth) -> Vec<u8> {
-    raw_bytes(frame.recon.iter().map(Vec::as_slice), bit_depth)
-}
-
 struct RecordingCoder {
     coder: IntraFrameCoder,
     bit_depth: BitDepth,
@@ -90,7 +86,7 @@ impl FrameCoder for RecordingCoder {
                 self.recons
                     .lock()
                     .unwrap()
-                    .insert(plan.display_index, recon_raw_bytes(frame, self.bit_depth));
+                    .insert(plan.display_index, recon_bytes(frame, self.bit_depth));
             }
         }
         Ok(coded)

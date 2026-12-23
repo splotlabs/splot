@@ -184,7 +184,6 @@ const WEDGE_CODEBOOK: [u16; MAX_WEDGE_TYPES] = [
     0o2254, 0o2264, 0o2274, 0o2354, 0o2364, 0o2374,
 ];
 
-#[inline]
 const fn decode_wedge_entry(p: u16) -> (usize, usize, usize) {
     ((p >> 6) as usize, ((p >> 3) & 7) as usize, (p & 7) as usize)
 }
@@ -202,22 +201,15 @@ pub enum InterIntraMode {
     Smooth,
 }
 
-fn wedge_boundary_index(lw: usize, lh: usize) -> usize {
-    usize::from(!(lw <= 16 && lh <= 16))
-}
-
 const fn master_weight(bnd: usize, dir: usize, col: usize, row: usize) -> u16 {
     let (px, py) = (
         2 * col as i32 + 1 - MASK_MASTER_SIZE as i32,
         2 * row as i32 + 1 - MASK_MASTER_SIZE as i32,
     );
     let dist = px * (WEDGE_COS_LUT[dir] as i32 >> bnd) + py * (WEDGE_SIN_LUT[dir] as i32 >> bnd);
-    let wt = if dist >= 0 {
-        POS_DIST_2_BLD_WEIGHT[if dist < 127 { dist as usize } else { 127 }]
-    } else {
-        16 - POS_DIST_2_BLD_WEIGHT[if dist > -127 { (-dist) as usize } else { 127 }]
-    };
-    wt << 2
+    let d = dist.unsigned_abs() as usize;
+    let w = POS_DIST_2_BLD_WEIGHT[if d < 127 { d } else { 127 }];
+    (if dist >= 0 { w } else { 16 - w }) << 2
 }
 
 const fn master_masks<const LEN: usize>(bnd: usize, first_row: usize) -> [[u8; LEN]; WEDGE_ANGLES] {
@@ -225,12 +217,8 @@ const fn master_masks<const LEN: usize>(bnd: usize, first_row: usize) -> [[u8; L
     while ang < WEDGE_ANGLES {
         let mut i = 0;
         while i < LEN {
-            masks[ang][i] = master_weight(
-                bnd,
-                ang,
-                i % MASK_MASTER_SIZE,
-                first_row + i / MASK_MASTER_SIZE,
-            ) as u8;
+            let (x, y) = (i % MASK_MASTER_SIZE, first_row + i / MASK_MASTER_SIZE);
+            masks[ang][i] = master_weight(bnd, ang, x, y) as u8;
             i += 1;
         }
         ang += 1;
@@ -241,51 +229,58 @@ static SHARP_MASKS: [[u8; 32 * MASK_MASTER_SIZE]; WEDGE_ANGLES] =
     master_masks(0, SHARP_MASK_FIRST_ROW);
 static SMOOTH_MASKS: [[u8; MASK_MASTER_SIZE * MASK_MASTER_SIZE]; WEDGE_ANGLES] = master_masks(1, 0);
 
-fn wedge_mask_window(lw: usize, lh: usize, idx: usize, sign: bool) -> Result<&'static [u8]> {
-    let (dir, xo, yo) = decode_wedge_entry(
-        *WEDGE_CODEBOOK
-            .get(idx)
-            .ok_or(ovf("interintra wedge index"))?,
-    );
+fn wedge_window(lw: usize, lh: usize, idx: usize, sign: bool) -> Result<(&'static [u8], usize)> {
+    let bad_index = ovf("interintra wedge index");
+    let (dir, xo, yo) = decode_wedge_entry(*WEDGE_CODEBOOK.get(idx).ok_or(bad_index)?);
     let dir = (dir + usize::from(sign) * WEDGE_ANGLES / 2) % WEDGE_ANGLES;
     let start = |off: usize, sz: usize| {
         (MASK_MASTER_SIZE / 2)
-            .checked_sub((off * sz) >> 3)
-            .filter(|&s| s + sz <= MASK_MASTER_SIZE)
+            .checked_sub(off.saturating_mul(sz) >> 3)
+            .filter(|&s| sz <= MASK_MASTER_SIZE - s)
             .ok_or(ovf("wedge mask block size"))
     };
     let (row, col) = (start(yo, lh)?, start(xo, lw)?);
-    let (master, row): (&[u8], _) = if wedge_boundary_index(lw, lh) == 0 {
-        (
-            &SHARP_MASKS[dir],
-            row.checked_sub(SHARP_MASK_FIRST_ROW)
-                .ok_or(ovf("sharp wedge mask row"))?,
-        )
+    let (master, row): (&[u8], _) = if lw <= 16 && lh <= 16 {
+        (&SHARP_MASKS[dir], row - SHARP_MASK_FIRST_ROW)
     } else {
         (&SMOOTH_MASKS[dir], row)
     };
     let base = row * MASK_MASTER_SIZE + col;
-    Ok(master
-        .get(base..base + lh.saturating_sub(1) * MASK_MASTER_SIZE + lw)
-        .unwrap_or_default())
+    let len = lh.saturating_sub(1) * MASK_MASTER_SIZE + lw;
+    Ok((&master[base..base + len], dir))
 }
 
 crate::pub_getters! {
     "The strided § 7.13.3.27 wedge mask slice and row stride of a `luma_width x luma_height` block."
-    fn wedge_mask_strided(lw: usize, lh: usize, idx: usize, sign: bool) -> Result<(&'static [u8], usize)> => Ok((wedge_mask_window(lw, lh, idx, sign)?, MASK_MASTER_SIZE));
+    fn wedge_mask_strided(lw: usize, lh: usize, idx: usize, sign: bool) -> Result<(&'static [u8], usize)> => Ok((wedge_window(lw, lh, idx, sign)?.0, MASK_MASTER_SIZE));
     "The rows of the § 7.13.3.27 wedge mask of a `luma_width x luma_height` block."
-    fn wedge_mask_rows(lw: usize, lh: usize, idx: usize, sign: bool) -> Result<impl Iterator<Item = &'static [u8]>> => Ok(wedge_mask_window(lw, lh, idx, sign)?.chunks(MASK_MASTER_SIZE).take(lh).map(move |row| row.get(..lw).unwrap_or_default()));
+    fn wedge_mask_rows(lw: usize, lh: usize, idx: usize, sign: bool) -> Result<impl Iterator<Item = &'static [u8]>> => Ok(wedge_window(lw, lh, idx, sign)?.0.chunks(MASK_MASTER_SIZE).take(lh).map(move |row| row.get(..lw).unwrap_or_default()));
     "The 8x8 unit at luma `(x, y)` of the § 7.13.3.27 wedge mask of a `luma_width x luma_height` block."
     fn wedge_mask_unit(lw: usize, lh: usize, (idx, sign): (usize, bool), (x, y): (usize, usize)) -> Result<[u8; 64]> => {
-        let (win, err) = (wedge_mask_window(lw, lh, idx, sign)?, ovf("wedge mask unit position"));
-        if x + 8 > lw || y + 8 > lh { return Err(err); }
+        let (win, err) = (wedge_window(lw, lh, idx, sign)?.0, ovf("wedge mask unit position"));
+        if x.saturating_add(8) > lw || y.saturating_add(8) > lh { return Err(err); }
         let mut unit = [0; 64];
         for (row, lanes) in unit.as_chunks_mut::<8>().0.iter_mut().enumerate() { *lanes = *win.get((y + row) * MASK_MASTER_SIZE + x..).and_then(<[u8]>::first_chunk).ok_or(err)?; }
         Ok(unit)
     };
+    "The fifth lowest and fifth highest weights at an 8x8 luma offset. The mask is monotone along its normal, so two fixed positions per direction suffice."
+    fn wedge_unit_bounds(lw: usize, lh: usize, idx: usize, sign: bool) -> Result<impl Fn(usize, usize) -> Result<[u8; 2]>> => {
+        let (win, dir) = wedge_window(lw, lh, idx, sign)?;
+        let (a, b) = (WEDGE_COS_LUT[dir], WEDGE_SIN_LUT[dir]);
+        let fifth = |x: i8, y: i8| {
+            let d = usize::from(y != 0 && 2 * x.abs() >= y.abs());
+            if x < 0 { 7 - d } else { d }
+        };
+        let low = fifth(b, a) * MASK_MASTER_SIZE + fifth(a, b);
+        Ok(move |x: usize, y: usize| {
+            if x.saturating_add(8) > lw || y.saturating_add(8) > lh { return Err(ovf("wedge mask unit position")); }
+            let start = y * MASK_MASTER_SIZE + x;
+            Ok([win[start + low], win[start + 7 * (MASK_MASTER_SIZE + 1) - low]])
+        })
+    };
     "Writes the § 7.13.3.30 subsampled wedge mask of a `luma` block into packed `mask` using `backend`."
     fn wedge_mask_into_with(be: SimdBackend, mask: &mut [u8], (wid, hgt): (usize, usize), (lw, lh): (usize, usize), (idx, sign): (usize, bool), (sx, sy): (u32, u32)) -> Result<()> => {
-        let (win, sy) = (wedge_mask_window(lw, lh, idx, sign)?, if sx == 0 { 0 } else { sy });
+        let (win, sy) = (wedge_window(lw, lh, idx, sign)?.0, if sx == 0 { 0 } else { sy });
         let fits = wid > 0 && (wid << sx) <= lw && (hgt << sy) <= lh && (sx == 0 || wid.is_multiple_of(4));
         let mask = mask.get_mut(..wid * hgt).filter(|_| fits).ok_or(ovf("wedge plane mask size"))?;
         if sx == 0 {
@@ -328,7 +323,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
             let (wid, hgt) = (sz.width(), sz.height());
             if sx == 0 {
                 if wid > lw || hgt > lh { return Err(ovf("interintra wedge mask size")); }
-                let win = wedge_mask_window(lw, lh, idx, false)?;
+                let (win, _) = wedge_window(lw, lh, idx, false)?;
                 return target.blend_interintra_block(be, rc, wid, intra, (win, MASK_MASTER_SIZE, None), win.chunks(MASK_MASTER_SIZE).map(|row| (row, 0)));
             }
             let area = wid * hgt;
@@ -698,7 +693,7 @@ mod tests {
         for dy in 0..=sy as usize {
             for dx in 0..=sx as usize {
                 let base = master_weight(
-                    wedge_boundary_index(lw, lh),
+                    usize::from(lw > 16 || lh > 16),
                     dir,
                     MASK_MASTER_SIZE / 2 + (x << sx) + dx - ((xo * lw) >> 3),
                     MASK_MASTER_SIZE / 2 + (y << sy) + dy - ((yo * lh) >> 3),

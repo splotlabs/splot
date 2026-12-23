@@ -9,6 +9,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::encoder::{CodedFrame, FrameCoder};
+use crate::frame::visible_planes;
 use crate::gop::{GopFrame, GopPlanner, GopStep};
 use crate::intra_frame::IntraFrameCoder;
 use crate::preset::{PRESETS, PresetParams};
@@ -18,7 +19,9 @@ use splot_core::headers::frame::FrameSize;
 use splot_core::types::{ExtendedLayerId, ObuType};
 use splot_decode::{DecodeContext, DecodeOptions, DecodeRuntimeConfig, OperatingPointSelection};
 use splot_parallel::ThreadCount;
-use splot_recon::BitDepth;
+use splot_recon::{
+    BitDepth, DecodedFrame, DecodedFrameInfo, FramePlanes, OutputIndex, Plane, PlaneRect, PlaneSize,
+};
 
 /// Values of presets 6 to 10 that keep the tools and searches those rows give
 /// up for speed, so that a test of one tool can start from a fast row.
@@ -236,7 +239,7 @@ impl FrameCoder for LayeredRecording {
     fn encode_wave(&self, wave: &[(&SourceFrame, GopFrame, u16)]) -> Result<Vec<CodedFrame>> {
         let coded = self.coder.encode_wave(wave)?;
         for ((_, plan, _), frame) in wave.iter().zip(&coded) {
-            let recon = raw_bytes(frame.recon.iter().map(Vec::as_slice), self.bit_depth);
+            let recon = recon_bytes(frame, self.bit_depth);
             self.recons
                 .lock()
                 .unwrap()
@@ -461,10 +464,7 @@ pub(crate) fn encode_ippp_with_recon(
             .pop()
             .unwrap();
         coder.commit(&mut coded).unwrap();
-        recons.push(raw_bytes(
-            coded.recon.iter().map(Vec::as_slice),
-            config.bit_depth,
-        ));
+        recons.push(recon_bytes(&coded, config.bit_depth));
         units.push(if bridges.is_empty() {
             coded.temporal_unit
         } else {
@@ -839,4 +839,32 @@ impl Rng {
         self.0 ^= self.0 >> 27;
         self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) % n
     }
+}
+
+/// The visible samples of the reconstruction of `coded` as raw output bytes.
+pub(crate) fn recon_bytes(coded: &CodedFrame, bit_depth: BitDepth) -> Vec<u8> {
+    raw_bytes(
+        visible_planes(&coded.recon).iter().map(Vec::as_slice),
+        bit_depth,
+    )
+}
+
+/// The frame of `width` columns with the packed visible planes `[y, u, v]`.
+pub(crate) fn decoded_frame(
+    bit_depth: BitDepth,
+    chroma: PixelFormat,
+    width: usize,
+    [y, u, v]: [Vec<u16>; 3],
+) -> DecodedFrame<u16> {
+    let luma = PlaneSize::new(width, y.len() / width).unwrap();
+    let plane = |size: PlaneSize, samples: Vec<u16>| {
+        let rect = PlaneRect::new(0, 0, size.width(), size.height()).unwrap();
+        Plane::from_vec(size, size.width(), rect, samples).unwrap()
+    };
+    let size = chroma.chroma_size(luma).unwrap();
+    let [u, v] = [u, v].map(|samples| size.map(|size| plane(size, samples)));
+    let rect = PlaneRect::new(0, 0, luma.width(), luma.height()).unwrap();
+    let info = DecodedFrameInfo::new(OutputIndex::new(0), bit_depth, chroma, luma, rect).unwrap();
+    let planes = FramePlanes::new(plane(luma, y), u, v);
+    DecodedFrame::try_new(crate::test_simd_backend(), info, planes).unwrap()
 }

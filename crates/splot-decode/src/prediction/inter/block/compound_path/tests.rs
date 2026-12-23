@@ -122,7 +122,7 @@ test_fns! {
     fn wedge_temporal_storage_keeps_only_a_dominant_reference() {
         let blend = Blend::Wedge { index: 0, sign: false };
         for (x, y, exp) in [(0, 0, [false, true]), (56, 0, [true, false]), (32, 24, [true, true])] {
-            assert_eq!(crate::test_support::with_auto_backend!(b => wedge_temporal_allowed_lists(b, blend, 64, 64, x, y)).unwrap(), exp);
+            assert_eq!(wedge_lists(blend, 64, 64)(x, y).unwrap(), exp);
         }
     }
     fn compound_opfl_near_near_uses_one_paired_drl_idx() {
@@ -296,21 +296,20 @@ test_fns! {
         for (width, height) in sides.into_iter().flat_map(|w| sides.map(|h| (w, h))) {
             for (index, sign) in (0..68u8).flat_map(|i| [(i, false), (i, true)]) {
                 for (x, y) in (0..height).step_by(8).flat_map(|y| (0..width).step_by(8).map(move |x| (x, y))) {
-                    let mut dominant = [0usize; 2];
-                    for row in splot_recon::wedge_mask_rows(width, height, usize::from(index), sign).unwrap().skip(y).take(8) {
-                        for &mask in &row[x..x + 8] {
-                            dominant[0] += usize::from(mask > 60);
-                            dominant[1] += usize::from(mask < 4);
-                        }
-                    }
-                    let want = if dominant[0] >= 60 { [true, false] } else if dominant[1] >= 60 { [false, true] } else { [true; 2] };
-                    let got = crate::test_support::with_auto_backend!(b => wedge_dominant_lists(b, width, height, (index, sign), x, y)).unwrap();
+                    let idx = usize::from(index);
+                    let mut unit = splot_recon::wedge_mask_unit(width, height, (idx, sign), (x, y)).unwrap();
+                    let rows = splot_recon::wedge_mask_rows(width, height, idx, sign).unwrap().skip(y);
+                    for (dst, row) in unit.chunks_exact(8).zip(rows) { assert_eq!(dst, &row[x..x + 8]); }
+                    let want = if unit.iter().filter(|&&m| m > 60).count() >= 60 { [true, false] } else if unit.iter().filter(|&&m| m < 4).count() >= 60 { [false, true] } else { [true; 2] };
+                    unit.sort_unstable();
+                    assert_eq!(wedge_unit_bounds(width, height, idx, sign).unwrap()(x, y).unwrap(), [unit[4], unit[59]]);
+                    let got = wedge_lists(Blend::Wedge { index, sign }, width, height)(x, y).unwrap();
                     assert_eq!(got, want, "{width}x{height} {index} {sign} {x},{y}");
                     seen[usize::from(got[0]) + 2 * usize::from(got[1]) - 1] += 1;
                 }
             }
         }
         assert!(seen.iter().all(|&c| c > 0));
-        assert!(crate::test_support::with_auto_backend!(b => wedge_dominant_lists(b, 8, 8, (0, false), 8, 0)).is_err());
+        assert!(wedge_lists(Blend::Wedge { index: 0, sign: false }, 8, 8)(8, 0).is_err());
     }
 }

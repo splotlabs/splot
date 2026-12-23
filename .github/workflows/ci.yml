@@ -200,9 +200,6 @@ jobs:
       - name: Test encoder documentation
         run: cargo test -p splot-encode --doc --locked
 
-      - name: Check search accounting and packet equality
-        run: cargo test -p splot-encode --locked --lib --features search-observer study::tests
-
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: encoder-tests
