@@ -27,7 +27,7 @@ use splot_recon::{
 use super::intra_plan::GeneralIntraResidualPlan;
 use super::palette::{Palette, PlannedPalette, unit_map};
 use super::{
-    EncoderSyntaxError, IntraMode, IntraTileSyntax, Ist, LeafBlock, Result, TileEnd,
+    CodedSample, EncoderSyntaxError, IntraMode, IntraTileSyntax, Ist, LeafBlock, Result, TileEnd,
     TransformBlock, TxPartition, coefficient_scan, rule, tx_log2,
 };
 use splot_decode::codec_shared::filters::wienerns_lr::intrabc_records::frame_allows_intrabc;
@@ -929,20 +929,15 @@ impl IntraTileSyntax {
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError::Rule`] if the frame does not freeze.
-    pub fn finish(self) -> Result<(DecodedFrame<u16>, TileEnd)> {
+    pub fn finish(self) -> Result<(DecodedFrame<CodedSample>, TileEnd)> {
         let motion = self
             .inter
             .as_ref()
             .map(|inter| inter.tile.temporal_records(self.backend))
             .unwrap_or_default();
         let segment_ids = self.segments.map(|segments| segments.ids);
-        let frame = self
-            .samples
-            .workspace
-            .freeze(self.backend)
-            .map_err(rule("frame"))?;
         Ok((
-            frame,
+            self.samples.freeze()?,
             TileEnd {
                 cdfs: self.cdfs,
                 motion,

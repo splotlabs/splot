@@ -15,13 +15,14 @@ use super::{CodedSample, TileSamples};
 
 type Result<T> = core::result::Result<T, GeneralIntraResidualError>;
 
-/// The frame, the `qindex` and the neighbour facts of the leaf of a unit.
-pub(in crate::encoder_syntax) type UnitContext =
-    (FrameTileCtx, (u32, IntraEdgeCtx, LumaTransformTypeContext));
+/// The `qindex` of a leaf and the facts of its neighbours.
+pub(in crate::encoder_syntax) type LeafContext = (u32, IntraEdgeCtx, LumaTransformTypeContext);
 
 impl<T: ReconSample> TileSamples<T> {
-    fn step(&mut self, context: UnitContext) -> ReconStep<'_, T> {
-        let (frame, (qindex, intra_edge, luma_context)) = context;
+    fn step(
+        &mut self,
+        (frame, (qindex, intra_edge, luma_context)): (FrameTileCtx, LeafContext),
+    ) -> ReconStep<'_, T> {
         ReconStep {
             backend: self.backend,
             frame,
@@ -41,7 +42,7 @@ impl TileSamples<CodedSample> {
     pub(in crate::encoder_syntax) fn reconstruct_unit(
         &mut self,
         plan: &ResidualPlanePlan,
-        context: UnitContext,
+        context: (FrameTileCtx, LeafContext),
         block_decoded: &TileBlockDecodedState,
         block: CoeffBlock<'_>,
         palette_map: Option<&[u8]>,
@@ -54,7 +55,7 @@ impl TileSamples<CodedSample> {
     pub(in crate::encoder_syntax) fn reconstruct_chroma_pair(
         &mut self,
         plan: &ResidualPlanePlan,
-        context: UnitContext,
+        context: (FrameTileCtx, LeafContext),
         block_decoded: &TileBlockDecodedState,
         pair: [CoeffBlock<'_>; 2],
     ) -> Result<()> {

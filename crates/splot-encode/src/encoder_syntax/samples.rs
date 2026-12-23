@@ -13,6 +13,7 @@ mod references;
 mod saved;
 
 pub(crate) use compound::{CompoundBound, CompoundQuery};
+pub(super) use reconstruct::LeafContext;
 pub(super) use references::Lists;
 pub(super) use saved::SavedSamples;
 
@@ -25,8 +26,8 @@ use splot_decode::codec_shared::pipeline::general_intra::GeneralIntraReconScratc
 use splot_decode::codec_shared::prediction::inter::InterReferenceState;
 use splot_decode::codec_shared::prediction::inter::block::interintra::InterIntraScratch;
 use splot_recon::{
-    BitDepth, CurrentFrameWorkspace, DecodedFrameInfo, OutputIndex, PixelFormat, PlaneRect,
-    PlaneSize, ReconSample,
+    BitDepth, CurrentFrameWorkspace, DecodedFrame, DecodedFrameInfo, OutputIndex, PixelFormat,
+    PlaneRect, PlaneSize, ReconSample,
 };
 
 use super::intra::plane_id;
@@ -97,6 +98,11 @@ impl<T: ReconSample> TileSamples<T> {
             compound: compound::CompoundScratch::default(),
             source: None,
         })
+    }
+
+    /// The reconstruction as a decoded frame.
+    pub(super) fn freeze(self) -> Result<DecodedFrame<T>> {
+        self.workspace.freeze(self.backend).map_err(rule("frame"))
     }
 
     /// Measures the following blocks against `source`.

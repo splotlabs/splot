@@ -5,19 +5,18 @@
 
 use splot_recon::PlaneId;
 
-use splot_decode::codec_shared::prediction::intra_edge::IntraEdgeCtx;
 use splot_decode::codec_shared::residual::pipeline::{
     ResidualPlanError, ResidualPlanInput, ResidualPlanePlan,
 };
 use splot_decode::codec_shared::tile::block_context::{BlockCtx, FrameTileCtx};
 use splot_decode::codec_shared::tile_payload::{
-    CoeffBlock, GeneralIntraResidualError, IntraIstSyntax, LumaCoeffBlock,
-    LumaTransformTypeContext, LumaTxPartition, PositionedLumaCoeffBlock, TileBlockDecodedState,
-    TransformTool, luma_partition_record_fills_block, luma_transform_record_starts_in_frame,
+    CoeffBlock, GeneralIntraResidualError, IntraIstSyntax, LumaCoeffBlock, LumaTxPartition,
+    PositionedLumaCoeffBlock, TileBlockDecodedState, TransformTool,
+    luma_partition_record_fills_block, luma_transform_record_starts_in_frame,
     luma_transform_records_for_partition,
 };
 
-use super::samples::TileSamples;
+use super::samples::{LeafContext, TileSamples};
 
 const TX_4X4: usize = 0;
 /// Transform units of the largest block: three planes of its sixteen 64x64 chunks.
@@ -96,7 +95,7 @@ impl GeneralIntraResidualPlan {
         (plane_tx_type, lossless, use_tcq, intra_ist): (usize, bool, bool, Option<IntraIstSyntax>),
         palette_map: Option<&[u8]>,
         block_decoded: &TileBlockDecodedState,
-        leaf: (u32, IntraEdgeCtx, LumaTransformTypeContext),
+        leaf: LeafContext,
     ) -> core::result::Result<(), GeneralIntraResidualError> {
         let (plane, coeffs) = self.unit_coeffs(
             (index, quant, eob),
@@ -125,7 +124,7 @@ impl GeneralIntraResidualPlan {
         [u, v]: [(usize, &[i32], usize); 2],
         (plane_tx_type, cctx_type): (usize, usize),
         block_decoded: &TileBlockDecodedState,
-        leaf: (u32, IntraEdgeCtx, LumaTransformTypeContext),
+        leaf: LeafContext,
     ) -> core::result::Result<(), GeneralIntraResidualError> {
         let block = |unit, tool| {
             self.unit_coeffs(
