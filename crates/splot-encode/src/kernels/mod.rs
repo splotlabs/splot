@@ -724,6 +724,7 @@ define_encoder_kernels! {
 
     /// The SADs of `src` against the blocks of `pred` at each of the
     /// `out.len()` horizontal offsets `0, 1, ..` ([`distortion::sad_row_simd`]).
+    /// Each row of `pred` holds `out.len() - 1` samples past the block.
     fn sad_row<A, B>(
         src: &[A],
         src_stride: usize,
@@ -956,19 +957,31 @@ fn test_samples(len: usize, bits: u32, seed: u32) -> Vec<u16> {
         .collect()
 }
 
-/// Groups of `N` rows of `len` samples of 8 bits for `u8` and 10 for `u16`:
-/// random rows, then all rows of only the least or the greatest sample.
+/// [`test_samples`] of 8 bits for `u8` and of 10 for `u16`.
+#[cfg(test)]
+fn samples<T: ReconSample>(len: usize, seed: u32) -> Vec<T> {
+    let bits = if T::MAX_VALUE == 255 { 8 } else { 10 };
+    let samples = test_samples(len, bits, seed).into_iter();
+    samples.map(|x| T::try_from_u16(x).unwrap()).collect()
+}
+
+/// Groups of `N` rows of `len` [`samples`]: random rows, then all rows of only
+/// the least or the greatest sample.
 #[cfg(test)]
 fn test_rows<T: ReconSample, const N: usize>(len: usize) -> Vec<[Vec<T>; N]> {
-    let bits = if T::MAX_VALUE == 255 { 8 } else { 10 };
-    let row = |samples: Vec<u16>| -> Vec<T> {
-        let samples = samples.into_iter();
-        samples.map(|x| T::try_from_u16(x).unwrap()).collect()
-    };
-    let random = (0..4)
-        .map(|seed| core::array::from_fn(|i| row(test_samples(len, bits, (seed * N + i) as u32))));
+    let random = (0..4).map(|seed| core::array::from_fn(|i| samples(len, (seed * N + i) as u32)));
+    let greatest = T::try_from_u16(T::MAX_VALUE.min(1023)).unwrap();
     let extremes = (0..1usize << N).map(|max| {
-        core::array::from_fn(|i| row(vec![(max >> i & 1) as u16 * ((1 << bits) - 1); len]))
+        core::array::from_fn(|i| {
+            vec![
+                if max >> i & 1 == 1 {
+                    greatest
+                } else {
+                    T::default()
+                };
+                len
+            ]
+        })
     });
     random.chain(extremes).collect()
 }

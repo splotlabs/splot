@@ -296,10 +296,7 @@ pub(super) fn load8<S: Simd, T: ReconSample>(simd: S, row: &[T]) -> u16x8<S> {
     if let Some(words) = T::u16_slice(row) {
         return u16x8::from_slice(simd, &words[..8]);
     }
-    let bytes = T::u8_slice(row)
-        .and_then(|r| r.first_chunk())
-        .copied()
-        .unwrap_or_default();
+    let bytes = T::u8_slice(row).unwrap_or_default().as_chunks().0[0];
     u64x2::load_array(simd, [u64::from_le_bytes(bytes), 0])
         .bitcast::<u8x16<_>>()
         .widen()
