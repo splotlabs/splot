@@ -82,7 +82,7 @@ pub(super) fn load4x4<S: Simd, T: ReconSample>(simd: S, rows: [&[T; 4]; 4]) -> u
     reason = "its checks fold into those of the caller"
 )]
 #[inline(always)]
-fn rows4x4<T>(samples: &[T], stride: usize) -> [&[T; 4]; 4] {
+pub(super) fn rows4x4<T>(samples: &[T], stride: usize) -> [&[T; 4]; 4] {
     core::array::from_fn(
         #[inline(always)]
         |i| &samples[i * stride..].as_chunks().0[0],
@@ -92,7 +92,7 @@ fn rows4x4<T>(samples: &[T], stride: usize) -> [&[T; 4]; 4] {
 /// Two rows of eight samples.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
-fn load8x2<S: Simd, T: ReconSample>(simd: S, samples: &[T], stride: usize) -> u16x16<S> {
+pub(super) fn load8x2<S: Simd, T: ReconSample>(simd: S, samples: &[T], stride: usize) -> u16x16<S> {
     load8(simd, samples).combine(load8(simd, &samples[stride..]))
 }
 
