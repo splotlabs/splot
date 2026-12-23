@@ -516,7 +516,7 @@ fn a_scroll_after_a_still_page_does_not_swing() {
             encoder.flush().unwrap();
         } else {
             let source = frame(&config, index, 0, 0);
-            let mut page = source.planes().clone().map(|plane| vec![128; plane.len()]);
+            let mut page = source.samples().map(|plane| vec![128; plane.len()]);
             for (at, luma) in page[0].iter_mut().enumerate() {
                 let (x, y) = (at % 192, at / 192 + 20 * index.saturating_sub(60) as usize);
                 let glyph = ((x / 8 * 37 + y / 12 * 101 + 1) as u32).wrapping_mul(2_654_435_761);
