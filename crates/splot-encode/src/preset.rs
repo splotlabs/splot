@@ -1929,7 +1929,7 @@ preset_table! {
         "Number of motion-vector stack entries to test, minus one." [1, 5]
         drl_bits:              [    5,     3,     3,     3,     3,     3,     3,     2,     1,     1,     1],
         "Allow dynamic reference list reordering without its usual constraint. Requires mv_prediction."
-        drl_reorder_always:    [ true,  true,  true, false,  true,  true,  true, false, false, false, false],
+        drl_reorder_always:    [ true,  true,  true, false,  true,  true,  true, false,  true,  true, false],
         "Allow motion trajectory projection. Requires mv_prediction."
         mv_traj:               [ true,  true,  true, false,  true,  true,  true, false, false, false, false],
         "Flags for adaptive motion-vector differences, derived motion-vector sign, and flexible motion-vector precision, in that order."
@@ -1978,7 +1978,7 @@ preset_table! {
         "Quantization matrix mode: 0 off, 1..=3 built-in level bands, 4 user-defined matrices in OBU_QUANTIZATION_MATRIX. Lossless mode requires zero." [0, 4]
         quant_matrices:        [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Temporal interpolated prediction level. Zero disables TIP." [0, 2]
-        tip:                   [    1,     1,     1,     1,     1,     1,     1,     1,     0,     0,     0],
+        tip:                   [    1,     1,     1,     1,     1,     1,     1,     1,     1,     1,     0],
         "Threshold for outputting a TIP prediction, as a percentage. Zero disables TIP output." [0, 200]
         tip_output:            [  100,   100,   100,   100,   100,   100,   100,   100,   100,   100,   100],
         "Extra search for TIP output parameters." [0, 2]

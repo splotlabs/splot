@@ -261,17 +261,16 @@ fn decoder_model_streams_validate_and_decode() {
 }
 #[test]
 fn still_pictures_validate_and_decode() {
-    for (bits, sub) in [(8, YUV420), (10, YUV444)] {
-        let ivf = enc_val(
-            &Tmp::input("y4m", &synthetic_y4m(bits, sub, FRAMES).0),
-            "ivf",
-            "--qp 90 --still",
-        );
+    for (bits, sub, flags) in [
+        (8, YUV420, "--qp 90 --still"),
+        (10, YUV444, "--qp 90 --still"),
+        (8, YUV420, "--bitrate 200 --two-pass --still --limit 3"),
+    ] {
+        let input = Tmp::input("y4m", &synthetic_y4m(bits, sub, FRAMES).0);
+        let ivf = enc_val(&input, "ivf", flags);
         let samples: usize = plane_sizes(sub).iter().map(|(w, h)| w * h).sum();
-        assert_eq!(
-            dec_raw(&ivf, "").len(),
-            samples * if bits == 8 { 1 } else { 2 }
-        );
+        let bytes = samples * if bits == 8 { 1 } else { 2 };
+        assert_eq!(dec_raw(&ivf, "").len(), bytes);
     }
 }
 #[test]
