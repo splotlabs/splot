@@ -58,13 +58,19 @@ fn crf_adds_the_offset_and_clamps() {
 /// the initial model: the controllers meet the target within a few windows.
 #[test]
 fn bitrate_controllers_meet_a_simulated_target() {
-    for cbr in [false, true] {
+    for (cbr, flat) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut control = if cbr {
             Box::new(Cbr::new(200, (500, 250), (30, 1)).unwrap()) as Box<dyn RateController>
         } else {
             Box::new(Vbr::new(200, (30, 1)).unwrap())
         };
         let sizes = simulate(control.as_mut(), 10, |index| {
+            if flat {
+                return FramePlanInfo {
+                    min_complexity: 30_000,
+                    ..plan(index, FrameType::Inter, 0)
+                };
+            }
             let kind = if index % 20 == 0 {
                 FrameType::Key
             } else {
@@ -76,7 +82,7 @@ fn bitrate_controllers_meet_a_simulated_target() {
         let target = 200_000 * 40 / 30;
         assert!(
             total.abs_diff(target) * 20 < target,
-            "cbr {cbr}: {total} vs {target}"
+            "cbr {cbr}, flat {flat}, {total} vs {target}"
         );
         if cbr {
             assert!(
