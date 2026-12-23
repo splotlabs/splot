@@ -1487,7 +1487,7 @@ fn select_first_pass_levels_activates_guidance_when_pd_window_is_off() {
 }
 
 #[test]
-fn screen_fast_partition_retains_preferred_nsq_and_boundary_fallback() {
+fn screen_fast_partition_tries_both_halvings_of_a_square_and_the_preferred_one_of_a_half() {
     use crate::preset::SCREEN_PRESETS;
     use crate::rd::partition::{search_guided, select_first_pass_levels};
     let ctx = crate::preset::PresetContext::default();
@@ -1497,18 +1497,26 @@ fn screen_fast_partition_retains_preferred_nsq_and_boundary_fallback() {
     let levels =
         select_first_pass_levels(None, (&plane, 64), Some((0, 0, 64)), (lambda, 0), (p, ctx))
             .unwrap();
-    let prefer_horz = sized(&[((6, 6), 500), ((6, 5), 10), ((5, 5), 100), ((5, 6), 200)]);
+    let prefer_horz = sized(&[
+        ((6, 6), 5000),
+        ((6, 5), 1000),
+        ((5, 5), 100),
+        ((5, 6), 1000),
+        ((6, 4), 10),
+        ((4, 6), 10),
+    ]);
     let mut coder = Synthetic::new(64, &prefer_horz);
+    coder.binary_only = true;
     coder.nsq = Some(Partition::Horz);
     search_guided(&mut coder, (0, 0, 6, 6), p, unit_lambda(), Some(&levels)).unwrap();
-    assert!(
-        coder.evaluated.contains_key(&(0, 0, 6, 5)),
-        "screen fast_partition=3 should evaluate preferred_nsq HORZ children"
-    );
-    assert!(
-        !coder.evaluated.contains_key(&(0, 0, 5, 6)),
-        "screen fast_partition=3 should still prune non-preferred VERT children"
-    );
+    for (node, tried) in [
+        ((0, 0, 6, 5), true),
+        ((0, 0, 5, 6), true),
+        ((0, 0, 6, 4), true),
+        ((0, 0, 4, 6), false),
+    ] {
+        assert_eq!(coder.evaluated.contains_key(&node), tried, "{node:?}");
+    }
 
     let mut boundary = Synthetic::new(64, &prefer_horz);
     boundary.horz_only.push((0, 0, 6, 6));

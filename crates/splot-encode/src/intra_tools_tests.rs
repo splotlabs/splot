@@ -765,8 +765,8 @@ fn local_intrabc_preset(local: bool, sb_log2: u8) -> &'static PresetParams {
 /// In the first 64 rows of a 256-wide key frame no global-area vector is
 /// valid (§ 6.19.7.12), so its IntraBC leaves there copy from the local
 /// area: some with `intrabc_local`, none without, with 64x64 and 128x128
-/// superblocks. With the local area the search does not replay memoized
-/// trees with IntraBC leaves; it searches their nodes again.
+/// superblocks. With the local area a memoized tree can hold a copy that a
+/// later visit cannot code; the search then searches its node again.
 #[test]
 fn local_intrabc_codes_copies_in_the_first_superblock_row() {
     let intrabc = |choice: &LeafChoice| choice.intrabc.is_some();
@@ -782,13 +782,41 @@ fn local_intrabc_codes_copies_in_the_first_superblock_row() {
     };
     for sb_log2 in [6, 7] {
         assert_eq!(first_row(false, sb_log2), 0, "global only, sb {sb_log2}");
-        crate::mode_decision::SKIPPED_REPLAYS.set(0);
+        crate::rd::partition::REFUSED_REPLAYS.set(0);
         assert!(first_row(true, sb_log2) > 0, "local, sb {sb_log2}");
         assert!(
-            crate::mode_decision::SKIPPED_REPLAYS.get() > 0,
+            crate::rd::partition::REFUSED_REPLAYS.get() > 0,
             "sb {sb_log2}"
         );
     }
+}
+
+/// The last superblock row permutes 8x16 noise cells of the first row: the
+/// two halves of `VERT` are copies, and a half of `HORZ` has none. The rows
+/// vary more than the columns, thus the preferred shape is `HORZ`.
+#[test]
+fn screen_squares_of_tall_copies_code_vert() {
+    let config = config(256, 192, BitDepth::Eight, 5, 90);
+    let noise = |x: usize, y: usize| {
+        let mixed = (x as u32).wrapping_mul(0x9E37_79B1) ^ (y as u32).wrapping_mul(0x85EB_CA77);
+        ((mixed ^ mixed >> 15).wrapping_mul(0xC2B2_AE35) >> 25) as u16 + y as u16 % 16 * 8
+    };
+    let luma = (0..256 * 192).map(|at| match (at % 256, at / 256) {
+        (x, y @ 128..) => {
+            let cell = ((y - 128) / 16 * 32 + x / 8) * 43 % 128;
+            noise(cell % 32 * 8 + x % 8, cell / 32 * 16 + y % 16)
+        }
+        (x, y) => noise(x, y),
+    });
+    let flat = vec![128; 128 * 96];
+    let source = SourceFrame::new(&config, 0, [luma.collect(), flat.clone(), flat]).unwrap();
+    let mut coder =
+        IntraFrameCoder::with_preset(&config, &crate::preset::SCREEN_PRESETS[5]).unwrap();
+    let key = crate::gop::plan(0, config.keyint);
+    let unit = coder.encode_frame(&source, &key, 90).unwrap().temporal_unit;
+    let sizes = super::restriction::block_sizes(&[unit]);
+    let tall = sizes.iter().filter(|&&size| size == (8, 16)).count();
+    assert!(tall > 96, "{tall} blocks for 128 cells");
 }
 
 /// Local-area IntraBC streams decode to the encoder recon in every chroma
