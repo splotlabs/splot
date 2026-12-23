@@ -1145,35 +1145,97 @@ pub(crate) fn satd8x8((src, sa): (&[u8], usize), (pred, sb): (&[u8], usize)) -> 
     super::encode_simd!(simd => satd8x8_kernel(simd, a, b))
 }
 
-/// DC, vertical and horizontal 8×8 intra costs. SATD uses one source transform.
+/// DC, vertical and horizontal over strided 4×4 or 8×8 tiles. Both axes of a
+/// 4×4 tile repeat, scaling SAD and the unnormalised Hadamard cost by four.
+/// Samples are at most 10 bits, so each 8×8 sum is at most 65,472.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn intra_tile<S: Simd, T: ReconSample, const N: usize>(
+    simd: S,
+    (src, stride): (&[T], usize),
+    above: &[T; N],
+    left: &[T; N],
+    dc: Option<u16>,
+    fast: bool,
+) -> [u32; 3] {
+    let load = |s: &[T]| {
+        if N == 8 {
+            load8(simd, s)
+        } else {
+            u16x8::load_array(simd, core::array::from_fn(|i| s[i % N].to_u16()))
+        }
+    };
+    let top = load(above);
+    let side = load(left);
+    let dc = dc.unwrap_or_else(|| {
+        let pairs = (top + side).cast_signed().pairwise_widening_add();
+        (pairs.reduce_sum() as u16 + 8) >> 4
+    });
+    let row = |i: usize| load(&src[i * stride..]);
+    if fast {
+        let mut sums = [u16x16::splat(simd, 0); 3];
+        let dc = u16x16::splat(simd, dc);
+        let vertical = top.combine(top);
+        for (i, &[a, b]) in left.as_chunks::<2>().0.iter().enumerate() {
+            let pair = row(2 * i).combine(row(2 * i + 1));
+            let splat = |v: T| u16x8::splat(simd, v.to_u16());
+            let horizontal = splat(a).combine(splat(b));
+            for (sum, pred) in sums.iter_mut().zip([dc, vertical, horizontal]) {
+                *sum += (pair - pred).cast_signed().unsigned_abs();
+            }
+        }
+        sums.map(|v| v.cast_signed().pairwise_widening_add().reduce_sum() as u32 * (8 / N) as u32)
+    } else {
+        let rows = core::array::from_fn(|i| row(i % N).cast_signed());
+        intra_satds(simd, rows, dc, top, side)
+    }
+}
+
 #[inline]
 pub(crate) fn intra_costs8x8(
-    (src, stride): (&[u8], usize),
+    src: (&[u8], usize),
     above: [u8; 8],
     left: [u8; 8],
     fast: bool,
 ) -> [u32; 3] {
-    super::encode_simd!(simd => {
-        let top = load8(simd, &above);
-        let side = load8(simd, &left);
-        let dc = ((top + side).reduce_sum() + 8) >> 4;
-        let row = |y: usize| load8(simd, &src[y * stride..]);
-        if fast {
-            let mut sums = [u16x16::splat(simd, 0); 3];
-            let dc = u16x16::splat(simd, dc);
-            let vertical = top.combine(top);
-            for (i, &[a, b]) in left.as_chunks::<2>().0.iter().enumerate() {
-                let pair = row(2 * i).combine(row(2 * i + 1));
-                let splat = |value: u8| u16x8::splat(simd, u16::from(value));
-                let horizontal = splat(a).combine(splat(b));
-                for (sum, pred) in sums.iter_mut().zip([dc, vertical, horizontal]) {
-                    *sum += (pair - pred).cast_signed().unsigned_abs();
+    super::encode_simd!(simd => intra_tile(simd, src, &above, &left, None, fast))
+}
+
+/// Costs in IntraMode order for a complete block with one DC value across all tiles.
+#[inline]
+pub(crate) fn intra_costs(
+    src: (&[u16], usize),
+    above: &[u16],
+    left: &[u16],
+    dc: u16,
+    fast: bool,
+) -> [u32; 3] {
+    #[expect(clippy::inline_always, reason = "retain SIMD target features")]
+    #[inline(always)]
+    fn accumulate<S: Simd, const N: usize>(
+        t: S,
+        (src, stride): (&[u16], usize),
+        above: &[u16],
+        left: &[u16],
+        dc: u16,
+        fast: bool,
+    ) -> [u32; 3] {
+        let mut totals = [0; 3];
+        for (y, l) in left.as_chunks::<N>().0.iter().enumerate() {
+            for (x, a) in above.as_chunks::<N>().0.iter().enumerate() {
+                let block = (&src[N * (y * stride + x)..], stride);
+                let costs = intra_tile(t, block, a, l, Some(dc), fast);
+                for (sum, c) in totals.iter_mut().zip(costs) {
+                    *sum += c;
                 }
             }
-            sums.map(|v| u32::from(v.reduce_sum()))
-        } else {
-            intra_satds(simd, core::array::from_fn(|i| row(i).cast_signed()), dc, top, side)
         }
+        totals.map(|v| v / (64 / (N * N)) as u32)
+    }
+    super::encode_simd!(simd => if above.len().min(left.len()) >= 8 {
+        accumulate::<_, 8>(simd, src, above, left, dc, fast)
+    } else {
+        accumulate::<_, 4>(simd, src, above, left, dc, fast)
     })
 }
 
@@ -1206,7 +1268,7 @@ fn intra_satds<S: Simd>(
             (total + pairs.pairwise_dot_product(signs).reduce_sum()) as u32
         })
     };
-    let sum = i32::from(rows[0].reduce_sum());
+    let sum = i32::from(rows[0].cast_unsigned().reduce_sum());
     let dc = (total - sum) as u32 + sum.abs_diff(i32::from(dc) * 64);
     [dc, replace(rows[0], top), replace(row_sums[0], side)]
 }
