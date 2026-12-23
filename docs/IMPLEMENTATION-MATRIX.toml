@@ -4882,7 +4882,7 @@ module = "crates/splot-encode/src/lookahead.rs"
 change_id = "encoder-m4-scene-cut"
 owner = "encoder"
 risk = "low"
-notes = "Encoder strategy. A frame is a scene cut when the sum of its blocks' best of intra and inter cost against the previous frame is at least SCENE_CUT_PERCENT (70) percent of the intra sum, and the frame is not flat. The GOP planner (ENC-MINI-GOP) then ends the mini-GOP before it and codes it as a key frame; keyint counts from the last key frame and stays the maximum interval."
+notes = "Encoder strategy. A frame is a scene cut when the sum of its blocks' best of intra and inter cost against the previous frame is at least SCENE_CUT_PERCENT (70) percent of the intra sum, and the frame is not flat. When the frame after it predicts well from the frame before it, the frame is a flash and not a cut: no key frame starts there and no mini-GOP ends there. The GOP planner (ENC-MINI-GOP) ends the mini-GOP before a cut and codes it as a key frame; keyint counts from the last key frame and stays the maximum interval."
 
 [feature.status]
 mapped = "done"
