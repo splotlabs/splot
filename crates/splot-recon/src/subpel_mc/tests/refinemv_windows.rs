@@ -34,19 +34,16 @@ pub(super) fn scalar_search<T: Copy + Into<u16>>(
     shift: u32,
 ) -> ((i32, i32), bool) {
     let sad = |dx: i32, dy: i32| -> u32 {
-        (0..bh - 4)
-            .step_by(2)
-            .flat_map(|row| {
-                (0..bw - 4).map(move |col| {
-                    let s0 =
-                        wins[0][((2 + dy) as usize + row) * bw + (2 + dx) as usize + col].into();
-                    let s1 =
-                        wins[1][((2 - dy) as usize + row) * bw + (2 - dx) as usize + col].into();
-                    u32::from(s0.abs_diff(s1))
-                })
-            })
-            .sum::<u32>()
-            >> shift
+        let start = |x: i32, y: i32| (2 + y) as usize * bw + (2 + x) as usize;
+        let (a, b) = (start(dx, dy), start(-dx, -dy));
+        let mut total = 0;
+        for row in (0..bh - 4).step_by(2) {
+            for x in 0..bw - 4 {
+                let i = row * bw + x;
+                total += u32::from(wins[0][a + i].into().abs_diff(wins[1][b + i].into()));
+            }
+        }
+        total >> shift
     };
     let (mut best, mut best_sad) = ((0, 0), u32::MAX);
     if allow_center {
@@ -56,7 +53,8 @@ pub(super) fn scalar_search<T: Copy + Into<u16>>(
             return (best, true);
         }
     }
-    for &(dy, dx) in &REFINEMV_NEIGHBORS {
+    for k in (0..12).chain(13..25) {
+        let (dx, dy) = (k % 5 - 2, k / 5 - 2);
         let cur = sad(dx, dy);
         if cur < best_sad {
             (best, best_sad) = ((dx, dy), cur);
@@ -169,19 +167,19 @@ fn refinemv_windows_match_oracle_extremes_and_rejections() {
                 .collect(),
             plane(3, geom, max),
         ];
-        for (ki, p0) in pats.iter().enumerate() {
-            let (p1, sz) = (
-                &pats[(ki + 1) % 4],
-                [[16, 16], [16, 24], [24, 16], [24, 24]][ki],
-            );
-            for at in [[-40, -5], [3, 5], [37 - sz[0] as i32, 29 - sz[1] as i32]] {
-                let place = (sz, at);
-                check::<u16, u16>([p0, p1], geom, place, bd);
-                if bd == BitDepth::Eight {
-                    let [b0, b1] =
-                        [p0, p1].map(|pl| pl.iter().map(|&sv| sv as u8).collect::<Vec<_>>());
-                    check::<u8, u8>([&b0, &b1], geom, place, bd);
-                    check::<u8, u16>([&b0, &b1], geom, place, bd);
+        for p0 in &pats {
+            for p1 in &pats {
+                for sz in [[16, 16], [16, 24], [24, 16], [24, 24]] {
+                    for at in [[-40, -5], [3, 5], [37 - sz[0] as i32, 29 - sz[1] as i32]] {
+                        let place = (sz, at);
+                        check::<u16, u16>([p0, p1], geom, place, bd);
+                        if bd == BitDepth::Eight {
+                            let [b0, b1] = [p0, p1]
+                                .map(|pl| pl.iter().map(|&sv| sv as u8).collect::<Vec<_>>());
+                            check::<u8, u8>([&b0, &b1], geom, place, bd);
+                            check::<u8, u16>([&b0, &b1], geom, place, bd);
+                        }
+                    }
                 }
             }
         }

@@ -11,7 +11,7 @@ use crate::syntax::{SyntaxObserver, SyntaxReader};
 use crate::tile::TileParamsInput;
 use crate::types::{EmbeddedLayerId, TemporalLayerId};
 mod child_configs;
-mod layer_dependency;
+pub(crate) mod layer_dependency;
 mod profile;
 pub use child_configs::{
     CdefOnSkipTxfm, DrlReorder, MAX_REF_FRAMES, SequenceFilterConfig, SequenceInterConfig,

@@ -83,9 +83,9 @@ fn staged_streams_decode_on_any_thread_count() {
 /// 200, recorded from main e20662669 before the staged mode decision and
 /// again for the long-side-first partition order alone and for the snapshot
 /// of the chroma reference block samples, for the Wiener-NS normal
-/// equations on the § 7.20.2 stripe sources, and for the quadrants that both
-/// binary partition paths share.
-const P5_GOLDEN: (usize, u64) = (2799, 0xd200_6d68_2c54_475f);
+/// equations on the § 7.20.2 stripe sources, for the quadrants that both
+/// binary partition paths share, and for the reuse of luma transform types.
+const P5_GOLDEN: (usize, u64) = (2790, 0x05a6_7ef1_55fa_9cac);
 
 /// The p5 row, whose MDS0 budgets are open and whose inter-frame intra
 /// shortlist is `intra_modes`, codes the stream of the unstaged search
@@ -164,8 +164,9 @@ fn mds1_streams_decode_on_any_thread_count() {
 /// 6 with every candidate on a full trial, recorded from main 36451046e with
 /// `full_trials: true` and again for the long-side-first partition order
 /// alone, for the Wiener-NS normal equations on the § 7.20.2 stripe sources,
-/// and for the quadrants that both binary partition paths share.
-const FULL_GOLDEN: (usize, u64) = (2849, 0x5661_0144_ff54_13be);
+/// for the quadrants that both binary partition paths share, and for the reuse
+/// of luma transform types.
+const FULL_GOLDEN: (usize, u64) = (2858, 0xea99_9d08_1a5c_35ff);
 
 /// `full_trials` 255 gives every candidate a full trial: without the `NONE`
 /// breakout it codes the stream of the old `full_trials: true`, and MDS1

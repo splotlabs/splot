@@ -51,7 +51,7 @@ helpers! {
     impl SyntaxObserver for OrderHintObserver {
         fn enter_scope(&mut self, _: ScopeKind) {}
         fn exit_scope(&mut self) {}
-        fn on_field_read(&mut self, f: SyntaxFieldRead) { if f.name == "order_hint_lsb" { self.0 = Some(f.span.start_bit); } }
+        fn on_field_read(&mut self, f: SyntaxFieldRead) { if f.name == "order_hint" { self.0 = Some(f.span.start_bit); } }
         fn on_field_absent(&mut self, _: SyntaxFieldAbsent) {}
         fn on_error(&mut self, _: SyntaxErrorRef<'_>) {}
     }
