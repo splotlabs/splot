@@ -11,14 +11,14 @@ use splot_core::simd::SimdBackend;
 use splot_core::span::ByteOffset;
 use splot_recon::{
     BitDepth, CurrentFrameSurface, CurrentFrameWorkspace, DecodedFrame, FramePlaneSamples,
-    ReconSample,
+    LoopRestorationSource, ReconSample,
 };
 
 use crate::Result;
-use crate::filters::deblock;
 use crate::filters::wienerns_lr::{
     FrameFilterRecords, recon::WienerNsLrReconSink, recon::lr_pipeline_state_error,
 };
+use crate::filters::{bru, deblock, gdf};
 use crate::pipeline::general_intra::ResidualWorkspace;
 use crate::prediction::inter::{self, InterReferenceState, block, mc};
 use crate::residual::pipeline::{ReconStep, ResidualPlanePlan, chroma_pair};
@@ -49,11 +49,11 @@ pub mod tile {
 }
 
 macro_rules! codec_sample {
-    ($(#[$meta:meta])* pub trait CodecSample { $($(#[$doc:meta])* fn $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty => $body:expr;)* }) => {
+    ($(#[$meta:meta])* pub trait CodecSample { $($(#[$doc:meta])* fn $name:ident $([$life:lifetime])? ($($arg:ident: $ty:ty),*) -> $ret:ty => $body:expr;)* }) => {
         $(#[$meta])*
-        pub trait CodecSample: ReconSample { $($(#[$doc])* fn $name($($arg: $ty),*) -> $ret;)* }
-        impl CodecSample for u8 { $(fn $name($($arg: $ty),*) -> $ret { $body })* }
-        impl CodecSample for u16 { $(fn $name($($arg: $ty),*) -> $ret { $body })* }
+        pub trait CodecSample: ReconSample { $($(#[$doc])* fn $name $(<$life>)? ($($arg: $ty),*) -> $ret;)* }
+        impl CodecSample for u8 { $(fn $name $(<$life>)? ($($arg: $ty),*) -> $ret { $body })* }
+        impl CodecSample for u16 { $(fn $name $(<$life>)? ($($arg: $ty),*) -> $ret { $body })* }
     };
 }
 codec_sample! {
@@ -67,6 +67,9 @@ codec_sample! {
         /// Runs only the loop restoration of the frame `core` on the post-CDEF/CCSO samples of `sink`, with the § 7.20.2 rows outside a stripe from `deblocked`.
         fn restore_frame(backend: SimdBackend, sink: WienerNsLrReconSink<Self>, core: FrameHeaderCore, disable_loopfilters_across_tiles: bool, deblocked: &DecodedFrame<Self>) -> Result<DecodedFrame<Self>> =>
             sink.into_restored_frame(backend, core, disable_loopfilters_across_tiles, deblocked).and_then(frozen_frame);
+        /// Adds the GDF error (§ 7.20.5) of each luma sample of one stripe to `output`. `geometry` has the frame width and height, the first row, the height and the stride of the stripe. `cdef` has its samples after CDEF and CCSO with their stride, and `row` gives the source rows outside it.
+        fn add_gdf_errors['a](backend: SimdBackend, core: &FrameHeaderCore, geometry: (usize, usize, usize, usize, usize), cdef: (&'a [Self], usize), output: &mut [Self], grid: Option<&gdf::GdfBlockGrid>, bit_depth: BitDepth, disable_loopfilters_across_tiles: bool, reference: Option<gdf::GdfReferenceContext>, bru_modes: Option<&bru::BruModeMap>, row: &dyn Fn(LoopRestorationSource, usize) -> Option<&'a [Self]>) -> Result<()> =>
+            gdf::apply_stripe(backend, core, geometry, Some(cdef), output, (grid, None), bit_depth, disable_loopfilters_across_tiles, reference, bru_modes, true, row);
         /// Predicts the `TIP_FRAME_AS_OUTPUT` frame `core` (§ 7.10.6) from `reference`.
         fn tip_output(backend: SimdBackend, sequence: &SequenceHeader, core: &FrameHeaderCore, reference: &InterReferenceState<Self>, geometry: inter::FrameDecodeGeometry) -> Result<DecodedFrame<Self>> =>
             block::tip::reconstruct_output(backend, &mut inter::InterDecodeScratch::default(), FramePlaneSamples::default(), sequence, core, reference, geometry, ByteOffset::new(0)).map(|(frame, _)| frame);
