@@ -20,6 +20,8 @@ use crate::error::{Error, Result};
 use crate::kernels::kernels;
 use crate::padded_source::PaddedSource;
 
+mod ccso;
+
 /// The sample type of tile coding, whose frames the filters read and write.
 type Sample = u16;
 /// A whole frame that the search only passes on.
