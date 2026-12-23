@@ -95,7 +95,7 @@ fn avm_decodes_32_frame_mini_gops_like_splot() {
     let config = config(160, 64, BitDepth::Eight, 6, 160);
     let sets = [("mini_gop_size", "32"), ("lookahead_frames", "32")];
     let stream = tf_stream_of(config, &sets, (2, 40), false, &pan_frame);
-    assert_eq!(stream.bases, [0, 32, 39]);
+    assert_eq!(stream.bases, [0, 32, 36, 38, 39]);
     let avm = avm_decode(
         &avmdec,
         &stream.units,
@@ -216,7 +216,8 @@ fn mini_gops_overlap_and_keep_the_plan_of_waiting_frames() {
     assert_eq!(warp[..5], expected, "the warp gate reads each wave");
 }
 
-/// The waves of 34 frames with a key frame at 25.
+/// The waves of 34 frames with a key frame at 25. The pan of two samples is a
+/// whole sample at the half size, so no frame looks like a flash there.
 fn coded_waves(warp: &str) -> Vec<Vec<u64>> {
     let mut config = config(160, 64, BitDepth::Eight, 8, 160);
     config.keyint = core::num::NonZeroU32::new(25).unwrap();
@@ -236,7 +237,7 @@ fn coded_waves(warp: &str) -> Vec<Vec<u64>> {
     };
     let mut encoder = Encoder::with_coder(config.clone(), Box::new(coder)).unwrap();
     for index in 0..34 {
-        encoder.send_frame(pan_frame(&config, index)).unwrap();
+        encoder.send_frame(pan_frame(&config, 2 * index)).unwrap();
     }
     encoder.flush().unwrap();
     while encoder.receive_packet().unwrap().is_some() {}

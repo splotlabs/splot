@@ -19,7 +19,7 @@ use splot_core::simd::SimdBackend;
 use splot_decode::codec_shared::pipeline::general_intra::GeneralIntraReconScratch;
 use splot_recon::{
     BitDepth, CurrentFrameWorkspace, DecodedFrameInfo, OutputIndex, PixelFormat, PlaneRect,
-    PlaneSize, reconstruct_add_residual_with,
+    PlaneSize,
 };
 
 use super::intra::plane_id;
@@ -43,8 +43,6 @@ pub(crate) struct TileSamples {
     pub(super) backend: SimdBackend,
     /// The extended copy of a block that crosses the frame storage.
     clip: Vec<u16>,
-    /// The reconstruction of a trial, which the frame does not keep.
-    trial: Vec<u16>,
     compound: compound::CompoundScratch,
     /// `None` in a tile that measures nothing: a replay or a bridge frame.
     source: Option<Arc<PaddedSource>>,
@@ -78,7 +76,6 @@ impl TileSamples {
             scratch: GeneralIntraReconScratch::default(),
             backend,
             clip: Vec::new(),
-            trial: Vec::new(),
             compound: compound::CompoundScratch::default(),
             source: None,
         })
@@ -97,20 +94,11 @@ impl TileSamples {
 
     /// [`Self::block_sse`] of `tx` with the row-major `residual` added, which
     /// the frame does not keep.
-    pub(crate) fn residual_sse(&mut self, tx: &TransformBlock, residual: &[i32]) -> Result<u64> {
-        let (source, size, (w, h)) = shown(self.source.as_deref(), tx)?;
-        let (samples, stride) = inside(&self.workspace, tx, (w, h))?;
-        self.trial.resize(w * h, 0);
-        reconstruct_add_residual_with(
-            self.backend,
-            (samples, stride),
-            (residual, size.0),
-            w,
-            self.workspace.info().bit_depth(),
-            &mut self.trial,
-        )
-        .map_err(rule("trial reconstruction"))?;
-        visible_sse(source, (&self.trial, w.max(1)), size, (w, h))
+    pub(crate) fn residual_sse(&self, tx: &TransformBlock, residual: &[i32]) -> Result<u64> {
+        let (source, size, shown) = shown(self.source.as_deref(), tx)?;
+        let samples = inside(&self.workspace, tx, shown)?;
+        let max = self.workspace.info().bit_depth().max_sample();
+        Ok(kernels().residual_sse(source, samples, residual, dims(size)?, shown, max))
     }
 
     /// The row-major source less `tx` at the front of `out`; samples past the

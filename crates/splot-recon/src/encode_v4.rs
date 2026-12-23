@@ -320,9 +320,6 @@ mod tests {
             let p1: Vec<u16> = (0..len)
                 .map(|_| (crate::lcg_next(&mut seed) % 1024) as u16)
                 .collect();
-            let c: Vec<u16> = (0..len)
-                .map(|_| (crate::lcg_next(&mut seed) % 1024) as u16)
-                .collect();
             for &shift in &[0u32, 2, 4, 16] {
                 let mut dm = vec![0u8; len];
                 let ran_dm = misc::compound_diff_mask_v4(be, &p0, &p1, shift, &mut dm);
@@ -338,34 +335,6 @@ mod tests {
                         let exp = (38 + shifted).min(64) as u8;
                         assert_eq!(dm[i], exp);
                     }
-                }
-            }
-            let mut pf = vec![0i32; len];
-            let ran_pf = misc::pair_features_v4(be, &p0, &p1, &c, &mut pf);
-            assert_eq!(ran_pf, expect_v4, "pair_features len={len}");
-            if ran_pf {
-                for i in 0..len {
-                    assert_eq!(
-                        pf[i],
-                        i32::from(p0[i]) + i32::from(p1[i]) - 2 * i32::from(c[i])
-                    );
-                }
-            }
-        }
-
-        for &len in &[64usize, 73, 537] {
-            let a: Vec<u16> = (0..len)
-                .map(|_| (crate::lcg_next(&mut seed) % 1024) as u16)
-                .collect();
-            let b: Vec<u16> = (0..len)
-                .map(|_| (crate::lcg_next(&mut seed) % 1024) as u16)
-                .collect();
-            let mut df = vec![0i32; len];
-            let ran_df = misc::differences_v4(be, &a, &b, &mut df);
-            assert_eq!(ran_df, expect_v4, "differences len={len}");
-            if ran_df {
-                for i in 0..len {
-                    assert_eq!(df[i], i32::from(a[i]) - i32::from(b[i]));
                 }
             }
         }

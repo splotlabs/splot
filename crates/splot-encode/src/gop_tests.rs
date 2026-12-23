@@ -163,7 +163,7 @@ fn waits_for_a_full_mini_gop_unless_the_input_ended() {
     assert_eq!(planner.next_len(1, false), Some(1));
     planner.plan(1).unwrap();
     assert_eq!(planner.next_len(3, false), None);
-    assert_eq!(planner.next_len(3, true), Some(3));
+    assert_eq!(planner.next_len(3, true), Some(2));
     assert_eq!(planner.next_len(9, false), Some(4));
     planner.plan(4).unwrap();
     planner.plan(4).unwrap();
@@ -173,6 +173,78 @@ fn waits_for_a_full_mini_gop_unless_the_input_ended() {
         Some(1),
         "stops before the key frame"
     );
+}
+
+/// A mini-GOP that a key frame or the end of the input cuts short splits into
+/// powers of two, also when the frames arrive one at a time. One up to an
+/// open-loop key frame or with repeats stays whole.
+#[test]
+fn incomplete_mini_gops_split_into_powers_of_two() {
+    let lens = |mut planner: GopPlanner, frames: usize, arrivals: usize| {
+        let (mut lens, mut queued) = (Vec::new(), 0);
+        for sent in (0..=frames).step_by(arrivals) {
+            queued += if sent == 0 { 0 } else { arrivals };
+            while let Some(len) = planner.next_len(queued, sent == frames) {
+                planner.plan(len).unwrap();
+                lens.push(len);
+                queued -= len;
+            }
+        }
+        lens
+    };
+    let planner = GopPlanner::new(NonZeroU32::new(30).unwrap(), 16);
+    for arrivals in [1, 44] {
+        assert_eq!(
+            lens(planner.clone(), 44, arrivals),
+            [1, 16, 8, 4, 1, 1, 8, 4, 1]
+        );
+    }
+    let open_loop = planner.clone().with_open_loop_key(1);
+    assert_eq!(lens(open_loop, 31, 31), [1, 16, 14]);
+    let mut repeats = planner.with_sef_repeat(true);
+    repeats.repeat(3);
+    assert_eq!(lens(repeats, 14, 14), [1, 13]);
+}
+
+/// No mini-GOP ends at a flash, except one of a single frame. One with repeats
+/// or up to an open-loop key frame keeps its length.
+#[test]
+fn no_mini_gop_ends_at_a_flash() {
+    let lens = |mut planner: GopPlanner, flashes: &[u64], frames: usize, window: usize| {
+        for &flash in flashes {
+            planner.force_key(flash);
+            planner.add_flash(flash);
+        }
+        let (mut lens, mut queued) = (Vec::new(), frames);
+        loop {
+            planner.set_window(window);
+            let Some(len) = planner.next_len(queued, true) else {
+                return lens;
+            };
+            planner.plan(len).unwrap();
+            lens.push(len);
+            queued -= len;
+        }
+    };
+    let planner = GopPlanner::new(NonZeroU32::new(100).unwrap(), 8);
+    for (flashes, frames, window, expected) in [
+        (&[][..], 17, 16, &[1, 8, 8][..]),
+        (&[5], 17, 16, &[1, 8, 8]),
+        (&[8], 17, 16, &[1, 4, 8, 4]),
+        (&[4, 8], 17, 16, &[1, 2, 8, 4, 2]),
+        (&[8, 16], 17, 16, &[1, 4, 8, 2, 1, 1]),
+        (&[7], 8, 16, &[1, 4, 2, 1]),
+        (&[4], 8, 16, &[1, 2, 4, 1]),
+        (&[8], 17, 8, &[1, 4, 8, 4]),
+        (&[8], 17, 4, &[1, 4, 2, 8, 2]),
+        (&[8], 10, 1, &[1, 4, 2, 1, 1, 1]),
+    ] {
+        let lens = lens(planner.clone(), flashes, frames, window);
+        assert_eq!(lens, expected, "{flashes:?} {window}");
+    }
+    let open_loop = GopPlanner::new(NonZeroU32::new(8).unwrap(), 8).with_open_loop_key(1);
+    assert_eq!(lens(open_loop, &[8], 9, 16), [1, 8]);
+    assert_eq!(lens(planner.with_sef_repeat(true), &[8], 9, 16), [1, 8]);
 }
 
 #[test]
@@ -514,7 +586,7 @@ fn a_repeat_run_stops_inside_half_the_order_hint_window() {
     off.repeat(1);
     assert_eq!(off.next_len(3, true), Some(1));
     off.plan(1).unwrap();
-    assert_eq!(off.next_len(3, true), Some(3));
+    assert_eq!(off.next_len(3, true), Some(2));
 }
 
 /// With `open_loop_key = 1` each periodic key frame is the hidden first frame
@@ -653,8 +725,8 @@ fn every_second_mini_gop_opens_with_a_switch_frame() {
             .map(|frame| frame.display_index)
             .collect()
     };
-    assert_eq!(shown(|frame| frame.switch.is_some()), [8, 16, 23]);
-    assert_eq!(shown(|frame| frame.intra_only), [4, 12, 20]);
+    assert_eq!(shown(|frame| frame.switch.is_some()), [8, 16, 22]);
+    assert_eq!(shown(|frame| frame.intra_only), [4, 12, 20, 23]);
     for frame in frames.iter().filter(|frame| frame.switch.is_some()) {
         assert_eq!(frame.switch, Some(SwitchKind::Switch));
         assert_eq!((frame.layer, frame.primary_slot), (0, None));
@@ -675,7 +747,7 @@ fn ras_frames_keep_only_the_key_frame() {
         .filter(|&at| frames[at].switch == Some(SwitchKind::Ras))
         .collect();
     let displays: Vec<u64> = ras.iter().map(|&at| frames[at].display_index).collect();
-    assert_eq!(displays, [8, 16, 23, 32]);
+    assert_eq!(displays, [8, 16, 22, 28]);
     for &at in &ras {
         let frame = frames[at];
         assert_eq!((frame.ref_slots, frame.refresh_frame_flags), (1, 0xfe));

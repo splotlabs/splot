@@ -22,7 +22,7 @@ use crate::frame::{SourceFrame, SourcePlanes};
 use crate::gop::{self, GopFrame, GopPlanner, GopStep, ShowExistingFlags};
 use crate::grain::GrainInput;
 use crate::intra_frame::IntraFrameCoder;
-use crate::lookahead::Lookahead;
+use crate::lookahead::{Jump, Lookahead};
 use crate::loop_filter::frame_sse;
 use crate::preset::{FrameKind, PresetContext, PresetParams, ResolutionClass};
 use crate::progress::Progress;
@@ -606,8 +606,13 @@ impl Encoder {
         {
             self.use_row(*screen);
         }
-        if self.lookahead.push(&frame, display_index) {
-            self.planner.force_key(display_index);
+        match self.lookahead.push(&frame, display_index) {
+            Some(Jump::Cut(cut)) => self.planner.force_key(cut),
+            Some(Jump::Flash(flash)) => self.planner.add_flash(flash),
+            None => {}
+        }
+        if frame.wants_key_frame() || self.row.lookahead_frames <= 1 {
+            self.lookahead.last_cut = None;
         }
         if frame.wants_key_frame() {
             self.planner.request_key(display_index);
@@ -782,6 +787,8 @@ impl Encoder {
                 if !ended && queued + waiting < self.row.lookahead_frames {
                     break;
                 }
+                let window = self.row.lookahead_frames.saturating_sub(waiting);
+                self.planner.set_window(window);
                 if self.planner.next_key() != self.planner.next_display()
                     && let Some(len) = self.planner.next_len(queued, ended)
                     && let Err(error) = self.start_mini_gop(len)
@@ -798,6 +805,7 @@ impl Encoder {
                 if !ended && queued < self.row.lookahead_frames {
                     break;
                 }
+                self.planner.set_window(self.row.lookahead_frames);
                 let Some(len) = self.planner.next_len(queued, ended) else {
                     if ended
                         && let Some(GopStep::ShowExisting {
@@ -901,23 +909,25 @@ impl Encoder {
     /// and receives.
     fn plan_window(&mut self, min_frames: usize) -> Result<()> {
         let mut planner = self.planner.clone();
-        let held = self.coding.as_ref().map_or(0, |run| run.frames.len());
-        let window = self.row.lookahead_frames.saturating_sub(held);
-        let mut remaining = self.pending.len().min(window.max(min_frames));
+        let window = self.planner.window().max(min_frames);
+        let mut remaining = self.pending.len().min(window);
         let mut plan = Vec::new();
         let (mut first_step, mut planned, mut steps_count) = (None, 0, 0usize);
         let dynamic = self.row.dynamic_mini_gop;
         let max_steps = if dynamic { 2 } else { usize::MAX };
         while steps_count < max_steps
-            && let Some(mut len) = planner.next_len(remaining, true)
+            && let Some(mut len) = planner.next_span(remaining, true)
         {
             if planned == 0 {
                 len = len.min(min_frames).max(usize::from(min_frames > 0));
                 if len != min_frames && min_frames <= remaining {
                     len = min_frames;
                 }
-            } else if dynamic && len > 4 && planner.next_key() != planner.next_display() {
-                len = self.choose_mini_gop_len(&planner, len);
+            } else {
+                if dynamic && len > 4 && planner.next_key() != planner.next_display() {
+                    len = self.choose_mini_gop_len(&planner, len);
+                }
+                len = planner.len_off_flash(len);
             }
             let added = planner.plan(len)?;
             let is_key = added
@@ -1060,7 +1070,7 @@ impl Encoder {
             && self.planner.next_key() != self.planner.next_display()
         {
             let planner = self.planner.clone();
-            len = self.choose_mini_gop_len(&planner, len);
+            len = planner.len_off_flash(self.choose_mini_gop_len(&planner, len));
         }
         self.plan_window(len)?;
         let first = self.planner.next_display();

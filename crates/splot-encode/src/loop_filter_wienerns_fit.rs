@@ -176,7 +176,7 @@ fn group_a(stats: &WienerStats, g: &[usize], h: &[usize]) -> f64 {
 }
 
 fn group_b(stats: &WienerStats, g: &[usize]) -> f64 {
-    g.iter().map(|&i| stats.b[i] as f64).sum()
+    g.iter().map(|&i| stats.b(i) as f64).sum()
 }
 
 const MAX_GROUPS: usize = super::CHROMA_COEFFS;
@@ -290,7 +290,7 @@ fn predicted_delta(stats: &WienerStats, coeffs: &[i16]) -> i64 {
             continue;
         }
         let ci = f64::from(ci_i16);
-        linear += ci * stats.b[i] as f64;
+        linear += ci * stats.b(i) as f64;
         quadratic += ci * ci * a_at(stats, i, i);
         let mut cross = 0.0;
         for (j, &cj_i16) in coeffs[i + 1..].iter().enumerate() {
@@ -384,7 +384,7 @@ fn bank_bits(
 mod tests {
     use super::super::{CHROMA_COEFFS, LUMA_COEFFS};
     use super::*;
-    use crate::kernels::wiener::WienerAccumulator;
+    use crate::kernels::wiener::accumulate_scalar;
 
     /// The solve recovers the weights of a target built from the features,
     /// and the predicted change of those coefficients matches a direct sum.
@@ -417,9 +417,7 @@ mod tests {
         }
         let mut stats = WienerStats::new(LUMA_COEFFS);
         let rows: [&[i32]; LUMA_COEFFS] = core::array::from_fn(|k| features[k].as_slice());
-        let mut lanes = WienerAccumulator::<LUMA_COEFFS>::new(1 << 20);
-        lanes.add(&rows, &target, &mut stats);
-        lanes.flush(&mut stats);
+        accumulate_scalar(&rows, &target, &mut stats);
         stats.samples = 0;
         let groups = tap_groups(LUMA_COEFFS, false, 3, false);
         let weights = solve(&stats, &groups).unwrap();

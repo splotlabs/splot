@@ -53,7 +53,9 @@ use crate::mode_decision::refine_tree;
 use crate::motion_search::MotionSearch;
 pub(crate) use crate::padded_source::PaddedSource;
 use crate::palette::PaletteSearch;
-use crate::preset::{CoeffLevel, FrameKind, PresetContext, PresetParams, ResolutionClass};
+use crate::preset::{
+    CoeffLevel, FrameKind, LeafRefine, PresetContext, PresetParams, ResolutionClass,
+};
 use crate::rate_control::FrameType;
 use crate::rd::coeff_rate::{CdfCoeffRates, RateSink, RowCaches, block_rate};
 use crate::rd::{Bits, Lambda, RdCost};
@@ -1107,7 +1109,7 @@ impl IntraFrameCoder {
                 .and_then(|(modes, _)| modes.get(index).copied());
             if let Some(mode) = bru_mode.filter(|&mode| mode != BruMode::Active) {
                 self.progress.superblock(superblocks);
-                return Ok((bru::non_active_decision(mode), None));
+                return Ok((bru::non_active_decision(mode), None, None));
             }
             let segment = segments.get(index).copied();
             let (lambda, target, block_qindex) = crate::fast_md::resolve_superblock_quant(
@@ -1128,8 +1130,9 @@ impl IntraFrameCoder {
                     crate::fast_md::search_superblock(syntax, coder, lambda, &fast_inputs, root)
                 })
                 .map_err(coding("superblock search"))?;
-            if preset.leaf_refine.at(context) {
-                writer
+            let mut coded = None;
+            if preset.leaf_refine.at(context) != LeafRefine::Off {
+                coded = writer
                     .search_superblock(|syntax, root| {
                         refine_tree(syntax, coder, lambda, &fast_inputs, (root, &mut tree))
                     })
@@ -1158,6 +1161,7 @@ impl IntraFrameCoder {
                     bru_mode,
                 },
                 target,
+                coded,
             ))
         };
         let new_coder = || {

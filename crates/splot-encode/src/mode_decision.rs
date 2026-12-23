@@ -25,6 +25,7 @@ use crate::coded_state::IntraCells;
 use crate::hme::FrameMotion;
 use crate::intra_frame::codable_children;
 use crate::intra_frame::{PaddedSource, SourceResidualCoder};
+use crate::loop_filter::FrameDecisions;
 use crate::motion_search::MotionSearch;
 use crate::preset::PresetParams;
 use crate::rd::coeff_rate::RateSink;
@@ -160,6 +161,9 @@ pub(crate) struct TrialCoder<'a, 'b> {
     coded: bool,
     /// Whether trials estimate the residual (`preset.estimate_residual`).
     estimate: bool,
+    /// The decisions of the last [`Self::code_leaf`], which then codes as the
+    /// tile writer does. `None` in a search that keeps none.
+    kept: Option<FrameDecisions>,
     /// The choice of each leaf searched so far, by position and block size:
     /// a partition path that reaches the same block again may code it
     /// (`preset.leaf_reuse`).
@@ -208,6 +212,7 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
             reference_intra: None,
             coded: true,
             estimate: false,
+            kept: None,
             leaves: scratch.leaves,
             modes: scratch.modes,
         }
@@ -234,9 +239,24 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         if self.estimate {
             return self.estimated_trial(leaf, choice, planes);
         }
+        self.coded_trial(leaf, choice, planes, None)
+    }
+
+    /// [`Self::trial`] with the residual coded; `kept` takes its decisions.
+    fn coded_trial(
+        &mut self,
+        leaf: &LeafBlock,
+        choice: LeafChoice,
+        planes: Range<usize>,
+        kept: Option<&mut FrameDecisions>,
+    ) -> Result<RdCost> {
         let mut sink = RateSink::adapting();
         let mut walk = Walk::trial(self.syntax, &mut sink);
-        let blocks = walk.write_leaf(leaf, choice, self.coder, planes.clone())?;
+        let blocks = if let Some(kept) = kept {
+            walk.write_leaf(leaf, choice, &mut kept.recorder(self.coder), planes.clone())?
+        } else {
+            walk.write_leaf(leaf, choice, self.coder, planes.clone())?
+        };
         self.coded = walk.coded;
         let mut distortion = 0;
         for tx in blocks.iter().filter(|tx| planes.contains(&tx.plane)) {
@@ -2008,6 +2028,12 @@ impl PartitionSearch for TrialCoder<'_, '_> {
 
     fn code_leaf(&mut self, node: PartitionNode, choice: LeafChoice) -> Result<RdCost> {
         let leaf = self.syntax.leaf(node)?;
+        if self.kept.is_some() {
+            let mut kept = FrameDecisions::default();
+            let cost = self.coded_trial(&leaf, choice, ALL, Some(&mut kept));
+            self.kept = Some(kept);
+            return cost;
+        }
         self.coder.scalar = !self.preset.tcq_search_trellis;
         let cost = self.trial(&leaf, choice, ALL);
         self.coder.scalar = false;
