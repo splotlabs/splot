@@ -191,7 +191,8 @@ pub struct PresetParams {
     pub fast_filter_search: Levels<u8>,
     /// Frames per mini-GOP, `1..=32`: `1` codes every frame shown (IPPP);
     /// larger sizes code the last frame first as a hidden alt-ref and the
-    /// frames between hierarchically. `8` in every row.
+    /// frames between hierarchically. A key frame or the end of the input
+    /// splits the last frames into powers of two. `8` in every row.
     pub mini_gop_size: u8,
     /// The mini-GOP of VBR and CBR, at most `mini_gop_size`: their rate
     /// controllers pick one base qindex per mini-GOP.
@@ -263,7 +264,8 @@ pub struct PresetParams {
     /// Compound candidates of an inter leaf that get a full RD trial, best
     /// prediction SATD first; skip-mode candidates are tried besides them.
     /// `0` codes neither compound nor skip-mode blocks. At least `1` in
-    /// every row.
+    /// every row. `fast_md` 2 has no trial: above `1` it also ranks the
+    /// compounds of searched vectors.
     pub compound_candidates: u8,
     /// References whose pairs the compound search takes, closest first by
     /// the § 7.7 ranking, `1..=7` (`REFS_PER_FRAME`, § 3). `3` in every
@@ -475,9 +477,9 @@ pub struct PresetParams {
     /// choice with the lowest cost at final quality. The search is the full
     /// one, but an inter frame with an `intra_gate` below `255` searches the
     /// staged list and the compounds. A frame coded in a single pass has no
-    /// tree to refine. On at p2-p4, for mid and leaf frames at p1, and for
-    /// key frames at p5.
-    pub leaf_refine: Levels<bool>,
+    /// tree to refine. `All` at p2-p4, for mid and leaf frames at p1, and for
+    /// key frames at p5; `Splits` for the other frames at p5 and at p6.
+    pub leaf_refine: Levels<LeafRefine>,
     /// The partition and mode search costs each candidate by the SATD of its
     /// prediction and its exact mode rate, with source samples as the
     /// neighbours of later blocks; only the chosen tree codes its residual.
@@ -1518,6 +1520,37 @@ impl FieldValue for bool {
     }
 }
 
+/// What the refinement of the leaves of a chosen partition tree tries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LeafRefine {
+    /// No refinement.
+    #[default]
+    Off,
+    /// All choices of a leaf.
+    All,
+    /// The transform partitions of a leaf with a residual.
+    Splits,
+}
+
+impl FieldValue for LeafRefine {
+    const KIND: PresetValueKind = PresetValueKind::U8;
+    const INTEGER_RANGE: Option<PresetIntegerRange> =
+        Some(PresetIntegerRange::new(0, Self::Splits as i32));
+    fn value_at(&self, _: PresetContext) -> PresetFieldValue {
+        PresetFieldValue::U8(*self as u8)
+    }
+
+    const EXPECTED: &'static str = "0 or false, 1 or true, or 2";
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "0" | "false" => Some(Self::Off),
+            "1" | "true" => Some(Self::All),
+            "2" => Some(Self::Splits),
+            _ => None,
+        }
+    }
+}
+
 impl FieldValue for [u8; 3] {
     const KIND: PresetValueKind = PresetValueKind::U8Triple;
     const INTEGER_RANGE: Option<PresetIntegerRange> = u8::INTEGER_RANGE;
@@ -1786,12 +1819,12 @@ preset_table! {
         intra_gate:            frames([[  255,   255,   255,     0,     0,     0,     0,     0,     0,     0,     0]; 4]),
         "Search only DC, the luma mode and CFL with derived alphas for chroma."
         chroma_fast:           frames([[false, false, false, false, false,  true,  true,  true,  true,  true,  true]; 4]),
-        "Search the leaves of the chosen partition tree again and keep the choice with the lowest cost at final quality."
-        leaf_refine:           frames([
-                               [false, false,  true,  true,  true,  true, false, false, false, false, false],
-                               [false, false,  true,  true,  true, false, false, false, false, false, false],
-                               [false,  true,  true,  true,  true, false, false, false, false, false, false],
-                               [false,  true,  true,  true,  true, false, false, false, false, false, false]]),
+        "Search the leaves of the chosen partition tree again and keep the choice with the lowest cost at final quality: 1 tries all choices, 2 only the transform partitions."
+        leaf_refine:           { use LeafRefine::{All, Off, Splits}; frames([
+                               [  Off,   Off,   All,   All,   All,   All,Splits,   Off,   Off,   Off,   Off],
+                               [  Off,   Off,   All,   All,   All,Splits,Splits,   Off,   Off,   Off,   Off],
+                               [  Off,   All,   All,   All,   All,Splits,Splits,   Off,   Off,   Off,   Off],
+                               [  Off,   All,   All,   All,   All,Splits,Splits,   Off,   Off,   Off,   Off]]) },
         "Estimate the residual cost from the prediction during the search, and code the residual of the chosen tree only."
         estimate_residual:     frames([[false, false, false, false, false, false, false,  true,  true,  true,  true]; 4]),
         "Maximum distance from an intra refresh for the reference-based intra search check."
@@ -1906,7 +1939,7 @@ preset_table! {
         "Largest qindex that allows eighth-pel vectors. Requires subpel_depth of 3. Zero disables eighth-pel vectors."
         eighth_pel_max_qindex: [  128,   128,   128,     0,   128,   128,   128,     0,     0,     0,     0],
         "Number of compound candidates to test with full rate-distortion trials. Zero also disables skip-mode blocks."
-        compound_candidates:   [    8,     6,     6,     4,     4,     4,     4,     2,     1,     1,     1],
+        compound_candidates:   [    8,     6,     6,     4,     4,     4,     4,     2,     2,     2,     1],
         "Number of closest references to use in compound pairs." [1, 7]
         compound_refs:         [    3,     3,     3,     3,     3,     3,     3,     3,     3,     3,     3],
         "Number of joint motion-vector difference scales to test." [1, 5]
@@ -1928,7 +1961,7 @@ preset_table! {
         "Number of motion-vector stack entries to test, minus one." [1, 5]
         drl_bits:              [    5,     3,     3,     3,     3,     3,     3,     2,     1,     1,     1],
         "Allow dynamic reference list reordering without its usual constraint. Requires mv_prediction."
-        drl_reorder_always:    [ true,  true,  true, false,  true,  true,  true, false, false, false, false],
+        drl_reorder_always:    [ true,  true,  true, false,  true,  true,  true, false,  true,  true, false],
         "Allow motion trajectory projection. Requires mv_prediction."
         mv_traj:               [ true,  true,  true, false,  true,  true,  true, false, false, false, false],
         "Flags for adaptive motion-vector differences, derived motion-vector sign, and flexible motion-vector precision, in that order."
@@ -1977,7 +2010,7 @@ preset_table! {
         "Quantization matrix mode: 0 off, 1..=3 built-in level bands, 4 user-defined matrices in OBU_QUANTIZATION_MATRIX. Lossless mode requires zero." [0, 4]
         quant_matrices:        [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Temporal interpolated prediction level. Zero disables TIP." [0, 2]
-        tip:                   [    1,     1,     1,     1,     1,     1,     1,     1,     0,     0,     0],
+        tip:                   [    1,     1,     1,     1,     1,     1,     1,     1,     1,     1,     0],
         "Threshold for outputting a TIP prediction, as a percentage. Zero disables TIP output." [0, 200]
         tip_output:            [  100,   100,   100,   100,   100,   100,   100,   100,   100,   100,   100],
         "Extra search for TIP output parameters." [0, 2]
@@ -2314,7 +2347,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             global_motion: [2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0][i],
             global_motion_predict: i == 0,
             chroma_fast: Levels::all(false),
-            leaf_refine: Levels::all(false),
+            leaf_refine: Levels::all(LeafRefine::Off),
             estimate_residual: Levels::all(false),
             newmv_ref_margin: Levels::all(if fast { 0 } else { 255 }),
             tpl_pyramid: if i == 0 || fast {

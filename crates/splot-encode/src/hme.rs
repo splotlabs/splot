@@ -99,9 +99,20 @@ impl<T: Copy + Default> Plane<T> {
             .then(|| &self.samples[py * self.stride + px..])
     }
 
-    /// Unpadded plane copied directly from a strided slice without redundant zero-initialization.
-    pub(crate) fn from_strided(src: &[T], src_stride: usize, width: usize, height: usize) -> Self {
-        Self::build_from_rows(width, height, 0, |y| &src[y * src_stride..][..width])
+    /// The unpadded plane of the row-major `samples`.
+    pub(crate) fn from_samples(samples: Vec<T>, width: usize) -> Self {
+        Self {
+            stride: width,
+            pad: 0,
+            width,
+            height: samples.len().checked_div(width).unwrap_or(0),
+            samples,
+        }
+    }
+
+    /// The samples with their padding, in rows of `stride`.
+    pub(crate) fn samples(&self) -> &[T] {
+        &self.samples
     }
 
     /// Builds a padded plane from per-row slices without zero-initializing the

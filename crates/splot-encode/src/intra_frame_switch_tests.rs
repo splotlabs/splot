@@ -36,8 +36,8 @@ fn switch_overrides(switch_type: u8) -> Vec<(String, String)> {
 /// 26 panning frames at preset 6 (mini-GOPs of 8) with a key frame every 24
 /// frames and the switch frames of [`switch_overrides`], plus `extra`
 /// overrides, in `mode` on `threads`: the config, the packets and the
-/// encoder recon in display order. The anchors 16 (hidden) and 25 (shown)
-/// are the switch frames.
+/// encoder recon in display order. The anchors 16 and 22 (hidden) and 25
+/// (shown) are the switch frames.
 fn switch_stream(
     (chroma, bit_depth, switch_type): (PixelFormat, BitDepth, u8),
     mode: RateControlMode,
@@ -76,8 +76,8 @@ const fn switch_obu(switch_type: u8) -> ObuType {
     }
 }
 
-/// With `switch_frames = 2` the layer-0 frames 16 and 25 are `OBU_SWITCH` or
-/// `OBU_RAS_FRAME` frames. The 4:2:0 8-bit and 4:4:4 10-bit streams decode to
+/// With `switch_frames = 2` the layer-0 frames 16, 22 and 25 are `OBU_SWITCH`
+/// or `OBU_RAS_FRAME` frames. The 4:2:0 8-bit and 4:4:4 10-bit streams decode to
 /// the encoder recon with the same bytes on 1, 2 and 8 threads.
 #[test]
 fn switch_streams_decode_alike_on_any_thread_count() {
@@ -86,7 +86,7 @@ fn switch_streams_decode_alike_on_any_thread_count() {
         let (_, packets, expected) = switch_stream(case, qp, 1, &[]);
         let types = obu_types(&packets);
         let count = |kind| types.iter().filter(|&&obu| obu == kind).count();
-        assert_eq!(count(switch_obu(case.2)), 2, "{case:?}");
+        assert_eq!(count(switch_obu(case.2)), 3, "{case:?}");
         for unit in types.split(|&obu| obu == ObuType::TemporalDelimiter) {
             if unit.contains(&ObuType::RasFrame) {
                 assert_eq!(unit.first(), Some(&ObuType::SequenceHeader), "{case:?}");
@@ -406,7 +406,7 @@ fn frames_after_a_ras_frame_reference_only_it_and_the_key_frame() {
     let ras: Vec<usize> = (0..frames.len())
         .filter(|&at| frames[at].0.switch == Some(SwitchKind::Ras))
         .collect();
-    assert_eq!(ras.len(), 2);
+    assert_eq!(ras.len(), 3);
     for &at in &ras {
         let (plan, core, valid, _) = &frames[at];
         assert_eq!(core.obu_type, ObuType::RasFrame);
@@ -557,7 +557,7 @@ fn restricted_switch_frames_restrict_every_older_slot() {
             );
         }
     }
-    assert_eq!(switches, 2);
+    assert_eq!(switches, 3);
     let reads = frames.iter().any(|(plan, core, ..)| {
         core.inter.as_ref().is_some_and(|inter| {
             let count = inter.num_total_refs.unwrap_or(0) as usize;

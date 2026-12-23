@@ -28,7 +28,7 @@ use splot_recon::{
 
 /// Values of presets 6 to 10 that keep the tools and searches those rows give
 /// up for speed, so that a test of one tool can start from a fast row.
-const TOOL_ROWS: [(&str, [&str; 5]); 60] = [
+const TOOL_ROWS: [(&str, [&str; 5]); 61] = [
     (
         "min_block_log2",
         ["2,3,3,3", "3", "3", "3,3,4,4", "3,4,4,4"],
@@ -42,6 +42,7 @@ const TOOL_ROWS: [(&str, [&str; 5]); 60] = [
     ("fast_partition", ["0"; 5]),
     ("intra_gate", ["255"; 5]),
     ("chroma_fast", ["false"; 5]),
+    ("leaf_refine", ["false"; 5]),
     ("estimate_residual", ["false"; 5]),
     (
         "intra_modes",
@@ -866,14 +867,14 @@ pub(crate) fn recon_bytes(coded: &CodedFrame, bit_depth: BitDepth) -> Vec<u8> {
 }
 
 /// The frame of `width` columns with the packed visible planes `[y, u, v]`.
-pub(crate) fn decoded_frame(
+pub(crate) fn decoded_frame<T: ReconSample>(
     bit_depth: BitDepth,
     chroma: PixelFormat,
     width: usize,
-    [y, u, v]: [Vec<u16>; 3],
-) -> DecodedFrame<u16> {
+    [y, u, v]: [Vec<T>; 3],
+) -> DecodedFrame<T> {
     let luma = PlaneSize::new(width, y.len() / width).unwrap();
-    let plane = |size: PlaneSize, samples: Vec<u16>| {
+    let plane = |size: PlaneSize, samples: Vec<T>| {
         let rect = PlaneRect::new(0, 0, size.width(), size.height()).unwrap();
         Plane::from_vec(size, size.width(), rect, samples).unwrap()
     };

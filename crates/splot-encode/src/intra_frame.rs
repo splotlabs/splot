@@ -54,7 +54,9 @@ use crate::mode_decision::refine_tree;
 use crate::motion_search::MotionSearch;
 pub(crate) use crate::padded_source::PaddedSource;
 use crate::palette::PaletteSearch;
-use crate::preset::{CoeffLevel, FrameKind, PresetContext, PresetParams, ResolutionClass};
+use crate::preset::{
+    CoeffLevel, FrameKind, LeafRefine, PresetContext, PresetParams, ResolutionClass,
+};
 use crate::rate_control::FrameType;
 use crate::rd::coeff_rate::{CdfCoeffRates, RateSink, RowCaches, block_rate};
 use crate::rd::{Bits, Lambda, RdCost};
@@ -1108,7 +1110,7 @@ impl IntraFrameCoder {
                 .and_then(|(modes, _)| modes.get(index).copied());
             if let Some(mode) = bru_mode.filter(|&mode| mode != BruMode::Active) {
                 self.progress.superblock(superblocks);
-                return Ok((bru::non_active_decision(mode), None));
+                return Ok((bru::non_active_decision(mode), None, None));
             }
             let segment = segments.get(index).copied();
             let (lambda, target, block_qindex) = crate::fast_md::resolve_superblock_quant(
@@ -1129,8 +1131,9 @@ impl IntraFrameCoder {
                     crate::fast_md::search_superblock(syntax, coder, lambda, &fast_inputs, root)
                 })
                 .map_err(coding("superblock search"))?;
-            if preset.leaf_refine.at(context) {
-                writer
+            let mut coded = None;
+            if preset.leaf_refine.at(context) != LeafRefine::Off {
+                coded = writer
                     .search_superblock(|syntax, root| {
                         refine_tree(syntax, coder, lambda, &fast_inputs, (root, &mut tree))
                     })
@@ -1159,10 +1162,12 @@ impl IntraFrameCoder {
                     bru_mode,
                 },
                 target,
+                coded,
             ))
         };
         let new_coder = || {
-            let mut coder = SourceResidualCoder::new(padded, qindex, bit_depth, preset, lambda);
+            let mut coder =
+                SourceResidualCoder::new(padded.subsampling(), qindex, bit_depth, preset, lambda);
             coder.intrabc = bv_search;
             coder.context = context;
             coder.opfl_refine_type = tools.2.5;
@@ -1543,7 +1548,6 @@ pub(crate) fn codable_children(
 /// RDOQ when the preset asks for it, else by a deadzone quantizer, and picks
 /// each luma transform type by rate and distortion.
 pub(crate) struct SourceResidualCoder<'a> {
-    pub(crate) source: &'a PaddedSource,
     /// The chroma subsampling shifts of the frame.
     pub(crate) subsampling: (u8, u8),
     pub(crate) qindex: u32,
@@ -1598,15 +1602,14 @@ impl<'a> SourceResidualCoder<'a> {
     }
 
     pub(crate) fn new(
-        source: &'a PaddedSource,
+        subsampling: (u8, u8),
         qindex: u32,
         bit_depth: BitDepth,
         preset: &'a PresetParams,
         lambda: Lambda,
     ) -> Self {
         Self {
-            source,
-            subsampling: source.subsampling(),
+            subsampling,
             qindex,
             lossless: qindex == 0,
             bit_depth,
@@ -1616,11 +1619,7 @@ impl<'a> SourceResidualCoder<'a> {
             trial: false,
             scalar: false,
             tip_satds: crate::fast_md::TipSatds::new(crate::fast_md::TIP_VECTORS),
-            fast_zero_cache: crate::fast_md::FastZeroCache::for_frame(
-                preset,
-                lambda,
-                source.subsampling(),
-            ),
+            fast_zero_cache: crate::fast_md::FastZeroCache::for_frame(preset, lambda, subsampling),
             scratch: [vec![0; 2048], vec![0; 2048], vec![0; 2048]],
             levels_buf: vec![0; 2048],
             pair: Default::default(),

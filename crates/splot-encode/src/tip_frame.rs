@@ -168,9 +168,8 @@ fn probe_tip_sse(
                     }
                     for weight in weights.clone() {
                         if let Some(total) = totals.get_mut(usize::from(weight)) {
-                            for tx in syntax.tip_prediction(&leaf, weight)? {
-                                *total += syntax.samples.block_sse(&tx)?;
-                            }
+                            let blocks = syntax.tip_prediction(&leaf, weight)?;
+                            *total += syntax.samples.blocks_sse(&blocks)?;
                         }
                     }
                 }

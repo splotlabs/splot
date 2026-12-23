@@ -101,6 +101,7 @@ pub use palette::{PALETTE_COLORS, Palette};
 pub use parity::ParityHiding;
 use rollback::CdfJournal;
 pub use rollback::{SuperblockEdge, SyntaxSnapshot};
+pub(crate) use samples::{CompoundBound, CompoundQuery};
 pub use splot_decode::codec_shared::prediction::chroma::cfl::{CFL_FILTERS_420, CFL_FILTERS_422};
 pub use splot_decode::encoder_syntax::{
     Bawp, BlockEvidenceId, BlockEvidenceTree, ChromaMode, CompoundMode, CompoundModes,

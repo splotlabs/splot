@@ -663,7 +663,9 @@ fn kept_tip_satds_are_those_of_a_new_prediction() {
         let source = PaddedSource::new(&zooming_frame(&config, 1), config.chroma, 440, 376);
         let lambda = Lambda::from_qindex(110, config.bit_depth).unwrap();
         let preset = fast_p6();
-        let coder = || SourceResidualCoder::new(&source, 110, config.bit_depth, &preset, lambda);
+        let coder = || {
+            SourceResidualCoder::new(source.subsampling(), 110, config.bit_depth, &preset, lambda)
+        };
         let (mut kept, mut new) = (coder(), coder());
         kept.tip_satds = TipSatds::new(limit);
         new.tip_satds = TipSatds::new(0);

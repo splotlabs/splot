@@ -110,7 +110,7 @@ impl TrialCoder<'_, '_> {
     ) -> Result<RdCost> {
         let mut sink = RateSink::adapting();
         let mut walk = Walk::trial(self.syntax, &mut sink);
-        let (sx, sy) = self.coder.source.subsampling();
+        let (sx, sy) = self.coder.subsampling;
         let mut coder = EstimateResidualCoder {
             coder: &mut *self.coder,
             lambda: self.lambda,
@@ -199,15 +199,7 @@ impl TrialCoder<'_, '_> {
             let satd = motion.prediction_satd(self.syntax, lists, filter, leaf_rect(leaf)?)?;
             return Ok(Some(satd));
         }
-        let blocks = self.syntax.luma_prediction(leaf, prediction);
-        let Some(blocks) = codable(blocks.map_err(Into::into))? else {
-            return Ok(None);
-        };
-        let mut satd = 0;
-        for tx in &blocks {
-            satd += self.syntax.samples.block_satd(tx)?;
-        }
-        Ok(Some(satd))
+        luma_prediction_satd(self.syntax, leaf, prediction)
     }
 
     /// The references and the filter of `prediction` when the search only

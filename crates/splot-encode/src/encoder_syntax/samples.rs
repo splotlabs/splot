@@ -7,9 +7,12 @@
 //! [`TransformBlock`] names it there and the block operations read it in place.
 
 mod block_copy;
+mod compound;
 mod fast_intra;
+mod inter;
 mod source;
 
+pub(crate) use compound::{CompoundBound, CompoundQuery};
 pub(crate) use fast_intra::FastIntraBlock;
 
 use std::hash::{Hash as _, Hasher};
@@ -20,7 +23,7 @@ use splot_core::simd::SimdBackend;
 use splot_decode::codec_shared::pipeline::general_intra::GeneralIntraReconScratch;
 use splot_recon::{
     BitDepth, CurrentFrameWorkspace, DecodedFrameInfo, OutputIndex, PixelFormat, PlaneRect,
-    PlaneSize, reconstruct_add_residual_with,
+    PlaneSize,
 };
 
 use super::intra::plane_id;
@@ -44,8 +47,9 @@ pub(crate) struct TileSamples {
     pub(super) backend: SimdBackend,
     /// The extended copy of a block that crosses the frame storage.
     clip: Vec<u16>,
-    /// A prediction or a reconstruction that the frame does not keep.
+    /// A prediction that the frame does not keep.
     trial: Vec<u16>,
+    compound: compound::CompoundScratch,
     /// `None` in a tile that measures nothing: a replay or a bridge frame.
     source: Option<Arc<PaddedSource>>,
 }
@@ -79,6 +83,7 @@ impl TileSamples {
             backend,
             clip: Vec::new(),
             trial: Vec::new(),
+            compound: compound::CompoundScratch::default(),
             source: None,
         })
     }
@@ -104,6 +109,11 @@ impl TileSamples {
         self.source = Some(source);
     }
 
+    #[cfg(test)]
+    pub(crate) fn source(&self) -> &PaddedSource {
+        self.source.as_deref().unwrap()
+    }
+
     /// The squared error of `tx` over the visible samples.
     pub(crate) fn block_sse(&self, tx: &TransformBlock) -> Result<u64> {
         let (source, size, shown) = shown(self.source.as_deref(), tx)?;
@@ -112,20 +122,11 @@ impl TileSamples {
 
     /// [`Self::block_sse`] of `tx` with the row-major `residual` added, which
     /// the frame does not keep.
-    pub(crate) fn residual_sse(&mut self, tx: &TransformBlock, residual: &[i32]) -> Result<u64> {
-        let (source, size, (w, h)) = shown(self.source.as_deref(), tx)?;
-        let (samples, stride) = inside(&self.workspace, tx, (w, h))?;
-        let trial = front(&mut self.trial, w * h);
-        reconstruct_add_residual_with(
-            self.backend,
-            (samples, stride),
-            (residual, size.0),
-            w,
-            self.workspace.info().bit_depth(),
-            trial,
-        )
-        .map_err(rule("trial reconstruction"))?;
-        visible_sse(source, (trial, w.max(1)), size, (w, h))
+    pub(crate) fn residual_sse(&self, tx: &TransformBlock, residual: &[i32]) -> Result<u64> {
+        let (source, size, shown) = shown(self.source.as_deref(), tx)?;
+        let samples = inside(&self.workspace, tx, shown)?;
+        let max = self.workspace.info().bit_depth().max_sample();
+        Ok(kernels().residual_sse(source, samples, residual, dims(size)?, shown, max))
     }
 
     /// The row-major source less `tx` at the front of `out`; samples past the
@@ -176,6 +177,7 @@ impl TileSamples {
 
     /// The row-major samples of `tx`; samples past the frame storage repeat
     /// its edge.
+    #[cfg(test)]
     pub(crate) fn copy(&self, tx: &TransformBlock) -> Result<Vec<u16>> {
         let (w, h) = extent(tx)?;
         let mut clip = Vec::new();
@@ -381,6 +383,28 @@ mod tests {
                     let loss = ac_energy_loss((&source, w), (&recon, w), size, 60);
                     assert_eq!(tile.copy(&tx).unwrap(), recon, "{tx:?}");
                     assert_eq!(tile.block_sse(&tx).unwrap(), sse(&recon), "{tx:?}");
+                    if w.min(h) >= 8 {
+                        let mut quadrants = [0; 4];
+                        for (i, (a, b)) in source.iter().zip(&recon).enumerate() {
+                            let at = usize::from(i % w >= w / 2) + 2 * usize::from(i / w >= h / 2);
+                            quadrants[at] += u64::from(a.abs_diff(*b)).pow(2);
+                        }
+                        assert_eq!(tile.quadrant_sse(&tx).unwrap(), quadrants, "{tx:?}");
+                        let mut units = Vec::new();
+                        tile.unit_satds(&tx, |at, satd| units.push((at, satd)))
+                            .unwrap();
+                        let expected = (0..w * h / 64).map(|i| {
+                            let (dx, dy) = (i % (w / 8) * 8, i / (w / 8) * 8);
+                            let [a, b] = [&source, &recon].map(|block| &block[dy * w + dx..]);
+                            let satd = ScalarKernels.satd(a, w, b, w, BlockDims::SQUARE_8);
+                            ((x + dx, y + dy), satd)
+                        });
+                        assert!(units.into_iter().eq(expected), "{tx:?}");
+                    }
+                    if p == 0 && x + w <= width && y + h <= height {
+                        let satd = tile.block_satd(&tx).unwrap();
+                        assert_eq!(tile.luma_satd((x, y, w, h)).unwrap(), satd, "{tx:?}");
+                    }
                     assert_eq!(
                         tile.block_satd(&tx).unwrap(),
                         ScalarKernels.satd(&source, w, &recon, w, size),

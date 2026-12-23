@@ -402,7 +402,13 @@ fn leaf_coded_follows_the_last_coded_leaf() {
         KeyFrameTileWriter::new(&frame.sequence, &core, &refs_for(&frame.sequence), 0).unwrap();
     let padded = install_source(writer.syntax_mut(), &source, frame.chroma);
     let lambda = Lambda::from_qindex(90, config.bit_depth).unwrap();
-    let mut coder = SourceResidualCoder::new(&padded, 90, config.bit_depth, &frame.preset, lambda);
+    let mut coder = SourceResidualCoder::new(
+        padded.subsampling(),
+        90,
+        config.bit_depth,
+        &frame.preset,
+        lambda,
+    );
     let flags = writer
         .search_superblock(|syntax, root| {
             let mut trial = TrialCoder::new(syntax, &mut coder, &frame.preset, lambda, None);

@@ -15,23 +15,22 @@ pub(super) fn register(depth: BitDepth, source: &[u16], prediction: &[u16]) {
 }
 
 fn compound_terms(depth: BitDepth, source: &[u16], prediction: &[u16]) {
-    let close: [u16; 9] = std::array::from_fn(|i| prediction[i].saturating_sub((i % 2) as u16));
-    for (suffix, n, p1) in [
-        ("", 256, &source[1..257]),
-        ("/60", 60, &source[1..61]),
-        ("/7", 7, &source[1..8]),
-        ("/8", 8, &source[1..9]),
-        ("/9", 9, &source[1..10]),
-        ("/9/nearby", 9, &close[..]),
+    let close: [u16; 64] = std::array::from_fn(|i| prediction[i].saturating_sub((i % 2) as u16));
+    for (suffix, w, h, p1) in [
+        ("", 16, 16, &source[1..257]),
+        ("/4x4", 4, 4, &source[1..17]),
+        ("/8x8", 8, 8, &source[1..65]),
+        ("/8x8/nearby", 8, 8, &close[..]),
     ] {
-        let (s, p0) = (&source[..n], &prediction[..n]);
+        let (dims, n, stride) = (BlockDims::new(w, h).unwrap(), w * h, w + 3);
+        let (s, p0) = (&source[..stride * h], &prediction[..n]);
         let initial = || std::array::from_fn(|_| vec![i32::MAX; n + 1]);
         let case = Workload::new(
             depth,
             &format!("compound_terms{suffix}"),
             "compound-terms",
             format_args!(
-                r#""samples":{n},"sample_bytes":2,"output_sample_bytes":4,"guard":{},"pixels_per_call":{n},"input_pattern":"{suffix}""#,
+                r#""block":[{w},{h}],"source_stride":{stride},"sample_bytes":2,"output_sample_bytes":4,"guard":{},"pixels_per_call":{n},"input_pattern":"{suffix}""#,
                 i32::MAX
             ),
             || {
@@ -50,8 +49,9 @@ fn compound_terms(depth: BitDepth, source: &[u16], prediction: &[u16]) {
             initial,
             |kernel, [de, ee]| {
                 kernel.compound_terms(
-                    black_box(s),
+                    (black_box(s), stride),
                     (black_box(p0), black_box(p1)),
+                    dims,
                     &mut de[..n],
                     &mut ee[..n],
                 )
