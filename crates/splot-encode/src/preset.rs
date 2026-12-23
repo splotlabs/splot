@@ -609,10 +609,10 @@ pub struct PresetParams {
     /// its preset (screen IntraBC, FSC, palette, integer MV, lossless tools)
     /// when it looks like screen content.
     pub screen_detect: bool,
-    /// The winning luma mode of an intra leaf gets RD trials against
-    /// `DC_PRED` palettes of 2 to 8 of the leaf's most frequent luma values;
-    /// off disables `allow_screen_content_tools`. Off in every row: it pays
-    /// only on screen content, whose preset rows turn it on.
+    /// Compare the best intra luma mode with `DC_PRED` palettes of 2 to 8
+    /// frequent luma values. Only `SCREEN_PRESETS` enables palette trials by
+    /// default. With `integer_mv` on, `allow_screen_content_tools` stays set
+    /// even when palette search is off (§ 5.18.3.3).
     pub palette: bool,
     /// Key and `intra_only` frames code `allow_intrabc`, and each leaf of
     /// at most 64x64 (other than 64x64) gets an RD trial of the closest

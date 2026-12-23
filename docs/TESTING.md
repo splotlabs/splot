@@ -215,10 +215,10 @@ Match attempts by generation, coding index and retry. Only `recoded` or `tip` re
 `primary_slot` identifies the planned reference slot (−1 if absent). The frame can still start with default CDFs.
 Charge each attempt, including hidden frames. Count only `Committed` as output blocks.
 
-Run fractions cover fresh partition searches and cache hits, including chroma-only leaves and discarded partitions.
-They measure staged inter, multiple choices, permitted palette, motion and fresh search.
-Use `CapacityBlocks` to find full lists with proposals left. Check the legality of each alternative separately.
-Separate eligibility from search counts. Setup time includes motion search construction and the block vector index.
+Run fractions cover staged inter, multiple choices, palette eligibility, motion and fresh search. They include cache hits, chroma-only leaves and discarded partitions.
+Use `CapacityBlocks` to find full lists with proposals left. Check each alternative for legality.
+The `screen` field records frame permission. With `integer_mv` on, `screen` can be true even when `palette` is false.
+Setup time includes motion search construction and the block vector index. The inter hash index (`hash_index`) requires both `palette` and `fsc`.
 
 Choice arrays use intra, palette, IntraBC, near, new, global, compound, skip and warp order.
 For staged search (`fast_md = 1`), `Generated` counts proposals. `Preselection` counts removals by class ranking or an exact early match.
