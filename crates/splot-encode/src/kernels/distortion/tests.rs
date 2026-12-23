@@ -167,11 +167,8 @@ fn constant_difference_values() {
         let a = vec![300u16; w * h];
         let b = vec![297u16; w * h];
         let n = (w * h) as u64;
-        for k in [
-            &ScalarKernels as &dyn EncoderKernels,
-            &SimdKernels,
-            kernels(),
-        ] {
+        let scalar: &dyn EncoderKernels = &ScalarKernels;
+        for k in [scalar, &SimdKernels, kernels()] {
             assert_eq!(u64::from(k.sad(&a, w, &b, w, dims)), 3 * n);
             assert_eq!(k.sse(&a, w, &b, w, dims), 9 * n);
             assert_eq!(k.satd(&a, w, &b, w, dims), 3 * n, "flat SATD at {w}x{h}");
@@ -181,11 +178,13 @@ fn constant_difference_values() {
 
 #[test]
 fn satd_of_one_hadamard_basis_is_one_coefficient() {
-    let dims = BlockDims::new(4, 4).unwrap();
-    let a = [110, 90].repeat(8);
-    let b = [100u16; 16];
-    assert_eq!(ScalarKernels.satd(&a, 4, &b, 4, dims), 160);
-    assert_eq!(SimdKernels.satd(&a, 4, &b, 4, dims), 160);
+    for (w, h) in [(4, 4), (8, 8), (8, 16), (16, 8), (16, 16)] {
+        let dims = BlockDims::new(w, h).unwrap();
+        let a = [110, 90].repeat(w * h / 2);
+        let b = vec![100; w * h];
+        assert_eq!(ScalarKernels.satd(&a, w, &b, w, dims), 10 * (w * h) as u64);
+        assert_eq!(SimdKernels.satd(&a, w, &b, w, dims), 10 * (w * h) as u64);
+    }
 }
 
 #[test]
@@ -220,5 +219,6 @@ fn accumulator_and_signed_difference_boundaries() {
         let dims = BlockDims::new(256, 256).unwrap();
         assert_eq!(SimdKernels.sse(&a, 256, &b, 256, dims), square << 16);
         assert_eq!(SimdKernels.sad(&a, 256, &b, 256, dims), u32::from(v) << 16);
+        assert_eq!(SimdKernels.satd(&a, 256, &b, 256, dims), u64::from(v) << 16);
     }
 }
