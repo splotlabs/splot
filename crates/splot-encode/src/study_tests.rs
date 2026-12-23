@@ -520,7 +520,7 @@ fn refinement_keeps_partition_trials_separate_and_counts_final_syntax_once() {
     for (scope, threads) in [(Scope::Observe, 1_usize), (Scope::Candidate, 4)] {
         cfg.threads = ThreadCount::from(threads);
         let (packets, study, observed) = run(&cfg, Some(scope), 3, true);
-        assert!(expected == packets);
+        assert_eq!(expected, packets);
         assert_eq!(trace, observed);
         let mut study = study.unwrap();
         check_attempts(&mut study, trace.as_ref().unwrap(), &packets);
