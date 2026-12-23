@@ -34,15 +34,9 @@ fn rounded_average_simd<S: Simd, T: ReconSample>(simd: S, a: &[T], b: &[T], dst:
     {
         use core::arch::aarch64::*;
         fearless_simd::kernel!(
-            fn neon_rounded_average(
-                t: Neon,
-                a: &[u16],
-                b: &[u16],
-                dst: &mut [u16],
-                n: usize,
-            ) -> () {
+            fn neon_rounded_average(t: Neon, a: &[u16], b: &[u16], dst: &mut [u16]) -> () {
                 let mut x = 0;
-                while x + 8 <= n {
+                while x + 8 <= dst.len() {
                     let av: uint16x8_t = u16x8::from_slice(t, &a[x..x + 8]).into();
                     let bv: uint16x8_t = u16x8::from_slice(t, &b[x..x + 8]).into();
                     let v: u16x8<_> = vrhaddq_u16(av, bv).simd_into(t);
@@ -51,7 +45,7 @@ fn rounded_average_simd<S: Simd, T: ReconSample>(simd: S, a: &[T], b: &[T], dst:
                 }
             }
         );
-        neon_rounded_average(t, a, b, dst, dst.len());
+        neon_rounded_average(t, a, b, dst);
         return;
     }
     let pairs = a.as_chunks().0.iter().zip(b.as_chunks().0);
@@ -146,22 +140,34 @@ fn interpolate<S: Simd, A: ReconSample, B: ReconSample>(
     let square = [0, 1, below, below + 1];
     match (xf, yf) {
         (4, 0) | (0, 4) => {
-            let blend = |[a, b]: [_; 2]| (a + b + 1) >> 1;
+            let blend = {
+                #[inline(always)]
+                |[a, b]: [_; 2]| (a + b + 1) >> 1
+            };
             tap_packs(simd, src, pred, dims, pair, blend, visit);
         }
         (_, 0) | (0, _) => {
             let (wa, wb) = (splat(8 - xf - yf), splat(xf + yf));
-            let blend = |[a, b]: [_; 2]| (a * wa + b * wb + 4) >> 3;
+            let blend = {
+                #[inline(always)]
+                |[a, b]: [_; 2]| (a * wa + b * wb + 4) >> 3
+            };
             tap_packs(simd, src, pred, dims, pair, blend, visit);
         }
         (4, 4) => {
-            let blend = |[a, b, c, d]: [_; 4]| (a + b + c + d + 2) >> 2;
+            let blend = {
+                #[inline(always)]
+                |[a, b, c, d]: [_; 4]| (a + b + c + d + 2) >> 2
+            };
             tap_packs(simd, src, pred, dims, square, blend, visit);
         }
         _ => {
             let weights = [(8 - xf) * (8 - yf), xf * (8 - yf), (8 - xf) * yf, xf * yf];
             let [wa, wb, wc, wd] = weights.map(splat);
-            let blend = |[a, b, c, d]: [_; 4]| (a * wa + b * wb + c * wc + d * wd + 32) >> 6;
+            let blend = {
+                #[inline(always)]
+                |[a, b, c, d]: [_; 4]| (a * wa + b * wb + c * wc + d * wd + 32) >> 6
+            };
             tap_packs(simd, src, pred, dims, square, blend, visit);
         }
     }
@@ -356,10 +362,19 @@ fn fast_bilinear_predict_simd<S: Simd, T: ReconSample>(
     }
     let out = dst.as_chunks_mut().0;
     let mut at = 0;
-    interpolate(simd, pred, pred, pred.1, dims, frac, |_, predicted| {
-        store16(predicted, &mut out[at]);
-        at += 1;
-    });
+    interpolate(
+        simd,
+        pred,
+        pred,
+        pred.1,
+        dims,
+        frac,
+        #[inline(always)]
+        |_, predicted| {
+            store16(predicted, &mut out[at]);
+            at += 1;
+        },
+    );
 }
 
 /// The SAD of every `row_step`-th row of a block against its
@@ -571,9 +586,18 @@ fn fast_bilinear_sad_simd<S: Simd, A: ReconSample, B: ReconSample>(
     }
     let (src, visited) = ((src, src_stride * row_step), (pred, pred_stride * row_step));
     let mut acc = i32x8::splat(simd, 0);
-    interpolate(simd, src, visited, pred_stride, dims, frac, |a, b| {
-        acc += (a - b).cast_signed().abs().pairwise_widening_add();
-    });
+    interpolate(
+        simd,
+        src,
+        visited,
+        pred_stride,
+        dims,
+        frac,
+        #[inline(always)]
+        |a, b| {
+            acc += (a - b).cast_signed().abs().pairwise_widening_add();
+        },
+    );
     acc.reduce_sum() as u64 * row_step as u64
 }
 

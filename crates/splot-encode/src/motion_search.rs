@@ -1357,6 +1357,11 @@ impl MotionSearch {
         block: (usize, usize, usize, usize),
     ) -> Result<u64> {
         let use_bilinear = filter == InterpolationFilter::Bilinear || self.fast_me >= 3;
+        if let [(ref0, mv0)] = *lists
+            && use_bilinear
+        {
+            return self.bilinear_satd(syntax, ref0, mv0, filter, block);
+        }
         with_predictions(|[p0, p1, average]| match *lists {
             [(ref0, mv0), (ref1, mv1)] => {
                 let (left, top, width, height) = block;
@@ -1364,10 +1369,11 @@ impl MotionSearch {
                 let dims = BlockDims::new(width, height).map_err(TileWriterError::Kernel)?;
                 let unscaled = |at: usize| self.references.get(at).filter(|r| !r.scaled);
                 let pair = unscaled(ref0).zip(unscaled(ref1));
-                let bilinear = pair.filter(|_| use_bilinear).is_some_and(|(r0, r1)| {
-                    Self::fill_bilinear(r0, (left, top), dims, mv0, p0)
-                        && Self::fill_bilinear(r1, (left, top), dims, mv1, p1)
-                });
+                let bilinear = use_bilinear
+                    && pair.is_some_and(|(r0, r1)| {
+                        Self::fill_bilinear(r0, (left, top), dims, mv0, p0)
+                            && Self::fill_bilinear(r1, (left, top), dims, mv1, p1)
+                    });
                 if !bilinear {
                     predict_into_buf(syntax, ref0, block, (mv0, filter), p0)?;
                     predict_into_buf(syntax, ref1, block, (mv1, filter), p1)?;
@@ -1378,7 +1384,6 @@ impl MotionSearch {
                 rounded_average(p0, p1, average, dims);
                 self.satd(block, &average[..n])
             }
-            [(ref0, mv0)] if use_bilinear => self.bilinear_satd(syntax, ref0, mv0, filter, block),
             [(ref0, mv0)] => {
                 let n = predict_into_buf(syntax, ref0, block, (mv0, filter), p0)?;
                 self.satd(block, &p0[..n])

@@ -83,7 +83,8 @@ proptest! {
     #[test]
     fn kernels_match_scalar(
         size in (2u32..=8, 2u32..=8).prop_map(|(w, h)| (1usize << w, 1usize << h)),
-        pads in (0usize..70, 1usize..70), phase in 1u32..64, seed in any::<u32>(),
+        pads in (0usize..70, 1usize..70), seed in any::<u32>(),
+        phase in prop_oneof![1u32..64, proptest::sample::select(vec![4u32, 32, 36])],
     ) {
         let (strides, frac) = ((size.0 + pads.0, size.0 + pads.1), (phase % 8, phase / 8));
         check_random::<u8, u8>(size, strides, frac, seed);
@@ -109,17 +110,12 @@ fn check_extremes<T: ReconSample>(max: u16) {
             let pred: Vec<T> = (0..2 * h * stride)
                 .map(|i| sample(high(i % stride, i / stride)))
                 .collect();
-            for (src, phase) in [false, true]
-                .iter()
-                .flat_map(|on| (1..64).map(move |p| (*on, p)))
-            {
-                let src = vec![sample(src); 2 * h * stride];
-                check(
-                    (&src, stride),
-                    (&pred, stride),
-                    (w, h),
-                    (phase % 8, phase / 8),
-                );
+            for src in [false, true].map(sample) {
+                let src = vec![src; 2 * h * stride];
+                for phase in 1..64 {
+                    let frac = (phase % 8, phase / 8);
+                    check((&src, stride), (&pred, stride), (w, h), frac);
+                }
             }
         }
     }
