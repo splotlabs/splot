@@ -21,8 +21,7 @@ use crate::rate_control::FrameType;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PresetParams {
     /// log2 of the smallest square block size searched (2 = 4x4), per frame
-    /// kind. p7 searches 16x16 and up on leaf frames. Key frames search 4xN
-    /// from p0 to p6 and 8xN from p7 to p10.
+    /// kind. Key frames search 4xN from p0 to p6 and 8xN from p7 to p10.
     pub min_block_log2: Levels<u8>,
     /// log2 of the largest square block size searched (7 = 128x128); `8`
     /// also codes 256x256 superblocks in frames at least `sb256_min_height`
@@ -771,7 +770,7 @@ pub struct PresetParams {
     pub optflow_typed_rank: bool,
     /// Decoder-side vector refinement (`enable_refinemv`): compound blocks
     /// with a past and a future reference may code `use_refinemv`. On at
-    /// p0-p6.
+    /// p0-p7.
     pub refinemv: bool,
     /// TIP refinement (`enable_tip_refinemv`): with `tip` and `opfl` or
     /// `refinemv`, TIP blocks and TIP output frames refine their projected
@@ -1757,7 +1756,7 @@ preset_table! {
                                [    2,     2,     2,     2,     2,     2,     2,     3,     3,     3,     3],
                                [    2,     2,     2,     2,     2,     2,     3,     3,     3,     3,     3],
                                [    2,     2,     2,     2,     2,     2,     3,     3,     3,     3,     3],
-                               [    2,     2,     2,     2,     2,     2,     3,     4,     3,     3,     3]]),
+                               [    2,     2,     2,     2,     2,     2,     3,     3,     3,     3,     3]]),
         "Largest square block size to search, as a base-2 logarithm." [2, 8]
         max_block_log2:        [    8,     8,     8,     7,     7,     7,     6,     6,     6,     6,     6],
         "Minimum frame height in samples for 256x256 superblocks. Requires max_block_log2 of 8." [64, u16::MAX as i32]
@@ -1814,7 +1813,7 @@ preset_table! {
         hme_depth_floor:       frames([[    0,     0,     0,     0,     0,     0,     0,     8,     8,     8,     8]; 4]),
         "Fast partition search level per frame kind (0 off, 1 intra variance PD0, 2 quadtree with merged quadrants, 3 quadtree only, 4 direct open-loop quadtree)." [0, 4]
         fast_partition:        frames([
-                               [    0,     0,     0,     1,     1,     1,     2,     3,     3,     3,     4],
+                               [    0,     0,     0,     1,     1,     1,     2,     2,     3,     3,     4],
                                [    0,     0,     0,     1,     1,     1,     3,     3,     3,     4,     4],
                                [    0,     0,     0,     1,     2,     3,     3,     3,     4,     4,     4],
                                [    0,     0,     0,     1,     2,     3,     3,     3,     4,     4,     4]]),
@@ -1946,7 +1945,7 @@ preset_table! {
                                [  255,   255,   255,   255,   255,   255,   255,   255,     0,     0,     0],
                                [  255,   255,   255,   255,   255,   255,   255,   255,     0,     0,     0]]),
         "Motion precision to test. Use 0 for full, 1 for half, 2 for quarter, or 3 for eighth samples." [0, 3]
-        subpel_depth:          [    3,     3,     3,     2,     3,     3,     3,     1,     2,     2,     2],
+        subpel_depth:          [    3,     3,     3,     2,     3,     3,     3,     2,     2,     2,     2],
         "Fast motion search level per frame kind (0 full, 1 lazy pyramid/5-pt subpel, 2 3-step diamond/4-pt halfpel, 3 1-step cross/2-pt halfpel)." [0, 3]
         fast_me:               frames([
                                [    0,     0,     0,     1,     1,     1,     1,     1,     1,     1,     2],
@@ -2047,7 +2046,7 @@ preset_table! {
         "Score use_optflow in the compound shortlist and compare compound types against it on REFINE_SWITCHABLE frames. Requires opfl or opfl_refine_choose."
         optflow_typed_rank:    [false, false, false, false, false, false, false, false, false, false, false],
         "Allow decoder-side motion vector refinement."
-        refinemv:              [ true,  true,  true,  true,  true,  true,  true, false, false, false, false],
+        refinemv:              [ true,  true,  true,  true,  true,  true,  true,  true, false, false, false],
         "Refine TIP motion vectors. Requires opfl or refinemv."
         tip_refinemv:          [ true,  true,  true,  true,  true,  true,  true,  true, false, false, false],
         "Warped motion search level. Zero disables warp." [0, 2]
@@ -2081,7 +2080,7 @@ preset_table! {
                                [    0,     0,     0,     0,     0,     0,     0,     2,     3,     3,     3],
                                [    0,     0,     0,     0,     0,     0,     0,     2,     3,     3,     3]]),
         "Number of cross-component sample offset candidates to test." [0, 112]
-        ccso_candidates:       [    8,     6,     6,     4,     4,     4,     4,     2,     1,     0,     0],
+        ccso_candidates:       [    8,     6,     6,     4,     4,     4,     4,     4,     1,     0,     0],
         "Maximum log2 band count for CCSO band-only offsets." [3, 6]
         ccso_bo_band_log2:     [    3,     3,     3,     3,     3,     3,     3,     3,     3,     3,     3],
         "Control which earlier CCSO parameters to test again." [0, 2]
@@ -2091,13 +2090,13 @@ preset_table! {
         "Code gdf_unit_matches_sb_size: GDF units use the superblock size. Requires gdf_candidates and max_block_log2 of at most 6."
         gdf_unit_sb:           [false, false, false, false, false, false, false, false, false, false, false],
         "Search depth for the nonseparable luma Wiener filter."
-        wiener_ns:             [    2,     2,     2,     2,     2,     2,     2,     1,     1,     0,     0],
+        wiener_ns:             [    2,     2,     2,     2,     2,     2,     2,     2,     1,     0,     0],
         "Number of luma loop restoration unit sizes to test." [1, 4]
         lr_unit_sizes:         [    4,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
         "Number of chroma loop restoration unit sizes to test." [1, 4]
         lr_chroma_unit_sizes:  [    4,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
         "Search depth for the nonseparable chroma Wiener filter."
-        wiener_ns_chroma:      [    2,     2,     2,     2,     2,     2,     2,     1,     0,     0,     0],
+        wiener_ns_chroma:      [    2,     2,     2,     2,     2,     2,     2,     2,     0,     0,     0],
         "Code lr_tools_disable for luma PC-Wiener, luma Wiener-NS and chroma Wiener-NS, such as 1,0,0."
         lr_tools_disable:      [[false; 3]; 11],
         "Maximum number of classes to test in a luma Wiener filter bank." [1, u8::MAX as i32]
@@ -2350,7 +2349,13 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             opfl: i < 10,
             tip_refinemv: i < 10,
             primary_ref_choose: i < 4,
-            ccso_candidates: if i < 4 { 6 } else { natural.ccso_candidates },
+            ccso_candidates: match i {
+                0..=3 => 6,
+                7 => 2,
+                _ => natural.ccso_candidates,
+            },
+            wiener_ns: if i == 7 { 1 } else { natural.wiener_ns },
+            wiener_ns_chroma: if i == 7 { 1 } else { natural.wiener_ns_chroma },
             reference_layers: if i < 6 {
                 255
             } else if fast {
