@@ -1045,8 +1045,6 @@ impl IntraFrameCoder {
             }
             _ => Vec::new(),
         };
-        #[cfg(feature = "search-observer")]
-        let clock = crate::study::FrameWork::clock(self.trace.as_ref());
         let motion = MotionSearch::new_cached(
             first.syntax(),
             &padded,
@@ -1068,8 +1066,6 @@ impl IntraFrameCoder {
             let (l, s, w, h) = padded.luma();
             BvSearch::new(l, s, (w, h))
         });
-        #[cfg(feature = "search-observer")]
-        let setup_ns = clock.map_or(0, |time| time.elapsed().as_nanos());
         let (padded, motion, bv_search) = (&padded, motion.as_ref(), bv_search.as_ref());
         let (bit_depth, preset) = (self.bit_depth, &self.preset);
         let sb_cols = mi_cols.div_ceil(sb / 4);
@@ -1118,6 +1114,11 @@ impl IntraFrameCoder {
             reference_intra: reference_intra.as_deref(),
             row_refs: frame_row_refs,
             level: fast_md_level,
+            far_references: core.inter.as_ref().is_some_and(|inter| {
+                reference_pairs(plan, &inter.order_hints)
+                    .flatten()
+                    .all(|(display, reference)| display.abs_diff(reference) > 1)
+            }),
         };
         let wavefront = self.preset.wavefront
             && !single_pass
@@ -1188,31 +1189,12 @@ impl IntraFrameCoder {
                 target,
             ))
         };
-        #[cfg(feature = "search-observer")]
-        let work = crate::study::FrameWork::start(self.trace.as_ref(), || {
-            let count = writers
-                .iter()
-                .filter(|w| wavefront && w.superblock_grid().0 > 1)
-                .count();
-            crate::study::Setup::new(
-                &core,
-                plan.primary_slot,
-                &fast_inputs,
-                (want_bv, setup_ns),
-                single_pass,
-                count,
-            )
-        });
         let new_coder = || {
             let mut coder = SourceResidualCoder::new(padded, qindex, bit_depth, preset, lambda);
             coder.intrabc = bv_search;
             coder.context = context;
             coder.opfl_refine_type = tools.2.5;
             coder.cancel = Some(&self.cancel);
-            #[cfg(feature = "search-observer")]
-            {
-                coder.work = crate::study::Worker::new(work.clone());
-            }
             coder.fast_zero_cache.configure(
                 fast_md_level >= 2,
                 context.frame == crate::preset::FrameKind::Leaf,
@@ -1359,8 +1341,6 @@ impl IntraFrameCoder {
             }
             _ => coded,
         };
-        #[cfg(feature = "search-observer")]
-        let coded = crate::study::FrameWork::finish(work, coded)?;
         Ok(coded)
     }
 
@@ -1622,8 +1602,6 @@ pub(crate) struct SourceResidualCoder<'a> {
     pub(crate) cancel: Option<&'a crate::cancel::CancelToken>,
     /// The decision trace of the superblock in search.
     pub(crate) trace: Option<crate::trace::SearchTrace>,
-    #[cfg(feature = "search-observer")]
-    pub(crate) work: crate::study::Worker,
     /// Per-superblock scratch buffers reused across the superblock searches.
     pub(crate) trial_scratch: crate::mode_decision::TrialScratch,
 }
@@ -1679,8 +1657,6 @@ impl<'a> SourceResidualCoder<'a> {
             },
             cancel: None,
             trace: None,
-            #[cfg(feature = "search-observer")]
-            work: crate::study::Worker::default(),
             trial_scratch: crate::mode_decision::TrialScratch::default(),
         }
     }
@@ -1705,11 +1681,6 @@ thread_local! {
 }
 
 impl ResidualCoder for SourceResidualCoder<'_> {
-    #[cfg(feature = "search-observer")]
-    fn written(&self, choice: crate::tile_writer::LeafChoice) {
-        self.work.choice(crate::study::Stage::Written, choice);
-    }
-
     fn prefers_dct_only(&self) -> bool {
         self.fast_zero_cache
             .prefers_dct_only(self.lossless, self.preset)

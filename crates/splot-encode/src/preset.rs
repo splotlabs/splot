@@ -1824,7 +1824,7 @@ preset_table! {
         "Chroma rate-distortion multiplier percentage for 4:2:0 (100 neutral, attenuated for 4:2:2 and 4:4:4)." [25, 200]
         chroma_lambda_pct:     [   70,    70,    70,    70,    70,    70,    70,    70,    80,   100,   100],
         "Rate-distortion multiplier percentage (100 neutral)." [25, 200]
-        lambda_pct:            [   65,    65,    65,    65,    65,    65,    65,    70,   100,   100,   100],
+        lambda_pct:            [   65,    65,    65,    65,    65,    65,    65,    70,    70,    70,    70],
         "Allow luma blocks to hide the parity of the first nonzero coefficient."
         parity_hiding:         [false, false, false, false, false, false, false, false, false, false, false],
         "Use trellis-coded quantization. This mode excludes parity hiding."
@@ -1893,7 +1893,11 @@ preset_table! {
         "Motion precision to test. Use 0 for full, 1 for half, 2 for quarter, or 3 for eighth samples." [0, 3]
         subpel_depth:          [    3,     3,     3,     2,     3,     3,     3,     1,     2,     2,     2],
         "Fast motion search level per frame kind (0 full, 1 lazy pyramid/5-pt subpel, 2 3-step diamond/4-pt halfpel, 3 1-step cross/2-pt halfpel)." [0, 3]
-        fast_me:               frames([[    0,     0,     0,     1,     1,     1,     1,     2,     2,     2,     2]; 4]),
+        fast_me:               frames([
+                               [    0,     0,     0,     1,     1,     1,     1,     1,     1,     1,     2],
+                               [    0,     0,     0,     1,     1,     1,     1,     1,     1,     1,     2],
+                               [    0,     0,     0,     1,     1,     1,     1,     1,     1,     1,     1],
+                               [    0,     0,     0,     1,     1,     1,     1,     1,     1,     1,     1]]),
         "Largest qindex that allows eighth-pel vectors. Requires subpel_depth of 3. Zero disables eighth-pel vectors."
         eighth_pel_max_qindex: [  128,   128,   128,     0,   128,   128,   128,     0,     0,     0,     0],
         "Number of compound candidates to test with full rate-distortion trials. Zero also disables skip-mode blocks."
@@ -2205,7 +2209,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             sdp_chroma_search: 0,
             extended_sdp: 0,
             min_block_log2: Levels::all(if fast { 3 } else { 2 }),
-            max_block_log2: if fast { 6 } else { natural.max_block_log2 },
+            max_block_log2: if i < 3 { natural.max_block_log2 } else { 6 },
             none_breakout: Levels::all(0),
             breakout_area: Levels::all(255),
             leaf_reuse: Levels::all(0),
@@ -2231,6 +2235,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
                 _ => natural.intra_modes,
             },
             chroma_lambda_pct: if i < 9 { 70 } else { 100 },
+            lambda_pct: if fast { 100 } else { natural.lambda_pct },
             tx_type_model_keep: 0,
             cctx: i < 10,
             inter_ddt: i == 0,
@@ -2253,10 +2258,10 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             subpel_depth: [3, 3, 3, 2, 2, 2, 2, 1, 2, 2, 2][i],
             eighth_pel_max_qindex: if i < 3 { 128 } else { 0 },
             compound_candidates: [8, 6, 6, 6, 4, 4, 3, 2, 1, 1, 1][i],
-            fast_me: if i == 3 {
-                Levels::all(0)
-            } else {
-                natural.fast_me
+            fast_me: match i {
+                3 => Levels::all(0),
+                9 | 10 => Levels::all(2),
+                _ => natural.fast_me,
             },
             drl_reorder_always: i < 3,
             mv_traj: i < 3,
