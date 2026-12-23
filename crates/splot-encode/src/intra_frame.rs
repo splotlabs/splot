@@ -42,7 +42,7 @@ pub(crate) use crate::frame::visible_planes;
 use crate::gop::{self, GopFrame, TipFrameChoice};
 use crate::grain;
 use crate::intrabc::BvSearch;
-use crate::kernels::rdoq::{CoeffRates, RdoqBlock, hide_parity, parity_moves, rdoq};
+use crate::kernels::rdoq::{CoeffRates, RdoqBlock, hide_parity, rdoq};
 use crate::kernels::tcq::{TcqScratch, tcq};
 use crate::kernels::{ForwardTransform2d, Quantizer, kernels};
 use crate::level::removal_timing_obu;
@@ -2457,12 +2457,14 @@ pub(crate) fn hide<R: CoeffRates>(
     let Some(parity) = parity else {
         return Ok(0);
     };
-    let holds = |levels: &[i32]| parity.holds(levels).map_err(TileWriterError::from);
-    if holds(levels)? {
-        return Ok(0);
-    }
-    let moves = parity_moves(block, coeffs, rates, lambda_q8, levels).map_err(kernel)?;
-    hide_parity(holds, moves, (levels, dequant))
+    hide_parity(
+        |l| parity.holds(l).map_err(TileWriterError::from),
+        block,
+        coeffs,
+        rates,
+        lambda_q8,
+        (levels, dequant),
+    )
 }
 
 type RotatedPair = (Vec<i32>, Vec<i32>, u8);

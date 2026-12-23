@@ -31,6 +31,8 @@ impl IntraTileSyntax {
 }
 
 impl ParityHiding {
+    pub(crate) const MAX_AC: u32 = NUM_BASE_LEVELS + COEFF_BASE_RANGE + 1;
+
     /// `Some(sumAbs1)` when the row-major adjusted `levels` make the block
     /// hide the parity of its scan index 0 level (`isHidden`): that level's
     /// magnitude must then have the parity `sumAbs1`, and the block codes
@@ -44,7 +46,6 @@ impl ParityHiding {
     pub fn sum_abs1(&self, levels: &[i32]) -> Result<Option<u32>> {
         const SHORT: super::EncoderSyntaxError =
             super::EncoderSyntaxError::Unsupported("levels shorter than the block");
-        const LIMIT: u32 = NUM_BASE_LEVELS + COEFF_BASE_RANGE + 1;
         let (w, h) = super::tx_log2(self.tx_size)?;
         let levels = levels.get(..1 << (w.min(5) + h.min(5))).ok_or(SHORT)?;
         let dc = levels[0].unsigned_abs();
@@ -54,11 +55,11 @@ impl ParityHiding {
             for row in levels.as_chunks::<8>().0 {
                 let level = i32x8::load_array_ref(simd, row).unsigned_abs();
                 count += level.min(1);
-                sum += level.min(LIMIT);
+                sum += level.min(Self::MAX_AC);
             }
             (count.reduce_sum(), sum.reduce_sum())
         });
-        Ok((nonzero - dc.min(1) >= PHTHRESH).then_some((sum - dc.min(LIMIT)) & 1))
+        Ok((nonzero - dc.min(1) >= PHTHRESH).then_some((sum - dc.min(Self::MAX_AC)) & 1))
     }
 
     /// Whether `levels` keep the rule: they hide no parity, or the one their
