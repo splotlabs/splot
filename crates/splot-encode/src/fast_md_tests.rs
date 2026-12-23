@@ -838,3 +838,43 @@ fn refined_leaves_decode_alike_on_any_thread_count() {
         );
     }
 }
+
+/// Frame 2 covers the left half of the texture that moves in frame 4, so only
+/// a new vector into the second past reference of frame 4 predicts that half.
+#[test]
+fn fast_md_level2_base_frame_searches_its_second_past_reference() {
+    let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 4, false);
+    (cfg.width, cfg.height) = (128, 128);
+    cfg.preset_overrides.extend([
+        ("bitrate_mini_gop_size".into(), "2".into()),
+        ("mini_gop_size".into(), "2".into()),
+        ("fast_me".into(), "1".into()),
+    ]);
+    let texture = |pts, shift, scene| crate::lookahead::tests::frame(&cfg, pts, shift, scene);
+    let (open, cover) = (texture(2, 0, 0), texture(2, 0, 1));
+    let (mut covered, cover) = (open.samples(), cover.samples());
+    for (covered, cover) in covered.iter_mut().zip(&cover) {
+        let width = cover.len().isqrt();
+        for (row, cover) in covered.chunks_mut(width).zip(cover.chunks(width)) {
+            row[..width / 2].copy_from_slice(&cover[..width / 2]);
+        }
+    }
+    let frames = [
+        texture(0, 0, 0),
+        texture(1, 0, 0),
+        SourceFrame::new(&cfg, 2, covered).unwrap(),
+        texture(3, 2, 0),
+        texture(4, 2, 0),
+    ];
+    let (units, recons) = encode_base_layer(&cfg, frames);
+    assert_same_samples(
+        &decode(&units.concat()),
+        &recons.concat(),
+        "second reference",
+    );
+    let (new_texture, uncovered) = (units[1].len(), units[3].len());
+    assert!(
+        uncovered < new_texture,
+        "{uncovered} bytes to uncover the texture, {new_texture} to cover it"
+    );
+}

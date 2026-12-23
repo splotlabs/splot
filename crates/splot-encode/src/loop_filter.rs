@@ -312,11 +312,6 @@ pub(crate) struct Recording<'a, C> {
 }
 
 impl<C: ResidualCoder> ResidualCoder for Recording<'_, C> {
-    #[cfg(feature = "search-observer")]
-    fn written(&self, choice: LeafChoice) {
-        self.coder.written(choice);
-    }
-
     fn needs_prediction(&self) -> bool {
         self.coder.needs_prediction()
     }

@@ -4111,7 +4111,7 @@ module = "crates/splot-encode/src/y4m.rs"
 change_id = "encoder-y4m-input"
 owner = "encoder"
 risk = "medium"
-notes = "Input format plumbing; not normative AV2 syntax. Y4mReader streams YUV4MPEG2 over any Read: W/H/F/I/A/C tags, XYSCSS fallback, 420jpeg/420mpeg2/420paldv/420/422/444/mono and pN high-bit-depth layouts, 8-bit and 2-byte little-endian samples. The header gives XCOLORRANGE and the 4:2:0 siting as options and an absent I tag as unknown; Y4mReader::tags gives every stream tag as written. Y4mReader::new requires a positive frame rate. Y4mReader::new_for_samples reports an unknown rate for an omitted F tag or F0:0. Malformed headers, oversized dimensions and truncated frames are typed errors, and frame buffers grow only with bytes read. SourceFrame owns u16 planes sized from Config and rejects short planes, bad strides and out-of-range samples."
+notes = "Input format plumbing; not normative AV2 syntax. Y4mReader streams YUV4MPEG2 over any Read: W/H/F/I/A/C tags, XYSCSS fallback, 420jpeg/420mpeg2/420paldv/420/422/444/mono and pN high-bit-depth layouts, 8-bit and 2-byte little-endian samples. The header gives XCOLORRANGE and the 4:2:0 siting as options and an absent I tag as unknown; Y4mReader::tags gives every stream tag as written. Y4mReader::new requires a positive frame rate. Y4mReader::new_for_samples reports an unknown rate for an omitted F tag or F0:0. Malformed headers, oversized dimensions and truncated frames are typed errors, and frame buffers grow only with bytes read. SourceFrame owns planes sized from Config, u8 for 8-bit and u16 for 10-bit samples, and rejects short planes, bad strides and out-of-range samples."
 
 [feature.status]
 mapped = "done"
@@ -6461,7 +6461,7 @@ module = "crates/splot-encode/src/intra_frame.rs"
 change_id = "enc-sb256"
 owner = "encoder"
 risk = "medium"
-notes = "PresetParams::max_block_log2 8 (presets 0-2) codes use_256x256_superblock in frames at least sb256_min_height (720) tall: inter frames search 256x256 superblocks and leaves, intra frames keep 128x128 (6.4.3). The loop-filter search sizes luma restoration units by the frame superblock; the encoder_syntax facade codes no transform block of a 64x64 chunk that starts outside the frame (5.20.7.23), which only a 256x256 leaf has. SCREEN_PRESETS take the value of the natural row, except 6 at p8 to p10 (2026-12-22, 7 against 6 in 128x128 superblocks, 30 frames, Y on screendata / desktop_credits: p5 -0.50/-0.52% at 1.05x/1.10x instructions, p4 -0.77/-0.34% at 1.07x/1.11x, p3 -0.69/-0.21% at 1.08x/1.10x). Against main 9ec81da32 (2026-10-26): niklas 720p f6 p2 Y -0.19% YUV -0.21% at 1.054x CPU (placed); p6 Y -0.24% YUV -0.19% at 1.102x (data, not placed)."
+notes = "PresetParams::max_block_log2 8 (presets 0-2) codes use_256x256_superblock in frames at least sb256_min_height (720) tall: inter frames search 256x256 superblocks and leaves, intra frames keep 128x128 (6.4.3). The loop-filter search sizes luma restoration units by the frame superblock; the encoder_syntax facade codes no transform block of a 64x64 chunk that starts outside the frame (5.20.7.23), which only a 256x256 leaf has. SCREEN_PRESETS take the value of the natural row, except 6 at p3 to p10 (2026-12-23, 6 against 7: IntraBC copies start closer in 64x64 superblocks; screendata 25 frames / desktop_credits 30 frames, Y: p5 -8.04/-2.25% at 0.94x/0.83x instructions, p4 -8.20/-1.74% at 0.93x/0.83x, p3 -8.80/-1.48% at 0.92x/0.83x). Against main 9ec81da32 (2026-10-26): niklas 720p f6 p2 Y -0.19% YUV -0.21% at 1.054x CPU (placed); p6 Y -0.24% YUV -0.19% at 1.102x (data, not placed)."
 
 [feature.status]
 mapped = "done"
@@ -20102,7 +20102,7 @@ module = "crates/splot-encode/src/motion_search.rs"
 change_id = "encode-fast-hme-motion"
 owner = "encoder"
 risk = "low"
-notes = "PresetParams::fast_me (Levels<u8> in 0..=3, 0 at p0-p2, 1 at p3-p6, 2 at p7-p10). Level 0 builds half/quarter luma pyramids and runs full-range coarse-to-fine search plus 8-neighbour sub-pel refinement. Level 1 omits coarse pyramids when motion_range <= 16 (running step-2 then step-1 cardinal diamond full-pel around seeds, or 1-step when open-loop SAD is within me_seeds * samples) and uses 4-cardinal plus 1 winning diagonal sub-pel refinement across subpel_depth. Level 2 omits coarse pyramids unconditionally and runs a 3-step small-diamond full-pel search from seeds plus 4-cardinal half-pel refinement. Level 3 omits coarse pyramids and runs a 1-step cross full-pel check plus 2 half-pel probes along the winning gradient axis."
+notes = "PresetParams::fast_me (Levels<u8> in 0..=3, 0 at p0-p2, 1 at p3-p9 and in the mid and leaf frames of p10, else 2). Level 0 builds half/quarter luma pyramids and runs full-range coarse-to-fine search plus 8-neighbour sub-pel refinement. Level 1 omits coarse pyramids when motion_range <= 16 (running step-2 then step-1 cardinal diamond full-pel around seeds, or 1-step when open-loop SAD is within me_seeds * samples) and uses 4-cardinal plus 1 winning diagonal sub-pel refinement across subpel_depth. Level 2 omits coarse pyramids unconditionally and runs a 3-step small-diamond full-pel search from seeds plus 4-cardinal half-pel refinement. Level 3 omits coarse pyramids and runs a 1-step cross full-pel check plus 2 half-pel probes along the winning gradient axis."
 
 [feature.status]
 mapped = "done"
