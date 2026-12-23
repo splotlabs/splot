@@ -205,7 +205,6 @@ impl MotionSearch {
         let fast_me = preset.fast_me.at(context);
         let fast_md = preset.fast_md.at(context);
         let build_coarse = builds_pyramid(fast_me, range);
-        let (luma, stride, width, height) = source.luma();
         let (vis_w, vis_h) = source.visible_luma()?;
         let ref_cap = syntax.reference_count();
         let pad = if fast_me >= 3 && !build_coarse && !(preset.palette && preset.fsc) {
@@ -258,19 +257,7 @@ impl MotionSearch {
             slot_caches.push(cache);
         }
         let mv_step = syntax.mv_step().unsigned_abs();
-        let source = if build_coarse {
-            Pyramid::build(
-                Arc::new(Plane::build_from_rows(width, height, 0, |y| {
-                    &luma[y * stride..][..width]
-                })),
-                true,
-            )
-        } else {
-            Pyramid::build(
-                Arc::new(Plane::from_strided(luma, stride, width, height)),
-                false,
-            )
-        };
+        let source = Pyramid::build(source.shared_luma(), build_coarse);
         let hash_index = (preset.palette && preset.fsc)
             .then(|| {
                 let tables = references.iter().zip(&slot_caches).map(|(r, cache)| {
@@ -2131,28 +2118,28 @@ mod tests {
         }
     }
 
-    #[test]
-    fn inter_hash_index_recovers_large_shift_and_quantized_recon() {
-        let make_plane = |pad: usize, ox: usize, oy: usize, delta: i16| {
-            Plane::build(256, 192, pad, |y, row| {
-                row.fill(234);
+    fn check_hash_search<T: splot_recon::ReconSample>() {
+        let make_plane = |pad: usize, ox: usize, oy: usize, delta: u16| {
+            Plane::<T>::build(256, 192, pad, |y, row| {
+                let sample = |value| T::try_from_u16(value).unwrap();
+                row.fill(sample(234));
                 if (oy + 8..oy + 16).contains(&y) {
                     let dy = y - (oy + 8);
                     for dx in 0..8 {
-                        let v = if (dx + dy * 2).is_multiple_of(3) {
-                            44i16
+                        let dark = (dx + dy * 2).is_multiple_of(3);
+                        let value: u16 = if dark { 44 } else { 234 };
+                        row[ox + 8 + dx] = sample(if (dx ^ dy) & 1 == 0 {
+                            value + delta
                         } else {
-                            234i16
-                        };
-                        row[ox + 8 + dx] = (v + if (dx ^ dy) & 1 == 0 { delta } else { -delta })
-                            .clamp(0, 255) as u16;
+                            value - delta
+                        });
                     }
                 }
             })
         };
         let reference = make_plane(EDGE, 16, 16, 0);
         let source = make_plane(0, 160, 112, 0);
-        let tables = SourceHashTables::of_plane(&reference, true).map(Arc::new);
+        let tables = SourceHashTables::of_luma(reference.visible().unwrap(), true).map(Arc::new);
         let idx = InterHashIndex::build(&source, [tables], true, false).unwrap();
         let hit = idx.search(&source, &reference, 0, (160, 112, 16, 16), &|_, _| 0);
         assert_eq!(hit, Some(((-144, -96), 0, 0)));
@@ -2160,5 +2147,11 @@ mod tests {
         let noisy_ref = make_plane(EDGE, 16, 16, 1);
         let hit_q = idx.search(&source, &noisy_ref, 0, (160, 112, 16, 16), &|_, _| 0);
         assert_eq!(hit_q.map(|(mv, ..)| mv), Some((-144, -96)));
+    }
+
+    #[test]
+    fn inter_hash_index_recovers_large_shift_and_quantized_recon() {
+        check_hash_search::<u8>();
+        check_hash_search::<u16>();
     }
 }
