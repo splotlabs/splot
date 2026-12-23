@@ -7,10 +7,13 @@ use core::num::NonZeroUsize;
 use std::io::Read;
 
 use splot_core::simd::{SelectedBackend, SimdBackend};
+use splot_recon::{BitDepth, DecodedFrameInfo, PixelFormat};
 
 use crate::DecodeOptions;
 use crate::bitstream::byte_stream::{ReaderUnits, UnitSource};
 use crate::error::Result;
+use crate::pipeline::frame_store::OutputPictureObserver;
+use crate::pipeline::{PipelineFrame, PipelineFrameRate};
 use crate::runtime::DecodeRuntimeConfig;
 use crate::{DecodeFrameReport, PictureFrame};
 
@@ -20,6 +23,37 @@ pub_structs! {
     pub struct DecodeContext {
         runtime: DecodeRuntimeConfig, threads: NonZeroUsize,
         session: crate::pipeline::DecodeSession,
+    }
+    /// A picture that a [`DecodeContext`] wrote, reported or discarded.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[non_exhaustive]
+    pub struct OutputPictureEvent {
+        /// Visible width in luma samples.
+        pub width: usize,
+        /// Visible height in luma samples.
+        pub height: usize,
+        /// Sample bit depth.
+        pub bit_depth: BitDepth,
+        /// Chroma subsampling, or monochrome.
+        pub pixel_format: PixelFormat,
+        /// Frames per second as `(numerator, denominator)`, from the timing info or the IVF time base; `None` when the input has neither.
+        pub frame_rate: Option<(u32, u32)>,
+        /// Input bytes up to the end of the temporal unit that coded or showed the picture.
+        pub input_end: u64,
+    }
+}
+impl OutputPictureEvent {
+    pub(crate) fn new(info: &DecodedFrameInfo, frame: &PipelineFrame) -> Self {
+        let (visible, rate) = (info.visible_luma_rect(), frame.frame_rate);
+        Self {
+            width: visible.width(),
+            height: visible.height(),
+            bit_depth: info.bit_depth(),
+            pixel_format: info.pixel_format(),
+            frame_rate: (rate != PipelineFrameRate::ANNEX_B_DEFAULT)
+                .then_some((rate.numerator, rate.denominator)),
+            input_end: frame.props.user_data,
+        }
     }
 }
 type StreamWriter = fn(
@@ -61,6 +95,15 @@ impl DecodeContext {
     #[must_use]
     pub fn with_external_atlases(mut self, atlases: crate::ExternalAtlases) -> Self {
         self.session.external_atlases = atlases;
+        self
+    }
+    /// Calls `observer` after each output picture, on the thread that called the decode function.
+    #[must_use]
+    pub fn with_output_observer(
+        mut self,
+        observer: impl Fn(OutputPictureEvent) + Send + Sync + 'static,
+    ) -> Self {
+        self.session.observer = Some(Box::new(OutputPictureObserver(observer)));
         self
     }
     pub_getters! {

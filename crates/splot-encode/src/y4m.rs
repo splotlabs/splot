@@ -136,6 +136,11 @@ impl Y4mHeader {
     fn bytes_per_sample(&self) -> usize {
         if self.bit_depth > 8 { 2 } else { 1 }
     }
+
+    fn frame_bytes(&self) -> usize {
+        let samples: usize = self.plane_sizes().iter().map(|(w, h)| w * h).sum();
+        samples * self.bytes_per_sample()
+    }
 }
 
 /// Reads Y4M frames from any [`Read`]. Wrap unbuffered sources in a
@@ -197,6 +202,14 @@ impl<R: Read> Y4mReader<R> {
         split_tags(&self.tags)
     }
 
+    /// The number of frames in a stream of `stream_bytes` bytes when no frame header has a tag.
+    #[must_use]
+    pub fn frames_in(&self, stream_bytes: u64) -> u64 {
+        let header = "YUV4MPEG2 \n".len() + self.tags.len();
+        let frame = "FRAME\n".len() + self.header.frame_bytes();
+        stream_bytes.saturating_sub(header as u64) / frame as u64
+    }
+
     /// Reads the next frame as Y, U and V planes of `u16` samples, packed with
     /// stride equal to width. Chroma planes are empty for monochrome. Returns
     /// `None` at the end of the stream.
@@ -213,7 +226,7 @@ impl<R: Read> Y4mReader<R> {
         }
         let bytes_per_sample = self.header.bytes_per_sample();
         let sizes = self.header.plane_sizes();
-        let expected = sizes.iter().map(|(w, h)| w * h).sum::<usize>() * bytes_per_sample;
+        let expected = self.header.frame_bytes();
         self.buffer.clear();
         // Grows with the data actually read, so a lying header cannot force a huge allocation.
         (&mut self.reader)
@@ -407,6 +420,11 @@ mod tests {
         input.extend_from_slice(b"FRAME Ixyz\n");
         input.extend_from_slice(&[0; 10]);
         let mut reader = read(&input)?;
+        let untagged = (input.len() - " Ixyz".len()) as u64;
+        assert_eq!(
+            [untagged, untagged - 1, 0].map(|bytes| reader.frames_in(bytes)),
+            [2, 1, 0]
+        );
         let header = *reader.header();
         assert_eq!((header.width, header.height), (3, 2));
         assert_eq!((header.frame_rate, header.aspect), ((25, 1), (1, 1)));

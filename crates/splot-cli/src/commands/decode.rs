@@ -9,6 +9,7 @@ use std::io::{self, BufReader, BufWriter, Read as _, Write as _};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context as _, Result};
@@ -22,9 +23,12 @@ use splot_decode::{
     DecodeContext, DecodeDiagnosticDetails, DecodeDiagnosticReport, DecodeError, DecodeOptions,
     DecodeOutputError, DecodeOutputErrorDetails, DecodeRuntimeConfig, EmbeddedLayerId,
     EmbeddedLayerSelection, ExtendedLayerId, ExtendedLayerSelection, ExternalAtlases,
-    OperatingPointSelection, TemporalLayerId, TemporalLayerSelection, Y4mFrameRate,
+    OperatingPointSelection, OutputPictureEvent, TemporalLayerId, TemporalLayerSelection,
+    Y4mFrameRate,
 };
 use splot_parallel::{FrameDelay, ThreadCount};
+
+use crate::progress::{Meter, ProgressMode};
 
 mod hash;
 
@@ -108,6 +112,9 @@ pub(crate) struct DecodeArgs {
     /// Operating point to decode: `global:OPS_ID:OP_INDEX` or `local:XLAYER:OPS_ID:OP_INDEX`.
     #[arg(long, value_name = "SPEC", value_parser = parse_operating_point, conflicts_with_all = ["temporal_layer", "temporal_output_mask", "embedded_layer", "embedded_output_mask", "extended_layer", "extended_output_mask"])]
     operating_point: Option<OperatingPointSelection>,
+    /// Live status line on standard error: `auto` shows it on a terminal unless the samples go to standard output, `on` always (one line every 10 seconds in a file or pipe), `off` never.
+    #[arg(long, value_enum, value_name = "WHEN", default_value_t)]
+    progress: ProgressMode,
 }
 
 fn parse_layer_arg(v: &str, max: u8, name: &str) -> core::result::Result<Option<u8>, String> {
@@ -305,6 +312,49 @@ impl Serialize for DecodeDiagnosticJson<'_> {
     }
 }
 
+/// Gives `meter` the numbers of each output picture of `input`.
+fn picture_observer(
+    meter: &Meter,
+    args: &DecodeArgs,
+    input: &File,
+    ctx: &DecodeContext,
+) -> impl Fn(OutputPictureEvent) + Send + Sync + 'static {
+    let file = input.metadata().ok().filter(fs::Metadata::is_file);
+    let size = file.map(|file| file.len() as f64);
+    let given_rate = args
+        .frame_rate
+        .map(|rate| (rate.numerator(), rate.denominator()));
+    let name = args.input.display().to_string();
+    let machine = format!("{} threads, {}", ctx.threads(), ctx.selected_backend());
+    let total = args.limit.map(NonZeroU64::get);
+    let shared = Arc::clone(meter.shared());
+    move |picture| {
+        shared.update(|state| {
+            let status = &mut state.status;
+            status.total = total;
+            status.frames += 1;
+            status.bytes = status.bytes.max(picture.input_end);
+            status.input_done = size.map(|size| status.bytes as f64 / size);
+            status.rate = given_rate
+                .or(picture.frame_rate)
+                .map(|(numerator, denominator)| f64::from(numerator) / f64::from(denominator))
+                .filter(|rate| rate.is_normal());
+            if status.frames == 1 {
+                let rate = status
+                    .rate
+                    .map_or_else(String::new, |rate| format!(" {rate:.2} fps"));
+                state.notes.push(format!(
+                    "{name}: {}x{} {} {}-bit{rate}, {machine}",
+                    picture.width,
+                    picture.height,
+                    picture.pixel_format.as_str(),
+                    picture.bit_depth.bits(),
+                ));
+            }
+        });
+    }
+}
+
 pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
     let fmt = args.output_format.unwrap_or(DecodeOutputFormat::Y4m);
     if args.frame_rate.is_some() && fmt != DecodeOutputFormat::Y4m {
@@ -343,19 +393,22 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
         ctx = ctx.with_external_atlases(read_external_atlases(&args.external_atlas)?);
     }
     let output = args.output.as_deref();
+    let to_stdout = output.is_some_and(is_stdout_path);
+    let meter = Meter::start(args.progress, to_stdout, "decode")?;
+    if let Some(meter) = &meter {
+        let observer = picture_observer(meter, args, input.get_ref(), &ctx);
+        ctx = ctx.with_output_observer(observer);
+    }
+    let mut hashes = None;
     let result = match (fmt, output) {
         (DecodeOutputFormat::Null, _) => ctx
             .decode_discard_reader(input, options)
             .map_err(RunError::Decode),
         (DecodeOutputFormat::Hash, _) => {
             let be = ctx.simd_backend();
-            match ctx.decode_frame_report_reader(input, options, |f| hash::digest(be, f)) {
-                Ok(report) => {
-                    hash::render(&report, args.json)?;
-                    return Ok(ExitCode::SUCCESS);
-                }
-                Err(error) => Err(RunError::Decode(error)),
-            }
+            ctx.decode_frame_report_reader(input, options, |f| hash::digest(be, f))
+                .map(|report| hashes = Some(report))
+                .map_err(RunError::Decode)
         }
         (DecodeOutputFormat::Raw, Some(p)) if cfg!(unix) && p == Path::new("/dev/null") => ctx
             .decode_discard_reader(input, options)
@@ -370,7 +423,13 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
             anyhow::bail!("decode output target was not resolved")
         }
     };
+    if let Some(meter) = meter {
+        meter.finish(result.is_ok());
+    }
     let Err(error) = result else {
+        if let Some(report) = &hashes {
+            hash::render(report, args.json)?;
+        }
         return Ok(ExitCode::SUCCESS);
     };
     let report = match &error {
@@ -389,8 +448,7 @@ pub(crate) fn run(args: &DecodeArgs) -> Result<ExitCode> {
         }
     };
     if args.json {
-        let to_err = matches!(fmt, DecodeOutputFormat::Y4m | DecodeOutputFormat::Raw)
-            && output.is_some_and(is_stdout_path);
+        let to_err = matches!(fmt, DecodeOutputFormat::Y4m | DecodeOutputFormat::Raw) && to_stdout;
         let mut out: BufWriter<Box<dyn io::Write>> = BufWriter::new(if to_err {
             Box::new(io::stderr().lock())
         } else {

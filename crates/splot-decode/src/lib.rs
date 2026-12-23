@@ -84,7 +84,7 @@ mod test_support;
 mod tile;
 
 pub use bitstream::{extraction, stream_plan};
-pub use context::DecodeContext;
+pub use context::{DecodeContext, OutputPictureEvent};
 use core::fmt;
 pub use decoder::{
     AtlasComposite, AtlasCompositionError, AtlasCompositor, AtlasResamplingFilter,
