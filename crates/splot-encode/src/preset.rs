@@ -441,7 +441,7 @@ pub struct PresetParams {
     /// with these cells.
     pub pd_window: Levels<u8>,
     /// The first pass charges each square this many bits besides its
-    /// open-loop SAD.
+    /// residual.
     pub pd0_leaf_bits: u8,
     /// Open-loop adaptive partition depth floor, per frame kind (`0..=32`,
     /// `0` off): during the first partition pass (`pd_window != 255`), a
@@ -1720,7 +1720,7 @@ preset_table! {
                                [    2,     2,     2,     2,     2,     2,     3,     3,     3,     3,     3],
                                [    2,     2,     2,     2,     2,     2,     3,     4,     3,     3,     3]]),
         "Largest square block size to search, as a base-2 logarithm." [2, 8]
-        max_block_log2:        [    8,     8,     8,     7,     7,     7,     6,     6,     5,     5,     5],
+        max_block_log2:        [    8,     8,     8,     7,     7,     7,     6,     6,     6,     6,     6],
         "Minimum frame height in samples for 256x256 superblocks. Requires max_block_log2 of 8." [64, u16::MAX as i32]
         sb256_min_height:      [  720,   720,   720,   720,   720,   720,   720,   720,   720,   720,   720],
         "Code reduce_pb_aspect_ratio: leaves at most this aspect ratio, 2 or 4. Zero keeps every aspect ratio." [0, 4]
