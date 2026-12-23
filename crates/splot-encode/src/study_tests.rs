@@ -256,6 +256,7 @@ fn screen_searches_require_permission_and_discarded_leaves_do_not_count_as_writt
             ("intrabc".into(), enabled.to_string()),
             ("intrabc_drl".into(), drl.to_string()),
             ("warp".into(), "1".into()),
+            ("global_motion".into(), "0".into()),
         ];
         let (_, study, _) = run(&cfg, Some(Scope::Observe), 3, false);
         let study = study.unwrap();
@@ -288,8 +289,14 @@ fn screen_searches_require_permission_and_discarded_leaves_do_not_count_as_writt
                 assert!(setup.bv_index && setup.ibc);
             }
             copies += ibc;
-            assert!(counts.get(Metric::WarpReturned) <= counts.get(Metric::WarpSearch));
-            warps += counts.get(Metric::WarpSearch);
+            let searches = counts.get(Metric::WarpSearch);
+            let scored = counts.get(Metric::WarpScored);
+            let predictions = counts.get(Metric::WarpPredictions);
+            assert!(setup.warp || searches == 0);
+            assert!(searches <= scored + counts.get(Metric::WarpUnsupported));
+            assert!(predictions <= scored);
+            assert!(counts.get(Metric::WarpReturned) <= searches.min(predictions));
+            warps += predictions;
             if trials > 0 {
                 assert!(setup.screen && setup.palette);
             }
@@ -303,6 +310,30 @@ fn screen_searches_require_permission_and_discarded_leaves_do_not_count_as_writt
         assert!(warps > 0, "warp, level {level}");
         assert!(eligible >= searched);
         assert!(selected > written && written > 0);
+    }
+}
+
+#[test]
+fn disabled_warp_cannot_report_a_model_search() {
+    let mut cfg = config();
+    for level in [0, 1] {
+        cfg.preset_overrides = vec![
+            ("fast_md".into(), level.to_string()),
+            ("warp".into(), "1".into()),
+            ("global_motion".into(), "1".into()),
+        ];
+        let (_, study, _) = run(&cfg, Some(Scope::Motion), 3, false);
+        let mut blocked = 0;
+        for attempt in &study.unwrap().attempts {
+            let report = attempt.work.as_deref().unwrap();
+            assert!(!report.setup.warp);
+            blocked += report.partition.get(Metric::WarpBlocked);
+            assert_eq!(report.partition.get(Metric::WarpSearch), 0, "level {level}");
+            assert_eq!(report.partition.get(Metric::WarpScored), 0);
+            assert_eq!(report.partition.get(Metric::WarpUnsupported), 0);
+            assert_eq!(report.partition.get(Metric::WarpPredictions), 0);
+        }
+        assert!(blocked > 0, "level {level}");
     }
 }
 

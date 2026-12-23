@@ -621,9 +621,15 @@ fn inter_shortlist(
                 .get(rf)
                 .and_then(|x| *x)
                 .map_or(modes.mv, |(m, _)| m);
-            #[cfg(feature = "search-observer")]
-            coder.work.add(Metric::WarpSearch, 1);
-            let warps = crate::warp::search(syntax, motion, leaf, (rf, warp_mv, raw_cost), 1)?;
+            let warps = crate::warp::search(
+                syntax,
+                motion,
+                leaf,
+                (rf, warp_mv, raw_cost),
+                1,
+                #[cfg(feature = "search-observer")]
+                &coder.work,
+            )?;
             if let Some(&(_, wpred)) = warps.first()
                 && let Some(satd) = luma_pred_satd(syntax, coder, leaf, wpred)?
             {

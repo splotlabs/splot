@@ -82,7 +82,11 @@ impl Scope {
                     | Metric::SadGate
                     | Metric::MotionSearch
                     | Metric::MotionCached
+                    | Metric::WarpBlocked
                     | Metric::WarpSearch
+                    | Metric::WarpScored
+                    | Metric::WarpUnsupported
+                    | Metric::WarpPredictions
                     | Metric::WarpReturned
             ),
             Scope::Budget => matches!(
@@ -142,7 +146,11 @@ pub(crate) enum Metric {
     SadGate,
     MotionSearch,
     MotionCached,
+    WarpBlocked,
     WarpSearch,
+    WarpScored,
+    WarpUnsupported,
+    WarpPredictions,
     WarpReturned,
     PartitionTrial,
     OverBound,

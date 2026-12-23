@@ -231,6 +231,8 @@ Charge the extra searches in `refinement` separately. `Refined` counts leaves an
 `RankInput` covers the old choice, the staged list and transform splits. Check `RankUnsupported`, `RankPruned`, `RankEqual` and `RecodeTrial`.
 `PaletteSearch` counts color scans. `IbcSearch` counts block vector searches. Both include attempts that return no candidate.
 `MotionSearch` includes unsuccessful TIP NEWMV searches. `MotionCached` counts hits.
+`WarpBlocked` counts calls without a legal warp option. `WarpSearch` counts searches that reach model scoring.
+`WarpScored` includes scores that reuse a prediction. `WarpPredictions` counts fresh predictions. `WarpUnsupported` counts trials that return `Unsupported`.
 `WarpReturned` counts staged searches whose first proposal has a usable luma SATD. Full search counts any nonempty result.
 Search arrays cover only palette and IntraBC in `screen` and only inter choices in `motion`. Other entries show zero without measurement.
 Missing counters mean zero only within the selected group. `Written`, `Committed` and `Replaced` include every choice category.
