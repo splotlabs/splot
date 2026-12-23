@@ -17,8 +17,8 @@ use FrameHeaderParseStatus as Status;
 use splot_core::annexb::ObuEnvelope;
 use splot_core::bitio::BitReader;
 use splot_core::headers::frame::{
-    CcsoOffsets, CcsoPlaneParams, FrameHeaderParseInput, FrameRestorationType, FrameSize,
-    FrameType, MvPrecision, RefSlotFacts, RefSlotState, ReferenceHeaderState, SefTrailingBits,
+    CcsoPlaneParams, FrameHeaderParseInput, FrameRestorationType, FrameSize, FrameType,
+    MvPrecision, RefSlotFacts, RefSlotState, ReferenceHeaderState, SefTrailingBits,
     parse_frame_header_core_observed,
 };
 use splot_core::stream_reader::{StreamUnit, TemporalUnitReader};
@@ -101,11 +101,7 @@ helpers! {
         r
     }
     fn ccso_reuse_plane() -> CcsoPlaneParams {
-        CcsoPlaneParams {
-            ccso_planes: true, reuse_ccso: true, sb_reuse_ccso: false, ccso_ref_idx: Some(0),
-            ccso_bo_only: None, ccso_scale_idx: None, ccso_quant_idx: None, ccso_ext_filter: None,
-            ccso_edge_clf: None, ccso_max_band_log2: None, ccso_offset_idx: CcsoOffsets::default(),
-        }
+        CcsoPlaneParams { ccso_planes: true, reuse_ccso: true, ccso_ref_idx: Some(0), ..Default::default() }
     }
     fn tip_output_core_for_validation() -> (FrameHeaderCore, ByteOffset) {
         let (_, mut core, offset) = two_frame_core();
@@ -415,29 +411,45 @@ test_fns! {
             assert_ref_err(&reference.ccso_params_for_slot(s).unwrap_err(), &RefErr::MissingCcsoParams { slot: s as usize });
         }
 
-        let (_, mut core, offset) = two_frame_core();
+        let (sequence, mut core, offset) = two_frame_core();
         let ic = core.inter.as_mut().unwrap();
         (ic.num_total_refs, ic.ref_frame_idx) = (Some(1), [0].into_iter().collect());
-        let saved_ccso = core.ccso_params.clone().unwrap();
-        let reuse_plane = ccso_reuse_plane();
-        core.ccso_params.as_mut().unwrap().planes.push(reuse_plane).unwrap();
-        let mut disabled_ccso = saved_ccso.clone();
-        let mut dp = reuse_plane;
-        (dp.ccso_planes, dp.reuse_ccso, dp.ccso_ref_idx) = (false, false, None);
-        disabled_ccso.planes.push(dp).unwrap();
-        let mut r_ccso = empty_ref();
-        let ccso_msg = "CCSO reference slot 0 has no saved enabled plane 0; SavedCcsoPlanes must equal 1 when ccso_ref_idx is present";
-        for (saved, reuse, sb_reuse) in [(saved_ccso.clone(), true, false), (disabled_ccso.clone(), true, false), (disabled_ccso, false, true)] {
-            let p = &mut core.ccso_params.as_mut().unwrap().planes[0];
-            (p.reuse_ccso, p.sb_reuse_ccso) = (reuse, sb_reuse);
-            let mut h = core.clone();
-            h.ccso_params = Some(saved);
-            r_ccso.ref_ccso_headers = RefSlots::from_iter_checked([Some(Arc::new(h))]).unwrap();
-            let err = inter::resolve_ccso_reference_reuse(&mut core, &r_ccso, offset, Some(2)).unwrap_err();
-            assert_malformed(&err, "6.17.7.8", Some(2), None, Some(offset), Some(ccso_msg));
+        core.ccso_params.as_mut().unwrap().planes.push(ccso_reuse_plane()).unwrap();
+        let mut saved = core.clone();
+        saved.ccso_params.as_mut().unwrap().planes[0].ccso_scale_idx = Some(3);
+        let mut r_ccso = ref_state_slots(1);
+        r_ccso.ref_ccso_headers = RefSlots::from_iter_checked([Some(Arc::new(saved))]).unwrap();
+        let mut sb_units = sequence.clone();
+        sb_units.filter.ccso_unit_matches_sb_size = true;
+        let reusable = RefSlotFacts { ccso_planes: [true, false, false], ccso_luma_size_log2: Some(8), ..RefSlotFacts::minimal(64, 64, 0) };
+        let small_units = RefSlotFacts { ccso_luma_size_log2: Some(6), ..reusable };
+        for (facts, seq, params_defect, blocks_defect) in [
+            (reusable, &sequence, None, None),
+            (RefSlotFacts { height: 60, ..reusable }, &sequence, None, None),
+            (RefSlotFacts { ccso_planes: [false, true, true], ..reusable }, &sequence, Some("SavedCcsoPlanes is 0"), Some("SavedCcsoPlanes is 0")),
+            (RefSlotFacts { order_hint: u32::MAX, ..reusable }, &sequence, Some("RefOrderHint is RESTRICTED_OH"), Some("RefOrderHint is RESTRICTED_OH")),
+            (RefSlotFacts { height: 56, ..reusable }, &sequence, None, Some("RefMiRows or RefMiCols differs")),
+            (small_units, &sequence, None, Some("SavedCcsoLumaSizeLog2 differs")),
+            (small_units, &sb_units, None, Some("CcsoLumaSizeLog2 is not CCSO_LUMA_SIZE_LOG2")),
+        ] {
+            r_ccso.header_state.slots[0] = RefSlotState::Valid(facts);
+            for (reuse, sb_reuse, defect) in [(true, false, params_defect), (false, true, blocks_defect), (true, true, blocks_defect)] {
+                let mut core = core.clone();
+                let p = &mut core.ccso_params.as_mut().unwrap().planes[0];
+                (p.reuse_ccso, p.sb_reuse_ccso) = (reuse, sb_reuse);
+                let resolved = inter::resolve_ccso_reference_reuse(&mut core, seq, &r_ccso, offset, Some(2));
+                if let Some(defect) = defect {
+                    let msg = format!("ccso_ref_idx of plane 0 selects slot 0, which it must not reuse: {defect}");
+                    assert_malformed(&resolved.unwrap_err(), "6.17.7.8", Some(2), None, Some(offset), Some(&msg));
+                } else {
+                    resolved.unwrap();
+                    let p = &core.ccso_params.as_ref().unwrap().planes[0];
+                    assert_eq!((p.reuse_ccso, p.sb_reuse_ccso, p.ccso_ref_idx, p.ccso_scale_idx), (reuse, sb_reuse, Some(0), reuse.then_some(3)));
+                }
+            }
         }
 
-        let (_, core, offset) = two_frame_core();
+        let (sequence, core, offset) = two_frame_core();
         let mut unfiltered = core.clone();
         let mut lr = splot_core::headers::frame::LrPlaneParams::default();
         (lr.frame_filters_on, lr.rst_ref_pic_idx) = (true, Some(0));
@@ -445,13 +457,13 @@ test_fns! {
         planes.push(lr).unwrap();
         unfiltered.lr_params = Some(splot_core::headers::frame::LrParams { uses_lr: true, planes, loop_restoration_size: [64; 3] });
         malformed_fh(
-            &inter::validate_and_resolve_inter_frame_core(&mut unfiltered.clone(), &empty_ref(), offset, Some(1)).unwrap_err(), "6.17.7.7", Some(1), Some(offset),
+            &inter::validate_and_resolve_inter_frame_core(&mut unfiltered.clone(), &sequence, &empty_ref(), offset, Some(1)).unwrap_err(), "6.17.7.7", Some(1), Some(offset),
             "rst_ref_pic_idx 0 of plane 0 selects a reference without frame filters",
         );
         let mut untyped = core.clone();
         untyped.frame_type = None;
         for (core, detail) in [(core, None), (unfiltered, Some("the reference update has no frame filter bank")), (untyped, Some("the reference update has no FrameType"))] {
-            let update = crate::pipeline::frame_ref_update_from_core(&core, splot_core::types::EmbeddedLayerId::BASE, splot_core::types::TemporalLayerId::BASE);
+            let update = crate::pipeline::frame_ref_update_from_core(&core, &sequence, splot_core::types::EmbeddedLayerId::BASE, splot_core::types::TemporalLayerId::BASE);
             match detail {
                 Some(detail) => assert_header_err(&update.err().unwrap(), &HdrErr::InvalidPipelineState { detail }),
                 None => assert!(update.is_ok()),
@@ -477,9 +489,9 @@ test_fns! {
         ras_core.inter.as_mut().unwrap().ref_frame_idx = [1].into_iter().collect();
         malformed_fh(&inter::validate_ras_reference_ids(&ras_core, &empty_ref(), ras_off, Some(1)).unwrap_err(), "6.17.2", Some(1), Some(ras_off), "outside the active reference map of 0 slots");
         ras_core.ccso_params.as_mut().unwrap().planes.push(ccso_reuse_plane()).unwrap();
-        assert!(matches!(inter::validate_and_resolve_inter_frame_core(&mut ras_core, &empty_ref(), ras_off, Some(1)), Err(DecodeError::MalformedSource { .. })));
+        assert!(matches!(inter::validate_and_resolve_inter_frame_core(&mut ras_core, &sequence, &empty_ref(), ras_off, Some(1)), Err(DecodeError::MalformedSource { .. })));
         ras_core.status = Status::UnsupportedUntilFeature { feature_id: "AV2-5.18.7-SEGMENTATION-TILING" };
-        assert_unsupported(&inter::validate_and_resolve_inter_frame_core(&mut ras_core, &empty_ref(), ras_off, Some(1)).unwrap_err(), "AV2-5.18.7-SEGMENTATION-TILING", "5.18.2");
+        assert_unsupported(&inter::validate_and_resolve_inter_frame_core(&mut ras_core, &sequence, &empty_ref(), ras_off, Some(1)).unwrap_err(), "AV2-5.18.7-SEGMENTATION-TILING", "5.18.2");
 
         let primary_err = decode_inter_frame_after_core_mutation(TWO_FRAME_INTER_FIXTURE, |c| {
             let i = c.inter.as_mut().unwrap();
@@ -558,7 +570,7 @@ test_fns! {
         (as_ref.order_hint_lsb, as_ref.order_hint) = (Some(10), Some(10));
         let ic = as_ref.inter.as_mut().unwrap();
         (ic.tip_frame_mode, ic.ref_frame_idx, ic.num_total_refs) = (Some(TipFrameMode::AsRef), [0, 1].into_iter().collect(), Some(2));
-        malformed_spec(&inter::validate_and_resolve_inter_frame_core(&mut as_ref, &ref_with_ohs(&[12, 13]), off2, Some(8)).unwrap_err(), "7.10.1", Some(8));
+        malformed_spec(&inter::validate_and_resolve_inter_frame_core(&mut as_ref, &seq, &ref_with_ohs(&[12, 13]), off2, Some(8)).unwrap_err(), "7.10.1", Some(8));
 
         let (mut tip_core, tip_off) = tip_output_core_for_validation();
         let tip_bad: [TipMut; 2] = [
@@ -670,7 +682,7 @@ test_fns! {
         let bru_slot = inter::bru_ref_slot(&intact).unwrap() as usize;
         assert_eq!(bru_slot, 1);
         let validate = |c: &mut FrameHeaderCore, r: &inter::InterReferenceState<u8>| {
-            inter::validate_and_resolve_inter_frame_core(c, r, frame5_obu.offset, Some(5))
+            inter::validate_and_resolve_inter_frame_core(c, &sequence, r, frame5_obu.offset, Some(5))
         };
         validate(&mut intact.clone(), &reference).unwrap();
         reference.header_state.slots[bru_slot].facts_mut().unwrap().width = 64;

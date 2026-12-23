@@ -7,9 +7,9 @@ use splot_core::bitio::BitReader;
 use std::sync::Arc;
 
 use splot_core::headers::frame::{
-    FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus, FrameType, QuantizationParams,
-    RESTRICTED_ORDER_HINT, RefIdxBuf, ReferenceHeaderState, SefTrailingBits, TipFrameMode,
-    get_relative_dist, parse_frame_header_core,
+    CcsoPlaneParams, FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus, FrameType,
+    QuantizationParams, RESTRICTED_ORDER_HINT, RefIdxBuf, ReferenceHeaderState, SefTrailingBits,
+    TipFrameMode, get_relative_dist, parse_frame_header_core,
 };
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::hls::{MfhId, MultiFrameHeaderRecord};
@@ -850,20 +850,20 @@ inter_fns! {
             if envelope.header.obu_type.is_tip_frame() {
                 resolve_tip_output_core(&mut core, sequence, reference, envelope.offset, frame_index)?;
             } else {
-                validate_and_resolve_inter_frame_core(&mut core, reference, envelope.offset, frame_index)?;
+                validate_and_resolve_inter_frame_core(&mut core, sequence, reference, envelope.offset, frame_index)?;
             }
         }
         Ok(core)
     };
     fn validate_and_resolve_inter_frame_core(
-        core: &mut FrameHeaderCore, reference: &ReferenceMetadata,
+        core: &mut FrameHeaderCore, sequence: &SequenceHeader, reference: &ReferenceMetadata,
         offset: ByteOffset, frame_index: Option<usize>,
     ) -> Result<()> => {
         validate_inter_frame_parse(core, offset, frame_index)?;
         if core.status == FrameHeaderParseStatus::IntraHeaderComplete { return Ok(()); }
         validate_ras_reference_ids(core, reference, offset, frame_index)?;
         validate_copied_frame_filters(core, offset, frame_index)?;
-        resolve_ccso_reference_reuse(core, reference, offset, frame_index)?;
+        resolve_ccso_reference_reuse(core, sequence, reference, offset, frame_index)?;
         validate_inter_frame_core(core)?;
         if bru_inactive_frame(core) { validate_bru_inactive_reference(core, reference, offset, frame_index)?; }
         if core.inter.as_ref().is_some_and(|i| matches!(i.tip_frame_mode, Some(TipFrameMode::AsRef | TipFrameMode::AsOutput))) {
@@ -981,32 +981,26 @@ inter_fns! {
         Ok(())
     };
     pub fn resolve_ccso_reference_reuse(
-        core: &mut FrameHeaderCore, reference: &ReferenceMetadata, offset: ByteOffset, frame_index: Option<usize>,
+        core: &mut FrameHeaderCore, sequence: &SequenceHeader, reference: &ReferenceMetadata, offset: ByteOffset, frame_index: Option<usize>,
     ) -> Result<()> => {
-        let (Some(inter), Some(ccso)) = (core.inter.as_ref(), core.ccso_params.as_mut()) else { return Ok(()); };
-        let ref_frame_idx = &inter.ref_frame_idx;
-        for plane_index in 0..ccso.planes.len() {
-            let p = &ccso.planes[plane_index];
-            let reuse_ccso = p.reuse_ccso;
-            let Some(slot) = ccso_reference_slot(ref_frame_idx, reuse_ccso, p.sb_reuse_ccso, p.ccso_ref_idx.unwrap_or(0), offset, frame_index)? else {
+        let (Some(inter), Some(mut ccso)) = (core.inter.as_ref(), core.ccso_params.clone()) else { return Ok(()); };
+        for (index, plane) in ccso.planes.iter_mut().enumerate() {
+            let Some(slot) = ccso_reference_slot(&inter.ref_frame_idx, plane.reuse_ccso, plane.sb_reuse_ccso, plane.ccso_ref_idx.unwrap_or(0), offset, frame_index)? else {
                 continue;
             };
-            let Some(ref_plane) = reference.ccso_params_for_slot(slot)?.planes.get(plane_index).filter(|p| p.ccso_planes) else {
+            let missing = || DecodeReferenceStateError::MissingCcsoParams { slot: slot as usize };
+            let facts = reference.header_state.valid_facts(slot as usize).ok_or_else(missing)?;
+            if let Some(defect) = facts.ccso_reuse_defect(core, sequence, index, plane.sb_reuse_ccso) {
                 return Err(malformed_frame_header(
-                    offset, frame_index, "6.17.7.8",
-                    format!("CCSO reference slot {slot} has no saved enabled plane {plane_index}; SavedCcsoPlanes must equal 1 when ccso_ref_idx is present"),
+                    offset, frame_index, "6.17.7.8", format!("ccso_ref_idx of plane {index} selects slot {slot}, which it must not reuse: {defect}"),
                 ));
-            };
-            if !reuse_ccso { continue; }
-            let plane = &mut ccso.planes[plane_index];
-            plane.ccso_bo_only = ref_plane.ccso_bo_only;
-            plane.ccso_scale_idx = ref_plane.ccso_scale_idx;
-            plane.ccso_quant_idx = ref_plane.ccso_quant_idx;
-            plane.ccso_ext_filter = ref_plane.ccso_ext_filter;
-            plane.ccso_edge_clf = ref_plane.ccso_edge_clf;
-            plane.ccso_max_band_log2 = ref_plane.ccso_max_band_log2;
-            plane.ccso_offset_idx = ref_plane.ccso_offset_idx;
+            }
+            if plane.reuse_ccso {
+                let saved = reference.ccso_params_for_slot(slot)?.planes.get(index).ok_or_else(missing)?;
+                *plane = CcsoPlaneParams { reuse_ccso: true, sb_reuse_ccso: plane.sb_reuse_ccso, ccso_ref_idx: plane.ccso_ref_idx, ..*saved };
+            }
         }
+        core.ccso_params = Some(ccso);
         Ok(())
     };
     fn ccso_reference_slot(

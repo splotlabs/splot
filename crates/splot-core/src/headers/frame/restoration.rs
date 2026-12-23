@@ -30,6 +30,8 @@ pub const MAX_CCSO_PLANES: usize = 3;
 pub const DECODE_NUM_FILTER_CLASSES: [u8; 8] = [1, 2, 3, 4, 6, 8, 12, 16];
 /// `CCSO_INPUT_INTERVAL` (AV2 § 3).
 pub const CCSO_INPUT_INTERVAL: u32 = 3;
+/// `CCSO_LUMA_SIZE_LOG2` (AV2 § 3).
+pub(super) const CCSO_LUMA_SIZE_LOG2: u32 = 8;
 /// `CCSO_BAND_NUM` (AV2 § 3).
 pub const CCSO_BAND_NUM: u32 = 64;
 /// Maximum `ccso_offset_idx` entries coded by § 5.18.7.12.

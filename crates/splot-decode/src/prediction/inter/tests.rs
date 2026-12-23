@@ -152,7 +152,7 @@ helpers! {
         let nrefs = usize::from(sequence.inter.num_ref_frames);
         let mut ref_buf = crate::reference::buffer::RuntimeReferenceBuffer::new(nrefs)?;
         let hdr = key_env.header;
-        let upd = pl::frame_ref_update_from_core(&key_core, hdr.embedded_layer_id, hdr.temporal_layer_id)?;
+        let upd = pl::frame_ref_update_from_core(&key_core, &sequence, hdr.embedded_layer_id, hdr.temporal_layer_id)?;
         ref_buf.update(0, &upd, pl::is_key_or_switch(&key_core));
         let inter_frame = parsed.frames.iter().find(|f| f.obus.iter().any(|o| o.offset == inter_cand.offset())).unwrap();
         let pos = pl::frame_position(&inter_frame.obus, inter_cand)?;
