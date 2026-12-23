@@ -1064,7 +1064,7 @@ impl IntraFrameCoder {
                 && (fast_md_level < 2 || (context.frame != FrameKind::Leaf && qindex < 160)));
         let bv_search = want_bv.then(|| {
             let (l, s, w, h) = padded.luma();
-            BvSearch::new(l, s, (w, h))
+            BvSearch::new(l, s, (w, h), sb)
         });
         let (padded, motion, bv_search) = (&padded, motion.as_ref(), bv_search.as_ref());
         let (bit_depth, preset) = (self.bit_depth, &self.preset);
