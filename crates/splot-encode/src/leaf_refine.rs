@@ -59,7 +59,8 @@ impl TrialCoder<'_, '_> {
     /// and codes it into the live state. In an inter frame, `choice` of a luma
     /// leaf competes with the best of the staged list and the compounds. In
     /// every other leaf, and where the leaf cannot code `choice`, it competes
-    /// with the full leaf search. Last come the transform partitions.
+    /// with the full leaf search. Last come the transform partitions, which
+    /// split the residual, so an inter choice without one tries none.
     fn refine_leaf(
         &mut self,
         node: PartitionNode,
@@ -109,7 +110,6 @@ impl TrialCoder<'_, '_> {
         } else {
             self.code_ranked(at, &[*choice], 1, &mut best)?;
         }
-        // A transform partition splits the residual, and this leaf has none.
         if luma && (best.coded || best.choice.inter.is_none()) {
             let splits: Vec<_> = self
                 .syntax
