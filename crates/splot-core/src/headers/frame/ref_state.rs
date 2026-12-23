@@ -4,9 +4,7 @@
 //! Canonical per-extended-layer AV2 § 7.23 reference-frame header state.
 
 use super::get_ref_frames::{RESTRICTED_ORDER_HINT, ReferenceOrder, ReferenceOrderEntry};
-use super::global_motion::{
-    GlobalMotionRef, REFS_PER_FRAME, SavedGlobalMotionOrderHints, SavedGlobalMotionParams,
-};
+use super::global_motion::{GlobalMotionRef, REFS_PER_FRAME, SavedGlobalMotion};
 use super::info::{FrameHeaderCore, FrameType};
 use super::inter::TipFrameMode;
 use super::restoration::{CCSO_LUMA_SIZE_LOG2, LrParams, SlotFrameFilterTaps};
@@ -16,7 +14,7 @@ use crate::headers::sequence::{
 use crate::types::{EmbeddedLayerId, ObuType, TemporalLayerId};
 use std::sync::Arc;
 /// Identity global-motion state for a frame with no references (§ 7.23).
-pub const IDENTITY_GLOBAL_MOTION: (SavedGlobalMotionOrderHints, SavedGlobalMotionParams) = (
+pub const IDENTITY_GLOBAL_MOTION: SavedGlobalMotion = (
     [0; REFS_PER_FRAME],
     [GlobalMotionRef::identity().gm_params; REFS_PER_FRAME],
 );
@@ -63,7 +61,7 @@ pub_structs! {
         /// Saved Wiener filters of each slot; `None` when no slot has any.
         pub lr_frame_filter_taps: Option<Arc<[SlotFrameFilterTaps]>>,
         /// `SavedOrderHints` and `SavedGmParams` of each slot; `None` when all are the identity.
-        pub saved_gm: Option<Arc<[(SavedGlobalMotionOrderHints, SavedGlobalMotionParams); MAX_REF_FRAMES]>>,
+        pub saved_gm: Option<Arc<[SavedGlobalMotion; MAX_REF_FRAMES]>>,
     }
 }
 pub_enums! {
@@ -112,8 +110,10 @@ impl RefSlotFacts {
         references: Option<&ReferenceHeaderState>,
     ) -> Option<Self> {
         let size = core.frame_size?;
-        let (base_q_idx, delta_q_u_ac, delta_q_v_ac) =
-            ReferenceHeaderState::effective_quantizer(references, core)?;
+        let (base_q_idx, delta_q_u_ac, delta_q_v_ac) = match core.quantization_params {
+            Some(q) => (q.base_q_idx, q.delta_q_u_ac, q.delta_q_v_ac),
+            None => references?.tip_output_quantizer(core)?,
+        };
         let (ccso, inter) = (core.ccso_params.as_ref(), core.inter.as_ref());
         Some(Self {
             order_hint: core.order_hint?,
@@ -135,7 +135,7 @@ impl RefSlotFacts {
             ccso_luma_size_log2: core.ccso_luma_size_log2(seq),
             mlayer_id: mlayer.get(),
             tlayer_id: tlayer.get(),
-            num_total_refs: inter.and_then(|i| i.num_total_refs).unwrap_or(0),
+            num_total_refs: inter.map_or(Some(0), |i| i.num_total_refs)?,
         })
     }
     /// Whether `RefFrameType[i] == INTER_FRAME`.
@@ -316,10 +316,7 @@ impl ReferenceHeaderState {
     }
     /// Borrows saved global-motion `(order_hints, gm_params)` for `slot`, defaulting to identity.
     #[inline]
-    pub fn saved_gm_for(
-        &self,
-        slot: usize,
-    ) -> &(SavedGlobalMotionOrderHints, SavedGlobalMotionParams) {
+    pub fn saved_gm_for(&self, slot: usize) -> &SavedGlobalMotion {
         self.saved_gm
             .as_deref()
             .and_then(|t| t.get(slot))
@@ -330,7 +327,7 @@ impl ReferenceHeaderState {
         &mut self,
         refresh_frame_flags: u32,
         is_key_or_switch: bool,
-        saved: (SavedGlobalMotionOrderHints, SavedGlobalMotionParams),
+        saved: SavedGlobalMotion,
     ) {
         if self.saved_gm.is_none() && saved == IDENTITY_GLOBAL_MOTION {
             return;
@@ -504,20 +501,14 @@ impl ReferenceHeaderState {
             (future.index as u32, self.valid_facts(future.index)?),
         ])
     }
-    /// Returns `(base_q_idx, delta_q_u_ac, delta_q_v_ac)` from `core` or inferred TIP quantizer.
-    fn effective_quantizer(
-        state: Option<&Self>,
-        core: &FrameHeaderCore,
-    ) -> Option<(u32, i32, i32)> {
-        if let Some(q) = core.quantization_params {
-            return Some((q.base_q_idx, q.delta_q_u_ac, q.delta_q_v_ac));
-        }
+    /// `(base_q_idx, delta_q_u_ac, delta_q_v_ac)` that a TIP output frame infers from its references.
+    fn tip_output_quantizer(&self, core: &FrameHeaderCore) -> Option<(u32, i32, i32)> {
         let inter = core
             .inter
             .as_ref()
             .filter(|i| i.tip_frame_mode == Some(TipFrameMode::AsOutput))?;
         let [(_, past), (_, future)] =
-            state?.tip_reference_pair(core.order_hint?, &inter.ref_frame_idx)?;
+            self.tip_reference_pair(core.order_hint?, &inter.ref_frame_idx)?;
         let avg = |a: i32, b: i32| ((i64::from(a) + i64::from(b) + 1) >> 1) as i32;
         Some((
             ((u64::from(past.base_q_idx) + u64::from(future.base_q_idx) + 1) >> 1) as u32,

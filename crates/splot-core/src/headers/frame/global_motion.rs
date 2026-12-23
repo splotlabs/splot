@@ -26,10 +26,8 @@ pub const GM_TRANS_MAX: i32 = (1i32 << GM_ABS_TRANS_BITS) - 1;
 pub const GLOBAL_PARAM_K: u32 = 3;
 /// `REFS_PER_FRAME` (AV2 § 3): per-frame `GmType` / `gm_params` table size.
 pub const REFS_PER_FRAME: usize = 7;
-/// One frame's § 7.23 `SavedGmParams[slot]` table.
-pub type SavedGlobalMotionParams = [[i32; 6]; REFS_PER_FRAME];
-/// One frame's § 7.23 `SavedOrderHints[slot]` table.
-pub type SavedGlobalMotionOrderHints = [u32; REFS_PER_FRAME];
+/// One frame's § 7.23 `SavedOrderHints[slot]` and `SavedGmParams[slot]` tables.
+pub type SavedGlobalMotion = ([u32; REFS_PER_FRAME], [[i32; 6]; REFS_PER_FRAME]);
 /// `Default_Warp_Params[6]` (AV2 § 7): identity warp model.
 pub const DEFAULT_WARP_PARAMS: [i32; 6] = [
     0,

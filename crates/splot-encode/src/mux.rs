@@ -784,11 +784,7 @@ fn inspect_frame_obu(
         if let Some(facts) = valid_facts {
             state.frame_dims = Some((facts.width, facts.height));
         }
-        let hint = if oh_bits == 0 {
-            Some(0)
-        } else {
-            valid_facts.and(core.order_hint)
-        };
+        let hint = valid_facts.and(core.order_hint);
         state.output_hints.push((oh_bits, hint));
         return Ok(());
     }

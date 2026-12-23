@@ -8,8 +8,7 @@
 use splot_core::annexb::parse_annex_b_obus_partial;
 use splot_core::bitio::BitReader;
 use splot_core::headers::frame::{
-    FrameHeaderParseInput, FrameSize, RefSlotFacts, RefSlotState, ReferenceHeaderState,
-    parse_frame_header_core,
+    FrameHeaderParseInput, FrameSize, RefSlotFacts, ReferenceHeaderState, parse_frame_header_core,
 };
 use splot_core::headers::sequence::parse_sequence_header;
 use splot_core::span::ByteOffset;
@@ -29,7 +28,6 @@ fn parsed_frame_sizes(annexb: &[u8]) -> Vec<(bool, FrameSize)> {
     assert!(parsed.error.is_none(), "parse error: {:?}", parsed.error);
     let mut seq = None;
     let mut refs = ReferenceHeaderState::empty(8);
-    let mut next_counter = 0u32;
     let mut out = Vec::new();
     for obu in parsed.obus {
         match obu.header.obu_type {
@@ -57,21 +55,19 @@ fn parsed_frame_sizes(annexb: &[u8]) -> Vec<(bool, FrameSize)> {
                 let size = core.frame_size.expect("parsed frame_size");
                 let flag = core.frame_size_override_flag.expect("override flag");
                 out.push((flag, size));
-                if obu.header.obu_type == ObuType::ClosedLoopKey {
+                let is_clk = obu.header.obu_type == ObuType::ClosedLoopKey;
+                if is_clk {
                     refs.clk_reset(8);
                 }
-                let refresh = core.refresh_frame_flags.unwrap_or(1);
-                let oh = core.display_order_hint().unwrap_or(0);
-                let q = core.quantization_params.map_or(0, |qp| qp.base_q_idx);
-                for slot in 0..8 {
-                    if (refresh >> slot) & 1 != 0 {
-                        let mut facts = RefSlotFacts::minimal(size.width, size.height, oh);
-                        facts.base_q_idx = q;
-                        refs.slots[slot] = RefSlotState::Valid(facts);
-                        refs.counters[slot] = next_counter;
-                    }
-                }
-                next_counter += 1;
+                let facts = RefSlotFacts::from_header(
+                    &core,
+                    active_sequence,
+                    EmbeddedLayerId::BASE,
+                    TemporalLayerId::BASE,
+                    Some(&refs),
+                )
+                .unwrap();
+                refs.apply_refresh(core.refresh_frame_flags.unwrap(), is_clk, facts);
             }
             _ => {}
         }

@@ -5,8 +5,7 @@
 
 use splot_core::headers::frame::{
     FrameSize, IDENTITY_GLOBAL_MOTION, RESTRICTED_ORDER_HINT, RefSlotFacts, ReferenceHeaderState,
-    SavedGlobalMotionOrderHints, SavedGlobalMotionParams, SlotFrameFilterTaps,
-    WienerNsFrameFilterBank,
+    SavedGlobalMotion, SlotFrameFilterTaps, WienerNsFrameFilterBank,
 };
 use splot_core::headers::sequence::{MAX_REF_FRAMES, MLayerPresenceMap};
 use splot_core::tile::InlineVec;
@@ -23,7 +22,7 @@ use crate::prediction::inter::{InterReferenceState, ReferenceMetadata};
 use crate::{ReferencePicture, ReferenceSlotState, ReferenceSnapshot};
 
 const NO_LR_FRAME_FILTER_TAPS: SlotFrameFilterTaps = [InlineVec::empty(InlineVec::empty(0)); 3];
-type SavedMotion = [(SavedGlobalMotionOrderHints, SavedGlobalMotionParams); MAX_REF_FRAMES];
+type SavedMotion = [SavedGlobalMotion; MAX_REF_FRAMES];
 /// One entry per reference slot (`<= MAX_REF_FRAMES`).
 pub type RefSlots<T> = InlineVec<T, MAX_REF_FRAMES>;
 
@@ -38,7 +37,7 @@ pub_structs! {
     #[derive(Clone, Debug)]
     pub struct FrameRefUpdate<'a> {
         pub(crate) refresh_frame_flags: u32, pub(crate) facts: RefSlotFacts,
-        pub(crate) saved_gm: (SavedGlobalMotionOrderHints, SavedGlobalMotionParams),
+        pub(crate) saved_gm: SavedGlobalMotion,
         pub(crate) lr_banks: [Option<&'a WienerNsFrameFilterBank>; 3],
     }
     #[derive(Clone)]

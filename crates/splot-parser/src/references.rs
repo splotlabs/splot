@@ -7,8 +7,8 @@ use crate::access::is_complete;
 use crate::parser::Parser;
 use splot_core::annexb::ObuEnvelope;
 use splot_core::headers::frame::{
-    FrameHeaderCore, FrameType, RefSlotFacts, ReferenceHeaderState, SavedGlobalMotionOrderHints,
-    SavedGlobalMotionParams, is_key_or_switch,
+    FrameHeaderCore, FrameType, RefSlotFacts, ReferenceHeaderState, SavedGlobalMotion,
+    is_key_or_switch,
 };
 use splot_core::headers::sequence::MLayerPresenceMap;
 use splot_core::obu::ObuHeader;
@@ -39,7 +39,7 @@ struct Refresh {
     flags: u32,
     key_or_switch: bool,
     slot: RefSlotFacts,
-    global_motion: (SavedGlobalMotionOrderHints, SavedGlobalMotionParams),
+    global_motion: SavedGlobalMotion,
 }
 
 impl PendingRefresh {

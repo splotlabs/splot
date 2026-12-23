@@ -10,7 +10,7 @@ use super::filtering::{
     CdefParams, DeblockingFilterParams, GdfGeometry, GdfParams, parse_cdef_params_with_reader,
     parse_deblocking_filter_params_with_reader, parse_gdf_params_with_reader,
 };
-use super::global_motion::{SavedGlobalMotionOrderHints, SavedGlobalMotionParams};
+use super::global_motion::SavedGlobalMotion;
 use super::inter::{
     InterControl, InterFrameContext, InterStop, TipFrameMode, parse_inter_control_into_with_reader,
 };
@@ -146,9 +146,7 @@ impl FrameHeaderCore {
         self.order_hint
     }
     /// Returns § 7.23 `SavedOrderHints` and `SavedGmParams`.
-    pub fn saved_global_motion_state(
-        &self,
-    ) -> (SavedGlobalMotionOrderHints, SavedGlobalMotionParams) {
+    pub fn saved_global_motion_state(&self) -> SavedGlobalMotion {
         let mut saved = IDENTITY_GLOBAL_MOTION;
         let order_hints = self.inter.iter().flat_map(|i| &i.order_hints);
         for (dst, &h) in saved.0.iter_mut().zip(order_hints) {
