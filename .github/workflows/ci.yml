@@ -709,14 +709,15 @@ jobs:
           head="$RUNNER_TEMP/perf-head/splot"
           base="$RUNNER_TEMP/perf-base/splot"
           chmod +x "$head" "$base"
-          if [ "$GITHUB_EVENT_NAME" = push ]; then set -- --report-only; fi
-          cargo xtask perf --base HEAD^1 --base-bin "$base" --head-bin "$head" "$@" &
+          set -- --base HEAD^1 --base-bin "$base" --head-bin "$head"
+          if [ "$GITHUB_EVENT_NAME" = push ]; then set -- "$@" --report-only; fi
+          cargo xtask perf "$@" &
           decode=$!
           if (( $(nproc) < 4 )); then
             wait "$decode"
-            cargo xtask encode-perf --runs 1 --parallel --head-bin "$head"
+            cargo xtask encode-perf --runs 1 "$@"
           else
-            cargo xtask encode-perf --runs 1 --parallel --head-bin "$head" &
+            cargo xtask encode-perf --runs 1 "$@" &
             encode=$!
             status=0
             wait "$decode" || status=1
