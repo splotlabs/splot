@@ -909,7 +909,7 @@ impl Encoder {
         let dynamic = self.row.dynamic_mini_gop;
         let max_steps = if dynamic { 2 } else { usize::MAX };
         while steps_count < max_steps
-            && let Some(mut len) = planner.next_len(remaining, true)
+            && let Some(mut len) = planner.next_span(remaining, true)
         {
             if planned == 0 {
                 len = len.min(min_frames).max(usize::from(min_frames > 0));
