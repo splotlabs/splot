@@ -336,6 +336,7 @@ fn ccso_classes_match_the_decoder_output(tiled: bool) {
         ccso_plane((false, 2, false), (1, 0, 3), |k| ((k * 5 + 3) % 8) as u8),
         ccso_plane((false, 5, true), (0, 1, 1), |k| (7 - k % 8) as u8),
         ccso_plane((true, 0, false), (0, 0, 2), |k| (k * 3 % 8) as u8),
+        ccso_plane((true, 0, false), (0, 0, 6), |k| (k * 5 % 8) as u8),
         ccso_plane((false, 6, false), (2, 2, 0), |k| ((k + 1) % 8) as u8),
     ];
     for (index, params) in cases.into_iter().enumerate() {
@@ -390,13 +391,11 @@ fn ccso_classes_match_the_decoder_output(tiled: bool) {
                 clamped <= 2,
                 "case {index} plane {plane}: {clamped} clamped"
             );
-            let offsets: Vec<i64> = (0..sums.len())
-                .map(|class| {
-                    ccso_offset(params.ccso_offset_idx[class], 0)
-                        .map(|base| base * (i32::from(params.ccso_scale_idx.unwrap()) + 1))
-                        .map(i64::from)
-                        .unwrap()
-                })
+            let scale = i64::from(params.ccso_scale_idx.unwrap()) + 1;
+            let offsets: Vec<i64> = params
+                .ccso_offset_idx
+                .iter()
+                .map(|&index| i64::from(ccso_offset(index, 0).unwrap()) * scale)
                 .collect();
             let slack = clamped * offsets.iter().map(|o| o.abs()).max().unwrap_or(0);
             let mut moved = 0;

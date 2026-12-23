@@ -152,6 +152,7 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(fast.bawp_search <= slow.bawp_search);
         assert!(fast.tip_newmv <= slow.tip_newmv);
         assert!(fast.wavefront >= slow.wavefront);
+        assert!(fast.auto_tiles >= slow.auto_tiles);
         assert!(
             fast.mds0_budgets
                 .values()

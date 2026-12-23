@@ -8,7 +8,6 @@ pub(super) fn register(depth: BitDepth, source: &[u16], prediction: &[u16]) {
     compound_terms(depth, source, prediction);
     palette(depth, source, prediction);
     hashes(depth, source);
-    cfl(depth, source, prediction);
     cfl_selection(depth);
     motion_cases(depth, source, prediction);
 }
@@ -203,70 +202,6 @@ fn hashes(depth: BitDepth, source: &[u16]) {
     }
 }
 
-fn cfl(depth: BitDepth, source: &[u16], prediction: &[u16]) {
-    use crate::encoder_syntax::{CFL_FILTERS_420, CFL_FILTERS_422};
-
-    let all = [[1, 2, 1]; 3];
-    let filter422 = [[0; 3], CFL_FILTERS_422[1], [0; 3]];
-    for (suffix, n, filters, kind, edge) in [
-        ("", 128, &all, "synthetic", false),
-        ("/31", 31, &CFL_FILTERS_420[1], "420-1", false),
-        ("/4", 4, &CFL_FILTERS_420[1], "420-1", false),
-        ("/420/7", 7, &CFL_FILTERS_420[1], "420-1", false),
-        ("/420/8", 8, &CFL_FILTERS_420[1], "420-1", false),
-        ("/420/9", 9, &CFL_FILTERS_420[1], "420-1", false),
-        ("/422/9", 9, &filter422, "422-1", false),
-        (
-            "/420/9/replicated-top",
-            9,
-            &CFL_FILTERS_420[1],
-            "420-1",
-            true,
-        ),
-    ] {
-        let (a, b, c) = (&source[..2 * n], &prediction[..2 * n], &source[1..=2 * n]);
-        let rows = [a, if edge { a } else { b }, c];
-        let initial = || vec![i32::MAX; n + 1];
-        let case = Workload::new(
-            depth,
-            &format!("cfl_downsample{suffix}"),
-            "cfl-downsample",
-            format_args!(
-                r#""chroma_samples":{n},"sample_bytes":2,"output_sample_bytes":4,"filter":"{kind}","replicated_top":{edge},"pixels_per_call":{n},"guard":{}"#,
-                i32::MAX
-            ),
-            || {
-                fingerprint(
-                    rows.into_iter()
-                        .flatten()
-                        .flat_map(|x| x.to_le_bytes())
-                        .chain(
-                            filters
-                                .as_flattened()
-                                .iter()
-                                .copied()
-                                .chain(initial())
-                                .flat_map(i32::to_le_bytes),
-                        ),
-                )
-            },
-        );
-        let id = "encoder-cfl-downsample";
-        let implementation =
-            if cfg!(target_arch = "x86_64") && matches!(build_backend(), "avx2" | "avx512") {
-                Implementation::new(id, KernelSource::NativeSimd("avx2"))
-            } else {
-                id.into()
-            };
-        case.pair(
-            implementation.production(),
-            initial,
-            |dst| ScalarKernels.cfl_downsample(filters, black_box(rows), &mut dst[..n]),
-            |dst| kernels().cfl_downsample(filters, black_box(rows), &mut dst[..n]),
-        );
-    }
-}
-
 fn cfl_selection(depth: BitDepth) {
     for (chroma, name) in [
         (crate::PixelFormat::Yuv420, "420"),
@@ -274,24 +209,32 @@ fn cfl_selection(depth: BitDepth) {
     ] {
         let selector = format!("cfl_filter_selection/{name}");
         let frame = crate::cfl_filter::sited_frame(chroma, 1, depth);
-        let case = Workload::new(
-            depth,
-            &selector,
-            "cfl-filter-selection",
-            format_args!(
-                r#""luma_shape":[64,48],"chroma":"{name}","sample_bytes":2,"pattern":"sited-filter-1","tables":"shared-decoder","includes_scratch_allocation":true"#
-            ),
-            || {
-                fingerprint(
-                    frame
-                        .planes()
-                        .iter()
-                        .flatten()
-                        .flat_map(|x| x.to_le_bytes()),
-                )
-            },
+        let case = |selector: &str, operation| {
+            Workload::new(
+                depth,
+                selector,
+                operation,
+                format_args!(
+                    r#""luma_shape":[64,48],"chroma":"{name}","sample_bytes":2,"pattern":"sited-filter-1","tables":"shared-decoder","includes_scratch_allocation":false"#
+                ),
+                || {
+                    fingerprint(
+                        frame
+                            .planes()
+                            .iter()
+                            .flatten()
+                            .flat_map(|x| x.to_le_bytes()),
+                    )
+                },
+            )
+        };
+        case(&format!("cfl_costs/{name}"), "cfl-costs").entry(
+            "encoder-cfl-costs",
+            || (),
+            |()| ScalarKernels.cfl_costs(black_box(&frame)),
+            |()| kernels().cfl_costs(black_box(&frame)),
         );
-        case.variant(
+        case(&selector, "cfl-filter-selection").variant(
             "",
             Implementation::new("encoder-cfl-filter-selection", KernelSource::Composite),
             || (),

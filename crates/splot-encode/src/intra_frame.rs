@@ -261,14 +261,16 @@ impl IntraFrameCoder {
                 },
                 explicit_ref_frame_map: preset.explicit_refs > 0,
                 seq_tiles: match config.tiles {
-                    TileLayout::Uniform {
-                        cols_log2,
-                        rows_log2,
-                    } if preset.seq_tile_info > 0 => Some(SeqTiles {
-                        cols_log2,
-                        rows_log2,
-                        allow_tile_info_change: preset.seq_tile_info > 1,
-                    }),
+                    TileLayout::Auto | TileLayout::Uniform { .. } if preset.seq_tile_info > 0 => {
+                        let size = (config.width, config.height);
+                        let (cols_log2, rows_log2) =
+                            config.tiles.uniform_log2(preset.auto_tiles, size);
+                        Some(SeqTiles {
+                            cols_log2,
+                            rows_log2,
+                            allow_tile_info_change: preset.seq_tile_info > 1,
+                        })
+                    }
                     _ => None,
                 },
                 disable_loopfilters_across_tiles: config.disable_loopfilters_across_tiles,

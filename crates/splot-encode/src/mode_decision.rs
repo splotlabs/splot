@@ -495,24 +495,10 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
     }
 }
 
-impl TrialCoder<'_, '_> {
-    /// The inter candidates of `leaf`: for every reference `GLOBALMV`,
-    /// `NEARMV` of each DRL index, and `NEWMV` with the vector searched from
-    /// the whole § 7.12 stack over the DRL base whose mode and difference
-    /// syntax costs least (candidates with a reference and vector already
-    /// listed are dropped); then, per distinct skip-mode vector pair, the
-    /// skip-DRL index of the lowest exact price, and the compound shortlist.
-    fn inter_candidates(&mut self, leaf: &LeafBlock) -> Result<Vec<LeafChoice>> {
-        let mut out: Vec<((usize, MotionVector), LeafChoice)> = Vec::new();
-        let mut push = |mv: MotionVector, modes: InterModes| {
-            let key = (modes.ref_frame, mv);
-            if out.iter().all(|&(seen, _)| seen != key) {
-                out.push((key, LeafChoice::inter(InterPrediction::Single(modes))));
-            }
-        };
-        let mut searched = Vec::new();
-        let mut warp_base: Option<(u64, usize, MotionVector)> = None;
-        let mut interintra_base: Option<InterModes> = None;
+impl<'a> TrialCoder<'a, '_> {
+    /// The vectors of `leaf` in each reference, the mask of the references that
+    /// its candidates may use, and that of those that get a motion search.
+    fn search_references(&mut self, leaf: &LeafBlock) -> Result<(Vec<SingleMvs>, u16, u16)> {
         let all_mvs = (0..self.syntax.reference_count())
             .map(|ref_frame| self.syntax.single_mvs(leaf, ref_frame))
             .collect::<core::result::Result<Vec<_>, _>>()?;
@@ -542,7 +528,69 @@ impl TrialCoder<'_, '_> {
             u16::MAX
         };
         let searches = self.newmv_references(leaf, &all_mvs, hme_mask)?;
-        let mut seeds = Vec::new();
+        Ok((all_mvs, hme_mask, searches))
+    }
+
+    /// The vector that the motion search of `leaf` finds in `ref_frame` from
+    /// the whole stack of `mvs`; `None` for a reference outside `searches` and
+    /// for the one that BRU updates.
+    fn search_reference(
+        &mut self,
+        leaf: &LeafBlock,
+        (ref_frame, mvs): (usize, &SingleMvs),
+        searches: u16,
+    ) -> Result<Option<MotionVector>> {
+        let bru = self.syntax.bru_ref() == Some(ref_frame);
+        let (Some(motion), false) = (self.motion, bru) else {
+            return Ok(None);
+        };
+        if ref_frame < 16 && (searches >> ref_frame) & 1 == 0 {
+            #[cfg(feature = "search-observer")]
+            self.coder.work.add(Metric::RefMask, 1);
+            return Ok(None);
+        }
+        let mut seeds = mvs.near.clone();
+        for &mv in &mvs.stack {
+            if !seeds.contains(&mv) {
+                seeds.push(mv);
+            }
+        }
+        let pred = mvs.new_bases.first().copied().unwrap_or_default();
+        let seed0 = seeds.first().copied();
+        let use_mv_cache = md_cache::staged_md_active(self.preset, self.coder.context);
+        if use_mv_cache && let Some(cached) = self.modes.get_mv(ref_frame, leaf, pred, seed0) {
+            #[cfg(feature = "search-observer")]
+            self.coder.work.add(Metric::MotionCached, 1);
+            return Ok(Some(cached));
+        }
+        #[cfg(feature = "search-observer")]
+        self.coder.work.add(Metric::MotionSearch, 1);
+        let found = motion.search(self.syntax, ref_frame, leaf_rect(leaf)?, &seeds, pred)?;
+        if use_mv_cache {
+            self.modes.record_mv(ref_frame, leaf, pred, seed0, found);
+        }
+        Ok(Some(found))
+    }
+
+    /// The inter candidates of `leaf`: for every reference `GLOBALMV`,
+    /// `NEARMV` of each DRL index, and `NEWMV` with the vector searched from
+    /// the whole § 7.12 stack over the DRL base whose mode and difference
+    /// syntax costs least (candidates with a reference and vector already
+    /// listed are dropped); then, per distinct skip-mode vector pair, the
+    /// skip-DRL index of the lowest exact price, and the compound shortlist.
+    fn inter_candidates(&mut self, leaf: &LeafBlock) -> Result<Vec<LeafChoice>> {
+        let mut out: Vec<((usize, MotionVector), LeafChoice)> = Vec::new();
+        let mut push = |mv: MotionVector, modes: InterModes| {
+            let key = (modes.ref_frame, mv);
+            if out.iter().all(|&(seen, _)| seen != key) {
+                out.push((key, LeafChoice::inter(InterPrediction::Single(modes))));
+            }
+        };
+        let mut searched = Vec::new();
+        let mut warp_base: Option<(u64, usize, MotionVector)> = None;
+        let mut interintra_base: Option<InterModes> = None;
+        let (all_mvs, hme_mask, searches) = self.search_references(leaf)?;
+        let bru_ref = self.syntax.bru_ref();
         for (ref_frame, mvs) in all_mvs.into_iter().enumerate() {
             if bru_ref == Some(ref_frame)
                 || (hme_mask != u16::MAX && ref_frame < 16 && (hme_mask >> ref_frame) & 1 == 0)
@@ -566,47 +614,15 @@ impl TrialCoder<'_, '_> {
                 bawp: None,
             };
             push(mvs.global, mode(InterMode::Global, 0));
-            seeds.clear();
             for (drl, &mv) in mvs.near.iter().enumerate() {
-                seeds.push(mv);
                 push(mv, mode(InterMode::Near, drl));
             }
-            let Some(motion) = self.motion else {
+            let found = self.search_reference(leaf, (ref_frame, &mvs), searches)?;
+            searched.push(found);
+            let (Some(motion), Some(found)) = (self.motion, found) else {
                 continue;
             };
-            if ref_frame < 16 && (searches >> ref_frame) & 1 == 0 {
-                #[cfg(feature = "search-observer")]
-                self.coder.work.add(Metric::RefMask, 1);
-                searched.push(None);
-                continue;
-            }
-            for &mv in &mvs.stack {
-                if !seeds.contains(&mv) {
-                    seeds.push(mv);
-                }
-            }
             let bases = mvs.new_bases;
-            let pred = bases.first().copied().unwrap_or_default();
-            let seed0 = seeds.first().copied();
-            let use_mv_cache = md_cache::staged_md_active(self.preset, self.coder.context);
-            let found = if use_mv_cache
-                && let Some(cached) = self.modes.get_mv(ref_frame, leaf, pred, seed0)
-            {
-                #[cfg(feature = "search-observer")]
-                self.coder.work.add(Metric::MotionCached, 1);
-                cached
-            } else {
-                #[cfg(feature = "search-observer")]
-                self.coder.work.add(Metric::MotionSearch, 1);
-                let searched_mv =
-                    motion.search(self.syntax, ref_frame, leaf_rect(leaf)?, &seeds, pred)?;
-                if use_mv_cache {
-                    self.modes
-                        .record_mv(ref_frame, leaf, pred, seed0, searched_mv);
-                }
-                searched_mv
-            };
-            searched.push(Some(found));
             let mut best: Option<(Bits, InterModes)> = None;
             for (drl, &base) in bases.iter().enumerate() {
                 let modes = InterModes {
@@ -1127,6 +1143,16 @@ impl TrialCoder<'_, '_> {
         }
     }
 
+    /// The motion search of the compounds of `leaf`, `None` where it tries none.
+    fn compound_motion(&self, leaf: &LeafBlock) -> Result<Option<&'a MotionSearch>> {
+        let Some(motion) = self.motion.filter(|_| self.syntax.compound_allowed(leaf)) else {
+            return Ok(None);
+        };
+        let skips = self.preset.compound_candidates == 0
+            || (self.preset.compound_skip_sad > 0 && motion.skips_compound(leaf_rect(leaf)?));
+        Ok((!skips).then_some(motion))
+    }
+
     /// The `preset.compound_candidates` compound predictions of `leaf` with
     /// the lowest luma SATD (of the decoder's prediction with
     /// `preset.implicit_mask`, whose `COMPOUND_AVERAGE` blends with the
@@ -1157,14 +1183,9 @@ impl TrialCoder<'_, '_> {
         searched: &[Option<MotionVector>],
         allowed: u16,
     ) -> Result<Vec<LeafChoice>> {
-        let (Some(motion), true) = (self.motion, self.syntax.compound_allowed(leaf)) else {
+        let Some(motion) = self.compound_motion(leaf)? else {
             return Ok(Vec::new());
         };
-        if self.preset.compound_candidates == 0
-            || (self.preset.compound_skip_sad > 0 && motion.skips_compound(leaf_rect(leaf)?))
-        {
-            return Ok(Vec::new());
-        }
         let rate_aware = self.preset.jmvd_scales > 1 || self.preset.same_ref_modes;
         let mut ranked: Vec<(u64, [MotionVector; 2], CompoundModes)> = Vec::new();
         let mut ranked_rates: Vec<(u64, Bits)> = Vec::new();
