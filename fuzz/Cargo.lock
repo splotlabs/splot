@@ -273,7 +273,7 @@ checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
 name = "splot-core"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "fearless_simd",
  "serde",
@@ -283,7 +283,7 @@ dependencies = [
 
 [[package]]
 name = "splot-decode"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "fearless_simd",
  "parking_lot",
@@ -296,7 +296,7 @@ dependencies = [
 
 [[package]]
 name = "splot-encode"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "fearless_simd",
  "md-5",
@@ -322,7 +322,7 @@ dependencies = [
 
 [[package]]
 name = "splot-parallel"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "parking_lot",
  "thiserror",
@@ -330,7 +330,7 @@ dependencies = [
 
 [[package]]
 name = "splot-parser"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "splot-core",
  "thiserror",
@@ -338,7 +338,7 @@ dependencies = [
 
 [[package]]
 name = "splot-recon"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "fearless_simd",
  "splot-core",
@@ -348,11 +348,11 @@ dependencies = [
 
 [[package]]
 name = "splot-tables"
-version = "0.16.0"
+version = "0.17.0"
 
 [[package]]
 name = "splot-validate"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "serde",
  "splot-core",
