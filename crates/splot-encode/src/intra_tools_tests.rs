@@ -1506,7 +1506,6 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
     let hit_search =
         crate::intrabc::BvSearch::new(hluma, hstride, (hw, hh), syntax.superblock_size4() * 4);
     residual_hit.intrabc = Some(&hit_search);
-    let mut predicted = Vec::new();
     let mut hit_default = Vec::new();
     crate::intrabc::intrabc_choices(
         syntax,
@@ -1514,7 +1513,6 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
         &leaf,
         (false, false, false, 0),
         lambda,
-        &mut predicted,
         &mut hit_default,
     )
     .unwrap();
@@ -1529,7 +1527,6 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
         &leaf,
         (false, false, false, 2),
         lambda,
-        &mut predicted,
         &mut hit_drl,
     )
     .unwrap();
@@ -1558,7 +1555,6 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
         &leaf,
         (false, false, false, 0),
         lambda,
-        &mut predicted,
         &mut off,
     )
     .unwrap();
@@ -1570,7 +1566,6 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
         &leaf,
         (false, false, false, 2),
         lambda,
-        &mut predicted,
         &mut seeded,
     )
     .unwrap();

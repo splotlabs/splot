@@ -134,7 +134,6 @@ pub(crate) struct TrialScratch {
     luma: HashMap<u64, Partition>,
     compound: compound_search::CompoundScratch,
     scored: Vec<(InterPrediction, u64, Bits)>,
-    samples: Vec<u16>,
     leaves: HashMap<(usize, usize, usize), Vec<(LeafBlock, LeafChoice)>>,
     modes: md_cache::MdModeCache,
     memo: PartitionMemo<PartitionNode>,
@@ -154,8 +153,6 @@ pub(crate) struct TrialCoder<'a, 'b> {
     /// The luma prediction SATD and mode and filter rate of the inter
     /// candidates of the current leaf whose search measured them.
     scored: Vec<(InterPrediction, u64, Bits)>,
-    /// The predicted samples of one candidate, reused across candidates.
-    samples: Vec<u16>,
     /// The intra cells of the primary reference: a leaf that can code inter
     /// and has none near skips the intra search.
     pub(crate) reference_intra: Option<&'a IntraCells>,
@@ -208,7 +205,6 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
             luma: scratch.luma,
             compound: scratch.compound,
             scored: scratch.scored,
-            samples: scratch.samples,
             reference_intra: None,
             coded: true,
             estimate: false,
@@ -222,7 +218,6 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
             luma: self.luma,
             compound: self.compound,
             scored: self.scored,
-            samples: self.samples,
             leaves: self.leaves,
             modes: self.modes,
             memo: PartitionMemo::default(),
@@ -2290,7 +2285,6 @@ impl TrialCoder<'_, '_> {
                 self.preset.intrabc_drl,
             ),
             self.lambda,
-            &mut self.samples,
             &mut candidates,
         )?;
         if inter {

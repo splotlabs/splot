@@ -6,6 +6,7 @@
 //! The decoder's kernels write every prediction into the reconstruction, so a
 //! [`TransformBlock`] names it there and the block operations read it in place.
 
+mod block_copy;
 mod fast_intra;
 mod source;
 

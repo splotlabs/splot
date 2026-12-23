@@ -802,7 +802,7 @@ fn inter_shortlist(
             inputs,
             leaf,
             slots.best_inter().map_or(u64::MAX, |b| b.satd),
-        )
+        )?
     {
         let ibc_cost = ibc_sse.saturating_add(rate_scale * motion.bits_cost(Bits::whole(8)));
         Slots::update(

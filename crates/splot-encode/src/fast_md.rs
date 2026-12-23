@@ -1262,7 +1262,7 @@ fn choose_inter_leaf(
             inputs,
             leaf,
             best.map_or(u64::MAX, |(_, d, ..)| d),
-        )
+        )?
     {
         if let Some((buf, len)) = screen_cands
             && *len < buf.len()

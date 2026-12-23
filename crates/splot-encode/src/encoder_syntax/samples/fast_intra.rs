@@ -201,3 +201,48 @@ impl Edges {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tile_writer::INTRA_MODES;
+
+    /// The one pass over the source for the first three modes of a list costs
+    /// the same as the prediction of each mode.
+    #[test]
+    fn a_list_costs_the_same_as_its_modes() {
+        let noise = |step: usize| -> Vec<u16> {
+            let samples = (0..64 * 64).map(|i| (i * i * step % 1021) as u16);
+            samples.collect()
+        };
+        let (source, frame) = (noise(1), noise(3));
+        let mut tile = TileSamples::with_luma(&source, 64, BitDepth::Ten);
+        let whole = PlaneRect::new(0, 0, 64, 64).unwrap();
+        tile.workspace
+            .write_rect_with(tile.backend, PlaneId::Y, whole, &frame, 64)
+            .unwrap();
+        for (log2_w, log2_h, above_right) in [(2, 2, 4), (3, 4, 8), (5, 3, 0), (4, 5, 16)] {
+            let size = IntraRectBlockSize::new(log2_w, log2_h).unwrap();
+            let (x, y) = (8, 16);
+            let block = FastIntraBlock {
+                x,
+                y,
+                size,
+                above_right,
+            };
+            for sad in [false, true] {
+                let list = tile.fast_intra_costs(&block, &INTRA_MODES, sad).unwrap();
+                for mode in INTRA_MODES {
+                    let single = tile.fast_intra_costs(&block, &[mode], sad).unwrap();
+                    assert_eq!(list[mode as usize], single[mode as usize], "{mode:?} {sad}");
+                }
+            }
+            let vertical: u64 = (0..size.height())
+                .flat_map(|dy| (0..size.width()).map(move |dx| (y + dy) * 64 + x + dx))
+                .map(|at| u64::from(source[at].abs_diff(frame[(y - 1) * 64 + at % 64])))
+                .sum();
+            let costs = tile.fast_intra_costs(&block, &[IntraMode::Vertical], true);
+            assert_eq!(costs.unwrap()[IntraMode::Vertical as usize], vertical);
+        }
+    }
+}

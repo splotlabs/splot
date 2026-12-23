@@ -9,7 +9,7 @@ use crate::encoder_syntax::{
     PALETTE_COLORS, TxPartition,
 };
 use crate::intra_frame::SourceResidualCoder;
-use crate::mode_decision::codable;
+use crate::mode_decision::{codable, leaf_rect};
 use crate::preset::FrameKind;
 use crate::rd::{Bits, Lambda, RdCost};
 use crate::tile_writer::{LeafChoice, ResidualCoder, TileWriterError};
@@ -141,7 +141,7 @@ pub(super) fn choose_intra_leaf(
         }
     }
 
-    if let Some((ibc, rd, _)) = try_intrabc_leaf(syntax, coder, inputs, leaf, best_satd) {
+    if let Some((ibc, rd, _)) = try_intrabc_leaf(syntax, coder, inputs, leaf, best_satd)? {
         return Ok((ibc, rd));
     }
 
@@ -170,9 +170,12 @@ pub(super) fn try_intrabc_leaf(
     inputs: &FastMdInputs<'_>,
     leaf: &LeafBlock,
     best_satd: u64,
-) -> Option<(LeafChoice, RdCost, u64)> {
-    let search = coder.intrabc?;
-    let (w, h) = leaf.dimensions().ok()?;
+) -> crate::tile_writer::Result<Option<(LeafChoice, RdCost, u64)>> {
+    let Some(search) = coder.intrabc else {
+        return Ok(None);
+    };
+    let rect = leaf_rect(leaf)?;
+    let (_, _, w, h) = rect;
     let area = (w * h) as u64;
     if inputs.level >= 2
         && if syntax.inter_frame() {
@@ -181,31 +184,28 @@ pub(super) fn try_intrabc_leaf(
             best_satd == 0
         }
     {
-        return None;
+        return Ok(None);
     }
-    let checker = syntax.intrabc_checker(leaf)?;
-    let (luma, stride, ..) = coder.source.luma();
-    let rect = (leaf.col4() * 4, leaf.row4() * 4, w, h);
-    let ([row, col], sse) = search.search(
-        (luma, stride),
-        rect,
-        |[row, col]| checker.valid(MotionVector { row, col }),
-        inputs.preset.intrabc_small,
-    )?;
+    let Some(checker) = syntax.intrabc_checker(leaf) else {
+        return Ok(None);
+    };
+    let valid = |[row, col]: [i32; 2]| checker.valid(MotionVector { row, col });
+    let small = inputs.preset.intrabc_small;
+    let copy = syntax.samples.bv_search(search, rect, valid, small, None)?;
+    let Some(([row, col], sse)) = copy else {
+        return Ok(None);
+    };
     if !(sse == 0
         || (sse <= area * 8 && sse.saturating_mul(32) < best_satd.saturating_mul(best_satd)))
     {
-        return None;
+        return Ok(None);
     }
     let bv = MotionVector { row, col };
-    let drl = syntax
-        .intrabc_stack(leaf)
-        .ok()
-        .and_then(|refs| {
-            (0..refs.len()).min_by_key(|&i| {
-                (bv.row - refs[i].row).unsigned_abs() + (bv.col - refs[i].col).unsigned_abs()
-            })
-        })
+    let refs = syntax.intrabc_stack(leaf)?;
+    let distance =
+        |r: &MotionVector| (bv.row - r.row).unsigned_abs() + (bv.col - r.col).unsigned_abs();
+    let drl = (0..refs.len())
+        .min_by_key(|&i| distance(&refs[i]))
         .unwrap_or(0);
     let ibc = LeafChoice {
         modes: IntraModes::DC,
@@ -219,14 +219,14 @@ pub(super) fn try_intrabc_leaf(
         dpcm: crate::encoder_syntax::Dpcm::OFF,
         lossless_tx_size: false,
     };
-    Some((
+    Ok(Some((
         ibc,
         RdCost {
             distortion: sse,
             rate: Bits::whole(8),
         },
         sse,
-    ))
+    )))
 }
 
 #[inline(never)]
