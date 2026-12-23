@@ -11,7 +11,7 @@ use super::intra::{
     INTER_INTRA_MODES, INTRA_MODES_L1, best_chroma_mode, choose_intra_leaf, intra_luma_satd,
     maybe_pick_screen_intra, score_intra_modes, try_intrabc_leaf,
 };
-use super::{FastMdInputs, single_inter_modes};
+use super::{FastMdInputs, single_inter_modes, tip_satd};
 use crate::encoder_syntax::{
     Bawp, CompoundMode, CompoundModes, CompoundType, InterPrediction, IntraModes, IntraTileSyntax,
     LeafBlock, MotionVector,
@@ -606,7 +606,7 @@ fn inter_shortlist(
             let modes =
                 single_inter_modes(ref_count, InterMode::Near, drl, MotionVector::default());
             let pred = InterPrediction::Single(modes);
-            if let Some(satd) = luma_pred_satd(syntax, coder, leaf, pred)? {
+            if let Some(satd) = tip_satd(syntax, coder, (leaf, rect), (pred, tip.near[drl]))? {
                 Slots::push_inter(
                     #[cfg(feature = "search-observer")]
                     &coder.work,

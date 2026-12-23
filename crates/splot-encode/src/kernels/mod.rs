@@ -294,14 +294,14 @@ fn load_last_u16x8<S: Simd>(simd: S, row: &[u16]) -> u16x8<S> {
     load_last_128(simd, row, |s| pack_top_16(s, |v| v))
 }
 
-/// Loads the final 8 `i16` values of `row` in registers (zero-padded below when shorter).
+/// Loads the final 16 `i16` values of `row` in registers (zero-padded below when shorter).
 #[expect(
     clippy::inline_always,
     reason = "keeps the load in the caller's target-feature scope"
 )]
 #[inline(always)]
-fn load_last_i16x8<S: Simd>(simd: S, row: &[i16]) -> i16x8<S> {
-    load_last_128(simd, row, |s| pack_top_16(s, |v| v as u16))
+fn load_last_i16x16<S: Simd>(simd: S, row: &[i16]) -> fearless_simd::i16x16<S> {
+    load_last_256::<_, i16x8<_>, _, _, 8, 16>(simd, row, |s| pack_top_16(s, i16::cast_unsigned))
 }
 
 /// Loads the final 16 `u16` values of `row` in registers (zero-padded below when shorter).
@@ -968,18 +968,18 @@ mod tail_tests {
     fn register_last_group_loaders_match_reference() {
         let u8s: Vec<u8> = (1..=64).collect();
         let u16s: Vec<u16> = (0..32).map(|i| 0x1200 + i * 73).collect();
-        let i16s: Vec<i16> = (0..16).map(|i| -500 + i * 91).collect();
+        let i16s: Vec<i16> = (0..32).map(|i| -500 + i * 91).collect();
         let u32s: Vec<u32> = (0..16).map(|i| 0x1020_3000 + i * 97).collect();
         let i32s: Vec<i32> = (0..16).map(|i| -100_000 + i * 17_321).collect();
         dispatch!(Level::baseline(), simd => {
             for len in 0..=32 {
                 assert_eq!(<[u8; 16]>::from(load_last_u8x16(simd, &u8s[..len])), expected(&u8s[..len]));
                 assert_eq!(<[u8; 32]>::from(load_last_u8x32(simd, &u8s[..len])), expected(&u8s[..len]));
+                assert_eq!(<[i16; 16]>::from(load_last_i16x16(simd, &i16s[..len])), expected(&i16s[..len]));
                 assert_eq!(<[u16; 16]>::from(load_last_u16x16(simd, &u16s[..len])), expected(&u16s[..len]));
             }
             for len in 0..=16 {
                 assert_eq!(<[u16; 8]>::from(load_last_u16x8(simd, &u16s[..len])), expected(&u16s[..len]));
-                assert_eq!(<[i16; 8]>::from(load_last_i16x8(simd, &i16s[..len])), expected(&i16s[..len]));
                 assert_eq!(<[u32; 8]>::from(load_last_u32x8(simd, &u32s[..len])), expected(&u32s[..len]));
                 assert_eq!(<[i32; 8]>::from(load_last_i32x8(simd, &i32s[..len])), expected(&i32s[..len]));
                 assert_eq!(<[i32; 4]>::from(load_last_i32x4(simd, &i32s[..len])), expected(&i32s[..len]));
