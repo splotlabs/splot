@@ -379,7 +379,7 @@ fn scratch_bytes(scratch: &ClassScratch) -> impl Iterator<Item = u8> + '_ {
         .chain(key)
 }
 
-fn tile_case<T: GdfSample + ReconSample>(depth: BitDepth, width: usize, cold: bool) {
+fn tile_case<T: ReconSample>(depth: BitDepth, width: usize, cold: bool) {
     let suffix = if cold { "/init-table" } else { "" };
     let (label, reset_label) = (
         format!("gdf/filter-run/{depth:?}/{width}x8{suffix}"),
