@@ -448,6 +448,89 @@ fn a_scene_cut_starts_a_key_frame() -> Result<()> {
     Ok(())
 }
 
+/// The key frames and the bytes of 40 frames of `config` through the fake
+/// coder, drained after every `chunk` frames. `content(index)` gives the pan,
+/// the scene and the key request of a frame.
+fn cut_stream(
+    config: &Config,
+    content: &dyn Fn(u64) -> (usize, u32, bool),
+    chunk: u64,
+) -> Result<(Vec<u64>, Vec<u8>)> {
+    let mut encoder = Encoder::with_coder(config.clone(), Box::new(FakeCoder { fail_at: None }))?;
+    let mut packets = Vec::new();
+    for pts in 0..40 {
+        let (shift, scene, request) = content(pts);
+        let frame = crate::lookahead::tests::frame(config, pts, shift, scene);
+        encoder.send_frame(if request {
+            frame.with_key_frame()
+        } else {
+            frame
+        })?;
+        if (pts + 1) % chunk == 0 {
+            packets.extend(drain(&mut encoder)?);
+        }
+    }
+    encoder.flush()?;
+    packets.extend(drain(&mut encoder)?);
+    let keys = packets.iter().filter(|p| p.frame_type == FrameType::Key);
+    let keys = keys.map(|packet| packet.display_index).collect();
+    Ok((keys, packets.into_iter().flat_map(|p| p.data).collect()))
+}
+
+/// A cut starts a key frame at each place of a mini-GOP and of the lookahead.
+/// A flash, one frame between two frames of a scene, does not, unless it has a
+/// key request or the encoder codes it before the next frame arrives. The call
+/// pattern changes no decision, also when a cut follows the flash.
+#[test]
+fn a_flash_starts_no_key_frame() -> Result<()> {
+    let low_delay = [
+        ("mini_gop_size", "1"),
+        ("bitrate_mini_gop_size", "1"),
+        ("lookahead_frames", "1"),
+    ];
+    let rows = [
+        (0, &[][..]),
+        (6, &[]),
+        (8, &[]),
+        (6, &[("sef_repeat", "true")]),
+        (6, &low_delay),
+    ];
+    for (preset, overrides) in rows {
+        let mut config = Config::new(64, 64);
+        config.preset = Preset::new(preset)?;
+        let named = |&(name, value): &(&str, &str)| (name.to_owned(), value.to_owned());
+        config.preset_overrides = overrides.iter().map(named).collect();
+        let waits = overrides.len() < low_delay.len();
+        for at in [16, 17, 20, 24, 29, 31, 32, 33] {
+            for case in ["cut", "flash", "flash with a request", "flash and cut"] {
+                let content = |pts| {
+                    let still = overrides.len() == 1 && (3..7).contains(&pts);
+                    let shift = 2 * if still { 2 } else { pts as usize };
+                    let scene = match case {
+                        "cut" => u32::from(pts >= at),
+                        "flash and cut" if pts >= at + 2 => 3,
+                        _ => u32::from(pts == at),
+                    };
+                    (shift, scene, case == "flash with a request" && pts == at)
+                };
+                let keys = match case {
+                    "flash" if waits => vec![0],
+                    "flash and cut" if waits => vec![0, at + 2],
+                    _ => vec![0, at],
+                };
+                let context = format!("preset {preset} {overrides:?} {case} at {at}");
+                let each = cut_stream(&config, &content, 1)?;
+                assert_eq!(each.0, keys, "{context}");
+                for chunk in [2, 40] {
+                    let other = cut_stream(&config, &content, chunk)?;
+                    assert!(each == other, "{context} chunk {chunk}: {:?}", other.0);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Fresh noise in every frame predicts badly from the frame before, like
 /// a cut, but no worse than the frame before did: only frame 0 is a key.
 #[test]
