@@ -168,38 +168,39 @@ mod tests {
 
     #[test]
     fn temporal_mvs_average_four_by_four_optflow_deltas_over_eight_by_eight() {
-        let mv = |v| MotionVector { row: v, col: -v };
-        let cell = |q| MotionCell::from_optflow([mv(q), mv(-3 * q)], [[q, -q], [4, -4]]);
+        let mv = |v| MotionVector {
+            row: v,
+            col: v * 5 + 2,
+        };
+        let cell = |q| MotionCell::from_optflow([mv(q), mv(-3 * q)], [[q, -3 * q], [4, q - 8]]);
         let cells = [1, 2, 3, 4].map(cell);
         let mut units = RefinedUnits {
             unit_size: 4,
             ..RefinedUnits::default()
         };
-        for (columns, len, x, y) in [
-            (2, 4, 0, 0),
-            (2, 3, 0, 0),
-            (1, 2, 0, 0),
-            (2, 4, 4, 0),
-            (2, 4, 4, 4),
+        for (columns, len, x, y, indices) in [
+            (2, 4, 0, 0, &[0usize, 1, 2, 3][..]),
+            (2, 3, 0, 0, &[0, 1, 2]),
+            (1, 2, 0, 0, &[0, 1]),
+            (2, 4, 4, 0, &[1, 3]),
+            (2, 4, 0, 4, &[2, 3]),
+            (2, 4, 4, 4, &[3]),
         ] {
             units.columns = columns;
             units.cells = cells[..len].to_vec();
-            let mut sum = [0; 2];
-            for dy in [0, 4] {
-                for dx in [0, 4] {
-                    let col = (x + dx) / 4;
-                    if col < columns
-                        && let Some(c) = units.cells.get((y + dy) / 4 * columns + col)
-                    {
-                        for (r, s) in sum.iter_mut().enumerate() {
-                            *s += c.mvs[r][0] - 2 * c.base_mvs[r].row;
-                        }
-                    }
-                }
-            }
-            let first = cells[y / 4 * columns + x / 4];
             let expected = [0, 1].map(|r| {
-                mv(first.base_mvs[r].row + splot_recon::math::round2_signed_i32(sum[r], 3))
+                let (mut dy, mut dx) = (0, 0);
+                for &i in indices {
+                    let c = cells[i];
+                    dy += c.mvs[r][0] - 2 * c.base_mvs[r].row;
+                    dx += c.mvs[r][1] - 2 * c.base_mvs[r].col;
+                }
+                let base = cells[indices[0]].base_mvs[r];
+                let round = |v| splot_recon::math::round2_signed_i32(v, 3);
+                MotionVector {
+                    row: base.row + round(dy),
+                    col: base.col + round(dx),
+                }
             });
             splot_core::with_simd!(crate::test_support::test_backend(), simd => {
                 assert_eq!(units.temporal_mvs_at_luma_offset(simd, x, y), Ok(expected));
