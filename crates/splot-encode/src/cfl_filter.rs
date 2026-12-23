@@ -110,7 +110,7 @@ mod tests {
                 let mut cropped = Config::new(62, 46);
                 cropped.bit_depth = BitDepth::Ten;
                 cropped.chroma = chroma;
-                let [y, mut u, mut v] = frame.planes().clone();
+                let [y, mut u, mut v] = frame.samples();
                 // Flat chroma ties all filters in the first strip.
                 u[..8 * 32].fill(512);
                 v[..8 * 32].fill(512);

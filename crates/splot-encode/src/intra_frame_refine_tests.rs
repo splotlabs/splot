@@ -270,7 +270,7 @@ fn with_refine_choose(opfl: bool, compound_types: u8) -> &'static PresetParams {
 fn zoom_then_static_frame(config: &Config, index: u32) -> SourceFrame {
     let source_index = index.min(4);
     let frame = super::warp::zooming_frame(config, source_index);
-    SourceFrame::new(config, u64::from(index), frame.planes().clone()).unwrap()
+    SourceFrame::new(config, u64::from(index), frame.samples()).unwrap()
 }
 
 /// Five-frame sequence whose left half zooms smoothly while its right half
@@ -280,7 +280,7 @@ fn zoom_then_static_frame(config: &Config, index: u32) -> SourceFrame {
 fn mixed_zoom_flash_frame(config: &Config, index: u32) -> SourceFrame {
     let base = super::warp::zooming_frame(config, index);
     let max = i32::from(config.bit_depth.max_sample());
-    let mut planes = base.planes().clone();
+    let mut planes = base.samples();
     let sizes = config.plane_sizes().unwrap();
     let (w, h) = (sizes[0].width(), sizes[0].height());
     for y in 0..h {

@@ -1619,7 +1619,7 @@ fn chroma_lambda_lowers_chroma_distortion_and_is_thread_deterministic() {
         let source_uv: Vec<u8> = (0..3)
             .flat_map(|index| {
                 let src = panning_frame(&cfg, index);
-                src.planes()[1..3]
+                src.samples()[1..3]
                     .iter()
                     .flatten()
                     .map(|&s| s as u8)

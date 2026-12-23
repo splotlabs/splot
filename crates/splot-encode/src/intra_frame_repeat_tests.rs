@@ -47,7 +47,7 @@ fn repeat_config(mut config: Config, overrides: &[(&str, &str)]) -> Config {
 /// outputs, in display order. `frame` makes the source of a content index.
 fn repeat_stream(config: &Config, content: &[u32], frame: Source) -> (Vec<Vec<u8>>, Vec<u8>) {
     let sources = (0..).zip(content).map(|(display, &index)| {
-        let planes = frame(config, index).planes().clone();
+        let planes = frame(config, index).samples();
         SourceFrame::new(config, display, planes).unwrap()
     });
     let (packets, recons) = encode_layers(config, sources);
@@ -154,7 +154,7 @@ fn lossless_repeats_decode_to_the_source() {
         .flat_map(|&index| {
             let frame = panning_frame(&config, index);
             crate::test_support::raw_bytes(
-                frame.planes().iter().map(Vec::as_slice),
+                frame.samples().iter().map(Vec::as_slice),
                 BitDepth::Eight,
             )
         })

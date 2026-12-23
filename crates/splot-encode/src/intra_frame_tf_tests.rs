@@ -9,11 +9,11 @@ use super::*;
 /// frame, more in chroma than in luma.
 fn noisy_frame(config: &Config, index: u32) -> SourceFrame {
     let max = config.bit_depth.max_sample();
-    let clean = panning_frame(config, index);
+    let clean = panning_frame(config, index).samples();
     let mut state = (index + 1).wrapping_mul(2_654_435_761) | 1;
     let planes = core::array::from_fn(|plane| {
         let spread = u32::from(max) / 48 * (2 + plane as u32) / 2;
-        clean.planes()[plane]
+        clean[plane]
             .iter()
             .map(|&sample| {
                 state ^= state << 13;
@@ -61,7 +61,7 @@ impl FrameCoder for SourceRecording {
             let entry = (
                 recon_bytes(frame, self.bit_depth),
                 tools,
-                source.planes().clone(),
+                source.samples(),
                 plan.layer,
             );
             self.frames
@@ -104,12 +104,13 @@ impl FrameCoder for SourceRecording {
     }
 }
 
-/// A filtered stream: its units, the encoder recon in display order, the
+/// A filtered stream: its units, their statistics, the encoder recon in display order, the
 /// loop filters coded in some frame, the display indices coded from a
 /// filtered source, the source each frame was coded from, and the display
 /// indices of the mini-GOP base frames (layer 0).
 struct Stream {
     units: Vec<Vec<u8>>,
+    stats: Vec<crate::FrameStats>,
     recon: Vec<u8>,
     tools: [bool; 5],
     filtered: Vec<u64>,
@@ -148,25 +149,30 @@ fn tf_stream_of(
         frames: Arc::clone(&coded),
     };
     let mut encoder = Encoder::with_coder(config.clone(), Box::new(coder)).unwrap();
-    let mut units = Vec::new();
+    let (mut units, mut stats) = (Vec::new(), Vec::new());
+    let mut push = |packet: crate::Packet| {
+        units.push(packet.data);
+        stats.extend(packet.stats);
+    };
     for index in 0..frames {
         encoder.send_frame(make(&config, index)).unwrap();
         while !bulk && let Some(packet) = encoder.receive_packet().unwrap() {
-            units.push(packet.data);
+            push(packet);
         }
     }
     encoder.flush().unwrap();
     while let Some(packet) = encoder.receive_packet().unwrap() {
-        units.push(packet.data);
+        push(packet);
     }
     let frames = coded.lock().unwrap();
     let filtered = frames
         .iter()
-        .filter(|&(&display, (_, _, source, _))| source != make(&config, display as u32).planes())
+        .filter(|&(&display, (_, _, source, _))| *source != make(&config, display as u32).samples())
         .map(|(&display, _)| display)
         .collect();
     Stream {
         units,
+        stats,
         recon: frames.values().flat_map(|f| f.0.iter().copied()).collect(),
         tools: core::array::from_fn(|i| frames.values().any(|f| f.1[i])),
         filtered,
@@ -232,31 +238,24 @@ fn filtered_streams_decode_to_the_encoder_recon_on_any_thread_count() {
 /// encoder coded a filtered source.
 #[test]
 fn stats_compare_filtered_frames_with_the_input() {
-    let mut config = config(200, 136, BitDepth::Eight, 9, 160);
-    let sets = [ON[0], ("mini_gop_size", "2")];
-    config
-        .preset_overrides
-        .extend(sets.map(|(field, value)| (field.into(), value.into())));
-    let mut encoder = Encoder::new(config.clone()).unwrap();
-    for index in 0..3 {
-        encoder.send_frame(noisy_frame(&config, index)).unwrap();
-    }
-    encoder.flush().unwrap();
-    let packets: Vec<_> = core::iter::from_fn(|| encoder.receive_packet().unwrap()).collect();
-    let units: Vec<u8> = packets.iter().flat_map(|p| p.data.clone()).collect();
-    let decoded = decode(&units);
-    let stats: Vec<_> = packets.iter().flat_map(|p| &p.stats).collect();
-    assert_eq!(stats.len(), 3);
-    for stats in stats {
+    let config = config(200, 136, BitDepth::Eight, 9, 160);
+    let stream = tf_stream(config.clone(), &[ON[0], ("mini_gop_size", "2")], 1);
+    assert_eq!(stream.filtered, [2, 4, 6, 8]);
+    assert_eq!(stream.stats.len(), 9);
+    for stats in stream.stats {
         let input = noisy_frame(&config, stats.display_index as u32);
-        let recon = &decoded[stats.display_index as usize * (200 * 136 * 3 / 2)..];
-        let error = input.planes()[0]
-            .iter()
-            .zip(recon)
-            .map(|(&a, &b)| u64::from(a.abs_diff(b.into())).pow(2))
-            .sum();
-        let expected = crate::stats::psnr(error, 200 * 136, BitDepth::Eight);
-        assert_eq!(stats.psnr_y.to_bits(), expected.to_bits(), "{stats:?}");
+        let mut recon = &stream.recon[stats.display_index as usize * (200 * 136 * 3 / 2)..];
+        let psnr = [stats.psnr_y, stats.psnr_u, stats.psnr_v];
+        for (plane, psnr) in input.samples().iter().zip(psnr) {
+            let coded = recon.split_off(..plane.len()).unwrap();
+            let error = plane
+                .iter()
+                .zip(coded)
+                .map(|(&a, &b)| u64::from(a.abs_diff(b.into())).pow(2))
+                .sum();
+            let expected = crate::stats::psnr(error, plane.len(), BitDepth::Eight);
+            assert_eq!(psnr.to_bits(), expected.to_bits(), "{stats:?}");
+        }
     }
 }
 
@@ -303,7 +302,7 @@ fn cut_frame(config: &Config, index: u32, variant: u32) -> SourceFrame {
         return noisy_frame(config, index);
     }
     let scene = synthetic_frame(config, 100 * variant + index);
-    SourceFrame::new(config, u64::from(index), scene.planes().clone()).unwrap()
+    SourceFrame::new(config, u64::from(index), scene.samples()).unwrap()
 }
 
 /// A key frame before a scene cut reads no frame of the next scene: with

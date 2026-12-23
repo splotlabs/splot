@@ -53,8 +53,7 @@ impl FakeCoder {
             return Err(Error::Unsupported { what: "test" });
         }
         let planes = source
-            .planes()
-            .clone()
+            .samples()
             .map(|plane| plane.into_iter().map(|s| s + 1).collect());
         let recon = SharedFrame::new(crate::test_support::decoded_frame(
             source.bit_depth(),

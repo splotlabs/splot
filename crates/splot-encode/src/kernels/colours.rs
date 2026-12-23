@@ -9,8 +9,9 @@ use fearless_simd::{
     Bytes as _, Select as _, Simd, SimdBase as _, SimdMask as _, SimdNarrow as _, SimdSplit as _,
     i8x32, mask8x32, mask16x16, u8x16, u16x16,
 };
+use splot_recon::ReconSample;
 
-use super::{fresh_lanes, load_last_u16x16, store_last};
+use super::{fresh_lanes, load_last_u16x16, load_last16, store_last};
 
 /// The most distinct values [`colours_simd`] tracks.
 pub(crate) const MAX_COLOURS: usize = 16;
@@ -18,16 +19,17 @@ pub(crate) const MAX_COLOURS: usize = 16;
 /// `(min(distinct values, limit + 1), max - min)` of `block`, with `limit`
 /// clamped to [`MAX_COLOURS`] - 1; `(0, 0)` for an empty block.
 #[cfg(test)]
-pub(crate) fn colours_scalar(block: &[u16], limit: usize) -> (usize, u16) {
+pub(crate) fn colours_scalar<T: ReconSample>(block: &[T], limit: usize) -> (usize, u16) {
     let limit = limit.min(MAX_COLOURS - 1);
     let mut seen = Vec::new();
-    for &sample in block {
+    let samples = || block.iter().map(|sample| sample.to_u16());
+    for sample in samples() {
         if seen.len() <= limit && !seen.contains(&sample) {
             seen.push(sample);
         }
     }
-    let range = match (block.iter().min(), block.iter().max()) {
-        (Some(&low), Some(&high)) => high - low,
+    let range = match (samples().min(), samples().max()) {
+        (Some(low), Some(high)) => high - low,
         _ => 0,
     };
     (seen.len(), range)
@@ -35,7 +37,7 @@ pub(crate) fn colours_scalar(block: &[u16], limit: usize) -> (usize, u16) {
 
 /// [`colours_scalar`] in a single 16-lane pass for both range and distinct
 /// values.
-pub(crate) fn colours_simd(block: &[u16], limit: usize) -> (usize, u16) {
+pub(crate) fn colours_simd<T: ReconSample>(block: &[T], limit: usize) -> (usize, u16) {
     super::encode_simd!(simd => colours_kernel(simd, block, limit))
 }
 
@@ -55,16 +57,16 @@ fn lane_byte_mask<S: Simd>(mask: mask16x16<S>) -> u32 {
     reason = "the loop and the final group call it; out of line it loses the target features"
 )]
 #[inline(always)]
-fn extract_missing<S: Simd>(
+fn extract_missing<S: Simd, T: ReconSample>(
     v: u16x16<S>,
-    lanes: &[u16; 16],
+    lanes: &[T; 16],
     mut missing: u32,
     palette: &mut [u16; MAX_COLOURS],
     count: &mut usize,
     limit: usize,
 ) {
     while missing != 0 && *count <= limit {
-        let next = lanes[(missing.trailing_zeros() >> 1) as usize];
+        let next = lanes[(missing.trailing_zeros() >> 1) as usize].to_u16();
         palette[*count] = next;
         *count += 1;
         if *count <= limit {
@@ -78,9 +80,9 @@ fn extract_missing<S: Simd>(
     reason = "the loop and the final group call it; out of line it loses the target features"
 )]
 #[inline(always)]
-fn record_colours<S: Simd>(
+fn record_colours<S: Simd, T: ReconSample>(
     v: u16x16<S>,
-    lanes: &[u16; 16],
+    lanes: &[T; 16],
     palette: &mut [u16; MAX_COLOURS],
     count: &mut usize,
     limit: usize,
@@ -93,8 +95,8 @@ fn record_colours<S: Simd>(
 }
 
 #[inline]
-fn colours_kernel<S: Simd>(simd: S, block: &[u16], limit: usize) -> (usize, u16) {
-    let Some(&first) = block.first() else {
+fn colours_kernel<S: Simd, T: ReconSample>(simd: S, block: &[T], limit: usize) -> (usize, u16) {
+    let Some(first) = block.first().map(|first| first.to_u16()) else {
         return (0, 0);
     };
     let limit = limit.min(MAX_COLOURS - 1);
@@ -103,7 +105,7 @@ fn colours_kernel<S: Simd>(simd: S, block: &[u16], limit: usize) -> (usize, u16)
     let (chunks, _) = block.as_chunks::<16>();
     let Some((first_chunk, rest)) = chunks.split_first() else {
         let keep = u16x16::load_array(simd, fresh_lanes(block.len()));
-        let v = (load_last_u16x16(simd, block) & keep) | (u16x16::splat(simd, first) & !keep);
+        let v = (load_last16(simd, block) & keep) | (u16x16::splat(simd, first) & !keep);
         if count <= limit {
             let lanes: [u16; 16] = *v;
             extract_missing(
@@ -117,7 +119,7 @@ fn colours_kernel<S: Simd>(simd: S, block: &[u16], limit: usize) -> (usize, u16)
         }
         return (count, v.reduce_max() - v.reduce_min());
     };
-    let v = u16x16::load_array_ref(simd, first_chunk);
+    let v = T::lanes(simd, first_chunk);
     let (mut low, mut high) = (v, v);
     if count <= limit {
         extract_missing(
@@ -132,21 +134,21 @@ fn colours_kernel<S: Simd>(simd: S, block: &[u16], limit: usize) -> (usize, u16)
     let mut idx = 0;
     while idx < rest.len() && count <= limit {
         let chunk = &rest[idx];
-        let v = u16x16::load_array_ref(simd, chunk);
+        let v = T::lanes(simd, chunk);
         low = low.min(v);
         high = high.max(v);
         record_colours(v, chunk, &mut palette, &mut count, limit);
         idx += 1;
     }
     for chunk in &rest[idx..] {
-        let v = u16x16::load_array_ref(simd, chunk);
+        let v = T::lanes(simd, chunk);
         low = low.min(v);
         high = high.max(v);
     }
     if !block.len().is_multiple_of(16)
         && let Some(chunk) = block.last_chunk::<16>()
     {
-        let v = u16x16::load_array_ref(simd, chunk);
+        let v = T::lanes(simd, chunk);
         low = low.min(v);
         high = high.max(v);
         if count <= limit {
@@ -367,7 +369,7 @@ fn map_sorted_palette<S: Simd>(
 
 #[cfg(test)]
 mod tests {
-    use crate::kernels::{GUARDS, tail_lengths, test_samples};
+    use crate::kernels::{GUARDS, bytes, tail_lengths, test_samples};
     use proptest::prelude::*;
 
     use super::*;
@@ -380,6 +382,8 @@ mod tests {
             block in prop::collection::vec(prop_oneof![3 => 40u16..46, 1 => 0u16..1024], 0..80),
             limit in 0..2 * MAX_COLOURS,
         ) {
+            prop_assert_eq!(colours_scalar(&block, limit), colours_simd(&block, limit));
+            let block = bytes(&block);
             prop_assert_eq!(colours_scalar(&block, limit), colours_simd(&block, limit));
         }
 
@@ -432,10 +436,11 @@ mod tests {
                 let samples = test_samples(len, bits, 11);
                 let max = (1u16 << bits) - 1;
                 for limit in [1, 7, MAX_COLOURS] {
-                    assert_eq!(
-                        colours_simd(&samples, limit),
-                        colours_scalar(&samples, limit)
-                    );
+                    let expected = colours_scalar(&samples, limit);
+                    assert_eq!(colours_simd(&samples, limit), expected);
+                    if bits == 8 {
+                        assert_eq!(colours_simd(&bytes(&samples), limit), expected);
+                    }
                 }
                 for colors in [&[max / 2, 3, max, 0][..], &[0, max / 3, max][..]] {
                     let (mut scalar, mut simd) = (vec![99; len + GUARDS], vec![99; len + GUARDS]);

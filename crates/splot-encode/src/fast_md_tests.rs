@@ -561,7 +561,7 @@ fn fast_zero_cache_rounding_thresholds_and_chroma_quality() {
     let uv_len = y_len / 4;
     for (f, (frame, recon)) in frames.iter().zip(&recons).enumerate() {
         for (p, off) in [(1usize, y_len), (2usize, y_len + uv_len)] {
-            let src = &frame.planes()[p];
+            let src = &frame.samples()[p];
             let sse: u64 = src
                 .iter()
                 .zip(&recon[off..off + uv_len])

@@ -17,13 +17,11 @@ use crate::headers::{MAX_FILM_GRAIN_POINTS, encode_film_grain_obu};
 use splot_core::headers::film_grain::{FilmGrainModel, FilmGrainScalingPoint};
 use splot_core::headers::sequence::ChromaFormatIdc;
 use splot_core::types::ExtendedLayerId;
-use splot_recon::PixelFormat;
+use splot_recon::{PixelFormat, ReconSample};
 
 use crate::config::{Config, FilmGrainBlockSize};
-#[cfg(test)]
-use crate::error::Error;
-use crate::error::{Result, coding};
-use crate::frame::SourceFrame;
+use crate::error::{Error, Result, coding};
+use crate::frame::{SourceFrame, SourcePlanes};
 
 #[path = "grain_ar.rs"]
 mod ar;
@@ -259,30 +257,14 @@ pub(crate) fn estimate_with_original(
         usize::from(chroma.subsampling_y()),
     );
     let from_residual = original.is_some();
-    let mut planes: Vec<PlaneNoise> = Vec::with_capacity(3);
-    for (plane, (samples, size)) in frame.planes().iter().zip(sizes).enumerate() {
-        let (block, luma) = match planes.first() {
-            Some(luma) => (
-                (BLOCK >> sub.0, BLOCK >> sub.1),
-                Some(luma.blocks.as_slice()),
-            ),
-            None => ((BLOCK, BLOCK), None),
-        };
-        let noise = match original {
-            Some(orig) => plane_noise_residual(
-                &orig.planes()[plane],
-                samples,
-                size.width(),
-                block,
-                grid,
-                unit,
-                luma,
-            ),
-            None => plane_noise(samples, size.width(), block, grid, unit, luma),
-        };
-        debug_assert_eq!(plane, planes.len());
-        planes.push(noise);
-    }
+    let planes = match frame.planes() {
+        SourcePlanes::Eight(samples) => {
+            plane_noises(samples, original, sizes.len(), (grid, sub), unit)?
+        }
+        SourcePlanes::Ten(samples) => {
+            plane_noises(samples, original, sizes.len(), (grid, sub), unit)?
+        }
+    };
     let mut noisy = [false; 3];
     for (noisy, plane) in noisy.iter_mut().zip(&planes) {
         *noisy = bin_noise(plane.flat())
@@ -516,11 +498,43 @@ fn normalize_flat_residuals(
     }
 }
 
+/// The noise of the first `count` of `planes`, from the residual of `original`
+/// when it is given. `grid` counts the blocks and `sub` is the chroma
+/// subsampling.
+fn plane_noises<T: ReconSample>(
+    planes: [(&[T], usize); 3],
+    original: Option<&SourceFrame>,
+    count: usize,
+    (grid, sub): ((usize, usize), (usize, usize)),
+    unit: f64,
+) -> Result<Vec<PlaneNoise>> {
+    let original = original
+        .map(|frame| frame.planes_of::<T>().ok_or(Error::FrameConfigMismatch))
+        .transpose()?;
+    let mut noises: Vec<PlaneNoise> = Vec::with_capacity(count);
+    for (plane, (samples, width)) in planes.into_iter().take(count).enumerate() {
+        let (block, luma) = match noises.first() {
+            Some(luma) => (
+                (BLOCK >> sub.0, BLOCK >> sub.1),
+                Some(luma.blocks.as_slice()),
+            ),
+            None => ((BLOCK, BLOCK), None),
+        };
+        noises.push(match original {
+            Some(original) => {
+                plane_noise_residual(original[plane].0, samples, width, block, grid, unit, luma)
+            }
+            None => plane_noise(samples, width, block, grid, unit, luma),
+        });
+    }
+    Ok(noises)
+}
+
 /// The block noise of a plane of row length `width`: each `block` of the
 /// `grid` minus its least-squares plane, with the flat blocks marked; a
 /// chroma plane passes the `luma` blocks.
-fn plane_noise(
-    samples: &[u16],
+fn plane_noise<T: ReconSample>(
+    samples: &[T],
     width: usize,
     block: (usize, usize),
     grid: (usize, usize),
@@ -535,7 +549,7 @@ fn plane_noise(
     let mut blocks = Vec::with_capacity(cols * rows);
     for top in (0..rows).map(|row| row * block_h) {
         for left in (0..cols).map(|col| col * block_w) {
-            let at = |x: usize, y: usize| f64::from(samples[(top + y) * width + left + x]);
+            let at = |x: usize, y: usize| f64::from(samples[(top + y) * width + left + x].to_u16());
             let (mean, slope_x, slope_y) = fit_plane(block_w, block_h, at);
             let mut energy = 0.0;
             for y in 0..block_h {
@@ -575,9 +589,9 @@ fn plane_noise(
 /// own plane-fit residual so edge leakage is excluded.
 #[cold]
 #[inline(never)]
-fn plane_noise_residual(
-    source: &[u16],
-    denoised: &[u16],
+fn plane_noise_residual<T: ReconSample>(
+    source: &[T],
+    denoised: &[T],
     width: usize,
     block: (usize, usize),
     grid: (usize, usize),
@@ -593,20 +607,21 @@ fn plane_noise_residual(
     let mut denoised_sigmas = Vec::with_capacity(cols * rows);
     for top in (0..rows).map(|row| row * block_h) {
         for left in (0..cols).map(|col| col * block_w) {
-            let at_d = |x: usize, y: usize| f64::from(denoised[(top + y) * width + left + x]);
+            let value = |plane: &[T], index: usize| f64::from(plane[index].to_u16());
+            let at_d = |x: usize, y: usize| value(denoised, (top + y) * width + left + x);
             let (mean_d, slope_x, slope_y) = fit_plane(block_w, block_h, at_d);
             let mut denoised_e = 0.0;
             let mut r_sum = 0.0;
             for y in 0..block_h {
                 for x in 0..block_w {
                     let idx = (top + y) * width + left + x;
-                    let dv = f64::from(denoised[idx]);
+                    let dv = value(denoised, idx);
                     let d_res = dv
                         - mean_d
                         - slope_x * (x as f64 - center_x)
                         - slope_y * (y as f64 - center_y);
                     denoised_e += d_res * d_res;
-                    r_sum += f64::from(source[idx]) - dv;
+                    r_sum += value(source, idx) - dv;
                 }
             }
             denoised_sigmas.push((denoised_e / (count - 3.0)).sqrt());
@@ -615,9 +630,9 @@ fn plane_noise_residual(
             for y in 0..block_h {
                 for x in 0..block_w {
                     let idx = (top + y) * width + left + x;
-                    let value = f64::from(source[idx]) - f64::from(denoised[idx]) - r_mean;
-                    residual[idx] = value as f32;
-                    energy += value * value;
+                    let noise = value(source, idx) - value(denoised, idx) - r_mean;
+                    residual[idx] = noise as f32;
+                    energy += noise * noise;
                 }
             }
             let at_r = |x: usize, y: usize| f64::from(residual[(top + y) * width + left + x]);
