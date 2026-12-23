@@ -1329,7 +1329,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                     .inter_chroma_tx_type(leaf, &blocks[..index], &tx)?;
             }
             let mut known_eob;
-            let (tx_type, _, _) = if coder.needs_prediction()
+            let (tx_type, ist, _) = if coder.needs_prediction()
                 && (tx.plane > 0
                     || (dct_fast && !self.syntax.uses_tcq(&tx) && !self.syntax.uses_fsc(&tx)))
                 && let Some(res) = coder.code_workspace_into(self.syntax, &tx, &mut levels[index])
@@ -1378,7 +1378,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             if tx.plane == 0 && tx_type != TxType::DctDct {
                 any_non_dct_luma = true;
             }
-            tx.tx_type = tx_type;
+            (tx.tx_type, tx.ist) = (tx_type, ist);
             blocks[index] = tx;
             let eob = if levels[index].is_empty() {
                 0
