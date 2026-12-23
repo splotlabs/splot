@@ -87,33 +87,57 @@ pub(crate) fn build_client(root: &Path, home: &Path, build: &Path) -> Result<Pat
     Ok(build.join("libsplotinscount.so"))
 }
 
+/// A base revision: its commit, its release binary, and the rises that the commits after it accept.
+pub(crate) struct Base {
+    pub(crate) sha: String,
+    pub(crate) bin: PathBuf,
+    pub(crate) accepts: Vec<Accept>,
+}
+
+impl Base {
+    /// Resolves `rev`, reads the `key` trailers for `names`, and builds the binary unless `bin` is a file.
+    pub(crate) fn new(
+        root: &Path,
+        rev: &str,
+        bin: Option<&Path>,
+        head: &Path,
+        key: &str,
+        names: &[String],
+    ) -> Result<Self> {
+        let rev = format!("{rev}^{{commit}}");
+        let sha = run_git(root, &["rev-parse", "--verify", &rev])?
+            .trim()
+            .to_owned();
+        let accepts = trailer_values(root, &format!("{sha}..HEAD"), key)?
+            .iter()
+            .map(|v| parse_accept(v, key, names))
+            .collect::<Result<_>>()?;
+        let bin = build_base(root, &sha, bin)?;
+        if bin.canonicalize()? == head.canonicalize()? {
+            bail!(
+                "Head and base use the same binary at {}. Use separate paths.",
+                head.display()
+            );
+        }
+        Ok(Self { sha, bin, accepts })
+    }
+}
+
 /// Runs the decode instruction-count gate comparing head against `options.base`.
 pub(crate) fn run_perf(root: &Path, options: &PerfOptions) -> Result<()> {
     let Some((home, drrun)) = dynamorio() else {
         bail!("perf needs Linux with DYNAMORIO_HOME set");
     };
-    let rev = format!("{}^{{commit}}", options.base);
-    let base_sha = run_git(root, &["rev-parse", "--verify", &rev])?
-        .trim()
-        .to_owned();
-    let accepts: Vec<Accept> = trailer_values(root, &format!("{base_sha}..HEAD"), "Perf-Accept")?
-        .iter()
-        .map(|v| parse_accept(v))
-        .collect::<Result<_>>()?;
     let streams = root.join(&options.streams);
     fetch_streams(root, &streams)?;
     let head = options
         .head_bin
         .clone()
         .map_or_else(|| build_splot_binary(root, &["--release"]), Ok)?;
-    let base = build_base(root, &base_sha, options.base_bin.as_deref())?;
-    if base.canonicalize()? == head.canonicalize()? {
-        bail!(
-            "Head and base use the same binary at {}. Use separate paths.",
-            head.display()
-        );
-    }
-    eprintln!("perf: head {}, base {}", head.display(), base.display());
+    let names = STREAMS.map(|(name, ..)| name.to_owned());
+    let base_bin = options.base_bin.as_deref();
+    let base = Base::new(root, &options.base, base_bin, &head, "Perf-Accept", &names)?;
+    eprintln!("perf: head {}, base {}", head.display(), base.bin.display());
     let client = build_client(root, &home, &root.join("target/perf-client"))?;
     let mut rows = Vec::new();
     for (name, file, frames) in STREAMS {
@@ -122,7 +146,7 @@ pub(crate) fn run_perf(root: &Path, options: &PerfOptions) -> Result<()> {
             &[streams.join(file).as_os_str()],
         );
         let (base_runs, head_runs) = (
-            measure_runs(&drrun, &client, &base, &args)?,
+            measure_runs(&drrun, &client, &base.bin, &args)?,
             measure_runs(&drrun, &client, &head, &args)?,
         );
         rows.push((
@@ -134,10 +158,10 @@ pub(crate) fn run_perf(root: &Path, options: &PerfOptions) -> Result<()> {
         ));
         eprintln!("perf: {name}: base {base_runs:?}, head {head_runs:?}");
     }
-    let lines = judge(&rows, &accepts);
+    let lines = judge(&rows, &base.accepts);
     let mut summary = format!(
         "### Decode instructions: head vs base `{}`\n\n| Stream | Frames | Base | Head | Change | A/A spread | Limit | Verdict |\n|---|---:|---:|---:|---:|---:|---:|---|\n",
-        &base_sha[..base_sha.len().min(12)]
+        &base.sha[..base.sha.len().min(12)]
     );
     for &(name, frames, base, head, aa_pct, limit, verdict) in &lines {
         let delta = delta_pct(base, head);
@@ -154,7 +178,7 @@ pub(crate) fn run_perf(root: &Path, options: &PerfOptions) -> Result<()> {
         };
         println!("::{ann}::perf {name}: {delta:+.3}% instructions ({verdict:?})");
     }
-    for (stream, pct, reason) in &accepts {
+    for (stream, pct, reason) in &base.accepts {
         let _ = writeln!(summary, "\nPerf-Accept: {stream} +{pct}% {reason}");
     }
     println!("{summary}");
@@ -224,12 +248,7 @@ fn parse_cpus(list: &str) -> Result<Vec<usize>> {
 }
 
 /// Runs [`RUNS`] sequential instruction-count samples pinned to one CPU.
-pub(crate) fn measure_runs(
-    drrun: &Path,
-    client: &Path,
-    splot: &Path,
-    args: &[OsString],
-) -> Result<Vec<u64>> {
+fn measure_runs(drrun: &Path, client: &Path, splot: &Path, args: &[OsString]) -> Result<Vec<u64>> {
     let cpu = allowed_cpus()?[0];
     (0..RUNS)
         .map(|_| {
@@ -315,7 +334,7 @@ fn instruction_count(output: &Output, args: &[OsString]) -> Result<u64> {
 }
 
 /// Returns the smallest count in `counts`.
-pub(crate) fn min(counts: &[u64]) -> Result<u64> {
+fn min(counts: &[u64]) -> Result<u64> {
     counts
         .iter()
         .copied()
@@ -344,7 +363,8 @@ fn parse_inscount(text: &str) -> Result<u64> {
         .ok_or_else(|| anyhow!("could not parse inscount line: {line}"))
 }
 
-type Accept = (String, f64, String);
+/// Row name or `all`, accepted rise in percent, and reason.
+pub(crate) type Accept = (String, f64, String);
 type Row = (&'static str, u32, u64, u64, f64);
 type Line = (
     &'static str,
@@ -356,11 +376,10 @@ type Line = (
     Verdict,
 );
 
-fn parse_accept(value: &str) -> Result<Accept> {
-    let malformed =
-        || anyhow!("malformed `Perf-Accept: {value}`; expected `<stream|all> +X% <reason>`");
+fn parse_accept(value: &str, key: &str, names: &[String]) -> Result<Accept> {
+    let malformed = || anyhow!("malformed `{key}: {value}`; expected `<name|all> +X% <reason>`");
     let mut words = value.split_whitespace();
-    let stream = words.next().ok_or_else(malformed)?;
+    let name = words.next().ok_or_else(malformed)?;
     let pct = words
         .next()
         .and_then(|w| w.strip_prefix('+')?.strip_suffix('%')?.parse::<f64>().ok())
@@ -370,10 +389,16 @@ fn parse_accept(value: &str) -> Result<Accept> {
     if reason.is_empty() {
         return Err(malformed());
     }
-    if stream != "all" && !STREAMS.iter().any(|(name, ..)| *name == stream) {
-        bail!("`Perf-Accept` names unknown stream {stream}");
+    if name != "all" && !names.iter().any(|known| known == name) {
+        bail!("`{key}` names unknown {name}; known: {names:?}");
     }
-    Ok((stream.to_owned(), pct, reason))
+    Ok((name.to_owned(), pct, reason))
+}
+
+/// The largest rise in percent that `accepts` allows for `name`, or 0.
+pub(crate) fn accepted_pct(accepts: &[Accept], name: &str) -> f64 {
+    let matching = accepts.iter().filter(|a| a.0 == name || a.0 == "all");
+    matching.map(|a| a.1).fold(0.0, f64::max)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -406,13 +431,9 @@ fn judge(rows: &[Row], accepts: &[Accept]) -> Vec<Line> {
         .iter()
         .map(|&(name, frames, base, head, aa_pct)| {
             let limit = STREAM_FAIL_PCT.max(NOISE_FACTOR * aa_pct);
-            let accept = accepts
-                .iter()
-                .filter(|a| a.0 == name || a.0 == "all")
-                .map(|a| a.1)
-                .reduce(f64::max);
-            allowance += accept.unwrap_or(0.0) * base as f64 / base_total as f64;
-            let effective = accept.map_or(limit, |p| limit.max(p));
+            let accept = accepted_pct(accepts, name);
+            allowance += accept * base as f64 / base_total as f64;
+            let effective = limit.max(accept);
             (
                 name,
                 Some(frames),
@@ -488,13 +509,13 @@ mod tests {
     fn cpus_inscount_spread_and_trailers() {
         assert_eq!(parse_cpus("2,4-6,9").unwrap(), [2, 4, 5, 6, 9]);
         assert_eq!(parse_cpus("5").unwrap(), [5]);
-        assert!(parse_cpus("").is_err());
+        assert!(parse_cpus("").is_err() && spread_pct(&[]).is_err());
         let output = "frame.hash: abc\nInstrumentation results: 21219322 instructions executed\n";
         assert_eq!(parse_inscount(output).unwrap(), 21_219_322);
         assert!(parse_inscount("frame.hash: abc\n").is_err());
         assert!(parse_inscount("Instrumentation results: many\n").is_err());
         assert!((spread_pct(&[1000, 1001, 1000]).unwrap() - 0.1).abs() < 1e-9);
-        assert!(spread_pct(&[]).is_err());
+        let parse_accept = |v| parse_accept(v, "Perf-Accept", &["RitualDance".to_owned()]);
         assert_eq!(
             parse_accept("RitualDance +0.6% exact CDEF  rounding").unwrap(),
             ("RitualDance".into(), 0.6, "exact CDEF rounding".into())
