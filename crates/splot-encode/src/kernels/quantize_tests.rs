@@ -332,3 +332,11 @@ fn simd_matches_scalar_at_every_tail_length() {
         }
     }
 }
+
+#[test]
+fn limited_energy_clamps_each_coefficient() {
+    let mut coeffs = [3; 16];
+    (coeffs[0], coeffs[9]) = (-10, 5);
+    let sums = super::limited_energy(&coeffs, 16.0);
+    assert_eq!(sums, [14.0 * 9.0 + 2.0 * 16.0, 14.0 * 9.0 + 125.0]);
+}

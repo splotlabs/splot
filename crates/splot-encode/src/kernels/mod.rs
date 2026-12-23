@@ -68,7 +68,7 @@ use fearless_simd::{
 };
 use fearless_simd::{i16x8, i32x4, i32x8, u8x16, u8x32, u16x8, u16x16, u32x4, u32x8, u64x2};
 pub(crate) use forward_transform::{ForwardTransform2d, forward_lossless_4x4};
-pub(crate) use quantize::Quantizer;
+pub(crate) use quantize::{Quantizer, limited_energy};
 use splot_recon::{ReconSample, SecondaryTransformLayout};
 
 /// The first sixteen samples of `samples` in `u16` lanes.
