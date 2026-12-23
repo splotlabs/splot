@@ -8,6 +8,7 @@
 
 mod compound;
 mod inter;
+mod reconstruct;
 mod references;
 
 pub(crate) use compound::{CompoundBound, CompoundQuery};
@@ -46,7 +47,7 @@ type Rect = (usize, usize, usize, usize);
 /// and the frame it codes.
 pub(crate) struct TileSamples {
     pub(super) workspace: CurrentFrameWorkspace<u16>,
-    pub(super) scratch: GeneralIntraReconScratch<u16>,
+    scratch: GeneralIntraReconScratch<u16>,
     pub(super) backend: SimdBackend,
     references: Arc<InterReferenceState<u16>>,
     interintra: InterIntraScratch<u16>,

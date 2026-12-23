@@ -26,7 +26,6 @@ use splot_recon::{
 
 use super::intra_plan::GeneralIntraResidualPlan;
 use super::palette::{Palette, PlannedPalette, unit_map};
-use super::samples::TileSamples;
 use super::{
     EncoderSyntaxError, IntraMode, IntraTileSyntax, Ist, LeafBlock, Result, TileEnd,
     TransformBlock, TxPartition, coefficient_scan, rule, tx_log2,
@@ -867,9 +866,6 @@ impl IntraTileSyntax {
             super::cctx::block_eob(&v, v_levels)?,
         );
         let segment = usize::from(self.leaf_segment());
-        let TileSamples {
-            workspace, scratch, ..
-        } = &mut self.samples;
         let Recon {
             block_decoded,
             leaf,
@@ -880,15 +876,11 @@ impl IntraTileSyntax {
         let _quant = self.tools.quant_scopes(segment);
         leaf.plan
             .reconstruct_cctx_pair(
-                self.backend,
+                &mut self.samples,
                 [(u_index, u_levels, u_eob), (v_index, v_levels, v_eob)],
                 (u.tx_type as usize, usize::from(u.cctx)),
-                scratch,
-                workspace,
                 block_decoded,
-                self.tools.qindex,
-                leaf.intra_edge,
-                leaf.luma_context,
+                (self.tools.qindex, leaf.intra_edge, leaf.luma_context),
             )
             .map_err(rule("CCTX reconstruction"))
     }
@@ -986,9 +978,6 @@ impl IntraTileSyntax {
         let (tx_type, ist) = (coded.tx_type, coded.ist.syntax(false));
         let (log2_w, log2_h) = tx_log2(coded.tx_size)?;
         let segment = usize::from(self.leaf_segment());
-        let TileSamples {
-            workspace, scratch, ..
-        } = &mut self.samples;
         let Recon {
             block_decoded,
             leaf,
@@ -1007,18 +996,12 @@ impl IntraTileSyntax {
         let unit_index = leaf.plan_index(index)?;
         leaf.plan
             .reconstruct_unit(
-                self.backend,
-                unit_index,
-                quant,
-                eob,
-                (tx_type as usize, use_tcq, ist),
+                &mut self.samples,
+                (unit_index, quant, eob),
+                (tx_type as usize, self.tools.lossless, use_tcq, ist),
                 palette_map,
-                scratch,
-                workspace,
                 block_decoded,
-                (self.tools.qindex, self.tools.lossless),
-                leaf.intra_edge,
-                leaf.luma_context,
+                (self.tools.qindex, leaf.intra_edge, leaf.luma_context),
             )
             .map_err(rule("reconstruction"))
     }
