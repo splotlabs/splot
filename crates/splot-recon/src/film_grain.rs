@@ -917,23 +917,16 @@ fn blend_noise_row<S: Simd>(
             ((sum + 16) >> 5).clamp(low, high)
         };
         if len < 16 {
-            fn publish<const N: usize>(out: &mut [i16], filtered: &[i16; 16]) {
-                let end = out.len() - N;
-                out[..N].copy_from_slice(&filtered[..N]); // splot-copy-ok: publish the front of a short grain window
-                out[end..].copy_from_slice(&filtered[N..2 * N]); // splot-copy-ok: publish the end of a short grain window
-            }
-            let filtered = blend(
-                &crate::sample_range::overlapped(&old[..len]),
-                &crate::sample_range::overlapped(&new[..len]),
+            crate::sample_range::map_tail(
+                &mut output[..len],
+                &old[..len],
+                &new[..len],
+                |dst, a, b| {
+                    splot_core::in_scope!(simd, {
+                        blend(a, b).store_array(dst);
+                    });
+                },
             );
-            let filtered = filtered.as_array();
-            match len {
-                0 => (),
-                1 => publish::<1>(&mut output[..len], filtered),
-                2..=3 => publish::<2>(&mut output[..len], filtered),
-                4..=7 => publish::<4>(&mut output[..len], filtered),
-                _ => publish::<8>(&mut output[..len], filtered),
-            }
             return;
         }
         for ((slot, a), b) in output[..len]

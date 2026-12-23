@@ -96,9 +96,6 @@ struct Variant {
     bo_only: bool,
     edge_clf: bool,
     band_log2: u8,
-    /// The base 2 logarithm of the band count of the statistics it merges:
-    /// `3`, or `6` for the band-offset statistics.
-    stats_log2: u8,
 }
 
 impl Variant {
@@ -112,23 +109,6 @@ impl Variant {
 
     const fn classes(self) -> usize {
         (self.edge_interval() * self.edge_interval()) << self.band_log2
-    }
-
-    /// The coded class of statistics class `class`.
-    const fn class(self, class: usize) -> usize {
-        let bands = 1 << self.stats_log2;
-        let band = (class % bands) >> (self.stats_log2 - self.band_log2);
-        let edges = class / bands;
-        let (mut cls0, mut cls1) = (edges / EDGE_CLASSES, edges % EDGE_CLASSES);
-        if self.bo_only {
-            (cls0, cls1) = (0, 0);
-        } else if self.edge_clf {
-            (cls0, cls1) = (
-                if cls0 > 1 { 1 } else { cls0 },
-                if cls1 > 1 { 1 } else { cls1 },
-            );
-        }
-        ((cls0 * self.edge_interval() + cls1) << self.band_log2) + band
     }
 }
 
@@ -186,22 +166,7 @@ pub(super) fn search(
     let mut blocks = Vec::new();
     let variant_list = variants(ladder, bo_band_log2, input.fast);
     for plane in 0..planes {
-        let stats: Vec<Vec<CcsoStats>> = (0..ladder.len())
-            .map(|candidate| {
-                rows.iter()
-                    .flat_map(|(row, _)| {
-                        let start = (plane * ladder.len() + candidate) * grid.cols;
-                        row[start..start + grid.cols].iter().cloned()
-                    })
-                    .collect()
-            })
-            .collect();
-        let bands: Vec<CcsoStats<BO_CLASSES>> = rows
-            .iter()
-            .filter_map(|(_, bands)| bands.get(plane * grid.cols..(plane + 1) * grid.cols))
-            .flatten()
-            .cloned()
-            .collect();
+        let layout = (plane, grid.cols, ladder.len());
         let cdfs: Vec<Vec<u16>> = (0..BLK_CONTEXTS)
             .map(|ctx| input.start.ccso_blk_cdf(plane, ctx))
             .collect::<core::result::Result<_, _>>()
@@ -212,11 +177,7 @@ pub(super) fn search(
             .iter()
             .filter(|variant| !forced() || variant.band_log2 > 3)
         {
-            if variant.stats_log2 == 6 {
-                merge_into(&bands, variant, &mut merged_buf);
-            } else {
-                merge_into(&stats[variant.candidate], variant, &mut merged_buf);
-            }
+            merge_into(&rows, layout, variant, &mut merged_buf);
             let choice = evaluate(
                 input,
                 (plane, &cdfs, grid.cols),
@@ -231,11 +192,7 @@ pub(super) fn search(
         let mut reuse = reuse_choices(input, (plane, &cdfs, grid), &reused)?;
         for (ref_index, on) in reused.blocks(plane) {
             for &variant in &variant_list {
-                if variant.stats_log2 == 6 {
-                    merge_into(&bands, variant, &mut merged_buf);
-                } else {
-                    merge_into(&stats[variant.candidate], variant, &mut merged_buf);
-                }
+                merge_into(&rows, layout, variant, &mut merged_buf);
                 let mut choice = evaluate(
                     input,
                     (plane, &cdfs, grid.cols),
@@ -275,7 +232,7 @@ pub(super) fn search(
 struct Reused {
     sources: Vec<ReuseSource>,
     triples: Vec<(u8, u8, u8)>,
-    rows: Vec<(Vec<CcsoStats>, Vec<CcsoStats<BO_CLASSES>>)>,
+    rows: Vec<UnitRow>,
 }
 
 /// One saved plane of a reference that a plane may reuse.
@@ -387,6 +344,7 @@ fn reuse_choices(
 ) -> Result<Vec<PlaneChoice>> {
     let index_bits = ref_index_bits(input);
     let mut choices = Vec::new();
+    let mut merged = Vec::new();
     for source in &reused.sources {
         let (ref_index, saved, triple) = (source.ref_index, source.saved, source.triple);
         if source.plane != plane {
@@ -398,30 +356,13 @@ fn reuse_choices(
             bo_only: saved.ccso_bo_only == Some(true),
             edge_clf: saved.ccso_edge_clf == Some(true),
             band_log2,
-            stats_log2: if band_log2 > 3 { 6 } else { 3 },
         };
-        let stride = reused.triples.len();
-        let mut merged = Vec::new();
-        if variant.stats_log2 == 6 {
-            let bands: Vec<CcsoStats<BO_CLASSES>> = reused
-                .rows
-                .iter()
-                .filter_map(|(_, bands)| bands.get(plane * grid.cols..(plane + 1) * grid.cols))
-                .flatten()
-                .cloned()
-                .collect();
-            merge_into(&bands, variant, &mut merged);
-        } else {
-            let stats: Vec<CcsoStats> = reused
-                .rows
-                .iter()
-                .flat_map(|(row, _)| {
-                    let start = (plane * stride + triple) * grid.cols;
-                    row[start..start + grid.cols].iter().cloned()
-                })
-                .collect();
-            merge_into(&stats, variant, &mut merged);
-        }
+        merge_into(
+            &reused.rows,
+            (plane, grid.cols, reused.triples.len()),
+            variant,
+            &mut merged,
+        );
         let scale = saved.ccso_scale_idx.unwrap_or(0);
         let offsets: Vec<(u8, i32)> = saved
             .ccso_offset_idx
@@ -506,13 +447,12 @@ fn ladder(count: usize) -> Vec<(u8, u8, u8)> {
 #[inline(never)]
 fn variants(ladder: &[(u8, u8, u8)], bo_band_log2: u8, fast: bool) -> Vec<Variant> {
     let mut out = Vec::with_capacity(ladder.len() * 12);
-    let mut push = |candidate, bo_only, edge_clf, band_log2, stats_log2| {
+    let mut push = |candidate, bo_only, edge_clf, band_log2| {
         out.push(Variant {
             candidate,
             bo_only,
             edge_clf,
             band_log2,
-            stats_log2,
         });
     };
     for (candidate, &(ext, scale, quant)) in ladder.iter().enumerate() {
@@ -520,11 +460,11 @@ fn variants(ladder: &[(u8, u8, u8)], bo_band_log2: u8, fast: bool) -> Vec<Varian
         let bo_only = !fast && (ext, quant) == (0, 0);
         for band_log2 in 0..4u8 {
             if bo_only {
-                push(candidate, true, false, band_log2, 3);
+                push(candidate, true, false, band_log2);
             }
-            push(candidate, false, false, band_log2, 3);
+            push(candidate, false, false, band_log2);
             if edge {
-                push(candidate, false, true, band_log2, 3);
+                push(candidate, false, true, band_log2);
             }
         }
     }
@@ -532,7 +472,7 @@ fn variants(ladder: &[(u8, u8, u8)], bo_band_log2: u8, fast: bool) -> Vec<Varian
         for (candidate, &(ext, _, quant)) in ladder.iter().enumerate() {
             if (ext, quant) == (0, 0) {
                 for band_log2 in 4..=bo_band_log2 {
-                    push(candidate, true, false, band_log2, 6);
+                    push(candidate, true, false, band_log2);
                 }
             }
         }
@@ -540,18 +480,59 @@ fn variants(ladder: &[(u8, u8, u8)], bo_band_log2: u8, fast: bool) -> Vec<Varian
     out
 }
 
-/// The coded-class sums and counts of `variant` in each unit of `stats`,
-/// written flat (`stats.len() * variant.classes()`) into `out`.
-fn merge_into<const N: usize>(stats: &[CcsoStats<N>], variant: Variant, out: &mut Vec<(i64, u32)>) {
-    let classes = variant.classes();
-    out.clear();
-    out.resize(stats.len() * classes, (0, 0));
-    for (unit, slot) in stats.iter().zip(out.chunks_exact_mut(classes)) {
-        for class in 0..N {
-            let target = &mut slot[variant.class(class)];
-            target.0 += unit.sum[class];
-            target.1 += unit.count[class];
+/// Paired edge and wide band statistics for one row of CCSO units.
+type UnitRow = (Vec<CcsoStats>, Vec<CcsoStats<BO_CLASSES>>);
+
+/// Read the selected statistics directly in raster order and fold their
+/// classes into the coded set for this variant.
+fn merge_into(
+    rows: &[UnitRow],
+    (plane, cols, candidates): (usize, usize, usize),
+    variant: Variant,
+    out: &mut Vec<(i64, u32)>,
+) {
+    fn merge<'a, const N: usize>(
+        stats: impl Iterator<Item = &'a CcsoStats<N>>,
+        variant: Variant,
+        out: &mut [(i64, u32)],
+    ) {
+        const EDGES: usize = EDGE_CLASSES * EDGE_CLASSES;
+        let bands = N / EDGES;
+        let interval = variant.edge_interval();
+        let edges: [usize; EDGES] = core::array::from_fn(|pair| {
+            let a = (pair / EDGE_CLASSES).min(interval - 1);
+            let b = (pair % EDGE_CLASSES).min(interval - 1);
+            (a * interval + b) << variant.band_log2
+        });
+        let shift = bands.ilog2() - u32::from(variant.band_log2);
+        for (unit, slot) in stats.zip(out.chunks_exact_mut(variant.classes())) {
+            for (edge, &first) in edges.iter().enumerate() {
+                let dst = &mut slot[first..first + (1 << variant.band_log2)];
+                for band in 0..bands {
+                    let target = &mut dst[band >> shift];
+                    target.0 += unit.sum[edge * bands + band];
+                    target.1 += unit.count[edge * bands + band];
+                }
+            }
         }
+    }
+    out.clear();
+    out.resize(rows.len() * cols * variant.classes(), (0, 0));
+    if variant.band_log2 > 3 {
+        let start = plane * cols;
+        merge(
+            rows.iter()
+                .flat_map(|(_, bands)| &bands[start..start + cols]),
+            variant,
+            out,
+        );
+    } else {
+        let start = (plane * candidates + variant.candidate) * cols;
+        merge(
+            rows.iter().flat_map(|(row, _)| &row[start..start + cols]),
+            variant,
+            out,
+        );
     }
 }
 
@@ -731,7 +712,7 @@ fn unit_row_stats(
     row: usize,
     (planes, wide): (usize, bool),
     ladder: &[(u8, u8, u8)],
-) -> Result<(Vec<CcsoStats>, Vec<CcsoStats<BO_CLASSES>>)> {
+) -> Result<UnitRow> {
     let missing = || Error::Unsupported {
         what: "a CCSO plane the frame does not have",
     };
@@ -950,17 +931,17 @@ pub(super) fn class_sums(
         bo_only: params.ccso_bo_only == Some(true),
         edge_clf: params.ccso_edge_clf == Some(true),
         band_log2: params.ccso_max_band_log2.unwrap_or(0),
-        stats_log2: 3,
     };
-    let mut sums = vec![(0, 0); variant.classes()];
+    let classes = variant.classes();
+    let mut sums = vec![(0, 0); classes];
+    let mut merged = Vec::new();
     for row in 0..grid.rows {
-        let (stats, _) = unit_row_stats(input, grid, row, (plane + 1, false), &[entry])?;
-        for unit in &stats[plane * grid.cols..] {
-            for class in 0..crate::kernels::ccso::CLASSES {
-                let target = &mut sums[variant.class(class)];
-                target.0 += unit.sum[class];
-                target.1 += unit.count[class];
-            }
+        let wide = variant.band_log2 > 3;
+        let stats = unit_row_stats(input, grid, row, (plane + 1, wide), &[entry])?;
+        merge_into(&[stats], (plane, grid.cols, 1), variant, &mut merged);
+        for (i, &(s, c)) in merged.iter().enumerate() {
+            sums[i % classes].0 += s;
+            sums[i % classes].1 += c;
         }
     }
     Ok(sums)
