@@ -2100,11 +2100,11 @@ preset_table! {
         "Number of frames to analyze before encoding. Use at least mini_gop_size." [1, u8::MAX as i32]
         lookahead_frames:      [    8,     8,     8,     8,     8,     8,     8,     8,     8,     8,     8],
         "Pyramid layers below the base that later frames may reference. Use 255 for every layer."
-        reference_layers:      [  255,   255,   255,   255,   255,   255,     2,     2,     2,     2,     2],
+        reference_layers:      [  255,   255,   255,   255,   255,   255,     2,     2,     2,     2,     0],
         "Block-level temporal model strength, in percent." [0, 200]
         tpl_delta_q:           [  100,   100,   100,   100,   100,   100,   100,   100,   100,   100,   100],
         "Adaptive mini-GOP sizing, DPB multi-ref TPL, and pyramid QP level (0 off, 1 dynamic GOP + DPB TPL, 2 + pyramid QP)." [0, 2]
-        tpl_pyramid:           [    0,     0,     0,     2,     2,     2,     2,     2,     1,     1,     1],
+        tpl_pyramid:           [    0,     0,     0,     2,     2,     2,     2,     2,     1,     0,     0],
         "Strength of variance-based adaptive quantization, in percent." [0, 200]
         ssim_aq:               [   10,    10,    10,    10,    10,    10,    10,     0,     0,     0,     0],
         "Enable segmentation (1: 4-seg ALT_Q; 2: ext seg, SKIP/GLOBALMV, temporal, per-seg QM). Lossless requires 0." [0, 2]
@@ -2200,7 +2200,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             leaf_reuse: Levels::all(0),
             skip_early_breakout: Levels::all(0),
             pd_window: Levels::all(if fast { 0 } else { 255 }),
-            hme_depth_floor: Levels::all(if i < 9 { 0 } else { 8 }),
+            hme_depth_floor: Levels::all(if i < 10 { 0 } else { 8 }),
             fast_partition: Levels::by_frame(match i {
                 0..=2 => [0; 4],
                 3..=6 => [2; 4],
@@ -2221,19 +2221,23 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             },
             chroma_lambda_pct: if i < 9 { 70 } else { 100 },
             tx_type_model_keep: 0,
-            cctx: i < 9,
+            cctx: i < 10,
             inter_ddt: i == 0,
             motion_range: match i {
                 3 => Levels::all(96),
                 6 => frames_sd([[48; 11]; 4], [[48; 11], [48; 11], [48; 11], [24; 11]])[i],
                 _ => natural.motion_range,
             },
-            hme_range: if i > 2 && i < 9 {
+            hme_range: if i > 2 && i < 10 {
                 24
             } else {
                 natural.hme_range
             },
-            me_range: if i == 8 { 6 } else { natural.me_range },
+            me_range: if i == 8 || i == 9 {
+                6
+            } else {
+                natural.me_range
+            },
             hme_ref_prune: if i < 6 { 0 } else { 2 },
             subpel_depth: [3, 3, 3, 2, 2, 2, 2, 1, 2, 2, 2][i],
             eighth_pel_max_qindex: if i < 3 { 128 } else { 0 },
@@ -2276,11 +2280,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
                 _ => [1, 1, 1],
             }),
             light_leaf: Levels::all(255),
-            fast_md: Levels::by_frame(match i {
-                0..=8 => [0; 4],
-                9 => [0, 2, 2, 2],
-                _ => [2; 4],
-            }),
+            fast_md: Levels::all(if i < 10 { 0 } else { 2 }),
             tx_type_depth: [8, 4, 3, 3, 3, 2, 2, 2, 2, 1, 1][i],
             tx_partition_search: Levels::all(i < 3),
             inter_tx_split: if i < 6 { 24 } else { 0 },

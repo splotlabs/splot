@@ -437,6 +437,18 @@ fn screen_presets_enable_screen_intrabc_and_lossless_tools_monotonically() {
     }
 }
 
+/// Screen content keeps the full mode decision and lookahead search up to p9.
+#[test]
+fn screen_rows_up_to_p9_keep_the_full_search() {
+    for params in &SCREEN_PRESETS[..=9] {
+        assert_eq!(params.fast_md, Levels::all(0));
+        assert_eq!(params.intra_gate, Levels::all(255));
+        assert_eq!(params.chroma_fast, Levels::all(false));
+        assert_eq!(params.estimate_residual, Levels::all(false));
+        assert_eq!(params.hme_depth_floor, Levels::all(0));
+    }
+}
+
 #[test]
 fn disabling_intrabc_local_respects_screen_detect_and_explicit_inter_override() {
     let config_with = |overrides: &[(&str, &str)]| {
