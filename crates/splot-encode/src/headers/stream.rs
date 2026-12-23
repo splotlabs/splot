@@ -205,9 +205,9 @@ pub struct EncoderToolFlags {
     pub mhccp: bool,
     /// `cfl_ds_filter_index`, `0..=3`; not coded for monochrome.
     pub cfl_ds_filter: u8,
-    /// `seq_choose_screen_content_tools` with `seq_choose_integer_mv`:
-    /// every frame codes `allow_screen_content_tools = 1` (palette) and
-    /// `force_integer_mv = 0`.
+    /// Set `seq_choose_screen_content_tools` and `seq_choose_integer_mv` (§ 5.4.7).
+    /// Both frame writers then set `allow_screen_content_tools` to 1.
+    /// Only the inter writer can set `force_integer_mv` to 1 (§ 5.18.3.3).
     pub screen_content: bool,
     /// `enable_ibp`.
     pub ibp: bool,

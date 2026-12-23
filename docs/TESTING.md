@@ -215,15 +215,19 @@ Match attempts by generation, coding index and retry. Only `recoded` or `tip` re
 `primary_slot` identifies the planned reference slot (−1 if absent). The frame can still start with default CDFs.
 Charge each attempt, including hidden frames. Count only `Committed` as output blocks.
 
-Run fractions cover fresh partition searches and cache hits, including chroma-only leaves and discarded partitions.
-They measure staged inter, multiple choices, permitted palette, motion and fresh search.
-Use `CapacityBlocks` to find full lists with proposals left. Check the legality of each alternative separately.
-Separate eligibility from search counts. Setup time includes motion search construction and the block vector index.
+Run fractions cover staged inter, multiple choices, palette eligibility, motion and fresh search. Count fresh searches, cache hits, saved choices and successful merges. Include chroma-only leaves and discarded partitions.
+Use `CapacityBlocks` to find full lists with proposals left. Check each alternative for legality.
+The `screen` field records frame permission. With `integer_mv` on, `screen` can be true even when `palette` is false.
+Setup time includes motion search construction and the block vector index. The inter hash index (`hash_index`) requires both `palette` and `fsc`.
 
 Choice arrays use intra, palette, IntraBC, near, new, global, compound, skip and warp order.
 For staged search (`fast_md = 1`), `Generated` counts proposals. `Preselection` counts removals by class ranking or an exact early match.
+`InterPriceSkipped` counts the subset of `Preselection` where SATD rules out an inter proposal before the mode rate calculation.
 `Shortlisted` counts retained choices. `Tried` counts fresh RD trials, including extra transform splits.
 `Reused` counts successful cached evaluations. `ReuseUnsupported` counts rejected cached choices before a fresh search.
+`fast_partition` gives the level for the frame. `BoundReuse` counts leaves that reuse a choice after an earlier search reached its cost limit.
+`Merged` counts leaves that use a choice from a smaller block. Only `observe` and `budget` report the individual trials and fallbacks.
+`MergeScored` and `MergeUnsupported` count trials. If none succeeds, `MergeFallback` counts the return to normal leaf evaluation.
 `Scored` excludes unsupported trials and other errors (`CodingFailure`). Untried choices have no measured loss.
 `Selected` counts search winners. `Written` counts syntax after leaf refinement and before replacement.
 For `fast_md = 0`, separate `EstimateTrial`, `DeadzoneTrial` and `FullTrial` from `SkipTrial` and `SkipExit`.
@@ -231,6 +235,8 @@ Charge the extra searches in `refinement` separately. `Refined` counts leaves an
 `RankInput` covers the old choice, the staged list and transform splits. Check `RankUnsupported`, `RankPruned`, `RankEqual` and `RecodeTrial`.
 `PaletteSearch` counts color scans. `IbcSearch` counts block vector searches. Both include attempts that return no candidate.
 `MotionSearch` includes unsuccessful TIP NEWMV searches. `MotionCached` counts hits.
+`WarpBlocked` counts calls without a legal warp option. `WarpSearch` counts searches that reach model scoring.
+`WarpScored` includes scores that reuse a prediction. `WarpPredictions` counts fresh predictions. `WarpUnsupported` counts trials that return `Unsupported`.
 `WarpReturned` counts staged searches whose first proposal has a usable luma SATD. Full search counts any nonempty result.
 Search arrays cover only palette and IntraBC in `screen` and only inter choices in `motion`. Other entries show zero without measurement.
 Missing counters mean zero only within the selected group. `Written`, `Committed` and `Replaced` include every choice category.
