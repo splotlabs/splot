@@ -53,7 +53,9 @@ use crate::mode_decision::refine_tree;
 use crate::motion_search::MotionSearch;
 pub(crate) use crate::padded_source::PaddedSource;
 use crate::palette::PaletteSearch;
-use crate::preset::{CoeffLevel, FrameKind, PresetContext, PresetParams, ResolutionClass};
+use crate::preset::{
+    CoeffLevel, FrameKind, LeafRefine, PresetContext, PresetParams, ResolutionClass,
+};
 use crate::rate_control::FrameType;
 use crate::rd::coeff_rate::{CdfCoeffRates, RateSink, RowCaches, block_rate};
 use crate::rd::{Bits, Lambda, RdCost};
@@ -1129,7 +1131,7 @@ impl IntraFrameCoder {
                 })
                 .map_err(coding("superblock search"))?;
             let mut coded = None;
-            if preset.leaf_refine.at(context) {
+            if preset.leaf_refine.at(context) != LeafRefine::Off {
                 coded = writer
                     .search_superblock(|syntax, root| {
                         refine_tree(syntax, coder, lambda, &fast_inputs, (root, &mut tree))

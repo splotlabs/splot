@@ -474,9 +474,9 @@ pub struct PresetParams {
     /// choice with the lowest cost at final quality. The search is the full
     /// one, but an inter frame with an `intra_gate` below `255` searches the
     /// staged list and the compounds. A frame coded in a single pass has no
-    /// tree to refine. On at p2-p4, for mid and leaf frames at p1, and for
-    /// key frames at p5.
-    pub leaf_refine: Levels<bool>,
+    /// tree to refine. `All` at p2-p4, for mid and leaf frames at p1, and for
+    /// key frames at p5; `Splits` for the other frames at p5 and at p6.
+    pub leaf_refine: Levels<LeafRefine>,
     /// The partition and mode search costs each candidate by the SATD of its
     /// prediction and its exact mode rate, with source samples as the
     /// neighbours of later blocks; only the chosen tree codes its residual.
@@ -1517,6 +1517,37 @@ impl FieldValue for bool {
     }
 }
 
+/// What the refinement of the leaves of a chosen partition tree tries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LeafRefine {
+    /// No refinement.
+    #[default]
+    Off,
+    /// All choices of a leaf.
+    All,
+    /// The transform partitions of a leaf with a residual.
+    Splits,
+}
+
+impl FieldValue for LeafRefine {
+    const KIND: PresetValueKind = PresetValueKind::U8;
+    const INTEGER_RANGE: Option<PresetIntegerRange> =
+        Some(PresetIntegerRange::new(0, Self::Splits as i32));
+    fn value_at(&self, _: PresetContext) -> PresetFieldValue {
+        PresetFieldValue::U8(*self as u8)
+    }
+
+    const EXPECTED: &'static str = "0 or false, 1 or true, or 2";
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "0" | "false" => Some(Self::Off),
+            "1" | "true" => Some(Self::All),
+            "2" => Some(Self::Splits),
+            _ => None,
+        }
+    }
+}
+
 impl FieldValue for [u8; 3] {
     const KIND: PresetValueKind = PresetValueKind::U8Triple;
     const INTEGER_RANGE: Option<PresetIntegerRange> = u8::INTEGER_RANGE;
@@ -1785,12 +1816,12 @@ preset_table! {
         intra_gate:            frames([[  255,   255,   255,     0,     0,     0,     0,     0,     0,     0,     0]; 4]),
         "Search only DC, the luma mode and CFL with derived alphas for chroma."
         chroma_fast:           frames([[false, false, false, false, false,  true,  true,  true,  true,  true,  true]; 4]),
-        "Search the leaves of the chosen partition tree again and keep the choice with the lowest cost at final quality."
-        leaf_refine:           frames([
-                               [false, false,  true,  true,  true,  true, false, false, false, false, false],
-                               [false, false,  true,  true,  true, false, false, false, false, false, false],
-                               [false,  true,  true,  true,  true, false, false, false, false, false, false],
-                               [false,  true,  true,  true,  true, false, false, false, false, false, false]]),
+        "Search the leaves of the chosen partition tree again and keep the choice with the lowest cost at final quality: 1 tries all choices, 2 only the transform partitions."
+        leaf_refine:           { use LeafRefine::{All, Off, Splits}; frames([
+                               [  Off,   Off,   All,   All,   All,   All,Splits,   Off,   Off,   Off,   Off],
+                               [  Off,   Off,   All,   All,   All,Splits,Splits,   Off,   Off,   Off,   Off],
+                               [  Off,   All,   All,   All,   All,Splits,Splits,   Off,   Off,   Off,   Off],
+                               [  Off,   All,   All,   All,   All,Splits,Splits,   Off,   Off,   Off,   Off]]) },
         "Estimate the residual cost from the prediction during the search, and code the residual of the chosen tree only."
         estimate_residual:     frames([[false, false, false, false, false, false, false,  true,  true,  true,  true]; 4]),
         "Maximum distance from an intra refresh for the reference-based intra search check."
@@ -2313,7 +2344,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             global_motion: [2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0][i],
             global_motion_predict: i == 0,
             chroma_fast: Levels::all(false),
-            leaf_refine: Levels::all(false),
+            leaf_refine: Levels::all(LeafRefine::Off),
             estimate_residual: Levels::all(false),
             newmv_ref_margin: Levels::all(if fast { 0 } else { 255 }),
             tpl_pyramid: if i == 0 || fast {

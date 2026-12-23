@@ -782,9 +782,10 @@ fn fast_md_level2_screen_leaf_tools_deterministic() {
     assert_same_samples(&decoded, &r1.concat(), "fast_md2_screen_leaf_tools");
 }
 
-/// With `leaf_refine` the stream of each leaf search level, of wavefront
-/// tiles, of a lossless sequence and of a single picture changes, decodes to
-/// the encoder recon, and is the same on 1, 2 and 8 threads.
+/// With each level of `leaf_refine` the stream of each leaf search level, of
+/// wavefront tiles, of a lossless sequence and of a single picture changes,
+/// decodes to the encoder recon, and is the same on 1, 2 and 8 threads. Only
+/// a lossless leaf has no other transform partition to refine.
 #[test]
 fn refined_leaves_decode_alike_on_any_thread_count() {
     type Case = (&'static str, fn(&mut Config));
@@ -824,18 +825,19 @@ fn refined_leaves_decode_alike_on_any_thread_count() {
             let (units, recons) = encode_base_layer(&cfg, frames);
             (units.concat(), recons.concat())
         };
-        let (one, recon) = stream("leaf_refine=true", 1);
-        assert_same_samples(&decode(&one), &recon, tool);
-        for threads in [2, 8] {
-            assert!(
-                stream("leaf_refine=true", threads).0 == one,
-                "{tool}: {threads} threads"
-            );
+        let (plain, _) = stream("leaf_refine=false", 1);
+        for refine in ["leaf_refine=true", "leaf_refine=2"] {
+            let (one, recon) = stream(refine, 1);
+            assert_same_samples(&decode(&one), &recon, tool);
+            for threads in [2, 8] {
+                assert!(
+                    stream(refine, threads).0 == one,
+                    "{tool}, {refine}: {threads} threads"
+                );
+            }
+            let same = tool.starts_with("lossless") && refine == "leaf_refine=2";
+            assert_eq!(plain == one, same, "{tool}, {refine}: leaves that change");
         }
-        assert!(
-            stream("leaf_refine=false", 1).0 != one,
-            "{tool}: no leaf changes"
-        );
     }
 }
 
