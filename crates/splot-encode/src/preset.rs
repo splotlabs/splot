@@ -456,8 +456,8 @@ pub struct PresetParams {
     /// first-pass guidance and merges coded quadrants into `HORZ` and `VERT`;
     /// `3` also prunes `HORZ` and `VERT` whenever `NONE` or `SPLIT` is codable;
     /// `4` codes a direct single-pass open-loop quadtree without speculative
-    /// split trials. With screen tools `2` is equal to `3`, and both keep the
-    /// shape that the screen content prefers.
+    /// split trials. With screen tools `3` keeps the shape that the screen
+    /// content prefers, and `2` keeps both halvings of a square.
     pub fast_partition: Levels<u8>,
     /// Reference statistics: a leaf of an inter frame skips the intra search
     /// when no intra leaf of its primary reference covers its collocated
@@ -2228,10 +2228,11 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             pd_window: Levels::all(if fast { 0 } else { 255 }),
             hme_depth_floor: Levels::all(if i < 10 { 0 } else { 8 }),
             fast_partition: Levels::by_frame(match i {
-                0 => [0, 0, 3, 3],
-                1 => [0, 3, 3, 3],
-                2..=6 => [3; 4],
-                7..=8 => [3, 3, 4, 4],
+                0 => [0, 0, 2, 2],
+                1 => [0, 2, 2, 2],
+                2..=6 => [2; 4],
+                7 => [2, 2, 4, 4],
+                8 => [3, 3, 4, 4],
                 _ => [4; 4],
             }),
             pd0_leaf_bits: if 3 <= i && i <= 7 {

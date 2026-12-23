@@ -1064,8 +1064,8 @@ fn quadtree_split<N>(candidates: &Candidates<N>, (w, h): (u32, u32)) -> Option<P
 
 /// Applies `fast_partition` level 2 (a quadtree, then the shapes that merge its
 /// coded quadrants), level 3 (quadtree only) and level 4 (direct single-pass
-/// open-loop quadtree) filtering to `candidates`. With screen tools a square
-/// keeps `HORZ` and `VERT`: the memo replays the quadrants that both reach.
+/// open-loop quadtree) filtering to `candidates`. At level 2 a square keeps
+/// `HORZ` and `VERT`: the memo replays the quadrants that both reach.
 /// Returns `true` when `candidates` is already finalized without normal window
 /// checks.
 #[cold]
@@ -1089,7 +1089,7 @@ fn filter_fast_candidates<S: PartitionSearch>(
                 .into_iter()
                 .find(|&p| candidates.iter().any(|&(c, _)| c == p))
         });
-        let nsq = if w == h && split == Some(Partition::Horz) {
+        let nsq = if fast_part == 2 && w == h && split == Some(Partition::Horz) {
             Some(Partition::Vert)
         } else {
             coder.preferred_nsq(node)
