@@ -7,8 +7,8 @@
 use splot_core::simd::SimdBackend;
 
 /// 4-tile 8x8 Hadamard SATD using pure L1 ZMM ops (`zmul = 0`) for 8/10-bit blocks
-/// (`width >= 32`, `width % 32 == 0`, `height % 8 == 0`); returns `None` if unsupported shape,
-/// V4 disabled, or any sample exceeds 1023.
+/// (`width >= 32`, `width % 32 == 0`, `height % 8 == 0`); returns `None` for another shape or
+/// with V4 disabled. The caller must ensure that no sample is above 1023: the lanes are 16-bit.
 #[inline]
 pub fn satd_8x8_block_v4(
     backend: Option<SimdBackend>,
@@ -263,7 +263,6 @@ pub(crate) fn satd_8x8_block_v4_impl(
     let pred = pred.get(..req_p)?;
     let zero = _mm512_setzero_si512();
     let mask16 = _mm512_set1_epi32(0xffff);
-    let mut or_bits = zero;
     let mut acc32 = zero;
     let mut row = 0;
     while row < height {
@@ -365,14 +364,6 @@ pub(crate) fn satd_8x8_block_v4_impl(
             let b6 = crate::avx512_v4::load_u16x32(&p6[c]);
             let a7 = crate::avx512_v4::load_u16x32(&s7[c]);
             let b7 = crate::avx512_v4::load_u16x32(&p7[c]);
-            let o01 = _mm512_or_si512(_mm512_or_si512(a0, b0), _mm512_or_si512(a1, b1));
-            let o23 = _mm512_or_si512(_mm512_or_si512(a2, b2), _mm512_or_si512(a3, b3));
-            let o45 = _mm512_or_si512(_mm512_or_si512(a4, b4), _mm512_or_si512(a5, b5));
-            let o67 = _mm512_or_si512(_mm512_or_si512(a6, b6), _mm512_or_si512(a7, b7));
-            or_bits = _mm512_or_si512(
-                or_bits,
-                _mm512_or_si512(_mm512_or_si512(o01, o23), _mm512_or_si512(o45, o67)),
-            );
             let rows = [
                 _mm512_sub_epi16(a0, b0),
                 _mm512_sub_epi16(a1, b1),
@@ -386,9 +377,6 @@ pub(crate) fn satd_8x8_block_v4_impl(
             acc32 = _mm512_add_epi32(acc32, hadamard_quad_v4(rows, mask16));
         }
         row += 8;
-    }
-    if _mm512_test_epi16_mask(or_bits, _mm512_set1_epi16(!0x03ffu16 as i16)) != 0 {
-        return None;
     }
     Some(2 * super::reduce_add_u32x16(acc32))
 }
