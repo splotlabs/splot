@@ -368,7 +368,7 @@ pub struct PresetParams {
     /// requires `implicit_output`, and `keyint` may reach 65535 (widening
     /// `OrderHintBits` above 255). `0` in every row (not measured).
     pub max_tlayer_id: u8,
-    /// Layer configuration and operating point set OBUs before each key-frame
+    /// Layer configuration and operating point set OBUs before each
     /// sequence header (§ 5.8.2, § 5.10, § 7.3.6), `0..=2`: `0` off; `1` codes
     /// a local LCR (`lcr_local_id = 1`, `seq_lcr_id = 1`) with the sequence's
     /// profile, level and tier; `2` also codes a local OPS (`ops_id = 0`,
@@ -441,7 +441,7 @@ pub struct PresetParams {
     /// with these cells.
     pub pd_window: Levels<u8>,
     /// The first pass charges each square this many bits besides its
-    /// open-loop SAD.
+    /// residual.
     pub pd0_leaf_bits: u8,
     /// Open-loop adaptive partition depth floor, per frame kind (`0..=32`,
     /// `0` off): during the first partition pass (`pd_window != 255`), a
@@ -1720,7 +1720,7 @@ preset_table! {
                                [    2,     2,     2,     2,     2,     2,     3,     3,     3,     3,     3],
                                [    2,     2,     2,     2,     2,     2,     3,     4,     3,     3,     3]]),
         "Largest square block size to search, as a base-2 logarithm." [2, 8]
-        max_block_log2:        [    8,     8,     8,     7,     7,     7,     6,     6,     5,     5,     5],
+        max_block_log2:        [    8,     8,     8,     7,     7,     7,     6,     6,     6,     6,     6],
         "Minimum frame height in samples for 256x256 superblocks. Requires max_block_log2 of 8." [64, u16::MAX as i32]
         sb256_min_height:      [  720,   720,   720,   720,   720,   720,   720,   720,   720,   720,   720],
         "Code reduce_pb_aspect_ratio: leaves at most this aspect ratio, 2 or 4. Zero keeps every aspect ratio." [0, 4]
@@ -1965,7 +1965,7 @@ preset_table! {
         switch_type:           [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Highest temporal layer: mini-GOP depths above it share it. Zero codes one layer. Keyint may reach 65535; open_loop_key requires implicit_output." [0, 3]
         max_tlayer_id:         [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
-        "Code local LCR (1) or local LCR and local OPS (2) OBUs before each key-frame sequence header. Single-picture streams require zero." [0, 2]
+        "Code local LCR (1) or local LCR and local OPS (2) OBUs before each sequence header. Single-picture streams require zero." [0, 2]
         layer_records:         [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Select the explicit frame reference signaling mode." [0, 8]
         explicit_refs:         [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],

@@ -410,7 +410,7 @@ pub struct FrameMetadata {
     /// for a key frame or a leading frame, since the key frame before it.
     pub temporal_point_info: bool,
     /// A progressive frame that is not a duplicate (§ 6.16.10); it makes
-    /// the key frames write a content interpretation OBU.
+    /// each random access point write a content interpretation OBU.
     pub scan_type: bool,
     /// The bytes of `metadata_banding_hints()` (§ 5.17.8), written as given;
     /// the encoder does not detect banding.
@@ -669,14 +669,12 @@ pub(crate) fn content_obus(
     } else {
         Vec::new()
     };
-    let mut obus = config.content.obus(
+    config.content.obus(
         config.frame_rate,
         &mfh_obu,
         config.frame_metadata.scan_type,
         xlayer,
-    )?;
-    obus.extend(config.key_frame_metadata.obus(xlayer)?);
-    Ok(obus)
+    )
 }
 
 #[cold]
@@ -694,7 +692,7 @@ pub(crate) fn pre_sequence_obus(
                 .map_err(crate::intra_frame::coding("atlas segment"))?,
         );
     }
-    if lcr_mode > 0 {
+    if lcr_mode > 0 || sequence.general.max_mlayer_id.get() > 0 {
         obus.extend(
             encode_local_lcr_obu(sequence, xlayer)
                 .map_err(crate::intra_frame::coding("layer configuration record"))?,

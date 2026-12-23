@@ -64,9 +64,7 @@ fn grain_stream(
             )
             .unwrap();
         }
-        let mut coded = coder
-            .code_frame(&coder.state, &source, &plan, 120, &[])
-            .unwrap();
+        let coded = coder.encode_frame(&source, &plan, 120).unwrap();
         let frame = &coded.recon;
         let planes = if on {
             let seed = crate::gop::coded_grain_seed(plan.frame_index);
@@ -79,8 +77,7 @@ fn grain_stream(
             config.bit_depth,
         ));
         recon.extend(recon_bytes(&coded, config.bit_depth));
-        units.push(coded.temporal_unit.clone());
-        coder.commit(&mut coded).unwrap();
+        units.push(coded.temporal_unit);
     }
     (units, grained, recon)
 }
@@ -326,6 +323,38 @@ fn mini_gop_units(on: bool, noisy: bool) -> Vec<Vec<u8>> {
     encode_units(&config, frames)
 }
 
+#[test]
+fn ras_repeats_the_key_frame_grain_model() {
+    let mut cfg = config(72, 40, BitDepth::Eight, 6, 120);
+    cfg.film_grain = true;
+    cfg.preset_overrides.extend([
+        ("switch_frames".into(), "1".into()),
+        ("switch_type".into(), "1".into()),
+        ("long_term_id_bits".into(), "3".into()),
+    ]);
+    let units = encode_units(&cfg, (0..9).map(|i| grainy_frame(&cfg, 31 + i)));
+    let mut access = Vec::new();
+    for unit in &units {
+        let parsed = splot_core::annexb::parse_annex_b_obus_partial(unit);
+        assert!(parsed.error.is_none());
+        for (index, obu) in parsed.obus.iter().enumerate() {
+            let kind = obu.header.obu_type;
+            if matches!(kind, ObuType::ClosedLoopKey | ObuType::RasFrame) {
+                assert!(
+                    parsed.obus[..index]
+                        .iter()
+                        .any(|o| o.header.obu_type == ObuType::FilmGrain)
+                );
+                access.push(kind);
+            }
+        }
+    }
+    assert_eq!(access, [ObuType::ClosedLoopKey, ObuType::RasFrame]);
+    let updates = grain_updates(&units);
+    assert_eq!(updates.len(), 2);
+    assert_eq!(updates[0], updates[1]);
+}
+
 /// Every output frame of a mini-GOP stream, show-existing frames included,
 /// gets grain with its own seed: no two frames carry the same noise. A clean
 /// source codes no grain model, so its frames decode with `apply_grain = 0`.
@@ -336,14 +365,13 @@ fn every_output_frame_gets_its_own_grain() {
     let units = mini_gop_units(true, true);
     let expected_cfg = config(72, 40, BitDepth::Eight, 6, 120);
     let expected_obu = grain::estimate_obu(
-        &grainy_frame(&expected_cfg, 31),
+        grain::GrainInput::new(&grainy_frame(&expected_cfg, 31), None),
         expected_cfg.chroma,
         splot_core::headers::sequence::ChromaFormatIdc::Yuv420,
         grain::GrainModes::from_config(&expected_cfg),
         splot_core::types::ExtendedLayerId::BASE,
     )
-    .unwrap()
-    .1;
+    .unwrap();
     let emitted_obu = units
         .iter()
         .flat_map(|unit| splot_core::annexb::parse_annex_b_obus_partial(unit).obus)

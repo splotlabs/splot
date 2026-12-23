@@ -36,7 +36,7 @@ pub use stream::{
     EncoderHeaderError, EncoderSegmentation, EncoderStreamParams, EncoderToolFlags, FrameFilmGrain,
     FrameFilterParams, FrameGdf, FrameTiles, FrameWienerNs, KeyFrameTxParams, SegmentQmLevels,
     SeqTiles, build_encoder_sequence_header, build_hidden_key_frame_header, build_key_frame_header,
-    encode_key_frame_temporal_unit,
+    encode_access_prefix, encode_key_frame_temporal_unit,
 };
 
 /// Encodes a zero-payload Annex B `OBU_TEMPORAL_DELIMITER` (§ 5.3).

@@ -85,11 +85,13 @@ fn switch_streams_decode_alike_on_any_thread_count() {
         let qp = RateControlMode::ConstantQp { qp: 150 };
         let (_, packets, expected) = switch_stream(case, qp, 1, &[]);
         let types = obu_types(&packets);
-        let count = types
-            .iter()
-            .filter(|&&obu| obu == switch_obu(case.2))
-            .count();
-        assert_eq!(count, 2, "{case:?}");
+        let count = |kind| types.iter().filter(|&&obu| obu == kind).count();
+        assert_eq!(count(switch_obu(case.2)), 2, "{case:?}");
+        for unit in types.split(|&obu| obu == ObuType::TemporalDelimiter) {
+            if unit.contains(&ObuType::RasFrame) {
+                assert_eq!(unit.first(), Some(&ObuType::SequenceHeader), "{case:?}");
+            }
+        }
         let units = stream_bytes(&packets);
         assert_same_samples(&decode(&units), &expected, &format!("{case:?}"));
         for threads in [2, 8] {
@@ -476,19 +478,19 @@ fn frames_before_a_switch_frame_code_tip() {
     );
 }
 
-/// `units` with the `immediate_output_frame` bit of its key frame cleared:
-/// a hidden copy of the key frame for a random access (§ 7.3.9.1), in a
-/// sequence with `monotonic_output_order_flag = 1` and no film grain, where
-/// the bit changes no other syntax element.
-fn hidden_key_unit(units: &[u8]) -> Vec<u8> {
+/// Insert a hidden copy of the key frame after the RAS headers (§ 7.3.9.1).
+/// With monotonic output and no film grain, clearing `immediate_output_frame`
+/// changes no other syntax element.
+fn with_hidden_key(units: &[u8], ras: &[u8]) -> Vec<u8> {
     let mut hidden = units.to_vec();
     let parsed = splot_core::annexb::parse_annex_b_obus_partial(units);
-    let key = parsed
-        .obus
-        .iter()
-        .find(|obu| obu.header.obu_type == ObuType::ClosedLoopKey)
-        .unwrap();
-    let start = key.payload.as_ptr() as usize - units.as_ptr() as usize;
+    let [_, seq, key, ..] = &parsed.obus[..] else {
+        panic!("missing key frame")
+    };
+    assert_eq!(seq.header.obu_type, ObuType::SequenceHeader);
+    assert_eq!(key.header.obu_type, ObuType::ClosedLoopKey);
+    let end = seq.offset.get() as usize + seq.size as usize;
+    let start = key.payload_offset().get() as usize;
     let mut reader =
         splot_core::bitio::BitReader::new(key.payload, splot_core::span::ByteOffset::new(0));
     assert_eq!(reader.read_bit().unwrap(), 1, "is_first_tile_group");
@@ -500,6 +502,7 @@ fn hidden_key_unit(units: &[u8]) -> Vec<u8> {
     let mask = 0x80 >> (bit % 8);
     assert_ne!(hidden[start + bit / 8] & mask, 0, "immediate_output_frame");
     hidden[start + bit / 8] &= !mask;
+    hidden.extend_from_slice(ras.strip_prefix(&units[..end]).unwrap());
     hidden
 }
 
@@ -591,9 +594,7 @@ fn avm_decodes_switch_streams_from_the_start_and_from_the_ras_frame() {
                 obu_types(core::slice::from_ref(packet)).contains(&ObuType::RasFrame)
             })
             .unwrap();
-        let delimiter = crate::headers::encode_temporal_delimiter_obu().unwrap();
-        let mut access = vec![hidden_key_unit(&units[0])];
-        access.push(units[start][delimiter.len()..].to_vec());
+        let mut access = vec![with_hidden_key(&units[0], &units[start])];
         access.extend_from_slice(&units[start + 1..]);
         let frame_bytes = expected.len() / 26;
         let avm = avm_decode(&avmdec, &access, size, config.bit_depth, &name);

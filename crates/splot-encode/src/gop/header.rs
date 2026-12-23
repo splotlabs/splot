@@ -324,10 +324,8 @@ impl GopFrame {
     /// The OBUs of the frame `core` built by [`Self::header`] with
     /// `(qindex, filters, tools)`, whose `tile_groups` tile groups carry
     /// `tiles`, after a temporal delimiter when the frame opens its temporal
-    /// unit; a key frame writes `pre_seq_obus` (LCR and OPS, § 7.3.6), repeats
-    /// the sequence header, and writes `key_obus`, its content interpretation,
-    /// metadata and film grain OBUs; an inter frame codes `key_obus`, its
-    /// frame metadata, before its frame OBUs. The header codes the smallest
+    /// unit. Each random access point repeats the headers (§ 7.3.8.1).
+    /// Frame metadata precedes the frame OBUs. The header uses the smallest
     /// `TileSizeBytes` that fits the tiles.
     #[cfg(test)]
     pub(crate) fn temporal_unit(
@@ -378,12 +376,12 @@ impl GopFrame {
         if let Some(info) = expected.tile_info.as_mut() {
             info.tile_size_bytes = info.tile_size_bytes.map(|_| u32::from(size_bytes));
         }
+        if !self.opens_temporal_unit && self.is_random_access() {
+            return Err(Error::Unsupported {
+                what: "a random access point after another frame of its temporal unit",
+            });
+        }
         if self.frame_type == FrameType::Key {
-            if !self.opens_temporal_unit {
-                return Err(Error::Unsupported {
-                    what: "a key frame after another frame of its temporal unit",
-                });
-            }
             let tools = (tx, compound, mv_tools, layout);
             let core = self.header(seq, refs, qindex, filters, tools)?;
             return encode_key_frame_temporal_unit(
@@ -414,7 +412,10 @@ impl GopFrame {
                 what: "an inter frame header that changed after coding",
             });
         }
-        let mut unit = if self.opens_temporal_unit {
+        let mut unit = if self.is_random_access() {
+            crate::headers::encode_access_prefix(seq, true, pre_seq_obus, xlayer)
+                .map_err(header_error)?
+        } else if self.opens_temporal_unit {
             encode_temporal_delimiter_obu().map_err(header_error)?
         } else {
             Vec::new()

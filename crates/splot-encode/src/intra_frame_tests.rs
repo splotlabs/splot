@@ -960,6 +960,7 @@ impl IntraFrameCoder {
         plan: &GopFrame,
         qp: u16,
     ) -> Result<CodedFrame> {
+        self.prepare_frame_grain(grain::GrainInput::new(source, None), plan)?;
         let mut coded = self.code_frame(&self.state, source, plan, qp, &[])?;
         self.commit(&mut coded)?;
         Ok(coded)
