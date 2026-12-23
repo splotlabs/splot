@@ -426,6 +426,8 @@ pub(crate) struct EncoderInterTile {
     tip_scratch: tip::TipReconstructScratch,
     /// The units of the refined compound leaf the facade last predicted.
     refined: mc::RefinedUnits,
+    /// Whether [`Self::predict_with_refs`] leaves the chroma planes as they are.
+    pub(super) luma_only: bool,
     /// Whether this tile belongs to an intra frame with `allow_intrabc`.
     is_intra_frame: bool,
     /// Cached resolution for `(r, c, b_size, motion)` from `resolve_mvs_with_refs`
@@ -573,6 +575,7 @@ impl EncoderInterTile {
             tip_trial_records: Vec::new(),
             tip_scratch: tip::TipReconstructScratch::default(),
             refined: mc::RefinedUnits::default(),
+            luma_only: false,
             is_intra_frame: false,
             last_resolved: None,
             last_single_stack: [None, None],
@@ -946,7 +949,7 @@ impl EncoderInterTile {
         cached_refs: Option<&RowReferences<'_, u16>>,
     ) -> Result<[MotionVector; 2]> {
         let cache_key = (frontier.r, frontier.c, block_size4(frontier), motion);
-        let (refine, placed, mvs) = match self.last_resolved.take() {
+        let (refine, mut placed, mvs) = match self.last_resolved.take() {
             Some((key, refine, placed, mvs)) if key == cache_key => (refine, placed, mvs),
             _ => {
                 let (block, syntax, parsed) = self.inter_syntax(frontier, motion, true)?;
@@ -958,6 +961,10 @@ impl EncoderInterTile {
                 (refine, placed, mvs)
             }
         };
+        if self.luma_only {
+            placed.predict_chroma = false;
+            placed.interintra_chroma = false;
+        }
         if is_tip(motion) {
             let mut records = core::mem::take(&mut self.tip_trial_records);
             records.clear();
@@ -1132,9 +1139,10 @@ impl EncoderInterTile {
         )
     }
 
-    /// Whether the sequence enables `enable_tip_refinemv`.
-    fn tip_refinemv(&self) -> bool {
-        self.sequence.inter.enable_tip_refinemv
+    /// Whether a TIP block of `n4w` by `n4h` 4x4 units predicts in units of
+    /// 16x16, not 8x8, samples (§ 7.13.3.1).
+    pub(super) fn tip_16x16_units(&self, n4w: usize, n4h: usize) -> bool {
+        tip::reference_uses_16x16_units(n4w, n4h, self.sequence.inter.enable_tip_refinemv)
     }
 
     /// The decoder's refined motion of the compound block `placed` with
@@ -1469,7 +1477,7 @@ impl EncoderInterTile {
                 EncoderMotion::Warp(_) | EncoderMotion::Bru { .. } => false,
             },
             tip_size_16x16: matches!(motion, EncoderMotion::Single(single) if single.tip)
-                && tip::reference_uses_16x16_units(block.bw4, block.bh4, self.tip_refinemv()),
+                && self.tip_16x16_units(block.bw4, block.bh4),
             blend,
         };
         Ok((block, syntax, parsed))
@@ -1568,7 +1576,7 @@ impl EncoderInterTile {
         });
         let sub_pu_size = match motion {
             EncoderMotion::Single(single) if single.tip => {
-                let units16 = tip::reference_uses_16x16_units(n4w, n4h, self.tip_refinemv());
+                let units16 = self.tip_16x16_units(n4w, n4h);
                 Some(
                     splot_decode::codec_shared::filters::deblock::DeblockSubPuSize::square(
                         if units16 { 16 } else { 8 },
