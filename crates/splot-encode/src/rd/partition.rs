@@ -81,13 +81,11 @@ pub(crate) trait PartitionSearch {
     fn leaf_coded(&self) -> bool {
         true
     }
-    /// Whether a memoized `tree` codes the same choices wherever it is coded
-    /// again; otherwise a later visit searches its node again.
+    /// Whether a memoized `tree` can be coded in any order of the blocks before it.
     fn replays(&self, _tree: &PartitionTree) -> bool {
         true
     }
-    /// Preferred binary split (`Horz` or `Vert`) for a square screen node when
-    /// directional row/column variance clearly favors one axis.
+    /// The binary split of a screen node that its row or column variance clearly favors.
     fn preferred_nsq(&self, _node: Self::Node) -> Option<Partition> {
         None
     }
@@ -406,6 +404,9 @@ impl Levels {
 thread_local! {
     /// Nodes on this thread that the `NONE` breakout ended.
     pub(crate) static BREAKOUTS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    /// Memoized trees on this thread that a later visit could not code.
+    pub(crate) static REFUSED_REPLAYS: core::cell::Cell<usize> =
+        const { core::cell::Cell::new(0) };
     /// `INTRA_REGION` trials on this thread that beat their shared tree.
     pub(crate) static REGIONS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     /// Squares on this thread clamped by the open-loop adaptive depth floor.
@@ -484,15 +485,34 @@ fn search<S: PartitionSearch>(
         .get(&key)
         .and_then(|seen| seen.iter().find(|(seen, _)| *seen == node))
     {
-        Some((_, Seen::Tree(tree))) if coder.replays(tree) => {
+        Some((_, Seen::Tree(tree))) => {
             let mut tree = tree.clone();
+            let start = if coder.replays(&tree) {
+                None
+            } else {
+                Some(coder.save(node, None)?)
+            };
+            let mut refused = false;
             let cost = recode(coder, node, &mut tree, &mut |coder, node, choice| {
-                coder.code_leaf(node, *choice)
-            })?;
-            if let Some(shape) = tree.root_partition() {
-                coder.trace_partition(node, shape, Some(cost), PartitionOutcome::Replayed);
+                coder.try_code_leaf(node, *choice)?.ok_or_else(|| {
+                    refused = true;
+                    TileWriterError::Shape("a memoized choice that its node cannot code").into()
+                })
+            });
+            match (cost, start) {
+                (Ok(cost), _) => {
+                    if let Some(shape) = tree.root_partition() {
+                        coder.trace_partition(node, shape, Some(cost), PartitionOutcome::Replayed);
+                    }
+                    return Ok(Some((tree, cost)));
+                }
+                (Err(_), Some(start)) if refused => {
+                    #[cfg(test)]
+                    REFUSED_REPLAYS.set(REFUSED_REPLAYS.get() + 1);
+                    coder.restore(&start)?;
+                }
+                (Err(error), _) => return Err(error),
             }
-            return Ok(Some((tree, cost)));
         }
         Some((_, Seen::Bound(bound, _))) if budget.is_some_and(|budget| budget <= *bound) => {
             return Ok(None);
@@ -500,7 +520,7 @@ fn search<S: PartitionSearch>(
         Some((_, Seen::Bound(_, known))) => {
             leaf = known.filter(|choice| coder.replays(&PartitionTree::Leaf(*choice)));
         }
-        Some((_, Seen::Tree(_))) | None => {}
+        None => {}
     }
     if let Some((luma_root, chroma_root)) = coder.sdp_roots(node) {
         let lumas = search(
@@ -1044,8 +1064,10 @@ fn quadtree_split<N>(candidates: &Candidates<N>, (w, h): (u32, u32)) -> Option<P
 
 /// Applies `fast_partition` level 2 (a quadtree, then the shapes that merge its
 /// coded quadrants), level 3 (quadtree only) and level 4 (direct single-pass
-/// open-loop quadtree) filtering to `candidates`. Returns
-/// `true` when `candidates` is already finalized without normal window checks.
+/// open-loop quadtree) filtering to `candidates`. At level 2 a square keeps
+/// `HORZ` and `VERT`: the memo replays the quadrants that both reach.
+/// Returns `true` when `candidates` is already finalized without normal window
+/// checks.
 #[cold]
 #[inline(never)]
 fn filter_fast_candidates<S: PartitionSearch>(
@@ -1067,7 +1089,11 @@ fn filter_fast_candidates<S: PartitionSearch>(
                 .into_iter()
                 .find(|&p| candidates.iter().any(|&(c, _)| c == p))
         });
-        let nsq = coder.preferred_nsq(node);
+        let nsq = if fast_part == 2 && w == h && split == Some(Partition::Horz) {
+            Some(Partition::Vert)
+        } else {
+            coder.preferred_nsq(node)
+        };
         if candidates
             .iter()
             .any(|&(p, _)| p == Partition::None || Some(p) == split || Some(p) == nsq)
