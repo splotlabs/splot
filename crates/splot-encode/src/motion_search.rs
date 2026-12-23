@@ -31,7 +31,7 @@ use crate::kernels::motion::{Motion, rounded_half_row, sad8x8};
 use crate::kernels::{BlockDims, kernels};
 use crate::preset::{PresetContext, PresetParams};
 use crate::rd::{Bits, Lambda, log2_q8};
-use crate::screen::InterHashIndex;
+use crate::screen::{InterHashIndex, SourceHashTables};
 use crate::tile_writer::{Result, TileWriterError};
 
 /// Coarse pyramid levels below full resolution.
@@ -61,7 +61,7 @@ pub(crate) const NEIGHBOURS: [(i32, i32); 8] = [
 #[derive(Default)]
 pub(crate) struct MotionRefSlotCache {
     pub(crate) luma: std::sync::OnceLock<(usize, Arc<Plane<u16>>)>,
-    pub(crate) screen_hashes: std::sync::OnceLock<Arc<crate::screen::StaticRefHashTables>>,
+    pub(crate) source_hashes: std::sync::OnceLock<Arc<SourceHashTables>>,
 }
 
 /// Full-resolution luma plane with optional half- and quarter-resolution levels.
@@ -175,8 +175,8 @@ fn fullpel_sad(
 }
 
 impl MotionSearch {
-    /// The pyramids of every reference of the frame `syntax` codes and of
-    /// `source`; `None` in an intra frame.
+    /// [`Self::new_cached`] without the caches of the reference slots.
+    #[cfg(test)]
     pub(crate) fn new(
         syntax: &IntraTileSyntax,
         source: &PaddedSource,
@@ -187,6 +187,9 @@ impl MotionSearch {
         Self::new_cached(syntax, source, (preset, context), lambda, open_loop, None)
     }
 
+    /// The pyramids of every reference of the frame `syntax` codes and of
+    /// `source`; `None` in an intra frame. `ref_caches` holds the padded luma
+    /// and the source hashes of the references.
     pub(crate) fn new_cached(
         syntax: &IntraTileSyntax,
         source: &PaddedSource,
@@ -210,7 +213,6 @@ impl MotionSearch {
         } else {
             EDGE
         };
-        let mut ref_shift = 9u8;
         let mut references = Vec::with_capacity(ref_cap);
         let mut slot_caches = Vec::with_capacity(ref_cap);
         for ref_frame in 0..ref_cap {
@@ -223,7 +225,6 @@ impl MotionSearch {
                 (0, 0, 8, 8),
                 (MotionVector::default(), InterpolationFilter::EightTap),
                 |view: &PlaneSlice<'_, u16>, params| {
-                    ref_shift = params.bit_depth.bits() + 1;
                     if params.step_x == SCALE_ONE
                         && params.step_y == SCALE_ONE
                         && view.width() >= vis_w
@@ -272,23 +273,15 @@ impl MotionSearch {
         };
         let hash_index = (preset.palette && preset.fsc)
             .then(|| {
-                let refs: Vec<_> = references
-                    .iter()
-                    .enumerate()
-                    .map(|(i, r)| {
-                        (
-                            &*r.full,
-                            r.scaled,
-                            slot_caches[i].as_deref().map(|c| &c.screen_hashes),
-                        )
-                    })
-                    .collect();
-                InterHashIndex::build_with_cache(
+                let tables = references.iter().zip(&slot_caches).map(|(r, cache)| {
+                    let cache = cache.as_ref().filter(|_| !r.scaled)?;
+                    cache.source_hashes.get().cloned()
+                });
+                InterHashIndex::build(
                     &source.full,
-                    &refs,
+                    tables,
                     fast_me <= 1 && preset.min_block_log2.at(context) <= 2,
-                    ref_shift,
-                    preset.fast_md.at(context) >= 2
+                    fast_md >= 2
                         && (context.frame == crate::preset::FrameKind::Leaf || fast_me >= 3),
                 )
             })
@@ -391,6 +384,8 @@ impl MotionSearch {
     /// SAD pruning at luma `block`. Keeps every unmeasured reference, the best
     /// past and best future references when available, and any other reference
     /// whose coarse SAD is within `margin` sixteenths of the overall best SAD.
+    /// Screen content compares at full resolution: a coarse level rounds the
+    /// vector, and on text that hides an exact copy.
     #[cold]
     #[inline(never)]
     pub(crate) fn hme_ref_mask(
@@ -409,8 +404,11 @@ impl MotionSearch {
             return u16::MAX;
         }
         let (left, top, width, height) = block;
-        let coarse =
-            (width.min(height).ilog2().saturating_sub(2) as usize).min(self.source.max_level());
+        let coarse = if self.hash_index.is_some() {
+            0
+        } else {
+            (width.min(height).ilog2().saturating_sub(2) as usize).min(self.source.max_level())
+        };
         let Ok(dims) = BlockDims::new(width >> coarse, height >> coarse) else {
             return u16::MAX;
         };
@@ -2181,13 +2179,13 @@ mod tests {
         };
         let reference = make_plane(EDGE, 16, 16, 0);
         let source = make_plane(0, 160, 112, 0);
-        let idx = InterHashIndex::build(&source, &[(&reference, false)], true, 9).unwrap();
+        let tables = SourceHashTables::of_plane(&reference, true).map(Arc::new);
+        let idx = InterHashIndex::build(&source, [tables], true, false).unwrap();
         let hit = idx.search(&source, &reference, 0, (160, 112, 16, 16), &|_, _| 0);
         assert_eq!(hit, Some(((-144, -96), 0, 0)));
 
         let noisy_ref = make_plane(EDGE, 16, 16, 1);
-        let idx_q = InterHashIndex::build(&source, &[(&noisy_ref, false)], false, 9).unwrap();
-        let hit_q = idx_q.search(&source, &noisy_ref, 0, (160, 112, 16, 16), &|_, _| 0);
+        let hit_q = idx.search(&source, &noisy_ref, 0, (160, 112, 16, 16), &|_, _| 0);
         assert_eq!(hit_q.map(|(mv, ..)| mv), Some((-144, -96)));
     }
 }

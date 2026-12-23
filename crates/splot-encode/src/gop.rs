@@ -114,6 +114,10 @@ pub(crate) struct GopFrame {
 }
 
 impl GopFrame {
+    pub(crate) fn is_random_access(&self) -> bool {
+        self.frame_type == FrameType::Key || self.switch == Some(SwitchKind::Ras)
+    }
+
     fn first_refresh_slot(&self) -> Option<u32> {
         (self.refresh_frame_flags != 0).then(|| self.refresh_frame_flags.trailing_zeros())
     }

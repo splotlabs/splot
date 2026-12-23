@@ -99,29 +99,16 @@ pub(crate) fn apply_bru_tile_actives(
 }
 
 /// Commits a whole-frame inactive BRU frame into `coder`'s references and
-/// updates `slot_intra` and `slot_hash` for refreshed slots.
+/// updates `slot_intra` for refreshed slots.
 #[cold]
 #[inline(never)]
 pub(crate) fn commit_bru_inactive(
     coder: &mut crate::intra_frame::IntraFrameCoder,
     (core, layers): crate::coded_state::StoredFrame,
     recon: splot_recon::SharedFrame<u16>,
-    hash: &[u8],
 ) -> Result<()> {
     let refreshed = core.refresh_frame_flags.unwrap_or(0);
-    for (slot, (intra, entry)) in coder
-        .state
-        .slot_intra
-        .iter_mut()
-        .zip(coder.slot_hash.iter_mut())
-        .enumerate()
-    {
-        if refreshed >> slot & 1 == 1 {
-            *intra = None;
-            entry.clear();
-            entry.extend_from_slice(hash);
-        }
-    }
+    coder.state.refresh_slots(refreshed, None);
     coder
         .state
         .references
@@ -607,7 +594,6 @@ pub(crate) fn code_bru_inactive_frame(
         bru_source: None,
         warp: None,
         intra_cells: None,
-        film_grain_model: false,
         trace: None,
         #[cfg(test)]
         global_leaves: 0,

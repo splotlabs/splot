@@ -985,12 +985,13 @@ pub(crate) fn choose_opfl_refine_type(
             PaddedSource::new(source, chroma, mi_cols * 4 + sb4 * 4, mi_rows * 4 + sb4 * 4)
         });
         if motion.is_none() {
-            motion = MotionSearch::new(
+            motion = MotionSearch::new_cached(
                 writer.syntax(),
                 padded,
                 (preset, context),
                 lambda,
                 Vec::new(),
+                Some(references),
             )
             .map_err(coding("motion search"))?;
         }
