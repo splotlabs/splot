@@ -11,8 +11,7 @@ use common::{Tmp, run_flags_ok, splot, splot_ok};
 use splot_core::annexb::parse_annex_b_obus_partial;
 use splot_core::bitio::BitReader;
 use splot_core::headers::frame::{
-    FrameHeaderParseInput, FrameType, RefSlotFacts, RefSlotState, ReferenceHeaderState,
-    parse_frame_header_core,
+    FrameHeaderParseInput, RefSlotFacts, ReferenceHeaderState, parse_frame_header_core,
 };
 use splot_core::headers::sequence::{SequenceHeader, parse_sequence_header};
 use splot_core::headers::tile_group::{TileGroupLayout, parse_tile_group_structure_with_bru};
@@ -78,29 +77,20 @@ fn inspect_ivf_bru_frames(ivf_bytes: &[u8]) -> (bool, Vec<BruFrameSummary>) {
                         inter.and_then(|i| i.bru_inactive),
                         ta,
                     ));
-                    let is_inter = obu.header.obu_type == ObuType::RegularTileGroup;
-                    let mut facts = RefSlotFacts::minimal(
-                        seq.general.max_frame_width.get(),
-                        seq.general.max_frame_height.get(),
-                        core.display_order_hint().unwrap_or(0),
-                    );
-                    facts.base_q_idx = core.quantization_params.map_or(0, |qp| qp.base_q_idx);
-                    facts.frame_type = if is_inter {
-                        FrameType::Inter
-                    } else {
-                        FrameType::Key
-                    };
-                    if !is_inter {
+                    let is_clk = obu.header.obu_type == ObuType::ClosedLoopKey;
+                    if is_clk {
                         ref_state.clk_reset(16);
-                        ref_state.slots[0] = RefSlotState::Valid(facts);
-                        ref_state.counters[0] = ref_state.advance_counter();
-                    } else {
-                        ref_state.apply_refresh(
-                            core.refresh_frame_flags.unwrap_or(1),
-                            false,
-                            facts,
-                        );
                     }
+                    let facts = RefSlotFacts::from_header(
+                        &core,
+                        seq,
+                        EmbeddedLayerId::BASE,
+                        TemporalLayerId::BASE,
+                        Some(&ref_state),
+                    )
+                    .expect("reference facts");
+                    let refresh = core.refresh_frame_flags.expect("refresh flags");
+                    ref_state.apply_refresh(refresh, is_clk, facts);
                 }
                 _ => {}
             }

@@ -10,9 +10,7 @@ use super::filtering::{
     CdefParams, DeblockingFilterParams, GdfGeometry, GdfParams, parse_cdef_params_with_reader,
     parse_deblocking_filter_params_with_reader, parse_gdf_params_with_reader,
 };
-use super::global_motion::{
-    DEFAULT_WARP_PARAMS, REFS_PER_FRAME, SavedGlobalMotionOrderHints, SavedGlobalMotionParams,
-};
+use super::global_motion::SavedGlobalMotion;
 use super::inter::{
     InterControl, InterFrameContext, InterStop, TipFrameMode, parse_inter_control_into_with_reader,
 };
@@ -24,7 +22,7 @@ use super::quant::{
     parse_delta_q_params_with_reader, parse_lossless_info_with_reader,
     parse_quantization_params_with_reader, parse_setup_qm_params_with_reader,
 };
-use super::ref_state::{RefSlotFacts, RefSlotState, ReferenceHeaderState};
+use super::ref_state::{IDENTITY_GLOBAL_MOTION, RefSlotFacts, RefSlotState, ReferenceHeaderState};
 use super::restoration::{
     CcsoParams, LrGeometry, LrParams, parse_ccso_params_with_reader, parse_lr_params_with_reader,
 };
@@ -147,24 +145,17 @@ impl FrameHeaderCore {
     pub const fn display_order_hint(&self) -> Option<u32> {
         self.order_hint
     }
-    /// Returns § 7.23 `RefNumTotalRefs`, `SavedOrderHints`, and `SavedGmParams`.
-    pub fn saved_global_motion_state(
-        &self,
-    ) -> (u32, SavedGlobalMotionOrderHints, SavedGlobalMotionParams) {
-        let mut hints = [0; REFS_PER_FRAME];
-        let mut params = [DEFAULT_WARP_PARAMS; REFS_PER_FRAME];
-        let n = self.inter.as_ref().map_or(0, |inter| {
-            for (dst, &h) in hints.iter_mut().zip(&inter.order_hints) {
-                *dst = h;
-            }
-            inter.num_total_refs.unwrap_or(0)
-        });
-        if let Some(tail) = self.inter_tail.as_ref() {
-            for (dst, m) in params.iter_mut().zip(tail.global_motion.references) {
-                *dst = m.gm_params;
-            }
+    /// Returns § 7.23 `SavedOrderHints` and `SavedGmParams`.
+    pub fn saved_global_motion_state(&self) -> SavedGlobalMotion {
+        let mut saved = IDENTITY_GLOBAL_MOTION;
+        let order_hints = self.inter.iter().flat_map(|i| &i.order_hints);
+        for (dst, &h) in saved.0.iter_mut().zip(order_hints) {
+            *dst = h;
         }
-        (n, hints, params)
+        if let Some(tail) = self.inter_tail.as_ref() {
+            saved.1 = tail.global_motion.references.map(|m| m.gm_params);
+        }
+        saved
     }
     /// `CcsoLumaSizeLog2` (AV2 § 5.18.7.12), or `None` without `tile_info()`.
     pub fn ccso_luma_size_log2(&self, seq: &SequenceHeader) -> Option<u32> {

@@ -462,7 +462,7 @@ test_fns! {
         );
         let mut untyped = core.clone();
         untyped.frame_type = None;
-        for (core, detail) in [(core, None), (unfiltered, Some("the reference update has no frame filter bank")), (untyped, Some("the reference update has no FrameType"))] {
+        for (core, detail) in [(core, None), (unfiltered, Some("the reference update has no frame filter bank")), (untyped, Some("the reference update has an incomplete frame header"))] {
             let update = crate::pipeline::frame_ref_update_from_core(&core, &sequence, splot_core::types::EmbeddedLayerId::BASE, splot_core::types::TemporalLayerId::BASE);
             match detail {
                 Some(detail) => assert_header_err(&update.err().unwrap(), &HdrErr::InvalidPipelineState { detail }),
