@@ -9,8 +9,9 @@ use fearless_simd::{
     Simd, SimdBase as _, SimdCvtFloat as _, SimdCvtTruncate as _, SimdIntWiden as _,
     SimdNarrow as _, SimdSplit as _, SimdWiden as _, f64x4, u16x8, u32x8, u32x16, u64x4,
 };
+use splot_recon::ReconSample;
 
-use super::{load_last_u16_as_u32, load_last_u32x8, load_u16_as_u32, store_last};
+use super::{load_as_u32, load_last_as_u32, load_last_u32x8, store_last, store8};
 
 /// The 16x16 quadrants of a 64x64 block.
 pub(crate) const QUADRANTS: usize = 16;
@@ -79,9 +80,9 @@ pub(crate) fn weights_simd(
 
 /// `accum[i] += weight * pred[i]`, wrapping, over the shorter slice.
 #[cfg(test)]
-pub(crate) fn accumulate_scalar(pred: &[u16], weight: u32, accum: &mut [u32]) {
-    for (accum, &sample) in accum.iter_mut().zip(pred) {
-        *accum = accum.wrapping_add(weight.wrapping_mul(u32::from(sample)));
+pub(crate) fn accumulate_scalar<T: ReconSample>(pred: &[T], weight: u32, accum: &mut [u32]) {
+    for (accum, sample) in accum.iter_mut().zip(pred) {
+        *accum = accum.wrapping_add(weight.wrapping_mul(u32::from(sample.to_u16())));
     }
 }
 
@@ -89,18 +90,18 @@ pub(crate) fn accumulate_scalar(pred: &[u16], weight: u32, accum: &mut [u32]) {
 /// ([`last_group`]) is computed from the original sums before the loop and
 /// stored after it, so no load follows an overlapping store; its lanes that
 /// the whole groups take hold the sums the loop stores there.
-pub(crate) fn accumulate_simd(pred: &[u16], weight: u32, accum: &mut [u32]) {
+pub(crate) fn accumulate_simd<T: ReconSample>(pred: &[T], weight: u32, accum: &mut [u32]) {
     let len = pred.len().min(accum.len());
     let (pred, accum) = (&pred[..len], &mut accum[..len]);
     super::encode_simd!(simd => {
         let last = (!len.is_multiple_of(LANES)).then(|| {
-            let samples = load_last_u16_as_u32(simd, pred);
+            let samples = load_last_as_u32(simd, pred);
             let acc = load_last_u32x8(simd, accum);
             <[u32; LANES]>::from(acc + samples * weight)
         });
         let mut chunks = accum.chunks_exact_mut(LANES);
         for (acc, samples) in (&mut chunks).zip(pred.chunks_exact(LANES)) {
-            let sum = u32x8::from_slice(simd, acc) + load_u16_as_u32(simd, samples) * weight;
+            let sum = u32x8::from_slice(simd, acc) + load_as_u32(simd, samples) * weight;
             sum.store_slice(acc);
         }
         if let Some(last) = last {
@@ -110,13 +111,14 @@ pub(crate) fn accumulate_simd(pred: &[u16], weight: u32, accum: &mut [u32]) {
 }
 
 /// `out[i] = (accum[i] + count / 2) / count`, with `count` at least 1,
-/// saturated to `u16`, over the shorter slice.
+/// saturated to the sample type, over the shorter slice.
 #[cfg(test)]
-pub(crate) fn normalize_scalar(accum: &[u32], count: u32, out: &mut [u16]) {
+pub(crate) fn normalize_scalar<T: ReconSample>(accum: &[u32], count: u32, out: &mut [T]) {
     let count = count.max(1);
     for (out, &sum) in out.iter_mut().zip(accum) {
         let value = (u64::from(sum) + u64::from(count / 2)) / u64::from(count);
-        *out = u16::try_from(value).unwrap_or(u16::MAX);
+        let value = value.min(u64::from(T::MAX_VALUE)) as u16;
+        *out = T::try_from_u16(value).unwrap();
     }
 }
 
@@ -128,29 +130,32 @@ pub(crate) fn normalize_scalar(accum: &[u32], count: u32, out: &mut [u16]) {
 /// is below `2^16`: the quotient is at least `2^-32` below the next integer,
 /// more than the half unit of `f64` below `2^16`. A larger quotient stays at
 /// or above `2^16` and saturates.
-pub(crate) fn normalize_simd(accum: &[u32], count: u32, out: &mut [u16]) {
+pub(crate) fn normalize_simd<T: ReconSample>(accum: &[u32], count: u32, out: &mut [T]) {
     let len = accum.len().min(out.len());
     let (accum, out) = (&accum[..len], &mut out[..len]);
     let count = count.max(1);
     let (half, divisor) = (u64::from(count / 2), f64::from(count));
+    let max = f64::from(T::MAX_VALUE);
     super::encode_simd!(simd => {
         for (out, sums) in (&mut out.chunks_exact_mut(LANES)).zip(accum.chunks_exact(LANES)) {
-            quotients(u32x8::from_slice(simd, sums), half, divisor).store_slice(out);
+            store8(quotients(u32x8::from_slice(simd, sums), half, divisor, max), out);
         }
         if !len.is_multiple_of(LANES) {
             let sums = load_last_u32x8(simd, accum);
-            store_last(out, &quotients(sums, half, divisor).into());
+            let mut lanes = [T::default(); LANES];
+            store8(quotients(sums, half, divisor, max), &mut lanes);
+            store_last(out, &lanes);
         }
     });
 }
 
-/// `(sums + half) / divisor` of eight lanes, saturated to `u16`.
+/// `(sums + half) / divisor` of eight lanes, at most `max`, which fits `u16`.
 #[expect(
     clippy::inline_always,
     reason = "the loop and the final group call it; out of line it loses the target features"
 )]
 #[inline(always)]
-fn quotients<S: Simd>(sums: u32x8<S>, half: u64, divisor: f64) -> u16x8<S> {
+fn quotients<S: Simd>(sums: u32x8<S>, half: u64, divisor: f64, max: f64) -> u16x8<S> {
     #[cfg(target_arch = "x86_64")]
     if let Some(t) = sums.simd.level().as_avx2() {
         use core::arch::x86_64::*;
@@ -158,13 +163,13 @@ fn quotients<S: Simd>(sums: u32x8<S>, half: u64, divisor: f64) -> u16x8<S> {
         fearless_simd::kernel!(
             /// A sign-bit flip subtracts 2^31 from each unsigned input. Add it back with the rounding term.
             #[inline]
-            fn normalize8(_t: Avx2, x: __m256i, half: u64, divisor: f64) -> __m128i {
+            fn normalize8(_t: Avx2, x: __m256i, half: u64, divisor: f64, max: f64) -> __m128i {
                 let bias = _mm256_set1_pd(f64::from(1u32 << 31) + half as f64);
                 let convert = |s| {
                     let signed = _mm_xor_si128(s, _mm_set1_epi32(i32::MIN));
                     let num = _mm256_add_pd(_mm256_cvtepi32_pd(signed), bias);
                     let q = _mm256_div_pd(num, _mm256_set1_pd(divisor));
-                    let clipped = _mm256_min_pd(q, _mm256_set1_pd(f64::from(u16::MAX)));
+                    let clipped = _mm256_min_pd(q, _mm256_set1_pd(max));
                     _mm256_cvttpd_epi32(clipped)
                 };
                 _mm_packus_epi32(
@@ -173,10 +178,10 @@ fn quotients<S: Simd>(sums: u32x8<S>, half: u64, divisor: f64) -> u16x8<S> {
                 )
             }
         );
-        return normalize8(t, sums.into(), half, divisor).simd_into(sums.simd);
+        return normalize8(t, sums.into(), half, divisor, max).simd_into(sums.simd);
     }
     let quotient = |sums: u64x4<S>| {
-        let quotient = (f64x4::float_from(sums + half) / divisor).min(f64::from(u16::MAX));
+        let quotient = (f64x4::float_from(sums + half) / divisor).min(max);
         u64x4::truncate_from(quotient)
     };
     let (lo, hi) = sums.widen();
@@ -186,7 +191,7 @@ fn quotients<S: Simd>(sums: u32x8<S>, half: u64, divisor: f64) -> u16x8<S> {
 
 #[cfg(test)]
 mod tests {
-    use crate::kernels::{GUARDS, tail_lengths, test_samples};
+    use crate::kernels::{GUARDS, bytes, tail_lengths, test_samples};
     use proptest::prelude::*;
 
     use super::*;
@@ -241,6 +246,9 @@ mod tests {
             let (mut scalar, mut simd) = (start.clone(), start);
             accumulate_scalar(&pred, weight, &mut scalar);
             accumulate_simd(&pred, weight, &mut simd);
+            prop_assert_eq!(&scalar, &simd);
+            accumulate_scalar(&bytes(&pred), weight, &mut scalar);
+            accumulate_simd(&bytes(&pred), weight, &mut simd);
             prop_assert_eq!(scalar, simd);
         }
 
@@ -252,11 +260,15 @@ mod tests {
             count in prop_oneof![Just(0u32), Just(1u32), 1u32..20_000, Just(u32::MAX)],
             len in 0usize..45,
         ) {
-            let (mut scalar, mut simd) = (vec![1; len], vec![2; len]);
+            let (mut scalar, mut simd) = (vec![1u16; len], vec![2u16; len]);
             normalize_scalar(&accum, count, &mut scalar);
             normalize_simd(&accum, count, &mut simd);
             let shared = len.min(accum.len());
             prop_assert_eq!(&scalar[..shared], &simd[..shared]);
+            let mut narrow = vec![2u8; len];
+            normalize_simd(&accum, count, &mut narrow);
+            let clamped = scalar.iter().map(|&v| v.min(255)).collect::<Vec<_>>();
+            prop_assert_eq!(&narrow[..shared], &bytes(&clamped[..shared]));
         }
     }
 
@@ -275,13 +287,23 @@ mod tests {
                     accumulate_simd(&pred, weight, &mut simd);
                     assert_eq!(simd, scalar, "{bits}-bit, {len}, weight {weight}");
                     assert_eq!(simd[len..], start[len..]);
+                    if bits == 8 {
+                        let mut narrow = start.clone();
+                        accumulate_simd(&bytes(&pred), weight, &mut narrow);
+                        assert_eq!(narrow, scalar, "{len}, weight {weight}");
+                    }
                 }
                 for count in [0, 1, 2, 2281, u32::MAX] {
-                    let (mut scalar, mut simd) = (vec![7; len + GUARDS], vec![7; len + GUARDS]);
+                    let (mut scalar, mut simd) =
+                        (vec![7u16; len + GUARDS], vec![7u16; len + GUARDS]);
                     normalize_scalar(&start[..len], count, &mut scalar);
                     normalize_simd(&start[..len], count, &mut simd);
                     assert_eq!(simd, scalar, "{bits}-bit, {len}, count {count}");
                     assert!(simd[len..].iter().all(|&guard| guard == 7));
+                    let (mut scalar, mut simd) = (vec![7u8; len + GUARDS], vec![7u8; len + GUARDS]);
+                    normalize_scalar(&start[..len], count, &mut scalar);
+                    normalize_simd(&start[..len], count, &mut simd);
+                    assert_eq!(simd, scalar, "{len}, count {count}");
                 }
             }
         }

@@ -9,7 +9,8 @@ use std::num::NonZeroU32;
 
 use splot_decode::{DataProps, Decoder, DecoderSettings, SendStatus};
 use splot_encode::{
-    Config, Encoder, FirstPass, Packet, Preset, RateControlMode, SourceFrame, ThreadCount,
+    Config, Encoder, FirstPass, Packet, Preset, RateControlMode, SourceFrame, SourcePlanes,
+    ThreadCount,
 };
 
 const FRAMES: u64 = 42;
@@ -281,9 +282,12 @@ fn the_first_pass_does_not_depend_on_the_pts() {
     let bits = |repeated: bool| {
         let mut pass = FirstPass::new(&config).unwrap();
         for index in 0..FRAMES {
-            let planes = source(&config, index, false).planes().clone();
+            let frame = source(&config, index, false);
+            let SourcePlanes::Eight(planes) = frame.planes() else {
+                panic!("the configuration has 8 bits");
+            };
             let pts = if repeated { pts(index) } else { index };
-            pass.send_frame(SourceFrame::new(&config, pts, planes).unwrap())
+            pass.send_frame(SourceFrame::from_u8(&config, pts, planes).unwrap())
                 .unwrap();
         }
         pass.finish().unwrap()

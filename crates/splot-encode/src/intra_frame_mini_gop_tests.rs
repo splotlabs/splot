@@ -45,7 +45,7 @@ fn long_mini_gops_decode_to_the_encoder_recon_on_any_thread_count() {
 /// [`pan_frame`] whose right half is a luma ramp that turns and moves each
 /// frame, so leaf frames code intra leaves there.
 fn ramp_frame(config: &Config, index: u32) -> SourceFrame {
-    let mut planes = pan_frame(config, index).planes().clone();
+    let mut planes = pan_frame(config, index).samples();
     let width = config.width as usize;
     for (i, sample) in planes[0].iter_mut().enumerate() {
         let (x, y) = ((i % width) as u32, (i / width) as u32);

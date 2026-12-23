@@ -1955,7 +1955,7 @@ fn b_frame_search_picks_compound_and_skip_mode_leaves() {
     let config = config(64, 48, BitDepth::Eight, 6, 90);
     let max = u32::from(config.bit_depth.max_sample());
     let frame = |index: u32| {
-        let mut planes = panning_frame(&config, index).planes().clone();
+        let mut planes = panning_frame(&config, index).samples();
         for (plane, samples) in planes.iter_mut().enumerate() {
             for (at, sample) in samples.iter_mut().enumerate() {
                 let noise = u32::from(texture(at as i64, i64::from(index) * 7919, plane, max / 3));

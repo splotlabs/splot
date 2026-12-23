@@ -683,7 +683,7 @@ fn skip_early_breakout_triggers_on_static_and_skips_high_residual() {
 /// both early skip breakout and full motion/loop-filter coding in one stream.
 fn mixed_static_and_panning_frame(config: &Config, index: u32) -> SourceFrame {
     let base = super::compound::noisy_panning_frame(config, index);
-    let [mut y, mut u, mut v] = base.planes().clone();
+    let [mut y, mut u, mut v] = base.samples();
     let shift = u32::from(config.bit_depth.bits()) - 8;
     let w = config.width as usize;
     for row in 0..32 {

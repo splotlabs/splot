@@ -216,7 +216,7 @@ fn patch_luma_rect(
     let max = config.bit_depth.max_sample();
     let shift = config.bit_depth.bits().saturating_sub(8);
     let sizes = config.plane_sizes().unwrap();
-    let mut planes = base.planes().clone();
+    let mut planes = base.samples();
     let yw = sizes[0].width();
     let yh = sizes[0].height();
     for y in y0..(y0 + h).min(yh) {
@@ -484,7 +484,7 @@ fn bru_10bit_and_444_with_all_loop_filters_and_lossless() {
     let f2 = patch_luma_rect(&cfg_ll, &f0, 2, (0, 0, 48, 48), 60);
     let expected: Vec<u8> = [&f0, &f1, &f2]
         .into_iter()
-        .flat_map(|f| f.planes().iter().flat_map(|p| p.iter().map(|&v| v as u8)))
+        .flat_map(|f| f.samples().into_iter().flatten().map(|v| v as u8))
         .collect();
     let units_ll = encode_units(&cfg_ll, [f0, f1, f2]);
     let annexb_ll: Vec<u8> = units_ll.iter().flatten().copied().collect();

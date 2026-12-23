@@ -7,7 +7,9 @@
 
 use std::sync::{Arc, OnceLock};
 
-use crate::frame::SourceFrame;
+use splot_recon::{PlaneSize, ReconSample};
+
+use crate::frame::{SourceFrame, SourcePlanes};
 use crate::hme::Plane;
 use crate::kernels::{BlockDims, kernels};
 
@@ -705,10 +707,17 @@ pub(crate) fn is_screen_content(frame: &SourceFrame) -> bool {
     let Some(luma) = frame.plane_sizes().first() else {
         return false;
     };
-    let (width, height) = (luma.width(), luma.height());
-    let samples = &frame.planes()[0];
     let scale = frame.bit_depth().max_sample().count_ones() - 8;
-    let mut block = [0u16; BLOCK * BLOCK];
+    match frame.planes() {
+        SourcePlanes::Eight([(samples, _), ..]) => looks_drawn(samples, *luma, scale),
+        SourcePlanes::Ten([(samples, _), ..]) => looks_drawn(samples, *luma, scale),
+    }
+}
+
+/// [`is_screen_content`] of luma `samples` of `8 + scale` bits.
+fn looks_drawn<T: ReconSample>(samples: &[T], size: PlaneSize, scale: u32) -> bool {
+    let (width, height) = (size.width(), size.height());
+    let mut block = [T::default(); BLOCK * BLOCK];
     let (mut textured, mut drawn) = (0usize, 0usize);
     for y in (0..height / BLOCK * BLOCK).step_by(BLOCK) {
         for x in (0..width / BLOCK * BLOCK).step_by(BLOCK) {

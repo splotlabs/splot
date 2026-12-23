@@ -75,7 +75,7 @@ fn lossless_stream_traced(
     for index in 0..frames {
         let frame = content(&config, index);
         source.extend(raw_bytes(
-            frame.planes().iter().map(Vec::as_slice),
+            frame.samples().iter().map(Vec::as_slice),
             bit_depth,
         ));
         encoder.send_frame(frame).unwrap();

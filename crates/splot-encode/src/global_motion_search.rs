@@ -21,10 +21,11 @@
 use crate::write::BitWriter;
 use crate::write::global_motion::write_global_param;
 use splot_recon::{
-    BitDepth, InterpolationFilter, PlaneSlice, PreparedWarpPrediction, SubpelPredictParams,
-    WarpPredictBlockParams, subpel_predict_block_into_with,
+    BitDepth, InterpolationFilter, PlaneSlice, PreparedWarpPrediction, ReconSample,
+    SubpelPredictParams, WarpPredictBlockParams, subpel_predict_block_strided_into_with,
 };
 
+use crate::frame::{SourceFrame, SourcePlanes};
 use crate::global_motion::{
     ALPHA_MAX, ALPHA_STEP, IDENTITY, MIN_CORNER_SAMPLES, MIN_INLIER_PERCENT, MIN_PAIRS,
     MIN_TEXTURE, Model, PREC, Pair, TRANS_MAX, TRANS_STEP, centroid, linear_motion, quantize,
@@ -49,21 +50,55 @@ const MAX_ERROR_RATIO_NUM: u128 = 85;
 /// Denominator of [`MAX_ERROR_RATIO_NUM`].
 const MAX_ERROR_RATIO_DEN: u128 = 100;
 
-/// The luma of the current and the reference source frames.
-pub(crate) struct LumaPair<'a> {
-    pub(crate) current: &'a [u16],
-    pub(crate) reference: &'a [u16],
-    pub(crate) width: usize,
-    pub(crate) height: usize,
-    pub(crate) bit_depth: BitDepth,
+/// The packed luma of the current and the reference source frames.
+struct LumaPair<'a, T> {
+    current: &'a [T],
+    reference: &'a [T],
+    width: usize,
+    height: usize,
+    bit_depth: BitDepth,
 }
 
-/// The kept `gm_params` of `frames`, from the lookahead vectors `motion` of
-/// the textured blocks of side `block` (`(cols, rows)` of them, `intra` their
-/// intra SATDs); `sad_per_bit` (Q8) weighs the parameter bits; `seed` makes
-/// the sampling deterministic.
+impl<'a, T: ReconSample> LumaPair<'a, T> {
+    /// The pair of `current`, whose luma is `luma`, and `reference`.
+    fn new(luma: &'a [T], current: &SourceFrame, reference: &'a SourceFrame) -> Option<Self> {
+        let size = current.plane_sizes()[0];
+        Some(Self {
+            current: luma,
+            reference: reference.planes_of()?[0].0,
+            width: size.width(),
+            height: size.height(),
+            bit_depth: current.bit_depth(),
+        })
+    }
+}
+
+/// The kept `gm_params` of the frames `(current, reference)` of one sequence,
+/// from the lookahead vectors of the textured blocks of the `grid`
+/// `((columns, rows), side)` and their intra SATDs in `blocks`; `sad_per_bit`
+/// (Q8) weighs the parameter bits; `seed` makes the sampling deterministic.
 pub(crate) fn estimate(
-    frames: &LumaPair<'_>,
+    (current, reference): (&SourceFrame, &SourceFrame),
+    blocks: (&[BlockMotion], &[u32]),
+    grid: ((usize, usize), usize),
+    sad_per_bit: u64,
+    seed: u64,
+) -> Option<[i32; 6]> {
+    match current.planes() {
+        SourcePlanes::Eight([(luma, _), ..]) => {
+            let frames = LumaPair::new(luma, current, reference)?;
+            estimate_pair(&frames, blocks, grid, sad_per_bit, seed)
+        }
+        SourcePlanes::Ten([(luma, _), ..]) => {
+            let frames = LumaPair::new(luma, current, reference)?;
+            estimate_pair(&frames, blocks, grid, sad_per_bit, seed)
+        }
+    }
+}
+
+/// [`estimate`] for one sample type.
+fn estimate_pair<T: ReconSample>(
+    frames: &LumaPair<'_, T>,
     (motion, intra): (&[BlockMotion], &[u32]),
     ((cols, rows), block): ((usize, usize), usize),
     sad_per_bit: u64,
@@ -71,7 +106,7 @@ pub(crate) fn estimate(
 ) -> Option<[i32; 6]> {
     let scale = (block / crate::lookahead::BLOCK) as i32;
     let mut pairs = Vec::new();
-    let mut predicted = vec![0u16; block * block];
+    let mut predicted = vec![T::default(); block * block];
     let mut seen = Vec::new();
     for row in 0..rows {
         for col in 0..cols {
@@ -147,12 +182,12 @@ pub(crate) fn estimate(
 /// The vector of the block `(x, y, side)` in 1/8 samples from `start`: a
 /// diamond descent on the source luma by `range`, then by halves down to a
 /// quarter sample; `None` for a block outside the frame.
-fn refine_vector(
-    frames: &LumaPair<'_>,
+fn refine_vector<T: ReconSample>(
+    frames: &LumaPair<'_, T>,
     (x, y, side): (usize, usize, usize),
     start: (i32, i32),
     range: i32,
-    predicted: &mut [u16],
+    predicted: &mut [T],
     seen: &mut Vec<(i32, i32)>,
 ) -> Option<(i32, i32)> {
     if x + side > frames.width || y + side > frames.height {
@@ -199,11 +234,11 @@ fn refine_vector(
 
 /// The luma SAD of the block `(x, y, side)` against its 8-tap prediction
 /// from the reference at `mv` (1/8 samples).
-fn block_sad(
-    frames: &LumaPair<'_>,
+fn block_sad<T: ReconSample>(
+    frames: &LumaPair<'_, T>,
     (x, y, side): (usize, usize, usize),
     (mx, my): (i32, i32),
-    predicted: &mut [u16],
+    predicted: &mut [T],
 ) -> Option<u64> {
     let dims = BlockDims::new(side, side).ok()?;
     let src = frames.current.get(y * frames.width + x..)?;
@@ -242,7 +277,8 @@ fn block_sad(
         last_y: frames.height as i32 - 1,
         bit_depth: frames.bit_depth,
     };
-    subpel_predict_block_into_with(crate::simd_backend()?, &view, &params, predicted).ok()?;
+    let backend = crate::simd_backend()?;
+    subpel_predict_block_strided_into_with(backend, &view, &params, predicted, side).ok()?;
     Some(u64::from(kernels().sad(
         src,
         frames.width,
@@ -254,7 +290,7 @@ fn block_sad(
 
 /// The luma SAD of the decoder's block warp with `params` over the cost grid;
 /// `None` for a model whose shear the decoder refuses.
-fn warp_sad(frames: &LumaPair<'_>, params: &[i32; 6]) -> Option<u64> {
+fn warp_sad<T: ReconSample>(frames: &LumaPair<'_, T>, params: &[i32; 6]) -> Option<u64> {
     let backend = crate::simd_backend()?;
     let view = PlaneSlice::from_contiguous(frames.reference, frames.width, frames.height).ok()?;
     let block = WarpPredictBlockParams {
@@ -272,7 +308,7 @@ fn warp_sad(frames: &LumaPair<'_>, params: &[i32; 6]) -> Option<u64> {
         bit_depth: frames.bit_depth,
     };
     let warp = PreparedWarpPrediction::new(&block).ok()?;
-    let mut predicted = [0; 64];
+    let mut predicted = [T::default(); 64];
     let mut sad = 0;
     for y in (0..frames.height.saturating_sub(7)).step_by(COST_GRID) {
         for x in (0..frames.width.saturating_sub(7)).step_by(COST_GRID) {
@@ -461,20 +497,28 @@ mod tests {
         sad_per_bit: u64,
         seed: u64,
     ) -> Option<[i32; 6]> {
-        let frames = LumaPair {
-            current,
-            reference,
-            width: 256,
-            height: 192,
-            bit_depth: BitDepth::Eight,
-        };
-        estimate(
-            &frames,
-            (motion, &[1000; 16 * 12]),
-            ((16, 12), 16),
-            sad_per_bit,
-            seed,
-        )
+        fn model<T: ReconSample>(
+            current: &[T],
+            reference: &[T],
+            motion: &[BlockMotion],
+            (sad_per_bit, seed): (u64, u64),
+        ) -> Option<[i32; 6]> {
+            let frames = LumaPair {
+                current,
+                reference,
+                width: 256,
+                height: 192,
+                bit_depth: BitDepth::Eight,
+            };
+            let blocks = (motion, &[1000; 16 * 12][..]);
+            estimate_pair(&frames, blocks, ((16, 12), 16), sad_per_bit, seed)
+        }
+        let search = (sad_per_bit, seed);
+        let wide = model(current, reference, motion, search);
+        let [current, reference] =
+            [current, reference].map(|plane| plane.iter().map(|&v| v as u8).collect::<Vec<_>>());
+        assert_eq!(model(&current, &reference, motion, search), wide);
+        wide
     }
 
     #[test]
@@ -502,6 +546,17 @@ mod tests {
                 Some(sad)
             );
             assert_eq!(warp_sad(&frames, &[0; 6]), None);
+            if bit_depth == BitDepth::Eight {
+                let current: Vec<u8> = current.iter().map(|&v| v as u8).collect();
+                let frames = LumaPair {
+                    current: &current,
+                    reference: &[u8::MAX; 25 * 24],
+                    width: 25,
+                    height: 24,
+                    bit_depth,
+                };
+                assert_eq!(warp_sad(&frames, &IDENTITY), Some(sad));
+            }
         }
     }
 

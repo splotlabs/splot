@@ -208,7 +208,7 @@ impl CoeffRates for ApproxCoeffRates {
 /// Returns [`KernelError::InvalidTransformShape`] for an adjusted side outside
 /// `4..=32`, [`KernelError::BufferLength`] for a buffer that does not hold the
 /// block, and [`KernelError::InvalidQuantizer`] for an invalid step.
-pub(crate) fn rdoq<K: EncoderKernels + ?Sized, R: CoeffRates + ?Sized>(
+pub(crate) fn rdoq<K: EncoderKernels, R: CoeffRates + ?Sized>(
     kernels: &K,
     block: &RdoqBlock<'_>,
     coeffs: &[i32],
@@ -274,7 +274,7 @@ std::thread_local! {
 }
 
 /// [`rdoq`] with its buffers in `scratch`.
-fn rdoq_in<K: EncoderKernels + ?Sized, R: CoeffRates + ?Sized>(
+fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
     scratch: &mut RdoqScratch,
     kernels: &K,
     block: &RdoqBlock<'_>,

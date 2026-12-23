@@ -18,7 +18,7 @@ use splot_recon::SharedFrame;
 use crate::cancel::CancelToken;
 use crate::config::{Config, RateControlMode};
 use crate::error::{Error, Result};
-use crate::frame::SourceFrame;
+use crate::frame::{SourceFrame, SourcePlanes};
 use crate::gop::{self, GopFrame, GopPlanner, GopStep, ShowExistingFlags};
 use crate::grain::GrainInput;
 use crate::intra_frame::IntraFrameCoder;
@@ -1597,9 +1597,14 @@ impl Encoder {
         self.coder.commit(coded)?;
         self.frames_coded += 1;
         let bit_depth = frame.bit_depth();
-        let sse = frame_sse(frame.views(), &coded.recon)?;
+        let sse = match frame.planes() {
+            SourcePlanes::Eight(planes) => frame_sse(frame.views(planes), &coded.recon)?,
+            SourcePlanes::Ten(planes) => frame_sse(frame.views(planes), &coded.recon)?,
+        };
+        let sizes = frame.plane_sizes();
+        let samples = |p: usize| sizes.get(p).map_or(0, |size| size.width() * size.height());
         let [psnr_y, psnr_u, psnr_v] =
-            core::array::from_fn(|p| psnr(sse[p], frame.planes()[p].len(), bit_depth));
+            core::array::from_fn(|p| psnr(sse[p], samples(p), bit_depth));
         let stats = FrameStats {
             frame_index: gop_frame.frame_index,
             display_index: gop_frame.display_index,

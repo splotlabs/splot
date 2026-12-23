@@ -20,7 +20,7 @@ pub(super) fn with_noise(config: &Config, frame: &SourceFrame, seed: u32) -> Sou
     let max = i32::from(config.bit_depth.max_sample());
     let scale = 1 << (config.bit_depth.bits() - 8);
     let mut state = seed.wrapping_mul(747_796_405) | 1;
-    let planes = frame.planes().clone().map(|plane| {
+    let planes = frame.samples().map(|plane| {
         plane
             .into_iter()
             .map(|sample| {
@@ -134,7 +134,7 @@ fn one_chroma_frame<const NOISY: usize>(config: &Config, seed: u32) -> SourceFra
         ]
     });
     let flat = SourceFrame::new(config, u64::from(seed), planes).unwrap();
-    let mut planes = with_noise(config, &flat, seed).planes().clone();
+    let mut planes = with_noise(config, &flat, seed).samples();
     let width = sizes[1].width();
     for (i, sample) in planes[3 - NOISY].iter_mut().enumerate() {
         *sample = ((i / width / 8 * (width / 8) + i % width / 8) % 48 * 5) as u16;
@@ -413,7 +413,7 @@ fn flat_noise_frame<const CORRELATED: bool>(config: &Config, seed: u32) -> Sourc
         let Some(width) = sizes.get(plane).map(|size| size.width()) else {
             return Vec::new();
         };
-        let samples = &white.planes()[plane];
+        let samples = &white.samples()[plane];
         let mut noise = vec![0.0f64; samples.len()];
         for i in 0..samples.len() {
             let left = if i % width > 0 { noise[i - 1] } else { 0.0 };

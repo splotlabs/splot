@@ -61,23 +61,48 @@ pub(crate) mod tcq;
 pub(crate) mod temporal_filter;
 pub(crate) mod wiener;
 
-pub(crate) use distortion::{intra_costs, intra_costs8x8, moments8x8, satd8x8};
+pub(crate) use distortion::{abs_diff_row, intra_costs, intra_costs8x8, moments8x8, satd8x8};
 use fearless_simd::{
-    Bytes as _, Simd, SimdBase as _, SimdCombine as _, SimdFrom as _, SimdWiden as _,
+    Bytes as _, Simd, SimdBase as _, SimdCombine as _, SimdFrom as _, SimdNarrow as _,
+    SimdWiden as _,
 };
 use fearless_simd::{i16x8, i32x4, i32x8, u8x16, u8x32, u16x8, u16x16, u32x4, u32x8, u64x2};
 pub(crate) use forward_transform::{ForwardTransform2d, forward_lossless_4x4};
 pub(crate) use quantize::Quantizer;
-use splot_recon::SecondaryTransformLayout;
+use splot_recon::{ReconSample, SecondaryTransformLayout};
 
-/// The first eight `u16` samples of `samples` in `u32` lanes.
+/// The first sixteen samples of `samples` in `u16` lanes.
+#[expect(
+    clippy::inline_always,
+    reason = "keeps the load in the caller's target-feature scope"
+)]
+#[inline(always)]
+fn load16<S: Simd, T: ReconSample>(simd: S, samples: &[T]) -> u16x16<S> {
+    T::lanes(simd, &samples.as_chunks().0[0])
+}
+
+/// Loads the final 16 samples of `row` in `u16` lanes (zero-padded below when shorter).
+#[expect(
+    clippy::inline_always,
+    reason = "keeps the load in the caller's target-feature scope"
+)]
+#[inline(always)]
+fn load_last16<S: Simd, T: ReconSample>(simd: S, row: &[T]) -> u16x16<S> {
+    if let Some(words) = T::u16_slice(row) {
+        return load_last_u16x16(simd, words);
+    }
+    let (lo, hi) = load_last_u8x16(simd, T::u8_slice(row).unwrap_or_default()).widen();
+    lo.combine(hi)
+}
+
+/// The first eight samples of `samples` in `u32` lanes.
 #[expect(
     clippy::inline_always,
     reason = "a kernel calls it in its loop and its final group; out of line it loses the target features"
 )]
 #[inline(always)]
-fn load_u16_as_u32<S: Simd>(simd: S, samples: &[u16]) -> u32x8<S> {
-    let (lo, hi) = u16x8::from_slice(simd, &samples[..8]).widen();
+fn load_as_u32<S: Simd, T: ReconSample>(simd: S, samples: &[T]) -> u32x8<S> {
+    let (lo, hi) = motion::load8(simd, samples).widen();
     lo.combine(hi)
 }
 
@@ -88,7 +113,7 @@ fn load_u16_as_u32<S: Simd>(simd: S, samples: &[u16]) -> u32x8<S> {
 )]
 #[inline(always)]
 fn load_u16_as_i32<S: Simd>(simd: S, samples: &[u16]) -> i32x8<S> {
-    load_u16_as_u32(simd, samples).bitcast()
+    load_as_u32(simd, samples).bitcast()
 }
 
 /// Packs fewer than 16 bytes into the top bytes of two little-endian `u64` words.
@@ -314,14 +339,22 @@ fn load_last_u16x16<S: Simd>(simd: S, row: &[u16]) -> u16x16<S> {
     load_last_256::<_, u16x8<_>, _, _, 8, 16>(simd, row, |s| pack_top_16(s, |v| v))
 }
 
-/// Loads the final 8 `u16` values of `row` widened into `u32x8`.
+/// Loads the final 8 samples of `row` widened into `u32x8`.
 #[expect(
     clippy::inline_always,
     reason = "keeps the load in the caller's target-feature scope"
 )]
 #[inline(always)]
-fn load_last_u16_as_u32<S: Simd>(simd: S, row: &[u16]) -> u32x8<S> {
-    let (lo, hi) = load_last_u16x8(simd, row).widen();
+fn load_last_as_u32<S: Simd, T: ReconSample>(simd: S, row: &[T]) -> u32x8<S> {
+    let last = match T::u16_slice(row) {
+        Some(words) => load_last_u16x8(simd, words),
+        None => {
+            load_last_u8x16(simd, T::u8_slice(row).unwrap_or_default())
+                .widen()
+                .1
+        }
+    };
+    let (lo, hi) = last.widen();
     lo.combine(hi)
 }
 
@@ -332,7 +365,7 @@ fn load_last_u16_as_u32<S: Simd>(simd: S, row: &[u16]) -> u32x8<S> {
 )]
 #[inline(always)]
 fn load_last_u16_as_i32<S: Simd>(simd: S, row: &[u16]) -> i32x8<S> {
-    load_last_u16_as_u32(simd, row).bitcast()
+    load_last_as_u32(simd, row).bitcast()
 }
 
 /// Loads the final 8 `u32` values of `row` in registers (zero-padded below when shorter).
@@ -409,6 +442,21 @@ fn store_last<T: Copy, const N: usize>(out: &mut [T], lanes: &[T; N]) {
     } else {
         let len = out.len();
         copy_short(out, &lanes[N - len..]);
+    }
+}
+
+/// Stores `values`, which fit `T`, in the first eight samples of `out`.
+#[expect(
+    clippy::inline_always,
+    reason = "keeps the store in the caller's target-feature scope"
+)]
+#[inline(always)]
+fn store8<S: Simd, T: ReconSample>(values: u16x8<S>, out: &mut [T]) {
+    if let Some(words) = T::u16_slice_mut(out) {
+        values.store_slice(&mut words[..8]);
+    } else if let Some(bytes) = T::u8_slice_mut(out) {
+        let packed: u64x2<S> = values.narrow(values).bitcast();
+        bytes[..8].copy_from_slice(&packed[0].to_le_bytes());
     }
 }
 
@@ -631,16 +679,15 @@ macro_rules! define_encoder_kernels {
     (
         $(
             $(#[$doc:meta])*
-            fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?
+            fn $name:ident $(<$($sample:ident),+>)? ($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?
                 => ($scalar:path, $simd:path);
         )*
     ) => {
         /// The encoder hot kernels.
         ///
-        /// Sample inputs are strided `u16` blocks (the encoder stores every bit depth
-        /// as `u16`): row `y` starts at `y * stride`, and each slice must hold at least
-        /// `(height - 1) * stride + width` samples with `stride >= width`. Rows that a
-        /// short slice does not hold are not counted.
+        /// Sample inputs are strided blocks: row `y` starts at `y * stride`, and each
+        /// slice must hold at least `(height - 1) * stride + width` samples with
+        /// `stride >= width`. Rows that a short slice does not hold are not counted.
         #[cfg_attr(
             not(test),
             expect(
@@ -651,14 +698,14 @@ macro_rules! define_encoder_kernels {
         pub(crate) trait EncoderKernels: Sync {
             $(
                 $(#[$doc])*
-                fn $name(&self, $($arg: $ty),*) $(-> $ret)?;
+                fn $name $(<$($sample: ReconSample),+>)? (&self, $($arg: $ty),*) $(-> $ret)?;
             )*
         }
 
         impl SimdKernels {
             $(
                 #[inline]
-                pub(crate) fn $name(&self, $($arg: $ty),*) $(-> $ret)? {
+                pub(crate) fn $name $(<$($sample: ReconSample),+>)? (&self, $($arg: $ty),*) $(-> $ret)? {
                     $simd($($arg),*)
                 }
             )*
@@ -667,7 +714,7 @@ macro_rules! define_encoder_kernels {
         impl EncoderKernels for SimdKernels {
             $(
                 #[inline]
-                fn $name(&self, $($arg: $ty),*) $(-> $ret)? {
+                fn $name $(<$($sample: ReconSample),+>)? (&self, $($arg: $ty),*) $(-> $ret)? {
                     Self::$name(self, $($arg),*)
                 }
             )*
@@ -676,7 +723,7 @@ macro_rules! define_encoder_kernels {
         #[cfg(test)]
         impl EncoderKernels for ScalarKernels {
             $(
-                fn $name(&self, $($arg: $ty),*) $(-> $ret)? {
+                fn $name $(<$($sample: ReconSample),+>)? (&self, $($arg: $ty),*) $(-> $ret)? {
                     $scalar($($arg),*)
                 }
             )*
@@ -699,10 +746,10 @@ pub(crate) const fn kernels() -> &'static SimdKernels {
 
 define_encoder_kernels! {
     /// Sum of absolute differences.
-    fn sad(
-        src: &[u16],
+    fn sad<A, B>(
+        src: &[A],
         src_stride: usize,
-        pred: &[u16],
+        pred: &[B],
         pred_stride: usize,
         dims: BlockDims,
     ) -> u32 => (distortion::sad_scalar, distortion::sad_simd);
@@ -719,16 +766,16 @@ define_encoder_kernels! {
     ) => (distortion::sad_row_scalar, distortion::sad_row_simd);
 
     /// Sum of squared differences.
-    fn sse(
-        src: &[u16],
+    fn sse<A, B>(
+        src: &[A],
         src_stride: usize,
-        pred: &[u16],
+        pred: &[B],
         pred_stride: usize,
         dims: BlockDims,
     ) -> u64 => (distortion::sse_scalar, distortion::sse_simd);
 
     /// Sum of squared differences of the first `min(a.len(), b.len())` samples.
-    fn sse_row(a: &[u16], b: &[u16]) -> u64 => (distortion::sse_row_scalar, distortion::sse_row_simd);
+    fn sse_row<A, B>(a: &[A], b: &[B]) -> u64 => (distortion::sse_row_scalar, distortion::sse_row_simd);
 
     /// Sum of absolute unnormalized Hadamard-transformed differences, so a flat
     /// difference gives the SAD. Blocks with both sides at least 8 use 8x8
@@ -843,7 +890,7 @@ define_encoder_kernels! {
 
     /// `(min(distinct values, limit + 1), max - min)` of `block`
     /// ([`colours::colours_simd`]).
-    fn block_colours(block: &[u16], limit: usize) -> (usize, u16)
+    fn block_colours<T>(block: &[T], limit: usize) -> (usize, u16)
         => (colours::colours_scalar, colours::colours_simd);
 
     /// The index of the color of `colors` nearest each sample of `samples`
@@ -907,12 +954,12 @@ define_encoder_kernels! {
 
     /// Adds `weight` times each sample of `pred` to `accum`
     /// ([`temporal_filter::accumulate_simd`]).
-    fn tf_accumulate(pred: &[u16], weight: u32, accum: &mut [u32])
+    fn tf_accumulate<T>(pred: &[T], weight: u32, accum: &mut [u32])
         => (temporal_filter::accumulate_scalar, temporal_filter::accumulate_simd);
 
     /// The rounded quotients of `accum` by `count`
     /// ([`temporal_filter::normalize_simd`]).
-    fn tf_normalize(accum: &[u32], count: u32, out: &mut [u16])
+    fn tf_normalize<T>(accum: &[u32], count: u32, out: &mut [T])
         => (temporal_filter::normalize_scalar, temporal_filter::normalize_simd);
 }
 
@@ -945,6 +992,12 @@ fn test_samples(len: usize, bits: u32, seed: u32) -> Vec<u16> {
         .collect()
 }
 
+/// The low bytes of `samples`.
+#[cfg(test)]
+fn bytes(samples: &[u16]) -> Vec<u8> {
+    samples.iter().map(|&sample| sample as u8).collect()
+}
+
 #[cfg(test)]
 mod timings;
 
@@ -971,13 +1024,26 @@ mod tail_tests {
         let i16s: Vec<i16> = (0..32).map(|i| -500 + i * 91).collect();
         let u32s: Vec<u32> = (0..16).map(|i| 0x1020_3000 + i * 97).collect();
         let i32s: Vec<i32> = (0..16).map(|i| -100_000 + i * 17_321).collect();
+        let wide = u8s.iter().map(|&v| v.into()).collect::<Vec<u16>>();
         dispatch!(Level::baseline(), simd => {
             for len in 0..=32 {
                 assert_eq!(<[u8; 16]>::from(load_last_u8x16(simd, &u8s[..len])), expected(&u8s[..len]));
                 assert_eq!(<[u8; 32]>::from(load_last_u8x32(simd, &u8s[..len])), expected(&u8s[..len]));
                 assert_eq!(<[i16; 16]>::from(load_last_i16x16(simd, &i16s[..len])), expected(&i16s[..len]));
                 assert_eq!(<[u16; 16]>::from(load_last_u16x16(simd, &u16s[..len])), expected(&u16s[..len]));
+                assert_eq!(<[u16; 16]>::from(load_last16(simd, &u16s[..len])), expected(&u16s[..len]));
+                assert_eq!(<[u16; 16]>::from(load_last16(simd, &u8s[..len])), expected(&wide[..len]));
+                let last = expected::<_, 8>(&wide[..len]).map(u32::from);
+                assert_eq!(<[u32; 8]>::from(load_last_as_u32(simd, &u8s[..len])), last);
+                assert_eq!(<[u32; 8]>::from(load_last_as_u32(simd, &wide[..len])), last);
             }
+            assert_eq!(<[u16; 16]>::from(load16(simd, &u8s)), wide[..16]);
+            assert_eq!(<[u16; 16]>::from(load16(simd, &u16s)), u16s[..16]);
+            let (mut stored, mut narrow) = ([7u16; 9], [7u8; 9]);
+            store8(u16x8::from_slice(simd, &u16s[..8]), &mut stored);
+            store8(u16x8::from_slice(simd, &wide[56..64]), &mut narrow);
+            assert_eq!((&stored[..8], stored[8]), (&u16s[..8], 7));
+            assert_eq!((&narrow[..8], narrow[8]), (&u8s[56..64], 7));
             for len in 0..=16 {
                 assert_eq!(<[u16; 8]>::from(load_last_u16x8(simd, &u16s[..len])), expected(&u16s[..len]));
                 assert_eq!(<[u32; 8]>::from(load_last_u32x8(simd, &u32s[..len])), expected(&u32s[..len]));
