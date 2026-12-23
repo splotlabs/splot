@@ -5,7 +5,7 @@
 
 use splot_core::symbol::CDF_COUNT_SHIFT;
 
-use super::layout::{RowLenBounds, rows_of_len, rows_of_len_mut};
+use super::layout::Entry;
 use super::{
     CDF_PROB_SCALE, CdfSelectorAxis, DO_SPLIT_PLANE_CONTEXTS, DO_SQUARE_SPLIT_VALID_PLANE_CONTEXTS,
     TileCdfArray, TileCdfError,
@@ -20,84 +20,75 @@ crate_getters! {
     pub(crate) const fn tx_partition_type_array(reduced: bool) -> TileCdfArray => if reduced { TileCdfArray::TxPartitionTypeReduced } else { TileCdfArray::TxPartitionType };
 }
 
-fn avg_rows<const N: usize>(
-    frame: &mut [[u16; N]],
-    tile: &[[u16; N]],
-    tile_num: u32,
-    num_log2: u8,
-) {
-    let shift = u32::from(num_log2);
-    for (cdf, tc) in frame.iter_mut().zip(tile) {
-        if tile_num == 0 {
-            for i in 0..N - 2 {
-                cdf[i] = (CDF_PROB_SCALE - ((CDF_PROB_SCALE - u32::from(tc[i])) >> shift)) as u16;
-            }
-            cdf[N - 2] =
-                tc[N - 2] % COUNT_STEP + (tc[N - 2] >> CDF_COUNT_SHIFT >> shift) * COUNT_STEP;
-        } else {
-            for i in 0..N - 2 {
-                cdf[i] -= ((CDF_PROB_SCALE - u32::from(tc[i])) >> shift) as u16;
-            }
-            cdf[N - 2] += (tc[N - 2] >> CDF_COUNT_SHIFT >> shift) * COUNT_STEP;
-        }
-    }
-}
-
-pub(in crate::bitstream::tile_payload::cdf) fn avg_cdf_store(
-    frame: &mut [u16],
-    tile: &[u16],
-    b: &RowLenBounds,
-    tn: u32,
-    l2: u8,
-) {
-    macro_rules! go {
-        ($n:literal) => {
-            avg_rows::<$n>(rows_of_len_mut(frame, b), rows_of_len(tile, b), tn, l2);
-        };
-    }
-    for_each_cdf_row_len!(go);
-}
-
-pub(in crate::bitstream::tile_payload::cdf) fn blend_cdf_store(
+/// For q = 2^shift, each probability subtracts floor((scale - x) / q).
+/// This adds ceil(x / q) and subtracts scale / q. Counts round down.
+/// EDGE folds three copies of the current store and a neighbour in one pass.
+#[inline]
+pub(super) fn average<const EDGE: bool>(
     store: &mut [u16],
-    primary: &[u16],
-    saved: &[u16],
-    state: &[bool],
+    tile: &[u16],
+    entries: &[Entry],
+    tile_num: u32,
+    shift: u8,
 ) {
-    for (((entry, &cur), &old), &state) in store.iter_mut().zip(primary).zip(saved).zip(state) {
-        let (cur, old) = (i32::from(cur), i32::from(old));
-        let probability = (old - cur + 3) >> 3;
-        let count =
-            (((old >> CDF_COUNT_SHIFT) - (cur >> CDF_COUNT_SHIFT) + 4) >> 3) << CDF_COUNT_SHIFT;
-        *entry = (cur + if state { count } else { probability }) as u16;
+    let probability = |x: u16| x.div_ceil(1 << shift);
+    let count = |x: u16| (x >> shift) & !(COUNT_STEP - 1);
+    for ((entry, &other), &role) in store.iter_mut().zip(tile).zip(entries) {
+        let own = *entry;
+        let (p, c) = if EDGE {
+            (3 * probability(own), 3 * count(own) + own % COUNT_STEP)
+        } else if tile_num == 0 {
+            (
+                (CDF_PROB_SCALE - (CDF_PROB_SCALE >> shift)) as u16,
+                other % COUNT_STEP,
+            )
+        } else {
+            (own.wrapping_sub((CDF_PROB_SCALE >> shift) as u16), own)
+        };
+        let p = p.wrapping_add(probability(other));
+        let c = c.wrapping_add(count(other));
+        let value = if role == Entry::Count { c } else { p };
+        *entry = if role == Entry::End { own } else { value };
     }
 }
 
-pub(in crate::bitstream::tile_payload::cdf) fn scale_cdf_store(store: &mut [u16], state: &[bool]) {
+/// Split each probability at bit 3 to keep the signed difference in i16.
+/// Only the remainder needs the rounding bias before the final shift.
+pub(super) fn blend_cdf_store(store: &mut [u16], primary: &[u16], saved: &[u16], state: &[Entry]) {
+    for (((entry, &cur), &old), &state) in store.iter_mut().zip(primary).zip(saved).zip(state) {
+        let delta = |shift: u32| (old >> shift) as i16 - (cur >> shift) as i16;
+        let probability = delta(3) + (((old & 7) as i16 - (cur & 7) as i16 + 3) >> 3);
+        let count = ((delta(CDF_COUNT_SHIFT) + 4) >> 3) << CDF_COUNT_SHIFT;
+        *entry = cur.wrapping_add_signed(if state == Entry::Count {
+            count
+        } else {
+            probability
+        });
+    }
+}
+
+pub(super) fn scale_cdf_store(store: &mut [u16], state: &[Entry]) {
     for (entry, &state) in store.iter_mut().zip(state) {
         let count = ((*entry >> CDF_COUNT_SHIFT) * 3) >> 2;
         let scaled = *entry % COUNT_STEP + (count << CDF_COUNT_SHIFT);
-        *entry = if state { scaled } else { *entry };
+        *entry = if state == Entry::Count {
+            scaled
+        } else {
+            *entry
+        };
     }
 }
 
 #[cfg(any(debug_assertions, fuzzing, test))]
-pub(in crate::bitstream::tile_payload::cdf) fn cdf_store_valid(
-    store: &[u16],
-    bounds: &RowLenBounds,
-) -> bool {
-    let mut valid = true;
-    macro_rules! go {
-        ($n:literal) => {
-            valid &= rows_of_len::<$n>(store, bounds).iter().all(|row| {
-                let p = &row[..$n - 2];
-                p.is_sorted()
-                    && p.last().is_none_or(|&l| u32::from(l) <= CDF_PROB_SCALE)
-                    && row[$n - 2] >> CDF_COUNT_SHIFT <= 32
-                    && row[$n - 1] == 0
-            });
-        };
-    }
-    for_each_cdf_row_len!(go);
-    valid
+pub(super) fn cdf_store_valid(store: &[u16], bounds: &super::layout::RowLenBounds) -> bool {
+    bounds.windows(2).enumerate().all(|(i, b)| {
+        let n = super::layout::MIN_ROW_LEN + i;
+        store[b[0]..b[1]].chunks_exact(n).all(|row| {
+            let p = &row[..n - 2];
+            p.is_sorted()
+                && u32::from(p[n - 3]) <= CDF_PROB_SCALE
+                && row[n - 2] >> CDF_COUNT_SHIFT <= 32
+                && row[n - 1] == 0
+        })
+    })
 }

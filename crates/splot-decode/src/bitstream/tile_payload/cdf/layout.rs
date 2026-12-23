@@ -59,15 +59,22 @@ pub(super) const fn cdf_layout<const E: usize>(shapes: [(usize, usize); E]) -> C
     }
 }
 
-/// Whether each entry of a store is a row's adaptation state.
-pub(super) const fn state_entries<const LEN: usize>(bounds: &RowLenBounds) -> [bool; LEN] {
-    let (mut state, mut len, mut end) = ([false; LEN], MIN_ROW_LEN, 0);
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Entry {
+    Probability,
+    Count,
+    End,
+}
+
+pub(super) const fn entries<const LEN: usize>(bounds: &RowLenBounds) -> [Entry; LEN] {
+    let (mut state, mut len, mut end) = ([Entry::Probability; LEN], MIN_ROW_LEN, 0);
     while end < LEN {
         while end == bounds[len + 1 - MIN_ROW_LEN] {
             len += 1;
         }
         end += len;
-        state[end - 2] = true;
+        state[end - 2] = Entry::Count;
+        state[end - 1] = Entry::End;
     }
     state
 }
@@ -80,48 +87,6 @@ pub(super) const fn set_rows(store: &mut [u16], span: RowSpan, rows: &[u16]) {
         .0
         .copy_from_slice(rows);
 }
-
-pub(super) fn rows_of_len<'a, const N: usize>(
-    store: &'a [u16],
-    bounds: &RowLenBounds,
-) -> &'a [[u16; N]] {
-    store[bounds[N - MIN_ROW_LEN]..bounds[N + 1 - MIN_ROW_LEN]]
-        .as_chunks()
-        .0
-}
-
-pub(super) fn rows_of_len_mut<'a, const N: usize>(
-    store: &'a mut [u16],
-    bounds: &RowLenBounds,
-) -> &'a mut [[u16; N]] {
-    store[bounds[N - MIN_ROW_LEN]..bounds[N + 1 - MIN_ROW_LEN]]
-        .as_chunks_mut()
-        .0
-}
-
-macro_rules! for_each_cdf_row_len {
-    ($v:ident) => {
-        $v!(3);
-        $v!(4);
-        $v!(5);
-        $v!(6);
-        $v!(7);
-        $v!(8);
-        $v!(9);
-    };
-}
-
-const _: () = {
-    let mut visited = 0;
-    macro_rules! count {
-        ($len:literal) => {
-            assert!(MIN_ROW_LEN <= $len && $len <= MAX_ROW_LEN);
-            visited += 1;
-        };
-    }
-    for_each_cdf_row_len!(count);
-    assert!(visited == ROW_LENS);
-};
 
 macro_rules! cdf_rows_type {
     ($len:tt;) => { [u16; $len] };
@@ -161,8 +126,24 @@ macro_rules! cdf_rows {
             $($sub_vis $sub: $sub_ty,)*
         }
         impl $name {
-            const BOUNDS: $crate::bitstream::tile_payload::cdf::layout::RowLenBounds = $element::LAYOUT.bounds;
-            const STATE: [bool; $element::LAYOUT.len] = $crate::bitstream::tile_payload::cdf::layout::state_entries(&Self::BOUNDS);
+            const ENTRIES: [$crate::bitstream::tile_payload::cdf::layout::Entry; $element::LAYOUT.len] =
+                $crate::bitstream::tile_payload::cdf::layout::entries(&$element::LAYOUT.bounds);
+            pub(in crate::bitstream::tile_payload::cdf) fn average<const EDGE: bool>(&mut self, tile: &Self, index: u32, shift: u8) {
+                $crate::bitstream::tile_payload::cdf::util::average::<EDGE>(&mut self.store, &tile.store, &Self::ENTRIES, index, shift);
+                $(self.$sub.average::<EDGE>(&tile.$sub, index, shift);)*
+            }
+            pub(in crate::bitstream::tile_payload::cdf) fn blend(&mut self, primary: &Self, saved: &Self) {
+                $crate::bitstream::tile_payload::cdf::util::blend_cdf_store(&mut self.store, &primary.store, &saved.store, &Self::ENTRIES);
+                $(self.$sub.blend(&primary.$sub, &saved.$sub);)*
+            }
+            pub(in crate::bitstream::tile_payload::cdf) fn scale_counts_for_frame_end_update(&mut self) {
+                $crate::bitstream::tile_payload::cdf::util::scale_cdf_store(&mut self.store, &Self::ENTRIES);
+                $(self.$sub.scale_counts_for_frame_end_update();)*
+            }
+            #[cfg(any(debug_assertions, fuzzing, test))]
+            pub(crate) fn rows_valid(&self) -> bool {
+                $crate::bitstream::tile_payload::cdf::util::cdf_store_valid(&self.store, &$element::LAYOUT.bounds) $(&& self.$sub.rows_valid())*
+            }
             pub(crate) const fn from_defaults($($arg: $arg_ty),*) -> Self {
                 let mut store = [0; $element::LAYOUT.len];
                 $(
@@ -192,22 +173,17 @@ mod tests {
     #[test]
     fn layout_groups_rows_by_length_in_declaration_order() {
         let layout = cdf_layout([(4, 2), (3, 5), (9, 1), (4, 1)]);
-        let offsets = layout.spans.map(|span| span.offset);
-        assert_eq!(offsets, [15, 0, 27, 23]);
+        assert_eq!(layout.spans.map(|s| s.offset), [15, 0, 27, 23]);
         assert_eq!(layout.bounds, [0, 15, 27, 27, 27, 27, 27, 36]);
         assert_eq!(layout.len, 36);
-        let state = state_entries::<36>(&layout.bounds);
+        let state = entries::<36>(&layout.bounds);
         let rows = [1, 4, 7, 10, 13, 17, 21, 25, 34];
-        assert!((0..36).all(|entry| state[entry] == rows.contains(&entry)));
-
+        for (i, &kind) in state.iter().enumerate() {
+            assert_eq!(kind == Entry::Count, rows.contains(&i));
+            assert_eq!(kind == Entry::End, i > 0 && rows.contains(&(i - 1)));
+        }
         let mut store: [u16; 36] = core::array::from_fn(|entry| entry as u16);
-        let fours: &[[u16; 4]] = rows_of_len(&store, &layout.bounds);
-        assert_eq!(
-            fours,
-            [[15, 16, 17, 18], [19, 20, 21, 22], [23, 24, 25, 26]]
-        );
         set_rows(&mut store, layout.spans[3], &[1, 2, 3, 4]);
         assert_eq!(store[23..27], [1, 2, 3, 4]);
-        assert_eq!(rows_of_len_mut::<9>(&mut store, &layout.bounds).len(), 1);
     }
 }
