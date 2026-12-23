@@ -104,6 +104,10 @@ impl Slots {
             .min_by_key(|c| c.cost)
     }
 
+    /// Prices `pred` and offers it to `slot` and `second`; returns its raw
+    /// and its scaled cost. A candidate whose SATD alone is no less than the
+    /// last of these slots and than `also`, a cost that the caller compares
+    /// with, cannot win: it is not priced and costs `u64::MAX`.
     #[inline(never)]
     fn push_inter(
         #[cfg(feature = "search-observer")] work: &crate::study::Worker,
@@ -111,11 +115,15 @@ impl Slots {
         second: Option<&mut Option<ScoredCandidate>>,
         (syntax, motion, leaf, rate_scale): (&mut IntraTileSyntax, &MotionSearch, &LeafBlock, u64),
         pred: InterPrediction,
-        satd: u64,
+        (satd, also): (u64, u64),
         fallback_bits: u32,
     ) -> crate::tile_writer::Result<(u64, u64)> {
         #[cfg(feature = "search-observer")]
         work.choice(Stage::Generated, LeafChoice::inter(pred));
+        let last = second.as_deref().unwrap_or(slot);
+        if satd >= also && last.is_some_and(|last| satd >= last.cost) {
+            return Ok((u64::MAX, u64::MAX));
+        }
         let bits = price_inter_bits(syntax, leaf, pred, fallback_bits)?;
         let rate_cost = motion.bits_cost(bits);
         let raw_cost = satd.saturating_add(rate_cost);
@@ -387,7 +395,7 @@ fn inter_shortlist(
                 Some(&mut slots.second_mvp),
                 (syntax, motion, leaf, rate_scale),
                 pred,
-                satd,
+                (satd, 0),
                 2 + drl as u32,
             )?;
             if satd == 0 {
@@ -471,7 +479,7 @@ fn inter_shortlist(
                 Some(&mut slots.second_mvp),
                 (syntax, motion, leaf, rate_scale),
                 pred,
-                satd,
+                (satd, best_single.map_or(u64::MAX, |(.., cost)| cost)),
                 3 + drl as u32 + rf as u32,
             )?;
             best_single_satd = best_single_satd.min(satd);
@@ -496,7 +504,7 @@ fn inter_shortlist(
                 Some(&mut slots.second_mvp),
                 (syntax, motion, leaf, rate_scale),
                 pred,
-                satd,
+                (satd, best_single.map_or(u64::MAX, |(.., cost)| cost)),
                 4 + rf as u32,
             )?;
             best_single_satd = best_single_satd.min(satd);
@@ -554,11 +562,10 @@ fn inter_shortlist(
                 best_new_bits = Some((sink.bits, drl, snapped));
             }
         }
-        if let Some((_, drl, snapped)) = best_new_bits {
+        if let Some((bits, drl, snapped)) = best_new_bits {
             let modes = single_inter_modes(rf, InterMode::New, drl, snapped);
             let pred = InterPrediction::Single(modes);
             let satd = eval_single_satd(syntax, rf, snapped)?;
-            let bits = price_inter_bits(syntax, leaf, pred, 5 + rf as u32)?;
             let raw_cost = satd.saturating_add(motion.bits_cost(bits));
             let cost = satd.saturating_add(rate_scale * motion.bits_cost(bits));
             best_single_satd = best_single_satd.min(satd);
@@ -605,7 +612,7 @@ fn inter_shortlist(
                     Some(&mut slots.second_mvp),
                     (syntax, motion, leaf, rate_scale),
                     pred,
-                    satd,
+                    (satd, 0),
                     4 + drl as u32,
                 )?;
             }
@@ -642,7 +649,7 @@ fn inter_shortlist(
                     Some(&mut slots.second_new),
                     (syntax, motion, leaf, rate_scale),
                     wpred,
-                    satd,
+                    (satd, 0),
                     6,
                 )?;
             }
@@ -676,7 +683,7 @@ fn inter_shortlist(
                         Some(&mut slots.second_new),
                         (syntax, motion, leaf, rate_scale),
                         pred,
-                        satd,
+                        (satd, 0),
                         6,
                     )?;
                 }
@@ -745,7 +752,7 @@ fn inter_shortlist(
                     None,
                     (syntax, motion, leaf, rate_scale),
                     pred,
-                    satd,
+                    (satd, 0),
                     6,
                 )?;
                 Ok(())
@@ -842,7 +849,7 @@ fn inter_shortlist(
                         None,
                         (syntax, motion, leaf, rate_scale),
                         pred,
-                        satd,
+                        (satd, 0),
                         7,
                     )?;
                 }

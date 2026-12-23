@@ -213,6 +213,11 @@ const TILE_SIZES: ValueShape = ValueShape::List(&integer(1, U32_MAX, "superblock
 /// The tile layout variants and their inputs.
 pub const TILE_LAYOUTS: &[VariantDescription] = &[
     variant(
+        "auto",
+        &[],
+        "Use one tile. With auto_tiles, use up to four tiles that depend on the frame size.",
+    ),
+    variant(
         "uniform",
         options! {
             cols_log2, Setting, TILE_LOG2, "Set the number of tile columns.";

@@ -565,6 +565,9 @@ fn refinement_keeps_partition_trials_separate_and_counts_final_syntax_once() {
                 .sum::<u64>();
             assert_eq!(extra.get(Metric::Refined), written);
             assert!(extra.get(Metric::Changed) <= written);
+            let searched = extra.choices[Stage::Selected as usize].iter().sum::<u64>();
+            let key = report.setup.role == crate::preset::FrameKind::Key;
+            assert_eq!(searched, if key { written } else { 0 });
             let outcomes = [
                 Metric::RankUnsupported,
                 Metric::RankPruned,
@@ -588,5 +591,23 @@ fn refinement_keeps_partition_trials_separate_and_counts_final_syntax_once() {
             recoded += extra.get(Metric::RecodeTrial);
         }
         assert!(recoded > 0);
+    }
+}
+
+/// The refinement tries no transform partition of an inter leaf without a
+/// coded residual, so it codes such a leaf again at most once.
+#[test]
+fn refinement_stops_at_leaves_without_a_residual() {
+    let mut cfg = config();
+    cfg.rate_control = RateControlMode::ConstantQp { qp: 255 };
+    cfg.preset_overrides = vec![("leaf_refine".into(), "true".into())];
+    let (_, study, _) = run(&cfg, Some(Scope::Observe), 1, false);
+    let study = study.unwrap();
+    let extras = study.attempts[1..].iter().map(|a| {
+        let extra = a.work.as_deref().unwrap().refinement.as_deref().unwrap();
+        (extra.get(Metric::RecodeTrial), extra.get(Metric::Refined))
+    });
+    for (recoded, refined) in extras {
+        assert!(recoded <= refined);
     }
 }

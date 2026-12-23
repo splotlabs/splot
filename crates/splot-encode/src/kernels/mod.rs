@@ -381,21 +381,6 @@ impl LaneMask for i32 {
     const ALL: Self = !0;
 }
 
-/// All bits set in the low `valid` of `N` lanes and clear above.
-#[expect(
-    clippy::inline_always,
-    reason = "single table load in the caller's target-feature scope"
-)]
-#[inline(always)]
-fn low_lanes<T: LaneMask, const N: usize>(valid: usize) -> [T; N] {
-    let table = const { [[T::ALL; N], [T::ZERO; N]] };
-    let flat = table.as_flattened();
-    let start = N - valid.min(N);
-    let mut out = [T::ZERO; N];
-    out.copy_from_slice(&flat[start..start + N]);
-    out
-}
-
 /// The final group of `N` values of a row that the whole groups before it do
 /// not cover: the row's last `N` values, overlapping the group before, or for
 /// a row shorter than `N`, `pad` with the row copied into its top lanes.
@@ -875,10 +860,8 @@ define_encoder_kernels! {
     fn column_hashes(rows: [&[u32]; hash::HASH_SIDE], out: &mut [u32])
         => (hash::column_hashes_scalar, hash::column_hashes_simd);
 
-    /// One chroma row of the luma rows above, at and below it, down-sampled
-    /// by the CfL taps `weights` ([`cfl::downsample_simd`]).
-    fn cfl_downsample(weights: &[[i32; 3]; 3], rows: [&[u16]; 3], out: &mut [i32])
-        => (cfl::downsample_scalar, cfl::downsample_simd);
+    /// Least-squares residuals of the three CfL filters over both chroma planes.
+    fn cfl_costs(frame: &crate::frame::SourceFrame) -> [u128; 3] => (cfl::costs_scalar, cfl::costs);
 
     /// One TCQ trellis step: adds the branch metrics of every state to its
     /// path cost and keeps the cheaper branch into each next state
