@@ -603,10 +603,15 @@ fn report_names_the_planned_slot_even_with_default_cdfs() {
 
 #[test]
 fn refinement_keeps_partition_trials_separate_and_counts_final_syntax_once() {
-    let mut cfg = config();
-    cfg.preset_overrides = vec![("leaf_refine".into(), "true".into())];
-    let (expected, _, trace) = run(&cfg, None, 1, true);
-    for (scope, threads) in [(Scope::Observe, 1_usize), (Scope::Candidate, 4)] {
+    for (scope, threads, gate) in [
+        (Scope::Observe, 1_usize, "0"),
+        (Scope::Candidate, 4, "0"),
+        (Scope::Observe, 1, "255"),
+    ] {
+        let mut cfg = config();
+        let overrides = [("leaf_refine", "true"), ("intra_gate", gate)];
+        cfg.preset_overrides = overrides.map(|(k, v)| (k.into(), v.into())).to_vec();
+        let (expected, _, trace) = run(&cfg, None, 1, true);
         cfg.threads = ThreadCount::from(threads);
         let (packets, study, observed) = run(&cfg, Some(scope), 3, true);
         assert_eq!(expected, packets);
@@ -625,7 +630,8 @@ fn refinement_keeps_partition_trials_separate_and_counts_final_syntax_once() {
             assert!(extra.get(Metric::Changed) <= written);
             let searched = extra.choices[Stage::Selected as usize].iter().sum::<u64>();
             let key = report.setup.role == crate::preset::FrameKind::Key;
-            assert_eq!(searched, if key { written } else { 0 });
+            let full = key || gate == "255";
+            assert_eq!(searched, if full { written } else { 0 });
             let outcomes = [
                 Metric::RankUnsupported,
                 Metric::RankPruned,

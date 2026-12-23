@@ -220,7 +220,7 @@ test_fns! {
             let (r0, r1) = (flat_fmt(fmt, 8, 8, (40, 90, 120)), flat_fmt(fmt, 8, 8, (80, 110, 140)));
             let mut work = ws_fmt(fmt, 8, 8);
             let params = comp([&r0, &r1], rc(0, 0, 8, 8), [Z; 2], IF::EightTapSharp, def).with_optflow(Some([1, -1]), None);
-            assert_eq!(refined(&CurrentFrameSurface::Frame(&mut work), params).temporal_mvs_at_luma_offset(0, 0), Ok([Z; 2]));
+            assert_eq!(splot_core::with_simd!(crate::test_support::test_backend(), simd => refined(&CurrentFrameSurface::Frame(&mut work), params).temporal_mvs_at_luma_offset(simd, 0, 0)), Ok([Z; 2]));
             eq_flat(&run(work, params), (60, 100, 130));
         }
         let [r0, r1] = shifted_refs(32, 32);
@@ -238,7 +238,7 @@ test_fns! {
             (mkr(&r0, &r1).with_refinemv_search(false), [Z; 2]),
             (mkr(&fl, &fl).with_switchable_refinemv(true), [mv(-16, -16), mv(16, 16)]),
         ] {
-            assert_eq!(refined(&CurrentFrameSurface::Frame(&mut work), params).temporal_mvs_at_luma_offset(0, 0), Ok(exp));
+            assert_eq!(splot_core::with_simd!(crate::test_support::test_backend(), simd => refined(&CurrentFrameSurface::Frame(&mut work), params).temporal_mvs_at_luma_offset(simd, 0, 0)), Ok(exp));
         }
     }
 

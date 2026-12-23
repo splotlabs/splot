@@ -181,6 +181,11 @@ test_fns! {
         let mut pf = ProjectedTemporalMotionField::default();
         assert!(matches!(pf.reset(2, usize::MAX), Err(crate::DecodeError::Reconstruction { source: splot_recon::ReconError::WorkspaceAllocationFailed { plane: splot_recon::PlaneId::Y, context: "inter projected temporal motion field" } })));
 
+        for (pair, first) in [([1, 3], 1), ([3, 1], 0), ([5, 8], 1), ([8, 5], 0),
+                              ([4, 5], 0), ([3, 4], 0), ([i32::MAX as u32, u32::MAX], 0)] {
+            let hints = pair.map(Some);
+            assert_eq!(tmv_refs(4, hints, &hints).still(), [first, 0, 0, 1 - first, 0, 0]);
+        }
         for value in -REFMVS_LIMIT - 2..=REFMVS_LIMIT + 2 {
             let pair = [mv(value, -value), mv(value / 3, 5 - value)];
             for (hints, lists) in [([Some(2), Some(6)], [0, 1]), ([Some(6), Some(2)], [1, 0]), ([Some(2), None], [0, 0]), ([None, Some(6)], [1, 1]), ([None, None], [2, 2])] {
