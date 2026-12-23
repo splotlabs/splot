@@ -165,6 +165,22 @@ fn filtering_removes_noise_along_the_motion() {
     }
 }
 
+#[test]
+fn a_color_cut_at_constant_luma_keeps_the_key_frame_colors() {
+    let config = Config::new(64, 64);
+    let make = |i| {
+        let u = if i == 0 { 64 } else { 192 };
+        let planes = [vec![128; 4096], vec![u; 1024], vec![256 - u; 1024]];
+        SourceFrame::new(&config, u64::from(i), planes).unwrap()
+    };
+    let cut = clip(&config, 2, make, None);
+    let key = plan(0, FrameType::Key);
+    assert_eq!(
+        cut.filter(&key, 80, 1, None).unwrap().planes(),
+        cut.frames[0].planes()
+    );
+}
+
 /// The filter reads the nearest frames first, both sides of a base frame
 /// and only later frames of a key frame; a frame without noise reads one
 /// neighbour per side.
