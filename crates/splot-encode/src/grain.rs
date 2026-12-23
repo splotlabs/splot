@@ -398,63 +398,112 @@ fn model_shape(lag: u8, points: [bool; 3], modes: GrainModes) -> FilmGrainModel 
     model
 }
 
-/// Fits a least-squares plane `(mean, slope_x, slope_y)` to a `block_w x
-/// block_h` block read via `at`.
-fn fit_plane(block_w: usize, block_h: usize, at: impl Fn(usize, usize) -> f64) -> (f64, f64, f64) {
-    let count = (block_w * block_h) as f64;
-    let center = |side: usize| (side as f64 - 1.0) / 2.0;
-    let (center_x, center_y) = (center(block_w), center(block_h));
-    let moment = |side: usize| count * (side * side - 1) as f64 / 12.0;
-    let (moment_x, moment_y) = (moment(block_w), moment(block_h));
-    let (mut sum, mut sum_x, mut sum_y) = (0.0, 0.0, 0.0);
-    for y in 0..block_h {
-        for x in 0..block_w {
-            let value = at(x, y);
-            sum += value;
-            sum_x += (x as f64 - center_x) * value;
-            sum_y += (y as f64 - center_y) * value;
-        }
-    }
-    (sum / count, sum_x / moment_x, sum_y / moment_y)
+struct BlockStats {
+    mean: f64,
+    slope: [f64; 2],
+    noise_mean: f64,
+    noise_energy: f64,
+    lap: f64,
+    aniso: f64,
 }
 
-/// Computes the separable 3x3 Laplacian noise estimate and horizontal/vertical
-/// second-difference log anisotropy over a `block_w x block_h` block.
-fn block_lap_aniso(block_w: usize, block_h: usize, at: impl Fn(usize, usize) -> f64) -> (f64, f64) {
-    let (mut lap_e, mut dh_e, mut dv_e) = (0.0, 0.0, 0.0);
-    for y in 1..block_h - 1 {
-        for x in 1..block_w - 1 {
-            let v = at(x - 1, y - 1) - 2.0 * at(x, y - 1) + at(x + 1, y - 1) - 2.0 * at(x - 1, y)
-                + 4.0 * at(x, y)
-                - 2.0 * at(x + 1, y)
-                + at(x - 1, y + 1)
-                - 2.0 * at(x, y + 1)
-                + at(x + 1, y + 1);
-            lap_e += v * v;
+/// All blocks have sides 8 or 16. The Laplacian is the vertical second
+/// difference of the horizontal second difference. Removing the mean
+/// leaves these integer differences unchanged, even for signed residuals.
+/// The maximum absolute mixed difference for signed residuals is 16 × 1023.
+/// Square in pairs of i32 and widen before adding across rows. The block area
+/// is a power of two, so centering the energy after accumulation is exact.
+#[inline(always)]
+fn block_stats<S: fearless_simd::Simd, T: ReconSample>(
+    simd: S,
+    samples: &[T],
+    original: Option<&[T]>,
+    stride: usize,
+    (w, h): (usize, usize),
+) -> BlockStats {
+    use fearless_simd::{SimdBase as _, SimdInt as _, SimdIntWiden as _, i16x16, i32x8, u64x4};
+    let ([sum, sx, sy], [signal, energy], [lap_e, dh_e, dv_e]) = {
+        let interior = i16x16::load_array(
+            simd,
+            core::array::from_fn(|i| if i > 16 - w && i < 15 { -1 } else { 0 }),
+        );
+        let dx = i16x16::load_array(simd, core::array::from_fn(|i| (2 * i + w) as i16 - 31));
+        let zero = i16x16::splat(simd, 0);
+        let (mut cols, mut noise) = (zero, zero);
+        let (mut vertical, mut power) = (i32x8::splat(simd, 0), i32x8::splat(simd, 0));
+        let (mut lap, mut dh, mut dv) = (
+            u64x4::splat(simd, 0),
+            u64x4::splat(simd, 0),
+            u64x4::splat(simd, 0),
+        );
+        let (mut first, mut second) = ((zero, zero), (zero, zero));
+        let square = {
+            #[inline(always)]
+            |d: i16x16<_>| {
+                d.pairwise_dot_product(d)
+                    .cast_unsigned()
+                    .pairwise_widening_add()
+            }
+        };
+        for y in 0..h {
+            let at = y * stride;
+            let load = {
+                #[inline(always)]
+                |s: &[T]| crate::kernels::load_last16(simd, &s[at..at + w]).cast_signed()
+            };
+            let row = load(samples);
+            let d = original.map_or(row, |s| load(s) - row);
+            cols += row;
+            noise += d;
+            power += d.pairwise_dot_product(d);
+            vertical +=
+                row.pairwise_dot_product(i16x16::splat(simd, (2 * y + 1) as i16 - h as i16));
+            let x = (d.rotate_elements_left::<1>() + d.rotate_elements_right::<1>() - (d + d))
+                & interior;
+            dh += square(x);
+            if y >= 2 {
+                dv += square(first.0 + d - (second.0 + second.0));
+                lap += square(first.1 + x - (second.1 + second.1));
+            }
+            first = second;
+            second = (d, x);
         }
-    }
-    for y in 0..block_h {
-        for x in 1..block_w - 1 {
-            let v = at(x - 1, y) - 2.0 * at(x, y) + at(x + 1, y);
-            dh_e += v * v;
-        }
-    }
-    for y in 1..block_h - 1 {
-        for x in 0..block_w {
-            let v = at(x, y - 1) - 2.0 * at(x, y) + at(x, y + 1);
-            dv_e += v * v;
-        }
-    }
-    let lap_n = ((block_w - 2) * (block_h - 2)) as f64;
-    let lap = (lap_e / lap_n).sqrt() / 6.0;
-    let dh = (dh_e / ((block_h * (block_w - 2)) as f64 * 6.0)).sqrt();
-    let dv = (dv_e / (((block_h - 2) * block_w) as f64 * 6.0)).sqrt();
+        let total = {
+            #[inline(always)]
+            |v: i16x16<_>| f64::from(v.pairwise_widening_add().reduce_sum())
+        };
+        (
+            [
+                total(cols),
+                f64::from(cols.pairwise_dot_product(dx).reduce_sum()),
+                f64::from(vertical.reduce_sum()),
+            ],
+            [total(noise), f64::from(power.reduce_sum())],
+            [
+                lap.reduce_sum() as f64,
+                dh.reduce_sum() as f64,
+                dv.reduce_sum() as f64,
+            ],
+        )
+    };
+    let count = (w * h) as f64;
+    let moment = |side: usize| count * (side * side - 1) as f64 / 12.0;
+    let lap = (lap_e / ((w - 2) * (h - 2)) as f64).sqrt() / 6.0;
+    let dh = (dh_e / ((h * (w - 2)) as f64 * 6.0)).sqrt();
+    let dv = (dv_e / (((h - 2) * w) as f64 * 6.0)).sqrt();
     let aniso = if dh > 0.0 && dv > 0.0 {
         (dh / dv).ln()
     } else {
         0.0
     };
-    (lap, aniso)
+    BlockStats {
+        mean: sum / count,
+        slope: [(sx * 0.5) / moment(w), (sy * 0.5) / moment(h)],
+        noise_mean: signal / count,
+        noise_energy: energy - signal * signal / count,
+        lap,
+        aniso,
+    }
 }
 
 /// Divides each flat block's residual samples by its block standard deviation.
@@ -499,19 +548,21 @@ fn plane_noises<T: ReconSample>(
             ),
             None => ((BLOCK, BLOCK), None),
         };
-        noises.push(match original {
-            Some(original) => {
-                plane_noise_residual(original[plane].0, samples, width, block, grid, unit, luma)
-            }
-            None => plane_noise(samples, width, block, grid, unit, luma),
-        });
+        let mode = original.map_or(Detrend::Plane, |src| Detrend::Difference(src[plane].0));
+        noises.push(plane_noise(samples, width, block, grid, unit, luma, mode));
     }
     Ok(noises)
 }
 
-/// The block noise of a plane of row length `width`: each `block` of the
-/// `grid` minus its least-squares plane, with the flat blocks marked; a
-/// chroma plane passes the `luma` blocks.
+#[derive(Clone, Copy)]
+enum Detrend<'a, T> {
+    Plane,
+    Difference(&'a [T]),
+    Mean,
+}
+
+/// Fit a plane for the decoded samples. The noise is either its fitting
+/// error, the original minus those samples, or a centered calibration signal.
 fn plane_noise<T: ReconSample>(
     samples: &[T],
     width: usize,
@@ -519,173 +570,90 @@ fn plane_noise<T: ReconSample>(
     grid: (usize, usize),
     unit: f64,
     luma: Option<&[Block]>,
+    mode: Detrend<'_, T>,
 ) -> PlaneNoise {
-    let (block_w, block_h) = block;
+    use fearless_simd::{Bytes as _, Simd as _, SimdBase as _, f64x4};
+    let (w, h) = block;
     let (cols, rows) = grid;
-    let count = (block_w * block_h) as f64;
-    let (center_x, center_y) = ((block_w as f64 - 1.0) / 2.0, (block_h as f64 - 1.0) / 2.0);
+    let (cx, cy) = ((w - 1) as f64 / 2.0, (h - 1) as f64 / 2.0);
+    let count = (w * h) as f64;
+    let fit = matches!(mode, Detrend::Plane);
+    let dof = count - if fit { 3.0 } else { 1.0 };
     let mut residual = vec![0.0f32; samples.len()];
     let mut blocks = Vec::with_capacity(cols * rows);
-    for top in (0..rows).map(|row| row * block_h) {
-        for left in (0..cols).map(|col| col * block_w) {
-            let at = |x: usize, y: usize| f64::from(samples[(top + y) * width + left + x].to_u16());
-            let (mean, slope_x, slope_y) = fit_plane(block_w, block_h, at);
-            let mut energy = 0.0;
-            for y in 0..block_h {
-                for x in 0..block_w {
-                    let value = at(x, y)
-                        - mean
-                        - slope_x * (x as f64 - center_x)
-                        - slope_y * (y as f64 - center_y);
-                    residual[(top + y) * width + left + x] = value as f32;
-                    energy += value * value;
+    let original = match mode {
+        Detrend::Difference(s) => Some(s),
+        _ => None,
+    };
+    let mut denoised = original.map(|_| Vec::with_capacity(cols * rows));
+    crate::kernels::encode_simd!(simd => {
+        for top in (0..rows).map(|row| row * h) {
+            for left in (0..cols).map(|col| col * w) {
+                let base = top * width + left;
+                let stats = block_stats(
+                    simd,
+                    &samples[base..],
+                    original.map(|s| &s[base..]),
+                    width,
+                    block,
+                );
+                let [sx, sy] = stats.slope;
+                let dx = core::array::from_fn::<_, 4, _>(|i| {
+                    f64x4::load_array(
+                        simd,
+                        core::array::from_fn(|j| sx * ((i * 4 + j) as f64 - cx)),
+                    )
+                });
+                let mut energy = 0.0;
+                for y in 0..h {
+                    let dy = sy * (y as f64 - cy);
+                    for x in (0..w).step_by(8) {
+                        let at = base + y * width + x;
+                        let load = {
+                            #[inline(always)]
+                            |s: &[T]| {
+                                let words = crate::kernels::load_as_u32(simd, &s[at..]);
+                                let (lo, hi) =
+                                    simd.widen_f32x8(simd.cvt_f32_i32x8(words.bitcast()));
+                                [lo, hi]
+                            }
+                        };
+                        let values = load(samples);
+                        let source = original.map(load);
+                        let [lo, hi] = [0, 1].map(|i| {
+                            let v = values[i];
+                            if matches!(mode, Detrend::Mean) {
+                                return v - stats.noise_mean;
+                            }
+                            let error = v - stats.mean - dx[x / 4 + i] - dy;
+                            for square in (error * error).to_array() {
+                                energy += square;
+                            }
+                            source.map_or(error, |s| s[i] - v - stats.noise_mean)
+                        });
+                        simd.narrow_f64x4(lo, hi)
+                            .store_slice(&mut residual[at..at + 8]);
+                    }
                 }
+                if let Some(sigmas) = &mut denoised {
+                    sigmas.push((energy / (count - 3.0)).sqrt());
+                }
+                if !fit {
+                    energy = stats.noise_energy;
+                }
+                blocks.push(Block {
+                    mean: stats.mean / unit,
+                    sigma: (energy / dof).sqrt(),
+                    lap: stats.lap,
+                    aniso: stats.aniso,
+                    flat: false,
+                });
             }
-            let (lap, aniso) = block_lap_aniso(block_w, block_h, at);
-            blocks.push(Block {
-                mean: mean / unit,
-                sigma: (energy / (count - 3.0)).sqrt(),
-                lap,
-                aniso,
-                flat: false,
-            });
         }
-    }
-    let lap_n = ((block_w - 2) * (block_h - 2)) as f64;
-    mark_flat(&mut blocks, count - 3.0, lap_n, luma, None);
-    normalize_flat_residuals(&mut residual, &blocks, width, block, cols);
-    PlaneNoise {
-        width,
-        block,
-        cols,
-        blocks,
-        residual,
-    }
-}
-
-/// Block noise extracted directly from `source - denoised`, using `denoised`
-/// as the intensity bin signal and gating flat blocks by the denoised plane's
-/// own plane-fit residual so edge leakage is excluded.
-#[cold]
-#[inline(never)]
-fn plane_noise_residual<T: ReconSample>(
-    source: &[T],
-    denoised: &[T],
-    width: usize,
-    block: (usize, usize),
-    grid: (usize, usize),
-    unit: f64,
-    luma: Option<&[Block]>,
-) -> PlaneNoise {
-    let (block_w, block_h) = block;
-    let (cols, rows) = grid;
-    let count = (block_w * block_h) as f64;
-    let (center_x, center_y) = ((block_w as f64 - 1.0) / 2.0, (block_h as f64 - 1.0) / 2.0);
-    let mut residual = vec![0.0f32; denoised.len()];
-    let mut blocks = Vec::with_capacity(cols * rows);
-    let mut denoised_sigmas = Vec::with_capacity(cols * rows);
-    for top in (0..rows).map(|row| row * block_h) {
-        for left in (0..cols).map(|col| col * block_w) {
-            let value = |plane: &[T], index: usize| f64::from(plane[index].to_u16());
-            let at_d = |x: usize, y: usize| value(denoised, (top + y) * width + left + x);
-            let (mean_d, slope_x, slope_y) = fit_plane(block_w, block_h, at_d);
-            let mut denoised_e = 0.0;
-            let mut r_sum = 0.0;
-            for y in 0..block_h {
-                for x in 0..block_w {
-                    let idx = (top + y) * width + left + x;
-                    let dv = value(denoised, idx);
-                    let d_res = dv
-                        - mean_d
-                        - slope_x * (x as f64 - center_x)
-                        - slope_y * (y as f64 - center_y);
-                    denoised_e += d_res * d_res;
-                    r_sum += value(source, idx) - dv;
-                }
-            }
-            denoised_sigmas.push((denoised_e / (count - 3.0)).sqrt());
-            let r_mean = r_sum / count;
-            let mut energy = 0.0;
-            for y in 0..block_h {
-                for x in 0..block_w {
-                    let idx = (top + y) * width + left + x;
-                    let noise = value(source, idx) - value(denoised, idx) - r_mean;
-                    residual[idx] = noise as f32;
-                    energy += noise * noise;
-                }
-            }
-            let at_r = |x: usize, y: usize| f64::from(residual[(top + y) * width + left + x]);
-            let (lap, aniso) = block_lap_aniso(block_w, block_h, at_r);
-            blocks.push(Block {
-                mean: mean_d / unit,
-                sigma: (energy / (count - 1.0)).sqrt(),
-                lap,
-                aniso,
-                flat: false,
-            });
-        }
-    }
-    let lap_n = ((block_w - 2) * (block_h - 2)) as f64;
-    let eligible = denoised_flat_mask(&denoised_sigmas, unit);
-    mark_flat(&mut blocks, count - 1.0, lap_n, luma, Some(&eligible));
-    normalize_flat_residuals(&mut residual, &blocks, width, block, cols);
-    PlaneNoise {
-        width,
-        block,
-        cols,
-        blocks,
-        residual,
-    }
-}
-
-/// Block noise of a flat calibration synthesis without plane subtraction
-/// (1-DOF block mean removed), matching [`plane_noise_residual`].
-#[cold]
-#[inline(never)]
-fn plane_noise_direct(
-    samples: &[u16],
-    width: usize,
-    block: (usize, usize),
-    grid: (usize, usize),
-    unit: f64,
-    luma: Option<&[Block]>,
-) -> PlaneNoise {
-    let (block_w, block_h) = block;
-    let (cols, rows) = grid;
-    let count = (block_w * block_h) as f64;
-    let mut residual = vec![0.0f32; samples.len()];
-    let mut blocks = Vec::with_capacity(cols * rows);
-    for top in (0..rows).map(|row| row * block_h) {
-        for left in (0..cols).map(|col| col * block_w) {
-            let mut sum = 0.0;
-            for y in 0..block_h {
-                for x in 0..block_w {
-                    sum += f64::from(samples[(top + y) * width + left + x]);
-                }
-            }
-            let mean = sum / count;
-            let mut energy = 0.0;
-            for y in 0..block_h {
-                for x in 0..block_w {
-                    let idx = (top + y) * width + left + x;
-                    let value = f64::from(samples[idx]) - mean;
-                    residual[idx] = value as f32;
-                    energy += value * value;
-                }
-            }
-            let at_r = |x: usize, y: usize| f64::from(residual[(top + y) * width + left + x]);
-            let (lap, aniso) = block_lap_aniso(block_w, block_h, at_r);
-            blocks.push(Block {
-                mean: mean / unit,
-                sigma: (energy / (count - 1.0)).sqrt(),
-                lap,
-                aniso,
-                flat: false,
-            });
-        }
-    }
-    let lap_n = ((block_w - 2) * (block_h - 2)) as f64;
-    mark_flat(&mut blocks, count - 1.0, lap_n, luma, None);
+    });
+    let lap_n = ((w - 2) * (h - 2)) as f64;
+    let eligible = denoised.map(|v| denoised_flat_mask(&v, unit));
+    mark_flat(&mut blocks, dof, lap_n, luma, eligible.as_deref());
     normalize_flat_residuals(&mut residual, &blocks, width, block, cols);
     PlaneNoise {
         width,

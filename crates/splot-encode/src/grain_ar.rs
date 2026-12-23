@@ -18,7 +18,7 @@ use splot_recon::{
     PixelFormat, Plane, PlaneRect, PlaneSize, ReconSample, apply_film_grain_into_with,
 };
 
-use super::{BLOCK, PlaneNoise, plane_noise, plane_noise_direct};
+use super::{BLOCK, Detrend, PlaneNoise, plane_noise};
 use crate::error::{Error, Result, coding};
 use crate::frame::visible_planes;
 
@@ -489,12 +489,20 @@ fn grain_noise(
         };
         let luma = noise.first().map(|luma| luma.blocks.as_slice());
         let block = (BLOCK >> sub_x, BLOCK >> sub_y);
-        let plane = if from_residual {
-            plane_noise_direct(samples, CALIBRATION_SIZE >> sub_x, block, grid, unit, luma)
+        let mode = if from_residual {
+            Detrend::Mean
         } else {
-            plane_noise(samples, CALIBRATION_SIZE >> sub_x, block, grid, unit, luma)
+            Detrend::Plane
         };
-        noise.push(plane);
+        noise.push(plane_noise(
+            samples,
+            CALIBRATION_SIZE >> sub_x,
+            block,
+            grid,
+            unit,
+            luma,
+            mode,
+        ));
     }
     noise
 }
