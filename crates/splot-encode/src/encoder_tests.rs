@@ -681,6 +681,7 @@ impl RateController for Feedback {
 fn custom_rate_controller_gets_each_reference_before_the_next_wave() -> Result<()> {
     let mut config = Config::new(16, 16);
     config.preset = Preset::new(6)?;
+    config.preset_overrides = vec![("reference_layers".into(), "1".into())];
     let control = Feedback::default();
     let requests = Arc::clone(&control.requests);
     let mut encoder = Encoder::with_rate_controller(config.clone(), Box::new(control))?;

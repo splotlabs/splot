@@ -19,6 +19,7 @@ const BUFFER: (u64, u64) = (250, 125);
 fn cbr(padding: bool, threads: usize) -> Config {
     let mut config = Config::new(SIZE.0, SIZE.1);
     config.preset = Preset::new(9).unwrap();
+    config.preset_overrides = tool_overrides(9);
     config.rate_control = RateControlMode::Cbr {
         bitrate_kbps: KBPS as u32,
         buffer_ms: BUFFER.0 as u32,

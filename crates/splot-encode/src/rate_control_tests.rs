@@ -16,7 +16,7 @@ use crate::intra_frame::IntraFrameCoder;
 use crate::lookahead::tests::frame;
 use crate::preset::Preset;
 use crate::test_support::{
-    assert_same_samples, avm_decode, avm_decoder, decode, each_case, raw_bytes,
+    assert_same_samples, avm_decode, avm_decoder, decode, each_case, raw_bytes, tool_overrides,
 };
 
 fn plan(frame_index: u64, frame_type: FrameType, offset: i16) -> FramePlanInfo {
@@ -150,8 +150,8 @@ const SIZE: (u32, u32) = (48, 32);
 const FRAMES: u64 = 30;
 
 /// Thirty frames of a texture panning by two samples a frame, with a new
-/// texture from frame 17, coded at preset 9 (mini-GOPs of 2); the first frame
-/// is black when `black_first` is set.
+/// texture from frame 17, coded at preset 9 (mini-GOPs of 2) with its
+/// [`tool_overrides`]; the first frame is black when `black_first` is set.
 fn encode(rate_control: RateControlMode, black_first: bool) -> Stream {
     encode_overriding(rate_control, black_first, &[])
 }
@@ -165,10 +165,12 @@ fn encode_overriding(
     let mut config = Config::new(SIZE.0, SIZE.1);
     config.preset = Preset::new(9).unwrap();
     config.rate_control = rate_control;
-    config.preset_overrides = overrides
-        .iter()
-        .map(|&(name, value)| (name.to_owned(), value.to_owned()))
-        .collect();
+    config.preset_overrides = tool_overrides(9);
+    config.preset_overrides.extend(
+        overrides
+            .iter()
+            .map(|&(name, value)| (name.to_owned(), value.to_owned())),
+    );
     encode_config(&config, |config, index| {
         let scene = u32::from(index >= 17);
         let mut source = frame(config, index, 2 * index as usize, scene);

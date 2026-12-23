@@ -22,7 +22,7 @@ fn config(width: u32, overrides: &[(&str, &str)]) -> Config {
     config.rate_control = RateControlMode::ConstantQp { qp: 60 };
     config.keyint = NonZeroU32::new(16).unwrap();
     config.threads = ThreadCount::from(1);
-    config.preset_overrides = [("reference_layers", "255")]
+    config.preset_overrides = [("reference_layers", "255"), ("tpl_pyramid", "0")]
         .iter()
         .chain(overrides)
         .map(|&(name, value)| (name.to_owned(), value.to_owned()))

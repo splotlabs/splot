@@ -17,7 +17,7 @@ fn preset_overrides_win_over_tune_and_fast_decode() -> Result<()> {
     let tuned = config.override_preset(config.preset.params())?;
     assert_eq!((tuned.ssim_aq, tuned.max_block_log2), (30, 6));
     config.fast_decode = false;
-    config.preset_overrides = vec![("ssim_aq".into(), "0".into())];
+    config.preset_overrides = vec![("ssim_aq".into(), psnr.ssim_aq.to_string())];
     assert_eq!(config.override_preset(config.preset.params())?, psnr);
     config.fast_decode = true;
     config
@@ -26,7 +26,7 @@ fn preset_overrides_win_over_tune_and_fast_decode() -> Result<()> {
     let row = config.override_preset(config.preset.params())?;
     assert_eq!(
         (row.ssim_aq, row.max_block_log2, row.gdf_candidates),
-        (0, 7, 0)
+        (psnr.ssim_aq, 7, 0)
     );
     Ok(())
 }

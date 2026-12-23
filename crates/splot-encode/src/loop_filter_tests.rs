@@ -23,7 +23,9 @@ use crate::frame::SourceFrame;
 use crate::intra_frame::{IntraFrameCoder, visible_planes};
 use crate::preset::Preset;
 use crate::rd::Lambda;
-use crate::test_support::{assert_same_samples, avm_decode, avm_decoder, decode, raw_bytes};
+use crate::test_support::{
+    assert_same_samples, avm_decode, avm_decoder, decode, raw_bytes, tool_overrides,
+};
 
 /// `(width, height, bit depth, preset, qp)`: both superblock sizes (presets 0
 /// to 6 code 128x128, 9 and 10 code 64x64), odd sizes, and qps where filters pay.
@@ -78,10 +80,12 @@ fn code_with(
 ) -> (Config, CodedFrame) {
     let (width, height, bit_depth, preset, qp) = case;
     let mut config = Config::new(width, height);
-    config.preset_overrides = overrides
-        .iter()
-        .map(|&(field, value)| (field.into(), value.into()))
-        .collect();
+    config.preset_overrides = tool_overrides(preset);
+    config.preset_overrides.extend(
+        overrides
+            .iter()
+            .map(|&(field, value)| (field.into(), value.into())),
+    );
     config.bit_depth = bit_depth;
     config.preset = Preset::new(preset).unwrap();
     config.rate_control = RateControlMode::ConstantQp { qp };
@@ -171,9 +175,9 @@ fn cdef_strengths_cap_the_coded_sets() {
             })
             .collect()
     };
-    let open = sets(&[]);
+    let open = sets(&[("cdef_pairs", "64")]);
     assert!(open.iter().any(|&count| count > 1), "{open:?}");
-    let capped = sets(&[("cdef_strengths", "1")]);
+    let capped = sets(&[("cdef_pairs", "64"), ("cdef_strengths", "1")]);
     assert!(capped.iter().all(|&count| count <= 1), "{capped:?}");
 }
 
@@ -309,10 +313,11 @@ fn ccso_classes_match_the_decoder_output(tiled: bool) {
     }
     config.bit_depth = BitDepth::Ten;
     config.preset = Preset::new(9).unwrap();
-    config.preset_overrides = vec![
+    config.preset_overrides = tool_overrides(9);
+    config.preset_overrides.extend([
         ("wavefront".into(), "false".into()),
         ("rdoq".into(), "true".into()),
-    ];
+    ]);
     let tiles = FrameTiles {
         cols_log2: u8::from(tiled),
         rows_log2: u8::from(tiled),

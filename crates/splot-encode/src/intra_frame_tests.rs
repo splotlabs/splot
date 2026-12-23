@@ -853,8 +853,8 @@ fn dip_trials_streams_decode_to_the_encoder_recon_on_any_thread_count() {
 /// quadrants that both binary partition paths share.
 const DIP_ONE_TRIAL_GOLDEN: u64 = 17_176_758_184_922_839_937;
 
-/// TCQ off codes no TCQ syntax; every row turns TCQ on in key and base
-/// frames only.
+/// TCQ off codes no TCQ syntax; p0 to p7 turn TCQ on in key and base frames
+/// only, p8 to p10 in no frame.
 #[test]
 fn tcq_frames_follow_the_preset() {
     let config = config(16, 16, BitDepth::Eight, 6, 60);
@@ -868,8 +868,12 @@ fn tcq_frames_follow_the_preset() {
         .transform_quant_entropy;
     assert!(!tq.enable_tcq && !tq.choose_tcq_per_frame);
     let base = Levels::by_frame([true, true, false, false]);
-    assert!(PRESETS[..10].iter().all(|params| params.tcq == base));
-    assert_eq!(PRESETS[10].tcq, Levels::all(false));
+    assert!(PRESETS[..8].iter().all(|params| params.tcq == base));
+    assert!(
+        PRESETS[8..]
+            .iter()
+            .all(|params| params.tcq == Levels::all(false))
+    );
 }
 
 #[test]
