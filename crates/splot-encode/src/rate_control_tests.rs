@@ -559,6 +559,11 @@ fn extreme_inputs_do_not_overflow() {
         Vbr::new(100, (30, 0)),
         Err(Error::InvalidFrameRate { .. })
     ));
+    let max = u64::MAX;
+    let vbr = Vbr::new(300, (30, 1)).unwrap().with_first_pass(&[max; 2]);
+    assert_eq!([0, 1, 2].map(|i| vbr.budget(i)), [10_000; 3]);
+    assert_eq!(frame_share(1 << 66, 1 << 62, 3 << 88), MAX_FRAME_BITS / 3);
+    assert_eq!(frame_share(1 << 66, max, u128::from(max)), MAX_FRAME_BITS);
     let controllers: [Box<dyn RateController>; 4] = [
         Box::new(Vbr::new(MAX_BITRATE_KBPS, (1, u32::MAX)).unwrap()),
         Box::new(Vbr::new(1, (u32::MAX, 1)).unwrap()),

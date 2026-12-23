@@ -277,17 +277,22 @@ fn frame_bits(bitrate_kbps: u32, (numerator, denominator): (u32, u32)) -> u64 {
     bits.clamp(1, u128::from(MAX_FRAME_BITS)) as u64
 }
 
-/// A frame [`Vbr`] has given a `base_q_idx`, kept until its size is known.
-#[derive(Debug, Clone, Copy)]
-struct PlannedFrame {
-    frame_index: u64,
-    /// The model class.
-    class: usize,
-    flat: bool,
-    complexity: u64,
-    bit_depth: BitDepth,
-    is_screen: bool,
-    budget: u64,
+/// Returns `floor(target * bits / total)` up to `MAX_FRAME_BITS`. When the
+/// product exceeds 128 bits, compare both halves to determine each bit.
+fn frame_share(target: u128, bits: u64, total: u128) -> u64 {
+    let (lo, hi) = target.carrying_mul(u128::from(bits), 0);
+    if hi == 0 {
+        return (lo / total).min(u128::from(MAX_FRAME_BITS)) as u64;
+    }
+    let mut share = 0u64;
+    for bit in (0..=MAX_FRAME_BITS.ilog2()).rev() {
+        let next = share | (1 << bit);
+        let (low, high) = total.carrying_mul(u128::from(next), 0);
+        if (high, low) <= (hi, lo) {
+            share = next;
+        }
+    }
+    share.min(MAX_FRAME_BITS)
 }
 
 /// Variable bitrate: the average bitrate meets the target over a few
@@ -305,9 +310,8 @@ pub struct Vbr {
     base: u16,
     /// The most frames a window has held.
     longest_window: usize,
-    planned: VecDeque<PlannedFrame>,
-    /// The first-pass bits of each input frame and their sum.
-    first_pass: (Vec<u64>, u64),
+    planned: VecDeque<(FramePlanInfo, u64)>,
+    budgets: Vec<u64>,
 }
 
 impl Vbr {
@@ -338,36 +342,30 @@ impl Vbr {
             base: 128,
             longest_window: 0,
             planned: VecDeque::new(),
-            first_pass: (Vec::new(), 0),
+            budgets: Vec::new(),
         }
     }
 
-    /// Splits the budget over the input frames in proportion to their
-    /// `first_pass` bits instead of evenly; frames past its end, and every
-    /// frame when it sums to zero, take the mean budget.
+    /// Allocates bits in proportion to the `first_pass` sizes. Frames past
+    /// the end use the mean budget. All frames use it if the sum is zero.
     #[must_use]
     pub fn with_first_pass(mut self, first_pass: &[u64]) -> Self {
-        let total = first_pass
-            .iter()
-            .fold(0u64, |sum, &bits| sum.saturating_add(bits));
-        self.first_pass = (first_pass.to_vec(), total);
+        let total: u128 = first_pass.iter().map(|&bits| u128::from(bits)).sum();
+        let target = u128::from(self.frame_bits) * first_pass.len() as u128;
+        self.budgets.clear();
+        if total > 0 {
+            let share = |&bits| frame_share(target, bits, total);
+            self.budgets.extend(first_pass.iter().map(share));
+        }
         self
     }
 
-    /// The budget of input frame `display_index`.
     fn budget(&self, display_index: u64) -> u64 {
-        let (bits, total) = (&self.first_pass.0, self.first_pass.1);
-        match usize::try_from(display_index)
+        usize::try_from(display_index)
             .ok()
-            .and_then(|i| bits.get(i))
-        {
-            Some(&own) if total > 0 => {
-                let share = u128::from(self.frame_bits) * bits.len() as u128 * u128::from(own)
-                    / u128::from(total);
-                share.min(u128::from(MAX_FRAME_BITS)) as u64
-            }
-            _ => self.frame_bits,
-        }
+            .and_then(|i| self.budgets.get(i))
+            .copied()
+            .unwrap_or(self.frame_bits)
     }
 
     fn predict(&self, info: &FramePlanInfo, qindex: u16) -> u64 {
@@ -424,7 +422,9 @@ impl RateController for Vbr {
             (false, false) => frames.max(self.horizon),
         };
         let repaid = i128::from(self.drift) * i128::from(frames) / i128::from(horizon.max(1));
-        let budget = (target - repaid as i64).clamp(target / 4, target.saturating_mul(2));
+        let budget = target
+            .saturating_sub(repaid as i64)
+            .clamp(target / 4, target.saturating_mul(2));
         let max = first.map_or(1, |info| max_qindex(info.bit_depth));
         let base = first_fitting_qindex(1, max, |base| {
             let debit = |left: u64, info: &FramePlanInfo| {
@@ -450,15 +450,8 @@ impl RateController for Vbr {
         if self.planned.len() >= 64 {
             self.planned.pop_front();
         }
-        self.planned.push_back(PlannedFrame {
-            frame_index: info.frame_index,
-            class: class(info),
-            flat: is_flat(info),
-            complexity: info.complexity,
-            bit_depth: info.bit_depth,
-            is_screen: info.is_screen,
-            budget: self.budget(info.display_index),
-        });
+        self.planned
+            .push_back((*info, self.budget(info.display_index)));
         with_offset(self.base, info.qindex_offset, info.bit_depth)
     }
 
@@ -467,16 +460,17 @@ impl RateController for Vbr {
         let planned = self
             .planned
             .iter()
-            .find(|planned| planned.frame_index == stats.frame_index)
-            .copied();
-        self.spend(stats.bits, planned.map_or(self.frame_bits, |p| p.budget));
-        let Some(frame) = planned else {
+            .position(|(frame, _)| frame.frame_index == stats.frame_index)
+            .and_then(|i| self.planned.remove(i));
+        let Some((frame, budget)) = planned else {
+            self.spend(stats.bits, self.frame_bits);
             return;
         };
+        self.spend(stats.bits, budget);
         let divisor = u128::from(divisor(stats.qp, frame.bit_depth, frame.is_screen));
         let observed =
             ((u128::from(stats.bits) * divisor) << 8) / u128::from(frame.complexity.max(1));
-        let model = &mut self.model_q8[frame.class][usize::from(frame.flat)];
+        let model = &mut self.model_q8[class(&frame)][usize::from(is_flat(&frame))];
         let blended = model.map_or(observed, |k| (3 * u128::from(k) + observed) / 4);
         *model = Some(u64::try_from(blended).unwrap_or(u64::MAX));
     }
