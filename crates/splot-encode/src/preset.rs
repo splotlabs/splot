@@ -16,6 +16,8 @@ use crate::error::{Error, Result};
 use crate::rate_control::FrameType;
 
 /// Search limits of one speed preset. These are encoder policy, not AV2 syntax.
+/// The presets in the field documents are those of [`PRESETS`], if they do not
+/// name `SCREEN_PRESETS`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PresetParams {
     /// log2 of the smallest square block size searched (2 = 4x4), per frame
@@ -2112,7 +2114,7 @@ preset_table! {
         "Number of frames to analyze before encoding. Use at least mini_gop_size." [1, u8::MAX as i32]
         lookahead_frames:      [    8,     8,     8,     8,     8,     8,     8,     8,     8,     8,     8],
         "Pyramid layers below the base that later frames may reference. Use 255 for every layer."
-        reference_layers:      [  255,   255,   255,   255,   255,   255,     2,     2,     2,     2,     0],
+        reference_layers:      [  255,   255,   255,   255,   255,   255,     2,     2,     2,     2,     1],
         "Block-level temporal model strength, in percent." [0, 200]
         tpl_delta_q:           [  100,   100,   100,   100,   100,   100,   100,   100,   100,   100,   100],
         "Adaptive mini-GOP sizing, DPB multi-ref TPL, and pyramid QP level (0 off, 1 dynamic GOP + DPB TPL, 2 + pyramid QP)." [0, 2]
@@ -2181,14 +2183,16 @@ preset_table! {
 /// The rows of a sequence whose first frame looks like screen content: the
 /// `PRESETS` row in `natural` with the screen-content tools on and extended
 /// SDP off. `none_breakout` off: it ends blocks before their IntraBC leaves on
-/// screen content. `leaf_reuse` off on screen content.
+/// screen content. `leaf_reuse` off, except on the frames of p0 and p1 that
+/// search every partition. p0 to p4 start from the p3 row: the other tools of
+/// p0 to p2 give screen content about 1% for each doubling of the work.
 pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
     let mut rows = PRESETS;
     let mut i = 0;
     while i < rows.len() {
         let fast = i >= 8;
         let natural = PRESETS[match i {
-            4 => 3,
+            0..=4 => 3,
             8 => 9,
             _ => i,
         }];
@@ -2209,16 +2213,22 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             sdp_chroma_search: 0,
             extended_sdp: 0,
             min_block_log2: Levels::all(if fast { 3 } else { 2 }),
-            max_block_log2: if i < 3 { natural.max_block_log2 } else { 6 },
+            max_block_log2: 6,
             none_breakout: Levels::all(0),
             breakout_area: Levels::all(255),
-            leaf_reuse: Levels::all(0),
+            leaf_reuse: Levels::by_frame(match i {
+                0 => [2, 2, 0, 0],
+                1 => [2, 0, 0, 0],
+                _ => [0; 4],
+            }),
+            full_trials: if i < 3 { 2 } else { 0 },
             skip_early_breakout: Levels::all(0),
             pd_window: Levels::all(if fast { 0 } else { 255 }),
             hme_depth_floor: Levels::all(if i < 10 { 0 } else { 8 }),
             fast_partition: Levels::by_frame(match i {
-                0..=2 => [0; 4],
-                3..=6 => [3; 4],
+                0 => [0, 0, 3, 3],
+                1 => [0, 3, 3, 3],
+                2..=6 => [3; 4],
                 7..=8 => [3, 3, 4, 4],
                 _ => [4; 4],
             }),
@@ -2228,14 +2238,11 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
                 natural.pd0_leaf_bits
             },
             intra_gate: Levels::all(255),
-            ext_partitions: [2, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0][i],
-            ext_three_way_margin: if i == 3 {
-                4
-            } else {
-                natural.ext_three_way_margin
-            },
+            ext_partitions: if i < 4 { 1 } else { 0 },
+            ext_three_way_margin: if i < 4 { 4 } else { 0 },
             intra_modes: match i {
-                3 => Levels::all(10),
+                0 => Levels::all(12),
+                1..=3 => Levels::all(10),
                 6 => Levels::by_frame([2, 1, 1, 1]),
                 _ => natural.intra_modes,
             },
@@ -2243,40 +2250,43 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             lambda_pct: if fast { 100 } else { natural.lambda_pct },
             tx_type_model_keep: 0,
             cctx: i < 10,
-            inter_ddt: i == 0,
+            cfl_zero_alpha: i == 0,
+            df_sub_pu: i == 0,
+            inter_ddt: false,
             motion_range: match i {
-                3 => Levels::all(96),
+                0 => Levels::all(128),
+                1..=3 => Levels::all(96),
                 6 => frames_sd([[48; 11]; 4], [[48; 11], [48; 11], [48; 11], [24; 11]])[i],
                 _ => natural.motion_range,
             },
-            hme_range: if i > 2 && i < 10 {
-                24
-            } else {
-                natural.hme_range
+            hme_range: match i {
+                0 => 16,
+                1..=9 => 24,
+                _ => natural.hme_range,
             },
-            me_range: if i == 8 || i == 9 {
-                6
-            } else {
-                natural.me_range
+            me_range: match i {
+                0 => 16,
+                8 | 9 => 6,
+                _ => natural.me_range,
             },
             hme_ref_prune: if i < 5 { 0 } else { 2 },
-            subpel_depth: [3, 3, 3, 2, 2, 2, 2, 1, 2, 2, 2][i],
-            eighth_pel_max_qindex: if i < 3 { 128 } else { 0 },
-            compound_candidates: [8, 6, 6, 6, 4, 4, 3, 2, 1, 1, 1][i],
+            subpel_depth: [3, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2][i],
+            eighth_pel_max_qindex: if i == 0 { 128 } else { 0 },
+            compound_candidates: [6, 6, 6, 6, 4, 4, 3, 2, 1, 1, 1][i],
             fast_me: match i {
-                3 => Levels::all(0),
+                0..=3 => Levels::all(0),
                 9 | 10 => Levels::all(2),
                 _ => natural.fast_me,
             },
-            drl_reorder_always: i < 3,
-            mv_traj: i < 3,
-            mvd_tools: [false, i < 2, i < 2],
+            drl_reorder_always: i == 0,
+            mv_traj: i == 0,
+            mvd_tools: [false; 3],
             refinemv: i < 5,
             tip: if i < 10 { 1 } else { 0 },
             opfl: i < 10,
             tip_refinemv: i < 10,
             primary_ref_choose: i < 4,
-            ccso_candidates: if i == 3 { 6 } else { natural.ccso_candidates },
+            ccso_candidates: if i < 4 { 6 } else { natural.ccso_candidates },
             reference_layers: if i < 6 {
                 255
             } else if fast {
@@ -2286,13 +2296,18 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             },
             wavefront: i > 5,
             auto_tiles: false,
-            warp: if i < 5 { natural.warp } else { 0 },
-            global_motion: if i < 5 { natural.global_motion } else { 0 },
+            warp: [2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0][i],
+            global_motion: [2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0][i],
+            global_motion_predict: i == 0,
             chroma_fast: Levels::all(false),
             leaf_refine: Levels::all(false),
             estimate_residual: Levels::all(false),
             newmv_ref_margin: Levels::all(if fast { 0 } else { 255 }),
-            tpl_pyramid: if fast { 0 } else { natural.tpl_pyramid },
+            tpl_pyramid: if i == 0 || fast {
+                0
+            } else {
+                natural.tpl_pyramid
+            },
             bitrate_mini_gop_size: PRESETS[i].bitrate_mini_gop_size,
             ssim_aq: 0,
             mds0_budgets: Levels::all(match i {
@@ -2303,11 +2318,11 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             }),
             light_leaf: Levels::all(255),
             fast_md: Levels::all(if i < 10 { 0 } else { 2 }),
-            tx_type_depth: [8, 4, 3, 3, 3, 2, 2, 2, 2, 1, 1][i],
-            tx_partition_search: Levels::all(i < 3),
+            tx_type_depth: [3, 3, 3, 3, 3, 2, 2, 2, 2, 1, 1][i],
+            tx_partition_search: Levels::all(false),
             inter_tx_split: if i < 6 { 24 } else { 0 },
             cdef_strengths: if fast { 4 } else { 8 },
-            cdef_pairs: if i < 3 { natural.cdef_pairs } else { 0 },
+            cdef_pairs: 0,
             gdf_candidates: if i < 9 { 8 } else { 0 },
             ..natural
         };

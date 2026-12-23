@@ -350,9 +350,9 @@ impl IntraTileSyntax {
             }
         }
         if mode == 0 {
-            let [row, col] = [modes.bv.row, modes.bv.col];
-            let quarter = row & 7 != 0 || col & 7 != 0;
-            if quarter && (force_integer_mv || row & 1 != 0 || col & 1 != 0) {
+            let (precision, mvd) = coded_difference(modes.bv, reference);
+            let quarter = precision == MV_PRECISION_QUARTER_PEL;
+            if quarter && (force_integer_mv || (modes.bv.row | modes.bv.col) & 1 != 0) {
                 return Err(EncoderSyntaxError::Unsupported("this IntraBC vector"));
             }
             if !force_integer_mv {
@@ -362,15 +362,6 @@ impl IntraTileSyntax {
                     usize::from(quarter),
                 )?;
             }
-            let (precision, base) = if quarter {
-                (MV_PRECISION_QUARTER_PEL, reference)
-            } else {
-                (MV_PRECISION_ONE_PEL, lower_to_whole(reference))
-            };
-            let mvd = MotionVector {
-                row: row - base.row,
-                col: col - base.col,
-            };
             let coding = MvdCoding {
                 precision,
                 use_amvd: false,
@@ -416,6 +407,22 @@ impl IntraTileSyntax {
         self.end_leaf_segment();
         Ok(())
     }
+}
+
+/// The precision that codes `bv` and its difference from `reference`: quarter
+/// samples for a fractional vector, else whole samples from `reference`
+/// lowered to them.
+pub(crate) fn coded_difference(bv: MotionVector, reference: MotionVector) -> (u8, MotionVector) {
+    let (precision, base) = if (bv.row | bv.col) & 7 != 0 {
+        (MV_PRECISION_QUARTER_PEL, reference)
+    } else {
+        (MV_PRECISION_ONE_PEL, lower_to_whole(reference))
+    };
+    let mvd = MotionVector {
+        row: bv.row - base.row,
+        col: bv.col - base.col,
+    };
+    (precision, mvd)
 }
 
 /// `pred` with each component rounded to whole samples as § 7.10.2.11

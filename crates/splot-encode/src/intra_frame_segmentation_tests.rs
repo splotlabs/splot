@@ -51,7 +51,7 @@ fn ext_seg_frame(config: &Config, index: u32) -> SourceFrame {
     };
     let width = config.width as usize;
     let base = panning_frame(config, index);
-    let mut planes = base.planes().clone();
+    let mut planes = base.samples();
     let sizes = base.plane_sizes();
     for (i, sample) in planes[0].iter_mut().enumerate() {
         *sample = luma(i % width, i / width);
@@ -367,7 +367,7 @@ fn ext_segmentation_keeps_globalmv_lambda_neutral_and_respects_chroma_changes() 
     cfg.preset_overrides
         .push(("segmentation".into(), "2".into()));
     let mut coder = IntraFrameCoder::new(&cfg).unwrap();
-    let mut base_planes = panning_frame(&cfg, 0).planes().clone();
+    let mut base_planes = panning_frame(&cfg, 0).samples();
     base_planes[0].fill(64);
     base_planes[1].fill(16);
     base_planes[2].fill(128);

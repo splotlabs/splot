@@ -22,7 +22,8 @@ use core::num::NonZeroU8;
 
 use crate::cancel::CancelToken;
 use crate::error::Result;
-use crate::frame::SourceFrame;
+use crate::frame::{PlaneStorage, SourceFrame, SourcePlanes};
+use splot_recon::{PlaneSize, ReconSample};
 
 /// Transform block side length in samples; 16x16 gives 255 AC subbands,
 /// strong separation between coherent image edges and stationary grain, and
@@ -126,41 +127,55 @@ pub(crate) fn denoise_frame(
     level: NonZeroU8,
     cancel: &CancelToken,
 ) -> Result<SourceFrame> {
-    let tables = Dct16Tables::cached();
     let bit_depth = frame.bit_depth();
     let unit = f64::from(1u32 << (bit_depth.bits() - 8));
     let sigma = SIGMA_PER_LEVEL * f64::from(level.get()) * unit;
     let target_var = sigma * sigma;
     let max_sample = f32::from(bit_depth.max_sample());
     let sizes = frame.plane_sizes();
-    let mut planes: [Vec<u16>; 3] = Default::default();
-    for (plane, size) in sizes.iter().enumerate() {
-        cancel.check()?;
-        planes[plane] = denoise_plane(
-            &frame.planes()[plane],
-            size.width(),
-            size.height(),
-            target_var,
-            max_sample,
-            tables,
-            cancel,
-        )?;
-    }
-    Ok(frame.with_planes(planes))
+    let limits = (target_var, max_sample);
+    let planes = match frame.planes() {
+        SourcePlanes::Eight(planes) => {
+            let sample = |value| value as u8;
+            PlaneStorage::Eight(denoise_planes(planes, sizes, limits, sample, cancel)?)
+        }
+        SourcePlanes::Ten(planes) => {
+            let sample = |value| value as u16;
+            PlaneStorage::Ten(denoise_planes(planes, sizes, limits, sample, cancel)?)
+        }
+    };
+    Ok(frame.with_planes(sizes, planes))
 }
 
-/// Denoises one tightly packed plane of `width x height` samples.
+/// [`denoise_plane`] of each of the `planes` of the `sizes`.
+fn denoise_planes<T: ReconSample>(
+    planes: [(&[T], usize); 3],
+    sizes: &[PlaneSize],
+    limits: (f64, f32),
+    sample: impl Fn(f32) -> T + Copy,
+    cancel: &CancelToken,
+) -> Result<[Vec<T>; 3]> {
+    let mut denoised: [Vec<T>; 3] = Default::default();
+    for ((out, (samples, _)), &size) in denoised.iter_mut().zip(planes).zip(sizes) {
+        cancel.check()?;
+        *out = denoise_plane(samples, size, limits, sample, cancel)?;
+    }
+    Ok(denoised)
+}
+
+/// Denoises one tightly packed plane of `size` with the noise variance and
+/// the largest sample of `limits`; `sample` converts a rounded value in range.
 #[cold]
 #[inline(never)]
-fn denoise_plane(
-    samples: &[u16],
-    width: usize,
-    height: usize,
-    target_var: f64,
-    max_sample: f32,
-    tables: &Dct16Tables,
+fn denoise_plane<T: ReconSample>(
+    samples: &[T],
+    size: PlaneSize,
+    (target_var, max_sample): (f64, f32),
+    sample: impl Fn(f32) -> T,
     cancel: &CancelToken,
-) -> Result<Vec<u16>> {
+) -> Result<Vec<T>> {
+    let tables = Dct16Tables::cached();
+    let (width, height) = (size.width(), size.height());
     let total = width * height;
     if total == 0 || samples.len() < total {
         return Ok(Vec::new());
@@ -211,9 +226,9 @@ fn denoise_plane(
         .zip(&weights)
         .map(|(&sum, &w)| {
             if w > 0.0 {
-                (sum / w).round().clamp(0.0, max_sample) as u16
+                sample((sum / w).round().clamp(0.0, max_sample))
             } else {
-                0
+                T::default()
             }
         })
         .collect())
@@ -225,8 +240,8 @@ fn denoise_plane(
 /// the anchor while a completely flat plane returns zero thresholds.
 #[cold]
 #[inline(never)]
-fn estimate_noise_psd(
-    samples: &[u16],
+fn estimate_noise_psd<T: ReconSample>(
+    samples: &[T],
     width: usize,
     height: usize,
     target_var: f64,
@@ -306,22 +321,22 @@ fn estimate_noise_psd(
 
 /// Copies a 16x16 block anchored at `(top, left)` with edge replication,
 /// returning `true` when every sample in the block has the same value.
-fn load_block(
-    samples: &[u16],
+fn load_block<T: ReconSample>(
+    samples: &[T],
     width: usize,
     height: usize,
     top: usize,
     left: usize,
     block: &mut [f32; BLOCK_AREA],
 ) -> bool {
-    let first = samples[top.min(height - 1) * width + left.min(width - 1)];
+    let first = samples[top.min(height - 1) * width + left.min(width - 1)].to_u16();
     let mut constant = true;
     for r in 0..BLOCK_SIZE {
         let y = (top + r).min(height - 1);
         let row_offset = y * width;
         for c in 0..BLOCK_SIZE {
             let x = (left + c).min(width - 1);
-            let sample = samples[row_offset + x];
+            let sample = samples[row_offset + x].to_u16();
             constant &= sample == first;
             block[r * BLOCK_SIZE + c] = f32::from(sample);
         }
@@ -475,8 +490,8 @@ mod tests {
                     / slice.len() as f64)
                     .sqrt()
             };
-            let src_std = active_std(&frame.planes()[0]);
-            let dst_std = active_std(&denoised.planes()[0]);
+            let src_std = active_std(&frame.samples()[0]);
+            let dst_std = active_std(&denoised.samples()[0]);
             assert!(
                 dst_std < src_std * 0.45,
                 "letterbox bar {bar_level} disabled denoising: active std {src_std:.2} -> {dst_std:.2}"
@@ -548,8 +563,8 @@ mod tests {
             let cancel = CancelToken::default();
             let denoised = denoise_frame(&noisy, NonZeroU8::new(25).unwrap(), &cancel).unwrap();
             for (p, size) in sizes.iter().enumerate() {
-                let src = &noisy.planes()[p];
-                let out = &denoised.planes()[p];
+                let src = &noisy.samples()[p];
+                let out = &denoised.samples()[p];
                 let mean =
                     |s: &[u16]| s.iter().map(|&v| f64::from(v)).sum::<f64>() / s.len() as f64;
                 let std = |s: &[u16], m: f64| {

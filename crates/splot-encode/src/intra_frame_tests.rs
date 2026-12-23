@@ -1199,7 +1199,7 @@ fn random_tree(
     let options = syntax.partition_options(node)?;
     let mut partitions = Vec::new();
     for partition in PARTITIONS {
-        if options.allows(partition) && codable_children(syntax, node, partition)? {
+        if options.allows(partition) && codable_children(syntax, node, partition)?.is_some() {
             partitions.push(partition);
         }
     }
@@ -1883,7 +1883,12 @@ fn search_frame_at(
         SourceResidualCoder::new(&padded, u32::from(qindex), bit_depth, &coder.preset, lambda);
     residual.context = coder.preset_context(plan, u32::from(qindex));
     let (luma, stride, width, height) = padded.luma();
-    let bv_search = crate::intrabc::BvSearch::new(luma, stride, (width, height));
+    let bv_search = crate::intrabc::BvSearch::new(
+        luma,
+        stride,
+        (width, height),
+        writer.syntax().superblock_size4() * 4,
+    );
     residual.intrabc = (core.allow_intrabc == Some(true)).then_some(&bv_search);
     let (mut trees, mut counts) = (Vec::new(), [0; 2]);
     while writer.next_superblock_root().is_some() {
@@ -1955,7 +1960,7 @@ fn b_frame_search_picks_compound_and_skip_mode_leaves() {
     let config = config(64, 48, BitDepth::Eight, 6, 90);
     let max = u32::from(config.bit_depth.max_sample());
     let frame = |index: u32| {
-        let mut planes = panning_frame(&config, index).planes().clone();
+        let mut planes = panning_frame(&config, index).samples();
         for (plane, samples) in planes.iter_mut().enumerate() {
             for (at, sample) in samples.iter_mut().enumerate() {
                 let noise = u32::from(texture(at as i64, i64::from(index) * 7919, plane, max / 3));

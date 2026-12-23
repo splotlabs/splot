@@ -154,8 +154,8 @@ fn filtering_removes_noise_along_the_motion() {
             .unwrap();
         let clean = frame(&config, 2, pan, 0, 0);
         for plane in 0..config.plane_sizes().unwrap().len() {
-            let before = mse(&noisy.frames[2].planes()[plane], &clean.planes()[plane]);
-            let after = mse(&filtered.planes()[plane], &clean.planes()[plane]);
+            let before = mse(&noisy.frames[2].samples()[plane], &clean.samples()[plane]);
+            let after = mse(&filtered.samples()[plane], &clean.samples()[plane]);
             assert!(
                 after < 0.5 * before,
                 "{pan} {chroma:?} plane {plane}: {after} vs {before}"

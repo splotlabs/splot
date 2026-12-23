@@ -61,7 +61,13 @@ fn a_lossless_fast_row_decodes_to_the_source() {
     let frames: Vec<SourceFrame> = (0..9).map(|index| panning_frame(&config, index)).collect();
     let source: Vec<u8> = frames
         .iter()
-        .flat_map(|frame| frame.planes().iter().flatten().map(|&sample| sample as u8))
+        .flat_map(|frame| {
+            frame
+                .samples()
+                .into_iter()
+                .flatten()
+                .map(|sample| sample as u8)
+        })
         .collect();
     let (units, recon) = encode_frames(&config, frames.into_iter());
     assert_same_samples(&recon, &source, "recon");
@@ -428,7 +434,12 @@ fn uses_estimate_gates_lossless_and_screen_tools() {
     assert!(!uses_estimate(&idtx, writer.syntax(), &residual));
 
     let (luma, stride, width, height) = padded.luma();
-    let bv = BvSearch::new(luma, stride, (width, height));
+    let bv = BvSearch::new(
+        luma,
+        stride,
+        (width, height),
+        writer.syntax().superblock_size4() * 4,
+    );
     residual.intrabc = Some(&bv);
     assert!(!uses_estimate(&p7, writer.syntax(), &residual));
 

@@ -713,15 +713,7 @@ impl IntraFrameCoder {
             |costs| tpl::superblock_quant(costs, self.importance.grid, grid, imp),
         );
         if self.preset.ssim_aq > 0 {
-            let size = src.plane_sizes()[0];
-            let boost = tpl::ssim_lambda_log2(
-                &src.planes()[0],
-                (size.width(), size.height()),
-                self.bit_depth,
-                grid,
-                self.preset.ssim_aq,
-                Some(qindex),
-            );
+            let boost = tpl::ssim_lambda_log2(src, grid, self.preset.ssim_aq, Some(qindex));
             for (sb_quant, lambda_log2) in quant.iter_mut().zip(boost) {
                 *sb_quant = tpl::quant_of(i32::from(sb_quant.1) + lambda_log2);
             }
@@ -1072,7 +1064,7 @@ impl IntraFrameCoder {
                 && (fast_md_level < 2 || (context.frame != FrameKind::Leaf && qindex < 160)));
         let bv_search = want_bv.then(|| {
             let (l, s, w, h) = padded.luma();
-            BvSearch::new(l, s, (w, h))
+            BvSearch::new(l, s, (w, h), sb)
         });
         let (padded, motion, bv_search) = (&padded, motion.as_ref(), bv_search.as_ref());
         let (bit_depth, preset) = (self.bit_depth, &self.preset);
@@ -1540,13 +1532,14 @@ pub(crate) fn map_tiles<T: Send, R: Send>(
     }
 }
 
-/// Whether every in-frame leaf of `partition` of `node` (`node` itself for
-/// `NONE`) may code an intra or an inter block.
+/// The children of `partition` of `node`, none for `NONE`; `None` when an
+/// in-frame leaf of them, or `node` itself for `NONE`, may code neither an
+/// intra nor an inter block.
 pub(crate) fn codable_children(
     syntax: &IntraTileSyntax,
     node: PartitionNode,
     partition: Partition,
-) -> core::result::Result<bool, TileWriterError> {
+) -> core::result::Result<Option<Vec<PartitionNode>>, TileWriterError> {
     let codable = |child: PartitionNode| -> core::result::Result<bool, TileWriterError> {
         if !syntax.in_frame(child) {
             return Ok(true);
@@ -1555,14 +1548,15 @@ pub(crate) fn codable_children(
         Ok(syntax.intra_allowed(&leaf) || syntax.inter_allowed(&leaf))
     };
     if partition == Partition::None {
-        return codable(node);
+        return Ok(codable(node)?.then(Vec::new));
     }
-    for child in syntax.children(node, partition)? {
+    let children = syntax.children(node, partition)?;
+    for &child in &children {
         if !codable(child)? {
-            return Ok(false);
+            return Ok(None);
         }
     }
-    Ok(true)
+    Ok(Some(children))
 }
 
 /// Transforms and quantizes the source residual of each transform block, by

@@ -9,11 +9,11 @@ use super::*;
 /// frame, more in chroma than in luma.
 fn noisy_frame(config: &Config, index: u32) -> SourceFrame {
     let max = config.bit_depth.max_sample();
-    let clean = panning_frame(config, index);
+    let clean = panning_frame(config, index).samples();
     let mut state = (index + 1).wrapping_mul(2_654_435_761) | 1;
     let planes = core::array::from_fn(|plane| {
         let spread = u32::from(max) / 48 * (2 + plane as u32) / 2;
-        clean.planes()[plane]
+        clean[plane]
             .iter()
             .map(|&sample| {
                 state ^= state << 13;
@@ -61,7 +61,7 @@ impl FrameCoder for SourceRecording {
             let entry = (
                 recon_bytes(frame, self.bit_depth),
                 tools,
-                source.planes().clone(),
+                source.samples(),
                 plan.layer,
             );
             self.frames
@@ -167,7 +167,7 @@ fn tf_stream_of(
     let frames = coded.lock().unwrap();
     let filtered = frames
         .iter()
-        .filter(|&(&display, (_, _, source, _))| source != make(&config, display as u32).planes())
+        .filter(|&(&display, (_, _, source, _))| *source != make(&config, display as u32).samples())
         .map(|(&display, _)| display)
         .collect();
     Stream {
@@ -246,7 +246,7 @@ fn stats_compare_filtered_frames_with_the_input() {
         let input = noisy_frame(&config, stats.display_index as u32);
         let mut recon = &stream.recon[stats.display_index as usize * (200 * 136 * 3 / 2)..];
         let psnr = [stats.psnr_y, stats.psnr_u, stats.psnr_v];
-        for (plane, psnr) in input.planes().iter().zip(psnr) {
+        for (plane, psnr) in input.samples().iter().zip(psnr) {
             let coded = recon.split_off(..plane.len()).unwrap();
             let error = plane
                 .iter()
@@ -302,7 +302,7 @@ fn cut_frame(config: &Config, index: u32, variant: u32) -> SourceFrame {
         return noisy_frame(config, index);
     }
     let scene = synthetic_frame(config, 100 * variant + index);
-    SourceFrame::new(config, u64::from(index), scene.planes().clone()).unwrap()
+    SourceFrame::new(config, u64::from(index), scene.samples()).unwrap()
 }
 
 /// A key frame before a scene cut reads no frame of the next scene: with

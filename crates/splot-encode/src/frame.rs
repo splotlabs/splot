@@ -1,13 +1,32 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Owned source frames: three tightly packed `u16` planes for every bit depth;
-//! the chroma planes of a monochrome frame are empty.
+//! Owned source frames: three tightly packed planes, `u8` for 8-bit samples and
+//! `u16` for 10-bit samples; the chroma planes of a monochrome frame are empty.
+
+use core::any::Any;
 
 use splot_recon::{BitDepth, DecodedFrame, Plane, PlaneId, PlaneSize, PlaneSlice, ReconSample};
 
 use crate::config::Config;
 use crate::error::{Error, Result};
+
+/// The Y, U and V planes of a [`SourceFrame`] as `(samples, stride)`, in the
+/// sample type of its bit depth; U and V are empty for monochrome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SourcePlanes<'a> {
+    /// The planes of an 8-bit frame.
+    Eight([(&'a [u8], usize); 3]),
+    /// The planes of a 10-bit frame.
+    Ten([(&'a [u16], usize); 3]),
+}
+
+/// The owned samples of [`SourcePlanes`], each plane packed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PlaneStorage {
+    Eight([Vec<u8>; 3]),
+    Ten([Vec<u16>; 3]),
+}
 
 /// One input frame. Its plane sizes and bit depth come from the [`Config`] it was
 /// built for, and every sample is in range for that bit depth.
@@ -18,7 +37,7 @@ pub struct SourceFrame {
     bit_depth: BitDepth,
     sizes: [PlaneSize; 3],
     plane_count: u8,
-    planes: [Vec<u16>; 3],
+    planes: PlaneStorage,
 }
 
 fn pack_plane_sizes(sizes: &[PlaneSize]) -> ([PlaneSize; 3], u8) {
@@ -62,7 +81,12 @@ impl SourceFrame {
             bit_depth: config.bit_depth,
             sizes,
             plane_count,
-            planes,
+            planes: match config.bit_depth {
+                BitDepth::Eight => PlaneStorage::Eight(
+                    planes.map(|plane| plane.iter().map(|&sample| sample as u8).collect()),
+                ),
+                BitDepth::Ten => PlaneStorage::Ten(planes),
+            },
         })
     }
 
@@ -101,9 +125,7 @@ impl SourceFrame {
     ) -> Result<Self> {
         let (sizes, plane_count) = config.with_plane_sizes(pack_plane_sizes)?;
         let active = &sizes[..usize::from(plane_count)];
-        let mut owned: [Vec<u16>; 3] = Default::default();
-        for (plane, ((samples, stride), size)) in planes.into_iter().zip(active.iter()).enumerate()
-        {
+        for (plane, (&(samples, stride), size)) in planes.iter().zip(active).enumerate() {
             let (width, height) = (size.width(), size.height());
             if stride < width {
                 return Err(Error::InvalidStride {
@@ -120,16 +142,13 @@ impl SourceFrame {
                     actual: samples.len(),
                 });
             }
-            let mut packed = Vec::with_capacity(width * height);
-            for row in samples.chunks(stride).take(height) {
-                packed.extend(row[..width].iter().copied().map(T::to_u16));
-            }
-            owned[plane] = packed;
         }
         let max = config.bit_depth.max_sample();
         if T::MAX_VALUE > max {
-            for (plane, samples) in owned.iter().enumerate() {
-                check_samples(samples, plane, max)?;
+            for (plane, (&view, &size)) in planes.iter().zip(active).enumerate() {
+                for row in rows(view, size) {
+                    check_samples(row, plane, max)?;
+                }
             }
         }
         Ok(Self {
@@ -138,7 +157,12 @@ impl SourceFrame {
             bit_depth: config.bit_depth,
             sizes,
             plane_count,
-            planes: owned,
+            planes: match config.bit_depth {
+                BitDepth::Eight => {
+                    PlaneStorage::Eight(pack(planes, active, |sample| sample.to_u16() as u8))
+                }
+                BitDepth::Ten => PlaneStorage::Ten(pack(planes, active, T::to_u16)),
+            },
         })
     }
 
@@ -182,37 +206,91 @@ impl SourceFrame {
 
     /// The Y, U and V planes, each packed with stride equal to its width.
     #[must_use]
-    pub fn planes(&self) -> &[Vec<u16>; 3] {
-        &self.planes
+    pub fn planes(&self) -> SourcePlanes<'_> {
+        match &self.planes {
+            PlaneStorage::Eight(planes) => SourcePlanes::Eight(self.strided(planes)),
+            PlaneStorage::Ten(planes) => SourcePlanes::Ten(self.strided(planes)),
+        }
     }
 
-    /// The view of each plane the frame has.
-    pub(crate) fn views(&self) -> [Option<PlaneSlice<'_>>; 3] {
+    /// [`SourceFrame::planes`] for a stage that reads this frame together with
+    /// a frame of samples `T`. All frames of one encoder have one bit depth.
+    pub(crate) fn planes_of<T: ReconSample>(&self) -> Option<[(&[T], usize); 3]> {
+        let planes: &dyn Any = match &self.planes {
+            PlaneStorage::Eight(planes) => planes,
+            PlaneStorage::Ten(planes) => planes,
+        };
+        let planes = planes.downcast_ref();
+        debug_assert!(planes.is_some(), "frames of two bit depths");
+        planes.map(|planes| self.strided(planes))
+    }
+
+    fn strided<'a, T>(&self, planes: &'a [Vec<T>; 3]) -> [(&'a [T], usize); 3] {
         core::array::from_fn(|p| {
-            let size = *self.plane_sizes().get(p)?;
-            PlaneSlice::from_contiguous(&self.planes[p], size.width(), size.height()).ok()
+            let stride = self.plane_sizes().get(p).map_or(0, |size| size.width());
+            (planes[p].as_slice(), stride)
         })
     }
 
-    /// The frame with the planes `planes`, which have its plane sizes and
-    /// sample range.
-    pub(crate) fn with_planes(&self, planes: [Vec<u16>; 3]) -> Self {
+    /// The view of each plane the frame has, from its [`SourceFrame::planes`].
+    pub(crate) fn views<'a, T: ReconSample>(
+        &self,
+        planes: [(&'a [T], usize); 3],
+    ) -> [Option<PlaneSlice<'a, T>>; 3] {
+        core::array::from_fn(|p| {
+            let size = self.plane_sizes().get(p)?;
+            PlaneSlice::from_contiguous(planes[p].0, size.width(), size.height()).ok()
+        })
+    }
+
+    /// The frame with `planes`, which have the sizes `sizes` and the bit depth
+    /// and sample range of this frame.
+    pub(crate) fn with_planes(&self, sizes: &[PlaneSize], planes: PlaneStorage) -> Self {
+        let (sizes, plane_count) = pack_plane_sizes(sizes);
         Self {
             pts: self.pts,
             key_frame: self.key_frame,
             bit_depth: self.bit_depth,
-            sizes: self.sizes,
-            plane_count: self.plane_count,
+            sizes,
+            plane_count,
             planes,
         }
     }
 }
 
-fn check_samples(samples: &[u16], plane: usize, max: u16) -> Result<()> {
-    if let Some(&sample) = samples.iter().find(|&&sample| sample > max) {
-        return Err(Error::SampleOutOfRange { plane, sample, max });
+/// The visible rows of a strided plane.
+fn rows<T>((samples, stride): (&[T], usize), size: PlaneSize) -> impl Iterator<Item = &[T]> {
+    let rows = samples.chunks(stride).take(size.height());
+    rows.map(move |row| &row[..size.width()])
+}
+
+/// The visible samples of `planes`, converted and packed.
+fn pack<T: Copy, O>(
+    planes: [(&[T], usize); 3],
+    sizes: &[PlaneSize],
+    convert: impl Fn(T) -> O + Copy,
+) -> [Vec<O>; 3] {
+    core::array::from_fn(|p| {
+        let Some(&size) = sizes.get(p) else {
+            return Vec::new();
+        };
+        let mut packed = Vec::with_capacity(size.width() * size.height());
+        for row in rows(planes[p], size) {
+            packed.extend(row.iter().copied().map(convert));
+        }
+        packed
+    })
+}
+
+fn check_samples<T: ReconSample>(samples: &[T], plane: usize, max: u16) -> Result<()> {
+    match samples
+        .iter()
+        .map(|sample| sample.to_u16())
+        .find(|&sample| sample > max)
+    {
+        Some(sample) => Err(Error::SampleOutOfRange { plane, sample, max }),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// The visible samples of each plane, packed like [`SourceFrame`] planes.
@@ -232,9 +310,57 @@ mod tests {
         let config = Config::new(3, 2);
         let y = [1, 2, 3, 9, 4, 5, 6];
         let frame = SourceFrame::from_u8(&config, 7, [(&y, 4), (&[8, 8], 2), (&[9, 9], 2)])?;
-        assert_eq!(frame.planes()[0], [1, 2, 3, 4, 5, 6]);
-        assert_eq!(frame.planes()[1], [8, 8]);
+        let packed = [(&[1, 2, 3, 4, 5, 6][..], 3), (&[8, 8], 2), (&[9, 9], 2)];
+        assert_eq!(frame.planes(), SourcePlanes::Eight(packed));
         assert_eq!(frame.pts(), 7);
+        Ok(())
+    }
+
+    /// Every constructor gives the same 8-bit frame for the same samples; the
+    /// padding of `u16` rows is above the bit depth.
+    #[test]
+    fn constructors_agree_on_eight_bit_samples() -> Result<()> {
+        use splot_recon::PixelFormat::{Monochrome, Yuv420, Yuv422, Yuv444};
+        for (chroma, (width, height), pad) in [
+            (Monochrome, (5, 3), 2),
+            (Yuv420, (1, 1), 0),
+            (Yuv420, (35, 17), 5),
+            (Yuv422, (34, 3), 1),
+            (Yuv444, (7, 5), 9),
+        ] {
+            let mut config = Config::new(width, height);
+            config.chroma = chroma;
+            let sizes = config.plane_sizes()?;
+            let widths = core::array::from_fn::<_, 3, _>(|p| sizes.get(p).map_or(0, |s| s.width()));
+            let packed: [Vec<u8>; 3] = core::array::from_fn(|p| {
+                let len = sizes.get(p).map_or(0, |s| s.width() * s.height());
+                (0..len).map(|i| (i * 37 + p * 91) as u8).collect()
+            });
+            let strided = |p: usize| -> Vec<u16> {
+                let rows = packed[p].chunks(widths[p].max(1));
+                rows.flat_map(|row| row.iter().map(|&v| v.into()).chain(vec![u16::MAX; pad]))
+                    .collect()
+            };
+            let wide = [0, 1, 2].map(strided);
+            let narrow = wide
+                .each_ref()
+                .map(|plane| plane.iter().map(|&v| v as u8).collect());
+            let narrow: [Vec<u8>; 3] = narrow;
+            let frame = SourceFrame::from_u8(
+                &config,
+                3,
+                core::array::from_fn(|p| (&narrow[p][..], widths[p] + pad)),
+            )?;
+            let views = core::array::from_fn(|p| (&packed[p][..], widths[p]));
+            assert_eq!(frame.planes(), SourcePlanes::Eight(views), "{chroma:?}");
+            let from_u16 = SourceFrame::from_u16(
+                &config,
+                3,
+                core::array::from_fn(|p| (&wide[p][..], widths[p] + pad)),
+            )?;
+            assert_eq!(from_u16, frame, "{chroma:?}");
+            assert_eq!(SourceFrame::new(&config, 3, frame.samples())?, frame);
+        }
         Ok(())
     }
 
@@ -244,7 +370,10 @@ mod tests {
         config.bit_depth = BitDepth::Ten;
         let y = [1000, 900, 800, u16::MAX, 700, 600, 500];
         let frame = SourceFrame::from_u16(&config, 0, [(&y, 4), (&[0; 2], 2), (&[0; 2], 2)])?;
-        assert_eq!(frame.planes()[0], [1000, 900, 800, 700, 600, 500]);
+        let packed = [1000, 900, 800, 700, 600, 500];
+        let planes = [(&packed[..], 3), (&[0; 2], 2), (&[0; 2], 2)];
+        assert_eq!(frame.planes(), SourcePlanes::Ten(planes));
+        assert_eq!(SourceFrame::new(&config, 0, frame.samples())?, frame);
         Ok(())
     }
 
@@ -282,17 +411,31 @@ mod tests {
 
     #[test]
     fn rejects_samples_above_the_bit_depth() {
-        let mut config = Config::new(2, 2);
-        config.bit_depth = BitDepth::Ten;
-        let planes = [vec![1023; 4], vec![1024], vec![0]];
-        assert!(matches!(
-            SourceFrame::new(&config, 0, planes),
-            Err(Error::SampleOutOfRange {
-                plane: 1,
-                sample: 1024,
-                max: 1023
-            })
-        ));
+        let mut config = Config::new(2, 4);
+        for (bit_depth, max) in [(BitDepth::Eight, 255), (BitDepth::Ten, 1023)] {
+            config.bit_depth = bit_depth;
+            let planes = [vec![max; 8], vec![max, max + 1], vec![max + 2; 2]];
+            let views = planes.each_ref().map(|plane| (&plane[..], plane.len() / 4));
+            let views = [views[0], (views[1].0, 1), (views[2].0, 1)];
+            for frame in [
+                SourceFrame::from_u16(&config, 0, views),
+                SourceFrame::new(&config, 0, planes.clone()),
+            ] {
+                let Err(Error::SampleOutOfRange {
+                    plane,
+                    sample,
+                    max: limit,
+                }) = frame
+                else {
+                    panic!("{bit_depth:?} accepts {}", max + 1);
+                };
+                assert_eq!((plane, sample, limit), (1, max + 1, max));
+            }
+        }
+        let config = Config {
+            bit_depth: BitDepth::Ten,
+            ..Config::new(2, 2)
+        };
         assert!(matches!(
             SourceFrame::from_u8(&config, 0, [(&[0; 4], 2), (&[0], 1), (&[0], 1)]),
             Err(Error::BitDepthMismatch { .. })

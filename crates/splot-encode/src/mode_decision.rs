@@ -30,7 +30,7 @@ use crate::motion_search::MotionSearch;
 use crate::preset::PresetParams;
 use crate::rd::coeff_rate::RateSink;
 use crate::rd::partition::{
-    PartitionMemo, PartitionSearch, search_guided_with_memo, select_first_pass_levels,
+    Candidates, PartitionMemo, PartitionSearch, search_guided_with_memo, select_first_pass_levels,
 };
 use crate::rd::stages::{CandidateClass, StageLimits};
 use crate::rd::{Bits, Lambda, RdCost};
@@ -1935,30 +1935,30 @@ impl PartitionSearch for TrialCoder<'_, '_> {
 
     /// The allowed partitions of `node`, without those with a leaf that can
     /// code neither an intra nor an inter block.
-    fn partitions(&self, node: PartitionNode) -> Result<Vec<Partition>> {
+    fn partitions(&self, node: PartitionNode) -> Result<Candidates<PartitionNode>> {
         let options = self.syntax.partition_options(node)?;
         if let Some(implied) = options.implied().filter(|&p| options.allows(p)) {
-            return Ok(vec![implied]);
+            let children = match implied {
+                Partition::None => Vec::new(),
+                _ => self.syntax.children(node, implied)?,
+            };
+            return Ok(vec![(implied, children)]);
         }
         let mut allowed = Vec::with_capacity(PARTITIONS.len());
         for partition in PARTITIONS.into_iter().filter(|&p| options.allows(p)) {
-            if codable_children(self.syntax, node, partition)? {
-                allowed.push(partition);
+            if let Some(children) = codable_children(self.syntax, node, partition)? {
+                allowed.push((partition, children));
             }
         }
         if node.is_chroma_part() && !self.luma.is_empty() && self.preset.sdp_chroma_search == 0 {
             let luma = self.luma.get(&self.key(node)).copied();
-            let merges: Vec<Partition> = allowed
-                .iter()
-                .copied()
-                .filter(|&p| p == Partition::None || Some(p) == luma)
-                .collect();
-            if merges.is_empty() {
+            let merges = |&(p, _): &(Partition, _)| p == Partition::None || Some(p) == luma;
+            allowed.retain(merges);
+            if allowed.is_empty() {
                 return Err(TileWriterError::Shape(
                     "a chroma node that cannot merge luma",
                 ));
             }
-            return Ok(merges);
         }
         Ok(allowed)
     }

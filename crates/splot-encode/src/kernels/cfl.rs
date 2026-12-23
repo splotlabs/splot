@@ -3,10 +3,11 @@
 
 //! Joint luma fits for the three CfL filters in § 7.13.5.
 
+use super::motion::load8;
 use crate::encoder_syntax::{CFL_FILTERS_420, CFL_FILTERS_422};
-use crate::frame::SourceFrame;
+use crate::frame::{SourceFrame, SourcePlanes};
 use fearless_simd::{Simd, i32x4, prelude::*, u16x8};
-use splot_recon::PlaneSize;
+use splot_recon::{PlaneSize, ReconSample};
 
 /// Residual energy for all three CfL filters over complete chroma blocks.
 pub(crate) fn costs(frame: &SourceFrame) -> [u128; 3] {
@@ -17,23 +18,34 @@ pub(crate) fn costs(frame: &SourceFrame) -> [u128; 3] {
     if width < 8 || height < 8 || width == luma.width() {
         return [0; 3];
     }
-    super::encode_simd!(simd => if luma.height() != height {
-        fit::<_, true>(simd, frame, luma, chroma)
+    match frame.planes() {
+        SourcePlanes::Eight(planes) => plane_costs(planes, luma, chroma),
+        SourcePlanes::Ten(planes) => plane_costs(planes, luma, chroma),
+    }
+}
+
+fn plane_costs<T: ReconSample>(
+    planes: [(&[T], usize); 3],
+    luma: PlaneSize,
+    chroma: PlaneSize,
+) -> [u128; 3] {
+    super::encode_simd!(simd => if luma.height() != chroma.height() {
+        fit::<_, _, true>(simd, planes, luma, chroma)
     } else {
-        fit::<_, false>(simd, frame, luma, chroma)
+        fit::<_, _, false>(simd, planes, luma, chroma)
     })
 }
 
 /// A filtered 10-bit sample is at most 8184 in Q3. The eight values per lane
 /// sum in u16 and all 64 squares sum in u32. Square the covariance in i128.
-fn fit<S: Simd, const VERTICAL: bool>(
+fn fit<S: Simd, T: ReconSample, const VERTICAL: bool>(
     simd: S,
-    frame: &SourceFrame,
+    planes: [(&[T], usize); 3],
     y_size: PlaneSize,
     c_size: PlaneSize,
 ) -> [u128; 3] {
     splot_core::in_scope!(simd, {
-        let [luma, u_plane, v_plane] = frame.planes();
+        let [luma, u_plane, v_plane] = planes.map(|(samples, _)| samples);
         let (luma_width, luma_height) = (y_size.width(), y_size.height());
         let (width, height) = (c_size.width(), c_size.height());
         let mut costs = [0u128; 3];
@@ -49,18 +61,15 @@ fn fit<S: Simd, const VERTICAL: bool>(
                 let load = |y: usize| {
                     splot_core::in_scope!(simd, {
                         let row = &luma[y * luma_width..(y + 1) * luma_width];
-                        let lo = u16x8::from_slice(simd, &row[x..x + 8]);
+                        let edge = |x: usize| u16x8::splat(simd, row[x].to_u16());
+                        let lo = load8(simd, &row[x..x + 8]);
                         let hi = if x + 16 <= luma_width {
-                            u16x8::from_slice(simd, &row[x + 8..x + 16])
+                            load8(simd, &row[x + 8..x + 16])
                         } else {
-                            simd.slide_u16x8::<1>(
-                                u16x8::from_slice(simd, &row[x + 7..x + 15]),
-                                u16x8::splat(simd, row[x + 14]),
-                            )
+                            simd.slide_u16x8::<1>(load8(simd, &row[x + 7..x + 15]), edge(x + 14))
                         };
                         let (mid, right) = lo.deinterleave(hi);
-                        let prev = simd
-                            .slide_u16x8::<7>(u16x8::splat(simd, row[x.saturating_sub(1)]), right);
+                        let prev = simd.slide_u16x8::<7>(edge(x.saturating_sub(1)), right);
                         [prev, mid, right]
                     })
                 };
@@ -71,8 +80,7 @@ fn fit<S: Simd, const VERTICAL: bool>(
                 };
                 for row in top..top + 8 {
                     let pos = row * width + left;
-                    let [cb, cr] =
-                        [u_plane, v_plane].map(|s| u16x8::from_slice(simd, &s[pos..pos + 8]));
+                    let [cb, cr] = [u_plane, v_plane].map(|s| load8(simd, &s[pos..pos + 8]));
                     let mid = load(row << VERTICAL as usize);
                     let below = if VERTICAL {
                         load((2 * row + 1).min(luma_height - 1))
@@ -130,7 +138,7 @@ pub(crate) fn costs_scalar(frame: &SourceFrame) -> [u128; 3] {
     if luma.width() == width {
         return [0; 3];
     }
-    let [source, u_plane, v_plane] = frame.planes();
+    let [source, u_plane, v_plane] = &frame.samples();
     let mut costs = [0; 3];
     for (filter, cost) in costs.iter_mut().enumerate() {
         for top in (0..height / 8 * 8).step_by(8) {

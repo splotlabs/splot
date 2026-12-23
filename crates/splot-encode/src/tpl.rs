@@ -20,8 +20,9 @@
 use std::collections::BTreeMap;
 
 use crate::encoder_syntax::dct_recon_params;
-use splot_recon::{BitDepth, PlaneId};
+use splot_recon::{BitDepth, PlaneId, PlaneSize, ReconSample};
 
+use crate::frame::{SourceFrame, SourcePlanes};
 use crate::gop::GopFrame;
 use crate::kernels::moments8x8;
 use crate::lookahead::{BLOCK, Lookahead};
@@ -581,22 +582,59 @@ const MAX_SSIM_TWICE_VAR_Q4: u64 = 2 * 192 * 16;
 /// logarithm lets us select the three ranks before looking up their logs.
 #[inline(never)]
 pub(crate) fn ssim_lambda_log2(
-    luma: &[u16],
-    (width, height): (usize, usize),
-    bit_depth: BitDepth,
-    (sb_cols, sb_rows, sb_luma): (usize, usize, usize),
+    source: &SourceFrame,
+    grid: (usize, usize, usize),
     strength: u8,
     qindex: Option<u16>,
 ) -> Vec<i32> {
-    let (cols, rows) = (width / SSIM_BLOCK, height / SSIM_BLOCK);
-    if strength == 0 || cols == 0 || rows == 0 {
+    let (sb_cols, sb_rows, _) = grid;
+    let size = source.plane_sizes()[0];
+    if strength == 0 || size.width() < SSIM_BLOCK || size.height() < SSIM_BLOCK {
         return vec![0; sb_cols * sb_rows];
     }
-    let shift = 7 + 2 * (bit_depth.bits() - 8);
+    let depth_shift = source.bit_depth().bits() - 8;
+    let sb_scores = match source.planes() {
+        SourcePlanes::Eight([(luma, _), ..]) => ssim_scores(luma, size, depth_shift, grid),
+        SourcePlanes::Ten([(luma, _), ..]) => ssim_scores(luma, size, depth_shift, grid),
+    };
+    let (q_scale, pos_cap, min_count) = match qindex {
+        Some(qp) => {
+            let q8 = qp.saturating_sub(u16::from(depth_shift) * 24);
+            let scale = (75 + (i64::from(q8) - 64).clamp(0, 120) * 45 / 80).min(125);
+            (scale, 36, 2)
+        }
+        None => (100, i64::MAX, 1),
+    };
+    let count = sb_scores.iter().flatten().count();
+    if count < min_count {
+        return vec![0; sb_cols * sb_rows];
+    }
+    let mean = sb_scores.iter().flatten().sum::<i64>() / count as i64;
+    sb_scores
+        .into_iter()
+        .map(|score| {
+            score.map_or(0, |v| {
+                let raw = (v - mean) * i64::from(strength) * q_scale / 10_000;
+                raw.min(pos_cap) as i32
+            })
+        })
+        .collect()
+}
+
+/// The octile blend of [`ssim_lambda_log2`] of each superblock; `None` without
+/// a whole subblock. `luma` has `8 + depth_shift` bits.
+fn ssim_scores<T: ReconSample>(
+    luma: &[T],
+    size: PlaneSize,
+    depth_shift: u8,
+    (sb_cols, sb_rows, sb_luma): (usize, usize, usize),
+) -> Vec<Option<i64>> {
+    let width = size.width();
+    let (cols, rows) = (width / SSIM_BLOCK, size.height() / SSIM_BLOCK);
+    let shift = 7 + 2 * depth_shift;
     let per_sb = (sb_luma / SSIM_BLOCK).max(1);
     let mut sb_vals = Vec::with_capacity(per_sb * per_sb);
-    let (mut sum, mut count) = (0i64, 0i64);
-    let sb_scores: Vec<i64> = (0..sb_rows * sb_cols)
+    (0..sb_rows * sb_cols)
         .map(|index| {
             let (row, col) = (index / sb_cols * per_sb, index % sb_cols * per_sb);
             sb_vals.clear();
@@ -611,38 +649,12 @@ pub(crate) fn ssim_lambda_log2(
             }
             let len = sb_vals.len();
             if len == 0 {
-                return i64::MIN;
+                return None;
             }
             sb_vals.select_nth_unstable(len / 2);
             sb_vals[..=len / 2].sort_unstable();
             let log = |i: usize| i64::from(log2_q8(u32::from(sb_vals[i]) + 936));
-            let score = (log(len / 4) + 2 * log(len * 3 / 8) + log(len / 2)) / 4;
-            sum += score;
-            count += 1;
-            score
-        })
-        .collect();
-    let (q_scale, pos_cap, min_count) = match qindex {
-        Some(qp) => {
-            let q8 = qp.saturating_sub(u16::from(bit_depth.bits() - 8) * 24);
-            let scale = (75 + (i64::from(q8) - 64).clamp(0, 120) * 45 / 80).min(125);
-            (scale, 36, 2)
-        }
-        None => (100, i64::MAX, 1),
-    };
-    if count < min_count {
-        return vec![0; sb_cols * sb_rows];
-    }
-    let mean = sum / count;
-    sb_scores
-        .into_iter()
-        .map(|v| {
-            if v == i64::MIN {
-                0
-            } else {
-                let raw = (v - mean) * i64::from(strength) * q_scale / 10_000;
-                raw.min(pos_cap) as i32
-            }
+            Some((log(len / 4) + 2 * log(len * 3 / 8) + log(len / 2)) / 4)
         })
         .collect()
 }
@@ -690,6 +702,14 @@ mod tests {
     use crate::gop::{GopPlanner, GopStep};
     use crate::lookahead::tests::frame;
 
+    /// A monochrome frame of `luma`.
+    fn luma_frame(bit_depth: BitDepth, (w, h): (usize, usize), luma: &[u16]) -> SourceFrame {
+        let mut config = Config::new(w as u32, h as u32);
+        config.bit_depth = bit_depth;
+        config.chroma = splot_recon::PixelFormat::Monochrome;
+        SourceFrame::from_u16(&config, 0, [(luma, w), (&[], 0), (&[], 0)]).unwrap()
+    }
+
     /// A textured superblock takes a larger lambda than a flat one, the moves
     /// sum to about zero, and 10-bit samples four times the 8-bit ones move
     /// it alike.
@@ -707,7 +727,8 @@ mod tests {
             })
             .collect();
         let score = |plane: &[u16], depth, strength| {
-            ssim_lambda_log2(plane, (width, height), depth, (2, 1, 32), strength, None)
+            let source = luma_frame(depth, (width, height), plane);
+            ssim_lambda_log2(&source, (2, 1, 32), strength, None)
         };
         let moves = score(&luma, BitDepth::Eight, 100);
         assert!(moves[0] < 0 && moves[1] > 0, "{moves:?}");
@@ -752,7 +773,7 @@ mod tests {
                 let mut lookahead = Lookahead::new(&config, &row, None);
                 let mut source = frame(&config, 0, 0, 0);
                 if black {
-                    let planes = source.planes().clone().map(|plane| vec![16; plane.len()]);
+                    let planes = source.samples().map(|plane| vec![16; plane.len()]);
                     source = crate::frame::SourceFrame::new(&config, 0, planes).unwrap();
                 }
                 lookahead.push(&source, 0);
@@ -1104,7 +1125,8 @@ mod tests {
         let luma: Vec<u16> = (0..w * h)
             .map(|i| [160, 96][(i % w / 4 + i / w / 4) % 2])
             .collect();
-        let moves = ssim_lambda_log2(&luma, (w, h), BitDepth::Eight, (2, 1, 128), 45, None);
+        let source = luma_frame(BitDepth::Eight, (w, h), &luma);
+        let moves = ssim_lambda_log2(&source, (2, 1, 128), 45, None);
         assert_eq!(moves, vec![0, 0]);
     }
 
@@ -1177,7 +1199,7 @@ mod tests {
             })
             .collect();
         let boost = |plane: &[u16], depth, q| {
-            ssim_lambda_log2(plane, (w, h), depth, (2, 1, 32), 40, Some(q))
+            ssim_lambda_log2(&luma_frame(depth, (w, h), plane), (2, 1, 32), 40, Some(q))
         };
         let low_q = boost(&luma, BitDepth::Eight, 80);
         let high_q = boost(&luma, BitDepth::Eight, 160);

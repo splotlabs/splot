@@ -18,11 +18,11 @@ use fearless_simd::{
 use splot_recon::ReconSample;
 
 use super::motion::load8;
-use super::{BlockDims, fresh_lanes, load_last_u16x16, load_u16_as_i32, pack_low_u16_8};
+use super::{BlockDims, fresh_lanes, load_last16, load_u16_as_i32, load16, pack_low_u16_8};
 
 /// The first `dims.height()` rows of a strided block, each `dims.width()` wide.
 #[cfg(test)]
-fn rows(samples: &[u16], stride: usize, dims: BlockDims) -> impl Iterator<Item = &[u16]> {
+fn rows<T>(samples: &[T], stride: usize, dims: BlockDims) -> impl Iterator<Item = &[T]> {
     debug_assert!(stride >= dims.width());
     samples
         .chunks(stride.max(1))
@@ -31,53 +31,67 @@ fn rows(samples: &[u16], stride: usize, dims: BlockDims) -> impl Iterator<Item =
 }
 
 #[cfg(test)]
-fn row_pairs<'a>(
-    src: &'a [u16],
+fn row_pairs<'a, A, B>(
+    src: &'a [A],
     src_stride: usize,
-    pred: &'a [u16],
+    pred: &'a [B],
     pred_stride: usize,
     dims: BlockDims,
-) -> impl Iterator<Item = (&'a [u16], &'a [u16])> {
+) -> impl Iterator<Item = (&'a [A], &'a [B])> {
     rows(src, src_stride, dims).zip(rows(pred, pred_stride, dims))
 }
 
 #[cfg(test)]
-pub(super) fn sad_scalar(
-    src: &[u16],
+pub(super) fn sad_scalar<A: ReconSample, B: ReconSample>(
+    src: &[A],
     src_stride: usize,
-    pred: &[u16],
+    pred: &[B],
     pred_stride: usize,
     dims: BlockDims,
 ) -> u32 {
     row_pairs(src, src_stride, pred, pred_stride, dims)
         .flat_map(|(a, b)| a.iter().zip(b))
-        .map(|(&a, &b)| u32::from(a.abs_diff(b)))
+        .map(|(&a, &b)| u32::from(a.to_u16().abs_diff(b.to_u16())))
         .sum()
 }
 
 #[cfg(test)]
-pub(super) fn sse_row_scalar(a: &[u16], b: &[u16]) -> u64 {
+pub(super) fn sse_row_scalar<A: ReconSample, B: ReconSample>(a: &[A], b: &[B]) -> u64 {
     a.iter()
         .zip(b)
-        .map(|(&a, &b)| u64::from(a.abs_diff(b)).pow(2))
+        .map(|(&a, &b)| u64::from(a.to_u16().abs_diff(b.to_u16())).pow(2))
         .sum()
+}
+
+/// The sum and the maximum of the absolute differences of two rows of one
+/// length, at most 65,536.
+pub(crate) fn abs_diff_row<A: ReconSample, B: ReconSample>(a: &[A], b: &[B]) -> (u32, u16) {
+    super::encode_simd!(simd => {
+        let (mut sum, mut max) = (u32x8::splat(simd, 0), u16x16::splat(simd, 0));
+        row_packs(simd, a, b, |a, b| {
+            sum += absolute_pairs(a, b);
+            max = max.max(a.max(b) - a.min(b));
+        });
+        (sum.reduce_sum(), max.reduce_max())
+    })
 }
 
 /// Sum and sum of squares of eight rows. Missing or short rows contribute zero.
 /// With d = x − 2¹⁵, each pair of d² fits u32. Recover Σx² from
 /// Σd² + 2¹⁶ Σx − 64 × 2³⁰ after widening.
 #[inline]
-pub(crate) fn moments8x8(block: &[u16], stride: usize) -> (u64, u64) {
+pub(crate) fn moments8x8<T: ReconSample>(block: &[T], stride: usize) -> (u64, u64) {
     super::encode_simd!(simd => {
         let full = block.len() >= 7 * stride + 8;
+        let missing = [T::default(); 8];
         let load = |i: usize| {
             let at = i * stride;
             let row = if full {
                 &block[at..at + 8]
             } else {
-                block.get(at..at + 8).unwrap_or(&[0; 8])
+                block.get(at..at + 8).unwrap_or(&missing)
             };
-            u16x8::from_slice(simd, row)
+            load8(simd, row)
         };
         let mut sum = i32x8::splat(simd, 0);
         let mut squares = u64x4::splat(simd, 0);
@@ -92,7 +106,7 @@ pub(crate) fn moments8x8(block: &[u16], stride: usize) -> (u64, u64) {
 }
 
 /// [`sse_row_scalar`] in 16 lanes; a final group adds only its fresh lanes.
-pub(super) fn sse_row_simd(a: &[u16], b: &[u16]) -> u64 {
+pub(super) fn sse_row_simd<A: ReconSample, B: ReconSample>(a: &[A], b: &[B]) -> u64 {
     super::encode_simd!(simd => sse_row_kernel(simd, a, b))
 }
 
@@ -115,45 +129,43 @@ fn sum_pairs<S: Simd>(acc: u32x8<S>) -> u64 {
 }
 
 #[inline]
-fn full_packs<S: Simd>(simd: S, a: &[u16], b: &[u16], mut f: impl FnMut(u16x16<S>, u16x16<S>)) {
+fn full_packs<S: Simd, A: ReconSample, B: ReconSample>(
+    simd: S,
+    a: &[A],
+    b: &[B],
+    mut f: impl FnMut(u16x16<S>, u16x16<S>),
+) {
     for (a, b) in a.as_chunks::<16>().0.iter().zip(b.as_chunks::<16>().0) {
-        f(
-            u16x16::load_array_ref(simd, a),
-            u16x16::load_array_ref(simd, b),
-        );
+        f(A::lanes(simd, a), B::lanes(simd, b));
     }
 }
 
 #[inline]
-fn row_packs<S: Simd>(simd: S, a: &[u16], b: &[u16], mut f: impl FnMut(u16x16<S>, u16x16<S>)) {
+fn row_packs<S: Simd, A: ReconSample, B: ReconSample>(
+    simd: S,
+    a: &[A],
+    b: &[B],
+    mut f: impl FnMut(u16x16<S>, u16x16<S>),
+) {
     full_packs(simd, a, b, &mut f);
     let fresh = a.len() % 16;
     if fresh != 0 {
         let mask = u16x16::load_array(simd, fresh_lanes(fresh));
-        f(
-            load_last_u16x16(simd, a) & mask,
-            load_last_u16x16(simd, b) & mask,
-        );
+        f(load_last16(simd, a) & mask, load_last16(simd, b) & mask);
     }
 }
 
 #[inline]
-fn sse_row_kernel<S: Simd>(simd: S, a: &[u16], b: &[u16]) -> u64 {
+fn sse_row_kernel<S: Simd, A: ReconSample, B: ReconSample>(simd: S, a: &[A], b: &[B]) -> u64 {
     let len = a.len().min(b.len());
     let (a, b) = (&a[..len], &b[..len]);
     if len <= 16 {
-        return sse_pack(simd, load_last_u16x16(simd, a), load_last_u16x16(simd, b));
+        return sse_pack(simd, load_last16(simd, a), load_last16(simd, b));
     }
     if len <= 32 {
         let mask = u16x16::load_array(simd, fresh_lanes(len - 16));
-        let load = |s: &[u16]| {
-            (
-                u16x16::from_slice(simd, &s[..16]),
-                load_last_u16x16(simd, s) & mask,
-            )
-        };
-        let (a0, a1) = load(a);
-        let (b0, b1) = load(b);
+        let (a0, a1) = (load16(simd, a), load_last16(simd, a) & mask);
+        let (b0, b1) = (load16(simd, b), load_last16(simd, b) & mask);
         return sse_pack(simd, a0, b0) + sse_pack(simd, a1, b1);
     }
     if len > SSE_BATCH {
@@ -171,7 +183,7 @@ fn sse_row_kernel<S: Simd>(simd: S, a: &[u16], b: &[u16]) -> u64 {
 }
 
 #[cold]
-fn sse_long_row<S: Simd>(simd: S, a: &[u16], b: &[u16]) -> u64 {
+fn sse_long_row<S: Simd, A: ReconSample, B: ReconSample>(simd: S, a: &[A], b: &[B]) -> u64 {
     a.chunks(SSE_BATCH)
         .zip(b.chunks(SSE_BATCH))
         .map(|(a, b)| sse_row_kernel(simd, a, b))
@@ -204,17 +216,17 @@ fn sse_pack<S: Simd>(simd: S, a: u16x16<S>, b: u16x16<S>) -> u64 {
 }
 
 #[cfg(test)]
-pub(super) fn sse_scalar(
-    src: &[u16],
+pub(super) fn sse_scalar<A: ReconSample, B: ReconSample>(
+    src: &[A],
     src_stride: usize,
-    pred: &[u16],
+    pred: &[B],
     pred_stride: usize,
     dims: BlockDims,
 ) -> u64 {
     row_pairs(src, src_stride, pred, pred_stride, dims)
         .flat_map(|(a, b)| a.iter().zip(b))
         .map(|(&a, &b)| {
-            let d = u64::from(a.abs_diff(b));
+            let d = u64::from(a.to_u16().abs_diff(b.to_u16()));
             d * d
         })
         .sum()
@@ -222,10 +234,10 @@ pub(super) fn sse_scalar(
 
 macro_rules! register_block_reduction {
     ($method:ident, $entry:ident, $kernel:ident, $register:ident: $result:ty, $packed:ident, $rows:ident) => {
-        pub(super) fn $entry(
-            src: &[u16],
+        pub(super) fn $entry<A: ReconSample, B: ReconSample>(
+            src: &[A],
             src_stride: usize,
-            pred: &[u16],
+            pred: &[B],
             pred_stride: usize,
             dims: BlockDims,
         ) -> $result {
@@ -235,11 +247,11 @@ macro_rules! register_block_reduction {
         }
 
         #[inline]
-        fn $kernel<S: Simd>(
+        fn $kernel<S: Simd, A: ReconSample, B: ReconSample>(
             token: S,
-            src: &[u16],
+            src: &[A],
             src_stride: usize,
-            pred: &[u16],
+            pred: &[B],
             pred_stride: usize,
             dims: BlockDims,
         ) -> $result {
@@ -289,7 +301,7 @@ register_block_reduction!(sse, sse_simd, sse_kernel, register_sse: u64, sse_pack
 
 /// Gets the four rows of a complete strided 4×4 block.
 #[inline]
-fn block_4x4(samples: &[u16], stride: usize) -> Option<[&[u16; 4]; 4]> {
+fn block_4x4<T>(samples: &[T], stride: usize) -> Option<[&[T; 4]; 4]> {
     if stride < 4 {
         return None;
     }
@@ -304,25 +316,31 @@ fn block_4x4(samples: &[u16], stride: usize) -> Option<[&[u16; 4]; 4]> {
     ])
 }
 
-type PackedBlocks<'a> = [[&'a [u16; 4]; 4]; 2];
+type PackedBlocks<'a, A, B> = ([&'a [A; 4]; 4], [&'a [B; 4]; 4]);
 
 #[inline]
-fn blocks_4x4<'a>(
-    src: &'a [u16],
+fn blocks_4x4<'a, A, B>(
+    src: &'a [A],
     src_stride: usize,
-    pred: &'a [u16],
+    pred: &'a [B],
     pred_stride: usize,
     dims: BlockDims,
-) -> Option<PackedBlocks<'a>> {
+) -> Option<PackedBlocks<'a, A, B>> {
     if dims.width() != 4 || dims.height() != 4 {
         return None;
     }
-    Some([block_4x4(src, src_stride)?, block_4x4(pred, pred_stride)?])
+    Some((block_4x4(src, src_stride)?, block_4x4(pred, pred_stride)?))
 }
 
 #[inline]
-fn packed_vectors<S: Simd>(simd: S, blocks: PackedBlocks<'_>) -> [u16x16<S>; 2] {
-    blocks.map(|rows| u16x16::from_slice(simd, rows.map(|&row| row).as_flattened()))
+fn packed_vectors<S: Simd, A: ReconSample, B: ReconSample>(
+    simd: S,
+    (a, b): PackedBlocks<'_, A, B>,
+) -> [u16x16<S>; 2] {
+    [
+        load16(simd, a.map(|&row| row).as_flattened()),
+        load16(simd, b.map(|&row| row).as_flattened()),
+    ]
 }
 
 /// Bias each unsigned difference into the signed range for a widening
@@ -338,13 +356,19 @@ fn absolute_pairs<S: Simd>(a: u16x16<S>, b: u16x16<S>) -> u32x8<S> {
 }
 
 #[inline]
-fn sad_packed_4x4<S: Simd>(simd: S, blocks: PackedBlocks<'_>) -> u32 {
+fn sad_packed_4x4<S: Simd, A: ReconSample, B: ReconSample>(
+    simd: S,
+    blocks: PackedBlocks<'_, A, B>,
+) -> u32 {
     let [a, b] = packed_vectors(simd, blocks);
     absolute_pairs(a, b).reduce_sum()
 }
 
 #[inline]
-fn sse_packed_4x4<S: Simd>(simd: S, blocks: PackedBlocks<'_>) -> u64 {
+fn sse_packed_4x4<S: Simd, A: ReconSample, B: ReconSample>(
+    simd: S,
+    blocks: PackedBlocks<'_, A, B>,
+) -> u64 {
     let [a, b] = packed_vectors(simd, blocks);
     sse_pack(simd, a, b)
 }
@@ -352,36 +376,40 @@ fn sse_packed_4x4<S: Simd>(simd: S, blocks: PackedBlocks<'_>) -> u64 {
 /// Pack complete rows into one to four vectors. Both block sides
 /// are powers of two and at least four, so H always divides the height.
 #[inline]
-fn narrow_packs<S: Simd, const W: usize, const H: usize>(
+fn narrow_packs<S: Simd, A: ReconSample, B: ReconSample, const W: usize, const H: usize>(
     simd: S,
-    (a, sa): (&[u16], usize),
-    (b, sb): (&[u16], usize),
+    (a, sa): (&[A], usize),
+    (b, sb): (&[B], usize),
     h: usize,
     mut f: impl FnMut(u16x16<S>, u16x16<S>),
 ) {
+    #[inline]
+    fn load<T: ReconSample, const W: usize, const H: usize>(
+        (s, stride): (&[T], usize),
+        top: usize,
+    ) -> [[T; W]; H] {
+        core::array::from_fn(|i| {
+            let offset = (top + i) * stride;
+            let mut row = [T::default(); W];
+            row.copy_from_slice(&s[offset..offset + W]);
+            row
+        })
+    }
     for group in 0..h / H {
-        let load = |s: &[u16], stride: usize| -> [[u16; W]; H] {
-            core::array::from_fn(|i| {
-                let offset = (group * H + i) * stride;
-                let mut row = [0; W];
-                row.copy_from_slice(&s[offset..offset + W]);
-                row
-            })
-        };
         full_packs(
             simd,
-            load(a, sa).as_flattened(),
-            load(b, sb).as_flattened(),
+            load::<A, W, H>((a, sa), group * H).as_flattened(),
+            load::<B, W, H>((b, sb), group * H).as_flattened(),
             &mut f,
         );
     }
 }
 
 #[cold]
-fn partial_packs<S: Simd>(
+fn partial_packs<S: Simd, A: ReconSample, B: ReconSample>(
     simd: S,
-    (src, sa): (&[u16], usize),
-    (pred, sb): (&[u16], usize),
+    (src, sa): (&[A], usize),
+    (pred, sb): (&[B], usize),
     dims: BlockDims,
     mut f: impl FnMut(u16x16<S>, u16x16<S>),
 ) {
@@ -397,10 +425,10 @@ fn partial_packs<S: Simd>(
 }
 
 #[inline]
-fn block_packs<S: Simd>(
+fn block_packs<S: Simd, A: ReconSample, B: ReconSample>(
     simd: S,
-    (src, sa): (&[u16], usize),
-    (pred, sb): (&[u16], usize),
+    (src, sa): (&[A], usize),
+    (pred, sb): (&[B], usize),
     dims: BlockDims,
     mut visit: impl FnMut(u16x16<S>, u16x16<S>),
 ) {
@@ -410,11 +438,11 @@ fn block_packs<S: Simd>(
         && let (Some(a), Some(b)) = (src.get(..(h - 1) * sa + w), pred.get(..(h - 1) * sb + w))
     {
         match w {
-            4 => narrow_packs::<_, 4, 4>(simd, (a, sa), (b, sb), h, visit),
-            8 => narrow_packs::<_, 8, 2>(simd, (a, sa), (b, sb), h, visit),
-            16 => narrow_packs::<_, 16, 1>(simd, (a, sa), (b, sb), h, visit),
-            32 => narrow_packs::<_, 32, 1>(simd, (a, sa), (b, sb), h, visit),
-            64 => narrow_packs::<_, 64, 1>(simd, (a, sa), (b, sb), h, visit),
+            4 => narrow_packs::<_, _, _, 4, 4>(simd, (a, sa), (b, sb), h, visit),
+            8 => narrow_packs::<_, _, _, 8, 2>(simd, (a, sa), (b, sb), h, visit),
+            16 => narrow_packs::<_, _, _, 16, 1>(simd, (a, sa), (b, sb), h, visit),
+            32 => narrow_packs::<_, _, _, 32, 1>(simd, (a, sa), (b, sb), h, visit),
+            64 => narrow_packs::<_, _, _, 64, 1>(simd, (a, sa), (b, sb), h, visit),
             _ => {
                 for y in 0..h {
                     let a = &a[y * sa..y * sa + w];
@@ -431,24 +459,27 @@ fn block_packs<S: Simd>(
 }
 
 #[inline]
-fn sad_rows<S: Simd>(
+fn sad_rows<S: Simd, A: ReconSample, B: ReconSample>(
     simd: S,
-    src: &[u16],
+    src: &[A],
     src_stride: usize,
-    pred: &[u16],
+    pred: &[B],
     pred_stride: usize,
     dims: BlockDims,
 ) -> u32 {
     let (width, height) = (dims.width(), dims.height());
-    if let Some(sum) = splot_recon::encode_v4::distortion::sad_u16_v4(
-        crate::simd_backend(),
-        src,
-        src_stride,
-        pred,
-        pred_stride,
-        width,
-        height,
-    ) {
+    let words = A::u16_slice(src).zip(B::u16_slice(pred));
+    if let Some((src, pred)) = words
+        && let Some(sum) = splot_recon::encode_v4::distortion::sad_u16_v4(
+            crate::simd_backend(),
+            src,
+            src_stride,
+            pred,
+            pred_stride,
+            width,
+            height,
+        )
+    {
         return sum;
     }
     let mut acc = u32x8::splat(simd, 0);
@@ -464,6 +495,7 @@ fn sad_rows<S: Simd>(
     {
         #[cfg(target_arch = "aarch64")]
         if width.is_multiple_of(8)
+            && let Some((src, pred)) = A::u16_slice(src).zip(B::u16_slice(pred))
             && let Some(t) = simd.level().as_neon()
         {
             use core::arch::aarch64::*;
@@ -510,7 +542,13 @@ fn sad_rows<S: Simd>(
             return neon_sad_rows(t, src, src_stride, pred, pred_stride, (width, height));
         }
         if width == 8 {
-            narrow_packs::<_, 8, 2>(simd, (src, src_stride), (pred, pred_stride), height, add);
+            narrow_packs::<_, _, _, 8, 2>(
+                simd,
+                (src, src_stride),
+                (pred, pred_stride),
+                height,
+                add,
+            );
             return acc.reduce_sum();
         }
     }
@@ -712,11 +750,11 @@ fn sad_row_candidates<S: Simd>(
 }
 
 #[inline]
-fn sse_rows<S: Simd>(
+fn sse_rows<S: Simd, A: ReconSample, B: ReconSample>(
     simd: S,
-    src: &[u16],
+    src: &[A],
     src_stride: usize,
-    pred: &[u16],
+    pred: &[B],
     pred_stride: usize,
     dims: BlockDims,
 ) -> u64 {

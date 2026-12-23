@@ -9,13 +9,13 @@ use std::sync::Arc;
 
 use splot_core::headers::frame::{FrameSize, InterControl, ReferenceHeaderState};
 use splot_recon::{
-    BitDepth, InterpolationFilter, PlaneSize, PlaneSlice, SubpelPredictParams,
+    BitDepth, InterpolationFilter, PlaneSize, PlaneSlice, ReconSample, SubpelPredictParams,
     subpel_predict_block_strided_into_with,
 };
 
 use crate::config::Config;
 use crate::error::{Error, Result};
-use crate::frame::SourceFrame;
+use crate::frame::{PlaneStorage, SourceFrame, SourcePlanes};
 use crate::global_motion::GlobalModels;
 use crate::gop::{GopFrame, GopStep};
 use crate::hme::FrameMotion;
@@ -45,27 +45,30 @@ impl SourceFrame {
                 actual: self.bit_depth(),
             });
         }
-        let planes = config.with_plane_sizes(|sizes| {
+        config.with_plane_sizes(|sizes| {
             if sizes.len() != self.plane_sizes().len() {
                 return Err(Error::FrameConfigMismatch);
             }
-            let mut planes: [Vec<u16>; 3] = Default::default();
-            for (plane, (out, &size)) in planes.iter_mut().zip(sizes).enumerate() {
-                let (Some(samples), Some(&from)) =
-                    (self.planes().get(plane), self.plane_sizes().get(plane))
-                else {
-                    continue;
-                };
-                *out = resample(samples, from, size, self.bit_depth())?;
-            }
-            Ok(planes)
-        })??;
-        let resized = Self::new(config, self.pts(), planes)?;
-        Ok(if self.wants_key_frame() {
-            resized.with_key_frame()
-        } else {
-            resized
-        })
+            let planes = match self.planes() {
+                SourcePlanes::Eight(planes) => PlaneStorage::Eight(self.resampled(planes, sizes)?),
+                SourcePlanes::Ten(planes) => PlaneStorage::Ten(self.resampled(planes, sizes)?),
+            };
+            Ok(self.with_planes(sizes, planes))
+        })?
+    }
+
+    /// The `planes` of this frame resampled to `sizes`.
+    fn resampled<T: ReconSample>(
+        &self,
+        planes: [(&[T], usize); 3],
+        sizes: &[PlaneSize],
+    ) -> Result<[Vec<T>; 3]> {
+        let mut resampled: [Vec<T>; 3] = Default::default();
+        let from = planes.iter().zip(self.plane_sizes());
+        for ((out, (&(samples, _), &from)), &to) in resampled.iter_mut().zip(from).zip(sizes) {
+            *out = resample(samples, from, to, self.bit_depth())?;
+        }
+        Ok(resampled)
     }
 
     /// Resamples the frame to coded luma size `(width, height)` for per-frame
@@ -231,12 +234,12 @@ const fn scale_step(from: usize, to: usize) -> i64 {
 /// The `from`-sized `samples` resampled to `to`, sample centres aligned.
 /// Runs multiple SIMD stages when an axis exceeds the single-pass 2x downscale
 /// or 16x upscale step limit.
-fn resample(
-    samples: &[u16],
+fn resample<T: ReconSample>(
+    samples: &[T],
     from: PlaneSize,
     to: PlaneSize,
     bit_depth: BitDepth,
-) -> Result<Vec<u16>> {
+) -> Result<Vec<T>> {
     let step_x = scale_step(from.width(), to.width());
     let step_y = scale_step(from.height(), to.height());
     if (ONE / 16..=2 * ONE).contains(&step_x) && (ONE / 16..=2 * ONE).contains(&step_y) {
@@ -247,12 +250,12 @@ fn resample(
 
 #[cold]
 #[inline(never)]
-fn resample_multi_step(
-    samples: &[u16],
+fn resample_multi_step<T: ReconSample>(
+    samples: &[T],
     from: PlaneSize,
     to: PlaneSize,
     bit_depth: BitDepth,
-) -> Result<Vec<u16>> {
+) -> Result<Vec<T>> {
     let next_axis = |cur: usize, dst: usize| -> usize {
         let step = scale_step(cur, dst);
         if step > 2 * ONE {
@@ -265,7 +268,7 @@ fn resample_multi_step(
     };
     let mut cur_size = from;
     let mut owned = Vec::new();
-    let mut cur: &[u16] = samples;
+    let mut cur = samples;
     while cur_size != to {
         let next_w = next_axis(cur_size.width(), to.width());
         let next_h = next_axis(cur_size.height(), to.height());
@@ -281,12 +284,12 @@ fn resample_multi_step(
 }
 
 /// Single-stage SIMD resample of `from`-sized `samples` to `to`.
-fn resample_step(
-    samples: &[u16],
+fn resample_step<T: ReconSample>(
+    samples: &[T],
     from: PlaneSize,
     to: PlaneSize,
     bit_depth: BitDepth,
-) -> Result<Vec<u16>> {
+) -> Result<Vec<T>> {
     let failed = |source: splot_recon::ReconError| Error::Coding {
         stage: "resize",
         source: Box::new(source),
@@ -319,7 +322,7 @@ fn resample_step(
         stage: "resize allocation",
         source: Box::new(source),
     })?;
-    out.resize(len, 0);
+    out.resize(len, T::default());
     for y in (0..to.height()).step_by(TILE) {
         for x in (0..to.width()).step_by(TILE) {
             let params = SubpelPredictParams {
@@ -370,9 +373,25 @@ mod tests {
         Ok(())
     }
 
+    /// `u8` samples give the values of the same `u16` samples, overshoot at
+    /// the edges between extremes included.
+    #[test]
+    fn bytes_resample_like_words() -> Result<()> {
+        let words: Vec<u16> = (0..131 * 70)
+            .map(|i| if i / 9 % 2 == 0 { 255 } else { i % 7 })
+            .collect();
+        let bytes: Vec<u8> = words.iter().map(|&v| v as u8).collect();
+        for to in [size(131, 70), size(66, 35), size(90, 48), size(200, 101)] {
+            let wide = resample(&words, size(131, 70), to, BitDepth::Eight)?;
+            let narrow = resample(&bytes, size(131, 70), to, BitDepth::Eight)?;
+            assert!(narrow.iter().map(|&v| u16::from(v)).eq(wide), "{to:?}");
+        }
+        Ok(())
+    }
+
     #[test]
     fn flat_planes_stay_flat_at_every_ratio() -> Result<()> {
-        for (sample, bit_depth) in [(37, BitDepth::Eight), (1023, BitDepth::Ten)] {
+        for (sample, bit_depth) in [(37u16, BitDepth::Eight), (1023, BitDepth::Ten)] {
             let samples = vec![sample; 131 * 70];
             for denominator in 9..=16 {
                 let scale = |value: usize| (value * 8 + denominator / 2) / denominator;

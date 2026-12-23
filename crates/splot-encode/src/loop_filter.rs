@@ -31,7 +31,7 @@ use splot_core::headers::frame::{
 };
 use splot_core::headers::sequence::{CdefOnSkipTxfm, SequenceHeader, SuperblockSize};
 use splot_parallel::WorkerPool;
-use splot_recon::{DecodedFrame, Plane, PlaneId, PlaneSize, PlaneSlice};
+use splot_recon::{DecodedFrame, Plane, PlaneId, PlaneSize, PlaneSlice, ReconSample};
 
 use crate::error::{Error, Result};
 use crate::intra_frame::map_tiles;
@@ -1544,8 +1544,8 @@ impl Search<'_> {
 
 /// SSE of each visible plane of `frame` against `source`, which must have the
 /// same planes and sizes.
-pub(crate) fn frame_sse(
-    source: [Option<PlaneSlice<'_>>; 3],
+pub(crate) fn frame_sse<T: ReconSample>(
+    source: [Option<PlaneSlice<'_, T>>; 3],
     frame: &DecodedFrame<u16>,
 ) -> Result<[u64; 3]> {
     let mut sse = [0; 3];
@@ -1564,8 +1564,8 @@ pub(crate) fn frame_sse(
 
 /// SSE of `plane` against `source` over the visible part of
 /// `(left, top, width, height)`.
-fn plane_sse(
-    source: PlaneSlice<'_>,
+fn plane_sse<T: ReconSample>(
+    source: PlaneSlice<'_, T>,
     plane: &Plane<u16>,
     (left, top, width, height): (usize, usize, usize, usize),
 ) -> u64 {
