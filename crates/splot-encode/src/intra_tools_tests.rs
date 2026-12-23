@@ -568,6 +568,22 @@ fn moving_cell_of_a_still_page_splits_from_it() {
     assert!(bytes < 40, "{bytes} bytes");
 }
 
+/// A key frame codes a gradient of few levels with transforms: a palette is
+/// exact there, but its map costs much more.
+#[test]
+fn gradient_of_few_levels_does_not_take_a_palette() {
+    let config = config(128, 128, BitDepth::Eight, 9, 100);
+    let mut coder =
+        IntraFrameCoder::with_preset(&config, &crate::preset::SCREEN_PRESETS[10]).unwrap();
+    let luma = (0..128 * 128).map(|at| 100 + (at % 128 + at / 128) as u16 / 8);
+    let chroma = vec![128; 64 * 64];
+    let source = SourceFrame::new(&config, 0, [luma.collect(), chroma.clone(), chroma]).unwrap();
+    let plan = crate::gop::plan(0, config.keyint);
+    let coded = coder.encode_frame(&source, &plan, 100).unwrap();
+    let bytes = coded.temporal_unit.len();
+    assert!(bytes < 200, "{bytes} bytes");
+}
+
 /// Frame `index` of a 24x16 glyph tile repeated over the frame, panning by
 /// `(4, 2)` luma samples per frame, on flat chroma.
 pub(super) fn tiled_text(config: &Config, index: u32) -> SourceFrame {
@@ -1331,7 +1347,8 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
     let row = syntax.children(root, Partition::Horz).unwrap()[0];
     let node = syntax.children(row, Partition::Vert).unwrap()[0];
     let leaf = syntax.leaf(node).unwrap();
-    let refs = syntax.intrabc_ref_bvs(&leaf).unwrap();
+    let refs = syntax.intrabc_stack(&leaf).unwrap();
+    assert_eq!(&*refs, syntax.intrabc_ref_bvs(&leaf).unwrap());
     assert_eq!(refs.len(), 4);
     let vectors = syntax.intrabc_vectors(&leaf).unwrap();
     let adapting_rate =
@@ -1358,13 +1375,13 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
     let rate_zero = adapting_rate(syntax, refs[far], 0);
     let rate_far = adapting_rate(syntax, refs[far], far);
     assert_eq!(
-        crate::intrabc::intrabc_bv_rate(syntax, &leaf, refs[far], 0)
+        crate::intrabc::intrabc_bv_rate(syntax, &leaf, refs[far], 0, &refs)
             .unwrap()
             .unwrap(),
         rate_zero
     );
     assert_eq!(
-        crate::intrabc::intrabc_bv_rate(syntax, &leaf, refs[far], far)
+        crate::intrabc::intrabc_bv_rate(syntax, &leaf, refs[far], far, &refs)
             .unwrap()
             .unwrap(),
         rate_far
@@ -1374,7 +1391,7 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
         "zero-BVD at drl={far} ({rate_far:?}) should beat drl=0 + BVD ({rate_zero:?})"
     );
     assert_eq!(
-        crate::intrabc::best_drl_by_rate(syntax, &leaf, refs[far], refs.len())
+        crate::intrabc::best_drl_for_refs(syntax, &leaf, refs[far], &refs)
             .unwrap()
             .unwrap()
             .0,
@@ -1387,13 +1404,13 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
     let rate_near_zero = adapting_rate(syntax, near_far, 0);
     let rate_near_far = adapting_rate(syntax, near_far, far);
     assert_eq!(
-        crate::intrabc::intrabc_bv_rate(syntax, &leaf, near_far, 0)
+        crate::intrabc::intrabc_bv_rate(syntax, &leaf, near_far, 0, &refs)
             .unwrap()
             .unwrap(),
         rate_near_zero
     );
     assert_eq!(
-        crate::intrabc::intrabc_bv_rate(syntax, &leaf, near_far, far)
+        crate::intrabc::intrabc_bv_rate(syntax, &leaf, near_far, far, &refs)
             .unwrap()
             .unwrap(),
         rate_near_far
@@ -1403,7 +1420,7 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
         "small BVD at drl={far} ({rate_near_far:?}) should beat far BVD at drl=0 ({rate_near_zero:?})"
     );
     assert_eq!(
-        crate::intrabc::best_drl_by_rate(syntax, &leaf, near_far, refs.len())
+        crate::intrabc::best_drl_for_refs(syntax, &leaf, near_far, &refs)
             .unwrap()
             .unwrap()
             .0,
@@ -1416,7 +1433,7 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
     let (lx, ly) = (leaf.col4() * 4, leaf.row4() * 4);
     let mut hash_hit_case: Option<(MotionVector, usize)> = None;
     let bv_bits = |syntax: &mut _, bv| {
-        let bits = crate::intrabc::intrabc_bv_rate(syntax, &leaf, bv, 0).unwrap();
+        let bits = crate::intrabc::intrabc_bv_rate(syntax, &leaf, bv, 0, &refs).unwrap();
         bits.unwrap().0
     };
     for (unit, row, col) in [(8, 0, 100), (8, 5, 100), (2, 1, 41), (2, 5, 101)] {
@@ -1447,19 +1464,19 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
             let r0 = adapting_rate(syntax, bv, 0);
             let rf = adapting_rate(syntax, bv, l1_nearest);
             assert_eq!(
-                crate::intrabc::intrabc_bv_rate(syntax, &leaf, bv, 0)
+                crate::intrabc::intrabc_bv_rate(syntax, &leaf, bv, 0, &refs)
                     .unwrap()
                     .unwrap(),
                 r0
             );
             assert_eq!(
-                crate::intrabc::intrabc_bv_rate(syntax, &leaf, bv, l1_nearest)
+                crate::intrabc::intrabc_bv_rate(syntax, &leaf, bv, l1_nearest, &refs)
                     .unwrap()
                     .unwrap(),
                 rf
             );
             if r0 < rf {
-                let (picked, _) = crate::intrabc::best_drl_by_rate(syntax, &leaf, bv, refs.len())
+                let (picked, _) = crate::intrabc::best_drl_for_refs(syntax, &leaf, bv, &refs)
                     .unwrap()
                     .unwrap();
                 assert_eq!(picked, 0);

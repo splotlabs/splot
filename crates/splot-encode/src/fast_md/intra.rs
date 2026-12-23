@@ -53,6 +53,8 @@ pub(super) const INTER_INTRA_MODES: [IntraMode; 5] = [
     IntraMode::Paeth,
 ];
 
+/// The intra choice of `leaf` and its estimated cost. A palette has no price
+/// here, so `screen_cands` gets it and the choice without it for a trial.
 #[inline(never)]
 pub(super) fn choose_intra_leaf(
     syntax: &mut IntraTileSyntax,
@@ -61,6 +63,7 @@ pub(super) fn choose_intra_leaf(
     inputs: &FastMdInputs<'_>,
     leaf: &LeafBlock,
     samples: &mut Vec<u16>,
+    screen_cands: Option<&mut ([LeafChoice; 3], usize)>,
 ) -> crate::tile_writer::Result<(LeafChoice, RdCost)> {
     let fast_intra = inputs.level >= 2;
     if let Some((y_mode, angle_delta)) = leaf.chroma_part_luma() {
@@ -150,11 +153,21 @@ pub(super) fn choose_intra_leaf(
         return Ok((ibc, rd));
     }
 
+    let mut plain = choice;
     maybe_pick_screen_intra(syntax, coder, inputs, leaf, samples, best_satd, &mut choice)?;
 
     if leaf.has_chroma() && choice.modes.palette.is_none() {
         choice.modes.uv_mode =
             best_chroma_mode(syntax, coder, leaf, choice.modes, fast_intra, samples)?;
+    }
+    if choice.modes.palette.is_some()
+        && let Some(candidates) = screen_cands
+    {
+        if leaf.has_chroma() {
+            plain.modes.uv_mode =
+                best_chroma_mode(syntax, coder, leaf, plain.modes, fast_intra, samples)?;
+        }
+        *candidates = ([choice, plain, LeafChoice::DC], 2);
     }
     cost.rate += Bits::whole(2);
     Ok((choice, cost))
@@ -196,7 +209,7 @@ pub(super) fn try_intrabc_leaf(
     }
     let bv = MotionVector { row, col };
     let drl = syntax
-        .intrabc_ref_bvs(leaf)
+        .intrabc_stack(leaf)
         .ok()
         .and_then(|refs| {
             (0..refs.len()).min_by_key(|&i| {
