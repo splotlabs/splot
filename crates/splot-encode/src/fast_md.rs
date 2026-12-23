@@ -33,9 +33,8 @@ use splot_recon::{BitDepth, InterpolationFilter, secondary_transform_layout};
 
 use crate::coded_state::{IntraCells, intra_leaves};
 use crate::encoder_syntax::{
-    CompoundMode, CompoundModes, CompoundType, IntraMode, IntraTileSyntax, Ist, LeafBlock,
-    MotionVector, PartitionNode, RowReferences, SyntaxSnapshot, TransformBlock, TxPartition,
-    TxType,
+    CompoundMode, CompoundModes, CompoundType, IntraTileSyntax, Ist, LeafBlock, MotionVector,
+    PartitionNode, RowReferences, SyntaxSnapshot, TransformBlock, TxPartition, TxType,
 };
 use crate::error::{Error, Result, coding};
 use crate::headers::EncoderSegmentation;
@@ -850,20 +849,12 @@ fn choose_inter_leaf(
         let near_cap = 2;
         let mut early_zero_score = None;
         for (drl, &mv) in mvs.near.iter().take(near_cap).enumerate() {
-            if drl > 0
-                && inputs.level >= 2
-                && !is_base
-                && best.is_some_and(|(_, d, ..)| d <= area * 2)
-            {
+            if drl > 0 && !is_base && best.is_some_and(|(_, d, ..)| d <= area * 2) {
                 break;
             }
             let modes = single_inter_modes(0, InterMode::Near, drl, MotionVector::default());
-            let cand_sad = if inputs.level >= 2 {
-                motion.mv_sad(syntax, 0, rect, mv)?
-            } else {
-                u64::MAX
-            };
-            if drl > 0 && inputs.level >= 2 && best_sad != u64::MAX && cand_sad > best_sad {
+            let cand_sad = motion.mv_sad(syntax, 0, rect, mv)?;
+            if drl > 0 && best_sad != u64::MAX && cand_sad > best_sad {
                 continue;
             }
             let bits = 3 + drl as u32;
@@ -888,8 +879,7 @@ fn choose_inter_leaf(
                 early_zero_score = Some(score);
             }
         }
-        if inputs.level >= 2
-            && !screen_tools
+        if !screen_tools
             && syntax.skip_mode_allowed(leaf)
             && best.is_none_or(|(_, d, ..)| is_base || d > (area >> 1))
         {
@@ -922,19 +912,17 @@ fn choose_inter_leaf(
                 }
             }
         }
-        let skip_dup_global = inputs.level >= 2
-            && (mvs.near.iter().take(near_cap).any(|&n| n == mvs.global)
-                || (!is_base && best.is_some_and(|(_, d, ..)| d <= area * 2)));
+        let skip_dup_global = mvs.near.iter().take(near_cap).any(|&n| n == mvs.global)
+            || (!is_base && best.is_some_and(|(_, d, ..)| d <= area * 2));
         if !skip_dup_global {
             let mut g_sad = u64::MAX;
-            let pass_sad = inputs.level < 2
-                || best.is_none_or(|(_, d, ..)| {
-                    motion.mv_sad(syntax, 0, rect, mvs.global).is_ok_and(|sad| {
-                        g_sad = sad;
-                        let cap = if best_sad != u64::MAX { best_sad } else { d };
-                        sad <= cap.saturating_add(if is_base { cap >> 4 } else { 0 })
-                    })
-                });
+            let pass_sad = best.is_none_or(|(_, d, ..)| {
+                motion.mv_sad(syntax, 0, rect, mvs.global).is_ok_and(|sad| {
+                    g_sad = sad;
+                    let cap = if best_sad != u64::MAX { best_sad } else { d };
+                    sad <= cap.saturating_add(if is_base { cap >> 4 } else { 0 })
+                })
+            });
             if pass_sad {
                 let global_modes =
                     single_inter_modes(0, InterMode::Global, 0, MotionVector::default());
@@ -967,13 +955,9 @@ fn choose_inter_leaf(
         } else {
             area
         };
-        if let Some((best_cost, best_dist, best_bits, choice)) = best
+        if let Some((_, best_dist, best_bits, choice)) = best
             && early_zero_score.is_some()
-            && (best_dist <= max_early_dist
-                || (inputs.level >= 2 && !screen_tools && !is_base && best_sad <= area))
-            && ((inputs.context.frame == FrameKind::Leaf
-                && best_cost <= zero_mvd_pruning_bound / 2)
-                || inputs.level >= 2)
+            && (best_dist <= max_early_dist || (!screen_tools && !is_base && best_sad <= area))
         {
             return Ok((choice, rd_from_satd(lambda, best_dist, size, best_bits)));
         }
@@ -992,22 +976,16 @@ fn choose_inter_leaf(
         {
             return Ok((choice, rd_from_satd(lambda, dist, size, bits)));
         }
-        let skip_screen_me =
-            inputs.level >= 2 && screen_tools && best.is_some_and(|(_, d, ..)| d <= (area >> 2));
+        let skip_screen_me = screen_tools && best.is_some_and(|(_, d, ..)| d <= (area >> 2));
         let (found, found_sad) = if skip_screen_me {
             (base, u64::MAX)
-        } else if inputs.level >= 2 {
+        } else {
             let cutoff = if best_sad != u64::MAX {
                 best_sad.saturating_add(best_sad >> 3)
             } else {
                 best.map_or(u64::MAX, |(b_cost, ..)| b_cost)
             };
             motion.search_fast_sad_cost(syntax, 0, rect, &seeds[..seed_len], base, cutoff)?
-        } else {
-            (
-                motion.search(syntax, 0, rect, &seeds[..seed_len], base)?,
-                u64::MAX,
-            )
         };
         let snapped = snap_mv(found, base, syntax.mv_step());
         let dup_zero = snapped == mvs.global || mvs.near.first().is_some_and(|&n| snapped == n);
@@ -1031,15 +1009,14 @@ fn choose_inter_leaf(
                 LeafChoice::inter(InterPrediction::Single(new_modes)),
             );
         }
-        if inputs.level >= 2
-            && let Some((_, dist, bits, choice)) = best
+        if let Some((_, dist, bits, choice)) = best
             && dist == 0
         {
             return Ok((choice, rd_from_satd(lambda, dist, size, bits)));
         }
     }
 
-    let max_extra_refs = if inputs.level >= 2 {
+    let max_extra_refs = {
         let q_noise = u64::from(coder.qindex / 64);
         let keep_thresh = area.saturating_mul(if is_base {
             if has_future { 2 } else { 3 }
@@ -1062,8 +1039,6 @@ fn choose_inter_leaf(
         } else {
             1
         }
-    } else {
-        3
     };
     for ref_frame in 1..ref_count.min(max_extra_refs) {
         if bru_ref == Some(ref_frame) {
@@ -1072,13 +1047,12 @@ fn choose_inter_leaf(
         let mvs = syntax.single_mvs(leaf, ref_frame)?;
         let ref_penalty = ref_frame as u32;
         if let Some(&mv) = mvs.near.first() {
-            let pass_sad = inputs.level < 2
-                || best.is_none_or(|(_, d, ..)| {
-                    motion.mv_sad(syntax, ref_frame, rect, mv).is_ok_and(|sad| {
-                        let cap = if best_sad != u64::MAX { best_sad } else { d };
-                        sad <= cap.saturating_add(if is_base { cap >> 4 } else { 0 })
-                    })
-                });
+            let pass_sad = best.is_none_or(|(_, d, ..)| {
+                motion.mv_sad(syntax, ref_frame, rect, mv).is_ok_and(|sad| {
+                    let cap = if best_sad != u64::MAX { best_sad } else { d };
+                    sad <= cap.saturating_add(if is_base { cap >> 4 } else { 0 })
+                })
+            });
             if pass_sad {
                 let modes =
                     single_inter_modes(ref_frame, InterMode::Near, 0, MotionVector::default());
@@ -1092,12 +1066,10 @@ fn choose_inter_leaf(
                 );
             }
         }
-        if inputs.level == 1
-            || ((has_future || (is_base && inputs.far_references))
-                && ref_frame == 1
-                && !screen_tools
-                && best
-                    .is_none_or(|(_, d, ..)| d > area.saturating_mul(if is_base { 5 } else { 6 })))
+        if (has_future || (is_base && inputs.far_references))
+            && ref_frame == 1
+            && !screen_tools
+            && best.is_none_or(|(_, d, ..)| d > area.saturating_mul(if is_base { 5 } else { 6 }))
         {
             let mut seeds = [MotionVector::default(); 6];
             let mut seed_len = 0usize;
@@ -1108,44 +1080,36 @@ fn choose_inter_leaf(
                 }
             }
             let base = mvs.new_bases.first().copied().unwrap_or_default();
-            if !(inputs.level >= 2 && !is_base && best.is_some_and(|(_, d, ..)| d <= area * 2)) {
-                let found = if inputs.level >= 2 {
-                    let cutoff = if best_sad != u64::MAX {
-                        best_sad.saturating_add(best_sad >> 3)
-                    } else {
-                        best.map_or(u64::MAX, |(b_cost, ..)| b_cost)
-                    };
-                    motion
-                        .search_fast_sad_cost(
-                            syntax,
-                            ref_frame,
-                            rect,
-                            &seeds[..seed_len],
-                            base,
-                            cutoff,
-                        )?
-                        .0
-                } else {
-                    motion.search(syntax, ref_frame, rect, &seeds[..seed_len], base)?
-                };
-                let snapped = snap_mv(found, base, syntax.mv_step());
-                let mvd_sad = motion.rate(snapped, base);
-                searched[1] = Some((snapped, mvd_sad));
-                if mvs.near.first().is_none_or(|&n| snapped != n) {
-                    let new_modes = single_inter_modes(ref_frame, InterMode::New, 0, snapped);
-                    if syntax
-                        .inter_mvs(leaf, InterPrediction::Single(new_modes))
-                        .is_ok()
-                    {
-                        let score = single_mv_satd(syntax, ref_frame, snapped)?;
-                        consider(
-                            &mut best,
-                            score,
-                            5 + ref_penalty,
-                            mvd_sad,
-                            LeafChoice::inter(InterPrediction::Single(new_modes)),
-                        );
-                    }
+            let cutoff = if best_sad != u64::MAX {
+                best_sad.saturating_add(best_sad >> 3)
+            } else {
+                best.map_or(u64::MAX, |(b_cost, ..)| b_cost)
+            };
+            let (found, _) = motion.search_fast_sad_cost(
+                syntax,
+                ref_frame,
+                rect,
+                &seeds[..seed_len],
+                base,
+                cutoff,
+            )?;
+            let snapped = snap_mv(found, base, syntax.mv_step());
+            let mvd_sad = motion.rate(snapped, base);
+            searched[1] = Some((snapped, mvd_sad));
+            if mvs.near.first().is_none_or(|&n| snapped != n) {
+                let new_modes = single_inter_modes(ref_frame, InterMode::New, 0, snapped);
+                if syntax
+                    .inter_mvs(leaf, InterPrediction::Single(new_modes))
+                    .is_ok()
+                {
+                    let score = single_mv_satd(syntax, ref_frame, snapped)?;
+                    consider(
+                        &mut best,
+                        score,
+                        5 + ref_penalty,
+                        mvd_sad,
+                        LeafChoice::inter(InterPrediction::Single(new_modes)),
+                    );
                 }
             }
         }
@@ -1238,14 +1202,10 @@ fn choose_inter_leaf(
 
     let ibc_thresh = area.saturating_mul(if screen_tools {
         0
-    } else if inputs.level >= 2 {
-        if inputs.context.frame == FrameKind::Leaf {
-            10
-        } else {
-            7
-        }
+    } else if inputs.context.frame == FrameKind::Leaf {
+        10
     } else {
-        1
+        7
     });
     if let Some((buf, len)) = screen_cands.as_deref_mut()
         && let Some((_, _, _, inter_choice)) = best
@@ -1254,7 +1214,7 @@ fn choose_inter_leaf(
         *len += 1;
     }
 
-    if (inputs.level < 2 || screen_tools || coder.qindex < 160)
+    if (screen_tools || coder.qindex < 160)
         && best.is_none_or(|(_, d, ..)| d > ibc_thresh)
         && let Some((ibc_choice, ibc_cost, ibc_sse)) = try_intrabc_leaf(
             syntax,
@@ -1282,38 +1242,17 @@ fn choose_inter_leaf(
     }
 
     let intra_satd_floor = if screen_tools {
-        if inputs.level >= 2 {
-            if is_base { area >> 1 } else { area }
-        } else {
-            area.saturating_mul(2).max(zero_mvd_pruning_bound)
-        }
-    } else if inputs.level >= 2 {
+        if is_base { area >> 1 } else { area }
+    } else {
         let base_mult = if !is_base { 12 } else { 5 };
         area.saturating_mul(base_mult + u64::from(coder.qindex / 32))
             .max(zero_mvd_pruning_bound)
-    } else {
-        area.saturating_mul(6).max(zero_mvd_pruning_bound)
     };
     let need_intra = best.is_none_or(|(_, score, ..)| score > intra_satd_floor);
     if can_intra && need_intra {
-        let intra_modes: &[IntraMode] = if inputs.level >= 2 {
-            if is_base {
-                &INTER_INTRA_MODES[..4]
-            } else {
-                &INTER_INTRA_MODES[..3]
-            }
-        } else {
-            &INTER_INTRA_MODES[..]
-        };
-        let (mut intra_choice, mut intra_cost, mut intra_satd) = score_intra_modes(
-            syntax,
-            coder,
-            lambda,
-            leaf,
-            intra_modes,
-            inputs.level >= 2,
-            samples,
-        )?;
+        let intra_modes = &INTER_INTRA_MODES[..if is_base { 4 } else { 3 }];
+        let (mut intra_choice, mut intra_cost, mut intra_satd) =
+            score_intra_modes(syntax, coder, lambda, leaf, intra_modes, true, samples)?;
         if screen_tools
             && let Some(screen_satd) = maybe_pick_screen_intra(
                 syntax,
@@ -1328,18 +1267,9 @@ fn choose_inter_leaf(
             intra_satd = screen_satd;
             intra_cost = rd_from_satd(lambda, intra_satd, size, 6);
         }
-        if leaf.has_chroma()
-            && intra_choice.modes.palette.is_none()
-            && (screen_tools || inputs.level < 2 || is_base)
-        {
-            intra_choice.modes.uv_mode = best_chroma_mode(
-                syntax,
-                coder,
-                leaf,
-                intra_choice.modes,
-                inputs.level >= 2,
-                samples,
-            )?;
+        if leaf.has_chroma() && intra_choice.modes.palette.is_none() && (screen_tools || is_base) {
+            intra_choice.modes.uv_mode =
+                best_chroma_mode(syntax, coder, leaf, intra_choice.modes, true, samples)?;
         }
         if let Some((buf, len)) = screen_cands
             && *len < buf.len()
@@ -1358,7 +1288,6 @@ fn choose_inter_leaf(
             if leaf.has_chroma()
                 && intra_choice.modes.palette.is_none()
                 && !screen_tools
-                && inputs.level >= 2
                 && !is_base
             {
                 intra_choice.modes.uv_mode =
