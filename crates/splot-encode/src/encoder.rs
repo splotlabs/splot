@@ -111,10 +111,7 @@ pub(crate) struct CodedFrame {
     pub(crate) reference: Option<CodedReference>,
     /// The state after the frame, which took `reference`, when a later frame of
     /// the wave reads it.
-    pub(crate) next: Option<(
-        crate::coded_state::CodedState,
-        crate::coded_state::StoredFrame,
-    )>,
+    pub(crate) next: Option<(crate::coded_state::CodedState, FrameHeaderCore)>,
     /// The header of a `TIP_FRAME_AS_OUTPUT` frame, which
     /// [`FrameCoder::commit`] records in place of `reference`.
     pub(crate) tip_output: Option<FrameHeaderCore>,

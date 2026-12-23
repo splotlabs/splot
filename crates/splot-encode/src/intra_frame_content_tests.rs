@@ -751,20 +751,19 @@ fn md5_of_output(
     decoded
         .chunks(decoded.len() / frames)
         .map(|frame| {
-            let (y, chroma) = frame.split_at(luma);
-            let planes = if chroma.is_empty() {
-                vec![y]
-            } else {
-                let (u, v) = chroma.split_at(chroma.len() / 2);
-                vec![y, u, v]
-            };
             if per_plane {
+                let (y, chroma) = frame.split_at(luma);
+                let mut planes = vec![y];
+                if !chroma.is_empty() {
+                    let (u, v) = chroma.split_at(chroma.len() / 2);
+                    planes.extend([u, v]);
+                }
                 planes
                     .iter()
                     .map(|plane| Md5::digest(plane).into())
                     .collect()
             } else {
-                vec![Md5::digest(planes.concat()).into()]
+                vec![Md5::digest(frame).into()]
             }
         })
         .collect()
@@ -777,45 +776,24 @@ fn md5_of_output(
 /// and 8 threads.
 #[test]
 fn output_frames_carry_their_decoded_frame_hash() {
+    use BitDepth::{Eight, Ten};
+    use FrameHash::{Frame, PerPlane};
+    use PixelFormat::{Monochrome, Yuv420, Yuv422, Yuv444};
+
     let avmdec = avm_decoder();
     let cases = [
-        (
-            PixelFormat::Yuv420,
-            BitDepth::Eight,
-            FrameHash::Frame,
-            "sef_repeat",
-            false,
-        ),
-        (
-            PixelFormat::Yuv420,
-            BitDepth::Ten,
-            FrameHash::PerPlane,
-            "implicit_output",
-            true,
-        ),
-        (
-            PixelFormat::Yuv444,
-            BitDepth::Ten,
-            FrameHash::Frame,
-            "open_loop_key",
-            false,
-        ),
-        (
-            PixelFormat::Yuv420,
-            BitDepth::Eight,
-            FrameHash::PerPlane,
-            "max_tlayer_id",
-            false,
-        ),
-        (
-            PixelFormat::Monochrome,
-            BitDepth::Eight,
-            FrameHash::PerPlane,
-            "sef_repeat",
-            false,
-        ),
+        (Yuv420, Eight, Frame, "sef_repeat", false, false),
+        (Yuv420, Ten, PerPlane, "implicit_output", true, false),
+        (Yuv444, Ten, Frame, "open_loop_key", false, false),
+        (Yuv420, Eight, PerPlane, "max_tlayer_id", false, false),
+        (Monochrome, Eight, PerPlane, "sef_repeat", false, false),
+        (Yuv420, Eight, Frame, "sef_repeat", false, true),
+        (Yuv420, Ten, PerPlane, "implicit_output", true, true),
+        (Yuv422, Eight, PerPlane, "sef_repeat", false, true),
+        (Yuv444, Ten, Frame, "open_loop_key", false, true),
+        (Monochrome, Eight, PerPlane, "sef_repeat", false, true),
     ];
-    for (chroma, bit_depth, hash, field, film_grain) in cases {
+    for (chroma, bit_depth, hash, field, film_grain, crop) in cases {
         let value = match field {
             "open_loop_key" => "1",
             "max_tlayer_id" => "3",
@@ -827,6 +805,17 @@ fn output_frames_carry_their_decoded_frame_hash() {
         }
         let mut config = with_frame_metadata(&overrides, false);
         (config.chroma, config.bit_depth, config.film_grain) = (chroma, bit_depth, film_grain);
+        let (width, height) = if crop {
+            config.crop = Some(splot_core::headers::sequence::CroppingWindow {
+                left: 4,
+                right: 3,
+                top: 2,
+                bottom: 5,
+            });
+            (65, 33)
+        } else {
+            (72, 40)
+        };
         config.frame_metadata.decoded_frame_hash = Some(hash);
         config.frame_metadata.timecode = true;
         let repeats = field == "sef_repeat";
@@ -854,7 +843,7 @@ fn output_frames_carry_their_decoded_frame_hash() {
                 .all(|(_, flag, digests)| *flag == per_plane && digests.len() == planes)
         );
         let coded: Vec<_> = coded.into_iter().map(|(_, _, digests)| digests).collect();
-        let luma = 72 * 40 * if bit_depth == BitDepth::Eight { 1 } else { 2 };
+        let luma = width * height * if bit_depth == BitDepth::Eight { 1 } else { 2 };
         let ctx = splot_decode::DecodeContext::new(splot_decode::DecodeRuntimeConfig::new(
             splot_parallel::ThreadCount::from(1),
         ))
@@ -870,11 +859,20 @@ fn output_frames_carry_their_decoded_frame_hash() {
         );
         if let Some(avmdec) = &avmdec {
             let size = (72, 40);
-            let avm = avm_decode(avmdec, &units, size, bit_depth, "frame-hash");
-            assert!(
-                avm == decode(&units.concat()),
-                "AVM output differs: {chroma:?} {field}"
+            let name = "frame-hash";
+            let avm = crate::test_support::avm_decode_with_args(
+                avmdec,
+                &units,
+                size,
+                bit_depth,
+                name,
+                &["--verify=fatal", "--skip-film-grain"],
             );
+            assert!(avm == decoded, "AVM before film grain: {chroma:?} {field}");
+            if film_grain {
+                let shown = avm_decode(avmdec, &units, size, bit_depth, name);
+                assert!(shown == decode(&units.concat()), "AVM with film grain");
+            }
         }
         decoded[luma / 2] ^= 1;
         assert_ne!(md5_of_output(&decoded, 12, luma, per_plane), coded);
