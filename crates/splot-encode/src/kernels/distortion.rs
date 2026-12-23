@@ -63,12 +63,6 @@ pub(super) fn sse_row_scalar(a: &[u16], b: &[u16]) -> u64 {
         .sum()
 }
 
-/// Adds the squares of `d` to `acc`; a square of a `u16` difference fits `u32`.
-#[inline]
-pub(super) fn add_squares<S: Simd>(acc: &mut u64x4<S>, d: u32x8<S>) {
-    *acc += (d * d).pairwise_widening_add();
-}
-
 /// Sum and sum of squares of eight rows. Missing or short rows contribute zero.
 /// With d = x − 2¹⁵, each pair of d² fits u32. Recover Σx² from
 /// Σd² + 2¹⁶ Σx − 64 × 2³⁰ after widening.
