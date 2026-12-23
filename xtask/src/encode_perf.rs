@@ -19,7 +19,6 @@ use crate::util::{
 };
 
 const ACCEPT_KEY: &str = "Encode-Perf-Accept";
-const TOLERANCE_PCT: f64 = 0.5;
 
 type Clip = (&'static str, usize, usize, usize, &'static [u8]);
 const CLIPS: [Clip; 3] = [
@@ -168,11 +167,11 @@ pub(crate) fn run_encode_perf(root: &Path, options: &EncodePerfOptions) -> Resul
             .map_or("none, the counts are informational", |b| &b.sha)
     );
     println!(
-        "{:<15} {:>6} {:>9} {:>15} {:>15} {:>8}  sha256",
-        "clip", "preset", "fps", "head", "base", "delta%"
+        "{:<15} {:>6} {:>9} {:>15} {:>15} {:>8} {:>8} {:>7} {:>8}  sha256",
+        "clip", "preset", "fps", "head", "base", "delta%", "spread%", "limit%", "verdict"
     );
     let shown = |count: Option<u64>| count.map_or_else(|| "-".to_owned(), |c| c.to_string());
-    let mut regressions = Vec::new();
+    let mut failed = false;
     for &(name, width, height, frames, presets) in &CLIPS {
         let input = work.join(format!("{name}.y4m"));
         write_bytes(&input, synthetic_y4m(width, height, frames))?;
@@ -197,32 +196,28 @@ pub(crate) fn run_encode_perf(root: &Path, options: &EncodePerfOptions) -> Resul
                     })
                 })
             };
-            let head = measure(&splot).transpose()?.or(retired);
-            let base_count = base.as_ref().and_then(|b| measure(&b.bin)).transpose()?;
-            let delta = base_count.zip(head).map(|(b, h)| perf::delta_pct(b, h));
-            println!(
-                "{name:<15} {preset:>6} {fps:>9.3} {:>15} {:>15} {:>8}  {sha}",
-                shown(head),
-                shown(base_count),
-                delta.map_or_else(|| "-".to_owned(), |d| format!("{d:+.3}"))
-            );
-            if let (Some(b), Some(d)) = (&base, delta) {
-                let limit = TOLERANCE_PCT.max(perf::accepted_pct(&b.accepts, &row));
-                if d > limit {
-                    regressions.push(format!("{row} {d:+.3}% (limit {limit}%)"));
-                }
-            }
+            let head = measure(&splot).transpose()?.map(|m| m.0).or(retired);
+            print!("{name:<15} {preset:>6} {fps:>9.3} {:>15} ", shown(head));
+            let base_run = base.as_ref().and_then(|b| Some((b, measure(&b.bin)?)));
+            let (Some((base, base_run)), Some(head)) = (base_run, head) else {
+                println!("{0:>15} {0:>8} {0:>8} {0:>7} {0:>8}  {sha}", "-");
+                continue;
+            };
+            let (count, spread) = base_run?;
+            let delta = perf::delta_pct(count, head);
+            let accept = perf::accepted_pct(&base.accepts, &row);
+            let (limit, verdict) = perf::judge_row(delta, spread, accept);
+            let result = format!("{verdict:?}");
+            println!("{count:>15} {delta:>+8.3} {spread:>8.4} {limit:>7.2} {result:>8}  {sha}");
+            perf::annotate("encode-perf", &row, delta, verdict);
+            failed |= verdict == perf::Verdict::Fail;
         }
     }
     for (row, pct, reason) in base.iter().flat_map(|b| &b.accepts) {
         println!("{ACCEPT_KEY}: {row} +{pct}% {reason}");
     }
-    if !regressions.is_empty() {
-        let message = format!("encode instruction count rose: {}", regressions.join(", "));
-        if !options.report_only {
-            bail!("{message}; see the table, or add an `{ACCEPT_KEY}:` trailer");
-        }
-        println!("::warning::{message}");
+    if failed && !options.report_only {
+        bail!("encode instructions rose; see the table, or add an `{ACCEPT_KEY}:` trailer");
     }
     Ok(())
 }

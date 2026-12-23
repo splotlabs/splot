@@ -145,10 +145,13 @@ fn observation_preserves_packets_hashes_and_trace_on_different_schedules() {
                     .is_some_and(|(_, n)| n > 0)
             })
         };
-        assert_eq!(
-            seen(Metric::InterShortlist),
-            matches!(scope, Scope::Observe | Scope::Candidate)
-        );
+        for metric in [Metric::InterShortlist, Metric::InterPriceSkipped] {
+            assert_eq!(
+                seen(metric),
+                matches!(scope, Scope::Observe | Scope::Candidate),
+                "{metric:?}"
+            );
+        }
         assert_eq!(
             seen(Metric::MotionSearch),
             matches!(scope, Scope::Observe | Scope::Motion)
@@ -157,6 +160,61 @@ fn observation_preserves_packets_hashes_and_trace_on_different_schedules() {
             seen(Metric::PartitionTrial),
             matches!(scope, Scope::Observe | Scope::Budget)
         );
+        assert!(seen(Metric::Merged));
+        assert_eq!(seen(Metric::MergeScored), seen(Metric::PartitionTrial));
+    }
+}
+
+#[test]
+fn fresh_fraction_includes_all_leaf_trials_in_the_partition_trace() {
+    use crate::trace::{Partition, PartitionOutcome};
+
+    for (level, md) in [(2, 0), (2, 1), (3, 1), (0, 1)] {
+        let mut cfg = config();
+        cfg.preset_overrides = vec![
+            ("screen_detect".into(), "0".into()),
+            ("fast_partition".into(), level.to_string()),
+            ("fast_md".into(), md.to_string()),
+        ];
+        let (_, study, trace) = run(&cfg, Some(Scope::Budget), 3, true);
+        let mut study = study.unwrap();
+        let trace = trace.unwrap();
+        assert_eq!(trace.status, DecisionTraceStatus::Complete);
+        let visits = trace
+            .events
+            .iter()
+            .filter(|event| {
+                let DecisionEvent::Partition(p) = event else {
+                    return false;
+                };
+                p.partition == Partition::None
+                    && matches!(
+                        p.outcome,
+                        PartitionOutcome::Selected | PartitionOutcome::Rejected
+                    )
+            })
+            .count();
+        let fresh: u64 = study
+            .attempts
+            .iter()
+            .map(|a| {
+                let report = a.work.as_ref().unwrap();
+                assert_eq!(report.setup.fast_partition, level);
+                report.partition.get(Metric::Blocks)
+            })
+            .sum();
+        let fraction = fresh as f64 / visits as f64;
+        let mut report = Vec::new();
+        study.write(&mut report).unwrap();
+        let rows = String::from_utf8(report).unwrap();
+        assert!(
+            rows.lines()
+                .next()
+                .unwrap()
+                .contains(&format!(r#""fresh_fraction":{fraction}"#)),
+            "level {level}, fast_md {md}"
+        );
+        assert_eq!(rows.contains(r#""MergeScored":"#), level == 2);
     }
 }
 
@@ -256,6 +314,7 @@ fn screen_searches_require_permission_and_discarded_leaves_do_not_count_as_writt
             ("intrabc".into(), enabled.to_string()),
             ("intrabc_drl".into(), drl.to_string()),
             ("warp".into(), "1".into()),
+            ("global_motion".into(), "0".into()),
         ];
         let (_, study, _) = run(&cfg, Some(Scope::Observe), 3, false);
         let study = study.unwrap();
@@ -288,8 +347,14 @@ fn screen_searches_require_permission_and_discarded_leaves_do_not_count_as_writt
                 assert!(setup.bv_index && setup.ibc);
             }
             copies += ibc;
-            assert!(counts.get(Metric::WarpReturned) <= counts.get(Metric::WarpSearch));
-            warps += counts.get(Metric::WarpSearch);
+            let searches = counts.get(Metric::WarpSearch);
+            let scored = counts.get(Metric::WarpScored);
+            let predictions = counts.get(Metric::WarpPredictions);
+            assert!(setup.warp || searches == 0);
+            assert!(searches <= scored + counts.get(Metric::WarpUnsupported));
+            assert!(predictions <= scored);
+            assert!(counts.get(Metric::WarpReturned) <= searches.min(predictions));
+            warps += predictions;
             if trials > 0 {
                 assert!(setup.screen && setup.palette);
             }
@@ -303,6 +368,30 @@ fn screen_searches_require_permission_and_discarded_leaves_do_not_count_as_writt
         assert!(warps > 0, "warp, level {level}");
         assert!(eligible >= searched);
         assert!(selected > written && written > 0);
+    }
+}
+
+#[test]
+fn disabled_warp_cannot_report_a_model_search() {
+    let mut cfg = config();
+    for level in [0, 1] {
+        cfg.preset_overrides = vec![
+            ("fast_md".into(), level.to_string()),
+            ("warp".into(), "1".into()),
+            ("global_motion".into(), "1".into()),
+        ];
+        let (_, study, _) = run(&cfg, Some(Scope::Motion), 3, false);
+        let mut blocked = 0;
+        for attempt in &study.unwrap().attempts {
+            let report = attempt.work.as_deref().unwrap();
+            assert!(!report.setup.warp);
+            blocked += report.partition.get(Metric::WarpBlocked);
+            assert_eq!(report.partition.get(Metric::WarpSearch), 0, "level {level}");
+            assert_eq!(report.partition.get(Metric::WarpScored), 0);
+            assert_eq!(report.partition.get(Metric::WarpUnsupported), 0);
+            assert_eq!(report.partition.get(Metric::WarpPredictions), 0);
+        }
+        assert!(blocked > 0, "level {level}");
     }
 }
 

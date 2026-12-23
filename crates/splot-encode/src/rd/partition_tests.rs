@@ -8,6 +8,8 @@ use core::result::Result;
 use super::*;
 use crate::preset::{PRESETS, PresetParams};
 use crate::rd::partition::{PartitionSearch, search_partition};
+#[cfg(feature = "search-observer")]
+use crate::study::Metric;
 use crate::tile_writer::LeafChoice;
 
 /// A block: left, top, log2 width, log2 height.
@@ -34,6 +36,8 @@ struct Synthetic<F> {
     nsq: Option<Partition>,
     /// Log2 sizes that cannot code the choice of another block.
     refused: Vec<(u32, u32)>,
+    #[cfg(feature = "search-observer")]
+    visits: [usize; Metric::Count as usize],
 }
 
 impl<F: Fn(Rect) -> RdCost> Synthetic<F> {
@@ -51,6 +55,8 @@ impl<F: Fn(Rect) -> RdCost> Synthetic<F> {
             binary_only: false,
             nsq: None,
             refused: Vec::new(),
+            #[cfg(feature = "search-observer")]
+            visits: [0; Metric::Count as usize],
         }
     }
 }
@@ -155,6 +161,11 @@ impl<F: Fn(Rect) -> RdCost> PartitionSearch for Synthetic<F> {
     fn code_leaf(&mut self, node: Rect, _: LeafChoice) -> Result<RdCost, Self::Error> {
         self.coded.push(node);
         Ok((self.leaf_cost)(node))
+    }
+
+    #[cfg(feature = "search-observer")]
+    fn count_leaf(&mut self, metric: Metric) {
+        self.visits[metric as usize] += 1;
     }
 
     fn try_code_leaf(
@@ -741,10 +752,14 @@ fn a_bound_skips_lower_budgets_and_searches_larger_ones() {
     let preset = full_search();
     let budgets = [Some(best - 1), Some(best / 2), None];
     let mut visits = Vec::new();
+    #[cfg(feature = "search-observer")]
+    let mut reused = Vec::new();
     for count in 1..=budgets.len() {
         let mut coder = Synthetic::new(16, busy);
         let found =
             search_visits(&mut coder, root, &preset, unit_lambda(), &budgets[..count]).unwrap();
+        #[cfg(feature = "search-observer")]
+        reused.push(coder.visits[Metric::BoundReuse as usize]);
         visits.push((
             found,
             coder.leaf_evaluations,
@@ -762,6 +777,11 @@ fn a_bound_skips_lower_budgets_and_searches_larger_ones() {
     let found = visits[2].0[2].map(|cost| cost.cost(unit_lambda()));
     assert_eq!(found, Some(best));
     assert_eq!(visits[2].3.get(&root), Some(&1), "NONE was searched again");
+    #[cfg(feature = "search-observer")]
+    {
+        assert_eq!(reused[0], reused[1]);
+        assert!(reused[2] > reused[1]);
+    }
 }
 
 /// The `J` of the search with the early exit by plain recursion, without
@@ -1532,18 +1552,32 @@ fn quadrants_merge_into_the_cheaper_halves() {
         [u64; 3],
         &'static [(u32, u32)],
         &'static [Rect],
-        usize,
+        [usize; 2],
     );
     const ROWS: &[Rect] = &[(0, 0, 5, 4), (0, 16, 5, 4)];
     const COLUMNS: &[Rect] = &[(0, 0, 4, 5), (16, 0, 4, 5)];
     const QUADRANTS: &[Rect] = &[(0, 0, 4, 4), (16, 0, 4, 4), (0, 16, 4, 4), (16, 16, 4, 4)];
     let cases: [Case; 6] = [
-        ("square wins", 2, [150, 250, 10], &[], &[(0, 0, 5, 5)], 0),
-        ("rows win", 2, [1000, 150, 180], &[], ROWS, 0),
-        ("columns win", 2, [1000, 180, 150], &[], COLUMNS, 0),
-        ("quadrants win", 2, [1000, 250, 250], &[], QUADRANTS, 0),
-        ("no choice codes", 2, [1000, 150, 250], &[(5, 4)], ROWS, 2),
-        ("no merge", 3, [1000, 150, 180], &[], QUADRANTS, 0),
+        (
+            "square wins",
+            2,
+            [150, 250, 10],
+            &[],
+            &[(0, 0, 5, 5)],
+            [0, 0],
+        ),
+        ("rows win", 2, [1000, 150, 180], &[], ROWS, [0, 4]),
+        ("columns win", 2, [1000, 180, 150], &[], COLUMNS, [0, 4]),
+        ("quadrants win", 2, [1000, 250, 250], &[], QUADRANTS, [0, 4]),
+        (
+            "no choice codes",
+            2,
+            [1000, 150, 250],
+            &[(5, 4)],
+            ROWS,
+            [2, 2],
+        ),
+        ("no merge", 3, [1000, 150, 180], &[], QUADRANTS, [0, 0]),
     ];
     let levels = Levels {
         origin: (0, 0),
@@ -1552,7 +1586,7 @@ fn quadrants_merge_into_the_cheaper_halves() {
         floors: Vec::new(),
         window: 2,
     };
-    for (name, level, [square, row, column], refused, expected, searched) in cases {
+    for (name, level, [square, row, column], refused, expected, work) in cases {
         let preset = PresetParams {
             fast_partition: crate::preset::Levels::all(level),
             min_block_log2: crate::preset::Levels::all(4),
@@ -1584,6 +1618,14 @@ fn quadrants_merge_into_the_cheaper_halves() {
         assert_eq!(found, expected, "{name}");
         assert_eq!(coder.coded, expected, "{name}: the live state");
         let halves = coder.evaluated.keys().filter(|&&(.., w, h)| w != h);
-        assert_eq!(halves.count(), searched, "{name}: searched halves");
+        assert_eq!(halves.count(), work[0], "{name}: searched halves");
+        #[cfg(feature = "search-observer")]
+        {
+            let count = |key: Metric| coder.visits[key as usize];
+            assert_eq!(count(Metric::MergeFallback), work[0], "{name}");
+            assert_eq!(count(Metric::MergeUnsupported), work[0], "{name}");
+            assert_eq!(count(Metric::MergeScored), work[1], "{name}");
+            assert_eq!(count(Metric::Merged), work[1], "{name}");
+        }
     }
 }
