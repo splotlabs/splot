@@ -426,6 +426,8 @@ pub(crate) struct EncoderInterTile {
     tip_scratch: tip::TipReconstructScratch,
     /// The units of the refined compound leaf the facade last predicted.
     refined: mc::RefinedUnits,
+    /// Whether [`Self::predict_with_refs`] leaves the chroma planes as they are.
+    pub(super) luma_only: bool,
     /// Whether this tile belongs to an intra frame with `allow_intrabc`.
     is_intra_frame: bool,
     /// Cached resolution for `(r, c, b_size, motion)` from `resolve_mvs_with_refs`
@@ -573,6 +575,7 @@ impl EncoderInterTile {
             tip_trial_records: Vec::new(),
             tip_scratch: tip::TipReconstructScratch::default(),
             refined: mc::RefinedUnits::default(),
+            luma_only: false,
             is_intra_frame: false,
             last_resolved: None,
             last_single_stack: [None, None],
@@ -946,7 +949,7 @@ impl EncoderInterTile {
         cached_refs: Option<&RowReferences<'_, u16>>,
     ) -> Result<[MotionVector; 2]> {
         let cache_key = (frontier.r, frontier.c, block_size4(frontier), motion);
-        let (refine, placed, mvs) = match self.last_resolved.take() {
+        let (refine, mut placed, mvs) = match self.last_resolved.take() {
             Some((key, refine, placed, mvs)) if key == cache_key => (refine, placed, mvs),
             _ => {
                 let (block, syntax, parsed) = self.inter_syntax(frontier, motion, true)?;
@@ -958,6 +961,10 @@ impl EncoderInterTile {
                 (refine, placed, mvs)
             }
         };
+        if self.luma_only {
+            placed.predict_chroma = false;
+            placed.interintra_chroma = false;
+        }
         if is_tip(motion) {
             let mut records = core::mem::take(&mut self.tip_trial_records);
             records.clear();

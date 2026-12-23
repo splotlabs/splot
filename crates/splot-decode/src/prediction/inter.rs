@@ -207,7 +207,7 @@ inter_structs! {
     #[derive(Clone, Debug)]
     pub struct PlacedInterBlock {
         pub(crate) luma: [u32; 4], pub(crate) chroma_luma: [u32; 4],
-        pub(crate) predict_chroma: bool, pub(crate) sub8x8_chroma: bool,
+        pub predict_chroma: bool, pub(crate) sub8x8_chroma: bool,
         pub interintra_chroma: bool,
         pub(crate) interintra_edges: [crate::pipeline::reconstruct::IntraEdgeAvailability; 2],
         pub block: InterBlock,

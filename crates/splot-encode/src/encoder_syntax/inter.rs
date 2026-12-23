@@ -863,7 +863,7 @@ impl IntraTileSyntax {
 
     /// The luma transform blocks of the decoder's prediction of `prediction`
     /// at `leaf`, refinement included, each with its row-major samples. The
-    /// prediction overwrites the leaf's samples and clears the planned leaf.
+    /// prediction overwrites the leaf's luma and clears the planned leaf.
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError`] for a prediction `leaf` cannot code.
@@ -872,7 +872,9 @@ impl IntraTileSyntax {
         leaf: &LeafBlock,
         prediction: InterPrediction,
     ) -> Result<Vec<(TransformBlock, Vec<u16>)>> {
+        self.inter_state()?.tile.luma_only = true;
         let planned = self.plan_inter_leaf(leaf, prediction);
+        self.inter_state()?.tile.luma_only = false;
         let mut out = Vec::new();
         for tx in planned?.into_iter().filter(|tx| tx.plane == 0) {
             out.push((tx, self.reconstruction(&tx)?));
