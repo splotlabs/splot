@@ -1202,7 +1202,7 @@ fn random_tree(
     let options = syntax.partition_options(node)?;
     let mut partitions = Vec::new();
     for partition in PARTITIONS {
-        if options.allows(partition) && codable_children(syntax, node, partition)? {
+        if options.allows(partition) && codable_children(syntax, node, partition)?.is_some() {
             partitions.push(partition);
         }
     }

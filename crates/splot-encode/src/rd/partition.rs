@@ -18,6 +18,10 @@ use crate::trace::{PartitionOutcome, PartitionPruning};
 /// The luma child nodes and the chroma node of an `INTRA_REGION`.
 pub(crate) type RegionNodes<N> = (Vec<N>, N);
 
+/// The cost and decision of a leaf, with its end state when the leaf search
+/// has saved it; the live state is then another one.
+pub(crate) type SearchedLeaf<S> = (RdCost, LeafChoice, Option<S>);
+
 /// What the partition search needs from a coder. Trials code into live state:
 /// [`Self::evaluate_leaf`] leaves its leaf coded, and the search rolls back
 /// through [`Self::save`] and [`Self::restore`].
@@ -39,9 +43,9 @@ pub(crate) trait PartitionSearch {
         &mut self,
         luma: Option<(Self::Node, &PartitionTree)>,
     ) -> Result<(), Self::Error>;
-    /// The partitions `node` can code: the implied one alone when the position
-    /// implies one, else the allowed set.
-    fn partitions(&self, node: Self::Node) -> Result<Vec<Partition>, Self::Error>;
+    /// The partitions `node` can code, each with its children: the implied one
+    /// alone when the position implies one, else the allowed set.
+    fn partitions(&self, node: Self::Node) -> Result<Candidates<Self::Node>, Self::Error>;
     /// The child nodes of a non-`NONE` partition, in syntax order.
     fn children(
         &self,
@@ -56,6 +60,15 @@ pub(crate) trait PartitionSearch {
     fn origin(&self, node: Self::Node) -> (usize, usize);
     /// Codes `node` as a leaf into the live state; returns its cost and decision.
     fn evaluate_leaf(&mut self, node: Self::Node) -> Result<(RdCost, LeafChoice), Self::Error>;
+    /// [`Self::evaluate_leaf`] of a node with the live save `start`.
+    fn evaluate_leaf_from(
+        &mut self,
+        node: Self::Node,
+        _start: Option<&Self::Saved>,
+    ) -> Result<SearchedLeaf<Self::Saved>, Self::Error> {
+        let (cost, choice) = self.evaluate_leaf(node)?;
+        Ok((cost, choice, None))
+    }
     /// Codes `node` as a leaf with `choice` into the live state; returns its cost.
     fn code_leaf(&mut self, node: Self::Node, choice: LeafChoice) -> Result<RdCost, Self::Error>;
     /// [`Self::code_leaf`] as a trial of a choice made for another block;
@@ -633,6 +646,7 @@ fn search<S: PartitionSearch>(
             (false, false) => lower(best_j, budget),
         };
         let mut ends = false;
+        let mut leaf_end = None;
         let found = if *partition == Partition::None {
             let choices = quadrants.map(parts);
             let merged = match choices.as_ref().or(merge).filter(|_| leaf.is_none()) {
@@ -646,7 +660,11 @@ fn search<S: PartitionSearch>(
                     coder.count_leaf(Metric::BoundReuse);
                     (coder.code_leaf(node, choice)?, choice)
                 }
-                (None, None) => coder.evaluate_leaf(node)?,
+                (None, None) => {
+                    let (cost, choice, end) = coder.evaluate_leaf_from(node, start.as_ref())?;
+                    leaf_end = end;
+                    (cost, choice)
+                }
             };
             leaf = Some(choice);
             cost.rate += rate;
@@ -729,13 +747,14 @@ fn search<S: PartitionSearch>(
                 let j = cost.cost(lambda);
                 if best_j.is_none_or(|best_j| j < best_j) {
                     best_trial = trial;
-                    let end = if index + 1 < candidates.len() && !ends {
-                        Some(coder.save(node, start.as_ref())?)
-                    } else {
-                        None
+                    dirty_since_best = leaf_end.is_some();
+                    let end = match leaf_end {
+                        None if index + 1 < candidates.len() && !ends => {
+                            Some(coder.save(node, start.as_ref())?)
+                        }
+                        end => end,
                     };
                     best = Some((j, tree, cost, end));
-                    dirty_since_best = false;
                 }
                 j
             }
@@ -1368,7 +1387,7 @@ fn first_pass_square(
     Some((leaf, sad, s == 8 || floored))
 }
 
-type Candidates<N> = Vec<(Partition, Vec<N>)>;
+pub(crate) type Candidates<N> = Vec<(Partition, Vec<N>)>;
 
 /// The codable partitions of `node` inside the preset's block limits, `NONE`
 /// first and `SPLIT` second, with their children; extended shapes only when
@@ -1379,15 +1398,7 @@ fn candidates<S: PartitionSearch>(
     preset: &PresetParams,
     extended: bool,
 ) -> Result<Candidates<S::Node>, S::Error> {
-    let mut all = Vec::new();
-    for partition in coder.partitions(node)? {
-        let children = if partition == Partition::None {
-            Vec::new()
-        } else {
-            coder.children(node, partition)?
-        };
-        all.push((partition, children));
-    }
+    let mut all = coder.partitions(node)?;
     let (w, h) = coder.block_log2(node)?;
     let halves_long_side = if w > h {
         Partition::Vert

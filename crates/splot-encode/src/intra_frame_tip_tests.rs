@@ -566,7 +566,7 @@ fn tip_tree(
     }
     if width > 16
         && options.allows(Partition::Split)
-        && super::codable_children(syntax, node, Partition::Split)?
+        && super::codable_children(syntax, node, Partition::Split)?.is_some()
     {
         let mut children = Vec::new();
         for child in syntax.children(node, Partition::Split)? {
