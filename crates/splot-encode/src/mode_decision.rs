@@ -2401,10 +2401,12 @@ impl TrialCoder<'_, '_> {
 
 #[path = "compound_search.rs"]
 mod compound_search;
-pub(crate) use compound_search::choose_opfl_refine_type;
 #[cfg(test)]
 pub(crate) use compound_search::{
     COMPOUND_DEDUP_REPLACED, SAME_REF_PARTNER_STATS, TYPED_DROPPED, TYPED_REFINED, TYPED_UNITS,
+};
+pub(crate) use compound_search::{
+    blend_cost, choose_opfl_refine_type, inverse_cost, mask_can_beat,
 };
 #[path = "estimate_search.rs"]
 pub(crate) mod estimate_search;
