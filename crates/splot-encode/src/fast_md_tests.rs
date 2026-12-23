@@ -50,11 +50,11 @@ fn fast_md_config(
 
 #[test]
 fn fast_md_zero_matches_default_and_levels_decode_on_all_threads() {
-    let base_cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, None, 3, true);
+    let base_cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, None, 4, true);
     let base_frames = moving_frames(&base_cfg, 6);
     let default_stream: Vec<u8> = encode_units(&base_cfg, base_frames.clone()).concat();
 
-    let level0_cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("0"), 3, true);
+    let level0_cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("0"), 4, true);
     let level0_stream: Vec<u8> = encode_units(&level0_cfg, base_frames).concat();
     assert_eq!(
         level0_stream, default_stream,
@@ -67,11 +67,11 @@ fn fast_md_zero_matches_default_and_levels_decode_on_all_threads() {
         (PixelFormat::Yuv444, BitDepth::Eight, "444_8b"),
     ] {
         for (level, fast_part, filters) in [
-            ("1", 3, true),
-            ("2", 3, true),
-            ("2", 3, false),
+            ("1", 4, true),
+            ("2", 4, true),
+            ("2", 4, false),
             ("2", 0, false),
-            ("0,1,2,2", 3, true),
+            ("0,1,2,2", 4, true),
         ] {
             let mut cfg = fast_md_config(bit_depth, chroma, Some(level), fast_part, filters);
             cfg.threads = splot_parallel::ThreadCount::from(1);
@@ -94,7 +94,7 @@ fn fast_md_zero_matches_default_and_levels_decode_on_all_threads() {
 #[test]
 fn fast_md_with_sdp_and_high_qp_empty_levels_decodes_like_recon() {
     for (qp, sdp) in [(230, "false"), (160, "true")] {
-        let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 3, false);
+        let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 4, false);
         cfg.rate_control = RateControlMode::ConstantQp { qp };
         cfg.preset_overrides.extend([
             ("sdp".to_owned(), sdp.to_owned()),
@@ -174,7 +174,7 @@ fn avm_decodes_fast_md_frames_like_splot() {
         (PixelFormat::Yuv444, BitDepth::Eight, "444_8b"),
     ] {
         for (level, filters) in [("1", true), ("2", true), ("2", false), ("0,1,2,2", true)] {
-            let cfg = fast_md_config(bit_depth, chroma, Some(level), 3, filters);
+            let cfg = fast_md_config(bit_depth, chroma, Some(level), 4, filters);
             let frames = moving_frames(&cfg, 6);
             let units = encode_units(&cfg, frames);
             let name = format!("fast_md_{level}_f{}_{label}", u8::from(filters)).replace(',', "_");
@@ -201,7 +201,7 @@ fn fast_md_review_fixes_regression() {
     grid.set(0, 0, 0).unwrap();
     assert_eq!(grid.level()[0], 0);
 
-    let mut cdef_cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 3, true);
+    let mut cdef_cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 4, true);
     cdef_cfg.preset_overrides.extend([
         ("fast_filter_search".to_owned(), "3".to_owned()),
         ("cdef_strengths".to_owned(), "1".to_owned()),
@@ -426,7 +426,7 @@ fn stage3_frames(cfg: &mut Config, is_screen: bool) -> (Vec<SourceFrame>, &'stat
 #[test]
 fn fast_md_stage3_walk_scratch_and_screen_determinism() {
     for (is_screen, qp) in [(false, 144), (true, 110)] {
-        let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 3, false);
+        let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 4, false);
         cfg.width = 256;
         cfg.height = 144;
         cfg.tiles = crate::config::TileLayout::Uniform {
@@ -467,7 +467,7 @@ fn fast_md_stage3_level1_inter_and_cfl_decode_match() {
 
 #[test]
 fn fast_md_stage3_fast_hme_single_frame_lookahead() {
-    let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 3, false);
+    let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 4, false);
     cfg.width = 640;
     cfg.height = 360;
     cfg.preset_overrides.extend([
@@ -493,7 +493,7 @@ fn avm_decodes_fast_md_stage3_and_screen_like_splot() {
         return;
     };
     for is_screen in [false, true] {
-        let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 3, false);
+        let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 4, false);
         cfg.rate_control = RateControlMode::ConstantQp { qp: 128 };
         let (frames, tag) = stage3_frames(&mut cfg, is_screen);
         let units = encode_units(&cfg, frames);
@@ -518,7 +518,7 @@ fn fast_zero_cache_rounding_thresholds_and_chroma_quality() {
     cache.set_screen(true);
     assert_eq!(cache.rounding_q8(true, 140), 80);
 
-    let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 3, false);
+    let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 4, false);
     cfg.width = 128;
     cfg.height = 64;
     cfg.rate_control = RateControlMode::ConstantQp { qp: 80 };
@@ -575,7 +575,7 @@ fn fast_zero_cache_rounding_thresholds_and_chroma_quality() {
 
 #[test]
 fn fast_md_wavefront_high_qp_1t_2t_8t_deterministic() {
-    for fast_part in [0u8, 2] {
+    for fast_part in [0u8, 2, 3] {
         let mut cfg = fast_md_config(
             BitDepth::Eight,
             PixelFormat::Yuv420,
@@ -607,7 +607,7 @@ fn fast_md_wavefront_high_qp_1t_2t_8t_deterministic() {
 
 #[test]
 fn code_luma_multi_candidate_tcq_type_trellis_preserves_winner_last_eob() {
-    let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 3, false);
+    let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 4, false);
     cfg.width = 128;
     cfg.height = 128;
     cfg.rate_control = RateControlMode::ConstantQp { qp: 140 };
@@ -652,7 +652,7 @@ fn code_luma_multi_candidate_tcq_type_trellis_preserves_winner_last_eob() {
 
 #[test]
 fn fast_me_decimated_sad_does_not_zero_skip_screen_odd_row_line() {
-    let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 3, false);
+    let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 4, false);
     cfg.width = 128;
     cfg.height = 64;
     cfg.rate_control = RateControlMode::ConstantQp { qp: 144 };
@@ -733,7 +733,7 @@ fn fast_md_stage3_level1_shortlist_and_compound_match() {
 
 #[test]
 fn fast_md_level2_screen_leaf_tools_deterministic() {
-    let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 3, false);
+    let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 4, false);
     let (w, h) = (128usize, 96usize);
     cfg.width = w as u32;
     cfg.height = h as u32;

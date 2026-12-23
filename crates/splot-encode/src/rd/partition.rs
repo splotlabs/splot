@@ -56,6 +56,13 @@ pub(crate) trait PartitionSearch {
     fn evaluate_leaf(&mut self, node: Self::Node) -> Result<(RdCost, LeafChoice), Self::Error>;
     /// Codes `node` as a leaf with `choice` into the live state; returns its cost.
     fn code_leaf(&mut self, node: Self::Node, choice: LeafChoice) -> Result<RdCost, Self::Error>;
+    /// [`Self::code_leaf`] as a trial of a choice made for another block;
+    /// `None` when `node` cannot code it.
+    fn try_code_leaf(
+        &mut self,
+        node: Self::Node,
+        choice: LeafChoice,
+    ) -> Result<Option<RdCost>, Self::Error>;
     /// Whether the leaf coded last codes a nonzero coefficient in any plane.
     fn leaf_coded(&self) -> bool {
         true
@@ -149,6 +156,12 @@ pub(crate) trait PartitionSearch {
 /// first search chose, and a later visit codes that tree again in the new
 /// context instead of searching it again.
 ///
+/// Under `fast_partition` level 2 without screen tools, the binary shapes come
+/// from the coded quadrants: each half of `HORZ` codes its two quadrants
+/// first and `NONE` last, then `VERT` codes each half as one leaf, unless the
+/// square's `NONE` costs less. Such a leaf tries the choices of the quadrants
+/// it covers and searches only when it can code neither.
+///
 /// With the preset's `none_breakout` level, a node whose `NONE` leaf codes
 /// no coefficient and whose log2 area is at most `breakout_area`, or whose
 /// `NONE` distortion and rate per sample are under the level's thresholds
@@ -219,6 +232,7 @@ pub(crate) fn search_guided_with_memo<S: PartitionSearch>(
         lambda,
         (&mut memo.0, levels),
         (true, None, false),
+        None,
     )?;
     Ok(found.unwrap_or((PartitionTree::Leaf(LeafChoice::DC), RdCost::default())))
 }
@@ -246,6 +260,7 @@ pub(crate) fn search_visits<S: PartitionSearch>(
             lambda,
             (&mut memo, None),
             (true, budget, true),
+            None,
         )?;
         out.push(found.map(|(_, cost)| cost));
     }
@@ -409,6 +424,9 @@ impl<N> PartitionMemo<N> {
     }
 }
 
+/// The choices that a merged leaf tries, one for each part it covers.
+type Merge = [Option<LeafChoice>; 2];
+
 /// The tree of a search and its cost; `None` when no tree costs less than
 /// the search's budget.
 type Found = Option<(PartitionTree, RdCost)>;
@@ -430,6 +448,7 @@ fn lower(a: Option<u128>, b: Option<u128>) -> Option<u128> {
     }
 }
 
+/// Searches `node`; with `merge`, as one leaf that tries those choices.
 fn search<S: PartitionSearch>(
     coder: &mut S,
     node: S::Node,
@@ -437,6 +456,7 @@ fn search<S: PartitionSearch>(
     lambda: Lambda,
     (memo, levels): (&mut Memo<S::Node>, Option<&Levels>),
     (extended, budget, remember_tree): (bool, Option<u128>, bool),
+    merge: Option<&Merge>,
 ) -> Result<Found, S::Error> {
     if !coder.in_frame(node) {
         return Ok(Some((
@@ -476,6 +496,7 @@ fn search<S: PartitionSearch>(
             lambda,
             (memo, levels),
             (extended, budget, true),
+            None,
         )?;
         let Some((luma, luma_cost)) = lumas else {
             return Ok(None);
@@ -493,6 +514,7 @@ fn search<S: PartitionSearch>(
             lambda,
             (&mut Memo::new(), levels),
             (extended, rest, true),
+            None,
         );
         coder.follow_luma(None)?;
         let Some((chroma, chroma_cost)) = chroma? else {
@@ -510,6 +532,10 @@ fn search<S: PartitionSearch>(
     let mut candidates = candidates(coder, node, preset, extended)?;
     let fast_part = preset.fast_partition.at(coder.context());
     let screen = crate::mode_decision::md_cache::screen_tools_enabled(preset);
+    let merges = levels.is_some() && fast_part == 2 && !screen;
+    if merge.is_some() && candidates.iter().any(|&(p, _)| p == Partition::None) {
+        candidates.retain(|&(p, _)| p == Partition::None);
+    }
     if let Some(levels) = levels {
         let direct = fast_part >= 2
             && filter_fast_candidates(coder, node, levels, fast_part, screen, &mut candidates)?;
@@ -573,7 +599,9 @@ fn search<S: PartitionSearch>(
             None => None,
         };
         let gated = gate.map(|(j, margin)| within_margin(j, best_j, margin));
-        if gated.map_or(exited, |accepted| !accepted) {
+        let merging = merges && index > 0 && candidates[index - 1].0 != Partition::None;
+        let quadrants = best.as_ref().map(|(_, tree, ..)| tree).filter(|_| merging);
+        if merging && quadrants.is_none() || gated.map_or(exited, |accepted| !accepted) {
             let pruning = match gated {
                 Some(_) => PartitionPruning::ExtendedMargin,
                 None => PartitionPruning::EarlyExit,
@@ -602,9 +630,15 @@ fn search<S: PartitionSearch>(
         };
         let mut ends = false;
         let found = if *partition == Partition::None {
-            let (mut cost, choice) = match leaf {
-                Some(choice) => (coder.code_leaf(node, choice)?, choice),
-                None => coder.evaluate_leaf(node)?,
+            let choices = quadrants.map(parts);
+            let merged = match choices.as_ref().or(merge).filter(|_| leaf.is_none()) {
+                Some(choices) => merge_leaf(coder, node, lambda, choices)?,
+                None => None,
+            };
+            let (mut cost, choice) = match (merged, leaf) {
+                (Some(merged), _) => merged,
+                (None, Some(choice)) => (coder.code_leaf(node, choice)?, choice),
+                (None, None) => coder.evaluate_leaf(node)?,
             };
             leaf = Some(choice);
             cost.rate += rate;
@@ -621,12 +655,19 @@ fn search<S: PartitionSearch>(
             Some((PartitionTree::Leaf(choice), cost))
         } else {
             let nested = extended && extended_shape(*partition).is_none();
+            let halves = match quadrants {
+                Some(PartitionTree::Split { children, .. }) => {
+                    let rows = [0, 1].map(|row| children.get(row).map_or([None; 2], parts));
+                    Some([0, 1].map(|column| rows.map(|row| row[column])))
+                }
+                _ => None,
+            };
             let mut trees = Vec::with_capacity(children.len());
             let mut cost = RdCost {
                 distortion: 0,
                 rate,
             };
-            for &child in children {
+            for (i, &child) in children.iter().enumerate() {
                 let spent = cost.cost(lambda);
                 if bound.is_some_and(|bound| spent >= bound) {
                     break;
@@ -639,6 +680,7 @@ fn search<S: PartitionSearch>(
                     lambda,
                     (memo, levels),
                     (nested, rest, true),
+                    halves.as_ref().and_then(|halves| halves.get(i)),
                 )?;
                 let Some((tree, child_cost)) = found else {
                     break;
@@ -778,6 +820,7 @@ fn better_region<S: PartitionSearch>(
             lambda,
             (memo, levels),
             (nested, rest, true),
+            None,
         )?;
         let Some((tree, child_cost)) = found else {
             break;
@@ -801,6 +844,55 @@ fn better_region<S: PartitionSearch>(
     }
     coder.restore(&split_end)?;
     Ok(split)
+}
+
+/// The choices of the first leaf of each of the two parts of a coded block; a
+/// leaf counts for both.
+fn parts(tree: &PartitionTree) -> Merge {
+    match tree {
+        PartitionTree::Leaf(choice) => [Some(*choice); 2],
+        PartitionTree::Split { children, .. } => {
+            [0, 1].map(|part| children.get(part).and_then(first_leaf))
+        }
+        _ => [None; 2],
+    }
+}
+
+/// The choice of the first leaf of `tree`; `None` when luma and chroma have
+/// their own trees.
+fn first_leaf(tree: &PartitionTree) -> Option<LeafChoice> {
+    match tree {
+        PartitionTree::Leaf(choice) => Some(*choice),
+        PartitionTree::Split { children, .. } => children.first().and_then(first_leaf),
+        _ => None,
+    }
+}
+
+/// Codes `node` as a leaf with the cheaper of `choices` into the live state;
+/// `None` when it can code neither.
+fn merge_leaf<S: PartitionSearch>(
+    coder: &mut S,
+    node: S::Node,
+    lambda: Lambda,
+    &[first, second]: &Merge,
+) -> Result<Option<(RdCost, LeafChoice)>, S::Error> {
+    let start = coder.save(node, None)?;
+    let mut best: Option<(RdCost, LeafChoice, S::Saved)> = None;
+    for choice in [first, second.filter(|_| second != first)]
+        .into_iter()
+        .flatten()
+    {
+        coder.restore(&start)?;
+        if let Some(cost) = coder.try_code_leaf(node, choice)?
+            && best
+                .as_ref()
+                .is_none_or(|(best, ..)| cost.cost(lambda) < best.cost(lambda))
+        {
+            best = Some((cost, choice, coder.save(node, Some(&start))?));
+        }
+    }
+    coder.restore(best.as_ref().map_or(&start, |(.., end)| end))?;
+    Ok(best.map(|(cost, choice, _)| (cost, choice)))
 }
 
 /// Whether the `NONE` cost `cost` of a block of luma log2 size `(w, h)` is
@@ -930,8 +1022,9 @@ fn quadtree_split<N>(candidates: &Candidates<N>, (w, h): (u32, u32)) -> Option<P
     }
 }
 
-/// Applies `fast_partition` level 2 (quadtree-only NSQ pruning) and level 3
-/// (direct single-pass open-loop quadtree) filtering to `candidates`. Returns
+/// Applies `fast_partition` level 2 (a quadtree, then the shapes that merge its
+/// coded quadrants), level 3 (quadtree only) and level 4 (direct single-pass
+/// open-loop quadtree) filtering to `candidates`. Returns
 /// `true` when `candidates` is already finalized without normal window checks.
 #[cold]
 #[inline(never)]
@@ -948,7 +1041,7 @@ fn filter_fast_candidates<S: PartitionSearch>(
     }
     let (w, h) = coder.block_log2(node)?;
     let split = quadtree_split(candidates, (w, h));
-    if screen && fast_part <= 2 {
+    if screen && fast_part <= 3 {
         let split = split.or_else(|| {
             [Partition::Split, Partition::Horz, Partition::Vert]
                 .into_iter()
@@ -963,18 +1056,25 @@ fn filter_fast_candidates<S: PartitionSearch>(
         }
         return Ok(false);
     }
+    let merges = fast_part == 2;
     if w != h {
         if let Some(split_kind) = split {
-            candidates.retain(|&(p, _)| p == split_kind);
+            candidates.retain(|&(p, _)| p == split_kind || merges && p == Partition::None);
+            if merges {
+                candidates.reverse();
+            }
             return Ok(true);
         }
         return Ok(false);
     }
     let has_none = candidates.iter().any(|&(p, _)| p == Partition::None);
     if has_none || split.is_some() {
-        candidates.retain(|&(p, _)| p == Partition::None || Some(p) == split);
+        let vert = merges && split == Some(Partition::Horz);
+        candidates.retain(|&(p, _)| {
+            p == Partition::None || Some(p) == split || vert && p == Partition::Vert
+        });
     }
-    if fast_part < 3 {
+    if fast_part < 4 {
         return Ok(false);
     }
     let Some((lo, _)) = levels.cell_bounds(coder.origin(node), (w, h)) else {
