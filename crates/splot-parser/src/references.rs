@@ -7,10 +7,10 @@ use crate::access::is_complete;
 use crate::parser::Parser;
 use splot_core::annexb::ObuEnvelope;
 use splot_core::headers::frame::{
-    FrameHeaderCore, FrameType, RefSlotFacts, ReferenceHeaderState, SavedGlobalMotionOrderHints,
-    SavedGlobalMotionParams, is_key_or_switch,
+    FrameHeaderCore, FrameType, RefSlotFacts, ReferenceHeaderState, SavedGlobalMotion,
+    is_key_or_switch,
 };
-use splot_core::headers::sequence::{MAX_REF_FRAMES, MLayerPresenceMap};
+use splot_core::headers::sequence::MLayerPresenceMap;
 use splot_core::obu::ObuHeader;
 use splot_core::types::{EmbeddedLayerId, ObuType};
 use std::borrow::Cow;
@@ -39,7 +39,7 @@ struct Refresh {
     flags: u32,
     key_or_switch: bool,
     slot: RefSlotFacts,
-    global_motion: (SavedGlobalMotionOrderHints, SavedGlobalMotionParams),
+    global_motion: SavedGlobalMotion,
 }
 
 impl PendingRefresh {
@@ -62,8 +62,7 @@ impl PendingRefresh {
                     slots.restrict_for_switch(mlayer, presence);
                 }
                 slots.apply_refresh(r.flags, r.key_or_switch, r.slot);
-                let (order_hints, params) = r.global_motion;
-                slots.set_saved_gm(r.flags, r.key_or_switch, order_hints, params);
+                slots.set_saved_gm(r.flags, r.key_or_switch, r.global_motion);
                 if r.clk_num_ref_frames.is_none() {
                     slots.note_open_loop_frame(
                         self.header.embedded_layer_id,
@@ -121,51 +120,30 @@ impl Parser {
     }
 
     fn refresh(&self, obu: &ObuEnvelope<'_>, core: &FrameHeaderCore) -> Option<Refresh> {
-        let (base_q_idx, delta_q_u_ac, delta_q_v_ac) = ReferenceHeaderState::effective_quantizer(
-            self.references_for_frame(obu, core).as_deref(),
+        let header = &obu.header;
+        let sequence = &self.active_sequence(header.extended_layer_id)?.header;
+        let slot = RefSlotFacts::from_header(
             core,
+            sequence,
+            header.embedded_layer_id,
+            header.temporal_layer_id,
+            self.references_for_frame(obu, core).as_deref(),
         )?;
-        let (frame_type, size) = (core.frame_type?, core.frame_size?);
-        let (num_total_refs, order_hints, params) = core.saved_global_motion_state();
-        let sequence = self
-            .active_sequence(obu.header.extended_layer_id)
-            .map(|s| &s.header);
-        let clk_num_ref_frames = (core.starts_cvs && obu.header.obu_type == ObuType::ClosedLoopKey)
-            .then(|| sequence.map_or(MAX_REF_FRAMES, |s| usize::from(s.inter.num_ref_frames)));
-        let switch_layers = (frame_type == FrameType::Switch
+        let clk_num_ref_frames = (core.starts_cvs && header.obu_type == ObuType::ClosedLoopKey)
+            .then(|| usize::from(sequence.inter.num_ref_frames));
+        let switch_layers = (slot.frame_type == FrameType::Switch
             && core.restricted_prediction_switch == Some(true))
-        .then_some(sequence)
-        .flatten()
-        .map(|s| {
-            let presence = s.general.mlayer_dependency_map.presence_map();
-            (obu.header.embedded_layer_id, presence)
+        .then(|| {
+            let presence = sequence.general.mlayer_dependency_map.presence_map();
+            (header.embedded_layer_id, presence)
         });
         Some(Refresh {
-            slot: RefSlotFacts {
-                order_hint: core.order_hint?,
-                order_hint_lsb: core.order_hint_lsb?,
-                width: size.width,
-                height: size.height,
-                base_q_idx,
-                delta_q_u_ac,
-                delta_q_v_ac,
-                implicit_output_frame: core.implicit_output_frame?,
-                immediate_output_frame: core.immediate_output_frame?,
-                frame_type,
-                long_term_id: core.long_term_id.and_then(|id| u32::try_from(id).ok()),
-                lr_frame_filter_class_counts: RefSlotFacts::lr_class_counts(
-                    core.lr_params.as_ref(),
-                )?,
-                ccso_planes: RefSlotFacts::saved_ccso_planes(core.ccso_params.as_ref()),
-                mlayer_id: obu.header.embedded_layer_id.get(),
-                tlayer_id: obu.header.temporal_layer_id.get(),
-                num_total_refs,
-            },
             flags: core.refresh_frame_flags?,
-            key_or_switch: clk_num_ref_frames.is_some() || is_key_or_switch(frame_type),
+            key_or_switch: clk_num_ref_frames.is_some() || is_key_or_switch(slot.frame_type),
+            slot,
             clk_num_ref_frames,
             switch_layers,
-            global_motion: (order_hints, params),
+            global_motion: core.saved_global_motion_state(),
         })
     }
 }

@@ -30,7 +30,7 @@ use splot_recon::{PlaneRect, ReconError, SharedFrame};
 use super::inflight::{PipelineFrameSlot, RefFrameSlot};
 use super::{invariant, nonconforming, unparsable, unsupported_at};
 use crate::bitstream::stream_plan::DecodeSourceIssue;
-use crate::error::{DecodeError, DecodeHeaderStateError, Result};
+use crate::error::{DecodeError, Result};
 use crate::filters::deblock;
 use crate::prediction::inter;
 use crate::reference::buffer as reference_buffer;
@@ -269,39 +269,19 @@ def_fns! {
     #[doc(hidden)]
     pub fn is_key_or_switch(core: &FrameHeaderCore) -> bool => core.is_key_frame || core.frame_type == Some(FrameType::Switch);
     #[doc(hidden)]
-    pub fn frame_ref_update_from_core(
-        core: &FrameHeaderCore, mlayer: EmbeddedLayerId, tlayer: TemporalLayerId,
-    ) -> Result<reference_buffer::FrameRefUpdate<'_>> => {
+    pub fn frame_ref_update_from_core['a](
+        core: &'a FrameHeaderCore, sequence: &SequenceHeader, mlayer: EmbeddedLayerId, tlayer: TemporalLayerId,
+    ) -> Result<reference_buffer::FrameRefUpdate<'a>> => {
         let missing = |detail| move || invariant(detail);
         let refresh_frame_flags = core.refresh_frame_flags.ok_or_else(missing("the reference update has no refresh_frame_flags"))?;
-        let sz = core.frame_size.ok_or(DecodeHeaderStateError::MissingFrameSize)?;
-        let quant = core.quantization_params.ok_or_else(missing("the reference update has no quantizer"))?;
-        let order_hint = core.display_order_hint().ok_or(DecodeHeaderStateError::MissingDisplayOrderHint)?;
-        let order_hint_lsb = core.order_hint_lsb.ok_or_else(missing("the reference update has no OrderHintLsbs"))?;
-        let frame_type = core.frame_type.ok_or_else(missing("the reference update has no FrameType"))?;
-        let (num_total_refs, saved_oh, saved_gm_params) = core.saved_global_motion_state();
-        let (mut lr_counts, mut lr_banks) = ([0; 3], [None; 3]);
-        if let Some(lr) = &core.lr_params {
-            for (p, params) in lr.planes.iter().enumerate() {
-                if params.frame_filters_on {
-                    let bank = params.frame_filter_bank.as_ref().ok_or_else(missing("the reference update has no frame filter bank"))?;
-                    (lr_counts[p], lr_banks[p]) = (bank.classes.len() as u8, Some(bank));
-                }
+        let mut lr_banks = [None; 3];
+        for (bank, params) in lr_banks.iter_mut().zip(core.lr_params.iter().flat_map(|lr| &lr.planes)) {
+            if params.frame_filters_on {
+                *bank = Some(params.frame_filter_bank.as_ref().ok_or_else(missing("the reference update has no frame filter bank"))?);
             }
         }
-        Ok(reference_buffer::FrameRefUpdate {
-            refresh_frame_flags,
-            facts: RefSlotFacts {
-                order_hint, order_hint_lsb, width: sz.width, height: sz.height,
-                base_q_idx: quant.base_q_idx, delta_q_u_ac: quant.delta_q_u_ac, delta_q_v_ac: quant.delta_q_v_ac,
-                implicit_output_frame: core.implicit_output_frame == Some(true),
-                immediate_output_frame: core.immediate_output_frame == Some(true),
-                frame_type, long_term_id: core.long_term_id.and_then(|id| u32::try_from(id).ok()),
-                lr_frame_filter_class_counts: lr_counts, ccso_planes: RefSlotFacts::saved_ccso_planes(core.ccso_params.as_ref()),
-                mlayer_id: mlayer.get(), tlayer_id: tlayer.get(), num_total_refs,
-            },
-            saved_gm: (saved_oh, saved_gm_params), lr_banks,
-        })
+        let facts = RefSlotFacts::from_header(core, sequence, mlayer, tlayer, None).ok_or_else(missing("the reference update has an incomplete frame header"))?;
+        Ok(reference_buffer::FrameRefUpdate { refresh_frame_flags, facts, saved_gm: core.saved_global_motion_state(), lr_banks })
     };
     pub(super) fn ensure_intra_header_complete(core: &FrameHeaderCore, off: ByteOffset) -> Result<()> => {
         inter::validate_frame_header_parse_status(core, off, None, "intra-frame OBU payload ends inside mandatory frame_header_info() syntax", "intra-frame header requires unsupported parser coverage")?;

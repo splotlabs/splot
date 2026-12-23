@@ -167,7 +167,7 @@ impl ValidatorContext {
         if obu.header.obu_type == ObuType::RasFrame
             && let Some(l) = self.parser.references(x)
             && let Some((idx, slt)) = inter.ref_frame_idx.iter().find_map(|&idx| {
-                let lt = l.slot_long_term_id(idx as usize)?;
+                let lt = l.valid_facts(idx as usize)?.long_term_id;
                 (!lt.is_some_and(|id| c.ref_long_term_ids.contains(&id))).then_some((idx, lt))
             })
         {
@@ -186,22 +186,18 @@ impl ValidatorContext {
             let has_no_filters = |f: &RefSlotFacts| f.lr_filter_plane(plane).is_none();
             check_err!(reference(i.into()).is_none_or(|s| s.facts().is_some_and(has_no_filters)) => rep, off, "frame-header/lr-ref-without-frame-filters", "6.17.7.7"; "temporal_pred_flag is 1 for plane {plane}, but rst_ref_pic_idx {i} selects no reference with RefFrameFiltersOn equal to 1");
         }
-        let size_8x8 = |width: u32, height: u32| (width.div_ceil(8), height.div_ceil(8));
-        let size = c.frame_size.map(|s| size_8x8(s.width, s.height));
+        let sequence = self.active_sequence(x);
         for (plane, p) in c.ccso_params.iter().flat_map(|c| &c.planes).enumerate() {
-            use RefSlotState::Valid;
-            let Some(i) = p.ccso_ref_idx else { continue };
-            let defect = match reference(i as usize) {
-                None => "it is not less than NumTotalRefs",
-                Some(Valid(f)) if !f.ccso_planes[plane] => "SavedCcsoPlanes is 0",
-                Some(Valid(f)) if f.order_hint == RESTRICTED_ORDER_HINT => {
-                    "RefOrderHint is RESTRICTED_OH"
-                }
-                Some(Valid(f)) if p.sb_reuse_ccso && size != Some(size_8x8(f.width, f.height)) => {
-                    "RefMiRows or RefMiCols differs"
-                }
-                _ => continue,
+            let (Some(i), Some(seq)) = (p.ccso_ref_idx, sequence) else {
+                continue;
             };
+            let defect = match reference(i as usize) {
+                None => Some("it is not less than NumTotalRefs"),
+                Some(s) => s
+                    .facts()
+                    .and_then(|f| f.ccso_reuse_defect(c, seq, plane, p.sb_reuse_ccso)),
+            };
+            let Some(defect) = defect else { continue };
             emit_err!(rep, off, "frame-header/ccso-ref-not-reusable", "6.17.7.8"; "ccso_ref_idx {i} for plane {plane} selects no reusable reference: {defect}");
         }
         if inter
@@ -211,7 +207,7 @@ impl ValidatorContext {
             && let Some(st) = self.parser.references_for_frame(obu, c)
             && let Some([(ps, past), (fs, fut)]) = st.tip_reference_pair(oh, &inter.ref_frame_idx)
         {
-            check_err!(!past.is_motion_field_eligible_by_frame_type() && !fut.is_motion_field_eligible_by_frame_type() => rep, off, "frame-header/tip-ref-pair-ineligible-frame-type", "7.9"; "TIP frame has no inter-eligible reference in its ClosestPast (slot {ps}, {}) / ClosestFuture (slot {fs}, {}) pair (§7.9 / §7.10.1 requires is_ref_motion_field_eligible_by_frame_type for at least one of the two — neither KEY_FRAME nor INTRA_ONLY_FRAME)", past.frame_type.label(), fut.frame_type.label());
+            check_err!(past.is_intra_frame() && fut.is_intra_frame() => rep, off, "frame-header/tip-ref-pair-ineligible-frame-type", "7.9"; "TIP frame has no inter-eligible reference in its ClosestPast (slot {ps}, {}) / ClosestFuture (slot {fs}, {}) pair (§7.9 / §7.10.1 requires is_ref_motion_field_eligible_by_frame_type for at least one of the two — neither KEY_FRAME nor INTRA_ONLY_FRAME)", past.frame_type.label(), fut.frame_type.label());
         }
     }
 }

@@ -26,10 +26,8 @@ pub const GM_TRANS_MAX: i32 = (1i32 << GM_ABS_TRANS_BITS) - 1;
 pub const GLOBAL_PARAM_K: u32 = 3;
 /// `REFS_PER_FRAME` (AV2 § 3): per-frame `GmType` / `gm_params` table size.
 pub const REFS_PER_FRAME: usize = 7;
-/// One frame's § 7.23 `SavedGmParams[slot]` table.
-pub type SavedGlobalMotionParams = [[i32; 6]; REFS_PER_FRAME];
-/// One frame's § 7.23 `SavedOrderHints[slot]` table.
-pub type SavedGlobalMotionOrderHints = [u32; REFS_PER_FRAME];
+/// One frame's § 7.23 `SavedOrderHints[slot]` and `SavedGmParams[slot]` tables.
+pub type SavedGlobalMotion = ([u32; REFS_PER_FRAME], [[i32; 6]; REFS_PER_FRAME]);
 /// `Default_Warp_Params[6]` (AV2 § 7): identity warp model.
 pub const DEFAULT_WARP_PARAMS: [i32; 6] = [
     0,
@@ -648,9 +646,9 @@ mod tests {
         ));
         let saved = [131_072, 65_536, 65_600, 256, -256, 65_600];
         let mut rs_saved = state_with_slot0(1, 1);
-        let mut saved_gm = IDENTITY_GLOBAL_MOTION.2;
+        let mut saved_gm = IDENTITY_GLOBAL_MOTION.1;
         saved_gm[0] = saved;
-        rs_saved.set_saved_gm(1, false, IDENTITY_GLOBAL_MOTION.1, saved_gm);
+        rs_saved.set_saved_gm(1, false, (IDENTITY_GLOBAL_MOTION.0, saved_gm));
         let gm = parse_with_state("10110000000000000000", &rs_saved).unwrap();
         assert_eq!(
             (
@@ -661,9 +659,9 @@ mod tests {
             (Some(0), GmType::RotZoom, saved)
         );
         let mut rs_bad = state_with_slot0(1, 1);
-        let mut hints = IDENTITY_GLOBAL_MOTION.1;
+        let mut hints = IDENTITY_GLOBAL_MOTION.0;
         hints[0] = u32::MAX;
-        rs_bad.set_saved_gm(1, false, hints, IDENTITY_GLOBAL_MOTION.2);
+        rs_bad.set_saved_gm(1, false, (hints, IDENTITY_GLOBAL_MOTION.1));
         assert!(matches!(
             parse_with_state("1", &rs_bad),
             Err(Error::InvalidGlobalMotion {

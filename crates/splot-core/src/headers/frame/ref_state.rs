@@ -4,18 +4,17 @@
 //! Canonical per-extended-layer AV2 § 7.23 reference-frame header state.
 
 use super::get_ref_frames::{RESTRICTED_ORDER_HINT, ReferenceOrder, ReferenceOrderEntry};
-use super::global_motion::{
-    GlobalMotionRef, REFS_PER_FRAME, SavedGlobalMotionOrderHints, SavedGlobalMotionParams,
-};
+use super::global_motion::{GlobalMotionRef, REFS_PER_FRAME, SavedGlobalMotion};
 use super::info::{FrameHeaderCore, FrameType};
 use super::inter::TipFrameMode;
-use super::restoration::{CcsoParams, LrParams, SlotFrameFilterTaps};
-use crate::headers::sequence::{MAX_NUM_MLAYERS, MAX_REF_FRAMES, MLayerPresenceMap};
-use crate::types::{EmbeddedLayerId, ObuType};
+use super::restoration::{CCSO_LUMA_SIZE_LOG2, LrParams, SlotFrameFilterTaps};
+use crate::headers::sequence::{
+    MAX_NUM_MLAYERS, MAX_REF_FRAMES, MLayerPresenceMap, SequenceHeader,
+};
+use crate::types::{EmbeddedLayerId, ObuType, TemporalLayerId};
 use std::sync::Arc;
 /// Identity global-motion state for a frame with no references (§ 7.23).
-pub const IDENTITY_GLOBAL_MOTION: (u32, SavedGlobalMotionOrderHints, SavedGlobalMotionParams) = (
-    0,
+pub const IDENTITY_GLOBAL_MOTION: SavedGlobalMotion = (
     [0; REFS_PER_FRAME],
     [GlobalMotionRef::identity().gm_params; REFS_PER_FRAME],
 );
@@ -40,6 +39,8 @@ pub_structs! {
         pub lr_frame_filter_class_counts: [u8; 3],
         /// `SavedCcsoPlanes` for Y, U and V.
         pub ccso_planes: [bool; 3],
+        /// `SavedCcsoLumaSizeLog2`; `None` for a frame without `tile_info()`.
+        pub ccso_luma_size_log2: Option<u32>,
         pub mlayer_id: u8, pub tlayer_id: u8, pub num_total_refs: u32,
     }
     /// Canonical per-extended-layer § 7.23 reference-frame header state.
@@ -60,7 +61,7 @@ pub_structs! {
         /// Saved Wiener filters of each slot; `None` when no slot has any.
         pub lr_frame_filter_taps: Option<Arc<[SlotFrameFilterTaps]>>,
         /// `SavedOrderHints` and `SavedGmParams` of each slot; `None` when all are the identity.
-        pub saved_gm: Option<Arc<[(SavedGlobalMotionOrderHints, SavedGlobalMotionParams); MAX_REF_FRAMES]>>,
+        pub saved_gm: Option<Arc<[SavedGlobalMotion; MAX_REF_FRAMES]>>,
     }
 }
 pub_enums! {
@@ -92,14 +93,50 @@ impl RefSlotFacts {
             long_term_id: None,
             lr_frame_filter_class_counts: [0; 3],
             ccso_planes: [false; 3],
+            ccso_luma_size_log2: None,
             mlayer_id: 0,
             tlayer_id: 0,
-            num_total_refs: IDENTITY_GLOBAL_MOTION.0,
+            num_total_refs: 0,
         }
     }
-    /// AV2 § 7.9 `is_ref_motion_field_eligible_by_frame_type`.
-    pub const fn is_motion_field_eligible_by_frame_type(&self) -> bool {
-        !self.is_intra_frame()
+    /// The facts that AV2 § 7.23 saves for the frame `core`, or `None` when the header lacks one.
+    ///
+    /// `references` supplies the quantizer that a TIP output frame infers.
+    pub fn from_header(
+        core: &FrameHeaderCore,
+        seq: &SequenceHeader,
+        mlayer: EmbeddedLayerId,
+        tlayer: TemporalLayerId,
+        references: Option<&ReferenceHeaderState>,
+    ) -> Option<Self> {
+        let size = core.frame_size?;
+        let (base_q_idx, delta_q_u_ac, delta_q_v_ac) = match core.quantization_params {
+            Some(q) => (q.base_q_idx, q.delta_q_u_ac, q.delta_q_v_ac),
+            None => references?.tip_output_quantizer(core)?,
+        };
+        let (ccso, inter) = (core.ccso_params.as_ref(), core.inter.as_ref());
+        Some(Self {
+            order_hint: core.order_hint?,
+            order_hint_lsb: core.order_hint_lsb?,
+            width: size.width,
+            height: size.height,
+            base_q_idx,
+            delta_q_u_ac,
+            delta_q_v_ac,
+            implicit_output_frame: core.implicit_output_frame?,
+            immediate_output_frame: core.immediate_output_frame?,
+            frame_type: core.frame_type?,
+            long_term_id: core.long_term_id.and_then(|id| u32::try_from(id).ok()),
+            lr_frame_filter_class_counts: Self::lr_class_counts(core.lr_params.as_ref())?,
+            ccso_planes: std::array::from_fn(|plane| {
+                ccso.and_then(|c| c.planes.get(plane))
+                    .is_some_and(|p| p.ccso_planes)
+            }),
+            ccso_luma_size_log2: core.ccso_luma_size_log2(seq),
+            mlayer_id: mlayer.get(),
+            tlayer_id: tlayer.get(),
+            num_total_refs: inter.map_or(Some(0), |i| i.num_total_refs)?,
+        })
     }
     /// Whether `RefFrameType[i] == INTER_FRAME`.
     pub const fn is_inter(&self) -> bool {
@@ -112,7 +149,7 @@ impl RefSlotFacts {
     /// Extracts per-plane Wiener-NS frame filter class counts from parsed `lr_params`.
     ///
     /// Returns `None` when luma copies its filters from a reference with an unknown class count.
-    pub fn lr_class_counts(lr_params: Option<&LrParams>) -> Option<[u8; 3]> {
+    fn lr_class_counts(lr_params: Option<&LrParams>) -> Option<[u8; 3]> {
         let mut counts = [0; 3];
         let planes = lr_params.into_iter().flat_map(|lr| &lr.planes);
         for (plane, (c, p)) in counts.iter_mut().zip(planes).enumerate() {
@@ -130,12 +167,32 @@ impl RefSlotFacts {
         let counts = &self.lr_frame_filter_class_counts;
         [plane, other].into_iter().find(|&p| counts[p] > 0)
     }
-    /// `ccso_planes` for Y, U and V, all `false` without CCSO parameters.
-    pub fn saved_ccso_planes(ccso: Option<&CcsoParams>) -> [bool; 3] {
-        std::array::from_fn(|plane| {
-            ccso.and_then(|c| c.planes.get(plane))
-                .is_some_and(|p| p.ccso_planes)
-        })
+    /// The AV2 § 6.17.7.8 requirement that `core` breaks when `plane` reuses the CCSO parameters
+    /// of this reference, or with `sb_reuse_ccso` its block flags.
+    pub fn ccso_reuse_defect(
+        &self,
+        core: &FrameHeaderCore,
+        seq: &SequenceHeader,
+        plane: usize,
+        sb_reuse_ccso: bool,
+    ) -> Option<&'static str> {
+        let size_8x8 = |width: u32, height: u32| (width.div_ceil(8), height.div_ceil(8));
+        let size = core.frame_size.map(|s| size_8x8(s.width, s.height));
+        let luma_size_log2 = core.ccso_luma_size_log2(seq);
+        if self.ccso_planes.get(plane) != Some(&true) {
+            Some("SavedCcsoPlanes is 0")
+        } else if self.order_hint == RESTRICTED_ORDER_HINT {
+            Some("RefOrderHint is RESTRICTED_OH")
+        } else if !sb_reuse_ccso {
+            None
+        } else if size != Some(size_8x8(self.width, self.height)) {
+            Some("RefMiRows or RefMiCols differs")
+        } else if luma_size_log2 != self.ccso_luma_size_log2 {
+            Some("SavedCcsoLumaSizeLog2 differs")
+        } else {
+            (luma_size_log2 != Some(CCSO_LUMA_SIZE_LOG2))
+                .then_some("CcsoLumaSizeLog2 is not CCSO_LUMA_SIZE_LOG2")
+        }
     }
 }
 impl RefSlotState {
@@ -245,10 +302,6 @@ impl ReferenceHeaderState {
             RefSlotState::Unknown => None,
         }
     }
-    /// Returns `Some(facts.long_term_id)` if slot `idx` is proven valid.
-    pub fn slot_long_term_id(&self, idx: usize) -> Option<Option<u32>> {
-        self.valid_facts(idx).map(|f| f.long_term_id)
-    }
     /// Returns whether `idx` is the lowest valid slot sharing `counters[idx]`.
     pub fn is_first_counter_slot(&self, idx: usize) -> bool {
         self.counters
@@ -263,36 +316,27 @@ impl ReferenceHeaderState {
     }
     /// Borrows saved global-motion `(order_hints, gm_params)` for `slot`, defaulting to identity.
     #[inline]
-    pub fn saved_gm_for(
-        &self,
-        slot: usize,
-    ) -> &(SavedGlobalMotionOrderHints, SavedGlobalMotionParams) {
-        const IDENTITY: (SavedGlobalMotionOrderHints, SavedGlobalMotionParams) =
-            (IDENTITY_GLOBAL_MOTION.1, IDENTITY_GLOBAL_MOTION.2);
+    pub fn saved_gm_for(&self, slot: usize) -> &SavedGlobalMotion {
         self.saved_gm
             .as_deref()
             .and_then(|t| t.get(slot))
-            .unwrap_or(&IDENTITY)
+            .unwrap_or(&IDENTITY_GLOBAL_MOTION)
     }
     /// Updates saved global-motion state for refreshed slots matching `apply_refresh`.
     pub fn set_saved_gm(
         &mut self,
         refresh_frame_flags: u32,
         is_key_or_switch: bool,
-        order_hints: SavedGlobalMotionOrderHints,
-        gm_params: SavedGlobalMotionParams,
+        saved: SavedGlobalMotion,
     ) {
-        if self.saved_gm.is_none()
-            && order_hints == IDENTITY_GLOBAL_MOTION.1
-            && gm_params == IDENTITY_GLOBAL_MOTION.2
-        {
+        if self.saved_gm.is_none() && saved == IDENTITY_GLOBAL_MOTION {
             return;
         }
         let bound = self.active_len();
         let refresh = |table: &mut [_; MAX_REF_FRAMES]| {
             for (i, entry) in table[..bound].iter_mut().enumerate() {
                 if (refresh_frame_flags >> i) & 1 != 0 {
-                    *entry = (order_hints, gm_params);
+                    *entry = saved;
                     if is_key_or_switch {
                         break;
                     }
@@ -302,10 +346,11 @@ impl ReferenceHeaderState {
         if let Some(table) = self.saved_gm.as_mut().and_then(Arc::get_mut) {
             refresh(table);
         } else {
-            let mut table =
-                self.saved_gm.as_deref().copied().unwrap_or(
-                    [(IDENTITY_GLOBAL_MOTION.1, IDENTITY_GLOBAL_MOTION.2); MAX_REF_FRAMES],
-                );
+            let mut table = self
+                .saved_gm
+                .as_deref()
+                .copied()
+                .unwrap_or([IDENTITY_GLOBAL_MOTION; MAX_REF_FRAMES]);
             refresh(&mut table);
             self.saved_gm = Some(Arc::new(table));
         }
@@ -350,7 +395,7 @@ impl ReferenceHeaderState {
         refresh_frame_flags: u32,
         is_key_or_switch: bool,
         facts: RefSlotFacts,
-    ) -> u32 {
+    ) {
         let bound = self.active_len();
         let counter = self.advance_counter();
         let mut first = true;
@@ -366,7 +411,6 @@ impl ReferenceHeaderState {
             self.counters[i] = counter;
             first = false;
         }
-        counter
     }
     /// Updates open-loop key state and `allowed_frames` before parsing a frame (§ 5.18.1 / § 5.18.2).
     pub fn prepare_for_frame(&mut self, obu_type: ObuType, first_picture_in_tu: bool) {
@@ -457,20 +501,14 @@ impl ReferenceHeaderState {
             (future.index as u32, self.valid_facts(future.index)?),
         ])
     }
-    /// Returns `(base_q_idx, delta_q_u_ac, delta_q_v_ac)` from `core` or inferred TIP quantizer.
-    pub fn effective_quantizer(
-        state: Option<&Self>,
-        core: &FrameHeaderCore,
-    ) -> Option<(u32, i32, i32)> {
-        if let Some(q) = core.quantization_params {
-            return Some((q.base_q_idx, q.delta_q_u_ac, q.delta_q_v_ac));
-        }
+    /// `(base_q_idx, delta_q_u_ac, delta_q_v_ac)` that a TIP output frame infers from its references.
+    fn tip_output_quantizer(&self, core: &FrameHeaderCore) -> Option<(u32, i32, i32)> {
         let inter = core
             .inter
             .as_ref()
             .filter(|i| i.tip_frame_mode == Some(TipFrameMode::AsOutput))?;
         let [(_, past), (_, future)] =
-            state?.tip_reference_pair(core.order_hint?, &inter.ref_frame_idx)?;
+            self.tip_reference_pair(core.order_hint?, &inter.ref_frame_idx)?;
         let avg = |a: i32, b: i32| ((i64::from(a) + i64::from(b) + 1) >> 1) as i32;
         Some((
             ((u64::from(past.base_q_idx) + u64::from(future.base_q_idx) + 1) >> 1) as u32,
@@ -506,17 +544,16 @@ mod tests {
         let mut s = ReferenceHeaderState::empty(6);
         let mut f = RefSlotFacts::minimal(64, 64, 3);
         f.long_term_id = Some(5);
-        assert_eq!(s.apply_refresh(0b0100_0101, true, f), 0);
+        s.apply_refresh(0b0100_0101, true, f);
         assert!(
-            s.is_valid(0)
-                && s.slot_long_term_id(0) == Some(Some(5))
+            s.valid_facts(0).is_some_and(|f| f.long_term_id == Some(5))
                 && s.slot(2) == RefSlotState::Invalid
                 && s.slot(6) == RefSlotState::Unknown
                 && s.valid_facts(6).is_none()
         );
         let mut f2 = RefSlotFacts::minimal(128, 128, 4);
         f2.frame_type = FrameType::Inter;
-        assert_eq!(s.apply_refresh(0b0010_0000, false, f2), 1);
+        s.apply_refresh(0b0010_0000, false, f2);
         assert!(s.valid_facts(5).is_some() && s.counters[5] == 1);
         s.clk_reset(4);
         assert!(
@@ -526,14 +563,14 @@ mod tests {
                 && !s.has_unknown_active_slots()
         );
         let mut st = ReferenceHeaderState::empty(3);
-        let (_, mut hints, params) = IDENTITY_GLOBAL_MOTION;
-        st.set_saved_gm(7, false, hints, params);
+        let (mut hints, params) = IDENTITY_GLOBAL_MOTION;
+        st.set_saved_gm(7, false, (hints, params));
         assert!(st.saved_gm.is_none());
         hints[0] = 4;
-        st.set_saved_gm(0b1111, false, hints, params);
+        st.set_saved_gm(0b1111, false, (hints, params));
         let prev = st.clone();
         hints[0] = 9;
-        st.set_saved_gm(0b110, true, hints, params);
+        st.set_saved_gm(0b110, true, (hints, params));
         assert_eq!(
             (
                 prev.saved_gm_for(1).0[0],
@@ -544,7 +581,7 @@ mod tests {
             (4, 9, 4, 0)
         );
         let ptr = st.saved_gm.as_ref().map(Arc::as_ptr);
-        st.set_saved_gm(0b100, false, hints, params);
+        st.set_saved_gm(0b100, false, (hints, params));
         assert_eq!(
             (
                 st.saved_gm.as_ref().map(Arc::as_ptr),

@@ -215,8 +215,8 @@ impl EncoderReferences {
             self.buffer.invalidate_all();
         }
         self.buffer.prepare_for_frame(core.obu_type, true);
-        let update =
-            frame_ref_update_from_core(core, mlayer, tlayer).map_err(rule("reference update"))?;
+        let update = frame_ref_update_from_core(core, &self.sequence, mlayer, tlayer)
+            .map_err(rule("reference update"))?;
         let index = (0..=self.frames.len())
             .find(|&index| !self.buffer.retains(index))
             .unwrap_or(self.frames.len());
@@ -473,37 +473,46 @@ impl EncoderReferences {
             .as_ref()
     }
 
+    /// Whether § 6.17.7.8 lets `plane` of the frame `core` reuse the CCSO
+    /// parameters of `slot`, and with `sb_reuse_ccso` its `ccso_blk` flags.
+    pub fn ccso_is_reusable(
+        &self,
+        core: &FrameHeaderCore,
+        slot: u32,
+        plane: usize,
+        sb_reuse_ccso: bool,
+    ) -> bool {
+        self.state
+            .header_state
+            .valid_facts(slot as usize)
+            .is_some_and(|facts| {
+                facts
+                    .ccso_reuse_defect(core, &self.sequence, plane, sb_reuse_ccso)
+                    .is_none()
+            })
+    }
+
     /// The saved `ccso_blk` flags of `plane`, one per CCSO unit in raster
     /// order, that `sb_reuse_ccso` with `ccso_ref_idx = ref_index` loads into
-    /// the frame `core` (§ 5.18.7.12); `None` when the reference has none or
-    /// breaks a § 6.17.7.8 requirement of block reuse: another frame size, or
-    /// a `CcsoLumaSizeLog2` other than `CCSO_LUMA_SIZE_LOG2` (8) in either
-    /// frame.
+    /// the frame `core` (§ 5.18.7.12); `None` when the reference has none that
+    /// it can reuse.
     pub fn ccso_saved_blocks(
         &self,
         core: &FrameHeaderCore,
         ref_index: u32,
         plane: usize,
     ) -> Option<&[u8]> {
-        let slot = *core.inter.as_ref()?.ref_frame_idx.get(ref_index as usize)? as usize;
-        let size = core.frame_size?;
-        let grid = super::CcsoGrid::new(&self.sequence, core).ok()?;
-        let saved = self
-            .state
+        let slot = *core.inter.as_ref()?.ref_frame_idx.get(ref_index as usize)?;
+        if !self.ccso_is_reusable(core, slot, plane, true) {
+            return None;
+        }
+        self.state
             .ref_ccso_unit_grids
-            .get(slot)?
+            .get(slot as usize)?
             .as_ref()?
             .product()?
-            .as_deref()?;
-        let fits = grid.luma_size_log2 == 8
-            && saved.shift() + 2 == grid.luma_size_log2
-            && (saved.grid_rows(), saved.grid_cols()) == (grid.rows, grid.cols)
-            && self
-                .state
-                .header_state
-                .slot_facts_or_default(slot)
-                .is_some_and(|f| f.width == size.width && f.height == size.height);
-        fits.then(|| saved.plane_blocks(plane)).flatten()
+            .as_deref()?
+            .plane_blocks(plane)
     }
 
     /// `core` with the parameters of each `reuse_ccso` plane loaded from its
@@ -511,10 +520,11 @@ impl EncoderReferences {
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError::Rule`] for a `ccso_ref_idx` outside the
-    /// references or a reference without that saved plane.
+    /// references or a reference that § 6.17.7.8 does not let it reuse.
     pub fn resolve_ccso_reuse(&self, core: &mut FrameHeaderCore) -> Result<()> {
         splot_decode::codec_shared::prediction::inter::resolve_ccso_reference_reuse(
             core,
+            &self.sequence,
             &self.state,
             ByteOffset::new(0),
             None,

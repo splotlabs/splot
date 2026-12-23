@@ -6,8 +6,7 @@ use core::num::NonZeroU32;
 use splot_core::annexb::parse_annex_b_obus_partial;
 use splot_core::bitio::BitReader;
 use splot_core::headers::frame::{
-    FrameHeaderParseInput, FrameType, RefSlotFacts, RefSlotState, ReferenceHeaderState,
-    parse_frame_header_core,
+    FrameHeaderParseInput, RefSlotFacts, ReferenceHeaderState, parse_frame_header_core,
 };
 use splot_core::headers::sequence::{SequenceHeader, parse_sequence_header};
 use splot_core::headers::tile_group::{TileGroupLayout, parse_tile_group_structure_with_bru};
@@ -262,7 +261,6 @@ fn inspect_bru_stream(units: &[Vec<u8>]) -> (bool, Vec<ParsedBruFrame>) {
     let mut enable_bru = false;
     let mut seq_hdr: Option<SequenceHeader> = None;
     let mut refs = ReferenceHeaderState::empty(16);
-    let mut counter = 1u32;
     let mut frames = Vec::new();
 
     for obu in &parsed_obus.obus {
@@ -312,35 +310,19 @@ fn inspect_bru_stream(units: &[Vec<u8>]) -> (bool, Vec<ParsedBruFrame>) {
                     bru_inactive,
                     tile_actives,
                 });
-                let refreshed = if obu.header.obu_type == ObuType::ClosedLoopKey {
+                let is_clk = obu.header.obu_type == ObuType::ClosedLoopKey;
+                if is_clk {
                     refs.clk_reset(16);
-                    1u32
-                } else {
-                    core.refresh_frame_flags.unwrap_or(0)
-                };
-                let oh = core.display_order_hint().unwrap_or(0);
-                let q = core.quantization_params.map_or(0, |qp| qp.base_q_idx);
-                let w = seq.general.max_frame_width.get();
-                let h = seq.general.max_frame_height.get();
-                for slot in 0..16 {
-                    if (refreshed >> slot) & 1 == 1 {
-                        let prev_q = refs.valid_facts(slot).map_or(0, |f| f.base_q_idx);
-                        let mut facts = RefSlotFacts::minimal(w, h, oh);
-                        facts.base_q_idx = if bru_inactive == Some(true) {
-                            prev_q
-                        } else {
-                            q
-                        };
-                        facts.frame_type = if obu.header.obu_type == ObuType::ClosedLoopKey {
-                            FrameType::Key
-                        } else {
-                            FrameType::Inter
-                        };
-                        refs.slots[slot] = RefSlotState::Valid(facts);
-                        refs.counters[slot] = counter;
-                    }
                 }
-                counter += 1;
+                let facts = RefSlotFacts::from_header(
+                    &core,
+                    seq,
+                    EmbeddedLayerId::BASE,
+                    TemporalLayerId::BASE,
+                    Some(&refs),
+                )
+                .unwrap();
+                refs.apply_refresh(core.refresh_frame_flags.unwrap(), is_clk, facts);
             }
             _ => {}
         }

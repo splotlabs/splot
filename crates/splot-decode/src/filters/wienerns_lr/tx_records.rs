@@ -30,7 +30,6 @@ const DELTA_Q_REM_BITS_WIDTH: u32 = 3;
 const DELTA_Q_SIGN_BIT_WIDTH: u32 = 1;
 pub(crate) const CCSO_PLANES: usize = 3;
 pub(crate) const CCSO_SYMBOL_VALUES: usize = 2;
-pub(crate) const MI_SIZE_LOG2: u32 = 2;
 
 gen_structs! {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -533,14 +533,19 @@ fn banks_blending_selectors_save_policy_and_resets() {
         CDF_COUNT_SHIFT,
     );
     (*frame_cdf.rows.delta_q(), *sv.rows.delta_q()) = (DQ_F, DQ_S);
-    (
-        frame_cdf.rows.block.tip_mode()[1],
-        sv.rows.block.tip_mode()[1],
-    ) = ([10_000, 28 + (9 << cs), 0], [14_000, 30 + (32 << cs), 0]);
-    let (otip, saved_tip) = (
-        frame_cdf.rows.block.tip_mode()[1],
-        sv.rows.block.tip_mode()[1],
-    );
+    let (otip, saved_tip) = ([10_000, 28 + (9 << cs), 0], [14_000, 30 + (32 << cs), 0]);
+    frame_cdf.rows.block.tip_mode()[1] = otip;
+    sv.rows.block.tip_mode()[1] = saved_tip;
+
+    let (mut edge, other) = (frame_cdf.tile_copy(), updated_tile(&sv, 29));
+    *edge.rows.delta_q() = [1, 2, 3, 4, 5, 7, 32768, 5 + (3 << cs), 0];
+    let mut reference = edge.clone();
+    for (i, tile) in (0..).zip([&edge, &edge, &edge, &other]) {
+        reference.rows.average::<false>(&tile.rows, i, 2);
+    }
+    edge.blend_three_to_one(&other);
+    eqs! { *edge.rows.delta_q() => [2753, 3253, 4253, 4753, 5506, 6506, 31576, 5 + (7 << cs), 0]; edge => reference; }
+
     let mut out = FrameCdfSubset::default_for_base_q(255);
     out.blend(&frame_cdf, &sv);
     let mut fresh = frame_cdf.clone();
