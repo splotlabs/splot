@@ -1,25 +1,38 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Fast row-wise integer bilinear prediction, SAD, and rounded averaging kernels.
+//! Bilinear prediction and SAD at eighth-sample phases, and the rounded
+//! average of two predictions.
+//!
+//! One kernel serves both sample types: a load widens `u8` in the register.
+//! Samples have at most 10 bits and the weights of a phase add up to at most
+//! 64, so a weighted sum and its rounding fit a `u16` lane.
 
-use fearless_simd::{Simd, SimdBase, SimdCombine, SimdWiden, u16x8, u16x16, u32x8};
+use fearless_simd::{
+    Simd, SimdBase, SimdInt as _, SimdIntWiden as _, SimdNarrow as _, SimdSplit as _, i32x8, u16x16,
+};
+#[cfg(target_arch = "aarch64")]
+use fearless_simd::{SimdInto as _, u16x8};
+use splot_recon::ReconSample;
 
-/// Rounded element-wise average `((a + b + 1) >> 1)` into `dst`.
+use super::BlockDims;
+use super::distortion::{load4x4, load8x2};
+
+/// Rounded element-wise average `((a + b + 1) >> 1)` of two contiguous
+/// `dims` blocks into `dst`.
 #[inline]
-pub(crate) fn rounded_average(a: &[u16], b: &[u16], dst: &mut [u16]) {
-    super::encode_simd!(simd => rounded_average_simd(simd, a, b, dst));
+pub(crate) fn rounded_average<T: ReconSample>(a: &[T], b: &[T], dst: &mut [T], dims: BlockDims) {
+    let n = dims.width() * dims.height();
+    super::encode_simd!(simd => rounded_average_simd(simd, &a[..n], &b[..n], &mut dst[..n]));
 }
 
 #[inline]
-fn rounded_average_simd<S: Simd>(simd: S, a: &[u16], b: &[u16], dst: &mut [u16]) {
-    let n = a.len().min(b.len()).min(dst.len());
+fn rounded_average_simd<S: Simd, T: ReconSample>(simd: S, a: &[T], b: &[T], dst: &mut [T]) {
     #[cfg(target_arch = "aarch64")]
-    if n >= 8
+    if let (Some(a), Some(b), Some(dst)) = (T::u16_slice(a), T::u16_slice(b), T::u16_slice_mut(dst))
         && let Some(t) = simd.level().as_neon()
     {
         use core::arch::aarch64::*;
-        use fearless_simd::SimdInto;
         fearless_simd::kernel!(
             fn neon_rounded_average(
                 t: Neon,
@@ -36,71 +49,172 @@ fn rounded_average_simd<S: Simd>(simd: S, a: &[u16], b: &[u16], dst: &mut [u16])
                     v.store_slice(&mut dst[x..x + 8]);
                     x += 8;
                 }
-                while x < n {
-                    dst[x] = ((u32::from(a[x]) + u32::from(b[x]) + 1) >> 1) as u16;
-                    x += 1;
-                }
             }
         );
-        neon_rounded_average(t, a, b, dst, n);
+        neon_rounded_average(t, a, b, dst, dst.len());
         return;
     }
-    let sw = n & !7;
-    for ((ac, bc), dc) in a[..sw]
-        .chunks_exact(8)
-        .zip(b[..sw].chunks_exact(8))
-        .zip(dst[..sw].chunks_exact_mut(8))
-    {
-        ((u16x8::from_slice(simd, ac) + u16x8::from_slice(simd, bc) + 1) >> 1).store_slice(dc);
-    }
-    for x in sw..n {
-        dst[x] = ((u32::from(a[x]) + u32::from(b[x]) + 1) >> 1) as u16;
+    let pairs = a.as_chunks().0.iter().zip(b.as_chunks().0);
+    for ((a, b), out) in pairs.zip(dst.as_chunks_mut().0) {
+        store16((T::lanes(simd, a) + T::lanes(simd, b) + 1) >> 1, out);
     }
 }
 
-/// Fast row-wise integer bilinear prediction into `dst` (stride = `width`).
+/// Stores `values`, which fit `T`.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn store16<S: Simd, T: ReconSample>(values: u16x16<S>, out: &mut [T; 16]) {
+    if let Some(words) = T::u16_slice_mut(out) {
+        values.store_slice(words);
+    } else if let Some(bytes) = T::u8_slice_mut(out) {
+        values.narrow(values).split().0.store_slice(bytes);
+    }
+}
+
+/// Calls `visit` with the source samples and the `blend` of the prediction
+/// samples at the ascending offsets `taps`, sixteen at a time in raster order.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn tap_packs<S: Simd, A: ReconSample, B: ReconSample, const TAPS: usize>(
+    simd: S,
+    (src, sa): (&[A], usize),
+    (pred, sb): (&[B], usize),
+    dims: BlockDims,
+    taps: [usize; TAPS],
+    blend: impl Fn([u16x16<S>; TAPS]) -> u16x16<S>,
+    mut visit: impl FnMut(u16x16<S>, u16x16<S>),
+) {
+    let (width, height) = (dims.width(), dims.height());
+    let rows = |y: usize, count: usize| {
+        let a = &src[y * sa..][..(count - 1) * sa + width];
+        let b = &pred[y * sb..][..(count - 1) * sb + taps[TAPS - 1] + width];
+        (a, b)
+    };
+    match width {
+        4 => {
+            for y in (0..height).step_by(4) {
+                let (a, b) = rows(y, 4);
+                let b = taps.map(|tap| load4x4(simd, &b[tap..], sb));
+                visit(load4x4(simd, a, sa), blend(b));
+            }
+        }
+        8 => {
+            for y in (0..height).step_by(2) {
+                let (a, b) = rows(y, 2);
+                let b = taps.map(|tap| load8x2(simd, &b[tap..], sb));
+                visit(load8x2(simd, a, sa), blend(b));
+            }
+        }
+        16 => {
+            for y in 0..height {
+                let (a, b) = rows(y, 1);
+                let b = taps.map(|tap| B::lanes(simd, &b[tap..].as_chunks().0[0]));
+                visit(A::lanes(simd, &a.as_chunks().0[0]), blend(b));
+            }
+        }
+        _ => {
+            for y in 0..height {
+                let (a, b) = rows(y, 1);
+                let b = taps.map(|tap| b[tap..][..width].as_chunks().0);
+                for (i, a) in a.as_chunks().0.iter().enumerate() {
+                    visit(A::lanes(simd, a), blend(b.map(|b| B::lanes(simd, &b[i]))));
+                }
+            }
+        }
+    }
+}
+
+/// [`tap_packs`] for the phase `(xf, yf)` in eighths, not both zero. `below`
+/// is the offset of the sample below a prediction sample.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn interpolate<S: Simd, A: ReconSample, B: ReconSample>(
+    simd: S,
+    src: (&[A], usize),
+    pred: (&[B], usize),
+    below: usize,
+    dims: BlockDims,
+    (xf, yf): (u32, u32),
+    visit: impl FnMut(u16x16<S>, u16x16<S>),
+) {
+    // The length of a window then cannot overflow, so one check of it covers
+    // all its rows and taps.
+    let bounded = |len: usize| len <= 1 << 24;
+    assert!(bounded(src.1) && bounded(pred.1) && bounded(below) && bounded(dims.width()));
+    let splat = |weight: u32| u16x16::splat(simd, weight as u16);
+    let pair = [0, if yf == 0 { 1 } else { below }];
+    let square = [0, 1, below, below + 1];
+    match (xf, yf) {
+        (4, 0) | (0, 4) => {
+            let blend = |[a, b]: [_; 2]| (a + b + 1) >> 1;
+            tap_packs(simd, src, pred, dims, pair, blend, visit);
+        }
+        (_, 0) | (0, _) => {
+            let (wa, wb) = (splat(8 - xf - yf), splat(xf + yf));
+            let blend = |[a, b]: [_; 2]| (a * wa + b * wb + 4) >> 3;
+            tap_packs(simd, src, pred, dims, pair, blend, visit);
+        }
+        (4, 4) => {
+            let blend = |[a, b, c, d]: [_; 4]| (a + b + c + d + 2) >> 2;
+            tap_packs(simd, src, pred, dims, square, blend, visit);
+        }
+        _ => {
+            let weights = [(8 - xf) * (8 - yf), xf * (8 - yf), (8 - xf) * yf, xf * yf];
+            let [wa, wb, wc, wd] = weights.map(splat);
+            let blend = |[a, b, c, d]: [_; 4]| (a * wa + b * wb + c * wc + d * wd + 32) >> 6;
+            tap_packs(simd, src, pred, dims, square, blend, visit);
+        }
+    }
+}
+
+/// Predicts a contiguous `dims` block into `dst` from the reference samples
+/// at `pred`, `frac` eighths of a sample to the right and below, not both
+/// zero.
 #[inline]
-pub(crate) fn fast_bilinear_predict(
-    pred: &[u16],
+pub(crate) fn fast_bilinear_predict<T: ReconSample>(
+    pred: &[T],
     pred_stride: usize,
-    dst: &mut [u16],
-    dims: (usize, usize),
+    dst: &mut [T],
+    dims: BlockDims,
     frac: (u32, u32),
 ) {
-    if splot_recon::encode_v4::motion::fast_bilinear_predict_v4(
-        crate::simd_backend(),
-        pred,
-        pred_stride,
-        dst,
-        dims,
-        frac,
-    ) {
+    let (width, height) = (dims.width(), dims.height());
+    let dst = &mut dst[..width * height];
+    if let (Some(pred), Some(dst)) = (T::u16_slice(pred), T::u16_slice_mut(dst))
+        && splot_recon::encode_v4::motion::fast_bilinear_predict_v4(
+            crate::simd_backend(),
+            pred,
+            pred_stride,
+            dst,
+            (width, height),
+            frac,
+        )
+    {
         return;
     }
     super::encode_simd!(simd => {
-        fast_bilinear_predict_simd(simd, pred, pred_stride, dst, dims, frac);
+        fast_bilinear_predict_simd(simd, (pred, pred_stride), dst, dims, frac);
     });
 }
 
 #[inline]
-fn fast_bilinear_predict_simd<S: Simd>(
+fn fast_bilinear_predict_simd<S: Simd, T: ReconSample>(
     simd: S,
-    pred: &[u16],
-    pred_stride: usize,
-    dst: &mut [u16],
-    (width, height): (usize, usize),
-    (xf, yf): (u32, u32),
+    pred: (&[T], usize),
+    dst: &mut [T],
+    dims: BlockDims,
+    frac: (u32, u32),
 ) {
     #[cfg(target_arch = "aarch64")]
-    if width.is_multiple_of(8)
-        && pred_stride >= width + usize::from(xf != 0)
-        && dst.len() >= width * height
+    if let (Some(samples), Some(dst)) = (T::u16_slice(pred.0), T::u16_slice_mut(dst))
+        && let ((width, height), (xf, yf)) = ((dims.width(), dims.height()), frac)
+        && width >= 8
+        && pred.1 >= width + usize::from(xf != 0)
         && let Some(t) = simd.level().as_neon()
-        && let Some(pred) =
-            pred.get(..(height - usize::from(yf == 0)) * pred_stride + width + usize::from(xf != 0))
+        && let Some(samples) =
+            samples.get(..(height - usize::from(yf == 0)) * pred.1 + width + usize::from(xf != 0))
     {
         use core::arch::aarch64::*;
-        use fearless_simd::SimdInto;
         fearless_simd::kernel!(
             fn neon_fast_bilinear_predict(
                 t: Neon,
@@ -237,193 +351,60 @@ fn fast_bilinear_predict_simd<S: Simd>(
                 }
             }
         );
-        neon_fast_bilinear_predict(t, pred, pred_stride, dst, (width, height), (xf, yf));
+        neon_fast_bilinear_predict(t, samples, pred.1, dst, (width, height), frac);
         return;
     }
-    let blend_row = |a: &[u16], b: &[u16], out: &mut [u16], w0: u32, w1: u32| {
-        let mut x = 0;
-        if w0 == 4 {
-            while x + 16 <= width {
-                let c0 = u16x16::from_slice(simd, &a[x..x + 16]);
-                let c1 = u16x16::from_slice(simd, &b[x..x + 16]);
-                ((c0 + c1 + 1) >> 1).store_slice(&mut out[x..x + 16]);
-                x += 16;
-            }
-            while x + 8 <= width {
-                let c0 = u16x8::from_slice(simd, &a[x..x + 8]);
-                let c1 = u16x8::from_slice(simd, &b[x..x + 8]);
-                ((c0 + c1 + 1) >> 1).store_slice(&mut out[x..x + 8]);
-                x += 8;
-            }
-            while x < width {
-                out[x] = ((u32::from(a[x]) + u32::from(b[x]) + 1) >> 1) as u16;
-                x += 1;
-            }
-        } else {
-            let (w0v16, w1v16) = (
-                u16x16::splat(simd, w0 as u16),
-                u16x16::splat(simd, w1 as u16),
-            );
-            let (w0v, w1v) = (u16x8::splat(simd, w0 as u16), u16x8::splat(simd, w1 as u16));
-            while x + 16 <= width {
-                let c0 = u16x16::from_slice(simd, &a[x..x + 16]);
-                let c1 = u16x16::from_slice(simd, &b[x..x + 16]);
-                ((c0 * w0v16 + c1 * w1v16 + 4) >> 3).store_slice(&mut out[x..x + 16]);
-                x += 16;
-            }
-            while x + 8 <= width {
-                let c0 = u16x8::from_slice(simd, &a[x..x + 8]);
-                let c1 = u16x8::from_slice(simd, &b[x..x + 8]);
-                ((c0 * w0v + c1 * w1v + 4) >> 3).store_slice(&mut out[x..x + 8]);
-                x += 8;
-            }
-            while x < width {
-                out[x] = ((u32::from(a[x]) * w0 + u32::from(b[x]) * w1 + 4) >> 3) as u16;
-                x += 1;
-            }
-        }
-    };
-    if yf == 0 {
-        for y in 0..height {
-            let p = &pred[y * pred_stride..=y * pred_stride + width];
-            let out = &mut dst[y * width..(y + 1) * width];
-            blend_row(&p[..width], &p[1..], out, 8 - xf, xf);
-        }
-    } else if xf == 0 {
-        for y in 0..height {
-            let p0 = &pred[y * pred_stride..y * pred_stride + width];
-            let p1 = &pred[(y + 1) * pred_stride..(y + 1) * pred_stride + width];
-            let out = &mut dst[y * width..(y + 1) * width];
-            blend_row(p0, p1, out, 8 - yf, yf);
-        }
-    } else if xf == 4 && yf == 4 {
-        for y in 0..height {
-            let p0 = &pred[y * pred_stride..=y * pred_stride + width];
-            let p1 = &pred[(y + 1) * pred_stride..=(y + 1) * pred_stride + width];
-            let out = &mut dst[y * width..(y + 1) * width];
-            let mut x = 0;
-            while x + 16 <= width {
-                let v00 = u16x16::from_slice(simd, &p0[x..x + 16]);
-                let v01 = u16x16::from_slice(simd, &p0[x + 1..x + 17]);
-                let v10 = u16x16::from_slice(simd, &p1[x..x + 16]);
-                let v11 = u16x16::from_slice(simd, &p1[x + 1..x + 17]);
-                ((v00 + v01 + v10 + v11 + 2) >> 2).store_slice(&mut out[x..x + 16]);
-                x += 16;
-            }
-            while x + 8 <= width {
-                let v00 = u16x8::from_slice(simd, &p0[x..x + 8]);
-                let v01 = u16x8::from_slice(simd, &p0[x + 1..x + 9]);
-                let v10 = u16x8::from_slice(simd, &p1[x..x + 8]);
-                let v11 = u16x8::from_slice(simd, &p1[x + 1..x + 9]);
-                ((v00 + v01 + v10 + v11 + 2) >> 2).store_slice(&mut out[x..x + 8]);
-                x += 8;
-            }
-            while x < width {
-                out[x] = ((u32::from(p0[x])
-                    + u32::from(p0[x + 1])
-                    + u32::from(p1[x])
-                    + u32::from(p1[x + 1])
-                    + 2)
-                    >> 2) as u16;
-                x += 1;
-            }
-        }
-    } else {
-        let (ix, iy) = (8 - xf, 8 - yf);
-        let (w00, w01, w10, w11) = (ix * iy, xf * iy, ix * yf, xf * yf);
-        let (k00, k01, k10, k11) = (
-            u16x16::splat(simd, w00 as u16),
-            u16x16::splat(simd, w01 as u16),
-            u16x16::splat(simd, w10 as u16),
-            u16x16::splat(simd, w11 as u16),
-        );
-        let (j00, j01, j10, j11) = (
-            u16x8::splat(simd, w00 as u16),
-            u16x8::splat(simd, w01 as u16),
-            u16x8::splat(simd, w10 as u16),
-            u16x8::splat(simd, w11 as u16),
-        );
-        for y in 0..height {
-            let p0 = &pred[y * pred_stride..=y * pred_stride + width];
-            let p1 = &pred[(y + 1) * pred_stride..=(y + 1) * pred_stride + width];
-            let out = &mut dst[y * width..(y + 1) * width];
-            let mut x = 0;
-            while x + 16 <= width {
-                let s00 = u16x16::from_slice(simd, &p0[x..x + 16]);
-                let s01 = u16x16::from_slice(simd, &p0[x + 1..x + 17]);
-                let s10 = u16x16::from_slice(simd, &p1[x..x + 16]);
-                let s11 = u16x16::from_slice(simd, &p1[x + 1..x + 17]);
-                ((s00 * k00 + s01 * k01 + s10 * k10 + s11 * k11 + 32) >> 6)
-                    .store_slice(&mut out[x..x + 16]);
-                x += 16;
-            }
-            while x + 8 <= width {
-                let s00 = u16x8::from_slice(simd, &p0[x..x + 8]);
-                let s01 = u16x8::from_slice(simd, &p0[x + 1..x + 9]);
-                let s10 = u16x8::from_slice(simd, &p1[x..x + 8]);
-                let s11 = u16x8::from_slice(simd, &p1[x + 1..x + 9]);
-                ((s00 * j00 + s01 * j01 + s10 * j10 + s11 * j11 + 32) >> 6)
-                    .store_slice(&mut out[x..x + 8]);
-                x += 8;
-            }
-            while x < width {
-                out[x] = ((u32::from(p0[x]) * w00
-                    + u32::from(p0[x + 1]) * w01
-                    + u32::from(p1[x]) * w10
-                    + u32::from(p1[x + 1]) * w11
-                    + 32)
-                    >> 6) as u16;
-                x += 1;
-            }
-        }
-    }
+    let out = dst.as_chunks_mut().0;
+    let mut at = 0;
+    interpolate(simd, pred, pred, pred.1, dims, frac, |_, predicted| {
+        store16(predicted, &mut out[at]);
+        at += 1;
+    });
 }
 
-/// Fast row-wise integer bilinear SAD directly on padded `u16` planes.
+/// The SAD of every `row_step`-th row of a block against its
+/// [`fast_bilinear_predict`] prediction, times `row_step`. `dims` counts the
+/// compared rows only.
 #[inline]
-pub(crate) fn fast_bilinear_sad(
-    src: &[u16],
-    src_stride: usize,
-    pred: &[u16],
-    pred_stride: usize,
-    dims: (usize, usize),
+pub(crate) fn fast_bilinear_sad<A: ReconSample, B: ReconSample>(
+    src: (&[A], usize),
+    pred: (&[B], usize),
+    dims: BlockDims,
     frac: (u32, u32),
     row_step: usize,
 ) -> u64 {
-    if let Some(sum) = splot_recon::encode_v4::motion::fast_bilinear_sad_v4(
-        crate::simd_backend(),
-        (src, src_stride),
-        (pred, pred_stride),
-        dims,
-        frac,
-        row_step,
-    ) {
+    if let (Some(src_samples), Some(pred_samples)) = (A::u16_slice(src.0), B::u16_slice(pred.0))
+        && let Some(sum) = splot_recon::encode_v4::motion::fast_bilinear_sad_v4(
+            crate::simd_backend(),
+            (src_samples, src.1),
+            (pred_samples, pred.1),
+            (dims.width(), dims.height() * row_step),
+            frac,
+            row_step,
+        )
+    {
         return sum;
     }
-    super::encode_simd!(simd => {
-        fast_bilinear_sad_simd(simd, src, src_stride, pred, pred_stride, dims, frac, row_step)
-    })
+    super::encode_simd!(simd => fast_bilinear_sad_simd(simd, src, pred, dims, frac, row_step))
 }
 
 #[inline]
-#[expect(clippy::too_many_arguments, reason = "two planes, a size and a phase")]
-fn fast_bilinear_sad_simd<S: Simd>(
+fn fast_bilinear_sad_simd<S: Simd, A: ReconSample, B: ReconSample>(
     simd: S,
-    src: &[u16],
-    src_stride: usize,
-    pred: &[u16],
-    pred_stride: usize,
-    (width, height): (usize, usize),
-    (xf, yf): (u32, u32),
+    (src, src_stride): (&[A], usize),
+    (pred, pred_stride): (&[B], usize),
+    dims: BlockDims,
+    frac: (u32, u32),
     row_step: usize,
 ) -> u64 {
     #[cfg(target_arch = "aarch64")]
-    if height > 0
-        && width.is_multiple_of(8)
+    if let (Some(src), Some(pred)) = (A::u16_slice(src), B::u16_slice(pred))
+        && let ((width, height), (xf, yf)) = ((dims.width(), dims.height() * row_step), frac)
+        && width >= 8
         && src_stride >= width
         && pred_stride >= width + usize::from(xf != 0)
         && let Some(t) = simd.level().as_neon()
-        && let last_y = ((height - 1) / row_step) * row_step
+        && let last_y = height - row_step
         && let (Some(src), Some(pred)) = (
             src.get(..last_y * src_stride + width),
             pred.get(
@@ -435,14 +416,13 @@ fn fast_bilinear_sad_simd<S: Simd>(
         fearless_simd::kernel!(
             fn neon_fast_bilinear_sad(
                 t: Neon,
-                src: &[u16],
-                src_stride: usize,
-                pred: &[u16],
-                pred_stride: usize,
+                src: (&[u16], usize),
+                pred: (&[u16], usize),
                 dims: (usize, usize),
                 frac: (u32, u32),
                 row_step: usize,
             ) -> u64 {
+                let ((src, src_stride), (pred, pred_stride)) = (src, pred);
                 let (width, height) = dims;
                 let (xf, yf) = frac;
                 let mut acc = vdupq_n_u32(0);
@@ -582,245 +562,20 @@ fn fast_bilinear_sad_simd<S: Simd>(
         );
         return neon_fast_bilinear_sad(
             t,
-            src,
-            src_stride,
-            pred,
-            pred_stride,
+            (src, src_stride),
+            (pred, pred_stride),
             (width, height),
-            (xf, yf),
+            frac,
             row_step,
         );
     }
-    let acc_diff16 = |acc: &mut u32x8<S>, a: u16x16<S>, b: u16x16<S>| {
-        #[cfg(target_arch = "x86_64")]
-        if let Some(t) = simd.level().as_avx2() {
-            use core::arch::x86_64::*;
-            use fearless_simd::SimdInto;
-            fearless_simd::kernel!(
-                /// Pairwise absolute difference accumulation for 10-bit samples.
-                #[inline]
-                fn sad16_avx2(_t: Avx2, a: __m256i, b: __m256i) -> __m256i {
-                    let diff = _mm256_abs_epi16(_mm256_sub_epi16(a, b));
-                    _mm256_madd_epi16(diff, _mm256_set1_epi16(1))
-                }
-            );
-            let pairs: u32x8<S> = sad16_avx2(t, a.into(), b.into()).simd_into(simd);
-            *acc += pairs;
-            return;
-        }
-        let (lo, hi) = (a.max(b) - a.min(b)).widen();
-        *acc += lo + hi;
-    };
-    let acc_diff8 = |acc: &mut u32x8<S>, a: u16x8<S>, b: u16x8<S>| {
-        let (lo, hi) = (a.max(b) - a.min(b)).widen();
-        *acc += lo.combine(hi);
-    };
-    let mut acc = u32x8::splat(simd, 0);
-    let mut scalar_sum = 0u64;
-    if yf == 0 {
-        if xf == 4 {
-            for y in (0..height).step_by(row_step) {
-                let s = &src[y * src_stride..y * src_stride + width];
-                let p = &pred[y * pred_stride..=y * pred_stride + width];
-                let mut x = 0;
-                while x + 16 <= width {
-                    let sv = u16x16::from_slice(simd, &s[x..x + 16]);
-                    let p0 = u16x16::from_slice(simd, &p[x..x + 16]);
-                    let p1 = u16x16::from_slice(simd, &p[x + 1..x + 17]);
-                    acc_diff16(&mut acc, sv, (p0 + p1 + 1) >> 1);
-                    x += 16;
-                }
-                while x + 8 <= width {
-                    let sv = u16x8::from_slice(simd, &s[x..x + 8]);
-                    let p0 = u16x8::from_slice(simd, &p[x..x + 8]);
-                    let p1 = u16x8::from_slice(simd, &p[x + 1..x + 9]);
-                    acc_diff8(&mut acc, sv, (p0 + p1 + 1) >> 1);
-                    x += 8;
-                }
-                while x < width {
-                    let interp = (u32::from(p[x]) + u32::from(p[x + 1]) + 1) >> 1;
-                    scalar_sum += u64::from(u32::from(s[x]).abs_diff(interp));
-                    x += 1;
-                }
-            }
-        } else {
-            let ix = 8 - xf;
-            let (xf16, ix16) = (
-                u16x16::splat(simd, xf as u16),
-                u16x16::splat(simd, ix as u16),
-            );
-            let (xf8, ix8) = (u16x8::splat(simd, xf as u16), u16x8::splat(simd, ix as u16));
-            for y in (0..height).step_by(row_step) {
-                let s = &src[y * src_stride..y * src_stride + width];
-                let p = &pred[y * pred_stride..=y * pred_stride + width];
-                let mut x = 0;
-                while x + 16 <= width {
-                    let sv = u16x16::from_slice(simd, &s[x..x + 16]);
-                    let p0 = u16x16::from_slice(simd, &p[x..x + 16]);
-                    let p1 = u16x16::from_slice(simd, &p[x + 1..x + 17]);
-                    acc_diff16(&mut acc, sv, (p0 * ix16 + p1 * xf16 + 4) >> 3);
-                    x += 16;
-                }
-                while x + 8 <= width {
-                    let sv = u16x8::from_slice(simd, &s[x..x + 8]);
-                    let p0 = u16x8::from_slice(simd, &p[x..x + 8]);
-                    let p1 = u16x8::from_slice(simd, &p[x + 1..x + 9]);
-                    acc_diff8(&mut acc, sv, (p0 * ix8 + p1 * xf8 + 4) >> 3);
-                    x += 8;
-                }
-                while x < width {
-                    let interp = (u32::from(p[x]) * ix + u32::from(p[x + 1]) * xf + 4) >> 3;
-                    scalar_sum += u64::from(u32::from(s[x]).abs_diff(interp));
-                    x += 1;
-                }
-            }
-        }
-    } else if xf == 0 {
-        if yf == 4 {
-            for y in (0..height).step_by(row_step) {
-                let s = &src[y * src_stride..y * src_stride + width];
-                let p0 = &pred[y * pred_stride..y * pred_stride + width];
-                let p1 = &pred[(y + 1) * pred_stride..(y + 1) * pred_stride + width];
-                let mut x = 0;
-                while x + 16 <= width {
-                    let sv = u16x16::from_slice(simd, &s[x..x + 16]);
-                    let v0 = u16x16::from_slice(simd, &p0[x..x + 16]);
-                    let v1 = u16x16::from_slice(simd, &p1[x..x + 16]);
-                    acc_diff16(&mut acc, sv, (v0 + v1 + 1) >> 1);
-                    x += 16;
-                }
-                while x + 8 <= width {
-                    let sv = u16x8::from_slice(simd, &s[x..x + 8]);
-                    let v0 = u16x8::from_slice(simd, &p0[x..x + 8]);
-                    let v1 = u16x8::from_slice(simd, &p1[x..x + 8]);
-                    acc_diff8(&mut acc, sv, (v0 + v1 + 1) >> 1);
-                    x += 8;
-                }
-                while x < width {
-                    let interp = (u32::from(p0[x]) + u32::from(p1[x]) + 1) >> 1;
-                    scalar_sum += u64::from(u32::from(s[x]).abs_diff(interp));
-                    x += 1;
-                }
-            }
-        } else {
-            let iy = 8 - yf;
-            let (yf16, iy16) = (
-                u16x16::splat(simd, yf as u16),
-                u16x16::splat(simd, iy as u16),
-            );
-            let (yf8, iy8) = (u16x8::splat(simd, yf as u16), u16x8::splat(simd, iy as u16));
-            for y in (0..height).step_by(row_step) {
-                let s = &src[y * src_stride..y * src_stride + width];
-                let p0 = &pred[y * pred_stride..y * pred_stride + width];
-                let p1 = &pred[(y + 1) * pred_stride..(y + 1) * pred_stride + width];
-                let mut x = 0;
-                while x + 16 <= width {
-                    let sv = u16x16::from_slice(simd, &s[x..x + 16]);
-                    let v0 = u16x16::from_slice(simd, &p0[x..x + 16]);
-                    let v1 = u16x16::from_slice(simd, &p1[x..x + 16]);
-                    acc_diff16(&mut acc, sv, (v0 * iy16 + v1 * yf16 + 4) >> 3);
-                    x += 16;
-                }
-                while x + 8 <= width {
-                    let sv = u16x8::from_slice(simd, &s[x..x + 8]);
-                    let v0 = u16x8::from_slice(simd, &p0[x..x + 8]);
-                    let v1 = u16x8::from_slice(simd, &p1[x..x + 8]);
-                    acc_diff8(&mut acc, sv, (v0 * iy8 + v1 * yf8 + 4) >> 3);
-                    x += 8;
-                }
-                while x < width {
-                    let interp = (u32::from(p0[x]) * iy + u32::from(p1[x]) * yf + 4) >> 3;
-                    scalar_sum += u64::from(u32::from(s[x]).abs_diff(interp));
-                    x += 1;
-                }
-            }
-        }
-    } else if xf == 4 && yf == 4 {
-        for y in (0..height).step_by(row_step) {
-            let s = &src[y * src_stride..y * src_stride + width];
-            let p0 = &pred[y * pred_stride..=y * pred_stride + width];
-            let p1 = &pred[(y + 1) * pred_stride..=(y + 1) * pred_stride + width];
-            let mut x = 0;
-            while x + 16 <= width {
-                let sv = u16x16::from_slice(simd, &s[x..x + 16]);
-                let v00 = u16x16::from_slice(simd, &p0[x..x + 16]);
-                let v01 = u16x16::from_slice(simd, &p0[x + 1..x + 17]);
-                let v10 = u16x16::from_slice(simd, &p1[x..x + 16]);
-                let v11 = u16x16::from_slice(simd, &p1[x + 1..x + 17]);
-                acc_diff16(&mut acc, sv, (v00 + v01 + v10 + v11 + 2) >> 2);
-                x += 16;
-            }
-            while x + 8 <= width {
-                let sv = u16x8::from_slice(simd, &s[x..x + 8]);
-                let v00 = u16x8::from_slice(simd, &p0[x..x + 8]);
-                let v01 = u16x8::from_slice(simd, &p0[x + 1..x + 9]);
-                let v10 = u16x8::from_slice(simd, &p1[x..x + 8]);
-                let v11 = u16x8::from_slice(simd, &p1[x + 1..x + 9]);
-                acc_diff8(&mut acc, sv, (v00 + v01 + v10 + v11 + 2) >> 2);
-                x += 8;
-            }
-            while x < width {
-                let interp = (u32::from(p0[x])
-                    + u32::from(p0[x + 1])
-                    + u32::from(p1[x])
-                    + u32::from(p1[x + 1])
-                    + 2)
-                    >> 2;
-                scalar_sum += u64::from(u32::from(s[x]).abs_diff(interp));
-                x += 1;
-            }
-        }
-    } else {
-        let (ix, iy) = (8 - xf, 8 - yf);
-        let (w00, w01, w10, w11) = (ix * iy, xf * iy, ix * yf, xf * yf);
-        let (k00, k01, k10, k11) = (
-            u16x16::splat(simd, w00 as u16),
-            u16x16::splat(simd, w01 as u16),
-            u16x16::splat(simd, w10 as u16),
-            u16x16::splat(simd, w11 as u16),
-        );
-        let (j00, j01, j10, j11) = (
-            u16x8::splat(simd, w00 as u16),
-            u16x8::splat(simd, w01 as u16),
-            u16x8::splat(simd, w10 as u16),
-            u16x8::splat(simd, w11 as u16),
-        );
-        for y in (0..height).step_by(row_step) {
-            let s = &src[y * src_stride..y * src_stride + width];
-            let p0 = &pred[y * pred_stride..=y * pred_stride + width];
-            let p1 = &pred[(y + 1) * pred_stride..=(y + 1) * pred_stride + width];
-            let mut x = 0;
-            while x + 16 <= width {
-                let sv = u16x16::from_slice(simd, &s[x..x + 16]);
-                let s00 = u16x16::from_slice(simd, &p0[x..x + 16]);
-                let s01 = u16x16::from_slice(simd, &p0[x + 1..x + 17]);
-                let s10 = u16x16::from_slice(simd, &p1[x..x + 16]);
-                let s11 = u16x16::from_slice(simd, &p1[x + 1..x + 17]);
-                let interp = (s00 * k00 + s01 * k01 + s10 * k10 + s11 * k11 + 32) >> 6;
-                acc_diff16(&mut acc, sv, interp);
-                x += 16;
-            }
-            while x + 8 <= width {
-                let sv = u16x8::from_slice(simd, &s[x..x + 8]);
-                let s00 = u16x8::from_slice(simd, &p0[x..x + 8]);
-                let s01 = u16x8::from_slice(simd, &p0[x + 1..x + 9]);
-                let s10 = u16x8::from_slice(simd, &p1[x..x + 8]);
-                let s11 = u16x8::from_slice(simd, &p1[x + 1..x + 9]);
-                let interp = (s00 * j00 + s01 * j01 + s10 * j10 + s11 * j11 + 32) >> 6;
-                acc_diff8(&mut acc, sv, interp);
-                x += 8;
-            }
-            while x < width {
-                let interp = (u32::from(p0[x]) * w00
-                    + u32::from(p0[x + 1]) * w01
-                    + u32::from(p1[x]) * w10
-                    + u32::from(p1[x + 1]) * w11
-                    + 32)
-                    >> 6;
-                scalar_sum += u64::from(u32::from(s[x]).abs_diff(interp));
-                x += 1;
-            }
-        }
-    }
-    (scalar_sum + u64::from(acc.reduce_sum())) * row_step as u64
+    let (src, visited) = ((src, src_stride * row_step), (pred, pred_stride * row_step));
+    let mut acc = i32x8::splat(simd, 0);
+    interpolate(simd, src, visited, pred_stride, dims, frac, |a, b| {
+        acc += (a - b).cast_signed().abs().pairwise_widening_add();
+    });
+    acc.reduce_sum() as u64 * row_step as u64
 }
+
+#[cfg(test)]
+mod tests;

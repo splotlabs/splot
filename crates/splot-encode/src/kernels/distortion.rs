@@ -63,7 +63,7 @@ pub(super) fn sse_row_scalar<A: ReconSample, B: ReconSample>(a: &[A], b: &[B]) -
 /// Four rows of four samples in raster order.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
-fn load4x4<S: Simd, T: ReconSample>(simd: S, samples: &[T], stride: usize) -> u16x16<S> {
+pub(super) fn load4x4<S: Simd, T: ReconSample>(simd: S, samples: &[T], stride: usize) -> u16x16<S> {
     if let Some(words) = T::u16_slice(samples) {
         let row = |i: usize| {
             let row = &words[i * stride..][..4];
@@ -84,7 +84,7 @@ fn load4x4<S: Simd, T: ReconSample>(simd: S, samples: &[T], stride: usize) -> u1
 /// Two rows of eight samples.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
-fn load8x2<S: Simd, T: ReconSample>(simd: S, samples: &[T], stride: usize) -> u16x16<S> {
+pub(super) fn load8x2<S: Simd, T: ReconSample>(simd: S, samples: &[T], stride: usize) -> u16x16<S> {
     load8(simd, samples).combine(load8(simd, &samples[stride..]))
 }
 

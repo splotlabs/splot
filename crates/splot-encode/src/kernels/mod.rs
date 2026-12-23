@@ -951,6 +951,14 @@ fn test_samples(len: usize, bits: u32, seed: u32) -> Vec<u16> {
         .collect()
 }
 
+/// [`test_samples`] of 8 bits for `u8` and of 10 for `u16`.
+#[cfg(test)]
+fn samples<T: ReconSample>(len: usize, seed: u32) -> Vec<T> {
+    let bits = if T::MAX_VALUE == 255 { 8 } else { 10 };
+    let samples = test_samples(len, bits, seed).into_iter();
+    samples.map(|x| T::try_from_u16(x).unwrap()).collect()
+}
+
 /// The low bytes of `samples`.
 #[cfg(test)]
 fn bytes(samples: &[u16]) -> Vec<u8> {
