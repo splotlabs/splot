@@ -21,8 +21,7 @@ use crate::rate_control::FrameType;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PresetParams {
     /// log2 of the smallest square block size searched (2 = 4x4), per frame
-    /// kind. p7 searches 16x16 and up on leaf frames. Key frames search 4xN
-    /// from p0 to p6 and 8xN from p7 to p10.
+    /// kind. Key frames search 4xN from p0 to p6 and 8xN from p7 to p10.
     pub min_block_log2: Levels<u8>,
     /// log2 of the largest square block size searched (7 = 128x128); `8`
     /// also codes 256x256 superblocks in frames at least `sb256_min_height`
@@ -94,19 +93,23 @@ pub struct PresetParams {
     /// every candidate a `DCT_DCT` deadzone trial and only a leaf's final
     /// trial runs both; `255` gives every candidate a full trial; between,
     /// MDS1 ranks every candidate by the deadzone trial and this many of
-    /// the best get the full trial (MDS2) that decides.
-    pub full_trials: u8,
+    /// the best get the full trial (MDS2) that decides. A `fast_md` 1 search
+    /// of the tree gives none, so at p3 to p5 the `4` of the key frame acts
+    /// only in `leaf_refine`.
+    pub full_trials: Levels<u8>,
     /// Luma transform-type search depth: depth `d` tries the first `2 * d +
     /// 1` types a block offers, most probable first. `0` codes every intra
     /// luma block with `DCT_DCT` and signals no type (`reduced_tx_set =
-    /// 2`). `8` at p0 and p1.
-    pub tx_type_depth: u8,
+    /// 2`). `8` at p0 and p1. A `fast_md` 1 search of the tree tries none, so
+    /// at p4 and p5 the `3` of the key frame acts only in `leaf_refine`.
+    pub tx_type_depth: Levels<u8>,
     /// Luma types per block that get the exact trial: `0` tries every offered
     /// type; `k` ranks the offered types by the plain deadzone levels (error in
     /// the coefficient domain plus their frozen rate) and tries the best `k`.
     /// `1` codes the type whose coefficients cost least in the price of the
-    /// first partition pass, without a trial. `2` at p4-p6, `1` at p10.
-    pub tx_type_model_keep: u8,
+    /// first partition pass, without a trial. `2` at p6 and for the inter frames
+    /// of p4 and p5, `1` at p10.
+    pub tx_type_model_keep: Levels<u8>,
     /// Residual-guided luma transform-type early exit (`0..=2`): `0` disables
     /// early exit; `1` evaluates `DCT_DCT` first when offered and skips the
     /// remaining types when its quantized `eob == 0`; `2` also skips when
@@ -123,7 +126,8 @@ pub struct PresetParams {
     /// `2` when `tx_type_depth` is `0`, else `0`.
     pub reduced_tx_set: u8,
     /// Luma transform-partition search (`TX_MODE_SELECT`); off codes every
-    /// block with its largest transform (`TX_MODE_LARGEST`). Off from p8.
+    /// block with its largest transform (`TX_MODE_LARGEST`). At p8 on key
+    /// frames only, off from p9.
     pub tx_partition_search: Levels<bool>,
     /// Full-pel motion search radius in luma samples. The search clamps it
     /// to 32 samples at its coarsest (quarter) level, so values from 128 up
@@ -684,8 +688,8 @@ pub struct PresetParams {
     /// `inter_tx_split / 64` of the energy; `0` codes `NONE` without a trial.
     pub inter_tx_split: u8,
     /// GDF `(gdf_pic_qc_idx, gdf_pic_scale_idx)` pairs the filter search
-    /// tries per frame; `0` disables GDF in the sequence. All 16 at p0-p7;
-    /// off from p8: each pair costs one filter-chain run.
+    /// tries per frame; `0` disables GDF in the sequence. All 16 at p0-p7,
+    /// 2 at p8, off from p9: each pair costs one filter-chain run.
     pub gdf_candidates: u8,
     /// The CDEF search also tries the frame with CDEF on skipped transform
     /// blocks (`cdef_on_skip_txfm_frame_enable`) and keeps the cheaper. On
@@ -766,7 +770,7 @@ pub struct PresetParams {
     pub optflow_typed_rank: bool,
     /// Decoder-side vector refinement (`enable_refinemv`): compound blocks
     /// with a past and a future reference may code `use_refinemv`. On at
-    /// p0-p6.
+    /// p0-p7.
     pub refinemv: bool,
     /// TIP refinement (`enable_tip_refinemv`): with `tip` and `opfl` or
     /// `refinemv`, TIP blocks and TIP output frames refine their projected
@@ -1119,7 +1123,7 @@ impl PresetParams {
             tcq = Levels::all(false);
             tcq_search_trellis = false;
             tcq_type_trellis = false;
-            tx_type_depth = u8::from(self.lossless_inter_tx > 0);
+            tx_type_depth = Levels::all(u8::from(self.lossless_inter_tx > 0));
             tx_partition_search = Levels::all(false);
             inter_tx_split = 0;
             tpl_delta_q = 0;
@@ -1147,7 +1151,7 @@ impl PresetParams {
             auto_tiles = false;
         }
         if self.lossless_inter_tx > 0 {
-            force! { tx_type_model_keep = 0; }
+            force! { tx_type_model_keep = Levels::all(0); }
         }
     }
 
@@ -1752,7 +1756,7 @@ preset_table! {
                                [    2,     2,     2,     2,     2,     2,     2,     3,     3,     3,     3],
                                [    2,     2,     2,     2,     2,     2,     3,     3,     3,     3,     3],
                                [    2,     2,     2,     2,     2,     2,     3,     3,     3,     3,     3],
-                               [    2,     2,     2,     2,     2,     2,     3,     4,     3,     3,     3]]),
+                               [    2,     2,     2,     2,     2,     2,     3,     3,     3,     3,     3]]),
         "Largest square block size to search, as a base-2 logarithm." [2, 8]
         max_block_log2:        [    8,     8,     8,     7,     7,     7,     6,     6,     6,     6,     6],
         "Minimum frame height in samples for 256x256 superblocks. Requires max_block_log2 of 8." [64, u16::MAX as i32]
@@ -1809,7 +1813,7 @@ preset_table! {
         hme_depth_floor:       frames([[    0,     0,     0,     0,     0,     0,     0,     8,     8,     8,     8]; 4]),
         "Fast partition search level per frame kind (0 off, 1 intra variance PD0, 2 quadtree with merged quadrants, 3 quadtree only, 4 direct open-loop quadtree)." [0, 4]
         fast_partition:        frames([
-                               [    0,     0,     0,     1,     1,     1,     2,     3,     3,     3,     4],
+                               [    0,     0,     0,     1,     1,     1,     2,     2,     3,     3,     4],
                                [    0,     0,     0,     1,     1,     1,     3,     3,     3,     4,     4],
                                [    0,     0,     0,     1,     2,     3,     3,     3,     4,     4,     4],
                                [    0,     0,     0,     1,     2,     3,     3,     3,     4,     4,     4]]),
@@ -1854,7 +1858,11 @@ preset_table! {
     }
     Transform {
         "Number of ranked candidates that receive full quantization and transform search. Use 255 for all candidates or 0 for only the final leaf trial."
-        full_trials:           [    6,     6,     4,     0,     0,     0,     0,     0,     0,     0,     0],
+        full_trials:           frames([
+                               [    6,     6,     4,     4,     4,     4,     0,     0,     0,     0,     0],
+                               [    6,     6,     4,     0,     0,     0,     0,     0,     0,     0,     0],
+                               [    6,     6,     4,     0,     0,     0,     0,     0,     0,     0,     0],
+                               [    6,     6,     4,     0,     0,     0,     0,     0,     0,     0,     0]]),
         "Use rate-distortion optimized quantization."
         rdoq:                  [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Use rate-distortion optimized quantization for identity and one-dimensional transforms outside mode trials."
@@ -1875,9 +1883,17 @@ preset_table! {
         "Run the quantization trellis during luma transform search and before the chroma search."
         tcq_type_trellis:      [ true,  true,  true,  true,  true,  true,  true, false, false, false, false],
         "Depth of the luma transform-type search. Zero uses DCT_DCT for each intra luma block."
-        tx_type_depth:         [    8,     8,     3,     3,     2,     2,     2,     1,     1,     1,     2],
+        tx_type_depth:         frames([
+                               [    8,     8,     3,     3,     3,     3,     2,     1,     1,     1,     2],
+                               [    8,     8,     3,     3,     2,     2,     2,     1,     1,     1,     2],
+                               [    8,     8,     3,     3,     2,     2,     2,     1,     1,     1,     2],
+                               [    8,     8,     3,     3,     2,     2,     2,     1,     1,     1,     2]]),
         "Number of ranked luma transform types to test exactly. Zero tests all offered types. One codes the cheapest type without a test."
-        tx_type_model_keep:    [    0,     0,     0,     0,     2,     2,     2,     0,     0,     0,     1],
+        tx_type_model_keep:    frames([
+                               [    0,     0,     0,     0,     0,     0,     2,     0,     0,     0,     1],
+                               [    0,     0,     0,     0,     2,     2,     2,     0,     0,     0,     1],
+                               [    0,     0,     0,     0,     2,     2,     2,     0,     0,     0,     1],
+                               [    0,     0,     0,     0,     2,     2,     2,     0,     0,     0,     1]]),
         "Skip remaining luma transform types when DCT_DCT yields eob == 0 (1) or eob <= 1 (2). Zero disables early exit." [0, 2]
         tx_eob_skip:           [    0,     0,     0,     0,     0,     0,     0,     2,     2,     2,     2],
         "Code enable_chroma_dctonly: every chroma block uses DCT_DCT."
@@ -1888,7 +1904,7 @@ preset_table! {
         reduced_tx_set:        [    4,     4,     4,     4,     4,     4,     4,     4,     4,     4,     4],
         "Search luma transform partitions. If disabled, each block uses its largest transform."
         tx_partition_search:   frames([
-                               [ true,  true,  true,  true,  true,  true,  true,  true, false, false, false],
+                               [ true,  true,  true,  true,  true,  true,  true,  true,  true, false, false],
                                [ true,  true,  true,  true,  true,  true,  true,  true, false, false, false],
                                [ true,  true,  true,  true,  true,  true,  true,  true, false, false, false],
                                [ true,  true,  true,  true,  true,  true,  true,  true, false, false, false]]),
@@ -1929,7 +1945,7 @@ preset_table! {
                                [  255,   255,   255,   255,   255,   255,   255,   255,     0,     0,     0],
                                [  255,   255,   255,   255,   255,   255,   255,   255,     0,     0,     0]]),
         "Motion precision to test. Use 0 for full, 1 for half, 2 for quarter, or 3 for eighth samples." [0, 3]
-        subpel_depth:          [    3,     3,     3,     2,     3,     3,     3,     1,     2,     2,     2],
+        subpel_depth:          [    3,     3,     3,     2,     3,     3,     3,     2,     2,     2,     2],
         "Fast motion search level per frame kind (0 full, 1 lazy pyramid/5-pt subpel, 2 3-step diamond/4-pt halfpel, 3 1-step cross/2-pt halfpel)." [0, 3]
         fast_me:               frames([
                                [    0,     0,     0,     1,     1,     1,     1,     1,     1,     1,     2],
@@ -2030,7 +2046,7 @@ preset_table! {
         "Score use_optflow in the compound shortlist and compare compound types against it on REFINE_SWITCHABLE frames. Requires opfl or opfl_refine_choose."
         optflow_typed_rank:    [false, false, false, false, false, false, false, false, false, false, false],
         "Allow decoder-side motion vector refinement."
-        refinemv:              [ true,  true,  true,  true,  true,  true,  true, false, false, false, false],
+        refinemv:              [ true,  true,  true,  true,  true,  true,  true,  true, false, false, false],
         "Refine TIP motion vectors. Requires opfl or refinemv."
         tip_refinemv:          [ true,  true,  true,  true,  true,  true,  true,  true, false, false, false],
         "Warped motion search level. Zero disables warp." [0, 2]
@@ -2064,7 +2080,7 @@ preset_table! {
                                [    0,     0,     0,     0,     0,     0,     0,     2,     3,     3,     3],
                                [    0,     0,     0,     0,     0,     0,     0,     2,     3,     3,     3]]),
         "Number of cross-component sample offset candidates to test." [0, 112]
-        ccso_candidates:       [    8,     6,     6,     4,     4,     4,     4,     2,     1,     0,     0],
+        ccso_candidates:       [    8,     6,     6,     4,     4,     4,     4,     4,     1,     0,     0],
         "Maximum log2 band count for CCSO band-only offsets." [3, 6]
         ccso_bo_band_log2:     [    3,     3,     3,     3,     3,     3,     3,     3,     3,     3,     3],
         "Control which earlier CCSO parameters to test again." [0, 2]
@@ -2074,19 +2090,19 @@ preset_table! {
         "Code gdf_unit_matches_sb_size: GDF units use the superblock size. Requires gdf_candidates and max_block_log2 of at most 6."
         gdf_unit_sb:           [false, false, false, false, false, false, false, false, false, false, false],
         "Search depth for the nonseparable luma Wiener filter."
-        wiener_ns:             [    2,     2,     2,     2,     2,     2,     2,     1,     1,     0,     0],
+        wiener_ns:             [    2,     2,     2,     2,     2,     2,     2,     2,     1,     0,     0],
         "Number of luma loop restoration unit sizes to test." [1, 4]
         lr_unit_sizes:         [    4,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
         "Number of chroma loop restoration unit sizes to test." [1, 4]
         lr_chroma_unit_sizes:  [    4,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
         "Search depth for the nonseparable chroma Wiener filter."
-        wiener_ns_chroma:      [    2,     2,     2,     2,     2,     2,     2,     1,     0,     0,     0],
+        wiener_ns_chroma:      [    2,     2,     2,     2,     2,     2,     2,     2,     0,     0,     0],
         "Code lr_tools_disable for luma PC-Wiener, luma Wiener-NS and chroma Wiener-NS, such as 1,0,0."
         lr_tools_disable:      [[false; 3]; 11],
         "Maximum number of classes to test in a luma Wiener filter bank." [1, u8::MAX as i32]
         wiener_ns_classes:     [   16,    16,    16,    16,    16,    16,    16,     4,     4,     4,     4],
         "Number of guided detail filter candidates to test." [0, 16]
-        gdf_candidates:        [   16,    16,    16,    16,    16,    16,    16,    16,     0,     0,     0],
+        gdf_candidates:        [   16,    16,    16,    16,    16,    16,    16,    16,     2,     0,     0],
         "Maximum number of CDEF strength sets to signal in a frame. Zero disables CDEF." [0, 8]
         cdef_strengths:        [    8,     8,     8,     8,     8,     8,     8,     8,     8,     4,     4],
         "Number of CDEF primary and secondary strength pairs to test. Zero uses loop_filter_search." [0, 64]
@@ -2263,7 +2279,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
                 1 => [2, 0, 0, 0],
                 _ => [0; 4],
             }),
-            full_trials: if i < 3 { 2 } else { 0 },
+            full_trials: Levels::all(if i < 3 { 2 } else { 0 }),
             skip_early_breakout: Levels::all(0),
             pd_window: Levels::by_frame(match i {
                 0..=7 => [255; 4],
@@ -2295,7 +2311,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             },
             chroma_lambda_pct: if i < 9 { 70 } else { 100 },
             lambda_pct: if fast { 100 } else { natural.lambda_pct },
-            tx_type_model_keep: 0,
+            tx_type_model_keep: Levels::all(0),
             cctx: i < 10,
             cfl_zero_alpha: i == 0,
             df_sub_pu: i == 0,
@@ -2333,7 +2349,13 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             opfl: i < 10,
             tip_refinemv: i < 10,
             primary_ref_choose: i < 4,
-            ccso_candidates: if i < 4 { 6 } else { natural.ccso_candidates },
+            ccso_candidates: match i {
+                0..=3 => 6,
+                7 => 2,
+                _ => natural.ccso_candidates,
+            },
+            wiener_ns: if i == 7 { 1 } else { natural.wiener_ns },
+            wiener_ns_chroma: if i == 7 { 1 } else { natural.wiener_ns_chroma },
             reference_layers: if i < 6 {
                 255
             } else if fast {
@@ -2365,7 +2387,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             }),
             light_leaf: Levels::all(255),
             fast_md: Levels::all(if i < 10 { 0 } else { 2 }),
-            tx_type_depth: [3, 3, 3, 3, 3, 2, 2, 2, 2, 1, 1][i],
+            tx_type_depth: Levels::all([3, 3, 3, 3, 3, 2, 2, 2, 2, 1, 1][i]),
             tx_partition_search: Levels::all(false),
             inter_tx_split: if i < 6 { 24 } else { 0 },
             cdef_strengths: if fast { 4 } else { 8 },
