@@ -267,7 +267,6 @@ fn price_inter_bits(
 #[inline(never)]
 fn luma_pred_satd(
     syntax: &mut IntraTileSyntax,
-    coder: &SourceResidualCoder<'_>,
     leaf: &LeafBlock,
     pred: InterPrediction,
 ) -> crate::tile_writer::Result<Option<u64>> {
@@ -275,8 +274,8 @@ fn luma_pred_satd(
         return Ok(None);
     };
     let mut satd = 0u64;
-    for (tx, pred_samples) in &blocks {
-        satd += coder.source.satd(tx, pred_samples)?;
+    for tx in &blocks {
+        satd += syntax.samples.block_satd(tx)?;
     }
     Ok(Some(satd))
 }
@@ -543,7 +542,7 @@ fn inter_shortlist(
                 .map_or(modes.mv, |(m, _)| m);
             let warps = crate::warp::search(syntax, motion, leaf, (rf, warp_mv, raw_cost), 1)?;
             if let Some(&(_, wpred)) = warps.first()
-                && let Some(satd) = luma_pred_satd(syntax, coder, leaf, wpred)?
+                && let Some(satd) = luma_pred_satd(syntax, leaf, wpred)?
             {
                 Slots::push_inter(
                     &mut slots.best_new,
@@ -576,7 +575,7 @@ fn inter_shortlist(
                     continue;
                 }
                 let pred = InterPrediction::Single(cand_modes);
-                if let Some(satd) = luma_pred_satd(syntax, coder, leaf, pred)? {
+                if let Some(satd) = luma_pred_satd(syntax, leaf, pred)? {
                     Slots::push_inter(
                         &mut slots.best_new,
                         Some(&mut slots.second_new),
@@ -733,12 +732,11 @@ fn inter_shortlist(
         }) = slots.best_comp
         {
             let try_comp = |syntax: &mut IntraTileSyntax,
-                            coder: &SourceResidualCoder<'_>,
                             slots: &mut Slots,
                             cand: CompoundModes|
              -> crate::tile_writer::Result<()> {
                 let pred = InterPrediction::Compound(cand);
-                if let Some(satd) = luma_pred_satd(syntax, coder, leaf, pred)? {
+                if let Some(satd) = luma_pred_satd(syntax, leaf, pred)? {
                     Slots::push_inter(
                         &mut slots.best_comp,
                         None,
@@ -774,7 +772,7 @@ fn inter_shortlist(
                     ),
                 ] {
                     if ok {
-                        try_comp(syntax, coder, &mut slots, cand)?;
+                        try_comp(syntax, &mut slots, cand)?;
                     }
                 }
             }
@@ -795,7 +793,6 @@ fn inter_shortlist(
             {
                 try_comp(
                     syntax,
-                    coder,
                     &mut slots,
                     CompoundModes {
                         blend,
@@ -865,7 +862,7 @@ fn inter_shortlist(
                     angle_delta: delta,
                     ..base_mode
                 };
-                if let Some(s) = codable(intra_luma_satd(syntax, coder, leaf, cand, samples))?
+                if let Some(s) = codable(intra_luma_satd(syntax, leaf, cand))?
                     && s < intra_satd
                 {
                     intra_satd = s;
@@ -887,14 +884,8 @@ fn inter_shortlist(
             intra_satd = screen_satd;
         }
         if leaf.has_chroma() && intra_choice.modes.palette.is_none() {
-            intra_choice.modes.uv_mode = best_chroma_mode(
-                syntax,
-                coder,
-                leaf,
-                intra_choice.modes,
-                estimate_res,
-                samples,
-            )?;
+            intra_choice.modes.uv_mode =
+                best_chroma_mode(syntax, coder, leaf, intra_choice.modes, estimate_res)?;
         }
         let intra_cost = intra_satd.saturating_add(rate_scale * motion.bits_cost(Bits::whole(6)));
         Slots::update(

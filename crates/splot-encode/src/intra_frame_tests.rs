@@ -85,6 +85,19 @@ fn synthetic_frame(config: &Config, seed: u32) -> SourceFrame {
     SourceFrame::new(config, u64::from(seed), planes).unwrap()
 }
 
+/// `source`, padded for the frame of `syntax` and installed there.
+fn install_source(
+    syntax: &mut IntraTileSyntax,
+    source: &SourceFrame,
+    chroma: PixelFormat,
+) -> Arc<PaddedSource> {
+    let ((rows, cols), sb4) = (syntax.mi_dimensions(), syntax.superblock_size4());
+    let (width, height) = ((cols + sb4) * 4, (rows + sb4) * 4);
+    let padded = Arc::new(PaddedSource::new(source, chroma, width, height));
+    syntax.samples.set_source(Arc::clone(&padded));
+    padded
+}
+
 fn config(width: u32, height: u32, bit_depth: BitDepth, preset: u8, qp: u16) -> Config {
     let mut config = Config::new(width, height);
     config.bit_depth = bit_depth;
@@ -900,9 +913,7 @@ fn superblock_search_is_deterministic_and_rolls_back() {
                 .unwrap();
         let mut writer =
             KeyFrameTileWriter::new(&frame.sequence, &core, &refs_for(&frame.sequence), 0).unwrap();
-        let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
-        let sb = writer.syntax().superblock_size4() * 4;
-        let padded = PaddedSource::new(&source, frame.chroma, mi_cols * 4 + sb, mi_rows * 4 + sb);
+        let padded = install_source(writer.syntax_mut(), &source, frame.chroma);
         let lambda = Lambda::from_qindex(90, config.bit_depth).unwrap();
         let mut coder = SourceResidualCoder::new(&padded, 90, config.bit_depth, params, lambda);
         let mut search = |coder: &mut SourceResidualCoder<'_>| {
@@ -1652,10 +1663,8 @@ fn inter_stream_of(
         .unwrap();
     let mut writer =
         KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
-    let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
-    let sb = writer.syntax().superblock_size4() * 4;
     let source = frame(config, 1);
-    let padded = PaddedSource::new(&source, coder.chroma, mi_cols * 4 + sb, mi_rows * 4 + sb);
+    let padded = install_source(writer.syntax_mut(), &source, coder.chroma);
     let lambda = Lambda::from_qindex(qindex, config.bit_depth).unwrap();
     let mut residual =
         SourceResidualCoder::new(&padded, qindex, config.bit_depth, &coder.preset, lambda);
@@ -1867,9 +1876,7 @@ fn search_frame_at(
         .unwrap();
     let mut writer =
         KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
-    let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
-    let sb = writer.syntax().superblock_size4() * 4;
-    let padded = PaddedSource::new(source, coder.chroma, mi_cols * 4 + sb, mi_rows * 4 + sb);
+    let padded = install_source(writer.syntax_mut(), source, coder.chroma);
     let lambda = Lambda::from_qindex(qindex.into(), bit_depth).unwrap();
     let motion = MotionSearch::new(
         writer.syntax(),

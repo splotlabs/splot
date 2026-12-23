@@ -35,14 +35,14 @@ pub(crate) struct EstimateResidualCoder<'a, 'b> {
 impl ResidualCoder for EstimateResidualCoder<'_, '_> {
     fn code(
         &mut self,
-        _syntax: &mut IntraTileSyntax,
+        syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
-        prediction: &[u16],
+        _prediction: &[u16],
     ) -> core::result::Result<TransformDecision, TileWriterError> {
         let size = tx_log2(tx.tx_size)?;
         if self.planes.contains(&tx.plane) {
-            let mut skipped = self.coder.source.sse(tx, prediction)?;
-            let satd = self.coder.source.satd(tx, prediction)?;
+            let mut skipped = syntax.samples.block_sse(tx)?;
+            let satd = syntax.samples.block_satd(tx)?;
             let lambda = if tx.plane == 0 {
                 self.lambda
             } else {
@@ -53,7 +53,7 @@ impl ResidualCoder for EstimateResidualCoder<'_, '_> {
                 .residual_estimate(satd, size)
                 .saturating_add(tx_overhead);
             if self.psy_rd > 0 && tx.plane == 0 {
-                skipped += self.coder.source.ac_loss(tx, prediction, self.psy_rd)?;
+                skipped += syntax.samples.block_ac_loss(tx, self.psy_rd)?;
             }
             self.coded |= coded < skipped;
             self.distortion += coded.min(skipped);
@@ -205,8 +205,8 @@ impl TrialCoder<'_, '_> {
             return Ok(None);
         };
         let mut satd = 0;
-        for (tx, samples) in &blocks {
-            satd += self.coder.source.satd(tx, samples)?;
+        for tx in &blocks {
+            satd += self.syntax.samples.block_satd(tx)?;
         }
         Ok(Some(satd))
     }

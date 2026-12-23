@@ -168,8 +168,8 @@ impl TrialCoder<'_, '_> {
                 continue;
             };
             let mut cost = 0;
-            for (tx, samples) in &blocks {
-                cost += self.coder.source.satd(tx, samples)?;
+            for tx in &blocks {
+                cost += self.syntax.samples.block_satd(tx)?;
             }
             let mut sink = RateSink::adapting();
             self.syntax.price_inter_modes(leaf, prediction, &mut sink)?;

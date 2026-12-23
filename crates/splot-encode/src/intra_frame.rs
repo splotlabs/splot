@@ -1030,7 +1030,8 @@ impl IntraFrameCoder {
         })?;
         let (mi_rows, mi_cols) = first.syntax().mi_dimensions();
         let sb = first.syntax().superblock_size4() * 4;
-        let padded = PaddedSource::new(source, self.chroma, mi_cols * 4 + sb, mi_rows * 4 + sb);
+        let extent = (mi_cols * 4 + sb, mi_rows * 4 + sb);
+        let padded = Arc::new(PaddedSource::new(source, self.chroma, extent.0, extent.1));
         let lambda = Lambda::from_qindex(qindex, self.bit_depth).map_err(coding("lambda"))?;
         let lambda = lambda.with_scale_pct(u16::from(self.preset.lambda_pct));
         let open_loop = match &core.inter {
@@ -1202,7 +1203,12 @@ impl IntraFrameCoder {
             coder
         };
         let writers = writers.into_iter().enumerate().collect();
-        let tiles = map_tiles(self.pool.as_ref(), writers, |(tile, mut writer)| {
+        let with_source = |mut writer: KeyFrameTileWriter| {
+            writer.syntax_mut().samples.set_source(Arc::clone(padded));
+            writer
+        };
+        let tiles = map_tiles(self.pool.as_ref(), writers, |(tile, writer)| {
+            let mut writer = with_source(writer);
             if single_pass {
                 return crate::fast_md::code_tile_single_pass(crate::fast_md::SinglePassTile {
                     writer,
@@ -1226,7 +1232,7 @@ impl IntraFrameCoder {
                 });
             }
             if wavefront && writer.superblock_grid().0 > 1 {
-                let row_writer = || new_writer(tile);
+                let row_writer = || new_writer(tile).map(with_source);
                 return wavefront::code_tile(
                     self.pool.as_ref(),
                     writer,

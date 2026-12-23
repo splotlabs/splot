@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+//! The samples of tile coding behind one owner.
+//!
+//! The decoder's kernels write every prediction into the reconstruction, so a
+//! [`TransformBlock`] names it there and the block operations read it in place.
+
+use std::sync::Arc;
+
+use splot_core::headers::sequence::ChromaFormatIdc;
+use splot_decode::codec_shared::pipeline::general_intra::GeneralIntraReconScratch;
+use splot_recon::{
+    BitDepth, CurrentFrameWorkspace, DecodedFrameInfo, OutputIndex, PixelFormat, PlaneRect,
+    PlaneSize,
+};
+
+use super::intra::plane_id;
+use super::{EncoderSyntaxError, Result, TransformBlock, rule, tx_log2};
+use crate::kernels::{BlockDims, kernels};
+use crate::padded_source::{PaddedSource, ac_energy_loss};
+
+const NO_SOURCE: EncoderSyntaxError = EncoderSyntaxError::Samples("no source frame");
+const NO_PLANE: EncoderSyntaxError = EncoderSyntaxError::Samples("no such source plane");
+const OUTSIDE: EncoderSyntaxError = EncoderSyntaxError::Samples("block outside the frame storage");
+
+/// The samples of one tile: its reconstruction and the frame it codes.
+pub(crate) struct TileSamples {
+    pub(super) workspace: CurrentFrameWorkspace<u16>,
+    pub(super) scratch: GeneralIntraReconScratch<u16>,
+    /// The extended copy of a block that crosses the frame storage.
+    clip: Vec<u16>,
+    /// `None` in a tile that measures nothing: a replay or a bridge frame.
+    source: Option<Arc<PaddedSource>>,
+}
+
+impl TileSamples {
+    /// A frame of the decoder's geometry: `width x height` samples over
+    /// `MiCols * 4 x MiRows * 4` storage, without a source.
+    pub(super) fn new(
+        (width, height): (usize, usize),
+        chroma: ChromaFormatIdc,
+        bit_depth: BitDepth,
+    ) -> Result<Self> {
+        let storage = (width.next_multiple_of(8), height.next_multiple_of(8));
+        let workspace = PlaneSize::new(width, height)
+            .and_then(|size| {
+                DecodedFrameInfo::new(
+                    OutputIndex::new(0),
+                    bit_depth,
+                    PixelFormat::from_av2_chroma_format_idc(chroma.get())?,
+                    size,
+                    PlaneRect::new(0, 0, width, height)?,
+                )
+            })
+            .and_then(|info| info.with_storage_luma_size(PlaneSize::new(storage.0, storage.1)?))
+            .and_then(|info| CurrentFrameWorkspace::new(info, 0))
+            .map_err(rule("frame workspace"))?;
+        Ok(Self {
+            workspace,
+            scratch: GeneralIntraReconScratch::default(),
+            clip: Vec::new(),
+            source: None,
+        })
+    }
+
+    /// Measures the following blocks against `source`.
+    pub(crate) fn set_source(&mut self, source: Arc<PaddedSource>) {
+        self.source = Some(source);
+    }
+
+    /// The squared error of `tx` over the visible samples.
+    pub(crate) fn block_sse(&self, tx: &TransformBlock) -> Result<u64> {
+        let source = self.source.as_deref().ok_or(NO_SOURCE)?;
+        let size = extent(tx)?;
+        let (w, h) = source.visible_part(tx, size).ok_or(NO_PLANE)?;
+        let (samples, stride) = inside(&self.workspace, tx, (w, h))?;
+        let (source, source_stride) = source.at(tx);
+        if (w, h) == size {
+            return Ok(kernels().sse(source, source_stride, samples, stride, dims(size)?));
+        }
+        Ok(source
+            .chunks(source_stride)
+            .zip(samples.chunks(stride))
+            .take(h)
+            .map(|(a, b)| kernels().sse_row(&a[..w], &b[..w]))
+            .sum())
+    }
+
+    /// The SATD of `tx`; samples past the frame storage repeat its edge.
+    pub(crate) fn block_satd(&mut self, tx: &TransformBlock) -> Result<u64> {
+        let source = self.source.as_deref().ok_or(NO_SOURCE)?;
+        let size = extent(tx)?;
+        let (samples, stride) = extended(&self.workspace, &mut self.clip, tx, size)?;
+        let (source, source_stride) = source.at(tx);
+        Ok(kernels().satd(source, source_stride, samples, stride, dims(size)?))
+    }
+
+    /// The [`ac_energy_loss`] of `tx`; `0` for a block that crosses the edge of
+    /// the visible frame.
+    pub(crate) fn block_ac_loss(&self, tx: &TransformBlock, psy_rd: u8) -> Result<u64> {
+        let source = self.source.as_deref().ok_or(NO_SOURCE)?;
+        let size = extent(tx)?;
+        if source.visible_part(tx, size).ok_or(NO_PLANE)? != size {
+            return Ok(0);
+        }
+        let samples = inside(&self.workspace, tx, size)?;
+        Ok(ac_energy_loss(source.at(tx), samples, dims(size)?, psy_rd))
+    }
+
+    /// The row-major samples of `tx`; samples past the frame storage repeat
+    /// its edge.
+    pub(crate) fn copy(&self, tx: &TransformBlock) -> Result<Vec<u16>> {
+        let (w, h) = extent(tx)?;
+        let mut clip = Vec::new();
+        let (samples, stride) = extended(&self.workspace, &mut clip, tx, (w, h))?;
+        let mut out = Vec::with_capacity(w * h);
+        for row in samples.chunks(stride).take(h) {
+            out.extend_from_slice(&row[..w]);
+        }
+        Ok(out)
+    }
+}
+
+/// The width and height of `tx`.
+fn extent(tx: &TransformBlock) -> Result<(usize, usize)> {
+    let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
+    Ok((1 << log2_w, 1 << log2_h))
+}
+
+fn dims((w, h): (usize, usize)) -> Result<BlockDims> {
+    BlockDims::new(w, h).map_err(rule("block size"))
+}
+
+/// The samples from the top left of `tx` on, their stride, and the part of
+/// `w x h` the frame stores there.
+fn stored<'a>(
+    workspace: &'a CurrentFrameWorkspace<u16>,
+    tx: &TransformBlock,
+    (w, h): (usize, usize),
+) -> Result<(&'a [u16], usize, (usize, usize))> {
+    let plane = workspace
+        .plane(plane_id(tx.plane)?)
+        .map_err(rule("block samples"))?;
+    let (size, stride) = (plane.storage_size(), plane.stride_samples());
+    let samples = plane.samples().get(tx.y * stride + tx.x..);
+    let part = (
+        w.min(size.width().saturating_sub(tx.x)),
+        h.min(size.height().saturating_sub(tx.y)),
+    );
+    Ok((samples.ok_or(OUTSIDE)?, stride, part))
+}
+
+/// The samples of the `size` part of `tx` and their stride.
+fn inside<'a>(
+    workspace: &'a CurrentFrameWorkspace<u16>,
+    tx: &TransformBlock,
+    size: (usize, usize),
+) -> Result<(&'a [u16], usize)> {
+    let (samples, stride, part) = stored(workspace, tx, size)?;
+    (part == size).then_some((samples, stride)).ok_or(OUTSIDE)
+}
+
+/// The `w x h` samples of `tx` and their stride: in the frame, or in `clip`
+/// for a block that crosses the storage, with the last column and row repeated.
+fn extended<'a>(
+    workspace: &'a CurrentFrameWorkspace<u16>,
+    clip: &'a mut Vec<u16>,
+    tx: &TransformBlock,
+    (w, h): (usize, usize),
+) -> Result<(&'a [u16], usize)> {
+    let (samples, stride, (stored_w, stored_h)) = stored(workspace, tx, (w, h))?;
+    if (stored_w, stored_h) == (w, h) {
+        return Ok((samples, stride));
+    }
+    if stored_w == 0 || stored_h == 0 {
+        return Err(OUTSIDE);
+    }
+    clip.clear();
+    for y in 0..h {
+        let row = &samples[y.min(stored_h - 1) * stride..][..stored_w];
+        clip.extend_from_slice(row);
+        clip.resize((y + 1) * w, row[stored_w - 1]);
+    }
+    Ok((clip, w))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::encoder_syntax::{Ist, TxType};
+    use crate::frame::SourceFrame;
+    use crate::kernels::{EncoderKernels as _, ScalarKernels};
+    use crate::test_support::Rng;
+    use splot_recon::PlaneId;
+
+    /// The `w x h` samples from `(x, y)` on; `(right, bottom)` limits the
+    /// coordinates, so samples past it repeat its edge.
+    fn block(
+        (samples, stride): (&[u16], usize),
+        (x, y, w, h): (usize, usize, usize, usize),
+        (right, bottom): (usize, usize),
+    ) -> Vec<u16> {
+        (y..y + h)
+            .flat_map(|y| (x..x + w).map(move |x| (x, y)))
+            .map(|(x, y)| samples[y.min(bottom - 1) * stride + x.min(right - 1)])
+            .collect()
+    }
+
+    /// Every block operation equals the scalar computation on a copied and
+    /// edge-extended block, for each transform size at each place in a frame
+    /// whose edge crosses 8x8 blocks.
+    #[test]
+    fn block_operations_match_extended_copies() {
+        let mut rng = Rng::new(7);
+        for (chroma, idc) in [
+            (PixelFormat::Yuv420, ChromaFormatIdc::Yuv420),
+            (PixelFormat::Yuv422, ChromaFormatIdc::Yuv422),
+        ] {
+            let mut config = Config::new(76, 70);
+            (config.chroma, config.bit_depth) = (chroma, BitDepth::Ten);
+            let sizes = config.plane_sizes().unwrap();
+            let planes: [Vec<u16>; 3] = core::array::from_fn(|p| {
+                let area = sizes[p].width() * sizes[p].height();
+                (0..area).map(|_| rng.below(1024) as u16).collect()
+            });
+            let frame = SourceFrame::new(&config, 0, planes.clone()).unwrap();
+            let mut tile = TileSamples::new((76, 70), idc, BitDepth::Ten).unwrap();
+            let padded = PaddedSource::new(&frame, chroma, 80 + 128, 72 + 128);
+            tile.set_source(Arc::new(padded));
+            let backend = crate::simd_backend().unwrap();
+            for (p, plane) in [PlaneId::Y, PlaneId::U, PlaneId::V].into_iter().enumerate() {
+                let stored = tile.workspace.plane(plane).unwrap().storage_size();
+                let (width, height) = (stored.width(), stored.height());
+                let recon: Vec<u16> = (0..width * height)
+                    .map(|_| rng.below(1024) as u16)
+                    .collect();
+                let rect = PlaneRect::new(0, 0, width, height).unwrap();
+                tile.workspace
+                    .write_rect_with(backend, plane, rect, &recon, width)
+                    .unwrap();
+                let shown = (sizes[p].width(), sizes[p].height());
+                for (tx_size, y, x) in (0..25).flat_map(|size| {
+                    let rows = (0..height).step_by(4);
+                    rows.flat_map(move |y| (0..width).step_by(4).map(move |x| (size, y, x)))
+                }) {
+                    let tx = TransformBlock {
+                        tx_type: TxType::DctDct,
+                        plane: p,
+                        x,
+                        y,
+                        tx_size,
+                        fills_block: true,
+                        ist: Ist::OFF,
+                        cctx: 0,
+                    };
+                    let (w, h) = extent(&tx).unwrap();
+                    let size = dims((w, h)).unwrap();
+                    let source = block((&planes[p], shown.0), (x, y, w, h), shown);
+                    let recon = block((&recon, width), (x, y, w, h), (width, height));
+                    let sse: u64 = (0..w * h)
+                        .filter(|i| x + i % w < shown.0 && y + i / w < shown.1)
+                        .map(|i| u64::from(source[i].abs_diff(recon[i])).pow(2))
+                        .sum();
+                    let whole = x + w <= shown.0 && y + h <= shown.1;
+                    let loss = ac_energy_loss((&source, w), (&recon, w), size, 60);
+                    assert_eq!(tile.copy(&tx).unwrap(), recon, "{tx:?}");
+                    assert_eq!(tile.block_sse(&tx).unwrap(), sse, "{tx:?}");
+                    assert_eq!(
+                        tile.block_satd(&tx).unwrap(),
+                        ScalarKernels.satd(&source, w, &recon, w, size),
+                        "{tx:?}"
+                    );
+                    assert_eq!(
+                        tile.block_ac_loss(&tx, 60).unwrap(),
+                        if whole { loss } else { 0 },
+                        "{tx:?}"
+                    );
+                }
+            }
+        }
+    }
+}

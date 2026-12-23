@@ -69,7 +69,7 @@ pub(super) fn choose_intra_leaf(
             angle_delta,
             ..IntraModes::DC
         };
-        let uv_mode = best_chroma_mode(syntax, coder, leaf, base, fast_intra, samples)?;
+        let uv_mode = best_chroma_mode(syntax, coder, leaf, base, fast_intra)?;
         let choice = LeafChoice::largest(IntraModes { uv_mode, ..base });
         let (w, h) = leaf.dimensions()?;
         return Ok((
@@ -113,7 +113,7 @@ pub(super) fn choose_intra_leaf(
                 angle_delta: delta,
                 ..base_mode
             };
-            if let Ok(satd) = intra_luma_satd(syntax, coder, leaf, cand, samples)
+            if let Ok(satd) = intra_luma_satd(syntax, leaf, cand)
                 && satd < best_angle_satd
             {
                 best_angle_satd = satd;
@@ -136,7 +136,7 @@ pub(super) fn choose_intra_leaf(
                     mrl: Mrl { index, secondary },
                     ..base_mode
                 };
-                if let Ok(satd) = intra_luma_satd(syntax, coder, leaf, cand, samples)
+                if let Ok(satd) = intra_luma_satd(syntax, leaf, cand)
                     && satd < best_satd
                 {
                     best_satd = satd;
@@ -153,8 +153,7 @@ pub(super) fn choose_intra_leaf(
     maybe_pick_screen_intra(syntax, coder, inputs, leaf, samples, best_satd, &mut choice)?;
 
     if leaf.has_chroma() && choice.modes.palette.is_none() {
-        choice.modes.uv_mode =
-            best_chroma_mode(syntax, coder, leaf, choice.modes, fast_intra, samples)?;
+        choice.modes.uv_mode = best_chroma_mode(syntax, coder, leaf, choice.modes, fast_intra)?;
     }
     cost.rate += Bits::whole(2);
     Ok((choice, cost))
@@ -420,7 +419,7 @@ pub(super) fn score_intra_modes(
                     y_mode,
                     ..IntraModes::DC
                 };
-                let Ok(cost) = intra_luma_satd(syntax, coder, leaf, modes, samples) else {
+                let Ok(cost) = intra_luma_satd(syntax, leaf, modes) else {
                     continue;
                 };
                 cost
@@ -464,17 +463,15 @@ pub(super) fn score_intra_modes(
 
 pub(super) fn intra_luma_satd(
     syntax: &mut IntraTileSyntax,
-    coder: &SourceResidualCoder<'_>,
     leaf: &LeafBlock,
     modes: IntraModes,
-    samples: &mut Vec<u16>,
 ) -> crate::tile_writer::Result<u64> {
     let blocks = syntax.plan_leaf(leaf, modes)?;
     let mut satd = 0u64;
     for (index, tx) in blocks.iter().enumerate() {
         if tx.plane == 0 {
-            syntax.predict_into(index, samples)?;
-            satd += coder.source.satd(tx, samples)?;
+            syntax.predict(index)?;
+            satd += syntax.samples.block_satd(tx)?;
         }
     }
     Ok(satd)
@@ -487,7 +484,6 @@ pub(super) fn best_chroma_mode(
     leaf: &LeafBlock,
     base: IntraModes,
     fast_chroma: bool,
-    samples: &mut Vec<u16>,
 ) -> crate::tile_writer::Result<ChromaMode> {
     let mut candidates = [ChromaMode::Intra(IntraMode::Dc); 4];
     let mut len = 1usize;
@@ -527,7 +523,7 @@ pub(super) fn best_chroma_mode(
         if uv_mode == ChromaMode::CflDerived && !luma_ready {
             for (index, tx) in blocks.iter().enumerate() {
                 if tx.plane == 0 {
-                    syntax.predict_into(index, samples)?;
+                    syntax.predict(index)?;
                 }
             }
             luma_ready = true;
@@ -535,8 +531,8 @@ pub(super) fn best_chroma_mode(
         let mut satd = 0u64;
         for (index, tx) in blocks.iter().enumerate() {
             if tx.plane > 0 {
-                syntax.predict_into(index, samples)?;
-                satd += coder.source.satd(tx, samples)?;
+                syntax.predict(index)?;
+                satd += syntax.samples.block_satd(tx)?;
             }
         }
         if satd < best.0 {

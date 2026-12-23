@@ -4,6 +4,8 @@
 //! Frame-level TIP choices: `tip_global_wtd_index` (§ 5.18.2) and per-frame
 //! `allow_tip_hole_fill` (§ 5.18.2, § 7.10.3).
 
+use std::sync::Arc;
+
 use crate::encoder_syntax::{IntraTileSyntax, Partition, PartitionNode, tile_count};
 use crate::headers::FrameFilterParams;
 use splot_core::headers::frame::FrameHeaderCore;
@@ -118,7 +120,7 @@ fn probe_tip_sse(
     core: &FrameHeaderCore,
     weights: core::ops::Range<u8>,
     checkerboard: bool,
-    padded: &mut Option<PaddedSource>,
+    padded: &mut Option<Arc<PaddedSource>>,
 ) -> Result<[u64; 8]> {
     let initial = state
         .references
@@ -138,13 +140,14 @@ fn probe_tip_sse(
         let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
         let sb4 = writer.syntax().superblock_size4();
         let padded = padded.get_or_insert_with(|| {
-            PaddedSource::new(
+            Arc::new(PaddedSource::new(
                 source,
                 coder.chroma,
                 mi_cols * 4 + sb4 * 4,
                 mi_rows * 4 + sb4 * 4,
-            )
+            ))
         });
+        writer.syntax_mut().samples.set_source(Arc::clone(padded));
         writer
             .probe_superblocks(|syntax, root| {
                 nodes.clear();
@@ -171,8 +174,8 @@ fn probe_tip_sse(
                     }
                     for weight in weights.clone() {
                         if let Some(total) = totals.get_mut(usize::from(weight)) {
-                            for (tx, prediction) in syntax.tip_prediction(&leaf, weight)? {
-                                *total += padded.sse(&tx, &prediction)?;
+                            for tx in syntax.tip_prediction(&leaf, weight)? {
+                                *total += syntax.samples.block_sse(&tx)?;
                             }
                         }
                     }

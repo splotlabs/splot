@@ -19,7 +19,7 @@ use core::ops::Range;
 
 use splot_recon::{PlaneId, PlaneRect};
 
-use super::intra::Recon;
+use super::samples::TileSamples;
 use super::{EncoderSyntaxError, IntraTileSyntax, PartitionNode, Result, rule};
 use splot_decode::codec_shared::tile::SB_ROW_WINDOW_ABOVE_ROWS;
 use splot_decode::codec_shared::tile_payload::block_decoded_state::TileBlockDecodedState;
@@ -400,7 +400,8 @@ impl IntraTileSyntax {
             &saved.block_decoded,
         );
         self.sdp = snapshot.sdp;
-        self.recon.restore_samples(self.backend, &saved.samples)?;
+        self.recon.set_leaf(None);
+        self.samples.restore(self.backend, &saved.samples)?;
         self.inter_restore(&snapshot.inter);
         self.restore_segment(snapshot.segment);
         #[cfg(debug_assertions)]
@@ -450,8 +451,8 @@ impl IntraTileSyntax {
         self.intra_facts.grid_mut().enter_row(rows.start);
         self.visit_cells(&rows, &cols, Some(&mut buffers.cells), &Cells::default());
         let area = cell_area(&rows, &cols, 0);
-        self.recon
-            .save_samples(area, (sub_x, sub_y), &mut buffers.samples)?;
+        self.samples
+            .save(area, (sub_x, sub_y), &mut buffers.samples)?;
         #[cfg(debug_assertions)]
         let check = self
             .journal
@@ -532,9 +533,7 @@ impl IntraTileSyntax {
     fn whole_state(&self, rows: &Range<usize>, cols: &Range<usize>) -> WholeState {
         let mut samples = Samples::default();
         let area = cell_area(rows, cols, CHECK_MARGIN);
-        let _ = self
-            .recon
-            .save_samples(area, self.subsampling(), &mut samples);
+        let _ = self.samples.save(area, self.subsampling(), &mut samples);
         WholeState {
             samples,
             cdfs: self.cdfs.clone(),
@@ -599,8 +598,7 @@ impl IntraTileSyntax {
         let (mut cells, mut samples) = (Cells::default(), Samples::default());
         self.visit_cells(&rows, &cols, Some(&mut cells), &Cells::default());
         let area = (col4 * 4, row4 * 4, w, h);
-        self.recon
-            .save_samples(area, self.subsampling(), &mut samples)?;
+        self.samples.save(area, self.subsampling(), &mut samples)?;
         Ok(SuperblockEdge {
             samples,
             inter: self
@@ -629,7 +627,8 @@ impl IntraTileSyntax {
                 "a superblock edge outside the row windows",
             ));
         }
-        self.recon.restore_samples(self.backend, &edge.samples)?;
+        self.recon.set_leaf(None);
+        self.samples.restore(self.backend, &edge.samples)?;
         if let (Some(inter), Some(grid)) = (&mut self.inter, &edge.inter) {
             inter.tile.import_edge(grid);
         }
@@ -647,11 +646,11 @@ impl IntraTileSyntax {
     }
 }
 
-impl Recon {
+impl TileSamples {
     /// Appends the samples of the luma rectangle `(x, y, width, height)`, clipped
     /// to storage, to `samples`. In a subsampled axis the chroma rectangle starts at the 8-sample
     /// luma origin, which a has-chroma leaf at an odd 4x4 position codes.
-    fn save_samples(
+    fn save(
         &self,
         (x, y, w, h): (usize, usize, usize, usize),
         (sub_x, sub_y): (usize, usize),
@@ -701,13 +700,8 @@ impl Recon {
         Ok(())
     }
 
-    /// Puts [`Self::save_samples`] back and drops the planned leaf.
-    fn restore_samples(
-        &mut self,
-        backend: splot_core::simd::SimdBackend,
-        samples: &Samples,
-    ) -> Result<()> {
-        self.set_leaf(None);
+    /// Puts what [`Self::save`] appended back.
+    fn restore(&mut self, backend: splot_core::simd::SimdBackend, samples: &Samples) -> Result<()> {
         let mut data = &samples.data[..];
         for &(plane, rect) in &samples.rects {
             let len = rect.width() * rect.height();

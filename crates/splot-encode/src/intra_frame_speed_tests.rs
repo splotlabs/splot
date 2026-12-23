@@ -303,7 +303,7 @@ fn estimated_trial_scales_chroma_lambda_and_reconstructs_multi_tu_intra() {
         writer.syntax_mut().begin_superblock(root);
         let leaf = writer.syntax().leaf(root).unwrap();
         let start = writer.syntax_mut().snapshot(root).unwrap();
-        let padded = PaddedSource::new(&frame, chroma, 256, 256);
+        let padded = install_source(writer.syntax_mut(), &frame, chroma);
         let lambda = Lambda::from_qindex(120, cfg.bit_depth).unwrap();
 
         let mut run = |pct: u8, planes: core::ops::Range<usize>| {
@@ -359,7 +359,7 @@ fn estimated_trial_scales_chroma_lambda_and_reconstructs_multi_tu_intra() {
         for tx in &blocks {
             let (log2_w, log2_h) = crate::encoder_syntax::tx_log2(tx.tx_size).unwrap();
             let (w, h) = (1usize << log2_w, 1usize << log2_h);
-            let recon = writer.syntax().reconstruction(tx).unwrap();
+            let recon = writer.syntax().samples.copy(tx).unwrap();
             let (source, stride) = padded.at(tx);
             for (row, src_row) in recon.chunks_exact(w).zip(source.chunks(stride)).take(h) {
                 assert_eq!(

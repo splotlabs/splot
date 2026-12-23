@@ -559,11 +559,7 @@ fn pick_screen_leaf_rd(
         if let Ok(blocks) = trial.write_leaf(leaf, cand, state.coder, 0..3) {
             let mut distortion = 0u64;
             for tx in &blocks {
-                if syntax.reconstruction_into(tx, state.samples).is_ok()
-                    && let Ok(sse) = state.coder.source.sse(tx, state.samples)
-                {
-                    distortion += sse;
-                }
+                distortion += syntax.samples.block_sse(tx)?;
             }
             let cost = RdCost {
                 distortion,
@@ -1337,14 +1333,8 @@ fn choose_inter_leaf(
             && intra_choice.modes.palette.is_none()
             && (screen_tools || inputs.level < 2 || is_base)
         {
-            intra_choice.modes.uv_mode = best_chroma_mode(
-                syntax,
-                coder,
-                leaf,
-                intra_choice.modes,
-                inputs.level >= 2,
-                samples,
-            )?;
+            intra_choice.modes.uv_mode =
+                best_chroma_mode(syntax, coder, leaf, intra_choice.modes, inputs.level >= 2)?;
         }
         if let Some((buf, len)) = screen_cands
             && *len < buf.len()
@@ -1367,7 +1357,7 @@ fn choose_inter_leaf(
                 && !is_base
             {
                 intra_choice.modes.uv_mode =
-                    best_chroma_mode(syntax, coder, leaf, intra_choice.modes, true, samples)?;
+                    best_chroma_mode(syntax, coder, leaf, intra_choice.modes, true)?;
             }
             return Ok((intra_choice, intra_cost));
         }
@@ -1811,8 +1801,7 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
         self.coded = walk.coded;
         let mut distortion = 0;
         for tx in &blocks {
-            self.syntax.reconstruction_into(tx, &mut self.samples)?;
-            distortion += self.coder.source.sse(tx, &self.samples)?;
+            distortion += self.syntax.samples.block_sse(tx)?;
         }
         Ok(RdCost {
             distortion,
