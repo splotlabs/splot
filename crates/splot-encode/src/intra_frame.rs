@@ -81,6 +81,8 @@ pub(crate) struct IntraFrameCoder {
     pub(crate) bit_depth: BitDepth,
     pub(crate) chroma: PixelFormat,
     preset: PresetParams,
+    /// Whether inter frames search the block hashes of the coded sources.
+    hashes_sources: bool,
     /// What the next frame in coding order codes against.
     pub(crate) state: CodedState,
     /// The global atlas and local LCR/OPS OBUs placed before every key-frame
@@ -343,6 +345,10 @@ impl IntraFrameCoder {
             bit_depth: config.bit_depth,
             chroma: config.chroma,
             preset: *preset,
+            hashes_sources: preset.palette
+                && preset.fsc
+                && !config.single_picture
+                && config.keyint.get() > 1,
             tile_groups: config.tile_groups.get(),
             tiles,
             pool,
@@ -1298,9 +1304,7 @@ impl IntraFrameCoder {
             (&self.pre_seq_obus, &key_obus, self.xlayer),
             bru_params.zip(bru_tile_active.as_deref()),
         )?;
-        let hashes_source =
-            preset.palette && preset.fsc && plan.refresh_frame_flags != 0 && !single;
-        let source_hashes = hashes_source
+        let source_hashes = (self.hashes_sources && plan.refresh_frame_flags != 0)
             .then(|| SourceHashTables::new(source, preset))
             .flatten()
             .map(Arc::new);
