@@ -9,6 +9,7 @@ use splot_core::tables::loop_restoration::{
     GDF_ALPHA, GDF_BIAS, GDF_INTER_ERROR, GDF_INTRA_ERROR, GDF_WEIGHT,
 };
 
+use crate::intra_dc_math::IntraLaneSample;
 use crate::math::round2_signed_i32;
 use crate::{BitDepth, LoopRestorationPlaneBounds, LoopRestorationSource, ReconSample};
 
@@ -283,13 +284,21 @@ fn fill_tile<S: ReconSample>(
     {
         return None;
     }
+    if width != padded_width {
+        for row in samples[padded_width - 16..]
+            .chunks_mut(TILE_STRIDE)
+            .take(height)
+        {
+            row[..16].fill(0);
+        }
+    }
     let shift = u32::from(10 - block.bit_depth.bits().min(10));
     splot_core::with_simd!(backend, simd => splot_core::in_scope!(simd, {
         let copy_row = {
             #[inline(always)]
             |samples: &mut [u16], row: usize, src: &[S]| -> Option<()> {
                 let start = row * TILE_STRIDE;
-                let (active, tail_pad) = samples.get_mut(start..start + padded_width)?.split_at_mut(width);
+                let active = samples.get_mut(start..start + width)?;
                 let (pads, rest) = active.split_at_mut(pre);
                 let (copied, posts) = rest.split_at_mut(mid);
                 if let Some(bytes) = S::u8_slice(src) {
@@ -307,9 +316,6 @@ fn fill_tile<S: ReconSample>(
                 }
                 if post > 0 {
                     posts.fill(copied[mid - 1]);
-                }
-                if !tail_pad.is_empty() {
-                    tail_pad.fill(0);
                 }
                 Some(())
             }
@@ -419,12 +425,6 @@ fn window_range<S: Simd>(
 
 const LINEAR_RANGE: u16 = 255;
 const ROUGH: u16 = u16::MAX;
-
-#[cfg(any(not(target_arch = "aarch64"),test))]
-#[rustfmt::skip]
-const TAP_GROUPS: [&[usize]; 8] = [
-    &[0, 12], &[1, 13], &[2, 14], &[3, 15], &[4, 6, 7, 11], &[8, 10], &[9, 17], &[5, 16],
-];
 
 static GDF_INTRA_ERROR_I8: [[i8; 4096]; 6] = {
     let mut table = [[0; 4096]; 6];
@@ -659,73 +659,28 @@ fn residuals<S: Simd>(error: i16x16<S>, block: &GdfRunConfig) -> i16x16<S> {
 }
 
 #[inline(always)]
-fn apply_residuals<S: Simd, O: GdfSample>(
+fn apply_residuals<S: Simd, O: IntraLaneSample>(
     simd: S,
     residual: i16x16<S>,
     output: &mut [O; 16],
     block: &GdfRunConfig,
 ) {
-    let base = O::load(simd, output).bitcast::<i16x16<S>>();
+    let base = O::load16(simd, output).bitcast::<i16x16<S>>();
     let filtered = (base + residual)
         .max(i16x16::splat(simd, 0))
         .min(i16x16::splat(simd, block.max_sample as i16));
-    O::store(simd, filtered, output);
+    O::store16(simd, filtered.bitcast(), output);
 }
 
-trait GdfSample: Copy + Default {
-    fn load<S: Simd>(simd: S, samples: &[Self; 16]) -> u16x16<S>;
-    fn store<S: Simd>(simd: S, lanes: i16x16<S>, samples: &mut [Self; 16]);
-    fn add_residuals<S: Simd>(simd: S, residuals: &[i8], output: &mut [Self], block: &GdfRunConfig);
-}
-
-impl GdfSample for u16 {
-    #[inline(always)]
-    fn load<S: Simd>(simd: S, samples: &[Self; 16]) -> u16x16<S> {
-        u16x16::from_slice(simd, samples)
-    }
-
-    #[inline(always)]
-    fn store<S: Simd>(_simd: S, lanes: i16x16<S>, samples: &mut [Self; 16]) {
-        lanes.bitcast::<u16x16<S>>().store_slice(samples);
-    }
-
-    fn add_residuals<S: Simd>(
-        simd: S,
-        residuals: &[i8],
-        output: &mut [Self],
-        block: &GdfRunConfig,
-    ) {
-        splot_core::in_scope!(simd, {
-            let (residuals, _) = residuals.as_chunks::<16>();
-            let (output, _) = output.as_chunks_mut::<16>();
-            for (residuals, output) in residuals.iter().zip(output) {
-                let (low, high) = simd.widen_i8x16(i8x16::from_slice(simd, residuals));
-                apply_residuals(simd, simd.combine_i16x8(low, high), output, block);
-            }
-        });
-    }
-}
-
-impl GdfSample for u8 {
-    #[inline(always)]
-    fn load<S: Simd>(simd: S, samples: &[Self; 16]) -> u16x16<S> {
-        let (low, high) = simd.widen_u8x16(u8x16::from_slice(simd, samples));
-        simd.combine_u16x8(low, high)
-    }
-
-    #[inline(always)]
-    fn store<S: Simd>(simd: S, lanes: i16x16<S>, samples: &mut [Self; 16]) {
-        let (low, high) = simd.split_u16x16(lanes.bitcast());
-        simd.narrow_u16x8(low, high).store_slice(samples);
-    }
-
-    fn add_residuals<S: Simd>(
-        simd: S,
-        residuals: &[i8],
-        output: &mut [Self],
-        _block: &GdfRunConfig,
-    ) {
-        splot_core::in_scope!(simd, {
+#[inline(always)]
+fn add_residuals<S: Simd, O: IntraLaneSample>(
+    simd: S,
+    residuals: &[i8],
+    output: &mut [O],
+    block: &GdfRunConfig,
+) {
+    splot_core::in_scope!(simd, {
+        if let Some(output) = O::u8_slice_mut(output) {
             let (residual_pairs, residuals) = residuals.as_chunks::<32>();
             let (output_pairs, output) = output.as_chunks_mut::<32>();
             for (residuals, output) in residual_pairs.iter().zip(output_pairs) {
@@ -740,8 +695,15 @@ impl GdfSample for u8 {
                 let sum = samples.saturating_add(i8x16::from_slice(simd, residuals));
                 (sum.bitcast::<u8x16<S>>() ^ 0x80).store_array(output);
             }
-        });
-    }
+        } else {
+            let (residuals, _) = residuals.as_chunks::<16>();
+            let (output, _) = output.as_chunks_mut::<16>();
+            for (residuals, output) in residuals.iter().zip(output) {
+                let (low, high) = simd.widen_i8x16(i8x16::from_slice(simd, residuals));
+                apply_residuals(simd, simd.combine_i16x8(low, high), output, block);
+            }
+        }
+    });
 }
 
 struct ErrorRows<'a>([&'a mut [i8; 16]; 2], &'a [i8; 1 << 16]);
@@ -771,7 +733,7 @@ const TARGET_ROWS: neon::NativeRough = neon::NativeRough;
 const TARGET_ROWS: inlane::InLane<true> = inlane::InLane;
 
 #[cfg(test)]
-fn eval_window_rows<S: Simd, P: RowPairs<S>, O: GdfSample>(
+fn eval_window_rows<S: Simd, P: RowPairs<S>, O: IntraLaneSample>(
     simd: S,
     pairs: P,
     window: &[&[u16; 28]; WINDOW_ROWS],
@@ -801,30 +763,30 @@ fn eval_window_rows<S: Simd, P: RowPairs<S>, O: GdfSample>(
 }
 
 #[inline(always)]
-fn copy_shifted_with<S: Simd, T: GdfSample>(simd: S, src: &[T], dst: &mut [u16], shift: u32) {
+fn copy_shifted_with<S: Simd, T: IntraLaneSample>(simd: S, src: &[T], dst: &mut [u16], shift: u32) {
     let len = src.len().min(dst.len());
     let chunk = |samples: &[T; 16], out: &mut [u16; 16]| {
-        (T::load(simd, samples) << shift).store_array(out);
+        (T::load16(simd, samples) << shift).store_array(out);
     };
     let (src, dst) = (&src[..len], &mut dst[..len]);
-    if let (Some(last), Some(last_out)) = (src.last_chunk(), dst.last_chunk_mut()) {
-        chunk(last, last_out);
-        let (dst, _) = dst.as_chunks_mut::<16>();
-        for (samples, out) in src.as_chunks::<16>().0.iter().zip(dst) {
+    if let Some(last) = src.last_chunk() {
+        let (body, rem) = src.as_chunks::<16>();
+        for (samples, out) in body.iter().zip(dst.as_chunks_mut::<16>().0) {
             chunk(samples, out);
         }
+        if !rem.is_empty()
+            && let Some(out) = dst.last_chunk_mut()
+        {
+            chunk(last, out);
+        }
     } else if let (Some(first), Some(last)) = (src.first_chunk::<8>(), src.last_chunk::<8>()) {
-        let (mut pair, mut out) = ([T::default(); 16], [0; 16]);
-        pair[..8].copy_from_slice(first); // splot-copy-ok: stage 8..16 sample tail into one 16-lane SIMD shift vector
-        pair[8..].copy_from_slice(last); // splot-copy-ok: stage 8..16 sample tail into one 16-lane SIMD shift vector
-        chunk(&pair, &mut out);
-        dst[..8].copy_from_slice(&out[..8]); // splot-copy-ok: write back shifted 8..16 sample tail
-        dst[len - 8..].copy_from_slice(&out[8..]); // splot-copy-ok: write back shifted 8..16 sample tail
+        (T::load8(simd, first) << shift).store_slice(&mut dst[..8]);
+        (T::load8(simd, last) << shift).store_slice(&mut dst[len - 8..]);
     } else {
-        let (mut padded, mut out) = ([T::default(); 16], [0; 16]);
-        padded[..len].copy_from_slice(&src[..len]); // splot-copy-ok: stage sub-8 sample tail into one 16-lane SIMD shift vector
-        chunk(&padded, &mut out);
-        dst[..len].copy_from_slice(&out[..len]); // splot-copy-ok: write back shifted sub-8 sample tail
+        let mut padded = [T::default(); 8];
+        padded[..len].copy_from_slice(src); // splot-copy-ok: stage sub-8 sample tail
+        let out = (T::load8(simd, &padded) << shift).to_array();
+        dst.copy_from_slice(&out[..len]); // splot-copy-ok: store sub-8 sample tail
     }
 }
 
@@ -1056,8 +1018,36 @@ fn filter_run_with<S: Simd, P: RowPairs<S>>(
     Some(())
 }
 
+/// Pack both ends of a short row before writing either one. Overlapping lanes must receive the residual only once.
+#[inline(always)]
+fn add_ends<S: Simd, O: IntraLaneSample, const N: usize>(
+    simd: S,
+    rows: [&mut [O]; 2],
+    errors: [&[i8]; 2],
+    max: u16,
+) -> Option<()> {
+    for (out, err) in rows.into_iter().zip(errors) {
+        let mut tile = [O::default(); 16];
+        let mut delta = [0i8; 16];
+        *tile.first_chunk_mut::<N>()? = *out.first_chunk()?;
+        *tile[8..].first_chunk_mut::<N>()? = *out.last_chunk()?;
+        *delta.first_chunk_mut::<N>()? = *err.first_chunk()?;
+        *delta[8..].first_chunk_mut::<N>()? = *err.last_chunk()?;
+        let (a, b) = simd.widen_i8x16(i8x16::from_slice(simd, &delta));
+        let biased = (O::load16(simd, &tile) ^ 0x8000).bitcast::<i16x16<S>>();
+        let next = biased
+            .saturating_add(simd.combine_i16x8(a, b))
+            .bitcast::<u16x16<S>>()
+            ^ 0x8000;
+        O::store16(simd, next.min(u16x16::splat(simd, max)), &mut tile);
+        *out.first_chunk_mut::<N>()? = *tile.first_chunk()?;
+        *out.last_chunk_mut::<N>()? = *tile[8..].first_chunk()?;
+    }
+    Some(())
+}
+
 #[inline]
-fn apply_pair<S: Simd, O: GdfSample + ReconSample>(
+fn apply_pair<S: Simd, O: IntraLaneSample>(
     simd: S,
     out: &mut [O],
     start: usize,
@@ -1068,18 +1058,18 @@ fn apply_pair<S: Simd, O: GdfSample + ReconSample>(
     let (top, bot) = out
         .get_mut(start..)?
         .split_at_mut_checked(block.base_stride)?;
-    let max = block.max_sample.min(i32::from(O::MAX_VALUE));
-    for (row, err) in [top.get_mut(..run)?, bot.get_mut(..run)?]
-        .into_iter()
-        .zip(errs)
-    {
-        O::add_residuals(simd, &err[..full], &mut row[..full], block);
-        for (dst, &e) in row[full..].iter_mut().zip(&err[full..]) {
-            if let Ok(s) =
-                O::try_from_u16((i32::from(dst.to_u16()) + i32::from(e)).clamp(0, max) as u16)
-            {
-                *dst = s;
-            }
+    let mut rows = [top.get_mut(..run)?, bot.get_mut(..run)?];
+    for (row, err) in rows.iter_mut().zip(errs) {
+        add_residuals(simd, err, row, block);
+    }
+    if full < run {
+        let max = i32::from(O::MAX_VALUE).clamp(0, block.max_sample) as u16;
+        let ends = rows.map(|row| &mut row[full..]);
+        let errors = errs.map(|err| &err[full..]);
+        match run - full {
+            2 => add_ends::<S, O, 2>(simd, ends, errors, max)?,
+            4 | 6 => add_ends::<S, O, 4>(simd, ends, errors, max)?,
+            _ => add_ends::<S, O, 8>(simd, ends, errors, max)?,
         }
     }
     Some(())
@@ -1194,14 +1184,12 @@ mod tests {
                 10 - bit_depth.bits(),
             );
             let levels = [max_s, 32 >> shift, 255 >> shift, 256 >> shift, 260 >> shift];
-            for (width, height, separate) in [
-                (2, 2, true),
-                (6, 4, true),
-                (16, 4, false),
-                (34, 6, true),
-                (256, 2, true),
-                (274, 4, false),
-            ] {
+            for width in [2, 4, 6, 8, 10, 12, 14, 16, 20, 30, 34, 256, 274] {
+                let (height, separate) = match width {
+                    2 | 256 => (2, true),
+                    34 => (6, true),
+                    _ => (4, !matches!(width, 12 | 16 | 30 | 274)),
+                };
                 let bounds = mk_bounds(0, width - 1, height + 3, 2, height + 1);
                 let run = GdfRunConfig {
                     x: 0,

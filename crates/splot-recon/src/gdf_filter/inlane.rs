@@ -9,17 +9,17 @@ use fearless_simd::{Simd, i16x16, i32x8, prelude::*, u16x16};
 use splot_core::tables::loop_restoration::{GDF_ALPHA, GDF_BIAS, GDF_WEIGHT};
 
 use super::{
-    ErrorRows, GDF_COORDS, GdfRunConfig, GdfSymParams, LINEAR_RANGE, ROUGH, RowPairs, TAP_GROUPS,
-    TAP_REACH, TILE_SPAN, TILE_STRIDE, TiledWindow, window_range,
+    ErrorRows, GDF_COORDS, GdfRunConfig, GdfSymParams, LINEAR_RANGE, ROUGH, RowPairs, TAP_REACH,
+    TILE_SPAN, TILE_STRIDE, TiledWindow, window_range,
 };
 
 #[repr(C, align(32))]
 pub(super) struct SlotParams {
     bounds: [[[u16; 16]; 4]; GDF_COORDS.len()],
-    pair_weights: [[i16; 16]; SYM_PAIRS.len()],
+    pair_weights: [[i16; 16]; PRODUCTS.len()],
     linear_bound: u16,
     mixed_bound: u16,
-    mixed_groups: u32,
+    mixed_units: u32,
     tap_bias: [i32; 3],
     index_radix: i16,
     index_radix_sq: i16,
@@ -41,33 +41,34 @@ impl SlotParams {
         let bias = GDF_BIAS[block.ref_dst_idx][block.qp_idx];
         let radix = 2 * scale;
         let mut weight_sums = [0i32; 3];
-        let pair_weights = SYM_PAIRS.map(|(a, b, sum)| {
+        let pair_weights = PRODUCTS.map(|(slot, sum)| {
+            let (a, b) = TAP_PAIRS[slot];
             let pair = [table[sum][a][0], table[sum][b][0]];
             weight_sums[sum] += i32::from(pair[0]) + i32::from(pair[1]);
             core::array::from_fn(|lane| pair[lane & 1])
         });
-        let mixed_bound = UNITS
-            .iter()
-            .map(|unit| unit_bound(alpha, unit))
-            .filter(|&bound| {
-                UNITS
+        let bounds = UNITS.map(|taps| taps.iter().fold(LINEAR_RANGE, |b, &k| b.min(alpha[k][0])));
+        let linear_bound = bounds.into_iter().fold(LINEAR_RANGE, u16::min);
+        let mixed_bound = bounds
+            .into_iter()
+            .filter(|&b| {
+                bounds
                     .iter()
-                    .filter(|unit| unit_bound(alpha, unit) >= bound)
-                    .map(|unit| unit_pairs(unit))
+                    .zip(UNITS)
+                    .filter(|(limit, _)| **limit >= b)
+                    .map(|(_, taps)| taps.len() / 2)
                     .sum::<usize>()
                     >= MIXED_PAIRS
             })
-            .fold(0, u16::max)
-            .min(LINEAR_RANGE);
+            .fold(0, u16::max);
+        let mixed_units = bounds
+            .into_iter()
+            .enumerate()
+            .fold(0, |mask, (i, b)| mask | (u32::from(b < mixed_bound) << i));
         Self {
-            linear_bound: UNITS.iter().fold(LINEAR_RANGE, |bound, unit| {
-                bound.min(unit_bound(alpha, unit))
-            }),
+            linear_bound,
             mixed_bound,
-            mixed_groups: UNITS
-                .iter()
-                .filter(|unit| unit_bound(alpha, unit) < mixed_bound)
-                .fold(0, |groups, unit| groups | unit_groups(unit)),
+            mixed_units,
             index_radix: radix,
             index_radix_sq: radix * radix,
             index_offset: (scale * radix + scale) * radix + scale,
@@ -119,25 +120,14 @@ impl<S: Simd, const NATIVE: bool> RowPairs<S> for InLane<NATIVE> {
     }
 }
 
-const SYM_PAIRS: [(usize, usize, usize); 15] = [
-    (0, 1, 0),
-    (12, 13, 1),
-    (2, 3, 0),
-    (14, 15, 1),
-    (3, 15, 2),
-    (4, 6, 0),
-    (7, 11, 1),
-    (8, 10, 0),
-    (8, 10, 1),
-    (9, 17, 0),
-    (9, 17, 1),
-    (9, 17, 2),
-    (5, 16, 0),
-    (5, 16, 1),
-    (5, 16, 2),
+/// Each product selects one tap pair and one of the three sums.
+#[rustfmt::skip]
+const PRODUCTS: [(usize, usize); 15] = [
+    (0, 0), (1, 1), (2, 0), (3, 1), (4, 2), (5, 0), (6, 1),
+    (7, 0), (7, 1), (8, 0), (8, 1), (8, 2), (9, 0), (9, 1), (9, 2),
 ];
 
-const COMB_PAIRS: [(usize, usize); 10] = [
+const TAP_PAIRS: [(usize, usize); 10] = [
     (0, 1),
     (12, 13),
     (2, 3),
@@ -150,20 +140,6 @@ const COMB_PAIRS: [(usize, usize); 10] = [
     (5, 16),
 ];
 
-const PAIR_SLOT: [usize; SYM_PAIRS.len()] = {
-    let mut slots = [0; SYM_PAIRS.len()];
-    let mut pair = 0;
-    while pair < SYM_PAIRS.len() {
-        let mut slot = 0;
-        while COMB_PAIRS[slot].0 != SYM_PAIRS[pair].0 || COMB_PAIRS[slot].1 != SYM_PAIRS[pair].1 {
-            slot += 1;
-        }
-        slots[pair] = slot;
-        pair += 1;
-    }
-    slots
-};
-
 #[inline(always)]
 fn accumulate<S: Simd>(
     simd: S,
@@ -172,10 +148,10 @@ fn accumulate<S: Simd>(
     params: &GdfSymParams,
 ) {
     macro_rules! add_pairs {
-        ($($pair:literal)*) => {$(if PAIR_SLOT[$pair] == slot {
+        ($($pair:literal)*) => {$(if PRODUCTS[$pair].0 == slot {
             const PAIR: usize = $pair;
             let weights = i16x16::from_slice(simd, &params.slot.pair_weights[PAIR]);
-            let sum = &mut sums[SYM_PAIRS[PAIR].2];
+            let sum = &mut sums[PRODUCTS[PAIR].1];
             for (sum, half) in sum.iter_mut().zip(pair) {
                 let product = simd.pairwise_dot_product_i16x16(half, weights);
                 *sum = if negated { *sum - product } else { *sum + product };
@@ -436,46 +412,12 @@ const LINEAR: u8 = 0;
 const MIXED: u8 = 1;
 const CLIPPED: u8 = 2;
 
-const UNITS: [&[usize]; 6] = [&[4], &[0, 1], &[2, 3], &[8], &[9], &[5]];
+/// Taps that must pass the linearity test together, in row_index order.
+#[rustfmt::skip]
+const UNITS: [&[usize]; 6] = [
+    &[4, 6, 7, 11], &[0, 1, 12, 13], &[2, 3, 14, 15], &[8, 10], &[9, 17], &[5, 16],
+];
 const MIXED_PAIRS: usize = 6;
-
-const fn unit_pairs(unit: &[usize]) -> usize {
-    let (mut pairs, mut index) = (0, 0);
-    while index < unit.len() {
-        pairs += TAP_GROUPS[tap_group(unit[index])].len() / 2;
-        index += 1;
-    }
-    pairs
-}
-
-fn unit_bound(alpha: &[[u16; 4]], unit: &[usize]) -> u16 {
-    unit.iter()
-        .flat_map(|&tap| TAP_GROUPS[tap_group(tap)])
-        .fold(u16::MAX, |bound, &k| bound.min(alpha[k][0]))
-}
-
-const fn unit_groups(unit: &[usize]) -> u32 {
-    let (mut groups, mut index) = (0, 0);
-    while index < unit.len() {
-        groups |= 1 << tap_group(unit[index]);
-        index += 1;
-    }
-    groups
-}
-
-const fn tap_group(k: usize) -> usize {
-    let mut group = 0;
-    loop {
-        let mut index = 0;
-        while index < TAP_GROUPS[group].len() {
-            if TAP_GROUPS[group][index] == k {
-                return group;
-            }
-            index += 1;
-        }
-        group += 1;
-    }
-}
 
 #[inline(always)]
 fn error_index<S: Simd, const NATIVE: bool>(
@@ -508,8 +450,7 @@ fn row_index<S: Simd, const NATIVE: bool, const TIER: u8, const TRANSPOSE: u8>(
         let [transposed, mirrored] = *masks;
         macro_rules! unit {
             ($unit:literal, |$linear:ident| $body:block) => {{
-                const GROUPS: u32 = unit_groups(UNITS[$unit]);
-                if TIER == LINEAR || (TIER == MIXED && clipped & GROUPS == 0) {
+                if TIER == LINEAR || (TIER == MIXED && clipped & (1 << $unit) == 0) {
                     let $linear = true;
                     $body
                 } else {
@@ -628,7 +569,7 @@ fn slot_rows_with<S: Simd, const NATIVE: bool>(
     }
     let gradient = unpack_blocks(simd, (classes >> 2) + params.slot.tap_bias[2]);
     let masks = [31, 30].map(|shift| (classes << shift >> 31).bitcast::<u16x16<S>>());
-    let clipped = params.slot.mixed_groups;
+    let clipped = params.slot.mixed_units;
     macro_rules! rows {
         ($tier:ident, $transpose:ident) => {{
             for (row, data) in window
