@@ -123,7 +123,8 @@ pub struct PresetParams {
     /// `2` when `tx_type_depth` is `0`, else `0`.
     pub reduced_tx_set: u8,
     /// Luma transform-partition search (`TX_MODE_SELECT`); off codes every
-    /// block with its largest transform (`TX_MODE_LARGEST`). Off from p8.
+    /// block with its largest transform (`TX_MODE_LARGEST`). At p8 on key
+    /// frames only, off from p9.
     pub tx_partition_search: Levels<bool>,
     /// Full-pel motion search radius in luma samples. The search clamps it
     /// to 32 samples at its coarsest (quarter) level, so values from 128 up
@@ -684,8 +685,8 @@ pub struct PresetParams {
     /// `inter_tx_split / 64` of the energy; `0` codes `NONE` without a trial.
     pub inter_tx_split: u8,
     /// GDF `(gdf_pic_qc_idx, gdf_pic_scale_idx)` pairs the filter search
-    /// tries per frame; `0` disables GDF in the sequence. All 16 at p0-p7;
-    /// off from p8: each pair costs one filter-chain run.
+    /// tries per frame; `0` disables GDF in the sequence. All 16 at p0-p7,
+    /// 2 at p8, off from p9: each pair costs one filter-chain run.
     pub gdf_candidates: u8,
     /// The CDEF search also tries the frame with CDEF on skipped transform
     /// blocks (`cdef_on_skip_txfm_frame_enable`) and keeps the cheaper. On
@@ -1888,7 +1889,7 @@ preset_table! {
         reduced_tx_set:        [    4,     4,     4,     4,     4,     4,     4,     4,     4,     4,     4],
         "Search luma transform partitions. If disabled, each block uses its largest transform."
         tx_partition_search:   frames([
-                               [ true,  true,  true,  true,  true,  true,  true,  true, false, false, false],
+                               [ true,  true,  true,  true,  true,  true,  true,  true,  true, false, false],
                                [ true,  true,  true,  true,  true,  true,  true,  true, false, false, false],
                                [ true,  true,  true,  true,  true,  true,  true,  true, false, false, false],
                                [ true,  true,  true,  true,  true,  true,  true,  true, false, false, false]]),
@@ -2086,7 +2087,7 @@ preset_table! {
         "Maximum number of classes to test in a luma Wiener filter bank." [1, u8::MAX as i32]
         wiener_ns_classes:     [   16,    16,    16,    16,    16,    16,    16,     4,     4,     4,     4],
         "Number of guided detail filter candidates to test." [0, 16]
-        gdf_candidates:        [   16,    16,    16,    16,    16,    16,    16,    16,     0,     0,     0],
+        gdf_candidates:        [   16,    16,    16,    16,    16,    16,    16,    16,     2,     0,     0],
         "Maximum number of CDEF strength sets to signal in a frame. Zero disables CDEF." [0, 8]
         cdef_strengths:        [    8,     8,     8,     8,     8,     8,     8,     8,     8,     4,     4],
         "Number of CDEF primary and secondary strength pairs to test. Zero uses loop_filter_search." [0, 64]
