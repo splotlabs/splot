@@ -534,42 +534,58 @@ impl FrameMetadata {
 
 impl FrameHash {
     /// The suffix `metadata_decoded_frame_hash()` OBU (§ 5.17.12) of the
-    /// visible planes of `recon` at `bit_depth`, `hash_type` 0 (MD5) over the
-    /// § 6.16.13 sample bytes, in the frame's `(mlayer, tlayer)`; a
-    /// `monochrome` frame hashes only Y.
+    /// cropped output before film grain (§ 6.16.13). References keep the
+    /// full reconstruction for prediction.
     #[cold]
     #[inline(never)]
     pub(crate) fn obu(
         self,
         recon: &DecodedFrame<u16>,
+        sequence: &SequenceHeader,
         (xlayer, mlayer, tlayer): (ExtendedLayerId, EmbeddedLayerId, TemporalLayerId),
     ) -> Result<Vec<u8>> {
         let backend = crate::simd_backend().ok_or(Error::Unsupported {
             what: "SIMD backend",
         })?;
-        let planes = [PlaneId::Y, PlaneId::U, PlaneId::V].map(|id| recon.plane(id));
+        let size = recon.coded_luma_size();
+        let crop = splot_decode::codec_shared::pipeline::derive_visible_luma_rect(
+            sequence,
+            size.width() as u32,
+            size.height() as u32,
+        )
+        .map_err(crate::intra_frame::coding("decoded frame hash crop"))?;
+        let format = recon.pixel_format();
         let mut frame = Md5::new();
         let mut plane_hashes = Vec::new();
-        for plane in planes.into_iter().flatten() {
-            let mut hasher = Md5::new();
-            let target = match self {
-                Self::Frame => &mut frame,
-                Self::PerPlane => &mut hasher,
+        for id in [PlaneId::Y, PlaneId::U, PlaneId::V] {
+            let Some(plane) = recon.plane(id) else {
+                continue;
             };
-            for row in plane.visible_rows() {
-                for_each_sample_byte_chunk(backend, recon.bit_depth(), row, |bytes| {
-                    target.update(bytes);
+            let (sx, sy) = if id == PlaneId::Y {
+                (0, 0)
+            } else {
+                (format.subsampling_x(), format.subsampling_y())
+            };
+            let x = crop.x() >> sx;
+            let y = crop.y() >> sy;
+            let width = crop.width().div_ceil(1 << sx);
+            let height = crop.height().div_ceil(1 << sy);
+            let view = plane.as_plane_ref();
+            for row in y..y + height {
+                let samples = &view.row(row)[x..x + width];
+                for_each_sample_byte_chunk(backend, recon.bit_depth(), samples, |bytes| {
+                    frame.update(bytes);
                 });
             }
             if self == Self::PerPlane {
-                plane_hashes.push(hasher.finalize().into());
+                plane_hashes.push(frame.finalize_reset().into());
             }
         }
         let payload = MetadataPayload::DecodedFrameHash(MetadataDecodedFrameHash {
             hash_type: 0,
             per_plane: self == Self::PerPlane,
             has_grain: false,
-            is_monochrome: recon.pixel_format().is_monochrome(),
+            is_monochrome: format.is_monochrome(),
             reserved: 0,
             frame_hash: (self == Self::Frame).then(|| frame.finalize().into()),
             plane_hashes,
