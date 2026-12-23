@@ -1130,6 +1130,8 @@ fn intrabc_choices_drl(
     let mut hash_exact = false;
     let mut hash_seed = None;
     let shift = u32::from(coder.bit_depth.bits()).saturating_sub(4);
+    #[cfg(feature = "search-observer")]
+    coder.work.add(crate::study::Metric::IbcSearch, 1);
     if let Some(mut best) =
         search.search_rd_depth((luma, stride), rect, valid, small, &refs, (lambda, shift))
     {
@@ -1254,6 +1256,8 @@ pub(crate) fn intrabc_choices(
     let (luma, stride, _, height) = coder.source.luma();
     let valid = |[row, col]: [i32; 2]| vectors.valid(MotionVector { row, col });
     let rect = (leaf.col4() * 4, leaf.row4() * 4, w, h);
+    #[cfg(feature = "search-observer")]
+    coder.work.add(crate::study::Metric::IbcSearch, 1);
     let Some(mut best) = search.search((luma, stride), rect, valid, small) else {
         return Ok(());
     };
