@@ -699,6 +699,7 @@ fn layer_records_streams_validate_strict_and_select_operating_points() {
     for extra in [
         "--preset-set layer_records=1 --keyint 8",
         "--preset-set layer_records=2 --multi-frame-header --keyint 8",
+        "--low-delay --multi-frame-header --scan-type-info --preset-set layer_records=2 --preset-set switch_frames=4 --preset-set switch_type=1 --preset-set long_term_id_bits=3",
         "--preset-set layer_records=2 --decoder-model --timing-info --rc cbr --bitrate 500 --level 4.0 --tier high --keyint 8",
     ] {
         enc_val(&inp, "ivf", extra);
@@ -713,10 +714,8 @@ fn layer_records_streams_validate_strict_and_select_operating_points() {
     let sizes: Vec<_> = (0..=2u8)
         .map(|n| {
             let op = dec_raw(&ivf, &format!("--operating-point local:0:0:{n}"));
-            assert!(
-                op.len().is_multiple_of(fb)
-                    && op == dec_raw(&ivf, &format!("--temporal-layer {n}"))
-            );
+            assert!(op.len().is_multiple_of(fb));
+            assert!(op == dec_raw(&ivf, &format!("--temporal-layer {n}")));
             if n == 2 {
                 assert_eq!(op, full);
             }
