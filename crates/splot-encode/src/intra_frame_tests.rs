@@ -20,7 +20,8 @@ use crate::preset::{Levels, PRESETS, Preset, PresetParams};
 use crate::rate_control::FrameType;
 use crate::rd::partition::search_partition;
 use crate::test_support::{
-    Rng, assert_same_samples, avm_decode, avm_decoder, decode, each_case, raw_bytes, refs_for,
+    Rng, assert_same_samples, avm_decode, avm_decoder, decode, each_case, encode_layers, raw_bytes,
+    refs_for,
 };
 use crate::tile_writer::{
     CompoundModes, InterMode, InterModes, InterPrediction, LeafChoice, MotionVector, PARTITIONS,
@@ -954,13 +955,6 @@ fn avm_decodes_coded_frames_like_splot() {
     }
 }
 
-/// Records the raw decoder output of every coded frame by display index.
-struct Recording {
-    coder: IntraFrameCoder,
-    bit_depth: BitDepth,
-    recons: Arc<Mutex<BTreeMap<u64, Vec<u8>>>>,
-}
-
 impl IntraFrameCoder {
     /// Codes one frame and commits it.
     pub(crate) fn encode_frame(
@@ -972,51 +966,6 @@ impl IntraFrameCoder {
         let mut coded = self.code_frame(&self.state, source, plan, qp, &[])?;
         self.commit(&mut coded)?;
         Ok(coded)
-    }
-}
-
-impl FrameCoder for Recording {
-    fn encode_wave(&self, wave: &[(&SourceFrame, GopFrame, u16)]) -> Result<Vec<CodedFrame>> {
-        let coded = self.coder.encode_wave(wave)?;
-        for ((_, plan, _), frame) in wave.iter().zip(&coded) {
-            let recon = recon_bytes(frame, self.bit_depth);
-            self.recons
-                .lock()
-                .unwrap()
-                .insert(plan.display_index, recon);
-        }
-        Ok(coded)
-    }
-
-    fn commit(&mut self, frame: &mut CodedFrame) -> Result<()> {
-        self.coder.commit(frame)
-    }
-
-    fn start_wave(&mut self, first: &GopFrame) -> Result<()> {
-        self.coder.start_wave(first)
-    }
-
-    fn show_existing_frame(
-        &mut self,
-        slot: u32,
-        order_hint: Option<u32>,
-        flags: crate::gop::ShowExistingFlags,
-        display_index: u64,
-    ) -> Result<Vec<u8>> {
-        self.coder
-            .show_existing_frame(slot, order_hint, flags, display_index)
-    }
-
-    fn set_block_importance(&mut self, importance: crate::tpl::BlockImportance) {
-        self.coder.set_block_importance(importance);
-    }
-
-    fn pool(&self) -> Option<splot_parallel::WorkerPool> {
-        self.coder.pool()
-    }
-
-    fn set_open_loop_motion(&mut self, motion: crate::lookahead::OpenLoopMotion) {
-        self.coder.set_open_loop_motion(motion);
     }
 }
 
@@ -1036,30 +985,13 @@ fn encode_frames(
 ) -> (Vec<Vec<u8>>, Vec<u8>) {
     let frames: Vec<SourceFrame> = frames.collect();
     let count = frames.len() as u32;
-    let recons = Arc::default();
-    let coder = Recording {
-        coder: IntraFrameCoder::new(config).unwrap(),
-        bit_depth: config.bit_depth,
-        recons: Arc::clone(&recons),
-    };
-    let mut encoder = Encoder::with_coder(config.clone(), Box::new(coder)).unwrap();
-    let mut packets = Vec::new();
-    for frame in frames.into_iter().map(Some).chain([None]) {
-        match frame {
-            Some(frame) => encoder.send_frame(frame).unwrap(),
-            None => encoder.flush().unwrap(),
-        }
-        while let Some(packet) = encoder.receive_packet().unwrap() {
-            packets.push(packet);
-        }
-    }
+    let (packets, recons) = encode_layers(config, frames);
     let pts: Vec<u64> = packets.iter().map(|packet| packet.pts).collect();
     assert_eq!(pts, (0..u64::from(count)).collect::<Vec<_>>());
     let coded: usize = packets.iter().map(|packet| packet.stats.len()).sum();
     assert_eq!(coded, count as usize);
-    let expected = recons.lock().unwrap().values().flatten().copied().collect();
     let units = packets.into_iter().map(|packet| packet.data).collect();
-    (units, expected)
+    (units, recons.into_values().flatten().collect())
 }
 
 /// `(preset, keyint, frames, width, height, bit depth)`: presets 9, 7 and 8

@@ -505,25 +505,9 @@ pub(super) fn encoder_packets(
     frames: u32,
     frame: fn(&Config, u32) -> SourceFrame,
 ) -> (Vec<Packet>, Vec<u8>) {
-    let recons = Arc::default();
-    let coder = Recording {
-        coder: IntraFrameCoder::new(config).unwrap(),
-        bit_depth: config.bit_depth,
-        recons: Arc::clone(&recons),
-    };
-    let mut encoder = Encoder::with_coder(config.clone(), Box::new(coder)).unwrap();
-    let mut packets = Vec::new();
-    for index in (0..frames).map(Some).chain([None]) {
-        match index {
-            Some(index) => encoder.send_frame(frame(config, index)).unwrap(),
-            None => encoder.flush().unwrap(),
-        }
-        while let Some(packet) = encoder.receive_packet().unwrap() {
-            packets.push(packet);
-        }
-    }
-    let expected = recons.lock().unwrap().values().flatten().copied().collect();
-    (packets, expected)
+    let frames = (0..frames).map(|index| frame(config, index));
+    let (packets, recons) = encode_layers(config, frames);
+    (packets, recons.into_values().flatten().collect())
 }
 
 /// With `implicit_output` a stream of 11 frames, which ends inside its second

@@ -308,6 +308,19 @@ impl FrameCoder for LayeredRecording {
     fn set_decision_trace(&mut self, spec: Option<crate::trace::FrameSpec>) {
         self.coder.set_decision_trace(spec);
     }
+
+    fn set_sequence_start(&mut self, next_frame: u64, display_index: u64) {
+        self.coder.set_sequence_start(next_frame, display_index);
+    }
+
+    fn emit_bridges(
+        &mut self,
+        plan: &mut GopFrame,
+        target: splot_core::headers::frame::FrameSize,
+        protected_slots: u32,
+    ) -> Result<Vec<u8>> {
+        self.coder.emit_bridges(plan, target, protected_slots)
+    }
 }
 
 pub(crate) fn encode_layers(

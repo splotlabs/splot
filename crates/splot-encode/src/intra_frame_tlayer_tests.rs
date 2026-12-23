@@ -455,29 +455,16 @@ fn explicit_output_temporal_layers_combine_with_switch_repeat_and_short_streams(
     .into_iter()
     .map(|(f, v)| (f.to_owned(), v.to_owned()))
     .collect();
-    let rep_recons: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<u64, Vec<u8>>>> =
-        std::sync::Arc::default();
-    let rep_coder = Recording {
-        coder: IntraFrameCoder::new(&rep_cfg).unwrap(),
-        bit_depth: rep_cfg.bit_depth,
-        recons: std::sync::Arc::clone(&rep_recons),
-    };
-    let mut rep_enc = Encoder::with_coder(rep_cfg.clone(), Box::new(rep_coder)).unwrap();
-    let mut rep_packets = Vec::new();
-    for i in 0..20u32 {
+    let rep_sources = (0..20u32).map(|i| {
         let planes = panning_frame(&rep_cfg, i / 2).planes().clone();
-        let src = SourceFrame::new(&rep_cfg, u64::from(i), planes).unwrap();
-        rep_enc.send_frame(src).unwrap();
-        rep_packets.extend(core::iter::from_fn(|| rep_enc.receive_packet().unwrap()));
-    }
-    rep_enc.flush().unwrap();
-    rep_packets.extend(core::iter::from_fn(|| rep_enc.receive_packet().unwrap()));
+        SourceFrame::new(&rep_cfg, u64::from(i), planes).unwrap()
+    });
+    let (rep_packets, rep_recons) = encode_layers(&rep_cfg, rep_sources);
     assert_eq!(rep_packets.len(), 20);
     assert_repacked_tus_conform(&rep_packets, 2);
-    let rep_map = rep_recons.lock().unwrap();
     let mut rep_expected = Vec::new();
     for i in 0..20u64 {
-        let (_, frame) = rep_map.range(..=i).next_back().unwrap();
+        let (_, frame) = rep_recons.range(..=(i, 0)).next_back().unwrap();
         rep_expected.extend_from_slice(frame);
     }
     let rep_units: Vec<u8> = rep_packets
@@ -639,30 +626,17 @@ fn wide_order_hint_keyint_above_255_decodes_with_temporal_layers_and_ras() {
     .into_iter()
     .map(|(f, v)| (f.to_owned(), v.to_owned()))
     .collect();
-    let rep_recons: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<u64, Vec<u8>>>> =
-        std::sync::Arc::default();
-    let rep_coder = Recording {
-        coder: IntraFrameCoder::new(&rep_cfg).unwrap(),
-        bit_depth: rep_cfg.bit_depth,
-        recons: std::sync::Arc::clone(&rep_recons),
-    };
-    let mut rep_enc = Encoder::with_coder(rep_cfg.clone(), Box::new(rep_coder)).unwrap();
-    let mut rep_packets = Vec::new();
-    for i in 0..170u32 {
+    let rep_sources = (0..170u32).map(|i| {
         let idx = if i % 3 == 2 { i - 1 } else { i };
         let planes = panning_frame(&rep_cfg, idx % 16).planes().clone();
-        let src = SourceFrame::new(&rep_cfg, u64::from(i), planes).unwrap();
-        rep_enc.send_frame(src).unwrap();
-        rep_packets.extend(core::iter::from_fn(|| rep_enc.receive_packet().unwrap()));
-    }
-    rep_enc.flush().unwrap();
-    rep_packets.extend(core::iter::from_fn(|| rep_enc.receive_packet().unwrap()));
+        SourceFrame::new(&rep_cfg, u64::from(i), planes).unwrap()
+    });
+    let (rep_packets, rep_recons) = encode_layers(&rep_cfg, rep_sources);
     assert_eq!(rep_packets.len(), 170);
     assert_repacked_tus_conform(&rep_packets, 2);
-    let rep_map = rep_recons.lock().unwrap();
     let mut rep_expected = Vec::new();
     for i in 0..170u64 {
-        let (_, frame) = rep_map.range(..=i).next_back().unwrap();
+        let (_, frame) = rep_recons.range(..=(i, 0)).next_back().unwrap();
         rep_expected.extend_from_slice(frame);
     }
     let rep_tlayers = output_tlayers(&rep_packets);
