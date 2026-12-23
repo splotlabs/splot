@@ -1323,7 +1323,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                     .syntax
                     .inter_chroma_tx_type(leaf, &blocks[..index], &tx)?;
             }
-            let (tx_type, _, _) = if tx.plane == 0 {
+            let (tx_type, ist, _) = if tx.plane == 0 {
                 self.code_luma_into(coder, &tx, &mut levels[index])?
             } else {
                 code_as_into(self.syntax, coder, &tx, &mut levels[index])?
@@ -1332,7 +1332,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             if tx.plane == 0 && tx_type != TxType::DctDct {
                 any_non_dct_luma = true;
             }
-            tx.tx_type = tx_type;
+            (tx.tx_type, tx.ist) = (tx_type, ist);
             blocks[index] = tx;
             let eob = if levels[index].is_empty() {
                 0

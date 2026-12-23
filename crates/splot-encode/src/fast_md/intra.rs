@@ -164,8 +164,7 @@ pub(super) fn choose_intra_leaf(
         && let Some(candidates) = screen_cands
     {
         if leaf.has_chroma() {
-            plain.modes.uv_mode =
-                best_chroma_mode(syntax, coder, leaf, plain.modes, fast_intra, samples)?;
+            plain.modes.uv_mode = best_chroma_mode(syntax, coder, leaf, plain.modes, fast_intra)?;
         }
         *candidates = ([choice, plain, LeafChoice::DC], 2);
     }
