@@ -264,7 +264,8 @@ pub struct PresetParams {
     /// Compound candidates of an inter leaf that get a full RD trial, best
     /// prediction SATD first; skip-mode candidates are tried besides them.
     /// `0` codes neither compound nor skip-mode blocks. At least `1` in
-    /// every row.
+    /// every row. `fast_md` 2 has no trial: above `1` it also ranks the
+    /// compounds of searched vectors.
     pub compound_candidates: u8,
     /// References whose pairs the compound search takes, closest first by
     /// the § 7.7 ranking, `1..=7` (`REFS_PER_FRAME`, § 3). `3` in every
@@ -1907,7 +1908,7 @@ preset_table! {
         "Largest qindex that allows eighth-pel vectors. Requires subpel_depth of 3. Zero disables eighth-pel vectors."
         eighth_pel_max_qindex: [  128,   128,   128,     0,   128,   128,   128,     0,     0,     0,     0],
         "Number of compound candidates to test with full rate-distortion trials. Zero also disables skip-mode blocks."
-        compound_candidates:   [    8,     6,     6,     4,     4,     4,     4,     2,     1,     1,     1],
+        compound_candidates:   [    8,     6,     6,     4,     4,     4,     4,     2,     2,     2,     1],
         "Number of closest references to use in compound pairs." [1, 7]
         compound_refs:         [    3,     3,     3,     3,     3,     3,     3,     3,     3,     3,     3],
         "Number of joint motion-vector difference scales to test." [1, 5]

@@ -4,13 +4,19 @@
 //! Unit, determinism, loop-filter skip, empty-level, and decoder-oracle tests
 //! for `PresetParams::fast_md`.
 
+use crate::encoder_syntax::{CompoundMode, InterPrediction};
 use crate::lookahead::Lookahead;
 use crate::preset::PresetContext;
 use crate::test_support::{
     all_filters_config, assert_same_samples, avm_decode, avm_decoder, decode, encode_base_layer,
     encode_units, moving_frames,
 };
-use crate::{BitDepth, Config, PixelFormat, Preset, RateControlMode, SourceFrame, TileLayout};
+use crate::trace::{
+    CommittedData, DecisionEvent, DecisionKind, DecisionTraceRequest, LeafPrediction,
+};
+use crate::{
+    BitDepth, Config, Encoder, PixelFormat, Preset, RateControlMode, SourceFrame, TileLayout,
+};
 
 fn fast_md_config(
     bit_depth: BitDepth,
@@ -889,4 +895,68 @@ fn fast_md_level2_base_frame_searches_its_second_past_reference() {
         4 * uncovered < 3 * control,
         "{uncovered} bytes with the texture in frame 0, {control} without it"
     );
+}
+
+/// New noise in every frame makes the mean of two references a better
+/// prediction than one reference. Preset 10 has `tip` 0 and
+/// `compound_candidates` 1. Level 2 tries references 0 to 2, so a `NEARMV` of
+/// a later one is TIP.
+#[test]
+fn fast_md_level2_codes_tip_second_skip_mode_and_searched_compounds() {
+    for (preset, has_all) in [(9, true), (10, false)] {
+        let mut cfg = Config::new(192, 128);
+        cfg.preset = Preset::new(preset).unwrap();
+        cfg.rate_control = RateControlMode::ConstantQp { qp: 140 };
+        cfg.preset_overrides = ["fast_filter_search=0", "mini_gop_size=4"]
+            .iter()
+            .filter_map(|item| item.split_once('='))
+            .map(|(field, value)| (field.to_owned(), value.to_owned()))
+            .collect();
+        let mut encoder = Encoder::new(cfg.clone()).unwrap();
+        encoder.start_decision_trace(
+            DecisionTraceRequest::new(0..9, usize::MAX, usize::MAX)
+                .with_kind(DecisionKind::CommittedBlocks),
+        );
+        let mut seed = 1u32;
+        for pts in 0..9 {
+            let texture = crate::lookahead::tests::frame(&cfg, pts, 2 * pts as usize, 0);
+            let planes = texture.samples().map(|mut plane| {
+                for sample in &mut plane {
+                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                    *sample += (seed >> 16) as u16 % 60;
+                }
+                plane
+            });
+            let frame = SourceFrame::new(&cfg, pts, planes).unwrap();
+            encoder.send_frame(frame).unwrap();
+        }
+        encoder.flush().unwrap();
+        while encoder.receive_packet().unwrap().is_some() {}
+        let [mut skip, mut tip, mut compound] = [0; 3];
+        for event in encoder.take_decision_trace().unwrap().events {
+            if let DecisionEvent::Committed(node) = event
+                && let CommittedData::Block(leaf) = node.data
+                && let LeafPrediction::Inter(prediction) = leaf.prediction
+            {
+                match prediction {
+                    InterPrediction::SkipMode { drl: 1 } => skip += 1,
+                    InterPrediction::Single(modes) if modes.ref_frame > 2 => tip += 1,
+                    InterPrediction::Compound(modes)
+                        if !matches!(
+                            modes.mode,
+                            CompoundMode::NearNear | CompoundMode::GlobalGlobal
+                        ) =>
+                    {
+                        compound += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(
+            [skip > 0, tip > 0, compound > 0],
+            [true, has_all, has_all],
+            "preset {preset}: {skip} SKIPMODE, {tip} TIP, {compound} compound"
+        );
+    }
 }
