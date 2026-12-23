@@ -66,9 +66,7 @@ use fearless_simd::{
     Bytes as _, Simd, SimdBase as _, SimdCombine as _, SimdFrom as _, SimdNarrow as _,
     SimdWiden as _,
 };
-use fearless_simd::{
-    i16x8, i32x4, i32x8, u8x16, u8x32, u16x8, u16x16, u16x32, u32x4, u32x8, u64x2,
-};
+use fearless_simd::{i16x8, i32x4, i32x8, u8x16, u16x8, u16x16, u16x32, u32x4, u32x8, u64x2};
 pub(crate) use forward_transform::{ForwardTransform2d, forward_lossless_4x4};
 pub(crate) use quantize::Quantizer;
 use splot_recon::{ReconSample, SecondaryTransformLayout};
@@ -269,16 +267,6 @@ where
 #[inline(always)]
 fn load_last_u8x16<S: Simd>(simd: S, row: &[u8]) -> u8x16<S> {
     load_last_128(simd, row, pack_top_u8_16)
-}
-
-/// Loads the final 32 bytes of `row` in registers (zero-padded below when shorter).
-#[expect(
-    clippy::inline_always,
-    reason = "keeps the load in the caller's target-feature scope"
-)]
-#[inline(always)]
-fn load_last_u8x32<S: Simd>(simd: S, row: &[u8]) -> u8x32<S> {
-    load_last_256::<_, u8x16<_>, _, _, 16, 32>(simd, row, pack_top_u8_16)
 }
 
 /// Loads the final 8 `u16` values of `row` in registers (zero-padded below when shorter).
@@ -919,10 +907,6 @@ define_encoder_kernels! {
     fn keep_best(sads: &[[u32; motion::WAYS]], mv: [i16; 2], best: &mut [motion::Motion])
         => (motion::keep_best_scalar, motion::keep_best_simd);
 
-    /// One row of a plane halved by 2x2 means ([`motion::downscale_row_simd`]).
-    fn downscale_row(top: &[u8], bottom: &[u8], out: &mut [u8])
-        => (motion::downscale_row_scalar, motion::downscale_row_simd);
-
     /// The weight of each 16x16 quadrant of a temporal-filter neighbour
     /// ([`temporal_filter::weights_simd`]).
     fn tf_weights(
@@ -1025,7 +1009,6 @@ mod tail_tests {
         dispatch!(Level::baseline(), simd => {
             for len in 0..=32 {
                 assert_eq!(<[u8; 16]>::from(load_last_u8x16(simd, &u8s[..len])), expected(&u8s[..len]));
-                assert_eq!(<[u8; 32]>::from(load_last_u8x32(simd, &u8s[..len])), expected(&u8s[..len]));
                 assert_eq!(<[i16; 16]>::from(load_last_i16x16(simd, &i16s[..len])), expected(&i16s[..len]));
                 assert_eq!(<[u16; 16]>::from(load_last_u16x16(simd, &u16s[..len])), expected(&u16s[..len]));
                 assert_eq!(<[u16; 16]>::from(load_last16(simd, &u16s[..len])), expected(&u16s[..len]));
