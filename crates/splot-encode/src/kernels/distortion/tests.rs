@@ -232,6 +232,7 @@ fn row_sse_matches_scalar_at_every_tail_length() {
             for (a, b) in [(&a, &b), (&b, &a)] {
                 check_rows(a, b);
                 check_rows(&bytes(a), b);
+                check_rows(a, &bytes(b));
                 check_rows(&bytes(a), &bytes(b));
             }
         }
