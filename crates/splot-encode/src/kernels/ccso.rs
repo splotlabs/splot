@@ -7,12 +7,16 @@
 //! accumulates `source - filtered` and a sample count. Coarser band and edge
 //! classes are sums of these classes.
 //!
-//! The SIMD form classifies 16 samples at a time in `u16` lanes, as the
-//! decoder does, and adds the lanes to their classes in lane order.
+//! The SIMD form classifies 16 samples at a time in `i16` lanes and adds them
+//! to their classes one by one. Neighbours often share a class, so they add to
+//! different sums of it: an addition would wait for the one before.
 
-use fearless_simd::{Bytes as _, Select, Simd, SimdBase as _, i16x8, i16x16, u16x16, u64x2};
+use fearless_simd::{
+    Select as _, Simd, SimdBase as _, SimdInt as _, SimdWiden as _, i16x16, u16x16,
+};
+use splot_recon::ReconSample;
 
-use super::{load_last_u16x8, load_last_u16x16};
+use super::load_last16;
 
 /// Edge classes of one tap (`CCSO_INPUT_INTERVAL`).
 pub(crate) const EDGE_CLASSES: usize = 3;
@@ -27,6 +31,8 @@ pub(crate) const BO_BANDS: usize = 64;
 pub(crate) const BO_CLASSES: usize = EDGE_CLASSES * EDGE_CLASSES * BO_BANDS;
 
 const LANES: usize = 16;
+/// Sums of each class, which consecutive samples take in turn.
+const WAYS: usize = 4;
 
 /// Per-class sums of `source - filtered` and sample counts over `N` classes:
 /// `N / (EDGE_CLASSES * EDGE_CLASSES)` bands, a power of two.
@@ -36,13 +42,11 @@ pub(crate) struct CcsoStats<const N: usize = CLASSES> {
     pub(crate) count: [u32; N],
 }
 
-impl<const N: usize> Default for CcsoStats<N> {
-    fn default() -> Self {
-        Self {
-            sum: [0; N],
-            count: [0; N],
-        }
-    }
+/// Accumulates [`CcsoStats`] of at most `2^20` samples.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CcsoAccumulator<const N: usize = CLASSES> {
+    /// `sum(2^31 + source - filtered)`.
+    sums: [[u64; WAYS]; N],
 }
 
 /// The band count of a table of `classes` classes.
@@ -50,22 +54,30 @@ const fn bands(classes: usize) -> usize {
     classes / (EDGE_CLASSES * EDGE_CLASSES)
 }
 
-/// One row of samples: the deblocked luma centre and taps of each sample, and
-/// the source and filtered samples. The shortest slice sets the length.
+/// One row of samples below `2^15`: the deblocked luma centre and taps of each
+/// sample, and the source and filtered samples. The shortest slice sets the
+/// length.
 #[derive(Clone, Copy)]
-pub(crate) struct CcsoRow<'a> {
-    pub(crate) center: &'a [u16],
-    pub(crate) tap0: &'a [u16],
-    pub(crate) tap1: &'a [u16],
-    pub(crate) source: &'a [u16],
-    pub(crate) filtered: &'a [u16],
+pub(crate) struct CcsoRow<'a, T> {
+    pub(crate) center: &'a [T],
+    pub(crate) tap0: &'a [T],
+    pub(crate) tap1: &'a [T],
+    pub(crate) source: &'a [T],
+    pub(crate) filtered: &'a [T],
 }
 
-impl CcsoRow<'_> {
-    fn len(&self) -> usize {
-        [self.tap0, self.tap1, self.source, self.filtered]
-            .iter()
-            .fold(self.center.len(), |len, row| len.min(row.len()))
+impl<'a, T> CcsoRow<'a, T> {
+    /// The five rows in the order of the fields, cut to one length.
+    fn rows(&self) -> [&'a [T]; 5] {
+        let rows = [
+            self.center,
+            self.tap0,
+            self.tap1,
+            self.source,
+            self.filtered,
+        ];
+        let len = rows.iter().fold(usize::MAX, |len, row| len.min(row.len()));
+        rows.map(|row| &row[..len])
     }
 }
 
@@ -90,173 +102,98 @@ fn class_of<const N: usize>(
         + usize::from(center >> band_shift) % bands(N)
 }
 
-/// Accumulates samples `range` of `row` one at a time.
+/// The scalar reference of [`CcsoAccumulator`].
 #[cfg(test)]
-fn accumulate_samples<const N: usize>(
-    row: CcsoRow<'_>,
-    range: core::ops::Range<usize>,
+pub(crate) fn accumulate_scalar<T: ReconSample, const N: usize>(
+    row: CcsoRow<'_, T>,
     quant_step: u16,
     band_shift: u32,
     stats: &mut CcsoStats<N>,
 ) {
-    for x in range {
-        let class = class_of::<N>(
-            row.center[x],
-            [row.tap0[x], row.tap1[x]],
-            quant_step,
-            band_shift,
-        );
-        stats.sum[class] += i64::from(row.source[x]) - i64::from(row.filtered[x]);
+    let rows = row.rows();
+    for x in 0..rows[0].len() {
+        let [center, tap0, tap1, source, filtered] = rows.map(|row| row[x].to_u16());
+        let class = class_of::<N>(center, [tap0, tap1], quant_step, band_shift);
+        stats.sum[class] += i64::from(source) - i64::from(filtered);
         stats.count[class] += 1;
     }
 }
 
-/// The scalar reference of [`accumulate_simd`].
-#[cfg(test)]
-pub(crate) fn accumulate_scalar<const N: usize>(
-    row: CcsoRow<'_>,
-    quant_step: u16,
-    band_shift: u32,
-    stats: &mut CcsoStats<N>,
-) {
-    accumulate_samples(row, 0..row.len(), quant_step, band_shift, stats);
-}
-
-/// Accumulates `row` into `stats`; `band_shift` is `BitDepth` minus the
-/// base 2 logarithm of the band count of `N`.
-pub(crate) fn accumulate_simd<const N: usize>(
-    row: CcsoRow<'_>,
-    quant_step: u16,
-    band_shift: u32,
-    stats: &mut CcsoStats<N>,
-) {
-    super::encode_simd!(simd => {
-        accumulate_kernel(simd, row, quant_step, band_shift, stats);
-    });
-}
-
-/// [`accumulate_simd`] in groups of 16 samples. A final group adds only the
-/// lanes no earlier group took.
-#[inline]
-fn accumulate_kernel<S: Simd, const N: usize>(
-    simd: S,
-    row: CcsoRow<'_>,
-    quant_step: u16,
-    band_shift: u32,
-    stats: &mut CcsoStats<N>,
-) {
-    let len = row.len();
-    let mut x = 0;
-    while x + LANES <= len {
-        let taps = [
-            u16x16::from_slice(simd, &row.tap0[x..x + LANES]),
-            u16x16::from_slice(simd, &row.tap1[x..x + LANES]),
-        ];
-        let class = classes::<S, _, N>(
-            simd,
-            u16x16::from_slice(simd, &row.center[x..x + LANES]),
-            taps,
-            quant_step,
-            band_shift,
-        );
-        let diffs: [i16; LANES] = (u16x16::from_slice(simd, &row.source[x..x + LANES])
-            - u16x16::from_slice(simd, &row.filtered[x..x + LANES]))
-        .bitcast::<i16x16<S>>()
-        .into();
-        for (&class, diff) in class.iter().zip(diffs) {
-            stats.sum[usize::from(class)] += i64::from(diff);
-            stats.count[usize::from(class)] += 1;
+impl<const N: usize> CcsoAccumulator<N> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            sums: [[0; WAYS]; N],
         }
-        x += LANES;
     }
-    let fresh = len % LANES;
-    if fresh == 0 {
-        return;
-    }
-    if len <= 8 {
-        let center = load_last_u16x8(simd, &row.center[..len]);
-        let taps = [
-            load_last_u16x8(simd, &row.tap0[..len]),
-            load_last_u16x8(simd, &row.tap1[..len]),
-        ];
-        let words: [u64; 2] = classes::<S, _, N>(simd, center, taps, quant_step, band_shift)
-            .bitcast::<u64x2<S>>()
-            .into();
-        let diffs: [i16; 8] = (load_last_u16x8(simd, &row.source[..len])
-            - load_last_u16x8(simd, &row.filtered[..len]))
-        .bitcast::<i16x8<S>>()
-        .into();
-        let start = 8 - len;
-        for (i, &diff) in diffs[start..].iter().enumerate() {
-            let lane = start + i;
-            let word = if lane < 4 { words[0] } else { words[1] };
-            let class = usize::from((word >> ((lane & 3) * 16)) as u16);
-            stats.sum[class] += i64::from(diff);
-            stats.count[class] += 1;
+
+    pub(crate) fn stats(&self) -> CcsoStats<N> {
+        let sums = self.sums.map(|ways| ways.iter().sum::<u64>());
+        let count = sums.map(|sum| ((sum + (1 << 30)) >> 31) as u32);
+        CcsoStats {
+            sum: core::array::from_fn(|i| sums[i] as i64 - (i64::from(count[i]) << 31)),
+            count,
         }
-        return;
     }
-    let (center, tap0, tap1, diffs) = if len >= LANES {
-        let at = len - LANES;
-        (
-            u16x16::from_slice(simd, &row.center[at..len]),
-            u16x16::from_slice(simd, &row.tap0[at..len]),
-            u16x16::from_slice(simd, &row.tap1[at..len]),
-            (u16x16::from_slice(simd, &row.source[at..len])
-                - u16x16::from_slice(simd, &row.filtered[at..len]))
-            .bitcast::<i16x16<S>>(),
-        )
-    } else {
-        (
-            load_last_u16x16(simd, &row.center[..len]),
-            load_last_u16x16(simd, &row.tap0[..len]),
-            load_last_u16x16(simd, &row.tap1[..len]),
-            (load_last_u16x16(simd, &row.source[..len])
-                - load_last_u16x16(simd, &row.filtered[..len]))
-            .bitcast::<i16x16<S>>(),
-        )
-    };
-    let class = classes::<S, _, N>(simd, center, [tap0, tap1], quant_step, band_shift);
-    let diffs: [i16; LANES] = diffs.into();
-    for (&class, &diff) in class.as_array()[LANES - fresh..]
-        .iter()
-        .zip(&diffs[LANES - fresh..])
-    {
-        let class = usize::from(class);
-        stats.sum[class] += i64::from(diff);
-        stats.count[class] += 1;
+
+    /// Adds the samples of `row`; `band_shift` is `BitDepth` minus the base 2
+    /// logarithm of the band count of `N`.
+    pub(crate) fn add<T: ReconSample>(
+        &mut self,
+        row: CcsoRow<'_, T>,
+        quant_step: u16,
+        band_shift: u32,
+    ) {
+        let rows = row.rows();
+        let (groups, fresh) = (rows[0].len() / LANES, rows[0].len() % LANES);
+        super::encode_simd!(simd => {
+            let ways = u16x16::load_array(simd, core::array::from_fn(|i| (i % WAYS) as u16));
+            let sums = self.sums.as_flattened_mut();
+            // Adds the lanes from `first` on.
+            let mut add = {
+                #[inline(always)]
+                |[center, tap0, tap1, source, filtered]: [u16x16<_>; 5], first: usize| {
+                    let class = classes::<_, N>(simd, center, [tap0, tap1], quant_step, band_shift);
+                    let slots: [u16; LANES] = (class * WAYS as u16 + ways).into();
+                    let (lo, hi) = (source - filtered).cast_signed().widen();
+                    let biased = [lo, hi].map(|diff| <[u32; 8]>::from((diff + i32::MIN).cast_unsigned()));
+                    for (&slot, &biased) in slots[first..].iter().zip(&biased.as_flattened()[first..]) {
+                        sums[usize::from(slot)] += u64::from(biased);
+                    }
+                }
+            };
+            let chunks = rows.map(#[inline(always)] |row| &row.as_chunks::<LANES>().0[..groups]);
+            for x in 0..groups {
+                add(chunks.map(#[inline(always)] |row| T::lanes(simd, &row[x])), 0);
+            }
+            if fresh != 0 {
+                add(rows.map(#[inline(always)] |row| load_last16(simd, row)), LANES - fresh);
+            }
+        });
     }
 }
 
 /// The § 7.19.1 class of each lane of `center` and its taps.
-#[expect(
-    clippy::inline_always,
-    reason = "the loop and the final group call it; out of line it loses the target features"
-)]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
-fn classes<S, V, const N: usize>(
+fn classes<S: Simd, const N: usize>(
     simd: S,
-    center: V,
-    taps: [V; 2],
+    center: u16x16<S>,
+    taps: [u16x16<S>; 2],
     quant_step: u16,
     band_shift: u32,
-) -> V
-where
-    S: Simd,
-    V: fearless_simd::SimdInt<S, Element = u16>
-        + core::ops::Shr<u32, Output = V>
-        + core::ops::BitAnd<u16, Output = V>
-        + core::ops::Mul<u16, Output = V>,
-    V::Mask: Select<V>,
-{
-    let q = V::splat(simd, quant_step);
-    let (one, zero) = (V::splat(simd, 1), V::splat(simd, 0));
-    let classify = |tap: V| {
-        tap.saturating_add(q).simd_ge(center).select(one, zero)
-            + tap.simd_gt(center.saturating_add(q)).select(one, zero)
-    };
-    let band = (center >> band_shift) & (bands(N) as u16 - 1);
-    (classify(taps[0]) * EDGE_CLASSES as u16 + classify(taps[1])) * bands(N) as u16 + band
+) -> u16x16<S> {
+    let (one, zero) = (i16x16::splat(simd, 1), i16x16::splat(simd, 0));
+    let [score0, score1] = taps.map(
+        #[inline(always)]
+        |tap| {
+            let diff = (tap - center).cast_signed();
+            let above = diff.simd_gt(quant_step as i16).select(one, zero);
+            let below = diff.simd_lt(-(quant_step as i16)).select(one, zero);
+            above + one - below
+        },
+    );
+    let edge = (score0 * EDGE_CLASSES as i16 + score1).cast_unsigned();
+    edge * bands(N) as u16 + ((center >> band_shift) & (bands(N) as u16 - 1))
 }
 
 #[cfg(test)]
@@ -265,57 +202,66 @@ mod tests {
     use crate::kernels::{tail_lengths, test_samples};
     use proptest::prelude::*;
 
-    fn case() -> impl Strategy<Value = (Vec<[u16; 5]>, u16, u32)> {
-        (8u32..=12).prop_flat_map(|bits| {
-            let max = (1u16 << bits) - 1;
-            (
-                proptest::collection::vec(
-                    (0..=max, 0..=max, 0..=max, 0..=max, 0..=max)
-                        .prop_map(|(a, b, c, d, e)| [a, b, c, d, e]),
-                    0..80,
-                ),
-                prop_oneof![Just(0u16), Just(8), Just(16), Just(48), Just(256)],
-                Just(bits - 3),
-            )
-        })
+    /// The SIMD and scalar forms agree on the samples of `planes`, whose
+    /// values fit `T`, at every band count of § 5.18.7.12.
+    fn check<T: ReconSample>(planes: &[Vec<u16>; 5], quant_step: u16) {
+        let planes = planes.each_ref().map(|plane| -> Vec<T> {
+            plane.iter().map(|&x| T::try_from_u16(x).unwrap()).collect()
+        });
+        let [center, tap0, tap1, source, filtered] = planes.each_ref().map(Vec::as_slice);
+        let row = CcsoRow {
+            center,
+            tap0,
+            tap1,
+            source,
+            filtered,
+        };
+        check_classes::<T, 9>(row, quant_step);
+        check_classes::<T, 18>(row, quant_step);
+        check_classes::<T, 36>(row, quant_step);
+        check_classes::<T, CLASSES>(row, quant_step);
+        check_classes::<T, 144>(row, quant_step);
+        check_classes::<T, 288>(row, quant_step);
+        check_classes::<T, BO_CLASSES>(row, quant_step);
     }
 
-    /// The SIMD and scalar forms agree at `N` classes, `bits`-bit samples.
-    fn check<const N: usize>(
-        row: CcsoRow<'_>,
-        quant_step: u16,
-        bits: u32,
-    ) -> Result<(), TestCaseError> {
+    fn check_classes<T: ReconSample, const N: usize>(row: CcsoRow<'_, T>, quant_step: u16) {
+        let bits = if T::MAX_VALUE == 255 { 8 } else { 10 };
         let band_shift = bits - bands(N).trailing_zeros();
-        let (mut scalar, mut simd) = (CcsoStats::<N>::default(), CcsoStats::<N>::default());
-        accumulate_scalar(row, quant_step, band_shift, &mut scalar);
-        accumulate_simd(row, quant_step, band_shift, &mut simd);
-        prop_assert_eq!(&scalar, &simd);
-        prop_assert_eq!(scalar.count.iter().sum::<u32>() as usize, row.len());
-        Ok(())
+        let mut expected = CcsoStats {
+            sum: [0; N],
+            count: [0; N],
+        };
+        let mut accumulator = CcsoAccumulator::new();
+        for _ in 0..2 {
+            accumulate_scalar(row, quant_step, band_shift, &mut expected);
+            accumulator.add(row, quant_step, band_shift);
+        }
+        let len = row.rows()[0].len();
+        assert_eq!(accumulator.stats(), expected, "{N} classes, {len} samples");
     }
 
     proptest! {
-        /// Every band count of § 5.18.7.12, 1 to 64.
         #[test]
-        fn simd_matches_scalar((samples, quant_step, band_shift) in case()) {
-            let column = |i: usize| samples.iter().map(|s| s[i]).collect::<Vec<_>>();
-            let planes: Vec<Vec<u16>> = (0..5).map(column).collect();
-            let row = CcsoRow {
-                center: &planes[0],
-                tap0: &planes[1],
-                tap1: &planes[2],
-                source: &planes[3],
-                filtered: &planes[4],
-            };
-            let bits = band_shift + 3;
-            check::<9>(row, quant_step, bits)?;
-            check::<18>(row, quant_step, bits)?;
-            check::<36>(row, quant_step, bits)?;
-            check::<CLASSES>(row, quant_step, bits)?;
-            check::<144>(row, quant_step, bits)?;
-            check::<288>(row, quant_step, bits)?;
-            check::<BO_CLASSES>(row, quant_step, bits)?;
+        fn simd_matches_scalar(
+            seed in any::<u32>(),
+            len in 0usize..80,
+            quant_step in prop_oneof![Just(0u16), Just(8), Just(16), Just(48), Just(256)],
+        ) {
+            let planes = |bits| core::array::from_fn(|i| test_samples(len, bits, seed ^ i as u32));
+            check::<u8>(&planes(8), quant_step);
+            check::<u16>(&planes(10), quant_step);
+        }
+    }
+
+    #[test]
+    fn simd_matches_scalar_at_every_tail_length() {
+        for len in tail_lengths(LANES) {
+            let planes = |bits| core::array::from_fn(|i| test_samples(len + i, bits, i as u32));
+            for quant_step in [0, 16] {
+                check::<u8>(&planes(8), quant_step);
+                check::<u16>(&planes(10), quant_step);
+            }
         }
     }
 
@@ -323,41 +269,44 @@ mod tests {
     /// and 0, and the band is the top three bits of the centre.
     #[test]
     fn classes_follow_the_decoder_score() {
-        let center = [512u16; 3];
         let row = CcsoRow {
-            center: &center,
-            tap0: &[530, 512, 490],
-            tap1: &[512, 400, 600],
-            source: &[10, 20, 30],
-            filtered: &[4, 25, 30],
+            center: &[512u16; 5],
+            tap0: &[530, 512, 490, 528, 496],
+            tap1: &[512, 400, 600, 529, 495],
+            source: &[10, 20, 30, 7, 9],
+            filtered: &[4, 25, 30, 0, 0],
         };
-        let mut stats = CcsoStats::<CLASSES>::default();
-        accumulate_simd(row, 16, 7, &mut stats);
+        let mut accumulator = CcsoAccumulator::<CLASSES>::new();
+        accumulator.add(row, 16, 7);
+        let stats = accumulator.stats();
         let class = |cls0: usize, cls1: usize| (cls0 * EDGE_CLASSES + cls1) * BANDS + 4;
         assert_eq!(stats.sum[class(2, 1)], 6);
-        assert_eq!(stats.sum[class(1, 0)], -5);
+        assert_eq!(stats.sum[class(1, 0)], -5 + 9);
+        assert_eq!(stats.sum[class(1, 2)], 7);
         assert_eq!(stats.count[class(0, 2)], 1);
+        assert_eq!(stats.count.iter().sum::<u32>(), 5);
     }
 
+    /// The largest differences of one sign over the largest unit and more.
     #[test]
-    fn simd_matches_scalar_at_every_tail_length() {
-        for bits in [8, 10] {
-            for len in tail_lengths(LANES) {
-                let planes: Vec<Vec<u16>> = (0..5)
-                    .map(|seed| test_samples(len + seed as usize, bits, seed))
-                    .collect();
-                let row = CcsoRow {
-                    center: &planes[0],
-                    tap0: &planes[1],
-                    tap1: &planes[2],
-                    source: &planes[3],
-                    filtered: &planes[4],
-                };
-                for quant_step in [0, 16] {
-                    check::<CLASSES>(row, quant_step, bits).unwrap();
-                    check::<BO_CLASSES>(row, quant_step, bits).unwrap();
-                }
+    fn sums_hold_the_largest_differences() {
+        let (low, high) = ([0u16; 1024], [1023u16; 1024]);
+        for (source, filtered, diff) in [(&low, &high, -1023), (&high, &low, 1023)] {
+            let row = CcsoRow {
+                center: &low[..],
+                tap0: &low,
+                tap1: &low,
+                source,
+                filtered,
+            };
+            let mut accumulator = CcsoAccumulator::<CLASSES>::new();
+            for _ in 0..1024 {
+                accumulator.add(row, 0, 7);
             }
+            let stats = accumulator.stats();
+            let class = (EDGE_CLASSES + 1) * BANDS;
+            assert_eq!(stats.count[class], 1 << 20);
+            assert_eq!(stats.sum[class], diff << 20);
         }
     }
 }

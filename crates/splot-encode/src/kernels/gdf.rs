@@ -4,28 +4,27 @@
 //! Squared error of a GDF row at every `GdfPixScale` (§ 7.20.5).
 //!
 //! A GDF sample is `Clip1(lr + Round2Signed(err * scale, shift))`, and `err`
-//! does not depend on the scale. Clamping errors to ±4096 leaves every
-//! output unchanged. Even at scale one the correction already spans the
-//! full sample range for all supported depths. Products then fit in `i16`.
+//! does not depend on the scale. The products saturate in `i16`, which leaves
+//! every output unchanged: a saturated correction still spans the full sample
+//! range.
 
-use fearless_simd::{
-    Simd, SimdBase as _, SimdCombine as _, SimdInt as _, SimdIntWiden as _, i16x8, i16x16, u16x8,
-    u16x16, u32x8,
-};
+use fearless_simd::{Simd, SimdBase as _, SimdInt as _, i16x16, u16x16, u32x8};
+use splot_recon::ReconSample;
 
-use super::{load_last_i16x16, load_last_u16x16};
+use super::distortion::{SSE_BATCH, square_pairs, sum_pairs};
+use super::{fresh_lanes, load_last_i16x16, load_last16};
 
 const LANES: usize = 16;
 
 /// The scalar reference of [`scale_sse_simd`].
 #[cfg(test)]
-pub(crate) fn scale_sse_scalar(
-    (lr, err, src): (&[u16], &[i16], &[u16]),
+pub(crate) fn scale_sse_scalar<T: ReconSample>(
+    (lr, err, src): (&[T], &[i16], &[T]),
     (shift, max): (u32, u16),
     sums: &mut [u64; 5],
 ) {
     for x in 0..lr.len().min(err.len()).min(src.len()) {
-        let (base, target) = (i32::from(lr[x]), i64::from(src[x]));
+        let (base, target) = (i32::from(lr[x].to_u16()), i64::from(src[x].to_u16()));
         let square = |sample: i32| (i64::from(sample) - target).pow(2) as u64;
         sums[0] += square(base);
         for scale in 1..=4 {
@@ -36,85 +35,57 @@ pub(crate) fn scale_sse_scalar(
     }
 }
 
-/// Adds squared errors for off and scales 1–4 over the shortest input row.
-/// With `shift = 12 - BitDepth`, `lr` and `src` are at most `max`. Each
-/// group sum fits in `u32` since `256 * 4095² < 2³²`.
-pub(crate) fn scale_sse_simd(
-    (lr, err, src): (&[u16], &[i16], &[u16]),
+/// Adds squared errors for off and scales 1–4 over the shortest input row,
+/// with `shift = 12 - BitDepth` and `lr` and `src` at most `max`.
+pub(crate) fn scale_sse_simd<T: ReconSample>(
+    (lr, err, src): (&[T], &[i16], &[T]),
     (shift, max): (u32, u16),
     sums: &mut [u64; 5],
 ) {
-    const CHUNK: usize = 256;
     let len = lr.len().min(err.len()).min(src.len());
+    let (lr, err, src) = (&lr[..len], &err[..len], &src[..len]);
     super::encode_simd!(simd => {
-        let mut x = 0;
-        while x < len {
-            let end = (x + CHUNK).min(len);
+        let batches = lr.chunks(SSE_BATCH).zip(err.chunks(SSE_BATCH)).zip(src.chunks(SSE_BATCH));
+        for ((lr, err), src) in batches {
             let mut acc = [u32x8::splat(simd, 0); 5];
-            while x + LANES <= end {
-                add_scales(
-                    &mut acc,
-                    (
-                        u16x16::from_slice(simd, &lr[x..x + LANES]).cast_signed(),
-                        i16x16::from_slice(simd, &err[x..x + LANES]),
-                        u16x16::from_slice(simd, &src[x..x + LANES]).cast_signed(),
-                    ),
-                    (shift, max),
-                );
-                x += LANES;
+            let groups = lr.as_chunks().0.iter().zip(err.as_chunks().0).zip(src.as_chunks().0);
+            for ((lr, err), src) in groups {
+                let samples = [T::lanes(simd, lr), T::lanes(simd, src)];
+                add_scales(&mut acc, samples, i16x16::load_array_ref(simd, err), (shift, max));
             }
-            if x != end {
-                let tail = if end - x == 8 {
-                    let z = i16x8::splat(simd, 0);
-                    let load = |row: &[u16]| {
-                        u16x8::from_slice(simd, &row[x..end])
-                            .cast_signed()
-                            .combine(z)
-                    };
-                    (
-                        load(lr),
-                        i16x8::from_slice(simd, &err[x..end]).combine(z),
-                        load(src),
-                    )
-                } else {
-                    (
-                        load_last_u16x16(simd, &lr[x..end]).cast_signed(),
-                        load_last_i16x16(simd, &err[x..end]),
-                        load_last_u16x16(simd, &src[x..end]).cast_signed(),
-                    )
-                };
-                add_scales(&mut acc, tail, (shift, max));
-                x = end;
+            if !lr.len().is_multiple_of(LANES) {
+                let fresh = u16x16::load_array(simd, fresh_lanes(lr.len() % LANES));
+                let samples = [lr, src].map(
+                    #[inline(always)]
+                    |row| load_last16(simd, row) & fresh,
+                );
+                let err = load_last_i16x16(simd, err) & fresh.cast_signed();
+                add_scales(&mut acc, samples, err, (shift, max));
             }
             for (sum, acc) in sums.iter_mut().zip(acc) {
-                *sum += u64::from(acc.reduce_sum());
+                *sum += sum_pairs(acc);
             }
         }
     });
 }
 
 /// Positive scales preserve the error sign. One less than half rounds
-/// negative ties away from zero. At shift zero the bias is always zero.
-#[expect(
-    clippy::inline_always,
-    reason = "keep both calls in the SIMD target scope"
-)]
+/// negative ties away from zero.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
 fn add_scales<S: Simd>(
     acc: &mut [u32x8<S>; 5],
-    (base, e, target): (i16x16<S>, i16x16<S>, i16x16<S>),
+    [lr, src]: [u16x16<S>; 2],
+    err: i16x16<S>,
     (shift, max): (u32, u16),
 ) {
-    let squares = |d: i16x16<S>| d.pairwise_dot_product(d).cast_unsigned();
-    let e = e.clamp(-4096, 4096);
-    let half = (1i16 << shift) >> 1;
-    let bias = ((e >> 15) + half).max(0);
-    acc[0] += squares(base - target);
-    for scale in 1..=4 {
-        let value = e * scale;
-        let rounded = (value + bias) >> shift;
-        let sample = (base + rounded).clamp(0, max as i16);
-        acc[scale as usize] += squares(sample - target);
+    acc[0] += square_pairs(lr, src);
+    let (lr, half) = (lr.cast_signed(), (1i16 << shift) >> 1);
+    let mut value = ((err >> 15) + half).max(0);
+    for acc in &mut acc[1..] {
+        value = value.saturating_add(err);
+        let sample = (lr + (value >> shift)).max(0).min(max as i16);
+        *acc += square_pairs(sample.cast_unsigned(), src);
     }
 }
 
@@ -125,50 +96,79 @@ mod tests {
 
     use super::*;
 
-    /// Rows of different lengths below `2^bits` and `err` in the table range.
-    fn rows() -> impl Strategy<Value = (Vec<u16>, Vec<i16>, Vec<u16>, u32, u16)> {
-        prop_oneof![Just(8u32), Just(10), Just(12)].prop_flat_map(|bits| {
-            let max = ((1u32 << bits) - 1) as u16;
-            (
-                proptest::collection::vec(0..=max, 0..40),
-                proptest::collection::vec(-60i16..=60, 0..40),
-                proptest::collection::vec(0..=max, 0..40),
-                Just(12 - bits),
-                Just(max),
-            )
-        })
+    /// The shift and the largest sample of the depth that fills `T`.
+    fn params<T: ReconSample>() -> (u32, u16) {
+        if T::MAX_VALUE == 255 {
+            (4, 255)
+        } else {
+            (2, 1023)
+        }
+    }
+
+    /// Both forms on rows of three lengths: samples of `T` and errors of
+    /// `error_bits` bits.
+    fn check<T: ReconSample>(len: usize, error_bits: u32, seed: u32) {
+        let (shift, max) = params::<T>();
+        let samples = |len, seed| -> Vec<T> {
+            let samples = test_samples(len, 12 - shift, seed).into_iter();
+            samples.map(|x| T::try_from_u16(x).unwrap()).collect()
+        };
+        let (lr, src) = (samples(len, seed), samples(len + 2, seed ^ 3));
+        let err: Vec<_> = test_samples(len + 1, error_bits, seed ^ 2)
+            .iter()
+            .map(|&e| (e as i16).wrapping_sub((1i32 << (error_bits - 1)) as i16))
+            .collect();
+        let (mut simd, mut scalar) = ([3u64; 5], [3u64; 5]);
+        scale_sse_simd((&lr, &err, &src), (shift, max), &mut simd);
+        scale_sse_scalar((&lr, &err, &src), (shift, max), &mut scalar);
+        assert_eq!(simd, scalar, "{max}, {len} samples");
     }
 
     proptest! {
         #[test]
-        fn simd_matches_scalar((lr, err, src, shift, max) in rows()) {
-            let (mut simd, mut scalar) = ([3u64; 5], [3u64; 5]);
-            scale_sse_simd((&lr, &err, &src), (shift, max), &mut simd);
-            scale_sse_scalar((&lr, &err, &src), (shift, max), &mut scalar);
-            prop_assert_eq!(simd, scalar);
+        fn simd_matches_scalar(len in 0usize..80, error_bits in 2u32..=16, seed in any::<u32>()) {
+            check::<u8>(len, error_bits, seed);
+            check::<u16>(len, error_bits, seed);
+        }
+    }
+
+    #[test]
+    fn simd_matches_scalar_at_every_tail_length() {
+        for len in tail_lengths(LANES) {
+            for error_bits in [7, 16] {
+                check::<u8>(len, error_bits, len as u32);
+                check::<u16>(len, error_bits, len as u32);
+            }
         }
     }
 
     #[test]
     fn signed_ties_and_i16_extremes_match_scalar() {
-        for (shift, max) in [(4, 255), (2, 1023), (0, 4095)] {
-            let edges = [i16::MIN, -4097, -4096, 4096, 4097, i16::MAX];
-            for error in edges.into_iter().chain([-8, -4, -2, -1, 1, 2, 4, 8]) {
-                let rows = (&[max / 2; LANES][..], &[error; LANES][..], &[0; LANES][..]);
+        fn check<T: ReconSample>(error: i16) {
+            let (shift, max) = params::<T>();
+            let sample = |x| [T::try_from_u16(x).unwrap(); LANES];
+            for (lr, src) in [(max / 2, 0), (0, max), (max, 0)] {
+                let rows = (&sample(lr)[..], &[error; LANES][..], &sample(src)[..]);
                 let (mut simd, mut scalar) = ([0; 5], [0; 5]);
                 scale_sse_simd(rows, (shift, max), &mut simd);
                 scale_sse_scalar(rows, (shift, max), &mut scalar);
                 assert_eq!(simd, scalar, "shift={shift}, error={error}");
             }
         }
+        let edges = [i16::MIN, -8193, -8192, 8191, 8192, i16::MAX];
+        for error in edges.into_iter().chain(-9..=9) {
+            check::<u8>(error);
+            check::<u16>(error);
+        }
     }
 
     #[test]
-    fn full_scale_error_across_chunks() {
+    fn full_scale_error_across_batches() {
+        let len = SSE_BATCH + 17;
         let mut sums = [7; 5];
-        let rows = (&[4095; 513][..], &[i16::MAX; 513][..], &[0; 513][..]);
-        scale_sse_simd(rows, (0, 4095), &mut sums);
-        assert_eq!(sums, [7 + 513 * 4095u64.pow(2); 5]);
+        let (lr, err, src) = (vec![1023u16; len], vec![i16::MAX; len], vec![0; len]);
+        scale_sse_simd((&lr, &err, &src), (2, 1023), &mut sums);
+        assert_eq!(sums, [7 + len as u64 * 1023u64.pow(2); 5]);
     }
 
     /// `Round2Signed` rounds half away from zero; the GDF samples clip.
@@ -176,30 +176,11 @@ mod tests {
     fn scales_round_and_clip_like_the_decoder() {
         for (error, sample) in [(3, 129u64), (-3, 127), (2, 129), (-2, 127), (1, 128)] {
             let mut sums = [0; 5];
-            scale_sse_simd((&[128], &[error], &[0]), (4, 255), &mut sums);
+            scale_sse_simd((&[128u8], &[error], &[0]), (4, 255), &mut sums);
             assert_eq!(sums[4], sample.pow(2));
         }
         let mut sums = [0; 5];
-        scale_sse_simd((&[250; 9], &[40; 9], &[255; 9]), (4, 255), &mut sums);
+        scale_sse_simd((&[250u8; 9], &[40; 9], &[255; 9]), (4, 255), &mut sums);
         assert_eq!(sums, [9 * 25, 9 * 4, 0, 0, 0]);
-    }
-
-    #[test]
-    fn simd_matches_scalar_at_every_tail_length() {
-        for bits in [8u32, 10, 12] {
-            let max = ((1u32 << bits) - 1) as u16;
-            for len in tail_lengths(LANES).chain([255, 256, 257, 511, 512, 513]) {
-                let lr = test_samples(len, bits, 1);
-                let err: Vec<i16> = test_samples(len + 1, 16, 2)
-                    .iter()
-                    .map(|&e| e as i16)
-                    .collect();
-                let src = test_samples(len + 2, bits, 3);
-                let (mut simd, mut scalar) = ([3u64; 5], [3u64; 5]);
-                scale_sse_simd((&lr, &err, &src), (12 - bits, max), &mut simd);
-                scale_sse_scalar((&lr, &err, &src), (12 - bits, max), &mut scalar);
-                assert_eq!(simd, scalar, "{bits}-bit, {len}");
-            }
-        }
     }
 }

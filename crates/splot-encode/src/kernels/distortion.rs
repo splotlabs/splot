@@ -205,19 +205,19 @@ pub(crate) fn moments8x8<T: ReconSample>(block: &[T], stride: usize) -> (u64, u6
 }
 
 #[inline]
-fn square_pairs<S: Simd>(a: u16x16<S>, b: u16x16<S>) -> u32x8<S> {
+pub(super) fn square_pairs<S: Simd>(a: u16x16<S>, b: u16x16<S>) -> u32x8<S> {
     let d = (a - b).cast_signed();
     d.pairwise_dot_product(d).cast_unsigned()
 }
 
 #[inline]
-fn sum_pairs<S: Simd>(acc: u32x8<S>) -> u64 {
+pub(super) fn sum_pairs<S: Simd>(acc: u32x8<S>) -> u64 {
     let (a, b) = acc.widen();
     (a + b).reduce_sum()
 }
 
 /// Samples whose squares fit the `u32` lanes of one sum.
-const SSE_BATCH: usize = 32_768;
+pub(super) const SSE_BATCH: usize = 32_768;
 
 /// [`sse_row_scalar`] in 16 lanes.
 pub(super) fn sse_row_simd<A: ReconSample, B: ReconSample>(a: &[A], b: &[B]) -> u64 {
