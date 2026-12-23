@@ -536,6 +536,13 @@ fn node_key(node: PartitionNode) -> crate::tile_writer::Result<(usize, usize, us
     Ok((node.row4(), node.col4(), w, h))
 }
 
+/// The part of the lambda that prices the screen candidates of an intra frame.
+/// The inter frames after it copy its samples with their loss. At 9 frames, 12,
+/// 25 and 50 save bits on text, credits and scrolled pages; 100 loses 4% on a
+/// fast scroll.
+const INTRA_SCREEN_LAMBDA_PCT: u16 = 25;
+
+/// The candidate of `cands` with the least cost of a real trial.
 #[inline(never)]
 fn pick_screen_leaf_rd(
     syntax: &mut IntraTileSyntax,
@@ -551,6 +558,11 @@ fn pick_screen_leaf_rd(
     state.coder.candidate = true;
     state.coder.scalar = true;
     let mut best_rd: Option<(u128, LeafChoice)> = None;
+    let lambda = if syntax.inter_frame() {
+        state.lambda
+    } else {
+        state.lambda.with_scale_pct(INTRA_SCREEN_LAMBDA_PCT)
+    };
     for (idx, &cand) in cands.iter().enumerate() {
         if idx > 0 {
             syntax.restore(&start)?;
@@ -570,7 +582,7 @@ fn pick_screen_leaf_rd(
                 distortion,
                 rate: sink.bits,
             }
-            .cost(state.lambda);
+            .cost(lambda);
             if best_rd.is_none_or(|(b, _)| cost < b) {
                 best_rd = Some((cost, cand));
             }
@@ -731,12 +743,7 @@ fn choose_leaf_candidates(
         );
     }
 
-    let (choice, cost) = choose_intra_leaf(syntax, coder, lambda, inputs, leaf, samples)?;
-    if let Some((buf, len)) = screen_cands {
-        buf[0] = choice;
-        *len = 1;
-    }
-    Ok((choice, cost))
+    choose_intra_leaf(syntax, coder, lambda, inputs, leaf, samples, screen_cands)
 }
 
 /// Fast inter leaf selection: `SkipMode`, `GLOBALMV`, `NEARMV`, `NEWMV` (`ref 0`,
@@ -1377,7 +1384,7 @@ fn choose_inter_leaf(
     if let Some((_, satd, bits, choice, _)) = best {
         return Ok((choice, rd_from_satd(lambda, satd, size, bits)));
     }
-    choose_intra_leaf(syntax, coder, lambda, inputs, leaf, samples)
+    choose_intra_leaf(syntax, coder, lambda, inputs, leaf, samples, None)
 }
 
 #[inline]
