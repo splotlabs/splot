@@ -206,6 +206,47 @@ fn incomplete_mini_gops_split_into_powers_of_two() {
     assert_eq!(lens(repeats, 14, 14), [1, 13]);
 }
 
+/// No mini-GOP ends at a flash, except one of a single frame. One with repeats
+/// or up to an open-loop key frame keeps its length.
+#[test]
+fn no_mini_gop_ends_at_a_flash() {
+    let lens = |mut planner: GopPlanner, flashes: &[u64], frames: usize, window: usize| {
+        for &flash in flashes {
+            planner.force_key(flash);
+            planner.add_flash(flash);
+        }
+        let (mut lens, mut queued) = (Vec::new(), frames);
+        loop {
+            planner.set_window(window);
+            let Some(len) = planner.next_len(queued, true) else {
+                return lens;
+            };
+            planner.plan(len).unwrap();
+            lens.push(len);
+            queued -= len;
+        }
+    };
+    let planner = GopPlanner::new(NonZeroU32::new(100).unwrap(), 8);
+    for (flashes, frames, window, expected) in [
+        (&[][..], 17, 16, &[1, 8, 8][..]),
+        (&[5], 17, 16, &[1, 8, 8]),
+        (&[8], 17, 16, &[1, 4, 8, 4]),
+        (&[4, 8], 17, 16, &[1, 2, 8, 4, 2]),
+        (&[8, 16], 17, 16, &[1, 4, 8, 2, 1, 1]),
+        (&[7], 8, 16, &[1, 4, 2, 1]),
+        (&[4], 8, 16, &[1, 2, 4, 1]),
+        (&[8], 17, 8, &[1, 4, 8, 4]),
+        (&[8], 17, 4, &[1, 4, 2, 8, 2]),
+        (&[8], 10, 1, &[1, 4, 2, 1, 1, 1]),
+    ] {
+        let lens = lens(planner.clone(), flashes, frames, window);
+        assert_eq!(lens, expected, "{flashes:?} {window}");
+    }
+    let open_loop = GopPlanner::new(NonZeroU32::new(8).unwrap(), 8).with_open_loop_key(1);
+    assert_eq!(lens(open_loop, &[8], 9, 16), [1, 8]);
+    assert_eq!(lens(planner.with_sef_repeat(true), &[8], 9, 16), [1, 8]);
+}
+
 #[test]
 fn plans_ippp_with_key_frames_every_keyint() {
     let keyint = NonZeroU32::MIN.saturating_add(2);
