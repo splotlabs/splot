@@ -555,6 +555,7 @@ fn fast_zero_cache_rounding_thresholds_and_chroma_quality() {
         ("fast_filter_search".into(), "3".into()),
         ("cdef_strengths".into(), "4".into()),
         ("min_block_log2".into(), "3,3,3,4".into()),
+        ("tf_frames".into(), "0".into()),
     ]);
     let sizes = cfg.plane_sizes().unwrap();
     let frames: Vec<SourceFrame> = (0..4usize)

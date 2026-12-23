@@ -22,7 +22,7 @@ use splot_recon::BitDepth;
 
 /// Values of presets 6 to 10 that keep the tools and searches those rows give
 /// up for speed, so that a test of one tool can start from a fast row.
-const TOOL_ROWS: [(&str, [&str; 5]); 44] = [
+const TOOL_ROWS: [(&str, [&str; 5]); 60] = [
     (
         "min_block_log2",
         ["2,3,3,3", "3", "3", "3,3,4,4", "3,4,4,4"],
@@ -88,15 +88,53 @@ const TOOL_ROWS: [(&str, [&str; 5]); 44] = [
     ("light_leaf", ["255", "255", "255", "255", "2"]),
     ("skip_early_breakout", ["0"; 5]),
     ("fast_md", ["0"; 5]),
+    (
+        "breakout_area",
+        [
+            "255,255,10,10",
+            "255,255,10,10",
+            "255,255,10,10",
+            "255",
+            "255",
+        ],
+    ),
+    (
+        "leaf_reuse",
+        ["1,1,1,2", "1,1,1,2", "1,1,1,2", "1,1,1,2", "2"],
+    ),
+    (
+        "tcq_search_trellis",
+        ["true", "true", "true", "true", "false"],
+    ),
+    ("cctx", ["true", "true", "true", "false", "false"]),
+    ("inter_ddt", ["false"; 5]),
+    (
+        "motion_range",
+        ["48,48,48,24", "32,32,32,24", "24", "16", "8"],
+    ),
+    ("eighth_pel_max_qindex", ["0"; 5]),
+    ("drl_reorder_always", ["false"; 5]),
+    ("mv_traj", ["false"; 5]),
+    ("mvd_tools", ["0,0,0"; 5]),
+    ("refinemv", ["false"; 5]),
+    ("global_motion", ["0"; 5]),
+    ("warp", ["0"; 5]),
+    ("loop_filter_search", ["1", "1", "0", "0", "0"]),
+    ("cdef_pairs", ["0"; 5]),
+    (
+        "key_qindex_boost",
+        ["4,0,0,0", "4,0,0,0", "4,0,0,0", "0", "0"],
+    ),
 ];
 
 /// [`TOOL_ROWS`] overrides for preset 5 so Pass-1 p5 golden tests stay decoupled
 /// from production `PRESETS[5]` ladder tuning.
-const P5_TOOL_OVERRIDES: [(&str, &str); 13] = [
+const P5_TOOL_OVERRIDES: [(&str, &str); 25] = [
     ("min_block_log2", "2"),
     ("fast_partition", "0"),
     ("intra_gate", "255"),
     ("chroma_fast", "false"),
+    ("leaf_refine", "false"),
     ("chroma_lambda_pct", "100"),
     ("lambda_pct", "100"),
     ("fast_me", "0"),
@@ -106,6 +144,17 @@ const P5_TOOL_OVERRIDES: [(&str, &str); 13] = [
     ("ssim_aq", "0"),
     ("light_leaf", "255"),
     ("fast_md", "0"),
+    ("tx_type_model_keep", "0"),
+    ("inter_ddt", "false"),
+    ("subpel_depth", "2"),
+    ("eighth_pel_max_qindex", "0"),
+    ("drl_reorder_always", "false"),
+    ("mv_traj", "false"),
+    ("mvd_tools", "0,0,0"),
+    ("refinemv", "false"),
+    ("global_motion", "0"),
+    ("warp", "0"),
+    ("wavefront", "false"),
 ];
 
 /// The [`TOOL_ROWS`] overrides of `preset`.
@@ -221,6 +270,14 @@ impl FrameCoder for LayeredRecording {
 
     fn pool(&self) -> Option<splot_parallel::WorkerPool> {
         self.coder.pool()
+    }
+
+    fn wants_global_motion(&self) -> bool {
+        self.coder.wants_global_motion()
+    }
+
+    fn set_global_motion(&mut self, models: crate::global_motion::GlobalModels) {
+        self.coder.set_global_motion(models);
     }
 
     fn set_open_loop_motion(&mut self, motion: crate::lookahead::OpenLoopMotion) {

@@ -12,7 +12,7 @@ use crate::preset::PresetParams;
 use splot_core::headers::frame::{FrameHeaderCore, FrameType as CoreFrameType};
 
 fn intrabc_preset(overrides: &[(&str, &str)]) -> &'static PresetParams {
-    let mut preset = *Preset::new(9).unwrap().params();
+    let mut preset = *crate::test_support::tool_row(9);
     for &(field, value) in overrides {
         preset.set(field, value).unwrap();
     }

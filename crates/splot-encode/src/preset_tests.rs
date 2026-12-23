@@ -11,11 +11,15 @@ fn at_most<T: PartialOrd + Copy>(fast: &Levels<T>, slow: &Levels<T>) -> bool {
     fast.values().iter().zip(slow.values()).all(|(f, s)| f <= s)
 }
 
+/// Fields without an assertion here have measured rows that are not monotone:
+/// `min_block_log2`, `pd_window`, `subpel_depth`, `eighth_pel_max_qindex`,
+/// `inter_ddt`, `mvd_tools`, `mv_traj`, `drl_reorder_always` and
+/// `tpl_pyramid`. A slower row may omit `leaf_refine` where `fast_md` is `0`:
+/// after a full leaf search the refinement gains nothing.
 #[test]
 fn every_field_is_monotone_from_slow_to_fast() {
     for pair in PRESETS.windows(2) {
         let (slow, fast) = (&pair[0], &pair[1]);
-        assert!(at_most(&slow.min_block_log2, &fast.min_block_log2));
         assert!(fast.max_block_log2 <= slow.max_block_log2);
         assert!(
             fast.min_block_log2
@@ -26,7 +30,10 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(at_most(&fast.intra_modes, &slow.intra_modes));
         assert!(at_most(&fast.intra_gate, &slow.intra_gate));
         assert!(at_most(&slow.chroma_fast, &fast.chroma_fast));
-        assert!(at_most(&fast.leaf_refine, &slow.leaf_refine));
+        let (refined, full) = (slow.leaf_refine.values(), slow.fast_md.values());
+        assert!(
+            (0..refined.len()).all(|i| !fast.leaf_refine.values()[i] || refined[i] || full[i] == 0)
+        );
         assert!(at_most(&slow.estimate_residual, &fast.estimate_residual));
         assert!(fast.reference_layers <= slow.reference_layers);
         assert!(at_most(
@@ -77,9 +84,7 @@ fn every_field_is_monotone_from_slow_to_fast() {
             slow.hme_ref_prune == 0
                 || (fast.hme_ref_prune > 0 && fast.hme_ref_prune <= slow.hme_ref_prune)
         );
-        assert!(fast.subpel_depth <= slow.subpel_depth);
         assert!(at_most(&slow.fast_me, &fast.fast_me));
-        assert!(fast.eighth_pel_max_qindex <= slow.eighth_pel_max_qindex);
         assert!(fast.loop_filter_search <= slow.loop_filter_search);
         assert!(at_most(&slow.fast_filter_search, &fast.fast_filter_search));
         assert!(fast.mini_gop_size <= slow.mini_gop_size);
@@ -102,16 +107,9 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(fast.mv_prediction <= slow.mv_prediction);
         assert!(fast.drl_bits <= slow.drl_bits);
         assert!(fast.interp_filter_search <= slow.interp_filter_search);
-        assert!(
-            fast.mvd_tools
-                .iter()
-                .zip(slow.mvd_tools)
-                .all(|(&f, s)| f <= s)
-        );
         assert!(fast.ext_partitions <= slow.ext_partitions);
         assert!(fast.ext_three_way_margin <= slow.ext_three_way_margin);
         assert!(fast.ext_four_way_margin <= slow.ext_four_way_margin);
-        assert!(at_most(&fast.pd_window, &slow.pd_window));
         assert!(fast.pd0_leaf_bits >= slow.pd0_leaf_bits);
         assert!(at_most(&slow.hme_depth_floor, &fast.hme_depth_floor));
         assert!(at_most(&slow.fast_partition, &fast.fast_partition));
@@ -140,7 +138,6 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(fast.gdf_candidates <= slow.gdf_candidates);
         assert!(fast.cdef_strengths <= slow.cdef_strengths);
         assert!(fast.cdef_on_skip <= slow.cdef_on_skip);
-        assert!(fast.inter_ddt <= slow.inter_ddt);
         assert!(fast.inter_ist <= slow.inter_ist);
         assert!(fast.inter_ist_rd <= slow.inter_ist_rd);
         assert!(fast.tip <= slow.tip);
@@ -187,25 +184,23 @@ fn interp_filter_search_placement() {
     assert_eq!(PRESETS.map(|params| params.interp_filter_search), [0; 11]);
 }
 
-/// The measured placement of inter IST and DDT: on at p0, off in p1..p10 (see
+/// The measured placement of inter IST (p0) and DDT (p0 and p4-p6; see
 /// `ENC-INTER-IST-DDT`).
 #[test]
 fn inter_ist_and_ddt_placement() {
-    assert_eq!((PRESETS[0].inter_ist, PRESETS[0].inter_ddt), (true, true));
-    for params in &PRESETS[1..] {
-        assert_eq!((params.inter_ist, params.inter_ddt), (false, false));
+    for (p, params) in PRESETS.iter().enumerate() {
+        assert_eq!(params.inter_ist, p == 0);
+        assert_eq!(params.inter_ddt, matches!(p, 0 | 4..=6));
     }
 }
 
-/// The measured placement of the MVD tools: `[false, true, true]` at p0, off
-/// in p1..p10 (see `ENC-MV-CODING`).
+/// The measured placement of the MVD tools: `[false, true, true]` at p0, p1
+/// and p4-p6, off in the other rows (see `ENC-MV-CODING`).
 #[test]
 fn mvd_tools_placement() {
-    for params in &PRESETS[..=1] {
-        assert_eq!(params.mvd_tools, [false, true, true]);
-    }
-    for params in &PRESETS[2..] {
-        assert_eq!(params.mvd_tools, [false; 3]);
+    for (p, params) in PRESETS.iter().enumerate() {
+        let on = matches!(p, 0 | 1 | 4..=6);
+        assert_eq!(params.mvd_tools, [false, on, on]);
     }
 }
 
@@ -442,6 +437,18 @@ fn screen_presets_enable_screen_intrabc_and_lossless_tools_monotonically() {
     }
 }
 
+/// Screen content keeps the full mode decision and lookahead search up to p9.
+#[test]
+fn screen_rows_up_to_p9_keep_the_full_search() {
+    for params in &SCREEN_PRESETS[..=9] {
+        assert_eq!(params.fast_md, Levels::all(0));
+        assert_eq!(params.intra_gate, Levels::all(255));
+        assert_eq!(params.chroma_fast, Levels::all(false));
+        assert_eq!(params.estimate_residual, Levels::all(false));
+        assert_eq!(params.hme_depth_floor, Levels::all(0));
+    }
+}
+
 #[test]
 fn disabling_intrabc_local_respects_screen_detect_and_explicit_inter_override() {
     let config_with = |overrides: &[(&str, &str)]| {
@@ -567,7 +574,7 @@ fn validate_rejects_unsupported_ranges() {
         (&[("fast_md", "0,1,2,3")], "fast_md"),
         (&[("tpl_pyramid", "3")], "tpl_pyramid"),
     ] {
-        let mut params = PRESETS[6];
+        let mut params = *crate::test_support::tool_row(6);
         for (name, value) in overrides {
             assert_eq!(params.set(name, value), Ok(()));
         }
