@@ -10,8 +10,8 @@ use splot_decode::codec_shared::filters::wienerns_lr::intrabc_records::{
     max_bvp_drl_bits_minus_1,
 };
 use splot_decode::codec_shared::filters::wienerns_lr::intrabc_ref_mv_stack::{
-    IntrabcStackGeometry, SpatialIntrabcProbes, SpatialScanGeometry,
-    capture_spatial_intrabc_probes, select_intrabc_ref_mv_from_candidates,
+    IntrabcRefMvs, IntrabcStackGeometry, SpatialIntrabcProbes, SpatialScanGeometry,
+    capture_spatial_intrabc_probes, intrabc_ref_mv_stack,
 };
 use splot_decode::codec_shared::prediction::inter::find_mv_stack::NeighbourMotionValues;
 
@@ -208,7 +208,7 @@ impl EncoderInterTile {
     pub(crate) fn intrabc_ref_mvs(
         &mut self,
         frontier: &DecodeBlockFrontier,
-    ) -> Result<Vec<MotionVector>> {
+    ) -> Result<IntrabcRefMvs> {
         let (n4w, n4h) = block_size4(frontier);
         let max = self.max_bvp_drl_bits_minus_1()?;
         let block = self.block(frontier, (INTRABC_REF_FRAME, None));
@@ -226,19 +226,15 @@ impl EncoderInterTile {
             frame_w: i32::try_from(self.mi_cols * 4).unwrap_or(i32::MAX),
             frame_h: i32::try_from(self.mi_rows * 4).unwrap_or(i32::MAX),
         };
-        (0..=max as usize + 1)
-            .map(|index| {
-                let selection = IntrabcRefSelection::new(max, index).ok_or(INTRA_ONLY)?;
-                Ok(select_intrabc_ref_mv_from_candidates(
-                    bank.as_deref().unwrap_or(&[]),
-                    stack,
-                    &spatial,
-                    self.ref_mv_bank.is_some(),
-                    self.drl_reorder,
-                    selection,
-                ))
-            })
-            .collect()
+        let selection = IntrabcRefSelection::new(max, 0).ok_or(INTRA_ONLY)?;
+        Ok(intrabc_ref_mv_stack(
+            bank.as_deref().unwrap_or(&[]),
+            stack,
+            &spatial,
+            self.ref_mv_bank.is_some(),
+            self.drl_reorder,
+            selection,
+        ))
     }
 
     /// Predicts the leaf at `frontier` by intra block copy with the block

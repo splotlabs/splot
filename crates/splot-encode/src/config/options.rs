@@ -393,7 +393,7 @@ config_options! {
     cbr_padding, Setting, ValueShape::Boolean, "Add padding to maintain the target bitrate.", "Requires CBR.";
     tune, Setting, ValueShape::Choice(TUNES), "Select the quality metric.";
     fast_decode, Setting, ValueShape::Boolean, "Apply the fast-decode preset overrides.";
-    multi_frame_header, Setting, ValueShape::Boolean, "Write a multi-frame header with each key frame.";
+    multi_frame_header, Setting, ValueShape::Boolean, "Write a multi-frame header at each random access point.";
     single_picture, Setting, ValueShape::Boolean, "Code one key frame as a single-picture stream.";
     decoder_model, Setting, ValueShape::Boolean, "Signal the Annex E decoder model with removal times.",
         "Requires a level other than 31, timing info, CBR or capped CRF with an initial buffer of 1 to 1000 ms, and a keyint up to 511.";
@@ -401,7 +401,7 @@ config_options! {
         "1 codes a single layer. 2 codes ML0 and an ML1 quality refinement layer with a local LCR and an IOP 1+ profile.";
     extended_layer, Setting, integer(0, 30, ""), "Set the extended layer id (obu_xlayer_id) of the stream.",
         "Values 1..=30 tag every coded extended-layer OBU with the 2-byte extension header. Refused with single_picture or atlas.";
-    atlas, Setting, ValueShape::Boolean, "Emit a global single-mode OBU_ATLAS_SEGMENT in each key-frame temporal unit.",
+    atlas, Setting, ValueShape::Boolean, "Write a global single-mode OBU_ATLAS_SEGMENT at each random access point.",
         "Refused with single_picture or extended_layer above 0.";
     bru, Setting, ValueShape::Boolean, "Enable backward reference update (BRU) in low-delay IPPP coding.",
         "Requires low-delay IPPP (mini_gop_size = 1) and keyint above 1; refused with single_picture, embedded_layers above 1, temporal layers, open_loop_key, switch_frames, implicit_output, or sef_repeat.";

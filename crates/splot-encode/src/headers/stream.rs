@@ -2023,6 +2023,32 @@ fn write_frame_tile_params(
     ))
 }
 
+pub fn encode_access_prefix(
+    seq: &SequenceHeader,
+    with_sequence_header: bool,
+    pre_seq_obus: &[u8],
+    xlayer: ExtendedLayerId,
+) -> Result<Vec<u8>, EncoderHeaderError> {
+    let seq_header = checked_obu_header(
+        ObuType::SequenceHeader,
+        xlayer,
+        EmbeddedLayerId::BASE,
+        TemporalLayerId::BASE,
+    )?;
+    let mut unit = encode_temporal_delimiter_obu()?;
+    unit.extend_from_slice(pre_seq_obus);
+    if with_sequence_header {
+        let mut payload = BitWriter::new();
+        write_sequence_header(&mut payload, seq)?;
+        payload.write_flag(false)?; // obu_extension_flag (§ 5.2.1)
+        payload.write_trailing_bits(8 - payload.bit_len() % 8)?;
+        let mut w = BitWriter::new();
+        write_annexb_obu(&mut w, &seq_header, &payload.into_bytes())?;
+        unit.extend_from_slice(&w.into_bytes());
+    }
+    Ok(unit)
+}
+
 /// Serializes one Annex B temporal unit: a temporal delimiter, then
 /// `pre_seq_obus` (global atlas and local LCR/OPS OBUs, § 7.3.6, § 7.3.7),
 /// then `seq` when `with_sequence_header`, then `key_obus`, then the key frame
@@ -2046,26 +2072,10 @@ pub fn encode_key_frame_temporal_unit(
     (pre_seq_obus, key_obus): (&[u8], &[u8]),
     xlayer: ExtendedLayerId,
 ) -> Result<Vec<u8>, EncoderHeaderError> {
-    let seq_header = checked_obu_header(
-        ObuType::SequenceHeader,
-        xlayer,
-        EmbeddedLayerId::BASE,
-        TemporalLayerId::BASE,
-    )?;
     if !matches!(core.obu_type, ObuType::ClosedLoopKey | ObuType::OpenLoopKey) {
         return Err(EncoderHeaderError::Incomplete);
     }
-    let mut unit = encode_temporal_delimiter_obu()?;
-    unit.extend_from_slice(pre_seq_obus);
-    if with_sequence_header {
-        let mut payload = BitWriter::new();
-        write_sequence_header(&mut payload, seq)?;
-        payload.write_flag(false)?; // obu_extension_flag (§ 5.2.1)
-        payload.write_trailing_bits(8 - payload.bit_len() % 8)?;
-        let mut w = BitWriter::new();
-        write_annexb_obu(&mut w, &seq_header, &payload.into_bytes())?;
-        unit.extend_from_slice(&w.into_bytes());
-    }
+    let mut unit = encode_access_prefix(seq, with_sequence_header, pre_seq_obus, xlayer)?;
     unit.extend_from_slice(key_obus);
     let groups = crate::headers::inter_stream::write_tile_groups(
         core,

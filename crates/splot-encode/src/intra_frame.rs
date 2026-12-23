@@ -57,6 +57,7 @@ use crate::preset::{CoeffLevel, FrameKind, PresetContext, PresetParams, Resoluti
 use crate::rate_control::FrameType;
 use crate::rd::coeff_rate::{CdfCoeffRates, RateSink, RowCaches, block_rate};
 use crate::rd::{Bits, Lambda, RdCost};
+use crate::screen::SourceHashTables;
 use crate::tile_writer::coeffs::eob;
 use crate::tile_writer::{
     KeyFrameTileWriter, ResidualCoder, SuperblockDecision, TileWriterError, TransformDecision,
@@ -80,25 +81,25 @@ pub(crate) struct IntraFrameCoder {
     pub(crate) bit_depth: BitDepth,
     pub(crate) chroma: PixelFormat,
     preset: PresetParams,
+    /// Whether inter frames search the block hashes of the coded sources.
+    hashes_sources: bool,
     /// What the next frame in coding order codes against.
     pub(crate) state: CodedState,
-    /// The global atlas and local LCR/OPS OBUs placed before every key-frame
-    /// sequence header (§ 7.3.6, § 7.3.7); empty when neither is enabled.
+    /// Global atlas and local LCR/OPS before the sequence header (§ 7.3.6).
     pre_seq_obus: Vec<u8>,
     /// Extended layer id (`obu_xlayer_id`, `0..=30`) of this stream (§ 5.2.2).
     pub(crate) xlayer: ExtendedLayerId,
-    /// Whether each key-frame temporal unit emits a global `SINGLE_ATLAS` OBU.
     atlas: bool,
-    /// The content interpretation and metadata OBUs of every key frame;
-    /// empty for none.
+    /// Content and multi-frame headers at each random access point.
     content_obus: Vec<u8>,
+    key_metadata: Vec<u8>,
     /// [`crate::Config::frame_metadata`] and the frame rate it counts in.
     frame_metadata: (crate::content::FrameMetadata, (u32, u32)),
     /// The random access points that [`Self::frame_metadata`] counts from.
     presentation: crate::content::PresentationClock,
     /// [`crate::Config::multi_frame_header`].
     multi_frame_header: bool,
-    tiles: FrameTiles,
+    pub(crate) tiles: FrameTiles,
     /// [`crate::Config::tile_groups`].
     tile_groups: u32,
     /// Codes the frames of a wave and the tiles of a frame; `None` with one thread.
@@ -314,14 +315,12 @@ impl IntraFrameCoder {
         let params = Self::stream_params(config, preset, seq_header_id)?;
         let (sequence, references) = sequence_state(&params)?;
         let xlayer = ExtendedLayerId::from_bits(config.extended_layer);
-        let lcr_mode = preset
-            .layer_records
-            .max(u8::from(config.embedded_layers > 1));
-        let pre_seq_obus = if config.atlas || lcr_mode > 0 {
-            crate::content::pre_sequence_obus(config.atlas, lcr_mode, &sequence, xlayer)?
-        } else {
-            Vec::new()
-        };
+        let pre_seq_obus = crate::content::pre_sequence_obus(
+            config.atlas,
+            preset.layer_records,
+            &sequence,
+            xlayer,
+        )?;
         let tiles = frame_tiles(config, preset, (&params, &sequence))?;
         let user_qm =
             user_qm::UserQmConfig::for_preset(preset, sequence.general.chroma_format_idc)?;
@@ -332,6 +331,7 @@ impl IntraFrameCoder {
             xlayer,
             atlas: config.atlas,
             content_obus: crate::content::content_obus(config, xlayer, seq_header_id)?,
+            key_metadata: config.key_frame_metadata.obus(xlayer)?,
             frame_metadata: (config.frame_metadata.clone(), config.frame_rate),
             presentation: crate::content::PresentationClock::default(),
             multi_frame_header: config.multi_frame_header,
@@ -339,6 +339,10 @@ impl IntraFrameCoder {
             bit_depth: config.bit_depth,
             chroma: config.chroma,
             preset: *preset,
+            hashes_sources: preset.palette
+                && preset.fsc
+                && !config.single_picture
+                && config.keyint.get() > 1,
             tile_groups: config.tile_groups.get(),
             tiles,
             pool,
@@ -496,7 +500,7 @@ impl FrameCoder for IntraFrameCoder {
         if frame.frame_type == FrameType::Key {
             self.key_frames = self.key_frames.wrapping_add(1);
             self.presentation.key(frame.display_index);
-            self.grain.commit_key(frame.film_grain_model);
+            self.grain.commit_key();
         }
         Ok(())
     }
@@ -649,14 +653,10 @@ pub(crate) fn check_frame_setup(config: &Config, preset: &PresetParams) -> Resul
     let params = IntraFrameCoder::stream_params(config, preset, 0)?;
     let sequence = sequence_view(&params)?;
     let xlayer = ExtendedLayerId::from_bits(config.extended_layer);
-    let lcr_mode = preset
-        .layer_records
-        .max(u8::from(config.embedded_layers > 1));
-    if config.atlas || lcr_mode > 0 {
-        crate::content::pre_sequence_obus(config.atlas, lcr_mode, &sequence, xlayer)?;
-    }
+    crate::content::pre_sequence_obus(config.atlas, preset.layer_records, &sequence, xlayer)?;
     frame_tiles(config, preset, (&params, &sequence))?;
     crate::content::content_obus(config, xlayer, 0)?;
+    config.key_frame_metadata.obus(xlayer)?;
     Ok(())
 }
 
@@ -680,18 +680,12 @@ impl IntraFrameCoder {
             self.params.tools = tools;
             let (sequence, references) = sequence_state(&self.params)?;
             (self.sequence, self.state) = (sequence, CodedState::new(references));
-            let lcr_mode = self
-                .preset
-                .layer_records
-                .max(u8::from(self.params.tools.max_mlayer_id.get() > 0));
-            if self.atlas || lcr_mode > 0 {
-                self.pre_seq_obus = crate::content::pre_sequence_obus(
-                    self.atlas,
-                    lcr_mode,
-                    &self.sequence,
-                    self.xlayer,
-                )?;
-            }
+            self.pre_seq_obus = crate::content::pre_sequence_obus(
+                self.atlas,
+                self.preset.layer_records,
+                &self.sequence,
+                self.xlayer,
+            )?;
         }
         Ok(())
     }
@@ -741,14 +735,9 @@ impl IntraFrameCoder {
         plan: &GopFrame,
         source: &SourceFrame,
     ) -> (usize, usize, usize) {
-        let sb = match self
-            .sequence
-            .frame_sb_size(plan.frame_type == FrameType::Key)
-        {
-            SuperblockSize::Block64x64 => 64,
-            SuperblockSize::Block128x128 => 128,
-            SuperblockSize::Block256x256 => 256,
-        };
+        let intra = plan.frame_type == FrameType::Key || plan.intra_only;
+        let sb_size = self.sequence.frame_sb_size(intra);
+        let sb = 4 * splot_core::tile::num_4x4_blocks_wide(sb_size) as usize;
         let size = source.plane_sizes()[0];
         (size.width().div_ceil(sb), size.height().div_ceil(sb), sb)
     }
@@ -783,20 +772,6 @@ impl IntraFrameCoder {
             self.presentation,
             (*frame_rate, self.xlayer, mlayer, tlayer),
         )
-    }
-
-    /// The `film_grain_config()` slot/seed of `plan` and any `OBU_FILM_GRAIN`
-    /// written in its coded output frame unit; nothing without film grain.
-    fn film_grain(
-        &self,
-        source: &SourceFrame,
-        plan: &GopFrame,
-    ) -> Result<(Option<FrameFilmGrain>, Vec<u8>)> {
-        if !self.params.tools.film_grain {
-            return Ok((None, Vec::new()));
-        }
-        self.grain
-            .frame_grain(source, plan, self.chroma, self.params.chroma)
     }
 
     /// Codes `source` as `plan` at quantizer `qp` against the committed
@@ -906,22 +881,26 @@ impl IntraFrameCoder {
         } else {
             Vec::new()
         };
-        let (film_grain, grain_obu) = self.film_grain(source, plan)?;
-        let grain_obu_empty = grain_obu.is_empty();
+        let (film_grain, grain_obu) = if self.params.tools.film_grain {
+            self.grain.frame_grain(plan)?
+        } else {
+            (None, &[][..])
+        };
         let removal =
             removal_timing_obu(&self.params.tools, plan, self.random_access, self.xlayer)?;
-        let content: &[u8] = if plan.frame_type == FrameType::Key {
-            &self.content_obus
-        } else {
-            &[]
-        };
+        let key = plan.frame_type == FrameType::Key;
         let chroma = self.sequence.general.chroma_format_idc;
         let qm_obu = user_qm::obu_for_frame(user_qm, &self.preset, chroma, self.xlayer, plan)?;
         let key_obus = [
-            content,
+            if plan.is_random_access() {
+                &self.content_obus[..]
+            } else {
+                &[]
+            },
+            if key { &self.key_metadata } else { &[] },
             &removal,
             &qm_obu,
-            &grain_obu,
+            grain_obu,
             &self.frame_obus(plan)?,
         ]
         .concat();
@@ -1289,14 +1268,18 @@ impl IntraFrameCoder {
             (&self.pre_seq_obus, &key_obus, self.xlayer),
             bru_params.zip(bru_tile_active.as_deref()),
         )?;
+        let source_hashes = (self.hashes_sources && plan.refresh_frame_flags != 0)
+            .then(|| SourceHashTables::new(source, preset))
+            .flatten()
+            .map(Arc::new);
+        let layers = (plan.mlayer, plan.tlayer);
         let coded = CodedFrame {
             temporal_unit,
             recon: SharedFrame::new(recon),
             frame_type: plan.frame_type,
             display_index: plan.display_index,
-            film_grain_model: !grain_obu_empty,
             next: None,
-            reference: Some((core, initial, cdfs, ccso_blocks, (plan.mlayer, plan.tlayer))),
+            reference: Some((core, initial, cdfs, ccso_blocks, layers, source_hashes)),
             tip_output: None,
             bru_inactive: None,
             bru_source: (self.params.tools.bru && plan.refresh_frame_flags & 1 == 1)
@@ -1324,7 +1307,7 @@ impl IntraFrameCoder {
                     padded,
                     plan,
                     (qindex, tip, film_grain, tools.0.frame_size),
-                    &grain_obu,
+                    grain_obu,
                     &coded,
                 )
                 .ok()
@@ -1385,14 +1368,14 @@ impl IntraFrameCoder {
                 (
                     self.multi_frame_header,
                     &[
-                        removal_timing_obu(
+                        &removal_timing_obu(
                             &self.params.tools,
                             plan,
                             self.random_access,
                             self.xlayer,
-                        )?,
-                        grain_obu.to_vec(),
-                        self.frame_obus(plan)?,
+                        )?[..],
+                        grain_obu,
+                        &self.frame_obus(plan)?,
                     ]
                     .concat(),
                     self.xlayer,
@@ -1414,7 +1397,6 @@ impl IntraFrameCoder {
             let normal = cost(&coded.recon, coded.temporal_unit.len())?;
             Ok(
                 (tip * 100 <= normal * u128::from(self.preset.tip_output)).then(|| CodedFrame {
-                    film_grain_model: false,
                     temporal_unit,
                     recon,
                     frame_type: plan.frame_type,
@@ -1558,7 +1540,7 @@ pub(crate) struct SourceResidualCoder<'a> {
     pub(crate) source: &'a PaddedSource,
     pub(crate) qindex: u32,
     /// The frame is coded lossless (`base_q_idx = 0`, § 5.18.6.1).
-    lossless: bool,
+    pub(crate) lossless: bool,
     pub(crate) bit_depth: BitDepth,
     preset: &'a PresetParams,
     pub(crate) lambda: Lambda,

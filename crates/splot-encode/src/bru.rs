@@ -594,7 +594,6 @@ pub(crate) fn code_bru_inactive_frame(
         bru_source: None,
         warp: None,
         intra_cells: None,
-        film_grain_model: false,
         trace: None,
         #[cfg(test)]
         global_leaves: 0,

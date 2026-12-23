@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Fast first-pass partition mask selection (`fast_md >= 2`).
+//! The partition mask of `fast_md >= 2`, and the first pass of screen content.
 
 use std::sync::Arc;
 
 use crate::hme::FrameMotion;
 use crate::intrabc::BvSearch;
 use crate::motion_search::MotionSearch;
-use crate::preset::{FrameKind, PresetContext, PresetParams};
+use crate::preset::{PresetContext, PresetParams};
 use crate::rd::Lambda;
 use crate::rd::partition::{Levels, select_first_pass_levels};
 
@@ -61,6 +61,17 @@ pub(super) struct FastSplitMask {
 }
 
 impl FastSplitMask {
+    /// The mask of the superblock at `(left, top)` without a split.
+    pub(super) fn new(left: usize, top: usize) -> Self {
+        Self {
+            left,
+            top,
+            splits: 0,
+            horz: 0,
+            vert: 0,
+        }
+    }
+
     #[inline]
     fn bit_index(dx: usize, dy: usize, side: usize) -> Option<u32> {
         let base = match side {
@@ -76,7 +87,7 @@ impl FastSplitMask {
     }
 
     #[inline]
-    fn set_split(&mut self, x: usize, y: usize, side: usize) {
+    pub(super) fn set_split(&mut self, x: usize, y: usize, side: usize) {
         if let (Some(dx), Some(dy)) = (x.checked_sub(self.left), y.checked_sub(self.top))
             && let Some(bit) = Self::bit_index(dx, dy, side)
             && bit < 128
@@ -108,7 +119,7 @@ impl FastSplitMask {
     }
 
     #[inline]
-    fn should_split(&self, x: usize, y: usize, side: usize) -> bool {
+    pub(super) fn should_split(&self, x: usize, y: usize, side: usize) -> bool {
         self.preferred_partition(x, y, side).is_some()
     }
 
@@ -157,7 +168,7 @@ pub(super) fn select_fast_levels(
             && let Some(mask) = fast_first_pass_levels(
                 fields,
                 (left, top, side),
-                (lambda, depth, qindex),
+                (lambda, depth),
                 (preset, context),
             )
         {
@@ -196,13 +207,7 @@ fn fast_first_pass_screen_levels(
     } else {
         0
     };
-    let mut mask = FastSplitMask {
-        left,
-        top,
-        splits: 0,
-        horz: 0,
-        vert: 0,
-    };
+    let mut mask = FastSplitMask::new(left, top);
     let quarter = side.min(64);
     let mut any_split = false;
     for y in (top..top + side).step_by(quarter) {
@@ -225,6 +230,9 @@ fn fast_first_pass_screen_levels(
     Some(mask)
 }
 
+/// The luma SAD of a square against the first reference and whether the square
+/// around it must split. A square that a hash match predicts stays whole, but
+/// the squares around it do not share its displacement.
 fn fast_first_pass_screen_square(
     motion: &MotionSearch,
     (x, y, s): (usize, usize, usize),
@@ -246,7 +254,7 @@ fn fast_first_pass_screen_square(
         )
         && u64::from(hsad) <= (area >> 1)
     {
-        return Some((u64::from(hsad), false));
+        return Some((u64::from(hsad), true));
     }
     let half = s / 2;
     let s0 = motion.colocated_sad((x, y, half, half))?;
@@ -304,41 +312,26 @@ fn fast_first_pass_screen_square(
 fn fast_first_pass_levels(
     fields: &[Option<Arc<FrameMotion>>],
     (left, top, side): (usize, usize, usize),
-    (lambda, depth, qindex): (Lambda, u32, u32),
+    (lambda, depth): (Lambda, u32),
     (preset, context): (&PresetParams, PresetContext),
 ) -> Option<FastSplitMask> {
     let min_side = (1usize << u32::from(preset.min_block_log2.at(context))).clamp(8, 64);
-    let screen = preset.palette || preset.fsc;
     let leaf_cost = lambda.qp_scaled(u64::from(preset.pd0_leaf_bits)) >> (8 + depth);
     let floor_level = preset.hme_depth_floor.at(context);
     let floor_scale = (floor_level > 0).then(|| lambda.qp_scaled(u64::from(floor_level)));
-    let mut mask = FastSplitMask {
-        left,
-        top,
-        splits: 0,
-        horz: 0,
-        vert: 0,
-    };
+    let mut mask = FastSplitMask::new(left, top);
     let quarter = side.min(64);
     let mut any_split = false;
     for y in (top..top + side).step_by(quarter) {
         for x in (left..left + side).step_by(quarter) {
-            let (_, _, uni, _) = fast_first_pass_square(
+            let (_, _, uniform, _) = fast_first_pass_square(
                 fields,
                 (x, y, quarter),
-                min_side,
-                leaf_cost,
-                (
-                    floor_level,
-                    floor_scale,
-                    depth,
-                    qindex,
-                    screen,
-                    context.frame,
-                ),
+                (min_side, leaf_cost),
+                (floor_level, floor_scale, depth),
                 &mut mask,
             )?;
-            any_split |= !uni || quarter <= min_side;
+            any_split |= !uniform || quarter <= min_side;
         }
     }
     if quarter < side && any_split {
@@ -350,9 +343,8 @@ fn fast_first_pass_levels(
 fn fast_first_pass_square(
     fields: &[Option<Arc<FrameMotion>>],
     (x, y, s): (usize, usize, usize),
-    min_side: usize,
-    leaf_cost: u64,
-    floor: (u8, Option<u64>, u32, u32, bool, FrameKind),
+    (min_side, leaf_cost): (usize, u64),
+    floor: (u8, Option<u64>, u32),
     mask: &mut FastSplitMask,
 ) -> Option<(u64, u64, bool, Option<[i16; 2]>)> {
     let size = s.ilog2() as usize - 3;
@@ -383,8 +375,7 @@ fn fast_first_pass_square(
             let (child_cost, child_sad, child_uniform, child_mv) = fast_first_pass_square(
                 fields,
                 (x + dx, y + dy, half),
-                min_side,
-                leaf_cost,
+                (min_side, leaf_cost),
                 floor,
                 mask,
             )?;
@@ -394,30 +385,18 @@ fn fast_first_pass_square(
             max_child_sad = max_child_sad.max(child_sad);
             all_uniform &= child_uniform;
         }
-        let (floor_level, floor_scale, depth, qindex, screen, frame_kind) = floor;
-        let is_leaf = frame_kind == FrameKind::Leaf;
-        let is_mid = frame_kind == FrameKind::Mid;
-        let half_area = (half * half) as u64;
-        let flat_hq = !screen
-            && qindex >= 144
-            && s >= 32
-            && max_child_sad
-                <= min_child_sad
-                    .saturating_mul(2)
-                    .saturating_add(half_area >> 1)
-            && max_child_sad <= half_area.saturating_mul(u64::from(qindex / 48));
-        let floored = flat_hq
-            || (all_uniform
-                && floor_scale.is_some_and(|scale| {
-                    let samples = u128::from((s * s) as u64);
-                    let thresh = (u128::from(scale) * samples) >> (12 + depth);
-                    let spread = u128::from(max_child_sad.saturating_sub(min_child_sad));
-                    u128::from(sad) <= thresh
-                        && u128::from(max_child_sad) * 4 <= thresh
-                        && spread * 16
-                            <= u128::from(min_child_sad) * u128::from(floor_level) + thresh
-                }));
+        let (floor_level, floor_scale, depth) = floor;
+        let floored = all_uniform
+            && floor_scale.is_some_and(|scale| {
+                let samples = u128::from((s * s) as u64);
+                let thresh = (u128::from(scale) * samples) >> (12 + depth);
+                let spread = u128::from(max_child_sad.saturating_sub(min_child_sad));
+                u128::from(sad) <= thresh
+                    && u128::from(max_child_sad) * 4 <= thresh
+                    && spread * 16 <= u128::from(min_child_sad) * u128::from(floor_level) + thresh
+            });
         if !floored && split < leaf {
+            let half_area = (half * half) as u64;
             let unsplit = |idx: usize| {
                 let (dx, dy) = [(0, 0), (half, 0), (0, half), (half, half)][idx];
                 !mask.should_split(x + dx, y + dy, half)
@@ -436,64 +415,6 @@ fn fast_first_pass_square(
             };
             let horz_ok = pair_ok(0, 1) && pair_ok(2, 3);
             let vert_ok = pair_ok(0, 2) && pair_ok(1, 3);
-            let uniform_motion = horz_ok && vert_ok;
-            let area = (s * s) as u64;
-            if !screen
-                && uniform_motion
-                && ((s == 64 && (is_leaf || is_mid) && sad <= area.saturating_mul(2))
-                    || (s == 32 && is_leaf && sad <= area))
-            {
-                return Some((leaf, sad, true, best_mv));
-            }
-            let homogeneous =
-                max_child_sad <= min_child_sad.saturating_mul(2).saturating_add(half_area);
-            let split_gain = if screen {
-                0
-            } else if uniform_motion || (homogeneous && (is_leaf || is_mid || qindex >= 112)) {
-                if s >= 64 {
-                    if qindex >= 112 {
-                        if is_leaf {
-                            sad >> 3
-                        } else if is_mid || uniform_motion {
-                            sad >> 4
-                        } else {
-                            0
-                        }
-                    } else if uniform_motion && (is_leaf || is_mid) {
-                        sad >> 4
-                    } else {
-                        0
-                    }
-                } else if s == 32 {
-                    if is_leaf {
-                        if qindex >= 144 || uniform_motion {
-                            sad >> 4
-                        } else {
-                            0
-                        }
-                    } else if is_mid {
-                        if uniform_motion || qindex >= 144 {
-                            sad >> 3
-                        } else {
-                            sad >> 4
-                        }
-                    } else if uniform_motion {
-                        sad >> 4
-                    } else {
-                        0
-                    }
-                } else if s == 16 {
-                    if is_leaf || is_mid || qindex >= 128 || uniform_motion {
-                        sad >> 4
-                    } else {
-                        0
-                    }
-                } else {
-                    0
-                }
-            } else {
-                0
-            };
             let part = if horz_ok && !vert_ok {
                 crate::tile_writer::Partition::Horz
             } else if vert_ok && !horz_ok {
@@ -501,15 +422,8 @@ fn fast_first_pass_square(
             } else {
                 crate::tile_writer::Partition::Split
             };
-            let gain = if !uniform_motion && !matches!(part, crate::tile_writer::Partition::Split) {
-                split_gain >> 2
-            } else {
-                split_gain
-            };
-            if split.saturating_add(gain) < leaf {
-                mask.set_partition(x, y, s, part);
-                return Some((split, sad, false, best_mv));
-            }
+            mask.set_partition(x, y, s, part);
+            return Some((split, sad, false, best_mv));
         }
         return Some((leaf, sad, floored, best_mv));
     }
