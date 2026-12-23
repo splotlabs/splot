@@ -569,24 +569,11 @@ fn cctx_cases(depth: BitDepth, coefficients: &[i32], reverse: &[i32]) {
     let [luma_size, chroma_size, _] = frame.plane_sizes() else {
         unreachable!("The fixture uses three planes");
     };
-    let row = |y: usize| &luma[y * luma_size.width()..][..luma_size.width()];
-    let weights = crate::encoder_syntax::CFL_FILTERS_420[1];
-    let (mut downsampled, mut chroma) = ([0; 64], [0; 64]);
-    for (y, (dst, c)) in downsampled
-        .chunks_exact_mut(8)
-        .zip(chroma.chunks_exact_mut(8))
-        .enumerate()
-    {
-        let at = 2 * y;
-        ScalarKernels.cfl_downsample(
-            &weights,
-            [row(at.saturating_sub(1)), row(at), row(at + 1)],
-            dst,
-        );
-        for (sample, &value) in c.iter_mut().zip(&u[y * chroma_size.width()..][..8]) {
-            *sample = i32::from(value);
-        }
-    }
+    let downsampled = core::array::from_fn::<_, 64, _>(|i| {
+        crate::cfl_filter::luma_at(luma, luma_size.width(), true, 1, i % 8, i / 8)
+    });
+    let chroma =
+        core::array::from_fn::<_, 64, _>(|i| i32::from(u[i / 8 * chroma_size.width() + i % 8]));
     cctx_stat(
         depth,
         "cctx_stats/64/cfl-fit",

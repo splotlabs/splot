@@ -1,231 +1,226 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! One chroma row of luma down-sampled by a § 7.13.5 CfL filter.
+//! Joint luma fits for the three CfL filters in § 7.13.5.
 
-use fearless_simd::{
-    Bytes as _, Simd, SimdBase as _, SimdCombine as _, SimdFrom as _, SimdWiden as _, i32x8, u16x8,
-    u64x2,
-};
+use crate::encoder_syntax::{CFL_FILTERS_420, CFL_FILTERS_422};
+use crate::frame::SourceFrame;
+use fearless_simd::{Simd, i32x4, prelude::*, u16x8};
+use splot_recon::PlaneSize;
 
-use super::{copy_short, low_lanes, pack_low_u16_8, store_last};
-
-const LANES: usize = 8;
-
-/// `Σ weights[r][k] · rows[r][2i + k − 1]` with each column clamped into its row.
-#[cfg(test)]
-fn tap(weights: &[[i32; 3]; 3], rows: [&[u16]; 3], i: usize) -> i32 {
-    let mut sum = 0;
-    for (row, taps) in rows.iter().zip(weights) {
-        let last = row.len().saturating_sub(1);
-        for (k, &weight) in taps.iter().enumerate() {
-            let x = (2 * i + k).saturating_sub(1).min(last);
-            sum += weight * i32::from(row.get(x).copied().unwrap_or(0));
-        }
-    }
-    sum
-}
-
-/// Each `out[i]` is [`tap`] `i`: rows `0..3` are the luma rows above, at and
-/// below the chroma row, and `weights[r][k]` weighs column `2i + k − 1`.
-#[cfg(test)]
-pub(crate) fn downsample_scalar(weights: &[[i32; 3]; 3], rows: [&[u16]; 3], out: &mut [i32]) {
-    for (i, sample) in out.iter_mut().enumerate() {
-        *sample = tap(weights, rows, i);
-    }
-}
-
-/// [`downsample_scalar`] in eight lanes. A group whose columns leave a row
-/// reads them clamped from a copy, and a final group overlaps the one before
-/// it.
-pub(crate) fn downsample_simd(weights: &[[i32; 3]; 3], rows: [&[u16]; 3], out: &mut [i32]) {
-    super::encode_simd!(simd => downsample_kernel(simd, weights, rows, out));
-}
-
-#[inline]
-fn downsample_kernel<S: Simd>(
-    simd: S,
-    weights: &[[i32; 3]; 3],
-    rows: [&[u16]; 3],
-    out: &mut [i32],
-) {
-    let n = out.len();
-    let mut i = 0;
-    while i + LANES <= n {
-        group_at(simd, weights, rows, i).store_slice(&mut out[i..i + LANES]);
-        i += LANES;
-    }
-    if n.is_multiple_of(LANES) {
-        return;
-    }
-    if n > LANES {
-        store_last(out, &group_at(simd, weights, rows, n - LANES).into());
-    } else {
-        let lanes: [i32; LANES] = group_at(simd, weights, rows, 0).into();
-        copy_short(out, &lanes[..n]);
-    }
-}
-
-/// The eight outputs from `i`: each row loads 16 luma samples from `2i`,
-/// clamps columns past the end, and shifts the odd samples by one lane
-/// with column `max(2i - 1, 0)` to form the left neighbours.
-#[expect(
-    clippy::inline_always,
-    reason = "the loop and the final group call it; out of line it loses the target features"
-)]
-#[inline(always)]
-fn group_at<S: Simd>(simd: S, weights: &[[i32; 3]; 3], rows: [&[u16]; 3], i: usize) -> i32x8<S> {
-    let base = 2 * i;
-    let wide = |v: u16x8<S>| {
-        let (lo, hi) = v.widen();
-        lo.combine(hi).bitcast::<i32x8<S>>()
+/// Residual energy for all three CfL filters over complete chroma blocks.
+pub(crate) fn costs(frame: &SourceFrame) -> [u128; 3] {
+    let &[luma, chroma, _] = frame.plane_sizes() else {
+        return [0; 3];
     };
-    let mut sum = i32x8::splat(simd, 0);
-    for (&row, &[left, centre, right]) in rows.iter().zip(weights) {
-        if [left, centre, right] == [0, 0, 0] {
-            continue;
-        }
-        let last_idx = row.len().saturating_sub(1);
-        let left0 = row
-            .get(base.saturating_sub(1).min(last_idx))
-            .copied()
-            .unwrap_or(0);
-        let (lo, hi) = if base + 2 * LANES <= row.len() {
-            (
-                u16x8::from_slice(simd, &row[base..base + LANES]),
-                u16x8::from_slice(simd, &row[base + LANES..base + 2 * LANES]),
-            )
-        } else {
-            let fill = u16x8::splat(simd, row.last().copied().unwrap_or(0));
-            let rem = row.len().saturating_sub(base);
-            if rem >= LANES {
-                let lo = u16x8::from_slice(simd, &row[base..base + LANES]);
-                let hi_rem = rem - LANES;
-                let hi = if hi_rem == 0 {
-                    fill
-                } else {
-                    let keep = u16x8::load_array(simd, low_lanes(hi_rem));
-                    let raw: u16x8<S> =
-                        u64x2::simd_from(simd, pack_low_u16_8(&row[base + LANES..])).bitcast();
-                    (raw & keep) | (fill & !keep)
-                };
-                (lo, hi)
-            } else if rem > 0 {
-                let keep = u16x8::load_array(simd, low_lanes(rem));
-                let raw: u16x8<S> = u64x2::simd_from(simd, pack_low_u16_8(&row[base..])).bitcast();
-                ((raw & keep) | (fill & !keep), fill)
-            } else {
-                (fill, fill)
-            }
-        };
-        #[cfg(target_arch = "x86_64")]
-        if let Some(t) = simd.level().as_avx2() {
-            use core::arch::x86_64::*;
-            use fearless_simd::SimdInto;
-            fearless_simd::kernel!(
-                /// A dword holds the even sample below its odd neighbour. Extract both already widened.
-                #[inline]
-                fn taps(
-                    _t: Avx2,
-                    lo: __m128i,
-                    hi: __m128i,
-                    first: u16,
-                    weights: [i32; 3],
-                ) -> __m256i {
-                    let [left, centre, right] = weights;
-                    let pairs = _mm256_set_m128i(hi, lo);
-                    let even = _mm256_and_si256(pairs, _mm256_set1_epi32(0xffff));
-                    let odd = _mm256_srli_epi32::<16>(pairs);
-                    let shifted =
-                        _mm256_permutevar8x32_epi32(odd, _mm256_setr_epi32(0, 0, 1, 2, 3, 4, 5, 6));
-                    let prev =
-                        _mm256_blend_epi32::<1>(shifted, _mm256_set1_epi32(i32::from(first)));
-                    let mul = |x, w| _mm256_mullo_epi32(x, _mm256_set1_epi32(w));
-                    _mm256_add_epi32(
-                        mul(prev, left),
-                        _mm256_add_epi32(mul(even, centre), mul(odd, right)),
-                    )
-                }
-            );
-            let value: i32x8<S> =
-                taps(t, lo.into(), hi.into(), left0, [left, centre, right]).simd_into(simd);
-            sum += value;
-            continue;
-        }
-        let (even, odd) = lo.deinterleave(hi);
-        let prev = simd.slide_u16x8::<7>(u16x8::splat(simd, left0), odd);
-        sum += wide(prev) * left + wide(even) * centre + wide(odd) * right;
+    let (width, height) = (chroma.width(), chroma.height());
+    if width < 8 || height < 8 || width == luma.width() {
+        return [0; 3];
     }
-    sum
+    super::encode_simd!(simd => if luma.height() != height {
+        fit::<_, true>(simd, frame, luma, chroma)
+    } else {
+        fit::<_, false>(simd, frame, luma, chroma)
+    })
+}
+
+/// A filtered 10-bit sample is at most 8184 in Q3. The eight values per lane
+/// sum in u16 and all 64 squares sum in u32. Square the covariance in i128.
+fn fit<S: Simd, const VERTICAL: bool>(
+    simd: S,
+    frame: &SourceFrame,
+    y_size: PlaneSize,
+    c_size: PlaneSize,
+) -> [u128; 3] {
+    splot_core::in_scope!(simd, {
+        let [luma, u_plane, v_plane] = frame.planes();
+        let (luma_width, luma_height) = (y_size.width(), y_size.height());
+        let (width, height) = (c_size.width(), c_size.height());
+        let mut costs = [0u128; 3];
+        let zero = i32x4::splat(simd, 0);
+        let empty = u16x8::splat(simd, 0);
+        let dot = |a: u16x8<S>, b: u16x8<S>| a.cast_signed().pairwise_dot_product(b.cast_signed());
+        for top in (0..height / 8 * 8).step_by(8) {
+            for left in (0..width / 8 * 8).step_by(8) {
+                let mut sums = [empty; 5];
+                let mut squares = [zero; 5];
+                let mut cross = [[zero; 2]; 3];
+                let x = 2 * left;
+                let load = |y: usize| {
+                    splot_core::in_scope!(simd, {
+                        let row = &luma[y * luma_width..(y + 1) * luma_width];
+                        let lo = u16x8::from_slice(simd, &row[x..x + 8]);
+                        let hi = if x + 16 <= luma_width {
+                            u16x8::from_slice(simd, &row[x + 8..x + 16])
+                        } else {
+                            simd.slide_u16x8::<1>(
+                                u16x8::from_slice(simd, &row[x + 7..x + 15]),
+                                u16x8::splat(simd, row[x + 14]),
+                            )
+                        };
+                        let (mid, right) = lo.deinterleave(hi);
+                        let prev = simd
+                            .slide_u16x8::<7>(u16x8::splat(simd, row[x.saturating_sub(1)]), right);
+                        [prev, mid, right]
+                    })
+                };
+                let mut above = if VERTICAL {
+                    load((2 * top).saturating_sub(1))
+                } else {
+                    [empty; 3]
+                };
+                for row in top..top + 8 {
+                    let pos = row * width + left;
+                    let [cb, cr] =
+                        [u_plane, v_plane].map(|s| u16x8::from_slice(simd, &s[pos..pos + 8]));
+                    let mid = load(row << VERTICAL as usize);
+                    let below = if VERTICAL {
+                        load((2 * row + 1).min(luma_height - 1))
+                    } else {
+                        [empty; 3]
+                    };
+                    let filter = |index: usize| {
+                        splot_core::in_scope!(simd, {
+                            let taps =
+                                |[prev, centre, right]: [u16x8<S>; 3], [a, b, c]: [i32; 3]| {
+                                    prev * (a as u16) + centre * (b as u16) + right * (c as u16)
+                                };
+                            if VERTICAL {
+                                let [upper, centre, lower] = CFL_FILTERS_420[index];
+                                taps(above, upper) + taps(mid, centre) + taps(below, lower)
+                            } else {
+                                taps(mid, CFL_FILTERS_422[index])
+                            }
+                        })
+                    };
+                    let [l0, l1, l2] = [0, 1, 2].map(filter);
+                    above = below;
+                    for (i, s) in [l0, l1, l2, cb, cr].into_iter().enumerate() {
+                        sums[i] += s;
+                        squares[i] += dot(s, s);
+                        if i < 3 {
+                            cross[i][0] += dot(s, cb);
+                            cross[i][1] += dot(s, cr);
+                        }
+                    }
+                }
+                let sums = sums.map(|sum| i128::from(sum.pairwise_widening_add().reduce_sum()));
+                let var: [i128; 5] = std::array::from_fn(|i| {
+                    64 * i128::from(squares[i].cast_unsigned().reduce_sum()) - sums[i] * sums[i]
+                });
+                for (i, cost) in costs.iter_mut().enumerate() {
+                    for (j, product) in cross[i].into_iter().enumerate() {
+                        let cov = 64 * i128::from(product.reduce_sum()) - sums[i] * sums[j + 3];
+                        let explained = if var[i] > 0 { cov * cov / var[i] } else { 0 };
+                        *cost += u128::try_from(var[j + 3] - explained).unwrap_or(0);
+                    }
+                }
+            }
+        }
+        costs
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn costs_scalar(frame: &SourceFrame) -> [u128; 3] {
+    let &[luma, chroma, _] = frame.plane_sizes() else {
+        return [0; 3];
+    };
+    let (width, height) = (chroma.width(), chroma.height());
+    if luma.width() == width {
+        return [0; 3];
+    }
+    let [source, u_plane, v_plane] = frame.planes();
+    let mut costs = [0; 3];
+    for (filter, cost) in costs.iter_mut().enumerate() {
+        for top in (0..height / 8 * 8).step_by(8) {
+            for left in (0..width / 8 * 8).step_by(8) {
+                for plane in [u_plane, v_plane] {
+                    let mut sums = [0i128; 5];
+                    for row in top..top + 8 {
+                        for col in left..left + 8 {
+                            let l = i128::from(crate::cfl_filter::luma_at(
+                                source,
+                                luma.width(),
+                                luma.height() != height,
+                                filter,
+                                col,
+                                row,
+                            ));
+                            let c = i128::from(plane[row * width + col]);
+                            for (sum, term) in sums.iter_mut().zip([l, c, l * l, c * c, l * c]) {
+                                *sum += term;
+                            }
+                        }
+                    }
+                    let [sl, sc, ll, cc, lc] = sums;
+                    let den = 64 * ll - sl * sl;
+                    let dot = 64 * lc - sl * sc;
+                    let fit = if den > 0 { dot * dot / den } else { 0 };
+                    *cost += (64 * cc - sc * sc - fit) as u128;
+                }
+            }
+        }
+    }
+    costs
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::encoder_syntax::{CFL_FILTERS_420, CFL_FILTERS_422};
-    use crate::kernels::{GUARDS, tail_lengths, test_samples};
+    use super::*;
+    use crate::{BitDepth, PixelFormat, config::Config, kernels::test_samples};
     use proptest::prelude::*;
 
-    use super::*;
-
-    proptest! {
-        /// Rows of different asymmetric ranges and lengths, odd and short too,
-        /// and every 4:2:0 and 4:2:2 filter.
-        #[test]
-        fn simd_matches_scalar(
-            above in prop::collection::vec(0u16..1024, 0..80),
-            at in prop::collection::vec(200u16..900, 0..80),
-            below in prop::collection::vec(0u16..300, 0..80),
-            filter in 0..6usize,
-            width in 0..40usize,
-        ) {
-            let weights = match filter {
-                0..3 => CFL_FILTERS_420[filter],
-                _ => [[0; 3], CFL_FILTERS_422[filter - 3], [0; 3]],
-            };
-            let rows = [above.as_slice(), at.as_slice(), below.as_slice()];
-            let (mut scalar, mut simd) = (vec![0; width], vec![0; width]);
-            downsample_scalar(&weights, rows, &mut scalar);
-            downsample_simd(&weights, rows, &mut simd);
-            prop_assert_eq!(scalar, simd);
+    fn check(size: (u32, u32), format: PixelFormat, depth: BitDepth, seed: u32, pattern: u32) {
+        let mut cfg = Config::new(size.0, size.1);
+        cfg.bit_depth = depth;
+        cfg.chroma = format;
+        let sizes = cfg.plane_sizes().unwrap();
+        let data = core::array::from_fn(|i| {
+            let n = sizes[i].width() * sizes[i].height();
+            let max = depth.max_sample();
+            match pattern {
+                0 => vec![0; n],
+                1 => vec![max; n],
+                2 => (0..n).map(|p| [0, max][(p + i) & 1]).collect(),
+                3 if i == 1 => vec![0; n],
+                4 if i == 2 => vec![max; n],
+                _ => test_samples(n, u32::from(depth.bits()), seed.wrapping_add(i as u32)),
+            }
+        });
+        let frame = SourceFrame::new(&cfg, 0, data).unwrap();
+        assert_eq!(
+            costs(&frame),
+            costs_scalar(&frame),
+            "{size:?} {format:?} {depth:?} pattern {pattern}"
+        );
+        if pattern <= 1 {
+            assert_eq!(crate::cfl_filter::cfl_ds_filter(&frame), 0);
         }
     }
 
-    /// The 4:2:0 filter `1` weighs `1 2 1` around each even column of the
-    /// two rows at and below, clamped at the left edge.
-    #[test]
-    fn taps_columns_around_the_even_sample() {
-        let at = [10u16, 20, 30, 40];
-        let below = [1u16, 2, 3, 4];
-        let mut out = [0; 2];
-        downsample_simd(&CFL_FILTERS_420[1], [&[], &at, &below], &mut out);
-        assert_eq!(out, [10 + 20 + 20 + 1 + 2 + 2, 20 + 60 + 40 + 2 + 6 + 4]);
+    proptest! {
+        #[test]
+        fn fits_match_at_partial_and_odd_sizes(
+            w in 1u32..100,
+            h in 1u32..65,
+            seed in any::<u32>(),
+            ten in any::<bool>(),
+            vertical in any::<bool>(),
+        ) {
+            let depth = if ten { BitDepth::Ten } else { BitDepth::Eight };
+            let format = if vertical { PixelFormat::Yuv420 } else { PixelFormat::Yuv422 };
+            check((w, h), format, depth, seed, 5);
+        }
     }
 
-    /// Rows as wide as the chroma row needs, and shorter ones of unequal
-    /// lengths whose right columns clamp.
     #[test]
-    fn simd_matches_scalar_at_every_tail_length() {
-        let filters = [
-            CFL_FILTERS_420[0],
-            CFL_FILTERS_420[1],
-            CFL_FILTERS_420[2],
-            [[0; 3], CFL_FILTERS_422[1], [0; 3]],
-        ];
-        for bits in [8, 10] {
-            for width in tail_lengths(LANES) {
-                for short in [0, 1, 3, 2 * width] {
-                    let luma = (2 * width).saturating_sub(short);
-                    let (above, at) =
-                        (test_samples(luma, bits, 1), test_samples(luma + 1, bits, 2));
-                    let below = test_samples(luma.saturating_sub(1), bits, 3);
-                    let rows = [above.as_slice(), at.as_slice(), below.as_slice()];
-                    for weights in &filters {
-                        let (mut scalar, mut simd) =
-                            (vec![5; width + GUARDS], vec![5; width + GUARDS]);
-                        downsample_scalar(weights, rows, &mut scalar[..width]);
-                        downsample_simd(weights, rows, &mut simd[..width]);
-                        assert_eq!(simd, scalar, "{bits}-bit, {width}, short {short}");
-                        assert!(simd[width..].iter().all(|&guard| guard == 5));
+    fn fits_match_at_extremes_and_across_every_block_boundary() {
+        for format in [PixelFormat::Yuv420, PixelFormat::Yuv422] {
+            for depth in [BitDepth::Eight, BitDepth::Ten] {
+                for w in 14..=33 {
+                    for pattern in 0..=5 {
+                        check((w, 31), format, depth, 0x53ab, pattern);
                     }
                 }
             }
