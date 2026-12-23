@@ -256,7 +256,11 @@ pub(crate) fn estimate_with_original(
     let pad = chroma == PixelFormat::Yuv420 && noisy[1] != noisy[2];
     let fit = ar::fit(&planes, noisy, sub);
     let mut model = model_shape(fit.lag, [noisy[0], noisy[1] || pad, noisy[2] || pad], modes);
-    let gains = ar::calibrate(&mut model, &fit, chroma, bit_depth, from_residual)?;
+    let calibrate = match frame.planes() {
+        SourcePlanes::Eight(_) => ar::calibrate::<u8>,
+        SourcePlanes::Ten(_) => ar::calibrate::<u16>,
+    };
+    let gains = calibrate(&mut model, &fit, chroma, bit_depth, from_residual)?;
 
     let mut targets: [Vec<(u8, f64)>; 3] = Default::default();
     let mut chroma_blocks: [Vec<(f64, f64, f64)>; 3] = Default::default();
@@ -642,8 +646,8 @@ fn plane_noise_residual<T: ReconSample>(
 /// (1-DOF block mean removed), matching [`plane_noise_residual`].
 #[cold]
 #[inline(never)]
-fn plane_noise_direct(
-    samples: &[u16],
+fn plane_noise_direct<T: ReconSample>(
+    samples: &[T],
     width: usize,
     block: (usize, usize),
     grid: (usize, usize),
@@ -660,7 +664,7 @@ fn plane_noise_direct(
             let mut sum = 0.0;
             for y in 0..block_h {
                 for x in 0..block_w {
-                    sum += f64::from(samples[(top + y) * width + left + x]);
+                    sum += f64::from(samples[(top + y) * width + left + x].to_u16());
                 }
             }
             let mean = sum / count;
@@ -668,7 +672,7 @@ fn plane_noise_direct(
             for y in 0..block_h {
                 for x in 0..block_w {
                     let idx = (top + y) * width + left + x;
-                    let value = f64::from(samples[idx]) - mean;
+                    let value = f64::from(samples[idx].to_u16()) - mean;
                     residual[idx] = value as f32;
                     energy += value * value;
                 }
