@@ -827,6 +827,12 @@ impl IntraTileSyntax {
         })
     }
 
+    /// Whether a TIP block of `(width, height)` samples predicts in units of
+    /// 16x16, not 8x8, samples (§ 7.13.3.1).
+    pub(crate) fn tip_16x16_units(&self, (width, height): (usize, usize)) -> bool {
+        (self.inter.as_ref()).is_some_and(|inter| inter.tile.tip_16x16_units(width / 4, height / 4))
+    }
+
     /// The luma transform blocks of the TIP `NEARMV` prediction of `leaf` with
     /// `tip_global_wtd_index = weight` (§ 7.13.3.1), each with its row-major
     /// samples, for a frame-level weight choice. The prediction overwrites the

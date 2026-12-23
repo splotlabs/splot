@@ -1139,9 +1139,10 @@ impl EncoderInterTile {
         )
     }
 
-    /// Whether the sequence enables `enable_tip_refinemv`.
-    fn tip_refinemv(&self) -> bool {
-        self.sequence.inter.enable_tip_refinemv
+    /// Whether a TIP block of `n4w` by `n4h` 4x4 units predicts in units of
+    /// 16x16, not 8x8, samples (§ 7.13.3.1).
+    pub(super) fn tip_16x16_units(&self, n4w: usize, n4h: usize) -> bool {
+        tip::reference_uses_16x16_units(n4w, n4h, self.sequence.inter.enable_tip_refinemv)
     }
 
     /// The decoder's refined motion of the compound block `placed` with
@@ -1476,7 +1477,7 @@ impl EncoderInterTile {
                 EncoderMotion::Warp(_) | EncoderMotion::Bru { .. } => false,
             },
             tip_size_16x16: matches!(motion, EncoderMotion::Single(single) if single.tip)
-                && tip::reference_uses_16x16_units(block.bw4, block.bh4, self.tip_refinemv()),
+                && self.tip_16x16_units(block.bw4, block.bh4),
             blend,
         };
         Ok((block, syntax, parsed))
@@ -1575,7 +1576,7 @@ impl EncoderInterTile {
         });
         let sub_pu_size = match motion {
             EncoderMotion::Single(single) if single.tip => {
-                let units16 = tip::reference_uses_16x16_units(n4w, n4h, self.tip_refinemv());
+                let units16 = self.tip_16x16_units(n4w, n4h);
                 Some(
                     splot_decode::codec_shared::filters::deblock::DeblockSubPuSize::square(
                         if units16 { 16 } else { 8 },

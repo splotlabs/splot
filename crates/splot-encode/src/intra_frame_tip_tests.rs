@@ -603,6 +603,74 @@ fn refined_tip_units_match_the_decoder_in_a_zooming_frame() {
     assert!(leaves.iter().sum::<usize>() > 0);
 }
 
+/// Compares the SATD that `kept` gives for each TIP `NEARMV` candidate of
+/// `node` and the nodes inside it, smallest first, with that of `new`, which
+/// keeps nothing; returns how many vectors repeat an earlier one in `seen`.
+fn check_tip_satds(
+    syntax: &mut IntraTileSyntax,
+    node: PartitionNode,
+    [kept, new]: [&mut SourceResidualCoder<'_>; 2],
+    seen: &mut Vec<MotionVector>,
+) -> core::result::Result<usize, TileWriterError> {
+    let (width, height) = node.dimensions()?;
+    let options = syntax.partition_options(node)?;
+    let mut repeats = 0;
+    if width > 8 && options.allows(Partition::Split) {
+        for child in syntax.children(node, Partition::Split)? {
+            if syntax.in_frame(child) {
+                repeats += check_tip_satds(syntax, child, [&mut *kept, &mut *new], seen)?;
+            }
+        }
+    }
+    let leaf = syntax.leaf(node)?;
+    if !options.allows(Partition::None) || !syntax.tip_allowed(&leaf)? {
+        return Ok(repeats);
+    }
+    let rect = (node.col4() * 4, node.row4() * 4, width, height);
+    let tip = syntax.reference_count();
+    for (drl, mv) in (syntax.single_mvs(&leaf, tip)?.near.into_iter()).enumerate() {
+        let modes = crate::fast_md::single_inter_modes(tip, InterMode::Near, drl, mv);
+        let candidate = (InterPrediction::Single(modes), mv);
+        let [kept, new] = [&mut *kept, &mut *new]
+            .map(|coder| crate::fast_md::tip_satd(syntax, coder, (&leaf, rect), candidate));
+        assert_eq!(kept?, new?, "{rect:?} {mv:?}");
+        repeats += usize::from(seen.contains(&mv));
+        seen.push(mv);
+    }
+    Ok(repeats)
+}
+
+/// Blocks of all sizes share the SATD of their TIP units, with 8x8 units and
+/// with 16x16 units, also at the frame edge and with a full cache.
+#[test]
+fn kept_tip_satds_are_those_of_a_new_prediction() {
+    use crate::fast_md::{TIP_VECTORS, TipSatds};
+    let cases = [(true, TIP_VECTORS), (false, TIP_VECTORS), (true, 1)];
+    let repeats = each_case(cases, |(refined, limit)| {
+        let mut config = config(184, 120, BitDepth::Eight, 9, 110);
+        (config.preset_overrides).extend([("tip_refinemv".into(), refined.to_string())]);
+        let source = PaddedSource::new(&zooming_frame(&config, 1), config.chroma, 184, 120);
+        let lambda = Lambda::from_qindex(110, config.bit_depth).unwrap();
+        let preset = fast_p6();
+        let coder = || SourceResidualCoder::new(&source, 110, config.bit_depth, &preset, lambda);
+        let (mut kept, mut new) = (coder(), coder());
+        kept.tip_satds = TipSatds::new(limit);
+        new.tip_satds = TipSatds::new(0);
+        let mut repeats = 0;
+        super::inter_stream_of(
+            &config,
+            0x71F,
+            zooming_frame,
+            |syntax, node, rng, coverage| {
+                repeats += check_tip_satds(syntax, node, [&mut kept, &mut new], &mut Vec::new())?;
+                tip_tree(syntax, node, rng, coverage)
+            },
+        );
+        repeats
+    });
+    assert!(repeats.iter().all(|&repeats| repeats > 0), "{repeats:?}");
+}
+
 /// A noisy panning frame for the film grain tests.
 fn grainy_panning_frame(config: &Config, index: u32) -> SourceFrame {
     super::grain_streams::with_noise(config, &panning_frame(config, index), 5 + index)
