@@ -116,6 +116,10 @@ fn record_worker_trial(
     }
 }
 
+/// The decision of a superblock, its target qindex, and the decisions of its
+/// final coding when the search already made it.
+pub(crate) type DecidedSuperblock = (SuperblockDecision, Option<u32>, Option<FrameDecisions>);
+
 /// The coding decisions of one tile, kept for the second pass.
 #[derive(Default)]
 pub(crate) struct FrameDecisions {
@@ -186,7 +190,7 @@ impl FrameDecisions {
     pub(crate) fn write_superblock_with_refs(
         &mut self,
         writer: &mut KeyFrameTileWriter,
-        entry: (SuperblockDecision, Option<u32>),
+        entry: DecidedSuperblock,
         coder: &mut impl ResidualCoder,
         row_refs: Option<&RowReferences<'_, u16>>,
     ) -> core::result::Result<(), TileWriterError> {
@@ -197,7 +201,7 @@ impl FrameDecisions {
     pub(crate) fn commit_superblock(
         &mut self,
         writer: &mut KeyFrameTileWriter,
-        entry: (SuperblockDecision, Option<u32>),
+        entry: DecidedSuperblock,
         coder: &mut impl ResidualCoder,
     ) -> core::result::Result<(), TileWriterError> {
         self.record_superblock(writer, entry, coder, false, None)
@@ -206,11 +210,17 @@ impl FrameDecisions {
     fn record_superblock(
         &mut self,
         writer: &mut KeyFrameTileWriter,
-        (decision, qindex): (SuperblockDecision, Option<u32>),
+        (decision, qindex, coded): DecidedSuperblock,
         coder: &mut impl ResidualCoder,
         write: bool,
         row_refs: Option<&RowReferences<'_, u16>>,
     ) -> core::result::Result<(), TileWriterError> {
+        if let Some(coded) = coded {
+            let mut replay = Replay::new(coded.transforms, coded.palette_maps);
+            let entry = (decision, qindex, None);
+            self.record_superblock(writer, entry, &mut replay, write, row_refs)?;
+            return replay.finish();
+        }
         if self.skip_recording && write {
             writer.write_superblock_with_refs(&decision, coder, row_refs)?;
             let warp = decision
@@ -261,10 +271,15 @@ impl FrameDecisions {
             committed.palette_maps.clone(),
             None,
         )?;
-        self.superblocks.extend(committed.superblocks);
-        self.transforms.extend(committed.transforms);
-        self.palette_maps.extend(committed.palette_maps);
+        self.extend(committed);
         Ok(())
+    }
+
+    /// Appends the decisions that `other` kept.
+    pub(crate) fn extend(&mut self, other: Self) {
+        self.superblocks.extend(other.superblocks);
+        self.transforms.extend(other.transforms);
+        self.palette_maps.extend(other.palette_maps);
     }
 
     /// Writes the kept decisions again through `writer`.
@@ -289,17 +304,14 @@ impl FrameDecisions {
         palette_maps: Vec<Vec<u8>>,
         row_refs: Option<&RowReferences<'_, u16>>,
     ) -> core::result::Result<(), TileWriterError> {
-        let mut replay = Replay(transforms.into_iter(), palette_maps.into_iter(), Vec::new());
+        let mut replay = Replay::new(transforms, palette_maps);
         for (decision, qindex) in superblocks {
             if let Some(qindex) = *qindex {
                 writer.set_superblock_qindex(qindex)?;
             }
             writer.write_superblock_with_refs(decision, &mut replay, row_refs)?;
         }
-        if replay.0.next().is_some() || replay.1.next().is_some() {
-            return Err(TileWriterError::Shape("replayed transform count"));
-        }
-        Ok(())
+        replay.finish()
     }
 }
 
@@ -367,6 +379,20 @@ struct Replay(
     std::vec::IntoIter<Vec<u8>>,
     Vec<u8>,
 );
+
+impl Replay {
+    fn new(transforms: Vec<TransformDecision>, palette_maps: Vec<Vec<u8>>) -> Self {
+        Self(transforms.into_iter(), palette_maps.into_iter(), Vec::new())
+    }
+
+    /// Checks that the coding used every kept decision.
+    fn finish(mut self) -> core::result::Result<(), TileWriterError> {
+        if self.0.next().is_some() || self.1.next().is_some() {
+            return Err(TileWriterError::Shape("replayed transform count"));
+        }
+        Ok(())
+    }
+}
 
 impl ResidualCoder for Replay {
     fn needs_prediction(&self) -> bool {
@@ -1540,9 +1566,9 @@ impl Search<'_> {
 
 /// SSE of each visible plane of `frame` against `source`, which must have the
 /// same planes and sizes.
-pub(crate) fn frame_sse<T: ReconSample>(
-    source: [Option<PlaneSlice<'_, T>>; 3],
-    frame: &DecodedFrame<u16>,
+pub(crate) fn frame_sse<S: ReconSample, T: ReconSample>(
+    source: [Option<PlaneSlice<'_, S>>; 3],
+    frame: &DecodedFrame<T>,
 ) -> Result<[u64; 3]> {
     let mut sse = [0; 3];
     let planes = [PlaneId::Y, PlaneId::U, PlaneId::V].map(|id| frame.plane(id));
@@ -1560,9 +1586,9 @@ pub(crate) fn frame_sse<T: ReconSample>(
 
 /// SSE of `plane` against `source` over the visible part of
 /// `(left, top, width, height)`.
-fn plane_sse<T: ReconSample>(
-    source: PlaneSlice<'_, T>,
-    plane: &Plane<u16>,
+fn plane_sse<S: ReconSample, T: ReconSample>(
+    source: PlaneSlice<'_, S>,
+    plane: &Plane<T>,
     (left, top, width, height): (usize, usize, usize, usize),
 ) -> u64 {
     let right = left.saturating_add(width).min(source.width());

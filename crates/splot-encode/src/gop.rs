@@ -248,6 +248,11 @@ pub(crate) struct GopPlanner {
     scheduled_key: u64,
     /// Scene cuts not planned yet, ascending.
     cuts: Vec<u64>,
+    /// Those that are flashes, and flashes that are too near a key frame to be
+    /// in `cuts`.
+    flashes: Vec<u64>,
+    /// See [`Self::set_window`].
+    window_end: u64,
     after_output: bool,
     /// Display index of the last frame of the mini-GOP being planned.
     last_display: u64,
@@ -315,6 +320,8 @@ impl GopPlanner {
             hint_base: 0,
             scheduled_key: 0,
             cuts: Vec::new(),
+            flashes: Vec::new(),
+            window_end: 0,
             after_output: true,
             last_display: 0,
             intra_only: 0,
@@ -461,10 +468,7 @@ impl GopPlanner {
     fn open_loop_next(&self) -> bool {
         self.open_loop_key > 0
             && self.scheduled_key > self.start_display
-            && self
-                .cuts
-                .first()
-                .is_none_or(|&cut| cut > self.scheduled_key)
+            && self.next_cut().is_none_or(|cut| cut > self.scheduled_key)
             && (self.periodic_keys + 1).is_multiple_of(self.open_loop_key)
     }
 
@@ -544,7 +548,8 @@ impl GopPlanner {
     pub(crate) fn force_key(&mut self, display_index: u64) {
         let last = self
             .cuts
-            .last()
+            .iter()
+            .rfind(|cut| !self.flashes.contains(cut))
             .map_or(self.key_display, |&cut| cut.max(self.key_display));
         let last = display_index.saturating_sub(last) / self.keyint * self.keyint + last;
         if display_index >= self.next_display
@@ -554,6 +559,52 @@ impl GopPlanner {
             self.cuts.push(display_index);
             self.cuts.sort_unstable();
         }
+    }
+
+    /// Marks the frame `display_index`, given to [`Self::force_key`] before, as
+    /// a flash: it starts no key frame, and no mini-GOP ends at it, because the
+    /// frames around a flash predict badly from it.
+    pub(crate) fn add_flash(&mut self, display_index: u64) {
+        self.flashes.push(display_index);
+    }
+
+    /// Lets the next plans read `frames` input frames. The input frame after a
+    /// scene cut shows whether it is a flash, so a flash at the last of these
+    /// frames or later counts as a cut, whether the caller has sent that frame
+    /// or not.
+    pub(crate) fn set_window(&mut self, frames: usize) {
+        let next = self.next_display;
+        self.cuts.retain(|&cut| cut >= next);
+        self.flashes.retain(|&flash| flash >= next);
+        self.window_end = (next + frames as u64).saturating_sub(1);
+    }
+
+    /// The input frames that the next plan reads, see [`Self::set_window`].
+    pub(crate) fn window(&self) -> usize {
+        let frames = (self.window_end + 1).saturating_sub(self.next_display);
+        usize::try_from(frames).unwrap_or(usize::MAX)
+    }
+
+    fn is_flash(&self, display_index: u64) -> bool {
+        display_index < self.window_end && self.flashes.contains(&display_index)
+    }
+
+    fn next_cut(&self) -> Option<u64> {
+        self.cuts.iter().copied().find(|&cut| !self.is_flash(cut))
+    }
+
+    /// The length of the next mini-GOP in place of `len`, halved while it ends
+    /// at a flash. A mini-GOP with repeats or up to an open-loop key frame
+    /// keeps its length.
+    pub(crate) fn len_off_flash(&self, mut len: usize) -> usize {
+        let ends_at_flash = |len: usize| {
+            let last = self.next_display + len as u64 - 1;
+            !self.sef_repeat && last < self.next_key() && self.is_flash(last)
+        };
+        while len > 1 && ends_at_flash(len) {
+            len /= 2;
+        }
+        len
     }
 
     /// Makes the last input frame, `display_index`, a closed-loop key frame,
@@ -589,17 +640,28 @@ impl GopPlanner {
 
     /// The display index of the next key frame.
     pub(crate) fn next_key(&self) -> u64 {
-        self.cuts
-            .first()
-            .map_or(self.scheduled_key, |&cut| cut.min(self.scheduled_key))
+        self.next_cut()
+            .map_or(self.scheduled_key, |cut| cut.min(self.scheduled_key))
     }
 
     /// The number of frames the next [`Self::plan`] takes from `queued` input
-    /// frames: a key frame alone, a leading repeat alone, else a mini-GOP of
-    /// up to `mini_gop_size` coded frames that stops before the next key frame
-    /// and within half the order-hint window of the last shown reference.
-    /// `None` while too few frames are queued, unless the input has `ended`.
+    /// frames: [`Self::next_span`], but a mini-GOP that a key frame or the end
+    /// of the input cuts short takes the largest power of two, so that each of
+    /// its frames has its references at equal distances. A mini-GOP with
+    /// repeats or up to an open-loop key frame stays whole.
     pub(crate) fn next_len(&self, queued: usize, ended: bool) -> Option<usize> {
+        let span = self.next_span(queued, ended)?;
+        let whole = span as u64 >= self.mini_gop_size || self.sef_repeat || self.open_loop_next();
+        Some(self.len_off_flash(if whole { span } else { 1 << span.ilog2() }))
+    }
+
+    /// The same length without the split, for a window that cannot tell its
+    /// own end from the end of the input: a key frame alone, a leading repeat
+    /// alone, else a mini-GOP of up to `mini_gop_size` coded frames that stops
+    /// before the next key frame and within half the order-hint window of the
+    /// last shown reference. `None` while too few frames are queued, unless
+    /// the input has `ended`.
+    pub(crate) fn next_span(&self, queued: usize, ended: bool) -> Option<usize> {
         if queued == 0 {
             return None;
         }

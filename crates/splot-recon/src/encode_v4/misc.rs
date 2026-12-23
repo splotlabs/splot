@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Pure-L1 `x86-64-v4` AVX-512 encoder row/block kernels (`zmul = 0`):
-//! `pair_sum`, Wiener `pair_features`/`differences`, `compound_diff_mask`, and sorted palette.
+//! `pair_sum`, `compound_diff_mask`, and sorted palette.
 
 use splot_core::simd::SimdBackend;
 
@@ -48,54 +48,6 @@ pub fn pair_sum_v4(
         residual,
         out,
     );
-    false
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn v4_for_slices(
-    backend: Option<SimdBackend>,
-    min_len: usize,
-    len: usize,
-    srcs: &[&[u16]],
-) -> Option<splot_core::simd::Avx512V4> {
-    let v4 = backend.and_then(SimdBackend::avx512_v4)?;
-    (len >= min_len && srcs.iter().all(|s| s.len() >= len)).then_some(v4)
-}
-
-/// Computes `plus + minus - 2 * centre` (`zmul = 0`, `len >= 128`) in 16-lane ZMM registers.
-#[inline]
-pub fn pair_features_v4(
-    backend: Option<SimdBackend>,
-    plus: &[u16],
-    minus: &[u16],
-    centre: &[u16],
-    out: &mut [i32],
-) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        v4_for_slices(backend, 128, out.len(), &[plus, minus, centre]).is_some_and(|v4| {
-            crate::avx512_v4::encode_wiener_pair_features(v4, plus, minus, centre, out);
-            true
-        })
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        let _ = (backend, plus, minus, centre, out);
-        false
-    }
-}
-
-/// Computes `a - b` (`zmul = 0`, `len >= 64`) in 16-lane ZMM registers.
-#[inline]
-pub fn differences_v4(backend: Option<SimdBackend>, a: &[u16], b: &[u16], out: &mut [i32]) -> bool {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = v4_for_slices(backend, 64, out.len(), &[a, b]) {
-        crate::avx512_v4::encode_wiener_differences(v4, a, b, out);
-        return true;
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = (backend, a, b, out);
     false
 }
 
@@ -250,74 +202,6 @@ pub(crate) fn pair_sum_v4_impl(
         }
     }
     true
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-pub(crate) fn pair_features_v4_impl(plus: &[u16], minus: &[u16], centre: &[u16], out: &mut [i32]) {
-    use core::arch::x86_64::*;
-    let n = out.len().min(plus.len()).min(minus.len()).min(centre.len());
-    if n < 16 {
-        return;
-    }
-    let (plus, minus, centre, out) = (&plus[..n], &minus[..n], &centre[..n], &mut out[..n]);
-    let (pc, _) = plus.as_chunks::<16>();
-    let (mc, _) = minus.as_chunks::<16>();
-    let (cc, _) = centre.as_chunks::<16>();
-    let (oc, _) = out.as_chunks_mut::<16>();
-    let groups = pc.len().min(mc.len()).min(cc.len()).min(oc.len());
-    for i in 0..groups {
-        let vp = _mm512_cvtepu16_epi32(crate::avx512_v4::load_u16x16(&pc[i]));
-        let vm = _mm512_cvtepu16_epi32(crate::avx512_v4::load_u16x16(&mc[i]));
-        let vc = _mm512_cvtepu16_epi32(crate::avx512_v4::load_u16x16(&cc[i]));
-        let res = _mm512_sub_epi32(_mm512_add_epi32(vp, vm), _mm512_slli_epi32::<1>(vc));
-        crate::avx512_v4::store_i32x16(&mut oc[i], res);
-    }
-    if !n.is_multiple_of(16)
-        && let (Some(p), Some(m), Some(c), Some(dst)) = (
-            plus.last_chunk::<16>(),
-            minus.last_chunk::<16>(),
-            centre.last_chunk::<16>(),
-            out.last_chunk_mut::<16>(),
-        )
-    {
-        let vp = _mm512_cvtepu16_epi32(crate::avx512_v4::load_u16x16(p));
-        let vm = _mm512_cvtepu16_epi32(crate::avx512_v4::load_u16x16(m));
-        let vc = _mm512_cvtepu16_epi32(crate::avx512_v4::load_u16x16(c));
-        let res = _mm512_sub_epi32(_mm512_add_epi32(vp, vm), _mm512_slli_epi32::<1>(vc));
-        crate::avx512_v4::store_i32x16(dst, res);
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-pub(crate) fn differences_v4_impl(a: &[u16], b: &[u16], out: &mut [i32]) {
-    use core::arch::x86_64::*;
-    let n = out.len().min(a.len()).min(b.len());
-    if n < 16 {
-        return;
-    }
-    let (a, b, out) = (&a[..n], &b[..n], &mut out[..n]);
-    let (ac, _) = a.as_chunks::<16>();
-    let (bc, _) = b.as_chunks::<16>();
-    let (oc, _) = out.as_chunks_mut::<16>();
-    let groups = ac.len().min(bc.len()).min(oc.len());
-    for i in 0..groups {
-        let va = _mm512_cvtepu16_epi32(crate::avx512_v4::load_u16x16(&ac[i]));
-        let vb = _mm512_cvtepu16_epi32(crate::avx512_v4::load_u16x16(&bc[i]));
-        crate::avx512_v4::store_i32x16(&mut oc[i], _mm512_sub_epi32(va, vb));
-    }
-    if !n.is_multiple_of(16)
-        && let (Some(pa), Some(pb), Some(dst)) = (
-            a.last_chunk::<16>(),
-            b.last_chunk::<16>(),
-            out.last_chunk_mut::<16>(),
-        )
-    {
-        let va = _mm512_cvtepu16_epi32(crate::avx512_v4::load_u16x16(pa));
-        let vb = _mm512_cvtepu16_epi32(crate::avx512_v4::load_u16x16(pb));
-        crate::avx512_v4::store_i32x16(dst, _mm512_sub_epi32(va, vb));
-    }
 }
 
 #[cfg(target_arch = "x86_64")]

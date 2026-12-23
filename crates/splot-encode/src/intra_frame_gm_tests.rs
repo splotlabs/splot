@@ -278,8 +278,8 @@ fn estimated_stream_frames(
     };
     let mut encoder = Encoder::with_coder(config.clone(), Box::new(coder)).unwrap();
     let mut units = Vec::new();
-    for index in 0..=8 {
-        if index == 8 {
+    for index in 0..=9 {
+        if index == 9 {
             encoder.flush().unwrap();
         } else {
             encoder.send_frame(source(&config, index)).unwrap();
@@ -337,7 +337,7 @@ fn the_encoder_estimates_and_codes_global_motion() {
 }
 
 /// FNV-1a of the first `global_motion = 1` stream with rounded lookahead averages.
-const LEVEL_1_GOLDEN: u64 = 4_554_697_857_572_089_704;
+const LEVEL_1_GOLDEN: u64 = 11_885_048_715_860_163_295;
 
 pub(super) fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
@@ -405,17 +405,17 @@ fn global_motion_predict_changes_only_the_parameter_bits() {
 /// every other displayed frame identical and decoding to the encoder recon.
 #[test]
 fn global_motion_predict_can_keep_normal_frame_over_tip_output() {
-    let case = (160, 96, 6, 120);
+    let case = (160, 96, 6, 115);
     let plain = estimated_stream_frames(case, (2, false), 1, &[], super::warp::zooming_frame);
     let predict = estimated_stream_frames(case, (2, true), 1, &[], super::warp::zooming_frame);
-    assert_eq!(plain.counts, (6, 16, 0));
-    assert_eq!(predict.counts, (7, 20, 6));
+    assert_eq!(plain.counts, (7, 23, 0));
+    assert_eq!(predict.counts, (8, 28, 7));
     let switched: Vec<u64> = plain
         .tip_outputs
         .difference(&predict.tip_outputs)
         .copied()
         .collect();
-    assert_eq!(switched, vec![4]);
+    assert_eq!(switched, vec![5]);
     assert!(predict.tip_outputs.is_subset(&plain.tip_outputs));
     assert_eq!(
         predict.recons.keys().copied().collect::<Vec<_>>(),
@@ -428,7 +428,7 @@ fn global_motion_predict_can_keep_normal_frame_over_tip_output() {
             (plain.recons.get(&index) != Some(samples)).then_some(index)
         })
         .collect();
-    assert_eq!(changed, vec![4]);
+    assert_eq!(changed, vec![5]);
     let expected: Vec<u8> = predict.recons.into_values().flatten().collect();
     assert_same_samples(
         &decode(&predict.units),

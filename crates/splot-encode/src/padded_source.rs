@@ -68,7 +68,7 @@ impl PaddedSource {
         self.subsampling
     }
 
-    /// The view of each plane the source has.
+    /// The view of each plane the source has. Its samples include the padding.
     pub(crate) fn views(&self) -> [Option<PlaneSlice<'_>>; 3] {
         core::array::from_fn(|p| {
             let size = self.visible[p]?;
