@@ -119,7 +119,9 @@ fn tap_packs<S: Simd, A: ReconSample, B: ReconSample, const TAPS: usize>(
 }
 
 /// [`tap_packs`] for the phase `(xf, yf)` in eighths, not both zero. `below`
-/// is the offset of the sample below a prediction sample.
+/// is the offset of the sample below a prediction sample. With bounded strides
+/// the length of a window cannot overflow, so one check of it covers all its
+/// rows and taps.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
 fn interpolate<S: Simd, A: ReconSample, B: ReconSample>(
@@ -131,8 +133,6 @@ fn interpolate<S: Simd, A: ReconSample, B: ReconSample>(
     (xf, yf): (u32, u32),
     visit: impl FnMut(u16x16<S>, u16x16<S>),
 ) {
-    // The length of a window then cannot overflow, so one check of it covers
-    // all its rows and taps.
     let bounded = |len: usize| len <= 1 << 24;
     assert!(bounded(src.1) && bounded(pred.1) && bounded(below) && bounded(dims.width()));
     let splat = |weight: u32| u16x16::splat(simd, weight as u16);
