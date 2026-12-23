@@ -563,8 +563,8 @@ fn validate_rejects_unsupported_ranges() {
         ),
         (&[("hme_depth_floor", "33")], "hme_depth_floor"),
         (&[("hme_depth_floor", "0,0,0,33")], "hme_depth_floor"),
-        (&[("fast_partition", "4")], "fast_partition"),
-        (&[("fast_partition", "0,1,2,4")], "fast_partition"),
+        (&[("fast_partition", "5")], "fast_partition"),
+        (&[("fast_partition", "0,1,2,5")], "fast_partition"),
         (&[("skip_early_breakout", "33")], "skip_early_breakout"),
         (
             &[("skip_early_breakout", "0,0,0,33")],

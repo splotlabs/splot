@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use super::{Bits, Lambda, RdCost};
 use crate::hme::FrameMotion;
-use crate::preset::{FrameKind, PresetContext, PresetParams};
+use crate::preset::{PresetContext, PresetParams};
 use crate::tile_writer::{LeafChoice, Partition, PartitionTree, TileWriterError};
 use crate::trace::{PartitionOutcome, PartitionPruning};
 
@@ -156,8 +156,8 @@ pub(crate) trait PartitionSearch {
 /// first search chose, and a later visit codes that tree again in the new
 /// context instead of searching it again.
 ///
-/// Under `fast_partition` level 2, with [`merges_quadrants`], the binary shapes
-/// come from the coded quadrants: each half of `HORZ` codes its two quadrants
+/// Under `fast_partition` level 2 without screen tools, the binary shapes come
+/// from the coded quadrants: each half of `HORZ` codes its two quadrants
 /// first and `NONE` last, then `VERT` codes each half as one leaf, unless the
 /// square's `NONE` costs less. Such a leaf tries the choices of the quadrants
 /// it covers and searches only when it can code neither.
@@ -448,13 +448,6 @@ fn lower(a: Option<u128>, b: Option<u128>) -> Option<u128> {
     }
 }
 
-/// Whether the binary shapes of a frame at `fast_partition` level 2 merge
-/// coded quadrants: a later pass refines the leaves, or the frame is a key
-/// frame, which other frames refer to.
-fn merges_quadrants(preset: &PresetParams, context: PresetContext) -> bool {
-    preset.leaf_refine.at(context) || context.frame == FrameKind::Key
-}
-
 /// Searches `node`; with `merge`, as one leaf that tries those choices.
 fn search<S: PartitionSearch>(
     coder: &mut S,
@@ -539,22 +532,13 @@ fn search<S: PartitionSearch>(
     let mut candidates = candidates(coder, node, preset, extended)?;
     let fast_part = preset.fast_partition.at(coder.context());
     let screen = crate::mode_decision::md_cache::screen_tools_enabled(preset);
-    let merges =
-        levels.is_some() && fast_part == 2 && !screen && merges_quadrants(preset, coder.context());
+    let merges = levels.is_some() && fast_part == 2 && !screen;
     if merge.is_some() && candidates.iter().any(|&(p, _)| p == Partition::None) {
         candidates.retain(|&(p, _)| p == Partition::None);
     }
     if let Some(levels) = levels {
         let direct = fast_part >= 2
-            && filter_fast_candidates(
-                coder,
-                node,
-                levels,
-                fast_part,
-                screen,
-                merges,
-                &mut candidates,
-            )?;
+            && filter_fast_candidates(coder, node, levels, fast_part, screen, &mut candidates)?;
         if !direct {
             let (origin, size) = (coder.origin(node), coder.block_log2(node)?);
             let mut allowed_mask = 0u32;
@@ -1038,9 +1022,9 @@ fn quadtree_split<N>(candidates: &Candidates<N>, (w, h): (u32, u32)) -> Option<P
     }
 }
 
-/// Applies `fast_partition` level 2 (quadtree-only NSQ pruning, and with
-/// `merges` the shapes that merge coded quadrants after them) and level 3
-/// (direct single-pass open-loop quadtree) filtering to `candidates`. Returns
+/// Applies `fast_partition` level 2 (a quadtree, then the shapes that merge its
+/// coded quadrants), level 3 (quadtree only) and level 4 (direct single-pass
+/// open-loop quadtree) filtering to `candidates`. Returns
 /// `true` when `candidates` is already finalized without normal window checks.
 #[cold]
 #[inline(never)]
@@ -1050,7 +1034,6 @@ fn filter_fast_candidates<S: PartitionSearch>(
     levels: &Levels,
     fast_part: u8,
     screen: bool,
-    merges: bool,
     candidates: &mut Candidates<S::Node>,
 ) -> Result<bool, S::Error> {
     if candidates.len() <= 1 {
@@ -1058,7 +1041,7 @@ fn filter_fast_candidates<S: PartitionSearch>(
     }
     let (w, h) = coder.block_log2(node)?;
     let split = quadtree_split(candidates, (w, h));
-    if screen && fast_part <= 2 {
+    if screen && fast_part <= 3 {
         let split = split.or_else(|| {
             [Partition::Split, Partition::Horz, Partition::Vert]
                 .into_iter()
@@ -1073,6 +1056,7 @@ fn filter_fast_candidates<S: PartitionSearch>(
         }
         return Ok(false);
     }
+    let merges = fast_part == 2;
     if w != h {
         if let Some(split_kind) = split {
             candidates.retain(|&(p, _)| p == split_kind || merges && p == Partition::None);
@@ -1090,7 +1074,7 @@ fn filter_fast_candidates<S: PartitionSearch>(
             p == Partition::None || Some(p) == split || vert && p == Partition::Vert
         });
     }
-    if fast_part < 3 {
+    if fast_part < 4 {
         return Ok(false);
     }
     let Some((lo, _)) = levels.cell_bounds(coder.origin(node), (w, h)) else {

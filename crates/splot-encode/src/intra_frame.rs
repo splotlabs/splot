@@ -1109,7 +1109,7 @@ impl IntraFrameCoder {
         let intra = std::sync::Mutex::new(Vec::new());
         let trace = crate::trace::FrameCollector::new(self.trace.as_ref(), plan.display_index);
         let single_pass = fast_md_level >= 2
-            && self.preset.fast_partition.at(context) >= 3
+            && self.preset.fast_partition.at(context) >= 4
             && bru_modes.is_none();
         let may_replay =
             crate::loop_filter::may_need_tile_replay(&self.sequence, &self.preset, context, qindex);
