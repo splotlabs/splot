@@ -2202,77 +2202,66 @@ impl SourceResidualCoder<'_> {
         let rounding_q8 = self
             .fast_zero_cache
             .rounding_q8(syntax.leaf_is_inter(), self.qindex);
-        let mut levels = core::mem::take(&mut self.levels_buf);
+        let lambda = (use_tcq || use_rdoq || parity.is_some())
+            .then(|| self.coeff_lambda_q8(tx))
+            .transpose()?;
+        let levels = &mut self.levels_buf;
         if levels.len() < len {
             levels.resize(len, 0);
         }
-        let levels_slice = &mut levels[..len];
-        if parity.is_none() && !use_tcq && !use_rdoq {
-            let quantizer = block.quantizer(rounding_q8).map_err(kernel)?;
-            let nz = kernels()
-                .quantize_levels(&quantizer, coeffs, levels_slice)
-                .map_err(kernel)?;
-            out.clear();
-            if nz > 0 {
-                core::mem::swap(out, &mut levels);
-                out.truncate(len);
+        let dst = &mut levels[..len];
+        let span = if let Some(lambda_q8) = lambda {
+            let (rows, trellis) = &mut self.rates;
+            let span = if use_tcq {
+                let mut rates = CdfCoeffRates::new(syntax, tx, rows);
+                tcq(
+                    kernels(),
+                    &block,
+                    coeffs,
+                    (&mut rates, trellis),
+                    lambda_q8 * TCQ_LAMBDA_PERCENT / 100,
+                    dst,
+                )
+            } else if use_rdoq {
+                let mut rates = CdfCoeffRates::new(syntax, tx, rows);
+                rdoq(
+                    kernels(),
+                    &block,
+                    coeffs,
+                    &mut rates,
+                    lambda_q8,
+                    dst,
+                    dequant,
+                )
+            } else {
+                let quantizer = block.quantizer(rounding_q8).map_err(kernel)?;
+                kernels().quantize(&quantizer, coeffs, dst, dequant)
             }
-            self.levels_buf = levels;
-            return Ok(());
-        }
-        let mut fast_zero = false;
-        let lambda_q8 = self.coeff_lambda_q8(tx)?;
-        let (rows, trellis) = &mut self.rates;
-        if use_tcq {
-            let mut rates = CdfCoeffRates::new(syntax, tx, rows);
-            levels_slice.fill(0);
-            tcq(
-                kernels(),
-                &block,
-                coeffs,
-                (&mut rates, trellis),
-                lambda_q8 * TCQ_LAMBDA_PERCENT / 100,
-                levels_slice,
-            )
             .map_err(kernel)?;
-        } else if use_rdoq {
-            let mut rates = CdfCoeffRates::new(syntax, tx, rows);
-            levels_slice.fill(0);
-            rdoq(
-                kernels(),
-                &block,
-                coeffs,
-                &mut rates,
-                lambda_q8,
-                levels_slice,
-                dequant,
-            )
-            .map_err(kernel)?;
+            if span >= ParityHiding::MIN_AC as usize && parity.is_some() {
+                let mut rate_owner =
+                    (!self.candidate && !self.trial).then(|| CdfCoeffRates::new(syntax, tx, rows));
+                hide(
+                    parity,
+                    (&block, coeffs, lambda_q8),
+                    rate_owner.as_mut(),
+                    (dst, dequant),
+                )?;
+            }
+            span
         } else {
             let quantizer = block.quantizer(rounding_q8).map_err(kernel)?;
-            fast_zero = kernels()
-                .quantize(&quantizer, coeffs, levels_slice, dequant)
+            kernels()
+                .quantize_levels(&quantizer, coeffs, dst)
                 .map_err(kernel)?
-                == 0;
+        };
+        if span != 0 {
+            core::mem::swap(out, levels);
+            out.truncate(len);
+        } else {
+            out.clear();
         }
-        if parity.is_some() {
-            let mut rate_owner =
-                (!self.candidate && !self.trial).then(|| CdfCoeffRates::new(syntax, tx, rows));
-            hide(
-                parity,
-                (&block, coeffs, lambda_q8),
-                rate_owner.as_mut(),
-                (levels_slice, dequant),
-            )?;
-            fast_zero = false;
-        }
-        out.clear();
-        if !fast_zero
-            && ((!use_tcq && !use_rdoq && parity.is_none()) || levels_slice.iter().any(|&v| v != 0))
-        {
-            out.extend_from_slice(levels_slice);
-        }
-        self.levels_buf = levels;
+
         Ok(())
     }
 
