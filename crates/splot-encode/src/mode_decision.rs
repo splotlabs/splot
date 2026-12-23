@@ -2090,6 +2090,11 @@ impl PartitionSearch for TrialCoder<'_, '_> {
         Ok(found)
     }
 
+    #[cfg(feature = "search-observer")]
+    fn count_leaf(&mut self, metric: Metric) {
+        self.coder.work.add(metric, 1);
+    }
+
     fn try_code_leaf(&mut self, node: PartitionNode, choice: LeafChoice) -> Result<Option<RdCost>> {
         codable(self.code_leaf(node, choice))
     }
