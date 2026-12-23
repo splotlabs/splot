@@ -37,8 +37,6 @@ impl TrialCoder<'_, '_> {
         motion: &MotionSearch,
         tip: &SingleMvs,
     ) -> Result<Option<InterModes>> {
-        #[cfg(feature = "search-observer")]
-        self.coder.work.add(Metric::MotionSearch, 1);
         let ref_frame = self.syntax.reference_count();
         let modes = |mode, drl, mv| InterModes {
             ref_frame,

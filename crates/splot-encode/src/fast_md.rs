@@ -50,8 +50,6 @@ use crate::rd::partition::{
     PartitionMemo, PartitionSearch, search_guided_with_memo, select_first_pass_levels,
 };
 use crate::rd::{Bits, Lambda, RdCost};
-#[cfg(feature = "search-observer")]
-use crate::study::{Metric, Stage};
 use crate::tile_writer::coeffs::eob;
 use crate::tile_writer::{
     InterMode, InterModes, InterPrediction, KeyFrameTileWriter, LeafChoice, PARTITIONS, Partition,
@@ -492,11 +490,6 @@ fn write_fast_node<S: crate::symbol_encoder::SymbolSink>(
                 choice,
             )?;
         }
-        #[cfg(feature = "search-observer")]
-        {
-            state.coder.work.choice(Stage::Selected, choice);
-            state.coder.work.choice(Stage::Written, choice);
-        }
         let (lw, lh) = leaf.dimensions()?;
         if !is_chroma_sdp
             && choice.inter.is_none()
@@ -559,11 +552,7 @@ fn pick_screen_leaf_rd(
         }
         let mut sink = RateSink::adapting();
         let mut trial = Walk::trial(syntax, &mut sink);
-        #[cfg(feature = "search-observer")]
-        state.coder.work.choice(Stage::Tried, cand);
         if let Ok(blocks) = trial.write_leaf(leaf, cand, state.coder, 0..3) {
-            #[cfg(feature = "search-observer")]
-            state.coder.work.choice(Stage::Scored, cand);
             let mut distortion = 0u64;
             for tx in &blocks {
                 if syntax.reconstruction_into(tx, state.samples).is_ok()
@@ -723,13 +712,6 @@ fn choose_leaf_candidates(
         && syntax.inter_allowed(leaf)
         && (inputs.preset.large_inter || w.max(h) <= 64);
 
-    #[cfg(feature = "search-observer")]
-    coder.work.block(
-        syntax,
-        leaf,
-        inputs.preset.palette,
-        inter_ok && inputs.motion.is_some(),
-    );
     if inter_ok && let Some(motion) = inputs.motion {
         return choose_inter_leaf(
             syntax,
@@ -1000,10 +982,6 @@ fn choose_inter_leaf(
         }
         let skip_screen_me =
             inputs.level >= 2 && screen_tools && best.is_some_and(|(_, d, ..)| d <= (area >> 2));
-        #[cfg(feature = "search-observer")]
-        if !skip_screen_me {
-            coder.work.add(Metric::MotionSearch, 1);
-        }
         let (found, found_sad) = if skip_screen_me {
             (base, u64::MAX)
         } else if inputs.level >= 2 {
@@ -1120,8 +1098,6 @@ fn choose_inter_leaf(
             }
             let base = mvs.new_bases.first().copied().unwrap_or_default();
             if !(inputs.level >= 2 && !is_base && best.is_some_and(|(_, d, ..)| d <= area * 2)) {
-                #[cfg(feature = "search-observer")]
-                coder.work.add(Metric::MotionSearch, 1);
                 let found = if inputs.level >= 2 {
                     let cutoff = if best_sad != u64::MAX {
                         best_sad.saturating_add(best_sad >> 3)
@@ -1621,8 +1597,6 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
             self.coder.candidate = prev_cand;
             match rd {
                 Ok(rd_cost) => {
-                    #[cfg(feature = "search-observer")]
-                    self.coder.work.add(Metric::Reused, 1);
                     return Ok((rd_cost, choice));
                 }
                 Err(
@@ -1631,8 +1605,6 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
                         crate::encoder_syntax::EncoderSyntaxError::Unsupported(_),
                     ),
                 ) => {
-                    #[cfg(feature = "search-observer")]
-                    self.coder.work.add(Metric::ReuseUnsupported, 1);
                     self.restore(&start)?;
                 }
                 Err(error) => return Err(error),
@@ -1649,10 +1621,6 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
                 &leaf,
                 &mut self.samples,
             )?;
-            #[cfg(feature = "search-observer")]
-            for &choice in &shortlist[..count] {
-                self.coder.work.choice(Stage::Shortlisted, choice);
-            }
             let tx_split = lw.min(lh) >= 8
                 && self
                     .inputs
@@ -1671,8 +1639,6 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
                 }
                 let prev_cand = self.coder.candidate;
                 self.coder.candidate = true;
-                #[cfg(feature = "search-observer")]
-                self.coder.work.choice(Stage::Tried, cand);
                 let res = self.code_leaf(node, cand);
                 self.coder.candidate = prev_cand;
                 let rd = match res {
@@ -1683,22 +1649,14 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
                             crate::encoder_syntax::EncoderSyntaxError::Unsupported(_),
                         ),
                     ) => {
-                        #[cfg(feature = "search-observer")]
-                        self.coder.work.add(Metric::Unsupported, 1);
                         continue;
                     }
                     Err(error) => return Err(error),
                 };
-                #[cfg(feature = "search-observer")]
-                self.coder.work.choice(Stage::Scored, cand);
                 let coded = self.coded;
                 let better = best
                     .as_ref()
                     .is_none_or(|(b_rd, ..)| rd.cost(self.lambda) < b_rd.cost(self.lambda));
-                #[cfg(feature = "search-observer")]
-                if !coded && rd.distortion <= area {
-                    self.coder.work.add(Metric::ResidualExit, count - idx - 1);
-                }
                 if !coded && rd.distortion <= area && better && idx == 0 {
                     best = Some((rd, cand, coded, None));
                     break;
@@ -1739,8 +1697,6 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
                 self.coder.candidate = true;
                 let res = self.code_leaf(node, split_cand);
                 self.coder.candidate = prev_cand;
-                #[cfg(feature = "search-observer")]
-                self.coder.work.trial(Metric::SplitTrial, split_cand, &res);
                 if let Ok(rd) = res
                     && rd.cost(self.lambda) < best_rd.cost(self.lambda)
                 {
@@ -1777,8 +1733,6 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
             self.coder.candidate = prev_cand;
             (rd_cost?, choice)
         };
-        #[cfg(feature = "search-observer")]
-        self.coder.work.choice(Stage::Selected, choice);
         let seen = self.leaves.entry(key).or_default();
         if let Some(entry) = seen.iter_mut().find(|(block, _)| block.same_block(&leaf)) {
             entry.1 = choice;
@@ -1790,11 +1744,6 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
 
     fn leaf_coded(&self) -> bool {
         self.coded
-    }
-
-    #[cfg(feature = "search-observer")]
-    fn count_leaf(&mut self, metric: Metric) {
-        self.coder.work.add(metric, 1);
     }
 
     fn try_code_leaf(
@@ -1874,8 +1823,6 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
         cost: Option<RdCost>,
         outcome: PartitionOutcome,
     ) -> Option<usize> {
-        #[cfg(feature = "search-observer")]
-        self.coder.work.partition(outcome);
         self.coder
             .trace
             .as_mut()?
@@ -1889,10 +1836,6 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
     }
 
     fn traces(&self) -> bool {
-        #[cfg(feature = "search-observer")]
-        if self.coder.work.active() {
-            return true;
-        }
         self.coder.trace.is_some()
     }
 }

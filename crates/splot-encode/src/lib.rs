@@ -103,8 +103,6 @@ mod resize;
 mod screen;
 mod segmentation;
 pub mod stats;
-#[cfg(feature = "search-observer")]
-mod study;
 #[doc(hidden)]
 pub mod symbol_encoder;
 mod temporal_filter;
