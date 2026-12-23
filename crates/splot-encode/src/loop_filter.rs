@@ -31,12 +31,12 @@ use splot_core::headers::frame::{
 };
 use splot_core::headers::sequence::{CdefOnSkipTxfm, SequenceHeader, SuperblockSize};
 use splot_parallel::WorkerPool;
-use splot_recon::{DecodedFrame, PlaneId};
+use splot_recon::{DecodedFrame, Plane, PlaneId, PlaneSize, PlaneSlice};
 
 use crate::error::{Error, Result};
-use crate::frame::SourceFrame;
 use crate::intra_frame::map_tiles;
 use crate::kernels::kernels;
+use crate::padded_source::PaddedSource;
 use crate::preset::{CoeffLevel, FrameKind, PresetContext, PresetParams, ResolutionClass};
 use crate::rd::{Bits, Lambda, RdCost, log2_q8};
 use crate::tile_writer::filters::FilterSyntax;
@@ -545,7 +545,7 @@ pub(crate) fn finish_frame(
     seq: &SequenceHeader,
     header: HeaderBuilder<'_>,
     preset: &PresetParams,
-    (source, refs, pool): (&SourceFrame, &EncoderReferences, Option<&WorkerPool>),
+    (source, refs, pool): (&PaddedSource, &EncoderReferences, Option<&WorkerPool>),
     cancel: &crate::cancel::CancelToken,
     pass: FirstPass,
 ) -> Result<FilteredFrame> {
@@ -577,7 +577,7 @@ pub(crate) fn finish_frame(
     let luma = recon.coded_luma_size();
     let (cdef_rows, cdef_cols) =
         cdef_unit_grid((luma.height().div_ceil(4), luma.width().div_ceil(4)));
-    let context = frame_preset_context(&pass.core, refs, source, qindex);
+    let context = frame_preset_context(&pass.core, refs, luma, qindex);
     let fast_level = preset.fast_filter_search.at(context);
     #[cfg(test)]
     let trial_counts = ACTIVE_TRIAL_COUNTS.with(|slot| slot.borrow().clone());
@@ -731,7 +731,7 @@ struct Search<'a> {
     seq: &'a SequenceHeader,
     header: HeaderBuilder<'a>,
     qindex: u32,
-    source: &'a SourceFrame,
+    source: &'a PaddedSource,
     recorder: &'a FilterRecorder,
     recon: &'a DecodedFrame<u16>,
     cdef_zeros: Vec<Option<usize>>,
@@ -1026,7 +1026,7 @@ impl Search<'_> {
             Ok(if luma_only {
                 [self.sse(&frame, 0, (0, 0, usize::MAX, usize::MAX)), 0, 0]
             } else {
-                self.plane_sse_all(&frame)
+                frame_sse(self.source.views(), &frame)?
             })
         })
     }
@@ -1068,7 +1068,7 @@ impl Search<'_> {
         let bits = u32::from(self.seq.filter.df_par_bits_minus_2) + 2;
         let levels = [0, 3, 5, usize::MAX][usize::from(preset.loop_filter_search).min(3)];
         let ladder: Vec<i32> = deblock_ladder(bits).take(levels).collect();
-        let off = self.plane_sse_all(self.recon);
+        let off = frame_sse(self.source.views(), self.recon)?;
         let mut best: [(u64, Option<i32>); 3] = core::array::from_fn(|plane| (off[plane], None));
         let trials: Vec<FrameFilterParams> = ladder
             .iter()
@@ -1121,7 +1121,7 @@ impl Search<'_> {
                 ..params
             };
             let frame = self.filtered(&on, self.recon, &[])?;
-            let sse: u64 = self.plane_sse_all(&frame).iter().sum();
+            let sse: u64 = frame_sse(self.source.views(), &frame)?.iter().sum();
             params.deblocking_sub_pu = sse <= best.iter().map(|&(sse, _)| sse).sum();
             if params.deblocking_sub_pu {
                 cached = Some(frame);
@@ -1532,11 +1532,6 @@ impl Search<'_> {
         Ok(chosen)
     }
 
-    /// Per-plane SSE of `frame` against the source.
-    fn plane_sse_all(&self, frame: &DecodedFrame<u16>) -> [u64; 3] {
-        core::array::from_fn(|plane| self.sse(frame, plane, (0, 0, usize::MAX, usize::MAX)))
-    }
-
     /// SSE of plane `plane` over the visible part of `(left, top, width, height)`.
     fn sse(
         &self,
@@ -1544,39 +1539,51 @@ impl Search<'_> {
         plane: usize,
         rect: (usize, usize, usize, usize),
     ) -> u64 {
-        plane_sse(self.source, frame, plane, rect)
+        let id = [PlaneId::Y, PlaneId::U, PlaneId::V][plane];
+        match (self.source.views()[plane], frame.plane(id)) {
+            (Some(source), Some(plane)) => plane_sse(source, plane, rect),
+            _ => 0,
+        }
     }
 }
 
-/// SSE of plane `plane` of `frame` against `source` over the visible part of
+/// SSE of each visible plane of `frame` against `source`, which must have the
+/// same planes and sizes.
+pub(crate) fn frame_sse(
+    source: [Option<PlaneSlice<'_>>; 3],
+    frame: &DecodedFrame<u16>,
+) -> Result<[u64; 3]> {
+    let mut sse = [0; 3];
+    let planes = [PlaneId::Y, PlaneId::U, PlaneId::V].map(|id| frame.plane(id));
+    for (sse, pair) in sse.iter_mut().zip(source.into_iter().zip(planes)) {
+        match pair {
+            (Some(source), Some(plane)) if source.visible_size() == plane.visible_size() => {
+                *sse = plane_sse(source, plane, (0, 0, usize::MAX, usize::MAX));
+            }
+            (None, None) => {}
+            _ => return Err(Error::ReconSizeMismatch),
+        }
+    }
+    Ok(sse)
+}
+
+/// SSE of `plane` against `source` over the visible part of
 /// `(left, top, width, height)`.
 fn plane_sse(
-    source: &SourceFrame,
-    frame: &DecodedFrame<u16>,
-    plane: usize,
+    source: PlaneSlice<'_>,
+    plane: &Plane<u16>,
     (left, top, width, height): (usize, usize, usize, usize),
 ) -> u64 {
-    let sizes = source.plane_sizes();
-    let (Some(id), Some(size), Some(source)) = (
-        [PlaneId::Y, PlaneId::U, PlaneId::V].get(plane),
-        sizes.get(plane),
-        source.planes().get(plane),
-    ) else {
-        return 0;
-    };
-    let Some(recon) = frame.plane(*id) else {
-        return 0;
-    };
-    let right = left.saturating_add(width).min(size.width());
-    let bottom = top.saturating_add(height).min(size.height());
-    let stride = recon.stride_samples();
+    let right = left.saturating_add(width).min(source.width());
+    let bottom = top.saturating_add(height).min(source.height());
+    let stride = plane.stride_samples();
     let kernels = kernels();
     (top..bottom)
         .map(|row| {
-            let coded = recon
+            let coded = plane
                 .samples()
                 .get(row * stride + left..row * stride + right);
-            let original = source.get(row * size.width() + left..row * size.width() + right);
+            let original = source.row(row).get(left..right);
             kernels.sse_row(coded.unwrap_or(&[]), original.unwrap_or(&[]))
         })
         .sum()
@@ -1592,15 +1599,14 @@ fn deblock_ladder(bits: u32) -> impl Iterator<Item = i32> {
 }
 
 /// Derives the [`PresetContext`] of a frame from its first-pass header,
-/// reference buffer, source dimensions, and base quantizer index.
+/// reference buffer, luma size, and base quantizer index.
 #[inline(never)]
 pub(super) fn frame_preset_context(
     core: &FrameHeaderCore,
     refs: &EncoderReferences,
-    source: &SourceFrame,
+    size: PlaneSize,
     qindex: u32,
 ) -> PresetContext {
-    let size = source.plane_sizes()[0];
     let frame = if core.is_key_frame {
         FrameKind::Key
     } else if core.refresh_frame_flags == Some(0) {

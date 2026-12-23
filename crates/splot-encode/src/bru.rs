@@ -17,7 +17,7 @@ use crate::encoder::CodedFrame;
 use crate::error::Result;
 use crate::frame::SourceFrame;
 use crate::gop::{FrameTools, GopFrame};
-use crate::intra_frame::{coding, visible_planes};
+use crate::intra_frame::coding;
 use crate::rate_control::FrameType;
 use crate::tile_writer::{KeyFrameTileWriter, LeafChoice, PartitionTree, SuperblockDecision};
 
@@ -103,14 +103,8 @@ pub(crate) fn apply_bru_tile_actives(
 #[inline(never)]
 pub(crate) fn commit_bru_inactive(
     coder: &mut crate::intra_frame::IntraFrameCoder,
-    (core, recon, layers): (
-        splot_core::headers::frame::FrameHeaderCore,
-        splot_recon::SharedFrame<u16>,
-        (
-            splot_core::types::EmbeddedLayerId,
-            splot_core::types::TemporalLayerId,
-        ),
-    ),
+    (core, layers): crate::coded_state::StoredFrame,
+    recon: splot_recon::SharedFrame<u16>,
     hash: &[u8],
 ) -> Result<()> {
     let refreshed = core.refresh_frame_flags.unwrap_or(0);
@@ -614,16 +608,15 @@ pub(crate) fn code_bru_inactive_frame(
     let recon = refs
         .reconstruct_bru_inactive(&core)
         .map_err(coding("BRU inactive reconstruction"))?;
-    let planes = visible_planes(recon.get())?;
     Ok(CodedFrame {
         temporal_unit,
-        recon: planes,
+        recon,
         frame_type: plan.frame_type,
         display_index: plan.display_index,
         reference: None,
         next: None,
         tip_output: None,
-        bru_inactive: Some((core, recon, (plan.mlayer, plan.tlayer))),
+        bru_inactive: Some((core, (plan.mlayer, plan.tlayer))),
         bru_source: None,
         warp: None,
         intra_cells: None,

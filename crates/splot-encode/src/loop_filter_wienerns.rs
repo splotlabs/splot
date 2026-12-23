@@ -33,16 +33,16 @@ use splot_core::symbol::Symbol;
 use splot_parallel::WorkerPool;
 use splot_recon::{
     DecodedFrame, DecodedFrameInfo, LoopRestorationPlaneBounds, LoopRestorationSource,
-    LoopRestorationSourceBounds, PC_WIENER_LUT_CLASSES, PixelFormat, PlaneId,
-    WienerNsChromaLumaWindow, WienerNsChromaScratch, wiener_ns_chroma_luma_window_with,
+    LoopRestorationSourceBounds, PC_WIENER_LUT_CLASSES, PixelFormat, PlaneId, PlaneSize,
+    PlaneSlice, WienerNsChromaLumaWindow, WienerNsChromaScratch, wiener_ns_chroma_luma_window_with,
 };
 
 use super::ccso::rd;
 use super::{Search, coding};
 use crate::error::{Error, Result};
-use crate::frame::SourceFrame;
 use crate::intra_frame::map_tiles;
 use crate::kernels::wiener::{WienerAccumulator, WienerClassAccumulator, WienerStats};
+use crate::padded_source::PaddedSource;
 use crate::preset::PresetParams;
 use crate::rd::{Bits, symbol_cost};
 use crate::tile_writer::filters::lr_unit_symbols;
@@ -146,7 +146,7 @@ struct Sources<'a> {
 /// the § 7.20.2 source frames, the worker pool and `cfl_ds_filter_index`.
 #[derive(Clone, Copy)]
 struct StatsInput<'a> {
-    source: &'a SourceFrame,
+    source: &'a PaddedSource,
     sources: Sources<'a>,
     pool: Option<&'a WorkerPool>,
     cfl: u8,
@@ -863,12 +863,18 @@ impl LrCdfCache {
     }
 }
 
+/// The view of source plane `plane`.
+fn source_plane(input: StatsInput<'_>, plane: usize) -> Result<PlaneSlice<'_>> {
+    input.source.views()[plane].ok_or(Error::Unsupported {
+        what: "restoration of a plane the source does not have",
+    })
+}
+
 /// The normal equations of each luma unit, in [`Units`] order of the luma
 /// units, on its visible samples, from the § 7.20.2 source samples.
 fn luma_stats(input: StatsInput<'_>, units: &Units) -> Result<Vec<WienerStats>> {
     let max = u64::from(input.sources.cdef.bit_depth().max_sample());
-    let source_size = input.source.plane_sizes()[0];
-    let source = &input.source.planes()[0];
+    let source = source_plane(input, 0)?;
     map_tiles(input.pool, units.of_plane(0), |index| {
         let mut stats = WienerStats::new(LUMA_COEFFS);
         let mut lanes = WienerAccumulator::<LUMA_COEFFS>::new(4 * max * max);
@@ -877,9 +883,14 @@ fn luma_stats(input: StatsInput<'_>, units: &Units) -> Result<Vec<WienerStats>> 
         for block in &units.blocks[index] {
             let window =
                 Window::source(&mut buffer, input.sources, (PlaneId::Y, block), LUMA_RADIUS)?;
-            for (y, span) in block_rows(block, source_size) {
-                let row = &source[y * source_size.width()..];
-                luma_row(&window, y, span, row, (&mut features, &mut target));
+            for (y, span) in block_rows(block, source.visible_size()) {
+                luma_row(
+                    &window,
+                    y,
+                    span,
+                    source.row(y),
+                    (&mut features, &mut target),
+                );
                 let rows = core::array::from_fn(|k| features[k].as_slice());
                 lanes.add(&rows, &target, &mut stats);
             }
@@ -901,7 +912,7 @@ fn chroma_stats(
     let cdef = input.sources.cdef;
     let format = cdef.info().pixel_format();
     let max = u64::from(cdef.bit_depth().max_sample());
-    let (sizes, planes) = (input.source.plane_sizes(), input.source.planes());
+    let planes = [source_plane(input, 1)?, source_plane(input, 2)?];
     let backend = crate::simd_backend().ok_or(Error::Unsupported {
         what: "SIMD backend",
     })?;
@@ -942,10 +953,9 @@ fn chroma_stats(
                 if !planes_mask[plane] {
                     continue;
                 }
-                let size = sizes[plane + 1];
-                for (y, span) in block_rows(block, size) {
-                    let row = &planes[plane + 1][y * size.width()..];
-                    window.target(y, span.clone(), row, &mut target);
+                let source = planes[plane];
+                for (y, span) in block_rows(block, source.visible_size()) {
+                    window.target(y, span.clone(), source.row(y), &mut target);
                     for (k, &(dy, dx, _)) in WIENER_NS_CONFIG_UV.iter().enumerate() {
                         if k % 2 == 0 {
                             window.pair(y, span.clone(), (dy, dx), &mut features[k / 2]);
@@ -1020,8 +1030,7 @@ fn luma_class_stats_inner(
         what: "a luma sample without a PC-Wiener class",
     };
     let max = u64::from(input.sources.cdef.bit_depth().max_sample());
-    let source_size = input.source.plane_sizes()[0];
-    let source = &input.source.planes()[0];
+    let source = source_plane(input, 0)?;
     let luma_units = units.of_plane(0);
     let mut rows: Vec<Vec<(usize, usize)>> = Vec::new();
     for (index, &coded) in luma_units.iter().enumerate() {
@@ -1054,13 +1063,18 @@ fn luma_class_stats_inner(
             for block in &units.blocks[coded] {
                 let window =
                     Window::source(&mut buffer, input.sources, (PlaneId::Y, block), LUMA_RADIUS)?;
-                for (y, span) in block_rows(block, source_size) {
+                for (y, span) in block_rows(block, source.visible_size()) {
                     cells.clear();
                     for x in span.clone().step_by(4) {
                         cells.push(class(x, y).ok_or_else(unclassified)?);
                     }
-                    let line = &source[y * source_size.width()..];
-                    luma_row(&window, y, span, line, (&mut features, &mut target));
+                    luma_row(
+                        &window,
+                        y,
+                        span,
+                        source.row(y),
+                        (&mut features, &mut target),
+                    );
                     let rows = core::array::from_fn(|k| features[k].as_slice());
                     lanes.add(&rows, &target, &cells, &mut unit_classes);
                 }
@@ -1225,7 +1239,7 @@ fn luma_row(
 /// The visible rows of `block` and their column spans.
 fn block_rows(
     block: &LrSourceBlock,
-    size: splot_recon::PlaneSize,
+    size: PlaneSize,
 ) -> impl Iterator<Item = (usize, Range<usize>)> {
     let rect = block.rect;
     let columns = rect.x()..(rect.x() + rect.width()).min(size.width());

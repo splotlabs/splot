@@ -26,7 +26,8 @@ use splot_core::headers::sequence::{
 use splot_core::types::ExtendedLayerId;
 use splot_parallel::WorkerPool;
 use splot_recon::{
-    BitDepth, CCTX_MTX, DequantBlockParams, PixelFormat, PlaneId, secondary_transform_layout,
+    BitDepth, CCTX_MTX, DecodedFrame, DequantBlockParams, PixelFormat, PlaneId, SharedFrame,
+    secondary_transform_layout,
 };
 
 use crate::bru::{self, BruPrepared};
@@ -38,7 +39,6 @@ use crate::encoder::{CodedFrame, FrameCoder};
 pub(crate) use crate::error::coding;
 use crate::error::{Error, Result};
 use crate::frame::SourceFrame;
-pub(crate) use crate::frame::visible_planes;
 use crate::gop::{self, GopFrame, TipFrameChoice};
 use crate::grain;
 use crate::intrabc::BvSearch;
@@ -46,7 +46,9 @@ use crate::kernels::rdoq::{CoeffRates, RdoqBlock, hide_parity, rdoq};
 use crate::kernels::tcq::{TcqScratch, tcq};
 use crate::kernels::{ForwardTransform2d, Quantizer, kernels};
 use crate::level::removal_timing_obu;
-use crate::loop_filter::{CodedTile, FilteredFrame, FirstPass, FrameDecisions, finish_frame};
+use crate::loop_filter::{
+    CodedTile, FilteredFrame, FirstPass, FrameDecisions, finish_frame, frame_sse,
+};
 use crate::mode_decision::refine_tree;
 use crate::motion_search::MotionSearch;
 pub(crate) use crate::padded_source::PaddedSource;
@@ -469,8 +471,8 @@ impl FrameCoder for IntraFrameCoder {
                 .map_err(coding("TIP output update"));
         }
         if let Some(inactive) = frame.bru_inactive.take() {
-            let hash = self.frame_hash_obu(&frame.recon, inactive.2)?;
-            return bru::commit_bru_inactive(self, inactive, &hash);
+            let hash = self.frame_hash_obu(&frame.recon, inactive.1)?;
+            return bru::commit_bru_inactive(self, inactive, frame.recon.share(), &hash);
         }
         let (core, layers) = match frame.next.take() {
             Some((state, stored)) => {
@@ -767,7 +769,7 @@ impl IntraFrameCoder {
     /// without [`crate::content::FrameMetadata::decoded_frame_hash`].
     fn frame_hash_obu(
         &self,
-        recon: &[Vec<u16>; 3],
+        recon: &DecodedFrame<u16>,
         layers: (
             splot_core::types::EmbeddedLayerId,
             splot_core::types::TemporalLayerId,
@@ -777,12 +779,7 @@ impl IntraFrameCoder {
             .0
             .decoded_frame_hash
             .map_or(Ok(Vec::new()), |hash| {
-                hash.obu(
-                    recon,
-                    self.bit_depth,
-                    self.chroma.is_monochrome(),
-                    (self.xlayer, layers.0, layers.1),
-                )
+                hash.obu(recon, (self.xlayer, layers.0, layers.1))
             })
     }
 
@@ -1307,7 +1304,7 @@ impl IntraFrameCoder {
             &self.sequence,
             &header,
             &self.preset,
-            (source, &state.references, self.pool.as_ref()),
+            (padded, &state.references, self.pool.as_ref()),
             &self.cancel,
             FirstPass {
                 core,
@@ -1328,19 +1325,12 @@ impl IntraFrameCoder {
         )?;
         let coded = CodedFrame {
             temporal_unit,
-            recon: visible_planes(&recon)?,
+            recon: SharedFrame::new(recon),
             frame_type: plan.frame_type,
             display_index: plan.display_index,
             film_grain_model: !grain_obu_empty,
             next: None,
-            reference: Some((
-                core,
-                recon,
-                initial,
-                cdfs,
-                ccso_blocks,
-                (plan.mlayer, plan.tlayer),
-            )),
+            reference: Some((core, initial, cdfs, ccso_blocks, (plan.mlayer, plan.tlayer))),
             tip_output: None,
             bru_inactive: None,
             bru_source: (self.params.tools.bru && plan.refresh_frame_flags & 1 == 1)
@@ -1365,7 +1355,7 @@ impl IntraFrameCoder {
             {
                 self.tip_output_frame(
                     state,
-                    source,
+                    padded,
                     plan,
                     (qindex, tip, film_grain, tools.0.frame_size),
                     &grain_obu,
@@ -1386,7 +1376,7 @@ impl IntraFrameCoder {
     fn tip_output_frame(
         &self,
         state: &CodedState,
-        source: &SourceFrame,
+        source: &PaddedSource,
         plan: &GopFrame,
         (qindex, tip, film_grain, frame_size): (
             u32,
@@ -1407,15 +1397,11 @@ impl IntraFrameCoder {
             })?;
         let lambda = Lambda::from_qindex(qindex, self.bit_depth).map_err(coding("lambda"))?;
         let lambda = lambda.with_scale_pct(u16::from(self.preset.lambda_pct));
-        let cost = |planes: &[Vec<u16>; 3], bytes: usize| {
-            let distortion = planes
-                .iter()
-                .zip(source.planes())
-                .flat_map(|(recon, source)| recon.iter().zip(source))
-                .map(|(&a, &b)| u64::from(a.abs_diff(b)).pow(2))
-                .sum();
+        let cost = |recon: &DecodedFrame<u16>, bytes: usize| {
+            let sse = frame_sse(source.views(), recon)?;
+            let distortion = sse.into_iter().sum();
             let rate = Bits((bytes as u64 * 8) << Bits::FRAC_BITS);
-            RdCost { distortion, rate }.cost(lambda)
+            Ok::<_, Error>(RdCost { distortion, rate }.cost(lambda))
         };
         let trial = |(mv, filter, deblocking, hole_fill): (
             TipGlobalMv,
@@ -1453,25 +1439,15 @@ impl IntraFrameCoder {
                 .references
                 .tip_output(&core)
                 .map_err(coding("TIP output"))?;
-            let recon = visible_planes(&frame)?;
-            if recon
-                .iter()
-                .zip(source.planes())
-                .any(|(recon, source)| recon.len() != source.len())
-            {
-                return Err(Error::Unsupported {
-                    what: "a TIP output frame whose size differs from the source",
-                });
-            }
-            let tip_cost = cost(&recon, temporal_unit.len());
+            let tip_cost = cost(&frame, temporal_unit.len())?;
             Ok::<_, Error>((
                 tip_cost,
                 (mv, filter, deblocking, hole_fill),
-                (core, temporal_unit, recon),
+                (core, temporal_unit, SharedFrame::new(frame)),
             ))
         };
         let finish = |(tip, _, (core, temporal_unit, recon)): (u128, _, (_, Vec<u8>, _))| {
-            let normal = cost(&coded.recon, coded.temporal_unit.len());
+            let normal = cost(&coded.recon, coded.temporal_unit.len())?;
             Ok(
                 (tip * 100 <= normal * u128::from(self.preset.tip_output)).then(|| CodedFrame {
                     film_grain_model: false,

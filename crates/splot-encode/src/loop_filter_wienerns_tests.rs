@@ -299,8 +299,9 @@ fn check_equations(case: &Case, (width, height): (usize, usize)) {
     config.bit_depth = case.bit_depth;
     config.chroma = case.format;
     let source = SourceFrame::new(&config, 0, original.map(|plane| plane.samples)).unwrap();
+    let padded = PaddedSource::new(&source, case.format, stored.0, stored.1);
     let input = StatsInput {
-        source: &source,
+        source: &padded,
         sources,
         pool: None,
         cfl: case.cfl,

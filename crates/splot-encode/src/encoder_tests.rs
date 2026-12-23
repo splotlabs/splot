@@ -52,10 +52,16 @@ impl FakeCoder {
         if self.fail_at == Some(plan.frame_index) {
             return Err(Error::Unsupported { what: "test" });
         }
-        let recon = source
+        let planes = source
             .planes()
             .clone()
             .map(|plane| plane.into_iter().map(|s| s + 1).collect());
+        let recon = SharedFrame::new(crate::test_support::decoded_frame(
+            source.bit_depth(),
+            crate::PixelFormat::Yuv420,
+            source.plane_sizes()[0].width(),
+            planes,
+        ));
         let mut temporal_unit = if plan.opens_temporal_unit {
             vec![0xd0]
         } else {

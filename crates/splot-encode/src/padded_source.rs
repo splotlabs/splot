@@ -8,7 +8,7 @@ use crate::encoder_syntax::{TransformBlock, tx_log2};
 use crate::frame::SourceFrame;
 use crate::kernels::{BlockDims, kernels};
 use crate::tile_writer::TileWriterError;
-use splot_recon::{PixelFormat, PlaneSize};
+use splot_recon::{PixelFormat, PlaneSize, PlaneSlice};
 
 /// Source planes extended by edge replication to cover every coded block;
 /// the chroma planes of a monochrome source stay empty.
@@ -63,6 +63,20 @@ impl PaddedSource {
     /// Chroma horizontal and vertical subsampling shifts `(sub_x, sub_y)`.
     pub(crate) const fn subsampling(&self) -> (u8, u8) {
         self.subsampling
+    }
+
+    /// The view of each plane the source has.
+    pub(crate) fn views(&self) -> [Option<PlaneSlice<'_>>; 3] {
+        core::array::from_fn(|p| {
+            let size = self.visible[p]?;
+            PlaneSlice::from_strided(
+                &self.planes[p],
+                self.strides[p],
+                size.width(),
+                size.height(),
+            )
+            .ok()
+        })
     }
 
     /// The luma plane, its stride, and its padded `(width, height)`.

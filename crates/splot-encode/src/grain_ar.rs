@@ -15,11 +15,12 @@ use splot_core::headers::film_grain::{FilmGrainModel, FilmGrainScalingPoint};
 use splot_core::simd::SimdBackend;
 use splot_recon::{
     BitDepth, DecodedFrame, DecodedFrameInfo, FramePlaneSamples, FramePlanes, OutputIndex,
-    PixelFormat, Plane, PlaneId, PlaneRect, PlaneSize, ReconSample, apply_film_grain_into_with,
+    PixelFormat, Plane, PlaneRect, PlaneSize, ReconSample, apply_film_grain_into_with,
 };
 
 use super::{BLOCK, PlaneNoise, plane_noise, plane_noise_direct};
 use crate::error::{Error, Result, coding};
+use crate::frame::visible_planes;
 
 /// The largest `ar_coeff_lag`.
 const MAX_LAG: usize = 3;
@@ -404,14 +405,14 @@ fn synthesize(
         .map_err(coding("film grain"))?;
     if bit_depth == BitDepth::Eight {
         let flat = flat_frame::<u8>(info)?;
-        Ok(packed(&apply_film_grain(
+        Ok(visible_planes(&apply_film_grain(
             &flat,
             &flat_model,
             CALIBRATION_SEED,
         )?))
     } else {
         let flat = flat_frame::<u16>(info)?;
-        Ok(packed(&apply_film_grain(
+        Ok(visible_planes(&apply_film_grain(
             &flat,
             &flat_model,
             CALIBRATION_SEED,
@@ -458,21 +459,6 @@ fn flat_frame<T: ReconSample>(info: DecodedFrameInfo) -> Result<DecodedFrame<T>>
     };
     let planes = FramePlanes::new(plane(luma).map_err(coding("film grain"))?, u, v);
     DecodedFrame::try_new(backend()?, info, planes).map_err(coding("film grain"))
-}
-
-/// The visible samples of each plane of `frame`, packed like source planes.
-fn packed<T: ReconSample>(frame: &DecodedFrame<T>) -> [Vec<u16>; 3] {
-    let view = frame.as_frame_ref();
-    [PlaneId::Y, PlaneId::U, PlaneId::V].map(|id| {
-        view.plane(id).map_or_else(Vec::new, |plane| {
-            let vis = plane.visible_size();
-            let mut out = Vec::with_capacity(vis.width() * vis.height());
-            for row in plane.visible_rows() {
-                out.extend(row.iter().map(|&sample| sample.to_u16()));
-            }
-            out
-        })
-    })
 }
 
 /// The mid-grey sample of `bit_depth`.

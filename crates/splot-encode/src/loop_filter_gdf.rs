@@ -28,9 +28,9 @@ use super::ccso::rd;
 use super::plane_sse;
 use super::{FilterSyntax, Search, coding};
 use crate::error::{Error, Result};
-use crate::frame::SourceFrame;
 use crate::intra_frame::map_tiles;
 use crate::kernels::gdf;
+use crate::padded_source::PaddedSource;
 use crate::rd::{Bits, Lambda, symbol_cost};
 
 /// The 8-bit-equivalent `base_q_idx` from which frames try
@@ -298,18 +298,17 @@ fn gdf_flags(
 /// luma rows follow the unit that governs their stripe in a frame `height`
 /// coded rows high.
 fn unit_scale_sums(
-    source: &SourceFrame,
+    source: &PaddedSource,
     (core, grid, height): (&FrameHeaderCore, Option<GdfGrid>, usize),
     (off, errors, width): (&DecodedFrame<u16>, &[i16], usize),
     (shift, max): (u32, u16),
 ) -> Result<Vec<[u64; 5]>> {
-    let size = source.plane_sizes()[0];
-    let (Some(original), Some(lr)) = (source.planes().first(), off.plane(PlaneId::Y)) else {
+    let (Some(source), Some(lr)) = (source.views()[0], off.plane(PlaneId::Y)) else {
         return Err(Error::Unsupported {
             what: "a GDF frame without luma",
         });
     };
-    let stride = lr.stride_samples();
+    let (stride, size) = (lr.stride_samples(), source.visible_size());
     let (block, cols) = grid.map_or((usize::MAX, 1), |grid| (grid.block_size, grid.cols));
     let mut sums = vec![[0u64; 5]; grid.map_or(1, |grid| grid.rows * grid.cols)];
     for y in 0..size.height() {
@@ -323,7 +322,7 @@ fn unit_scale_sums(
             let rows = (
                 lr.samples().get(y * stride + left..y * stride + right),
                 errors.get(y * width + left..y * width + right),
-                original.get(y * size.width() + left..y * size.width() + right),
+                source.row(y).get(left..right),
             );
             let (Some(lr), Some(err), Some(src)) = rows else {
                 return Err(Error::Unsupported {
@@ -341,17 +340,18 @@ fn unit_scale_sums(
 /// that governs their stripe in a frame `height` coded rows high.
 #[cfg(test)]
 fn unit_deltas(
-    source: &SourceFrame,
+    source: &PaddedSource,
     (core, grid, height): (&FrameHeaderCore, Option<GdfGrid>, usize),
     (on, off): (&DecodedFrame<u16>, &DecodedFrame<u16>),
 ) -> Result<Vec<i64>> {
-    let delta =
-        |rect| plane_sse(source, on, 0, rect) as i64 - plane_sse(source, off, 0, rect) as i64;
+    let source = source.views()[0].unwrap();
+    let [on, off] = [on, off].map(|frame| frame.plane(PlaneId::Y).unwrap());
+    let delta = |rect| plane_sse(source, on, rect) as i64 - plane_sse(source, off, rect) as i64;
     let Some(grid) = grid else {
         return Ok(vec![delta((0, 0, usize::MAX, usize::MAX))]);
     };
     let mut deltas = vec![0i64; grid.rows * grid.cols];
-    for y in 0..source.plane_sizes()[0].height() {
+    for y in 0..source.height() {
         let row = grid.unit_row(core, y, height).map_err(coding("gdf grid"))?;
         for col in 0..grid.cols {
             deltas[row * grid.cols + col] += delta((col * grid.block_size, y, grid.block_size, 1));

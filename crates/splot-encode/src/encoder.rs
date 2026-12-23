@@ -13,7 +13,7 @@ use crate::encoder_syntax::{FrameStart, TileEnd};
 use crate::headers::encode_padding_obu_in_xlayer;
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::types::ExtendedLayerId;
-use splot_recon::DecodedFrame;
+use splot_recon::SharedFrame;
 
 use crate::cancel::CancelToken;
 use crate::config::{Config, RateControlMode};
@@ -23,6 +23,7 @@ use crate::gop::{self, GopFrame, GopPlanner, GopStep, ShowExistingFlags};
 use crate::grain::GrainInput;
 use crate::intra_frame::IntraFrameCoder;
 use crate::lookahead::Lookahead;
+use crate::loop_filter::frame_sse;
 use crate::preset::{FrameKind, PresetContext, PresetParams, ResolutionClass};
 use crate::progress::Progress;
 use crate::rate_control::{
@@ -82,11 +83,10 @@ pub struct PacketDelay {
     pub reorder: u32,
 }
 
-/// The header, filtered reconstruction, initial CDFs, final tile CDFs and
+/// The header, initial CDFs, final tile CDFs and
 /// `ccso_blk` flags of a coded frame.
 pub(crate) type CodedReference = (
     FrameHeaderCore,
-    DecodedFrame<u16>,
     FrameStart,
     Vec<TileEnd>,
     Vec<Vec<u8>>,
@@ -101,8 +101,8 @@ pub(crate) struct CodedFrame {
     /// The frame's OBUs, after a temporal delimiter when the plan opens a
     /// temporal unit; a key frame also repeats the sequence header.
     pub(crate) temporal_unit: Vec<u8>,
-    /// Reconstructed Y, U and V planes, packed like the source planes.
-    pub(crate) recon: [Vec<u16>; 3],
+    /// The filtered reconstruction, whose visible planes have the source sizes.
+    pub(crate) recon: SharedFrame<u16>,
     /// The frame type the coder used, which can differ from the planned one.
     pub(crate) frame_type: FrameType,
     /// The display index of the frame's plan.
@@ -118,17 +118,9 @@ pub(crate) struct CodedFrame {
     /// The header of a `TIP_FRAME_AS_OUTPUT` frame, which
     /// [`FrameCoder::commit`] records in place of `reference`.
     pub(crate) tip_output: Option<FrameHeaderCore>,
-    /// The header, copied reconstruction, and layers of a whole-frame inactive
-    /// BRU frame (`use_bru = 1, bru_inactive = 1`), committed in place of
-    /// `reference`.
-    pub(crate) bru_inactive: Option<(
-        FrameHeaderCore,
-        splot_recon::SharedFrame<u16>,
-        (
-            splot_core::types::EmbeddedLayerId,
-            splot_core::types::TemporalLayerId,
-        ),
-    )>,
+    /// The header and layers of a whole-frame inactive BRU frame
+    /// (`use_bru = 1, bru_inactive = 1`), committed in place of `reference`.
+    pub(crate) bru_inactive: Option<crate::coded_state::StoredFrame>,
     /// Source frame and base qindex cached for slot 0 when `Config::bru` is on.
     pub(crate) bru_source: Option<(std::sync::Arc<SourceFrame>, u32)>,
     /// How the inter frame used warped motion; `None` for key frames and for
@@ -1651,22 +1643,18 @@ impl Encoder {
         self.coder.commit(coded)?;
         self.frames_coded += 1;
         let bit_depth = frame.bit_depth();
-        let [source_y, source_u, source_v] = frame.planes();
-        let [recon_y, recon_u, recon_v] = &coded.recon;
-        if [recon_y.len(), recon_u.len(), recon_v.len()]
-            != [source_y.len(), source_u.len(), source_v.len()]
-        {
-            return Err(Error::ReconSizeMismatch);
-        }
+        let sse = frame_sse(frame.views(), &coded.recon)?;
+        let [psnr_y, psnr_u, psnr_v] =
+            core::array::from_fn(|p| psnr(sse[p], frame.planes()[p].len(), bit_depth));
         let stats = FrameStats {
             frame_index: gop_frame.frame_index,
             display_index: gop_frame.display_index,
             pts: frame.pts(),
             qp,
             bits: coded.temporal_unit.len() as u64 * 8,
-            psnr_y: psnr(source_y, recon_y, bit_depth),
-            psnr_u: psnr(source_u, recon_u, bit_depth),
-            psnr_v: psnr(source_v, recon_v, bit_depth),
+            psnr_y,
+            psnr_u,
+            psnr_v,
         };
         if gop_frame.mlayer == splot_core::types::EmbeddedLayerId::BASE {
             self.rate_control.update(&stats);
