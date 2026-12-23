@@ -3,12 +3,12 @@
 
 use splot_recon::ReconSample;
 
-use super::super::{bytes, colours, motion, samples};
+use super::super::{bytes, motion, samples};
 use super::*;
 
 pub(super) fn register(depth: BitDepth, source: &[u16], prediction: &[u16]) {
     compound_terms(depth, source, prediction);
-    palette(depth, source, prediction);
+    palette(depth, source);
     hashes(depth, source);
     cfl_selection(depth);
     motion_cases(depth, source, prediction);
@@ -75,7 +75,7 @@ fn block_colours<T: ReconSample>(depth: BitDepth, name: &str, values: &[T]) {
         .block_colours(black_box(values), 8));
 }
 
-fn palette(depth: BitDepth, source: &[u16], prediction: &[u16]) {
+fn palette(depth: BitDepth, source: &[u16]) {
     let four = source[..64]
         .iter()
         .map(|x| (x % 4) * 63)
@@ -95,8 +95,6 @@ fn palette(depth: BitDepth, source: &[u16], prediction: &[u16]) {
         }
     }
     let max = depth.max_sample();
-    nearest(depth, "", &source[..256], &prediction[..8]);
-    nearest(depth, "/17", &source[..17], &prediction[..8]);
     nearest(depth, "/duplicate/17", &source[..17], &[0, 0, max, max]);
     nearest(depth, "/2", &source[..2], &[0, max]);
     for count in [2, 4, 8] {
@@ -135,7 +133,9 @@ fn nearest(depth: BitDepth, suffix: &str, values: &[u16], palette: &[u16]) {
             )
         },
     );
-    colours::register_nearest(&case, values, palette, initial);
+    pair!(case, "encoder-palette-midpoints", initial, |kernel, dst| {
+        kernel.nearest_colours(black_box(values), black_box(palette), &mut dst[..n]);
+    });
 }
 
 fn hashes(depth: BitDepth, source: &[u16]) {
@@ -262,44 +262,40 @@ fn hme_implementation(id: &str) -> Implementation<'_> {
     }
 }
 
-fn motion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) {
-    let top = &source[..256];
-    let bottom = samples(256, depth, 17);
+fn half_rows<T: ReconSample + Debug + PartialEq>(depth: BitDepth, top: &[T], bottom: &[T]) {
+    let sample_bytes = size_of::<T>();
     for (suffix, n) in [("", 256usize), ("/15", 15), ("/16", 16), ("/17", 17)] {
         let count = n.div_ceil(2);
         let (a, b) = (&top[..n], &bottom[..n]);
-        let initial = || vec![u16::MAX; count + 1];
+        let initial = || vec![T::try_from_u16(T::MAX_VALUE).unwrap(); count + 1];
         let case = Workload::new(
             depth,
-            &format!("rounded_half_row{suffix}"),
-            "rounded-half-row",
+            &format!("half_row{suffix}"),
+            "half-row",
             format_args!(
-                r#""input_width":{n},"output_width":{count},"sample_bytes":2,"pixels_per_call":{count},"edge":"repeat-last","guard":{},"seeds":[1,17]"#,
-                u16::MAX
+                r#""input_width":{n},"output_width":{count},"sample_bytes":{sample_bytes},"pixels_per_call":{count},"edge":"repeat-last","guard":{},"seeds":[1,17]"#,
+                T::MAX_VALUE
             ),
             || {
-                fingerprint(
-                    a.iter()
-                        .chain(b)
-                        .copied()
-                        .chain(initial())
-                        .flat_map(u16::to_le_bytes),
-                )
+                let samples = a.iter().chain(b).copied().chain(initial());
+                fingerprint(samples.flat_map(|x| x.to_u16().to_le_bytes()))
             },
         );
         case.variant(
             "",
-            "encoder-rounded-half-row",
+            "encoder-half-row",
             initial,
-            |dst| {
-                motion::rounded_half_row(black_box(a), black_box(b), &mut dst[..count]);
-            },
-            |dst| {
-                for (dst, (a, b)) in dst.iter_mut().zip(a.chunks(2).zip(b.chunks(2))) {
-                    *dst = (a[0] + a[a.len() - 1] + b[0] + b[b.len() - 1] + 2) / 4;
-                }
-            },
+            |dst| motion::half_row(black_box(a), black_box(b), 0, &mut dst[..count]),
+            |dst| motion::half_row_scalar(a, b, 0, &mut dst[..count]),
         );
+    }
+}
+
+fn motion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) {
+    let (top, bottom) = (&source[..256], samples(256, depth, 17));
+    match depth {
+        BitDepth::Eight => half_rows(depth, &bytes(top), &bytes(&bottom)),
+        BitDepth::Ten => half_rows(depth, top, &bottom),
     }
     if depth != BitDepth::Eight {
         return;
@@ -424,27 +420,5 @@ fn motion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) {
             restore,
             || std::array::from_fn(|i| begin.get(i).copied().unwrap_or(motion::Motion::NONE)),
         );
-    }
-    for (suffix, n) in [
-        ("", 256),
-        ("/100", 100),
-        ("/9", 9),
-        ("/15", 15),
-        ("/16", 16),
-        ("/17", 17),
-    ] {
-        let (a, b) = (&source[..2 * n], &prediction[..2 * n]);
-        let initial = || vec![u8::MAX; n + 1];
-        let case = Workload::new(
-            depth,
-            &format!("downscale_row{suffix}"),
-            "hme-downscale-row",
-            format_args!(
-                r#""output_width":{n},"sample_bytes":1,"pixels_per_call":{n},"guard":255,"seeds":[1,7]"#
-            ),
-            || fingerprint(a.iter().chain(b).copied().chain(initial())),
-        );
-        pair!(case, "encoder-hme-downscale", initial, |kernel, dst| kernel
-            .downscale_row(black_box(a), black_box(b), &mut dst[..n]));
     }
 }

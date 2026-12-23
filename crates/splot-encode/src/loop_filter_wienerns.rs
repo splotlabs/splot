@@ -15,13 +15,12 @@
 //! frame also tries the bank of its primary reference (`temporal_pred_flag`).
 
 use std::collections::BTreeMap;
-use std::ops::Range;
 
 #[cfg(test)]
 use crate::encoder_syntax::apply_loop_filters;
 use crate::encoder_syntax::{
     LrLayout, LrSourceBlock, LrSymbol, LrUnit, LrUnitType, PcWienerClassMap, RestorationSources,
-    WIENER_NS_CONFIG_UV, WIENER_NS_CONFIG_Y_PAIRS, apply_loop_restoration, pc_wiener_cell_classes,
+    apply_loop_restoration, pc_wiener_cell_classes,
 };
 use crate::headers::{FrameFilterParams, FrameWienerNs};
 use crate::symbol_encoder::adapt_cdf_u16;
@@ -33,15 +32,17 @@ use splot_core::symbol::Symbol;
 use splot_parallel::WorkerPool;
 use splot_recon::{
     DecodedFrame, DecodedFrameInfo, LoopRestorationPlaneBounds, LoopRestorationSource,
-    LoopRestorationSourceBounds, PC_WIENER_LUT_CLASSES, PixelFormat, PlaneId, PlaneSize,
-    PlaneSlice, WienerNsChromaLumaWindow, WienerNsChromaScratch, wiener_ns_chroma_luma_window_with,
+    LoopRestorationSourceBounds, PC_WIENER_LUT_CLASSES, PixelFormat, PlaneId, PlaneSlice,
+    WienerNsChromaLumaWindow, WienerNsChromaScratch, wiener_ns_chroma_luma_window_with,
 };
 
 use super::ccso::rd;
 use super::{Search, coding};
 use crate::error::{Error, Result};
 use crate::intra_frame::map_tiles;
-use crate::kernels::wiener::{WienerAccumulator, WienerClassAccumulator, WienerStats};
+use crate::kernels::wiener::{
+    self, CELL, CellRow, ChromaAccumulator, LumaAccumulator, WienerStats,
+};
 use crate::padded_source::PaddedSource;
 use crate::preset::PresetParams;
 use crate::rd::{Bits, symbol_cost};
@@ -57,6 +58,9 @@ const CHROMA_SHORT: usize = 6;
 /// Rows and columns the luma and the chroma taps reach.
 const LUMA_RADIUS: usize = 4;
 const CHROMA_RADIUS: usize = 2;
+/// Sides of the window around a cell that the luma and the chroma taps read.
+const LUMA_SIDE: usize = CELL + 2 * LUMA_RADIUS;
+const CHROMA_SIDE: usize = CELL + 2 * CHROMA_RADIUS;
 
 #[cfg(test)]
 thread_local! {
@@ -152,15 +156,12 @@ struct StatsInput<'a> {
     cfl: u8,
 }
 
-/// Source samples around one block at `(x0, y0)` of its plane, `radius`
-/// samples past it on every side, row after row.
+/// Rows of `width` source samples around one block, the reach of the taps past
+/// it on every side.
 #[derive(Clone, Copy)]
 struct Window<'a> {
     samples: &'a [u16],
     width: usize,
-    radius: usize,
-    x0: usize,
-    y0: usize,
 }
 
 impl<'a> Window<'a> {
@@ -182,49 +183,35 @@ impl<'a> Window<'a> {
         Ok(Self {
             samples: buffer,
             width: rect.width() + 2 * radius,
-            radius,
-            x0: rect.x(),
-            y0: rect.y(),
         })
     }
 
-    /// Row `y + dy` of the plane from column `x0 - radius`.
-    fn row(&self, y: usize, dy: isize) -> &'a [u16] {
-        let start = ((y - self.y0 + self.radius) as isize + dy) as usize * self.width;
-        &self.samples[start..start + self.width]
+    /// The `SIDE` rows around the row of cells at row `y` of the block.
+    fn rows<const SIDE: usize>(&self, y: usize) -> [&'a [u16]; SIDE] {
+        core::array::from_fn(|i| &self.samples[(y + i) * self.width..][..self.width])
     }
 
-    /// `source - m` over the columns `span` of row `y`, `source` from column `0`.
-    fn target(&self, y: usize, span: Range<usize>, source: &[u16], out: &mut Vec<i32>) {
-        let centre = &self.row(y, 0)[self.radius..];
-        let local = span.start - self.x0..span.end - self.x0;
-        crate::kernels::wiener::differences(&source[span], &centre[local], out);
-    }
-
-    /// The pair feature `s(dy, dx) + s(-dy, -dx) - 2m` over `span` of row `y`.
-    fn pair(&self, y: usize, span: Range<usize>, (dy, dx): (isize, isize), out: &mut Vec<i32>) {
-        let radius = self.radius as isize;
-        let (plus, minus, centre) = (self.row(y, dy), self.row(y, -dy), self.row(y, 0));
-        let (ahead, behind) = ((radius + dx) as usize, (radius - dx) as usize);
-        let (start, len) = (span.start - self.x0, span.len());
-        crate::kernels::wiener::pair_features(
-            &plus[start + ahead..][..len],
-            &minus[start + behind..][..len],
-            &centre[start + self.radius..][..len],
-            out,
-        );
-    }
-
-    /// The tap difference `s(dy, dx) - m` over `span` of row `y`.
-    fn diff(&self, y: usize, span: Range<usize>, (dy, dx): (isize, isize), out: &mut Vec<i32>) {
-        let (tap, centre) = (self.row(y, dy), self.row(y, 0));
-        let (p, c) = ((self.radius as isize + dx) as usize, self.radius);
-        let (start, len) = (span.start - self.x0, span.len());
-        crate::kernels::wiener::differences(
-            &tap[start + p..][..len],
-            &centre[start + c..][..len],
-            out,
-        );
+    /// The rows of cells of the block with samples that `source` shows, and
+    /// the row of the block each starts at.
+    fn cell_rows<const SIDE: usize>(
+        self,
+        block: &LrSourceBlock,
+        source: PlaneSlice<'a>,
+    ) -> impl Iterator<Item = (usize, CellRow<'a, u16, SIDE>)> {
+        let (rect, visible) = (block.rect, source.visible_size());
+        let columns = visible.width().saturating_sub(rect.x());
+        let rows = visible.height().saturating_sub(rect.y());
+        let stride = source.stride_samples();
+        let (columns, rows) = (columns.min(rect.width()), rows.min(rect.height()));
+        (0..rows).step_by(CELL).map(move |y| {
+            let samples = &source.samples()[(rect.y() + y) * stride + rect.x()..];
+            let row = CellRow {
+                window: self.rows(y),
+                source: core::array::from_fn(|i| &samples[i * stride..]),
+                visible: (columns, rows - y),
+            };
+            (y, row)
+        })
     }
 }
 
@@ -870,33 +857,41 @@ fn source_plane(input: StatsInput<'_>, plane: usize) -> Result<PlaneSlice<'_>> {
     })
 }
 
+/// Adds the visible samples of the luma `blocks`, from the § 7.20.2 source
+/// samples, to the accumulator of the class that `class` gives the cell at
+/// their `(x, y)`.
+fn add_luma_blocks(
+    input: StatsInput<'_>,
+    blocks: &[LrSourceBlock],
+    class: &dyn Fn(usize, usize) -> Option<u8>,
+    accumulators: &mut [LumaAccumulator],
+) -> Result<()> {
+    let source = source_plane(input, 0)?;
+    let (mut buffer, mut classes) = (Vec::new(), Vec::new());
+    for block in blocks {
+        let window = Window::source(&mut buffer, input.sources, (PlaneId::Y, block), LUMA_RADIUS)?;
+        for (y, row) in window.cell_rows::<LUMA_SIDE>(block, source) {
+            classes.clear();
+            for x in (0..row.visible.0).step_by(CELL) {
+                let class = class(block.rect.x() + x, block.rect.y() + y);
+                classes.push(class.ok_or(Error::Unsupported {
+                    what: "a luma sample without a PC-Wiener class",
+                })?);
+            }
+            wiener::add_luma(&row, &classes, accumulators);
+        }
+    }
+    Ok(())
+}
+
 /// The normal equations of each luma unit, in [`Units`] order of the luma
 /// units, on its visible samples, from the § 7.20.2 source samples.
 fn luma_stats(input: StatsInput<'_>, units: &Units) -> Result<Vec<WienerStats>> {
-    let max = u64::from(input.sources.cdef.bit_depth().max_sample());
-    let source = source_plane(input, 0)?;
     map_tiles(input.pool, units.of_plane(0), |index| {
-        let mut stats = WienerStats::new(LUMA_COEFFS);
-        let mut lanes = WienerAccumulator::<LUMA_COEFFS>::new(4 * max * max);
-        let mut features: [Vec<i32>; LUMA_COEFFS] = Default::default();
-        let (mut target, mut buffer) = (Vec::new(), Vec::new());
-        for block in &units.blocks[index] {
-            let window =
-                Window::source(&mut buffer, input.sources, (PlaneId::Y, block), LUMA_RADIUS)?;
-            for (y, span) in block_rows(block, source.visible_size()) {
-                luma_row(
-                    &window,
-                    y,
-                    span,
-                    source.row(y),
-                    (&mut features, &mut target),
-                );
-                let rows = core::array::from_fn(|k| features[k].as_slice());
-                lanes.add(&rows, &target, &mut stats);
-            }
-        }
-        lanes.flush(&mut stats);
-        Ok(stats)
+        let mut accumulator = [LumaAccumulator::new()];
+        let one_class = |_, _| Some(0);
+        add_luma_blocks(input, &units.blocks[index], &one_class, &mut accumulator)?;
+        Ok(accumulator[0].take())
     })
 }
 
@@ -909,9 +904,7 @@ fn chroma_stats(
     units: &Units,
     planes_mask: [bool; 2],
 ) -> Result<[Vec<WienerStats>; 2]> {
-    let cdef = input.sources.cdef;
-    let format = cdef.info().pixel_format();
-    let max = u64::from(cdef.bit_depth().max_sample());
+    let format = input.sources.cdef.info().pixel_format();
     let planes = [source_plane(input, 1)?, source_plane(input, 2)?];
     let backend = crate::simd_backend().ok_or(Error::Unsupported {
         what: "SIMD backend",
@@ -931,15 +924,7 @@ fn chroma_stats(
         {
             return Err(mismatch());
         }
-        let mut stats = [
-            WienerStats::new(CHROMA_COEFFS),
-            WienerStats::new(CHROMA_COEFFS),
-        ];
-        let mut lanes: Vec<_> = (0..2)
-            .map(|_| WienerAccumulator::<CHROMA_COEFFS>::new(4 * max * max))
-            .collect();
-        let mut features: [Vec<i32>; CHROMA_COEFFS] = Default::default();
-        let mut target = Vec::new();
+        let mut accumulators = [ChromaAccumulator::new(), ChromaAccumulator::new()];
         let mut buffers: [Vec<u16>; 3] = Default::default();
         let mut scratch = WienerNsChromaScratch::default();
         for block in &units.blocks[u] {
@@ -953,24 +938,12 @@ fn chroma_stats(
                 if !planes_mask[plane] {
                     continue;
                 }
-                let source = planes[plane];
-                for (y, span) in block_rows(block, source.visible_size()) {
-                    window.target(y, span.clone(), source.row(y), &mut target);
-                    for (k, &(dy, dx, _)) in WIENER_NS_CONFIG_UV.iter().enumerate() {
-                        if k % 2 == 0 {
-                            window.pair(y, span.clone(), (dy, dx), &mut features[k / 2]);
-                        }
-                        luma.diff(y, span.clone(), (dy, dx), &mut features[CHROMA_SHORT + k]);
-                    }
-                    let rows = core::array::from_fn(|k| features[k].as_slice());
-                    lanes[plane].add(&rows, &target, &mut stats[plane]);
+                for (y, row) in window.cell_rows::<CHROMA_SIDE>(block, planes[plane]) {
+                    wiener::add_chroma(&row, luma.rows(y), &mut accumulators[plane]);
                 }
             }
         }
-        for (lanes, stats) in lanes.iter_mut().zip(&mut stats) {
-            lanes.flush(stats);
-        }
-        Ok(stats)
+        Ok(accumulators.map(|mut accumulator| accumulator.take()))
     })?;
     let (u, v) = pairs.into_iter().map(|[u, v]| (u, v)).unzip();
     Ok([u, v])
@@ -1026,11 +999,6 @@ fn luma_class_stats_inner(
     taken: Option<&[bool]>,
     keep_units: bool,
 ) -> Result<(Vec<WienerStats>, Vec<WienerStats>, UnitClassStats)> {
-    let unclassified = || Error::Unsupported {
-        what: "a luma sample without a PC-Wiener class",
-    };
-    let max = u64::from(input.sources.cdef.bit_depth().max_sample());
-    let source = source_plane(input, 0)?;
     let luma_units = units.of_plane(0);
     let mut rows: Vec<Vec<(usize, usize)>> = Vec::new();
     for (index, &coded) in luma_units.iter().enumerate() {
@@ -1051,39 +1019,21 @@ fn luma_class_stats_inner(
         }
     }
     let jobs = map_tiles(input.pool, rows, |row| {
-        let mut lanes =
-            WienerClassAccumulator::<LUMA_COEFFS>::new(PC_WIENER_LUT_CLASSES, 4 * max * max);
-        let mut unit_classes = vec![WienerStats::new(LUMA_COEFFS); PC_WIENER_LUT_CLASSES];
+        let mut accumulators: Vec<_> = (0..PC_WIENER_LUT_CLASSES)
+            .map(|_| LumaAccumulator::new())
+            .collect();
         let mut totals = vec![WienerStats::new(LUMA_COEFFS); PC_WIENER_LUT_CLASSES];
         let mut singles = Vec::with_capacity(row.len());
         let mut kept_units = Vec::with_capacity(if keep_units { row.len() } else { 0 });
-        let mut features: [Vec<i32>; LUMA_COEFFS] = Default::default();
-        let (mut target, mut cells, mut buffer) = (Vec::new(), Vec::new(), Vec::new());
         for (index, coded) in row {
-            for block in &units.blocks[coded] {
-                let window =
-                    Window::source(&mut buffer, input.sources, (PlaneId::Y, block), LUMA_RADIUS)?;
-                for (y, span) in block_rows(block, source.visible_size()) {
-                    cells.clear();
-                    for x in span.clone().step_by(4) {
-                        cells.push(class(x, y).ok_or_else(unclassified)?);
-                    }
-                    luma_row(
-                        &window,
-                        y,
-                        span,
-                        source.row(y),
-                        (&mut features, &mut target),
-                    );
-                    let rows = core::array::from_fn(|k| features[k].as_slice());
-                    lanes.add(&rows, &target, &cells, &mut unit_classes);
-                }
-            }
+            add_luma_blocks(input, &units.blocks[coded], class, &mut accumulators)?;
             let mut single = WienerStats::new(LUMA_COEFFS);
             let mut unit_kept = Vec::new();
-            for class in lanes.flush(&mut unit_classes) {
-                let stats =
-                    core::mem::replace(&mut unit_classes[class], WienerStats::new(LUMA_COEFFS));
+            for (class, accumulator) in accumulators.iter_mut().enumerate() {
+                if accumulator.is_empty() {
+                    continue;
+                }
+                let stats = accumulator.take();
                 single.add(&stats);
                 totals[class].add(&stats);
                 if keep_units {
@@ -1222,30 +1172,6 @@ fn sum_taken(stats: &[WienerStats], taken: &[bool]) -> WienerStats {
     total
 }
 
-/// The luma features and target of the samples `span` of row `y`.
-fn luma_row(
-    padded: &Window<'_>,
-    y: usize,
-    span: Range<usize>,
-    source: &[u16],
-    (features, target): (&mut [Vec<i32>; LUMA_COEFFS], &mut Vec<i32>),
-) {
-    padded.target(y, span.clone(), source, target);
-    for (k, &(dy, dx, _)) in WIENER_NS_CONFIG_Y_PAIRS.iter().enumerate() {
-        padded.pair(y, span.clone(), (dy, dx), &mut features[k]);
-    }
-}
-
-/// The visible rows of `block` and their column spans.
-fn block_rows(
-    block: &LrSourceBlock,
-    size: PlaneSize,
-) -> impl Iterator<Item = (usize, Range<usize>)> {
-    let rect = block.rect;
-    let columns = rect.x()..(rect.x() + rect.width()).min(size.width());
-    (rect.y()..(rect.y() + rect.height()).min(size.height())).map(move |y| (y, columns.clone()))
-}
-
 /// Writes to `out` the § 7.20.2 source rows of `plane` with `bounds` over
 /// the `width x height` samples at `(x, y)` of the plane and `(radius_x,
 /// radius_y)` samples past them on each side, row after row: the row of each
@@ -1343,9 +1269,6 @@ fn chroma_luma<'s>(
     Ok(Window {
         samples,
         width: rect.width() + 2 * CHROMA_RADIUS,
-        radius: CHROMA_RADIUS,
-        x0: rect.x(),
-        y0: rect.y(),
     })
 }
 

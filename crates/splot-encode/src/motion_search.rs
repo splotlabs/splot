@@ -27,7 +27,7 @@ use crate::kernels::bilinear::{fast_bilinear_predict, fast_bilinear_sad, rounded
 
 use crate::hme::{FrameMotion, Plane};
 use crate::intra_frame::PaddedSource;
-use crate::kernels::motion::{Motion, rounded_half_row, sad8x8};
+use crate::kernels::motion::{Motion, sad8x8};
 use crate::kernels::{BlockDims, kernels};
 use crate::preset::{PresetContext, PresetParams};
 use crate::rd::{Bits, Lambda, log2_q8};
@@ -74,8 +74,8 @@ struct Pyramid {
 impl Pyramid {
     fn build(full: Arc<Plane<u16>>, build_coarse: bool) -> Self {
         let coarse = build_coarse.then(|| {
-            let half = full.halved((EDGE >> 1) + 4, rounded_half_row);
-            let quarter = half.halved((EDGE >> 2) + 4, rounded_half_row);
+            let half = full.halved((EDGE >> 1) + 4);
+            let quarter = half.halved((EDGE >> 2) + 4);
             [half, quarter]
         });
         Self {
@@ -1251,14 +1251,13 @@ impl MotionSearch {
         let dx = mv.col.div_euclid(8);
         let dy = mv.row.div_euclid(8);
         if let Some(reference) = self.references.get(ref_frame).filter(|r| !r.scaled) {
+            let dims = BlockDims::new(width, height / step).map_err(TileWriterError::Kernel)?;
             if (xf | yf) == 0 {
                 if let Some(pred_blk) =
                     reference
                         .full
                         .block(left as i32 + dx, top as i32 + dy, width, height)
                 {
-                    let dims =
-                        BlockDims::new(width, height / step).map_err(TileWriterError::Kernel)?;
                     let sad = u64::from(fullpel_sad(
                         src,
                         self.source.full.stride * step,
@@ -1280,11 +1279,9 @@ impl MotionSearch {
                 )
             {
                 let sad = fast_bilinear_sad(
-                    src,
-                    self.source.full.stride,
-                    pred_blk,
-                    reference.full.stride,
-                    (width, height),
+                    (src, self.source.full.stride),
+                    (pred_blk, reference.full.stride),
+                    dims,
                     (xf, yf),
                     step,
                 );
@@ -1359,47 +1356,33 @@ impl MotionSearch {
         block: (usize, usize, usize, usize),
     ) -> Result<u64> {
         let use_bilinear = filter == InterpolationFilter::Bilinear || self.fast_me >= 3;
+        if let [(ref0, mv0)] = *lists
+            && use_bilinear
+        {
+            return self.bilinear_satd(syntax, ref0, mv0, filter, block);
+        }
         with_predictions(|[p0, p1, average]| match *lists {
             [(ref0, mv0), (ref1, mv1)] => {
                 let (left, top, width, height) = block;
                 let n = width * height;
-                if use_bilinear
-                    && let (Some(r0), Some(r1)) = (
-                        self.references.get(ref0).filter(|r| !r.scaled),
-                        self.references.get(ref1).filter(|r| !r.scaled),
-                    )
-                    && let (Ok(dims), Some(src)) = (
-                        BlockDims::new(width, height),
-                        self.source
-                            .full
-                            .block(left as i32, top as i32, width, height),
-                    )
-                    && Self::fill_bilinear(r0, (left, top, width, height), mv0, p0)
-                    && Self::fill_bilinear(r1, (left, top, width, height), mv1, p1)
-                {
-                    if average.len() < n {
-                        average.resize(n, 0);
-                    }
-                    rounded_average(&p0[..n], &p1[..n], &mut average[..n]);
-                    return Ok(kernels().satd(
-                        src,
-                        self.source.full.stride,
-                        &average[..n],
-                        width,
-                        dims,
-                    ));
+                let dims = BlockDims::new(width, height).map_err(TileWriterError::Kernel)?;
+                let unscaled = |at: usize| self.references.get(at).filter(|r| !r.scaled);
+                let pair = unscaled(ref0).zip(unscaled(ref1));
+                let bilinear = use_bilinear
+                    && pair.is_some_and(|(r0, r1)| {
+                        Self::fill_bilinear(r0, (left, top), dims, mv0, p0)
+                            && Self::fill_bilinear(r1, (left, top), dims, mv1, p1)
+                    });
+                if !bilinear {
+                    predict_into_buf(syntax, ref0, block, (mv0, filter), p0)?;
+                    predict_into_buf(syntax, ref1, block, (mv1, filter), p1)?;
                 }
-                predict_into_buf(syntax, ref0, block, (mv0, filter), p0)?;
-                predict_into_buf(syntax, ref1, block, (mv1, filter), p1)?;
                 if average.len() < n {
                     average.resize(n, 0);
                 }
-                for ((&a, &b), dst) in p0[..n].iter().zip(&p1[..n]).zip(&mut average[..n]) {
-                    *dst = ((u32::from(a) + u32::from(b) + 1) >> 1) as u16;
-                }
+                rounded_average(p0, p1, average, dims);
                 self.satd(block, &average[..n])
             }
-            [(ref0, mv0)] if use_bilinear => self.bilinear_satd(syntax, ref0, mv0, filter, block),
             [(ref0, mv0)] => {
                 let n = predict_into_buf(syntax, ref0, block, (mv0, filter), p0)?;
                 self.satd(block, &p0[..n])
@@ -1410,10 +1393,12 @@ impl MotionSearch {
 
     fn fill_bilinear(
         reference: &Pyramid,
-        (left, top, width, height): (usize, usize, usize, usize),
+        (left, top): (usize, usize),
+        dims: BlockDims,
         mv: MotionVector,
         dst: &mut Vec<u16>,
     ) -> bool {
+        let (width, height) = (dims.width(), dims.height());
         let (dx, dy) = (mv.col.div_euclid(FULL), mv.row.div_euclid(FULL));
         let (xf, yf) = (
             mv.col.rem_euclid(FULL) as u32,
@@ -1436,13 +1421,7 @@ impl MotionSearch {
                 out.copy_from_slice(&pred[y * reference.full.stride..][..width]);
             }
         } else {
-            fast_bilinear_predict(
-                pred,
-                reference.full.stride,
-                &mut dst[..n],
-                (width, height),
-                (xf, yf),
-            );
+            fast_bilinear_predict(pred, reference.full.stride, dst, dims, (xf, yf));
         }
         true
     }
@@ -1558,13 +1537,7 @@ impl MotionSearch {
                 if p0.len() < n {
                     p0.resize(n, 0);
                 }
-                fast_bilinear_predict(
-                    pred,
-                    reference.full.stride,
-                    &mut p0[..n],
-                    (width, height),
-                    (xf, yf),
-                );
+                fast_bilinear_predict(pred, reference.full.stride, p0, dims, (xf, yf));
                 Ok(kernels().satd(src, self.source.full.stride, &p0[..n], width, dims))
             });
         }

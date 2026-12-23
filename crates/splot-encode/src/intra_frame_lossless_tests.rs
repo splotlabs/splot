@@ -198,7 +198,7 @@ fn lossless_inter_chroma_follows_each_luma_rule() {
     let case = (PixelFormat::Yuv420, BitDepth::Eight, 0, 0);
     for (overrides, slot) in [(INTER_TX[0], 4), (INTER_TX[1], 2)] {
         crate::tile_writer::LOSSLESS_IDTX_CODED.set([0; 5]);
-        let (units, source) = lossless_stream(case, 1, 4, overrides);
+        let (units, source) = lossless_stream_of(super::warp::zooming_frame, case, 1, 4, overrides);
         let coded = crate::tile_writer::LOSSLESS_IDTX_CODED.get();
         assert!(coded[3] > 0 && coded[slot] > 0, "{overrides:?}: {coded:?}");
         assert_same_samples(&decode(&units.concat()), &source, &format!("{overrides:?}"));

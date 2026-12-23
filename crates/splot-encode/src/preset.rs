@@ -104,7 +104,8 @@ pub struct PresetParams {
     /// Luma types per block that get the exact trial: `0` tries every offered
     /// type; `k` ranks the offered types by the plain deadzone levels (error in
     /// the coefficient domain plus their frozen rate) and tries the best `k`.
-    /// `2` at p4-p6.
+    /// `1` codes the type whose coefficients cost least in the price of the
+    /// first partition pass, without a trial. `2` at p4-p6, `1` at p10.
     pub tx_type_model_keep: u8,
     /// Residual-guided luma transform-type early exit (`0..=2`): `0` disables
     /// early exit; `1` evaluates `DCT_DCT` first when offered and skips the
@@ -190,7 +191,8 @@ pub struct PresetParams {
     pub fast_filter_search: Levels<u8>,
     /// Frames per mini-GOP, `1..=32`: `1` codes every frame shown (IPPP);
     /// larger sizes code the last frame first as a hidden alt-ref and the
-    /// frames between hierarchically. `8` in every row.
+    /// frames between hierarchically. A key frame or the end of the input
+    /// splits the last frames into powers of two. `8` in every row.
     pub mini_gop_size: u8,
     /// The mini-GOP of VBR and CBR, at most `mini_gop_size`: their rate
     /// controllers pick one base qindex per mini-GOP.
@@ -1841,9 +1843,9 @@ preset_table! {
         "Run the quantization trellis during luma transform search and before the chroma search."
         tcq_type_trellis:      [ true,  true,  true,  true,  true,  true,  true, false, false, false, false],
         "Depth of the luma transform-type search. Zero uses DCT_DCT for each intra luma block."
-        tx_type_depth:         [    8,     8,     3,     3,     2,     2,     2,     1,     1,     1,     0],
-        "Number of ranked luma transform types to test exactly. Zero tests all offered types."
-        tx_type_model_keep:    [    0,     0,     0,     0,     2,     2,     2,     0,     0,     0,     0],
+        tx_type_depth:         [    8,     8,     3,     3,     2,     2,     2,     1,     1,     1,     2],
+        "Number of ranked luma transform types to test exactly. Zero tests all offered types. One codes the cheapest type without a test."
+        tx_type_model_keep:    [    0,     0,     0,     0,     2,     2,     2,     0,     0,     0,     1],
         "Skip remaining luma transform types when DCT_DCT yields eob == 0 (1) or eob <= 1 (2). Zero disables early exit." [0, 2]
         tx_eob_skip:           [    0,     0,     0,     0,     0,     0,     0,     2,     2,     2,     2],
         "Code enable_chroma_dctonly: every chroma block uses DCT_DCT."
@@ -1927,7 +1929,7 @@ preset_table! {
         "Number of motion-vector stack entries to test, minus one." [1, 5]
         drl_bits:              [    5,     3,     3,     3,     3,     3,     3,     2,     1,     1,     1],
         "Allow dynamic reference list reordering without its usual constraint. Requires mv_prediction."
-        drl_reorder_always:    [ true,  true,  true, false,  true,  true,  true, false, false, false, false],
+        drl_reorder_always:    [ true,  true,  true, false,  true,  true,  true, false,  true,  true, false],
         "Allow motion trajectory projection. Requires mv_prediction."
         mv_traj:               [ true,  true,  true, false,  true,  true,  true, false, false, false, false],
         "Flags for adaptive motion-vector differences, derived motion-vector sign, and flexible motion-vector precision, in that order."
@@ -1976,7 +1978,7 @@ preset_table! {
         "Quantization matrix mode: 0 off, 1..=3 built-in level bands, 4 user-defined matrices in OBU_QUANTIZATION_MATRIX. Lossless mode requires zero." [0, 4]
         quant_matrices:        [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Temporal interpolated prediction level. Zero disables TIP." [0, 2]
-        tip:                   [    1,     1,     1,     1,     1,     1,     1,     1,     0,     0,     0],
+        tip:                   [    1,     1,     1,     1,     1,     1,     1,     1,     1,     1,     0],
         "Threshold for outputting a TIP prediction, as a percentage. Zero disables TIP output." [0, 200]
         tip_output:            [  100,   100,   100,   100,   100,   100,   100,   100,   100,   100,   100],
         "Extra search for TIP output parameters." [0, 2]
@@ -2187,7 +2189,9 @@ preset_table! {
 /// SDP off. `none_breakout` off: it ends blocks before their IntraBC leaves on
 /// screen content. `leaf_reuse` off, except on the frames of p0 and p1 that
 /// search every partition. p0 to p4 start from the p3 row: the other tools of
-/// p0 to p2 give screen content about 1% for each doubling of the work.
+/// p0 to p2 give screen content about 1% for each doubling of the work. The
+/// key frame of p8 has the partition search of p7, because the other frames
+/// predict from it: this saves 17% to 37% of the bits and doubles the work.
 pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
     let mut rows = PRESETS;
     let mut i = 0;
@@ -2214,7 +2218,11 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             lossless_intrabc: true,
             sdp_chroma_search: 0,
             extended_sdp: 0,
-            min_block_log2: Levels::all(if fast { 3 } else { 2 }),
+            min_block_log2: Levels::by_frame(match i {
+                0..=7 => [2; 4],
+                8 => [2, 3, 3, 3],
+                _ => [3; 4],
+            }),
             max_block_log2: 6,
             none_breakout: Levels::all(0),
             breakout_area: Levels::all(255),
@@ -2225,14 +2233,18 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             }),
             full_trials: if i < 3 { 2 } else { 0 },
             skip_early_breakout: Levels::all(0),
-            pd_window: Levels::all(if fast { 0 } else { 255 }),
+            pd_window: Levels::by_frame(match i {
+                0..=7 => [255; 4],
+                8 => [255, 0, 0, 0],
+                _ => [0; 4],
+            }),
             hme_depth_floor: Levels::all(if i < 10 { 0 } else { 8 }),
             fast_partition: Levels::by_frame(match i {
                 0 => [0, 0, 2, 2],
                 1 => [0, 2, 2, 2],
                 2..=6 => [2; 4],
                 7 => [2, 2, 4, 4],
-                8 => [3, 3, 4, 4],
+                8 => [2, 3, 4, 4],
                 _ => [4; 4],
             }),
             pd0_leaf_bits: if 3 <= i && i <= 7 {

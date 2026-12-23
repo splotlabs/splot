@@ -535,11 +535,8 @@ pub fn run(
     if !req.sequence_change.is_empty() {
         validate_sequence_changes(req, &config, &header)?;
     }
-    let limit = if req.still {
-        1
-    } else {
-        req.limit.map_or(u64::MAX, NonZeroU64::get)
-    };
+    let requested = req.limit.map_or(u64::MAX, NonZeroU64::get);
+    let limit = if req.still { 1 } else { requested };
     let frames = input_file
         .map(|file| reader.frames_in(file.len()).min(limit))
         .or_else(|| (limit != u64::MAX).then_some(limit));
@@ -547,7 +544,7 @@ pub fn run(
         ctx(config.validate(), || {
             "failed to create the encoder".to_owned()
         })?;
-        config.first_pass = first_pass(req, &config, frames, on_event)?;
+        config.first_pass = first_pass(req, &config, limit, frames, on_event)?;
     }
     let mut encoder = ctx(Encoder::new(config.clone()), || {
         "failed to create the encoder".to_owned()
@@ -658,6 +655,7 @@ pub fn run(
 fn first_pass(
     req: &CliEncodeRequest,
     config: &Config,
+    limit: u64,
     frames: Option<u64>,
     on_event: &mut dyn FnMut(EncodeEvent<'_>),
 ) -> Result<Vec<u64>, String> {
@@ -682,7 +680,7 @@ fn first_pass(
         frames,
         progress: first.progress(),
     });
-    for pts in 0..req.limit.map_or(u64::MAX, NonZeroU64::get) {
+    for pts in 0..limit {
         let Some(frame) = ctx(reader.read_source(config, pts), || {
             "failed to read Y4M input".to_owned()
         })?
