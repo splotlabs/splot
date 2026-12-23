@@ -196,7 +196,7 @@ pub(super) fn try_intrabc_leaf(
     }
     let bv = MotionVector { row, col };
     let drl = syntax
-        .intrabc_ref_bvs(leaf)
+        .intrabc_stack(leaf)
         .ok()
         .and_then(|refs| {
             (0..refs.len()).min_by_key(|&i| {
