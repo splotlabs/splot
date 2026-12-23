@@ -167,7 +167,7 @@ impl ValidatorContext {
         if obu.header.obu_type == ObuType::RasFrame
             && let Some(l) = self.parser.references(x)
             && let Some((idx, slt)) = inter.ref_frame_idx.iter().find_map(|&idx| {
-                let lt = l.slot_long_term_id(idx as usize)?;
+                let lt = l.valid_facts(idx as usize)?.long_term_id;
                 (!lt.is_some_and(|id| c.ref_long_term_ids.contains(&id))).then_some((idx, lt))
             })
         {
@@ -207,7 +207,7 @@ impl ValidatorContext {
             && let Some(st) = self.parser.references_for_frame(obu, c)
             && let Some([(ps, past), (fs, fut)]) = st.tip_reference_pair(oh, &inter.ref_frame_idx)
         {
-            check_err!(!past.is_motion_field_eligible_by_frame_type() && !fut.is_motion_field_eligible_by_frame_type() => rep, off, "frame-header/tip-ref-pair-ineligible-frame-type", "7.9"; "TIP frame has no inter-eligible reference in its ClosestPast (slot {ps}, {}) / ClosestFuture (slot {fs}, {}) pair (§7.9 / §7.10.1 requires is_ref_motion_field_eligible_by_frame_type for at least one of the two — neither KEY_FRAME nor INTRA_ONLY_FRAME)", past.frame_type.label(), fut.frame_type.label());
+            check_err!(past.is_intra_frame() && fut.is_intra_frame() => rep, off, "frame-header/tip-ref-pair-ineligible-frame-type", "7.9"; "TIP frame has no inter-eligible reference in its ClosestPast (slot {ps}, {}) / ClosestFuture (slot {fs}, {}) pair (§7.9 / §7.10.1 requires is_ref_motion_field_eligible_by_frame_type for at least one of the two — neither KEY_FRAME nor INTRA_ONLY_FRAME)", past.frame_type.label(), fut.frame_type.label());
         }
     }
 }

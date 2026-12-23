@@ -1533,6 +1533,28 @@ fn frame_header_core_tip_output_cases() {
     );
 }
 #[test]
+fn frame_header_core_inactive_bru_sized_by_invalid_reference_is_not_complete() {
+    let mut seq = SequenceHeader::minimal_intra(64, 64).unwrap();
+    (seq.inter.explicit_ref_frame_map, seq.inter.enable_bru) = (true, true);
+    seq.film_grain_params_present = Some(false);
+    let rs = ref_with_slot(0, 64, 64, 2, 21);
+    for (sized_by, size) in [(0, Some(FrameSize::new(64, 64))), (2, None)] {
+        let d = bits_bytes(
+            |b| tbits! { b; uvlc(0), uvlc(0), raw("111"), f(4, 4), raw("00"), f(0, 8), bit(1), f(2, 3), f(sized_by, 3), f(0, 3), raw("1111") },
+        );
+        let obu = ObuType::RegularTileGroup;
+        let (c, _) = parse_body_with_ref(&d, obu, false, &seq, None, Some(&rs)).unwrap();
+        assert_eq!(
+            (
+                c.inter.unwrap().bru_inactive,
+                c.frame_size,
+                c.status == FrameHeaderParseStatus::InterHeaderComplete
+            ),
+            (Some(true), size, size.is_some())
+        );
+    }
+}
+#[test]
 fn frame_header_core_inter_shared_tail_reads_inter_arms_with_asymmetric_values() {
     let mut seq = minimal_inter_seq_64();
     seq.film_grain_params_present = Some(true);
