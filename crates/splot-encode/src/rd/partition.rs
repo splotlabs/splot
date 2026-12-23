@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use super::{Bits, Lambda, RdCost};
 use crate::hme::FrameMotion;
+use crate::intrabc::BvSearch;
 use crate::preset::{PresetContext, PresetParams};
 use crate::tile_writer::{LeafChoice, Partition, PartitionTree, TileWriterError};
 use crate::trace::{PartitionOutcome, PartitionPruning};
@@ -1142,7 +1143,7 @@ fn effective_pd_window(preset: &PresetParams, context: PresetContext) -> u8 {
 /// and `fast_partition == 0`.
 pub(crate) fn select_first_pass_levels(
     open_loop: Option<&[Option<Arc<FrameMotion>>]>,
-    luma: (&[u16], usize),
+    (luma, copies): ((&[u16], usize), Option<&BvSearch>),
     rect: Option<(usize, usize, usize)>,
     (lambda, depth): (Lambda, u32),
     (preset, context): (&PresetParams, PresetContext),
@@ -1156,7 +1157,9 @@ pub(crate) fn select_first_pass_levels(
         .and_then(|fields| first_pass_levels(fields, rect, (lambda, depth), (preset, context)));
     inter.or_else(|| {
         (fast_part > 0)
-            .then(|| first_pass_intra_levels(luma, rect, (lambda, depth), (preset, context)))
+            .then(|| {
+                first_pass_intra_levels((luma, copies), rect, (lambda, depth), (preset, context))
+            })
             .flatten()
     })
 }
@@ -1171,12 +1174,16 @@ const INTRA_PD0_RATE_SCALE: u128 = 4;
 /// precomputes 8x8 `(sum, sum_sq)` cells and folds squares of side 8 up to 64
 /// bottom-up in `O(1)` per square, splitting when the DC-residual energy drop
 /// exceeds the QP-scaled `pd0_leaf_bits` threshold and applying
-/// `hme_depth_floor` uniformity clamping to low-variance squares. `None` when
-/// `luma` does not cover the superblock.
+/// `hme_depth_floor` uniformity clamping to low-variance squares. An 8x8 cell
+/// with an earlier exact copy in `copies` costs no energy: its leaf codes a
+/// vector and no residual. No vector is checked here, so this can be too
+/// optimistic; the leaf search decides. Larger squares keep their energy: the
+/// same rule for them made streams at fine quantizers up to 6% larger. `None`
+/// when `luma` does not cover the superblock.
 #[cold]
 #[inline(never)]
 pub(crate) fn first_pass_intra_levels(
-    (luma, luma_stride): (&[u16], usize),
+    ((luma, luma_stride), copies): ((&[u16], usize), Option<&BvSearch>),
     (left, top, side): (usize, usize, usize),
     (lambda, depth): (Lambda, u32),
     (preset, context): (&PresetParams, PresetContext),
@@ -1215,7 +1222,7 @@ pub(crate) fn first_pass_intra_levels(
                 }
             }
             first_pass_intra_square(
-                (&sums, q_cells),
+                (&sums, q_cells, copies),
                 (x, y),
                 (0, 0, quarter),
                 (leaf_cost, depth, floor),
@@ -1229,7 +1236,7 @@ pub(crate) fn first_pass_intra_levels(
 /// Bottom-up spatial-variance PD0 cost, `(sum, sum_sq)`, 8-bit SAD-equivalent
 /// spread, and uniformity flag for the square `(ox + dx, oy + dy, s)`.
 fn first_pass_intra_square(
-    (sums, q_cells): (&[(u64, u64); 64], usize),
+    (sums, q_cells, copies): (&[(u64, u64); 64], usize, Option<&BvSearch>),
     (ox, oy): (usize, usize),
     (dx, dy, s): (usize, usize, usize),
     (leaf_cost, depth, floor): (u64, u32, Option<DepthFloor>),
@@ -1248,7 +1255,7 @@ fn first_pass_intra_square(
         let mut all_uniform = true;
         for (qx, qy) in [(0, 0), (half, 0), (0, half), (half, half)] {
             let (csum, csq, ccost, csad, cuni) = first_pass_intra_square(
-                (sums, q_cells),
+                (sums, q_cells, copies),
                 (ox, oy),
                 (dx + qx, dy + qy, half),
                 (leaf_cost, depth, floor),
@@ -1273,7 +1280,8 @@ fn first_pass_intra_square(
     let shift = 2 * s.ilog2();
     let energy = sum_sq.saturating_sub((sum * sum) >> shift);
     let sad_equiv = ((u128::from(energy) * u128::from((s * s) as u64)).isqrt() >> depth) as u64;
-    let leaf = energy.saturating_add(leaf_cost);
+    let copied = s == 8 && copies.is_some_and(|copies| copies.has_copy(ox + dx, oy + dy));
+    let leaf = leaf_cost.saturating_add(if copied { 0 } else { energy });
     let floored = s > 8
         && all_uniform
         && floor.is_some_and(|floor| floor.accepts(sad_equiv, min_child_sad, max_child_sad, s));

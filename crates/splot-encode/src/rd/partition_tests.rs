@@ -1189,8 +1189,13 @@ fn first_pass_intra_levels_variance_floor_and_bit_depth() {
     };
     let mut plane8 = vec![128u16; 64 * 64];
     let lambda8 = Lambda::from_qindex(110, splot_recon::BitDepth::Eight).unwrap();
-    let flat =
-        first_pass_intra_levels((&plane8, 64), (0, 0, 64), (lambda8, 0), (&preset, ctx)).unwrap();
+    let flat = first_pass_intra_levels(
+        ((&plane8, 64), None),
+        (0, 0, 64),
+        (lambda8, 0),
+        (&preset, ctx),
+    )
+    .unwrap();
     assert_eq!(flat.cells, vec![12; 64]);
     assert_eq!(flat.floors, vec![12; 64]);
 
@@ -1200,8 +1205,13 @@ fn first_pass_intra_levels_variance_floor_and_bit_depth() {
             plane8[y * 64 + x] = if block == 0 { 20 } else { 235 };
         }
     }
-    let split8 =
-        first_pass_intra_levels((&plane8, 64), (0, 0, 64), (lambda8, 0), (&preset, ctx)).unwrap();
+    let split8 = first_pass_intra_levels(
+        ((&plane8, 64), None),
+        (0, 0, 64),
+        (lambda8, 0),
+        (&preset, ctx),
+    )
+    .unwrap();
     for (idx, (&cell, &floor)) in split8.cells.iter().zip(&split8.floors).enumerate() {
         let (col, row) = (idx % 8, idx / 8);
         if col < 4 && row < 4 {
@@ -1213,19 +1223,25 @@ fn first_pass_intra_levels_variance_floor_and_bit_depth() {
 
     let plane10: Vec<u16> = plane8.iter().map(|&p| p << 2).collect();
     let lambda10 = Lambda::from_qindex(110, splot_recon::BitDepth::Ten).unwrap();
-    let split10 =
-        first_pass_intra_levels((&plane10, 64), (0, 0, 64), (lambda10, 2), (&preset, ctx)).unwrap();
+    let split10 = first_pass_intra_levels(
+        ((&plane10, 64), None),
+        (0, 0, 64),
+        (lambda10, 2),
+        (&preset, ctx),
+    )
+    .unwrap();
     assert_eq!(split10.cells, split8.cells);
     assert_eq!(split10.floors, split8.floors);
 
     for bad in [(0, 0, 4), (0, 0, 24), (8, 0, 64)] {
         assert!(
-            first_pass_intra_levels((&plane8, 64), bad, (lambda8, 0), (&preset, ctx)).is_none()
+            first_pass_intra_levels(((&plane8, 64), None), bad, (lambda8, 0), (&preset, ctx))
+                .is_none()
         );
     }
     assert!(
         first_pass_intra_levels(
-            (&plane8[..64], 64),
+            ((&plane8[..64], 64), None),
             (0, 0, 64),
             (lambda8, 0),
             (&preset, ctx)
@@ -1429,7 +1445,7 @@ fn select_first_pass_levels_activates_guidance_when_pd_window_is_off() {
         assert!(
             select_first_pass_levels(
                 open_loop,
-                (&plane, 64),
+                ((&plane, 64), None),
                 Some((0, 0, 64)),
                 (lambda, 0),
                 (&preset_with(u8::MAX, 0), ctx),
@@ -1443,7 +1459,7 @@ fn select_first_pass_levels_activates_guidance_when_pd_window_is_off() {
             let p = preset_with(u8::MAX, level);
             let levels = select_first_pass_levels(
                 open_loop,
-                (&plane, 64),
+                ((&plane, 64), None),
                 Some((0, 0, 64)),
                 (lambda, 0),
                 (&p, ctx),
@@ -1457,7 +1473,7 @@ fn select_first_pass_levels_activates_guidance_when_pd_window_is_off() {
     let explicit = preset_with(1, 3);
     let levels = select_first_pass_levels(
         None,
-        (&plane, 64),
+        ((&plane, 64), None),
         Some((0, 0, 64)),
         (lambda, 0),
         (&explicit, ctx),
@@ -1468,9 +1484,14 @@ fn select_first_pass_levels_activates_guidance_when_pd_window_is_off() {
     let prefer_small_or_horz = sized(&[((6, 6), 500), ((6, 5), 10), ((3, 3), 1)]);
     for level in [1u8, 3] {
         let p = preset_with(u8::MAX, level);
-        let levels =
-            select_first_pass_levels(None, (&plane, 64), Some((0, 0, 64)), (lambda, 0), (&p, ctx))
-                .unwrap();
+        let levels = select_first_pass_levels(
+            None,
+            ((&plane, 64), None),
+            Some((0, 0, 64)),
+            (lambda, 0),
+            (&p, ctx),
+        )
+        .unwrap();
         let mut coder = Synthetic::new(64, &prefer_small_or_horz);
         search_guided(&mut coder, (0, 0, 6, 6), &p, unit_lambda(), Some(&levels)).unwrap();
         assert!(
@@ -1494,9 +1515,14 @@ fn screen_fast_partition_retains_preferred_nsq_and_boundary_fallback() {
     let plane = vec![128u16; 64 * 64];
     let lambda = Lambda::from_qindex(110, splot_recon::BitDepth::Eight).unwrap();
     let p = &SCREEN_PRESETS[5];
-    let levels =
-        select_first_pass_levels(None, (&plane, 64), Some((0, 0, 64)), (lambda, 0), (p, ctx))
-            .unwrap();
+    let levels = select_first_pass_levels(
+        None,
+        ((&plane, 64), None),
+        Some((0, 0, 64)),
+        (lambda, 0),
+        (p, ctx),
+    )
+    .unwrap();
     let prefer_horz = sized(&[((6, 6), 500), ((6, 5), 10), ((5, 5), 100), ((5, 6), 200)]);
     let mut coder = Synthetic::new(64, &prefer_horz);
     coder.nsq = Some(Partition::Horz);

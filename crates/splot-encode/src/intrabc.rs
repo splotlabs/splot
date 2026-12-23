@@ -154,6 +154,13 @@ impl BvSearch {
         }
     }
 
+    /// Whether an earlier 8x8 block in decode order has the hash of the one at
+    /// `(x, y)`.
+    pub(crate) fn has_copy(&self, x: usize, y: usize) -> bool {
+        let prev = self.prev.get(y * self.columns + x);
+        x < self.columns && prev.is_some_and(|&prev| prev != u32::MAX)
+    }
+
     fn build_coarse_prev<const S: usize>(
         &self,
         luma: &[u16],
