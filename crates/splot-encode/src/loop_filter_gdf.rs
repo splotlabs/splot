@@ -11,27 +11,21 @@
 //! exact squared error of each unit at all four scales. The flags then
 //! follow by RD.
 
-#[cfg(test)]
-use crate::encoder_syntax::apply_loop_filters;
-use crate::encoder_syntax::{
-    GdfBlockMap, GdfFlags, GdfGrid, LrUnit, LrUnitType, RestorationSources, apply_loop_restoration,
-    gdf_errors_with_recorder, tile_count,
-};
+use crate::encoder_syntax::{GdfBlockMap, GdfFlags, GdfGrid, LrUnit, LrUnitType, tile_count};
 use crate::headers::{FrameFilterParams, FrameGdf};
 use crate::symbol_encoder::adapt_cdf_u16;
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::symbol::Symbol;
-use splot_recon::{DecodedFrame, PlaneId};
+#[cfg(test)]
+use splot_recon::DecodedFrameInfo;
 
 use super::ccso::rd;
-use super::samples::Stage;
 #[cfg(test)]
-use super::samples::plane_sse;
+use super::samples::Region;
+use super::samples::Stage;
 use super::{FilterSyntax, Search, coding};
 use crate::error::{Error, Result};
 use crate::intra_frame::map_tiles;
-use crate::kernels::gdf;
-use crate::padded_source::PaddedSource;
 use crate::rd::{Bits, Lambda, symbol_cost};
 
 /// The 8-bit-equivalent `base_q_idx` from which frames try
@@ -63,20 +57,15 @@ const HEADER_BITS: u32 = 4;
 impl Search<'_> {
     /// The GDF choice on top of `params` and `syntax`, from the first
     /// `candidates` entries of [`candidates`]; `None` keeps GDF off.
-    /// Reads the kept deblocked frame, and the kept CDEF and CCSO output or a
-    /// new one.
+    /// Keeps the frames of the earlier stages that it reads and the search has
+    /// not kept, and drops them at the end.
     #[inline(never)]
     pub(super) fn gdf(
-        &self,
+        &mut self,
         params: &FrameFilterParams,
         syntax: &FilterSyntax,
         count: usize,
     ) -> Result<Option<(FrameGdf, Vec<u8>)>> {
-        let deblocked = self.frames.frame(Stage::Deblocked);
-        let cdef_ccso = self
-            .frames
-            .has(Stage::Filtered)
-            .then(|| self.frames.frame(Stage::Filtered));
         let bit_depth = u32::from(self.info.bit_depth().bits());
         let order = candidates(self.qindex, bit_depth);
         let chosen = &order[..count.min(order.len())];
@@ -94,12 +83,9 @@ impl Search<'_> {
             return Ok(None);
         }
         let lr_on: Vec<(LrUnit, LrUnitType)> = syntax.lr_on.iter().map(|(&u, &t)| (u, t)).collect();
-        let cdef_owned = if let Some(cached) = cdef_ccso {
-            let _ = cached;
-            None
-        } else if params.cdef_strengths.is_empty() && params.ccso.iter().all(|p| !p.ccso_planes) {
-            None
-        } else {
+        let active = !params.cdef_strengths.is_empty() || params.ccso.iter().any(|p| p.ccso_planes);
+        let temporary = active && !self.frames.has(Stage::Filtered);
+        if temporary {
             let unrestored = FrameFilterParams {
                 lr_luma_unit_size: None,
                 lr_luma_wiener_ns: None,
@@ -107,49 +93,22 @@ impl Search<'_> {
                 lr_chroma_wiener_ns: [None; 2],
                 ..*params
             };
-            let core = self.header(&unrestored)?;
-            Some(
-                crate::encoder_syntax::apply_loop_filters(
-                    self.seq,
-                    &core,
-                    self.recorder,
-                    self.frames.frame(Stage::Recon),
-                    (&syntax.cdef_indices, &syntax.ccso_blocks, None),
-                    &[],
-                )
-                .map_err(coding("loop filters"))?,
-            )
-        };
-        let cdef = cdef_ccso.or(cdef_owned.as_ref()).unwrap_or(deblocked);
-        let off_owned = if lr_on.is_empty() {
-            None
-        } else {
-            let lr_core = self.header(&FrameFilterParams {
+            self.filter(&unrestored, syntax)?;
+        }
+        if !lr_on.is_empty() {
+            let core = self.header(&FrameFilterParams {
                 gdf: None,
                 ..*params
             })?;
-            Some(
-                apply_loop_restoration(
-                    self.seq,
-                    &lr_core,
-                    self.recorder,
-                    RestorationSources {
-                        deblocked,
-                        filtered: cdef,
-                    },
-                    &lr_on,
-                )
-                .map_err(coding("loop restoration"))?,
-            )
-        };
-        let off = off_owned.as_ref().unwrap_or(cdef);
+            let steps = (Stage::Filtered, Stage::Restored);
+            self.frames
+                .advance(steps, &core, (&[], &[], None), &lr_on)?;
+        }
         let grid = GdfGrid::new(self.seq, &first).map_err(coding("gdf grid"))?;
         let all_on = grid.map_or_else(Vec::new, |grid| vec![1u8; grid.rows * grid.cols]);
-        let (source, height) = (self.source, self.info.coded_luma_size().height());
-        let (seq, refs) = (self.seq, self.refs);
         let flags = GdfFlags {
             blocks: &all_on,
-            refs,
+            refs: self.refs,
         };
         let mut qc_cores: Vec<(u8, FrameHeaderCore)> = Vec::new();
         for &(qc_idx, scale_idx) in chosen {
@@ -165,19 +124,8 @@ impl Search<'_> {
                 qc_cores.push((qc_idx, core));
             }
         }
-        let shift = 12 - bit_depth;
-        let max = self.info.bit_depth().max_sample();
         let per_qc = map_tiles(self.pool, qc_cores, |(qc, core)| {
-            let (width, errors) =
-                gdf_errors_with_recorder(seq, &core, (deblocked, cdef), flags, Some(self.recorder))
-                    .map_err(coding("gdf"))?;
-            let sums = unit_scale_sums(
-                source,
-                (&core, grid, height),
-                (off, &errors, width),
-                (shift, max),
-            )?;
-            Ok((qc, sums))
+            Ok((qc, self.frames.gdf_sums(&core, grid, flags)?))
         })?;
         let tried = chosen
             .iter()
@@ -191,31 +139,37 @@ impl Search<'_> {
                         what: "a GDF candidate without errors",
                     })?;
                 let scale = usize::from(scale_idx) + 1;
-                let deltas: Vec<i64> = sums
-                    .iter()
-                    .map(|sum| sum[scale] as i64 - sum[0] as i64)
-                    .collect();
                 #[cfg(test)]
                 {
                     let core = self.header(&FrameFilterParams {
                         gdf: Some(gdf),
                         ..*params
                     })?;
-                    let on = apply_loop_filters(
-                        seq,
-                        &core,
-                        self.recorder,
-                        self.frames.frame(Stage::Recon),
-                        (&syntax.cdef_indices, &syntax.ccso_blocks, Some(flags)),
-                        &lr_on,
-                    )
-                    .map_err(coding("loop filters"))?;
-                    if unit_deltas(source, (&core, grid, height), (&on, off))? != deltas {
+                    let (units, rows) = unit_rows(&core, grid, self.info)?;
+                    let choices = (
+                        &syntax.cdef_indices[..],
+                        &syntax.ccso_blocks[..],
+                        Some(flags),
+                    );
+                    let off = self.frames.sse(Stage::Restored, &rows);
+                    let on = self
+                        .frames
+                        .trial(Stage::Recon, &core, choices, &lr_on, &rows)?;
+                    let mut chain = vec![(0, 0); sums.len()];
+                    for (unit, (off, on)) in units.into_iter().zip(off.into_iter().zip(on.0)) {
+                        chain[unit] = (chain[unit].0 + off, chain[unit].1 + on);
+                    }
+                    let sums = sums.iter().map(|sum| (sum[0], sum[scale]));
+                    if !chain.into_iter().eq(sums) {
                         return Err(Error::Unsupported {
                             what: "GDF errors that differ from the filter chain",
                         });
                     }
                 }
+                let deltas: Vec<i64> = sums
+                    .iter()
+                    .map(|sum| sum[scale] as i64 - sum[0] as i64)
+                    .collect();
                 Ok((gdf, deltas))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -261,6 +215,11 @@ impl Search<'_> {
                 best = Some((cost, gdf, flags));
             }
         }
+        self.frames.drop_after(if temporary {
+            Stage::Deblocked
+        } else {
+            Stage::Filtered
+        });
         Ok(best.map(|(_, gdf, flags)| (gdf, flags)))
     }
 }
@@ -296,70 +255,25 @@ fn gdf_flags(
     Ok((flags, cost))
 }
 
-/// The luma squared error per unit of `grid` in raster order (one unit
-/// without a grid) of `off` and of `off` with GDF `errors` (rows `width`
-/// wide) at `GdfPixScale` 1 to 4, as [`gdf::scale_sse_simd`] sums them;
-/// luma rows follow the unit that governs their stripe in a frame `height`
-/// coded rows high.
-fn unit_scale_sums(
-    source: &PaddedSource,
-    (core, grid, height): (&FrameHeaderCore, Option<GdfGrid>, usize),
-    (off, errors, width): (&DecodedFrame<u16>, &[i16], usize),
-    (shift, max): (u32, u16),
-) -> Result<Vec<[u64; 5]>> {
-    let (Some(source), Some(lr)) = (source.views()[0], off.plane(PlaneId::Y)) else {
-        return Err(Error::Unsupported {
-            what: "a GDF frame without luma",
-        });
-    };
-    let (stride, size) = (lr.stride_samples(), source.visible_size());
-    let (block, cols) = grid.map_or((usize::MAX, 1), |grid| (grid.block_size, grid.cols));
-    let mut sums = vec![[0u64; 5]; grid.map_or(1, |grid| grid.rows * grid.cols)];
-    for y in 0..size.height() {
-        let row = match grid {
-            Some(grid) => grid.unit_row(core, y, height).map_err(coding("gdf grid"))?,
-            None => 0,
-        };
-        for col in 0..cols {
-            let left = col.saturating_mul(block).min(size.width());
-            let right = left.saturating_add(block).min(size.width());
-            let rows = (
-                lr.samples().get(y * stride + left..y * stride + right),
-                errors.get(y * width + left..y * width + right),
-                source.row(y).get(left..right),
-            );
-            let (Some(lr), Some(err), Some(src)) = rows else {
-                return Err(Error::Unsupported {
-                    what: "a GDF row outside the frame",
-                });
-            };
-            gdf::scale_sse_simd((lr, err, src), (shift, max), &mut sums[row * cols + col]);
-        }
-    }
-    Ok(sums)
-}
-
-/// The luma squared-error change of GDF per unit of `grid` in raster order
-/// (one unit without a grid), `on` against `off`; luma rows follow the unit
-/// that governs their stripe in a frame `height` coded rows high.
+/// The unit of `grid` (one unit without a grid) that governs each piece of a
+/// luma row of the frame `core` with `info`, and the piece.
 #[cfg(test)]
-fn unit_deltas(
-    source: &PaddedSource,
-    (core, grid, height): (&FrameHeaderCore, Option<GdfGrid>, usize),
-    (on, off): (&DecodedFrame<u16>, &DecodedFrame<u16>),
-) -> Result<Vec<i64>> {
-    let source = source.views()[0].unwrap();
-    let [on, off] = [on, off].map(|frame| frame.plane(PlaneId::Y).unwrap());
-    let delta = |rect| plane_sse(source, on, rect) as i64 - plane_sse(source, off, rect) as i64;
+fn unit_rows(
+    core: &FrameHeaderCore,
+    grid: Option<GdfGrid>,
+    info: DecodedFrameInfo,
+) -> Result<(Vec<usize>, Vec<Region>)> {
     let Some(grid) = grid else {
-        return Ok(vec![delta((0, 0, usize::MAX, usize::MAX))]);
+        return Ok((vec![0], vec![super::samples::PLANES[0]]));
     };
-    let mut deltas = vec![0i64; grid.rows * grid.cols];
-    for y in 0..source.height() {
+    let (mut units, mut rows) = (Vec::new(), Vec::new());
+    let height = info.coded_luma_size().height();
+    for y in 0..height {
         let row = grid.unit_row(core, y, height).map_err(coding("gdf grid"))?;
         for col in 0..grid.cols {
-            deltas[row * grid.cols + col] += delta((col * grid.block_size, y, grid.block_size, 1));
+            units.push(row * grid.cols + col);
+            rows.push((0, (col * grid.block_size, y, grid.block_size, 1)));
         }
     }
-    Ok(deltas)
+    Ok((units, rows))
 }
