@@ -113,19 +113,27 @@ impl IntraTileSyntax {
     /// Returns an error for a block without its references or the source.
     pub(crate) fn compound_costs(&mut self, query: &CompoundQuery) -> Result<CompoundCosts> {
         let inter = self.inter.as_ref().ok_or(INTRA_FRAME)?;
-        self.samples.compound_costs(inter.tile.lists(), query)
+        self.samples.predict_compound(inter.tile.lists(), query)?;
+        self.samples.compound_costs(query)
     }
 }
 
 impl<T: ReconSample> TileSamples<T> {
-    /// [`IntraTileSyntax::compound_costs`] from the references of `lists`.
-    fn compound_costs(&mut self, lists: Lists<'_>, query: &CompoundQuery) -> Result<CompoundCosts> {
+    /// Puts both predictions of `query` from the references of `lists` into
+    /// the scratch.
+    fn predict_compound(&mut self, lists: Lists<'_>, query: &CompoundQuery) -> Result<()> {
         let mut predictions = core::mem::take(&mut self.compound.predictions);
         for (&(ref_frame, mv), out) in query.lists.iter().zip(&mut predictions) {
             self.predict_luma_into(lists, ref_frame, query.rect, (mv, query.filter), out)
                 .map_err(rule("luma prediction"))?;
         }
         self.compound.predictions = predictions;
+        Ok(())
+    }
+
+    /// [`IntraTileSyntax::compound_costs`] of the two predictions in the
+    /// scratch.
+    fn compound_costs(&mut self, query: &CompoundQuery) -> Result<CompoundCosts> {
         let (left, top, w, h) = query.rect;
         let (size, len) = (dims((w, h))?, w * h);
         let frame = self.source.as_deref().ok_or(NO_SOURCE)?;
