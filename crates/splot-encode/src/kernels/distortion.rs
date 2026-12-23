@@ -139,18 +139,39 @@ fn packs<S: Simd, A: ReconSample, B: ReconSample>(
     mut visit: impl FnMut(u16x16<S>, u16x16<S>),
 ) {
     let (width, height) = (dims.width(), dims.height());
-    let mut wide = |width: usize| {
-        row_groups::<_, _, 1>(src, pred, (width, height), |a, b| {
-            row_packs(simd, &a[..width], &b[..width], &mut visit);
-        });
+    let mut wide = {
+        #[inline(always)]
+        |width: usize| {
+            row_groups::<_, _, 1>(
+                src,
+                pred,
+                (width, height),
+                #[inline(always)]
+                |a, b| {
+                    row_packs(simd, &a[..width], &b[..width], &mut visit);
+                },
+            );
+        }
     };
     match width {
-        4 => row_groups::<_, _, 4>(src, pred, (4, height), |a, b| {
-            visit(load4x4(simd, a, src.1), load4x4(simd, b, pred.1));
-        }),
-        8 => row_groups::<_, _, 2>(src, pred, (8, height), |a, b| {
-            visit(load8x2(simd, a, src.1), load8x2(simd, b, pred.1));
-        }),
+        4 => row_groups::<_, _, 4>(
+            src,
+            pred,
+            (4, height),
+            #[inline(always)]
+            |a, b| {
+                visit(load4x4(simd, a, src.1), load4x4(simd, b, pred.1));
+            },
+        ),
+        8 => row_groups::<_, _, 2>(
+            src,
+            pred,
+            (8, height),
+            #[inline(always)]
+            |a, b| {
+                visit(load8x2(simd, a, src.1), load8x2(simd, b, pred.1));
+            },
+        ),
         16 => wide(16),
         32 => wide(32),
         64 => wide(64),
@@ -195,7 +216,7 @@ pub(super) fn sse_row_simd<A: ReconSample, B: ReconSample>(a: &[A], b: &[B]) -> 
     super::encode_simd!(simd => batches
         .map(|(a, b)| {
             let mut acc = u32x8::splat(simd, 0);
-            row_packs(simd, a, b, |a, b| acc += square_pairs(a, b));
+            row_packs(simd, a, b, #[inline(always)] |a, b| acc += square_pairs(a, b));
             sum_pairs(acc)
         })
         .sum())
@@ -206,7 +227,7 @@ pub(super) fn sse_row_simd<A: ReconSample, B: ReconSample>(a: &[A], b: &[B]) -> 
 pub(crate) fn abs_diff_row<A: ReconSample, B: ReconSample>(a: &[A], b: &[B]) -> (u32, u16) {
     super::encode_simd!(simd => {
         let (mut sum, mut max) = (i32x8::splat(simd, 0), i16x16::splat(simd, 0));
-        row_packs(simd, a, b, |a, b| {
+        row_packs(simd, a, b, #[inline(always)] |a, b| {
             let diff = (a - b).cast_signed().abs();
             sum += diff.pairwise_widening_add();
             max = max.max(diff);
@@ -245,7 +266,7 @@ pub(super) fn sse_simd<A: ReconSample, B: ReconSample>(
     }
     super::encode_simd!(simd => {
         let mut acc = u32x8::splat(simd, 0);
-        packs(simd, (src, src_stride), (pred, pred_stride), dims, |a, b| {
+        packs(simd, (src, src_stride), (pred, pred_stride), dims, #[inline(always)] |a, b| {
             acc += square_pairs(a, b);
         });
         sum_pairs(acc)
@@ -339,6 +360,7 @@ fn sad_kernel<S: Simd, A: ReconSample, B: ReconSample>(
         (src, src_stride),
         (pred, pred_stride),
         dims,
+        #[inline(always)]
         |a, b| {
             acc += (a - b).cast_signed().abs().pairwise_widening_add();
         },
@@ -550,7 +572,7 @@ pub(super) fn residual_simd<A: ReconSample, B: ReconSample>(
     }
     super::encode_simd!(simd => {
         let mut out = out.as_chunks_mut::<8>().0.iter_mut();
-        packs(simd, (src, src_stride), (pred, pred_stride), dims, |a, b| {
+        packs(simd, (src, src_stride), (pred, pred_stride), dims, #[inline(always)] |a, b| {
             let (lo, hi) = (a - b).cast_signed().widen();
             for half in [lo, hi] {
                 if let Some(out) = out.next() {
@@ -677,7 +699,11 @@ fn rows_at<T, const N: usize>(
     y: usize,
     width: usize,
 ) -> [&[T]; N] {
-    core::array::from_fn(|i| &samples[(y + i) * stride..][..width])
+    let mut rows = [&samples[..0]; N];
+    for (i, row) in rows.iter_mut().enumerate() {
+        *row = &samples[(y + i) * stride..][..width];
+    }
+    rows
 }
 
 /// SATD in 8x8 tiles of a block that has two or more. Each 128-bit half holds
