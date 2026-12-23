@@ -365,6 +365,8 @@ impl MotionSearch {
     /// SAD pruning at luma `block`. Keeps every unmeasured reference, the best
     /// past and best future references when available, and any other reference
     /// whose coarse SAD is within `margin` sixteenths of the overall best SAD.
+    /// Screen content compares at full resolution: a coarse level rounds the
+    /// vector, and on text that hides an exact copy.
     #[cold]
     #[inline(never)]
     pub(crate) fn hme_ref_mask(
@@ -383,8 +385,11 @@ impl MotionSearch {
             return u16::MAX;
         }
         let (left, top, width, height) = block;
-        let coarse =
-            (width.min(height).ilog2().saturating_sub(2) as usize).min(self.source.max_level());
+        let coarse = if self.hash_index.is_some() {
+            0
+        } else {
+            (width.min(height).ilog2().saturating_sub(2) as usize).min(self.source.max_level())
+        };
         let Ok(dims) = BlockDims::new(width >> coarse, height >> coarse) else {
             return u16::MAX;
         };

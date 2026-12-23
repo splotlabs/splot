@@ -461,47 +461,59 @@ fn random_page(
     SourceFrame::new(config, pts, planes).unwrap()
 }
 
+/// The motion search of frame `index` of `coder`, a page scrolled up by `lines`.
+fn page_motion(
+    coder: &IntraFrameCoder,
+    config: &Config,
+    (index, lines): (u64, usize),
+) -> MotionSearch {
+    let context = crate::preset::PresetContext::default();
+    let qindex = 230;
+    let core = crate::gop::plan(index, config.keyint)
+        .header(
+            &coder.sequence,
+            &coder.state.references,
+            qindex,
+            &FrameFilterParams::default(),
+            crate::gop::frame_tools((&coder.preset, context), &coder.tiles, qindex),
+        )
+        .unwrap();
+    let writer =
+        KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
+    let page = random_page(config, index, 64, |_, y| y + lines);
+    MotionSearch::new_cached(
+        writer.syntax(),
+        &PaddedSource::new(&page, coder.chroma, 320, 256),
+        (&coder.preset, context),
+        Lambda::from_qindex(qindex, BitDepth::Eight).unwrap(),
+        Vec::new(),
+        Some(&coder.state.references),
+    )
+    .unwrap()
+    .unwrap()
+}
+
+/// A coder of screen preset `preset` after frames at `qp` of a page that is
+/// scrolled up by each of `lines`, the first one a key frame.
+fn coded_pages((preset, qp): (usize, u16), lines: &[usize]) -> (IntraFrameCoder, Config) {
+    let config = config(256, 192, BitDepth::Eight, 9, qp);
+    let mut coder =
+        IntraFrameCoder::with_preset(&config, &crate::preset::SCREEN_PRESETS[preset]).unwrap();
+    for (index, &lines) in (0u64..).zip(lines) {
+        let page = random_page(&config, index, 64, |_, y| y + lines);
+        let plan = crate::gop::plan(index, config.keyint);
+        coder.encode_frame(&page, &plan, qp).unwrap();
+    }
+    (coder, config)
+}
+
 /// A page that scrolls after a key frame finds the scroll vector by its block
 /// hashes, also when the key frame lost the samples of the page.
 #[test]
 fn scrolled_page_finds_the_scroll_vector_after_a_lossy_key_frame() {
     const LINES: usize = 40;
-    const QP: u16 = 230;
-    let config = config(256, 192, BitDepth::Eight, 9, QP);
-    let mut coder =
-        IntraFrameCoder::with_preset(&config, &crate::preset::SCREEN_PRESETS[10]).unwrap();
-    let key = crate::gop::plan(0, config.keyint);
-    coder
-        .encode_frame(&random_page(&config, 0, 64, |_, y| y), &key, QP)
-        .unwrap();
-    let context = crate::preset::PresetContext::default();
-    let core = crate::gop::plan(1, config.keyint)
-        .header(
-            &coder.sequence,
-            &coder.state.references,
-            u32::from(QP),
-            &FrameFilterParams::default(),
-            crate::gop::frame_tools((&coder.preset, context), &coder.tiles, u32::from(QP)),
-        )
-        .unwrap();
-    let writer =
-        KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
-    let source = PaddedSource::new(
-        &random_page(&config, 1, 64, |_, y| y + LINES),
-        coder.chroma,
-        320,
-        256,
-    );
-    let motion = MotionSearch::new_cached(
-        writer.syntax(),
-        &source,
-        (&coder.preset, context),
-        Lambda::from_qindex(QP.into(), BitDepth::Eight).unwrap(),
-        Vec::new(),
-        Some(&coder.state.references),
-    )
-    .unwrap()
-    .unwrap();
+    let (coder, config) = coded_pages((10, 230), &[0]);
+    let motion = page_motion(&coder, &config, (1, LINES));
     for y in (0..192 - LINES - 16).step_by(16) {
         for x in (0..256).step_by(16) {
             let found = motion.hash_search_cost(0, (x, y, 16, 16), MotionVector::default());
@@ -512,6 +524,23 @@ fn scrolled_page_finds_the_scroll_vector_after_a_lossy_key_frame() {
             );
         }
     }
+}
+
+/// Two references hold the same copy of a block, 18 and 20 lines away. Both
+/// stay, although only 20 lines are whole samples at quarter resolution.
+#[test]
+fn scrolled_page_keeps_each_reference_with_a_copy() {
+    let (coder, config) = coded_pages((7, 60), &[0, 2]);
+    let motion = page_motion(&coder, &config, (2, 20));
+    let none = crate::encoder_syntax::SingleMvs {
+        global: MotionVector::default(),
+        near: Vec::new(),
+        new_bases: Vec::new(),
+        stack: Vec::new(),
+    };
+    let margin = coder.preset.hme_ref_prune;
+    let mask = motion.hme_ref_mask((64, 64, 64, 64), &[none.clone(), none], None, 0, margin);
+    assert_eq!(mask & 3, 3);
 }
 
 /// A 32x32 cell that moves on a still page codes as a copy: the 64x64 square
