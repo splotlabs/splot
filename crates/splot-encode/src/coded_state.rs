@@ -19,6 +19,8 @@ pub(crate) struct CodedState {
     pub(crate) references: EncoderReferences,
     /// The intra superblocks of the frame in each reference slot.
     pub(crate) slot_intra: [Option<Arc<IntraCells>>; 16],
+    /// The last show-existing hash. Repeats of one slot come in display order.
+    pub(crate) shown_hash: Option<(u32, Vec<u8>)>,
 }
 
 /// The header and the layers of a frame that a [`CodedState`] stores.
@@ -29,21 +31,33 @@ impl CodedState {
         Self {
             references,
             slot_intra: Default::default(),
+            shown_hash: None,
+        }
+    }
+
+    pub(crate) fn refresh_slots(&mut self, mask: u32, cells: Option<&Arc<IntraCells>>) {
+        if self
+            .shown_hash
+            .as_ref()
+            .is_some_and(|(slot, _)| mask >> slot & 1 == 1)
+        {
+            self.shown_hash = None;
+        }
+        for (slot, intra) in self.slot_intra.iter_mut().enumerate() {
+            if mask >> slot & 1 == 1 {
+                *intra = cells.cloned();
+            }
         }
     }
 
     /// Stores `frame`, which coded against `self`, in the slots it refreshes.
-    pub(crate) fn store(&mut self, frame: &mut CodedFrame) -> Result<StoredFrame> {
-        let (core, initial, cdfs, ccso_blocks, layers) =
+    pub(crate) fn store(&mut self, frame: &mut CodedFrame) -> Result<FrameHeaderCore> {
+        let (core, initial, cdfs, ccso_blocks, layers, hashes) =
             frame.reference.take().ok_or(Error::Unsupported {
                 what: "a frame committed twice",
             })?;
         let refreshed = core.refresh_frame_flags.unwrap_or(u32::MAX);
-        for (slot, intra) in self.slot_intra.iter_mut().enumerate() {
-            if refreshed >> slot & 1 == 1 {
-                intra.clone_from(&frame.intra_cells);
-            }
-        }
+        self.refresh_slots(refreshed, frame.intra_cells.as_ref());
         self.references
             .update(
                 &core,
@@ -54,14 +68,21 @@ impl CodedState {
                 layers,
             )
             .map_err(coding("reference update"))?;
-        Ok((core, layers))
+        if let (Some(hashes), Some(cache)) = (
+            hashes,
+            self.references.ref_slot_cache(refreshed.trailing_zeros()),
+        ) {
+            let _ = cache.source_hashes.set(hashes);
+        }
+        Ok(core)
     }
 
     /// [`Self::store`] into a new state, while other frames read `self`.
-    pub(crate) fn after(&self, frame: &mut CodedFrame) -> Result<(Self, StoredFrame)> {
+    pub(crate) fn after(&self, frame: &mut CodedFrame) -> Result<(Self, FrameHeaderCore)> {
         let mut next = Self {
             references: self.references.fork().map_err(coding("reference fork"))?,
             slot_intra: self.slot_intra.clone(),
+            shown_hash: None,
         };
         let stored = next.store(frame)?;
         Ok((next, stored))

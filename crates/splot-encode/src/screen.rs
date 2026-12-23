@@ -5,13 +5,14 @@
 //! distinct values, far apart, in blocks that are not flat. Camera content has
 //! many, or few that are close together after a contrast stretch.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use splot_recon::{PlaneSize, ReconSample};
 
 use crate::frame::{SourceFrame, SourcePlanes};
 use crate::hme::Plane;
 use crate::kernels::{BlockDims, kernels};
+use crate::preset::PresetParams;
 
 const HASH_BUCKETS: usize = 1 << 14;
 const HASH_BUCKET_MASK: usize = HASH_BUCKETS - 1;
@@ -46,24 +47,26 @@ struct BlockHashTable {
     entries: Vec<HashEntry>,
 }
 
-pub(crate) struct StaticRefHashTables {
-    hash8: Arc<BlockHashTable>,
-    coarse8: Option<Arc<BlockHashTable>>,
-    hash4: Option<Arc<BlockHashTable>>,
-    coarse_shift: u8,
+/// The block hash tables of the source that a reference frame was coded from,
+/// which for a key frame is the temporally filtered one: the filter keeps the
+/// samples that its neighbour repeats, which are the ones a copy needs. The
+/// frame that searches them hashes its own source, so a copy has an equal hash
+/// at every quantizer of the reference.
+pub(crate) struct SourceHashTables {
+    hash8: BlockHashTable,
+    hash4: Option<BlockHashTable>,
 }
 
 struct RefHashTables {
-    tables: Arc<StaticRefHashTables>,
+    tables: Arc<SourceHashTables>,
     dominant: [(i32, i32); MAX_DOMINANT_MVS],
     dominant_len: usize,
 }
 
-/// Per-frame exact and coarse block hash tables over unscaled references for
-/// screen-content inter motion search.
+/// Block hashes of a source frame and the hash tables of its unscaled
+/// references, for screen-content inter motion search.
 pub(crate) struct InterHashIndex {
     source8: DenseHashes,
-    source_coarse8: Option<DenseHashes>,
     source4: Option<DenseHashes>,
     refs: Vec<Option<RefHashTables>>,
 }
@@ -161,66 +164,65 @@ fn compute_hashes(
     DenseHashes { hashes, cols, rows }
 }
 
-fn compute_coarse_8x8(plane: &Plane<u16>, shift: u8) -> DenseHashes {
-    let (cols, rows) = (
-        plane.width.saturating_sub(7),
-        plane.height.saturating_sub(7),
-    );
-    if cols == 0 || rows == 0 {
-        return DenseHashes {
-            hashes: Vec::new(),
-            cols: 0,
-            rows: 0,
+fn hashes_8x8(plane: &Plane<u16>, y_step: usize) -> DenseHashes {
+    let k = kernels();
+    compute_hashes(
+        plane,
+        8,
+        y_step,
+        |row, out| k.row_hashes(row, out),
+        |rows, out| k.column_hashes(core::array::from_fn(|i| rows[i]), out),
+    )
+}
+
+fn hashes_4x4(plane: &Plane<u16>) -> DenseHashes {
+    compute_hashes(plane, 4, 1, hash_row_4, |rows, out| {
+        hash_col_4(core::array::from_fn(|i| rows[i]), out);
+    })
+}
+
+/// Whether the positions of `plane` fit in a [`HashEntry`].
+fn hashable(plane: &Plane<u16>) -> bool {
+    let sides = 8..usize::from(u16::MAX);
+    sides.contains(&plane.width) && sides.contains(&plane.height)
+}
+
+impl SourceHashTables {
+    /// The tables of the 8x8 luma blocks of `frame`, and of its 4x4 blocks
+    /// when a frame of `preset` searches them; `None` for a frame that is not
+    /// [`hashable`].
+    pub(crate) fn new(frame: &SourceFrame, preset: &PresetParams) -> Option<Self> {
+        let size = *frame.plane_sizes().first()?;
+        let plane = match frame.planes() {
+            SourcePlanes::Eight([(luma, _), ..]) => luma_plane(luma, size),
+            SourcePlanes::Ten([(luma, _), ..]) => luma_plane(luma, size),
         };
+        let build_4x4 = preset.fast_me.values().iter().any(|&level| level <= 1)
+            && preset.min_block_log2.values().iter().any(|&log2| log2 <= 2);
+        Self::of_plane(&plane, build_4x4)
     }
-    let cols4 = plane.width - 3;
-    let mut hashes = vec![0u32; cols * rows];
-    let mut h4_ring = vec![0u32; cols4 * 4];
-    let mut q4_ring = vec![0u32; cols4 * 5];
-    let half = 1u32 << shift.saturating_sub(1);
-    for y in 0..plane.height {
-        let row = &plane.row(y)[..plane.width];
-        let hdst = &mut h4_ring[(y % 4) * cols4..][..cols4];
-        for (x, dst) in hdst.iter_mut().enumerate() {
-            *dst = u32::from(row[x])
-                + u32::from(row[x + 1])
-                + u32::from(row[x + 2])
-                + u32::from(row[x + 3]);
-        }
-        if y >= 3 {
-            let ty4 = y - 3;
-            let r0 = &h4_ring[(ty4 % 4) * cols4..][..cols4];
-            let r1 = &h4_ring[((ty4 + 1) % 4) * cols4..][..cols4];
-            let r2 = &h4_ring[((ty4 + 2) % 4) * cols4..][..cols4];
-            let r3 = &h4_ring[((ty4 + 3) % 4) * cols4..][..cols4];
-            let qdst = &mut q4_ring[(ty4 % 5) * cols4..][..cols4];
-            for x in 0..cols4 {
-                qdst[x] = r0[x] + r1[x] + r2[x] + r3[x];
+
+    pub(crate) fn of_plane(plane: &Plane<u16>, build_4x4: bool) -> Option<Self> {
+        hashable(plane).then(|| {
+            let scratch = &mut HashBuildScratch::new();
+            let mut table = |hashes: &DenseHashes, side, uniform_factor| {
+                BlockHashTable::build(plane, hashes, side, uniform_factor, scratch)
+            };
+            Self {
+                hash8: table(&hashes_8x8(plane, 1), 8, uniform_factor_8x8()),
+                hash4: build_4x4.then(|| table(&hashes_4x4(plane), 4, uniform_factor_4x4())),
             }
-            if ty4 >= 4 {
-                let ty = ty4 - 4;
-                let qt = &q4_ring[(ty % 5) * cols4..][..cols4];
-                let qm = &q4_ring[((ty + 2) % 5) * cols4..][..cols4];
-                let qb = &q4_ring[((ty + 4) % 5) * cols4..][..cols4];
-                let out = &mut hashes[ty * cols..][..cols];
-                for x in 0..cols {
-                    let (q00, q01, q10, q11, qmid) = (
-                        ((qt[x] + half) >> shift).min(15),
-                        ((qt[x + 4] + half) >> shift).min(15),
-                        ((qb[x] + half) >> shift).min(15),
-                        ((qb[x + 4] + half) >> shift).min(15),
-                        ((qm[x + 2] + half) >> shift).min(15),
-                    );
-                    out[x] = if q00 == q01 && q00 == q10 && q00 == q11 && q00 == qmid {
-                        0
-                    } else {
-                        (1 << 20) | q00 | (q01 << 4) | (q10 << 8) | (q11 << 12) | (qmid << 16)
-                    };
-                }
-            }
-        }
+        })
     }
-    DenseHashes { hashes, cols, rows }
+}
+
+fn luma_plane<T: ReconSample>(luma: &[T], size: PlaneSize) -> Plane<u16> {
+    let width = size.width();
+    Plane::build(width, size.height(), 0, |y, row| {
+        for (dst, src) in row.iter_mut().zip(&luma[y * width..][..width]) {
+            *dst = src.to_u16();
+        }
+    })
 }
 
 struct HashBuildScratch {
@@ -326,68 +328,32 @@ impl BlockHashTable {
 fn dominant_frame_mvs(
     source: &Plane<u16>,
     src8: &DenseHashes,
-    src_coarse: Option<&DenseHashes>,
     hash8: &BlockHashTable,
-    coarse8: Option<&BlockHashTable>,
-    u8x8: u32,
 ) -> ([(i32, i32); MAX_DOMINANT_MVS], usize) {
     let mut votes = [(0i32, 0i32, 0u16); 32];
     let mut nvotes = 0usize;
-    let add_vote = |votes: &mut [(i32, i32, u16); 32], nvotes: &mut usize, dx: i32, dy: i32| {
-        if (dx, dy) == (0, 0) {
-            return;
-        }
-        if let Some(slot) = votes[..*nvotes].iter_mut().find(|v| v.0 == dx && v.1 == dy) {
-            slot.2 = slot.2.saturating_add(1);
-        } else if *nvotes < votes.len() {
-            votes[*nvotes] = (dx, dy, 1);
-            *nvotes += 1;
-        }
-    };
-    let try_exact = |votes: &mut [(i32, i32, u16); 32],
-                     nvotes: &mut usize,
-                     sx: usize,
-                     sy: usize,
-                     sample: u16| {
-        let h = src8.hashes[sy * src8.cols + sx];
-        if h == u32::from(sample).wrapping_mul(u8x8) {
-            return false;
-        }
-        let b = hash8.bucket(h);
-        let cnt = b.iter().filter(|e| e.hash == h).count();
-        if (1..=4).contains(&cnt) {
-            for e in b.iter().filter(|e| e.hash == h) {
-                add_vote(
-                    votes,
-                    nvotes,
-                    (e.packed_xy & 0xFFFF) as i32 - sx as i32,
-                    (e.packed_xy >> 16) as i32 - sy as i32,
-                );
-            }
-            true
-        } else {
-            false
-        }
-    };
     for sy in (0..src8.rows).step_by(16) {
         let row = source.row(sy);
         for sx in (0..src8.cols).step_by(16) {
-            let used_exact = try_exact(&mut votes, &mut nvotes, sx, sy, row[sx]);
-            if !used_exact && let (Some(src_coarse), Some(coarse8)) = (src_coarse, coarse8) {
-                let ch = src_coarse.hashes[sy * src_coarse.cols + sx];
-                if ch != 0 {
-                    let b = coarse8.bucket(ch);
-                    let cnt = b.iter().filter(|e| e.hash == ch).count();
-                    if (1..=2).contains(&cnt) {
-                        for e in b.iter().filter(|e| e.hash == ch) {
-                            add_vote(
-                                &mut votes,
-                                &mut nvotes,
-                                (e.packed_xy & 0xFFFF) as i32 - sx as i32,
-                                (e.packed_xy >> 16) as i32 - sy as i32,
-                            );
-                        }
-                    }
+            let hash = src8.hashes[sy * src8.cols + sx];
+            if hash == u32::from(row[sx]).wrapping_mul(hash8.uniform_factor) {
+                continue;
+            }
+            let matches = || hash8.bucket(hash).iter().filter(|e| e.hash == hash);
+            if matches().count() > 4 {
+                continue;
+            }
+            for entry in matches() {
+                let dx = (entry.packed_xy & 0xFFFF) as i32 - sx as i32;
+                let dy = (entry.packed_xy >> 16) as i32 - sy as i32;
+                if (dx, dy) == (0, 0) {
+                    continue;
+                }
+                if let Some(vote) = votes[..nvotes].iter_mut().find(|v| (v.0, v.1) == (dx, dy)) {
+                    vote.2 = vote.2.saturating_add(1);
+                } else if nvotes < votes.len() {
+                    votes[nvotes] = (dx, dy, 1);
+                    nvotes += 1;
                 }
             }
         }
@@ -405,121 +371,36 @@ fn dominant_frame_mvs(
     (out, len)
 }
 
-pub(crate) type HashRef<'a> = (
-    &'a Plane<u16>,
-    bool,
-    Option<&'a OnceLock<Arc<StaticRefHashTables>>>,
-);
-
 impl InterHashIndex {
-    #[cfg(test)]
+    /// The index of `source` over the `tables` of its list references, `None`
+    /// for a reference without them. With `fast`, only the first reference and
+    /// the even rows of the source are hashed.
     pub(crate) fn build(
         source: &Plane<u16>,
-        references: &[(&Plane<u16>, bool)],
-        build_4x4: bool,
-        coarse_shift: u8,
-    ) -> Option<Self> {
-        let refs: Vec<_> = references.iter().map(|&(p, s)| (p, s, None)).collect();
-        Self::build_with_cache(source, &refs, build_4x4, coarse_shift, false)
-    }
-
-    pub(crate) fn build_with_cache(
-        source: &Plane<u16>,
-        references: &[HashRef<'_>],
-        build_4x4: bool,
-        coarse_shift: u8,
+        tables: impl IntoIterator<Item = Option<Arc<SourceHashTables>>>,
+        search_4x4: bool,
         fast: bool,
     ) -> Option<Self> {
-        let within = |p: &Plane<u16>| {
-            (8..usize::from(u16::MAX)).contains(&p.width)
-                && (8..usize::from(u16::MAX)).contains(&p.height)
-        };
-        if !within(source) {
+        if !hashable(source) {
             return None;
         }
-        let k = kernels();
-        let col8 = |rows: &[&[u32]], out: &mut [u32]| {
-            k.column_hashes(core::array::from_fn(|i| rows[i]), out);
-        };
-        let col4 = |rows: &[&[u32]], out: &mut [u32]| {
-            hash_col_4(core::array::from_fn(|i| rows[i]), out);
-        };
-        let (u8x8, u4x4) = (uniform_factor_8x8(), uniform_factor_4x4());
-        let source8 = compute_hashes(
-            source,
-            8,
-            if fast { 2 } else { 1 },
-            |r, o| k.row_hashes(r, o),
-            col8,
-        );
-        let source_coarse8 = (!fast).then(|| compute_coarse_8x8(source, coarse_shift));
-        let source4 = build_4x4.then(|| compute_hashes(source, 4, 1, hash_row_4, col4));
-        let mut scratch: Option<HashBuildScratch> = None;
-        let refs = references
-            .iter()
+        let source8 = hashes_8x8(source, if fast { 2 } else { 1 });
+        let refs = tables
+            .into_iter()
             .enumerate()
-            .map(|(idx, &(ref_plane, scaled, cache))| {
-                (!scaled && within(ref_plane) && !(fast && idx > 0)).then(|| {
-                    let tables = cache
-                        .and_then(OnceLock::get)
-                        .filter(|t| {
-                            t.coarse_shift == coarse_shift
-                                && (t.coarse8.is_some() || fast)
-                                && (t.hash4.is_some() || !build_4x4)
-                        })
-                        .map_or_else(
-                            || {
-                                let s = scratch.get_or_insert_with(HashBuildScratch::new);
-                                let d8 = compute_hashes(
-                                    ref_plane,
-                                    8,
-                                    1,
-                                    |r, o| k.row_hashes(r, o),
-                                    col8,
-                                );
-                                let hash8 =
-                                    Arc::new(BlockHashTable::build(ref_plane, &d8, 8, u8x8, s));
-                                let coarse8 = (!fast).then(|| {
-                                    let dc = compute_coarse_8x8(ref_plane, coarse_shift);
-                                    Arc::new(BlockHashTable::build(ref_plane, &dc, 8, 0, s))
-                                });
-                                let hash4 = build_4x4.then(|| {
-                                    let d4 = compute_hashes(ref_plane, 4, 1, hash_row_4, col4);
-                                    Arc::new(BlockHashTable::build(ref_plane, &d4, 4, u4x4, s))
-                                });
-                                let built = Arc::new(StaticRefHashTables {
-                                    hash8,
-                                    coarse8,
-                                    hash4,
-                                    coarse_shift,
-                                });
-                                if let Some(slot) = cache {
-                                    let _ = slot.set(Arc::clone(&built));
-                                }
-                                built
-                            },
-                            Arc::clone,
-                        );
-                    let (dominant, dominant_len) = dominant_frame_mvs(
-                        source,
-                        &source8,
-                        source_coarse8.as_ref(),
-                        &tables.hash8,
-                        tables.coarse8.as_deref(),
-                        u8x8,
-                    );
-                    RefHashTables {
-                        tables,
-                        dominant,
-                        dominant_len,
-                    }
+            .map(|(idx, tables)| {
+                let tables = tables.filter(|_| !(fast && idx > 0))?;
+                let (dominant, dominant_len) = dominant_frame_mvs(source, &source8, &tables.hash8);
+                Some(RefHashTables {
+                    tables,
+                    dominant,
+                    dominant_len,
                 })
             })
             .collect();
         Some(Self {
             source8,
-            source_coarse8,
-            source4,
+            source4: search_4x4.then(|| hashes_4x4(source)),
             refs,
         })
     }
@@ -575,13 +456,6 @@ impl InterHashIndex {
                 rate,
                 &mut best,
             );
-            if best.is_none_or(|(_, _, sad)| sad > area)
-                && let (Some(c8), Some(sc8)) = (&rt.tables.coarse8, &self.source_coarse8)
-            {
-                lookup_table(
-                    source, ref_plane, c8, sc8, block, dims, src_ptr, rate, &mut best,
-                );
-            }
         } else if let (Some(h4), Some(s4)) = (&rt.tables.hash4, &self.source4) {
             lookup_table(
                 source, ref_plane, h4, s4, block, dims, src_ptr, rate, &mut best,
@@ -738,6 +612,32 @@ fn looks_drawn<T: ReconSample>(samples: &[T], size: PlaneSize, scale: u32) -> bo
     textured > 0 && drawn * 64 >= textured * SCREEN_SHARE_64
 }
 
+/// The complexity and the least complexity
+/// ([`crate::FramePlanInfo::complexity`]) of `frame` as a key frame of screen
+/// content: one for each 16x16 samples, plus the luma differences between
+/// neighbours, across and down, in 8-bit steps and each at most 16.
+pub(crate) fn key_complexity(frame: &SourceFrame) -> (u64, u64) {
+    let scale = frame.bit_depth().max_sample().count_ones() - 8;
+    match frame.planes() {
+        SourcePlanes::Eight([(luma, width), ..]) => luma_contrast(luma, width, scale),
+        SourcePlanes::Ten([(luma, width), ..]) => luma_contrast(luma, width, scale),
+    }
+}
+
+/// [`key_complexity`] of rows of `width` luma samples of `8 + scale` bits.
+fn luma_contrast<T: ReconSample>(luma: &[T], width: usize, scale: u32) -> (u64, u64) {
+    let contrast = |a: &[T], b: &[T]| -> u64 {
+        let pairs = a.iter().zip(b);
+        pairs
+            .map(|(a, b)| u64::from((a.to_u16().abs_diff(b.to_u16()) >> scale).min(16)))
+            .sum()
+    };
+    let rows = luma.chunks_exact(width);
+    let across: u64 = rows.map(|row| contrast(row, &row[1..])).sum();
+    let least = (luma.len() / 256) as u64;
+    (least + across + contrast(luma, &luma[width..]), least)
+}
+
 #[cfg(test)]
 mod tests {
     use splot_core::annexb::parse_annex_b_obus_partial;
@@ -877,23 +777,5 @@ mod tests {
         });
         let seq = encoded_sequence_at(noise, 0, lossy, &[]);
         assert!(seq.partition.enable_extended_sdp);
-    }
-
-    #[test]
-    fn coarse_8x8_packs_4bit_quadrants_without_overlap() {
-        let p = Plane::build(16, 16, 0, |y, row| {
-            for (x, dst) in row.iter_mut().enumerate() {
-                *dst = match (x < 4, y < 4) {
-                    (true, true) => 255,
-                    (false, true) => 200,
-                    _ => 0,
-                };
-            }
-        });
-        let h = compute_coarse_8x8(&p, 9).get(0, 0).unwrap();
-        assert_ne!(h & (1 << 20), 0);
-        assert_eq!(h & 0xF, 8);
-        assert_eq!((h >> 4) & 0xF, 6);
-        assert_eq!((h >> 8) & 0xF, 0);
     }
 }

@@ -434,7 +434,12 @@ fn uses_estimate_gates_lossless_and_screen_tools() {
     assert!(!uses_estimate(&idtx, writer.syntax(), &residual));
 
     let (luma, stride, width, height) = padded.luma();
-    let bv = BvSearch::new(luma, stride, (width, height));
+    let bv = BvSearch::new(
+        luma,
+        stride,
+        (width, height),
+        writer.syntax().superblock_size4() * 4,
+    );
     residual.intrabc = Some(&bv);
     assert!(!uses_estimate(&p7, writer.syntax(), &residual));
 

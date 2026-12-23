@@ -971,6 +971,7 @@ impl IntraFrameCoder {
         plan: &GopFrame,
         qp: u16,
     ) -> Result<CodedFrame> {
+        self.prepare_frame_grain(grain::GrainInput::new(source, None), plan)?;
         let mut coded = self.code_frame(&self.state, source, plan, qp, &[])?;
         self.commit(&mut coded)?;
         Ok(coded)
@@ -1210,7 +1211,7 @@ fn random_tree(
     let options = syntax.partition_options(node)?;
     let mut partitions = Vec::new();
     for partition in PARTITIONS {
-        if options.allows(partition) && codable_children(syntax, node, partition)? {
+        if options.allows(partition) && codable_children(syntax, node, partition)?.is_some() {
             partitions.push(partition);
         }
     }
@@ -1608,6 +1609,9 @@ fn inter_stream_of(
     for (field, value) in &config.preset_overrides {
         row.set(field, value).unwrap();
     }
+    if qp == 0 {
+        row.set_lossless();
+    }
     let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
         mvd_tools: [true; 3],
         opfl: true,
@@ -1649,6 +1653,9 @@ fn inter_stream_of(
         &coder.tiles,
         qindex,
     );
+    if qp == 0 {
+        tools.0.tx_mode = splot_core::headers::frame::TxMode::Only4x4;
+    }
     (tools.1, tools.2.2) = (true, true);
     tools.2.7 = gm::random_models(seed);
     let filters = FrameFilterParams::default();
@@ -1887,7 +1894,12 @@ fn search_frame_at(
         SourceResidualCoder::new(&padded, u32::from(qindex), bit_depth, &coder.preset, lambda);
     residual.context = coder.preset_context(plan, u32::from(qindex));
     let (luma, stride, width, height) = padded.luma();
-    let bv_search = crate::intrabc::BvSearch::new(luma, stride, (width, height));
+    let bv_search = crate::intrabc::BvSearch::new(
+        luma,
+        stride,
+        (width, height),
+        writer.syntax().superblock_size4() * 4,
+    );
     residual.intrabc = (core.allow_intrabc == Some(true)).then_some(&bv_search);
     let (mut trees, mut counts) = (Vec::new(), [0; 2]);
     while writer.next_superblock_root().is_some() {

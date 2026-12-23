@@ -85,6 +85,41 @@ fn avm_decodes_cfl_filters_like_splot() {
     }
 }
 
+/// The key frame of a text page keeps its small leaves at coarse quantizers:
+/// the first pass knows that they copy earlier glyphs, so it does not merge
+/// them into large leaves with a residual.
+#[test]
+fn text_key_frame_keeps_small_leaves_at_coarse_quantizers() {
+    let config = config(256, 128, BitDepth::Eight, 6, 90);
+    let random = |seed: usize| (seed as u32 + 1).wrapping_mul(2_654_435_761) >> 13;
+    let glyph = |x: usize, y: usize| {
+        let letter = random(y / 16 * 32 + x / 8) as usize % 26;
+        let stroke = random(letter * 64 + y % 16 / 2 * 4 + x % 8 / 2);
+        let ink = (2..14).contains(&(y % 16)) && x % 8 < 6 && stroke % 5 < 2;
+        if ink { 20 } else { 235 }
+    };
+    let planes = [
+        (0..256 * 128).map(|at| glyph(at % 256, at / 256)).collect(),
+        vec![128; 128 * 64],
+        vec![128; 128 * 64],
+    ];
+    let page = SourceFrame::new(&config, 0, planes).unwrap();
+    let plan = crate::gop::plan(0, config.keyint);
+    for qindex in [160, 176, 192] {
+        let mut coder =
+            IntraFrameCoder::with_preset(&config, &crate::preset::SCREEN_PRESETS[6]).unwrap();
+        let coded = coder.encode_frame(&page, &plan, qindex).unwrap();
+        let sizes = super::restriction::block_sizes(&[coded.temporal_unit]);
+        let areas = sizes.iter().map(|(w, h)| w * h);
+        let large: usize = areas.clone().filter(|&area| area > 16 * 16).sum();
+        let total: usize = areas.sum();
+        assert!(
+            large * 10 < total,
+            "qindex {qindex}: {large} of {total} samples in leaves above 16x16"
+        );
+    }
+}
+
 /// Preset 9, fast enough for debug tests, with `set` applied.
 fn preset_with(set: impl FnOnce(&mut PresetParams)) -> &'static PresetParams {
     let mut preset = *crate::test_support::tool_row(9);
@@ -398,6 +433,139 @@ fn screen_streams_code_palette_leaves() {
         let (units, ..) = cfl_stream(case(threads), preset, 0, screen_frame);
         assert!(units == one, "{threads} threads");
     }
+}
+
+/// A page whose luma at `(x, y)` is one of `levels` random values of column `x`
+/// and row `row(x, y)`. With more levels than a palette has, a coarse key frame
+/// does not keep it.
+fn random_page(
+    config: &Config,
+    pts: u64,
+    levels: u32,
+    row: impl Fn(usize, usize) -> usize,
+) -> SourceFrame {
+    let sizes = config.plane_sizes().unwrap();
+    let planes = core::array::from_fn(|plane| {
+        let (width, height) = (sizes[plane].width(), sizes[plane].height());
+        let level = |at: usize| {
+            let (x, y) = (at % width, at / width);
+            let mixed = ((x + row(x, y) * width) as u32).wrapping_mul(0x9E37_79B1);
+            (mixed ^ mixed >> 15).wrapping_mul(0x85EB_CA77) % levels
+        };
+        let sample = |at| {
+            if plane > 0 {
+                128
+            } else {
+                96 + level(at) as u16
+            }
+        };
+        (0..width * height).map(sample).collect()
+    });
+    SourceFrame::new(config, pts, planes).unwrap()
+}
+
+/// The motion search of frame `index` of `coder`, a page scrolled up by `lines`.
+fn page_motion(
+    coder: &IntraFrameCoder,
+    config: &Config,
+    (index, lines): (u64, usize),
+) -> MotionSearch {
+    let context = crate::preset::PresetContext::default();
+    let qindex = 230;
+    let core = crate::gop::plan(index, config.keyint)
+        .header(
+            &coder.sequence,
+            &coder.state.references,
+            qindex,
+            &FrameFilterParams::default(),
+            crate::gop::frame_tools((&coder.preset, context), &coder.tiles, qindex),
+        )
+        .unwrap();
+    let writer =
+        KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
+    let page = random_page(config, index, 64, |_, y| y + lines);
+    MotionSearch::new_cached(
+        writer.syntax(),
+        &PaddedSource::new(&page, coder.chroma, 320, 256),
+        (&coder.preset, context),
+        Lambda::from_qindex(qindex, BitDepth::Eight).unwrap(),
+        Vec::new(),
+        Some(&coder.state.references),
+    )
+    .unwrap()
+    .unwrap()
+}
+
+/// A coder of screen preset `preset` after frames at `qp` of a page that is
+/// scrolled up by each of `lines`, the first one a key frame.
+fn coded_pages((preset, qp): (usize, u16), lines: &[usize]) -> (IntraFrameCoder, Config) {
+    let config = config(256, 192, BitDepth::Eight, 9, qp);
+    let mut coder =
+        IntraFrameCoder::with_preset(&config, &crate::preset::SCREEN_PRESETS[preset]).unwrap();
+    for (index, &lines) in (0u64..).zip(lines) {
+        let page = random_page(&config, index, 64, |_, y| y + lines);
+        let plan = crate::gop::plan(index, config.keyint);
+        coder.encode_frame(&page, &plan, qp).unwrap();
+    }
+    (coder, config)
+}
+
+/// A page that scrolls after a key frame finds the scroll vector by its block
+/// hashes, also when the key frame lost the samples of the page.
+#[test]
+fn scrolled_page_finds_the_scroll_vector_after_a_lossy_key_frame() {
+    const LINES: usize = 40;
+    let (coder, config) = coded_pages((10, 230), &[0]);
+    let motion = page_motion(&coder, &config, (1, LINES));
+    for y in (0..192 - LINES - 16).step_by(16) {
+        for x in (0..256).step_by(16) {
+            let found = motion.hash_search_cost(0, (x, y, 16, 16), MotionVector::default());
+            assert_eq!(
+                found.map(|(vector, ..)| vector),
+                Some((0, LINES as i32)),
+                "{x},{y}"
+            );
+        }
+    }
+}
+
+/// Two references hold the same copy of a block, 18 and 20 lines away. Both
+/// stay, although only 20 lines are whole samples at quarter resolution.
+#[test]
+fn scrolled_page_keeps_each_reference_with_a_copy() {
+    let (coder, config) = coded_pages((7, 60), &[0, 2]);
+    let motion = page_motion(&coder, &config, (2, 20));
+    let none = crate::encoder_syntax::SingleMvs {
+        global: MotionVector::default(),
+        near: Vec::new(),
+        new_bases: Vec::new(),
+        stack: Vec::new(),
+    };
+    let margin = coder.preset.hme_ref_prune;
+    let mask = motion.hme_ref_mask((64, 64, 64, 64), &[none.clone(), none], None, 0, margin);
+    assert_eq!(mask & 3, 3);
+}
+
+/// A 32x32 cell that moves on a still page codes as a copy: the 64x64 square
+/// around it splits, although its SAD without motion is low.
+#[test]
+fn moving_cell_of_a_still_page_splits_from_it() {
+    let config = config(128, 64, BitDepth::Eight, 9, 20);
+    let mut coder =
+        IntraFrameCoder::with_preset(&config, &crate::preset::SCREEN_PRESETS[10]).unwrap();
+    let still = random_page(&config, 0, 20, |_, y| y);
+    let moved = random_page(&config, 1, 20, |x, y| y + if x.max(y) < 32 { 8 } else { 0 });
+    let mut size = |source: &SourceFrame, index, qp| {
+        let plan = crate::gop::plan(index, config.keyint);
+        coder
+            .encode_frame(source, &plan, qp)
+            .unwrap()
+            .temporal_unit
+            .len()
+    };
+    size(&still, 0, 8);
+    let bytes = size(&moved, 1, 50);
+    assert!(bytes < 40, "{bytes} bytes");
 }
 
 /// Frame `index` of a 24x16 glyph tile repeated over the frame, panning by
@@ -765,8 +933,8 @@ fn local_intrabc_preset(local: bool, sb_log2: u8) -> &'static PresetParams {
 /// In the first 64 rows of a 256-wide key frame no global-area vector is
 /// valid (§ 6.19.7.12), so its IntraBC leaves there copy from the local
 /// area: some with `intrabc_local`, none without, with 64x64 and 128x128
-/// superblocks. With the local area the search does not replay memoized
-/// trees with IntraBC leaves; it searches their nodes again.
+/// superblocks. With the local area a memoized tree can hold a copy that a
+/// later visit cannot code; the search then searches its node again.
 #[test]
 fn local_intrabc_codes_copies_in_the_first_superblock_row() {
     let intrabc = |choice: &LeafChoice| choice.intrabc.is_some();
@@ -782,13 +950,41 @@ fn local_intrabc_codes_copies_in_the_first_superblock_row() {
     };
     for sb_log2 in [6, 7] {
         assert_eq!(first_row(false, sb_log2), 0, "global only, sb {sb_log2}");
-        crate::mode_decision::SKIPPED_REPLAYS.set(0);
+        crate::rd::partition::REFUSED_REPLAYS.set(0);
         assert!(first_row(true, sb_log2) > 0, "local, sb {sb_log2}");
         assert!(
-            crate::mode_decision::SKIPPED_REPLAYS.get() > 0,
+            crate::rd::partition::REFUSED_REPLAYS.get() > 0,
             "sb {sb_log2}"
         );
     }
+}
+
+/// The last superblock row permutes 8x16 noise cells of the first row: the
+/// two halves of `VERT` are copies, and a half of `HORZ` has none. The rows
+/// vary more than the columns, thus the preferred shape is `HORZ`.
+#[test]
+fn screen_squares_of_tall_copies_code_vert() {
+    let config = config(256, 192, BitDepth::Eight, 5, 90);
+    let noise = |x: usize, y: usize| {
+        let mixed = (x as u32).wrapping_mul(0x9E37_79B1) ^ (y as u32).wrapping_mul(0x85EB_CA77);
+        ((mixed ^ mixed >> 15).wrapping_mul(0xC2B2_AE35) >> 25) as u16 + y as u16 % 16 * 8
+    };
+    let luma = (0..256 * 192).map(|at| match (at % 256, at / 256) {
+        (x, y @ 128..) => {
+            let cell = ((y - 128) / 16 * 32 + x / 8) * 43 % 128;
+            noise(cell % 32 * 8 + x % 8, cell / 32 * 16 + y % 16)
+        }
+        (x, y) => noise(x, y),
+    });
+    let flat = vec![128; 128 * 96];
+    let source = SourceFrame::new(&config, 0, [luma.collect(), flat.clone(), flat]).unwrap();
+    let mut coder =
+        IntraFrameCoder::with_preset(&config, &crate::preset::SCREEN_PRESETS[5]).unwrap();
+    let key = crate::gop::plan(0, config.keyint);
+    let unit = coder.encode_frame(&source, &key, 90).unwrap().temporal_unit;
+    let sizes = super::restriction::block_sizes(&[unit]);
+    let tall = sizes.iter().filter(|&&size| size == (8, 16)).count();
+    assert!(tall > 96, "{tall} blocks for 128 cells");
 }
 
 /// Local-area IntraBC streams decode to the encoder recon in every chroma
@@ -1020,7 +1216,12 @@ fn intrabc_drl_streams_code_far_reference_vectors() {
         let mut residual =
             SourceResidualCoder::new(&padded, 90, BitDepth::Eight, &tiled_coder.preset, lambda);
         let (luma, stride, width, height) = padded.luma();
-        let bv_search = crate::intrabc::BvSearch::new(luma, stride, (width, height));
+        let bv_search = crate::intrabc::BvSearch::new(
+            luma,
+            stride,
+            (width, height),
+            writer.syntax().superblock_size4() * 4,
+        );
         residual.intrabc = Some(&bv_search);
         while writer.next_superblock_root().is_some() {
             let (tree, _) = writer
@@ -1096,7 +1297,12 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
     let mut residual =
         SourceResidualCoder::new(&padded, 90, BitDepth::Eight, &coder.preset, lambda);
     let (luma, stride, width, height) = padded.luma();
-    let bv_search = crate::intrabc::BvSearch::new(luma, stride, (width, height));
+    let bv_search = crate::intrabc::BvSearch::new(
+        luma,
+        stride,
+        (width, height),
+        writer.syntax().superblock_size4() * 4,
+    );
     residual.intrabc = Some(&bv_search);
     for _ in 0..6 {
         let tree = PartitionTree::Leaf(LeafChoice::largest(crate::encoder_syntax::IntraModes::DC));
@@ -1200,6 +1406,22 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
     let (lw, lh) = leaf.dimensions().unwrap();
     let (lx, ly) = (leaf.col4() * 4, leaf.row4() * 4);
     let mut hash_hit_case: Option<(MotionVector, usize)> = None;
+    let bv_bits = |syntax: &mut _, bv| {
+        let bits = crate::intrabc::intrabc_bv_rate(syntax, &leaf, bv, 0).unwrap();
+        bits.unwrap().0
+    };
+    for (unit, row, col) in [(8, 0, 100), (8, 5, 100), (2, 1, 41), (2, 5, 101)] {
+        let bv = MotionVector {
+            row: refs[0].row - row * unit,
+            col: refs[0].col - col * unit,
+        };
+        let bits = bv_bits(syntax, bv) - bv_bits(syntax, refs[0]);
+        let approx = crate::rd::Bits::whole(crate::intrabc::approx_bvd_bits(bv, refs[0]));
+        assert!(
+            bits.abs_diff(approx.0) < crate::rd::Bits::whole(3).0,
+            "{bv:?}: {bits} against {approx:?}"
+        );
+    }
     for dy in -(ly as i32)..=0 {
         for dx in -(lx as i32)..=(256 - lx - lw) as i32 {
             let bv = MotionVector {
@@ -1264,7 +1486,8 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
     let mut residual_hit =
         SourceResidualCoder::new(&padded_hit, 90, BitDepth::Eight, &coder.preset, lambda);
     let (hluma, hstride, hw, hh) = padded_hit.luma();
-    let hit_search = crate::intrabc::BvSearch::new(hluma, hstride, (hw, hh));
+    let hit_search =
+        crate::intrabc::BvSearch::new(hluma, hstride, (hw, hh), syntax.superblock_size4() * 4);
     residual_hit.intrabc = Some(&hit_search);
     let mut predicted = Vec::new();
     let mut hit_default = Vec::new();
@@ -1308,7 +1531,8 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
     let mut residual_unique =
         SourceResidualCoder::new(&padded_unique, 90, BitDepth::Eight, &coder.preset, lambda);
     let (uluma, ustride, uw, uh) = padded_unique.luma();
-    let unique_search = crate::intrabc::BvSearch::new(uluma, ustride, (uw, uh));
+    let unique_search =
+        crate::intrabc::BvSearch::new(uluma, ustride, (uw, uh), syntax.superblock_size4() * 4);
     residual_unique.intrabc = Some(&unique_search);
     let mut off = Vec::new();
     crate::intrabc::intrabc_choices(

@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use crate::hme::FrameMotion;
+use crate::intrabc::BvSearch;
 use crate::motion_search::MotionSearch;
 use crate::preset::{FrameKind, PresetContext, PresetParams};
 use crate::rd::Lambda;
@@ -142,7 +143,7 @@ pub(super) fn select_fast_levels(
     fast_md_level: u8,
     motion: Option<&MotionSearch>,
     open_loop: Option<&[Option<Arc<FrameMotion>>]>,
-    (luma, stride, _, _): (&[u16], usize, usize, usize),
+    ((luma, stride, ..), copies): ((&[u16], usize, usize, usize), Option<&BvSearch>),
     rect: Option<(usize, usize, usize)>,
     (lambda, depth, qindex): (Lambda, u32, u32),
     (preset, context): (&PresetParams, PresetContext),
@@ -173,7 +174,7 @@ pub(super) fn select_fast_levels(
     let part_lambda = lambda;
     match select_first_pass_levels(
         open_loop,
-        (luma, stride),
+        ((luma, stride), copies),
         rect,
         (part_lambda, depth),
         (preset, context),
@@ -224,6 +225,9 @@ fn fast_first_pass_screen_levels(
     Some(mask)
 }
 
+/// The luma SAD of a square against the first reference and whether the square
+/// around it must split. A square that a hash match predicts stays whole, but
+/// the squares around it do not share its displacement.
 fn fast_first_pass_screen_square(
     motion: &MotionSearch,
     (x, y, s): (usize, usize, usize),
@@ -245,7 +249,7 @@ fn fast_first_pass_screen_square(
         )
         && u64::from(hsad) <= (area >> 1)
     {
-        return Some((u64::from(hsad), false));
+        return Some((u64::from(hsad), true));
     }
     let half = s / 2;
     let s0 = motion.colocated_sad((x, y, half, half))?;

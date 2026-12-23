@@ -23,7 +23,6 @@ use crate::error::{Error, Result};
 use crate::gop::{GopFrame, SwitchKind};
 use crate::intra_frame::coding;
 use crate::preset::PresetParams;
-use crate::rate_control::FrameType;
 use crate::tile_writer::TileWriterError;
 
 /// Custom quantizer-matrix level used by `PresetParams::quant_matrices == 4`.
@@ -179,9 +178,7 @@ pub(crate) fn obu_for_frame(
     xlayer: ExtendedLayerId,
     plan: &GopFrame,
 ) -> Result<Vec<u8>> {
-    let resets_qm = plan.frame_type == FrameType::Key
-        || matches!(plan.switch, Some(SwitchKind::Ras | SwitchKind::Restricted));
-    if !resets_qm {
+    if !plan.is_random_access() && plan.switch != Some(SwitchKind::Restricted) {
         return Ok(Vec::new());
     }
     let scope = ObuLayerScope {

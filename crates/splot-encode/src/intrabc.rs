@@ -8,7 +8,8 @@
 use std::sync::OnceLock;
 
 use crate::encoder_syntax::{
-    EncoderSyntaxError, IntraTileSyntax, IntrabcModes, IntrabcVectors, LeafBlock, MotionVector,
+    EncoderSyntaxError, IntraTileSyntax, IntrabcModes, IntrabcVectors, LeafBlock,
+    MV_PRECISION_EIGHTH_PEL, MotionVector, coded_difference,
 };
 
 use crate::intra_frame::SourceResidualCoder;
@@ -50,14 +51,24 @@ const NEIGHBOURS: [[i32; 2]; 8] = [
     [1, 1],
 ];
 
-fn build_prev(hashes: &[u32]) -> Vec<u32> {
+/// The previous position with the same hash in decode order: superblocks of
+/// `sb` samples in raster order, and the positions of each in raster order.
+/// A copy source can be lower than its block in the superblocks to the left.
+fn build_prev(hashes: &[u32], columns: usize, sb: usize) -> Vec<u32> {
     let mut prev = vec![u32::MAX; hashes.len()];
     if !hashes.is_empty() {
         let cap = (hashes.len() * 2).next_power_of_two().max(16);
         let mut heads = vec![(0u32, u32::MAX); cap];
-        for (at, &hash) in hashes.iter().enumerate() {
-            if let Some(last) = insert_head(&mut heads, hash, at as u32) {
-                prev[at] = last;
+        let rows = hashes.len() / columns;
+        for sb_y in (0..rows).step_by(sb) {
+            for sb_x in (0..columns).step_by(sb) {
+                for y in sb_y..rows.min(sb_y + sb) {
+                    for at in y * columns + sb_x..y * columns + columns.min(sb_x + sb) {
+                        if let Some(last) = insert_head(&mut heads, hashes[at], at as u32) {
+                            prev[at] = last;
+                        }
+                    }
+                }
             }
         }
     }
@@ -71,9 +82,10 @@ pub(crate) struct BvSearch {
     rows: usize,
     width: usize,
     height: usize,
+    sb: usize,
     hashes8: Vec<u32>,
     uniform8: u32,
-    /// Previous earlier raster position with the same 8x8 hash, or `u32::MAX`.
+    /// Previous position with the same 8x8 hash ([`build_prev`]), or `u32::MAX`.
     prev: Vec<u32>,
     columns4: usize,
     rows4: usize,
@@ -86,8 +98,14 @@ pub(crate) struct BvSearch {
 
 impl BvSearch {
     /// The hashes of every 8x8 block of the `width x height` plane
-    /// `luma` with stride `stride`; 4x4 hashes are built lazily on demand.
-    pub(crate) fn new(luma: &[u16], stride: usize, (width, height): (usize, usize)) -> Self {
+    /// `luma` with stride `stride`, coded in superblocks of `sb` samples; 4x4
+    /// hashes are built lazily on demand.
+    pub(crate) fn new(
+        luma: &[u16],
+        stride: usize,
+        (width, height): (usize, usize),
+        sb: usize,
+    ) -> Self {
         let columns = (width + 1).saturating_sub(SIDE);
         let rows = (height + 1).saturating_sub(SIDE);
         let mut hashes8 = vec![0u32; columns * rows];
@@ -116,12 +134,13 @@ impl BvSearch {
         }
         let columns4 = (width + 1).saturating_sub(SMALL_SIDE);
         let rows4 = (height + 1).saturating_sub(SMALL_SIDE);
-        let prev = build_prev(&hashes8);
+        let prev = build_prev(&hashes8, columns, sb);
         Self {
             columns,
             rows,
             width,
             height,
+            sb,
             hashes8,
             uniform8: uniform_factor_8x8(),
             prev,
@@ -133,6 +152,13 @@ impl BvSearch {
             prev8_grad: OnceLock::new(),
             prev4_grad: OnceLock::new(),
         }
+    }
+
+    /// Whether an earlier 8x8 block in decode order has the hash of the one at
+    /// `(x, y)`.
+    pub(crate) fn has_copy(&self, x: usize, y: usize) -> bool {
+        let prev = self.prev.get(y * self.columns + x);
+        x < self.columns && prev.is_some_and(|&prev| prev != u32::MAX)
     }
 
     fn build_coarse_prev<const S: usize>(
@@ -175,7 +201,7 @@ impl BvSearch {
                 }
             }
         }
-        build_prev(&hashes)
+        build_prev(&hashes, cols, self.sb)
     }
 
     fn ensure_prev8_coarse(&self, luma: &[u16], stride: usize, shift: u32) -> &[u32] {
@@ -242,7 +268,7 @@ impl BvSearch {
                 }
             }
         }
-        build_prev(&hashes)
+        build_prev(&hashes, cols, self.sb)
     }
 
     fn ensure_prev8_grad(&self, luma: &[u16], stride: usize, shift: u32) -> &[u32] {
@@ -281,7 +307,7 @@ impl BvSearch {
                     }
                 }
             }
-            build_prev(&hashes4)
+            build_prev(&hashes4, self.columns4, self.sb)
         })
     }
 
@@ -891,16 +917,10 @@ fn best_drl_for_refs(
             return Ok(best);
         }
     }
-    let mut order: [(u64, usize); 8] = [(u64::MAX, 0); 8];
+    let mut order: [(u32, usize); 8] = [(u32::MAX, 0); 8];
     let n = refs.len().min(order.len());
     for (i, r) in refs.iter().take(n).enumerate() {
-        let d = u64::from(bv.row.abs_diff(r.row)) + u64::from(bv.col.abs_diff(r.col));
-        let bvd = if d == 0 {
-            0
-        } else {
-            u64::from((d / 8).max(1).ilog2() * 2 + 2)
-        };
-        order[i] = (bvd + (i as u64) * 2, i);
+        order[i] = (approx_bvd_bits(bv, *r) + (i as u32) * 2, i);
     }
     order[..n].sort_unstable();
     let mut best: Option<(usize, Bits)> = None;
@@ -973,6 +993,22 @@ fn push_intrabc_candidate(
     }
 }
 
+/// Approximate bits of the difference of `bv` and `reference`, fitted to
+/// [`intrabc_bv_rate`] at the default CDFs. The split of the shell
+/// |row| + |col| costs about as many bits as its class, but few when the
+/// smaller part is at most one unit of the coded precision.
+pub(crate) fn approx_bvd_bits(bv: MotionVector, reference: MotionVector) -> u32 {
+    let (precision, mvd) = coded_difference(bv, reference);
+    let shift = MV_PRECISION_EIGHTH_PEL - precision;
+    let [row, col] = [mvd.row, mvd.col].map(|part| part.unsigned_abs() >> shift);
+    let class = (row + col).max(1).ilog2();
+    match row.min(col) {
+        _ if bv == reference => 0,
+        low @ 0..=1 => class + 5 + low,
+        _ => 2 * class + 4,
+    }
+}
+
 /// Rate-aware IntraBC candidates when `seq_max_bvp_drl_bits_minus_1 > 0`:
 /// selects the `RefMvIdx` of the hash-search vector by exact `intrabc_mode`,
 /// DRL index and BVD syntax rate ([`best_drl_by_rate`]), and also evaluates
@@ -982,14 +1018,9 @@ fn approx_bv_rd(mv: [i32; 2], sse: u64, refs: &[MotionVector], lambda: Lambda) -
     let min_bvd = refs
         .iter()
         .enumerate()
-        .map(|(i, r)| {
-            let d = (mv[0] - r.row).unsigned_abs() + (mv[1] - r.col).unsigned_abs();
-            let bvd_bits = if d == 0 {
-                0
-            } else {
-                (32 - (d / 8).max(1).leading_zeros()) * 2 + 2
-            };
-            bvd_bits + (i as u32) * 2
+        .map(|(i, &r)| {
+            let [row, col] = mv;
+            approx_bvd_bits(MotionVector { row, col }, r) + (i as u32) * 2
         })
         .min()
         .unwrap_or(8);
@@ -1324,7 +1355,7 @@ mod tests {
     #[test]
     fn finds_a_copy_after_nine_strided_rows() {
         let plane: Vec<u16> = (0..17 * 11).map(|i| (i % 99) as u16).collect();
-        let search = BvSearch::new(&plane, 11, (8, 17));
+        let search = BvSearch::new(&plane, 11, (8, 17), 64);
         let found = search.search((&plane, 11), (0, 9, 8, 8), |_| true, false);
         assert_eq!(found, Some(([-9 * 8, 0], 0)));
     }
@@ -1332,7 +1363,7 @@ mod tests {
     #[test]
     fn finds_the_exact_earlier_copy() {
         let plane = plane();
-        let search = BvSearch::new(&plane, 64, (64, 32));
+        let search = BvSearch::new(&plane, 64, (64, 32), 64);
         let found = search.search((&plane, 64), (40, 20, 16, 8), |_| true, false);
         assert_eq!(found, Some(([-16 * 8, -32 * 8], 0)));
     }
@@ -1341,7 +1372,7 @@ mod tests {
     fn keeps_the_first_of_two_exact_copies() {
         let mut plane = plane();
         plane[(12 + 7) * 64 + 24 + 15] = plane[(4 + 7) * 64 + 8 + 15];
-        let search = BvSearch::new(&plane, 64, (64, 32));
+        let search = BvSearch::new(&plane, 64, (64, 32), 64);
         let found = search.search((&plane, 64), (40, 20, 16, 8), |_| true, false);
         assert_eq!(found, Some(([-8 * 8, -16 * 8], 0)));
     }
@@ -1351,7 +1382,7 @@ mod tests {
     #[test]
     fn falls_back_to_valid_near_copies() {
         let plane = plane();
-        let search = BvSearch::new(&plane, 64, (64, 32));
+        let search = BvSearch::new(&plane, 64, (64, 32), 64);
         let found = search.search((&plane, 64), (40, 20, 16, 8), |mv| mv[0] != -16 * 8, false);
         assert_eq!(found, Some(([-8 * 8, -16 * 8], 1)));
         assert_eq!(
@@ -1367,7 +1398,7 @@ mod tests {
     #[test]
     fn handles_uniform_and_low_zero_bit_planes() {
         let flat = vec![128u16; 64 * 32];
-        let search = BvSearch::new(&flat, 64, (64, 32));
+        let search = BvSearch::new(&flat, 64, (64, 32), 64);
         assert_eq!(
             search.search((&flat, 64), (16, 8, 8, 8), |mv| mv == [-8 * 8, 0], false),
             Some(([-8 * 8, 0], 0))
@@ -1387,7 +1418,7 @@ mod tests {
                 binary[(16 + row) * 64 + 32 + col] = binary[(4 + row) * 64 + 8 + col];
             }
         }
-        let search = BvSearch::new(&binary, 64, (64, 32));
+        let search = BvSearch::new(&binary, 64, (64, 32), 64);
         assert_eq!(
             search.search((&binary, 64), (32, 16, 8, 8), |_| true, false),
             Some(([-12 * 8, -24 * 8], 0))
@@ -1412,7 +1443,7 @@ mod tests {
             }
         }
         img[32 * 64 + 24] = 99;
-        let search = BvSearch::new(&img, 64, (64, 48));
+        let search = BvSearch::new(&img, 64, (64, 48), 64);
         assert_eq!(
             search.search((&img, 64), (40, 24, 16, 16), |_| true, false),
             Some(([-20 * 8, -32 * 8], 0))
@@ -1434,11 +1465,37 @@ mod tests {
             }
         }
         img[64 * 96 + 64] = 120;
-        let search = BvSearch::new(&img, 96, (96, 96));
+        let search = BvSearch::new(&img, 96, (96, 96), 64);
         assert_eq!(
             search.search((&img, 96), (64, 64, 32, 32), |_| true, false),
             Some(([-48 * 8, -48 * 8], 120_u16.abs_diff(200).pow(2) as u64))
         );
+    }
+
+    /// A copy lower than the block in the superblock to the left is found, and
+    /// a vector along one axis beats a shorter diagonal one.
+    #[test]
+    fn search_rd_follows_decode_order_and_the_split_of_the_vector() {
+        let refs = [MotionVector::default()];
+        let lambda = Lambda::from_qindex(160, BitDepth::Eight).unwrap();
+        for (sources, expected) in [
+            (&[(16, 40)][..], [40, -80]),
+            (&[(54, 5), (11, 0)][..], [0, -85]),
+        ] {
+            let mut img: Vec<u16> = (0..128 * 64u32)
+                .map(|i| ((i.wrapping_mul(2_654_435_761) >> 7) % 251) as u16)
+                .collect();
+            for &(sx, sy) in sources {
+                for (r, c) in (0..8).flat_map(|r| (0..8).map(move |c| (r, c))) {
+                    img[(sy + r) * 128 + sx + c] = img[r * 128 + 96 + c];
+                }
+            }
+            let search = BvSearch::new(&img, 128, (128, 64), 64);
+            assert_eq!(
+                search.search_rd((&img, 128), (96, 0, 8, 8), |_| true, false, &refs, lambda),
+                Some((expected.map(|d| d * 8), 0))
+            );
+        }
     }
 
     /// Prefers a closer IntraBC reference over a tiny SSE difference.
@@ -1454,7 +1511,7 @@ mod tests {
             }
         }
         img[32 + 8] ^= 1;
-        let search = BvSearch::new(&img, 96, (96, 32));
+        let search = BvSearch::new(&img, 96, (96, 32), 64);
         let refs = [MotionVector {
             row: 0,
             col: -32 * 8,
@@ -1476,7 +1533,7 @@ mod tests {
                 img[r * 96 + 64 + c] = v;
             }
         }
-        let search = BvSearch::new(&img, 96, (96, 32));
+        let search = BvSearch::new(&img, 96, (96, 32), 64);
         let refs = [MotionVector {
             row: 0,
             col: -64 * 8,
@@ -1502,7 +1559,7 @@ mod tests {
                 img[r * 96 + 48 + c] = pat + 10;
             }
         }
-        let search = BvSearch::new(&img, 96, (96, 32));
+        let search = BvSearch::new(&img, 96, (96, 32), 64);
         let lambda = Lambda::from_qindex(140, BitDepth::Eight).unwrap();
         let found = search.search_rd_depth(
             (&img, 96),

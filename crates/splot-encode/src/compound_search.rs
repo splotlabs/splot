@@ -993,12 +993,13 @@ pub(crate) fn choose_opfl_refine_type(
         });
         writer.syntax_mut().samples.set_source(Arc::clone(padded));
         if motion.is_none() {
-            motion = MotionSearch::new(
+            motion = MotionSearch::new_cached(
                 writer.syntax(),
                 padded,
                 (preset, context),
                 lambda,
                 Vec::new(),
+                Some(references),
             )
             .map_err(coding("motion search"))?;
         }

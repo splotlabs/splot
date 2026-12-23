@@ -182,41 +182,20 @@ impl GrainModes {
     }
 }
 
-/// Estimates and serializes the `OBU_FILM_GRAIN` of `frame`, or returns
-/// `(false, empty)` when the frame has no noise above [`MIN_SIGMA`].
+/// The encoded `OBU_FILM_GRAIN` of `input`, empty below [`MIN_SIGMA`].
 #[cold]
 #[inline(never)]
 pub(crate) fn estimate_obu(
-    frame: &SourceFrame,
-    chroma: PixelFormat,
-    chroma_idc: ChromaFormatIdc,
-    modes: GrainModes,
-    xlayer: ExtendedLayerId,
-) -> Result<(bool, Vec<u8>)> {
-    estimate_obu_with_original(
-        GrainInput::new(frame, None),
-        chroma,
-        chroma_idc,
-        modes,
-        xlayer,
-    )
-}
-
-/// Estimates and serializes the `OBU_FILM_GRAIN` from `input`.
-#[cold]
-#[inline(never)]
-pub(crate) fn estimate_obu_with_original(
     input: GrainInput<'_>,
     chroma: PixelFormat,
     chroma_idc: ChromaFormatIdc,
     modes: GrainModes,
     xlayer: ExtendedLayerId,
-) -> Result<(bool, Vec<u8>)> {
+) -> Result<Vec<u8>> {
     let Some(model) = estimate_with_original(input, chroma, modes)? else {
-        return Ok((false, Vec::new()));
+        return Ok(Vec::new());
     };
-    let obu = encode_film_grain_obu(chroma_idc, &model, xlayer).map_err(coding("film grain"))?;
-    Ok((true, obu))
+    encode_film_grain_obu(chroma_idc, &model, xlayer).map_err(coding("film grain"))
 }
 
 /// The film grain model of the noise in `frame` of `chroma`, or `None` when

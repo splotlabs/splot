@@ -68,7 +68,6 @@ impl FakeCoder {
         };
         temporal_unit.extend([plan.frame_index as u8, qp as u8]);
         Ok(CodedFrame {
-            film_grain_model: false,
             temporal_unit,
             recon,
             frame_type: plan.frame_type,

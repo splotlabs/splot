@@ -416,7 +416,11 @@ fn leaf_coded_follows_the_last_coded_leaf() {
                 };
                 let kind = [Partition::Split, kind]
                     .into_iter()
-                    .find(|p| trial.partitions(node).is_ok_and(|all| all.contains(p)))
+                    .find(|p| {
+                        trial
+                            .partitions(node)
+                            .is_ok_and(|all| all.iter().any(|(q, _)| q == p))
+                    })
                     .unwrap();
                 node = trial.children(node, kind)?[0];
             }

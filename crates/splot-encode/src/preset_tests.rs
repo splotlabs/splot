@@ -195,12 +195,12 @@ fn inter_ist_and_ddt_placement() {
     }
 }
 
-/// The measured placement of the MVD tools: `[false, true, true]` at p0, p1
-/// and p4-p6, off in the other rows (see `ENC-MV-CODING`).
+/// The measured placement of the MVD tools: `[false, true, true]` at p0 and
+/// p4-p6, off in the other rows (see `ENC-MV-CODING`).
 #[test]
 fn mvd_tools_placement() {
     for (p, params) in PRESETS.iter().enumerate() {
-        let on = matches!(p, 0 | 1 | 4..=6);
+        let on = matches!(p, 0 | 4..=6);
         assert_eq!(params.mvd_tools, [false, on, on]);
     }
 }

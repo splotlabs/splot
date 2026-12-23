@@ -199,6 +199,7 @@ impl EncoderReferences {
         ))?;
         let ref_slot_index = usize::try_from(ref_slot)
             .map_err(|_| EncoderSyntaxError::Unsupported("bru_ref slot"))?;
+        let search_cache = self.ref_slot_cache(ref_slot).unwrap_or_default();
         let reference_order_hint = self
             .state
             .header_state
@@ -257,7 +258,7 @@ impl EncoderReferences {
             Arc::new(core.clone()),
             None,
             None,
-            Arc::default(),
+            search_cache,
         ));
         self.buffer.update(index, &update, is_key_or_switch(core));
         self.buffer.note_frame(core.obu_type, true, &update);

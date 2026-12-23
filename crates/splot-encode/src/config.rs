@@ -399,7 +399,7 @@ pub struct Config {
     /// Fast decode: the preset takes [`Self::FAST_DECODE`] before
     /// [`Self::preset_overrides`]. Off by default.
     pub fast_decode: bool,
-    /// Multi-frame header: each key frame unit codes one multi-frame header
+    /// At each random access point, the encoder writes a multi-frame header
     /// OBU (§ 5.7) after the sequence header, and every frame header refers
     /// to it with `cur_mfh_id = 1` (§ 5.18.2). Off by default.
     pub multi_frame_header: bool,
@@ -437,7 +437,7 @@ pub struct Config {
     /// header while keeping `OBU_TEMPORAL_DELIMITER` global (`31`).
     pub extended_layer: u8,
     /// Single-stream atlas segment OBU (`OBU_ATLAS_SEGMENT`, `SINGLE_ATLAS`
-    /// mode, § 5.9, § 7.3.7): when `true`, each key-frame temporal unit emits
+    /// mode, § 5.9, § 7.3.7). When `true`, each random access point includes
     /// a global (`obu_xlayer_id = 31`) single-mode atlas OBU after the
     /// temporal delimiter and before the coded extended layer unit. Off by
     /// default.

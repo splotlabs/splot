@@ -94,6 +94,7 @@ pub(crate) type CodedReference = (
         splot_core::types::EmbeddedLayerId,
         splot_core::types::TemporalLayerId,
     ),
+    Option<std::sync::Arc<crate::screen::SourceHashTables>>,
 );
 
 /// The output of a [`FrameCoder`] for one frame.
@@ -111,10 +112,7 @@ pub(crate) struct CodedFrame {
     pub(crate) reference: Option<CodedReference>,
     /// The state after the frame, which took `reference`, when a later frame of
     /// the wave reads it.
-    pub(crate) next: Option<(
-        crate::coded_state::CodedState,
-        crate::coded_state::StoredFrame,
-    )>,
+    pub(crate) next: Option<(crate::coded_state::CodedState, FrameHeaderCore)>,
     /// The header of a `TIP_FRAME_AS_OUTPUT` frame, which
     /// [`FrameCoder::commit`] records in place of `reference`.
     pub(crate) tip_output: Option<FrameHeaderCore>,
@@ -129,9 +127,6 @@ pub(crate) struct CodedFrame {
     /// The 8x8 cells the intra leaves of the coded trees cover, which later
     /// frames read from their primary reference; `None` without leaves.
     pub(crate) intra_cells: Option<std::sync::Arc<crate::coded_state::IntraCells>>,
-    /// A key frame whose temporal unit carries a film grain model; the
-    /// frames after it apply grain.
-    pub(crate) film_grain_model: bool,
     /// The block events of the coding, when the decision trace selects them.
     pub(crate) trace: Option<FrameTrace>,
     /// The `GLOBALMV` and `GLOBAL_GLOBALMV` leaves of the coded trees.
@@ -1014,13 +1009,21 @@ impl Encoder {
                     self.block_costs
                         .insert(frame.display_index, model.block_costs);
                 }
+                let is_screen = self.lookahead.is_screen;
+                let source = self.pending.get((frame.display_index - next) as usize);
+                let (complexity, min_complexity) = source
+                    .filter(|_| is_screen && frame.frame_type == FrameType::Key)
+                    .map_or(
+                        (model.complexity, model.min_complexity),
+                        crate::screen::key_complexity,
+                    );
                 FramePlanInfo {
                     frame_index: frame.frame_index,
                     display_index: frame.display_index,
                     frame_type: frame.frame_type,
                     layer: frame.layer,
-                    complexity: model.complexity,
-                    min_complexity: model.min_complexity,
+                    complexity,
+                    min_complexity,
                     qindex_offset: if scaled { 0 } else { model.qindex_offset }
                         - if frame.frame_type == FrameType::Key {
                             self.row.key_boost
@@ -1028,6 +1031,7 @@ impl Encoder {
                             0
                         },
                     bit_depth: self.config.bit_depth,
+                    is_screen,
                 }
             })
             .collect();

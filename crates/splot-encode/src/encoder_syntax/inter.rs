@@ -863,7 +863,9 @@ impl IntraTileSyntax {
 
     /// The luma transform blocks of the decoder's prediction of `prediction`
     /// at `leaf`, refinement included. The prediction overwrites the leaf's
-    /// luma and clears the planned leaf.
+    /// luma and clears the planned leaf. The blocks of a lossless leaf are not
+    /// split into its coded 4x4 units, whose SATD has half the scale of the 8x8
+    /// units of other predictions.
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError`] for a prediction `leaf` cannot code.
@@ -1249,7 +1251,9 @@ impl IntraTileSyntax {
         if self.tools.lossless {
             self.lossless_tx_size_leaf = core::mem::take(&mut self.next_lossless_tx_size);
             let luma = lossless_luma_tx_size(leaf, self.lossless_tx_size_leaf)?;
-            *blocks = lossless_units(blocks, (mi_cols * 4, mi_rows * 4), (sub_x, sub_y), luma)?;
+            if !state.tile.luma_only {
+                *blocks = lossless_units(blocks, (mi_cols * 4, mi_rows * 4), (sub_x, sub_y), luma)?;
+            }
         }
         let mut residual = core::mem::take(&mut state.residual_cache);
         residual.clear();

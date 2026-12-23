@@ -417,46 +417,86 @@ fn code_trial(
     syntax.publish_intra_leaf(&leaf, IntraModes::DC).unwrap();
 }
 
+/// A facade at the root of a 64x64 frame, and the symbols coded with it.
+fn fresh_facade() -> (
+    IntraTileSyntax,
+    SymbolEncoder,
+    crate::encoder_syntax::PartitionNode,
+) {
+    let (seq, core) = headers(64, 64, BitDepthIdc::Eight, 90);
+    let mut syntax = IntraTileSyntax::new(&seq, &core, &refs_for(&seq), 0).unwrap();
+    let root = syntax.superblock_root(0, 0);
+    syntax.begin_superblock(root);
+    let mut symbols = SymbolEncoder::new();
+    symbols.write_literal(0x2b, 7).unwrap();
+    (syntax, symbols, root)
+}
+
+/// The visible samples of every plane.
+fn frame_samples(syntax: IntraTileSyntax) -> Vec<u16> {
+    let (frame, _) = syntax.finish().unwrap();
+    let view = frame.as_frame_ref();
+    [PlaneId::Y, PlaneId::U, PlaneId::V]
+        .into_iter()
+        .flat_map(|p| view.plane(p).unwrap().visible_rows().flatten().copied())
+        .collect()
+}
+
+/// A snapshot after the partition symbols restores the state after them, also
+/// when the snapshot that it shares its cells with is gone and later ones have
+/// taken the free buffers.
+#[test]
+fn snapshot_after_partition_outlives_its_start() {
+    let partition = |syntax: &mut IntraTileSyntax, root| {
+        let mut sink = RateSink::adapting();
+        syntax
+            .write_partition(root, Partition::None, &mut sink)
+            .unwrap();
+        sink.bits
+    };
+    let (mut syntax, mut symbols, root) = fresh_facade();
+    let before = syntax.snapshot(root).unwrap();
+    partition(&mut syntax, root);
+    let after = (
+        syntax.snapshot_after_partition(&before).unwrap(),
+        symbols.clone(),
+    );
+    drop(before);
+    code_trial(&mut syntax, &mut symbols, root, 3);
+    let end = syntax.snapshot_since(&after.0, root).unwrap();
+    assert!(syntax.snapshot_after_partition(&end).is_err());
+    syntax.restore(&end).unwrap();
+    syntax.restore(&after.0).unwrap();
+    symbols = after.1;
+
+    let (mut once, mut once_symbols, _) = fresh_facade();
+    partition(&mut once, root);
+    assert_eq!(partition(&mut syntax, root), partition(&mut once, root));
+    code_trial(&mut syntax, &mut symbols, root, 5);
+    code_trial(&mut once, &mut once_symbols, root, 5);
+    assert_eq!(
+        symbols.finish().unwrap().bytes(),
+        once_symbols.finish().unwrap().bytes()
+    );
+    assert_eq!(frame_samples(syntax), frame_samples(once));
+}
+
 #[test]
 fn snapshot_restores_the_facade() {
-    let (seq, core) = headers(64, 64, BitDepthIdc::Eight, 90);
-    let fresh = || {
-        let mut syntax = IntraTileSyntax::new(&seq, &core, &refs_for(&seq), 0).unwrap();
-        let root = syntax.superblock_root(0, 0);
-        syntax.begin_superblock(root);
-        let mut symbols = SymbolEncoder::new();
-        symbols.write_literal(0x2b, 7).unwrap();
-        (syntax, symbols, root)
-    };
-    let (mut syntax, mut symbols, root) = fresh();
+    let (mut syntax, mut symbols, root) = fresh_facade();
     let saved = (syntax.snapshot(root).unwrap(), symbols.clone());
     code_trial(&mut syntax, &mut symbols, root, 3);
     syntax.restore(&saved.0).unwrap();
     symbols = saved.1;
     code_trial(&mut syntax, &mut symbols, root, 5);
 
-    let (mut once, mut once_symbols, _) = fresh();
+    let (mut once, mut once_symbols, _) = fresh_facade();
     code_trial(&mut once, &mut once_symbols, root, 5);
     assert_eq!(
         symbols.finish().unwrap().bytes(),
         once_symbols.finish().unwrap().bytes()
     );
-    let frame = |s: IntraTileSyntax| {
-        let (frame, _) = s.finish().unwrap();
-        let view = frame.as_frame_ref();
-        [PlaneId::Y, PlaneId::U, PlaneId::V]
-            .into_iter()
-            .flat_map(|p| {
-                view.plane(p)
-                    .unwrap()
-                    .visible_rows()
-                    .flatten()
-                    .copied()
-                    .collect::<Vec<u16>>()
-            })
-            .collect::<Vec<u16>>()
-    };
-    assert_eq!(frame(syntax), frame(once));
+    assert_eq!(frame_samples(syntax), frame_samples(once));
 }
 
 #[path = "partition_tests.rs"]

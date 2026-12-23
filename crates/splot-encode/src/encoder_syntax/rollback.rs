@@ -16,6 +16,7 @@
 
 use core::cell::RefCell;
 use core::ops::Range;
+use std::rc::Rc;
 
 use splot_recon::{PlaneId, PlaneRect};
 
@@ -307,20 +308,26 @@ impl<T: Copy> Pass<'_, T> {
 pub struct SyntaxSnapshot {
     generation: u64,
     mark: usize,
-    rows: Range<usize>,
-    cols: Range<usize>,
-    /// The palettes before the node; [`Buffers::palettes`] follow them.
-    palettes: usize,
     sdp: super::SdpPartitionState,
-    buffers: Buffers,
-    inter: super::inter::InterSnapshot,
-    /// The segment counters and active leaf segment.
-    segment: super::segment::SegmentSnapshot,
+    region: Rc<Region>,
     #[cfg(debug_assertions)]
     check: Option<Box<WholeState>>,
 }
 
-impl Drop for SyntaxSnapshot {
+/// What a [`SyntaxSnapshot`] saves besides the CDFs and the SDP state. It
+/// never changes, and lives as long as the last snapshot that holds it.
+struct Region {
+    rows: Range<usize>,
+    cols: Range<usize>,
+    /// The palettes before the node; [`Buffers::palettes`] follow them.
+    palettes: usize,
+    buffers: Buffers,
+    inter: super::inter::InterSnapshot,
+    /// The segment counters and active leaf segment.
+    segment: super::segment::SegmentSnapshot,
+}
+
+impl Drop for Region {
     fn drop(&mut self) {
         let mut buffers = core::mem::take(&mut self.buffers);
         buffers.clear();
@@ -378,6 +385,28 @@ impl IntraTileSyntax {
         self.save(node, start.mark, buffers, Some(start))
     }
 
+    /// [`Self::snapshot`] of a node that has coded only its partition symbols
+    /// since `start`, a live snapshot of it: they change no cell and no sample.
+    /// `start` holds no CDF rows, because their replay would undo the symbols.
+    ///
+    /// # Errors
+    /// Returns [`EncoderSyntaxError`] when `start` is no longer live, or holds
+    /// the CDF rows of a [`Self::snapshot_since`].
+    pub fn snapshot_after_partition(&mut self, start: &SyntaxSnapshot) -> Result<SyntaxSnapshot> {
+        self.check_live(start)?;
+        if !start.region.buffers.spans.is_empty() {
+            return Err(STALE);
+        }
+        Ok(SyntaxSnapshot {
+            generation: start.generation,
+            mark: self.journal.mark(),
+            sdp: self.sdp,
+            region: Rc::clone(&start.region),
+            #[cfg(debug_assertions)]
+            check: self.check_state(&start.region.rows, &start.region.cols),
+        })
+    }
+
     /// Puts a [`Self::snapshot`] back.
     ///
     /// # Errors
@@ -385,30 +414,31 @@ impl IntraTileSyntax {
     pub fn restore(&mut self, snapshot: &SyntaxSnapshot) -> Result<()> {
         self.check_live(snapshot)?;
         self.journal.rollback(&mut self.cdfs, snapshot.mark)?;
-        let saved = &snapshot.buffers;
+        let region = &*snapshot.region;
+        let saved = &region.buffers;
         self.journal
             .replay(&mut self.cdfs, &saved.spans, &saved.rows)?;
-        if !self.visit_cells(&snapshot.rows, &snapshot.cols, None, &saved.cells) {
+        if !self.visit_cells(&region.rows, &region.cols, None, &saved.cells) {
             return Err(STALE);
         }
         let palettes = self.mi_sizes.palettes_mut();
-        palettes.truncate(snapshot.palettes);
+        palettes.truncate(region.palettes);
         palettes.extend_from_slice(&saved.palettes);
         restore_block_decoded_rows(
             &mut self.recon.block_decoded,
-            &snapshot.rows,
+            &region.rows,
             &saved.block_decoded,
         );
         self.sdp = snapshot.sdp;
         self.recon.set_leaf(None);
         self.samples.restore(self.backend, &saved.samples)?;
-        self.inter_restore(&snapshot.inter);
-        self.restore_segment(snapshot.segment);
+        self.inter_restore(&region.inter);
+        self.restore_segment(region.segment);
         #[cfg(debug_assertions)]
         if snapshot
             .check
             .as_ref()
-            .is_some_and(|whole| **whole != self.whole_state(&snapshot.rows, &snapshot.cols))
+            .is_some_and(|whole| **whole != self.whole_state(&region.rows, &region.cols))
         {
             return Err(EncoderSyntaxError::Rule {
                 stage: "rollback",
@@ -454,12 +484,9 @@ impl IntraTileSyntax {
         self.samples
             .save(area, (sub_x, sub_y), &mut buffers.samples)?;
         #[cfg(debug_assertions)]
-        let check = self
-            .journal
-            .sample()
-            .then(|| Box::new(self.whole_state(&rows, &cols)));
+        let check = self.check_state(&rows, &cols);
         let all = self.mi_sizes.palettes_mut();
-        let palettes = since.map_or(all.len(), |start| start.palettes.min(all.len()));
+        let palettes = since.map_or(all.len(), |start| start.region.palettes.min(all.len()));
         buffers.palettes.extend_from_slice(&all[palettes..]);
         let state = &self.recon.block_decoded;
         for (plane, rows) in block_decoded_rows(state, &rows).into_iter().enumerate() {
@@ -471,13 +498,15 @@ impl IntraTileSyntax {
         Ok(SyntaxSnapshot {
             generation: self.journal.generation,
             mark,
-            rows,
-            cols,
-            palettes,
             sdp: self.sdp,
-            buffers,
-            inter: self.inter_snapshot((x, y, w, h), since.map(|start| &start.inter)),
-            segment: self.segment_snapshot(),
+            region: Rc::new(Region {
+                rows,
+                cols,
+                palettes,
+                buffers,
+                inter: self.inter_snapshot((x, y, w, h), since.map(|start| &start.region.inter)),
+                segment: self.segment_snapshot(),
+            }),
             #[cfg(debug_assertions)]
             check,
         })
@@ -527,6 +556,13 @@ impl IntraTileSyntax {
                 .visit_cells(rows.clone(), cols, |c| bytes.visit(c));
         }
         bytes.done() && intra_facts.done() && collocated.done()
+    }
+
+    /// The state that a sampled snapshot compares after its rollback.
+    #[cfg(debug_assertions)]
+    fn check_state(&mut self, rows: &Range<usize>, cols: &Range<usize>) -> Option<Box<WholeState>> {
+        let sampled = self.journal.sample();
+        sampled.then(|| Box::new(self.whole_state(rows, cols)))
     }
 
     #[cfg(debug_assertions)]
