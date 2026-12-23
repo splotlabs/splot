@@ -403,8 +403,13 @@ fn warp_search_keeps_the_cheapest_models_under_the_bar() {
     )
     .unwrap()
     .unwrap();
-    let mut residual =
-        SourceResidualCoder::new(&padded, 90, config.bit_depth, &coder.preset, lambda);
+    let mut residual = SourceResidualCoder::new(
+        padded.subsampling(),
+        90,
+        config.bit_depth,
+        &coder.preset,
+        lambda,
+    );
     residual.context = coder.preset_context(&plan, 90);
     let mut found = 0;
     while writer.next_superblock_root().is_some() {

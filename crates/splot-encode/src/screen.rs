@@ -85,14 +85,14 @@ pub(crate) fn uniform_factor_8x8() -> u32 {
     out[0]
 }
 
-pub(crate) fn hash_row_4(row: &[u16], out: &mut [u32]) {
+pub(crate) fn hash_row_4<T: ReconSample>(row: &[T], out: &mut [u32]) {
     let count = row.len().saturating_sub(3).min(out.len());
     for (x, dst) in out[..count].iter_mut().enumerate() {
         let (a, b, c, d) = (
-            u32::from(row[x]),
-            u32::from(row[x + 1]),
-            u32::from(row[x + 2]),
-            u32::from(row[x + 3]),
+            u32::from(row[x].to_u16()),
+            u32::from(row[x + 1].to_u16()),
+            u32::from(row[x + 2].to_u16()),
+            u32::from(row[x + 3].to_u16()),
         );
         *dst = a
             .wrapping_add(b.wrapping_mul(0x9E37_79B1))

@@ -1229,8 +1229,13 @@ fn intrabc_drl_streams_code_far_reference_vectors() {
         .unwrap();
         let padded = install_source(writer.syntax_mut(), &tiled_frame, tiled_coder.chroma);
         let lambda = Lambda::from_qindex(90, BitDepth::Eight).unwrap();
-        let mut residual =
-            SourceResidualCoder::new(&padded, 90, BitDepth::Eight, &tiled_coder.preset, lambda);
+        let mut residual = SourceResidualCoder::new(
+            padded.subsampling(),
+            90,
+            BitDepth::Eight,
+            &tiled_coder.preset,
+            lambda,
+        );
         let (luma, stride, width, height) = padded.luma();
         let bv_search = crate::intrabc::BvSearch::new(
             luma,
@@ -1310,8 +1315,13 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
     let source = tiled_text(&config, 0);
     let padded = install_source(writer.syntax_mut(), &source, coder.chroma);
     let lambda = Lambda::from_qindex(90, BitDepth::Eight).unwrap();
-    let mut residual =
-        SourceResidualCoder::new(&padded, 90, BitDepth::Eight, &coder.preset, lambda);
+    let mut residual = SourceResidualCoder::new(
+        padded.subsampling(),
+        90,
+        BitDepth::Eight,
+        &coder.preset,
+        lambda,
+    );
     let (luma, stride, width, height) = padded.luma();
     let bv_search = crate::intrabc::BvSearch::new(
         luma,
@@ -1500,13 +1510,17 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
     )
     .unwrap();
     let padded_hit = install_source(syntax, &hit_frame, coder.chroma);
-    let mut residual_hit =
-        SourceResidualCoder::new(&padded_hit, 90, BitDepth::Eight, &coder.preset, lambda);
+    let mut residual_hit = SourceResidualCoder::new(
+        padded_hit.subsampling(),
+        90,
+        BitDepth::Eight,
+        &coder.preset,
+        lambda,
+    );
     let (hluma, hstride, hw, hh) = padded_hit.luma();
     let hit_search =
         crate::intrabc::BvSearch::new(hluma, hstride, (hw, hh), syntax.superblock_size4() * 4);
     residual_hit.intrabc = Some(&hit_search);
-    let mut predicted = Vec::new();
     let mut hit_default = Vec::new();
     crate::intrabc::intrabc_choices(
         syntax,
@@ -1514,7 +1528,6 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
         &leaf,
         (false, false, false, 0),
         lambda,
-        &mut predicted,
         &mut hit_default,
     )
     .unwrap();
@@ -1529,7 +1542,6 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
         &leaf,
         (false, false, false, 2),
         lambda,
-        &mut predicted,
         &mut hit_drl,
     )
     .unwrap();
@@ -1545,8 +1557,13 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
     )
     .unwrap();
     let padded_unique = install_source(syntax, &unique, coder.chroma);
-    let mut residual_unique =
-        SourceResidualCoder::new(&padded_unique, 90, BitDepth::Eight, &coder.preset, lambda);
+    let mut residual_unique = SourceResidualCoder::new(
+        padded_unique.subsampling(),
+        90,
+        BitDepth::Eight,
+        &coder.preset,
+        lambda,
+    );
     let (uluma, ustride, uw, uh) = padded_unique.luma();
     let unique_search =
         crate::intrabc::BvSearch::new(uluma, ustride, (uw, uh), syntax.superblock_size4() * 4);
@@ -1558,7 +1575,6 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
         &leaf,
         (false, false, false, 0),
         lambda,
-        &mut predicted,
         &mut off,
     )
     .unwrap();
@@ -1570,7 +1586,6 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
         &leaf,
         (false, false, false, 2),
         lambda,
-        &mut predicted,
         &mut seeded,
     )
     .unwrap();
@@ -1919,8 +1934,8 @@ fn avm_decodes_chroma_lambda_frames_like_splot() {
 fn tx_eob_skip_skips_zero_and_dc_blocks_and_is_thread_deterministic() {
     let params_for = |skip: u8, keep: u8, tcq_type_trellis: bool| -> &'static PresetParams {
         Box::leak(Box::new(PresetParams {
-            tx_type_depth: 3,
-            tx_type_model_keep: keep,
+            tx_type_depth: Levels::all(3),
+            tx_type_model_keep: Levels::all(keep),
             tx_partition_search: Levels::all(true),
             tcq_type_trellis,
             tx_eob_skip: skip,
@@ -2050,8 +2065,8 @@ fn avm_decodes_tx_eob_skip_frames_like_splot() {
     };
     for level in [1u8, 2] {
         let params: &'static PresetParams = Box::leak(Box::new(PresetParams {
-            tx_type_depth: 3,
-            tx_type_model_keep: 2,
+            tx_type_depth: Levels::all(3),
+            tx_type_model_keep: Levels::all(2),
             tx_eob_skip: level,
             ..*crate::test_support::tool_row(9)
         }));

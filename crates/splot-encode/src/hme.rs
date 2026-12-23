@@ -99,20 +99,19 @@ impl<T: Copy + Default> Plane<T> {
             .then(|| &self.samples[py * self.stride + px..])
     }
 
-    /// The unpadded plane of the row-major `samples`.
-    pub(crate) fn from_samples(samples: Vec<T>, width: usize) -> Self {
+    pub(crate) fn samples(&self) -> &[T] {
+        &self.samples
+    }
+
+    pub(crate) fn packed(samples: Vec<T>, width: usize, height: usize) -> Self {
+        debug_assert_eq!(samples.len(), width * height);
         Self {
+            samples,
             stride: width,
             pad: 0,
             width,
-            height: samples.len().checked_div(width).unwrap_or(0),
-            samples,
+            height,
         }
-    }
-
-    /// The samples with their padding, in rows of `stride`.
-    pub(crate) fn samples(&self) -> &[T] {
-        &self.samples
     }
 
     /// Builds a padded plane from per-row slices without zero-initializing the

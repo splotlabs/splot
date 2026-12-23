@@ -14,14 +14,13 @@ use crate::encoder_syntax::{
 
 use crate::intra_frame::SourceResidualCoder;
 use crate::kernels::{BlockDims, kernels};
+use crate::mode_decision::leaf_rect;
 use crate::rd::coeff_rate::RateSink;
 use crate::rd::{Bits, Lambda, RdCost};
 use crate::screen::{hash_col_4, hash_row_4, uniform_factor_8x8};
 use crate::tile_writer::{LeafChoice, Result};
 use splot_decode::codec_shared::filters::wienerns_lr::intrabc_ref_mv_stack::IntrabcRefMvs;
-use splot_recon::{
-    BitDepth, InterpolationFilter, PlaneSlice, SubpelPredictParams, subpel_predict_block_into_with,
-};
+use splot_recon::ReconSample;
 
 /// The side of the hashed blocks.
 const SIDE: usize = 8;
@@ -37,20 +36,6 @@ const SUB_MAX_CANDIDATES: usize = 12;
 const SUB_MAX_SCAN: usize = 256;
 /// The refinement reach around the best hashed copy, in samples.
 const REFINE: i64 = 4;
-/// The half-sample and quarter-sample steps of [`refine_quarter`], in 1/8
-/// samples.
-const SUBPEL_STEPS: [i32; 2] = [4, 2];
-/// The 8 neighbours of a vector, `[row, col]`.
-const NEIGHBOURS: [[i32; 2]; 8] = [
-    [-1, -1],
-    [-1, 0],
-    [-1, 1],
-    [0, -1],
-    [0, 1],
-    [1, -1],
-    [1, 0],
-    [1, 1],
-];
 
 /// The previous position with the same hash in decode order: superblocks of
 /// `sb` samples in raster order, and the positions of each in raster order.
@@ -101,8 +86,8 @@ impl BvSearch {
     /// The hashes of every 8x8 block of the `width x height` plane
     /// `luma` with stride `stride`, coded in superblocks of `sb` samples; 4x4
     /// hashes are built lazily on demand.
-    pub(crate) fn new(
-        luma: &[u16],
+    pub(crate) fn new<T: ReconSample>(
+        luma: &[T],
         stride: usize,
         (width, height): (usize, usize),
         sb: usize,
@@ -162,9 +147,9 @@ impl BvSearch {
         x < self.columns && prev.is_some_and(|&prev| prev != u32::MAX)
     }
 
-    fn build_coarse_prev<const S: usize>(
+    fn build_coarse_prev<T: ReconSample, const S: usize>(
         &self,
-        luma: &[u16],
+        luma: &[T],
         stride: usize,
         shift: u32,
     ) -> Vec<u32> {
@@ -183,7 +168,7 @@ impl BvSearch {
                     for (x, dst) in out[..cols].iter_mut().enumerate() {
                         let mut h = 0u32;
                         for &v in &row[x..x + S] {
-                            h = h.wrapping_mul(0x9E37_79B1) ^ u32::from(v >> shift);
+                            h = h.wrapping_mul(0x9E37_79B1) ^ u32::from(v.to_u16() >> shift);
                         }
                         *dst = h;
                     }
@@ -205,17 +190,22 @@ impl BvSearch {
         build_prev(&hashes, cols, self.sb)
     }
 
-    fn ensure_prev8_coarse(&self, luma: &[u16], stride: usize, shift: u32) -> &[u32] {
+    fn ensure_prev8_coarse<T: ReconSample>(&self, luma: &[T], stride: usize, shift: u32) -> &[u32] {
         self.prev8_coarse
-            .get_or_init(|| self.build_coarse_prev::<SIDE>(luma, stride, shift))
+            .get_or_init(|| self.build_coarse_prev::<T, SIDE>(luma, stride, shift))
     }
 
-    fn ensure_prev4_coarse(&self, luma: &[u16], stride: usize, shift: u32) -> &[u32] {
+    fn ensure_prev4_coarse<T: ReconSample>(&self, luma: &[T], stride: usize, shift: u32) -> &[u32] {
         self.prev4_coarse
-            .get_or_init(|| self.build_coarse_prev::<SMALL_SIDE>(luma, stride, shift))
+            .get_or_init(|| self.build_coarse_prev::<T, SMALL_SIDE>(luma, stride, shift))
     }
 
-    fn build_grad_prev<const S: usize>(&self, luma: &[u16], stride: usize, shift: u32) -> Vec<u32> {
+    fn build_grad_prev<T: ReconSample, const S: usize>(
+        &self,
+        luma: &[T],
+        stride: usize,
+        shift: u32,
+    ) -> Vec<u32> {
         let cols = (self.width + 1).saturating_sub(S);
         let rows = (self.height + 1).saturating_sub(S);
         let mut hashes = vec![0u32; cols * rows];
@@ -238,14 +228,18 @@ impl BvSearch {
                     for x in 0..cols {
                         let mut hx = 0u32;
                         for k in 1..S {
-                            let d = (i32::from(row[x + k]) - i32::from(row[x + k - 1])) / step;
+                            let d = (i32::from(row[x + k].to_u16())
+                                - i32::from(row[x + k - 1].to_u16()))
+                                / step;
                             hx = hx.wrapping_mul(0x9E37_79B1) ^ (d as u32);
                         }
                         dx_out[x] = hx;
                         let mut hy = 0u32;
                         if let Some(prow) = prev {
                             for k in 0..S {
-                                let d = (i32::from(row[x + k]) - i32::from(prow[x + k])) / step;
+                                let d = (i32::from(row[x + k].to_u16())
+                                    - i32::from(prow[x + k].to_u16()))
+                                    / step;
                                 hy = hy.wrapping_mul(0x9E37_79B1) ^ (d as u32);
                             }
                         }
@@ -272,17 +266,17 @@ impl BvSearch {
         build_prev(&hashes, cols, self.sb)
     }
 
-    fn ensure_prev8_grad(&self, luma: &[u16], stride: usize, shift: u32) -> &[u32] {
+    fn ensure_prev8_grad<T: ReconSample>(&self, luma: &[T], stride: usize, shift: u32) -> &[u32] {
         self.prev8_grad
-            .get_or_init(|| self.build_grad_prev::<SIDE>(luma, stride, shift))
+            .get_or_init(|| self.build_grad_prev::<T, SIDE>(luma, stride, shift))
     }
 
-    fn ensure_prev4_grad(&self, luma: &[u16], stride: usize, shift: u32) -> &[u32] {
+    fn ensure_prev4_grad<T: ReconSample>(&self, luma: &[T], stride: usize, shift: u32) -> &[u32] {
         self.prev4_grad
-            .get_or_init(|| self.build_grad_prev::<SMALL_SIDE>(luma, stride, shift))
+            .get_or_init(|| self.build_grad_prev::<T, SMALL_SIDE>(luma, stride, shift))
     }
 
-    fn ensure_prev4(&self, luma: &[u16], stride: usize) -> &[u32] {
+    fn ensure_prev4<T: ReconSample>(&self, luma: &[T], stride: usize) -> &[u32] {
         self.prev4.get_or_init(|| {
             let mut hashes4 = vec![0u32; self.columns4 * self.rows4];
             if !hashes4.is_empty() {
@@ -312,13 +306,13 @@ impl BvSearch {
         })
     }
 
-    fn is_uniform(
+    fn is_uniform<T: ReconSample>(
         &self,
-        (luma, stride): (&[u16], usize),
+        (luma, stride): (&[T], usize),
         (ax, ay): (usize, usize),
         small: bool,
     ) -> bool {
-        let Some(&sample) = luma.get(ay * stride + ax) else {
+        let Some(sample) = luma.get(ay * stride + ax).map(|v| v.to_u16()) else {
             return false;
         };
         if small {
@@ -332,7 +326,7 @@ impl BvSearch {
                 else {
                     return false;
                 };
-                if row.iter().any(|&v| v != sample) {
+                if row.iter().any(|v| v.to_u16() != sample) {
                     return false;
                 }
             }
@@ -382,9 +376,10 @@ impl BvSearch {
         false
     }
 
-    fn any_non_uniform(
+    /// Whether a hashed block of the luma rectangle has two sample values.
+    pub(crate) fn any_non_uniform<T: ReconSample>(
         &self,
-        (luma, stride): (&[u16], usize),
+        (luma, stride): (&[T], usize),
         (x, y, w, h): (usize, usize, usize, usize),
     ) -> bool {
         if w < SIDE || h < SIDE {
@@ -414,79 +409,31 @@ impl BvSearch {
     /// matching 8x8/4x4 sub-blocks that `valid` accepts, then every vector
     /// within [`REFINE`] samples of the best of them that `valid` accepts. A tie
     /// keeps the earlier candidate. `None` without an accepted candidate.
-    pub(crate) fn search(
+    ///
+    /// `price`, the reference vectors, a lambda and a shift, adds the
+    /// approximate BVD and DRL rate to the cost. It also adds the matches of
+    /// samples without their low `shift` bits, the same number in each call.
+    pub(crate) fn search<T: ReconSample>(
         &self,
-        (luma, stride): (&[u16], usize),
+        (luma, stride): (&[T], usize),
         (x, y, w, h): (usize, usize, usize, usize),
         valid: impl Fn([i32; 2]) -> bool,
         small: bool,
+        price: Option<(&[MotionVector], Lambda, u32)>,
     ) -> Option<([i32; 2], u64)> {
-        self.search_with_score(
-            (luma, stride),
-            (x, y, w, h),
-            &valid,
-            small,
-            (None, 0),
-            |_, sse| u128::from(sse),
-        )
-    }
-
-    /// Rate-distortion IntraBC hash search scoring candidates by SSE plus
-    /// approximate BVD/DRL rate relative to `refs`.
-    #[cfg(test)]
-    pub(crate) fn search_rd(
-        &self,
-        (luma, stride): (&[u16], usize),
-        (x, y, w, h): (usize, usize, usize, usize),
-        valid: impl Fn([i32; 2]) -> bool,
-        small: bool,
-        refs: &[MotionVector],
-        lambda: Lambda,
-    ) -> Option<([i32; 2], u64)> {
-        self.search_rd_depth(
-            (luma, stride),
-            (x, y, w, h),
-            valid,
-            small,
-            refs,
-            (lambda, 4),
-        )
-    }
-
-    pub(crate) fn search_rd_depth(
-        &self,
-        (luma, stride): (&[u16], usize),
-        (x, y, w, h): (usize, usize, usize, usize),
-        valid: impl Fn([i32; 2]) -> bool,
-        small: bool,
-        refs: &[MotionVector],
-        (lambda, coarse_shift): (Lambda, u32),
-    ) -> Option<([i32; 2], u64)> {
-        let min_score = RdCost {
-            distortion: 0,
-            rate: Bits::whole(4),
-        }
-        .cost(lambda);
-        self.search_with_score(
-            (luma, stride),
-            (x, y, w, h),
-            &valid,
-            small,
-            (Some(coarse_shift), min_score),
-            |mv, sse| approx_bv_rd(mv, sse, refs, lambda),
-        )
-    }
-
-    fn search_with_score(
-        &self,
-        (luma, stride): (&[u16], usize),
-        (x, y, w, h): (usize, usize, usize, usize),
-        valid: &impl Fn([i32; 2]) -> bool,
-        small: bool,
-        (coarse_shift, min_score): (Option<u32>, u128),
-        score: impl Fn([i32; 2], u64) -> u128,
-    ) -> Option<([i32; 2], u64)> {
-        let cost = |dy: i64, dx: i64| copy_cost((luma, stride), (x, y, w, h), valid, (dy, dx));
+        let coarse_shift = price.map(|(_, _, shift)| shift);
+        let min_score = price.map_or(0, |(_, lambda, _)| {
+            RdCost {
+                distortion: 0,
+                rate: Bits::whole(4),
+            }
+            .cost(lambda)
+        });
+        let score = |mv, sse| match price {
+            Some((refs, lambda, _)) => approx_bv_rd(mv, sse, refs, lambda),
+            None => u128::from(sse),
+        };
+        let cost = |dy: i64, dx: i64| copy_cost((luma, stride), (x, y, w, h), &valid, (dy, dx));
         let mut best: Option<([i32; 2], u64, u128)> = None;
         if w < SIDE || h < SIDE {
             if !small {
@@ -739,8 +686,8 @@ fn insert_head(heads: &mut [(u32, u32)], hash: u32, at: u32) -> Option<u32> {
 /// The vector and squared error of the copy `(dy, dx)` samples away of the
 /// `w x h` luma block at `(x, y)`, `None` when `valid` refuses it or it
 /// leaves `luma`.
-fn copy_cost(
-    (luma, stride): (&[u16], usize),
+pub(crate) fn copy_cost<T: ReconSample>(
+    (luma, stride): (&[T], usize),
     (x, y, w, h): (usize, usize, usize, usize),
     valid: &impl Fn([i32; 2]) -> bool,
     (dy, dx): (i64, i64),
@@ -782,69 +729,6 @@ fn refine_rd(
                     best_score = s;
                     best = found;
                 }
-            }
-        }
-    }
-    best
-}
-
-/// The squared error of the § 7.13.3.18 `BILINEAR` prediction of the `w x h`
-/// luma block at `(x, y)` of `luma` (stride and padded width `stride`,
-/// `height` rows) at `mv` (in 1/8 samples), using `predicted` as scratch.
-fn subpel_sse(
-    (luma, stride, height, bit_depth): (&[u16], usize, usize, BitDepth),
-    (x, y, w, h): (usize, usize, usize, usize),
-    mv: [i32; 2],
-    predicted: &mut Vec<u16>,
-) -> Option<u64> {
-    let (Ok(view), Ok(dims), Some(block)) = (
-        PlaneSlice::from_strided(luma, stride, stride, height),
-        BlockDims::new(w, h),
-        luma.get(y * stride + x..),
-    ) else {
-        return None;
-    };
-    predicted.resize(w * h, 0);
-    let params = SubpelPredictParams {
-        interp: InterpolationFilter::Bilinear,
-        w,
-        h,
-        start_x: (i32::try_from(x).ok()? * 8 + mv[1]) << 7,
-        start_y: (i32::try_from(y).ok()? * 8 + mv[0]) << 7,
-        step_x: 1 << 10,
-        step_y: 1 << 10,
-        first_x: 0,
-        first_y: 0,
-        last_x: i32::try_from(stride).ok()? - 1,
-        last_y: i32::try_from(height).ok()? - 1,
-        bit_depth,
-    };
-    subpel_predict_block_into_with(crate::simd_backend()?, &view, &params, predicted).ok()?;
-    Some(kernels().sse(block, stride, predicted, w, dims))
-}
-
-/// `best` or the vector with the lowest squared error of a half-sample and
-/// then a quarter-sample step to the 8 neighbours of the best that `valid`
-/// accepts. The error is that of the `w x h` luma block at `(x, y)` of
-/// `luma` (stride and padded width `stride`, `height` rows) against the
-/// § 7.13.3.18 `BILINEAR` prediction from `luma` at the vector, the filter
-/// that § 5.20.5.4 gives every IntraBC leaf.
-fn refine_quarter(
-    plane: (&[u16], usize, usize, BitDepth),
-    rect: (usize, usize, usize, usize),
-    valid: impl Fn([i32; 2]) -> bool,
-    mut best: ([i32; 2], u64),
-    predicted: &mut Vec<u16>,
-) -> ([i32; 2], u64) {
-    for step in SUBPEL_STEPS {
-        let center = best.0;
-        for [dy, dx] in NEIGHBOURS {
-            let mv = [center[0] + dy * step, center[1] + dx * step];
-            if valid(mv)
-                && let Some(sse) = subpel_sse(plane, rect, mv, predicted)
-                && sse < best.1
-            {
-                best = (mv, sse);
             }
         }
     }
@@ -1009,12 +893,14 @@ fn approx_bv_rd(mv: [i32; 2], sse: u64, refs: &[MotionVector], lambda: Lambda) -
     .cost(lambda)
 }
 
-fn step_search_drl(
-    (luma, stride): (&[u16], usize),
+/// The copy of the lowest approximate cost against `refs` that steps from
+/// `seed_mv`, `refs` and usual distances reach; `None` when `valid` accepts
+/// none of them.
+pub(crate) fn step_search<T: ReconSample>(
+    (luma, stride): (&[T], usize),
     rect: (usize, usize, usize, usize),
     valid: &impl Fn([i32; 2]) -> bool,
-    refs: &[MotionVector],
-    lambda: Lambda,
+    (refs, lambda): (&[MotionVector], Lambda),
     seed_mv: Option<[i32; 2]>,
 ) -> Option<([i32; 2], u64)> {
     let (w, h) = (rect.2 as i64, rect.3 as i64);
@@ -1118,31 +1004,30 @@ fn intrabc_choices_drl(
     vectors: &IntrabcVectors,
     (small, subpel, morph): (bool, bool, bool),
     lambda: Lambda,
-    (predicted, out): (&mut Vec<u16>, &mut Vec<LeafChoice>),
+    out: &mut Vec<LeafChoice>,
 ) -> Result<()> {
     let Some(search) = coder.intrabc else {
         return Ok(());
     };
-    let (w, h) = leaf.dimensions()?;
+    let rect = leaf_rect(leaf)?;
+    let (_, _, w, h) = rect;
     if !small && (w < SIDE || h < SIDE) {
         return Ok(());
     }
-    let (luma, stride, _, height) = coder.source.luma();
-    let plane = (luma, stride, height, coder.bit_depth);
     let valid = |[row, col]: [i32; 2]| vectors.valid(MotionVector { row, col });
-    let rect = (leaf.col4() * 4, leaf.row4() * 4, w, h);
     let refs = syntax.intrabc_stack(leaf)?;
+    let price = (&refs[..], lambda);
     let mut hash_cand: Option<(MotionVector, usize)> = None;
     let mut hash_exact = false;
     let mut hash_seed = None;
-    let shift = u32::from(coder.bit_depth.bits()).saturating_sub(4);
-    if let Some(mut best) =
-        search.search_rd_depth((luma, stride), rect, valid, small, &refs, (lambda, shift))
+    if let Some(mut best) = syntax
+        .samples
+        .bv_search(search, rect, valid, small, Some(price))?
     {
         hash_exact = best.1 == 0;
         hash_seed = Some(best.0);
         if subpel && best.1 != 0 {
-            best = refine_quarter(plane, rect, valid, best, predicted);
+            best = syntax.samples.bv_refine(rect, valid, best)?;
         }
         let ([row, col], _) = best;
         #[cfg(test)]
@@ -1160,18 +1045,7 @@ fn intrabc_choices_drl(
         {
             continue;
         }
-        let sse = if (bv.row | bv.col).trailing_zeros() >= 3 {
-            copy_cost(
-                (luma, stride),
-                rect,
-                &valid,
-                (i64::from(bv.row / 8), i64::from(bv.col / 8)),
-            )
-            .map(|(_, sse)| sse)
-        } else {
-            subpel_sse(plane, rect, [bv.row, bv.col], predicted)
-        };
-        let Some(sse) = sse else {
+        let Some(sse) = syntax.samples.bv_sse(rect, [bv.row, bv.col])? else {
             continue;
         };
         let Some(rate) = intrabc_bv_rate(syntax, leaf, bv, idx, &refs)? else {
@@ -1191,12 +1065,12 @@ fn intrabc_choices_drl(
     if !hash_exact
         && !area_sse_ok
         && (small || (w >= SIDE && h >= SIDE))
-        && search.any_non_uniform((luma, stride), rect)
-        && let Some(mut best) =
-            step_search_drl((luma, stride), rect, &valid, &refs, lambda, hash_seed)
+        && let Some(mut best) = syntax
+            .samples
+            .bv_step_search(search, rect, valid, price, hash_seed)?
     {
         if subpel && best.1 != 0 {
-            best = refine_quarter(plane, rect, valid, best, predicted);
+            best = syntax.samples.bv_refine(rect, valid, best)?;
         }
         let bv = MotionVector {
             row: best.0[0],
@@ -1224,8 +1098,8 @@ fn intrabc_choices_drl(
 /// Appends the IntraBC candidates of `leaf` in a frame whose block hashes
 /// `coder` holds into `out`: the [`BvSearch::search`] copy of its luma source
 /// among the vectors the leaf may code (a leaf under 8 samples on a side only
-/// with `small`), refined to quarter samples with `subpel` ([`refine_quarter`]),
-/// with the `RefMvIdx` whose reference vector it equals or is closest to
+/// with `small`), refined to quarter samples with `subpel`, with the
+/// `RefMvIdx` whose reference vector it equals or is closest to
 /// (when `drl_bits == 0`) or minimizes the coded DRL plus BVD rate (when
 /// `drl_bits > 0`, also seeding valid reference vectors as zero-BVD
 /// candidates), and with `morph` where the frame codes `morph_pred` also its
@@ -1236,7 +1110,6 @@ pub(crate) fn intrabc_choices(
     leaf: &LeafBlock,
     (small, subpel, morph, drl_bits): (bool, bool, bool, u8),
     lambda: Lambda,
-    predicted: &mut Vec<u16>,
     out: &mut Vec<LeafChoice>,
 ) -> Result<()> {
     let Some(search) = coder.intrabc else {
@@ -1253,19 +1126,16 @@ pub(crate) fn intrabc_choices(
             &vectors,
             (small, subpel, morph),
             lambda,
-            (predicted, out),
+            out,
         );
     }
-    let (w, h) = leaf.dimensions()?;
-    let (luma, stride, _, height) = coder.source.luma();
     let valid = |[row, col]: [i32; 2]| vectors.valid(MotionVector { row, col });
-    let rect = (leaf.col4() * 4, leaf.row4() * 4, w, h);
-    let Some(mut best) = search.search((luma, stride), rect, valid, small) else {
+    let rect = leaf_rect(leaf)?;
+    let Some(mut best) = syntax.samples.bv_search(search, rect, valid, small, None)? else {
         return Ok(());
     };
     if subpel && best.1 != 0 {
-        let plane = (luma, stride, height, coder.bit_depth);
-        best = refine_quarter(plane, rect, valid, best, predicted);
+        best = syntax.samples.bv_refine(rect, valid, best)?;
     }
     let ([row, col], _) = best;
     #[cfg(test)]
@@ -1309,6 +1179,7 @@ fn quarter_moved(bv: [i32; 2], valid: impl Fn([i32; 2]) -> bool) -> [i32; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use splot_recon::BitDepth;
 
     /// A 64x32 plane of noise with the 16x8 block at (8, 4) copied to
     /// (40, 20) and a near copy (one sample changed) at (24, 12).
@@ -1331,7 +1202,7 @@ mod tests {
     fn finds_a_copy_after_nine_strided_rows() {
         let plane: Vec<u16> = (0..17 * 11).map(|i| (i % 99) as u16).collect();
         let search = BvSearch::new(&plane, 11, (8, 17), 64);
-        let found = search.search((&plane, 11), (0, 9, 8, 8), |_| true, false);
+        let found = search.search((&plane, 11), (0, 9, 8, 8), |_| true, false, None);
         assert_eq!(found, Some(([-9 * 8, 0], 0)));
     }
 
@@ -1339,7 +1210,7 @@ mod tests {
     fn finds_the_exact_earlier_copy() {
         let plane = plane();
         let search = BvSearch::new(&plane, 64, (64, 32), 64);
-        let found = search.search((&plane, 64), (40, 20, 16, 8), |_| true, false);
+        let found = search.search((&plane, 64), (40, 20, 16, 8), |_| true, false, None);
         assert_eq!(found, Some(([-16 * 8, -32 * 8], 0)));
     }
 
@@ -1348,7 +1219,7 @@ mod tests {
         let mut plane = plane();
         plane[(12 + 7) * 64 + 24 + 15] = plane[(4 + 7) * 64 + 8 + 15];
         let search = BvSearch::new(&plane, 64, (64, 32), 64);
-        let found = search.search((&plane, 64), (40, 20, 16, 8), |_| true, false);
+        let found = search.search((&plane, 64), (40, 20, 16, 8), |_| true, false, None);
         assert_eq!(found, Some(([-8 * 8, -16 * 8], 0)));
     }
 
@@ -1358,14 +1229,20 @@ mod tests {
     fn falls_back_to_valid_near_copies() {
         let plane = plane();
         let search = BvSearch::new(&plane, 64, (64, 32), 64);
-        let found = search.search((&plane, 64), (40, 20, 16, 8), |mv| mv[0] != -16 * 8, false);
+        let found = search.search(
+            (&plane, 64),
+            (40, 20, 16, 8),
+            |mv| mv[0] != -16 * 8,
+            false,
+            None,
+        );
         assert_eq!(found, Some(([-8 * 8, -16 * 8], 1)));
         assert_eq!(
-            search.search((&plane, 64), (40, 20, 16, 8), |_| false, false),
+            search.search((&plane, 64), (40, 20, 16, 8), |_| false, false, None),
             None
         );
         assert_eq!(
-            search.search((&plane, 64), (40, 20, 4, 8), |_| true, false),
+            search.search((&plane, 64), (40, 20, 4, 8), |_| true, false, None),
             None
         );
     }
@@ -1375,7 +1252,13 @@ mod tests {
         let flat = vec![128u16; 64 * 32];
         let search = BvSearch::new(&flat, 64, (64, 32), 64);
         assert_eq!(
-            search.search((&flat, 64), (16, 8, 8, 8), |mv| mv == [-8 * 8, 0], false),
+            search.search(
+                (&flat, 64),
+                (16, 8, 8, 8),
+                |mv| mv == [-8 * 8, 0],
+                false,
+                None
+            ),
             Some(([-8 * 8, 0], 0))
         );
 
@@ -1395,7 +1278,7 @@ mod tests {
         }
         let search = BvSearch::new(&binary, 64, (64, 32), 64);
         assert_eq!(
-            search.search((&binary, 64), (32, 16, 8, 8), |_| true, false),
+            search.search((&binary, 64), (32, 16, 8, 8), |_| true, false, None),
             Some(([-12 * 8, -24 * 8], 0))
         );
     }
@@ -1420,11 +1303,11 @@ mod tests {
         img[32 * 64 + 24] = 99;
         let search = BvSearch::new(&img, 64, (64, 48), 64);
         assert_eq!(
-            search.search((&img, 64), (40, 24, 16, 16), |_| true, false),
+            search.search((&img, 64), (40, 24, 16, 16), |_| true, false, None),
             Some(([-20 * 8, -32 * 8], 0))
         );
         assert_eq!(
-            search.search((&img, 64), (28, 32, 4, 8), |_| true, true),
+            search.search((&img, 64), (28, 32, 4, 8), |_| true, true, None),
             Some(([-28 * 8, 0], 0))
         );
     }
@@ -1442,7 +1325,7 @@ mod tests {
         img[64 * 96 + 64] = 120;
         let search = BvSearch::new(&img, 96, (96, 96), 64);
         assert_eq!(
-            search.search((&img, 96), (64, 64, 32, 32), |_| true, false),
+            search.search((&img, 96), (64, 64, 32, 32), |_| true, false, None),
             Some(([-48 * 8, -48 * 8], 120_u16.abs_diff(200).pow(2) as u64))
         );
     }
@@ -1467,7 +1350,13 @@ mod tests {
             }
             let search = BvSearch::new(&img, 128, (128, 64), 64);
             assert_eq!(
-                search.search_rd((&img, 128), (96, 0, 8, 8), |_| true, false, &refs, lambda),
+                search.search(
+                    (&img, 128),
+                    (96, 0, 8, 8),
+                    |_| true,
+                    false,
+                    Some((&refs, lambda, 4))
+                ),
                 Some((expected.map(|d| d * 8), 0))
             );
         }
@@ -1492,7 +1381,13 @@ mod tests {
             col: -32 * 8,
         }];
         let lambda = Lambda::from_qindex(160, BitDepth::Eight).unwrap();
-        let found = search.search_rd((&img, 96), (64, 0, 16, 8), |_| true, false, &refs, lambda);
+        let found = search.search(
+            (&img, 96),
+            (64, 0, 16, 8),
+            |_| true,
+            false,
+            Some((&refs, lambda, 4)),
+        );
         assert_eq!(found, Some(([0, -32 * 8], 1)));
     }
 
@@ -1514,7 +1409,13 @@ mod tests {
             col: -64 * 8,
         }];
         let lambda = Lambda::from_qindex(160, BitDepth::Eight).unwrap();
-        let found = search.search_rd((&img, 96), (64, 0, 16, 8), |_| true, false, &refs, lambda);
+        let found = search.search(
+            (&img, 96),
+            (64, 0, 16, 8),
+            |_| true,
+            false,
+            Some((&refs, lambda, 4)),
+        );
         assert_eq!(found, Some(([0, -64 * 8], 0)));
     }
 
@@ -1536,13 +1437,12 @@ mod tests {
         }
         let search = BvSearch::new(&img, 96, (96, 32), 64);
         let lambda = Lambda::from_qindex(140, BitDepth::Eight).unwrap();
-        let found = search.search_rd_depth(
+        let found = search.search(
             (&img, 96),
             (48, 0, 16, 16),
             |mv| mv[1] <= -16 * 8,
             false,
-            &[],
-            (lambda, 4),
+            Some((&[], lambda, 4)),
         );
         assert_eq!(found, Some(([0, -48 * 8], 256 * 10 * 10)));
     }

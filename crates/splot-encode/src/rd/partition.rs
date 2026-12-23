@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::{Bits, Lambda, RdCost};
+use crate::encoder_syntax::TileSamples;
 use crate::hme::FrameMotion;
 use crate::intrabc::BvSearch;
 use crate::preset::{PresetContext, PresetParams};
@@ -86,8 +87,8 @@ pub(crate) trait PartitionSearch {
         true
     }
     /// The binary split of a screen node that its row or column variance clearly favors.
-    fn preferred_nsq(&self, _node: Self::Node) -> Option<Partition> {
-        None
+    fn preferred_nsq(&self, _node: Self::Node) -> Result<Option<Partition>, Self::Error> {
+        Ok(None)
     }
     /// The rate of the partition symbols that select `partition` at `node`.
     fn partition_rate(
@@ -682,7 +683,7 @@ fn search<S: PartitionSearch>(
             leaf = Some(choice);
             cost.rate += rate;
             let (w, h) = coder.block_log2(node)?;
-            let exact_zero_leaf = preset.full_trials == 0
+            let exact_zero_leaf = preset.full_trials.at(coder.context()) == 0
                 && (breakout > 0 || screen)
                 && !coder.leaf_coded()
                 && cost.distortion == 0
@@ -1092,7 +1093,7 @@ fn filter_fast_candidates<S: PartitionSearch>(
         let nsq = if fast_part == 2 && w == h && split == Some(Partition::Horz) {
             Some(Partition::Vert)
         } else {
-            coder.preferred_nsq(node)
+            coder.preferred_nsq(node)?
         };
         if candidates
             .iter()
@@ -1169,25 +1170,24 @@ fn effective_pd_window(preset: &PresetParams, context: PresetContext) -> u8 {
 /// and `fast_partition == 0`.
 pub(crate) fn select_first_pass_levels(
     open_loop: Option<&[Option<Arc<FrameMotion>>]>,
-    (luma, copies): ((&[u16], usize), Option<&BvSearch>),
+    source: (&TileSamples, Option<&BvSearch>),
     rect: Option<(usize, usize, usize)>,
     (lambda, depth): (Lambda, u32),
     (preset, context): (&PresetParams, PresetContext),
-) -> Option<Levels> {
+) -> crate::encoder_syntax::Result<Option<Levels>> {
     let fast_part = preset.fast_partition.at(context);
     if preset.pd_window.at(context) == u8::MAX && fast_part == 0 {
-        return None;
+        return Ok(None);
     }
-    let rect = rect?;
+    let Some(rect) = rect else {
+        return Ok(None);
+    };
     let inter = open_loop
         .and_then(|fields| first_pass_levels(fields, rect, (lambda, depth), (preset, context)));
-    inter.or_else(|| {
-        (fast_part > 0)
-            .then(|| {
-                first_pass_intra_levels((luma, copies), rect, (lambda, depth), (preset, context))
-            })
-            .flatten()
-    })
+    if inter.is_some() || fast_part == 0 {
+        return Ok(inter);
+    }
+    first_pass_intra_levels(source, rect, (lambda, depth), (preset, context))
 }
 
 /// Rate-cost scale applied to `pd0_leaf_bits` in [`first_pass_intra_levels`],
@@ -1196,7 +1196,7 @@ pub(crate) fn select_first_pass_levels(
 const INTRA_PD0_RATE_SCALE: u128 = 4;
 
 /// Open-loop spatial-variance first-pass (PD0) partition levels of the square
-/// superblock `(left, top, side)` from the padded luma plane `(luma, stride)`:
+/// superblock `(left, top, side)` from the luma source of `samples`:
 /// precomputes 8x8 `(sum, sum_sq)` cells and folds squares of side 8 up to 64
 /// bottom-up in `O(1)` per square, splitting when the DC-residual energy drop
 /// exceeds the QP-scaled `pd0_leaf_bits` threshold and applying
@@ -1205,23 +1205,18 @@ const INTRA_PD0_RATE_SCALE: u128 = 4;
 /// vector and no residual. No vector is checked here, so this can be too
 /// optimistic; the leaf search decides. Larger squares keep their energy: the
 /// same rule for them made streams at fine quantizers up to 6% larger. `None`
-/// when `luma` does not cover the superblock.
+/// for a `side` that 8x8 cells cannot halve down to.
 #[cold]
 #[inline(never)]
 pub(crate) fn first_pass_intra_levels(
-    ((luma, luma_stride), copies): ((&[u16], usize), Option<&BvSearch>),
+    (samples, copies): (&TileSamples, Option<&BvSearch>),
     (left, top, side): (usize, usize, usize),
     (lambda, depth): (Lambda, u32),
     (preset, context): (&PresetParams, PresetContext),
-) -> Option<Levels> {
+) -> crate::encoder_syntax::Result<Option<Levels>> {
     let quarter = side.min(64);
-    if side < 8
-        || !side.is_multiple_of(8)
-        || !quarter.is_power_of_two()
-        || luma_stride == 0
-        || left.checked_add(side)? > luma_stride
-    {
-        return None;
+    if side < 8 || !side.is_multiple_of(8) || !quarter.is_power_of_two() {
+        return Ok(None);
     }
     let leaf_cost = u64::try_from(
         (u128::from(lambda.sse_per_bit_q16())
@@ -1237,16 +1232,9 @@ pub(crate) fn first_pass_intra_levels(
         floor.is_some(),
     );
     let q_cells = quarter / 8;
-    let mut sums = [(0u64, 0u64); 64];
     for y in (top..top + side).step_by(quarter) {
         for x in (left..left + side).step_by(quarter) {
-            for cy in 0..q_cells {
-                for cx in 0..q_cells {
-                    let base = (y + cy * 8) * luma_stride + x + cx * 8;
-                    let block = luma.get(base..base + 7 * luma_stride + 8)?;
-                    sums[cy * q_cells + cx] = crate::kernels::moments8x8(block, luma_stride);
-                }
-            }
+            let sums = samples.luma_moments((x, y, quarter))?;
             first_pass_intra_square(
                 (&sums, q_cells, copies),
                 (x, y),
@@ -1256,7 +1244,7 @@ pub(crate) fn first_pass_intra_levels(
             );
         }
     }
-    Some(levels)
+    Ok(Some(levels))
 }
 
 /// Bottom-up spatial-variance PD0 cost, `(sum, sum_sq)`, 8-bit SAD-equivalent

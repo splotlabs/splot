@@ -287,18 +287,20 @@ fn the_tip_weight_search_follows_the_nearer_content() {
 /// With a `tip_output` that prefers it, the shown non-reference frames of a
 /// panning texture at a coarse quantizer code `OBU_REGULAR_TIP`
 /// `TIP_FRAME_AS_OUTPUT` frames from the projected motion, and streams of
-/// 4:2:0 10-bit, 4:2:2 8-bit and 4:4:4 10-bit decode to the encoder recon;
+/// 4:2:0 10-bit, 4:2:2 8-bit and 4:4:4 10-bit decode to the encoder recon,
+/// or to its cropping window;
 /// with `tip_output = 0` the sequence disables TIP output and no frame codes
 /// it.
 #[test]
 fn tip_output_frames_decode_to_the_encoder_recon() {
-    for (chroma, bit_depth) in [
-        (PixelFormat::Yuv420, BitDepth::Ten),
-        (PixelFormat::Yuv422, BitDepth::Eight),
-        (PixelFormat::Yuv444, BitDepth::Ten),
+    use super::crop::{WINDOW, cropped};
+    for (chroma, bit_depth, crop) in [
+        (PixelFormat::Yuv420, BitDepth::Ten, None),
+        (PixelFormat::Yuv422, BitDepth::Eight, Some(WINDOW)),
+        (PixelFormat::Yuv444, BitDepth::Ten, None),
     ] {
         let mut config = config(72, 40, bit_depth, 6, 250);
-        config.chroma = chroma;
+        (config.chroma, config.crop) = (chroma, crop);
         for tip_output in [200, 0] {
             let coder =
                 IntraFrameCoder::with_preset(&config, with_tip_output(1, tip_output)).unwrap();
@@ -317,6 +319,7 @@ fn tip_output_frames_decode_to_the_encoder_recon() {
                 assert_eq!(core.refresh_frame_flags, Some(0));
             }
             let name = format!("{chroma:?} tip_output {tip_output}");
+            let expected = cropped(&config, &expected, crop.unwrap_or_default());
             assert_same_samples(&decode(&units), &expected, &name);
         }
     }
@@ -663,7 +666,9 @@ fn kept_tip_satds_are_those_of_a_new_prediction() {
         let source = PaddedSource::new(&zooming_frame(&config, 1), config.chroma, 440, 376);
         let lambda = Lambda::from_qindex(110, config.bit_depth).unwrap();
         let preset = fast_p6();
-        let coder = || SourceResidualCoder::new(&source, 110, config.bit_depth, &preset, lambda);
+        let coder = || {
+            SourceResidualCoder::new(source.subsampling(), 110, config.bit_depth, &preset, lambda)
+        };
         let (mut kept, mut new) = (coder(), coder());
         kept.tip_satds = TipSatds::new(limit);
         new.tip_satds = TipSatds::new(0);

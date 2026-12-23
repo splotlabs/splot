@@ -279,7 +279,7 @@ impl MotionSearch {
             slot_caches.push(cache);
         }
         let mv_step = syntax.mv_step().unsigned_abs();
-        let source = Pyramid::build(Arc::clone(source.luma_plane()), build_coarse);
+        let source = Pyramid::build(source.shared_luma(), build_coarse);
         let hash_index = (preset.palette && preset.fsc)
             .then(|| {
                 let tables = references.iter().zip(&slot_caches).map(|(r, cache)| {

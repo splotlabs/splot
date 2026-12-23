@@ -162,8 +162,13 @@ fn rollback_restores_the_reference_mv_bank() {
     let source = panning_frame(&config, 1);
     let padded = install_source(writer.syntax_mut(), &source, coder.chroma);
     let lambda = Lambda::from_qindex(110, config.bit_depth).unwrap();
-    let mut residual =
-        SourceResidualCoder::new(&padded, 110, config.bit_depth, &coder.preset, lambda);
+    let mut residual = SourceResidualCoder::new(
+        padded.subsampling(),
+        110,
+        config.bit_depth,
+        &coder.preset,
+        lambda,
+    );
     residual.context = coder.preset_context(&plan, 110);
     let (with_trial, without, trial) = writer
         .search_superblock(|syntax, root| {
