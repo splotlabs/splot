@@ -20,10 +20,11 @@ use splot_decode::codec_shared::tile_payload::TileBlockDecodedState;
 use splot_decode::error::{DecodeHeaderStateError, Result};
 use splot_recon::{
     CurrentFrameSurface, DecodedFrameInfo, InterpolationFilter, PlaneId, PlaneSlice,
-    SubpelPredictParams,
+    SubpelPredictParams, subpel_predict_block_strided_into_with,
 };
 
-use super::{Rect, TileSamples};
+use super::{Rect, TileSamples, rule};
+use crate::encoder_syntax::IntraTileSyntax;
 
 /// `ref_frame_idx` of a frame and the facts of the references it lists.
 pub(in crate::encoder_syntax) type Lists<'a> = (&'a [u32], &'a FrameRefFacts);
@@ -176,24 +177,23 @@ impl TileSamples {
     }
 
     /// Calls `read` with the plane view and the § 7.11.3.3 parameters that
-    /// predict the luma `rect` from `ref_frame` with `mv` and `filter`.
-    pub(in crate::encoder_syntax) fn with_luma_subpel<R>(
+    /// predict the luma `rect` from list reference `ref_frame` with
+    /// `(mv, filter)`.
+    fn with_luma_subpel<R>(
         &self,
-        lists: Lists<'_>,
-        ref_frame: i8,
+        (ref_frame_idx, facts): Lists<'_>,
+        ref_frame: usize,
         (x, y, w, h): Rect,
         (mv, filter): (MotionVector, InterpolationFilter),
-        read: impl FnOnce(&PlaneSlice<'_, u16>, &SubpelPredictParams) -> R,
+        read: impl FnOnce(&PlaneSlice<'_>, &SubpelPredictParams) -> R,
     ) -> Result<R> {
-        let (ref_frame_idx, facts) = lists;
-        let slot = usize::try_from(ref_frame)
+        let scalings = i8::try_from(ref_frame)
             .ok()
-            .and_then(|list| ref_frame_idx.get(list))
-            .ok_or(DecodeHeaderStateError::InvalidInterReferenceMap)?;
-        let scalings = facts
-            .scalings(ref_frame)
-            .ok_or(DecodeHeaderStateError::InvalidInterReferenceMap)?;
-        let planes = hold_reference_slot(&self.references, *slot)?.samples(scalings);
+            .and_then(|list| facts.scalings(list));
+        let (Some(&slot), Some(scalings)) = (ref_frame_idx.get(ref_frame), scalings) else {
+            return Err(DecodeHeaderStateError::InvalidInterReferenceMap.into());
+        };
+        let planes = hold_reference_slot(&self.references, slot)?.samples(scalings);
         let (view, _, params) = mc::plane_prediction(
             self.info(),
             &planes,
@@ -206,5 +206,64 @@ impl TileSamples {
             ByteOffset::new(0),
         )?;
         Ok(read(view, &params))
+    }
+
+    /// [`IntraTileSyntax::predict_luma_into`] from the references of `lists`.
+    pub(super) fn predict_luma_into(
+        &self,
+        lists: Lists<'_>,
+        ref_frame: usize,
+        rect: Rect,
+        motion: (MotionVector, InterpolationFilter),
+        predicted: &mut Vec<u16>,
+    ) -> Result<usize> {
+        let (width, n) = (rect.2, rect.2 * rect.3);
+        if predicted.len() < n {
+            predicted.resize(n, 0);
+        }
+        let out = &mut predicted[..n];
+        self.with_luma_subpel(lists, ref_frame, rect, motion, |view, params| {
+            subpel_predict_block_strided_into_with(self.backend, view, params, out, width)
+        })??;
+        Ok(n)
+    }
+}
+
+impl IntraTileSyntax {
+    /// Writes the decoder's row-major luma prediction of `rect` from list
+    /// reference `ref_frame` with `motion` to the front of `predicted`, which
+    /// only grows, and returns its length.
+    ///
+    /// # Errors
+    /// Returns an error in an intra frame or for a missing reference.
+    pub(crate) fn predict_luma_into(
+        &self,
+        ref_frame: usize,
+        rect: Rect,
+        motion: (MotionVector, InterpolationFilter),
+        predicted: &mut Vec<u16>,
+    ) -> super::Result<usize> {
+        let lists = self.inter_ref()?.tile.lists();
+        self.samples
+            .predict_luma_into(lists, ref_frame, rect, motion, predicted)
+            .map_err(rule("luma prediction"))
+    }
+
+    /// Calls `read` with the luma of list reference `ref_frame` and the
+    /// § 7.11.3.3 parameters of the zero vector at the origin, whose steps
+    /// tell the scale of a reference of another size.
+    ///
+    /// # Errors
+    /// Returns an error in an intra frame or for a missing reference.
+    pub(crate) fn with_reference_luma<R>(
+        &self,
+        ref_frame: usize,
+        read: impl FnOnce(&PlaneSlice<'_>, &SubpelPredictParams) -> R,
+    ) -> super::Result<R> {
+        let lists = self.inter_ref()?.tile.lists();
+        let motion = (MotionVector::ZERO, InterpolationFilter::EightTap);
+        self.samples
+            .with_luma_subpel(lists, ref_frame, (0, 0, 8, 8), motion, read)
+            .map_err(rule("reference luma"))
     }
 }

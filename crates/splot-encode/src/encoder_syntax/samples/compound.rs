@@ -12,9 +12,9 @@ use std::sync::OnceLock;
 use splot_recon::InterpolationFilter;
 
 use super::super::compound::CompoundTypes;
+use super::super::inter::INTRA_FRAME;
 use super::super::{CompoundType, IntraTileSyntax, MotionVector};
-use super::{NO_SOURCE, TileSamples, dims, kernels, visible_sse};
-use crate::motion_search::predict_into;
+use super::{Lists, NO_SOURCE, TileSamples, dims, kernels, rule, visible_sse};
 use crate::tile_writer::Result;
 
 /// `MAX_WEDGE_TYPES`: the `WedgeIndex` values of `Wedge_Angle_Dist_2_Index`
@@ -112,19 +112,20 @@ impl IntraTileSyntax {
     /// # Errors
     /// Returns an error for a block without its references or the source.
     pub(crate) fn compound_costs(&mut self, query: &CompoundQuery) -> Result<CompoundCosts> {
-        let mut predictions = core::mem::take(&mut self.samples.compound.predictions);
-        for (&(ref_frame, mv), out) in query.lists.iter().zip(&mut predictions) {
-            predict_into(self, ref_frame, query.rect, (mv, query.filter), out)?;
-        }
-        self.samples.compound.predictions = predictions;
-        self.samples.compound_costs(query)
+        let inter = self.inter.as_ref().ok_or(INTRA_FRAME)?;
+        self.samples.compound_costs(inter.tile.lists(), query)
     }
 }
 
 impl TileSamples {
-    /// [`IntraTileSyntax::compound_costs`] of the two predictions in the
-    /// scratch.
-    fn compound_costs(&mut self, query: &CompoundQuery) -> Result<CompoundCosts> {
+    /// [`IntraTileSyntax::compound_costs`] from the references of `lists`.
+    fn compound_costs(&mut self, lists: Lists<'_>, query: &CompoundQuery) -> Result<CompoundCosts> {
+        let mut predictions = core::mem::take(&mut self.compound.predictions);
+        for (&(ref_frame, mv), out) in query.lists.iter().zip(&mut predictions) {
+            self.predict_luma_into(lists, ref_frame, query.rect, (mv, query.filter), out)
+                .map_err(rule("luma prediction"))?;
+        }
+        self.compound.predictions = predictions;
         let (left, top, w, h) = query.rect;
         let (size, len) = (dims((w, h))?, w * h);
         let frame = self.source.as_deref().ok_or(NO_SOURCE)?;

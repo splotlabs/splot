@@ -19,9 +19,7 @@ use splot_core::headers::frame::{FrameHeaderCore, FrameType, ReferenceHeaderStat
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::span::ByteOffset;
 use splot_core::types::{EmbeddedLayerId, ObuType};
-use splot_recon::{
-    BitDepth, InterIntraMode, InterpolationFilter, PlaneSlice, SharedFrame, SubpelPredictParams,
-};
+use splot_recon::{BitDepth, InterIntraMode, InterpolationFilter, SharedFrame};
 
 use super::compound::InterPrediction;
 use super::{
@@ -1769,28 +1767,6 @@ impl IntraTileSyntax {
         Ok(())
     }
 
-    /// Calls `read` with the reference plane view and the § 7.11.3.3
-    /// parameters that predict the luma rectangle `(x, y, width, height)` from
-    /// list reference `ref_frame` with `mv` and `filter`; `splot_recon`'s
-    /// sub-pixel kernels take both.
-    ///
-    /// # Errors
-    /// Returns [`EncoderSyntaxError`] in an intra frame or for a missing reference.
-    pub fn with_luma_subpel<R>(
-        &self,
-        ref_frame: usize,
-        rect: (usize, usize, usize, usize),
-        (mv, filter): (MotionVector, InterpolationFilter),
-        read: impl FnOnce(&PlaneSlice<'_, u16>, &SubpelPredictParams) -> R,
-    ) -> Result<R> {
-        let ref_frame = i8::try_from(ref_frame)
-            .map_err(|_| EncoderSyntaxError::Unsupported("reference index"))?;
-        let lists = self.inter_ref()?.tile.lists();
-        self.samples
-            .with_luma_subpel(lists, ref_frame, rect, (mv, filter), read)
-            .map_err(rule("sub-pixel prediction"))
-    }
-
     /// Publishes an intra leaf of an inter frame into the motion state.
     pub(super) fn publish_inter_neighbours(&mut self, leaf: &LeafBlock) {
         if let Some(inter) = &mut self.inter {
@@ -2052,7 +2028,7 @@ impl IntraTileSyntax {
     }
 }
 
-const INTRA_FRAME: EncoderSyntaxError =
+pub(super) const INTRA_FRAME: EncoderSyntaxError =
     EncoderSyntaxError::Unsupported("inter syntax in an intra frame");
 /// The luma transform size of the lossless inter or FSC `leaf` (§ 5.20.6.1):
 /// `TX_4X4` (index 0), or with `lossless_tx_size` the size of
