@@ -738,6 +738,32 @@ fn looks_drawn<T: ReconSample>(samples: &[T], size: PlaneSize, scale: u32) -> bo
     textured > 0 && drawn * 64 >= textured * SCREEN_SHARE_64
 }
 
+/// The complexity and the least complexity
+/// ([`crate::FramePlanInfo::complexity`]) of `frame` as a key frame of screen
+/// content: one for each 16x16 samples, plus the luma differences between
+/// neighbours, across and down, in 8-bit steps and each at most 16.
+pub(crate) fn key_complexity(frame: &SourceFrame) -> (u64, u64) {
+    let scale = frame.bit_depth().max_sample().count_ones() - 8;
+    match frame.planes() {
+        SourcePlanes::Eight([(luma, width), ..]) => luma_contrast(luma, width, scale),
+        SourcePlanes::Ten([(luma, width), ..]) => luma_contrast(luma, width, scale),
+    }
+}
+
+/// [`key_complexity`] of rows of `width` luma samples of `8 + scale` bits.
+fn luma_contrast<T: ReconSample>(luma: &[T], width: usize, scale: u32) -> (u64, u64) {
+    let contrast = |a: &[T], b: &[T]| -> u64 {
+        let pairs = a.iter().zip(b);
+        pairs
+            .map(|(a, b)| u64::from((a.to_u16().abs_diff(b.to_u16()) >> scale).min(16)))
+            .sum()
+    };
+    let rows = luma.chunks_exact(width);
+    let across: u64 = rows.map(|row| contrast(row, &row[1..])).sum();
+    let least = (luma.len() / 256) as u64;
+    (least + across + contrast(luma, &luma[width..]), least)
+}
+
 #[cfg(test)]
 mod tests {
     use splot_core::annexb::parse_annex_b_obus_partial;

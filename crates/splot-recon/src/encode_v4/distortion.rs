@@ -8,7 +8,7 @@ use splot_core::simd::SimdBackend;
 
 /// 4-tile 8x8 Hadamard SATD using pure L1 ZMM ops (`zmul = 0`) for 8/10-bit blocks
 /// (`width >= 32`, `width % 32 == 0`, `height % 8 == 0`); returns `None` for another shape or
-/// with V4 disabled.
+/// with V4 disabled. The caller must ensure that no sample is above 1023: the lanes are 16-bit.
 #[inline]
 pub fn satd_8x8_block_v4(
     backend: Option<SimdBackend>,

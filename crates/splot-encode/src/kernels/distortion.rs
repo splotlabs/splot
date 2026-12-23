@@ -20,11 +20,12 @@ use super::{BlockDims, fresh_lanes, load_last16};
 /// The first `dims.height()` rows of a strided block, each `dims.width()` wide.
 #[cfg(test)]
 fn rows<T>(samples: &[T], stride: usize, dims: BlockDims) -> impl Iterator<Item = &[T]> {
-    debug_assert!(stride >= dims.width());
+    let (width, height) = (dims.width(), dims.height());
+    assert!(stride >= width && samples.len() >= (height - 1) * stride + width);
     samples
-        .chunks(stride.max(1))
-        .take(dims.height())
-        .map(move |row| &row[..dims.width()])
+        .chunks(stride)
+        .take(height)
+        .map(move |row| &row[..width])
 }
 
 #[cfg(test)]

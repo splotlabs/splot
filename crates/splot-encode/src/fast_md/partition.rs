@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use crate::hme::FrameMotion;
+use crate::intrabc::BvSearch;
 use crate::motion_search::MotionSearch;
 use crate::preset::{FrameKind, PresetContext, PresetParams};
 use crate::rd::Lambda;
@@ -142,7 +143,7 @@ pub(super) fn select_fast_levels(
     fast_md_level: u8,
     motion: Option<&MotionSearch>,
     open_loop: Option<&[Option<Arc<FrameMotion>>]>,
-    (luma, stride, _, _): (&[u16], usize, usize, usize),
+    ((luma, stride, ..), copies): ((&[u16], usize, usize, usize), Option<&BvSearch>),
     rect: Option<(usize, usize, usize)>,
     (lambda, depth, qindex): (Lambda, u32, u32),
     (preset, context): (&PresetParams, PresetContext),
@@ -173,7 +174,7 @@ pub(super) fn select_fast_levels(
     let part_lambda = lambda;
     match select_first_pass_levels(
         open_loop,
-        (luma, stride),
+        ((luma, stride), copies),
         rect,
         (part_lambda, depth),
         (preset, context),
