@@ -367,7 +367,7 @@ impl EncoderInterTile {
         PlacedWarp(placed): &PlacedWarp,
         workspace: &mut CurrentFrameWorkspace<u16>,
     ) -> Result<()> {
-        prediction::reconstruct_pure_inter_block_u16(
+        CodecSample::predict_inter_block(
             backend,
             &mut CurrentFrameSurface::Frame(workspace),
             placed,
