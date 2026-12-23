@@ -1449,7 +1449,9 @@ struct FastPartitionCoder<'a, 'b> {
 
 impl FastPartitionCoder<'_, '_> {
     /// Saves the start of the leaf `node`; only its partition symbols come
-    /// between `before`, the live save of the node, and this one.
+    /// between `before`, the live save of the node, and this one. The shortlist
+    /// comes later: it writes samples of the block and enters the vector banks
+    /// of its superblock.
     fn save_leaf_start(
         &mut self,
         node: PartitionNode,
@@ -1667,8 +1669,6 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
         let (rd_cost, choice, end) = if self.inputs.level == 1 {
             let (lw, lh) = leaf.dimensions()?;
             let area = (lw * lh) as u64;
-            // Before the shortlist, which writes samples of the block and enters
-            // the vector banks of its superblock.
             let start = self.save_leaf_start(node, before)?;
             let (shortlist, count) = staged::choose_leaf_shortlist(
                 self.syntax,
