@@ -303,14 +303,12 @@ fn unit_scale_sums(
     (off, errors, width): (&DecodedFrame<u16>, &[i16], usize),
     (shift, max): (u32, u16),
 ) -> Result<Vec<[u64; 5]>> {
-    let (Some((original, source_stride, size)), Some(lr)) =
-        (source.views()[0], off.plane(PlaneId::Y))
-    else {
+    let (Some(source), Some(lr)) = (source.views()[0], off.plane(PlaneId::Y)) else {
         return Err(Error::Unsupported {
             what: "a GDF frame without luma",
         });
     };
-    let stride = lr.stride_samples();
+    let (stride, size) = (lr.stride_samples(), source.visible_size());
     let (block, cols) = grid.map_or((usize::MAX, 1), |grid| (grid.block_size, grid.cols));
     let mut sums = vec![[0u64; 5]; grid.map_or(1, |grid| grid.rows * grid.cols)];
     for y in 0..size.height() {
@@ -324,7 +322,7 @@ fn unit_scale_sums(
             let rows = (
                 lr.samples().get(y * stride + left..y * stride + right),
                 errors.get(y * width + left..y * width + right),
-                original.get(y * source_stride + left..y * source_stride + right),
+                source.row(y).get(left..right),
             );
             let (Some(lr), Some(err), Some(src)) = rows else {
                 return Err(Error::Unsupported {
@@ -353,7 +351,7 @@ fn unit_deltas(
         return Ok(vec![delta((0, 0, usize::MAX, usize::MAX))]);
     };
     let mut deltas = vec![0i64; grid.rows * grid.cols];
-    for y in 0..source.2.height() {
+    for y in 0..source.height() {
         let row = grid.unit_row(core, y, height).map_err(coding("gdf grid"))?;
         for col in 0..grid.cols {
             deltas[row * grid.cols + col] += delta((col * grid.block_size, y, grid.block_size, 1));

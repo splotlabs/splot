@@ -809,7 +809,8 @@ fn unit_row_stats(
                 usize::from(format.subsampling_y()),
             )
         };
-        let (source, source_stride, size) = input.source.views()[plane].ok_or_else(missing)?;
+        let source = input.source.views()[plane].ok_or_else(missing)?;
+        let size = source.visible_size();
         let filtered = input.filtered.plane(id).ok_or_else(missing)?;
         let unit_x = |col: usize| ((col << grid.luma_size_log2) >> sub_x).min(size.width());
         let top = (row << grid.luma_size_log2) >> sub_y;
@@ -845,7 +846,7 @@ fn unit_row_stats(
             }
             let stride = filtered.stride_samples();
             let (Some(source_row), Some(filtered_row)) = (
-                source.get(y * source_stride..y * source_stride + size.width()),
+                source.readable_row(y),
                 filtered
                     .samples()
                     .get(y * stride..y * stride + size.width()),

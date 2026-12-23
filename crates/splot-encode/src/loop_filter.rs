@@ -31,10 +31,9 @@ use splot_core::headers::frame::{
 };
 use splot_core::headers::sequence::{CdefOnSkipTxfm, SequenceHeader, SuperblockSize};
 use splot_parallel::WorkerPool;
-use splot_recon::{DecodedFrame, Plane, PlaneId, PlaneSize};
+use splot_recon::{DecodedFrame, Plane, PlaneId, PlaneSize, PlaneSlice};
 
 use crate::error::{Error, Result};
-use crate::frame::PlaneView;
 use crate::intra_frame::map_tiles;
 use crate::kernels::kernels;
 use crate::padded_source::PaddedSource;
@@ -578,8 +577,7 @@ pub(crate) fn finish_frame(
     let luma = recon.coded_luma_size();
     let (cdef_rows, cdef_cols) =
         cdef_unit_grid((luma.height().div_ceil(4), luma.width().div_ceil(4)));
-    let (.., size) = source.views()[0].ok_or(Error::ReconSizeMismatch)?;
-    let context = frame_preset_context(&pass.core, refs, size, qindex);
+    let context = frame_preset_context(&pass.core, refs, luma, qindex);
     let fast_level = preset.fast_filter_search.at(context);
     #[cfg(test)]
     let trial_counts = ACTIVE_TRIAL_COUNTS.with(|slot| slot.borrow().clone());
@@ -1552,14 +1550,14 @@ impl Search<'_> {
 /// SSE of each visible plane of `frame` against `source`, which must have the
 /// same planes and sizes.
 pub(crate) fn frame_sse(
-    source: [Option<PlaneView<'_>>; 3],
+    source: [Option<PlaneSlice<'_>>; 3],
     frame: &DecodedFrame<u16>,
 ) -> Result<[u64; 3]> {
     let mut sse = [0; 3];
     let planes = [PlaneId::Y, PlaneId::U, PlaneId::V].map(|id| frame.plane(id));
     for (sse, pair) in sse.iter_mut().zip(source.into_iter().zip(planes)) {
         match pair {
-            (Some(source), Some(plane)) if source.2 == plane.visible_size() => {
+            (Some(source), Some(plane)) if source.visible_size() == plane.visible_size() => {
                 *sse = plane_sse(source, plane, (0, 0, usize::MAX, usize::MAX));
             }
             (None, None) => {}
@@ -1572,12 +1570,12 @@ pub(crate) fn frame_sse(
 /// SSE of `plane` against `source` over the visible part of
 /// `(left, top, width, height)`.
 fn plane_sse(
-    (source, source_stride, size): PlaneView<'_>,
+    source: PlaneSlice<'_>,
     plane: &Plane<u16>,
     (left, top, width, height): (usize, usize, usize, usize),
 ) -> u64 {
-    let right = left.saturating_add(width).min(size.width());
-    let bottom = top.saturating_add(height).min(size.height());
+    let right = left.saturating_add(width).min(source.width());
+    let bottom = top.saturating_add(height).min(source.height());
     let stride = plane.stride_samples();
     let kernels = kernels();
     (top..bottom)
@@ -1585,7 +1583,7 @@ fn plane_sse(
             let coded = plane
                 .samples()
                 .get(row * stride + left..row * stride + right);
-            let original = source.get(row * source_stride + left..row * source_stride + right);
+            let original = source.row(row).get(left..right);
             kernels.sse_row(coded.unwrap_or(&[]), original.unwrap_or(&[]))
         })
         .sum()

@@ -4,13 +4,10 @@
 //! Owned source frames: three tightly packed `u16` planes for every bit depth;
 //! the chroma planes of a monochrome frame are empty.
 
-use splot_recon::{BitDepth, DecodedFrame, Plane, PlaneId, PlaneSize, ReconSample};
+use splot_recon::{BitDepth, DecodedFrame, Plane, PlaneId, PlaneSize, PlaneSlice, ReconSample};
 
 use crate::config::Config;
 use crate::error::{Error, Result};
-
-/// The samples of a source plane, their stride and the visible size.
-pub(crate) type PlaneView<'a> = (&'a [u16], usize, PlaneSize);
 
 /// One input frame. Its plane sizes and bit depth come from the [`Config`] it was
 /// built for, and every sample is in range for that bit depth.
@@ -190,10 +187,10 @@ impl SourceFrame {
     }
 
     /// The view of each plane the frame has.
-    pub(crate) fn views(&self) -> [Option<PlaneView<'_>>; 3] {
+    pub(crate) fn views(&self) -> [Option<PlaneSlice<'_>>; 3] {
         core::array::from_fn(|p| {
             let size = *self.plane_sizes().get(p)?;
-            Some((self.planes[p].as_slice(), size.width(), size))
+            PlaneSlice::from_contiguous(&self.planes[p], size.width(), size.height()).ok()
         })
     }
 

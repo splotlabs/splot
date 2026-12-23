@@ -5,10 +5,10 @@
 //! frame coding, mode decision, motion search, and palette search.
 
 use crate::encoder_syntax::{TransformBlock, tx_log2};
-use crate::frame::{PlaneView, SourceFrame};
+use crate::frame::SourceFrame;
 use crate::kernels::{BlockDims, kernels};
 use crate::tile_writer::TileWriterError;
-use splot_recon::{PixelFormat, PlaneSize};
+use splot_recon::{PixelFormat, PlaneSize, PlaneSlice};
 
 /// Source planes extended by edge replication to cover every coded block;
 /// the chroma planes of a monochrome source stay empty.
@@ -66,9 +66,16 @@ impl PaddedSource {
     }
 
     /// The view of each plane the source has.
-    pub(crate) fn views(&self) -> [Option<PlaneView<'_>>; 3] {
+    pub(crate) fn views(&self) -> [Option<PlaneSlice<'_>>; 3] {
         core::array::from_fn(|p| {
-            Some((self.planes[p].as_slice(), self.strides[p], self.visible[p]?))
+            let size = self.visible[p]?;
+            PlaneSlice::from_strided(
+                &self.planes[p],
+                self.strides[p],
+                size.width(),
+                size.height(),
+            )
+            .ok()
         })
     }
 
