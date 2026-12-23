@@ -7,9 +7,6 @@ use super::{IntraTileSyntax, Result, TransformBlock, TxType};
 use fearless_simd::{SimdBase as _, SimdInt as _, i32x8, u32x8};
 use splot_core::coefficient::{COEFF_BASE_RANGE, NUM_BASE_LEVELS};
 
-/// Nonzero levels after scan index 0 that hide a parity (§ 5.20.7.27).
-const PHTHRESH: u32 = 4;
-
 /// A luma block that may hide the parity of its scan index 0 level
 /// (`parityHiding` of § 5.20.7.27).
 #[derive(Clone, Copy, Debug)]
@@ -31,6 +28,7 @@ impl IntraTileSyntax {
 }
 
 impl ParityHiding {
+    pub(crate) const MIN_AC: u32 = 4;
     pub(crate) const MAX_AC: u32 = NUM_BASE_LEVELS + COEFF_BASE_RANGE + 1;
 
     /// `Some(sumAbs1)` when the row-major adjusted `levels` make the block
@@ -59,7 +57,7 @@ impl ParityHiding {
             }
             (count.reduce_sum(), sum.reduce_sum())
         });
-        Ok((nonzero - dc.min(1) >= PHTHRESH).then_some((sum - dc.min(Self::MAX_AC)) & 1))
+        Ok((nonzero - dc.min(1) >= Self::MIN_AC).then_some((sum - dc.min(Self::MAX_AC)) & 1))
     }
 
     /// Whether `levels` keep the rule: they hide no parity, or the one their

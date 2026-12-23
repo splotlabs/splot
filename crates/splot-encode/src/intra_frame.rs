@@ -2122,9 +2122,12 @@ impl SourceResidualCoder<'_> {
         cctx: Option<()>,
     ) -> core::result::Result<u128, TileWriterError> {
         let u_eob = eob(u, levels[0])?;
-        let distortion = if let Some(()) = cctx {
+        let (distortion, v_eob) = if let Some(()) = cctx {
             let recon = syntax.cctx_reconstruction([u, v], predictions, levels)?;
-            self.source.sse(u, &recon[0])? + self.source.sse(v, &recon[1])?
+            (
+                self.source.sse(u, &recon[0])? + self.source.sse(v, &recon[1])?,
+                None,
+            )
         } else {
             let eobs = [u_eob, eob(v, levels[1])?];
             let mut distortion = 0;
@@ -2143,11 +2146,11 @@ impl SourceResidualCoder<'_> {
                     distortion += self.source.sse(tx, &self.recon.recon)?;
                 }
             }
-            distortion
+            (distortion, Some(eobs[1]))
         };
         let mut sink = RateSink::frozen();
-        let rate = block_rate(syntax, &mut sink, u, levels[0], false)?
-            + block_rate(syntax, &mut sink, v, levels[1], u_eob != 0)?;
+        let rate = block_rate(syntax, &mut sink, u, levels[0], false, Some(u_eob))?
+            + block_rate(syntax, &mut sink, v, levels[1], u_eob != 0, v_eob)?;
         let (sx, sy) = self.source.subsampling();
         let lambda = Lambda::for_chroma(self.lambda, self.preset.chroma_lambda_pct, sx, sy);
         Ok(RdCost { distortion, rate }.cost(lambda))
@@ -2166,8 +2169,6 @@ impl SourceResidualCoder<'_> {
         if !self.lossless {
             return self.quantize_into(syntax, tx, blocks, coeffs, dequant, out);
         }
-        dequant.clear();
-        dequant.extend(coeffs.iter().map(|&c| c * 8));
         out.clear();
         out.extend_from_slice(coeffs);
         Ok(())
@@ -2204,77 +2205,60 @@ impl SourceResidualCoder<'_> {
         let rounding_q8 = self
             .fast_zero_cache
             .rounding_q8(syntax.leaf_is_inter(), self.qindex);
-        let mut levels = core::mem::take(&mut self.levels_buf);
+        let lambda_q8 = if use_tcq || use_rdoq || parity.is_some() {
+            self.coeff_lambda_q8(tx)?
+        } else {
+            0
+        };
+        let levels = &mut self.levels_buf;
         if levels.len() < len {
             levels.resize(len, 0);
         }
-        let levels_slice = &mut levels[..len];
-        if parity.is_none() && !use_tcq && !use_rdoq {
-            let quantizer = block.quantizer(rounding_q8).map_err(kernel)?;
-            let nz = kernels()
-                .quantize_levels(&quantizer, coeffs, levels_slice)
-                .map_err(kernel)?;
-            out.clear();
-            if nz > 0 {
-                core::mem::swap(out, &mut levels);
-                out.truncate(len);
-            }
-            self.levels_buf = levels;
-            return Ok(());
-        }
-        let mut fast_zero = false;
-        let lambda_q8 = self.coeff_lambda_q8(tx)?;
+        let dst = &mut levels[..len];
         let (rows, trellis) = &mut self.rates;
-        if use_tcq {
+        let span = if use_tcq || use_rdoq {
             let mut rates = CdfCoeffRates::new(syntax, tx, rows);
-            levels_slice.fill(0);
-            tcq(
-                kernels(),
-                &block,
-                coeffs,
-                (&mut rates, trellis),
-                lambda_q8 * TCQ_LAMBDA_PERCENT / 100,
-                levels_slice,
-            )
-            .map_err(kernel)?;
-        } else if use_rdoq {
-            let mut rates = CdfCoeffRates::new(syntax, tx, rows);
-            levels_slice.fill(0);
-            rdoq(
-                kernels(),
-                &block,
-                coeffs,
-                &mut rates,
-                lambda_q8,
-                levels_slice,
-                dequant,
-            )
-            .map_err(kernel)?;
+            if use_tcq {
+                tcq(
+                    kernels(),
+                    &block,
+                    coeffs,
+                    (&mut rates, trellis),
+                    lambda_q8 * TCQ_LAMBDA_PERCENT / 100,
+                    dst,
+                )
+            } else {
+                rdoq(
+                    kernels(),
+                    &block,
+                    coeffs,
+                    &mut rates,
+                    lambda_q8,
+                    dst,
+                    dequant,
+                )
+            }
         } else {
             let quantizer = block.quantizer(rounding_q8).map_err(kernel)?;
-            fast_zero = kernels()
-                .quantize(&quantizer, coeffs, levels_slice, dequant)
-                .map_err(kernel)?
-                == 0;
+            kernels().quantize_levels(&quantizer, coeffs, dst)
         }
-        if parity.is_some() {
+        .map_err(kernel)?;
+        if span >= ParityHiding::MIN_AC as usize && parity.is_some() {
             let mut rate_owner =
                 (!self.candidate && !self.trial).then(|| CdfCoeffRates::new(syntax, tx, rows));
             hide(
                 parity,
                 (&block, coeffs, lambda_q8),
                 rate_owner.as_mut(),
-                (levels_slice, dequant),
+                (dst, dequant),
             )?;
-            fast_zero = false;
         }
-        out.clear();
-        if !fast_zero
-            && ((!use_tcq && !use_rdoq && parity.is_none()) || levels_slice.iter().any(|&v| v != 0))
-        {
-            out.extend_from_slice(levels_slice);
+        if span != 0 {
+            core::mem::swap(out, levels);
+            out.truncate(len);
+        } else {
+            out.clear();
         }
-        self.levels_buf = levels;
         Ok(())
     }
 

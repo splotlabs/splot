@@ -895,8 +895,8 @@ fn superblock_search_is_deterministic_and_rolls_back() {
         config.chroma = chroma;
         let source = synthetic_frame(&config, 5);
         let frame = IntraFrameCoder::new(&config).unwrap();
-        let tx =
-            tx_choice::key_frame_tx_params(&frame.preset, crate::preset::PresetContext::default());
+        let params = &frame.preset;
+        let tx = tx_choice::key_frame_tx_params(params, crate::preset::PresetContext::default());
         let header = FrameFilterParams::default();
         let core =
             build_key_frame_header(&frame.sequence, 90, 0, &header, tx, &FrameTiles::default())
@@ -907,19 +907,19 @@ fn superblock_search_is_deterministic_and_rolls_back() {
         let sb = writer.syntax().superblock_size4() * 4;
         let padded = PaddedSource::new(&source, frame.chroma, mi_cols * 4 + sb, mi_rows * 4 + sb);
         let lambda = Lambda::from_qindex(90, config.bit_depth).unwrap();
-        let mut coder =
-            SourceResidualCoder::new(&padded, 90, config.bit_depth, &frame.preset, lambda);
-        let mut search = || {
+        let mut coder = SourceResidualCoder::new(&padded, 90, config.bit_depth, params, lambda);
+        let mut search = |coder: &mut SourceResidualCoder<'_>| {
             writer
                 .search_superblock(|syntax, root| {
-                    let mut trial =
-                        TrialCoder::new(syntax, &mut coder, &frame.preset, lambda, None);
-                    search_partition(&mut trial, root, &frame.preset, lambda)
+                    let mut trial = TrialCoder::new(syntax, coder, params, lambda, None);
+                    search_partition(&mut trial, root, params, lambda)
                 })
                 .unwrap()
         };
-        let first = search();
-        assert_eq!(first, search(), "preset {preset} {chroma:?}");
+        let first = search(&mut coder);
+        assert_eq!(first, search(&mut coder), "preset {preset} {chroma:?}");
+        coder.levels_buf = vec![i32::MAX; 1024];
+        assert_eq!(first, search(&mut coder), "preset {preset} {chroma:?}");
         assert!(
             matches!(
                 first.0,
