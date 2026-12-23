@@ -4,6 +4,8 @@
 //! The Wiener-NS normal equations read the § 7.20.2 source samples of the
 //! decoder's restoration.
 
+use std::ops::Range;
+
 use crate::headers::{
     EncoderStreamParams, EncoderToolFlags, FrameTiles, KeyFrameTxParams,
     build_encoder_sequence_header, build_key_frame_header,
@@ -11,7 +13,7 @@ use crate::headers::{
 use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
 use splot_recon::{
     BitDepth, CurrentFrameWorkspace, DecodedFrameInfo, OutputIndex, PixelFormat, PlaneRect,
-    PlaneSize,
+    PlaneSize, WIENER_NS_CONFIG_UV, WIENER_NS_CONFIG_Y_PAIRS,
 };
 
 use std::collections::BTreeMap;

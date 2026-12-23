@@ -279,6 +279,7 @@ pub(crate) fn code_tile_single_pass(tile: SinglePassTile<'_>) -> Result<CodedTil
                             bru_mode: None,
                         },
                         target,
+                        None,
                     ),
                     &mut coder,
                     inputs.row_refs,
