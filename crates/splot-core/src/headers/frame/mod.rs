@@ -37,9 +37,9 @@ pub use get_ref_frames::{
 };
 pub use global_motion::{
     GlobalMotionInput, GlobalMotionParams, GlobalMotionRef, GlobalMotionReferenceState,
-    GlobalMotionStop, GmType, REFS_PER_FRAME, SavedGlobalMotionOrderHints, SavedGlobalMotionParams,
-    decode_signed_subexp_with_ref, decode_subexp, decode_unsigned_subexp_with_ref,
-    inverse_recenter, parse_global_motion_params, read_global_param, scale_warp_model,
+    GlobalMotionStop, GmType, REFS_PER_FRAME, SavedGlobalMotion, decode_signed_subexp_with_ref,
+    decode_subexp, decode_unsigned_subexp_with_ref, inverse_recenter, parse_global_motion_params,
+    read_global_param, scale_warp_model,
 };
 pub use info::{
     FrameHeaderCore, FrameHeaderParseInput, FrameHeaderParseStatus, FrameType, SefTrailingBits,
