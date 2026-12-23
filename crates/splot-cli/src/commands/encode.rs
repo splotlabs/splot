@@ -79,7 +79,7 @@ pub(crate) struct EncodeArgs {
     /// Fast decode: 64x64 superblocks, no Wiener-NS or GDF, and at most two CDEF strength sets, before `--preset-set`; off by default.
     #[arg(long)]
     fast_decode: bool,
-    /// Multi-frame header: each key frame codes a multi-frame header OBU, and every frame header refers to it instead of the sequence header; off by default.
+    /// Write a multi-frame header OBU at each random access point. Each frame header refers to it. Off by default.
     #[arg(long)]
     multi_frame_header: bool,
     /// Single picture: codes the first input frame as a still picture (`single_picture_header_flag = 1`) and reads no other frame.
@@ -94,7 +94,7 @@ pub(crate) struct EncodeArgs {
     /// Extended layer id (`obu_xlayer_id`, `0..=30`): `0` (default) omits the OBU header extension on base-layer OBUs; `1..=30` tags every coded extended-layer OBU with the 2-byte extension header.
     #[arg(long, value_name = "N", default_value_t = 0)]
     extended_layer: u8,
-    /// Single-stream atlas segment OBU: emit a global (`obu_xlayer_id = 31`) `SINGLE_ATLAS` `OBU_ATLAS_SEGMENT` in each key-frame temporal unit; off by default.
+    /// Write a global (`obu_xlayer_id = 31`) `SINGLE_ATLAS` `OBU_ATLAS_SEGMENT` at each random access point. Off by default.
     #[arg(long)]
     atlas: bool,
     /// Worker-thread policy: `auto` (default), a positive integer, or `0` (alias for auto).
@@ -199,7 +199,7 @@ pub(crate) struct EncodeArgs {
     /// Every output frame carries a temporal point info metadata OBU: its presentation time in frames since the last key frame; a key frame or a leading frame counts from the key frame before. Needs `--timing-info`.
     #[arg(long)]
     temporal_point_info: bool,
-    /// Every output frame carries a scan type metadata OBU: a progressive frame, not a duplicate. Every key frame then writes a content interpretation OBU.
+    /// Mark each output frame as progressive and unique in a scan type metadata OBU. Write a content interpretation OBU at each random access point.
     #[arg(long)]
     scan_type_info: bool,
     /// Banding hints file: the bytes of one metadata_banding_hints() (AV2 § 5.17.8), padded to a byte. Every output frame carries it in a banding hints metadata OBU. The encoder does not detect banding.
