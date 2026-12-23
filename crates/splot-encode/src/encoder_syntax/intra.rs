@@ -43,9 +43,7 @@ use splot_decode::codec_shared::tile::block_context::{BlockCtx, FrameTileCtx};
 use splot_decode::codec_shared::tile_payload::block_decoded_state::TileBlockDecodedState;
 use splot_decode::codec_shared::tile_payload::cdf::TileCdfSelector;
 use splot_decode::codec_shared::tile_payload::cdf::block_context::{
-    IntraJointMode, MODE_INDEX_COUNT, ModeIndex, MrlSelection, get_intra_uv_mode_set,
-    reconstruct_y_mode_top_left, reconstruct_y_mode_with_neighbours, resolve_chroma_mode,
-    uv_mode_ctx,
+    IntraJointMode, MODE_INDEX_COUNT, MrlSelection, chroma_mode_symbol, uv_mode_ctx,
 };
 use splot_decode::codec_shared::tile_payload::general_intra_block::{
     CFL_EXPLICIT, CHROMA_MODE_COUNT, CflMultiDirection, CflParams, FIRST_MODE_COUNT,
@@ -112,6 +110,11 @@ impl IntraModes {
         dip: None,
         palette: None,
     };
+
+    fn joint_mode(&self) -> Result<IntraJointMode> {
+        IntraJointMode::from_y_mode(self.y_mode, self.angle_delta)
+            .ok_or(EncoderSyntaxError::Unsupported("luma mode and angle delta"))
+    }
 }
 
 /// `mrl_index` and `mrl_sec_index` (§ 5.20.5.5): the reference line a
@@ -269,20 +272,6 @@ impl IntraTools {
                 .unwrap_or(ZERO_QUANTIZER_DELTAS),
         })
     }
-}
-
-#[derive(Default)]
-struct YModeSlot {
-    key: Option<(bool, [IntraJointMode; 2], usize, usize)>,
-    entries: Vec<(IntraMode, i8, usize, IntraJointMode)>,
-}
-
-/// The luma modes of every § 5.20.5.5 mode index under recent neighbour contexts:
-/// `(top-left, neighbour joint modes, n4w, n4h)`.
-#[derive(Default)]
-pub(super) struct YModeTable {
-    slots: [YModeSlot; 8],
-    clock: usize,
 }
 
 /// One leaf planned for prediction and reconstruction.
@@ -500,8 +489,12 @@ impl IntraTileSyntax {
         modes: IntraModes,
         symbols: &mut impl SymbolSink,
     ) -> Result<()> {
-        let (mode_idx, _) = self.y_mode_index(leaf, modes)?;
-        let ctx = self.y_mode_ctx(leaf);
+        let neighbours = self.intra_neighbours(leaf);
+        let ctx = neighbours.y_mode_index_ctx();
+        let (w, h) = leaf_size4(leaf);
+        let mode_idx = modes
+            .joint_mode()?
+            .y_mode_index(neighbours.joint_modes(), w, h);
         let dpcm = self.tools.lossless && self.write_use_dpcm_y(symbols)?;
         if dpcm {
             self.write_dpcm_mode_y(symbols)?;
@@ -531,7 +524,7 @@ impl IntraTileSyntax {
         }
         if self.fsc_allowed(leaf) {
             let ctx = if !self.inter_frame() || !leaf.frontier.is_mixed_region() {
-                self.intra_neighbours(leaf).fsc_mode_ctx()
+                neighbours.fsc_mode_ctx()
             } else {
                 INTER_FSC_MODE_CONTEXT
             };
@@ -546,7 +539,6 @@ impl IntraTileSyntax {
         }
         self.mrl_selection(modes)?;
         if self.tools.enable_mrls && modes.y_mode.is_directional() {
-            let neighbours = self.intra_neighbours(leaf);
             let ctx = neighbours.mrl_index_ctx();
             self.put(
                 symbols,
@@ -584,7 +576,7 @@ impl IntraTileSyntax {
         }
         match modes.uv_mode {
             ChromaMode::Intra(uv_mode) => {
-                let symbol = usize::from(uv_mode_symbol(modes.y_mode, uv_mode)?);
+                let symbol = usize::from(chroma_mode_symbol(modes.y_mode, uv_mode).0);
                 let last = usize::from(CHROMA_MODE_COUNT - 1);
                 let ctx = uv_mode_ctx(modes.y_mode);
                 self.put(
@@ -633,7 +625,7 @@ impl IntraTileSyntax {
         self.plan_cctx(leaf);
         self.fsc_leaf = modes.fsc;
         let (block_ctx, _) = self.block_ctx(leaf);
-        let (_, joint) = self.y_mode_index(leaf, modes)?;
+        let joint = modes.joint_mode()?;
         let palette = self.plan_palette(leaf, modes)?;
         let mrl = self.mrl_selection(modes)?;
         let mut block_modes = block_modes(leaf, modes, joint, mrl, palette.map(|p| p.palette))?;
@@ -1039,7 +1031,7 @@ impl IntraTileSyntax {
     /// Returns [`EncoderSyntaxError`] for an invalid geometry or mode.
     pub fn publish_intra_leaf(&mut self, leaf: &LeafBlock, modes: IntraModes) -> Result<()> {
         let modes = part_modes(leaf, modes)?;
-        let (_, mut joint) = self.y_mode_index(leaf, modes)?;
+        let mut joint = modes.joint_mode()?;
         let mrl = self.mrl_selection(modes)?;
         let palette = modes
             .palette
@@ -1282,52 +1274,6 @@ impl IntraTileSyntax {
             .map_err(|_| EncoderSyntaxError::Unsupported("MRL index"))
     }
 
-    /// The § 5.20.5.5 mode index that codes the luma modes of `modes` in `leaf`,
-    /// found by running the decoder's list derivation over every index once
-    /// per neighbour context.
-    fn y_mode_index(
-        &mut self,
-        leaf: &LeafBlock,
-        modes: IntraModes,
-    ) -> Result<(usize, IntraJointMode)> {
-        let (n4w, n4h) = leaf_size4(leaf);
-        let top_left = self.y_mode_ctx(leaf) == 0;
-        let neighbours = self.intra_neighbours(leaf).joint_modes();
-        let key = (top_left, neighbours, n4w, n4h);
-        let table = &mut self.y_mode_table;
-        let idx = if let Some(hit) = table.slots.iter().position(|s| s.key == Some(key)) {
-            hit
-        } else {
-            let slot = table.clock & 7;
-            table.clock = table.clock.wrapping_add(1);
-            let entry = &mut table.slots[slot];
-            entry.entries.clear();
-            for index in (0..).map_while(|value| ModeIndex::try_new(value).ok()) {
-                let decoded = if top_left {
-                    reconstruct_y_mode_top_left(index)
-                } else {
-                    reconstruct_y_mode_with_neighbours(index, neighbours, n4w, n4h)
-                };
-                if let Ok(decoded) = decoded {
-                    entry.entries.push((
-                        decoded.y_mode,
-                        decoded.angle_delta_y,
-                        index.value(),
-                        decoded.intra_joint_mode,
-                    ));
-                }
-            }
-            entry.key = Some(key);
-            slot
-        };
-        table.slots[idx]
-            .entries
-            .iter()
-            .find(|&&(y_mode, delta, ..)| y_mode == modes.y_mode && delta == modes.angle_delta)
-            .map(|&(.., index, joint)| (index, joint))
-            .ok_or(EncoderSyntaxError::Unsupported("luma mode and angle delta"))
-    }
-
     pub(super) fn block_ctx(&self, leaf: &LeafBlock) -> (BlockCtx, Option<(usize, usize)>) {
         let (mi_rows, mi_cols) = self.mi_dimensions();
         let frame = FrameTileCtx::new(mi_cols, mi_rows, self.tools.bit_depth, self.chroma)
@@ -1434,16 +1380,11 @@ fn block_modes(
         return Ok(GeneralIntraBlockModes::luma_only(luma).with_palette_y(palette));
     }
     let chroma = match modes.uv_mode {
-        ChromaMode::Intra(uv_mode) => {
-            let symbol = uv_mode_symbol(modes.y_mode, uv_mode)?;
-            let (coeff_uv_mode, mode) = resolve_chroma_mode(modes.y_mode, symbol)
-                .ok_or(EncoderSyntaxError::Unsupported("chroma mode"))?;
-            GeneralIntraChromaBlockMode::Prediction {
-                mode,
-                coeff_uv_mode,
-                dpcm: None,
-            }
-        }
+        ChromaMode::Intra(uv_mode) => GeneralIntraChromaBlockMode::Prediction {
+            mode: chroma_mode_symbol(modes.y_mode, uv_mode).1,
+            coeff_uv_mode: uv_mode as u8,
+            dpcm: None,
+        },
         ChromaMode::Cfl { alpha_u, alpha_v } => {
             GeneralIntraChromaBlockMode::Cfl(CflParams::Explicit { alpha_u, alpha_v })
         }
@@ -1456,14 +1397,6 @@ fn block_modes(
     Ok(GeneralIntraBlockModes::from_luma_chroma_palette(
         luma, chroma, palette,
     ))
-}
-
-/// The `uv_mode` symbol whose § 5.20.5.6 `get_intra_uv_mode_set` value is `uv_mode`.
-fn uv_mode_symbol(y_mode: IntraMode, uv_mode: IntraMode) -> Result<u8> {
-    (0u8..)
-        .map_while(|symbol| get_intra_uv_mode_set(y_mode, symbol).map(|mode| (symbol, mode)))
-        .find_map(|(symbol, mode)| (mode == uv_mode as u8).then_some(symbol))
-        .ok_or(EncoderSyntaxError::Unsupported("chroma mode"))
 }
 
 /// Stack-allocated luma intra border samples for fast mode scoring without
