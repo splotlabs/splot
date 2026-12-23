@@ -393,7 +393,7 @@ impl IntraTileSyntax {
             sdp: self.sdp,
             region: Rc::clone(&start.region),
             #[cfg(debug_assertions)]
-            check: self.check_state(&start.region.rows, &start.region.cols),
+            check: self.check_state(&start.region.rows, &start.region.cols)?,
         })
     }
 
@@ -425,10 +425,8 @@ impl IntraTileSyntax {
         self.inter_restore(&region.inter);
         self.restore_segment(region.segment);
         #[cfg(debug_assertions)]
-        if snapshot
-            .check
-            .as_ref()
-            .is_some_and(|whole| **whole != self.whole_state(&region.rows, &region.cols))
+        if let Some(whole) = &snapshot.check
+            && **whole != self.whole_state(&region.rows, &region.cols)?
         {
             return Err(EncoderSyntaxError::Rule {
                 stage: "rollback",
@@ -473,7 +471,7 @@ impl IntraTileSyntax {
         let area = cell_area(&rows, &cols, 0);
         self.samples.save(area, &mut buffers.samples)?;
         #[cfg(debug_assertions)]
-        let check = self.check_state(&rows, &cols);
+        let check = self.check_state(&rows, &cols)?;
         let all = self.mi_sizes.palettes_mut();
         let palettes = since.map_or(all.len(), |start| start.region.palettes.min(all.len()));
         buffers.palettes.extend_from_slice(&all[palettes..]);
@@ -549,17 +547,22 @@ impl IntraTileSyntax {
 
     /// The state that a sampled snapshot compares after its rollback.
     #[cfg(debug_assertions)]
-    fn check_state(&mut self, rows: &Range<usize>, cols: &Range<usize>) -> Option<Box<WholeState>> {
+    fn check_state(
+        &mut self,
+        rows: &Range<usize>,
+        cols: &Range<usize>,
+    ) -> Result<Option<Box<WholeState>>> {
         let sampled = self.journal.sample();
-        sampled.then(|| Box::new(self.whole_state(rows, cols)))
+        let state = sampled.then(|| self.whole_state(rows, cols).map(Box::new));
+        state.transpose()
     }
 
     #[cfg(debug_assertions)]
-    fn whole_state(&self, rows: &Range<usize>, cols: &Range<usize>) -> WholeState {
+    fn whole_state(&self, rows: &Range<usize>, cols: &Range<usize>) -> Result<WholeState> {
         let mut samples = SavedSamples::default();
         let area = cell_area(rows, cols, CHECK_MARGIN);
-        let _ = self.samples.save(area, &mut samples);
-        WholeState {
+        self.samples.save(area, &mut samples)?;
+        Ok(WholeState {
             samples,
             cdfs: self.cdfs.clone(),
             coeff: self.coeff.clone(),
@@ -583,7 +586,7 @@ impl IntraTileSyntax {
                 .inter
                 .as_ref()
                 .and_then(|inter| inter.tile.intrabc_debug_state()),
-        }
+        })
     }
 }
 
