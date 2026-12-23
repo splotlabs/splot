@@ -16,7 +16,7 @@ use fearless_simd::{SimdInto as _, u16x8};
 use splot_recon::ReconSample;
 
 use super::BlockDims;
-use super::distortion::{load4x4, load8x2};
+use super::distortion::{load4x4, load8x2, rows4x4};
 
 /// Rounded element-wise average `((a + b + 1) >> 1)` of two contiguous
 /// `dims` blocks into `dst`.
@@ -88,8 +88,8 @@ fn tap_packs<S: Simd, A: ReconSample, B: ReconSample, const TAPS: usize>(
         4 => {
             for y in (0..height).step_by(4) {
                 let (a, b) = rows(y, 4);
-                let b = taps.map(|tap| load4x4(simd, &b[tap..], sb));
-                visit(load4x4(simd, a, sa), blend(b));
+                let b = taps.map(|tap| load4x4(simd, rows4x4(&b[tap..], sb)));
+                visit(load4x4(simd, rows4x4(a, sa)), blend(b));
             }
         }
         8 => {

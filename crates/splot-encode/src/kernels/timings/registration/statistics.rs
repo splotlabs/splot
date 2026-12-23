@@ -13,7 +13,11 @@ pub(super) fn register(depth: BitDepth, source: &[u16], prediction: &[u16]) {
         BitDepth::Ten => temporal_rows(depth, &source[..256]),
     }
     let (reference, center) = (samples(256, depth, 17), samples(256, depth, 72));
-    restoration(depth, &source[..256], &reference, &center);
+    let rows = [&source[..256], &reference, &center];
+    match depth {
+        BitDepth::Eight => restoration(depth, rows.map(bytes).each_ref().map(Vec::as_slice)),
+        BitDepth::Ten => restoration(depth, rows),
+    }
 }
 
 fn temporal(depth: BitDepth, source: &[u16], prediction: &[u16]) {
@@ -162,8 +166,8 @@ fn temporal_rows<T: ReconSample + PartialEq + Debug>(depth: BitDepth, source: &[
     }
 }
 
-fn restoration(depth: BitDepth, source: &[u16], reference: &[u16], center: &[u16]) {
-    let flat = [depth.max_sample() / 2; 17];
+fn restoration<T: ReconSample>(depth: BitDepth, [source, reference, center]: [&[T]; 3]) {
+    let flat = [source[0]; 17];
     let bits = u32::from(depth.bits());
     for (width, suffix, sparse) in [
         (256, "", false),
@@ -188,13 +192,13 @@ fn restoration(depth: BitDepth, source: &[u16], reference: &[u16], center: &[u16
             source: &reference[..width],
             filtered: &source[..width],
         };
-        ccso_case::<{ ccso::CLASSES }>(depth, &format!("ccso{suffix}"), row, bits - 3);
-        ccso_case::<{ ccso::BO_CLASSES }>(depth, &format!("ccso_bo{suffix}"), row, bits - 6);
+        ccso_case::<{ ccso::CLASSES }, _>(depth, &format!("ccso{suffix}"), row, bits - 3);
+        ccso_case::<{ ccso::BO_CLASSES }, _>(depth, &format!("ccso_bo{suffix}"), row, bits - 6);
     }
     let errors: Vec<_> = source
         .iter()
         .zip(reference)
-        .map(|(&a, &b)| a as i16 - b as i16)
+        .map(|(&a, &b)| a.to_u16() as i16 - b.to_u16() as i16)
         .collect();
     let extreme: Vec<_> = errors.iter().map(|x| x * 16).collect();
     for (suffix, width, row_errors) in [
@@ -212,7 +216,8 @@ fn restoration(depth: BitDepth, source: &[u16], reference: &[u16], center: &[u16
         let name = format!("gdf{suffix}");
         let params = (12 - bits, depth.max_sample());
         let descriptor = format!(
-            r#""samples":{width},"sample_bytes":2,"output_sample_bytes":8,"scales":5,"initial_value":91,"guard":{},"seeds":[1,17]"#,
+            r#""samples":{width},"sample_bytes":{},"output_sample_bytes":8,"scales":5,"initial_value":91,"guard":{},"seeds":[1,17]"#,
+            size_of::<T>(),
             u64::MAX
         );
         let case = Workload::new(
@@ -229,7 +234,7 @@ fn restoration(depth: BitDepth, source: &[u16], reference: &[u16], center: &[u16
                 fingerprint(
                     a.iter()
                         .chain(b)
-                        .flat_map(|x| x.to_le_bytes())
+                        .flat_map(|x| x.to_u16().to_le_bytes())
                         .chain(e.iter().flat_map(|x| x.to_le_bytes()))
                         .chain(initial().into_iter().flat_map(u64::to_le_bytes)),
                 )
@@ -263,67 +268,57 @@ fn restoration(depth: BitDepth, source: &[u16], reference: &[u16], center: &[u16
     }
 }
 
-fn ccso_case<const N: usize>(depth: BitDepth, name: &str, row: ccso::CcsoRow<'_>, shift: u32) {
+fn ccso_case<const N: usize, T: ReconSample>(
+    depth: BitDepth,
+    name: &str,
+    row: ccso::CcsoRow<'_, T>,
+    shift: u32,
+) {
     let width = row.center.len();
-    let initial = || {
-        (
-            ccso::CcsoStats::<N> {
-                sum: [-1; N],
-                count: [1; N],
-            },
-            u64::MAX,
-        )
-    };
-    let restore = |(stats, _): &mut (ccso::CcsoStats<N>, u64)| {
-        stats.sum.fill(0);
-        stats.count.fill(0);
-    };
-    let state_bytes = || {
-        let (stats, guard) = initial();
-        stats
-            .sum
+    let row_bytes = || {
+        [row.center, row.tap0, row.tap1, row.source, row.filtered]
             .into_iter()
-            .flat_map(i64::to_le_bytes)
-            .chain(stats.count.into_iter().flat_map(u32::to_le_bytes))
-            .chain(guard.to_le_bytes())
+            .flatten()
+            .flat_map(|x| x.to_u16().to_le_bytes())
     };
+    let dirty = || {
+        let mut accumulator = ccso::CcsoAccumulator::<N>::new();
+        accumulator.add(row, 8, shift);
+        accumulator
+    };
+    let restore =
+        |accumulator: &mut ccso::CcsoAccumulator<N>| *accumulator = ccso::CcsoAccumulator::new();
     let case = Workload::new(
         depth,
         name,
         "encoder-ccso-accumulate",
         format_args!(
-            r#""samples":{width},"sample_bytes":2,"classes":{N},"band_shift":{shift},"quant_step":8,"pixels_per_call":{width},"copy_control":"encode/{}/{name}/restore""#,
+            r#""samples":{width},"sample_bytes":{},"classes":{N},"band_shift":{shift},"quant_step":8,"pixels_per_call":{width},"copy_control":"encode/{}/{name}/restore""#,
+            size_of::<T>(),
             depth.bits()
         ),
-        || {
-            fingerprint(
-                [row.center, row.tap0, row.tap1, row.source, row.filtered]
-                    .into_iter()
-                    .flatten()
-                    .flat_map(|x| x.to_le_bytes())
-                    .chain(state_bytes()),
-            )
-        },
+        || fingerprint(row_bytes()),
     );
-    case.variant(
+    case.checked(
         "",
         "encoder-ccso-classes-and-stats",
-        initial,
-        |state| {
-            restore(state);
-            ccso::accumulate_simd(black_box(row), 8, shift, &mut state.0);
+        dirty,
+        |accumulator| {
+            restore(accumulator);
+            accumulator.add(black_box(row), 8, shift);
         },
-        |state| {
-            restore(state);
-            ccso::accumulate_scalar(row, 8, shift, &mut state.0);
+        |label, accumulator, ()| {
+            let mut expected = ccso::CcsoAccumulator::<N>::new().stats();
+            ccso::accumulate_scalar(row, 8, shift, &mut expected);
+            assert_eq!(accumulator.stats(), expected, "{label}, class sums");
         },
     );
     case.restore_control(
         "restore-ccso-accumulator",
         &format!(r#""classes":{N}"#),
-        || fingerprint(state_bytes()),
-        initial,
+        || fingerprint(row_bytes()),
+        dirty,
         restore,
-        || (ccso::CcsoStats::default(), u64::MAX),
+        ccso::CcsoAccumulator::new,
     );
 }

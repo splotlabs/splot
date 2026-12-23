@@ -28,7 +28,7 @@ use splot_recon::{
 
 /// Values of presets 6 to 10 that keep the tools and searches those rows give
 /// up for speed, so that a test of one tool can start from a fast row.
-const TOOL_ROWS: [(&str, [&str; 5]); 60] = [
+const TOOL_ROWS: [(&str, [&str; 5]); 61] = [
     (
         "min_block_log2",
         ["2,3,3,3", "3", "3", "3,3,4,4", "3,4,4,4"],
@@ -42,6 +42,7 @@ const TOOL_ROWS: [(&str, [&str; 5]); 60] = [
     ("fast_partition", ["0"; 5]),
     ("intra_gate", ["255"; 5]),
     ("chroma_fast", ["false"; 5]),
+    ("leaf_refine", ["false"; 5]),
     ("estimate_residual", ["false"; 5]),
     (
         "intra_modes",
