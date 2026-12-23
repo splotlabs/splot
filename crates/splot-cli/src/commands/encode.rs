@@ -97,10 +97,10 @@ pub(crate) struct EncodeArgs {
     /// Worker-thread policy: `auto` (default), a positive integer, or `0` (alias for auto).
     #[arg(long, default_value_t = ThreadCount::Auto)]
     threads: ThreadCount,
-    /// Tile columns x rows, each a power of two up to 64. More tiles code faster on more threads and cost some compression.
-    #[arg(long, value_parser = parse_tiles, default_value = "1x1")]
+    /// `auto`, or tile columns x rows, each a power of two up to 64. More tiles code faster on more threads and cost some compression. `auto` codes one tile; presets 8 to 10 code two tiles from 259200 luma samples per frame and four from 518400, but not for screen content or lossless coding.
+    #[arg(long, value_name = "COLSxROWS", value_parser = parse_tiles, default_value = "auto")]
     tiles: TileLayout,
-    /// Tile column widths in superblocks of the sequence: the first columns of a non-uniform layout; one more column takes the rest of the frame. Needs `--tiles 1x1`.
+    /// Tile column widths in superblocks of the sequence: the first columns of a non-uniform layout; one more column takes the rest of the frame. Needs `--tiles auto` or `1x1`.
     #[arg(long, value_name = "W1,W2,..", value_delimiter = ',')]
     tile_widths: Vec<u32>,
     /// Tile row heights in superblocks of the sequence, as `--tile-widths`.

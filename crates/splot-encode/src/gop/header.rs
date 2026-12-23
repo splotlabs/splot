@@ -40,20 +40,18 @@ pub(crate) fn frame_tiles(
         tiles: Box::new(config.tiles.clone()),
         reason,
     };
+    let (cols_log2, rows_log2) = config
+        .tiles
+        .uniform_log2(preset.auto_tiles, (params.width, params.height));
     let base = FrameTiles {
+        cols_log2,
+        rows_log2,
         middle_cdf_update_tile: preset.cdf_update_tile == 1,
         reuse_tile_info: preset.seq_tile_info < 3,
         ..FrameTiles::default()
     };
     let tiles = match &config.tiles {
-        &TileLayout::Uniform {
-            cols_log2,
-            rows_log2,
-        } => FrameTiles {
-            cols_log2,
-            rows_log2,
-            ..base
-        },
+        TileLayout::Auto | TileLayout::Uniform { .. } => base,
         TileLayout::Explicit { widths, heights } => {
             let sb = 4 * splot_core::tile::num_4x4_blocks_wide(params.sb_size);
             let axis = |sizes: &[u32], frame: u32, max: u32| {
