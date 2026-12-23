@@ -56,11 +56,12 @@ pub(crate) fn refine_tree(
 
 impl TrialCoder<'_, '_> {
     /// Replaces `choice` of the leaf `node` with the cheapest final coding,
-    /// and codes it into the live state. In an inter frame, `choice` of a luma
-    /// leaf competes with the best of the staged list and the compounds. In
-    /// every other leaf, and where the leaf cannot code `choice`, it competes
-    /// with the full leaf search. Last come the transform partitions, which
-    /// split the residual, so an inter choice without one tries none.
+    /// and codes it into the live state. `choice` competes with the full leaf
+    /// search, and in a luma leaf of an inter frame also with the best of the
+    /// staged list. Such a leaf replaces the full search with the compounds
+    /// when `intra_gate` puts the inter modes first and the leaf can code
+    /// `choice`. Last come the transform partitions; they split the residual,
+    /// so there an inter choice without one tries none.
     fn refine_leaf(
         &mut self,
         node: PartitionNode,
@@ -71,8 +72,9 @@ impl TrialCoder<'_, '_> {
         let start = self.save(node, None)?;
         let at = (node, &leaf, &start);
         let luma = !leaf.is_chroma_part();
-        let staged = luma && self.syntax.inter_frame();
-        let original = if staged {
+        let inter = luma && self.syntax.inter_frame();
+        let full = inputs.preset.intra_gate.at(inputs.context) == u8::MAX;
+        let original = if inter && !full {
             codable(self.code_leaf(node, *choice))?
         } else {
             None
@@ -89,7 +91,10 @@ impl TrialCoder<'_, '_> {
             coded: self.coded,
             after: self.save(node, Some(&start))?,
         };
-        if staged {
+        if full || !inter {
+            self.code_ranked(at, &[*choice], 1, &mut best)?;
+        }
+        if inter {
             self.restore(&start)?;
             let (list, count) = choose_leaf_shortlist(
                 self.syntax,
@@ -104,13 +109,15 @@ impl TrialCoder<'_, '_> {
                 self.coder.work.choice(Stage::Shortlisted, entry);
             }
             self.restore(&start)?;
-            let mut choices = self.best_compounds(&leaf)?;
+            let mut choices = if full {
+                Vec::new()
+            } else {
+                self.best_compounds(&leaf)?
+            };
             choices.extend_from_slice(&list[..count]);
             self.code_ranked(at, &choices, 1, &mut best)?;
-        } else {
-            self.code_ranked(at, &[*choice], 1, &mut best)?;
         }
-        if luma && (best.coded || best.choice.inter.is_none()) {
+        if luma && (full || best.coded || best.choice.inter.is_none()) {
             let splits: Vec<_> = self
                 .syntax
                 .luma_tx_partitions(&leaf)?

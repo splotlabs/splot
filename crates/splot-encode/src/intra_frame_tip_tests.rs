@@ -615,8 +615,11 @@ fn check_tip_satds(
     let (width, height) = node.dimensions()?;
     let options = syntax.partition_options(node)?;
     let mut repeats = 0;
-    if width > 8 && options.allows(Partition::Split) {
-        for child in syntax.children(node, Partition::Split)? {
+    for partition in [Partition::Split, Partition::Horz3, Partition::Vert3] {
+        if width.min(height) <= 8 || !options.allows(partition) {
+            continue;
+        }
+        for child in syntax.children(node, partition)? {
             if syntax.in_frame(child) {
                 repeats += check_tip_satds(syntax, child, [&mut *kept, &mut *new], seen)?;
             }
@@ -641,14 +644,19 @@ fn check_tip_satds(
 }
 
 /// Blocks of all sizes share the SATD of their TIP units, with 8x8 units and
-/// with 16x16 units, also at the frame edge and with a full cache.
+/// with 16x16 units, also at the frame edge and with a full cache. A block
+/// half a unit off the grid shares none; 4:4:4 has them for 8x8 units too.
 #[test]
 fn kept_tip_satds_are_those_of_a_new_prediction() {
     use crate::fast_md::{TIP_VECTORS, TipSatds};
     let cases = [(true, TIP_VECTORS), (false, TIP_VECTORS), (true, 1)];
     let repeats = each_case(cases, |(refined, limit)| {
         let mut config = config(184, 120, BitDepth::Eight, 9, 110);
-        (config.preset_overrides).extend([("tip_refinemv".into(), refined.to_string())]);
+        config.chroma = PixelFormat::Yuv444;
+        (config.preset_overrides).extend([
+            ("tip_refinemv".into(), refined.to_string()),
+            ("ext_partitions".into(), "2".into()),
+        ]);
         let source = PaddedSource::new(&zooming_frame(&config, 1), config.chroma, 184, 120);
         let lambda = Lambda::from_qindex(110, config.bit_depth).unwrap();
         let preset = fast_p6();
