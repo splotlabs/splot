@@ -452,7 +452,8 @@ pub struct PresetParams {
     /// lookahead motion (defaulting `pd_window == 255` to `2`) and enforces
     /// early exit when `NONE` beats `SPLIT`; `2` also prunes non-square
     /// `HORZ`/`VERT` partitions whenever `NONE` or `SPLIT` is codable under
-    /// first-pass guidance; `3` codes a direct single-pass open-loop quadtree
+    /// first-pass guidance, but key frames and frames with `leaf_refine` merge
+    /// coded quadrants into them; `3` codes a direct single-pass open-loop quadtree
     /// without speculative split trials.
     pub fast_partition: Levels<u8>,
     /// Reference statistics: a leaf of an inter frame skips the intra search

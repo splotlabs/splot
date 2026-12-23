@@ -6,7 +6,7 @@
 use core::result::Result;
 
 use super::*;
-use crate::preset::{PRESETS, PresetParams};
+use crate::preset::{FrameKind, PRESETS, PresetContext, PresetParams};
 use crate::rd::partition::{PartitionSearch, search_partition};
 use crate::tile_writer::LeafChoice;
 
@@ -32,6 +32,9 @@ struct Synthetic<F> {
     binary_only: bool,
     /// Optional preferred NSQ split returned to `filter_fast_candidates`.
     nsq: Option<Partition>,
+    /// Log2 sizes that cannot code the choice of another block.
+    refused: Vec<(u32, u32)>,
+    context: PresetContext,
 }
 
 impl<F: Fn(Rect) -> RdCost> Synthetic<F> {
@@ -48,6 +51,8 @@ impl<F: Fn(Rect) -> RdCost> Synthetic<F> {
             horz_only: Vec::new(),
             binary_only: false,
             nsq: None,
+            refused: Vec::new(),
+            context: PresetContext::default(),
         }
     }
 }
@@ -152,6 +157,21 @@ impl<F: Fn(Rect) -> RdCost> PartitionSearch for Synthetic<F> {
     fn code_leaf(&mut self, node: Rect, _: LeafChoice) -> Result<RdCost, Self::Error> {
         self.coded.push(node);
         Ok((self.leaf_cost)(node))
+    }
+
+    fn try_code_leaf(
+        &mut self,
+        node: Rect,
+        choice: LeafChoice,
+    ) -> Result<Option<RdCost>, Self::Error> {
+        if self.refused.contains(&(node.2, node.3)) {
+            return Ok(None);
+        }
+        self.code_leaf(node, choice).map(Some)
+    }
+
+    fn context(&self) -> PresetContext {
+        self.context
     }
 
     fn leaf_coded(&self) -> bool {
@@ -1503,4 +1523,117 @@ fn screen_fast_partition_retains_preferred_nsq_and_boundary_fallback() {
             ..
         }
     ));
+}
+
+/// `fast_partition` level 2 merges the coded quadrants of a square into the
+/// halves of `HORZ` and `VERT` without a leaf search of a half, except where a
+/// half cannot code the choices of its quadrants, and only in key frames and
+/// frames with `leaf_refine`.
+#[test]
+fn quadrants_merge_into_the_cheaper_halves() {
+    use crate::rd::partition::{Levels, search_guided};
+    type Case = (
+        &'static str,
+        [u64; 2],
+        FrameKind,
+        bool,
+        Vec<(u32, u32)>,
+        Vec<Rect>,
+        usize,
+    );
+    const ROWS: [Rect; 2] = [(0, 0, 5, 4), (0, 16, 5, 4)];
+    const COLUMNS: [Rect; 2] = [(0, 0, 4, 5), (16, 0, 4, 5)];
+    const QUADRANTS: [Rect; 4] = [(0, 0, 4, 4), (16, 0, 4, 4), (0, 16, 4, 4), (16, 16, 4, 4)];
+    let (key, leaf) = (FrameKind::Key, FrameKind::Leaf);
+    let cases: [Case; 6] = [
+        ("rows win", [150, 180], key, false, vec![], ROWS.into(), 0),
+        (
+            "columns win",
+            [180, 150],
+            key,
+            false,
+            vec![],
+            COLUMNS.into(),
+            0,
+        ),
+        (
+            "quadrants win",
+            [250, 250],
+            key,
+            false,
+            vec![],
+            QUADRANTS.into(),
+            0,
+        ),
+        (
+            "no choice codes",
+            [150, 250],
+            key,
+            false,
+            vec![(5, 4)],
+            ROWS.into(),
+            2,
+        ),
+        (
+            "refined frame",
+            [150, 180],
+            leaf,
+            true,
+            vec![],
+            ROWS.into(),
+            0,
+        ),
+        (
+            "frame without refinement",
+            [150, 180],
+            leaf,
+            false,
+            vec![],
+            QUADRANTS.into(),
+            0,
+        ),
+    ];
+    let levels = Levels {
+        origin: (0, 0),
+        stride: 4,
+        cells: vec![8; 16],
+        floors: Vec::new(),
+        window: 2,
+    };
+    for (name, [row, column], frame, leaf_refine, refused, expected, searched) in cases {
+        let preset = PresetParams {
+            fast_partition: crate::preset::Levels::all(2),
+            leaf_refine: crate::preset::Levels::all(leaf_refine),
+            min_block_log2: crate::preset::Levels::all(4),
+            extended_sdp: 0,
+            ..full_search()
+        };
+        let cost = |(.., w, h): Rect| RdCost {
+            distortion: match (w, h) {
+                (5, 5) => 1000,
+                (5, 4) => row,
+                (4, 5) => column,
+                _ => 100,
+            },
+            rate: Bits(0),
+        };
+        let mut coder = Synthetic::new(32, cost);
+        coder.binary_only = true;
+        coder.refused = refused;
+        coder.context.frame = frame;
+        let (tree, _) = search_guided(
+            &mut coder,
+            (0, 0, 5, 5),
+            &preset,
+            unit_lambda(),
+            Some(&levels),
+        )
+        .unwrap();
+        let mut found = Vec::new();
+        leaves(&coder, (0, 0, 5, 5), &tree, &mut found);
+        assert_eq!(found, expected, "{name}");
+        assert_eq!(coder.coded, expected, "{name}: the live state");
+        let halves = coder.evaluated.keys().filter(|&&(.., w, h)| w != h);
+        assert_eq!(halves.count(), searched, "{name}: searched halves");
+    }
 }

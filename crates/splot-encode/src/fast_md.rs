@@ -1790,6 +1790,17 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
         self.coded
     }
 
+    fn try_code_leaf(
+        &mut self,
+        node: Self::Node,
+        choice: LeafChoice,
+    ) -> crate::tile_writer::Result<Option<RdCost>> {
+        let prev_cand = core::mem::replace(&mut self.coder.candidate, true);
+        let cost = self.code_leaf(node, choice);
+        self.coder.candidate = prev_cand;
+        crate::mode_decision::codable(cost)
+    }
+
     #[inline(never)]
     fn code_leaf(
         &mut self,
