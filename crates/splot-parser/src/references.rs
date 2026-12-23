@@ -157,6 +157,7 @@ impl Parser {
                     core.lr_params.as_ref(),
                 )?,
                 ccso_planes: RefSlotFacts::saved_ccso_planes(core.ccso_params.as_ref()),
+                ccso_luma_size_log2: sequence.and_then(|s| core.ccso_luma_size_log2(s)),
                 mlayer_id: obu.header.embedded_layer_id.get(),
                 tlayer_id: obu.header.temporal_layer_id.get(),
                 num_total_refs,

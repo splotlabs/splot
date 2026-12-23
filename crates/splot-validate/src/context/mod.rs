@@ -14,8 +14,7 @@ use splot_core::{
         film_grain::{FilmGrainObu, FilmGrainScalingPoint, MAX_FILM_GRAIN},
         frame::{
             CCSO_BAND_NUM, CcsoParams, FrameHeaderCore, FrameHeaderParseStatus, FrameHeaderPrefix,
-            FrameType, RESTRICTED_ORDER_HINT, RefSlotFacts, RefSlotState, SetupQmParams, TileInfo,
-            TipFrameMode,
+            FrameType, RefSlotFacts, RefSlotState, SetupQmParams, TileInfo, TipFrameMode,
         },
         layer_config_record::{LayerConfigurationRecord, LcrGlobalInfo, LcrRepInfo},
         metadata::{MetadataPayload, MetadataScanType, MetadataTimecode, MetadataUnit},
