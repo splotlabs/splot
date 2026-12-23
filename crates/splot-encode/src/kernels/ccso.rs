@@ -148,7 +148,6 @@ impl<const N: usize> CcsoAccumulator<N> {
         super::encode_simd!(simd => {
             let ways = u16x16::load_array(simd, core::array::from_fn(|i| (i % WAYS) as u16));
             let sums = self.sums.as_flattened_mut();
-            // Adds the lanes from `first` on.
             let mut add = {
                 #[inline(always)]
                 |[center, tap0, tap1, source, filtered]: [u16x16<_>; 5], first: usize| {
