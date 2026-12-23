@@ -145,16 +145,15 @@ pub(crate) fn search_superblock(
     if syntax.leaf_segment_forces_globalmv() {
         return crate::segmentation::forced_globalmv_tree(syntax, root, inputs.preset);
     }
-    let (luma, stride, ..) = coder.source.luma();
     let levels = select_first_pass_levels(
         inputs.motion.map(|_| inputs.open_loop),
-        ((luma, stride), coder.intrabc),
+        (&syntax.samples, coder.intrabc),
         root.dimensions()
             .ok()
             .map(|(w, _)| (root.col4() * 4, root.row4() * 4, w)),
         (lambda, u32::from(coder.bit_depth.bits()) - 8),
         (inputs.preset, inputs.context),
-    );
+    )?;
     let mut memo = PartitionMemo::default();
     let mut search = FastPartitionCoder {
         syntax,
@@ -298,7 +297,7 @@ pub(crate) fn code_tile_single_pass(tile: SinglePassTile<'_>) -> Result<CodedTil
             let presets = (inputs.preset, inputs.context);
             FastLevels::Mask(
                 first_pass
-                    .split_mask(writer.syntax(), &coder, inputs.motion, rect, presets)
+                    .split_mask(writer.syntax_mut(), lambda, inputs.motion, rect, presets)
                     .map_err(coding("first partition pass"))?,
             )
         } else {
@@ -306,11 +305,12 @@ pub(crate) fn code_tile_single_pass(tile: SinglePassTile<'_>) -> Result<CodedTil
                 inputs.level,
                 inputs.motion,
                 inputs.motion.map(|_| inputs.open_loop),
-                (coder.source.luma(), coder.intrabc),
+                (&writer.syntax().samples, coder.intrabc),
                 rect,
                 (lambda, depth, block_qindex),
                 (inputs.preset, inputs.context),
             )
+            .map_err(coding("first partition pass"))?
         };
         luma_partitions.clear();
         let tree = writer
@@ -435,11 +435,10 @@ fn write_fast_node<S: crate::symbol_encoder::SymbolSink>(
             .contains(&nw.ilog2())
         && options.allows(Partition::None)
         && codable_children(walk.syntax, node, Partition::None)?.is_some()
-        && partition::is_flat_screen_luma(
-            state.coder.source.luma(),
+        && walk.syntax.samples.is_flat_luma(
             (node.col4() * 4, node.row4() * 4, nw, nh),
             if state.coder.qindex >= 128 { 2 } else { 0 },
-        )
+        )?
     {
         partition = Partition::None;
     }
@@ -1786,7 +1785,7 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
         let leaf = self.syntax.leaf(node)?;
         let mut sink = RateSink::adapting();
         if self.inputs.level >= 2 {
-            let (sx, sy) = self.coder.source.subsampling();
+            let (sx, sy) = self.coder.subsampling;
             let mut est = EstimateResidualCoder {
                 coder: self.coder,
                 lambda: self.lambda,

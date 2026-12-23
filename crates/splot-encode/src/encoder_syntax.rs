@@ -79,6 +79,7 @@ mod parity;
 mod region;
 mod rollback;
 mod samples;
+pub(crate) use samples::TileSamples;
 mod segment;
 mod tcq;
 mod transform;

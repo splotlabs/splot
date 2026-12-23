@@ -6,9 +6,11 @@
 use core::result::Result;
 
 use super::*;
+use crate::encoder_syntax::TileSamples;
 use crate::preset::{PRESETS, PresetParams};
 use crate::rd::partition::{Candidates, PartitionSearch, search_partition};
 use crate::tile_writer::LeafChoice;
+use splot_recon::BitDepth;
 
 /// A block: left, top, log2 width, log2 height.
 type Rect = (u32, u32, u32, u32);
@@ -140,8 +142,8 @@ impl<F: Fn(Rect) -> RdCost> PartitionSearch for Synthetic<F> {
         Ok((w, h))
     }
 
-    fn preferred_nsq(&self, _: Rect) -> Option<Partition> {
-        self.nsq
+    fn preferred_nsq(&self, _: Rect) -> Result<Option<Partition>, Self::Error> {
+        Ok(self.nsq)
     }
 
     fn origin(&self, (x, y, ..): Rect) -> (usize, usize) {
@@ -1052,7 +1054,7 @@ fn hme_depth_floor_clamps_uniform_low_sad_and_blocks_deeper_splits() {
 
     let lambda_10 = Lambda {
         scale_q16: unit_lambda().scale_q16,
-        ..Lambda::from_qindex(100, splot_recon::BitDepth::Ten).unwrap()
+        ..Lambda::from_qindex(100, BitDepth::Ten).unwrap()
     };
     let lambda_10_levels =
         first_pass_levels(&fields, (0, 0, 64), (lambda_10, 2), (&preset, ctx)).unwrap();
@@ -1174,9 +1176,14 @@ fn hme_depth_floor_handles_frame_edge_forced_split() {
     assert_eq!(area, 24 * 24);
 }
 
+/// The samples of a tile with the 64x64 luma source `plane`.
+fn luma(plane: &[u16], depth: BitDepth) -> TileSamples {
+    TileSamples::with_luma(plane, 64, depth)
+}
+
 /// Intra spatial-variance PD0 keeps flat regions unsplit, splits high-contrast
 /// quadrants, honors `hme_depth_floor`, is bit-depth invariant across 8/10-bit,
-/// and returns `None` on invalid geometry.
+/// refuses other sides, and reports a square outside the source.
 #[test]
 fn first_pass_intra_levels_variance_floor_and_bit_depth() {
     use crate::rd::partition::first_pass_intra_levels;
@@ -1188,13 +1195,14 @@ fn first_pass_intra_levels_variance_floor_and_bit_depth() {
         ..PRESETS[6]
     };
     let mut plane8 = vec![128u16; 64 * 64];
-    let lambda8 = Lambda::from_qindex(110, splot_recon::BitDepth::Eight).unwrap();
+    let lambda8 = Lambda::from_qindex(110, BitDepth::Eight).unwrap();
     let flat = first_pass_intra_levels(
-        ((&plane8, 64), None),
+        (&luma(&plane8, BitDepth::Eight), None),
         (0, 0, 64),
         (lambda8, 0),
         (&preset, ctx),
     )
+    .unwrap()
     .unwrap();
     assert_eq!(flat.cells, vec![12; 64]);
     assert_eq!(flat.floors, vec![12; 64]);
@@ -1206,11 +1214,12 @@ fn first_pass_intra_levels_variance_floor_and_bit_depth() {
         }
     }
     let split8 = first_pass_intra_levels(
-        ((&plane8, 64), None),
+        (&luma(&plane8, BitDepth::Eight), None),
         (0, 0, 64),
         (lambda8, 0),
         (&preset, ctx),
     )
+    .unwrap()
     .unwrap();
     for (idx, (&cell, &floor)) in split8.cells.iter().zip(&split8.floors).enumerate() {
         let (col, row) = (idx % 8, idx / 8);
@@ -1222,32 +1231,27 @@ fn first_pass_intra_levels_variance_floor_and_bit_depth() {
     }
 
     let plane10: Vec<u16> = plane8.iter().map(|&p| p << 2).collect();
-    let lambda10 = Lambda::from_qindex(110, splot_recon::BitDepth::Ten).unwrap();
+    let lambda10 = Lambda::from_qindex(110, BitDepth::Ten).unwrap();
     let split10 = first_pass_intra_levels(
-        ((&plane10, 64), None),
+        (&luma(&plane10, BitDepth::Ten), None),
         (0, 0, 64),
         (lambda10, 2),
         (&preset, ctx),
     )
+    .unwrap()
     .unwrap();
     assert_eq!(split10.cells, split8.cells);
     assert_eq!(split10.floors, split8.floors);
 
-    for bad in [(0, 0, 4), (0, 0, 24), (8, 0, 64)] {
-        assert!(
-            first_pass_intra_levels(((&plane8, 64), None), bad, (lambda8, 0), (&preset, ctx))
-                .is_none()
-        );
+    let source = luma(&plane8, BitDepth::Eight);
+    let levels =
+        |rect| first_pass_intra_levels((&source, None), rect, (lambda8, 0), (&preset, ctx));
+    for side in [4, 24] {
+        assert!(levels((0, 0, side)).unwrap().is_none());
     }
-    assert!(
-        first_pass_intra_levels(
-            ((&plane8[..64], 64), None),
-            (0, 0, 64),
-            (lambda8, 0),
-            (&preset, ctx)
-        )
-        .is_none()
-    );
+    for outside in [(8, 0, 64), (0, 8, 64)] {
+        assert!(levels(outside).is_err());
+    }
 }
 
 /// Progressive `fast_partition` levels: level 1 enforces early exit over
@@ -1431,9 +1435,9 @@ fn fast_partition_levels_prune_progressively_and_keep_boundaries_codable() {
 fn select_first_pass_levels_activates_guidance_when_pd_window_is_off() {
     use crate::rd::partition::{search_guided, select_first_pass_levels};
     let ctx = crate::preset::PresetContext::default();
-    let plane = vec![128u16; 64 * 64];
+    let source = luma(&[128; 64 * 64], BitDepth::Eight);
     let fields = [Some(field(|_, _, _| 0))];
-    let lambda = Lambda::from_qindex(110, splot_recon::BitDepth::Eight).unwrap();
+    let lambda = Lambda::from_qindex(110, BitDepth::Eight).unwrap();
     let preset_with = |pd_window, fast_partition| PresetParams {
         pd_window: crate::preset::Levels::all(pd_window),
         fast_partition: crate::preset::Levels::all(fast_partition),
@@ -1445,11 +1449,12 @@ fn select_first_pass_levels_activates_guidance_when_pd_window_is_off() {
         assert!(
             select_first_pass_levels(
                 open_loop,
-                ((&plane, 64), None),
+                (&source, None),
                 Some((0, 0, 64)),
                 (lambda, 0),
                 (&preset_with(u8::MAX, 0), ctx),
             )
+            .unwrap()
             .is_none()
         );
     }
@@ -1459,11 +1464,12 @@ fn select_first_pass_levels_activates_guidance_when_pd_window_is_off() {
             let p = preset_with(u8::MAX, level);
             let levels = select_first_pass_levels(
                 open_loop,
-                ((&plane, 64), None),
+                (&source, None),
                 Some((0, 0, 64)),
                 (lambda, 0),
                 (&p, ctx),
             )
+            .unwrap()
             .expect("fast_partition > 0 should activate PD0 guidance");
             assert_eq!(levels.window, 2);
             assert_eq!(levels.cells, vec![12; 64]);
@@ -1473,11 +1479,12 @@ fn select_first_pass_levels_activates_guidance_when_pd_window_is_off() {
     let explicit = preset_with(1, 3);
     let levels = select_first_pass_levels(
         None,
-        ((&plane, 64), None),
+        (&source, None),
         Some((0, 0, 64)),
         (lambda, 0),
         (&explicit, ctx),
     )
+    .unwrap()
     .unwrap();
     assert_eq!(levels.window, 1);
 
@@ -1486,11 +1493,12 @@ fn select_first_pass_levels_activates_guidance_when_pd_window_is_off() {
         let p = preset_with(u8::MAX, level);
         let levels = select_first_pass_levels(
             None,
-            ((&plane, 64), None),
+            (&source, None),
             Some((0, 0, 64)),
             (lambda, 0),
             (&p, ctx),
         )
+        .unwrap()
         .unwrap();
         let mut coder = Synthetic::new(64, &prefer_small_or_horz);
         search_guided(&mut coder, (0, 0, 6, 6), &p, unit_lambda(), Some(&levels)).unwrap();
@@ -1512,16 +1520,17 @@ fn screen_fast_partition_level_2_tries_both_halvings_of_a_square() {
     use crate::preset::SCREEN_PRESETS;
     use crate::rd::partition::{search_guided, select_first_pass_levels};
     let ctx = crate::preset::PresetContext::default();
-    let plane = vec![128u16; 64 * 64];
-    let lambda = Lambda::from_qindex(110, splot_recon::BitDepth::Eight).unwrap();
+    let source = luma(&[128; 64 * 64], BitDepth::Eight);
+    let lambda = Lambda::from_qindex(110, BitDepth::Eight).unwrap();
     let p = &SCREEN_PRESETS[5];
     let levels = select_first_pass_levels(
         None,
-        ((&plane, 64), None),
+        (&source, None),
         Some((0, 0, 64)),
         (lambda, 0),
         (p, ctx),
     )
+    .unwrap()
     .unwrap();
     let prefer_horz = sized(&[
         ((6, 6), 5000),

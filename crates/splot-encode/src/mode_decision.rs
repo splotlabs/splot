@@ -450,7 +450,7 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         self.syntax.set_scalar_trial(false);
         let cost = cost?;
         let lambda = if planes.start > 0 {
-            let (sx, sy) = self.coder.source.subsampling();
+            let (sx, sy) = self.coder.subsampling;
             self.lambda
                 .for_chroma(self.preset.chroma_lambda_pct, sx, sy)
         } else {
@@ -1766,16 +1766,15 @@ pub(crate) fn two_pass_partition(
     if syntax.leaf_segment_forces_globalmv() {
         return crate::segmentation::forced_globalmv_tree(syntax, root, preset);
     }
-    let (luma, stride, ..) = coder.source.luma();
     let levels = select_first_pass_levels(
         motion.map(|_| open_loop),
-        ((luma, stride), coder.intrabc),
+        (&syntax.samples, coder.intrabc),
         root.dimensions()
             .ok()
             .map(|(w, _)| (root.col4() * 4, root.row4() * 4, w)),
         (lambda, u32::from(coder.bit_depth.bits()) - 8),
         (preset, coder.context),
-    );
+    )?;
     #[cfg(test)]
     PD0_PASSES.set(PD0_PASSES.get() + usize::from(levels.is_some()));
     let mut scratch = core::mem::take(&mut coder.trial_scratch);
@@ -1858,55 +1857,22 @@ impl PartitionSearch for TrialCoder<'_, '_> {
             || tree.count_leaves(&|choice: &LeafChoice| choice.intrabc.is_some()) == 0
     }
 
-    fn preferred_nsq(&self, node: PartitionNode) -> Option<Partition> {
-        if node.is_chroma_part() {
-            return None;
-        }
-        let (w, h) = self.block_log2(node).ok()?;
-        if w.max(h) > 6 || w.min(h) < 3 || w.abs_diff(h) > 2 {
-            return None;
+    fn preferred_nsq(&self, node: PartitionNode) -> Result<Option<Partition>> {
+        let (w, h) = self.block_log2(node)?;
+        if node.is_chroma_part() || w.max(h) > 6 || w.min(h) < 3 || w.abs_diff(h) > 2 {
+            return Ok(None);
         }
         let (x, y) = self.origin(node);
-        let (sx, sy) = (1usize << w, 1usize << h);
-        let (luma, stride, width, height) = self.coder.source.luma();
-        if x + sx > width || y + sy > height {
-            return None;
-        }
-        let mut row_sums = [0u32; 64];
-        let mut col_sums = [0u32; 64];
-        let mut total = 0u64;
-        for (r, rsum_slot) in row_sums[..sy].iter_mut().enumerate() {
-            let row = &luma[(y + r) * stride + x..(y + r) * stride + x + sx];
-            let mut rsum = 0u32;
-            for (c, &v) in row.iter().enumerate() {
-                let vu = u32::from(v);
-                rsum += vu;
-                col_sums[c] += vu;
-            }
-            *rsum_slot = rsum;
-            total += u64::from(rsum);
-        }
-        let (nx, ny) = (sx as u64, sy as u64);
-        let row_sq: u64 = row_sums[..sy]
-            .iter()
-            .map(|&s| u64::from(s) * u64::from(s))
-            .sum();
-        let col_sq: u64 = col_sums[..sx]
-            .iter()
-            .map(|&s| u64::from(s) * u64::from(s))
-            .sum();
-        let total_sq = total * total;
-        let r_var = (ny * row_sq).saturating_sub(total_sq);
-        let c_var = (nx * col_sq).saturating_sub(total_sq);
-        let area = nx * ny;
-        let min_var = area * area * 4;
-        if r_var > c_var.saturating_mul(2) && r_var > min_var {
+        let rect = (x, y, 1 << w, 1 << h);
+        let [rows, cols] = self.syntax.samples.luma_line_variances(rect)?;
+        let least = 4u64 << (2 * (w + h));
+        Ok(if rows > cols.saturating_mul(2) && rows > least {
             Some(Partition::Horz)
-        } else if c_var > r_var.saturating_mul(2) && c_var > min_var {
+        } else if cols > rows.saturating_mul(2) && cols > least {
             Some(Partition::Vert)
         } else {
             None
-        }
+        })
     }
 
     type Node = PartitionNode;

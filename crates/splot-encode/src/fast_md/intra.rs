@@ -254,12 +254,12 @@ pub(super) fn maybe_pick_screen_intra(
     let allow_pal_here = inputs.level < 2
         || (!syntax.inter_frame() && w.max(h) <= 64)
         || (w.max(h) <= 32 && best_satd > (area >> 1));
-    if inputs.preset.palette
-        && allow_pal_here
-        && syntax.palette_allowed(leaf)
-        && let Ok(distinct) = coder.palette.count(coder.source, leaf)
-        && distinct >= 2
-    {
+    let distinct = if inputs.preset.palette && allow_pal_here && syntax.palette_allowed(leaf) {
+        coder.palette.count(&syntax.samples, leaf)?
+    } else {
+        0
+    };
+    if distinct >= 2 {
         if distinct <= PALETTE_COLORS
             && best_satd > (distinct as u64) * 8
             && let Some(pal) = coder.palette.palette(distinct)
@@ -283,23 +283,13 @@ pub(super) fn maybe_pick_screen_intra(
             let (x, y) = (leaf.col4() * 4, leaf.row4() * 4);
             let intra_sad =
                 u64::from(kernels().sad(&luma[y * stride + x..], stride, samples, w, dims));
-            let colors = pal.colors();
-            if let Ok(map) = coder.palette.map(coder.source, leaf, &pal) {
-                let mut pal_sad = 0u64;
-                for r in 0..h {
-                    let row = &luma[(y + r) * stride + x..][..w];
-                    let mrow = &map[r * w..][..w];
-                    for c in 0..w {
-                        pal_sad += u64::from(row[c].abs_diff(colors[usize::from(mrow[c])]));
-                    }
-                }
-                if pal_sad.saturating_add((PALETTE_COLORS as u64) * 24) < intra_sad {
-                    choice.modes = IntraModes {
-                        palette: Some(pal),
-                        ..IntraModes::DC
-                    };
-                    picked_satd = Some(pal_sad.saturating_add((PALETTE_COLORS as u64) * 16));
-                }
+            let pal_sad = coder.palette.sad(&pal);
+            if pal_sad.saturating_add((PALETTE_COLORS as u64) * 24) < intra_sad {
+                choice.modes = IntraModes {
+                    palette: Some(pal),
+                    ..IntraModes::DC
+                };
+                picked_satd = Some(pal_sad.saturating_add((PALETTE_COLORS as u64) * 16));
             }
         }
     }

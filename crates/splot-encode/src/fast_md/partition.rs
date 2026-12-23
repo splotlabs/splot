@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use crate::encoder_syntax::TileSamples;
 use crate::hme::FrameMotion;
 use crate::intrabc::BvSearch;
 use crate::motion_search::MotionSearch;
@@ -154,11 +155,11 @@ pub(super) fn select_fast_levels(
     fast_md_level: u8,
     motion: Option<&MotionSearch>,
     open_loop: Option<&[Option<Arc<FrameMotion>>]>,
-    ((luma, stride, ..), copies): ((&[u16], usize, usize, usize), Option<&BvSearch>),
+    source: (&TileSamples, Option<&BvSearch>),
     rect: Option<(usize, usize, usize)>,
     (lambda, depth, qindex): (Lambda, u32, u32),
     (preset, context): (&PresetParams, PresetContext),
-) -> FastLevels {
+) -> crate::encoder_syntax::Result<FastLevels> {
     if fast_md_level >= 2
         && let Some(fields) = open_loop
         && let Some((left, top, side)) = rect
@@ -172,27 +173,19 @@ pub(super) fn select_fast_levels(
                 (preset, context),
             )
         {
-            return FastLevels::Mask(mask);
+            return Ok(FastLevels::Mask(mask));
         }
         if fields.iter().all(Option::is_none)
             && let Some(motion) = motion
             && let Some(mask) =
                 fast_first_pass_screen_levels(motion, (left, top, side), qindex, (preset, context))
         {
-            return FastLevels::Mask(mask);
+            return Ok(FastLevels::Mask(mask));
         }
     }
-    let part_lambda = lambda;
-    match select_first_pass_levels(
-        open_loop,
-        ((luma, stride), copies),
-        rect,
-        (part_lambda, depth),
-        (preset, context),
-    ) {
-        Some(levels) => FastLevels::Full(levels),
-        None => FastLevels::None,
-    }
+    let levels =
+        select_first_pass_levels(open_loop, source, rect, (lambda, depth), (preset, context))?;
+    Ok(levels.map_or(FastLevels::None, FastLevels::Full))
 }
 
 fn fast_first_pass_screen_levels(
@@ -428,20 +421,4 @@ fn fast_first_pass_square(
         return Some((leaf, sad, floored, best_mv));
     }
     Some((leaf, sad, s <= min_side || s == 8, best_mv))
-}
-
-pub(super) fn is_flat_screen_luma(
-    (luma, stride, lw, lh): (&[u16], usize, usize, usize),
-    (x0, y0, nw, nh): (usize, usize, usize, usize),
-    tol: u16,
-) -> bool {
-    if x0 + nw > lw || y0 + nh > lh {
-        return false;
-    }
-    let first = luma[y0 * stride + x0];
-    (0..nh).all(|dy| {
-        luma[(y0 + dy) * stride + x0..(y0 + dy) * stride + x0 + nw]
-            .iter()
-            .all(|&px| px.abs_diff(first) <= tol)
-    })
 }

@@ -296,7 +296,7 @@ impl TrialCoder<'_, '_> {
         }
         let pal_sizes = if self.preset.palette && self.syntax.palette_allowed(leaf) {
             let distinct = self.coder.palette.count_for_depth(
-                self.coder.source,
+                &self.syntax.samples,
                 leaf,
                 self.coder.bit_depth,
             )?;
