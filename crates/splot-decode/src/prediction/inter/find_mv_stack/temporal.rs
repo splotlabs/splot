@@ -79,7 +79,7 @@ pub_structs! {
     /// A reference as the motion field names it: its order hint, and the first list that has the same one.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct StoredRef { order_hint: u32, slot: u8 }
-    /// The references a block's motion is stored under: the `[slot, list]` that fills each half of a cell.
+    /// The `[slot, list]` per half of a motion cell. Nonnegative capped hints give the relative distance signs.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct TemporalRefs { halves: [[u8; 2]; 2] }
     /// A row of units on its way into records, with the run of equal cells at its end.
@@ -390,10 +390,17 @@ impl StoredRef {
 impl TemporalRefs {
     fms_fns! {
         pub(crate) fn new(current_order_hint: u32, refs: [Option<StoredRef>; 2]) -> Self => {
-            let hint = |h: u32| i32::try_from(h).unwrap_or(i32::MAX);
-            let swap = matches!(refs, [Some(a), Some(b)] if temporal_lists_swap(hint(a.order_hint), hint(b.order_hint), hint(current_order_hint)));
-            let [a, b] = [0, 1].map(|half| { let list = half ^ u8::from(swap); refs[usize::from(list)].map(|r| [r.slot, list]) });
-            Self { halves: [a.or(b), b.or(a)].map(|half| half.unwrap_or(NO_REFERENCE)) }
+            let halves = match refs {
+                [Some(a), Some(b)] => {
+                    let [r0, r1, cur] = [a.order_hint, b.order_hint, current_order_hint].map(|v| v.min(i32::MAX as u32));
+                    let swap = if r0 > cur { r1 < cur || r1 > r0 } else { r0 < r1 && r1 < cur };
+                    if swap { [[b.slot, 1], [a.slot, 0]] } else { [[a.slot, 0], [b.slot, 1]] }
+                }
+                [Some(a), None] => [[a.slot, 0]; 2],
+                [None, Some(b)] => [[b.slot, 1]; 2],
+                [None, None] => [NO_REFERENCE; 2],
+            };
+            Self { halves }
         };
         /// These references with the motion of `list` in both halves.
         pub(crate) fn only(self, list: u8) -> Self => Self { halves: [self.halves.into_iter().find(|half| half[1] == list).unwrap_or(NO_REFERENCE); 2] };
@@ -861,11 +868,6 @@ fms_fns! {
             let Some(region) = cells.get_mut((start - band.start) * width8 + cols.start..(end - 1 - band.start) * width8 + cols.end) else { continue; };
             for run in region.chunks_mut(width8) { crate::support::fill_mi_run(&mut run[..cols.len()], block.cell); }
         }
-    };
-
-    fn temporal_lists_swap(r0: i32, r1: i32, cur: i32) -> bool => {
-        let (d0, d1) = (super::super::get_relative_dist(r0, cur), super::super::get_relative_dist(r1, cur));
-        if (d0 < 0 && d1 < 0) || (d0 > 0 && d1 > 0) { super::super::get_relative_dist(r0, r1) < 0 } else { d0 > 0 && d1 < 0 }
     };
 
     fn tip_projection(r: TipReferencePair) -> (TipReferencePair, [i32; 2]) => (r, [clamped_tmvp_factor(r.past_offset, r.ref_offset), clamped_tmvp_factor(r.future_offset, r.ref_offset)]);

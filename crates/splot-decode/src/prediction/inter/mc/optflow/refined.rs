@@ -36,25 +36,21 @@ impl Default for RefinedUnits {
 
 impl RefinedUnits {
     mc_fns! {
-        pub(crate) fn temporal_mvs_at_luma_offset(&self, x: usize, y: usize) -> splot_recon::Result<[MotionVector; 2]> => {
-            let cell = |x: usize, y: usize| {
-                let col = x / self.unit_size.max(1);
-                (col < self.columns).then(|| self.cells.get(y / self.unit_size.max(1) * self.columns + col)).flatten().copied()
-            };
-            let first = cell(x, y).ok_or(ReconError::ArithmeticOverflow { context: "refined motion lookup" })?;
-            if self.unit_size != 4 { return Ok(stored_mvs(first)); }
-            let mut sum = [[0i32; 2]; 2];
-            for (dx, dy) in [(0, 0), (4, 0), (0, 4), (4, 4)] {
-                let Some(c) = cell(x + dx, y + dy) else { continue; };
-                for (r, s) in sum.iter_mut().enumerate() {
-                    s[0] += c.mvs[r][0] - c.base_mvs[r].row * 2;
-                    s[1] += c.mvs[r][1] - c.base_mvs[r].col * 2;
+        pub(crate) fn temporal_mvs_at_luma_offset[S: Simd](&self, simd: S, x: usize, y: usize) -> splot_recon::Result<[MotionVector; 2]> => {
+            let shift = self.unit_size.max(1).trailing_zeros();
+            let col = x >> shift;
+            let cells = self.cells.get((y >> shift) * self.columns + col..).unwrap_or_default();
+            let first = cells.first().filter(|_| col < self.columns).ok_or(ReconError::ArithmeticOverflow { context: "refined motion lookup" })?;
+            if self.unit_size != 4 { return Ok(stored_mvs(*first)); }
+            let base = |c: &MotionCell| i32x4::load_array(simd, [c.base_mvs[0].row, c.base_mvs[0].col, c.base_mvs[1].row, c.base_mvs[1].col]);
+            let mut sum = i32x4::splat(simd, 0);
+            for row in cells.chunks(self.columns).take(2) {
+                for c in row.iter().take((self.columns - col).min(2)) {
+                    sum += i32x4::from_slice(simd, c.mvs.as_flattened()) - (base(c) << 1);
                 }
             }
-            Ok(core::array::from_fn(|r| MotionVector {
-                row: first.base_mvs[r].row + round2_signed_i32(sum[r][0], 3),
-                col: first.base_mvs[r].col + round2_signed_i32(sum[r][1], 3),
-            }))
+            let mv = base(first) + ((sum + (sum >> 31) + 4) >> 3);
+            Ok([0, 2].map(|r| MotionVector { row: mv[r], col: mv[r + 1] }))
         };
     }
 
@@ -170,50 +166,46 @@ mod tests {
 
     use super::*;
 
-    fn units(columns: usize, cells: Vec<MotionCell>) -> RefinedUnits {
-        RefinedUnits {
-            cells,
-            columns,
-            unit_size: 4,
-            ..RefinedUnits::default()
-        }
-    }
-
     #[test]
     fn temporal_mvs_average_four_by_four_optflow_deltas_over_eight_by_eight() {
-        let cell = |mvs| MotionCell {
-            base_mvs: [MotionVector::ZERO; 2],
-            mvs,
+        let mv = |v| MotionVector {
+            row: v,
+            col: v * 5 + 2,
         };
-        let units = units(
-            2,
-            vec![
-                cell([[1, -1], [4, -4]]),
-                cell([[2, -2], [4, -4]]),
-                cell([[3, -3], [4, -4]]),
-                cell([[4, -4], [4, -4]]),
-            ],
-        );
-        assert_eq!(
-            units.temporal_mvs_at_luma_offset(0, 0).unwrap(),
-            [
-                MotionVector { row: 1, col: -1 },
-                MotionVector { row: 2, col: -2 }
-            ]
-        );
-    }
-
-    #[test]
-    fn temporal_mvs_treat_cropped_four_by_four_units_as_zero_delta() {
-        let cell = MotionCell {
-            base_mvs: [MotionVector::ZERO; 2],
-            mvs: [[4, -4], [0, 0]],
+        let cell = |q| MotionCell::from_optflow([mv(q), mv(-3 * q)], [[q, -3 * q], [4, q - 8]]);
+        let cells = [1, 2, 3, 4].map(cell);
+        let mut units = RefinedUnits {
+            unit_size: 4,
+            ..RefinedUnits::default()
         };
-        assert_eq!(
-            units(1, vec![cell; 2])
-                .temporal_mvs_at_luma_offset(0, 0)
-                .unwrap(),
-            [MotionVector { row: 1, col: -1 }, MotionVector::ZERO]
-        );
+        for (columns, len, x, y, indices) in [
+            (2, 4, 0, 0, &[0usize, 1, 2, 3][..]),
+            (2, 3, 0, 0, &[0, 1, 2]),
+            (1, 2, 0, 0, &[0, 1]),
+            (2, 4, 4, 0, &[1, 3]),
+            (2, 4, 0, 4, &[2, 3]),
+            (2, 4, 4, 4, &[3]),
+        ] {
+            units.columns = columns;
+            units.cells = cells[..len].to_vec();
+            let expected = [0, 1].map(|r| {
+                let (mut dy, mut dx) = (0, 0);
+                for &i in indices {
+                    let c = cells[i];
+                    dy += c.mvs[r][0] - 2 * c.base_mvs[r].row;
+                    dx += c.mvs[r][1] - 2 * c.base_mvs[r].col;
+                }
+                let base = cells[indices[0]].base_mvs[r];
+                let round = |v| splot_recon::math::round2_signed_i32(v, 3);
+                MotionVector {
+                    row: base.row + round(dy),
+                    col: base.col + round(dx),
+                }
+            });
+            splot_core::with_simd!(crate::test_support::test_backend(), simd => {
+                assert_eq!(units.temporal_mvs_at_luma_offset(simd, x, y), Ok(expected));
+                assert!(units.temporal_mvs_at_luma_offset(simd, 4 * columns, y).is_err());
+            });
+        }
     }
 }

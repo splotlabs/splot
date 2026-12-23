@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use fearless_simd::{Simd, i32x4, prelude::*};
-use splot_recon::math::round2_signed_i32;
 use splot_recon::{
     BilinearOverlapCarry, CompoundCells, OptflowScratch, OptflowSums, REFINEMV_SEARCH_AREA,
     SearchPlane, optflow_unit_8x8_with,
@@ -1087,6 +1086,7 @@ mod run_tests;
 
 #[cfg(test)]
 mod tests {
+    use splot_recon::math::round2_signed_i32;
 
     use super::super::blend::blend_nonuniform_implicit_mask;
     use super::*;
