@@ -20102,7 +20102,7 @@ module = "crates/splot-encode/src/motion_search.rs"
 change_id = "encode-fast-hme-motion"
 owner = "encoder"
 risk = "low"
-notes = "PresetParams::fast_me (Levels<u8> in 0..=3, 0 at p0-p2, 1 at p3-p6, 2 at p7-p10). Level 0 builds half/quarter luma pyramids and runs full-range coarse-to-fine search plus 8-neighbour sub-pel refinement. Level 1 omits coarse pyramids when motion_range <= 16 (running step-2 then step-1 cardinal diamond full-pel around seeds, or 1-step when open-loop SAD is within me_seeds * samples) and uses 4-cardinal plus 1 winning diagonal sub-pel refinement across subpel_depth. Level 2 omits coarse pyramids unconditionally and runs a 3-step small-diamond full-pel search from seeds plus 4-cardinal half-pel refinement. Level 3 omits coarse pyramids and runs a 1-step cross full-pel check plus 2 half-pel probes along the winning gradient axis."
+notes = "PresetParams::fast_me (Levels<u8> in 0..=3, 0 at p0-p2, 1 at p3-p9 and in the mid and leaf frames of p10, else 2). Level 0 builds half/quarter luma pyramids and runs full-range coarse-to-fine search plus 8-neighbour sub-pel refinement. Level 1 omits coarse pyramids when motion_range <= 16 (running step-2 then step-1 cardinal diamond full-pel around seeds, or 1-step when open-loop SAD is within me_seeds * samples) and uses 4-cardinal plus 1 winning diagonal sub-pel refinement across subpel_depth. Level 2 omits coarse pyramids unconditionally and runs a 3-step small-diamond full-pel search from seeds plus 4-cardinal half-pel refinement. Level 3 omits coarse pyramids and runs a 1-step cross full-pel check plus 2 half-pel probes along the winning gradient axis."
 
 [feature.status]
 mapped = "done"
