@@ -13,15 +13,16 @@ fn at_most<T: PartialOrd + Copy>(fast: &Levels<T>, slow: &Levels<T>) -> bool {
 }
 
 /// Fields without an assertion here have measured rows that are not monotone:
-/// `min_block_log2`, `pd_window`, `subpel_depth`, `eighth_pel_max_qindex`,
-/// `inter_ddt`, `mvd_tools`, `mv_traj`, `drl_reorder_always` and
-/// `tpl_pyramid`. A slower row may omit `leaf_refine` where `fast_md` is `0`:
-/// after a full leaf search the refinement gains nothing.
+/// `pd_window`, `subpel_depth`, `eighth_pel_max_qindex`, `inter_ddt`,
+/// `mvd_tools`, `mv_traj`, `drl_reorder_always` and `tpl_pyramid`. A slower
+/// row may omit `leaf_refine` where `fast_md` is `0`: after a full leaf search
+/// the refinement gains nothing.
 #[test]
 fn every_field_is_monotone_from_slow_to_fast() {
     for pair in PRESETS.windows(2) {
         let (slow, fast) = (&pair[0], &pair[1]);
         assert!(fast.max_block_log2 <= slow.max_block_log2);
+        assert!(at_most(&slow.min_block_log2, &fast.min_block_log2));
         assert!(
             fast.min_block_log2
                 .values()

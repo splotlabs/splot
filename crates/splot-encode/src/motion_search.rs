@@ -205,7 +205,6 @@ impl MotionSearch {
         let fast_me = preset.fast_me.at(context);
         let fast_md = preset.fast_md.at(context);
         let build_coarse = builds_pyramid(fast_me, range);
-        let (luma, stride, width, height) = source.luma();
         let (vis_w, vis_h) = source.visible_luma()?;
         let ref_cap = syntax.reference_count();
         let pad = if fast_me >= 3 && !build_coarse && !(preset.palette && preset.fsc) {
@@ -258,19 +257,7 @@ impl MotionSearch {
             slot_caches.push(cache);
         }
         let mv_step = syntax.mv_step().unsigned_abs();
-        let source = if build_coarse {
-            Pyramid::build(
-                Arc::new(Plane::build_from_rows(width, height, 0, |y| {
-                    &luma[y * stride..][..width]
-                })),
-                true,
-            )
-        } else {
-            Pyramid::build(
-                Arc::new(Plane::from_strided(luma, stride, width, height)),
-                false,
-            )
-        };
+        let source = Pyramid::build(source.shared_luma(), build_coarse);
         let hash_index = (preset.palette && preset.fsc)
             .then(|| {
                 let tables = references.iter().zip(&slot_caches).map(|(r, cache)| {
