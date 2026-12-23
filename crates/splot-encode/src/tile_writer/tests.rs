@@ -1631,25 +1631,24 @@ fn facade_parity_rule_is_the_spec_rule() {
                 assert_eq!(parity.is_some(), plane == 0 && tx_type != TxType::Idtx);
                 let Some(parity) = parity else { continue };
                 let scan = coefficient_scan(&tx).unwrap();
-                for _ in 0..16 {
-                    let levels = random_levels(&mut rng, tx_size, 20);
-                    let after: Vec<u32> = scan[1..]
-                        .iter()
-                        .map(|&pos| levels[usize::from(pos)].unsigned_abs())
-                        .filter(|&level| level != 0)
-                        .collect();
-                    let sum = after.iter().fold(0, |sum, &level| sum ^ (level.min(6) & 1));
-                    let expected = (after.len() >= 4).then_some(sum);
-                    assert_eq!(
-                        parity.sum_abs1(&levels).unwrap(),
-                        expected,
-                        "{tx_size} {tx_type:?}"
-                    );
+                let mut edge = vec![0; scan.len()];
+                assert!(parity.sum_abs1(&edge[1..]).is_err());
+                edge[..4].copy_from_slice(&[i32::MIN, -6, 1, i32::MAX]);
+                assert_eq!(parity.sum_abs1(&edge).unwrap(), None);
+                edge[4] = -5;
+                let cases = (0..16).map(|_| random_levels(&mut rng, tx_size, 20));
+                for levels in cases.chain([edge]) {
+                    let (mut count, mut sum) = (0, 0);
+                    for &pos in &scan[1..] {
+                        let level = levels[usize::from(pos)].unsigned_abs();
+                        count += u32::from(level != 0);
+                        sum ^= level.min(6) & 1;
+                    }
+                    let expected = (count >= 4).then_some(sum);
                     let first = levels[usize::from(scan[0])].unsigned_abs() & 1;
-                    assert_eq!(
-                        parity.holds(&levels).unwrap(),
-                        expected.is_none_or(|s| s == first)
-                    );
+                    assert_eq!(parity.sum_abs1(&levels).unwrap(), expected);
+                    let holds = expected.is_none_or(|s| s == first);
+                    assert_eq!(parity.holds(&levels).unwrap(), holds);
                 }
             }
         }
