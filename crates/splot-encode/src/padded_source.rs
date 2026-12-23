@@ -52,7 +52,7 @@ impl PaddedSource {
         self.subsampling
     }
 
-    /// The view of each plane the source has.
+    /// The view of each plane the source has. Its samples include the padding.
     pub(crate) fn views(&self) -> [Option<PlaneSlice<'_>>; 3] {
         core::array::from_fn(|p| {
             let size = self.visible[p]?;
@@ -75,11 +75,6 @@ impl PaddedSource {
             stride,
             self.planes[0].len() / stride,
         )
-    }
-
-    /// The padded samples of `plane` and their stride.
-    pub(crate) fn padded(&self, plane: usize) -> (&[u16], usize) {
-        (&self.planes[plane], self.strides[plane])
     }
 
     /// The source samples at the top-left of `tx` and their stride.

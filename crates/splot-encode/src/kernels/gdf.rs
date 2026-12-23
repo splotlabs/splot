@@ -81,7 +81,7 @@ fn add_scales<S: Simd>(
 ) {
     acc[0] += square_pairs(lr, src);
     let (lr, half) = (lr.cast_signed(), (1i16 << shift) >> 1);
-    let mut value = ((err >> 15) + half).max(0);
+    let mut value = (err >> 15) + half;
     for acc in &mut acc[1..] {
         value = value.saturating_add(err);
         let sample = (lr + (value >> shift)).max(0).min(max as i16);

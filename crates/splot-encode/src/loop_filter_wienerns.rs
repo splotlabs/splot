@@ -32,7 +32,7 @@ use splot_core::symbol::Symbol;
 use splot_parallel::WorkerPool;
 use splot_recon::{
     DecodedFrame, DecodedFrameInfo, LoopRestorationPlaneBounds, LoopRestorationSource,
-    LoopRestorationSourceBounds, PC_WIENER_LUT_CLASSES, PixelFormat, PlaneId, PlaneSize,
+    LoopRestorationSourceBounds, PC_WIENER_LUT_CLASSES, PixelFormat, PlaneId, PlaneSlice,
     WienerNsChromaLumaWindow, WienerNsChromaScratch, wiener_ns_chroma_luma_window_with,
 };
 
@@ -196,17 +196,18 @@ impl<'a> Window<'a> {
     fn cell_rows<const SIDE: usize>(
         self,
         block: &LrSourceBlock,
-        source: SourcePlane<'a>,
+        source: PlaneSlice<'a>,
     ) -> impl Iterator<Item = (usize, CellRow<'a, u16, SIDE>)> {
-        let rect = block.rect;
-        let columns = source.visible.width().saturating_sub(rect.x());
-        let rows = source.visible.height().saturating_sub(rect.y());
+        let (rect, visible) = (block.rect, source.visible_size());
+        let columns = visible.width().saturating_sub(rect.x());
+        let rows = visible.height().saturating_sub(rect.y());
+        let stride = source.stride_samples();
         let (columns, rows) = (columns.min(rect.width()), rows.min(rect.height()));
         (0..rows).step_by(CELL).map(move |y| {
-            let samples = &source.samples[(rect.y() + y) * source.stride + rect.x()..];
+            let samples = &source.samples()[(rect.y() + y) * stride + rect.x()..];
             let row = CellRow {
                 window: self.rows(y),
-                source: core::array::from_fn(|i| &samples[i * source.stride..]),
+                source: core::array::from_fn(|i| &samples[i * stride..]),
                 visible: (columns, rows - y),
             };
             (y, row)
@@ -849,24 +850,10 @@ impl LrCdfCache {
     }
 }
 
-/// A source plane with the samples that pad it to whole blocks.
-#[derive(Clone, Copy)]
-struct SourcePlane<'a> {
-    samples: &'a [u16],
-    stride: usize,
-    visible: PlaneSize,
-}
-
-/// The source plane `plane`.
-fn source_plane(input: StatsInput<'_>, plane: usize) -> Result<SourcePlane<'_>> {
-    let view = input.source.views()[plane].ok_or(Error::Unsupported {
+/// The view of source plane `plane`.
+fn source_plane(input: StatsInput<'_>, plane: usize) -> Result<PlaneSlice<'_>> {
+    input.source.views()[plane].ok_or(Error::Unsupported {
         what: "restoration of a plane the source does not have",
-    })?;
-    let (samples, stride) = input.source.padded(plane);
-    Ok(SourcePlane {
-        samples,
-        stride,
-        visible: view.visible_size(),
     })
 }
 

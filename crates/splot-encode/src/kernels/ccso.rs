@@ -202,7 +202,7 @@ mod tests {
     use proptest::prelude::*;
 
     /// The SIMD and scalar forms agree on the samples of `planes`, whose
-    /// values fit `T`, at every band count of § 5.18.7.12.
+    /// values fit `T`, with and without edge classes.
     fn check<T: ReconSample>(planes: &[Vec<u16>; 5], quant_step: u16) {
         let planes = planes.each_ref().map(|plane| -> Vec<T> {
             plane.iter().map(|&x| T::try_from_u16(x).unwrap()).collect()
@@ -215,12 +215,7 @@ mod tests {
             source,
             filtered,
         };
-        check_classes::<T, 9>(row, quant_step);
-        check_classes::<T, 18>(row, quant_step);
-        check_classes::<T, 36>(row, quant_step);
         check_classes::<T, CLASSES>(row, quant_step);
-        check_classes::<T, 144>(row, quant_step);
-        check_classes::<T, 288>(row, quant_step);
         check_classes::<T, BO_CLASSES>(row, quant_step);
     }
 

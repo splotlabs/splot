@@ -196,11 +196,6 @@ pub(crate) struct CellRow<'a, T, const SIDE: usize> {
 }
 
 impl<'a, T: ReconSample, const SIDE: usize> CellRow<'a, T, SIDE> {
-    /// The cells with visible samples.
-    pub(crate) fn len(&self) -> usize {
-        self.visible.0.div_ceil(CELL)
-    }
-
     /// Calls `visit` with the index, the window and the source samples of
     /// each cell, and its visible columns and rows.
     #[expect(clippy::inline_always, reason = "retain SIMD target features")]
@@ -209,7 +204,7 @@ impl<'a, T: ReconSample, const SIDE: usize> CellRow<'a, T, SIDE> {
         &self,
         mut visit: impl FnMut(usize, [&'a [T; SIDE]; SIDE], [&'a [T; CELL]; CELL], (usize, usize)),
     ) {
-        let width = CELL * self.len();
+        let width = self.visible.0.next_multiple_of(CELL);
         let window = self.window.map(|row| &row[..width + SIDE - CELL]);
         let source = self.source.map(|row| &row[..width]);
         for (i, x) in (0..width).step_by(CELL).enumerate() {
@@ -517,12 +512,17 @@ mod tests {
 
     #[test]
     fn cells_match_scalar_at_every_visible_size() {
+        let mut seeds = 0..;
         for columns in 1..=3 * CELL {
             for rows in 1..=CELL {
                 let classes = &[2, 0, 1][..columns.div_ceil(CELL)];
                 let visible = (columns, rows);
-                check::<u8>(classes, visible, |n| test_samples(n, 8, n as u32));
-                check::<u16>(classes, visible, |n| test_samples(n, 10, n as u32));
+                check::<u8>(classes, visible, |n| {
+                    test_samples(n, 8, seeds.next().unwrap())
+                });
+                check::<u16>(classes, visible, |n| {
+                    test_samples(n, 10, seeds.next().unwrap())
+                });
             }
         }
     }
