@@ -2120,9 +2120,12 @@ impl SourceResidualCoder<'_> {
         cctx: Option<()>,
     ) -> core::result::Result<u128, TileWriterError> {
         let u_eob = eob(u, levels[0])?;
-        let distortion = if let Some(()) = cctx {
+        let (distortion, v_eob) = if let Some(()) = cctx {
             let recon = syntax.cctx_reconstruction([u, v], predictions, levels)?;
-            self.source.sse(u, &recon[0])? + self.source.sse(v, &recon[1])?
+            (
+                self.source.sse(u, &recon[0])? + self.source.sse(v, &recon[1])?,
+                None,
+            )
         } else {
             let eobs = [u_eob, eob(v, levels[1])?];
             let mut distortion = 0;
@@ -2141,11 +2144,11 @@ impl SourceResidualCoder<'_> {
                     distortion += self.source.sse(tx, &self.recon.recon)?;
                 }
             }
-            distortion
+            (distortion, Some(eobs[1]))
         };
         let mut sink = RateSink::frozen();
-        let rate = block_rate(syntax, &mut sink, u, levels[0], false)?
-            + block_rate(syntax, &mut sink, v, levels[1], u_eob != 0)?;
+        let rate = block_rate(syntax, &mut sink, u, levels[0], false, Some(u_eob))?
+            + block_rate(syntax, &mut sink, v, levels[1], u_eob != 0, v_eob)?;
         let (sx, sy) = self.source.subsampling();
         let lambda = Lambda::for_chroma(self.lambda, self.preset.chroma_lambda_pct, sx, sy);
         Ok(RdCost { distortion, rate }.cost(lambda))

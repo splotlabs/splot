@@ -7,7 +7,7 @@
 
 use crate::encoder_syntax::{
     CoeffLevels, FSC_MAX_LEVEL, IntraTileSyntax, MAX_GOLOMB_PREFIX_BITS, MAX_QUANT_MAGNITUDE,
-    TransformBlock, coefficient_scan, tx_log2,
+    ParityHiding, TransformBlock, coefficient_scan, tx_log2,
 };
 use crate::symbol_encoder::SymbolSink;
 use splot_core::coefficient::NUM_BASE_LEVELS;
@@ -32,7 +32,7 @@ pub(super) fn write_coeffs_with_eob_in(
     known_eob: Option<usize>,
     grid_cache: Option<&mut Option<CoeffLevels>>,
 ) -> Result<usize> {
-    let coded = code_coeffs_with_eob(
+    let coded = code_coeffs(
         syntax,
         symbols,
         tx,
@@ -46,6 +46,7 @@ pub(super) fn write_coeffs_with_eob_in(
 }
 
 /// What the § 5.20.7.27 walk leaves for the neighbour contexts.
+#[derive(Default)]
 pub(crate) struct CodedCoeffs {
     pub(crate) eob: usize,
     cul_level: u8,
@@ -85,18 +86,8 @@ pub(crate) fn eob(tx: &TransformBlock, levels: &[i32]) -> Result<usize> {
 
 /// Sends the coefficient syntax of `tx` with row-major adjusted `levels`, coded
 /// with `tx.tx_type`, to `sink`, without recording contexts.
-pub(crate) fn code_coeffs(
-    syntax: &mut IntraTileSyntax,
-    symbols: &mut impl SymbolSink,
-    tx: &TransformBlock,
-    levels: &[i32],
-    eob_u_nonzero: bool,
-) -> Result<CodedCoeffs> {
-    code_coeffs_with_eob(syntax, symbols, tx, levels, eob_u_nonzero, None, None)
-}
-
 #[inline]
-fn code_coeffs_with_eob(
+pub(crate) fn code_coeffs(
     syntax: &mut IntraTileSyntax,
     symbols: &mut impl SymbolSink,
     tx: &TransformBlock,
@@ -115,11 +106,7 @@ fn code_coeffs_with_eob(
     }
     if levels.is_empty() {
         write_symbol_n::<2>(symbols, syntax.txb_skip_cdf(tx, eob_u_nonzero)?, 1)?;
-        return Ok(CodedCoeffs {
-            eob: 0,
-            cul_level: 0,
-            dc_category: 0,
-        });
+        return Ok(CodedCoeffs::default());
     }
     if syntax.uses_fsc(tx) {
         if let Some(&bad) = levels
@@ -133,7 +120,7 @@ fn code_coeffs_with_eob(
     let scan = coefficient_scan(tx)?;
     let eob = known_eob.unwrap_or_else(|| scan_eob(scan, levels));
     let mut hidden = false;
-    if eob > 0
+    if eob > ParityHiding::MIN_AC as usize
         && let Some(parity) = syntax.parity_hiding(tx)
         && let Some(sum_abs1) = parity.sum_abs1(levels)?
     {
@@ -150,11 +137,7 @@ fn code_coeffs_with_eob(
         usize::from(eob == 0),
     )?;
     if eob == 0 {
-        return Ok(CodedCoeffs {
-            eob,
-            cul_level: 0,
-            dc_category: 0,
-        });
+        return Ok(CodedCoeffs::default());
     }
     write_eob(syntax, symbols, tx, eob)?;
     if tx.plane == 0 {
@@ -372,14 +355,6 @@ fn code_fsc_coeffs(
     levels: &[i32],
     eob_u_nonzero: bool,
 ) -> Result<CodedCoeffs> {
-    if levels.is_empty() {
-        write_symbol_n::<2>(symbols, syntax.txb_skip_cdf(tx, eob_u_nonzero)?, 1)?;
-        return Ok(CodedCoeffs {
-            eob: 0,
-            cul_level: 0,
-            dc_category: 0,
-        });
-    }
     let scan = coefficient_scan(tx)?;
     let seg_eob = scan.len();
     let bob = scan.iter().position(|&pos| levels[usize::from(pos)] != 0);
@@ -389,11 +364,7 @@ fn code_fsc_coeffs(
         usize::from(bob.is_none()),
     )?;
     let Some(bob) = bob else {
-        return Ok(CodedCoeffs {
-            eob: 0,
-            cul_level: 0,
-            dc_category: 0,
-        });
+        return Ok(CodedCoeffs::default());
     };
     let coded_eob = seg_eob - bob;
     write_eob(syntax, symbols, tx, coded_eob)?;
