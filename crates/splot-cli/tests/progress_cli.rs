@@ -97,9 +97,9 @@ fn a_failed_decode_tells_how_far_it_came() {
 }
 
 /// The bitrate that a decode of `input` shows at its end.
-fn shown_bitrate(input: &Tmp, flags: &str) -> String {
-    let flags = format!("--output-format null --progress on {flags}");
-    let shown = stderr(&run_flags_ok(&["decode", input.s()], &flags));
+fn shown_bitrate(input: &Tmp) -> String {
+    let flags = "--output-format null --progress on";
+    let shown = stderr(&run_flags_ok(&["decode", input.s()], flags));
     let end = shown.find("b/s").expect("a bitrate");
     let start = shown[..end].rfind("  ").expect("a separator");
     shown[start..end].to_owned()
@@ -109,7 +109,7 @@ fn shown_bitrate(input: &Tmp, flags: &str) -> String {
 fn decode_bitrate_ignores_the_timestamp_unit_and_the_layer_count() {
     let vector = |name| std::fs::read(conformance_vector(name)).expect("read the vector");
     let mut stream = vector("syn-3frame-multiref-64x64.ivf");
-    let expected = shown_bitrate(&Tmp::input("ivf", &stream), "");
+    let expected = shown_bitrate(&Tmp::input("ivf", &stream));
     let units_per_second = 3000u32;
     stream[16..20].copy_from_slice(&units_per_second.to_le_bytes());
     let mut at = 32;
@@ -118,7 +118,7 @@ fn decode_bitrate_ignores_the_timestamp_unit_and_the_layer_count() {
         let size: [u8; 4] = stream[at..at + 4].try_into().expect("four bytes");
         at += 12 + u32::from_le_bytes(size) as usize;
     }
-    assert_eq!(shown_bitrate(&Tmp::input("ivf", &stream), ""), expected);
+    assert_eq!(shown_bitrate(&Tmp::input("ivf", &stream)), expected);
 
     let input = clip(4);
     let output = Tmp::out("ivf");
@@ -127,7 +127,7 @@ fn decode_bitrate_ignores_the_timestamp_unit_and_the_layer_count() {
         &["encode", input.s(), "-o", output.s()],
         settings,
     ));
-    let bitrate = shown_bitrate(&output, "");
+    let bitrate = shown_bitrate(&output);
     let number = |text: &str| -> f64 {
         let text = text.split_whitespace().next().expect("a number");
         text.parse().expect("a number")

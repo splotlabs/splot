@@ -52,7 +52,7 @@ impl OutputPictureEvent {
     pub(crate) fn new(info: &DecodedFrameInfo, frame: &PipelineFrame) -> Self {
         let (visible, rate) = (info.visible_luma_rect(), frame.frame_rate);
         let rate = (rate.numerator, rate.denominator);
-        let timed = frame.output_effects.has_frame_rate();
+        let timed = frame.output_effects.timing_rate().is_some();
         Self {
             width: visible.width(),
             height: visible.height(),

@@ -122,7 +122,7 @@ fn digits(value: f64) -> String {
 
 /// `value` with the SI prefix that keeps it below 1000.
 fn scaled(mut value: f64) -> String {
-    let mut prefixes = ["", "k", "M", "G"].into_iter().peekable();
+    let mut prefixes = ["", "k", "M", "G"].into_iter();
     while value >= 1000.0 && prefixes.len() > 1 {
         value /= 1000.0;
         prefixes.next();
