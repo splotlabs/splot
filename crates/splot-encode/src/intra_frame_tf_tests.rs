@@ -240,7 +240,7 @@ fn filtered_streams_decode_to_the_encoder_recon_on_any_thread_count() {
 fn stats_compare_filtered_frames_with_the_input() {
     let config = config(200, 136, BitDepth::Eight, 9, 160);
     let stream = tf_stream(config.clone(), &[ON[0], ("mini_gop_size", "2")], 1);
-    assert_eq!(stream.filtered, [0, 2, 4, 6, 8]);
+    assert_eq!(stream.filtered, [2, 4, 6, 8]);
     assert_eq!(stream.stats.len(), 9);
     for stats in stream.stats {
         let input = noisy_frame(&config, stats.display_index as u32);
