@@ -3,7 +3,7 @@
 
 //! CLI driver and flag parsers for `splot encode`, kept inside `splot-encode` so `splot-cli` remains a thin argument-parsing shell.
 
-use std::fs::File;
+use std::fs::{self, File, Metadata};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
@@ -377,6 +377,77 @@ fn validate_sequence_changes(
     Ok(())
 }
 
+struct PendingOutput(Option<(PathBuf, PathBuf)>);
+
+impl Drop for PendingOutput {
+    fn drop(&mut self) {
+        if let Some((temp, _)) = &self.0 {
+            let _ = fs::remove_file(temp);
+        }
+    }
+}
+
+impl PendingOutput {
+    fn open(&mut self, req: &CliEncodeRequest, input: Option<&Metadata>) -> io::Result<File> {
+        let path = &req.output;
+        let (target, permissions) = match File::options().write(true).open(path) {
+            Ok(file) => {
+                let output = file.metadata()?;
+                if !output.is_file() {
+                    return Ok(file);
+                }
+                let target = path.canonicalize()?;
+                #[cfg(unix)]
+                let same = {
+                    use std::os::unix::{fs::MetadataExt, io::AsFd};
+                    let stdin;
+                    let source = if let Some(file) = input {
+                        file
+                    } else {
+                        stdin = File::from(io::stdin().as_fd().try_clone_to_owned()?).metadata()?;
+                        &stdin
+                    };
+                    source.dev() == output.dev() && source.ino() == output.ino()
+                };
+                #[cfg(not(unix))]
+                let same = input.is_some() && req.input.canonicalize()? == target;
+                if same {
+                    return Err(io::Error::other("the input and output are the same file"));
+                }
+                (target, Some(output.permissions()))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => {
+                (path.clone(), None)
+            }
+            Err(e) => return Err(e),
+        };
+        let mut options = File::options();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        if permissions.is_some() {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        for n in 0..64 {
+            let temp =
+                target.with_file_name(format!(".splot-encode-{}-{n}.tmp", std::process::id()));
+            if temp == target {
+                continue;
+            }
+            let file = match options.open(&temp) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                result => result?,
+            };
+            self.0 = Some((temp, target));
+            if let Some(mode) = permissions {
+                file.set_permissions(mode)?;
+            }
+            return Ok(file);
+        }
+        Err(io::Error::other("no free temporary output name"))
+    }
+}
+
 /// Runs the `splot encode` CLI driver and reports its progress to `on_event`.
 ///
 /// # Errors
@@ -418,7 +489,9 @@ pub fn run(
         let file = ctx(File::open(&req.input), || {
             format!("failed to open input file: {}", req.input.display())
         })?;
-        input_file = file.metadata().ok().filter(std::fs::Metadata::is_file);
+        input_file = Some(ctx(file.metadata(), || {
+            "failed to inspect input file".to_owned()
+        })?);
         Box::new(file)
     };
     let mut reader = ctx(Y4mReader::new(BufReader::new(input)), || {
@@ -538,6 +611,8 @@ pub fn run(
     let requested = req.limit.map_or(u64::MAX, NonZeroU64::get);
     let limit = if req.still { 1 } else { requested };
     let frames = input_file
+        .as_ref()
+        .filter(|file| file.is_file())
         .map(|file| reader.frames_in(file.len()).min(limit))
         .or_else(|| (limit != u64::MAX).then_some(limit));
     if req.two_pass {
@@ -555,30 +630,31 @@ pub fn run(
         frames,
         progress: encoder.progress(),
     });
+    let mut pending = PendingOutput(None);
     let mut writer = None;
     let mut stdout = io::stdout().lock();
     if req.stats {
         writeln!(stdout, "frame,pts,qp,bits,psnr_y,psnr_u,psnr_v").map_err(|e| e.to_string())?;
     }
     let mut emit_packet = |packet: &Packet| -> Result<(), String> {
-        if writer.is_none() {
-            let output = ctx(File::create(&req.output), || {
+        let sink = if let Some(output) = &mut writer {
+            output
+        } else {
+            let output = ctx(pending.open(req, input_file.as_ref()), || {
                 format!("failed to create output file: {}", req.output.display())
             })?;
             let output = BufWriter::new(output);
-            writer = Some(if req.ivf {
+            writer.insert(if req.ivf {
                 Output::Ivf(IvfWriter::new(output, &config).map_err(|e| e.to_string())?)
             } else {
                 Output::AnnexB(output)
-            });
+            })
+        };
+        match sink {
+            Output::Ivf(writer) => writer.write_packet(packet),
+            Output::AnnexB(writer) => writer.write_all(&packet.data),
         }
-        match &mut writer {
-            Some(Output::Ivf(writer)) => writer.write_packet(packet).map_err(|e| e.to_string())?,
-            Some(Output::AnnexB(writer)) => {
-                writer.write_all(&packet.data).map_err(|e| e.to_string())?;
-            }
-            None => {}
-        }
+        .map_err(|e| e.to_string())?;
         on_event(EncodeEvent::Packet(packet));
         if req.stats {
             for s in &packet.stats {
@@ -631,9 +707,6 @@ pub fn run(
         }
     }
     if let Some(&(frame, _, _)) = req.sequence_change.get(next_change) {
-        if writer.take().is_some() {
-            let _ = std::fs::remove_file(&req.output);
-        }
         return Err(format!(
             "--sequence-change at frame {frame} was not reached (input ended after {frames_read} frames)"
         ));
@@ -648,6 +721,12 @@ pub fn run(
         }
         Some(Output::AnnexB(mut writer)) => writer.flush().map_err(|e| e.to_string())?,
         None => return Err("the input has no frames".to_owned()),
+    }
+    if let Some((temp, target)) = &pending.0 {
+        ctx(fs::rename(temp, target), || {
+            format!("failed to publish output file: {}", req.output.display())
+        })?;
+        pending.0 = None;
     }
     Ok(())
 }

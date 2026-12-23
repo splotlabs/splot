@@ -868,16 +868,45 @@ fn single_atlas_streams_validate_strict_inspect_and_decode() {
     assert_eq!(dec_raw(&obu, "").len(), FRAMES * frame_bytes(WIDTH, HEIGHT));
 }
 #[test]
+fn encode_failure_preserves_input_and_output() {
+    let input = y4m8(3);
+    let bytes = input.read();
+    for flags in [
+        "--preset 10",
+        "--output-format annexb --low-delay --preset 10",
+    ] {
+        enc_exit2(&input, &input, &[flags]);
+        assert_eq!(input.read(), bytes);
+    }
+    #[cfg(unix)]
+    {
+        let link = Tmp::out("ivf");
+        std::fs::hard_link(&*input, &*link).unwrap();
+        enc_exit2(&input, &link, &["--preset 10 --low-delay"]);
+        assert_eq!(link.read(), bytes);
+    }
+    let short = Tmp::input("y4m", &bytes[..bytes.len() - 1]);
+    enc_exit2(&short, &input, &["--preset 10 --low-delay"]);
+    assert_eq!(input.read(), bytes);
+}
+#[test]
 fn sequence_change_cli_annexb_validates_strict_and_ivf_refuses_dim_change() {
-    let (inp, ivf) = (y4m8(8), Tmp::out("ivf"));
-    let bad_ivf = run_flags(
-        &["encode", inp.s(), "-o", ivf.s()],
-        "--output-format ivf --preset 10 --sequence-change 4:48x24",
-    );
-    assert!(
-        !bad_ivf.status.success()
-            && String::from_utf8_lossy(&bad_ivf.stderr).contains("--output-format annexb")
-    );
+    let inp = y4m8(8);
+    let output = Tmp::input("ivf", b"original");
+    for (flags, message) in [
+        (
+            "--output-format ivf --preset 10 --sequence-change 4:48x24",
+            "--output-format annexb",
+        ),
+        (
+            "--output-format annexb --preset 10 --low-delay --sequence-change 20:48x24",
+            "was not reached",
+        ),
+    ] {
+        let r = run_flags(&["encode", inp.s(), "-o", output.s()], flags);
+        assert!(!r.status.success() && String::from_utf8_lossy(&r.stderr).contains(message));
+        assert_eq!(output.read(), b"original");
+    }
     let same = enc_val(
         &inp,
         "ivf",
@@ -905,14 +934,6 @@ fn sequence_change_cli_annexb_validates_strict_and_ivf_refuses_dim_change() {
         }
     }
     assert_eq!(seq_ids, [0, 1]);
-    let unreached = run_flags(
-        &["encode", inp.s(), "-o", ivf.s()],
-        "--output-format annexb --preset 10 --sequence-change 20:48x24",
-    );
-    assert!(
-        !unreached.status.success()
-            && String::from_utf8_lossy(&unreached.stderr).contains("was not reached")
-    );
     let bad_crop = Tmp::out("obu");
     let _ = std::fs::remove_file(&*bad_crop);
     let r = run_flags(
