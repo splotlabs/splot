@@ -101,7 +101,7 @@ impl Status {
             add(format_args!("eta {}", clock(elapsed * (1.0 - done) / done)));
         }
         if self.bytes > 0 {
-            if let Some(rate) = self.rate.filter(|_| self.frames > 0) {
+            if let Some(rate) = self.rate {
                 let bits_per_second = self.bytes as f64 * 8.0 * rate / self.frames as f64;
                 add(format_args!("{}b/s", scaled(bits_per_second)));
             }
@@ -121,14 +121,12 @@ fn digits(value: f64) -> String {
 }
 
 /// `value` with the SI prefix that keeps it below 1000.
-fn scaled(mut value: f64) -> String {
-    let mut prefixes = ["", "k", "M", "G"].into_iter();
-    while value >= 1000.0 && prefixes.len() > 1 {
-        value /= 1000.0;
-        prefixes.next();
-    }
-    let prefix = prefixes.next().unwrap_or_default();
-    format!("{} {prefix}", digits(value))
+fn scaled(value: f64) -> String {
+    let (unit, prefix) = [(1e9, "G"), (1e6, "M"), (1e3, "k")]
+        .into_iter()
+        .find(|&(unit, _)| value >= unit)
+        .unwrap_or((1.0, ""));
+    format!("{} {prefix}", digits(value / unit))
 }
 
 /// `seconds` as `12.3s`, `4:05` or `1:02:03`.
@@ -218,10 +216,10 @@ fn unwrapped(line: &str) -> String {
     }
 }
 
-/// Shows the status line until it is dropped.
+/// Shows the status line until [`Meter::finish`].
 pub(crate) struct Meter {
     shared: Arc<Shared>,
-    painter: Option<JoinHandle<()>>,
+    painter: JoinHandle<()>,
 }
 
 impl Meter {
@@ -232,13 +230,10 @@ impl Meter {
         label: &'static str,
     ) -> Result<Option<Self>> {
         let terminal = io::stderr().is_terminal();
-        let show = match mode {
-            ProgressMode::Auto => terminal && !stdout_in_use,
-            ProgressMode::On => true,
-            ProgressMode::Off => false,
-        };
-        if !show {
-            return Ok(None);
+        match mode {
+            ProgressMode::On => {}
+            ProgressMode::Auto if terminal && !stdout_in_use => {}
+            ProgressMode::Auto | ProgressMode::Off => return Ok(None),
         }
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
@@ -251,10 +246,7 @@ impl Meter {
         let painted = Arc::clone(&shared);
         let painter =
             splot_parallel::spawn_thread("splot-progress", move || painted.paint(terminal))?;
-        Ok(Some(Self {
-            shared,
-            painter: Some(painter),
-        }))
+        Ok(Some(Self { shared, painter }))
     }
 
     pub(crate) fn shared(&self) -> Arc<Shared> {
@@ -264,16 +256,8 @@ impl Meter {
     /// Leaves the last status on the screen, as completed or as far as the command came.
     pub(crate) fn finish(self, completed: bool) {
         self.shared.lock().completed = Some(completed);
-    }
-}
-
-impl Drop for Meter {
-    fn drop(&mut self) {
-        self.shared.lock().completed.get_or_insert(false);
         self.shared.wake.notify_one();
-        if let Some(painter) = self.painter.take() {
-            let _ = painter.join();
-        }
+        let _ = self.painter.join();
     }
 }
 
