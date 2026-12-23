@@ -125,11 +125,14 @@ pub fn parse_sequence_change(value: &str) -> Result<(u64, u32, u32), String> {
     Ok((frame, width, height))
 }
 
-/// Parses `--tiles COLSxROWS`.
+/// Parses `--tiles auto|COLSxROWS`.
 ///
 /// # Errors
-/// Returns an error message when the value is not a valid `COLSxROWS` power-of-two tile grid.
+/// Returns an error message when the value is not `auto` or a valid `COLSxROWS` power-of-two tile grid.
 pub fn parse_tiles(value: &str) -> Result<TileLayout, String> {
+    if value == "auto" {
+        return Ok(TileLayout::Auto);
+    }
     let log2 = |count: &str| match count.parse::<u32>() {
         Ok(count)
             if count.is_power_of_two() && count.ilog2() <= u32::from(TileLayout::MAX_LOG2) =>
@@ -142,7 +145,7 @@ pub fn parse_tiles(value: &str) -> Result<TileLayout, String> {
     };
     let (cols, rows) = value
         .split_once('x')
-        .ok_or_else(|| format!("`{value}` is not COLSxROWS"))?;
+        .ok_or_else(|| format!("`{value}` is not auto or COLSxROWS"))?;
     Ok(TileLayout::Uniform {
         cols_log2: log2(cols)?,
         rows_log2: log2(rows)?,
@@ -460,13 +463,20 @@ pub fn run(req: &CliEncodeRequest) -> Result<(), String> {
     config.threads = req.threads;
     config.tiles = if req.tile_widths.is_empty() && req.tile_heights.is_empty() {
         req.tiles.clone()
-    } else if req.tiles == TileLayout::default() {
+    } else if matches!(
+        req.tiles,
+        TileLayout::Auto
+            | TileLayout::Uniform {
+                cols_log2: 0,
+                rows_log2: 0
+            }
+    ) {
         TileLayout::Explicit {
             widths: req.tile_widths.clone(),
             heights: req.tile_heights.clone(),
         }
     } else {
-        return Err("--tile-widths and --tile-heights need --tiles 1x1".to_owned());
+        return Err("--tile-widths and --tile-heights need --tiles auto or 1x1".to_owned());
     };
     config.tile_groups = req.tile_groups;
     config.disable_loopfilters_across_tiles = req.disable_loopfilters_across_tiles;

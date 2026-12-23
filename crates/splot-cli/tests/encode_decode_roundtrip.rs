@@ -515,7 +515,7 @@ fn encode_444_output_is_byte_identical_across_thread_counts() {
 }
 fn byte_identical_across_thread_counts(sub: (usize, usize)) {
     let inp = Tmp::input("y4m", &synthetic_y4m(8, sub, 10).0);
-    for (tiles, preset) in [("1x1", "6"), ("2x1", "7")] {
+    for (tiles, preset) in [("1x1", "6"), ("2x1", "7"), ("auto", "8")] {
         let [s1, s3] = ["1", "3"].map(|t| {
             let ivf = Tmp::out("ivf");
             enc(
