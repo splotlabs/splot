@@ -108,15 +108,6 @@ fn load_as_u32<S: Simd, T: ReconSample>(simd: S, samples: &[T]) -> u32x8<S> {
 }
 
 /// The first eight `u16` samples of `samples` in `i32` lanes.
-#[expect(
-    clippy::inline_always,
-    reason = "a kernel calls it in its loop and its final group; out of line it loses the target features"
-)]
-#[inline(always)]
-fn load_u16_as_i32<S: Simd>(simd: S, samples: &[u16]) -> i32x8<S> {
-    load_as_u32(simd, samples).bitcast()
-}
-
 /// Packs fewer than 16 bytes into the top bytes of two little-endian `u64` words.
 #[expect(
     clippy::inline_always,
@@ -319,15 +310,6 @@ fn load_last_as_u32<S: Simd, T: ReconSample>(simd: S, row: &[T]) -> u32x8<S> {
 }
 
 /// Loads the final 8 `u16` values of `row` widened into `i32x8`.
-#[expect(
-    clippy::inline_always,
-    reason = "keeps the load in the caller's target-feature scope"
-)]
-#[inline(always)]
-fn load_last_u16_as_i32<S: Simd>(simd: S, row: &[u16]) -> i32x8<S> {
-    load_last_as_u32(simd, row).bitcast()
-}
-
 /// Loads the final 8 `u32` values of `row` in registers (zero-padded below when shorter).
 #[expect(
     clippy::inline_always,
