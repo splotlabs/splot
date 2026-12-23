@@ -224,6 +224,9 @@ fn fast_first_pass_screen_levels(
     Some(mask)
 }
 
+/// The luma SAD of a square against the first reference and whether the square
+/// around it must split. A square that a hash match predicts stays whole, but
+/// the squares around it do not share its displacement.
 fn fast_first_pass_screen_square(
     motion: &MotionSearch,
     (x, y, s): (usize, usize, usize),
@@ -245,7 +248,7 @@ fn fast_first_pass_screen_square(
         )
         && u64::from(hsad) <= (area >> 1)
     {
-        return Some((u64::from(hsad), false));
+        return Some((u64::from(hsad), true));
     }
     let half = s / 2;
     let s0 = motion.colocated_sad((x, y, half, half))?;

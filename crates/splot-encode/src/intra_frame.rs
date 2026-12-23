@@ -57,6 +57,7 @@ use crate::preset::{CoeffLevel, FrameKind, PresetContext, PresetParams, Resoluti
 use crate::rate_control::FrameType;
 use crate::rd::coeff_rate::{CdfCoeffRates, RateSink, RowCaches, block_rate};
 use crate::rd::{Bits, Lambda, RdCost};
+use crate::screen::SourceHashTables;
 use crate::tile_writer::coeffs::eob;
 use crate::tile_writer::{
     KeyFrameTileWriter, ResidualCoder, SuperblockDecision, TileWriterError, TransformDecision,
@@ -1297,6 +1298,13 @@ impl IntraFrameCoder {
             (&self.pre_seq_obus, &key_obus, self.xlayer),
             bru_params.zip(bru_tile_active.as_deref()),
         )?;
+        let hashes_source =
+            preset.palette && preset.fsc && plan.refresh_frame_flags != 0 && !single;
+        let source_hashes = hashes_source
+            .then(|| SourceHashTables::new(source, preset))
+            .flatten()
+            .map(Arc::new);
+        let layers = (plan.mlayer, plan.tlayer);
         let coded = CodedFrame {
             temporal_unit,
             recon: SharedFrame::new(recon),
@@ -1304,7 +1312,7 @@ impl IntraFrameCoder {
             display_index: plan.display_index,
             film_grain_model: !grain_obu_empty,
             next: None,
-            reference: Some((core, initial, cdfs, ccso_blocks, (plan.mlayer, plan.tlayer))),
+            reference: Some((core, initial, cdfs, ccso_blocks, layers, source_hashes)),
             tip_output: None,
             bru_inactive: None,
             bru_source: (self.params.tools.bru && plan.refresh_frame_flags & 1 == 1)

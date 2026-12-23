@@ -34,7 +34,7 @@ impl CodedState {
 
     /// Stores `frame`, which coded against `self`, in the slots it refreshes.
     pub(crate) fn store(&mut self, frame: &mut CodedFrame) -> Result<StoredFrame> {
-        let (core, initial, cdfs, ccso_blocks, layers) =
+        let (core, initial, cdfs, ccso_blocks, layers, hashes) =
             frame.reference.take().ok_or(Error::Unsupported {
                 what: "a frame committed twice",
             })?;
@@ -54,6 +54,12 @@ impl CodedState {
                 layers,
             )
             .map_err(coding("reference update"))?;
+        if let (Some(hashes), Some(cache)) = (
+            hashes,
+            self.references.ref_slot_cache(refreshed.trailing_zeros()),
+        ) {
+            let _ = cache.source_hashes.set(hashes);
+        }
         Ok((core, layers))
     }
 

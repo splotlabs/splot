@@ -85,6 +85,38 @@ fn avm_decodes_cfl_filters_like_splot() {
     }
 }
 
+/// A coarser quantizer never makes the key frame of a text page larger: the
+/// first pass knows that small leaves copy earlier glyphs, so it does not
+/// merge them into large leaves with a residual.
+#[test]
+fn text_key_frame_size_falls_with_the_quantizer() {
+    let config = config(256, 128, BitDepth::Eight, 6, 90);
+    let random = |seed: usize| (seed as u32 + 1).wrapping_mul(2_654_435_761) >> 13;
+    let glyph = |x: usize, y: usize| {
+        let letter = random(y / 16 * 32 + x / 8) as usize % 26;
+        let stroke = random(letter * 64 + y % 16 / 2 * 4 + x % 8 / 2);
+        let ink = (2..14).contains(&(y % 16)) && x % 8 < 6 && stroke % 5 < 2;
+        if ink { 20 } else { 235 }
+    };
+    let planes = [
+        (0..256 * 128).map(|at| glyph(at % 256, at / 256)).collect(),
+        vec![128; 128 * 64],
+        vec![128; 128 * 64],
+    ];
+    let page = SourceFrame::new(&config, 0, planes).unwrap();
+    let plan = crate::gop::plan(0, config.keyint);
+    let sizes = [128, 160, 176, 192].map(|qindex| {
+        let mut coder =
+            IntraFrameCoder::with_preset(&config, &crate::preset::SCREEN_PRESETS[6]).unwrap();
+        let coded = coder.encode_frame(&page, &plan, qindex).unwrap();
+        coded.temporal_unit.len()
+    });
+    assert!(
+        sizes.is_sorted_by(|fine, coarse| fine >= coarse),
+        "{sizes:?}"
+    );
+}
+
 /// Preset 9, fast enough for debug tests, with `set` applied.
 fn preset_with(set: impl FnOnce(&mut PresetParams)) -> &'static PresetParams {
     let mut preset = *crate::test_support::tool_row(9);
@@ -398,6 +430,110 @@ fn screen_streams_code_palette_leaves() {
         let (units, ..) = cfl_stream(case(threads), preset, 0, screen_frame);
         assert!(units == one, "{threads} threads");
     }
+}
+
+/// A page whose luma at `(x, y)` is one of `levels` random values of column `x`
+/// and row `row(x, y)`. With more levels than a palette has, a coarse key frame
+/// does not keep it.
+fn random_page(
+    config: &Config,
+    pts: u64,
+    levels: u32,
+    row: impl Fn(usize, usize) -> usize,
+) -> SourceFrame {
+    let sizes = config.plane_sizes().unwrap();
+    let planes = core::array::from_fn(|plane| {
+        let (width, height) = (sizes[plane].width(), sizes[plane].height());
+        let level = |at: usize| {
+            let (x, y) = (at % width, at / width);
+            let mixed = ((x + row(x, y) * width) as u32).wrapping_mul(0x9E37_79B1);
+            (mixed ^ mixed >> 15).wrapping_mul(0x85EB_CA77) % levels
+        };
+        let sample = |at| {
+            if plane > 0 {
+                128
+            } else {
+                96 + level(at) as u16
+            }
+        };
+        (0..width * height).map(sample).collect()
+    });
+    SourceFrame::new(config, pts, planes).unwrap()
+}
+
+/// A page that scrolls after a key frame finds the scroll vector by its block
+/// hashes, also when the key frame lost the samples of the page.
+#[test]
+fn scrolled_page_finds_the_scroll_vector_after_a_lossy_key_frame() {
+    const LINES: usize = 40;
+    const QP: u16 = 230;
+    let config = config(256, 192, BitDepth::Eight, 9, QP);
+    let mut coder =
+        IntraFrameCoder::with_preset(&config, &crate::preset::SCREEN_PRESETS[10]).unwrap();
+    let key = crate::gop::plan(0, config.keyint);
+    coder
+        .encode_frame(&random_page(&config, 0, 64, |_, y| y), &key, QP)
+        .unwrap();
+    let context = crate::preset::PresetContext::default();
+    let core = crate::gop::plan(1, config.keyint)
+        .header(
+            &coder.sequence,
+            &coder.state.references,
+            u32::from(QP),
+            &FrameFilterParams::default(),
+            crate::gop::frame_tools((&coder.preset, context), &coder.tiles, u32::from(QP)),
+        )
+        .unwrap();
+    let writer =
+        KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
+    let source = PaddedSource::new(
+        &random_page(&config, 1, 64, |_, y| y + LINES),
+        coder.chroma,
+        320,
+        256,
+    );
+    let motion = MotionSearch::new_cached(
+        writer.syntax(),
+        &source,
+        (&coder.preset, context),
+        Lambda::from_qindex(QP.into(), BitDepth::Eight).unwrap(),
+        Vec::new(),
+        Some(&coder.state.references),
+    )
+    .unwrap()
+    .unwrap();
+    for y in (0..192 - LINES - 16).step_by(16) {
+        for x in (0..256).step_by(16) {
+            let found = motion.hash_search_cost(0, (x, y, 16, 16), MotionVector::default());
+            assert_eq!(
+                found.map(|(vector, ..)| vector),
+                Some((0, LINES as i32)),
+                "{x},{y}"
+            );
+        }
+    }
+}
+
+/// A 32x32 cell that moves on a still page codes as a copy: the 64x64 square
+/// around it splits, although its SAD without motion is low.
+#[test]
+fn moving_cell_of_a_still_page_splits_from_it() {
+    let config = config(128, 64, BitDepth::Eight, 9, 20);
+    let mut coder =
+        IntraFrameCoder::with_preset(&config, &crate::preset::SCREEN_PRESETS[10]).unwrap();
+    let still = random_page(&config, 0, 20, |_, y| y);
+    let moved = random_page(&config, 1, 20, |x, y| y + if x.max(y) < 32 { 8 } else { 0 });
+    let mut size = |source: &SourceFrame, index, qp| {
+        let plan = crate::gop::plan(index, config.keyint);
+        coder
+            .encode_frame(source, &plan, qp)
+            .unwrap()
+            .temporal_unit
+            .len()
+    };
+    size(&still, 0, 8);
+    let bytes = size(&moved, 1, 50);
+    assert!(bytes < 40, "{bytes} bytes");
 }
 
 /// Frame `index` of a 24x16 glyph tile repeated over the frame, panning by
