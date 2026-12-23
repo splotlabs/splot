@@ -34,13 +34,13 @@ helpers! {
     fn key_upd(flags: u32) -> FrameRefUpdate<'static> {
         let mut facts = RefSlotFacts::minimal(64, 64, 0);
         (facts.base_q_idx, facts.delta_q_u_ac, facts.delta_q_v_ac, facts.lr_frame_filter_class_counts) = (70, -2, 3, [1, 0, 0]);
-        FrameRefUpdate { refresh_frame_flags: flags, facts, saved_gm: (ID_GM.1, ID_GM.2), lr_banks: [None; 3] }
+        FrameRefUpdate { refresh_frame_flags: flags, facts, saved_gm: ID_GM, lr_banks: [None; 3] }
     }
     fn inter_upd(flags: u32) -> FrameRefUpdate<'static> {
         let mut facts = RefSlotFacts::minimal(64, 64, 1);
         (facts.implicit_output_frame, facts.immediate_output_frame) = (true, false);
         (facts.base_q_idx, facts.delta_q_u_ac, facts.delta_q_v_ac, facts.frame_type, facts.num_total_refs) = (109, 4, -1, FrameType::Inter, 1);
-        FrameRefUpdate { refresh_frame_flags: flags, facts, saved_gm: (ID_GM.1, ID_GM.2), lr_banks: [None; 3] }
+        FrameRefUpdate { refresh_frame_flags: flags, facts, saved_gm: ID_GM, lr_banks: [None; 3] }
     }
     fn buf8() -> RuntimeReferenceBuffer { RuntimeReferenceBuffer::new(8).unwrap() }
     fn valid_n(b: &RuntimeReferenceBuffer) -> usize { (0..b.len()).filter(|&i| b.header.is_valid(i)).count() }

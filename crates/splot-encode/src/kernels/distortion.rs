@@ -12,11 +12,9 @@
 
 use fearless_simd::{
     Bytes as _, Simd, SimdBase, SimdCombine as _, SimdInt, SimdIntWiden as _, SimdMask as _,
-    SimdWiden as _, i16x8, i32x4, i32x8, u16x8, u16x16, u32x8, u64x2, u64x4,
+    SimdSplit as _, SimdWiden as _, i16x8, i16x16, i32x4, i32x8, u16x8, u16x16, u32x8, u64x2,
+    u64x4,
 };
-
-#[cfg(target_arch = "x86_64")]
-use fearless_simd::{Avx2, i16x16};
 use splot_recon::ReconSample;
 
 use super::motion::load8;
@@ -1021,85 +1019,71 @@ pub(super) fn satd_simd(
     })
 }
 
-#[cfg(target_arch = "x86_64")]
-fearless_simd::kernel!(
-    /// Two independent tiles. Three shuffles exchange the row and lane indices
-    /// inside each 128-bit half without exchanging values between tiles.
-    #[inline]
-    fn hadamard_pair_avx2(t: Avx2, v: [i16x16<Avx2>; 8]) -> i32x8<Avx2> {
-        use core::arch::x86_64::*;
-        use fearless_simd::SimdInto;
-        let mut v = v;
-        hadamard_columns(&mut v);
-        for _ in 0..3 {
-            let input = v;
-            for k in 0..4 {
-                let (a, b) = (input[k].into(), input[k + 4].into());
-                v[2 * k] = _mm256_unpacklo_epi16(a, b).simd_into(t);
-                v[2 * k + 1] = _mm256_unpackhi_epi16(a, b).simd_into(t);
+/// Each 128-bit half holds an independent 8×8 tile. Interleave within
+/// each tile so that the same horizontal butterfly works for both.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn paired_satd<S: Simd>(
+    t: S,
+    (src, src_stride): (&[u16], usize),
+    (pred, pred_stride): (&[u16], usize),
+    (width, height): (usize, usize),
+) -> Option<u64> {
+    let mut bits = u16x16::splat(t, 0);
+    let mut acc = i32x8::splat(t, 0);
+    let mut diff = |s: u16x16<S>, p: u16x16<S>| {
+        bits |= s | p;
+        (s - p).cast_signed()
+    };
+    let mut add = |mut rows: [i16x16<S>; 8]| {
+        splot_core::in_scope!(t, {
+            hadamard_columns(&mut rows);
+            for &[lo, hi] in rows.as_chunks::<2>().0 {
+                let pairs = hadamard_pair::<S, _, 8>(lo, hi, |a, b| {
+                    let (a0, a1) = a.split();
+                    let (b0, b1) = b.split();
+                    let (lo0, hi0) = a0.interleave(b0);
+                    let (lo1, hi1) = a1.interleave(b1);
+                    (lo0.combine(lo1), hi0.combine(hi1))
+                });
+                acc += pairs.pairwise_widening_add();
             }
-        }
-        for half in v.as_chunks_mut::<4>().0 {
-            hadamard_columns(half);
-        }
-        let mut acc = i32x8::splat(t, 0);
-        for k in 0..4 {
-            acc += v[k].abs().max(v[k + 4].abs()).pairwise_widening_add();
-        }
-        acc
-    }
-);
-
-#[cfg(target_arch = "x86_64")]
-fearless_simd::kernel!(
-    #[inline]
-    fn paired_satd_avx2(
-        t: Avx2,
-        src: &[u16],
-        src_stride: usize,
-        pred: &[u16],
-        pred_stride: usize,
-        width: usize,
-        height: usize,
-    ) -> Option<u64> {
-        let mut bits = u16x16::splat(t, 0);
-        let mut acc = i32x8::splat(t, 0);
-        let mut add = |a: [[u16x16<Avx2>; 2]; 8]| {
-            let rows = a.map(|[s, p]| {
-                bits |= s | p;
-                (s - p).cast_signed()
+        });
+    };
+    if width >= 16 {
+        for y in (0..height).step_by(8) {
+            let slices = core::array::from_fn::<_, 8, _>(|i| {
+                let s = (y + i) * src_stride;
+                let p = (y + i) * pred_stride;
+                (
+                    src[s..s + width].as_chunks::<16>().0,
+                    pred[p..p + width].as_chunks::<16>().0,
+                )
             });
-            acc += hadamard_pair_avx2(t, rows);
-        };
-        if width.is_multiple_of(16) {
-            for y in (0..height).step_by(8) {
-                for x in (0..width).step_by(16) {
-                    add(core::array::from_fn(|i| {
-                        let load = |a: &[u16], s| {
-                            u16x16::from_slice(t, &a[(y + i) * s + x..(y + i) * s + x + 16])
-                        };
-                        [load(src, src_stride), load(pred, pred_stride)]
-                    }));
-                }
-            }
-        } else {
-            for y in (0..height).step_by(16) {
-                add(core::array::from_fn(|i| {
-                    let load = |a: &[u16], s| {
-                        let row = |r: usize| u16x8::from_slice(t, &a[r * s..r * s + 8]);
-                        row(y + i).combine(row(y + i + 8))
-                    };
-                    [load(src, src_stride), load(pred, pred_stride)]
-                }));
+            for x in 0..width / 16 {
+                add(slices
+                    .map(|(s, p)| diff(u16x16::load_array(t, s[x]), u16x16::load_array(t, p[x]))));
             }
         }
-        bits.simd_le(1023)
-            .all_true()
-            .then(|| 2 * acc.reduce_sum() as u64)
+    } else {
+        for y in (0..height).step_by(16) {
+            add(core::array::from_fn(|i| {
+                let load = |a: &[u16], s| {
+                    let strip = &a[(y + i) * s..(y + i + 8) * s + 8];
+                    let first = u16x8::from_slice(t, &strip[..8]);
+                    first.combine(u16x8::from_slice(t, &strip[strip.len() - 8..]))
+                };
+                diff(load(src, src_stride), load(pred, pred_stride))
+            }));
+        }
     }
-);
+    bits.simd_le(1023)
+        .all_true()
+        .then(|| 2 * acc.reduce_sum() as u64)
+}
 
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn satd_kernel<S: Simd>(
     simd: S,
     src: &[u16],
@@ -1123,24 +1107,22 @@ fn satd_kernel<S: Simd>(
     if satd_tile(dims) == 4 {
         for (y, x) in tile_origins(dims, 4) {
             let (a, b) = tile_at(y, x);
-            total += row_hadamard_magnitudes(simd, column_hadamard_4(simd, a, b));
+            total += wide_satd::<S, i32x4<S>, 4>(simd, a, b);
         }
         return total;
     }
-    #[cfg(target_arch = "x86_64")]
-    if let Some(t) = simd.level().as_avx2() {
-        let (width, height) = (dims.width(), dims.height());
-        if (width.is_multiple_of(16) || (width == 8 && height.is_multiple_of(16)))
-            && src_stride >= width
-            && pred_stride >= width
-            && let (Some(s), Some(p)) = (
-                src.get(..(height - 1) * src_stride + width),
-                pred.get(..(height - 1) * pred_stride + width),
-            )
-            && let Some(sum) = paired_satd_avx2(t, s, src_stride, p, pred_stride, width, height)
-        {
-            return sum;
-        }
+    let (width, height) = (dims.width(), dims.height());
+    if S::i16s::LEN >= 16
+        && (width >= 16 || height >= 16)
+        && src_stride >= width
+        && pred_stride >= width
+        && let (Some(s), Some(p)) = (
+            src.get(..(height - 1) * src_stride + width),
+            pred.get(..(height - 1) * pred_stride + width),
+        )
+        && let Some(sum) = paired_satd(simd, (s, src_stride), (p, pred_stride), (width, height))
+    {
+        return sum;
     }
     for (y, x) in tile_origins(dims, 8) {
         let (a, b) = tile_at(y, x);
@@ -1150,7 +1132,7 @@ fn satd_kernel<S: Simd>(
         ) {
             satd8x8_kernel(simd, (src, src_stride), (pred, pred_stride))
         } else {
-            row_hadamard_magnitudes(simd, column_hadamard_8(simd, a, b))
+            wide_satd::<S, i32x8<S>, 8>(simd, a, b)
         };
     }
     total
@@ -1163,42 +1145,105 @@ pub(crate) fn satd8x8((src, sa): (&[u8], usize), (pred, sb): (&[u8], usize)) -> 
     super::encode_simd!(simd => satd8x8_kernel(simd, a, b))
 }
 
-/// DC, vertical and horizontal 8×8 intra costs. SATD uses one source transform.
+/// DC, vertical and horizontal over strided 4×4 or 8×8 tiles. Both axes of a
+/// 4×4 tile repeat, scaling SAD and the unnormalised Hadamard cost by four.
+/// Samples are at most 10 bits, so each 8×8 sum is at most 65,472.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn intra_tile<S: Simd, T: ReconSample, const N: usize>(
+    simd: S,
+    (src, stride): (&[T], usize),
+    above: &[T; N],
+    left: &[T; N],
+    dc: Option<u16>,
+    fast: bool,
+) -> [u32; 3] {
+    let load = |s: &[T]| {
+        if N == 8 {
+            load8(simd, s)
+        } else {
+            u16x8::load_array(simd, core::array::from_fn(|i| s[i % N].to_u16()))
+        }
+    };
+    let top = load(above);
+    let side = load(left);
+    let dc = dc.unwrap_or_else(|| {
+        let pairs = (top + side).cast_signed().pairwise_widening_add();
+        (pairs.reduce_sum() as u16 + 8) >> 4
+    });
+    let row = |i: usize| load(&src[i * stride..]);
+    if fast {
+        let mut sums = [u16x16::splat(simd, 0); 3];
+        let dc = u16x16::splat(simd, dc);
+        let vertical = top.combine(top);
+        for (i, &[a, b]) in left.as_chunks::<2>().0.iter().enumerate() {
+            let pair = row(2 * i).combine(row(2 * i + 1));
+            let splat = |v: T| u16x8::splat(simd, v.to_u16());
+            let horizontal = splat(a).combine(splat(b));
+            for (sum, pred) in sums.iter_mut().zip([dc, vertical, horizontal]) {
+                *sum += (pair - pred).cast_signed().unsigned_abs();
+            }
+        }
+        sums.map(|v| v.cast_signed().pairwise_widening_add().reduce_sum() as u32 * (8 / N) as u32)
+    } else {
+        let rows = core::array::from_fn(|i| row(i % N).cast_signed());
+        intra_satds(simd, rows, dc, top, side)
+    }
+}
+
 #[inline]
 pub(crate) fn intra_costs8x8(
-    (src, stride): (&[u8], usize),
+    src: (&[u8], usize),
     above: [u8; 8],
     left: [u8; 8],
     fast: bool,
 ) -> [u32; 3] {
-    super::encode_simd!(simd => {
-        let top = load8(simd, &above);
-        let side = load8(simd, &left);
-        let dc = ((top + side).reduce_sum() + 8) >> 4;
-        let row = |y: usize| load8(simd, &src[y * stride..]);
-        if fast {
-            let mut sums = [u16x16::splat(simd, 0); 3];
-            let dc = u16x16::splat(simd, dc);
-            let vertical = top.combine(top);
-            for (i, &[a, b]) in left.as_chunks::<2>().0.iter().enumerate() {
-                let pair = row(2 * i).combine(row(2 * i + 1));
-                let splat = |value: u8| u16x8::splat(simd, u16::from(value));
-                let horizontal = splat(a).combine(splat(b));
-                for (sum, pred) in sums.iter_mut().zip([dc, vertical, horizontal]) {
-                    *sum += (pair - pred).cast_signed().unsigned_abs();
+    super::encode_simd!(simd => intra_tile(simd, src, &above, &left, None, fast))
+}
+
+/// Costs in IntraMode order for a complete block with one DC value across all tiles.
+#[inline]
+pub(crate) fn intra_costs(
+    src: (&[u16], usize),
+    above: &[u16],
+    left: &[u16],
+    dc: u16,
+    fast: bool,
+) -> [u32; 3] {
+    #[expect(clippy::inline_always, reason = "retain SIMD target features")]
+    #[inline(always)]
+    fn accumulate<S: Simd, const N: usize>(
+        t: S,
+        (src, stride): (&[u16], usize),
+        above: &[u16],
+        left: &[u16],
+        dc: u16,
+        fast: bool,
+    ) -> [u32; 3] {
+        let mut totals = [0; 3];
+        for (y, l) in left.as_chunks::<N>().0.iter().enumerate() {
+            for (x, a) in above.as_chunks::<N>().0.iter().enumerate() {
+                let block = (&src[N * (y * stride + x)..], stride);
+                let costs = intra_tile(t, block, a, l, Some(dc), fast);
+                for (sum, c) in totals.iter_mut().zip(costs) {
+                    *sum += c;
                 }
             }
-            sums.map(|v| u32::from(v.reduce_sum()))
-        } else {
-            intra_satds(simd, core::array::from_fn(|i| row(i).cast_signed()), dc, top, side)
         }
+        totals.map(|v| v / (64 / (N * N)) as u32)
+    }
+    super::encode_simd!(simd => if above.len().min(left.len()) >= 8 {
+        accumulate::<_, 8>(simd, src, above, left, dc, fast)
+    } else {
+        accumulate::<_, 4>(simd, src, above, left, dc, fast)
     })
 }
 
 /// Repeating an edge changes only the zero frequency along the repeated axis.
-/// The paired transform alternates corrected and original half-magnitudes,
-/// so a dot product with alternating +2 and -2 gives the change in SATD.
-#[inline]
+/// The paired transform groups corrected then original half-magnitudes,
+/// so a dot product with weights +2 and -2 gives the change in SATD.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn intra_satds<S: Simd>(
     simd: S,
     mut rows: [i16x8<S>; 8],
@@ -1209,24 +1254,27 @@ fn intra_satds<S: Simd>(
     let mut row_sums = rows;
     for n in [4, 2, 1] {
         for i in 0..n {
-            let (a, b) = (row_sums[2 * i], row_sums[2 * i + 1]);
-            row_sums[i] = a.unzip_low(b) + a.unzip_high(b);
+            let (lo, hi) = row_sums[i].interleave(row_sums[i + n]);
+            row_sums[i] = lo + hi;
         }
     }
     hadamard_columns(&mut rows);
     let total = satd_from_columns(simd, rows);
     let replace = |sums: i16x8<S>, edge: u16x8<S>| {
-        let diff = sums - (edge.cast_signed() << 3);
-        let pairs = hadamard_pair::<_, _, 8>(diff, sums);
-        let signs = i16x8::load_array(simd, [2, -2, 2, -2, 2, -2, 2, -2]);
-        (total + pairs.pairwise_dot_product(signs).reduce_sum()) as u32
+        splot_core::in_scope!(simd, {
+            let diff = sums - (edge.cast_signed() << 3);
+            let pairs = hadamard_pair::<_, _, 8>(diff, sums, SimdBase::interleave);
+            let signs = i16x8::load_array(simd, [2, 2, 2, 2, -2, -2, -2, -2]);
+            (total + pairs.pairwise_dot_product(signs).reduce_sum()) as u32
+        })
     };
-    let sum = i32::from(rows[0].reduce_sum());
+    let sum = i32::from(rows[0].cast_unsigned().reduce_sum());
     let dc = (total - sum) as u32 + sum.abs_diff(i32::from(dc) * 64);
     [dc, replace(rows[0], top), replace(row_sums[0], side)]
 }
 
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn satd8x8_kernel<S: Simd, T: ReconSample>(
     simd: S,
     (src, sa): (&[T], usize),
@@ -1242,7 +1290,7 @@ fn satd8x8_kernel<S: Simd, T: ReconSample>(
     if let (Some(a), Some(b)) = (T::u16_slice(src), T::u16_slice(pred))
         && bits.simd_gt(1023).any_true()
     {
-        return row_hadamard_magnitudes(simd, column_hadamard_8(simd, (a, sa), (b, sb)));
+        return wide_satd::<S, i32x8<S>, 8>(simd, (a, sa), (b, sb));
     }
     hadamard_columns(&mut rows);
     satd_from_columns(simd, rows) as u64
@@ -1250,85 +1298,62 @@ fn satd8x8_kernel<S: Simd, T: ReconSample>(
 
 /// The final butterfly gives |a+b| + |a-b| = 2 max(|a|,|b|). For 10-bit
 /// inputs each partial magnitude is at most 32 * 1023, within i16.
-#[inline]
-fn hadamard_pair<S: Simd, V: SimdInt<S>, const N: usize>(mut lo: V, mut hi: V) -> V {
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn hadamard_pair<S: Simd, V: SimdInt<S>, const N: usize>(
+    mut lo: V,
+    mut hi: V,
+    zip: impl Fn(V, V) -> (V, V),
+) -> V {
     for _ in 1..N.trailing_zeros() {
-        let (even, odd) = (lo.unzip_low(hi), lo.unzip_high(hi));
-        (lo, hi) = (even + odd, even - odd);
+        let (a, b) = zip(lo, hi);
+        (lo, hi) = (a + b, a - b);
     }
     let (lo, hi) = (lo.abs(), hi.abs());
-    lo.unzip_low(hi).max(lo.unzip_high(hi))
+    let (a, b) = zip(lo, hi);
+    a.max(b)
 }
 
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn satd_from_columns<S: Simd>(simd: S, rows: [i16x8<S>; 8]) -> i32 {
     let mut acc = i32x4::splat(simd, 0);
     for &[lo, hi] in rows.as_chunks::<2>().0 {
-        acc += hadamard_pair::<S, _, 8>(lo, hi).pairwise_widening_add();
+        acc += hadamard_pair::<S, _, 8>(lo, hi, SimdBase::interleave).pairwise_widening_add();
     }
     2 * acc.reduce_sum()
 }
 
-#[inline]
-fn row_hadamard_magnitudes<S: Simd, V: SimdInt<S, Element = i32>, const N: usize>(
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn wide_satd<S: Simd, V: SimdInt<S, Element = i32, Array = [i32; N]>, const N: usize>(
     simd: S,
-    rows: [V; N],
+    (src, sa): (&[u16], usize),
+    (pred, sb): (&[u16], usize),
 ) -> u64 {
+    let mut rows: [V; N] =
+        if let (Some(a), Some(b)) = (src.get(..(N - 1) * sa + N), pred.get(..(N - 1) * sb + N)) {
+            let load = |s: &[u16]| {
+                if N == 8 {
+                    return load_u16_as_i32(simd, s);
+                }
+                let a: u16x8<S> = u64x2::load_array(simd, pack_low_u16_8(&s[..N])).bitcast();
+                let (lo, hi) = a.widen();
+                lo.combine(hi).bitcast::<i32x8<S>>()
+            };
+            core::array::from_fn(|i| {
+                let d = load(&a[i * sa..]) - load(&b[i * sb..]);
+                V::from_slice(simd, &d.as_slice()[..N])
+            })
+        } else {
+            short_tile_diffs::<S, V, N>(simd, (src, sa), (pred, sb))
+        };
+    hadamard_columns(&mut rows);
     let mut acc = V::splat(simd, 0);
     for &[lo, hi] in rows.as_chunks::<2>().0 {
-        acc += hadamard_pair::<S, _, N>(lo, hi);
+        acc += hadamard_pair::<S, _, N>(lo, hi, SimdBase::interleave);
     }
     2 * u64::from(acc.reduce_sum() as u32)
-}
-
-#[inline]
-fn column_hadamard_8<S: Simd>(
-    simd: S,
-    (src, src_stride): (&[u16], usize),
-    (pred, pred_stride): (&[u16], usize),
-) -> [i32x8<S>; 8] {
-    let mut v = if let (Some(a), Some(b)) = (
-        src.get(..7 * src_stride + 8),
-        pred.get(..7 * pred_stride + 8),
-    ) {
-        core::array::from_fn(|i| {
-            load_u16_as_i32(simd, &a[i * src_stride..])
-                - load_u16_as_i32(simd, &b[i * pred_stride..])
-        })
-    } else {
-        short_tile_diffs::<S, i32x8<S>, 8>(simd, (src, src_stride), (pred, pred_stride))
-    };
-    hadamard_columns(&mut v);
-    v
-}
-
-#[inline]
-fn column_hadamard_4<S: Simd>(
-    simd: S,
-    (src, src_stride): (&[u16], usize),
-    (pred, pred_stride): (&[u16], usize),
-) -> [i32x4<S>; 4] {
-    let mut v = if let (Some(a), Some(b)) = (
-        src.get(..3 * src_stride + 4),
-        pred.get(..3 * pred_stride + 4),
-    ) {
-        let pair = |slice: &[u16], stride: usize, row: usize| {
-            let mut packed = [0u16; 8];
-            packed[..4].copy_from_slice(&slice[row * stride..row * stride + 4]);
-            packed[4..].copy_from_slice(&slice[(row + 1) * stride..(row + 1) * stride + 4]);
-            let (lo, hi) = u16x8::load_array_ref(simd, &packed).widen();
-            (lo.bitcast::<i32x4<S>>(), hi.bitcast::<i32x4<S>>())
-        };
-        let (a0, a1) = pair(a, src_stride, 0);
-        let (a2, a3) = pair(a, src_stride, 2);
-        let (b0, b1) = pair(b, pred_stride, 0);
-        let (b2, b3) = pair(b, pred_stride, 2);
-        [a0 - b0, a1 - b1, a2 - b2, a3 - b3]
-    } else {
-        short_tile_diffs::<S, i32x4<S>, 4>(simd, (src, src_stride), (pred, pred_stride))
-    };
-    hadamard_columns(&mut v);
-    v
 }
 
 #[inline]
@@ -1354,7 +1379,8 @@ fn short_tile_diffs<S: Simd, V: SimdBase<S, Element = i32, Array = [i32; N]>, co
     })
 }
 
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn hadamard_columns<S: Simd, V: SimdInt<S>, const N: usize>(v: &mut [V; N]) {
     let mut half = 1;
     while half < N {

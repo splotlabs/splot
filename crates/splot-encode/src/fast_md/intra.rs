@@ -267,9 +267,8 @@ pub(super) fn maybe_pick_screen_intra(
             && best_satd > area * 3
             && let Ok(dims) = BlockDims::new(w, h)
             && syntax.fast_luma_intra_edges(leaf)?.is_some_and(|edges| {
-                edges
-                    .predict_luma(choice.modes.y_mode, choice.modes.angle_delta, samples)
-                    .unwrap_or(false)
+                choice.modes.angle_delta == 0
+                    && edges.predict_luma(choice.modes.y_mode, samples).is_ok()
             })
             && let Some(pal) = coder.palette.palette(PALETTE_COLORS)
         {
@@ -384,6 +383,7 @@ pub(super) fn score_intra_modes(
     sad_shortlist: bool,
     samples: &mut Vec<u16>,
 ) -> crate::tile_writer::Result<(LeafChoice, RdCost, u64)> {
+    use IntraMode::{Dc, Horizontal, Paeth, Vertical};
     let (w, h) = leaf.dimensions()?;
     let size = (w.ilog2(), h.ilog2());
     let sad_per_bit = lambda.sse_per_bit_q16().isqrt();
@@ -393,103 +393,73 @@ pub(super) fn score_intra_modes(
     let (x, y) = (leaf.col4() * 4, leaf.row4() * 4);
     let dims = BlockDims::new(w, h).ok();
 
-    let mut best: Option<(u64, u64, u32, IntraModes)> = None;
-    if sad_shortlist
-        && let (Some(edges), Some(dims)) = (fast_edges.as_ref(), dims)
-        && modes_list.len() > 2
-    {
-        let mut ranked = [(u64::MAX, IntraMode::Dc, 2u32); 13];
-        let mut rlen = 0usize;
-        for &y_mode in modes_list {
-            if edges.predict_luma(y_mode, 0, samples)? {
-                let sad =
-                    u64::from(kernels().sad(&luma[y * stride + x..], stride, samples, w, dims));
-                let est_bits = match y_mode {
-                    IntraMode::Dc => 2u32,
-                    IntraMode::Vertical | IntraMode::Horizontal => 3,
-                    _ => 5,
-                };
-                let bit_sad = (Bits::whole(est_bits).0 * sad_per_bit) >> 16;
-                ranked[rlen] = (
-                    sad.saturating_add((rate_scale >> 1) * bit_sad),
-                    y_mode,
-                    est_bits,
-                );
-                rlen += 1;
-            }
-        }
-        let top_k = if modes_list.len() > 5 { 2 } else { 1 }.min(rlen);
-        if top_k > 0 {
-            for i in 1..rlen {
-                let mut pos = i;
-                while pos > 0 && ranked[pos - 1].0 > ranked[pos].0 {
-                    ranked.swap(pos - 1, pos);
-                    pos -= 1;
-                }
-            }
-            for &(_, y_mode, est_bits) in &ranked[..top_k] {
-                if edges.predict_luma(y_mode, 0, samples)? {
-                    let satd = kernels().satd(&luma[y * stride + x..], stride, samples, w, dims);
-                    let bit_sad = (Bits::whole(est_bits).0 * sad_per_bit) >> 16;
-                    let score = satd.saturating_add(rate_scale * bit_sad);
-                    let modes = IntraModes {
-                        y_mode,
-                        ..IntraModes::DC
-                    };
-                    if best.is_none_or(|(b, ..)| score < b) {
-                        best = Some((score, satd, est_bits, modes));
-                    }
-                }
-            }
-            if let Some((_, satd, bits, winner)) = best {
-                return Ok((
-                    LeafChoice::largest(winner),
-                    rd_from_satd(lambda, satd, size, bits),
-                    satd,
-                ));
-            }
-        }
-    }
-    for &y_mode in modes_list {
-        let satd = if let (Some(edges), Some(dims)) = (fast_edges.as_ref(), dims)
-            && edges.predict_luma(y_mode, 0, samples)?
-        {
-            kernels().satd(&luma[y * stride + x..], stride, samples, w, dims)
-        } else {
-            if fast_edges.is_none()
-                && modes_list.len() > 4
-                && !matches!(
-                    y_mode,
-                    IntraMode::Dc | IntraMode::Vertical | IntraMode::Horizontal | IntraMode::Paeth
-                )
+    let fast = fast_edges.as_ref().zip(dims);
+    let shortlist = sad_shortlist && fast.is_some() && modes_list.len() > 2;
+    let direct = fast
+        .map(|(edges, _)| edges.cardinal_costs(&luma[y * stride + x..], stride, shortlist))
+        .transpose()?;
+    let mut rank = |modes: &[IntraMode], sad: bool| -> crate::tile_writer::Result<_> {
+        let scale = if sad { rate_scale >> 1 } else { rate_scale };
+        let mut top = [(u64::MAX, 0, 0, Dc); 2];
+        for &y_mode in modes {
+            let cost = if sad == shortlist
+                && let Some(&v) = direct.as_ref().and_then(|v| v.get(y_mode as usize))
             {
-                continue;
+                u64::from(v)
+            } else if let Some((edges, dims)) = fast {
+                edges.predict_luma(y_mode, samples)?;
+                let src = &luma[y * stride + x..];
+                if sad {
+                    u64::from(kernels().sad(src, stride, samples, w, dims))
+                } else {
+                    kernels().satd(src, stride, samples, w, dims)
+                }
+            } else {
+                if fast_edges.is_none()
+                    && modes_list.len() > 4
+                    && !matches!(y_mode, Dc | Vertical | Horizontal | Paeth)
+                {
+                    continue;
+                }
+                let modes = IntraModes {
+                    y_mode,
+                    ..IntraModes::DC
+                };
+                let Ok(cost) = intra_luma_satd(syntax, coder, leaf, modes, samples) else {
+                    continue;
+                };
+                cost
+            };
+            let bits = match y_mode {
+                Dc => 2,
+                Vertical | Horizontal => 3,
+                _ => 5,
+            };
+            let score = cost.saturating_add(scale * ((Bits::whole(bits).0 * sad_per_bit) >> 16));
+            let item = (score, cost, bits, y_mode);
+            if score < top[0].0 {
+                top = [item, top[0]];
+            } else if sad && score < top[1].0 {
+                top[1] = item;
             }
-            let modes = IntraModes {
-                y_mode,
-                ..IntraModes::DC
-            };
-            let Ok(satd) = intra_luma_satd(syntax, coder, leaf, modes, samples) else {
-                continue;
-            };
-            satd
-        };
-        let modes = IntraModes {
-            y_mode,
-            ..IntraModes::DC
-        };
-        let est_bits = match y_mode {
-            IntraMode::Dc => 2u32,
-            IntraMode::Vertical | IntraMode::Horizontal => 3,
-            _ => 5,
-        };
-        let bit_sad = (Bits::whole(est_bits).0 * sad_per_bit) >> 16;
-        let score = satd.saturating_add(rate_scale * bit_sad);
-        if best.is_none_or(|(b, ..)| score < b) {
-            best = Some((score, satd, est_bits, modes));
         }
+        Ok(top)
+    };
+    let selected;
+    let candidates = if shortlist {
+        selected = rank(modes_list, true)?.map(|(.., mode)| mode);
+        &selected[..if modes_list.len() > 5 { 2 } else { 1 }]
+    } else {
+        modes_list
+    };
+    let (score, satd, bits, y_mode) = rank(candidates, false)?[0];
+    if score == u64::MAX {
+        return Err(TileWriterError::Shape("no intra mode"));
     }
-    let (_, satd, bits, winner) = best.ok_or(TileWriterError::Shape("no intra mode"))?;
+    let winner = IntraModes {
+        y_mode,
+        ..IntraModes::DC
+    };
     Ok((
         LeafChoice::largest(winner),
         rd_from_satd(lambda, satd, size, bits),

@@ -1316,9 +1316,8 @@ fn global_motion_models_round_trip_through_the_parser() {
         };
         let refs = slots.view();
         let header = build_inter_frame_header(&view, &refs, &params).unwrap();
-        let (num_total_refs, saved_hints, saved_params) = header.core.saved_global_motion_state();
+        let (saved_hints, saved_params) = header.core.saved_global_motion_state();
         let inter = header.core.inter.as_ref().unwrap();
-        assert_eq!(Some(num_total_refs), inter.num_total_refs);
         assert_eq!(
             saved_hints[..inter.order_hints.len()],
             inter.order_hints[..]
@@ -1670,9 +1669,9 @@ fn global_motion_predict_codes_their_ref_and_the_same_models() {
     let mut refs = slots.view();
     for i in 0..2 {
         refs.slots[i].facts_mut().unwrap().num_total_refs = 1;
-        let mut hints = splot_core::headers::frame::IDENTITY_GLOBAL_MOTION.1;
+        let mut hints = splot_core::headers::frame::IDENTITY_GLOBAL_MOTION.0;
         hints[0] = 2 * slots.hints[i] - 6;
-        refs.set_saved_gm(1 << i, false, hints, [model; 7]);
+        refs.set_saved_gm(1 << i, false, (hints, [model; 7]));
     }
     let off = build_inter_frame_header(&view, &refs, &params).unwrap();
     let on = build_inter_frame_header(&view, &refs, &predict).unwrap();
@@ -1684,7 +1683,7 @@ fn global_motion_predict_codes_their_ref_and_the_same_models() {
     assert_eq!(gm(&on).references, gm(&off).references);
     assert_eq!(gm(&on).references[0].gm_params, model);
     let mut refs_restricted = refs.clone();
-    refs_restricted.set_saved_gm(0b11, false, [u32::MAX; 7], [model; 7]);
+    refs_restricted.set_saved_gm(0b11, false, ([u32::MAX; 7], [model; 7]));
     let kept = build_inter_frame_header(&view, &refs_restricted, &predict).unwrap();
     assert_eq!(gm(&kept).our_ref, num_total_refs);
     assert_eq!(
