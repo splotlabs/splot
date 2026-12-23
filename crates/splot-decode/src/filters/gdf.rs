@@ -119,7 +119,7 @@ def_fns! {
     };
     fn for_each_gdf_run(core: &FrameHeaderCore, (width, frame_height, y, height, stride): (usize, usize, usize, usize, usize), block_grid: Option<&GdfBlockGrid>, bit_depth: BitDepth, disable_loopfilters_across_tiles: bool, reference: Option<GdfReferenceContext>, bru_modes: Option<&crate::filters::bru::BruModeMap>, error_mode: bool, run_filter: &mut dyn FnMut(&LoopRestorationPlaneBounds, &GdfRunConfig, &mut GdfScratch) -> Result<()>) -> Result<()> => {
         let Some(mut config) = gdf_config(core, block_grid, bit_depth, reference)? else { return Ok(()); };
-        if error_mode { (config.pix_scale, config.max_sample) = (1 << (12 - i32::from(bit_depth.bits())), 2 * 1024 - 1); }
+        if error_mode { (config.pix_scale, config.max_sample) = (1 << (12 - i32::from(bit_depth.bits())), i32::from(u8::MAX)); }
         if height < 2 || !height.is_multiple_of(2) || width == 0 { return Err(gdf_state_error()); }
         let end_y = y.checked_add(height).ok_or_else(gdf_state_error)?;
         let (tile_start, tile_end) = core.tile_info.as_ref().map_or(Ok((0, frame_height - 1)), |t| tile_axis_bounds(&t.mi_row_starts, y, frame_height))?;
