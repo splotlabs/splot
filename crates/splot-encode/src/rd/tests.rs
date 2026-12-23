@@ -334,18 +334,16 @@ fn leaf_frame_rates(bit_depth: BitDepthIdc, qindex: u32, seed: u64) -> (f64, f64
     assert!(PARTITIONS.iter().filter(|&&p| options.allows(p)).count() > 1);
     let leaf = syntax.leaf(root).unwrap();
     assert!(leaf.has_chroma());
-    let mut sink = RateSink::adapting();
-    syntax
-        .write_partition(root, Partition::None, &mut sink)
-        .unwrap();
+    let sink = &mut RateSink::adapting();
+    syntax.write_partition(root, Partition::None, sink).unwrap();
     let mut bits = sink.bits;
     bits += symbol_cost(syntax.y_mode_set_cdf().unwrap(), 0);
     bits += symbol_cost(syntax.y_mode_index_cdf(&leaf).unwrap(), 0);
     bits += symbol_cost(syntax.uv_mode_cdf(false).unwrap(), 0);
     let mut eob_u = false;
     for (tx, levels) in &coder.coded {
-        let mut sink = RateSink::adapting();
-        bits += block_rate(&mut syntax, &mut sink, tx, levels, tx.plane == 2 && eob_u).unwrap();
+        let has_u = tx.plane == 2 && eob_u;
+        bits += block_rate(&mut syntax, sink, tx, levels, has_u, None).unwrap();
         if tx.plane == 1 {
             eob_u = levels.iter().any(|&level| level != 0);
         }
@@ -385,11 +383,13 @@ fn frozen_rates_leave_rows_unchanged_and_track_adapting_rates() {
     };
     let levels = coder.code(&mut syntax, &tx, &[]).unwrap().levels;
     let pristine = syntax.snapshot(root).unwrap();
-    let frozen = block_rate(&mut syntax, &mut RateSink::frozen(), &tx, &levels, false).unwrap();
-    let again = block_rate(&mut syntax, &mut RateSink::frozen(), &tx, &levels, false).unwrap();
-    assert_eq!(frozen, again, "frozen pricing must not adapt rows");
+    let end = crate::tile_writer::coeffs::eob(&tx, &levels).unwrap();
+    let rate =
+        |s: &mut _, sink: &mut _, end| block_rate(s, sink, &tx, &levels, false, end).unwrap();
+    let frozen = rate(&mut syntax, &mut RateSink::frozen(), Some(end));
+    assert_eq!(frozen, rate(&mut syntax, &mut RateSink::frozen(), None));
     syntax.restore(&pristine).unwrap();
-    let adapting = block_rate(&mut syntax, &mut RateSink::adapting(), &tx, &levels, false).unwrap();
+    let adapting = rate(&mut syntax, &mut RateSink::adapting(), Some(end));
     assert_ne!(frozen, adapting);
     let ratio = bits_f64(frozen) / bits_f64(adapting);
     assert!(
@@ -416,7 +416,7 @@ fn code_trial(
         let levels = coder.code(syntax, tx, &[]).unwrap().levels;
         syntax.predict(index).unwrap();
         syntax.reconstruct(index, &levels).unwrap();
-        block_rate(syntax, &mut RateSink::adapting(), tx, &levels, false).unwrap();
+        block_rate(syntax, &mut RateSink::adapting(), tx, &levels, false, None).unwrap();
     }
     symbols
         .write_symbol_u16(syntax.y_mode_set_cdf().unwrap(), Symbol::new(1))
@@ -596,9 +596,8 @@ fn the_level_walk_matches_the_per_position_walk() {
                     .iter()
                     .rposition(|&pos| levels[usize::from(pos)] != 0)
                     .map_or(0, |last| last + 1);
-                if eob == 0 {
-                    continue;
-                }
+                assert_eq!(scan[0], 0);
+                assert_eq!(crate::tile_writer::coeffs::eob(&tx, &levels).unwrap(), eob);
                 for grid in [&mut walked, &mut reference] {
                     grid.set_hidden(hidden);
                     if tcq {
