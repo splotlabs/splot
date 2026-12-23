@@ -30,7 +30,11 @@ impl Scope {
             Scope::Legacy => false,
             _ if matches!(
                 metric,
-                Metric::Blocks | Metric::Reused | Metric::ReuseUnsupported
+                Metric::Blocks
+                    | Metric::Reused
+                    | Metric::ReuseUnsupported
+                    | Metric::BoundReuse
+                    | Metric::Merged
             ) =>
             {
                 true
@@ -39,6 +43,7 @@ impl Scope {
                 metric,
                 Metric::Preselection
                     | Metric::InterShortlist
+                    | Metric::InterPriceSkipped
                     | Metric::Multiple
                     | Metric::CapacityBlocks
                     | Metric::ZeroSatd
@@ -82,12 +87,19 @@ impl Scope {
                     | Metric::SadGate
                     | Metric::MotionSearch
                     | Metric::MotionCached
+                    | Metric::WarpBlocked
                     | Metric::WarpSearch
+                    | Metric::WarpScored
+                    | Metric::WarpUnsupported
+                    | Metric::WarpPredictions
                     | Metric::WarpReturned
             ),
             Scope::Budget => matches!(
                 metric,
                 Metric::PartitionTrial
+                    | Metric::MergeScored
+                    | Metric::MergeUnsupported
+                    | Metric::MergeFallback
                     | Metric::OverBound
                     | Metric::Replayed
                     | Metric::ExtendedMargin
@@ -104,7 +116,13 @@ pub(crate) enum Metric {
     Blocks,
     Reused,
     ReuseUnsupported,
+    BoundReuse,
+    Merged,
+    MergeScored,
+    MergeUnsupported,
+    MergeFallback,
     InterShortlist,
+    InterPriceSkipped,
     Multiple,
     CapacityBlocks,
     ZeroSatd,
@@ -142,7 +160,11 @@ pub(crate) enum Metric {
     SadGate,
     MotionSearch,
     MotionCached,
+    WarpBlocked,
     WarpSearch,
+    WarpScored,
+    WarpUnsupported,
+    WarpPredictions,
     WarpReturned,
     PartitionTrial,
     OverBound,
@@ -209,7 +231,8 @@ impl Counts {
         .map(|key| self.get(key))
         .iter()
         .sum::<u64>();
-        if n(Stage::Generated) < n(Stage::Shortlisted) + removed
+        if n(Stage::Generated)
+            < n(Stage::Shortlisted) + removed + self.get(Metric::InterPriceSkipped)
             || n(Stage::Shortlisted) + self.get(Metric::SplitTrial)
                 != n(Stage::Tried) + self.get(Metric::ResidualExit)
             || n(Stage::Tried)
@@ -468,6 +491,7 @@ pub(crate) struct Setup {
     hash_index: bool,
     pyramid: usize,
     fast_md: u8,
+    fast_partition: u8,
     single_pass: bool,
     leaf_refine: bool,
     wavefront_tiles: usize,
@@ -510,6 +534,7 @@ impl Setup {
                 .motion
                 .map_or(0, crate::motion_search::MotionSearch::max_pyramid_level),
             fast_md: inputs.level,
+            fast_partition: inputs.preset.fast_partition.at(inputs.context),
             single_pass,
             leaf_refine: !single_pass && inputs.preset.leaf_refine.at(inputs.context),
             wavefront_tiles,
@@ -519,7 +544,7 @@ impl Setup {
     fn emit(&self, out: &mut impl Write) -> io::Result<()> {
         write!(
             out,
-            r#","role":"{:?}","primary_slot":{},"refs":{:?},"screen":{},"integer_mv":{},"ibc":{},"warp":{},"palette":{},"bv_index":{},"motion_setup_ns":{},"hash_index":{},"pyramid":{},"fast_md":{},"single_pass":{},"leaf_refine":{},"wavefront_tiles":{}"#,
+            r#","role":"{:?}","primary_slot":{},"refs":{:?},"screen":{},"integer_mv":{},"ibc":{},"warp":{},"palette":{},"bv_index":{},"motion_setup_ns":{},"hash_index":{},"pyramid":{},"fast_md":{},"fast_partition":{},"single_pass":{},"leaf_refine":{},"wavefront_tiles":{}"#,
             self.role,
             self.primary_slot.map_or(-1, i64::from),
             self.refs,
@@ -533,6 +558,7 @@ impl Setup {
             self.hash_index,
             self.pyramid,
             self.fast_md,
+            self.fast_partition,
             self.single_pass,
             self.leaf_refine,
             self.wavefront_tiles
@@ -750,7 +776,10 @@ impl Study {
                 .map(|w| w.partition.get(key))
                 .sum::<u64>()
         };
-        let blocks = total(Metric::Blocks) + total(Metric::Reused);
+        let blocks = total(Metric::Blocks)
+            + total(Metric::Reused)
+            + total(Metric::BoundReuse)
+            + total(Metric::Merged);
         if blocks > 0 {
             for (name, key) in [
                 ("inter", Metric::InterShortlist),

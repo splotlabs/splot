@@ -725,14 +725,14 @@ impl<'a> TrialCoder<'a, '_> {
         }
         let warp_base = warp_base.filter(|_| self.preset.warp > 0);
         if let (Some(motion), Some((cost, ref_frame, found))) = (self.motion, warp_base) {
-            #[cfg(feature = "search-observer")]
-            self.coder.work.add(Metric::WarpSearch, 1);
             let warps = crate::warp::search(
                 self.syntax,
                 motion,
                 leaf,
                 (ref_frame, found, cost),
                 usize::from(self.preset.warp),
+                #[cfg(feature = "search-observer")]
+                &self.coder.work,
             )?;
             #[cfg(feature = "search-observer")]
             if !warps.is_empty() {
@@ -2088,6 +2088,11 @@ impl PartitionSearch for TrialCoder<'_, '_> {
             }
         }
         Ok(found)
+    }
+
+    #[cfg(feature = "search-observer")]
+    fn count_leaf(&mut self, metric: Metric) {
+        self.coder.work.add(metric, 1);
     }
 
     fn try_code_leaf(&mut self, node: PartitionNode, choice: LeafChoice) -> Result<Option<RdCost>> {
