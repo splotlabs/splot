@@ -111,8 +111,9 @@ fn run_case<T: ReconSample + SummedSample>(
             |buf| {
                 reconstruct_add_residual_with(
                     backend,
-                    black_box(&input),
-                    black_box(&residual),
+                    (black_box(&input), 16),
+                    (black_box(&residual), 16),
+                    16,
                     depth,
                     &mut buf[1..=256],
                 )

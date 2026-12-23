@@ -93,19 +93,17 @@ impl TileSamples {
     pub(crate) fn residual_sse(&mut self, tx: &TransformBlock, residual: &[i32]) -> Result<u64> {
         let (source, size, (w, h)) = shown(self.source.as_deref(), tx)?;
         let (samples, stride) = inside(&self.workspace, tx, (w, h))?;
-        self.trial.resize(size.0 * size.1, 0);
-        let rows = samples.chunks(stride).zip(residual.chunks(size.0)).take(h);
-        for ((row, residual), out) in rows.zip(self.trial.chunks_mut(size.0)) {
-            reconstruct_add_residual_with(
-                self.backend,
-                &row[..w],
-                &residual[..w],
-                self.workspace.info().bit_depth(),
-                &mut out[..w],
-            )
-            .map_err(rule("trial reconstruction"))?;
-        }
-        visible_sse(source, (&self.trial, size.0), size, (w, h))
+        self.trial.resize(w * h, 0);
+        reconstruct_add_residual_with(
+            self.backend,
+            (samples, stride),
+            (residual, size.0),
+            w,
+            self.workspace.info().bit_depth(),
+            &mut self.trial,
+        )
+        .map_err(rule("trial reconstruction"))?;
+        visible_sse(source, (&self.trial, w.max(1)), size, (w, h))
     }
 
     /// The row-major source less `tx` at the front of `out`; samples past the

@@ -11,79 +11,55 @@ use fearless_simd::{
 use splot_core::simd::SimdBackend;
 
 use crate::intra_dc_math::validate_sample_type;
-use crate::{BitDepth, ReconError, ReconSample, Result};
+use crate::{BitDepth, ReconSample, Result};
 
-/// Applies the AV2 § 7.14.3 residual-addition step to a block of predicted samples using `backend`, writing `out`.
+/// Applies the AV2 § 7.14.3 residual-addition step to the strided rows of `prediction` and `residual`, writing rows of `width` samples to `out` without a gap.
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 pub fn reconstruct_add_residual_with<T: ReconSample>(
     backend: SimdBackend,
-    prediction: &[T],
-    residual: &[i32],
+    (prediction, prediction_stride): (&[T], usize),
+    (residual, residual_stride): (&[i32], usize),
+    width: usize,
     bit_depth: BitDepth,
     out: &mut [T],
 ) -> Result<()> {
     validate_sample_type::<T>(bit_depth)?;
-    if prediction.len() != residual.len() || out.len() != prediction.len() {
-        let actual = if residual.len() != prediction.len() {
-            residual.len()
-        } else {
-            out.len()
-        };
-        return Err(crate::error::len_err(prediction.len(), actual));
+    let rows = out.len().div_ceil(width.max(1));
+    if out.len() != rows * width {
+        return Err(crate::error::len_err(rows * width, out.len()));
     }
-    let max_sample = bit_depth.max_sample();
-    validate_prediction_range(backend, prediction, max_sample)?;
-    add_residual_slice(
-        backend,
-        Some(prediction),
-        residual,
-        i32::from(max_sample),
-        out,
-    );
-    Ok(())
-}
-
-#[cold]
-fn find_out_of_range_prediction<T: ReconSample>(prediction: &[T], max_sample: u16) -> Result<()> {
-    for &pred in prediction {
-        let value = pred.to_u16();
-        if value > max_sample {
-            return Err(ReconError::SampleValueUnsupportedStorage {
-                sample_type: "prediction",
-                value,
-                max: max_sample,
-            });
-        }
-    }
-    Ok(())
-}
-
-fn validate_prediction_range<T: ReconSample>(
-    backend: SimdBackend,
-    prediction: &[T],
-    max_sample: u16,
-) -> Result<()> {
-    if !crate::sample_range::samples_exceed_with(backend, prediction, max_sample) {
+    if rows == 0 {
         return Ok(());
     }
-    find_out_of_range_prediction(prediction, max_sample)
-}
-
-#[inline]
-fn add_residual_slice<T: ReconSample>(
-    backend: SimdBackend,
-    prediction: Option<&[T]>,
-    residual: &[i32],
-    max: i32,
-    out: &mut [T],
-) {
-    if let Some(out) = T::u16_slice_mut(out) {
-        let pred = prediction.and_then(T::u16_slice);
-        splot_core::with_simd!(backend, simd => add_residual_u16_lanes(simd, pred, residual, max, out));
-    } else if let Some(out) = T::u8_slice_mut(out) {
-        let pred = prediction.and_then(T::u8_slice);
-        splot_core::with_simd!(backend, simd => add_residual_u8_lanes(simd, pred, residual, max, out));
+    for (len, stride) in [
+        (prediction.len(), prediction_stride),
+        (residual.len(), residual_stride),
+    ] {
+        if stride < width {
+            return Err(crate::error::stride_err(stride, width));
+        }
+        let expected = (rows - 1) * stride + width;
+        if len < expected {
+            return Err(crate::error::len_err(expected, len));
+        }
     }
+    let max = i32::from(bit_depth.max_sample());
+    macro_rules! add_rows {
+        ($simd:expr, $prediction:expr, $out:expr, $kernel:ident) => {
+            for ((out, pred), res) in ($out.chunks_exact_mut(width))
+                .zip($prediction.chunks(prediction_stride))
+                .zip(residual.chunks(residual_stride))
+            {
+                $kernel($simd, Some(&pred[..width]), &res[..width], max, out);
+            }
+        };
+    }
+    if let (Some(pred), Some(out)) = (T::u16_slice(prediction), T::u16_slice_mut(out)) {
+        splot_core::with_simd!(backend, simd => add_rows!(simd, pred, out, add_residual_u16_lanes));
+    } else if let (Some(pred), Some(out)) = (T::u8_slice(prediction), T::u8_slice_mut(out)) {
+        splot_core::with_simd!(backend, simd => add_rows!(simd, pred, out, add_residual_u8_lanes));
+    }
+    Ok(())
 }
 
 pub(crate) fn add_residual_rows_in_place_with<T: ReconSample>(
@@ -548,6 +524,7 @@ mod tests {
         lanes::<16>(selection);
     }
     use super::*;
+    use crate::ReconError;
 
     #[test]
     fn residual_add_u8_u16_constant_rows_and_validation() {
@@ -575,12 +552,19 @@ mod tests {
                     .unwrap()
             };
             let exp: Vec<T> = pred.iter().zip(res).map(|(p, &r)| add(p, r)).collect();
+            let depth = [BitDepth::Eight, BitDepth::Ten][usize::from(max > 255)];
             let (mut out, mut ip) = (vec![T::default(); len], pred.clone());
-            add_residual_slice(b, Some(&pred), res, max, &mut out);
-            add_residual_slice(b, None, res, max, &mut ip);
+            reconstruct_add_residual_with(b, (&pred, len), (res, len), len, depth, &mut out)
+                .unwrap();
+            add_residual_rows_in_place_with(b, &mut ip, 0, len, len, 1, res, len, 0, 0, max);
             assert_eq!((&out, &ip), (&exp, &exp));
             if len == 64 {
                 for width in [1, 4, 8, 12, 15, 16, 31, 32, 40, 63, 64] {
+                    let (two, twice) = (pred.repeat(2), res.repeat(2));
+                    let mut out = vec![T::default(); 2 * width];
+                    let (two, twice) = ((&two[..len + width], len), (&twice[..], len));
+                    reconstruct_add_residual_with(b, two, twice, width, depth, &mut out).unwrap();
+                    assert_eq!(out, exp[..width].repeat(2));
                     for shift in [0, 1] {
                         let mut dst = pred.repeat(2);
                         let mut want = dst.clone();
@@ -622,9 +606,7 @@ mod tests {
                         }
                     })
                     .collect();
-                for max in [255, 0] {
-                    check_slice::<u8>(len, pat, max, &res, &mut st);
-                }
+                check_slice::<u8>(len, pat, 255, &res, &mut st);
                 for max in [255, 1023] {
                     check_slice::<u16>(len, pat, max, &res, &mut st);
                 }
@@ -656,40 +638,27 @@ mod tests {
                 assert_eq!(g16, e16);
             }
         }
-        let (mut o8, mut o16, mut o2) = ([0u8; 4], [0u16; 2], [0u16; 2]);
-        reconstruct_add_residual_with(
-            b,
-            &[100u8, 10, 250, 128],
-            &[10, -50, 50, i32::MAX],
-            BitDepth::Eight,
-            &mut o8,
-        )
-        .unwrap();
-        reconstruct_add_residual_with(b, &[1000u16, 5], &[100, -50], BitDepth::Ten, &mut o16)
-            .unwrap();
-        assert_eq!((o8, o16), ([110, 0, 255, 255], [1023, 0]));
+        let add = |(pred, res): (usize, usize), strides: (usize, usize), out: usize, depth| {
+            let (pred, res) = (vec![0u8; pred], vec![0; res]);
+            let rows = ((&pred[..], strides.0), (&res[..], strides.1));
+            reconstruct_add_residual_with(b, rows.0, rows.1, 4, depth, &mut vec![0u8; out])
+        };
+        assert!(add((9, 12), (5, 8), 8, BitDepth::Eight).is_ok());
         assert!(matches!(
-            reconstruct_add_residual_with(b, &[0u8], &[0], BitDepth::Ten, &mut o8[..1]),
+            add((4, 4), (4, 4), 4, BitDepth::Ten),
             Err(ReconError::SampleTypeUnsupportedBitDepth {
                 sample_type: "u8",
                 bit_depth: BitDepth::Ten
             })
         ));
-        assert!(matches!(
-            reconstruct_add_residual_with(b, &[0u8; 4], &[0; 4], BitDepth::Eight, &mut o8[..3]),
-            Err(ReconError::BufferLengthMismatch {
-                expected: 4,
-                actual: 3
-            })
-        ));
-        assert!(matches!(
-            reconstruct_add_residual_with(b, &[10u16, 300], &[0, -100], BitDepth::Eight, &mut o2),
-            Err(ReconError::SampleValueUnsupportedStorage {
-                sample_type: "prediction",
-                value: 300,
-                max: 255
-            })
-        ));
-        assert_eq!(o2, [0, 0]);
+        for (lens, strides, out, expected, actual) in [
+            ((9, 12), (5, 8), 7, 8, 7),
+            ((8, 12), (5, 8), 8, 9, 8),
+            ((9, 11), (5, 8), 8, 12, 11),
+        ] {
+            let short = ReconError::BufferLengthMismatch { expected, actual };
+            assert_eq!(add(lens, strides, out, BitDepth::Eight), Err(short));
+        }
+        assert!(add((9, 12), (3, 8), 8, BitDepth::Eight).is_err());
     }
 }
