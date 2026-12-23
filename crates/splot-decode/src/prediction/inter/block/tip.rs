@@ -441,8 +441,7 @@ inter_fns! {
         }
         Ok(())
     });
-    pub fn reconstruct_output_u16(backend: splot_core::simd::SimdBackend, sequence: &SequenceHeader, core: &FrameHeaderCore, reference: &InterReferenceState<u16>, geometry: super::super::FrameDecodeGeometry) -> Result<(DecodedFrame<u16>, TemporalMotionField)> => reconstruct_output(backend, &mut super::InterDecodeScratch::default(), splot_recon::FramePlaneSamples::default(), sequence, core, reference, geometry, ByteOffset::new(0));
-    pub(in crate::prediction::inter) fn reconstruct_output[T: ReconSample](
+    pub(crate) fn reconstruct_output[T: ReconSample](
         backend: splot_core::simd::SimdBackend, decode_scratch: &mut super::InterDecodeScratch<T>,
         mut recycled: splot_recon::FramePlaneSamples<T>, sequence: &SequenceHeader, core: &FrameHeaderCore,
         reference: &InterReferenceState<T>, geometry: super::super::FrameDecodeGeometry, offset: ByteOffset,
