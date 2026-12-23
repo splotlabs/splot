@@ -3,7 +3,7 @@
 
 //! Fast mode decision (`fast_md = 1..=2`): SATD-and-rate leaf selection
 //! without candidate trial coding, and single-pass direct coding when combined
-//! with `fast_partition >= 3`.
+//! with `fast_partition >= 4`.
 
 mod intra;
 mod partition;
@@ -194,7 +194,7 @@ pub(crate) struct SinglePassTile<'a> {
     pub(crate) trace: Option<&'a crate::trace::FrameCollector>,
 }
 
-/// Codes a complete tile in a single pass with `fast_md >= 2 && fast_partition >= 3`,
+/// Codes a complete tile in a single pass with `fast_md >= 2 && fast_partition >= 4`,
 /// eliminating `SyntaxSnapshot`, `TrialCoder`, `RateSink`, and (when
 /// `!may_replay`) `FrameDecisions` replay recording.
 pub(crate) fn code_tile_single_pass(tile: SinglePassTile<'_>) -> Result<CodedTile> {
@@ -588,7 +588,7 @@ fn pick_screen_leaf_rd(
     Ok(best_rd.map_or(fallback, |(_, best_c)| best_c))
 }
 
-/// Picks the open-loop quadtree partition at `node` under `fast_partition >= 3`.
+/// Picks the open-loop quadtree partition at `node` under `fast_partition >= 4`.
 fn pick_fast_partition(
     syntax: &IntraTileSyntax,
     node: PartitionNode,
@@ -1433,7 +1433,7 @@ pub(super) fn rd_from_satd(
 }
 
 /// [`PartitionSearch`] implementation for `fast_md = 1` (or `fast_md = 2` with
-/// `fast_partition < 3`): estimates leaf RD costs via [`choose_leaf`] without
+/// `fast_partition < 4`): estimates leaf RD costs via [`choose_leaf`] without
 /// candidate transform/entropy trials.
 struct FastPartitionCoder<'a, 'b> {
     syntax: &'a mut IntraTileSyntax,
@@ -1790,6 +1790,17 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
 
     fn leaf_coded(&self) -> bool {
         self.coded
+    }
+
+    fn try_code_leaf(
+        &mut self,
+        node: Self::Node,
+        choice: LeafChoice,
+    ) -> crate::tile_writer::Result<Option<RdCost>> {
+        let prev_cand = core::mem::replace(&mut self.coder.candidate, true);
+        let cost = self.code_leaf(node, choice);
+        self.coder.candidate = prev_cand;
+        crate::mode_decision::codable(cost)
     }
 
     #[inline(never)]

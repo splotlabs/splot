@@ -447,13 +447,15 @@ pub struct PresetParams {
     /// spread stay below this QP-scaled threshold clamps its cell floor so the
     /// guided search does not split below that square.
     pub hme_depth_floor: Levels<u8>,
-    /// Fast partition search level, per frame kind (`0..=3`, `0` off):
+    /// Fast partition search level, per frame kind (`0..=4`, `0` off):
     /// `1` adds an open-loop spatial-variance first pass on frames without
     /// lookahead motion (defaulting `pd_window == 255` to `2`) and enforces
-    /// early exit when `NONE` beats `SPLIT`; `2` also prunes non-square
-    /// `HORZ`/`VERT` partitions whenever `NONE` or `SPLIT` is codable under
-    /// first-pass guidance; `3` codes a direct single-pass open-loop quadtree
-    /// without speculative split trials.
+    /// early exit when `NONE` beats `SPLIT`; `2` codes a quadtree under
+    /// first-pass guidance and merges coded quadrants into `HORZ` and `VERT`;
+    /// `3` also prunes `HORZ` and `VERT` whenever `NONE` or `SPLIT` is codable;
+    /// `4` codes a direct single-pass open-loop quadtree without speculative
+    /// split trials. With screen tools `2` is equal to `3`, and both keep the
+    /// shape that the screen content prefers.
     pub fast_partition: Levels<u8>,
     /// Reference statistics: a leaf of an inter frame skips the intra search
     /// when no intra leaf of its primary reference covers its collocated
@@ -1767,12 +1769,12 @@ preset_table! {
         pd0_leaf_bits:         [    8,     8,     8,     8,     8,     8,     8,     8,     8,     8,     8],
         "Open-loop adaptive partition depth floor for uniform low-SAD squares during the first pass. Zero disables this check." [0, 32]
         hme_depth_floor:       frames([[    0,     0,     0,     0,     0,     0,     0,     8,     8,     8,     8]; 4]),
-        "Fast partition search level per frame kind (0 off, 1 intra variance PD0, 2 quadtree-only NSQ prune, 3 direct open-loop quadtree)." [0, 3]
+        "Fast partition search level per frame kind (0 off, 1 intra variance PD0, 2 quadtree with merged quadrants, 3 quadtree only, 4 direct open-loop quadtree)." [0, 4]
         fast_partition:        frames([
-                               [    0,     0,     0,     1,     1,     1,     2,     2,     2,     2,     3],
-                               [    0,     0,     0,     1,     1,     1,     2,     2,     2,     3,     3],
-                               [    0,     0,     0,     1,     2,     2,     2,     2,     3,     3,     3],
-                               [    0,     0,     0,     1,     2,     2,     2,     2,     3,     3,     3]]),
+                               [    0,     0,     0,     1,     1,     1,     2,     3,     3,     3,     4],
+                               [    0,     0,     0,     1,     1,     1,     3,     3,     3,     4,     4],
+                               [    0,     0,     0,     1,     2,     3,     3,     3,     4,     4,     4],
+                               [    0,     0,     0,     1,     2,     3,     3,     3,     4,     4,     4]]),
         "Margin in 8x8 cells for skipping intra search based on the primary reference. Use 255 to disable this check."
         ref_intra_margin:      [    1,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
         "Margin, in sixteenths, of the best inter cost within which an inter leaf still searches intra modes. Use 255 to search every intra mode first."
@@ -2212,9 +2214,9 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             hme_depth_floor: Levels::all(if i < 10 { 0 } else { 8 }),
             fast_partition: Levels::by_frame(match i {
                 0..=2 => [0; 4],
-                3..=6 => [2; 4],
-                7..=8 => [2, 2, 3, 3],
-                _ => [3; 4],
+                3..=6 => [3; 4],
+                7..=8 => [3, 3, 4, 4],
+                _ => [4; 4],
             }),
             intra_gate: Levels::all(255),
             ext_partitions: [2, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0][i],

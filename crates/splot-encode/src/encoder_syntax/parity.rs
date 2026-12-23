@@ -4,16 +4,17 @@
 //! The § 5.20.7.27 parity hiding of a transform block.
 
 use super::{IntraTileSyntax, Result, TransformBlock, TxType};
+use fearless_simd::{SimdBase as _, SimdInt as _, i32x8, u32x8};
 use splot_core::coefficient::{COEFF_BASE_RANGE, NUM_BASE_LEVELS};
 
 /// Nonzero levels after scan index 0 that hide a parity (§ 5.20.7.27).
-const PHTHRESH: usize = 4;
+const PHTHRESH: u32 = 4;
 
 /// A luma block that may hide the parity of its scan index 0 level
 /// (`parityHiding` of § 5.20.7.27).
 #[derive(Clone, Copy, Debug)]
 pub struct ParityHiding {
-    tx: TransformBlock,
+    tx_size: usize,
 }
 
 impl IntraTileSyntax {
@@ -21,8 +22,11 @@ impl IntraTileSyntax {
     /// (`allow_parity_hiding`), for chroma, and for `IDTX`.
     #[must_use]
     pub fn parity_hiding(&self, tx: &TransformBlock) -> Option<ParityHiding> {
-        (self.tools.parity_hiding && tx.plane == 0 && tx.tx_type != TxType::Idtx)
-            .then_some(ParityHiding { tx: *tx })
+        (self.tools.parity_hiding && tx.plane == 0 && tx.tx_type != TxType::Idtx).then_some(
+            ParityHiding {
+                tx_size: tx.tx_size,
+            },
+        )
     }
 }
 
@@ -30,9 +34,9 @@ impl ParityHiding {
     /// `Some(sumAbs1)` when the row-major adjusted `levels` make the block
     /// hide the parity of its scan index 0 level (`isHidden`): that level's
     /// magnitude must then have the parity `sumAbs1`, and the block codes
-    /// half of it. `None` when the block hides nothing. The rule counts and
-    /// adds the nonzero levels after scan index 0 in any order, so this walks
-    /// them in raster order.
+    /// half of it. `None` when the block hides nothing. Each scan starts at DC and
+    /// spans a multiple of eight coefficients. Sum in raster order and remove
+    /// the DC term once at the end.
     ///
     /// # Errors
     /// Returns [`super::EncoderSyntaxError`] for an invalid transform size or
@@ -40,20 +44,21 @@ impl ParityHiding {
     pub fn sum_abs1(&self, levels: &[i32]) -> Result<Option<u32>> {
         const SHORT: super::EncoderSyntaxError =
             super::EncoderSyntaxError::Unsupported("levels shorter than the block");
-        let scan = super::coefficient_scan(&self.tx)?;
-        let first = scan.first().map_or(0, |&pos| usize::from(pos));
-        let (mut nonzero, mut parity) = (0, 0);
-        for (pos, &level) in levels.get(..scan.len()).ok_or(SHORT)?.iter().enumerate() {
-            if level == 0 || pos == first {
-                continue;
+        const LIMIT: u32 = NUM_BASE_LEVELS + COEFF_BASE_RANGE + 1;
+        let (w, h) = super::tx_log2(self.tx_size)?;
+        let levels = levels.get(..1 << (w.min(5) + h.min(5))).ok_or(SHORT)?;
+        let dc = levels[0].unsigned_abs();
+        let (nonzero, sum) = crate::kernels::encode_simd!(simd => {
+            let mut count = u32x8::splat(simd, 0);
+            let mut sum = count;
+            for row in levels.as_chunks::<8>().0 {
+                let level = i32x8::load_array_ref(simd, row).unsigned_abs();
+                count += level.min(1);
+                sum += level.min(LIMIT);
             }
-            nonzero += 1;
-            parity ^= level
-                .unsigned_abs()
-                .min(NUM_BASE_LEVELS + COEFF_BASE_RANGE + 1)
-                & 1;
-        }
-        Ok((nonzero >= PHTHRESH).then_some(parity))
+            (count.reduce_sum(), sum.reduce_sum())
+        });
+        Ok((nonzero - dc.min(1) >= PHTHRESH).then_some((sum - dc.min(LIMIT)) & 1))
     }
 
     /// Whether `levels` keep the rule: they hide no parity, or the one their
@@ -62,15 +67,9 @@ impl ParityHiding {
     /// # Errors
     /// As [`Self::sum_abs1`].
     pub fn holds(&self, levels: &[i32]) -> Result<bool> {
-        let first = super::coefficient_scan(&self.tx)?
-            .first()
-            .copied()
-            .unwrap_or(0);
-        Ok(self.sum_abs1(levels)?.is_none_or(|sum| {
-            levels
-                .get(usize::from(first))
-                .is_some_and(|level| level.unsigned_abs() & 1 == sum)
-        }))
+        Ok(self
+            .sum_abs1(levels)?
+            .is_none_or(|sum| levels[0].unsigned_abs() & 1 == sum))
     }
 }
 

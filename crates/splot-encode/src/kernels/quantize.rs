@@ -15,11 +15,12 @@
 //! (one half) picks the nearest reconstruction level; smaller values widen the
 //! deadzone toward zero.
 //!
-//! Levels stay inside the § 6.19.7.24 `Quant` range `|l| < 2^20`, inside
-//! `|l| * q2 < 2^24` so the `0xFFFFFF` mask never wraps, and at or below the
-//! first level whose reconstruction reaches the `Clip3` bound.
+//! With `D = 8 * dqDenom` the first saturated level is `ceil(T / q2)` for
+//! `T = (bound - 1) * D - 4 < 2^23`. Since `q2 >= D`, the level is below
+//! `bound <= 2^17`. Its product with `q2` is either `q2` or less than `2*T`,
+//! so neither the § 6.19.7.24 limit nor the 24-bit mask can truncate it.
 //!
-//! Let `a = |c|` and `D = 8 * dqDenom`. Below the clip limit, the largest
+//! Let `a = |c|`. Below the clip limit, the largest
 //! level before capping is `floor((a * D + D - 5) / q2)`. For `a <= limit`,
 //! `a * D < 2^23`. Rounding the reciprocal and product to `f32` gives an
 //! estimate `t` with `|t * q2 - a * D| < 2`. Since `8 <= D <= q2`, the exact
@@ -34,9 +35,6 @@ use fearless_simd::{
 use splot_recon::{BitDepth, qm_weighted_quantizer};
 
 use super::{KernelBuffer, KernelError};
-
-/// The largest coded `Quant` magnitude.
-const MAX_LEVEL: u32 = crate::encoder_syntax::MAX_QUANT_MAGNITUDE - 1;
 
 /// The § 7.14.4 `dqHigh & 0xFFFFFF` mask width.
 const PRODUCT_BITS: u32 = 24;
@@ -61,23 +59,15 @@ impl Step {
             return Err(KernelError::InvalidQuantizer { q2, dq_denom });
         }
         let denom_shift = dq_denom.trailing_zeros();
-        let max_level = MAX_LEVEL.min(((1 << PRODUCT_BITS) - 1) / q2);
-        let mut step = Self {
+        let limit = bound - 1;
+        let target = (limit << (3 + denom_shift)) - 4;
+        Ok(Self {
             q2,
             denom_shift,
-            max_level,
-            limit: bound - 1,
+            max_level: target.div_ceil(q2),
+            limit,
             reciprocal: (8.0 * f64::from(dq_denom) / f64::from(q2)) as f32,
-        };
-        let mut saturated = (((bound - 1) << (3 + denom_shift)) / q2).min(max_level);
-        while saturated > 0 && step.raw(saturated - 1) >= step.limit {
-            saturated -= 1;
-        }
-        while saturated < max_level && step.raw(saturated) < step.limit {
-            saturated += 1;
-        }
-        step.max_level = saturated;
-        Ok(step)
+        })
     }
 
     /// `r(l)` without the `Clip3`, for `l <= max_level`.

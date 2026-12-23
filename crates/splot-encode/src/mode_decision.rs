@@ -2090,6 +2090,10 @@ impl PartitionSearch for TrialCoder<'_, '_> {
         Ok(found)
     }
 
+    fn try_code_leaf(&mut self, node: PartitionNode, choice: LeafChoice) -> Result<Option<RdCost>> {
+        codable(self.code_leaf(node, choice))
+    }
+
     fn code_leaf(&mut self, node: PartitionNode, choice: LeafChoice) -> Result<RdCost> {
         let leaf = self.syntax.leaf(node)?;
         self.coder.scalar = !self.preset.tcq_search_trellis;
