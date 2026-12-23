@@ -25,7 +25,6 @@ use crate::coded_state::IntraCells;
 use crate::hme::FrameMotion;
 use crate::intra_frame::codable_children;
 use crate::intra_frame::{PaddedSource, SourceResidualCoder};
-use crate::kernels::kernels;
 use crate::motion_search::MotionSearch;
 use crate::preset::PresetParams;
 use crate::rd::coeff_rate::RateSink;
@@ -132,7 +131,6 @@ const ALL: Range<usize> = 0..3;
 #[derive(Default)]
 pub(crate) struct TrialScratch {
     luma: HashMap<u64, Partition>,
-    compound: compound_search::CompoundScratch,
     scored: Vec<(InterPrediction, u64, Bits)>,
     samples: Vec<u16>,
     leaves: HashMap<(usize, usize, usize), Vec<(LeafBlock, LeafChoice)>>,
@@ -150,7 +148,6 @@ pub(crate) struct TrialCoder<'a, 'b> {
     /// The partition of each node of the coded luma tree, by key, while a
     /// chroma tree is searched.
     luma: HashMap<u64, Partition>,
-    compound: compound_search::CompoundScratch,
     /// The luma prediction SATD and mode and filter rate of the inter
     /// candidates of the current leaf whose search measured them.
     scored: Vec<(InterPrediction, u64, Bits)>,
@@ -206,7 +203,6 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
             lambda,
             motion,
             luma: scratch.luma,
-            compound: scratch.compound,
             scored: scratch.scored,
             samples: scratch.samples,
             reference_intra: None,
@@ -220,7 +216,6 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
     fn into_scratch(self) -> TrialScratch {
         TrialScratch {
             luma: self.luma,
-            compound: self.compound,
             scored: self.scored,
             samples: self.samples,
             leaves: self.leaves,
@@ -1293,21 +1288,20 @@ impl<'a> TrialCoder<'a, '_> {
                     .price_inter_modes(leaf, InterPrediction::Compound(trial), &mut sink)?;
                 cost += motion.bits_cost(sink.bits);
             }
-            let optflow_blocks = if self.preset.optflow_typed_rank
+            let optflow_sse = if self.preset.optflow_typed_rank
                 && self.coder.opfl_refine_type == crate::gop::REFINE_SWITCHABLE
             {
                 match self.switchable_optflow(leaf, motion, trial)? {
-                    Some((optflow_cost, blocks)) if optflow_cost < cost => {
+                    Some((optflow_cost, sse)) if optflow_cost < cost => {
                         cost = optflow_cost;
-                        Some(blocks)
+                        Some(sse)
                     }
                     _ => None,
                 }
             } else {
                 None
             };
-            let (average, typed) =
-                self.typed_variants(leaf, motion, trial, optflow_blocks.as_deref())?;
+            let (average, typed) = self.typed_variants(leaf, trial, optflow_sse)?;
             if let Some(best) = typed.iter().map(|&(sse, _)| sse).min() {
                 cost = scaled_cost(cost, best, average);
             }
@@ -2353,12 +2347,10 @@ impl TrialCoder<'_, '_> {
 
 #[path = "compound_search.rs"]
 mod compound_search;
+pub(crate) use compound_search::choose_opfl_refine_type;
 #[cfg(test)]
 pub(crate) use compound_search::{
     COMPOUND_DEDUP_REPLACED, SAME_REF_PARTNER_STATS, TYPED_DROPPED, TYPED_REFINED, TYPED_UNITS,
-};
-pub(crate) use compound_search::{
-    blend_cost, choose_opfl_refine_type, inverse_cost, mask_can_beat,
 };
 #[path = "estimate_search.rs"]
 pub(crate) mod estimate_search;

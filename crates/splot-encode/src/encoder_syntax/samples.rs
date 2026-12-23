@@ -6,7 +6,10 @@
 //! The decoder's kernels write every prediction into the reconstruction, so a
 //! [`TransformBlock`] names it there and the block operations read it in place.
 
+mod compound;
 mod inter;
+
+pub(crate) use compound::{CompoundBound, CompoundQuery};
 
 use std::hash::{Hash as _, Hasher};
 use std::sync::Arc;
@@ -42,6 +45,7 @@ pub(crate) struct TileSamples {
     clip: Vec<u16>,
     /// The reconstruction of a trial, which the frame does not keep.
     trial: Vec<u16>,
+    compound: compound::CompoundScratch,
     /// `None` in a tile that measures nothing: a replay or a bridge frame.
     source: Option<Arc<PaddedSource>>,
 }
@@ -75,6 +79,7 @@ impl TileSamples {
             backend,
             clip: Vec::new(),
             trial: Vec::new(),
+            compound: compound::CompoundScratch::default(),
             source: None,
         })
     }
@@ -160,6 +165,7 @@ impl TileSamples {
 
     /// The row-major samples of `tx`; samples past the frame storage repeat
     /// its edge.
+    #[cfg(test)]
     pub(crate) fn copy(&self, tx: &TransformBlock) -> Result<Vec<u16>> {
         let (w, h) = extent(tx)?;
         let mut clip = Vec::new();

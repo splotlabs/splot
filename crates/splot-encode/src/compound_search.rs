@@ -1,16 +1,14 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Compound type search (§ 5.20.7.16, § 5.20.7.6 `cwp_idx`): the two
-//! single-reference predictions of a compound survivor are made once, and
-//! every `cwp_idx` weight, wedge with both signs and difference-weighted mask
-//! with both `mask_type` values is scored in closed form from their
-//! per-sample terms ([`crate::kernels::compound`]). The best of each family
-//! that beats `COMPOUND_AVERAGE` goes to the exact trial of the caller.
+//! Compound type search (§ 5.20.7.16, § 5.20.7.6 `cwp_idx`): the facade
+//! scores the types of a compound survivor in closed form
+//! ([`IntraTileSyntax::compound_costs`]), and the best of each family that
+//! beats `COMPOUND_AVERAGE` goes to the exact trial of the caller.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
-use crate::encoder_syntax::{EncoderReferences, TransformBlock, tile_count};
+use crate::encoder_syntax::{CompoundBound, CompoundQuery, EncoderReferences, tile_count};
 use splot_core::headers::frame::{FrameHeaderCore, FrameType};
 use splot_core::headers::sequence::SequenceHeader;
 use splot_recon::{BitDepth, PixelFormat};
@@ -21,9 +19,6 @@ use crate::frame::SourceFrame;
 use crate::gop::{REFINE_ALL, REFINE_NONE, REFINE_SWITCHABLE};
 use crate::preset::PresetContext;
 use crate::tile_writer::KeyFrameTileWriter;
-
-/// The luma transform blocks of a decoder prediction with their samples.
-pub(super) type LumaBlocks = Vec<(TransformBlock, Vec<u16>)>;
 
 #[cfg(test)]
 thread_local! {
@@ -47,71 +42,6 @@ thread_local! {
         const { core::cell::Cell::new([0; 2]) };
 }
 
-/// `MAX_WEDGE_TYPES`: the `WedgeIndex` values of `Wedge_Angle_Dist_2_Index`
-/// (§ 5.20.7.18).
-const WEDGE_TYPES: usize = 68;
-/// Luma block sides with wedge masks: 8, 16, 32 and 64.
-const WEDGE_SIDES: usize = 4;
-
-/// The § 7.13.3.27 wedge masks of each block size with `wedge_sign = 0`,
-/// `WEDGE_TYPES` row-major masks per size, built on first use.
-static WEDGE_MASKS: [OnceLock<Option<Box<[u8]>>>; WEDGE_SIDES * WEDGE_SIDES] =
-    [const { OnceLock::new() }; WEDGE_SIDES * WEDGE_SIDES];
-
-/// The wedge masks of a `width`x`height` luma block, `None` for a size
-/// without them.
-fn wedge_masks(width: usize, height: usize) -> Option<&'static [u8]> {
-    let side = |n: usize| {
-        (n.is_power_of_two() && (8..=64).contains(&n)).then(|| n.trailing_zeros() as usize - 3)
-    };
-    let slot = side(width)? * WEDGE_SIDES + side(height)?;
-    WEDGE_MASKS[slot]
-        .get_or_init(|| {
-            let mut masks = Vec::with_capacity(WEDGE_TYPES * width * height);
-            for index in 0..WEDGE_TYPES {
-                let rows = splot_recon::wedge_mask_rows(width, height, index, false).ok()?;
-                masks.extend(rows.flatten());
-            }
-            Some(masks.into_boxed_slice())
-        })
-        .as_deref()
-}
-
-/// `4096` times the squared error of the blend that gives `p0` the mask
-/// `m / 64` and `p1` the rest, from `Σd²` and the mask moments
-/// `[Σm·de, Σm²·ee]`.
-pub(crate) const fn blend_cost(dd: i64, mde: i64, mmee: i64) -> i64 {
-    4096 * dd - 128 * mde + mmee
-}
-
-/// [`blend_cost`] of the mask `64 - m`, from the totals `Σde`, `Σee` and
-/// the moments `[Σm·de, Σm·ee, Σm²·ee]` of `m`.
-pub(crate) const fn inverse_cost(
-    dd: i64,
-    (sde, see): (i64, i64),
-    [mde, mee, mmee]: [i64; 3],
-) -> i64 {
-    blend_cost(dd, 64 * sde - mde, 4096 * see - 128 * mee + mmee)
-}
-
-/// Whether the [`blend_cost`] of a mask can be below `cost`, from the least
-/// squared error `floor` of any mask, the last of the compound terms.
-pub(crate) const fn mask_can_beat(floor: i64, cost: i64) -> bool {
-    4096 * floor < cost
-}
-
-/// The reused buffers of [`TrialCoder::typed_variants`]: the source and the
-/// two predictions of a block, their per-sample terms and a mask.
-#[derive(Default)]
-pub(super) struct CompoundScratch {
-    source: Vec<u16>,
-    p0: Vec<u16>,
-    p1: Vec<u16>,
-    de: Vec<i32>,
-    ee: Vec<i32>,
-    mask: Vec<u8>,
-}
-
 impl TrialCoder<'_, '_> {
     /// The compound types of the candidate `trial` that beat its
     /// `COMPOUND_AVERAGE` in closed form: the best `cwp_idx` weight, the best
@@ -120,15 +50,14 @@ impl TrialCoder<'_, '_> {
     /// squared error; and that of the average. With `opfl_refine_all` the
     /// average of a candidate the decoder refines (`REFINE_ALL`, § 5.18.3.2)
     /// is its refined prediction, so a type must beat that. Under
-    /// `REFINE_SWITCHABLE` with `optflow_typed_rank`, `switchable_optflow`
-    /// supplies the winning `use_optflow = 1` prediction so a type must beat
+    /// `REFINE_SWITCHABLE` with `optflow_typed_rank`, `optflow_sse` is the
+    /// error of the winning `use_optflow = 1` prediction, so a type must beat
     /// the better of it and the plain average.
     pub(super) fn typed_variants(
         &mut self,
         leaf: &LeafBlock,
-        motion: &MotionSearch,
         trial: CompoundModes,
-        switchable_optflow: Option<&[(TransformBlock, Vec<u16>)]>,
+        optflow_sse: Option<u64>,
     ) -> Result<(i64, splot_core::tile::InlineVec<(i64, CompoundModes), 3>)> {
         let base = CompoundModes {
             optflow: false,
@@ -153,277 +82,89 @@ impl TrialCoder<'_, '_> {
         else {
             return none();
         };
-        let refined = if self.coder.opfl_refine_type == REFINE_ALL {
-            self.refined_prediction(leaf, trial)?
+        let refined_sse = if self.coder.opfl_refine_type == REFINE_ALL {
+            self.refined_sse(leaf, trial)?
         } else {
             None
         };
-        let rect = leaf_rect(leaf)?;
-        let lists = [(base.refs.0, mvs[0]), (base.refs.1, mvs[1])];
-        let CompoundScratch {
-            source: s,
-            p0,
-            p1,
-            de,
-            ee,
-            mask,
-        } = &mut self.compound;
-        motion.compound_inputs(self.syntax, (lists, base.filter), rect, [s, p0, p1])?;
-        de.resize(s.len(), 0);
-        ee.resize(s.len(), 0);
-        let [dd, sde, see, floor] = kernels().compound_terms(s, (p0, p1), de, ee);
-        let closed = blend_cost(dd, 32 * sde, 1024 * see);
-        let average = match (refined.as_deref(), switchable_optflow) {
-            (Some(blocks), _) => {
-                let visible = self.coder.source.visible_luma()?;
-                decoded_average_cost((s, p0, p1), rect, visible, blocks)?
-            }
-            (None, Some(blocks)) => {
-                let visible = self.coder.source.visible_luma()?;
-                closed.min(decoded_average_cost((s, p0, p1), rect, visible, blocks)?)
-            }
-            (None, None) => closed,
+        let query = CompoundQuery {
+            rect: leaf_rect(leaf)?,
+            lists: [(base.refs.0, mvs[0]), (base.refs.1, mvs[1])],
+            filter: base.filter,
+            types,
+            bound: match (refined_sse, optflow_sse) {
+                (Some(sse), _) => CompoundBound::Refined(sse),
+                (None, Some(sse)) => CompoundBound::Either(sse),
+                (None, None) => CompoundBound::Average,
+            },
         };
-        if see == 0 {
-            return Ok((average, empty()));
-        }
+        let costs = self.syntax.compound_costs(&query)?;
         #[cfg(test)]
-        let has_refined = refined.is_some() || switchable_optflow.is_some();
-        #[cfg(test)]
-        TYPED_REFINED.set(TYPED_REFINED.get() + usize::from(has_refined));
-        #[cfg(test)]
-        if !has_refined
-            && TYPED_UNITS.with_borrow(Option::is_some)
-            && let Some(blocks) = luma_blocks(self.syntax, leaf, prediction)?
-        {
-            let visible = self.coder.source.visible_luma()?;
-            let decoded = decoded_average_cost((s, p0, p1), rect, visible, &blocks)?;
-            TYPED_UNITS.with_borrow_mut(|units| {
-                if let Some(units) = units {
-                    units.push((closed, decoded));
-                }
-            });
-        }
+        self.count_typed(leaf, base, &query, costs.bound)?;
         let mut out = empty();
-        let mut add = |best: &mut Option<(i64, CompoundType)>| {
-            best.take().map_or(Ok(()), |(cost, blend)| {
-                out.push((cost, CompoundModes { blend, ..base })).ok_or(
-                    crate::tile_writer::TileWriterError::Shape(
-                        "more compound type families than variant slots",
-                    ),
-                )
-            })
-        };
-        let keep = |cost: i64, blend: CompoundType, best: &mut Option<(i64, CompoundType)>| {
-            #[cfg(test)]
-            if cost < closed && cost >= average {
-                TYPED_DROPPED.set(TYPED_DROPPED.get() + 1);
-            }
-            if cost < average && best.is_none_or(|(c, _)| cost < c) {
-                *best = Some((cost, blend));
-            }
-        };
-        let mut best = None;
-        for (cwp, &weight) in (0u8..).zip(types.cwp.iter().flatten()).skip(1) {
-            let m = 4 * i64::from(weight);
-            keep(
-                blend_cost(dd, m * sde, m * m * see),
-                CompoundType::Average { cwp },
-                &mut best,
-            );
+        for (cost, blend) in costs.types.into_iter().flatten() {
+            out.push((cost, CompoundModes { blend, ..base }))
+                .ok_or(TileWriterError::Shape(
+                    "more compound type families than variant slots",
+                ))?;
         }
-        add(&mut best)?;
-        let totals = (sde, see);
-        let run_masks = (types.wedge || types.masked) && mask_can_beat(floor, average);
-        if run_masks && let Some(masks) = types.wedge.then(|| wedge_masks(rect.2, rect.3)).flatten()
-        {
-            for (index, wedge) in (0u8..).zip(masks.chunks_exact(s.len())) {
-                let moments = kernels().mask_moments(wedge, de, ee);
-                let [mde, _, mmee] = moments;
-                let plain = CompoundType::Wedge { index, sign: false };
-                keep(blend_cost(dd, mde, mmee), plain, &mut best);
-                let sign = CompoundType::Wedge { index, sign: true };
-                keep(inverse_cost(dd, totals, moments), sign, &mut best);
-            }
-            add(&mut best)?;
-        }
-        if run_masks && types.masked {
-            mask.resize(s.len(), 0);
-            let shift = u32::from(self.coder.bit_depth.bits() - 8);
-            kernels().diff_mask(p0, p1, shift, mask);
-            let moments = kernels().mask_moments(mask, de, ee);
-            let [mde, _, mmee] = moments;
-            let plain = CompoundType::DiffWeighted { inverse: false };
-            keep(blend_cost(dd, mde, mmee), plain, &mut best);
-            let inverse = CompoundType::DiffWeighted { inverse: true };
-            keep(inverse_cost(dd, totals, moments), inverse, &mut best);
-            add(&mut best)?;
-        }
-        Ok((average, out))
+        Ok((costs.bound, out))
     }
-}
 
-fn try_visible_decoded_average_cost(
-    source: &[u16],
-    (left, top, width, height): (usize, usize, usize, usize),
-    blocks: &[(TransformBlock, Vec<u16>)],
-) -> Option<i64> {
-    if blocks.len() == 1 {
-        let (tx, predicted) = &blocks[0];
-        let (log2_w, log2_h) = tx_log2(tx.tx_size).ok()?;
-        let (tx_w, tx_h) = (1usize << log2_w, 1usize << log2_h);
-        if tx.x == left
-            && tx.y == top
-            && tx_w == width
-            && tx_h == height
-            && predicted.len() == source.len()
-        {
-            return Some(4096 * i64::try_from(kernels().sse_row(source, predicted)).ok()?);
-        }
-        return None;
-    }
-    if width > 64 || height > 64 || !width.is_multiple_of(4) || !height.is_multiple_of(4) {
-        return None;
-    }
-    let cols4 = width / 4;
-    let rows4 = height / 4;
-    let mut seen = [0u64; 4];
-    let mut sse = 0u64;
-    for (tx, predicted) in blocks {
-        let (log2_w, log2_h) = tx_log2(tx.tx_size).ok()?;
-        let (tx_w, tx_h) = (1usize << log2_w, 1usize << log2_h);
-        let off_x = tx.x.checked_sub(left)?;
-        let off_y = tx.y.checked_sub(top)?;
-        if off_x + tx_w > width
-            || off_y + tx_h > height
-            || !off_x.is_multiple_of(4)
-            || !off_y.is_multiple_of(4)
-            || tx_w < 4
-            || tx_h < 4
-            || predicted.len() != tx_w * tx_h
-        {
-            return None;
-        }
-        for ry in (off_y / 4)..((off_y + tx_h) / 4) {
-            for rx in (off_x / 4)..((off_x + tx_w) / 4) {
-                let bit = ry * cols4 + rx;
-                let slot = &mut seen[bit / 64];
-                let mask = 1u64 << (bit % 64);
-                if (*slot & mask) != 0 {
-                    return None;
-                }
-                *slot |= mask;
-            }
-        }
-        let dims = crate::kernels::BlockDims::new(tx_w, tx_h).ok()?;
-        sse = sse.checked_add(kernels().sse(
-            &source[off_y * width + off_x..],
-            width,
-            predicted,
-            tx_w,
-            dims,
-        ))?;
-    }
-    let total4 = cols4 * rows4;
-    let covered: usize = seen.iter().map(|w| w.count_ones() as usize).sum();
-    if covered != total4 {
-        return None;
-    }
-    Some(4096 * i64::try_from(sse).ok()?)
-}
-
-/// The decoder's luma prediction of `prediction`, `None` when not codable.
-fn luma_blocks(
-    syntax: &mut IntraTileSyntax,
-    leaf: &LeafBlock,
-    prediction: InterPrediction,
-) -> Result<Option<LumaBlocks>> {
-    let blocks = syntax.luma_prediction(leaf, prediction);
-    let Some(blocks) = codable(blocks.map_err(Into::into))? else {
-        return Ok(None);
-    };
-    let copied = blocks
-        .into_iter()
-        .map(|tx| Ok((tx, syntax.samples.copy(&tx)?)));
-    copied.collect::<Result<_>>().map(Some)
-}
-
-/// [`blend_cost`] of the average whose visible samples are the decoder's
-/// luma prediction `blocks`: `4096·(s - d)²` there, and the closed-form
-/// `(64·s - 32·p0 - 32·p1)²` of the search predictions outside the visible
-/// `(width, height)`, where the decoder predicts nothing to compare.
-fn decoded_average_cost(
-    (s, p0, p1): (&[u16], &[u16], &[u16]),
-    (left, top, width, height): (usize, usize, usize, usize),
-    visible: (usize, usize),
-    blocks: &[(TransformBlock, Vec<u16>)],
-) -> Result<i64> {
-    if left + width <= visible.0
-        && top + height <= visible.1
-        && let Some(cost) = try_visible_decoded_average_cost(s, (left, top, width, height), blocks)
-    {
-        return Ok(cost);
-    }
-    let outside = || TileWriterError::Shape("prediction block outside the leaf");
-    let mut decoded = vec![None; width * height];
-    for (tx, samples) in blocks {
-        let (log2_w, _) = tx_log2(tx.tx_size)?;
-        let (Some(x), Some(y)) = (tx.x.checked_sub(left), tx.y.checked_sub(top)) else {
-            return Err(outside());
-        };
-        for (row, predicted) in (y..).zip(samples.chunks_exact(1 << log2_w)) {
-            let start = row * width + x;
-            let cells = decoded
-                .get_mut(start..start + predicted.len())
-                .filter(|_| x + predicted.len() <= width)
-                .ok_or_else(outside)?;
-            for (cell, &d) in cells.iter_mut().zip(predicted) {
-                *cell = Some(d);
-            }
-        }
-    }
-    let mut cost = 0i64;
-    let samples = decoded.iter().zip(s).zip(p0.iter().zip(p1));
-    for (i, ((&d, &s), (&p0, &p1))) in samples.enumerate() {
-        let s = i64::from(s);
-        let shown = left + i % width < visible.0 && top + i / width < visible.1;
-        cost += match (shown, d) {
-            (true, Some(d)) => 4096 * (s - i64::from(d)).pow(2),
-            (true, None) => {
-                return Err(TileWriterError::Shape(
-                    "visible sample without a prediction",
-                ));
-            }
-            (false, _) => (64 * s - 32 * i64::from(p0) - 32 * i64::from(p1)).pow(2),
-        };
-    }
-    Ok(cost)
-}
-
-impl TrialCoder<'_, '_> {
-    /// The decoder's luma prediction of `trial` when the decoder refines it
-    /// with optical flow (`REFINE_ALL`), `None` otherwise.
-    fn refined_prediction(
+    /// Counts `query`, whose types must beat `bound`, for the tests.
+    #[cfg(test)]
+    fn count_typed(
         &mut self,
         leaf: &LeafBlock,
-        trial: CompoundModes,
-    ) -> Result<Option<LumaBlocks>> {
+        base: CompoundModes,
+        query: &CompoundQuery,
+        bound: i64,
+    ) -> Result<()> {
+        if !matches!(query.bound, CompoundBound::Average) {
+            let query = CompoundQuery {
+                bound: CompoundBound::Average,
+                ..*query
+            };
+            let plain = self.syntax.compound_costs(&query)?.types;
+            let plain = plain.into_iter().flatten();
+            let dropped = plain.filter(|&(cost, _)| cost >= bound).count();
+            TYPED_REFINED.set(TYPED_REFINED.get() + 1);
+            TYPED_DROPPED.set(TYPED_DROPPED.get() + dropped);
+        } else if TYPED_UNITS.with_borrow(Option::is_some)
+            && let Some(sse) = prediction_sse(self.syntax, leaf, base)?
+        {
+            let query = CompoundQuery {
+                bound: CompoundBound::Refined(sse),
+                ..*query
+            };
+            let decoded = self.syntax.compound_costs(&query)?.bound;
+            TYPED_UNITS.with_borrow_mut(|units| {
+                units.get_or_insert_default().push((bound, decoded));
+            });
+        }
+        Ok(())
+    }
+
+    /// The luma squared error of the decoder's prediction of `trial` when the
+    /// decoder refines it with optical flow (`REFINE_ALL`), `None` otherwise.
+    fn refined_sse(&mut self, leaf: &LeafBlock, trial: CompoundModes) -> Result<Option<u64>> {
         let refinements = self.syntax.compound_refinements(leaf, trial);
         if !codable(refinements.map_err(Into::into))?.is_some_and(|(.., refined)| refined) {
             return Ok(None);
         }
-        luma_blocks(self.syntax, leaf, InterPrediction::Compound(trial))
+        prediction_sse(self.syntax, leaf, trial)
     }
 
     /// For `trial` on a `REFINE_SWITCHABLE` leaf that reads `use_optflow`, the
-    /// shortlist cost (luma SATD plus mode rate) and decoder luma prediction of
-    /// `use_optflow = 1`; `None` otherwise or when not codable.
+    /// shortlist cost (luma SATD plus mode rate) and the luma squared error of
+    /// the decoder's prediction with `use_optflow = 1`; `None` otherwise or
+    /// when not codable.
     pub(super) fn switchable_optflow(
         &mut self,
         leaf: &LeafBlock,
         motion: &MotionSearch,
         trial: CompoundModes,
-    ) -> Result<Option<(u64, LumaBlocks)>> {
+    ) -> Result<Option<(u64, u64)>> {
         let refinements = self.syntax.compound_refinements(leaf, trial);
         if !codable(refinements.map_err(Into::into))?
             .is_some_and(|(reads_optflow, ..)| reads_optflow)
@@ -434,16 +175,15 @@ impl TrialCoder<'_, '_> {
             optflow: true,
             ..trial
         });
-        let Some(blocks) = luma_blocks(self.syntax, leaf, prediction)? else {
+        let blocks = self.syntax.luma_prediction(leaf, prediction);
+        let Some(blocks) = codable(blocks.map_err(Into::into))? else {
             return Ok(None);
         };
-        let mut satd = 0;
-        for (tx, _) in &blocks {
-            satd += self.syntax.samples.block_satd(tx)?;
-        }
+        let satd = self.syntax.samples.blocks_satd(&blocks)?;
+        let sse = self.syntax.samples.blocks_sse(&blocks)?;
         let mut sink = RateSink::adapting();
         self.syntax.price_inter_modes(leaf, prediction, &mut sink)?;
-        Ok(Some((satd + motion.bits_cost(sink.bits), blocks)))
+        Ok(Some((satd + motion.bits_cost(sink.bits), sse)))
     }
 
     /// The list-1 vector of a same-reference `NEW_NEWMV` whose list 0 is
@@ -907,8 +647,6 @@ fn collect_probe_nodes(
 }
 
 /// Luma SSE of the decoder prediction for compound `modes` at `leaf`, `None` if uncodable.
-#[cold]
-#[inline(never)]
 fn prediction_sse(
     syntax: &mut IntraTileSyntax,
     leaf: &LeafBlock,
@@ -922,11 +660,7 @@ fn prediction_sse(
     else {
         return Ok(None);
     };
-    let mut sse = 0u64;
-    for tx in &blocks {
-        sse = sse.saturating_add(syntax.samples.block_sse(tx)?);
-    }
-    Ok(Some(sse))
+    Ok(Some(syntax.samples.blocks_sse(&blocks)?))
 }
 
 /// Chooses `opfl_refine_type` (§ 5.18.3.2) for an eligible inter frame with a
@@ -1091,67 +825,5 @@ pub(crate) fn choose_opfl_refine_type(
         Ok(REFINE_ALL)
     } else {
         Ok(REFINE_SWITCHABLE)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// `Σ(64·s - (m·p0 + (64 - m)·p1))²`: 4096 times the squared error of
-    /// the blend that gives `p0` the weight `m / 64`.
-    fn explicit(s: &[u16], (p0, p1): (&[u16], &[u16]), weight: impl Fn(usize) -> i64) -> i64 {
-        (0..s.len())
-            .map(|i| {
-                let m = weight(i);
-                let r = 64 * i64::from(s[i]) - (m * i64::from(p0[i]) + (64 - m) * i64::from(p1[i]));
-                r * r
-            })
-            .sum()
-    }
-
-    /// The closed-form cost of every wedge with both signs, both
-    /// difference-weighted masks and every `cwp_idx` weight of both
-    /// `Cwp_Weighting_Factor` rows equals the squared error of the blend the
-    /// decoder's mask or weight gives (§ 7.13.3.14, § 7.13.3.27,
-    /// § 7.13.3.28), on asymmetric 10-bit samples of a 16x8 block.
-    #[test]
-    fn closed_form_costs_equal_the_blend_error() {
-        let (width, height) = (16, 8);
-        let mut state = 0x9E37_79B9u32;
-        let mut next = |range: u32| {
-            state ^= state << 13;
-            state ^= state >> 17;
-            state ^= state << 5;
-            (state % range) as u16
-        };
-        let s: Vec<u16> = (0..width * height).map(|_| 200 + next(600)).collect();
-        let p0: Vec<u16> = (0..width * height).map(|_| next(1024)).collect();
-        let p1: Vec<u16> = (0..width * height).map(|_| 300 + next(500)).collect();
-        let (mut de, mut ee) = (vec![0; s.len()], vec![0; s.len()]);
-        let [dd, sde, see, _] = kernels().compound_terms(&s, (&p0, &p1), &mut de, &mut ee);
-        let preds = (&p0[..], &p1[..]);
-        let masks = wedge_masks(width, height).unwrap();
-        for (index, mask) in masks.chunks_exact(s.len()).enumerate() {
-            let inverse = splot_recon::wedge_mask_rows(width, height, index, true).unwrap();
-            for (&m, &inverse) in mask.iter().zip(inverse.flatten()) {
-                assert_eq!(64 - m, inverse);
-            }
-            let moments = kernels().mask_moments(mask, &de, &ee);
-            let plain = explicit(&s, preds, |i| i64::from(mask[i]));
-            assert_eq!(blend_cost(dd, moments[0], moments[2]), plain, "{index}");
-            let signed = explicit(&s, preds, |i| 64 - i64::from(mask[i]));
-            assert_eq!(inverse_cost(dd, (sde, see), moments), signed, "{index}");
-        }
-        let mut mask = vec![0u8; s.len()];
-        kernels().diff_mask(&p0, &p1, 2, &mut mask);
-        let moments = kernels().mask_moments(&mask, &de, &ee);
-        let inverse = explicit(&s, preds, |i| 64 - i64::from(mask[i]));
-        assert_eq!(inverse_cost(dd, (sde, see), moments), inverse);
-        for weight in [8i64, 12, 4, 10, 6, 20, -4] {
-            let blend = explicit(&s, preds, |_| 4 * weight);
-            let m = 4 * weight;
-            assert_eq!(blend_cost(dd, m * sde, m * m * see), blend, "{weight}");
-        }
     }
 }

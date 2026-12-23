@@ -1294,7 +1294,7 @@ impl MotionSearch {
         let dims = BlockDims::new(width, height).map_err(TileWriterError::Kernel)?;
         let motion = (mv, InterpolationFilter::Bilinear);
         with_predictions(|[predicted, ..]| {
-            let n = predict_into_buf(syntax, ref_frame, block, motion, predicted)?;
+            let n = predict_into(syntax, ref_frame, block, motion, predicted)?;
             Ok::<_, TileWriterError>(u64::from(kernels().sad(
                 src,
                 self.source.full.stride,
@@ -1337,7 +1337,7 @@ impl MotionSearch {
             };
             let motion = (mv, filter);
             with_predictions(|[predicted, ..]| {
-                let n = predict_into_buf(syntax, ref_frame, block, motion, predicted)?;
+                let n = predict_into(syntax, ref_frame, block, motion, predicted)?;
                 self.satd(block, &predicted[..n])
             })?
         };
@@ -1374,8 +1374,8 @@ impl MotionSearch {
                             && Self::fill_bilinear(r1, (left, top), dims, mv1, p1)
                     });
                 if !bilinear {
-                    predict_into_buf(syntax, ref0, block, (mv0, filter), p0)?;
-                    predict_into_buf(syntax, ref1, block, (mv1, filter), p1)?;
+                    predict_into(syntax, ref0, block, (mv0, filter), p0)?;
+                    predict_into(syntax, ref1, block, (mv1, filter), p1)?;
                 }
                 if average.len() < n {
                     average.resize(n, 0);
@@ -1384,7 +1384,7 @@ impl MotionSearch {
                 self.satd(block, &average[..n])
             }
             [(ref0, mv0)] => {
-                let n = predict_into_buf(syntax, ref0, block, (mv0, filter), p0)?;
+                let n = predict_into(syntax, ref0, block, (mv0, filter), p0)?;
                 self.satd(block, &p0[..n])
             }
             _ => Err(TileWriterError::Unsupported("one or two prediction lists")),
@@ -1424,30 +1424,6 @@ impl MotionSearch {
             fast_bilinear_predict(pred, reference.full.stride, dst, dims, (xf, yf));
         }
         true
-    }
-
-    /// Fills `[source, p0, p1]` with the row-major source luma of `block`
-    /// and the decoder's luma predictions of `block` from the two
-    /// `(reference, vector)` `lists` with `filter`.
-    pub(crate) fn compound_inputs(
-        &self,
-        syntax: &IntraTileSyntax,
-        (lists, filter): ([(usize, MotionVector); 2], InterpolationFilter),
-        block: (usize, usize, usize, usize),
-        [rows, p0, p1]: [&mut Vec<u16>; 3],
-    ) -> Result<()> {
-        let (left, top, width, height) = block;
-        let source = &self.source.full;
-        let samples = source.block(left as i32, top as i32, width, height).ok_or(
-            TileWriterError::Unsupported("source block outside the plane"),
-        )?;
-        rows.clear();
-        for row in samples.chunks(source.stride).take(height) {
-            rows.extend_from_slice(&row[..width]);
-        }
-        let [(ref0, mv0), (ref1, mv1)] = lists;
-        predict_into(syntax, ref0, block, (mv0, filter), p0)?;
-        predict_into(syntax, ref1, block, (mv1, filter), p1)
     }
 
     /// The cost of `bits` in SAD units.
@@ -1542,7 +1518,7 @@ impl MotionSearch {
             });
         }
         with_predictions(|[p0, ..]| {
-            let n = predict_into_buf(syntax, ref_frame, block, (mv, filter), p0)?;
+            let n = predict_into(syntax, ref_frame, block, (mv, filter), p0)?;
             self.satd(block, &p0[..n])
         })
     }
@@ -1700,21 +1676,10 @@ fn resample_scaled_reference(
     }))
 }
 
-/// The decoder's row-major luma prediction of `block` from list reference
-/// `ref_frame` with `(mv, filter)` into `predicted`, reusing its allocation.
-fn predict_into(
-    syntax: &IntraTileSyntax,
-    ref_frame: usize,
-    block: (usize, usize, usize, usize),
-    motion: (MotionVector, InterpolationFilter),
-    predicted: &mut Vec<u16>,
-) -> Result<()> {
-    let n = predict_into_buf(syntax, ref_frame, block, motion, predicted)?;
-    predicted.truncate(n);
-    Ok(())
-}
-
-fn predict_into_buf(
+/// Writes the decoder's row-major luma prediction of `block` from list
+/// reference `ref_frame` with `(mv, filter)` to the front of `predicted`,
+/// which only grows, and returns its length.
+pub(crate) fn predict_into(
     syntax: &IntraTileSyntax,
     ref_frame: usize,
     block: (usize, usize, usize, usize),
