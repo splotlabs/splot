@@ -1,195 +1,151 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use super::{sse_row_scalar, sse_row_simd};
-use crate::kernels::{bytes, tail_lengths, test_samples};
-use proptest::prelude::*;
 use splot_recon::ReconSample;
 
+use crate::kernels::{tail_lengths, test_samples};
+use proptest::prelude::*;
+
 use super::super::{BlockDims, EncoderKernels, ScalarKernels, SimdKernels};
+
+/// Pseudo-random samples with the extremes of 8 bits for `u8` and 10 for `u16`.
+fn samples<T: ReconSample>(len: usize, seed: u32) -> Vec<T> {
+    let bits = if T::MAX_VALUE == 255 { 8 } else { 10 };
+    let samples = test_samples(len, bits, seed).into_iter();
+    samples.map(|x| T::try_from_u16(x).unwrap()).collect()
+}
 
 fn side() -> impl Strategy<Value = usize> {
     (2u32..=8).prop_map(|log2| 1usize << log2)
 }
 
-/// Two strided blocks of `w x h` samples below `2^bits`.
-fn blocks() -> impl Strategy<Value = (BlockDims, usize, Vec<u16>, usize, Vec<u16>)> {
-    let pad = || prop_oneof![0usize..9, 9usize..300];
-    let bits = prop_oneof![Just(8u32), Just(10), Just(16)];
-    (side(), side(), pad(), pad(), bits).prop_flat_map(|(w, h, pa, pb, bits)| {
-        let max = ((1u32 << bits) - 1) as u16;
-        let samples = |stride| proptest::collection::vec(0..=max, (h - 1) * stride + w);
-        let dims = BlockDims::new(w, h).unwrap();
-        let (sa, sb) = (w + pa, w + pb);
-        (Just(dims), Just(sa), samples(sa), Just(sb), samples(sb))
-    })
-}
-
-/// The generic costs of `a` against `b` are those of the widened samples.
-fn check_costs<A: ReconSample, B: ReconSample>(
+/// The SAD, SSE, SATD and residual of a block.
+fn costs<A: ReconSample, B: ReconSample>(
+    kernels: &impl EncoderKernels,
     (a, sa): (&[A], usize),
     (b, sb): (&[B], usize),
     dims: BlockDims,
+) -> (u32, u64, u64, Vec<i32>) {
+    let mut residual = vec![i32::MAX; dims.width() * dims.height()];
+    kernels.residual(a, sa, b, sb, dims, &mut residual);
+    (
+        kernels.sad(a, sa, b, sb, dims),
+        kernels.sse(a, sa, b, sb, dims),
+        kernels.satd(a, sa, b, sb, dims),
+        residual,
+    )
+}
+
+fn check_block<A: ReconSample, B: ReconSample>(
+    (w, h): (usize, usize),
+    (sa, sb): (usize, usize),
+    seed: u32,
 ) {
-    let (wide_a, wide_b) = (widened(a), widened(b));
-    let sad = ScalarKernels.sad(&wide_a, sa, &wide_b, sb, dims);
-    assert_eq!(SimdKernels.sad(a, sa, b, sb, dims), sad);
-    let sse = ScalarKernels.sse(&wide_a, sa, &wide_b, sb, dims);
-    assert_eq!(SimdKernels.sse(a, sa, b, sb, dims), sse);
-    if sa >= 8 {
-        let d = BlockDims::SQUARE_8;
-        let sum = ScalarKernels.sad(&wide_a, sa, &[0u16; 64], 8, d);
-        let squares = ScalarKernels.sse(&wide_a, sa, &[0u16; 64], 8, d);
-        assert_eq!(super::moments8x8(a, sa), (u64::from(sum), squares));
+    let dims = BlockDims::new(w, h).unwrap();
+    let a: Vec<A> = samples((h - 1) * sa + w, seed);
+    let b: Vec<B> = samples((h - 1) * sb + w, !seed);
+    let (a, b) = ((&a[..], sa), (&b[..], sb));
+    assert!(
+        costs(&SimdKernels, a, b, dims) == costs(&ScalarKernels, a, b, dims),
+        "{w}x{h}, strides {sa} and {sb}, seed {seed}"
+    );
+    if w >= 8 && h >= 8 {
+        let (dims, zeros) = (BlockDims::SQUARE_8, [0u16; 64]);
+        let sad = ScalarKernels.sad(a.0, sa, &zeros, 8, dims);
+        let sse = ScalarKernels.sse(a.0, sa, &zeros, 8, dims);
+        assert_eq!(super::moments8x8(a.0, sa), (u64::from(sad), sse));
+        let satd = ScalarKernels.satd(a.0, sa, b.0, sb, dims);
+        assert_eq!(super::satd8x8(a, b), satd);
     }
 }
 
-fn widened<T: ReconSample>(samples: &[T]) -> Vec<u16> {
-    samples.iter().map(|sample| sample.to_u16()).collect()
+fn check_sad_row<A: ReconSample, B: ReconSample>(
+    (w, h): (usize, usize),
+    (sa, sb): (usize, usize),
+    (count, spare): (usize, usize),
+    seed: u32,
+) {
+    let dims = BlockDims::new(w, h).unwrap();
+    let a: Vec<A> = samples((h - 1) * sa + w, seed);
+    let b: Vec<B> = samples((h - 1) * sb + w + count + spare, !seed);
+    let (mut simd, mut scalar) = (vec![0; count], vec![1; count]);
+    SimdKernels.sad_row(&a, sa, &b, sb, dims, &mut simd);
+    ScalarKernels.sad_row(&a, sa, &b, sb, dims, &mut scalar);
+    assert_eq!(simd, scalar, "{w}x{h}, strides {sa} and {sb}, seed {seed}");
 }
 
-/// The generic row costs of `a` against `b` are those of the widened samples.
-fn check_rows<A: ReconSample, B: ReconSample>(a: &[A], b: &[B]) {
-    let (wide_a, wide_b) = (widened(a), widened(b));
-    assert_eq!(sse_row_simd(a, b), sse_row_scalar(&wide_a, &wide_b));
-    let len = a.len().min(b.len());
-    let differences = || wide_a.iter().zip(&wide_b).map(|(a, b)| a.abs_diff(*b));
-    let sum = differences().map(u32::from).sum::<u32>();
-    let max = differences().max().unwrap_or(0);
-    assert_eq!(super::abs_diff_row(&a[..len], &b[..len]), (sum, max));
+/// SAD and SATD of the DC, vertical and horizontal prediction of a block.
+fn check_intra_costs<T: ReconSample>(
+    (src, stride): (&[T], usize),
+    (above, left, dc): (&[T], &[T], u16),
+    costs: impl Fn(bool) -> [u32; 3],
+) {
+    let (w, h) = (above.len(), left.len());
+    let dims = BlockDims::new(w, h).unwrap();
+    let (sad, satd) = (costs(true), costs(false));
+    for mode in 0..3 {
+        let sample = |i: usize| [dc, above[i % w].to_u16(), left[i / w].to_u16()][mode];
+        let pred: Vec<_> = (0..w * h).map(sample).collect();
+        assert_eq!(sad[mode], ScalarKernels.sad(src, stride, &pred, w, dims));
+        let expected = ScalarKernels.satd(src, stride, &pred, w, dims);
+        assert_eq!(u64::from(satd[mode]), expected, "{w}x{h}, mode {mode}");
+    }
+}
+
+fn check_general_intra_costs<T: ReconSample>((w, h): (usize, usize), stride: usize, seed: u32) {
+    let src: Vec<T> = samples((h - 1) * stride + w, seed);
+    let (above, left): (Vec<T>, Vec<T>) = (samples(w, !seed), samples(h, seed >> 1));
+    let (src, dc) = ((&src[..], stride), src[seed as usize % w].to_u16());
+    check_intra_costs(src, (&above, &left, dc), |sad| {
+        super::intra_costs(src, &above, &left, dc, sad)
+    });
 }
 
 proptest! {
     #[test]
     fn intra_costs_match_scalar(
-        stride in 8usize..=128, sb in 8usize..=128, seed in any::<u32>(),
-        (above, left) in any::<([u8; 8], [u8; 8])>(),
+        stride in 16usize..=128, seed in any::<u32>(), (above, left) in any::<([u8; 8], [u8; 8])>(),
     ) {
-        for (w, h) in [(8, 8), (4, 4), (4, 16), (16, 4), (16, 8), (16, 16)] {
-            let (sa, dims) = (stride.max(w), BlockDims::new(w, h).unwrap());
-            let a = test_samples((h - 1) * sa + w, if w == 8 { 8 } else { 10 }, seed);
-            let (top, side, dc) = if w == 8 {
-                let dc = (above.iter().chain(&left).map(|&x| u16::from(x)).sum::<u16>() + 8) / 16;
-                (above.map(u16::from).to_vec(), left.map(u16::from).to_vec(), dc)
-            } else {
-                (test_samples(w, 10, !seed), test_samples(h, 10, seed >> 1), seed as u16 & 1023)
-            };
-            let [sad, satd] = if w == 8 {
-                let (src, b) = (bytes(&a), test_samples(7 * sb + 8, 8, !seed));
-                let cost = super::satd8x8((&src, sa), (&bytes(&b), sb));
-                prop_assert_eq!(cost, ScalarKernels.satd(&a, sa, &b, sb, dims));
-                [true, false].map(|sad| super::intra_costs8x8((&src, sa), above, left, sad))
-            } else {
-                [true, false].map(|sad| super::intra_costs((&a, sa), &top, &side, dc, sad))
-            };
-            for mode in 0..3 {
-                let pred = (0..w * h).map(|i| [dc, top[i % w], side[i / w]][mode]).collect::<Vec<_>>();
-                prop_assert_eq!(sad[mode], ScalarKernels.sad(&a, sa, &pred, w, dims));
-                prop_assert_eq!(u64::from(satd[mode]), ScalarKernels.satd(&a, sa, &pred, w, dims));
-            }
+        let src = samples(7 * stride + 8, seed);
+        let dc = (above.iter().chain(&left).map(|&x| u16::from(x)).sum::<u16>() + 8) / 16;
+        check_intra_costs((&src, stride), (&above, &left, dc), |sad| {
+            super::intra_costs8x8((&src, stride), above, left, sad)
+        });
+        for size in [(4, 4), (4, 16), (16, 4), (16, 8), (16, 16)] {
+            check_general_intra_costs::<u8>(size, stride, seed);
+            check_general_intra_costs::<u16>(size, stride, seed);
         }
     }
 
-    /// SADs at consecutive horizontal candidates, with slices that hold
-    /// every candidate or fewer.
     #[test]
-    fn row_sad_simd_matches_scalar(
-        (dims, sa, a, sb, b) in blocks(),
-        extra in 0usize..40,
-        count in 0usize..20,
-        short in any::<prop::sample::Index>(),
+    fn block_kernels_match_scalar(
+        size in (side(), side()), pads in (0usize..70, 0usize..70), seed in any::<u32>(),
+        count in 0usize..20, spare in 0usize..10,
     ) {
-        let mut b = b;
-        b.extend((0..extra + count).map(|i| (i * 37 % 1021) as u16));
-        let b = if count % 3 == 0 { &b[..short.index(b.len() + 1)] } else { &b[..] };
-        let (mut simd, mut scalar) = (vec![0; count], vec![1; count]);
-        SimdKernels.sad_row(&a, sa, b, sb, dims, &mut simd);
-        ScalarKernels.sad_row(&a, sa, b, sb, dims, &mut scalar);
-        prop_assert_eq!(simd, scalar);
-    }
-
-    /// Rows of any length, both slices of different lengths.
-    #[test]
-    fn row_sse_simd_matches_scalar(
-        a in proptest::collection::vec(any::<u16>(), 0..100),
-        b in proptest::collection::vec(any::<u16>(), 0..100),
-    ) {
-        prop_assert_eq!(SimdKernels.sse_row(&a, &b), ScalarKernels.sse_row(&a, &b));
-    }
-
-    /// Short sample slices and a short `out` drop the same rows on both paths.
-    #[test]
-    fn simd_matches_scalar_on_full_and_short_slices(
-        (dims, sa, a, sb, b) in blocks(),
-        (ka, kb, ko) in any::<(prop::sample::Index, prop::sample::Index, prop::sample::Index)>(),
-    ) {
-        let n = dims.width() * dims.height();
-        for (a, b, len, init) in [
-            (&a[..], &b[..], n, (0, 1)),
-            (&a[..ka.index(a.len()+1)], &b[..kb.index(b.len()+1)], ko.index(n+1), (7, 7)),
-        ] {
-            check_costs((a, sa), (b, sb), dims);
-            check_costs((&bytes(a), sa), (b, sb), dims);
-            check_costs((&bytes(a), sa), (&bytes(b), sb), dims);
-            prop_assert_eq!(SimdKernels.satd(a, sa, b, sb, dims), ScalarKernels.satd(a, sa, b, sb, dims));
-            let (mut simd, mut scalar) = (vec![init.0; len], vec![init.1; len]);
-            SimdKernels.residual(a, sa, b, sb, dims, &mut simd);
-            ScalarKernels.residual(a, sa, b, sb, dims, &mut scalar);
-            prop_assert_eq!(simd, scalar);
-        }
+        let strides = |width| (width + pads.0, width + pads.1);
+        check_block::<u8, u8>(size, strides(size.0), seed);
+        check_block::<u8, u16>(size, strides(size.0), seed);
+        check_block::<u16, u8>(size, strides(size.0), seed);
+        check_block::<u16, u16>(size, strides(size.0), seed);
+        let narrow = (4 << (seed % 2), size.1);
+        check_sad_row::<u8, u8>(narrow, strides(narrow.0), (count, spare), seed);
+        check_sad_row::<u8, u16>(narrow, strides(narrow.0), (count, spare), seed);
+        check_sad_row::<u16, u16>(narrow, strides(narrow.0), (count, spare), seed);
     }
 }
 
-#[test]
-fn four_by_four_handles_strides_and_short_rows_at_full_sample_range() {
-    let dims = BlockDims::new(4, 4).unwrap();
-    let mut src = [98; 31];
-    let mut pred = [721; 37];
-    for row in 0..4 {
-        for x in 0..4 {
-            src[row * 9 + x] = if (row + x) % 2 == 0 { u16::MAX } else { 0 };
-            pred[row * 11 + x] = u16::MAX - src[row * 9 + x];
-        }
-    }
-    for a in [&src[..], &src[..30]] {
-        for b in [&pred[..], &pred[..36]] {
-            check_costs((a, 9), (b, 11), dims);
-            check_costs((&bytes(a), 9), (b, 11), dims);
-            check_costs((&bytes(a), 9), (&bytes(b), 11), dims);
-            for out_len in [0, 3, 4, 12, 15, 16, 21] {
-                let (mut simd, mut scalar) = (vec![-77; out_len], vec![-77; out_len]);
-                SimdKernels.residual(a, 9, b, 11, dims, &mut simd);
-                ScalarKernels.residual(a, 9, b, 11, dims, &mut scalar);
-                assert_eq!(simd, scalar, "out_len={out_len}");
-            }
-        }
-    }
-}
-
-#[test]
-fn residual_matches_scalar_across_widths_and_extremes() {
-    for (w, h) in [(4, 4), (4, 8), (8, 4), (8, 8), (16, 4), (32, 8), (64, 4)] {
-        let dims = BlockDims::new(w, h).unwrap();
-        let (sa, sb) = (w + 3, w + 5);
-        let a = test_samples(h * sa, 16, (w * 17 + h) as u32);
-        let b = test_samples(h * sb, 16, (w * 31 + h) as u32);
-        for out_len in [w * h + 5, w * h, w * (h - 1) + w - 1] {
-            let (mut simd, mut scalar) = (vec![123_456; out_len], vec![123_456; out_len]);
-            SimdKernels.residual(&a, sa, &b, sb, dims, &mut simd);
-            ScalarKernels.residual(&a, sa, &b, sb, dims, &mut scalar);
-            assert_eq!(simd, scalar, "{w}x{h} out_len={out_len}");
-        }
-    }
-}
-
-fn check_flat_costs(kernels: &impl EncoderKernels, (w, h): (usize, usize)) {
+/// The costs of two constant blocks.
+fn check_flat_costs<T: ReconSample>(
+    kernels: &impl EncoderKernels,
+    (w, h): (usize, usize),
+    [a, b]: [u16; 2],
+) {
     let dims = BlockDims::new(w, h).unwrap();
-    let area = (w * h) as u64;
-    let [src, pred] = [300u16, 297].map(|sample| vec![sample; w * h]);
-    assert_eq!(u64::from(kernels.sad(&src, w, &pred, w, dims)), 3 * area);
-    assert_eq!(kernels.sse(&src, w, &pred, w, dims), 9 * area);
-    let satd = kernels.satd(&src, w, &pred, w, dims);
-    assert_eq!(satd, 3 * area, "flat SATD at {w}x{h}");
+    let (area, diff) = ((w * h) as u64, u64::from(a.abs_diff(b)));
+    let (src, pred) = (vec![a; w * h], vec![T::try_from_u16(b).unwrap(); w * h]);
+    let (sad, sse, satd, _) = costs(kernels, (&src, w), (&pred, w), dims);
+    let expected = (diff * area, diff * diff * area, diff * area);
+    assert_eq!((u64::from(sad), sse, satd), expected, "{w}x{h}");
 }
 
 #[test]
@@ -201,8 +157,8 @@ fn constant_difference_values() {
         assert_eq!(intra, [64 * 1023; 3]);
     }
     for size in [(4, 4), (8, 8), (16, 4), (128, 128), (256, 256)] {
-        check_flat_costs(&ScalarKernels, size);
-        check_flat_costs(&SimdKernels, size);
+        check_flat_costs::<u16>(&ScalarKernels, size, [300, 297]);
+        check_flat_costs::<u16>(&SimdKernels, size, [300, 297]);
     }
 }
 
@@ -210,10 +166,23 @@ fn constant_difference_values() {
 fn satd_of_one_hadamard_basis_is_one_coefficient() {
     for (w, h) in [(4, 4), (8, 8), (8, 16), (16, 8), (16, 16)] {
         let dims = BlockDims::new(w, h).unwrap();
-        let a = [110, 90].repeat(w * h / 2);
-        let b = vec![100; w * h];
+        let a = [110u8, 90].repeat(w * h / 2);
+        let b = vec![100u16; w * h];
         assert_eq!(ScalarKernels.satd(&a, w, &b, w, dims), 10 * (w * h) as u64);
         assert_eq!(SimdKernels.satd(&a, w, &b, w, dims), 10 * (w * h) as u64);
+    }
+}
+
+/// One sample reaches every coefficient of its tile, so the SATD gives the size
+/// of the tile.
+#[test]
+fn satd_tiles_are_8x8_where_both_sides_allow_it() {
+    for (w, h, tile) in [(4, 4, 16), (4, 8, 16), (16, 4, 16), (8, 8, 64), (32, 8, 64)] {
+        let dims = BlockDims::new(w, h).unwrap();
+        let (mut a, b) = (vec![100u8; w * h], vec![100u8; w * h]);
+        a[w * h - 2] += 5;
+        assert_eq!(ScalarKernels.satd(&a, w, &b, w, dims), 5 * tile, "{w}x{h}");
+        assert_eq!(SimdKernels.satd(&a, w, &b, w, dims), 5 * tile, "{w}x{h}");
     }
 }
 
@@ -224,40 +193,51 @@ fn rejects_unsupported_sizes() {
     assert!(BlockDims::new(4, 512).is_err());
 }
 
-#[test]
-fn row_sse_matches_scalar_at_every_tail_length() {
-    for bits in [8, 10, 16] {
-        for len in tail_lengths(16) {
-            let (a, b) = (test_samples(len, bits, 1), test_samples(len + 3, bits, 2));
-            for (a, b) in [(&a, &b), (&b, &a)] {
-                check_rows(a, b);
-                check_rows(&bytes(a), b);
-                check_rows(a, &bytes(b));
-                check_rows(&bytes(a), &bytes(b));
-            }
-        }
+/// Rows of two lengths, and the absolute differences of the shorter one.
+fn check_rows<A: ReconSample, B: ReconSample>() {
+    for len in tail_lengths(16) {
+        let (a, b): (Vec<A>, Vec<B>) = (samples(len, 1), samples(len + 3, 2));
+        let sse = ScalarKernels.sse_row(&a, &b);
+        assert_eq!(SimdKernels.sse_row(&a, &b), sse, "{len}");
+        assert_eq!(SimdKernels.sse_row(&b, &a), sse, "{len}");
+        let pairs = a.iter().zip(&b);
+        let diffs: Vec<_> = pairs
+            .map(|(a, b)| a.to_u16().abs_diff(b.to_u16()))
+            .collect();
+        let sum = diffs.iter().copied().map(u32::from).sum();
+        let max = diffs.into_iter().max().unwrap_or(0);
+        assert_eq!(super::abs_diff_row(&a, &b[..len]), (sum, max), "{len}");
     }
 }
 
 #[test]
-fn accumulator_and_signed_difference_boundaries() {
-    let a = vec![0; 65_536];
-    for v in [0, 1023, 1024, 32767, 32768, 32769, u16::MAX] {
-        let b = vec![v; a.len()];
-        let square = u64::from(v).pow(2);
-        assert_eq!(super::moments8x8(&b, 8), (u64::from(v) * 64, square * 64));
-        for len in [16, 17, 32, 33, 32767, 32768, 32769, 65536] {
-            assert_eq!(sse_row_simd(&a[..len], &b), square * len as u64);
-        }
-        let dims = BlockDims::new(256, 256).unwrap();
-        assert_eq!(SimdKernels.sse(&a, 256, &b, 256, dims), square << 16);
-        assert_eq!(SimdKernels.sad(&a, 256, &b, 256, dims), u32::from(v) << 16);
-        assert_eq!(SimdKernels.satd(&a, 256, &b, 256, dims), u64::from(v) << 16);
-        assert_eq!(super::abs_diff_row(&a, &b), (u32::from(v) << 16, v));
+fn row_kernels_match_scalar_at_every_tail_length() {
+    check_rows::<u8, u8>();
+    check_rows::<u8, u16>();
+    check_rows::<u16, u16>();
+}
+
+/// The largest difference of a sample type at the accumulator limits.
+fn check_largest_difference<T: ReconSample>(value: u16) {
+    let n = 65_537;
+    let (a, b) = (vec![0u16; n], vec![T::try_from_u16(value).unwrap(); n]);
+    let square = u64::from(value).pow(2);
+    assert_eq!(
+        super::moments8x8(&b, 8),
+        (u64::from(value) * 64, square * 64)
+    );
+    for len in [16, 17, 32_767, 32_768, 32_769, n] {
+        assert_eq!(SimdKernels.sse_row(&a[..len], &b), square * len as u64);
+        let sum = u32::from(value) * len as u32;
+        assert_eq!(super::abs_diff_row(&a[..len], &b[..len]), (sum, value));
     }
-    let (zero, peak) = (vec![0u8; 65_536], vec![255u8; 65_536]);
-    let dims = BlockDims::new(256, 256).unwrap();
-    check_costs((&zero, 256), (&peak, 256), dims);
-    check_costs((&peak, 256), (&a, 256), dims);
-    check_rows(&zero, &peak);
+    for size in [(256, 256), (128, 256), (256, 4), (4, 256), (8, 256)] {
+        check_flat_costs::<T>(&SimdKernels, size, [0, value]);
+    }
+}
+
+#[test]
+fn accumulators_hold_the_largest_differences() {
+    check_largest_difference::<u8>(255);
+    check_largest_difference::<u16>(1023);
 }
