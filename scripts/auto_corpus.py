@@ -5,7 +5,6 @@
 
 import argparse
 from contextlib import ExitStack
-import hashlib
 from pathlib import Path
 import shutil
 import subprocess
@@ -14,6 +13,8 @@ import tempfile
 import tomllib
 import urllib.request
 
+from kernel_provenance import file_digest as digest
+
 MANIFEST = Path(__file__).resolve().parents[1] / "tests/perf/auto-v1.toml"
 SPLITS = ("train", "validation", "final")
 
@@ -21,11 +22,6 @@ SPLITS = ("train", "validation", "final")
 def catalog():
     with MANIFEST.open("rb") as stream:
         return tomllib.load(stream)
-
-
-def digest(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
 def frame_bytes(clip):

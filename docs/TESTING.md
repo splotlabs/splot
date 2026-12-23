@@ -89,9 +89,9 @@ For ten threads use one CPU per P-core and the four lowest numbered available E-
 Record topology and affinity. Never pool hosts or thread counts.
 
 Use AC power and a fixed power mode. Exclude competing builds and encodes.
+The runner samples activity at run boundaries and every second during encoding and decoding. It can miss short jobs.
 For each input, CRF and thread count, warm each binary and policy with one complete run.
-Run four paired rounds. Reverse the order of the variants on alternate rounds.
-Include two executions of the identical anchor per round for A/A noise.
+Run four paired rounds. Reverse the order each round. Run the same anchor twice per round to measure A/A noise.
 Keep all samples. Report paired medians, both orders, median absolute A/A change and the 95% interval.
 Flag thermal throttling, competing work, or median absolute A/A time above 2%.
 Flag a shift above 2% between the first and last halves of anchor times.
@@ -137,6 +137,44 @@ Require strict validation, pinned AVM reconstruction agreement, trace and schedu
 If the paired 95% interval against a legal shuffle includes zero, test the simpler fixed distribution.
 Require an upper 95% bound below zero against the best fixed control on both hosts at both thread counts.
 Record failure, uncertainty or missing evidence in the issue with the raw report. Keep only independently qualified changes.
+
+### Native training measurements
+
+Run one input, thread count and CRF per directory. The runner accepts only the three training baselines.
+Supply clean builds with the same toolchain and repository flags. The runner does not build the binaries.
+Set `BIN` to an absolute directory outside the build trees. Store each release before the next build.
+
+```sh
+# Base checkout
+cargo fast
+cp target/release/splot "$BIN/splot-before"
+# Candidate checkout
+cargo fast
+cp target/release/splot "$BIN/splot-after"
+cargo fast --features splot-encode/search-observer --target-dir target/search-observer
+cp target/search-observer/release/splot "$BIN/splot-probe"
+```
+
+Set `BASE` and `HEAD` to full commit IDs. Both candidate builds must use `HEAD` with the observer feature available.
+Set `MEDIA` to the prepared input directory. Use the pinned AVM build and libvmaf 3.2.0.
+
+```sh
+python3 scripts/auto_baseline.py --case observer --input call --crf 30 --threads 1 \
+  --media "$MEDIA" --avmdec "$AVMDEC" --base "$BASE" --head "$HEAD" \
+  --before "$BIN/splot-before" --after "$BIN/splot-after" --probe "$BIN/splot-probe" --output target/observer-call-t1-q30
+```
+
+Use `--case baseline` for P5, P6, P7 and observe-only P6. Run the full manifest grid at 1 and 10 threads.
+Use `--profile` on macOS. Reserve space for the heap and VM history. Use the reported peak and its display resolution.
+Use stack totals only for diagnosis. Leave unresolved peaks open. On Linux, report peak live bytes separately from RSS.
+
+The two anchors use the same unmodified release. Process time includes startup, report output and process exit.
+The probe also times encoder creation through drain. Its legacy mode supplies stock-policy latencies and retry counts.
+The runner links the binaries and input in a temporary directory. It uses the recorded relative arguments there.
+It checks packets and plans for each preset. Only the P6 observe runs check repeated search counts.
+The runner compares reconstructions with AVM and verifies hashes in a separate encode. Keep failed batches.
+`validation.jsonl` links scheduled decodes to encode IDs. It retains each check and the scores from each completed quality check.
+Inspect `summary.json` and the raw records. Repeat an unstable batch once with `--repeat 1` in a new directory. Keep both sets.
 
 ### Results template
 
