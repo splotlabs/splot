@@ -112,3 +112,49 @@ fn context_config_discard_reuse_and_simd_policy() {
     #[cfg(target_arch = "aarch64")]
     assert_eq!(c_auto.selected_backend(), crate::SelectedBackend::Neon);
 }
+
+#[test]
+fn output_observer_reports_every_output_picture_of_each_output_kind() {
+    let ivf: &[u8] =
+        include_bytes!("../../../tests/conformance/vectors/valid/syn-3frame-multiref-64x64.ivf");
+    let annex_b: &[u8] = include_bytes!(
+        "../../../tests/conformance/vectors/valid/syn-2seq-compatible-intra-64x64.obu"
+    );
+    for (threads, input, units) in [
+        (1usize, ivf, (30, 1)),
+        (4, ivf, (30, 1)),
+        (1, annex_b, (1, 1)),
+    ] {
+        let seen = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let events = std::sync::Arc::clone(&seen);
+        let ctx = DecodeContext::new(DecodeRuntimeConfig::new(ThreadCount::from(threads)))
+            .unwrap()
+            .with_output_observer(move |picture| events.lock().push(picture));
+        let options = DecodeOptions::DEFAULT;
+        let report = ctx
+            .decode_frame_report_bytes(input, options, |_| ())
+            .unwrap();
+        let reported = std::mem::take(&mut *seen.lock());
+        assert_eq!(reported.len(), report.frames.len());
+        for (picture, frame) in reported.iter().zip(&report.frames) {
+            assert_eq!(
+                (picture.width as u32, picture.height as u32),
+                (frame.visible_luma_width, frame.visible_luma_height)
+            );
+            assert_eq!(picture.bit_depth.bits(), frame.bit_depth);
+            assert_eq!(picture.pixel_format, frame.pixel_format);
+            assert_eq!(picture.frame_rate, None);
+        }
+        for (picture, pts) in reported.iter().zip(0..) {
+            let pts = if input == ivf { pts } else { 0 };
+            assert_eq!(picture.timestamp, Some((pts, units)));
+        }
+        assert!(reported.is_sorted_by_key(|picture| picture.input_end));
+        assert_eq!(reported.last().unwrap().input_end, input.len() as u64);
+        ctx.decode_raw_bytes(input, options, std::io::sink())
+            .unwrap();
+        assert_eq!(std::mem::take(&mut *seen.lock()), reported);
+        ctx.decode_discard_reader(input, options).unwrap();
+        assert_eq!(*seen.lock(), reported);
+    }
+}

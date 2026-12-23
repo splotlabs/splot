@@ -11,6 +11,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 mod commands;
+mod progress;
 
 /// splot — an AV2 bitstream validator, inspector, and experimental decoder.
 #[derive(Parser, Debug)]

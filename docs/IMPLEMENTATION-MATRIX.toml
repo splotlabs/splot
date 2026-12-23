@@ -18736,7 +18736,7 @@ avm_diff = "not-applicable"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-cli/tests/cli.rs", "crates/splot-cli/tests/help_snapshots.rs", "crates/splot-cli/tests/encode_decode_roundtrip.rs"]
+tests = ["crates/splot-cli/tests/cli.rs", "crates/splot-cli/tests/help_snapshots.rs", "crates/splot-cli/tests/encode_decode_roundtrip.rs", "crates/splot-cli/tests/progress_cli.rs"]
 fixtures = []
 diagnostics = []
 
@@ -18767,7 +18767,7 @@ avm_diff = "not-applicable"
 perf = "not-applicable"
 
 [feature.proof]
-tests = ["crates/splot-cli/tests/decode_y4m_cli.rs", "crates/splot-cli/tests/decode_raw_cli.rs", "crates/splot-cli/tests/decode_cli.rs"]
+tests = ["crates/splot-cli/tests/decode_y4m_cli.rs", "crates/splot-cli/tests/decode_raw_cli.rs", "crates/splot-cli/tests/decode_cli.rs", "crates/splot-cli/tests/progress_cli.rs"]
 fixtures = []
 diagnostics = ["decode/unsupported-feature", "decode/malformed-source", "decode/resource-limit", "decode/output-error"]
 

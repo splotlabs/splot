@@ -248,7 +248,7 @@ impl PictureProvenance {
 impl PipelineDecodedFrame {
     def_fns! {
         pub(crate) fn as_picture_frame(&self) -> PictureFrame<'_> => match self { Self::Eight(fr) => PictureFrame::Eight(fr), Self::Ten(fr) => PictureFrame::Ten(fr) };
-        fn info(&self) -> DecodedFrameInfo => match self { Self::Eight(fr) => fr.info(), Self::Ten(fr) => fr.info() };
+        pub(crate) fn info(&self) -> DecodedFrameInfo => match self { Self::Eight(fr) => fr.info(), Self::Ten(fr) => fr.info() };
     }
 }
 /// A decoded frame borrowed from a [`Picture`].

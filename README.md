@@ -81,8 +81,13 @@ You choose the trade-off:
 encoder reads the format from the Y4M header. The header must specify a positive frame rate.
 
 ```bash
-ffmpeg -i camera.mov -f yuv4mpegpipe - | splot encode - --crf 28 -o camera.ivf
+ffmpeg -v error -i camera.mov -f yuv4mpegpipe - | splot encode - --crf 28 -o camera.ivf
 ```
+
+On a terminal, `encode` and `decode` show a live status line on standard error:
+time, progress, speed, time left and bitrate, and for `encode` the mean quantizer
+and PSNR. `--progress off` hides it. `--progress on` shows it always, also in a
+log file or when `decode` writes the video to standard output.
 
 ## Decode. Every frame.
 

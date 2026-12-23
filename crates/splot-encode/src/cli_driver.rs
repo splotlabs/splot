@@ -13,7 +13,8 @@ use crate::y4m::{Y4mHeader, Y4mReader};
 use crate::{
     BitDepth, ChromaSamplePosition, Config, ContentLightLevel, CroppingWindow, Encoder,
     FilmGrainBlockSize, FirstPass, FrameHash, LevelIdx, MAX_FRAME_DIMENSION, MasteringDisplay,
-    Packet, Preset, ProfileIdc, RateControlMode, SourceFrame, ThreadCount, Tier, TileLayout, Tune,
+    Packet, Preset, ProfileIdc, Progress, RateControlMode, SourceFrame, ThreadCount, Tier,
+    TileLayout, Tune,
 };
 
 /// The preset overrides of `--low-delay`.
@@ -99,6 +100,24 @@ pub struct CliEncodeRequest {
     pub keyint: NonZeroU32,
     pub sequence_change: Vec<(u64, u32, u32)>,
     pub stats: bool,
+}
+
+/// What [`run`] tells its caller during the encode.
+#[derive(Debug)]
+pub enum EncodeEvent<'a> {
+    /// A pass over the input starts.
+    Pass {
+        /// The first pass of `--two-pass`, which writes no packet.
+        analysis: bool,
+        /// Configuration of the output stream.
+        config: &'a Config,
+        /// Frames that the pass will code; `None` when the input does not tell.
+        frames: Option<u64>,
+        /// Frames that the pass has coded, readable from any thread.
+        progress: Progress,
+    },
+    /// The output file has a new packet.
+    Packet(&'a Packet),
 }
 
 /// Parses `--sequence-change FRAME:WxH`.
@@ -359,11 +378,14 @@ fn validate_sequence_changes(
     Ok(())
 }
 
-/// Runs the `splot encode` CLI driver.
+/// Runs the `splot encode` CLI driver and reports its progress to `on_event`.
 ///
 /// # Errors
 /// Returns a formatted diagnostic string on invalid arguments, I/O errors, or encoder failures.
-pub fn run(req: &CliEncodeRequest) -> Result<(), String> {
+pub fn run(
+    req: &CliEncodeRequest,
+    on_event: &mut dyn FnMut(EncodeEvent<'_>),
+) -> Result<(), String> {
     if let Some(level) = req.denoise_noise_level
         && level > Config::MAX_DENOISE_NOISE_LEVEL
     {
@@ -390,12 +412,15 @@ pub fn run(req: &CliEncodeRequest) -> Result<(), String> {
     {
         return Err("--buffer and --initial-buffer need --rc cbr or --max-bitrate".to_owned());
     }
+    let mut input_file = None;
     let input: Box<dyn Read> = if req.input.as_os_str() == "-" {
         Box::new(io::stdin().lock())
     } else {
-        Box::new(ctx(File::open(&req.input), || {
+        let file = ctx(File::open(&req.input), || {
             format!("failed to open input file: {}", req.input.display())
-        })?)
+        })?;
+        input_file = file.metadata().ok().filter(std::fs::Metadata::is_file);
+        Box::new(file)
     };
     let mut reader = ctx(Y4mReader::new(BufReader::new(input)), || {
         "failed to read Y4M input".to_owned()
@@ -511,11 +536,19 @@ pub fn run(req: &CliEncodeRequest) -> Result<(), String> {
     if !req.sequence_change.is_empty() {
         validate_sequence_changes(req, &config, &header)?;
     }
+    let limit = if req.still {
+        1
+    } else {
+        req.limit.map_or(u64::MAX, NonZeroU64::get)
+    };
+    let frames = input_file
+        .map(|file| reader.frames_in(file.len()).min(limit))
+        .or_else(|| (limit != u64::MAX).then_some(limit));
     if req.two_pass {
         ctx(config.validate(), || {
             "failed to create the encoder".to_owned()
         })?;
-        config.first_pass = first_pass(req, &config)?;
+        config.first_pass = first_pass(req, &config, frames, on_event)?;
     }
     #[cfg(feature = "search-observer")]
     let study = crate::study::Study::from_env()?;
@@ -526,6 +559,12 @@ pub fn run(req: &CliEncodeRequest) -> Result<(), String> {
     {
         encoder.study = study;
     }
+    on_event(EncodeEvent::Pass {
+        analysis: false,
+        config: &config,
+        frames,
+        progress: encoder.progress(),
+    });
     let mut writer = None;
     let mut stdout = io::stdout().lock();
     if req.stats {
@@ -550,6 +589,7 @@ pub fn run(req: &CliEncodeRequest) -> Result<(), String> {
             }
             None => {}
         }
+        on_event(EncodeEvent::Packet(packet));
         if req.stats {
             for s in &packet.stats {
                 writeln!(
@@ -561,11 +601,6 @@ pub fn run(req: &CliEncodeRequest) -> Result<(), String> {
             }
         }
         Ok(())
-    };
-    let limit = if req.still {
-        1
-    } else {
-        req.limit.map_or(u64::MAX, NonZeroU64::get)
     };
     let mut next_change = 0usize;
     let mut frames_read = 0u64;
@@ -635,7 +670,12 @@ pub fn run(req: &CliEncodeRequest) -> Result<(), String> {
     Ok(())
 }
 
-fn first_pass(req: &CliEncodeRequest, config: &Config) -> Result<Vec<u64>, String> {
+fn first_pass(
+    req: &CliEncodeRequest,
+    config: &Config,
+    frames: Option<u64>,
+    on_event: &mut dyn FnMut(EncodeEvent<'_>),
+) -> Result<Vec<u64>, String> {
     if req.cbr {
         return Err("--two-pass needs VBR, not --rc cbr".to_owned());
     }
@@ -651,6 +691,12 @@ fn first_pass(req: &CliEncodeRequest, config: &Config) -> Result<Vec<u64>, Strin
     let mut first = ctx(FirstPass::new(config), || {
         "failed to create the first pass".to_owned()
     })?;
+    on_event(EncodeEvent::Pass {
+        analysis: true,
+        config,
+        frames,
+        progress: first.progress(),
+    });
     for pts in 0..req.limit.map_or(u64::MAX, NonZeroU64::get) {
         let Some(planes) = ctx(reader.read_frame(), || {
             "failed to read Y4M input".to_owned()

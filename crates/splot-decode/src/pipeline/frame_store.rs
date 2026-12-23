@@ -23,7 +23,7 @@ use crate::reference::buffer::{FrameRefUpdate, RuntimeReferenceBuffer};
 use crate::support::decode_buffers::DecodeBuffers;
 use crate::{
     BaseQuantizer, BaseQuantizerOrigin, CodedFrameEvent, DecodeHeaderStateError, DecodePlannedObu,
-    ObuLocation, PictureProvenance, Result,
+    ObuLocation, OutputPictureEvent, PictureProvenance, Result,
 };
 
 pub(crate) trait DecodeObserver: Send + Sync {
@@ -49,6 +49,15 @@ pub(crate) trait DecodeObserver: Send + Sync {
         _core: &FrameHeaderCore,
         _update: &FrameRefUpdate<'_>,
     ) {
+    }
+    fn observe_output(&self, _picture: OutputPictureEvent) {}
+}
+
+pub(crate) struct OutputPictureObserver<F>(pub(crate) F);
+
+impl<F: Fn(OutputPictureEvent) + Send + Sync> DecodeObserver for OutputPictureObserver<F> {
+    fn observe_output(&self, picture: OutputPictureEvent) {
+        (self.0)(picture);
     }
 }
 
