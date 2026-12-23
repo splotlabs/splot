@@ -66,6 +66,10 @@ pub(crate) struct FastMdInputs<'a> {
     pub(crate) reference_intra: Option<&'a IntraCells>,
     pub(crate) row_refs: Option<&'a RowReferences<'a, u16>>,
     pub(crate) level: u8,
+    /// Whether every reference is more than one frame away, as for the base
+    /// frame of a mini-GOP with more than one frame. That whole mini-GOP
+    /// predicts from it, so level 2 also searches its second past reference.
+    pub(crate) far_references: bool,
 }
 
 /// Resolves the superblock quantizer target and lambda from `sb_quant` and
@@ -1082,7 +1086,7 @@ fn choose_inter_leaf(
             }
         }
         if inputs.level == 1
-            || (has_future
+            || ((has_future || (is_base && inputs.far_references))
                 && ref_frame == 1
                 && !screen_tools
                 && best
