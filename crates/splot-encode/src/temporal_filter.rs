@@ -29,11 +29,10 @@
 //! preset's `tf_strength` of the frame kind, so errors below
 //! `decay / 8 / distance` keep the full weight.
 //!
-//! The filtered frame replaces the source for coding only: statistics and the
-//! rest of the encoder keep the source. A filtered frame whose luma mean
-//! squared error against the source is above `qindex² / KEEP_DIVISOR / 16`
-//! (the 8-bit-equivalent qindex) is not used: the frame codes its source,
-//! and a hidden frame is output by its show-existing frame either way.
+//! Coding can use the filtered frame. Statistics still use the source.
+//! Code the source if the luma MSE exceeds `qindex² / KEEP_DIVISOR / 16`
+//! at 8 bits. For each chroma plane in a 64x64 luma block, keep the source
+//! if its MSE in sixteenths exceeds the noise-dependent weight decay.
 //! Arithmetic is integer and per block, so the result does not depend on the
 //! thread count.
 
@@ -75,12 +74,6 @@ struct Neighbour<'a> {
     motion: Arc<FrameMotion>,
 }
 
-/// Whether frames of `plan` are filtered: key frames and hidden frames of
-/// mini-GOP layer 0.
-fn filters(plan: &GopFrame) -> bool {
-    plan.frame_type == FrameType::Key || (!plan.show_frame && plan.layer == 0)
-}
-
 /// The filtered frame of `plan` at `qindex` from the frames `sources`
 /// holds, with the `(neighbours per side, strength percent)` of `settings`
 /// (`[key frames, base frames]`); `None` when the frame is not filtered or
@@ -97,7 +90,8 @@ pub(crate) fn filter_frame(
 ) -> Option<SourceFrame> {
     let key = plan.frame_type == FrameType::Key;
     let (frames, strength) = settings[usize::from(!key)];
-    if frames == 0 || strength == 0 || !filters(plan) {
+    let hidden_base = !plan.show_frame && plan.layer == 0;
+    if frames == 0 || strength == 0 || !(key || hidden_base) {
         return None;
     }
     let display = plan.display_index;
@@ -259,30 +253,22 @@ fn filter_row<T: ReconSample>(
     let mut own = vec![T::default(); SB * SB];
     let mut pred = own.clone();
     let mut accum = vec![0u32; SB * SB];
-    let mut weights = vec![[0u32; QUADRANTS]; neighbours.len()];
-    let mut vectors = vec![[None; QUADRANTS]; neighbours.len()];
+    let mut motion = vec![([None; QUADRANTS], [0; QUADRANTS]); neighbours.len()];
     for bx in 0..cols {
-        for (slot, neighbour) in vectors.iter_mut().zip(neighbours) {
-            *slot = quadrant_vectors(neighbour.1, (bx, by));
+        for ((vectors, _), (_, field)) in motion.iter_mut().zip(neighbours) {
+            *vectors = quadrant_vectors(field, (bx, by));
         }
-        for (p, view) in centre.into_iter().enumerate() {
-            let Some(plane) = view else {
-                break;
-            };
-            let (sx, sy) = if p == 0 {
-                (0, 0)
-            } else {
-                (subsampling[0], subsampling[1])
-            };
+        for (p, plane) in centre.into_iter().flatten().enumerate() {
+            let [sx, sy] = if p == 0 { [0, 0] } else { subsampling };
             let (bw, bh, qw, qh) = (SB >> sx, SB >> sy, QUAD >> sx, QUAD >> sy);
             let (x0, y0) = ((bx * SB) >> sx, (by * SB) >> sy);
             let at = (x0 as isize, y0 as isize);
-            fetch(plane, at, (bw, bh), &mut own);
+            fetch_rows(plane, at, (bw, bh), bw, &mut own);
             accum[..bw * bh].fill(0);
             kernels().tf_accumulate(&own[..bw * bh], MAX_WEIGHT, &mut accum);
             let mut counts = [MAX_WEIGHT; QUADRANTS];
-            for (n, vectors) in vectors.iter().enumerate() {
-                let Some(neighbour_plane) = neighbours[n].0[p] else {
+            for ((planes, _), (vectors, weights)) in neighbours.iter().zip(&mut motion) {
+                let Some(neighbour_plane) = planes[p] else {
                     continue;
                 };
                 for (q, vector) in vectors.iter().enumerate() {
@@ -297,9 +283,9 @@ fn filter_row<T: ReconSample>(
                     fetch_rows(neighbour_plane, origin, (qw, qh), bw, &mut pred[start..]);
                 }
                 if p == 0 {
-                    weights[n] = quadrant_weights(&own, &pred, vectors, decay, shift);
+                    *weights = quadrant_weights(&own, &pred, vectors, decay, shift);
                 }
-                for (q, &weight) in weights[n].iter().enumerate() {
+                for (q, &weight) in weights.iter().enumerate() {
                     if weight == 0 {
                         continue;
                     }
@@ -312,8 +298,9 @@ fn filter_row<T: ReconSample>(
                 }
             }
             let width = plane.width();
-            for row in 0..out[p].len() / width {
-                let line = &mut out[p][row * width..][..width];
+            let w = bw.min(width - x0);
+            let mut sse = 0;
+            for (row, line) in out[p].chunks_exact_mut(width).enumerate() {
                 for (q, &count) in counts.iter().enumerate().skip(row / qh * GRID).take(GRID) {
                     let x = x0 + q % GRID * qw;
                     if x >= width {
@@ -323,15 +310,20 @@ fn filter_row<T: ReconSample>(
                     let i = row * bw + q % GRID * qw;
                     kernels().tf_normalize(&accum[i..i + len], count, &mut line[x..x + len]);
                 }
+                if p != 0 {
+                    sse += kernels().sse_row(&line[x0..x0 + w], &own[row * bw..row * bw + w]);
+                }
+            }
+            if p != 0
+                && (sse >> shift) * 16 / (w * (out[p].len() / width)) as u64 > u64::from(decay)
+            {
+                for (line, row) in out[p].chunks_exact_mut(width).zip(own.chunks_exact(bw)) {
+                    line[x0..x0 + w].copy_from_slice(&row[..w]);
+                }
             }
         }
     }
-    let sse = out[0]
-        .chunks(luma.width())
-        .enumerate()
-        .map(|(row, filtered)| kernels().sse_row(filtered, luma.row(by * SB + row)))
-        .sum::<u64>();
-    sse >> shift
+    kernels().sse_row(out[0], &luma.samples()[by * SB * luma.width()..]) >> shift
 }
 
 /// The vector and SAD-implied error (in 1/16) of each 16x16 quadrant of
@@ -400,17 +392,7 @@ fn quadrant_weights<T: ReconSample>(
 }
 
 /// Copies the `w x h` block of `plane` at `at`, replicating its edge
-/// samples, into `out` rows of `w`.
-fn fetch<T: ReconSample>(
-    plane: PlaneSlice<'_, T>,
-    at: (isize, isize),
-    (w, h): (usize, usize),
-    out: &mut [T],
-) {
-    fetch_rows(plane, at, (w, h), w, out);
-}
-
-/// [`fetch`] into `out` rows of `stride`.
+/// samples, into `out` rows of `stride`.
 fn fetch_rows<T: ReconSample>(
     plane: PlaneSlice<'_, T>,
     (x, y): (isize, isize),
