@@ -9,6 +9,7 @@ mod intra;
 mod partition;
 mod residual_model;
 mod staged;
+mod tip_satd;
 mod zero;
 
 use intra::{
@@ -20,6 +21,7 @@ use partition::{FastLevels, select_fast_levels};
 use crate::mode_decision::estimate_search::EstimateResidualCoder;
 use crate::mode_decision::two_pass_partition;
 pub(crate) use staged::choose_leaf_shortlist;
+pub(crate) use tip_satd::{TIP_VECTORS, TipSatds, tip_satd};
 pub(crate) use zero::FastZeroCache;
 
 use std::collections::HashMap;
