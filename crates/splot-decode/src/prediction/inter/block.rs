@@ -17,6 +17,7 @@ use splot_core::headers::sequence::{ChromaFormatIdc, DrlReorder, SequenceHeader}
 use splot_core::span::ByteOffset;
 use splot_core::symbol::SymbolDecoder;
 use splot_core::tables::conversion::{MAX_TX_SIZE_RECT, TX_WIDTH};
+use splot_core::tile::MI_SIZE_LOG2;
 use splot_recon::PlaneId as ReconPlaneId;
 use splot_recon::{
     BitDepth, CurrentFrameWorkspace, IDENTITY_WARP_PARAMS, InterIntraMode,
@@ -74,7 +75,6 @@ const BLOCK_64X64: usize = 12;
 pub const MAX_WARP_REF_CANDIDATES: usize = 4;
 pub const WARP_DELTA_NUM_SYMBOLS_LOW: u8 = 8;
 pub(crate) const WARPEDMODEL_PREC_BITS: u32 = 16;
-const MI_SIZE_LOG2: u32 = 2;
 pub(crate) const WARP_PARAM_REDUCE_BITS: u32 = 6;
 const WARP_TRANS_INTEGER_BITS: u32 = 12;
 const WARP_DELTA_STEP_BITS: u32 = 10;

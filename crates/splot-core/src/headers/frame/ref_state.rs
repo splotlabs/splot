@@ -151,8 +151,8 @@ impl RefSlotFacts {
         plane: usize,
         sb_reuse_ccso: bool,
     ) -> Option<&'static str> {
-        let mi_size = |width: u32, height: u32| (width.div_ceil(8), height.div_ceil(8));
-        let size = core.frame_size.map(|s| mi_size(s.width, s.height));
+        let size_8x8 = |width: u32, height: u32| (width.div_ceil(8), height.div_ceil(8));
+        let size = core.frame_size.map(|s| size_8x8(s.width, s.height));
         let luma_size_log2 = core.ccso_luma_size_log2(seq);
         if self.ccso_planes.get(plane) != Some(&true) {
             Some("SavedCcsoPlanes is 0")
@@ -160,7 +160,7 @@ impl RefSlotFacts {
             Some("RefOrderHint is RESTRICTED_OH")
         } else if !sb_reuse_ccso {
             None
-        } else if size != Some(mi_size(self.width, self.height)) {
+        } else if size != Some(size_8x8(self.width, self.height)) {
             Some("RefMiRows or RefMiCols differs")
         } else if luma_size_log2 != self.ccso_luma_size_log2 {
             Some("SavedCcsoLumaSizeLog2 differs")

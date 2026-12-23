@@ -44,13 +44,12 @@ use crate::headers::sequence::{
 use crate::hls::{MfhId, MultiFrameHeaderRecord};
 use crate::obu::ObuHeader;
 use crate::syntax::{SyntaxObserver, SyntaxReader};
-use crate::tile::mi_width_log2;
+use crate::tile::{MI_SIZE_LOG2, mi_width_log2};
 use crate::types::{EmbeddedLayerId, ObuType, TemporalLayerId};
 mod show_existing;
 mod status;
 use show_existing::parse_show_existing_frame;
 pub use status::{FrameHeaderParseStatus, FrameType, SefTrailingBits};
-const MI_SIZE_LOG2: u32 = 2;
 const FRAME_HEADER_INFO_FEATURE: &str = "AV2-5.18.2-FRAME-HEADER-INFO";
 #[doc(hidden)]
 pub fn all_frames_mask(n: u32) -> u32 {

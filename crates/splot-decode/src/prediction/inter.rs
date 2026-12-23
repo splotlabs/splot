@@ -989,7 +989,7 @@ inter_fns! {
                 continue;
             };
             let missing = || DecodeReferenceStateError::MissingCcsoParams { slot: slot as usize };
-            let facts = reference.header_state.slot_facts_or_default(slot as usize).ok_or_else(missing)?;
+            let facts = reference.header_state.valid_facts(slot as usize).ok_or_else(missing)?;
             if let Some(defect) = facts.ccso_reuse_defect(core, sequence, index, plane.sb_reuse_ccso) {
                 return Err(malformed_frame_header(
                     offset, frame_index, "6.17.7.8", format!("ccso_ref_idx of plane {index} selects slot {slot}, which it must not reuse: {defect}"),

@@ -359,7 +359,6 @@ fn reuse_sources(input: &CcsoInput<'_>, grid: CcsoGrid, planes: usize) -> Result
                 .reuse_blocks
                 .then(|| refs.ccso_saved_blocks(input.core, index, plane))
                 .flatten()
-                .filter(|blocks| blocks.len() == grid.rows * grid.cols)
                 .map(|blocks| blocks.iter().map(|&value| value != 0).collect());
             reused.sources.push(ReuseSource {
                 plane,

@@ -425,6 +425,7 @@ test_fns! {
         let small_units = RefSlotFacts { ccso_luma_size_log2: Some(6), ..reusable };
         for (facts, seq, params_defect, blocks_defect) in [
             (reusable, &sequence, None, None),
+            (RefSlotFacts { height: 60, ..reusable }, &sequence, None, None),
             (RefSlotFacts { ccso_planes: [false, true, true], ..reusable }, &sequence, Some("SavedCcsoPlanes is 0"), Some("SavedCcsoPlanes is 0")),
             (RefSlotFacts { order_hint: u32::MAX, ..reusable }, &sequence, Some("RefOrderHint is RESTRICTED_OH"), Some("RefOrderHint is RESTRICTED_OH")),
             (RefSlotFacts { height: 56, ..reusable }, &sequence, None, Some("RefMiRows or RefMiCols differs")),

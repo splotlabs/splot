@@ -25,6 +25,8 @@ pub const fn num_4x4_blocks_wide(sb_size: SuperblockSize) -> u32 {
         SuperblockSize::Block256x256 => 64,
     }
 }
+/// `MI_SIZE_LOG2` (AV2 § 3).
+pub const MI_SIZE_LOG2: u32 = 2;
 /// `Mi_Width_Log2[sbSize]` (AV2 § 9.3).
 pub const fn mi_width_log2(sb_size: SuperblockSize) -> u32 {
     match sb_size {

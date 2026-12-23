@@ -484,7 +484,7 @@ impl EncoderReferences {
     ) -> bool {
         self.state
             .header_state
-            .slot_facts_or_default(slot as usize)
+            .valid_facts(slot as usize)
             .is_some_and(|facts| {
                 facts
                     .ccso_reuse_defect(core, &self.sequence, plane, sb_reuse_ccso)
@@ -520,7 +520,7 @@ impl EncoderReferences {
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError::Rule`] for a `ccso_ref_idx` outside the
-    /// references or a reference without that saved plane.
+    /// references or a reference that § 6.17.7.8 does not let it reuse.
     pub fn resolve_ccso_reuse(&self, core: &mut FrameHeaderCore) -> Result<()> {
         splot_decode::codec_shared::prediction::inter::resolve_ccso_reference_reuse(
             core,

@@ -3,6 +3,7 @@
 
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::simd::SimdBackend;
+use splot_core::tile::MI_SIZE_LOG2;
 use splot_recon::{
     CDEF_PADDED_AREA, CDEF_PADDED_SIDE, CDEF_PAIR_OUTPUT, CDEF_PAIR_STRIDE, CDEF_SEGMENT_BLOCKS,
     CDEF_UNAVAILABLE, CDEF_UV_DIR, CdefBlockFilter, CdefLumaSegment, CdefPairSegment,
@@ -14,7 +15,6 @@ use splot_recon::{
 };
 
 const MI_SIZE: usize = 4;
-const MI_SIZE_LOG2: u32 = 2;
 const CDEF_UNIT_MI: usize = 16;
 const STEP4: usize = 2;
 const CHROMA_PAIR_SIDE: usize = 4;

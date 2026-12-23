@@ -26,6 +26,7 @@ use std::sync::Arc;
 
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::SequenceHeader;
+use splot_core::tile::MI_SIZE_LOG2;
 use splot_recon::{CurrentFrameWorkspace, DecodedFrame, PlaneId, PlaneRect};
 
 use super::{
@@ -162,11 +163,13 @@ impl CcsoGrid {
     /// The grid of the frame `core` coded with `seq`.
     ///
     /// # Errors
-    /// Returns [`EncoderSyntaxError::Rule`] for missing frame facts.
+    /// Returns [`EncoderSyntaxError::Unsupported`] or
+    /// [`EncoderSyntaxError::Rule`] for missing frame facts.
     pub fn new(seq: &SequenceHeader, core: &FrameHeaderCore) -> Result<Self> {
-        let missing = EncoderSyntaxError::Unsupported("a CCSO grid without tile_info()");
+        let missing =
+            EncoderSyntaxError::Unsupported("a CCSO grid without tile_info() or FrameIsIntra");
         let luma_size_log2 = core.ccso_luma_size_log2(seq).ok_or(missing)?;
-        let shift = luma_size_log2 - 2;
+        let shift = luma_size_log2 - MI_SIZE_LOG2;
         let frame = minimal_partition_frame_facts(seq, core).map_err(rule("frame facts"))?;
         Ok(Self {
             luma_size_log2,
@@ -1005,7 +1008,7 @@ pub(super) fn ccso_unit_grid(
         core::array::from_fn(|plane| params.planes.get(plane).is_some_and(|p| p.ccso_planes));
     CcsoUnitGrid::new(
         true,
-        grid.luma_size_log2 - 2,
+        grid.luma_size_log2 - MI_SIZE_LOG2,
         enabled,
         planes,
         grid.rows,

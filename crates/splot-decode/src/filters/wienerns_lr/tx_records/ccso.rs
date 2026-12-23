@@ -5,6 +5,7 @@ use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::span::ByteOffset;
 use splot_core::symbol::SymbolDecoder;
+use splot_core::tile::MI_SIZE_LOG2;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -13,8 +14,7 @@ use crate::error::Result;
 use crate::filters::ccso::CcsoUnitGrid;
 
 use super::{
-    CCSO_PLANES, CCSO_SYMBOL_VALUES, MI_SIZE_LOG2, UnitWindow, selectable_state_error,
-    symbol_read_error,
+    CCSO_PLANES, CCSO_SYMBOL_VALUES, UnitWindow, selectable_state_error, symbol_read_error,
 };
 
 pub(crate) type CcsoStreamInfo = (u32, [bool; 3], [bool; 3], usize, usize);
