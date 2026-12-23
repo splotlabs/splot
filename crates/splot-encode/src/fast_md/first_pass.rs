@@ -176,10 +176,7 @@ impl Pass<'_> {
             .forward_fast_dct_in(residual, coeffs, Some(scratch))
             .map_err(kernel)?;
 
-        let dq_denom = Quantizer::dq_denom_without_tcq(log2, log2);
-        let in_bits = 65536.0 / self.lambda.coefficient_q8(dq_denom).max(1) as f32;
-        let [mut cost, coded] =
-            limited_energy(coeffs, LEVEL_COST as f32 / in_bits).map(|energy| energy * in_bits);
+        let [mut cost, coded] = coefficient_cost(coeffs, self.lambda, (log2, log2));
         if s == MAX_SIDE {
             let sse = kernels().sse(source, stride, prediction, pred_stride, dims);
             let per_bit = self.lambda.sse_per_bit_q16().max(1) as f32;
@@ -187,6 +184,19 @@ impl Pass<'_> {
         }
         Ok(cost as u64)
     }
+}
+
+/// The cost of the DCT or ADST coefficients of a `2^log2_w x 2^log2_h` block in
+/// 1/256 bit, when each costs its energy or [`LEVEL_COST`], whichever is lower,
+/// and the cost of all their energy.
+pub(super) fn coefficient_cost(
+    coeffs: &[i32],
+    lambda: Lambda,
+    (log2_w, log2_h): (u32, u32),
+) -> [f32; 2] {
+    let dq_denom = Quantizer::dq_denom_without_tcq(log2_w, log2_h);
+    let in_bits = 65536.0 / lambda.coefficient_q8(dq_denom).max(1) as f32;
+    limited_energy(coeffs, LEVEL_COST as f32 / in_bits).map(|energy| energy * in_bits)
 }
 
 /// The best of the DC, vertical, and horizontal predictions of `(x, y, s)` from
@@ -328,5 +338,26 @@ mod tests {
             (32, 48, 16),
         ];
         assert_eq!(splits(texture, moved, vector), expected);
+    }
+
+    #[test]
+    fn the_cost_ranks_transforms_by_the_shape_of_the_residual() {
+        let bits = BitDepth::Eight;
+        let lambda = Lambda::from_qindex(120, bits).unwrap();
+        let cost = |kind, row: [i32; 8]| {
+            let transform = ForwardTransform2d::new(3, 3, kind, kind, bits).unwrap();
+            let residual: Vec<i32> = (0..64).map(|i| row[i % 8] * row[i / 8]).collect();
+            let mut coeffs = vec![0; 64];
+            let kernels = kernels();
+            kernels
+                .forward_transform_2d(&transform, &residual, &mut coeffs)
+                .unwrap();
+            coefficient_cost(&coeffs, lambda, (3, 3))[0]
+        };
+        let [dct, adst] = [InverseTransform1dType::Dct, InverseTransform1dType::Adst]
+            .map(InverseTransform2dDim::Kernel);
+        assert!(cost(dct, [6; 8]) < cost(adst, [6; 8]));
+        let growing = [1, 2, 3, 5, 6, 7, 8, 8];
+        assert!(cost(adst, growing) < cost(dct, growing));
     }
 }

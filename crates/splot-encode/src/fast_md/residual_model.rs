@@ -3,11 +3,53 @@
 
 //! Fast transform-type and secondary-transform model ranking helpers.
 
+use super::first_pass::coefficient_cost;
 use super::*;
 use crate::encoder_syntax::ParityHiding;
 use crate::tx_choice;
 
+/// The price of a luma type other than `DCT_DCT` in 1/256 bit. Preset 10 gives
+/// the same rate within 0.1% for each value from 0 to 2048 (two clips).
+const TYPE_COST: f32 = 1024.0;
+
 impl SourceResidualCoder<'_> {
+    /// The luma type of `types` whose coefficients of `tx` cost least by
+    /// [`coefficient_cost`].
+    pub(crate) fn cheapest_type(
+        &mut self,
+        syntax: &IntraTileSyntax,
+        tx: &TransformBlock,
+        prediction: &[u16],
+        types: &[TxType],
+    ) -> core::result::Result<TxType, TileWriterError> {
+        #[cfg(test)]
+        tx_choice::record_tx_evals(types.len());
+        let mut scratch = core::mem::take(&mut self.scratch);
+        let [residual, coeffs, dct] = &mut scratch;
+        let mut best = (f32::INFINITY, TxType::DctDct);
+        let found = self
+            .source_residual(tx, prediction, residual)
+            .and_then(|size| {
+                for &tx_type in types {
+                    let tx = TransformBlock { tx_type, ..*tx };
+                    let out = (&mut *coeffs, Some(&mut *dct));
+                    let (_, forward) =
+                        self.forward_residual(&tx, syntax, false, size, residual, out)?;
+                    let len = forward.coeff_width() * forward.coeff_height();
+                    let mut cost = coefficient_cost(&coeffs[..len], self.lambda, size)[0];
+                    if tx_type != TxType::DctDct {
+                        cost += TYPE_COST;
+                    }
+                    if cost < best.0 {
+                        best = (cost, tx_type);
+                    }
+                }
+                Ok(())
+            });
+        self.scratch = scratch;
+        found.map(|()| best.1)
+    }
+
     /// The offered luma `types` of `tx`: the `keep` with the lowest
     /// [`Self::model_cost`] in symbol order, then the others in symbol order.
     pub(crate) fn model_order(
