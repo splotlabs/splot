@@ -638,16 +638,16 @@ impl CoreCtx<'_> {
             };
             parse_inter_control_into_with_reader(sr, self.seq, &ctx, self.refs, ov, &mut c)?;
             core.frame_size = c.frame_size;
-            match c.stop {
-                Some(InterStop::ReachedSharedTail) => {
+            match (c.stop, c.frame_size) {
+                (Some(InterStop::ReachedSharedTail), Some(_)) => {
                     tail_ran = true;
                     parse_inter_shared_tail(sr, core, self.seq, &c, ft, self.mfh, self.refs)?;
                 }
-                Some(InterStop::TipAsOutputReturn) => {
+                (Some(InterStop::TipAsOutputReturn), Some(fs)) => {
                     tail_ran = true;
-                    self.parse_tip_output_tail(sr, core, &mut c)?;
+                    self.parse_tip_output_tail(sr, core, &mut c, fs)?;
                 }
-                Some(InterStop::BruInactiveOrBridgeReturn) => {
+                (Some(InterStop::BruInactiveOrBridgeReturn), Some(_)) => {
                     tail_ran = true;
                     c.disable_cdf_update = Some(true);
                     self.parse_bru_inactive_tail(sr, core, &c)?;
@@ -683,6 +683,7 @@ impl CoreCtx<'_> {
         sr: &mut SyntaxReader<'_, '_, O>,
         core: &mut FrameHeaderCore,
         c: &mut InterControl,
+        fs: FrameSize,
     ) -> Result<()> {
         let inter = &self.seq.inter;
         if inter.enable_tip_explicit_qp {
@@ -704,9 +705,6 @@ impl CoreCtx<'_> {
         )?;
         c.apply_deblocking_filter_tip = Some(apply_df);
         if apply_df {
-            let Some(fs) = c.frame_size else {
-                return stop_fhi(core);
-            };
             core.tile_info = match parse_tile_info_with_reader(sr, self.seq, fs, false, false, true)
             {
                 Ok(ti) => Some(ti),
