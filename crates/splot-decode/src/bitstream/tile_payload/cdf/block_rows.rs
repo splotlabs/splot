@@ -44,12 +44,10 @@ mod mv;
 
 use self::mv::MvCdfRows;
 pub use self::mv::MvCdfSelector;
-#[cfg(any(debug_assertions, fuzzing, test))]
-use super::cdf_store_valid;
 use super::coeff_rows::{CoeffCdfRows, EOB_PLANE_CTXS};
 use super::{
     CDF_ROW_LEN, CdfSelectorAxis, CoeffCdfQContext, TileCdfArray, TileCdfError, TileCdfSelector,
-    avg_cdf_store, blend_cdf_store, checked_context, scale_cdf_store,
+    checked_context,
 };
 
 macro_rules! block_consts { ($($vis:vis $n:ident = $v:expr;)*) => { $($vis const $n: usize = $v;)* }; }
@@ -337,12 +335,5 @@ impl BlockCdfRows {
                 _ => Err(TileCdfError::UnexpectedSelector),
             }
         }
-    }
-    crate_getters! {
-        pub(crate) fn avg_from_tile(&mut self, tile_num: u32, tile: &Self, num_log2: u8) { avg_cdf_store(&mut self.store, &tile.store, &Self::BOUNDS, tile_num, num_log2); self.read_mv.average_from_tile(&tile.read_mv, tile_num, num_log2); self.coeff.avg_from_tile(tile_num, &tile.coeff, num_log2); }
-        pub(crate) fn blend(&mut self, primary: &Self, saved: &Self) { blend_cdf_store(&mut self.store, &primary.store, &saved.store, &Self::STATE); self.read_mv.blend(&primary.read_mv, &saved.read_mv); self.coeff.blend(&primary.coeff, &saved.coeff); }
-        #[cfg(any(debug_assertions, fuzzing, test))]
-        pub(crate) fn rows_valid(&self) -> bool => cdf_store_valid(&self.store, &Self::BOUNDS) && self.read_mv.rows_valid() && self.coeff.rows_valid();
-        pub(crate) fn scale_counts_for_frame_end_update(&mut self) { scale_cdf_store(&mut self.store, &Self::STATE); self.read_mv.scale_counts(); self.coeff.scale_counts_for_frame_end_update(); }
     }
 }

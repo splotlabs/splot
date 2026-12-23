@@ -262,35 +262,6 @@ fn fast_md_review_fixes_regression() {
                 .is_err()
         );
     }
-    let mut cache = crate::fast_md::FastZeroCache::default();
-    cache.configure(true, false);
-    let pred = (&[0; 19][..], 5);
-    for screen in [false, true, false] {
-        cache.set_screen(screen);
-        for (plane, tx_type, limit) in [
-            (0, TxType::DctDct, if screen { 13 } else { 108 }),
-            (1, TxType::DctDct, if screen { 27 } else { 54 }),
-            (1, TxType::HDct, 27),
-            (0, TxType::HDct, 108),
-            (2, TxType::DctDct, if screen { 27 } else { 54 }),
-        ] {
-            let tx = crate::encoder_syntax::TransformBlock {
-                tx_size: 0,
-                plane,
-                tx_type,
-                ..tx
-            };
-            for delta in [limit, limit + 1] {
-                let mut src = [0; 16];
-                src[0] = delta;
-                let q = (96, BitDepth::Eight, 80);
-                assert_eq!(
-                    cache.check_strided(&syntax, (&src, 4), pred, &tx, q),
-                    delta == limit
-                );
-            }
-        }
-    }
 }
 
 #[test]

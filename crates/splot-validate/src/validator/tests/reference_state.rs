@@ -397,5 +397,7 @@ fn reused_filter_parameters_must_exist_in_the_reference() {
         "syn-intrabc-inter-local-128x64.ivf", 28843, CCSO, "NumTotalRefs";
         "syn-5frame-restricted-switch-temporal-mv-176x144.ivf", 65319, CCSO, "RESTRICTED_OH";
         "syn-scaled-lowdelay-420-10bit-200x150-q200.ivf", 4449, CCSO, "MiRows";
+        "syn-12frame-sframe-ref-chain-topo-sort-176x144.ivf", 620, CCSO, "SavedCcsoLumaSizeLog2 differs";
+        "syn-2frame-ccso-reuse-inter-64x64-10bit.ivf", 545, CCSO, "CCSO_LUMA_SIZE_LOG2";
     }
 }

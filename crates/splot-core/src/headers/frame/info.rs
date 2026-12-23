@@ -44,6 +44,7 @@ use crate::headers::sequence::{
 use crate::hls::{MfhId, MultiFrameHeaderRecord};
 use crate::obu::ObuHeader;
 use crate::syntax::{SyntaxObserver, SyntaxReader};
+use crate::tile::{MI_SIZE_LOG2, mi_width_log2};
 use crate::types::{EmbeddedLayerId, ObuType, TemporalLayerId};
 mod show_existing;
 mod status;
@@ -164,6 +165,17 @@ impl FrameHeaderCore {
             }
         }
         (n, hints, params)
+    }
+    /// `CcsoLumaSizeLog2` (AV2 § 5.18.7.12), or `None` without `tile_info()`.
+    pub fn ccso_luma_size_log2(&self, seq: &SequenceHeader) -> Option<u32> {
+        let tiles = self.tile_info.as_ref()?;
+        if seq.filter.ccso_unit_matches_sb_size {
+            return Some(mi_width_log2(seq.frame_sb_size(self.frame_is_intra?)) + MI_SIZE_LOG2);
+        }
+        let cols = tiles.mi_col_starts.iter().take(tiles.tile_cols as usize);
+        let rows = tiles.mi_row_starts.iter().take(tiles.tile_rows as usize);
+        let a = cols.chain(rows).fold(0, |a, start| a | start);
+        Some(a.trailing_zeros().clamp(4, 6) + MI_SIZE_LOG2)
     }
     fn set_basic(&mut self, ft: FrameType, intra: bool, imm: bool) {
         self.show_existing_frame = Some(false);

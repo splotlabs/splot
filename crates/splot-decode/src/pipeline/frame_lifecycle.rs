@@ -269,9 +269,9 @@ def_fns! {
     #[doc(hidden)]
     pub fn is_key_or_switch(core: &FrameHeaderCore) -> bool => core.is_key_frame || core.frame_type == Some(FrameType::Switch);
     #[doc(hidden)]
-    pub fn frame_ref_update_from_core(
-        core: &FrameHeaderCore, mlayer: EmbeddedLayerId, tlayer: TemporalLayerId,
-    ) -> Result<reference_buffer::FrameRefUpdate<'_>> => {
+    pub fn frame_ref_update_from_core['a](
+        core: &'a FrameHeaderCore, sequence: &SequenceHeader, mlayer: EmbeddedLayerId, tlayer: TemporalLayerId,
+    ) -> Result<reference_buffer::FrameRefUpdate<'a>> => {
         let missing = |detail| move || invariant(detail);
         let refresh_frame_flags = core.refresh_frame_flags.ok_or_else(missing("the reference update has no refresh_frame_flags"))?;
         let sz = core.frame_size.ok_or(DecodeHeaderStateError::MissingFrameSize)?;
@@ -298,6 +298,7 @@ def_fns! {
                 immediate_output_frame: core.immediate_output_frame == Some(true),
                 frame_type, long_term_id: core.long_term_id.and_then(|id| u32::try_from(id).ok()),
                 lr_frame_filter_class_counts: lr_counts, ccso_planes: RefSlotFacts::saved_ccso_planes(core.ccso_params.as_ref()),
+                ccso_luma_size_log2: core.ccso_luma_size_log2(sequence),
                 mlayer_id: mlayer.get(), tlayer_id: tlayer.get(), num_total_refs,
             },
             saved_gm: (saved_oh, saved_gm_params), lr_banks,

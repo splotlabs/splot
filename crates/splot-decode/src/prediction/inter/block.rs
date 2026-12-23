@@ -17,6 +17,7 @@ use splot_core::headers::sequence::{ChromaFormatIdc, DrlReorder, SequenceHeader}
 use splot_core::span::ByteOffset;
 use splot_core::symbol::SymbolDecoder;
 use splot_core::tables::conversion::{MAX_TX_SIZE_RECT, TX_WIDTH};
+use splot_core::tile::MI_SIZE_LOG2;
 use splot_recon::PlaneId as ReconPlaneId;
 use splot_recon::{
     BitDepth, CurrentFrameWorkspace, IDENTITY_WARP_PARAMS, InterIntraMode,
@@ -74,7 +75,6 @@ const BLOCK_64X64: usize = 12;
 pub const MAX_WARP_REF_CANDIDATES: usize = 4;
 pub const WARP_DELTA_NUM_SYMBOLS_LOW: u8 = 8;
 pub(crate) const WARPEDMODEL_PREC_BITS: u32 = 16;
-const MI_SIZE_LOG2: u32 = 2;
 pub(crate) const WARP_PARAM_REDUCE_BITS: u32 = 6;
 const WARP_TRANS_INTEGER_BITS: u32 = 12;
 const WARP_DELTA_STEP_BITS: u32 = 10;
@@ -270,7 +270,7 @@ inter_fns! {
         let InterBlockFacts { geometry, frame_interpolation_filter, num_total_refs, reference_select, num_same_ref_compound, luma_use_tcq, residual_use_ddt } = facts;
         let (frame_is_intra, bit_depth) = (geometry.frame_is_intra(), geometry.info().bit_depth());
         let first_tile = work_units.first().ok_or(DecodeHeaderStateError::InvalidInterTileConstructionState)?;
-        let (first_tile_offset, initial_frame_cdfs) = (first_tile.tile_byte_span().start, first_tile.frame_cdfs());
+        let initial_frame_cdfs = first_tile.frame_cdfs();
         let max_drl_bits_minus_1 = if frame_is_intra { 0 } else {
             core.inter.as_ref().and_then(|i| i.max_drl_bits_minus_1).ok_or(DecodeHeaderStateError::IncompleteInterFrameTools)?
         };
@@ -291,7 +291,7 @@ inter_fns! {
         let gdf_state = GdfState::new_reusing(mi_rows, mi_cols, sequence, core, &mut records.gdf_grid_values)?;
         let ccso_active = sequence.filter.enable_ccso
             && core.ccso_params.as_ref().and_then(|c| c.ccso_frame_flag).unwrap_or(false);
-        let ccso_state = CcsoState::new(mi_rows, mi_cols, sequence, core, first_tile_offset, products.take_ccso_blocks(ccso_active)?)?;
+        let ccso_state = CcsoState::new(mi_rows, mi_cols, sequence, core, products.take_ccso_blocks(ccso_active)?)?;
         let mv_config = if frame_is_intra { None } else { Some(inter_mv_read_config(core)?) };
         let params = tile::TileWalkParams {
             #[cfg(feature = "block-evidence")]

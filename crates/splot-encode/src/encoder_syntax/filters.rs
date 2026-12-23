@@ -26,9 +26,8 @@ use std::sync::Arc;
 
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::SequenceHeader;
+use splot_core::tile::MI_SIZE_LOG2;
 use splot_recon::{CurrentFrameWorkspace, DecodedFrame, PlaneId, PlaneRect};
-
-use splot_core::span::ByteOffset;
 
 use super::{
     EncoderSyntaxError, FrameStart, GdfFlags, IntraTileSyntax, LeafBlock, PartitionNode, Result,
@@ -37,9 +36,7 @@ use super::{
 use splot_decode::codec_shared::filters::ccso::{CCSO_OFFSET, CcsoUnitGrid, ccso_sample_offsets};
 use splot_decode::codec_shared::filters::deblock::{ChromaDeblockRecords, DeblockBlock};
 use splot_decode::codec_shared::filters::wienerns_lr::tx_records::CdefState;
-use splot_decode::codec_shared::filters::wienerns_lr::tx_records::ccso::{
-    CcsoState, ccso_mi_width_log2,
-};
+use splot_decode::codec_shared::filters::wienerns_lr::tx_records::ccso::CcsoState;
 use splot_decode::codec_shared::filters::wienerns_lr::{
     FrameFilterRecords, WienerNsLrTxSkipTransformRecord,
 };
@@ -166,12 +163,16 @@ impl CcsoGrid {
     /// The grid of the frame `core` coded with `seq`.
     ///
     /// # Errors
-    /// Returns [`EncoderSyntaxError::Rule`] for missing frame facts.
+    /// Returns [`EncoderSyntaxError::Unsupported`] or
+    /// [`EncoderSyntaxError::Rule`] for missing frame facts.
     pub fn new(seq: &SequenceHeader, core: &FrameHeaderCore) -> Result<Self> {
-        let shift = ccso_mi_width_log2(seq, core).map_err(rule("CCSO unit size"))?;
+        let missing =
+            EncoderSyntaxError::Unsupported("a CCSO grid without tile_info() or FrameIsIntra");
+        let luma_size_log2 = core.ccso_luma_size_log2(seq).ok_or(missing)?;
+        let shift = luma_size_log2 - MI_SIZE_LOG2;
         let frame = minimal_partition_frame_facts(seq, core).map_err(rule("frame facts"))?;
         Ok(Self {
-            luma_size_log2: shift + 2,
+            luma_size_log2,
             rows: frame.mi_rows().div_ceil(1 << shift),
             cols: frame.mi_cols().div_ceil(1 << shift),
         })
@@ -218,7 +219,6 @@ impl CcsoBlockMap {
             frame.mi_cols(),
             seq,
             core,
-            ByteOffset::new(0),
             Default::default(),
         )
         .and_then(|state| state.try_for_tile(rows, cols, None))
@@ -1008,7 +1008,7 @@ pub(super) fn ccso_unit_grid(
         core::array::from_fn(|plane| params.planes.get(plane).is_some_and(|p| p.ccso_planes));
     CcsoUnitGrid::new(
         true,
-        grid.luma_size_log2 - 2,
+        grid.luma_size_log2 - MI_SIZE_LOG2,
         enabled,
         planes,
         grid.rows,

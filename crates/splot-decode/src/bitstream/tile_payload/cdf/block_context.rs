@@ -10,7 +10,6 @@ pub const MODE_INDEX_COUNT: u8 = 8;
 #[cfg(test)]
 const MODE_OFFSET_COUNT: u8 = 6;
 const DIRECTIONAL_MODES_COUNT: usize = 56;
-const TOTAL_ANGLE_DELTA_COUNT: usize = 7;
 const MAX_ANGLE_DELTA: i8 = 3;
 const INTRA_JOINT_MODE_COUNT: usize = NON_DIRECTIONAL_MODES_COUNT + DIRECTIONAL_MODES_COUNT;
 const TXB_SKIP_CONTEXTS: usize = 10;
@@ -39,7 +38,6 @@ pub_enums! {
     pub enum IntraModeStateError {
         #[error("general intra mode index {value} exceeds the 0..=60 domain")] InvalidModeIndex { value: usize },
         #[error("general intra joint mode {value} exceeds the 0..=60 domain")] InvalidJointMode { value: usize },
-        #[error("general intra directional mode list did not contain index {mode_index}")] DirectionalModeListExhausted { mode_index: usize },
         #[error("general intra MRL index {value} exceeds the 0..=3 domain")] InvalidMrlIndex { value: u8 },
         #[error("general intra secondary MRL selector {value} exceeds the 0..=1 domain")] InvalidMrlSecondary { value: u8 },
         #[error("general intra MRL state is missing its secondary selector")] MissingMrlSecondary,
@@ -55,6 +53,7 @@ impl IntraYMode {
     crate_getters! {
         /// Whether the mode is directional (§ 5.20.7.31 `is_directional_mode`).
         #[must_use] pub const fn is_directional(self) -> bool => matches!(self.class(), IntraYModeClass::Directional { .. });
+        const fn max_delta(self) -> i8 => MAX_ANGLE_DELTA * self.is_directional() as i8;
         pub(crate) const fn mode_to_angle(self) -> Option<u16> => match self.class() { IntraYModeClass::Directional { base_angle } => Some(base_angle), _ => None };
         /// Whether the mode is Paeth.
         #[must_use] pub const fn is_paeth(self) -> bool => matches!(self, Self::Paeth);
@@ -95,50 +94,48 @@ impl SupportedChromaMode {
     }
 }
 
-use SupportedChromaMode as Scm;
 #[rustfmt::skip]
-const CHROMA_FOLLOW_BY_Y_MODE: [Option<Scm>; 13] = [
-    None, Some(Scm::VerticalFollow), Some(Scm::HorizontalFollow), Some(Scm::D45Follow),
-    Some(Scm::D135Follow), Some(Scm::D113Follow), Some(Scm::D157Follow),
-    Some(Scm::D203Follow), Some(Scm::D67Follow), None, None, None, None,
-];
-#[rustfmt::skip]
-const CHROMA_EXPLICIT_BY_MODE: [Option<Scm>; 13] = [
-    Some(Scm::Dc), Some(Scm::Vertical), Some(Scm::Horizontal), Some(Scm::D45),
-    Some(Scm::D135), Some(Scm::D113), Some(Scm::D157), Some(Scm::D203), Some(Scm::D67),
-    Some(Scm::Smooth), Some(Scm::SmoothVertical), Some(Scm::SmoothHorizontal), Some(Scm::Paeth),
-];
-const DEFAULT_MODE_LIST_UV: [u8; 13] = [0, 9, 10, 11, 12, 1, 2, 3, 4, 8, 5, 6, 7];
-const UV_DIR_MODE_POS: [u8; 9] = [0, 5, 6, 7, 8, 10, 11, 12, 9];
+const DEFAULT_MODE_LIST_UV: [(IntraYMode, SupportedChromaMode, SupportedChromaMode); 13] = {
+    use IntraYMode as Y;
+    use SupportedChromaMode as C;
+    [
+        (Y::Dc, C::Dc, C::Dc), (Y::Smooth, C::Smooth, C::Smooth), (Y::SmoothVertical, C::SmoothVertical, C::SmoothVertical),
+        (Y::SmoothHorizontal, C::SmoothHorizontal, C::SmoothHorizontal), (Y::Paeth, C::Paeth, C::Paeth),
+        (Y::Vertical, C::Vertical, C::VerticalFollow), (Y::Horizontal, C::Horizontal, C::HorizontalFollow),
+        (Y::D45, C::D45, C::D45Follow), (Y::D135, C::D135, C::D135Follow), (Y::D67, C::D67, C::D67Follow),
+        (Y::D113, C::D113, C::D113Follow), (Y::D157, C::D157, C::D157Follow), (Y::D203, C::D203, C::D203Follow),
+    ]
+};
 
-pub fn get_intra_uv_mode_set(y_mode: IntraYMode, uv_mode: u8) -> Option<u8> {
-    let idx = usize::from(uv_mode);
-    if idx >= DEFAULT_MODE_LIST_UV.len() {
-        return None;
-    }
-    if y_mode.is_directional() {
-        let y_idx = y_mode.value();
-        if idx == 0 {
-            return Some(y_idx as u8);
-        }
-        let pos = usize::from(UV_DIR_MODE_POS[y_idx]);
-        return Some(DEFAULT_MODE_LIST_UV[if idx <= pos { idx - 1 } else { idx }]);
-    }
-    Some(DEFAULT_MODE_LIST_UV[idx])
+#[derive(Clone, Copy)]
+struct ChromaEntry {
+    by_symbol: (u8, SupportedChromaMode),
+    by_mode: (u8, SupportedChromaMode),
 }
-
-pub fn resolve_chroma_mode(y_mode: IntraYMode, uv_mode: u8) -> Option<(u8, SupportedChromaMode)> {
-    let mode_val = get_intra_uv_mode_set(y_mode, uv_mode)?;
-    let table = if uv_mode == 0 && y_mode.is_directional() {
-        &CHROMA_FOLLOW_BY_Y_MODE
-    } else {
-        &CHROMA_EXPLICIT_BY_MODE
+const UV_ORDERS: [[ChromaEntry; 13]; 13] = {
+    let dc = (0, SupportedChromaMode::Dc);
+    let empty = ChromaEntry {
+        by_symbol: dc,
+        by_mode: dc,
     };
-    Some((
-        mode_val,
-        table.get(usize::from(mode_val)).copied().flatten()?,
-    ))
-}
+    let (mut rows, mut i) = ([[empty; 13]; 13], 0);
+    while i < rows.len() {
+        let y = DEFAULT_MODE_LIST_UV[i].0;
+        let (mut symbol, mut j) = (y.is_directional() as usize, 0);
+        while j < DEFAULT_MODE_LIST_UV.len() {
+            let (uv, explicit, inherited) = DEFAULT_MODE_LIST_UV[j];
+            let follow = y.is_directional() && y.value() == uv.value();
+            let pos = if follow { 0 } else { symbol };
+            let pred = if follow { inherited } else { explicit };
+            rows[y.value()][pos].by_symbol = (uv as u8, pred);
+            rows[y.value()][uv.value()].by_mode = (pos as u8, pred);
+            symbol += (!follow) as usize;
+            j += 1;
+        }
+        i += 1;
+    }
+    rows
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ModeIndex(u8);
@@ -155,9 +152,17 @@ impl IntraJointMode {
     pub(crate) const DC: Self = Self(0);
     crate_getters! {
         pub fn try_new(value: usize) -> Result<Self, IntraModeStateError> => (value < INTRA_JOINT_MODE_COUNT).then_some(Self(value as u8)).ok_or(IntraModeStateError::InvalidJointMode { value });
-        const fn from_bounded(value: usize) -> Self => Self(value as u8);
+        /// Position of this mode in the neighbour-dependent syntax order.
+        pub fn y_mode_index(self, neighbours: [Self; 2], w: usize, h: usize) -> usize => y_order::<true>(self.value(), neighbours, (w, h));
         pub(crate) const fn value(self) -> usize => self.0 as usize;
         pub(crate) const fn is_directional(self) -> bool => self.value() >= NON_DIRECTIONAL_MODES_COUNT;
+    }
+
+    /// Joint mode before neighbour prioritisation.
+    pub fn from_y_mode(mode: IntraYMode, delta: i8) -> Option<Self> {
+        let base = Y_MODES.0[mode.value()];
+        (delta.unsigned_abs() <= mode.max_delta() as u8)
+            .then_some(Self(base.wrapping_add_signed(delta)))
     }
 }
 
@@ -204,124 +209,118 @@ pub_structs! {
     }
 }
 
-#[inline(never)]
+#[inline]
 pub fn reconstruct_y_mode_with_neighbours(
     mode_idx: ModeIndex,
-    neighbour_joint_modes: [IntraJointMode; 2],
+    neighbours: [IntraJointMode; 2],
     block_n4w: usize,
     block_n4h: usize,
 ) -> Result<YModeEscapeResult, IntraModeStateError> {
-    resolve_y_mode_delta(get_intra_y_mode_set(
-        mode_idx,
-        neighbour_joint_modes,
-        block_n4w,
-        block_n4h,
-    )?)
+    let index = y_order::<false>(mode_idx.value(), neighbours, (block_n4w, block_n4h));
+    Ok(resolve_y_mode_delta(index))
 }
 
-fn resolve_y_mode_delta(jm: IntraJointMode) -> Result<YModeEscapeResult, IntraModeStateError> {
-    let delta = jm.value();
-    if delta < NON_DIRECTIONAL_MODES_COUNT {
-        return Ok(YModeEscapeResult {
-            y_mode: REORDERED_Y_MODE[delta],
-            angle_delta_y: 0,
-            intra_joint_mode: jm,
-        });
+const Y_MODES: ([u8; 13], [(IntraYMode, i8); INTRA_JOINT_MODE_COUNT]) = {
+    let mut bases = [0; 13];
+    let mut modes = [(IntraYMode::Dc, 0); INTRA_JOINT_MODE_COUNT];
+    let (mut slot, mut i) = (0, 0);
+    while slot < REORDERED_Y_MODE.len() {
+        let mode = REORDERED_Y_MODE[slot];
+        let max = mode.max_delta();
+        bases[mode.value()] = i as u8 + max as u8;
+        let mut delta = -max;
+        while delta <= max {
+            modes[i] = (mode, delta);
+            i += 1;
+            delta += 1;
+        }
+        slot += 1;
     }
-    let dir = delta - NON_DIRECTIONAL_MODES_COUNT;
-    let &y_mode = REORDERED_Y_MODE
-        .get(dir / TOTAL_ANGLE_DELTA_COUNT + NON_DIRECTIONAL_MODES_COUNT)
-        .ok_or(IntraModeStateError::InvalidJointMode { value: delta })?;
-    let angle_delta_y = (dir % TOTAL_ANGLE_DELTA_COUNT) as i8 - MAX_ANGLE_DELTA;
-    Ok(YModeEscapeResult {
+    (bases, modes)
+};
+
+fn resolve_y_mode_delta(index: usize) -> YModeEscapeResult {
+    let (y_mode, angle_delta_y) = Y_MODES.1[index];
+    YModeEscapeResult {
         y_mode,
         angle_delta_y,
-        intra_joint_mode: jm,
-    })
+        intra_joint_mode: IntraJointMode(index as u8),
+    }
 }
 
-#[inline]
-fn get_intra_y_mode_set(
-    mode_idx: ModeIndex,
-    neighbour_joint_modes: [IntraJointMode; 2],
-    block_n4w: usize,
-    block_n4h: usize,
-) -> Result<IntraJointMode, IntraModeStateError> {
-    let orig = mode_idx.value();
-    if orig < NON_DIRECTIONAL_MODES_COUNT {
-        return Ok(IntraJointMode::from_bounded(orig));
+const MODE_BIT: [u64; DIRECTIONAL_MODES_COUNT] = {
+    let (mut ranks, mut i) = ([0; DIRECTIONAL_MODES_COUNT], 0);
+    while i < DIRECTIONAL_MODES_COUNT {
+        ranks[DEFAULT_MODE_LIST_Y[i] as usize] = 1 << i;
+        i += 1;
     }
-    let mut rem = orig - NON_DIRECTIONAL_MODES_COUNT;
-    let (mut mask, mut dir_modes, mut count) = (0u64, [0usize; 2], 0usize);
-    let area = block_n4w.checked_mul(block_n4h);
-    if area.is_none_or(|a| a > 2) {
-        for jm in neighbour_joint_modes {
-            if jm.is_directional() {
-                let mode = jm.value() - NON_DIRECTIONAL_MODES_COUNT;
-                if count == 0 || mode != dir_modes[0] {
-                    if rem == 0 {
-                        return Ok(IntraJointMode::from_bounded(
-                            mode + NON_DIRECTIONAL_MODES_COUNT,
-                        ));
-                    }
-                    rem -= 1;
-                    mask |= 1u64 << mode;
-                    dir_modes[count] = mode;
-                    count += 1;
+    ranks
+};
+
+/// One bit per position in the default order. Encoding counts the union of priority
+/// modes and earlier entries. Decoding selects the next unseen entry at that rank.
+#[inline]
+fn y_order<const INV: bool>(idx: usize, nbrs: [IntraJointMode; 2], size: (usize, usize)) -> usize {
+    let n = NON_DIRECTIONAL_MODES_COUNT;
+    let Some(target) = idx.checked_sub(n) else {
+        return idx;
+    };
+    let (mut seen, mut pos) = (0u64, 0);
+    let mut visit = |m: usize| {
+        let bit = MODE_BIT[m];
+        if seen & bit != 0 {
+            return None;
+        }
+        seen |= bit;
+        let (key, out) = if INV { (m, pos) } else { (pos, m) };
+        pos += 1;
+        (target == key).then_some(n + out)
+    };
+    let area = size.0.saturating_mul(size.1);
+    if area > 2 {
+        let (mut bases, mut count) = ([0; 2], 0);
+        for m in nbrs.into_iter().filter_map(|m| m.value().checked_sub(n)) {
+            if count == 0 || m != bases[0] {
+                if let Some(v) = visit(m) {
+                    return v;
                 }
+                bases[count] = m;
+                count += 1;
             }
         }
-        if count > 0 && area.is_none_or(|a| a > 4) {
-            for dist in 1..=4usize {
-                for &base in dir_modes.iter().take(count) {
-                    let sub = if base >= dist {
-                        base - dist
-                    } else {
-                        base + DIRECTIONAL_MODES_COUNT - dist
-                    };
-                    let add = if base + dist >= DIRECTIONAL_MODES_COUNT {
-                        base + dist - DIRECTIONAL_MODES_COUNT
-                    } else {
-                        base + dist
-                    };
-                    for mode in [sub, add] {
-                        let bit = 1u64 << mode;
-                        if mask & bit == 0 {
-                            if rem == 0 {
-                                return Ok(IntraJointMode::from_bounded(
-                                    mode + NON_DIRECTIONAL_MODES_COUNT,
-                                ));
-                            }
-                            rem -= 1;
-                            mask |= bit;
+        if count != 0 && area > 4 {
+            for dist in 1..=4 {
+                for &base in &bases[..count] {
+                    let d = DIRECTIONAL_MODES_COUNT;
+                    let wrap = |m| if m >= d { m - d } else { m };
+                    for m in [wrap(base + d - dist), wrap(base + dist)] {
+                        if let Some(v) = visit(m) {
+                            return v;
                         }
                     }
                 }
             }
         }
     }
-    if mask == 0 {
-        return DEFAULT_MODE_LIST_Y
-            .get(rem)
-            .map(|&m| IntraJointMode::from_bounded(usize::from(m) + NON_DIRECTIONAL_MODES_COUNT))
-            .ok_or(IntraModeStateError::DirectionalModeListExhausted { mode_index: orig });
+    if INV {
+        return n + (seen | (MODE_BIT[target] - 1)).count_ones() as usize;
     }
-    for &mode in &DEFAULT_MODE_LIST_Y {
-        let mode = usize::from(mode);
-        if mask & (1u64 << mode) == 0 {
-            if rem == 0 {
-                return Ok(IntraJointMode::from_bounded(
-                    mode + NON_DIRECTIONAL_MODES_COUNT,
-                ));
-            }
-            rem -= 1;
-        }
+    if seen == 0 {
+        return n + usize::from(DEFAULT_MODE_LIST_Y[target]);
     }
-    Err(IntraModeStateError::DirectionalModeListExhausted { mode_index: orig })
+    let mut rest = !seen;
+    for _ in pos..target {
+        rest &= rest - 1;
+    }
+    n + usize::from(DEFAULT_MODE_LIST_Y[rest.trailing_zeros() as usize])
 }
 
 crate_getters! {
-    pub fn reconstruct_y_mode_top_left(mode_idx: ModeIndex) -> Result<YModeEscapeResult, IntraModeStateError> => resolve_y_mode_delta(get_intra_y_mode_set(mode_idx, [IntraJointMode::DC; 2], 0, 0)?);
+    pub fn reconstruct_y_mode_top_left(mode_idx: ModeIndex) -> Result<YModeEscapeResult, IntraModeStateError> => Ok(resolve_y_mode_delta(y_order::<false>(mode_idx.value(), [IntraJointMode::DC; 2], (0, 0))));
+    /// Chroma symbol and prediction for a known pair of modes (§ 5.20.5.6).
+    pub fn chroma_mode_symbol(y: IntraYMode, uv: IntraYMode) -> (u8, SupportedChromaMode) => UV_ORDERS[y.value()][uv.value()].by_mode;
+    /// Raw chroma mode and its prediction for a decoded symbol.
+    pub fn resolve_chroma_mode(y: IntraYMode, symbol: u8) -> Option<(u8, SupportedChromaMode)> => UV_ORDERS[y.value()].get(usize::from(symbol)).map(|entry| entry.by_symbol);
     pub const fn uv_mode_ctx(y_mode: IntraYMode) -> usize => y_mode.is_directional() as usize;
     pub(crate) fn txb_skip_ctx_luma(above: u32, left: u32, tx_fills: bool, fsc: bool) -> usize => if fsc { TXB_SKIP_CONTEXTS - 1 } else if tx_fills { 0 } else { ((above.min(4) + left.min(4) + 3) >> 1) as usize };
     pub(crate) const fn v_txb_skip_ctx(above_nz: bool, left_nz: bool, larger: bool, eob_u_nz: bool) -> usize => above_nz as usize + left_nz as usize + if larger { 3 } else { 0 } + if eob_u_nz { 6 } else { 0 };

@@ -47,9 +47,9 @@ impl CcsoUnitGrid {
             Ok(Self { active, shift, plane_enabled, blocks, grid_rows, grid_cols })
         };
         const fn ccso_luma_size_log2(&self) -> u32 => self.shift + 2;
-        pub const fn shift(&self) -> u32 => self.shift;
-        pub const fn grid_rows(&self) -> usize => self.grid_rows;
-        pub const fn grid_cols(&self) -> usize => self.grid_cols;
+        pub(crate) const fn shift(&self) -> u32 => self.shift;
+        pub(crate) const fn grid_rows(&self) -> usize => self.grid_rows;
+        pub(crate) const fn grid_cols(&self) -> usize => self.grid_cols;
         pub fn plane_blocks(&self, plane: usize) -> Option<&[u8]> => self.blocks.get(plane).map(Vec::as_slice);
         pub(crate) fn write_tile_row(&mut self, plane: usize, row: usize, col_start: usize, src: &[u8]) => {
             if let Some(dst) = self.blocks.get_mut(plane).and_then(|b| b.get_mut(row * self.grid_cols + col_start..row * self.grid_cols + col_start + src.len())) {

@@ -120,7 +120,7 @@ pub struct PresetParams {
     /// `2` when `tx_type_depth` is `0`, else `0`.
     pub reduced_tx_set: u8,
     /// Luma transform-partition search (`TX_MODE_SELECT`); off codes every
-    /// block with its largest transform (`TX_MODE_LARGEST`). Off from p7.
+    /// block with its largest transform (`TX_MODE_LARGEST`). Off from p8.
     pub tx_partition_search: Levels<bool>,
     /// Full-pel motion search radius in luma samples. The search clamps it
     /// to 32 samples at its coarsest (quarter) level, so values from 128 up
@@ -1708,7 +1708,7 @@ preset_table! {
                                [    2,     2,     2,     2,     2,     2,     3,     3,     3,     3,     3],
                                [    2,     2,     2,     2,     2,     2,     3,     4,     3,     3,     3]]),
         "Largest square block size to search, as a base-2 logarithm." [2, 8]
-        max_block_log2:        [    8,     8,     8,     7,     7,     7,     6,     6,     6,     6,     6],
+        max_block_log2:        [    8,     8,     8,     7,     7,     7,     6,     6,     5,     5,     5],
         "Minimum frame height in samples for 256x256 superblocks. Requires max_block_log2 of 8." [64, u16::MAX as i32]
         sb256_min_height:      [  720,   720,   720,   720,   720,   720,   720,   720,   720,   720,   720],
         "Code reduce_pb_aspect_ratio: leaves at most this aspect ratio, 2 or 4. Zero keeps every aspect ratio." [0, 4]
@@ -1814,7 +1814,7 @@ preset_table! {
         "Use rate-distortion optimized quantization for identity and one-dimensional transforms outside mode trials."
         rdoq_every_type:       [ true,  true,  true,  true,  true,  true,  true, false, false, false, false],
         "Chroma rate-distortion multiplier percentage for 4:2:0 (100 neutral, attenuated for 4:2:2 and 4:4:4)." [25, 200]
-        chroma_lambda_pct:     [   70,    70,    70,    70,    70,    70,    70,    70,   100,   100,   100],
+        chroma_lambda_pct:     [   70,    70,    70,    70,    70,    70,    70,    70,    80,   100,   100],
         "Rate-distortion multiplier percentage (100 neutral)." [25, 200]
         lambda_pct:            [   65,    65,    65,    65,    65,    65,    65,    70,   100,   100,   100],
         "Allow luma blocks to hide the parity of the first nonzero coefficient."
@@ -1842,12 +1842,12 @@ preset_table! {
         reduced_tx_set:        [    4,     4,     4,     4,     4,     4,     4,     4,     4,     4,     4],
         "Search luma transform partitions. If disabled, each block uses its largest transform."
         tx_partition_search:   frames([
-                               [ true,  true,  true,  true,  true,  true,  true, false, false, false, false],
-                               [ true,  true,  true,  true,  true,  true,  true, false, false, false, false],
-                               [ true,  true,  true,  true,  true,  true,  true, false, false, false, false],
-                               [ true,  true,  true,  true,  true,  true,  true, false, false, false, false]]),
+                               [ true,  true,  true,  true,  true,  true,  true,  true, false, false, false],
+                               [ true,  true,  true,  true,  true,  true,  true,  true, false, false, false],
+                               [ true,  true,  true,  true,  true,  true,  true,  true, false, false, false],
+                               [ true,  true,  true,  true,  true,  true,  true,  true, false, false, false]]),
         "Residual threshold for testing inter transform splits. Zero disables this test."
-        inter_tx_split:        [   24,    24,    24,    24,    24,    24,    24,     0,     0,     0,     0],
+        inter_tx_split:        [   24,    24,    24,    24,    24,    24,    24,    24,     0,     0,     0],
         "Number of intra secondary transform sets to test."
         ist_sets:              [    4,     2,     1,     0,     0,     0,     0,     0,     0,     0,     0],
         "Use rate-distortion trials to select intra secondary transforms."
@@ -2195,6 +2195,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             sdp_chroma_search: 0,
             extended_sdp: 0,
             min_block_log2: Levels::all(if fast { 3 } else { 2 }),
+            max_block_log2: if fast { 6 } else { natural.max_block_log2 },
             none_breakout: Levels::all(0),
             breakout_area: Levels::all(255),
             leaf_reuse: Levels::all(0),

@@ -77,14 +77,16 @@ fn chroma_mode_resolution_covers_follow_explicit_and_full_domain() {
         (Y::Dc, 1, C::Smooth), (Y::Dc, 5, C::Vertical),
     ];
     for (y, uv, raw, mode) in MAP {
-        eqs! { get_intra_uv_mode_set(y, uv) => Some(raw.value() as u8); resolve_chroma_mode(y, uv).map(|(_, m)| m) => Some(mode); }
+        eqs! { resolve_chroma_mode(y, uv) => Some((raw as u8, mode)); chroma_mode_symbol(y, raw) => (uv, mode); }
     }
     for (y, uv, exp) in EX {
         assert_eq!(resolve_chroma_mode(y, uv).map(|(_, m)| m), Some(exp));
     }
     for y in ALL_Y {
+        assert!(resolve_chroma_mode(y, 13).is_none());
         for uv in 0..13u8 {
-            ok! { get_intra_uv_mode_set(y, uv).is_some(); resolve_chroma_mode(y, uv).is_some(); }
+            let (raw, prediction) = resolve_chroma_mode(y, uv).unwrap();
+            eqs! { chroma_mode_symbol(y, ALL_Y[usize::from(raw)]) => (uv, prediction); }
         }
     }
 }
@@ -92,9 +94,9 @@ fn chroma_mode_resolution_covers_follow_explicit_and_full_domain() {
 #[test]
 fn y_mode_reconstruction_and_neighbour_reordering() {
     #[rustfmt::skip]
-    const TOP: [(usize, Y, i8, Option<usize>); 6] = [
-        (5, Y::Vertical, 0, Some(22)), (6, Y::Horizontal, 0, Some(50)), (9, Y::D113, 0, Some(29)),
-        (10, Y::D135, 0, None), (13, Y::Vertical, -2, Some(20)), (44, Y::D203, 1, Some(58)),
+    const TOP: [(usize, Y, i8, usize); 6] = [
+        (5, Y::Vertical, 0, 22), (6, Y::Horizontal, 0, 50), (9, Y::D113, 0, 29),
+        (10, Y::D135, 0, 36), (13, Y::Vertical, -2, 20), (44, Y::D203, 1, 58),
     ];
     #[rustfmt::skip]
     const WH: [(usize, usize, usize, Y); 5] = [
@@ -103,11 +105,9 @@ fn y_mode_reconstruction_and_neighbour_reordering() {
     ];
     for (idx, ey, ed, ej) in TOP {
         let r = reconstruct_y_mode_top_left(mi(idx)).unwrap();
-        eqs! { (r.y_mode, r.angle_delta_y) => (ey, ed); }
-        if let Some(j) = ej {
-            assert_eq!(r.intra_joint_mode.value(), j);
-        }
+        eqs! { (r.y_mode, r.angle_delta_y, r.intra_joint_mode.value()) => (ey, ed, ej); }
     }
+    ok! { IntraJointMode::from_y_mode(Y::Vertical, i8::MIN).is_none(); IntraJointMode::from_y_mode(Y::Dc, 1).is_none(); }
     for off in 0..MODE_OFFSET_COUNT {
         let idx = usize::from(MODE_INDEX_COUNT - 1) + usize::from(off);
         let r = reconstruct_y_mode_top_left(mi(idx)).unwrap();
@@ -129,9 +129,9 @@ fn y_mode_reconstruction_and_neighbour_reordering() {
         for left in 0..INTRA_JOINT_MODE_COUNT {
             for above in 0..INTRA_JOINT_MODE_COUNT {
                 for (w, h) in [(1, 1), (2, 2), (16, 16)] {
-                    let r =
-                        reconstruct_y_mode_with_neighbours(mi(mode), [jm(left), jm(above)], w, h);
-                    assert!(r.is_ok());
+                    let neighbours = [jm(left), jm(above)];
+                    let r = rec(mode, neighbours, w, h);
+                    eqs! { IntraJointMode::from_y_mode(r.y_mode, r.angle_delta_y) => Some(r.intra_joint_mode); r.intra_joint_mode.y_mode_index(neighbours, w, h) => mode; }
                 }
             }
         }
