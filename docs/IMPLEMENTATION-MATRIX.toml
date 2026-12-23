@@ -4481,7 +4481,7 @@ module = "crates/splot-encode/src/content.rs"
 change_id = "encoder-frame-hash"
 owner = "encoder"
 risk = "low"
-notes = "FrameMetadata::decoded_frame_hash writes, after the frame OBU of every output frame (coded, implicit output, TIP output or show-existing), a suffix metadata short OBU with NO_PERSISTENCE: hash_type 0 (MD5 through the approved md-5 crate) over the visible reconstruction before film grain (has_grain 0), one byte per 8-bit sample and two little-endian bytes otherwise, either one frame hash or one hash per plane; a monochrome stream hashes Y only. A show-existing frame repeats the hash of its slot. splot encode takes --frame-hash frame|per-plane."
+notes = "FrameMetadata::decoded_frame_hash writes, after the frame OBU of every output frame (coded, implicit output, TIP output or show-existing), a suffix metadata short OBU with NO_PERSISTENCE: hash_type 0 (MD5 through the approved md-5 crate) over the visible reconstruction before film grain (has_grain 0), one byte per 8-bit sample and two little-endian bytes otherwise, either one frame hash or one hash per plane; a monochrome stream hashes Y only. A show-existing frame hashes its stored reference. The sequence crop applies to all output hashes. splot encode takes --frame-hash frame|per-plane."
 
 [feature.status]
 mapped = "done"
