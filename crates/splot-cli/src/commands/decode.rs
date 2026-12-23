@@ -9,8 +9,8 @@ use std::io::{self, BufReader, BufWriter, Read as _, Write as _};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use anyhow::{Context as _, Result};
 use clap::{Args, ValueEnum};
@@ -312,6 +312,41 @@ impl Serialize for DecodeDiagnosticJson<'_> {
     }
 }
 
+/// Finds how many output pictures one second of the video has.
+#[derive(Default)]
+struct PictureRate {
+    first_layer: Option<(ExtendedLayerId, EmbeddedLayerId)>,
+    /// Pictures of all layers and of the first layer.
+    pictures: (u64, u64),
+    last_pts: Option<i64>,
+    /// Smallest distance of two timestamps, which is one frame at a constant frame rate.
+    step: Option<u64>,
+}
+
+impl PictureRate {
+    /// Counts `picture`. The rate is `given`, else from the timing info, else from the timestamps.
+    fn add(&mut self, picture: &OutputPictureEvent, given: Option<(u32, u32)>) -> Option<f64> {
+        let layer = (picture.extended_layer_id, picture.embedded_layer_id);
+        self.pictures.0 += 1;
+        self.pictures.1 += u64::from(*self.first_layer.get_or_insert(layer) == layer);
+        if let Some((pts, _)) = picture.timestamp {
+            let distance = self.last_pts.replace(pts).map(|last| last.abs_diff(pts));
+            self.step = distance
+                .into_iter()
+                .chain(self.step)
+                .filter(|&d| d > 0)
+                .min();
+        }
+        let ratio = |(numerator, denominator)| f64::from(numerator) / f64::from(denominator);
+        given
+            .or(picture.frame_rate)
+            .map(ratio)
+            .or_else(|| Some(ratio(picture.timestamp?.1) / self.step? as f64))
+            .map(|rate| rate * self.pictures.0 as f64 / self.pictures.1 as f64)
+            .filter(|rate| rate.is_normal())
+    }
+}
+
 /// Gives `meter` the numbers of each output picture of `input`.
 fn picture_observer(
     meter: &Meter,
@@ -327,31 +362,28 @@ fn picture_observer(
     let name = args.input.display().to_string();
     let machine = format!("{} threads, {}", ctx.threads(), ctx.selected_backend());
     let total = args.limit.map(NonZeroU64::get);
-    let shared = Arc::clone(meter.shared());
+    let (shared, video) = (meter.shared(), Mutex::new(PictureRate::default()));
     move |picture| {
-        shared.update(|state| {
-            let status = &mut state.status;
-            status.total = total;
-            status.frames += 1;
-            status.bytes = status.bytes.max(picture.input_end);
-            status.input_done = size.map(|size| status.bytes as f64 / size);
-            status.rate = given_rate
-                .or(picture.frame_rate)
-                .map(|(numerator, denominator)| f64::from(numerator) / f64::from(denominator))
-                .filter(|rate| rate.is_normal());
-            if status.frames == 1 {
-                let rate = status
-                    .rate
-                    .map_or_else(String::new, |rate| format!(" {rate:.2} fps"));
-                state.notes.push(format!(
-                    "{name}: {}x{} {} {}-bit{rate}, {machine}",
-                    picture.width,
-                    picture.height,
-                    picture.pixel_format.as_str(),
-                    picture.bit_depth.bits(),
-                ));
-            }
-        });
+        let mut video = video.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = &mut *shared.lock();
+        let status = &mut state.status;
+        status.total = total;
+        status.frames += 1;
+        status.bytes = status.bytes.max(picture.input_end);
+        status.input_done = size.map(|size| status.bytes as f64 / size);
+        status.rate = video.add(&picture, given_rate);
+        if status.frames == 1 {
+            let rate = status
+                .rate
+                .map_or_else(String::new, |rate| format!(" {rate:.2} fps"));
+            state.notes.push(format!(
+                "{name}: {}x{} {} {}-bit{rate}, {machine}",
+                picture.width,
+                picture.height,
+                picture.pixel_format.as_str(),
+                picture.bit_depth.bits(),
+            ));
+        }
     }
 }
 

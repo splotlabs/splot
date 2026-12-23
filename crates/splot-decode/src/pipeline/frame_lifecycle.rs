@@ -65,7 +65,7 @@ pub_structs! {
 }
 
 impl PipelineFrameRate {
-    pub(crate) const ANNEX_B_DEFAULT: Self = Self {
+    pub(super) const ANNEX_B_DEFAULT: Self = Self {
         numerator: 1,
         denominator: 1,
     };

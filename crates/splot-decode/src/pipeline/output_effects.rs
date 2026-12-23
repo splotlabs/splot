@@ -67,11 +67,13 @@ impl FrameOutputEffects {
         }
     }
     def_fns! {
-        pub(crate) fn frame_rate(&self, fallback: PipelineFrameRate) -> PipelineFrameRate => {
-            let Some(timing) = self.content_interpretation.and_then(|c| c.timing_info) else { return fallback };
+        pub(crate) fn frame_rate(&self, fallback: PipelineFrameRate) -> PipelineFrameRate => self.timing_rate().unwrap_or(fallback);
+        pub(crate) fn has_frame_rate(&self) -> bool => self.timing_rate().is_some();
+        fn timing_rate(&self) -> Option<PipelineFrameRate> => {
+            let timing = self.content_interpretation.and_then(|c| c.timing_info)?;
             let ticks = timing.num_ticks_per_picture_minus_1.map_or(1, |m| m.saturating_add(1));
             let denominator = timing.num_units_in_display_tick.saturating_mul(ticks);
-            if denominator == 0 { fallback } else { PipelineFrameRate { numerator: timing.time_scale, denominator } }
+            (denominator != 0).then_some(PipelineFrameRate { numerator: timing.time_scale, denominator })
         };
     }
 }

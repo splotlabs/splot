@@ -12,10 +12,10 @@ use splot_recon::{BitDepth, DecodedFrameInfo, PixelFormat};
 use crate::DecodeOptions;
 use crate::bitstream::byte_stream::{ReaderUnits, UnitSource};
 use crate::error::Result;
+use crate::pipeline::PipelineFrame;
 use crate::pipeline::frame_store::OutputPictureObserver;
-use crate::pipeline::{PipelineFrame, PipelineFrameRate};
 use crate::runtime::DecodeRuntimeConfig;
-use crate::{DecodeFrameReport, PictureFrame};
+use crate::{DecodeFrameReport, EmbeddedLayerId, ExtendedLayerId, PictureFrame};
 
 pub_structs! {
     /// A decode context.
@@ -36,8 +36,14 @@ pub_structs! {
         pub bit_depth: BitDepth,
         /// Chroma subsampling, or monochrome.
         pub pixel_format: PixelFormat,
-        /// Frames per second as `(numerator, denominator)`, from the timing info or the IVF time base; `None` when the input has neither.
+        /// Extended layer of the picture.
+        pub extended_layer_id: ExtendedLayerId,
+        /// Embedded layer of the picture.
+        pub embedded_layer_id: EmbeddedLayerId,
+        /// Frames per second as `(numerator, denominator)`, from the timing info of the stream.
         pub frame_rate: Option<(u32, u32)>,
+        /// Without a `frame_rate`: the IVF timestamp of that temporal unit, and the timestamp units per second as `(numerator, denominator)`. The timestamp is always 0 in an Annex B stream.
+        pub timestamp: Option<(i64, (u32, u32))>,
         /// Input bytes up to the end of the temporal unit that coded or showed the picture.
         pub input_end: u64,
     }
@@ -45,13 +51,17 @@ pub_structs! {
 impl OutputPictureEvent {
     pub(crate) fn new(info: &DecodedFrameInfo, frame: &PipelineFrame) -> Self {
         let (visible, rate) = (info.visible_luma_rect(), frame.frame_rate);
+        let rate = (rate.numerator, rate.denominator);
+        let timed = frame.output_effects.has_frame_rate();
         Self {
             width: visible.width(),
             height: visible.height(),
             bit_depth: info.bit_depth(),
             pixel_format: info.pixel_format(),
-            frame_rate: (rate != PipelineFrameRate::ANNEX_B_DEFAULT)
-                .then_some((rate.numerator, rate.denominator)),
+            extended_layer_id: frame.extended_layer_id,
+            embedded_layer_id: frame.embedded_layer_id,
+            frame_rate: timed.then_some(rate),
+            timestamp: (!timed).then_some((frame.props.pts, rate)),
             input_end: frame.props.user_data,
         }
     }

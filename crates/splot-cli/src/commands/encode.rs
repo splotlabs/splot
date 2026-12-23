@@ -7,7 +7,6 @@ use std::io::{self, IsTerminal as _};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
 
 use anyhow::Result;
 use clap::{Args, ValueEnum};
@@ -274,7 +273,7 @@ macro_rules! build_req {
 /// Gives `meter` the numbers of each pass and packet.
 fn event_observer(meter: &Meter, args: &EncodeArgs) -> impl FnMut(EncodeEvent<'_>) {
     let (name, two_pass) = (args.input.display().to_string(), args.two_pass);
-    let (shared, mut coded, mut quantizers, mut psnr) = (Arc::clone(meter.shared()), 0.0, 0.0, 0.0);
+    let (shared, mut coded, mut quantizers, mut noise) = (meter.shared(), 0.0, 0.0, 0.0);
     move |event| match event {
         EncodeEvent::Pass {
             analysis,
@@ -291,32 +290,30 @@ fn event_observer(meter: &Meter, args: &EncodeArgs) -> impl FnMut(EncodeEvent<'_
             status.coded = Some((progress, f64::from(config.embedded_layers.max(1))));
             status.total = frames;
             status.rate = Some(rate);
-            shared.update(|state| {
-                state.begin(status);
-                if analysis || !two_pass {
-                    state.notes.push(format!(
-                        "{name}: {}x{} {} {}-bit {rate:.2} fps, preset {}, {} threads",
-                        config.width,
-                        config.height,
-                        config.chroma.as_str(),
-                        config.bit_depth.bits(),
-                        config.preset.get(),
-                        config.threads.resolve(),
-                    ));
-                }
-            });
+            let mut state = shared.lock();
+            state.begin(status);
+            if analysis || !two_pass {
+                state.notes.push(format!(
+                    "{name}: {}x{} {} {}-bit {rate:.2} fps, preset {}, {} threads",
+                    config.width,
+                    config.height,
+                    config.chroma.as_str(),
+                    config.bit_depth.bits(),
+                    config.preset.get(),
+                    config.threads.resolve(),
+                ));
+            }
         }
         EncodeEvent::Packet(packet) => {
             for frame in &packet.stats {
                 coded += 1.0;
                 quantizers += f64::from(frame.qp);
-                psnr += frame.psnr_y;
+                noise += 10f64.powf(-frame.psnr_y / 10.0);
             }
-            shared.update(|state| {
-                state.status.frames += 1;
-                state.status.bytes += packet.data.len() as u64;
-                state.status.quality = Some((quantizers / coded, psnr / coded));
-            });
+            let status = &mut shared.lock().status;
+            status.frames += 1;
+            status.bytes += packet.data.len() as u64;
+            status.quality = Some((quantizers / coded, -10.0 * (noise / coded).log10()));
         }
     }
 }

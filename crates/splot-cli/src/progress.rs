@@ -38,11 +38,11 @@ pub(crate) struct Status {
     pub(crate) total: Option<u64>,
     /// The part of the input that is done, when known.
     pub(crate) input_done: Option<f64>,
-    /// Frames per second of the video, when known.
+    /// `frames` per second of the video, when known.
     pub(crate) rate: Option<f64>,
     /// Size of the coded `frames`.
     pub(crate) bytes: u64,
-    /// Mean quantizer index and luma PSNR of the coded frames.
+    /// Mean quantizer index of the coded frames, and the luma PSNR of their mean squared error.
     pub(crate) quality: Option<(f64, f64)>,
 }
 
@@ -116,11 +116,7 @@ impl Status {
 
 /// `value` with about three significant digits.
 fn digits(value: f64) -> String {
-    let decimals = if value < 10.0 {
-        2
-    } else {
-        usize::from(value < 100.0)
-    };
+    let decimals = usize::from(value < 10.0) + usize::from(value < 100.0);
     format!("{value:.decimals$}")
 }
 
@@ -170,12 +166,8 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
-    fn lock(&self) -> MutexGuard<'_, State> {
+    pub(crate) fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    pub(crate) fn update(&self, change: impl FnOnce(&mut State)) {
-        change(&mut self.lock());
     }
 
     fn paint(&self, terminal: bool) {
@@ -265,22 +257,19 @@ impl Meter {
         }))
     }
 
-    pub(crate) fn shared(&self) -> &Arc<Shared> {
-        &self.shared
+    pub(crate) fn shared(&self) -> Arc<Shared> {
+        Arc::clone(&self.shared)
     }
 
     /// Leaves the last status on the screen, as completed or as far as the command came.
     pub(crate) fn finish(self, completed: bool) {
-        self.shared
-            .update(|state| state.completed = Some(completed));
+        self.shared.lock().completed = Some(completed);
     }
 }
 
 impl Drop for Meter {
     fn drop(&mut self) {
-        self.shared.update(|state| {
-            state.completed.get_or_insert(false);
-        });
+        self.shared.lock().completed.get_or_insert(false);
         self.shared.wake.notify_one();
         if let Some(painter) = self.painter.take() {
             let _ = painter.join();

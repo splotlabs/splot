@@ -120,10 +120,10 @@ fn output_observer_reports_every_output_picture_of_each_output_kind() {
     let annex_b: &[u8] = include_bytes!(
         "../../../tests/conformance/vectors/valid/syn-2seq-compatible-intra-64x64.obu"
     );
-    for (threads, input, frame_rate) in [
-        (1usize, ivf, Some((30, 1))),
-        (4, ivf, Some((30, 1))),
-        (1, annex_b, None),
+    for (threads, input, units) in [
+        (1usize, ivf, (30, 1)),
+        (4, ivf, (30, 1)),
+        (1, annex_b, (1, 1)),
     ] {
         let seen = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
         let events = std::sync::Arc::clone(&seen);
@@ -143,7 +143,11 @@ fn output_observer_reports_every_output_picture_of_each_output_kind() {
             );
             assert_eq!(picture.bit_depth.bits(), frame.bit_depth);
             assert_eq!(picture.pixel_format, frame.pixel_format);
-            assert_eq!(picture.frame_rate, frame_rate);
+            assert_eq!(picture.frame_rate, None);
+        }
+        for (picture, pts) in reported.iter().zip(0..) {
+            let pts = if input == ivf { pts } else { 0 };
+            assert_eq!(picture.timestamp, Some((pts, units)));
         }
         assert!(reported.is_sorted_by_key(|picture| picture.input_end));
         assert_eq!(reported.last().unwrap().input_end, input.len() as u64);

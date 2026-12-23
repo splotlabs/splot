@@ -203,8 +203,7 @@ impl<R: Read> Y4mReader<R> {
     }
 
     /// The number of frames in a stream of `stream_bytes` bytes when no frame header has a tag.
-    #[must_use]
-    pub fn frames_in(&self, stream_bytes: u64) -> u64 {
+    pub(crate) fn frames_in(&self, stream_bytes: u64) -> u64 {
         let header = "YUV4MPEG2 \n".len() + self.tags.len();
         let frame = "FRAME\n".len() + self.header.frame_bytes();
         stream_bytes.saturating_sub(header as u64) / frame as u64
