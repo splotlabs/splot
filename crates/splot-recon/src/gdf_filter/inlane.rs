@@ -622,7 +622,7 @@ fn slot_rows_with<S: Simd, const NATIVE: bool>(
             unpack_blocks(simd, (classes >> 2) + bias[2]),
         ];
         let pos = error_index::<S, NATIVE>(simd, init, params);
-        sink.row(simd, 0, &pos, block);
+        sink.row(0, &pos, block);
         *sink.0[1] = *sink.0[0];
         return;
     }
@@ -645,7 +645,7 @@ fn slot_rows_with<S: Simd, const NATIVE: bool>(
                     clipped,
                     params,
                 );
-                sink.row(simd, row, &pos, block);
+                sink.row(row, &pos, block);
             }
         }};
     }
