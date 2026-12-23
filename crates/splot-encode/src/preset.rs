@@ -216,8 +216,8 @@ pub struct PresetParams {
     pub tpl_pyramid: u8,
     /// SSIM adaptive quantization in percent: each superblock moves its
     /// lambda and qindex by this share of the SSIM weight of its 16x16 luma
-    /// blocks against the frame (`tpl::ssim_lambda_log2`). `0` in every
-    /// row; `Tune::Ssim` and `Tune::Vq` set 30.
+    /// blocks against the frame (`tpl::ssim_lambda_log2`). `10` at p0-p6,
+    /// `0` in p7-p10 and `SCREEN_PRESETS`; `Tune::Ssim` and `Tune::Vq` set 30.
     pub ssim_aq: u8,
     /// Segmentation (§ 5.18.7.1), `0..=2`: `0` off; `1` codes a source
     /// activity map of 4 `SEG_LVL_ALT_Q` segments; `2` enables
@@ -468,11 +468,11 @@ pub struct PresetParams {
     pub intra_gate: Levels<u8>,
     /// Chroma searches DC, the luma mode and CFL with derived alphas only.
     pub chroma_fast: Levels<bool>,
-    /// The leaves of the chosen partition tree are searched again, with the
-    /// staged list and the compounds in an inter frame and the full search
-    /// elsewhere, and keep the choice with the lowest cost at final quality. A
-    /// frame coded in a single pass has no tree to refine. On at p2-p4, and
-    /// for key frames at p5.
+    /// The leaves of the chosen partition tree are searched again and keep the
+    /// choice with the lowest cost at final quality. The search is the full
+    /// one, but an inter frame with an `intra_gate` below `255` searches the
+    /// staged list and the compounds. A frame coded in a single pass has no
+    /// tree to refine. On at p2-p4, and for key frames at p5.
     pub leaf_refine: Levels<bool>,
     /// The partition and mode search costs each candidate by the SATD of its
     /// prediction and its exact mode rate, with source samples as the
