@@ -122,6 +122,8 @@ impl Slots {
         work.choice(Stage::Generated, LeafChoice::inter(pred));
         let last = second.as_deref().unwrap_or(slot);
         if satd >= also && last.is_some_and(|last| satd >= last.cost) {
+            #[cfg(feature = "search-observer")]
+            work.add(Metric::InterPriceSkipped, 1);
             return Ok((u64::MAX, u64::MAX));
         }
         let bits = price_inter_bits(syntax, leaf, pred, fallback_bits)?;
@@ -628,9 +630,15 @@ fn inter_shortlist(
                 .get(rf)
                 .and_then(|x| *x)
                 .map_or(modes.mv, |(m, _)| m);
-            #[cfg(feature = "search-observer")]
-            coder.work.add(Metric::WarpSearch, 1);
-            let warps = crate::warp::search(syntax, motion, leaf, (rf, warp_mv, raw_cost), 1)?;
+            let warps = crate::warp::search(
+                syntax,
+                motion,
+                leaf,
+                (rf, warp_mv, raw_cost),
+                1,
+                #[cfg(feature = "search-observer")]
+                &coder.work,
+            )?;
             if let Some(&(_, wpred)) = warps.first()
                 && let Some(satd) = luma_pred_satd(syntax, coder, leaf, wpred)?
             {
