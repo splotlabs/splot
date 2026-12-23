@@ -1667,6 +1667,9 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
         let (rd_cost, choice, end) = if self.inputs.level == 1 {
             let (lw, lh) = leaf.dimensions()?;
             let area = (lw * lh) as u64;
+            // Before the shortlist, which writes samples of the block and enters
+            // the vector banks of its superblock.
+            let start = self.save_leaf_start(node, before)?;
             let (shortlist, count) = staged::choose_leaf_shortlist(
                 self.syntax,
                 self.coder,
@@ -1685,18 +1688,13 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
                     .preset
                     .tx_partition_search
                     .at(self.inputs.context);
-            let start = (count > 1 || tx_split)
-                .then(|| self.save_leaf_start(node, before))
-                .transpose()?;
             let mut best: Option<(RdCost, LeafChoice, bool, Option<SyntaxSnapshot>)> = None;
             for (idx, &cand) in shortlist[..count].iter().enumerate() {
-                if idx > 0
-                    && let Some(saved) = &start
-                {
+                if idx > 0 {
                     if let Some((.., end @ None)) = &mut best {
-                        *end = Some(self.save(node, before.or(Some(saved)))?);
+                        *end = Some(self.save(node, before.or(Some(&start)))?);
                     }
-                    self.restore(saved)?;
+                    self.restore(&start)?;
                 }
                 let prev_cand = self.coder.candidate;
                 self.coder.candidate = true;
@@ -1740,7 +1738,6 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
             )?;
             if best_coded
                 && tx_split
-                && let Some(saved) = &start
                 && (best_choice.inter.is_none()
                     || (self.inputs.preset.inter_tx_split > 0
                         && best_rd.distortion > area.saturating_mul(24)))
@@ -1752,9 +1749,9 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
                     ..best_choice
                 };
                 if best_snap.is_none() {
-                    best_snap = Some(self.save(node, before.or(Some(saved)))?);
+                    best_snap = Some(self.save(node, before.or(Some(&start)))?);
                 }
-                self.restore(saved)?;
+                self.restore(&start)?;
                 let prev_cand = self.coder.candidate;
                 self.coder.candidate = true;
                 let res = self.code_leaf(node, split_cand);
