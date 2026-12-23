@@ -169,19 +169,16 @@ impl EncoderInterTile {
         }
     }
 
-    /// The elements `compound` codes for its type under `reads`, in coding
-    /// order: `comp_group_idx`, `compound_type`, the wedge and `wedge_sign` or
-    /// `mask_type`, then the `cwp_idx` symbols.
-    ///
-    /// # Errors
-    /// Returns the decoder's diagnostic for a type the block does not read.
-    pub(super) fn compound_type_symbols(
+    /// The compound elements after refinement has validated the blend and its reads.
+    pub(crate) fn compound_type_symbols(
         &self,
         compound: EncoderCompoundMotion,
         reads: CompoundTypeReads,
     ) -> Result<TypeSymbols> {
-        self.compound_type_blend(compound, reads)?;
         let mut out = TypeSymbols::default();
+        if compound.skip_mode || !self.codes_compound_types() {
+            return Ok(out);
+        }
         if let Some(ctx) = reads.group_idx_ctx {
             let masked = !matches!(compound.blend, CompoundType::Average { .. });
             out.push((
