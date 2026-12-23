@@ -2209,7 +2209,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             sdp_chroma_search: 0,
             extended_sdp: 0,
             min_block_log2: Levels::all(if fast { 3 } else { 2 }),
-            max_block_log2: if fast { 6 } else { natural.max_block_log2 },
+            max_block_log2: if i < 3 { natural.max_block_log2 } else { 6 },
             none_breakout: Levels::all(0),
             breakout_area: Levels::all(255),
             leaf_reuse: Levels::all(0),
