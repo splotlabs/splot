@@ -26,6 +26,7 @@ use crate::hme::FrameMotion;
 use crate::intra_frame::codable_children;
 use crate::intra_frame::{PaddedSource, SourceResidualCoder};
 use crate::kernels::{BlockDims, kernels};
+use crate::loop_filter::FrameDecisions;
 use crate::motion_search::MotionSearch;
 use crate::preset::PresetParams;
 use crate::rd::coeff_rate::RateSink;
@@ -154,7 +155,7 @@ pub(crate) struct TrialCoder<'a, 'b> {
     /// The luma prediction SATD and mode and filter rate of the inter
     /// candidates of the current leaf whose search measured them.
     scored: Vec<(InterPrediction, u64, Bits)>,
-    /// The samples of one transform block, reused across blocks.
+    /// The predicted samples of one candidate, reused across candidates.
     samples: Vec<u16>,
     /// The intra cells of the primary reference: a leaf that can code inter
     /// and has none near skips the intra search.
@@ -163,6 +164,9 @@ pub(crate) struct TrialCoder<'a, 'b> {
     coded: bool,
     /// Whether trials estimate the residual (`preset.estimate_residual`).
     estimate: bool,
+    /// The decisions of the last [`Self::code_leaf`], which then codes as the
+    /// tile writer does. `None` in a search that keeps none.
+    kept: Option<FrameDecisions>,
     /// The choice of each leaf searched so far, by position and block size:
     /// a partition path that reaches the same block again may code it
     /// (`preset.leaf_reuse`).
@@ -212,6 +216,7 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
             reference_intra: None,
             coded: true,
             estimate: false,
+            kept: None,
             leaves: scratch.leaves,
             modes: scratch.modes,
         }
@@ -239,19 +244,31 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         if self.estimate {
             return self.estimated_trial(leaf, choice, planes);
         }
+        self.coded_trial(leaf, choice, planes, None)
+    }
+
+    /// [`Self::trial`] with the residual coded; `kept` takes its decisions.
+    fn coded_trial(
+        &mut self,
+        leaf: &LeafBlock,
+        choice: LeafChoice,
+        planes: Range<usize>,
+        kept: Option<&mut FrameDecisions>,
+    ) -> Result<RdCost> {
         let mut sink = RateSink::adapting();
         let mut walk = Walk::trial(self.syntax, &mut sink);
-        let blocks = walk.write_leaf(leaf, choice, self.coder, planes.clone())?;
+        let blocks = if let Some(kept) = kept {
+            walk.write_leaf(leaf, choice, &mut kept.recorder(self.coder), planes.clone())?
+        } else {
+            walk.write_leaf(leaf, choice, self.coder, planes.clone())?
+        };
         self.coded = walk.coded;
         let mut distortion = 0;
         for tx in blocks.iter().filter(|tx| planes.contains(&tx.plane)) {
-            self.syntax.reconstruction_into(tx, &mut self.samples)?;
-            distortion += self.coder.source.sse(tx, &self.samples)?;
+            let samples = &self.syntax.samples;
+            distortion += samples.block_sse(tx)?;
             if self.preset.psy_rd > 0 && tx.plane == 0 {
-                distortion += self
-                    .coder
-                    .source
-                    .ac_loss(tx, &self.samples, self.preset.psy_rd)?;
+                distortion += samples.block_ac_loss(tx, self.preset.psy_rd)?;
             }
         }
         Ok(RdCost {
@@ -277,8 +294,8 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
             if let Some(slot) = cost.get_mut(tx.plane)
                 && planes.contains(&tx.plane)
             {
-                self.syntax.predict_into(index, &mut self.samples)?;
-                *slot += self.coder.source.satd(tx, &self.samples)?;
+                self.syntax.predict(index)?;
+                *slot += self.syntax.samples.block_satd(tx)?;
             }
         }
         Ok(cost)
@@ -340,7 +357,7 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         let candidates = if planes == ALL
             && !self.estimate
             && self.preset.tcq_type_trellis
-            && self.preset.tx_type_depth >= 2
+            && self.preset.tx_type_depth.at(self.coder.context) >= 2
             && !self.syntax.dpcm_allowed()
             && !md_cache::screen_tools_enabled(self.preset)
             && md_cache::staged_md_active(self.preset, self.coder.context)
@@ -363,7 +380,7 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         } else {
             candidates
         };
-        let candidate = self.preset.full_trials == 0;
+        let candidate = self.preset.full_trials.at(self.coder.context) == 0;
         let mut best: Option<(u128, LeafChoice)> = None;
         let traced = self.coder.trace.as_ref().map_or(0, SearchTrace::len);
         let mut winner = 0;
@@ -394,7 +411,7 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         planes: Range<usize>,
         start: &SyntaxSnapshot,
     ) -> Result<Vec<LeafChoice>> {
-        let keep = match self.preset.full_trials {
+        let keep = match self.preset.full_trials.at(self.coder.context) {
             u8::MAX => usize::MAX,
             keep => usize::from(keep),
         };
@@ -432,7 +449,7 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         planes: Range<usize>,
         start: &SyntaxSnapshot,
     ) -> Result<u128> {
-        let candidate = self.preset.full_trials == 0;
+        let candidate = self.preset.full_trials.at(self.coder.context) == 0;
         self.staged_trial_cost(leaf, choice, planes, start, candidate)
     }
 
@@ -1016,12 +1033,13 @@ impl<'a> TrialCoder<'a, '_> {
         }
         let prediction = snap_prediction(self.syntax, leaf, prediction)?;
         let blocks = self.syntax.luma_prediction(leaf, prediction)?;
-        let Some((tx, samples)) = blocks.iter().find(|(tx, _)| tx.fills_block) else {
+        let Some(tx) = blocks.iter().find(|tx| tx.fills_block) else {
             return Ok(choice);
         };
+        let samples = self.syntax.samples.copy(tx)?;
         let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
         let rect = (tx.x, tx.y, 1 << log2_w, 1 << log2_h);
-        let quadrants = quadrant_sse(self.coder.source, rect, samples)?;
+        let quadrants = quadrant_sse(self.coder.source, rect, &samples)?;
         let total: u64 = quadrants.iter().sum();
         let max = quadrants.iter().copied().max().unwrap_or(0);
         if max * 64 <= total * u64::from(self.preset.inter_tx_split) {
@@ -1535,8 +1553,8 @@ impl<'a> TrialCoder<'a, '_> {
                 continue;
             };
             let mut satd = 0;
-            for (tx, samples) in &blocks {
-                satd += self.coder.source.satd(tx, samples)?;
+            for tx in &blocks {
+                satd += self.syntax.samples.block_satd(tx)?;
             }
             let mut sink = RateSink::adapting();
             self.syntax.price_inter_modes(leaf, prediction, &mut sink)?;
@@ -2036,6 +2054,12 @@ impl PartitionSearch for TrialCoder<'_, '_> {
 
     fn code_leaf(&mut self, node: PartitionNode, choice: LeafChoice) -> Result<RdCost> {
         let leaf = self.syntax.leaf(node)?;
+        if self.kept.is_some() {
+            let mut kept = FrameDecisions::default();
+            let cost = self.coded_trial(&leaf, choice, ALL, Some(&mut kept));
+            self.kept = Some(kept);
+            return cost;
+        }
         self.coder.scalar = !self.preset.tcq_search_trellis;
         let cost = self.trial(&leaf, choice, ALL);
         self.coder.scalar = false;

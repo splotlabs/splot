@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use crate::symbol_encoder::SymbolSink;
 use splot_core::headers::frame::{FrameHeaderCore, FrameType, ReferenceHeaderState};
-use splot_core::headers::sequence::SequenceHeader;
+use splot_core::headers::sequence::{CroppingWindow, SequenceHeader};
 use splot_core::span::ByteOffset;
 use splot_core::types::{EmbeddedLayerId, ObuType};
 use splot_recon::{
@@ -109,7 +109,8 @@ type SettledFrame = (
 );
 
 impl EncoderReferences {
-    /// An empty buffer with the reference slots of `seq`.
+    /// An empty buffer with the reference slots of `seq`. Its frames are whole
+    /// coded frames: only the output of a decoder has the cropping window.
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError`] for an incomplete sequence header.
@@ -120,8 +121,10 @@ impl EncoderReferences {
         let state = settled_state(&buffer, &[])?;
         let backend =
             crate::simd_backend().ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
+        let mut sequence = seq.clone();
+        sequence.general.cropping_window = CroppingWindow::default();
         Ok(Self {
-            sequence: seq.clone(),
+            sequence,
             buffer,
             frames: Vec::new(),
             state,
@@ -833,19 +836,14 @@ impl IntraTileSyntax {
     }
 
     /// The luma transform blocks of the TIP `NEARMV` prediction of `leaf` with
-    /// `tip_global_wtd_index = weight` (§ 7.13.3.1), each with its row-major
-    /// samples, for a frame-level weight choice. The prediction overwrites the
-    /// leaf's samples and the planned leaf, so call it before the search of
-    /// the tile.
+    /// `tip_global_wtd_index = weight` (§ 7.13.3.1), for a frame-level weight
+    /// choice. The prediction overwrites the leaf's samples and the planned
+    /// leaf, so call it before the search of the tile.
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError`] where `leaf` cannot code TIP or for a
     /// weight index above 7.
-    pub fn tip_prediction(
-        &mut self,
-        leaf: &LeafBlock,
-        weight: u8,
-    ) -> Result<Vec<(TransformBlock, Vec<u16>)>> {
+    pub fn tip_prediction(&mut self, leaf: &LeafBlock, weight: u8) -> Result<Vec<TransformBlock>> {
         if !self.tip_allowed(leaf)? || weight > 7 {
             return Err(EncoderSyntaxError::Unsupported("TIP prediction here"));
         }
@@ -867,10 +865,10 @@ impl IntraTileSyntax {
     }
 
     /// The luma transform blocks of the decoder's prediction of `prediction`
-    /// at `leaf`, refinement included, each with its row-major samples. The
-    /// prediction overwrites the leaf's luma and clears the planned leaf. The
-    /// blocks of a lossless leaf are not split into its coded 4x4 units, whose
-    /// SATD has half the scale of the 8x8 units of other predictions.
+    /// at `leaf`, refinement included. The prediction overwrites the leaf's
+    /// luma and clears the planned leaf. The blocks of a lossless leaf are not
+    /// split into its coded 4x4 units, whose SATD has half the scale of the 8x8
+    /// units of other predictions.
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError`] for a prediction `leaf` cannot code.
@@ -878,16 +876,14 @@ impl IntraTileSyntax {
         &mut self,
         leaf: &LeafBlock,
         prediction: InterPrediction,
-    ) -> Result<Vec<(TransformBlock, Vec<u16>)>> {
+    ) -> Result<Vec<TransformBlock>> {
         self.inter_state()?.tile.luma_only = true;
         let planned = self.plan_inter_leaf(leaf, prediction);
         self.inter_state()?.tile.luma_only = false;
-        let mut out = Vec::new();
-        for tx in planned?.into_iter().filter(|tx| tx.plane == 0) {
-            out.push((tx, self.reconstruction(&tx)?));
-        }
+        let mut blocks = planned?;
+        blocks.retain(|tx| tx.plane == 0);
         self.clear_inter_plan();
-        Ok(out)
+        Ok(blocks)
     }
 
     /// Whether a single-reference leaf `leaf` reads `inter_intra`, and
@@ -1170,7 +1166,7 @@ impl IntraTileSyntax {
         let chroma = self.chroma;
         let state = self.inter.as_mut().ok_or(INTRA_FRAME)?;
         state.recycle_planned();
-        let workspace = &mut self.recon.workspace;
+        let workspace = &mut self.samples.workspace;
         let backend = self.backend;
         let mvs = if self.skip_pixel_recon && intrabc.is_none() {
             state.tile.resolve_mvs_with_refs(&leaf.frontier, motion)
@@ -1420,7 +1416,7 @@ impl IntraTileSyntax {
                 self.backend,
                 &planned.residual,
                 planned.use_intrabc,
-                &mut self.recon.workspace,
+                &mut self.samples.workspace,
             )
             .map_err(rule("inter residual"))
     }
@@ -1840,7 +1836,7 @@ impl IntraTileSyntax {
                 &leaf.frontier,
                 planned.motion,
                 skip,
-                &mut self.recon.workspace,
+                &mut self.samples.workspace,
             )
             .map_err(rule("motion resolution"))?;
         if resolved != planned.mvs {

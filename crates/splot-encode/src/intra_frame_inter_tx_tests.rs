@@ -214,7 +214,7 @@ fn an_uneven_split_leaf_ends_as_a_second_trial_of_its_choice() {
         let probe = |syntax: &mut IntraTileSyntax, residual: &mut SourceResidualCoder| {
             let samples = blocks
                 .iter()
-                .map(|tx| syntax.reconstruction(tx))
+                .map(|tx| syntax.samples.copy(tx))
                 .collect::<core::result::Result<Vec<_>, _>>()?;
             let saved = syntax.snapshot(next)?;
             let mut trial = TrialCoder::new(syntax, residual, preset, lambda, None);

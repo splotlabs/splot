@@ -1227,14 +1227,7 @@ fn intrabc_drl_streams_code_far_reference_vectors() {
             tile_index,
         )
         .unwrap();
-        let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
-        let sb = writer.syntax().superblock_size4() * 4;
-        let padded = PaddedSource::new(
-            &tiled_frame,
-            tiled_coder.chroma,
-            mi_cols * 4 + sb,
-            mi_rows * 4 + sb,
-        );
+        let padded = install_source(writer.syntax_mut(), &tiled_frame, tiled_coder.chroma);
         let lambda = Lambda::from_qindex(90, BitDepth::Eight).unwrap();
         let mut residual =
             SourceResidualCoder::new(&padded, 90, BitDepth::Eight, &tiled_coder.preset, lambda);
@@ -1314,10 +1307,8 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
         .unwrap();
     let mut writer =
         KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
-    let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
-    let sb = writer.syntax().superblock_size4() * 4;
     let source = tiled_text(&config, 0);
-    let padded = PaddedSource::new(&source, coder.chroma, mi_cols * 4 + sb, mi_rows * 4 + sb);
+    let padded = install_source(writer.syntax_mut(), &source, coder.chroma);
     let lambda = Lambda::from_qindex(90, BitDepth::Eight).unwrap();
     let mut residual =
         SourceResidualCoder::new(&padded, 90, BitDepth::Eight, &coder.preset, lambda);
@@ -1508,8 +1499,7 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
         [hit_luma, vec![128; 128 * 64], vec![128; 128 * 64]],
     )
     .unwrap();
-    let padded_hit =
-        PaddedSource::new(&hit_frame, coder.chroma, mi_cols * 4 + sb, mi_rows * 4 + sb);
+    let padded_hit = install_source(syntax, &hit_frame, coder.chroma);
     let mut residual_hit =
         SourceResidualCoder::new(&padded_hit, 90, BitDepth::Eight, &coder.preset, lambda);
     let (hluma, hstride, hw, hh) = padded_hit.luma();
@@ -1554,8 +1544,7 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
         [noise_luma, vec![128; 128 * 64], vec![128; 128 * 64]],
     )
     .unwrap();
-    let padded_unique =
-        PaddedSource::new(&unique, coder.chroma, mi_cols * 4 + sb, mi_rows * 4 + sb);
+    let padded_unique = install_source(syntax, &unique, coder.chroma);
     let mut residual_unique =
         SourceResidualCoder::new(&padded_unique, 90, BitDepth::Eight, &coder.preset, lambda);
     let (uluma, ustride, uw, uh) = padded_unique.luma();
@@ -1806,14 +1795,14 @@ fn ac_energy_loss_charges_lost_texture() {
             .iter()
             .map(|&s| u64::from(s.abs_diff(mean)).pow(2))
             .sum();
-        let full = ac_energy_loss((&source, w), &flat, dims, 100);
+        let full = ac_energy_loss((&source, w), (&flat, w), dims, 100);
         assert!(
             full > sse * 2 / 3 && full < sse * 3 / 2,
             "{w}x{h}: {full} vs {sse}"
         );
-        assert_eq!(ac_energy_loss((&source, w), &flat, dims, 50), full / 2);
-        assert_eq!(ac_energy_loss((&source, w), &source, dims, 100), 0);
-        assert_eq!(ac_energy_loss((&source, w), &flat, dims, 0), 0);
+        assert_eq!(ac_energy_loss((&source, w), (&flat, w), dims, 50), full / 2);
+        assert_eq!(ac_energy_loss((&source, w), (&source, w), dims, 100), 0);
+        assert_eq!(ac_energy_loss((&source, w), (&flat, w), dims, 0), 0);
     }
 }
 
@@ -1930,8 +1919,8 @@ fn avm_decodes_chroma_lambda_frames_like_splot() {
 fn tx_eob_skip_skips_zero_and_dc_blocks_and_is_thread_deterministic() {
     let params_for = |skip: u8, keep: u8, tcq_type_trellis: bool| -> &'static PresetParams {
         Box::leak(Box::new(PresetParams {
-            tx_type_depth: 3,
-            tx_type_model_keep: keep,
+            tx_type_depth: Levels::all(3),
+            tx_type_model_keep: Levels::all(keep),
             tx_partition_search: Levels::all(true),
             tcq_type_trellis,
             tx_eob_skip: skip,
@@ -2061,8 +2050,8 @@ fn avm_decodes_tx_eob_skip_frames_like_splot() {
     };
     for level in [1u8, 2] {
         let params: &'static PresetParams = Box::leak(Box::new(PresetParams {
-            tx_type_depth: 3,
-            tx_type_model_keep: 2,
+            tx_type_depth: Levels::all(3),
+            tx_type_model_keep: Levels::all(2),
             tx_eob_skip: level,
             ..*crate::test_support::tool_row(9)
         }));

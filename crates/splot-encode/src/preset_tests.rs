@@ -3,6 +3,7 @@
 
 use proptest::prelude::*;
 
+use super::LeafRefine::Off;
 use super::*;
 use crate::{Config, Encoder, SourceFrame};
 
@@ -12,15 +13,16 @@ fn at_most<T: PartialOrd + Copy>(fast: &Levels<T>, slow: &Levels<T>) -> bool {
 }
 
 /// Fields without an assertion here have measured rows that are not monotone:
-/// `min_block_log2`, `pd_window`, `subpel_depth`, `eighth_pel_max_qindex`,
-/// `inter_ddt`, `mvd_tools`, `mv_traj`, `drl_reorder_always` and
-/// `tpl_pyramid`. A slower row may omit `leaf_refine` where `fast_md` is `0`:
-/// after a full leaf search the refinement gains nothing.
+/// `pd_window`, `subpel_depth`, `eighth_pel_max_qindex`, `inter_ddt`,
+/// `mvd_tools`, `mv_traj`, `drl_reorder_always` and `tpl_pyramid`. A slower
+/// row may omit `leaf_refine` where `fast_md` is `0`: after a full leaf search
+/// the refinement gains nothing.
 #[test]
 fn every_field_is_monotone_from_slow_to_fast() {
     for pair in PRESETS.windows(2) {
         let (slow, fast) = (&pair[0], &pair[1]);
         assert!(fast.max_block_log2 <= slow.max_block_log2);
+        assert!(at_most(&slow.min_block_log2, &fast.min_block_log2));
         assert!(
             fast.min_block_log2
                 .values()
@@ -32,7 +34,8 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(at_most(&slow.chroma_fast, &fast.chroma_fast));
         let (refined, full) = (slow.leaf_refine.values(), slow.fast_md.values());
         assert!(
-            (0..refined.len()).all(|i| !fast.leaf_refine.values()[i] || refined[i] || full[i] == 0)
+            (0..refined.len())
+                .all(|i| fast.leaf_refine.values()[i] == Off || refined[i] != Off || full[i] == 0)
         );
         assert!(at_most(&slow.estimate_residual, &fast.estimate_residual));
         assert!(fast.reference_layers <= slow.reference_layers);
@@ -56,15 +59,19 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(fast.tcq_type_trellis <= slow.tcq_type_trellis);
         assert!(fast.tcq_search_trellis || !fast.tcq_type_trellis);
         assert!(fast.rdoq || !fast.rdoq_every_type);
-        assert!(fast.full_trials <= slow.full_trials);
-        let type_work = |p: &PresetParams| {
-            let offered = crate::tx_choice::tx_type_candidates(p);
-            match p.tx_type_model_keep {
+        assert!(at_most(&fast.full_trials, &slow.full_trials));
+        let type_work = |p: &PresetParams, context| {
+            let offered = crate::tx_choice::tx_type_candidates(p, context);
+            match p.tx_type_model_keep.at(context) {
                 0 => 3 * offered,
                 keep => offered + 3 * offered.min(usize::from(keep)),
             }
         };
-        assert!(type_work(fast) <= type_work(slow));
+        assert!(
+            PresetContext::ALL
+                .iter()
+                .all(|&at| type_work(fast, at) <= type_work(slow, at))
+        );
         assert!(fast.tx_eob_skip >= slow.tx_eob_skip);
         assert!(at_most(
             &fast.tx_partition_search,
@@ -288,6 +295,7 @@ fn set_overrides_one_field() -> core::result::Result<(), PresetError> {
     params.set("hme_ref_prune", "4")?;
     params.set("skip_early_breakout", "0,2,4,8")?;
     params.set("fast_md", "0,1,2,2")?;
+    params.set("leaf_refine", "1,true,2,false")?;
     params.set("tpl_pyramid", "2")?;
     let expected = PresetParams {
         gdf_candidates: 4,
@@ -303,6 +311,7 @@ fn set_overrides_one_field() -> core::result::Result<(), PresetError> {
         hme_ref_prune: 4,
         skip_early_breakout: Levels::by_frame([0, 2, 4, 8]),
         fast_md: Levels::by_frame([0, 1, 2, 2]),
+        leaf_refine: Levels::by_frame([LeafRefine::All, LeafRefine::All, LeafRefine::Splits, Off]),
         tpl_pyramid: 2,
         ..PRESETS[6]
     };
@@ -343,6 +352,7 @@ fn set_rejects_unknown_fields_and_bad_values() {
         ("motion_range", "65536"),
         ("rdoq", "2"),
         ("full_trials", "true"),
+        ("leaf_refine", "3"),
         ("rdoq", "yes"),
         ("tcq", "base"),
         ("tcq", "1,1"),

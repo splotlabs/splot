@@ -294,10 +294,10 @@ fn check_samples<T: ReconSample>(samples: &[T], plane: usize, max: u16) -> Resul
 }
 
 /// The visible samples of each plane, packed like [`SourceFrame`] planes.
-pub(crate) fn visible_planes<T: ReconSample>(frame: &DecodedFrame<T>) -> [Vec<u16>; 3] {
+pub(crate) fn visible_planes<T: ReconSample>(frame: &DecodedFrame<T>) -> [Vec<T>; 3] {
     [PlaneId::Y, PlaneId::U, PlaneId::V].map(|id| {
         let rows = frame.plane(id).into_iter().flat_map(Plane::visible_rows);
-        rows.flatten().map(|sample| sample.to_u16()).collect()
+        rows.flatten().copied().collect()
     })
 }
 

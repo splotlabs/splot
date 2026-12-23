@@ -131,7 +131,7 @@ impl IntraTileSyntax {
             .map_err(rule("warp prediction rect"))?;
         let outside = |_| EncoderSyntaxError::Unsupported("a warp leaf outside the frame");
         let size = self
-            .recon
+            .samples
             .workspace
             .plane(PlaneId::Y)
             .map_err(rule("warp prediction plane"))?
@@ -146,11 +146,11 @@ impl IntraTileSyntax {
         ))?;
         state
             .tile
-            .predict_warp_luma(self.backend, warp, &mut self.recon.workspace)
+            .predict_warp_luma(self.backend, warp, &mut self.samples.workspace)
             .map_err(rule("warp prediction"))?;
         out.clear();
         for row in self
-            .recon
+            .samples
             .workspace
             .rect_rows(PlaneId::Y, rect)
             .map_err(outside)?

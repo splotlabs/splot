@@ -61,7 +61,7 @@ pub mod reconstruct;
 
 pub(crate) use cctx::add_cctx_pair_residual_in_place_with;
 #[cfg(test)]
-pub(crate) use cctx::reconstruct_cctx_pair_with;
+pub(crate) use cctx::cctx_pair_residuals_with;
 pub use luma_transform_partition::{LumaTransformPartitionContext, LumaTransformPartitionUnits};
 pub(crate) use reconstruct::{BlockTarget, add_coeff_block_residual_with};
 

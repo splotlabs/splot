@@ -24,8 +24,8 @@ use splot_parallel::WorkerPool;
 use crate::encoder_syntax::SuperblockEdge;
 use crate::error::{Error, Result};
 use crate::intra_frame::coding;
-use crate::loop_filter::{CodedTile, FrameDecisions};
-use crate::tile_writer::{KeyFrameTileWriter, ResidualCoder, SuperblockDecision};
+use crate::loop_filter::{CodedTile, DecidedSuperblock, FrameDecisions};
+use crate::tile_writer::{KeyFrameTileWriter, ResidualCoder};
 
 /// The facade, coder and import position of one superblock row.
 struct Row<C> {
@@ -52,7 +52,7 @@ pub(crate) fn code_tile<C: ResidualCoder + Send>(
     writer: KeyFrameTileWriter,
     row_writer: impl Fn() -> Result<KeyFrameTileWriter> + Sync,
     coder: impl Fn() -> C + Sync,
-    search: impl Fn(&mut KeyFrameTileWriter, &mut C) -> Result<(SuperblockDecision, Option<u32>)> + Sync,
+    search: impl Fn(&mut KeyFrameTileWriter, &mut C) -> Result<DecidedSuperblock> + Sync,
 ) -> Result<CodedTile> {
     let (rows, cols) = writer.superblock_grid();
     let count = rows * cols;

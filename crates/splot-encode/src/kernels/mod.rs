@@ -108,15 +108,6 @@ fn load_as_u32<S: Simd, T: ReconSample>(simd: S, samples: &[T]) -> u32x8<S> {
 }
 
 /// The first eight `u16` samples of `samples` in `i32` lanes.
-#[expect(
-    clippy::inline_always,
-    reason = "a kernel calls it in its loop and its final group; out of line it loses the target features"
-)]
-#[inline(always)]
-fn load_u16_as_i32<S: Simd>(simd: S, samples: &[u16]) -> i32x8<S> {
-    load_as_u32(simd, samples).bitcast()
-}
-
 /// Packs fewer than 16 bytes into the top bytes of two little-endian `u64` words.
 #[expect(
     clippy::inline_always,
@@ -319,15 +310,6 @@ fn load_last_as_u32<S: Simd, T: ReconSample>(simd: S, row: &[T]) -> u32x8<S> {
 }
 
 /// Loads the final 8 `u16` values of `row` widened into `i32x8`.
-#[expect(
-    clippy::inline_always,
-    reason = "keeps the load in the caller's target-feature scope"
-)]
-#[inline(always)]
-fn load_last_u16_as_i32<S: Simd>(simd: S, row: &[u16]) -> i32x8<S> {
-    load_last_as_u32(simd, row).bitcast()
-}
-
 /// Loads the final 8 `u32` values of `row` in registers (zero-padded below when shorter).
 #[expect(
     clippy::inline_always,
@@ -336,16 +318,6 @@ fn load_last_u16_as_i32<S: Simd>(simd: S, row: &[u16]) -> i32x8<S> {
 #[inline(always)]
 fn load_last_u32x8<S: Simd>(simd: S, row: &[u32]) -> u32x8<S> {
     load_last_256::<_, u32x4<_>, _, _, 4, 8>(simd, row, |s| pack_top_32(s, |v| v))
-}
-
-/// Loads the final 4 `i32` values of `row` in registers (zero-padded below when shorter).
-#[expect(
-    clippy::inline_always,
-    reason = "keeps the load in the caller's target-feature scope"
-)]
-#[inline(always)]
-fn load_last_i32x4<S: Simd>(simd: S, row: &[i32]) -> i32x4<S> {
-    load_last_128(simd, row, |s| pack_top_32(s, |v| v as u32))
 }
 
 /// Loads the final 8 `i32` values of `row` in registers (zero-padded below when shorter).
@@ -738,6 +710,18 @@ define_encoder_kernels! {
     /// Sum of squared differences of the first `min(a.len(), b.len())` samples.
     fn sse_row<A, B>(a: &[A], b: &[B]) -> u64 => (distortion::sse_row_scalar, distortion::sse_row_simd);
 
+    /// Sum of squared differences between `src` and `pred + residual`, limited
+    /// to `0..=max`, over the top left `visible` samples of a block of `dims`
+    /// with at most 32,768 samples. `residual` is row-major.
+    fn residual_sse<A, B>(
+        src: (&[A], usize),
+        pred: (&[B], usize),
+        residual: &[i32],
+        dims: BlockDims,
+        visible: (usize, usize),
+        max: u16,
+    ) -> u64 => (distortion::residual_sse_scalar, distortion::residual_sse_simd);
+
     /// Sum of absolute unnormalized Hadamard-transformed differences, so a flat
     /// difference gives the SAD. Blocks with both sides at least 8 use 8x8
     /// tiles; other blocks use 4x4 tiles.
@@ -1021,7 +1005,6 @@ mod tail_tests {
                 assert_eq!(<[u16; 8]>::from(load_last_u16x8(simd, &u16s[..len])), expected(&u16s[..len]));
                 assert_eq!(<[u32; 8]>::from(load_last_u32x8(simd, &u32s[..len])), expected(&u32s[..len]));
                 assert_eq!(<[i32; 8]>::from(load_last_i32x8(simd, &i32s[..len])), expected(&i32s[..len]));
-                assert_eq!(<[i32; 4]>::from(load_last_i32x4(simd, &i32s[..len])), expected(&i32s[..len]));
             }
             for len in 0..8 {
                 let mut want_bytes = [0u8; 8];

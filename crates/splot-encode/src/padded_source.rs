@@ -1,25 +1,41 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Edge-replicated source planes and block distortion helpers shared across
-//! frame coding, mode decision, motion search, and palette search.
+//! Edge-replicated source planes shared across frame coding, mode decision,
+//! motion search, and palette search.
 
-use crate::encoder_syntax::{TransformBlock, tx_log2};
+use crate::encoder_syntax::{IntraTileSyntax, TransformBlock};
 use crate::frame::{SourceFrame, SourcePlanes};
+use crate::hme::Plane;
 use crate::kernels::{BlockDims, kernels};
 use crate::tile_writer::TileWriterError;
 use splot_recon::{PixelFormat, PlaneSize, PlaneSlice, ReconSample};
+use std::sync::Arc;
 
 /// Source planes extended by edge replication to cover every coded block;
 /// the chroma planes of a monochrome source stay empty.
 pub(crate) struct PaddedSource {
-    planes: [Vec<u16>; 3],
-    strides: [usize; 3],
+    planes: [Arc<Plane<u16>>; 3],
     visible: [Option<PlaneSize>; 3],
     subsampling: (u8, u8),
 }
 
 impl PaddedSource {
+    /// `source` extended over every superblock that starts in the frame of `syntax`.
+    pub(crate) fn for_tile(
+        source: &SourceFrame,
+        format: PixelFormat,
+        syntax: &IntraTileSyntax,
+    ) -> Arc<Self> {
+        let ((rows, cols), sb4) = (syntax.mi_dimensions(), syntax.superblock_size4());
+        Arc::new(Self::new(
+            source,
+            format,
+            (cols + sb4) * 4,
+            (rows + sb4) * 4,
+        ))
+    }
+
     pub(crate) fn new(
         source: &SourceFrame,
         format: PixelFormat,
@@ -28,20 +44,13 @@ impl PaddedSource {
     ) -> Self {
         let sizes = source.plane_sizes();
         let (sub_x, sub_y) = (format.subsampling_x(), format.subsampling_y());
-        let (sub_x_u, sub_y_u) = (usize::from(sub_x), usize::from(sub_y));
-        let strides = [
-            width,
-            width.div_ceil(1 << sub_x_u),
-            width.div_ceil(1 << sub_x_u),
-        ];
-        let heights = [height, height.div_ceil(1 << sub_y_u)];
-        let extents = core::array::from_fn(|plane| (strides[plane], heights[plane.min(1)]));
+        let chroma = (width.div_ceil(1 << sub_x), height.div_ceil(1 << sub_y));
+        let extents = [(width, height), chroma, chroma];
         Self {
             planes: match source.planes() {
                 SourcePlanes::Eight(planes) => padded(source.views(planes), extents),
                 SourcePlanes::Ten(planes) => padded(source.views(planes), extents),
             },
-            strides,
             visible: core::array::from_fn(|p| sizes.get(p).copied()),
             subsampling: (sub_x, sub_y),
         }
@@ -52,13 +61,13 @@ impl PaddedSource {
         self.subsampling
     }
 
-    /// The view of each plane the source has.
+    /// The view of each plane the source has. Its samples include the padding.
     pub(crate) fn views(&self) -> [Option<PlaneSlice<'_>>; 3] {
         core::array::from_fn(|p| {
             let size = self.visible[p]?;
             PlaneSlice::from_strided(
-                &self.planes[p],
-                self.strides[p],
+                self.planes[p].samples(),
+                self.planes[p].stride,
                 size.width(),
                 size.height(),
             )
@@ -68,19 +77,18 @@ impl PaddedSource {
 
     /// The luma plane, its stride, and its padded `(width, height)`.
     pub(crate) fn luma(&self) -> (&[u16], usize, usize, usize) {
-        let stride = self.strides[0];
-        (
-            &self.planes[0],
-            stride,
-            stride,
-            self.planes[0].len() / stride,
-        )
+        let y = &self.planes[0];
+        (y.samples(), y.stride, y.width, y.height)
+    }
+
+    pub(crate) fn shared_luma(&self) -> Arc<Plane<u16>> {
+        Arc::clone(&self.planes[0])
     }
 
     /// The source samples at the top-left of `tx` and their stride.
     pub(crate) fn at(&self, tx: &TransformBlock) -> (&[u16], usize) {
-        let stride = self.strides[tx.plane];
-        (&self.planes[tx.plane][tx.y * stride + tx.x..], stride)
+        let plane = &self.planes[tx.plane];
+        (&plane.samples()[tx.y * plane.stride + tx.x..], plane.stride)
     }
 
     /// The visible luma width and height.
@@ -90,86 +98,17 @@ impl PaddedSource {
             .ok_or(TileWriterError::Unsupported("plane index"))
     }
 
-    /// SATD between the source and the row-major `prediction` of `tx`.
-    pub(crate) fn satd(
+    /// The part of the `w x h` samples of `tx` that the source shows.
+    pub(crate) fn visible_part(
         &self,
         tx: &TransformBlock,
-        prediction: &[u16],
-    ) -> core::result::Result<u64, TileWriterError> {
-        let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
-        let (source, stride) = self.at(tx);
-        Ok(kernels().satd(
-            source,
-            stride,
-            prediction,
-            1 << log2_w,
-            BlockDims::new(1 << log2_w, 1 << log2_h).map_err(TileWriterError::Kernel)?,
+        (w, h): (usize, usize),
+    ) -> Option<(usize, usize)> {
+        let size = self.visible.get(tx.plane).copied().flatten()?;
+        Some((
+            w.min(size.width().saturating_sub(tx.x)),
+            h.min(size.height().saturating_sub(tx.y)),
         ))
-    }
-
-    /// Squared error between the source and the row-major `recon` of `tx`
-    /// over the visible samples.
-    pub(crate) fn sse(
-        &self,
-        tx: &TransformBlock,
-        recon: &[u16],
-    ) -> core::result::Result<u64, TileWriterError> {
-        let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
-        let (w, h) = (1usize << log2_w, 1usize << log2_h);
-        let size = self
-            .visible
-            .get(tx.plane)
-            .copied()
-            .flatten()
-            .ok_or(TileWriterError::Unsupported("plane index"))?;
-        let visible_w = w.min(size.width().saturating_sub(tx.x));
-        let visible_h = h.min(size.height().saturating_sub(tx.y));
-        let (source, stride) = self.at(tx);
-        if visible_w == w && visible_h == h {
-            return Ok(kernels().sse(
-                source,
-                stride,
-                recon,
-                w,
-                BlockDims::new(w, h).map_err(TileWriterError::Kernel)?,
-            ));
-        }
-        Ok(source
-            .chunks(stride)
-            .zip(recon.chunks(w))
-            .take(visible_h)
-            .map(|(src, rec)| kernels().sse_row(&src[..visible_w], &rec[..visible_w]))
-            .sum())
-    }
-
-    /// The AC-energy loss of the row-major `recon` of the fully visible block
-    /// `tx` in squared-error units at `psy_rd` percent: the AC energy is the
-    /// SATD against zero less the SAD (the Hadamard DC terms). White noise of
-    /// deviation `a` over `n` samples has about `6.4 * n * a` on 8x8 tiles
-    /// and half that on the 4x4 tiles of a block with a side under 8, which
-    /// the loss doubles, so 100% charges a flat recon of noise its own
-    /// squared error at every block shape. `0` for a block that crosses the
-    /// frame edge.
-    pub(crate) fn ac_loss(
-        &self,
-        tx: &TransformBlock,
-        recon: &[u16],
-        psy_rd: u8,
-    ) -> core::result::Result<u64, TileWriterError> {
-        let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
-        let (w, h) = (1usize << log2_w, 1usize << log2_h);
-        let size = self
-            .visible
-            .get(tx.plane)
-            .copied()
-            .flatten()
-            .ok_or(TileWriterError::Unsupported("plane index"))?;
-        if tx.x + w > size.width() || tx.y + h > size.height() {
-            return Ok(0);
-        }
-        let (source, stride) = self.at(tx);
-        let dims = BlockDims::new(w, h).map_err(TileWriterError::Kernel)?;
-        Ok(ac_energy_loss((source, stride), recon, dims, psy_rd))
     }
 }
 
@@ -178,10 +117,10 @@ impl PaddedSource {
 fn padded<T: ReconSample>(
     views: [Option<PlaneSlice<'_, T>>; 3],
     extents: [(usize, usize); 3],
-) -> [Vec<u16>; 3] {
+) -> [Arc<Plane<u16>>; 3] {
     core::array::from_fn(|plane| {
         let Some(view) = views[plane] else {
-            return Vec::new();
+            return Arc::new(Plane::packed(Vec::new(), 0, 0));
         };
         let (width, height) = extents[plane];
         let mut out = Vec::with_capacity(width * height);
@@ -190,25 +129,30 @@ fn padded<T: ReconSample>(
             out.extend(row.iter().map(|sample| sample.to_u16()));
             out.resize(out.len() + width - row.len(), row[row.len() - 1].to_u16());
         }
-        out
+        Arc::new(Plane::packed(out, width, height))
     })
 }
 
-/// [`PaddedSource::ac_loss`] of the strided `source` block and the row-major
-/// `recon` of `dims` (sides at most 64).
+/// The AC-energy loss of the strided `recon` against the strided `source`,
+/// blocks of `dims` with sides at most 64, in squared-error units at `psy_rd`
+/// percent: the AC energy is the SATD against zero less the SAD (the Hadamard
+/// DC terms). White noise of deviation `a` over `n` samples has about
+/// `6.4 * n * a` on 8x8 tiles and half that on the 4x4 tiles of a block with a
+/// side under 8, which the loss doubles, so 100% charges a flat recon of noise
+/// its own squared error at every block shape.
 pub(crate) fn ac_energy_loss(
-    (source, stride): (&[u16], usize),
-    recon: &[u16],
+    source: (&[u16], usize),
+    recon: (&[u16], usize),
     dims: BlockDims,
     psy_rd: u8,
 ) -> u64 {
     const ZERO: [u16; 64 * 64] = [0; 64 * 64];
     let w = dims.width();
-    let ac = |block: &[u16], stride: usize| {
+    let ac = |(block, stride): (&[u16], usize)| {
         let satd = kernels().satd(block, stride, &ZERO, w, dims);
         satd.saturating_sub(u64::from(kernels().sad(block, stride, &ZERO, w, dims)))
     };
     let tile_gain = if w.min(dims.height()) < 8 { 2 } else { 1 };
-    let loss = ac(source, stride).abs_diff(ac(recon, w)) * tile_gain;
+    let loss = ac(source).abs_diff(ac(recon)) * tile_gain;
     u64::from(psy_rd) * loss * loss / (41 * (w * dims.height()) as u64 * 100)
 }
