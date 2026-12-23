@@ -568,6 +568,22 @@ fn moving_cell_of_a_still_page_splits_from_it() {
     assert!(bytes < 40, "{bytes} bytes");
 }
 
+/// A key frame codes a gradient of few levels with transforms: a palette is
+/// exact there, but its map costs much more.
+#[test]
+fn gradient_of_few_levels_does_not_take_a_palette() {
+    let config = config(128, 128, BitDepth::Eight, 9, 100);
+    let mut coder =
+        IntraFrameCoder::with_preset(&config, &crate::preset::SCREEN_PRESETS[10]).unwrap();
+    let luma = (0..128 * 128).map(|at| 100 + (at % 128 + at / 128) as u16 / 8);
+    let chroma = vec![128; 64 * 64];
+    let source = SourceFrame::new(&config, 0, [luma.collect(), chroma.clone(), chroma]).unwrap();
+    let plan = crate::gop::plan(0, config.keyint);
+    let coded = coder.encode_frame(&source, &plan, 100).unwrap();
+    let bytes = coded.temporal_unit.len();
+    assert!(bytes < 200, "{bytes} bytes");
+}
+
 /// Frame `index` of a 24x16 glyph tile repeated over the frame, panning by
 /// `(4, 2)` luma samples per frame, on flat chroma.
 pub(super) fn tiled_text(config: &Config, index: u32) -> SourceFrame {
