@@ -6,6 +6,8 @@
 //! The decoder's kernels write every prediction into the reconstruction, so a
 //! [`TransformBlock`] names it there and the block operations read it in place.
 
+mod inter;
+
 use std::hash::{Hash as _, Hasher};
 use std::sync::Arc;
 
@@ -355,6 +357,28 @@ mod tests {
                     let loss = ac_energy_loss((&source, w), (&recon, w), size, 60);
                     assert_eq!(tile.copy(&tx).unwrap(), recon, "{tx:?}");
                     assert_eq!(tile.block_sse(&tx).unwrap(), sse(&recon), "{tx:?}");
+                    if w.min(h) >= 8 {
+                        let mut quadrants = [0; 4];
+                        for (i, (a, b)) in source.iter().zip(&recon).enumerate() {
+                            let at = usize::from(i % w >= w / 2) + 2 * usize::from(i / w >= h / 2);
+                            quadrants[at] += u64::from(a.abs_diff(*b)).pow(2);
+                        }
+                        assert_eq!(tile.quadrant_sse(&tx).unwrap(), quadrants, "{tx:?}");
+                        let mut units = Vec::new();
+                        tile.unit_satds(&tx, |at, satd| units.push((at, satd)))
+                            .unwrap();
+                        let expected = (0..w * h / 64).map(|i| {
+                            let (dx, dy) = (i % (w / 8) * 8, i / (w / 8) * 8);
+                            let [a, b] = [&source, &recon].map(|block| &block[dy * w + dx..]);
+                            let satd = ScalarKernels.satd(a, w, b, w, BlockDims::SQUARE_8);
+                            ((x + dx, y + dy), satd)
+                        });
+                        assert!(units.into_iter().eq(expected), "{tx:?}");
+                    }
+                    if p == 0 && x + w <= width && y + h <= height {
+                        let satd = tile.block_satd(&tx).unwrap();
+                        assert_eq!(tile.luma_satd((x, y, w, h)).unwrap(), satd, "{tx:?}");
+                    }
                     assert_eq!(
                         tile.block_satd(&tx).unwrap(),
                         ScalarKernels.satd(&source, w, &recon, w, size),

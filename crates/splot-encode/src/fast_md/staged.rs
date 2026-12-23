@@ -18,7 +18,9 @@ use crate::encoder_syntax::{
 };
 use crate::intra_frame::SourceResidualCoder;
 use crate::kernels::{BlockDims, kernels};
-use crate::mode_decision::{blend_cost, codable, inverse_cost, mask_can_beat};
+use crate::mode_decision::{
+    blend_cost, codable, inverse_cost, luma_prediction_satd, mask_can_beat,
+};
 use crate::motion_search::MotionSearch;
 use crate::preset::FrameKind;
 use crate::rd::coeff_rate::RateSink;
@@ -252,22 +254,6 @@ fn price_inter_bits(
         Some(()) => sink.bits,
         None => Bits::whole(fallback_bits),
     })
-}
-
-#[inline(never)]
-fn luma_pred_satd(
-    syntax: &mut IntraTileSyntax,
-    leaf: &LeafBlock,
-    pred: InterPrediction,
-) -> crate::tile_writer::Result<Option<u64>> {
-    let Some(blocks) = codable(syntax.luma_prediction(leaf, pred).map_err(Into::into))? else {
-        return Ok(None);
-    };
-    let mut satd = 0u64;
-    for tx in &blocks {
-        satd += syntax.samples.block_satd(tx)?;
-    }
-    Ok(Some(satd))
 }
 
 #[allow(clippy::too_many_arguments, reason = "borrows the state in parts")]
@@ -532,7 +518,7 @@ fn inter_shortlist(
                 .map_or(modes.mv, |(m, _)| m);
             let warps = crate::warp::search(syntax, motion, leaf, (rf, warp_mv, raw_cost), 1)?;
             if let Some(&(_, wpred)) = warps.first()
-                && let Some(satd) = luma_pred_satd(syntax, leaf, wpred)?
+                && let Some(satd) = luma_prediction_satd(syntax, leaf, wpred)?
             {
                 Slots::push_inter(
                     &mut slots.best_new,
@@ -565,7 +551,7 @@ fn inter_shortlist(
                     continue;
                 }
                 let pred = InterPrediction::Single(cand_modes);
-                if let Some(satd) = luma_pred_satd(syntax, leaf, pred)? {
+                if let Some(satd) = luma_prediction_satd(syntax, leaf, pred)? {
                     Slots::push_inter(
                         &mut slots.best_new,
                         Some(&mut slots.second_new),
@@ -726,7 +712,7 @@ fn inter_shortlist(
                             cand: CompoundModes|
              -> crate::tile_writer::Result<()> {
                 let pred = InterPrediction::Compound(cand);
-                if let Some(satd) = luma_pred_satd(syntax, leaf, pred)? {
+                if let Some(satd) = luma_prediction_satd(syntax, leaf, pred)? {
                     Slots::push_inter(
                         &mut slots.best_comp,
                         None,

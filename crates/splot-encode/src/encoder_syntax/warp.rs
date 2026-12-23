@@ -6,8 +6,6 @@
 //! § 5.20.7.14, § 5.20.7.7). The decoder's § 7.12 warp stack and § 7.13.3
 //! derivations build every model; the encoder only names the choice.
 
-use splot_recon::{PlaneId, PlaneRect};
-
 use crate::symbol_encoder::SymbolSink;
 
 use super::encoder_leaf::{EncoderMotion, EncoderWarpMotion, EncoderWarpSource, PlacedWarp};
@@ -113,51 +111,30 @@ impl IntraTileSyntax {
             .map_err(rule("warp motion"))
     }
 
-    /// Writes into `out` the decoder's row-major luma prediction of `warp`, a
-    /// [`Self::warp_trial`] at `leaf`. It overwrites the leaf's luma samples
-    /// and drops the planned leaf.
+    /// The luma SATD of the decoder's prediction of `warp`, a
+    /// [`Self::warp_trial`] at `leaf`. The prediction overwrites the leaf's
+    /// luma samples and drops the planned leaf.
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError`] for a leaf that leaves the frame storage.
-    pub(crate) fn warp_prediction(
-        &mut self,
-        leaf: &LeafBlock,
-        warp: &PlacedWarp,
-        out: &mut Vec<u16>,
-    ) -> Result<()> {
+    pub(crate) fn warp_satd(&mut self, leaf: &LeafBlock, warp: &PlacedWarp) -> Result<u64> {
         self.clear_inter_plan();
         let (width, height) = leaf.dimensions()?;
-        let rect = PlaneRect::new(leaf.frontier.c * 4, leaf.frontier.r * 4, width, height)
-            .map_err(rule("warp prediction rect"))?;
-        let outside = |_| EncoderSyntaxError::Unsupported("a warp leaf outside the frame");
-        let size = self
-            .samples
-            .workspace
-            .plane(PlaneId::Y)
-            .map_err(rule("warp prediction plane"))?
-            .storage_size();
-        if rect.x() + width > size.width() || rect.y() + height > size.height() {
+        let rect = (leaf.frontier.c * 4, leaf.frontier.r * 4, width, height);
+        if !self.samples.stores_luma(rect)? {
             return Err(EncoderSyntaxError::Unsupported(
                 "a warp leaf outside the frame",
             ));
         }
-        let state = self.inter.as_ref().ok_or(EncoderSyntaxError::Unsupported(
-            "inter syntax in an intra frame",
-        ))?;
-        state
+        self.inter
+            .as_ref()
+            .ok_or(EncoderSyntaxError::Unsupported(
+                "inter syntax in an intra frame",
+            ))?
             .tile
             .predict_warp_luma(self.backend, warp, &mut self.samples.workspace)
             .map_err(rule("warp prediction"))?;
-        out.clear();
-        for row in self
-            .samples
-            .workspace
-            .rect_rows(PlaneId::Y, rect)
-            .map_err(outside)?
-        {
-            out.extend_from_slice(row);
-        }
-        Ok(())
+        self.samples.luma_satd(rect)
     }
 
     /// Sends every symbol `warp` codes at `leaf` to `symbols`.

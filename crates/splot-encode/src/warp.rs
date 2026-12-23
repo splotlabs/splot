@@ -53,12 +53,10 @@ pub(crate) fn search(
         syntax,
         motion,
         leaf,
-        rect: crate::mode_decision::leaf_rect(leaf)?,
         found,
         scored: Vec::new(),
         bases: [None; WARP_CANDIDATES + 1],
         predictions: Vec::new(),
-        predicted: Vec::new(),
     };
     let base = WarpModes {
         ref_frame,
@@ -121,7 +119,6 @@ struct Scorer<'a, 'b> {
     syntax: &'a mut IntraTileSyntax,
     motion: &'b MotionSearch,
     leaf: &'b LeafBlock,
-    rect: (usize, usize, usize, usize),
     found: MotionVector,
     scored: Vec<(u64, WarpModes)>,
     /// The difference base of each `WARPMV` candidate, then the one every
@@ -129,8 +126,6 @@ struct Scorer<'a, 'b> {
     bases: [Option<MotionVector>; WARP_CANDIDATES + 1],
     /// The luma SATD of each predicted [`ResolvedWarp`].
     predictions: Vec<(ResolvedWarp, u64)>,
-    /// The luma prediction buffer, reused across candidates.
-    predicted: Vec<u16>,
 }
 
 impl Scorer<'_, '_> {
@@ -178,12 +173,7 @@ impl Scorer<'_, '_> {
         if let Some(&(_, satd)) = self.predictions.iter().find(|(seen, _)| *seen == model) {
             return Ok(satd + self.motion.bits_cost(sink.bits));
         }
-        self.syntax
-            .warp_prediction(self.leaf, &warp, &mut self.predicted)?;
-        let satd = self
-            .motion
-            .satd(self.rect, &self.predicted)
-            .map_err(|_| EncoderSyntaxError::Unsupported("a warp leaf outside the source"))?;
+        let satd = self.syntax.warp_satd(self.leaf, &warp)?;
         self.predictions.push((model, satd));
         Ok(satd + self.motion.bits_cost(sink.bits))
     }

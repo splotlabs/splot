@@ -25,7 +25,7 @@ use crate::coded_state::IntraCells;
 use crate::hme::FrameMotion;
 use crate::intra_frame::codable_children;
 use crate::intra_frame::{PaddedSource, SourceResidualCoder};
-use crate::kernels::{BlockDims, kernels};
+use crate::kernels::kernels;
 use crate::motion_search::MotionSearch;
 use crate::preset::PresetParams;
 use crate::rd::coeff_rate::RateSink;
@@ -1016,10 +1016,7 @@ impl<'a> TrialCoder<'a, '_> {
         let Some(tx) = blocks.iter().find(|tx| tx.fills_block) else {
             return Ok(choice);
         };
-        let samples = self.syntax.samples.copy(tx)?;
-        let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
-        let rect = (tx.x, tx.y, 1 << log2_w, 1 << log2_h);
-        let quadrants = quadrant_sse(self.coder.source, rect, &samples)?;
+        let quadrants = self.syntax.samples.quadrant_sse(tx)?;
         let total: u64 = quadrants.iter().sum();
         let max = quadrants.iter().copied().max().unwrap_or(0);
         if max * 64 <= total * u64::from(self.preset.inter_tx_split) {
@@ -1524,18 +1521,9 @@ impl<'a> TrialCoder<'a, '_> {
         let mut best = (u64::MAX, trial, 0, Bits::default());
         for &variant in &variants[..len] {
             let prediction = InterPrediction::Compound(variant);
-            let Some(blocks) = codable(
-                self.syntax
-                    .luma_prediction(leaf, prediction)
-                    .map_err(Into::into),
-            )?
-            else {
+            let Some(satd) = luma_prediction_satd(self.syntax, leaf, prediction)? else {
                 continue;
             };
-            let mut satd = 0;
-            for tx in &blocks {
-                satd += self.syntax.samples.block_satd(tx)?;
-            }
             let mut sink = RateSink::adapting();
             self.syntax.price_inter_modes(leaf, prediction, &mut sink)?;
             self.syntax
@@ -1732,28 +1720,6 @@ impl<'a> TrialCoder<'a, '_> {
     }
 }
 
-/// The squared error between the luma source and the row-major `prediction`
-/// of the luma rectangle `(x, y, w, h)` in each quadrant, in raster order.
-pub(crate) fn quadrant_sse(
-    source: &PaddedSource,
-    (x, y, w, h): (usize, usize, usize, usize),
-    prediction: &[u16],
-) -> Result<[u64; 4]> {
-    let (luma, stride, ..) = source.luma();
-    let dims = BlockDims::new(w / 2, h / 2).map_err(TileWriterError::Kernel)?;
-    let mut out = [0; 4];
-    for (index, sse) in out.iter_mut().enumerate() {
-        let (dx, dy) = (index % 2 * w / 2, index / 2 * h / 2);
-        let at = (y + dy) * stride + x + dx;
-        let (Some(source), Some(predicted)) = (luma.get(at..), prediction.get(dy * w + dx..))
-        else {
-            return Err(TileWriterError::Shape("quadrant outside the source"));
-        };
-        *sse = kernels().sse(source, stride, predicted, w, dims);
-    }
-    Ok(out)
-}
-
 /// The partition tree of the superblock at `root`, searched with `preset`
 /// at `lambda`, using [`select_first_pass_levels`] for PD0 guidance.
 pub(crate) fn two_pass_partition(
@@ -1848,6 +1814,20 @@ pub(crate) fn codable<T>(result: Result<T>) -> Result<Option<T>> {
         Err(TileWriterError::Syntax(EncoderSyntaxError::Unsupported(_))) => Ok(None),
         Err(error) => Err(error),
     }
+}
+
+/// The SATD of the decoder's luma prediction of `prediction` at `leaf`, `None`
+/// where the leaf cannot code it.
+pub(crate) fn luma_prediction_satd(
+    syntax: &mut IntraTileSyntax,
+    leaf: &LeafBlock,
+    prediction: InterPrediction,
+) -> Result<Option<u64>> {
+    let blocks = syntax.luma_prediction(leaf, prediction);
+    let Some(blocks) = codable(blocks.map_err(Into::into))? else {
+        return Ok(None);
+    };
+    Ok(Some(syntax.samples.blocks_satd(&blocks)?))
 }
 
 impl PartitionSearch for TrialCoder<'_, '_> {

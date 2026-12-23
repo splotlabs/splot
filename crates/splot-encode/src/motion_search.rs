@@ -1456,7 +1456,7 @@ impl MotionSearch {
     }
 
     /// SATD between the source luma of `block` and the row-major `predicted`.
-    pub(crate) fn satd(
+    fn satd(
         &self,
         (left, top, width, height): (usize, usize, usize, usize),
         predicted: &[u16],

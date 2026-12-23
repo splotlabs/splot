@@ -299,39 +299,3 @@ fn a_repeat_leaf_codes_its_searched_choice_or_searches_again() {
         Ok(())
     });
 }
-
-/// The quadrant errors of the SIMD `sse` kernel equal a scalar sum over
-/// asymmetric random samples, for square, wide and tall blocks.
-#[test]
-fn quadrant_sse_matches_a_scalar_sum() {
-    let config = config(80, 72, BitDepth::Ten, 6, 110);
-    let source = synthetic_frame(&config, 7);
-    let padded = PaddedSource::new(&source, config.chroma, 96, 80);
-    let (luma, stride, ..) = padded.luma();
-    let mut state = 0x9E37_79B9_u32;
-    for (x, y, w, h) in [
-        (8, 4, 64, 64),
-        (16, 8, 32, 8),
-        (4, 0, 8, 64),
-        (12, 20, 16, 32),
-    ] {
-        let prediction: Vec<u16> = (0..w * h)
-            .map(|i| {
-                state ^= state << 13;
-                state ^= state >> 17;
-                state ^= state << 5;
-                ((state >> 8) as usize % 1024 + i % 7) as u16
-            })
-            .collect();
-        let got = crate::mode_decision::quadrant_sse(&padded, (x, y, w, h), &prediction).unwrap();
-        let mut want = [0u64; 4];
-        for row in 0..h {
-            for col in 0..w {
-                let quadrant = usize::from(col >= w / 2) + 2 * usize::from(row >= h / 2);
-                let diff = luma[(y + row) * stride + x + col].abs_diff(prediction[row * w + col]);
-                want[quadrant] += u64::from(diff).pow(2);
-            }
-        }
-        assert_eq!(got, want, "{w}x{h} at ({x}, {y})");
-    }
-}
