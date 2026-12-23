@@ -4,11 +4,13 @@
 //! Inter secondary transforms and DDT kernels (§ 5.20.8.2, § 7.15.3,
 //! § 7.15.4 `get_transform_1d_type`).
 
-use super::large_inter::{in_first_inter_frame, preset6};
+use super::large_inter::{in_first_inter_frame, preset6, single};
 use super::mvpred::top_left;
 use super::*;
 use crate::encoder_syntax::{IntraModes, Ist};
 use crate::preset::PresetParams;
+use crate::rd::coeff_rate::RateSink;
+use crate::tile_writer::Walk;
 
 /// Preset 6 with `inter_ist` and `inter_ddt`.
 fn with_tools(inter_ist: bool, inter_ddt: bool) -> &'static PresetParams {
@@ -55,6 +57,68 @@ fn inter_luma_blocks_code_ist_as_the_decoder_reads_it() {
         }
         Ok(())
     });
+}
+
+/// Codes every luma block with one secondary transform.
+struct FixedIst<'a, 'b>(&'a mut SourceResidualCoder<'b>, Ist);
+
+impl ResidualCoder for FixedIst<'_, '_> {
+    fn palette_map(
+        &mut self,
+        leaf: &crate::encoder_syntax::LeafBlock,
+        palette: &crate::encoder_syntax::Palette,
+    ) -> core::result::Result<&[u8], TileWriterError> {
+        self.0.palette_map(leaf, palette)
+    }
+
+    fn code(
+        &mut self,
+        syntax: &mut IntraTileSyntax,
+        tx: &TransformBlock,
+        prediction: &[u16],
+    ) -> core::result::Result<TransformDecision, TileWriterError> {
+        self.0.code(syntax, tx, prediction)
+    }
+
+    fn code_luma(
+        &mut self,
+        syntax: &mut IntraTileSyntax,
+        tx: &TransformBlock,
+        prediction: &[u16],
+        _: &[TxType],
+    ) -> core::result::Result<TransformDecision, TileWriterError> {
+        let tx = TransformBlock { ist: self.1, ..*tx };
+        self.0.code(syntax, &tx, prediction)
+    }
+}
+
+/// The writer codes and reconstructs an inter luma block with the secondary
+/// transform of its levels.
+#[test]
+fn the_writer_keeps_the_secondary_transform_of_an_inter_block() {
+    let config = config(136, 136, BitDepth::Eight, 6, 110);
+    in_first_inter_frame(
+        &config,
+        with_tools(true, false),
+        |syntax, root, residual| {
+            let leaf = syntax.leaf(top_left(syntax, root, 32))?;
+            let mv = MotionVector { row: 80, col: 80 };
+            let choice = LeafChoice::inter(single(InterMode::New, mv));
+            let ist = Ist {
+                sec_tx_type: 1,
+                set: 0,
+            };
+            let mut sink = RateSink::adapting();
+            let blocks = Walk::trial(syntax, &mut sink).write_leaf(
+                &leaf,
+                choice,
+                &mut FixedIst(residual, ist),
+                0..3,
+            )?;
+            assert_eq!(blocks[0].ist, ist);
+            Ok(())
+        },
+    );
 }
 
 /// With inter IST, and with DDT, panning streams of 4:2:0 10-bit and 4:4:4

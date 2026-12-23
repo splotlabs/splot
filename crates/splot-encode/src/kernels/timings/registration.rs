@@ -310,7 +310,6 @@ fn distortion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) {
         let fields = format!(
             r#""shape":[{width},{height}],"strides":[{stride},{stride}],"sample_bytes":2,"offsets":[{offset},{offset}],"blocks_per_call":1,"pixels_per_call":{pixels},"seeds":[1,7]"#
         );
-        let tile = distortion::satd_tile(dims);
         let workload = |op| {
             Workload::new(
                 depth,
@@ -320,20 +319,13 @@ fn distortion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) {
                 || fingerprint(input()),
             )
         };
-        distortion::register_sad(&workload("sad"), src, stride, pred, dims);
-        distortion::register_sse(&workload("sse"), src, stride, pred, dims);
-        workload("satd").entry(
-            if tile == 4 {
-                Implementation::from("encoder-satd-tile4")
-            } else if cfg!(target_arch = "x86_64") && matches!(build_backend(), "avx2" | "avx512") {
-                Implementation::new("encoder-satd-tile8", KernelSource::NativeSimd("avx2"))
-            } else {
-                "encoder-satd-tile8".into()
-            },
-            || (),
-            |()| ScalarKernels.satd(src, stride, pred, stride, dims),
-            |()| kernels().satd(black_box(src), stride, black_box(pred), stride, dims),
-        );
+        pair!(workload("sad"), "encoder-sad", || (), |kernel, ()| kernel
+            .sad(black_box(src), stride, black_box(pred), stride, dims));
+        pair!(workload("sse"), "encoder-sse", || (), |kernel, ()| kernel
+            .sse(black_box(src), stride, black_box(pred), stride, dims));
+        let satd = format!("encoder-satd-tile{}", distortion::satd_tile(dims));
+        pair!(workload("satd"), satd.as_str(), || (), |kernel, ()| kernel
+            .satd(black_box(src), stride, black_box(pred), stride, dims));
         let out = || vec![i32::MAX; pixels + 1];
         let residual = Workload::new(
             depth,
@@ -386,14 +378,7 @@ fn distortion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) {
             ),
             || fingerprint(src.iter().chain(pred).flat_map(|x| x.to_le_bytes())),
         );
-        let id = "encoder-sse-row";
-        let implementation =
-            if cfg!(target_arch = "x86_64") && matches!(build_backend(), "avx2" | "avx512") {
-                Implementation::new(id, KernelSource::NativeSimd("avx2"))
-            } else {
-                id.into()
-            };
-        pair!(case, implementation, || (), |kernel, ()| kernel
+        pair!(case, "encoder-sse-row", || (), |kernel, ()| kernel
             .sse_row(black_box(src), black_box(pred)));
     }
     let dims = BlockDims::new(8, 8).unwrap();
