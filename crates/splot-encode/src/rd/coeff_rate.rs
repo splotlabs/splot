@@ -13,7 +13,7 @@ use super::{
     Bits, fill_row_costs_n, row_costs, symbol_cost, symbol_cost_n, symbol_cost_zero_n, unary_cost,
 };
 use crate::kernels::rdoq::{BASE_SYMBOLS, BIT, BR_SYMBOLS, CoeffRates, LevelContext, RdoqBlock};
-use crate::tile_writer::coeffs::adjusted_log2;
+use crate::tile_writer::coeffs::{adjusted_log2, code_coeffs};
 use crate::tile_writer::{Result, TileWriterError};
 
 /// A [`SymbolSink`] that sums the rate of the syntax it receives.
@@ -112,9 +112,10 @@ pub(crate) fn block_rate(
     tx: &TransformBlock,
     levels: &[i32],
     eob_u_nonzero: bool,
+    eob: Option<usize>,
 ) -> Result<Bits> {
     let start = sink.bits;
-    match crate::tile_writer::coeffs::code_coeffs(syntax, sink, tx, levels, eob_u_nonzero) {
+    match code_coeffs(syntax, sink, tx, levels, eob_u_nonzero, eob, None) {
         Ok(_) => Ok(Bits(sink.bits.0 - start.0)),
         Err(TileWriterError::LevelOutOfRange(_)) => Ok(Bits::IMPOSSIBLE),
         Err(error) => Err(error),
