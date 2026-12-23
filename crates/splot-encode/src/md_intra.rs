@@ -308,7 +308,7 @@ impl TrialCoder<'_, '_> {
         if staged
             && !prev_estimate
             && self.preset.tcq_type_trellis
-            && self.preset.tx_type_depth >= 2
+            && self.preset.tx_type_depth.at(self.coder.context) >= 2
             && !self.syntax.dpcm_allowed()
         {
             self.estimate = true;
@@ -422,7 +422,7 @@ impl TrialCoder<'_, '_> {
                 && screen
                 && !prev_estimate
                 && self.preset.tcq_type_trellis
-                && self.preset.tx_type_depth >= 2
+                && self.preset.tx_type_depth.at(self.coder.context) >= 2
                 && !self.syntax.dpcm_allowed()
             {
                 self.estimate = true;

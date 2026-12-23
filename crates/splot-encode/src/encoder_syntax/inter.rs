@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 use crate::symbol_encoder::SymbolSink;
 use splot_core::headers::frame::{FrameHeaderCore, FrameType, ReferenceHeaderState};
-use splot_core::headers::sequence::SequenceHeader;
+use splot_core::headers::sequence::{CroppingWindow, SequenceHeader};
 use splot_core::span::ByteOffset;
 use splot_core::types::{EmbeddedLayerId, ObuType};
 use splot_recon::{
@@ -109,7 +109,8 @@ type SettledFrame = (
 );
 
 impl EncoderReferences {
-    /// An empty buffer with the reference slots of `seq`.
+    /// An empty buffer with the reference slots of `seq`. Its frames are whole
+    /// coded frames: only the output of a decoder has the cropping window.
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError`] for an incomplete sequence header.
@@ -120,8 +121,10 @@ impl EncoderReferences {
         let state = settled_state(&buffer, &[])?;
         let backend =
             crate::simd_backend().ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
+        let mut sequence = seq.clone();
+        sequence.general.cropping_window = CroppingWindow::default();
         Ok(Self {
-            sequence: seq.clone(),
+            sequence,
             buffer,
             frames: Vec::new(),
             state,

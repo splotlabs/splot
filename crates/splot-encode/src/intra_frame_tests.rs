@@ -417,7 +417,13 @@ fn parity_hiding_codes_the_frames_without_tcq() {
             parity_hiding: true,
             ..*crate::test_support::tool_row(6)
         }));
-        assert!(params.tx_type_model_keep > 0);
+        assert!(
+            params
+                .tx_type_model_keep
+                .values()
+                .iter()
+                .all(|&keep| keep > 0)
+        );
         let stream = |threads: usize| {
             let mut config = config(width, height, bit_depth, 6, 60);
             config.threads = splot_parallel::ThreadCount::from(threads);
@@ -498,8 +504,8 @@ fn tcq_streams_decode_to_the_encoder_recon_on_any_thread_count() {
 /// The p6 row with every offered luma type and `keep` exact type trials.
 fn type_model_params(keep: u8) -> &'static PresetParams {
     Box::leak(Box::new(PresetParams {
-        tx_type_depth: 8,
-        tx_type_model_keep: keep,
+        tx_type_depth: Levels::all(8),
+        tx_type_model_keep: Levels::all(keep),
         ..*crate::test_support::tool_row(6)
     }))
 }

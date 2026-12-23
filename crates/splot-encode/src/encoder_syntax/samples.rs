@@ -268,16 +268,28 @@ fn inside<'a>(
 
 /// The `w x h` samples of `tx` and their stride: in the frame, or in `clip`
 /// for a block that crosses the storage, with the last column and row repeated.
+#[inline]
 fn extended<'a>(
     workspace: &'a CurrentFrameWorkspace<u16>,
     clip: &'a mut Vec<u16>,
     tx: &TransformBlock,
     (w, h): Size,
 ) -> Result<Strided<'a>> {
-    let (samples, stride, (stored_w, stored_h)) = stored(workspace, tx, (w, h))?;
-    if (stored_w, stored_h) == (w, h) {
+    let (samples, stride, part) = stored(workspace, tx, (w, h))?;
+    if part == (w, h) {
         return Ok((samples, stride));
     }
+    repeat_edges((samples, stride), part, clip, (w, h))
+}
+
+/// The `stored_w x stored_h` samples in `clip`, repeated to `w x h`.
+#[cold]
+fn repeat_edges<'a>(
+    (samples, stride): Strided<'_>,
+    (stored_w, stored_h): Size,
+    clip: &'a mut Vec<u16>,
+    (w, h): Size,
+) -> Result<Strided<'a>> {
     if stored_w == 0 || stored_h == 0 {
         return Err(OUTSIDE);
     }
