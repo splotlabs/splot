@@ -754,23 +754,23 @@ fn inspect_frame_obu(
         ));
     }
 
-    let frame_w = core
-        .frame_size
-        .map_or(seq.general.max_frame_width.get(), |s| s.width);
-    let frame_h = core
-        .frame_size
-        .map_or(seq.general.max_frame_height.get(), |s| s.height);
     let oh_bits = seq.inter.order_hint_bits;
     let dependencies = seq.general.mlayer_dependency_map;
-    let ccso_luma_size_log2 = core.ccso_luma_size_log2(seq);
+    let facts = RefSlotFacts::from_header(
+        &core,
+        seq,
+        obu.header.embedded_layer_id,
+        obu.header.temporal_layer_id,
+        Some(ref_order),
+    );
     if let Some(tile_info) = core.tile_info.as_ref() {
         state.observed_max_tile_cols = state.observed_max_tile_cols.max(tile_info.tile_cols);
         state.observed_max_tiles = state
             .observed_max_tiles
             .max(tile_info.tile_cols.saturating_mul(tile_info.tile_rows));
     }
-    if core.frame_size.is_some() {
-        state.frame_dims = Some((frame_w, frame_h));
+    if let Some(size) = core.frame_size {
+        state.frame_dims = Some((size.width, size.height));
     }
 
     state.order_hint_bits.get_or_insert(oh_bits);
@@ -797,51 +797,10 @@ fn inspect_frame_obu(
     {
         ref_order.restrict_for_switch(obu.header.embedded_layer_id, dependencies.presence_map());
     }
-    let resolved_full_hint = if oh_bits == 0 {
-        Some(0)
-    } else {
-        core.order_hint
-    };
-    let immediate = core.immediate_output_frame.unwrap_or(false);
-    let implicit = core.implicit_output_frame.unwrap_or(false);
-    if let (
-        Some(lsb),
-        Some(full),
-        Some(refresh),
-        Some((base_q_idx, delta_q_u_ac, delta_q_v_ac)),
-        Some(frame_type),
-        Some(lr_frame_filter_class_counts),
-    ) = (
-        core.order_hint_lsb,
-        resolved_full_hint,
-        core.refresh_frame_flags,
-        ReferenceHeaderState::effective_quantizer(Some(ref_order), &core),
-        core.frame_type,
-        RefSlotFacts::lr_class_counts(core.lr_params.as_ref()),
-    ) {
-        let is_key_or_switch = is_key_or_switch(frame_type);
-        let (num_total_refs, saved_hints, saved_gm) = core.saved_global_motion_state();
-        let facts = RefSlotFacts {
-            order_hint: full,
-            order_hint_lsb: lsb,
-            width: frame_w,
-            height: frame_h,
-            base_q_idx,
-            delta_q_u_ac,
-            delta_q_v_ac,
-            implicit_output_frame: implicit,
-            immediate_output_frame: immediate,
-            frame_type,
-            long_term_id: core.long_term_id.and_then(|id| u32::try_from(id).ok()),
-            lr_frame_filter_class_counts,
-            ccso_planes: RefSlotFacts::saved_ccso_planes(core.ccso_params.as_ref()),
-            ccso_luma_size_log2,
-            mlayer_id: obu.header.embedded_layer_id.get(),
-            tlayer_id: obu.header.temporal_layer_id.get(),
-            num_total_refs,
-        };
+    if let (Some(facts), Some(refresh)) = (facts, core.refresh_frame_flags) {
+        let is_key_or_switch = is_key_or_switch(facts.frame_type);
         ref_order.apply_refresh(refresh, is_key_or_switch, facts);
-        ref_order.set_saved_gm(refresh, is_key_or_switch, saved_hints, saved_gm);
+        ref_order.set_saved_gm(refresh, is_key_or_switch, core.saved_global_motion_state());
         ref_order.note_open_loop_frame(
             obu.header.embedded_layer_id,
             obu_type,
@@ -861,7 +820,7 @@ fn inspect_frame_obu(
         )
     };
     if is_output {
-        state.output_hints.push((oh_bits, resolved_full_hint));
+        state.output_hints.push((oh_bits, core.order_hint));
     }
     Ok(())
 }

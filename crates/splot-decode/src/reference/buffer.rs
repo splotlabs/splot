@@ -87,11 +87,10 @@ impl RuntimeReferenceBuffer {
         pub fn update(&mut self, frame_index: usize, u: &FrameRefUpdate<'_>, is_key_or_switch: bool) => {
             let count = self.len();
             self.header.apply_refresh(u.refresh_frame_flags, is_key_or_switch, u.facts);
-            let id_gm = (IDENTITY_GLOBAL_MOTION.1, IDENTITY_GLOBAL_MOTION.2);
-            if self.motion_spare.is_some() && u.saved_gm != id_gm && let Some(mut spare) = self.motion_spare.take() && let Some(table) = Arc::get_mut(&mut spare) {
-                table.fill(id_gm); self.header.saved_gm = Some(spare);
+            if self.motion_spare.is_some() && u.saved_gm != IDENTITY_GLOBAL_MOTION && let Some(mut spare) = self.motion_spare.take() && let Some(table) = Arc::get_mut(&mut spare) {
+                table.fill(IDENTITY_GLOBAL_MOTION); self.header.saved_gm = Some(spare);
             }
-            self.header.set_saved_gm(u.refresh_frame_flags, is_key_or_switch, u.saved_gm.0, u.saved_gm.1);
+            self.header.set_saved_gm(u.refresh_frame_flags, is_key_or_switch, u.saved_gm);
             for slot in 0..count {
                 if (u.refresh_frame_flags >> slot) & 1 == 0 { continue; }
                 self.frame_index[slot] = Some(frame_index);

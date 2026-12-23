@@ -648,9 +648,9 @@ mod tests {
         ));
         let saved = [131_072, 65_536, 65_600, 256, -256, 65_600];
         let mut rs_saved = state_with_slot0(1, 1);
-        let mut saved_gm = IDENTITY_GLOBAL_MOTION.2;
+        let mut saved_gm = IDENTITY_GLOBAL_MOTION.1;
         saved_gm[0] = saved;
-        rs_saved.set_saved_gm(1, false, IDENTITY_GLOBAL_MOTION.1, saved_gm);
+        rs_saved.set_saved_gm(1, false, (IDENTITY_GLOBAL_MOTION.0, saved_gm));
         let gm = parse_with_state("10110000000000000000", &rs_saved).unwrap();
         assert_eq!(
             (
@@ -661,9 +661,9 @@ mod tests {
             (Some(0), GmType::RotZoom, saved)
         );
         let mut rs_bad = state_with_slot0(1, 1);
-        let mut hints = IDENTITY_GLOBAL_MOTION.1;
+        let mut hints = IDENTITY_GLOBAL_MOTION.0;
         hints[0] = u32::MAX;
-        rs_bad.set_saved_gm(1, false, hints, IDENTITY_GLOBAL_MOTION.2);
+        rs_bad.set_saved_gm(1, false, (hints, IDENTITY_GLOBAL_MOTION.1));
         assert!(matches!(
             parse_with_state("1", &rs_bad),
             Err(Error::InvalidGlobalMotion {
