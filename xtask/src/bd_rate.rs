@@ -90,7 +90,7 @@ pub(crate) fn run_bd_rate(root: &Path, options: &BdRateOptions) -> Result<()> {
         curves.push(points);
     }
     let rate = bd_rate(&curves[1], &curves[0])
-        .context("the two curves share no PSNR range; widen the QPs")?;
+        .context("Use four distinct PSNR values on each curve and a common PSNR interval.")?;
     println!("BD-rate splot vs anchor (luma): {rate:+.2}%");
     Ok(())
 }
@@ -241,21 +241,20 @@ fn bd_rate(anchor: &[(f64, f64)], test: &[(f64, f64)]) -> Option<f64> {
     if hi <= lo {
         return None;
     }
-    let integral = |pts: &[(f64, f64)]| -> Option<f64> {
-        let c = cubic_fit(pts)?;
-        let anti = |x: f64| {
-            (0..4)
-                .map(|k| c[k] * x.powi(k as i32 + 1) / (k + 1) as f64)
-                .sum::<f64>()
-        };
-        Some(anti(hi) - anti(lo))
+    let center = lo.midpoint(hi);
+    let mean = |pts: &[(f64, f64)], min: f64, max: f64| -> Option<f64> {
+        let scale = (center - min).max(max - center);
+        let [constant, _, quadratic, _] = cubic_fit(pts, center, scale)?;
+        let radius = (hi - lo) / (2.0 * scale);
+        Some(constant + quadratic * radius.powi(2) / 3.0)
     };
-    Some((((integral(test)? - integral(anchor)?) / (hi - lo)).exp() - 1.0) * 100.0)
+    Some((mean(test, lo_t, hi_t)? - mean(anchor, lo_a, hi_a)?).exp_m1() * 100.0)
 }
 
-fn cubic_fit(points: &[(f64, f64)]) -> Option<[f64; 4]> {
+fn cubic_fit(points: &[(f64, f64)], center: f64, scale: f64) -> Option<[f64; 4]> {
     let mut m = [[0.0f64; 5]; 4];
-    for &(rate, p) in points {
+    for &(rate, quality) in points {
+        let p = (quality - center) / scale;
         let y = rate.ln();
         for (i, row) in m.iter_mut().enumerate() {
             for (j, cell) in row.iter_mut().take(4).enumerate() {
@@ -302,31 +301,20 @@ mod tests {
     }
 
     #[test]
-    fn run_dir_y4m_psnr_and_bd_rate() {
+    fn run_dir_y4m_psnr() {
         let parent = std::env::temp_dir().join(format!("splot-bd-rate-{}", std::process::id()));
-        let (first, second) = (
-            run_directory(&parent).unwrap(),
-            run_directory(&parent).unwrap(),
-        );
+        let first = run_directory(&parent).unwrap();
+        let second = run_directory(&parent).unwrap();
         assert!(first != second && first.is_dir() && second.is_dir());
         std::fs::remove_dir_all(&parent).unwrap();
         let clip = y4m("420p10", (3, 3), 2, 2);
         let source = y4m_luma(&clip, 8).unwrap();
+        let planes = vec![(0..9).collect::<Vec<u16>>(), (100..109).collect()];
+        assert_eq!(source, (3, 3, 1023, planes));
         let mut decoded = source.clone();
-        assert!(source.0 == 3 && source.1 == 3 && source.2 == 1023);
-        assert_eq!(
-            source.3,
-            (0..2)
-                .map(|f| (0..9).map(|k| f * 100 + k).collect::<Vec<u16>>())
-                .collect::<Vec<_>>()
-        );
         decoded.3.iter_mut().for_each(|p| p[4] += 10);
-        assert!(
-            (luma_psnr(&source, &decoded).unwrap()
-                - 10.0 * (1023.0f64 * 1023.0 * 9.0 / 100.0).log10())
-            .abs()
-                < 1e-9
-        );
+        let expected = 10.0 * (1023.0_f64.powi(2) * 9.0 / 100.0).log10();
+        assert!((luma_psnr(&source, &decoded).unwrap() - expected).abs() < 1e-9);
         for (c, b) in [("420p12", 2), ("422", 1), ("420p9", 2)] {
             assert!(y4m_luma(&y4m(c, (3, 3), 1, b), 8).is_err());
         }
@@ -338,11 +326,21 @@ mod tests {
             .replacen(" C420p10", " XYSCSS=420P10", 1);
         assert_eq!(y4m_luma(ext.as_bytes(), 8).unwrap().3, source.3);
         let paldv = y4m_luma(&y4m("420paldv", (3, 3), 2, 1), 8).unwrap();
-        assert!(
-            paldv.2 == 255 && paldv.3.len() == 2 && paldv.3[1] == (100..109).collect::<Vec<u16>>()
-        );
+        assert_eq!(paldv, (3, 3, 255, source.3));
+    }
+
+    #[test]
+    fn bd_rate_uses_the_common_range_even_for_close_points() {
+        let close = [(150.0, 45.0), (165.0, 45.1), (180.0, 45.2), (205.0, 45.3)];
+        let delta = bd_rate(&close, &close.map(|(r, q)| (0.99 * r, q))).unwrap();
+        assert!((delta + 1.0).abs() < 1e-6, "{delta}%");
+        let repeated = [(150.0, 45.0), (165.0, 48.0), (180.0, 52.0), (205.0, 52.0)];
+        assert!(bd_rate(&close, &repeated).is_none());
+        let anchor = [0.0, 1.0, 2.0, 3.0].map(|x: f64| (x.exp(), x));
+        let test = [1.0, 2.0, 3.0, 4.0].map(|x: f64| ((x + 0.03 * (x - 2.0).powi(2)).exp(), x));
+        assert!((bd_rate(&anchor, &test).unwrap() - 0.01_f64.exp_m1() * 100.0).abs() < 1e-6);
         let anchor = [(100.0, 30.0), (200.0, 33.0), (400.0, 36.0), (800.0, 39.0)];
-        let rate = bd_rate(&anchor, &anchor.map(|(r, p)| (r * 0.9, p))).unwrap_or(f64::NAN);
+        let rate = bd_rate(&anchor, &anchor.map(|(r, p)| (r * 0.9, p))).unwrap();
         assert!(
             (rate + 10.0).abs() < 1e-6 && bd_rate(&anchor, &[(1.0, 50.0), (2.0, 51.0)]).is_none()
         );
