@@ -203,8 +203,7 @@ impl IntraTileSyntax {
 
     /// The block vectors `leaf` may code, `None` when it codes no
     /// `use_intrabc`: vectors that § 6.19.7.12 `is_mv_valid` accepts, with
-    /// `allow_global_intrabc` for the global area with the source in the
-    /// current or the previous superblock row, with `allow_local_intrabc`
+    /// `allow_global_intrabc` for the global area, with `allow_local_intrabc`
     /// (the only area of an inter frame) for the local area in a strict
     /// subset of § 6.19.7.12 `check_valid_local_ibc`.
     #[must_use]
@@ -663,11 +662,9 @@ fn source_edges(frame: &BvFrame, mv: [i32; 2]) -> Option<[i64; 4]> {
 /// Whether the block vector `mv` (`[row, col]` in 1/8 samples)
 /// passes § 6.19.7.12 `is_mv_valid` for the global area (`allow_global_intrabc
 /// = 1`), taking `sb64Residual = 0` (a subset of the vectors
-/// `AllowExtraIBCRange` allows). The source must also lie in the current or
-/// the previous superblock row, the global area of the frame header
-/// semantics.
+/// `AllowExtraIBCRange` allows).
 pub(super) fn global_bv_valid(frame: &BvFrame, mv: [i32; 2]) -> bool {
-    let Some([src_top, _, src_bottom, src_right]) = source_edges(frame, mv) else {
+    let Some([_, _, src_bottom, src_right]) = source_edges(frame, mv) else {
         return false;
     };
     let (mi_row, mi_col) = (frame.mi.0 as i64, frame.mi.1 as i64);
@@ -685,12 +682,7 @@ pub(super) fn global_bv_valid(frame: &BvFrame, mv: [i32; 2]) -> bool {
     }
     let gradient = INTRABC_DELAY_SB64 + sb_h / 64;
     let wf_offset = gradient * (active_sb_row - src_sb_row);
-    if src_sb_row > active_sb_row
-        || src_sb64_col >= active_sb64_col - INTRABC_DELAY_SB64 + wf_offset
-    {
-        return false;
-    }
-    src_top / sb_h >= active_sb_row - 1
+    src_sb_row <= active_sb_row && src_sb64_col < active_sb64_col - INTRABC_DELAY_SB64 + wf_offset
 }
 
 #[cfg(test)]
@@ -726,7 +718,8 @@ mod tests {
     /// § 6.19.7.12 for a 16x8 leaf at (64, 384) of a 640-wide tile of 64x64
     /// superblocks: in its own row the source must end four 64-wide columns
     /// before the current one; in the row above, before the wavefront. The
-    /// right border of a fractional column counts.
+    /// right border of a fractional column counts. Each superblock row further
+    /// up moves the wavefront right by `4 + sb_size / 64` columns.
     #[test]
     fn global_vectors_follow_the_superblock_delay() {
         let leaf = frame((16, 96), (16, 8));
@@ -740,6 +733,20 @@ mod tests {
         assert!(!global_bv_valid(&leaf, sample(0, -400)));
         assert!(global_bv_valid(&leaf, [0, -272 * 8 - 6]));
         assert!(!global_bv_valid(&leaf, [0, -272 * 8 + 2]));
+        for (sb_size, last) in [(64, 368), (128, 496), (256, 752)] {
+            let left = BvFrame {
+                sb_size,
+                tile: (0..256, 0..256),
+                ..frame((3 * sb_size / 4, 0), (16, 8))
+            };
+            let up = |rows: i32| -rows * sb_size as i32;
+            assert!(global_bv_valid(&left, sample(up(2), last)), "{sb_size}");
+            assert!(
+                !global_bv_valid(&left, sample(up(2), last + 8)),
+                "{sb_size}"
+            );
+            assert!(global_bv_valid(&left, sample(up(3), 0)), "{sb_size}");
+        }
     }
 
     /// A fractional vector needs `force_integer_mv = 0` and quarter samples.
