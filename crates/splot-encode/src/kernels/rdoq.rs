@@ -20,14 +20,12 @@
 //! the reverse-scan decisions compute `L - 1` reconstructions via
 //! [`Quantizer::dequant_at`].
 //!
-//! [`hide_parity`] runs after any quantizer. When the block hides the parity
-//! of its scan index 0 level and that level has the other parity, it moves the
-//! one level by one whose move has the lowest `J` delta: the exact distortion
-//! delta plus the rate delta of the level's own symbols in the writer's
-//! contexts, among the moves after which the facade rule holds.
+//! [`hide_parity`] fixes a mismatch after quantization by moving one level
+//! by one. Minimize the distortion change plus the weighted rate change of
+//! that level's symbols in the writer's contexts.
 
 use crate::encoder_syntax::{
-    CoeffLevels, MAX_GOLOMB_PREFIX_BITS, MAX_QUANT_MAGNITUDE, TxType, type_scan,
+    CoeffLevels, MAX_GOLOMB_PREFIX_BITS, MAX_QUANT_MAGNITUDE, ParityHiding, TxType, type_scan,
 };
 use splot_core::coefficient::{COEFF_BASE_RANGE, LF_NUM_BASE_LEVELS, NUM_BASE_LEVELS};
 use splot_recon::{BitDepth, dequant_coefficient, qm_weighted_quantizer};
@@ -392,45 +390,48 @@ fn rdoq_in<K: EncoderKernels + ?Sized, R: CoeffRates + ?Sized>(
 /// Moving one level of a block by one: the `J` delta, the row-major
 /// position, the new level and its reconstruction.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub(crate) struct ParityMove {
+struct ParityMove {
     delta: i128,
     pos: usize,
     level: i32,
     dequant: i32,
 }
 
-/// The [`ParityMove`]s of `levels` (adjusted, row-major) below their `eob`,
-/// priced in the writer's contexts by `rates` with the scan index 0 level
-/// coded as hidden. Without `rates` only the scan index 0 level moves, ranked
-/// by distortion.
-///
-/// # Errors
-/// Returns [`KernelError::InvalidTransformShape`] for an invalid block.
-pub(crate) fn parity_moves<R: CoeffRates + ?Sized>(
+/// Repair a hidden parity mismatch. A unit change at DC always flips it.
+/// At an AC position the clipped magnitude must change. A move below the
+/// nonzero threshold also satisfies this because it removes a one.
+/// Without rates only DC moves and no reverse context walk is needed.
+pub(crate) fn hide_parity<R: CoeffRates + ?Sized, E: From<KernelError>>(
+    holds: impl FnOnce(&[i32]) -> Result<bool, E>,
     block: &RdoqBlock<'_>,
     coeffs: &[i32],
     mut rates: Option<&mut R>,
     lambda_q8: u64,
-    levels: &[i32],
-) -> Result<Vec<ParityMove>, KernelError> {
+    (levels, dequant): (&mut [i32], &mut [i32]),
+) -> Result<i128, E> {
+    if holds(levels)? {
+        return Ok(0);
+    }
     let shape = || shape_error(block);
     let scan = type_scan(1 << block.log2_width, 1 << block.log2_height, block.tx_type)
         .map_err(|_| shape())?;
     if coeffs.len() != scan.len() || levels.len() != scan.len() {
-        return Err(shape());
+        return Err(shape().into());
     }
     let mut walk = rates.is_some().then(|| Walk::new(block)).transpose()?;
     if let Some(walk) = &mut walk {
         walk.levels.set_hidden(true);
     }
-    let eob = scan
-        .iter()
-        .rposition(|&pos| levels[usize::from(pos)] != 0)
-        .map_or(0, |last| last + 1);
+    let end = if rates.is_some() {
+        scan.iter()
+            .rposition(|&pos| levels[usize::from(pos)] != 0)
+            .map_or(0, |last| last + 1)
+    } else {
+        1
+    };
     let lambda = i128::from(lambda_q8);
-    let movable = if rates.is_some() { eob } else { eob.min(1) };
-    let mut moves = Vec::with_capacity(2 * movable);
-    for c in (0..movable).rev() {
+    let mut best = None;
+    for c in (0..end).rev() {
         let pos = usize::from(scan[c]);
         let level = levels[pos].unsigned_abs();
         let costs = rates
@@ -438,7 +439,7 @@ pub(crate) fn parity_moves<R: CoeffRates + ?Sized>(
             .zip(walk.as_ref())
             .map(|(rates, walk)| {
                 (
-                    walk.costs(rates, c, c + 1 == eob, level + 1, None),
+                    walk.costs(rates, c, c + 1 == end, level + 1, None),
                     walk.hr_level_avg,
                 )
             });
@@ -459,59 +460,33 @@ pub(crate) fn parity_moves<R: CoeffRates + ?Sized>(
             ((i128::from(d) << 16) + lambda * i128::from(rate), dq, next)
         };
         let (kept, _, next) = price(level);
-        for m in [level + 1, level.wrapping_sub(1)] {
-            if m < MAX_QUANT_MAGNITUDE && (m > 0 || c + 1 < eob) {
-                let (j, dequant, _) = price(m);
-                let level = sign * m as i32;
-                moves.push(ParityMove {
+        if pos < dequant.len() && (c == 0 || level <= ParityHiding::MAX_AC) {
+            for m in [level + 1, level.wrapping_sub(1)] {
+                if m >= MAX_QUANT_MAGNITUDE
+                    || (c != 0 && (m.min(level) >= ParityHiding::MAX_AC || m == 0 && c + 1 == end))
+                {
+                    continue;
+                }
+                let (j, dq, _) = price(m);
+                let candidate = ParityMove {
                     delta: j - kept,
                     pos,
-                    level,
-                    dequant,
-                });
+                    level: sign * m as i32,
+                    dequant: dq,
+                };
+                if best.is_none_or(|b| candidate < b) {
+                    best = Some(candidate);
+                }
             }
         }
         if let (Some(walk), Some((costs, _))) = (&mut walk, &costs) {
             walk.commit(c, level, costs, next)?;
         }
     }
-    Ok(moves)
-}
-
-/// Makes `levels` and their reconstruction `dequant` keep the rule `holds`
-/// (the facade's `ParityHiding::holds`): when they hide a parity the scan
-/// index 0 level does not have, applies the first move of `moves` in `J`
-/// order after which the rule holds; returns the `J` change of that move.
-///
-/// # Errors
-/// Returns the error of `holds`, and [`KernelError::HiddenParity`] when no
-/// move keeps the rule.
-pub(crate) fn hide_parity<E: From<KernelError>>(
-    holds: impl Fn(&[i32]) -> Result<bool, E>,
-    mut moves: Vec<ParityMove>,
-    (levels, dequant): (&mut [i32], &mut [i32]),
-) -> Result<i128, E> {
-    if holds(levels)? {
-        return Ok(0);
-    }
-    while let Some(best) = (0..moves.len()).min_by_key(|&i| moves[i]) {
-        let ParityMove {
-            delta,
-            pos,
-            level,
-            dequant: dq,
-        } = moves.swap_remove(best);
-        if pos >= levels.len().min(dequant.len()) {
-            continue;
-        }
-        let kept = core::mem::replace(&mut levels[pos], level);
-        if holds(levels)? {
-            dequant[pos] = dq;
-            return Ok(delta);
-        }
-        levels[pos] = kept;
-    }
-    Err(KernelError::HiddenParity.into())
+    let mv = best.ok_or(KernelError::HiddenParity)?;
+    levels[mv.pos] = mv.level;
+    dequant[mv.pos] = mv.dequant;
+    Ok(mv.delta)
 }
 
 /// The writer's reverse-scan state: the level grids and `hrLevelAvg`.

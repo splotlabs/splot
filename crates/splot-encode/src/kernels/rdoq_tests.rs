@@ -14,7 +14,7 @@ use splot_recon::{BitDepth, PlaneId, dequant_coefficient, max_quantizer_index, q
 use super::super::{EncoderKernels, ForwardTransform2d, Quantizer, ScalarKernels, SimdKernels};
 use super::{
     ApproxCoeffRates, BASE_SYMBOLS, BR_SYMBOLS, CoeffRates, KernelError, LevelContext, RdoqBlock,
-    Walk, base_levels, hide_parity, parity_moves, rdoq,
+    Walk, base_levels, hide_parity, rdoq,
 };
 
 /// One type of each class: 2D, identity, vertical and horizontal.
@@ -251,12 +251,9 @@ fn facade_rows_back_the_rate_model() {
             dc_q2: 160,
             ac_q2: 160,
             dq_denom: Quantizer::dq_denom_without_tcq(log2, log2),
-            bit_depth: BitDepth::Eight,
             log2_width: log2,
             log2_height: log2,
-            plane: 0,
-            tx_type: TxType::DctDct,
-            qm: None,
+            ..small_block()
         };
         let coeffs: Vec<i32> = rng
             .block(1 << log2, 1 << log2)
@@ -316,13 +313,14 @@ proptest! {
 /// the parity of its level once `PHTHRESH` (4) of them are nonzero; each adds
 /// the parity of its level capped at 6.
 fn rule_holds(scan: &[u16], levels: &[i32]) -> bool {
-    let after: Vec<u32> = scan[1..]
-        .iter()
-        .map(|&pos| levels[usize::from(pos)].unsigned_abs())
-        .filter(|&level| level != 0)
-        .collect();
-    let sum = after.iter().fold(0, |sum, &level| sum ^ (level.min(6) & 1));
-    after.len() < 4 || levels[usize::from(scan[0])].unsigned_abs() & 1 == sum
+    let mut parity = levels[usize::from(scan[0])].unsigned_abs();
+    let mut count = 0;
+    for &pos in &scan[1..] {
+        let v = levels[usize::from(pos)].unsigned_abs();
+        parity ^= v.min(6);
+        count += usize::from(v != 0);
+    }
+    count < 4 || parity & 1 == 0
 }
 
 proptest! {
@@ -336,16 +334,14 @@ proptest! {
         let held = rule_holds(scan, &levels);
         let mut approx = ApproxCoeffRates;
         let rates = exact.then_some(&mut approx);
-        let moves = parity_moves(&b, &coeffs, rates, lambda, &levels).unwrap();
-        hide_parity(|l| Ok::<_, KernelError>(rule_holds(scan, l)), moves, (&mut levels, &mut dequant)).unwrap();
+        let holds = |l: &[i32]| Ok::<_, KernelError>(rule_holds(scan, l));
+        hide_parity(holds, &b, &coeffs, rates, lambda, (&mut levels, &mut dequant)).unwrap();
         prop_assert!(rule_holds(scan, &levels));
-        let changed: Vec<usize> = (0..levels.len()).filter(|&i| levels[i] != before[i]).collect();
-        if held {
-            prop_assert!(changed.is_empty());
-        } else {
-            prop_assert_eq!(changed.len(), 1);
-            prop_assert_eq!((levels[changed[0]] - before[changed[0]]).abs(), 1);
-            prop_assert!(exact || changed[0] == usize::from(scan[0]));
+        let changed: Vec<_> = (0..levels.len()).filter(|&i| levels[i] != before[i]).collect();
+        prop_assert_eq!(changed.len(), usize::from(!held));
+        for i in changed {
+            prop_assert_eq!((levels[i] - before[i]).abs(), 1);
+            prop_assert!(exact || i == usize::from(scan[0]));
         }
         for (i, (&level, &dq)) in levels.iter().zip(&dequant).enumerate() {
             let q2 = if i == 0 { b.dc_q2 } else { b.ac_q2 };
@@ -354,15 +350,21 @@ proptest! {
     }
 }
 
-/// A rule no move can satisfy is an error, not a silent stream defect.
 #[test]
-fn parity_fixup_reports_an_unreachable_rule() {
-    let mut levels = [3, 0, 0, 0];
-    let mut dequant = [0; 4];
-    assert_eq!(
-        hide_parity(|_| Ok(false), Vec::new(), (&mut levels, &mut dequant)),
-        Err(KernelError::HiddenParity)
-    );
+fn parity_fixup_skips_clipped_ac_and_breaks_dc_ties() {
+    let (mut levels, mut target) = ([6; 16], [56; 16]);
+    (levels[0], target[0]) = (1, 8);
+    let scan = Walk::new(&small_block()).unwrap().scan;
+    let holds = |l: &[i32]| Ok(rule_holds(scan, l));
+    let mut fix = |dq: &mut [i32]| {
+        let rates = Some(&mut ApproxCoeffRates);
+        let buffers = (&mut levels[..], dq);
+        hide_parity(holds, &small_block(), &target, rates, 0, buffers)
+    };
+    assert_eq!(fix(&mut []), Err(KernelError::HiddenParity));
+    let mut dq = [48; 16];
+    assert_eq!(fix(&mut dq), Ok(64 << 16));
+    assert_eq!((levels[0], dq[0]), (0, 0));
 }
 
 fn small_block() -> RdoqBlock<'static> {
@@ -512,9 +514,7 @@ fn rdoq_lowers_rd_cost_on_natural_residuals() {
                 bit_depth: bd,
                 log2_width: log2_w,
                 log2_height: log2_h,
-                plane: 0,
-                tx_type: TxType::DctDct,
-                qm: None,
+                ..small_block()
             };
             let step_q3 = u64::from(b.ac_q2 / b.dq_denom);
             let lambda = step_q3 * step_q3 * 5 / 8;
