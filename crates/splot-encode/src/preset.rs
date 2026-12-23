@@ -847,6 +847,10 @@ pub struct PresetParams {
     /// where each row starts. Off searches in raster order from the exact
     /// running CDFs. On at p3-p10.
     pub wavefront: bool,
+    /// [`crate::TileLayout::Auto`] codes up to four tiles by the frame size.
+    /// Off in the screen-content rows, where tiles cost 2 to 19% bitrate, and
+    /// in lossless coding. On at p8-p10.
+    pub auto_tiles: bool,
 }
 
 /// The resolution class of a frame, by luma area.
@@ -1130,6 +1134,7 @@ impl PresetParams {
             y_dc_delta_q = 0;
             u_delta_q = 0;
             v_delta_q = 0;
+            auto_tiles = false;
         }
         if self.lossless_inter_tx > 0 {
             force! { tx_type_model_keep = 0; }
@@ -2161,6 +2166,8 @@ preset_table! {
     Threading {
         "Allow parallel searches across rows and frames in a mini-GOP."
         wavefront:             [false, false, false,  true,  true,  true,  true,  true,  true,  true,  true],
+        "Choose up to four tiles from the frame size when the tile layout is auto."
+        auto_tiles:            [false, false, false, false, false, false, false, false,  true,  true,  true],
     }
 }
 
@@ -2265,6 +2272,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
                 1
             },
             wavefront: i > 5,
+            auto_tiles: false,
             warp: if i < 5 { natural.warp } else { 0 },
             global_motion: if i < 5 { natural.global_motion } else { 0 },
             chroma_fast: Levels::all(false),

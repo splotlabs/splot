@@ -222,9 +222,13 @@ pub enum RateControlMode {
 ///
 /// The encoder codes the tiles of a frame in parallel. A tile predicts and
 /// adapts its CDFs without the other tiles, so more tiles cost compression.
-/// `Default` is one tile.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum TileLayout {
+    /// One tile or, with [`PresetParams::auto_tiles`], up to four uniform
+    /// tiles of at least 480x270 luma samples each; two tiles split the longer
+    /// side of the frame.
+    #[default]
+    Auto,
     /// `1 << cols_log2` tile columns by `1 << rows_log2` tile rows of uniform
     /// spacing, capped at one tile per superblock column and row.
     Uniform {
@@ -245,19 +249,32 @@ pub enum TileLayout {
     },
 }
 
-impl Default for TileLayout {
-    fn default() -> Self {
-        Self::Uniform {
-            cols_log2: 0,
-            rows_log2: 0,
-        }
-    }
-}
-
 impl TileLayout {
     /// The largest `cols_log2` and `rows_log2`: `MAX_TILE_COLS` and
     /// `MAX_TILE_ROWS` are 64 (§ 3).
     pub const MAX_LOG2: u8 = 6;
+
+    /// `(cols_log2, rows_log2)` of a sequence of `width`x`height` frames;
+    /// explicit sizes code none.
+    pub(crate) fn uniform_log2(&self, auto_tiles: bool, (width, height): (u32, u32)) -> (u8, u8) {
+        const MIN_TILE_AREA: u32 = 480 * 270;
+        match *self {
+            Self::Auto if auto_tiles => {
+                let tiles = width.saturating_mul(height) / MIN_TILE_AREA;
+                match (tiles, width >= height) {
+                    (0..=1, _) => (0, 0),
+                    (2..=3, true) => (1, 0),
+                    (2..=3, false) => (0, 1),
+                    _ => (1, 1),
+                }
+            }
+            Self::Uniform {
+                cols_log2,
+                rows_log2,
+            } => (cols_log2, rows_log2),
+            Self::Auto | Self::Explicit { .. } => (0, 0),
+        }
+    }
 }
 
 /// The encoder configuration.
@@ -733,6 +750,7 @@ impl Config {
         self.frame_metadata
             .validate(self.frame_rate, self.content.timing_info)?;
         let tiles_refused = match &self.tiles {
+            TileLayout::Auto => None,
             TileLayout::Uniform {
                 cols_log2,
                 rows_log2,
