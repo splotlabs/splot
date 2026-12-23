@@ -2316,17 +2316,6 @@ impl SourceResidualCoder<'_> {
         prediction: Option<&[u16]>,
         out: &mut Vec<i32>,
     ) -> core::result::Result<(TxType, Ist, u8), TileWriterError> {
-        self.fast_zero_cache.clear_last_eob();
-        if self.fast_zero_cache.skip_tx_block(
-            syntax,
-            self.source,
-            prediction,
-            tx,
-            (self.qindex, self.bit_depth),
-        )? {
-            out.clear();
-            return Ok((tx.tx_type, tx.ist, 0));
-        }
         let fallback_stride = if prediction.is_some() {
             1usize << tx_log2(tx.tx_size)?.0
         } else {

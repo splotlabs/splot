@@ -1453,47 +1453,6 @@ impl MotionSearch {
         true
     }
 
-    /// Returns `(satd, sad)` for a single `(ref_frame, mv)` candidate using
-    /// at most one subpel `predict_into` call.
-    pub(crate) fn single_satd_and_sad(
-        &self,
-        syntax: &IntraTileSyntax,
-        ref_frame: usize,
-        mv: MotionVector,
-        filter: InterpolationFilter,
-        block: (usize, usize, usize, usize),
-    ) -> Result<(u64, u64)> {
-        if let Some(satd) = self.integer_satd(ref_frame, block, mv) {
-            let sad = self.mv_sad(syntax, ref_frame, block, mv)?;
-            return Ok((satd, sad));
-        }
-        let (left, top, width, height) = block;
-        let dims = BlockDims::new(width, height).map_err(TileWriterError::Kernel)?;
-        let src = self
-            .source
-            .full
-            .block(left as i32, top as i32, width, height)
-            .ok_or(TileWriterError::Unsupported(
-                "source block outside the plane",
-            ))?;
-        let src_stride = self.source.full.stride;
-        with_predictions(|[p0, ..]| {
-            if filter == InterpolationFilter::Bilinear
-                && let Some(reference) = self.references.get(ref_frame).filter(|r| !r.scaled)
-                && Self::fill_bilinear(reference, block, mv, p0)
-            {
-                let n = width * height;
-                let satd = kernels().satd(src, src_stride, &p0[..n], width, dims);
-                let sad = u64::from(kernels().sad(src, src_stride, &p0[..n], width, dims));
-                return Ok((satd, sad));
-            }
-            let n = predict_into_buf(syntax, ref_frame, block, (mv, filter), p0)?;
-            let satd = kernels().satd(src, src_stride, &p0[..n], width, dims);
-            let sad = u64::from(kernels().sad(src, src_stride, &p0[..n], width, dims));
-            Ok((satd, sad))
-        })
-    }
-
     /// Fills `[source, p0, p1]` with the row-major source luma of `block`
     /// and the decoder's luma predictions of `block` from the two
     /// `(reference, vector)` `lists` with `filter`.
