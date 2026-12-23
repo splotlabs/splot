@@ -1629,6 +1629,7 @@ pub(crate) struct SourceResidualCoder<'a> {
     /// Price TCQ blocks as plain levels ([`IntraTileSyntax::set_scalar_trial`]).
     pub(crate) scalar: bool,
     pub(crate) fast_zero_cache: crate::fast_md::FastZeroCache,
+    pub(crate) tip_satds: crate::fast_md::TipSatds,
     /// Residual, coefficient, and dequantized buffers reused across blocks.
     pub(crate) scratch: [Vec<i32>; 3],
     /// Reused level buffer so zero-EOB blocks allocate nothing.
@@ -1688,6 +1689,7 @@ impl<'a> SourceResidualCoder<'a> {
             candidate: false,
             trial: false,
             scalar: false,
+            tip_satds: crate::fast_md::TipSatds::new(crate::fast_md::TIP_VECTORS),
             fast_zero_cache: crate::fast_md::FastZeroCache::for_frame(
                 preset,
                 lambda,
