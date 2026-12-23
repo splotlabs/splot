@@ -37,7 +37,8 @@ pub(super) const MAX_SIDE: usize = 64;
 /// The transforms and the buffers of the pass, reused across the superblocks of
 /// a tile.
 pub(crate) struct FirstPass {
-    /// The DCTs by log2 height and log2 width, from 4 to 64 samples.
+    /// The DCTs by log2 height and log2 width, from 4 to 64 samples; those of
+    /// the rectangles only for a screen key frame.
     transforms: [[Option<ForwardTransform2d>; 5]; 5],
     pub(super) residual: Vec<i32>,
     coeffs: Vec<i32>,
@@ -65,10 +66,13 @@ pub(super) struct Pass<'a> {
 }
 
 impl FirstPass {
-    pub(crate) fn new(bit_depth: BitDepth) -> Self {
+    pub(crate) fn new(bit_depth: BitDepth, rectangles: bool) -> Self {
         let dct = InverseTransform2dDim::Kernel(InverseTransform1dType::Dct);
         let transform = |log2_h: usize, log2_w: usize| {
-            ForwardTransform2d::new(log2_w as u32 + 2, log2_h as u32 + 2, dct, dct, bit_depth).ok()
+            let (w, h) = (log2_w as u32 + 2, log2_h as u32 + 2);
+            (rectangles || w == h)
+                .then(|| ForwardTransform2d::new(w, h, dct, dct, bit_depth).ok())
+                .flatten()
         };
         let area = MAX_SIDE * MAX_SIDE;
         Self {
@@ -142,7 +146,10 @@ impl<'a> Pass<'a> {
         let lambda = self.lambda;
         let leaf = if s <= self.max_side {
             let price = |coeffs: &[i32], size| coefficient_cost(coeffs, lambda, size);
-            self.leaf_cost + self.residual_cost((x, y, s, s), price)? as u64
+            let open_loop = self
+                .motion
+                .and_then(|motion| motion.open_loop_prediction((x, y, s, s)));
+            self.leaf_cost + self.residual_cost((x, y, s, s), open_loop, price)? as u64
         } else {
             u64::MAX
         };
@@ -162,12 +169,15 @@ impl<'a> Pass<'a> {
     }
 
     /// `D / lambda + R` of the residual of `(x, y, w, h)` coded with one
-    /// transform, in 1/256 bit. `price` gives the cost of the coefficients of a
-    /// `2^log2_w x 2^log2_h` block and of all their energy. The coefficients that
-    /// a 64-point transform drops cost their energy.
+    /// transform, in 1/256 bit. `prediction` is the block and its stride; without
+    /// one, the pass predicts from the source samples around the block. `price`
+    /// gives the cost of the coefficients of a `2^log2_w x 2^log2_h` block and of
+    /// all their energy. The coefficients that a 64-point transform drops cost
+    /// their energy.
     pub(super) fn residual_cost(
         &mut self,
         (x, y, w, h): (usize, usize, usize, usize),
+        prediction: Option<(&[u16], usize)>,
         price: impl Fn(&[i32], (u32, u32)) -> [f32; 2],
     ) -> core::result::Result<f32, TileWriterError> {
         let dims = BlockDims::new(w, h).map_err(kernel)?;
@@ -181,23 +191,22 @@ impl<'a> Pass<'a> {
             predictions,
             ..
         } = &mut *self.buffers;
-        let open_loop = self
-            .motion
-            .and_then(|motion| motion.open_loop_prediction((x, y, w, h)));
-        let (prediction, pred_stride) = open_loop.unwrap_or_else(|| {
+        let mut sad = u32::MAX;
+        let (prediction, pred_stride) = prediction.unwrap_or_else(|| {
             let samples = (luma, stride, self.mid_sample);
-            let prediction = predict_from_source(samples, (x, y, w, h), dims, predictions);
+            let prediction;
+            (sad, prediction) = predict_from_source(samples, (x, y, w, h), dims, predictions);
             (prediction, w)
         });
+        if sad == 0 {
+            return Ok(0.0);
+        }
         let (log2_w, log2_h) = (w.ilog2(), h.ilog2());
         let transform = transforms[log2_h as usize - 2][log2_w as usize - 2]
             .as_ref()
             .ok_or(TileWriterError::Shape("first pass block"))?;
         let residual = &mut residual[..w * h];
         kernels().residual(source, stride, prediction, pred_stride, dims, residual);
-        if residual.iter().all(|&sample| sample == 0) {
-            return Ok(0.0);
-        }
         let coeffs = &mut coeffs[..transform.coeff_width() * transform.coeff_height()];
         transform
             .forward_fast_dct_in(residual, coeffs, Some(scratch))
@@ -233,13 +242,14 @@ pub(super) fn coefficient_unit(lambda: Lambda, (log2_w, log2_h): (u32, u32)) -> 
 }
 
 /// The best of the DC, vertical, and horizontal predictions of `(x, y, w, h)`
-/// from the source samples around it, in rows of `w` samples.
+/// from the source samples around it, in rows of `w` samples, after its SAD.
+#[inline(always)]
 fn predict_from_source<'a>(
     (luma, stride, mid_sample): (&[u16], usize, u16),
     (x, y, w, h): (usize, usize, usize, usize),
     dims: BlockDims,
     predictions: &'a mut [u16],
-) -> &'a [u16] {
+) -> (u32, &'a [u16]) {
     let above = (y > 0).then(|| &luma[(y - 1) * stride + x..][..w]);
     let left = |row: usize| luma[(y + row) * stride + x - 1];
     let edges = [
@@ -269,7 +279,7 @@ fn predict_from_source<'a>(
         let sad = kernels().sad(&luma[y * stride + x..], stride, block, w, dims);
         best = best.min((sad, mode));
     }
-    &predictions[best.1 * w * h..][..w * h]
+    (best.0, &predictions[best.1 * w * h..][..w * h])
 }
 
 #[cfg(test)]
@@ -328,7 +338,7 @@ mod tests {
                 .unwrap()
                 .unwrap();
         let residual = SourceResidualCoder::new(&padded, 120, config.bit_depth, presets.0, lambda);
-        let mask = FirstPass::new(config.bit_depth)
+        let mask = FirstPass::new(config.bit_depth, false)
             .split_mask(
                 writer.syntax(),
                 &residual,

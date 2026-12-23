@@ -100,7 +100,7 @@ impl ScreenTree {
         {
             return Ok(None);
         }
-        let buffers = buffers.get_or_insert_with(|| FirstPass::new(coder.bit_depth));
+        let buffers = buffers.get_or_insert_with(|| FirstPass::new(coder.bit_depth, true));
         let origin = (root.col4() * 4, root.row4() * 4);
         let (palettes, lambda_pct) = if preset.fast_md.at(context) >= 2 {
             (&SINGLE_PASS_PALETTES, INTRA_SCREEN_LAMBDA_PCT)
@@ -248,7 +248,7 @@ impl Search<'_> {
     fn residual(&mut self, rect: Rect) -> Costed<f32> {
         let (lambda, levels) = (self.pass.lambda, self.levels);
         let price = |coeffs: &[i32], size| levels.sums(coeffs, coefficient_unit(lambda, size));
-        let cost = self.pass.residual_cost(rect, price)?;
+        let cost = self.pass.residual_cost(rect, None, price)?;
         if cost == 0.0 || rect.2.max(rect.3) == MAX_SIDE {
             return Ok(cost);
         }

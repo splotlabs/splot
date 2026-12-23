@@ -304,7 +304,7 @@ pub(crate) fn code_tile_single_pass(tile: SinglePassTile<'_>) -> Result<CodedTil
         } else if let Some(rect) = rect.filter(|&(_, _, side)| camera && side <= 128) {
             FastLevels::Mask(
                 first_pass
-                    .get_or_insert_with(|| FirstPass::new(bit_depth))
+                    .get_or_insert_with(|| FirstPass::new(bit_depth, false))
                     .split_mask(writer.syntax(), &coder, inputs.motion, rect, presets)
                     .map_err(coding("first partition pass"))?,
             )
