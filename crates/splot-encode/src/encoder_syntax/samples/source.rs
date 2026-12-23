@@ -157,13 +157,14 @@ mod tests {
     use super::*;
     use splot_recon::BitDepth;
 
-    /// Rows that brighten by 8 and columns that brighten by 1.
+    /// Rows that brighten by 8 and columns that brighten by 1: the 8 row sums
+    /// differ by 8 * 16, the 16 column sums by 8, and the column to the left
+    /// is the best prediction.
     #[test]
     fn a_ramp_varies_more_between_its_rows() {
         let plane: Vec<u16> = (0..64 * 64).map(|i| 8 * (i / 64) + i % 64).collect();
         let mut tile = TileSamples::with_luma(&plane, 64, BitDepth::Ten);
         let rect = (8, 16, 16, 8);
-        // 8 row sums that differ by 8 * 16, and 16 column sums that differ by 8.
         let spread = |n: u64, step: u64| n * n * (n * n - 1) / 12 * step * step;
         let expected = [spread(8, 8 * 16), spread(16, 8)];
         assert_eq!(tile.luma_line_variances(rect).unwrap(), expected);
@@ -177,7 +178,6 @@ mod tests {
         let expected: Vec<u16> = (0..64 * 64).filter(inside).map(|i| plane[i]).collect();
         assert_eq!(values, expected);
 
-        // The column to the left is the best prediction.
         let mut residual = [0; 64];
         tile.open_loop_residual((8, 16, 8), None, &mut residual)
             .unwrap();

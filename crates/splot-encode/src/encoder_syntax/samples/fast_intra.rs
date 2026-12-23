@@ -8,7 +8,7 @@ use splot_core::simd::SimdBackend;
 use splot_recon::{
     BitDepth, CurrentFrameWorkspace, IntraCardinalDirection, IntraDcEdges, IntraDirectionalAngle,
     IntraDirectionalAngleEdges, IntraMiddleDirectionalAngle, IntraMiddleDirectionalAngleEdges,
-    IntraPaethEdges, IntraRectBlockSize, IntraSmoothEdges, IntraSmoothMode, PlaneId, PlaneRect,
+    IntraPaethEdges, IntraRectBlockSize, IntraSmoothEdges, IntraSmoothMode, PlaneId,
     predict_intra_cardinal_directional_rect_into, predict_intra_dc_rect_value,
     predict_intra_directional_angle_rect_into_with,
     predict_intra_middle_directional_angle_rect_into_with, predict_intra_paeth_rect_into_with,
@@ -43,7 +43,9 @@ struct Edges {
 
 impl TileSamples {
     /// The SAD, or else the SATD, of the source against the prediction of each
-    /// of `modes` without an angle delta, at the value of the mode.
+    /// of `modes` without an angle delta, at the value of the mode. For more
+    /// than 2 modes, one pass over the source costs the DC, vertical and
+    /// horizontal modes, which every such list has.
     pub(crate) fn fast_intra_costs(
         &mut self,
         block: &FastIntraBlock,
@@ -55,8 +57,6 @@ impl TileSamples {
         let (source, stride) = luma(self.source.as_deref(), (block.x, block.y, w, h))?;
         let size = dims((w, h))?;
         let mut costs = [0; 13];
-        // One pass over the source costs the DC, vertical and horizontal modes,
-        // which every longer list has.
         let direct = if modes.len() > 2 { 3 } else { 0 };
         if direct > 0 {
             let (above, left) = edges.edges();
@@ -87,16 +87,16 @@ impl Edges {
         let plane = workspace
             .plane(PlaneId::Y)
             .map_err(rule("fast intra plane"))?;
+        let (stored, stride) = (plane.storage_size(), plane.stride_samples());
         let top = 1 + w + block.above_right;
-        let rect = PlaneRect::new(block.x - 1, block.y - 1, top, 1 + h)
-            .map_err(rule("fast intra edges"))?;
-        let mut rows = plane.rect_rows(rect).map_err(rule("fast intra edges"))?;
-        let row = rows.next().ok_or(OUTSIDE)?;
+        if block.x - 1 + top > stored.width() || block.y + h > stored.height() {
+            return Err(OUTSIDE);
+        }
+        let border = &plane.samples()[(block.y - 1) * stride + block.x - 1..];
         let (mut above, mut left) = ([0; 129], [0; 129]);
-        above[..top].copy_from_slice(row);
-        above[top..=w + h].fill(row[top - 1]);
-        left[0] = row[0];
-        for (sample, row) in left[1..=h].iter_mut().zip(rows) {
+        above[..top].copy_from_slice(&border[..top]);
+        above[top..=w + h].fill(border[top - 1]);
+        for (sample, row) in left[..=h].iter_mut().zip(border.chunks(stride)) {
             *sample = row[0];
         }
         let last = left[h];
@@ -206,6 +206,7 @@ impl Edges {
 mod tests {
     use super::*;
     use crate::tile_writer::INTRA_MODES;
+    use splot_recon::PlaneRect;
 
     /// The one pass over the source for the first three modes of a list costs
     /// the same as the prediction of each mode.
