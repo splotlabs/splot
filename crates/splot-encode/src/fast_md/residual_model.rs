@@ -4,6 +4,7 @@
 //! Fast transform-type and secondary-transform model ranking helpers.
 
 use super::*;
+use crate::encoder_syntax::ParityHiding;
 use crate::tx_choice;
 
 impl SourceResidualCoder<'_> {
@@ -89,17 +90,23 @@ impl SourceResidualCoder<'_> {
             dequant.resize(len, 0);
         }
         let dequant_slice = &mut dequant[..len];
-        let (_, error) = kernels()
+        let (nonzero, error) = kernels()
             .quantize_error(&quantizer, &coeffs[..len], levels, dequant_slice)
             .map_err(kernel)?;
-        let parity = syntax.parity_hiding(tx);
+        let parity = syntax
+            .parity_hiding(tx)
+            .filter(|_| nonzero >= ParityHiding::MIN_AC as usize);
         let moved = hide(
             parity,
             (&block, &coeffs[..len], lambda_q8),
             None::<&mut CdfCoeffRates>,
             (levels, dequant_slice),
         )?;
-        let eob = eob(tx, levels)?;
+        let eob = match nonzero {
+            0 => 0,
+            1 if levels[0] != 0 => 1,
+            _ => eob(tx, levels)?,
+        };
         if eob > 0
             && syntax
                 .inferred_luma_tx_type(tx, eob)?
@@ -107,7 +114,8 @@ impl SourceResidualCoder<'_> {
         {
             return Ok(None);
         }
-        let rate = block_rate(syntax, &mut RateSink::frozen(), tx, levels, false)?;
+        let mut sink = RateSink::frozen();
+        let rate = block_rate(syntax, &mut sink, tx, levels, false, Some(eob))?;
         if rate == Bits::IMPOSSIBLE {
             return Ok(None);
         }
@@ -177,10 +185,8 @@ impl SourceResidualCoder<'_> {
             )?;
             self.source.sse(tx, &self.recon.recon)?
         };
-        let cost = RdCost {
-            distortion,
-            rate: block_rate(syntax, &mut RateSink::frozen(), tx, levels, false)?,
-        };
-        Ok(Some(cost.cost(self.lambda)))
+        let mut sink = RateSink::frozen();
+        let rate = block_rate(syntax, &mut sink, tx, levels, false, Some(eob))?;
+        Ok(Some(RdCost { distortion, rate }.cost(self.lambda)))
     }
 }
