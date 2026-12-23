@@ -2131,21 +2131,21 @@ mod tests {
         }
     }
 
-    #[test]
-    fn inter_hash_index_recovers_large_shift_and_quantized_recon() {
-        let make_plane = |pad: usize, ox: usize, oy: usize, delta: i16| {
-            Plane::build(256, 192, pad, |y, row| {
-                row.fill(234);
+    fn check_hash_search<T: splot_recon::ReconSample>() {
+        let make_plane = |pad: usize, ox: usize, oy: usize, delta: u16| {
+            Plane::<T>::build(256, 192, pad, |y, row| {
+                let sample = |value| T::try_from_u16(value).unwrap();
+                row.fill(sample(234));
                 if (oy + 8..oy + 16).contains(&y) {
                     let dy = y - (oy + 8);
                     for dx in 0..8 {
-                        let v = if (dx + dy * 2).is_multiple_of(3) {
-                            44i16
+                        let dark = (dx + dy * 2).is_multiple_of(3);
+                        let value: u16 = if dark { 44 } else { 234 };
+                        row[ox + 8 + dx] = sample(if (dx ^ dy) & 1 == 0 {
+                            value + delta
                         } else {
-                            234i16
-                        };
-                        row[ox + 8 + dx] = (v + if (dx ^ dy) & 1 == 0 { delta } else { -delta })
-                            .clamp(0, 255) as u16;
+                            value - delta
+                        });
                     }
                 }
             })
@@ -2160,5 +2160,11 @@ mod tests {
         let noisy_ref = make_plane(EDGE, 16, 16, 1);
         let hit_q = idx.search(&source, &noisy_ref, 0, (160, 112, 16, 16), &|_, _| 0);
         assert_eq!(hit_q.map(|(mv, ..)| mv), Some((-144, -96)));
+    }
+
+    #[test]
+    fn inter_hash_index_recovers_large_shift_and_quantized_recon() {
+        check_hash_search::<u8>();
+        check_hash_search::<u16>();
     }
 }
