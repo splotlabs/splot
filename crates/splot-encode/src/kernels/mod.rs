@@ -53,7 +53,7 @@ mod distortion;
 mod forward_transform;
 pub(crate) mod gdf;
 mod hash;
-mod ist;
+pub(crate) mod ist;
 pub(crate) mod motion;
 mod quantize;
 pub(crate) mod rdoq;

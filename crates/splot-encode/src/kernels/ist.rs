@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Forward § 7.15.3 secondary transform: the transpose of the decoder's
-//! inverse. Each of the `n` outputs is `Round2Signed(row · x, 7)` of one kernel
-//! row and the primary coefficients `x` at the layout's output positions; the
-//! outputs go to the input positions and every other coefficient is zero.
+//! The forward secondary transform (§ 7.15.3) transposes the inverse.
+//! Each kernel row produces `Round2Signed(row · x, 7)` from the primary
+//! coefficients at the output positions. Results go to the input positions.
+//! Clipped 8-bit inputs fit in signed 16-bit lanes. Split 10-bit inputs as
+//! `256 * (x >> 8) + (x & 255)` and recombine the dot products before rounding.
 
-use fearless_simd::{SimdBase as _, SimdCombine as _, SimdWiden as _, i8x16, i32x8};
+use fearless_simd::{
+    Simd as _, SimdBase as _, SimdCombine as _, SimdIntWiden as _, SimdWiden as _, i8x16, i16x16,
+    i32x8,
+};
 
-use splot_recon::SecondaryTransformLayout;
+use splot_recon::SecondaryTransformLayout as Layout;
 use splot_recon::math::round2_signed_i32;
 
 use super::{KernelBuffer, KernelError};
@@ -17,34 +21,22 @@ const LANES: usize = 16;
 
 /// The clipped primary coefficients the kernel columns weigh, after checking
 /// that `coeffs` holds every layout position.
-fn gather(layout: &SecondaryTransformLayout, coeffs: &[i32]) -> Result<[i32; 48], KernelError> {
+fn gather(layout: &Layout, coeffs: &[i32], x: &mut [i32; 48]) -> Result<(), KernelError> {
     let needed = layout.inputs[..layout.n]
         .iter()
         .chain(&layout.outputs[..layout.width])
-        .map(|&pos| usize::from(pos) + 1)
+        .copied()
         .max()
-        .unwrap_or(0);
+        .map_or(0, |p| usize::from(p) + 1);
     if coeffs.len() < needed || layout.kernel.len() != layout.n * layout.width {
-        return Err(KernelError::buffer_length(
-            KernelBuffer::SecondaryTransformCoefficients,
-            needed,
-            coeffs.len(),
-        ));
+        let buffer = KernelBuffer::SecondaryTransformCoefficients;
+        return Err(KernelError::buffer_length(buffer, needed, coeffs.len()));
     }
     let bound = layout.bound;
-    let mut x = [0; 48];
     for (slot, &pos) in x.iter_mut().zip(&layout.outputs[..layout.width]) {
         *slot = coeffs[usize::from(pos)].clamp(-bound, bound - 1);
     }
-    Ok(x)
-}
-
-/// Writes the `n` outputs to the input positions of a cleared `coeffs`.
-fn scatter(layout: &SecondaryTransformLayout, outputs: &[i32], coeffs: &mut [i32]) {
-    coeffs.fill(0);
-    for (&value, &pos) in outputs.iter().zip(&layout.inputs[..layout.n]) {
-        coeffs[usize::from(pos)] = round2_signed_i32(value, 7);
-    }
+    Ok(())
 }
 
 /// The scalar forward secondary transform of `coeffs`, in place.
@@ -52,51 +44,72 @@ fn scatter(layout: &SecondaryTransformLayout, outputs: &[i32], coeffs: &mut [i32
 /// # Errors
 /// Returns [`KernelError::BufferLength`] if `coeffs` misses a layout position.
 #[cfg(test)]
-pub(crate) fn forward_scalar(
-    layout: &SecondaryTransformLayout,
-    coeffs: &mut [i32],
-) -> Result<(), KernelError> {
-    let x = gather(layout, coeffs)?;
-    let mut sums = [0; 32];
-    for (sum, row) in sums
-        .iter_mut()
-        .zip(layout.kernel.chunks_exact(layout.width))
-    {
-        *sum = row.iter().zip(&x).map(|(&k, &v)| i32::from(k) * v).sum();
+pub(crate) fn forward_scalar(layout: &Layout, coeffs: &mut [i32]) -> Result<(), KernelError> {
+    let mut x = [0; 48];
+    gather(layout, coeffs, &mut x)?;
+    coeffs.fill(0);
+    let rows = layout.kernel.chunks_exact(layout.width);
+    for (&pos, row) in layout.inputs.iter().zip(rows) {
+        let sum = row.iter().zip(&x).map(|(&k, &v)| i32::from(k) * v).sum();
+        coeffs[usize::from(pos)] = round2_signed_i32(sum, 7);
     }
-    scatter(layout, &sums[..layout.n], coeffs);
     Ok(())
 }
 
-/// [`forward_scalar`] with eight-lane dot products.
+/// The in-place forward secondary transform using signed pairwise products.
 ///
 /// # Errors
 /// Returns [`KernelError::BufferLength`] if `coeffs` misses a layout position.
-pub(crate) fn forward_simd(
-    layout: &SecondaryTransformLayout,
-    coeffs: &mut [i32],
-) -> Result<(), KernelError> {
-    let x = gather(layout, coeffs)?;
-    let x = &x[..layout.width];
-    let mut sums = [0; 32];
+pub(crate) fn forward_simd(layout: &Layout, coeffs: &mut [i32]) -> Result<(), KernelError> {
+    let mut x = [0; 48];
+    gather(layout, coeffs, &mut x)?;
+    coeffs.fill(0);
+    project(layout, &x, |i, v| coeffs[i] = v);
+    Ok(())
+}
+
+/// The sum of squares of the rounded outputs without writing the transformed block.
+pub(crate) fn energy(layout: &Layout, coeffs: &[i32]) -> Result<u64, KernelError> {
+    let mut x = [0; 48];
+    gather(layout, coeffs, &mut x)?;
+    let mut cost = 0;
+    project(layout, &x, |_, v| {
+        cost += u64::from(v.unsigned_abs()).pow(2);
+    });
+    Ok(cost)
+}
+
+#[inline]
+fn project(layout: &Layout, x: &[i32; 48], mut emit: impl FnMut(usize, i32)) {
     super::encode_simd!(simd => {
-        for (sum, row) in sums
-            .iter_mut()
-            .zip(layout.kernel.chunks_exact(layout.width))
-        {
-            let mut acc = i32x8::splat(simd, 0);
-            for (k, v) in row.chunks_exact(LANES).zip(x.chunks_exact(LANES)) {
-                let (lo, hi) = i8x16::from_slice(simd, k).widen();
-                let (low0, low1) = lo.widen();
-                let (high0, high1) = hi.widen();
-                acc += low0.combine(low1) * i32x8::from_slice(simd, &v[..8]);
-                acc += high0.combine(high1) * i32x8::from_slice(simd, &v[8..]);
+        let split = layout.bound > 1 << 15;
+        let mut packed = [(i16x16::splat(simd, 0), i16x16::splat(simd, 0)); 3];
+        for (pair, v) in packed.iter_mut().zip(x[..layout.width].chunks_exact(LANES)) {
+            let a = i32x8::from_slice(simd, &v[..8]);
+            let b = i32x8::from_slice(simd, &v[8..]);
+            if split {
+                pair.0 = simd.relaxed_narrow_i32x8(a >> 8, b >> 8);
+                pair.1 = simd.relaxed_narrow_i32x8(a & 255, b & 255);
+            } else {
+                pair.0 = simd.relaxed_narrow_i32x8(a, b);
             }
-            *sum = acc.reduce_sum();
+        }
+        let rows = layout.kernel.chunks_exact(layout.width);
+        for (&pos, row) in layout.inputs.iter().zip(rows) {
+            let mut acc = i32x8::splat(simd, 0);
+            for (k, &(high, low)) in row.chunks_exact(LANES).zip(&packed) {
+                let (lo, hi) = i8x16::from_slice(simd, k).widen();
+                let w = lo.combine(hi);
+                let dot = high.pairwise_dot_product(w);
+                acc += if split {
+                    (dot << 8) + low.pairwise_dot_product(w)
+                } else {
+                    dot
+                };
+            }
+            emit(usize::from(pos), round2_signed_i32(acc.reduce_sum(), 7));
         }
     });
-    scatter(layout, &sums[..layout.n], coeffs);
-    Ok(())
 }
 
 #[cfg(test)]
@@ -148,10 +161,11 @@ mod tests {
             seed in prop::collection::vec(-300_000i32..170_000, 1024),
         ) {
             let layout = secondary_transform_layout(&params).unwrap();
-            let len = params.w * params.h;
-            let mut scalar = seed[..len].to_vec();
+            let mut scalar = seed[..params.w * params.h].to_vec();
             let mut simd = scalar.clone();
             forward_scalar(&layout, &mut scalar).unwrap();
+            let expected = scalar.iter().map(|&v| i64::from(v).pow(2)).sum::<i64>();
+            prop_assert_eq!(energy(&layout, &simd).unwrap(), expected.unsigned_abs());
             forward_simd(&layout, &mut simd).unwrap();
             prop_assert_eq!(scalar, simd);
         }
@@ -166,12 +180,9 @@ mod tests {
         ) {
             let layout = secondary_transform_layout(&params).unwrap();
             let mut coeffs = vec![0; params.w * params.h];
-            let mut forward = [0; 32];
-            for (r, slot) in forward[..layout.n].iter_mut().enumerate() {
-                *slot = values[r];
-            }
-            for (&value, &pos) in forward[..layout.n].iter().zip(&layout.inputs) {
-                coeffs[usize::from(pos)] = value;
+            let forward = &values[..layout.n];
+            for (r, &pos) in layout.inputs[..layout.n].iter().enumerate() {
+                coeffs[usize::from(pos)] = forward[r];
             }
             secondary_inverse_transform_with(
                 crate::test_simd_backend(),
@@ -201,9 +212,15 @@ mod tests {
             bit_depth: BitDepth::Eight,
         })
         .unwrap();
+        let mut coeffs = [19; 16];
         assert!(matches!(
-            forward_simd(&layout, &mut [0; 16]),
+            energy(&layout, &coeffs),
             Err(KernelError::BufferLength { .. })
         ));
+        assert!(matches!(
+            forward_simd(&layout, &mut coeffs),
+            Err(KernelError::BufferLength { .. })
+        ));
+        assert_eq!(coeffs, [19; 16]);
     }
 }
