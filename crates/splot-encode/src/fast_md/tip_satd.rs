@@ -71,6 +71,8 @@ const fn unit(x: usize, y: usize) -> usize {
 }
 
 /// The SATD of the TIP prediction `prediction` of `leaf`, whose vector is `mv`.
+/// TIP predicts no unit outside the frame, so no block that crosses its edge
+/// is kept.
 pub(crate) fn tip_satd(
     syntax: &mut IntraTileSyntax,
     coder: &mut SourceResidualCoder<'_>,
@@ -78,7 +80,6 @@ pub(crate) fn tip_satd(
     (prediction, mv): (InterPrediction, MotionVector),
 ) -> crate::tile_writer::Result<Option<u64>> {
     let visible = coder.source.visible_luma()?;
-    // TIP predicts no unit outside the frame.
     let kept = width.max(height) <= REGION
         && left + width <= visible.0.next_multiple_of(8)
         && top + height <= visible.1.next_multiple_of(8);
