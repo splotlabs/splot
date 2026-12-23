@@ -15,7 +15,6 @@ use super::{MASK_LENGTHS, black_box, build_backend, cctx, compound, distortion, 
 enum Boundary {
     Direct,
     Bound,
-    Prepared,
     Production,
 }
 
@@ -107,7 +106,6 @@ impl<F: FnOnce() -> u64> Workload<F> {
         let implementation = implementation.into();
         let timing = match implementation.boundary {
             Boundary::Direct => "",
-            Boundary::Prepared => r#","timed_work":"prepared-inputs""#,
             Boundary::Bound | Boundary::Production => r#","timed_work":"complete-operation""#,
         };
         let descriptor = format!(
@@ -199,25 +197,6 @@ impl<F: FnOnce() -> u64> Workload<F> {
         self.variant(
             name,
             Implementation::from(implementation).bound(build_backend()),
-            initial,
-            run,
-            oracle,
-        );
-    }
-
-    pub(in crate::kernels) fn prepared<S: Debug + PartialEq, R: Debug + PartialEq>(
-        &self,
-        (name, implementation): (&str, &str),
-        initial: impl Fn() -> S,
-        run: impl Fn(&mut S) -> R,
-        oracle: impl Fn(&mut S) -> R,
-    ) {
-        self.variant(
-            name,
-            Implementation {
-                boundary: Boundary::Prepared,
-                ..implementation.into()
-            },
             initial,
             run,
             oracle,
