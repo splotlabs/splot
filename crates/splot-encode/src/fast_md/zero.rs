@@ -6,7 +6,7 @@
 use crate::encoder_syntax::{IntraTileSyntax, TransformBlock, tx_log2};
 use crate::intra_frame::SourceResidualCoder;
 use crate::kernels::{BlockDims, kernels};
-use crate::preset::PresetParams;
+use crate::preset::{PresetContext, PresetParams};
 use crate::rd::Lambda;
 use crate::tile_writer::TileWriterError;
 
@@ -53,10 +53,14 @@ impl FastZeroCache {
         self.chroma_lambda_q16 = chroma.sse_per_bit_q16();
     }
 
-    pub(crate) const fn prefers_dct_only(&self, lossless: bool, preset: &PresetParams) -> bool {
+    pub(crate) const fn prefers_dct_only(
+        &self,
+        lossless: bool,
+        (preset, context): (&PresetParams, PresetContext),
+    ) -> bool {
         self.enabled
             && !lossless
-            && crate::tx_choice::tx_type_candidates(preset) <= 1
+            && crate::tx_choice::tx_type_candidates(preset, context) <= 1
             && !preset.inter_ist
     }
 

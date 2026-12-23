@@ -682,7 +682,7 @@ fn search<S: PartitionSearch>(
             leaf = Some(choice);
             cost.rate += rate;
             let (w, h) = coder.block_log2(node)?;
-            let exact_zero_leaf = preset.full_trials == 0
+            let exact_zero_leaf = preset.full_trials.at(coder.context()) == 0
                 && (breakout > 0 || screen)
                 && !coder.leaf_coded()
                 && cost.distortion == 0

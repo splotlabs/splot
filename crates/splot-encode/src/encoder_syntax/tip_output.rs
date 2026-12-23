@@ -12,10 +12,9 @@ use splot_recon::DecodedFrame;
 use super::super::intra::sequence_bit_depth;
 use super::{EncoderReferences, settled_state};
 use super::{EncoderSyntaxError, Result, rule};
+use splot_decode::codec_shared::CodecSample;
 use splot_decode::codec_shared::pipeline::frame_ref_update_from_core;
-use splot_decode::codec_shared::prediction::inter::{
-    FrameDecodeGeometry, block::tip, resolve_tip_output_core,
-};
+use splot_decode::codec_shared::prediction::inter::{FrameDecodeGeometry, resolve_tip_output_core};
 
 impl EncoderReferences {
     /// The TIP output frame header `core` with the quantizer the decoder
@@ -45,8 +44,7 @@ impl EncoderReferences {
         )
         .map_err(rule("TIP output geometry"))?;
         let frame =
-            tip::reconstruct_output_u16(self.backend, &self.sequence, &core, &self.state, geometry)
-                .map(|(frame, _)| frame)
+            CodecSample::tip_output(self.backend, &self.sequence, &core, &self.state, geometry)
                 .map_err(rule("TIP output"))?;
         Ok((core, frame))
     }

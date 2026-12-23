@@ -136,7 +136,7 @@ const TOOL_ROWS: [(&str, [&str; 5]); 61] = [
 
 /// [`TOOL_ROWS`] overrides for preset 5 so Pass-1 p5 golden tests stay decoupled
 /// from production `PRESETS[5]` ladder tuning.
-const P5_TOOL_OVERRIDES: [(&str, &str); 25] = [
+const P5_TOOL_OVERRIDES: [(&str, &str); 27] = [
     ("min_block_log2", "2"),
     ("fast_partition", "0"),
     ("intra_gate", "255"),
@@ -151,6 +151,8 @@ const P5_TOOL_OVERRIDES: [(&str, &str); 25] = [
     ("ssim_aq", "0"),
     ("light_leaf", "255"),
     ("fast_md", "0"),
+    ("full_trials", "0"),
+    ("tx_type_depth", "2"),
     ("tx_type_model_keep", "0"),
     ("inter_ddt", "false"),
     ("subpel_depth", "2"),
@@ -867,14 +869,14 @@ pub(crate) fn recon_bytes(coded: &CodedFrame, bit_depth: BitDepth) -> Vec<u8> {
 }
 
 /// The frame of `width` columns with the packed visible planes `[y, u, v]`.
-pub(crate) fn decoded_frame(
+pub(crate) fn decoded_frame<T: ReconSample>(
     bit_depth: BitDepth,
     chroma: PixelFormat,
     width: usize,
-    [y, u, v]: [Vec<u16>; 3],
-) -> DecodedFrame<u16> {
+    [y, u, v]: [Vec<T>; 3],
+) -> DecodedFrame<T> {
     let luma = PlaneSize::new(width, y.len() / width).unwrap();
-    let plane = |size: PlaneSize, samples: Vec<u16>| {
+    let plane = |size: PlaneSize, samples: Vec<T>| {
         let rect = PlaneRect::new(0, 0, size.width(), size.height()).unwrap();
         Plane::from_vec(size, size.width(), rect, samples).unwrap()
     };
