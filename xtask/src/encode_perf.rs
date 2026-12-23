@@ -10,25 +10,15 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
-use serde::{Deserialize, Serialize};
 
 use crate::conformance::build_splot_binary;
 use crate::perf;
 use crate::util::{
-    ensure_dir, load_toml, os_args, read_bytes, read_text, run_checked, run_cmd, sha256_hex,
-    write_bytes, ws_args,
+    ensure_dir, os_args, read_bytes, read_text, run_checked, run_cmd, sha256_hex, write_bytes,
+    ws_args,
 };
 
-const BASELINE_REL: &str = "tests/perf/encode-baseline.toml";
-const BASELINE_HEADER: &str = "\
-# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
-# SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
-#
-# Encode instruction-count baselines (DynamoRIO inscount, smallest of three
-# runs) for `cargo xtask encode-perf`. Rows with ir_stable = 0 are unrecorded
-# and only print. Re-bless on a Linux runner with DynamoRIO after a toolchain
-# bump or an intended encoder change: `cargo xtask encode-perf --bless`.
-";
+const ACCEPT_KEY: &str = "Encode-Perf-Accept";
 const TOLERANCE_PCT: f64 = 0.5;
 
 type Clip = (&'static str, usize, usize, usize, &'static [u8]);
@@ -59,20 +49,6 @@ fn kernel_matches(symbol: &str, key: &str) -> bool {
         });
         !key.ends_with("::") || (rest.starts_with(|c: char| c.is_ascii_digit()) && !legacy_hash)
     })
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Baseline {
-    row: Vec<Row>,
-}
-
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Row {
-    clip: String,
-    preset: u8,
-    ir_stable: u64,
 }
 
 /// Generates a deterministic 8-bit 4:2:0 Y4M clip.
@@ -137,12 +113,16 @@ fn timed_run(splot: &Path, args: &[OsString]) -> Result<(Duration, Option<u64>)>
 /// Options of `cargo xtask encode-perf`.
 #[derive(clap::Args, Debug)]
 pub(crate) struct EncodePerfOptions {
+    /// Revision to compare with. Without it, the counts are only printed.
     #[arg(long)]
-    pub(crate) bless: bool,
-    #[arg(long)]
+    pub(crate) base: Option<String>,
+    /// Release binary of the base revision to use without a build.
+    #[arg(long, requires = "base")]
+    pub(crate) base_bin: Option<PathBuf>,
+    #[arg(long, requires = "base")]
+    pub(crate) report_only: bool,
+    #[arg(long, conflicts_with = "base")]
     pub(crate) coverage: bool,
-    #[arg(long, conflicts_with_all = ["coverage", "bless"])]
-    pub(crate) parallel: bool,
     #[arg(long, default_value_t = 3)]
     pub(crate) runs: usize,
     /// Release binary to use without a build.
@@ -150,10 +130,18 @@ pub(crate) struct EncodePerfOptions {
     pub(crate) head_bin: Option<PathBuf>,
 }
 
+fn row_name(clip: &str, preset: u8) -> String {
+    format!("{clip}-p{preset}")
+}
+
 /// Runs the encoder speed harness.
 pub(crate) fn run_encode_perf(root: &Path, options: &EncodePerfOptions) -> Result<()> {
     let work = root.join("target/encode-perf");
     ensure_dir(&work)?;
+    let dr = perf::dynamorio();
+    if options.base.is_some() && dr.is_none() {
+        bail!("encode-perf --base requires DynamoRIO (set DYNAMORIO_HOME)");
+    }
     let splot = options
         .head_bin
         .clone()
@@ -161,31 +149,36 @@ pub(crate) fn run_encode_perf(root: &Path, options: &EncodePerfOptions) -> Resul
     if options.coverage {
         return run_coverage(&splot, &work);
     }
-    let baseline_path = root.join(BASELINE_REL);
-    let mut baseline: Baseline = load_toml(&baseline_path)?;
-    let dr = perf::dynamorio();
-    if (options.parallel || options.bless) && dr.is_none() {
-        bail!("encode-perf --parallel/--bless requires DynamoRIO (set DYNAMORIO_HOME)");
-    }
     let client = dr
-        .as_ref()
-        .map(|(h, d)| {
-            Ok::<_, anyhow::Error>((
-                d.clone(),
-                perf::build_client(root, h, &work.join("perf-client"))?,
-            ))
-        })
+        .map(|(h, d)| perf::build_client(root, &h, &work.join("perf-client")).map(|lib| (d, lib)))
         .transpose()?;
-    let mut regressions = Vec::new();
+    let rows: Vec<String> = CLIPS
+        .iter()
+        .flat_map(|&(name, .., presets)| presets.iter().map(move |&p| row_name(name, p)))
+        .collect();
+    let base_bin = options.base_bin.as_deref();
+    let base = options
+        .base
+        .as_ref()
+        .map(|rev| perf::Base::new(root, rev, base_bin, &splot, ACCEPT_KEY, &rows))
+        .transpose()?;
+    println!(
+        "encode-perf: base {}",
+        base.as_ref()
+            .map_or("none, the counts are informational", |b| &b.sha)
+    );
     println!(
         "{:<15} {:>6} {:>9} {:>15} {:>15} {:>8}  sha256",
-        "clip", "preset", "fps", "instructions", "baseline", "delta%"
+        "clip", "preset", "fps", "head", "base", "delta%"
     );
+    let shown = |count: Option<u64>| count.map_or_else(|| "-".to_owned(), |c| c.to_string());
+    let mut regressions = Vec::new();
     for &(name, width, height, frames, presets) in &CLIPS {
         let input = work.join(format!("{name}.y4m"));
         write_bytes(&input, synthetic_y4m(width, height, frames))?;
         for &preset in presets {
-            let output = work.join(format!("{name}-p{preset}.ivf"));
+            let row = row_name(name, preset);
+            let output = work.join(format!("{row}.ivf"));
             let args = encode_args(preset, &input, &output);
             let (mut best, mut retired) = (Duration::MAX, None::<u64>);
             for _ in 0..options.runs.max(1) {
@@ -197,61 +190,39 @@ pub(crate) fn run_encode_perf(root: &Path, options: &EncodePerfOptions) -> Resul
                 frames as f64 / best.as_secs_f64(),
                 sha256_hex(&read_bytes(&output)?),
             );
-            let row = baseline
-                .row
-                .iter_mut()
-                .find(|r| r.clip == name && r.preset == preset);
-            let base = row.as_ref().map_or(0, |r| r.ir_stable);
-            let (count, delta) = match &client {
-                Some((drrun, lib)) => {
-                    let m = if options.parallel {
-                        perf::measure_parallel(drrun, lib, &splot, |cpu| {
-                            encode_args(
-                                preset,
-                                &input,
-                                &output.with_extension(format!("{cpu}.ivf")),
-                            )
-                        })?
-                    } else {
-                        perf::min(&perf::measure_runs(drrun, lib, &splot, &args)?)?
-                    };
-                    (Some(m), (base != 0).then(|| perf::delta_pct(base, m)))
-                }
-                None => (retired, None),
+            let measure = |bin: &Path| {
+                client.as_ref().map(|(drrun, lib)| {
+                    perf::measure_parallel(drrun, lib, bin, |cpu| {
+                        encode_args(preset, &input, &output.with_extension(format!("{cpu}.ivf")))
+                    })
+                })
             };
-            let shown = count.map_or_else(|| "-".to_owned(), |c| c.to_string());
-            let d_str = delta.map_or_else(|| "-".to_owned(), |d| format!("{d:+.3}"));
-            println!("{name:<15} {preset:>6} {fps:>9.3} {shown:>15} {base:>15} {d_str:>8}  {sha}");
-            match (options.bless, row, count) {
-                (true, Some(r), Some(m)) => r.ir_stable = m,
-                (true, None, Some(m)) => baseline.row.push(Row {
-                    clip: name.to_owned(),
-                    preset,
-                    ir_stable: m,
-                }),
-                _ => {}
-            }
-            if let Some(d) = delta
-                && d > TOLERANCE_PCT
-            {
-                regressions.push(format!("{name} p{preset}: {d:+.3}%"));
+            let head = measure(&splot).transpose()?.or(retired);
+            let base_count = base.as_ref().and_then(|b| measure(&b.bin)).transpose()?;
+            let delta = base_count.zip(head).map(|(b, h)| perf::delta_pct(b, h));
+            println!(
+                "{name:<15} {preset:>6} {fps:>9.3} {:>15} {:>15} {:>8}  {sha}",
+                shown(head),
+                shown(base_count),
+                delta.map_or_else(|| "-".to_owned(), |d| format!("{d:+.3}"))
+            );
+            if let (Some(b), Some(d)) = (&base, delta) {
+                let limit = TOLERANCE_PCT.max(perf::accepted_pct(&b.accepts, &row));
+                if d > limit {
+                    regressions.push(format!("{row} {d:+.3}% (limit {limit}%)"));
+                }
             }
         }
     }
-    if client.is_none() {
-        println!("encode-perf: instruction counts are informational (no DynamoRIO)");
-    }
-    if options.bless {
-        let body = toml::to_string(&baseline).context("serialize encode baseline")?;
-        write_bytes(&baseline_path, format!("{BASELINE_HEADER}\n{body}"))?;
-        println!("encode-perf: blessed {BASELINE_REL}");
-        return Ok(());
+    for (row, pct, reason) in base.iter().flat_map(|b| &b.accepts) {
+        println!("{ACCEPT_KEY}: {row} +{pct}% {reason}");
     }
     if !regressions.is_empty() {
-        bail!(
-            "encode instruction count regressed beyond {TOLERANCE_PCT}%: {}",
-            regressions.join(", ")
-        );
+        let message = format!("encode instruction count rose: {}", regressions.join(", "));
+        if !options.report_only {
+            bail!("{message}; see the table, or add an `{ACCEPT_KEY}:` trailer");
+        }
+        println!("::warning::{message}");
     }
     Ok(())
 }
