@@ -25,7 +25,7 @@ use splot_core::headers::metadata::{
 use splot_core::headers::sequence::{SequenceHeader, TimingInfo};
 use splot_core::span::ByteOffset;
 use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, TemporalLayerId};
-use splot_recon::{DecodedFrame, PixelFormat, PlaneId, for_each_sample_byte_chunk};
+use splot_recon::{DecodedFrame, PixelFormat, PlaneId, ReconSample, for_each_sample_byte_chunk};
 
 use crate::config::Config;
 use crate::error::{Error, Result};
@@ -538,9 +538,9 @@ impl FrameHash {
     /// full reconstruction for prediction.
     #[cold]
     #[inline(never)]
-    pub(crate) fn obu(
+    pub(crate) fn obu<T: ReconSample>(
         self,
-        recon: &DecodedFrame<u16>,
+        recon: &DecodedFrame<T>,
         sequence: &SequenceHeader,
         (xlayer, mlayer, tlayer): (ExtendedLayerId, EmbeddedLayerId, TemporalLayerId),
     ) -> Result<Vec<u8>> {
