@@ -3,17 +3,10 @@
 
 use splot_recon::ReconSample;
 
-use crate::kernels::{tail_lengths, test_samples};
+use crate::kernels::{samples, tail_lengths};
 use proptest::prelude::*;
 
 use super::super::{BlockDims, EncoderKernels, ScalarKernels, SimdKernels};
-
-/// Pseudo-random samples with the extremes of 8 bits for `u8` and 10 for `u16`.
-fn samples<T: ReconSample>(len: usize, seed: u32) -> Vec<T> {
-    let bits = if T::MAX_VALUE == 255 { 8 } else { 10 };
-    let samples = test_samples(len, bits, seed).into_iter();
-    samples.map(|x| T::try_from_u16(x).unwrap()).collect()
-}
 
 fn side() -> impl Strategy<Value = usize> {
     (2u32..=8).prop_map(|log2| 1usize << log2)

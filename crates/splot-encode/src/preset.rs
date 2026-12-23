@@ -104,7 +104,8 @@ pub struct PresetParams {
     /// Luma types per block that get the exact trial: `0` tries every offered
     /// type; `k` ranks the offered types by the plain deadzone levels (error in
     /// the coefficient domain plus their frozen rate) and tries the best `k`.
-    /// `2` at p4-p6.
+    /// `1` codes the type whose coefficients cost least in the price of the
+    /// first partition pass, without a trial. `2` at p4-p6, `1` at p10.
     pub tx_type_model_keep: u8,
     /// Residual-guided luma transform-type early exit (`0..=2`): `0` disables
     /// early exit; `1` evaluates `DCT_DCT` first when offered and skips the
@@ -1872,9 +1873,9 @@ preset_table! {
         "Run the quantization trellis during luma transform search and before the chroma search."
         tcq_type_trellis:      [ true,  true,  true,  true,  true,  true,  true, false, false, false, false],
         "Depth of the luma transform-type search. Zero uses DCT_DCT for each intra luma block."
-        tx_type_depth:         [    8,     8,     3,     3,     2,     2,     2,     1,     1,     1,     0],
-        "Number of ranked luma transform types to test exactly. Zero tests all offered types."
-        tx_type_model_keep:    [    0,     0,     0,     0,     2,     2,     2,     0,     0,     0,     0],
+        tx_type_depth:         [    8,     8,     3,     3,     2,     2,     2,     1,     1,     1,     2],
+        "Number of ranked luma transform types to test exactly. Zero tests all offered types. One codes the cheapest type without a test."
+        tx_type_model_keep:    [    0,     0,     0,     0,     2,     2,     2,     0,     0,     0,     1],
         "Skip remaining luma transform types when DCT_DCT yields eob == 0 (1) or eob <= 1 (2). Zero disables early exit." [0, 2]
         tx_eob_skip:           [    0,     0,     0,     0,     0,     0,     0,     2,     2,     2,     2],
         "Code enable_chroma_dctonly: every chroma block uses DCT_DCT."
