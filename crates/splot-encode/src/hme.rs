@@ -25,7 +25,7 @@ use crate::frame::{SourceFrame, SourcePlanes};
 use crate::kernels::kernels;
 use crate::kernels::motion::{Motion, WAYS, half_row, luma_row, sad8x8};
 use crate::preset::PresetParams;
-use splot_recon::{PlaneSize, ReconSample};
+use splot_recon::{PlaneSize, PlaneSlice, ReconSample};
 
 /// The side of a superblock, the unit of the search, in full samples.
 pub(crate) const SB: usize = 64;
@@ -166,6 +166,12 @@ impl<T: Copy + Default> Plane<T> {
 }
 
 impl<T: ReconSample> Plane<T> {
+    /// The samples without the padding; `None` for a plane without samples.
+    pub(crate) fn visible(&self) -> Option<PlaneSlice<'_, T>> {
+        let samples = self.samples.get(self.pad * self.stride + self.pad..)?;
+        PlaneSlice::from_strided(samples, self.stride, self.width, self.height).ok()
+    }
+
     /// The plane of the rounded 2×2 means, padded by `pad`.
     pub(crate) fn halved(&self, pad: usize) -> Self {
         let (width, height) = (self.width.div_ceil(2), self.height.div_ceil(2));
