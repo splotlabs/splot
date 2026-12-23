@@ -81,8 +81,7 @@ pub(crate) trait PartitionSearch {
     fn leaf_coded(&self) -> bool {
         true
     }
-    /// Whether a memoized `tree` can be coded wherever its node is visited
-    /// again; otherwise a later visit that cannot code it searches the node.
+    /// Whether a memoized `tree` can be coded in any order of the blocks before it.
     fn replays(&self, _tree: &PartitionTree) -> bool {
         true
     }
