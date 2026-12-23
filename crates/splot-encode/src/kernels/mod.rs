@@ -715,6 +715,7 @@ define_encoder_kernels! {
 
     /// The SADs of `src` against the blocks of `pred` at each of the
     /// `out.len()` horizontal offsets `0, 1, ..` ([`distortion::sad_row_simd`]).
+    /// Each row of `pred` holds `out.len() - 1` samples past the block.
     fn sad_row<A, B>(
         src: &[A],
         src_stride: usize,
