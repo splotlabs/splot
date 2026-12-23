@@ -9,11 +9,12 @@ mod first_pass;
 mod intra;
 mod partition;
 mod residual_model;
+mod screen_tree;
 mod staged;
 mod tip_satd;
 mod zero;
 
-use first_pass::FirstPass;
+pub(crate) use first_pass::FirstPass;
 use intra::{
     INTER_INTRA_MODES, best_chroma_mode, choose_intra_leaf, maybe_pick_screen_intra,
     score_intra_modes, try_intrabc_leaf,
@@ -22,6 +23,7 @@ use partition::{FastLevels, select_fast_levels};
 
 use crate::mode_decision::estimate_search::EstimateResidualCoder;
 use crate::mode_decision::two_pass_partition;
+pub(crate) use screen_tree::ScreenTree;
 pub(crate) use staged::choose_leaf_shortlist;
 pub(crate) use tip_satd::{TIP_VECTORS, TipSatds, tip_satd};
 pub(crate) use zero::FastZeroCache;
@@ -234,7 +236,7 @@ pub(crate) fn code_tile_single_pass(tile: SinglePassTile<'_>) -> Result<CodedTil
     let mut blocks = Vec::with_capacity(8);
     let mut intra_out = Vec::new();
     let mut luma_partitions = HashMap::new();
-    let mut first_pass = FirstPass::new(bit_depth).map_err(coding("first partition pass"))?;
+    let mut first_pass = FirstPass::new(bit_depth);
     let depth = u32::from(bit_depth.bits()) - 8;
 
     while let Some(root) = writer.next_superblock_root() {

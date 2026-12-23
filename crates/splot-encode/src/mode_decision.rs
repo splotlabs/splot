@@ -139,6 +139,7 @@ pub(crate) struct TrialScratch {
     leaves: HashMap<(usize, usize, usize), Vec<(LeafBlock, LeafChoice)>>,
     modes: md_cache::MdModeCache,
     memo: PartitionMemo<PartitionNode>,
+    first_pass: Option<crate::fast_md::FirstPass>,
 }
 
 /// Codes partition and leaf trials into the facade of one superblock search.
@@ -174,6 +175,8 @@ pub(crate) struct TrialCoder<'a, 'b> {
     /// Per-superblock winning leaf choices reused when a partition revisit
     /// searches the same block again.
     modes: md_cache::MdModeCache,
+    /// The only partition of each luma node of a screen key frame.
+    tree: Option<crate::fast_md::ScreenTree>,
 }
 
 impl<'a, 'b> TrialCoder<'a, 'b> {
@@ -219,6 +222,7 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
             kept: None,
             leaves: scratch.leaves,
             modes: scratch.modes,
+            tree: None,
         }
     }
 
@@ -231,6 +235,7 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
             leaves: self.leaves,
             modes: self.modes,
             memo: PartitionMemo::default(),
+            first_pass: None,
         }
     }
 
@@ -1788,15 +1793,17 @@ pub(crate) fn two_pass_partition(
     if syntax.leaf_segment_forces_globalmv() {
         return crate::segmentation::forced_globalmv_tree(syntax, root, preset);
     }
+    let mut first_pass = coder.trial_scratch.first_pass.take();
+    let presets = (preset, coder.context);
+    let tree = crate::fast_md::ScreenTree::search(&mut first_pass, syntax, coder, presets, root)?;
     let (luma, stride, ..) = coder.source.luma();
+    let levels = root.dimensions().ok().filter(|_| tree.is_none());
     let levels = select_first_pass_levels(
         motion.map(|_| open_loop),
         ((luma, stride), coder.intrabc),
-        root.dimensions()
-            .ok()
-            .map(|(w, _)| (root.col4() * 4, root.row4() * 4, w)),
+        levels.map(|(w, _)| (root.col4() * 4, root.row4() * 4, w)),
         (lambda, u32::from(coder.bit_depth.bits()) - 8),
-        (preset, coder.context),
+        presets,
     );
     #[cfg(test)]
     PD0_PASSES.set(PD0_PASSES.get() + usize::from(levels.is_some()));
@@ -1811,11 +1818,12 @@ pub(crate) fn two_pass_partition(
     let mut memo = core::mem::take(&mut scratch.memo);
     let mut trial = TrialCoder::with_scratch(syntax, coder, preset, lambda, motion, scratch);
     trial.reference_intra = reference_intra;
+    trial.tree = tree;
     trial.estimate = estimate_search::uses_estimate(preset, trial.syntax, trial.coder);
     let result =
         search_guided_with_memo(&mut trial, root, preset, lambda, levels.as_ref(), &mut memo);
     let mut scratch = trial.into_scratch();
-    scratch.memo = memo;
+    (scratch.memo, scratch.first_pass) = (memo, first_pass);
     coder.trial_scratch = scratch;
     Ok(result?.0)
 }
@@ -1973,6 +1981,13 @@ impl PartitionSearch for TrialCoder<'_, '_> {
                     "a chroma node that cannot merge luma",
                 ));
             }
+        }
+        if let Some(tree) = self.tree.as_ref().filter(|_| !node.is_chroma_part()) {
+            let keep = [tree.partition(node), Partition::None]
+                .iter()
+                .find_map(|kind| allowed.iter().position(|(allowed, _)| allowed == kind));
+            allowed.swap(0, keep.unwrap_or(0));
+            allowed.truncate(1);
         }
         Ok(allowed)
     }
