@@ -9,13 +9,14 @@
 //! a `u32` lane.
 
 use fearless_simd::{
-    Bytes as _, Simd, SimdBase, SimdCombine as _, SimdInt, SimdIntWiden as _, SimdSplit as _,
-    SimdWiden as _, i16x8, i16x16, i32x4, i32x8, u8x16, u16x8, u16x16, u32x4, u32x8, u64x4,
+    Bytes as _, Simd, SimdBase, SimdCombine as _, SimdInt, SimdIntWiden as _, SimdNarrow as _,
+    SimdSplit as _, SimdWiden as _, i16x8, i16x16, i32x4, i32x8, u8x16, u16x8, u16x16, u32x4,
+    u32x8, u64x4,
 };
 use splot_recon::ReconSample;
 
 use super::motion::load8;
-use super::{BlockDims, fresh_lanes, load_last16};
+use super::{BlockDims, fresh_lanes, load_last_i32x8, load_last16};
 
 /// The first `dims.height()` rows of a strided block, each `dims.width()` wide.
 #[cfg(test)]
@@ -280,6 +281,79 @@ pub(super) fn sse_simd<A: ReconSample, B: ReconSample>(
         packs(simd, (src, src_stride), (pred, pred_stride), dims, #[inline(always)] |a, b| {
             acc += square_pairs(a, b);
         });
+        sum_pairs(acc)
+    })
+}
+
+#[cfg(test)]
+pub(super) fn residual_sse_scalar<A: ReconSample, B: ReconSample>(
+    (src, src_stride): (&[A], usize),
+    (pred, pred_stride): (&[B], usize),
+    residual: &[i32],
+    dims: BlockDims,
+    (width, height): (usize, usize),
+    max: u16,
+) -> u64 {
+    (0..height)
+        .flat_map(|y| (0..width).map(move |x| (x, y)))
+        .map(|(x, y)| {
+            let change = i64::from(residual[y * dims.width() + x]);
+            let sample = i64::from(pred[y * pred_stride + x].to_u16()) + change;
+            let source = i64::from(src[y * src_stride + x].to_u16());
+            source.abs_diff(sample.clamp(0, max.into())).pow(2)
+        })
+        .sum()
+}
+
+/// The [`square_pairs`] of `a` and `b` plus the residual `lo` and `hi`. A sum
+/// that saturates `i16` is past `max` too.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn changed_square_pairs<S: Simd>(
+    simd: S,
+    (a, b): (u16x16<S>, u16x16<S>),
+    [lo, hi]: [i32x8<S>; 2],
+    max: i16x16<S>,
+) -> u32x8<S> {
+    let sum = b.cast_signed().saturating_add(lo.saturating_narrow(hi));
+    let sample = sum.max(i16x16::splat(simd, 0)).min(max);
+    square_pairs(a, sample.cast_unsigned())
+}
+
+/// [`residual_sse_scalar`] in 16 lanes.
+pub(super) fn residual_sse_simd<A: ReconSample, B: ReconSample>(
+    (src, src_stride): (&[A], usize),
+    (pred, pred_stride): (&[B], usize),
+    residual: &[i32],
+    dims: BlockDims,
+    (width, height): (usize, usize),
+    max: u16,
+) -> u64 {
+    assert!(width * height <= SSE_BATCH, "block of too many samples");
+    super::encode_simd!(simd => {
+        let max = i16x16::splat(simd, max as i16);
+        let mut acc = u32x8::splat(simd, 0);
+        if (width, height) == (dims.width(), dims.height()) {
+            let mut groups = residual[..width * height].as_chunks::<8>().0.iter();
+            packs(simd, (src, src_stride), (pred, pred_stride), dims, #[inline(always)] |a, b| {
+                if let (Some(lo), Some(hi)) = (groups.next(), groups.next()) {
+                    let residual = [lo, hi].map(|group| i32x8::load_array_ref(simd, group));
+                    acc += changed_square_pairs(simd, (a, b), residual, max);
+                }
+            });
+        } else {
+            for y in 0..height {
+                let mut residual = &residual[y * dims.width()..][..width];
+                let (a, b) = (&src[y * src_stride..][..width], &pred[y * pred_stride..][..width]);
+                row_packs(simd, a, b, #[inline(always)] |a, b| {
+                    let (group, rest) = residual.split_at(residual.len().min(16));
+                    let lo = &group[..group.len().saturating_sub(8)];
+                    let group = [lo, group].map(|group| load_last_i32x8(simd, group));
+                    acc += changed_square_pairs(simd, (a, b), group, max);
+                    residual = rest;
+                });
+            }
+        }
         sum_pairs(acc)
     })
 }

@@ -850,7 +850,7 @@ pub struct PresetParams {
     /// key and base frames take the full decision.
     pub fast_md: Levels<u8>,
     /// Psychovisual RD in percent: the trial distortion of a luma block
-    /// adds its AC-energy loss (`PaddedSource::ac_loss`). `0` in every row;
+    /// adds its AC-energy loss (`TileSamples::block_ac_loss`). `0` in every row;
     /// `Tune::Vq` sets 50.
     pub psy_rd: u8,
     /// Wavefront search: the superblocks of one tile search in parallel,

@@ -81,9 +81,8 @@ fn run_case<T: ReconSample + SummedSample>(
     let residual: Vec<i32> = input.iter().map(|v| i32::from(v.to_u16()) - 128).collect();
     let label = format!("recon/add_residual/{bits}bit/16x16");
     if selected_case(&label) {
-        let mut out = vec![T::try_from_u16(max).unwrap(); 258];
         let desc = format!(
-            r#"{{"version":1,"parity":true,"bit_depth":{bits},"samples":256,"output_offset_samples":1,"output_guard":{max}}}"#
+            r#"{{"version":2,"parity":true,"bit_depth":{bits},"samples":256,"writes_prediction":true}}"#
         );
         let is_u8 = T::u8_slice(&input).is_some();
         let imp = format!(
@@ -104,26 +103,43 @@ fn run_case<T: ReconSample + SummedSample>(
             KernelSource::generic(kind)
         };
         let fix = mk_fixture(sel, &label, &desc, fp, &imp, src);
+        let (plane, visible) = (
+            PlaneSize::new(16, 16).unwrap(),
+            PlaneRect::new(0, 0, 16, 16).unwrap(),
+        );
+        let info = DecodedFrameInfo::new(
+            OutputIndex::new(0),
+            depth,
+            PixelFormat::Monochrome,
+            plane,
+            visible,
+        );
+        let mut frame = CurrentFrameWorkspace::new(info.unwrap(), T::default()).unwrap();
+        let size = IntraRectBlockSize::new(4, 4).unwrap();
+        let luma = PlaneId::Y;
         checked_case(
             &label,
             &fix,
-            &mut out,
-            |buf| {
-                reconstruct_add_residual_with(
+            &mut frame,
+            |frame| {
+                let mut surface = CurrentFrameSurface::Frame(frame);
+                (surface.write_rect_block_with(backend, luma, 0, 0, size, black_box(&input)))
+                    .unwrap();
+                (surface.add_residual_rect_block_with(
                     backend,
-                    black_box(&input),
+                    luma,
+                    0,
+                    0,
+                    size,
                     black_box(&residual),
-                    depth,
-                    &mut buf[1..=256],
-                )
+                ))
                 .unwrap();
             },
-            |buf, ()| {
-                assert_eq!([buf[0].to_u16(), buf[257].to_u16()], [max; 2]);
-                for (i, &got) in buf[1..=256].iter().enumerate() {
-                    let want = (i64::from(input[i].to_u16()) + i64::from(residual[i]))
-                        .clamp(0, i64::from(max)) as u16;
-                    assert_eq!(got.to_u16(), want);
+            |frame, ()| {
+                for (i, (sample, change)) in input.iter().zip(&residual).enumerate() {
+                    let want = (i32::from(sample.to_u16()) + change).clamp(0, i32::from(max));
+                    let got = frame.reconstructed_sample(luma, i % 16, i / 16).unwrap();
+                    assert_eq!(i32::from(got.to_u16()), want);
                 }
             },
         );

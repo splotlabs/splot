@@ -85,6 +85,17 @@ fn synthetic_frame(config: &Config, seed: u32) -> SourceFrame {
     SourceFrame::new(config, u64::from(seed), planes).unwrap()
 }
 
+/// `source`, padded for the frame of `syntax` and installed there.
+fn install_source(
+    syntax: &mut IntraTileSyntax,
+    source: &SourceFrame,
+    chroma: PixelFormat,
+) -> Arc<PaddedSource> {
+    let padded = PaddedSource::for_tile(source, chroma, syntax);
+    syntax.samples.set_source(Arc::clone(&padded));
+    padded
+}
+
 fn config(width: u32, height: u32, bit_depth: BitDepth, preset: u8, qp: u16) -> Config {
     let mut config = Config::new(width, height);
     config.bit_depth = bit_depth;
@@ -908,9 +919,7 @@ fn superblock_search_is_deterministic_and_rolls_back() {
                 .unwrap();
         let mut writer =
             KeyFrameTileWriter::new(&frame.sequence, &core, &refs_for(&frame.sequence), 0).unwrap();
-        let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
-        let sb = writer.syntax().superblock_size4() * 4;
-        let padded = PaddedSource::new(&source, frame.chroma, mi_cols * 4 + sb, mi_rows * 4 + sb);
+        let padded = install_source(writer.syntax_mut(), &source, frame.chroma);
         let lambda = Lambda::from_qindex(90, config.bit_depth).unwrap();
         let mut coder = SourceResidualCoder::new(&padded, 90, config.bit_depth, params, lambda);
         let mut search = |coder: &mut SourceResidualCoder<'_>| {
@@ -1667,10 +1676,8 @@ fn inter_stream_of(
         .unwrap();
     let mut writer =
         KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
-    let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
-    let sb = writer.syntax().superblock_size4() * 4;
     let source = frame(config, 1);
-    let padded = PaddedSource::new(&source, coder.chroma, mi_cols * 4 + sb, mi_rows * 4 + sb);
+    let padded = install_source(writer.syntax_mut(), &source, coder.chroma);
     let lambda = Lambda::from_qindex(qindex, config.bit_depth).unwrap();
     let mut residual =
         SourceResidualCoder::new(&padded, qindex, config.bit_depth, &coder.preset, lambda);
@@ -1820,19 +1827,17 @@ impl ResidualCoder for ToolCount<'_, '_> {
         &mut self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
-        prediction: &[u16],
     ) -> core::result::Result<TransformDecision, TileWriterError> {
-        self.0.code(syntax, tx, prediction)
+        self.0.code(syntax, tx)
     }
 
     fn code_luma(
         &mut self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
-        prediction: &[u16],
         tx_types: &[TxType],
     ) -> core::result::Result<TransformDecision, TileWriterError> {
-        let decision = self.0.code_luma(syntax, tx, prediction, tx_types)?;
+        let decision = self.0.code_luma(syntax, tx, tx_types)?;
         self.1[0] += usize::from(decision.ist != crate::encoder_syntax::Ist::OFF);
         Ok(decision)
     }
@@ -1841,9 +1846,8 @@ impl ResidualCoder for ToolCount<'_, '_> {
         &mut self,
         syntax: &mut IntraTileSyntax,
         blocks: [&TransformBlock; 2],
-        predictions: [&[u16]; 2],
     ) -> core::result::Result<[TransformDecision; 2], TileWriterError> {
-        let decisions = self.0.code_chroma_pair(syntax, blocks, predictions)?;
+        let decisions = self.0.code_chroma_pair(syntax, blocks)?;
         self.1[1] += usize::from(decisions[0].cctx != 0);
         Ok(decisions)
     }
@@ -1882,9 +1886,7 @@ fn search_frame_at(
         .unwrap();
     let mut writer =
         KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
-    let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
-    let sb = writer.syntax().superblock_size4() * 4;
-    let padded = PaddedSource::new(source, coder.chroma, mi_cols * 4 + sb, mi_rows * 4 + sb);
+    let padded = install_source(writer.syntax_mut(), source, coder.chroma);
     let lambda = Lambda::from_qindex(qindex.into(), bit_depth).unwrap();
     let motion = MotionSearch::new(
         writer.syntax(),

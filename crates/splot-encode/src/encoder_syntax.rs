@@ -78,6 +78,7 @@ mod palette;
 mod parity;
 mod region;
 mod rollback;
+mod samples;
 mod segment;
 mod tcq;
 mod transform;
@@ -144,6 +145,10 @@ pub enum EncoderSyntaxError {
         /// The decoder error.
         source: BoxedSource,
     },
+    /// A block operation outside the samples of the tile. Unlike
+    /// [`Self::Unsupported`], no search skips the candidate for it.
+    #[error("tile samples: {0}")]
+    Samples(&'static str),
 }
 
 fn rule<E: std::error::Error + Send + Sync + 'static>(
@@ -943,6 +948,7 @@ pub struct IntraTileSyntax {
     chroma: ChromaFormatIdc,
     sb_size4: usize,
     tools: intra::IntraTools,
+    pub(crate) samples: samples::TileSamples,
     recon: intra::Recon,
     cdfs: TileCdfSubset,
     coeff: TileCoeffContextState,
@@ -1016,6 +1022,10 @@ impl IntraTileSyntax {
         let frame = minimal_partition_frame_facts(seq, core).map_err(rule("frame facts"))?;
         let (rows, cols) = tile_ranges(core, tile)?;
         let sb_size4 = frame.sb_size().num_4x4_wide();
+        let size = core
+            .frame_size
+            .ok_or(EncoderSyntaxError::Unsupported("missing frame size"))?;
+        let size = (size.width as usize, size.height as usize);
         let chroma = seq.general.chroma_format_idc;
         let mut tools = intra::IntraTools::new(seq, core, base_q_idx)?;
         tools.user_qm.clone_from(&start.user_qm);
@@ -1049,7 +1059,8 @@ impl IntraTileSyntax {
             bounds: TilePartitionBounds::new(rows.clone(), cols.clone()),
             chroma,
             sb_size4,
-            recon: intra::Recon::new(seq, core, &tools, (rows.clone(), cols.clone()), sb_size4)?,
+            samples: samples::TileSamples::new(size, chroma, tools.bit_depth, backend)?,
+            recon: intra::Recon::new(chroma, (rows.clone(), cols.clone()), sb_size4)?,
             tools,
             cdfs,
             coeff,
