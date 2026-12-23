@@ -13,7 +13,7 @@ use anyhow::Result;
 use clap::ValueEnum;
 
 /// Time between status lines on a terminal, where each replaces the one before.
-const REDRAW_PERIOD: Duration = Duration::from_millis(200);
+const REDRAW_PERIOD: Duration = Duration::from_millis(500);
 /// Time between status lines in a file or a pipe, which keeps them all.
 const LOG_PERIOD: Duration = Duration::from_secs(10);
 
@@ -69,7 +69,7 @@ impl Status {
             })
     }
 
-    /// The status after `elapsed` seconds. A completed pass has no percentage and no remaining time.
+    /// The status after `elapsed` seconds, with each number in a fixed width so that the text after it stays in place. A completed pass has no percentage and no remaining time.
     fn line(&self, elapsed: f64, completed: bool) -> String {
         let position = self.position();
         let of_total = self.total.map(|total| position / total as f64);
@@ -79,16 +79,19 @@ impl Status {
             .reduce(f64::max)
             .filter(|_| !completed)
             .map(|done| done.min(1.0));
-        let mut line = format!("{}  {}", self.label, clock(elapsed));
+        let mut line = format!("{}  {:>5}", self.label, clock(elapsed));
         let mut add = |part: std::fmt::Arguments<'_>| {
             let _ = write!(line, "  {part}");
         };
         if let Some(done) = done {
-            add(format_args!("{:.1}%", done * 100.0));
+            add(format_args!("{:>5.1}%", done * 100.0));
         }
         match self.total {
-            Some(total) => add(format_args!("frame {}/{total}", position as u64)),
-            None => add(format_args!("frame {}", position as u64)),
+            Some(total) => {
+                let width = total.to_string().len();
+                add(format_args!("frame {:>width$}/{total}", position as u64));
+            }
+            None => add(format_args!("frame {:>5}", position as u64)),
         }
         if position > 0.0 && elapsed > 0.0 {
             let fps = position / elapsed;
@@ -98,7 +101,10 @@ impl Status {
             }
         }
         if let Some(done) = done.filter(|&done| done > 0.0) {
-            add(format_args!("eta {}", clock(elapsed * (1.0 - done) / done)));
+            add(format_args!(
+                "eta {:>5}",
+                clock(elapsed * (1.0 - done) / done)
+            ));
         }
         if self.bytes > 0 {
             if let Some(rate) = self.rate {
@@ -108,16 +114,16 @@ impl Status {
             add(format_args!("{}B", scaled(self.bytes as f64)));
         }
         if let Some((quantizer, psnr_y)) = self.quality {
-            add(format_args!("q {quantizer:.0}  PSNR-Y {psnr_y:.2} dB"));
+            add(format_args!("q {quantizer:>3.0}  PSNR-Y {psnr_y:>5.2} dB"));
         }
         line
     }
 }
 
-/// `value` with about three significant digits.
+/// `value` with three significant digits, or more from 1000 on, in at least four columns.
 fn digits(value: f64) -> String {
-    let decimals = usize::from(value < 10.0) + usize::from(value < 100.0);
-    format!("{value:.decimals$}")
+    let decimals = usize::from(value < 9.995) + usize::from(value < 99.95);
+    format!("{value:>4.decimals$}")
 }
 
 /// `value` with the SI prefix that keeps it below 1000.
@@ -175,16 +181,19 @@ impl Shared {
                 .wake
                 .wait_timeout_while(self.lock(), period, |state| state.completed.is_none())
                 .unwrap_or_else(PoisonError::into_inner);
-            let mut text = if terminal { erase() } else { String::new() };
+            let completed = state.completed;
+            let mut text = String::new();
+            if terminal && (completed.is_some() || !state.notes.is_empty()) {
+                text = erase();
+            }
             for note in state.notes.drain(..) {
                 text.push_str(&note);
                 text.push('\n');
             }
-            let completed = state.completed;
             let elapsed = state.status.started.elapsed().as_secs_f64();
             let line = state.status.line(elapsed, completed == Some(true));
             if terminal && completed.is_none() {
-                text.push_str(&unwrapped(&line));
+                text.push_str(&redraw(&line));
             } else if completed.is_none() || state.status.position() > 0.0 {
                 text.push_str(&line);
                 text.push('\n');
@@ -207,12 +216,12 @@ fn erase() -> String {
     }
 }
 
-/// `line` cut at the edge of the terminal, so that [`erase`] removes all of it.
-fn unwrapped(line: &str) -> String {
+/// Puts `line` over the one before it, which does not flicker as [`erase`] would. The edge of the terminal cuts it.
+fn redraw(line: &str) -> String {
     if cfg!(windows) {
-        format!("{line:.79}")
+        format!("\r{line:<79.79}")
     } else {
-        format!("\x1b[?7l{line}\x1b[?7h")
+        format!("\r\x1b[?7l{line}\x1b[K\x1b[?7h")
     }
 }
 
@@ -274,24 +283,24 @@ mod tests {
             status.line(elapsed, completed)
         };
         let cases: [(f64, bool, Set, &str); 6] = [
-            (0.4, false, |_| (), "decode  0.4s  frame 0"),
+            (0.4, false, |_| (), "decode   0.4s  frame     0"),
             (
                 2.0,
                 false,
                 |s| (s.frames, s.input_done) = (240, Some(0.25)),
-                "decode  2.0s  25.0%  frame 240  120 fps  eta 6.0s",
+                "decode   2.0s   25.0%  frame   240   120 fps  eta  6.0s",
             ),
             (
                 100.0,
                 false,
                 |s| (s.frames, s.total, s.input_done) = (50, Some(100), Some(0.1)),
-                "decode  1:40  50.0%  frame 50/100  0.50 fps  eta 1:40",
+                "decode   1:40   50.0%  frame  50/100  0.50 fps  eta  1:40",
             ),
             (
                 4.0,
                 false,
                 |s| (s.frames, s.total) = (12, Some(10)),
-                "decode  4.0s  100.0%  frame 12/10  3.00 fps  eta 0.0s",
+                "decode   4.0s  100.0%  frame 12/10  3.00 fps  eta  0.0s",
             ),
             (
                 3723.0,
@@ -300,17 +309,24 @@ mod tests {
                     (s.frames, s.total, s.rate) = (7446, Some(7446), Some(25.0));
                     (s.bytes, s.quality) = (148_920_000, Some((117.6, 41.234)));
                 },
-                "decode  1:02:03  frame 7446/7446  2.00 fps  0.08x  4.00 Mb/s  149 MB  q 118  PSNR-Y 41.23 dB",
+                "decode  1:02:03  frame 7446/7446  2.00 fps  0.08x  4.00 Mb/s   149 MB  q 118  PSNR-Y 41.23 dB",
             ),
             (
                 1.0,
                 true,
                 |s| (s.frames, s.bytes, s.quality) = (1, 999, Some((0.0, f64::INFINITY))),
-                "decode  1.0s  frame 1  1.00 fps  999 B  q 0  PSNR-Y inf dB",
+                "decode   1.0s  frame     1  1.00 fps   999 B  q   0  PSNR-Y   inf dB",
             ),
         ];
         for (elapsed, completed, set, expected) in cases {
             assert_eq!(line(elapsed, completed, set), expected);
         }
+        let running: Set = |s| {
+            (s.frames, s.total, s.rate) = (1000, Some(5000), Some(30.0));
+            (s.bytes, s.quality) = (400_000, Some((99.0, 9.5)));
+        };
+        let widths =
+            [0.5, 4.0, 10.002, 59.94, 100.04, 599.0].map(|t| line(t, false, running).len());
+        assert_eq!(widths, [widths[0]; 6]);
     }
 }

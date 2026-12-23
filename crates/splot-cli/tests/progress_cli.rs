@@ -71,7 +71,7 @@ fn decode_reports_pictures_and_keeps_standard_output() {
         let lines: Vec<&str> = shown.lines().collect();
         assert_eq!(lines.len(), 2, "{shown}");
         assert_contains_all(lines[0], &["64x64 yuv420 8-bit, ", " threads, "]);
-        assert_contains_all(lines[1], &["decode  ", "frame 3", " fps", "b/s"]);
+        assert_contains_all(lines[1], &["decode  ", "frame     3", " fps", "b/s"]);
     }
 }
 
@@ -90,7 +90,7 @@ fn a_failed_decode_tells_how_far_it_came() {
     };
     let shown = decode(&input);
     let (status, diagnostic) = shown.split_once("rule_id: ").expect("a diagnostic");
-    assert_contains_all(status, &["%", "frame 2"]);
+    assert_contains_all(status, &["%", "frame     2"]);
     assert!(diagnostic.starts_with("decode/malformed-source"), "{shown}");
     let shown = decode(&Tmp::input("ivf", &stream[..40]));
     assert!(shown.starts_with("rule_id: "), "{shown}");
