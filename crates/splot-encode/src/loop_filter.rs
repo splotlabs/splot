@@ -1544,9 +1544,9 @@ impl Search<'_> {
 
 /// SSE of each visible plane of `frame` against `source`, which must have the
 /// same planes and sizes.
-pub(crate) fn frame_sse<T: ReconSample>(
-    source: [Option<PlaneSlice<'_, T>>; 3],
-    frame: &DecodedFrame<u16>,
+pub(crate) fn frame_sse<S: ReconSample, T: ReconSample>(
+    source: [Option<PlaneSlice<'_, S>>; 3],
+    frame: &DecodedFrame<T>,
 ) -> Result<[u64; 3]> {
     let mut sse = [0; 3];
     let planes = [PlaneId::Y, PlaneId::U, PlaneId::V].map(|id| frame.plane(id));
@@ -1564,9 +1564,9 @@ pub(crate) fn frame_sse<T: ReconSample>(
 
 /// SSE of `plane` against `source` over the visible part of
 /// `(left, top, width, height)`.
-fn plane_sse<T: ReconSample>(
-    source: PlaneSlice<'_, T>,
-    plane: &Plane<u16>,
+fn plane_sse<S: ReconSample, T: ReconSample>(
+    source: PlaneSlice<'_, S>,
+    plane: &Plane<T>,
     (left, top, width, height): (usize, usize, usize, usize),
 ) -> u64 {
     let right = left.saturating_add(width).min(source.width());

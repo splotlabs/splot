@@ -3,8 +3,8 @@
 
 use crate::headers::{EncoderStreamParams, EncoderToolFlags};
 use crate::headers::{
-    FrameFilterParams, FrameTiles, FrameWienerNs, KeyFrameTxParams, build_encoder_sequence_header,
-    build_key_frame_header,
+    FrameFilterParams, FrameGdf, FrameTiles, FrameWienerNs, KeyFrameTxParams,
+    build_encoder_sequence_header, build_key_frame_header,
 };
 use splot_core::headers::frame::{
     CcsoOffsets, CcsoPlaneParams, CdefStrengthSet, CdefStrengthSets, WienerNsCoeffs,
@@ -13,6 +13,7 @@ use splot_core::headers::frame::{
 use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
 use splot_recon::{BitDepth, DecodedFrameInfo, OutputIndex, PixelFormat, PlaneSize};
 
+use super::super::{EncoderReferences, GdfGrid, Ist, TxType, gdf_errors};
 use super::*;
 use splot_decode::codec_shared::filters::wienerns_lr::WienerNsLrTxSkipTransformRecord;
 
@@ -50,24 +51,121 @@ fn cell_classes_are_the_classes_the_restoration_applies() {
     }
 }
 
-fn check_cell_classes(bit_depth: BitDepthIdc, cdef_and_ccso: bool) {
-    let (width, height) = (128usize, 128usize);
-    let shift = if bit_depth == BitDepthIdc::Ten { 2 } else { 0 };
-    let max = (255i32 << shift) | ((1 << shift) - 1);
-    let seq = build_encoder_sequence_header(&EncoderStreamParams {
-        width: width as u32,
-        height: height as u32,
-        bit_depth,
-        chroma: ChromaFormatIdc::Yuv420,
-        sb_size: SuperblockSize::Block64x64,
-        tools: EncoderToolFlags {
-            loop_restoration: true,
-            cdef: true,
-            ccso: true,
-            ..EncoderToolFlags::default()
-        },
-    })
-    .unwrap();
+/// A key frame with filters: its headers, the records of its transform
+/// blocks, and tile syntax that turns every unit of every filter on.
+struct Case {
+    seq: SequenceHeader,
+    core: FrameHeaderCore,
+    recorder: FilterRecorder,
+    cdef: Vec<Option<usize>>,
+    ccso: Vec<Vec<u8>>,
+    lr_on: Vec<(LrUnit, LrUnitType)>,
+}
+
+impl Case {
+    fn new(
+        (bit_depth, chroma): (BitDepthIdc, ChromaFormatIdc),
+        (width, height): (usize, usize),
+        filters: &FrameFilterParams,
+        tiles: &FrameTiles,
+    ) -> Self {
+        let seq = build_encoder_sequence_header(&EncoderStreamParams {
+            width: width as u32,
+            height: height as u32,
+            bit_depth,
+            chroma,
+            sb_size: SuperblockSize::Block64x64,
+            tools: EncoderToolFlags {
+                loop_restoration: true,
+                cdef: true,
+                ccso: true,
+                gdf: true,
+                ..EncoderToolFlags::default()
+            },
+        })
+        .unwrap();
+        let tx = KeyFrameTxParams::default();
+        let core = build_key_frame_header(&seq, QINDEX, 0, filters, tx, tiles).unwrap();
+        let mut recorder = FilterRecorder::new(&seq, &core).unwrap();
+        let refs = EncoderReferences::new(&seq).unwrap();
+        let syntax = IntraTileSyntax::new(&seq, &core, &refs, 0).unwrap();
+        let leaf = syntax.leaf(syntax.superblock_root(0, 0)).unwrap();
+        let (sub_x, sub_y) = seq.general.chroma_format_idc.subsampling();
+        let chroma = (width >> u32::from(sub_x), height >> u32::from(sub_y));
+        let mut transforms = Vec::new();
+        for (plane, (width, height), side) in [(0, (width, height), 8), (1, chroma, 4)] {
+            for y in (0..height).step_by(side) {
+                transforms.extend((0..width).step_by(side).map(|x| TransformBlock {
+                    tx_type: TxType::DctDct,
+                    plane,
+                    x,
+                    y,
+                    tx_size: side / 8,
+                    fills_block: true,
+                    ist: Ist::OFF,
+                    cctx: 0,
+                }));
+            }
+        }
+        let eobs = vec![1; transforms.len()];
+        recorder
+            .record_leaf(&syntax, &leaf, &transforms, &eobs)
+            .unwrap();
+        recorder.tx_skip.clear();
+        for row in 0..height / 4 {
+            for col in 0..width / 4 {
+                recorder.tx_skip.push(WienerNsLrTxSkipTransformRecord {
+                    row: row as u16,
+                    col: col as u16,
+                    rows: 1,
+                    cols: 1,
+                    skip_flag: (row * 3 + col) % 5 == 0,
+                    empty: (row + col).is_multiple_of(3),
+                });
+            }
+        }
+        let (rows, cols) = cdef_unit_grid((height / 4, width / 4));
+        let ccso = CcsoGrid::new(&seq, &core).unwrap();
+        let mut lr_on = Vec::new();
+        for layout in LrLayout::tiles(&seq, &core).unwrap() {
+            let units = layout.all_units().unwrap().into_iter();
+            lr_on.extend(units.map(|unit| (unit, LrUnitType::WienerNs)));
+        }
+        Self {
+            seq,
+            core,
+            recorder,
+            cdef: vec![Some(0); rows * cols],
+            ccso: vec![vec![1; ccso.rows * ccso.cols]; 3],
+            lr_on,
+        }
+    }
+}
+
+/// The textured frame of `(width, height)` luma samples, whose 10-bit samples
+/// also use the two low bits.
+fn textured<T: ReconSample>(
+    bit_depth: BitDepth,
+    chroma: PixelFormat,
+    (width, height): (usize, usize),
+) -> DecodedFrame<T> {
+    let shift = bit_depth.bits() - 8;
+    let planes = [PlaneId::Y, PlaneId::U, PlaneId::V].map(|id| {
+        let (sub_x, sub_y) = chroma.plane_subsampling(id);
+        (0..height >> sub_y)
+            .flat_map(|y| (0..width >> sub_x).map(move |x| (x, y)))
+            .map(|(x, y)| {
+                let value = sample(x + 16 * id.index(), y) << shift;
+                T::try_from_u16(value | (x as u16 & ((1 << shift) - 1))).unwrap()
+            })
+            .collect()
+    });
+    crate::test_support::decoded_frame(bit_depth, chroma, width, planes)
+}
+
+/// Luma Wiener-NS restoration with a 16-class bank whose class `s` weighs only
+/// the vertical tap pair with `s - 8`, and CDEF and CCSO of the luma plane.
+fn luma_filters(cdef_and_ccso: bool) -> FrameFilterParams {
     let class = |s: i16| {
         let mut coeffs = [0i16; 16];
         coeffs[0] = s - 8;
@@ -115,116 +213,44 @@ fn check_cell_classes(bit_depth: BitDepthIdc, cdef_and_ccso: bool) {
             ..CcsoPlaneParams::default()
         };
     }
-    let view = seq.clone();
-    let core = build_key_frame_header(
-        &view,
-        QINDEX,
-        0,
-        &filters,
-        KeyFrameTxParams::default(),
-        &FrameTiles::default(),
-    )
-    .unwrap();
-    let info = DecodedFrameInfo::new(
-        OutputIndex::new(0),
-        if shift == 0 {
-            BitDepth::Eight
-        } else {
-            BitDepth::Ten
-        },
-        PixelFormat::Yuv420,
-        PlaneSize::new(width, height).unwrap(),
-        PlaneRect::new(0, 0, width, height).unwrap(),
-    )
-    .unwrap();
-    let mut workspace = CurrentFrameWorkspace::new(info, 0).unwrap();
-    let luma: Vec<u16> = (0..height)
-        .flat_map(|y| {
-            (0..width).map(move |x| (sample(x, y) << shift) | (x as u16 & ((1 << shift) - 1)))
-        })
-        .collect();
-    workspace
-        .write_rect_with(
-            splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto).unwrap(),
-            PlaneId::Y,
-            PlaneRect::new(0, 0, width, height).unwrap(),
-            &luma,
-            width,
-        )
-        .unwrap();
-    let chroma = vec![128u16 << shift; width * height / 4];
-    for id in [PlaneId::U, PlaneId::V] {
-        let rect = PlaneRect::new(0, 0, width / 2, height / 2).unwrap();
-        workspace
-            .write_rect_with(
-                splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto).unwrap(),
-                id,
-                rect,
-                &chroma,
-                width / 2,
-            )
-            .unwrap();
-    }
-    let frame = workspace.freeze(crate::test_simd_backend()).unwrap();
-    let mut tx_skip = Vec::new();
-    for row in 0..height / 4 {
-        for col in 0..width / 4 {
-            tx_skip.push(WienerNsLrTxSkipTransformRecord {
-                row: row as u16,
-                col: col as u16,
-                rows: 1,
-                cols: 1,
-                skip_flag: (row * 3 + col) % 5 == 0,
-                empty: (row + col).is_multiple_of(3),
-            });
-        }
-    }
-    let recorder = FilterRecorder {
-        qindex: QINDEX,
-        subsampling: (1, 1),
-        cdef_cols: 0,
-        cdef_coded: Vec::new(),
-        deblock_blocks: Vec::new(),
-        chroma_blocks: Vec::new(),
-        tx_skip,
-        bru_modes: Vec::new(),
+    filters
+}
+
+fn check_cell_classes(bit_depth: BitDepthIdc, cdef_and_ccso: bool) {
+    let (width, height) = (128usize, 128usize);
+    let (depth, max) = match bit_depth {
+        BitDepthIdc::Ten => (BitDepth::Ten, 1023),
+        BitDepthIdc::Eight => (BitDepth::Eight, 255),
     };
-    let (rows, cols) = cdef_unit_grid((height / 4, width / 4));
-    let cdef = vec![Some(0); rows * cols];
-    let grid = CcsoGrid::new(&seq, &core).unwrap();
-    let ccso = vec![vec![1u8; grid.rows * grid.cols]];
+    let case = Case::new(
+        (bit_depth, ChromaFormatIdc::Yuv420),
+        (width, height),
+        &luma_filters(cdef_and_ccso),
+        &FrameTiles::default(),
+    );
+    let (seq, core, recorder, lr_on) = (&case.seq, &case.core, &case.recorder, &case.lr_on);
     let (cdef, ccso): (&[Option<usize>], &[Vec<u8>]) = if cdef_and_ccso {
-        (&cdef, &ccso)
+        (&case.cdef, &case.ccso)
     } else {
         (&[], &[])
     };
-    let mut lr_on = Vec::new();
-    for layout in LrLayout::tiles(&seq, &core).unwrap() {
-        lr_on.extend(
-            layout
-                .all_units()
-                .unwrap()
-                .into_iter()
-                .map(|unit| (unit, LrUnitType::WienerNs)),
-        );
-    }
+    let frame = textured::<u16>(depth, PixelFormat::Yuv420, (width, height));
     let plane = |frame: &DecodedFrame<u16>, x: usize, y: usize| {
         let plane = frame.plane(PlaneId::Y).unwrap();
         i32::from(plane.samples()[y * plane.stride_samples() + x])
     };
     let filtered =
-        apply_loop_filters(&seq, &core, &recorder, &frame, (cdef, ccso, None), &[]).unwrap();
-    let out =
-        apply_loop_filters(&seq, &core, &recorder, &frame, (cdef, ccso, None), &lr_on).unwrap();
+        apply_loop_filters(seq, core, recorder, &frame, (cdef, ccso, None), &[]).unwrap();
+    let out = apply_loop_filters(seq, core, recorder, &frame, (cdef, ccso, None), lr_on).unwrap();
     let restored = apply_loop_restoration(
-        &seq,
-        &core,
-        &recorder,
+        seq,
+        core,
+        recorder,
         RestorationSources {
             deblocked: &frame,
             filtered: &filtered,
         },
-        &lr_on,
+        lr_on,
     )
     .unwrap();
     for id in [PlaneId::Y, PlaneId::U, PlaneId::V] {
@@ -239,14 +265,14 @@ fn check_cell_classes(bit_depth: BitDepthIdc, cdef_and_ccso: bool) {
     assert_eq!(changed, cdef_and_ccso, "{bit_depth:?}");
     if cdef_and_ccso {
         let same_border = apply_loop_restoration(
-            &seq,
-            &core,
-            &recorder,
+            seq,
+            core,
+            recorder,
             RestorationSources {
                 deblocked: &filtered,
                 filtered: &filtered,
             },
-            &lr_on,
+            lr_on,
         )
         .unwrap();
         assert_ne!(
@@ -255,7 +281,7 @@ fn check_cell_classes(bit_depth: BitDepthIdc, cdef_and_ccso: bool) {
             "{bit_depth:?}: stripe-border samples must come from the deblocked frame"
         );
     }
-    let classes = pc_wiener_cell_classes(&seq, &core, &recorder, (&frame, &filtered)).unwrap();
+    let classes = pc_wiener_cell_classes(seq, core, recorder, (&frame, &filtered)).unwrap();
     let table =
         splot_recon::pc_wiener_subclass_table(16, splot_recon::pc_wiener_filter_set_index(QINDEX))
             .unwrap();
@@ -330,7 +356,7 @@ fn apply_loop_restoration_rejects_mismatched_frame_geometry() {
             PlaneRect::new(0, 0, width, height).unwrap(),
         )
         .unwrap();
-        CurrentFrameWorkspace::new(info, 0)
+        CurrentFrameWorkspace::new(info, 0u16)
             .unwrap()
             .freeze(crate::test_simd_backend())
             .unwrap()
@@ -366,5 +392,88 @@ fn apply_loop_restoration_rejects_mismatched_frame_geometry() {
             matches!(error, EncoderSyntaxError::Unsupported(_)),
             "unexpected error: {error:?}"
         );
+    }
+}
+
+/// Everything the frame stages give for one coded frame.
+#[derive(PartialEq)]
+struct StageResults {
+    /// The coded, unrestored, restored, fully filtered and merged frames.
+    frames: Vec<[Vec<u16>; 3]>,
+    classes: PcWienerClassMap,
+    gdf_errors: (usize, Vec<i16>),
+    sse: [u64; 3],
+    hash: Vec<u8>,
+}
+
+fn stage_results<T: CodecSample>(
+    case: &Case,
+    chroma: PixelFormat,
+    size: (usize, usize),
+) -> StageResults {
+    let (seq, core, recorder) = (&case.seq, &case.core, &case.recorder);
+    let refs = EncoderReferences::new(seq).unwrap();
+    let grid = GdfGrid::new(seq, core).unwrap().unwrap();
+    let blocks = vec![1; grid.rows * grid.cols];
+    let gdf = GdfFlags {
+        blocks: &blocks,
+        refs: &refs,
+    };
+    let coded = textured::<T>(BitDepth::Eight, chroma, size);
+    let filter = |gdf, lr_on| {
+        let syntax = (&*case.cdef, &*case.ccso, gdf);
+        apply_loop_filters(seq, core, recorder, &coded, syntax, lr_on).unwrap()
+    };
+    let (unrestored, full) = (filter(None, &[]), filter(Some(gdf), &case.lr_on));
+    let sources = RestorationSources {
+        deblocked: &coded,
+        filtered: &unrestored,
+    };
+    let restored = apply_loop_restoration(seq, core, recorder, sources, &case.lr_on).unwrap();
+    let pair = (&coded, &unrestored);
+    let source = [PlaneId::Y, PlaneId::U, PlaneId::V]
+        .map(|id| coded.plane(id).map(splot_recon::Plane::as_plane_ref));
+    let mut results = StageResults {
+        frames: Vec::new(),
+        classes: pc_wiener_cell_classes(seq, core, recorder, pair).unwrap(),
+        gdf_errors: gdf_errors(seq, core, pair, gdf).unwrap(),
+        sse: crate::loop_filter::frame_sse(source, &full).unwrap(),
+        hash: crate::FrameHash::PerPlane
+            .obu(&full, seq, Default::default())
+            .unwrap(),
+    };
+    let mut frames = vec![coded, unrestored, restored, full];
+    frames.push(merge_tiles(core, &frames[..2]).unwrap());
+    results.frames = frames.iter().map(crate::frame::visible_planes).collect();
+    results
+}
+
+/// Every stage that filters, restores, classifies, compares, hashes or merges
+/// whole frames gives the same result for 8-bit samples in `u8` and in `u16`.
+#[test]
+fn frame_stages_agree_between_sample_types() {
+    for (idc, chroma, size) in [
+        (ChromaFormatIdc::Yuv420, PixelFormat::Yuv420, (200, 136)),
+        (ChromaFormatIdc::Yuv444, PixelFormat::Yuv444, (136, 200)),
+    ] {
+        let mut filters = luma_filters(true);
+        filters.deblocking = [true; 4];
+        filters.ccso = [filters.ccso[0]; 3];
+        filters.gdf = Some(FrameGdf::default());
+        let tiles = FrameTiles {
+            cols_log2: 1,
+            ..FrameTiles::default()
+        };
+        let case = Case::new((BitDepthIdc::Eight, idc), size, &filters, &tiles);
+        let eight = stage_results::<u8>(&case, chroma, size);
+        assert!(
+            eight == stage_results::<u16>(&case, chroma, size),
+            "{chroma:?}"
+        );
+        for (i, frame) in eight.frames.iter().enumerate() {
+            assert!(!eight.frames[..i].contains(frame), "{chroma:?}: frame {i}");
+        }
+        assert!(eight.gdf_errors.1.iter().any(|&error| error < 0));
+        assert!(eight.gdf_errors.1.iter().any(|&error| error > 0));
     }
 }
