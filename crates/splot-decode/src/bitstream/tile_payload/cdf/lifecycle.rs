@@ -37,7 +37,7 @@ impl FrameCdfSubset {
                     saved = true;
                 }
                 self.rows
-                    .avg_from_tile(tile_num, &tile.rows, policy.num_log2);
+                    .average::<false>(&tile.rows, tile_num, policy.num_log2);
             }
         }
         if !saved {

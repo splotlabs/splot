@@ -268,7 +268,7 @@ fn planned_switch_stream(
     switch_type: u8,
     extra: &[(&str, &str)],
 ) -> (Vec<u8>, Vec<u8>, Vec<PlannedFrame>) {
-    let mut config = config(72, 40, BitDepth::Eight, 6, 150);
+    let mut config = config(72, 40, BitDepth::Eight, 6, 120);
     config.keyint = core::num::NonZeroU32::new(24).unwrap();
     config.preset_overrides = switch_overrides(switch_type);
     for &(name, value) in extra {
