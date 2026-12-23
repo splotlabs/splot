@@ -13,8 +13,7 @@ use crate::y4m::{Y4mHeader, Y4mReader};
 use crate::{
     BitDepth, ChromaSamplePosition, Config, ContentLightLevel, CroppingWindow, Encoder,
     FilmGrainBlockSize, FirstPass, FrameHash, LevelIdx, MAX_FRAME_DIMENSION, MasteringDisplay,
-    Packet, Preset, ProfileIdc, Progress, RateControlMode, SourceFrame, ThreadCount, Tier,
-    TileLayout, Tune,
+    Packet, Preset, ProfileIdc, Progress, RateControlMode, ThreadCount, Tier, TileLayout, Tune,
 };
 
 /// The preset overrides of `--low-delay`.
@@ -605,7 +604,7 @@ pub fn run(
     let mut next_change = 0usize;
     let mut frames_read = 0u64;
     for pts in 0..limit {
-        let Some(planes) = ctx(reader.read_frame(), || {
+        let Some(frame) = ctx(reader.read_source(&config, pts), || {
             "failed to read Y4M input".to_owned()
         })?
         else {
@@ -628,7 +627,7 @@ pub fn run(
             }
             next_change += 1;
         }
-        let frame = SourceFrame::new(&config, pts, planes).map_err(|e| e.to_string())?;
+        let frame = frame.map_err(|e| e.to_string())?;
         let active = encoder.config();
         let frame = if active.width == header.width && active.height == header.height {
             frame
@@ -698,14 +697,14 @@ fn first_pass(
         progress: first.progress(),
     });
     for pts in 0..req.limit.map_or(u64::MAX, NonZeroU64::get) {
-        let Some(planes) = ctx(reader.read_frame(), || {
+        let Some(frame) = ctx(reader.read_source(config, pts), || {
             "failed to read Y4M input".to_owned()
         })?
         else {
             break;
         };
         first
-            .send_frame(SourceFrame::new(config, pts, planes).map_err(|e| e.to_string())?)
+            .send_frame(frame.map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
     }
     first.finish().map_err(|e| e.to_string())
