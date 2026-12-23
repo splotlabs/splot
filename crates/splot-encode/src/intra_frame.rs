@@ -127,9 +127,6 @@ pub(crate) struct IntraFrameCoder {
     random_access: u64,
     /// Which temporal layers code warped motion, from the committed frames.
     warp_gate: crate::warp::WarpGate,
-    /// The decoded frame hash OBU of the frame in each slot, which a
-    /// show-existing frame of the slot repeats.
-    pub(crate) slot_hash: [Vec<u8>; 16],
     /// Source frame and base qindex cached for reference slot 0 when BRU is on.
     pub(crate) slot0_source: Option<(Arc<SourceFrame>, u32)>,
     /// Stops the frames of a cancelled encoder.
@@ -357,7 +354,6 @@ impl IntraFrameCoder {
             decoded_frames: 0,
             random_access: 0,
             warp_gate: crate::warp::WarpGate::default(),
-            slot_hash: Default::default(),
             slot0_source: None,
             cancel: crate::cancel::CancelToken::default(),
             progress: crate::progress::Progress::default(),
@@ -401,9 +397,14 @@ impl FrameCoder for IntraFrameCoder {
             };
             let quant = self.superblock_quant(plan, source, *qp);
             let mut frame = self.code_frame(state, source, plan, *qp, &quant)?;
-            if plan.show_frame || plan.implicit_output {
-                let hash = self.frame_hash_obu(&frame.recon, (plan.mlayer, plan.tlayer))?;
-                frame.temporal_unit.extend(hash);
+            if (plan.show_frame || plan.implicit_output)
+                && let Some(hash) = self.frame_metadata.0.decoded_frame_hash
+            {
+                frame.temporal_unit.extend(hash.obu(
+                    &frame.recon,
+                    &self.sequence,
+                    (self.xlayer, plan.mlayer, plan.tlayer),
+                )?);
             }
             if parents[index + 1..].contains(&Some(index)) {
                 frame.next = Some(state.after(&mut frame)?);
@@ -471,10 +472,9 @@ impl FrameCoder for IntraFrameCoder {
                 .map_err(coding("TIP output update"));
         }
         if let Some(inactive) = frame.bru_inactive.take() {
-            let hash = self.frame_hash_obu(&frame.recon, inactive.1)?;
-            return bru::commit_bru_inactive(self, inactive, frame.recon.share(), &hash);
+            return bru::commit_bru_inactive(self, inactive, frame.recon.share());
         }
-        let (core, layers) = match frame.next.take() {
+        let core = match frame.next.take() {
             Some((state, stored)) => {
                 self.state = state;
                 stored
@@ -492,12 +492,6 @@ impl FrameCoder for IntraFrameCoder {
                 | splot_core::types::ObuType::RasFrame
         ) {
             self.random_access = index;
-        }
-        let hash = self.frame_hash_obu(&frame.recon, layers)?;
-        for (slot, slot_hash) in self.slot_hash.iter_mut().enumerate() {
-            if refreshed >> slot & 1 == 1 {
-                slot_hash.clone_from(&hash);
-            }
         }
         if frame.frame_type == FrameType::Key {
             self.key_frames = self.key_frames.wrapping_add(1);
@@ -564,7 +558,23 @@ impl FrameCoder for IntraFrameCoder {
             (film_grain, self.multi_frame_header, flags, &metadata),
             (self.xlayer, tlayer),
         )?;
-        unit.extend(self.slot_hash.get(slot as usize).into_iter().flatten());
+        if let Some((previous, hash)) = &self.state.shown_hash
+            && slot == *previous
+        {
+            unit.extend_from_slice(hash);
+        } else if let Some(hash) = self.frame_metadata.0.decoded_frame_hash {
+            let refs = &self.state.references;
+            let (Some(recon), Some(mlayer)) =
+                (refs.reference_slot_frame(slot), refs.slot_mlayer_id(slot))
+            else {
+                return Err(Error::Unsupported {
+                    what: "a show-existing frame without a stored reference",
+                });
+            };
+            let obu = hash.obu(&recon, &self.sequence, (self.xlayer, mlayer, tlayer))?;
+            unit.extend_from_slice(&obu);
+            self.state.shown_hash = Some((slot, obu));
+        }
         let obu_type = if flags.leading {
             splot_core::types::ObuType::LeadingSef
         } else {
@@ -755,24 +765,6 @@ impl IntraFrameCoder {
             return Ok(Vec::new());
         }
         self.output_frame_obus(plan.display_index, (plan.mlayer, plan.tlayer))
-    }
-
-    /// The suffix decoded frame hash OBU of the visible `recon`; nothing
-    /// without [`crate::content::FrameMetadata::decoded_frame_hash`].
-    fn frame_hash_obu(
-        &self,
-        recon: &DecodedFrame<u16>,
-        layers: (
-            splot_core::types::EmbeddedLayerId,
-            splot_core::types::TemporalLayerId,
-        ),
-    ) -> Result<Vec<u8>> {
-        self.frame_metadata
-            .0
-            .decoded_frame_hash
-            .map_or(Ok(Vec::new()), |hash| {
-                hash.obu(recon, (self.xlayer, layers.0, layers.1))
-            })
     }
 
     /// The per-frame metadata OBUs of the output frame `display_index` in
@@ -1064,7 +1056,7 @@ impl IntraFrameCoder {
                 && (fast_md_level < 2 || (context.frame != FrameKind::Leaf && qindex < 160)));
         let bv_search = want_bv.then(|| {
             let (l, s, w, h) = padded.luma();
-            BvSearch::new(l, s, (w, h))
+            BvSearch::new(l, s, (w, h), sb)
         });
         let (padded, motion, bv_search) = (&padded, motion.as_ref(), bv_search.as_ref());
         let (bit_depth, preset) = (self.bit_depth, &self.preset);
@@ -1532,13 +1524,14 @@ pub(crate) fn map_tiles<T: Send, R: Send>(
     }
 }
 
-/// Whether every in-frame leaf of `partition` of `node` (`node` itself for
-/// `NONE`) may code an intra or an inter block.
+/// The children of `partition` of `node`, none for `NONE`; `None` when an
+/// in-frame leaf of them, or `node` itself for `NONE`, may code neither an
+/// intra nor an inter block.
 pub(crate) fn codable_children(
     syntax: &IntraTileSyntax,
     node: PartitionNode,
     partition: Partition,
-) -> core::result::Result<bool, TileWriterError> {
+) -> core::result::Result<Option<Vec<PartitionNode>>, TileWriterError> {
     let codable = |child: PartitionNode| -> core::result::Result<bool, TileWriterError> {
         if !syntax.in_frame(child) {
             return Ok(true);
@@ -1547,14 +1540,15 @@ pub(crate) fn codable_children(
         Ok(syntax.intra_allowed(&leaf) || syntax.inter_allowed(&leaf))
     };
     if partition == Partition::None {
-        return codable(node);
+        return Ok(codable(node)?.then(Vec::new));
     }
-    for child in syntax.children(node, partition)? {
+    let children = syntax.children(node, partition)?;
+    for &child in &children {
         if !codable(child)? {
-            return Ok(false);
+            return Ok(None);
         }
     }
-    Ok(true)
+    Ok(Some(children))
 }
 
 /// Transforms and quantizes the source residual of each transform block, by

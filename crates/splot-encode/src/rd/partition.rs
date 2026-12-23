@@ -9,12 +9,17 @@ use std::sync::Arc;
 
 use super::{Bits, Lambda, RdCost};
 use crate::hme::FrameMotion;
+use crate::intrabc::BvSearch;
 use crate::preset::{PresetContext, PresetParams};
 use crate::tile_writer::{LeafChoice, Partition, PartitionTree, TileWriterError};
 use crate::trace::{PartitionOutcome, PartitionPruning};
 
 /// The luma child nodes and the chroma node of an `INTRA_REGION`.
 pub(crate) type RegionNodes<N> = (Vec<N>, N);
+
+/// The cost and decision of a leaf, with its end state when the leaf search
+/// has saved it; the live state is then another one.
+pub(crate) type SearchedLeaf<S> = (RdCost, LeafChoice, Option<S>);
 
 /// What the partition search needs from a coder. Trials code into live state:
 /// [`Self::evaluate_leaf`] leaves its leaf coded, and the search rolls back
@@ -37,9 +42,9 @@ pub(crate) trait PartitionSearch {
         &mut self,
         luma: Option<(Self::Node, &PartitionTree)>,
     ) -> Result<(), Self::Error>;
-    /// The partitions `node` can code: the implied one alone when the position
-    /// implies one, else the allowed set.
-    fn partitions(&self, node: Self::Node) -> Result<Vec<Partition>, Self::Error>;
+    /// The partitions `node` can code, each with its children: the implied one
+    /// alone when the position implies one, else the allowed set.
+    fn partitions(&self, node: Self::Node) -> Result<Candidates<Self::Node>, Self::Error>;
     /// The child nodes of a non-`NONE` partition, in syntax order.
     fn children(
         &self,
@@ -54,6 +59,15 @@ pub(crate) trait PartitionSearch {
     fn origin(&self, node: Self::Node) -> (usize, usize);
     /// Codes `node` as a leaf into the live state; returns its cost and decision.
     fn evaluate_leaf(&mut self, node: Self::Node) -> Result<(RdCost, LeafChoice), Self::Error>;
+    /// [`Self::evaluate_leaf`] of a node with the live save `start`.
+    fn evaluate_leaf_from(
+        &mut self,
+        node: Self::Node,
+        _start: Option<&Self::Saved>,
+    ) -> Result<SearchedLeaf<Self::Saved>, Self::Error> {
+        let (cost, choice) = self.evaluate_leaf(node)?;
+        Ok((cost, choice, None))
+    }
     /// Codes `node` as a leaf with `choice` into the live state; returns its cost.
     fn code_leaf(&mut self, node: Self::Node, choice: LeafChoice) -> Result<RdCost, Self::Error>;
     /// [`Self::code_leaf`] as a trial of a choice made for another block;
@@ -67,13 +81,11 @@ pub(crate) trait PartitionSearch {
     fn leaf_coded(&self) -> bool {
         true
     }
-    /// Whether a memoized `tree` codes the same choices wherever it is coded
-    /// again; otherwise a later visit searches its node again.
+    /// Whether a memoized `tree` can be coded in any order of the blocks before it.
     fn replays(&self, _tree: &PartitionTree) -> bool {
         true
     }
-    /// Preferred binary split (`Horz` or `Vert`) for a square screen node when
-    /// directional row/column variance clearly favors one axis.
+    /// The binary split of a screen node that its row or column variance clearly favors.
     fn preferred_nsq(&self, _node: Self::Node) -> Option<Partition> {
         None
     }
@@ -392,6 +404,9 @@ impl Levels {
 thread_local! {
     /// Nodes on this thread that the `NONE` breakout ended.
     pub(crate) static BREAKOUTS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    /// Memoized trees on this thread that a later visit could not code.
+    pub(crate) static REFUSED_REPLAYS: core::cell::Cell<usize> =
+        const { core::cell::Cell::new(0) };
     /// `INTRA_REGION` trials on this thread that beat their shared tree.
     pub(crate) static REGIONS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     /// Squares on this thread clamped by the open-loop adaptive depth floor.
@@ -470,15 +485,34 @@ fn search<S: PartitionSearch>(
         .get(&key)
         .and_then(|seen| seen.iter().find(|(seen, _)| *seen == node))
     {
-        Some((_, Seen::Tree(tree))) if coder.replays(tree) => {
+        Some((_, Seen::Tree(tree))) => {
             let mut tree = tree.clone();
+            let start = if coder.replays(&tree) {
+                None
+            } else {
+                Some(coder.save(node, None)?)
+            };
+            let mut refused = false;
             let cost = recode(coder, node, &mut tree, &mut |coder, node, choice| {
-                coder.code_leaf(node, *choice)
-            })?;
-            if let Some(shape) = tree.root_partition() {
-                coder.trace_partition(node, shape, Some(cost), PartitionOutcome::Replayed);
+                coder.try_code_leaf(node, *choice)?.ok_or_else(|| {
+                    refused = true;
+                    TileWriterError::Shape("a memoized choice that its node cannot code").into()
+                })
+            });
+            match (cost, start) {
+                (Ok(cost), _) => {
+                    if let Some(shape) = tree.root_partition() {
+                        coder.trace_partition(node, shape, Some(cost), PartitionOutcome::Replayed);
+                    }
+                    return Ok(Some((tree, cost)));
+                }
+                (Err(_), Some(start)) if refused => {
+                    #[cfg(test)]
+                    REFUSED_REPLAYS.set(REFUSED_REPLAYS.get() + 1);
+                    coder.restore(&start)?;
+                }
+                (Err(error), _) => return Err(error),
             }
-            return Ok(Some((tree, cost)));
         }
         Some((_, Seen::Bound(bound, _))) if budget.is_some_and(|budget| budget <= *bound) => {
             return Ok(None);
@@ -486,7 +520,7 @@ fn search<S: PartitionSearch>(
         Some((_, Seen::Bound(_, known))) => {
             leaf = known.filter(|choice| coder.replays(&PartitionTree::Leaf(*choice)));
         }
-        Some((_, Seen::Tree(_))) | None => {}
+        None => {}
     }
     if let Some((luma_root, chroma_root)) = coder.sdp_roots(node) {
         let lumas = search(
@@ -629,6 +663,7 @@ fn search<S: PartitionSearch>(
             (false, false) => lower(best_j, budget),
         };
         let mut ends = false;
+        let mut leaf_end = None;
         let found = if *partition == Partition::None {
             let choices = quadrants.map(parts);
             let merged = match choices.as_ref().or(merge).filter(|_| leaf.is_none()) {
@@ -638,7 +673,11 @@ fn search<S: PartitionSearch>(
             let (mut cost, choice) = match (merged, leaf) {
                 (Some(merged), _) => merged,
                 (None, Some(choice)) => (coder.code_leaf(node, choice)?, choice),
-                (None, None) => coder.evaluate_leaf(node)?,
+                (None, None) => {
+                    let (cost, choice, end) = coder.evaluate_leaf_from(node, start.as_ref())?;
+                    leaf_end = end;
+                    (cost, choice)
+                }
             };
             leaf = Some(choice);
             cost.rate += rate;
@@ -721,13 +760,14 @@ fn search<S: PartitionSearch>(
                 let j = cost.cost(lambda);
                 if best_j.is_none_or(|best_j| j < best_j) {
                     best_trial = trial;
-                    let end = if index + 1 < candidates.len() && !ends {
-                        Some(coder.save(node, start.as_ref())?)
-                    } else {
-                        None
+                    dirty_since_best = leaf_end.is_some();
+                    let end = match leaf_end {
+                        None if index + 1 < candidates.len() && !ends => {
+                            Some(coder.save(node, start.as_ref())?)
+                        }
+                        end => end,
                     };
                     best = Some((j, tree, cost, end));
-                    dirty_since_best = false;
                 }
                 j
             }
@@ -1024,8 +1064,10 @@ fn quadtree_split<N>(candidates: &Candidates<N>, (w, h): (u32, u32)) -> Option<P
 
 /// Applies `fast_partition` level 2 (a quadtree, then the shapes that merge its
 /// coded quadrants), level 3 (quadtree only) and level 4 (direct single-pass
-/// open-loop quadtree) filtering to `candidates`. Returns
-/// `true` when `candidates` is already finalized without normal window checks.
+/// open-loop quadtree) filtering to `candidates`. At level 2 a square keeps
+/// `HORZ` and `VERT`: the memo replays the quadrants that both reach.
+/// Returns `true` when `candidates` is already finalized without normal window
+/// checks.
 #[cold]
 #[inline(never)]
 fn filter_fast_candidates<S: PartitionSearch>(
@@ -1047,7 +1089,11 @@ fn filter_fast_candidates<S: PartitionSearch>(
                 .into_iter()
                 .find(|&p| candidates.iter().any(|&(c, _)| c == p))
         });
-        let nsq = coder.preferred_nsq(node);
+        let nsq = if fast_part == 2 && w == h && split == Some(Partition::Horz) {
+            Some(Partition::Vert)
+        } else {
+            coder.preferred_nsq(node)
+        };
         if candidates
             .iter()
             .any(|&(p, _)| p == Partition::None || Some(p) == split || Some(p) == nsq)
@@ -1123,7 +1169,7 @@ fn effective_pd_window(preset: &PresetParams, context: PresetContext) -> u8 {
 /// and `fast_partition == 0`.
 pub(crate) fn select_first_pass_levels(
     open_loop: Option<&[Option<Arc<FrameMotion>>]>,
-    luma: (&[u16], usize),
+    (luma, copies): ((&[u16], usize), Option<&BvSearch>),
     rect: Option<(usize, usize, usize)>,
     (lambda, depth): (Lambda, u32),
     (preset, context): (&PresetParams, PresetContext),
@@ -1137,7 +1183,9 @@ pub(crate) fn select_first_pass_levels(
         .and_then(|fields| first_pass_levels(fields, rect, (lambda, depth), (preset, context)));
     inter.or_else(|| {
         (fast_part > 0)
-            .then(|| first_pass_intra_levels(luma, rect, (lambda, depth), (preset, context)))
+            .then(|| {
+                first_pass_intra_levels((luma, copies), rect, (lambda, depth), (preset, context))
+            })
             .flatten()
     })
 }
@@ -1152,12 +1200,16 @@ const INTRA_PD0_RATE_SCALE: u128 = 4;
 /// precomputes 8x8 `(sum, sum_sq)` cells and folds squares of side 8 up to 64
 /// bottom-up in `O(1)` per square, splitting when the DC-residual energy drop
 /// exceeds the QP-scaled `pd0_leaf_bits` threshold and applying
-/// `hme_depth_floor` uniformity clamping to low-variance squares. `None` when
-/// `luma` does not cover the superblock.
+/// `hme_depth_floor` uniformity clamping to low-variance squares. An 8x8 cell
+/// with an earlier exact copy in `copies` costs no energy: its leaf codes a
+/// vector and no residual. No vector is checked here, so this can be too
+/// optimistic; the leaf search decides. Larger squares keep their energy: the
+/// same rule for them made streams at fine quantizers up to 6% larger. `None`
+/// when `luma` does not cover the superblock.
 #[cold]
 #[inline(never)]
 pub(crate) fn first_pass_intra_levels(
-    (luma, luma_stride): (&[u16], usize),
+    ((luma, luma_stride), copies): ((&[u16], usize), Option<&BvSearch>),
     (left, top, side): (usize, usize, usize),
     (lambda, depth): (Lambda, u32),
     (preset, context): (&PresetParams, PresetContext),
@@ -1196,7 +1248,7 @@ pub(crate) fn first_pass_intra_levels(
                 }
             }
             first_pass_intra_square(
-                (&sums, q_cells),
+                (&sums, q_cells, copies),
                 (x, y),
                 (0, 0, quarter),
                 (leaf_cost, depth, floor),
@@ -1210,7 +1262,7 @@ pub(crate) fn first_pass_intra_levels(
 /// Bottom-up spatial-variance PD0 cost, `(sum, sum_sq)`, 8-bit SAD-equivalent
 /// spread, and uniformity flag for the square `(ox + dx, oy + dy, s)`.
 fn first_pass_intra_square(
-    (sums, q_cells): (&[(u64, u64); 64], usize),
+    (sums, q_cells, copies): (&[(u64, u64); 64], usize, Option<&BvSearch>),
     (ox, oy): (usize, usize),
     (dx, dy, s): (usize, usize, usize),
     (leaf_cost, depth, floor): (u64, u32, Option<DepthFloor>),
@@ -1229,7 +1281,7 @@ fn first_pass_intra_square(
         let mut all_uniform = true;
         for (qx, qy) in [(0, 0), (half, 0), (0, half), (half, half)] {
             let (csum, csq, ccost, csad, cuni) = first_pass_intra_square(
-                (sums, q_cells),
+                (sums, q_cells, copies),
                 (ox, oy),
                 (dx + qx, dy + qy, half),
                 (leaf_cost, depth, floor),
@@ -1254,7 +1306,8 @@ fn first_pass_intra_square(
     let shift = 2 * s.ilog2();
     let energy = sum_sq.saturating_sub((sum * sum) >> shift);
     let sad_equiv = ((u128::from(energy) * u128::from((s * s) as u64)).isqrt() >> depth) as u64;
-    let leaf = energy.saturating_add(leaf_cost);
+    let copied = s == 8 && copies.is_some_and(|copies| copies.has_copy(ox + dx, oy + dy));
+    let leaf = leaf_cost.saturating_add(if copied { 0 } else { energy });
     let floored = s > 8
         && all_uniform
         && floor.is_some_and(|floor| floor.accepts(sad_equiv, min_child_sad, max_child_sad, s));
@@ -1347,7 +1400,7 @@ fn first_pass_square(
     Some((leaf, sad, s == 8 || floored))
 }
 
-type Candidates<N> = Vec<(Partition, Vec<N>)>;
+pub(crate) type Candidates<N> = Vec<(Partition, Vec<N>)>;
 
 /// The codable partitions of `node` inside the preset's block limits, `NONE`
 /// first and `SPLIT` second, with their children; extended shapes only when
@@ -1358,15 +1411,7 @@ fn candidates<S: PartitionSearch>(
     preset: &PresetParams,
     extended: bool,
 ) -> Result<Candidates<S::Node>, S::Error> {
-    let mut all = Vec::new();
-    for partition in coder.partitions(node)? {
-        let children = if partition == Partition::None {
-            Vec::new()
-        } else {
-            coder.children(node, partition)?
-        };
-        all.push((partition, children));
-    }
+    let mut all = coder.partitions(node)?;
     let (w, h) = coder.block_log2(node)?;
     let halves_long_side = if w > h {
         Partition::Vert

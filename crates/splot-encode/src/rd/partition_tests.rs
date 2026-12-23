@@ -7,7 +7,7 @@ use core::result::Result;
 
 use super::*;
 use crate::preset::{PRESETS, PresetParams};
-use crate::rd::partition::{PartitionSearch, search_partition};
+use crate::rd::partition::{Candidates, PartitionSearch, search_partition};
 use crate::tile_writer::LeafChoice;
 
 /// A block: left, top, log2 width, log2 height.
@@ -53,6 +53,33 @@ impl<F: Fn(Rect) -> RdCost> Synthetic<F> {
             refused: Vec::new(),
         }
     }
+
+    /// The partitions that the block codes, in the order of their list.
+    fn shapes(&self, (x, y, w, h): Rect) -> Vec<Partition> {
+        if self.horz_only.contains(&(x, y, w, h)) {
+            return vec![Partition::Horz];
+        }
+        if x + (1 << w) > self.size || y + (1 << h) > self.size {
+            return vec![Partition::Split];
+        }
+        let mut out = vec![Partition::None];
+        if !self.binary_only && w > 2 && h > 2 && w == h {
+            out.push(Partition::Split);
+        }
+        if h > 2 {
+            out.push(Partition::Horz);
+        }
+        if w > 2 {
+            out.push(Partition::Vert);
+        }
+        if h > 3 && w > 2 {
+            out.push(Partition::Horz3);
+        }
+        if h > 4 {
+            out.push(Partition::Horz4A);
+        }
+        out
+    }
 }
 
 impl<F: Fn(Rect) -> RdCost> PartitionSearch for Synthetic<F> {
@@ -74,32 +101,10 @@ impl<F: Fn(Rect) -> RdCost> PartitionSearch for Synthetic<F> {
         Ok(())
     }
 
-    fn partitions(&self, (x, y, w, h): Rect) -> Result<Vec<Partition>, Self::Error> {
-        if self.horz_only.contains(&(x, y, w, h)) {
-            return Ok(vec![Partition::Horz]);
-        }
-        if x + (1 << w) > self.size || y + (1 << h) > self.size {
-            return Ok(vec![Partition::Split]);
-        }
-        let mut out = vec![Partition::None];
-        if !self.binary_only && w > 2 && h > 2 && w == h {
-            out.push(Partition::Split);
-        }
-        if h > 2 {
-            out.push(Partition::Horz);
-        }
-        if w > 2 {
-            out.push(Partition::Vert);
-        }
-        if h > 3 && w > 2 {
-            out.push(Partition::Horz3);
-        }
-        if h > 4 {
-            out.push(Partition::Horz4A);
-        }
-        Ok(out)
+    fn partitions(&self, node: Rect) -> Result<Candidates<Rect>, Self::Error> {
+        let with_children = |partition| Ok((partition, self.children(node, partition)?));
+        self.shapes(node).into_iter().map(with_children).collect()
     }
-
     fn children(&self, (x, y, w, h): Rect, partition: Partition) -> Result<Vec<Rect>, Self::Error> {
         let (hw, hh) = (1 << (w - 1), 1 << (h - 1));
         Ok(match partition {
@@ -264,8 +269,7 @@ fn optimum_in<F: Fn(Rect) -> RdCost>(
         .cost(lambda)
     };
     coder
-        .partitions(node)
-        .unwrap()
+        .shapes(node)
         .into_iter()
         .filter(|&partition| extended || !is_extended(partition))
         .map(|partition| {
@@ -778,7 +782,7 @@ fn early_exit_optimum<F: Fn(Rect) -> RdCost>(
         return 0;
     }
     let is_extended = |p: Partition| matches!(p, Partition::Horz3 | Partition::Horz4A);
-    let mut partitions = coder.partitions(node).unwrap();
+    let mut partitions = coder.shapes(node);
     partitions.retain(|&p| extended || !is_extended(p));
     let long = if node.2 > node.3 {
         Partition::Vert
@@ -1185,8 +1189,13 @@ fn first_pass_intra_levels_variance_floor_and_bit_depth() {
     };
     let mut plane8 = vec![128u16; 64 * 64];
     let lambda8 = Lambda::from_qindex(110, splot_recon::BitDepth::Eight).unwrap();
-    let flat =
-        first_pass_intra_levels((&plane8, 64), (0, 0, 64), (lambda8, 0), (&preset, ctx)).unwrap();
+    let flat = first_pass_intra_levels(
+        ((&plane8, 64), None),
+        (0, 0, 64),
+        (lambda8, 0),
+        (&preset, ctx),
+    )
+    .unwrap();
     assert_eq!(flat.cells, vec![12; 64]);
     assert_eq!(flat.floors, vec![12; 64]);
 
@@ -1196,8 +1205,13 @@ fn first_pass_intra_levels_variance_floor_and_bit_depth() {
             plane8[y * 64 + x] = if block == 0 { 20 } else { 235 };
         }
     }
-    let split8 =
-        first_pass_intra_levels((&plane8, 64), (0, 0, 64), (lambda8, 0), (&preset, ctx)).unwrap();
+    let split8 = first_pass_intra_levels(
+        ((&plane8, 64), None),
+        (0, 0, 64),
+        (lambda8, 0),
+        (&preset, ctx),
+    )
+    .unwrap();
     for (idx, (&cell, &floor)) in split8.cells.iter().zip(&split8.floors).enumerate() {
         let (col, row) = (idx % 8, idx / 8);
         if col < 4 && row < 4 {
@@ -1209,19 +1223,25 @@ fn first_pass_intra_levels_variance_floor_and_bit_depth() {
 
     let plane10: Vec<u16> = plane8.iter().map(|&p| p << 2).collect();
     let lambda10 = Lambda::from_qindex(110, splot_recon::BitDepth::Ten).unwrap();
-    let split10 =
-        first_pass_intra_levels((&plane10, 64), (0, 0, 64), (lambda10, 2), (&preset, ctx)).unwrap();
+    let split10 = first_pass_intra_levels(
+        ((&plane10, 64), None),
+        (0, 0, 64),
+        (lambda10, 2),
+        (&preset, ctx),
+    )
+    .unwrap();
     assert_eq!(split10.cells, split8.cells);
     assert_eq!(split10.floors, split8.floors);
 
     for bad in [(0, 0, 4), (0, 0, 24), (8, 0, 64)] {
         assert!(
-            first_pass_intra_levels((&plane8, 64), bad, (lambda8, 0), (&preset, ctx)).is_none()
+            first_pass_intra_levels(((&plane8, 64), None), bad, (lambda8, 0), (&preset, ctx))
+                .is_none()
         );
     }
     assert!(
         first_pass_intra_levels(
-            (&plane8[..64], 64),
+            ((&plane8[..64], 64), None),
             (0, 0, 64),
             (lambda8, 0),
             (&preset, ctx)
@@ -1425,7 +1445,7 @@ fn select_first_pass_levels_activates_guidance_when_pd_window_is_off() {
         assert!(
             select_first_pass_levels(
                 open_loop,
-                (&plane, 64),
+                ((&plane, 64), None),
                 Some((0, 0, 64)),
                 (lambda, 0),
                 (&preset_with(u8::MAX, 0), ctx),
@@ -1439,7 +1459,7 @@ fn select_first_pass_levels_activates_guidance_when_pd_window_is_off() {
             let p = preset_with(u8::MAX, level);
             let levels = select_first_pass_levels(
                 open_loop,
-                (&plane, 64),
+                ((&plane, 64), None),
                 Some((0, 0, 64)),
                 (lambda, 0),
                 (&p, ctx),
@@ -1453,7 +1473,7 @@ fn select_first_pass_levels_activates_guidance_when_pd_window_is_off() {
     let explicit = preset_with(1, 3);
     let levels = select_first_pass_levels(
         None,
-        (&plane, 64),
+        ((&plane, 64), None),
         Some((0, 0, 64)),
         (lambda, 0),
         (&explicit, ctx),
@@ -1464,9 +1484,14 @@ fn select_first_pass_levels_activates_guidance_when_pd_window_is_off() {
     let prefer_small_or_horz = sized(&[((6, 6), 500), ((6, 5), 10), ((3, 3), 1)]);
     for level in [1u8, 3] {
         let p = preset_with(u8::MAX, level);
-        let levels =
-            select_first_pass_levels(None, (&plane, 64), Some((0, 0, 64)), (lambda, 0), (&p, ctx))
-                .unwrap();
+        let levels = select_first_pass_levels(
+            None,
+            ((&plane, 64), None),
+            Some((0, 0, 64)),
+            (lambda, 0),
+            (&p, ctx),
+        )
+        .unwrap();
         let mut coder = Synthetic::new(64, &prefer_small_or_horz);
         search_guided(&mut coder, (0, 0, 6, 6), &p, unit_lambda(), Some(&levels)).unwrap();
         assert!(
@@ -1483,28 +1508,51 @@ fn select_first_pass_levels_activates_guidance_when_pd_window_is_off() {
 }
 
 #[test]
-fn screen_fast_partition_retains_preferred_nsq_and_boundary_fallback() {
+fn screen_fast_partition_level_2_tries_both_halvings_of_a_square() {
     use crate::preset::SCREEN_PRESETS;
     use crate::rd::partition::{search_guided, select_first_pass_levels};
     let ctx = crate::preset::PresetContext::default();
     let plane = vec![128u16; 64 * 64];
     let lambda = Lambda::from_qindex(110, splot_recon::BitDepth::Eight).unwrap();
     let p = &SCREEN_PRESETS[5];
-    let levels =
-        select_first_pass_levels(None, (&plane, 64), Some((0, 0, 64)), (lambda, 0), (p, ctx))
-            .unwrap();
-    let prefer_horz = sized(&[((6, 6), 500), ((6, 5), 10), ((5, 5), 100), ((5, 6), 200)]);
-    let mut coder = Synthetic::new(64, &prefer_horz);
-    coder.nsq = Some(Partition::Horz);
-    search_guided(&mut coder, (0, 0, 6, 6), p, unit_lambda(), Some(&levels)).unwrap();
-    assert!(
-        coder.evaluated.contains_key(&(0, 0, 6, 5)),
-        "screen fast_partition=3 should evaluate preferred_nsq HORZ children"
-    );
-    assert!(
-        !coder.evaluated.contains_key(&(0, 0, 5, 6)),
-        "screen fast_partition=3 should still prune non-preferred VERT children"
-    );
+    let levels = select_first_pass_levels(
+        None,
+        ((&plane, 64), None),
+        Some((0, 0, 64)),
+        (lambda, 0),
+        (p, ctx),
+    )
+    .unwrap();
+    let prefer_horz = sized(&[
+        ((6, 6), 5000),
+        ((6, 5), 1000),
+        ((5, 5), 100),
+        ((5, 6), 1000),
+        ((6, 4), 10),
+        ((4, 6), 10),
+    ]);
+    for level in [2, 3] {
+        let p = PresetParams {
+            fast_partition: crate::preset::Levels::all(level),
+            ..*p
+        };
+        let mut coder = Synthetic::new(64, &prefer_horz);
+        coder.binary_only = true;
+        coder.nsq = Some(Partition::Horz);
+        search_guided(&mut coder, (0, 0, 6, 6), &p, unit_lambda(), Some(&levels)).unwrap();
+        for (node, tried) in [
+            ((0, 0, 6, 5), true),
+            ((0, 0, 5, 6), level == 2),
+            ((0, 0, 6, 4), true),
+            ((0, 0, 4, 6), false),
+        ] {
+            assert_eq!(
+                coder.evaluated.contains_key(&node),
+                tried,
+                "level {level} {node:?}"
+            );
+        }
+    }
 
     let mut boundary = Synthetic::new(64, &prefer_horz);
     boundary.horz_only.push((0, 0, 6, 6));
