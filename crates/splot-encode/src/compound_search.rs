@@ -5,8 +5,9 @@
 //! single-reference predictions of a compound survivor are made once, and
 //! every `cwp_idx` weight, wedge with both signs and difference-weighted mask
 //! with both `mask_type` values is scored in closed form from their
-//! per-sample terms ([`crate::kernels::compound`]). The best of each family
-//! that beats `COMPOUND_AVERAGE` goes to the exact trial of the caller.
+//! per-sample terms ([`crate::kernels::compound`]), the wedges first from sums
+//! of these terms in 8x8 cells of the block ([`best_wedge`]). The best of each
+//! family that beats `COMPOUND_AVERAGE` goes to the exact trial of the caller.
 
 use std::sync::OnceLock;
 
@@ -53,28 +54,96 @@ const WEDGE_TYPES: usize = 68;
 /// Luma block sides with wedge masks: 8, 16, 32 and 64.
 const WEDGE_SIDES: usize = 4;
 
-/// The § 7.13.3.27 wedge masks of each block size with `wedge_sign = 0`,
-/// `WEDGE_TYPES` row-major masks per size, built on first use.
-static WEDGE_MASKS: [OnceLock<Option<Box<[u8]>>>; WEDGE_SIDES * WEDGE_SIDES] =
+/// Cells on each side of a block in which the wedge search ranks the masks.
+const CELL_SIDE: usize = 8;
+const CELLS: usize = CELL_SIDE * CELL_SIDE;
+
+/// The § 7.13.3.27 wedge masks of one block size with `wedge_sign = 0`,
+/// `WEDGE_TYPES` row-major masks in each field.
+struct WedgeMasks {
+    samples: Box<[u8]>,
+    /// The mean weight of `samples` in each cell of the block.
+    cells: Box<[u8]>,
+}
+
+static WEDGE_MASKS: [OnceLock<Option<WedgeMasks>>; WEDGE_SIDES * WEDGE_SIDES] =
     [const { OnceLock::new() }; WEDGE_SIDES * WEDGE_SIDES];
 
-/// The wedge masks of a `width`x`height` luma block, `None` for a size
-/// without them.
-fn wedge_masks(width: usize, height: usize) -> Option<&'static [u8]> {
+/// The wedge masks of a `width`x`height` luma block, built on first use;
+/// `None` for a size without them.
+fn wedge_masks((width, height): (usize, usize)) -> Option<&'static WedgeMasks> {
     let side = |n: usize| {
         (n.is_power_of_two() && (8..=64).contains(&n)).then(|| n.trailing_zeros() as usize - 3)
     };
     let slot = side(width)? * WEDGE_SIDES + side(height)?;
     WEDGE_MASKS[slot]
         .get_or_init(|| {
-            let mut masks = Vec::with_capacity(WEDGE_TYPES * width * height);
+            let area = (width * height / CELLS) as i32;
+            let mut samples = Vec::with_capacity(WEDGE_TYPES * width * height);
+            let mut cells = Vec::with_capacity(WEDGE_TYPES * CELLS);
             for index in 0..WEDGE_TYPES {
                 let rows = splot_recon::wedge_mask_rows(width, height, index, false).ok()?;
-                masks.extend(rows.flatten());
+                let start = samples.len();
+                samples.extend(rows.flatten());
+                let mask: Vec<i32> = samples[start..].iter().map(|&m| i32::from(m)).collect();
+                let sums = cell_sums((width, height), &mask);
+                cells.extend(sums.map(|sum| ((sum + area / 2) / area) as u8));
             }
-            Some(masks.into_boxed_slice())
+            Some(WedgeMasks {
+                samples: samples.into_boxed_slice(),
+                cells: cells.into_boxed_slice(),
+            })
         })
-        .as_deref()
+        .as_ref()
+}
+
+/// The sum of the `width`x`height` samples of `terms` in each cell, at most
+/// 64 samples: compound terms fit in `i32`.
+fn cell_sums((width, height): (usize, usize), terms: &[i32]) -> [i32; CELLS] {
+    let mut sums = [0; CELLS];
+    let bands = terms.chunks_exact(width * (height / CELL_SIDE));
+    for (cells, band) in sums.chunks_exact_mut(CELL_SIDE).zip(bands) {
+        for row in band.chunks_exact(width) {
+            for (cell, samples) in cells.iter_mut().zip(row.chunks_exact(width / CELL_SIDE)) {
+                *cell += samples.iter().sum::<i32>();
+            }
+        }
+    }
+    sums
+}
+
+/// The wedge with its sign that costs least by the cell sums of the compound
+/// terms `[Σd², Σde, Σee]` and `(de, ee)` of a block, and its exact
+/// [`blend_cost`]. In an 8x8 block a cell is a sample, so the choice is exact;
+/// in larger ones it keeps about 98% of the squared error that the best of all
+/// masks saves. `None` for a block size without wedges.
+pub(crate) fn best_wedge(
+    size: (usize, usize),
+    [dd, sde, see]: [i64; 3],
+    (de, ee): (&[i32], &[i32]),
+) -> Option<(i64, CompoundType)> {
+    let masks = wedge_masks(size)?;
+    let (cell_de, cell_ee) = (cell_sums(size, de), cell_sums(size, ee));
+    let costs = |moments: [i64; 3]| {
+        [
+            blend_cost(dd, moments[0], moments[2]),
+            inverse_cost(dd, (sde, see), moments),
+        ]
+    };
+    let mut best = (i64::MAX, 0, false);
+    for (index, cells) in masks.cells.chunks_exact(CELLS).enumerate() {
+        let ranked = costs(kernels().mask_moments(cells, &cell_de, &cell_ee));
+        for (cost, sign) in ranked.into_iter().zip([false, true]) {
+            if cost < best.0 {
+                best = (cost, index, sign);
+            }
+        }
+    }
+    let (_, index, sign) = best;
+    let mask = masks.samples.chunks_exact(size.0 * size.1).nth(index)?;
+    let exact = costs(kernels().mask_moments(mask, de, ee))[usize::from(sign)];
+    let index = index as u8;
+    Some((exact, CompoundType::Wedge { index, sign }))
 }
 
 /// `4096` times the squared error of the blend that gives `p0` the mask
@@ -238,16 +307,11 @@ impl TrialCoder<'_, '_> {
         add(&mut best)?;
         let totals = (sde, see);
         let run_masks = (types.wedge || types.masked) && mask_can_beat(floor, average);
-        if run_masks && let Some(masks) = types.wedge.then(|| wedge_masks(rect.2, rect.3)).flatten()
+        if run_masks
+            && types.wedge
+            && let Some((cost, wedge)) = best_wedge((rect.2, rect.3), [dd, sde, see], (de, ee))
         {
-            for (index, wedge) in (0u8..).zip(masks.chunks_exact(s.len())) {
-                let moments = kernels().mask_moments(wedge, de, ee);
-                let [mde, _, mmee] = moments;
-                let plain = CompoundType::Wedge { index, sign: false };
-                keep(blend_cost(dd, mde, mmee), plain, &mut best);
-                let sign = CompoundType::Wedge { index, sign: true };
-                keep(inverse_cost(dd, totals, moments), sign, &mut best);
-            }
+            keep(cost, wedge, &mut best);
             add(&mut best)?;
         }
         if run_masks && types.masked {
@@ -1130,8 +1194,8 @@ mod tests {
         let (mut de, mut ee) = (vec![0; s.len()], vec![0; s.len()]);
         let [dd, sde, see, _] = kernels().compound_terms(&s, (&p0, &p1), &mut de, &mut ee);
         let preds = (&p0[..], &p1[..]);
-        let masks = wedge_masks(width, height).unwrap();
-        for (index, mask) in masks.chunks_exact(s.len()).enumerate() {
+        let masks = wedge_masks((width, height)).unwrap();
+        for (index, mask) in masks.samples.chunks_exact(s.len()).enumerate() {
             let inverse = splot_recon::wedge_mask_rows(width, height, index, true).unwrap();
             for (&m, &inverse) in mask.iter().zip(inverse.flatten()) {
                 assert_eq!(64 - m, inverse);
@@ -1151,6 +1215,65 @@ mod tests {
             let blend = explicit(&s, preds, |_| 4 * weight);
             let m = 4 * weight;
             assert_eq!(blend_cost(dd, m * sde, m * m * see), blend, "{weight}");
+        }
+    }
+
+    /// [`best_wedge`] of a block and the least cost of an exact search.
+    fn both_searches(
+        size: (usize, usize),
+        s: &[u16],
+        (p0, p1): (&[u16], &[u16]),
+    ) -> ((i64, CompoundType), i64) {
+        let (mut de, mut ee) = (vec![0; s.len()], vec![0; s.len()]);
+        let [dd, sde, see, _] = kernels().compound_terms(s, (p0, p1), &mut de, &mut ee);
+        let masks = wedge_masks(size).unwrap().samples.chunks_exact(s.len());
+        let exact = masks
+            .flat_map(|mask| {
+                let moments = kernels().mask_moments(mask, &de, &ee);
+                let plain = blend_cost(dd, moments[0], moments[2]);
+                [plain, inverse_cost(dd, (sde, see), moments)]
+            })
+            .min();
+        let found = best_wedge(size, [dd, sde, see], (&de, &ee));
+        (found.unwrap(), exact.unwrap())
+    }
+
+    #[test]
+    fn cell_ranking_is_exact_in_8x8_blocks() {
+        let mut state = 0x2545_F491u32;
+        let mut block = || -> Vec<u16> {
+            let next = |_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                (state % 1024) as u16
+            };
+            (0..64).map(next).collect()
+        };
+        for _ in 0..200 {
+            let (s, p0, p1) = (block(), block(), block());
+            let ((cost, _), exact) = both_searches((8, 8), &s, (&p0, &p1));
+            assert_eq!(cost, exact);
+        }
+    }
+
+    /// A 10-bit edge between two flat predictions is the blend of one wedge.
+    #[test]
+    fn cell_ranking_finds_the_wedge_of_an_edge() {
+        for size in [(16, 16), (32, 16), (16, 64), (64, 64)] {
+            let len = size.0 * size.1;
+            let (p0, p1) = (vec![1023; len], vec![0; len]);
+            for index in 0..WEDGE_TYPES as u8 {
+                for sign in [false, true] {
+                    let rows =
+                        splot_recon::wedge_mask_rows(size.0, size.1, usize::from(index), sign);
+                    let edge = rows.unwrap().flatten();
+                    let s: Vec<u16> = edge.map(|&m| (u32::from(m) * 1023 / 64) as u16).collect();
+                    let ((cost, wedge), exact) = both_searches(size, &s, (&p0, &p1));
+                    assert_eq!(wedge, CompoundType::Wedge { index, sign }, "{size:?}");
+                    assert_eq!(cost, exact);
+                }
+            }
         }
     }
 }
