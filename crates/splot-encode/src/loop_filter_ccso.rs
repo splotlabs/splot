@@ -27,7 +27,7 @@ use crate::error::{Error, Result};
 use crate::intra_frame::map_tiles;
 use crate::padded_source::PaddedSource;
 
-use crate::kernels::ccso::{BO_CLASSES, CcsoRow, CcsoStats, EDGE_CLASSES, accumulate_simd};
+use crate::kernels::ccso::{BO_CLASSES, CcsoAccumulator, CcsoRow, CcsoStats, EDGE_CLASSES};
 use crate::rd::{Bits, Lambda, symbol_cost, unary_cost};
 
 /// `(ccso_ext_filter, ccso_scale_idx, ccso_quant_idx)` that the search tries
@@ -726,8 +726,8 @@ fn unit_row_stats(
         .map(|&(ext_filter, ..)| ccso_taps(ext_filter))
         .collect::<core::result::Result<_, _>>()
         .map_err(coding("ccso taps"))?;
-    let mut stats = vec![CcsoStats::default(); planes * ladder.len() * grid.cols];
-    let mut bands = vec![CcsoStats::default(); if wide { planes * grid.cols } else { 0 }];
+    let mut stats = vec![CcsoAccumulator::new(); planes * ladder.len() * grid.cols];
+    let mut bands = vec![CcsoAccumulator::new(); if wide { planes * grid.cols } else { 0 }];
     let tiles = tile_starts(input);
     let x_clamps: Vec<(isize, isize)> = (0..grid.cols)
         .map(|col| luma_clamp(tiles.1, col << grid.luma_size_log2, luma_width))
@@ -868,21 +868,18 @@ fn unit_row_stats(
                         source: &source_row[span.clone()],
                         filtered: &filtered_row[span],
                     };
-                    accumulate_simd(samples, quant_step, band_shift, &mut stats[base + col]);
+                    stats[base + col].add(samples, quant_step, band_shift);
                     if wide && candidate == 0 {
-                        let shift = band_shift - 3;
-                        accumulate_simd(
-                            samples,
-                            quant_step,
-                            shift,
-                            &mut bands[plane * grid.cols + col],
-                        );
+                        bands[plane * grid.cols + col].add(samples, quant_step, band_shift - 3);
                     }
                 }
             }
         }
     }
-    Ok((stats, bands))
+    Ok((
+        stats.iter().map(CcsoAccumulator::stats).collect(),
+        bands.iter().map(CcsoAccumulator::stats).collect(),
+    ))
 }
 
 /// The `MiRowStarts` and `MiColStarts` of the frame when its filters stay
