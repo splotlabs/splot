@@ -144,7 +144,7 @@ pub enum EncoderSyntaxError {
         /// The decoder error.
         source: BoxedSource,
     },
-    /// A block operation outside the samples of the tile. Unlike
+    /// A block operation without the samples or the backend it needs. Unlike
     /// [`Self::Unsupported`], no search skips the candidate for it.
     #[error("tile samples: {0}")]
     Samples(&'static str),

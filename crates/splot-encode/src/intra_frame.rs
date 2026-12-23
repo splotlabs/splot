@@ -1595,8 +1595,8 @@ pub(crate) struct SourceResidualCoder<'a> {
     /// The memo of the current superblock, in a coder that searches trees and
     /// transform partitions.
     pub(crate) types: Option<tx_choice::TypeMemo>,
-    /// The reconstruction buffers of the transform-type and CCTX costs.
-    pub(crate) recon: tx_choice::ReconScratch,
+    /// The residual buffers of the transform-type and CCTX costs.
+    pub(crate) decoded: tx_choice::DecodedResidual,
     pub(crate) palette: PaletteSearch,
     /// The block hashes of the frame source, in a frame with IntraBC.
     pub(crate) intrabc: Option<&'a BvSearch>,
@@ -1652,7 +1652,7 @@ impl<'a> SourceResidualCoder<'a> {
             pair: Default::default(),
             rates: Default::default(),
             types: None,
-            recon: tx_choice::ReconScratch::default(),
+            decoded: tx_choice::DecodedResidual::default(),
             palette: PaletteSearch::default(),
             intrabc: None,
             context: PresetContext::default(),
@@ -1708,16 +1708,15 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         &mut self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
-        prediction: &[u16],
         tx_types: &[TxType],
         out: &mut Vec<i32>,
     ) -> core::result::Result<(TxType, Ist, u8), TileWriterError> {
         let plan =
             tx_choice::plan_luma_types(self.preset, tx_types, syntax.leaf_is_inter(), self.trial);
         if let Some(tx) = plan.direct(self.candidate, tx) {
-            return self.code_into(syntax, &tx, prediction, out);
+            return self.code_into(syntax, &tx, out);
         }
-        let d = self.code_luma(syntax, tx, prediction, tx_types)?;
+        let d = self.code_luma(syntax, tx, tx_types)?;
         *out = d.levels;
         Ok((d.tx_type, d.ist, d.cctx))
     }
@@ -1728,16 +1727,15 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         &mut self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
-        prediction: &[u16],
         tx_types: &[TxType],
     ) -> core::result::Result<TransformDecision, TileWriterError> {
         let plan =
             tx_choice::plan_luma_types(self.preset, tx_types, syntax.leaf_is_inter(), self.trial);
         if let Some(tx) = plan.direct(self.candidate, tx) {
-            return self.code(syntax, &tx, prediction);
+            return self.code(syntax, &tx);
         }
-        let key = self.type_key(syntax, (tx, prediction), &plan);
-        if let Some(known) = self.code_known_type(syntax, (tx, prediction), (key, &plan))? {
+        let key = self.type_key(syntax, tx, &plan)?;
+        if let Some(known) = self.code_known_type(syntax, tx, (key, &plan))? {
             return Ok(known);
         }
         let scalar = self.scalar;
@@ -1750,14 +1748,14 @@ impl ResidualCoder for SourceResidualCoder<'_> {
             };
             #[cfg(test)]
             tx_choice::record_tx_evals(1);
-            let decision = self.code(syntax, &dct_tx, prediction)?;
+            let decision = self.code(syntax, &dct_tx)?;
             let dct_eob = self.fast_zero_cache.take_last_eob();
             if tx_choice::tx_eob_skip_accepts(plan.eob_skip, eob(&dct_tx, &decision.levels)?) {
                 #[cfg(test)]
                 tx_choice::record_eob_skip();
                 self.scalar = scalar;
                 if plan.scalar_types {
-                    return self.code(syntax, &dct_tx, prediction);
+                    return self.code(syntax, &dct_tx);
                 }
                 self.fast_zero_cache.set_last_eob(dct_eob);
                 return Ok(decision);
@@ -1767,7 +1765,7 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         let mut best: Option<(u128, TransformDecision, Option<usize>)> = None;
         let ranked;
         let order = if plan.keep < plan.offered.len() {
-            ranked = self.model_order(syntax, tx, prediction, plan.offered, plan.keep)?;
+            ranked = self.model_order(syntax, tx, plan.offered, plan.keep)?;
             &*ranked
         } else {
             plan.offered
@@ -1786,7 +1784,7 @@ impl ResidualCoder for SourceResidualCoder<'_> {
             } else {
                 #[cfg(test)]
                 tx_choice::record_tx_evals(1);
-                let d = self.code(syntax, &tx, prediction)?;
+                let d = self.code(syntax, &tx)?;
                 (d, self.fast_zero_cache.take_last_eob())
             };
             let ist = plan.ist_sets > 0
@@ -1795,7 +1793,7 @@ impl ResidualCoder for SourceResidualCoder<'_> {
             if plan.offered.len() == 1 && !ist {
                 self.scalar = scalar;
                 if plan.scalar_types {
-                    return self.code(syntax, &tx, prediction);
+                    return self.code(syntax, &tx);
                 }
                 self.fast_zero_cache.set_last_eob(cand_eob);
                 return Ok(decision);
@@ -1808,7 +1806,7 @@ impl ResidualCoder for SourceResidualCoder<'_> {
                     ist: decision.ist,
                     ..tx
                 };
-                let cost = coder.luma_cost(syntax, &coded, prediction, &decision.levels)?;
+                let cost = coder.luma_cost(syntax, &coded, &decision.levels)?;
                 #[cfg(test)]
                 exact.extend(cost.map(|cost| (tx_type, cost)));
                 if let Some(cost) = cost
@@ -1823,14 +1821,14 @@ impl ResidualCoder for SourceResidualCoder<'_> {
             consider(self, syntax, decision, cand_eob)?;
             if ist && plan.ist_rd {
                 for &ist in &*tx_choice::ist_kernels(syntax, &tx, plan.ist_sets)? {
-                    let d = self.code(syntax, &TransformBlock { ist, ..tx }, prediction)?;
+                    let d = self.code(syntax, &TransformBlock { ist, ..tx })?;
                     let cand_eob = self.fast_zero_cache.take_last_eob();
                     consider(self, syntax, d, cand_eob)?;
                 }
             } else if ist {
-                let ist = self.ist_choice(syntax, &tx, prediction, plan.ist_sets)?;
+                let ist = self.ist_choice(syntax, &tx, plan.ist_sets)?;
                 if ist != Ist::OFF {
-                    let d = self.code(syntax, &TransformBlock { ist, ..tx }, prediction)?;
+                    let d = self.code(syntax, &TransformBlock { ist, ..tx })?;
                     let cand_eob = self.fast_zero_cache.take_last_eob();
                     consider(self, syntax, d, cand_eob)?;
                 }
@@ -1851,13 +1849,13 @@ impl ResidualCoder for SourceResidualCoder<'_> {
                 tx_type: decision.tx_type,
                 ..*tx
             };
-            if self.ist_choice(syntax, &plain, prediction, plan.ist_sets)? != decision.ist {
+            if self.ist_choice(syntax, &plain, plan.ist_sets)? != decision.ist {
                 IST_RD_OTHER.set(IST_RD_OTHER.get() + 1);
             }
         }
         #[cfg(test)]
         if plan.keep == plan.offered.len() && plan.offered.len() > 1 {
-            let ranked = self.model_ranking(syntax, tx, prediction, plan.offered)?;
+            let ranked = self.model_ranking(syntax, tx, plan.offered)?;
             let rank = ranked
                 .iter()
                 .position(|&(_, index)| tx_types[index] == decision.tx_type);
@@ -1875,7 +1873,7 @@ impl ResidualCoder for SourceResidualCoder<'_> {
             }
         }
         if plan.scalar_types {
-            return self.code(syntax, &chosen, prediction);
+            return self.code(syntax, &chosen);
         }
         self.fast_zero_cache.set_last_eob(winner_eob);
         Ok(decision)
@@ -1885,29 +1883,54 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         &mut self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
-        prediction: &[u16],
     ) -> core::result::Result<TransformDecision, TileWriterError> {
-        TransformDecision::from_into(|levels| self.code_into(syntax, tx, prediction, levels))
-    }
-
-    fn code_workspace_into(
-        &mut self,
-        syntax: &mut IntraTileSyntax,
-        tx: &TransformBlock,
-        out: &mut Vec<i32>,
-    ) -> Option<core::result::Result<(TxType, Ist, u8), TileWriterError>> {
-        syntax.workspace_strided(tx)?;
-        Some(self.code_with_pred(syntax, tx, None, out))
+        TransformDecision::from_into(|levels| self.code_into(syntax, tx, levels))
     }
 
     fn code_into(
         &mut self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
-        prediction: &[u16],
         out: &mut Vec<i32>,
     ) -> core::result::Result<(TxType, Ist, u8), TileWriterError> {
-        self.code_with_pred(syntax, tx, Some(prediction), out)
+        let mut scratch = core::mem::take(&mut self.scratch);
+        let [residual, coeffs, dequant] = &mut scratch;
+        syntax.set_scalar_trial(self.candidate || self.trial || self.scalar);
+        let tcq_on = syntax.uses_tcq(tx);
+        let fwd = self.forward(tx, syntax, tcq_on, residual, (coeffs, Some(dequant)));
+        let res = fwd.and_then(|(params, forward)| {
+            let len = forward.coeff_width() * forward.coeff_height();
+            if let Some(secondary) = syntax.secondary_transform(tx)? {
+                kernels()
+                    .forward_ist(&secondary_transform_layout(&secondary)?, &mut coeffs[..len])
+                    .map_err(kernel)?;
+            }
+            self.levels_into(
+                syntax,
+                tx,
+                (&params, &forward),
+                &coeffs[..len],
+                dequant,
+                out,
+            )?;
+            self.fast_zero_cache.drop_sparse_inter(
+                syntax,
+                tx,
+                &coeffs[..len],
+                out,
+                (
+                    self.lossless,
+                    tcq_on,
+                    params.dc_quant,
+                    params.ac_quant,
+                    params.dq_denom,
+                ),
+            );
+            Ok(())
+        });
+        self.scratch = scratch;
+        res?;
+        Ok((tx.tx_type, tx.ist, 0))
     }
 
     /// Both blocks coded plainly, and in a leaf's final trial with the
@@ -1917,19 +1940,15 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         &mut self,
         syntax: &mut IntraTileSyntax,
         [u, v]: [&TransformBlock; 2],
-        predictions: [&[u16]; 2],
     ) -> core::result::Result<[TransformDecision; 2], TileWriterError> {
-        let plain = [
-            self.code(syntax, u, predictions[0])?,
-            self.code(syntax, v, predictions[1])?,
-        ];
+        let plain = [self.code(syntax, u)?, self.code(syntax, v)?];
         if self.candidate || !self.preset.cctx || u.tx_type != v.tx_type || !syntax.cctx_coded(u, 2)
         {
             return Ok(plain);
         }
         let mut scratch = core::mem::take(&mut self.scratch);
         let mut pair = core::mem::take(&mut self.pair);
-        let rotated = self.rotated_pairs(syntax, [u, v], predictions, &mut scratch, &mut pair);
+        let rotated = self.rotated_pairs(syntax, [u, v], &mut scratch, &mut pair);
         (self.scratch, self.pair) = (scratch, pair);
         let mut best_cost: Option<u128> = None;
         let mut winner: Option<[TransformDecision; 2]> = None;
@@ -1946,18 +1965,11 @@ impl ResidualCoder for SourceResidualCoder<'_> {
                 None => *best_cost.insert(self.pair_cost(
                     syntax,
                     [u, v],
-                    predictions,
                     [&plain[0].levels, &plain[1].levels],
                     None,
                 )?),
             };
-            let cost = self.pair_cost(
-                syntax,
-                [&coded, v],
-                predictions,
-                [&u_levels, &v_levels],
-                Some(()),
-            )?;
+            let cost = self.pair_cost(syntax, [&coded, v], [&u_levels, &v_levels], Some(()))?;
             if cost < current_best {
                 best_cost = Some(cost);
                 winner = Some([
@@ -1994,14 +2006,11 @@ impl SourceResidualCoder<'_> {
         &mut self,
         syntax: &mut IntraTileSyntax,
         [u, v]: [&TransformBlock; 2],
-        [u_prediction, v_prediction]: [&[u16]; 2],
         [residual, plain_u, dequant]: &mut [Vec<i32>; 3],
         [u_coeffs, v_coeffs]: &mut [Vec<i32>; 2],
     ) -> core::result::Result<Vec<RotatedPair>, TileWriterError> {
-        let (u_params, u_forward) =
-            self.forward(u, syntax, false, u_prediction, residual, u_coeffs)?;
-        let (v_params, v_forward) =
-            self.forward(v, syntax, false, v_prediction, residual, v_coeffs)?;
+        let (u_params, u_forward) = self.forward(u, syntax, false, residual, (u_coeffs, None))?;
+        let (v_params, v_forward) = self.forward(v, syntax, false, residual, (v_coeffs, None))?;
         u_coeffs.truncate(u_forward.coeff_width() * u_forward.coeff_height());
         v_coeffs.truncate(v_forward.coeff_width() * v_forward.coeff_height());
         let [uu, vv, uv] = kernels().cctx_stats(u_coeffs, v_coeffs);
@@ -2060,36 +2069,24 @@ impl SourceResidualCoder<'_> {
         &mut self,
         syntax: &mut IntraTileSyntax,
         [u, v]: [&TransformBlock; 2],
-        predictions: [&[u16]; 2],
         levels: [&[i32]; 2],
         cctx: Option<()>,
     ) -> core::result::Result<u128, TileWriterError> {
         let u_eob = eob(u, levels[0])?;
         let (distortion, v_eob) = if let Some(()) = cctx {
-            let recon = syntax.cctx_reconstruction([u, v], predictions, levels)?;
+            let [u_residual, v_residual] = syntax.cctx_residuals([u, v], levels)?;
             (
-                self.source.sse(u, &recon[0])? + self.source.sse(v, &recon[1])?,
+                syntax.samples.residual_sse(u, &u_residual)?
+                    + syntax.samples.residual_sse(v, &v_residual)?,
                 None,
             )
         } else {
-            let eobs = [u_eob, eob(v, levels[1])?];
-            let mut distortion = 0;
-            for (index, tx) in [u, v].into_iter().enumerate() {
-                if eobs[index] == 0 {
-                    distortion += self.source.sse(tx, predictions[index])?;
-                } else {
-                    tx_choice::reconstruct(
-                        syntax,
-                        predictions[index],
-                        tx,
-                        levels[index],
-                        (self.qindex, self.bit_depth),
-                        &mut self.recon,
-                    )?;
-                    distortion += self.source.sse(tx, &self.recon.recon)?;
-                }
-            }
-            (distortion, Some(eobs[1]))
+            let v_eob = eob(v, levels[1])?;
+            (
+                self.coded_sse(syntax, u, levels[0], u_eob)?
+                    + self.coded_sse(syntax, v, levels[1], v_eob)?,
+                Some(v_eob),
+            )
         };
         let mut sink = RateSink::frozen();
         let rate = block_rate(syntax, &mut sink, u, levels[0], false, Some(u_eob))?
@@ -2242,77 +2239,17 @@ impl SourceResidualCoder<'_> {
         })
     }
 
-    fn code_with_pred(
-        &mut self,
-        syntax: &mut IntraTileSyntax,
-        tx: &TransformBlock,
-        prediction: Option<&[u16]>,
-        out: &mut Vec<i32>,
-    ) -> core::result::Result<(TxType, Ist, u8), TileWriterError> {
-        let fallback_stride = if prediction.is_some() {
-            1usize << tx_log2(tx.tx_size)?.0
-        } else {
-            0
-        };
-        let mut scratch = core::mem::take(&mut self.scratch);
-        let [residual, coeffs, dequant] = &mut scratch;
-        syntax.set_scalar_trial(self.candidate || self.trial || self.scalar);
-        let tcq_on = syntax.uses_tcq(tx);
-        let fwd = match prediction {
-            Some(p) => Some((p, fallback_stride)),
-            None => syntax.workspace_strided(tx),
-        }
-        .ok_or(TileWriterError::Shape("clipped workspace"))
-        .and_then(|pred| {
-            let size = self.source_residual_strided(tx, pred, residual)?;
-            self.forward_residual(tx, syntax, tcq_on, size, residual, (coeffs, Some(dequant)))
-        });
-        let res = fwd.and_then(|(params, forward)| {
-            let len = forward.coeff_width() * forward.coeff_height();
-            if let Some(secondary) = syntax.secondary_transform(tx)? {
-                kernels()
-                    .forward_ist(&secondary_transform_layout(&secondary)?, &mut coeffs[..len])
-                    .map_err(kernel)?;
-            }
-            self.levels_into(
-                syntax,
-                tx,
-                (&params, &forward),
-                &coeffs[..len],
-                dequant,
-                out,
-            )?;
-            self.fast_zero_cache.drop_sparse_inter(
-                syntax,
-                tx,
-                &coeffs[..len],
-                out,
-                (
-                    self.lossless,
-                    tcq_on,
-                    params.dc_quant,
-                    params.ac_quant,
-                    params.dq_denom,
-                ),
-            );
-            Ok(())
-        });
-        self.scratch = scratch;
-        res?;
-        Ok((tx.tx_type, tx.ist, 0))
-    }
-
+    /// The coefficients of `tx` over its prediction in the samples of `syntax`.
     pub(crate) fn forward(
         &self,
         tx: &TransformBlock,
-        syntax: &IntraTileSyntax,
+        syntax: &mut IntraTileSyntax,
         use_tcq: bool,
-        prediction: &[u16],
         residual: &mut Vec<i32>,
-        coeffs: &mut Vec<i32>,
+        out: (&mut Vec<i32>, Option<&mut Vec<i32>>),
     ) -> core::result::Result<(DequantBlockParams, ForwardTransform2d), TileWriterError> {
-        let size = self.source_residual(tx, prediction, residual)?;
-        self.forward_residual(tx, syntax, use_tcq, size, residual, (coeffs, None))
+        syntax.samples.block_residual(tx, residual)?;
+        self.forward_residual(tx, syntax, use_tcq, residual, out)
     }
 
     pub(crate) fn forward_residual(
@@ -2320,10 +2257,10 @@ impl SourceResidualCoder<'_> {
         tx: &TransformBlock,
         syntax: &IntraTileSyntax,
         use_tcq: bool,
-        (log2_w, log2_h): (u32, u32),
         residual: &[i32],
         (coeffs, dct_scratch): (&mut Vec<i32>, Option<&mut Vec<i32>>),
     ) -> core::result::Result<(DequantBlockParams, ForwardTransform2d), TileWriterError> {
+        let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
         let (params, transform) = recon_params_for_segment(
             self.qindex,
             plane_id(tx.plane)?,

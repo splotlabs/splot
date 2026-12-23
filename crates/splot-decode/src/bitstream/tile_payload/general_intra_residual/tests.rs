@@ -519,10 +519,6 @@ fn secondary_scan_prefix_fsc_tcq_cctx_qm_and_compact_tails() {
     ];
     #[rustfmt::skip]
     const P_FSC: [u8; 16] = [38, 40, 42, 43, 40, 41, 42, 43, 41, 41, 42, 42, 42, 42, 42, 42];
-    #[rustfmt::skip]
-    const UP: [u8; 16] = [124, 125, 125, 126, 126, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127];
-    #[rustfmt::skip]
-    const VP: [u8; 16] = [126, 126, 126, 127, 126, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127, 127];
     let packed = std::array::from_fn::<_, IST_8X8_HEIGHT, _>(|i| (i as i32 * 11 + 28) % 29 - 14);
     let scan = splot_recon::coefficient_scan_slice(32, 32, splot_recon::tx_class(DCT_DCT)).unwrap();
     let pred = [128u8; 1024];
@@ -566,12 +562,12 @@ fn secondary_scan_prefix_fsc_tcq_cctx_qm_and_compact_tails() {
     let v_blk = LumaCoeffBlock::empty(DCT_DCT, false);
     let blocks = [u_blk.view(&q_u), v_blk.view(&[])];
     let [u, v] = crate::test_support::with_auto_backend!(be => {
-        reconstruct_cctx_pair_with(be, blocks, [&UP[..], &VP], 83, (2, 2), 5, false, BD8)
+        cctx_pair_residuals_with(be, blocks, 83, (2, 2), 5, false, BD8)
     })
     .unwrap();
     eqs! {
-        u => [123, 122, 124, 127, 123, 120, 119, 120, 125, 123, 124, 125, 125, 123, 124, 126];
-        v => [127, 127, 127, 127, 128, 131, 131, 131, 128, 129, 129, 128, 128, 129, 129, 128];
+        u => [-1, -3, -1, 1, -3, -7, -8, -7, -2, -4, -3, -2, -2, -4, -3, -1];
+        v => [1, 1, 1, 0, 2, 4, 4, 4, 1, 2, 2, 1, 1, 2, 2, 1];
     }
     let qm_of = |pl, tx, n, l| QuantizerContext::from_tls().resolve_block_qm(pl, tx, n, n, l, l);
     let qm_y = |tx, n, l| qm_of(PlaneId::Y, tx, n, l);

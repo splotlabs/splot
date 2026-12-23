@@ -12,9 +12,7 @@ use crate::headers::KeyFrameTxParams;
 use crate::intra_frame::SourceResidualCoder;
 use splot_core::headers::frame::TxMode;
 use splot_core::tile::InlineVec;
-use splot_recon::{
-    BitDepth, PlaneId, reconstruct_transform_block_residual_with_secondary_and_backend,
-};
+use splot_recon::{BitDepth, PlaneId, transform_block_residual_with};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -164,18 +162,19 @@ impl SourceResidualCoder<'_> {
     pub(crate) fn type_key(
         &self,
         syntax: &IntraTileSyntax,
-        (tx, prediction): (&TransformBlock, &[u16]),
+        tx: &TransformBlock,
         plan: &LumaTypePlan<'_>,
-    ) -> Option<u64> {
-        self.types.as_ref().map(|_| {
-            let mut key = DefaultHasher::new();
-            (tx.x, tx.y, tx.tx_size, self.qindex).hash(&mut key);
-            (syntax.leaf_is_inter(), self.trial).hash(&mut key);
-            (plan.keep, plan.ist_sets).hash(&mut key);
-            plan.offered.iter().for_each(|&t| key.write_u8(t as u8));
-            prediction.hash(&mut key);
-            key.finish()
-        })
+    ) -> Result<Option<u64>> {
+        if self.types.is_none() {
+            return Ok(None);
+        }
+        let mut key = DefaultHasher::new();
+        (tx.x, tx.y, tx.tx_size, self.qindex).hash(&mut key);
+        (syntax.leaf_is_inter(), self.trial).hash(&mut key);
+        (plan.keep, plan.ist_sets).hash(&mut key);
+        plan.offered.iter().for_each(|&t| key.write_u8(t as u8));
+        syntax.samples.hash_block(tx, &mut key)?;
+        Ok(Some(key.finish()))
     }
 
     /// `tx` coded with the type of `key` in the memo; `None` without one or
@@ -183,7 +182,7 @@ impl SourceResidualCoder<'_> {
     pub(crate) fn code_known_type(
         &mut self,
         syntax: &mut IntraTileSyntax,
-        (tx, prediction): (&TransformBlock, &[u16]),
+        tx: &TransformBlock,
         (key, plan): (Option<u64>, &LumaTypePlan<'_>),
     ) -> Result<Option<TransformDecision>> {
         let known = key.and_then(|key| self.types.as_ref()?.get(&key));
@@ -198,7 +197,7 @@ impl SourceResidualCoder<'_> {
         if ist != Ist::OFF && !syntax.ist_coded(&tx, plan.ist_probe)? {
             return Ok(None);
         }
-        let decision = self.code(syntax, &tx, prediction)?;
+        let decision = self.code(syntax, &tx)?;
         let coded = codes_type(syntax, &tx, eob(&tx, &decision.levels)?)?;
         #[cfg(test)]
         TYPE_MEMO_HITS.set(TYPE_MEMO_HITS.get() + usize::from(coded));
@@ -272,37 +271,23 @@ pub(crate) fn record_tx_evals(count: usize) {
     TX_TYPE_EVALS.set(TX_TYPE_EVALS.get() + count);
 }
 
-/// The buffers of [`reconstruct`]: the row-major reconstruction, then the
-/// dequantized coefficients and the residual it reuses.
+/// The buffers of [`decode_residual`], reused across blocks.
 #[derive(Default)]
-pub(crate) struct ReconScratch {
-    pub(crate) recon: Vec<u16>,
+pub(crate) struct DecodedResidual {
     dequant: Vec<i32>,
-    residual: Vec<i32>,
+    pub(crate) residual: Vec<i32>,
 }
 
-/// Writes into `scratch.recon` the row-major reconstruction of block `tx`
-/// (with its `tx_type` and `ist`) coded as `levels` over `prediction`, with
-/// the decoder's dequantization and inverse transforms.
-pub(crate) fn reconstruct(
+/// Writes into `out.residual` the row-major residual of block `tx` (with its
+/// `tx_type` and `ist`) coded as `levels`, with the decoder's dequantization
+/// and inverse transforms.
+pub(crate) fn decode_residual(
     syntax: &IntraTileSyntax,
-    prediction: &[u16],
     tx: &TransformBlock,
     levels: &[i32],
     (qindex, bit_depth): (u32, BitDepth),
-    scratch: &mut ReconScratch,
+    DecodedResidual { dequant, residual }: &mut DecodedResidual,
 ) -> Result<()> {
-    let ReconScratch {
-        recon,
-        dequant,
-        residual,
-    } = scratch;
-    if levels.iter().all(|&level| level == 0) {
-        recon.clear();
-        recon.extend_from_slice(prediction);
-        return Ok(());
-    }
-    recon.resize(prediction.len(), 0);
     let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
     let (adj_w, adj_h) = adjusted_log2(tx.tx_size)?;
     let tcq = syntax.uses_tcq(tx);
@@ -322,20 +307,18 @@ pub(crate) fn reconstruct(
     dequant.clear();
     dequant.resize(1 << (adj_w + adj_h), 0);
     residual.clear();
-    residual.resize(prediction.len(), 0);
+    residual.resize(1 << (log2_w + log2_h), 0);
     let backend = crate::simd_backend().ok_or(splot_recon::ReconError::ArithmeticOverflow {
         context: "SIMD backend",
     })?;
-    reconstruct_transform_block_residual_with_secondary_and_backend(
+    transform_block_residual_with(
         backend,
-        prediction,
         &syntax.decoder_quant(tx, levels)?,
         &params,
         &transform,
         syntax.secondary_transform(tx)?.as_ref(),
         dequant,
         residual,
-        recon,
     )?;
     Ok(())
 }

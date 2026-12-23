@@ -37,7 +37,6 @@ impl ResidualCoder for EstimateResidualCoder<'_, '_> {
         &mut self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
-        _prediction: &[u16],
     ) -> core::result::Result<TransformDecision, TileWriterError> {
         let size = tx_log2(tx.tx_size)?;
         if self.planes.contains(&tx.plane) {
@@ -71,8 +70,7 @@ impl ResidualCoder for EstimateResidualCoder<'_, '_> {
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
     ) -> core::result::Result<(), TileWriterError> {
-        let (source, stride) = self.coder.source.at(tx);
-        Ok(syntax.replace_samples(tx, source, stride)?)
+        Ok(syntax.samples.copy_source(tx)?)
     }
 
     fn palette_map(

@@ -1814,19 +1814,17 @@ impl ResidualCoder for ToolCount<'_, '_> {
         &mut self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
-        prediction: &[u16],
     ) -> core::result::Result<TransformDecision, TileWriterError> {
-        self.0.code(syntax, tx, prediction)
+        self.0.code(syntax, tx)
     }
 
     fn code_luma(
         &mut self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
-        prediction: &[u16],
         tx_types: &[TxType],
     ) -> core::result::Result<TransformDecision, TileWriterError> {
-        let decision = self.0.code_luma(syntax, tx, prediction, tx_types)?;
+        let decision = self.0.code_luma(syntax, tx, tx_types)?;
         self.1[0] += usize::from(decision.ist != crate::encoder_syntax::Ist::OFF);
         Ok(decision)
     }
@@ -1835,9 +1833,8 @@ impl ResidualCoder for ToolCount<'_, '_> {
         &mut self,
         syntax: &mut IntraTileSyntax,
         blocks: [&TransformBlock; 2],
-        predictions: [&[u16]; 2],
     ) -> core::result::Result<[TransformDecision; 2], TileWriterError> {
-        let decisions = self.0.code_chroma_pair(syntax, blocks, predictions)?;
+        let decisions = self.0.code_chroma_pair(syntax, blocks)?;
         self.1[1] += usize::from(decisions[0].cctx != 0);
         Ok(decisions)
     }

@@ -271,10 +271,7 @@ pub use pc_wiener::{
 };
 pub use plane::{PLANE_BORDER, Plane, extend_plane_borders_slice};
 pub use reconstruct::reconstruct_add_residual_with;
-pub use reconstruct_block::{
-    dequantize_with_secondary_and_backend, reconstruct_transform_block_residual_with,
-    reconstruct_transform_block_residual_with_secondary_and_backend,
-};
+pub use reconstruct_block::{dequantize_with_secondary_and_backend, transform_block_residual_with};
 pub use reference::{
     ReferenceFrameEntries, ReferenceFrameEntry, ReferenceFrameStore, ReferenceSlot,
 };

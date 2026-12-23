@@ -313,15 +313,14 @@ pub(super) fn maybe_pick_screen_intra(
         if inputs.level >= 2 {
             let fast_eval = |syntax: &mut IntraTileSyntax,
                              coder: &mut SourceResidualCoder<'_>,
-                             modes: IntraModes,
-                             samples: &mut Vec<u16>|
+                             modes: IntraModes|
              -> Option<(bool, u64)> {
                 let blocks = syntax.plan_leaf(leaf, modes).ok()?;
                 let tx = blocks.first().copied().filter(|t| t.plane == 0)?;
-                syntax.predict_into(0, samples).ok()?;
+                syntax.predict(0).ok()?;
                 let prev_cand = coder.candidate;
                 coder.candidate = true;
-                let coded = coder.code(syntax, &tx, samples);
+                let coded = coder.code(syntax, &tx);
                 coder.candidate = prev_cand;
                 let d = coded.ok()?;
                 let mut nz = 0u64;
@@ -334,9 +333,9 @@ pub(super) fn maybe_pick_screen_intra(
                 }
                 Some((d.levels.is_empty(), nz * 6 + mag))
             };
-            if let Some((dct_empty, c_dct)) = fast_eval(syntax, coder, dct_modes, samples)
+            if let Some((dct_empty, c_dct)) = fast_eval(syntax, coder, dct_modes)
                 && !dct_empty
-                && let Some((_, c_fsc)) = fast_eval(syntax, coder, fsc_modes, samples)
+                && let Some((_, c_fsc)) = fast_eval(syntax, coder, fsc_modes)
                 && c_fsc.saturating_add(4) < c_dct
             {
                 choice.modes = fsc_modes;
@@ -345,18 +344,17 @@ pub(super) fn maybe_pick_screen_intra(
         } else {
             let eval_mode = |syntax: &mut IntraTileSyntax,
                              coder: &mut SourceResidualCoder<'_>,
-                             modes: IntraModes,
-                             samples: &mut Vec<u16>|
+                             modes: IntraModes|
              -> Option<u128> {
                 let blocks = syntax.plan_leaf(leaf, modes).ok()?;
                 let tx = blocks.first().copied().filter(|t| t.plane == 0)?;
-                syntax.predict_into(0, samples).ok()?;
-                let d = coder.code(syntax, &tx, samples).ok()?;
-                coder.luma_cost(syntax, &tx, samples, &d.levels).ok()?
+                syntax.predict(0).ok()?;
+                let d = coder.code(syntax, &tx).ok()?;
+                coder.luma_cost(syntax, &tx, &d.levels).ok()?
             };
             if let (Some(c_dct), Some(c_fsc)) = (
-                eval_mode(syntax, coder, dct_modes, samples),
-                eval_mode(syntax, coder, fsc_modes, samples),
+                eval_mode(syntax, coder, dct_modes),
+                eval_mode(syntax, coder, fsc_modes),
             ) && c_fsc < c_dct
             {
                 choice.modes = fsc_modes;

@@ -4,7 +4,7 @@
 //! Edge-replicated source planes shared across frame coding, mode decision,
 //! motion search, and palette search.
 
-use crate::encoder_syntax::{TransformBlock, tx_log2};
+use crate::encoder_syntax::TransformBlock;
 use crate::frame::{SourceFrame, SourcePlanes};
 use crate::kernels::{BlockDims, kernels};
 use crate::tile_writer::TileWriterError;
@@ -88,36 +88,6 @@ impl PaddedSource {
         self.visible[0]
             .map(|size| (size.width(), size.height()))
             .ok_or(TileWriterError::Unsupported("plane index"))
-    }
-
-    /// Squared error between the source and the row-major `recon` of `tx`
-    /// over the visible samples.
-    pub(crate) fn sse(
-        &self,
-        tx: &TransformBlock,
-        recon: &[u16],
-    ) -> core::result::Result<u64, TileWriterError> {
-        let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
-        let (w, h) = (1usize << log2_w, 1usize << log2_h);
-        let (visible_w, visible_h) = self
-            .visible_part(tx, (w, h))
-            .ok_or(TileWriterError::Unsupported("plane index"))?;
-        let (source, stride) = self.at(tx);
-        if (visible_w, visible_h) == (w, h) {
-            return Ok(kernels().sse(
-                source,
-                stride,
-                recon,
-                w,
-                BlockDims::new(w, h).map_err(TileWriterError::Kernel)?,
-            ));
-        }
-        Ok(source
-            .chunks(stride)
-            .zip(recon.chunks(w))
-            .take(visible_h)
-            .map(|(src, rec)| kernels().sse_row(&src[..visible_w], &rec[..visible_w]))
-            .sum())
     }
 
     /// The part of the `w x h` samples of `tx` that the source shows.

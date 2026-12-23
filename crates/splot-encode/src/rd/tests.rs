@@ -14,7 +14,7 @@ use proptest::prelude::*;
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SequenceHeader, SuperblockSize};
 use splot_core::symbol::Symbol;
-use splot_recon::{BitDepth, PlaneId, reconstruct_transform_block_residual_with};
+use splot_recon::{BitDepth, PlaneId, transform_block_residual_with};
 
 use super::coeff_rate::{RateSink, block_rate};
 use super::*;
@@ -103,26 +103,20 @@ fn lambda_follows_the_sample_domain_step() {
     }
     for (qindex, bit_depth) in [(120, BitDepth::Eight), (200, BitDepth::Ten)] {
         let (params, transform) = dct_recon_params(qindex, PlaneId::Y, 3, 3, bit_depth).unwrap();
-        let prediction = vec![bit_depth.max_sample() / 2; 64];
         let mut levels = vec![0; 64];
         levels[1] = 1;
-        let (mut dequant, mut residual, mut out) = (vec![0; 64], vec![0; 64], vec![0u16; 64]);
-        reconstruct_transform_block_residual_with(
+        let (mut dequant, mut residual) = (vec![0; 64], vec![0; 64]);
+        transform_block_residual_with(
             crate::test_simd_backend(),
-            &prediction,
             &levels,
             &params,
             &transform,
+            None,
             &mut dequant,
             &mut residual,
-            &mut out,
         )
         .unwrap();
-        let energy: f64 = out
-            .iter()
-            .zip(&prediction)
-            .map(|(&o, &p)| (f64::from(o) - f64::from(p)).powi(2))
-            .sum();
+        let energy: f64 = residual.iter().map(|&r| f64::from(r).powi(2)).sum();
         let step = f64::from(params.ac_quant) / 64.0;
         assert!(
             (energy / (step * step) - 1.0).abs() < 0.1,
@@ -272,7 +266,6 @@ impl ResidualCoder for RecordedLevels {
         &mut self,
         _: &mut IntraTileSyntax,
         tx: &TransformBlock,
-        _: &[u16],
     ) -> crate::tile_writer::Result<TransformDecision> {
         let (log2_w, log2_h) = adjusted_log2(tx.tx_size)?;
         let rng = &mut self.rng;
@@ -381,7 +374,7 @@ fn frozen_rates_leave_rows_unchanged_and_track_adapting_rates() {
         max_level: 40,
         coded: Vec::new(),
     };
-    let levels = coder.code(&mut syntax, &tx, &[]).unwrap().levels;
+    let levels = coder.code(&mut syntax, &tx).unwrap().levels;
     let pristine = syntax.snapshot(root).unwrap();
     let end = crate::tile_writer::coeffs::eob(&tx, &levels).unwrap();
     let rate =
@@ -413,7 +406,7 @@ fn code_trial(
         coded: Vec::new(),
     };
     for (index, tx) in blocks.iter().enumerate() {
-        let levels = coder.code(syntax, tx, &[]).unwrap().levels;
+        let levels = coder.code(syntax, tx).unwrap().levels;
         syntax.predict(index).unwrap();
         syntax.reconstruct(index, &levels).unwrap();
         block_rate(syntax, &mut RateSink::adapting(), tx, &levels, false, None).unwrap();

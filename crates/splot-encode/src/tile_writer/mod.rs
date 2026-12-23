@@ -724,7 +724,6 @@ fn count_coded_type(prediction: InterPrediction, tile_edge: bool, references: us
 struct WalkScratch {
     levels: Vec<Vec<i32>>,
     eobs: Vec<usize>,
-    predictions: [Vec<u16>; 2],
     coeff_grid: Option<CoeffLevels>,
 }
 
@@ -1003,7 +1002,6 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             done_vec.resize(blocks.len(), false);
             &mut done_vec[..]
         };
-        let [mut prediction, mut v_prediction] = core::mem::take(&mut self.scratch.predictions);
         // Luma first: the decoder reconstructs CFL chroma after the whole luma.
         for luma in [true, false] {
             for index in 0..blocks.len() {
@@ -1013,15 +1011,14 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                 }
                 let needs_pred = coder.needs_prediction();
                 if needs_pred {
-                    self.syntax.predict_into(index, &mut prediction)?;
+                    self.syntax.predict(index)?;
                 }
                 if let Some(v_index) = chroma_partner(&blocks, &tx) {
                     let v = blocks[v_index];
                     if needs_pred {
-                        self.syntax.predict_into(v_index, &mut v_prediction)?;
+                        self.syntax.predict(v_index)?;
                     }
-                    let [u_decision, v_decision] =
-                        self.code_chroma_pair(coder, [&tx, &v], [&prediction, &v_prediction])?;
+                    let [u_decision, v_decision] = self.code_chroma_pair(coder, [&tx, &v])?;
                     blocks[index].cctx = u_decision.cctx;
                     let u_eob = if u_decision.levels.is_empty() {
                         0
@@ -1066,9 +1063,9 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                     continue;
                 }
                 let decision = if tx.plane == 0 {
-                    self.code_luma(coder, &tx, &prediction)?
+                    self.code_luma(coder, &tx)?
                 } else {
-                    code_as(self.syntax, coder, &tx, &prediction)?
+                    code_as(self.syntax, coder, &tx)?
                 };
                 let tx = &mut blocks[index];
                 *tx = TransformBlock {
@@ -1095,7 +1092,6 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                 done[index] = true;
             }
         }
-        self.scratch.predictions = [prediction, v_prediction];
         #[cfg(test)]
         if self.filters.is_some() {
             let mut stats = CODED_EXT_SEG.get();
@@ -1317,7 +1313,6 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         }
         let mut eobs = core::mem::take(&mut self.scratch.eobs);
         eobs.resize(blocks.len(), 0);
-        let [mut prediction, v_prediction] = core::mem::take(&mut self.scratch.predictions);
         let dct_fast = coder.prefers_dct_only() && !self.syntax.dpcm_allowed();
         let mut any_non_dct_luma = false;
         let mut skip = true;
@@ -1328,53 +1323,12 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                     .syntax
                     .inter_chroma_tx_type(leaf, &blocks[..index], &tx)?;
             }
-            let mut known_eob;
-            let (tx_type, _, _) = if coder.needs_prediction()
-                && (tx.plane > 0
-                    || (dct_fast && !self.syntax.uses_tcq(&tx) && !self.syntax.uses_fsc(&tx)))
-                && let Some(res) = coder.code_workspace_into(self.syntax, &tx, &mut levels[index])
-            {
-                let (mut tx_type, _, _) = res?;
-                known_eob = coder.take_last_eob();
-                if tx.plane == 0 && !levels[index].is_empty() {
-                    let coded = TransformBlock { tx_type, ..tx };
-                    let eob = match known_eob {
-                        Some(eob) => eob,
-                        None => coeffs::eob(&coded, &levels[index])?,
-                    };
-                    if let Some(new_type) = self.syntax.inferred_luma_tx_type(&coded, eob)?
-                        && new_type != tx_type
-                    {
-                        tx_type = new_type;
-                        if eob > 0 {
-                            let new_tx = TransformBlock {
-                                tx_type: new_type,
-                                ..tx
-                            };
-                            (tx_type, _, _) = coder
-                                .code_workspace_into(self.syntax, &new_tx, &mut levels[index])
-                                .ok_or(TileWriterError::Shape("clipped workspace"))??;
-                            known_eob = coder.take_last_eob();
-                        } else {
-                            known_eob = Some(0);
-                        }
-                    } else {
-                        known_eob = Some(eob);
-                    }
-                }
-                (tx_type, Ist::OFF, 0)
+            let (tx_type, _, _) = if tx.plane == 0 {
+                self.code_luma_into(coder, &tx, &mut levels[index])?
             } else {
-                if coder.needs_prediction() {
-                    self.syntax.reconstruction_into(&tx, &mut prediction)?;
-                }
-                let res = if tx.plane == 0 {
-                    self.code_luma_into(coder, &tx, &prediction, &mut levels[index])?
-                } else {
-                    code_as_into(self.syntax, coder, &tx, &prediction, &mut levels[index])?
-                };
-                known_eob = coder.take_last_eob();
-                res
+                code_as_into(self.syntax, coder, &tx, &mut levels[index])?
             };
+            let known_eob = coder.take_last_eob();
             if tx.plane == 0 && tx_type != TxType::DctDct {
                 any_non_dct_luma = true;
             }
@@ -1392,7 +1346,6 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                 skip = false;
             }
         }
-        self.scratch.predictions = [prediction, v_prediction];
         if !skip {
             self.syntax.reconstruct_inter_with_eobs(
                 blocks,
@@ -1438,9 +1391,8 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         &mut self,
         coder: &mut impl ResidualCoder,
         [u, v]: [&TransformBlock; 2],
-        predictions: [&[u16]; 2],
     ) -> Result<[TransformDecision; 2]> {
-        let decisions = coder.code_chroma_pair(self.syntax, [u, v], predictions)?;
+        let decisions = coder.code_chroma_pair(self.syntax, [u, v])?;
         let [u_decision, v_decision] = &decisions;
         if u_decision.tx_type != u.tx_type || v_decision.tx_type != v.tx_type {
             return Err(TileWriterError::Unsupported(
@@ -1457,8 +1409,8 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                 .cctx_coded(&coded, coeffs::eob(&coded, &u_decision.levels)?)
         {
             return Ok([
-                code_as(self.syntax, coder, u, predictions[0])?,
-                code_as(self.syntax, coder, v, predictions[1])?,
+                code_as(self.syntax, coder, u)?,
+                code_as(self.syntax, coder, v)?,
             ]);
         }
         Ok(decisions)
@@ -1469,7 +1421,6 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         &mut self,
         coder: &mut impl ResidualCoder,
         tx: &TransformBlock,
-        prediction: &[u16],
         out: &mut Vec<i32>,
     ) -> Result<(TxType, Ist, u8)> {
         let tx_types = if coder.prefers_dct_only()
@@ -1482,7 +1433,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             self.syntax.allowed_luma_tx_types(tx)?
         };
         let (mut tx_type, mut ist, mut cctx) =
-            coder.code_luma_into(self.syntax, tx, prediction, &tx_types, out)?;
+            coder.code_luma_into(self.syntax, tx, &tx_types, out)?;
         if !tx_types.contains(&tx_type) {
             return Err(TileWriterError::Unsupported(
                 "luma transform type outside the offered types",
@@ -1498,7 +1449,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                 ist: Ist::OFF,
                 ..coded
             };
-            (tx_type, ist, cctx) = code_as_into(self.syntax, coder, &tx, prediction, out)?;
+            (tx_type, ist, cctx) = code_as_into(self.syntax, coder, &tx, out)?;
         }
         if out.is_empty() {
             tx_type = tx.tx_type;
@@ -1520,7 +1471,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                     tx_type: new_type,
                     ..*tx
                 };
-                (tx_type, ist, cctx) = code_as_into(self.syntax, coder, &tx, prediction, out)?;
+                (tx_type, ist, cctx) = code_as_into(self.syntax, coder, &tx, out)?;
             }
             _ => {}
         }
@@ -1533,9 +1484,8 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         &mut self,
         coder: &mut impl ResidualCoder,
         tx: &TransformBlock,
-        prediction: &[u16],
     ) -> Result<TransformDecision> {
-        TransformDecision::from_into(|levels| self.code_luma_into(coder, tx, prediction, levels))
+        TransformDecision::from_into(|levels| self.code_luma_into(coder, tx, levels))
     }
 }
 
@@ -1749,10 +1699,9 @@ fn code_as_into(
     syntax: &mut IntraTileSyntax,
     coder: &mut impl ResidualCoder,
     tx: &TransformBlock,
-    prediction: &[u16],
     out: &mut Vec<i32>,
 ) -> Result<(TxType, Ist, u8)> {
-    let (tx_type, ist, cctx) = coder.code_into(syntax, tx, prediction, out)?;
+    let (tx_type, ist, cctx) = coder.code_into(syntax, tx, out)?;
     if tx_type != tx.tx_type || ist != tx.ist || cctx != tx.cctx {
         return Err(TileWriterError::Unsupported(
             "transform type other than the requested one",
@@ -1766,9 +1715,8 @@ fn code_as(
     syntax: &mut IntraTileSyntax,
     coder: &mut impl ResidualCoder,
     tx: &TransformBlock,
-    prediction: &[u16],
 ) -> Result<TransformDecision> {
-    let decision = coder.code(syntax, tx, prediction)?;
+    let decision = coder.code(syntax, tx)?;
     if decision.tx_type != tx.tx_type || decision.ist != tx.ist || decision.cctx != tx.cctx {
         return Err(TileWriterError::Unsupported(
             "transform type other than the requested one",
