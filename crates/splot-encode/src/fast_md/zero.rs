@@ -4,11 +4,8 @@
 //! Fast deadzone rounding and sparse inter block removal (`fast_md >= 2`).
 
 use crate::encoder_syntax::{IntraTileSyntax, TransformBlock, tx_log2};
-use crate::intra_frame::SourceResidualCoder;
-use crate::kernels::{BlockDims, kernels};
 use crate::preset::{PresetContext, PresetParams};
 use crate::rd::Lambda;
-use crate::tile_writer::TileWriterError;
 
 /// The quantization state of the fast path (`fast_md >= 2`).
 #[derive(Default)]
@@ -213,41 +210,5 @@ impl FastZeroCache {
             levels.clear();
             self.last_eob = Some(0);
         }
-    }
-}
-
-impl SourceResidualCoder<'_> {
-    pub(crate) fn source_residual(
-        &self,
-        tx: &TransformBlock,
-        prediction: &[u16],
-        residual: &mut Vec<i32>,
-    ) -> core::result::Result<(u32, u32), TileWriterError> {
-        let (log2_w, _) = tx_log2(tx.tx_size)?;
-        self.source_residual_strided(tx, (prediction, 1usize << log2_w), residual)
-    }
-
-    pub(crate) fn source_residual_strided(
-        &self,
-        tx: &TransformBlock,
-        (prediction, pred_stride): (&[u16], usize),
-        residual: &mut Vec<i32>,
-    ) -> core::result::Result<(u32, u32), TileWriterError> {
-        let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
-        let (w, h) = (1usize << log2_w, 1usize << log2_h);
-        let (source, stride) = self.source.at(tx);
-        let dims = BlockDims::new(w, h).map_err(crate::intra_frame::kernel)?;
-        if residual.len() < w * h {
-            residual.resize(w * h, 0);
-        }
-        kernels().residual(
-            source,
-            stride,
-            prediction,
-            pred_stride,
-            dims,
-            &mut residual[..w * h],
-        );
-        Ok((log2_w, log2_h))
     }
 }

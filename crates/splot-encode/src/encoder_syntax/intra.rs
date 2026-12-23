@@ -12,30 +12,29 @@ use core::ops::Range;
 use crate::kernels::intra_costs;
 use crate::symbol_encoder::SymbolSink;
 use splot_core::headers::frame::{FrameHeaderCore, TxMode};
-use splot_core::headers::sequence::{BitDepthIdc, SequenceHeader};
+use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SequenceHeader};
 use splot_core::symbol::Symbol;
 use splot_recon::{
-    BitDepth, CurrentFrameWorkspace, DecodedFrame, DecodedFrameInfo, IntraCardinalDirection,
-    IntraDcEdges, IntraDirectionalAngle, IntraDirectionalAngleEdges, IntraMiddleDirectionalAngle,
-    IntraMiddleDirectionalAngleEdges, IntraPaethEdges, IntraRectBlockSize, IntraSmoothEdges,
-    IntraSmoothMode, OutputIndex, PixelFormat, PlaneId, PlaneRect, PlaneSize, QmFrameLevels,
-    QuantizerDeltas, predict_intra_cardinal_directional_rect_into, predict_intra_dc_rect_value,
-    predict_intra_directional_angle_rect_into_with,
+    BitDepth, DecodedFrame, IntraCardinalDirection, IntraDcEdges, IntraDirectionalAngle,
+    IntraDirectionalAngleEdges, IntraMiddleDirectionalAngle, IntraMiddleDirectionalAngleEdges,
+    IntraPaethEdges, IntraRectBlockSize, IntraSmoothEdges, IntraSmoothMode, PlaneId, PlaneRect,
+    QmFrameLevels, QuantizerDeltas, predict_intra_cardinal_directional_rect_into,
+    predict_intra_dc_rect_value, predict_intra_directional_angle_rect_into_with,
     predict_intra_middle_directional_angle_rect_into_with, predict_intra_paeth_rect_into_with,
     predict_intra_smooth_rect_into_with,
 };
 
 use super::intra_plan::GeneralIntraResidualPlan;
 use super::palette::{Palette, PlannedPalette, unit_map};
+use super::samples::TileSamples;
 use super::{
     EncoderSyntaxError, IntraMode, IntraTileSyntax, Ist, LeafBlock, Result, TileEnd,
     TransformBlock, TxPartition, coefficient_scan, rule, tx_log2,
 };
 use splot_decode::codec_shared::filters::wienerns_lr::intrabc_records::frame_allows_intrabc;
 use splot_decode::codec_shared::pipeline::general_intra::{
-    GeneralIntraReconScratch, general_intra_block_ctx, general_intra_chroma_tools,
-    inherited_chroma_angle_delta, luma_transform_type_context, rect_chroma_plan, rect_luma_plan,
-    sequence_cfl_ds_filter_index,
+    general_intra_block_ctx, general_intra_chroma_tools, inherited_chroma_angle_delta,
+    luma_transform_type_context, rect_chroma_plan, rect_luma_plan, sequence_cfl_ds_filter_index,
 };
 use splot_decode::codec_shared::prediction::intra_edge::IntraEdgeCtx;
 use splot_decode::codec_shared::residual::pipeline::ResidualPlanInput;
@@ -293,10 +292,8 @@ impl PlannedLeaf {
     }
 }
 
-/// The reconstructed frame and the state its prediction reads.
+/// The state the prediction of a planned leaf reads.
 pub(super) struct Recon {
-    pub(super) workspace: CurrentFrameWorkspace<u16>,
-    scratch: GeneralIntraReconScratch<u16>,
     pub(super) block_decoded: TileBlockDecodedState,
     pub(super) leaf: Option<PlannedLeaf>,
     /// The `plan_index` and `units` buffers of the leaf planned before, reused.
@@ -313,36 +310,13 @@ impl Recon {
         }
     }
 
-    /// A frame of the decoder's geometry: `FrameWidth x FrameHeight`
-    /// samples over `MiCols * 4 x MiRows * 4` storage, with the prediction
-    /// state of the tile over luma 4x4 `rows` and `cols`.
+    /// The prediction state of the tile over luma 4x4 `rows` and `cols`.
     pub(super) fn new(
-        seq: &SequenceHeader,
-        core: &FrameHeaderCore,
-        tools: &IntraTools,
+        chroma: ChromaFormatIdc,
         (rows, cols): (Range<usize>, Range<usize>),
         sb_size4: usize,
     ) -> Result<Self> {
-        let chroma = seq.general.chroma_format_idc;
         let (sub_x, sub_y) = chroma.subsampling();
-        let size = core
-            .frame_size
-            .ok_or(EncoderSyntaxError::Unsupported("missing frame size"))?;
-        let (width, height) = (size.width as usize, size.height as usize);
-        let (mi_rows, mi_cols) = (height.div_ceil(8) * 2, width.div_ceil(8) * 2);
-        let workspace = PlaneSize::new(width, height)
-            .and_then(|size| {
-                DecodedFrameInfo::new(
-                    OutputIndex::new(0),
-                    tools.bit_depth,
-                    PixelFormat::from_av2_chroma_format_idc(chroma.get())?,
-                    size,
-                    PlaneRect::new(0, 0, width, height)?,
-                )
-            })
-            .and_then(|info| info.with_storage_luma_size(PlaneSize::new(mi_cols * 4, mi_rows * 4)?))
-            .and_then(|info| CurrentFrameWorkspace::new(info, 0))
-            .map_err(rule("frame workspace"))?;
         let mut block_decoded = TileBlockDecodedState::default();
         block_decoded
             .reset(
@@ -355,8 +329,6 @@ impl Recon {
             )
             .map_err(rule("BlockDecoded state"))?;
         Ok(Self {
-            workspace,
-            scratch: GeneralIntraReconScratch::default(),
             block_decoded,
             leaf: None,
             spare_units: (Vec::new(), Vec::new()),
@@ -759,123 +731,18 @@ impl IntraTileSyntax {
         Ok(planned)
     }
 
-    /// Predicts planned transform block `index` into the frame and returns the
-    /// row-major prediction; samples past the frame storage repeat its edge.
+    /// Predicts planned transform block `index` into the frame.
     ///
     /// The block is not marked decoded, so predicting candidate modes leaves the
     /// availability of later blocks unchanged.
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError`] without a planned block `index`.
-    pub fn predict(&mut self, index: usize) -> Result<Vec<u16>> {
-        let mut out = Vec::new();
-        self.predict_into(index, &mut out)?;
-        Ok(out)
-    }
-
-    /// [`Self::predict`] into `out`, reusing its allocation.
-    ///
-    /// # Errors
-    /// As [`Self::predict`].
-    pub fn predict_into(&mut self, index: usize, out: &mut Vec<u16>) -> Result<()> {
+    pub fn predict(&mut self, index: usize) -> Result<()> {
         let tx = self.unit(index)?;
         let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
         let zeros = &ZERO_LEVELS[..1 << (log2_w.min(5) + log2_h.min(5))];
-        self.reconstruct_with(index, zeros, 0, &tx)?;
-        self.reconstruction_into(&tx, out)
-    }
-
-    /// The row-major samples the frame holds over `tx`; samples past the frame
-    /// storage repeat its edge.
-    ///
-    /// # Errors
-    /// Returns [`EncoderSyntaxError`] for a block outside the planes.
-    pub fn reconstruction(&self, tx: &TransformBlock) -> Result<Vec<u16>> {
-        let mut out = Vec::new();
-        self.reconstruction_into(tx, &mut out)?;
-        Ok(out)
-    }
-
-    /// Contiguous strided read-only view into the workspace samples for `tx`
-    /// when `tx` lies completely inside the plane storage, avoiding a copy.
-    pub(crate) fn workspace_strided(&self, tx: &TransformBlock) -> Option<(&[u16], usize)> {
-        let (log2_w, log2_h) = tx_log2(tx.tx_size).ok()?;
-        let (width, height) = (1usize << log2_w, 1usize << log2_h);
-        let plane = plane_id(tx.plane).ok()?;
-        let pl = self.recon.workspace.plane(plane).ok()?;
-        let storage = pl.storage_size();
-        if tx.x.checked_add(width)? <= storage.width()
-            && tx.y.checked_add(height)? <= storage.height()
-        {
-            let stride = pl.stride_samples();
-            let samples = pl.samples();
-            let start = tx.y.checked_mul(stride)?.checked_add(tx.x)?;
-            let end = start + (height - 1) * stride + width;
-            samples.get(start..end).map(|_| (&samples[start..], stride))
-        } else {
-            None
-        }
-    }
-
-    /// [`Self::reconstruction`] into `out`, reusing its allocation.
-    ///
-    /// # Errors
-    /// As [`Self::reconstruction`].
-    pub fn reconstruction_into(&self, tx: &TransformBlock, out: &mut Vec<u16>) -> Result<()> {
-        out.clear();
-        let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
-        let (width, height) = (1usize << log2_w, 1usize << log2_h);
-        let plane = plane_id(tx.plane)?;
-        let storage = self
-            .recon
-            .workspace
-            .plane(plane)
-            .map_err(rule("sample readback"))?
-            .storage_size();
-        let visible_w = width.min(storage.width().saturating_sub(tx.x));
-        let visible_h = height.min(storage.height().saturating_sub(tx.y));
-        if visible_w == 0 || visible_h == 0 {
-            out.resize(width * height, 0);
-            return Ok(());
-        }
-        let rect =
-            PlaneRect::new(tx.x, tx.y, visible_w, visible_h).map_err(rule("sample readback"))?;
-        out.reserve(width * height);
-        for row in self
-            .recon
-            .workspace
-            .rect_rows(plane, rect)
-            .map_err(rule("sample readback"))?
-        {
-            out.extend_from_slice(row);
-            out.resize(out.len() + width - visible_w, row[visible_w - 1]);
-        }
-        while out.len() < width * height {
-            let start = out.len() - width;
-            out.extend_from_within(start..start + width);
-        }
-        Ok(())
-    }
-
-    /// Overwrites the frame samples of `tx` with the rows of `samples`.
-    ///
-    /// # Errors
-    /// Returns [`EncoderSyntaxError`] for a block outside the planes.
-    pub fn replace_samples(
-        &mut self,
-        tx: &TransformBlock,
-        samples: &[u16],
-        stride: usize,
-    ) -> Result<()> {
-        let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
-        let rect = PlaneRect::new(tx.x, tx.y, 1 << log2_w, 1 << log2_h)
-            .map_err(rule("sample overwrite"))?;
-        let backend =
-            crate::simd_backend().ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
-        self.recon
-            .workspace
-            .write_rect_with(backend, plane_id(tx.plane)?, rect, samples, stride)
-            .map_err(rule("sample overwrite"))
+        self.reconstruct_with(index, zeros, 0, &tx)
     }
 
     /// Reconstructs planned transform block `index` from its row-major adjusted
@@ -1000,9 +867,10 @@ impl IntraTileSyntax {
             super::cctx::block_eob(&v, v_levels)?,
         );
         let segment = usize::from(self.leaf_segment());
+        let TileSamples {
+            workspace, scratch, ..
+        } = &mut self.samples;
         let Recon {
-            workspace,
-            scratch,
             block_decoded,
             leaf,
             ..
@@ -1077,7 +945,7 @@ impl IntraTileSyntax {
             .unwrap_or_default();
         let segment_ids = self.segments.map(|segments| segments.ids);
         let frame = self
-            .recon
+            .samples
             .workspace
             .freeze(self.backend)
             .map_err(rule("frame"))?;
@@ -1118,9 +986,10 @@ impl IntraTileSyntax {
         let (tx_type, ist) = (coded.tx_type, coded.ist.syntax(false));
         let (log2_w, log2_h) = tx_log2(coded.tx_size)?;
         let segment = usize::from(self.leaf_segment());
+        let TileSamples {
+            workspace, scratch, ..
+        } = &mut self.samples;
         let Recon {
-            workspace,
-            scratch,
             block_decoded,
             leaf,
             ..
@@ -1528,7 +1397,7 @@ impl IntraTileSyntax {
             return Ok(None);
         };
         let (x, y) = (leaf.col4() * 4, leaf.row4() * 4);
-        let ws = &self.recon.workspace;
+        let ws = &self.samples.workspace;
         let plane = ws.plane(PlaneId::Y).map_err(rule("fast intra plane"))?;
         let st = plane.storage_size();
         if x + w > st.width() || y + h > st.height() {
@@ -1587,7 +1456,7 @@ fn literal(symbols: &mut impl SymbolSink, value: usize, bits: u32) -> Result<()>
         .map_err(rule("symbol write"))
 }
 
-fn plane_id(plane: usize) -> Result<PlaneId> {
+pub(super) fn plane_id(plane: usize) -> Result<PlaneId> {
     [PlaneId::Y, PlaneId::U, PlaneId::V]
         .get(plane)
         .copied()

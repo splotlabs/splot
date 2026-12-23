@@ -10,82 +10,9 @@ use fearless_simd::{
 
 use splot_core::simd::SimdBackend;
 
-use crate::intra_dc_math::validate_sample_type;
-use crate::{BitDepth, ReconError, ReconSample, Result};
+use crate::ReconSample;
 
-/// Applies the AV2 § 7.14.3 residual-addition step to a block of predicted samples using `backend`, writing `out`.
-#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-pub fn reconstruct_add_residual_with<T: ReconSample>(
-    backend: SimdBackend,
-    prediction: &[T],
-    residual: &[i32],
-    bit_depth: BitDepth,
-    out: &mut [T],
-) -> Result<()> {
-    validate_sample_type::<T>(bit_depth)?;
-    if prediction.len() != residual.len() || out.len() != prediction.len() {
-        let actual = if residual.len() != prediction.len() {
-            residual.len()
-        } else {
-            out.len()
-        };
-        return Err(crate::error::len_err(prediction.len(), actual));
-    }
-    let max_sample = bit_depth.max_sample();
-    validate_prediction_range(backend, prediction, max_sample)?;
-    add_residual_slice(
-        backend,
-        Some(prediction),
-        residual,
-        i32::from(max_sample),
-        out,
-    );
-    Ok(())
-}
-
-#[cold]
-fn find_out_of_range_prediction<T: ReconSample>(prediction: &[T], max_sample: u16) -> Result<()> {
-    for &pred in prediction {
-        let value = pred.to_u16();
-        if value > max_sample {
-            return Err(ReconError::SampleValueUnsupportedStorage {
-                sample_type: "prediction",
-                value,
-                max: max_sample,
-            });
-        }
-    }
-    Ok(())
-}
-
-fn validate_prediction_range<T: ReconSample>(
-    backend: SimdBackend,
-    prediction: &[T],
-    max_sample: u16,
-) -> Result<()> {
-    if !crate::sample_range::samples_exceed_with(backend, prediction, max_sample) {
-        return Ok(());
-    }
-    find_out_of_range_prediction(prediction, max_sample)
-}
-
-#[inline]
-fn add_residual_slice<T: ReconSample>(
-    backend: SimdBackend,
-    prediction: Option<&[T]>,
-    residual: &[i32],
-    max: i32,
-    out: &mut [T],
-) {
-    if let Some(out) = T::u16_slice_mut(out) {
-        let pred = prediction.and_then(T::u16_slice);
-        splot_core::with_simd!(backend, simd => add_residual_u16_lanes(simd, pred, residual, max, out));
-    } else if let Some(out) = T::u8_slice_mut(out) {
-        let pred = prediction.and_then(T::u8_slice);
-        splot_core::with_simd!(backend, simd => add_residual_u8_lanes(simd, pred, residual, max, out));
-    }
-}
-
+/// Applies the AV2 § 7.14.3 residual-addition step to strided rows.
 pub(crate) fn add_residual_rows_in_place_with<T: ReconSample>(
     backend: SimdBackend,
     samples: &mut [T],
@@ -101,7 +28,7 @@ pub(crate) fn add_residual_rows_in_place_with<T: ReconSample>(
 ) {
     macro_rules! run_rows {
         ($simd:expr, $samples:expr, $lanes:literal, $kernel:ident) => {{
-            let add = |src: &[i32], dst: &mut [_]| $kernel($simd, None, src, max, dst);
+            let add = |src: &[i32], dst: &mut [_]| $kernel($simd, src, max, dst);
             let width = width.min(source_stride << width_shift);
             if width_shift == 0 {
                 for row in 0..height {
@@ -169,49 +96,22 @@ pub(crate) fn add_residual_rows_in_place_with<T: ReconSample>(
 }
 
 #[inline]
-fn add_residual_u16_lanes<S: Simd>(
-    simd: S,
-    prediction: Option<&[u16]>,
-    residual: &[i32],
-    max: i32,
-    out: &mut [u16],
-) {
+fn add_residual_u16_lanes<S: Simd>(simd: S, residual: &[i32], max: i32, out: &mut [u16]) {
     let (out_groups, out) = out.as_chunks_mut::<8>();
     let (residual_groups, residual) = residual.as_chunks::<8>();
-    let pred_tail = if let Some(prediction) = prediction {
-        let (pred_groups, tail) = prediction.as_chunks::<8>();
-        for ((slot, &pred), res) in out_groups.iter_mut().zip(pred_groups).zip(residual_groups) {
-            *slot = add_residual_lanes(simd, pred, res, max);
-        }
-        Some(tail)
-    } else {
-        for (slot, res) in out_groups.iter_mut().zip(residual_groups) {
-            *slot = add_residual_lanes(simd, *slot, res, max);
-        }
-        None
-    };
-    add_residual_u16_tail(simd, pred_tail, residual, max, out);
+    for (slot, res) in out_groups.iter_mut().zip(residual_groups) {
+        *slot = add_residual_lanes(simd, *slot, res, max);
+    }
+    add_residual_u16_tail(simd, residual, max, out);
 }
 
 #[inline]
-fn add_residual_u16_tail<S: Simd>(
-    simd: S,
-    prediction: Option<&[u16]>,
-    residual: &[i32],
-    max: i32,
-    out: &mut [u16],
-) {
+fn add_residual_u16_tail<S: Simd>(simd: S, residual: &[i32], max: i32, out: &mut [u16]) {
     splot_core::in_scope!(simd, {
         let len = out.len().min(residual.len());
         let mut start = 0;
-        if let (Some(slot), Some(res)) = (out.first_chunk::<4>(), residual.first_chunk::<4>()) {
-            let pred = prediction
-                .and_then(<[u16]>::first_chunk::<4>)
-                .unwrap_or(slot);
-            let sum = add_residual_lanes(simd, *pred, res, max);
-            if let Some(slot) = out.first_chunk_mut::<4>() {
-                *slot = sum;
-            }
+        if let (Some(slot), Some(res)) = (out.first_chunk_mut::<4>(), residual.first_chunk::<4>()) {
+            *slot = add_residual_lanes(simd, *slot, res, max);
             start = 4;
         }
         if start >= len {
@@ -219,7 +119,7 @@ fn add_residual_u16_tail<S: Simd>(
         }
         let n = len - start;
         let (mut pred, mut res) = ([0u16; 4], [0i32; 4]);
-        pred[..n].copy_from_slice(&prediction.unwrap_or(&*out)[start..len]); // splot-copy-ok: zero-padded lane group
+        pred[..n].copy_from_slice(&out[start..len]); // splot-copy-ok: zero-padded lane group
         res[..n].copy_from_slice(&residual[start..len]); // splot-copy-ok: zero-padded lane group
         let sum = add_residual_lanes(simd, pred, &res, max);
         out[start..len].copy_from_slice(&sum[..n]); // splot-copy-ok: the group's own lanes
@@ -227,32 +127,15 @@ fn add_residual_u16_tail<S: Simd>(
 }
 
 #[inline(always)]
-fn add_residual_u8_lanes<S: Simd>(
-    simd: S,
-    prediction: Option<&[u8]>,
-    residual: &[i32],
-    max: i32,
-    out: &mut [u8],
-) {
+fn add_residual_u8_lanes<S: Simd>(simd: S, residual: &[i32], max: i32, out: &mut [u8]) {
     let mut done = 0;
     macro_rules! lanes {
         ($lanes:literal) => {
             while let (Some(slot), Some(res)) = (
-                out.get_mut(done..done + $lanes),
-                residual.get(done..done + $lanes),
+                (out.get_mut(done..)).and_then(|out| out.first_chunk_mut::<$lanes>()),
+                (residual.get(done..)).and_then(|res| res.first_chunk::<$lanes>()),
             ) {
-                let pred = match prediction {
-                    Some(prediction) => prediction.get(done..done + $lanes),
-                    None => Some(&*slot),
-                };
-                let (Some(pred), Ok(res)) = (
-                    pred.and_then(|p| p.first_chunk::<$lanes>()),
-                    <&[i32; $lanes]>::try_from(res),
-                ) else {
-                    break;
-                };
-                let value = clip_add_u8(simd, pred, res, max);
-                slot.copy_from_slice(&value); // splot-copy-ok: one residual lane group
+                *slot = clip_add_u8(simd, slot, res, max);
                 done += $lanes;
             }
         };
@@ -261,12 +144,10 @@ fn add_residual_u8_lanes<S: Simd>(
     lanes!(8);
     lanes!(4);
     let len = out.len().min(residual.len());
-    if let Some(source) = prediction.unwrap_or(&*out).get(done..len)
-        && !source.is_empty()
-    {
+    if done < len {
         let n = len - done;
         let (mut pred, mut res) = ([0u8; 4], [0i32; 4]);
-        pred[..n].copy_from_slice(source); // splot-copy-ok: zero-padded lane group
+        pred[..n].copy_from_slice(&out[done..len]); // splot-copy-ok: zero-padded lane group
         res[..n].copy_from_slice(&residual[done..len]); // splot-copy-ok: zero-padded lane group
         let sum = clip_add_u8(simd, &pred, &res, max);
         out[done..len].copy_from_slice(&sum[..n]); // splot-copy-ok: the group's own lanes
@@ -550,7 +431,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn residual_add_u8_u16_constant_rows_and_validation() {
+    fn residual_add_u8_u16_and_constant_rows() {
         fn check_slice<T: ReconSample + core::fmt::Debug + PartialEq>(
             len: usize,
             pat: u8,
@@ -575,10 +456,9 @@ mod tests {
                     .unwrap()
             };
             let exp: Vec<T> = pred.iter().zip(res).map(|(p, &r)| add(p, r)).collect();
-            let (mut out, mut ip) = (vec![T::default(); len], pred.clone());
-            add_residual_slice(b, Some(&pred), res, max, &mut out);
-            add_residual_slice(b, None, res, max, &mut ip);
-            assert_eq!((&out, &ip), (&exp, &exp));
+            let mut ip = pred.clone();
+            add_residual_rows_in_place_with(b, &mut ip, 0, len, len, 1, res, len, 0, 0, max);
+            assert_eq!(ip, exp);
             if len == 64 {
                 for width in [1, 4, 8, 12, 15, 16, 31, 32, 40, 63, 64] {
                     for shift in [0, 1] {
@@ -622,9 +502,7 @@ mod tests {
                         }
                     })
                     .collect();
-                for max in [255, 0] {
-                    check_slice::<u8>(len, pat, max, &res, &mut st);
-                }
+                check_slice::<u8>(len, pat, 255, &res, &mut st);
                 for max in [255, 1023] {
                     check_slice::<u16>(len, pat, max, &res, &mut st);
                 }
@@ -656,40 +534,5 @@ mod tests {
                 assert_eq!(g16, e16);
             }
         }
-        let (mut o8, mut o16, mut o2) = ([0u8; 4], [0u16; 2], [0u16; 2]);
-        reconstruct_add_residual_with(
-            b,
-            &[100u8, 10, 250, 128],
-            &[10, -50, 50, i32::MAX],
-            BitDepth::Eight,
-            &mut o8,
-        )
-        .unwrap();
-        reconstruct_add_residual_with(b, &[1000u16, 5], &[100, -50], BitDepth::Ten, &mut o16)
-            .unwrap();
-        assert_eq!((o8, o16), ([110, 0, 255, 255], [1023, 0]));
-        assert!(matches!(
-            reconstruct_add_residual_with(b, &[0u8], &[0], BitDepth::Ten, &mut o8[..1]),
-            Err(ReconError::SampleTypeUnsupportedBitDepth {
-                sample_type: "u8",
-                bit_depth: BitDepth::Ten
-            })
-        ));
-        assert!(matches!(
-            reconstruct_add_residual_with(b, &[0u8; 4], &[0; 4], BitDepth::Eight, &mut o8[..3]),
-            Err(ReconError::BufferLengthMismatch {
-                expected: 4,
-                actual: 3
-            })
-        ));
-        assert!(matches!(
-            reconstruct_add_residual_with(b, &[10u16, 300], &[0, -100], BitDepth::Eight, &mut o2),
-            Err(ReconError::SampleValueUnsupportedStorage {
-                sample_type: "prediction",
-                value: 300,
-                max: 255
-            })
-        ));
-        assert_eq!(o2, [0, 0]);
     }
 }

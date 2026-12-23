@@ -195,14 +195,14 @@ fn restored_trials_of_ext_partition_leaves_keep_their_chroma_samples() {
                     wide += chroma.iter().filter(|tx| tx.x * 2 < x & !7).count();
                     let before = chroma
                         .iter()
-                        .map(|tx| syntax.reconstruction(tx))
+                        .map(|tx| syntax.samples.copy(tx))
                         .collect::<core::result::Result<Vec<_>, _>>()?;
                     let mut trial = TrialCoder::new(syntax, residual, preset, lambda, None);
                     trial.code_leaf(child, LeafChoice::inter(global))?;
                     trial.restore(&saved)?;
                     let after = chroma
                         .iter()
-                        .map(|tx| syntax.reconstruction(tx))
+                        .map(|tx| syntax.samples.copy(tx))
                         .collect::<core::result::Result<Vec<_>, _>>()?;
                     assert_eq!(
                         before,

@@ -8,7 +8,7 @@
 //! per-sample terms ([`crate::kernels::compound`]). The best of each family
 //! that beats `COMPOUND_AVERAGE` goes to the exact trial of the caller.
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use crate::encoder_syntax::{EncoderReferences, TransformBlock, tile_count};
 use splot_core::headers::frame::{FrameHeaderCore, FrameType};
@@ -192,20 +192,17 @@ impl TrialCoder<'_, '_> {
         #[cfg(test)]
         TYPED_REFINED.set(TYPED_REFINED.get() + usize::from(has_refined));
         #[cfg(test)]
-        if !has_refined && TYPED_UNITS.with_borrow(Option::is_some) {
-            let plain = self
-                .syntax
-                .luma_prediction(leaf, prediction)
-                .map_err(Into::into);
-            if let Some(blocks) = codable(plain)? {
-                let visible = self.coder.source.visible_luma()?;
-                let decoded = decoded_average_cost((s, p0, p1), rect, visible, &blocks)?;
-                TYPED_UNITS.with_borrow_mut(|units| {
-                    if let Some(units) = units {
-                        units.push((closed, decoded));
-                    }
-                });
-            }
+        if !has_refined
+            && TYPED_UNITS.with_borrow(Option::is_some)
+            && let Some(blocks) = luma_blocks(self.syntax, leaf, prediction)?
+        {
+            let visible = self.coder.source.visible_luma()?;
+            let decoded = decoded_average_cost((s, p0, p1), rect, visible, &blocks)?;
+            TYPED_UNITS.with_borrow_mut(|units| {
+                if let Some(units) = units {
+                    units.push((closed, decoded));
+                }
+            });
         }
         let mut out = empty();
         let mut add = |best: &mut Option<(i64, CompoundType)>| {
@@ -335,6 +332,22 @@ fn try_visible_decoded_average_cost(
     Some(4096 * i64::try_from(sse).ok()?)
 }
 
+/// The decoder's luma prediction of `prediction`, `None` when not codable.
+fn luma_blocks(
+    syntax: &mut IntraTileSyntax,
+    leaf: &LeafBlock,
+    prediction: InterPrediction,
+) -> Result<Option<LumaBlocks>> {
+    let blocks = syntax.luma_prediction(leaf, prediction);
+    let Some(blocks) = codable(blocks.map_err(Into::into))? else {
+        return Ok(None);
+    };
+    let copied = blocks
+        .into_iter()
+        .map(|tx| Ok((tx, syntax.samples.copy(&tx)?)));
+    copied.collect::<Result<_>>().map(Some)
+}
+
 /// [`blend_cost`] of the average whose visible samples are the decoder's
 /// luma prediction `blocks`: `4096·(s - d)²` there, and the closed-form
 /// `(64·s - 32·p0 - 32·p1)²` of the search predictions outside the visible
@@ -399,12 +412,7 @@ impl TrialCoder<'_, '_> {
         if !codable(refinements.map_err(Into::into))?.is_some_and(|(.., refined)| refined) {
             return Ok(None);
         }
-        let prediction = InterPrediction::Compound(trial);
-        codable(
-            self.syntax
-                .luma_prediction(leaf, prediction)
-                .map_err(Into::into),
-        )
+        luma_blocks(self.syntax, leaf, InterPrediction::Compound(trial))
     }
 
     /// For `trial` on a `REFINE_SWITCHABLE` leaf that reads `use_optflow`, the
@@ -426,17 +434,12 @@ impl TrialCoder<'_, '_> {
             optflow: true,
             ..trial
         });
-        let Some(blocks) = codable(
-            self.syntax
-                .luma_prediction(leaf, prediction)
-                .map_err(Into::into),
-        )?
-        else {
+        let Some(blocks) = luma_blocks(self.syntax, leaf, prediction)? else {
             return Ok(None);
         };
         let mut satd = 0;
-        for (tx, samples) in &blocks {
-            satd += self.coder.source.satd(tx, samples)?;
+        for (tx, _) in &blocks {
+            satd += self.syntax.samples.block_satd(tx)?;
         }
         let mut sink = RateSink::adapting();
         self.syntax.price_inter_modes(leaf, prediction, &mut sink)?;
@@ -908,7 +911,6 @@ fn collect_probe_nodes(
 #[inline(never)]
 fn prediction_sse(
     syntax: &mut IntraTileSyntax,
-    padded: &PaddedSource,
     leaf: &LeafBlock,
     modes: CompoundModes,
 ) -> Result<Option<u64>> {
@@ -921,8 +923,8 @@ fn prediction_sse(
         return Ok(None);
     };
     let mut sse = 0u64;
-    for (tx, samples) in &blocks {
-        sse = sse.saturating_add(padded.sse(tx, samples)?);
+    for tx in &blocks {
+        sse = sse.saturating_add(syntax.samples.block_sse(tx)?);
     }
     Ok(Some(sse))
 }
@@ -969,10 +971,9 @@ pub(crate) fn choose_opfl_refine_type(
         let mut writer = KeyFrameTileWriter::with_start(sequence, core, references, &initial, tile)
             .map_err(coding("tile setup"))?;
         let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
-        let sb4 = writer.syntax().superblock_size4();
-        let padded = padded.get_or_insert_with(|| {
-            PaddedSource::new(source, chroma, mi_cols * 4 + sb4 * 4, mi_rows * 4 + sb4 * 4)
-        });
+        let padded =
+            padded.get_or_insert_with(|| PaddedSource::for_tile(source, chroma, writer.syntax()));
+        writer.syntax_mut().samples.set_source(Arc::clone(padded));
         if motion.is_none() {
             motion = MotionSearch::new_cached(
                 writer.syntax(),
@@ -1052,8 +1053,8 @@ pub(crate) fn choose_opfl_refine_type(
                         ..plain
                     };
                     if let (Some(plain_sse), Some(opfl_sse)) = (
-                        prediction_sse(syntax, padded, &leaf, plain)?,
-                        prediction_sse(syntax, padded, &leaf, refined)?,
+                        prediction_sse(syntax, &leaf, plain)?,
+                        prediction_sse(syntax, &leaf, refined)?,
                     ) {
                         none_sse = none_sse.saturating_add(plain_sse);
                         all_sse = all_sse.saturating_add(opfl_sse);
