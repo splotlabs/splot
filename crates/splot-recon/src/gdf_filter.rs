@@ -749,14 +749,16 @@ struct ErrorRows<'a>([&'a mut [i8; 16]; 2], &'a [i8; 1 << 16]);
 impl ErrorRows<'_> {
     #[cfg(any(not(target_arch = "aarch64"), test))]
     #[inline(always)]
-    fn row<S: Simd>(&mut self, _simd: S, row: usize, pos: &[u16; 16], _block: &GdfRunConfig) {
+    fn row<S: Simd>(&mut self, simd: S, row: usize, pos: &[u16; 16], _block: &GdfRunConfig) {
         if let Some(errors) = self.0.get_mut(row) {
+            #[cfg(not(target_arch = "aarch64"))]
+            let _ = simd;
             #[cfg(not(target_arch = "aarch64"))]
             for (error, &pos) in errors.iter_mut().zip(pos) {
                 *error = self.1[usize::from(pos)];
             }
             #[cfg(target_arch = "aarch64")]
-            let pos = u16x16::from_slice(_simd, pos).bitcast::<fearless_simd::u64x4<S>>();
+            let pos = u16x16::from_slice(simd, pos).bitcast::<fearless_simd::u64x4<S>>();
             #[cfg(target_arch = "aarch64")]
             for (errors, pos) in errors
                 .as_chunks_mut::<8>()
