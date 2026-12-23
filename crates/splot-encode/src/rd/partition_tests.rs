@@ -32,6 +32,8 @@ struct Synthetic<F> {
     binary_only: bool,
     /// Optional preferred NSQ split returned to `filter_fast_candidates`.
     nsq: Option<Partition>,
+    /// Log2 sizes that cannot code the choice of another block.
+    refused: Vec<(u32, u32)>,
 }
 
 impl<F: Fn(Rect) -> RdCost> Synthetic<F> {
@@ -48,6 +50,7 @@ impl<F: Fn(Rect) -> RdCost> Synthetic<F> {
             horz_only: Vec::new(),
             binary_only: false,
             nsq: None,
+            refused: Vec::new(),
         }
     }
 }
@@ -152,6 +155,17 @@ impl<F: Fn(Rect) -> RdCost> PartitionSearch for Synthetic<F> {
     fn code_leaf(&mut self, node: Rect, _: LeafChoice) -> Result<RdCost, Self::Error> {
         self.coded.push(node);
         Ok((self.leaf_cost)(node))
+    }
+
+    fn try_code_leaf(
+        &mut self,
+        node: Rect,
+        choice: LeafChoice,
+    ) -> Result<Option<RdCost>, Self::Error> {
+        if self.refused.contains(&(node.2, node.3)) {
+            return Ok(None);
+        }
+        self.code_leaf(node, choice).map(Some)
     }
 
     fn leaf_coded(&self) -> bool {
@@ -1217,8 +1231,8 @@ fn first_pass_intra_levels_variance_floor_and_bit_depth() {
 }
 
 /// Progressive `fast_partition` levels: level 1 enforces early exit over
-/// `HORZ`/`VERT` when `NONE` beats `SPLIT`, level 2 prunes NSQ shapes except on
-/// boundary nodes requiring them, and level 3 codes a direct open-loop quadtree
+/// `HORZ`/`VERT` when `NONE` beats `SPLIT`, level 3 prunes NSQ shapes except on
+/// boundary nodes requiring them, and level 4 codes a direct open-loop quadtree
 /// with zero speculative `save` calls while keeping non-multiple-of-64 frames
 /// codable.
 #[test]
@@ -1255,30 +1269,30 @@ fn fast_partition_levels_prune_progressively_and_keep_boundaries_codable() {
         floors: Vec::new(),
         window: 2,
     };
-    let mut lvl2 = Synthetic::new(32, &prefer_horz);
-    let (tree_lvl2, _) = search_guided(
-        &mut lvl2,
+    let mut lvl3 = Synthetic::new(32, &prefer_horz);
+    let (tree_lvl3, _) = search_guided(
+        &mut lvl3,
         (0, 0, 5, 5),
-        &preset_at(2),
+        &preset_at(3),
         unit_lambda(),
         Some(&levels_w2),
     )
     .unwrap();
     assert!(matches!(
-        tree_lvl2,
+        tree_lvl3,
         PartitionTree::Split {
             kind: Partition::Split,
             ..
         }
     ));
-    assert!(!lvl2.evaluated.contains_key(&(0, 0, 5, 4)));
+    assert!(!lvl3.evaluated.contains_key(&(0, 0, 5, 4)));
 
     let mut forced_horz = Synthetic::new(32, &prefer_horz);
     forced_horz.horz_only.push((0, 0, 5, 5));
     let (tree_forced, _) = search_guided(
         &mut forced_horz,
         (0, 0, 5, 5),
-        &preset_at(2),
+        &preset_at(3),
         unit_lambda(),
         Some(&levels_w2),
     )
@@ -1304,48 +1318,48 @@ fn fast_partition_levels_prune_progressively_and_keep_boundaries_codable() {
         floors: Vec::new(),
         window: 2,
     };
-    let mut lvl3 = Synthetic::new(32, &prefer_horz);
-    let (tree_lvl3, _) = search_guided(
-        &mut lvl3,
+    let mut lvl4 = Synthetic::new(32, &prefer_horz);
+    let (tree_lvl4, _) = search_guided(
+        &mut lvl4,
         (0, 0, 5, 5),
-        &preset_at(3),
+        &preset_at(4),
         unit_lambda(),
         Some(&mixed),
     )
     .unwrap();
-    assert_eq!(lvl3.saves, 0, "direct quadtree should not save snapshots");
+    assert_eq!(lvl4.saves, 0, "direct quadtree should not save snapshots");
     assert!(
-        !lvl3.evaluated.contains_key(&(0, 0, 5, 5)),
+        !lvl4.evaluated.contains_key(&(0, 0, 5, 5)),
         "root with lo < level should split directly without evaluating NONE"
     );
     let mut found = Vec::new();
-    leaves(&lvl3, (0, 0, 5, 5), &tree_lvl3, &mut found);
+    leaves(&lvl4, (0, 0, 5, 5), &tree_lvl4, &mut found);
     assert_eq!(found.len(), 4);
-    assert_eq!(lvl3.coded, found);
+    assert_eq!(lvl4.coded, found);
 
-    let mut av2_lvl3 = Synthetic::new(32, &prefer_horz);
-    av2_lvl3.binary_only = true;
+    let mut av2_lvl4 = Synthetic::new(32, &prefer_horz);
+    av2_lvl4.binary_only = true;
     let (tree_av2, _) = search_guided(
-        &mut av2_lvl3,
+        &mut av2_lvl4,
         (0, 0, 5, 5),
-        &preset_at(3),
+        &preset_at(4),
         unit_lambda(),
         Some(&mixed),
     )
     .unwrap();
     assert_eq!(
-        av2_lvl3.saves, 0,
+        av2_lvl4.saves, 0,
         "AV2 binary-only direct quadtree should not save snapshots"
     );
     let mut av2_leaves = Vec::new();
-    leaves(&av2_lvl3, (0, 0, 5, 5), &tree_av2, &mut av2_leaves);
+    leaves(&av2_lvl4, (0, 0, 5, 5), &tree_av2, &mut av2_leaves);
     assert_eq!(av2_leaves.len(), 4);
     assert!(av2_leaves.iter().all(|&(.., w, h)| w == 4 && h == 4));
-    assert!(!av2_lvl3.evaluated.contains_key(&(0, 0, 5, 4)));
+    assert!(!av2_lvl4.evaluated.contains_key(&(0, 0, 5, 4)));
 
     let min_clamped = PresetParams {
         min_block_log2: crate::preset::Levels::all(5),
-        ..preset_at(3)
+        ..preset_at(4)
     };
     let mut clamped = Synthetic::new(32, &prefer_horz);
     let (tree_clamped, _) = search_guided(
@@ -1366,7 +1380,7 @@ fn fast_partition_levels_prune_progressively_and_keep_boundaries_codable() {
         floors: Vec::new(),
         window: 0,
     };
-    for level in [2, 3] {
+    for level in [2, 3, 4] {
         let mut edge = Synthetic::new(24, &prefer_horz);
         let (tree, _) = search_guided(
             &mut edge,
@@ -1391,7 +1405,7 @@ fn fast_partition_levels_prune_progressively_and_keep_boundaries_codable() {
 
 /// `select_first_pass_levels` keeps `pd_window == 255, fast_partition == 0`
 /// off (`None`), activates effective PD0 guidance (`window = 2`) for
-/// `fast_partition` levels 1–3 even when `pd_window == 255`, and preserves
+/// `fast_partition` levels 1–4 even when `pd_window == 255`, and preserves
 /// an explicit `pd_window`.
 #[test]
 fn select_first_pass_levels_activates_guidance_when_pd_window_is_off() {
@@ -1420,7 +1434,7 @@ fn select_first_pass_levels_activates_guidance_when_pd_window_is_off() {
         );
     }
 
-    for level in 1..=3 {
+    for level in 1..=4 {
         for open_loop in [None, Some(fields.as_slice())] {
             let p = preset_with(u8::MAX, level);
             let levels = select_first_pass_levels(
@@ -1436,7 +1450,7 @@ fn select_first_pass_levels_activates_guidance_when_pd_window_is_off() {
         }
     }
 
-    let explicit = preset_with(1, 2);
+    let explicit = preset_with(1, 3);
     let levels = select_first_pass_levels(
         None,
         (&plane, 64),
@@ -1448,7 +1462,7 @@ fn select_first_pass_levels_activates_guidance_when_pd_window_is_off() {
     assert_eq!(levels.window, 1);
 
     let prefer_small_or_horz = sized(&[((6, 6), 500), ((6, 5), 10), ((3, 3), 1)]);
-    for level in [1u8, 2] {
+    for level in [1u8, 3] {
         let p = preset_with(u8::MAX, level);
         let levels =
             select_first_pass_levels(None, (&plane, 64), Some((0, 0, 64)), (lambda, 0), (&p, ctx))
@@ -1459,10 +1473,10 @@ fn select_first_pass_levels_activates_guidance_when_pd_window_is_off() {
             !coder.evaluated.contains_key(&(0, 0, 3, 3)),
             "level {level} should prune 8x8 leaves outside window 2 from 64x64 cell"
         );
-        if level == 2 {
+        if level == 3 {
             assert!(
                 !coder.evaluated.contains_key(&(0, 0, 6, 5)),
-                "level 2 should prune NSQ HORZ when pd_window is 255"
+                "level 3 should prune NSQ HORZ when pd_window is 255"
             );
         }
     }
@@ -1485,11 +1499,11 @@ fn screen_fast_partition_retains_preferred_nsq_and_boundary_fallback() {
     search_guided(&mut coder, (0, 0, 6, 6), p, unit_lambda(), Some(&levels)).unwrap();
     assert!(
         coder.evaluated.contains_key(&(0, 0, 6, 5)),
-        "screen fast_partition=2 should evaluate preferred_nsq HORZ children"
+        "screen fast_partition=3 should evaluate preferred_nsq HORZ children"
     );
     assert!(
         !coder.evaluated.contains_key(&(0, 0, 5, 6)),
-        "screen fast_partition=2 should still prune non-preferred VERT children"
+        "screen fast_partition=3 should still prune non-preferred VERT children"
     );
 
     let mut boundary = Synthetic::new(64, &prefer_horz);
@@ -1503,4 +1517,73 @@ fn screen_fast_partition_retains_preferred_nsq_and_boundary_fallback() {
             ..
         }
     ));
+}
+
+/// `fast_partition` level 2 merges the coded quadrants of a square into the
+/// halves of `HORZ` and `VERT` without a leaf search of a half, except where a
+/// half cannot code the choices of its quadrants. `VERT` codes nothing when
+/// `NONE` of the square costs less than the quadrants. Level 3 merges nothing.
+#[test]
+fn quadrants_merge_into_the_cheaper_halves() {
+    use crate::rd::partition::{Levels, search_guided};
+    type Case = (
+        &'static str,
+        u8,
+        [u64; 3],
+        &'static [(u32, u32)],
+        &'static [Rect],
+        usize,
+    );
+    const ROWS: &[Rect] = &[(0, 0, 5, 4), (0, 16, 5, 4)];
+    const COLUMNS: &[Rect] = &[(0, 0, 4, 5), (16, 0, 4, 5)];
+    const QUADRANTS: &[Rect] = &[(0, 0, 4, 4), (16, 0, 4, 4), (0, 16, 4, 4), (16, 16, 4, 4)];
+    let cases: [Case; 6] = [
+        ("square wins", 2, [150, 250, 10], &[], &[(0, 0, 5, 5)], 0),
+        ("rows win", 2, [1000, 150, 180], &[], ROWS, 0),
+        ("columns win", 2, [1000, 180, 150], &[], COLUMNS, 0),
+        ("quadrants win", 2, [1000, 250, 250], &[], QUADRANTS, 0),
+        ("no choice codes", 2, [1000, 150, 250], &[(5, 4)], ROWS, 2),
+        ("no merge", 3, [1000, 150, 180], &[], QUADRANTS, 0),
+    ];
+    let levels = Levels {
+        origin: (0, 0),
+        stride: 4,
+        cells: vec![8; 16],
+        floors: Vec::new(),
+        window: 2,
+    };
+    for (name, level, [square, row, column], refused, expected, searched) in cases {
+        let preset = PresetParams {
+            fast_partition: crate::preset::Levels::all(level),
+            min_block_log2: crate::preset::Levels::all(4),
+            extended_sdp: 0,
+            ..full_search()
+        };
+        let cost = |(.., w, h): Rect| RdCost {
+            distortion: match (w, h) {
+                (5, 5) => square,
+                (5, 4) => row,
+                (4, 5) => column,
+                _ => 100,
+            },
+            rate: Bits(0),
+        };
+        let mut coder = Synthetic::new(32, cost);
+        coder.binary_only = true;
+        coder.refused = refused.to_vec();
+        let (tree, _) = search_guided(
+            &mut coder,
+            (0, 0, 5, 5),
+            &preset,
+            unit_lambda(),
+            Some(&levels),
+        )
+        .unwrap();
+        let mut found = Vec::new();
+        leaves(&coder, (0, 0, 5, 5), &tree, &mut found);
+        assert_eq!(found, expected, "{name}");
+        assert_eq!(coder.coded, expected, "{name}: the live state");
+        let halves = coder.evaluated.keys().filter(|&&(.., w, h)| w != h);
+        assert_eq!(halves.count(), searched, "{name}: searched halves");
+    }
 }
