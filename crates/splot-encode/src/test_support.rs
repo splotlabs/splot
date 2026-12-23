@@ -136,7 +136,7 @@ const TOOL_ROWS: [(&str, [&str; 5]); 61] = [
 
 /// [`TOOL_ROWS`] overrides for preset 5 so Pass-1 p5 golden tests stay decoupled
 /// from production `PRESETS[5]` ladder tuning.
-const P5_TOOL_OVERRIDES: [(&str, &str); 25] = [
+const P5_TOOL_OVERRIDES: [(&str, &str); 27] = [
     ("min_block_log2", "2"),
     ("fast_partition", "0"),
     ("intra_gate", "255"),
@@ -151,6 +151,8 @@ const P5_TOOL_OVERRIDES: [(&str, &str); 25] = [
     ("ssim_aq", "0"),
     ("light_leaf", "255"),
     ("fast_md", "0"),
+    ("full_trials", "0"),
+    ("tx_type_depth", "2"),
     ("tx_type_model_keep", "0"),
     ("inter_ddt", "false"),
     ("subpel_depth", "2"),

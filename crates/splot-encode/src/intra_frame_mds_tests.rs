@@ -126,7 +126,7 @@ fn open_limits_drop_no_candidate() {
 /// Preset 6 with two full trials per choice.
 fn full_staged() -> &'static PresetParams {
     Box::leak(Box::new(PresetParams {
-        full_trials: 2,
+        full_trials: Levels::all(2),
         ..*crate::test_support::tool_row(6)
     }))
 }
@@ -174,7 +174,7 @@ const FULL_GOLDEN: (usize, u64) = (2858, 0xea99_9d08_1a5c_35ff);
 #[test]
 fn full_trials_255_code_the_old_full_trial_stream() {
     let preset = Box::leak(Box::new(PresetParams {
-        full_trials: u8::MAX,
+        full_trials: Levels::all(u8::MAX),
         pd_window: Levels::all(u8::MAX),
         ref_intra_margin: u8::MAX,
         none_breakout: Levels::all(0),
@@ -184,8 +184,8 @@ fn full_trials_255_code_the_old_full_trial_stream() {
         motion_range: Levels::all(48),
         intra_modes: Levels::by_frame([6, 3, 3, 3]),
         tcq_type_trellis: false,
-        tx_type_depth: 1,
-        tx_type_model_keep: 0,
+        tx_type_depth: Levels::all(1),
+        tx_type_model_keep: Levels::all(0),
         cctx: false,
         short_refresh: false,
         ..*crate::test_support::tool_row(6)
@@ -295,8 +295,8 @@ fn reference_intra() -> &'static PresetParams {
     Box::leak(Box::new(PresetParams {
         ref_intra_margin: 1,
         pd_window: Levels::all(u8::MAX),
-        tx_type_depth: 1,
-        tx_type_model_keep: 0,
+        tx_type_depth: Levels::all(1),
+        tx_type_model_keep: Levels::all(0),
         ..*crate::test_support::tool_row(6)
     }))
 }

@@ -13,15 +13,16 @@ fn at_most<T: PartialOrd + Copy>(fast: &Levels<T>, slow: &Levels<T>) -> bool {
 }
 
 /// Fields without an assertion here have measured rows that are not monotone:
-/// `min_block_log2`, `pd_window`, `subpel_depth`, `eighth_pel_max_qindex`,
-/// `inter_ddt`, `mvd_tools`, `mv_traj`, `drl_reorder_always` and
-/// `tpl_pyramid`. A slower row may omit `leaf_refine` where `fast_md` is `0`:
-/// after a full leaf search the refinement gains nothing.
+/// `pd_window`, `subpel_depth`, `eighth_pel_max_qindex`, `inter_ddt`,
+/// `mvd_tools`, `mv_traj`, `drl_reorder_always` and `tpl_pyramid`. A slower
+/// row may omit `leaf_refine` where `fast_md` is `0`: after a full leaf search
+/// the refinement gains nothing.
 #[test]
 fn every_field_is_monotone_from_slow_to_fast() {
     for pair in PRESETS.windows(2) {
         let (slow, fast) = (&pair[0], &pair[1]);
         assert!(fast.max_block_log2 <= slow.max_block_log2);
+        assert!(at_most(&slow.min_block_log2, &fast.min_block_log2));
         assert!(
             fast.min_block_log2
                 .values()
@@ -58,15 +59,19 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(fast.tcq_type_trellis <= slow.tcq_type_trellis);
         assert!(fast.tcq_search_trellis || !fast.tcq_type_trellis);
         assert!(fast.rdoq || !fast.rdoq_every_type);
-        assert!(fast.full_trials <= slow.full_trials);
-        let type_work = |p: &PresetParams| {
-            let offered = crate::tx_choice::tx_type_candidates(p);
-            match p.tx_type_model_keep {
+        assert!(at_most(&fast.full_trials, &slow.full_trials));
+        let type_work = |p: &PresetParams, context| {
+            let offered = crate::tx_choice::tx_type_candidates(p, context);
+            match p.tx_type_model_keep.at(context) {
                 0 => 3 * offered,
                 keep => offered + 3 * offered.min(usize::from(keep)),
             }
         };
-        assert!(type_work(fast) <= type_work(slow));
+        assert!(
+            PresetContext::ALL
+                .iter()
+                .all(|&at| type_work(fast, at) <= type_work(slow, at))
+        );
         assert!(fast.tx_eob_skip >= slow.tx_eob_skip);
         assert!(at_most(
             &fast.tx_partition_search,
