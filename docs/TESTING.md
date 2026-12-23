@@ -176,20 +176,20 @@ Match attempts by generation, coding index and retry. A retry or TIP output repl
 `primary_slot` identifies the planned reference slot (−1 if absent). The frame can still start with default CDFs.
 Charge each attempt, including hidden frames. Count only `Committed` as output blocks.
 
-The run fractions use all fresh leaf searches and cache hits, including chroma-only leaves and discarded partitions.
-They measure entry to staged inter, multiple choices, permitted palette, motion and fresh search.
+Run fractions cover fresh partition searches and cache hits, including chroma-only leaves and discarded partitions.
+They measure staged inter, multiple choices, permitted palette, motion and fresh search.
 Use `CapacityBlocks` to find full lists with proposals left. Check the legality of each alternative separately.
 Separate eligibility from search counts. Setup time includes motion search construction and the block vector index.
 
 Choice arrays use intra, palette, IntraBC, near, new, global, compound, skip and warp order.
-For staged search (`fast_md = 1`), `Generated` counts proposals before class ranking.
-`Preselection` counts proposals removed by class ranking or an exact early match.
-`Shortlisted` counts retained choices. `Tried` counts only fresh RD trials, including extra transform splits.
+For staged search (`fast_md = 1`), `Generated` counts proposals. `Preselection` counts removals by class ranking or an exact early match.
+`Shortlisted` counts retained choices. `Tried` counts fresh RD trials, including extra transform splits.
 `Reused` counts successful cached evaluations. `ReuseUnsupported` counts rejected cached choices before a fresh search.
-`Scored` excludes unsupported trials and other split errors (`CodingFailure`). Untried choices have no measured loss.
-`Selected` counts search winners before partition selection. `Written` counts in-frame syntax before replacement.
-For `fast_md = 0`, `Tried` counts estimates, deadzone trials and full RD trials separately from early skip tests.
-Check `EstimateTrial`, `DeadzoneTrial`, `FullTrial`, `SkipTrial` and `SkipExit`. Keep each search path separate.
+`Scored` excludes unsupported trials and other errors (`CodingFailure`). Untried choices have no measured loss.
+`Selected` counts search winners. `Written` counts syntax after leaf refinement and before replacement.
+For `fast_md = 0`, separate `EstimateTrial`, `DeadzoneTrial` and `FullTrial` from `SkipTrial` and `SkipExit`.
+Charge the extra searches in `refinement` separately. `Refined` counts leaves and `Changed` counts changes to the partition winner.
+`RankInput` covers the old choice, the staged list and transform splits. Check `RankUnsupported`, `RankPruned`, `RankEqual` and `RecodeTrial`.
 `PaletteSearch` counts color scans. `IbcSearch` counts block vector searches. Both include attempts that return no candidate.
 `MotionSearch` includes unsuccessful TIP NEWMV searches. `MotionCached` counts hits. `WarpReturned` counts searches with proposals.
 Missing search counters mean zero only within the selected group. Other search groups have no measurement.

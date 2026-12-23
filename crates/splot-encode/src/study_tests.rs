@@ -73,7 +73,7 @@ fn check_attempts(study: &mut Study, trace: &DecisionTrace, packets: &[Packet]) 
                     (u64::from(frame.attempt), frame.qindex)
                 );
                 assert_eq!(a.recoded, frame.outcome == FrameOutcome::Recoded);
-                let leaves = a.work.as_ref().unwrap().1.choices[Stage::Written as usize]
+                let leaves = a.work.as_ref().unwrap().partition.choices[Stage::Written as usize]
                     .iter()
                     .sum::<u64>();
                 assert!(leaves > 0);
@@ -141,7 +141,8 @@ fn observation_preserves_packets_hashes_and_trace_on_different_schedules() {
         check_attempts(&mut study, trace.as_ref().unwrap(), &actual);
         let seen = |metric: Metric| {
             study.attempts.iter().any(|a| {
-                a.work.as_ref().unwrap().1.events[metric as usize].is_some_and(|(_, n)| n > 0)
+                a.work.as_ref().unwrap().partition.events[metric as usize]
+                    .is_some_and(|(_, n)| n > 0)
             })
         };
         assert_eq!(
@@ -174,7 +175,11 @@ fn extended_partitions_charge_cached_evaluations_separately_from_fresh_trials() 
     let mut study = study.unwrap();
     check_attempts(&mut study, &trace.unwrap(), &packets);
     assert!(study.attempts.iter().any(|a| {
-        let (setup, counts) = a.work.as_deref().unwrap();
+        let Report {
+            setup,
+            partition: counts,
+            ..
+        } = a.work.as_deref().unwrap();
         setup.fast_md == 1 && counts.get(Metric::Reused) > 0
     }));
 }
@@ -202,7 +207,7 @@ fn chroma_only_searches_count_as_fresh_leaves_without_motion() {
         if n.block.tree == crate::trace::BlockEvidenceTree::Chroma
             && matches!(n.data, CommittedData::Block(_))))
     );
-    let counts = &study.attempts[0].work.as_deref().unwrap().1;
+    let counts = &study.attempts[0].work.as_deref().unwrap().partition;
     let selected = counts.choices[Stage::Selected as usize].iter().sum::<u64>();
     assert_eq!(counts.get(Metric::Blocks), selected);
     assert_eq!(counts.get(Metric::MotionEligible), 0);
@@ -214,11 +219,14 @@ fn rejected_split_trials_distinguish_unsupported_choices_from_coding_errors() {
     use crate::tile_writer::TileWriterError;
 
     let (_, study, _) = run(&config(), Some(Scope::Candidate), 1, false);
-    let (setup, _) = *study.unwrap().attempts.remove(0).work.unwrap();
+    let setup = study.unwrap().attempts.remove(0).work.unwrap().setup;
     let frame = Arc::new(FrameWork {
         scope: Scope::Candidate,
-        setup,
-        counts: Mutex::default(),
+        report: Mutex::new(Report {
+            setup,
+            partition: Counts::default(),
+            refinement: None,
+        }),
     });
     let worker = Worker::new(Some(Arc::clone(&frame)));
     for result in [
@@ -227,10 +235,10 @@ fn rejected_split_trials_distinguish_unsupported_choices_from_coding_errors() {
         Err(EncoderSyntaxError::Unsupported("syntax").into()),
         Err(TileWriterError::LevelOutOfRange(1 << 24)),
     ] {
-        worker.split_trial(LeafChoice::DC, &result);
+        worker.trial(Metric::SplitTrial, LeafChoice::DC, &result);
     }
     drop(worker);
-    let mut counts = frame.counts.lock().unwrap();
+    let counts = &mut frame.report.lock().unwrap().partition;
     counts.finish_staged().unwrap();
     assert_eq!(counts.get(Metric::SplitTrial), 4);
     assert_eq!(counts.get(Metric::Unsupported), 2);
@@ -258,7 +266,11 @@ fn screen_searches_require_permission_and_discarded_leaves_do_not_count_as_writt
         let mut selected = 0;
         let mut written = 0;
         for attempt in &study.attempts {
-            let (setup, counts) = attempt.work.as_deref().unwrap();
+            let Report {
+                setup,
+                partition: counts,
+                ..
+            } = attempt.work.as_deref().unwrap();
             assert_eq!(setup.fast_md, level);
             if level == 0 {
                 let attempts = counts.choices[Stage::Tried as usize].iter().sum::<u64>();
@@ -330,7 +342,7 @@ fn tip_vector_searches_count_even_when_the_near_vector_wins() {
             .unwrap()
             .attempts
             .iter()
-            .map(|a| a.work.as_ref().unwrap().1.get(Metric::MotionSearch))
+            .map(|a| a.work.as_ref().unwrap().partition.get(Metric::MotionSearch))
             .sum::<u64>();
         assert_eq!(crate::mode_decision::TIP_NEWMV_ON_NEAR.get() > 0, enabled);
     }
@@ -466,7 +478,11 @@ fn reject_incomplete_or_duplicate_receipts_without_overwriting_the_first_time() 
 fn report_rejects_bad_counts_in_the_last_attempt_before_writing() {
     let (_, study, _) = run(&config(), Some(Scope::Observe), 1, false);
     let mut study = study.unwrap();
-    let (setup, counts) = study
+    let Report {
+        setup,
+        partition: counts,
+        ..
+    } = study
         .attempts
         .last_mut()
         .unwrap()
@@ -494,4 +510,52 @@ fn report_names_the_planned_slot_even_with_default_cdfs() {
     let rows = String::from_utf8(output).unwrap();
     assert!(rows.contains(r#""primary_slot":0"#));
     assert!(!rows.contains(r#""primary":"#));
+}
+
+#[test]
+fn refinement_keeps_partition_trials_separate_and_counts_final_syntax_once() {
+    let mut cfg = config();
+    cfg.preset_overrides = vec![("leaf_refine".into(), "true".into())];
+    let (expected, _, trace) = run(&cfg, None, 1, true);
+    for (scope, threads) in [(Scope::Observe, 1_usize), (Scope::Candidate, 4)] {
+        cfg.threads = ThreadCount::from(threads);
+        let (packets, study, observed) = run(&cfg, Some(scope), 3, true);
+        assert!(expected == packets);
+        assert_eq!(trace, observed);
+        let mut study = study.unwrap();
+        check_attempts(&mut study, trace.as_ref().unwrap(), &packets);
+        let mut recoded = 0;
+        for a in &study.attempts {
+            let report = a.work.as_deref().unwrap();
+            assert!(report.setup.leaf_refine);
+            let extra = report.refinement.as_deref().unwrap();
+            let written = report.partition.choices[Stage::Written as usize]
+                .iter()
+                .sum::<u64>();
+            assert_eq!(extra.get(Metric::Refined), written);
+            assert!(extra.get(Metric::Changed) <= written);
+            let outcomes = [
+                Metric::RankUnsupported,
+                Metric::RankPruned,
+                Metric::RankEqual,
+                Metric::RecodeTrial,
+            ];
+            assert_eq!(
+                extra.get(Metric::RankInput),
+                outcomes.map(|m| extra.get(m)).iter().sum::<u64>()
+            );
+            let trials = [
+                Metric::EstimateTrial,
+                Metric::DeadzoneTrial,
+                Metric::FullTrial,
+                Metric::RecodeTrial,
+            ];
+            assert_eq!(
+                extra.choices[Stage::Tried as usize].iter().sum::<u64>(),
+                trials.map(|m| extra.get(m)).iter().sum::<u64>()
+            );
+            recoded += extra.get(Metric::RecodeTrial);
+        }
+        assert!(recoded > 0);
+    }
 }

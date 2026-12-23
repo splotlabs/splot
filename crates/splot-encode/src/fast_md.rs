@@ -1910,7 +1910,7 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
                 let res = self.code_leaf(node, split_cand);
                 self.coder.candidate = prev_cand;
                 #[cfg(feature = "search-observer")]
-                self.coder.work.split_trial(split_cand, &res);
+                self.coder.work.trial(Metric::SplitTrial, split_cand, &res);
                 if let Ok(rd) = res
                     && rd.cost(self.lambda) < best_rd.cost(self.lambda)
                 {

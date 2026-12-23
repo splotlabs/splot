@@ -60,6 +60,13 @@ impl Scope {
                     | Metric::FullTrial
                     | Metric::SkipTrial
                     | Metric::SkipExit
+                    | Metric::RankInput
+                    | Metric::RankUnsupported
+                    | Metric::RankPruned
+                    | Metric::RankEqual
+                    | Metric::RecodeTrial
+                    | Metric::Refined
+                    | Metric::Changed
             ),
             Scope::Screen => matches!(
                 metric,
@@ -119,6 +126,13 @@ pub(crate) enum Metric {
     FullTrial,
     SkipTrial,
     SkipExit,
+    RankInput,
+    RankUnsupported,
+    RankPruned,
+    RankEqual,
+    RecodeTrial,
+    Refined,
+    Changed,
     PaletteAllowed,
     ScreenEligible,
     PaletteSearch,
@@ -159,7 +173,7 @@ const STAGES: [Stage; 6] = [
 ];
 
 #[derive(Debug)]
-pub(crate) struct Counts {
+struct Counts {
     events: [Option<(Metric, u64)>; Metric::Count as usize],
     choices: [[u64; 9]; STAGES.len()],
 }
@@ -211,20 +225,56 @@ impl Counts {
         Ok(())
     }
 
-    fn emit(&self, out: &mut impl Write, replaced: bool) -> io::Result<()> {
+    fn merge(&mut self, other: &Self) {
+        for &(metric, n) in other.events.iter().flatten() {
+            self.add(metric, n);
+        }
+        let dst = self.choices.iter_mut().flatten();
+        for (total, n) in dst.zip(other.choices.iter().flatten()) {
+            *total += n;
+        }
+    }
+
+    fn emit_search(&self, out: &mut impl Write) -> io::Result<()> {
+        let mut separator = "";
+        for (stage, counts) in STAGES[..Stage::Written as usize].iter().zip(&self.choices) {
+            write!(out, r#"{separator}"{stage:?}":{counts:?}"#)?;
+            separator = ",";
+        }
         for (metric, n) in self.events.iter().flatten() {
             write!(out, r#","{metric:?}":{n}"#)?;
         }
-        for (stage, counts) in STAGES.iter().zip(&self.choices) {
-            write!(out, r#","{stage:?}":{counts:?}"#)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct Report {
+    setup: Setup,
+    partition: Counts,
+    refinement: Option<Box<Counts>>,
+}
+
+impl Report {
+    fn emit(&self, out: &mut impl Write, replaced: bool) -> io::Result<()> {
+        self.setup.emit(out)?;
+        out.write_all(b",")?;
+        self.partition.emit_search(out)?;
+        if let Some(extra) = &self.refinement {
+            out.write_all(br#","refinement":{"#)?;
+            extra.emit_search(out)?;
+            out.write_all(b"}")?;
         }
-        let written = self.choices[Stage::Written as usize];
+        let written = self.partition.choices[Stage::Written as usize];
         let (committed, replaced) = if replaced {
             ([0; 9], written)
         } else {
             (written, [0; 9])
         };
-        write!(out, r#","Committed":{committed:?},"Replaced":{replaced:?}"#)
+        write!(
+            out,
+            r#","Written":{written:?},"Committed":{committed:?},"Replaced":{replaced:?}"#
+        )
     }
 }
 
@@ -232,6 +282,7 @@ impl Counts {
 pub(crate) struct Worker {
     target: Option<Arc<FrameWork>>,
     local: RefCell<Counts>,
+    refinement: Option<Box<Counts>>,
 }
 
 impl Worker {
@@ -239,6 +290,16 @@ impl Worker {
         Self {
             target,
             local: RefCell::default(),
+            refinement: None,
+        }
+    }
+
+    pub(crate) fn swap_refinement(&mut self) {
+        if self.active() {
+            std::mem::swap(
+                self.local.get_mut(),
+                self.refinement.get_or_insert_default(),
+            );
         }
     }
 
@@ -278,15 +339,16 @@ impl Worker {
         }
     }
 
-    pub(crate) fn split_trial(
+    pub(crate) fn trial(
         &self,
+        kind: Metric,
         choice: LeafChoice,
         result: &crate::tile_writer::Result<crate::rd::RdCost>,
     ) {
         use crate::encoder_syntax::EncoderSyntaxError;
         use crate::tile_writer::TileWriterError;
 
-        self.add(Metric::SplitTrial, 1);
+        self.add(kind, 1);
         self.choice(Stage::Tried, choice);
         match result {
             Ok(_) => self.choice(Stage::Scored, choice),
@@ -339,18 +401,11 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         if let Some(frame) = &self.target
-            && let Ok(mut total) = frame.counts.lock()
+            && let Ok(mut report) = frame.report.lock()
         {
-            for &(metric, n) in self.local.get_mut().events.iter().flatten() {
-                total.add(metric, n);
-            }
-            for (dst, src) in total
-                .choices
-                .iter_mut()
-                .flatten()
-                .zip(self.local.get_mut().choices.iter().flatten())
-            {
-                *dst += src;
+            report.partition.merge(self.local.get_mut());
+            if let Some(extra) = &self.refinement {
+                report.refinement.get_or_insert_default().merge(extra);
             }
         }
     }
@@ -358,8 +413,7 @@ impl Drop for Worker {
 
 pub(crate) struct FrameWork {
     scope: Scope,
-    setup: Setup,
-    counts: Mutex<Counts>,
+    report: Mutex<Report>,
 }
 
 impl FrameWork {
@@ -373,8 +427,11 @@ impl FrameWork {
     ) -> Option<Arc<Self>> {
         Some(Arc::new(Self {
             scope: trace?.scope?,
-            setup: setup(),
-            counts: Mutex::default(),
+            report: Mutex::new(Report {
+                setup: setup(),
+                partition: Counts::default(),
+                refinement: None,
+            }),
         }))
     }
 
@@ -386,10 +443,10 @@ impl FrameWork {
             let frame = Arc::into_inner(work).ok_or(Error::Unsupported {
                 what: "a search report with active workers",
             })?;
-            let counts = frame.counts.into_inner().map_err(|_| Error::Unsupported {
+            let report = frame.report.into_inner().map_err(|_| Error::Unsupported {
                 what: "incomplete search counters after a worker failure",
             })?;
-            coded.trace.get_or_insert_default().work = Some(Box::new((frame.setup, counts)));
+            coded.trace.get_or_insert_default().work = Some(Box::new(report));
         }
         Ok(coded)
     }
@@ -412,6 +469,7 @@ pub(crate) struct Setup {
     pyramid: usize,
     fast_md: u8,
     single_pass: bool,
+    leaf_refine: bool,
     wavefront_tiles: usize,
 }
 
@@ -453,6 +511,7 @@ impl Setup {
                 .map_or(0, crate::motion_search::MotionSearch::max_pyramid_level),
             fast_md: inputs.level,
             single_pass,
+            leaf_refine: !single_pass && inputs.preset.leaf_refine.at(inputs.context),
             wavefront_tiles,
         }
     }
@@ -460,7 +519,7 @@ impl Setup {
     fn emit(&self, out: &mut impl Write) -> io::Result<()> {
         write!(
             out,
-            r#","role":"{:?}","primary_slot":{},"refs":{:?},"screen":{},"integer_mv":{},"ibc":{},"warp":{},"palette":{},"bv_index":{},"motion_setup_ns":{},"hash_index":{},"pyramid":{},"fast_md":{},"single_pass":{},"wavefront_tiles":{}"#,
+            r#","role":"{:?}","primary_slot":{},"refs":{:?},"screen":{},"integer_mv":{},"ibc":{},"warp":{},"palette":{},"bv_index":{},"motion_setup_ns":{},"hash_index":{},"pyramid":{},"fast_md":{},"single_pass":{},"leaf_refine":{},"wavefront_tiles":{}"#,
             self.role,
             self.primary_slot.map_or(-1, i64::from),
             self.refs,
@@ -475,6 +534,7 @@ impl Setup {
             self.pyramid,
             self.fast_md,
             self.single_pass,
+            self.leaf_refine,
             self.wavefront_tiles
         )
     }
@@ -499,7 +559,7 @@ struct Attempt {
     qp: u16,
     recoded: bool,
     tip: bool,
-    work: Option<Box<(Setup, Counts)>>,
+    work: Option<Box<Report>>,
 }
 
 struct Source {
@@ -664,13 +724,13 @@ impl Study {
             ));
         }
         if matches!(self.scope, Scope::Candidate | Scope::Observe) {
-            for (setup, counts) in self
+            for report in self
                 .attempts
                 .iter_mut()
                 .filter_map(|a| a.work.as_deref_mut())
             {
-                if setup.fast_md == 1 {
-                    counts.finish_staged()?;
+                if report.setup.fast_md == 1 {
+                    report.partition.finish_staged()?;
                 }
             }
         }
@@ -687,7 +747,7 @@ impl Study {
             self.attempts
                 .iter()
                 .filter_map(|a| a.work.as_ref())
-                .map(|w| w.1.get(key))
+                .map(|w| w.partition.get(key))
                 .sum::<u64>()
         };
         let blocks = total(Metric::Blocks) + total(Metric::Reused);
@@ -755,8 +815,7 @@ impl Study {
                 w.filtered
             )?;
             if let Some(work) = &a.work {
-                work.0.emit(out)?;
-                work.1.emit(out, a.recoded || a.tip)?;
+                work.emit(out, a.recoded || a.tip)?;
             }
             writeln!(out, "}}")?;
         }

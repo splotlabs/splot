@@ -690,7 +690,7 @@ fn overlaps(a: PlaneRect, b: PlaneRect) -> bool {
 #[derive(Debug, Default)]
 pub(crate) struct FrameTrace {
     #[cfg(feature = "search-observer")]
-    pub(crate) work: Option<Box<(crate::study::Setup, crate::study::Counts)>>,
+    pub(crate) work: Option<Box<crate::study::Report>>,
     events: Vec<DecisionEvent>,
     /// The block events of the coding, stored or not.
     seen: u64,

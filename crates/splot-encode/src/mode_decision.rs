@@ -465,9 +465,9 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         self.syntax.restore(start)?;
         self.coder.candidate = candidate;
         self.coder.trial = true;
+        let cost = self.trial(leaf, choice, planes.clone());
         #[cfg(feature = "search-observer")]
         {
-            self.coder.work.choice(Stage::Tried, choice);
             let kind = if self.estimate {
                 Metric::EstimateTrial
             } else if candidate {
@@ -475,12 +475,7 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
             } else {
                 Metric::FullTrial
             };
-            self.coder.work.add(kind, 1);
-        }
-        let cost = self.trial(leaf, choice, planes.clone());
-        #[cfg(feature = "search-observer")]
-        if cost.is_ok() {
-            self.coder.work.choice(Stage::Scored, choice);
+            self.coder.work.trial(kind, choice, &cost);
         }
         (self.coder.candidate, self.coder.trial) = (false, false);
         self.syntax.set_scalar_trial(false);
