@@ -852,23 +852,17 @@ fn fast_md_level2_base_frame_searches_its_second_past_reference() {
     ]);
     let texture = |pts, shift, scene| crate::lookahead::tests::frame(&cfg, pts, shift, scene);
     let (open, cover) = (texture(2, 0, 0), texture(2, 0, 1));
-    let covered = core::array::from_fn(|plane| {
-        let (open, cover) = (&open.planes()[plane], &cover.planes()[plane]);
-        let width = open.len().isqrt();
-        (0..open.len())
-            .map(|i| {
-                if i % width < width / 2 {
-                    cover[i]
-                } else {
-                    open[i]
-                }
-            })
-            .collect()
-    });
+    let (mut covered, cover) = (open.samples(), cover.samples());
+    for (covered, cover) in covered.iter_mut().zip(&cover) {
+        let width = cover.len().isqrt();
+        for (row, cover) in covered.chunks_mut(width).zip(cover.chunks(width)) {
+            row[..width / 2].copy_from_slice(&cover[..width / 2]);
+        }
+    }
     let frames = [
         texture(0, 0, 0),
         texture(1, 0, 0),
-        open.with_planes(covered),
+        SourceFrame::new(&cfg, 2, covered).unwrap(),
         texture(3, 2, 0),
         texture(4, 2, 0),
     ];
