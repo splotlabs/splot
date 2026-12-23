@@ -29,6 +29,7 @@ fn plan(frame_index: u64, frame_type: FrameType, offset: i16) -> FramePlanInfo {
         min_complexity: 1_000,
         qindex_offset: offset,
         bit_depth: BitDepth::Eight,
+        is_screen: false,
     }
 }
 
@@ -491,6 +492,49 @@ fn static_content_banks_no_unbounded_credit() {
             );
         }
     }
+}
+
+/// A page of drawn text stands still for 60 frames, then scrolls. VBR stays
+/// under its target. The still page gets a fine qindex, the scroll brings it
+/// back in four windows, and then it does not swing.
+#[test]
+fn a_scroll_after_a_still_page_does_not_swing() {
+    let mut config = Config::new(192, 128);
+    config.preset = Preset::new(10).unwrap();
+    config.rate_control = RateControlMode::Vbr { bitrate_kbps: 50 };
+    config.keyint = core::num::NonZeroU32::new(240).unwrap();
+    let mut encoder = Encoder::new(config.clone()).unwrap();
+    let (mut bits, mut qps) = (0, Vec::new());
+    for index in 0..=120u64 {
+        if index == 120 {
+            encoder.flush().unwrap();
+        } else {
+            let source = frame(&config, index, 0, 0);
+            let mut page = source.planes().clone().map(|plane| vec![128; plane.len()]);
+            for (at, luma) in page[0].iter_mut().enumerate() {
+                let (x, y) = (at % 192, at / 192 + 20 * index.saturating_sub(60) as usize);
+                let glyph = ((x / 8 * 37 + y / 12 * 101 + 1) as u32).wrapping_mul(2_654_435_761);
+                let dot = glyph >> (4 + (y % 12 / 2 * 3 + x % 8 / 2 * 2) % 24) & 1;
+                *luma = if y % 12 < 8 && x % 8 < 6 && dot == 1 {
+                    20
+                } else {
+                    235
+                };
+            }
+            let page = SourceFrame::new(&config, index, page).unwrap();
+            encoder.send_frame(page).unwrap();
+        }
+        while let Some(packet) = encoder.receive_packet().unwrap() {
+            bits += packet.data.len() as u64 * 8;
+            qps.extend(packet.stats.iter().map(|stats| stats.qp));
+        }
+    }
+    assert!(bits <= 50 * 4000, "{bits} bits");
+    assert!(qps[20] <= 8 && qps[63] >= 160, "{qps:?}");
+    let falls = qps[60..]
+        .windows(2)
+        .map(|pair| pair[0].saturating_sub(pair[1]));
+    assert!(falls.max() <= Some(16), "{qps:?}");
 }
 
 /// Settings out of range are rejected, and extreme settings, complexities

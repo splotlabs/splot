@@ -729,6 +729,26 @@ pub(crate) fn is_screen_content(frame: &SourceFrame) -> bool {
     textured > 0 && drawn * 64 >= textured * SCREEN_SHARE_64
 }
 
+/// The complexity and the least complexity
+/// ([`crate::FramePlanInfo::complexity`]) of `frame` as a key frame of screen
+/// content: one for each 16x16 samples, plus the luma differences between
+/// neighbours, across and down, in 8-bit steps and each at most 16.
+pub(crate) fn key_complexity(frame: &SourceFrame) -> (u64, u64) {
+    let luma = &frame.planes()[0];
+    let width = frame.plane_sizes().first().map_or(1, |size| size.width());
+    let scale = frame.bit_depth().max_sample().count_ones() - 8;
+    let contrast = |a: &[u16], b: &[u16]| -> u64 {
+        let pairs = a.iter().zip(b);
+        pairs
+            .map(|(a, b)| u64::from((a.abs_diff(*b) >> scale).min(16)))
+            .sum()
+    };
+    let rows = luma.chunks_exact(width);
+    let across: u64 = rows.map(|row| contrast(row, &row[1..])).sum();
+    let least = (luma.len() / 256) as u64;
+    (least + across + contrast(luma, &luma[width..]), least)
+}
+
 #[cfg(test)]
 mod tests {
     use splot_core::annexb::parse_annex_b_obus_partial;
