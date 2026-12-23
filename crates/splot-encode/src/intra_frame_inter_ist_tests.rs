@@ -4,11 +4,13 @@
 //! Inter secondary transforms and DDT kernels (§ 5.20.8.2, § 7.15.3,
 //! § 7.15.4 `get_transform_1d_type`).
 
-use super::large_inter::{in_first_inter_frame, preset6};
+use super::large_inter::{in_first_inter_frame, preset6, single};
 use super::mvpred::top_left;
 use super::*;
 use crate::encoder_syntax::{IntraModes, Ist};
 use crate::preset::PresetParams;
+use crate::rd::coeff_rate::RateSink;
+use crate::tile_writer::{self, Walk};
 
 /// Preset 6 with `inter_ist` and `inter_ddt`.
 fn with_tools(inter_ist: bool, inter_ddt: bool) -> &'static PresetParams {
@@ -19,6 +21,30 @@ fn with_tools(inter_ist: bool, inter_ddt: bool) -> &'static PresetParams {
     }))
 }
 
+struct InterLevels(Ist);
+
+impl ResidualCoder for InterLevels {
+    fn code(
+        &mut self,
+        _: &mut IntraTileSyntax,
+        tx: &TransformBlock,
+        prediction: &[u16],
+    ) -> tile_writer::Result<TransformDecision> {
+        let mut levels = vec![0; prediction.len()];
+        let mut ist = Ist::OFF;
+        if tx.plane == 0 {
+            levels[2] = 1;
+            ist = self.0;
+        }
+        Ok(TransformDecision {
+            tx_type: tx.tx_type,
+            ist,
+            cctx: 0,
+            levels,
+        })
+    }
+}
+
 /// The facade codes `sec_tx_type` for a `DCT_DCT` inter luma block of at
 /// least 16x16 with `eob > 3` and no set, and resolves its secondary
 /// transform with the inter kernel; an 8x8 inter block codes none.
@@ -26,17 +52,11 @@ fn with_tools(inter_ist: bool, inter_ddt: bool) -> &'static PresetParams {
 fn inter_luma_blocks_code_ist_as_the_decoder_reads_it() {
     let config = config(136, 136, BitDepth::Eight, 6, 110);
     in_first_inter_frame(&config, with_tools(true, false), |syntax, root, _| {
-        let prediction = InterPrediction::Single(InterModes {
-            ref_frame: 0,
-            mode: InterMode::Global,
-            drl: 0,
-            mv: MotionVector::default(),
-            filter: splot_recon::InterpolationFilter::EightTap,
-            precision: None,
-            amvd: false,
-            interintra: None,
-            bawp: None,
-        });
+        let prediction = single(InterMode::Global, MotionVector::default());
+        let ist = Ist {
+            sec_tx_type: 2,
+            set: 0,
+        };
         for (size, coded) in [(32, true), (16, true), (8, false)] {
             let leaf = syntax.leaf(top_left(syntax, root, size))?;
             let luma = syntax.plan_inter_leaf(&leaf, prediction)?[0];
@@ -45,14 +65,18 @@ fn inter_luma_blocks_code_ist_as_the_decoder_reads_it() {
             assert!(!syntax.ist_coded(&luma, 3)?, "{size}");
             if coded {
                 assert_eq!(syntax.ist_sets(&luma)?, 1);
-                let ist = Ist {
-                    sec_tx_type: 2,
-                    set: 0,
-                };
                 let tx = TransformBlock { ist, ..luma };
                 assert!(syntax.secondary_transform(&tx)?.is_some());
             }
         }
+        let leaf = syntax.leaf(top_left(syntax, root, 16))?;
+        let blocks = Walk::trial(syntax, &mut RateSink::adapting()).write_leaf(
+            &leaf,
+            LeafChoice::inter(prediction),
+            &mut InterLevels(ist),
+            0..3,
+        )?;
+        assert_eq!(blocks[0].ist, ist);
         Ok(())
     });
 }
@@ -115,8 +139,7 @@ fn inter_ist_rd_streams_decode_to_the_encoder_recon_on_any_thread_count() {
         );
         assert_same_samples(&decode(&units), &expected, &format!("{bit_depth:?}"));
         differs |= stream(false, 1).0 != units;
-        {
-            let threads = 2;
+        for threads in [2, 8] {
             assert!(stream(true, threads).0 == units, "{bit_depth:?} {threads}");
         }
     }
@@ -136,7 +159,7 @@ fn inter_ist_streams_match_on_any_thread_count() {
         super::carry::planned_stream(&config, with_tools(true, false)).0
     };
     let one = stream(1);
-    each_case([2], |threads| {
+    each_case([2, 8], |threads| {
         assert!(stream(threads) == one, "{threads} threads");
     });
 }
@@ -150,17 +173,7 @@ fn ddt_follows_the_planned_leaf() {
     let config = config(136, 136, BitDepth::Eight, 6, 110);
     in_first_inter_frame(&config, with_tools(false, true), |syntax, root, _| {
         let leaf = syntax.leaf(top_left(syntax, root, 32))?;
-        let prediction = InterPrediction::Single(InterModes {
-            ref_frame: 0,
-            mode: InterMode::Global,
-            drl: 0,
-            mv: MotionVector::default(),
-            filter: splot_recon::InterpolationFilter::EightTap,
-            precision: None,
-            amvd: false,
-            interintra: None,
-            bawp: None,
-        });
+        let prediction = single(InterMode::Global, MotionVector::default());
         syntax.plan_inter_leaf(&leaf, prediction)?;
         assert!(syntax.uses_ddt());
         syntax.plan_leaf(&leaf, IntraModes::DC)?;

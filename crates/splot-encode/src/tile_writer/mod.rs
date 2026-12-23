@@ -1329,56 +1329,43 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                     .inter_chroma_tx_type(leaf, &blocks[..index], &tx)?;
             }
             let mut known_eob;
-            let (tx_type, _, _) = if coder.needs_prediction()
+            if coder.needs_prediction()
                 && (tx.plane > 0
                     || (dct_fast && !self.syntax.uses_tcq(&tx) && !self.syntax.uses_fsc(&tx)))
                 && let Some(res) = coder.code_workspace_into(self.syntax, &tx, &mut levels[index])
             {
-                let (mut tx_type, _, _) = res?;
+                (tx.tx_type, _, _) = res?;
                 known_eob = coder.take_last_eob();
                 if tx.plane == 0 && !levels[index].is_empty() {
-                    let coded = TransformBlock { tx_type, ..tx };
                     let eob = match known_eob {
                         Some(eob) => eob,
-                        None => coeffs::eob(&coded, &levels[index])?,
+                        None => coeffs::eob(&tx, &levels[index])?,
                     };
-                    if let Some(new_type) = self.syntax.inferred_luma_tx_type(&coded, eob)?
-                        && new_type != tx_type
+                    known_eob = Some(eob);
+                    if let Some(new_type) = self.syntax.inferred_luma_tx_type(&tx, eob)?
+                        && new_type != tx.tx_type
                     {
-                        tx_type = new_type;
+                        tx.tx_type = new_type;
                         if eob > 0 {
-                            let new_tx = TransformBlock {
-                                tx_type: new_type,
-                                ..tx
-                            };
-                            (tx_type, _, _) = coder
-                                .code_workspace_into(self.syntax, &new_tx, &mut levels[index])
+                            (tx.tx_type, _, _) = coder
+                                .code_workspace_into(self.syntax, &tx, &mut levels[index])
                                 .ok_or(TileWriterError::Shape("clipped workspace"))??;
                             known_eob = coder.take_last_eob();
-                        } else {
-                            known_eob = Some(0);
                         }
-                    } else {
-                        known_eob = Some(eob);
                     }
                 }
-                (tx_type, Ist::OFF, 0)
             } else {
                 if coder.needs_prediction() {
                     self.syntax.reconstruction_into(&tx, &mut prediction)?;
                 }
-                let res = if tx.plane == 0 {
+                (tx.tx_type, tx.ist, _) = if tx.plane == 0 {
                     self.code_luma_into(coder, &tx, &prediction, &mut levels[index])?
                 } else {
                     code_as_into(self.syntax, coder, &tx, &prediction, &mut levels[index])?
                 };
                 known_eob = coder.take_last_eob();
-                res
-            };
-            if tx.plane == 0 && tx_type != TxType::DctDct {
-                any_non_dct_luma = true;
             }
-            tx.tx_type = tx_type;
+            any_non_dct_luma |= tx.plane == 0 && tx.tx_type != TxType::DctDct;
             blocks[index] = tx;
             let eob = if levels[index].is_empty() {
                 0
