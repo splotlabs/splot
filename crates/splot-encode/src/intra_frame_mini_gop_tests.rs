@@ -95,7 +95,7 @@ fn avm_decodes_32_frame_mini_gops_like_splot() {
     let config = config(160, 64, BitDepth::Eight, 6, 160);
     let sets = [("mini_gop_size", "32"), ("lookahead_frames", "32")];
     let stream = tf_stream_of(config, &sets, (2, 40), false, &pan_frame);
-    assert_eq!(stream.bases, [0, 32, 39]);
+    assert_eq!(stream.bases, [0, 32, 36, 38, 39]);
     let avm = avm_decode(
         &avmdec,
         &stream.units,
