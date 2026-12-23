@@ -4,7 +4,7 @@
 //! CLI driver and flag parsers for `splot encode`, kept inside `splot-encode` so `splot-cli` remains a thin argument-parsing shell.
 
 use std::fs::{self, File, Metadata};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::num::{NonZeroU32, NonZeroU64};
 use std::path::PathBuf;
 
@@ -377,7 +377,12 @@ fn validate_sequence_changes(
     Ok(())
 }
 
-struct PendingOutput(Option<(PathBuf, PathBuf)>);
+enum Destination {
+    Existing(File),
+    New(PathBuf),
+}
+
+struct PendingOutput(Option<(PathBuf, Destination)>);
 
 impl Drop for PendingOutput {
     fn drop(&mut self) {
@@ -390,13 +395,16 @@ impl Drop for PendingOutput {
 impl PendingOutput {
     fn open(&mut self, req: &CliEncodeRequest, input: Option<&Metadata>) -> io::Result<File> {
         let path = &req.output;
-        let (target, permissions) = match File::options().write(true).open(path) {
+        let mut output = File::options();
+        output.write(true);
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::share_mode(&mut output, 0);
+        let destination = match output.open(path) {
             Ok(file) => {
                 let output = file.metadata()?;
                 if !output.is_file() {
                     return Ok(file);
                 }
-                let target = path.canonicalize()?;
                 #[cfg(unix)]
                 let same = {
                     use std::os::unix::{fs::MetadataExt, io::AsFd};
@@ -410,41 +418,80 @@ impl PendingOutput {
                     source.dev() == output.dev() && source.ino() == output.ino()
                 };
                 #[cfg(not(unix))]
-                let same = input.is_some() && req.input.canonicalize()? == target;
+                let same = input.is_some() && req.input.canonicalize()? == path.canonicalize()?;
                 if same {
                     return Err(io::Error::other("the input and output are the same file"));
                 }
-                (target, Some(output.permissions()))
+                #[cfg(unix)]
+                if path.starts_with("/dev/fd")
+                    || path.starts_with("/proc")
+                    || ["/dev/stdout", "/dev/stderr", "/dev/stdin"]
+                        .iter()
+                        .any(|name| path == std::path::Path::new(name))
+                {
+                    return Ok(file);
+                }
+                Destination::Existing(file)
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => {
-                (path.clone(), None)
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let mut target = path.clone();
+                for _ in 0..64 {
+                    let Ok(link) = fs::read_link(&target) else {
+                        break;
+                    };
+                    target.pop();
+                    target.push(link);
+                }
+                Destination::New(target)
             }
             Err(e) => return Err(e),
         };
         let mut options = File::options();
-        options.create_new(true).write(true);
-        #[cfg(unix)]
-        if permissions.is_some() {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
+        options.create_new(true).read(true).write(true);
+        let target = match &destination {
+            Destination::New(target) => target,
+            Destination::Existing(_) => {
+                #[cfg(unix)]
+                std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+                #[cfg(windows)]
+                std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
+                path
+            }
+        };
         for n in 0..64 {
             let temp =
                 target.with_file_name(format!(".splot-encode-{}-{n}.tmp", std::process::id()));
-            if temp == target {
+            if temp == *target {
                 continue;
             }
             let file = match options.open(&temp) {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 result => result?,
             };
-            self.0 = Some((temp, target));
-            if let Some(mode) = permissions {
-                file.set_permissions(mode)?;
-            }
+            self.0 = Some((temp, destination));
             return Ok(file);
         }
         Err(io::Error::other("no free temporary output name"))
+    }
+
+    fn publish(&mut self, encoded: &mut File) -> io::Result<()> {
+        let Some((temp, destination)) = &mut self.0 else {
+            return Ok(());
+        };
+        let mut new;
+        let output = match destination {
+            Destination::Existing(file) => file,
+            Destination::New(path) => {
+                if fs::hard_link(temp, &*path).is_ok() {
+                    return Ok(());
+                }
+                new = File::create_new(path)?;
+                &mut new
+            }
+        };
+        encoded.rewind()?;
+        let size = io::copy(encoded, output)?;
+        output.set_len(size)
     }
 }
 
@@ -715,20 +762,15 @@ pub fn run(
     while let Some(packet) = encoder.receive_packet().map_err(|e| e.to_string())? {
         emit_packet(&packet)?;
     }
-    match writer {
-        Some(Output::Ivf(writer)) => {
-            writer.finish().map_err(|e| e.to_string())?;
-        }
-        Some(Output::AnnexB(mut writer)) => writer.flush().map_err(|e| e.to_string())?,
+    let mut output = match writer {
+        Some(Output::Ivf(writer)) => writer.finish(),
+        Some(Output::AnnexB(mut writer)) => writer.flush().map(|()| writer),
         None => return Err("the input has no frames".to_owned()),
     }
-    if let Some((temp, target)) = &pending.0 {
-        ctx(fs::rename(temp, target), || {
-            format!("failed to publish output file: {}", req.output.display())
-        })?;
-        pending.0 = None;
-    }
-    Ok(())
+    .map_err(|e| e.to_string())?;
+    ctx(pending.publish(output.get_mut()), || {
+        format!("failed to publish output file: {}", req.output.display())
+    })
 }
 
 fn first_pass(

@@ -889,6 +889,26 @@ fn encode_failure_preserves_input_and_output() {
     enc_exit2(&short, &input, &["--preset 10 --low-delay"]);
     assert_eq!(input.read(), bytes);
 }
+#[cfg(unix)]
+#[test]
+fn encode_follows_output_links() {
+    let (input, path, link, alias) = (
+        y4m8(3),
+        Tmp::out("ivf"),
+        Tmp::out("link"),
+        Tmp::out("alias"),
+    );
+    std::os::unix::fs::symlink(path.file_name().unwrap(), &*link).unwrap();
+    enc(&input, &link, "--preset 10 --limit 1");
+    assert!(link.is_symlink());
+    val(&path);
+    std::fs::hard_link(&*path, &*alias).unwrap();
+    let first = alias.read();
+    enc(&input, &link, "--preset 10");
+    assert_ne!(alias.read(), first);
+    assert_eq!(alias.read(), path.read());
+    val(&alias);
+}
 #[test]
 fn sequence_change_cli_annexb_validates_strict_and_ivf_refuses_dim_change() {
     let inp = y4m8(8);
