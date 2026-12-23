@@ -9,8 +9,7 @@
 use splot_core::annexb::parse_annex_b_obus_partial;
 use splot_core::bitio::BitReader;
 use splot_core::headers::frame::{
-    FrameHeaderParseInput, FrameSize, FrameType, RefSlotFacts, RefSlotState, ReferenceHeaderState,
-    parse_frame_header_core,
+    FrameHeaderParseInput, FrameSize, RefSlotFacts, ReferenceHeaderState, parse_frame_header_core,
 };
 use splot_core::headers::sequence::parse_sequence_header;
 use splot_core::span::ByteOffset;
@@ -32,7 +31,6 @@ fn parse_stream_headers(annexb: &[u8]) -> (Vec<FrameSize>, Vec<FrameSize>) {
     assert!(parsed.error.is_none(), "parse error: {:?}", parsed.error);
     let mut seq = None;
     let mut refs = ReferenceHeaderState::empty(8);
-    let mut next_counter = 0u32;
     let mut bridges = Vec::new();
     let mut coded = Vec::new();
 
@@ -78,39 +76,19 @@ fn parse_stream_headers(annexb: &[u8]) -> (Vec<FrameSize>, Vec<FrameSize>) {
                 } else {
                     coded.push(size);
                 }
-                if obu.header.obu_type == ObuType::ClosedLoopKey {
+                let is_clk = obu.header.obu_type == ObuType::ClosedLoopKey;
+                if is_clk {
                     refs.clk_reset(8);
                 }
-                let refresh = core.refresh_frame_flags.unwrap_or(1);
-                let oh = core.display_order_hint().unwrap_or(0);
-                let qp = core.quantization_params.unwrap();
-                let is_clk = obu.header.obu_type == ObuType::ClosedLoopKey;
-                let mut first = true;
-                for slot in 0..8 {
-                    if (refresh >> slot) & 1 != 0 {
-                        if !is_clk || first {
-                            let mut facts = RefSlotFacts::minimal(size.width, size.height, oh);
-                            facts.order_hint_lsb = oh & 0xFF;
-                            facts.base_q_idx = qp.base_q_idx;
-                            facts.delta_q_u_ac = qp.delta_q_u_ac;
-                            facts.delta_q_v_ac = qp.delta_q_v_ac;
-                            facts.immediate_output_frame =
-                                core.immediate_output_frame == Some(true);
-                            facts.implicit_output_frame = core.implicit_output_frame == Some(true);
-                            facts.frame_type = if is_clk {
-                                FrameType::Key
-                            } else {
-                                FrameType::Inter
-                            };
-                            refs.slots[slot] = RefSlotState::Valid(facts);
-                        } else {
-                            refs.slots[slot] = RefSlotState::Invalid;
-                        }
-                        first = false;
-                        refs.counters[slot] = next_counter;
-                    }
-                }
-                next_counter += 1;
+                let facts = RefSlotFacts::from_header(
+                    &core,
+                    active_sequence,
+                    EmbeddedLayerId::BASE,
+                    TemporalLayerId::BASE,
+                    Some(&refs),
+                )
+                .unwrap();
+                refs.apply_refresh(core.refresh_frame_flags.unwrap(), is_clk, facts);
             }
             _ => {}
         }
