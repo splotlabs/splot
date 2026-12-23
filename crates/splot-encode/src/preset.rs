@@ -2222,6 +2222,11 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
                 7..=8 => [3, 3, 4, 4],
                 _ => [4; 4],
             }),
+            pd0_leaf_bits: if 3 <= i && i <= 7 {
+                4
+            } else {
+                natural.pd0_leaf_bits
+            },
             intra_gate: Levels::all(255),
             ext_partitions: [2, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0][i],
             ext_three_way_margin: if i == 3 {
@@ -2254,7 +2259,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             } else {
                 natural.me_range
             },
-            hme_ref_prune: if i < 6 { 0 } else { 2 },
+            hme_ref_prune: if i < 5 { 0 } else { 2 },
             subpel_depth: [3, 3, 3, 2, 2, 2, 2, 1, 2, 2, 2][i],
             eighth_pel_max_qindex: if i < 3 { 128 } else { 0 },
             compound_candidates: [8, 6, 6, 6, 4, 4, 3, 2, 1, 1, 1][i],
