@@ -23,7 +23,7 @@ use splot_parallel::WorkerPool;
 
 use crate::frame::{SourceFrame, SourcePlanes};
 use crate::kernels::kernels;
-use crate::kernels::motion::{Motion, WAYS, half_luma_row, luma_row, sad8x8};
+use crate::kernels::motion::{Motion, WAYS, half_row, luma_row, sad8x8};
 use crate::preset::PresetParams;
 use splot_recon::{PlaneSize, ReconSample};
 
@@ -153,20 +153,16 @@ impl<T: Copy + Default> Plane<T> {
     pub(crate) fn row(&self, y: usize) -> &[T] {
         &self.samples[(y + self.pad) * self.stride + self.pad..][..self.width]
     }
+}
 
-    pub(crate) fn halved(&self, pad: usize, reduce: impl Fn(&[T], &[T], &mut [T])) -> Self {
-        Self::build(
-            self.width.div_ceil(2),
-            self.height.div_ceil(2),
-            pad,
-            |y, out| {
-                reduce(
-                    self.row(2 * y),
-                    self.row((2 * y + 1).min(self.height - 1)),
-                    out,
-                );
-            },
-        )
+impl<T: ReconSample> Plane<T> {
+    /// The plane of the rounded 2×2 means, padded by `pad`.
+    pub(crate) fn halved(&self, pad: usize) -> Self {
+        let (width, height) = (self.width.div_ceil(2), self.height.div_ceil(2));
+        Self::build(width, height, pad, |y, out| {
+            let bottom = self.row((2 * y + 1).min(self.height - 1));
+            half_row(self.row(2 * y), bottom, 0, out);
+        })
     }
 }
 
@@ -248,7 +244,7 @@ fn half_plane<T: ReconSample>(luma: &[T], size: PlaneSize, shift: u32) -> Plane 
         |y, out| {
             let r0 = &luma[(2 * y).min(height - 1) * width..][..width];
             let r1 = &luma[(2 * y + 1).min(height - 1) * width..][..width];
-            half_luma_row(r0, r1, shift, out);
+            half_row(r0, r1, shift, out);
         },
     )
 }
@@ -263,7 +259,7 @@ pub(crate) struct Pyramid {
 impl Pyramid {
     /// The levels below `full`.
     pub(crate) fn new(full: &Plane) -> Self {
-        Self::from_half(full.halved(PAD / 2, |a, b, out| kernels().downscale_row(a, b, out)))
+        Self::from_half(full.halved(PAD / 2))
     }
 
     /// Builds half and quarter levels directly from `frame`'s luma without
@@ -278,7 +274,7 @@ impl Pyramid {
     }
 
     fn from_half(half: Plane) -> Self {
-        let quarter = half.halved(PAD / 4, |a, b, out| kernels().downscale_row(a, b, out));
+        let quarter = half.halved(PAD / 4);
         Self {
             levels: [half, quarter],
         }
