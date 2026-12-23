@@ -18,6 +18,7 @@ use crate::rd::coeff_rate::RateSink;
 use crate::rd::{Bits, Lambda, RdCost};
 use crate::screen::{hash_col_4, hash_row_4, uniform_factor_8x8};
 use crate::tile_writer::{LeafChoice, Result};
+use splot_decode::codec_shared::filters::wienerns_lr::intrabc_ref_mv_stack::IntrabcRefMvs;
 use splot_recon::{
     BitDepth, InterpolationFilter, PlaneSlice, SubpelPredictParams, subpel_predict_block_into_with,
 };
@@ -861,15 +862,17 @@ pub(crate) fn intrabc_bv_rate(
     leaf: &LeafBlock,
     bv: MotionVector,
     drl: usize,
+    refs: &IntrabcRefMvs,
 ) -> Result<Option<Bits>> {
     let mut sink = RateSink::frozen();
-    match syntax.write_intrabc_modes(
+    match syntax.write_intrabc_with_refs(
         leaf,
         IntrabcModes {
             bv,
             drl,
             morph: false,
         },
+        refs,
         &mut sink,
     ) {
         Ok(()) => Ok(Some(sink.bits)),
@@ -878,78 +881,52 @@ pub(crate) fn intrabc_bv_rate(
     }
 }
 
-/// The `(drl, bits)` in `0..ref_count` that minimizes [`intrabc_bv_rate`]
-/// for `bv` at `leaf`; ties keep the lower `drl`.
-#[cold]
-#[inline(never)]
-#[cfg(test)]
-pub(crate) fn best_drl_by_rate(
+/// Prices shortlisted DRL entries in trial order. Ties keep the first trial.
+pub(crate) fn best_drl_for_refs(
     syntax: &mut IntraTileSyntax,
     leaf: &LeafBlock,
     bv: MotionVector,
-    ref_count: usize,
-) -> Result<Option<(usize, Bits)>> {
-    let refs = syntax.intrabc_ref_bvs(leaf)?;
-    let n = ref_count.min(refs.len());
-    best_drl_for_refs(syntax, leaf, bv, &refs[..n])
-}
-
-/// Selects the `drl` index minimizing [`intrabc_bv_rate`] using `refs` to
-/// skip clearly suboptimal reference indices without invoking `write_intrabc_modes`.
-fn best_drl_for_refs(
-    syntax: &mut IntraTileSyntax,
-    leaf: &LeafBlock,
-    bv: MotionVector,
-    refs: &[MotionVector],
+    refs: &IntrabcRefMvs,
 ) -> Result<Option<(usize, Bits)>> {
     if refs.is_empty() {
         return Ok(None);
     }
-    if let Some(exact) = refs.iter().position(|&r| r == bv) {
-        let mut best = intrabc_bv_rate(syntax, leaf, bv, exact)?.map(|b| (exact, b));
-        if exact > 0
-            && let Some(b0) = intrabc_bv_rate(syntax, leaf, bv, 0)?
-            && best.is_none_or(|(_, bb)| b0 < bb)
+    let mut best = None;
+    let mut consider = |drl, best: &mut Option<(usize, Bits)>| -> Result<()> {
+        if let Some(bits) = intrabc_bv_rate(syntax, leaf, bv, drl, refs)?
+            && best.is_none_or(|(_, cost)| bits < cost)
         {
-            best = Some((0, b0));
+            *best = Some((drl, bits));
+        }
+        Ok(())
+    };
+    if let Some(exact) = refs.iter().position(|&r| r == bv) {
+        consider(exact, &mut best)?;
+        if exact > 0 {
+            consider(0, &mut best)?;
         }
         if best.is_some() {
             return Ok(best);
         }
     }
-    let mut order: [(u32, usize); 8] = [(u32::MAX, 0); 8];
-    let n = refs.len().min(order.len());
-    for (i, r) in refs.iter().take(n).enumerate() {
+    let mut order = [(0, 0); IntrabcRefMvs::CAPACITY];
+    let order = &mut order[..refs.len()];
+    for (i, r) in refs.iter().enumerate() {
         order[i] = (approx_bvd_bits(bv, *r) + (i as u32) * 2, i);
     }
-    order[..n].sort_unstable();
-    let mut best: Option<(usize, Bits)> = None;
-    let mut tried = 0u32;
-    for &(_, drl) in order[..n].iter().take(2) {
-        tried |= 1u32 << drl;
-        if let Some(bits) = intrabc_bv_rate(syntax, leaf, bv, drl)?
-            && best.is_none_or(|(_, best_bits)| bits < best_bits)
-        {
-            best = Some((drl, bits));
-        }
+    order.sort_unstable();
+    let (near, rest) = order.split_at(order.len().min(2));
+    for &(_, drl) in near {
+        consider(drl, &mut best)?;
     }
-    if (tried & 1) == 0
-        && let Some(bits) = intrabc_bv_rate(syntax, leaf, bv, 0)?
-        && best.is_none_or(|(_, best_bits)| bits < best_bits)
-    {
-        best = Some((0, bits));
+    if near.iter().all(|&(_, drl)| drl != 0) {
+        consider(0, &mut best)?;
     }
-    if best.is_some() {
-        return Ok(best);
-    }
-    for &(_, drl) in order[..n].iter().skip(2) {
-        if (tried & (1u32 << drl)) != 0 {
-            continue;
-        }
-        if let Some(bits) = intrabc_bv_rate(syntax, leaf, bv, drl)?
-            && best.is_none_or(|(_, best_bits)| bits < best_bits)
-        {
-            best = Some((drl, bits));
+    if best.is_none() {
+        for &(_, drl) in rest {
+            if drl != 0 {
+                consider(drl, &mut best)?;
+            }
         }
     }
     Ok(best)
@@ -1009,11 +986,7 @@ pub(crate) fn approx_bvd_bits(bv: MotionVector, reference: MotionVector) -> u32 
     }
 }
 
-/// Rate-aware IntraBC candidates when `seq_max_bvp_drl_bits_minus_1 > 0`:
-/// selects the `RefMvIdx` of the hash-search vector by exact `intrabc_mode`,
-/// DRL index and BVD syntax rate ([`best_drl_by_rate`]), and also evaluates
-/// every valid reference vector in the BVP DRL stack as a zero-BVD candidate
-/// so zero-BVD hits at `drl > 0` are not missed.
+/// Estimates DRL and BVD costs during vector search, before exact pricing.
 fn approx_bv_rd(mv: [i32; 2], sse: u64, refs: &[MotionVector], lambda: Lambda) -> u128 {
     let min_bvd = refs
         .iter()
@@ -1135,6 +1108,8 @@ fn step_search_drl(
     Some((best_mv, best_sse))
 }
 
+/// Price the hash and step-search vectors with [`best_drl_for_refs`]. Also
+/// try every admissible reference as a zero-BVD candidate.
 #[inline(never)]
 fn intrabc_choices_drl(
     syntax: &mut IntraTileSyntax,
@@ -1156,7 +1131,7 @@ fn intrabc_choices_drl(
     let plane = (luma, stride, height, coder.bit_depth);
     let valid = |[row, col]: [i32; 2]| vectors.valid(MotionVector { row, col });
     let rect = (leaf.col4() * 4, leaf.row4() * 4, w, h);
-    let refs = syntax.intrabc_ref_bvs(leaf)?;
+    let refs = syntax.intrabc_stack(leaf)?;
     let mut hash_cand: Option<(MotionVector, usize)> = None;
     let mut hash_exact = false;
     let mut hash_seed = None;
@@ -1199,7 +1174,7 @@ fn intrabc_choices_drl(
         let Some(sse) = sse else {
             continue;
         };
-        let Some(rate) = intrabc_bv_rate(syntax, leaf, bv, idx)? else {
+        let Some(rate) = intrabc_bv_rate(syntax, leaf, bv, idx, &refs)? else {
             continue;
         };
         let j = RdCost {
@@ -1296,7 +1271,7 @@ pub(crate) fn intrabc_choices(
     #[cfg(test)]
     let [row, col] = quarter_moved([row, col], valid);
     let bv = MotionVector { row, col };
-    let refs = syntax.intrabc_ref_bvs(leaf)?;
+    let refs = syntax.intrabc_stack(leaf)?;
     let distance =
         |r: &MotionVector| (bv.row - r.row).unsigned_abs() + (bv.col - r.col).unsigned_abs();
     let drl = (0..refs.len())

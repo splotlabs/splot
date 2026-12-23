@@ -68,28 +68,26 @@ fn admission_selection_and_drl_reorder_rules() {
     assert_eq!(select_intrabc_ref_mv_from_candidates(&[], frontier_geometry(0, 240), &one, true, DrlReorder::Always, drl(0)), mv(0, -64));
 
     let unsorted = SpatialIntrabcScan { candidates: FixedStack::from_entries([wbv(mv(0, -64), 0), wbv(mv(-512, 0), 1)]), nearest_len: 2, comparisons: 0 };
-    for (mode, idx, expected) in [
-        (DrlReorder::Always, 0, mv(-512, 0)), (DrlReorder::Always, 1, mv(0, -64)),
-        (DrlReorder::Disabled, 0, mv(0, -64)), (DrlReorder::Constraint, 0, mv(0, -64)),
-    ] {
-        assert_eq!(select_intrabc_ref_mv_from_candidates(&[], frontier_geometry(0, 240), &unsorted, false, mode, drl(idx)), expected);
-    }
-
     let tie = SpatialIntrabcScan { candidates: FixedStack::from_entries([wbv(mv(-1024, 0), 1), wbv(mv(-512, 0), 1)]), nearest_len: 2, comparisons: 0 };
     let tail = SpatialIntrabcScan { candidates: FixedStack::from_entries([wbv(mv(0, -64), 0), wbv(mv(-512, 0), 1)]), nearest_len: 1, comparisons: 0 };
-    for (scan, expected) in [(&tie, mv(-1024, 0)), (&tail, mv(0, -64))] {
-        assert_eq!(select_intrabc_ref_mv_from_candidates(&[], frontier_geometry(0, 240), scan, false, DrlReorder::Always, drl(0)), expected);
+    for (scan, mode, idx, expected) in [
+        (&unsorted, DrlReorder::Always, 0, mv(-512, 0)), (&unsorted, DrlReorder::Always, 1, mv(0, -64)),
+        (&unsorted, DrlReorder::Disabled, 0, mv(0, -64)), (&unsorted, DrlReorder::Constraint, 0, mv(0, -64)),
+        (&tie, DrlReorder::Always, 0, mv(-1024, 0)), (&tail, DrlReorder::Always, 0, mv(0, -64)),
+    ] {
+        assert_eq!(select_intrabc_ref_mv_from_candidates(&[], frontier_geometry(0, 240), scan, false, mode, drl(idx)), expected);
     }
 
-    let mut swap = vec![wbv(mv(1, 1), 0), wbv(mv(2, 2), 1)];
-    sort_nearest_max_weight_to_slot0(&mut swap);
-    assert_eq!(swap, [wbv(mv(2, 2), 1), wbv(mv(1, 1), 0)]);
-    let mut equal = vec![wbv(mv(1, 1), 2), wbv(mv(2, 2), 2)];
-    sort_nearest_max_weight_to_slot0(&mut equal);
-    assert_eq!(equal[0], wbv(mv(1, 1), 2));
-    let mut empty: Vec<WeightedBv> = Vec::new();
-    sort_nearest_max_weight_to_slot0(&mut empty);
-    assert!(empty.is_empty());
+    let outside = SpatialIntrabcScan { candidates: FixedStack::from_entries([adj(mv(1, 1)), adj(mv(2, 2)), adj(mv(3, 3)), wbv(mv(4, 4), 2)]), nearest_len: 4, comparisons: 0 };
+    for (scan, mode, expected) in [
+        (unsorted, DrlReorder::Always, [mv(-512, 0), mv(0, -64), mv(-1024, 0), mv(0, -3072)]),
+        (outside, DrlReorder::Constraint, [mv(4, 4), mv(2, 2), mv(3, 3), mv(1, 1)]),
+    ] {
+        for max in 0..=2 {
+            let refs = intrabc_ref_mv_stack(&[], frontier_geometry(0, 240), &scan, false, mode, IntrabcRefSelection::new(max, 0).unwrap());
+            assert_eq!(&*refs, &expected[..max as usize + 2]);
+        }
+    }
 }
 
 #[test]

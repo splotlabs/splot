@@ -94,6 +94,7 @@ pub(crate) type CodedReference = (
         splot_core::types::EmbeddedLayerId,
         splot_core::types::TemporalLayerId,
     ),
+    Option<std::sync::Arc<crate::screen::SourceHashTables>>,
 );
 
 /// The output of a [`FrameCoder`] for one frame.
@@ -126,9 +127,6 @@ pub(crate) struct CodedFrame {
     /// The 8x8 cells the intra leaves of the coded trees cover, which later
     /// frames read from their primary reference; `None` without leaves.
     pub(crate) intra_cells: Option<std::sync::Arc<crate::coded_state::IntraCells>>,
-    /// A key frame whose temporal unit carries a film grain model; the
-    /// frames after it apply grain.
-    pub(crate) film_grain_model: bool,
     /// The block events of the coding, when the decision trace selects them.
     pub(crate) trace: Option<FrameTrace>,
     /// The `GLOBALMV` and `GLOBAL_GLOBALMV` leaves of the coded trees.

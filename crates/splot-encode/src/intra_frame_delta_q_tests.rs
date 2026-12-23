@@ -335,19 +335,24 @@ fn tuned_wavefront_streams_are_thread_count_invariant() {
     });
 }
 
-/// With 256x256 sequence superblocks the key frame takes its superblock
-/// offsets on the 128x128 grid it codes, so the temporal model codes and
-/// decodes to the encoder recon.
+/// In a 256x256 sequence, key and intra-only frames code offsets
+/// and segments on a 128x128 grid (§ 5.18.2).
 #[test]
-fn sb256_sequences_take_key_frame_offsets_on_the_128_grid() {
+fn sb256_sequences_use_the_128_grid_for_intra_frames() {
     let mut config = config(200, 136, BitDepth::Eight, 9, 0);
     config.preset_overrides.extend([
         ("max_block_log2".into(), "8".into()),
         ("sb256_min_height".into(), "64".into()),
     ]);
-    let (units, recon, tools) = tpl_stream(config, 100, 1);
+    let (units, recon, tools) = tpl_stream(config.clone(), 100, 1);
     assert_same_samples(&decode(&units.concat()), &recon, "sb256");
     assert!(tools.iter().any(|t| t[0]), "{tools:?}");
+    config.preset_overrides.extend([
+        ("intra_only".into(), "1".into()),
+        ("segmentation".into(), "1".into()),
+    ]);
+    let (units, recon, _) = tpl_stream(config, 100, 1);
+    assert_same_samples(&decode(&units.concat()), &recon, "intra-only");
 }
 
 /// A frame whose superblock offsets all snap to 0 at the `delta_q_res` step

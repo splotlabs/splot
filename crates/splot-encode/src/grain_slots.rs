@@ -23,13 +23,12 @@ use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, TemporalLayerId};
 use splot_recon::PixelFormat;
 
 use super::{
-    CHROMA_INDEX, GrainInput, GrainModes, ar, estimate_obu, estimate_obu_with_original,
-    estimate_with_original, merged, scaling_at,
+    CHROMA_INDEX, GrainInput, GrainModes, ar, estimate_obu, estimate_with_original, merged,
+    scaling_at,
 };
 use crate::config::Config;
 use crate::error::{Error, Result, coding};
-use crate::frame::SourceFrame;
-use crate::gop::{self, GopFrame, SwitchKind};
+use crate::gop::{self, GopFrame};
 use crate::rate_control::FrameType;
 
 /// Maximum relative RMS difference between two models' effective scaling
@@ -77,7 +76,7 @@ pub(crate) struct GrainSession {
     xlayer: ExtendedLayerId,
     update: bool,
     active: bool,
-    prepared_key: Option<(bool, Vec<u8>)>,
+    key_obu: Option<Vec<u8>>,
     slots: GrainSlotTable,
     wave_frames: Vec<(u64, Option<u8>, Vec<u8>)>,
     wave_sefs: VecDeque<(Option<u8>, Vec<u8>)>,
@@ -91,7 +90,7 @@ impl GrainSession {
             xlayer: ExtendedLayerId::from_bits(config.extended_layer),
             update: config.film_grain_update,
             active: false,
-            prepared_key: None,
+            key_obu: None,
             slots: GrainSlotTable::default(),
             wave_frames: Vec::new(),
             wave_sefs: VecDeque::new(),
@@ -111,9 +110,8 @@ impl GrainSession {
 
     /// Records whether the last committed key frame emitted a grain model
     /// (used when per-frame slot updates are off).
-    pub(crate) fn commit_key(&mut self, active: bool) {
-        self.active = active;
-        self.prepared_key = None;
+    pub(crate) fn commit_key(&mut self) {
+        self.active = self.key_obu.as_ref().is_some_and(|obu| !obu.is_empty());
     }
 
     /// Prepares film grain state for coded frame `plan` from `input` before its
@@ -129,7 +127,7 @@ impl GrainSession {
     ) -> Result<()> {
         if !self.update {
             if plan.frame_type == FrameType::Key {
-                self.prepared_key = Some(estimate_obu_with_original(
+                self.key_obu = Some(estimate_obu(
                     input,
                     chroma,
                     chroma_idc,
@@ -139,7 +137,7 @@ impl GrainSession {
             }
             return Ok(());
         }
-        if plan.frame_type == FrameType::Key || plan.switch == Some(SwitchKind::Ras) {
+        if plan.is_random_access() {
             self.slots.reset();
         }
         if !(plan.show_frame || plan.implicit_output) {
@@ -185,16 +183,10 @@ impl GrainSession {
     /// Returns `(film_grain_config, obu_bytes)` for coded frame `plan`.
     #[cold]
     #[inline(never)]
-    pub(crate) fn frame_grain(
-        &self,
-        source: &SourceFrame,
-        plan: &GopFrame,
-        chroma: PixelFormat,
-        chroma_idc: ChromaFormatIdc,
-    ) -> Result<(Option<FrameFilmGrain>, Vec<u8>)> {
+    pub(crate) fn frame_grain(&self, plan: &GopFrame) -> Result<(Option<FrameFilmGrain>, &[u8])> {
         if self.update {
             if !(plan.show_frame || plan.implicit_output) {
-                return Ok((None, Vec::new()));
+                return Ok((None, &[]));
             }
             let Some((_, fgm_id, obu)) = self
                 .wave_frames
@@ -207,15 +199,15 @@ impl GrainSession {
             };
             let grain =
                 fgm_id.map(|id| FrameFilmGrain::new(id, gop::coded_grain_seed(plan.frame_index)));
-            return Ok((grain, obu.clone()));
+            return Ok((grain, obu));
         }
-        let (grain_on, obu) = if plan.frame_type == FrameType::Key {
-            match &self.prepared_key {
-                Some(prepared) => prepared.clone(),
-                None => estimate_obu(source, chroma, chroma_idc, self.modes, self.xlayer)?,
-            }
+        let (grain_on, obu) = if plan.is_random_access() {
+            let model = self.key_obu.as_deref().ok_or(Error::Unsupported {
+                what: "a random access point without a prepared grain model",
+            })?;
+            (!model.is_empty(), model)
         } else {
-            (self.active, Vec::new())
+            (self.active, &[][..])
         };
         let grain = (grain_on && (plan.show_frame || plan.implicit_output))
             .then(|| FrameFilmGrain::new(0, gop::coded_grain_seed(plan.frame_index)));
