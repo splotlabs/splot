@@ -271,33 +271,25 @@ mod tests {
         fn check_blend<T: AtlasSample>(be: SimdBackend, mask: u16, ad: u8) {
             let amax = 1u32 << ad;
             let mut rng = 0x75ed_c04au32;
-            let mut mk = |pat: u8, off: usize, lim: u16| -> Vec<u16> {
-                (0..33)
-                    .map(|i| match pat {
+            for pat in 0..4 {
+                let mut row = |off: usize, lim: u16| {
+                    core::array::from_fn::<_, 33, _>(|i| match pat {
                         0 => 0,
                         1 => lim,
-                        2 => lim * u16::from((i + off) % 2 == 1),
+                        2 => [0, lim][(i + off) & 1],
                         _ => {
                             rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                             (rng >> 16) as u16 & lim
                         }
                     })
-                    .collect()
-            };
-            for pat in 0..4u8 {
-                let to_t = |v: Vec<u16>| {
-                    v.into_iter()
-                        .map(|s| T::try_from_u16(s).unwrap())
-                        .collect::<Vec<_>>()
                 };
-                let (init, tex, alpha) = (
-                    to_t(mk(pat, 0, mask)),
-                    to_t(mk(pat, 1, mask)),
-                    mk(pat, 0, amax as u16 - 1),
-                );
-                let bytes: Vec<u8> = alpha.iter().map(|&v| v as u8).collect();
+                let sample = |s| T::try_from_u16(s).unwrap();
+                let init = row(0, mask).map(sample);
+                let tex = row(1, mask).map(sample);
+                let alpha = row(0, amax as u16 - 1);
+                let bytes = alpha.map(|a| a as u8);
                 for len in 0..=33 {
-                    let mut out = init.clone();
+                    let mut out = init;
                     let row = if ad == 8 {
                         AtlasAlphaRow::Eight(&bytes[..len])
                     } else {
