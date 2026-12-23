@@ -731,14 +731,9 @@ impl IntraFrameCoder {
         plan: &GopFrame,
         source: &SourceFrame,
     ) -> (usize, usize, usize) {
-        let sb = match self
-            .sequence
-            .frame_sb_size(plan.frame_type == FrameType::Key)
-        {
-            SuperblockSize::Block64x64 => 64,
-            SuperblockSize::Block128x128 => 128,
-            SuperblockSize::Block256x256 => 256,
-        };
+        let intra = plan.frame_type == FrameType::Key || plan.intra_only;
+        let sb_size = self.sequence.frame_sb_size(intra);
+        let sb = 4 * splot_core::tile::num_4x4_blocks_wide(sb_size) as usize;
         let size = source.plane_sizes()[0];
         (size.width().div_ceil(sb), size.height().div_ceil(sb), sb)
     }
