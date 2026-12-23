@@ -3,12 +3,12 @@
 
 use splot_recon::ReconSample;
 
-use super::super::{bytes, colours, motion, samples};
+use super::super::{bytes, motion, samples};
 use super::*;
 
 pub(super) fn register(depth: BitDepth, source: &[u16], prediction: &[u16]) {
     compound_terms(depth, source, prediction);
-    palette(depth, source, prediction);
+    palette(depth, source);
     hashes(depth, source);
     cfl_selection(depth);
     motion_cases(depth, source, prediction);
@@ -75,7 +75,7 @@ fn block_colours<T: ReconSample>(depth: BitDepth, name: &str, values: &[T]) {
         .block_colours(black_box(values), 8));
 }
 
-fn palette(depth: BitDepth, source: &[u16], prediction: &[u16]) {
+fn palette(depth: BitDepth, source: &[u16]) {
     let four = source[..64]
         .iter()
         .map(|x| (x % 4) * 63)
@@ -95,8 +95,6 @@ fn palette(depth: BitDepth, source: &[u16], prediction: &[u16]) {
         }
     }
     let max = depth.max_sample();
-    nearest(depth, "", &source[..256], &prediction[..8]);
-    nearest(depth, "/17", &source[..17], &prediction[..8]);
     nearest(depth, "/duplicate/17", &source[..17], &[0, 0, max, max]);
     nearest(depth, "/2", &source[..2], &[0, max]);
     for count in [2, 4, 8] {
@@ -135,7 +133,9 @@ fn nearest(depth: BitDepth, suffix: &str, values: &[u16], palette: &[u16]) {
             )
         },
     );
-    colours::register_nearest(&case, values, palette, initial);
+    pair!(case, "encoder-palette-midpoints", initial, |kernel, dst| {
+        kernel.nearest_colours(black_box(values), black_box(palette), &mut dst[..n]);
+    });
 }
 
 fn hashes(depth: BitDepth, source: &[u16]) {
