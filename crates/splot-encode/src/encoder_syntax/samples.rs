@@ -19,7 +19,7 @@ pub(crate) use compound::{CompoundBound, CompoundQuery};
 pub(crate) use fast_intra::FastIntraBlock;
 pub(super) use reconstruct::LeafContext;
 pub(super) use references::Lists;
-pub(super) use saved::SavedSamples;
+pub(crate) use saved::SavedSamples;
 pub(crate) use source::LumaRect;
 
 use std::hash::{Hash, Hasher};

@@ -9,7 +9,7 @@ use super::{CodedSample, EncoderSyntaxError, LumaRect, Result, TileSamples, rule
 
 /// The samples of one rectangle of each plane, in plane order.
 #[derive(Default, PartialEq)]
-pub(in crate::encoder_syntax) struct SavedSamples<T = CodedSample> {
+pub(crate) struct SavedSamples<T = CodedSample> {
     rects: Vec<(PlaneId, PlaneRect)>,
     data: Vec<T>,
 }
