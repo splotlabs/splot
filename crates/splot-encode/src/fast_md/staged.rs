@@ -205,7 +205,6 @@ pub(crate) fn choose_leaf_shortlist(
     lambda: Lambda,
     inputs: &FastMdInputs<'_>,
     leaf: &LeafBlock,
-    samples: &mut Vec<u16>,
 ) -> crate::tile_writer::Result<([LeafChoice; 4], usize)> {
     let (w, h) = leaf.dimensions()?;
     let rect = (leaf.col4() * 4, leaf.row4() * 4, w, h);
@@ -214,10 +213,10 @@ pub(crate) fn choose_leaf_shortlist(
         && (inputs.preset.large_inter || w.max(h) <= 64);
 
     if inter_ok && let Some(motion) = inputs.motion {
-        return inter_shortlist(syntax, coder, lambda, inputs, leaf, rect, motion, samples);
+        return inter_shortlist(syntax, coder, lambda, inputs, leaf, rect, motion);
     }
 
-    let (choice, _) = choose_intra_leaf(syntax, coder, lambda, inputs, leaf, samples, None)?;
+    let (choice, _) = choose_intra_leaf(syntax, coder, lambda, inputs, leaf, None)?;
     Ok(single_list(choice))
 }
 
@@ -264,7 +263,6 @@ fn inter_shortlist(
     leaf: &LeafBlock,
     rect: (usize, usize, usize, usize),
     motion: &MotionSearch,
-    samples: &mut Vec<u16>,
 ) -> crate::tile_writer::Result<([LeafChoice; 4], usize)> {
     let fast_me = inputs.preset.fast_me.at(inputs.context);
     let estimate_res = inputs.preset.estimate_residual.at(inputs.context);
@@ -766,7 +764,7 @@ fn inter_shortlist(
             inputs,
             leaf,
             slots.best_inter().map_or(u64::MAX, |b| b.satd),
-        )
+        )?
     {
         let ibc_cost = ibc_sse.saturating_add(rate_scale * motion.bits_cost(Bits::whole(8)));
         Slots::update(
@@ -785,15 +783,8 @@ fn inter_shortlist(
     let can_intra = !skip_intra && syntax.intra_allowed(leaf);
     let intra_satd_floor = area.saturating_mul(if estimate_res { 3 } else { 2 });
     if can_intra && slots.best_inter().is_none_or(|b| b.satd > intra_satd_floor) {
-        let (mut intra_choice, _, mut intra_satd) = score_intra_modes(
-            syntax,
-            coder,
-            lambda,
-            leaf,
-            &INTER_INTRA_MODES,
-            false,
-            samples,
-        )?;
+        let (mut intra_choice, _, mut intra_satd) =
+            score_intra_modes(syntax, lambda, leaf, &INTER_INTRA_MODES, false)?;
         let best_inter_satd = slots.best_inter().map_or(u64::MAX, |b| b.satd);
         if fast_me == 0
             && !estimate_res
@@ -801,7 +792,7 @@ fn inter_shortlist(
             && intra_satd * 4 <= best_inter_satd.saturating_mul(5)
         {
             let (full_choice, _, full_satd) =
-                score_intra_modes(syntax, coder, lambda, leaf, &INTRA_MODES_L1, true, samples)?;
+                score_intra_modes(syntax, lambda, leaf, &INTRA_MODES_L1, true)?;
             if full_satd < intra_satd {
                 intra_choice = full_choice;
                 intra_satd = full_satd;
@@ -823,15 +814,8 @@ fn inter_shortlist(
             }
         }
         if screen_tools
-            && let Some(screen_satd) = maybe_pick_screen_intra(
-                syntax,
-                coder,
-                inputs,
-                leaf,
-                samples,
-                intra_satd,
-                &mut intra_choice,
-            )?
+            && let Some(screen_satd) =
+                maybe_pick_screen_intra(syntax, coder, inputs, leaf, intra_satd, &mut intra_choice)?
         {
             intra_satd = screen_satd;
         }

@@ -4,11 +4,10 @@
 //! Luma palette search: the most frequent values of a leaf, refined by one
 //! k-means step, and the color map of a palette leaf.
 
-use crate::encoder_syntax::{LeafBlock, PALETTE_COLORS, Palette};
-use crate::intra_frame::PaddedSource;
+use crate::encoder_syntax::{LeafBlock, LumaRect, PALETTE_COLORS, Palette, TileSamples};
 use crate::kernels::kernels;
 use crate::mode_decision::leaf_rect;
-use crate::tile_writer::{Result, TileWriterError};
+use crate::tile_writer::Result;
 use splot_recon::BitDepth;
 
 /// Buffers reused across palette leaves.
@@ -41,11 +40,11 @@ impl PaletteSearch {
     /// high-bit-depth anti-aliasing exceeds 64 exact levels).
     pub(crate) fn count_for_depth(
         &mut self,
-        source: &PaddedSource,
+        samples: &TileSamples,
         leaf: &LeafBlock,
         bit_depth: BitDepth,
     ) -> Result<usize> {
-        let exact = self.count(source, leaf)?;
+        let exact = self.count(samples, leaf)?;
         let shift = u32::from(bit_depth.bits()).saturating_sub(8);
         if shift == 0 || exact <= 64 {
             return Ok(exact);
@@ -62,17 +61,13 @@ impl PaletteSearch {
 
     /// Reads the luma source of `leaf` and counts its values; returns the
     /// number of distinct values.
-    pub(crate) fn count(&mut self, source: &PaddedSource, leaf: &LeafBlock) -> Result<usize> {
-        self.count_rect(source, leaf_rect(leaf)?)
+    pub(crate) fn count(&mut self, samples: &TileSamples, leaf: &LeafBlock) -> Result<usize> {
+        self.count_rect(samples, leaf_rect(leaf)?)
     }
 
     /// [`Self::count`] of the luma rectangle `rect`.
-    pub(crate) fn count_rect(
-        &mut self,
-        source: &PaddedSource,
-        rect: (usize, usize, usize, usize),
-    ) -> Result<usize> {
-        self.read(source, rect)?;
+    pub(crate) fn count_rect(&mut self, samples: &TileSamples, rect: LumaRect) -> Result<usize> {
+        samples.luma_values(rect, &mut self.block)?;
         for (_, value) in self.runs.drain(..) {
             self.counts[usize::from(value)] = 0;
         }
@@ -180,11 +175,11 @@ impl PaletteSearch {
     /// nearest color of each sample.
     pub(crate) fn map(
         &mut self,
-        source: &PaddedSource,
+        samples: &TileSamples,
         leaf: &LeafBlock,
         palette: &Palette,
     ) -> Result<&[u8]> {
-        self.read(source, leaf_rect(leaf)?)?;
+        samples.luma_values(leaf_rect(leaf)?, &mut self.block)?;
         Ok(self.map_counted(palette))
     }
 
@@ -201,21 +196,14 @@ impl PaletteSearch {
         &self.runs
     }
 
-    /// Copies the luma source of the rectangle into `self.block`.
-    fn read(
-        &mut self,
-        source: &PaddedSource,
-        (x, y, w, h): (usize, usize, usize, usize),
-    ) -> Result<()> {
-        let (luma, stride, ..) = source.luma();
-        self.block.clear();
-        for row in y..y + h {
-            let samples = luma
-                .get(row * stride + x..row * stride + x + w)
-                .ok_or(TileWriterError::Shape("palette leaf outside the source"))?;
-            self.block.extend_from_slice(samples);
-        }
-        Ok(())
+    /// The sum of absolute differences between the block that [`Self::count`]
+    /// read and the colors of `palette` nearest its samples.
+    pub(crate) fn sad(&self, palette: &Palette) -> u64 {
+        let distance = |value| u64::from(nearest(palette.colors(), value).1);
+        let values = self.runs.iter();
+        values
+            .map(|&(count, value)| u64::from(count) * distance(value))
+            .sum()
     }
 }
 

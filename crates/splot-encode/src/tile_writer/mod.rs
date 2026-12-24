@@ -948,7 +948,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         }
         if let Some(palette) = &modes.palette {
             self.syntax
-                .set_palette_map(coder.palette_map(leaf, palette)?);
+                .set_palette_map(coder.palette_map(&self.syntax.samples, leaf, palette)?);
         }
         if self.syntax.dpcm_allowed() {
             self.syntax.set_leaf_dpcm(dpcm);

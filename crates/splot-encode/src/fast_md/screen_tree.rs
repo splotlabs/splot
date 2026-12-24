@@ -10,9 +10,9 @@ use super::first_pass::{
     FirstPass, LEVEL_COST, LEVEL_DISTORTION, MAX_SIDE, Pass, coefficient_unit, sample_unit,
 };
 use super::*;
-use crate::encoder_syntax::PALETTE_COLORS;
+use crate::encoder_syntax::{LumaRect, PALETTE_COLORS};
 use crate::intrabc::BvSearch;
-use crate::padded_source::PaddedSource;
+use crate::motion_search::WholeVector;
 use crate::palette::nearest;
 
 /// The rate of `NONE` or of one halving in 1/256 bit. This and the next two are
@@ -57,7 +57,9 @@ const SINGLE_PASS_PALETTES: Palettes = Palettes {
     values: 32,
     side: 16,
 };
-type Rect = (usize, usize, usize, usize);
+/// The vector of a block that does not move, in the first reference.
+const STILL: WholeVector = (0, (0, 0));
+
 type Costed<T> = core::result::Result<T, TileWriterError>;
 
 /// The palettes that the pass prices.
@@ -87,7 +89,7 @@ pub(crate) struct ScreenTree {
 impl ScreenTree {
     /// The slot of a block: the places of its columns and of its rows in the
     /// binary trees over 64 samples.
-    fn slot(&self, (x, y, w, h): Rect) -> usize {
+    fn slot(&self, (x, y, w, h): LumaRect) -> usize {
         (MAX_SIDE + y - self.origin.1) / h * 32 + (MAX_SIDE + x - self.origin.0) / w
     }
 
@@ -113,7 +115,7 @@ impl ScreenTree {
         let origin = (root.col4() * 4, root.row4() * 4);
         let motion = motion.filter(|motion| {
             let corner = (origin.0, origin.1, 8, 8);
-            syntax.inter_frame() && motion.samples_at(0, (0, 0), corner).is_some()
+            syntax.inter_frame() && motion.readable(STILL, corner).is_some()
         });
         if coder.lossless
             || !(preset.palette || preset.fsc)
@@ -135,12 +137,11 @@ impl ScreenTree {
             None if single_pass => INTRA_SCREEN_LAMBDA_PCT,
             None => 100,
         };
+        let lambda = coder.lambda.with_scale_pct(lambda_pct);
         let mut search = Search {
-            pass: Pass::new(buffers, syntax, coder, (preset, context)),
-            source: coder.source,
+            pass: Pass::new(buffers, syntax, lambda, (preset, context)),
             motion,
             levels: LevelPrice::new(lambda_pct),
-            syntax,
             copies: coder.intrabc,
             palettes: preset.palette.then_some(palettes),
             tree: ScreenTree {
@@ -148,7 +149,6 @@ impl ScreenTree {
                 nodes: vec![None; 1024],
             },
         };
-        search.pass.lambda = coder.lambda.with_scale_pct(lambda_pct);
         search.luma((origin.0, origin.1, MAX_SIDE, MAX_SIDE))?;
         Ok(Some(search.tree))
     }
@@ -156,18 +156,16 @@ impl ScreenTree {
 
 struct Search<'a> {
     pass: Pass<'a>,
-    source: &'a PaddedSource,
     /// Reference 0 and the vectors of an inter frame.
     motion: Option<&'a MotionSearch>,
     levels: LevelPrice,
-    syntax: &'a mut IntraTileSyntax,
     copies: Option<&'a BvSearch>,
     palettes: Option<&'static Palettes>,
     tree: ScreenTree,
 }
 
 /// The halves of `(x, y, w, h)` under `partition`.
-fn halves((x, y, w, h): Rect, partition: Partition) -> [Rect; 2] {
+fn halves((x, y, w, h): LumaRect, partition: Partition) -> [LumaRect; 2] {
     match partition {
         Partition::Horz => [(x, y, w, h / 2), (x, y + h / 2, w, h / 2)],
         _ => [(x, y, w / 2, h), (x + w / 2, y, w / 2, h)],
@@ -175,12 +173,12 @@ fn halves((x, y, w, h): Rect, partition: Partition) -> [Rect; 2] {
 }
 
 impl Search<'_> {
-    fn outside(&self, (x, y, ..): Rect) -> bool {
+    fn outside(&self, (x, y, ..): LumaRect) -> bool {
         x >= self.pass.frame.0 || y >= self.pass.frame.1
     }
 
     /// The cost of the cheapest luma tree of `rect`.
-    fn luma(&mut self, rect: Rect) -> Costed<f32> {
+    fn luma(&mut self, rect: LumaRect) -> Costed<f32> {
         if self.outside(rect) {
             return Ok(0.0);
         }
@@ -228,7 +226,7 @@ impl Search<'_> {
     /// Makes the quadrants of the square `rect` its partition when they cost less
     /// than `best`: halves of halves, and first the cut that a right frame edge
     /// implies. Rectangles gave up to 2.3 times the work of the squares.
-    fn quadrants(&mut self, rect: Rect, best: &mut Node) -> Costed<()> {
+    fn quadrants(&mut self, rect: LumaRect, best: &mut Node) -> Costed<()> {
         let (x, y, w, h) = rect;
         let half = w / 2;
         if half < self.pass.min_side {
@@ -261,23 +259,23 @@ impl Search<'_> {
     /// The cost of `rect` as one leaf of an inter frame, and whether a vector
     /// predicts it so well that no partition can win. The vectors are those that
     /// the leaf search tries: zero, the best of the lookahead, and an exact match.
-    fn inter_leaf(&mut self, rect: Rect, motion: &MotionSearch) -> Costed<(f32, bool)> {
+    fn inter_leaf(&mut self, rect: LumaRect, motion: &MotionSearch) -> Costed<(f32, bool)> {
         let mut best = f32::MAX;
-        if let Some(zero) = motion.samples_at(0, (0, 0), rect) {
-            let (cost, exact) = self.residual(rect, Some(zero))?;
+        if let Some(zero) = motion.readable(STILL, rect) {
+            let (cost, exact) = self.residual(rect, Some((motion, zero)))?;
             best = cost + ZERO_COST;
             if exact {
                 return Ok((best, true));
             }
         }
-        if let Some(moved) = motion.open_loop_prediction(rect) {
-            best = best.min(MOVED_COST + self.residual(rect, Some(moved))?.0);
+        if let Some(moved) = motion.open_loop_vector(rect) {
+            best = best.min(MOVED_COST + self.residual(rect, Some((motion, moved)))?.0);
         }
         if best > MOVED_COST + PARTITION_COST
             && let Some((vector, ..)) = motion.hash_search_cost(0, rect, MotionVector::default())
-            && let Some(moved) = motion.samples_at(0, vector, rect)
+            && let Some(moved) = motion.readable((0, vector), rect)
         {
-            let (cost, exact) = self.residual(rect, Some(moved))?;
+            let (cost, exact) = self.residual(rect, Some((motion, moved)))?;
             best = best.min(MOVED_COST + cost);
             if exact {
                 return Ok((best, true));
@@ -288,16 +286,18 @@ impl Search<'_> {
 
     /// The cost of `rect` as one luma leaf. A 64x64 leaf codes no copy
     /// (§ 5.20.5.3).
-    fn leaf(&mut self, rect: Rect) -> Costed<f32> {
+    fn leaf(&mut self, rect: LumaRect) -> Costed<f32> {
         let intra = INTRA_COST + self.residual(rect, None)?.0;
         if intra <= COPY_COST {
             return Ok(intra);
         }
-        let (syntax, (luma, stride)) = (&*self.syntax, self.pass.source);
+        let syntax = &*self.pass.syntax;
         let reach = |mv| syntax.copy_in_reach(rect, mv);
-        let copied = |copies: &BvSearch| copies.has_exact_copy((luma, stride), rect, reach);
         let (short, long) = (rect.2.min(rect.3), rect.2.max(rect.3));
-        if short < MAX_SIDE && self.copies.is_some_and(copied) {
+        if short < MAX_SIDE
+            && let Some(copies) = self.copies
+            && syntax.samples.bv_has_exact_copy(copies, rect, reach)?
+        {
             return Ok(COPY_COST);
         }
         let fits = |palettes: &&Palettes| short >= 8 && long <= palettes.side;
@@ -309,10 +309,10 @@ impl Search<'_> {
 
     /// The cost of `rect` as a palette leaf, or `limit` when that is lower. A
     /// palette is priced only when it can win at the rate of a smaller one.
-    fn palette(&mut self, rect: Rect, limit: f32, palettes: &Palettes) -> Costed<f32> {
+    fn palette(&mut self, rect: LumaRect, limit: f32, palettes: &Palettes) -> Costed<f32> {
         let unit = sample_unit(self.pass.lambda);
         let search = &mut self.pass.buffers.palette;
-        let distinct = search.count_rect(self.source, rect)?;
+        let distinct = search.count_rect(&self.pass.syntax.samples, rect)?;
         if !(2..=palettes.values).contains(&distinct) {
             return Ok(limit);
         }
@@ -335,7 +335,10 @@ impl Search<'_> {
                 .sum();
             if loss + rate < best {
                 let map = search.map_counted(&palette);
-                let bits = self.syntax.palette_rate(&palette, map, (rect.2, rect.3))?;
+                let bits = self
+                    .pass
+                    .syntax
+                    .palette_rate(&palette, map, (rect.2, rect.3))?;
                 rate = bits.0 as f32;
                 best = best.min(loss + rate);
             }
@@ -343,18 +346,22 @@ impl Search<'_> {
         Ok(best)
     }
 
-    /// The cost of the residual of `rect` against `prediction`, or against its
-    /// neighbours, with one transform or with none, whichever is lower, and
-    /// whether the transform against `prediction` keeps nothing of it: then
-    /// smaller blocks have little to add. A whole superblock must also be cheap,
-    /// because its transform can drop a small area of new text.
-    fn residual(&mut self, rect: Rect, prediction: Option<(&[u16], usize)>) -> Costed<(f32, bool)> {
+    /// The cost of the residual of `rect` at `vector`, or against its neighbours,
+    /// with one transform or with none, whichever is lower, and whether the
+    /// transform at `vector` keeps nothing of it: then smaller blocks have little
+    /// to add. A whole superblock must also be cheap, because its transform can
+    /// drop a small area of new text.
+    fn residual(
+        &mut self,
+        rect: LumaRect,
+        vector: Option<(&MotionSearch, WholeVector)>,
+    ) -> Costed<(f32, bool)> {
         let (lambda, levels) = (self.pass.lambda, self.levels);
         let price = |coeffs: &[i32], size| levels.sums(coeffs, coefficient_unit(lambda, size));
-        let cost = self.pass.residual_cost(rect, prediction, price)?;
+        let cost = self.pass.residual_cost(rect, vector, price)?;
         let superblock = rect.2.max(rect.3) == MAX_SIDE;
-        if cost == 0.0 || (superblock && prediction.is_none()) {
-            return Ok((cost, prediction.is_some()));
+        if cost == 0.0 || (superblock && vector.is_none()) {
+            return Ok((cost, vector.is_some()));
         }
         let residual = &self.pass.buffers.residual[..rect.2 * rect.3];
         let [level, energy] = levels.sums(residual, sample_unit(lambda));
@@ -447,8 +454,13 @@ mod tests {
         let padded = PaddedSource::for_tile(&source, config.chroma, writer.syntax());
         writer.syntax_mut().samples.set_source(padded.clone());
         let lambda = Lambda::from_qindex(100, config.bit_depth).unwrap();
-        let mut residual =
-            SourceResidualCoder::new(&padded, 100, config.bit_depth, presets.0, lambda);
+        let mut residual = SourceResidualCoder::new(
+            padded.subsampling(),
+            100,
+            config.bit_depth,
+            presets.0,
+            lambda,
+        );
         let (luma, stride, width, height) = padded.luma();
         let copies = BvSearch::new(luma, stride, (width, height), SIDE);
         residual.intrabc = Some(&copies);

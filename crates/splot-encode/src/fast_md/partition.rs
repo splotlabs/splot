@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use super::screen_tree::ScreenTree;
+use crate::encoder_syntax::TileSamples;
 use crate::hme::FrameMotion;
 use crate::intrabc::BvSearch;
 use crate::preset::{PresetContext, PresetParams};
@@ -155,11 +156,11 @@ impl FastSplitMask {
 pub(super) fn select_fast_levels(
     fast_md_level: u8,
     open_loop: Option<&[Option<Arc<FrameMotion>>]>,
-    ((luma, stride, ..), copies): ((&[u16], usize, usize, usize), Option<&BvSearch>),
+    source: (&TileSamples, Option<&BvSearch>),
     rect: Option<(usize, usize, usize)>,
     (lambda, depth): (Lambda, u32),
     (preset, context): (&PresetParams, PresetContext),
-) -> FastLevels {
+) -> crate::encoder_syntax::Result<FastLevels> {
     if fast_md_level >= 2
         && let Some(fields) = open_loop
         && let Some((left, top, side)) = rect
@@ -172,18 +173,11 @@ pub(super) fn select_fast_levels(
             (preset, context),
         )
     {
-        return FastLevels::Mask(mask);
+        return Ok(FastLevels::Mask(mask));
     }
-    match select_first_pass_levels(
-        open_loop,
-        ((luma, stride), copies),
-        rect,
-        (lambda, depth),
-        (preset, context),
-    ) {
-        Some(levels) => FastLevels::Full(levels),
-        None => FastLevels::None,
-    }
+    let levels =
+        select_first_pass_levels(open_loop, source, rect, (lambda, depth), (preset, context))?;
+    Ok(levels.map_or(FastLevels::None, FastLevels::Full))
 }
 
 fn fast_first_pass_levels(

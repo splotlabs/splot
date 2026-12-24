@@ -6,10 +6,15 @@
 //! The decoder's kernels write every prediction into the reconstruction, so a
 //! [`TransformBlock`] names it there and the block operations read it in place.
 
+mod block_copy;
 mod compound;
+mod fast_intra;
 mod inter;
+mod source;
 
 pub(crate) use compound::{CompoundBound, CompoundQuery};
+pub(crate) use fast_intra::FastIntraBlock;
+pub(crate) use source::LumaRect;
 
 use std::hash::{Hash as _, Hasher};
 use std::sync::Arc;
@@ -43,6 +48,8 @@ pub(crate) struct TileSamples {
     pub(super) backend: SimdBackend,
     /// The extended copy of a block that crosses the frame storage.
     clip: Vec<u16>,
+    /// A prediction that the frame does not keep.
+    trial: Vec<u16>,
     compound: compound::CompoundScratch,
     /// `None` in a tile that measures nothing: a replay or a bridge frame.
     source: Option<Arc<PaddedSource>>,
@@ -76,14 +83,36 @@ impl TileSamples {
             scratch: GeneralIntraReconScratch::default(),
             backend,
             clip: Vec::new(),
+            trial: Vec::new(),
             compound: compound::CompoundScratch::default(),
             source: None,
         })
     }
 
+    /// A monochrome tile that measures against the luma `plane`, `width`
+    /// samples wide.
+    #[cfg(test)]
+    pub(crate) fn with_luma(plane: &[u16], width: usize, bit_depth: BitDepth) -> Self {
+        let height = plane.len() / width;
+        let mut config = crate::Config::new(width as u32, height as u32);
+        (config.chroma, config.bit_depth) = (PixelFormat::Monochrome, bit_depth);
+        let planes = [plane.to_vec(), Vec::new(), Vec::new()];
+        let frame = crate::SourceFrame::new(&config, 0, planes).unwrap();
+        let (chroma, backend) = (ChromaFormatIdc::Monochrome, crate::test_simd_backend());
+        let mut samples = Self::new((width, height), chroma, bit_depth, backend).unwrap();
+        let padded = PaddedSource::new(&frame, config.chroma, width, height);
+        samples.set_source(Arc::new(padded));
+        samples
+    }
+
     /// Measures the following blocks against `source`.
     pub(crate) fn set_source(&mut self, source: Arc<PaddedSource>) {
         self.source = Some(source);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn source(&self) -> &PaddedSource {
+        self.source.as_deref().unwrap()
     }
 
     /// The squared error of `tx` over the visible samples.
@@ -106,11 +135,7 @@ impl TileSamples {
     pub(crate) fn block_residual(&mut self, tx: &TransformBlock, out: &mut Vec<i32>) -> Result<()> {
         let ((source, source_stride), size, _) = shown(self.source.as_deref(), tx)?;
         let (samples, stride) = extended(&self.workspace, &mut self.clip, tx, size)?;
-        let len = size.0 * size.1;
-        if out.len() < len {
-            out.resize(len, 0);
-        }
-        let out = &mut out[..len];
+        let out = front(out, size.0 * size.1);
         kernels().residual(source, source_stride, samples, stride, dims(size)?, out);
         Ok(())
     }
@@ -174,6 +199,14 @@ fn shown<'a>(
     let (source, size) = (source.ok_or(NO_SOURCE)?, extent(tx)?);
     let visible = source.visible_part(tx, size).ok_or(NO_PLANE)?;
     Ok((source.at(tx), size, visible))
+}
+
+/// The first `len` entries of `buffer`, which only grows.
+fn front<T: Clone + Default>(buffer: &mut Vec<T>, len: usize) -> &mut [T] {
+    if buffer.len() < len {
+        buffer.resize(len, T::default());
+    }
+    &mut buffer[..len]
 }
 
 /// The width and height of `tx`.

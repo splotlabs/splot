@@ -922,7 +922,8 @@ fn superblock_search_is_deterministic_and_rolls_back() {
             KeyFrameTileWriter::new(&frame.sequence, &core, &refs_for(&frame.sequence), 0).unwrap();
         let padded = install_source(writer.syntax_mut(), &source, frame.chroma);
         let lambda = Lambda::from_qindex(90, config.bit_depth).unwrap();
-        let mut coder = SourceResidualCoder::new(&padded, 90, config.bit_depth, params, lambda);
+        let mut coder =
+            SourceResidualCoder::new(padded.subsampling(), 90, config.bit_depth, params, lambda);
         let mut search = |coder: &mut SourceResidualCoder<'_>| {
             writer
                 .search_superblock(|syntax, root| {
@@ -1660,8 +1661,13 @@ fn inter_stream_of(
     let source = frame(config, 1);
     let padded = install_source(writer.syntax_mut(), &source, coder.chroma);
     let lambda = Lambda::from_qindex(qindex, config.bit_depth).unwrap();
-    let mut residual =
-        SourceResidualCoder::new(&padded, qindex, config.bit_depth, &coder.preset, lambda);
+    let mut residual = SourceResidualCoder::new(
+        padded.subsampling(),
+        qindex,
+        config.bit_depth,
+        &coder.preset,
+        lambda,
+    );
     residual.context = coder.preset_context(&plan, qindex);
     let mut rng = Rng(seed);
     let mut coverage = [0; COVERAGE_SLOTS];
@@ -1798,10 +1804,11 @@ struct ToolCount<'a, 'b>(&'a mut SourceResidualCoder<'b>, [usize; 2]);
 impl ResidualCoder for ToolCount<'_, '_> {
     fn palette_map(
         &mut self,
+        samples: &crate::encoder_syntax::TileSamples,
         leaf: &crate::encoder_syntax::LeafBlock,
         palette: &crate::encoder_syntax::Palette,
     ) -> core::result::Result<&[u8], TileWriterError> {
-        self.0.palette_map(leaf, palette)
+        self.0.palette_map(samples, leaf, palette)
     }
 
     fn code(
@@ -1877,8 +1884,13 @@ fn search_frame_at(
         Vec::new(),
     )
     .unwrap();
-    let mut residual =
-        SourceResidualCoder::new(&padded, u32::from(qindex), bit_depth, &coder.preset, lambda);
+    let mut residual = SourceResidualCoder::new(
+        padded.subsampling(),
+        u32::from(qindex),
+        bit_depth,
+        &coder.preset,
+        lambda,
+    );
     residual.context = coder.preset_context(plan, u32::from(qindex));
     let (luma, stride, width, height) = padded.luma();
     let bv_search = crate::intrabc::BvSearch::new(

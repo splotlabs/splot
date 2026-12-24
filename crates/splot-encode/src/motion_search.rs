@@ -139,6 +139,9 @@ impl SearchPlanes {
     }
 }
 
+/// A list reference and a vector `(dx, dy)` of whole samples.
+pub(crate) type WholeVector = (usize, (i32, i32));
+
 /// The motion search state of one frame.
 pub(crate) struct MotionSearch {
     planes: SearchPlanes,
@@ -325,27 +328,35 @@ impl MotionSearch {
         leaf_view(self.open_loop.get(ref_frame)?.as_ref()?, block)
     }
 
-    /// The reference samples of `block` and their stride at the lookahead
-    /// vector with the lowest SAD, or at the zero vector of reference 0 when
-    /// the lookahead has none; `None` when that reference is scaled.
-    pub(crate) fn open_loop_prediction(
+    /// The lookahead vector with the lowest SAD for `block`, or the zero vector
+    /// of reference 0 when the lookahead has none; `None` when that reference is
+    /// scaled.
+    pub(crate) fn open_loop_vector(
         &self,
         block: (usize, usize, usize, usize),
-    ) -> Option<(&[u16], usize)> {
+    ) -> Option<WholeVector> {
         let (reference, mv) = (0..self.planes.references.len())
             .filter_map(|r| Some((r, self.open_loop_leaf(r, block)?)))
             .min_by_key(|(_, leaf)| leaf.sad)
             .and_then(|(r, leaf)| Some((r, leaf.seeds[0]?)))
             .unwrap_or((0, MotionVector::default()));
-        self.samples_at(reference, (mv.col / FULL, mv.row / FULL), block)
+        self.readable((reference, (mv.col / FULL, mv.row / FULL)), block)
     }
 
-    /// The samples of list reference `reference` that a vector of whole samples
-    /// gives `block`, and their stride; `None` when that reference is scaled.
+    /// `vector` when the search has the samples that it gives `block`.
+    pub(crate) fn readable(
+        &self,
+        vector: WholeVector,
+        block: (usize, usize, usize, usize),
+    ) -> Option<WholeVector> {
+        self.samples_at(vector, block).map(|_| vector)
+    }
+
+    /// The samples that `vector` gives `block` and their stride; `None` when its
+    /// reference is scaled.
     pub(crate) fn samples_at(
         &self,
-        reference: usize,
-        (dx, dy): (i32, i32),
+        (reference, (dx, dy)): WholeVector,
         (x, y, width, height): (usize, usize, usize, usize),
     ) -> Option<(&[u16], usize)> {
         let reference = &self.planes.unscaled(reference)?.full;
@@ -1229,7 +1240,7 @@ impl MotionSearch {
 
     /// The SAD of `block` at the zero vector of an unscaled reference 0.
     pub(crate) fn zero_sad(&self, block: (usize, usize, usize, usize)) -> Option<u64> {
-        let (reference, reference_stride) = self.samples_at(0, (0, 0), block)?;
+        let (reference, reference_stride) = self.samples_at((0, (0, 0)), block)?;
         let (source, stride) = self.planes.source_at(block)?;
         let dims = BlockDims::new(block.2, block.3).ok()?;
         let sad = fullpel_sad(source, stride, reference, reference_stride, dims);

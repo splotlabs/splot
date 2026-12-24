@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 
 use crate::encoder_syntax::{
     EncoderReferences, FilterRecorder, FrameStart, GdfFlags, IntraTileSyntax, LeafBlock, Palette,
-    RowReferences, TileEnd, TransformBlock, cdef_unit_grid,
+    RowReferences, TileEnd, TileSamples, TransformBlock, cdef_unit_grid,
 };
 use crate::headers::FrameFilterParams;
 use splot_core::headers::frame::{
@@ -329,10 +329,11 @@ impl<C: ResidualCoder> ResidualCoder for Recording<'_, C> {
 
     fn palette_map(
         &mut self,
+        samples: &TileSamples,
         leaf: &LeafBlock,
         palette: &Palette,
     ) -> core::result::Result<&[u8], TileWriterError> {
-        let map = self.coder.palette_map(leaf, palette)?.to_vec();
+        let map = self.coder.palette_map(samples, leaf, palette)?.to_vec();
         self.palette_maps.push(map);
         Ok(self.palette_maps.last().map_or(&[], Vec::as_slice))
     }
@@ -400,6 +401,7 @@ impl ResidualCoder for Replay {
 
     fn palette_map(
         &mut self,
+        _samples: &TileSamples,
         _leaf: &LeafBlock,
         _palette: &Palette,
     ) -> core::result::Result<&[u8], TileWriterError> {

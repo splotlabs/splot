@@ -13,7 +13,9 @@ use splot_recon::{InverseTransform1dType, InverseTransform2dDim};
 
 use super::partition::FastSplitMask;
 use super::*;
-use crate::kernels::{BlockDims, ForwardTransform2d, Quantizer, limited_energy};
+use crate::encoder_syntax::LumaRect;
+use crate::kernels::{ForwardTransform2d, Quantizer, limited_energy};
+use crate::motion_search::WholeVector;
 use crate::palette::PaletteSearch;
 
 /// The price of a coded coefficient in 1/256 bit: 1200 of rate and 185 of
@@ -43,15 +45,12 @@ pub(crate) struct FirstPass {
     pub(super) residual: Vec<i32>,
     coeffs: Vec<i32>,
     scratch: Vec<i32>,
-    predictions: Vec<u16>,
     pub(super) palette: PaletteSearch,
 }
 
 /// What the blocks of one superblock share.
 pub(super) struct Pass<'a> {
-    /// The luma samples, padded by a superblock on the right and below, and
-    /// their stride.
-    pub(super) source: (&'a [u16], usize),
+    pub(super) syntax: &'a mut IntraTileSyntax,
     pub(super) frame: (usize, usize),
     motion: Option<&'a MotionSearch>,
     pub(super) lambda: Lambda,
@@ -59,8 +58,6 @@ pub(super) struct Pass<'a> {
     leaf_cost: u64,
     pub(super) min_side: usize,
     pub(super) max_side: usize,
-    /// The DC prediction of a square without neighbours.
-    mid_sample: u16,
     pub(super) buffers: &'a mut FirstPass,
     mask: FastSplitMask,
 }
@@ -80,7 +77,6 @@ impl FirstPass {
             residual: vec![0; area],
             coeffs: vec![0; area / 4],
             scratch: Vec::new(),
-            predictions: vec![0; 3 * area],
             palette: PaletteSearch::default(),
         }
     }
@@ -89,13 +85,13 @@ impl FirstPass {
     /// when its four quadrants cost less.
     pub(super) fn split_mask(
         &mut self,
-        syntax: &IntraTileSyntax,
-        coder: &SourceResidualCoder<'_>,
+        syntax: &mut IntraTileSyntax,
+        lambda: Lambda,
         motion: Option<&MotionSearch>,
         (left, top, side): (usize, usize, usize),
         (preset, context): (&PresetParams, PresetContext),
     ) -> core::result::Result<FastSplitMask, TileWriterError> {
-        let mut pass = Pass::new(self, syntax, coder, (preset, context));
+        let mut pass = Pass::new(self, syntax, lambda, (preset, context));
         (pass.motion, pass.mask) = (motion, FastSplitMask::new(left, top));
         pass.min_side = pass.min_side.max(8);
         let quarter = side.min(MAX_SIDE);
@@ -114,21 +110,19 @@ impl FirstPass {
 impl<'a> Pass<'a> {
     pub(super) fn new(
         buffers: &'a mut FirstPass,
-        syntax: &IntraTileSyntax,
-        coder: &SourceResidualCoder<'a>,
+        syntax: &'a mut IntraTileSyntax,
+        lambda: Lambda,
         (preset, context): (&PresetParams, PresetContext),
     ) -> Self {
         let (rows4, cols4) = syntax.mi_dimensions();
-        let (luma, stride, ..) = coder.source.luma();
         Self {
-            source: (luma, stride),
+            syntax,
             frame: (cols4 * 4, rows4 * 4),
             motion: None,
-            lambda: coder.lambda,
+            lambda,
             leaf_cost: u64::from(preset.pd0_leaf_bits) << 8,
             min_side: (1 << preset.min_block_log2.at(context)).min(MAX_SIDE),
             max_side: 1 << preset.max_block_log2,
-            mid_sample: 1 << (coder.bit_depth.bits() - 1),
             buffers,
             mask: FastSplitMask::new(0, 0),
         }
@@ -146,10 +140,11 @@ impl<'a> Pass<'a> {
         let lambda = self.lambda;
         let leaf = if s <= self.max_side {
             let price = |coeffs: &[i32], size| coefficient_cost(coeffs, lambda, size);
-            let open_loop = self
+            let rect = (x, y, s, s);
+            let vector = self
                 .motion
-                .and_then(|motion| motion.open_loop_prediction((x, y, s, s)));
-            self.leaf_cost + self.residual_cost((x, y, s, s), open_loop, price)? as u64
+                .and_then(|motion| Some((motion, motion.open_loop_vector(rect)?)));
+            self.leaf_cost + self.residual_cost(rect, vector, price)? as u64
         } else {
             u64::MAX
         };
@@ -168,45 +163,36 @@ impl<'a> Pass<'a> {
         Ok(split)
     }
 
-    /// `D / lambda + R` of the residual of `(x, y, w, h)` coded with one
-    /// transform, in 1/256 bit. `prediction` is the block and its stride; without
-    /// one, the pass predicts from the source samples around the block. `price`
-    /// gives the cost of the coefficients of a `2^log2_w x 2^log2_h` block and of
-    /// all their energy. The coefficients that a 64-point transform drops cost
-    /// their energy.
+    /// `D / lambda + R` of the [`TileSamples::open_loop_residual`] of `rect` coded
+    /// with one transform, in 1/256 bit. `price` gives the cost of the
+    /// coefficients of a `2^log2_w x 2^log2_h` block and of all their energy. The
+    /// coefficients that a 64-point transform drops cost their energy: the squared
+    /// error of 64x64 samples of 10 bits is under `2^32`.
+    ///
+    /// [`TileSamples::open_loop_residual`]: crate::encoder_syntax::TileSamples::open_loop_residual
     pub(super) fn residual_cost(
         &mut self,
-        (x, y, w, h): (usize, usize, usize, usize),
-        prediction: Option<(&[u16], usize)>,
+        rect: LumaRect,
+        vector: Option<(&MotionSearch, WholeVector)>,
         price: impl Fn(&[i32], (u32, u32)) -> [f32; 2],
     ) -> core::result::Result<f32, TileWriterError> {
-        let dims = BlockDims::new(w, h).map_err(kernel)?;
-        let (luma, stride) = self.source;
-        let source = &luma[y * stride + x..];
+        let (_, _, w, h) = rect;
         let FirstPass {
             transforms,
             residual,
             coeffs,
             scratch,
-            predictions,
             ..
         } = &mut *self.buffers;
-        let mut sad = u32::MAX;
-        let (prediction, pred_stride) = prediction.unwrap_or_else(|| {
-            let samples = (luma, stride, self.mid_sample);
-            let prediction;
-            (sad, prediction) = predict_from_source(samples, (x, y, w, h), dims, predictions);
-            (prediction, w)
-        });
-        if sad == 0 {
-            return Ok(0.0);
-        }
         let (log2_w, log2_h) = (w.ilog2(), h.ilog2());
         let transform = transforms[log2_h as usize - 2][log2_w as usize - 2]
             .as_ref()
             .ok_or(TileWriterError::Shape("first pass block"))?;
         let residual = &mut residual[..w * h];
-        kernels().residual(source, stride, prediction, pred_stride, dims, residual);
+        let samples = &mut self.syntax.samples;
+        if !samples.open_loop_residual(rect, vector, residual)? {
+            return Ok(0.0);
+        }
         let coeffs = &mut coeffs[..transform.coeff_width() * transform.coeff_height()];
         transform
             .forward_fast_dct_in(residual, coeffs, Some(scratch))
@@ -214,7 +200,7 @@ impl<'a> Pass<'a> {
 
         let [mut cost, coded] = price(coeffs, (log2_w, log2_h));
         if w.max(h) == MAX_SIDE {
-            let sse = kernels().sse(source, stride, prediction, pred_stride, dims);
+            let sse: u32 = residual.iter().map(|error| (error * error) as u32).sum();
             cost += (sse as f32 * sample_unit(self.lambda) - coded).max(0.0);
         }
         Ok(cost)
@@ -239,46 +225,6 @@ pub(super) fn sample_unit(lambda: Lambda) -> f32 {
 pub(super) fn coefficient_unit(lambda: Lambda, (log2_w, log2_h): (u32, u32)) -> f32 {
     let dq_denom = Quantizer::dq_denom_without_tcq(log2_w, log2_h);
     65536.0 / lambda.coefficient_q8(dq_denom).max(1) as f32
-}
-
-/// The best of the DC, vertical, and horizontal predictions of `(x, y, w, h)`
-/// from the source samples around it, in rows of `w` samples, after its SAD.
-fn predict_from_source<'a>(
-    (luma, stride, mid_sample): (&[u16], usize, u16),
-    (x, y, w, h): (usize, usize, usize, usize),
-    dims: BlockDims,
-    predictions: &'a mut [u16],
-) -> (u32, &'a [u16]) {
-    let above = (y > 0).then(|| &luma[(y - 1) * stride + x..][..w]);
-    let left = |row: usize| luma[(y + row) * stride + x - 1];
-    let edges = [
-        above.map(|above| above.iter().copied().map(u32::from).sum::<u32>()),
-        (x > 0).then(|| (0..h).map(|row| u32::from(left(row))).sum()),
-    ];
-    let count = (if y > 0 { w } else { 0 } + if x > 0 { h } else { 0 }) as u32;
-    let dc = (edges.iter().flatten().sum::<u32>() + count / 2)
-        .checked_div(count)
-        .map_or(mid_sample, |dc| dc as u16);
-    let mut best = (u32::MAX, 0);
-    for (mode, block) in predictions.chunks_exact_mut(w * h).take(3).enumerate() {
-        match (mode, above) {
-            (0, _) => block.fill(dc),
-            (1, Some(above)) => {
-                for row in block.chunks_exact_mut(w) {
-                    row.copy_from_slice(above);
-                }
-            }
-            (2, _) if x > 0 => {
-                for (y, row) in block.chunks_exact_mut(w).enumerate() {
-                    row.fill(left(y));
-                }
-            }
-            _ => continue,
-        }
-        let sad = kernels().sad(&luma[y * stride + x..], stride, block, w, dims);
-        best = best.min((sad, mode));
-    }
-    (best.0, &predictions[best.1 * w * h..][..w * h])
 }
 
 #[cfg(test)]
@@ -324,9 +270,11 @@ mod tests {
                 frame_tools(presets, &coder.tiles, 120),
             )
             .unwrap();
-        let writer =
+        let mut writer =
             KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
         let padded = PaddedSource::new(&frame(1, &luma), config.chroma, WIDTH, SIDE);
+        let padded = Arc::new(padded);
+        writer.syntax_mut().samples.set_source(Arc::clone(&padded));
         let lambda = Lambda::from_qindex(120, config.bit_depth).unwrap();
         let field = Arc::new(FrameMotion::from_fn((2, 1), |size, col, _| Motion {
             sad: 0,
@@ -336,11 +284,10 @@ mod tests {
             MotionSearch::new(writer.syntax(), &padded, presets, lambda, vec![Some(field)])
                 .unwrap()
                 .unwrap();
-        let residual = SourceResidualCoder::new(&padded, 120, config.bit_depth, presets.0, lambda);
         let mask = FirstPass::new(config.bit_depth, false)
             .split_mask(
-                writer.syntax(),
-                &residual,
+                writer.syntax_mut(),
+                lambda,
                 Some(&motion),
                 (0, 0, SIDE),
                 presets,

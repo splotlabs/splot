@@ -9,7 +9,8 @@ use std::sync::{Arc, OnceLock};
 
 use crate::encoder_syntax::{
     BruMode, EncoderReferences, IntraTileSyntax, Ist, LeafBlock, Palette, ParityHiding, Partition,
-    PartitionNode, TransformBlock, TxType, recon_params_for_segment, tile_count, tx_log2,
+    PartitionNode, TileSamples, TransformBlock, TxType, recon_params_for_segment, tile_count,
+    tx_log2,
 };
 use crate::headers::{
     EncoderStreamParams, EncoderToolFlags, FrameFilmGrain, FrameFilterParams, FrameTiles, SeqTiles,
@@ -1170,7 +1171,8 @@ impl IntraFrameCoder {
             ))
         };
         let new_coder = || {
-            let mut coder = SourceResidualCoder::new(padded, qindex, bit_depth, preset, lambda);
+            let mut coder =
+                SourceResidualCoder::new(padded.subsampling(), qindex, bit_depth, preset, lambda);
             coder.intrabc = bv_search;
             coder.context = context;
             coder.opfl_refine_type = tools.2.5;
@@ -1549,7 +1551,8 @@ pub(crate) fn codable_children(
 /// RDOQ when the preset asks for it, else by a deadzone quantizer, and picks
 /// each luma transform type by rate and distortion.
 pub(crate) struct SourceResidualCoder<'a> {
-    pub(crate) source: &'a PaddedSource,
+    /// The chroma subsampling shifts of the frame.
+    pub(crate) subsampling: (u8, u8),
     pub(crate) qindex: u32,
     /// The frame is coded lossless (`base_q_idx = 0`, § 5.18.6.1).
     pub(crate) lossless: bool,
@@ -1597,22 +1600,19 @@ impl<'a> SourceResidualCoder<'a> {
     pub(crate) fn set_quantizer(&mut self, qindex: u32, lambda: Lambda) {
         self.qindex = qindex;
         self.lambda = lambda;
-        self.fast_zero_cache.set_lambda(
-            lambda,
-            self.preset.chroma_lambda_pct,
-            self.source.subsampling(),
-        );
+        self.fast_zero_cache
+            .set_lambda(lambda, self.preset.chroma_lambda_pct, self.subsampling);
     }
 
     pub(crate) fn new(
-        source: &'a PaddedSource,
+        subsampling: (u8, u8),
         qindex: u32,
         bit_depth: BitDepth,
         preset: &'a PresetParams,
         lambda: Lambda,
     ) -> Self {
         Self {
-            source,
+            subsampling,
             qindex,
             lossless: qindex == 0,
             bit_depth,
@@ -1622,11 +1622,7 @@ impl<'a> SourceResidualCoder<'a> {
             trial: false,
             scalar: false,
             tip_satds: crate::fast_md::TipSatds::new(crate::fast_md::TIP_VECTORS),
-            fast_zero_cache: crate::fast_md::FastZeroCache::for_frame(
-                preset,
-                lambda,
-                source.subsampling(),
-            ),
+            fast_zero_cache: crate::fast_md::FastZeroCache::for_frame(preset, lambda, subsampling),
             scratch: [vec![0; 2048], vec![0; 2048], vec![0; 2048]],
             levels_buf: vec![0; 2048],
             pair: Default::default(),
@@ -1677,10 +1673,11 @@ impl ResidualCoder for SourceResidualCoder<'_> {
 
     fn palette_map(
         &mut self,
+        samples: &TileSamples,
         leaf: &LeafBlock,
         palette: &Palette,
     ) -> core::result::Result<&[u8], TileWriterError> {
-        self.palette.map(self.source, leaf, palette)
+        self.palette.map(samples, leaf, palette)
     }
 
     fn code_luma_into(
@@ -2086,7 +2083,7 @@ impl SourceResidualCoder<'_> {
         let mut sink = RateSink::frozen();
         let rate = block_rate(syntax, &mut sink, u, levels[0], false, Some(u_eob))?
             + block_rate(syntax, &mut sink, v, levels[1], u_eob != 0, v_eob)?;
-        let (sx, sy) = self.source.subsampling();
+        let (sx, sy) = self.subsampling;
         let lambda = Lambda::for_chroma(self.lambda, self.preset.chroma_lambda_pct, sx, sy);
         Ok(RdCost { distortion, rate }.cost(lambda))
     }
@@ -2208,7 +2205,7 @@ impl SourceResidualCoder<'_> {
             tx.plane,
             dq,
             self.preset.chroma_lambda_pct,
-            self.source.subsampling(),
+            self.subsampling,
         ))
     }
 

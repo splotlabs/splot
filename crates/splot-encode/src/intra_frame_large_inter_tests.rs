@@ -71,8 +71,13 @@ fn in_first_inter_frame_at<R>(
     let source = panning_frame(config, 1);
     let padded = install_source(writer.syntax_mut(), &source, coder.chroma);
     let lambda = Lambda::from_qindex(q, config.bit_depth).unwrap();
-    let mut residual =
-        SourceResidualCoder::new(&padded, q, config.bit_depth, &coder.preset, lambda);
+    let mut residual = SourceResidualCoder::new(
+        padded.subsampling(),
+        q,
+        config.bit_depth,
+        &coder.preset,
+        lambda,
+    );
     residual.context = coder.preset_context(&plan, q);
     writer
         .search_superblock(|syntax, root| test(syntax, root, &mut residual))

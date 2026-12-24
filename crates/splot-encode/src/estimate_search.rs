@@ -4,7 +4,7 @@
 //! The search shortcuts of the fast presets: trials that estimate the
 //! residual, the intra gate of inter leaves and the short chroma list.
 
-use crate::encoder_syntax::{LeafBlock, Palette, TransformBlock};
+use crate::encoder_syntax::{LeafBlock, Palette, TileSamples, TransformBlock};
 use crate::tile_writer::{ResidualCoder, TileWriterError, TransformDecision};
 
 use super::*;
@@ -75,10 +75,11 @@ impl ResidualCoder for EstimateResidualCoder<'_, '_> {
 
     fn palette_map(
         &mut self,
+        samples: &TileSamples,
         leaf: &LeafBlock,
         palette: &Palette,
     ) -> core::result::Result<&[u8], TileWriterError> {
-        self.coder.palette_map(leaf, palette)
+        self.coder.palette_map(samples, leaf, palette)
     }
 }
 
@@ -109,7 +110,7 @@ impl TrialCoder<'_, '_> {
     ) -> Result<RdCost> {
         let mut sink = RateSink::adapting();
         let mut walk = Walk::trial(self.syntax, &mut sink);
-        let (sx, sy) = self.coder.source.subsampling();
+        let (sx, sy) = self.coder.subsampling;
         let mut coder = EstimateResidualCoder {
             coder: &mut *self.coder,
             lambda: self.lambda,

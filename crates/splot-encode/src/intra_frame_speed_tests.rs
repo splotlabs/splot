@@ -312,7 +312,7 @@ fn estimated_trial_scales_chroma_lambda_and_reconstructs_multi_tu_intra() {
                 ..PRESETS[6]
             };
             let mut residual =
-                SourceResidualCoder::new(&padded, 120, cfg.bit_depth, &preset, lambda);
+                SourceResidualCoder::new(padded.subsampling(), 120, cfg.bit_depth, &preset, lambda);
             writer.syntax_mut().restore(&start).unwrap();
             let mut trial =
                 TrialCoder::new(writer.syntax_mut(), &mut residual, &preset, lambda, None);
@@ -419,7 +419,8 @@ fn uses_estimate_gates_lossless_and_screen_tools() {
 
     let (cfg, p7, writer, padded) = setup(100, 7);
     let lambda = Lambda::from_qindex(100, cfg.bit_depth).unwrap();
-    let mut residual = SourceResidualCoder::new(&padded, 100, cfg.bit_depth, &p7, lambda);
+    let mut residual =
+        SourceResidualCoder::new(padded.subsampling(), 100, cfg.bit_depth, &p7, lambda);
     assert!(uses_estimate(&p7, writer.syntax(), &residual));
     assert!(!uses_estimate(&PRESETS[6], writer.syntax(), &residual));
 
@@ -446,7 +447,7 @@ fn uses_estimate_gates_lossless_and_screen_tools() {
     let (_, _, lossy_writer, _) = setup(100, 7);
     let (_, _, lossless_writer, lossless_padded) = setup(0, 7);
     let lossless_residual = SourceResidualCoder::new(
-        &lossless_padded,
+        lossless_padded.subsampling(),
         0,
         BitDepth::Eight,
         &p7,
@@ -455,7 +456,7 @@ fn uses_estimate_gates_lossless_and_screen_tools() {
     assert!(uses_estimate(
         &p7,
         lossy_writer.syntax(),
-        &SourceResidualCoder::new(&padded, 100, BitDepth::Eight, &p7, lambda)
+        &SourceResidualCoder::new(padded.subsampling(), 100, BitDepth::Eight, &p7, lambda)
     ));
     assert!(!uses_estimate(
         &p7,

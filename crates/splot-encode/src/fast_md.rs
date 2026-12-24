@@ -148,23 +148,21 @@ pub(crate) fn search_superblock(
     if syntax.leaf_segment_forces_globalmv() {
         return crate::segmentation::forced_globalmv_tree(syntax, root, inputs.preset);
     }
-    let (luma, stride, ..) = coder.source.luma();
     let levels = select_first_pass_levels(
         inputs.motion.map(|_| inputs.open_loop),
-        ((luma, stride), coder.intrabc),
+        (&syntax.samples, coder.intrabc),
         root.dimensions()
             .ok()
             .map(|(w, _)| (root.col4() * 4, root.row4() * 4, w)),
         (lambda, u32::from(coder.bit_depth.bits()) - 8),
         (inputs.preset, inputs.context),
-    );
+    )?;
     let mut memo = PartitionMemo::default();
     let mut search = FastPartitionCoder {
         syntax,
         coder,
         inputs,
         lambda,
-        samples: Vec::new(),
         luma_tree: HashMap::new(),
         leaves: HashMap::new(),
         coded: false,
@@ -234,7 +232,6 @@ pub(crate) fn code_tile_single_pass(tile: SinglePassTile<'_>) -> Result<CodedTil
     } else {
         FrameDecisions::without_replay()
     };
-    let mut samples = Vec::new();
     let mut blocks = Vec::with_capacity(8);
     let mut intra_out = Vec::new();
     let mut luma_partitions = HashMap::new();
@@ -315,18 +312,19 @@ pub(crate) fn code_tile_single_pass(tile: SinglePassTile<'_>) -> Result<CodedTil
             FastLevels::Mask(
                 first_pass
                     .get_or_insert_with(|| FirstPass::new(bit_depth, false))
-                    .split_mask(writer.syntax(), &coder, inputs.motion, rect, presets)
+                    .split_mask(writer.syntax_mut(), lambda, inputs.motion, rect, presets)
                     .map_err(coding("first partition pass"))?,
             )
         } else {
             select_fast_levels(
                 inputs.level,
                 inputs.motion.map(|_| inputs.open_loop),
-                (coder.source.luma(), coder.intrabc),
+                (&writer.syntax().samples, coder.intrabc),
                 rect,
                 (lambda, depth),
                 (inputs.preset, inputs.context),
             )
+            .map_err(coding("first partition pass"))?
         };
         luma_partitions.clear();
         let tree = writer
@@ -339,7 +337,6 @@ pub(crate) fn code_tile_single_pass(tile: SinglePassTile<'_>) -> Result<CodedTil
                     inputs,
                     lambda,
                     levels: &levels,
-                    samples: &mut samples,
                     blocks: &mut blocks,
                     decisions: &mut decisions,
                     luma_partitions: &mut luma_partitions,
@@ -387,7 +384,6 @@ struct SinglePassWalk<'a, 'b> {
     inputs: &'a FastMdInputs<'a>,
     lambda: Lambda,
     levels: &'a FastLevels,
-    samples: &'a mut Vec<u16>,
     blocks: &'a mut Vec<TransformBlock>,
     decisions: &'a mut FrameDecisions,
     luma_partitions: &'a mut HashMap<(usize, usize, usize, usize), Partition>,
@@ -477,7 +473,6 @@ fn write_fast_node<S: crate::symbol_encoder::SymbolSink>(
             state.lambda,
             state.inputs,
             &leaf,
-            state.samples,
             (state.inputs.level >= 2 && is_screen && !is_chroma_sdp).then_some(&mut screen_cands),
         )?;
         if screen_cands.len() >= 2 {
@@ -702,9 +697,8 @@ pub(crate) fn choose_leaf(
     lambda: Lambda,
     inputs: &FastMdInputs<'_>,
     leaf: &LeafBlock,
-    samples: &mut Vec<u16>,
 ) -> crate::tile_writer::Result<(LeafChoice, RdCost)> {
-    choose_leaf_candidates(syntax, coder, lambda, inputs, leaf, samples, None)
+    choose_leaf_candidates(syntax, coder, lambda, inputs, leaf, None)
 }
 
 fn choose_leaf_candidates(
@@ -713,7 +707,6 @@ fn choose_leaf_candidates(
     lambda: Lambda,
     inputs: &FastMdInputs<'_>,
     leaf: &LeafBlock,
-    samples: &mut Vec<u16>,
     screen_cands: Option<&mut Vec<LeafChoice>>,
 ) -> crate::tile_writer::Result<(LeafChoice, RdCost)> {
     let (w, h) = leaf.dimensions()?;
@@ -731,12 +724,11 @@ fn choose_leaf_candidates(
             leaf,
             rect,
             motion,
-            samples,
             screen_cands,
         );
     }
 
-    choose_intra_leaf(syntax, coder, lambda, inputs, leaf, samples, screen_cands)
+    choose_intra_leaf(syntax, coder, lambda, inputs, leaf, screen_cands)
 }
 
 /// Fast inter leaf selection by SATD and mode bits: skip mode, single
@@ -754,7 +746,6 @@ fn choose_inter_leaf(
     leaf: &LeafBlock,
     rect: (usize, usize, usize, usize),
     motion: &MotionSearch,
-    samples: &mut Vec<u16>,
     mut screen_cands: Option<&mut Vec<LeafChoice>>,
 ) -> crate::tile_writer::Result<(LeafChoice, RdCost)> {
     type FastInterCandidate = (u64, u64, u32, LeafChoice);
@@ -1239,7 +1230,7 @@ fn choose_inter_leaf(
             inputs,
             leaf,
             best.map_or(u64::MAX, |(_, d, ..)| d),
-        )
+        )?
     {
         if let Some(cands) = screen_cands.as_deref_mut()
             && best.is_none_or(|(_, d, ..)| ibc_sse <= d.saturating_mul(2).saturating_add(area))
@@ -1267,17 +1258,10 @@ fn choose_inter_leaf(
     if can_intra && need_intra {
         let intra_modes = &INTER_INTRA_MODES[..if is_base { 4 } else { 3 }];
         let (mut intra_choice, mut intra_cost, mut intra_satd) =
-            score_intra_modes(syntax, coder, lambda, leaf, intra_modes, true, samples)?;
+            score_intra_modes(syntax, lambda, leaf, intra_modes, true)?;
         if screen_tools
-            && let Some(screen_satd) = maybe_pick_screen_intra(
-                syntax,
-                coder,
-                inputs,
-                leaf,
-                samples,
-                intra_satd,
-                &mut intra_choice,
-            )?
+            && let Some(screen_satd) =
+                maybe_pick_screen_intra(syntax, coder, inputs, leaf, intra_satd, &mut intra_choice)?
         {
             intra_satd = screen_satd;
             intra_cost = rd_from_satd(lambda, intra_satd, size, 6);
@@ -1313,7 +1297,7 @@ fn choose_inter_leaf(
     if let Some((_, satd, bits, choice)) = best {
         return Ok((choice, rd_from_satd(lambda, satd, size, bits)));
     }
-    choose_intra_leaf(syntax, coder, lambda, inputs, leaf, samples, None)
+    choose_intra_leaf(syntax, coder, lambda, inputs, leaf, None)
 }
 
 #[inline]
@@ -1357,7 +1341,6 @@ struct FastPartitionCoder<'a, 'b> {
     coder: &'a mut SourceResidualCoder<'b>,
     inputs: &'a FastMdInputs<'a>,
     lambda: Lambda,
-    samples: Vec<u16>,
     luma_tree: HashMap<(usize, usize, usize, usize), Partition>,
     leaves: HashMap<(usize, usize, usize), Vec<(LeafBlock, LeafChoice)>>,
     coded: bool,
@@ -1588,7 +1571,6 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
                 self.lambda,
                 self.inputs,
                 &leaf,
-                &mut self.samples,
             )?;
             let tx_split = lw.min(lh) >= 8
                 && self
@@ -1666,14 +1648,8 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
             self.coded = best_coded;
             (best_rd, best_choice, best_snap)
         } else {
-            let (mut choice, _) = choose_leaf(
-                self.syntax,
-                self.coder,
-                self.lambda,
-                self.inputs,
-                &leaf,
-                &mut self.samples,
-            )?;
+            let (mut choice, _) =
+                choose_leaf(self.syntax, self.coder, self.lambda, self.inputs, &leaf)?;
             if let Some(prediction) = choice.inter {
                 choice.inter = Some(crate::tile_writer::snap_prediction(
                     self.syntax,
@@ -1724,7 +1700,7 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
         let leaf = self.syntax.leaf(node)?;
         let mut sink = RateSink::adapting();
         if self.inputs.level >= 2 {
-            let (sx, sy) = self.coder.source.subsampling();
+            let (sx, sy) = self.coder.subsampling;
             let mut est = EstimateResidualCoder {
                 coder: self.coder,
                 lambda: self.lambda,

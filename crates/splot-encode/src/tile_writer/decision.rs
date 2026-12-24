@@ -7,7 +7,9 @@ pub(crate) use crate::encoder_syntax::{
     BruMode, CompoundMode, CompoundModes, CompoundType, InterMode, InterModes, InterPrediction,
     IntraMode, IntraModes, IntrabcModes, Ist, MotionVector, Partition, TxPartition, TxType,
 };
-use crate::encoder_syntax::{Dpcm, IntraTileSyntax, LeafBlock, Palette, TransformBlock};
+use crate::encoder_syntax::{
+    Dpcm, IntraTileSyntax, LeafBlock, Palette, TileSamples, TransformBlock,
+};
 
 use super::{Result, TileWriterError};
 
@@ -261,7 +263,12 @@ pub(crate) trait ResidualCoder {
 
     /// The row-major color map of `palette` over the luma of `leaf`, one
     /// index per sample; the default refuses palette leaves.
-    fn palette_map(&mut self, _leaf: &LeafBlock, _palette: &Palette) -> Result<&[u8]> {
+    fn palette_map(
+        &mut self,
+        _samples: &TileSamples,
+        _leaf: &LeafBlock,
+        _palette: &Palette,
+    ) -> Result<&[u8]> {
         Err(TileWriterError::Unsupported("palette leaves"))
     }
 }
