@@ -177,7 +177,8 @@ fn predict_u8(backend: SimdBackend, block: &Block<'_, u8>, sink: &mut Sink<'_>) 
 #[expect(clippy::inline_always, reason = "measured put hot path")]
 #[inline(always)]
 pub(super) fn put(backend: SimdBackend, block: &Block<'_, u8>, output: &mut [u8], stride: usize) {
-    if block.horizontal.is_none() && block.vertical.is_none() && copy(block, output, stride) {
+    if block.horizontal.is_none() && block.vertical.is_none() && block::copy(block, output, stride)
+    {
         return;
     }
     if fits(block) {
@@ -241,59 +242,6 @@ pub(super) fn put_pair(
     let [(first, first_stride), (second, second_stride)] = outputs;
     put(backend, blocks[0], first, first_stride);
     put(backend, blocks[1], second, second_stride);
-}
-
-#[inline(never)]
-fn copy(block: &Block<'_, u8>, output: &mut [u8], stride: usize) -> bool {
-    let (w, h) = (block.w, block.h);
-    let fits_len = |len: usize, s: usize| {
-        (h - 1)
-            .checked_mul(s)
-            .and_then(|end| end.checked_add(w))
-            .is_some_and(|end| end <= len)
-    };
-    let Some(source) = block.source.get(block.origin..).filter(|source| {
-        stride >= w && fits_len(source.len(), block.stride) && fits_len(output.len(), stride)
-    }) else {
-        return false;
-    };
-    macro_rules! copy_lines {
-        ($n:literal) => {
-            for row in 0..h {
-                if let (Some(src), Some(dst)) = (
-                    source
-                        .get(row * block.stride..)
-                        .and_then(<[u8]>::first_chunk::<$n>),
-                    output
-                        .get_mut(row * stride..)
-                        .and_then(<[u8]>::first_chunk_mut::<$n>),
-                ) {
-                    *dst = *src;
-                }
-            }
-        };
-    }
-    match w {
-        2 => copy_lines!(2),
-        4 => copy_lines!(4),
-        8 => copy_lines!(8),
-        16 => copy_lines!(16),
-        32 => copy_lines!(32),
-        64 => copy_lines!(64),
-        128 => copy_lines!(128),
-        256 => copy_lines!(256),
-        _ => {
-            for row in 0..h {
-                let s = row * block.stride;
-                let d = row * stride;
-                if let (Some(src), Some(dst)) = (source.get(s..s + w), output.get_mut(d..d + w)) {
-                    // splot-copy-ok: a zero-phase prediction is its reference samples
-                    dst.copy_from_slice(src);
-                }
-            }
-        }
-    }
-    true
 }
 
 #[derive(Clone, Copy)]
