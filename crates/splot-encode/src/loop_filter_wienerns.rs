@@ -176,9 +176,9 @@ impl Search<'_> {
         })?;
         let on = units.sse(None, |regions| {
             let choices = (&[][..], &[][..], None);
-            let trial = self
-                .frames
-                .trial(Stage::Filtered, &core, choices, &all, regions)?;
+            let trial =
+                self.frames
+                    .trial(Stage::Filtered, &core, choices, &all, (regions, false))?;
             Ok(trial.0)
         })?;
         let sse = on.into_iter().zip(off);
@@ -588,9 +588,9 @@ impl Search<'_> {
     ) -> Result<Vec<u64>> {
         units.sse(Some(plane), |regions| {
             let (lr_on, choices) = (units.all(plane, kind), (&[][..], &[][..], None));
-            let trial = self
-                .frames
-                .trial(Stage::Filtered, core, choices, &lr_on, regions)?;
+            let trial =
+                self.frames
+                    .trial(Stage::Filtered, core, choices, &lr_on, (regions, false))?;
             Ok(trial.0)
         })
     }

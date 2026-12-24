@@ -94,7 +94,8 @@ impl<T: CodecSample> Frames<'_, T> {
     ) -> Result<()> {
         let ((shift, max), height) = (self.gdf_range(), self.luma_height());
         let (backend, mut workspace) =
-            frame_workspace(self.frame(Stage::Restored)).map_err(coding("gdf"))?;
+            frame_workspace(self.frame(Stage::Restored), &self.recorder.pool)
+                .map_err(coding("gdf"))?;
         if let [Some(luma), ..] = &mut workspace.planes_mut().map_err(coding("gdf"))? {
             let (samples, stride) = luma.prediction_target();
             for (y, errors) in errors.chunks_exact(*width).enumerate() {

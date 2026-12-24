@@ -6,8 +6,8 @@
 use super::{CurrentFramePlane, CurrentFrameWorkspace, block_rect};
 use crate::error::{oob, ovf};
 use crate::{
-    BitDepth, DecodedFrame, DecodedFrameInfo, FramePlaneSamples, IntraRectBlockSize, LentRows,
-    PlaneBuf, PlaneId, PlaneMut, PlaneRect, PlaneSize, ReconError, ReconSample, Result,
+    BitDepth, DecodedFrameInfo, FramePlaneSamples, IntraRectBlockSize, LentRows, PlaneBuf, PlaneId,
+    PlaneMut, PlaneRect, PlaneSize, ReconError, ReconSample, Result,
 };
 use splot_core::simd::SimdBackend;
 
@@ -19,8 +19,6 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
         fn new_recycled(info: DecodedFrameInfo) -> Result<Self> => Self::with_planes(info, None, &mut FramePlaneSamples::default(), true);
         "Creates a workspace over retired plane buffers with explicit border-extension policy."
         fn new_recycled_for_frame(info: DecodedFrameInfo, rec: &mut FramePlaneSamples<T>, extend: bool) -> Result<Self> => Self::with_planes(info, None, rec, extend);
-        "Creates a workspace of the geometry of `frame` over storage from its pool, without initializing samples."
-        fn new_like(frame: &DecodedFrame<T>) -> Result<Self> => Self::with_planes(frame.info(), None, &mut FramePlaneSamples::default().with_pool(frame.y().pool.as_ref()), true);
         "Creates a band storing `luma_rows` superblock rows plus one above edge row, from row 0."
         fn new_band(info: DecodedFrameInfo, luma_rows: usize, spare: Option<Self>) -> Result<Self> => {
             let mut spare = spare.map(Self::into_plane_samples).unwrap_or_default();

@@ -230,18 +230,3 @@ fn clipped_residuals_surfaces_bands_and_packed_publish() {
         }
     }
 }
-
-#[test]
-fn a_frozen_frame_gives_its_storage_to_the_next_workspace_of_its_pool() {
-    let fi = info(BitDepth::Eight, PixelFormat::Yuv420, 256, 128);
-    let mut spare = crate::FramePlaneSamples::default().with_pool(Some(&std::sync::Arc::default()));
-    let ws = CurrentFrameWorkspace::<u8>::new_recycled_for_frame(fi, &mut spare, true).unwrap();
-    let freeze = |ws: CurrentFrameWorkspace<u8>| ws.freeze(crate::test_backend()).unwrap();
-    let luma = |frame: &crate::DecodedFrame<u8>| frame.y().samples().as_ptr();
-    let first = freeze(ws);
-    let second = freeze(CurrentFrameWorkspace::new_like(&first).unwrap());
-    let (old, live) = (luma(&first), luma(&second));
-    drop(first);
-    let third = freeze(CurrentFrameWorkspace::new_like(&second).unwrap());
-    assert_eq!((luma(&third) == old, old == live), (true, false));
-}

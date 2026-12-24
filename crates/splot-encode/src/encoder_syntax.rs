@@ -92,10 +92,10 @@ pub use bru::BruMode;
 pub use compound::{COMPOUND_MODES, CompoundTypes, JMVD_AMVD_SCALE_MODES, JMVD_SCALE_MODES};
 pub use dpcm::Dpcm;
 pub use fsc::FSC_MAX_LEVEL;
-pub(crate) use inter::SharedRecon;
 pub use inter::{
     AMVD_STEPS, EncoderReferences, INTERP_FILTERS, MV_PRECISION_EIGHTH_PEL, SingleMvs,
 };
+pub(crate) use inter::{SharedRecon, recycle};
 pub use intra::{Dip, IntraModes, Mrl};
 pub(crate) use intrabc::coded_difference;
 pub use intrabc::{IntrabcModes, IntrabcVectors};

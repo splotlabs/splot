@@ -442,7 +442,11 @@ fn stage_results<T: CodecSample>(
             .obu(&full, seq, Default::default())
             .unwrap(),
     };
-    let tiles = [&coded, &unrestored].map(|frame| frame_workspace(frame).unwrap().1);
+    let tiles = [&coded, &unrestored].map(|frame| {
+        frame_workspace(frame, &std::sync::Arc::default())
+            .unwrap()
+            .1
+    });
     let merged = merge_tiles(core, tiles.into()).unwrap();
     let frames = [coded, unrestored, restored, full, merged];
     results.frames = (frames.iter().map(crate::frame::visible_planes))

@@ -21,8 +21,8 @@ use splot_core::headers::sequence::{CroppingWindow, SequenceHeader};
 use splot_core::span::ByteOffset;
 use splot_core::types::{EmbeddedLayerId, ObuType};
 use splot_recon::{
-    BitDepth, DecodedFrameInfo, InterIntraMode, InterpolationFilter, PlanePool, ReconSample,
-    SharedFrame,
+    BitDepth, DecodedFrame, DecodedFrameInfo, InterIntraMode, InterpolationFilter, PlanePool,
+    ReconSample, SharedFrame,
 };
 
 use super::compound::InterPrediction;
@@ -119,6 +119,11 @@ pub struct EncoderReferences {
     pub(super) pools: [Arc<PlanePool>; TILE_POOLS],
 }
 
+/// Gives the storage of `frame` to `pool`.
+pub(crate) fn recycle<T: ReconSample>(frame: DecodedFrame<T>, pool: &Arc<PlanePool>) {
+    frame.into_plane_samples().with_pool(Some(pool)).release();
+}
+
 /// The count of tiles of an automatic layout.
 const TILE_POOLS: usize = 4;
 
@@ -193,7 +198,7 @@ impl EncoderReferences {
     }
 
     /// The pool of the tile `tile`.
-    pub(super) const fn pool(&self, tile: usize) -> &Arc<PlanePool> {
+    pub(crate) const fn pool(&self, tile: usize) -> &Arc<PlanePool> {
         &self.pools[tile % TILE_POOLS]
     }
 
@@ -306,12 +311,18 @@ impl EncoderReferences {
     /// Drops the frames no slot holds and derives the reference state of the
     /// next frame.
     pub(super) fn settle(&mut self) -> Result<()> {
+        let mut retired = Vec::new();
         for (index, frame) in self.frames.iter_mut().enumerate() {
             if !self.buffer.retains(index) {
-                *frame = None;
+                retired.extend(frame.take());
             }
         }
         self.state = settled_state(&self.sequence, &self.buffer, &self.frames)?;
+        for (frame, ..) in retired {
+            by_depth!(frame, frame => if let Some(frame) = frame.into_inner() {
+                recycle(frame, self.pool(0));
+            });
+        }
         Ok(())
     }
 

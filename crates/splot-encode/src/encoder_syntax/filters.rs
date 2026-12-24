@@ -27,7 +27,10 @@ use std::sync::Arc;
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::tile::MI_SIZE_LOG2;
-use splot_recon::{CurrentFrameWorkspace, DecodedFrame, FrameRef, PlaneId, PlaneRect, ReconSample};
+use splot_recon::{
+    CurrentFrameWorkspace, DecodedFrame, FramePlaneSamples, FrameRef, PlaneId, PlanePool,
+    PlaneRect, ReconSample,
+};
 
 use super::{
     EncoderSyntaxError, FrameStart, GdfFlags, IntraTileSyntax, LeafBlock, PartitionNode, Result,
@@ -272,6 +275,8 @@ pub struct FilterRecorder {
     chroma_blocks: ChromaDeblockRecords,
     tx_skip: Vec<WienerNsLrTxSkipTransformRecord>,
     bru_modes: Vec<(usize, usize, u8)>,
+    /// The storage for the filtered frames.
+    pub(crate) pool: Arc<PlanePool>,
 }
 
 impl FilterRecorder {
@@ -298,6 +303,7 @@ impl FilterRecorder {
             chroma_blocks: ChromaDeblockRecords::new(),
             tx_skip: Vec::new(),
             bru_modes: Vec::new(),
+            pool: Arc::default(),
         })
     }
 
@@ -857,12 +863,17 @@ pub fn apply_loop_restoration<T: CodecSample>(
     .map_err(rule("loop restoration"))
 }
 
-/// A workspace with the samples of `frame`, and the backend that filled it.
+/// A workspace over storage from `pool` with the samples of `frame`, and the
+/// backend that filled it.
 pub(crate) fn frame_workspace<T: ReconSample>(
     frame: &DecodedFrame<T>,
+    pool: &Arc<PlanePool>,
 ) -> Result<(splot_core::simd::SimdBackend, CurrentFrameWorkspace<T>)> {
     let backend = crate::simd_backend().ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
-    let mut workspace = CurrentFrameWorkspace::new_like(frame).map_err(rule("workspace"))?;
+    let mut spare = FramePlaneSamples::default().with_pool(Some(pool));
+    let mut workspace =
+        CurrentFrameWorkspace::new_recycled_for_frame(frame.info(), &mut spare, true)
+            .map_err(rule("workspace"))?;
     let whole = (0, 0, usize::MAX, usize::MAX);
     copy_luma_rect(backend, &mut workspace, &frame.as_frame_ref(), whole)?;
     Ok((backend, workspace))
@@ -910,7 +921,7 @@ fn prepare_filter_sink<T: ReconSample>(
     let cdef_grid =
         splot_decode::codec_shared::filters::cdef::CdefUnitGrid::new(rows, cols, cdef_indices)
             .map_err(rule("cdef_idx grid"))?;
-    let (backend, workspace) = frame_workspace(frame)?;
+    let (backend, workspace) = frame_workspace(frame, &recorder.pool)?;
     let luma = frame.coded_luma_size();
     let bru_modes = if core
         .inter
