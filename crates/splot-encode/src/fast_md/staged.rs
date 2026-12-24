@@ -3,8 +3,6 @@
 
 //! Staged mode decision (`fast_md = 1`) shortlist generation.
 
-use std::cell::RefCell;
-
 use splot_recon::InterpolationFilter;
 
 use super::intra::{
@@ -13,31 +11,17 @@ use super::intra::{
 };
 use super::{FastMdInputs, single_inter_modes, tip_satd};
 use crate::encoder_syntax::{
-    Bawp, CompoundMode, CompoundModes, CompoundType, InterPrediction, IntraModes, IntraTileSyntax,
-    LeafBlock, MotionVector,
+    Bawp, CompoundBound, CompoundMode, CompoundModes, CompoundQuery, CompoundType, CompoundTypes,
+    InterPrediction, IntraModes, IntraTileSyntax, LeafBlock, MotionVector,
 };
 use crate::intra_frame::SourceResidualCoder;
-use crate::kernels::{BlockDims, kernels};
-use crate::mode_decision::{best_wedge, blend_cost, codable, inverse_cost, mask_can_beat};
+use crate::kernels::BlockDims;
+use crate::mode_decision::{codable, luma_prediction_satd};
 use crate::motion_search::MotionSearch;
 use crate::preset::FrameKind;
 use crate::rd::coeff_rate::RateSink;
 use crate::rd::{Bits, Lambda};
 use crate::tile_writer::{InterMode, InterModes, LeafChoice, snap_mv, snap_prediction};
-
-#[derive(Default)]
-struct CompoundScratch {
-    src: Vec<u16>,
-    p0: Vec<u16>,
-    p1: Vec<u16>,
-    de: Vec<i32>,
-    ee: Vec<i32>,
-    mask: Vec<u8>,
-}
-
-thread_local! {
-    static COMPOUND_SCRATCH: RefCell<CompoundScratch> = RefCell::default();
-}
 
 #[derive(Clone, Copy)]
 pub(super) struct ScoredCandidate {
@@ -250,22 +234,6 @@ fn price_inter_bits(
         Some(()) => sink.bits,
         None => Bits::whole(fallback_bits),
     })
-}
-
-#[inline(never)]
-pub(super) fn luma_pred_satd(
-    syntax: &mut IntraTileSyntax,
-    leaf: &LeafBlock,
-    pred: InterPrediction,
-) -> crate::tile_writer::Result<Option<u64>> {
-    let Some(blocks) = codable(syntax.luma_prediction(leaf, pred).map_err(Into::into))? else {
-        return Ok(None);
-    };
-    let mut satd = 0u64;
-    for tx in &blocks {
-        satd += syntax.samples.block_satd(tx)?;
-    }
-    Ok(Some(satd))
 }
 
 #[allow(clippy::too_many_arguments, reason = "borrows the state in parts")]
@@ -530,7 +498,7 @@ fn inter_shortlist(
                 .map_or(modes.mv, |(m, _)| m);
             let warps = crate::warp::search(syntax, motion, leaf, (rf, warp_mv, raw_cost), 1)?;
             if let Some(&(_, wpred)) = warps.first()
-                && let Some(satd) = luma_pred_satd(syntax, leaf, wpred)?
+                && let Some(satd) = luma_prediction_satd(syntax, leaf, wpred)?
             {
                 Slots::push_inter(
                     &mut slots.best_new,
@@ -563,7 +531,7 @@ fn inter_shortlist(
                     continue;
                 }
                 let pred = InterPrediction::Single(cand_modes);
-                if let Some(satd) = luma_pred_satd(syntax, leaf, pred)? {
+                if let Some(satd) = luma_prediction_satd(syntax, leaf, pred)? {
                     Slots::push_inter(
                         &mut slots.best_new,
                         Some(&mut slots.second_new),
@@ -724,7 +692,7 @@ fn inter_shortlist(
                             cand: CompoundModes|
              -> crate::tile_writer::Result<()> {
                 let pred = InterPrediction::Compound(cand);
-                if let Some(satd) = luma_pred_satd(syntax, leaf, pred)? {
+                if let Some(satd) = luma_prediction_satd(syntax, leaf, pred)? {
                     Slots::push_inter(
                         &mut slots.best_comp,
                         None,
@@ -767,8 +735,7 @@ fn inter_shortlist(
 
             if inputs.preset.compound_types > 0
                 && best_comp_satd > (area >> 1)
-                && let Some(blend) =
-                    eval_compound_blend(syntax, coder, motion, leaf, best_comp, best_comp_satd)?
+                && let Some(blend) = eval_compound_blend(syntax, leaf, best_comp, best_comp_satd)?
             {
                 try_comp(
                     syntax,
@@ -894,8 +861,6 @@ fn inter_shortlist(
 #[inline(never)]
 pub(super) fn eval_compound_blend(
     syntax: &mut IntraTileSyntax,
-    coder: &SourceResidualCoder<'_>,
-    motion: &MotionSearch,
     leaf: &LeafBlock,
     best_comp: CompoundModes,
     satd: u64,
@@ -913,58 +878,16 @@ pub(super) fn eval_compound_blend(
     let Some(mvs) = codable(mvs.map_err(Into::into))? else {
         return Ok(None);
     };
-    let lists = [(best_comp.refs.0, mvs[0]), (best_comp.refs.1, mvs[1])];
-    COMPOUND_SCRATCH.with_borrow_mut(|scratch| {
-        let CompoundScratch {
-            src,
-            p0,
-            p1,
-            de,
-            ee,
-            mask,
-        } = scratch;
-        motion.compound_inputs(syntax, (lists, best_comp.filter), rect, [src, p0, p1])?;
-        de.resize(src.len(), 0);
-        ee.resize(src.len(), 0);
-        let [dd, sde, see, floor] =
-            kernels().compound_terms(src, (p0, p1), &mut de[..src.len()], &mut ee[..src.len()]);
-        let avg_cost = blend_cost(dd, 32 * sde, 1024 * see);
-        let mut best_blend: Option<(i64, CompoundType)> = None;
-        let mut keep_blend = |cost: i64, blend: CompoundType| {
-            if cost < avg_cost && best_blend.is_none_or(|(b, _)| cost < b) {
-                best_blend = Some((cost, blend));
-            }
-        };
-        for (cwp, &weight) in (0u8..).zip(types.cwp.iter().flatten()).skip(1) {
-            let m = 4 * i64::from(weight);
-            keep_blend(
-                blend_cost(dd, m * sde, m * m * see),
-                CompoundType::Average { cwp },
-            );
-        }
-        let run_masks = mask_can_beat(floor, avg_cost);
-        if run_masks
-            && types.wedge
-            && satd > 2 * (w * h) as u64
-            && let Some((cost, wedge)) = best_wedge((w, h), [dd, sde, see], (de, ee))
-        {
-            keep_blend(cost, wedge);
-        }
-        if run_masks && types.masked {
-            mask.resize(src.len(), 0);
-            let shift = u32::from(coder.bit_depth.bits() - 8);
-            kernels().diff_mask(p0, p1, shift, &mut mask[..src.len()]);
-            let moments =
-                kernels().mask_moments(&mask[..src.len()], &de[..src.len()], &ee[..src.len()]);
-            keep_blend(
-                blend_cost(dd, moments[0], moments[2]),
-                CompoundType::DiffWeighted { inverse: false },
-            );
-            keep_blend(
-                inverse_cost(dd, (sde, see), moments),
-                CompoundType::DiffWeighted { inverse: true },
-            );
-        }
-        Ok(best_blend.map(|(_, b)| b))
-    })
+    let costs = syntax.compound_costs(&CompoundQuery {
+        rect,
+        lists: [(best_comp.refs.0, mvs[0]), (best_comp.refs.1, mvs[1])],
+        filter: best_comp.filter,
+        types: CompoundTypes {
+            wedge: types.wedge && satd > 2 * (w * h) as u64,
+            ..types
+        },
+        bound: CompoundBound::Average,
+    })?;
+    let best = costs.types.into_iter().flatten();
+    Ok(best.min_by_key(|&(cost, _)| cost).map(|(_, blend)| blend))
 }

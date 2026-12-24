@@ -111,10 +111,37 @@ const fn builds_pyramid(fast_me: u8, range: i32) -> bool {
     fast_me == 0 || (fast_me == 1 && range > 16)
 }
 
-/// The motion search state of one frame.
-pub(crate) struct MotionSearch {
+const NO_SOURCE_BLOCK: TileWriterError =
+    TileWriterError::Unsupported("source block outside the plane");
+
+/// The samples a [`MotionSearch`] reads.
+struct SearchPlanes {
+    /// One for each list reference.
     references: Vec<Pyramid>,
     source: Pyramid,
+}
+
+impl SearchPlanes {
+    /// List reference `ref_frame` if it has the size of the frame.
+    fn unscaled(&self, ref_frame: usize) -> Option<&Pyramid> {
+        self.references.get(ref_frame).filter(|r| !r.scaled)
+    }
+
+    /// The full source from the luma `block` (`left, top, width, height`) on
+    /// and its stride, `None` for a block outside it.
+    fn source_at(
+        &self,
+        (left, top, width, height): (usize, usize, usize, usize),
+    ) -> Option<(&[u16], usize)> {
+        let source = &self.source.full;
+        let samples = source.block(left as i32, top as i32, width, height)?;
+        Some((samples, source.stride))
+    }
+}
+
+/// The motion search state of one frame.
+pub(crate) struct MotionSearch {
+    planes: SearchPlanes,
     range: i32,
     /// The preset's sub-pel depth, capped at the frame's vector precision:
     /// a finer position would not be codable.
@@ -274,8 +301,7 @@ impl MotionSearch {
             })
             .flatten();
         Ok(Some(Self {
-            references,
-            source,
+            planes: SearchPlanes { references, source },
             range,
             subpel_depth: preset.subpel_depth.min(3 - mv_step.ilog2().min(3) as u8),
             mv_step,
@@ -306,7 +332,7 @@ impl MotionSearch {
         &self,
         block: (usize, usize, usize, usize),
     ) -> Option<(&[u16], usize)> {
-        let (reference, mv) = (0..self.references.len())
+        let (reference, mv) = (0..self.planes.references.len())
             .filter_map(|r| Some((r, self.open_loop_leaf(r, block)?)))
             .min_by_key(|(_, leaf)| leaf.sad)
             .and_then(|(r, leaf)| Some((r, leaf.seeds[0]?)))
@@ -322,7 +348,7 @@ impl MotionSearch {
         (dx, dy): (i32, i32),
         (x, y, width, height): (usize, usize, usize, usize),
     ) -> Option<(&[u16], usize)> {
-        let reference = &self.references.get(reference).filter(|r| !r.scaled)?.full;
+        let reference = &self.planes.unscaled(reference)?.full;
         let samples = reference.block(x as i32 + dx, y as i32 + dy, width, height)?;
         Some((samples, reference.stride))
     }
@@ -334,7 +360,7 @@ impl MotionSearch {
 
     #[cfg(test)]
     pub(crate) fn max_pyramid_level(&self) -> usize {
-        self.source.max_level()
+        self.planes.source.max_level()
     }
 
     #[cfg(test)]
@@ -373,7 +399,7 @@ impl MotionSearch {
         backward_mask: u16,
         margin: u8,
     ) -> u16 {
-        let count = all_mvs.len().min(self.references.len()).min(16);
+        let count = all_mvs.len().min(self.planes.references.len()).min(16);
         if margin == 0 || count <= 1 {
             return u16::MAX;
         }
@@ -384,13 +410,14 @@ impl MotionSearch {
         let coarse = if self.hash_index.is_some() {
             0
         } else {
-            (width.min(height).ilog2().saturating_sub(2) as usize).min(self.source.max_level())
+            (width.min(height).ilog2().saturating_sub(2) as usize)
+                .min(self.planes.source.max_level())
         };
         let Ok(dims) = BlockDims::new(width >> coarse, height >> coarse) else {
             return u16::MAX;
         };
         let (sx, sy) = ((left >> coarse) as i32, (top >> coarse) as i32);
-        let Some(source) = self.source.level(coarse) else {
+        let Some(source) = self.planes.source.level(coarse) else {
             return u16::MAX;
         };
         let Some(src) = source.block(sx, sy, dims.width(), dims.height()) else {
@@ -402,7 +429,7 @@ impl MotionSearch {
             if bru_ref == Some(ref_frame) {
                 continue;
             }
-            let Some(candidate) = self.references[ref_frame].level(coarse) else {
+            let Some(candidate) = self.planes.references[ref_frame].level(coarse) else {
                 continue;
             };
             let mut positions = [(0i32, 0i32); 6];
@@ -451,9 +478,15 @@ impl MotionSearch {
         pred: MotionVector,
     ) -> Option<((i32, i32), u64, u32)> {
         let index = self.hash_index.as_ref()?;
-        let reference = self.references.get(ref_frame)?;
+        let reference = self.planes.references.get(ref_frame)?;
         let rate = |col: i32, row: i32| self.rate(MotionVector { row, col }, pred);
-        index.search(&self.source.full, &reference.full, ref_frame, block, &rate)
+        index.search(
+            &self.planes.source.full,
+            &reference.full,
+            ref_frame,
+            block,
+            &rate,
+        )
     }
 
     /// The vector, in `1/8` samples, that predicts the luma `block` (`left,
@@ -469,6 +502,7 @@ impl MotionSearch {
     ) -> Result<MotionVector> {
         let pred_mv = pred;
         let reference = self
+            .planes
             .references
             .get(ref_frame)
             .ok_or(TileWriterError::Unsupported("reference index"))?;
@@ -476,7 +510,7 @@ impl MotionSearch {
             .then(|| self.open_loop_leaf(ref_frame, block))
             .flatten();
         if self.fast_me >= 2
-            || (self.fast_me == 1 && (self.source.max_level() == 0 || self.fast_md >= 1))
+            || (self.fast_me == 1 && (self.planes.source.max_level() == 0 || self.fast_md >= 1))
             || (self.fast_me == 0 && self.fast_md >= 1)
         {
             let mut fast_seeds = [MotionVector::default(); 16];
@@ -487,11 +521,11 @@ impl MotionSearch {
                     fast_seed_len += 1;
                 }
             }
-            if self.fast_me == 0 && self.source.max_level() >= 2 {
+            if self.fast_me == 0 && self.planes.source.max_level() >= 2 {
                 let (_, _, width, height) = block;
                 let (left, top, _, _) = block;
                 let coarse = (width.min(height).ilog2().saturating_sub(2) as usize)
-                    .min(self.source.max_level());
+                    .min(self.planes.source.max_level());
                 let confident = open_loop
                     .as_ref()
                     .is_some_and(|leaf| leaf.sad <= self.me_seeds.saturating_mul(leaf.samples));
@@ -499,7 +533,7 @@ impl MotionSearch {
                     && !confident
                     && let Ok(dims) = BlockDims::new(width >> coarse, height >> coarse)
                     && let (Some(src_l), Some(ref_l)) =
-                        (self.source.level(coarse), reference.level(coarse))
+                        (self.planes.source.level(coarse), reference.level(coarse))
                 {
                     let (sx, sy) = ((left >> coarse) as i32, (top >> coarse) as i32);
                     let scale = FULL << coarse;
@@ -572,12 +606,12 @@ impl MotionSearch {
             return self.fast_subpel(syntax, ref_frame, block, mv, pred, vertical_axis);
         }
         let (left, top, width, height) = block;
-        let coarse =
-            (width.min(height).ilog2().saturating_sub(2) as usize).min(self.source.max_level());
+        let coarse = (width.min(height).ilog2().saturating_sub(2) as usize)
+            .min(self.planes.source.max_level());
         let cost = |level: usize, (dx, dy): (i32, i32)| -> Option<u64> {
             let dims = BlockDims::new(width >> level, height >> level).ok()?;
             let (sx, sy) = ((left >> level) as i32, (top >> level) as i32);
-            let source = self.source.level(level)?;
+            let source = self.planes.source.level(level)?;
             let candidate = reference.level(level)?;
             let sad = fullpel_sad(
                 source.block(sx, sy, dims.width(), dims.height())?,
@@ -611,7 +645,7 @@ impl MotionSearch {
             let (w, h) = (dims.width(), dims.height());
             let (sx, sy) = ((left >> level) as i32, (top >> level) as i32);
             let (Some(source), Some(candidate)) =
-                (self.source.level(level), reference.level(level))
+                (self.planes.source.level(level), reference.level(level))
             else {
                 return;
             };
@@ -771,14 +805,11 @@ impl MotionSearch {
             return ((0, 0), false, u64::MAX, false);
         };
         let (sx, sy) = (left as i32, top as i32);
-        let Some(src) = self.source.full.block(sx, sy, width, height) else {
+        let Some((src, full_stride)) = self.planes.source_at(block) else {
             return ((0, 0), false, u64::MAX, false);
         };
         let k = kernels();
-        let (src_stride, ref_stride) = (
-            self.source.full.stride << decimate,
-            reference.stride << decimate,
-        );
+        let (src_stride, ref_stride) = (full_stride << decimate, reference.stride << decimate);
         let source = (src, src_stride);
         let cost = |(dx, dy): (i32, i32), sad: u32| {
             let mv = MotionVector {
@@ -857,7 +888,7 @@ impl MotionSearch {
                     reference
                         .block(sx + best.1.0, sy + best.1.1, width, height)
                         .is_some_and(|p| {
-                            k.sad(src, self.source.full.stride, p, reference.stride, full_dims) == 0
+                            k.sad(src, full_stride, p, reference.stride, full_dims) == 0
                         })
                 });
             if exact {
@@ -878,9 +909,7 @@ impl MotionSearch {
                     let full_sad = BlockDims::new(width, height).ok().and_then(|full_dims| {
                         reference
                             .block(sx + best.1.0, sy + best.1.1, width, height)
-                            .map(|p| {
-                                k.sad(src, self.source.full.stride, p, reference.stride, full_dims)
-                            })
+                            .map(|p| k.sad(src, full_stride, p, reference.stride, full_dims))
                     });
                     match full_sad {
                         Some(sad) => {
@@ -1078,6 +1107,7 @@ impl MotionSearch {
     ) -> Result<(MotionVector, u64)> {
         let open_loop = self.open_loop_leaf(ref_frame, block);
         let reference = self
+            .planes
             .references
             .get(ref_frame)
             .ok_or(TileWriterError::Shape("reference frame"))?;
@@ -1199,12 +1229,10 @@ impl MotionSearch {
 
     /// The SAD of `block` at the zero vector of an unscaled reference 0.
     pub(crate) fn zero_sad(&self, block: (usize, usize, usize, usize)) -> Option<u64> {
-        let (left, top, width, height) = block;
-        let (reference, stride) = self.samples_at(0, (0, 0), block)?;
-        let source = &self.source.full;
-        let samples = source.block(left as i32, top as i32, width, height)?;
-        let dims = BlockDims::new(width, height).ok()?;
-        let sad = fullpel_sad(samples, source.stride, reference, stride, dims);
+        let (reference, reference_stride) = self.samples_at(0, (0, 0), block)?;
+        let (source, stride) = self.planes.source_at(block)?;
+        let dims = BlockDims::new(block.2, block.3).ok()?;
+        let sad = fullpel_sad(source, stride, reference, reference_stride, dims);
         Some(u64::from(sad))
     }
 
@@ -1219,18 +1247,12 @@ impl MotionSearch {
         let (left, top, width, height) = block;
         let decimate = row_step == 2 && height >= 16 && height.is_multiple_of(2);
         let step = if decimate { 2 } else { 1 };
-        let src = self
-            .source
-            .full
-            .block(left as i32, top as i32, width, height)
-            .ok_or(TileWriterError::Unsupported(
-                "source block outside the plane",
-            ))?;
+        let (src, stride) = self.planes.source_at(block).ok_or(NO_SOURCE_BLOCK)?;
         let xf = mv.col.rem_euclid(8) as u32;
         let yf = mv.row.rem_euclid(8) as u32;
         let dx = mv.col.div_euclid(8);
         let dy = mv.row.div_euclid(8);
-        if let Some(reference) = self.references.get(ref_frame).filter(|r| !r.scaled) {
+        if let Some(reference) = self.planes.unscaled(ref_frame) {
             let dims = BlockDims::new(width, height / step).map_err(TileWriterError::Kernel)?;
             if (xf | yf) == 0 {
                 if let Some(pred_blk) =
@@ -1240,7 +1262,7 @@ impl MotionSearch {
                 {
                     let sad = u64::from(fullpel_sad(
                         src,
-                        self.source.full.stride * step,
+                        stride * step,
                         pred_blk,
                         reference.full.stride * step,
                         dims,
@@ -1259,7 +1281,7 @@ impl MotionSearch {
                 )
             {
                 let sad = fast_bilinear_sad(
-                    (src, self.source.full.stride),
+                    (src, stride),
                     (pred_blk, reference.full.stride),
                     dims,
                     (xf, yf),
@@ -1274,10 +1296,10 @@ impl MotionSearch {
         let dims = BlockDims::new(width, height).map_err(TileWriterError::Kernel)?;
         let motion = (mv, InterpolationFilter::Bilinear);
         with_predictions(|[predicted, ..]| {
-            let n = predict_into_buf(syntax, ref_frame, block, motion, predicted)?;
+            let n = predict_into(syntax, ref_frame, block, motion, predicted)?;
             Ok::<_, TileWriterError>(u64::from(kernels().sad(
                 src,
-                self.source.full.stride,
+                stride,
                 &predicted[..n],
                 width,
                 dims,
@@ -1317,7 +1339,7 @@ impl MotionSearch {
             };
             let motion = (mv, filter);
             with_predictions(|[predicted, ..]| {
-                let n = predict_into_buf(syntax, ref_frame, block, motion, predicted)?;
+                let n = predict_into(syntax, ref_frame, block, motion, predicted)?;
                 self.satd(block, &predicted[..n])
             })?
         };
@@ -1346,16 +1368,15 @@ impl MotionSearch {
                 let (left, top, width, height) = block;
                 let n = width * height;
                 let dims = BlockDims::new(width, height).map_err(TileWriterError::Kernel)?;
-                let unscaled = |at: usize| self.references.get(at).filter(|r| !r.scaled);
-                let pair = unscaled(ref0).zip(unscaled(ref1));
+                let pair = self.planes.unscaled(ref0).zip(self.planes.unscaled(ref1));
                 let bilinear = use_bilinear
                     && pair.is_some_and(|(r0, r1)| {
                         Self::fill_bilinear(r0, (left, top), dims, mv0, p0)
                             && Self::fill_bilinear(r1, (left, top), dims, mv1, p1)
                     });
                 if !bilinear {
-                    predict_into_buf(syntax, ref0, block, (mv0, filter), p0)?;
-                    predict_into_buf(syntax, ref1, block, (mv1, filter), p1)?;
+                    predict_into(syntax, ref0, block, (mv0, filter), p0)?;
+                    predict_into(syntax, ref1, block, (mv1, filter), p1)?;
                 }
                 if average.len() < n {
                     average.resize(n, 0);
@@ -1364,7 +1385,7 @@ impl MotionSearch {
                 self.satd(block, &average[..n])
             }
             [(ref0, mv0)] => {
-                let n = predict_into_buf(syntax, ref0, block, (mv0, filter), p0)?;
+                let n = predict_into(syntax, ref0, block, (mv0, filter), p0)?;
                 self.satd(block, &p0[..n])
             }
             _ => Err(TileWriterError::Unsupported("one or two prediction lists")),
@@ -1406,47 +1427,17 @@ impl MotionSearch {
         true
     }
 
-    /// Fills `[source, p0, p1]` with the row-major source luma of `block`
-    /// and the decoder's luma predictions of `block` from the two
-    /// `(reference, vector)` `lists` with `filter`.
-    pub(crate) fn compound_inputs(
-        &self,
-        syntax: &IntraTileSyntax,
-        (lists, filter): ([(usize, MotionVector); 2], InterpolationFilter),
-        block: (usize, usize, usize, usize),
-        [rows, p0, p1]: [&mut Vec<u16>; 3],
-    ) -> Result<()> {
-        let (left, top, width, height) = block;
-        let source = &self.source.full;
-        let samples = source.block(left as i32, top as i32, width, height).ok_or(
-            TileWriterError::Unsupported("source block outside the plane"),
-        )?;
-        rows.clear();
-        for row in samples.chunks(source.stride).take(height) {
-            rows.extend_from_slice(&row[..width]);
-        }
-        let [(ref0, mv0), (ref1, mv1)] = lists;
-        predict_into(syntax, ref0, block, (mv0, filter), p0)?;
-        predict_into(syntax, ref1, block, (mv1, filter), p1)
-    }
-
     /// The cost of `bits` in SAD units.
     pub(crate) fn bits_cost(&self, bits: Bits) -> u64 {
         (bits.0 * self.sad_lambda_q8) >> 16
     }
 
     /// SATD between the source luma of `block` and the row-major `predicted`.
-    pub(crate) fn satd(
-        &self,
-        (left, top, width, height): (usize, usize, usize, usize),
-        predicted: &[u16],
-    ) -> Result<u64> {
-        let source = &self.source.full;
-        let samples = source.block(left as i32, top as i32, width, height).ok_or(
-            TileWriterError::Unsupported("source block outside the plane"),
-        )?;
+    fn satd(&self, block: (usize, usize, usize, usize), predicted: &[u16]) -> Result<u64> {
+        let (_, _, width, height) = block;
+        let (src, stride) = self.planes.source_at(block).ok_or(NO_SOURCE_BLOCK)?;
         let dims = BlockDims::new(width, height).map_err(TileWriterError::Kernel)?;
-        Ok(kernels().satd(samples, source.stride, predicted, width, dims))
+        Ok(kernels().satd(src, stride, predicted, width, dims))
     }
 
     /// Direct whole-pel luma SATD from `ref_frame`'s full plane without
@@ -1454,29 +1445,19 @@ impl MotionSearch {
     pub(crate) fn integer_satd(
         &self,
         ref_frame: usize,
-        (left, top, width, height): (usize, usize, usize, usize),
+        block: (usize, usize, usize, usize),
         mv: MotionVector,
     ) -> Option<u64> {
         if ((mv.row | mv.col) & 7) != 0 {
             return None;
         }
-        let reference = self.references.get(ref_frame).filter(|r| !r.scaled)?;
+        let (left, top, width, height) = block;
+        let reference = &self.planes.unscaled(ref_frame)?.full;
         let (dx, dy) = (mv.col >> 3, mv.row >> 3);
-        let src = self
-            .source
-            .full
-            .block(left as i32, top as i32, width, height)?;
-        let pred = reference
-            .full
-            .block(left as i32 + dx, top as i32 + dy, width, height)?;
+        let (src, stride) = self.planes.source_at(block)?;
+        let pred = reference.block(left as i32 + dx, top as i32 + dy, width, height)?;
         let dims = BlockDims::new(width, height).ok()?;
-        Some(kernels().satd(
-            src,
-            self.source.full.stride,
-            pred,
-            reference.full.stride,
-            dims,
-        ))
+        Some(kernels().satd(src, stride, pred, reference.stride, dims))
     }
 
     /// Sub-pixel luma SATD using fast 2-tap bilinear interpolation on padded
@@ -1499,11 +1480,8 @@ impl MotionSearch {
             mv.col.rem_euclid(FULL) as u32,
             mv.row.rem_euclid(FULL) as u32,
         );
-        if let Some(reference) = self.references.get(ref_frame).filter(|r| !r.scaled)
-            && let Some(src) = self
-                .source
-                .full
-                .block(left as i32, top as i32, width, height)
+        if let Some(reference) = self.planes.unscaled(ref_frame)
+            && let Some((src, stride)) = self.planes.source_at(block)
             && let Some(pred) = reference.full.block(
                 left as i32 + dx,
                 top as i32 + dy,
@@ -1518,11 +1496,11 @@ impl MotionSearch {
                     p0.resize(n, 0);
                 }
                 fast_bilinear_predict(pred, reference.full.stride, p0, dims, (xf, yf));
-                Ok(kernels().satd(src, self.source.full.stride, &p0[..n], width, dims))
+                Ok(kernels().satd(src, stride, &p0[..n], width, dims))
             });
         }
         with_predictions(|[p0, ..]| {
-            let n = predict_into_buf(syntax, ref_frame, block, (mv, filter), p0)?;
+            let n = predict_into(syntax, ref_frame, block, (mv, filter), p0)?;
             self.satd(block, &p0[..n])
         })
     }
@@ -1680,21 +1658,10 @@ fn resample_scaled_reference(
     }))
 }
 
-/// The decoder's row-major luma prediction of `block` from list reference
-/// `ref_frame` with `(mv, filter)` into `predicted`, reusing its allocation.
-fn predict_into(
-    syntax: &IntraTileSyntax,
-    ref_frame: usize,
-    block: (usize, usize, usize, usize),
-    motion: (MotionVector, InterpolationFilter),
-    predicted: &mut Vec<u16>,
-) -> Result<()> {
-    let n = predict_into_buf(syntax, ref_frame, block, motion, predicted)?;
-    predicted.truncate(n);
-    Ok(())
-}
-
-fn predict_into_buf(
+/// Writes the decoder's row-major luma prediction of `block` from list
+/// reference `ref_frame` with `(mv, filter)` to the front of `predicted`,
+/// which only grows, and returns its length.
+pub(crate) fn predict_into(
     syntax: &IntraTileSyntax,
     ref_frame: usize,
     block: (usize, usize, usize, usize),
@@ -1906,6 +1873,10 @@ mod tests {
         assert!(full.level(1).is_some() && full.level(2).is_some());
     }
 
+    fn reference(search: &MotionSearch) -> &Plane<u16> {
+        &search.planes.references[0].full
+    }
+
     #[test]
     fn fast_fullpel_bounds_steps_and_gradient_axis() {
         let sample = |x: i32, y: i32| -> u16 {
@@ -1925,8 +1896,10 @@ mod tests {
                 }
             });
             MotionSearch {
-                references: vec![Pyramid::build(Arc::new(reference), false)],
-                source: Pyramid::build(Arc::new(source), false),
+                planes: SearchPlanes {
+                    references: vec![Pyramid::build(Arc::new(reference), false)],
+                    source: Pyramid::build(Arc::new(source), false),
+                },
                 range,
                 subpel_depth: 1,
                 mv_step: 2,
@@ -1943,7 +1916,7 @@ mod tests {
         let zero = MotionVector::default();
 
         let l1 = make_search(1, 8, (5, 0));
-        let (mv1, _) = l1.fast_fullpel(&l1.references[0].full, block, &[], None, zero);
+        let (mv1, _) = l1.fast_fullpel(reference(&l1), block, &[], None, zero);
         assert_eq!(mv1, (5, 0), "level 1 step-2 diamond reaches beyond 3 steps");
 
         let confident_open = OpenLoopLeaf {
@@ -1956,12 +1929,12 @@ mod tests {
                 sad,
                 ..confident_open
             };
-            let (mv, _) = l1.fast_fullpel(&l1.references[0].full, block, &[], Some(&open), zero);
+            let (mv, _) = l1.fast_fullpel(reference(&l1), block, &[], Some(&open), zero);
             assert_eq!(mv, expected, "level 1 open-loop SAD {sad}");
         }
 
         let l2 = make_search(2, 8, (5, 0));
-        let (mv2_unseeded, _) = l2.fast_fullpel(&l2.references[0].full, block, &[], None, zero);
+        let (mv2_unseeded, _) = l2.fast_fullpel(reference(&l2), block, &[], None, zero);
         assert!(
             mv2_unseeded.0.abs() + mv2_unseeded.1.abs() <= 3,
             "level 2 bounded to at most 3 small-diamond steps, got {mv2_unseeded:?}"
@@ -1971,20 +1944,18 @@ mod tests {
             row: 0,
             col: 4 * FULL,
         });
-        let (mv2_seeded, _) =
-            l2.fast_fullpel(&l2.references[0].full, block, &[], Some(&open), zero);
+        let (mv2_seeded, _) = l2.fast_fullpel(reference(&l2), block, &[], Some(&open), zero);
         assert_eq!(mv2_seeded, (5, 0), "level 2 refines from open-loop seed");
 
         for (shift, vertical) in [((3, 0), false), ((0, -3), true)] {
             let search = make_search(3, 8, shift);
-            let (mv, axis) =
-                search.fast_fullpel(&search.references[0].full, block, &[], None, zero);
+            let (mv, axis) = search.fast_fullpel(reference(&search), block, &[], None, zero);
             assert!(mv.0.abs() + mv.1.abs() <= 1);
             assert_eq!(axis, vertical, "level 3 shift {shift:?}");
         }
         for shift in [(-1, 0), (1, 0)] {
             let search = make_search(3, 8, shift);
-            let reference = &search.references[0].full;
+            let reference = reference(&search);
             for block in [(20, 20, 8, 8), (20, 16, 8, 16)] {
                 assert_eq!(
                     search.fast_fullpel(reference, block, &[], None, zero),
@@ -1994,8 +1965,7 @@ mod tests {
         }
 
         let l3_tie = make_search(3, 8, (0, 0));
-        let (mv3_tie, vert_tie) =
-            l3_tie.fast_fullpel(&l3_tie.references[0].full, block, &[], None, zero);
+        let (mv3_tie, vert_tie) = l3_tie.fast_fullpel(reference(&l3_tie), block, &[], None, zero);
         assert_eq!(mv3_tie, (0, 0));
         assert!(
             !vert_tie,
@@ -2004,7 +1974,7 @@ mod tests {
 
         let l3_zero_range = make_search(3, 0, (1, 0));
         let (mv3_0, _) =
-            l3_zero_range.fast_fullpel(&l3_zero_range.references[0].full, block, &[], None, zero);
+            l3_zero_range.fast_fullpel(reference(&l3_zero_range), block, &[], None, zero);
         assert_eq!(mv3_0, (0, 0), "range 0 skips full-pel refinement");
     }
 

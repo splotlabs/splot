@@ -10,14 +10,16 @@
 
 use fearless_simd::{
     Bytes as _, Simd, SimdBase, SimdCombine as _, SimdInt as _, SimdIntWiden as _, SimdNarrow as _,
-    SimdSplit as _, SimdWiden as _, i32x8, i64x4, u8x16, u8x32, u16x8, u16x16,
+    SimdSplit as _, SimdWiden as _, i32x8, i64x4, u8x16, u8x32, u16x8,
 };
 use splot_recon::ReconSample;
 
+use super::distortion::packs;
 #[cfg(target_arch = "x86_64")]
 use super::pack_top_u8_8;
 use super::{
-    WideProducts, fresh_lanes, lanes32, last_group, load_last_i32x8, load_last_u8x16, store_last,
+    BlockDims, WideProducts, fresh_lanes, lanes32, last_group, load_last_i32x8, load_last_u8x16,
+    store_last,
 };
 #[cfg(target_arch = "x86_64")]
 use fearless_simd::{Avx2, SimdInto as _};
@@ -29,20 +31,23 @@ const DIFF_BASE: u8 = 38;
 /// Samples whose products fit the `i32` lanes of one sum.
 const BATCH: usize = 1 << 14;
 
-/// `[Σd², Σd·e, Σe², Σr²]` over the samples of a block, with `d·e` and `e²` of
+/// `[Σd², Σd·e, Σe², Σr²]` over the block of `dims` with the strided source
+/// `s` and the row-major predictions `p0` and `p1`, with `d·e` and `e²` of
 /// each sample into `de` and `ee`. `r` is the distance of the source from the
 /// interval between the two predictions, so `Σr²` is at most the squared error
 /// of any mask.
 #[cfg(test)]
 pub(crate) fn terms_scalar<T: ReconSample>(
-    s: &[T],
+    (s, stride): (&[T], usize),
     (p0, p1): (&[T], &[T]),
+    dims: BlockDims,
     de: &mut [i32],
     ee: &mut [i32],
 ) -> [i64; 4] {
     let mut sums = [0; 4];
-    for i in 0..s.len() {
-        let [source, first, second] = [s, p0, p1].map(|row| i32::from(row[i].to_u16()));
+    for i in 0..dims.width() * dims.height() {
+        let s = s[i / dims.width() * stride + i % dims.width()];
+        let [source, first, second] = [s, p0[i], p1[i]].map(|sample| i32::from(sample.to_u16()));
         let (d, e) = (source - second, first - second);
         (de[i], ee[i]) = (d * e, e * e);
         let nearest = source.clamp(first.min(second), first.max(second));
@@ -54,42 +59,54 @@ pub(crate) fn terms_scalar<T: ReconSample>(
     sums
 }
 
-/// [`terms_scalar`] in 16 lanes. A partial group is first: it writes zeros for
-/// its stale lanes, which the full groups then replace.
+/// [`terms_scalar`] in 16 lanes.
 pub(crate) fn terms_simd<T: ReconSample>(
-    s: &[T],
+    (s, stride): (&[T], usize),
     (p0, p1): (&[T], &[T]),
+    dims: BlockDims,
     de: &mut [i32],
     ee: &mut [i32],
 ) -> [i64; 4] {
-    if s.len() > BATCH {
-        let ((s, s_rest), (p0, p0_rest)) = (s.split_at(BATCH), p0.split_at(BATCH));
-        let (p1, p1_rest) = p1.split_at(BATCH);
-        let (de, de_rest) = de.split_at_mut(BATCH);
-        let (ee, ee_rest) = ee.split_at_mut(BATCH);
-        let sums = terms_simd(s, (p0, p1), de, ee);
-        let rest = terms_simd(s_rest, (p0_rest, p1_rest), de_rest, ee_rest);
+    let len = dims.width() * dims.height();
+    if len > BATCH {
+        let height = dims.height() / 2;
+        let dims = BlockDims { height, ..dims };
+        let ((p0, p0_rest), (p1, p1_rest)) = (p0.split_at(len / 2), p1.split_at(len / 2));
+        let (de, de_rest) = de.split_at_mut(len / 2);
+        let (ee, ee_rest) = ee.split_at_mut(len / 2);
+        let sums = terms_simd((s, stride), (p0, p1), dims, de, ee);
+        let rest = (&s[height * stride..], stride);
+        let rest = terms_simd(rest, (p0_rest, p1_rest), dims, de_rest, ee_rest);
         return core::array::from_fn(|i| sums[i] + rest[i]);
     }
-    super::encode_simd!(simd => terms_kernel(simd, s, (p0, p1), de, ee))
+    super::encode_simd!(simd => terms_kernel(simd, (s, stride), (p0, p1), dims, de, ee))
 }
 
 #[inline]
 fn terms_kernel<S: Simd, T: ReconSample>(
     simd: S,
-    s: &[T],
+    s: (&[T], usize),
     (p0, p1): (&[T], &[T]),
+    dims: BlockDims,
     de: &mut [i32],
     ee: &mut [i32],
 ) -> [i64; 4] {
-    let len = s.len();
-    let (p0, p1, de, ee) = (&p0[..len], &p1[..len], &mut de[..len], &mut ee[..len]);
+    let len = dims.width() * dims.height();
+    let outs = de[..len].as_chunks_mut().0.iter_mut();
+    let outs = outs.zip(ee[..len].as_chunks_mut().0);
+    let mut rest = p1[..len].as_chunks().0.iter().zip(outs);
     let mut sums = [i32x8::splat(simd, 0); 4];
-    let mut group = {
+    packs(
+        simd,
+        s,
+        (p0, dims.width()),
+        dims,
         #[inline(always)]
-        |s: &[T; 16], p0: &[T; 16], p1: &[T; 16], fresh: u16x16<S>| {
-            let s = T::lanes(simd, s) & fresh;
-            let (p0, p1) = (T::lanes(simd, p0) & fresh, T::lanes(simd, p1) & fresh);
+        |s, p0| {
+            let Some((p1, (de_out, ee_out))) = rest.next() else {
+                return;
+            };
+            let p1 = T::lanes(simd, p1);
             let (d, e) = ((s - p1).cast_signed(), (p0 - p1).cast_signed());
             let r = (s - s.max(p0.min(p1)).min(p0.max(p1))).cast_signed();
             let (de, ee) = (d.widening_mul(e), e.widening_mul(e));
@@ -97,27 +114,10 @@ fn terms_kernel<S: Simd, T: ReconSample>(
             sums[1] += de.0 + de.1;
             sums[2] += ee.0 + ee.1;
             sums[3] += r.pairwise_dot_product(r);
-            (de.0.combine(de.1), ee.0.combine(ee.1))
-        }
-    };
-    if !len.is_multiple_of(16) {
-        let [pad, pad0, pad1] = &mut [[T::default(); 16]; 3];
-        let (s, p0, p1) = (
-            last_group(s, pad),
-            last_group(p0, pad0),
-            last_group(p1, pad1),
-        );
-        let terms = group(s, p0, p1, u16x16::load_array(simd, fresh_lanes(len % 16)));
-        store_last(de, &terms.0.into());
-        store_last(ee, &terms.1.into());
-    }
-    let preds = p0.as_chunks().0.iter().zip(p1.as_chunks().0);
-    let outs = de.as_chunks_mut().0.iter_mut().zip(ee.as_chunks_mut().0);
-    for ((s, (p0, p1)), (de, ee)) in s.as_chunks().0.iter().zip(preds).zip(outs) {
-        let terms = group(s, p0, p1, u16x16::splat(simd, u16::MAX));
-        terms.0.store_array(de);
-        terms.1.store_array(ee);
-    }
+            de.0.combine(de.1).store_array(de_out);
+            ee.0.combine(ee.1).store_array(ee_out);
+        },
+    );
     sums.map(|sum| {
         let (lo, hi) = sum.widen();
         (lo + hi).reduce_sum()
@@ -364,23 +364,33 @@ mod tests {
 
     use super::*;
 
-    fn check_terms<T: ReconSample>(len: usize) {
-        for [s, p0, p1] in test_rows::<T, 3>(len) {
+    fn check_terms<T: ReconSample>((w, h): (usize, usize)) {
+        let (dims, len, stride) = (BlockDims::new(w, h).unwrap(), w * h, w + 3);
+        for [s, p0, p1] in test_rows::<T, 3>(stride * h) {
             let mut terms = [(); 2].map(|()| [(); 2].map(|()| vec![-9; len + GUARDS]));
             let [[de, ee], [scalar_de, scalar_ee]] = &mut terms;
-            let sums = terms_simd(&s, (&p0, &p1), de, ee);
-            let scalar = terms_scalar(&s, (&p0, &p1), scalar_de, scalar_ee);
-            assert_eq!(sums, scalar, "{len} {}", T::TYPE_NAME);
-            assert!(terms[0] == terms[1], "{len} {}", T::TYPE_NAME);
+            let (s, preds) = ((&s[..], stride), (&p0[..len], &p1[..len]));
+            let sums = terms_simd(s, preds, dims, de, ee);
+            let scalar = terms_scalar(s, preds, dims, scalar_de, scalar_ee);
+            assert_eq!(sums, scalar, "{dims:?} {}", T::TYPE_NAME);
+            assert!(terms[0] == terms[1], "{dims:?} {}", T::TYPE_NAME);
         }
     }
 
     /// Up to a 256x256 block, whose sums of extreme samples exceed `i32`.
     #[test]
     fn terms_match_scalar() {
-        for len in tail_lengths(16).chain([64, 4096, BATCH, BATCH + 17, 4 * BATCH]) {
-            check_terms::<u8>(len);
-            check_terms::<u16>(len);
+        for size in [
+            (4, 4),
+            (4, 16),
+            (8, 8),
+            (16, 4),
+            (32, 8),
+            (64, 64),
+            (256, 256),
+        ] {
+            check_terms::<u8>(size);
+            check_terms::<u16>(size);
         }
     }
 
@@ -424,15 +434,16 @@ mod tests {
         /// form of the module docs, scaled by 4096, and is at least the floor.
         #[test]
         fn moments_score_the_blend(
-            s in prop::collection::vec(0u16..256, 1..40),
-            p0 in prop::collection::vec(30u16..256, 40),
-            p1 in prop::collection::vec(0u16..200, 40),
-            mask in prop::collection::vec(0u8..=64, 40),
+            s in prop::collection::vec(0u16..256, 32),
+            p0 in prop::collection::vec(30u16..256, 32),
+            p1 in prop::collection::vec(0u16..200, 32),
+            mask in prop::collection::vec(0u8..=64, 32),
         ) {
             let len = s.len();
             let (mut de, mut ee) = (vec![0; len], vec![0; len]);
-            let [dd, _, _, floor] = terms_simd(&s, (&p0, &p1), &mut de, &mut ee);
-            let [mde, _, mmee] = mask_moments_simd(&mask[..len], &de, &ee);
+            let dims = BlockDims::new(8, 4).unwrap();
+            let [dd, _, _, floor] = terms_simd((&s, 8), (&p0, &p1), dims, &mut de, &mut ee);
+            let [mde, _, mmee] = mask_moments_simd(&mask, &de, &ee);
             let explicit: i64 = (0..len)
                 .map(|i| {
                     let (m, a, b) = (i64::from(mask[i]), i64::from(p0[i]), i64::from(p1[i]));

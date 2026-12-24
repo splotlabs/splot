@@ -3,10 +3,9 @@
 
 //! The SATD of TIP predictions, kept for each 8x8 unit.
 
-use crate::encoder_syntax::{InterPrediction, IntraTileSyntax, LeafBlock, MotionVector, tx_log2};
+use crate::encoder_syntax::{InterPrediction, IntraTileSyntax, LeafBlock, MotionVector};
 use crate::intra_frame::SourceResidualCoder;
-use crate::kernels::{BlockDims, kernels};
-use crate::mode_decision::codable;
+use crate::mode_decision::{codable, luma_prediction_satd};
 
 /// The side in samples of the region whose units [`TipSatds`] keeps.
 const REGION: usize = 128;
@@ -78,17 +77,16 @@ const fn unit(x: usize, y: usize) -> usize {
 pub(crate) fn tip_satd(
     syntax: &mut IntraTileSyntax,
     coder: &mut SourceResidualCoder<'_>,
-    (leaf, (left, top, width, height)): (&LeafBlock, (usize, usize, usize, usize)),
+    (leaf, rect): (&LeafBlock, (usize, usize, usize, usize)),
     (prediction, mv): (InterPrediction, MotionVector),
 ) -> crate::tile_writer::Result<Option<u64>> {
-    let visible = coder.source.visible_luma()?;
+    let (left, top, width, height) = rect;
     let units16 = syntax.tip_16x16_units((width, height));
     let kept = width.max(height) <= REGION
         && (left | top).is_multiple_of(if units16 { 16 } else { 8 })
-        && left + width <= visible.0.next_multiple_of(8)
-        && top + height <= visible.1.next_multiple_of(8);
+        && syntax.samples.stores_luma(rect)?;
     let motion = (mv, units16);
-    let mut units = if kept {
+    let units = if kept {
         coder.tip_satds.units(motion, (left, top))
     } else {
         None
@@ -104,32 +102,19 @@ pub(crate) fn tip_satd(
             return Ok(sum);
         }
     }
+    let Some(units) = units else {
+        return luma_prediction_satd(syntax, leaf, prediction);
+    };
     let predicted = syntax.luma_prediction(leaf, prediction);
     let Some(blocks) = codable(predicted.map_err(Into::into))? else {
         return Ok(None);
     };
     let mut sum = 0;
     for tx in &blocks {
-        let Some(units) = &mut units else {
-            sum += syntax.samples.block_satd(tx)?;
-            continue;
-        };
-        let samples = syntax.samples.copy(tx)?;
-        let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
-        let (source, stride) = coder.source.at(tx);
-        for y in (0..1 << log2_h).step_by(8) {
-            for x in (0..1 << log2_w).step_by(8) {
-                let satd = kernels().satd(
-                    &source[y * stride + x..],
-                    stride,
-                    &samples[(y << log2_w) + x..],
-                    1 << log2_w,
-                    BlockDims::SQUARE_8,
-                );
-                sum += satd;
-                units[unit(tx.x + x, tx.y + y)] = satd as u32;
-            }
-        }
+        syntax.samples.unit_satds(tx, |(x, y), satd| {
+            sum += satd;
+            units[unit(x, y)] = satd as u32;
+        })?;
     }
     Ok(Some(sum))
 }

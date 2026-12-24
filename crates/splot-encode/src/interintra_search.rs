@@ -159,18 +159,9 @@ impl TrialCoder<'_, '_> {
     ) -> Result<Option<InterPrediction>> {
         let mut best: Option<(u64, InterPrediction)> = None;
         for prediction in variants {
-            let Some(blocks) = codable(
-                self.syntax
-                    .luma_prediction(leaf, prediction)
-                    .map_err(Into::into),
-            )?
-            else {
+            let Some(mut cost) = luma_prediction_satd(self.syntax, leaf, prediction)? else {
                 continue;
             };
-            let mut cost = 0;
-            for tx in &blocks {
-                cost += self.syntax.samples.block_satd(tx)?;
-            }
             let mut sink = RateSink::adapting();
             self.syntax.price_inter_modes(leaf, prediction, &mut sink)?;
             if matches!(prediction, InterPrediction::Warp(_)) {

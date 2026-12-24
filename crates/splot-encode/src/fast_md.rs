@@ -22,7 +22,7 @@ use intra::{
 use partition::{FastLevels, select_fast_levels};
 
 use crate::mode_decision::estimate_search::EstimateResidualCoder;
-use crate::mode_decision::{codable, two_pass_partition};
+use crate::mode_decision::{codable, luma_prediction_satd, two_pass_partition};
 pub(crate) use screen_tree::ScreenTree;
 pub(crate) use staged::choose_leaf_shortlist;
 pub(crate) use tip_satd::{TIP_VECTORS, TipSatds, tip_satd};
@@ -1190,15 +1190,14 @@ fn choose_inter_leaf(
             && let Some((_, dist, bits, vectors, comp)) = best_comp
             && dist > 2 * area
             && best.is_some_and(|(_, d, ..)| dist <= d.saturating_mul(3) / 2 + area)
-            && let Some(blend) =
-                staged::eval_compound_blend(syntax, coder, motion, leaf, comp, dist)?
+            && let Some(blend) = staged::eval_compound_blend(syntax, leaf, comp, dist)?
         {
             let type_bits = match blend {
                 CompoundType::Wedge { .. } => 7,
                 _ => 2,
             };
             let pred = InterPrediction::Compound(CompoundModes { blend, ..comp });
-            if let Some(satd) = staged::luma_pred_satd(syntax, leaf, pred)? {
+            if let Some(satd) = luma_prediction_satd(syntax, leaf, pred)? {
                 let choice = LeafChoice::inter(pred);
                 consider(&mut best, satd, bits + type_bits, vectors, choice);
             }
