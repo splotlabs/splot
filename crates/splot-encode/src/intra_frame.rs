@@ -1102,11 +1102,7 @@ impl IntraFrameCoder {
             }),
             bawp: core.inter_tail.as_ref().is_some_and(|tail| tail.allow_bawp),
         };
-        let wavefront = self.preset.wavefront
-            && !single_pass
-            && bv_search.is_none()
-            && !self.preset.palette
-            && bru_params.is_none();
+        let wavefront = self.preset.wavefront && !single_pass && bru_params.is_none();
         let search = |writer: &mut KeyFrameTileWriter, coder: &mut SourceResidualCoder| {
             self.cancel.check()?;
             let root = writer.next_superblock_root().ok_or(Error::Unsupported {

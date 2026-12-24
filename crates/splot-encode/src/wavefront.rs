@@ -9,16 +9,18 @@
 //! once its left and top-right neighbours are committed: the row facade first
 //! imports the bottom edge of the row above up to the top-right superblock,
 //! and prices from its own CDFs (where the left neighbour left them) averaged
-//! three to one with the top-right neighbour's. Committing codes the decision
+//! three to one with the top-right neighbour's. In a frame with the global area
+//! of IntraBC, a superblock also waits for all superblocks that the legal block
+//! vectors can read (§ 6.19.7.12), and the row facade imports their
+//! reconstruction. Committing codes the decision
 //! into the row facade with adapting rates and keeps its transform decisions.
 //! One raster-order drainer replays committed superblocks onto the tile writer
 //! without spawning per-superblock write tasks or blocking search workers on
 //! the writer lock, keeping its reconstruction identical to the row facades'.
 
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
-use splot_core::tile::InlineVec;
 use splot_parallel::WorkerPool;
 
 use crate::encoder_syntax::SuperblockEdge;
@@ -27,11 +29,13 @@ use crate::intra_frame::coding;
 use crate::loop_filter::{CodedTile, DecidedSuperblock, FrameDecisions};
 use crate::tile_writer::{KeyFrameTileWriter, ResidualCoder};
 
-/// The facade, coder and import position of one superblock row.
+/// The facade, coder and import position of one superblock row. The facade
+/// holds the reconstruction of all rows before `complete`.
 struct Row<C> {
     writer: KeyFrameTileWriter,
     coder: C,
     imported: usize,
+    complete: usize,
 }
 
 #[cfg(test)]
@@ -60,6 +64,8 @@ pub(crate) fn code_tile<C: ResidualCoder + Send>(
     let row_state: Vec<Mutex<Option<Row<C>>>> = slots(rows);
     let free_rows: Mutex<Vec<Row<C>>> = Mutex::new(Vec::new());
     let edges: Vec<Mutex<Option<SuperblockEdge>>> = slots(count);
+    let reach = writer.syntax().copy_reach(rows);
+    let copied: Vec<OnceLock<_>> = (0..count).map(|_| OnceLock::new()).collect();
     #[cfg(test)]
     let checks: Vec<Mutex<Option<SuperblockEdge>>> = slots(count);
 
@@ -85,6 +91,7 @@ pub(crate) fn code_tile<C: ResidualCoder + Send>(
                 writer,
                 coder: coder(),
                 imported: 0,
+                complete: 0,
             }
         };
         let root = row
@@ -109,6 +116,18 @@ pub(crate) fn code_tile<C: ResidualCoder + Send>(
                 row.imported += 1;
             }
         }
+        for (above, ahead) in (row.complete..r.saturating_sub(1)).rev().zip(&reach) {
+            let last = (c + ahead + 1).min(cols);
+            let first = if c > 0 { (c + ahead).min(cols) } else { 0 };
+            for samples in &copied[above * cols + first..above * cols + last] {
+                let samples = samples.get().ok_or(Error::Unsupported {
+                    what: "a copy source before its reconstruction",
+                })?;
+                syntax
+                    .import_samples(samples)
+                    .map_err(coding("copy source"))?;
+            }
+        }
         let decided = search(&mut row.writer, &mut row.coder)?;
         let mut decisions = FrameDecisions::default();
         decisions
@@ -116,7 +135,11 @@ pub(crate) fn code_tile<C: ResidualCoder + Send>(
             .map_err(coding("superblock commit"))?;
         if r + 1 < rows {
             let edge = row.writer.syntax_mut().superblock_edge(root);
-            *lock(&edges[index])? = Some(edge.map_err(coding("superblock edge"))?);
+            let edge = edge.map_err(coding("superblock edge"))?;
+            if !reach.is_empty() {
+                let _ = copied[index].set(edge.samples());
+            }
+            *lock(&edges[index])? = Some(edge);
         }
         #[cfg(test)]
         {
@@ -126,6 +149,7 @@ pub(crate) fn code_tile<C: ResidualCoder + Send>(
         if c + 1 < cols {
             *lock(&row_state[r])? = Some(row);
         } else {
+            row.complete = r + 1;
             lock(&free_rows)?.push(row);
         }
         Ok(decisions)
@@ -188,7 +212,7 @@ pub(crate) fn code_tile<C: ResidualCoder + Send>(
         })
     };
 
-    let preds = predecessors(rows, cols);
+    let preds = predecessors(rows, cols, &reach);
     run_graph(
         pool,
         &preds,
@@ -245,21 +269,24 @@ fn drain_raster<S>(
 
 /// The predecessors of each node of a `rows x cols` superblock wavefront:
 /// node `i` searches superblock `i` in raster order after its left and
-/// top-right (or, in the last column, top) neighbours. Every predecessor has
-/// a smaller index, so index order runs one superblock row at a time.
-fn predecessors(rows: usize, cols: usize) -> Vec<InlineVec<usize, 2>> {
-    let mut out = Vec::with_capacity(rows * cols);
-    for i in 0..rows * cols {
+/// top-right (or, in the last column, top) neighbours, and after the last
+/// superblock it can copy from in each row further up: `reach` columns to its
+/// right, from two rows up. Every predecessor has a smaller index, so index
+/// order runs one superblock row at a time.
+fn predecessors(rows: usize, cols: usize, reach: &[usize]) -> Vec<Vec<usize>> {
+    let node = |i: usize| {
         let (r, c) = (i / cols, i % cols);
-        let left = (c > 0).then(|| i - 1);
-        let up = (r > 0).then(|| (r - 1) * cols + (c + 1).min(cols - 1));
-        out.push(match (left, up) {
-            (None, None) => InlineVec::from_array(0, []),
-            (Some(pred), None) | (None, Some(pred)) => InlineVec::from_array(0, [pred]),
-            (Some(left), Some(up)) => InlineVec::from_array(0, [left, up]),
-        });
-    }
-    out
+        let mut preds: Vec<usize> = (c > 0).then(|| i - 1).into_iter().collect();
+        for (above, ahead) in (0..r).rev().zip(std::iter::once(&1).chain(reach)) {
+            let col = (c + ahead).min(cols - 1);
+            preds.push(above * cols + col);
+            if col == cols - 1 {
+                break;
+            }
+        }
+        preds
+    };
+    (0..rows * cols).map(node).collect()
 }
 
 /// Runs `node` on every node of the graph whose predecessors are `preds`,
@@ -269,7 +296,7 @@ fn predecessors(rows: usize, cols: usize) -> Vec<InlineVec<usize, 2>> {
 /// (used for non-blocking raster draining). Stops at the first error.
 fn run_graph(
     pool: Option<&WorkerPool>,
-    preds: &[InlineVec<usize, 2>],
+    preds: &[Vec<usize>],
     node: impl Fn(usize) -> Result<()> + Sync,
     after_spawn: impl Fn() -> Result<()> + Sync,
 ) -> Result<()> {
@@ -285,7 +312,7 @@ fn run_graph(
         }
         return Ok(());
     };
-    let mut succs: Vec<InlineVec<usize, 2>> = vec![InlineVec::default(); preds.len()];
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); preds.len()];
     let mut in_degrees = Vec::with_capacity(preds.len());
     for (index, preds) in preds.iter().enumerate() {
         in_degrees.push(preds.len());
@@ -293,9 +320,7 @@ fn run_graph(
             let slot = succs.get_mut(pred).ok_or(Error::Unsupported {
                 what: "a wavefront predecessor out of bounds",
             })?;
-            slot.push(index).ok_or(Error::Unsupported {
-                what: "a wavefront node with more than two successors",
-            })?;
+            slot.push(index);
         }
     }
     pool.run_dag(
@@ -329,10 +354,14 @@ mod tests {
 
     #[test]
     fn graph_runs_each_node_after_its_predecessors_on_any_pool() {
-        let preds = predecessors(3, 4);
-        assert_eq!(&*preds[5], &[4, 2]);
-        assert_eq!(&*preds[7], &[6, 3]);
-        assert_eq!(&*preds[0], &[]);
+        let plain = predecessors(3, 4, &[]);
+        assert_eq!(plain[5], [4, 2]);
+        assert_eq!(plain[7], [6, 3]);
+        assert!(plain[0].is_empty());
+        assert_eq!(plain[8], [5]);
+        let preds = predecessors(3, 4, &[2]);
+        assert_eq!(preds[8], [5, 2]);
+        assert_eq!(preds[10], [9, 7]);
         for threads in [None, Some(1), Some(3), Some(8)] {
             let pool = threads.map(|n: usize| WorkerPool::new(n.into()).unwrap());
             let done: Vec<AtomicUsize> = (0..preds.len()).map(|_| AtomicUsize::new(0)).collect();
@@ -356,7 +385,7 @@ mod tests {
 
     #[test]
     fn graph_stops_at_an_error() {
-        let preds = [InlineVec::default(), InlineVec::default()];
+        let preds = [Vec::new(), Vec::new()];
         let pool = WorkerPool::new(1usize.into()).unwrap();
         let ran = AtomicUsize::new(0);
         let result = run_graph(
@@ -376,7 +405,7 @@ mod tests {
     fn drainer_commits_every_node_in_strict_raster_order() {
         let (rows, cols) = (6, 8);
         let count = rows * cols;
-        let preds = predecessors(rows, cols);
+        let preds = predecessors(rows, cols, &[]);
         for threads in [None, Some(1), Some(2), Some(8)] {
             let pool = threads.map(|n: usize| WorkerPool::new(n.into()).unwrap());
             let ready: Vec<AtomicBool> = (0..count).map(|_| AtomicBool::new(false)).collect();
@@ -427,7 +456,7 @@ mod tests {
 
     #[test]
     fn drainer_propagates_after_spawn_errors() {
-        let preds = predecessors(3, 4);
+        let preds = predecessors(3, 4, &[]);
         let pool = WorkerPool::new(4usize.into()).unwrap();
         let result = run_graph(Some(&pool), &preds, |_| Ok(()), || Err(poisoned()));
         assert!(result.is_err());
@@ -435,12 +464,12 @@ mod tests {
 
     #[test]
     fn graph_rejects_cycles_and_out_of_bounds_predecessors() {
-        let cyclic = [InlineVec::from_array(0, [1]), InlineVec::from_array(0, [0])];
+        let cyclic = [vec![1], vec![0]];
         for threads in [None, Some(1), Some(4)] {
             let pool = threads.map(|n: usize| WorkerPool::new(n.into()).unwrap());
             assert!(run_graph(pool.as_ref(), &cyclic, |_| Ok(()), || Ok(())).is_err());
         }
-        let oob = [InlineVec::from_array(0, [5])];
+        let oob = [vec![5]];
         let pool = WorkerPool::new(2usize.into()).unwrap();
         assert!(run_graph(Some(&pool), &oob, |_| Ok(()), || Ok(())).is_err());
     }
