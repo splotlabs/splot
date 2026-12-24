@@ -540,9 +540,6 @@ pub(crate) enum KernelError {
     /// No move of one level by one gives the parity the block hides.
     #[error("no level move keeps the hidden parity")]
     HiddenParity,
-    /// The TCQ trellis lost track of a path's level grid.
-    #[error("inconsistent TCQ trellis state")]
-    TrellisState,
     /// The deadzone rounding is above one half (`128` in Q8).
     #[error("invalid quantizer rounding {rounding_q8}/256")]
     InvalidRounding {
@@ -820,6 +817,15 @@ define_encoder_kernels! {
     fn mask_moments(mask: &[u8], de: &[i32], ee: &[i32]) -> [i64; 3]
         => (compound::mask_moments_scalar, compound::mask_moments_simd);
 
+    /// The mask moments of each mask in `cells` over the sums of the terms
+    /// `(de, ee)` of a block in 8x8 cells ([`compound::wedge_moments_simd`]).
+    fn wedge_moments(
+        cells: &[[u8; compound::CELLS]],
+        size: (usize, usize),
+        terms: (&[i32], &[i32]),
+        out: &mut [[i64; 3]],
+    ) => (compound::wedge_moments_scalar, compound::wedge_moments_simd);
+
     /// The difference-weighted mask of two predictions
     /// ([`compound::diff_mask_simd`]).
     fn diff_mask<T>(p0: &[T], p1: &[T], shift: u32, out: &mut [u8])
@@ -854,15 +860,6 @@ define_encoder_kernels! {
 
     /// Least-squares residuals of the three CfL filters over both chroma planes.
     fn cfl_costs(frame: &crate::frame::SourceFrame) -> [u128; 3] => (cfl::costs_scalar, cfl::costs);
-
-    /// One TCQ trellis step: adds the branch metrics of every state to its
-    /// path cost and keeps the cheaper branch into each next state
-    /// ([`tcq::step_simd`]).
-    fn tcq_step(
-        prev: &[u64; tcq::STATES],
-        branches: &tcq::Branches,
-        lambda: u64,
-    ) -> tcq::Survivors => (tcq::step_scalar, tcq::step_simd);
 
     /// The 8x8 SADs of a block grid at four horizontal positions
     /// ([`motion::sad8x8_x4_simd`]).

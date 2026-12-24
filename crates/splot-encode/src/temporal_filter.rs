@@ -221,9 +221,11 @@ fn filter_row<T: ReconSample>(
             let [sx, sy] = subsampling;
             let (bw, bh, qw, qh) = (SB >> sx, SB >> sy, QUAD >> sx, QUAD >> sy);
             let (x0, y0) = ((bx * SB) >> sx, (by * SB) >> sy);
-            fetch_rows(plane, [x0 as i32, y0 as i32], (bw, bh), bw, &mut own);
+            let (own, stride) = rows_at(plane, [x0 as i32, y0 as i32], (bw, bh), &mut own);
             accum[..bw * bh].fill(0);
-            kernels().tf_accumulate(&own[..bw * bh], MAX_WEIGHT, &mut accum);
+            for (accum, own) in accum.chunks_exact_mut(bw).zip(own.chunks(stride)).take(bh) {
+                kernels().tf_accumulate(&own[..bw], MAX_WEIGHT, accum);
+            }
             let mut counts = [MAX_WEIGHT; QUADRANTS];
             for ((planes, field), found) in neighbours.iter().zip(&mut found) {
                 let Some(reference) = planes[p] else {
@@ -237,8 +239,8 @@ fn filter_row<T: ReconSample>(
                     }
                     let start = qy * bw + qx;
                     let block = Block {
-                        own: &own[start..],
-                        stride: bw,
+                        own: &own[qy * stride + qx..],
+                        stride,
                         at: [(x0 + qx) as i32, (y0 + qy) as i32],
                         size: (qw, qh),
                         reference,
@@ -357,8 +359,8 @@ impl<T: ReconSample> Block<'_, T> {
         const AREA: usize = QUAD + 2;
         let mut area = [T::default(); AREA * AREA];
         let from = [0, 1].map(|i| self.at[i] + i32::from(mv[i]) - 1);
-        fetch_rows(self.reference, from, (AREA, AREA), AREA, &mut area);
-        let error = |x: usize, y: usize| self.sse(&area[y * AREA + x..], AREA);
+        let (area, stride) = rows_at(self.reference, from, (AREA, AREA), &mut area);
+        let error = |x: usize, y: usize| self.sse(&area[y * stride + x..], stride);
         let whole = error(1, 1);
         let mv = mv.map(|v| 8 * i32::from(v));
         if whole > 0 {
@@ -375,7 +377,7 @@ impl<T: ReconSample> Block<'_, T> {
         }
         for (out, row) in out
             .chunks_exact_mut(QUAD)
-            .zip(area[AREA..].chunks_exact(AREA))
+            .zip(area[stride..].chunks(stride))
         {
             out.copy_from_slice(&row[1..=QUAD]);
         }
@@ -397,28 +399,32 @@ fn vertex(before: u64, at: u64, after: u64) -> i32 {
         .clamp(-7, 7) as i32
 }
 
-/// Copies the `w x h` block of `plane` at `at`, replicating its edge
-/// samples, into `out` rows of `stride`.
-fn fetch_rows<T: ReconSample>(
-    plane: PlaneSlice<'_, T>,
+/// The `w x h` block of `plane` at `at` and its stride. A block that leaves the
+/// plane is a copy in `copy`, with the edge samples of the plane replicated.
+fn rows_at<'a, T: ReconSample>(
+    plane: PlaneSlice<'a, T>,
     [x, y]: [i32; 2],
     (w, h): (usize, usize),
-    stride: usize,
-    out: &mut [T],
-) {
-    let width = plane.width();
-    for row in 0..h {
-        let line = plane.row((y + row as i32).max(0) as usize);
-        let dst = &mut out[row * stride..][..w];
-        match usize::try_from(x) {
-            Ok(left) if left + w <= width => dst.copy_from_slice(&line[left..left + w]),
-            _ => {
-                for (col, sample) in dst.iter_mut().enumerate() {
-                    *sample = line[(x + col as i32).clamp(0, width as i32 - 1) as usize];
-                }
-            }
-        }
+    copy: &'a mut [T],
+) -> (&'a [T], usize) {
+    let (width, height) = (plane.width(), plane.height());
+    if let (Ok(x), Ok(y)) = (usize::try_from(x), usize::try_from(y))
+        && x + w <= width
+        && y + h <= height
+    {
+        let stride = plane.stride_samples();
+        return (&plane.samples()[y * stride + x..], stride);
     }
+    let before = (-x).clamp(0, w as i32) as usize;
+    let after = (width as i32 - x).clamp(before as i32, w as i32) as usize;
+    let from = x.clamp(0, width as i32) as usize;
+    for (row, out) in copy.chunks_exact_mut(w).take(h).enumerate() {
+        let line = plane.row((y + row as i32).max(0) as usize);
+        out[..before].fill(line[0]);
+        out[before..after].copy_from_slice(&line[from..from + after - before]);
+        out[after..].fill(line[width - 1]);
+    }
+    (copy, w)
 }
 
 #[cfg(test)]

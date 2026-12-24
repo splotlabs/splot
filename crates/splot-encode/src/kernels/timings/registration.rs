@@ -11,8 +11,7 @@ use super::{
     WideProducts,
 };
 use super::{
-    MASK_LENGTHS, bilinear, black_box, build_backend, bytes, cctx, compound, distortion, kernels,
-    motion,
+    MASK_LENGTHS, bilinear, black_box, build_backend, bytes, cctx, distortion, kernels, motion,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -496,30 +495,9 @@ fn sad_row<T: ReconSample>(
     distortion::register_sad_row(&case, (src, stride), (pred, pred_stride), dims, count, out);
 }
 
-fn mask_moment_id(products: WideProducts) -> Implementation<'static> {
-    match products {
-        WideProducts::Generic => "encoder-mask-moments-generic".into(),
-        #[cfg(target_arch = "x86_64")]
-        WideProducts::Avx2(_) => Implementation::new(
-            "encoder-mask-moments-avx2",
-            KernelSource::NativeSimd("avx2"),
-        ),
-    }
-}
-
 fn mask_moment_cases(depth: BitDepth, source: &[u16], coefficients: &[i32], reverse: &[i32]) {
     let mask: Vec<_> = source.iter().map(|x| (x % 65) as u8).collect();
-    let production = WideProducts::for_level(fearless_simd::Level::baseline());
-    for (name, len) in [
-        ("mask_moments", 256),
-        ("mask_moments/7", 7),
-        ("mask_moments/8", 8),
-        ("mask_moments/9", 9),
-        ("mask_moments/15", 15),
-        ("mask_moments/16", 16),
-        ("mask_moments/17", 17),
-        ("mask_moments/60", 60),
-    ] {
+    for (name, len) in [("mask_moments", 256), ("mask_moments/16", 16)] {
         let (mask, de, ee) = (&mask[..len], &coefficients[..len], &reverse[..len]);
         let case = Workload::new(
             depth,
@@ -536,34 +514,37 @@ fn mask_moment_cases(depth: BitDepth, source: &[u16], coefficients: &[i32], reve
                 )
             },
         );
-        let scalar = |(): &mut ()| ScalarKernels.mask_moments(mask, de, ee);
-        case.pair(
-            mask_moment_id(production).production(),
+        case.entry(
+            "encoder-mask-moments",
             || (),
-            scalar,
+            |()| ScalarKernels.mask_moments(mask, de, ee),
             |()| kernels().mask_moments(black_box(mask), black_box(de), black_box(ee)),
         );
-        dispatch!(Level::baseline(), token => case.variant(
-            "generic", mask_moment_id(WideProducts::Generic).bound(build_backend()), || (),
-            |()| compound::mask_moments_generic(token, black_box(mask), black_box(de), black_box(ee)), scalar,
-        ));
-        #[cfg(target_arch = "x86_64")]
-        if let Some(avx2) = Level::new().as_avx2() {
-            case.variant(
-                "avx2",
-                mask_moment_id(WideProducts::Avx2(avx2)).bound("avx2"),
-                || (),
-                |()| {
-                    compound::mask_moments_native(
-                        avx2,
-                        black_box(mask),
-                        black_box(de),
-                        black_box(ee),
-                    )
-                },
-                scalar,
+    }
+    for (width, height) in [(8, 8), (16, 16), (64, 64)] {
+        let len = width * height;
+        let terms = |xs: &[i32]| -> Vec<i32> { xs.iter().copied().cycle().take(len).collect() };
+        let (de, ee) = (terms(coefficients), terms(reverse));
+        let cells: Vec<u8> = mask.iter().copied().cycle().take(68 * 64).collect();
+        let cells = cells.as_chunks().0;
+        let out = || [[0; 3]; 68];
+        let case = Workload::new(
+            depth,
+            &format!("wedge_moments/{width}x{height}"),
+            "wedge-moments",
+            format_args!(
+                r#""shape":[{width},{height}],"masks":68,"pixels_per_call":{len},"coefficient_bytes":4,"seeds":[1,7]"#
+            ),
+            || fingerprint(de.iter().chain(&ee).flat_map(|x| x.to_le_bytes())),
+        );
+        pair!(case, "encoder-wedge-moments", out, |kernel, dst| {
+            kernel.wedge_moments(
+                black_box(cells),
+                (width, height),
+                (black_box(&de), black_box(&ee)),
+                &mut dst[..],
             );
-        }
+        });
     }
 }
 

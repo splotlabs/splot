@@ -9,6 +9,7 @@ use splot_recon::{
 
 use super::super::{ForwardTransform2d, Quantizer, forward_lossless_4x4, samples, tcq};
 use super::*;
+use crate::encoder_syntax::TCQ_STATES;
 
 pub(super) fn register(depth: BitDepth, source: &[u16], prediction: &[u16], residual: &[i32]) {
     forward(depth, residual);
@@ -149,12 +150,7 @@ fn quantize(depth: BitDepth, coefficients: &[i32]) {
                 let op = stringify!($method);
                 let case = Workload::new(depth, &format!("{op}{suffix}"), op,
                     format_args!(r#""coefficients":{len},"sample_bytes":4,"guards":{},"weights":{},"q_dc":160,"q_ac":240,"denom":2,"rounding_q8":{rounding_q8},"seeds":[1,7]"#, i32::MAX, w.len()), digest);
-                let imp = if cfg!(target_arch = "x86_64") && matches!(build_backend(), "avx2" | "avx512") && suffix != "/zero" {
-                    Implementation::new($id, KernelSource::NativeSimd("avx2"))
-                } else {
-                    $id.into()
-                };
-                pair!(case, imp, initial, |kernel, [levels, dequant]| kernel.$method(&quantizer, black_box(values), &mut levels[..len], &mut dequant[..len]).unwrap());
+                pair!(case, $id, initial, |kernel, [levels, dequant]| kernel.$method(&quantizer, black_box(values), &mut levels[..len], &mut dequant[..len]).unwrap());
             }};
         }
         quantizer_case!(quantize, "encoder-quantize");
@@ -243,12 +239,12 @@ fn trellis(depth: BitDepth, source: &[u16], prediction: &[u16]) {
         rate: std::array::from_fn(|i| std::array::from_fn(|j| u32::from(prediction[8 * i + j]))),
     };
     let equal = tcq::Branches {
-        dist: std::array::from_fn(|_| [9; tcq::STATES]),
-        rate: std::array::from_fn(|_| [3; tcq::STATES]),
+        dist: std::array::from_fn(|_| [9; TCQ_STATES]),
+        rate: std::array::from_fn(|_| [3; TCQ_STATES]),
     };
     for (name, prev, branch) in [
-        ("tcq_step", [80; tcq::STATES], &branches),
-        ("tcq_step/ties", [80; tcq::STATES], &equal),
+        ("tcq_step", [80; TCQ_STATES], &branches),
+        ("tcq_step/ties", [80; TCQ_STATES], &equal),
         (
             "tcq_step/mixed",
             std::array::from_fn(|i| if i % 2 == 0 { 80 } else { tcq::UNREACHED }),
@@ -276,7 +272,11 @@ fn trellis(depth: BitDepth, source: &[u16], prediction: &[u16]) {
             format_args!(r#""states":8,"lambda":300"#),
             digest,
         );
-        pair!(case, "encoder-tcq-step", || (), |kernel, ()| kernel
-            .tcq_step(black_box(&prev), black_box(branch), 300));
+        case.entry(
+            "encoder-tcq-step",
+            || (),
+            |()| tcq::step_scalar(black_box(&prev), black_box(branch), 300),
+            |()| tcq::step_simd(black_box(&prev), black_box(branch), 300),
+        );
     }
 }

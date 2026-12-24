@@ -9,8 +9,8 @@ use splot_core::error::SymbolCdfErrorKind;
 use splot_core::headers::frame::size::floor_log2_u32;
 use splot_core::symbol::{
     CDF_COUNT_SHIFT, CDF_PROB_SCALE, CdfStorage, CdfUpdateMode, CdfValidationMode, EC_PROB_SHIFT,
-    MAX_LITERAL_BITS, RATE_BITS, SYMBOL_RANGE_INIT, Symbol, counted, trusted_rate, update_cdf,
-    validate_cdf_shape,
+    MAX_LITERAL_BITS, RATE_BITS, SYMBOL_RANGE_INIT, Symbol, adapt_word, counted, row_word,
+    trusted_rate, update_cdf, validate_cdf_shape,
 };
 use splot_core::tables::conversion::{PARA_ADJUSTMENT_LIST, PROB_INC};
 use splot_core::write::{WriteError, WriteResult};
@@ -70,6 +70,24 @@ fn split_q12_n<const N: usize>(cdf: &[u16], symbol: usize) -> u32 {
     ((f >> EC_PROB_SHIFT) << 4) + PROB_INC[N - 2][symbol] as u32
 }
 
+/// `(pp(symbol - 1), pp(symbol))` of a row of four symbols in the lanes of
+/// `row`, without a branch on the symbol. Entry 3 of the increments is zero, as
+/// is the increment before symbol 0.
+#[expect(clippy::inline_always, reason = "measured: every coded coefficient")]
+#[inline(always)]
+fn split_row4(row: u64, symbol: usize) -> (u32, u32) {
+    let lane = |lanes: u64| (lanes >> ((16 * symbol) as u32 & 63)) as u16;
+    let split = |cumulative: u16| {
+        (CDF_PROB_SCALE.saturating_sub(u32::from(cumulative)) >> EC_PROB_SHIFT) << 4
+    };
+    let inc = PROB_INC[2];
+    let last = u64::from(CDF_PROB_SCALE) << 48;
+    (
+        split(lane(row << 16)) + inc[symbol.wrapping_sub(1) & 3] as u32,
+        split(lane(row & (u64::MAX >> 16) | last)) + inc[symbol & 3] as u32,
+    )
+}
+
 #[expect(
     clippy::inline_always,
     reason = "measured: inline rate formula when rate_index is zero avoids LUT load"
@@ -92,60 +110,19 @@ fn fast_rate_u16<const N: usize>(state: u16) -> (u32, u16) {
     }
 }
 
-#[expect(
-    clippy::inline_always,
-    reason = "measured: hot CDF update specializes small arity without SIMD mask setup"
-)]
+/// [`adapt_cdf_u16`] of a row of four symbols that `word` holds.
+#[expect(clippy::inline_always, reason = "measured: every coded coefficient")]
 #[inline(always)]
-fn adapt_cdf_u16_unchecked<const N: usize>(cdf: &mut [u16], index: usize, state: u16) {
-    let (r, next_state) = fast_rate_u16::<N>(state);
-    if N <= 4 {
-        let scale = CDF_PROB_SCALE as i32;
-        for (i, entry) in cdf[..N - 1].iter_mut().enumerate() {
-            let v = i32::from(*entry);
-            *entry = if i < index {
-                v.wrapping_sub(v >> r) as u16
-            } else {
-                v.wrapping_add(scale.wrapping_sub(v) >> r) as u16
-            };
-        }
-    } else {
-        u16::adapt_probabilities(cdf, N, r, index);
-    }
-    cdf[N - 1] = next_state;
+pub(crate) fn adapt_row4(cdf: &mut [u16], word: u64, symbol: u8) -> WriteResult<()> {
+    let state = (word >> 48) as u16;
+    check_adaptation_index::<4>(state)?;
+    adapt_word::<4>(cdf, word, u32::from(symbol), trusted_rate::<4>(state));
+    Ok(())
 }
 
-#[expect(
-    clippy::inline_always,
-    reason = "measured: hot zero-symbol CDF adaptation avoids shrunk/mask SIMD setup"
-)]
+#[expect(clippy::inline_always, reason = "measured: every coded symbol")]
 #[inline(always)]
-fn adapt_cdf_u16_zero<const N: usize>(cdf: &mut [u16], state: u16) {
-    let (r, next_state) = fast_rate_u16::<N>(state);
-    if N == 4 {
-        let w = u64::from(cdf[0]) | (u64::from(cdf[1]) << 16) | (u64::from(cdf[2]) << 32);
-        if (w & 0x8000_8000_8000) == 0 {
-            let gap = 0x0000_8000_8000_8000u64 - w;
-            let mask = (0x7FFF_u64 >> r) * 0x0001_0001_0001u64;
-            let updated = w + ((gap >> r) & mask);
-            cdf[0] = updated as u16;
-            cdf[1] = (updated >> 16) as u16;
-            cdf[2] = (updated >> 32) as u16;
-            cdf[3] = next_state;
-            return;
-        }
-    }
-    let scale = CDF_PROB_SCALE as i32;
-    for entry in &mut cdf[..N - 1] {
-        let v = i32::from(*entry);
-        *entry = v.wrapping_add(scale.wrapping_sub(v) >> r) as u16;
-    }
-    cdf[N - 1] = next_state;
-}
-
-#[inline]
-fn adapt_cdf_u16_arity<const N: usize>(cdf: &mut [u16], symbol: Symbol) -> WriteResult<()> {
-    let state = cdf[N - 1];
+fn check_adaptation_index<const N: usize>(state: u16) -> WriteResult<()> {
     let rate_index = usize::from(state & ((1u16 << CDF_COUNT_SHIFT) - 1));
     if rate_index >= PARA_ADJUSTMENT_LIST.len() {
         return Err(WriteError::InvalidSymbolCdf {
@@ -155,6 +132,29 @@ fn adapt_cdf_u16_arity<const N: usize>(cdf: &mut [u16], symbol: Symbol) -> Write
             },
         });
     }
+    Ok(())
+}
+
+#[expect(clippy::inline_always, reason = "measured: every coded symbol")]
+#[inline(always)]
+fn adapt_cdf_u16_unchecked<const N: usize>(cdf: &mut [u16], index: usize, state: u16) {
+    let (r, next_state) = fast_rate_u16::<N>(state);
+    u16::adapt_probabilities(cdf, N, r, index);
+    cdf[N - 1] = next_state;
+}
+
+#[inline]
+pub(crate) fn adapt_cdf_u16_arity<const N: usize>(
+    cdf: &mut [u16],
+    symbol: Symbol,
+) -> WriteResult<()> {
+    if cdf.len() != N + 1 {
+        return Err(WriteError::InvalidSymbolCdf {
+            kind: SymbolCdfErrorKind::UnsupportedLength { len: cdf.len() },
+        });
+    }
+    let state = cdf[N - 1];
+    check_adaptation_index::<N>(state)?;
     let index = usize::from(symbol.get());
     if index >= N {
         return Err(WriteError::SymbolOutOfRange {
@@ -544,69 +544,6 @@ impl SymbolEncoder {
 
     #[expect(
         clippy::inline_always,
-        reason = "measured: zero-symbol coding hot path in coefficient loop"
-    )]
-    #[inline(always)]
-    fn write_trusted_u16_zero_n<const N: usize>(&mut self, cdf: &mut [u16]) -> WriteResult<()> {
-        let update = self.config.cdf_update == CdfUpdateMode::Enabled;
-        let state = if update {
-            let state = cdf[N - 1];
-            let rate_index = usize::from(state & ((1u16 << CDF_COUNT_SHIFT) - 1));
-            if rate_index >= PARA_ADJUSTMENT_LIST.len() {
-                return Err(Self::write_trusted_err(
-                    SymbolCdfErrorKind::AdaptationRateOutOfRange {
-                        index: (N - 1) as u16,
-                        value: rate_index as i32,
-                    },
-                ));
-            }
-            state
-        } else {
-            0
-        };
-        let r8 = self.range >> 8;
-        let f = CDF_PROB_SCALE.saturating_sub(u32::from(cdf[0]));
-        let s = ((f >> EC_PROB_SHIFT) << 4) + PROB_INC[N - 2][0] as u32;
-        let cur = ((r8 * s) >> 7) << 3;
-        if self.range <= cur {
-            return Err(WriteError::SymbolArithmeticRange);
-        }
-        let width = self.range - cur;
-        if width >= (1 << SYMBOL_VALUE_BITS) {
-            if self.unbounded {
-                self.operation_count = self.operation_count.wrapping_add(1);
-            } else {
-                self.reserve_bounded(0, 1)?;
-            }
-            self.low += u64::from(cur);
-            self.range = width;
-        } else {
-            let bits = SYMBOL_VALUE_BITS - floor_log2_u32(width);
-            if self.unbounded {
-                if self.settled.capacity().saturating_sub(self.settled.len()) < 4 {
-                    self.grow_settled()?;
-                }
-                self.operation_count = self.operation_count.wrapping_add(1);
-            } else {
-                self.reserve_bounded(u64::from(bits), 1)?;
-            }
-            self.low = (self.low + u64::from(cur)) << bits;
-            self.range = width << bits;
-            self.low_bits += bits;
-            self.coded_bits += u64::from(bits);
-            if self.low_bits >= SETTLE_BITS {
-                self.settle_pending_bytes();
-            }
-        }
-        self.symbol_count = self.symbol_count.saturating_add(1);
-        if update {
-            adapt_cdf_u16_zero::<N>(cdf, state);
-        }
-        Ok(())
-    }
-
-    #[expect(
-        clippy::inline_always,
         reason = "measured: coefficient loop must inline trusted u16 encoding"
     )]
     #[inline(always)]
@@ -625,47 +562,13 @@ impl SymbolEncoder {
         let update = self.config.cdf_update == CdfUpdateMode::Enabled;
         let state = if update {
             let state = cdf[N - 1];
-            let rate_index = usize::from(state & ((1u16 << CDF_COUNT_SHIFT) - 1));
-            if rate_index >= PARA_ADJUSTMENT_LIST.len() {
-                return Err(Self::write_trusted_err(
-                    SymbolCdfErrorKind::AdaptationRateOutOfRange {
-                        index: (N - 1) as u16,
-                        value: rate_index as i32,
-                    },
-                ));
-            }
+            check_adaptation_index::<N>(state)?;
             state
         } else {
             0
         };
         let (cur, width) = self.symbol_interval_n::<N>(cdf, sym)?;
-        if width >= (1 << SYMBOL_VALUE_BITS) {
-            if self.unbounded {
-                self.operation_count = self.operation_count.wrapping_add(1);
-            } else {
-                self.reserve_bounded(0, 1)?;
-            }
-            self.low += u64::from(cur);
-            self.range = width;
-        } else {
-            let bits = SYMBOL_VALUE_BITS - floor_log2_u32(width);
-            if self.unbounded {
-                if self.settled.capacity().saturating_sub(self.settled.len()) < 4 {
-                    self.grow_settled()?;
-                }
-                self.operation_count = self.operation_count.wrapping_add(1);
-            } else {
-                self.reserve_bounded(u64::from(bits), 1)?;
-            }
-            self.low = (self.low + u64::from(cur)) << bits;
-            self.range = width << bits;
-            self.low_bits += bits;
-            self.coded_bits += u64::from(bits);
-            if self.low_bits >= SETTLE_BITS {
-                self.settle_pending_bytes();
-            }
-        }
-        self.symbol_count = self.symbol_count.saturating_add(1);
+        self.code_interval(cur, width)?;
         if update {
             adapt_cdf_u16_unchecked::<N>(cdf, sym, state);
         }
@@ -685,15 +588,7 @@ impl SymbolEncoder {
         let update = self.config.cdf_update == CdfUpdateMode::Enabled;
         let state = if update {
             let state = cdf[N - 1];
-            let rate_index = usize::from(state & ((1u16 << CDF_COUNT_SHIFT) - 1));
-            if rate_index >= PARA_ADJUSTMENT_LIST.len() {
-                return Err(Self::write_trusted_err(
-                    SymbolCdfErrorKind::AdaptationRateOutOfRange {
-                        index: (N - 1) as u16,
-                        value: rate_index as i32,
-                    },
-                ));
-            }
+            check_adaptation_index::<N>(state)?;
             state
         } else {
             0
@@ -772,33 +667,7 @@ impl SymbolEncoder {
         symbol: usize,
     ) -> WriteResult<()> {
         let (cur, width) = self.symbol_interval_n::<N>(cdf, symbol)?;
-        if width >= (1 << SYMBOL_VALUE_BITS) {
-            if self.unbounded {
-                self.operation_count = self.operation_count.wrapping_add(1);
-            } else {
-                self.reserve_bounded(0, 1)?;
-            }
-            self.low += u64::from(cur);
-            self.range = width;
-        } else {
-            let bits = SYMBOL_VALUE_BITS - floor_log2_u32(width);
-            if self.unbounded {
-                if self.settled.capacity().saturating_sub(self.settled.len()) < 4 {
-                    self.grow_settled()?;
-                }
-                self.operation_count = self.operation_count.wrapping_add(1);
-            } else {
-                self.reserve_bounded(u64::from(bits), 1)?;
-            }
-            self.low = (self.low + u64::from(cur)) << bits;
-            self.range = width << bits;
-            self.low_bits += bits;
-            self.coded_bits += u64::from(bits);
-            if self.low_bits >= SETTLE_BITS {
-                self.settle_pending_bytes();
-            }
-        }
-        self.symbol_count = self.symbol_count.saturating_add(1);
+        self.code_interval(cur, width)?;
         Ok(())
     }
 
@@ -864,6 +733,28 @@ impl SymbolEncoder {
         let zeros = !value & ((1 << bits) - 1);
         self.low = (self.low << bits) + u64::from(self.range) * u64::from(zeros);
         self.advance(bits);
+    }
+
+    /// Takes `width` of the range from `cur` on for one symbol.
+    #[inline]
+    fn code_interval(&mut self, cur: u32, width: u32) -> WriteResult<()> {
+        if width >= (1 << SYMBOL_VALUE_BITS) {
+            if self.unbounded {
+                self.operation_count = self.operation_count.wrapping_add(1);
+            } else {
+                self.reserve_bounded(0, 1)?;
+            }
+            self.low += u64::from(cur);
+            self.range = width;
+        } else {
+            let bits = SYMBOL_VALUE_BITS - floor_log2_u32(width);
+            self.reserve(u64::from(bits), 1)?;
+            self.low = (self.low + u64::from(cur)) << bits;
+            self.range = width << bits;
+            self.advance(bits);
+        }
+        self.symbol_count = self.symbol_count.saturating_add(1);
+        Ok(())
     }
 
     #[inline]
@@ -1075,14 +966,6 @@ pub trait SymbolSink {
     fn try_fast_coeff_session(&mut self) -> Option<FastCoeffSession<'_>> {
         None
     }
-    /// Fixed-arity `S()` zero symbol (`value == 0`) coded with `cdf` of length `N + 1`.
-    ///
-    /// # Errors
-    /// Returns [`WriteError`] when the sink cannot take the symbol.
-    #[inline]
-    fn symbol_zero_n<const N: usize>(&mut self, cdf: &mut [u16]) -> WriteResult<()> {
-        self.symbol_n::<N>(cdf, Symbol::new(0))
-    }
     /// An `L(1)` single-bit literal.
     ///
     /// # Errors
@@ -1158,22 +1041,6 @@ impl SymbolSink for SymbolEncoder {
             })
     }
 
-    #[expect(
-        clippy::inline_always,
-        reason = "measured: fixed-arity zero coefficient symbol coding"
-    )]
-    #[inline(always)]
-    fn symbol_zero_n<const N: usize>(&mut self, cdf: &mut [u16]) -> WriteResult<()> {
-        if self.config.cdf_validation == CdfValidationMode::Trusted
-            && (2..=8).contains(&N)
-            && cdf.len() == N + 1
-        {
-            self.write_trusted_u16_zero_n::<N>(cdf)
-        } else {
-            self.symbol_n::<N>(cdf, Symbol::new(0))
-        }
-    }
-
     #[expect(clippy::inline_always, reason = "hot path of single-bit bypass")]
     #[inline(always)]
     fn literal_bit(&mut self, bit: u32) -> WriteResult<()> {
@@ -1214,145 +1081,77 @@ pub struct FastCoeffSession<'a> {
 impl FastCoeffSession<'_> {
     #[cold]
     #[inline(never)]
-    fn settle_pending(&mut self) {
-        while self.low_bits >= SETTLE_BITS {
-            let shift = self.low_bits - 8;
-            let byte = self.low >> shift;
+    fn settle(&mut self, mut low: u64, mut low_bits: u32) -> WriteResult<()> {
+        let settled = &self.encoder.settled;
+        if settled.capacity().saturating_sub(settled.len()) < 4 {
+            self.encoder.grow_settled()?;
+        }
+        while low_bits >= SETTLE_BITS {
+            low_bits -= 8;
+            let byte = low >> low_bits;
             if byte > 0xff {
                 self.encoder.propagate_carry();
             }
             self.encoder.settled.push(byte as u8);
-            self.low &= (1 << shift) - 1;
-            self.low_bits = shift;
+            low &= (1 << low_bits) - 1;
         }
+        (self.low, self.low_bits) = (low, low_bits);
+        Ok(())
     }
 
     #[expect(
         clippy::inline_always,
-        reason = "hot path of fixed-arity zero coefficient walk"
+        reason = "measured: a call for each coded coefficient costs cycles"
     )]
     #[inline(always)]
-    pub fn emit_zero_n<const N: usize>(&mut self, cdf: &mut [u16]) -> WriteResult<()> {
-        if !(2..=8).contains(&N) || cdf.len() != N + 1 {
-            return Err(SymbolEncoder::write_trusted_err(
-                SymbolCdfErrorKind::UnsupportedLength { len: cdf.len() },
-            ));
-        }
-        let Ok(arr): std::result::Result<&mut [u16; N], _> = (&mut cdf[..N]).try_into() else {
-            unreachable!();
-        };
-        let state = arr[N - 1];
-        let rate_index = usize::from(state & ((1u16 << CDF_COUNT_SHIFT) - 1));
-        if rate_index >= PARA_ADJUSTMENT_LIST.len() {
-            return Err(SymbolEncoder::write_trusted_err(
-                SymbolCdfErrorKind::AdaptationRateOutOfRange {
-                    index: (N - 1) as u16,
-                    value: rate_index as i32,
-                },
-            ));
-        }
-        let r8 = self.range >> 8;
-        let f = CDF_PROB_SCALE.saturating_sub(u32::from(arr[0]));
-        let s = ((f >> EC_PROB_SHIFT) << 4) + PROB_INC[N - 2][0] as u32;
-        let cur = ((r8 * s) >> 7) << 3;
-        if self.range <= cur {
-            return Err(WriteError::SymbolArithmeticRange);
-        }
-        let width = self.range - cur;
-        if width >= (1 << SYMBOL_VALUE_BITS) {
-            self.low += u64::from(cur);
-            self.range = width;
-        } else {
-            let bits = SYMBOL_VALUE_BITS - floor_log2_u32(width);
-            let next_low_bits = self.low_bits + bits;
-            if next_low_bits >= SETTLE_BITS
-                && self
-                    .encoder
-                    .settled
-                    .capacity()
-                    .saturating_sub(self.encoder.settled.len())
-                    < 4
-            {
-                self.encoder.grow_settled()?;
-            }
-            self.low = (self.low + u64::from(cur)) << bits;
-            self.range = width << bits;
-            self.low_bits = next_low_bits;
-            self.coded_bits += u64::from(bits);
-            if next_low_bits >= SETTLE_BITS {
-                self.settle_pending();
-            }
-        }
-        self.syms += 1;
-        adapt_cdf_u16_zero::<N>(arr, state);
-        Ok(())
-    }
-
-    #[inline]
     pub fn emit_n<const N: usize>(&mut self, cdf: &mut [u16], value: u8) -> WriteResult<()> {
         if !(2..=8).contains(&N) || cdf.len() != N + 1 {
             return Err(SymbolEncoder::write_trusted_err(
                 SymbolCdfErrorKind::UnsupportedLength { len: cdf.len() },
             ));
         }
-        let Ok(arr): std::result::Result<&mut [u16; N], _> = (&mut cdf[..N]).try_into() else {
-            unreachable!();
-        };
         let sym = usize::from(value);
         if sym >= N {
             return Err(SymbolEncoder::write_out_of_range(value, N));
         }
-        let state = arr[N - 1];
-        let rate_index = usize::from(state & ((1u16 << CDF_COUNT_SHIFT) - 1));
-        if rate_index >= PARA_ADJUSTMENT_LIST.len() {
-            return Err(SymbolEncoder::write_trusted_err(
-                SymbolCdfErrorKind::AdaptationRateOutOfRange {
-                    index: (N - 1) as u16,
-                    value: rate_index as i32,
-                },
-            ));
-        }
-        let r8 = self.range >> 8;
-        let (prev, cur) = if sym == 0 {
-            (self.range, ((r8 * split_q12_n::<N>(arr, 0)) >> 7) << 3)
+        let state = cdf[N - 1];
+        check_adaptation_index::<N>(state)?;
+        let word = row_word(cdf);
+        let scaled = |split: u32| (((self.range >> 8) * split) >> 7) << 3;
+        let (prev, cur) = if N == 4 {
+            let (prev, cur) = split_row4(word, sym);
+            let rest = if sym == 0 { self.range & 0xff } else { 0 };
+            (scaled(prev) + rest, scaled(cur))
+        } else if sym == 0 {
+            (self.range, scaled(split_q12_n::<N>(cdf, 0)))
         } else if sym == N - 1 {
-            (((r8 * split_q12_n::<N>(arr, sym - 1)) >> 7) << 3, 0)
+            (scaled(split_q12_n::<N>(cdf, sym - 1)), 0)
         } else {
             (
-                ((r8 * split_q12_n::<N>(arr, sym - 1)) >> 7) << 3,
-                ((r8 * split_q12_n::<N>(arr, sym)) >> 7) << 3,
+                scaled(split_q12_n::<N>(cdf, sym - 1)),
+                scaled(split_q12_n::<N>(cdf, sym)),
             )
         };
         if prev <= cur {
             return Err(WriteError::SymbolArithmeticRange);
         }
         let width = prev - cur;
-        if width >= (1 << SYMBOL_VALUE_BITS) {
-            self.low += u64::from(cur);
-            self.range = width;
+        let bits = SYMBOL_VALUE_BITS - floor_log2_u32(width);
+        let low = (self.low + u64::from(cur)) << bits;
+        let low_bits = self.low_bits + bits;
+        if low_bits >= SETTLE_BITS {
+            self.settle(low, low_bits)?;
         } else {
-            let bits = SYMBOL_VALUE_BITS - floor_log2_u32(width);
-            let next_low_bits = self.low_bits + bits;
-            if next_low_bits >= SETTLE_BITS
-                && self
-                    .encoder
-                    .settled
-                    .capacity()
-                    .saturating_sub(self.encoder.settled.len())
-                    < 4
-            {
-                self.encoder.grow_settled()?;
-            }
-            self.low = (self.low + u64::from(cur)) << bits;
-            self.range = width << bits;
-            self.low_bits = next_low_bits;
-            self.coded_bits += u64::from(bits);
-            if next_low_bits >= SETTLE_BITS {
-                self.settle_pending();
-            }
+            (self.low, self.low_bits) = (low, low_bits);
         }
+        self.range = width << bits;
+        self.coded_bits += u64::from(bits);
         self.syms += 1;
-        adapt_cdf_u16_unchecked::<N>(arr, sym, state);
+        if N == 4 {
+            adapt_word::<4>(cdf, word, sym as u32, trusted_rate::<4>(state));
+        } else {
+            adapt_cdf_u16_unchecked::<N>(cdf, sym, state);
+        }
         Ok(())
     }
 
@@ -1390,7 +1189,7 @@ impl Drop for FastCoeffSession<'_> {
 
 #[cfg(test)]
 #[path = "symbol_encoder_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 #[path = "symbol_encoder_proptests.rs"]

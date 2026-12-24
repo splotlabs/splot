@@ -336,3 +336,26 @@ fn worker_pools_filter_alike() {
         assert!(filtered == serial, "{threads} threads");
     }
 }
+
+/// Each block at and around a plane holds the samples at the clamped positions.
+#[test]
+fn a_block_replicates_the_edges_of_its_plane() -> splot_recon::Result<()> {
+    let (width, height, stride) = (7, 5, 9);
+    let samples: Vec<u8> = (0..stride * height).map(|i| i as u8).collect();
+    let plane = PlaneSlice::from_strided(&samples, stride, width, height)?;
+    let (w, h) = (4, 3);
+    for (x, y) in (-9..12).flat_map(|x| (-9..12).map(move |y| (x, y))) {
+        let mut copy = [0; 12];
+        let (block, block_stride) = rows_at(plane, [x, y], (w, h), &mut copy);
+        for (row, col) in (0..h).flat_map(|row| (0..w).map(move |col| (row, col))) {
+            let at = |from: i32, by: usize, len: usize| (from + by as i32).clamp(0, len as i32 - 1);
+            let expected = at(y, row, height) as usize * stride + at(x, col, width) as usize;
+            assert_eq!(
+                usize::from(block[row * block_stride + col]),
+                expected,
+                "{x} {y}"
+            );
+        }
+    }
+    Ok(())
+}

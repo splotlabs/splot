@@ -51,6 +51,9 @@ fn rounded_average_simd<S: Simd, T: ReconSample>(simd: S, a: &[T], b: &[T], dst:
 /// Calls `visit` with the source samples and the `blend` of the prediction
 /// samples at the ascending offsets `taps` in raster order: one or two groups
 /// of sixteen samples at a time.
+///
+/// The narrow widths come before the `match`, because its jump table costs a
+/// 4x4 block 5% to 10% more instructions.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
 fn tap_packs<S: Simd, T: ReconSample, const TAPS: usize>(
@@ -97,8 +100,8 @@ fn tap_packs<S: Simd, T: ReconSample, const TAPS: usize>(
             );
         }
     };
-    match dims.width() {
-        4 => row_groups::<_, 4>(
+    if dims.width() == 4 {
+        row_groups::<_, 4>(
             (src, sa),
             (pred, sb),
             (4, height, last),
@@ -111,8 +114,9 @@ fn tap_packs<S: Simd, T: ReconSample, const TAPS: usize>(
                 );
                 visit(&[[load4x4(simd, rows4x4(a, sa)), blend(b)]]);
             },
-        ),
-        8 => row_groups::<_, 2>(
+        );
+    } else if dims.width() <= 8 {
+        row_groups::<_, 2>(
             (src, sa),
             (pred, sb),
             (8, height, last),
@@ -125,19 +129,22 @@ fn tap_packs<S: Simd, T: ReconSample, const TAPS: usize>(
                 );
                 visit(&[[load8x2(simd, a, sa), blend(b)]]);
             },
-        ),
-        16 => row_groups::<_, 2>(
-            (src, sa),
-            (pred, sb),
-            (16, height, last),
-            #[inline(always)]
-            |a, b| {
-                visit(&[pack(a, b), pack(&a[sa..], &b[sb..])]);
-            },
-        ),
-        32 => wide(32),
-        64 => wide(64),
-        width => wide(width),
+        );
+    } else {
+        match dims.width() {
+            16 => row_groups::<_, 2>(
+                (src, sa),
+                (pred, sb),
+                (16, height, last),
+                #[inline(always)]
+                |a, b| {
+                    visit(&[pack(a, b), pack(&a[sa..], &b[sb..])]);
+                },
+            ),
+            32 => wide(32),
+            64 => wide(64),
+            width => wide(width),
+        }
     }
 }
 

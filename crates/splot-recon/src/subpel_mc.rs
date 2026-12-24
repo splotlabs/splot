@@ -133,7 +133,10 @@ pub struct SubpelPredictParams {
     pub last_x: i32,
     /// Bottom reference clip bound.
     pub last_y: i32,
-    /// Active bit depth for final `Clip1`.
+    /// Active bit depth for the final `Clip1` of a filtered block.
+    ///
+    /// The reference samples must be inside it: a block at whole-sample
+    /// positions is a copy of them, without a clip.
     pub bit_depth: BitDepth,
 }
 
