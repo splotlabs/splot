@@ -2,7 +2,9 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use splot_core::error::SymbolCdfErrorKind;
-use splot_core::symbol::{CDF_COUNT_SHIFT, CdfUpdateMode, SymbolDecoder, SymbolDecoderConfig};
+use splot_core::symbol::{
+    CDF_COUNT_SHIFT, CdfShape, CdfUpdateMode, SymbolDecoder, SymbolDecoderConfig,
+};
 use splot_core::tables::conversion::PARA_ADJUSTMENT_LIST;
 use splot_core::write::WriteError;
 
@@ -480,23 +482,59 @@ fn output_is_old_brute_force_output_without_zero_tail() {
     }
 }
 
-#[test]
-fn adapt_cdf_matches_the_encoder_update() {
-    let rows: [[u16; 5]; 1] = [[8192, 16384, 24576, 0, 0]];
-    for symbol in 0..4u8 {
-        let mut coded = rows[0];
-        let mut adapted = rows[0];
-        let mut encoder = SymbolEncoder::new();
-        for _ in 0..40 {
-            encoder
-                .write_symbol_u16(&mut coded, Symbol::new(symbol))
-                .unwrap();
-            adapt_cdf_u16(&mut adapted, Symbol::new(symbol)).unwrap();
-            assert_eq!(coded, adapted);
+/// Rows of `n` symbols at the limits of the probabilities, the rate index and
+/// the use count, then random ones.
+pub(crate) fn extreme_and_random_rows(rng: &mut Rng, n: usize) -> Vec<Vec<u16>> {
+    let states = [0, 31, 32].map(|count| count << CDF_COUNT_SHIFT);
+    let last_index = PARA_ADJUSTMENT_LIST.len() as u16 - 1;
+    let mut rows = Vec::new();
+    for state in states.into_iter().flat_map(|s| [s, s | last_index]) {
+        for probability in [0, 1, 32_767, 32_768] {
+            let mut row = vec![probability; n - 1];
+            row.extend([state, 0]);
+            rows.push(row);
         }
     }
-    let mut row = rows[0];
-    assert!(adapt_cdf_u16(&mut row, Symbol::new(4)).is_err());
+    let random = (0..200).map(|_| random_cdf(rng, n).iter().map(|&v| v as u16).collect());
+    rows.extend(random);
+    rows
+}
+
+#[test]
+fn adapted_rows_match_the_scalar_update_of_the_decoder() {
+    let mut rng = Rng(0x5eed);
+    let trusted = SymbolEncoderConfig {
+        cdf_validation: CdfValidationMode::Trusted,
+        cdf_update: CdfUpdateMode::Enabled,
+        max_output_bytes: usize::MAX,
+        max_operations: usize::MAX,
+    };
+    for n in 2..=8 {
+        for row in extreme_and_random_rows(&mut rng, n) {
+            for symbol in 0..n {
+                let mut expected: Vec<i32> = row.iter().copied().map(i32::from).collect();
+                let state = expected[n - 1];
+                let shape = CdfShape {
+                    n,
+                    rate_index: (state & ((1 << CDF_COUNT_SHIFT) - 1)) as usize,
+                    count: state >> CDF_COUNT_SHIFT,
+                };
+                update_cdf(&mut expected, shape, symbol);
+                let expected: Vec<u16> = expected.iter().map(|&v| v as u16).collect();
+                let mut adapted = row.clone();
+                adapt_cdf_u16(&mut adapted, Symbol::new(symbol as u8)).unwrap();
+                assert_eq!(adapted, expected, "{row:?} symbol {symbol}");
+                let mut coded = row.clone();
+                let mut encoder = SymbolEncoder::with_config(trusted);
+                let mut session = encoder.try_fast_coeff_session().unwrap();
+                if session.emit_dyn(&mut coded, symbol as u8).is_ok() {
+                    assert_eq!(coded, expected, "{row:?} symbol {symbol}");
+                }
+            }
+            let mut row = row;
+            assert!(adapt_cdf_u16(&mut row, Symbol::new(n as u8)).is_err());
+        }
+    }
 }
 
 #[test]
@@ -585,7 +623,7 @@ fn fast_coeff_session_leaves_encoder_and_cdf_unchanged_on_error() {
     let mut ok_cdf = [16_384u16, 0, 0];
     {
         let mut session = encoder.try_fast_coeff_session().unwrap();
-        session.emit_zero_n::<2>(&mut ok_cdf).unwrap();
+        session.emit_n::<2>(&mut ok_cdf, 0).unwrap();
     }
     let snapshot = |e: &SymbolEncoder| {
         (
@@ -605,7 +643,7 @@ fn fast_coeff_session_leaves_encoder_and_cdf_unchanged_on_error() {
     {
         let mut session = encoder.try_fast_coeff_session().unwrap();
         assert!(matches!(
-            session.emit_zero_n::<2>(&mut bad_rate_cdf),
+            session.emit_n::<2>(&mut bad_rate_cdf, 0),
             Err(WriteError::InvalidSymbolCdf { .. })
         ));
         assert!(matches!(
@@ -619,10 +657,6 @@ fn fast_coeff_session_leaves_encoder_and_cdf_unchanged_on_error() {
     let mut degenerated_cdf = [0u16, 16_384, 0];
     {
         let mut session = encoder.try_fast_coeff_session().unwrap();
-        assert!(matches!(
-            session.emit_zero_n::<2>(&mut degenerated_cdf),
-            Err(WriteError::SymbolArithmeticRange)
-        ));
         assert!(matches!(
             session.emit_n::<2>(&mut degenerated_cdf, 0),
             Err(WriteError::SymbolArithmeticRange)

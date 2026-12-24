@@ -18,7 +18,6 @@ use super::{
 
 trait WalkSymbol<E> {
     fn emit<const N: usize>(&mut self, cdf: &mut [u16], value: usize) -> Result<(), E>;
-    fn emit_zero<const N: usize>(&mut self, cdf: &mut [u16]) -> Result<(), E>;
     fn emit_dyn(&mut self, cdf: &mut [u16], value: usize) -> Result<(), E>;
 }
 
@@ -29,12 +28,6 @@ impl<E, F: FnMut(&mut [u16], usize) -> Result<(), E>> WalkSymbol<E> for FnWalk<F
     #[inline(always)]
     fn emit<const N: usize>(&mut self, cdf: &mut [u16], value: usize) -> Result<(), E> {
         (self.0)(cdf, value)
-    }
-
-    #[expect(clippy::inline_always, reason = "hot path of coefficient walk")]
-    #[inline(always)]
-    fn emit_zero<const N: usize>(&mut self, cdf: &mut [u16]) -> Result<(), E> {
-        (self.0)(cdf, 0)
     }
 
     #[inline]
@@ -50,17 +43,12 @@ where
     E: From<EncoderSyntaxError> + From<WriteError>,
     S: SymbolSink,
 {
-    #[inline]
+    #[expect(clippy::inline_always, reason = "hot path of coefficient walk")]
+    #[inline(always)]
     fn emit<const N: usize>(&mut self, cdf: &mut [u16], value: usize) -> Result<(), E> {
         let value =
             u8::try_from(value).map_err(|_| EncoderSyntaxError::Unsupported("symbol value"))?;
         self.0.symbol_coeff_n::<N>(cdf, Symbol::new(value))?;
-        Ok(())
-    }
-
-    #[inline]
-    fn emit_zero<const N: usize>(&mut self, cdf: &mut [u16]) -> Result<(), E> {
-        self.0.symbol_zero_n::<N>(cdf)?;
         Ok(())
     }
 
@@ -88,16 +76,6 @@ where
         let value =
             u8::try_from(value).map_err(|_| EncoderSyntaxError::Unsupported("symbol value"))?;
         self.0.emit_n::<N>(cdf, value)?;
-        Ok(())
-    }
-
-    #[expect(
-        clippy::inline_always,
-        reason = "hot path of fixed-arity zero coefficient walk"
-    )]
-    #[inline(always)]
-    fn emit_zero<const N: usize>(&mut self, cdf: &mut [u16]) -> Result<(), E> {
-        self.0.emit_zero_n::<N>(cdf)?;
         Ok(())
     }
 
@@ -131,12 +109,7 @@ impl IntraTileSyntax {
         (levels, width, eob): (&[i32], usize, usize),
         symbol: impl FnMut(&mut [u16], usize) -> Result<(), E>,
     ) -> Result<(), E> {
-        let _ = self.code_coeff_levels_with::<E, false, false>(
-            tx,
-            grid,
-            (levels, width, eob),
-            FnWalk(symbol),
-        )?;
+        let _ = self.code_coeff_levels_with::<E>(tx, grid, (levels, width, eob), FnWalk(symbol))?;
         Ok(())
     }
 
@@ -151,32 +124,19 @@ impl IntraTileSyntax {
         (levels, width, eob): (&[i32], usize, usize),
         symbols: &mut impl SymbolSink,
     ) -> Result<Option<i32>, E> {
-        if !self.is_recording_journal()
-            && grid.tcq_state().is_none()
-            && !grid.hidden
-            && let Some(session) = symbols.try_fast_coeff_session()
-        {
-            return self.code_coeff_levels_with::<E, true, true>(
+        if let Some(session) = symbols.try_fast_coeff_session() {
+            return self.code_coeff_levels_with::<E>(
                 tx,
                 grid,
                 (levels, width, eob),
                 FastWalk(session),
             );
         }
-        self.code_coeff_levels_with::<E, true, true>(
-            tx,
-            grid,
-            (levels, width, eob),
-            SinkWalk(symbols),
-        )
+        self.code_coeff_levels_with::<E>(tx, grid, (levels, width, eob), SinkWalk(symbols))
     }
 
     #[inline]
-    fn code_coeff_levels_with<
-        E: From<EncoderSyntaxError>,
-        const CHECK_OOB: bool,
-        const RECORD_NZ: bool,
-    >(
+    fn code_coeff_levels_with<E: From<EncoderSyntaxError>>(
         &mut self,
         tx: &TransformBlock,
         grid: &mut CoeffLevels,
@@ -196,27 +156,10 @@ impl IntraTileSyntax {
         let tx_size_ctx = txb_skip_tx_size_ctx(tx_size);
         let tx_class = tx_class_index(grid.class);
         let has_tcq = grid.tcq_state().is_some();
-        if !has_tcq && !grid.hidden && !levels.is_empty() && (width, height) == grid.extent() {
-            return if !self.is_recording_journal() {
-                self.code_coeff_levels_fast::<E, true, CHECK_OOB, RECORD_NZ>(
-                    tx,
-                    grid,
-                    (levels, width, scan),
-                    tx_size_ctx,
-                    tx_class,
-                    walk,
-                )
-            } else {
-                self.code_coeff_levels_fast::<E, false, CHECK_OOB, false>(
-                    tx,
-                    grid,
-                    (levels, width, scan),
-                    tx_size_ctx,
-                    tx_class,
-                    walk,
-                )
-            };
+        if tx_class == 0 && !grid.hidden && (width, height) == grid.extent() {
+            return self.code_coeff_levels_2d(tx, grid, (levels, width, scan), walk);
         }
+        grid.nonzero.0 = 0;
         for (c, &pos) in scan.iter().enumerate().rev() {
             let pos = usize::from(pos);
             let (row, col) = (pos >> log2_w, pos & (width - 1));
@@ -224,10 +167,13 @@ impl IntraTileSyntax {
             let shift = u32::from(grid.hides(c));
             let raw = levels.get(pos).copied().unwrap_or(0);
             let magnitude = raw.unsigned_abs();
-            if CHECK_OOB && magnitude >= MAX_QUANT_MAGNITUDE {
+            if magnitude >= MAX_QUANT_MAGNITUDE {
                 return Ok(Some(raw));
             }
             let (level, _) = grid.split(c, magnitude >> shift, is_lf, plane);
+            if c > 0 {
+                grid.nonzero.push(pos as u16, level);
+            }
             let base_levels = if is_lf {
                 LF_NUM_BASE_LEVELS
             } else {
@@ -269,173 +215,148 @@ impl IntraTileSyntax {
         Ok(None)
     }
 
+    /// [`Self::code_coeff_levels_with`] of a block of class 2D that hides no
+    /// parity: its scan starts with the low-frequency positions.
     #[inline]
-    fn code_coeff_levels_fast<
-        E: From<EncoderSyntaxError>,
-        const UNRECORDED: bool,
-        const CHECK_OOB: bool,
-        const RECORD_NZ: bool,
-    >(
+    fn code_coeff_levels_2d<E: From<EncoderSyntaxError>>(
         &mut self,
         tx: &TransformBlock,
         grid: &mut CoeffLevels,
         (levels, width, scan): (&[i32], usize, &[u16]),
-        tx_size_ctx: usize,
-        tx_class: usize,
         mut walk: impl WalkSymbol<E>,
     ) -> Result<Option<i32>, E> {
-        let Some((&last_pos, rest_scan)) = scan.split_last() else {
+        let Some((&last, rest)) = scan.split_last() else {
             return Ok(None);
         };
-        let (plane, tx_size) = (tx.plane, tx.tx_size);
-        let log2_w = width.trailing_zeros();
-        let height = levels.len() / width;
-        let level_mask = width * height - 1;
-        let exact_len = levels.len() == width * height && (width * height).is_power_of_two();
-        let width_mask = width - 1;
-        let max_lf = visible_max_level(true, plane);
-        let max_hf = visible_max_level(false, plane);
-        let is_2d = tx_class == 0;
-        let lf_for = |grid: &CoeffLevels, pos: usize, row: usize, col: usize| -> bool {
-            if is_2d {
-                if plane > 0 { pos == 0 } else { row + col < 4 }
-            } else {
-                grid.is_low_frequency(row, col, plane)
+        let (luma, log2_w) = (tx.plane == 0, width.trailing_zeros());
+        let (lf, hf) = rest.split_at(rest.len().min(if luma { LUMA_LF_LEN } else { 1 }));
+        let is_lf = hf.is_empty() && rest.len() < if luma { LUMA_LF_LEN } else { 1 };
+
+        let raw = levels.get(usize::from(last)).copied().unwrap_or(0);
+        if raw.unsigned_abs() >= MAX_QUANT_MAGNITUDE {
+            return Ok(Some(raw));
+        }
+        let (row, col) = (usize::from(last) >> log2_w, usize::from(last) & (width - 1));
+        let (level, _) = grid.split(rest.len(), raw.unsigned_abs(), is_lf, tx.plane);
+        let base_levels = if is_lf {
+            LF_NUM_BASE_LEVELS
+        } else {
+            NUM_BASE_LEVELS
+        };
+        let base = level.min(base_levels + 1);
+        let value = base.checked_sub(1).ok_or(EncoderSyntaxError::Unsupported(
+            "zero level at the end of block",
+        ))?;
+        let shape = (log2_w, levels.len() / width);
+        let cdf = self.coeff_base_eob_cdf(tx.plane, tx.tx_size, rest.len(), shape, is_lf)?;
+        walk.emit_dyn(cdf, value as usize)?;
+        if base > base_levels && (luma || !is_lf) {
+            let cdf = self.coeff_br_cdf(grid, tx.plane, (row, col), is_lf)?;
+            walk.emit::<4>(cdf, (level - base) as usize)?;
+        }
+        grid.nonzero.0 = 0;
+        if !rest.is_empty() {
+            grid.nonzero.push(last, level);
+        }
+        grid.set_in_bounds(row, col, level);
+        grid.touch_rows(row + col);
+        let tcq = grid.tcq_state();
+        let mut pass = LevelPass {
+            syntax: self,
+            levels,
+            log2_w,
+            plane: tx.plane,
+            tx_size_ctx: txb_skip_tx_size_ctx(tx.tx_size),
+            tcq: u32::from(tcq.is_some()),
+            state: tcq.map_or(0, |state| tcq_next_state(state, level)),
+        };
+        let bad = if luma {
+            match pass.code::<true, false, 4, E>(grid, hf, &mut walk)? {
+                None => pass.code::<true, true, 6, E>(grid, lf, &mut walk)?,
+                bad => bad,
+            }
+        } else {
+            match pass.code::<false, false, 4, E>(grid, hf, &mut walk)? {
+                None => pass.code::<false, true, 6, E>(grid, lf, &mut walk)?,
+                bad => bad,
             }
         };
-        let mut grid_clear_done = false;
-        {
-            let pos = usize::from(last_pos);
-            let (row, col) = (pos >> log2_w, pos & width_mask);
-            let is_lf = lf_for(grid, pos, row, col);
-            let raw = if exact_len {
-                levels[pos & level_mask]
-            } else {
-                levels.get(pos).copied().unwrap_or(0)
-            };
+        if let Some(state) = &mut grid.tcq {
+            *state = pass.state;
+        }
+        if !rest.is_empty() && levels.first().is_some_and(|&dc| dc != 0) {
+            grid.nonzero.0 -= 1;
+        }
+        Ok(bad)
+    }
+}
+
+/// The low-frequency positions of a luma block of class 2D: the four first
+/// diagonals (`get_lf_limits`, § 5.20.7.27).
+const LUMA_LF_LEN: usize = 10;
+
+/// The `coeff_base` and `coeff_br` symbols before the last coefficient of a
+/// block of class 2D.
+struct LevelPass<'a> {
+    syntax: &'a mut IntraTileSyntax,
+    levels: &'a [i32],
+    log2_w: u32,
+    plane: usize,
+    tx_size_ctx: usize,
+    /// 1 for TCQ levels.
+    tcq: u32,
+    /// `tcqState`; 0 without TCQ.
+    state: usize,
+}
+
+impl LevelPass<'_> {
+    /// Codes the coefficients of `scan` from the last to the first; `N` is the
+    /// number of `coeff_base` symbols of the region.
+    ///
+    /// No branch depends on whether a level is zero: a wrong guess costs more
+    /// than the symbol.
+    #[inline]
+    fn code<const LUMA: bool, const LF: bool, const N: usize, E: From<EncoderSyntaxError>>(
+        &mut self,
+        grid: &mut CoeffLevels,
+        scan: &[u16],
+        walk: &mut impl WalkSymbol<E>,
+    ) -> Result<Option<i32>, E> {
+        let width_mask = (1 << self.log2_w) - 1;
+        let threshold = visible_max_level(LF, self.plane) - self.tcq;
+        let base_levels = N as u32 - 2;
+        for &pos in scan.iter().rev() {
+            let pos = usize::from(pos);
+            let (row, col) = (pos >> self.log2_w, pos & width_mask);
+            let raw = self.levels.get(pos).copied().unwrap_or(0);
             let magnitude = raw.unsigned_abs();
-            if CHECK_OOB && magnitude >= MAX_QUANT_MAGNITUDE {
+            if magnitude >= MAX_QUANT_MAGNITUDE {
                 return Ok(Some(raw));
             }
-            if UNRECORDED && RECORD_NZ {
-                grid.clear_nz();
-                grid_clear_done = true;
-                if !rest_scan.is_empty() {
-                    grid.push_nz(last_pos);
-                }
-            }
-            let level = magnitude.min(if is_lf { max_lf } else { max_hf });
-            let base_levels = if is_lf {
-                LF_NUM_BASE_LEVELS
+            let level = if magnitude < threshold {
+                magnitude
             } else {
-                NUM_BASE_LEVELS
+                threshold + ((magnitude - threshold) & self.tcq)
             };
             let base = level.min(base_levels + 1);
-            let value = (base as usize)
-                .checked_sub(1)
-                .ok_or(EncoderSyntaxError::Unsupported(
-                    "zero level at the end of block",
-                ))?;
-            let cdf_row =
-                self.coeff_base_eob_cdf(plane, tx_size, rest_scan.len(), (log2_w, height), is_lf)?;
-            if is_lf && plane == 0 {
-                walk.emit::<5>(cdf_row, value)?;
-            } else if is_lf {
-                walk.emit_dyn(cdf_row, value)?;
+            let cdf = if LUMA {
+                let table = (self.tx_size_ctx, tcq_quantizer(self.state));
+                self.syntax
+                    .coeff_base_2d_luma_row(grid.level(), table, (row, col), LF)?
             } else {
-                walk.emit::<3>(cdf_row, value)?;
-            }
-            if base > base_levels && !(is_lf && plane > 0) {
-                let cdf_row = self.coeff_br_cdf(grid, plane, (row, col), is_lf)?;
-                walk.emit::<4>(cdf_row, (level - base) as usize)?;
+                self.syntax
+                    .coeff_base_2d_chroma_row(grid.level(), self.plane, (row, col), LF)?
+            };
+            walk.emit::<N>(cdf, base as usize)?;
+            if base > base_levels && (LUMA || !LF) {
+                let cdf = self.syntax.coeff_br_cdf(grid, self.plane, (row, col), LF)?;
+                walk.emit::<4>(cdf, (level - base) as usize)?;
             }
             grid.set_in_bounds(row, col, level);
-        }
-        for (c, &pos) in rest_scan.iter().enumerate().rev() {
-            let pos = usize::from(pos);
-            let (row, col) = (pos >> log2_w, pos & width_mask);
-            let is_lf = lf_for(grid, pos, row, col);
-            let raw = if exact_len {
-                levels[pos & level_mask]
-            } else {
-                levels.get(pos).copied().unwrap_or(0)
-            };
-            let magnitude = raw.unsigned_abs();
-            let cdf_row = if UNRECORDED && is_2d {
-                if plane == 0 {
-                    if !is_lf {
-                        let cdf =
-                            self.coeff_base_2d_luma_hf_row(grid.level(), tx_size_ctx, row, col)?;
-                        if magnitude == 0 {
-                            walk.emit_zero::<4>(cdf)?;
-                            continue;
-                        }
-                        if CHECK_OOB && magnitude >= MAX_QUANT_MAGNITUDE {
-                            return Ok(Some(raw));
-                        }
-                        cdf
-                    } else {
-                        if CHECK_OOB && magnitude >= MAX_QUANT_MAGNITUDE {
-                            return Ok(Some(raw));
-                        }
-                        self.coeff_base_2d_luma_row(grid.level(), tx_size_ctx, (row, col, c), true)?
-                    }
-                } else {
-                    if CHECK_OOB && magnitude >= MAX_QUANT_MAGNITUDE {
-                        return Ok(Some(raw));
-                    }
-                    self.coeff_base_2d_chroma_row(grid.level(), (plane, row, col), is_lf)?
-                }
-            } else if UNRECORDED {
-                if CHECK_OOB && magnitude >= MAX_QUANT_MAGNITUDE {
-                    return Ok(Some(raw));
-                }
-                self.coeff_base_cdf_walk_unrecorded(
-                    grid,
-                    (plane, tx_size_ctx, tx_class),
-                    (row, col, c),
-                    is_lf,
-                )?
-            } else {
-                if CHECK_OOB && magnitude >= MAX_QUANT_MAGNITUDE {
-                    return Ok(Some(raw));
-                }
-                self.coeff_base_cdf_walk_with_hidden(
-                    grid,
-                    (plane, tx_size_ctx, tx_class, 0),
-                    (row, col, c),
-                    is_lf,
-                    false,
-                )?
-            };
-            if magnitude == 0 {
-                if is_lf {
-                    walk.emit_zero::<6>(cdf_row)?;
-                } else {
-                    walk.emit_zero::<4>(cdf_row)?;
-                }
-                continue;
+            grid.nonzero.push(pos as u16, level);
+            if self.tcq != 0 {
+                self.state = tcq_next_state(self.state, level);
             }
-            if grid_clear_done && c > 0 {
-                grid.push_nz(pos as u16);
-            }
-            let level = magnitude.min(if is_lf { max_lf } else { max_hf });
-            let base_levels = if is_lf {
-                LF_NUM_BASE_LEVELS
-            } else {
-                NUM_BASE_LEVELS
-            };
-            let base = level.min(base_levels + 1);
-            if is_lf {
-                walk.emit::<6>(cdf_row, base as usize)?;
-            } else {
-                walk.emit::<4>(cdf_row, base as usize)?;
-            }
-            if base > base_levels && !(is_lf && plane > 0) {
-                let cdf_row = self.coeff_br_cdf(grid, plane, (row, col), is_lf)?;
-                walk.emit::<4>(cdf_row, (level - base) as usize)?;
-            }
-            grid.set_in_bounds(row, col, level);
         }
         Ok(None)
     }

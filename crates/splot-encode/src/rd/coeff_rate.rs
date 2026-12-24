@@ -5,12 +5,12 @@
 //! own walk into a [`RateSink`], and the CDF-backed RDOQ rate model.
 
 use crate::encoder_syntax::{IntraTileSyntax, TransformBlock};
-use crate::symbol_encoder::{SymbolSink, adapt_cdf_u16};
+use crate::symbol_encoder::{SymbolSink, adapt_cdf_u16, adapt_cdf_u16_arity, adapt_row4};
 use crate::write::WriteResult;
-use splot_core::symbol::Symbol;
+use splot_core::symbol::{Symbol, row_word};
 
 use super::{
-    Bits, fill_row_costs_n, row_costs, symbol_cost, symbol_cost_n, symbol_cost_zero_n, unary_cost,
+    Bits, fill_row_costs_n, row_costs, symbol_cost, symbol_cost_n, symbol_cost_row4, unary_cost,
 };
 use crate::kernels::rdoq::{BASE_SYMBOLS, BIT, BR_SYMBOLS, CoeffRates, LevelContext, RdoqBlock};
 use crate::tile_writer::coeffs::{adjusted_log2, code_coeffs};
@@ -55,31 +55,33 @@ impl SymbolSink for RateSink {
         Ok(())
     }
 
-    #[inline]
+    #[expect(clippy::inline_always, reason = "hot path of coefficient walk")]
+    #[inline(always)]
     fn symbol_n<const N: usize>(&mut self, cdf: &mut [u16], value: Symbol) -> WriteResult<()> {
-        self.bits += symbol_cost_n::<N>(cdf, usize::from(value.get()));
+        let symbol = usize::from(value.get());
+        if N == 4 && symbol < N && cdf.len() == N + 1 {
+            let row = row_word(cdf);
+            self.bits += symbol_cost_row4(row, symbol);
+            if self.adapt {
+                adapt_row4(cdf, row, value.get())?;
+            }
+            return Ok(());
+        }
+        self.bits += symbol_cost_n::<N>(cdf, symbol);
         if self.adapt {
-            adapt_cdf_u16(cdf, value)?;
+            adapt_cdf_u16_arity::<N>(cdf, value)?;
         }
         Ok(())
     }
 
-    #[inline]
+    #[expect(clippy::inline_always, reason = "hot path of coefficient walk")]
+    #[inline(always)]
     fn symbol_coeff_n<const N: usize>(
         &mut self,
         cdf: &mut [u16],
         value: Symbol,
     ) -> WriteResult<()> {
         self.symbol_n::<N>(cdf, value)
-    }
-
-    #[inline]
-    fn symbol_zero_n<const N: usize>(&mut self, cdf: &mut [u16]) -> WriteResult<()> {
-        self.bits += symbol_cost_zero_n::<N>(cdf);
-        if self.adapt {
-            adapt_cdf_u16(cdf, Symbol::new(0))?;
-        }
-        Ok(())
     }
 
     #[inline]

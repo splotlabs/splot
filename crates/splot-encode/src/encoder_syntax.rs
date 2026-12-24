@@ -409,8 +409,24 @@ pub struct CoeffLevels {
     hidden: bool,
     /// `tcqState` before the next level of a TCQ block.
     tcq: Option<usize>,
-    nz_pos: Vec<u16>,
-    nz_valid: bool,
+    nonzero: NonzeroPositions,
+}
+
+/// The raster positions of the nonzero levels in coding order, without scan
+/// index 0: their number and a buffer of one entry for each coefficient of the
+/// largest block.
+#[derive(Debug, Default)]
+struct NonzeroPositions(usize, Vec<u16>);
+
+impl NonzeroPositions {
+    /// Adds `pos` when `level` is not zero, without a branch on the level.
+    #[inline]
+    fn push(&mut self, pos: u16, level: u32) {
+        if let Some(place) = self.1.get_mut(self.0) {
+            *place = pos;
+            self.0 += usize::from(level != 0);
+        }
+    }
 }
 
 impl CoeffLevels {
@@ -421,7 +437,7 @@ impl CoeffLevels {
     /// Returns [`EncoderSyntaxError::Rule`] for an invalid extent.
     pub fn new(width: usize, height: usize, tx_type: TxType) -> Result<Self> {
         let scan = type_scan(width, height, tx_type)?;
-        let (level_len, level, quant_sign, sign_end) = Self::take_buffers(height)?;
+        let (level, level_len, quant_sign, sign_end, nonzero) = Self::take_buffers(height)?;
         Ok(Self {
             width,
             height,
@@ -434,8 +450,7 @@ impl CoeffLevels {
             scan,
             hidden: false,
             tcq: None,
-            nz_pos: Vec::with_capacity(64),
-            nz_valid: false,
+            nonzero,
         })
     }
 
@@ -470,8 +485,7 @@ impl CoeffLevels {
         grid.class = tx_class(tx.tx_type as usize);
         grid.hidden = false;
         grid.tcq = None;
-        grid.nz_pos.clear();
-        grid.nz_valid = false;
+        grid.nonzero.0 = 0;
         Ok(grid)
     }
 
@@ -596,38 +610,24 @@ impl CoeffLevels {
         Ok(())
     }
 
-    /// Stores `Level[row][col]` without bounds-checking when caller already validated `(row, col)`.
+    /// The raster positions of the nonzero levels that the level pass coded,
+    /// in its order, without scan index 0.
     #[inline]
-    pub(crate) fn clear_nz(&mut self) {
-        self.nz_pos.clear();
-        self.nz_valid = true;
+    pub(crate) fn nonzero_positions(&self) -> &[u16] {
+        self.nonzero.1.get(..self.nonzero.0).unwrap_or_default()
     }
 
-    #[inline]
-    pub(crate) fn push_nz(&mut self, pos: u16) {
-        self.nz_pos.push(pos);
+    /// Marks the rows up to `last` for the next clearing of the buffer.
+    fn touch_rows(&mut self, last: usize) {
+        let end = (last + 1 + LEVEL_GRID_PAD) * LEVEL_STRIDE;
+        self.dirty_len = self.dirty_len.max(end.min(self.level_len));
     }
 
-    #[inline]
-    pub(crate) const fn nz_valid(&self) -> bool {
-        self.nz_valid
-    }
-
-    #[inline]
-    pub(crate) fn nz_positions(&self) -> &[u16] {
-        &self.nz_pos
-    }
-
+    /// Stores a level of a position in the grid, in rows that
+    /// [`Self::touch_rows`] marked.
     #[inline]
     pub(crate) fn set_in_bounds(&mut self, row: usize, col: usize, level: u32) {
-        let idx = row * LEVEL_STRIDE + col;
-        self.level[idx] = level.min(u32::from(u8::MAX)) as u8;
-        if level > 0 {
-            let row_end = (row + 1 + LEVEL_GRID_PAD) * LEVEL_STRIDE;
-            if row_end > self.dirty_len {
-                self.dirty_len = row_end.min(self.level.len());
-            }
-        }
+        self.level[row * LEVEL_STRIDE + col] = level.min(u32::from(u8::MAX)) as u8;
     }
 
     /// Whether the coefficient at `(row, col)` is low frequency for this grid's
@@ -1439,20 +1439,13 @@ impl IntraTileSyntax {
             (false, true) => CoeffCdfSelector::BaseLfEob { tx_size, ctx },
             (false, false) => CoeffCdfSelector::BaseEob { tx_size, ctx },
         };
-        let recording = self.journal.is_recording();
-        let base = if recording {
-            self.cdfs.rows_span().0
-        } else {
-            0
-        };
+        let (base, _) = self.cdfs.rows_span();
         let row = self
             .cdfs
             .coeff_rows_mut()
             .row_mut(selector)
             .map_err(rule("coeff_base_eob row"))?;
-        if recording {
-            self.journal.log(base, row);
-        }
+        self.journal.log(base, row);
         Ok(row)
     }
 
@@ -1472,25 +1465,6 @@ impl IntraTileSyntax {
         (row, col, c): (usize, usize, usize),
         is_lf: bool,
     ) -> Result<&mut [u16]> {
-        self.coeff_base_cdf_walk_with_hidden(
-            levels,
-            (plane, tx_size_ctx, tx_class, quantizer),
-            (row, col, c),
-            is_lf,
-            levels.hides(c),
-        )
-    }
-
-    #[expect(clippy::inline_always, reason = "hot path of code_coeff_levels")]
-    #[inline(always)]
-    pub(super) fn coeff_base_cdf_walk_with_hidden(
-        &mut self,
-        levels: &CoeffLevels,
-        (plane, tx_size_ctx, tx_class, quantizer): (usize, usize, usize, usize),
-        (row, col, c): (usize, usize, usize),
-        is_lf: bool,
-        hides: bool,
-    ) -> Result<&mut [u16]> {
         let context = CoeffBaseContext {
             row,
             col,
@@ -1501,112 +1475,42 @@ impl IntraTileSyntax {
             c,
             tx_class,
         };
-        let selection = if hides {
+        let selection = if levels.hides(c) {
             hidden_base_selection(context, levels.level())
         } else {
             context.select(levels.level())
         };
-        let recording = self.journal.is_recording();
-        let base = if recording {
-            self.cdfs.rows_span().0
-        } else {
-            0
-        };
-        let row = match self
+        self.coeff_base_row(selection, tx_size_ctx, quantizer)
+    }
+
+    #[expect(clippy::inline_always, reason = "hot path of code_coeff_levels")]
+    #[inline(always)]
+    fn coeff_base_row(
+        &mut self,
+        selection: CoeffBaseSelection,
+        tx_size_ctx: usize,
+        quantizer: usize,
+    ) -> Result<&mut [u16]> {
+        let (base, _) = self.cdfs.rows_span();
+        match self
             .cdfs
             .coeff_rows_mut()
             .base_row(selection, tx_size_ctx, quantizer)
             .map_err(rule("coeff_base row"))?
         {
-            CoeffBaseRow::Base(row) => row.as_mut_slice(),
-            CoeffBaseRow::Lf(row) => row.as_mut_slice(),
-        };
-        if recording {
-            self.journal.log(base, row);
-        }
-        Ok(row)
-    }
-
-    #[inline]
-    pub(super) fn is_recording_journal(&self) -> bool {
-        self.journal.is_recording()
-    }
-
-    #[expect(clippy::inline_always, reason = "hot path of code_coeff_levels")]
-    #[inline(always)]
-    pub(super) fn coeff_base_cdf_walk_unrecorded(
-        &mut self,
-        levels: &CoeffLevels,
-        (plane, tx_size_ctx, tx_class): (usize, usize, usize),
-        (row, col, c): (usize, usize, usize),
-        is_lf: bool,
-    ) -> Result<&mut [u16]> {
-        let context = CoeffBaseContext {
-            row,
-            col,
-            stride: LEVEL_STRIDE,
-            plane,
-            is_lf,
-            is_hidden: false,
-            c,
-            tx_class,
-        };
-        let selection = context.select(levels.level());
-        match self
-            .cdfs
-            .coeff_rows_mut()
-            .base_row(selection, tx_size_ctx, 0)
-            .map_err(rule("coeff_base row"))?
-        {
-            CoeffBaseRow::Base(row) => Ok(row.as_mut_slice()),
-            CoeffBaseRow::Lf(row) => Ok(row.as_mut_slice()),
+            CoeffBaseRow::Base(row) => {
+                self.journal.log_n(base, row);
+                Ok(row)
+            }
+            CoeffBaseRow::Lf(row) => {
+                self.journal.log_n(base, row);
+                Ok(row)
+            }
         }
     }
 
-    #[expect(
-        clippy::inline_always,
-        reason = "measured: HF 2D luma loop fast path avoids LF branching"
-    )]
-    #[inline(always)]
-    pub(super) fn coeff_base_2d_luma_hf_row(
-        &mut self,
-        levels: &LevelGrid,
-        tx_size_ctx: usize,
-        row: usize,
-        col: usize,
-    ) -> Result<&mut [u16]> {
-        let base = row.wrapping_mul(LEVEL_STRIDE).wrapping_add(col);
-        let mag = if let Some(w) = levels.get(base..base + LEVEL_STRIDE * 2 + 1) {
-            u32::from(w[1].min(3))
-                + u32::from(w[2].min(3))
-                + u32::from(w[LEVEL_STRIDE].min(3))
-                + u32::from(w[LEVEL_STRIDE + 1].min(3))
-                + u32::from(w[LEVEL_STRIDE * 2].min(3))
-        } else {
-            let mask = LEVEL_GRID_LEN - 1;
-            let at = |offset: usize| u32::from(levels[(base & mask) + (offset & mask)].min(3));
-            at(1) + at(2) + at(LEVEL_STRIDE) + at(LEVEL_STRIDE + 1) + at(LEVEL_STRIDE * 2)
-        };
-        let diag = row + col;
-        let offset = if diag >= 8 {
-            10
-        } else if diag >= 6 {
-            5
-        } else {
-            0
-        };
-        let ctx = ((mag + 1) >> 1).min(4) as usize + offset;
-        match self
-            .cdfs
-            .coeff_rows_mut()
-            .base_row(CoeffBaseSelection::Hf { ctx }, tx_size_ctx, 0)
-            .map_err(rule("coeff_base row"))?
-        {
-            CoeffBaseRow::Base(row) => Ok(row.as_mut_slice()),
-            CoeffBaseRow::Lf(row) => Ok(row.as_mut_slice()),
-        }
-    }
-
+    /// The `coeff_base` row of a luma coefficient of a block of class 2D that
+    /// hides no parity.
     #[expect(
         clippy::inline_always,
         reason = "measured: coefficient loop must inline 2D luma context derivation"
@@ -1614,51 +1518,38 @@ impl IntraTileSyntax {
     #[inline(always)]
     pub(super) fn coeff_base_2d_luma_row(
         &mut self,
-        levels: &[u8; 4096],
-        tx_size_ctx: usize,
-        (row, col, c): (usize, usize, usize),
+        levels: &LevelGrid,
+        (tx_size_ctx, quantizer): (usize, usize),
+        (row, col): (usize, usize),
         is_lf: bool,
     ) -> Result<&mut [u16]> {
-        let base = row.wrapping_mul(LEVEL_STRIDE).wrapping_add(col);
-        let limit: u32 = if is_lf { 5 } else { 3 };
-        let at = |off: usize| -> u32 { u32::from(levels[(base + off) & 4095]).min(limit) };
-        let mag = at(1) + at(LEVEL_STRIDE) + at(LEVEL_STRIDE + 1) + at(2) + at(LEVEL_STRIDE * 2);
-        let ctx = ((mag + 1) >> 1) as usize;
+        let mag = level_sum(
+            levels,
+            (row, col),
+            [1, 2, LEVEL_STRIDE, LEVEL_STRIDE + 1, LEVEL_STRIDE * 2],
+            is_lf,
+        );
+        let ctx = (mag + 1) >> 1;
+        let diag = row + col;
         let selection = if is_lf {
-            const LF_CAP: [usize; 3] = [8, 6, 4];
-            const LF_OFF: [usize; 3] = [0, 9, 16];
-            let bucket = if c == 0 {
-                0
-            } else if row + col < 2 {
-                1
-            } else {
-                2
+            let (cap, offset) = match diag {
+                0 => (8, 0),
+                1 => (6, 9),
+                _ => (4, 16),
             };
-            let lf_ctx = ctx.min(LF_CAP[bucket]) + LF_OFF[bucket];
-            CoeffBaseSelection::Lf { ctx: lf_ctx }
+            CoeffBaseSelection::Lf {
+                ctx: ctx.min(cap) + offset,
+            }
         } else {
-            let diag = row + col;
-            let hf_ctx = ctx.min(4)
-                + if diag < 6 {
-                    0
-                } else if diag < 8 {
-                    5
-                } else {
-                    10
-                };
-            CoeffBaseSelection::Hf { ctx: hf_ctx }
+            let offset = 5 * (usize::from(diag >= 6) + usize::from(diag >= 8));
+            CoeffBaseSelection::Hf {
+                ctx: ctx.min(4) + offset,
+            }
         };
-        match self
-            .cdfs
-            .coeff_rows_mut()
-            .base_row(selection, tx_size_ctx, 0)
-            .map_err(rule("coeff_base row"))?
-        {
-            CoeffBaseRow::Base(row) => Ok(row.as_mut_slice()),
-            CoeffBaseRow::Lf(row) => Ok(row.as_mut_slice()),
-        }
+        self.coeff_base_row(selection, tx_size_ctx, quantizer)
     }
 
+    /// [`Self::coeff_base_2d_luma_row`] of a chroma coefficient.
     #[expect(
         clippy::inline_always,
         reason = "measured: coefficient loop must inline 2D chroma context derivation"
@@ -1666,32 +1557,30 @@ impl IntraTileSyntax {
     #[inline(always)]
     pub(super) fn coeff_base_2d_chroma_row(
         &mut self,
-        levels: &[u8; 4096],
-        (plane, row, col): (usize, usize, usize),
+        levels: &LevelGrid,
+        plane: usize,
+        (row, col): (usize, usize),
         is_lf: bool,
     ) -> Result<&mut [u16]> {
-        let base = row.wrapping_mul(LEVEL_STRIDE).wrapping_add(col);
-        let limit: u32 = if is_lf { 5 } else { 3 };
-        let at = |off: usize| -> u32 { u32::from(levels[(base + off) & 4095]).min(limit) };
-        let mag = at(1) + at(LEVEL_STRIDE) + at(LEVEL_STRIDE + 1);
-        let ctx2 = ((mag + 1) >> 1).min(3) as usize;
-        let uv_ctx = ctx2 + if plane == 1 { 0 } else { 4 };
+        let mag = level_sum(
+            levels,
+            (row, col),
+            [1, LEVEL_STRIDE, LEVEL_STRIDE + 1],
+            is_lf,
+        );
+        let ctx = ((mag + 1) >> 1).min(3) + if plane == 1 { 0 } else { 4 };
         let selection = if is_lf {
-            CoeffBaseSelection::LfUv { ctx: uv_ctx }
+            CoeffBaseSelection::LfUv { ctx }
         } else {
-            CoeffBaseSelection::Uv { ctx: uv_ctx }
+            CoeffBaseSelection::Uv { ctx }
         };
-        match self
-            .cdfs
-            .coeff_rows_mut()
-            .base_row(selection, 0, 0)
-            .map_err(rule("coeff_base row"))?
-        {
-            CoeffBaseRow::Base(row) => Ok(row.as_mut_slice()),
-            CoeffBaseRow::Lf(row) => Ok(row.as_mut_slice()),
-        }
+        self.coeff_base_row(selection, 0, 0)
     }
 
+    /// The `coeff_base` CDF row for the coefficient at adjusted `(row, col)`, scan index `c`.
+    ///
+    /// # Errors
+    /// Returns [`EncoderSyntaxError::Rule`] for a CDF table defect.
     pub fn coeff_base_cdf(
         &mut self,
         levels: &CoeffLevels,
@@ -1742,20 +1631,13 @@ impl IntraTileSyntax {
 
     #[inline]
     fn coeff_br_cdf_ctx(&mut self, plane: usize, is_lf: bool, ctx: usize) -> Result<&mut [u16]> {
-        let recording = self.journal.is_recording();
-        let base = if recording {
-            self.cdfs.rows_span().0
-        } else {
-            0
-        };
+        let (base, _) = self.cdfs.rows_span();
         let row = self
             .cdfs
             .coeff_rows_mut()
             .br_row(plane, is_lf, ctx)
             .map_err(rule("coeff_br row"))?;
-        if recording {
-            self.journal.log(base, row);
-        }
+        self.journal.log_n(base, row);
         Ok(row)
     }
 
@@ -1863,16 +1745,9 @@ impl IntraTileSyntax {
             splot_decode::codec_shared::tile_payload::cdf::TileCdfError,
         >,
     ) -> Result<&mut [u16]> {
-        let recording = self.journal.is_recording();
-        let base = if recording {
-            self.cdfs.rows_span().0
-        } else {
-            0
-        };
+        let (base, _) = self.cdfs.rows_span();
         let row = select(&mut self.cdfs).map_err(rule(context))?;
-        if recording {
-            self.journal.log(base, row);
-        }
+        self.journal.log(base, row);
         Ok(row)
     }
 
@@ -1880,6 +1755,26 @@ impl IntraTileSyntax {
     fn tile_row(&mut self, selector: TileCdfSelector) -> Result<&mut [u16]> {
         self.logged_row("CDF row", |cdfs| cdfs.row_mut(selector))
     }
+}
+
+/// The sum of the levels at `offsets` from `(row, col)`, each capped as the
+/// `coeff_base` contexts of a low-frequency coefficient (`is_lf`) or of
+/// another one cap it.
+#[expect(clippy::inline_always, reason = "measured: per-coefficient context")]
+#[inline(always)]
+fn level_sum<const N: usize>(
+    levels: &LevelGrid,
+    (row, col): (usize, usize),
+    offsets: [usize; N],
+    is_lf: bool,
+) -> usize {
+    let base = (row * LEVEL_STRIDE + col) % (LEVEL_GRID_LEN / 2);
+    let near = &levels[base..=base + 2 * LEVEL_STRIDE];
+    let cap = if is_lf { 5 } else { 3 };
+    offsets
+        .iter()
+        .map(|&offset| usize::from(near[offset].min(cap)))
+        .sum()
 }
 
 /// The `coeff_base` row selection of a level whose parity the block hides.

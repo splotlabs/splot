@@ -124,19 +124,6 @@ pub(crate) fn symbol_cost(row: &[u16], symbol: usize) -> Bits {
 }
 
 #[inline]
-pub(crate) fn symbol_cost_zero_n<const N: usize>(row: &[u16]) -> Bits {
-    if (2..=8).contains(&N)
-        && row.len() == N + 1
-        && let Some(inc) = PROB_INC.get(N - 2)
-    {
-        let f = CDF_PROB_SCALE.saturating_sub(u32::from(row[0]));
-        let low = ((f >> EC_PROB_SHIFT) << 4) + inc[0] as u32;
-        return interval_cost(1 << INTERVAL_LOG2, low);
-    }
-    symbol_cost(row, 0)
-}
-
-#[inline]
 pub(crate) fn symbol_cost_n<const N: usize>(row: &[u16], symbol: usize) -> Bits {
     if (2..=8).contains(&N)
         && row.len() == N + 1
@@ -161,6 +148,24 @@ pub(crate) fn symbol_cost_n<const N: usize>(row: &[u16], symbol: usize) -> Bits 
         return interval_cost(high, low);
     }
     symbol_cost(row, symbol)
+}
+
+/// [`symbol_cost`] with a row of four symbols in the lanes of one word.
+#[inline(always)]
+pub(crate) fn symbol_cost_row4(row: u64, symbol: usize) -> Bits {
+    const SCALE: u64 = CDF_PROB_SCALE as u64;
+    /// `PROB_INC` of the symbol before, less that of the symbol.
+    const STEP: [i32; 4] = {
+        let inc = PROB_INC[2];
+        [-inc[0], inc[0] - inc[1], inc[1] - inc[2], inc[2] - inc[3]]
+    };
+    let lane = |lanes: u64| (lanes >> ((16 * symbol) as u32 & 63)) as u16;
+    let split =
+        |cumulative: u16| CDF_PROB_SCALE.saturating_sub(u32::from(cumulative)) >> EC_PROB_SHIFT;
+    let high = split(lane(row << 16));
+    let low = split(lane(row & (u64::MAX >> 16) | SCALE << 48));
+    let width = ((high as i32 - low as i32) << 4) + STEP[symbol & 3];
+    interval_cost(width as u32, 0)
 }
 
 /// Writes clamped costs of every symbol of a fixed-arity `S`-symbol `row` into

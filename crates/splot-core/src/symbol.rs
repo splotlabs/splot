@@ -226,12 +226,8 @@ fn load_row_lanes(token: LaneToken, row: &[u16], len: usize) -> u16x8<LaneToken>
     if len >= 8 {
         return u16x8::from_slice(token, &row[..8]);
     }
-    let word = u64::from(row[0])
-        | u64::from(row[1]) << 16
-        | u64::from(row[2]) << 32
-        | u64::from(row[3]) << 48;
     let fifth = if len == 5 { u64::from(row[4]) } else { 0 };
-    u64x2::load_array(token, [word, fifth]).bitcast()
+    u64x2::load_array(token, [row_word(row), fifth]).bitcast()
 }
 
 /// [`adapt_probability_lanes`] on the four or eight entries of `lanes`.
@@ -516,7 +512,7 @@ const fn keep_lanes<const N: usize>() -> [u64; 256] {
     let mut entry = 0;
     while entry < 256 {
         keep[entry] =
-            ((0xffff_u64 >> (entry & RATE_BITS as usize)) * LANES) & probability_lanes::<N>();
+            ((0xffff_u64 >> (entry & RATE_BITS as usize)) * LANES) & ((1 << (16 * (N - 1))) - 1);
         entry += 1;
     }
     keep
@@ -551,15 +547,33 @@ impl ReadPath {
     }
 }
 
-/// The lanes of a row word that hold probabilities.
-const fn probability_lanes<const N: usize>() -> u64 {
-    (1 << (16 * (N - 1))) - 1
+/// The § 8.2.6 use of an `N`-ary row, `N` 3 or 4, that `word` holds: the step on the probabilities after `symbol` with the [`trusted_rate`] entry `rate`, and the count. Returns the word it writes to the row.
+#[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
+#[inline(always)]
+#[doc(hidden)]
+pub fn adapt_word<const N: usize>(cdf: &mut [u16], word: u64, symbol: u32, rate: u32) -> u64 {
+    let gap = (u64::from(CDF_PROB_SCALE) * LANES).wrapping_sub(word);
+    let keep = const { keep_lanes::<N>() }[rate as usize & 0xff];
+    let shrink = word.wrapping_shr(rate) & keep;
+    let grow = gap.wrapping_shr(rate) & keep;
+    #[cfg(target_arch = "x86_64")]
+    let not_below = !LOWER_LANES[symbol as usize & 3];
+    #[cfg(not(target_arch = "x86_64"))]
+    let not_below = u64::MAX.wrapping_shl(16 * symbol);
+    let adapted = word
+        .wrapping_add(grow & not_below)
+        .wrapping_sub(shrink & !not_below);
+    let step = u64::from(counted(0, rate)) << (16 * (N - 1));
+    let adapted = adapted.wrapping_add(step);
+    store_row_word(cdf, adapted);
+    adapted
 }
 
 /// The first four entries of a row in one word, entry `i` in lane `i`.
 #[expect(clippy::inline_always, reason = "measured symbol-decode hot path")]
 #[inline(always)]
-fn row_word(cdf: &[u16]) -> u64 {
+#[doc(hidden)]
+pub fn row_word(cdf: &[u16]) -> u64 {
     cdf.iter()
         .take(4)
         .enumerate()
@@ -1331,7 +1345,7 @@ impl<'a> SymbolDecoder<'a> {
     fn read_trusted_word<const N: usize>(
         &mut self,
         cdf: &mut [u16],
-        word: u64,
+        mut word: u64,
         update: bool,
     ) -> (u32, u64) {
         const { assert!(N == 3 || N == 4, "a row word holds at most four entries") };
@@ -1367,23 +1381,7 @@ impl<'a> SymbolDecoder<'a> {
             } else {
                 cdf[N - 1]
             };
-            let rate = trusted_rate::<N>(state);
-            let keep = const { keep_lanes::<N>() }[rate as usize];
-            let (shrink, grow) = (
-                word.wrapping_shr(rate) & keep,
-                gap.wrapping_shr(rate) & keep,
-            );
-            #[cfg(target_arch = "x86_64")]
-            let not_below = !LOWER_LANES[symbol as usize & 3];
-            #[cfg(not(target_arch = "x86_64"))]
-            let not_below = u64::MAX.wrapping_shl(16 * symbol);
-            let adapted = word
-                .wrapping_add(grow & not_below)
-                .wrapping_sub(shrink & !not_below);
-            let step = u64::from(counted(0, rate)) << (16 * (N - 1));
-            let adapted = adapted.wrapping_add(step);
-            store_row_word(cdf, adapted);
-            return (symbol, adapted);
+            word = adapt_word::<N>(cdf, word, symbol, trusted_rate::<N>(state));
         }
         (symbol, word)
     }
