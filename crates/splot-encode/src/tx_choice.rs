@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Luma transform choices of the key-frame coder: the frame-header transform
-//! mode a preset codes, and the reconstruction a transform-type trial measures.
+//! mode a preset codes, and the decoded residual a transform-type trial measures.
 //! The RD search prices each choice with the writer's own syntax.
 
 use crate::encoder_syntax::{
@@ -12,9 +12,7 @@ use crate::headers::KeyFrameTxParams;
 use crate::intra_frame::SourceResidualCoder;
 use splot_core::headers::frame::TxMode;
 use splot_core::tile::InlineVec;
-use splot_recon::{
-    BitDepth, PlaneId, reconstruct_transform_block_residual_with_secondary_and_backend,
-};
+use splot_recon::{BitDepth, PlaneId, transform_block_residual_with};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -41,7 +39,7 @@ pub(crate) fn key_frame_tx_params(
         },
         reduced_tx_set: match preset.reduced_tx_set {
             set @ 0..=3 => set,
-            _ if preset.tx_type_depth == 0 => 2,
+            _ if preset.tx_type_depth.at(context) == 0 => 2,
             _ => 0,
         },
         allow_intrabc: preset.intrabc,
@@ -68,9 +66,9 @@ pub(crate) fn qm_level(preset: &PresetParams, qindex: u32, bit_depth: BitDepth) 
     Some(min + (qindex.min(range - 1) * u32::from(max - min + 1) / range) as u8)
 }
 
-/// The number of offered luma types `preset` tries: `2 * tx_type_depth + 1`.
-pub(crate) const fn tx_type_candidates(preset: &PresetParams) -> usize {
-    2 * preset.tx_type_depth as usize + 1
+/// The number of offered luma types `preset` tries in `context`: `2 * tx_type_depth + 1`.
+pub(crate) const fn tx_type_candidates(preset: &PresetParams, context: PresetContext) -> usize {
+    2 * preset.tx_type_depth.at(context) as usize + 1
 }
 
 /// Luma transform-type search plan for one transform block.
@@ -91,20 +89,21 @@ pub(crate) struct LumaTypePlan<'a> {
     pub(crate) eob_skip: u8,
 }
 
-/// Builds the luma transform-type search plan for `preset` and `tx_types`.
+/// Builds the luma transform-type search plan for `preset` in `context` and `tx_types`.
 pub(crate) fn plan_luma_types<'a>(
-    preset: &PresetParams,
+    (preset, context): (&PresetParams, PresetContext),
     tx_types: &'a [TxType],
     inter: bool,
     trial: bool,
 ) -> LumaTypePlan<'a> {
-    let count = tx_type_candidates(preset).min(tx_types.len());
+    let count = tx_type_candidates(preset, context).min(tx_types.len());
     let offered = &tx_types[..count];
-    let keep = match preset.tx_type_model_keep {
+    let deadzone_trial = trial && preset.full_trials.at(context) == 0;
+    let keep = match preset.tx_type_model_keep.at(context) {
         0 => count,
         keep => usize::from(keep).min(count),
     };
-    let keep = if trial && preset.full_trials == 0 && preset.tcq_type_trellis && keep > 2 {
+    let keep = if deadzone_trial && preset.tcq_type_trellis && keep > 2 {
         2
     } else {
         keep
@@ -126,7 +125,7 @@ pub(crate) fn plan_luma_types<'a>(
         ist_probe,
         ist_rd,
         scalar_types: (keep > 1 || ist_sets > 0)
-            && (!preset.tcq_type_trellis || (trial && preset.full_trials == 0 && count > 2)),
+            && (!preset.tcq_type_trellis || (deadzone_trial && count > 2)),
         eob_skip: preset.tx_eob_skip,
     }
 }
@@ -164,18 +163,19 @@ impl SourceResidualCoder<'_> {
     pub(crate) fn type_key(
         &self,
         syntax: &IntraTileSyntax,
-        (tx, prediction): (&TransformBlock, &[u16]),
+        tx: &TransformBlock,
         plan: &LumaTypePlan<'_>,
-    ) -> Option<u64> {
-        self.types.as_ref().map(|_| {
-            let mut key = DefaultHasher::new();
-            (tx.x, tx.y, tx.tx_size, self.qindex).hash(&mut key);
-            (syntax.leaf_is_inter(), self.trial).hash(&mut key);
-            (plan.keep, plan.ist_sets).hash(&mut key);
-            plan.offered.iter().for_each(|&t| key.write_u8(t as u8));
-            prediction.hash(&mut key);
-            key.finish()
-        })
+    ) -> Result<Option<u64>> {
+        if self.types.is_none() {
+            return Ok(None);
+        }
+        let mut key = DefaultHasher::new();
+        (tx.x, tx.y, tx.tx_size, self.qindex).hash(&mut key);
+        (syntax.leaf_is_inter(), self.trial).hash(&mut key);
+        (plan.keep, plan.ist_sets).hash(&mut key);
+        plan.offered.iter().for_each(|&t| key.write_u8(t as u8));
+        syntax.samples.hash_block(tx, &mut key)?;
+        Ok(Some(key.finish()))
     }
 
     /// `tx` coded with the type of `key` in the memo; `None` without one or
@@ -183,7 +183,7 @@ impl SourceResidualCoder<'_> {
     pub(crate) fn code_known_type(
         &mut self,
         syntax: &mut IntraTileSyntax,
-        (tx, prediction): (&TransformBlock, &[u16]),
+        tx: &TransformBlock,
         (key, plan): (Option<u64>, &LumaTypePlan<'_>),
     ) -> Result<Option<TransformDecision>> {
         let known = key.and_then(|key| self.types.as_ref()?.get(&key));
@@ -198,7 +198,7 @@ impl SourceResidualCoder<'_> {
         if ist != Ist::OFF && !syntax.ist_coded(&tx, plan.ist_probe)? {
             return Ok(None);
         }
-        let decision = self.code(syntax, &tx, prediction)?;
+        let decision = self.code(syntax, &tx)?;
         let coded = codes_type(syntax, &tx, eob(&tx, &decision.levels)?)?;
         #[cfg(test)]
         TYPE_MEMO_HITS.set(TYPE_MEMO_HITS.get() + usize::from(coded));
@@ -272,37 +272,16 @@ pub(crate) fn record_tx_evals(count: usize) {
     TX_TYPE_EVALS.set(TX_TYPE_EVALS.get() + count);
 }
 
-/// The buffers of [`reconstruct`]: the row-major reconstruction, then the
-/// dequantized coefficients and the residual it reuses.
-#[derive(Default)]
-pub(crate) struct ReconScratch {
-    pub(crate) recon: Vec<u16>,
-    dequant: Vec<i32>,
-    residual: Vec<i32>,
-}
-
-/// Writes into `scratch.recon` the row-major reconstruction of block `tx`
-/// (with its `tx_type` and `ist`) coded as `levels` over `prediction`, with
-/// the decoder's dequantization and inverse transforms.
-pub(crate) fn reconstruct(
+/// Writes the row-major residual of block `tx` (with its `tx_type` and `ist`)
+/// coded as `levels` at the front of `residual`, with the decoder's
+/// dequantization and inverse transforms.
+pub(crate) fn decode_residual(
     syntax: &IntraTileSyntax,
-    prediction: &[u16],
     tx: &TransformBlock,
     levels: &[i32],
     (qindex, bit_depth): (u32, BitDepth),
-    scratch: &mut ReconScratch,
+    [residual, dequant]: [&mut Vec<i32>; 2],
 ) -> Result<()> {
-    let ReconScratch {
-        recon,
-        dequant,
-        residual,
-    } = scratch;
-    if levels.iter().all(|&level| level == 0) {
-        recon.clear();
-        recon.extend_from_slice(prediction);
-        return Ok(());
-    }
-    recon.resize(prediction.len(), 0);
     let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
     let (adj_w, adj_h) = adjusted_log2(tx.tx_size)?;
     let tcq = syntax.uses_tcq(tx);
@@ -319,23 +298,24 @@ pub(crate) fn reconstruct(
         syntax.user_quant_matrices(),
         syntax.leaf_segment_id(),
     )?;
-    dequant.clear();
-    dequant.resize(1 << (adj_w + adj_h), 0);
-    residual.clear();
-    residual.resize(prediction.len(), 0);
+    let sizes = [1 << (log2_w + log2_h), 1 << (adj_w + adj_h)];
+    let [residual, dequant] = [(residual, sizes[0]), (dequant, sizes[1])].map(|(buffer, len)| {
+        if buffer.len() < len {
+            buffer.resize(len, 0);
+        }
+        &mut buffer[..len]
+    });
     let backend = crate::simd_backend().ok_or(splot_recon::ReconError::ArithmeticOverflow {
         context: "SIMD backend",
     })?;
-    reconstruct_transform_block_residual_with_secondary_and_backend(
+    transform_block_residual_with(
         backend,
-        prediction,
         &syntax.decoder_quant(tx, levels)?,
         &params,
         &transform,
         syntax.secondary_transform(tx)?.as_ref(),
         dequant,
         residual,
-        recon,
     )?;
     Ok(())
 }
@@ -356,16 +336,23 @@ mod tests {
         assert!(tx_eob_skip_accepts(2, 1));
         assert!(!tx_eob_skip_accepts(2, 2));
 
-        let mut params = PRESETS[6];
+        let (mut params, context) = (PRESETS[6], PresetContext::default());
         let offered = [TxType::AdstAdst, TxType::DctDct, TxType::FlipadstDct];
-        assert!(!plan_luma_types(&params, &offered, false, false).can_eob_skip());
+        assert!(!plan_luma_types((&params, context), &offered, false, false).can_eob_skip());
 
         params.tx_eob_skip = 1;
-        assert!(plan_luma_types(&params, &offered, false, false).can_eob_skip());
-        assert!(!plan_luma_types(&params, &[TxType::DctDct], false, false).can_eob_skip());
+        assert!(plan_luma_types((&params, context), &offered, false, false).can_eob_skip());
         assert!(
-            !plan_luma_types(&params, &[TxType::AdstAdst, TxType::Idtx], false, false)
-                .can_eob_skip()
+            !plan_luma_types((&params, context), &[TxType::DctDct], false, false).can_eob_skip()
+        );
+        assert!(
+            !plan_luma_types(
+                (&params, context),
+                &[TxType::AdstAdst, TxType::Idtx],
+                false,
+                false
+            )
+            .can_eob_skip()
         );
     }
 }

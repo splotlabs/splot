@@ -98,7 +98,7 @@ impl IntraTileSyntax {
                 self.backend,
                 &leaf.frontier,
                 motion,
-                &mut self.recon.workspace,
+                &mut self.samples.workspace,
                 (&self.recon.block_decoded, self.tools.enable_ibp),
             )
             .map_err(rule("BRU leaf prediction"))?;
@@ -113,7 +113,7 @@ impl IntraTileSyntax {
                 &leaf.frontier,
                 motion,
                 true,
-                &mut self.recon.workspace,
+                &mut self.samples.workspace,
             )
             .map_err(rule("BRU leaf publish"))?;
         self.publish_non_intra_modes(leaf)?;

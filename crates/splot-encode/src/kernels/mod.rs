@@ -710,6 +710,18 @@ define_encoder_kernels! {
     /// Sum of squared differences of the first `min(a.len(), b.len())` samples.
     fn sse_row<A, B>(a: &[A], b: &[B]) -> u64 => (distortion::sse_row_scalar, distortion::sse_row_simd);
 
+    /// Sum of squared differences between `src` and `pred + residual`, limited
+    /// to `0..=max`, over the top left `visible` samples of a block of `dims`
+    /// with at most 32,768 samples. `residual` is row-major.
+    fn residual_sse<A, B>(
+        src: (&[A], usize),
+        pred: (&[B], usize),
+        residual: &[i32],
+        dims: BlockDims,
+        visible: (usize, usize),
+        max: u16,
+    ) -> u64 => (distortion::residual_sse_scalar, distortion::residual_sse_simd);
+
     /// Sum of absolute unnormalized Hadamard-transformed differences, so a flat
     /// difference gives the SAD. Blocks with both sides at least 8 use 8x8
     /// tiles; other blocks use 4x4 tiles.

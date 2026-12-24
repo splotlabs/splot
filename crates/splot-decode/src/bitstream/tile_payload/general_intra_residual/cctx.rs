@@ -7,7 +7,6 @@ use splot_core::simd::SimdBackend;
 use splot_recon::{
     BitDepth, CCTX_MTX, CurrentFrameSurface, IntraRectBlockSize, PlaneId, ReconSample,
     dequantize_cctx_pair_with, inverse_transform_2d_outer_with_scratch_and_backend,
-    reconstruct_add_residual_with,
 };
 
 use super::reconstruct::{ReconstructBlockSetup, check_dense_len, reconstruct_block_setup_with};
@@ -29,19 +28,17 @@ fn setup_cctx_pair(
     })
 }
 
-/// Reconstructs the U and V blocks of one CCTX pair over their row-major `preds`.
-pub fn reconstruct_cctx_pair_with<T: ReconSample>(
+/// The row-major residuals of the U and V blocks of one CCTX pair.
+pub fn cctx_pair_residuals_with(
     backend: SimdBackend,
     blocks: [CoeffBlock<'_>; 2],
-    preds: [&[T]; 2],
     qindex: u32,
     log2_size: (u32, u32),
     cctx_type: usize,
     use_ddt: bool,
     bd: BitDepth,
-) -> Result<[Vec<T>; 2], GeneralIntraResidualError> {
-    let mut outs = preds.map(|pred| vec![T::default(); pred.len()]);
-    let mut quantizer = super::QuantizerContext::from_tls();
+) -> Result<[Vec<i32>; 2], GeneralIntraResidualError> {
+    let mut quantizer = QuantizerContext::from_tls();
     with_residual_scratch(|sc| {
         let setups = setup_cctx_pair(&mut quantizer, blocks, log2_size, (qindex, use_ddt, bd));
         let dequants = dequantize_cctx_pair(
@@ -51,24 +48,18 @@ pub fn reconstruct_cctx_pair_with<T: ReconSample>(
             [&mut sc.dequant, &mut sc.dequant_pair],
             cctx_type,
         )?;
-        for ((setup, dequant), (pred, out)) in setups
-            .iter()
-            .zip(dequants)
-            .zip(preds.into_iter().zip(&mut outs))
-        {
-            let res = &mut sc.residual[..setup.samples];
+        let mut residuals = [&setups[0], &setups[1]].map(|setup| vec![0; setup.samples]);
+        for ((setup, dequant), residual) in setups.iter().zip(dequants).zip(&mut residuals) {
             inverse_transform_2d_outer_with_scratch_and_backend(
                 backend,
                 &setup.transform()?,
                 dequant,
-                res,
+                residual,
                 &mut sc.transform[0],
             )?;
-            reconstruct_add_residual_with(backend, pred, res, bd, out)?;
         }
-        Ok::<_, GeneralIntraResidualError>(())
-    })?;
-    Ok(outs)
+        Ok(residuals)
+    })
 }
 
 pub(crate) fn add_cctx_pair_residual_in_place_with<T: ReconSample>(

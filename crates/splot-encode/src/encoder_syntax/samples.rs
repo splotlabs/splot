@@ -1,0 +1,400 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+//! The samples of tile coding behind one owner.
+//!
+//! The decoder's kernels write every prediction into the reconstruction, so a
+//! [`TransformBlock`] names it there and the block operations read it in place.
+
+use std::hash::{Hash as _, Hasher};
+use std::sync::Arc;
+
+use splot_core::headers::sequence::ChromaFormatIdc;
+use splot_core::simd::SimdBackend;
+use splot_decode::codec_shared::pipeline::general_intra::GeneralIntraReconScratch;
+use splot_recon::{
+    BitDepth, CurrentFrameWorkspace, DecodedFrameInfo, OutputIndex, PixelFormat, PlaneRect,
+    PlaneSize,
+};
+
+use super::intra::plane_id;
+use super::{EncoderSyntaxError, Result, TransformBlock, rule, tx_log2};
+use crate::kernels::{BlockDims, kernels};
+use crate::padded_source::{PaddedSource, ac_energy_loss};
+
+const NO_SOURCE: EncoderSyntaxError = EncoderSyntaxError::Samples("no source frame");
+const NO_PLANE: EncoderSyntaxError = EncoderSyntaxError::Samples("no such source plane");
+const OUTSIDE: EncoderSyntaxError = EncoderSyntaxError::Samples("block outside the frame storage");
+
+/// Samples from the top left of a block on, and their stride.
+type Strided<'a> = (&'a [u16], usize);
+/// A width and a height.
+type Size = (usize, usize);
+
+/// The samples of one tile: its reconstruction and the frame it codes.
+pub(crate) struct TileSamples {
+    pub(super) workspace: CurrentFrameWorkspace<u16>,
+    pub(super) scratch: GeneralIntraReconScratch<u16>,
+    pub(super) backend: SimdBackend,
+    /// The extended copy of a block that crosses the frame storage.
+    clip: Vec<u16>,
+    /// `None` in a tile that measures nothing: a replay or a bridge frame.
+    source: Option<Arc<PaddedSource>>,
+}
+
+impl TileSamples {
+    /// A frame of the decoder's geometry: `width x height` samples over
+    /// `MiCols * 4 x MiRows * 4` storage, without a source.
+    pub(super) fn new(
+        (width, height): (usize, usize),
+        chroma: ChromaFormatIdc,
+        bit_depth: BitDepth,
+        backend: SimdBackend,
+    ) -> Result<Self> {
+        let storage = (width.next_multiple_of(8), height.next_multiple_of(8));
+        let workspace = PlaneSize::new(width, height)
+            .and_then(|size| {
+                DecodedFrameInfo::new(
+                    OutputIndex::new(0),
+                    bit_depth,
+                    PixelFormat::from_av2_chroma_format_idc(chroma.get())?,
+                    size,
+                    PlaneRect::new(0, 0, width, height)?,
+                )
+            })
+            .and_then(|info| info.with_storage_luma_size(PlaneSize::new(storage.0, storage.1)?))
+            .and_then(|info| CurrentFrameWorkspace::new(info, 0))
+            .map_err(rule("frame workspace"))?;
+        Ok(Self {
+            workspace,
+            scratch: GeneralIntraReconScratch::default(),
+            backend,
+            clip: Vec::new(),
+            source: None,
+        })
+    }
+
+    /// Measures the following blocks against `source`.
+    pub(crate) fn set_source(&mut self, source: Arc<PaddedSource>) {
+        self.source = Some(source);
+    }
+
+    /// The squared error of `tx` over the visible samples.
+    pub(crate) fn block_sse(&self, tx: &TransformBlock) -> Result<u64> {
+        let (source, size, shown) = shown(self.source.as_deref(), tx)?;
+        visible_sse(source, inside(&self.workspace, tx, shown)?, size, shown)
+    }
+
+    /// [`Self::block_sse`] of `tx` with the row-major `residual` added, which
+    /// the frame does not keep.
+    pub(crate) fn residual_sse(&self, tx: &TransformBlock, residual: &[i32]) -> Result<u64> {
+        let (source, size, shown) = shown(self.source.as_deref(), tx)?;
+        let samples = inside(&self.workspace, tx, shown)?;
+        let max = self.workspace.info().bit_depth().max_sample();
+        Ok(kernels().residual_sse(source, samples, residual, dims(size)?, shown, max))
+    }
+
+    /// The row-major source less `tx` at the front of `out`; samples past the
+    /// frame storage repeat its edge.
+    pub(crate) fn block_residual(&mut self, tx: &TransformBlock, out: &mut Vec<i32>) -> Result<()> {
+        let ((source, source_stride), size, _) = shown(self.source.as_deref(), tx)?;
+        let (samples, stride) = extended(&self.workspace, &mut self.clip, tx, size)?;
+        let len = size.0 * size.1;
+        if out.len() < len {
+            out.resize(len, 0);
+        }
+        let out = &mut out[..len];
+        kernels().residual(source, source_stride, samples, stride, dims(size)?, out);
+        Ok(())
+    }
+
+    /// The SATD of `tx`; samples past the frame storage repeat its edge.
+    pub(crate) fn block_satd(&mut self, tx: &TransformBlock) -> Result<u64> {
+        let ((source, source_stride), size, _) = shown(self.source.as_deref(), tx)?;
+        let (samples, stride) = extended(&self.workspace, &mut self.clip, tx, size)?;
+        Ok(kernels().satd(source, source_stride, samples, stride, dims(size)?))
+    }
+
+    /// The [`ac_energy_loss`] of `tx`; `0` for a block that crosses the edge of
+    /// the visible frame.
+    pub(crate) fn block_ac_loss(&self, tx: &TransformBlock, psy_rd: u8) -> Result<u64> {
+        let (source, size, shown) = shown(self.source.as_deref(), tx)?;
+        if shown != size {
+            return Ok(0);
+        }
+        let samples = inside(&self.workspace, tx, size)?;
+        Ok(ac_energy_loss(source, samples, dims(size)?, psy_rd))
+    }
+
+    /// Feeds the samples of `tx` that the frame stores to `state`.
+    pub(crate) fn hash_block(&self, tx: &TransformBlock, state: &mut impl Hasher) -> Result<()> {
+        let (samples, stride, (w, h)) = stored(&self.workspace, tx, extent(tx)?)?;
+        for row in samples.chunks(stride).take(h) {
+            u16::hash_slice(&row[..w], state);
+        }
+        Ok(())
+    }
+
+    /// Overwrites `tx` with the source, as a residual coded without loss would.
+    pub(crate) fn copy_source(&mut self, tx: &TransformBlock) -> Result<()> {
+        let ((samples, stride), (w, h), _) = shown(self.source.as_deref(), tx)?;
+        let rect = PlaneRect::new(tx.x, tx.y, w, h).map_err(rule("source copy"))?;
+        self.workspace
+            .write_rect_with(self.backend, plane_id(tx.plane)?, rect, samples, stride)
+            .map_err(rule("source copy"))
+    }
+
+    /// The row-major samples of `tx`; samples past the frame storage repeat
+    /// its edge.
+    pub(crate) fn copy(&self, tx: &TransformBlock) -> Result<Vec<u16>> {
+        let (w, h) = extent(tx)?;
+        let mut clip = Vec::new();
+        let (samples, stride) = extended(&self.workspace, &mut clip, tx, (w, h))?;
+        let mut out = Vec::with_capacity(w * h);
+        for row in samples.chunks(stride).take(h) {
+            out.extend_from_slice(&row[..w]);
+        }
+        Ok(out)
+    }
+}
+
+/// The strided source samples of `tx`, its size, and the visible part of it.
+fn shown<'a>(
+    source: Option<&'a PaddedSource>,
+    tx: &TransformBlock,
+) -> Result<(Strided<'a>, Size, Size)> {
+    let (source, size) = (source.ok_or(NO_SOURCE)?, extent(tx)?);
+    let visible = source.visible_part(tx, size).ok_or(NO_PLANE)?;
+    Ok((source.at(tx), size, visible))
+}
+
+/// The width and height of `tx`.
+fn extent(tx: &TransformBlock) -> Result<Size> {
+    let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
+    Ok((1 << log2_w, 1 << log2_h))
+}
+
+fn dims((w, h): Size) -> Result<BlockDims> {
+    BlockDims::new(w, h).map_err(rule("block size"))
+}
+
+/// The squared error between two strided blocks of `size` over their `w x h`
+/// visible samples.
+fn visible_sse(
+    (source, source_stride): Strided<'_>,
+    (samples, stride): Strided<'_>,
+    size: Size,
+    (w, h): Size,
+) -> Result<u64> {
+    if (w, h) == size {
+        return Ok(kernels().sse(source, source_stride, samples, stride, dims(size)?));
+    }
+    Ok(source
+        .chunks(source_stride)
+        .zip(samples.chunks(stride))
+        .take(h)
+        .map(|(a, b)| kernels().sse_row(&a[..w], &b[..w]))
+        .sum())
+}
+
+/// The samples from the top left of `tx` on, their stride, and the part of
+/// `w x h` the frame stores there.
+fn stored<'a>(
+    workspace: &'a CurrentFrameWorkspace<u16>,
+    tx: &TransformBlock,
+    (w, h): Size,
+) -> Result<(&'a [u16], usize, Size)> {
+    let plane = workspace
+        .plane(plane_id(tx.plane)?)
+        .map_err(rule("block samples"))?;
+    let (size, stride) = (plane.storage_size(), plane.stride_samples());
+    let samples = plane.samples().get(tx.y * stride + tx.x..);
+    let part = (
+        w.min(size.width().saturating_sub(tx.x)),
+        h.min(size.height().saturating_sub(tx.y)),
+    );
+    Ok((samples.ok_or(OUTSIDE)?, stride, part))
+}
+
+/// The samples of the `size` part of `tx` and their stride.
+fn inside<'a>(
+    workspace: &'a CurrentFrameWorkspace<u16>,
+    tx: &TransformBlock,
+    size: Size,
+) -> Result<Strided<'a>> {
+    let (samples, stride, part) = stored(workspace, tx, size)?;
+    (part == size).then_some((samples, stride)).ok_or(OUTSIDE)
+}
+
+/// The `w x h` samples of `tx` and their stride: in the frame, or in `clip`
+/// for a block that crosses the storage, with the last column and row repeated.
+#[inline]
+fn extended<'a>(
+    workspace: &'a CurrentFrameWorkspace<u16>,
+    clip: &'a mut Vec<u16>,
+    tx: &TransformBlock,
+    (w, h): Size,
+) -> Result<Strided<'a>> {
+    let (samples, stride, part) = stored(workspace, tx, (w, h))?;
+    if part == (w, h) {
+        return Ok((samples, stride));
+    }
+    repeat_edges((samples, stride), part, clip, (w, h))
+}
+
+/// The `stored_w x stored_h` samples in `clip`, repeated to `w x h`.
+#[cold]
+fn repeat_edges<'a>(
+    (samples, stride): Strided<'_>,
+    (stored_w, stored_h): Size,
+    clip: &'a mut Vec<u16>,
+    (w, h): Size,
+) -> Result<Strided<'a>> {
+    if stored_w == 0 || stored_h == 0 {
+        return Err(OUTSIDE);
+    }
+    clip.clear();
+    for y in 0..h {
+        let row = &samples[y.min(stored_h - 1) * stride..][..stored_w];
+        clip.extend_from_slice(row);
+        clip.resize((y + 1) * w, row[stored_w - 1]);
+    }
+    Ok((clip, w))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::encoder_syntax::{Ist, TxType};
+    use crate::frame::SourceFrame;
+    use crate::kernels::{EncoderKernels as _, ScalarKernels};
+    use crate::test_support::Rng;
+    use std::hash::DefaultHasher;
+
+    /// The `w x h` samples from `(x, y)` on; `(right, bottom)` limits the
+    /// coordinates, so samples past it repeat its edge.
+    fn block(
+        (samples, stride): (&[u16], usize),
+        (x, y, w, h): (usize, usize, usize, usize),
+        (right, bottom): (usize, usize),
+    ) -> Vec<u16> {
+        (y..y + h)
+            .flat_map(|y| (x..x + w).map(move |x| (x, y)))
+            .map(|(x, y)| samples[y.min(bottom - 1) * stride + x.min(right - 1)])
+            .collect()
+    }
+
+    /// Every block operation equals the scalar computation on a copied and
+    /// edge-extended block, for each transform size at each place in a frame
+    /// whose edge crosses 8x8 blocks.
+    #[test]
+    fn block_operations_match_extended_copies() {
+        let mut rng = Rng::new(7);
+        for (chroma, idc, (width, height)) in [
+            (PixelFormat::Yuv420, ChromaFormatIdc::Yuv420, (76, 70)),
+            (PixelFormat::Yuv420, ChromaFormatIdc::Yuv420, (37, 27)),
+            (PixelFormat::Yuv422, ChromaFormatIdc::Yuv422, (35, 22)),
+            (PixelFormat::Yuv444, ChromaFormatIdc::Yuv444, (33, 18)),
+            (
+                PixelFormat::Monochrome,
+                ChromaFormatIdc::Monochrome,
+                (21, 38),
+            ),
+        ] {
+            let mut config = Config::new(width, height);
+            (config.chroma, config.bit_depth) = (chroma, BitDepth::Ten);
+            let sizes = config.plane_sizes().unwrap();
+            let planes: [Vec<u16>; 3] = core::array::from_fn(|p| {
+                let area = sizes.get(p).map_or(0, |size| size.width() * size.height());
+                (0..area).map(|_| rng.below(1024) as u16).collect()
+            });
+            let frame = SourceFrame::new(&config, 0, planes.clone()).unwrap();
+            let backend = crate::test_simd_backend();
+            let (width, height) = (width as usize, height as usize);
+            let mut tile = TileSamples::new((width, height), idc, BitDepth::Ten, backend).unwrap();
+            let padded = PaddedSource::new(&frame, chroma, width + 135, height + 135);
+            tile.set_source(Arc::new(padded));
+            for (p, visible) in sizes.iter().enumerate() {
+                let plane = plane_id(p).unwrap();
+                let stored = tile.workspace.plane(plane).unwrap().storage_size();
+                let (width, height) = (stored.width(), stored.height());
+                let frame_recon: Vec<u16> = (0..width * height)
+                    .map(|_| rng.below(1024) as u16)
+                    .collect();
+                let rect = PlaneRect::new(0, 0, width, height).unwrap();
+                tile.workspace
+                    .write_rect_with(backend, plane, rect, &frame_recon, width)
+                    .unwrap();
+                let shown = (visible.width(), visible.height());
+                for (tx_size, y, x) in (0..25).flat_map(|size| {
+                    let rows = (0..height).step_by(4);
+                    rows.flat_map(move |y| (0..width).step_by(4).map(move |x| (size, y, x)))
+                }) {
+                    let tx = TransformBlock {
+                        tx_type: TxType::DctDct,
+                        plane: p,
+                        x,
+                        y,
+                        tx_size,
+                        fills_block: true,
+                        ist: Ist::OFF,
+                        cctx: 0,
+                    };
+                    let (w, h) = extent(&tx).unwrap();
+                    let size = dims((w, h)).unwrap();
+                    let source = block((&planes[p], shown.0), (x, y, w, h), shown);
+                    let recon = block((&frame_recon, width), (x, y, w, h), (width, height));
+                    let sse = |samples: &[u16]| -> u64 {
+                        (0..w * h)
+                            .filter(|i| x + i % w < shown.0 && y + i / w < shown.1)
+                            .map(|i| u64::from(source[i].abs_diff(samples[i])).pow(2))
+                            .sum()
+                    };
+                    let whole = x + w <= shown.0 && y + h <= shown.1;
+                    let loss = ac_energy_loss((&source, w), (&recon, w), size, 60);
+                    assert_eq!(tile.copy(&tx).unwrap(), recon, "{tx:?}");
+                    assert_eq!(tile.block_sse(&tx).unwrap(), sse(&recon), "{tx:?}");
+                    assert_eq!(
+                        tile.block_satd(&tx).unwrap(),
+                        ScalarKernels.satd(&source, w, &recon, w, size),
+                        "{tx:?}"
+                    );
+                    let change: Vec<i32> =
+                        (0..w * h).map(|_| rng.below(1400) as i32 - 700).collect();
+                    let trial: Vec<u16> = (recon.iter().zip(&change))
+                        .map(|(&sample, change)| (i32::from(sample) + change).clamp(0, 1023) as u16)
+                        .collect();
+                    assert_eq!(
+                        tile.residual_sse(&tx, &change).unwrap(),
+                        sse(&trial),
+                        "{tx:?}"
+                    );
+                    let mut residual = Vec::new();
+                    tile.block_residual(&tx, &mut residual).unwrap();
+                    let less = source.iter().zip(&recon);
+                    let less: Vec<i32> = less.map(|(&a, &b)| i32::from(a) - i32::from(b)).collect();
+                    assert_eq!(residual, less, "{tx:?}");
+                    assert_eq!(
+                        tile.block_ac_loss(&tx, 60).unwrap(),
+                        if whole { loss } else { 0 },
+                        "{tx:?}"
+                    );
+                    let hash = |tile: &TileSamples| {
+                        let mut state = DefaultHasher::new();
+                        tile.hash_block(&tx, &mut state).unwrap();
+                        state.finish()
+                    };
+                    let before = hash(&tile);
+                    tile.copy_source(&tx).unwrap();
+                    assert_eq!(tile.copy(&tx).unwrap(), source, "{tx:?}");
+                    assert_ne!(hash(&tile), before, "{tx:?}");
+                    tile.workspace
+                        .write_rect_with(backend, plane, rect, &frame_recon, width)
+                        .unwrap();
+                    assert_eq!(hash(&tile), before, "{tx:?}");
+                }
+            }
+        }
+    }
+}

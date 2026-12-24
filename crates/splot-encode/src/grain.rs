@@ -256,7 +256,11 @@ pub(crate) fn estimate_with_original(
     let pad = chroma == PixelFormat::Yuv420 && noisy[1] != noisy[2];
     let fit = ar::fit(&planes, noisy, sub);
     let mut model = model_shape(fit.lag, [noisy[0], noisy[1] || pad, noisy[2] || pad], modes);
-    let gains = ar::calibrate(&mut model, &fit, chroma, bit_depth, from_residual)?;
+    let calibrate = match frame.planes() {
+        SourcePlanes::Eight(_) => ar::calibrate::<u8>,
+        SourcePlanes::Ten(_) => ar::calibrate::<u16>,
+    };
+    let gains = calibrate(&mut model, &fit, chroma, bit_depth, from_residual)?;
 
     let mut targets: [Vec<(u8, f64)>; 3] = Default::default();
     let mut chroma_blocks: [Vec<(f64, f64, f64)>; 3] = Default::default();

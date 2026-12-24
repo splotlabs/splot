@@ -159,10 +159,8 @@ fn rollback_restores_the_reference_mv_bank() {
         .unwrap();
     let mut writer =
         KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
-    let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
-    let sb = writer.syntax().superblock_size4() * 4;
     let source = panning_frame(&config, 1);
-    let padded = PaddedSource::new(&source, coder.chroma, mi_cols * 4 + sb, mi_rows * 4 + sb);
+    let padded = install_source(writer.syntax_mut(), &source, coder.chroma);
     let lambda = Lambda::from_qindex(110, config.bit_depth).unwrap();
     let mut residual =
         SourceResidualCoder::new(&padded, 110, config.bit_depth, &coder.preset, lambda);
