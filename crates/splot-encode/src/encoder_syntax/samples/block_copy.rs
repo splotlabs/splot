@@ -5,7 +5,8 @@
 //! 1/8 samples; a copy is a vector and its squared error.
 
 use splot_recon::{
-    InterpolationFilter, PlaneSlice, SubpelPredictParams, subpel_predict_block_strided_into_with,
+    InterpolationFilter, PlaneSlice, ReconSample, SubpelPredictParams,
+    subpel_predict_block_strided_into_with,
 };
 
 use super::source::{LumaRect, luma};
@@ -32,7 +33,7 @@ const NEIGHBOURS: [[i32; 2]; 8] = [
     [1, 1],
 ];
 
-impl TileSamples {
+impl<T: ReconSample> TileSamples<T> {
     /// [`BvSearch::search`] for the luma `rect`, by the squared error alone or
     /// with the rate against the reference vectors of `price`.
     pub(crate) fn bv_search(
@@ -142,7 +143,7 @@ impl TileSamples {
     }
 
     /// The padded luma source and its stride.
-    fn luma_plane(&self) -> Result<Strided<'_>> {
+    fn luma_plane(&self) -> Result<Strided<'_, T>> {
         let (luma, stride, ..) = self.source.as_deref().ok_or(NO_SOURCE)?.luma();
         Ok((luma, stride))
     }

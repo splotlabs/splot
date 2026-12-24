@@ -16,7 +16,7 @@ use core::ops::Range;
 
 use crate::encoder_syntax::{
     AMVD_STEPS, EncoderReferences, EncoderSyntaxError, FrameStart, IntraTileSyntax, LeafBlock,
-    PartitionNode, RowReferences, TileEnd, TransformBlock, TxPartition, WarpModel, only_type,
+    PartitionNode, TileEnd, TransformBlock, TxPartition, WarpModel, only_type,
 };
 use crate::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig, SymbolSink};
 use crate::write::WriteError;
@@ -215,23 +215,12 @@ impl KeyFrameTileWriter {
     }
 
     /// Writes the next superblock. After an error the writer state is partial; drop it.
-    #[cfg(test)]
     pub(crate) fn write_superblock(
         &mut self,
         decision: &SuperblockDecision,
         coder: &mut impl ResidualCoder,
     ) -> Result<()> {
-        self.code_superblock(decision, coder, true, None)
-    }
-
-    /// [`Self::write_superblock`] reusing per-frame held reference planes.
-    pub(crate) fn write_superblock_with_refs(
-        &mut self,
-        decision: &SuperblockDecision,
-        coder: &mut impl ResidualCoder,
-        row_refs: Option<&RowReferences<'_, u16>>,
-    ) -> Result<()> {
-        self.code_superblock(decision, coder, true, row_refs)
+        self.code_superblock(decision, coder, true)
     }
 
     /// Codes the next superblock into the facade alone: adapting rates in
@@ -241,13 +230,12 @@ impl KeyFrameTileWriter {
         decision: &SuperblockDecision,
         coder: &mut impl ResidualCoder,
     ) -> Result<()> {
-        self.code_superblock(decision, coder, false, None)
+        self.code_superblock(decision, coder, false)
     }
 
     /// Single-pass direct superblock write driven by `fast`.
     pub(crate) fn write_fast_superblock<T>(
         &mut self,
-        row_refs: Option<&RowReferences<'_, u16>>,
         fast: impl FnOnce(&mut Walk<'_, SymbolEncoder>, PartitionNode) -> Result<T>,
     ) -> Result<T> {
         let root = self
@@ -259,7 +247,6 @@ impl KeyFrameTileWriter {
             sink: &mut self.symbols,
             filters: Some(&mut self.filters),
             coded: false,
-            row_refs,
         };
         let out = fast(&mut walk, root);
         self.written += 1;
@@ -271,7 +258,6 @@ impl KeyFrameTileWriter {
         decision: &SuperblockDecision,
         coder: &mut impl ResidualCoder,
         write: bool,
-        row_refs: Option<&RowReferences<'_, u16>>,
     ) -> Result<()> {
         let root = self
             .next_superblock_root()
@@ -280,7 +266,7 @@ impl KeyFrameTileWriter {
             return self.code_bru_superblock(root, decision, mode, coder, write);
         }
         self.syntax.begin_superblock(root);
-        self.walk_active_superblock(root, decision, coder, write, row_refs)?;
+        self.walk_active_superblock(root, decision, coder, write)?;
         self.written += 1;
         Ok(())
     }
@@ -291,7 +277,6 @@ impl KeyFrameTileWriter {
         decision: &SuperblockDecision,
         coder: &mut impl ResidualCoder,
         write: bool,
-        row_refs: Option<&RowReferences<'_, u16>>,
     ) -> Result<()> {
         if let Some(segment) = decision.segment {
             self.syntax.set_superblock_segment(segment)?;
@@ -306,7 +291,6 @@ impl KeyFrameTileWriter {
                 sink: &mut self.symbols,
                 filters: Some(&mut self.filters),
                 coded: false,
-                row_refs,
             };
             walk.write_node(root, &decision.tree, coder)
         } else {
@@ -335,7 +319,7 @@ impl KeyFrameTileWriter {
         }
         self.filters.record_bru_mode(root, mode);
         if mode == BruMode::Active {
-            self.walk_active_superblock(root, decision, coder, write, None)?;
+            self.walk_active_superblock(root, decision, coder, write)?;
         } else {
             if write && self.syntax.sdp_roots(root).is_none() {
                 self.filters
@@ -714,7 +698,6 @@ pub(crate) struct Walk<'a, S> {
     filters: Option<&'a mut filters::TileFilters>,
     /// Whether the walk has written a nonzero coefficient.
     pub(crate) coded: bool,
-    row_refs: Option<&'a RowReferences<'a, u16>>,
 }
 
 impl<'a, S: SymbolSink> Walk<'a, S> {
@@ -725,7 +708,6 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             sink,
             filters: None,
             coded: false,
-            row_refs: None,
         }
     }
 
@@ -1138,13 +1120,8 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         blocks: &mut Vec<TransformBlock>,
     ) -> Result<()> {
         let prediction = snap_prediction(self.syntax, leaf, prediction)?;
-        self.syntax.plan_inter_leaf_partitioned_into_with_refs(
-            leaf,
-            prediction,
-            tx_partition,
-            self.row_refs,
-            blocks,
-        )?;
+        self.syntax
+            .plan_inter_leaf_into(leaf, prediction, tx_partition, blocks)?;
         let skip = if self.syntax.leaf_segment_skip() {
             for v in &mut self.syntax.residual.levels {
                 v.clear();

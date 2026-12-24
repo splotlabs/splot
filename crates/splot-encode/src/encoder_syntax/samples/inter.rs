@@ -4,15 +4,14 @@
 //! The operations on inter predictions, which stay in the reconstruction
 //! until the next one overwrites them.
 
-use splot_recon::PlaneId;
+use splot_recon::{PlaneId, ReconSample};
 
-use super::source::LumaRect;
 use super::{
-    BlockDims, NO_SOURCE, OUTSIDE, Result, Strided, TileSamples, TransformBlock, dims, extended,
-    kernels, rule, shown,
+    BlockDims, LumaRect, NO_SOURCE, OUTSIDE, Result, Strided, TileSamples, TransformBlock, dims,
+    extended, kernels, rule, shown,
 };
 
-impl TileSamples {
+impl<T: ReconSample> TileSamples<T> {
     /// The summed [`Self::block_sse`] of `blocks`.
     pub(crate) fn blocks_sse(&self, blocks: &[TransformBlock]) -> Result<u64> {
         blocks.iter().map(|tx| self.block_sse(tx)).sum()
@@ -73,7 +72,7 @@ impl TileSamples {
 
     /// The samples from the top left of the luma rectangle on and their
     /// stride, `None` where the frame does not store all of it.
-    fn stored_luma(&self, (x, y, w, h): LumaRect) -> Result<Option<Strided<'_>>> {
+    fn stored_luma(&self, (x, y, w, h): LumaRect) -> Result<Option<Strided<'_, T>>> {
         let plane = self
             .workspace
             .plane(PlaneId::Y)

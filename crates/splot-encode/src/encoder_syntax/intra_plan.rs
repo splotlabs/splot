@@ -3,22 +3,20 @@
 
 //! Encoder-side per-transform-unit residual plan over the decoder's `ResidualPlanePlan`.
 
-use splot_core::simd::SimdBackend;
-use splot_recon::{CurrentFrameWorkspace, PlaneId};
+use splot_recon::PlaneId;
 
-use splot_decode::codec_shared::CodecSample;
-use splot_decode::codec_shared::pipeline::general_intra::GeneralIntraReconScratch;
-use splot_decode::codec_shared::prediction::intra_edge::IntraEdgeCtx;
 use splot_decode::codec_shared::residual::pipeline::{
-    ReconStep, ResidualPlanError, ResidualPlanInput, ResidualPlanePlan,
+    ResidualPlanError, ResidualPlanInput, ResidualPlanePlan,
 };
 use splot_decode::codec_shared::tile::block_context::{BlockCtx, FrameTileCtx};
 use splot_decode::codec_shared::tile_payload::{
-    CoeffBlock, GeneralIntraResidualError, IntraIstSyntax, LumaCoeffBlock,
-    LumaTransformTypeContext, LumaTxPartition, PositionedLumaCoeffBlock, TileBlockDecodedState,
-    TransformTool, luma_partition_record_fills_block, luma_transform_record_starts_in_frame,
+    CoeffBlock, GeneralIntraResidualError, IntraIstSyntax, LumaCoeffBlock, LumaTxPartition,
+    PositionedLumaCoeffBlock, TileBlockDecodedState, TransformTool,
+    luma_partition_record_fills_block, luma_transform_record_starts_in_frame,
     luma_transform_records_for_partition,
 };
+
+use super::samples::{LeafContext, TileSamples};
 
 const TX_4X4: usize = 0;
 /// Transform units of the largest block: three planes of its sixteen 64x64 chunks.
@@ -89,21 +87,15 @@ impl GeneralIntraResidualPlan {
         })
     }
 
-    #[expect(clippy::too_many_arguments, reason = "borrows the state in parts")]
+    /// Reconstructs unit `index` of the `eob` levels `quant` in `samples`.
     pub(super) fn reconstruct_unit(
         &self,
-        backend: SimdBackend,
-        index: usize,
-        quant: &[i32],
-        eob: usize,
-        (plane_tx_type, use_tcq, intra_ist): (usize, bool, Option<IntraIstSyntax>),
+        samples: &mut TileSamples,
+        (index, quant, eob): (usize, &[i32], usize),
+        (plane_tx_type, lossless, use_tcq, intra_ist): (usize, bool, bool, Option<IntraIstSyntax>),
         palette_map: Option<&[u8]>,
-        scratch: &mut GeneralIntraReconScratch<u16>,
-        workspace: &mut CurrentFrameWorkspace<u16>,
         block_decoded: &TileBlockDecodedState,
-        (qindex, lossless): (u32, bool),
-        intra_edge: IntraEdgeCtx,
-        luma_context: LumaTransformTypeContext,
+        leaf: LeafContext,
     ) -> core::result::Result<(), GeneralIntraResidualError> {
         let (plane, coeffs) = self.unit_coeffs(
             (index, quant, eob),
@@ -115,36 +107,24 @@ impl GeneralIntraResidualPlan {
                 intra_ist.map_or(TransformTool::None, TransformTool::Ist),
             ),
         )?;
-        let mut ctx = ReconStep {
-            backend,
-            frame: self.frame,
-            scratch,
-            workspace,
-            qindex,
-            intra_edge,
-            luma_context,
-        };
-        CodecSample::reconstruct_intra_block(
+        let block = CoeffBlock::new(&coeffs, quant)?;
+        samples.reconstruct_unit(
             &plane,
-            &mut ctx,
+            (self.frame, leaf),
             block_decoded,
-            CoeffBlock::new(&coeffs, quant)?,
+            block,
             palette_map,
         )
     }
 
-    #[expect(clippy::too_many_arguments, reason = "borrows the state in parts")]
+    /// Reconstructs the chroma units `u` and `v` with a CCTX in `samples`.
     pub(super) fn reconstruct_cctx_pair(
         &self,
-        backend: SimdBackend,
+        samples: &mut TileSamples,
         [u, v]: [(usize, &[i32], usize); 2],
         (plane_tx_type, cctx_type): (usize, usize),
-        scratch: &mut GeneralIntraReconScratch<u16>,
-        workspace: &mut CurrentFrameWorkspace<u16>,
         block_decoded: &TileBlockDecodedState,
-        qindex: u32,
-        intra_edge: IntraEdgeCtx,
-        luma_context: LumaTransformTypeContext,
+        leaf: LeafContext,
     ) -> core::result::Result<(), GeneralIntraResidualError> {
         let block = |unit, tool| {
             self.unit_coeffs(
@@ -157,24 +137,11 @@ impl GeneralIntraResidualPlan {
         };
         let (u_plane, u_coeffs) = block(u, TransformTool::Cctx(cctx_type as u8))?;
         let (_, v_coeffs) = block(v, TransformTool::None)?;
-        let mut ctx = ReconStep {
-            backend,
-            frame: self.frame,
-            scratch,
-            workspace,
-            qindex,
-            intra_edge,
-            luma_context,
-        };
-        CodecSample::reconstruct_intra_chroma_pair(
-            &u_plane,
-            &mut ctx,
-            block_decoded,
-            [
-                CoeffBlock::new(&u_coeffs, u.1)?,
-                CoeffBlock::new(&v_coeffs, v.1)?,
-            ],
-        )
+        let pair = [
+            CoeffBlock::new(&u_coeffs, u.1)?,
+            CoeffBlock::new(&v_coeffs, v.1)?,
+        ];
+        samples.reconstruct_chroma_pair(&u_plane, (self.frame, leaf), block_decoded, pair)
     }
 
     pub(super) fn partition_luma(

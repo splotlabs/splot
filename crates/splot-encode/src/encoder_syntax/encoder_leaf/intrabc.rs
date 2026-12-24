@@ -32,7 +32,7 @@ impl EncoderInterTile {
     pub(crate) fn new_intrabc(
         sequence: &SequenceHeader,
         core: &FrameHeaderCore,
-        reference: InterReferenceState<u16>,
+        reference: &ReferenceMetadata,
         (rows, cols): (core::ops::Range<usize>, core::ops::Range<usize>),
         (qindex, bit_depth): (u32, BitDepth),
     ) -> core::result::Result<Self, &'static str> {
@@ -53,7 +53,9 @@ impl EncoderInterTile {
         )
         .map_err(|_| "neighbour grid size")?;
         Ok(Self {
-            ref_facts: compound_path::FrameRefFacts::new(core, &reference, &[], 0),
+            ref_facts: compound_path::FrameRefFacts::new(core, reference, &[], 0),
+            restricted_refs: 0,
+            skip_segment_ref: 0,
             grid,
             warp_bank: WarpParamBank::new(),
             ref_mv_bank: seq_inter.enable_refmvbank.then(RefMvBank::new),
@@ -62,7 +64,6 @@ impl EncoderInterTile {
             ref_frame_idx: Vec::new(),
             order_hints: Vec::new(),
             current_order_hint: core.display_order_hint().unwrap_or(0),
-            reference,
             core: core.clone(),
             sequence: sequence.clone(),
             precision: frame_mv_precision(core).map_err(|_| "MV precision")?,
@@ -80,7 +81,6 @@ impl EncoderInterTile {
             chroma: sequence.general.chroma_format_idc,
             qindex,
             bit_depth,
-            interintra_scratch: interintra::InterIntraScratch::default(),
             tip_ref_pair: None,
             tip_records: Vec::new(),
             tip_trial_records: Vec::new(),
@@ -238,15 +238,14 @@ impl EncoderInterTile {
     }
 
     /// Predicts the leaf at `frontier` by intra block copy with the block
-    /// vector `mv` from the reconstruction in `workspace` (§ 7.11.4), with
+    /// vector `mv` from the reconstruction in `samples` (§ 7.11.4), with
     /// the § 7.13.3.26 morphological prediction of its luma when `morph`.
     pub(crate) fn predict_intrabc(
-        &mut self,
-        backend: splot_core::simd::SimdBackend,
+        &self,
         frontier: &DecodeBlockFrontier,
         mv: MotionVector,
         morph: bool,
-        workspace: &mut CurrentFrameWorkspace<u16>,
+        samples: &mut TileSamples,
     ) -> Result<()> {
         let (n4w, n4h) = block_size4(frontier);
         let info = IntrabcInfo {
@@ -270,15 +269,14 @@ impl EncoderInterTile {
             (u32::from(subsampling.0), u32::from(subsampling.1)),
             ByteOffset::new(0),
         )?;
-        let command = decode_intrabc::IntrabcReconCommand::new(
+        samples.predict_copy(&decode_intrabc::IntrabcReconCommand::new(
             prediction,
             None,
             0,
             self.qindex,
             false,
             self.bit_depth,
-        );
-        CodecSample::predict_intrabc_block(backend, workspace, &command)
+        ))
     }
 
     /// Publishes a coded IntraBC leaf with block vector `mv`, `morph_pred =

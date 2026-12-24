@@ -126,13 +126,11 @@ impl IntraTileSyntax {
                 "a warp leaf outside the frame",
             ));
         }
-        self.inter
-            .as_ref()
-            .ok_or(EncoderSyntaxError::Unsupported(
-                "inter syntax in an intra frame",
-            ))?
-            .tile
-            .predict_warp_luma(self.backend, warp, &mut self.samples.workspace)
+        let inter = self.inter.as_ref().ok_or(EncoderSyntaxError::Unsupported(
+            "inter syntax in an intra frame",
+        ))?;
+        self.samples
+            .predict_inter(warp.block(), inter.tile.lists())
             .map_err(rule("warp prediction"))?;
         self.samples.luma_satd(rect)
     }

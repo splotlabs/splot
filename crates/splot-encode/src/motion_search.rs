@@ -249,40 +249,35 @@ impl MotionSearch {
                 let slot = syntax.ref_slot(ref_frame)?;
                 r.ref_slot_cache(slot)
             });
-            let (base, scaled) = syntax.with_luma_subpel(
-                ref_frame,
-                (0, 0, 8, 8),
-                (MotionVector::default(), InterpolationFilter::EightTap),
-                |view: &PlaneSlice<'_, u16>, params| {
-                    if params.step_x == SCALE_ONE
-                        && params.step_y == SCALE_ONE
-                        && view.width() >= vis_w
-                        && view.height() >= vis_h
+            let (base, scaled) = syntax.with_reference_luma(ref_frame, |view, params| {
+                if params.step_x == SCALE_ONE
+                    && params.step_y == SCALE_ONE
+                    && view.width() >= vis_w
+                    && view.height() >= vis_h
+                {
+                    if let Some((cached_pad, cached_plane)) =
+                        cache.as_ref().and_then(|c| c.luma.get())
+                        && *cached_pad == pad
                     {
-                        if let Some((cached_pad, cached_plane)) =
-                            cache.as_ref().and_then(|c| c.luma.get())
-                            && *cached_pad == pad
-                        {
-                            return Ok::<_, TileWriterError>((Arc::clone(cached_plane), false));
-                        }
-                        let built = Arc::new(Plane::build_from_rows(
-                            view.width(),
-                            view.height(),
-                            pad,
-                            |y| view.row(y),
-                        ));
-                        if let Some(c) = &cache {
-                            let _ = c.luma.set((pad, Arc::clone(&built)));
-                        }
-                        Ok((built, false))
-                    } else {
-                        Ok((
-                            Arc::new(resample_scaled_reference(view, params, (vis_w, vis_h))?),
-                            true,
-                        ))
+                        return Ok::<_, TileWriterError>((Arc::clone(cached_plane), false));
                     }
-                },
-            )??;
+                    let built = Arc::new(Plane::build_from_rows(
+                        view.width(),
+                        view.height(),
+                        pad,
+                        |y| view.row(y),
+                    ));
+                    if let Some(c) = &cache {
+                        let _ = c.luma.set((pad, Arc::clone(&built)));
+                    }
+                    Ok((built, false))
+                } else {
+                    Ok((
+                        Arc::new(resample_scaled_reference(view, params, (vis_w, vis_h))?),
+                        true,
+                    ))
+                }
+            })??;
             references.push(Pyramid::build_scaled(base, build_coarse, scaled));
             slot_caches.push(cache);
         }
@@ -1307,7 +1302,7 @@ impl MotionSearch {
         let dims = BlockDims::new(width, height).map_err(TileWriterError::Kernel)?;
         let motion = (mv, InterpolationFilter::Bilinear);
         with_predictions(|[predicted, ..]| {
-            let n = predict_into(syntax, ref_frame, block, motion, predicted)?;
+            let n = syntax.predict_luma_into(ref_frame, block, motion, predicted)?;
             Ok::<_, TileWriterError>(u64::from(kernels().sad(
                 src,
                 stride,
@@ -1350,7 +1345,7 @@ impl MotionSearch {
             };
             let motion = (mv, filter);
             with_predictions(|[predicted, ..]| {
-                let n = predict_into(syntax, ref_frame, block, motion, predicted)?;
+                let n = syntax.predict_luma_into(ref_frame, block, motion, predicted)?;
                 self.satd(block, &predicted[..n])
             })?
         };
@@ -1386,8 +1381,8 @@ impl MotionSearch {
                             && Self::fill_bilinear(r1, (left, top), dims, mv1, p1)
                     });
                 if !bilinear {
-                    predict_into(syntax, ref0, block, (mv0, filter), p0)?;
-                    predict_into(syntax, ref1, block, (mv1, filter), p1)?;
+                    syntax.predict_luma_into(ref0, block, (mv0, filter), p0)?;
+                    syntax.predict_luma_into(ref1, block, (mv1, filter), p1)?;
                 }
                 if average.len() < n {
                     average.resize(n, 0);
@@ -1396,7 +1391,7 @@ impl MotionSearch {
                 self.satd(block, &average[..n])
             }
             [(ref0, mv0)] => {
-                let n = predict_into(syntax, ref0, block, (mv0, filter), p0)?;
+                let n = syntax.predict_luma_into(ref0, block, (mv0, filter), p0)?;
                 self.satd(block, &p0[..n])
             }
             _ => Err(TileWriterError::Unsupported("one or two prediction lists")),
@@ -1511,7 +1506,7 @@ impl MotionSearch {
             });
         }
         with_predictions(|[p0, ..]| {
-            let n = predict_into(syntax, ref_frame, block, (mv, filter), p0)?;
+            let n = syntax.predict_luma_into(ref_frame, block, (mv, filter), p0)?;
             self.satd(block, &p0[..n])
         })
     }
@@ -1667,30 +1662,6 @@ fn resample_scaled_reference(
     Ok(Plane::build(width, height, EDGE, |y, row| {
         row.copy_from_slice(&out[y * width..][..width]);
     }))
-}
-
-/// Writes the decoder's row-major luma prediction of `block` from list
-/// reference `ref_frame` with `(mv, filter)` to the front of `predicted`,
-/// which only grows, and returns its length.
-pub(crate) fn predict_into(
-    syntax: &IntraTileSyntax,
-    ref_frame: usize,
-    block: (usize, usize, usize, usize),
-    motion: (MotionVector, InterpolationFilter),
-    predicted: &mut Vec<u16>,
-) -> Result<usize> {
-    let width = block.2;
-    let n = width * block.3;
-    if predicted.len() < n {
-        predicted.resize(n, 0);
-    }
-    let backend = crate::simd_backend().ok_or(splot_recon::ReconError::ArithmeticOverflow {
-        context: "SIMD backend",
-    })?;
-    syntax.with_luma_subpel(ref_frame, block, motion, |view, params| {
-        subpel_predict_block_strided_into_with(backend, view, params, &mut predicted[..n], width)
-    })??;
-    Ok(n)
 }
 
 #[cfg(test)]

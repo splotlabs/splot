@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 
 use crate::encoder_syntax::{
     EncoderReferences, FilterRecorder, FrameStart, GdfFlags, IntraTileSyntax, LeafBlock, Palette,
-    RowReferences, TileEnd, TileSamples, TransformBlock, cdef_unit_grid,
+    TileEnd, TileSamples, TransformBlock, cdef_unit_grid,
 };
 use crate::headers::FrameFilterParams;
 use splot_core::headers::frame::{
@@ -185,15 +185,14 @@ impl FrameDecisions {
     }
 
     /// Writes `decision` through `writer`, which plans the superblock at
-    /// `qindex`, reusing per-frame held reference planes.
-    pub(crate) fn write_superblock_with_refs(
+    /// `qindex`.
+    pub(crate) fn write_superblock(
         &mut self,
         writer: &mut KeyFrameTileWriter,
         entry: DecidedSuperblock,
         coder: &mut impl ResidualCoder,
-        row_refs: Option<&RowReferences<'_, u16>>,
     ) -> core::result::Result<(), TileWriterError> {
-        self.record_superblock(writer, entry, coder, true, row_refs)
+        self.record_superblock(writer, entry, coder, true)
     }
 
     /// [`Self::write_superblock`] through [`KeyFrameTileWriter::commit_superblock`].
@@ -203,7 +202,7 @@ impl FrameDecisions {
         entry: DecidedSuperblock,
         coder: &mut impl ResidualCoder,
     ) -> core::result::Result<(), TileWriterError> {
-        self.record_superblock(writer, entry, coder, false, None)
+        self.record_superblock(writer, entry, coder, false)
     }
 
     fn record_superblock(
@@ -212,16 +211,15 @@ impl FrameDecisions {
         (decision, qindex, coded): DecidedSuperblock,
         coder: &mut impl ResidualCoder,
         write: bool,
-        row_refs: Option<&RowReferences<'_, u16>>,
     ) -> core::result::Result<(), TileWriterError> {
         if let Some(coded) = coded {
             let mut replay = Replay::new(coded.transforms, coded.palette_maps);
             let entry = (decision, qindex, None);
-            self.record_superblock(writer, entry, &mut replay, write, row_refs)?;
+            self.record_superblock(writer, entry, &mut replay, write)?;
             return replay.finish();
         }
         if self.skip_recording && write {
-            writer.write_superblock_with_refs(&decision, coder, row_refs)?;
+            writer.write_superblock(&decision, coder)?;
             let warp = decision
                 .tree
                 .count_leaves(&|choice| matches!(choice.inter, Some(InterPrediction::Warp(_))));
@@ -248,7 +246,7 @@ impl FrameDecisions {
             palette_maps: &mut self.palette_maps,
         };
         if write {
-            writer.write_superblock_with_refs(&decision, &mut recording, row_refs)?;
+            writer.write_superblock(&decision, &mut recording)?;
         } else {
             writer.commit_superblock(&decision, &mut recording)?;
         }
@@ -268,7 +266,6 @@ impl FrameDecisions {
             &committed.superblocks,
             committed.transforms.clone(),
             committed.palette_maps.clone(),
-            None,
         )?;
         self.extend(committed);
         Ok(())
@@ -282,17 +279,12 @@ impl FrameDecisions {
     }
 
     /// Writes the kept decisions again through `writer`.
-    fn replay(
-        self,
-        writer: &mut KeyFrameTileWriter,
-        row_refs: Option<&RowReferences<'_, u16>>,
-    ) -> core::result::Result<(), TileWriterError> {
+    fn replay(self, writer: &mut KeyFrameTileWriter) -> core::result::Result<(), TileWriterError> {
         Self::write_kept(
             writer,
             &self.superblocks,
             self.transforms,
             self.palette_maps,
-            row_refs,
         )
     }
 
@@ -301,14 +293,13 @@ impl FrameDecisions {
         superblocks: &[(SuperblockDecision, Option<u32>)],
         transforms: Vec<TransformDecision>,
         palette_maps: Vec<Vec<u8>>,
-        row_refs: Option<&RowReferences<'_, u16>>,
     ) -> core::result::Result<(), TileWriterError> {
         let mut replay = Replay::new(transforms, palette_maps);
         for (decision, qindex) in superblocks {
             if let Some(qindex) = *qindex {
                 writer.set_superblock_qindex(qindex)?;
             }
-            writer.write_superblock_with_refs(decision, &mut replay, row_refs)?;
+            writer.write_superblock(decision, &mut replay)?;
         }
         replay.finish()
     }
@@ -664,12 +655,9 @@ pub(crate) fn finish_frame(
             })
             .collect::<core::result::Result<Vec<_>, TileWriterError>>()
             .map_err(coding("filter pass"))?;
-        let mut ref_facts = None;
-        let row_refs = refs.hold_row_references(&core, &mut ref_facts);
-        let row_refs_ref = row_refs.as_ref();
         let tiles = map_tiles(pool, writers, |(mut writer, decisions)| {
             decisions
-                .replay(&mut writer, row_refs_ref)
+                .replay(&mut writer)
                 .and_then(|()| writer.finish_replay())
                 .map_err(coding("filter pass"))
         })?;

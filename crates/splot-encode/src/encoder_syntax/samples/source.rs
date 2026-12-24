@@ -3,7 +3,9 @@
 
 //! What the search asks about the luma source before a prediction exists.
 
-use super::{NO_SOURCE, OUTSIDE, Result, Strided, TileSamples, dims, front};
+use splot_recon::ReconSample;
+
+use super::{NO_SOURCE, OUTSIDE, Result, Strided, TileSamples, dims, front, rule};
 use crate::kernels::{intra_costs, kernels, moments8x8};
 use crate::motion_search::{MotionSearch, WholeVector};
 use crate::padded_source::PaddedSource;
@@ -11,7 +13,7 @@ use crate::padded_source::PaddedSource;
 /// A luma rectangle `(x, y, width, height)`.
 pub(crate) type LumaRect = (usize, usize, usize, usize);
 
-impl TileSamples {
+impl<T: ReconSample> TileSamples<T> {
     /// The sum and the sum of squares of each 8x8 cell of the luma square
     /// `(x, y, side)` of the source, sides at most 64, in raster order.
     pub(crate) fn luma_moments(
@@ -36,8 +38,8 @@ impl TileSamples {
         let (mut rows, mut cols) = ([0u32; 64], [0u32; 64]);
         for (sum, row) in rows[..h].iter_mut().zip(luma.chunks(stride)) {
             for (col, &sample) in cols[..w].iter_mut().zip(row) {
-                *sum += u32::from(sample);
-                *col += u32::from(sample);
+                *sum += u32::from(sample.to_u16());
+                *col += u32::from(sample.to_u16());
             }
         }
         let total: u64 = rows.iter().copied().map(u64::from).sum();
@@ -53,7 +55,7 @@ impl TileSamples {
         let (_, _, w, h) = rect;
         out.clear();
         for row in luma.chunks(stride).take(h) {
-            out.extend_from_slice(&row[..w]);
+            out.extend(row[..w].iter().map(|sample| sample.to_u16()));
         }
         Ok(())
     }
@@ -79,7 +81,7 @@ impl TileSamples {
         let (plane, stride, ..) = self.source.as_deref().ok_or(NO_SOURCE)?.luma();
         let mid_sample = 1 << (self.workspace.info().bit_depth().bits() - 1);
         let prediction = front(&mut self.trial, w * h);
-        let sad = predict_from_source((plane, stride, mid_sample), rect, prediction);
+        let sad = predict_from_source((plane, stride, mid_sample), rect, prediction)?;
         if sad > 0 {
             kernels().residual(source, source_stride, prediction, w, size, out);
         }
@@ -89,7 +91,10 @@ impl TileSamples {
 
 /// The luma samples of `source` from the top left of `rect` on, and their
 /// stride.
-pub(super) fn luma(source: Option<&PaddedSource>, (x, y, w, h): LumaRect) -> Result<Strided<'_>> {
+pub(super) fn luma<T: ReconSample>(
+    source: Option<&PaddedSource<T>>,
+    (x, y, w, h): LumaRect,
+) -> Result<Strided<'_, T>> {
     let (luma, stride, width, height) = source.ok_or(NO_SOURCE)?.luma();
     if w == 0 || h == 0 || x + w > width || y + h > height {
         return Err(OUTSIDE);
@@ -100,13 +105,13 @@ pub(super) fn luma(source: Option<&PaddedSource>, (x, y, w, h): LumaRect) -> Res
 /// Writes the best of the DC, vertical, and horizontal predictions of
 /// `(x, y, w, h)` from the source samples around it to `out`, in rows of `w`
 /// samples, and returns its SAD.
-fn predict_from_source(
-    (luma, stride, mid_sample): (&[u16], usize, u16),
+fn predict_from_source<T: ReconSample>(
+    (luma, stride, mid_sample): (&[T], usize, u16),
     (x, y, w, h): LumaRect,
-    out: &mut [u16],
-) -> u32 {
+    out: &mut [T],
+) -> Result<u32> {
     let at = y * stride + x;
-    let (mut above, mut left) = ([0; 64], [0; 64]);
+    let (mut above, mut left) = ([T::default(); 64], [T::default(); 64]);
     let (above, left) = (&mut above[..w], &mut left[..h]);
     if y > 0 {
         above.copy_from_slice(&luma[at - stride..][..w]);
@@ -117,11 +122,12 @@ fn predict_from_source(
         }
     }
     let count = (if y > 0 { w } else { 0 } + if x > 0 { h } else { 0 }) as u32;
-    let sum = |edge: &[u16]| -> u32 { edge.iter().copied().map(u32::from).sum() };
+    let sum = |edge: &[T]| -> u32 { edge.iter().map(|s| u32::from(s.to_u16())).sum() };
     let dc = (sum(above) + sum(left) + count / 2)
         .checked_div(count)
         .map_or(mid_sample, |dc| dc as u16);
     let [flat, vertical, horizontal] = intra_costs((&luma[at..], stride), above, left, dc, true);
+    let dc = T::try_from_u16(dc).map_err(rule("source prediction"))?;
     let mut best = flat;
     let from_above = y > 0 && vertical < best;
     if from_above {
@@ -140,7 +146,7 @@ fn predict_from_source(
             row.fill(dc);
         }
     }
-    best
+    Ok(best)
 }
 
 #[cfg(test)]

@@ -10,21 +10,29 @@ mod block_copy;
 mod compound;
 mod fast_intra;
 mod inter;
+mod reconstruct;
+mod references;
+mod saved;
 mod source;
 
 pub(crate) use compound::{CompoundBound, CompoundQuery};
 pub(crate) use fast_intra::FastIntraBlock;
+pub(super) use reconstruct::LeafContext;
+pub(super) use references::Lists;
+pub(crate) use saved::SavedSamples;
 pub(crate) use source::LumaRect;
 
-use std::hash::{Hash as _, Hasher};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use splot_core::headers::sequence::ChromaFormatIdc;
 use splot_core::simd::SimdBackend;
 use splot_decode::codec_shared::pipeline::general_intra::GeneralIntraReconScratch;
+use splot_decode::codec_shared::prediction::inter::InterReferenceState;
+use splot_decode::codec_shared::prediction::inter::block::interintra::InterIntraScratch;
 use splot_recon::{
-    BitDepth, CurrentFrameWorkspace, DecodedFrameInfo, OutputIndex, PixelFormat, PlaneRect,
-    PlaneSize,
+    BitDepth, CurrentFrameWorkspace, DecodedFrame, DecodedFrameInfo, OutputIndex, PixelFormat,
+    PlaneRect, PlaneSize, ReconSample,
 };
 
 use super::intra::plane_id;
@@ -36,33 +44,40 @@ const NO_SOURCE: EncoderSyntaxError = EncoderSyntaxError::Samples("no source fra
 const NO_PLANE: EncoderSyntaxError = EncoderSyntaxError::Samples("no such source plane");
 const OUTSIDE: EncoderSyntaxError = EncoderSyntaxError::Samples("block outside the frame storage");
 
+/// The sample type that tiles are coded in.
+pub(crate) type CodedSample = u16;
 /// Samples from the top left of a block on, and their stride.
-type Strided<'a> = (&'a [u16], usize);
+type Strided<'a, T> = (&'a [T], usize);
 /// A width and a height.
 type Size = (usize, usize);
 
-/// The samples of one tile: its reconstruction and the frame it codes.
-pub(crate) struct TileSamples {
-    pub(super) workspace: CurrentFrameWorkspace<u16>,
-    pub(super) scratch: GeneralIntraReconScratch<u16>,
+/// The samples of one tile: its reconstruction, the frames it predicts from
+/// and the frame it codes.
+pub(crate) struct TileSamples<T: ReconSample = CodedSample> {
+    pub(super) workspace: CurrentFrameWorkspace<T>,
+    scratch: GeneralIntraReconScratch<T>,
     pub(super) backend: SimdBackend,
+    references: Arc<InterReferenceState<T>>,
+    interintra: InterIntraScratch<T>,
     /// The extended copy of a block that crosses the frame storage.
-    clip: Vec<u16>,
+    clip: Vec<T>,
     /// A prediction that the frame does not keep.
-    trial: Vec<u16>,
-    compound: compound::CompoundScratch,
+    trial: Vec<T>,
+    compound: compound::CompoundScratch<T>,
     /// `None` in a tile that measures nothing: a replay or a bridge frame.
-    source: Option<Arc<PaddedSource>>,
+    source: Option<Arc<PaddedSource<T>>>,
 }
 
-impl TileSamples {
+impl<T: ReconSample> TileSamples<T> {
     /// A frame of the decoder's geometry: `width x height` samples over
-    /// `MiCols * 4 x MiRows * 4` storage, without a source.
+    /// `MiCols * 4 x MiRows * 4` storage that predicts from `references`,
+    /// without a source.
     pub(super) fn new(
         (width, height): (usize, usize),
         chroma: ChromaFormatIdc,
         bit_depth: BitDepth,
         backend: SimdBackend,
+        references: Arc<InterReferenceState<T>>,
     ) -> Result<Self> {
         let storage = (width.next_multiple_of(8), height.next_multiple_of(8));
         let workspace = PlaneSize::new(width, height)
@@ -76,12 +91,14 @@ impl TileSamples {
                 )
             })
             .and_then(|info| info.with_storage_luma_size(PlaneSize::new(storage.0, storage.1)?))
-            .and_then(|info| CurrentFrameWorkspace::new(info, 0))
+            .and_then(|info| CurrentFrameWorkspace::new(info, T::default()))
             .map_err(rule("frame workspace"))?;
         Ok(Self {
             workspace,
             scratch: GeneralIntraReconScratch::default(),
             backend,
+            references,
+            interintra: InterIntraScratch::default(),
             clip: Vec::new(),
             trial: Vec::new(),
             compound: compound::CompoundScratch::default(),
@@ -89,30 +106,14 @@ impl TileSamples {
         })
     }
 
-    /// A monochrome tile that measures against the luma `plane`, `width`
-    /// samples wide.
-    #[cfg(test)]
-    pub(crate) fn with_luma(plane: &[u16], width: usize, bit_depth: BitDepth) -> Self {
-        let height = plane.len() / width;
-        let mut config = crate::Config::new(width as u32, height as u32);
-        (config.chroma, config.bit_depth) = (PixelFormat::Monochrome, bit_depth);
-        let planes = [plane.to_vec(), Vec::new(), Vec::new()];
-        let frame = crate::SourceFrame::new(&config, 0, planes).unwrap();
-        let (chroma, backend) = (ChromaFormatIdc::Monochrome, crate::test_simd_backend());
-        let mut samples = Self::new((width, height), chroma, bit_depth, backend).unwrap();
-        let padded = PaddedSource::new(&frame, config.chroma, width, height);
-        samples.set_source(Arc::new(padded));
-        samples
+    /// The reconstruction as a decoded frame.
+    pub(super) fn freeze(self) -> Result<DecodedFrame<T>> {
+        self.workspace.freeze(self.backend).map_err(rule("frame"))
     }
 
     /// Measures the following blocks against `source`.
-    pub(crate) fn set_source(&mut self, source: Arc<PaddedSource>) {
+    pub(crate) fn set_source(&mut self, source: Arc<PaddedSource<T>>) {
         self.source = Some(source);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn source(&self) -> &PaddedSource {
-        self.source.as_deref().unwrap()
     }
 
     /// The squared error of `tx` over the visible samples.
@@ -159,10 +160,13 @@ impl TileSamples {
     }
 
     /// Feeds the samples of `tx` that the frame stores to `state`.
-    pub(crate) fn hash_block(&self, tx: &TransformBlock, state: &mut impl Hasher) -> Result<()> {
+    pub(crate) fn hash_block(&self, tx: &TransformBlock, state: &mut impl Hasher) -> Result<()>
+    where
+        T: Hash,
+    {
         let (samples, stride, (w, h)) = stored(&self.workspace, tx, extent(tx)?)?;
         for row in samples.chunks(stride).take(h) {
-            u16::hash_slice(&row[..w], state);
+            T::hash_slice(&row[..w], state);
         }
         Ok(())
     }
@@ -179,7 +183,7 @@ impl TileSamples {
     /// The row-major samples of `tx`; samples past the frame storage repeat
     /// its edge.
     #[cfg(test)]
-    pub(crate) fn copy(&self, tx: &TransformBlock) -> Result<Vec<u16>> {
+    pub(crate) fn copy(&self, tx: &TransformBlock) -> Result<Vec<T>> {
         let (w, h) = extent(tx)?;
         let mut clip = Vec::new();
         let (samples, stride) = extended(&self.workspace, &mut clip, tx, (w, h))?;
@@ -192,10 +196,10 @@ impl TileSamples {
 }
 
 /// The strided source samples of `tx`, its size, and the visible part of it.
-fn shown<'a>(
-    source: Option<&'a PaddedSource>,
+fn shown<'a, T: ReconSample>(
+    source: Option<&'a PaddedSource<T>>,
     tx: &TransformBlock,
-) -> Result<(Strided<'a>, Size, Size)> {
+) -> Result<(Strided<'a, T>, Size, Size)> {
     let (source, size) = (source.ok_or(NO_SOURCE)?, extent(tx)?);
     let visible = source.visible_part(tx, size).ok_or(NO_PLANE)?;
     Ok((source.at(tx), size, visible))
@@ -221,9 +225,9 @@ fn dims((w, h): Size) -> Result<BlockDims> {
 
 /// The squared error between two strided blocks of `size` over their `w x h`
 /// visible samples.
-fn visible_sse(
-    (source, source_stride): Strided<'_>,
-    (samples, stride): Strided<'_>,
+fn visible_sse<T: ReconSample>(
+    (source, source_stride): Strided<'_, T>,
+    (samples, stride): Strided<'_, T>,
     size: Size,
     (w, h): Size,
 ) -> Result<u64> {
@@ -240,11 +244,11 @@ fn visible_sse(
 
 /// The samples from the top left of `tx` on, their stride, and the part of
 /// `w x h` the frame stores there.
-fn stored<'a>(
-    workspace: &'a CurrentFrameWorkspace<u16>,
+fn stored<'a, T: ReconSample>(
+    workspace: &'a CurrentFrameWorkspace<T>,
     tx: &TransformBlock,
     (w, h): Size,
-) -> Result<(&'a [u16], usize, Size)> {
+) -> Result<(&'a [T], usize, Size)> {
     let plane = workspace
         .plane(plane_id(tx.plane)?)
         .map_err(rule("block samples"))?;
@@ -258,11 +262,11 @@ fn stored<'a>(
 }
 
 /// The samples of the `size` part of `tx` and their stride.
-fn inside<'a>(
-    workspace: &'a CurrentFrameWorkspace<u16>,
+fn inside<'a, T: ReconSample>(
+    workspace: &'a CurrentFrameWorkspace<T>,
     tx: &TransformBlock,
     size: Size,
-) -> Result<Strided<'a>> {
+) -> Result<Strided<'a, T>> {
     let (samples, stride, part) = stored(workspace, tx, size)?;
     (part == size).then_some((samples, stride)).ok_or(OUTSIDE)
 }
@@ -270,12 +274,12 @@ fn inside<'a>(
 /// The `w x h` samples of `tx` and their stride: in the frame, or in `clip`
 /// for a block that crosses the storage, with the last column and row repeated.
 #[inline]
-fn extended<'a>(
-    workspace: &'a CurrentFrameWorkspace<u16>,
-    clip: &'a mut Vec<u16>,
+fn extended<'a, T: ReconSample>(
+    workspace: &'a CurrentFrameWorkspace<T>,
+    clip: &'a mut Vec<T>,
     tx: &TransformBlock,
     (w, h): Size,
-) -> Result<Strided<'a>> {
+) -> Result<Strided<'a, T>> {
     let (samples, stride, part) = stored(workspace, tx, (w, h))?;
     if part == (w, h) {
         return Ok((samples, stride));
@@ -285,12 +289,12 @@ fn extended<'a>(
 
 /// The `stored_w x stored_h` samples in `clip`, repeated to `w x h`.
 #[cold]
-fn repeat_edges<'a>(
-    (samples, stride): Strided<'_>,
+fn repeat_edges<'a, T: ReconSample>(
+    (samples, stride): Strided<'_, T>,
     (stored_w, stored_h): Size,
-    clip: &'a mut Vec<u16>,
+    clip: &'a mut Vec<T>,
     (w, h): Size,
-) -> Result<Strided<'a>> {
+) -> Result<Strided<'a, T>> {
     if stored_w == 0 || stored_h == 0 {
         return Err(OUTSIDE);
     }
@@ -304,6 +308,30 @@ fn repeat_edges<'a>(
 }
 
 #[cfg(test)]
+impl TileSamples {
+    /// A monochrome tile that measures against the luma `plane`, `width`
+    /// samples wide.
+    pub(crate) fn with_luma(plane: &[u16], width: usize, bit_depth: BitDepth) -> Self {
+        let height = plane.len() / width;
+        let mut config = crate::Config::new(width as u32, height as u32);
+        (config.chroma, config.bit_depth) = (PixelFormat::Monochrome, bit_depth);
+        let planes = [plane.to_vec(), Vec::new(), Vec::new()];
+        let frame = crate::SourceFrame::new(&config, 0, planes).unwrap();
+        let (chroma, backend) = (ChromaFormatIdc::Monochrome, crate::test_simd_backend());
+        let references = tests::no_references();
+        let mut samples =
+            Self::new((width, height), chroma, bit_depth, backend, references).unwrap();
+        let padded = PaddedSource::new(&frame, config.chroma, width, height);
+        samples.set_source(Arc::new(padded));
+        samples
+    }
+
+    pub(crate) fn source(&self) -> &PaddedSource {
+        self.source.as_deref().unwrap()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::Config;
@@ -311,7 +339,21 @@ mod tests {
     use crate::frame::SourceFrame;
     use crate::kernels::{EncoderKernels as _, ScalarKernels};
     use crate::test_support::Rng;
+    use splot_decode::codec_shared::reference::buffer::RuntimeReferenceBuffer;
     use std::hash::DefaultHasher;
+
+    /// The references of a tile that has none.
+    pub(super) fn no_references() -> Arc<InterReferenceState<CodedSample>> {
+        let slots = RuntimeReferenceBuffer::new(1).unwrap();
+        let references = slots.state_from(|_, _| unreachable!("an empty slot"));
+        Arc::new(references.unwrap())
+    }
+
+    /// The 10-bit samples of a tile without reference frames.
+    pub(super) fn tile(size: (usize, usize), chroma: ChromaFormatIdc) -> TileSamples {
+        let backend = crate::test_simd_backend();
+        TileSamples::new(size, chroma, BitDepth::Ten, backend, no_references()).unwrap()
+    }
 
     /// The `w x h` samples from `(x, y)` on; `(right, bottom)` limits the
     /// coordinates, so samples past it repeat its edge.
@@ -353,7 +395,7 @@ mod tests {
             let frame = SourceFrame::new(&config, 0, planes.clone()).unwrap();
             let backend = crate::test_simd_backend();
             let (width, height) = (width as usize, height as usize);
-            let mut tile = TileSamples::new((width, height), idc, BitDepth::Ten, backend).unwrap();
+            let mut tile = tile((width, height), idc);
             let padded = PaddedSource::new(&frame, chroma, width + 135, height + 135);
             tile.set_source(Arc::new(padded));
             for (p, visible) in sizes.iter().enumerate() {

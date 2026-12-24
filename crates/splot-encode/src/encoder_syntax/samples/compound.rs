@@ -10,12 +10,12 @@
 
 use std::sync::OnceLock;
 
-use splot_recon::InterpolationFilter;
+use splot_recon::{InterpolationFilter, ReconSample};
 
 use super::super::compound::CompoundTypes;
+use super::super::inter::INTRA_FRAME;
 use super::super::{CompoundType, IntraTileSyntax, MotionVector};
-use super::{NO_SOURCE, TileSamples, dims, kernels, visible_sse};
-use crate::motion_search::predict_into;
+use super::{Lists, NO_SOURCE, TileSamples, dims, kernels, rule, visible_sse};
 use crate::tile_writer::Result;
 
 /// `MAX_WEDGE_TYPES`: the `WedgeIndex` values of `Wedge_Angle_Dist_2_Index`
@@ -130,8 +130,8 @@ const fn mask_costs([dd, sde, see]: [i64; 3], [mde, mee, mmee]: [i64; 3]) -> [i6
 /// The reused buffers of [`IntraTileSyntax::compound_costs`]: the two
 /// predictions of a block, their per-sample terms and a mask.
 #[derive(Default)]
-pub(super) struct CompoundScratch {
-    predictions: [Vec<u16>; 2],
+pub(super) struct CompoundScratch<T> {
+    predictions: [Vec<T>; 2],
     de: Vec<i32>,
     ee: Vec<i32>,
     mask: Vec<u8>,
@@ -179,16 +179,25 @@ impl IntraTileSyntax {
     /// # Errors
     /// Returns an error for a block without its references or the source.
     pub(crate) fn compound_costs(&mut self, query: &CompoundQuery) -> Result<CompoundCosts> {
-        let mut predictions = core::mem::take(&mut self.samples.compound.predictions);
-        for (&(ref_frame, mv), out) in query.lists.iter().zip(&mut predictions) {
-            predict_into(self, ref_frame, query.rect, (mv, query.filter), out)?;
-        }
-        self.samples.compound.predictions = predictions;
+        let inter = self.inter.as_ref().ok_or(INTRA_FRAME)?;
+        self.samples.predict_compound(inter.tile.lists(), query)?;
         self.samples.compound_costs(query)
     }
 }
 
-impl TileSamples {
+impl<T: ReconSample> TileSamples<T> {
+    /// Puts both predictions of `query` from the references of `lists` into
+    /// the scratch.
+    fn predict_compound(&mut self, lists: Lists<'_>, query: &CompoundQuery) -> Result<()> {
+        let mut predictions = core::mem::take(&mut self.compound.predictions);
+        for (&(ref_frame, mv), out) in query.lists.iter().zip(&mut predictions) {
+            self.predict_luma_into(lists, ref_frame, query.rect, (mv, query.filter), out)
+                .map_err(rule("luma prediction"))?;
+        }
+        self.compound.predictions = predictions;
+        Ok(())
+    }
+
     /// [`IntraTileSyntax::compound_costs`] of the two predictions in the
     /// scratch.
     fn compound_costs(&mut self, query: &CompoundQuery) -> Result<CompoundCosts> {
@@ -292,9 +301,8 @@ mod tests {
         let (width, height) = (width as usize, height as usize);
         let luma: Vec<u16> = (0..width * height).map(|_| next(200, 600)).collect();
         let frame = SourceFrame::new(&config, 0, [luma.clone(), Vec::new(), Vec::new()]).unwrap();
-        let backend = crate::test_simd_backend();
         let idc = ChromaFormatIdc::Monochrome;
-        let mut tile = TileSamples::new((width, height), idc, BitDepth::Ten, backend).unwrap();
+        let mut tile = super::super::tests::tile((width, height), idc);
         let padded = PaddedSource::new(&frame, config.chroma, width + 67, height + 66);
         tile.set_source(std::sync::Arc::new(padded));
         let weights: [i16; MAX_CWP_NUM as usize] = [8, 12, 4, 20, -4];

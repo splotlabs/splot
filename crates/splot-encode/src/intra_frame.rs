@@ -1082,11 +1082,6 @@ impl IntraFrameCoder {
             && bru_modes.is_none();
         let may_replay =
             crate::loop_filter::may_need_tile_replay(&self.sequence, &self.preset, context, qindex);
-        let mut ref_facts = None;
-        let frame_row_refs = (fast_md_level > 0)
-            .then(|| state.references.hold_row_references(&core, &mut ref_facts))
-            .flatten();
-        let frame_row_refs = frame_row_refs.as_ref();
         let open_loop_slice = motion.map_or(&[][..], MotionSearch::open_loop);
         let fast_inputs = crate::fast_md::FastMdInputs {
             preset,
@@ -1094,7 +1089,6 @@ impl IntraFrameCoder {
             motion,
             open_loop: open_loop_slice,
             reference_intra: reference_intra.as_deref(),
-            row_refs: frame_row_refs,
             level: fast_md_level,
             far_references: core.inter.as_ref().is_some_and(|inter| {
                 reference_pairs(plan, &inter.order_hints)
@@ -1231,7 +1225,7 @@ impl IntraFrameCoder {
             while writer.next_superblock_root().is_some() {
                 let decided = search(&mut writer, &mut coder)?;
                 decisions
-                    .write_superblock_with_refs(&mut writer, decided, &mut coder, frame_row_refs)
+                    .write_superblock(&mut writer, decided, &mut coder)
                     .map_err(coding("superblock"))?;
             }
             CodedTile::finish(writer, decisions).map_err(coding("tile finish"))

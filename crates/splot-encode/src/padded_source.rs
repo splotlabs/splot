@@ -4,7 +4,7 @@
 //! Edge-replicated source planes shared across frame coding, mode decision,
 //! motion search, and palette search.
 
-use crate::encoder_syntax::{IntraTileSyntax, TransformBlock};
+use crate::encoder_syntax::{CodedSample, IntraTileSyntax, TransformBlock};
 use crate::frame::{SourceFrame, SourcePlanes};
 use crate::hme::Plane;
 use crate::kernels::{BlockDims, kernels};
@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 /// Source planes extended by edge replication to cover every coded block;
 /// the chroma planes of a monochrome source stay empty.
-pub(crate) struct PaddedSource {
-    planes: [Arc<Plane<u16>>; 3],
+pub(crate) struct PaddedSource<T = CodedSample> {
+    planes: [Arc<Plane<T>>; 3],
     visible: [Option<PlaneSize>; 3],
     subsampling: (u8, u8),
 }
@@ -55,14 +55,16 @@ impl PaddedSource {
             subsampling: (sub_x, sub_y),
         }
     }
+}
 
+impl<T: ReconSample> PaddedSource<T> {
     /// Chroma horizontal and vertical subsampling shifts `(sub_x, sub_y)`.
     pub(crate) const fn subsampling(&self) -> (u8, u8) {
         self.subsampling
     }
 
     /// The view of each plane the source has. Its samples include the padding.
-    pub(crate) fn views(&self) -> [Option<PlaneSlice<'_>>; 3] {
+    pub(crate) fn views(&self) -> [Option<PlaneSlice<'_, T>>; 3] {
         core::array::from_fn(|p| {
             let size = self.visible[p]?;
             PlaneSlice::from_strided(
@@ -76,17 +78,17 @@ impl PaddedSource {
     }
 
     /// The luma plane, its stride, and its padded `(width, height)`.
-    pub(crate) fn luma(&self) -> (&[u16], usize, usize, usize) {
+    pub(crate) fn luma(&self) -> (&[T], usize, usize, usize) {
         let y = &self.planes[0];
         (y.samples(), y.stride, y.width, y.height)
     }
 
-    pub(crate) fn shared_luma(&self) -> Arc<Plane<u16>> {
+    pub(crate) fn shared_luma(&self) -> Arc<Plane<T>> {
         Arc::clone(&self.planes[0])
     }
 
     /// The source samples at the top-left of `tx` and their stride.
-    pub(crate) fn at(&self, tx: &TransformBlock) -> (&[u16], usize) {
+    pub(crate) fn at(&self, tx: &TransformBlock) -> (&[T], usize) {
         let plane = &self.planes[tx.plane];
         (&plane.samples()[tx.y * plane.stride + tx.x..], plane.stride)
     }
@@ -113,11 +115,11 @@ impl PaddedSource {
 }
 
 /// The planes of `views` extended by edge replication to the widths and
-/// heights `extents`, in the `u16` samples of tile coding.
-fn padded<T: ReconSample>(
-    views: [Option<PlaneSlice<'_, T>>; 3],
+/// heights `extents`, in a sample type that holds every sample of theirs.
+fn padded<S: ReconSample, T: ReconSample + From<S>>(
+    views: [Option<PlaneSlice<'_, S>>; 3],
     extents: [(usize, usize); 3],
-) -> [Arc<Plane<u16>>; 3] {
+) -> [Arc<Plane<T>>; 3] {
     core::array::from_fn(|plane| {
         let Some(view) = views[plane] else {
             return Arc::new(Plane::packed(Vec::new(), 0, 0));
@@ -126,8 +128,8 @@ fn padded<T: ReconSample>(
         let mut out = Vec::with_capacity(width * height);
         for y in 0..height {
             let row = view.row(y);
-            out.extend(row.iter().map(|sample| sample.to_u16()));
-            out.resize(out.len() + width - row.len(), row[row.len() - 1].to_u16());
+            out.extend(row.iter().map(|&sample| T::from(sample)));
+            out.resize(out.len() + width - row.len(), T::from(row[row.len() - 1]));
         }
         Arc::new(Plane::packed(out, width, height))
     })
@@ -140,15 +142,15 @@ fn padded<T: ReconSample>(
 /// `6.4 * n * a` on 8x8 tiles and half that on the 4x4 tiles of a block with a
 /// side under 8, which the loss doubles, so 100% charges a flat recon of noise
 /// its own squared error at every block shape.
-pub(crate) fn ac_energy_loss(
-    source: (&[u16], usize),
-    recon: (&[u16], usize),
+pub(crate) fn ac_energy_loss<T: ReconSample>(
+    source: (&[T], usize),
+    recon: (&[T], usize),
     dims: BlockDims,
     psy_rd: u8,
 ) -> u64 {
     const ZERO: [u16; 64 * 64] = [0; 64 * 64];
     let w = dims.width();
-    let ac = |(block, stride): (&[u16], usize)| {
+    let ac = |(block, stride): (&[T], usize)| {
         let satd = kernels().satd(block, stride, &ZERO, w, dims);
         satd.saturating_sub(u64::from(kernels().sad(block, stride, &ZERO, w, dims)))
     };

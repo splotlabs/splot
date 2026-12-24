@@ -19,12 +19,8 @@ use splot_core::headers::frame::{FrameHeaderCore, FrameType, TipFrameMode};
 use splot_core::headers::sequence::{ChromaFormatIdc, DrlReorder, SequenceHeader};
 use splot_core::span::ByteOffset;
 use splot_recon::PlaneId as ReconPlaneId;
-use splot_recon::{
-    BitDepth, CurrentFrameSurface, CurrentFrameWorkspace,
-    InterpolationFilter as ReconInterpolationFilter,
-};
+use splot_recon::{BitDepth, InterpolationFilter as ReconInterpolationFilter};
 
-use splot_decode::codec_shared::CodecSample;
 use splot_decode::codec_shared::prediction::inter::block::filter_records::record_inter_deblock_leaf;
 use splot_decode::codec_shared::prediction::inter::block::residual::{
     InterLumaTxTypeMap, push_inter_residual_block,
@@ -41,7 +37,7 @@ use splot_decode::codec_shared::prediction::inter::block::{
     WARP_DELTA_NUM_SYMBOLS_LOW, WEDGE_0, WEDGE_90, WEDGE_USED_BY_BSIZE, bawp_signal_allowed,
     block_chroma_subsampling, compound_path, derived_tip_reference_pair, explicit_bawp_context,
     frame_mv_precision, frame_temporal_first, frame_uses_temporal_mvs, global_motion_warp,
-    inter_skip_txfm_ctx, interintra, interp_filter_no_neighbour_ctx, intrabc as decode_intrabc,
+    inter_skip_txfm_ctx, interp_filter_no_neighbour_ctx, intrabc as decode_intrabc,
     is_comp_ref_allowed, prediction, residual, resolve, sequence_drl_reorder,
     single_inter_needs_interp_filter, skip_segment_reference, temporal_projection_config,
     tile_neighbour_availability, tip,
@@ -57,10 +53,9 @@ use splot_decode::codec_shared::prediction::inter::find_mv_stack::{
 };
 use splot_decode::codec_shared::prediction::inter::read_mv::MvReadConfig;
 use splot_decode::codec_shared::prediction::inter::{
-    BawpSyntax, FrameDecodeGeometry, InterBlock, InterIntraPrediction, InterReferenceState,
-    InterResidual, InterResidualBlock, MotionFieldHandle, MotionFieldLayout, MotionVector,
-    PlacedInterBlock, ReferenceMetadata, RowReferences, SINGLE_MODE_GLOBALMV, SINGLE_MODE_NEARMV,
-    SINGLE_MODE_NEWMV, hold_reference_slot, hold_row_references, mc,
+    BawpSyntax, FrameDecodeGeometry, InterBlock, InterIntraPrediction, InterResidual,
+    InterResidualBlock, MotionFieldHandle, MotionFieldLayout, MotionVector, PlacedInterBlock,
+    ReferenceMetadata, SINGLE_MODE_GLOBALMV, SINGLE_MODE_NEARMV, SINGLE_MODE_NEWMV, mc,
 };
 use splot_decode::codec_shared::tile::{SbRowWindow, frame_superblock_h4};
 use splot_decode::codec_shared::tile_payload::{
@@ -71,6 +66,7 @@ pub use splot_decode::encoder_syntax::Bawp;
 use splot_decode::error::{DecodeError, DecodeHeaderStateError, Result};
 
 use super::SingleMvs;
+use super::samples::{Lists, TileSamples};
 
 /// The cells of a grid rectangle and the leaf records and models they name,
 /// renumbered from 1 and 0 (`0` is absent).
@@ -388,9 +384,12 @@ pub(crate) struct EncoderInterTile {
     ref_mv_bank: Option<RefMvBank>,
     /// The projected motion field of a frame with `use_ref_frame_mvs`.
     temporal: Option<Arc<TemporalMvContext>>,
-    reference: InterReferenceState<u16>,
     ref_frame_idx: Vec<u32>,
     ref_facts: compound_path::FrameRefFacts,
+    /// The list references with a restricted order hint, one bit each.
+    restricted_refs: u8,
+    /// The reference list index `skip_segment_ref` (§ 5.20.7.10).
+    skip_segment_ref: usize,
     order_hints: Vec<Option<u32>>,
     current_order_hint: u32,
     temporal_first: bool,
@@ -416,7 +415,6 @@ pub(crate) struct EncoderInterTile {
     chroma: ChromaFormatIdc,
     qindex: u32,
     bit_depth: BitDepth,
-    interintra_scratch: interintra::InterIntraScratch<u16>,
     /// `TipFrameMode == TIP_FRAME_AS_REF` with the TIP reference pair.
     tip_ref_pair: Option<(i8, i8)>,
     /// The § 7.22 records of the published TIP leaves, which the decoder
@@ -427,12 +425,12 @@ pub(crate) struct EncoderInterTile {
     tip_scratch: tip::TipReconstructScratch,
     /// The units of the refined compound leaf the facade last predicted.
     refined: mc::RefinedUnits,
-    /// Whether [`Self::predict_with_refs`] leaves the chroma planes as they are.
+    /// Whether [`Self::predict`] leaves the chroma planes as they are.
     pub(super) luma_only: bool,
     /// Whether this tile belongs to an intra frame with `allow_intrabc`.
     is_intra_frame: bool,
-    /// Cached resolution for `(r, c, b_size, motion)` from `resolve_mvs_with_refs`
-    /// reused by the immediately following `predict_with_refs`.
+    /// Cached resolution for `(r, c, b_size, motion)` from [`Self::resolve_mvs`]
+    /// reused by the immediately following [`Self::predict`].
     last_resolved: Option<LastResolvedInter>,
     /// Cached single-ref § 7.12 MV stacks for `(mi_row, mi_col, bw4, bh4, ref_frame, tip, temporal_first)`
     /// reused across `single_mvs` (e.g. ref 0 + ref 1) and `resolve_motion` until the grid mutates.
@@ -448,22 +446,24 @@ type RefinementKey = (usize, usize, (usize, usize), EncoderCompoundMotion);
 
 type SingleStackKey = (usize, usize, usize, usize, i8, bool, bool);
 
+/// `(use_refinemv, refinemv_switchable)` of a leaf, its placed block and its
+/// motion vectors.
+type ResolvedPlacement = ((bool, bool), PlacedInterBlock, [MotionVector; 2]);
+
 type LastResolvedInter = (
     (usize, usize, (usize, usize), EncoderMotion),
-    (bool, bool, bool),
-    PlacedInterBlock,
-    [MotionVector; 2],
+    ResolvedPlacement,
 );
 
 impl EncoderInterTile {
     /// The state of the tile over luma 4x4 `rows` and `cols` of the inter
-    /// frame `core`, over the references in `reference`; `Err` names a tool
+    /// frame `core`, over the references of `reference`; `Err` names a tool
     /// the facade does not model.
     /// `temporal` is the [`encoder_temporal_context`] of the frame.
     pub(crate) fn new(
         sequence: &SequenceHeader,
         core: &FrameHeaderCore,
-        reference: InterReferenceState<u16>,
+        reference: &ReferenceMetadata,
         temporal: Option<Arc<TemporalMvContext>>,
         (rows, cols): (core::ops::Range<usize>, core::ops::Range<usize>),
         (qindex, bit_depth): (u32, BitDepth),
@@ -526,18 +526,19 @@ impl EncoderInterTile {
             sequence,
             core,
             &ref_frame_idx,
-            &reference,
+            reference,
             current_order_hint,
             ref_frame_idx.len(),
         );
-        let ref_facts = compound_path::FrameRefFacts::new(
-            core,
-            &reference,
-            &ref_frame_idx,
-            ref_frame_idx.len(),
-        );
+        let ref_facts =
+            compound_path::FrameRefFacts::new(core, reference, &ref_frame_idx, ref_frame_idx.len());
+        let restricted_refs = restricted_reference_mask(&ref_frame_idx, &reference.header_state);
+        let skip_segment_ref =
+            encoder_skip_segment_ref(core, reference).map_or(0, |(list, _)| list);
         let mut tile = Self {
             ref_facts,
+            restricted_refs,
+            skip_segment_ref,
             grid,
             warp_bank: WarpParamBank::new(),
             ref_mv_bank: seq_inter.enable_refmvbank.then(RefMvBank::new),
@@ -546,7 +547,6 @@ impl EncoderInterTile {
             ref_frame_idx,
             order_hints,
             current_order_hint,
-            reference,
             core: core.clone(),
             sequence: sequence.clone(),
             precision: frame_mv_precision(core).map_err(|_| "MV precision")?,
@@ -570,7 +570,6 @@ impl EncoderInterTile {
             chroma: sequence.general.chroma_format_idc,
             qindex,
             bit_depth,
-            interintra_scratch: interintra::InterIntraScratch::default(),
             tip_ref_pair,
             tip_records: Vec::new(),
             tip_trial_records: Vec::new(),
@@ -907,168 +906,92 @@ impl EncoderInterTile {
         result
     }
 
-    /// Predicts `frontier` with `motion` into `workspace` (§ 7.11.3) and
-    /// returns its motion vectors.
-    pub(crate) fn predict(
+    /// Resolves the motion vectors of `motion` at `frontier` for the next
+    /// [`Self::predict`] of the leaf.
+    pub(crate) fn resolve_mvs(
         &mut self,
-        backend: splot_core::simd::SimdBackend,
         frontier: &DecodeBlockFrontier,
         motion: EncoderMotion,
-        workspace: &mut CurrentFrameWorkspace<u16>,
-        block_state: (&TileBlockDecodedState, bool),
     ) -> Result<[MotionVector; 2]> {
-        self.predict_with_refs(backend, frontier, motion, workspace, block_state, None)
+        let resolved = self.resolve_placed(frontier, motion)?;
+        let mvs = resolved.2;
+        let key = (frontier.r, frontier.c, block_size4(frontier), motion);
+        self.last_resolved = Some((key, resolved));
+        Ok(mvs)
     }
 
-    pub(crate) fn resolve_mvs_with_refs(
+    fn resolve_placed(
         &mut self,
         frontier: &DecodeBlockFrontier,
         motion: EncoderMotion,
-    ) -> Result<[MotionVector; 2]> {
+    ) -> Result<ResolvedPlacement> {
         let (block, syntax, parsed) = self.inter_syntax(frontier, motion, true)?;
         let refine = refinemv_flags(&syntax.motion);
         let mut resolved = self.resolve_motion(&block, &syntax)?;
         predict_by_translation_under_integer_mv(&syntax, &self.core, &mut resolved);
-        let mvs = resolved.mv;
         let placed = self.placed(frontier, &syntax, parsed, &resolved);
-        self.last_resolved = Some((
-            (frontier.r, frontier.c, block_size4(frontier), motion),
-            refine,
-            placed,
-            mvs,
-        ));
-        Ok(mvs)
+        Ok((refine, placed, resolved.mv))
     }
 
-    pub(crate) fn predict_with_refs(
+    /// Predicts `frontier` with `motion` into `samples` (§ 7.11.3) and
+    /// returns its motion vectors.
+    pub(crate) fn predict(
         &mut self,
-        backend: splot_core::simd::SimdBackend,
         frontier: &DecodeBlockFrontier,
         motion: EncoderMotion,
-        workspace: &mut CurrentFrameWorkspace<u16>,
-        (block_decoded, enable_ibp): (&TileBlockDecodedState, bool),
-        cached_refs: Option<&RowReferences<'_, u16>>,
+        samples: &mut TileSamples,
+        block_state: (&TileBlockDecodedState, bool),
     ) -> Result<[MotionVector; 2]> {
-        let cache_key = (frontier.r, frontier.c, block_size4(frontier), motion);
+        let key = (frontier.r, frontier.c, block_size4(frontier), motion);
         let (refine, mut placed, mvs) = match self.last_resolved.take() {
-            Some((key, refine, placed, mvs)) if key == cache_key => (refine, placed, mvs),
-            _ => {
-                let (block, syntax, parsed) = self.inter_syntax(frontier, motion, true)?;
-                let refine = refinemv_flags(&syntax.motion);
-                let mut resolved = self.resolve_motion(&block, &syntax)?;
-                predict_by_translation_under_integer_mv(&syntax, &self.core, &mut resolved);
-                let mvs = resolved.mv;
-                let placed = self.placed(frontier, &syntax, parsed, &resolved);
-                (refine, placed, mvs)
-            }
+            Some((resolved_for, resolved)) if resolved_for == key => resolved,
+            _ => self.resolve_placed(frontier, motion)?,
         };
         if self.luma_only {
             placed.predict_chroma = false;
             placed.interintra_chroma = false;
         }
+        let lists = (&self.ref_frame_idx[..], &self.ref_facts);
         if is_tip(motion) {
             let mut records = core::mem::take(&mut self.tip_trial_records);
             records.clear();
-            let predicted = self.tip_motion_with_refs(
-                backend,
-                &placed,
-                workspace,
-                &mut records,
-                true,
-                cached_refs,
-            );
+            let predicted = self.tip_motion(&placed, samples, &mut records, true);
             self.tip_trial_records = records;
             predicted?;
-            return Ok(mvs);
-        }
-        if placed.block.interintra.is_some() || placed.block.bawp.enabled {
-            let mut scratch = core::mem::take(&mut self.interintra_scratch);
-            let local_refs;
-            let row_refs = if let Some(refs) = cached_refs {
-                refs
-            } else {
-                local_refs = self.held_references(&placed.block);
-                &local_refs
-            };
-            let predicted = CodecSample::predict_inter_block_with_neighbours(
-                backend,
-                workspace,
-                &mut scratch,
-                &placed,
-                (block_decoded, enable_ibp),
-                (&self.ref_frame_idx, row_refs),
-                &self.reference,
-            );
-            self.interintra_scratch = scratch;
-            predicted?;
-            return Ok(mvs);
-        }
-        if refine.0 || placed.block.optflow_distances.is_some() {
-            let mut units = core::mem::take(&mut self.refined);
-            let predicted = self.predict_refined_with_refs(
-                backend,
-                &placed,
-                refine,
-                workspace,
-                &mut units,
-                true,
-                cached_refs,
-            );
-            self.refined = units;
-            predicted?;
-            return Ok(mvs);
-        }
-        let local_refs;
-        let row_refs = if let Some(refs) = cached_refs {
-            refs
+        } else if placed.block.interintra.is_some() || placed.block.bawp.enabled {
+            samples.predict_inter_blend(&placed, lists, block_state)?;
+        } else if refine.0 || placed.block.optflow_distances.is_some() {
+            let units = &mut self.refined;
+            samples.predict_refined(&placed, lists, refine, units, true)?;
         } else {
-            local_refs = self.held_references(&placed.block);
-            &local_refs
-        };
-        CodecSample::predict_inter_block(
-            backend,
-            &mut CurrentFrameSurface::Frame(workspace),
-            &placed,
-            (&self.ref_frame_idx, row_refs),
-            &self.reference,
-        )?;
+            samples.predict_inter(&placed, lists)?;
+        }
         Ok(mvs)
     }
 
-    /// Adds `residual` to the predicted samples of `frontier` in `workspace`;
-    /// an IntraBC block (`use_intrabc`) transforms without DDT.
+    /// Adds `residual` to the predicted `samples` of its leaf; an IntraBC
+    /// block (`use_intrabc`) transforms without DDT.
     pub(crate) fn add_residual(
-        &mut self,
-        backend: splot_core::simd::SimdBackend,
+        &self,
         residual: &EncoderInterResidual,
         use_intrabc: bool,
-        workspace: &mut CurrentFrameWorkspace<u16>,
+        samples: &mut TileSamples,
     ) -> Result<()> {
         if residual.is_empty() || residual.coeffs.is_empty() {
             return Ok(());
         }
-        CodecSample::add_inter_residual(
-            backend,
-            &mut CurrentFrameSurface::Frame(workspace),
-            &residual.range(),
-            &residual.blocks,
-            &residual.coeffs,
-            self.qindex,
-            true,
-            self.sequence.transform_quant_entropy.enable_inter_ddt && !use_intrabc,
-            self.bit_depth,
-        )
+        let use_ddt = self.sequence.transform_quant_entropy.enable_inter_ddt && !use_intrabc;
+        samples.add_inter_residual(&residual.blocks, &residual.coeffs, self.qindex, use_ddt)
     }
 
     /// Publishes a coded inter leaf: its flags, then its § 7.12 resolution.
     /// Returns the motion vectors the decoder resolves.
     pub(crate) fn publish(
         &mut self,
-        backend: splot_core::simd::SimdBackend,
         frontier: &DecodeBlockFrontier,
         motion: EncoderMotion,
         skip: bool,
-        workspace: &mut CurrentFrameWorkspace<u16>,
+        samples: &mut TileSamples,
     ) -> Result<[MotionVector; 2]> {
         self.last_resolved = None;
         self.clear_leaf_caches();
@@ -1096,45 +1019,31 @@ impl EncoderInterTile {
         if is_tip(motion) {
             let placed = self.placed(frontier, &syntax, parsed, &resolved);
             let mut records = core::mem::take(&mut self.tip_records);
-            let derived = self.tip_motion(backend, &placed, workspace, &mut records, false);
+            let derived = self.tip_motion(&placed, samples, &mut records, false);
             self.tip_records = records;
             derived?;
-        } else if let Some(compound) = refined {
-            let refine = (
-                compound.use_refinemv,
-                compound.refinemv_switchable,
-                compound.use_optflow,
-            );
+        } else if refined.is_some() || wedge {
             let placed = self.placed(frontier, &syntax, parsed, &resolved);
-            if refine.0 || placed.block.optflow_distances.is_some() {
-                let mut units = core::mem::take(&mut self.refined);
-                let derived = self
-                    .predict_refined(backend, &placed, refine, workspace, &mut units, false)
-                    .and_then(|()| self.append_compound_records(backend, &placed, Some(&units)));
-                self.refined = units;
-                derived?;
-            }
-        } else if wedge {
-            let placed = self.placed(frontier, &syntax, parsed, &resolved);
-            self.append_compound_records(backend, &placed, None)?;
+            let units = if let Some(compound) = refined {
+                if !compound.use_refinemv && placed.block.optflow_distances.is_none() {
+                    return Ok(resolved.mv);
+                }
+                let flags = (compound.use_refinemv, compound.refinemv_switchable);
+                let lists = (&self.ref_frame_idx[..], &self.ref_facts);
+                samples.predict_refined(&placed, lists, flags, &mut self.refined, false)?;
+                Some(&self.refined)
+            } else {
+                None
+            };
+            compound_path::append_temporal_motion(
+                samples.backend,
+                &mut self.tip_records,
+                &self.ref_facts,
+                &placed,
+                units,
+            )?;
         }
         Ok(resolved.mv)
-    }
-
-    /// Appends the § 7.22 temporal records of a refined or wedge compound block.
-    fn append_compound_records(
-        &mut self,
-        backend: splot_core::simd::SimdBackend,
-        placed: &PlacedInterBlock,
-        motion: Option<&mc::RefinedUnits>,
-    ) -> Result<()> {
-        compound_path::append_temporal_motion(
-            backend,
-            &mut self.tip_records,
-            &self.ref_facts,
-            placed,
-            motion,
-        )
     }
 
     /// Whether a TIP block of `n4w` by `n4h` 4x4 units predicts in units of
@@ -1143,120 +1052,30 @@ impl EncoderInterTile {
         tip::reference_uses_16x16_units(n4w, n4h, self.sequence.inter.enable_tip_refinemv)
     }
 
-    /// The decoder's refined motion of the compound block `placed` with
-    /// `(use_refinemv, refinemv_switchable, _)` into `units`; with `predict`,
-    /// also its prediction into `workspace`.
-    fn predict_refined(
-        &self,
-        backend: splot_core::simd::SimdBackend,
-        placed: &PlacedInterBlock,
-        flags: (bool, bool, bool),
-        workspace: &mut CurrentFrameWorkspace<u16>,
-        units: &mut mc::RefinedUnits,
-        predict: bool,
-    ) -> Result<()> {
-        self.predict_refined_with_refs(backend, placed, flags, workspace, units, predict, None)
-    }
-
-    #[allow(clippy::too_many_arguments, reason = "borrows the state in parts")]
-    fn predict_refined_with_refs(
-        &self,
-        backend: splot_core::simd::SimdBackend,
-        placed: &PlacedInterBlock,
-        (use_refinemv, switchable, _): (bool, bool, bool),
-        workspace: &mut CurrentFrameWorkspace<u16>,
-        units: &mut mc::RefinedUnits,
-        predict: bool,
-        cached_refs: Option<&RowReferences<'_, u16>>,
-    ) -> Result<()> {
-        let local_refs;
-        let row_refs = if let Some(refs) = cached_refs {
-            refs
-        } else {
-            local_refs = self.held_references(&placed.block);
-            &local_refs
-        };
-        CodecSample::predict_refined_inter_block(
-            backend,
-            &mut CurrentFrameSurface::Frame(workspace),
-            units,
-            placed,
-            (use_refinemv, switchable),
-            (&self.ref_frame_idx, row_refs),
-            &self.reference,
-            predict,
-        )
-    }
-
-    /// The planes of the references `block` predicts from.
-    #[inline]
-    pub(super) fn held_references(&self, block: &InterBlock) -> RowReferences<'_, u16> {
-        hold_row_references(
-            &self.reference,
-            (&self.ref_frame_idx, &self.ref_facts),
-            |list| list == block.ref_frame0 || Some(list) == block.ref_frame1,
-        )
-    }
-
     /// The decoder's § 7.11.3 TIP motion of `placed`, whose unit records it
     /// appends to `records`; with `predict`, also its prediction into
-    /// `workspace`.
+    /// `samples`.
     fn tip_motion(
         &mut self,
-        backend: splot_core::simd::SimdBackend,
         placed: &PlacedInterBlock,
-        workspace: &mut CurrentFrameWorkspace<u16>,
+        samples: &mut TileSamples,
         records: &mut Vec<TemporalMotionBlock>,
         predict: bool,
     ) -> Result<()> {
-        self.tip_motion_with_refs(backend, placed, workspace, records, predict, None)
-    }
-
-    fn tip_motion_with_refs(
-        &mut self,
-        backend: splot_core::simd::SimdBackend,
-        placed: &PlacedInterBlock,
-        workspace: &mut CurrentFrameWorkspace<u16>,
-        records: &mut Vec<TemporalMotionBlock>,
-        predict: bool,
-        cached_refs: Option<&RowReferences<'_, u16>>,
-    ) -> Result<()> {
-        let temporal = self
-            .temporal
-            .clone()
-            .ok_or(DecodeHeaderStateError::InvalidInterTemporalMotionState)?;
-        let mut sink = CurrentFrameSurface::Frame(workspace);
-        let local_refs;
-        let held = if let Some(refs) = cached_refs {
-            refs
-        } else {
-            local_refs = hold_row_references(
-                &self.reference,
-                (&self.ref_frame_idx, &self.ref_facts),
-                |_| true,
-            );
-            &local_refs
+        let (Some(temporal), Some(pair)) = (self.temporal.as_deref(), self.tip_ref_pair) else {
+            return Err(DecodeHeaderStateError::InvalidInterTemporalMotionState.into());
         };
-        let frame = tip::TipFramePlan::new(
-            sink.info(),
-            &temporal,
+        let plan = tip::TipFramePlan::new(
+            samples.info(),
+            temporal,
             &self.sequence,
             &self.core,
             &self.ref_frame_idx,
-            &self.reference,
+            samples.reference_metadata(),
         )?;
-        let references = frame.row_references((&self.ref_frame_idx, held), &self.reference)?;
-        CodecSample::predict_tip_block(
-            backend,
-            &mut sink,
-            &mut self.tip_scratch,
-            records,
-            placed,
-            &frame,
-            &temporal,
-            references,
-            predict,
-        )
+        let lists = (&self.ref_frame_idx[..], &self.ref_facts);
+        let output = (&mut self.tip_scratch, records);
+        samples.predict_tip(placed, lists, (&plan, temporal, pair), output, predict)
     }
 
     /// The decoder's § 7.12 motion of `syntax`, not published.
@@ -1333,7 +1152,7 @@ impl EncoderInterTile {
             OrderHintMvContext::new(
                 self.current_order_hint,
                 &self.order_hints,
-                restricted_reference_mask(&self.ref_frame_idx, &self.reference.header_state),
+                self.restricted_refs,
             ),
             self.drl_reorder,
             self.max_drl_bits_minus_1,
@@ -1523,39 +1342,9 @@ impl EncoderInterTile {
         }
     }
 
-    /// Calls `read` with the plane view and the § 7.11.3.3 parameters that
-    /// predict the luma rectangle `(x, y, w, h)` from `ref_frame` with `mv`
-    /// and `filter`.
-    pub(crate) fn with_luma_subpel<R>(
-        &self,
-        ref_frame: i8,
-        rect: (usize, usize, usize, usize),
-        (mv, filter): (MotionVector, ReconInterpolationFilter),
-        read: impl FnOnce(&splot_recon::PlaneSlice<'_, u16>, &splot_recon::SubpelPredictParams) -> R,
-    ) -> Result<R> {
-        let slot = self
-            .ref_frame_idx
-            .get(usize::try_from(ref_frame).unwrap_or(usize::MAX))
-            .copied()
-            .ok_or(DecodeHeaderStateError::InvalidInterReferenceMap)?;
-        let held = hold_reference_slot(&self.reference, slot)?;
-        let scalings = self
-            .ref_facts
-            .scalings(ref_frame)
-            .ok_or(DecodeHeaderStateError::InvalidInterReferenceMap)?;
-        let planes = held.samples(scalings);
-        let (view, _, params) = mc::plane_prediction(
-            self.frame_info()?,
-            &planes,
-            ReconPlaneId::Y,
-            mc::McBlockRect::from_luma_rect(rect.0, rect.1, rect.2, rect.3),
-            mv,
-            filter,
-            0,
-            0,
-            ByteOffset::new(0),
-        )?;
-        Ok(read(view, &params))
+    /// The references of the frame, as [`TileSamples`] reads them.
+    pub(crate) fn lists(&self) -> Lists<'_> {
+        (&self.ref_frame_idx, &self.ref_facts)
     }
 
     /// Records the deblocking and restoration facts of a coded inter leaf.
@@ -1622,31 +1411,6 @@ impl EncoderInterTile {
             n4h,
             block_chroma_subsampling(self.chroma),
         )
-    }
-
-    fn frame_info(&self) -> Result<splot_recon::DecodedFrameInfo> {
-        let size = self
-            .core
-            .frame_size
-            .ok_or(DecodeHeaderStateError::InvalidBlockGeometry)?;
-        let (width, height) = (size.width as usize, size.height as usize);
-        let info = splot_recon::PlaneSize::new(width, height)
-            .and_then(|plane| {
-                splot_recon::DecodedFrameInfo::new(
-                    splot_recon::OutputIndex::new(0),
-                    self.bit_depth,
-                    splot_recon::PixelFormat::from_av2_chroma_format_idc(self.chroma.get())?,
-                    plane,
-                    splot_recon::PlaneRect::new(0, 0, width, height)?,
-                )
-            })
-            .and_then(|info| {
-                info.with_storage_luma_size(splot_recon::PlaneSize::new(
-                    self.mi_cols * 4,
-                    self.mi_rows * 4,
-                )?)
-            })?;
-        Ok(info)
     }
 
     fn block(
@@ -1897,30 +1661,21 @@ const fn block_size4(frontier: &DecodeBlockFrontier) -> (usize, usize) {
     )
 }
 
-/// `(use_refinemv, refinemv_switchable, use_optflow)` of `motion`.
-fn refinemv_flags(motion: &InterMotionSyntax) -> (bool, bool, bool) {
+/// `(use_refinemv, refinemv_switchable)` of `motion`.
+fn refinemv_flags(motion: &InterMotionSyntax) -> (bool, bool) {
     match motion {
-        InterMotionSyntax::Compound(compound) => (
-            compound.use_refinemv,
-            compound.refinemv_switchable,
-            compound.use_optflow,
-        ),
-        _ => (false, false, false),
+        InterMotionSyntax::Compound(compound) => {
+            (compound.use_refinemv, compound.refinemv_switchable)
+        }
+        _ => (false, false),
     }
 }
 
 impl EncoderInterTile {
     /// `skip_segment_ref` (§ 5.20.7.10): the reference list index inferred by a
     /// `SEG_LVL_SKIP` or `SEG_LVL_GLOBALMV` block.
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn skip_segment_ref(&self) -> usize {
-        usize::try_from(skip_segment_reference(
-            self.current_order_hint,
-            &self.ref_frame_idx,
-            &self.reference.header_state,
-        ))
-        .unwrap_or(0)
+    pub(crate) const fn skip_segment_ref(&self) -> usize {
+        self.skip_segment_ref
     }
 
     /// The `TipMode` CDF selector read by § 5.20.7.10 `read_ref_frames()` when
@@ -1943,13 +1698,13 @@ impl EncoderInterTile {
 }
 
 /// `(list_ref_idx, slot)` of the `skip_segment_ref` (§ 5.20.7.10) of inter
-/// frame `core` against `state`, or `None` when `core` has no inter reference
+/// frame `core` against `reference`, or `None` when `core` has no inter reference
 /// list.
 #[cold]
 #[inline(never)]
 pub(crate) fn encoder_skip_segment_ref(
     core: &FrameHeaderCore,
-    state: &InterReferenceState<u16>,
+    reference: &ReferenceMetadata,
 ) -> Option<(usize, u32)> {
     let inter = core.inter.as_ref()?;
     if inter.ref_frame_idx.is_empty() {
@@ -1959,7 +1714,7 @@ pub(crate) fn encoder_skip_segment_ref(
     let list_idx = usize::try_from(skip_segment_reference(
         current,
         &inter.ref_frame_idx,
-        &state.header_state,
+        &reference.header_state,
     ))
     .ok()?;
     let &slot = inter.ref_frame_idx.get(list_idx)?;
