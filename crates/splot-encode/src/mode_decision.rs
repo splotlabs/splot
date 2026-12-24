@@ -1793,7 +1793,8 @@ pub(crate) fn two_pass_partition(
     }
     let mut first_pass = coder.trial_scratch.first_pass.take();
     let presets = (preset, coder.context);
-    let tree = crate::fast_md::ScreenTree::search(&mut first_pass, syntax, coder, presets, root)?;
+    let tree =
+        crate::fast_md::ScreenTree::search(&mut first_pass, syntax, coder, presets, root, motion)?;
     let (luma, stride, ..) = coder.source.luma();
     let levels = root.dimensions().ok().filter(|_| tree.is_none());
     let levels = select_first_pass_levels(
