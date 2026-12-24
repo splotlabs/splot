@@ -510,7 +510,12 @@ fn diff_masks<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T]) {
             || fingerprint(sample_words(source, prediction).chain(out())),
         );
         pair!(case, "encoder-diff-mask", out, |kernel, dst| {
-            kernel.diff_mask(black_box(source), black_box(prediction), shift, dst);
+            kernel.diff_mask(
+                black_box(source),
+                black_box(prediction),
+                shift,
+                &mut dst[..len],
+            );
         });
     }
 }
