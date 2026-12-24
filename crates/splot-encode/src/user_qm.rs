@@ -168,9 +168,8 @@ pub(crate) fn frame_qm_level(
     )
 }
 
-/// Encodes the QM OBU for `plan` when user QM or extended per-segment QM is
-/// active (§ 5.13, § 7.3.8.9) and `plan` triggers `reset_qm()` (key frame,
-/// RAS frame, or restricted SWITCH frame per § 5.18.2 / § 6.12).
+/// Declares active matrices before a key frame, RAS frame or restricted
+/// SWITCH resets the available levels (§ 5.13, § 7.3.8.9).
 pub(crate) fn obu_for_frame(
     user_qm: Option<&UserQmConfig>,
     preset: &PresetParams,
@@ -188,7 +187,7 @@ pub(crate) fn obu_for_frame(
     };
     if let Some(qm) = user_qm {
         qm.encode_obu(chroma, scope)
-    } else if preset.segmentation == 2 && preset.quant_matrices > 0 {
+    } else if preset.quant_matrices > 0 {
         let obu = QuantizerMatrixObu::new(0, !chroma.is_monochrome(), Vec::new());
         encode_quantizer_matrix_obu(chroma, scope, &obu)
             .map_err(coding("default quantizer matrix OBU"))
