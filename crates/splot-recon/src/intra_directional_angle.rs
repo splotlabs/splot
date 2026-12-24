@@ -466,13 +466,13 @@ fn validate_middle_idif_edges<T: ReconSample>(
     Ok([left, above])
 }
 
-fn copy_diagonal<T: Copy>(size: IntraRectBlockSize, edge: &[T], output: &mut [T], stride: usize) {
-    for (row, window) in output
-        .chunks_mut(stride)
-        .take(size.height())
-        .zip(edge.windows(size.width()))
-    {
-        row[..size.width()].copy_from_slice(window); // splot-copy-ok: publish the projected D45 edge
+fn copy_diagonal<'a, T: Copy + 'a>(
+    windows: impl Iterator<Item = &'a [T]>,
+    output: &mut [T],
+    stride: usize,
+) {
+    for (row, window) in output.chunks_mut(stride).zip(windows) {
+        row[..window.len()].copy_from_slice(window); // splot-copy-ok: publish a projected diagonal
     }
 }
 
@@ -492,7 +492,8 @@ fn dispatch_one_sided<T: ReconSample>(
             lines::LineFilter::Bilinear => 1,
             lines::LineFilter::Idif => 3 + mrl_index,
         };
-        copy_diagonal(size, &edge[first..], output, stride_samples);
+        let windows = edge[first..].windows(size.width()).take(size.height());
+        copy_diagonal(windows, output, stride_samples);
         return Ok(());
     }
     if let (Some(edge), Some(output)) = (T::u8_slice(edge), T::u8_slice_mut(output)) {
@@ -688,42 +689,10 @@ fn write_middle_lines<P: lines::LineSample>(
         filter,
         mrl_index,
         [&padded_left, &padded_above],
-        [front; 2],
+        front,
         output,
         stride_samples,
     )
-}
-
-fn for_each_middle_left_run(
-    left_runs: &[u8],
-    dy: i32,
-    mrl_index: usize,
-    mut write: impl FnMut(usize, usize, usize, i32) -> Result<()>,
-) -> Result<()> {
-    let columns = usize::from(left_runs.iter().copied().max().unwrap_or(0));
-    for column in 0..columns {
-        let mut row = 0;
-        while row < left_runs.len() {
-            let first = row;
-            while left_runs
-                .get(row)
-                .is_some_and(|&run| usize::from(run) > column)
-            {
-                row += 1;
-            }
-            if row == first {
-                row += 1;
-                continue;
-            }
-            write(
-                column,
-                first,
-                row - first,
-                first as i32 * 64 - (column + 1 + mrl_index) as i32 * dy,
-            )?;
-        }
-    }
-    Ok(())
 }
 
 fn directional_shift(idx: i32) -> u16 {

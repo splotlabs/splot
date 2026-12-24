@@ -35,6 +35,11 @@ pub(super) fn fill_edge(len: usize, max: u16, kind: usize, seed: &mut u64) -> Ve
 fn check_rows<T: ReconSample>(out: &[T], want: &[u16], bw: usize, bh: usize, st: usize) {
     for row in 0..bh {
         assert!(
+            out[row * st + bw..(row + 1) * st]
+                .iter()
+                .all(|v| v.to_u16() == 0)
+        );
+        assert!(
             out[row * st..row * st + bw]
                 .iter()
                 .map(|sv| sv.to_u16())
@@ -46,25 +51,12 @@ fn check_rows<T: ReconSample>(out: &[T], want: &[u16], bw: usize, bh: usize, st:
 #[test]
 fn one_sided_and_middle_bilinear_and_idif_match_oracle() {
     let (be, mut seed) = (crate::test_backend(), 0x9e37_79b9_7f4a_7c15u64);
-    let shapes = [
-        (2, 2),
-        (2, 3),
-        (3, 2),
-        (3, 3),
-        (2, 4),
-        (4, 2),
-        (4, 4),
-        (5, 4),
-        (6, 4),
-        (3, 5),
-        (4, 6),
-        (5, 5),
-        (6, 6),
-    ];
+    let bytes = |samples: &[u16]| samples.iter().map(|&v| v as u8).collect::<Vec<_>>();
+    let shapes = || (2..=6).flat_map(|w| (2..=6).map(move |h| (w, h)));
     for (case, (ang, (lw, lh))) in (3..90)
         .chain(181..=267)
         .filter_map(|pa| IntraDirectionalAngle::try_from_p_angle(pa).ok())
-        .flat_map(|ang| shapes.map(|shape| (ang, shape)))
+        .flat_map(|ang| shapes().map(move |shape| (ang, shape)))
         .enumerate()
     {
         let sz = rect(lw, lh);
@@ -81,8 +73,7 @@ fn one_sided_and_middle_bilinear_and_idif_match_oracle() {
             one_p(be, bd, sz, ang, mk_e, &mut out, st).unwrap();
             check_rows(&out, &want, bw, bh, st);
             if bd == B8 {
-                let (e8, mut o8): (Vec<u8>, _) =
-                    (edge.iter().map(|&v| v as u8).collect(), vec![0u8; st * bh]);
+                let (e8, mut o8) = (bytes(&edge), vec![0u8; st * bh]);
                 let mk8 = if ang.uses_above_edge() {
                     OneE::above(&e8)
                 } else {
@@ -116,7 +107,7 @@ fn one_sided_and_middle_bilinear_and_idif_match_oracle() {
     }
     for (case, (ang, (lw, lh))) in (91..180)
         .filter_map(|pa| IntraMiddleDirectionalAngle::try_from_p_angle(pa).ok())
-        .flat_map(|ang| shapes.map(|shape| (ang, shape)))
+        .flat_map(|ang| shapes().map(move |shape| (ang, shape)))
         .enumerate()
     {
         let sz = rect(lw, lh);
@@ -134,11 +125,7 @@ fn one_sided_and_middle_bilinear_and_idif_match_oracle() {
             mid_p(be, bd, sz, ang, MidE::both(&lt, &ab), &mut out, st).unwrap();
             check_rows(&out, &want, bw, bh, st);
             if bd == B8 {
-                let (l8, a8, mut o8): (Vec<u8>, Vec<u8>, _) = (
-                    lt.iter().map(|&v| v as u8).collect(),
-                    ab.iter().map(|&v| v as u8).collect(),
-                    vec![0u8; st * bh],
-                );
+                let (l8, a8, mut o8) = (bytes(&lt), bytes(&ab), vec![0u8; st * bh]);
                 mid_p(be, bd, sz, ang, MidE::both(&l8, &a8), &mut o8, st).unwrap();
                 check_rows(&o8, &want, bw, bh, st);
             }
@@ -151,13 +138,13 @@ fn one_sided_and_middle_bilinear_and_idif_match_oracle() {
                     fill_edge(bw + mrl + 4, max, (kind + mrl + 1) % 4, &mut seed),
                 );
                 mid_idif(be, bd, sz, ang, MidIe::both(&il, &ia), mrl, &mut out, st).unwrap();
-                check_rows(
-                    &out,
-                    &middle_oracle(bd, sz, ang, &il, &ia, true, mrl),
-                    bw,
-                    bh,
-                    st,
-                );
+                let want = middle_oracle(bd, sz, ang, &il, &ia, true, mrl);
+                check_rows(&out, &want, bw, bh, st);
+                if bd == B8 {
+                    let (l8, a8, mut o8) = (bytes(&il), bytes(&ia), vec![0u8; st * bh]);
+                    mid_idif(be, bd, sz, ang, MidIe::both(&l8, &a8), mrl, &mut o8, st).unwrap();
+                    check_rows(&o8, &want, bw, bh, st);
+                }
             }
         }
     }

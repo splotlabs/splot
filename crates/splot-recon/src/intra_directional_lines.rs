@@ -3,16 +3,13 @@
 
 //! § 7.13.2.8 directional prediction over `u8` and `u16` edges.
 
-use fearless_simd::{
-    Bytes as _, Simd, SimdBase, i16x16, i32x8, u8x16, u16x8, u16x16, u32x4, u32x8,
-};
+use fearless_simd::{Bytes as _, Simd, SimdBase, i16x16, i32x8, u8x16, u16x8, u16x16, u32x4};
 #[cfg(target_arch = "x86_64")]
 use fearless_simd::{SimdFrom, u8x32};
 use splot_core::simd::SimdBackend;
 
 use super::{
     DR_INTERP_FILTER, DirectionalAngleBranch, IntraMiddleDirectionalAngle, directional_shift,
-    for_each_middle_left_run,
 };
 use crate::intra_dc_math::IntraLaneSample;
 use crate::{IntraRectBlockSize, ReconError, Result};
@@ -52,41 +49,37 @@ static TAPS: [[[i8; 4]; 32]; 2] = {
 };
 
 #[inline]
-fn select_left_simd<S: Simd, P: LineSample>(
+fn small_lanes<S: Simd, P: LineSample>(
     simd: S,
-    left: &[P; 16],
-    above: &[P; 16],
-    runs: &[u16; 16],
-    along: &[u16; 16],
-) -> [P; 16] {
-    let mut values = [P::default(); 16];
-    let pick = simd.simd_lt_u16x16(
-        u16x16::from_slice(simd, along),
-        u16x16::from_slice(simd, runs),
-    );
-    let chosen = simd.select_u16x16(pick, P::load16(simd, left), P::load16(simd, above));
-    P::store16(simd, chosen, &mut values);
-    values
-}
-
-#[inline]
-fn small_lanes_u8_simd<S: Simd>(simd: S, lanes: &SmallLanes<u8>) -> [u8; 16] {
+    lanes: &SmallLanes<P>,
+    filter: LineFilter,
+    max: u16,
+) -> u16x16<S> {
     splot_core::in_scope!(simd, {
-        let tap = |t: usize| {
-            splot_core::in_scope!(simd, {
-                let (low, high) = simd.widen_u8x16(u8x16::from_slice(simd, &lanes.taps[t][..16]));
-                simd.combine_u16x8(low, high) * u16x16::from_slice(simd, &lanes.weights[t][..16])
-            })
-        };
-        let sum = tap(0) + tap(1) + tap(2) + tap(3) + (LINE_BIAS * 128 + 64);
-        let values = simd
-            .saturating_sub_u16x16(sum >> 7, u16x16::splat(simd, LINE_BIAS))
-            .min(255);
-        let (low, high) = simd.split_u16x16(values);
-        simd.relaxed_narrow_u16x8(low, high).into()
+        let load = |t: usize| P::load16(simd, &lanes.taps[t]);
+        let weight = |t: usize| u16x16::load_array_ref(simd, &lanes.weights[t]);
+        if filter == LineFilter::Bilinear {
+            (load(1) * (weight(1) >> 2) + load(2) * (weight(2) >> 2) + 16) >> 5
+        } else if P::MAX_VALUE == 255 {
+            let tap = |k| load(k) * weight(k);
+            let sum = tap(0) + tap(1) + tap(2) + tap(3) + (LINE_BIAS * 128 + 64);
+            simd.saturating_sub_u16x16(sum >> 7, u16x16::splat(simd, LINE_BIAS))
+                .min(255)
+        } else {
+            let dot = |a, b| {
+                let (lo, hi) = simd.interleave_u16x16(load(a), load(b));
+                let (wl, wh) = simd.interleave_u16x16(weight(a), weight(b));
+                [
+                    simd.pairwise_dot_product_i16x16(lo.bitcast(), wl.bitcast()),
+                    simd.pairwise_dot_product_i16x16(hi.bitcast(), wh.bitcast()),
+                ]
+            };
+            let (x, y) = (dot(0, 1), dot(2, 3));
+            let half = |i: usize| ((x[i] + y[i] + 64) >> 7).max(0).min(i32::from(max));
+            simd.narrow_i32x8(half(0), half(1)).bitcast()
+        }
     })
 }
-
 #[cfg(target_arch = "x86_64")]
 #[inline]
 fn pack_avx2_taps([a, b, c, d]: [i8; 4]) -> [i16; 2] {
@@ -138,13 +131,6 @@ pub(super) trait LineSample: IntraLaneSample + Default {
 
     fn copy(window: &[Self], out: &mut [Self]);
 
-    fn small_lanes<S: Simd>(
-        simd: S,
-        lanes: &SmallLanes<Self>,
-        filter: LineFilter,
-        max: u16,
-    ) -> [Self; 16];
-
     fn transpose<S: Simd>(
         simd: S,
         backend: SimdBackend,
@@ -157,17 +143,6 @@ pub(super) trait LineSample: IntraLaneSample + Default {
 }
 
 impl LineSample for u8 {
-    #[inline]
-    fn small_lanes<S: Simd>(
-        simd: S,
-        lanes: &SmallLanes<u8>,
-        _filter: LineFilter,
-        _max: u16,
-    ) -> [u8; 16] {
-        small_lanes_u8_simd(simd, lanes)
-    }
-
-    #[inline(always)]
     fn filter<S: Simd>(
         simd: S,
         #[cfg(target_arch = "x86_64")] avx2: Option<fearless_simd::Avx2>,
@@ -293,17 +268,6 @@ impl LineSample for u8 {
 }
 
 impl LineSample for u16 {
-    #[inline]
-    fn small_lanes<S: Simd>(
-        simd: S,
-        lanes: &SmallLanes<u16>,
-        filter: LineFilter,
-        max: u16,
-    ) -> [u16; 16] {
-        small_lanes_u16(simd, lanes, filter, max)
-    }
-
-    #[inline(always)]
     fn filter<S: Simd>(
         simd: S,
         #[cfg(target_arch = "x86_64")] _avx2: Option<fearless_simd::Avx2>,
@@ -587,71 +551,6 @@ fn line_lanes_u16<S: Simd>(simd: S, window: &[u16], taps: [i8; 4], max: u16, out
             },
         );
     });
-}
-
-#[inline]
-fn small_lanes_u16<S: Simd>(
-    simd: S,
-    lanes: &SmallLanes<u16>,
-    filter: LineFilter,
-    max: u16,
-) -> [u16; 16] {
-    splot_core::in_scope!(simd, {
-        let load = {
-            #[inline(always)]
-            |t: usize| u16x16::from_slice(simd, &lanes.taps[t][..16])
-        };
-        let weight = {
-            #[inline(always)]
-            |t: usize| u16x16::from_slice(simd, &lanes.weights[t][..16])
-        };
-        let values = if filter == LineFilter::Bilinear {
-            (load(1) * (weight(1) >> 2) + load(2) * (weight(2) >> 2) + 16) >> 5
-        } else {
-            let zip = {
-                #[inline(always)]
-                |x: u16x16<S>, y: u16x16<S>| {
-                    let ((x0, x1), (y0, y1)) = (simd.split_u16x16(x), simd.split_u16x16(y));
-                    [
-                        simd.combine_u16x8(simd.zip_low_u16x8(x0, y0), simd.zip_high_u16x8(x0, y0)),
-                        simd.combine_u16x8(simd.zip_low_u16x8(x1, y1), simd.zip_high_u16x8(x1, y1)),
-                    ]
-                }
-            };
-            let madd = {
-                #[inline(always)]
-                |a: usize, b: usize| {
-                    let (samples, weights) = (zip(load(a), load(b)), zip(weight(a), weight(b)));
-                    let half = {
-                        #[inline(always)]
-                        |half: usize| {
-                            simd.pairwise_dot_product_i16x16(
-                                samples[half].bitcast::<i16x16<S>>(),
-                                weights[half].bitcast::<i16x16<S>>(),
-                            )
-                        }
-                    };
-                    [half(0), half(1)]
-                }
-            };
-            let (near, far) = (madd(0, 1), madd(2, 3));
-            let max = i32::from(max);
-            let narrow = {
-                #[inline(always)]
-                |half: usize| {
-                    let values: u32x8<S> = ((near[half] + far[half] + 64) >> 7)
-                        .max(0)
-                        .min(max)
-                        .bitcast();
-                    let (a, b) = simd.split_u32x8(values);
-                    simd.relaxed_narrow_u32x4(a, b)
-                }
-            };
-            let [low, high] = [narrow(0), narrow(1)];
-            simd.combine_u16x8(low, high)
-        };
-        values.into()
-    })
 }
 
 #[inline]
@@ -1077,11 +976,14 @@ fearless_simd::kernel!(
     }
 );
 
-const SMALL_PADDED_LEN: usize = 48;
+/// Prepend space for the skipped prefix of a projected row or column.
+/// Each line then fills its own SIMD lanes, including the masked prefix.
+const SMALL_PREFIX: usize = 16;
+const SMALL_PADDED_LEN: usize = SMALL_PREFIX + 48;
 
-pub(super) struct SmallLanes<P> {
-    taps: [[P; 32]; 4],
-    weights: [[u16; 32]; 4],
+struct SmallLanes<P> {
+    taps: [[P; 16]; 4],
+    weights: [[u16; 16]; 4],
 }
 
 fn small_padded<P: Copy + Default>(
@@ -1089,32 +991,16 @@ fn small_padded<P: Copy + Default>(
     front: usize,
     fill: P,
 ) -> Result<[P; SMALL_PADDED_LEN]> {
-    fn copy<P: Copy, const W: usize>(to: &mut [P], from: &[P]) {
-        let len = from.len();
-        for at in (0..len - W).step_by(W).chain([len - W]) {
-            if let (Some(to), Some(from)) = (
-                to.get_mut(at..).and_then(<[P]>::first_chunk_mut::<W>),
-                from.get(at..).and_then(<[P]>::first_chunk::<W>),
-            ) {
-                *to = *from;
-            }
-        }
-    }
     let mut padded = [fill; SMALL_PADDED_LEN];
-    padded[0] = P::default();
+    padded[SMALL_PREFIX] = P::default();
+    let front = front + SMALL_PREFIX;
     let to = padded
         .get_mut(front..front + edge.len())
         .filter(|_| front + edge.len() + 11 <= SMALL_PADDED_LEN)
         .ok_or(ReconError::ArithmeticOverflow {
             context: "small directional block edge",
         })?;
-    match edge.len() {
-        0 => {}
-        1 => to[0] = edge[0],
-        2..=3 => copy::<P, 2>(to, edge),
-        4..=7 => copy::<P, 4>(to, edge),
-        _ => copy::<P, 8>(to, edge),
-    }
+    to.copy_from_slice(edge); // splot-copy-ok: padded directional edge
     Ok(padded)
 }
 
@@ -1143,6 +1029,16 @@ pub(super) fn write_middle_small<P: LineSample>(
         small_padded(left, edge_front, left_last)?,
         small_padded(above, edge_front, above_last)?,
     ];
+    if angle == IntraMiddleDirectionalAngle::D135 {
+        copy_d135(
+            backend,
+            size,
+            [&edges[0][SMALL_PREFIX..], &edges[1][SMALL_PREFIX..]],
+            output,
+            stride,
+        );
+        return Ok(());
+    }
     let request = MiddleRequest {
         angle,
         filter,
@@ -1175,32 +1071,37 @@ struct MiddleRequest {
 #[inline]
 fn put_line<P: Copy, const N: usize>(
     lanes: &mut SmallLanes<P>,
-    window: &[P],
+    window: &[P; 19],
     at: usize,
     taps: [u16; 4],
 ) {
-    for (t, &tap) in taps.iter().enumerate() {
-        if let (Some(to), Some(from)) = (
-            lanes.taps[t]
-                .get_mut(at..)
-                .and_then(<[P]>::first_chunk_mut::<N>),
-            window.get(t..).and_then(<[P]>::first_chunk::<N>),
-        ) {
-            *to = *from;
-        }
-        if let Some(to) = lanes.weights[t]
-            .get_mut(at..)
-            .and_then(<[u16]>::first_chunk_mut::<N>)
-        {
-            *to = [tap; N];
-        }
+    for (t, tap) in taps.into_iter().enumerate() {
+        lanes.taps[t][at..at + N].copy_from_slice(&window[t..t + N]); // splot-copy-ok: pack one tap for SIMD
+        lanes.weights[t][at..at + N].fill(tap);
     }
 }
 
-fn small_window<P>(edge: &[P; SMALL_PADDED_LEN], first: i32) -> Option<&[P; 19]> {
+/// The left edge supplies a suffix of each column. Its first row never
+/// decreases because the projection advances by a positive dx per row.
+#[inline]
+fn left_projection(dx: i32, dy: i32, mrl: i32) -> impl FnMut(usize) -> (usize, i32) {
+    let mut first = 0;
+    let mut projected = (1 + mrl) * dx;
+    move |column| {
+        let distance = column as i32 + 1 + mrl;
+        while projected <= distance * 64 {
+            first += 1;
+            projected += dx;
+        }
+        (first, first as i32 * 64 - distance * dy)
+    }
+}
+
+fn small_window<P>(edge: &[P; SMALL_PADDED_LEN], first: i32, skip: usize) -> Option<&[P; 19]> {
     usize::try_from(first)
         .ok()
-        .and_then(|first| edge.get(first..))
+        .filter(|&first| first <= SMALL_PADDED_LEN - SMALL_PREFIX - 19)
+        .and_then(|first| edge.get(SMALL_PREFIX + first - skip..))
         .and_then(<[P]>::first_chunk::<19>)
 }
 
@@ -1225,9 +1126,12 @@ fn middle_small<P: LineSample, const W: usize, const H: usize>(
     let branch = angle.branch();
     let (dx, dy) = (i32::from(branch.dx), i32::from(branch.dy));
     let taps = |idx: i32| {
-        filter
-            .taps(directional_shift(idx))
-            .map_or([0, 128, 0, 0], |taps| taps.map(|tap| i16::from(tap) as u16))
+        let shift = directional_shift(idx);
+        if filter == LineFilter::Idif {
+            DR_INTERP_FILTER[usize::from(shift)].map(|w| w as u16)
+        } else {
+            [0, 128 - 4 * shift, 4 * shift, 0]
+        }
     };
     let mut left_runs = [0usize; H];
     for (row, run) in left_runs.iter_mut().enumerate() {
@@ -1237,77 +1141,55 @@ fn middle_small<P: LineSample, const W: usize, const H: usize>(
             .min(W);
     }
     let mut lanes = SmallLanes {
-        taps: [[P::default(); 32]; 4],
-        weights: [[0u16; 32]; 4],
+        taps: [[P::default(); 16]; 4],
+        weights: [[0u16; 16]; 4],
     };
     splot_core::with_simd!(backend, simd => {
-        let mut above_values = [P::default(); 64];
-        for group in (0..H).step_by(16 / W.min(16)) {
+        let mut above_values = [u16x16::splat(simd, 0); 4];
+        for group in (0..H).step_by(16 / W) {
             for (row, &run) in left_runs.iter().enumerate().skip(group).take(16 / W) {
                 if run == W {
                     continue;
                 }
                 let above_idx = 64 * run as i32 - (row as i32 + 1 + mrl) * dx;
-                let from = small_window(above, (above_idx >> 6) + front).ok_or_else(overflow)?;
-                put_line::<P, W>(&mut lanes, from, (row - group) * W + run, taps(above_idx));
+                let from = small_window(above, (above_idx >> 6) + front, run)
+                    .ok_or_else(overflow)?;
+                put_line::<P, W>(&mut lanes, from, (row - group) * W, taps(above_idx));
             }
-            let values = P::small_lanes(simd, &lanes, filter, max);
-            if let Some(to) = above_values
-                .get_mut(group * W..)
-                .and_then(<[P]>::first_chunk_mut::<16>)
-            {
-                *to = values;
-            }
+            above_values[group * W / 16] = small_lanes(simd, &lanes, filter, max);
         }
-        let left_columns = left_runs.iter().copied().max().unwrap_or(0);
-        let mut columns = [P::default(); 64 + COLUMN_SLACK];
+        let left_columns = left_runs[H - 1];
+        let mut project = left_projection(dx, dy, mrl);
+        let mut columns = [u16x8::splat(simd, 0); 8];
         for group in (0..left_columns).step_by(16 / H) {
             for column in group..(group + 16 / H).min(left_columns) {
-                let first_row = left_runs.iter().position(|&run| run > column).unwrap_or(H);
-                let left_idx = 64 * first_row as i32 - (column as i32 + 1 + mrl) * dy;
-                let from = small_window(left, (left_idx >> 6) + front).ok_or_else(overflow)?;
+                let (first_row, left_idx) = project(column);
+                let from = small_window(left, (left_idx >> 6) + front, first_row)
+                    .ok_or_else(overflow)?;
                 put_line::<P, H>(
                     &mut lanes,
                     from,
-                    (column - group) * H + first_row,
+                    (column - group) * H,
                     taps(left_idx),
                 );
             }
-            let values = P::small_lanes(simd, &lanes, filter, max);
-            if let Some(to) = columns
-                .get_mut(group * H..)
-                .and_then(<[P]>::first_chunk_mut::<16>)
-            {
-                *to = values;
-            }
+            let at = group * H / 8;
+            let filtered = small_lanes(simd, &lanes, filter, max);
+            (columns[at], columns[at + 1]) = simd.split_u16x16(filtered);
         }
-        let mut left_values = [P::default(); 64];
-        if left_columns > 0 {
-            P::transpose(
-                simd,
-                backend.without_avx512(),
-                W,
-                H,
-                &columns,
-                &mut left_values,
-                W,
-            );
-        }
+        let rows = transpose_lanes(simd, columns, W * H / 16, W.trailing_zeros());
         let along: [u16; 16] = core::array::from_fn(|lane| (lane % W) as u16);
         for group in (0..W * H).step_by(16) {
             let runs: [u16; 16] =
                 core::array::from_fn(|lane| left_runs[((group + lane) / W).min(H - 1)] as u16);
-            let (Some(left), Some(above)) = (
-                left_values.get(group..).and_then(<[P]>::first_chunk::<16>),
-                above_values.get(group..).and_then(<[P]>::first_chunk::<16>),
-            ) else {
-                continue;
-            };
-            let values = if left_columns == 0 {
-                *above
-            } else {
-                select_left_simd(simd, left, above, &runs, &along)
-            };
+            let left = simd.combine_u16x8(rows[group / 8], rows[group / 8 + 1]);
+            let pick = simd.simd_lt_u16x16(
+                u16x16::load_array(simd, along),
+                u16x16::load_array(simd, runs),
+            );
+            let chosen = simd.select_u16x16(pick, left, above_values[group / 16]);
+            let mut values = [P::default(); 16];
+            P::store16(simd, chosen, &mut values);
             for row in 0..16 / W {
                 if let (Some(out), Some(from)) = (
                     output
@@ -1508,6 +1390,26 @@ fn transpose_tiles<S: Simd>(
     });
 }
 
+/// Each interleave moves the leading bit of the column-major index to
+/// the end. Moving all column bits leaves the samples in row-major order.
+#[inline]
+fn transpose_lanes<S: Simd>(
+    simd: S,
+    mut rows: [u16x8<S>; 8],
+    half: usize,
+    bits: u32,
+) -> [u16x8<S>; 8] {
+    for _ in 0..bits {
+        let mut next = rows;
+        for i in 0..half {
+            next[2 * i] = simd.zip_low_u16x8(rows[i], rows[i + half]);
+            next[2 * i + 1] = simd.zip_high_u16x8(rows[i], rows[i + half]);
+        }
+        rows = next;
+    }
+    rows
+}
+
 #[inline]
 fn transpose_tiles_u16<S: Simd>(
     simd: S,
@@ -1522,7 +1424,7 @@ fn transpose_tiles_u16<S: Simd>(
         let tile_rows = if height >= 8 { 8 } else { 4 };
         for c0 in (0..width).step_by(tile_width) {
             for r0 in (0..height).step_by(tile_rows) {
-                let mut rows: [u16x8<S>; 8] = splot_core::simd::lanes_from_fn(
+                let rows: [u16x8<S>; 8] = splot_core::simd::lanes_from_fn(
                     #[inline(always)]
                     |c| {
                         let at = (c0 + c) * height + r0;
@@ -1532,14 +1434,7 @@ fn transpose_tiles_u16<S: Simd>(
                         }
                     },
                 );
-                for _ in 0..3 {
-                    let mut next = rows;
-                    for i in 0..4 {
-                        next[2 * i] = simd.zip_low_u16x8(rows[i], rows[i + 4]);
-                        next[2 * i + 1] = simd.zip_high_u16x8(rows[i], rows[i + 4]);
-                    }
-                    rows = next;
-                }
+                let rows = transpose_lanes(simd, rows, 4, 3);
                 for (row, values) in rows.iter().enumerate().take(tile_rows) {
                     let lanes: [u16; 8] = (*values).into();
                     let out = output.get_mut((r0 + row) * stride + c0..);
@@ -1571,6 +1466,30 @@ fn with_columns<P: LineSample, R>(len: usize, write: impl FnOnce(&mut [P]) -> R)
     }
 }
 
+/// For D135 the two projections lie on integer samples. The diagonal is
+/// above[1] on both padded layouts, since the IDIF origin cancels the MRL.
+#[inline]
+fn copy_d135<P: LineSample>(
+    backend: SimdBackend,
+    size: IntraRectBlockSize,
+    [left, above]: [&[P]; 2],
+    output: &mut [P],
+    stride: usize,
+) {
+    let (w, h) = (size.width(), size.height());
+    let mut diagonal = [P::default(); 2 * MAX_SIDE];
+    let (dst, _) = diagonal[..MAX_SIDE].as_chunks_mut::<16>();
+    let (src, _) = left[2..].as_chunks::<16>();
+    splot_core::with_simd!(backend, simd => {
+        for (to, from) in dst.iter_mut().rev().zip(src).take(h.div_ceil(16)) {
+            P::store16(simd, P::load16(simd, from).reverse(), to);
+        }
+    });
+    diagonal[MAX_SIDE..MAX_SIDE + w].copy_from_slice(&above[1..=w]); // splot-copy-ok: join the two projected edges
+    let windows = diagonal[MAX_SIDE + 1 - h..MAX_SIDE + w].windows(w);
+    super::copy_diagonal(windows.rev(), output, stride);
+}
+
 fn middle_line(idx: i32, front: i32) -> Result<(usize, u16)> {
     let first =
         usize::try_from((idx >> 6) + front).map_err(|_| ReconError::ArithmeticOverflow {
@@ -1586,10 +1505,15 @@ pub(super) fn write_middle<P: LineSample>(
     filter: LineFilter,
     mrl_index: usize,
     [left, above]: [&PaddedEdge<P>; 2],
-    [left_front, above_front]: [i32; 2],
+    front: i32,
     output: &mut [P],
     stride: usize,
 ) -> Result<()> {
+    if angle == IntraMiddleDirectionalAngle::D135 {
+        let edges = [&left.samples[..], &above.samples[..]];
+        copy_d135(backend, size, edges, output, stride);
+        return Ok(());
+    }
     let branch = angle.branch();
     let (width, height) = (size.width(), size.height());
     #[cfg(target_arch = "x86_64")]
@@ -1612,50 +1536,30 @@ pub(super) fn write_middle<P: LineSample>(
                 out,
             )
         };
-        let above_idx = |row: usize| -((row + 1 + mrl_index) as i32) * i32::from(branch.dx);
-        let mut left_runs = [0u8; MAX_SIDE];
-        for (row, slot) in left_runs.iter_mut().enumerate().take(height) {
-            *slot = usize::try_from(-1 - mrl_index as i32 - (above_idx(row) >> 6))
-                .unwrap_or(0)
-                .min(width) as u8;
-        }
-        let left_runs = &left_runs[..height];
-        let left_columns = usize::from(left_runs.iter().copied().max().unwrap_or(0));
-        let dy = i32::from(branch.dy);
-        with_columns(left_columns * height, |columns| {
-            let mut write = |column: usize, first: usize, rows: usize, left_idx: i32| {
-                let line = middle_line(left_idx, left_front)?;
-                let start = column * height + first;
-                run(left, line, &mut columns[start..start + rows])
-            };
-            if left_runs.is_sorted() {
-                let mut first = 0;
+        let (dx, dy) = (i32::from(branch.dx), i32::from(branch.dy));
+        let above_idx = |row: usize| -((row + 1 + mrl_index) as i32) * dx;
+        let left_count = |row| {
+            (-1 - mrl_index as i32 - (above_idx(row) >> 6)).clamp(0, width as i32) as usize
+        };
+        let left_columns = left_count(height - 1);
+        if left_columns > 0 {
+            with_columns(left_columns * height, |columns| {
+                let mut project = left_projection(dx, dy, mrl_index as i32);
                 for column in 0..left_columns {
-                    while usize::from(left_runs[first]) <= column {
-                        first += 1;
-                    }
-                    let left_idx = first as i32 * 64 - (column + 1 + mrl_index) as i32 * dy;
-                    write(column, first, height - first, left_idx)?;
+                    let (first, index) = project(column);
+                    let line = middle_line(index, front)?;
+                    let start = column * height;
+                    run(left, line, &mut columns[start + first..start + height])?;
                 }
-            } else {
-                for_each_middle_left_run(left_runs, dy, mrl_index, write)?;
-            }
-            let tile_width = if width >= 8 { 8 } else { 4 };
-            P::transpose(
-                simd,
-                backend,
-                left_columns.next_multiple_of(tile_width).min(width),
-                height,
-                columns,
-                output,
-                stride,
-            );
-            Ok::<(), ReconError>(())
-        })?;
-        for (row, &left_run) in left_runs.iter().enumerate() {
-            let left_run = usize::from(left_run);
+                let span = left_columns.next_multiple_of(width.min(8));
+                P::transpose(simd, backend, span, height, columns, output, stride);
+                Ok::<(), ReconError>(())
+            })?;
+        }
+        for row in 0..height {
+            let left_run = left_count(row);
             if left_run < width {
-                let line = middle_line(above_idx(row) + 64 * left_run as i32, above_front)?;
+                let line = middle_line(above_idx(row) + 64 * left_run as i32, front)?;
                 let start = row * stride;
                 run(
                     above,
