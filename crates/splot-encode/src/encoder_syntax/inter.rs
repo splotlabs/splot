@@ -113,8 +113,9 @@ pub struct EncoderReferences {
     pub(super) frames: Vec<Option<SettledFrame>>,
     pub(super) state: References,
     pub(super) backend: splot_core::simd::SimdBackend,
-    /// The storage that the tiles of the coded frames leave for the next ones.
-    /// Tiles at one place share a pool, so a buffer touches the same pages.
+    /// The storage that tiles and frames leave for the next ones. A pool serves
+    /// the tiles at one place, so a buffer keeps the pages that it touches; the
+    /// first tile of a frame becomes the frame.
     pub(super) pools: [Arc<PlanePool>; TILE_POOLS],
 }
 

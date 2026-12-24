@@ -347,7 +347,7 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
         fn write_rect_with(&mut self, be: SimdBackend, pl: PlaneId, rc: PlaneRect, s: &[T], st: usize) -> Result<()> => CurrentFrameSurface::Frame(self).write_rect_with(be, pl, rc, s, st);
         "Writes a contiguous rectangular prediction block into `plane` using `backend`."
         fn write_rect_block_with(&mut self, be: SimdBackend, pl: PlaneId, x: usize, y: usize, sz: IntraRectBlockSize, s: &[T]) -> Result<()> => CurrentFrameSurface::Frame(self).write_rect_block_with(be, pl, x, y, sz, s);
-        "Freezes the workspace into an immutable decoded frame after a sample-range scan using `backend`." fn freeze(mut self, be: SimdBackend) -> Result<DecodedFrame<T>> => self.freeze_planes(Some(be), false);
+        "Freezes the workspace into an immutable decoded frame after a sample-range scan using `backend`. The storage of the frame returns to the pool of the workspace." fn freeze(mut self, be: SimdBackend) -> Result<DecodedFrame<T>> => self.freeze_planes(Some(be), false);
         "`Self::freeze` without the sample-range scan, for a decoder workspace." fn freeze_in_place_clamped(&mut self) -> Result<DecodedFrame<T>> => self.freeze_planes(None, false);
         "`Self::freeze_in_place_clamped` when `preextended` already populated padded borders." fn freeze_in_place_clamped_with_borders(&mut self, preextended: bool) -> Result<DecodedFrame<T>> => self.freeze_planes(None, preextended);
         "Borrows each present plane's raw padded backing parts for disjoint stripe publication."
@@ -453,14 +453,16 @@ impl<T: ReconSample> CurrentFrameWorkspace<T> {
         }
         let take = |pl: &mut CurrentFramePlane<T>| {
             let bnd = if pl.extend_borders { pl.border } else { 0 };
-            Plane::from_padded_checked_buf(
+            let mut plane = Plane::from_padded_checked_buf(
                 pl.storage_size,
                 pl.stride,
                 pl.visible_rect,
                 pl.coded_origin,
                 bnd,
                 pl.samples.take(),
-            )
+            );
+            plane.pool = pl.pool.clone().filter(|_| scan.is_some());
+            plane
         };
         let planes = FramePlanes::new(
             take(&mut self.y),

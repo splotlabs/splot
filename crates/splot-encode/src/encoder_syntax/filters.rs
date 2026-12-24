@@ -862,8 +862,7 @@ pub(crate) fn frame_workspace<T: ReconSample>(
     frame: &DecodedFrame<T>,
 ) -> Result<(splot_core::simd::SimdBackend, CurrentFrameWorkspace<T>)> {
     let backend = crate::simd_backend().ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
-    let mut workspace =
-        CurrentFrameWorkspace::new(frame.info(), T::default()).map_err(rule("workspace"))?;
+    let mut workspace = CurrentFrameWorkspace::new_like(frame).map_err(rule("workspace"))?;
     let whole = (0, 0, usize::MAX, usize::MAX);
     copy_luma_rect(backend, &mut workspace, &frame.as_frame_ref(), whole)?;
     Ok((backend, workspace))

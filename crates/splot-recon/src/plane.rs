@@ -5,14 +5,17 @@
 #![allow(clippy::missing_errors_doc, reason = "contexts named at return sites")]
 
 use crate::error::{len_err, ovf};
-use crate::{PlaneBuf, PlaneRect, PlaneRefRows, PlaneSize, PlaneSlice, ReconSample, Result};
+use crate::{
+    PlaneBuf, PlanePool, PlaneRect, PlaneRefRows, PlaneSize, PlaneSlice, ReconSample, Result,
+};
 use core::mem;
+use std::sync::Arc;
 
 /// Padded sample border allocated on all four sides of full decoded/reference planes.
 pub const PLANE_BORDER: usize = 16;
 
 /// Immutable owned decoded plane with explicit storage and visible geometry.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub struct Plane<T: ReconSample> {
     storage_size: PlaneSize,
     stride_samples: usize,
@@ -21,7 +24,24 @@ pub struct Plane<T: ReconSample> {
     coded_end: usize,
     border: u16,
     samples: PlaneBuf<T>,
+    /// Takes `samples` when this plane drops.
+    pub(crate) pool: Option<Arc<PlanePool>>,
 }
+impl<T: ReconSample> Drop for Plane<T> {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            pool.recycle(mem::take(&mut self.samples));
+        }
+    }
+}
+impl<T: ReconSample + PartialEq> PartialEq for Plane<T> {
+    fn eq(&self, other: &Self) -> bool {
+        let sizes = |p: &Self| (p.storage_size, p.visible_rect, p.stride_samples);
+        let place = |p: &Self| (p.coded_origin, p.coded_end, p.border);
+        (sizes(self), place(self), &self.samples) == (sizes(other), place(other), &other.samples)
+    }
+}
+impl<T: ReconSample + Eq> Eq for Plane<T> {}
 impl<T: ReconSample> Plane<T> {
     pub(crate) fn vacant() -> Self {
         Self::from_padded_checked_buf(
@@ -101,6 +121,7 @@ impl<T: ReconSample> Plane<T> {
             coded_end,
             border,
             samples,
+            pool: None,
         }
     }
     crate::pub_getters! {
@@ -115,7 +136,7 @@ impl<T: ReconSample> Plane<T> {
         "Returns the required backing sample count." const fn required_samples(&self) -> usize => self.samples.len();
         "Returns the backing allocation size in bytes for the sample type." const fn allocation_bytes(&self) -> usize => self.samples.len() * mem::size_of::<T>();
         "Returns the complete sample buffer starting at coded `(0, 0)`." fn samples(&self) -> &[T] => &self.samples[self.coded_origin..self.coded_end];
-        "Consumes the plane and returns the complete backing sample buffer." fn into_samples(self) -> PlaneBuf<T> => self.samples;
+        "Consumes the plane and returns the complete backing sample buffer." fn into_samples(mut self) -> PlaneBuf<T> => mem::take(&mut self.samples);
         "Iterates over visible decoded-output rows, excluding padding and stride." fn visible_rows(&self) -> PlaneRefRows<'_, T> => self.as_plane_ref().visible_rows();
         "Borrows this plane's storage as an immutable `PlaneSlice` without copying."
         fn as_plane_ref(&self) -> PlaneSlice<'_, T> => PlaneSlice::from_settled_parts(&self.samples[self.coded_origin..self.coded_end], &self.samples, self.coded_origin, self.stride_samples, self.storage_size, self.visible_rect, self.border);
