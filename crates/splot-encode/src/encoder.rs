@@ -1743,11 +1743,11 @@ fn row_setups(
         )
     };
     let natural = setup(normal)?;
-    let mut screen = normal.screen_detect.then(|| setup(screen)).transpose()?;
-    if let Some(screen) = &mut screen {
-        screen.lookahead.is_screen = true;
+    let mut screen_setup = normal.screen_detect.then(|| setup(screen)).transpose()?;
+    if let Some(setup) = &mut screen_setup {
+        setup.lookahead.set_screen(screen);
     }
-    Ok((natural, screen.map(Box::new)))
+    Ok((natural, screen_setup.map(Box::new)))
 }
 
 /// The coding-order planner of `config` with the preset `params`.
