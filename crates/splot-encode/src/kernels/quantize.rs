@@ -402,8 +402,25 @@ pub(crate) fn limited_energy(coeffs: &[i32], limit: f32) -> [f32; 2] {
     })
 }
 
+/// The count of nonzero levels and, with `ERROR`, the squared error.
 #[inline]
 fn quantize_kernel<S: Simd, const ERROR: bool, const DEQUANT: bool>(
+    simd: S,
+    quantizer: &Quantizer,
+    coeffs: &[i32],
+    levels: &mut [i32],
+    dequant: &mut [i32],
+) -> (usize, u64) {
+    if quantizer.weighted.is_some() {
+        quantize_chunks::<_, ERROR, DEQUANT, true>(simd, quantizer, coeffs, levels, dequant)
+    } else {
+        quantize_chunks::<_, ERROR, DEQUANT, false>(simd, quantizer, coeffs, levels, dequant)
+    }
+}
+
+/// [`quantize_kernel`] with or without a step for each coefficient.
+#[inline]
+fn quantize_chunks<S: Simd, const ERROR: bool, const DEQUANT: bool, const WEIGHTED: bool>(
     simd: S,
     quantizer: &Quantizer,
     coeffs: &[i32],
@@ -419,14 +436,10 @@ fn quantize_kernel<S: Simd, const ERROR: bool, const DEQUANT: bool>(
     let steps_at =
         |chunk: usize| StepLanes::new(simd, |i| quantizer.step(LANES * chunk + i), rounding);
     let rest = StepLanes::splat(simd, quantizer.ac, rounding);
-    let mut steps = if quantizer.weighted.is_some() {
-        steps_at(0)
-    } else {
-        rest.with_first(StepLanes::splat(simd, quantizer.dc, rounding))
-    };
+    let mut steps = rest.with_first(StepLanes::splat(simd, quantizer.dc, rounding));
     let limit = shared.limit;
     let mut nonzero = i32x8::splat(simd, 0);
-    let mut error = i64x4::splat(simd, 0);
+    let mut error = [i64x4::splat(simd, 0); 2];
     let mut quantize = {
         #[inline(always)]
         |steps: &StepLanes<S>,
@@ -434,50 +447,53 @@ fn quantize_kernel<S: Simd, const ERROR: bool, const DEQUANT: bool>(
          l: &mut [i32; LANES],
          d: Option<&mut [i32; LANES]>| {
             let c = i32x8::load_array_ref(simd, c);
-            let a = c.unsigned_abs().min(limit.cast_unsigned()).cast_signed();
-            let sign = c >> 31;
-            let (mut level, mut dq) = (i32x8::splat(simd, 0), i32x8::splat(simd, 0));
-            if !a.simd_lt(steps.zero_below).all_true() {
-                level = magnitudes(&shared, steps, a);
-                nonzero += level.min(1);
-                if DEQUANT {
-                    // The bound of a negative value is one higher.
-                    dq = ((level * steps.q2 + 4) >> shared.shift).min(limit - sign);
-                    dq = (dq ^ sign) - sign;
+            let a = c.unsigned_abs();
+            let mut add_error = {
+                #[inline(always)]
+                |e: i32x8<S>| {
+                    if ERROR {
+                        let (lo, hi) = e.widening_mul(e);
+                        error[0] += lo;
+                        error[1] += hi;
+                    }
                 }
-                level = (level ^ sign) - sign;
+            };
+            if a.simd_lt(steps.zero_below.cast_unsigned()).all_true() {
+                *l = [0; LANES];
+                if let Some(d) = d {
+                    *d = [0; LANES];
+                }
+                return add_error(c);
             }
-            level.store_array(l);
+            let sign = c >> 31;
+            let level = magnitudes(&shared, steps, a.min(limit.cast_unsigned()).cast_signed());
+            nonzero += level.min(1);
+            ((level ^ sign) - sign).store_array(l);
             if let Some(d) = d {
+                // The bound of a negative value is one higher.
+                let dq = ((level * steps.q2 + 4) >> shared.shift).min(limit - sign);
+                let dq = (dq ^ sign) - sign;
                 dq.store_array(d);
-            }
-            if ERROR {
                 // The two values have one sign, so the difference does not overflow.
-                let e = c - dq;
-                let (lo, hi) = e.widening_mul(e);
-                error += lo + hi;
+                add_error(c - dq);
             }
         }
     };
     let (c_chunks, c_tail) = coeffs.as_chunks();
     let (l_chunks, l_tail) = levels.as_chunks_mut();
     let (d_chunks, d_tail) = dequant.as_chunks_mut();
-    let advance = |steps: &mut StepLanes<S>, chunk: usize| {
-        if chunk > 0 {
-            *steps = if quantizer.weighted.is_some() {
-                steps_at(chunk)
-            } else {
-                rest
-            };
-        }
-    };
     for (i, (c, l)) in c_chunks.iter().zip(l_chunks).enumerate() {
-        advance(&mut steps, i);
+        if WEIGHTED {
+            steps = steps_at(i);
+        }
         quantize(&steps, c, l, DEQUANT.then(|| &mut d_chunks[i]));
+        steps = rest;
     }
     let n = c_tail.len();
     if n > 0 {
-        advance(&mut steps, c_chunks.len());
+        if WEIGHTED {
+            steps = steps_at(c_chunks.len());
+        }
         let (mut c, mut l, mut d) = ([0; LANES], [0; LANES], [0; LANES]);
         c[..n].copy_from_slice(c_tail);
         quantize(&steps, &c, &mut l, Some(&mut d));
@@ -486,7 +502,7 @@ fn quantize_kernel<S: Simd, const ERROR: bool, const DEQUANT: bool>(
     }
     (
         nonzero.reduce_sum() as usize,
-        error.reduce_sum().cast_unsigned(),
+        (error[0] + error[1]).reduce_sum().cast_unsigned(),
     )
 }
 
