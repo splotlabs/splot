@@ -77,7 +77,7 @@ use splot_recon::{ReconSample, SecondaryTransformLayout};
     reason = "keeps the load in the caller's target-feature scope"
 )]
 #[inline(always)]
-fn load_last16<S: Simd, T: ReconSample>(simd: S, row: &[T]) -> u16x16<S> {
+pub(crate) fn load_last16<S: Simd, T: ReconSample>(simd: S, row: &[T]) -> u16x16<S> {
     if let Some(words) = T::u16_slice(row) {
         return load_last_u16x16(simd, words);
     }
@@ -102,7 +102,7 @@ fn lanes32<S: Simd, T: ReconSample>(simd: S, group: &[T; 32]) -> u16x32<S> {
     reason = "a kernel calls it in its loop and its final group; out of line it loses the target features"
 )]
 #[inline(always)]
-fn load_as_u32<S: Simd, T: ReconSample>(simd: S, samples: &[T]) -> u32x8<S> {
+pub(crate) fn load_as_u32<S: Simd, T: ReconSample>(simd: S, samples: &[T]) -> u32x8<S> {
     let (lo, hi) = motion::load8(simd, samples).widen();
     lo.combine(hi)
 }
