@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 use splot_parallel::WorkerPool;
+use splot_recon::PlaneSize;
 
 use crate::config::Config;
 use crate::frame::SourceFrame;
@@ -192,7 +193,7 @@ impl Lookahead {
         };
         let intra = self.intra_costs(pyramid.level(self.shift as usize));
         let regions = if self.bawp {
-            region_sums(pyramid.level(2))
+            region_sums(pyramid.level(2), frame.plane_sizes()[0])
         } else {
             Vec::new()
         };
@@ -592,12 +593,11 @@ pub(crate) fn nearest(coded: &[u64], display: u64) -> impl Iterator<Item = u64> 
     past.into_iter().chain(future)
 }
 
-/// The luma sums of a grid of at most [`REGIONS`] regions per side of `plane`.
-fn region_sums(plane: &Plane) -> Vec<u32> {
-    let Some(view) = plane.visible() else {
-        return Vec::new();
-    };
-    let (width, height) = (view.width(), view.height());
+/// The luma sums of a grid of at most [`REGIONS`] regions per side of the
+/// quarter level `plane` of a `size` frame. The plane covers whole
+/// superblocks, but the sums leave out the copies of the frame edge.
+fn region_sums(plane: &Plane, size: PlaneSize) -> Vec<u32> {
+    let (width, height) = (size.width().div_ceil(4), size.height().div_ceil(4));
     let (cols, rows) = (width.min(REGIONS), height.min(REGIONS));
     let mut sums = vec![0; cols * rows];
     for y in 0..height {
@@ -697,11 +697,11 @@ pub(crate) mod tests {
         for ([pan, dim, object], bawp, expected) in [
             ([0, 0, 0], true, &all[..]),
             ([2, 0, 0], true, &all),
-            ([0, 0, 8], true, &all),
+            ([0, 0, 10], true, &all),
             ([2, 1, 0], true, &[0]),
             ([2, 1, 0], false, &[]),
         ] {
-            let mut config = Config::new(192, 128);
+            let mut config = Config::new(136, 72);
             for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
                 config.bit_depth = bit_depth;
                 let mut preset = *config.preset.params();
@@ -710,8 +710,8 @@ pub(crate) mod tests {
                 for at in 0..9 {
                     let pts = at as u64;
                     let mut source = frame(&config, pts, pan * at, 0).samples();
-                    for row in source[0].chunks_mut(192) {
-                        row[..object * at].fill(250);
+                    for row in source[0].chunks_mut(136) {
+                        row[136 - object * at..].fill(250);
                     }
                     let source = SourceFrame::new(&config, pts, source).unwrap();
                     lookahead.push(&dimmed(&config, &source, 16 - dim * at), pts);
