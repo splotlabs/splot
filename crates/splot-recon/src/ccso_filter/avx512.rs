@@ -78,114 +78,15 @@ pub(crate) fn ccso_unit_u16_v4(
         ([0; 2], [0; 2])
     };
     let blocks = config.lut_blocks;
-    let mut lut_words = [0i16; 96];
-    let mut i = 0usize;
-    while i < 80 {
-        lut_words[i] = i16::from(config.offset_lut[i] as i8);
-        i += 1;
+    let mut lut_words = [[0i16; 32]; 3];
+    for (out, &entry) in lut_words
+        .as_flattened_mut()
+        .iter_mut()
+        .zip(&config.offset_lut)
+    {
+        *out = i16::from(entry as i8);
     }
-    let lut0 = load_i16x32(&[
-        lut_words[0],
-        lut_words[1],
-        lut_words[2],
-        lut_words[3],
-        lut_words[4],
-        lut_words[5],
-        lut_words[6],
-        lut_words[7],
-        lut_words[8],
-        lut_words[9],
-        lut_words[10],
-        lut_words[11],
-        lut_words[12],
-        lut_words[13],
-        lut_words[14],
-        lut_words[15],
-        lut_words[16],
-        lut_words[17],
-        lut_words[18],
-        lut_words[19],
-        lut_words[20],
-        lut_words[21],
-        lut_words[22],
-        lut_words[23],
-        lut_words[24],
-        lut_words[25],
-        lut_words[26],
-        lut_words[27],
-        lut_words[28],
-        lut_words[29],
-        lut_words[30],
-        lut_words[31],
-    ]);
-    let lut1 = load_i16x32(&[
-        lut_words[32],
-        lut_words[33],
-        lut_words[34],
-        lut_words[35],
-        lut_words[36],
-        lut_words[37],
-        lut_words[38],
-        lut_words[39],
-        lut_words[40],
-        lut_words[41],
-        lut_words[42],
-        lut_words[43],
-        lut_words[44],
-        lut_words[45],
-        lut_words[46],
-        lut_words[47],
-        lut_words[48],
-        lut_words[49],
-        lut_words[50],
-        lut_words[51],
-        lut_words[52],
-        lut_words[53],
-        lut_words[54],
-        lut_words[55],
-        lut_words[56],
-        lut_words[57],
-        lut_words[58],
-        lut_words[59],
-        lut_words[60],
-        lut_words[61],
-        lut_words[62],
-        lut_words[63],
-    ]);
-    let lut2 = load_i16x32(&[
-        lut_words[64],
-        lut_words[65],
-        lut_words[66],
-        lut_words[67],
-        lut_words[68],
-        lut_words[69],
-        lut_words[70],
-        lut_words[71],
-        lut_words[72],
-        lut_words[73],
-        lut_words[74],
-        lut_words[75],
-        lut_words[76],
-        lut_words[77],
-        lut_words[78],
-        lut_words[79],
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-    ]);
+    let [lut0, lut1, lut2] = lut_words.map(|t| load_i16x32(&t));
     let even_idx = load_i16x32(&EVEN_W_IDX);
     let q16 = _mm512_set1_epi16(config.quant_step as i16);
     let bshift_xmm = _mm_cvtsi32_si128(i32::from(config.band_shift));
