@@ -807,11 +807,13 @@ define_encoder_kernels! {
         coeffs: &mut [i32],
     ) -> Result<(), KernelError> => (ist::forward_scalar, ist::forward_simd);
 
-    /// `[Σd², Σd·e, Σe², Σr²]` of a source `s` and two predictions, with the
-    /// per-sample `d·e` and `e²` into `de` and `ee` ([`compound::terms_simd`]).
+    /// `[Σd², Σd·e, Σe², Σr²]` of a strided source `s` and two row-major
+    /// predictions, with the per-sample `d·e` and `e²` into `de` and `ee`
+    /// ([`compound::terms_simd`]).
     fn compound_terms<T>(
-        s: &[T],
+        s: (&[T], usize),
         preds: (&[T], &[T]),
+        dims: BlockDims,
         de: &mut [i32],
         ee: &mut [i32],
     ) -> [i64; 4] => (compound::terms_scalar, compound::terms_simd);

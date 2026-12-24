@@ -140,7 +140,7 @@ fn row_groups<A, B, const ROWS: usize>(
 /// at a time in raster order.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
-fn packs<S: Simd, A: ReconSample, B: ReconSample>(
+pub(super) fn packs<S: Simd, A: ReconSample, B: ReconSample>(
     simd: S,
     src: (&[A], usize),
     pred: (&[B], usize),
