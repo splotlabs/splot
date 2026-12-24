@@ -5,6 +5,7 @@
 //! without candidate trial coding, and single-pass direct coding when combined
 //! with `fast_partition >= 4`.
 
+mod block_costs;
 mod first_pass;
 mod intra;
 mod partition;
@@ -14,6 +15,7 @@ mod staged;
 mod tip_satd;
 mod zero;
 
+use block_costs::BlockCosts;
 pub(crate) use first_pass::FirstPass;
 use intra::{
     INTER_INTRA_MODES, best_chroma_mode, choose_intra_leaf, maybe_pick_screen_intra,
@@ -749,7 +751,6 @@ fn choose_inter_leaf(
     type FastInterCandidate = (u64, u64, u32, LeafChoice);
     let screen_tools = inputs.preset.palette || inputs.preset.fsc || coder.intrabc.is_some();
     let (_, _, w, h) = rect;
-    let eval_filter = InterpolationFilter::EightTap;
     let rate_scale: u64 = if w.min(h) >= 8 { 8 } else { 4 };
     let area = (w * h) as u64;
     let size = (w.ilog2(), h.ilog2());
@@ -770,13 +771,14 @@ fn choose_inter_leaf(
         cost
     };
 
+    let mut costs = BlockCosts::new(motion, rect);
     if screen_tools && syntax.skip_mode_allowed(leaf) {
         let pred = InterPrediction::SkipMode { drl: 0 };
         if let Ok(mvs) = syntax.inter_mvs(leaf, pred)
             && let Some(refs) = syntax.skip_mode_refs(leaf)
         {
             let lists = [(refs.0, mvs[0]), (refs.1, mvs[1])];
-            let score = motion.prediction_satd(syntax, &lists, eval_filter, rect)?;
+            let score = costs.average_satd(syntax, lists)?;
             let choice = LeafChoice::inter(pred);
             consider(&mut best, score, 2, 0, choice);
             let skip_thresh = if inputs.context.frame == FrameKind::Leaf {
@@ -797,29 +799,6 @@ fn choose_inter_leaf(
 
     let ref_count = syntax.reference_count();
     let bru_ref = syntax.bru_ref();
-    let mut seen_mv = [(usize::MAX, MotionVector::default(), u64::MAX); 8];
-    let mut seen_len = 0usize;
-
-    let mut single_mv_satd = |syntax: &IntraTileSyntax,
-                              ref_frame: usize,
-                              mv: MotionVector|
-     -> crate::tile_writer::Result<u64> {
-        for &(r, m, satd) in &seen_mv[..seen_len] {
-            if r == ref_frame && m == mv {
-                return Ok(satd);
-            }
-        }
-        let satd = match motion.integer_satd(ref_frame, rect, mv) {
-            Some(satd) => satd,
-            None => motion.prediction_satd(syntax, &[(ref_frame, mv)], eval_filter, rect)?,
-        };
-        if seen_len < seen_mv.len() {
-            seen_mv[seen_len] = (ref_frame, mv, satd);
-            seen_len += 1;
-        }
-        Ok(satd)
-    };
-
     let ref0_mvs = if ref_count > 0 && bru_ref != Some(0) {
         Some(syntax.single_mvs(leaf, 0)?)
     } else {
@@ -837,12 +816,12 @@ fn choose_inter_leaf(
                 break;
             }
             let modes = single_inter_modes(0, InterMode::Near, drl, MotionVector::default());
-            let cand_sad = motion.mv_sad(syntax, 0, rect, mv)?;
+            let cand_sad = costs.sad(syntax, (0, mv))?;
             if drl > 0 && best_sad != u64::MAX && cand_sad > best_sad {
                 continue;
             }
             let bits = 3 + drl as u32;
-            let score = single_mv_satd(syntax, 0, mv)?;
+            let score = costs.satd(syntax, (0, mv))?;
             if drl == 0 && score == 0 {
                 let choice = LeafChoice::inter(InterPrediction::Single(modes));
                 return Ok((choice, rd_from_satd(lambda, score, size, 3)));
@@ -872,20 +851,16 @@ fn choose_inter_leaf(
                 if let Ok(mvs) = syntax.inter_mvs(leaf, pred)
                     && let Some(refs) = syntax.skip_mode_refs(leaf)
                 {
-                    let s0 = motion.mv_sad(syntax, refs.0, rect, mvs[0])?;
-                    let s1 = motion.mv_sad(syntax, refs.1, rect, mvs[1])?;
+                    let s0 = costs.sad(syntax, (refs.0, mvs[0]))?;
+                    let s1 = costs.sad(syntax, (refs.1, mvs[1]))?;
                     let sad_cap = if best_sad != u64::MAX {
                         best_sad.saturating_add(best_sad >> 2)
                     } else {
                         best.map_or(u64::MAX, |(_, d, ..)| d.saturating_add(d >> 1))
                     };
                     if s0.min(s1) <= sad_cap {
-                        let satd = motion.prediction_satd(
-                            syntax,
-                            &[(refs.0, mvs[0]), (refs.1, mvs[1])],
-                            eval_filter,
-                            rect,
-                        )?;
+                        let lists = [(refs.0, mvs[0]), (refs.1, mvs[1])];
+                        let satd = costs.average_satd(syntax, lists)?;
                         let choice = LeafChoice::inter(pred);
                         let bits = 2 + drl as u32;
                         consider(&mut best, satd, bits, 0, choice);
@@ -901,7 +876,7 @@ fn choose_inter_leaf(
         if !skip_dup_global {
             let mut g_sad = u64::MAX;
             let pass_sad = best.is_none_or(|(_, d, ..)| {
-                motion.mv_sad(syntax, 0, rect, mvs.global).is_ok_and(|sad| {
+                costs.sad(syntax, (0, mvs.global)).is_ok_and(|sad| {
                     g_sad = sad;
                     let cap = if best_sad != u64::MAX { best_sad } else { d };
                     sad <= cap.saturating_add(if is_base { cap >> 4 } else { 0 })
@@ -910,7 +885,7 @@ fn choose_inter_leaf(
             if pass_sad {
                 let global_modes =
                     single_inter_modes(0, InterMode::Global, 0, MotionVector::default());
-                let score = single_mv_satd(syntax, 0, mvs.global)?;
+                let score = costs.satd(syntax, (0, mvs.global))?;
                 let prev_best_cost = best.map_or(u64::MAX, |(c, ..)| c);
                 consider(
                     &mut best,
@@ -983,7 +958,7 @@ fn choose_inter_leaf(
             let score = if found_sad == mvd_sad && snapped == found {
                 0
             } else {
-                single_mv_satd(syntax, 0, snapped)?
+                costs.satd(syntax, (0, snapped))?
             };
             consider(
                 &mut best,
@@ -1018,7 +993,7 @@ fn choose_inter_leaf(
         let ref_penalty = ref_frame as u32;
         if let Some(&mv) = mvs.near.first() {
             let pass_sad = best.is_none_or(|(_, d, ..)| {
-                motion.mv_sad(syntax, ref_frame, rect, mv).is_ok_and(|sad| {
+                costs.sad(syntax, (ref_frame, mv)).is_ok_and(|sad| {
                     let cap = if best_sad != u64::MAX { best_sad } else { d };
                     sad <= cap.saturating_add(if is_base { cap >> 4 } else { 0 })
                 })
@@ -1026,7 +1001,7 @@ fn choose_inter_leaf(
             if pass_sad {
                 let modes =
                     single_inter_modes(ref_frame, InterMode::Near, 0, MotionVector::default());
-                let score = single_mv_satd(syntax, ref_frame, mv)?;
+                let score = costs.satd(syntax, (ref_frame, mv))?;
                 consider(
                     &mut best,
                     score,
@@ -1077,7 +1052,7 @@ fn choose_inter_leaf(
                     .inter_mvs(leaf, InterPrediction::Single(new_modes))
                     .is_ok()
                 {
-                    let score = single_mv_satd(syntax, ref_frame, snapped)?;
+                    let score = costs.satd(syntax, (ref_frame, snapped))?;
                     consider(
                         &mut best,
                         score,
@@ -1139,7 +1114,7 @@ fn choose_inter_leaf(
             let pred = InterPrediction::Compound(comp);
             if let Ok(mvs) = syntax.inter_mvs(leaf, pred) {
                 let lists = [(0, mvs[0]), (1, mvs[1])];
-                let dist = motion.prediction_satd(syntax, &lists, eval_filter, rect)?;
+                let dist = costs.average_satd(syntax, lists)?;
                 let cost = consider(&mut best, dist, bits, vectors, LeafChoice::inter(pred));
                 if best_comp.is_none_or(|(least, ..)| cost < least) {
                     best_comp = Some((cost, dist, bits, vectors, comp));
