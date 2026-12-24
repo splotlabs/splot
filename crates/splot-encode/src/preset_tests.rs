@@ -449,6 +449,7 @@ fn screen_presets_enable_screen_intrabc_and_lossless_tools_monotonically() {
         assert!(!params.intrabc_subpel && !params.intrabc_morph);
         assert!(params.lossless_dpcm && params.lossless_palette && params.lossless_intrabc);
         assert_eq!((params.lossless_inter_tx, params.lossless_fsc), (2, 2));
+        assert_eq!(params.tf_frames.values(), &[0; 36], "text is not filtered");
     }
     for pair in SCREEN_PRESETS.windows(2) {
         let (slow, fast) = (&pair[0], &pair[1]);

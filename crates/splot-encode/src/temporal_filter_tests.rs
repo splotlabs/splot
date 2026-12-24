@@ -48,6 +48,9 @@ fn frame(config: &Config, index: u32, pan: f64, amplitude: u32, seed: u32) -> So
     SourceFrame::new(config, u64::from(index), planes).unwrap()
 }
 
+/// The quantization noise of these tests, in 1/16: steps of about 28.
+const NOISE: u32 = 1000;
+
 /// A plan of `display` as a hidden base frame or a key frame.
 fn plan(display: u64, frame_type: FrameType) -> GopFrame {
     GopFrame {
@@ -96,7 +99,7 @@ impl Clip {
     fn filter(
         &self,
         plan: &GopFrame,
-        qindex: u16,
+        noise: u32,
         frames: u8,
         pool: Option<&WorkerPool>,
     ) -> Option<SourceFrame> {
@@ -105,7 +108,7 @@ impl Clip {
             &self.lookahead,
             &sources,
             plan,
-            qindex,
+            noise,
             [(frames, 100); 2],
             subsampling(&self.frames[0]),
             pool,
@@ -135,8 +138,9 @@ fn mse(a: &[u16], b: &[u16]) -> f64 {
 
 /// A still and three panning noisy clips, in every chroma format and both
 /// bit depths, with blocks cut by the frame edges: the filtered base frame
-/// is much closer to the noise-free frame than its source in every plane,
-/// so the weights follow the motion.
+/// is much closer to the noise-free frame than its source in every plane
+/// under a quantizer coarser than the noise, so the vectors follow the
+/// motion. A quantizer finer than the noise keeps the noise.
 #[test]
 fn filtering_removes_noise_along_the_motion() {
     for (pan, bit_depth, chroma) in [
@@ -149,9 +153,10 @@ fn filtering_removes_noise_along_the_motion() {
         config.bit_depth = bit_depth;
         config.chroma = chroma;
         let noisy = clip(&config, 5, |i| frame(&config, i, pan, 12, i + 1), None);
-        let filtered = noisy
-            .filter(&plan(2, FrameType::Inter), 255, 2, None)
-            .unwrap();
+        let filtered = |noise| noisy.filter(&plan(2, FrameType::Inter), noise, 2, None);
+        let fine = filtered(NOISE / 50).unwrap();
+        assert_eq!(fine.planes(), noisy.frames[2].planes(), "{pan} {chroma:?}");
+        let filtered = filtered(20 * NOISE).unwrap();
         let clean = frame(&config, 2, pan, 0, 0);
         for plane in 0..config.plane_sizes().unwrap().len() {
             let before = mse(&noisy.frames[2].samples()[plane], &clean.samples()[plane]);
@@ -175,28 +180,40 @@ fn a_color_cut_at_constant_luma_keeps_the_key_frame_colors() {
     };
     let cut = clip(&config, 2, make, None);
     let key = plan(0, FrameType::Key);
-    let filtered = cut.filter(&key, 80, 1, None).unwrap();
+    let filtered = cut.filter(&key, NOISE, 1, None).unwrap();
     assert_eq!(filtered.planes(), cut.frames[0].planes());
 }
 
-/// The filter reads the nearest frames first, both sides of a base frame
-/// and only later frames of a key frame; a frame without noise reads one
-/// neighbour per side.
+/// Chroma does not follow a neighbour that luma refuses, although its own
+/// error is small.
 #[test]
-fn neighbours_follow_the_frame_kind_and_the_noise() {
+fn chroma_follows_luma_across_a_brightness_cut() {
+    let config = Config::new(64, 64);
+    let make = |i: u32| {
+        let i = i as u16;
+        let planes = [
+            vec![60 + 120 * i; 4096],
+            vec![100 + 4 * i; 1024],
+            vec![90; 1024],
+        ];
+        SourceFrame::new(&config, u64::from(i), planes).unwrap()
+    };
+    let cut = clip(&config, 2, make, None);
+    let filtered = cut.filter(&plan(0, FrameType::Key), NOISE, 1, None);
+    assert_eq!(filtered.unwrap().planes(), cut.frames[0].planes());
+}
+
+/// The filter reads the nearest frames first, both sides of a base frame
+/// and only later frames of a key frame, up to the ends of the clip.
+#[test]
+fn neighbours_follow_the_frame_kind() {
     let config = Config::new(96, 64);
-    for (amplitude, kind, display, read) in [
-        (12, FrameType::Inter, 3, vec![3, 4, 2, 5, 1, 6, 0]),
-        (12, FrameType::Key, 3, vec![3, 4, 5, 6]),
-        (0, FrameType::Inter, 3, vec![3, 4, 2]),
-        (12, FrameType::Inter, 6, vec![6, 7, 5, 4, 3]),
+    let noisy = clip(&config, 7, |i| frame(&config, i, 2.0, 12, i + 3), None);
+    for (kind, display, read) in [
+        (FrameType::Inter, 3, vec![3, 4, 2, 5, 1, 6, 0]),
+        (FrameType::Key, 3, vec![3, 4, 5, 6]),
+        (FrameType::Inter, 6, vec![6, 7, 5, 4, 3]),
     ] {
-        let noisy = clip(
-            &config,
-            7,
-            |i| frame(&config, i, 2.0, amplitude, i + 3),
-            None,
-        );
         let seen = RefCell::new(Vec::new());
         let sources = |display: u64| {
             seen.borrow_mut().push(display);
@@ -206,12 +223,12 @@ fn neighbours_follow_the_frame_kind_and_the_noise() {
             &noisy.lookahead,
             &sources,
             &plan(display, kind),
-            250,
+            NOISE,
             [(3, 100); 2],
             [1, 1],
             None,
         );
-        assert_eq!(*seen.borrow(), read, "{amplitude} {kind:?} {display}");
+        assert_eq!(*seen.borrow(), read, "{kind:?} {display}");
     }
 }
 
@@ -229,11 +246,11 @@ fn only_key_and_hidden_base_frames_are_filtered() {
         layer: 1,
         ..plan(1, FrameType::Inter)
     };
-    assert!(noisy.filter(&shown, 200, 1, None).is_none());
-    assert!(noisy.filter(&upper, 200, 1, None).is_none());
+    assert!(noisy.filter(&shown, NOISE, 1, None).is_none());
+    assert!(noisy.filter(&upper, NOISE, 1, None).is_none());
     assert!(
         noisy
-            .filter(&plan(1, FrameType::Inter), 200, 0, None)
+            .filter(&plan(1, FrameType::Inter), NOISE, 0, None)
             .is_none()
     );
     let sources = |display: u64| noisy.frames.get(display as usize);
@@ -243,37 +260,64 @@ fn only_key_and_hidden_base_frames_are_filtered() {
             &noisy.lookahead,
             &sources,
             &base,
-            200,
+            NOISE,
             [(1, 100), (1, 0)],
             [1, 1],
             None
         )
         .is_none()
     );
-    assert!(noisy.filter(&base, 200, 1, None).is_some());
+    assert!(noisy.filter(&base, NOISE, 1, None).is_some());
     assert!(
         noisy
-            .filter(&plan(0, FrameType::Key), 200, 1, None)
+            .filter(&plan(0, FrameType::Key), NOISE, 1, None)
             .is_some()
     );
 }
 
-/// A filtered frame further from its source than the qindex allows is not
-/// used: at qindex 40 noise of 8 steps is kept, at 200 it is removed.
+/// A neighbour weighs `strength` percent of the frame when it equals the
+/// frame, a quarter of that where its error is the noise, and nothing far
+/// beyond it, at both bit depths.
 #[test]
-fn a_filter_that_moves_the_frame_too_far_is_not_used() {
-    let config = Config::new(96, 64);
-    let noisy = clip(&config, 3, |i| frame(&config, i, 0.0, 8, i + 9), None);
-    assert!(
-        noisy
-            .filter(&plan(1, FrameType::Inter), 40, 1, None)
-            .is_none()
-    );
-    assert!(
-        noisy
-            .filter(&plan(1, FrameType::Inter), 200, 1, None)
-            .is_some()
-    );
+fn weights_follow_the_share_of_the_noise() {
+    for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+        let weighting = Weighting {
+            noise: 32,
+            full: MAX_WEIGHT / 2,
+            bit_depth,
+        };
+        let weight = |mse: u64| weighting.of((mse * 64) << (2 * (bit_depth.bits() - 8)), 64);
+        assert_eq!([0, 2, 200].map(weight), [512, 128, 0], "{bit_depth:?}");
+    }
+}
+
+/// The parabola through the errors at -1, 0 and 1 sample finds the minimum
+/// of a quadratic in eighths of a sample, stays within a sample and ignores
+/// flat and concave errors.
+#[test]
+fn the_vertex_is_the_minimum_of_a_quadratic() {
+    for eighths in -7..=7 {
+        let error = |x: i64| ((8 * x - eighths) * (8 * x - eighths) * 5 + 40) as u64;
+        assert_eq!(i64::from(vertex(error(-1), error(0), error(1))), eighths);
+    }
+    assert_eq!(vertex(900, 500, 101), 7);
+    assert_eq!([vertex(5, 5, 5), vertex(1, 9, 3)], [0, 0]);
+}
+
+/// A texture that moves by a fraction of a sample keeps its detail: a key
+/// frame filtered from one later frame, whose misalignment no other frame
+/// cancels, is about as near to the clean frame as with whole-sample motion.
+#[test]
+fn fractional_motion_does_not_blur() {
+    let config = Config::new(128, 64);
+    let error = |pan: f64| {
+        let noisy = clip(&config, 2, |i| frame(&config, i, pan, 4, i + 1), None);
+        let filtered = noisy.filter(&plan(0, FrameType::Key), 10 * NOISE, 1, None);
+        let clean = frame(&config, 0, pan, 0, 0);
+        mse(&filtered.unwrap().samples()[0], &clean.samples()[0])
+    };
+    let (whole, fractional) = (error(2.0), error(2.4));
+    assert!(fractional < 1.25 * whole, "{fractional} {whole}");
 }
 
 /// The filtered frame does not depend on the worker pool of the filter or of
@@ -283,38 +327,12 @@ fn worker_pools_filter_alike() {
     let mut config = Config::new(200, 136);
     config.bit_depth = BitDepth::Ten;
     let make = |i| frame(&config, i, 3.0, 9, i + 11);
-    let serial = clip(&config, 5, make, None).filter(&plan(2, FrameType::Inter), 180, 2, None);
+    let serial = clip(&config, 5, make, None).filter(&plan(2, FrameType::Inter), NOISE, 2, None);
     assert!(serial.is_some());
     for threads in [1, 2, 8] {
         let pool = WorkerPool::new(ThreadCount::from(threads)).unwrap();
         let parallel = clip(&config, 5, make, Some(pool.clone()));
-        let filtered = parallel.filter(&plan(2, FrameType::Inter), 180, 2, Some(&pool));
+        let filtered = parallel.filter(&plan(2, FrameType::Inter), NOISE, 2, Some(&pool));
         assert!(filtered == serial, "{threads} threads");
     }
-}
-
-/// The noise level is zero for identical frames and grows with the noise.
-#[test]
-fn the_noise_level_grows_with_the_noise() {
-    let config = Config::new(128, 64);
-    let levels: Vec<u32> = [0, 3, 12]
-        .into_iter()
-        .map(|amplitude| {
-            let noisy = clip(
-                &config,
-                2,
-                |i| frame(&config, i, 0.0, amplitude, i + 1),
-                None,
-            );
-            let full = [0, 1].map(|i| hme::full_level(&noisy.frames[i]));
-            noise_level(
-                &noisy
-                    .lookahead
-                    .full_motion((0, 1), (&full[0], &full[1]))
-                    .unwrap(),
-            )
-        })
-        .collect();
-    assert!(levels[0] == 0 && levels[1] > 0, "{levels:?}");
-    assert!(levels[2] > 4 * levels[1], "{levels:?}");
 }

@@ -6,8 +6,7 @@ use splot_recon::ReconSample;
 use super::super::{bytes, ccso, gdf, samples};
 use super::*;
 
-pub(super) fn register(depth: BitDepth, source: &[u16], prediction: &[u16]) {
-    temporal(depth, &source[..256], &prediction[..256]);
+pub(super) fn register(depth: BitDepth, source: &[u16]) {
     match depth {
         BitDepth::Eight => temporal_rows(depth, &bytes(&source[..256])),
         BitDepth::Ten => temporal_rows(depth, &source[..256]),
@@ -17,44 +16,6 @@ pub(super) fn register(depth: BitDepth, source: &[u16], prediction: &[u16]) {
     match depth {
         BitDepth::Eight => restoration(depth, rows.map(bytes).each_ref().map(Vec::as_slice)),
         BitDepth::Ten => restoration(depth, rows),
-    }
-}
-
-fn temporal(depth: BitDepth, source: &[u16], prediction: &[u16]) {
-    let errors = std::array::from_fn(|i| u32::from(source[i]));
-    let distances = std::array::from_fn(|i| u32::from(prediction[i]));
-    let mixed = std::array::from_fn(|i| [16, 20, 40, 72][i % 4]);
-    for (name, err, dist) in [
-        ("tf_weights", errors, distances),
-        ("tf_weights/clamped", [250; 16], [250; 16]),
-        ("tf_weights/mixed", errors, mixed),
-    ] {
-        let initial = || [u32::MAX; 17];
-        let case = Workload::new(
-            depth,
-            name,
-            "temporal-weights",
-            format_args!(
-                r#""quadrants":16,"decay":240,"sample_bytes":4,"guard":{}"#,
-                u32::MAX
-            ),
-            || {
-                fingerprint(
-                    err.into_iter()
-                        .chain(dist)
-                        .chain(initial())
-                        .flat_map(u32::to_le_bytes),
-                )
-            },
-        );
-        pair!(case, "encoder-temporal-weights", initial, |kernel, dst| {
-            kernel.tf_weights(
-                black_box(&err),
-                black_box(&dist),
-                240,
-                (&mut dst[..16]).try_into().unwrap(),
-            );
-        });
     }
 }
 
