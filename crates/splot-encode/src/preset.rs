@@ -2407,8 +2407,8 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             wiener_ns: if i == 7 { 1 } else { natural.wiener_ns },
             wiener_ns_chroma: if i == 7 { 1 } else { natural.wiener_ns_chroma },
             reference_layers: match i {
-                0 | 1 | 3 | 4 => 255,
-                2 | 5..=7 => 1,
+                0 | 1 => 255,
+                2..=7 => 1,
                 _ => 2,
             },
             auto_tiles: false,
