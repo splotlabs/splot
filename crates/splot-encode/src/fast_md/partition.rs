@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use super::screen_tree::ScreenTree;
 use crate::hme::FrameMotion;
 use crate::intrabc::BvSearch;
 use crate::motion_search::MotionSearch;
@@ -16,6 +17,8 @@ pub(super) enum FastLevels {
     None,
     Full(Levels),
     Mask(FastSplitMask),
+    /// The luma partitions of a screen key frame.
+    Tree(ScreenTree),
 }
 
 impl FastLevels {
@@ -31,7 +34,7 @@ impl FastLevels {
         (w, h): (u32, u32),
     ) -> Option<crate::tile_writer::Partition> {
         match self {
-            Self::None => None,
+            Self::None | Self::Tree(_) => None,
             Self::Full(levels) => levels
                 .cell_bounds(origin, (w, h))
                 .is_some_and(|(lo, _)| lo < (w + h) as u8)
@@ -45,7 +48,7 @@ impl FastLevels {
     #[inline]
     pub(super) fn allows_child(&self, origin: (usize, usize), (w, h): (u32, u32)) -> bool {
         match self {
-            Self::None | Self::Mask(_) => true,
+            Self::None | Self::Mask(_) | Self::Tree(_) => true,
             Self::Full(levels) => levels.allows_floor(origin, (w, h)),
         }
     }
@@ -428,20 +431,4 @@ fn fast_first_pass_square(
         return Some((leaf, sad, floored, best_mv));
     }
     Some((leaf, sad, s <= min_side || s == 8, best_mv))
-}
-
-pub(super) fn is_flat_screen_luma(
-    (luma, stride, lw, lh): (&[u16], usize, usize, usize),
-    (x0, y0, nw, nh): (usize, usize, usize, usize),
-    tol: u16,
-) -> bool {
-    if x0 + nw > lw || y0 + nh > lh {
-        return false;
-    }
-    let first = luma[y0 * stride + x0];
-    (0..nh).all(|dy| {
-        luma[(y0 + dy) * stride + x0..(y0 + dy) * stride + x0 + nw]
-            .iter()
-            .all(|&px| px.abs_diff(first) <= tol)
-    })
 }

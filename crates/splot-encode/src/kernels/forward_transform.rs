@@ -296,6 +296,11 @@ impl ForwardTransform2d {
     /// # Errors
     /// Returns [`KernelError::InvalidTransformShape`] if the shape is not one of
     /// the AV2 `TX_SIZES_ALL` shapes.
+    #[expect(
+        clippy::inline_always,
+        reason = "measured: each coded block makes a transform, and the call costs more than the body"
+    )]
+    #[inline(always)]
     pub(crate) fn new(
         log2_width: u32,
         log2_height: u32,

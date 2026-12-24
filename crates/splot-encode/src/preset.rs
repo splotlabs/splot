@@ -463,7 +463,8 @@ pub struct PresetParams {
     /// `3` also prunes `HORZ` and `VERT` whenever `NONE` or `SPLIT` is codable;
     /// `4` codes a direct single-pass open-loop quadtree without speculative
     /// split trials. With screen tools `3` keeps the shape that the screen
-    /// content prefers, and `2` keeps both halvings of a square.
+    /// content prefers, `2` keeps both halvings of a square, and `4` takes the
+    /// halves of a first pass on lossy intra frames.
     pub fast_partition: Levels<u8>,
     /// Reference statistics: a leaf of an inter frame skips the intra search
     /// when no intra leaf of its primary reference covers its collocated
@@ -2267,8 +2268,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             extended_sdp: 0,
             min_block_log2: Levels::by_frame(match i {
                 0..=7 => [2; 4],
-                8 => [2, 3, 3, 3],
-                _ => [3; 4],
+                _ => [2, 3, 3, 3],
             }),
             max_block_log2: 6,
             none_breakout: Levels::all(0),
