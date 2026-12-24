@@ -1230,12 +1230,7 @@ fn random_tree(
         partitions[rng.below(partitions.len() as u64) as usize]
     };
     if partition == Partition::None {
-        let leaf = syntax.leaf(node)?;
-        let choice = random_leaf(syntax, &leaf, rng, coverage);
-        if let Some(prediction) = choice.inter {
-            assert_priced_as_written(syntax, node, &leaf, prediction)?;
-        }
-        return Ok(PartitionTree::Leaf(choice));
+        return random_leaf(syntax, node, rng, coverage).map(PartitionTree::Leaf);
     }
     let mut children = Vec::new();
     for child in syntax.children(node, partition)? {
@@ -1251,53 +1246,38 @@ fn random_tree(
     })
 }
 
-/// [`IntraTileSyntax::price_inter_modes`] of `prediction` at `leaf` is the
-/// rate the writer codes for its mode and difference syntax; the state is
-/// put back after.
-fn assert_priced_as_written(
-    syntax: &mut IntraTileSyntax,
-    node: PartitionNode,
-    leaf: &LeafBlock,
-    prediction: InterPrediction,
-) -> core::result::Result<(), TileWriterError> {
-    let saved = syntax.snapshot(node)?;
-    let prediction = crate::tile_writer::snap_prediction(syntax, leaf, prediction)?;
-    let mut priced = RateSink::adapting();
-    syntax.price_inter_modes(leaf, prediction, &mut priced)?;
-    syntax.plan_inter_leaf(leaf, prediction)?;
-    let mut written = RateSink::adapting();
-    let mvds = syntax.write_inter_modes(leaf, &mut written)?;
-    syntax.write_mvds(&mvds, &mut written)?;
-    assert_eq!(priced.bits, written.bits, "{prediction:?}");
-    syntax.restore(&saved)?;
-    Ok(())
-}
-
 fn random_leaf(
     syntax: &mut IntraTileSyntax,
-    leaf: &LeafBlock,
+    node: PartitionNode,
     rng: &mut Rng,
     coverage: &mut Coverage,
-) -> LeafChoice {
+) -> core::result::Result<LeafChoice, TileWriterError> {
+    let leaf = syntax.leaf(node)?;
     let filter = INTERP_FILTERS[rng.below(3) as usize];
-    let mut choice = random_modes(syntax, leaf, rng, coverage, filter);
-    let partitions = syntax.luma_tx_partitions(leaf).unwrap();
-    if choice.inter.is_some() && partitions.len() > 1 {
-        choice.tx_partition = partitions[rng.below(partitions.len() as u64) as usize];
-        coverage[18] += usize::from(choice.tx_partition != TxPartition::None);
+    let mut choice = random_modes(syntax, &leaf, rng, coverage, filter);
+    let partitions = syntax.luma_tx_partitions(&leaf)?;
+    if let Some(prediction) = choice.inter {
+        if partitions.len() > 1 {
+            choice.tx_partition = partitions[rng.below(partitions.len() as u64) as usize];
+            coverage[18] += usize::from(choice.tx_partition != TxPartition::None);
+        }
+        let saved = syntax.snapshot(node)?;
+        let prediction = crate::tile_writer::snap_prediction(syntax, &leaf, prediction)?;
+        let mut priced = RateSink::adapting();
+        syntax.price_inter_modes(&leaf, prediction, &mut priced)?;
+        syntax.plan_inter_leaf(&leaf, prediction)?;
+        let mut written = RateSink::adapting();
+        let mvds = syntax.write_inter_modes(&leaf, &mut written)?;
+        syntax.write_mvds(&mvds, &mut written)?;
+        assert_eq!(priced.bits, written.bits, "{prediction:?}");
+
+        let coded = syntax.price_interp_filter(&leaf, prediction, &mut priced)?;
+        syntax.write_interp_filter(&leaf, &mut written)?;
+        assert_eq!(priced.bits, written.bits, "{prediction:?}");
+        coverage[15] += usize::from(coded && filter != INTERP_FILTERS[0]);
+        syntax.restore(&saved)?;
     }
-    let snapped = choice
-        .inter
-        .map(|prediction| crate::tile_writer::snap_prediction(syntax, leaf, prediction).unwrap());
-    if let Some(prediction) = snapped
-        && filter != INTERP_FILTERS[0]
-        && syntax
-            .price_interp_filter(leaf, prediction, &mut RateSink::adapting())
-            .unwrap()
-    {
-        coverage[15] += 1;
-    }
-    choice
+    Ok(choice)
 }
 
 fn random_modes(
