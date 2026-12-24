@@ -344,12 +344,11 @@ pub struct PresetParams {
     /// frames may still reference the frames before it. `0` in every row
     /// (not measured).
     pub intra_only: u8,
-    /// `n > 0` codes every `n`th periodic key frame as an
-    /// `OBU_OPEN_LOOP_KEY` (§ 7.4.4): the hidden first frame of the mini-GOP
-    /// that ends at it; the other frames of that mini-GOP are leading frames.
-    /// Scene cuts stay closed-loop. Needs `long_term_id_bits = 0`: closed-loop
-    /// long-term slots stay valid after it in sequential decoding but not at
-    /// random access. `0` in every row (not measured).
+    /// Every `n`th periodic key opens its mini-GOP as an `OBU_OPEN_LOOP_KEY`
+    /// (§ 7.4.4). With explicit output the first displayed picture shares
+    /// the key's temporal unit. The other pictures before the key are leading.
+    /// Requires `long_term_id_bits = 0`. Scene cuts stay closed-loop.
+    /// Zero disables open-loop keys and is the default in all presets.
     pub open_loop_key: u8,
     /// `n > 0` codes the layer-0 frame of every `n`th mini-GOP, other than
     /// one of an open-loop key frame, as a `SWITCH_FRAME` (§ 5.18.2) of

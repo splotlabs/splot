@@ -90,8 +90,6 @@ pub struct EncoderReferences {
     pub(super) buffer: RuntimeReferenceBuffer,
     pub(super) frames: Vec<Option<SettledFrame>>,
     pub(super) state: InterReferenceState<u16>,
-    /// An open-loop key frame was stored and no regular frame after it yet.
-    pub(super) leading: bool,
     pub(super) backend: splot_core::simd::SimdBackend,
 }
 
@@ -128,7 +126,6 @@ impl EncoderReferences {
             buffer,
             frames: Vec::new(),
             state,
-            leading: false,
             backend,
         })
     }
@@ -160,7 +157,6 @@ impl EncoderReferences {
             state: settled_state(&self.buffer, &frames)?,
             buffer: self.buffer.clone(), // splot-copy-ok: slot metadata without samples
             frames,
-            leading: self.leading,
             backend: self.backend,
         })
     }
@@ -216,7 +212,8 @@ impl EncoderReferences {
         if core.obu_type == ObuType::ClosedLoopKey {
             self.buffer.invalidate_all();
         }
-        self.buffer.prepare_for_frame(core.obu_type, true);
+        let first = self.header_view().allowed_frames.is_none();
+        self.buffer.prepare_for_frame(core.obu_type, first);
         let update = frame_ref_update_from_core(core, &self.sequence, mlayer, tlayer)
             .map_err(rule("reference update"))?;
         let index = (0..=self.frames.len())
@@ -235,9 +232,14 @@ impl EncoderReferences {
             Arc::default(),
         ));
         self.buffer.update(index, &update, is_key_or_switch(core));
-        self.buffer.note_frame(core.obu_type, true, &update);
-        self.leading = core.obu_type == ObuType::OpenLoopKey
-            || (self.leading && !core.obu_type.is_regular_frame());
+        self.buffer.note_frame(core.obu_type, first, &update);
+        if core.obu_type == ObuType::OpenLoopKey && core.implicit_output_frame != Some(true) {
+            self.buffer
+                .prepare_for_frame(ObuType::RegularTileGroup, false);
+        } else if !first {
+            self.buffer
+                .prepare_for_frame(ObuType::LeadingTileGroup, true);
+        }
         self.settle()
     }
 
@@ -253,14 +255,13 @@ impl EncoderReferences {
         Ok(())
     }
 
-    /// Ends the leading frames of an open-loop key frame before the first
-    /// regular frame is coded: the slots the key frame did not refresh become
-    /// invalid (§ 5.18.1), as the decoder makes them at that frame's header.
+    /// On the first regular unit after an open-loop key, invalidate slots
+    /// that its temporal unit did not refresh (§ 5.18.1).
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError`] when the reference state does not settle.
     pub fn end_leading_frames(&mut self) -> Result<()> {
-        if !core::mem::take(&mut self.leading) {
+        if self.header_view().open_loop_refresh.is_none() {
             return Ok(());
         }
         self.buffer
@@ -301,7 +302,7 @@ impl EncoderReferences {
                 .map_err(rule("show-existing frame"))?;
         }
         self.buffer.note_show_existing();
-        if obu_type.is_regular_frame() && core::mem::take(&mut self.leading) {
+        if obu_type.is_regular_frame() && self.header_view().open_loop_refresh.is_some() {
             self.settle()?;
         }
         Ok(())

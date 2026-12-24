@@ -508,7 +508,7 @@ impl FrameCoder for IntraFrameCoder {
     }
 
     fn start_wave(&mut self, first: &GopFrame) -> Result<()> {
-        if !first.leading {
+        if !first.leading && first.opens_temporal_unit {
             self.state
                 .references
                 .end_leading_frames()

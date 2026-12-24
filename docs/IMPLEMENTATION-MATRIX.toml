@@ -6175,14 +6175,14 @@ id = "ENC-OPEN-LOOP-KEY"
 name = "Encoder open-loop key frames and leading frames"
 category = "encoder"
 kind = "encoder-tool"
-spec_sections = ["5.18.1", "5.18.2", "7.4.4"]
+spec_sections = ["5.18.1", "5.18.2", "6.17.2", "7.3.6", "7.4.4"]
 sources = ["https://av2.aomedia.org/v1.0.0/index.html"]
 crate = "splot-encode"
 module = "crates/splot-encode/src/gop.rs"
 change_id = "enc-open-loop-key"
 owner = "encoder"
 risk = "low"
-notes = "PresetParams::open_loop_key (2026-11-22, 0 = off in every row, not measured): value N codes every Nth periodic key frame as OBU_OPEN_LOOP_KEY, the hidden layer-0 frame of the mini-GOP that ends at it, refreshing one slot; the frames before it in that mini-GOP code OBU_LEADING_TILE_GROUP, OBU_LEADING_SEF and OBU_LEADING_TIP, and after it only its slot stays valid. Scene cuts and key frames without a leading frame stay closed-loop. Needs long_term_id_bits = 0. Rate class Key. AVM decodes the streams from the start and from the open-loop key frame; splot decode does not discard leading frames at random access yet."
+notes = "PresetParams::open_loop_key defaults to zero. A positive N codes every Nth periodic key with preceding pictures in its mini-GOP as a hidden OBU_OPEN_LOOP_KEY. The key is alone with implicit output. With explicit output the first display is a regular picture predicted only from that key. Subsequent leading units can use earlier references but must preserve the slots refreshed by the key unit. At random access Splot and AVM output the regular pictures and skip intervening leading units. Scene cuts stay closed-loop. Requires long_term_id_bits = 0. Rate class Key."
 
 [feature.status]
 mapped = "done"
