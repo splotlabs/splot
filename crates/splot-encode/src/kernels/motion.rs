@@ -678,6 +678,8 @@ mod tests {
     fn maximum_motion_sad_fits() {
         let sads = sad8x8((&[0u16; 64], 8), (&[1023; 80], 10), [0, 2]);
         assert_eq!(sads, [64 * 1023; 2]);
+        let sads = sad8x8((&[0u8; 64], 8), (&[255; 80], 10), [0, 1, 2]);
+        assert_eq!(sads, [64 * 255; 3]);
     }
 
     #[test]
