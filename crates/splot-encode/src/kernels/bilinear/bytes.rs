@@ -8,7 +8,8 @@
 use fearless_simd::{Simd, SimdBase as _, SimdNarrow as _, SimdWiden as _, u8x32, u16x16, u32x8};
 
 use super::super::BlockDims;
-use super::super::distortion::{byte_sad, bytes16x2};
+use super::super::distortion::{byte_sad, bytes16x2, row_groups};
+use super::each;
 
 /// `(a + b + 1) >> 1`.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
@@ -101,7 +102,8 @@ fn blend<S: Simd, const TAPS: usize>(
 }
 
 /// Calls `visit` with the source bytes and the `blend` of the prediction
-/// bytes at the ascending offsets `taps`, 32 at a time in raster order.
+/// bytes at the ascending offsets `taps` in raster order: two groups of 32
+/// bytes at a time.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
 fn tap_packs<S: Simd, const TAPS: usize>(
@@ -111,84 +113,73 @@ fn tap_packs<S: Simd, const TAPS: usize>(
     dims: BlockDims,
     taps: [usize; TAPS],
     blend: impl Fn([u8x32<S>; TAPS]) -> u8x32<S>,
-    mut visit: impl FnMut(u8x32<S>, u8x32<S>),
+    mut visit: impl FnMut(&[[u8x32<S>; 2]]),
 ) {
     let (height, last) = (dims.height(), taps[TAPS - 1]);
+    let pack = {
+        #[inline(always)]
+        |a: &[u8], b: &[u8]| {
+            let load = {
+                #[inline(always)]
+                |bytes: &[u8]| u8x32::load_array_ref(simd, &bytes.as_chunks().0[0])
+            };
+            let b = each(
+                taps,
+                #[inline(always)]
+                |tap| load(&b[tap..]),
+            );
+            [load(a), blend(b)]
+        }
+    };
     let mut wide = {
         #[inline(always)]
         |width: usize| {
-            row_groups::<1>(
+            row_groups::<_, 1>(
                 (src, sa),
                 (pred, sb),
                 (width, height, last),
                 #[inline(always)]
                 |a, b| {
-                    for (i, a) in a.as_chunks().0.iter().enumerate() {
-                        let b = each(
-                            simd,
-                            taps,
-                            #[inline(always)]
-                            |tap| u8x32::load_array_ref(simd, &b[tap + 32 * i..].as_chunks().0[0]),
-                        );
-                        visit(u8x32::load_array_ref(simd, a), blend(b));
+                    for (i, a) in a.as_chunks::<64>().0.iter().enumerate() {
+                        let b = &b[64 * i..][..64 + last];
+                        visit(&[pack(a, b), pack(&a[32..], &b[32..])]);
                     }
                 },
             );
         }
     };
     match dims.width() {
-        16 => row_groups::<2>(
+        16 => row_groups::<_, 4>(
             (src, sa),
             (pred, sb),
             (16, height, last),
             #[inline(always)]
             |a, b| {
-                let b = each(
-                    simd,
-                    taps,
+                let rows = {
                     #[inline(always)]
-                    |tap| bytes16x2(simd, &b[tap..], sb),
-                );
-                visit(bytes16x2(simd, a, sa), blend(b));
+                    |y: usize| {
+                        let (a, b) = (&a[y * sa..], &b[y * sb..]);
+                        let b = each(
+                            taps,
+                            #[inline(always)]
+                            |tap| bytes16x2(simd, &b[tap..], sb),
+                        );
+                        [bytes16x2(simd, a, sa), blend(b)]
+                    }
+                };
+                visit(&[rows(0), rows(2)]);
             },
         ),
-        32 => wide(32),
+        32 => row_groups::<_, 2>(
+            (src, sa),
+            (pred, sb),
+            (32, height, last),
+            #[inline(always)]
+            |a, b| visit(&[pack(a, b), pack(&a[sa..], &b[sb..])]),
+        ),
         64 => wide(64),
         width => wide(width),
     }
-}
-
-/// `load` of each tap. `array::map` stays a call in a caller of this size.
-#[expect(clippy::inline_always, reason = "retain SIMD target features")]
-#[inline(always)]
-fn each<S: Simd, const TAPS: usize>(
-    simd: S,
-    taps: [usize; TAPS],
-    load: impl Fn(usize) -> u8x32<S>,
-) -> [u8x32<S>; TAPS] {
-    let mut packs = [u8x32::splat(simd, 0); TAPS];
-    for (pack, tap) in packs.iter_mut().zip(taps) {
-        *pack = load(tap);
-    }
-    packs
-}
-
-/// Calls `visit` with each `ROWS` rows of both blocks; those of the prediction
-/// end `last` bytes after the block.
-#[expect(clippy::inline_always, reason = "retain SIMD target features")]
-#[inline(always)]
-fn row_groups<const ROWS: usize>(
-    (mut src, sa): (&[u8], usize),
-    (mut pred, sb): (&[u8], usize),
-    (width, height, last): (usize, usize, usize),
-    mut visit: impl FnMut(&[u8], &[u8]),
-) {
-    let spans = [(ROWS - 1) * sa + width, (ROWS - 1) * sb + last + width];
-    for _ in 1..height / ROWS {
-        visit(&src[..spans[0]], &pred[..spans[1]]);
-        (src, pred) = (&src[ROWS * sa..], &pred[ROWS * sb..]);
-    }
-    visit(&src[..spans[0]], &pred[..spans[1]]);
 }
 
 /// [`super::interpolate`] of bytes, 32 at a time, for blocks at least 16 wide.
@@ -201,7 +192,7 @@ fn interpolate<S: Simd>(
     below: usize,
     dims: BlockDims,
     (xf, yf): (u32, u32),
-    visit: impl FnMut(u8x32<S>, u8x32<S>),
+    visit: impl FnMut(&[[u8x32<S>; 2]]),
 ) {
     let bounded = |len: usize| len <= 1 << 24;
     assert!(bounded(src.1) && bounded(pred.1) && bounded(below) && bounded(dims.width()));
@@ -259,8 +250,8 @@ pub(super) fn predict<S: Simd>(
         dims,
         frac,
         #[inline(always)]
-        |_, predicted| {
-            if let Some(out) = out.next() {
+        |pairs| {
+            for ([_, predicted], out) in pairs.iter().zip(&mut out) {
                 predicted.store_array(out);
             }
         },
@@ -286,7 +277,7 @@ pub(super) fn sad<S: Simd>(
         dims,
         frac,
         #[inline(always)]
-        |a, b| acc += byte_sad(simd, a, b),
+        |pairs| acc += byte_sad(simd, pairs),
     );
     u64::from(acc.reduce_sum()) * row_step as u64
 }

@@ -210,9 +210,8 @@ fn matrix_classification_detects_diagonal_and_recursive_symmetry() {
                     || (!expect_diag && log2n == 5);
                 match plan {
                     MatrixPlan::Diagonal(_) => assert!(expect_diag, "{kind:?} {log2n} {rescaled}"),
-                    MatrixPlan::Symmetric { levels, .. } => {
+                    MatrixPlan::Symmetric { .. } => {
                         assert!(expect_sym, "{kind:?} {log2n} {rescaled}");
-                        assert_eq!(*levels, log2n, "{kind:?} {log2n} {rescaled}");
                     }
                     MatrixPlan::Dense { .. } => {
                         assert!(!expect_diag && !expect_sym, "{kind:?} {log2n} {rescaled}");
