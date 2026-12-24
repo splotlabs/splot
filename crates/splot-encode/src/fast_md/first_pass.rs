@@ -243,7 +243,6 @@ pub(super) fn coefficient_unit(lambda: Lambda, (log2_w, log2_h): (u32, u32)) -> 
 
 /// The best of the DC, vertical, and horizontal predictions of `(x, y, w, h)`
 /// from the source samples around it, in rows of `w` samples, after its SAD.
-#[inline(always)]
 fn predict_from_source<'a>(
     (luma, stride, mid_sample): (&[u16], usize, u16),
     (x, y, w, h): (usize, usize, usize, usize),
