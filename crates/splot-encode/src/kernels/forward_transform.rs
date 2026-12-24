@@ -675,6 +675,7 @@ const fn round_offset(shift: u32) -> i32 {
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
 fn dot<S: Simd, V: Lanes<S>, const N: usize>(xs: &[V; N], weights: &[i32; N]) -> V {
+    #[expect(clippy::eq_op, reason = "a zero without the SIMD token")]
     let mut sum = xs[0] - xs[0];
     for (xs, weights) in xs.as_chunks().0.iter().zip(weights.as_chunks().0) {
         sum = sum.add_products(xs, weights);
@@ -1004,6 +1005,7 @@ fn quads_mut<const ROWS: usize>(rows: &mut [i32], width: usize) -> [&mut [[i32; 
     })
 }
 
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
 impl<S: Simd> Lanes<S> for i32x4<S> {
     const ROWS: usize = 4;
 
@@ -1046,6 +1048,7 @@ impl<S: Simd> Lanes<S> for i32x4<S> {
     }
 }
 
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
 impl<S: Simd> Lanes<S> for i32x8<S> {
     const ROWS: usize = 8;
 

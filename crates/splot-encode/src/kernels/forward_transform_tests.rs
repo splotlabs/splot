@@ -219,9 +219,8 @@ fn narrow_products_get_16_bit_values() {
                 let middle = (norm * residual + (1 << tx.row_shift >> 1)) >> tx.row_shift;
                 let largest = |plan: &MatrixPlan, value: i64, n: usize, to: usize| match plan {
                     MatrixPlan::Diagonal(_) => 0,
-                    MatrixPlan::Symmetric { .. } if n < to => 0,
+                    _ if n < to => 0,
                     MatrixPlan::Symmetric { .. } => value * 2 * (n / to) as i64,
-                    MatrixPlan::Dense { .. } if n < to => 0,
                     MatrixPlan::Dense { .. } => value,
                 };
                 let row_pass = largest(&tx.row.plan, residual, w, 8);
