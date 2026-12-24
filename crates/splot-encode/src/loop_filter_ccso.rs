@@ -64,6 +64,8 @@ pub(super) struct CcsoInput<'a> {
     /// When true (`fast_filter_search >= 2`), evaluate only the first ladder
     /// candidate without band-only or edge-classifier variants.
     pub(super) fast: bool,
+    /// Leaves CCSO off in the chroma planes.
+    pub(super) luma_only: bool,
     #[cfg(test)]
     pub(super) trial_counts: Option<&'a std::sync::Arc<super::TrialCounts>>,
 }
@@ -149,7 +151,7 @@ pub(super) fn search(
     };
     let grid = CcsoGrid::new(input.seq, input.core).map_err(coding("ccso grid"))?;
     let ladder = &ladder(candidates);
-    let planes = if input.seq.general.chroma_format_idc.is_monochrome() {
+    let planes = if input.luma_only || input.seq.general.chroma_format_idc.is_monochrome() {
         1
     } else {
         3
