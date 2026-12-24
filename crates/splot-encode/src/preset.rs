@@ -444,7 +444,9 @@ pub struct PresetParams {
     /// levels of them; `255` searches every partition. At p7, frames of at
     /// most 480p search 1 level on mid frames, with `mds0_budgets` 2,1,1 on
     /// inter frames and `leaf_reuse` 2 on leaf frames; larger frames lose
-    /// with these cells.
+    /// with these cells. With screen tools, `0` gives each 64x64 superblock of
+    /// a lossy frame the cheapest tree of a first pass that prices intra
+    /// blocks, copies, palettes, and in inter frames motion vectors.
     pub pd_window: Levels<u8>,
     /// The first pass charges each square this many bits besides its
     /// residual.
@@ -463,10 +465,10 @@ pub struct PresetParams {
     /// `3` also prunes `HORZ` and `VERT` whenever `NONE` or `SPLIT` is codable;
     /// `4` codes a direct single-pass open-loop quadtree without speculative
     /// split trials. With screen tools `3` keeps the shape that the screen
-    /// content prefers, `2` keeps both halvings of a square, and `4` takes the
-    /// halves of a first pass on lossy intra frames. At p5 and p6 the key and
-    /// base frames take `1` above the [`CoeffLevel::High`] limit, and `2` and
-    /// `3` up to it.
+    /// content prefers and `2` keeps both halvings of a square; a first pass of
+    /// `pd_window` 0 replaces the level in lossy frames. At p5 and p6 the key
+    /// and base frames take `1` above the [`CoeffLevel::High`] limit, and `2`
+    /// and `3` up to it.
     pub fast_partition: Levels<u8>,
     /// Reference statistics: a leaf of an inter frame skips the intra search
     /// when no intra leaf of its primary reference covers its collocated

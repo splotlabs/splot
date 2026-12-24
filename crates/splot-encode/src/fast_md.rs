@@ -297,8 +297,16 @@ pub(crate) fn code_tile_single_pass(tile: SinglePassTile<'_>) -> Result<CodedTil
             .map(|(w, _)| (root.col4() * 4, root.row4() * 4, w));
         let camera = !(inputs.preset.palette || inputs.preset.fsc || coder.lossless);
         let presets = (inputs.preset, inputs.context);
-        let tree = ScreenTree::search(&mut first_pass, writer.syntax_mut(), &coder, presets, root)
-            .map_err(coding("first partition pass"))?;
+        let syntax = writer.syntax_mut();
+        let tree = ScreenTree::search(
+            &mut first_pass,
+            syntax,
+            &coder,
+            presets,
+            root,
+            inputs.motion,
+        )
+        .map_err(coding("first partition pass"))?;
         let levels = if let Some(tree) = tree {
             FastLevels::Tree(tree)
         } else if let Some(rect) = rect.filter(|&(_, _, side)| camera && side <= 128) {
@@ -311,11 +319,10 @@ pub(crate) fn code_tile_single_pass(tile: SinglePassTile<'_>) -> Result<CodedTil
         } else {
             select_fast_levels(
                 inputs.level,
-                inputs.motion,
                 inputs.motion.map(|_| inputs.open_loop),
                 (coder.source.luma(), coder.intrabc),
                 rect,
-                (lambda, depth, block_qindex),
+                (lambda, depth),
                 (inputs.preset, inputs.context),
             )
         };
