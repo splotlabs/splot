@@ -818,10 +818,10 @@ pub struct PresetParams {
     /// (`wedge_interintra`, § 5.20.7.15) in the RD trials, `0..=1`. `1` at p0;
     /// `0` in p1..p10.
     pub interintra_search: u8,
-    /// Block adaptive weighted prediction (`enable_bawp`, every inter frame
-    /// codes `allow_bawp = 1`): the cheapest single-reference `NEWMV` of a
-    /// leaf adds its best BAWP scale by luma SATD to the RD trials. On at
-    /// p0-p6.
+    /// Block adaptive weighted prediction (`enable_bawp`; `allow_bawp` in the
+    /// inter frames whose brightness differs from their references): the
+    /// cheapest single-reference `NEWMV` of a leaf adds its best BAWP scale by
+    /// luma SATD to the RD trials. On at p0-p8.
     pub bawp: bool,
     /// BAWP variants past the luma-ranked scale of the cheapest `NEWMV`,
     /// `0..=2`: `1` adds that scale without chroma weighting
@@ -2094,7 +2094,7 @@ preset_table! {
         "Test wedge masks as well as smooth inter-intra masks. Requires interintra." [0, 1]
         interintra_search:     [    1,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Allow block adaptive weighted prediction."
-        bawp:                  [ true,  true,  true,  true,  true,  true,  true, false, false, false, false],
+        bawp:                  [ true,  true,  true,  true,  true,  true,  true,  true,  true, false, false],
         "Search extra block adaptive weights. Requires bawp." [0, 2]
         bawp_search:           [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Test NEWMV for temporal interpolated prediction."
