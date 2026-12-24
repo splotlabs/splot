@@ -341,9 +341,10 @@ fn the_encoder_estimates_and_codes_global_motion() {
 }
 
 /// FNV-1a of the first `global_motion = 1` stream with rounded lookahead averages,
-/// the wedge ranking by cell sums, the TCQ multiplier, the key-frame filter, and
-/// BAWP only where the brightness changes.
-const LEVEL_1_GOLDEN: u64 = 196_532_172_141_747_784;
+/// the wedge ranking by cell sums, the TCQ multiplier, the key-frame filter,
+/// BAWP only where the brightness changes, and superblock moves by quantization
+/// noise.
+const LEVEL_1_GOLDEN: u64 = 7_614_987_625_616_631_527;
 
 pub(super) fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {

@@ -28,6 +28,7 @@ use crate::kernels::motion::{Motion, sad8x8};
 use crate::kernels::{intra_costs8x8, satd8x8};
 use crate::preset::PresetParams;
 use crate::rate_control::FrameType;
+use crate::temporal_filter::block_error;
 
 /// The open-loop motion of `(frame, reference)` pairs of display indices.
 pub(crate) type OpenLoopMotion = BTreeMap<(u64, u64), Arc<FrameMotion>>;
@@ -60,6 +61,8 @@ const REGIONS: usize = 8;
 pub(crate) struct BlockMotion {
     /// SATD of the prediction.
     pub(crate) cost: u32,
+    /// Mean squared error of the prediction of the luma area, in 1/16.
+    pub(crate) error: u32,
     /// Full-sample vector `(x, y)` in downscaled samples.
     pub(crate) mv: (i32, i32),
 }
@@ -590,7 +593,12 @@ impl Lookahead {
                     })
                 };
                 let (cost, [x, y]) = chosen.unwrap_or((u32::MAX, [0, 0]));
-                out.push(BlockMotion { cost, mv: (x, y) });
+                let sad = parent.map_or(u32::MAX, |motion| motion.sad);
+                out.push(BlockMotion {
+                    cost,
+                    error: block_error(sad, (self.block_luma() * self.block_luma()) as u64),
+                    mv: (x, y),
+                });
             }
             out
         })

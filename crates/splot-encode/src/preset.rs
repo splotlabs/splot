@@ -222,7 +222,8 @@ pub struct PresetParams {
     /// Strength in percent of the block-level temporal model: each
     /// superblock's qindex and lambda move with the importance of its
     /// lookahead blocks over the frame's, coded as `delta_q`. `0` is off.
-    /// `100` in every row.
+    /// `60` in every row, off in the screen-content rows, where the moves
+    /// only cost bitrate.
     pub tpl_delta_q: u8,
     /// Adaptive mini-GOP sizing, DPB multi-ref TPL, and pyramid QP level (`0..=2`, `0` off).
     /// From `1`, a mini-GOP of more than 2 frames can grow to 16, so the encoder
@@ -2210,7 +2211,7 @@ preset_table! {
         "Pyramid layers below the base that later frames may reference. Use 255 for every layer."
         reference_layers:      [  255,     2,     2,     2,     2,     2,     2,     2,     2,     2,     1],
         "Block-level temporal model strength, in percent." [0, 200]
-        tpl_delta_q:           [  100,   100,   100,   100,   100,   100,   100,   100,   100,   100,   100],
+        tpl_delta_q:           [   60,    60,    60,    60,    60,    60,    60,    60,    60,    60,    60],
         "Adaptive mini-GOP sizing, DPB multi-ref TPL, and pyramid QP level (0 off, 1 dynamic GOP + DPB TPL, 2 + pyramid QP)." [0, 2]
         tpl_pyramid:           [    0,     2,     2,     2,     2,     2,     2,     2,     1,     0,     0],
         "Strength of variance-based adaptive quantization, in percent." [0, 200]
@@ -2358,6 +2359,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             },
             chroma_lambda_pct: if i < 9 { 70 } else { 100 },
             lambda_pct: if fast { 100 } else { natural.lambda_pct },
+            tpl_delta_q: 0,
             tx_type_model_keep: Levels::all(0),
             cctx: true,
             cfl_zero_alpha: i == 0,

@@ -54,6 +54,24 @@ fn crf_adds_the_offset_and_clamps() {
     );
 }
 
+/// The base qindex is that of the window, also when the offset of a frame
+/// takes its qindex to a bound.
+#[test]
+fn bitrate_controllers_report_the_base_without_frame_offsets() {
+    let vbr = Vbr::new(100_000, (30, 1)).unwrap();
+    let cbr = Cbr::new(100_000, (500, 250), (30, 1)).unwrap();
+    for mut control in [Box::new(vbr) as Box<dyn RateController>, Box::new(cbr)] {
+        assert_eq!(control.window_base_qindex(), None);
+        let window = [0, -250].map(|offset| plan(0, FrameType::Inter, offset));
+        control.plan_window(&window);
+        let base = control.window_base_qindex();
+        assert_eq!(base, Some(control.frame_qp(&window[0])));
+        assert_eq!(control.frame_qp(&window[1]), 1);
+        assert_eq!(control.window_base_qindex(), base);
+    }
+    assert_eq!(ConstantQp { qp: 80 }.window_base_qindex(), None);
+}
+
 /// A coder whose frames cost `k * complexity / step` bits, with `k` far from
 /// the initial model: the controllers meet the target within a few windows.
 #[test]

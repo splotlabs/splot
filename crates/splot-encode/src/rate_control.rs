@@ -78,6 +78,13 @@ pub trait RateController {
     /// Returns the `base_q_idx` for the planned frame. The encoder clamps it
     /// to `1..=`[`max_qindex`] of the bit depth.
     fn frame_qp(&mut self, info: &FramePlanInfo) -> u16;
+    /// The qindex to which [`Self::frame_qp`] adds the offsets of the last
+    /// planned window. The encoder estimates the quantization noise of the
+    /// next window from it. With the default, `None`, it uses the qindex of
+    /// the last frame, which includes the offset of that frame.
+    fn window_base_qindex(&self) -> Option<u16> {
+        None
+    }
     /// Records the statistics of the frame just coded.
     fn update(&mut self, stats: &FrameStats);
     /// Records the size in bits of a show-existing temporal unit, which codes
@@ -484,6 +491,10 @@ impl RateController for Vbr {
         with_offset(self.base, info.qindex_offset, info.bit_depth)
     }
 
+    fn window_base_qindex(&self) -> Option<u16> {
+        (self.planned_end > 0).then_some(self.base)
+    }
+
     /// Adds the frame to the drift and updates its rate model.
     fn update(&mut self, stats: &FrameStats) {
         let planned = self
@@ -585,6 +596,10 @@ impl RateController for Cbr {
             .pending
             .saturating_add(predicted.saturating_sub(self.vbr.frame_bits as i64));
         qindex
+    }
+
+    fn window_base_qindex(&self) -> Option<u16> {
+        self.vbr.window_base_qindex()
     }
 
     fn update(&mut self, stats: &FrameStats) {

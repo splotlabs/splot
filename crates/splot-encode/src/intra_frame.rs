@@ -712,17 +712,17 @@ impl IntraFrameCoder {
         let resized =
             crate::resize::frame_size_override(src, (self.params.width, self.params.height))
                 .is_some();
-        let costs = (!resized)
+        let importance = (!resized)
             .then(|| self.importance.frames.get(&plan.display_index))
             .flatten();
-        if costs.is_none() && self.preset.ssim_aq == 0 {
+        if importance.is_none() && self.preset.ssim_aq == 0 {
             return Vec::new();
         }
         let grid = self.superblock_grid(plan, src);
-        let imp = (self.importance.strength, self.importance.centred);
-        let mut quant = costs.map_or_else(
+        let (blocks, strength) = (self.importance.grid, self.importance.strength);
+        let mut quant = importance.map_or_else(
             || vec![(0, 0); grid.0 * grid.1],
-            |costs| tpl::superblock_quant(costs, self.importance.grid, grid, imp),
+            |logs| tpl::superblock_quant(logs, blocks, grid, strength),
         );
         if self.preset.ssim_aq > 0 {
             let boost = tpl::ssim_lambda_log2(src, grid, self.preset.ssim_aq, Some(qindex));
