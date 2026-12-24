@@ -4,6 +4,8 @@
 //! Luma palette syntax and color maps of the encoder facade: § 5.20.8.1
 //! `palette_mode_info` and § 5.20.8.4 `palette_tokens`.
 
+use crate::rd::Bits;
+use crate::rd::coeff_rate::RateSink;
 use crate::symbol_encoder::SymbolSink;
 use splot_core::headers::frame::ceil_log2;
 use splot_core::symbol::Symbol;
@@ -175,23 +177,7 @@ impl IntraTileSyntax {
             rest[len] = color.into();
             len += 1;
         }
-        let rest = &rest[..len];
-        let Some(&first) = rest.first() else {
-            return Ok(());
-        };
-        literal(symbols, first, bits)?;
-        let Some(largest) = rest.windows(2).map(|pair| pair[1] - pair[0] - 1).max() else {
-            return Ok(());
-        };
-        let min_bits = bits - 3;
-        let extra = (u32::BITS - largest.leading_zeros()).saturating_sub(min_bits);
-        literal(symbols, extra, 2)?;
-        let mut delta_bits = min_bits + extra;
-        for pair in rest.windows(2) {
-            literal(symbols, pair[1] - pair[0] - 1, delta_bits)?;
-            delta_bits = delta_bits.min(ceil_log2((1 << bits) - pair[1] - 1));
-        }
-        Ok(())
+        write_new_colors(symbols, &rest[..len], bits)
     }
 
     /// Writes § 5.20.8.4 `palette_tokens` of the planned leaf: nothing for a
@@ -207,8 +193,40 @@ impl IntraTileSyntax {
         };
         let (.., w, h) = planned.rect;
         let size = planned.palette.size();
-        let (cols, rows) = planned.onscreen;
         let map = core::mem::take(&mut self.palette_map);
+        let result = self.write_color_map(symbols, &map, (w, h), planned.onscreen, size);
+        self.palette_map = map;
+        result
+    }
+
+    /// The rate of `palette` with the `w x h` color `map`, with the rows of the
+    /// tile as they stand and no color in the palette cache.
+    pub(crate) fn palette_rate(
+        &mut self,
+        palette: &Palette,
+        map: &[u8],
+        (w, h): (usize, usize),
+    ) -> Result<Bits> {
+        let sink = &mut RateSink::frozen();
+        let size = palette.colors().len();
+        self.put(sink, TileCdfSelector::PaletteYMode, 1)?;
+        self.put(sink, TileCdfSelector::PaletteYSize, size - 2)?;
+        let bits = u32::from(self.tools.bit_depth.bits());
+        write_new_colors(sink, &palette.colors.map(u32::from)[..size], bits)?;
+        self.write_color_map(sink, map, (w, h), (w, h), size)?;
+        Ok(sink.bits)
+    }
+
+    /// Writes the `w x h` color `map` of a palette of `size` colors, of which
+    /// `cols x rows` samples are coded.
+    fn write_color_map(
+        &mut self,
+        symbols: &mut impl SymbolSink,
+        map: &[u8],
+        (w, h): (usize, usize),
+        (cols, rows): (usize, usize),
+        size: usize,
+    ) -> Result<()> {
         let lines = |transposed: bool| -> (usize, usize) {
             if transposed {
                 (cols, rows)
@@ -239,48 +257,65 @@ impl IntraTileSyntax {
                 .count()
         };
         let transposed = w < 64 && h < 64 && copies(true) > copies(false);
-        let result = (|| {
-            if w < 64 && h < 64 {
-                literal(symbols, u32::from(transposed), 1)?;
-            }
-            let (outer, inner) = lines(transposed);
-            let mut previous = 3;
-            for i in 0..outer {
-                let flag = identity(transposed, i);
-                self.put(
-                    symbols,
-                    TileCdfSelector::IdentityRowY { ctx: previous },
-                    flag.into(),
-                )?;
-                previous = usize::from(flag);
-                for j in 0..inner {
-                    if flag == 2 || (flag == 1 && j > 0) {
-                        continue;
-                    }
-                    let (r, c) = if transposed { (j, i) } else { (i, j) };
-                    let index = map[r * w + c];
-                    if r == 0 && c == 0 {
-                        write_uniform(symbols, index.into(), size)?;
-                        continue;
-                    }
-                    let (ctx, order) = palette_color_index_context(&map, w, r, c)
-                        .map_err(|_| EncoderSyntaxError::Unsupported("palette color index"))?;
-                    let symbol = order[..size]
-                        .iter()
-                        .position(|&color| color == index)
-                        .ok_or(EncoderSyntaxError::Unsupported("palette color index"))?;
-                    let selector = TileCdfSelector::PaletteYColorIndex {
-                        palette_size: size,
-                        ctx,
-                    };
-                    self.put(symbols, selector, symbol)?;
+        if w < 64 && h < 64 {
+            literal(symbols, u32::from(transposed), 1)?;
+        }
+        let (outer, inner) = lines(transposed);
+        let mut previous = 3;
+        for i in 0..outer {
+            let flag = identity(transposed, i);
+            self.put(
+                symbols,
+                TileCdfSelector::IdentityRowY { ctx: previous },
+                flag.into(),
+            )?;
+            previous = usize::from(flag);
+            for j in 0..inner {
+                if flag == 2 || (flag == 1 && j > 0) {
+                    continue;
                 }
+                let (r, c) = if transposed { (j, i) } else { (i, j) };
+                let index = map[r * w + c];
+                if r == 0 && c == 0 {
+                    write_uniform(symbols, index.into(), size)?;
+                    continue;
+                }
+                let (ctx, order) = palette_color_index_context(map, w, r, c)
+                    .map_err(|_| EncoderSyntaxError::Unsupported("palette color index"))?;
+                let symbol = order[..size]
+                    .iter()
+                    .position(|&color| color == index)
+                    .ok_or(EncoderSyntaxError::Unsupported("palette color index"))?;
+                let selector = TileCdfSelector::PaletteYColorIndex {
+                    palette_size: size,
+                    ctx,
+                };
+                self.put(symbols, selector, symbol)?;
             }
-            Ok(())
-        })();
-        self.palette_map = map;
-        result
+        }
+        Ok(())
     }
+}
+
+/// Writes the ascending colors `rest` that are not in the palette cache
+/// (§ 5.20.8.1).
+fn write_new_colors(symbols: &mut impl SymbolSink, rest: &[u32], bits: u32) -> Result<()> {
+    let Some(&first) = rest.first() else {
+        return Ok(());
+    };
+    literal(symbols, first, bits)?;
+    let Some(largest) = rest.windows(2).map(|pair| pair[1] - pair[0] - 1).max() else {
+        return Ok(());
+    };
+    let min_bits = bits - 3;
+    let extra = (u32::BITS - largest.leading_zeros()).saturating_sub(min_bits);
+    literal(symbols, extra, 2)?;
+    let mut delta_bits = min_bits + extra;
+    for pair in rest.windows(2) {
+        literal(symbols, pair[1] - pair[0] - 1, delta_bits)?;
+        delta_bits = delta_bits.min(ceil_log2((1 << bits) - pair[1] - 1));
+    }
+    Ok(())
 }
 
 /// The color map of luma block `(x, y, width, height)` of the `planned`
