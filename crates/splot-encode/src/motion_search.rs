@@ -306,40 +306,30 @@ impl MotionSearch {
         &self,
         block: (usize, usize, usize, usize),
     ) -> Option<(&[u16], usize)> {
-        let (x, y, width, height) = block;
         let (reference, mv) = (0..self.references.len())
             .filter_map(|r| Some((r, self.open_loop_leaf(r, block)?)))
             .min_by_key(|(_, leaf)| leaf.sad)
             .and_then(|(r, leaf)| Some((r, leaf.seeds[0]?)))
             .unwrap_or((0, MotionVector::default()));
-        let reference = self.references.get(reference).filter(|r| !r.scaled)?;
-        let (x, y) = (x as i32 + mv.col / FULL, y as i32 + mv.row / FULL);
-        let samples = reference.full.block(x, y, width, height)?;
-        Some((samples, reference.full.stride))
+        self.samples_at(reference, (mv.col / FULL, mv.row / FULL), block)
+    }
+
+    /// The samples of list reference `reference` that a vector of whole samples
+    /// gives `block`, and their stride; `None` when that reference is scaled.
+    pub(crate) fn samples_at(
+        &self,
+        reference: usize,
+        (dx, dy): (i32, i32),
+        (x, y, width, height): (usize, usize, usize, usize),
+    ) -> Option<(&[u16], usize)> {
+        let reference = &self.references.get(reference).filter(|r| !r.scaled)?.full;
+        let samples = reference.block(x as i32 + dx, y as i32 + dy, width, height)?;
+        Some((samples, reference.stride))
     }
 
     /// The lookahead open-loop motion fields stored for each list reference.
     pub(crate) fn open_loop(&self) -> &[Option<Arc<FrameMotion>>] {
         &self.open_loop
-    }
-
-    /// Co-located SAD between `source` and `ref 0` over `(left, top, width, height)`.
-    pub(crate) fn colocated_sad(
-        &self,
-        (left, top, width, height): (usize, usize, usize, usize),
-    ) -> Option<u64> {
-        let reference = &self.references.first()?.full;
-        let dims = BlockDims::new(width, height).ok()?;
-        let (sx, sy) = (left as i32, top as i32);
-        let src = self.source.full.block(sx, sy, width, height)?;
-        let pred = reference.block(sx, sy, width, height)?;
-        Some(u64::from(fullpel_sad(
-            src,
-            self.source.full.stride,
-            pred,
-            reference.stride,
-            dims,
-        )))
     }
 
     #[cfg(test)]
@@ -874,9 +864,7 @@ impl MotionSearch {
                 return (best.1, false, best.0, true);
             }
         }
-        if (self.fast_me < 2
-            || (u64::from(best_sad) << decimate)
-                > (((width * height) as u64) << usize::from(width.max(height) >= 16)))
+        if (self.fast_me < 2 || (u64::from(best_sad) << decimate) > (width * height) as u64 >> 2)
             && let Some((hpos, hcost, hsad)) = ref_frame
                 .filter(|&r| self.fast_me < 2 || r == 0 || width.max(height) <= 32)
                 .and_then(|r| self.hash_search_cost(r, block, pred))
@@ -1211,8 +1199,13 @@ impl MotionSearch {
 
     /// The SAD of `block` at the zero vector of an unscaled reference 0.
     pub(crate) fn zero_sad(&self, block: (usize, usize, usize, usize)) -> Option<u64> {
-        self.references.first().filter(|r| !r.scaled)?;
-        self.colocated_sad(block)
+        let (left, top, width, height) = block;
+        let (reference, stride) = self.samples_at(0, (0, 0), block)?;
+        let source = &self.source.full;
+        let samples = source.block(left as i32, top as i32, width, height)?;
+        let dims = BlockDims::new(width, height).ok()?;
+        let sad = fullpel_sad(samples, source.stride, reference, stride, dims);
+        Some(u64::from(sad))
     }
 
     pub(crate) fn mv_sad_strided(
