@@ -122,7 +122,9 @@ impl<T: ReconSample> CurrentFrameSurface<'_, T> {
             let max = self.info().bit_depth().max_sample();
             let (dst, dst_st, local, rc) = self.resolve_clipped_target_mut(pl, rc)?;
             validate_write_source_with(be, pl, rc, src, src_st, dst_st, max)?;
-            copy_into_rect(dst, dst_st, local, rc, (src, src_st), copy_row_samples)
+            let (dst, _) = contiguous_span(dst, dst_st, local.0, local.1, rc)?;
+            copy_disjoint_rect(src, src_st, dst, dst_st, rc.width(), rc.height());
+            Ok(())
         };
         "The target `Self::with_contiguous_rect_mut` runs on, or `None` if clipped or invalid."
         fn rect_mut(&mut self, pl: PlaneId, rc: PlaneRect) -> Option<(&mut [T], usize)> => if let Self::Frame(w) = self { w.plane_mut(pl).ok()?.rect_mut(rc) } else { self.contiguous_rect(pl, rc).ok()? };
@@ -751,23 +753,6 @@ fn ensure_rect_in_storage(pl: PlaneId, st: PlaneSize, rc: PlaneRect) -> Result<(
     }
 }
 
-#[inline]
-fn copy_into_rect<T, S>(
-    target: &mut [T],
-    st: usize,
-    (lx, ly): (usize, usize),
-    rc: PlaneRect,
-    (src, src_st): (&[S], usize),
-    mut copy_row: impl FnMut(&mut [T], &[S]),
-) -> Result<()> {
-    let (dst, _) = contiguous_span(target, st, lx, ly, rc)?;
-    for row in 0..rc.height() {
-        let (s, d) = (row * src_st, row * st);
-        copy_row(&mut dst[d..d + rc.width()], &src[s..s + rc.width()]);
-    }
-    Ok(())
-}
-
 #[inline(always)]
 fn copy_disjoint_rect<T: ReconSample>(
     src: &[T],
@@ -850,10 +835,8 @@ fn validate_write_source_with<T: ReconSample>(
         .checked_mul(dst_st)
         .and_then(|s| s.checked_add(rc.x()))
         .ok_or(ovf("current-frame workspace global target row offset"))?;
-    if src_st == rc.width()
-        && let Some(span) = rc.width().checked_mul(rc.height())
-        && let Some(s) = src.get(..span)
-        && !crate::sample_range::samples_exceed_with(be, s, max)
+    if max >= T::MAX_VALUE
+        || src_st == rc.width() && !crate::sample_range::samples_exceed_with(be, &src[..exp], max)
     {
         return Ok(());
     }
