@@ -21,10 +21,12 @@ use splot_parallel::WorkerPool;
 
 use crate::config::Config;
 use crate::frame::SourceFrame;
+use crate::gop::GopFrame;
 use crate::hme::{self, FrameMotion, Plane, Pyramid};
 use crate::kernels::motion::{Motion, sad8x8};
 use crate::kernels::{intra_costs8x8, satd8x8};
 use crate::preset::PresetParams;
+use crate::rate_control::FrameType;
 
 /// The open-loop motion of `(frame, reference)` pairs of display indices.
 pub(crate) type OpenLoopMotion = BTreeMap<(u64, u64), Arc<FrameMotion>>;
@@ -49,6 +51,8 @@ const FAST_QUARTER_SCALE_FROM: u64 = 352 * 288;
 /// The SATD of a block per unit of its fast cost at the same scale: the
 /// medians of five clips are 4.1 to 8.0, and the median of these is 6.
 const SATD_PER_FAST_COST: u64 = 6;
+/// Regions per side of a frame in [`Lookahead::steady_frames`].
+const REGIONS: usize = 8;
 
 /// The best inter prediction of one block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,6 +69,8 @@ struct Analysis {
     full: Option<Plane>,
     pyramid: Pyramid,
     intra: Vec<u32>,
+    /// The [`region_sums`] of a row with BAWP; empty without.
+    regions: Vec<u32>,
 }
 
 /// What a frame that enters the lookahead shows, with a display index.
@@ -92,6 +98,8 @@ pub(crate) struct Lookahead {
     /// Whether the row is for screen content; fast analysis then searches less.
     pub(crate) is_screen: bool,
     has_prev_ratio: bool,
+    /// The preset's `bawp`.
+    bawp: bool,
     frames: VecDeque<Analysis>,
     motion: BTreeMap<(u64, u64), Vec<BlockMotion>>,
     /// The open-loop motion of each searched pair whose current frame is not
@@ -143,6 +151,7 @@ impl Lookahead {
             fast_hme,
             is_screen: false,
             has_prev_ratio: false,
+            bawp: preset.bawp,
             frames: VecDeque::new(),
             motion: BTreeMap::new(),
             fields: (preset.me_seeds > 0
@@ -182,11 +191,17 @@ impl Lookahead {
             (Some(full), pyramid)
         };
         let intra = self.intra_costs(pyramid.level(self.shift as usize));
+        let regions = if self.bawp {
+            region_sums(pyramid.level(2))
+        } else {
+            Vec::new()
+        };
         self.frames.push_back(Analysis {
             display_index,
             full,
             pyramid,
             intra,
+            regions,
         });
         let previous = display_index.checked_sub(1)?;
         let jumps = |ratio: u64, before: u64| {
@@ -438,6 +453,41 @@ impl Lookahead {
         self.fields.clone()
     }
 
+    /// The frames of `plan` that need no BAWP: against the nearest reference
+    /// before and after them, of `plan` or `coded_before`, fewer than 70% of
+    /// the regions change their mean luma by more than 0.5% in one direction.
+    /// A fade changes all regions alike, a pan or an object does not.
+    pub(crate) fn steady_frames(&self, plan: &[GopFrame], coded_before: Option<u64>) -> Vec<u64> {
+        let mut references: Vec<u64> = coded_before.into_iter().collect();
+        let mut steady = Vec::new();
+        for frame in plan.iter().filter(|_| self.bawp) {
+            let display = frame.display_index;
+            if frame.frame_type == FrameType::Key {
+                references.clear();
+            }
+            if !nearest(&references, display).any(|then| self.brightness_changes(display, then)) {
+                steady.push(display);
+            }
+            if frame.refresh_frame_flags != 0 {
+                references.push(display);
+            }
+        }
+        steady
+    }
+
+    fn brightness_changes(&self, current: u64, reference: u64) -> bool {
+        let (Some(now), Some(then)) = (self.frame(current), self.frame(reference)) else {
+            return true;
+        };
+        let changed = |up: bool| {
+            let pairs = now.regions.iter().zip(&then.regions);
+            pairs
+                .filter(|&(&a, &b)| (a > b) == up && 200 * u64::from(a.abs_diff(b)) > u64::from(a))
+                .count()
+        };
+        10 * changed(true).max(changed(false)) >= 7 * now.regions.len()
+    }
+
     /// Frame `display_index`; the held frames have consecutive indices.
     fn frame(&self, display_index: u64) -> Option<&Analysis> {
         let first = self.frames.front()?.display_index;
@@ -535,6 +585,34 @@ impl Lookahead {
     }
 }
 
+/// The last frame of `coded` before `display` and the first one after it.
+pub(crate) fn nearest(coded: &[u64], display: u64) -> impl Iterator<Item = u64> + use<> {
+    let past = coded.iter().filter(|&&d| d < display).max().copied();
+    let future = coded.iter().filter(|&&d| d > display).min().copied();
+    past.into_iter().chain(future)
+}
+
+/// The luma sums of a grid of at most [`REGIONS`] regions per side of `plane`.
+fn region_sums(plane: &Plane) -> Vec<u32> {
+    let Some(view) = plane.visible() else {
+        return Vec::new();
+    };
+    let (width, height) = (view.width(), view.height());
+    let (cols, rows) = (width.min(REGIONS), height.min(REGIONS));
+    let mut sums = vec![0; cols * rows];
+    for y in 0..height {
+        let row = plane.row(y);
+        for (col, sum) in sums[y * rows / height * cols..][..cols]
+            .iter_mut()
+            .enumerate()
+        {
+            let samples = &row[col * width / cols..(col + 1) * width / cols];
+            *sum += samples.iter().map(|&v| u32::from(v)).sum::<u32>();
+        }
+    }
+    sums
+}
+
 fn fast_cost(sad: u32) -> u32 {
     sad + (sad >> 2)
 }
@@ -556,6 +634,8 @@ fn map_pairs<T: Send, R: Send>(
 pub(crate) mod tests {
 
     use super::*;
+    use crate::gop::{GopPlanner, GopStep};
+    use splot_recon::BitDepth;
 
     /// A textured frame shifted right by `shift` luma samples; `scene` changes
     /// the texture.
@@ -597,6 +677,57 @@ pub(crate) mod tests {
         lookahead.retain_from(2, 2);
         assert!(lookahead.intra(0).is_none() && lookahead.motion(1, 0).is_none());
         assert!(lookahead.motion(2, 1).is_some());
+    }
+
+    /// `frame` with its samples at `level / 16` of their value.
+    pub(crate) fn dimmed(config: &Config, frame: &SourceFrame, level: usize) -> SourceFrame {
+        let planes = frame.samples().map(|plane| {
+            let dim = |sample| (usize::from(sample) * level / 16) as u16;
+            plane.into_iter().map(dim).collect()
+        });
+        SourceFrame::new(config, frame.pts(), planes).unwrap()
+    }
+
+    /// Each frame of a fade needs BAWP. The key frame and the frames of a
+    /// still picture, a pan and a bright object that comes in do not, and a
+    /// row without BAWP asks for none.
+    #[test]
+    fn only_a_brightness_change_of_the_frame_needs_bawp() {
+        let all = [0, 8, 4, 2, 1, 3, 6, 5, 7];
+        for ([pan, dim, object], bawp, expected) in [
+            ([0, 0, 0], true, &all[..]),
+            ([2, 0, 0], true, &all),
+            ([0, 0, 8], true, &all),
+            ([2, 1, 0], true, &[0]),
+            ([2, 1, 0], false, &[]),
+        ] {
+            let mut config = Config::new(192, 128);
+            for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+                config.bit_depth = bit_depth;
+                let mut preset = *config.preset.params();
+                preset.bawp = bawp;
+                let mut lookahead = Lookahead::new(&config, &preset, None);
+                for at in 0..9 {
+                    let pts = at as u64;
+                    let mut source = frame(&config, pts, pan * at, 0).samples();
+                    for row in source[0].chunks_mut(192) {
+                        row[..object * at].fill(250);
+                    }
+                    let source = SourceFrame::new(&config, pts, source).unwrap();
+                    lookahead.push(&dimmed(&config, &source, 16 - dim * at), pts);
+                }
+                let mut planner = GopPlanner::new(config.keyint, 8);
+                let steps = [1, 8].map(|len| planner.plan(len).unwrap()).concat();
+                let plan: Vec<GopFrame> = steps
+                    .into_iter()
+                    .filter_map(|step| match step {
+                        GopStep::Code(frame) => Some(frame),
+                        GopStep::ShowExisting { .. } => None,
+                    })
+                    .collect();
+                assert_eq!(lookahead.steady_frames(&plan, None), expected);
+            }
+        }
     }
 
     /// The frame after a jump shows a flash only when it continues the frame
