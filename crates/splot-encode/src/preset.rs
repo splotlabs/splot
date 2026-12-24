@@ -90,12 +90,13 @@ pub struct PresetParams {
     pub tcq_type_trellis: bool,
     /// The candidates of a mode, transform-partition or leaf choice that
     /// get a full trial, with RDOQ and the transform-type search: `0` gives
-    /// every candidate a `DCT_DCT` deadzone trial and only a leaf's final
-    /// trial runs both; `255` gives every candidate a full trial; between,
-    /// MDS1 ranks every candidate by the deadzone trial and this many of
-    /// the best get the full trial (MDS2) that decides. A `fast_md` 1 search
-    /// of the tree gives none, so at p3 to p5 the `4` of the key frame acts
-    /// only in `leaf_refine`.
+    /// every candidate a `DCT_DCT` deadzone trial, and only a leaf's final
+    /// trial and a choice between an IntraBC copy and the palette or FSC
+    /// leaf that won run both; `255` gives every candidate a full trial;
+    /// between, MDS1 ranks every candidate by the deadzone trial and this
+    /// many of the best get the full trial (MDS2) that decides. A `fast_md`
+    /// 1 search of the tree gives none, so at p3 to p5 the `4` of the key
+    /// frame acts only in `leaf_refine`.
     pub full_trials: Levels<u8>,
     /// Luma transform-type search depth: depth `d` tries the first `2 * d +
     /// 1` types a block offers, most probable first. `0` codes every intra
