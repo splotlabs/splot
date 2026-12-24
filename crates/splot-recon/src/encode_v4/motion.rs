@@ -323,6 +323,13 @@ pub(crate) fn fast_bilinear_predict_v4_impl(
         return true;
     }
     if width == 16 && height.is_multiple_of(2) {
+        let join = |top, bottom| {
+            _mm512_inserti64x4::<1>(
+                _mm512_castsi256_si512(crate::avx512_v4::load_u16x16(top)),
+                crate::avx512_v4::load_u16x16(bottom),
+            )
+        };
+
         let (oc, _) = dst.as_chunks_mut::<32>();
         let two = _mm512_set1_epi16(2);
         if yf == 0 {
@@ -344,23 +351,15 @@ pub(crate) fn fast_bilinear_predict_v4_impl(
                 ) else {
                     return false;
                 };
-                let v00 = _mm512_inserti64x4::<1>(
-                    _mm512_castsi256_si512(crate::avx512_v4::load_u16x16(a0)),
-                    crate::avx512_v4::load_u16x16(b0),
-                );
-                let v01 = _mm512_inserti64x4::<1>(
-                    _mm512_castsi256_si512(crate::avx512_v4::load_u16x16(a1)),
-                    crate::avx512_v4::load_u16x16(b1),
-                );
+                let v00 = join(a0, b0);
+                let v01 = join(a1, b1);
                 crate::avx512_v4::store_u16x32(&mut oc[pair], _mm512_avg_epu16(v00, v01));
             }
         } else if xf == 0 {
             for pair in 0..oc.len() {
                 let y = pair * 2;
-                let (Some(a0), Some(b0), Some(a1), Some(b1)) = (
+                let (Some(a0), Some(b0), Some(b1)) = (
                     pred.get(y * pred_stride..)
-                        .and_then(<[u16]>::first_chunk::<16>),
-                    pred.get((y + 1) * pred_stride..)
                         .and_then(<[u16]>::first_chunk::<16>),
                     pred.get((y + 1) * pred_stride..)
                         .and_then(<[u16]>::first_chunk::<16>),
@@ -369,14 +368,8 @@ pub(crate) fn fast_bilinear_predict_v4_impl(
                 ) else {
                     return false;
                 };
-                let v00 = _mm512_inserti64x4::<1>(
-                    _mm512_castsi256_si512(crate::avx512_v4::load_u16x16(a0)),
-                    crate::avx512_v4::load_u16x16(b0),
-                );
-                let v10 = _mm512_inserti64x4::<1>(
-                    _mm512_castsi256_si512(crate::avx512_v4::load_u16x16(a1)),
-                    crate::avx512_v4::load_u16x16(b1),
-                );
+                let v00 = join(a0, b0);
+                let v10 = join(b0, b1);
                 crate::avx512_v4::store_u16x32(&mut oc[pair], _mm512_avg_epu16(v00, v10));
             }
         } else {
@@ -402,16 +395,10 @@ pub(crate) fn fast_bilinear_predict_v4_impl(
                 ) else {
                     return false;
                 };
-                let l0a = crate::avx512_v4::load_u16x16(r0a);
-                let l0b = crate::avx512_v4::load_u16x16(r0b);
-                let l1a = crate::avx512_v4::load_u16x16(r1a);
-                let l1b = crate::avx512_v4::load_u16x16(r1b);
-                let l2a = crate::avx512_v4::load_u16x16(r2a);
-                let l2b = crate::avx512_v4::load_u16x16(r2b);
-                let v00 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(l0a), l1a);
-                let v01 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(l0b), l1b);
-                let v10 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(l1a), l2a);
-                let v11 = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(l1b), l2b);
+                let v00 = join(r0a, r1a);
+                let v01 = join(r0b, r1b);
+                let v10 = join(r1a, r2a);
+                let v11 = join(r1b, r2b);
                 crate::avx512_v4::store_u16x32(&mut oc[pair], avg4_u16x32(v00, v01, v10, v11, two));
             }
         }
@@ -636,14 +623,14 @@ pub(crate) fn sad8x8_x4_v4_impl(
                         return false;
                     };
                     let s = _mm512_broadcast_i64x4(crate::avx512_v4::load_u8x32(s32));
-                    let c01 = _mm512_inserti64x4::<1>(
-                        _mm512_castsi256_si512(crate::avx512_v4::load_u8x32(r0)),
-                        crate::avx512_v4::load_u8x32(r1),
-                    );
-                    let c23 = _mm512_inserti64x4::<1>(
-                        _mm512_castsi256_si512(crate::avx512_v4::load_u8x32(r2)),
-                        crate::avx512_v4::load_u8x32(r3),
-                    );
+                    let pair = |lo, hi| {
+                        _mm512_inserti64x4::<1>(
+                            _mm512_castsi256_si512(crate::avx512_v4::load_u8x32(lo)),
+                            crate::avx512_v4::load_u8x32(hi),
+                        )
+                    };
+                    let c01 = pair(r0, r1);
+                    let c23 = pair(r2, r3);
                     sum01 = _mm512_add_epi64(sum01, _mm512_sad_epu8(s, c01));
                     sum23 = _mm512_add_epi64(sum23, _mm512_sad_epu8(s, c23));
                 }
