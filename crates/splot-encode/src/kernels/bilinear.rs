@@ -10,7 +10,8 @@
 //! 64, so a weighted sum and its rounding fit a `u16` lane.
 
 use fearless_simd::{
-    Simd, SimdBase, SimdInt as _, SimdIntWiden as _, SimdNarrow as _, SimdSplit as _, i32x8, u16x16,
+    Simd, SimdBase, SimdInt as _, SimdIntWiden as _, SimdNarrow as _, SimdSplit as _, i32x8, u8x32,
+    u16x16,
 };
 #[cfg(target_arch = "aarch64")]
 use fearless_simd::{SimdInto as _, u16x8};
@@ -49,6 +50,20 @@ fn rounded_average_simd<S: Simd, T: ReconSample>(simd: S, a: &[T], b: &[T], dst:
             }
         );
         neon_rounded_average(t, a, b, dst);
+        return;
+    }
+    if dst.len() >= 32
+        && let (Some(a), Some(b), Some(dst)) =
+            (T::u8_slice(a), T::u8_slice(b), T::u8_slice_mut(dst))
+    {
+        let pairs = a.as_chunks().0.iter().zip(b.as_chunks().0);
+        for ((a, b), out) in pairs.zip(dst.as_chunks_mut().0) {
+            let (a, b) = (
+                u8x32::load_array_ref(simd, a),
+                u8x32::load_array_ref(simd, b),
+            );
+            bytes::average(simd, a, b).store_array(out);
+        }
         return;
     }
     let pairs = a.as_chunks().0.iter().zip(b.as_chunks().0);
