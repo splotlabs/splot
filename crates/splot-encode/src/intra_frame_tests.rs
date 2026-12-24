@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 
 use super::*;
 use crate::encoder_syntax::LeafBlock;
-use crate::frame::visible_planes;
 use crate::headers::{FrameTiles, build_key_frame_header};
 
 use crate::config::{RateControlMode, TileLayout};
@@ -90,9 +89,9 @@ fn install_source(
     syntax: &mut IntraTileSyntax,
     source: &SourceFrame,
     chroma: PixelFormat,
-) -> Arc<PaddedSource> {
-    let padded = PaddedSource::for_tile(source, chroma, syntax);
-    syntax.samples.set_source(Arc::clone(&padded));
+) -> Source {
+    let padded = Source::for_tile(source, chroma, syntax);
+    syntax.samples.set_source(&padded).unwrap();
     padded
 }
 
@@ -1697,9 +1696,8 @@ fn inter_stream_of(
             (&[], &[], ExtendedLayerId::BASE),
         )
         .unwrap();
-    let planes = visible_planes(&recon);
     expected.extend(raw_bytes(
-        planes.iter().map(Vec::as_slice),
+        recon.samples().iter().map(Vec::as_slice),
         config.bit_depth,
     ));
     units.push(unit);
@@ -1804,7 +1802,7 @@ struct ToolCount<'a, 'b>(&'a mut SourceResidualCoder<'b>, [usize; 2]);
 impl ResidualCoder for ToolCount<'_, '_> {
     fn palette_map(
         &mut self,
-        samples: &crate::encoder_syntax::TileSamples,
+        samples: &crate::encoder_syntax::Samples,
         leaf: &crate::encoder_syntax::LeafBlock,
         palette: &crate::encoder_syntax::Palette,
     ) -> core::result::Result<&[u8], TileWriterError> {
@@ -1892,13 +1890,8 @@ fn search_frame_at(
         lambda,
     );
     residual.context = coder.preset_context(plan, u32::from(qindex));
-    let (luma, stride, width, height) = padded.luma();
-    let bv_search = crate::intrabc::BvSearch::new(
-        luma,
-        stride,
-        (width, height),
-        writer.syntax().superblock_size4() * 4,
-    );
+    let bv_search =
+        crate::intrabc::BvSearch::of_source(&padded, writer.syntax().superblock_size4() * 4);
     residual.intrabc = (core.allow_intrabc == Some(true)).then_some(&bv_search);
     let (mut trees, mut counts) = (Vec::new(), [0; 2]);
     while writer.next_superblock_root().is_some() {

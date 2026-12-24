@@ -13,10 +13,10 @@ fn side() -> impl Strategy<Value = usize> {
 }
 
 /// The SAD, SSE, SATD and residual of a block.
-fn costs<A: ReconSample, B: ReconSample>(
+fn costs<T: ReconSample>(
     kernels: &impl EncoderKernels,
-    (a, sa): (&[A], usize),
-    (b, sb): (&[B], usize),
+    (a, sa): (&[T], usize),
+    (b, sb): (&[T], usize),
     dims: BlockDims,
 ) -> (u32, u64, u64, Vec<i32>) {
     let mut residual = vec![i32::MAX; dims.width() * dims.height()];
@@ -29,21 +29,17 @@ fn costs<A: ReconSample, B: ReconSample>(
     )
 }
 
-fn check_block<A: ReconSample, B: ReconSample>(
-    (w, h): (usize, usize),
-    (sa, sb): (usize, usize),
-    seed: u32,
-) {
+fn check_block<T: ReconSample>((w, h): (usize, usize), (sa, sb): (usize, usize), seed: u32) {
     let dims = BlockDims::new(w, h).unwrap();
-    let a: Vec<A> = samples((h - 1) * sa + w, seed);
-    let b: Vec<B> = samples((h - 1) * sb + w, !seed);
+    let a: Vec<T> = samples((h - 1) * sa + w, seed);
+    let b: Vec<T> = samples((h - 1) * sb + w, !seed);
     let (a, b) = ((&a[..], sa), (&b[..], sb));
     assert!(
         costs(&SimdKernels, a, b, dims) == costs(&ScalarKernels, a, b, dims),
         "{w}x{h}, strides {sa} and {sb}, seed {seed}"
     );
     if w >= 8 && h >= 8 {
-        let (dims, zeros) = (BlockDims::SQUARE_8, [0u16; 64]);
+        let (dims, zeros) = (BlockDims::SQUARE_8, [T::default(); 64]);
         let sad = ScalarKernels.sad(a.0, sa, &zeros, 8, dims);
         let sse = ScalarKernels.sse(a.0, sa, &zeros, 8, dims);
         assert_eq!(super::moments8x8(a.0, sa), (u64::from(sad), sse));
@@ -52,15 +48,15 @@ fn check_block<A: ReconSample, B: ReconSample>(
     }
 }
 
-fn check_sad_row<A: ReconSample, B: ReconSample>(
+fn check_sad_row<T: ReconSample>(
     (w, h): (usize, usize),
     (sa, sb): (usize, usize),
     (count, spare): (usize, usize),
     seed: u32,
 ) {
     let dims = BlockDims::new(w, h).unwrap();
-    let a: Vec<A> = samples((h - 1) * sa + w, seed);
-    let b: Vec<B> = samples((h - 1) * sb + w + count + spare, !seed);
+    let a: Vec<T> = samples((h - 1) * sa + w, seed);
+    let b: Vec<T> = samples((h - 1) * sb + w + count + spare, !seed);
     let (mut simd, mut scalar) = (vec![0; count], vec![1; count]);
     SimdKernels.sad_row(&a, sa, &b, sb, dims, &mut simd);
     ScalarKernels.sad_row(&a, sa, &b, sb, dims, &mut scalar);
@@ -77,7 +73,8 @@ fn check_intra_costs<T: ReconSample>(
     let dims = BlockDims::new(w, h).unwrap();
     let (sad, satd) = (costs(true), costs(false));
     for mode in 0..3 {
-        let sample = |i: usize| [dc, above[i % w].to_u16(), left[i / w].to_u16()][mode];
+        let dc = T::try_from_u16(dc).unwrap();
+        let sample = |i: usize| [dc, above[i % w], left[i / w]][mode];
         let pred: Vec<_> = (0..w * h).map(sample).collect();
         assert_eq!(sad[mode], ScalarKernels.sad(src, stride, &pred, w, dims));
         let expected = ScalarKernels.satd(src, stride, &pred, w, dims);
@@ -116,14 +113,11 @@ proptest! {
         count in 0usize..20, spare in 0usize..10,
     ) {
         let strides = |width| (width + pads.0, width + pads.1);
-        check_block::<u8, u8>(size, strides(size.0), seed);
-        check_block::<u8, u16>(size, strides(size.0), seed);
-        check_block::<u16, u8>(size, strides(size.0), seed);
-        check_block::<u16, u16>(size, strides(size.0), seed);
+        check_block::<u8>(size, strides(size.0), seed);
+        check_block::<u16>(size, strides(size.0), seed);
         let narrow = (4 << (seed % 2), size.1);
-        check_sad_row::<u8, u8>(narrow, strides(narrow.0), (count, spare), seed);
-        check_sad_row::<u8, u16>(narrow, strides(narrow.0), (count, spare), seed);
-        check_sad_row::<u16, u16>(narrow, strides(narrow.0), (count, spare), seed);
+        check_sad_row::<u8>(narrow, strides(narrow.0), (count, spare), seed);
+        check_sad_row::<u16>(narrow, strides(narrow.0), (count, spare), seed);
     }
 }
 
@@ -135,7 +129,7 @@ fn check_flat_costs<T: ReconSample>(
 ) {
     let dims = BlockDims::new(w, h).unwrap();
     let (area, diff) = ((w * h) as u64, u64::from(a.abs_diff(b)));
-    let (src, pred) = (vec![a; w * h], vec![T::try_from_u16(b).unwrap(); w * h]);
+    let [src, pred] = [a, b].map(|value| vec![T::try_from_u16(value).unwrap(); w * h]);
     let (sad, sse, satd, _) = costs(kernels, (&src, w), (&pred, w), dims);
     let expected = (diff * area, diff * diff * area, diff * area);
     assert_eq!((u64::from(sad), sse, satd), expected, "{w}x{h}");
@@ -160,7 +154,7 @@ fn satd_of_one_hadamard_basis_is_one_coefficient() {
     for (w, h) in [(4, 4), (8, 8), (8, 16), (16, 8), (16, 16)] {
         let dims = BlockDims::new(w, h).unwrap();
         let a = [110u8, 90].repeat(w * h / 2);
-        let b = vec![100u16; w * h];
+        let b = vec![100u8; w * h];
         assert_eq!(ScalarKernels.satd(&a, w, &b, w, dims), 10 * (w * h) as u64);
         assert_eq!(SimdKernels.satd(&a, w, &b, w, dims), 10 * (w * h) as u64);
     }
@@ -187,9 +181,9 @@ fn rejects_unsupported_sizes() {
 }
 
 /// Rows of two lengths, and the absolute differences of the shorter one.
-fn check_rows<A: ReconSample, B: ReconSample>() {
+fn check_rows<T: ReconSample>() {
     for len in tail_lengths(16) {
-        let (a, b): (Vec<A>, Vec<B>) = (samples(len, 1), samples(len + 3, 2));
+        let (a, b): (Vec<T>, Vec<T>) = (samples(len, 1), samples(len + 3, 2));
         let sse = ScalarKernels.sse_row(&a, &b);
         assert_eq!(SimdKernels.sse_row(&a, &b), sse, "{len}");
         assert_eq!(SimdKernels.sse_row(&b, &a), sse, "{len}");
@@ -205,14 +199,13 @@ fn check_rows<A: ReconSample, B: ReconSample>() {
 
 #[test]
 fn row_kernels_match_scalar_at_every_tail_length() {
-    check_rows::<u8, u8>();
-    check_rows::<u8, u16>();
-    check_rows::<u16, u16>();
+    check_rows::<u8>();
+    check_rows::<u16>();
 }
 
 /// The SSE after a residual, for whole blocks and for each visible part of
 /// them, with residuals past every limit of the sum.
-fn check_residual_sse<A: ReconSample, B: ReconSample>(max: u16) {
+fn check_residual_sse<T: ReconSample>(max: u16) {
     let mut rng = crate::test_support::Rng::new(u64::from(max));
     let extremes = [
         i32::MIN,
@@ -235,8 +228,8 @@ fn check_residual_sse<A: ReconSample, B: ReconSample>(max: u16) {
     ] {
         let dims = BlockDims::new(w, h).unwrap();
         let (sa, sb) = (w + 5, w + 3);
-        let source: Vec<A> = samples((h - 1) * sa + w, 3);
-        let pred: Vec<B> = samples((h - 1) * sb + w, 4);
+        let source: Vec<T> = samples((h - 1) * sa + w, 3);
+        let pred: Vec<T> = samples((h - 1) * sb + w, 4);
         let residual: Vec<i32> = (0..w * h)
             .map(|_| match rng.below(4) {
                 0 => extremes[rng.below(8) as usize],
@@ -257,15 +250,18 @@ fn check_residual_sse<A: ReconSample, B: ReconSample>(max: u16) {
 
 #[test]
 fn residual_sse_matches_scalar_for_every_visible_part() {
-    check_residual_sse::<u8, u8>(255);
-    check_residual_sse::<u16, u16>(255);
-    check_residual_sse::<u16, u16>(1023);
+    check_residual_sse::<u8>(255);
+    check_residual_sse::<u16>(255);
+    check_residual_sse::<u16>(1023);
 }
 
 /// The largest difference of a sample type at the accumulator limits.
 fn check_largest_difference<T: ReconSample>(value: u16) {
     let n = 65_537;
-    let (a, b) = (vec![0u16; n], vec![T::try_from_u16(value).unwrap(); n]);
+    let (a, b) = (
+        vec![T::default(); n],
+        vec![T::try_from_u16(value).unwrap(); n],
+    );
     let square = u64::from(value).pow(2);
     assert_eq!(
         super::moments8x8(&b, 8),

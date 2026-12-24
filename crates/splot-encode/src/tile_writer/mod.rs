@@ -16,14 +16,14 @@ use core::ops::Range;
 
 use crate::encoder_syntax::{
     AMVD_STEPS, EncoderReferences, EncoderSyntaxError, FrameStart, IntraTileSyntax, LeafBlock,
-    PartitionNode, TileEnd, TransformBlock, TxPartition, WarpModel, only_type,
+    PartitionNode, ReconFrame, TileEnd, TransformBlock, TxPartition, WarpModel, only_type,
 };
 use crate::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig, SymbolSink};
 use crate::write::WriteError;
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::symbol::{CdfUpdateMode, CdfValidationMode};
-use splot_recon::{DecodedFrame, ReconError};
+use splot_recon::ReconError;
 
 pub(crate) use decision::{
     BruMode, CompoundMode, CompoundModes, CompoundType, INTRA_MODES, InterMode, InterModes,
@@ -82,6 +82,8 @@ pub(crate) enum TileWriterError {
     Recon(#[from] ReconError),
     #[error(transparent)]
     Kernel(#[from] crate::kernels::KernelError),
+    #[error(transparent)]
+    SampleTypes(#[from] crate::frame::MixedDepths),
 }
 
 pub(crate) type Result<T> = core::result::Result<T, TileWriterError>;
@@ -401,7 +403,7 @@ impl KeyFrameTileWriter {
 
     /// The `tile_data` bytes and the reconstructed frame.
     #[cfg(test)]
-    pub(crate) fn finish(self) -> Result<(Vec<u8>, DecodedFrame<u16>)> {
+    pub(crate) fn finish(self) -> Result<(Vec<u8>, ReconFrame)> {
         let (tile, recon, ..) = self.finish_with_filters()?;
         Ok((tile, recon))
     }
@@ -410,7 +412,7 @@ impl KeyFrameTileWriter {
     /// coded filter choices.
     pub(crate) fn finish_with_filters(
         self,
-    ) -> Result<(Vec<u8>, DecodedFrame<u16>, TileEnd, filters::CodedFilters)> {
+    ) -> Result<(Vec<u8>, ReconFrame, TileEnd, filters::CodedFilters)> {
         if self.written != self.superblocks {
             return Err(TileWriterError::TileIncomplete {
                 written: self.written,

@@ -138,6 +138,8 @@ pub trait ReconSample:
     const TYPE_NAME: &'static str;
     /// Maximum value representable by this storage type.
     const MAX_VALUE: u16;
+    /// A 64x64 block of zero samples.
+    const ZERO_BLOCK: &'static [Self; 64 * 64];
     /// Converts the sample to `u16` for bit-depth range validation.
     fn to_u16(self) -> u16;
     /// Converts a decoded sample value into this storage type.
@@ -171,11 +173,12 @@ pub trait ReconSample:
 }
 
 macro_rules! impl_recon_sample {
-    ($ty:ty, $name:literal, $max:expr, $var:ident, $take:ident, $sl:ident, $slm:ident,
+    ($ty:ty, $var:ident, $take:ident, $sl:ident, $slm:ident,
      |$s:ident| $to:expr, |$v:ident| $from:expr, |$e:ident, $t:ident| $dv:expr) => {
         impl ReconSample for $ty {
-            const TYPE_NAME: &'static str = $name;
-            const MAX_VALUE: u16 = $max;
+            const TYPE_NAME: &'static str = stringify!($ty);
+            const MAX_VALUE: u16 = <$ty>::MAX as u16;
+            const ZERO_BLOCK: &'static [Self; 64 * 64] = &[0; 64 * 64];
             fn retire_planes(s: crate::FramePlaneSamples<Self>) -> crate::RetiredFramePlanes { crate::RetiredFramePlanes::$var(s) }
             fn reclaim_planes(r: &mut crate::RetiredFramePlanes) -> crate::FramePlaneSamples<Self> { r.$take() }
             fn to_u16($s) -> u16 { $to }
@@ -188,8 +191,6 @@ macro_rules! impl_recon_sample {
 }
 impl_recon_sample!(
     u8,
-    "u8",
-    u8::MAX as u16,
     Eight,
     take_eight,
     u8_slice,
@@ -204,8 +205,6 @@ impl_recon_sample!(
 );
 impl_recon_sample!(
     u16,
-    "u16",
-    u16::MAX,
     Ten,
     take_ten,
     u16_slice,

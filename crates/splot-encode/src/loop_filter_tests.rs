@@ -20,9 +20,9 @@ use super::cdef_rate;
 use super::samples::{FilterFrames, Stage};
 use crate::config::{Config, RateControlMode, TileLayout};
 use crate::encoder::{CodedFrame, FrameCoder};
-use crate::frame::{SourceFrame, visible_planes};
+use crate::frame::{SourceFrame, by_depth};
 use crate::intra_frame::IntraFrameCoder;
-use crate::padded_source::PaddedSource;
+use crate::padded_source::Source;
 use crate::preset::Preset;
 use crate::rd::Lambda;
 use crate::test_support::{
@@ -225,7 +225,10 @@ fn gdf_skips_frames_with_a_lossless_segment() {
         blocks: &[],
         refs: &refs,
     };
-    assert!(crate::encoder_syntax::gdf_errors(&seq, &core, (recon, recon), flags).is_err());
+    let errors = by_depth!(recon, recon => {
+        crate::encoder_syntax::gdf_errors(&seq, &core, (recon, recon), flags).is_err()
+    });
+    assert!(errors);
 }
 
 #[test]
@@ -334,7 +337,7 @@ fn ccso_classes_match_the_decoder_output(tiled: bool) {
     assert_eq!(seq.filter.disable_loopfilters_across_tiles, tiled);
     let view = seq.clone();
     let (_, start, ..) = coded.reference.unwrap();
-    let mut recon = coded.recon.into_inner().unwrap();
+    let mut recon = by_depth!(map coded.recon, recon => recon.into_inner().unwrap());
     let cases = [
         ccso_plane((false, 2, false), (1, 0, 3), |k| ((k * 5 + 3) % 8) as u8),
         ccso_plane((false, 5, true), (0, 1, 1), |k| (7 - k % 8) as u8),
@@ -361,11 +364,12 @@ fn ccso_classes_match_the_decoder_output(tiled: bool) {
         assert!(grid.rows * grid.cols > 1, "{grid:?}");
         let on = vec![vec![1; grid.rows * grid.cols]; 3];
         let recorder = FilterRecorder::new(&seq, &core).unwrap();
-        let out =
-            apply_loop_filters(&seq, &core, &recorder, &recon, (&[], &on, None), &[]).unwrap();
-        let source = SourceFrame::new(&config, 0, visible_planes(&out)).unwrap();
+        let out = by_depth!(map &recon, recon => {
+            apply_loop_filters(&seq, &core, &recorder, recon, (&[], &on, None), &[]).unwrap()
+        });
+        let source = SourceFrame::new(&config, 0, out.samples()).unwrap();
         let (width, height) = (config.width as usize, config.height as usize);
-        let padded = PaddedSource::new(&source, config.chroma, width + 8, height + 8);
+        let padded = Source::new(&source, config.chroma, width + 8, height + 8);
         let frames = FilterFrames::new(&seq, &recorder, &padded, (&core, vec![recon])).unwrap();
         let input = CcsoInput {
             seq: &seq,
@@ -509,8 +513,8 @@ fn parallel_cdef_and_deblocking_match_across_thread_counts() {
                 parallel.temporal_unit, baseline.temporal_unit,
                 "case {index} threads {threads}: temporal unit differs from 1T"
             );
-            assert_eq!(
-                *parallel.recon, *baseline.recon,
+            assert!(
+                parallel.recon.same_frame(&baseline.recon),
                 "case {index} threads {threads}: recon differs from 1T"
             );
         }

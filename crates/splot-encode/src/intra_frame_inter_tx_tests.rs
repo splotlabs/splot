@@ -194,7 +194,7 @@ fn an_uneven_split_leaf_ends_as_a_second_trial_of_its_choice() {
         assert!(syntax.luma_tx_partitions(&leaf)?.len() > 1);
         let motion = MotionSearch::new(
             syntax,
-            syntax.samples.source(),
+            &syntax.samples.source(),
             (preset, crate::preset::PresetContext::default()),
             lambda,
             Vec::new(),
@@ -263,7 +263,7 @@ fn a_repeat_leaf_codes_its_searched_choice_or_searches_again() {
         assert!(!first.same_block(&syntax.leaf(top_left(syntax, root, 16))?));
         let motion = MotionSearch::new(
             syntax,
-            syntax.samples.source(),
+            &syntax.samples.source(),
             (preset, crate::preset::PresetContext::default()),
             lambda,
             Vec::new(),

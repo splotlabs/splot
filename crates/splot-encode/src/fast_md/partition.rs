@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use super::screen_tree::ScreenTree;
-use crate::encoder_syntax::TileSamples;
+use crate::encoder_syntax::Samples;
 use crate::hme::FrameMotion;
 use crate::intrabc::BvSearch;
 use crate::preset::{PresetContext, PresetParams};
@@ -156,7 +156,7 @@ impl FastSplitMask {
 pub(super) fn select_fast_levels(
     fast_md_level: u8,
     open_loop: Option<&[Option<Arc<FrameMotion>>]>,
-    source: (&TileSamples, Option<&BvSearch>),
+    source: (&Samples, Option<&BvSearch>),
     rect: Option<(usize, usize, usize)>,
     (lambda, depth): (Lambda, u32),
     (preset, context): (&PresetParams, PresetContext),

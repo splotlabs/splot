@@ -5,6 +5,9 @@
 //!
 //! The decoder's kernels write every prediction into the reconstruction, so a
 //! [`TransformBlock`] names it there and the block operations read it in place.
+//!
+//! [`TileSamples`] has the operations for one sample type, [`Samples`] for the
+//! type of the video.
 
 mod block_copy;
 mod compound;
@@ -15,11 +18,13 @@ mod references;
 mod saved;
 mod source;
 
-pub(crate) use compound::{CompoundBound, CompoundQuery};
+use block_copy::BlockCopy;
+pub(crate) use compound::{CompoundBound, CompoundCosts, CompoundQuery};
 pub(crate) use fast_intra::FastIntraBlock;
 pub(super) use reconstruct::LeafContext;
 pub(super) use references::Lists;
-pub(crate) use saved::SavedSamples;
+pub(crate) use references::ReferenceLuma;
+pub(crate) use saved::Saved;
 pub(crate) use source::LumaRect;
 
 use std::hash::{Hash, Hasher};
@@ -28,35 +33,194 @@ use std::sync::Arc;
 use splot_core::headers::sequence::ChromaFormatIdc;
 use splot_core::simd::SimdBackend;
 use splot_decode::codec_shared::pipeline::general_intra::GeneralIntraReconScratch;
-use splot_decode::codec_shared::prediction::inter::InterReferenceState;
 use splot_decode::codec_shared::prediction::inter::block::interintra::InterIntraScratch;
+use splot_decode::codec_shared::prediction::inter::block::intrabc::IntrabcReconCommand;
+use splot_decode::codec_shared::prediction::inter::block::tip;
+use splot_decode::codec_shared::prediction::inter::find_mv_stack::{
+    TemporalMotionBlock, TemporalMvContext,
+};
+use splot_decode::codec_shared::prediction::inter::{
+    InterReferenceState, InterResidualBlock, MotionVector, PlacedInterBlock, ReferenceMetadata, mc,
+};
+use splot_decode::codec_shared::residual::pipeline::ResidualPlanePlan;
+use splot_decode::codec_shared::tile::block_context::FrameTileCtx;
+use splot_decode::codec_shared::tile_payload::{
+    CoeffBlock, GeneralIntraResidualError, TileBlockDecodedState,
+};
+#[cfg(test)]
+use splot_recon::PlaneId;
 use splot_recon::{
     BitDepth, CurrentFrameWorkspace, DecodedFrame, DecodedFrameInfo, OutputIndex, PixelFormat,
     PlaneRect, PlaneSize, ReconSample,
 };
 
 use super::intra::plane_id;
-use super::{EncoderSyntaxError, Result, TransformBlock, rule, tx_log2};
+use super::{EncoderSyntaxError, IntraMode, Result, TransformBlock, rule, tx_log2};
+use crate::frame::{ByDepth, by_depth, depth_methods};
+use crate::intrabc::BvSearch;
 use crate::kernels::{BlockDims, kernels};
-use crate::padded_source::{PaddedSource, ac_energy_loss};
+use crate::padded_source::{PaddedSource, Source, ac_energy_loss};
+use crate::rd::Lambda;
 
 const NO_SOURCE: EncoderSyntaxError = EncoderSyntaxError::Samples("no source frame");
 const NO_PLANE: EncoderSyntaxError = EncoderSyntaxError::Samples("no such source plane");
 const OUTSIDE: EncoderSyntaxError = EncoderSyntaxError::Samples("block outside the frame storage");
 
-/// The sample type that tiles are coded in.
-pub(crate) type CodedSample = u16;
 /// Samples from the top left of a block on, and their stride.
 type Strided<'a, T> = (&'a [T], usize);
 /// A width and a height.
 type Size = (usize, usize);
 
+/// A whole reconstructed frame in the sample type of the video.
+pub(crate) type ReconFrame = ByDepth<DecodedFrame<u8>, DecodedFrame<u16>>;
+/// The samples of one tile in the sample type of the video.
+pub(crate) type Samples = ByDepth<TileSamples<u8>, TileSamples<u16>>;
+
+impl Samples {
+    /// Measures the following blocks against `source`.
+    ///
+    /// # Errors
+    /// Returns an error when `source` has another sample type than the
+    /// references of the tile.
+    pub(crate) fn set_source(&mut self, source: &Source) -> Result<()> {
+        let pair = self.as_mut().zip(source.as_ref());
+        by_depth!(pair.map_err(rule("source"))?, (tile, source) => {
+            tile.set_source(Arc::clone(source));
+        });
+        Ok(())
+    }
+
+    /// The reconstruction as a decoded frame.
+    pub(super) fn freeze(self) -> Result<ReconFrame> {
+        Ok(by_depth!(map self, tile => tile.freeze()?))
+    }
+
+    depth_methods! {
+        pub(super) fn info(&self) -> DecodedFrameInfo;
+        pub(super) fn reference_metadata(&self) -> &ReferenceMetadata;
+        pub(super) fn backend(&self) -> SimdBackend;
+
+        pub(crate) fn block_sse(&self, tx: &TransformBlock) -> Result<u64>;
+        pub(crate) fn residual_sse(&self, tx: &TransformBlock, residual: &[i32]) -> Result<u64>;
+        pub(crate) fn block_residual(&mut self, tx: &TransformBlock, out: &mut Vec<i32>)
+            -> Result<()>;
+        pub(crate) fn block_satd(&mut self, tx: &TransformBlock) -> Result<u64>;
+        pub(crate) fn block_ac_loss(&self, tx: &TransformBlock, psy_rd: u8) -> Result<u64>;
+        pub(crate) fn hash_block(&self, tx: &TransformBlock, state: &mut impl Hasher)
+            -> Result<()>;
+        pub(crate) fn copy_source(&mut self, tx: &TransformBlock) -> Result<()>;
+
+        pub(crate) fn blocks_sse(&self, blocks: &[TransformBlock]) -> Result<u64>;
+        pub(crate) fn blocks_satd(&mut self, blocks: &[TransformBlock]) -> Result<u64>;
+        pub(crate) fn quadrant_sse(&mut self, tx: &TransformBlock) -> Result<[u64; 4]>;
+        pub(crate) fn unit_satds(&mut self, tx: &TransformBlock, each: impl FnMut(Size, u64))
+            -> Result<()>;
+        pub(crate) fn stores_luma(&self, rect: LumaRect) -> Result<bool>;
+        pub(crate) fn luma_satd(&self, rect: LumaRect) -> Result<u64>;
+
+        pub(crate) fn luma_moments(&self, square: (usize, usize, usize))
+            -> Result<[(u64, u64); 64]>;
+        pub(crate) fn luma_line_variances(&self, rect: LumaRect) -> Result<[u64; 2]>;
+        pub(crate) fn luma_values(&self, rect: LumaRect, out: &mut Vec<u16>) -> Result<()>;
+
+        pub(crate) fn fast_intra_costs(
+            &mut self,
+            block: &FastIntraBlock,
+            modes: &[IntraMode],
+            sad: bool
+        ) -> Result<[u64; 13]>;
+
+        pub(crate) fn bv_search(
+            &self,
+            search: &BvSearch,
+            rect: LumaRect,
+            valid: impl Fn([i32; 2]) -> bool,
+            small: bool,
+            price: Option<(&[MotionVector], Lambda)>
+        ) -> Result<Option<BlockCopy>>;
+        pub(crate) fn bv_step_search(
+            &self,
+            search: &BvSearch,
+            rect: LumaRect,
+            valid: impl Fn([i32; 2]) -> bool,
+            price: (&[MotionVector], Lambda),
+            seed: Option<[i32; 2]>
+        ) -> Result<Option<BlockCopy>>;
+        pub(crate) fn bv_has_exact_copy(
+            &self,
+            search: &BvSearch,
+            rect: LumaRect,
+            valid: impl Fn([i32; 2]) -> bool
+        ) -> Result<bool>;
+        pub(crate) fn bv_refine(
+            &mut self,
+            rect: LumaRect,
+            valid: impl Fn([i32; 2]) -> bool,
+            best: BlockCopy
+        ) -> Result<BlockCopy>;
+        pub(crate) fn bv_sse(&mut self, rect: LumaRect, mv: [i32; 2]) -> Result<Option<u64>>;
+
+        pub(super) fn compound_costs(&mut self, lists: Lists<'_>, query: &CompoundQuery)
+            -> crate::tile_writer::Result<CompoundCosts>;
+
+        pub(super) fn reconstruct_unit(
+            &mut self,
+            plan: &ResidualPlanePlan,
+            context: (FrameTileCtx, LeafContext),
+            block_decoded: &TileBlockDecodedState,
+            block: CoeffBlock<'_>,
+            palette_map: Option<&[u8]>
+        ) -> core::result::Result<(), GeneralIntraResidualError>;
+        pub(super) fn reconstruct_chroma_pair(
+            &mut self,
+            plan: &ResidualPlanePlan,
+            context: (FrameTileCtx, LeafContext),
+            block_decoded: &TileBlockDecodedState,
+            pair: [CoeffBlock<'_>; 2]
+        ) -> core::result::Result<(), GeneralIntraResidualError>;
+
+        pub(super) fn predict_inter_blend(
+            &mut self,
+            placed: &PlacedInterBlock,
+            lists: Lists<'_>,
+            edges: (&TileBlockDecodedState, bool)
+        ) -> splot_decode::error::Result<()>;
+        pub(super) fn predict_inter(&mut self, placed: &PlacedInterBlock, lists: Lists<'_>)
+            -> splot_decode::error::Result<()>;
+        pub(super) fn predict_refined(
+            &mut self,
+            placed: &PlacedInterBlock,
+            lists: Lists<'_>,
+            refinemv: (bool, bool),
+            units: &mut mc::RefinedUnits,
+            predict: bool
+        ) -> splot_decode::error::Result<()>;
+        pub(super) fn predict_tip(
+            &mut self,
+            placed: &PlacedInterBlock,
+            lists: Lists<'_>,
+            plan: (&tip::TipFramePlan, &TemporalMvContext, (i8, i8)),
+            output: (&mut tip::TipReconstructScratch, &mut Vec<TemporalMotionBlock>),
+            predict: bool
+        ) -> splot_decode::error::Result<()>;
+        pub(super) fn predict_copy(&mut self, command: &IntrabcReconCommand)
+            -> splot_decode::error::Result<()>;
+        pub(super) fn add_inter_residual(
+            &mut self,
+            blocks: &[InterResidualBlock],
+            levels: &[i32],
+            qindex: u32,
+            use_ddt: bool
+        ) -> splot_decode::error::Result<()>;
+    }
+}
+
 /// The samples of one tile: its reconstruction, the frames it predicts from
 /// and the frame it codes.
-pub(crate) struct TileSamples<T: ReconSample = CodedSample> {
-    pub(super) workspace: CurrentFrameWorkspace<T>,
+pub(crate) struct TileSamples<T: ReconSample> {
+    workspace: CurrentFrameWorkspace<T>,
     scratch: GeneralIntraReconScratch<T>,
-    pub(super) backend: SimdBackend,
+    backend: SimdBackend,
     references: Arc<InterReferenceState<T>>,
     interintra: InterIntraScratch<T>,
     /// The extended copy of a block that crosses the frame storage.
@@ -106,14 +270,17 @@ impl<T: ReconSample> TileSamples<T> {
         })
     }
 
-    /// The reconstruction as a decoded frame.
-    pub(super) fn freeze(self) -> Result<DecodedFrame<T>> {
+    fn freeze(self) -> Result<DecodedFrame<T>> {
         self.workspace.freeze(self.backend).map_err(rule("frame"))
     }
 
-    /// Measures the following blocks against `source`.
-    pub(crate) fn set_source(&mut self, source: Arc<PaddedSource<T>>) {
+    fn set_source(&mut self, source: Arc<PaddedSource<T>>) {
         self.source = Some(source);
+    }
+
+    /// The SIMD backend of the tile.
+    const fn backend(&self) -> SimdBackend {
+        self.backend
     }
 
     /// The squared error of `tx` over the visible samples.
@@ -206,7 +373,7 @@ fn shown<'a, T: ReconSample>(
 }
 
 /// The first `len` entries of `buffer`, which only grows.
-fn front<T: Clone + Default>(buffer: &mut Vec<T>, len: usize) -> &mut [T] {
+pub(crate) fn front<T: Clone + Default>(buffer: &mut Vec<T>, len: usize) -> &mut [T] {
     if buffer.len() < len {
         buffer.resize(len, T::default());
     }
@@ -308,7 +475,7 @@ fn repeat_edges<'a, T: ReconSample>(
 }
 
 #[cfg(test)]
-impl TileSamples {
+impl Samples {
     /// A monochrome tile that measures against the luma `plane`, `width`
     /// samples wide.
     pub(crate) fn with_luma(plane: &[u16], width: usize, bit_depth: BitDepth) -> Self {
@@ -317,17 +484,40 @@ impl TileSamples {
         (config.chroma, config.bit_depth) = (PixelFormat::Monochrome, bit_depth);
         let planes = [plane.to_vec(), Vec::new(), Vec::new()];
         let frame = crate::SourceFrame::new(&config, 0, planes).unwrap();
-        let (chroma, backend) = (ChromaFormatIdc::Monochrome, crate::test_simd_backend());
-        let references = tests::no_references();
-        let mut samples =
-            Self::new((width, height), chroma, bit_depth, backend, references).unwrap();
-        let padded = PaddedSource::new(&frame, config.chroma, width, height);
-        samples.set_source(Arc::new(padded));
+        let mut samples = tests::tile((width, height), ChromaFormatIdc::Monochrome, bit_depth);
+        let padded = Source::new(&frame, config.chroma, width, height);
+        samples.set_source(&padded).unwrap();
         samples
     }
 
-    pub(crate) fn source(&self) -> &PaddedSource {
-        self.source.as_deref().unwrap()
+    pub(crate) fn source(&self) -> Source {
+        by_depth!(map self, tile => Arc::clone(tile.source.as_ref().unwrap()))
+    }
+
+    /// The stored width and height of `plane` in the reconstruction.
+    fn stored(&self, plane: PlaneId) -> Size {
+        let size = by_depth!(self, tile => tile.workspace.plane(plane).unwrap().storage_size());
+        (size.width(), size.height())
+    }
+
+    /// Writes all stored samples of `plane` in the reconstruction.
+    fn write_plane(&mut self, plane: PlaneId, samples: &[u16]) {
+        let (width, height) = self.stored(plane);
+        let whole = PlaneRect::new(0, 0, width, height).unwrap();
+        by_depth!(self, tile => {
+            let samples = samples.iter().map(|&s| ReconSample::try_from_u16(s).unwrap());
+            let samples: Vec<_> = samples.collect();
+            tile.workspace
+                .write_rect_with(tile.backend, plane, whole, &samples, width)
+                .unwrap();
+        });
+    }
+
+    /// [`TileSamples::copy`] in words.
+    pub(crate) fn copy(&self, tx: &TransformBlock) -> Result<Vec<u16>> {
+        by_depth!(self, tile => {
+            Ok(tile.copy(tx)?.into_iter().map(ReconSample::to_u16).collect())
+        })
     }
 }
 
@@ -336,23 +526,25 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::encoder_syntax::{Ist, TxType};
-    use crate::frame::SourceFrame;
+    use crate::frame::{SourceFrame, sample_type};
     use crate::kernels::{EncoderKernels as _, ScalarKernels};
     use crate::test_support::Rng;
     use splot_decode::codec_shared::reference::buffer::RuntimeReferenceBuffer;
     use std::hash::DefaultHasher;
 
     /// The references of a tile that has none.
-    pub(super) fn no_references() -> Arc<InterReferenceState<CodedSample>> {
+    fn no_references<T: ReconSample>() -> Arc<InterReferenceState<T>> {
         let slots = RuntimeReferenceBuffer::new(1).unwrap();
         let references = slots.state_from(|_, _| unreachable!("an empty slot"));
         Arc::new(references.unwrap())
     }
 
-    /// The 10-bit samples of a tile without reference frames.
-    pub(super) fn tile(size: (usize, usize), chroma: ChromaFormatIdc) -> TileSamples {
+    /// The samples of a tile without reference frames.
+    pub(super) fn tile(size: Size, chroma: ChromaFormatIdc, bit_depth: BitDepth) -> Samples {
         let backend = crate::test_simd_backend();
-        TileSamples::new(size, chroma, BitDepth::Ten, backend, no_references()).unwrap()
+        by_depth!(map sample_type(bit_depth), () => {
+            TileSamples::new(size, chroma, bit_depth, backend, no_references()).unwrap()
+        })
     }
 
     /// The `w x h` samples from `(x, y)` on; `(right, bottom)` limits the
@@ -368,12 +560,41 @@ mod tests {
             .collect()
     }
 
+    /// Samples of `bit_depth` in rows of `width`: 8 random rows after 8 rows
+    /// of only the least and the greatest sample.
+    fn noise(rng: &mut Rng, bit_depth: BitDepth, (width, height): Size) -> Vec<u16> {
+        let max = u64::from(bit_depth.max_sample());
+        let samples = (0..width * height).map(|i| match i / width / 8 % 2 {
+            0 => rng.below(2) * max,
+            _ => rng.below(max + 1),
+        });
+        samples.map(|sample| sample as u16).collect()
+    }
+
+    /// A source of another sample type than the references is an error.
+    #[test]
+    fn a_source_of_another_type_is_refused() {
+        let depths = [BitDepth::Eight, BitDepth::Ten];
+        for (tile_depth, depth) in depths.into_iter().flat_map(|d| depths.map(|e| (d, e))) {
+            let mut tile = tile((64, 64), ChromaFormatIdc::Monochrome, tile_depth);
+            let source = Samples::with_luma(&[1; 64 * 64], 64, depth).source();
+            assert_eq!(tile.set_source(&source).is_ok(), tile_depth == depth);
+        }
+    }
+
     /// Every block operation equals the scalar computation on a copied and
     /// edge-extended block, for each transform size at each place in a frame
     /// whose edge crosses 8x8 blocks.
     #[test]
     fn block_operations_match_extended_copies() {
+        for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+            check_block_operations(bit_depth);
+        }
+    }
+
+    fn check_block_operations(bit_depth: BitDepth) {
         let mut rng = Rng::new(7);
+        let max = i32::from(bit_depth.max_sample());
         for (chroma, idc, (width, height)) in [
             (PixelFormat::Yuv420, ChromaFormatIdc::Yuv420, (76, 70)),
             (PixelFormat::Yuv420, ChromaFormatIdc::Yuv420, (37, 27)),
@@ -386,29 +607,24 @@ mod tests {
             ),
         ] {
             let mut config = Config::new(width, height);
-            (config.chroma, config.bit_depth) = (chroma, BitDepth::Ten);
+            (config.chroma, config.bit_depth) = (chroma, bit_depth);
             let sizes = config.plane_sizes().unwrap();
             let planes: [Vec<u16>; 3] = core::array::from_fn(|p| {
-                let area = sizes.get(p).map_or(0, |size| size.width() * size.height());
-                (0..area).map(|_| rng.below(1024) as u16).collect()
+                let size = sizes
+                    .get(p)
+                    .map_or((0, 0), |size| (size.width(), size.height()));
+                noise(&mut rng, bit_depth, size)
             });
             let frame = SourceFrame::new(&config, 0, planes.clone()).unwrap();
-            let backend = crate::test_simd_backend();
             let (width, height) = (width as usize, height as usize);
-            let mut tile = tile((width, height), idc);
-            let padded = PaddedSource::new(&frame, chroma, width + 135, height + 135);
-            tile.set_source(Arc::new(padded));
+            let mut tile = tile((width, height), idc, bit_depth);
+            let padded = Source::new(&frame, chroma, width + 135, height + 135);
+            tile.set_source(&padded).unwrap();
             for (p, visible) in sizes.iter().enumerate() {
                 let plane = plane_id(p).unwrap();
-                let stored = tile.workspace.plane(plane).unwrap().storage_size();
-                let (width, height) = (stored.width(), stored.height());
-                let frame_recon: Vec<u16> = (0..width * height)
-                    .map(|_| rng.below(1024) as u16)
-                    .collect();
-                let rect = PlaneRect::new(0, 0, width, height).unwrap();
-                tile.workspace
-                    .write_rect_with(backend, plane, rect, &frame_recon, width)
-                    .unwrap();
+                let (width, height) = tile.stored(plane);
+                let frame_recon = noise(&mut rng, bit_depth, (width, height));
+                tile.write_plane(plane, &frame_recon);
                 let shown = (visible.width(), visible.height());
                 for (tx_size, y, x) in (0..25).flat_map(|size| {
                     let rows = (0..height).step_by(4);
@@ -468,7 +684,7 @@ mod tests {
                     let change: Vec<i32> =
                         (0..w * h).map(|_| rng.below(1400) as i32 - 700).collect();
                     let trial: Vec<u16> = (recon.iter().zip(&change))
-                        .map(|(&sample, change)| (i32::from(sample) + change).clamp(0, 1023) as u16)
+                        .map(|(&sample, change)| (i32::from(sample) + change).clamp(0, max) as u16)
                         .collect();
                     assert_eq!(
                         tile.residual_sse(&tx, &change).unwrap(),
@@ -485,7 +701,7 @@ mod tests {
                         if whole { loss } else { 0 },
                         "{tx:?}"
                     );
-                    let hash = |tile: &TileSamples| {
+                    let hash = |tile: &Samples| {
                         let mut state = DefaultHasher::new();
                         tile.hash_block(&tx, &mut state).unwrap();
                         state.finish()
@@ -494,9 +710,7 @@ mod tests {
                     tile.copy_source(&tx).unwrap();
                     assert_eq!(tile.copy(&tx).unwrap(), source, "{tx:?}");
                     assert_ne!(hash(&tile), before, "{tx:?}");
-                    tile.workspace
-                        .write_rect_with(backend, plane, rect, &frame_recon, width)
-                        .unwrap();
+                    tile.write_plane(plane, &frame_recon);
                     assert_eq!(hash(&tile), before, "{tx:?}");
                 }
             }

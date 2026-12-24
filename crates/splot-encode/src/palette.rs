@@ -4,7 +4,7 @@
 //! Luma palette search: the most frequent values of a leaf, refined by one
 //! k-means step, and the color map of a palette leaf.
 
-use crate::encoder_syntax::{LeafBlock, LumaRect, PALETTE_COLORS, Palette, TileSamples};
+use crate::encoder_syntax::{LeafBlock, LumaRect, PALETTE_COLORS, Palette, Samples};
 use crate::kernels::kernels;
 use crate::mode_decision::leaf_rect;
 use crate::tile_writer::Result;
@@ -40,7 +40,7 @@ impl PaletteSearch {
     /// high-bit-depth anti-aliasing exceeds 64 exact levels).
     pub(crate) fn count_for_depth(
         &mut self,
-        samples: &TileSamples,
+        samples: &Samples,
         leaf: &LeafBlock,
         bit_depth: BitDepth,
     ) -> Result<usize> {
@@ -61,12 +61,12 @@ impl PaletteSearch {
 
     /// Reads the luma source of `leaf` and counts its values; returns the
     /// number of distinct values.
-    pub(crate) fn count(&mut self, samples: &TileSamples, leaf: &LeafBlock) -> Result<usize> {
+    pub(crate) fn count(&mut self, samples: &Samples, leaf: &LeafBlock) -> Result<usize> {
         self.count_rect(samples, leaf_rect(leaf)?)
     }
 
     /// [`Self::count`] of the luma rectangle `rect`.
-    pub(crate) fn count_rect(&mut self, samples: &TileSamples, rect: LumaRect) -> Result<usize> {
+    pub(crate) fn count_rect(&mut self, samples: &Samples, rect: LumaRect) -> Result<usize> {
         samples.luma_values(rect, &mut self.block)?;
         for (_, value) in self.runs.drain(..) {
             self.counts[usize::from(value)] = 0;
@@ -175,7 +175,7 @@ impl PaletteSearch {
     /// nearest color of each sample.
     pub(crate) fn map(
         &mut self,
-        samples: &TileSamples,
+        samples: &Samples,
         leaf: &LeafBlock,
         palette: &Palette,
     ) -> Result<&[u8]> {

@@ -14,6 +14,7 @@
 use core::ops::Range;
 use std::sync::Arc;
 
+use crate::frame::by_depth;
 use crate::symbol_encoder::SymbolSink;
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::{ChromaFormatIdc, SequenceHeader};
@@ -80,7 +81,7 @@ mod parity;
 mod region;
 mod rollback;
 mod samples;
-pub(crate) use samples::TileSamples;
+pub(crate) use samples::{ReconFrame, ReferenceLuma, Samples, Saved, front};
 mod segment;
 mod tcq;
 mod transform;
@@ -91,6 +92,7 @@ pub use bru::BruMode;
 pub use compound::{COMPOUND_MODES, CompoundTypes, JMVD_AMVD_SCALE_MODES, JMVD_SCALE_MODES};
 pub use dpcm::Dpcm;
 pub use fsc::FSC_MAX_LEVEL;
+pub(crate) use inter::SharedRecon;
 pub use inter::{
     AMVD_STEPS, EncoderReferences, INTERP_FILTERS, MV_PRECISION_EIGHTH_PEL, SingleMvs,
 };
@@ -101,7 +103,7 @@ pub use palette::{PALETTE_COLORS, Palette};
 pub use parity::ParityHiding;
 use rollback::CdfJournal;
 pub use rollback::{SuperblockEdge, SyntaxSnapshot};
-pub(crate) use samples::{CodedSample, CompoundBound, CompoundQuery, LumaRect};
+pub(crate) use samples::{CompoundBound, CompoundQuery, LumaRect};
 pub use splot_decode::codec_shared::prediction::chroma::cfl::{CFL_FILTERS_420, CFL_FILTERS_422};
 pub use splot_decode::encoder_syntax::{
     Bawp, BlockEvidenceId, BlockEvidenceTree, ChromaMode, CompoundMode, CompoundModes,
@@ -932,7 +934,7 @@ impl FrameStart {
 }
 
 /// The CDFs, § 7.22 motion records, and segment map of a coded tile after its
-/// last leaf, which [`EncoderReferences::update`] folds into the saved state of
+/// last leaf, which `EncoderReferences::update` folds into the saved state of
 /// the frame.
 pub struct TileEnd {
     cdfs: TileCdfSubset,
@@ -958,7 +960,7 @@ pub struct IntraTileSyntax {
     chroma: ChromaFormatIdc,
     sb_size4: usize,
     tools: intra::IntraTools,
-    pub(crate) samples: samples::TileSamples,
+    pub(crate) samples: Samples,
     recon: intra::Recon,
     cdfs: TileCdfSubset,
     coeff: TileCoeffContextState,
@@ -1070,13 +1072,9 @@ impl IntraTileSyntax {
             bounds: TilePartitionBounds::new(rows.clone(), cols.clone()),
             chroma,
             sb_size4,
-            samples: samples::TileSamples::new(
-                size,
-                chroma,
-                tools.bit_depth,
-                backend,
-                Arc::clone(&refs.state),
-            )?,
+            samples: by_depth!(map &refs.state, state => {
+                samples::TileSamples::new(size, chroma, tools.bit_depth, backend, Arc::clone(state))?
+            }),
             recon: intra::Recon::new(chroma, (rows.clone(), cols.clone()), sb_size4)?,
             tools,
             cdfs,

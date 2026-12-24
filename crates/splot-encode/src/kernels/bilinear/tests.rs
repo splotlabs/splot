@@ -29,9 +29,9 @@ fn predict_scalar<T: ReconSample>(
 
 /// Checks the prediction, and the SAD of every row and of every second row,
 /// on slices that end with the last sample a kernel may read.
-fn check<A: ReconSample, B: ReconSample>(
-    (src, sa): (&[A], usize),
-    (pred, sb): (&[B], usize),
+fn check<T: ReconSample>(
+    (src, sa): (&[T], usize),
+    (pred, sb): (&[T], usize),
     (w, h): (usize, usize),
     (xf, yf): (u32, u32),
 ) {
@@ -48,21 +48,21 @@ fn check<A: ReconSample, B: ReconSample>(
         let got = fast_bilinear_sad((src, sa), (pred, sb), dims, (xf, yf), step);
         assert_eq!(got, sad * step as u64, "SAD of every {step}. row, {case}");
         if step == 1 {
-            let mut out: Vec<B> = samples(w * h, 1);
+            let mut out: Vec<T> = samples(w * h, 1);
             fast_bilinear_predict(pred, sb, &mut out, dims, (xf, yf));
             assert!(out.iter().map(|x| x.to_u16()).eq(expected), "{case}");
         }
     }
 }
 
-fn check_random<A: ReconSample, B: ReconSample>(
+fn check_random<T: ReconSample>(
     (w, h): (usize, usize),
     (sa, sb): (usize, usize),
     frac: (u32, u32),
     seed: u32,
 ) {
     let len = |stride: usize| 2 * h * stride + w;
-    let (src, pred) = (samples::<A>(len(sa), seed), samples::<B>(len(sb), !seed));
+    let (src, pred) = (samples::<T>(len(sa), seed), samples::<T>(len(sb), !seed));
     check((&src, sa), (&pred, sb), (w, h), frac);
 }
 
@@ -87,10 +87,8 @@ proptest! {
         phase in prop_oneof![1u32..64, proptest::sample::select(vec![4u32, 32, 36])],
     ) {
         let (strides, frac) = ((size.0 + pads.0, size.0 + pads.1), (phase % 8, phase / 8));
-        check_random::<u8, u8>(size, strides, frac, seed);
-        check_random::<u8, u16>(size, strides, frac, seed);
-        check_random::<u16, u8>(size, strides, frac, seed);
-        check_random::<u16, u16>(size, strides, frac, seed);
+        check_random::<u8>(size, strides, frac, seed);
+        check_random::<u16>(size, strides, frac, seed);
         check_average::<u8>(size, seed);
         check_average::<u16>(size, seed);
     }

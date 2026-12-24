@@ -21,9 +21,10 @@ use crate::headers::{EncoderSegmentation, SegmentQmLevels};
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::ChromaFormatIdc;
 use splot_core::segment::MAX_SEGMENTS;
-use splot_recon::{BitDepth, InterpolationFilter, PlaneId, PlaneSlice, ReconSample};
+use splot_recon::{BitDepth, DecodedFrame, InterpolationFilter, PlaneId, PlaneSlice, ReconSample};
 
-use crate::frame::{SourceFrame, SourcePlanes};
+use crate::error::{Result, coding};
+use crate::frame::{SourceFrame, by_depth};
 use crate::gop::GopFrame;
 use crate::preset::PresetParams;
 use crate::rate_control::FrameType;
@@ -102,7 +103,8 @@ pub(crate) fn configure_frame(
         refs,
         &tools.2.7,
         bru_enabled,
-    ) else {
+    )?
+    else {
         return Ok(Vec::new());
     };
     tools.0.segmentation = Some(seg.header);
@@ -132,19 +134,19 @@ pub(crate) fn plan_frame(
     refs: &EncoderReferences,
     global_models: &[Option<[i32; 6]>],
     bru_enabled: bool,
-) -> Option<FrameSegmentationPlan> {
+) -> Result<Option<FrameSegmentationPlan>> {
     if preset.segmentation == 0 {
-        return None;
+        return Ok(None);
     }
     let activity = tpl::ssim_lambda_log2(source, grid, 100, None);
     let floor = 1 - qindex as i16;
     if preset.segmentation == 1 {
         let alt_q = tpl::SEGMENT_LAMBDA_LOG2.map(|log2| tpl::quant_of(log2).0.max(floor));
-        return Some(FrameSegmentationPlan {
+        return Ok(Some(FrameSegmentationPlan {
             map: activity.into_iter().map(tpl::activity_segment).collect(),
             header: EncoderSegmentation::alt_q_4(alt_q),
             qm: None,
-        });
+        }));
     }
 
     let inter_eligible = plan.frame_type == FrameType::Inter
@@ -175,21 +177,17 @@ pub(crate) fn plan_frame(
 
     let (skip_mask, globalmv_mask) = if let Some(ref_frame) = skip_ref {
         let quant = (qindex, bit_depth, chroma);
-        match source.planes() {
-            SourcePlanes::Eight(planes) => {
-                assign_static_segments(&mut map, source.views(planes), &ref_frame, grid, quant);
-            }
-            SourcePlanes::Ten(planes) => {
-                assign_static_segments(&mut map, source.views(planes), &ref_frame, grid, quant);
-            }
-        }
+        let pair = source.depth_views().zip(ref_frame.as_ref());
+        by_depth!(pair.map_err(coding("segmentation reference"))?, (source, ref_frame) => {
+            assign_static_segments(&mut map, source, ref_frame, grid, quant);
+        });
         (1u16 << SKIP_SEGMENT, 1u16 << GLOBALMV_SEGMENT)
     } else {
         (0, 0)
     };
 
     let qm = frame_qm_level.map(segment_qm_levels);
-    Some(FrameSegmentationPlan {
+    Ok(Some(FrameSegmentationPlan {
         map,
         header: EncoderSegmentation {
             alt_q,
@@ -198,7 +196,7 @@ pub(crate) fn plan_frame(
             temporal_update,
         },
         qm,
-    })
+    }))
 }
 
 /// Maps `ssim_lambda_log2` into `0..bins` (`bins` is 8 or 9) across `-256..=256`.
@@ -223,7 +221,7 @@ const fn ext_activity_segment(log2: i32, bins: u8) -> u8 {
 #[inline(never)]
 fn plane_sad<T: ReconSample>(
     src: PlaneSlice<'_, T>,
-    ref_plane: splot_recon::PlaneRef<'_, u16>,
+    ref_plane: splot_recon::PlaneRef<'_, T>,
     (x0, y0, w, h): (usize, usize, usize, usize),
 ) -> Option<u64> {
     let dims = crate::kernels::BlockDims::new(w, h).ok()?;
@@ -257,7 +255,7 @@ fn plane_sad<T: ReconSample>(
 fn assign_static_segments<T: ReconSample>(
     map: &mut [u8],
     source: [Option<PlaneSlice<'_, T>>; 3],
-    ref_frame: &splot_recon::SharedFrame<u16>,
+    ref_frame: &DecodedFrame<T>,
     (sb_cols, sb_rows, sb_size): (usize, usize, usize),
     (qindex, bit_depth, chroma): (u32, BitDepth, ChromaFormatIdc),
 ) {

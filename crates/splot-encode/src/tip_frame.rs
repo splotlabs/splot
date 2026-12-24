@@ -4,8 +4,6 @@
 //! Frame-level TIP choices: `tip_global_wtd_index` (§ 5.18.2) and per-frame
 //! `allow_tip_hole_fill` (§ 5.18.2, § 7.10.3).
 
-use std::sync::Arc;
-
 use crate::encoder_syntax::{IntraTileSyntax, Partition, PartitionNode, tile_count};
 use crate::headers::FrameFilterParams;
 use splot_core::headers::frame::FrameHeaderCore;
@@ -14,7 +12,7 @@ use crate::error::Result;
 use crate::frame::SourceFrame;
 use crate::gop::{FrameTools, GopFrame};
 use crate::intra_frame::{CodedState, IntraFrameCoder, coding};
-use crate::padded_source::PaddedSource;
+use crate::padded_source::Source;
 use crate::tile_writer::{KeyFrameTileWriter, TileWriterError};
 
 /// Probe block side in 4x4 units (64 samples).
@@ -120,7 +118,7 @@ fn probe_tip_sse(
     core: &FrameHeaderCore,
     weights: core::ops::Range<u8>,
     checkerboard: bool,
-    padded: &mut Option<Arc<PaddedSource>>,
+    padded: &mut Option<Source>,
 ) -> Result<[u64; 8]> {
     let initial = state
         .references
@@ -139,9 +137,10 @@ fn probe_tip_sse(
         .map_err(coding("tile setup"))?;
         let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
         let sb4 = writer.syntax().superblock_size4();
-        let padded = padded
-            .get_or_insert_with(|| PaddedSource::for_tile(source, coder.chroma, writer.syntax()));
-        writer.syntax_mut().samples.set_source(Arc::clone(padded));
+        let padded =
+            padded.get_or_insert_with(|| Source::for_tile(source, coder.chroma, writer.syntax()));
+        let samples = &mut writer.syntax_mut().samples;
+        samples.set_source(padded).map_err(coding("tile source"))?;
         writer
             .probe_superblocks(|syntax, root| {
                 nodes.clear();

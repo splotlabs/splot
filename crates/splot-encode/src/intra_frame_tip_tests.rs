@@ -6,6 +6,7 @@
 //! `random_inter_leaves_decode_to_the_writer_recon`.
 
 use super::*;
+use crate::frame::visible_planes;
 use crate::grain::apply_film_grain;
 use crate::preset::PresetParams;
 use splot_core::headers::FilmGrainModel;
@@ -663,7 +664,7 @@ fn kept_tip_satds_are_those_of_a_new_prediction() {
             ("tip_refinemv".into(), refined.to_string()),
             ("ext_partitions".into(), "2".into()),
         ]);
-        let source = PaddedSource::new(&zooming_frame(&config, 1), config.chroma, 440, 376);
+        let source = Source::new(&zooming_frame(&config, 1), config.chroma, 440, 376);
         let lambda = Lambda::from_qindex(110, config.bit_depth).unwrap();
         let preset = fast_p6();
         let coder = || {

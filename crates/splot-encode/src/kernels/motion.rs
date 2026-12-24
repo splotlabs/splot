@@ -11,6 +11,7 @@ use fearless_simd::{
 
 use splot_recon::ReconSample;
 
+use super::distortion::{byte_sad, bytes8x4};
 use super::{copy_short, lanes32};
 
 /// The positions one SAD call scores, one sample apart horizontally.
@@ -311,8 +312,23 @@ pub(crate) fn sad8x8<T: ReconSample, const N: usize>(
     offsets: [usize; N],
 ) -> [u32; N] {
     super::encode_simd!(simd => {
-        row_sads(simd, |r| load8(simd, r), source, reference, (0, 0), offsets)
-            .map(|acc| u32::from(acc.reduce_sum()))
+        if let (Some(a), Some(b)) = (T::u8_slice(source.0), T::u8_slice(reference.0)) {
+            let rows = {
+                #[inline(always)]
+                |(bytes, stride): (&[u8], usize), y: usize, x: usize| {
+                    bytes8x4(simd, &bytes[y * stride + x..], stride)
+                }
+            };
+            let (a, b) = ((a, source.1), (b, reference.1));
+            let (upper, lower) = (rows(a, 0, 0), rows(a, 4, 0));
+            offsets.map(|x| {
+                let sums = byte_sad(simd, upper, rows(b, 0, x));
+                (sums + byte_sad(simd, lower, rows(b, 4, x))).reduce_sum()
+            })
+        } else {
+            row_sads(simd, |r| load8(simd, r), source, reference, (0, 0), offsets)
+                .map(|acc| u32::from(acc.reduce_sum()))
+        }
     })
 }
 
@@ -538,7 +554,7 @@ pub(crate) fn half_row<T: ReconSample, U: ReconSample>(
     reason = "keeps the store in the caller's target-feature scope"
 )]
 #[inline(always)]
-fn store16<S: Simd, T: ReconSample>(values: u16x16<S>, out: &mut [T; 16]) {
+pub(super) fn store16<S: Simd, T: ReconSample>(values: u16x16<S>, out: &mut [T; 16]) {
     if let Some(words) = T::u16_slice_mut(out) {
         values.store_slice(words);
     } else if let Some(bytes) = T::u8_slice_mut(out) {
@@ -621,14 +637,14 @@ mod tests {
             sad8x8_x4_scalar((&src, src_stride), (&refs, ref_stride), cols, &mut scalar);
             sad8x8_x4_simd((&src, src_stride), (&refs, ref_stride), cols, &mut simd);
             if short == 0 {
-                let single = sad8x8((&src, src_stride), (&refs, ref_stride), [0]);
-                prop_assert_eq!(single, [scalar[0][0]]);
                 let high = |v: &[u8]| v.iter().map(|&x| u16::from(x) * 4).collect::<Vec<_>>();
                 let (s, r) = (high(&src), high(&refs));
                 let (a, b) = ((s.as_slice(), src_stride), (r.as_slice(), ref_stride));
                 let [left, centre, right, _] = scalar[0].map(|sad| sad * 4);
                 prop_assert_eq!(sad8x8(a, b, [0, 2]), [left, right]);
                 prop_assert_eq!(sad8x8(a, b, [0, 1, 2]), [left, centre, right]);
+                let bytes = sad8x8((&src, src_stride), (&refs, ref_stride), [0, 1, 2]);
+                prop_assert_eq!(bytes.map(|sad| sad * 4), [left, centre, right]);
             }
             prop_assert_eq!(&scalar, &simd);
             prop_assert_eq!(short > 0, scalar.iter().all(|sads| *sads == [u32::MAX; WAYS]));
@@ -662,6 +678,8 @@ mod tests {
     fn maximum_motion_sad_fits() {
         let sads = sad8x8((&[0u16; 64], 8), (&[1023; 80], 10), [0, 2]);
         assert_eq!(sads, [64 * 1023; 2]);
+        let sads = sad8x8((&[0u8; 64], 8), (&[255; 80], 10), [0, 1, 2]);
+        assert_eq!(sads, [64 * 255; 3]);
     }
 
     #[test]

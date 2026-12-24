@@ -21,12 +21,111 @@ pub enum SourcePlanes<'a> {
     Ten([(&'a [u16], usize); 3]),
 }
 
-/// The owned samples of [`SourcePlanes`], each plane packed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum PlaneStorage {
-    Eight([Vec<u8>; 3]),
-    Ten([Vec<u16>; 3]),
+/// The owner of samples in the type of the video: `u8` for 8 bits, `u16` for
+/// 10 bits. All frames of one encoder have one bit depth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ByDepth<E, T> {
+    Eight(E),
+    Ten(T),
 }
+
+/// Evaluates one expression on what a [`ByDepth`] holds. After `map`, the
+/// result is a [`ByDepth`] of the two values.
+macro_rules! by_depth {
+    (map $owner:expr, $name:pat => $value:expr) => {
+        match $owner {
+            $crate::frame::ByDepth::Eight($name) => $crate::frame::ByDepth::Eight($value),
+            $crate::frame::ByDepth::Ten($name) => $crate::frame::ByDepth::Ten($value),
+        }
+    };
+    ($owner:expr, $name:pat => $value:expr) => {
+        match $owner {
+            $crate::frame::ByDepth::Eight($name) => $value,
+            $crate::frame::ByDepth::Ten($name) => $value,
+        }
+    };
+}
+pub(crate) use by_depth;
+
+/// Gives a [`ByDepth`] the methods of the values it holds: each one in the
+/// list of signatures calls the method of the same name on the held value.
+macro_rules! depth_methods {
+    () => {};
+    ($vis:vis fn $name:ident(&self $(, $arg:ident: $ty:ty)*) $(-> $ret:ty)?; $($rest:tt)*) => {
+        #[inline]
+        $vis fn $name(&self $(, $arg: $ty)*) $(-> $ret)? {
+            $crate::frame::by_depth!(self, held => held.$name($($arg),*))
+        }
+        $crate::frame::depth_methods! { $($rest)* }
+    };
+    ($vis:vis fn $name:ident(&mut self $(, $arg:ident: $ty:ty)*) $(-> $ret:ty)?; $($rest:tt)*) => {
+        #[inline]
+        $vis fn $name(&mut self $(, $arg: $ty)*) $(-> $ret)? {
+            $crate::frame::by_depth!(self, held => held.$name($($arg),*))
+        }
+        $crate::frame::depth_methods! { $($rest)* }
+    };
+}
+pub(crate) use depth_methods;
+
+impl<E, T> ByDepth<E, T> {
+    pub(crate) const fn as_ref(&self) -> ByDepth<&E, &T> {
+        by_depth!(map self, held => held)
+    }
+
+    pub(crate) const fn as_mut(&mut self) -> ByDepth<&mut E, &mut T> {
+        by_depth!(map self, held => held)
+    }
+
+    /// The value of 8-bit video.
+    pub(crate) fn eight(self) -> Option<E> {
+        match self {
+            Self::Eight(held) => Some(held),
+            Self::Ten(_) => None,
+        }
+    }
+
+    /// The value of 10-bit video.
+    pub(crate) fn ten(self) -> Option<T> {
+        match self {
+            Self::Eight(_) => None,
+            Self::Ten(held) => Some(held),
+        }
+    }
+
+    /// Both values, or the error that their sample types differ.
+    pub(crate) fn zip<E2, T2>(self, other: ByDepth<E2, T2>) -> Pair<E, E2, T, T2> {
+        match (self, other) {
+            (Self::Eight(a), ByDepth::Eight(b)) => Ok(ByDepth::Eight((a, b))),
+            (Self::Ten(a), ByDepth::Ten(b)) => Ok(ByDepth::Ten((a, b))),
+            _ => Err(MixedDepths),
+        }
+    }
+}
+
+/// The result of [`ByDepth::zip`].
+type Pair<E, E2, T, T2> = core::result::Result<ByDepth<(E, E2), (T, T2)>, MixedDepths>;
+
+/// Two parts of one encoder hold samples of different types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("samples of different types")]
+pub(crate) struct MixedDepths;
+
+/// The sample type of the source, the reconstruction and the references of
+/// video of `bit_depth`.
+pub(crate) const fn sample_type(bit_depth: BitDepth) -> ByDepth<(), ()> {
+    match bit_depth {
+        BitDepth::Eight => ByDepth::Eight(()),
+        BitDepth::Ten => ByDepth::Ten(()),
+    }
+}
+
+/// The [`SourceFrame::views`] in the sample type of the video.
+pub(crate) type SourceViews<'a> =
+    ByDepth<[Option<PlaneSlice<'a, u8>>; 3], [Option<PlaneSlice<'a, u16>>; 3]>;
+
+/// The owned samples of [`SourcePlanes`], each plane packed.
+pub(crate) type PlaneStorage = ByDepth<[Vec<u8>; 3], [Vec<u16>; 3]>;
 
 /// One input frame. Its plane sizes and bit depth come from the [`Config`] it was
 /// built for, and every sample is in range for that bit depth.
@@ -81,11 +180,11 @@ impl SourceFrame {
             bit_depth: config.bit_depth,
             sizes,
             plane_count,
-            planes: match config.bit_depth {
-                BitDepth::Eight => PlaneStorage::Eight(
+            planes: match sample_type(config.bit_depth) {
+                ByDepth::Eight(()) => PlaneStorage::Eight(
                     planes.map(|plane| plane.iter().map(|&sample| sample as u8).collect()),
                 ),
-                BitDepth::Ten => PlaneStorage::Ten(planes),
+                ByDepth::Ten(()) => PlaneStorage::Ten(planes),
             },
         })
     }
@@ -157,11 +256,11 @@ impl SourceFrame {
             bit_depth: config.bit_depth,
             sizes,
             plane_count,
-            planes: match config.bit_depth {
-                BitDepth::Eight => {
+            planes: match sample_type(config.bit_depth) {
+                ByDepth::Eight(()) => {
                     PlaneStorage::Eight(pack(planes, active, |sample| sample.to_u16() as u8))
                 }
-                BitDepth::Ten => PlaneStorage::Ten(pack(planes, active, T::to_u16)),
+                ByDepth::Ten(()) => PlaneStorage::Ten(pack(planes, active, T::to_u16)),
             },
         })
     }
@@ -241,6 +340,11 @@ impl SourceFrame {
             let size = self.plane_sizes().get(p)?;
             PlaneSlice::from_contiguous(planes[p].0, size.width(), size.height()).ok()
         })
+    }
+
+    /// The view of each plane the frame has.
+    pub(crate) fn depth_views(&self) -> SourceViews<'_> {
+        by_depth!(map &self.planes, planes => self.views(self.strided(planes)))
     }
 
     /// The frame with `planes`, which have the sizes `sizes` and the bit depth

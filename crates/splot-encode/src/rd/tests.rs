@@ -435,11 +435,7 @@ fn fresh_facade() -> (
 /// The visible samples of every plane.
 fn frame_samples(syntax: IntraTileSyntax) -> Vec<u16> {
     let (frame, _) = syntax.finish().unwrap();
-    let view = frame.as_frame_ref();
-    [PlaneId::Y, PlaneId::U, PlaneId::V]
-        .into_iter()
-        .flat_map(|p| view.plane(p).unwrap().visible_rows().flatten().copied())
-        .collect()
+    frame.samples().concat()
 }
 
 /// A snapshot after the partition symbols restores the state after them, also

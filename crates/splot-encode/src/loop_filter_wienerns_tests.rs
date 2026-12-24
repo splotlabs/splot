@@ -13,7 +13,7 @@ use crate::headers::{
 use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
 use splot_recon::{
     BitDepth, CurrentFrameWorkspace, DecodedFrame, DecodedFrameInfo, OutputIndex, PixelFormat,
-    PlaneId, PlaneRect, PlaneSize, WIENER_NS_CONFIG_UV, WIENER_NS_CONFIG_Y_PAIRS,
+    PlaneId, PlaneRect, PlaneSize, ReconSample, WIENER_NS_CONFIG_UV, WIENER_NS_CONFIG_Y_PAIRS,
 };
 
 use std::collections::BTreeMap;
@@ -22,8 +22,8 @@ use super::*;
 use crate::encoder_syntax::{
     FilterRecorder, RestorationSources, apply_loop_filters, apply_loop_restoration,
 };
-use crate::frame::SourceFrame;
-use crate::padded_source::PaddedSource;
+use crate::frame::{SourceFrame, by_depth, sample_type};
+use crate::padded_source::Source;
 
 /// One plane of a test frame, row after row.
 struct Plane {
@@ -116,11 +116,11 @@ fn luma_sample(
 /// A `width x height` frame at `bit_depth` and `format` whose storage holds
 /// `planes` (luma first) over its `MiCols * MI_SIZE` by `MiRows * MI_SIZE`
 /// luma samples.
-fn frame(
+fn frame<T: ReconSample>(
     (width, height): (usize, usize),
     (bit_depth, format): (BitDepth, PixelFormat),
     planes: &[Plane],
-) -> DecodedFrame<u16> {
+) -> DecodedFrame<T> {
     let info = DecodedFrameInfo::new(
         OutputIndex::new(0),
         bit_depth,
@@ -131,18 +131,14 @@ fn frame(
     .unwrap()
     .with_storage_luma_size(PlaneSize::new(aligned(width), aligned(height)).unwrap())
     .unwrap();
-    let mut workspace = CurrentFrameWorkspace::new(info, 0).unwrap();
+    let mut workspace = CurrentFrameWorkspace::new(info, T::default()).unwrap();
     for (plane, id) in planes.iter().zip([PlaneId::Y, PlaneId::U, PlaneId::V]) {
         let rows = plane.samples.len() / plane.width;
         let rect = PlaneRect::new(0, 0, plane.width, rows).unwrap();
+        let typed = |&sample: &u16| T::try_from_u16(sample).unwrap();
+        let samples: Vec<_> = plane.samples.iter().map(typed).collect();
         workspace
-            .write_rect_with(
-                crate::test_simd_backend(),
-                id,
-                rect,
-                &plane.samples,
-                plane.width,
-            )
+            .write_rect_with(crate::test_simd_backend(), id, rect, &samples, plane.width)
             .unwrap();
     }
     workspace.freeze(crate::test_simd_backend()).unwrap()
@@ -302,14 +298,17 @@ fn check_equations(case: &Case, (width, height): (usize, usize)) {
     config.chroma = case.format;
     let original = original.map(|plane| plane.samples);
     let source = SourceFrame::new(&config, 0, original.clone()).unwrap();
-    let padded = PaddedSource::new(&source, case.format, stored.0, stored.1);
-    let [curr_frame, cdef_frame] =
-        [&curr, &cdef].map(|planes| frame((width, height), (case.bit_depth, case.format), planes));
-    let units = Units::new(&seq, &core, curr_frame.info()).unwrap();
+    let padded = Source::new(&source, case.format, stored.0, stored.1);
+    let [curr_frame, cdef_frame] = [&curr, &cdef].map(|planes| {
+        by_depth!(map sample_type(case.bit_depth), () => {
+            frame((width, height), (case.bit_depth, case.format), planes)
+        })
+    });
+    let units = Units::new(&seq, &core, by_depth!(&curr_frame, frame => frame.info())).unwrap();
     let recorder = FilterRecorder::new(&seq, &core).unwrap();
     let mut frames =
         FilterFrames::new(&seq, &recorder, &padded, (&core, vec![curr_frame])).unwrap();
-    frames.keep(Stage::Filtered, cdef_frame);
+    frames.keep(Stage::Filtered, cdef_frame).unwrap();
     let input = (&frames, None);
     let mut by_unit: BTreeMap<(usize, usize, usize, usize), WienerStats> = BTreeMap::new();
     let mut classes = vec![WienerStats::new(LUMA_COEFFS); PC_WIENER_LUT_CLASSES];
@@ -507,7 +506,7 @@ fn candidates_restore_like_the_full_chain() {
             .collect(),
         width: w,
     };
-    let recon = frame(
+    let recon = frame::<u8>(
         (width, height),
         (BitDepth::Eight, PixelFormat::Yuv420),
         &[

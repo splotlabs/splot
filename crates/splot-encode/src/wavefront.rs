@@ -19,11 +19,11 @@
 //! the writer lock, keeping its reconstruction identical to the row facades'.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use splot_parallel::WorkerPool;
 
-use crate::encoder_syntax::SuperblockEdge;
+use crate::encoder_syntax::{Saved, SuperblockEdge};
 use crate::error::{Error, Result};
 use crate::intra_frame::coding;
 use crate::loop_filter::{CodedTile, DecidedSuperblock, FrameDecisions};
@@ -65,7 +65,7 @@ pub(crate) fn code_tile<C: ResidualCoder + Send>(
     let free_rows: Mutex<Vec<Row<C>>> = Mutex::new(Vec::new());
     let edges: Vec<Mutex<Option<SuperblockEdge>>> = slots(count);
     let reach = writer.syntax().copy_reach(rows);
-    let copied: Vec<OnceLock<_>> = (0..count).map(|_| OnceLock::new()).collect();
+    let copied: Vec<OnceLock<Arc<Saved>>> = (0..count).map(|_| OnceLock::new()).collect();
     #[cfg(test)]
     let checks: Vec<Mutex<Option<SuperblockEdge>>> = slots(count);
 

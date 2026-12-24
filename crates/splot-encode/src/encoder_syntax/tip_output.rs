@@ -7,11 +7,11 @@
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::span::ByteOffset;
 use splot_core::types::EmbeddedLayerId;
-use splot_recon::DecodedFrame;
 
 use super::super::intra::sequence_bit_depth;
 use super::{EncoderReferences, settled_state};
-use super::{EncoderSyntaxError, Result, rule};
+use super::{EncoderSyntaxError, ReconFrame, Result, rule};
+use crate::frame::by_depth;
 use splot_decode::codec_shared::CodecSample;
 use splot_decode::codec_shared::pipeline::frame_ref_update_from_core;
 use splot_decode::codec_shared::prediction::inter::{FrameDecodeGeometry, resolve_tip_output_core};
@@ -23,15 +23,15 @@ impl EncoderReferences {
     /// # Errors
     /// Returns [`EncoderSyntaxError::Rule`] when `core` is not a complete TIP
     /// output frame header or the references cannot project it.
-    pub fn tip_output(
+    pub(crate) fn tip_output(
         &self,
         core: &FrameHeaderCore,
-    ) -> Result<(FrameHeaderCore, DecodedFrame<u16>)> {
+    ) -> Result<(FrameHeaderCore, ReconFrame)> {
         let mut core = core.clone();
         resolve_tip_output_core(
             &mut core,
             &self.sequence,
-            &self.state,
+            self.metadata(),
             ByteOffset::new(0),
             None,
         )
@@ -43,9 +43,10 @@ impl EncoderReferences {
             false,
         )
         .map_err(rule("TIP output geometry"))?;
-        let frame =
-            CodecSample::tip_output(self.backend, &self.sequence, &core, &self.state, geometry)
-                .map_err(rule("TIP output"))?;
+        let frame = by_depth!(map &self.state, state => {
+            CodecSample::tip_output(self.backend, &self.sequence, &core, state, geometry)
+                .map_err(rule("TIP output"))?
+        });
         Ok((core, frame))
     }
 
@@ -70,7 +71,7 @@ impl EncoderReferences {
         .map_err(rule("reference update"))?;
         self.buffer.update(self.frames.len(), &update, false);
         self.buffer.note_frame(core.obu_type, true, &update);
-        self.state = settled_state(&self.buffer, &self.frames)?;
+        self.state = settled_state(&self.sequence, &self.buffer, &self.frames)?;
         Ok(())
     }
 }

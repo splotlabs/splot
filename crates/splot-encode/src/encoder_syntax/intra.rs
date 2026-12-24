@@ -13,15 +13,13 @@ use crate::symbol_encoder::SymbolSink;
 use splot_core::headers::frame::{FrameHeaderCore, TxMode};
 use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SequenceHeader};
 use splot_core::symbol::Symbol;
-use splot_recon::{
-    BitDepth, DecodedFrame, IntraRectBlockSize, PlaneId, QmFrameLevels, QuantizerDeltas,
-};
+use splot_recon::{BitDepth, IntraRectBlockSize, PlaneId, QmFrameLevels, QuantizerDeltas};
 
 use super::intra_plan::GeneralIntraResidualPlan;
 use super::palette::{Palette, PlannedPalette, unit_map};
 use super::samples::FastIntraBlock;
 use super::{
-    CodedSample, EncoderSyntaxError, IntraMode, IntraTileSyntax, Ist, LeafBlock, Result, TileEnd,
+    EncoderSyntaxError, IntraMode, IntraTileSyntax, Ist, LeafBlock, ReconFrame, Result, TileEnd,
     TransformBlock, TxPartition, coefficient_scan, rule, tx_log2,
 };
 use splot_decode::codec_shared::filters::wienerns_lr::intrabc_records::frame_allows_intrabc;
@@ -923,7 +921,7 @@ impl IntraTileSyntax {
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError::Rule`] if the frame does not freeze.
-    pub fn finish(self) -> Result<(DecodedFrame<CodedSample>, TileEnd)> {
+    pub(crate) fn finish(self) -> Result<(ReconFrame, TileEnd)> {
         let motion = self
             .inter
             .as_ref()
@@ -1241,7 +1239,7 @@ fn block_modes(
 }
 
 impl IntraTileSyntax {
-    /// The luma of `leaf` for [`TileSamples::fast_intra_costs`]; `None` at the
+    /// The luma of `leaf` for [`Samples::fast_intra_costs`]; `None` at the
     /// borders of the tile and the frame, where the rare block needs
     /// [`Self::plan_leaf`].
     pub(crate) fn fast_intra_block(&self, leaf: &LeafBlock) -> Result<Option<FastIntraBlock>> {
@@ -1257,8 +1255,7 @@ impl IntraTileSyntax {
             return Ok(None);
         };
         let (x, y) = (leaf.col4() * 4, leaf.row4() * 4);
-        let plane = self.samples.workspace.plane(PlaneId::Y);
-        let stored = plane.map_err(rule("fast intra plane"))?.storage_size();
+        let stored = self.samples.info().storage_luma_size();
         if x + w > stored.width() || y + h > stored.height() {
             return Ok(None);
         }

@@ -9,16 +9,15 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
-use crate::encoder_syntax::{FrameStart, TileEnd};
+use crate::encoder_syntax::{FrameStart, SharedRecon, TileEnd};
 use crate::headers::encode_padding_obu_in_xlayer;
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::types::ExtendedLayerId;
-use splot_recon::SharedFrame;
 
 use crate::cancel::CancelToken;
 use crate::config::{Config, RateControlMode};
-use crate::error::{Error, Result};
-use crate::frame::{SourceFrame, SourcePlanes};
+use crate::error::{Error, Result, coding};
+use crate::frame::{SourceFrame, by_depth};
 use crate::gop::{self, GopFrame, GopPlanner, GopStep, ShowExistingFlags};
 use crate::grain::GrainInput;
 use crate::intra_frame::IntraFrameCoder;
@@ -103,7 +102,7 @@ pub(crate) struct CodedFrame {
     /// temporal unit; a key frame also repeats the sequence header.
     pub(crate) temporal_unit: Vec<u8>,
     /// The filtered reconstruction, whose visible planes have the source sizes.
-    pub(crate) recon: SharedFrame<u16>,
+    pub(crate) recon: SharedRecon,
     /// The frame type the coder used, which can differ from the planned one.
     pub(crate) frame_type: FrameType,
     /// The display index of the frame's plan.
@@ -1609,10 +1608,10 @@ impl Encoder {
         self.coder.commit(coded)?;
         self.frames_coded += 1;
         let bit_depth = frame.bit_depth();
-        let sse = match frame.planes() {
-            SourcePlanes::Eight(planes) => frame_sse(frame.views(planes), &coded.recon)?,
-            SourcePlanes::Ten(planes) => frame_sse(frame.views(planes), &coded.recon)?,
-        };
+        let pair = frame.depth_views().zip(coded.recon.as_ref());
+        let sse = by_depth!(pair.map_err(coding("frame error"))?, (source, recon) => {
+            frame_sse(source, recon)?
+        });
         let sizes = frame.plane_sizes();
         let samples = |p: usize| sizes.get(p).map_or(0, |size| size.width() * size.height());
         let [psnr_y, psnr_u, psnr_v] =

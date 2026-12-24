@@ -163,13 +163,13 @@ impl<'a> Pass<'a> {
         Ok(split)
     }
 
-    /// `D / lambda + R` of the [`TileSamples::open_loop_residual`] of `rect` coded
+    /// `D / lambda + R` of the [`Samples::open_loop_residual`] of `rect` coded
     /// with one transform, in 1/256 bit. `price` gives the cost of the
     /// coefficients of a `2^log2_w x 2^log2_h` block and of all their energy. The
     /// coefficients that a 64-point transform drops cost their energy: the squared
     /// error of 64x64 samples of 10 bits is under `2^32`.
     ///
-    /// [`TileSamples::open_loop_residual`]: crate::encoder_syntax::TileSamples::open_loop_residual
+    /// [`Samples::open_loop_residual`]: crate::encoder_syntax::Samples::open_loop_residual
     pub(super) fn residual_cost(
         &mut self,
         rect: LumaRect,
@@ -232,8 +232,9 @@ mod tests {
     use super::*;
     use crate::gop::{frame_tools, plan};
     use crate::headers::FrameFilterParams;
-    use crate::intra_frame::{IntraFrameCoder, PaddedSource};
+    use crate::intra_frame::IntraFrameCoder;
     use crate::kernels::motion::Motion;
+    use crate::padded_source::Source;
     use crate::preset::PRESETS;
     use crate::{Config, Preset, SourceFrame};
 
@@ -272,9 +273,8 @@ mod tests {
             .unwrap();
         let mut writer =
             KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
-        let padded = PaddedSource::new(&frame(1, &luma), config.chroma, WIDTH, SIDE);
-        let padded = Arc::new(padded);
-        writer.syntax_mut().samples.set_source(Arc::clone(&padded));
+        let padded = Source::new(&frame(1, &luma), config.chroma, WIDTH, SIDE);
+        writer.syntax_mut().samples.set_source(&padded).unwrap();
         let lambda = Lambda::from_qindex(120, config.bit_depth).unwrap();
         let field = Arc::new(FrameMotion::from_fn((2, 1), |size, col, _| Motion {
             sad: 0,

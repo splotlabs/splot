@@ -19,7 +19,7 @@ use core::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use super::samples::SavedSamples;
+use super::samples::Saved;
 use super::{EncoderSyntaxError, IntraTileSyntax, PartitionNode, Result};
 use splot_decode::codec_shared::tile::SB_ROW_WINDOW_ABOVE_ROWS;
 use splot_decode::codec_shared::tile_payload::block_decoded_state::TileBlockDecodedState;
@@ -242,7 +242,7 @@ struct Buffers {
     cells: Cells,
     palettes: Vec<LumaPalette>,
     block_decoded: Vec<u64>,
-    samples: SavedSamples,
+    samples: Option<Saved>,
 }
 
 std::thread_local! {
@@ -262,7 +262,6 @@ impl Buffers {
         self.cells.collocated.clear();
         self.palettes.clear();
         self.block_decoded.clear();
-        self.samples.clear();
     }
 }
 
@@ -331,7 +330,7 @@ impl Drop for Region {
 #[derive(PartialEq)]
 struct WholeState {
     /// The samples of the snapshot cells widened by [`CHECK_MARGIN`].
-    samples: SavedSamples,
+    samples: Saved,
     cdfs: TileCdfSubset,
     coeff: super::TileCoeffContextState,
     mi_sizes: super::TileMiSizeState,
@@ -422,7 +421,7 @@ impl IntraTileSyntax {
         );
         self.sdp = snapshot.sdp;
         self.recon.set_leaf(None);
-        self.samples.restore(&saved.samples)?;
+        self.samples.restore(saved.samples.as_ref().ok_or(STALE)?)?;
         self.inter_restore(&region.inter);
         self.restore_segment(region.segment);
         #[cfg(debug_assertions)]
@@ -470,7 +469,7 @@ impl IntraTileSyntax {
         self.intra_facts.grid_mut().enter_row(rows.start);
         self.visit_cells(&rows, &cols, Some(&mut buffers.cells), &Cells::default());
         let area = cell_area(&rows, &cols, 0);
-        self.samples.save(area, &mut buffers.samples)?;
+        buffers.samples = Some(self.samples.save(area, buffers.samples.take())?);
         #[cfg(debug_assertions)]
         let check = self.check_state(&rows, &cols)?;
         let all = self.mi_sizes.palettes_mut();
@@ -560,11 +559,9 @@ impl IntraTileSyntax {
 
     #[cfg(debug_assertions)]
     fn whole_state(&self, rows: &Range<usize>, cols: &Range<usize>) -> Result<WholeState> {
-        let mut samples = SavedSamples::default();
         let area = cell_area(rows, cols, CHECK_MARGIN);
-        self.samples.save(area, &mut samples)?;
         Ok(WholeState {
-            samples,
+            samples: self.samples.save(area, None)?,
             cdfs: self.cdfs.clone(),
             coeff: self.coeff.clone(),
             mi_sizes: self.mi_sizes.clone(),
@@ -599,7 +596,7 @@ pub struct SuperblockEdge {
     rows: Range<usize>,
     cols: Range<usize>,
     cells: Cells,
-    samples: Arc<SavedSamples>,
+    samples: Arc<Saved>,
     inter: Option<super::encoder_leaf::GridEdge>,
     cdfs: TileCdfSubset,
 }
@@ -612,7 +609,7 @@ impl SuperblockEdge {
     }
 
     /// The reconstruction, for [`IntraTileSyntax::import_samples`].
-    pub(crate) fn samples(&self) -> Arc<SavedSamples> {
+    pub(crate) fn samples(&self) -> Arc<Saved> {
         Arc::clone(&self.samples)
     }
 }
@@ -629,12 +626,11 @@ impl IntraTileSyntax {
         let end = row4 + h / 4;
         let rows = end.saturating_sub(SB_ROW_WINDOW_ABOVE_ROWS).max(row4)..end;
         let cols = col4..col4 + w / 4;
-        let (mut cells, mut samples) = (Cells::default(), SavedSamples::default());
+        let mut cells = Cells::default();
         self.visit_cells(&rows, &cols, Some(&mut cells), &Cells::default());
         let area = (col4 * 4, row4 * 4, w, h);
-        self.samples.save(area, &mut samples)?;
         Ok(SuperblockEdge {
-            samples: Arc::new(samples),
+            samples: Arc::new(self.samples.save(area, None)?),
             inter: self
                 .inter
                 .as_ref()
@@ -674,7 +670,7 @@ impl IntraTileSyntax {
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError::Rule`] for samples of another frame size.
-    pub(crate) fn import_samples(&mut self, samples: &Arc<SavedSamples>) -> Result<()> {
+    pub(crate) fn import_samples(&mut self, samples: &Saved) -> Result<()> {
         self.samples.restore(samples)
     }
 
