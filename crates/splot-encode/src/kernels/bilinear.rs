@@ -89,7 +89,7 @@ fn tap_packs<S: Simd, T: ReconSample, const TAPS: usize>(
                 (width, height, last),
                 #[inline(always)]
                 |a, b| {
-                    for (i, a) in a.as_chunks::<32>().0.iter().enumerate() {
+                    for (i, a) in a[..width].as_chunks::<32>().0.iter().enumerate() {
                         let b = &b[32 * i..][..32 + last];
                         visit(&[pack(a, b), pack(&a[16..], &b[16..])]);
                     }

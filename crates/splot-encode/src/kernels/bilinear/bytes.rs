@@ -146,7 +146,7 @@ fn tap_packs<S: Simd, const TAPS: usize>(
                 (width, height, last),
                 #[inline(always)]
                 |a, b| {
-                    for (i, a) in a.as_chunks::<64>().0.iter().enumerate() {
+                    for (i, a) in a[..width].as_chunks::<64>().0.iter().enumerate() {
                         let b = &b[64 * i..][..64 + last];
                         visit(&[pack(a, b), pack(&a[32..], &b[32..])]);
                     }
