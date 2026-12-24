@@ -363,10 +363,20 @@ pub(super) fn byte_sad<S: Simd>(simd: S, pairs: &[[u8x32<S>; 2]]) -> u32x8<S> {
     for &[a, b] in pairs {
         sums += group_sads(simd, a, b);
     }
+    pair_groups(simd, sums)
+}
+
+/// Adds the lanes of each pair in a sum of [`group_sads`]. On AVX2 the first
+/// lane of a group already holds its complete sum.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(super) fn pair_groups<S: Simd>(simd: S, sums: u16x16<S>) -> u32x8<S> {
     #[cfg(target_arch = "x86_64")]
     if simd.level().as_avx2().is_some() {
         return sums.bitcast();
     }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = simd;
     sums.pairwise_widening_add()
 }
 

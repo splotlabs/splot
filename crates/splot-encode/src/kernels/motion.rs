@@ -11,7 +11,9 @@ use fearless_simd::{
 
 use splot_recon::ReconSample;
 
-use super::distortion::{byte_sad, bytes8x4, bytes16x2, group_sads, load8x2, sample_sad, window};
+use super::distortion::{
+    byte_sad, bytes8x4, bytes16x2, group_sads, load8x2, pair_groups, sample_sad, window,
+};
 use super::{copy_short, lanes32};
 
 /// The positions one SAD call scores, one sample apart horizontally.
@@ -168,7 +170,7 @@ fn four_blocks<S: Simd>(
     add_row(7);
     let words = {
         #[inline(always)]
-        |sum: u16x16<S>| sum.pairwise_widening_add().bitcast::<u64x4<S>>()
+        |sum: u16x16<S>| pair_groups(simd, sum).bitcast::<u64x4<S>>()
     };
     let [s0, s1, s2, s3] = sums;
     let left = words(s0) | (words(s1) << 16);
