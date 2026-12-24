@@ -62,7 +62,7 @@ fn rounded_average_simd<S: Simd, T: ReconSample>(simd: S, a: &[T], b: &[T], dst:
                 u8x32::load_array_ref(simd, a),
                 u8x32::load_array_ref(simd, b),
             );
-            bytes::average(simd, a, b).store_array(out);
+            bytes::average(a, b).store_array(out);
         }
         return;
     }

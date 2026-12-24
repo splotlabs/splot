@@ -1762,6 +1762,8 @@ mod tests {
     /// the same samples in words, for the search limits of every preset, with
     /// references of the size of the frame and of a larger one. The SAD at a
     /// vector of whole samples is that of a reference that repeats its edge.
+    /// References of another sample type than the source or the sequence are an
+    /// error.
     #[test]
     fn bytes_and_words_give_equal_vectors_and_costs() {
         use crate::gop::{frame_tools, plan};
@@ -1802,6 +1804,13 @@ mod tests {
             let word_writer =
                 KeyFrameTileWriter::new(sequence, &core, &word_references, 0).unwrap();
             let (word_syntax, word_source) = (word_writer.syntax(), source.with_words());
+            let mixed = [(syntax, &word_source), (word_syntax, &source)];
+            for (syntax, source) in mixed {
+                let preset = (&PRESETS[6], context);
+                let search = MotionSearch::new(syntax, source, preset, lambda, Vec::new());
+                assert!(matches!(search, Err(TileWriterError::SampleTypes(_))));
+            }
+            assert!(word_references.fork().is_err());
             for (index, preset) in PRESETS.iter().chain(&SCREEN_PRESETS).enumerate() {
                 let search = |syntax, source, references| {
                     let (preset, open_loop) = ((preset, context), Vec::new());

@@ -26,7 +26,7 @@ splot-cli ───────┬──> splot-validate ───> splot-parser
 - `splot-validate`: thin multi-diagnostic lint layer over `splot-parser`.
 - `splot-parallel`: sole approved concurrency runtime (`WorkerPool`, `RowScheduler`).
 - `splot-tables`: generated AV2 § 9 tables, dependency-free.
-- `splot-recon`: 64-sample border-padded frame/reference storage, `PlaneSlice` /
+- `splot-recon`: 16-sample border-padded frame/reference storage, `PlaneSlice` /
   `PlaneMut`, SIMD reconstruction and loop-filter kernels, raw/Y4M writers.
 - `splot-decode`: stream/OPS planning, entropy/tile decoding, sentinel-padded
   `MiGrid`, rolling SB-row loop-filter orchestration, and streaming `Decoder`.
@@ -41,6 +41,11 @@ splot-cli ───────┬──> splot-validate ───> splot-parser
 `RateController` -> frame coding: partition, mode decision, transform/quant,
 tile writer -> temporal unit/IVF):
 
+- 8-bit video has `u8` samples and 10-bit video `u16` samples in every frame
+  buffer. `frame::sample_type` gives the type for a bit depth and `ByDepth`
+  holds the owner of the samples in that type. Search code calls block
+  operations through `depth_methods!`, which selects the type once for each
+  operation, so partition, mode, rate, and syntax code has no type parameter.
 - Tile and header syntax writers live in `splot-encode`, reusing shared pure
   CDF/context/MV-resolution helpers from `splot-core` and `splot-decode` and
   calling `splot-recon` kernels. Tests compare coded frames sample-for-sample
@@ -59,7 +64,7 @@ tile writer -> temporal unit/IVF):
 - **Zero-copy**: algorithms borrow `PlaneSlice`, `PlaneMut`, `FrameRef`, or
   `FrameMut`; immutable frames share explicitly via `SharedFrame` without
   implicit `Clone` on storage. Intentional copies carry `splot-copy-ok: <reason>`.
-  `PlaneBuf` is 64-byte aligned with 64-byte stride alignment and 64-sample
+  `PlaneBuf` is 64-byte aligned with 64-byte stride alignment and 16-sample
   padded borders (`cargo xtask check-zero-copy-policy`).
 - **Unsafe and errors**: `unsafe_code = "forbid"` workspace-wide except reviewed
   blocks in `splot-decode`, `splot-parallel`, `splot-recon`, and `splot-capi`.

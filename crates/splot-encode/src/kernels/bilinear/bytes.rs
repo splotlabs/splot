@@ -13,9 +13,9 @@ use super::super::distortion::{byte_sad, bytes16x2};
 /// `(a + b + 1) >> 1`.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
-pub(super) fn average<S: Simd>(simd: S, a: u8x32<S>, b: u8x32<S>) -> u8x32<S> {
+pub(super) fn average<S: Simd>(a: u8x32<S>, b: u8x32<S>) -> u8x32<S> {
     #[cfg(target_arch = "x86_64")]
-    if let Some(t) = simd.level().as_avx2() {
+    if let Some(t) = a.simd.level().as_avx2() {
         use core::arch::x86_64::{__m256i, _mm256_avg_epu8};
         use fearless_simd::SimdInto as _;
         fearless_simd::kernel!(
@@ -24,7 +24,7 @@ pub(super) fn average<S: Simd>(simd: S, a: u8x32<S>, b: u8x32<S>) -> u8x32<S> {
                 _mm256_avg_epu8(a, b)
             }
         );
-        return avg_epu8(t, a.into(), b.into()).simd_into(simd);
+        return avg_epu8(t, a.into(), b.into()).simd_into(a.simd);
     }
     (a | b) - ((a ^ b) >> 1)
 }
@@ -33,10 +33,10 @@ pub(super) fn average<S: Simd>(simd: S, a: u8x32<S>, b: u8x32<S>) -> u8x32<S> {
 /// one where both steps have rounded up.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
-fn average_square<S: Simd>(simd: S, [a, b, c, d]: [u8x32<S>; 4]) -> u8x32<S> {
-    let (upper, lower) = (average(simd, a, b), average(simd, c, d));
+fn average_square<S: Simd>([a, b, c, d]: [u8x32<S>; 4]) -> u8x32<S> {
+    let (upper, lower) = (average(a, b), average(c, d));
     let excess = ((a ^ b) | (c ^ d)) & (upper ^ lower) & 1;
-    average(simd, upper, lower) - excess
+    average(upper, lower) - excess
 }
 
 /// The sum of `taps` by `weights`, which add up to `1 << shift`, at most 64,
@@ -211,7 +211,7 @@ fn interpolate<S: Simd>(
         (4, 0) | (0, 4) => {
             let blend = {
                 #[inline(always)]
-                |[a, b]: [_; 2]| average(simd, a, b)
+                |[a, b]: [_; 2]| average(a, b)
             };
             tap_packs(simd, src, pred, dims, pair, blend, visit);
         }
@@ -226,7 +226,7 @@ fn interpolate<S: Simd>(
         (4, 4) => {
             let blend = {
                 #[inline(always)]
-                |taps: [_; 4]| average_square(simd, taps)
+                |taps: [_; 4]| average_square(taps)
             };
             tap_packs(simd, src, pred, dims, square, blend, visit);
         }
