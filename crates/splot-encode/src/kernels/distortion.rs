@@ -155,8 +155,9 @@ pub(super) fn row_groups<T, const ROWS: usize>(
     (width, height, more): (usize, usize, usize),
     mut visit: impl FnMut(&[T], &[T]),
 ) {
-    assert!([sa, sb, more].iter().all(|&len| len <= 1 << 24) && sa >= width && sb >= width);
+    assert!([sa, sb, more].iter().all(|&len| len <= 1 << 24));
     let spans = [(ROWS - 1) * sa + width, (ROWS - 1) * sb + width + more];
+    assert!(height < 2 * ROWS || sa >= width && sb >= width);
     for _ in 1..height / ROWS {
         let (a, b);
         (a, src) = src.split_at(ROWS * sa);
