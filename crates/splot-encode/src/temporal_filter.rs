@@ -415,11 +415,14 @@ fn rows_at<'a, T: ReconSample>(
         let stride = plane.stride_samples();
         return (&plane.samples()[y * stride + x..], stride);
     }
+    let before = (-x).clamp(0, w as i32) as usize;
+    let after = (width as i32 - x).clamp(before as i32, w as i32) as usize;
+    let from = x.clamp(0, width as i32) as usize;
     for (row, out) in copy.chunks_exact_mut(w).take(h).enumerate() {
         let line = plane.row((y + row as i32).max(0) as usize);
-        for (col, sample) in out.iter_mut().enumerate() {
-            *sample = line[(x + col as i32).clamp(0, width as i32 - 1) as usize];
-        }
+        out[..before].fill(line[0]);
+        out[before..after].copy_from_slice(&line[from..from + after - before]);
+        out[after..].fill(line[width - 1]);
     }
     (copy, w)
 }
