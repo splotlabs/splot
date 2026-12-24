@@ -21,7 +21,8 @@ use splot_core::headers::sequence::{CroppingWindow, SequenceHeader};
 use splot_core::span::ByteOffset;
 use splot_core::types::{EmbeddedLayerId, ObuType};
 use splot_recon::{
-    BitDepth, DecodedFrameInfo, InterIntraMode, InterpolationFilter, ReconSample, SharedFrame,
+    BitDepth, DecodedFrameInfo, InterIntraMode, InterpolationFilter, PlanePool, ReconSample,
+    SharedFrame,
 };
 
 use super::compound::InterPrediction;
@@ -112,7 +113,13 @@ pub struct EncoderReferences {
     pub(super) frames: Vec<Option<SettledFrame>>,
     pub(super) state: References,
     pub(super) backend: splot_core::simd::SimdBackend,
+    /// The storage that the tiles of the coded frames leave for the next ones.
+    /// Tiles at one place share a pool, so a buffer touches the same pages.
+    pub(super) pools: [Arc<PlanePool>; TILE_POOLS],
 }
+
+/// The count of tiles of an automatic layout.
+const TILE_POOLS: usize = 4;
 
 /// One coded frame: its filtered reconstruction, saved CDFs, motion field,
 /// header, `CcsoBlks`, and saved `SegmentIds`, whose `ccso_params()`,
@@ -148,6 +155,7 @@ impl EncoderReferences {
             frames: Vec::new(),
             state,
             backend,
+            pools: Default::default(),
         })
     }
 
@@ -179,7 +187,13 @@ impl EncoderReferences {
             buffer: self.buffer.clone(), // splot-copy-ok: slot metadata without samples
             frames,
             backend: self.backend,
+            pools: self.pools.clone(),
         })
+    }
+
+    /// The pool of the tile `tile`.
+    pub(super) const fn pool(&self, tile: usize) -> &Arc<PlanePool> {
+        &self.pools[tile % TILE_POOLS]
     }
 
     /// The references with the same 8-bit samples in words.

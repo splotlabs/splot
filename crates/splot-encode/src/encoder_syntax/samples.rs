@@ -50,8 +50,8 @@ use splot_decode::codec_shared::tile_payload::{
 #[cfg(test)]
 use splot_recon::PlaneId;
 use splot_recon::{
-    BitDepth, CurrentFrameWorkspace, DecodedFrame, DecodedFrameInfo, OutputIndex, PixelFormat,
-    PlaneRect, PlaneSize, ReconSample,
+    BitDepth, CurrentFrameWorkspace, DecodedFrame, DecodedFrameInfo, FramePlaneSamples,
+    OutputIndex, PixelFormat, PlanePool, PlaneRect, PlaneSize, ReconSample,
 };
 
 use super::intra::plane_id;
@@ -239,12 +239,12 @@ impl<T: ReconSample> TileSamples<T> {
     /// `MiCols * 4 x MiRows * 4` storage that predicts from `references`,
     /// without a source.
     pub(super) fn new(
-        (width, height): (usize, usize),
-        chroma: ChromaFormatIdc,
-        bit_depth: BitDepth,
+        ((width, height), chroma, bit_depth): ((usize, usize), ChromaFormatIdc, BitDepth),
         backend: SimdBackend,
         references: Arc<InterReferenceState<T>>,
+        pool: &Arc<PlanePool>,
     ) -> Result<Self> {
+        let mut spare = FramePlaneSamples::default().with_pool(Some(pool));
         let storage = (width.next_multiple_of(8), height.next_multiple_of(8));
         let workspace = PlaneSize::new(width, height)
             .and_then(|size| {
@@ -257,7 +257,7 @@ impl<T: ReconSample> TileSamples<T> {
                 )
             })
             .and_then(|info| info.with_storage_luma_size(PlaneSize::new(storage.0, storage.1)?))
-            .and_then(|info| CurrentFrameWorkspace::new(info, T::default()))
+            .and_then(|info| CurrentFrameWorkspace::new_recycled_for_frame(info, &mut spare, true))
             .map_err(rule("frame workspace"))?;
         Ok(Self {
             workspace,
@@ -541,7 +541,7 @@ mod tests {
     pub(super) fn tile(size: Size, chroma: ChromaFormatIdc, bit_depth: BitDepth) -> Samples {
         let backend = crate::test_simd_backend();
         by_depth!(map sample_type(bit_depth), () => {
-            TileSamples::new(size, chroma, bit_depth, backend, no_references()).unwrap()
+            TileSamples::new((size, chroma, bit_depth), backend, no_references(), &Arc::default()).unwrap()
         })
     }
 

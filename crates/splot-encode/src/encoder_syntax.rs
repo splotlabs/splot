@@ -1068,7 +1068,10 @@ impl IntraTileSyntax {
             chroma,
             sb_size4,
             samples: by_depth!(map &refs.state, state => {
-                samples::TileSamples::new(size, chroma, tools.bit_depth, backend, Arc::clone(state))?
+                {
+                    let storage = (size, chroma, tools.bit_depth);
+                    samples::TileSamples::new(storage, backend, Arc::clone(state), refs.pool(tile))?
+                }
             }),
             recon: intra::Recon::new(chroma, (rows.clone(), cols.clone()), sb_size4)?,
             tools,
