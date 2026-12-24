@@ -5,11 +5,12 @@
 //! 1/8 samples; a copy is a vector and its squared error.
 
 use splot_recon::{
-    InterpolationFilter, PlaneSlice, SubpelPredictParams, subpel_predict_block_strided_into_with,
+    InterpolationFilter, PlaneSlice, ReconSample, SubpelPredictParams,
+    subpel_predict_block_strided_into_with,
 };
 
 use super::source::{LumaRect, luma};
-use super::{CodedSample, NO_SOURCE, Result, Strided, TileSamples, dims, front, rule};
+use super::{NO_SOURCE, Result, Strided, TileSamples, dims, front, rule};
 use crate::encoder_syntax::MotionVector;
 use crate::intrabc::{BvSearch, copy_cost, step_search};
 use crate::kernels::kernels;
@@ -32,7 +33,7 @@ const NEIGHBOURS: [[i32; 2]; 8] = [
     [1, 1],
 ];
 
-impl TileSamples {
+impl<T: ReconSample> TileSamples<T> {
     /// [`BvSearch::search`] for the luma `rect`, by the squared error alone or
     /// with the rate against the reference vectors of `price`.
     pub(crate) fn bv_search(
@@ -63,6 +64,16 @@ impl TileSamples {
             return Ok(None);
         }
         Ok(step_search(plane, rect, &valid, price, seed))
+    }
+
+    /// [`BvSearch::has_exact_copy`] of the luma `rect`.
+    pub(crate) fn bv_has_exact_copy(
+        &self,
+        search: &BvSearch,
+        rect: LumaRect,
+        valid: impl Fn([i32; 2]) -> bool,
+    ) -> Result<bool> {
+        Ok(search.has_exact_copy(self.luma_plane()?, rect, valid))
     }
 
     /// `best` or the vector with the lowest squared error of a half-sample and
@@ -132,7 +143,7 @@ impl TileSamples {
     }
 
     /// The padded luma source and its stride.
-    fn luma_plane(&self) -> Result<Strided<'_, CodedSample>> {
+    fn luma_plane(&self) -> Result<Strided<'_, T>> {
         let (luma, stride, ..) = self.source.as_deref().ok_or(NO_SOURCE)?.luma();
         Ok((luma, stride))
     }

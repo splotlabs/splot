@@ -206,6 +206,38 @@ impl IntraTileSyntax {
         })
     }
 
+    /// Whether the luma block `(x, y, w, h)` of an intra frame can use the block
+    /// vector `mv`, before the partition of its superblock is known: the cells
+    /// of a 64x64 region are coded in Z-order, and the local area is that region
+    /// and the three to its left.
+    pub(crate) fn copy_in_reach(
+        &self,
+        (x, y, w, h): (usize, usize, usize, usize),
+        mv: [i32; 2],
+    ) -> bool {
+        let frame = BvFrame {
+            mi: (y / 4, x / 4),
+            size: (w, h),
+            tile: self.tile.clone(),
+            sb_size: self.sb_size4 * 4,
+            chroma: None,
+        };
+        let (Some(inter), Some(edges)) = (&self.inter, source_edges(&frame, mv)) else {
+            return false;
+        };
+        let (global, local) = inter.tile.intrabc_areas();
+        let [top, left, bottom, right] = edges.map(|edge| edge as usize);
+        let order = |x: usize, y: usize| {
+            let cell =
+                |z: usize, bit: usize| z | ((x >> bit & 1) | (y >> bit & 1) << 1) << (2 * bit);
+            (x / 64, (2..6).fold(0, cell))
+        };
+        let near = [top / 64, (bottom - 1) / 64] == [y / 64; 2]
+            && left / 64 + 3 >= x / 64
+            && order(right - 1, bottom - 1) < order(x, y);
+        global && global_bv_valid(&frame, mv) || local && near
+    }
+
     /// The block vectors `leaf` may code, `None` when it codes no
     /// `use_intrabc`: vectors that § 6.19.7.12 `is_mv_valid` accepts, with
     /// `allow_global_intrabc` for the global area, with `allow_local_intrabc`

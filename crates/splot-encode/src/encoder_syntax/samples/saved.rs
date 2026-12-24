@@ -5,7 +5,7 @@
 
 use splot_recon::{PlaneId, PlaneRect, ReconSample};
 
-use super::{CodedSample, EncoderSyntaxError, Rect, Result, TileSamples, rule};
+use super::{CodedSample, EncoderSyntaxError, LumaRect, Result, TileSamples, rule};
 
 /// The samples of one rectangle of each plane, in plane order.
 #[derive(Default, PartialEq)]
@@ -28,7 +28,7 @@ impl<T: ReconSample> TileSamples<T> {
     /// position codes.
     pub(in crate::encoder_syntax) fn save(
         &self,
-        (x, y, w, h): Rect,
+        (x, y, w, h): LumaRect,
         saved: &mut SavedSamples<T>,
     ) -> Result<()> {
         let format = self.info().pixel_format();

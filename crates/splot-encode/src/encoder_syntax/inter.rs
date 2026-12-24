@@ -43,9 +43,9 @@ use splot_decode::codec_shared::tile_payload::partition_traversal::{
 pub use splot_decode::encoder_syntax::{InterIntra, InterMode, InterModes, MotionVector};
 
 use super::encoder_leaf::{
-    EncoderInterCheckpoint, EncoderInterResidual, EncoderInterTile, EncoderMotion,
-    EncoderSingleMotion, chroma_inter_tx_type, encoder_motion_field, encoder_skip_segment_ref,
-    encoder_temporal_context,
+    CompoundRefinement, EncoderInterCheckpoint, EncoderInterResidual, EncoderInterTile,
+    EncoderMotion, EncoderSingleMotion, chroma_inter_tx_type, encoder_motion_field,
+    encoder_skip_segment_ref, encoder_temporal_context,
 };
 use splot_decode::codec_shared::prediction::inter::{
     CcsoGridHandle, FrameCdfHandle, InterIntraPrediction, InterReferenceState, MotionFieldHandle,
@@ -86,8 +86,6 @@ pub struct EncoderReferences {
     pub(super) buffer: RuntimeReferenceBuffer,
     pub(super) frames: Vec<Option<SettledFrame>>,
     pub(super) state: Arc<InterReferenceState<CodedSample>>,
-    /// An open-loop key frame was stored and no regular frame after it yet.
-    pub(super) leading: bool,
     pub(super) backend: splot_core::simd::SimdBackend,
 }
 
@@ -124,7 +122,6 @@ impl EncoderReferences {
             buffer,
             frames: Vec::new(),
             state,
-            leading: false,
             backend,
         })
     }
@@ -156,7 +153,6 @@ impl EncoderReferences {
             state: settled_state(&self.buffer, &frames)?,
             buffer: self.buffer.clone(), // splot-copy-ok: slot metadata without samples
             frames,
-            leading: self.leading,
             backend: self.backend,
         })
     }
@@ -212,7 +208,8 @@ impl EncoderReferences {
         if core.obu_type == ObuType::ClosedLoopKey {
             self.buffer.invalidate_all();
         }
-        self.buffer.prepare_for_frame(core.obu_type, true);
+        let first = self.header_view().allowed_frames.is_none();
+        self.buffer.prepare_for_frame(core.obu_type, first);
         let update = frame_ref_update_from_core(core, &self.sequence, mlayer, tlayer)
             .map_err(rule("reference update"))?;
         let index = (0..=self.frames.len())
@@ -231,9 +228,14 @@ impl EncoderReferences {
             Arc::default(),
         ));
         self.buffer.update(index, &update, is_key_or_switch(core));
-        self.buffer.note_frame(core.obu_type, true, &update);
-        self.leading = core.obu_type == ObuType::OpenLoopKey
-            || (self.leading && !core.obu_type.is_regular_frame());
+        self.buffer.note_frame(core.obu_type, first, &update);
+        if core.obu_type == ObuType::OpenLoopKey && core.implicit_output_frame != Some(true) {
+            self.buffer
+                .prepare_for_frame(ObuType::RegularTileGroup, false);
+        } else if !first {
+            self.buffer
+                .prepare_for_frame(ObuType::LeadingTileGroup, true);
+        }
         self.settle()
     }
 
@@ -249,14 +251,13 @@ impl EncoderReferences {
         Ok(())
     }
 
-    /// Ends the leading frames of an open-loop key frame before the first
-    /// regular frame is coded: the slots the key frame did not refresh become
-    /// invalid (§ 5.18.1), as the decoder makes them at that frame's header.
+    /// On the first regular unit after an open-loop key, invalidate slots
+    /// that its temporal unit did not refresh (§ 5.18.1).
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError`] when the reference state does not settle.
     pub fn end_leading_frames(&mut self) -> Result<()> {
-        if !core::mem::take(&mut self.leading) {
+        if self.header_view().open_loop_refresh.is_none() {
             return Ok(());
         }
         self.buffer
@@ -297,7 +298,7 @@ impl EncoderReferences {
                 .map_err(rule("show-existing frame"))?;
         }
         self.buffer.note_show_existing();
-        if obu_type.is_regular_frame() && core::mem::take(&mut self.leading) {
+        if obu_type.is_regular_frame() && self.header_view().open_loop_refresh.is_some() {
             self.settle()?;
         }
         Ok(())
@@ -1529,6 +1530,14 @@ impl IntraTileSyntax {
             .tile
             .mode_symbols(&leaf.frontier, motion, &mut coded)
             .map_err(rule("inter mode syntax"))?;
+        self.put_mode_elements(symbols, coded)
+    }
+
+    fn put_mode_elements(
+        &mut self,
+        symbols: &mut impl SymbolSink,
+        coded: Vec<(TileCdfSelector, u8)>,
+    ) -> Result<()> {
         for &(selector, value) in &coded {
             self.put(symbols, selector, usize::from(value))?;
         }
@@ -1579,8 +1588,9 @@ impl IntraTileSyntax {
     /// `interp_filter` that `prediction` codes at `leaf` (§ 5.20.7.17,
     /// § 5.20.7.16, § 5.20.7.6), or the warp
     /// deltas and `warp_inter_intra` of a warp block (§ 5.20.7.7,
-    /// § 5.20.7.15), as [`Self::write_interp_filter`] writes them, then puts
-    /// the CDFs back. A warp block reads no `interp_filter`.
+    /// § 5.20.7.15), as [`Self::write_interp_filter`] writes them.
+    /// Single-reference trials adapt a local row. Other trials restore
+    /// the CDFs after pricing. A warp block reads no `interp_filter`.
     /// Returns whether the decoder reads `interp_filter`: a skip-mode block,
     /// a TIP block, a refined compound block, a large global block and a
     /// frame without `SWITCHABLE` filters read none.
@@ -1594,53 +1604,41 @@ impl IntraTileSyntax {
         prediction: InterPrediction,
         symbols: &mut impl SymbolSink,
     ) -> Result<bool> {
-        let (refs, global, filter) = match prediction {
+        let modes = match prediction {
             InterPrediction::Single(modes) if modes.ref_frame == self.reference_count() => {
                 return Ok(false);
             }
-            InterPrediction::Single(modes) => (
-                (modes.ref_frame, false),
-                modes.mode == InterMode::Global,
-                modes.filter,
-            ),
-            InterPrediction::Compound(_) => {
-                return self.price_compound_tail(leaf, prediction, symbols);
-            }
+            InterPrediction::Single(modes) => modes,
             InterPrediction::SkipMode { .. } => return Ok(false),
-            InterPrediction::Warp(_) => {
+            InterPrediction::Compound(_) | InterPrediction::Warp(_) => {
                 let motion = self.motion(leaf, prediction)?;
-                let EncoderMotion::Warp(warp) = motion else {
-                    return Err(NO_INTER_LEAF);
-                };
-                let tail = (self.inter_ref()?.tile)
-                    .warp_tail_symbols(&leaf.frontier, warp)
-                    .map_err(rule("warp syntax"))?;
                 let mark = self.journal.mark();
-                let written = tail.into_iter().try_for_each(|(selector, value)| {
-                    self.put(symbols, selector, usize::from(value))
-                });
+                let written = self.put_motion_tail(leaf, motion, symbols);
                 self.journal.rollback(&mut self.cdfs, mark)?;
-                return written.map(|()| false);
+                return written;
             }
         };
-        let ref_frame0 =
-            i8::try_from(refs.0).map_err(|_| EncoderSyntaxError::Unsupported("reference index"))?;
+        let reference = i8::try_from(modes.ref_frame)
+            .map_err(|_| EncoderSyntaxError::Unsupported("reference index"))?;
         let selector = self.inter_ref()?.tile.interp_filter_selector(
             &leaf.frontier,
-            (ref_frame0, refs.1),
-            global,
+            (reference, false),
+            modes.mode == InterMode::Global,
         );
         let Some(selector) = selector else {
             return Ok(false);
         };
         let value = INTERP_FILTERS
             .iter()
-            .position(|&f| f == filter)
+            .position(|&f| f == modes.filter)
             .ok_or(EncoderSyntaxError::Unsupported("interpolation filter"))?;
-        let mark = self.journal.mark();
-        let written = self.put(symbols, selector, value);
-        self.journal.rollback(&mut self.cdfs, mark)?;
-        written.map(|()| true)
+        let row = self.cdfs.row_mut(selector).map_err(rule("CDF row"))?;
+        let mut trial: [u16; INTERP_FILTERS.len() + 1] =
+            (&*row).try_into().map_err(rule("CDF row"))?;
+        symbols
+            .symbol(&mut trial, splot_core::symbol::Symbol::new(value as u8))
+            .map_err(rule("symbol write"))?;
+        Ok(true)
     }
 
     /// Writes the `use_refinemv`, the compound type and the `interp_filter`
@@ -1659,81 +1657,59 @@ impl IntraTileSyntax {
     ) -> Result<()> {
         let state = self.inter_ref()?;
         let motion = state.planned.as_ref().ok_or(NO_INTER_LEAF)?.motion;
-        let refinemv = state
-            .tile
-            .refinemv_symbol(&leaf.frontier, motion)
-            .map_err(rule("use_refinemv"))?;
-        let (_, interp) = state
-            .tile
-            .interp_filter(&leaf.frontier, motion)
-            .map_err(rule("interp_filter"))?;
-        let compound_type = state
-            .tile
-            .compound_type_tail(&leaf.frontier, motion)
-            .map_err(rule("compound type"))?;
-        let tail = match motion {
-            EncoderMotion::Warp(warp) => state
-                .tile
-                .warp_tail_symbols(&leaf.frontier, warp)
-                .map_err(rule("warp syntax"))?,
-            _ => Vec::new(),
-        };
-        let coded = refinemv
-            .map(|(selector, value)| (Some(selector), value))
-            .into_iter()
-            .chain(compound_type)
-            .chain(interp.map(|(selector, value)| (Some(selector), value)))
-            .chain(
-                tail.into_iter()
-                    .map(|(selector, value)| (Some(selector), value)),
-            );
-        for element in coded {
-            self.put_element(symbols, element)?;
-        }
-        Ok(())
+        self.put_motion_tail(leaf, motion, symbols).map(|_| ())
     }
 
-    /// Writes one `S()` symbol, or with no selector one `L(1)` literal.
-    fn put_element(
-        &mut self,
-        symbols: &mut impl SymbolSink,
-        (selector, value): (Option<TileCdfSelector>, u8),
-    ) -> Result<()> {
-        match selector {
-            Some(selector) => self.put(symbols, selector, usize::from(value)),
-            None => symbols
-                .literal(u32::from(value), 1)
-                .map_err(rule("symbol write")),
-        }
-    }
-
-    /// [`Self::price_interp_filter`] of a compound `prediction`.
-    fn price_compound_tail(
+    /// The motion syntax after the differences, in bitstream order.
+    fn put_motion_tail(
         &mut self,
         leaf: &LeafBlock,
-        prediction: InterPrediction,
+        motion: EncoderMotion,
         symbols: &mut impl SymbolSink,
     ) -> Result<bool> {
-        let motion = self.motion(leaf, prediction)?;
+        if let EncoderMotion::Warp(warp) = motion {
+            let mut coded = core::mem::take(&mut self.mode_symbols);
+            coded.clear();
+            self.inter_ref()?
+                .tile
+                .warp_tail(&leaf.frontier, warp, &mut coded)
+                .map_err(rule("warp syntax"))?;
+            self.put_mode_elements(symbols, coded)?;
+            return Ok(false);
+        }
         let tile = &self.inter_ref()?.tile;
-        let refinemv = tile
-            .refinemv_symbol(&leaf.frontier, motion)
-            .map_err(rule("use_refinemv"))?;
-        let compound_type = tile
-            .compound_type_tail(&leaf.frontier, motion)
-            .map_err(rule("compound type"))?;
+        let refinement = match motion {
+            EncoderMotion::Compound(compound) => tile
+                .compound_refinement(&leaf.frontier, compound)
+                .map_err(rule("use_refinemv"))?,
+            _ => CompoundRefinement::default(),
+        };
+        if motion.skip_mode() {
+            return Ok(false);
+        }
         let (_, interp) = tile
-            .interp_filter(&leaf.frontier, motion)
+            .interp_filter(&leaf.frontier, motion, &refinement)
             .map_err(rule("interp_filter"))?;
-        let mut coded = refinemv
-            .map(|(selector, value)| (Some(selector), value))
-            .into_iter()
-            .chain(compound_type)
-            .chain(interp.map(|(selector, value)| (Some(selector), value)));
-        let mark = self.journal.mark();
-        let written = coded.try_for_each(|element| self.put_element(symbols, element));
-        self.journal.rollback(&mut self.cdfs, mark)?;
-        written.map(|()| interp.is_some())
+        if let EncoderMotion::Compound(compound) = motion {
+            let coded = tile
+                .compound_type_symbols(compound, refinement.type_reads)
+                .map_err(rule("compound type"))?;
+            if let Some(selector) = refinement.refinemv_selector {
+                self.put(symbols, selector, usize::from(compound.use_refinemv))?;
+            }
+            for (selector, value) in coded {
+                match selector {
+                    Some(selector) => self.put(symbols, selector, usize::from(value))?,
+                    None => symbols
+                        .literal(u32::from(value), 1)
+                        .map_err(rule("symbol write"))?,
+                }
+            }
+        }
+        if let Some((selector, value)) = interp {
+            self.put(symbols, selector, usize::from(value))?;
+        }
+        Ok(interp.is_some())
     }
 
     /// Publishes the coded inter leaf `leaf` into the neighbour, motion and

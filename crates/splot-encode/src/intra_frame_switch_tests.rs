@@ -3,7 +3,7 @@
 
 //! Switch and RAS frames (§ 5.18.2, § 7.4.5) through the encoder.
 
-use super::carry::{encoder_packets, obu_types};
+use super::carry::{encoder_packets, obu_types, stream_bytes};
 use super::*;
 use crate::Packet;
 use crate::gop::{GopPlanner, GopStep, SwitchKind};
@@ -57,14 +57,6 @@ fn switch_stream(
     config.threads = splot_parallel::ThreadCount::from(threads);
     let (packets, expected) = encoder_packets(&config, 26, panning_frame);
     (config, packets, expected)
-}
-
-/// The bytes of `packets` in stream order.
-fn stream_bytes(packets: &[Packet]) -> Vec<u8> {
-    packets
-        .iter()
-        .flat_map(|packet| packet.data.clone())
-        .collect()
 }
 
 /// The OBU type of the switch frames of `switch_type`.

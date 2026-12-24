@@ -23,7 +23,7 @@ use splot_recon::{
     SubpelPredictParams, subpel_predict_block_strided_into_with,
 };
 
-use super::{CodedSample, Rect, TileSamples, rule};
+use super::{CodedSample, LumaRect, TileSamples, rule};
 use crate::encoder_syntax::IntraTileSyntax;
 
 /// `ref_frame_idx` of a frame and the facts of the references it lists.
@@ -82,7 +82,7 @@ impl<T: ReconSample> TileSamples<T> {
         &self,
         (ref_frame_idx, facts): Lists<'_>,
         ref_frame: usize,
-        (x, y, w, h): Rect,
+        (x, y, w, h): LumaRect,
         (mv, filter): (MotionVector, InterpolationFilter),
         read: impl FnOnce(&PlaneSlice<'_, T>, &SubpelPredictParams) -> R,
     ) -> Result<R> {
@@ -112,7 +112,7 @@ impl<T: ReconSample> TileSamples<T> {
         &self,
         lists: Lists<'_>,
         ref_frame: usize,
-        rect: Rect,
+        rect: LumaRect,
         motion: (MotionVector, InterpolationFilter),
         predicted: &mut Vec<T>,
     ) -> Result<usize> {
@@ -242,7 +242,7 @@ impl IntraTileSyntax {
     pub(crate) fn predict_luma_into(
         &self,
         ref_frame: usize,
-        rect: Rect,
+        rect: LumaRect,
         motion: (MotionVector, InterpolationFilter),
         predicted: &mut Vec<CodedSample>,
     ) -> super::Result<usize> {

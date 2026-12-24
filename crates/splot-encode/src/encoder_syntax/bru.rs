@@ -255,8 +255,6 @@ impl EncoderReferences {
         ));
         self.buffer.update(index, &update, is_key_or_switch(core));
         self.buffer.note_frame(core.obu_type, true, &update);
-        self.leading = core.obu_type == ObuType::OpenLoopKey
-            || (self.leading && !core.obu_type.is_regular_frame());
         self.settle()
     }
 }

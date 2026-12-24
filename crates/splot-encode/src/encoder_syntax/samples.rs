@@ -20,6 +20,7 @@ pub(crate) use fast_intra::FastIntraBlock;
 pub(super) use reconstruct::LeafContext;
 pub(super) use references::Lists;
 pub(super) use saved::SavedSamples;
+pub(crate) use source::LumaRect;
 
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
@@ -49,8 +50,6 @@ pub(crate) type CodedSample = u16;
 type Strided<'a, T> = (&'a [T], usize);
 /// A width and a height.
 type Size = (usize, usize);
-/// The left, top, width and height of a luma rectangle.
-type Rect = (usize, usize, usize, usize);
 
 /// The samples of one tile: its reconstruction, the frames it predicts from
 /// and the frame it codes.

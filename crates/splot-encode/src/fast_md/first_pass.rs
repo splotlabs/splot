@@ -1,17 +1,22 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The first partition pass of camera content, from one transform per square.
+//! The first partition pass, from one transform per block: the squares of camera
+//! content here, the blocks of a screen key frame in [`super::screen_tree`].
 //!
 //! A sum of absolute differences does not see what a large transform saves on
 //! a smooth residual, so it splits moving flat areas too much.
+
+use core::array::from_fn;
 
 use splot_recon::{InverseTransform1dType, InverseTransform2dDim};
 
 use super::partition::FastSplitMask;
 use super::*;
-use crate::encoder_syntax::TileSamples;
+use crate::encoder_syntax::LumaRect;
 use crate::kernels::{ForwardTransform2d, Quantizer, limited_energy};
+use crate::motion_search::WholeVector;
+use crate::palette::PaletteSearch;
 
 /// The price of a coded coefficient in 1/256 bit: 1200 of rate and 185 of
 /// distortion.
@@ -20,51 +25,60 @@ use crate::kernels::{ForwardTransform2d, Quantizer, limited_energy};
 /// luma blocks of this encoder (two clips, four quantizers). The slope of each
 /// transform size alone is between 1181 and 1223. The distortion is that of a
 /// uniform quantizer, `q^2 / 12`, over `lambda = 0.1155 * q^2` per bit.
-const LEVEL_COST: u64 = 1385;
+pub(super) const LEVEL_COST: u64 = 1385;
+/// The distortion in [`LEVEL_COST`].
+pub(super) const LEVEL_DISTORTION: f32 = 185.0;
 
 /// A square tries its quadrants when it costs more than this many leaves
 /// without a residual. At 4 the bound is exact, because four quadrants cost at
 /// least four leaves. At 16 preset 10 does 3% less work for 0.3% more bits.
 const SPLIT_FLOOR: u64 = 16;
 
-const MAX_SIDE: usize = 64;
+pub(super) const MAX_SIDE: usize = 64;
 
 /// The transforms and the buffers of the pass, reused across the superblocks of
 /// a tile.
-pub(super) struct FirstPass {
-    /// The transforms of the sides 8 to 64.
-    transforms: [ForwardTransform2d; 4],
-    residual: Vec<i32>,
+pub(crate) struct FirstPass {
+    /// The DCTs by log2 height and log2 width, from 4 to 64 samples; those of
+    /// the rectangles only for a screen key frame.
+    transforms: [[Option<ForwardTransform2d>; 5]; 5],
+    pub(super) residual: Vec<i32>,
     coeffs: Vec<i32>,
     scratch: Vec<i32>,
+    pub(super) palette: PaletteSearch,
 }
 
-/// What the squares of one superblock share.
-struct Pass<'a> {
-    samples: &'a mut TileSamples,
-    frame: (usize, usize),
+/// What the blocks of one superblock share.
+pub(super) struct Pass<'a> {
+    pub(super) syntax: &'a mut IntraTileSyntax,
+    pub(super) frame: (usize, usize),
     motion: Option<&'a MotionSearch>,
-    lambda: Lambda,
+    pub(super) lambda: Lambda,
     /// The cost of a leaf without a residual, in 1/256 bit.
     leaf_cost: u64,
-    min_side: usize,
-    max_side: usize,
-    buffers: &'a mut FirstPass,
+    pub(super) min_side: usize,
+    pub(super) max_side: usize,
+    pub(super) buffers: &'a mut FirstPass,
     mask: FastSplitMask,
 }
 
 impl FirstPass {
-    pub(super) fn new(bit_depth: BitDepth) -> core::result::Result<Self, TileWriterError> {
+    pub(crate) fn new(bit_depth: BitDepth, rectangles: bool) -> Self {
         let dct = InverseTransform2dDim::Kernel(InverseTransform1dType::Dct);
-        let transform =
-            |log2| ForwardTransform2d::new(log2, log2, dct, dct, bit_depth).map_err(kernel);
+        let transform = |log2_h: usize, log2_w: usize| {
+            let (w, h) = (log2_w as u32 + 2, log2_h as u32 + 2);
+            (rectangles || w == h)
+                .then(|| ForwardTransform2d::new(w, h, dct, dct, bit_depth).ok())
+                .flatten()
+        };
         let area = MAX_SIDE * MAX_SIDE;
-        Ok(Self {
-            transforms: [transform(3)?, transform(4)?, transform(5)?, transform(6)?],
+        Self {
+            transforms: from_fn(|log2_h| from_fn(|log2_w| transform(log2_h, log2_w))),
             residual: vec![0; area],
             coeffs: vec![0; area / 4],
             scratch: Vec::new(),
-        })
+            palette: PaletteSearch::default(),
+        }
     }
 
     /// The split mask of the superblock `(left, top, side)`: a square splits
@@ -77,18 +91,9 @@ impl FirstPass {
         (left, top, side): (usize, usize, usize),
         (preset, context): (&PresetParams, PresetContext),
     ) -> core::result::Result<FastSplitMask, TileWriterError> {
-        let (rows4, cols4) = syntax.mi_dimensions();
-        let mut pass = Pass {
-            samples: &mut syntax.samples,
-            frame: (cols4 * 4, rows4 * 4),
-            motion,
-            lambda,
-            leaf_cost: u64::from(preset.pd0_leaf_bits) << 8,
-            min_side: (1 << preset.min_block_log2.at(context)).clamp(8, MAX_SIDE),
-            max_side: 1 << preset.max_block_log2,
-            buffers: self,
-            mask: FastSplitMask::new(left, top),
-        };
+        let mut pass = Pass::new(self, syntax, lambda, (preset, context));
+        (pass.motion, pass.mask) = (motion, FastSplitMask::new(left, top));
+        pass.min_side = pass.min_side.max(8);
         let quarter = side.min(MAX_SIDE);
         for y in (top..top + side).step_by(quarter) {
             for x in (left..left + side).step_by(quarter) {
@@ -102,7 +107,27 @@ impl FirstPass {
     }
 }
 
-impl Pass<'_> {
+impl<'a> Pass<'a> {
+    pub(super) fn new(
+        buffers: &'a mut FirstPass,
+        syntax: &'a mut IntraTileSyntax,
+        lambda: Lambda,
+        (preset, context): (&PresetParams, PresetContext),
+    ) -> Self {
+        let (rows4, cols4) = syntax.mi_dimensions();
+        Self {
+            syntax,
+            frame: (cols4 * 4, rows4 * 4),
+            motion: None,
+            lambda,
+            leaf_cost: u64::from(preset.pd0_leaf_bits) << 8,
+            min_side: (1 << preset.min_block_log2.at(context)).min(MAX_SIDE),
+            max_side: 1 << preset.max_block_log2,
+            buffers,
+            mask: FastSplitMask::new(0, 0),
+        }
+    }
+
     /// The cost of the best quadtree of `(x, y, s)` in 1/256 bit; marks the
     /// squares that split.
     fn square(
@@ -112,8 +137,14 @@ impl Pass<'_> {
         if x >= self.frame.0 || y >= self.frame.1 {
             return Ok(0);
         }
+        let lambda = self.lambda;
         let leaf = if s <= self.max_side {
-            self.leaf_cost + self.residual_cost((x, y, s))?
+            let price = |coeffs: &[i32], size| coefficient_cost(coeffs, lambda, size);
+            let rect = (x, y, s, s);
+            let vector = self
+                .motion
+                .and_then(|motion| Some((motion, motion.open_loop_vector(rect)?)));
+            self.leaf_cost + self.residual_cost(rect, vector, price)? as u64
         } else {
             u64::MAX
         };
@@ -132,52 +163,68 @@ impl Pass<'_> {
         Ok(split)
     }
 
-    /// `D / lambda + R` of the residual of `(x, y, s)` coded with one
-    /// transform, in 1/256 bit: each coefficient costs its energy or
-    /// [`LEVEL_COST`], whichever is lower. The coefficients that a 64-point
-    /// transform drops cost their energy.
-    fn residual_cost(
+    /// `D / lambda + R` of the [`TileSamples::open_loop_residual`] of `rect` coded
+    /// with one transform, in 1/256 bit. `price` gives the cost of the
+    /// coefficients of a `2^log2_w x 2^log2_h` block and of all their energy. The
+    /// coefficients that a 64-point transform drops cost their energy: the squared
+    /// error of 64x64 samples of 10 bits is under `2^32`.
+    ///
+    /// [`TileSamples::open_loop_residual`]: crate::encoder_syntax::TileSamples::open_loop_residual
+    pub(super) fn residual_cost(
         &mut self,
-        (x, y, s): (usize, usize, usize),
-    ) -> core::result::Result<u64, TileWriterError> {
+        rect: LumaRect,
+        vector: Option<(&MotionSearch, WholeVector)>,
+        price: impl Fn(&[i32], (u32, u32)) -> [f32; 2],
+    ) -> core::result::Result<f32, TileWriterError> {
+        let (_, _, w, h) = rect;
         let FirstPass {
             transforms,
             residual,
             coeffs,
             scratch,
+            ..
         } = &mut *self.buffers;
-        let log2 = s.ilog2();
-        let transform = &transforms[log2 as usize - 3];
-        let residual = &mut residual[..s * s];
-        self.samples
-            .open_loop_residual((x, y, s), self.motion, residual)?;
+        let (log2_w, log2_h) = (w.ilog2(), h.ilog2());
+        let transform = transforms[log2_h as usize - 2][log2_w as usize - 2]
+            .as_ref()
+            .ok_or(TileWriterError::Shape("first pass block"))?;
+        let residual = &mut residual[..w * h];
+        let samples = &mut self.syntax.samples;
+        if !samples.open_loop_residual(rect, vector, residual)? {
+            return Ok(0.0);
+        }
         let coeffs = &mut coeffs[..transform.coeff_width() * transform.coeff_height()];
         transform
             .forward_fast_dct_in(residual, coeffs, Some(scratch))
             .map_err(kernel)?;
 
-        let [mut cost, coded] = coefficient_cost(coeffs, self.lambda, (log2, log2));
-        if s == MAX_SIDE {
-            let energy = |row: &[i32]| -> u32 { row.iter().map(|r| r.unsigned_abs().pow(2)).sum() };
-            let sse: u64 = (residual.chunks_exact(s).map(energy)).map(u64::from).sum();
-            let per_bit = self.lambda.sse_per_bit_q16().max(1) as f32;
-            cost += (sse as f32 * (16_777_216.0 / per_bit) - coded).max(0.0);
+        let [mut cost, coded] = price(coeffs, (log2_w, log2_h));
+        if w.max(h) == MAX_SIDE {
+            let sse: u32 = residual.iter().map(|error| (error * error) as u32).sum();
+            cost += (sse as f32 * sample_unit(self.lambda) - coded).max(0.0);
         }
-        Ok(cost as u64)
+        Ok(cost)
     }
 }
 
 /// The cost of the DCT or ADST coefficients of a `2^log2_w x 2^log2_h` block in
 /// 1/256 bit, when each costs its energy or [`LEVEL_COST`], whichever is lower,
 /// and the cost of all their energy.
-pub(super) fn coefficient_cost(
-    coeffs: &[i32],
-    lambda: Lambda,
-    (log2_w, log2_h): (u32, u32),
-) -> [f32; 2] {
-    let dq_denom = Quantizer::dq_denom_without_tcq(log2_w, log2_h);
-    let in_bits = 65536.0 / lambda.coefficient_q8(dq_denom).max(1) as f32;
+pub(super) fn coefficient_cost(coeffs: &[i32], lambda: Lambda, size: (u32, u32)) -> [f32; 2] {
+    let in_bits = coefficient_unit(lambda, size);
     limited_energy(coeffs, LEVEL_COST as f32 / in_bits).map(|energy| energy * in_bits)
+}
+
+/// The cost of one unit of squared sample error in 1/256 bit.
+pub(super) fn sample_unit(lambda: Lambda) -> f32 {
+    16_777_216.0 / lambda.sse_per_bit_q16().max(1) as f32
+}
+
+/// The cost of one unit of coefficient energy of a `2^log2_w x 2^log2_h` block
+/// in 1/256 bit.
+pub(super) fn coefficient_unit(lambda: Lambda, (log2_w, log2_h): (u32, u32)) -> f32 {
+    let dq_denom = Quantizer::dq_denom_without_tcq(log2_w, log2_h);
+    65536.0 / lambda.coefficient_q8(dq_denom).max(1) as f32
 }
 
 #[cfg(test)]
@@ -237,8 +284,7 @@ mod tests {
             MotionSearch::new(writer.syntax(), &padded, presets, lambda, vec![Some(field)])
                 .unwrap()
                 .unwrap();
-        let mask = FirstPass::new(config.bit_depth)
-            .unwrap()
+        let mask = FirstPass::new(config.bit_depth, false)
             .split_mask(
                 writer.syntax_mut(),
                 lambda,

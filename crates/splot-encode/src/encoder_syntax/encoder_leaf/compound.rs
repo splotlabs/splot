@@ -6,7 +6,7 @@
 //! § 5.20.7.10, § 5.20.7.11), produced by the decoder's own reads answering
 //! for a target.
 
-use super::blend::{CompoundType, CompoundTypeReads, TypeSymbols};
+use super::blend::{CompoundType, CompoundTypeReads};
 use super::*;
 use splot_decode::codec_shared::prediction::inter::block::compound_path::{
     compound_all_opfl_reachable, compound_joint_mv_projection, compound_needs_interp_filter,
@@ -397,47 +397,13 @@ impl EncoderInterTile {
         })
     }
 
-    /// The `use_refinemv` symbol `motion` at `frontier` codes after its
-    /// differences (§ 5.20.7.17), if the decoder reads one.
-    pub(crate) fn refinemv_symbol(
-        &self,
-        frontier: &DecodeBlockFrontier,
-        motion: EncoderMotion,
-    ) -> Result<Option<(TileCdfSelector, u8)>> {
-        let EncoderMotion::Compound(compound) = motion else {
-            return Ok(None);
-        };
-        Ok(self
-            .compound_refinement(frontier, compound)?
-            .refinemv_selector
-            .map(|selector| (selector, u8::from(compound.use_refinemv))))
-    }
-
-    /// The compound type elements `motion` at `frontier` codes after its
-    /// `use_refinemv` (§ 5.20.7.16, § 5.20.7.6); none for a block that is not
-    /// compound or is skip mode.
-    pub(crate) fn compound_type_tail(
-        &self,
-        frontier: &DecodeBlockFrontier,
-        motion: EncoderMotion,
-    ) -> Result<TypeSymbols> {
-        match motion {
-            EncoderMotion::Compound(compound)
-                if !compound.skip_mode && self.codes_compound_types() =>
-            {
-                let reads = self.compound_refinement(frontier, compound)?.type_reads;
-                self.compound_type_symbols(compound, reads)
-            }
-            _ => Ok(TypeSymbols::default()),
-        }
-    }
-
     /// The filter the decoder predicts `motion` at `frontier` with, and the
     /// `interp_filter` symbol it reads for it (§ 5.20.7.6), if any.
     pub(crate) fn interp_filter(
         &self,
         frontier: &DecodeBlockFrontier,
         motion: EncoderMotion,
+        refinement: &CompoundRefinement,
     ) -> Result<(ReconInterpolationFilter, Option<(TileCdfSelector, u8)>)> {
         if motion.skip_mode()
             || matches!(
@@ -449,7 +415,6 @@ impl EncoderInterTile {
             return Ok((ReconInterpolationFilter::EightTapSharp, None));
         }
         if let EncoderMotion::Compound(compound) = motion {
-            let refinement = self.compound_refinement(frontier, compound)?;
             if refinement.use_optflow || refinement.refinemv_signalled {
                 return Ok((ReconInterpolationFilter::EightTapSharp, None));
             }
@@ -858,14 +823,13 @@ impl EncoderInterTile {
         )
     }
 
-    /// The parse record of `compound` at `frontier`, as the decoder builds it,
+    /// The parse record of `compound` with its resolved refinement,
     /// and its blend.
     pub(super) fn compound_syntax(
         &self,
-        frontier: &DecodeBlockFrontier,
+        refinement: &CompoundRefinement,
         compound: EncoderCompoundMotion,
     ) -> Result<(CompoundMotionSyntax, mc::CompoundBlend)> {
-        let refinement = self.compound_refinement(frontier, compound)?;
         let (ref0, ref1) = compound.ref_frames;
         let syntax = CompoundMotionSyntax {
             y_mode: compound.y_mode,

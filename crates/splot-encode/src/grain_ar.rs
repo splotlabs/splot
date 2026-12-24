@@ -18,7 +18,7 @@ use splot_recon::{
     PixelFormat, Plane, PlaneRect, PlaneSize, ReconSample, apply_film_grain_into_with,
 };
 
-use super::{BLOCK, PlaneNoise, plane_noise, plane_noise_direct};
+use super::{BLOCK, Detrend, PlaneNoise, plane_noise};
 use crate::error::{Error, Result, coding};
 use crate::frame::visible_planes;
 
@@ -252,7 +252,7 @@ pub(super) fn fit(planes: &[PlaneNoise], noisy: [bool; 3], sub: (usize, usize)) 
 /// by the difference between the source fit and that fit. `grain_scale_shift`
 /// rises while a template exceeds [`CLIP_SIGMAS`] deviations in the grain
 /// range, and the luma taps follow the measured template deviations.
-pub(super) fn calibrate(
+pub(super) fn calibrate<T: ReconSample>(
     model: &mut FilmGrainModel,
     fit: &ArFit,
     format: PixelFormat,
@@ -282,7 +282,7 @@ pub(super) fn calibrate(
         let shift = choose_shift(&taps, &luma, ratio);
         model.ar_coeff_shift_minus_6 = shift - 6;
         code_taps(model, (&taps, &luma), ratio, shift);
-        let planes = synthesize(model, format, bit_depth, true)?;
+        let planes = synthesize::<T>(model, format, bit_depth, true)?;
         let template = template_deviations(&planes, bit_depth);
         if CLIP_SIGMAS * template.iter().fold(0.0f64, |a, &b| a.max(b)) * 256.0 > grain_max
             && model.grain_scale_shift < 3
@@ -313,7 +313,7 @@ pub(super) fn calibrate(
     let shift = choose_shift(&taps, &luma, ratio);
     model.ar_coeff_shift_minus_6 = shift - 6;
     code_taps(model, (&taps, &luma), ratio, shift);
-    let planes = synthesize(model, format, bit_depth, false)?;
+    let planes = synthesize::<T>(model, format, bit_depth, false)?;
     Ok(measured_deviations(
         &planes,
         format,
@@ -359,12 +359,12 @@ fn code_taps(
 /// fits stay inside one [`CALIBRATION_TILE`]; `false` keeps `model`'s
 /// overlap and its block size when overlap is on, so the measured gain
 /// reflects overlap blending without changing non-overlapped calibration.
-fn synthesize(
+fn synthesize<T: ReconSample>(
     model: &FilmGrainModel,
     format: PixelFormat,
     bit_depth: BitDepth,
     for_template: bool,
-) -> Result<[Vec<u16>; 3]> {
+) -> Result<[Vec<T>; 3]> {
     let point = vec![FilmGrainScalingPoint::new(128, CALIBRATION_SCALING)];
     let mut flat_model = model.clone();
     flat_model.chroma_scaling_from_luma = false;
@@ -403,21 +403,12 @@ fn synthesize(
         PlaneRect::new(0, 0, CALIBRATION_SIZE, CALIBRATION_SIZE).map_err(coding("film grain"))?;
     let info = DecodedFrameInfo::new(OutputIndex::new(0), bit_depth, format, size, rect)
         .map_err(coding("film grain"))?;
-    if bit_depth == BitDepth::Eight {
-        let flat = flat_frame::<u8>(info)?;
-        Ok(visible_planes(&apply_film_grain(
-            &flat,
-            &flat_model,
-            CALIBRATION_SEED,
-        )?))
-    } else {
-        let flat = flat_frame::<u16>(info)?;
-        Ok(visible_planes(&apply_film_grain(
-            &flat,
-            &flat_model,
-            CALIBRATION_SEED,
-        )?))
-    }
+    let flat = flat_frame::<T>(info)?;
+    Ok(visible_planes(&apply_film_grain(
+        &flat,
+        &flat_model,
+        CALIBRATION_SEED,
+    )?))
 }
 
 fn backend() -> Result<SimdBackend> {
@@ -468,8 +459,8 @@ fn mid(bit_depth: BitDepth) -> u16 {
 
 /// The block noise of each plane of a calibration synthesis, as the
 /// estimator sees a source.
-fn grain_noise(
-    planes: &[Vec<u16>; 3],
+fn grain_noise<T: ReconSample>(
+    planes: &[Vec<T>; 3],
     format: PixelFormat,
     bit_depth: BitDepth,
     from_residual: bool,
@@ -489,18 +480,26 @@ fn grain_noise(
         };
         let luma = noise.first().map(|luma| luma.blocks.as_slice());
         let block = (BLOCK >> sub_x, BLOCK >> sub_y);
-        let plane = if from_residual {
-            plane_noise_direct(samples, CALIBRATION_SIZE >> sub_x, block, grid, unit, luma)
+        let mode = if from_residual {
+            Detrend::Mean
         } else {
-            plane_noise(samples, CALIBRATION_SIZE >> sub_x, block, grid, unit, luma)
+            Detrend::Plane
         };
-        noise.push(plane);
+        noise.push(plane_noise(
+            samples,
+            CALIBRATION_SIZE >> sub_x,
+            block,
+            grid,
+            unit,
+            luma,
+            mode,
+        ));
     }
     noise
 }
 
 /// The sample deviation per scaling unit of each plane of a calibration synthesis.
-fn template_deviations(planes: &[Vec<u16>; 3], bit_depth: BitDepth) -> [f64; 3] {
+fn template_deviations<T: ReconSample>(planes: &[Vec<T>; 3], bit_depth: BitDepth) -> [f64; 3] {
     let scaling = f64::from(CALIBRATION_SCALING);
     let mid = f64::from(mid(bit_depth));
     let mut template = [0.0; 3];
@@ -511,7 +510,8 @@ fn template_deviations(planes: &[Vec<u16>; 3], bit_depth: BitDepth) -> [f64; 3] 
     {
         let energy: f64 = samples
             .iter()
-            .map(|&s| (f64::from(s) - mid) * (f64::from(s) - mid))
+            .map(|s| f64::from(s.to_u16()) - mid)
+            .map(|deviation| deviation * deviation)
             .sum();
         *deviation = (energy / samples.len() as f64).sqrt() / scaling;
     }
@@ -521,8 +521,8 @@ fn template_deviations(planes: &[Vec<u16>; 3], bit_depth: BitDepth) -> [f64; 3] 
 /// The RMS block deviation per scaling unit of each plane of a calibration
 /// synthesis as the estimator measures it, whose plane fit removes a part of
 /// correlated noise in the same proportion as from the source.
-fn measured_deviations(
-    planes: &[Vec<u16>; 3],
+fn measured_deviations<T: ReconSample>(
+    planes: &[Vec<T>; 3],
     format: PixelFormat,
     bit_depth: BitDepth,
     from_residual: bool,

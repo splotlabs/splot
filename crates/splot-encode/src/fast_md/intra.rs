@@ -10,6 +10,7 @@ use crate::encoder_syntax::{
 };
 use crate::intra_frame::SourceResidualCoder;
 use crate::mode_decision::{codable, leaf_rect};
+use crate::palette::PaletteSearch;
 use crate::preset::FrameKind;
 use crate::rd::{Bits, Lambda, RdCost};
 use crate::tile_writer::{LeafChoice, ResidualCoder, TileWriterError};
@@ -53,8 +54,9 @@ pub(super) const INTER_INTRA_MODES: [IntraMode; 5] = [
     IntraMode::Paeth,
 ];
 
-/// The intra choice of `leaf` and its estimated cost. A palette has no price
-/// here, so `screen_cands` gets it and the choice without it for a trial.
+/// The intra choice of `leaf` and its estimated cost. SATD does not price a
+/// palette, a copy with a loss or a residual without a transform, so
+/// `screen_cands` gets them and the choice for a trial.
 #[inline(never)]
 pub(super) fn choose_intra_leaf(
     syntax: &mut IntraTileSyntax,
@@ -62,7 +64,7 @@ pub(super) fn choose_intra_leaf(
     lambda: Lambda,
     inputs: &FastMdInputs<'_>,
     leaf: &LeafBlock,
-    screen_cands: Option<&mut ([LeafChoice; 3], usize)>,
+    screen_cands: Option<&mut Vec<LeafChoice>>,
 ) -> crate::tile_writer::Result<(LeafChoice, RdCost)> {
     let fast_intra = inputs.level >= 2;
     if let Some((y_mode, angle_delta)) = leaf.chroma_part_luma() {
@@ -141,26 +143,86 @@ pub(super) fn choose_intra_leaf(
         }
     }
 
-    if let Some((ibc, rd, _)) = try_intrabc_leaf(syntax, coder, inputs, leaf, best_satd)? {
+    let copy = try_intrabc_leaf(syntax, coder, inputs, leaf, best_satd)?;
+    if let Some((ibc, rd, sse)) = copy
+        && (sse == 0 || screen_cands.is_none())
+    {
         return Ok((ibc, rd));
     }
+    if let Some(cands) = screen_cands {
+        cands.push(choice);
+        cands.extend(copy.map(|(ibc, ..)| ibc));
+        if best_satd > 0 {
+            push_screen_intra(syntax, coder, inputs, leaf, cands)?;
+        }
+        if leaf.has_chroma() {
+            for cand in cands.iter_mut().filter(|cand| cand.intrabc.is_none()) {
+                cand.modes.uv_mode = best_chroma_mode(syntax, coder, leaf, cand.modes, fast_intra)?;
+            }
+        }
+        return Ok((cands[0], cost));
+    }
 
-    let mut plain = choice;
     maybe_pick_screen_intra(syntax, coder, inputs, leaf, best_satd, &mut choice)?;
 
     if leaf.has_chroma() && choice.modes.palette.is_none() {
         choice.modes.uv_mode = best_chroma_mode(syntax, coder, leaf, choice.modes, fast_intra)?;
     }
-    if choice.modes.palette.is_some()
-        && let Some(candidates) = screen_cands
-    {
-        if leaf.has_chroma() {
-            plain.modes.uv_mode = best_chroma_mode(syntax, coder, leaf, plain.modes, fast_intra)?;
-        }
-        *candidates = ([choice, plain, LeafChoice::DC], 2);
-    }
     cost.rate += Bits::whole(2);
     Ok((choice, cost))
+}
+
+/// Adds the candidates of `leaf` that code text without a transform to
+/// `cands`: FSC with the mode of the best SAD and with the mode of `cands[0]`,
+/// and palettes of 8, 4 and 2 colors.
+fn push_screen_intra(
+    syntax: &mut IntraTileSyntax,
+    coder: &mut SourceResidualCoder<'_>,
+    inputs: &FastMdInputs<'_>,
+    leaf: &LeafBlock,
+    cands: &mut Vec<LeafChoice>,
+) -> crate::tile_writer::Result<()> {
+    let fsc = inputs.preset.fsc && syntax.fsc_allowed(leaf);
+    if fsc {
+        let mut sad_mode = IntraMode::Dc;
+        if let Some(block) = syntax.fast_intra_block(leaf)? {
+            let samples = &mut syntax.samples;
+            let costs = samples.fast_intra_costs(&block, &INTRA_MODES_L2, true)?;
+            let modes = INTRA_MODES_L2.into_iter();
+            let least = modes.min_by_key(|&mode| costs[mode as usize]);
+            sad_mode = least.unwrap_or(sad_mode);
+        }
+        let satd_mode = cands[0].modes.y_mode;
+        for y_mode in [sad_mode, satd_mode] {
+            let cand = LeafChoice::largest(IntraModes {
+                y_mode,
+                fsc: true,
+                ..IntraModes::DC
+            });
+            if !cands.contains(&cand) {
+                cands.push(cand);
+            }
+        }
+    }
+    let distinct = if inputs.preset.palette && syntax.palette_allowed(leaf) {
+        let palette = &mut coder.palette;
+        palette.count_for_depth(&syntax.samples, leaf, coder.bit_depth)?
+    } else {
+        0
+    };
+    if !PaletteSearch::trial_sizes(distinct).is_empty() {
+        for size in [PALETTE_COLORS, 4, 2] {
+            let cand = coder.palette.palette(size).map(|palette| {
+                LeafChoice::largest(IntraModes {
+                    palette: Some(palette),
+                    fsc,
+                    ..IntraModes::DC
+                })
+            });
+            cands.extend(cand.filter(|cand| !cands.contains(cand)));
+        }
+    }
+    Ok(())
 }
 
 #[inline(never)]

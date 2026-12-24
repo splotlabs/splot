@@ -8,7 +8,7 @@ use splot_core::simd::SimdBackend;
 use splot_recon::{
     BitDepth, CurrentFrameWorkspace, IntraCardinalDirection, IntraDcEdges, IntraDirectionalAngle,
     IntraDirectionalAngleEdges, IntraMiddleDirectionalAngle, IntraMiddleDirectionalAngleEdges,
-    IntraPaethEdges, IntraRectBlockSize, IntraSmoothEdges, IntraSmoothMode, PlaneId,
+    IntraPaethEdges, IntraRectBlockSize, IntraSmoothEdges, IntraSmoothMode, PlaneId, ReconSample,
     predict_intra_cardinal_directional_rect_into, predict_intra_dc_rect_value,
     predict_intra_directional_angle_rect_into_with,
     predict_intra_middle_directional_angle_rect_into_with, predict_intra_paeth_rect_into_with,
@@ -31,17 +31,17 @@ pub(crate) struct FastIntraBlock {
 }
 
 /// The border samples of a [`FastIntraBlock`].
-struct Edges {
+struct Edges<T> {
     size: IntraRectBlockSize,
     bit_depth: BitDepth,
     backend: SimdBackend,
     /// `above[0]` is `top_left`, `above[1..=w+h]` is above + extended above-right.
-    above: [u16; 129],
+    above: [T; 129],
     /// `left[0]` is `top_left`, `left[1..=h+w]` is left + extended below-left.
-    left: [u16; 129],
+    left: [T; 129],
 }
 
-impl TileSamples {
+impl<T: ReconSample> TileSamples<T> {
     /// The SAD, or else the SATD, of the source against the prediction of each
     /// of `modes` without an angle delta, at the value of the mode. For more
     /// than 2 modes, one pass over the source costs the DC, vertical and
@@ -60,7 +60,7 @@ impl TileSamples {
         let direct = if modes.len() > 2 { 3 } else { 0 };
         if direct > 0 {
             let (above, left) = edges.edges();
-            let found = intra_costs((source, stride), above, left, edges.dc()?, sad);
+            let found = intra_costs((source, stride), above, left, edges.dc()?.to_u16(), sad);
             costs[..direct].copy_from_slice(&found.map(u64::from));
         }
         for &mode in modes.iter().filter(|&&mode| mode as usize >= direct) {
@@ -76,10 +76,10 @@ impl TileSamples {
     }
 }
 
-impl Edges {
+impl<T: ReconSample> Edges<T> {
     /// The border of `block` in the reconstruction, repeated past its ends.
     fn read(
-        workspace: &CurrentFrameWorkspace<u16>,
+        workspace: &CurrentFrameWorkspace<T>,
         backend: SimdBackend,
         block: &FastIntraBlock,
     ) -> Result<Self> {
@@ -93,7 +93,7 @@ impl Edges {
             return Err(OUTSIDE);
         }
         let border = &plane.samples()[(block.y - 1) * stride + block.x - 1..];
-        let (mut above, mut left) = ([0; 129], [0; 129]);
+        let (mut above, mut left) = ([T::default(); 129], [T::default(); 129]);
         above[..top].copy_from_slice(&border[..top]);
         above[top..=w + h].fill(border[top - 1]);
         for (sample, row) in left[..=h].iter_mut().zip(border.chunks(stride)) {
@@ -110,14 +110,14 @@ impl Edges {
         })
     }
 
-    fn edges(&self) -> (&[u16], &[u16]) {
+    fn edges(&self) -> (&[T], &[T]) {
         (
             &self.above[1..=self.size.width()],
             &self.left[1..=self.size.height()],
         )
     }
 
-    fn dc(&self) -> Result<u16> {
+    fn dc(&self) -> Result<T> {
         let (above, left) = self.edges();
         let edges = IntraDcEdges::new(Some(left), Some(above));
         predict_intra_dc_rect_value(self.backend, self.bit_depth, self.size, edges)
@@ -125,7 +125,7 @@ impl Edges {
     }
 
     /// Writes the row-major prediction of `y_mode` without an angle delta.
-    fn predict(&self, y_mode: IntraMode, out: &mut [u16]) -> Result<()> {
+    fn predict(&self, y_mode: IntraMode, out: &mut [T]) -> Result<()> {
         use IntraMode::{
             D45, D67, D113, D135, D157, D203, Dc, Horizontal, Paeth, Smooth, SmoothHorizontal,
             SmoothVertical, Vertical,

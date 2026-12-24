@@ -84,8 +84,9 @@ fn staged_streams_decode_on_any_thread_count() {
 /// again for the long-side-first partition order alone and for the snapshot
 /// of the chroma reference block samples, for the Wiener-NS normal
 /// equations on the § 7.20.2 stripe sources, for the quadrants that both
-/// binary partition paths share, and for the reuse of luma transform types.
-const P5_GOLDEN: (usize, u64) = (2790, 0x05a6_7ef1_55fa_9cac);
+/// binary partition paths share, for the reuse of luma transform types, for
+/// the wedge ranking by cell sums and for the TCQ multiplier.
+const P5_GOLDEN: (usize, u64) = (2487, 0xa626_e12b_89e7_7a13);
 
 /// The p5 row, whose MDS0 budgets are open and whose inter-frame intra
 /// shortlist is `intra_modes`, codes the stream of the unstaged search
@@ -164,9 +165,10 @@ fn mds1_streams_decode_on_any_thread_count() {
 /// 6 with every candidate on a full trial, recorded from main 36451046e with
 /// `full_trials: true` and again for the long-side-first partition order
 /// alone, for the Wiener-NS normal equations on the § 7.20.2 stripe sources,
-/// for the quadrants that both binary partition paths share, and for the reuse
-/// of luma transform types.
-const FULL_GOLDEN: (usize, u64) = (2858, 0xea99_9d08_1a5c_35ff);
+/// for the quadrants that both binary partition paths share, for the reuse
+/// of luma transform types, for the wedge ranking by cell sums and for the TCQ
+/// multiplier.
+const FULL_GOLDEN: (usize, u64) = (2545, 0x199b_6896_ac1b_f1ee);
 
 /// `full_trials` 255 gives every candidate a full trial: without the `NONE`
 /// breakout it codes the stream of the old `full_trials: true`, and MDS1
@@ -477,8 +479,9 @@ fn newmv_pruned(margin: u8) -> &'static PresetParams {
 }
 
 /// The length and FNV-1a hash of the p10 stream of [`staged_stream`] at qp
-/// 160, recorded from main ac27288bb before `NEWMV` reference pruning.
-const P10_GOLDEN: (usize, u64) = (13796, 0xb977_9e15_e32d_ccae);
+/// 160, recorded from main ac27288bb before `NEWMV` reference pruning and again
+/// for the TCQ multiplier.
+const P10_GOLDEN: (usize, u64) = (13585, 0xf6a1_02e9_a01d_a1bc);
 
 /// `NEWMV` reference pruning skips searches in frames that later frames
 /// reference, under deblocking, CDEF, LR, CCSO and GDF; the stream decodes to
@@ -514,8 +517,9 @@ fn light_leaf(margin: u8) -> &'static PresetParams {
 }
 
 /// The length and FNV-1a hash of the p10 stream of [`staged_stream`] at qp
-/// 160, recorded from main 4ebedb463 before the light leaf decision.
-const P10_LEAF_GOLDEN: (usize, u64) = (13878, 0x6936_9075_26d2_1156);
+/// 160, recorded from main 4ebedb463 before the light leaf decision and again
+/// for the TCQ multiplier.
+const P10_LEAF_GOLDEN: (usize, u64) = (13561, 0x7b9b_3bf7_223d_4138);
 
 /// The light leaf decision drops more MDS0 candidates in frames that later
 /// frames reference, under deblocking, CDEF, LR, CCSO and GDF; the stream

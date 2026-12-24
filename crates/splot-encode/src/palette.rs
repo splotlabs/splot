@@ -4,7 +4,7 @@
 //! Luma palette search: the most frequent values of a leaf, refined by one
 //! k-means step, and the color map of a palette leaf.
 
-use crate::encoder_syntax::{LeafBlock, PALETTE_COLORS, Palette, TileSamples};
+use crate::encoder_syntax::{LeafBlock, LumaRect, PALETTE_COLORS, Palette, TileSamples};
 use crate::kernels::kernels;
 use crate::mode_decision::leaf_rect;
 use crate::tile_writer::Result;
@@ -14,7 +14,8 @@ use splot_recon::BitDepth;
 #[derive(Default)]
 pub(crate) struct PaletteSearch {
     block: Vec<u16>,
-    sorted: Vec<u16>,
+    /// How often each value of `runs` occurs in `block`, by value.
+    counts: Vec<u32>,
     runs: Vec<(u32, u16)>,
     map: Vec<u8>,
 }
@@ -48,17 +49,12 @@ impl PaletteSearch {
         if shift == 0 || exact <= 64 {
             return Ok(exact);
         }
-        let mut prev = u16::MAX;
-        let mut distinct = 0usize;
-        for &v in &self.sorted {
-            let coarse = v >> shift;
-            if coarse != prev {
-                prev = coarse;
-                distinct += 1;
-                if distinct > 64 {
-                    return Ok(exact);
-                }
-            }
+        let mut coarse: Vec<u16> = self.runs.iter().map(|(_, value)| value >> shift).collect();
+        coarse.sort_unstable();
+        coarse.dedup();
+        let distinct = coarse.len();
+        if distinct > 64 {
+            return Ok(exact);
         }
         Ok(distinct.max(2))
     }
@@ -66,15 +62,30 @@ impl PaletteSearch {
     /// Reads the luma source of `leaf` and counts its values; returns the
     /// number of distinct values.
     pub(crate) fn count(&mut self, samples: &TileSamples, leaf: &LeafBlock) -> Result<usize> {
-        samples.luma_values(leaf_rect(leaf)?, &mut self.block)?;
-        self.sorted.clone_from(&self.block);
-        self.sorted.sort_unstable();
-        self.runs.clear();
-        for &value in &self.sorted {
-            match self.runs.last_mut() {
-                Some((count, last)) if *last == value => *count += 1,
-                _ => self.runs.push((1, value)),
+        self.count_rect(samples, leaf_rect(leaf)?)
+    }
+
+    /// [`Self::count`] of the luma rectangle `rect`.
+    pub(crate) fn count_rect(&mut self, samples: &TileSamples, rect: LumaRect) -> Result<usize> {
+        samples.luma_values(rect, &mut self.block)?;
+        for (_, value) in self.runs.drain(..) {
+            self.counts[usize::from(value)] = 0;
+        }
+        let values = self
+            .block
+            .iter()
+            .max()
+            .map_or(0, |&max| usize::from(max) + 1);
+        self.counts.resize(values.max(self.counts.len()), 0);
+        for &value in &self.block {
+            let count = &mut self.counts[usize::from(value)];
+            if *count == 0 {
+                self.runs.push((0, value));
             }
+            *count += 1;
+        }
+        for (count, value) in &mut self.runs {
+            *count = self.counts[usize::from(*value)];
         }
         self.runs
             .sort_unstable_by_key(|&(count, value)| (core::cmp::Reverse(count), value));
@@ -85,16 +96,14 @@ impl PaletteSearch {
     /// read: its `size` most frequent values, each moved to the mean of the
     /// samples nearest it unless it holds at least half of them; `None` for
     /// fewer than two colors.
-    pub(crate) fn palette(&mut self, size: usize) -> Option<Palette> {
+    pub(crate) fn palette(&self, size: usize) -> Option<Palette> {
         let size = size.min(PALETTE_COLORS).min(self.runs.len());
         if size < 2 {
             return None;
         }
         let mut colors = [0u16; PALETTE_COLORS];
-        let (min_v, max_v) = (
-            self.sorted.first().copied().unwrap_or(0),
-            self.sorted.last().copied().unwrap_or(0),
-        );
+        let values = || self.runs.iter().map(|&(_, value)| value);
+        let (min_v, max_v) = (values().min()?, values().max()?);
         let min_gap = ((max_v - min_v) / (size as u16 * 3)).max(2);
         let mut picked = 0usize;
         for &(_, value) in &self.runs {
@@ -124,18 +133,17 @@ impl PaletteSearch {
         if self.runs.len() == size {
             return Some(palette(colors, size));
         }
-        self.map.resize(self.block.len(), 0);
         for _ in 0..4 {
             let prev = colors;
-            kernels().nearest_colours(&self.block, &colors[..size], &mut self.map);
             let mut sums = [(0u64, 0u64, 0u64); PALETTE_COLORS];
-            for (&sample, &index) in self.block.iter().zip(&self.map) {
-                let seed = colors[usize::from(index)];
-                let sum = &mut sums[usize::from(index)];
+            for &(count, value) in &self.runs {
+                let (index, distance) = nearest(&colors[..size], value);
+                let count = u64::from(count);
+                let sum = &mut sums[index];
                 *sum = (
-                    sum.0 + u64::from(sample),
-                    sum.1 + 1,
-                    sum.2 + u64::from(sample == seed),
+                    sum.0 + count * u64::from(value),
+                    sum.1 + count,
+                    sum.2 + if distance == 0 { count } else { 0 },
                 );
             }
             for (color, (sum, count, exact)) in colors.iter_mut().zip(sums) {
@@ -148,14 +156,13 @@ impl PaletteSearch {
                 break;
             }
         }
-        kernels().nearest_colours(&self.block, &colors[..size], &mut self.map);
-        let mut counts = [0u64; PALETTE_COLORS];
-        for &index in &self.map {
-            counts[usize::from(index)] += 1;
+        let mut used = [false; PALETTE_COLORS];
+        for &(_, value) in &self.runs {
+            used[nearest(&colors[..size], value).0] = true;
         }
         let mut kept = 0;
         for index in 0..size {
-            if counts[index] > 0 && (kept == 0 || colors[index] != colors[kept - 1]) {
+            if used[index] && (kept == 0 || colors[index] != colors[kept - 1]) {
                 colors[kept] = colors[index];
                 kept += 1;
             }
@@ -173,22 +180,44 @@ impl PaletteSearch {
         palette: &Palette,
     ) -> Result<&[u8]> {
         samples.luma_values(leaf_rect(leaf)?, &mut self.block)?;
-        self.map.resize(self.block.len(), 0);
-        kernels().nearest_colours(&self.block, palette.colors(), &mut self.map);
-        Ok(&self.map)
+        Ok(self.map_counted(palette))
     }
 
-    /// The sum of absolute differences between the leaf [`Self::count`] read
-    /// and the colors of `palette` nearest its samples.
-    pub(crate) fn sad(&mut self, palette: &Palette) -> u64 {
-        let colors = palette.colors();
+    /// The color map of `palette` over the block that [`Self::count`] read.
+    pub(crate) fn map_counted(&mut self, palette: &Palette) -> &[u8] {
         self.map.resize(self.block.len(), 0);
-        kernels().nearest_colours(&self.block, colors, &mut self.map);
-        let nearest = self.map.iter().map(|&index| colors[usize::from(index)]);
-        (self.block.iter().zip(nearest))
-            .map(|(sample, color)| u64::from(sample.abs_diff(color)))
+        kernels().nearest_colours(&self.block, palette.colors(), &mut self.map);
+        &self.map
+    }
+
+    /// The values of the block that [`Self::count`] read and how often each
+    /// occurs, the most frequent first.
+    pub(crate) fn values(&self) -> &[(u32, u16)] {
+        &self.runs
+    }
+
+    /// The sum of absolute differences between the block that [`Self::count`]
+    /// read and the colors of `palette` nearest its samples.
+    pub(crate) fn sad(&self, palette: &Palette) -> u64 {
+        let distance = |value| u64::from(nearest(palette.colors(), value).1);
+        let values = self.runs.iter();
+        values
+            .map(|&(count, value)| u64::from(count) * distance(value))
             .sum()
     }
+}
+
+/// The index of the color of `colors` nearest `value`, the lower one of two,
+/// and its distance.
+pub(crate) fn nearest(colors: &[u16], value: u16) -> (usize, u16) {
+    let mut best = (0, u16::MAX);
+    for (index, color) in colors.iter().enumerate() {
+        let distance = color.abs_diff(value);
+        if distance < best.1 {
+            best = (index, distance);
+        }
+    }
+    best
 }
 
 fn palette(colors: [u16; PALETTE_COLORS], size: usize) -> Palette {
@@ -205,12 +234,10 @@ mod tests {
     #[test]
     fn palette_separates_anti_aliased_shades() {
         let mut search = PaletteSearch::default();
-        search.sorted.clear();
-        search.sorted.extend(core::iter::repeat_n(40u16, 30));
-        search.sorted.extend(core::iter::repeat_n(120u16, 20));
-        search.sorted.extend(core::iter::repeat_n(239u16, 40));
-        search.sorted.extend(core::iter::repeat_n(240u16, 500));
-        search.block.clone_from(&search.sorted);
+        search.block.extend(core::iter::repeat_n(40u16, 30));
+        search.block.extend(core::iter::repeat_n(120u16, 20));
+        search.block.extend(core::iter::repeat_n(239u16, 40));
+        search.block.extend(core::iter::repeat_n(240u16, 500));
         search.runs = vec![(500, 240), (40, 239), (30, 40), (20, 120)];
         let pal = search.palette(3).unwrap();
         let colors = pal.colors();
@@ -248,8 +275,6 @@ mod tests {
                 .block
                 .extend(core::iter::repeat_n(value, count as usize));
         }
-        search.sorted.clone_from(&search.block);
-        search.sorted.sort_unstable();
         let pal = search.palette(3).unwrap();
         assert_eq!(pal.colors(), &[32, 61], "54 has no nearest sample");
     }

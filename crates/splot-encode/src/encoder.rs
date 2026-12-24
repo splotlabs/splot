@@ -208,6 +208,9 @@ pub(crate) trait FrameCoder {
     /// Receives the open-loop motion of the next frames to code, which
     /// replaces the previous one.
     fn set_open_loop_motion(&mut self, _motion: crate::lookahead::OpenLoopMotion) {}
+    /// Receives the display indices of the next frames to code that need no
+    /// BAWP, which replace the previous ones.
+    fn set_steady_frames(&mut self, _frames: Vec<u64>) {}
     /// The worker pool the coder runs on, which the lookahead shares.
     fn pool(&self) -> Option<splot_parallel::WorkerPool> {
         None
@@ -292,6 +295,8 @@ pub struct Encoder {
     block_costs: BTreeMap<u64, Vec<(u32, u64)>>,
     /// The global motion models of the planned frames.
     global_models: crate::global_motion::GlobalModels,
+    /// The [`Lookahead::steady_frames`] of the planned frames.
+    steady_frames: Vec<u64>,
     /// The last frame qindex, which estimates the next ones.
     last_qindex: Option<u16>,
     /// The decoder buffer of [`RateControlMode::CappedCrf`] and [`RateControlMode::Cbr`].
@@ -461,6 +466,7 @@ impl Encoder {
             window: Vec::new(),
             block_costs: BTreeMap::new(),
             global_models: BTreeMap::new(),
+            steady_frames: Vec::new(),
             last_qindex: None,
             buffer: DecoderBuffer::new(&config),
             resized,
@@ -979,6 +985,11 @@ impl Encoder {
         if let Some(fields) = self.lookahead.fields() {
             self.coder.set_open_loop_motion(fields);
         }
+        self.steady_frames
+            .retain(|frame| (first..next).contains(frame));
+        let steady = self.lookahead.steady_frames(&plan, coded_before);
+        self.steady_frames.extend(steady);
+        self.coder.set_steady_frames(self.steady_frames.clone());
         if self.coder.wants_global_motion() {
             let last_planned = self.coding.as_ref().and_then(|run| run.frames.last());
             let last_planned = last_planned.or(self.last_coded.as_ref());
@@ -1732,11 +1743,11 @@ fn row_setups(
         )
     };
     let natural = setup(normal)?;
-    let mut screen = normal.screen_detect.then(|| setup(screen)).transpose()?;
-    if let Some(screen) = &mut screen {
-        screen.lookahead.is_screen = true;
+    let mut screen_setup = normal.screen_detect.then(|| setup(screen)).transpose()?;
+    if let Some(setup) = &mut screen_setup {
+        setup.lookahead.set_screen(screen);
     }
-    Ok((natural, screen.map(Box::new)))
+    Ok((natural, screen_setup.map(Box::new)))
 }
 
 /// The coding-order planner of `config` with the preset `params`.

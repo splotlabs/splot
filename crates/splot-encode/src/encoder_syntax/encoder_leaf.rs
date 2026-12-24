@@ -1241,6 +1241,7 @@ impl EncoderInterTile {
     ) -> Result<(MvBlockContext, InterBlockSyntax, InterBlock)> {
         let block = self.block(frontier, motion.refs());
         let mut blend = mc::CompoundBlend::default();
+        let mut refinement = CompoundRefinement::default();
         let (syntax, optflow_distances) = match motion {
             EncoderMotion::Single(single) => {
                 (InterMotionSyntax::Single(self.single_syntax(single)), None)
@@ -1251,7 +1252,8 @@ impl EncoderInterTile {
             ),
             EncoderMotion::Compound(compound) => {
                 let syntax;
-                (syntax, blend) = self.compound_syntax(frontier, compound)?;
+                refinement = self.compound_refinement(frontier, compound)?;
+                (syntax, blend) = self.compound_syntax(&refinement, compound)?;
                 let distances = compound_path::compound_optflow_distances(
                     &self.ref_facts,
                     block.ref_frame0,
@@ -1261,7 +1263,7 @@ impl EncoderInterTile {
             }
             EncoderMotion::Bru { .. } => (InterMotionSyntax::Bru, None),
         };
-        let interp = self.interp_filter(frontier, motion)?.0;
+        let interp = self.interp_filter(frontier, motion, &refinement)?.0;
         let parsed = InterBlock {
             bawp: match motion {
                 EncoderMotion::Single(single) => self.bawp_syntax(frontier, single)?,
