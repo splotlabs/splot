@@ -36,7 +36,7 @@
 
 use std::sync::LazyLock;
 
-use fearless_simd::{Simd, SimdBase, SimdCombine, SimdInt, SimdSplit, i32x4, i32x8};
+use fearless_simd::{Simd, SimdBase, SimdCombine, SimdInt, SimdInto as _, SimdSplit, i32x4, i32x8};
 
 use splot_recon::{
     BitDepth, InverseTransform1dType, InverseTransform2dDim, inverse_transform_1d, transform_shift,
@@ -70,9 +70,30 @@ enum MatrixPlan {
     Diagonal(i32),
     /// DCT matrix, even/odd symmetric at each length down to 2, with packed
     /// per-level dot-product weights.
-    Symmetric { weights: Box<[i32]> },
+    Symmetric { weights: Weights },
     /// General matrix with column-major weights (`transposed[k * n + x] = m[x * n + k]`).
-    Dense { transposed: Box<[i32]> },
+    Dense { transposed: Weights },
+}
+
+/// The weights of dot products, one after the other.
+#[derive(Debug)]
+struct Weights {
+    each: Box<[i32]>,
+    /// Two weights in each entry, in 16 bits each, for [`Lanes::pair_dot`].
+    #[cfg(target_arch = "x86_64")]
+    pairs: Box<[i32]>,
+}
+
+impl From<Vec<i32>> for Weights {
+    fn from(each: Vec<i32>) -> Self {
+        Self {
+            #[cfg(target_arch = "x86_64")]
+            pairs: (each.chunks(2))
+                .map(|w| w[0] & 0xffff | w.get(1).map_or(0, |w| w << 16))
+                .collect(),
+            each: each.into(),
+        }
+    }
 }
 
 /// Precomputed 1D forward transform matrix and its verified execution plan.
@@ -143,7 +164,7 @@ fn classify_matrix(m: &[i32], n: usize, log2n: u32) -> MatrixPlan {
         }
     }
     MatrixPlan::Dense {
-        transposed: transposed.into_boxed_slice(),
+        transposed: transposed.into(),
     }
 }
 
@@ -172,7 +193,7 @@ fn symmetric_levels(m: &[i32], n: usize, log2n: u32) -> u32 {
 /// Packs per-level weights for in-place folding: level `l` stores odd
 /// differences at `vals[half..len]` in reverse `x` order (`vals[len - 1 - x]`),
 /// so its weights are stored in reverse `x` order to match sequential loads.
-fn pack_symmetric_weights(m: &[i32], n: usize, levels: u32) -> Box<[i32]> {
+fn pack_symmetric_weights(m: &[i32], n: usize, levels: u32) -> Weights {
     let mut weights = Vec::new();
     for l in 0..levels {
         let half = n >> (l + 1);
@@ -190,7 +211,7 @@ fn pack_symmetric_weights(m: &[i32], n: usize, levels: u32) -> Box<[i32]> {
             weights.push(m[x * n + k]);
         }
     }
-    weights.into_boxed_slice()
+    weights.into()
 }
 
 fn matrix_index(kind: InverseTransform2dDim, log2n: u32, rescaled: bool) -> usize {
@@ -282,8 +303,8 @@ pub(crate) struct ForwardTransform2d {
     dct_dct: bool,
     row: &'static ForwardMatrix,
     col: &'static ForwardMatrix,
-    row_shift: u32,
-    col_shift: u32,
+    row_shift: Shift,
+    col_shift: Shift,
 }
 
 impl ForwardTransform2d {
@@ -334,8 +355,8 @@ impl ForwardTransform2d {
             dct_dct,
             row: &MATRICES[matrix_index(row_type, lw, odd)],
             col: &MATRICES[matrix_index(col_type, lh, false)],
-            row_shift,
-            col_shift: total - row_shift,
+            row_shift: Shift::new(row_shift),
+            col_shift: Shift::new(total - row_shift),
         })
     }
 
@@ -573,11 +594,11 @@ fn sum_column_pairs<S: Simd, const ROWS: usize>(simd: S, residual: &[i32], out: 
 }
 
 #[cfg(test)]
-fn round_shift(value: i32, shift: u32) -> i32 {
-    if shift == 0 {
+fn round_shift(value: i32, shift: Shift) -> i32 {
+    if shift.bits == 0 {
         value
     } else {
-        value.wrapping_add(1 << (shift - 1)) >> shift
+        value.wrapping_add(1 << (shift.bits - 1)) >> shift.bits
     }
 }
 
@@ -645,41 +666,55 @@ fn forward_paired_simd(tx: &ForwardTransform2d, residual: &[i32], coeffs: &mut [
     PAIR_SCRATCH.set(scratch);
 }
 
-#[inline]
-const fn round_offset(shift: u32) -> i32 {
-    if shift == 0 { 0 } else { 1 << (shift - 1) }
+/// A division by `2^bits`, rounded to the nearest integer and up from a half.
+#[derive(Clone, Copy, Debug)]
+struct Shift {
+    bits: u32,
+    offset: i32,
 }
 
-/// The sum of `xs` by `weights`. It adds pairs of products, so the second
-/// product of each pair joins the first in one multiply-add.
+impl Shift {
+    const fn new(bits: u32) -> Self {
+        let offset = 1 << bits >> 1;
+        Self { bits, offset }
+    }
+}
+
+/// The sum of `xs` by `weights`.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
 fn dot<S: Simd, V: Lanes<S>, const N: usize>(xs: &[V; N], weights: &[i32; N]) -> V {
-    let pair = |i: usize| xs[i] * weights[i] + xs[i + 1] * weights[i + 1];
-    let mut sum = pair(0);
-    for i in (2..N).step_by(2) {
-        sum += pair(i);
+    #[expect(clippy::eq_op, reason = "a zero without the SIMD token")]
+    let mut sum = xs[0] - xs[0];
+    for (xs, weights) in xs.as_chunks().0.iter().zip(weights.as_chunks().0) {
+        sum = sum.add_products(xs, weights);
     }
     sum
 }
 
-/// Writes the rounded [`dot`] of `xs` and each row of `weights` to `out`.
-#[inline]
-fn dense<'a, S: Simd, V: Lanes<S> + 'a, const N: usize>(
-    xs: &[V; N],
-    weights: &[i32],
-    out: impl Iterator<Item = &'a mut V>,
-    round: i32,
-    shift: u32,
-) {
-    for (out, weights) in out.zip(weights.as_chunks().0) {
-        *out = (dot(xs, weights) + round) >> shift;
+/// Gives the rounded [`dot`] of `xs` and row `k` of the weights from `at` on.
+/// `NARROW` promises that `xs` fit 16 bits.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn products<'a, S: Simd, V: Lanes<S> + 'a, const N: usize, const NARROW: bool>(
+    xs: &'a [V; N],
+    (weights, at): (&'a Weights, usize),
+    shift: Shift,
+) -> impl Fn(usize) -> V + 'a {
+    let rows = weights.each[at..].as_chunks().0;
+    #[inline(always)]
+    move |k| {
+        #[cfg(target_arch = "x86_64")]
+        if NARROW && let Some(sum) = V::pair_dot(xs, &weights.pairs[at / 2 + k * (N / 2)..]) {
+            return sum.round_shift(shift);
+        }
+        dot(xs, &rows[k]).round_shift(shift)
     }
 }
 
 /// The 4-point DCT.
 #[inline]
-fn dct4<S: Simd, V: Lanes<S>>(vals: [V; 4], w: &[i32; 6], round: i32, shift: u32) -> [V; 4] {
+fn dct4<S: Simd, V: Lanes<S>>(vals: [V; 4], w: &[i32; 6], shift: Shift) -> [V; 4] {
     let (e0, o0) = (vals[0] + vals[3], vals[0] - vals[3]);
     let (e1, o1) = (vals[1] + vals[2], vals[1] - vals[2]);
     [
@@ -690,103 +725,133 @@ fn dct4<S: Simd, V: Lanes<S>>(vals: [V; 4], w: &[i32; 6], round: i32, shift: u32
     ]
     .map(
         #[inline(always)]
-        |v| (v + round) >> shift,
+        |v| v.round_shift(shift),
     )
 }
 
-/// The 8-point DCT.
+/// The 8-point DCT with the weights from `at` on.
 #[inline]
-fn dct8<S: Simd, V: Lanes<S>>(vals: &[V; 8], w: &[i32; 22], round: i32, shift: u32) -> [V; 8] {
+fn dct8<S: Simd, V: Lanes<S>, const NARROW: bool>(
+    vals: &[V; 8],
+    (weights, at): (&Weights, usize),
+    shift: Shift,
+) -> [V; 8] {
     let sum = |x: usize| vals[x] + vals[7 - x];
     let odd = [3, 2, 1, 0].map(
         #[inline(always)]
         |x| vals[x] - vals[7 - x],
     );
-    let (weights, rest) = w.split_first_chunk::<16>().unwrap_or((&[0; 16], &[]));
-    let odd = |k: usize| (dot(&odd, &weights.as_chunks().0[k]) + round) >> shift;
+    let odd = products::<S, V, 4, NARROW>(&odd, (weights, at), shift);
     let odd = [odd(0), odd(1), odd(2), odd(3)];
-    let rest = rest.first_chunk().unwrap_or(&[0; 6]);
-    let even = dct4([sum(0), sum(1), sum(2), sum(3)], rest, round, shift);
+    let rest = weights.each[at + 16..].first_chunk().unwrap_or(&[0; 6]);
+    let even = dct4([sum(0), sum(1), sum(2), sum(3)], rest, shift);
     [
         even[0], odd[0], even[1], odd[1], even[2], odd[2], even[3], odd[3],
     ]
 }
 
 /// Folds the first `N` of `vals` in place and writes the odd coefficients of
-/// that length to `out`. Returns the weights of the even ones.
+/// that length to `out`. The differences fit 16 bits in both passes.
 #[inline]
-fn dct_odd<'a, S: Simd, V: Lanes<S>, const N: usize, const HALF: usize>(
+fn dct_odd<S: Simd, V: Lanes<S>, const N: usize, const HALF: usize>(
     vals: &mut [V],
-    weights: &'a [i32],
+    weights: (&Weights, usize),
     out: &mut [V],
-    round: i32,
-    shift: u32,
-) -> &'a [i32] {
+    shift: Shift,
+) {
     let step = out.len() / N;
     let Some(vals) = vals.first_chunk_mut::<N>() else {
-        return weights;
+        return;
     };
     for x in 0..HALF {
         let (a, b) = (vals[x], vals[N - 1 - x]);
         (vals[x], vals[N - 1 - x]) = (a + b, a - b);
     }
-    let (odd, even) = weights.split_at(HALF * HALF);
-    let out = out.iter_mut().skip(step).step_by(2 * step);
     if let Some(vals) = vals.last_chunk::<HALF>() {
-        dense(vals, odd, out, round, shift);
+        let odd = products::<S, V, HALF, true>(vals, weights, shift);
+        for k in 0..HALF {
+            out[(2 * k + 1) * step] = odd(k);
+        }
     }
-    even
 }
 
-/// Applies one 1D forward matrix across `vals` into `out`.
+/// Applies one 1D forward matrix across `vals` into `out`. `narrow` tells that
+/// `vals` are residuals: then their 8-point differences fit 16 bits too.
 #[inline]
 fn transform_1d<S: Simd, V: Lanes<S>>(
     matrix: &ForwardMatrix,
     vals: &mut [V],
     out: &mut [V],
-    round: i32,
-    shift: u32,
+    shift: Shift,
+    narrow: bool,
 ) {
     match &matrix.plan {
         MatrixPlan::Diagonal(scale) => {
             for (dst, &src) in out.iter_mut().zip(vals.iter()) {
-                *dst = (src * *scale + round) >> shift;
+                *dst = (src * *scale).round_shift(shift);
             }
         }
         MatrixPlan::Symmetric { weights } => {
             if let (Some(vals), Some(weights), 4) =
-                (vals.first_chunk(), weights.first_chunk(), out.len())
+                (vals.first_chunk(), weights.each.first_chunk(), out.len())
             {
-                return out.copy_from_slice(&dct4(*vals, weights, round, shift));
+                return out.copy_from_slice(&dct4(*vals, weights, shift));
             }
-            let mut weights = &**weights;
+            let mut at = 0;
             if out.len() == 32 {
-                weights = dct_odd::<S, V, 32, 16>(vals, weights, out, round, shift);
+                dct_odd::<S, V, 32, 16>(vals, (weights, at), out, shift);
+                at += 256;
             }
             if out.len() >= 16 {
-                weights = dct_odd::<S, V, 16, 8>(vals, weights, out, round, shift);
+                dct_odd::<S, V, 16, 8>(vals, (weights, at), out, shift);
+                at += 64;
             }
-            if let (Some(vals), Some(weights)) = (vals.first_chunk(), weights.first_chunk()) {
+            if let Some(vals) = vals.first_chunk() {
                 let step = out.len() / 8;
-                for (out, v) in out
-                    .iter_mut()
-                    .step_by(step)
-                    .zip(dct8(vals, weights, round, shift))
-                {
+                let low = if PAIRS && narrow {
+                    dct8::<S, V, true>(vals, (weights, at), shift)
+                } else {
+                    dct8::<S, V, false>(vals, (weights, at), shift)
+                };
+                for (out, v) in out.iter_mut().step_by(step).zip(low) {
                     *out = v;
                 }
             }
         }
         MatrixPlan::Dense { transposed } => {
-            let out = out.iter_mut();
             if let Some(vals) = vals.as_array::<4>() {
-                dense(vals, transposed, out, round, shift);
+                dense(vals, transposed, out, shift, narrow);
             } else if let Some(vals) = vals.as_array::<8>() {
-                dense(vals, transposed, out, round, shift);
+                dense(vals, transposed, out, shift, narrow);
             } else if let Some(vals) = vals.as_array::<16>() {
-                dense(vals, transposed, out, round, shift);
+                dense(vals, transposed, out, shift, true);
             }
         }
+    }
+}
+
+/// Whether [`products`] of 16-bit values are faster.
+const PAIRS: bool = cfg!(target_arch = "x86_64");
+
+/// Writes all [`products`] of `xs` and `weights` to `out`.
+#[inline]
+fn dense<S: Simd, V: Lanes<S>, const N: usize>(
+    xs: &[V; N],
+    weights: &Weights,
+    out: &mut [V],
+    shift: Shift,
+    narrow: bool,
+) {
+    if PAIRS && narrow {
+        let row = products::<S, V, N, true>(xs, (weights, 0), shift);
+        out.iter_mut()
+            .enumerate()
+            .for_each(|(k, out)| *out = row(k));
+    } else {
+        let row = products::<S, V, N, false>(xs, (weights, 0), shift);
+        out.iter_mut()
+            .enumerate()
+            .for_each(|(k, out)| *out = row(k));
     }
 }
 
@@ -852,15 +917,14 @@ fn forward_square_in_reg<S: Simd, V: Lanes<S>, const N: usize>(
     coeffs: &mut [i32],
     transpose: fn([V; N]) -> [V; N],
 ) {
-    let (row_round, col_round) = (round_offset(tx.row_shift), round_offset(tx.col_shift));
     let mut rows = transpose(core::array::from_fn(|r| {
         V::from_slice(simd, &input[r * N..r * N + N])
     }));
     let mut mid = [V::splat(simd, 0); N];
-    transform_1d::<S, V>(tx.row, &mut rows, &mut mid, row_round, tx.row_shift);
+    transform_1d::<S, V>(tx.row, &mut rows, &mut mid, tx.row_shift, true);
     let mut cols = transpose(mid);
     let mut out = [V::splat(simd, 0); N];
-    transform_1d::<S, V>(tx.col, &mut cols, &mut out, col_round, tx.col_shift);
+    transform_1d::<S, V>(tx.col, &mut cols, &mut out, tx.col_shift, false);
     for (dst, v) in coeffs.chunks_exact_mut(N).zip(out) {
         v.store_slice(dst);
     }
@@ -876,6 +940,60 @@ trait Lanes<S: Simd>: SimdInt<S, Element = i32> + core::ops::Neg<Output = Self> 
 
     /// Writes `columns` back into rows of `width` samples.
     fn store_columns(columns: &[Self], rows: &mut [i32], width: usize);
+
+    /// Adds the products of `xs` and `weights`.
+    fn add_products(self, xs: &[Self; 4], weights: &[i32; 4]) -> Self;
+
+    /// `self` divided by `shift`.
+    fn round_shift(self, shift: Shift) -> Self;
+
+    /// [`dot`] of 16-bit values with [`Weights::pairs`], if the SIMD level has it.
+    #[cfg(target_arch = "x86_64")]
+    fn pair_dot<const N: usize>(_xs: &[Self; N], _weights: &[i32]) -> Option<Self> {
+        None
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use core::arch::x86_64::{
+        __m256i, _mm256_blend_epi16, _mm256_madd_epi16, _mm256_set1_epi32, _mm256_slli_epi32,
+    };
+
+    fearless_simd::kernel!(
+        /// `a * weights[0] + b * weights[1]` in the 32-bit lanes.
+        #[inline]
+        pub(super) fn pair_products(_t: Avx2, a: __m256i, b: __m256i, weights: i32) -> __m256i {
+            let pair = _mm256_blend_epi16::<0b1010_1010>(a, _mm256_slli_epi32::<16>(b));
+            _mm256_madd_epi16(pair, _mm256_set1_epi32(weights))
+        }
+    );
+}
+
+#[cfg(target_arch = "aarch64")]
+mod neon {
+    use core::arch::aarch64::{int32x4_t, vdupq_n_s32, vmlaq_laneq_s32, vrshlq_s32};
+
+    fearless_simd::kernel!(
+        #[inline]
+        pub(super) fn add_products(
+            _t: Neon,
+            sum: int32x4_t,
+            xs: [int32x4_t; 4],
+            weights: int32x4_t,
+        ) -> int32x4_t {
+            let sum = vmlaq_laneq_s32::<0>(sum, xs[0], weights);
+            let sum = vmlaq_laneq_s32::<1>(sum, xs[1], weights);
+            let sum = vmlaq_laneq_s32::<2>(sum, xs[2], weights);
+            vmlaq_laneq_s32::<3>(sum, xs[3], weights)
+        }
+    );
+    fearless_simd::kernel!(
+        #[inline]
+        pub(super) fn round_shift(_t: Neon, v: int32x4_t, shift: u32) -> int32x4_t {
+            vrshlq_s32(v, vdupq_n_s32(-(shift as i32)))
+        }
+    );
 }
 
 /// Each of the first `ROWS` rows of `width` samples in groups of four.
@@ -896,6 +1014,7 @@ fn quads_mut<const ROWS: usize>(rows: &mut [i32], width: usize) -> [&mut [[i32; 
     })
 }
 
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
 impl<S: Simd> Lanes<S> for i32x4<S> {
     const ROWS: usize = 4;
 
@@ -916,8 +1035,30 @@ impl<S: Simd> Lanes<S> for i32x4<S> {
             }
         }
     }
+
+    #[inline(always)]
+    fn add_products(self, xs: &[Self; 4], weights: &[i32; 4]) -> Self {
+        #[cfg(target_arch = "aarch64")]
+        if let Some(t) = self.simd.level().as_neon() {
+            let w = Self::load_array_ref(self.simd, weights);
+            return neon::add_products(t, self.into(), xs.map(Into::into), w.into())
+                .simd_into(self.simd);
+        }
+        let first = xs[0] * weights[0] + xs[1] * weights[1];
+        self + (first + (xs[2] * weights[2] + xs[3] * weights[3]))
+    }
+
+    #[inline(always)]
+    fn round_shift(self, shift: Shift) -> Self {
+        #[cfg(target_arch = "aarch64")]
+        if let Some(t) = self.simd.level().as_neon() {
+            return neon::round_shift(t, self.into(), shift.bits).simd_into(self.simd);
+        }
+        (self + shift.offset) >> shift.bits
+    }
 }
 
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
 impl<S: Simd> Lanes<S> for i32x8<S> {
     const ROWS: usize = 8;
 
@@ -941,6 +1082,44 @@ impl<S: Simd> Lanes<S> for i32x8<S> {
                 high.store_array(&mut rows[1][r][x]);
             }
         }
+    }
+
+    #[inline(always)]
+    fn add_products(self, xs: &[Self; 4], weights: &[i32; 4]) -> Self {
+        if cfg!(target_arch = "aarch64") {
+            let xs = xs.map(SimdSplit::split);
+            let (low, high) = self.split();
+            let low = low.add_products(&xs.map(|x| x.0), weights);
+            return low.combine(high.add_products(&xs.map(|x| x.1), weights));
+        }
+        let first = xs[0] * weights[0] + xs[1] * weights[1];
+        self + (first + (xs[2] * weights[2] + xs[3] * weights[3]))
+    }
+
+    #[inline(always)]
+    fn round_shift(self, shift: Shift) -> Self {
+        if cfg!(target_arch = "aarch64") {
+            let (low, high) = self.split();
+            return low.round_shift(shift).combine(high.round_shift(shift));
+        }
+        (self + shift.offset) >> shift.bits
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn pair_dot<const N: usize>(xs: &[Self; N], weights: &[i32]) -> Option<Self> {
+        let simd = xs[0].simd;
+        let t = simd.level().as_avx2()?;
+        let products = |i: usize| -> Self {
+            avx2::pair_products(t, xs[2 * i].into(), xs[2 * i + 1].into(), weights[i])
+                .simd_into(simd)
+        };
+        let weights = &weights[..N / 2];
+        let mut sum = products(0);
+        for i in 1..weights.len() {
+            sum += products(i);
+        }
+        Some(sum)
     }
 }
 
@@ -968,15 +1147,14 @@ fn row_pass<S: Simd, V: Lanes<S>, const FAST: bool>(
     scale: Option<i32>,
 ) {
     let width = tx.coeff_width();
-    let (round, col_round) = (round_offset(tx.row_shift), round_offset(tx.col_shift));
     let strip = V::ROWS * width;
     with_vec_pair::<S, V>(simd, width, |columns, freqs| {
         for (input, out) in input.chunks_exact(strip).zip(out.chunks_exact_mut(strip)) {
             V::load_columns(simd, input, width, columns);
-            pass_1d::<S, V, FAST>(tx.row, columns, freqs, round, tx.row_shift);
+            pass_1d::<S, V, FAST>(tx.row, columns, freqs, tx.row_shift, true);
             if let Some(scale) = scale {
                 for v in freqs.iter_mut() {
-                    *v = (*v * scale + col_round) >> tx.col_shift;
+                    *v = (*v * scale).round_shift(tx.col_shift);
                 }
             }
             V::store_columns(freqs, out, width);
@@ -993,11 +1171,10 @@ fn column_pass<S: Simd, V: Lanes<S>, const FAST: bool>(
     fill: impl Fn(usize, &mut [V]),
 ) {
     let (width, height) = (tx.coeff_width(), tx.coeff_height());
-    let round = round_offset(tx.col_shift);
     with_vec_pair::<S, V>(simd, height, |rows, freqs| {
         for strip in (0..width).step_by(V::ROWS) {
             fill(strip, rows);
-            pass_1d::<S, V, FAST>(tx.col, rows, freqs, round, tx.col_shift);
+            pass_1d::<S, V, FAST>(tx.col, rows, freqs, tx.col_shift, false);
             for (out, v) in coeffs[strip..].chunks_mut(width).zip(&*freqs) {
                 v.store_slice(&mut out[..V::ROWS]);
             }
@@ -1026,13 +1203,13 @@ fn pass_1d<S: Simd, V: Lanes<S>, const FAST: bool>(
     matrix: &ForwardMatrix,
     vals: &mut [V],
     out: &mut [V],
-    round: i32,
-    shift: u32,
+    shift: Shift,
+    narrow: bool,
 ) {
     if FAST {
-        fast_dct_1d(matrix, vals, out, round, shift, &GIVENS_ROT);
+        fast_dct_1d(matrix, vals, out, shift, narrow, &GIVENS_ROT);
     } else {
-        transform_1d::<S, V>(matrix, vals, out, round, shift);
+        transform_1d::<S, V>(matrix, vals, out, shift, narrow);
     }
 }
 
@@ -1062,14 +1239,18 @@ fn forward_2d<S: Simd, const FAST: bool>(
 fn forward_kernel<S: Simd>(simd: S, tx: &ForwardTransform2d, input: &[i32], coeffs: &mut [i32]) {
     let (w, h) = (tx.coeff_width(), tx.coeff_height());
     if let (MatrixPlan::Diagonal(rs), MatrixPlan::Diagonal(cs)) = (&tx.row.plan, &tx.col.plan) {
-        let (row_round, col_round) = (round_offset(tx.row_shift), round_offset(tx.col_shift));
         for (src, dst) in input.chunks_exact(8).zip(coeffs.chunks_exact_mut(8)) {
-            let v = (i32x8::from_slice(simd, src) * *rs + row_round) >> tx.row_shift;
-            ((v * *cs + col_round) >> tx.col_shift).store_slice(dst);
+            let v = (i32x8::from_slice(simd, src) * *rs).round_shift(tx.row_shift);
+            (v * *cs).round_shift(tx.col_shift).store_slice(dst);
         }
         return;
     }
-    if matches!(tx.row.plan, MatrixPlan::Symmetric { .. }) {
+    let by_rows = match tx.row.plan {
+        MatrixPlan::Symmetric { .. } => true,
+        MatrixPlan::Dense { .. } => PAIRS && w > 4 && h > 4,
+        MatrixPlan::Diagonal(_) => false,
+    };
+    if by_rows {
         if w == 4 && h == 4 {
             return forward_square_in_reg::<S, i32x4<S>, 4>(simd, tx, input, coeffs, transpose4);
         }
@@ -1108,20 +1289,21 @@ fn forward_lanes<S: Simd, V: Lanes<S>>(
     coeffs: &mut [i32],
 ) {
     let w = tx.coeff_width();
-    let row_round = round_offset(tx.row_shift);
     column_pass::<S, V, false>(simd, tx, coeffs, |strip, tmp| {
         if let MatrixPlan::Diagonal(scale) = tx.row.plan {
             for (slot, x_row) in tmp.iter_mut().zip(input.chunks_exact(w)) {
-                *slot = (V::from_slice(simd, &x_row[strip..strip + V::ROWS]) * scale + row_round)
-                    >> tx.row_shift;
+                *slot = (V::from_slice(simd, &x_row[strip..strip + V::ROWS]) * scale)
+                    .round_shift(tx.row_shift);
             }
         } else {
             for (slot, x_row) in tmp.iter_mut().zip(input.chunks_exact(w)) {
                 let mut acc = V::splat(simd, 0);
-                for (&sample, m_row) in x_row.iter().zip(tx.row.raw.chunks_exact(w)) {
-                    acc += V::from_slice(simd, &m_row[strip..strip + V::ROWS]) * sample;
+                let rows = tx.row.raw.chunks_exact(4 * w);
+                for (samples, rows) in x_row.as_chunks().0.iter().zip(rows) {
+                    let row = |i: usize| V::from_slice(simd, &rows[i * w + strip..][..V::ROWS]);
+                    acc = acc.add_products(&core::array::from_fn(row), samples);
                 }
-                *slot = (acc + row_round) >> tx.row_shift;
+                *slot = acc.round_shift(tx.row_shift);
             }
         }
     });
@@ -1291,15 +1473,16 @@ fn fast_dct_1d<S: Simd, V: Lanes<S>>(
     matrix: &ForwardMatrix,
     vals: &mut [V],
     out: &mut [V],
-    round: i32,
-    shift: u32,
+    shift: Shift,
+    narrow: bool,
     rot: &[(i32, i32); 15],
 ) {
     let n = vals.len();
     if n <= 8 {
-        transform_1d::<S, V>(matrix, vals, out, round, shift);
+        transform_1d::<S, V>(matrix, vals, out, shift, narrow);
         return;
     }
+    let (shift, round) = (shift.bits, shift.offset);
     let dc_scale = matrix.raw[0];
     let ac_scale = ((i64::from(dc_scale) * 5793 + 2048) >> 12) as i32;
     if n == 16 {
