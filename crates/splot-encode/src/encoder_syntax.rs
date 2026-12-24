@@ -934,7 +934,7 @@ impl FrameStart {
 }
 
 /// The CDFs, § 7.22 motion records, and segment map of a coded tile after its
-/// last leaf, which [`EncoderReferences::update`] folds into the saved state of
+/// last leaf, which `EncoderReferences::update` folds into the saved state of
 /// the frame.
 pub struct TileEnd {
     cdfs: TileCdfSubset,
