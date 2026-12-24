@@ -115,6 +115,10 @@ impl FrameCoder for RecordingCoder {
         self.coder.start_sequence(first)
     }
 
+    fn set_steady_frames(&mut self, frames: Vec<u64>) {
+        self.coder.set_steady_frames(frames);
+    }
+
     fn set_block_importance(&mut self, importance: tpl::BlockImportance) {
         self.coder.set_block_importance(importance);
     }

@@ -393,6 +393,40 @@ fn bawp_streams_decode_on_any_thread_count() {
     assert_same_samples(&decode(&odd), &expected, "BAWP 130x70");
 }
 
+/// `(preset, mini_gop_size)` of the fade streams.
+const FADES: [(u8, &str); 3] = [(4, "8"), (8, "8"), (8, "1")];
+
+/// 14 frames of a 10-bit fade with a scene cut inside it, and their recon.
+fn fade_stream((preset, mini_gop): (u8, &str), threads: usize) -> (Vec<Vec<u8>>, Vec<u8>) {
+    let mut config = config(136, 72, BitDepth::Ten, preset, 120);
+    config.preset_overrides = ["bitrate_mini_gop_size", "mini_gop_size"]
+        .map(|field| (field.into(), mini_gop.into()))
+        .to_vec();
+    config.threads = splot_parallel::ThreadCount::from(threads);
+    let frames = (0..14).map(|index| {
+        let texture = crate::lookahead::tests::frame(&config, index, 0, u32::from(index >= 9));
+        crate::lookahead::tests::dimmed(&config, &texture, 16 - index as usize)
+    });
+    encode_frames(&config, frames)
+}
+
+/// A fade with a cut inside it codes BAWP leaves, decodes to the encoder
+/// recon and gives the same bytes on 1, 2 and 8 threads, in mini-GOPs of 8
+/// frames and in low delay.
+#[test]
+fn fades_code_bawp_on_any_thread_count() {
+    each_case(FADES, |case| {
+        crate::tile_writer::CODED_TYPES.set([0; 7]);
+        let (units, recon) = fade_stream(case, 1);
+        let bawp = crate::tile_writer::CODED_TYPES.get()[6];
+        assert!(bawp > 0, "{case:?}: no BAWP leaf");
+        assert_same_samples(&decode(&units.concat()), &recon, &format!("{case:?}"));
+        for threads in [2, 8] {
+            assert!(fade_stream(case, threads).0 == units, "{case:?} {threads}");
+        }
+    });
+}
+
 /// AVM decodes the BAWP streams, which code BAWP leaves, like splot.
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
@@ -411,6 +445,11 @@ fn avm_decodes_bawp_streams_like_splot() {
             "bawp",
         );
         assert!(avm == decode(&units), "{size:?}: AVM output differs");
+    }
+    for case in FADES {
+        let (units, recon) = fade_stream(case, 1);
+        let avm = avm_decode(&avmdec, &units, (136, 72), BitDepth::Ten, "fade");
+        assert!(avm == recon, "{case:?}: AVM output differs");
     }
 }
 
