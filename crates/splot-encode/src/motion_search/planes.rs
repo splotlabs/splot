@@ -6,6 +6,7 @@
 //! block, so the search itself does not know the sample type.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use splot_recon::{
@@ -82,24 +83,43 @@ impl<T: ReconSample> Pyramid<T> {
     }
 }
 
+/// A list reference and its vector.
+type List = (usize, MotionVector);
+/// What a prediction holds: a list and its filter, or no filter for
+/// [`SearchPlanes::fill_bilinear`].
+type Key = (List, Option<InterpolationFilter>);
+/// The samples of one block, in the vector of the sample type of the video.
+type Samples = (Vec<u8>, Vec<u16>);
+
+/// The buffers that the measures of one thread reuse.
+#[derive(Default)]
+struct Predictions {
+    /// [`SearchPlanes::id`] and the block of `kept`.
+    of: (u64, Rect),
+    /// The last predictions from one list, the latest first.
+    kept: [(Option<Key>, Samples); 4],
+    /// The average of two predictions, or a prediction that is not kept.
+    other: Samples,
+}
+
 thread_local! {
-    /// The two predictions and their average that the operations reuse, for
-    /// each sample type; tiles share one search across threads.
-    static PREDICTIONS: RefCell<[(Vec<u8>, Vec<u16>); 3]> = RefCell::default();
+    /// Tiles share one search across threads.
+    static PREDICTIONS: RefCell<Predictions> = RefCell::default();
 }
 
 /// Runs `f` on this thread's prediction buffers, or on new ones if they are
 /// in use.
-fn with_predictions<T: ReconSample, R>(f: impl FnOnce([&mut Vec<T>; 3]) -> R) -> R {
-    let of_type = |buffers: &mut [(Vec<u8>, Vec<u16>); 3]| {
-        f(buffers
-            .each_mut()
-            .map(|(eight, ten)| T::depth_vec(eight, ten)))
-    };
+fn with_predictions<R>(f: impl FnOnce(&mut Predictions) -> R) -> R {
     PREDICTIONS.with(|cell| match cell.try_borrow_mut() {
-        Ok(mut buffers) => of_type(&mut buffers),
-        Err(_) => of_type(&mut Default::default()),
+        Ok(mut buffers) => f(&mut buffers),
+        Err(_) => f(&mut Predictions::default()),
     })
+}
+
+/// The number of a new search.
+pub(super) fn next_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 #[inline]
@@ -188,6 +208,8 @@ impl<'a, T: ReconSample> BlockMatch<'a, T> {
 
 /// The source of a frame and its list references.
 pub(super) struct SearchPlanes<T> {
+    /// Tells this search from the others in this process.
+    pub(super) id: u64,
     pub(super) references: Vec<Pyramid<T>>,
     pub(super) source: Pyramid<T>,
 }
@@ -228,6 +250,7 @@ impl<T: ReconSample> SearchPlanes<T> {
             })?
         };
         Ok(Self {
+            id: next_id(),
             references: caches
                 .iter()
                 .enumerate()
@@ -366,7 +389,8 @@ impl<T: ReconSample> SearchPlanes<T> {
         }
         let dims = block_dims(block)?;
         let motion = (mv, InterpolationFilter::Bilinear);
-        with_predictions(|[predicted, ..]| {
+        with_predictions(|Predictions { other, .. }| {
+            let predicted = T::depth_vec(&mut other.0, &mut other.1);
             let n = decoded.predict_into(ref_frame, block, motion, predicted)?;
             let sad = kernels().sad(source, stride, &predicted[..n], width, dims);
             Ok(u64::from(sad))
@@ -403,26 +427,63 @@ impl<T: ReconSample> SearchPlanes<T> {
     pub(super) fn decoded_satd(
         &self,
         decoded: &ReferenceLuma<'_, T>,
-        lists: &[(usize, MotionVector)],
+        lists: &[List],
         filter: InterpolationFilter,
         block: Rect,
     ) -> Result<u64> {
         let predict = |(ref_frame, mv), out: &mut _| {
-            decoded.predict_into(ref_frame, block, (mv, filter), out)
+            decoded.predict_into(ref_frame, block, (mv, filter), out)?;
+            Ok(true)
         };
-        with_predictions(|[p0, p1, average]| match *lists {
-            [list] => {
-                let n = predict(list, p0)?;
-                self.satd(block, &p0[..n])
+        let satd = self.predicted_satd(lists, Some(filter), block, predict)?;
+        satd.ok_or(TileWriterError::Unsupported("one or two prediction lists"))
+    }
+
+    /// The SATD of `block` against what `predict` writes for each of `lists`;
+    /// two lists take the rounded average. A prediction that this thread still
+    /// has is not made again. `None` when `predict` gives `false`.
+    fn predicted_satd(
+        &self,
+        lists: &[List],
+        filter: Option<InterpolationFilter>,
+        block: Rect,
+        predict: impl Fn(List, &mut Vec<T>) -> Result<bool>,
+    ) -> Result<Option<u64>> {
+        with_predictions(|Predictions { of, kept, other }| {
+            if *of != (self.id, block) {
+                *of = (self.id, block);
+                for (key, _) in kept.iter_mut() {
+                    *key = None;
+                }
             }
-            [first, second] => {
-                let n = predict(first, p0)?;
-                predict(second, p1)?;
-                let average = front(average, n);
-                rounded_average(&p0[..n], &p1[..n], average, block_dims(block)?);
-                self.satd(block, average)
+            for &list in lists {
+                let key = Some((list, filter));
+                let known = kept.iter().position(|(known, _)| *known == key);
+                let last = known.unwrap_or(kept.len() - 1);
+                kept[..=last].rotate_right(1);
+                if known.is_none() {
+                    let (known, (eight, ten)) = &mut kept[0];
+                    *known = None;
+                    if !predict(list, T::depth_vec(eight, ten))? {
+                        return Ok(None);
+                    }
+                    *known = key;
+                }
             }
-            _ => Err(TileWriterError::Unsupported("one or two prediction lists")),
+            let n = block.2 * block.3;
+            let [p0, p1, ..] = kept
+                .each_mut()
+                .map(|(_, (eight, ten))| &*T::depth_vec(eight, ten));
+            match *lists {
+                [_] => self.satd(block, &p0[..n]).map(Some),
+                [first, second] => {
+                    let p1 = if first == second { p0 } else { p1 };
+                    let average = front(T::depth_vec(&mut other.0, &mut other.1), n);
+                    rounded_average(&p0[..n], &p1[..n], average, block_dims(block)?);
+                    self.satd(block, average).map(Some)
+                }
+                _ => Ok(None),
+            }
         })
     }
 
@@ -452,29 +513,14 @@ impl<T: ReconSample> SearchPlanes<T> {
 
     /// [`Self::decoded_satd`] with the bilinear predictions of the padded
     /// planes; `None` where these do not have the samples.
-    pub(super) fn bilinear_satd(
-        &self,
-        lists: &[(usize, MotionVector)],
-        block: Rect,
-    ) -> Result<Option<u64>> {
-        let fill = |(ref_frame, mv), out: &mut _| self.fill_bilinear(ref_frame, block, mv, out);
-        with_predictions(|[p0, p1, average]| match *lists {
-            [(ref_frame, mv)] => {
-                if let Some(satd) = self.integer_satd(ref_frame, block, mv) {
-                    return Ok(Some(satd));
-                }
-                let filled = fill((ref_frame, mv), p0)?;
-                filled.then(|| self.satd(block, p0)).transpose()
-            }
-            [first, second] => {
-                if !(fill(first, p0)? && fill(second, p1)?) {
-                    return Ok(None);
-                }
-                let average = front(average, block.2 * block.3);
-                rounded_average(p0, p1, average, block_dims(block)?);
-                self.satd(block, average).map(Some)
-            }
-            _ => Ok(None),
+    pub(super) fn bilinear_satd(&self, lists: &[List], block: Rect) -> Result<Option<u64>> {
+        if let [(ref_frame, mv)] = *lists
+            && let Some(satd) = self.integer_satd(ref_frame, block, mv)
+        {
+            return Ok(Some(satd));
+        }
+        self.predicted_satd(lists, None, block, |(ref_frame, mv), out| {
+            self.fill_bilinear(ref_frame, block, mv, out)
         })
     }
 }
