@@ -19,8 +19,6 @@
 //! each block keeps its best vector. Scores are integer SADs per superblock,
 //! so the result does not depend on the thread count.
 
-use core::convert::Infallible;
-
 use splot_parallel::WorkerPool;
 
 use crate::frame::{SourceFrame, SourcePlanes};
@@ -62,35 +60,21 @@ pub(crate) struct Plane<T = u8> {
 
 impl<T: Copy + Default> Plane<T> {
     /// The plane whose row `y` `fill` writes, padded by `pad` copies of its
-    /// edge samples.
+    /// edge samples. It clears one row at a time, which is still in the cache
+    /// when `fill` writes it.
     pub(crate) fn build(
         width: usize,
         height: usize,
         pad: usize,
         mut fill: impl FnMut(usize, &mut [T]),
     ) -> Self {
-        let Ok(plane) = Self::try_build(width, height, pad, |y, row| {
-            fill(y, row);
-            Ok::<_, Infallible>(())
-        });
-        plane
-    }
-
-    /// [`Self::build`] with a `fill` that can fail. It clears one row at a
-    /// time, which is still in the cache when `fill` writes it.
-    pub(crate) fn try_build<E>(
-        width: usize,
-        height: usize,
-        pad: usize,
-        mut fill: impl FnMut(usize, &mut [T]) -> Result<(), E>,
-    ) -> Result<Self, E> {
         let stride = width + 2 * pad;
         let mut samples = Vec::with_capacity(stride * (height + 2 * pad));
         for y in 0..height {
             let start = samples.len();
             samples.resize(start + stride, T::default());
             let row = &mut samples[start..];
-            fill(y, &mut row[pad..pad + width])?;
+            fill(y, &mut row[pad..pad + width]);
             let (left, right) = (row[pad], row[pad + width - 1]);
             row[..pad].fill(left);
             row[pad + width..].fill(right);
@@ -99,13 +83,13 @@ impl<T: Copy + Default> Plane<T> {
                 samples.extend_from_within(start..start + stride);
             }
         }
-        Ok(Self {
+        Self {
             samples,
             stride,
             pad,
             width,
             height,
-        })
+        }
     }
 
     /// The samples from `(x, y)` on, which may lie in the padding; `None`

@@ -23,7 +23,7 @@ use std::sync::Arc;
 use splot_recon::InterpolationFilter;
 
 use crate::encoder_syntax::{IntraTileSyntax, MotionVector, ReferenceLuma};
-use crate::frame::{ByDepth, MixedDepths, by_depth};
+use crate::frame::{ByDepth, by_depth};
 use crate::hme::FrameMotion;
 use crate::kernels::motion::Motion;
 use crate::padded_source::Source;
@@ -59,6 +59,12 @@ const fn builds_pyramid(fast_me: u8, range: i32) -> bool {
 
 /// Samples from the top left of a block of a search plane on, and their stride.
 pub(crate) type SearchSamples<'a> = ByDepth<(&'a [u8], usize), (&'a [u16], usize)>;
+
+/// The planes of a [`MotionSearch`] and the references of the decoder.
+type DecodedPlanes<'a> = ByDepth<
+    (&'a SearchPlanes<u8>, ReferenceLuma<'a, u8>),
+    (&'a SearchPlanes<u16>, ReferenceLuma<'a, u16>),
+>;
 
 /// A list reference and a vector `(dx, dy)` of whole samples.
 pub(crate) type WholeVector = (usize, (i32, i32));
@@ -136,15 +142,14 @@ impl MotionSearch {
             .map(|ref_frame| ref_caches?.ref_slot_cache(syntax.ref_slot(ref_frame)?))
             .collect();
         let layout = (pad, build_coarse);
-        let decoded = decoded_luma(syntax)?;
-        let planes = match source.shared_luma() {
-            ByDepth::Eight(luma) => {
-                let luma = (luma, visible);
+        let planes = match syntax.reference_luma()?.zip(source.as_ref())? {
+            ByDepth::Eight((decoded, source)) => {
+                let luma = (source.shared_luma(), visible);
                 let planes = SearchPlanes::new(&decoded, luma, &caches, layout, |c| &c.eight);
                 ByDepth::Eight(planes?)
             }
-            ByDepth::Ten(luma) => {
-                let luma = (luma, visible);
+            ByDepth::Ten((decoded, source)) => {
+                let luma = (source.shared_luma(), visible);
                 let planes = SearchPlanes::new(&decoded, luma, &caches, layout, |c| &c.ten);
                 ByDepth::Ten(planes?)
             }
@@ -217,6 +222,13 @@ impl MotionSearch {
         Some(by_depth!(map &self.planes, planes => {
             planes.samples_at(reference, vector, block)?
         }))
+    }
+
+    /// The planes with the luma that the decoder predicts the frame of `syntax`
+    /// from.
+    #[inline]
+    fn with_decoded<'a>(&'a self, syntax: &'a IntraTileSyntax) -> Result<DecodedPlanes<'a>> {
+        Ok(self.planes.as_ref().zip(syntax.reference_luma()?)?)
     }
 
     fn reference_count(&self) -> usize {
@@ -1017,8 +1029,7 @@ impl MotionSearch {
         mv: MotionVector,
         row_step: usize,
     ) -> Result<u64> {
-        let decoded = decoded_luma(syntax)?;
-        by_depth!(&self.planes, planes => {
+        by_depth!(self.with_decoded(syntax)?, (planes, decoded) => {
             planes.vector_sad(&decoded, ref_frame, block, mv, row_step)
         })
     }
@@ -1053,8 +1064,7 @@ impl MotionSearch {
             } else {
                 InterpolationFilter::EightTap
             };
-            let decoded = decoded_luma(syntax)?;
-            by_depth!(&self.planes, planes => {
+            by_depth!(self.with_decoded(syntax)?, (planes, decoded) => {
                 planes.decoded_satd(&decoded, &[(ref_frame, mv)], filter, block)
             })?
         };
@@ -1072,13 +1082,13 @@ impl MotionSearch {
         filter: InterpolationFilter,
         block: (usize, usize, usize, usize),
     ) -> Result<u64> {
-        by_depth!(&self.planes, planes => {
+        by_depth!(self.with_decoded(syntax)?, (planes, decoded) => {
             if (filter == InterpolationFilter::Bilinear || self.fast_me >= 3)
                 && let Some(satd) = planes.bilinear_satd(lists, block)?
             {
                 return Ok(satd);
             }
-            planes.decoded_satd(&decoded_luma(syntax)?, lists, filter, block)
+            planes.decoded_satd(&decoded, lists, filter, block)
         })
     }
 
@@ -1105,12 +1115,6 @@ impl MotionSearch {
             / self.mv_step;
         self.bits_cost(Bits(2 * u64::from(log2_q8(shell + 1)) + 256))
     }
-}
-
-/// The luma that the decoder predicts the frame of `syntax` from.
-#[inline]
-fn decoded_luma(syntax: &IntraTileSyntax) -> Result<ReferenceLuma<'_, u16>> {
-    Ok(syntax.reference_luma()?.ten().ok_or(MixedDepths)?)
 }
 
 /// The open-loop view of luma `block` in `field`: the square is the
@@ -1215,6 +1219,7 @@ mod tests {
     use crate::hme::Plane;
     use crate::padded_source::PaddedSource;
     use crate::screen::SourceHashTables;
+    use splot_recon::ReconSample;
 
     #[test]
     fn odd_levels_repeat_the_last_sample_and_row() {
@@ -1715,9 +1720,13 @@ mod tests {
 
     /// The SAD at vectors of whole samples that leave the frame is that of a
     /// reference that repeats its edge samples.
-    fn check_edges(search: &MotionSearch, syntax: &IntraTileSyntax, source: &PaddedSource<u16>) {
+    fn check_edges<T: ReconSample>(
+        (search, syntax): (&MotionSearch, &IntraTileSyntax),
+        source: &PaddedSource<T>,
+        decoded: &ReferenceLuma<'_, T>,
+    ) {
         let (luma, stride, ..) = source.luma();
-        let check = |view: &splot_recon::PlaneSlice<'_, u16>, _: &_| {
+        let check = |view: &splot_recon::PlaneSlice<'_, T>, _: &_| {
             let last = (view.width() as i32 - 1, view.height() as i32 - 1);
             for ((x, y), (dx, dy)) in [
                 ((0, 0), (-75, -70)),
@@ -1729,8 +1738,9 @@ mod tests {
                 let sad = |i: i32| {
                     let (x, y) = (x + i % 8, y + i / 8);
                     let moved = ((x + dx).clamp(0, last.0), (y + dy).clamp(0, last.1));
-                    let sample = view.row(moved.1 as usize)[moved.0 as usize];
-                    u32::from(luma[y as usize * stride + x as usize].abs_diff(sample))
+                    let sample = view.row(moved.1 as usize)[moved.0 as usize].to_u16();
+                    let source = luma[y as usize * stride + x as usize].to_u16();
+                    u32::from(source.abs_diff(sample))
                 };
                 let expected: u32 = (0..64).map(sad).sum();
                 let block = (x as usize, y as usize, 8, 8);
@@ -1745,7 +1755,7 @@ mod tests {
                 assert_eq!(found.unwrap_or(expected), expected, "{block:?} {mv:?}");
             }
         };
-        decoded_luma(syntax).unwrap().read(0, check).unwrap();
+        decoded.read(0, check).unwrap();
     }
 
     /// The bytes of 8-bit video give the search the same vectors and costs as
@@ -1788,24 +1798,31 @@ mod tests {
             let writer = KeyFrameTileWriter::new(sequence, &core, references, 0).unwrap();
             let syntax = writer.syntax();
             let source = Source::for_tile(&frame, config.chroma, syntax);
-            let in_words = Source::for_tile(&frame, config.chroma, syntax).with_words();
+            let word_references = references.with_words();
+            let word_writer =
+                KeyFrameTileWriter::new(sequence, &core, &word_references, 0).unwrap();
+            let (word_syntax, word_source) = (word_writer.syntax(), source.with_words());
             for (index, preset) in PRESETS.iter().chain(&SCREEN_PRESETS).enumerate() {
-                let search = |source| {
+                let search = |syntax, source, references| {
                     let (preset, open_loop) = ((preset, context), Vec::new());
                     let caches = Some(references);
                     MotionSearch::new_cached(syntax, source, preset, lambda, open_loop, caches)
                         .unwrap()
                         .unwrap()
                 };
-                let (bytes, words) = (search(&source), search(&in_words));
+                let bytes = search(syntax, &source, references);
+                let words = search(word_syntax, &word_source, &word_references);
                 assert!(matches!(bytes.planes, ByDepth::Eight(_)));
                 assert!(matches!(words.planes, ByDepth::Ten(_)));
-                let expected = answers(&words, syntax, size);
+                let expected = answers(&words, word_syntax, size);
                 for (found, expected) in answers(&bytes, syntax, size).iter().zip(&expected) {
                     assert_eq!(found, expected, "preset {index}, size {size:?}");
                 }
                 if size == SIZE {
-                    check_edges(&bytes, syntax, source.as_ref().ten().unwrap());
+                    let pair = source.as_ref().zip(syntax.reference_luma().unwrap());
+                    by_depth!(pair.unwrap(), (source, decoded) => {
+                        check_edges((&bytes, syntax), source, &decoded);
+                    });
                 }
             }
         }

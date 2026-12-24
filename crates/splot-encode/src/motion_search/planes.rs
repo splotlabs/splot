@@ -8,10 +8,9 @@
 use std::cell::RefCell;
 use std::sync::{Arc, OnceLock};
 
-use splot_core::simd::SimdBackend;
 use splot_recon::{
     InterpolationFilter, PlaneSlice, ReconError, ReconSample, SubpelPredictParams,
-    convert_samples_with, subpel_predict_block_strided_into_with,
+    subpel_predict_block_strided_into_with,
 };
 
 use super::FULL;
@@ -207,13 +206,12 @@ impl<T: ReconSample> SearchPlanes<T> {
     /// reference. A reference gets `pad` samples of padding, and one of another
     /// size is resampled to the size of the frame.
     pub(super) fn new(
-        decoded: &ReferenceLuma<'_, u16>,
+        decoded: &ReferenceLuma<'_, T>,
         (source, visible): (Arc<Plane<T>>, (usize, usize)),
         caches: &[Option<Arc<MotionRefSlotCache>>],
         (pad, build_coarse): (usize, bool),
         luma: fn(&MotionRefSlotCache) -> &PaddedLuma<T>,
     ) -> Result<Self> {
-        let backend = simd_backend()?;
         let reference = |(ref_frame, cache): (usize, &Option<Arc<MotionRefSlotCache>>)| {
             let cache = cache.as_deref().map(luma);
             decoded.read(ref_frame, |view, params| {
@@ -228,10 +226,9 @@ impl<T: ReconSample> SearchPlanes<T> {
                 if let Some((_, full)) = cached.filter(|(padding, _)| *padding == pad) {
                     return Ok(Pyramid::build(Arc::clone(full), build_coarse, false));
                 }
-                let full = Plane::try_build(view.width(), view.height(), pad, |y, out| {
-                    convert_samples_with(backend, view.row(y), out)
-                })?;
-                let full = Arc::new(full);
+                let full = Arc::new(Plane::build(view.width(), view.height(), pad, |y, out| {
+                    out.copy_from_slice(view.row(y));
+                }));
                 if let Some(cache) = cache {
                     let _ = cache.set((pad, Arc::clone(&full)));
                 }
@@ -350,7 +347,7 @@ impl<T: ReconSample> SearchPlanes<T> {
     /// is checked on all rows.
     pub(super) fn vector_sad(
         &self,
-        decoded: &ReferenceLuma<'_, u16>,
+        decoded: &ReferenceLuma<'_, T>,
         ref_frame: usize,
         block: Rect,
         mv: MotionVector,
@@ -385,7 +382,7 @@ impl<T: ReconSample> SearchPlanes<T> {
     }
 
     /// The SATD of `block` against the row-major `predicted`.
-    fn satd<P: ReconSample>(&self, block: Rect, predicted: &[P]) -> Result<u64> {
+    fn satd(&self, block: Rect, predicted: &[T]) -> Result<u64> {
         let (source, stride) = self.source_at(block)?;
         Ok(kernels().satd(source, stride, predicted, block.2, block_dims(block)?))
     }
@@ -413,7 +410,7 @@ impl<T: ReconSample> SearchPlanes<T> {
     /// rounded average.
     pub(super) fn decoded_satd(
         &self,
-        decoded: &ReferenceLuma<'_, u16>,
+        decoded: &ReferenceLuma<'_, T>,
         lists: &[(usize, MotionVector)],
         filter: InterpolationFilter,
         block: Rect,
@@ -490,25 +487,20 @@ impl<T: ReconSample> SearchPlanes<T> {
     }
 }
 
-fn simd_backend() -> Result<SimdBackend> {
-    let missing = ReconError::ArithmeticOverflow {
-        context: "SIMD backend",
-    };
-    crate::simd_backend().ok_or(missing.into())
-}
-
 /// Resamples a differently sized reference luma plane to the current frame's
 /// coded size using the § 7.13.3.18 stepped convolution at zero MV so coarse
 /// pyramid search operates in current-frame coordinates.
 #[cold]
 #[inline(never)]
 fn resample_scaled_reference<T: ReconSample>(
-    view: &PlaneSlice<'_, u16>,
+    view: &PlaneSlice<'_, T>,
     base: &SubpelPredictParams,
     (width, height): (usize, usize),
 ) -> Result<Plane<T>> {
     const TILE: usize = 64;
-    let backend = simd_backend()?;
+    let backend = crate::simd_backend().ok_or(ReconError::ArithmeticOverflow {
+        context: "SIMD backend",
+    })?;
     let mut out = vec![T::default(); width * height];
     let start = |start: i32, at: usize, step: i32, context: &'static str| {
         i32::try_from(i64::from(start) + at as i64 * i64::from(step))

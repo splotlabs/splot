@@ -158,12 +158,19 @@ mod tests {
     /// finds it from the whole-sample copy.
     #[test]
     fn refines_to_the_copy_between_two_samples() {
-        let mut plane: Vec<u16> = (0..64 * 32).map(|i| (i * i % 509) as u16 * 2).collect();
+        for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+            check_refinement(bit_depth);
+        }
+    }
+
+    fn check_refinement(bit_depth: BitDepth) {
+        let values = usize::from(bit_depth.max_sample() / 2);
+        let mut plane: Vec<u16> = (0..64 * 32).map(|i| (i * i % values) as u16 * 2).collect();
         for at in (0..8).flat_map(|y| (0..16).map(move |x| y * 64 + x)) {
             let copied = 4 * 64 + 8 + at;
             plane[20 * 64 + 40 + at] = u16::midpoint(plane[copied], plane[copied + 1]);
         }
-        let mut tile = Samples::with_luma(&plane, 64, BitDepth::Ten).ten().unwrap();
+        let mut tile = Samples::with_luma(&plane, 64, bit_depth);
         let rect = (40, 20, 16, 8);
         let (whole, half) = ([-16 * 8, -32 * 8], [-16 * 8, -32 * 8 + 4]);
         let sse = tile.bv_sse(rect, whole).unwrap().unwrap();

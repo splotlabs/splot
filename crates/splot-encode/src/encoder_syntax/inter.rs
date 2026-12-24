@@ -182,6 +182,30 @@ impl EncoderReferences {
         })
     }
 
+    /// The references with the same 8-bit samples in words.
+    #[cfg(test)]
+    pub(crate) fn with_words(&self) -> Self {
+        use splot_recon::{DecodedFrame, FramePlanes, Plane, PlaneId};
+
+        let mut words = self.fork().unwrap();
+        for (frame, ..) in words.frames.iter_mut().flatten() {
+            let bytes = frame.as_ref().eight().unwrap();
+            let [y, u, v] = [PlaneId::Y, PlaneId::U, PlaneId::V].map(|id| {
+                let plane = bytes.plane(id)?;
+                let samples = plane.samples().iter().copied().map(u16::from).collect();
+                let (size, stride) = (plane.storage_size(), plane.stride_samples());
+                let plane = Plane::from_vec(size, stride, plane.visible_rect(), samples);
+                Some(plane.unwrap())
+            });
+            let planes = FramePlanes::new(y.unwrap(), u, v);
+            let wide = DecodedFrame::try_new(self.backend, bytes.info(), planes);
+            *frame = SharedRecon::Ten(SharedFrame::new(wide.unwrap()));
+        }
+        let state = reference_state(&words.buffer, &words.frames, SharedRecon::ten);
+        words.state = ByDepth::Ten(state.unwrap());
+        words
+    }
+
     /// Stores the coded frame `core` with its filtered reconstruction `frame`,
     /// the saved CDFs and motion field of its final `tiles`, in tile order,
     /// and its `ccso_blk` flags `ccso_blocks` (as [`apply_loop_filters`] takes

@@ -5,15 +5,12 @@
 //! motion search, and palette search.
 
 use crate::encoder_syntax::{IntraTileSyntax, TransformBlock};
-use crate::frame::{ByDepth, SourceFrame, SourcePlanes, depth_methods};
+use crate::frame::{ByDepth, SourceFrame, by_depth, depth_methods};
 use crate::hme::Plane;
 use crate::kernels::{BlockDims, kernels};
 use crate::tile_writer::TileWriterError;
 use splot_recon::{PixelFormat, PlaneSize, PlaneSlice, ReconSample};
 use std::sync::Arc;
-
-/// A shared luma plane in the sample type of the video.
-pub(crate) type LumaPlane = ByDepth<Arc<Plane<u8>>, Arc<Plane<u16>>>;
 
 /// The [`PaddedSource`] of a frame in the sample type of the video.
 pub(crate) type Source = ByDepth<Arc<PaddedSource<u8>>, Arc<PaddedSource<u16>>>;
@@ -22,7 +19,6 @@ pub(crate) type Source = ByDepth<Arc<PaddedSource<u8>>, Arc<PaddedSource<u16>>>;
 /// the chroma planes of a monochrome source stay empty.
 pub(crate) struct PaddedSource<T> {
     planes: [Arc<Plane<T>>; 3],
-    luma: LumaPlane,
     visible: [Option<PlaneSize>; 3],
     subsampling: (u8, u8),
 }
@@ -44,40 +40,27 @@ impl Source {
         width: usize,
         height: usize,
     ) -> Self {
-        let sizes = source.plane_sizes();
-        let (sub_x, sub_y) = (format.subsampling_x(), format.subsampling_y());
-        let chroma = (width.div_ceil(1 << sub_x), height.div_ceil(1 << sub_y));
-        let extents = [(width, height), chroma, chroma];
-        let (planes, luma) = match source.planes() {
-            SourcePlanes::Eight(planes) => {
-                let views = source.views(planes);
-                let luma = Arc::new(extended(views[0], extents[0], |sample| sample));
-                (padded(views, extents), ByDepth::Eight(luma))
-            }
-            SourcePlanes::Ten(planes) => {
-                let planes = padded(source.views(planes), extents);
-                let luma = Arc::clone(&planes[0]);
-                (planes, ByDepth::Ten(luma))
-            }
-        };
+        by_depth!(map source.depth_views(), views => {
+            Arc::new(PaddedSource::new(views, format, (width, height)))
+        })
+    }
+
+    /// The source with the same 8-bit samples in words.
+    #[cfg(test)]
+    pub(crate) fn with_words(&self) -> Self {
+        let bytes = self.as_ref().eight().unwrap();
+        let words = bytes.planes.each_ref().map(|plane| {
+            let samples = plane.samples().iter().copied().map(u16::from).collect();
+            Arc::new(Plane::packed(samples, plane.width, plane.height))
+        });
         Self::Ten(Arc::new(PaddedSource {
-            planes,
-            luma,
-            visible: core::array::from_fn(|p| sizes.get(p).copied()),
-            subsampling: (sub_x, sub_y),
+            planes: words,
+            visible: bytes.visible,
+            subsampling: bytes.subsampling,
         }))
     }
 
-    /// The source of the same samples whose shared luma has `u16` samples.
-    #[cfg(test)]
-    pub(crate) fn with_words(self) -> Self {
-        let mut source = Arc::into_inner(self.ten().unwrap()).unwrap();
-        source.luma = ByDepth::Ten(Arc::clone(&source.planes[0]));
-        Self::Ten(Arc::new(source))
-    }
-
     depth_methods! {
-        pub(crate) fn shared_luma(&self) -> LumaPlane;
         pub(crate) fn subsampling(&self) -> (u8, u8);
         pub(crate) fn visible_luma(&self)
             -> core::result::Result<(usize, usize), TileWriterError>;
@@ -85,6 +68,22 @@ impl Source {
 }
 
 impl<T: ReconSample> PaddedSource<T> {
+    /// The planes of `views` extended for `width x height` luma samples.
+    pub(crate) fn new(
+        views: [Option<PlaneSlice<'_, T>>; 3],
+        format: PixelFormat,
+        (width, height): (usize, usize),
+    ) -> Self {
+        let (sub_x, sub_y) = (format.subsampling_x(), format.subsampling_y());
+        let chroma = (width.div_ceil(1 << sub_x), height.div_ceil(1 << sub_y));
+        let extents = [(width, height), chroma, chroma];
+        Self {
+            planes: core::array::from_fn(|p| Arc::new(extended(views[p], extents[p]))),
+            visible: views.map(|view| Some(view?.visible_size())),
+            subsampling: (sub_x, sub_y),
+        }
+    }
+
     /// Chroma horizontal and vertical subsampling shifts `(sub_x, sub_y)`.
     pub(crate) const fn subsampling(&self) -> (u8, u8) {
         self.subsampling
@@ -110,9 +109,9 @@ impl<T: ReconSample> PaddedSource<T> {
         (y.samples(), y.stride, y.width, y.height)
     }
 
-    /// The padded luma plane in the sample type of the video.
-    pub(crate) fn shared_luma(&self) -> LumaPlane {
-        self.luma.clone()
+    /// The padded luma plane.
+    pub(crate) fn shared_luma(&self) -> Arc<Plane<T>> {
+        Arc::clone(&self.planes[0])
     }
 
     /// The source samples at the top-left of `tx` and their stride.
@@ -142,21 +141,11 @@ impl<T: ReconSample> PaddedSource<T> {
     }
 }
 
-/// The planes of `views` extended by edge replication to the widths and
-/// heights `extents`, in a sample type that holds every sample of theirs.
-fn padded<S: ReconSample, T: ReconSample + From<S>>(
-    views: [Option<PlaneSlice<'_, S>>; 3],
-    extents: [(usize, usize); 3],
-) -> [Arc<Plane<T>>; 3] {
-    core::array::from_fn(|p| Arc::new(extended(views[p], extents[p], T::from)))
-}
-
 /// `view` extended by edge replication to `width x height` samples; an empty
 /// plane without a view.
-fn extended<S: ReconSample, T: ReconSample>(
-    view: Option<PlaneSlice<'_, S>>,
+fn extended<T: ReconSample>(
+    view: Option<PlaneSlice<'_, T>>,
     (width, height): (usize, usize),
-    convert: impl Fn(S) -> T,
 ) -> Plane<T> {
     let Some(view) = view else {
         return Plane::packed(Vec::new(), 0, 0);
@@ -164,8 +153,8 @@ fn extended<S: ReconSample, T: ReconSample>(
     let mut out = Vec::with_capacity(width * height);
     for y in 0..height {
         let row = view.row(y);
-        out.extend(row.iter().map(|&sample| convert(sample)));
-        out.resize(out.len() + width - row.len(), convert(row[row.len() - 1]));
+        out.extend_from_slice(row);
+        out.resize(out.len() + width - row.len(), row[row.len() - 1]);
     }
     Plane::packed(out, width, height)
 }

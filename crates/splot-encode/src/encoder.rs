@@ -16,8 +16,8 @@ use splot_core::types::ExtendedLayerId;
 
 use crate::cancel::CancelToken;
 use crate::config::{Config, RateControlMode};
-use crate::error::{Error, Result};
-use crate::frame::{SourceFrame, SourcePlanes, by_depth};
+use crate::error::{Error, Result, coding};
+use crate::frame::{SourceFrame, by_depth};
 use crate::gop::{self, GopFrame, GopPlanner, GopStep, ShowExistingFlags};
 use crate::grain::GrainInput;
 use crate::intra_frame::IntraFrameCoder;
@@ -1612,9 +1612,9 @@ impl Encoder {
         self.coder.commit(coded)?;
         self.frames_coded += 1;
         let bit_depth = frame.bit_depth();
-        let sse = by_depth!(&coded.recon, recon => match frame.planes() {
-            SourcePlanes::Eight(planes) => frame_sse(frame.views(planes), recon)?,
-            SourcePlanes::Ten(planes) => frame_sse(frame.views(planes), recon)?,
+        let pair = frame.depth_views().zip(coded.recon.as_ref());
+        let sse = by_depth!(pair.map_err(coding("frame error"))?, (source, recon) => {
+            frame_sse(source, recon)?
         });
         let sizes = frame.plane_sizes();
         let samples = |p: usize| sizes.get(p).map_or(0, |size| size.width() * size.height());

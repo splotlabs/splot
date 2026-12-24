@@ -17,7 +17,7 @@ use splot_recon::{
 
 use crate::encoder::CodedFrame;
 use crate::error::Result;
-use crate::frame::{SourceFrame, SourcePlanes, by_depth};
+use crate::frame::{SourceFrame, by_depth};
 use crate::gop::{FrameTools, GopFrame};
 use crate::intra_frame::coding;
 use crate::kernels::abs_diff_row;
@@ -58,7 +58,7 @@ pub(crate) fn prepare_bru_frame(
         coder.slot0_source.as_ref(),
         coder.superblock_grid(plan, source),
         (qindex, coder.bit_depth, coder.chroma),
-    ) {
+    )? {
         BruFramePlan::Off => Ok(BruPrepared::Code {
             params: None,
             modes: None,
@@ -145,6 +145,9 @@ pub(crate) enum BruFramePlan {
 
 /// Decides whether `plan` uses BRU, whole-frame inactive copy, or per-superblock
 /// active/support/inactive coding against reference slot `0` (`bru_ref = 0`).
+///
+/// # Errors
+/// Returns an error when the reference has another sample type than `source`.
 #[cold]
 #[inline(never)]
 pub(crate) fn plan_bru_frame(
@@ -154,17 +157,17 @@ pub(crate) fn plan_bru_frame(
     slot0_source: Option<&(Arc<SourceFrame>, u32)>,
     (sb_cols, sb_rows, sb_size): (usize, usize, usize),
     (qindex, bit_depth, chroma): (u32, BitDepth, PixelFormat),
-) -> BruFramePlan {
+) -> Result<BruFramePlan> {
     if plan.frame_type != FrameType::Inter
         || plan.intra_only
         || plan.switch.is_some()
         || !plan.show_frame
         || plan.refresh_frame_flags & 1 == 0
     {
-        return BruFramePlan::Off;
+        return Ok(BruFramePlan::Off);
     }
     let Some(ref_frame) = refs.reference_slot_frame(0) else {
-        return BruFramePlan::Off;
+        return Ok(BruFramePlan::Off);
     };
     let lossless = qindex == 0;
     let prev_src = slot0_source
@@ -189,33 +192,29 @@ pub(crate) fn plan_bru_frame(
 
     let grid = (sb_cols, sb_rows, sb_size);
     let (sub, limits) = ((sub_x, sub_y), (avg_thresh, max_thresh));
-    let active = by_depth!(&ref_frame, ref_frame => match source.planes() {
-        SourcePlanes::Eight(planes) => {
-            active_superblocks(source.views(planes), prev_src, ref_frame, grid, sub, limits)
-        }
-        SourcePlanes::Ten(planes) => {
-            active_superblocks(source.views(planes), prev_src, ref_frame, grid, sub, limits)
-        }
+    let pair = source.depth_views().zip(ref_frame.as_ref());
+    let active = by_depth!(pair.map_err(coding("BRU reference"))?, (source, ref_frame) => {
+        active_superblocks(source, prev_src, ref_frame, grid, sub, limits)
     });
     let Some(active) = active else {
-        return BruFramePlan::Off;
+        return Ok(BruFramePlan::Off);
     };
     if !active.contains(&true) {
-        return BruFramePlan::Inactive;
+        return Ok(BruFramePlan::Inactive);
     }
     if !active.contains(&false) {
-        return BruFramePlan::Off;
+        return Ok(BruFramePlan::Off);
     }
     let sb_modes = build_bru_mode_grid(sb_rows, sb_cols, &active);
-    BruFramePlan::Active { sb_modes, sb_cols }
+    Ok(BruFramePlan::Active { sb_modes, sb_cols })
 }
 
 /// [`sb_is_active`] of each superblock of the grid `(columns, rows, side)`;
 /// `None` when `reference` lacks a plane of `source` or has another size.
-fn active_superblocks<T: ReconSample + PartialEq, R: ReconSample>(
+fn active_superblocks<T: ReconSample + PartialEq>(
     source: [Option<PlaneSlice<'_, T>>; 3],
     prev_src: Option<&SourceFrame>,
-    reference: &DecodedFrame<R>,
+    reference: &DecodedFrame<T>,
     (sb_cols, sb_rows, sb_size): (usize, usize, usize),
     sub: (usize, usize),
     limits: (u64, u16),
@@ -226,7 +225,7 @@ fn active_superblocks<T: ReconSample + PartialEq, R: ReconSample>(
     let planes: Vec<_> = planes
         .filter_map(|(id, source)| Some((source?, reference.plane(id))))
         .map(|(source, reference)| {
-            let same_size = |plane: &PlaneRef<'_, R>| plane.visible_size() == source.visible_size();
+            let same_size = |plane: &PlaneRef<'_, T>| plane.visible_size() == source.visible_size();
             Some((source, reference.filter(same_size)?))
         })
         .collect::<Option<_>>()?;
@@ -243,8 +242,8 @@ fn active_superblocks<T: ReconSample + PartialEq, R: ReconSample>(
 /// active coding rather than copying `bru_ref`.
 #[cold]
 #[inline(never)]
-fn sb_is_active<T: ReconSample, R: ReconSample>(
-    planes: &[(PlaneSlice<'_, T>, PlaneRef<'_, R>)],
+fn sb_is_active<T: ReconSample>(
+    planes: &[(PlaneSlice<'_, T>, PlaneRef<'_, T>)],
     (x0, y0, x1, y1): (usize, usize, usize, usize),
     (sub_x, sub_y): (usize, usize),
     (avg_thresh, max_thresh): (u64, u16),

@@ -100,72 +100,6 @@ fn u16_peak_exceeds<S: Simd>(simd: S, samples: &[u16], max: u16) -> bool {
     simd.any_true_mask16x16(peak.simd_gt(u16x16::splat(simd, max)))
 }
 
-/// Copies `samples` to `out` in the storage type `T` using `backend`.
-///
-/// # Errors
-/// Returns an error when the lengths differ or `T` cannot hold a sample.
-pub fn convert_samples_with<T: ReconSample>(
-    backend: SimdBackend,
-    samples: &[u16],
-    out: &mut [T],
-) -> Result<()> {
-    if samples.len() != out.len() {
-        return Err(crate::error::len_err(out.len(), samples.len()));
-    }
-    if let Some(words) = T::u16_slice_mut(&mut *out) {
-        words.copy_from_slice(samples); // splot-copy-ok: a caller-owned row in the same storage type
-    } else if let Some(bytes) = T::u8_slice_mut(out)
-        && !splot_core::with_simd!(backend, simd => narrow_row_lanes(simd, bytes, samples))
-    {
-        return Err(ReconError::SampleValueUnsupportedStorage {
-            sample_type: T::TYPE_NAME,
-            value: samples.iter().copied().max().unwrap_or_default(),
-            max: T::MAX_VALUE,
-        });
-    }
-    Ok(())
-}
-
-/// Narrows `row` into `staged` and returns whether every sample fits.
-#[inline]
-pub(crate) fn narrow_row_lanes<S: fearless_simd::Simd>(
-    simd: S,
-    staged: &mut [u8],
-    row: &[u16],
-) -> bool {
-    use fearless_simd::{prelude::*, u16x16};
-    let len = staged.len().min(row.len());
-    let (staged, row) = (&mut staged[..len], &row[..len]);
-    let narrow = |lanes: &[u16; 32], out: &mut [u8; 32]| {
-        let (low, high) = lanes.split_at(16);
-        let (low, high) = (
-            u16x16::from_slice(simd, low),
-            u16x16::from_slice(simd, high),
-        );
-        low.narrow(high).store_array(out);
-        low.max(high)
-    };
-    let Some(last) = len.checked_sub(32) else {
-        let (mut lanes, mut bytes) = ([0; 32], [0; 32]);
-        lanes[..len].copy_from_slice(row); // splot-copy-ok: zero-padded chunk of a row under 32 samples
-        let peak = narrow(&lanes, &mut bytes);
-        staged.copy_from_slice(&bytes[..len]); // splot-copy-ok: narrowed chunk into the staged row
-        return peak.reduce_max() <= 255;
-    };
-    let mut peak = u16x16::splat(simd, 0);
-    for chunk in 0..len.div_ceil(32) {
-        let at = (32 * chunk).min(last);
-        let (Some(lanes), Some(out)) = (
-            row.get(at..).and_then(<[u16]>::first_chunk::<32>),
-            staged.get_mut(at..).and_then(<[u8]>::first_chunk_mut::<32>),
-        ) else {
-            return false;
-        };
-        peak = peak.max(narrow(lanes, out));
-    }
-    peak.reduce_max() <= 255
-}
-
 #[inline]
 fn load_ends<T: Copy + Default, const N: usize>(samples: &[T]) -> [T; 16] {
     let mut group = [T::default(); 16];
@@ -406,39 +340,6 @@ pub(crate) fn sum_lanes<S: Simd, T: SummedSample>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Values from 0 to 255 keep their value in both types; a larger one, in
-    /// any lane, is an error for bytes. Nothing past `out` changes.
-    #[test]
-    fn converted_samples_keep_their_value() {
-        let backend = crate::test_backend();
-        for len in [0usize, 1, 15, 16, 31, 32, 33, 64, 97] {
-            let mut row: Vec<u16> = (0..len)
-                .map(|i| [255, 0, (i * 37 % 256) as u16][i % 3])
-                .collect();
-            let (mut bytes, mut words) = (vec![7u8; len + 1], vec![7u16; len + 1]);
-            convert_samples_with(backend, &row, &mut bytes[..len]).unwrap();
-            convert_samples_with(backend, &row, &mut words[..len]).unwrap();
-            assert!(
-                bytes[..len]
-                    .iter()
-                    .zip(&row)
-                    .all(|(&a, &b)| u16::from(a) == b)
-            );
-            assert_eq!((&words[..len], bytes[len], words[len]), (&row[..], 7, 7));
-            assert!(convert_samples_with(backend, &row, &mut bytes).is_err());
-            for at in 0..len {
-                let kept = core::mem::replace(&mut row[at], 256 + at as u16);
-                let failed = convert_samples_with(backend, &row, &mut bytes[..len]);
-                let value = 256 + at as u16;
-                assert!(
-                    matches!(failed, Err(ReconError::SampleValueUnsupportedStorage { value: v, .. }) if v == value),
-                    "{len} samples, {at}: {failed:?}"
-                );
-                row[at] = kept;
-            }
-        }
-    }
 
     #[test]
     #[ignore = "isolated kernel timing"]

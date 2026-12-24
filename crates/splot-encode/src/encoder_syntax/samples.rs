@@ -47,6 +47,8 @@ use splot_decode::codec_shared::tile::block_context::FrameTileCtx;
 use splot_decode::codec_shared::tile_payload::{
     CoeffBlock, GeneralIntraResidualError, TileBlockDecodedState,
 };
+#[cfg(test)]
+use splot_recon::PlaneId;
 use splot_recon::{
     BitDepth, CurrentFrameWorkspace, DecodedFrame, DecodedFrameInfo, OutputIndex, PixelFormat,
     PlaneRect, PlaneSize, ReconSample,
@@ -57,7 +59,6 @@ use super::{EncoderSyntaxError, IntraMode, Result, TransformBlock, rule, tx_log2
 use crate::frame::{ByDepth, by_depth, depth_methods};
 use crate::intrabc::BvSearch;
 use crate::kernels::{BlockDims, kernels};
-use crate::motion_search::{MotionSearch, WholeVector};
 use crate::padded_source::{PaddedSource, Source, ac_energy_loss};
 use crate::rd::Lambda;
 
@@ -121,12 +122,6 @@ impl Samples {
             -> Result<[(u64, u64); 64]>;
         pub(crate) fn luma_line_variances(&self, rect: LumaRect) -> Result<[u64; 2]>;
         pub(crate) fn luma_values(&self, rect: LumaRect, out: &mut Vec<u16>) -> Result<()>;
-        pub(crate) fn open_loop_residual(
-            &mut self,
-            rect: LumaRect,
-            vector: Option<(&MotionSearch, WholeVector)>,
-            out: &mut [i32]
-        ) -> Result<bool>;
 
         pub(crate) fn fast_intra_costs(
             &mut self,
@@ -499,6 +494,25 @@ impl Samples {
         by_depth!(map self, tile => Arc::clone(tile.source.as_ref().unwrap()))
     }
 
+    /// The stored width and height of `plane` in the reconstruction.
+    fn stored(&self, plane: PlaneId) -> Size {
+        let size = by_depth!(self, tile => tile.workspace.plane(plane).unwrap().storage_size());
+        (size.width(), size.height())
+    }
+
+    /// Writes all stored samples of `plane` in the reconstruction.
+    fn write_plane(&mut self, plane: PlaneId, samples: &[u16]) {
+        let (width, height) = self.stored(plane);
+        let whole = PlaneRect::new(0, 0, width, height).unwrap();
+        by_depth!(self, tile => {
+            let samples = samples.iter().map(|&s| ReconSample::try_from_u16(s).unwrap());
+            let samples: Vec<_> = samples.collect();
+            tile.workspace
+                .write_rect_with(tile.backend, plane, whole, &samples, width)
+                .unwrap();
+        });
+    }
+
     /// [`TileSamples::copy`] in words.
     pub(crate) fn copy(&self, tx: &TransformBlock) -> Result<Vec<u16>> {
         by_depth!(self, tile => {
@@ -546,12 +560,41 @@ mod tests {
             .collect()
     }
 
+    /// Samples of `bit_depth` in rows of `width`: 8 random rows after 8 rows
+    /// of only the least and the greatest sample.
+    fn noise(rng: &mut Rng, bit_depth: BitDepth, (width, height): Size) -> Vec<u16> {
+        let max = u64::from(bit_depth.max_sample());
+        let samples = (0..width * height).map(|i| match i / width / 8 % 2 {
+            0 => rng.below(2) * max,
+            _ => rng.below(max + 1),
+        });
+        samples.map(|sample| sample as u16).collect()
+    }
+
+    /// A source of another sample type than the references is an error.
+    #[test]
+    fn a_source_of_another_type_is_refused() {
+        let depths = [BitDepth::Eight, BitDepth::Ten];
+        for (tile_depth, depth) in depths.into_iter().flat_map(|d| depths.map(|e| (d, e))) {
+            let mut tile = tile((64, 64), ChromaFormatIdc::Monochrome, tile_depth);
+            let source = Samples::with_luma(&[1; 64 * 64], 64, depth).source();
+            assert_eq!(tile.set_source(&source).is_ok(), tile_depth == depth);
+        }
+    }
+
     /// Every block operation equals the scalar computation on a copied and
     /// edge-extended block, for each transform size at each place in a frame
     /// whose edge crosses 8x8 blocks.
     #[test]
     fn block_operations_match_extended_copies() {
+        for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+            check_block_operations(bit_depth);
+        }
+    }
+
+    fn check_block_operations(bit_depth: BitDepth) {
         let mut rng = Rng::new(7);
+        let max = i32::from(bit_depth.max_sample());
         for (chroma, idc, (width, height)) in [
             (PixelFormat::Yuv420, ChromaFormatIdc::Yuv420, (76, 70)),
             (PixelFormat::Yuv420, ChromaFormatIdc::Yuv420, (37, 27)),
@@ -564,30 +607,24 @@ mod tests {
             ),
         ] {
             let mut config = Config::new(width, height);
-            (config.chroma, config.bit_depth) = (chroma, BitDepth::Ten);
+            (config.chroma, config.bit_depth) = (chroma, bit_depth);
             let sizes = config.plane_sizes().unwrap();
             let planes: [Vec<u16>; 3] = core::array::from_fn(|p| {
-                let area = sizes.get(p).map_or(0, |size| size.width() * size.height());
-                (0..area).map(|_| rng.below(1024) as u16).collect()
+                let size = sizes
+                    .get(p)
+                    .map_or((0, 0), |size| (size.width(), size.height()));
+                noise(&mut rng, bit_depth, size)
             });
             let frame = SourceFrame::new(&config, 0, planes.clone()).unwrap();
-            let backend = crate::test_simd_backend();
             let (width, height) = (width as usize, height as usize);
-            let mut tile = tile((width, height), idc, config.bit_depth);
+            let mut tile = tile((width, height), idc, bit_depth);
             let padded = Source::new(&frame, chroma, width + 135, height + 135);
             tile.set_source(&padded).unwrap();
-            let mut tile = tile.ten().unwrap();
             for (p, visible) in sizes.iter().enumerate() {
                 let plane = plane_id(p).unwrap();
-                let stored = tile.workspace.plane(plane).unwrap().storage_size();
-                let (width, height) = (stored.width(), stored.height());
-                let frame_recon: Vec<u16> = (0..width * height)
-                    .map(|_| rng.below(1024) as u16)
-                    .collect();
-                let rect = PlaneRect::new(0, 0, width, height).unwrap();
-                tile.workspace
-                    .write_rect_with(backend, plane, rect, &frame_recon, width)
-                    .unwrap();
+                let (width, height) = tile.stored(plane);
+                let frame_recon = noise(&mut rng, bit_depth, (width, height));
+                tile.write_plane(plane, &frame_recon);
                 let shown = (visible.width(), visible.height());
                 for (tx_size, y, x) in (0..25).flat_map(|size| {
                     let rows = (0..height).step_by(4);
@@ -647,7 +684,7 @@ mod tests {
                     let change: Vec<i32> =
                         (0..w * h).map(|_| rng.below(1400) as i32 - 700).collect();
                     let trial: Vec<u16> = (recon.iter().zip(&change))
-                        .map(|(&sample, change)| (i32::from(sample) + change).clamp(0, 1023) as u16)
+                        .map(|(&sample, change)| (i32::from(sample) + change).clamp(0, max) as u16)
                         .collect();
                     assert_eq!(
                         tile.residual_sse(&tx, &change).unwrap(),
@@ -664,7 +701,7 @@ mod tests {
                         if whole { loss } else { 0 },
                         "{tx:?}"
                     );
-                    let hash = |tile: &TileSamples<u16>| {
+                    let hash = |tile: &Samples| {
                         let mut state = DefaultHasher::new();
                         tile.hash_block(&tx, &mut state).unwrap();
                         state.finish()
@@ -673,9 +710,7 @@ mod tests {
                     tile.copy_source(&tx).unwrap();
                     assert_eq!(tile.copy(&tx).unwrap(), source, "{tx:?}");
                     assert_ne!(hash(&tile), before, "{tx:?}");
-                    tile.workspace
-                        .write_rect_with(backend, plane, rect, &frame_recon, width)
-                        .unwrap();
+                    tile.write_plane(plane, &frame_recon);
                     assert_eq!(hash(&tile), before, "{tx:?}");
                 }
             }

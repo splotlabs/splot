@@ -111,11 +111,18 @@ type Pair<E, E2, T, T2> = core::result::Result<ByDepth<(E, E2), (T, T2)>, MixedD
 #[error("samples of different types")]
 pub(crate) struct MixedDepths;
 
-/// The sample type of the reconstruction, the references and the padded source
-/// of video of `bit_depth`.
-pub(crate) const fn sample_type(_bit_depth: BitDepth) -> ByDepth<(), ()> {
-    ByDepth::Ten(())
+/// The sample type of the source, the reconstruction and the references of
+/// video of `bit_depth`.
+pub(crate) const fn sample_type(bit_depth: BitDepth) -> ByDepth<(), ()> {
+    match bit_depth {
+        BitDepth::Eight => ByDepth::Eight(()),
+        BitDepth::Ten => ByDepth::Ten(()),
+    }
 }
+
+/// The [`SourceFrame::views`] in the sample type of the video.
+pub(crate) type SourceViews<'a> =
+    ByDepth<[Option<PlaneSlice<'a, u8>>; 3], [Option<PlaneSlice<'a, u16>>; 3]>;
 
 /// The owned samples of [`SourcePlanes`], each plane packed.
 pub(crate) type PlaneStorage = ByDepth<[Vec<u8>; 3], [Vec<u16>; 3]>;
@@ -173,11 +180,11 @@ impl SourceFrame {
             bit_depth: config.bit_depth,
             sizes,
             plane_count,
-            planes: match config.bit_depth {
-                BitDepth::Eight => PlaneStorage::Eight(
+            planes: match sample_type(config.bit_depth) {
+                ByDepth::Eight(()) => PlaneStorage::Eight(
                     planes.map(|plane| plane.iter().map(|&sample| sample as u8).collect()),
                 ),
-                BitDepth::Ten => PlaneStorage::Ten(planes),
+                ByDepth::Ten(()) => PlaneStorage::Ten(planes),
             },
         })
     }
@@ -249,11 +256,11 @@ impl SourceFrame {
             bit_depth: config.bit_depth,
             sizes,
             plane_count,
-            planes: match config.bit_depth {
-                BitDepth::Eight => {
+            planes: match sample_type(config.bit_depth) {
+                ByDepth::Eight(()) => {
                     PlaneStorage::Eight(pack(planes, active, |sample| sample.to_u16() as u8))
                 }
-                BitDepth::Ten => PlaneStorage::Ten(pack(planes, active, T::to_u16)),
+                ByDepth::Ten(()) => PlaneStorage::Ten(pack(planes, active, T::to_u16)),
             },
         })
     }
@@ -333,6 +340,11 @@ impl SourceFrame {
             let size = self.plane_sizes().get(p)?;
             PlaneSlice::from_contiguous(planes[p].0, size.width(), size.height()).ok()
         })
+    }
+
+    /// The view of each plane the frame has.
+    pub(crate) fn depth_views(&self) -> SourceViews<'_> {
+        by_depth!(map &self.planes, planes => self.views(self.strided(planes)))
     }
 
     /// The frame with `planes`, which have the sizes `sizes` and the bit depth
