@@ -25,6 +25,9 @@
 //! therefore costs the block `D / (e + D)` units, and a quarter of that for each
 //! of two references with close costs, which compound prediction averages. A
 //! block's importance is one unit for itself plus what later blocks pass on.
+//! The moves average to zero over the blocks weighted by `e / (e + D)`, the
+//! share of a block's coefficients that the quantizer leaves: a flat block
+//! costs no bits, so its move must not push up the blocks that do.
 
 use std::collections::BTreeMap;
 
@@ -72,9 +75,18 @@ pub(crate) struct TplFrame {
     pub(crate) min_complexity: u64,
     /// The suggested change to the base qindex.
     pub(crate) qindex_offset: i16,
-    /// `log2(importance)` in Q8 of each block in raster order; empty for a
-    /// frame below the top layer or past [`TplOptions::block_frames`].
-    pub(crate) block_importance: Vec<u16>,
+    /// The [`BlockLog`] of each block in raster order; empty for a frame
+    /// below the top layer or past [`TplOptions::block_frames`].
+    pub(crate) block_importance: Vec<BlockLog>,
+}
+
+/// The importance of a block to later frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct BlockLog {
+    /// `log2(importance)` in Q8.
+    pub(crate) log2: u16,
+    /// Its weight in a mean, at least one.
+    pub(crate) weight: u16,
 }
 
 /// The block importances the encoder hands its frame coder.
@@ -85,7 +97,7 @@ pub(crate) struct BlockImportance {
     /// The `tpl_delta_q` strength in percent.
     pub(crate) strength: u8,
     /// [`TplFrame::block_importance`] by display index.
-    pub(crate) frames: BTreeMap<u64, Vec<u16>>,
+    pub(crate) frames: BTreeMap<u64, Vec<BlockLog>>,
 }
 
 /// The mean squared error, in 1/16 at 8 bits, of a uniform quantizer with the
@@ -242,6 +254,7 @@ fn propagate(
     let floor = covered * u64::from(MIN_BLOCK_COMPLEXITY);
     let mut received = vec![vec![Received::default(); blocks]; plan.len()];
     let mut complexity = vec![0u64; plan.len()];
+    let mut weights = vec![vec![1u16; blocks]; plan.len()];
     for (slot, frame) in plan.iter().enumerate().rev() {
         let display = frame.display_index;
         let Some(intra) = lookahead.intra(display) else {
@@ -270,6 +283,11 @@ fn propagate(
             let [first, second] = best;
             let best_cost = first.map_or(cost, |(_, block)| block.cost);
             complexity[slot] += (u64::from(best_cost) * satd).max(floor);
+            let error = first.map_or_else(
+                || satd_error(u64::from(cost) * satd / covered),
+                |(_, block)| block.error,
+            );
+            weights[slot][index] = coded_weight(error, options.noise);
             let Some((_, block)) = first else {
                 continue;
             };
@@ -341,7 +359,11 @@ fn propagate(
                 block_importance: if node_idx < options.block_frames && frame.layer == 0 {
                     received[node_idx]
                         .iter()
-                        .map(|r| log2_ratio((ONE + r.noise) >> 8))
+                        .zip(&weights[node_idx])
+                        .map(|(r, &weight)| BlockLog {
+                            log2: log2_ratio((ONE + r.noise) >> 8),
+                            weight,
+                        })
                         .collect()
                 } else {
                     Vec::new()
@@ -439,6 +461,19 @@ fn noise_share(received: u64, noise: u32, error: u32) -> u64 {
     (ONE + received) * noise / (u64::from(error) + noise).max(1)
 }
 
+/// The mean squared error, in 1/16, of a residual whose 8x8 Hadamard SATD is
+/// `satd`: about 410 deviations for white noise.
+fn satd_error(satd: u64) -> u32 {
+    u32::try_from(satd * satd * 16 / (410 * 410)).unwrap_or(u32::MAX)
+}
+
+/// One plus the share, in 1/256, of a residual of mean squared `error` that a
+/// quantizer of `noise` codes.
+fn coded_weight(error: u32, noise: u32) -> u16 {
+    let (error, noise) = (u64::from(error), u64::from(noise));
+    1 + (error * 256 / (error + noise).max(1)) as u16
+}
+
 /// `log2` in Q8 of a `ratio` in Q8 of at least one.
 fn log2_ratio(ratio_q8: u64) -> u16 {
     (log2_q8(u32::try_from(ratio_q8).unwrap_or(u32::MAX)) - (8 << 8)) as u16
@@ -447,43 +482,36 @@ fn log2_ratio(ratio_q8: u64) -> u16 {
 /// The `(qindex offset, lambda log2 Q8)` of each superblock of a
 /// `(sb_cols, sb_rows)` grid of `sb_luma` samples from the
 /// [`TplFrame::block_importance`] `logs` of the `(cols, rows)` grid of
-/// `block_luma` blocks. A superblock moves by the mean of its blocks less the
-/// mean over the superblocks, so that the frame keeps its `lambda` on average,
+/// `block_luma` blocks. A superblock moves by the weighted mean of its blocks
+/// less that of the frame, so that the frame keeps its `lambda` on average,
 /// scaled by `strength` percent and bounded at [`MAX_SUPERBLOCK_MOVE`].
 pub(crate) fn superblock_quant(
-    logs: &[u16],
+    logs: &[BlockLog],
     (cols, rows, block_luma): (usize, usize, usize),
     (sb_cols, sb_rows, sb_luma): (usize, usize, usize),
     strength: u8,
 ) -> Vec<(i16, i16)> {
     const MAX_LOG2: i32 = MAX_SUPERBLOCK_MOVE * 256 / QINDEX_PER_IMPORTANCE_OCTAVE as i32;
     let per_sb = (sb_luma / block_luma).max(1);
-    let means: Vec<Option<i32>> = (0..sb_rows * sb_cols)
+    let mean = |(sum, weight): (i64, i64)| (sum / weight.max(1)) as i32;
+    let add = |a: (i64, i64), b: (i64, i64)| (a.0 + b.0, a.1 + b.1);
+    let sums: Vec<(i64, i64)> = (0..sb_rows * sb_cols)
         .map(|index| {
             let (row, col) = (index / sb_cols * per_sb, index % sb_cols * per_sb);
-            let blocks = (row..(row + per_sb).min(rows))
-                .flat_map(|r| (col..(col + per_sb).min(cols)).map(move |c| r * cols + c));
-            mean(
-                blocks
-                    .filter_map(|i| logs.get(i))
-                    .map(|&log| i32::from(log)),
-            )
+            (row..(row + per_sb).min(rows))
+                .flat_map(|r| (col..(col + per_sb).min(cols)).map(move |c| r * cols + c))
+                .filter_map(|i| logs.get(i))
+                .map(|b| (i64::from(b.log2) * i64::from(b.weight), i64::from(b.weight)))
+                .fold((0, 0), add)
         })
         .collect();
-    let frame = mean(means.iter().flatten().copied()).unwrap_or(0);
-    means
-        .into_iter()
-        .map(|log| {
-            let above = log.map_or(0, |log| log - frame);
+    let frame = mean(sums.iter().copied().fold((0, 0), add));
+    sums.into_iter()
+        .map(|sum| {
+            let above = if sum.1 == 0 { 0 } else { mean(sum) - frame };
             quant_of((-above * i32::from(strength) / 100).clamp(-MAX_LOG2, MAX_LOG2))
         })
         .collect()
-}
-
-/// The mean of `values`, `None` when there are none.
-fn mean(values: impl Iterator<Item = i32>) -> Option<i32> {
-    let (sum, count) = values.fold((0, 0), |(sum, count), value| (sum + value, count + 1));
-    (count > 0).then(|| sum / count)
 }
 
 /// The `(qindex offset, lambda log2 Q8)` of a superblock whose lambda moves
@@ -781,14 +809,24 @@ mod tests {
     /// zero, follow the strength and stay in bounds.
     #[test]
     fn superblocks_follow_the_importance_of_their_blocks() {
+        let quant = |logs: [u16; 6], weights: [u16; 6], strength| {
+            let logs: Vec<BlockLog> = logs
+                .into_iter()
+                .zip(weights)
+                .map(|(log2, weight)| BlockLog { log2, weight })
+                .collect();
+            superblock_quant(&logs, (3, 2, 16), (2, 1, 32), strength)
+        };
+        let (logs, even) = ([768, 0, 256, 256, 0, 256], [1, 1, 2, 1, 1, 2]);
+        assert_eq!(quant(logs, even, 100), [(0, 0); 2]);
         let logs = [768, 0, 0, 256, 0, 0];
-        let quant =
-            |logs: &[u16], strength| superblock_quant(logs, (3, 2, 16), (2, 1, 32), strength);
-        assert_eq!(quant(&logs, 100), [(-6, -128), (6, 128)]);
-        assert_eq!(quant(&logs, 50), [(-3, -64), (3, 64)]);
-        assert_eq!(quant(&logs, 0), [(0, 0); 2]);
-        let far = quant(&[4096, 4096, 0, 4096, 4096, 0], 100);
+        assert_eq!(quant(logs, even, 100), [(-6, -128), (6, 128)]);
+        assert_eq!(quant(logs, even, 50), [(-3, -64), (3, 64)]);
+        assert_eq!(quant(logs, even, 0), [(0, 0); 2]);
+        let far = quant([4096, 4096, 0, 4096, 4096, 0], even, 100);
         assert_eq!(far, [(-16, -341), (16, 341)]);
+        let flat = quant(logs, [1, 1, 62, 1, 1, 62], 100);
+        assert_eq!(flat, [(-12, -248), (0, 8)]);
         assert_eq!(superblock_quant(&[], (0, 0, 16), (1, 1, 64), 100), [(0, 0)]);
     }
 
@@ -881,7 +919,10 @@ mod tests {
             };
             let model = analyze(&mut lookahead, &plan, None, options);
             assert!(model[2].block_importance.is_empty());
-            [0, 1].map(|i| model[i].block_importance.clone())
+            [0, 1].map(|i| {
+                let blocks = &model[i].block_importance;
+                blocks.iter().map(|block| block.log2).collect::<Vec<_>>()
+            })
         };
         let log = |units| vec![log2_ratio(units >> 8); 16];
         assert_eq!(logs(100), [log(ONE * 5 / 2), log(ONE * 5 / 4)]);

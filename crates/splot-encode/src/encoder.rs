@@ -292,7 +292,7 @@ pub struct Encoder {
     /// The planned frames of the current lookahead window.
     window: Vec<FramePlanInfo>,
     /// The [`tpl::BlockImportance::frames`] of the planned frames.
-    block_importance: BTreeMap<u64, Vec<u16>>,
+    block_importance: BTreeMap<u64, Vec<tpl::BlockLog>>,
     /// The global motion models of the planned frames.
     global_models: crate::global_motion::GlobalModels,
     /// The [`Lookahead::steady_frames`] of the planned frames.

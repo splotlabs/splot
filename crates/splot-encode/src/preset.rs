@@ -2210,7 +2210,7 @@ preset_table! {
         "Pyramid layers below the base that later frames may reference. Use 255 for every layer."
         reference_layers:      [  255,     2,     2,     2,     2,     2,     2,     2,     2,     2,     1],
         "Block-level temporal model strength, in percent." [0, 200]
-        tpl_delta_q:           [  100,   100,   100,   100,   100,   100,   100,   100,   100,   100,   100],
+        tpl_delta_q:           [   60,    60,    60,    60,    60,    60,    60,    60,    60,    60,    60],
         "Adaptive mini-GOP sizing, DPB multi-ref TPL, and pyramid QP level (0 off, 1 dynamic GOP + DPB TPL, 2 + pyramid QP)." [0, 2]
         tpl_pyramid:           [    0,     2,     2,     2,     2,     2,     2,     2,     1,     0,     0],
         "Strength of variance-based adaptive quantization, in percent." [0, 200]

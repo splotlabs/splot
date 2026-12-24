@@ -367,8 +367,9 @@ fn offsets_that_snap_to_zero_code_no_delta_q() {
     let mut coder = IntraFrameCoder::new(&config).unwrap();
     let plan = crate::gop::plan(1, config.keyint);
     let (cols, rows) = (13, 9);
-    let mut logs = vec![0; cols * rows];
-    logs[0] = 2560;
+    let block = |log2| crate::tpl::BlockLog { log2, weight: 1 };
+    let mut logs = vec![block(0); cols * rows];
+    logs[0] = block(2560);
     let grid = (cols, rows, 16);
     let (mut empty, mut coded) = (false, false);
     for strength in 1..=100 {
@@ -554,10 +555,11 @@ fn sub_half_step_offsets_snap_lambda_to_zero_under_step_two() {
     let mut coder = IntraFrameCoder::new(&config).unwrap();
     let plan = crate::gop::plan(1, config.keyint);
     let grid = (12, 4, 16);
-    let mut logs = vec![150; grid.0 * grid.1];
+    let block = |log2| crate::tpl::BlockLog { log2, weight: 1 };
+    let mut logs = vec![block(150); grid.0 * grid.1];
     for r in 0..4 {
         for c in 0..4 {
-            logs[r * grid.0 + c] = 250;
+            logs[r * grid.0 + c] = block(250);
         }
     }
     coder.set_block_importance(crate::tpl::BlockImportance {
