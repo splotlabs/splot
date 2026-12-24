@@ -352,7 +352,6 @@ impl ResidualCoder for RandomLevels {
         &mut self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
-        _: &[u16],
         tx_types: &[TxType],
     ) -> Result<TransformDecision> {
         let coded = &self.coverage.coded;
@@ -414,7 +413,6 @@ impl ResidualCoder for RandomLevels {
         &mut self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
-        _: &[u16],
     ) -> Result<TransformDecision> {
         self.coverage.recodes += usize::from(tx.plane == 0);
         let mut levels = random_levels(&mut self.rng, tx.tx_size, self.max_level);
@@ -434,12 +432,8 @@ impl ResidualCoder for RandomLevels {
         &mut self,
         syntax: &mut IntraTileSyntax,
         [u, v]: [&TransformBlock; 2],
-        [u_prediction, v_prediction]: [&[u16]; 2],
     ) -> Result<[TransformDecision; 2]> {
-        let mut decisions = [
-            self.code(syntax, u, u_prediction)?,
-            self.code(syntax, v, v_prediction)?,
-        ];
+        let mut decisions = [self.code(syntax, u)?, self.code(syntax, v)?];
         if syntax.cctx_coded(u, 2) && u.tx_type == v.tx_type {
             let cctx = self.rng.below(7) as u8;
             let scan = coefficient_scan(u)?;
@@ -1081,10 +1075,7 @@ fn cctx_rejects_mismatched_pairs_before_reconstruction() {
         ));
     }
     let partner = blocks[v];
-    let (lw, lh) = crate::encoder_syntax::tx_log2(coded.tx_size).unwrap();
-    let pred = vec![128; 1 << (lw + lh)];
-    let reconstruct =
-        |v: &TransformBlock| syntax.cctx_reconstruction([&coded, v], [&pred; 2], [&levels; 2]);
+    let reconstruct = |v: &TransformBlock| syntax.cctx_residuals([&coded, v], [&levels; 2]);
     for bad in [
         coded,
         TransformBlock {

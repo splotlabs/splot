@@ -109,11 +109,12 @@ pub(crate) fn tip_satd(
         return Ok(None);
     };
     let mut sum = 0;
-    for (tx, samples) in &blocks {
+    for tx in &blocks {
         let Some(units) = &mut units else {
-            sum += coder.source.satd(tx, samples)?;
+            sum += syntax.samples.block_satd(tx)?;
             continue;
         };
+        let samples = syntax.samples.copy(tx)?;
         let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
         let (source, stride) = coder.source.at(tx);
         for y in (0..1 << log2_h).step_by(8) {

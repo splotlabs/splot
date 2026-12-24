@@ -10,7 +10,7 @@ use super::{
     tx_log2,
 };
 use splot_decode::codec_shared::tile_payload::cdf::TileCdfSelector;
-use splot_decode::codec_shared::tile_payload::general_intra_residual::cctx::reconstruct_cctx_pair_with;
+use splot_decode::codec_shared::tile_payload::general_intra_residual::cctx::cctx_pair_residuals_with;
 use splot_decode::codec_shared::tile_payload::general_intra_residual::{
     CoeffBlock, LumaCoeffBlock, TransformTool, is_cctx_geometry_allowed,
 };
@@ -59,20 +59,18 @@ impl IntraTileSyntax {
         put(self.tile_row(TileCdfSelector::CctxType)?, tx.cctx.into())
     }
 
-    /// The reconstruction of chroma blocks `u` (with its `cctx`) and `v` of one
-    /// position over their row-major `predictions`, coded as `levels`, with the
-    /// decoder's dequantization, inverse cross-chroma transform and inverse
-    /// transform.
+    /// The row-major residuals of chroma blocks `u` (with its `cctx`) and `v` of
+    /// one position coded as `levels`, with the decoder's dequantization,
+    /// inverse cross-chroma transform and inverse transform.
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError`] for a `cctx` of `0` or blocks the decoder
     /// cannot pair.
-    pub fn cctx_reconstruction(
+    pub fn cctx_residuals(
         &self,
         [u, v]: [&TransformBlock; 2],
-        predictions: [&[u16]; 2],
         levels: [&[i32]; 2],
-    ) -> Result<[Vec<u16>; 2]> {
+    ) -> Result<[Vec<i32>; 2]> {
         check_cctx_pair(u, v)?;
         let block = |tx: &TransformBlock, levels: &[i32], tool| -> Result<LumaCoeffBlock> {
             let nonzero = levels
@@ -91,13 +89,12 @@ impl IntraTileSyntax {
         let u_block = block(u, levels[0], TransformTool::Cctx(u.cctx))?;
         let v_block = block(v, levels[1], TransformTool::None)?;
         let _quant = self.tools.quant_scopes(usize::from(self.leaf_segment()));
-        reconstruct_cctx_pair_with(
+        cctx_pair_residuals_with(
             self.backend,
             [
                 CoeffBlock::new(&u_block, levels[0]).map_err(rule("CCTX block"))?,
                 CoeffBlock::new(&v_block, levels[1]).map_err(rule("CCTX block"))?,
             ],
-            predictions,
             self.tools.qindex,
             tx_log2(u.tx_size)?,
             u.cctx.into(),

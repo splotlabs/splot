@@ -444,7 +444,9 @@ fn stage_results<T: CodecSample>(
     };
     let mut frames = vec![coded, unrestored, restored, full];
     frames.push(merge_tiles(core, &frames[..2]).unwrap());
-    results.frames = frames.iter().map(crate::frame::visible_planes).collect();
+    results.frames = (frames.iter().map(crate::frame::visible_planes))
+        .map(|planes| planes.map(|plane| plane.into_iter().map(ReconSample::to_u16).collect()))
+        .collect();
     results
 }
 

@@ -136,7 +136,7 @@ pub use general_intra_residual::{
 #[cfg(feature = "block-evidence")]
 pub(crate) use general_intra_residual::{CoefficientCoding, evidence_dequant_params};
 #[cfg(test)]
-pub(crate) use general_intra_residual::{reconstruct_cctx_pair_with, tx_size_from_dimensions};
+pub(crate) use general_intra_residual::{cctx_pair_residuals_with, tx_size_from_dimensions};
 #[cfg(test)]
 pub(crate) use input::plan_derived_tile_payload_boundary;
 pub(crate) use input::{
