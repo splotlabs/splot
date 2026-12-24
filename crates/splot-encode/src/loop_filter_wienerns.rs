@@ -34,7 +34,7 @@ use super::{Search, coding};
 use crate::error::{Error, Result};
 use crate::intra_frame::map_tiles;
 use crate::kernels::wiener::{LumaAccumulator, WienerStats};
-use crate::preset::PresetParams;
+use crate::preset::{FrameKind, PresetParams};
 use crate::rd::{Bits, symbol_cost};
 use crate::tile_writer::filters::lr_unit_symbols;
 
@@ -148,6 +148,15 @@ type Options = Vec<Vec<(Option<LrUnitType>, i64)>>;
 type StatsInput<'a> = (&'a FilterFrames<'a>, Option<&'a WorkerPool>);
 
 impl Search<'_> {
+    /// Whether `fast_filter_search` 1 fits no Wiener-NS filter to this inter
+    /// frame: at most half of its 64x64 units have a coded block.
+    fn few_coded_units(&self) -> bool {
+        let units = self.recorder.single_set_cdef_indices(false);
+        self.fast_level == 1
+            && self.kind != FrameKind::Key
+            && units.iter().flatten().count() * 2 <= units.len()
+    }
+
     /// The luma PC-Wiener units that lower the SSE of the CDEF and CCSO output
     /// with the loop restoration of `params`.
     #[inline(never)]
@@ -242,12 +251,9 @@ impl Search<'_> {
             params: *pc,
             lr_on: BTreeMap::new(),
         };
-        let mut consider = |choice: Choice| -> bool {
+        let mut consider = |choice: Choice| {
             if choice.cost < best.cost {
                 best = choice;
-                true
-            } else {
-                false
             }
         };
         let mut cdf_cache = LrCdfCache::default();
@@ -273,72 +279,57 @@ impl Search<'_> {
             }),
             ..*pc
         };
-        let mut try_bank =
-            |rst_ref_pic_idx, bank: WienerNsFrameFilterBank| -> Result<(Vec<bool>, Option<u64>)> {
-                let wns_delta = deltas(
-                    &wiener(rst_ref_pic_idx, bank, !pc_off),
+        let mut try_bank = |rst_ref_pic_idx, bank: WienerNsFrameFilterBank| -> Result<Vec<bool>> {
+            let wns_delta = deltas(
+                &wiener(rst_ref_pic_idx, bank, !pc_off),
+                &units,
+                0,
+                LrUnitType::WienerNs,
+            )?;
+            let mut taken = None;
+            for switchable in [true, false] {
+                if switchable && pc_off {
+                    continue;
+                }
+                let params = wiener(rst_ref_pic_idx, bank, switchable);
+                let kinds: &[(LrUnitType, &[i64])] = if switchable {
+                    &[
+                        (LrUnitType::PcWiener, &pc_delta),
+                        (LrUnitType::WienerNs, &wns_delta),
+                    ]
+                } else {
+                    &[(LrUnitType::WienerNs, &wns_delta)]
+                };
+                let options = luma_options(kinds);
+                let (cost, lr_on) = self.decide(
+                    &self.header(&params)?,
                     &units,
-                    0,
-                    LrUnitType::WienerNs,
+                    &options,
+                    off_bits,
+                    &mut cdf_cache,
                 )?;
-                let mut taken = None;
-                let mut best_gain = None;
-                for switchable in [true, false] {
-                    if switchable && pc_off {
-                        continue;
-                    }
-                    let params = wiener(rst_ref_pic_idx, bank, switchable);
-                    let kinds: &[(LrUnitType, &[i64])] = if switchable {
-                        &[
-                            (LrUnitType::PcWiener, &pc_delta),
-                            (LrUnitType::WienerNs, &wns_delta),
-                        ]
-                    } else {
-                        &[(LrUnitType::WienerNs, &wns_delta)]
-                    };
-                    let options = luma_options(kinds);
-                    let (cost, lr_on) = self.decide(
-                        &self.header(&params)?,
-                        &units,
-                        &options,
-                        off_bits,
-                        &mut cdf_cache,
-                    )?;
-                    let gain = (self.fast_level == 1 && rst_ref_pic_idx.is_some()).then(|| {
-                        let pc_slice: &[i64] = if switchable { &pc_delta } else { &[] };
-                        wiener_ns_sse_gain(&units, &lr_on, pc_slice, &wns_delta)
-                    });
-                    if taken.is_none() {
-                        taken = Some(
-                            units
-                                .coded
-                                .iter()
-                                .map(|(_, unit)| lr_on.get(unit) == Some(&LrUnitType::WienerNs))
-                                .collect(),
-                        );
-                    }
-                    if consider(Choice {
-                        cost,
-                        params,
-                        lr_on,
-                    }) {
-                        best_gain = gain;
-                    }
+                if taken.is_none() {
+                    taken = Some(
+                        units
+                            .coded
+                            .iter()
+                            .map(|(_, unit)| lr_on.get(unit) == Some(&LrUnitType::WienerNs))
+                            .collect(),
+                    );
                 }
-                Ok((taken.unwrap_or_default(), best_gain))
-            };
-        if !filter.lr_wiener_nonsep_disabled {
-            let mut skip_luma_fit = self.fast_level >= 2;
-            if let Some(index) = self.temporal_bank(&core, 0) {
-                let (_, temporal_gain) = try_bank(Some(index), empty_bank())?;
-                if self.fast_level == 1
-                    && let Some(gain) = temporal_gain
-                    && temporal_luma_enough(&units, &off_sse, gain)
-                {
-                    skip_luma_fit = true;
-                }
+                consider(Choice {
+                    cost,
+                    params,
+                    lr_on,
+                });
             }
-            if !skip_luma_fit {
+            Ok(taken.unwrap_or_default())
+        };
+        if !filter.lr_wiener_nonsep_disabled {
+            if let Some(index) = self.temporal_bank(&core, 0) {
+                try_bank(Some(index), empty_bank())?;
+            }
+            if self.fast_level < 2 && !self.few_coded_units() {
                 #[cfg(test)]
                 super::record_trial(self.trial_counts.as_ref(), |c| &c.wiener_fits);
                 let counts: Vec<u8> = DECODE_NUM_FILTER_CLASSES
@@ -381,7 +372,7 @@ impl Search<'_> {
                     let Some((_, bank)) = pick else {
                         break;
                     };
-                    let next_taken = try_bank(None, bank)?.0;
+                    let next_taken = try_bank(None, bank)?;
                     if next_taken == taken || !next_taken.contains(&true) {
                         break;
                     }
@@ -404,6 +395,9 @@ impl Search<'_> {
         let filter = self.seq.filter;
         if preset.wiener_ns_chroma == 0 || filter.lr_uv_wiener_nonsep_disabled || !self.has_chroma()
         {
+            return Ok(best);
+        }
+        if self.few_coded_units() || (self.fast_level == 1 && self.kind == FrameKind::Leaf) {
             return Ok(best);
         }
         let core = self.header(&best.params)?;
@@ -514,7 +508,7 @@ impl Search<'_> {
         let mut stats_cache: Option<[Vec<WienerStats>; 2]> = None;
         for plane in 1..3 {
             let mut before: Option<Vec<u64>> = None;
-            let mut try_bank = |rst_ref_pic_idx, bank| -> Result<(Vec<bool>, bool)> {
+            let mut try_bank = |rst_ref_pic_idx, bank| -> Result<Vec<bool>> {
                 let mut params = current.params;
                 params.lr_chroma_wiener_ns[plane - 1] = Some(choice(rst_ref_pic_idx, &bank));
                 let core = self.header(&params)?;
@@ -541,30 +535,20 @@ impl Search<'_> {
                     .filter(|(_, unit)| unit.plane == plane)
                     .map(|(_, unit)| lr_on.contains_key(unit))
                     .collect();
-                let skip = if value < cost {
-                    let enough = self.fast_level == 1
-                        && rst_ref_pic_idx.is_some()
-                        && temporal_chroma_enough(&units, plane, &lr_on, before, &on);
+                if value < cost {
                     cost = value;
                     current = Choice {
                         cost,
                         params,
                         lr_on,
                     };
-                    enough
-                } else {
-                    false
-                };
-                Ok((taken, skip))
-            };
-            let mut skip_fit = self.fast_level >= 2;
-            if let Some(index) = self.temporal_bank(&self.header(&base_params)?, plane) {
-                let (_, enough) = try_bank(Some(index), empty_bank())?;
-                if enough {
-                    skip_fit = true;
                 }
+                Ok(taken)
+            };
+            if let Some(index) = self.temporal_bank(&self.header(&base_params)?, plane) {
+                try_bank(Some(index), empty_bank())?;
             }
-            if skip_fit {
+            if self.fast_level >= 2 {
                 continue;
             }
             let all_stats = if let Some(stats) = stats_cache.as_ref() {
@@ -580,7 +564,7 @@ impl Search<'_> {
                 let Some((_, bank)) = self.fit(&sum_taken(stats, &taken), plane)? else {
                     break;
                 };
-                let next_taken = try_bank(None, bank)?.0;
+                let next_taken = try_bank(None, bank)?;
                 if next_taken == taken || !next_taken.contains(&true) {
                     break;
                 }
@@ -926,68 +910,6 @@ const fn choice(rst_ref_pic_idx: Option<u8>, bank: &WienerNsFrameFilterBank) -> 
 /// the luma unit layout a codable frame type before any bank is fitted.
 pub(super) fn luma_probe() -> Result<FrameWienerNs> {
     Ok(choice(None, &one_class_bank(0, false, &[0; LUMA_COEFFS])?))
-}
-
-/// Whether `sse_gain` improves `base_sse` by at least 2%.
-pub(super) const fn temporal_sse_enough(sse_gain: u64, base_sse: u64) -> bool {
-    base_sse > 0 && (sse_gain as u128) * 50 >= (base_sse as u128)
-}
-
-/// Net SSE reduction over luma units selected by a restoration candidate.
-#[cold]
-#[inline(never)]
-fn wiener_ns_sse_gain(
-    units: &Units,
-    lr_on: &BTreeMap<LrUnit, LrUnitType>,
-    pc_delta: &[i64],
-    wns_delta: &[i64],
-) -> u64 {
-    let mut gain = 0i64;
-    for (index, &(_, unit)) in units.coded.iter().enumerate() {
-        match lr_on.get(&unit) {
-            Some(LrUnitType::WienerNs) => gain -= wns_delta[index],
-            Some(LrUnitType::PcWiener) if !pc_delta.is_empty() => gain -= pc_delta[index],
-            _ => {}
-        }
-    }
-    gain.max(0) as u64
-}
-
-/// Whether a temporal luma Wiener-NS bank's `gain` improves luma SSE by `>= 2%`.
-#[cold]
-#[inline(never)]
-fn temporal_luma_enough(units: &Units, off_sse: &[u64], gain: u64) -> bool {
-    let off_luma_sse: u64 = units
-        .coded
-        .iter()
-        .zip(off_sse)
-        .filter(|((_, unit), _)| unit.plane == 0)
-        .map(|(_, &sse)| sse)
-        .sum();
-    temporal_sse_enough(gain, off_luma_sse)
-}
-
-/// Whether a temporal chroma Wiener-NS bank improves `plane` SSE by `>= 2%`.
-#[cold]
-#[inline(never)]
-fn temporal_chroma_enough(
-    units: &Units,
-    plane: usize,
-    lr_on: &BTreeMap<LrUnit, LrUnitType>,
-    before: &[u64],
-    on: &[u64],
-) -> bool {
-    let mut gain = 0i64;
-    let mut base_sse = 0u64;
-    for (index, (_, unit)) in units.coded.iter().enumerate() {
-        if unit.plane == plane {
-            base_sse += before[index];
-            if lr_on.contains_key(unit) {
-                gain += before[index] as i64 - on[index] as i64;
-            }
-        }
-    }
-    temporal_sse_enough(gain.max(0) as u64, base_sse)
 }
 
 /// A bank without classes.
