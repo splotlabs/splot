@@ -7,10 +7,7 @@ use core::arch::aarch64::*;
 
 use fearless_simd::Neon;
 
-use super::{
-    Add, COL8, COL16, COL32, EVEN16, EVEN32, Half, Lanes, ODD16C, ODD32C, Pass, get16, lanes,
-    narrow,
-};
+use super::{Add, COL8, COL16, COL32, Half, Lanes, ODD16C, ODD32C, Pass, get16, lanes, narrow};
 
 pub(super) struct Columns<'a, A> {
     pub(super) rows: &'a Half,
@@ -235,8 +232,8 @@ pub(super) fn col_pass(t: Neon, pass: Pass, cols: &mut Columns<'_, impl Add>) {
         Pass::Sixteen(k) => col_matrix(t, k, cols),
         Pass::Dct(8) => col_dct::<8, 4, 1>(t, &COL8, cols),
         Pass::Dct(16) if cols.w == 4 => col_dct::<16, 8, 2>(t, &COL16, cols),
-        Pass::Dct(16) => col_dct2::<16, 4, 1, 2>(t, (&EVEN16, &ODD16C), cols),
+        Pass::Dct(16) => col_dct2::<16, 4, 1, 2>(t, (&COL8, &ODD16C), cols),
         Pass::Dct(_) if cols.w == 4 => col_dct::<32, 16, 4>(t, &COL32, cols),
-        Pass::Dct(_) => col_dct2::<32, 8, 2, 4>(t, (&EVEN32, &ODD32C), cols),
+        Pass::Dct(_) => col_dct2::<32, 8, 2, 4>(t, (&COL16, &ODD32C), cols),
     }
 }

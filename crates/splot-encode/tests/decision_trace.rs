@@ -16,7 +16,7 @@ use splot_decode::block_evidence::{
 use splot_decode::{DataProps, Decoder, DecoderSettings, SendStatus};
 use splot_encode::trace::{
     BlockEvidenceId, CommittedData, FrameAttempt, FrameOutcome, LeafPrediction, ModeOutcome,
-    ModeStage, Partition, PartitionOutcome, PartitionPruning, TrialCost,
+    ModeStage, ModeTrial, Partition, PartitionOutcome, PartitionPruning, TrialCost,
 };
 use splot_encode::{
     BitDepth, Config, DecisionEvent, DecisionKind, DecisionTrace, DecisionTraceRequest,
@@ -357,6 +357,95 @@ fn mode_trials_keep_their_stage_and_what_the_search_did_with_them() {
         assert!(block.coded.x() < 16 && block.coded.y() < 16, "{block:?}");
     }
     assert_eq!(outcomes.len(), 4);
+}
+
+/// A page of two-level noise, whose right half repeats the left half with one
+/// luma step in three of each four 8x8 blocks.
+fn repeated_page(config: &Config) -> SourceFrame {
+    let sizes = config.plane_sizes().unwrap();
+    let half = sizes[0].width() / 2;
+    let luma = |at: usize| {
+        let (x, y) = (at % (2 * half), at / (2 * half));
+        let hash = ((y * half + x % half) as u32).wrapping_mul(0x9E37_79B1);
+        let hash = (hash ^ hash >> 15).wrapping_mul(0x85EB_CA77);
+        let changed = x >= half && (x & 8 | y & 8) != 0 && x % 8 == 3 && y % 8 == 5;
+        let level: u16 = if hash >> 30 == 0 { 40 } else { 220 };
+        if changed { 130 } else { level }
+    };
+    let planes = [0, 1, 2].map(|plane| {
+        let count = sizes[plane].width() * sizes[plane].height();
+        let sample = |at| if plane == 0 { luma(at) } else { 128 };
+        (0..count).map(sample).collect()
+    });
+    SourceFrame::new(config, 0, planes).unwrap()
+}
+
+/// A copy near the palette or FSC leaf that wins the deadzone trials gets a
+/// full trial, which it can win; a copy above three times the cost gets none.
+#[test]
+fn a_full_trial_decides_between_a_copy_and_a_near_palette() {
+    let mut config = config(128, 64, BitDepth::Eight);
+    config.preset = Preset::new(6).unwrap();
+    config.preset_overrides.clear();
+    let mut encoder = Encoder::new(config.clone()).unwrap();
+    encoder.start_decision_trace(everything(0..1));
+    encoder.send_frame(repeated_page(&config)).unwrap();
+    encoder.flush().unwrap();
+    while encoder.receive_packet().unwrap().is_some() {}
+    let trace = encoder.take_decision_trace().unwrap();
+    let trials: Vec<_> = trace
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            DecisionEvent::Mode(trial) => Some(trial),
+            _ => None,
+        })
+        .collect();
+    let copy = |trial: &ModeTrial| {
+        matches!(
+            trial.candidate.prediction,
+            LeafPrediction::IntraBlockCopy(_)
+        )
+    };
+    let identity = |trial: &ModeTrial| {
+        matches!(trial.candidate.prediction, LeafPrediction::Intra { modes, .. }
+            if modes.fsc || modes.palette.is_some())
+    };
+    let advanced = |trial: &ModeTrial| trial.outcome == Some(ModeOutcome::Advanced);
+    let groups: Vec<_> = trials
+        .chunk_by(|a, b| {
+            (a.block, a.planes, a.stage, advanced(a)) == (b.block, b.planes, b.stage, advanced(b))
+        })
+        .collect();
+    let cheapest = |group: &[&ModeTrial]| **group.iter().min_by_key(|t| t.cost.cost).unwrap();
+    let (mut near, mut far, mut won) = (0, 0, 0);
+    for (at, group) in groups.iter().enumerate() {
+        let copies = group.iter().filter(|trial| copy(trial));
+        let best = cheapest(group);
+        let Some(copy_cost) = copies.map(|trial| trial.cost.cost).min() else {
+            continue;
+        };
+        if best.stage != ModeStage::Deadzone || !identity(&best) {
+            assert!(!advanced(&best));
+            continue;
+        }
+        assert_eq!(advanced(&best), copy_cost <= 3 * best.cost.cost);
+        if !advanced(&best) {
+            far += 1;
+            continue;
+        }
+        near += 1;
+        let full = groups[at + 1];
+        assert_eq!(full.len(), group.len());
+        for (full, ranked) in full.iter().zip(*group) {
+            assert_eq!(full.stage, ModeStage::Full);
+            assert_eq!(full.candidate, ranked.candidate);
+        }
+        let selected = cheapest(full);
+        assert_eq!(selected.outcome, Some(ModeOutcome::Selected));
+        won += usize::from(copy(&selected));
+    }
+    assert!(far > 0 && won > 0 && won < near, "{far} {won} {near}");
 }
 
 #[test]

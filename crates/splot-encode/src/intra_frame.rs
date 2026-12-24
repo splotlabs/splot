@@ -302,7 +302,7 @@ impl IntraFrameCoder {
 
     /// A coder of `config` with the search limits of `preset`.
     #[cfg(test)]
-    fn with_preset(config: &Config, preset: &PresetParams) -> Result<Self> {
+    pub(crate) fn with_preset(config: &Config, preset: &PresetParams) -> Result<Self> {
         Self::from_preset(config, preset, worker_pool(config)?, 0)
     }
 
@@ -508,7 +508,7 @@ impl FrameCoder for IntraFrameCoder {
     }
 
     fn start_wave(&mut self, first: &GopFrame) -> Result<()> {
-        if !first.leading {
+        if !first.leading && first.opens_temporal_unit {
             self.state
                 .references
                 .end_leading_frames()

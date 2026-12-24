@@ -527,16 +527,9 @@ fn implicit_output_streams_decode_in_display_order() {
     pts.sort_unstable();
     assert_eq!(pts, (0..11).collect::<Vec<_>>());
     assert!(packets.iter().all(|packet| packet.stats.len() == 1));
-    let units: Vec<u8> = packets
-        .iter()
-        .flat_map(|packet| packet.data.clone())
-        .collect();
+    let units = stream_bytes(&packets);
     assert_same_samples(&decode(&units), &expected, "implicit output");
-    let other: Vec<u8> = implicit_output_stream(11, 2)
-        .1
-        .iter()
-        .flat_map(|packet| packet.data.clone())
-        .collect();
+    let other = stream_bytes(&implicit_output_stream(11, 2).1);
     assert!(other == units, "2 threads");
 }
 
@@ -591,7 +584,7 @@ const OPEN_LOOP_CASES: [(PixelFormat, BitDepth, bool, bool); 4] = [
     (PixelFormat::Yuv420, BitDepth::Eight, false, false),
 ];
 
-/// 26 panning frames at preset 6 (mini-GOPs of 8) with a key frame every 12
+/// 26 panning frames at preset 9 with a key frame every 12
 /// frames and `open_loop_key = 1` in `mode`, with noise and film grain when
 /// `grain`: the config, the packets and the encoder recon in display order.
 fn open_loop_stream(
@@ -626,15 +619,46 @@ fn open_loop_stream(
     );
     let coded: usize = packets.iter().map(|packet| packet.stats.len()).sum();
     assert_eq!(coded, 26, "one coded frame per input frame");
+    for packet in &packets {
+        let kinds = obu_types(core::slice::from_ref(packet));
+        if kinds.contains(&splot_core::types::ObuType::OpenLoopKey) {
+            assert!(
+                !kinds.iter().any(|kind| kind.is_leading_frame()),
+                "{kinds:?}"
+            );
+            assert_eq!(
+                kinds.contains(&splot_core::types::ObuType::RegularTileGroup),
+                !implicit
+            );
+        }
+    }
     (config, packets, expected)
+}
+
+fn open_loop_access(
+    packets: &[Packet],
+    samples: &[u8],
+    implicit: bool,
+    key: usize,
+) -> (usize, Vec<u8>) {
+    let output = if implicit { key } else { key - 3 };
+    let start = packets.iter().position(|p| p.pts == output as u64).unwrap();
+    assert!(obu_types(&packets[start..=start]).contains(&splot_core::types::ObuType::OpenLoopKey));
+    let bytes = samples.len() / 26;
+    let first = &samples[output * bytes..(output + usize::from(!implicit)) * bytes];
+    (start, [first, &samples[key * bytes..]].concat())
+}
+
+pub(super) fn stream_bytes(packets: &[Packet]) -> Vec<u8> {
+    packets
+        .iter()
+        .flat_map(|packet| packet.data.iter().copied())
+        .collect()
 }
 
 /// The OBU types of `packets` in stream order.
 pub(super) fn obu_types(packets: &[Packet]) -> Vec<splot_core::types::ObuType> {
-    let units: Vec<u8> = packets
-        .iter()
-        .flat_map(|packet| packet.data.clone())
-        .collect();
+    let units = stream_bytes(packets);
     let parsed = splot_core::annexb::parse_annex_b_obus_partial(&units);
     assert!(parsed.error.is_none());
     parsed.obus.iter().map(|obu| obu.header.obu_type).collect()
@@ -655,35 +679,25 @@ fn open_loop_key_streams_decode_alike_on_any_thread_count() {
         let count = |kind| types.iter().filter(|&&obu| obu == kind).count();
         assert_eq!(count(ObuType::OpenLoopKey), 2, "{case:?}");
         assert_eq!(count(ObuType::ClosedLoopKey), 1, "{case:?}");
-        assert!(count(ObuType::LeadingTileGroup) >= 6, "{case:?}");
-        assert_eq!(count(ObuType::LeadingSef) > 0, !case.2, "{case:?}");
-        let units: Vec<u8> = packets
-            .iter()
-            .flat_map(|packet| packet.data.clone())
-            .collect();
-        assert_same_samples(&decode(&units), &expected, &format!("{case:?}"));
-        let start = packets
-            .iter()
-            .position(|packet| {
-                obu_types(core::slice::from_ref(packet)).contains(&ObuType::OpenLoopKey)
-            })
-            .unwrap();
-        let ra_units: Vec<u8> = packets[start..]
-            .iter()
-            .flat_map(|packet| packet.data.clone())
-            .collect();
-        let frame_bytes = expected.len() / 26;
-        assert_same_samples(
-            &decode(&ra_units),
-            &expected[12 * frame_bytes..],
-            &format!("{case:?}: random access"),
+        assert_eq!(
+            count(ObuType::LeadingTileGroup),
+            if case.2 { 6 } else { 4 },
+            "{case:?}"
         );
+        assert_eq!(count(ObuType::LeadingSef) > 0, !case.2, "{case:?}");
+        let units = stream_bytes(&packets);
+        assert_same_samples(&decode(&units), &expected, &format!("{case:?}"));
+        for key in [12, 24] {
+            let (start, random) = open_loop_access(&packets, &expected, case.2, key);
+            let ra_units = stream_bytes(&packets[start..]);
+            assert_same_samples(
+                &decode(&ra_units),
+                &random,
+                &format!("{case:?}: random access {key}"),
+            );
+        }
         if case == OPEN_LOOP_CASES[0] {
-            let other: Vec<u8> = open_loop_stream(case, qp, 2, false)
-                .1
-                .iter()
-                .flat_map(|packet| packet.data.clone())
-                .collect();
+            let other = stream_bytes(&open_loop_stream(case, qp, 2, false).1);
             assert!(other == units, "{case:?}: 2 threads");
         }
     });
@@ -709,10 +723,7 @@ fn rate_controlled_open_loop_key_streams_decode_to_the_encoder_recon() {
     each_case(cases, |(mode, implicit)| {
         let case = (PixelFormat::Yuv420, BitDepth::Eight, implicit, true);
         let (_, packets, expected) = open_loop_stream(case, mode, 1, false);
-        let units: Vec<u8> = packets
-            .iter()
-            .flat_map(|packet| packet.data.clone())
-            .collect();
+        let units = stream_bytes(&packets);
         assert_same_samples(&decode(&units), &expected, &format!("{mode:?} {implicit}"));
     });
 }
@@ -730,46 +741,40 @@ fn open_loop_keys_refuse_long_term_ids() {
     assert!(config.validate().is_ok());
 }
 
-/// AVM decodes the open-loop key streams like splot, and a decode that starts
-/// at the temporal unit of the first open-loop key frame (§ 7.4.4) outputs the
-/// frames from it on, equal to the sequential decode; the leading frames are
-/// discarded.
+/// At random access AVM outputs the regular pictures of the access unit
+/// and skips the following leading units (§ 7.4.4).
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_open_loop_key_streams_from_the_start_and_from_the_key() {
+    check_open_loop_avm(&OPEN_LOOP_CASES, false);
+}
+
+fn check_open_loop_avm(cases: &[(PixelFormat, BitDepth, bool, bool)], grain: bool) {
     let Some(avmdec) = avm_decoder() else {
         return;
     };
-    for case in OPEN_LOOP_CASES {
+    for &case in cases {
         let qp = RateControlMode::ConstantQp { qp: 150 };
-        let (config, packets, expected) = open_loop_stream(case, qp, 1, false);
+        let (config, packets, mut expected) = open_loop_stream(case, qp, 1, grain);
+        if grain {
+            expected = decode_packets(&packets, false);
+        }
         let size = (config.width, config.height);
         let units: Vec<Vec<u8>> = packets.iter().map(|packet| packet.data.clone()).collect();
-        let name = format!("olk{}{}{}", case.1 as u8, case.2, case.3);
+        let name = format!("olk{}{}{}-{grain}", case.1 as u8, case.2, case.3);
         let avm = avm_decode(&avmdec, &units, size, config.bit_depth, &name);
         assert!(avm == expected, "{case:?}: AVM output differs");
-        let start = packets
-            .iter()
-            .position(|packet| {
-                obu_types(core::slice::from_ref(packet))
-                    .contains(&splot_core::types::ObuType::OpenLoopKey)
-            })
-            .unwrap();
-        let frame_bytes = expected.len() / 26;
-        let avm = avm_decode(&avmdec, &units[start..], size, config.bit_depth, &name);
-        assert!(
-            avm == expected[12 * frame_bytes..],
-            "{case:?}: random access differs"
-        );
+        for key in [12, 24] {
+            let (start, random) = open_loop_access(&packets, &expected, case.2, key);
+            let avm = avm_decode(&avmdec, &units[start..], size, config.bit_depth, &name);
+            assert!(avm == random, "{case:?}: random access {key} differs");
+        }
     }
 }
 
 /// The raw `splot decode` output of `packets`, with film grain unless `skip`.
 fn decode_packets(packets: &[Packet], skip: bool) -> Vec<u8> {
-    let units: Vec<u8> = packets
-        .iter()
-        .flat_map(|packet| packet.data.clone())
-        .collect();
+    let units = stream_bytes(packets);
     let threads = splot_parallel::ThreadCount::from(1);
     let ctx = splot_decode::DecodeContext::new(splot_decode::DecodeRuntimeConfig::new(threads));
     let options = splot_decode::DecodeOptions::default().with_skip_film_grain(skip);
@@ -838,33 +843,9 @@ fn open_loop_key_streams_carry_film_grain() {
 }
 
 /// AVM synthesizes the same grain as splot on the open-loop key streams with
-/// film grain, from the start and from the first open-loop key frame.
+/// film grain from the start and from each open-loop key frame.
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_open_loop_key_grain_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
-    for case in [OPEN_LOOP_CASES[0], OPEN_LOOP_CASES[1]] {
-        let qp = RateControlMode::ConstantQp { qp: 150 };
-        let (config, packets, _) = open_loop_stream(case, qp, 1, true);
-        let grained = decode_packets(&packets, false);
-        let size = (config.width, config.height);
-        let units: Vec<Vec<u8>> = packets.iter().map(|packet| packet.data.clone()).collect();
-        let name = format!("olk-grain{}", case.1 as u8);
-        let avm = avm_decode(&avmdec, &units, size, config.bit_depth, &name);
-        assert!(avm == grained, "{case:?}: AVM output differs");
-        let start = packets
-            .iter()
-            .position(|packet| {
-                obu_types(core::slice::from_ref(packet))
-                    .contains(&splot_core::types::ObuType::OpenLoopKey)
-            })
-            .unwrap();
-        let avm = avm_decode(&avmdec, &units[start..], size, config.bit_depth, &name);
-        assert!(
-            avm == grained[12 * (grained.len() / 26)..],
-            "{case:?}: random access differs"
-        );
-    }
+    check_open_loop_avm(&OPEN_LOOP_CASES[..2], true);
 }

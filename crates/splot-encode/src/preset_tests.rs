@@ -387,8 +387,8 @@ fn contexts_classify_frames() {
     assert_eq!(FrameKind::of(Inter, 0, 0), FrameKind::Base);
     assert_eq!(FrameKind::of(Inter, 1, 2), FrameKind::Mid);
     assert_eq!(FrameKind::of(Inter, 2, 0), FrameKind::Leaf);
-    assert_eq!(CoeffLevel::of(128), CoeffLevel::High);
-    assert_eq!(CoeffLevel::of(129), CoeffLevel::Normal);
+    assert_eq!(CoeffLevel::of(104), CoeffLevel::High);
+    assert_eq!(CoeffLevel::of(105), CoeffLevel::Normal);
     assert_eq!(CoeffLevel::of(193), CoeffLevel::Low);
     let mut values = [0u8; 36];
     for (i, value) in values.iter_mut().enumerate() {
@@ -409,6 +409,13 @@ fn contexts_classify_frames() {
         ..context
     };
     assert_eq!(split.at(sd), 2);
+    let split = frames_high([[1; 11]; 4], [[2; 11]; 4])[5];
+    assert_eq!(split.at(sd), 1);
+    let high = PresetContext {
+        coeff: CoeffLevel::High,
+        ..context
+    };
+    assert_eq!(split.at(high), 2);
 }
 
 #[test]
