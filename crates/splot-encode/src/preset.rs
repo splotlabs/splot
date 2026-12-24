@@ -872,7 +872,7 @@ pub struct PresetParams {
     /// writer codes them in raster order with the exact CDFs. Superblock
     /// qindex targets stay on the `delta_q_res` steps of `base_q_idx`,
     /// where each row starts. Off searches in raster order from the exact
-    /// running CDFs. On at p3-p10.
+    /// running CDFs. On at p1-p10 and in every row of `SCREEN_PRESETS`.
     pub wavefront: bool,
     /// [`crate::TileLayout::Auto`] codes up to four tiles by the frame size.
     /// Off in the screen-content rows, where tiles cost 2 to 19% bitrate, and
@@ -1792,7 +1792,7 @@ preset_table! {
                                [    2,     2,     2,     2,     2,     2,     3,     3,     3,     3,     3],
                                [    2,     2,     2,     2,     2,     2,     3,     3,     3,     3,     3]]),
         "Largest square block size to search, as a base-2 logarithm." [2, 8]
-        max_block_log2:        [    8,     8,     8,     7,     7,     7,     6,     6,     6,     6,     6],
+        max_block_log2:        [    8,     8,     6,     6,     6,     6,     6,     6,     6,     6,     6],
         "Minimum frame height in samples for 256x256 superblocks. Requires max_block_log2 of 8." [64, u16::MAX as i32]
         sb256_min_height:      [  720,   720,   720,   720,   720,   720,   720,   720,   720,   720,   720],
         "Code reduce_pb_aspect_ratio: leaves at most this aspect ratio, 2 or 4. Zero keeps every aspect ratio." [0, 4]
@@ -2208,7 +2208,7 @@ preset_table! {
         "Number of frames to analyze before encoding. Use at least mini_gop_size." [1, u8::MAX as i32]
         lookahead_frames:      [    8,     8,     8,     8,     8,     8,     8,     8,     8,     8,     8],
         "Pyramid layers below the base that later frames may reference. Use 255 for every layer."
-        reference_layers:      [  255,   255,   255,   255,   255,   255,     2,     2,     2,     2,     1],
+        reference_layers:      [  255,     2,     2,     2,     2,     2,     2,     2,     2,     2,     1],
         "Block-level temporal model strength, in percent." [0, 200]
         tpl_delta_q:           [  100,   100,   100,   100,   100,   100,   100,   100,   100,   100,   100],
         "Adaptive mini-GOP sizing, DPB multi-ref TPL, and pyramid QP level (0 off, 1 dynamic GOP + DPB TPL, 2 + pyramid QP)." [0, 2]
@@ -2270,7 +2270,7 @@ preset_table! {
     }
     Threading {
         "Allow parallel searches across rows and frames in a mini-GOP."
-        wavefront:             [false, false, false,  true,  true,  true,  true,  true,  true,  true,  true],
+        wavefront:             [false,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Choose up to four tiles from the frame size when the tile layout is auto."
         auto_tiles:            [false, false, false, false, false, false, false, false,  true,  true,  true],
     }
@@ -2406,14 +2406,11 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             },
             wiener_ns: if i == 7 { 1 } else { natural.wiener_ns },
             wiener_ns_chroma: if i == 7 { 1 } else { natural.wiener_ns_chroma },
-            reference_layers: if i < 6 {
-                255
-            } else if fast {
-                2
-            } else {
-                1
+            reference_layers: match i {
+                0 | 1 => 255,
+                2..=7 => 1,
+                _ => 2,
             },
-            wavefront: i > 5,
             auto_tiles: false,
             warp: [2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0][i],
             global_motion: [2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0][i],
