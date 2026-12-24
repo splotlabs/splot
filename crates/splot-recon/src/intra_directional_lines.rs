@@ -1489,7 +1489,7 @@ fn copy_d135<P: LineSample>(
     });
     diagonal[MAX_SIDE..MAX_SIDE + w].copy_from_slice(&above[1..=w]); // splot-copy-ok: join the two projected edges
     let windows = diagonal[MAX_SIDE + 1 - h..MAX_SIDE + w].windows(w);
-    super::copy_diagonal(windows.rev(), output, stride);
+    super::copy_diagonal(windows.rev(), output, stride, w);
 }
 
 fn middle_line(idx: i32, front: i32) -> Result<(usize, u16)> {

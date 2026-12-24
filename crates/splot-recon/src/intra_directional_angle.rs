@@ -470,9 +470,19 @@ fn copy_diagonal<'a, T: Copy + 'a>(
     windows: impl Iterator<Item = &'a [T]>,
     output: &mut [T],
     stride: usize,
+    width: usize,
 ) {
-    for (row, window) in output.chunks_mut(stride).zip(windows) {
-        row[..window.len()].copy_from_slice(window); // splot-copy-ok: publish a projected diagonal
+    let rows = output.chunks_mut(stride).zip(windows);
+    let copy = |(row, window): (&mut [T], &[T]), n| {
+        row[..n].copy_from_slice(&window[..n]); // splot-copy-ok: publish the projected diagonal
+    };
+    match width {
+        4 => rows.for_each(|r| copy(r, 4)),
+        8 => rows.for_each(|r| copy(r, 8)),
+        16 => rows.for_each(|r| copy(r, 16)),
+        32 => rows.for_each(|r| copy(r, 32)),
+        64 => rows.for_each(|r| copy(r, 64)),
+        n => rows.for_each(|r| copy(r, n)),
     }
 }
 
@@ -493,7 +503,7 @@ fn dispatch_one_sided<T: ReconSample>(
             lines::LineFilter::Idif => 3 + mrl_index,
         };
         let windows = edge[first..].windows(size.width()).take(size.height());
-        copy_diagonal(windows, output, stride_samples);
+        copy_diagonal(windows, output, stride_samples, size.width());
         return Ok(());
     }
     if let (Some(edge), Some(output)) = (T::u8_slice(edge), T::u8_slice_mut(output)) {
