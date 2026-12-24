@@ -31,7 +31,6 @@ use crate::rd::log2_q8;
 
 /// The largest qindex decrease the model gives a frame.
 pub(crate) const MAX_TPL_QINDEX_DECREASE: i32 = 32;
-const MAX_PYRAMID_TPL_DECREASE: i32 = 24;
 /// The qindex increase per mini-GOP layer below the top one.
 pub(crate) const LAYER_QINDEX_OFFSET: i32 = 2;
 /// The share of its importance decrease a frame keeps, in percent, by mini-
@@ -420,7 +419,7 @@ fn pyramid_qindex_offset(
     let max_dec = match mini_gop_max_layer {
         0..=2 => 14,
         3 => 22,
-        _ => MAX_PYRAMID_TPL_DECREASE,
+        _ => MAX_TPL_QINDEX_DECREASE,
     };
     if layer == 0 {
         return if decrease == 0 {
@@ -961,7 +960,7 @@ mod tests {
         assert_eq!(pyramid_qindex_offset(25, 2, FrameType::Inter, 2, false), 4);
         assert_eq!(pyramid_qindex_offset(25, 3, FrameType::Inter, 0, true), -22);
         assert_eq!(pyramid_qindex_offset(25, 3, FrameType::Inter, 3, false), 5);
-        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Inter, 0, true), -24);
+        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Inter, 0, true), -32);
         assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Inter, 3, true), 1);
         assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Inter, 4, false), 6);
         assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Key, 0, true), -44);

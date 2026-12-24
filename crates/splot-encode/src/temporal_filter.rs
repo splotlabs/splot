@@ -8,8 +8,8 @@
 //! neighbours and a base frame up to its base-frame `tf_frames` neighbours
 //! on each side, nearest
 //! first, among the frames `sources` gives (the encoder gives the lookahead
-//! window before the next planned key frame). A frame whose noise is below
-//! [`CLEAN_NOISE`] takes one neighbour per side. The noise is the mean
+//! window before the next planned key frame). A frame without noise
+//! takes one neighbour per side. The noise is the mean
 //! squared error that the lower quartile of the 8x8 SADs against the first
 //! neighbour found implies. The motion of the frame against each neighbour
 //! is the lookahead's open-loop motion: the kept search of the pair, else a
@@ -60,9 +60,6 @@ const GRID: usize = SB / QUAD;
 const SPLIT_EIGHTHS: u64 = 7;
 /// Vectors up to this length in luma samples do not lower a weight.
 const FREE_MV: u32 = 16;
-/// Noise, as a mean squared frame difference in 1/16, below which a frame
-/// takes one neighbour per side.
-const CLEAN_NOISE: u32 = 4;
 /// See the module documentation.
 const KEEP_DIVISOR: u64 = 32;
 /// The largest quadrant error, in 1/16, that the weights distinguish.
@@ -126,7 +123,7 @@ pub(crate) fn filter_frame(
         if distance == 1 {
             noise = neighbours.first().map_or(0, |n| noise_level(&n.motion));
         }
-        if noise < CLEAN_NOISE {
+        if noise == 0 {
             break;
         }
     }

@@ -154,7 +154,7 @@ fn inter_ist_and_ddt_streams_decode_to_the_encoder_recon() {
 #[test]
 fn inter_ist_rd_streams_decode_to_the_encoder_recon_on_any_thread_count() {
     let mut differs = false;
-    for (bit_depth, qp) in [(BitDepth::Eight, 100), (BitDepth::Ten, 200)] {
+    for (bit_depth, qp) in [(BitDepth::Eight, 161), (BitDepth::Ten, 185)] {
         let stream = |rd: bool, threads: usize| {
             let mut config = config(136, 72, bit_depth, 6, 90);
             config.threads = splot_parallel::ThreadCount::from(threads);
