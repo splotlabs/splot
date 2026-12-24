@@ -182,6 +182,8 @@ const INITIAL_SCREEN_MODEL_Q8: [u64; CLASSES] = [4 << 16, 24 << 8, 12 << 8, 6 <<
 /// window to the next. Its size hardly depends on the qindex, so the model
 /// alone would swing between the finest and the coarsest qindex. The rise is
 /// larger: new content after a static part must not stay at a fine qindex.
+/// Windows without a new frame do not rise at all: a coarser frame of a scroll
+/// breaks the copies of the frames after it, so it saves no bits.
 const SCREEN_QINDEX_STEPS: (u16, u16) = (8, 32);
 /// Model classes: key frames, then inter layers `0`, `1` and `2` or deeper.
 const CLASSES: usize = 4;
@@ -307,9 +309,13 @@ pub struct Vbr {
     model_q8: [[Option<u64>; 2]; CLASSES],
     /// Bits spent minus bits budgeted so far, within `drift_limits`.
     drift: i64,
+    /// Bits spent minus bits budgeted so far, without limits.
+    excess: i64,
     base: u16,
-    /// The most frames a window has held.
-    longest_window: usize,
+    /// The highest base qindex of the next screen windows without a new frame.
+    ending_limit: u16,
+    /// The display index after the last frame that a window has held.
+    planned_end: u64,
     planned: VecDeque<(FramePlanInfo, u64)>,
     budgets: Vec<u64>,
 }
@@ -339,8 +345,10 @@ impl Vbr {
             drift_limits,
             model_q8: [[None; 2]; CLASSES],
             drift: 0,
+            excess: 0,
             base: 128,
-            longest_window: 0,
+            ending_limit: 0,
+            planned_end: 0,
             planned: VecDeque::new(),
             budgets: Vec::new(),
         }
@@ -390,28 +398,37 @@ impl Vbr {
     /// Adds `bits` spent against `budget` to the drift.
     fn spend(&mut self, bits: u64, budget: u64) {
         let bits = i64::try_from(bits).unwrap_or(i64::MAX);
+        let budget = budget as i64;
         self.drift = self
             .drift
             .saturating_add(bits)
-            .saturating_sub(budget as i64)
+            .saturating_sub(budget)
             .clamp(-self.drift_limits.0, self.drift_limits.1);
+        self.excess = self.excess.saturating_add(bits).saturating_sub(budget);
     }
 }
 
 impl RateController for Vbr {
     /// Picks the smallest base qindex whose predicted window bits fit the
     /// budget: the window's target minus the drift spread over at least
-    /// `horizon` frames, within a quarter and twice the target. A window
-    /// shorter than an earlier one holds the last frames of the input, which
-    /// repay the whole drift. Screen content repays over `VBR_DEBT_FRAMES`,
-    /// counts only the share of a key frame that its window repays, and moves
-    /// the qindex at most by `SCREEN_QINDEX_STEPS`.
+    /// `horizon` frames, within a quarter and twice the target. A window without
+    /// a new frame holds the last frames before a key frame or the end of the
+    /// input. They repay the whole drift, but not more than the `excess` of the
+    /// stream. Screen content repays over `VBR_DEBT_FRAMES`, counts only the
+    /// share of a key frame that its window repays, and moves the qindex at most
+    /// by `SCREEN_QINDEX_STEPS`. Its last frames repay only what is above the rate
+    /// error that VBR accepts, 2%, because their size hardly depends on the
+    /// qindex.
     fn plan_window(&mut self, window: &[FramePlanInfo]) {
         let first = window.first();
         let is_screen = first.is_some_and(|info| info.is_screen);
-        let is_first = self.longest_window == 0;
-        let ending = window.len() < self.longest_window;
-        self.longest_window = self.longest_window.max(window.len());
+        let is_first = self.planned_end == 0;
+        let ends = window
+            .iter()
+            .map(|info| info.display_index.saturating_add(1));
+        let end = ends.max().unwrap_or(0);
+        let ending = end <= self.planned_end;
+        self.planned_end = self.planned_end.max(end);
         let frames = i64::try_from(window.len()).unwrap_or(i64::MAX);
         let target = window.iter().fold(0i64, |sum, info| {
             sum.saturating_add(self.budget(info.display_index) as i64)
@@ -421,7 +438,14 @@ impl RateController for Vbr {
             (false, true) => frames.max(VBR_DEBT_FRAMES),
             (false, false) => frames.max(self.horizon),
         };
-        let repaid = i128::from(self.drift) * i128::from(frames) / i128::from(horizon.max(1));
+        let mut drift = i128::from(self.drift);
+        if ending {
+            let coded = first.map_or(0, |info| info.display_index);
+            let tolerance = i128::from(coded) * i128::from(self.frame_bits) / 50;
+            let tolerance = if is_screen { tolerance } else { 0 };
+            drift = drift.min((i128::from(self.excess) - tolerance).max(0));
+        }
+        let repaid = drift * i128::from(frames) / i128::from(horizon.max(1));
         let budget = target
             .saturating_sub(repaid as i64)
             .clamp(target / 4, target.saturating_mul(2));
@@ -439,8 +463,13 @@ impl RateController for Vbr {
             window.iter().try_fold(budget as u64, debit).is_some()
         });
         let (finer, coarser) = SCREEN_QINDEX_STEPS;
+        let lowest = self.base.saturating_sub(finer);
+        if !ending {
+            self.ending_limit = base.max(lowest);
+        }
         self.base = if is_screen && !is_first {
-            base.clamp(self.base.saturating_sub(finer), self.base + coarser)
+            let highest = (self.base + coarser).min(self.ending_limit);
+            base.clamp(lowest, highest.max(lowest))
         } else {
             base
         };

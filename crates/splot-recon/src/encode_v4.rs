@@ -34,6 +34,20 @@ mod tests {
     use crate::wide_kernels::test_support::host_backends;
     use splot_core::simd::SelectedBackend;
 
+    fn samples<T: crate::ReconSample>(seed: &mut u64, len: usize, invert: bool) -> Vec<T> {
+        let max = T::MAX_VALUE.min(1023);
+        (0..len)
+            .map(|i| {
+                let v = match i % 64 {
+                    0..=17 => [0, max][(i & 1) ^ usize::from(invert)],
+                    32..=47 => max * u16::from(invert),
+                    _ => crate::lcg_next(seed) as u16 & max,
+                };
+                T::try_from_u16(v).unwrap()
+            })
+            .collect()
+    }
+
     fn hadamard8_scalar(
         src: &[u16],
         ss: usize,
@@ -86,12 +100,8 @@ mod tests {
 
         for &(w, h) in &[(16, 4), (16, 7), (16, 16), (32, 8), (32, 32), (64, 16)] {
             let stride = w + 5;
-            let src: Vec<u16> = (0..h * stride)
-                .map(|_| (crate::lcg_next(&mut seed) % 1024) as u16)
-                .collect();
-            let pred: Vec<u16> = (0..h * stride)
-                .map(|_| (crate::lcg_next(&mut seed) % 1024) as u16)
-                .collect();
+            let src: Vec<u16> = samples(&mut seed, h * stride, false);
+            let pred: Vec<u16> = samples(&mut seed, h * stride, true);
             let got_sad = distortion::sad_u16_v4(be, &src, stride, &pred, stride, w, h);
             assert_eq!(got_sad.is_some(), expect_v4, "sad {w}x{h}");
             if let Some(got_sad) = got_sad {
@@ -144,12 +154,8 @@ mod tests {
         for &(h, count) in &[(4usize, 16usize), (8, 23), (8, 32), (16, 47)] {
             let ss = 7;
             let ps = count + 6;
-            let src: Vec<u16> = (0..h * ss)
-                .map(|_| (crate::lcg_next(&mut seed) % 1024) as u16)
-                .collect();
-            let pred: Vec<u16> = (0..h * ps)
-                .map(|_| (crate::lcg_next(&mut seed) % 1024) as u16)
-                .collect();
+            let src: Vec<u16> = samples(&mut seed, h * ss, false);
+            let pred: Vec<u16> = samples(&mut seed, h * ps, true);
             let mut out = vec![0u32; count];
             let ran = distortion::sad_row_candidates_v4(be, &src, ss, &pred, ps, h, &mut out);
             assert_eq!(ran, expect_v4, "sad_row_candidates {h}x{count}");
@@ -176,12 +182,8 @@ mod tests {
         for &(w, h) in &[(16usize, 4usize), (16, 16), (32, 16), (32, 32), (64, 16)] {
             let ss = w + 5;
             let ps = w + 7;
-            let src: Vec<u16> = (0..h * ss)
-                .map(|_| (crate::lcg_next(&mut seed) % 1024) as u16)
-                .collect();
-            let pred: Vec<u16> = (0..(h + 2) * ps)
-                .map(|_| (crate::lcg_next(&mut seed) % 1024) as u16)
-                .collect();
+            let src: Vec<u16> = samples(&mut seed, h * ss, false);
+            let pred: Vec<u16> = samples(&mut seed, (h + 2) * ps, true);
             for &frac in &[(4u32, 0u32), (0, 4), (4, 4)] {
                 let mut dst = vec![0u16; w * h];
                 let ran = motion::fast_bilinear_predict_v4(be, &pred, ps, &mut dst, (w, h), frac);
@@ -253,12 +255,8 @@ mod tests {
         for &(cols, rows) in &[(2usize, 1usize), (3, 2), (4, 2), (5, 2), (6, 2), (9, 2)] {
             let ss = cols * 8 + 5;
             let rs = cols * 8 + 7;
-            let src: Vec<u8> = (0..rows * 8 * ss)
-                .map(|_| crate::lcg_next(&mut seed) as u8)
-                .collect();
-            let refs: Vec<u8> = (0..rows * 8 * rs)
-                .map(|_| crate::lcg_next(&mut seed) as u8)
-                .collect();
+            let src: Vec<u8> = samples(&mut seed, rows * 8 * ss, false);
+            let refs: Vec<u8> = samples(&mut seed, rows * 8 * rs, true);
             let mut out = vec![[0u32; 4]; cols * rows];
             let ran = motion::sad8x8_x4_v4(be, &src, ss, &refs, rs, cols, &mut out);
             assert_eq!(ran, expect_v4 && cols >= 4, "sad8x8_x4 {cols}x{rows}");
@@ -291,7 +289,11 @@ mod tests {
         for &(out_h, ph) in &[(16usize, false), (32, false), (16, true), (32, true)] {
             let in_h = if ph { 2 * out_h } else { out_h };
             let residual: Vec<i32> = (0..64 * in_h)
-                .map(|_| ((crate::lcg_next(&mut seed) % 4096) as i32) - 2048)
+                .map(|i| match i % 64 {
+                    0..=17 => [-2048, 2047][i & 1],
+                    18..=33 => 0,
+                    _ => ((crate::lcg_next(&mut seed) % 4096) as i32) - 2048,
+                })
                 .collect();
             let mut out = vec![0i32; 32 * out_h];
             let ran = misc::pair_sum_v4(be, 64, (32, out_h), (true, ph), &residual, &mut out);
@@ -314,12 +316,8 @@ mod tests {
         }
 
         for &len in &[128usize, 141, 537] {
-            let p0: Vec<u16> = (0..len)
-                .map(|_| (crate::lcg_next(&mut seed) % 1024) as u16)
-                .collect();
-            let p1: Vec<u16> = (0..len)
-                .map(|_| (crate::lcg_next(&mut seed) % 1024) as u16)
-                .collect();
+            let p0: Vec<u16> = samples(&mut seed, len, false);
+            let p1: Vec<u16> = samples(&mut seed, len, true);
             for &shift in &[0u32, 2, 4, 16] {
                 let mut dm = vec![0u8; len];
                 let ran_dm = misc::compound_diff_mask_v4(be, &p0, &p1, shift, &mut dm);
@@ -342,9 +340,7 @@ mod tests {
         for mc in 1..=7 {
             let mids: Vec<u16> = (1..=mc).map(|k| (k * 120) as u16).collect();
             for &len in &[64usize, 79, 256] {
-                let mut samples: Vec<u16> = (0..len)
-                    .map(|_| (crate::lcg_next(&mut seed) % 1024) as u16)
-                    .collect();
+                let mut samples: Vec<u16> = samples(&mut seed, len, false);
                 for (j, &m) in mids.iter().enumerate() {
                     if j * 3 + 2 < len {
                         samples[j * 3] = m.saturating_sub(1);

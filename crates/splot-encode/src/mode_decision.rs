@@ -122,6 +122,12 @@ thread_local! {
 /// The compound shortlist prices the syntax of this many times as many of
 /// its lowest-SATD candidates as it keeps.
 const PRICED_COMPOUND_SHARE: usize = 2;
+/// A deadzone trial codes the residual of an IntraBC copy with `DCT_DCT`. A
+/// palette or an FSC leaf does not have this loss on text. When one wins, the
+/// full trials decide if the best copy costs at most this many times the
+/// winner. On two screen clips the other copies are 34 to 49% of the samples
+/// and 5 to 8% of the gain.
+const COPY_TRIAL_RATIO: u128 = 3;
 /// One luma sample in `1/8` units.
 const FULL_PEL: i32 = 8;
 /// Luma planes, chroma planes, and all planes of a leaf trial.
@@ -139,6 +145,7 @@ pub(crate) struct TrialScratch {
     leaves: HashMap<(usize, usize, usize), Vec<(LeafBlock, LeafChoice)>>,
     modes: md_cache::MdModeCache,
     memo: PartitionMemo<PartitionNode>,
+    first_pass: Option<crate::fast_md::FirstPass>,
 }
 
 /// Codes partition and leaf trials into the facade of one superblock search.
@@ -174,6 +181,8 @@ pub(crate) struct TrialCoder<'a, 'b> {
     /// Per-superblock winning leaf choices reused when a partition revisit
     /// searches the same block again.
     modes: md_cache::MdModeCache,
+    /// The only partition of each luma node of a screen key frame.
+    tree: Option<crate::fast_md::ScreenTree>,
 }
 
 impl<'a, 'b> TrialCoder<'a, 'b> {
@@ -219,6 +228,7 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
             kept: None,
             leaves: scratch.leaves,
             modes: scratch.modes,
+            tree: None,
         }
     }
 
@@ -231,6 +241,7 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
             leaves: self.leaves,
             modes: self.modes,
             memo: PartitionMemo::default(),
+            first_pass: None,
         }
     }
 
@@ -380,17 +391,35 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         } else {
             candidates
         };
-        let candidate = self.preset.full_trials.at(self.coder.context) == 0;
-        let mut best: Option<(u128, LeafChoice)> = None;
-        let traced = self.coder.trace.as_ref().map_or(0, SearchTrace::len);
-        let mut winner = 0;
-        for (index, choice) in candidates.into_iter().enumerate() {
-            let j = self.staged_trial_cost(leaf, choice, planes.clone(), start, candidate)?;
-            if best.is_none_or(|(best_j, _)| j < best_j) {
-                best = Some((j, choice));
-                winner = index;
+        let mut candidate = self.preset.full_trials.at(self.coder.context) == 0;
+        let (best, traced, winner) = loop {
+            let mut best: Option<(u128, LeafChoice)> = None;
+            let mut copy = u128::MAX;
+            let traced = self.coder.trace.as_ref().map_or(0, SearchTrace::len);
+            let mut winner = 0;
+            for (index, &choice) in candidates.iter().enumerate() {
+                let j = self.staged_trial_cost(leaf, choice, planes.clone(), start, candidate)?;
+                if choice.intrabc.is_some() {
+                    copy = copy.min(j);
+                }
+                if best.is_none_or(|(best_j, _)| j < best_j) {
+                    best = Some((j, choice));
+                    winner = index;
+                }
             }
-        }
+            let copy_can_win = best.is_some_and(|(j, choice)| {
+                (choice.modes.palette.is_some() || choice.modes.fsc)
+                    && copy <= j.saturating_mul(COPY_TRIAL_RATIO)
+            });
+            if !candidate || !copy_can_win {
+                break (best, traced, winner);
+            }
+            candidate = false;
+            if let Some(trace) = &mut self.coder.trace {
+                let outcomes = (ModeOutcome::Advanced, ModeOutcome::Pruned);
+                trace.settle(traced, 0..candidates.len(), outcomes);
+            }
+        };
         if let Some(trace) = &mut self.coder.trace {
             let outcomes = (ModeOutcome::Selected, ModeOutcome::Rejected);
             trace.settle(traced, [winner], outcomes);
@@ -1786,15 +1815,18 @@ pub(crate) fn two_pass_partition(
     if syntax.leaf_segment_forces_globalmv() {
         return crate::segmentation::forced_globalmv_tree(syntax, root, preset);
     }
+    let mut first_pass = coder.trial_scratch.first_pass.take();
+    let presets = (preset, coder.context);
+    let tree =
+        crate::fast_md::ScreenTree::search(&mut first_pass, syntax, coder, presets, root, motion)?;
     let (luma, stride, ..) = coder.source.luma();
+    let levels = root.dimensions().ok().filter(|_| tree.is_none());
     let levels = select_first_pass_levels(
         motion.map(|_| open_loop),
         ((luma, stride), coder.intrabc),
-        root.dimensions()
-            .ok()
-            .map(|(w, _)| (root.col4() * 4, root.row4() * 4, w)),
+        levels.map(|(w, _)| (root.col4() * 4, root.row4() * 4, w)),
         (lambda, u32::from(coder.bit_depth.bits()) - 8),
-        (preset, coder.context),
+        presets,
     );
     #[cfg(test)]
     PD0_PASSES.set(PD0_PASSES.get() + usize::from(levels.is_some()));
@@ -1809,11 +1841,12 @@ pub(crate) fn two_pass_partition(
     let mut memo = core::mem::take(&mut scratch.memo);
     let mut trial = TrialCoder::with_scratch(syntax, coder, preset, lambda, motion, scratch);
     trial.reference_intra = reference_intra;
+    trial.tree = tree;
     trial.estimate = estimate_search::uses_estimate(preset, trial.syntax, trial.coder);
     let result =
         search_guided_with_memo(&mut trial, root, preset, lambda, levels.as_ref(), &mut memo);
     let mut scratch = trial.into_scratch();
-    scratch.memo = memo;
+    (scratch.memo, scratch.first_pass) = (memo, first_pass);
     coder.trial_scratch = scratch;
     Ok(result?.0)
 }
@@ -1971,6 +2004,13 @@ impl PartitionSearch for TrialCoder<'_, '_> {
                     "a chroma node that cannot merge luma",
                 ));
             }
+        }
+        if let Some(tree) = self.tree.as_ref().filter(|_| !node.is_chroma_part()) {
+            let keep = [tree.partition(node), Partition::None]
+                .iter()
+                .find_map(|kind| allowed.iter().position(|(allowed, _)| allowed == kind));
+            allowed.swap(0, keep.unwrap_or(0));
+            allowed.truncate(1);
         }
         Ok(allowed)
     }
@@ -2404,7 +2444,7 @@ pub(crate) use compound_search::{
     COMPOUND_DEDUP_REPLACED, SAME_REF_PARTNER_STATS, TYPED_DROPPED, TYPED_REFINED, TYPED_UNITS,
 };
 pub(crate) use compound_search::{
-    blend_cost, choose_opfl_refine_type, inverse_cost, mask_can_beat,
+    best_wedge, blend_cost, choose_opfl_refine_type, inverse_cost, mask_can_beat,
 };
 #[path = "estimate_search.rs"]
 pub(crate) mod estimate_search;

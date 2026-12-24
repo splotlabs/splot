@@ -54,20 +54,6 @@ pub(crate) struct EncoderWarpMotion {
     pub(crate) interintra: Option<InterIntraPrediction>,
 }
 
-impl EncoderWarpSource {
-    const fn model(self) -> WarpModelSource {
-        match self {
-            Self::Local => WarpModelSource::LocalSamples,
-            Self::Extend => WarpModelSource::Extended,
-            Self::Candidate => WarpModelSource::Candidate,
-            Self::Delta { .. } => WarpModelSource::Delta(WarpDeltaSyntax {
-                deltas: None,
-                six_param: false,
-            }),
-        }
-    }
-}
-
 impl EncoderInterTile {
     /// Whether the frame codes `allow_warpmv_mode`.
     pub(crate) fn allow_warpmv_mode(&self) -> bool {
@@ -110,13 +96,13 @@ impl EncoderInterTile {
         })
     }
 
-    /// The decoder's parse record of `warp` at `frontier` and `block`.
-    pub(super) fn warp_syntax(
-        &self,
-        block: &MvBlockContext,
-        warp: EncoderWarpMotion,
-    ) -> Result<WarpMotionSyntax> {
-        let source = match warp.source {
+    /// Validates all coded magnitudes against the precision limit before scaling them.
+    #[inline]
+    fn warp_source(&self, warp: EncoderWarpMotion) -> Result<WarpModelSource> {
+        Ok(match warp.source {
+            EncoderWarpSource::Local => WarpModelSource::LocalSamples,
+            EncoderWarpSource::Extend => WarpModelSource::Extended,
+            EncoderWarpSource::Candidate => WarpModelSource::Candidate,
             EncoderWarpSource::Delta {
                 high_precision,
                 values,
@@ -140,10 +126,17 @@ impl EncoderInterTile {
                     six_param,
                 })
             }
-            other => other.model(),
-        };
+        })
+    }
+
+    /// The decoder's parse record of `warp` at `block`.
+    pub(super) fn warp_syntax(
+        &self,
+        block: &MvBlockContext,
+        warp: EncoderWarpMotion,
+    ) -> Result<WarpMotionSyntax> {
         Ok(WarpMotionSyntax {
-            source,
+            source: self.warp_source(warp)?,
             ref_mv_idx: warp.ref_mv_idx as u8,
             ref_warp_idx: warp.ref_warp_idx as u8,
             mvd: warp.mvd,
@@ -240,25 +233,13 @@ impl EncoderInterTile {
     /// The symbols `warp` at `frontier` codes after its difference: the
     /// `DELTAWARP` parameters (§ 5.20.7.7), then `warp_inter_intra` and its
     /// inter-intra tail of a `WARPMV` (§ 5.20.7.15).
-    pub(crate) fn warp_tail_symbols(
-        &self,
-        frontier: &DecodeBlockFrontier,
-        warp: EncoderWarpMotion,
-    ) -> Result<Vec<(TileCdfSelector, u8)>> {
-        let mut out = Vec::new();
-        self.warp_tail(frontier, warp, &mut out)?;
-        Ok(out)
-    }
-
-    /// Appends the [`Self::warp_tail_symbols`] to `out`.
     pub(crate) fn warp_tail(
         &self,
         frontier: &DecodeBlockFrontier,
         warp: EncoderWarpMotion,
         out: &mut Vec<(TileCdfSelector, u8)>,
     ) -> Result<()> {
-        let block = self.block(frontier, (warp.ref_frame, None));
-        let (n4w, n4h) = (block.bw4, block.bh4);
+        let (n4w, n4h) = block_size4(frontier);
         let reads_interintra = warp.source == EncoderWarpSource::Candidate
             && n4w >= 2
             && n4h >= 2
@@ -266,7 +247,7 @@ impl EncoderInterTile {
         if warp.interintra.is_some() && !reads_interintra {
             return Err(DecodeHeaderStateError::InvalidInterBlockModeState.into());
         }
-        match (warp.source, self.warp_syntax(&block, warp)?.source) {
+        match (warp.source, self.warp_source(warp)?) {
             (
                 EncoderWarpSource::Delta {
                     high_precision,
@@ -285,8 +266,7 @@ impl EncoderInterTile {
                 let count = if six_param { 4 } else { 2 };
                 for (param, &value) in values.iter().enumerate().take(count) {
                     let index_type = usize::from(param == 1 || param == 2);
-                    let magnitude = u8::try_from(value.unsigned_abs())
-                        .map_err(|_| DecodeHeaderStateError::InvalidInterWarpModelState)?;
+                    let magnitude = value.unsigned_abs() as u8;
                     let low = magnitude.min(WARP_DELTA_NUM_SYMBOLS_LOW - 1);
                     out.push((TileCdfSelector::WarpDeltaParamLow { index_type }, low));
                     if high_precision && low == WARP_DELTA_NUM_SYMBOLS_LOW - 1 {

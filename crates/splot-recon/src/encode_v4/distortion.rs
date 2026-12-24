@@ -162,22 +162,26 @@ fn hadamard_quad_v4(
     mask16: core::arch::x86_64::__m512i,
 ) -> core::arch::x86_64::__m512i {
     use core::arch::x86_64::*;
-    let mut k = 0;
-    while k < 8 {
-        let (x, y) = (v[k], v[k + 1]);
-        v[k] = _mm512_add_epi16(x, y);
-        v[k + 1] = _mm512_sub_epi16(x, y);
-        k += 2;
-    }
-    let mut base = 0;
-    while base < 8 {
-        for j in 0..2 {
-            let (x, y) = (v[base + j], v[base + j + 2]);
-            v[base + j] = _mm512_add_epi16(x, y);
-            v[base + j + 2] = _mm512_sub_epi16(x, y);
+    let hadamard4 = |mut v: [__m512i; 8]| {
+        let mut k = 0;
+        while k < 8 {
+            let (x, y) = (v[k], v[k + 1]);
+            v[k] = _mm512_add_epi16(x, y);
+            v[k + 1] = _mm512_sub_epi16(x, y);
+            k += 2;
         }
-        base += 4;
-    }
+        let mut base = 0;
+        while base < 8 {
+            for j in 0..2 {
+                let (x, y) = (v[base + j], v[base + j + 2]);
+                v[base + j] = _mm512_add_epi16(x, y);
+                v[base + j + 2] = _mm512_sub_epi16(x, y);
+            }
+            base += 4;
+        }
+        v
+    };
+    v = hadamard4(v);
     for j in 0..4 {
         let (x, y) = (v[j], v[j + 4]);
         v[j] = _mm512_add_epi16(x, y);
@@ -210,22 +214,7 @@ fn hadamard_quad_v4(
     v[6] = _mm512_unpacklo_epi64(s3, s7);
     v[7] = _mm512_unpackhi_epi64(s3, s7);
 
-    let mut k2 = 0;
-    while k2 < 8 {
-        let (x, y) = (v[k2], v[k2 + 1]);
-        v[k2] = _mm512_add_epi16(x, y);
-        v[k2 + 1] = _mm512_sub_epi16(x, y);
-        k2 += 2;
-    }
-    let mut base2 = 0;
-    while base2 < 8 {
-        for j in 0..2 {
-            let (x, y) = (v[base2 + j], v[base2 + j + 2]);
-            v[base2 + j] = _mm512_add_epi16(x, y);
-            v[base2 + j + 2] = _mm512_sub_epi16(x, y);
-        }
-        base2 += 4;
-    }
+    v = hadamard4(v);
     let m0 = _mm512_max_epi16(_mm512_abs_epi16(v[0]), _mm512_abs_epi16(v[4]));
     let m1 = _mm512_max_epi16(_mm512_abs_epi16(v[1]), _mm512_abs_epi16(v[5]));
     let m2 = _mm512_max_epi16(_mm512_abs_epi16(v[2]), _mm512_abs_epi16(v[6]));
@@ -401,15 +390,19 @@ pub(crate) fn sad_u16_v4_impl(
     let pred = pred.get(..req_p)?;
     let mask16 = _mm512_set1_epi32(0xffff);
     let mut acc = _mm512_setzero_si512();
+    let pair_sum = |a, b| {
+        let diff = _mm512_sub_epi16(_mm512_max_epu16(a, b), _mm512_min_epu16(a, b));
+        _mm512_add_epi32(
+            _mm512_and_si512(diff, mask16),
+            _mm512_srli_epi32::<16>(diff),
+        )
+    };
     if width == 32 {
         for y in 0..height {
             let a = crate::avx512_v4::load_u16x32(src.get(y * src_stride..)?.first_chunk::<32>()?);
             let b =
                 crate::avx512_v4::load_u16x32(pred.get(y * pred_stride..)?.first_chunk::<32>()?);
-            let diff = _mm512_sub_epi16(_mm512_max_epu16(a, b), _mm512_min_epu16(a, b));
-            let lo = _mm512_and_si512(diff, mask16);
-            let hi = _mm512_srli_epi32::<16>(diff);
-            acc = _mm512_add_epi32(acc, _mm512_add_epi32(lo, hi));
+            acc = _mm512_add_epi32(acc, pair_sum(a, b));
         }
     } else if width.is_multiple_of(32) {
         for y in 0..height {
@@ -421,10 +414,7 @@ pub(crate) fn sad_u16_v4_impl(
             for i in 0..groups {
                 let a = crate::avx512_v4::load_u16x32(&sc[i]);
                 let b = crate::avx512_v4::load_u16x32(&pc[i]);
-                let diff = _mm512_sub_epi16(_mm512_max_epu16(a, b), _mm512_min_epu16(a, b));
-                let lo = _mm512_and_si512(diff, mask16);
-                let hi = _mm512_srli_epi32::<16>(diff);
-                acc = _mm512_add_epi32(acc, _mm512_add_epi32(lo, hi));
+                acc = _mm512_add_epi32(acc, pair_sum(a, b));
             }
         }
     } else if width == 16 {
@@ -441,10 +431,7 @@ pub(crate) fn sad_u16_v4_impl(
             );
             let a = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(a0), a1);
             let b = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(b0), b1);
-            let diff = _mm512_sub_epi16(_mm512_max_epu16(a, b), _mm512_min_epu16(a, b));
-            let lo = _mm512_and_si512(diff, mask16);
-            let hi = _mm512_srli_epi32::<16>(diff);
-            acc = _mm512_add_epi32(acc, _mm512_add_epi32(lo, hi));
+            acc = _mm512_add_epi32(acc, pair_sum(a, b));
             y += 2;
         }
         if y < height {
@@ -453,10 +440,7 @@ pub(crate) fn sad_u16_v4_impl(
                 crate::avx512_v4::load_u16x16(pred.get(y * pred_stride..)?.first_chunk::<16>()?);
             let a = _mm512_zextsi256_si512(a0);
             let b = _mm512_zextsi256_si512(b0);
-            let diff = _mm512_sub_epi16(_mm512_max_epu16(a, b), _mm512_min_epu16(a, b));
-            let lo = _mm512_and_si512(diff, mask16);
-            let hi = _mm512_srli_epi32::<16>(diff);
-            acc = _mm512_add_epi32(acc, _mm512_add_epi32(lo, hi));
+            acc = _mm512_add_epi32(acc, pair_sum(a, b));
         }
     } else {
         return None;
@@ -540,22 +524,11 @@ fn sad_row_candidates_group16(
     for y in 0..height {
         let s4 = src.get(y * src_stride..)?.first_chunk::<4>()?;
         let p19 = pred.get(y * pred_stride + col..)?.first_chunk::<19>()?;
-        let p0 = p19.first_chunk::<16>()?;
-        let p1 = p19[1..].first_chunk::<16>()?;
-        let p2 = p19[2..].first_chunk::<16>()?;
-        let p3 = p19[3..].first_chunk::<16>()?;
-        let sv0 = _mm512_set1_epi32(i32::from(s4[0]));
-        let pv0 = _mm512_cvtepu16_epi32(crate::avx512_v4::load_u16x16(p0));
-        acc = _mm512_add_epi32(acc, _mm512_abs_epi32(_mm512_sub_epi32(sv0, pv0)));
-        let sv1 = _mm512_set1_epi32(i32::from(s4[1]));
-        let pv1 = _mm512_cvtepu16_epi32(crate::avx512_v4::load_u16x16(p1));
-        acc = _mm512_add_epi32(acc, _mm512_abs_epi32(_mm512_sub_epi32(sv1, pv1)));
-        let sv2 = _mm512_set1_epi32(i32::from(s4[2]));
-        let pv2 = _mm512_cvtepu16_epi32(crate::avx512_v4::load_u16x16(p2));
-        acc = _mm512_add_epi32(acc, _mm512_abs_epi32(_mm512_sub_epi32(sv2, pv2)));
-        let sv3 = _mm512_set1_epi32(i32::from(s4[3]));
-        let pv3 = _mm512_cvtepu16_epi32(crate::avx512_v4::load_u16x16(p3));
-        acc = _mm512_add_epi32(acc, _mm512_abs_epi32(_mm512_sub_epi32(sv3, pv3)));
+        for (&pixel, window) in s4.iter().zip(p19.array_windows::<16>()) {
+            let sv = _mm512_set1_epi32(i32::from(pixel));
+            let pv = _mm512_cvtepu16_epi32(crate::avx512_v4::load_u16x16(window));
+            acc = _mm512_add_epi32(acc, _mm512_abs_epi32(_mm512_sub_epi32(sv, pv)));
+        }
     }
     Some(acc)
 }

@@ -20,9 +20,8 @@
 use std::collections::BTreeMap;
 
 use crate::encoder_syntax::{
-    EncoderReferences, FilterRecorder, FrameStart, GdfFlags, IntraTileSyntax, LeafBlock, LrLayout,
-    LrUnit, LrUnitType, Palette, RowReferences, TileEnd, TransformBlock, apply_loop_filters,
-    cdef_unit_grid, merge_tiles,
+    EncoderReferences, FilterRecorder, FrameStart, GdfFlags, IntraTileSyntax, LeafBlock, LrUnit,
+    LrUnitType, Palette, RowReferences, TileEnd, TransformBlock, cdef_unit_grid,
 };
 use crate::headers::FrameFilterParams;
 use splot_core::headers::frame::{
@@ -31,11 +30,10 @@ use splot_core::headers::frame::{
 };
 use splot_core::headers::sequence::{CdefOnSkipTxfm, SequenceHeader, SuperblockSize};
 use splot_parallel::WorkerPool;
-use splot_recon::{DecodedFrame, Plane, PlaneId, PlaneSize, PlaneSlice, ReconSample};
+use splot_recon::{DecodedFrameInfo, PixelFormat, PlaneSize};
 
 use crate::error::{Error, Result};
 use crate::intra_frame::map_tiles;
-use crate::kernels::kernels;
 use crate::padded_source::PaddedSource;
 use crate::preset::{CoeffLevel, FrameKind, PresetContext, PresetParams, ResolutionClass};
 use crate::rd::{Bits, Lambda, RdCost, log2_q8};
@@ -44,6 +42,9 @@ use crate::tile_writer::{
     InterPrediction, KeyFrameTileWriter, LeafChoice, ResidualCoder, SuperblockDecision,
     TileWriterError, TransformDecision, TxType,
 };
+
+pub(crate) use samples::frame_sse;
+use samples::{FilterFrames, PLANES, ReconFrame, Region, Stage};
 
 /// `(pri, sec)` CDEF strengths in the order the search tries them.
 pub(crate) const CDEF_LADDER: [(u8, u8); 16] = [
@@ -425,7 +426,7 @@ impl ResidualCoder for Replay {
 /// One tile coded by its own writer.
 pub(crate) struct CodedTile {
     bytes: Vec<u8>,
-    recon: DecodedFrame<u16>,
+    recon: ReconFrame,
     cdfs: TileEnd,
     recorder: FilterRecorder,
     decisions: FrameDecisions,
@@ -486,19 +487,19 @@ impl CodedTile {
 }
 
 /// The tiles of a frame put together: the bytes and final CDFs of each tile,
-/// the merged reconstruction, filter records and coded filter choices, and the
-/// decisions of each tile.
+/// the merged filter records, and the reconstruction and decisions of each
+/// tile.
 struct MergedTiles {
     bytes: Vec<Vec<u8>>,
     cdfs: Vec<TileEnd>,
-    recon: DecodedFrame<u16>,
+    recons: Vec<ReconFrame>,
     recorder: FilterRecorder,
     decisions: Vec<FrameDecisions>,
 }
 
 impl MergedTiles {
-    /// `tiles` of the frame `core`, in tile order.
-    fn new(core: &FrameHeaderCore, tiles: Vec<CodedTile>) -> Result<Self> {
+    /// The `tiles` of a frame, in tile order.
+    fn new(tiles: Vec<CodedTile>) -> Result<Self> {
         let mut bytes = Vec::with_capacity(tiles.len());
         let mut cdfs = Vec::with_capacity(tiles.len());
         let mut recons = Vec::with_capacity(tiles.len());
@@ -514,14 +515,10 @@ impl MergedTiles {
             }
             decisions.push(tile.decisions);
         }
-        let recon = match <[_; 1]>::try_from(recons) {
-            Ok([recon]) => recon,
-            Err(recons) => merge_tiles(core, &recons).map_err(coding("tile merge"))?,
-        };
         Ok(Self {
             bytes,
             cdfs,
-            recon,
+            recons,
             recorder: recorder.ok_or(Error::Unsupported {
                 what: "a frame without tiles",
             })?,
@@ -547,7 +544,7 @@ pub(crate) struct FilteredFrame {
     pub(crate) filters: FrameFilterParams,
     pub(crate) tiles: Vec<Vec<u8>>,
     pub(crate) cdfs: Vec<TileEnd>,
-    pub(crate) recon: DecodedFrame<u16>,
+    pub(crate) recon: ReconFrame,
     /// `ccso_blk` per plane and CCSO unit, as the frame's references save it.
     pub(crate) ccso_blocks: Vec<Vec<u8>>,
 }
@@ -569,11 +566,11 @@ pub(crate) fn finish_frame(
     let MergedTiles {
         bytes,
         cdfs,
-        recon,
+        recons,
         recorder,
         decisions,
-        ..
-    } = MergedTiles::new(&pass.core, pass.tiles)?;
+    } = MergedTiles::new(pass.tiles)?;
+    let frames = FilterFrames::new(seq, &recorder, source, (&pass.core, recons))?;
     let qindex = pass
         .core
         .quantization_params
@@ -582,6 +579,7 @@ pub(crate) fn finish_frame(
         })?
         .base_q_idx;
     if qindex == 0 {
+        let recon = frames.into_frame(Stage::Recon);
         return Ok(FilteredFrame {
             core: pass.core,
             filters: FrameFilterParams::default(),
@@ -591,7 +589,8 @@ pub(crate) fn finish_frame(
             ccso_blocks: Vec::new(),
         });
     }
-    let luma = recon.coded_luma_size();
+    let info = frames.info();
+    let luma = info.coded_luma_size();
     let (cdef_rows, cdef_cols) =
         cdef_unit_grid((luma.height().div_ceil(4), luma.width().div_ceil(4)));
     let context = frame_preset_context(&pass.core, refs, luma, qindex);
@@ -605,15 +604,15 @@ pub(crate) fn finish_frame(
         contexts.push(context);
     }
     let fast_md = preset.fast_md.at(context);
-    let search = Search {
+    let mut search = Search {
         seq,
         header,
         qindex,
-        source,
         recorder: &recorder,
-        recon: &recon,
+        frames,
+        info,
         cdef_zeros: vec![Some(0); cdef_rows * cdef_cols],
-        lambda: Lambda::from_qindex(qindex, recon.bit_depth())
+        lambda: Lambda::from_qindex(qindex, info.bit_depth())
             .map_err(coding("lambda"))?
             .with_scale_pct(u16::from(preset.lambda_pct)),
         first_pass: &pass.core,
@@ -627,9 +626,10 @@ pub(crate) fn finish_frame(
         #[cfg(test)]
         trial_counts,
     };
-    let (params, syntax, cached_recon) = search.run(preset)?;
+    let (params, syntax, output) = search.run(preset)?;
     cancel.check()?;
     if params == FrameFilterParams::default() {
+        let recon = search.frames.into_frame(Stage::Recon);
         return Ok(FilteredFrame {
             core: pass.core,
             filters: params,
@@ -639,8 +639,12 @@ pub(crate) fn finish_frame(
             ccso_blocks: Vec::new(),
         });
     }
+    let output = output.filter(|_| !needs_tile_replay(&params));
+    if output.is_none() {
+        search.frames.drop_after(Stage::Recon);
+    }
     let core = search.header(&params)?;
-    let (bytes, cdfs, recon, recorder, coded) = if !needs_tile_replay(&params) {
+    let (bytes, cdfs, coded) = if !needs_tile_replay(&params) {
         let cdef_indices = if params.cdef_strengths.len() == 1 {
             if fast_md > 0 {
                 recorder.single_set_cdef_indices(params.cdef_on_skip)
@@ -653,8 +657,6 @@ pub(crate) fn finish_frame(
         (
             bytes,
             cdfs,
-            recon,
-            recorder,
             FilterSyntax {
                 cdef_indices,
                 ..FilterSyntax::default()
@@ -708,35 +710,27 @@ pub(crate) fn finish_frame(
                 coded.gdf_blocks = tile_syntax.gdf_blocks;
             }
         }
-        (r_bytes, r_cdfs, recon, recorder, coded)
+        (r_bytes, r_cdfs, coded)
     };
-    let recon = if let Some(cached) = cached_recon.filter(|_| !needs_tile_replay(&params)) {
-        cached
+    let output = if let Some(output) = output {
+        output
     } else {
         let lr_on: Vec<(LrUnit, LrUnitType)> = coded.lr_on.into_iter().collect();
-        apply_loop_filters(
-            seq,
-            &core,
-            &recorder,
-            &recon,
-            (
-                &coded.cdef_indices,
-                &coded.ccso_blocks,
-                Some(GdfFlags {
-                    blocks: &coded.gdf_blocks,
-                    refs,
-                }),
-            ),
-            &lr_on,
-        )
-        .map_err(coding("loop filters"))?
+        let gdf = GdfFlags {
+            blocks: &coded.gdf_blocks,
+            refs,
+        };
+        let choices = (&coded.cdef_indices[..], &coded.ccso_blocks[..], Some(gdf));
+        let steps = (Stage::Recon, Stage::Restored);
+        search.frames.advance(steps, &core, choices, &lr_on)?;
+        Stage::Restored
     };
     Ok(FilteredFrame {
         core,
         filters: params,
         tiles: bytes,
         cdfs,
-        recon,
+        recon: search.frames.into_frame(output),
         ccso_blocks: coded.ccso_blocks,
     })
 }
@@ -748,9 +742,9 @@ struct Search<'a> {
     seq: &'a SequenceHeader,
     header: HeaderBuilder<'a>,
     qindex: u32,
-    source: &'a PaddedSource,
     recorder: &'a FilterRecorder,
-    recon: &'a DecodedFrame<u16>,
+    frames: FilterFrames<'a>,
+    info: DecodedFrameInfo,
     cdef_zeros: Vec<Option<usize>>,
     lambda: Lambda,
     first_pass: &'a FrameHeaderCore,
@@ -765,24 +759,23 @@ struct Search<'a> {
     trial_counts: Option<std::sync::Arc<TrialCounts>>,
 }
 
-type CdefCandidateSse = (
-    Vec<Vec<(u64, u64)>>,
-    Option<(CdefStrengthSet, DecodedFrame<u16>)>,
-);
+type CdefCandidateSse = (Vec<Vec<(u64, u64)>>, Option<(CdefStrengthSet, ReconFrame)>);
 type CdefResult = (
     u128,
     FrameFilterParams,
     Vec<Option<usize>>,
-    Option<DecodedFrame<u16>>,
+    Option<ReconFrame>,
 );
 
 impl Search<'_> {
+    /// The filters of the frame, the tile syntax they code, and the stage whose
+    /// kept frame already is their output.
     fn run(
-        &self,
+        &mut self,
         preset: &PresetParams,
-    ) -> Result<(FrameFilterParams, FilterSyntax, Option<DecodedFrame<u16>>)> {
+    ) -> Result<(FrameFilterParams, FilterSyntax, Option<Stage>)> {
         let filter = self.seq.filter;
-        let (mut params, mut deblocked_frame) = self.deblocking(preset)?;
+        let mut params = self.deblocking(preset)?;
         let mut syntax = FilterSyntax::default();
         let skip_post_cdef = self.fast_level >= 3 && (self.is_non_ref || self.fast_md >= 2);
         let ccso = filter.enable_ccso && preset.ccso_candidates > 0 && !skip_post_cdef;
@@ -808,8 +801,8 @@ impl Search<'_> {
             && (!filter.enable_gdf || gdf_cap == 0)
             && (self.qindex >= 64 || self.fast_md >= 2)
         {
-            let (pri, sec) = cdef_strength_for_qindex(self.qindex, self.recon.bit_depth());
-            let has_chroma = self.recon.plane(PlaneId::U).is_some();
+            let (pri, sec) = cdef_strength_for_qindex(self.qindex, self.info.bit_depth());
+            let has_chroma = self.has_chroma();
             let (uv_pri, uv_sec) = if has_chroma { (pri, sec) } else { (0, 0) };
             let set = CdefStrengthSet {
                 y_pri_strength: pri,
@@ -817,7 +810,7 @@ impl Search<'_> {
                 uv_pri_strength: uv_pri,
                 uv_sec_strength: uv_sec,
             };
-            params.cdef_damping = cdef_damping(self.qindex, self.recon.bit_depth());
+            params.cdef_damping = cdef_damping(self.qindex, self.info.bit_depth());
             params.cdef_strengths = cdef_sets(&[set])?;
             params.cdef_on_skip = matches!(filter.cdef_on_skip_txfm, CdefOnSkipTxfm::AlwaysOn);
             syntax.cdef_indices = if params.cdef_on_skip {
@@ -826,31 +819,20 @@ impl Search<'_> {
             } else {
                 self.recorder.single_set_cdef_indices(false)
             };
-            let core = self.header(&params)?;
-            let frame = apply_loop_filters(
-                self.seq,
-                &core,
-                self.recorder,
-                self.recon,
-                (&syntax.cdef_indices, &[], None),
-                &[],
-            )
-            .map_err(coding("loop filters"))?;
-            return Ok((params, syntax, Some(frame)));
+            self.filter(&params, &syntax)?;
+            return Ok((params, syntax, Some(Stage::Filtered)));
         }
         let need_deblocked = params.deblocking != [false; 4]
             && (cdef
                 || ccso
                 || (filter.enable_gdf && gdf_cap > 0)
                 || (will_lr && preset.wiener_ns > 0));
-        if deblocked_frame.is_none() && need_deblocked {
-            deblocked_frame = Some(self.filtered(&params, self.recon, &[])?);
+        if need_deblocked && !self.frames.has(Stage::Deblocked) {
+            self.deblock(&params)?;
         }
-        let deblocked = deblocked_frame.as_ref().unwrap_or(self.recon);
-        let mut cached_cdef = None;
         let mut keep_deblocked = false;
         if cdef {
-            let derived = cdef_damping(self.qindex, self.recon.bit_depth());
+            let derived = cdef_damping(self.qindex, self.info.bit_depth());
             let dampings = (3..=6)
                 .filter(|&d| self.fast_level < 2 && preset.cdef_damping_search && d != derived);
             let skip_trials: &[bool] = match filter.cdef_on_skip_txfm {
@@ -860,11 +842,11 @@ impl Search<'_> {
                 CdefOnSkipTxfm::Adaptive | CdefOnSkipTxfm::Disabled => &[false],
                 CdefOnSkipTxfm::AlwaysOn => &[true],
             };
-            let mut best = self.cdef(preset, deblocked, skip_trials[0], derived)?;
+            let mut best = self.cdef(preset, skip_trials[0], derived)?;
             for damping in core::iter::once(derived).chain(dampings) {
                 for &on_skip in skip_trials {
                     if (damping, on_skip) != (derived, skip_trials[0]) {
-                        let trial = self.cdef(preset, deblocked, on_skip, damping)?;
+                        let trial = self.cdef(preset, on_skip, damping)?;
                         if trial.0 < best.0 {
                             best = trial;
                         }
@@ -876,18 +858,16 @@ impl Search<'_> {
             params.cdef_strengths = cdef.cdef_strengths;
             params.cdef_on_skip = cdef.cdef_on_skip;
             syntax.cdef_indices = indices;
-            if params.cdef_strengths.is_empty() {
-                keep_deblocked = true;
-            } else {
-                cached_cdef = cdef_frame;
+            keep_deblocked = params.cdef_strengths.is_empty();
+            if let Some(frame) = cdef_frame {
+                self.frames.keep(Stage::Filtered, frame);
             }
         }
         if ccso {
-            (params.ccso, syntax.ccso_blocks) =
-                self.ccso(&params, &syntax, deblocked, preset, &mut cached_cdef)?;
+            (params.ccso, syntax.ccso_blocks) = self.ccso(&params, &syntax, preset)?;
             if params.ccso.iter().any(|p| p.ccso_planes) {
                 keep_deblocked = false;
-                cached_cdef = None;
+                self.frames.drop_after(Stage::Deblocked);
             } else if !params.cdef_strengths.is_empty() {
                 keep_deblocked = false;
             }
@@ -919,42 +899,24 @@ impl Search<'_> {
                 preset.lr_unit_sizes
             };
             let (chosen, lr_on) = if preset.wiener_ns > 0 {
-                let cdef_applied = !params.cdef_strengths.is_empty();
-                let pre_cdef = (cdef_applied || ccso_active).then_some(deblocked);
-                if cached_cdef.is_none() && (cdef_applied || ccso_active) {
-                    let off_core = self.header(&params)?;
-                    cached_cdef = Some(
-                        apply_loop_filters(
-                            self.seq,
-                            &off_core,
-                            self.recorder,
-                            self.recon,
-                            (&syntax.cdef_indices, &syntax.ccso_blocks, None),
-                            &[],
-                        )
-                        .map_err(coding("loop filters"))?,
-                    );
+                if !self.frames.has(Stage::Filtered)
+                    && (!params.cdef_strengths.is_empty() || ccso_active)
+                {
+                    self.filter(&params, &syntax)?;
                 }
-                let off = cached_cdef.as_ref().unwrap_or(deblocked);
                 let mut pc_classes = None;
-                let mut best = self.restoration_luma_rd(
-                    &candidate(unit),
-                    (preset, pre_cdef, off),
-                    &mut pc_classes,
-                )?;
+                let mut best =
+                    self.restoration_luma_rd(&candidate(unit), preset, &mut pc_classes)?;
                 for size in (1..unit_sizes).map(|k| unit << k).filter(|&s| s <= 512) {
                     if wienerns::units_fit_tiles(self.first_pass, size) {
-                        let trial = self.restoration_luma_rd(
-                            &candidate(size),
-                            (preset, pre_cdef, off),
-                            &mut pc_classes,
-                        )?;
+                        let trial =
+                            self.restoration_luma_rd(&candidate(size), preset, &mut pc_classes)?;
                         if trial.cost < best.cost {
                             best = trial;
                         }
                     }
                 }
-                let best = self.restoration_chroma_rd(best, (preset, pre_cdef, off), unit)?;
+                let best = self.restoration_chroma_rd(best, preset, unit)?;
                 (best.params, best.lr_on)
             } else if filter.lr_pc_wiener_disabled {
                 (candidate(unit), BTreeMap::new())
@@ -970,81 +932,80 @@ impl Search<'_> {
                 syntax.lr_on = lr_on;
             }
         }
-        let gdf_cap = match self.fast_level {
-            0 => usize::from(preset.gdf_candidates),
-            1 => usize::from(preset.gdf_candidates).min(4),
-            _ if skip_post_cdef => 0,
-            _ => usize::from(preset.gdf_candidates).min(2),
-        };
-        let cdef_ccso_ref = cached_cdef
-            .as_ref()
-            .or_else(|| (params.cdef_strengths.is_empty() && !ccso_active).then_some(deblocked));
         if filter.enable_gdf
             && gdf_cap > 0
-            && let Some((gdf, blocks)) =
-                self.gdf(&params, &syntax, gdf_cap, deblocked, cdef_ccso_ref)?
+            && let Some((gdf, blocks)) = self.gdf(&params, &syntax, gdf_cap)?
         {
             keep_deblocked = false;
-            cached_cdef = None;
+            self.frames.drop_after(Stage::Deblocked);
             params.gdf = Some(gdf);
             syntax.gdf_blocks = blocks;
         }
         if lr_modified {
             keep_deblocked = false;
-            cached_cdef = None;
+            self.frames.drop_after(Stage::Deblocked);
         }
-        let cached_recon = if keep_deblocked {
-            deblocked_frame
+        let output = if keep_deblocked {
+            Stage::Deblocked
         } else {
-            cached_cdef
+            Stage::Filtered
         };
-        Ok((params, syntax, cached_recon))
+        Ok((params, syntax, self.frames.has(output).then_some(output)))
     }
 
     fn header(&self, params: &FrameFilterParams) -> Result<FrameHeaderCore> {
         (self.header)(params)
     }
 
-    /// `frame` filtered with `params`, every `cdef_idx` `0`, and `lr_on` units on.
-    fn filtered(
-        &self,
-        params: &FrameFilterParams,
-        frame: &DecodedFrame<u16>,
-        lr_on: &[(LrUnit, LrUnitType)],
-    ) -> Result<DecodedFrame<u16>> {
+    fn has_chroma(&self) -> bool {
+        self.info.pixel_format() != PixelFormat::Monochrome
+    }
+
+    /// Keeps the reconstruction deblocked with `params`.
+    fn deblock(&mut self, params: &FrameFilterParams) -> Result<()> {
         self.cancel.check()?;
         let core = self.header(params)?;
-        apply_loop_filters(
-            self.seq,
-            &core,
-            self.recorder,
-            frame,
-            (&self.cdef_zeros, &[], None),
-            lr_on,
-        )
-        .map_err(coding("loop filters"))
+        let (steps, choices) = (
+            (Stage::Recon, Stage::Deblocked),
+            (&self.cdef_zeros[..], &[][..], None),
+        );
+        self.frames.advance(steps, &core, choices, &[])
+    }
+
+    /// Keeps the reconstruction filtered up to CCSO with `params` and `syntax`.
+    fn filter(&mut self, params: &FrameFilterParams, syntax: &FilterSyntax) -> Result<()> {
+        let core = self.header(params)?;
+        let steps = (Stage::Recon, Stage::Filtered);
+        let choices = (&syntax.cdef_indices[..], &syntax.ccso_blocks[..], None);
+        self.frames.advance(steps, &core, choices, &[])
     }
 
     fn cdef_grid(&self) -> (usize, usize) {
-        let luma = self.recon.coded_luma_size();
+        let luma = self.info.coded_luma_size();
         cdef_unit_grid((luma.height().div_ceil(4), luma.width().div_ceil(4)))
     }
 
-    /// Evaluates each deblocking trial on `self.recon` in parallel when a
-    /// worker pool is present, preserving trial order.
-    fn trial_sse(&self, trials: Vec<FrameFilterParams>, luma_only: bool) -> Result<Vec<[u64; 3]>> {
+    /// The squared error of `planes` after each deblocking trial on the
+    /// reconstruction, in trial order. The trials run in parallel when a
+    /// worker pool is present.
+    fn trial_sse(
+        &self,
+        trials: Vec<FrameFilterParams>,
+        planes: &[Region],
+    ) -> Result<Vec<Vec<u64>>> {
         map_tiles(self.pool, trials, |params| {
             #[cfg(test)]
             {
                 record_worker_trial(self.trial_counts.as_ref(), |c| &c.deblock);
                 record_trial(self.trial_counts.as_ref(), |c| &c.deblock_total);
             }
-            let frame = self.filtered(&params, self.recon, &[])?;
-            Ok(if luma_only {
-                [self.sse(&frame, 0, (0, 0, usize::MAX, usize::MAX)), 0, 0]
-            } else {
-                frame_sse(self.source.views(), &frame)?
-            })
+            self.cancel.check()?;
+            let core = self.header(&params)?;
+            let choices = (&self.cdef_zeros[..], &[][..], None);
+            let trial = self
+                .frames
+                .trial(Stage::Recon, &core, choices, &[], planes)?;
+            Ok(trial.0)
         })
     }
 
@@ -1059,11 +1020,8 @@ impl Search<'_> {
     /// filters prediction sub-unit edges unless that raises the summed SSE
     /// (always without the search).
     #[inline(never)]
-    fn deblocking(
-        &self,
-        preset: &PresetParams,
-    ) -> Result<(FrameFilterParams, Option<DecodedFrame<u16>>)> {
-        let chroma = self.recon.plane(PlaneId::U).is_some();
+    fn deblocking(&mut self, preset: &PresetParams) -> Result<FrameFilterParams> {
+        let chroma = self.has_chroma();
         let on = FrameFilterParams {
             deblocking: [true, true, chroma, chroma],
             ..FrameFilterParams::default()
@@ -1071,21 +1029,18 @@ impl Search<'_> {
         let sub_pu =
             self.seq.inter.enable_df_sub_pu && self.first_pass.frame_type == Some(FrameType::Inter);
         if self.fast_level >= 3 && self.fast_md >= 2 && self.is_non_ref {
-            return Ok((FrameFilterParams::default(), None));
+            return Ok(FrameFilterParams::default());
         }
         if preset.loop_filter_search == 0 || self.fast_level >= 3 {
-            return Ok((
-                FrameFilterParams {
-                    deblocking_sub_pu: sub_pu,
-                    ..on
-                },
-                None,
-            ));
+            return Ok(FrameFilterParams {
+                deblocking_sub_pu: sub_pu,
+                ..on
+            });
         }
         let bits = u32::from(self.seq.filter.df_par_bits_minus_2) + 2;
         let levels = [0, 3, 5, usize::MAX][usize::from(preset.loop_filter_search).min(3)];
         let ladder: Vec<i32> = deblock_ladder(bits).take(levels).collect();
-        let off = frame_sse(self.source.views(), self.recon)?;
+        let off = self.frames.sse(Stage::Recon, &PLANES);
         let mut best: [(u64, Option<i32>); 3] = core::array::from_fn(|plane| (off[plane], None));
         let trials: Vec<FrameFilterParams> = ladder
             .iter()
@@ -1094,7 +1049,7 @@ impl Search<'_> {
                 ..on
             })
             .collect();
-        for (&delta, sse) in ladder.iter().zip(self.trial_sse(trials, false)?) {
+        for (&delta, sse) in ladder.iter().zip(self.trial_sse(trials, &PLANES)?) {
             for (best, sse) in best.iter_mut().zip(sse) {
                 if sse < best.0 {
                     *best = (sse, Some(delta));
@@ -1122,7 +1077,8 @@ impl Search<'_> {
                     .collect();
                 let trials: Vec<FrameFilterParams> =
                     candidates.iter().map(|&trial| params_of(trial)).collect();
-                for (trial, sse) in candidates.into_iter().zip(self.trial_sse(trials, true)?) {
+                let errors = self.trial_sse(trials, &PLANES[..1])?;
+                for (trial, sse) in candidates.into_iter().zip(errors) {
                     if sse[0] < luma_sse {
                         (luma_sse, planes) = (sse[0], trial);
                     }
@@ -1131,57 +1087,65 @@ impl Search<'_> {
             best[0].0 = luma_sse;
         }
         let mut params = params_of(planes);
-        let mut cached = None;
         if sub_pu && params.deblocking != [false; 4] {
-            let on = FrameFilterParams {
+            self.deblock(&FrameFilterParams {
                 deblocking_sub_pu: true,
                 ..params
-            };
-            let frame = self.filtered(&on, self.recon, &[])?;
-            let sse: u64 = frame_sse(self.source.views(), &frame)?.iter().sum();
+            })?;
+            let sse: u64 = self.frames.sse(Stage::Deblocked, &PLANES).iter().sum();
             params.deblocking_sub_pu = sse <= best.iter().map(|&(sse, _)| sse).sum();
-            if params.deblocking_sub_pu {
-                cached = Some(frame);
+            if !params.deblocking_sub_pu {
+                self.frames.drop_after(Stage::Recon);
             }
         }
-        Ok((params, cached))
+        Ok(params)
     }
 
-    /// Evaluates each CDEF `(pri, sec)` candidate on `deblocked` and returns
-    /// per-unit `(luma, chroma)` SSE. With `reuse_zero`, `(0, 0)` measures
-    /// `deblocked` directly without running `apply_loop_filters`.
+    /// The regions of the 64x64 CDEF units that the search measures, plane by
+    /// plane, and their number in each unit: the fastest one samples the luma
+    /// of every eighth unit.
+    fn cdef_regions(&self) -> (Vec<Region>, usize) {
+        let (rows, cols) = self.cdef_grid();
+        let sampled = self.fast_md > 0 && self.fast_level >= 3;
+        let planes = if sampled { 1 } else { 3 };
+        let format = self.info.pixel_format();
+        let chroma = (64 >> format.subsampling_x(), 64 >> format.subsampling_y());
+        let regions = (0..rows * cols)
+            .map(|unit| (unit / cols, unit % cols))
+            .filter(|(row, col)| !sampled || (row + col).is_multiple_of(8))
+            .flat_map(|(row, col)| {
+                (0..planes).map(move |plane| {
+                    let (w, h) = if plane == 0 { (64, 64) } else { chroma };
+                    (plane, (col * w, row * h, w, h))
+                })
+            })
+            .collect();
+        (regions, planes)
+    }
+
+    /// Evaluates each CDEF `(pri, sec)` candidate on the deblocked frame and
+    /// returns per-unit `(luma, chroma)` SSE. With `reuse_zero`, `(0, 0)`
+    /// measures the deblocked frame directly without running CDEF.
     #[inline(never)]
     fn cdef_candidate_sse(
         &self,
         candidates: Vec<(u8, u8)>,
-        deblocked: &DecodedFrame<u16>,
         cdef_indices: &[Option<usize>],
         (on_skip, damping, has_chroma, reuse_zero, keep_frame): (bool, u8, bool, bool, bool),
     ) -> Result<CdefCandidateSse> {
-        let (rows, cols) = self.cdef_grid();
-        let units = rows * cols;
-        let sample_sse = |frame: &DecodedFrame<u16>| -> Vec<(u64, u64)> {
-            if self.fast_md > 0 && self.fast_level >= 3 {
-                (0..units)
-                    .filter(|unit| ((unit / cols) + (unit % cols)).is_multiple_of(8))
-                    .map(|unit| {
-                        (
-                            self.sse(frame, 0, ((unit % cols) * 64, (unit / cols) * 64, 64, 64)),
-                            0,
-                        )
-                    })
-                    .collect()
-            } else {
-                (0..units)
-                    .map(|unit| self.cdef_unit_sse(frame, unit / cols, unit % cols))
-                    .collect()
-            }
+        let (regions, planes) = self.cdef_regions();
+        let per_unit = |sse: Vec<u64>| -> Vec<(u64, u64)> {
+            let units = sse.chunks_exact(planes);
+            units
+                .map(|unit| (unit[0], unit[1..].iter().sum()))
+                .collect()
         };
         let uv_strengths = |(pri, sec)| if has_chroma { (pri, sec) } else { (0, 0) };
         let keep_single = keep_frame && candidates.len() <= 2;
         let mut results = map_tiles(self.pool, candidates, |(pri, sec)| {
             if reuse_zero && pri == 0 && sec == 0 {
-                return Ok((sample_sse(deblocked), None));
+                let sse = self.frames.sse(Stage::Deblocked, &regions);
+                return Ok((per_unit(sse), None));
             }
             #[cfg(test)]
             {
@@ -1202,18 +1166,12 @@ impl Search<'_> {
                 ..FrameFilterParams::default()
             };
             let core = self.header(&params)?;
-            let frame = apply_loop_filters(
-                self.seq,
-                &core,
-                self.recorder,
-                deblocked,
-                (cdef_indices, &[], None),
-                &[],
-            )
-            .map_err(coding("loop filters"))?;
-            let sse = sample_sse(&frame);
+            let choices = (cdef_indices, &[][..], None);
+            let (sse, frame) =
+                self.frames
+                    .trial(Stage::Deblocked, &core, choices, &[], &regions)?;
             Ok((
-                sse,
+                per_unit(sse),
                 (keep_single && (pri, sec) != (0, 0)).then_some((set, frame)),
             ))
         })?;
@@ -1264,20 +1222,14 @@ impl Search<'_> {
     /// SSE plus the approximate index rate on the deblocked frame, with CDEF
     /// on skipped transform blocks when `on_skip`, and their RD cost.
     #[inline(never)]
-    fn cdef(
-        &self,
-        preset: &PresetParams,
-        deblocked: &DecodedFrame<u16>,
-        on_skip: bool,
-        damping: u8,
-    ) -> Result<CdefResult> {
+    fn cdef(&self, preset: &PresetParams, on_skip: bool, damping: u8) -> Result<CdefResult> {
         let count = match preset.cdef_pairs {
             0 => [8, 12, 16][usize::from(preset.loop_filter_search).min(2)],
             pairs => usize::from(pairs),
         };
         let (rows, cols) = self.cdef_grid();
         let units = rows * cols;
-        let has_chroma = deblocked.plane(PlaneId::U).is_some();
+        let has_chroma = self.has_chroma();
         let uv_strengths = |(pri, sec)| if has_chroma { (pri, sec) } else { (0, 0) };
         let preset_max = MAX_CDEF_STRENGTH_SETS.min(usize::from(preset.cdef_strengths));
         let (mut candidates, tie_chroma, max_sets, do_refine) = match self.fast_level {
@@ -1289,7 +1241,7 @@ impl Search<'_> {
             _ => (
                 vec![
                     (0, 0),
-                    cdef_strength_for_qindex(self.qindex, self.recon.bit_depth()),
+                    cdef_strength_for_qindex(self.qindex, self.info.bit_depth()),
                 ],
                 true,
                 1,
@@ -1302,7 +1254,6 @@ impl Search<'_> {
         let cdef_indices = single_indices.as_deref().unwrap_or(&self.cdef_zeros);
         let (mut sse, kept_frame) = self.cdef_candidate_sse(
             candidates.clone(),
-            deblocked,
             cdef_indices,
             (
                 on_skip,
@@ -1317,7 +1268,6 @@ impl Search<'_> {
             if !refine.is_empty() {
                 let (refine_sse, _) = self.cdef_candidate_sse(
                     refine.clone(),
-                    deblocked,
                     &self.cdef_zeros,
                     (on_skip, damping, has_chroma, true, false),
                 )?;
@@ -1428,28 +1378,14 @@ impl Search<'_> {
         Ok((best_total, choice, indices, matching_kept))
     }
 
-    /// `(luma, chroma)` SSE of one 64x64 CDEF unit.
-    fn cdef_unit_sse(&self, frame: &DecodedFrame<u16>, row: usize, col: usize) -> (u64, u64) {
-        let luma = self.sse(frame, 0, (col * 64, row * 64, 64, 64));
-        let format = frame.info().pixel_format();
-        let (w, h) = (64 >> format.subsampling_x(), 64 >> format.subsampling_y());
-        let chroma = (1..3)
-            .map(|plane| self.sse(frame, plane, (col * w, row * h, w, h)))
-            .sum();
-        (luma, chroma)
-    }
-
     /// The CCSO choice on top of the CDEF choice of `params` and `syntax`.
-    /// Reuses `cached_cdef` when present, or caches the CDEF output inside
-    /// `cached_cdef` when CDEF is active.
+    /// Keeps the CDEF output when CDEF is active.
     #[inline(never)]
     fn ccso(
-        &self,
+        &mut self,
         params: &FrameFilterParams,
         syntax: &FilterSyntax,
-        deblocked: &DecodedFrame<u16>,
         preset: &PresetParams,
-        cached_cdef: &mut Option<DecodedFrame<u16>>,
     ) -> Result<ccso::CcsoChoice> {
         let cdef = FrameFilterParams {
             cdef_damping: params.cdef_damping,
@@ -1457,19 +1393,11 @@ impl Search<'_> {
             cdef_on_skip: params.cdef_on_skip,
             ..FrameFilterParams::default()
         };
-        if cached_cdef.is_none() && !cdef.cdef_strengths.is_empty() {
+        if !self.frames.has(Stage::Filtered) && !cdef.cdef_strengths.is_empty() {
             let core = self.header(&cdef)?;
-            *cached_cdef = Some(
-                apply_loop_filters(
-                    self.seq,
-                    &core,
-                    self.recorder,
-                    deblocked,
-                    (&syntax.cdef_indices, &[], None),
-                    &[],
-                )
-                .map_err(coding("loop filters"))?,
-            );
+            let steps = (Stage::Deblocked, Stage::Filtered);
+            let choices = (&syntax.cdef_indices[..], &[][..], None);
+            self.frames.advance(steps, &core, choices, &[])?;
         }
         let core = self.header(&FrameFilterParams {
             ccso: [ccso::placeholder_plane(); 3],
@@ -1481,9 +1409,7 @@ impl Search<'_> {
                 seq: self.seq,
                 core: &core,
                 start: self.start,
-                deblocked,
-                filtered: cached_cdef.as_ref().unwrap_or(deblocked),
-                source: self.source,
+                frames: &self.frames,
                 lambda: self.lambda,
                 pool: self.pool,
                 reuse: (!fast_ccso && preset.ccso_reuse > 0).then_some(self.refs),
@@ -1496,114 +1422,6 @@ impl Search<'_> {
             preset.ccso_bo_band_log2,
         )
     }
-
-    /// The luma PC-Wiener units that lower the SSE of `params` (whose loop
-    /// restoration is on) with the CDEF and CCSO choices of `syntax`.
-    #[inline(never)]
-    fn restoration(
-        &self,
-        params: &FrameFilterParams,
-        syntax: &FilterSyntax,
-    ) -> Result<BTreeMap<LrUnit, LrUnitType>> {
-        let core = self.header(params)?;
-        let layouts = LrLayout::tiles(self.seq, &core).map_err(coding("restoration layout"))?;
-        let mut tile_units = Vec::new();
-        for layout in &layouts {
-            for unit in layout.all_units().map_err(coding("restoration layout"))? {
-                tile_units.push((layout, unit));
-            }
-        }
-        let units: Vec<_> = tile_units
-            .iter()
-            .map(|&(_, unit)| (unit, LrUnitType::PcWiener))
-            .collect();
-        let run = |lr_on: &[(LrUnit, LrUnitType)]| {
-            apply_loop_filters(
-                self.seq,
-                &core,
-                self.recorder,
-                self.recon,
-                (&syntax.cdef_indices, &syntax.ccso_blocks, None),
-                lr_on,
-            )
-            .map_err(coding("loop filters"))
-        };
-        let off = run(&[])?;
-        let on = run(&units)?;
-        let mut chosen = BTreeMap::new();
-        for (layout, unit) in tile_units {
-            let (mut sse_on, mut sse_off) = (0, 0);
-            for block in layout
-                .unit_sources(unit, on.info())
-                .map_err(coding("restoration unit"))?
-            {
-                let rect = block.rect;
-                let rect = (rect.x(), rect.y(), rect.width(), rect.height());
-                sse_on += self.sse(&on, unit.plane, rect);
-                sse_off += self.sse(&off, unit.plane, rect);
-            }
-            if sse_on < sse_off {
-                chosen.insert(unit, LrUnitType::PcWiener);
-            }
-        }
-        Ok(chosen)
-    }
-
-    /// SSE of plane `plane` over the visible part of `(left, top, width, height)`.
-    fn sse(
-        &self,
-        frame: &DecodedFrame<u16>,
-        plane: usize,
-        rect: (usize, usize, usize, usize),
-    ) -> u64 {
-        let id = [PlaneId::Y, PlaneId::U, PlaneId::V][plane];
-        match (self.source.views()[plane], frame.plane(id)) {
-            (Some(source), Some(plane)) => plane_sse(source, plane, rect),
-            _ => 0,
-        }
-    }
-}
-
-/// SSE of each visible plane of `frame` against `source`, which must have the
-/// same planes and sizes.
-pub(crate) fn frame_sse<S: ReconSample, T: ReconSample>(
-    source: [Option<PlaneSlice<'_, S>>; 3],
-    frame: &DecodedFrame<T>,
-) -> Result<[u64; 3]> {
-    let mut sse = [0; 3];
-    let planes = [PlaneId::Y, PlaneId::U, PlaneId::V].map(|id| frame.plane(id));
-    for (sse, pair) in sse.iter_mut().zip(source.into_iter().zip(planes)) {
-        match pair {
-            (Some(source), Some(plane)) if source.visible_size() == plane.visible_size() => {
-                *sse = plane_sse(source, plane, (0, 0, usize::MAX, usize::MAX));
-            }
-            (None, None) => {}
-            _ => return Err(Error::ReconSizeMismatch),
-        }
-    }
-    Ok(sse)
-}
-
-/// SSE of `plane` against `source` over the visible part of
-/// `(left, top, width, height)`.
-fn plane_sse<S: ReconSample, T: ReconSample>(
-    source: PlaneSlice<'_, S>,
-    plane: &Plane<T>,
-    (left, top, width, height): (usize, usize, usize, usize),
-) -> u64 {
-    let right = left.saturating_add(width).min(source.width());
-    let bottom = top.saturating_add(height).min(source.height());
-    let stride = plane.stride_samples();
-    let kernels = kernels();
-    (top..bottom)
-        .map(|row| {
-            let coded = plane
-                .samples()
-                .get(row * stride + left..row * stride + right);
-            let original = source.row(row).get(left..right);
-            kernels.sse_row(coded.unwrap_or(&[]), original.unwrap_or(&[]))
-        })
-        .sum()
 }
 
 /// `DfDeltaQ` values of `f(bits)` (§ 5.18.5.2) in the order the search tries
@@ -1735,6 +1553,7 @@ fn cdef_rate(sets: usize, units: usize) -> Bits {
 pub(crate) mod ccso;
 #[path = "loop_filter_gdf.rs"]
 mod gdf;
+mod samples;
 #[path = "loop_filter_wienerns.rs"]
 mod wienerns;
 

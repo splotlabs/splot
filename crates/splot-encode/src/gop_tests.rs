@@ -589,11 +589,8 @@ fn a_repeat_run_stops_inside_half_the_order_hint_window() {
     assert_eq!(off.next_len(3, true), Some(2));
 }
 
-/// With `open_loop_key = 1` each periodic key frame is the hidden first frame
-/// of the mini-GOP that ends at it, coded as an open-loop key frame that
-/// refreshes one slot; the frames before it in that mini-GOP and their
-/// show-existing frames are leading; after it only its slot stays valid. The
-/// first frame and a scene cut stay closed-loop.
+/// Explicit open-loop keys share a temporal unit with the first output.
+/// Leading frames must preserve both slots until the next regular unit.
 #[test]
 fn periodic_key_frames_open_their_mini_gops() {
     let mut planner = GopPlanner::new(NonZeroU32::new(12).unwrap(), 4).with_open_loop_key(1);
@@ -632,16 +629,24 @@ fn periodic_key_frames_open_their_mini_gops() {
             "{key}: order hint"
         );
         let at = frames.iter().position(|frame| frame == olk).unwrap();
-        let leading: Vec<u64> = frames[at + 1..]
-            .iter()
-            .take_while(|frame| frame.display_index < key)
-            .map(|frame| frame.display_index)
-            .collect();
-        assert_eq!(leading, [key - 2, key - 3, key - 1]);
-        assert!(frames[at + 1..at + 4].iter().all(|frame| frame.leading));
-        let regular = frames[at + 4];
+        let [output, hidden, shown, regular] = frames[at + 1..=at + 4] else {
+            unreachable!()
+        };
+        assert!(output.show_frame && !output.leading && !output.opens_temporal_unit);
+        assert!(output.closes_temporal_unit && output.display_index == key - 3);
+        assert_eq!(output.ref_slots, olk.refresh_frame_flags);
+        let retained = olk.refresh_frame_flags | output.refresh_frame_flags;
+        assert_eq!(retained.count_ones(), 2);
+        assert_eq!(
+            (hidden.display_index, shown.display_index),
+            (key - 1, key - 2)
+        );
+        for frame in [hidden, shown] {
+            assert!(frame.leading);
+            assert_eq!(frame.refresh_frame_flags & retained, 0);
+        }
         assert!(!regular.leading && regular.display_index > key);
-        assert_eq!(regular.ref_slots, olk.refresh_frame_flags);
+        assert_eq!(regular.ref_slots, retained);
     }
     let sefs: Vec<(u64, bool)> = steps
         .iter()
@@ -658,19 +663,54 @@ fn periodic_key_frames_open_their_mini_gops() {
     assert_eq!(
         sefs,
         [
-            (10, true),
+            (11, true),
             (12, false),
             (14, false),
             (16, false),
             (18, false),
             (20, false),
-            (22, true),
+            (23, true),
             (24, false)
         ]
     );
 }
 
-/// An open-loop key frame without a leading frame stays closed-loop: with
+#[test]
+fn explicit_open_loop_keys_fit_the_minimum_slots() {
+    for size in 2u8..=32 {
+        for repeat in [false, true] {
+            let key = if repeat { 2 * size - 1 } else { size };
+            let planner = GopPlanner::new(NonZeroU32::new(key.into()).unwrap(), size)
+                .with_ref_slots(1 + size.ilog2() as u8)
+                .with_open_loop_key(1)
+                .with_sef_repeat(repeat);
+            let repeats: Vec<_> = (2..u64::from(key)).step_by(2).filter(|_| repeat).collect();
+            let steps = plan_all(planner, usize::from(key) + 1, &repeats);
+            assert!(
+                steps
+                    .iter()
+                    .filter_map(GopStep::output)
+                    .eq(0..=u64::from(key))
+            );
+            assert!(
+                steps
+                    .iter()
+                    .any(|s| matches!(s, GopStep::Code(f) if f.open_loop))
+            );
+            let outputs = steps.iter().filter_map(|s| match *s {
+                GopStep::ShowExisting {
+                    display_index,
+                    order_hint: Some(_),
+                    ..
+                } => Some(display_index),
+                _ => None,
+            });
+            assert!(outputs.eq(repeats));
+        }
+    }
+}
+
+/// A periodic key without an earlier picture in its mini-GOP stays closed-loop: with
 /// mini-GOPs of one frame every periodic key frame is a closed-loop key frame.
 #[test]
 fn key_frames_without_leading_frames_stay_closed_loop() {
