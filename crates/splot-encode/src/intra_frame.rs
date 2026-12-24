@@ -2146,7 +2146,6 @@ impl SourceResidualCoder<'_> {
             let mut rates = CdfCoeffRates::new(syntax, tx, rows);
             if use_tcq {
                 tcq(
-                    kernels(),
                     &block,
                     coeffs,
                     (&mut rates, trellis),

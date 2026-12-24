@@ -4,13 +4,19 @@
 //! Rates of the § 5.20.7.27 `coeffs()` syntax, priced by running the writer's
 //! own walk into a [`RateSink`], and the CDF-backed RDOQ rate model.
 
-use crate::encoder_syntax::{IntraTileSyntax, TransformBlock};
-use crate::symbol_encoder::{SymbolSink, adapt_cdf_u16};
+use crate::encoder_syntax::{IntraTileSyntax, TransformBlock, tcq_quantizer};
+use crate::symbol_encoder::{SymbolSink, adapt_cdf_u16, adapt_cdf_u16_arity, adapt_row4};
 use crate::write::WriteResult;
-use splot_core::symbol::Symbol;
+use splot_core::symbol::{Symbol, row_word};
+use splot_decode::codec_shared::tile_payload::cdf::CoeffBaseRow;
+use splot_decode::codec_shared::tile_payload::cdf::coeff_context::{
+    CoeffBaseSelection, coeff_base_eob_ctx,
+};
+use splot_decode::codec_shared::tile_payload::coeff_loop::tx_class_index;
+use splot_decode::codec_shared::tile_payload::general_intra_residual::txb_skip_tx_size_ctx;
 
 use super::{
-    Bits, fill_row_costs_n, row_costs, symbol_cost, symbol_cost_n, symbol_cost_zero_n, unary_cost,
+    Bits, fill_row_costs_n, row_costs, symbol_cost, symbol_cost_n, symbol_cost_row4, unary_cost,
 };
 use crate::kernels::rdoq::{BASE_SYMBOLS, BIT, BR_SYMBOLS, CoeffRates, LevelContext, RdoqBlock};
 use crate::tile_writer::coeffs::{adjusted_log2, code_coeffs};
@@ -55,31 +61,33 @@ impl SymbolSink for RateSink {
         Ok(())
     }
 
-    #[inline]
+    #[expect(clippy::inline_always, reason = "hot path of coefficient walk")]
+    #[inline(always)]
     fn symbol_n<const N: usize>(&mut self, cdf: &mut [u16], value: Symbol) -> WriteResult<()> {
-        self.bits += symbol_cost_n::<N>(cdf, usize::from(value.get()));
+        let symbol = usize::from(value.get());
+        if N == 4 && symbol < N && cdf.len() == N + 1 {
+            let row = row_word(cdf);
+            self.bits += symbol_cost_row4(row, symbol);
+            if self.adapt {
+                adapt_row4(cdf, row, value.get())?;
+            }
+            return Ok(());
+        }
+        self.bits += symbol_cost_n::<N>(cdf, symbol);
         if self.adapt {
-            adapt_cdf_u16(cdf, value)?;
+            adapt_cdf_u16_arity::<N>(cdf, value)?;
         }
         Ok(())
     }
 
-    #[inline]
+    #[expect(clippy::inline_always, reason = "hot path of coefficient walk")]
+    #[inline(always)]
     fn symbol_coeff_n<const N: usize>(
         &mut self,
         cdf: &mut [u16],
         value: Symbol,
     ) -> WriteResult<()> {
         self.symbol_n::<N>(cdf, value)
-    }
-
-    #[inline]
-    fn symbol_zero_n<const N: usize>(&mut self, cdf: &mut [u16]) -> WriteResult<()> {
-        self.bits += symbol_cost_zero_n::<N>(cdf);
-        if self.adapt {
-            adapt_cdf_u16(cdf, Symbol::new(0))?;
-        }
-        Ok(())
     }
 
     #[inline]
@@ -143,64 +151,74 @@ struct EobRateCache {
 pub(crate) struct CdfCoeffRates<'a> {
     syntax: &'a mut IntraTileSyntax,
     tx: &'a TransformBlock,
+    tx_size_ctx: usize,
     rows: &'a mut RowCaches,
     eob_cache: Option<Result<EobRateCache>>,
 }
 
-/// The base and `coeff_br` costs of the rows priced while one block is
-/// quantized, by row address; each [`CdfCoeffRates`] starts a new generation,
-/// so the caches are reused without clearing.
+/// The symbol costs of the level rows priced while one block is quantized;
+/// each [`CdfCoeffRates`] starts a new generation, so the tables are reused
+/// without clearing.
 #[derive(Debug)]
 pub(crate) struct RowCaches {
     generation: u64,
-    base: RowCache<BASE_SYMBOLS>,
-    br: RowCache<BR_SYMBOLS>,
+    /// By [`base_index`] or, for `coeff_base_eob`, from [`EOB_ROWS`] on.
+    base: [RowCosts<BASE_SYMBOLS>; 1 << u8::BITS],
+    /// By [`br_index`].
+    br: [RowCosts<BR_SYMBOLS>; BR_ROWS],
+}
+
+/// The symbol costs of one row, valid in one generation.
+#[derive(Clone, Copy, Debug)]
+struct RowCosts<const N: usize> {
+    generation: u64,
+    costs: [u32; N],
+}
+
+impl<const N: usize> RowCosts<N> {
+    const UNPRICED: Self = Self {
+        generation: 0,
+        costs: [0; N],
+    };
 }
 
 impl Default for RowCaches {
     fn default() -> Self {
         Self {
             generation: 0,
-            base: RowCache([(0, 0, [0; BASE_SYMBOLS]); ROW_SLOTS]),
-            br: RowCache([(0, 0, [0; BR_SYMBOLS]); ROW_SLOTS]),
+            base: [RowCosts::UNPRICED; 1 << u8::BITS],
+            br: [RowCosts::UNPRICED; BR_ROWS],
         }
     }
 }
 
-/// `(generation, key, costs)` slots.
-#[derive(Debug)]
-struct RowCache<const N: usize>([(u64, usize, [u32; N]); ROW_SLOTS]);
+/// The contexts of the low-frequency `coeff_base` rows, the first of a plane type.
+pub(crate) const LF_CONTEXTS: usize = 33;
+/// The `coeff_base` contexts of both regions, which the hidden-parity ones follow.
+const VISIBLE_CONTEXTS: usize = LF_CONTEXTS + 20;
+/// The first `coeff_base_eob` row in [`RowCaches::base`].
+const EOB_ROWS: usize = 2 * (VISIBLE_CONTEXTS + 5);
+/// The contexts of the low-frequency `coeff_br` rows of luma, the first ones.
+const BR_LF_CONTEXTS: usize = 14;
+/// The `coeff_br` rows, rounded up to a power of two.
+const BR_ROWS: usize = 32;
 
-/// [`RowCache`] slots: a power of two above the rows one block reads.
-const ROW_SLOTS: usize = 128;
+/// The place of a `coeff_base` row in [`RowCaches::base`]: twice its context,
+/// high-frequency contexts after low-frequency ones, plus its TCQ quantizer.
+/// The planes of one block are of one type, so both types share the places.
+const fn base_index(selection: CoeffBaseSelection, quantizer: usize) -> usize {
+    use CoeffBaseSelection as S;
+    let context = match selection {
+        S::Lf { ctx } | S::LfUv { ctx } => ctx,
+        S::Hf { ctx } | S::Uv { ctx } => LF_CONTEXTS + ctx,
+        S::Ph { ctx } => VISIBLE_CONTEXTS + ctx,
+    };
+    2 * context + quantizer
+}
 
-impl<const N: usize> RowCache<N> {
-    /// The costs of `row` from symbol index `first` on.
-    fn priced(&mut self, generation: u64, row: Result<&mut [u16]>, first: usize) -> [u32; N] {
-        let Ok(row) = row else {
-            return [MAX_QUERY_RATE as u32; N];
-        };
-        let key = row.as_ptr().addr() | first;
-        let hash = (key as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - ROW_SLOTS.ilog2());
-        let slot = &mut self.0[hash as usize];
-        if (slot.0, slot.1) != (generation, key) {
-            let mut out = [MAX_QUERY_RATE as u32; N];
-            let filled = if first == 0 && N == 4 {
-                fill_row_costs_n::<4>(row, &mut out, MAX_QUERY_RATE as u32)
-            } else if first == 1 && N == 4 {
-                fill_row_costs_n::<3>(row, &mut out[1..], MAX_QUERY_RATE as u32)
-            } else {
-                false
-            };
-            if !filled {
-                for (cost, bits) in out[first..].iter_mut().zip(row_costs(row)) {
-                    *cost = clamp(bits);
-                }
-            }
-            *slot = (generation, key, out);
-        }
-        slot.2
-    }
+/// The place of a `coeff_br` row in [`RowCaches::br`].
+const fn br_index(is_lf: bool, ctx: usize) -> usize {
+    if is_lf { ctx } else { BR_LF_CONTEXTS + ctx }
 }
 
 impl<'a> CdfCoeffRates<'a> {
@@ -213,6 +231,7 @@ impl<'a> CdfCoeffRates<'a> {
         Self {
             syntax,
             tx,
+            tx_size_ctx: txb_skip_tx_size_ctx(tx.tx_size),
             rows,
             eob_cache: None,
         }
@@ -236,6 +255,91 @@ impl<'a> CdfCoeffRates<'a> {
             eob_pt,
             eob_extra: None,
         })
+    }
+
+    /// Prices the `coeff_base` row of `selection` into its place `index`.
+    fn price_base(&mut self, index: usize, selection: CoeffBaseSelection, quantizer: usize) {
+        const MAX: u32 = MAX_QUERY_RATE as u32;
+        let mut costs = [MAX; BASE_SYMBOLS];
+        let rows = self.syntax.coeff_rows_to_price();
+        match rows.base_row(selection, self.tx_size_ctx, quantizer) {
+            Ok(CoeffBaseRow::Base(row)) => fill_row_costs_n::<4>(row, &mut costs, MAX),
+            Ok(CoeffBaseRow::Lf(row)) => fill_row_costs_n::<6>(row, &mut costs, MAX),
+            Err(_) => false,
+        };
+        let generation = self.rows.generation;
+        self.rows.base[index] = RowCosts { generation, costs };
+    }
+
+    /// The costs of the `coeff_base` levels of a luma coefficient of class 2D,
+    /// by `2 * ctx + quantizer`, where [`LF_CONTEXTS`] is added to the `ctx` of
+    /// a high-frequency one.
+    #[inline]
+    pub(crate) fn luma_base(&mut self, index: u8) -> &[u32; BASE_SYMBOLS] {
+        let index = usize::from(index);
+        if self.rows.base[index].generation != self.rows.generation {
+            let (ctx, quantizer) = (index / 2, index % 2);
+            let selection = match ctx.checked_sub(LF_CONTEXTS) {
+                Some(ctx) => CoeffBaseSelection::Hf { ctx },
+                None => CoeffBaseSelection::Lf { ctx },
+            };
+            self.price_base(index, selection, quantizer);
+        }
+        &self.rows.base[index].costs
+    }
+
+    /// The costs of the levels of a last coefficient at scan index `c`; index 0
+    /// is not used.
+    pub(crate) fn base_eob(&mut self, c: usize, is_lf: bool) -> &[u32; BASE_SYMBOLS] {
+        let (plane, tx_size) = (self.tx.plane, self.tx.tx_size);
+        let shape = adjusted_log2(tx_size).map_or((0, 0), |(w, h)| (w, 1usize << h));
+        let index = EOB_ROWS + 2 * coeff_base_eob_ctx(c, shape.0, shape.1) + usize::from(is_lf);
+        let generation = self.rows.generation;
+        if self.rows.base[index].generation != generation {
+            let mut costs = [MAX_QUERY_RATE as u32; BASE_SYMBOLS];
+            if let Ok(row) = self
+                .syntax
+                .coeff_base_eob_cdf(plane, tx_size, c, shape, is_lf)
+            {
+                for (cost, bits) in costs[1..].iter_mut().zip(row_costs(row)) {
+                    *cost = clamp(bits);
+                }
+            }
+            self.rows.base[index] = RowCosts { generation, costs };
+        }
+        &self.rows.base[index].costs
+    }
+
+    /// The costs of the `coeff_br` symbols in context `ctx`.
+    #[inline]
+    pub(crate) fn br_in(&mut self, is_lf: bool, ctx: usize) -> &[u32; BR_SYMBOLS] {
+        let index = br_index(is_lf, ctx) % BR_ROWS;
+        let generation = self.rows.generation;
+        if self.rows.br[index].generation != generation {
+            let mut costs = [MAX_QUERY_RATE as u32; BR_SYMBOLS];
+            let rows = self.syntax.coeff_rows_to_price();
+            if let Ok(row) = rows.br_row(self.tx.plane, is_lf, ctx) {
+                fill_row_costs_n::<4>(row, &mut costs, MAX_QUERY_RATE as u32);
+            }
+            self.rows.br[index] = RowCosts { generation, costs };
+        }
+        &self.rows.br[index].costs
+    }
+
+    /// The cost of the sign of the only or last level of the block at scan index 0.
+    pub(crate) fn dc_sign(&mut self) -> u32 {
+        sign_cost(self.syntax.sign_cdf_origin(self.tx))
+    }
+}
+
+/// The mean cost of the two signs in `row`, or of the sign bit without a row.
+fn sign_cost(row: crate::encoder_syntax::Result<Option<&mut [u16]>>) -> u32 {
+    match row {
+        Ok(Some(row)) => clamp(Bits(
+            (symbol_cost_n::<2>(row, 0).0 + symbol_cost_n::<2>(row, 1).0) / 2,
+        )),
+        Ok(None) => BIT,
+        Err(_) => MAX_QUERY_RATE as u32,
     }
 }
 
@@ -286,49 +390,35 @@ impl CoeffRates for CdfCoeffRates<'_> {
         clamp(bits)
     }
 
+    #[inline]
     fn base(&mut self, ctx: &LevelContext<'_>) -> [u32; BASE_SYMBOLS] {
-        let (plane, tx_size) = (self.tx.plane, self.tx.tx_size);
         if ctx.is_last {
-            let shape = adjusted_log2(tx_size).map(|(w, h)| (w, 1usize << h));
-            let row = shape.and_then(|shape| {
-                Ok(self
-                    .syntax
-                    .coeff_base_eob_cdf(plane, tx_size, ctx.c, shape, ctx.is_lf)?)
-            });
-            self.rows.base.priced(self.rows.generation, row, 1)
-        } else {
-            let row = self
-                .syntax
-                .coeff_base_cdf(
-                    ctx.levels,
-                    plane,
-                    tx_size,
-                    (ctx.row, ctx.col, ctx.c),
-                    ctx.is_lf,
-                )
-                .map_err(TileWriterError::from);
-            self.rows.base.priced(self.rows.generation, row, 0)
+            return *self.base_eob(ctx.c, ctx.is_lf);
         }
+        let levels = ctx.levels;
+        let class = tx_class_index(levels.tx_class());
+        let at = (ctx.row, ctx.col, ctx.c);
+        let selection = levels.base_selection((self.tx.plane, class), at, ctx.is_lf);
+        let quantizer = levels.tcq_state().map_or(0, tcq_quantizer);
+        let index = base_index(selection, quantizer);
+        if self.rows.base[index].generation != self.rows.generation {
+            self.price_base(index, selection, quantizer);
+        }
+        self.rows.base[index].costs
     }
 
+    #[inline]
     fn br(&mut self, ctx: &LevelContext<'_>) -> [u32; BR_SYMBOLS] {
-        let row = self
-            .syntax
-            .coeff_br_cdf(ctx.levels, self.tx.plane, (ctx.row, ctx.col), ctx.is_lf)
-            .map_err(TileWriterError::from);
-        self.rows.br.priced(self.rows.generation, row, 0)
+        let context = ctx
+            .levels
+            .br_context(self.tx.plane, (ctx.row, ctx.col), ctx.is_lf);
+        *self.br_in(ctx.is_lf, context)
     }
 
     fn sign(&mut self, ctx: &LevelContext<'_>) -> u32 {
-        match self
-            .syntax
-            .sign_cdf(self.tx, ctx.levels, (ctx.row, ctx.col))
-        {
-            Ok(Some(row)) => clamp(Bits(
-                (symbol_cost_n::<2>(row, 0).0 + symbol_cost_n::<2>(row, 1).0) / 2,
-            )),
-            Ok(None) => BIT,
-            Err(_) => MAX_QUERY_RATE as u32,
-        }
+        sign_cost(
+            self.syntax
+                .sign_cdf(self.tx, ctx.levels, (ctx.row, ctx.col)),
+        )
     }
 }

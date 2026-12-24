@@ -9,14 +9,16 @@ use splot_decode::codec_shared::tile_payload::coeff_state::{
     LEVEL_GRID_LEN, LEVEL_GRID_PAD, LEVEL_STRIDE, LevelGrid,
 };
 
-use super::{CoeffLevels, Result, rule};
+use super::{CoeffLevels, NonzeroPositions, Result, rule};
 
 const MAX_ADJUSTED_TX_EXTENT: usize = 32;
 const MAX_PADDED_COEFF_LEN: usize = LEVEL_STRIDE * (MAX_ADJUSTED_TX_EXTENT + LEVEL_GRID_PAD);
 static ZERO_LEVEL_GRID: LevelGrid = [0; LEVEL_GRID_LEN];
 static ZERO_QUANT_SIGN: [i8; MAX_PADDED_COEFF_LEN] = [0; MAX_PADDED_COEFF_LEN];
 
-type CoeffLevelBuffers = (Vec<u8>, usize, Vec<i8>, usize);
+/// The level grid with a length, the sign grid with a length, and the nonzero
+/// positions.
+pub(super) type CoeffLevelBuffers = (Vec<u8>, usize, Vec<i8>, usize, NonzeroPositions);
 
 std::thread_local! {
     static COEFF_LEVEL_BUFFERS: Cell<Option<CoeffLevelBuffers>> = const { Cell::new(None) };
@@ -33,6 +35,7 @@ impl Drop for CoeffLevels {
                 self.dirty_len,
                 core::mem::take(&mut self.quant_sign),
                 self.sign_end,
+                core::mem::take(&mut self.nonzero),
             )));
         });
     }
@@ -44,9 +47,9 @@ impl CoeffLevels {
         reason = "measured: an out-of-line return spills the state through memory"
     )]
     #[inline(always)]
-    pub(super) fn take_buffers(height: usize) -> Result<(usize, Vec<u8>, Vec<i8>, usize)> {
+    pub(super) fn take_buffers(height: usize) -> Result<CoeffLevelBuffers> {
         let level_len = LEVEL_STRIDE * (height + LEVEL_GRID_PAD);
-        let (mut level, dirty_len, mut quant_sign, sign_end) =
+        let (mut level, dirty_len, mut quant_sign, sign_end, mut nonzero) =
             COEFF_LEVEL_BUFFERS.with(Cell::take).unwrap_or_default();
         if level.len() == LEVEL_GRID_LEN {
             if let Some(used) = level.get_mut(..dirty_len) {
@@ -60,7 +63,11 @@ impl CoeffLevels {
             level.resize(LEVEL_GRID_LEN, 0);
         }
         quant_sign.clear();
-        Ok((level_len, level, quant_sign, sign_end))
+        nonzero.0 = 0;
+        nonzero
+            .1
+            .resize(MAX_ADJUSTED_TX_EXTENT * MAX_ADJUSTED_TX_EXTENT, 0);
+        Ok((level, level_len, quant_sign, sign_end, nonzero))
     }
 
     #[must_use]

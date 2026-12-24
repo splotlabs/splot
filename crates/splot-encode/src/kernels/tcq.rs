@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Trellis-coded quantization of one block whose levels are TCQ levels
-//! (§ 5.20.7.27, § 7.14.4).
+//! (§ 5.20.7.27, § 7.14.4): a luma block of class 2D.
 //!
 //! A Viterbi search runs over the reverse scan, the order the writer codes the
 //! levels in, and keeps the cheapest path into each of the eight TCQ states by
@@ -10,27 +10,33 @@
 //! the two levels of the state's quantizer whose reconstructions bracket it;
 //! the even and the odd one lead to different next states. `D` is the squared
 //! error of the exact § 7.14.4 reconstruction, and `R` comes from the CDF
-//! rows of the state's own path: each state keeps its own level grid, and a
-//! path that takes over another's grid copies only the levels later contexts
-//! can still read ([`CoeffLevels::context_reach`]). A path may also start at a
-//! coefficient whose nonzero level beats zero, as the last one, with the zeroed
-//! later coefficients and the `eob` syntax in its cost.
-//! [`EncoderKernels::tcq_step`] adds the branch metrics of all states at once
-//! and keeps the survivors.
+//! rows of the state's own path. A path may also start at a coefficient whose
+//! nonzero level beats zero, as the last one, with the zeroed later
+//! coefficients and the `eob` syntax in its cost.
+//!
+//! The scan of class 2D visits one anti-diagonal after the other, and the
+//! contexts of a coefficient read levels of the two diagonals after its own
+//! only (§ 8.3.2). So the levels of a position are one vector with a lane for
+//! each path that reaches the diagonal, one lookup turns the lanes into the
+//! paths that survive, and the levels of a diagonal follow the survivors once,
+//! at its end.
 
 use fearless_simd::{
     Bytes as _, MaskNarrow as _, Select as _, Simd, SimdBase as _, SimdCombine as _, SimdInt as _,
-    SimdMask as _, SimdSplit as _, mask8x16, mask16x8, u8x16, u32x8, u64x8,
+    SimdMask as _, SimdSplit as _, mask8x16, mask16x8, u8x16, u32x8, u64x2, u64x8,
 };
 
-use crate::encoder_syntax::MAX_QUANT_MAGNITUDE;
-use crate::encoder_syntax::{CoeffLevels, TCQ_STATES, TxType, tcq_next_state, tcq_quantizer};
-use splot_recon::dequant_coefficient;
+use crate::encoder_syntax::{
+    MAX_QUANT_MAGNITUDE, TCQ_STATES, split_tcq_level, tcq_next_state, tcq_quantizer, type_scan,
+    visible_max_level,
+};
+use crate::rd::coeff_rate::{CdfCoeffRates, LF_CONTEXTS};
+use splot_recon::{TransformClass, dequant_coefficient, tx_class};
 
 use super::rdoq::{
-    BASE_SYMBOLS, BIT, BR_SYMBOLS, CoeffRates, LevelContext, RdoqBlock, base_levels, golomb_bits,
+    BASE_SYMBOLS, BIT, BR_SYMBOLS, CoeffRates as _, RdoqBlock, base_levels, golomb_bits,
 };
-use super::{EncoderKernels, KernelBuffer, KernelError};
+use super::{KernelBuffer, KernelError};
 
 /// The candidate slots of a coefficient in one state: zero, the even nonzero
 /// level, and the odd level.
@@ -40,8 +46,6 @@ pub(crate) const EVEN: usize = 1;
 /// See [`ZERO`].
 pub(crate) const ODD: usize = 2;
 const SLOTS: usize = 3;
-/// The number of TCQ states.
-pub(crate) const STATES: usize = TCQ_STATES;
 /// The predecessor of a path that starts at the coefficient, in a pick.
 const START: u8 = TCQ_STATES as u8;
 
@@ -78,18 +82,20 @@ const fn extend(prev: u64, j: u64) -> u64 {
 pub(crate) struct Branches {
     /// At most [`MAX_DIST`].
     pub(crate) dist: [[u64; TCQ_STATES]; SLOTS],
-    /// In 1/256 bit; `lambda * rate` stays below `2^62`.
+    /// In 1/256 bit.
     pub(crate) rate: [[u32; TCQ_STATES]; SLOTS],
 }
 
 /// The path cost into each next state, and its pick: `slot | predecessor << 2`.
+#[cfg(test)]
 pub(crate) type Survivors = ([u64; TCQ_STATES], [u8; TCQ_STATES]);
 
 /// The scalar twin of [`step_simd`].
 #[cfg(test)]
-pub(crate) fn step_scalar(prev: &[u64; TCQ_STATES], b: &Branches, lambda: u64) -> Survivors {
-    let j =
-        |k: usize, s: usize| (b.dist[k][s] << 16).saturating_add(lambda * u64::from(b.rate[k][s]));
+pub(crate) fn step_scalar(prev: &[u64; TCQ_STATES], b: &Branches, lambda: u32) -> Survivors {
+    let j = |k: usize, s: usize| {
+        (b.dist[k][s] << 16).saturating_add(u64::from(lambda) * u64::from(b.rate[k][s]))
+    };
     let mut lanes = [(0u64, 0u8); 2 * TCQ_STATES];
     for s in 0..TCQ_STATES {
         let (zero, even) = (j(ZERO, s), j(EVEN, s));
@@ -109,10 +115,13 @@ pub(crate) fn step_scalar(prev: &[u64; TCQ_STATES], b: &Branches, lambda: u64) -
     out
 }
 
-/// Adds the branch metrics of `b` to the path costs `prev` of every state and
-/// keeps the cheaper branch into each next state (the first on a tie).
-pub(crate) fn step_simd(prev: &[u64; TCQ_STATES], b: &Branches, lambda: u64) -> Survivors {
-    super::encode_simd!(simd => step_kernel(simd, prev, b, lambda))
+/// [`step`] between arrays.
+#[cfg(test)]
+pub(crate) fn step_simd(prev: &[u64; TCQ_STATES], b: &Branches, lambda: u32) -> Survivors {
+    super::encode_simd!(simd => {
+        let (cost, picks) = step(simd, u64x8::load_array_ref(simd, prev), b, lambda);
+        (*cost, core::array::from_fn(|t| picks[t]))
+    })
 }
 
 /// Reorders the eight even-parity and eight odd-parity branch lanes into the
@@ -166,23 +175,18 @@ const BASE_PICKS: [u8; 2 * TCQ_STATES] = [
     ODD as u8 | (7 << 2),
 ];
 
+/// Adds the branch metrics of `b` to the path costs `prev` of every state and
+/// keeps the cheaper branch into each next state (the first on a tie). The
+/// upper eight picks are [`START`].
 #[inline]
-fn step_kernel<S: Simd>(simd: S, prev: &[u64; TCQ_STATES], b: &Branches, lambda: u64) -> Survivors {
-    let lambda32 = u32::try_from(lambda).ok().map(|v| u32x8::splat(simd, v));
+fn step<S: Simd>(simd: S, prev: u64x8<S>, b: &Branches, lambda: u32) -> (u64x8<S>, u8x16<S>) {
     let j = |k: usize| {
         let rates = u32x8::load_array_ref(simd, &b.rate[k]);
-        let rate_cost = if let Some(lam) = lambda32 {
-            let (lo, hi) = simd.widening_mul_u32x8(rates, lam);
-            lo.combine(hi)
-        } else {
-            let (lo, hi) = simd.widen_u32x8(rates);
-            lo.combine(hi) * lambda
-        };
-        (u64x8::load_array_ref(simd, &b.dist[k]) << 16).saturating_add(rate_cost)
+        let (lo, hi) = simd.widening_mul_u32x8(rates, u32x8::splat(simd, lambda));
+        (u64x8::load_array_ref(simd, &b.dist[k]) << 16).saturating_add(lo.combine(hi))
     };
     let (zero, even) = (j(ZERO), j(EVEN));
     let take_zero = zero.simd_le(even);
-    let prev = u64x8::load_array_ref(simd, prev);
     let unreached = u64x8::splat(simd, UNREACHED);
     let is_unreached = prev.simd_eq(unreached);
     let extend = |j: u64x8<S>| {
@@ -206,14 +210,10 @@ fn step_kernel<S: Simd>(simd: S, prev: &[u64; TCQ_STATES], b: &Branches, lambda:
     let second_picks = simd.slide_u8x16::<TCQ_STATES>(permuted, permuted);
     let take_second_lo =
         mask8x16::from_vector(simd.slide_u8x16::<TCQ_STATES>(masks, masks).bitcast());
-    let picked = *take_second_lo.select(second_picks, permuted);
-
-    (
-        *take_second.select(second, first),
-        [
-            picked[0], picked[1], picked[2], picked[3], picked[4], picked[5], picked[6], picked[7],
-        ],
-    )
+    let picked = take_second_lo.select(second_picks, permuted);
+    let starts = u8x16::splat(simd, START << 2);
+    let picked = simd.zip_low_u64x2(picked.bitcast(), starts.bitcast::<u64x2<S>>());
+    (take_second.select(second, first), picked.bitcast())
 }
 
 /// One coefficient's candidates per quantizer and slot: the level magnitude
@@ -262,60 +262,25 @@ pub(crate) fn candidates(block: &RdoqBlock<'_>, pos: usize, coeff: i32) -> Candi
     })
 }
 
-/// The buffers of [`tcq`], kept across blocks so a call allocates nothing
-/// for a shape and type it has seen last.
+/// The buffers of [`tcq`], kept across blocks.
 #[derive(Debug, Default)]
 pub(crate) struct TcqScratch {
-    /// The shape and type of `grids`.
-    shape: Option<(usize, usize, TxType)>,
-    /// One level grid per state, then a grid that stays zero.
-    grids: Vec<CoeffLevels>,
-    /// The scan indices below which the state grids may hold levels.
-    dirty: usize,
     zero_suffix: Vec<u64>,
-    picks: Vec<[u8; TCQ_STATES]>,
-    kept: Vec<[[u32; SLOTS]; 2]>,
-}
-
-impl TcqScratch {
-    /// Zero grids of `width x height` levels coded with `tx_type`.
-    fn reset(
-        &mut self,
-        width: usize,
-        height: usize,
-        tx_type: TxType,
-    ) -> Result<&mut Self, crate::encoder_syntax::EncoderSyntaxError> {
-        if self.shape == Some((width, height, tx_type)) {
-            for grid in &mut self.grids[..TCQ_STATES] {
-                grid.copy_cells(None, 0..self.dirty);
-            }
-        } else {
-            self.grids = (0..=TCQ_STATES)
-                .map(|_| CoeffLevels::new(width, height, tx_type))
-                .collect::<Result<_, _>>()?;
-            self.shape = Some((width, height, tx_type));
-        }
-        if let Some(empty) = self.grids.last_mut() {
-            empty.set_tcq_state(0);
-        }
-        self.dirty = 0;
-        Ok(self)
-    }
+    /// The picks of each coefficient, and the magnitude of each slot by quantizer.
+    steps: Vec<([u8; LANES], [[u32; SLOTS]; 2])>,
 }
 
 /// TCQ-quantizes `coeffs` (adjusted, row-major) into the coded `levels` of a
-/// block of type `block.tx_type`, whose `dq_denom` is the TCQ `dqDenom`;
-/// returns `eob`.
+/// luma block of class 2D, whose `dq_denom` is the TCQ `dqDenom`; returns `eob`.
 ///
 /// # Errors
 /// Returns [`KernelError::InvalidTransformShape`] for an adjusted side outside
-/// `4..=32`, and [`KernelError::BufferLength`] for a buffer that does not hold
-/// the block.
-pub(crate) fn tcq<K: EncoderKernels, R: CoeffRates + ?Sized>(
-    kernels: &K,
+/// `4..=32` or a block of another class or plane, and
+/// [`KernelError::BufferLength`] for a buffer that does not hold the block.
+pub(crate) fn tcq(
     block: &RdoqBlock<'_>,
     coeffs: &[i32],
-    (rates, scratch): (&mut R, &mut TcqScratch),
+    (rates, scratch): (&mut CdfCoeffRates<'_>, &mut TcqScratch),
     lambda_q8: u64,
     levels: &mut [i32],
 ) -> Result<usize, KernelError> {
@@ -323,23 +288,15 @@ pub(crate) fn tcq<K: EncoderKernels, R: CoeffRates + ?Sized>(
         log2_width: block.log2_width,
         log2_height: block.log2_height,
     };
-    if !(2..=5).contains(&block.log2_width) || !(2..=5).contains(&block.log2_height) {
+    if !(2..=5).contains(&block.log2_width)
+        || !(2..=5).contains(&block.log2_height)
+        || block.plane != 0
+        || tx_class(block.tx_type as usize) != TransformClass::TwoD
+    {
         return Err(shape());
     }
-    let (width, height) = (1usize << block.log2_width, 1usize << block.log2_height);
-    let TcqScratch {
-        grids,
-        dirty,
-        zero_suffix,
-        picks,
-        kept,
-        ..
-    } = scratch
-        .reset(width, height, block.tx_type)
+    let scan = type_scan(1 << block.log2_width, 1 << block.log2_height, block.tx_type)
         .map_err(|_| shape())?;
-    let (grids, empty) = grids.split_at_mut(TCQ_STATES);
-    let empty = &empty[0];
-    let scan = empty.scan();
     for (buffer, len) in [
         (KernelBuffer::Coeffs, coeffs.len()),
         (KernelBuffer::Levels, levels.len()),
@@ -349,139 +306,251 @@ pub(crate) fn tcq<K: EncoderKernels, R: CoeffRates + ?Sized>(
         }
     }
     levels.fill(0);
-    let lambda = lambda_q8.min(MAX_LAMBDA);
     let end = scan
         .iter()
         .rposition(|&pos| reaches_half_step(block, usize::from(pos), coeffs[usize::from(pos)]))
         .map_or(0, |last| last + 1);
-    if end == 0 {
-        return Ok(0);
+    let lambda = lambda_q8.min(MAX_LAMBDA) as u32;
+    let scan = &scan[..end];
+    Ok(super::encode_simd!(simd => {
+        trellis(simd, block, (coeffs, scan), (rates, scratch), lambda, levels)
+    }))
+}
+
+/// The lanes of a vector over the paths: the eight states, then paths without levels.
+const LANES: usize = 16;
+/// Each lane's own number.
+const IDENTITY: [u8; LANES] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+/// [`tcq_quantizer`] of each state.
+const QUANTIZERS: [u8; LANES] = [0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+/// The largest adjusted side.
+const MAX_SIDE: usize = 32;
+/// The rows of a diagonal, with the two after the largest block that a context
+/// can read.
+const DIAGONAL_ROWS: usize = MAX_SIDE + 2;
+
+/// The levels that the contexts of the current diagonal read, for each path.
+struct Paths<S: Simd> {
+    simd: S,
+    /// The levels of the next and of the second next diagonal by row, in the
+    /// lanes of the paths into the current diagonal.
+    near: [u8x16<S>; DIAGONAL_ROWS],
+    far: [u8x16<S>; DIAGONAL_ROWS],
+    /// The lane of each state's path in `near` and `far`.
+    lanes: u8x16<S>,
+    /// The coded coefficients of the current diagonal: the row, the level of
+    /// each state's path, and the state the path came from.
+    own: [(usize, u8x16<S>, u8x16<S>); MAX_SIDE],
+    own_len: usize,
+}
+
+impl<S: Simd> Paths<S> {
+    #[inline]
+    fn new(simd: S) -> Self {
+        let zero = u8x16::splat(simd, 0);
+        Self {
+            simd,
+            near: [zero; DIAGONAL_ROWS],
+            far: [zero; DIAGONAL_ROWS],
+            lanes: u8x16::load_array(simd, IDENTITY),
+            own: [(0, zero, zero); MAX_SIDE],
+            own_len: 0,
+        }
     }
+
+    /// Goes on to the next diagonal of a block with `height` rows.
+    #[inline]
+    fn end_diagonal(&mut self, height: usize) {
+        let simd = self.simd;
+        for (far, near) in self.far.iter_mut().zip(&mut self.near).take(height) {
+            *far = simd.swizzle_dyn_u8x16(*near, self.lanes);
+            *near = u8x16::splat(simd, 0);
+        }
+        self.lanes = u8x16::load_array(simd, IDENTITY);
+        let mut after = self.lanes;
+        for &(row, level, from) in self.own[..self.own_len].iter().rev() {
+            self.near[row] = simd.swizzle_dyn_u8x16(level, after);
+            after = simd.swizzle_dyn_u8x16(from, after);
+        }
+        self.own_len = 0;
+    }
+
+    /// Adds the coefficient in `row`: `slots` are the levels by
+    /// `quantizer << 2 | slot`.
+    #[inline]
+    fn push(&mut self, row: usize, pick: u8x16<S>, slots: [u8; LANES]) {
+        let simd = self.simd;
+        let from = pick >> 2;
+        let quantizer = simd.swizzle_dyn_u8x16(u8x16::load_array(simd, QUANTIZERS), from);
+        let slot = (pick & u8x16::splat(simd, 3)) + (quantizer << 2);
+        let level = simd.swizzle_dyn_u8x16(u8x16::load_array(simd, slots), slot);
+        self.own[self.own_len] = (row, level, from);
+        self.own_len += 1;
+        self.lanes = simd.swizzle_dyn_u8x16(self.lanes, from);
+    }
+
+    /// `(sum + 1) >> 1`, at most `cap`, over the levels at the given places of
+    /// `near` and `far` from `row` on, each at most `limit`, in each state.
+    #[inline]
+    fn contexts<const N: usize, const F: usize>(
+        &self,
+        row: usize,
+        (near, far): ([usize; N], [usize; F]),
+        [limit, cap]: [u8; 2],
+    ) -> u8x16<S> {
+        let row = row % MAX_SIDE;
+        let limit = u8x16::splat(self.simd, limit);
+        let mut sum = u8x16::splat(self.simd, 1);
+        for i in near {
+            sum += self.near[row..row + 3][i].min(limit);
+        }
+        for i in far {
+            sum += self.far[row..row + 3][i].min(limit);
+        }
+        let contexts = (sum >> 1).min(u8x16::splat(self.simd, cap));
+        self.simd.swizzle_dyn_u8x16(contexts, self.lanes)
+    }
+
+    /// [`CdfCoeffRates::luma_base`] rows of the coefficient in `row` of `diagonal`.
+    #[inline]
+    fn base_rows(&self, row: usize, diagonal: usize) -> u8x16<S> {
+        let (limit, cap, first) = match diagonal {
+            0 => (5, 8, 0),
+            1 => (5, 6, 9),
+            2 | 3 => (5, 4, 16),
+            4 | 5 => (3, 4, LF_CONTEXTS as u8),
+            6 | 7 => (3, 4, LF_CONTEXTS as u8 + 5),
+            _ => (3, 4, LF_CONTEXTS as u8 + 10),
+        };
+        let contexts = self.contexts(row, ([0, 1], [0, 1, 2]), [limit, cap]);
+        contexts
+            + contexts
+            + u8x16::splat(self.simd, 2 * first)
+            + u8x16::load_array(self.simd, QUANTIZERS)
+    }
+
+    /// The `coeff_br` contexts of the coefficient in `row`, from `first` on.
+    #[inline]
+    fn br_contexts(&self, row: usize, first: usize) -> u8x16<S> {
+        self.contexts(row, ([0, 1], [1]), [5, 6]) + u8x16::splat(self.simd, first as u8)
+    }
+}
+
+/// [`tcq`] of the coefficients at `scan`, which ends with the last one that
+/// can have a nonzero level.
+#[inline]
+fn trellis<S: Simd>(
+    simd: S,
+    block: &RdoqBlock<'_>,
+    (coeffs, scan): (&[i32], &[u16]),
+    (rates, scratch): (&mut CdfCoeffRates<'_>, &mut TcqScratch),
+    lambda: u32,
+    levels: &mut [i32],
+) -> usize {
+    let end = scan.len();
+    let weigh = |rate: u32| u64::from(lambda) * u64::from(rate);
+    let TcqScratch { zero_suffix, steps } = scratch;
     zero_suffix.clear();
     zero_suffix.resize(end + 1, 0);
     for c in (0..end).rev() {
         let d = u64::from(coeffs[usize::from(scan[c])].unsigned_abs()).pow(2);
         zero_suffix[c] = zero_suffix[c + 1].saturating_add(d.min(MAX_DIST - 1) << 16);
     }
-    let all_zero = zero_suffix[0].saturating_add(lambda * u64::from(rates.eob(block, 0)));
+    steps.clear();
+    steps.resize(end, ([0; LANES], [[0; SLOTS]; 2]));
 
-    let reach = empty.context_reach();
-    *dirty = end;
-    let mut grid_of: [usize; TCQ_STATES] = core::array::from_fn(|s| s);
-    let mut cost = [UNREACHED; TCQ_STATES];
+    let mut paths = Paths::new(simd);
+    let mut diagonal = usize::MAX;
+    let mut cost = u64x8::splat(simd, UNREACHED);
     let mut hr = [0u32; TCQ_STATES];
-    picks.clear();
-    picks.resize(end, [0; TCQ_STATES]);
-    kept.clear();
-    kept.resize(end, [[0; SLOTS]; 2]);
-    let plane = block.plane;
     for c in (0..end).rev() {
         let pos = usize::from(scan[c]);
-        let (row, col) = (pos >> block.log2_width, pos & (width - 1));
-        let at = At {
-            c,
-            row,
-            col,
-            is_lf: empty.is_low_frequency(row, col, plane),
-        };
+        let (row, col) = (pos >> block.log2_width, pos & ((1 << block.log2_width) - 1));
+        if row + col != diagonal {
+            paths.end_diagonal(1 << block.log2_height);
+            diagonal = row + col;
+        }
+        let is_lf = diagonal < 4;
+        let first_br = if is_lf && c > 0 { 7 } else { 0 };
         let cand = candidates(block, pos, coeffs[pos]);
-        let mut coded = [[Coded::default(); SLOTS]; 2];
-        for (coded, cand) in coded.iter_mut().zip(&cand) {
-            for (coded, &(quant, _)) in coded.iter_mut().zip(cand) {
-                *coded = Coded::new(empty, &at, plane, quant);
-            }
-        }
-        let has_br = coded.iter().flatten().any(|coded| coded.br != u8::MAX);
-        let sign = if empty.sign_has_cdf(row, col, plane) {
-            rates.sign(&at.context(empty, false))
-        } else {
-            BIT
-        };
+        let coded = cand.map(|slots| slots.map(|(quant, _)| Coded::new(quant, is_lf)));
+        let sign = if c == 0 { rates.dc_sign() } else { BIT };
+        let mut all = coded.iter().flatten();
+        let has_br = all.clone().any(|coded| coded.br != u8::MAX);
+        let has_remainder = all.any(|coded| coded.remainder != NO_REMAINDER);
 
-        let mut branches = Branches::default();
-        let mut next_hr = [hr; SLOTS];
-        for s in (0..TCQ_STATES).filter(|&s| cost[s] != UNREACHED) {
-            let z = tcq_quantizer(s);
-            let grid = &mut grids[grid_of[s]];
-            grid.set_tcq_state(s);
-            let rows = LevelRows::new(rates, &at.context(grid, false), has_br);
-            for k in 0..SLOTS {
-                let (golomb, hr_after) = coded[z][k].remainder(hr[s]);
-                branches.dist[k][s] = cand[z][k].1;
-                branches.rate[k][s] = rows.rate(&coded[z][k], sign).saturating_add(golomb);
-                next_hr[k][s] = hr_after;
-            }
-        }
-        let (mut next, mut pick) = kernels.tcq_step(&cost, &branches, lambda);
-
-        let z = tcq_quantizer(0);
-        let mut start_hr = [0u32; SLOTS];
-        let starts = [EVEN, ODD].map(|k| (k, cand[z][k].1 < cand[z][ZERO].1));
-        if starts.iter().any(|&(_, start)| start) {
-            let eob = rates.eob(block, c + 1);
-            let start = zero_suffix[c + 1].saturating_add(lambda * u64::from(eob));
-            let rows = LevelRows::new(rates, &at.context(empty, true), has_br);
-            for (k, _) in starts.into_iter().filter(|&(_, start)| start) {
-                let (golomb, hr_after) = coded[z][k].remainder(0);
-                let rate = rows.rate(&coded[z][k], sign).saturating_add(golomb);
-                start_hr[k] = hr_after;
-                let j = start
-                    .saturating_add(cand[z][k].1 << 16)
-                    .saturating_add(lambda * u64::from(rate))
-                    .min(MAX_COST);
-                let t = tcq_next_state(0, cand[z][k].0);
-                if j < next[t] {
-                    (next[t], pick[t]) = (j, k as u8 | START << 2);
+        let mut next = cost;
+        let mut pick = u8x16::splat(simd, START << 2);
+        if c + 1 < end {
+            let rows = paths.base_rows(row, diagonal);
+            let mut branches = Branches::default();
+            for s in 0..TCQ_STATES {
+                let z = tcq_quantizer(s);
+                let base = rates.luma_base(rows[s]);
+                for k in [ZERO, EVEN, ODD] {
+                    branches.dist[k][s] = cand[z][k].1;
+                    branches.rate[k][s] = coded[z][k].symbols(base, sign);
                 }
             }
+            if has_br {
+                let contexts = paths.br_contexts(row, first_br);
+                for s in 0..TCQ_STATES {
+                    let br = rates.br_in(is_lf, usize::from(contexts[s]));
+                    for k in [EVEN, ODD] {
+                        let coded = &coded[tcq_quantizer(s)][k];
+                        branches.rate[k][s] += coded.br(br) + coded.golomb(hr[s]);
+                    }
+                }
+            }
+            (next, pick) = step(simd, cost, &branches, lambda);
         }
 
-        let mut claimed = [false; TCQ_STATES];
-        let mut taken = [None; TCQ_STATES];
-        for t in (0..TCQ_STATES).filter(|&t| next[t] != UNREACHED) {
-            let (from, k) = (usize::from(pick[t] >> 2), usize::from(pick[t] & 3));
-            hr[t] = if from < TCQ_STATES {
-                next_hr[k][from]
-            } else {
-                start_hr[k]
-            };
-            if from < TCQ_STATES && !claimed[grid_of[from]] {
-                claimed[grid_of[from]] = true;
-                taken[t] = Some(grid_of[from]);
-            }
-        }
-        let mut free = (0..TCQ_STATES).filter(|&g| !claimed[g]);
-        let window = c + 1..(c + reach).min(end);
-        let mut next_grid = [0; TCQ_STATES];
-        for t in (0..TCQ_STATES).filter(|&t| next[t] != UNREACHED) {
-            let (from, k) = (usize::from(pick[t] >> 2), usize::from(pick[t] & 3));
-            let g = if let Some(g) = taken[t] {
-                g
-            } else {
-                let g = free.next().ok_or(KernelError::TrellisState)?;
-                if from < TCQ_STATES {
-                    let [dst, src] = grids
-                        .get_disjoint_mut([g, grid_of[from]])
-                        .map_err(|_| KernelError::TrellisState)?;
-                    dst.copy_cells(Some(src), window.clone());
+        let zero = cand[0][ZERO].1;
+        let starts = [EVEN, ODD].map(|k| (k, tcq_next_state(0, coded[0][k].level)));
+        let mut costs = *next;
+        if starts
+            .iter()
+            .any(|&(k, t)| cand[0][k].1 < zero && zero_suffix[c + 1] < costs[t])
+        {
+            let start = zero_suffix[c + 1].saturating_add(weigh(rates.eob(block, c + 1)));
+            let base = *rates.base_eob(c, is_lf);
+            let mut picks = *pick;
+            for (k, t) in starts {
+                let (coded, dist) = (&coded[0][k], cand[0][k].1);
+                let br = if has_br {
+                    coded.br(rates.br_in(is_lf, first_br))
                 } else {
-                    grids[g].copy_cells(None, window.clone());
+                    0
+                };
+                let rate = coded.symbols(&base, sign) + br + coded.golomb(0);
+                let j = start
+                    .saturating_add(dist << 16)
+                    .saturating_add(weigh(rate))
+                    .min(MAX_COST);
+                if dist < zero && j < costs[t] {
+                    (costs[t], picks[t]) = (j, k as u8 | START << 2);
                 }
-                g
-            };
-            next_grid[t] = g;
-            let z = if from < TCQ_STATES {
-                tcq_quantizer(from)
-            } else {
-                z
-            };
-            grids[g]
-                .set(row, col, coded[z][k].level)
-                .map_err(|_| shape())?;
+            }
+            next = u64x8::load_array(simd, costs);
+            pick = u8x16::load_array(simd, picks);
         }
-        grid_of = next_grid;
-        picks[c] = pick;
-        kept[c] = cand.map(|slots| slots.map(|(quant, _)| quant));
+
+        let picks = *pick;
+        if has_remainder || hr != [0; TCQ_STATES] {
+            hr = core::array::from_fn(|t| {
+                let (from, k) = (usize::from(picks[t] >> 2), usize::from(picks[t] & 3));
+                let before = hr.get(from).copied().unwrap_or(0);
+                coded[usize::from(QUANTIZERS[from])][k].next_average(before)
+            });
+        }
+        let mut slots = [0; LANES];
+        for (slots, coded) in slots.chunks_exact_mut(4).zip(&coded) {
+            for (slot, coded) in slots.iter_mut().zip(coded) {
+                *slot = coded.level as u8;
+            }
+        }
+        paths.push(row, pick, slots);
+        steps[c] = (picks, cand.map(|slots| slots.map(|(quant, _)| quant)));
         cost = next;
     }
 
@@ -489,80 +558,22 @@ pub(crate) fn tcq<K: EncoderKernels, R: CoeffRates + ?Sized>(
         .map(|t| (t, cost[t]))
         .min_by_key(|&(_, j)| j)
         .unwrap_or((0, u64::MAX));
-    if all_zero <= best {
-        return Ok(0);
+    if zero_suffix[0].saturating_add(weigh(rates.eob(block, 0))) <= best {
+        return 0;
     }
-    for c in 0..end {
+    for (c, ((picks, magnitudes), &pos)) in steps.iter().zip(scan).enumerate() {
         let (from, k) = (
-            usize::from(picks[c][state] >> 2),
-            usize::from(picks[c][state] & 3),
+            usize::from(picks[state] >> 2),
+            usize::from(picks[state] & 3),
         );
-        let z = tcq_quantizer(if from < TCQ_STATES { from } else { 0 });
-        let pos = usize::from(scan[c]);
-        levels[pos] = sign(coeffs[pos]) * kept[c][z][k] as i32;
+        let pos = usize::from(pos);
+        levels[pos] = sign(coeffs[pos]) * magnitudes[usize::from(QUANTIZERS[from])][k] as i32;
         if from >= TCQ_STATES {
-            return Ok(c + 1);
+            return c + 1;
         }
         state = from;
     }
-    Ok(end)
-}
-
-/// The scan index and adjusted position of one coefficient.
-struct At {
-    c: usize,
-    row: usize,
-    col: usize,
-    is_lf: bool,
-}
-
-impl At {
-    const fn context<'a>(&self, levels: &'a CoeffLevels, is_last: bool) -> LevelContext<'a> {
-        LevelContext {
-            levels,
-            c: self.c,
-            row: self.row,
-            col: self.col,
-            is_lf: self.is_lf,
-            is_last,
-            #[cfg(test)]
-            base_class: 0,
-            #[cfg(test)]
-            br_class: 0,
-        }
-    }
-}
-
-/// The base and `coeff_br` symbol costs of one coefficient in one context.
-struct LevelRows {
-    base: [u32; BASE_SYMBOLS],
-    br: [u32; BR_SYMBOLS],
-}
-
-impl LevelRows {
-    /// The rows of `ctx`, with `coeff_br` when `has_br`.
-    fn new<R: CoeffRates + ?Sized>(rates: &mut R, ctx: &LevelContext<'_>, has_br: bool) -> Self {
-        Self {
-            base: rates.base(ctx),
-            br: if has_br {
-                rates.br(ctx)
-            } else {
-                [0; BR_SYMBOLS]
-            },
-        }
-    }
-
-    /// The rate of `coded` without its remainder.
-    fn rate(&self, coded: &Coded, sign: u32) -> u32 {
-        if coded.level == 0 {
-            return self.base[0];
-        }
-        let rate = self.base[usize::from(coded.base)].saturating_add(sign);
-        match self.br.get(usize::from(coded.br)) {
-            Some(&br) => rate.saturating_add(br),
-            None => rate,
-        }
-    }
+    end
 }
 
 /// A `Coded::remainder` of a level without a remainder.
@@ -578,27 +589,15 @@ struct Coded {
     remainder: u32,
 }
 
-impl Default for Coded {
-    fn default() -> Self {
-        Self {
-            level: 0,
-            base: 0,
-            br: u8::MAX,
-            remainder: NO_REMAINDER,
-        }
-    }
-}
-
 impl Coded {
     #[inline]
-    fn new(grid: &CoeffLevels, at: &At, plane: usize, quant: u32) -> Self {
-        let (level, remainder) = grid.split(at.c, quant, at.is_lf, plane);
-        let base = level.min(base_levels(at.is_lf) + 1);
-        let has_br = base > base_levels(at.is_lf) && !(at.is_lf && plane > 0);
+    fn new(quant: u32, is_lf: bool) -> Self {
+        let (level, remainder) = split_tcq_level(quant, visible_max_level(is_lf, 0));
+        let base = level.min(base_levels(is_lf) + 1);
         Self {
             level,
             base: base as u8,
-            br: if has_br {
+            br: if base > base_levels(is_lf) {
                 (level - base) as u8
             } else {
                 u8::MAX
@@ -607,11 +606,33 @@ impl Coded {
         }
     }
 
-    /// The rate of the remainder under `hrLevelAvg` `hr_level_avg`, and the next `hrLevelAvg`.
-    fn remainder(&self, hr_level_avg: u32) -> (u32, u32) {
+    /// The rate of the base symbol and of the sign.
+    #[inline]
+    fn symbols(&self, base: &[u32; BASE_SYMBOLS], sign: u32) -> u32 {
+        base[usize::from(self.base)] + if self.level == 0 { 0 } else { sign }
+    }
+
+    /// The rate of the `coeff_br` symbol.
+    #[inline]
+    fn br(&self, br: &[u32; BR_SYMBOLS]) -> u32 {
+        br.get(usize::from(self.br)).copied().unwrap_or(0)
+    }
+
+    /// The rate of the remainder under the `hrLevelAvg` `average`.
+    #[inline]
+    fn golomb(&self, average: u32) -> u32 {
         match self.remainder {
-            NO_REMAINDER => (0, hr_level_avg),
-            x => (golomb_bits(x, hr_level_avg), (x + hr_level_avg) >> 1),
+            NO_REMAINDER => 0,
+            x => golomb_bits(x, average),
+        }
+    }
+
+    /// The `hrLevelAvg` after this level.
+    #[inline]
+    fn next_average(&self, average: u32) -> u32 {
+        match self.remainder {
+            NO_REMAINDER => average,
+            x => (x + average) >> 1,
         }
     }
 }

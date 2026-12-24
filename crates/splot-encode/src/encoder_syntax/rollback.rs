@@ -56,11 +56,52 @@ fn restore_block_decoded_rows(
     }
 }
 
-/// The offset and the length of a row in the table of the tile CDFs.
-type RowSpan = (usize, usize);
+/// The entries of the longest CDF row.
+const ROW_LEN: usize = 9;
 
-fn row_at(cdfs: &mut TileCdfSubset, (offset, len): RowSpan) -> Result<&mut [u16]> {
-    cdfs.encoder_row_at(offset, len).ok_or(STALE)
+/// The contents of one row of the table of the tile CDFs, in the first `len`
+/// of [`ROW_LEN`] entries, so each copy of a row has a fixed size.
+#[derive(Clone, Copy, Default)]
+struct SavedRow {
+    /// The offset of the row in the table.
+    slot: u32,
+    len: u16,
+    entries: [u16; ROW_LEN],
+}
+
+impl SavedRow {
+    /// The row of `cdfs` this copy is of.
+    fn row<'a>(&self, cdfs: &'a mut TileCdfSubset) -> Result<&'a mut [u16]> {
+        cdfs.encoder_row_at(self.slot as usize, usize::from(self.len))
+            .ok_or(STALE)
+    }
+
+    fn load(&mut self, row: &[u16]) {
+        copy_row(&mut self.entries, row, row.len());
+    }
+
+    fn store(&self, row: &mut [u16]) {
+        copy_row(row, &self.entries, row.len());
+    }
+}
+
+/// Copies `len` entries, at most [`ROW_LEN`], in blocks of a fixed size that
+/// overlap.
+#[inline]
+fn copy_row(to: &mut [u16], from: &[u16], len: usize) {
+    let (Some(to), Some(from)) = (to.get_mut(..len), from.get(..len)) else {
+        return;
+    };
+    if let (Some(to), Some(from)) = (to.first_chunk_mut::<8>(), from.first_chunk::<8>()) {
+        *to = *from;
+    } else if let (Some(to), Some(from)) = (to.first_chunk_mut::<4>(), from.first_chunk::<4>()) {
+        *to = *from;
+    }
+    if let (Some(to), Some(from)) = (to.last_chunk_mut::<4>(), from.last_chunk::<4>()) {
+        *to = *from;
+    } else if let (Some(to), Some(from)) = (to.first_chunk_mut::<3>(), from.first_chunk::<3>()) {
+        *to = *from;
+    }
 }
 
 /// The contents each CDF row had when a trial first reached it after the
@@ -70,8 +111,9 @@ fn row_at(cdfs: &mut TileCdfSubset, (offset, len): RowSpan) -> Result<&mut [u16]
 /// the journal past any live mark holds each row reached since then with its
 /// contents at the mark as the oldest entry.
 pub(super) struct CdfJournal {
-    entries: Vec<RowSpan>,
-    saved: Vec<u16>,
+    /// The first `len` are logged; the others are free places.
+    rows: Vec<SavedRow>,
+    len: usize,
     stamps: Vec<u32>,
     epoch: u32,
     generation: u64,
@@ -84,8 +126,8 @@ impl CdfJournal {
     /// A journal for the rows of `cdfs`.
     pub(super) fn new(cdfs: &TileCdfSubset) -> Self {
         Self {
-            entries: Vec::new(),
-            saved: Vec::new(),
+            rows: Vec::new(),
+            len: 0,
             stamps: vec![0; cdfs.rows_span().1],
             epoch: 0,
             generation: 0,
@@ -95,33 +137,48 @@ impl CdfJournal {
         }
     }
 
-    /// Whether rollback snapshots are currently recording modified CDF rows.
-    #[inline]
-    pub(super) const fn is_recording(&self) -> bool {
-        self.recording
+    /// Logs `row` of the table at `base`, unless this epoch has.
+    ///
+    /// The row goes to a free place in each case, and stays there when it is
+    /// new: no branch depends on whether a trial has reached the row.
+    pub(super) fn log(&mut self, base: usize, row: &[u16]) {
+        self.log_with(base, row, SavedRow::load);
     }
 
-    /// Logs `row` of the table at `base`, unless this epoch has.
-    #[inline]
-    pub(super) fn log(&mut self, base: usize, row: &[u16]) {
+    /// [`Self::log`] of a row whose length the caller knows.
+    #[expect(clippy::inline_always, reason = "measured: per-coefficient row")]
+    #[inline(always)]
+    pub(super) fn log_n<const N: usize>(&mut self, base: usize, row: &[u16; N]) {
+        self.log_with(base, row, |place, _| {
+            if let Some(entries) = place.entries.first_chunk_mut() {
+                *entries = *row;
+            }
+        });
+    }
+
+    #[expect(clippy::inline_always, reason = "measured: per-coefficient row")]
+    #[inline(always)]
+    fn log_with(&mut self, base: usize, row: &[u16], load: impl FnOnce(&mut SavedRow, &[u16])) {
         if !self.recording {
             return;
         }
         let slot = row.as_ptr().addr().wrapping_sub(base) / size_of::<u16>();
-        if let Some(stamp) = self.stamps.get_mut(slot) {
-            if *stamp == self.epoch {
-                return;
-            }
-            *stamp = self.epoch;
+        let Some(stamp) = self.stamps.get_mut(slot) else {
+            return;
+        };
+        if self.len == self.rows.len() {
+            self.rows.resize(2 * self.len + 64, SavedRow::default());
         }
-        self.entries.push((slot, row.len()));
-        self.saved.extend_from_slice(row);
+        let place = &mut self.rows[self.len];
+        (place.slot, place.len) = (slot as u32, row.len() as u16);
+        load(place, row);
+        self.len += usize::from(*stamp != self.epoch);
+        *stamp = self.epoch;
     }
 
     /// Forgets every mark.
     pub(super) fn clear(&mut self) {
-        self.entries.clear();
-        self.saved.clear();
+        self.len = 0;
         self.generation += 1;
         self.recording = false;
         self.next_epoch();
@@ -138,18 +195,14 @@ impl CdfJournal {
     pub(super) fn mark(&mut self) -> usize {
         self.recording = true;
         self.next_epoch();
-        self.entries.len()
+        self.len
     }
 
     pub(super) fn rollback(&mut self, cdfs: &mut TileCdfSubset, mark: usize) -> Result<()> {
-        while self.entries.len() > mark {
-            let Some(span) = self.entries.pop() else {
-                break;
-            };
-            let start = self.saved.len().checked_sub(span.1).ok_or(STALE)?;
-            row_at(cdfs, span)?.copy_from_slice(&self.saved[start..]);
-            self.saved.truncate(start);
+        for saved in self.rows[mark.min(self.len)..self.len].iter().rev() {
+            saved.store(saved.row(cdfs)?);
         }
+        self.len = self.len.min(mark);
         self.next_epoch();
         Ok(())
     }
@@ -159,37 +212,31 @@ impl CdfJournal {
         &mut self,
         cdfs: &mut TileCdfSubset,
         mark: usize,
-        (spans, rows): (&mut Vec<RowSpan>, &mut Vec<u16>),
+        rows: &mut Vec<SavedRow>,
     ) -> Result<()> {
         self.next_epoch();
-        for &span in self.entries.iter().skip(mark) {
-            if let Some(stamp) = self.stamps.get_mut(span.0) {
+        for saved in &self.rows[mark.min(self.len)..self.len] {
+            if let Some(stamp) = self.stamps.get_mut(saved.slot as usize) {
                 if *stamp == self.epoch {
                     continue;
                 }
                 *stamp = self.epoch;
             }
-            spans.push(span);
-            rows.extend_from_slice(row_at(cdfs, span)?);
+            let mut current = *saved;
+            current.load(saved.row(cdfs)?);
+            rows.push(current);
         }
         self.next_epoch();
         Ok(())
     }
 
     /// Writes rows from [`Self::rows_since`] back, logging each.
-    fn replay(
-        &mut self,
-        cdfs: &mut TileCdfSubset,
-        spans: &[RowSpan],
-        mut rows: &[u16],
-    ) -> Result<()> {
+    fn replay(&mut self, cdfs: &mut TileCdfSubset, rows: &[SavedRow]) -> Result<()> {
         let (base, _) = cdfs.rows_span();
-        for &span in spans {
-            let row = row_at(cdfs, span)?;
+        for saved in rows {
+            let row = saved.row(cdfs)?;
             self.log(base, row);
-            let (saved, rest) = rows.split_at_checked(row.len()).ok_or(STALE)?;
-            row.copy_from_slice(saved);
-            rows = rest;
+            saved.store(row);
         }
         Ok(())
     }
@@ -237,8 +284,7 @@ struct Cells {
 /// for its deepest nesting.
 #[derive(Default)]
 struct Buffers {
-    spans: Vec<RowSpan>,
-    rows: Vec<u16>,
+    rows: Vec<SavedRow>,
     cells: Cells,
     palettes: Vec<LumaPalette>,
     block_decoded: Vec<u64>,
@@ -255,7 +301,6 @@ impl Buffers {
     }
 
     fn clear(&mut self) {
-        self.spans.clear();
         self.rows.clear();
         self.cells.bytes.clear();
         self.cells.intra_facts.clear();
@@ -369,9 +414,8 @@ impl IntraTileSyntax {
     ) -> Result<SyntaxSnapshot> {
         self.check_live(start)?;
         let mut buffers = Buffers::take();
-        let forward = (&mut buffers.spans, &mut buffers.rows);
         self.journal
-            .rows_since(&mut self.cdfs, start.mark, forward)?;
+            .rows_since(&mut self.cdfs, start.mark, &mut buffers.rows)?;
         self.save(node, start.mark, buffers, Some(start))
     }
 
@@ -384,7 +428,7 @@ impl IntraTileSyntax {
     /// the CDF rows of a [`Self::snapshot_since`].
     pub fn snapshot_after_partition(&mut self, start: &SyntaxSnapshot) -> Result<SyntaxSnapshot> {
         self.check_live(start)?;
-        if !start.region.buffers.spans.is_empty() {
+        if !start.region.buffers.rows.is_empty() {
             return Err(STALE);
         }
         Ok(SyntaxSnapshot {
@@ -406,8 +450,7 @@ impl IntraTileSyntax {
         self.journal.rollback(&mut self.cdfs, snapshot.mark)?;
         let region = &*snapshot.region;
         let saved = &region.buffers;
-        self.journal
-            .replay(&mut self.cdfs, &saved.spans, &saved.rows)?;
+        self.journal.replay(&mut self.cdfs, &saved.rows)?;
         if !self.visit_cells(&region.rows, &region.cols, None, &saved.cells) {
             return Err(STALE);
         }
@@ -437,9 +480,7 @@ impl IntraTileSyntax {
     }
 
     fn check_live(&self, snapshot: &SyntaxSnapshot) -> Result<()> {
-        if snapshot.generation == self.journal.generation
-            && snapshot.mark <= self.journal.entries.len()
-        {
+        if snapshot.generation == self.journal.generation && snapshot.mark <= self.journal.len {
             Ok(())
         } else {
             Err(STALE)
@@ -681,6 +722,23 @@ impl IntraTileSyntax {
             self.cdfs.blend_three_to_one(&edge.cdfs);
         } else {
             self.cdfs.copy_from(&edge.cdfs);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_rows_keep_every_entry_of_each_row_length() {
+        for len in 3..=ROW_LEN {
+            let row: Vec<u16> = (1..=len as u16).collect();
+            let mut saved = SavedRow::default();
+            saved.load(&row);
+            let mut restored = vec![0; len];
+            saved.store(&mut restored);
+            assert_eq!(restored, row);
         }
     }
 }

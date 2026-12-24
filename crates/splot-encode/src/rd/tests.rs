@@ -8,7 +8,8 @@ use crate::headers::{
     EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles, KeyFrameTxParams,
     build_encoder_sequence_header, build_key_frame_header,
 };
-use crate::symbol_encoder::SymbolEncoder;
+use crate::symbol_encoder::tests::extreme_and_random_rows;
+use crate::symbol_encoder::{SymbolEncoder, SymbolSink, adapt_cdf_u16};
 use crate::test_support::{Rng, refs_for};
 use proptest::prelude::*;
 use splot_core::headers::frame::FrameHeaderCore;
@@ -89,6 +90,31 @@ fn symbol_cost_matches_known_probabilities() {
     assert_eq!(unary_cost(3, 6), Bits::whole(4));
     assert_eq!(unary_cost(6, 6), Bits::whole(6));
     assert_eq!(Bits::IMPOSSIBLE + Bits::whole(1), Bits::IMPOSSIBLE);
+}
+
+/// The fixed-arity path of [`RateSink`] prices and adapts a row as the general
+/// one does.
+#[test]
+fn fixed_arity_rates_match_the_general_ones() {
+    fn check<const N: usize>(rng: &mut Rng) {
+        for row in extreme_and_random_rows(rng, N) {
+            for symbol in 0..=N {
+                let value = Symbol::new(symbol as u8);
+                let (mut fixed, mut general) = (row.clone(), row.clone());
+                let mut fast = RateSink::adapting();
+                let done = fast.symbol_n::<N>(&mut fixed, value).is_ok();
+                assert_eq!(done, symbol < N);
+                assert_eq!(fast.bits, symbol_cost(&row, symbol), "{row:?} {symbol}");
+                let _ = adapt_cdf_u16(&mut general, value);
+                assert_eq!(fixed, general, "{row:?} {symbol}");
+            }
+        }
+    }
+    let mut rng = Rng(0x0c05);
+    check::<2>(&mut rng);
+    check::<3>(&mut rng);
+    check::<4>(&mut rng);
+    check::<6>(&mut rng);
 }
 
 #[test]
@@ -669,6 +695,13 @@ fn the_level_walk_matches_the_per_position_walk() {
             .code_coeff_levels(&planned, &mut grid, (short, width, 1), ignore)
             .is_err(),
         "a width that does not divide the levels"
+    );
+    let huge = vec![i32::MAX; levels.len()];
+    assert!(
+        syntax
+            .code_coeff_levels(&planned, &mut grid, (&huge, width, 1), ignore)
+            .is_err(),
+        "a level out of range"
     );
 }
 

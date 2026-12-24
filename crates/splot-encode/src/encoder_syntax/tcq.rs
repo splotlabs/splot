@@ -41,6 +41,19 @@ pub fn tcq_index(state: usize, quant: u32) -> Result<u32> {
         .map_err(rule("TCQ reconstruction index"))
 }
 
+/// The `(Level, remainder)` that code the magnitude `coded` of a TCQ level
+/// whose `maxLevel` is `max_level` (§ 5.20.7.28).
+#[must_use]
+#[inline]
+pub const fn split_tcq_level(coded: u32, max_level: u32) -> (u32, Option<u32>) {
+    let threshold = max_level - 1;
+    if coded < threshold {
+        return (coded, None);
+    }
+    let level = threshold + ((coded - threshold) & 1);
+    (level, Some((coded - level) >> 1))
+}
+
 impl IntraTileSyntax {
     /// Whether the levels of `tx` are TCQ levels (`useTcq` of § 5.20.7.27):
     /// the frame has `allow_tcq` and `tx` is a luma block of class

@@ -2,8 +2,8 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use crate::encoder_syntax::{
-    CoeffLevels, IntraTileSyntax, TransformBlock, TxType, recon_params, tcq_index, tcq_next_state,
-    tcq_quantizer,
+    CoeffLevels, IntraTileSyntax, TCQ_STATES as STATES, TransformBlock, TxType, recon_params,
+    tcq_index, tcq_next_state, tcq_quantizer, type_scan,
 };
 use crate::headers::{
     EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles, KeyFrameTxParams,
@@ -14,15 +14,14 @@ use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize
 use splot_recon::{BitDepth, PlaneId, QuantizerDeltas, dequant_coefficient};
 
 use super::super::rdoq::{BIT, CoeffRates, LevelContext, base_levels, golomb_bits};
-use super::super::{EncoderKernels, ScalarKernels, SimdKernels};
 use super::{
-    Branches, EVEN, FIRST, MAX_COST, MAX_DIST, ODD, RdoqBlock, SECOND, STATES, TcqScratch,
-    UNREACHED, ZERO, candidates, tcq,
+    Branches, EVEN, FIRST, MAX_COST, MAX_DIST, ODD, QUANTIZERS, RdoqBlock, SECOND, TcqScratch,
+    UNREACHED, ZERO, candidates, step_scalar, step_simd, tcq,
 };
 use crate::rd::coeff_rate::{CdfCoeffRates, RowCaches};
 use crate::test_support::refs_for;
 
-fn branches() -> impl Strategy<Value = ([u64; STATES], Branches, u64)> {
+fn branches() -> impl Strategy<Value = ([u64; STATES], Branches, u32)> {
     let cost = prop_oneof![
         1 => Just(UNREACHED),
         6 => 0u64..(1 << 60),
@@ -35,7 +34,7 @@ fn branches() -> impl Strategy<Value = ([u64; STATES], Branches, u64)> {
             6 => 0u64..MAX_DIST,
         ])),
         proptest::array::uniform3(proptest::array::uniform8(0u32..(1 << 24))),
-        0u64..(1 << 30),
+        0u32..(1 << 30),
     )
         .prop_map(|(prev, dist, rate, lambda)| (prev, Branches { dist, rate }, lambda))
 }
@@ -45,8 +44,8 @@ proptest! {
     #[test]
     fn simd_step_matches_scalar((prev, b, lambda) in branches()) {
         prop_assert_eq!(
-            SimdKernels.tcq_step(&prev, &b, lambda),
-            ScalarKernels.tcq_step(&prev, &b, lambda)
+            step_simd(&prev, &b, lambda),
+            step_scalar(&prev, &b, lambda)
         );
     }
 
@@ -54,7 +53,7 @@ proptest! {
     /// its cost grows.
     #[test]
     fn reached_paths_never_become_unreached((prev, b, lambda) in branches()) {
-        let (next, _) = SimdKernels.tcq_step(&prev, &b, lambda);
+        let (next, _) = step_simd(&prev, &b, lambda);
         for t in 0..STATES {
             let reached = [FIRST[t], SECOND[t]].iter().any(|&lane| prev[lane % STATES] != UNREACHED);
             prop_assert_eq!(next[t] != UNREACHED, reached);
@@ -75,6 +74,7 @@ fn trellis_assumptions_are_the_decoder_rules() {
                 "{state} {parity}"
             );
         }
+        assert_eq!(usize::from(QUANTIZERS[state]), tcq_quantizer(state));
         for quant in 0..300 {
             let expected = if quant == 0 {
                 0
@@ -88,8 +88,20 @@ fn trellis_assumptions_are_the_decoder_rules() {
     assert_eq!(lanes.len(), 2 * STATES);
 }
 
+/// The scan of class 2D visits complete anti-diagonals in order.
+#[test]
+fn scans_of_class_2d_follow_the_diagonals() {
+    for (log2_w, log2_h) in (2..=5).flat_map(|w| (2..=5).map(move |h| (w, h))) {
+        let scan = type_scan(1 << log2_w, 1 << log2_h, TxType::DctDct).unwrap();
+        let diagonals = scan
+            .iter()
+            .map(|&pos| (pos >> log2_w) + (pos & ((1 << log2_w) - 1)));
+        assert!(diagonals.is_sorted(), "{log2_w} {log2_h}");
+    }
+}
+
 /// Deterministic tie-breaking, saturation, unreached-lane, permutation, and
-/// wide-lambda parity between [`SimdKernels::tcq_step`] and [`ScalarKernels::tcq_step`].
+/// largest-lambda parity between [`step_simd`] and [`step_scalar`].
 #[test]
 fn simd_step_matches_scalar_on_ties_and_extremes() {
     let cases = [
@@ -156,14 +168,11 @@ fn simd_step_matches_scalar_on_ties_and_extremes() {
                     [4, 3, 2, 1, 8, 7, 6, 5],
                 ],
             },
-            (1u64 << 32) + 7,
+            u32::MAX,
         ),
     ];
     for (prev, b, lambda) in cases {
-        assert_eq!(
-            SimdKernels.tcq_step(&prev, &b, lambda),
-            ScalarKernels.tcq_step(&prev, &b, lambda),
-        );
+        assert_eq!(step_simd(&prev, &b, lambda), step_scalar(&prev, &b, lambda),);
     }
 }
 
@@ -439,15 +448,7 @@ fn trellis_is_optimal_on_small_blocks() {
         let mut rows = RowCaches::default();
         let mut rates = CdfCoeffRates::new(&mut syntax, &block, &mut rows);
         let mut levels = vec![0; coeffs.len()];
-        let eob = tcq(
-            &SimdKernels,
-            &b,
-            &coeffs,
-            (&mut rates, &mut scratch),
-            lambda,
-            &mut levels,
-        )
-        .unwrap();
+        let eob = tcq(&b, &coeffs, (&mut rates, &mut scratch), lambda, &mut levels).unwrap();
         let end = scan[..span]
             .iter()
             .rposition(|&pos| {
