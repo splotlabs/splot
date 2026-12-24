@@ -180,8 +180,7 @@ impl IntraTileSyntax {
     /// Returns an error for a block without its references or the source.
     pub(crate) fn compound_costs(&mut self, query: &CompoundQuery) -> Result<CompoundCosts> {
         let inter = self.inter.as_ref().ok_or(INTRA_FRAME)?;
-        self.samples.predict_compound(inter.tile.lists(), query)?;
-        self.samples.compound_costs(query)
+        self.samples.compound_costs(inter.tile.lists(), query)
     }
 }
 
@@ -198,9 +197,19 @@ impl<T: ReconSample> TileSamples<T> {
         Ok(())
     }
 
-    /// [`IntraTileSyntax::compound_costs`] of the two predictions in the
-    /// scratch.
-    fn compound_costs(&mut self, query: &CompoundQuery) -> Result<CompoundCosts> {
+    /// [`IntraTileSyntax::compound_costs`] of `query` from the references of
+    /// `lists`.
+    pub(super) fn compound_costs(
+        &mut self,
+        lists: Lists<'_>,
+        query: &CompoundQuery,
+    ) -> Result<CompoundCosts> {
+        self.predict_compound(lists, query)?;
+        self.scratch_costs(query)
+    }
+
+    /// [`Self::compound_costs`] of the two predictions in the scratch.
+    fn scratch_costs(&mut self, query: &CompoundQuery) -> Result<CompoundCosts> {
         let (left, top, w, h) = query.rect;
         let (size, len) = (dims((w, h))?, w * h);
         let frame = self.source.as_deref().ok_or(NO_SOURCE)?;
@@ -281,7 +290,7 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::frame::SourceFrame;
-    use crate::padded_source::PaddedSource;
+    use crate::padded_source::Source;
     use crate::test_support::Rng;
     use splot_recon::{BitDepth, PixelFormat};
 
@@ -302,9 +311,10 @@ mod tests {
         let luma: Vec<u16> = (0..width * height).map(|_| next(200, 600)).collect();
         let frame = SourceFrame::new(&config, 0, [luma.clone(), Vec::new(), Vec::new()]).unwrap();
         let idc = ChromaFormatIdc::Monochrome;
-        let mut tile = super::super::tests::tile((width, height), idc);
-        let padded = PaddedSource::new(&frame, config.chroma, width + 67, height + 66);
-        tile.set_source(std::sync::Arc::new(padded));
+        let mut tile = super::super::tests::tile((width, height), idc, config.bit_depth);
+        let padded = Source::new(&frame, config.chroma, width + 67, height + 66);
+        tile.set_source(&padded).unwrap();
+        let mut tile = tile.ten().unwrap();
         let weights: [i16; MAX_CWP_NUM as usize] = [8, 12, 4, 20, -4];
         for rect in [
             (16, 8, 8, 8),
@@ -343,7 +353,7 @@ mod tests {
                     types,
                     bound,
                 };
-                tile.compound_costs(&query).unwrap()
+                tile.scratch_costs(&query).unwrap()
             };
             let weighted = (1..MAX_CWP_NUM).map(|cwp| {
                 let m = 4 * i64::from(weights[usize::from(cwp)]);

@@ -232,8 +232,9 @@ mod tests {
     use super::*;
     use crate::gop::{frame_tools, plan};
     use crate::headers::FrameFilterParams;
-    use crate::intra_frame::{IntraFrameCoder, PaddedSource};
+    use crate::intra_frame::IntraFrameCoder;
     use crate::kernels::motion::Motion;
+    use crate::padded_source::Source;
     use crate::preset::PRESETS;
     use crate::{Config, Preset, SourceFrame};
 
@@ -272,9 +273,8 @@ mod tests {
             .unwrap();
         let mut writer =
             KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
-        let padded = PaddedSource::new(&frame(1, &luma), config.chroma, WIDTH, SIDE);
-        let padded = Arc::new(padded);
-        writer.syntax_mut().samples.set_source(Arc::clone(&padded));
+        let padded = Source::new(&frame(1, &luma), config.chroma, WIDTH, SIDE);
+        writer.syntax_mut().samples.set_source(&padded).unwrap();
         let lambda = Lambda::from_qindex(120, config.bit_depth).unwrap();
         let field = Arc::new(FrameMotion::from_fn((2, 1), |size, col, _| Motion {
             sad: 0,

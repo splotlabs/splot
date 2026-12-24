@@ -423,7 +423,8 @@ mod tests {
     use super::*;
     use crate::gop::{frame_tools, plan};
     use crate::headers::FrameFilterParams;
-    use crate::intra_frame::{IntraFrameCoder, PaddedSource};
+    use crate::intra_frame::IntraFrameCoder;
+    use crate::padded_source::Source;
     use crate::preset::SCREEN_PRESETS;
     use crate::{Config, SourceFrame};
 
@@ -451,8 +452,8 @@ mod tests {
             .unwrap();
         let mut writer =
             KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
-        let padded = PaddedSource::for_tile(&source, config.chroma, writer.syntax());
-        writer.syntax_mut().samples.set_source(padded.clone());
+        let padded = Source::for_tile(&source, config.chroma, writer.syntax());
+        writer.syntax_mut().samples.set_source(&padded).unwrap();
         let lambda = Lambda::from_qindex(100, config.bit_depth).unwrap();
         let mut residual = SourceResidualCoder::new(
             padded.subsampling(),
@@ -461,8 +462,7 @@ mod tests {
             presets.0,
             lambda,
         );
-        let (luma, stride, width, height) = padded.luma();
-        let copies = BvSearch::new(luma, stride, (width, height), SIDE);
+        let copies = BvSearch::of_source(&padded, SIDE);
         residual.intrabc = Some(&copies);
         core::array::from_fn(|_| {
             let tree = writer

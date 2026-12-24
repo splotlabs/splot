@@ -32,7 +32,7 @@ pub(crate) enum ByDepth<E, T> {
 /// Evaluates one expression on what a [`ByDepth`] holds. After `map`, the
 /// result is a [`ByDepth`] of the two values.
 macro_rules! by_depth {
-    (map $owner:expr, $name:ident => $value:expr) => {
+    (map $owner:expr, $name:pat => $value:expr) => {
         match $owner {
             $crate::frame::ByDepth::Eight($name) => $crate::frame::ByDepth::Eight($value),
             $crate::frame::ByDepth::Ten($name) => $crate::frame::ByDepth::Ten($value),
@@ -46,6 +46,76 @@ macro_rules! by_depth {
     };
 }
 pub(crate) use by_depth;
+
+/// Gives a [`ByDepth`] the methods of the values it holds: each one in the
+/// list of signatures calls the method of the same name on the held value.
+macro_rules! depth_methods {
+    () => {};
+    ($vis:vis fn $name:ident(&self $(, $arg:ident: $ty:ty)*) $(-> $ret:ty)?; $($rest:tt)*) => {
+        #[inline]
+        $vis fn $name(&self $(, $arg: $ty)*) $(-> $ret)? {
+            $crate::frame::by_depth!(self, held => held.$name($($arg),*))
+        }
+        $crate::frame::depth_methods! { $($rest)* }
+    };
+    ($vis:vis fn $name:ident(&mut self $(, $arg:ident: $ty:ty)*) $(-> $ret:ty)?; $($rest:tt)*) => {
+        #[inline]
+        $vis fn $name(&mut self $(, $arg: $ty)*) $(-> $ret)? {
+            $crate::frame::by_depth!(self, held => held.$name($($arg),*))
+        }
+        $crate::frame::depth_methods! { $($rest)* }
+    };
+}
+pub(crate) use depth_methods;
+
+impl<E, T> ByDepth<E, T> {
+    pub(crate) const fn as_ref(&self) -> ByDepth<&E, &T> {
+        by_depth!(map self, held => held)
+    }
+
+    pub(crate) const fn as_mut(&mut self) -> ByDepth<&mut E, &mut T> {
+        by_depth!(map self, held => held)
+    }
+
+    /// The value of 8-bit video.
+    pub(crate) fn eight(self) -> Option<E> {
+        match self {
+            Self::Eight(held) => Some(held),
+            Self::Ten(_) => None,
+        }
+    }
+
+    /// The value of 10-bit video.
+    pub(crate) fn ten(self) -> Option<T> {
+        match self {
+            Self::Eight(_) => None,
+            Self::Ten(held) => Some(held),
+        }
+    }
+
+    /// Both values, or the error that their sample types differ.
+    pub(crate) fn zip<E2, T2>(self, other: ByDepth<E2, T2>) -> Pair<E, E2, T, T2> {
+        match (self, other) {
+            (Self::Eight(a), ByDepth::Eight(b)) => Ok(ByDepth::Eight((a, b))),
+            (Self::Ten(a), ByDepth::Ten(b)) => Ok(ByDepth::Ten((a, b))),
+            _ => Err(MixedDepths),
+        }
+    }
+}
+
+/// The result of [`ByDepth::zip`].
+type Pair<E, E2, T, T2> = core::result::Result<ByDepth<(E, E2), (T, T2)>, MixedDepths>;
+
+/// Two parts of one encoder hold samples of different types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("samples of different types")]
+pub(crate) struct MixedDepths;
+
+/// The sample type of the reconstruction, the references and the padded source
+/// of video of `bit_depth`.
+pub(crate) const fn sample_type(_bit_depth: BitDepth) -> ByDepth<(), ()> {
+    ByDepth::Ten(())
+}
 
 /// The owned samples of [`SourcePlanes`], each plane packed.
 pub(crate) type PlaneStorage = ByDepth<[Vec<u8>; 3], [Vec<u16>; 3]>;

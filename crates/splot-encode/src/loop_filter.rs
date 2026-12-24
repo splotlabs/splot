@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 
 use crate::encoder_syntax::{
     EncoderReferences, FilterRecorder, FrameStart, GdfFlags, IntraTileSyntax, LeafBlock, Palette,
-    TileEnd, TileSamples, TransformBlock, cdef_unit_grid,
+    ReconFrame, Samples, TileEnd, TransformBlock, cdef_unit_grid,
 };
 use crate::headers::FrameFilterParams;
 use splot_core::headers::frame::{
@@ -34,7 +34,7 @@ use splot_recon::{DecodedFrameInfo, PixelFormat, PlaneSize};
 
 use crate::error::{Error, Result};
 use crate::intra_frame::map_tiles;
-use crate::padded_source::PaddedSource;
+use crate::padded_source::Source;
 use crate::preset::{CoeffLevel, FrameKind, PresetContext, PresetParams, ResolutionClass};
 use crate::rd::{Bits, Lambda, RdCost, log2_q8};
 use crate::tile_writer::filters::FilterSyntax;
@@ -44,7 +44,7 @@ use crate::tile_writer::{
 };
 
 pub(crate) use samples::frame_sse;
-use samples::{FilterFrames, PLANES, ReconFrame, Region, Stage};
+use samples::{FilterFrames, PLANES, Region, Stage};
 
 /// `(pri, sec)` CDEF strengths in the order the search tries them.
 pub(crate) const CDEF_LADDER: [(u8, u8); 16] = [
@@ -320,7 +320,7 @@ impl<C: ResidualCoder> ResidualCoder for Recording<'_, C> {
 
     fn palette_map(
         &mut self,
-        samples: &TileSamples,
+        samples: &Samples,
         leaf: &LeafBlock,
         palette: &Palette,
     ) -> core::result::Result<&[u8], TileWriterError> {
@@ -392,7 +392,7 @@ impl ResidualCoder for Replay {
 
     fn palette_map(
         &mut self,
-        _samples: &TileSamples,
+        _samples: &Samples,
         _leaf: &LeafBlock,
         _palette: &Palette,
     ) -> core::result::Result<&[u8], TileWriterError> {
@@ -550,7 +550,7 @@ pub(crate) fn finish_frame(
     seq: &SequenceHeader,
     header: HeaderBuilder<'_>,
     preset: &PresetParams,
-    (source, refs, pool): (&PaddedSource, &EncoderReferences, Option<&WorkerPool>),
+    (source, refs, pool): (&Source, &EncoderReferences, Option<&WorkerPool>),
     cancel: &crate::cancel::CancelToken,
     pass: FirstPass,
 ) -> Result<FilteredFrame> {
@@ -824,7 +824,7 @@ impl Search<'_> {
             params.cdef_on_skip = cdef.cdef_on_skip;
             syntax.cdef_indices = indices;
             if let Some(frame) = cdef_frame {
-                self.frames.keep(Stage::Filtered, frame);
+                self.frames.keep(Stage::Filtered, frame)?;
             }
         }
         if ccso {

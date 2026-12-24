@@ -7,9 +7,7 @@ pub(crate) use crate::encoder_syntax::{
     BruMode, CompoundMode, CompoundModes, CompoundType, InterMode, InterModes, InterPrediction,
     IntraMode, IntraModes, IntrabcModes, Ist, MotionVector, Partition, TxPartition, TxType,
 };
-use crate::encoder_syntax::{
-    Dpcm, IntraTileSyntax, LeafBlock, Palette, TileSamples, TransformBlock,
-};
+use crate::encoder_syntax::{Dpcm, IntraTileSyntax, LeafBlock, Palette, Samples, TransformBlock};
 
 use super::{Result, TileWriterError};
 
@@ -265,7 +263,7 @@ pub(crate) trait ResidualCoder {
     /// index per sample; the default refuses palette leaves.
     fn palette_map(
         &mut self,
-        _samples: &TileSamples,
+        _samples: &Samples,
         _leaf: &LeafBlock,
         _palette: &Palette,
     ) -> Result<&[u8]> {

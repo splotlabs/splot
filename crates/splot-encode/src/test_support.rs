@@ -9,7 +9,8 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::encoder::{CodedFrame, FrameCoder};
-use crate::frame::visible_planes;
+use crate::encoder_syntax::{ReconFrame, SharedRecon};
+use crate::frame::{by_depth, sample_type, visible_planes};
 use crate::gop::{GopFrame, GopPlanner, GopStep};
 use crate::intra_frame::IntraFrameCoder;
 use crate::preset::{PRESETS, PresetParams};
@@ -214,16 +215,62 @@ pub(crate) fn encode_units(
     packets
 }
 
+/// `planes` widened to `u16`, for tests that read both bit depths.
+pub(crate) fn words<T: ReconSample>(planes: [impl AsRef<[T]>; 3]) -> [Vec<u16>; 3] {
+    planes.map(|plane| {
+        plane
+            .as_ref()
+            .iter()
+            .map(|sample| sample.to_u16())
+            .collect()
+    })
+}
+
 impl SourceFrame {
-    /// The planes widened to `u16`, for tests that read both bit depths.
+    /// The [`words`] of the planes.
     pub(crate) fn samples(&self) -> [Vec<u16>; 3] {
-        fn widen<T: ReconSample>(planes: [(&[T], usize); 3]) -> [Vec<u16>; 3] {
-            planes.map(|(samples, _)| samples.iter().map(|sample| sample.to_u16()).collect())
-        }
         match self.planes() {
-            SourcePlanes::Eight(planes) => widen(planes),
-            SourcePlanes::Ten(planes) => widen(planes),
+            SourcePlanes::Eight(planes) => words(planes.map(|(samples, _)| samples)),
+            SourcePlanes::Ten(planes) => words(planes.map(|(samples, _)| samples)),
         }
+    }
+}
+
+impl ReconFrame {
+    /// The [`words`] of the visible planes.
+    pub(crate) fn samples(&self) -> [Vec<u16>; 3] {
+        by_depth!(self, frame => words(visible_planes(frame)))
+    }
+
+    /// The frame of `width` columns with the packed visible planes `planes`.
+    pub(crate) fn of_words(
+        bit_depth: BitDepth,
+        chroma: PixelFormat,
+        width: usize,
+        planes: [Vec<u16>; 3],
+    ) -> Self {
+        fn frame<T: ReconSample>(
+            (bit_depth, chroma, width): (BitDepth, PixelFormat, usize),
+            planes: [Vec<u16>; 3],
+        ) -> DecodedFrame<T> {
+            let typed = |sample| T::try_from_u16(sample).unwrap();
+            let planes = planes.map(|plane| plane.into_iter().map(typed).collect());
+            decoded_frame(bit_depth, chroma, width, planes)
+        }
+        by_depth!(map sample_type(bit_depth), () => frame((bit_depth, chroma, width), planes))
+    }
+}
+
+impl SharedRecon {
+    /// The [`words`] of the visible planes.
+    pub(crate) fn samples(&self) -> [Vec<u16>; 3] {
+        by_depth!(self, frame => words(visible_planes(frame)))
+    }
+
+    /// Whether both handles hold the same samples in the same type.
+    pub(crate) fn same_frame(&self, other: &Self) -> bool {
+        let pair = self.as_ref().zip(other.as_ref());
+        by_depth!(pair.unwrap(), (a, b) => a.get() == b.get())
     }
 }
 
@@ -866,10 +913,7 @@ impl Rng {
 
 /// The visible samples of the reconstruction of `coded` as raw output bytes.
 pub(crate) fn recon_bytes(coded: &CodedFrame, bit_depth: BitDepth) -> Vec<u8> {
-    raw_bytes(
-        visible_planes(&coded.recon).iter().map(Vec::as_slice),
-        bit_depth,
-    )
+    raw_bytes(coded.recon.samples().iter().map(Vec::as_slice), bit_depth)
 }
 
 /// The frame of `width` columns with the packed visible planes `[y, u, v]`.

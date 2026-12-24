@@ -21,9 +21,9 @@ use crate::headers::{EncoderSegmentation, SegmentQmLevels};
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::ChromaFormatIdc;
 use splot_core::segment::MAX_SEGMENTS;
-use splot_recon::{BitDepth, InterpolationFilter, PlaneId, PlaneSlice, ReconSample};
+use splot_recon::{BitDepth, DecodedFrame, InterpolationFilter, PlaneId, PlaneSlice, ReconSample};
 
-use crate::frame::{SourceFrame, SourcePlanes};
+use crate::frame::{SourceFrame, SourcePlanes, by_depth};
 use crate::gop::GopFrame;
 use crate::preset::PresetParams;
 use crate::rate_control::FrameType;
@@ -175,14 +175,14 @@ pub(crate) fn plan_frame(
 
     let (skip_mask, globalmv_mask) = if let Some(ref_frame) = skip_ref {
         let quant = (qindex, bit_depth, chroma);
-        match source.planes() {
+        by_depth!(&ref_frame, ref_frame => match source.planes() {
             SourcePlanes::Eight(planes) => {
-                assign_static_segments(&mut map, source.views(planes), &ref_frame, grid, quant);
+                assign_static_segments(&mut map, source.views(planes), ref_frame, grid, quant);
             }
             SourcePlanes::Ten(planes) => {
-                assign_static_segments(&mut map, source.views(planes), &ref_frame, grid, quant);
+                assign_static_segments(&mut map, source.views(planes), ref_frame, grid, quant);
             }
-        }
+        });
         (1u16 << SKIP_SEGMENT, 1u16 << GLOBALMV_SEGMENT)
     } else {
         (0, 0)
@@ -221,9 +221,9 @@ const fn ext_activity_segment(log2: i32, bins: u8) -> u8 {
 /// falls outside `src`/`ref_plane`.
 #[cold]
 #[inline(never)]
-fn plane_sad<T: ReconSample>(
+fn plane_sad<T: ReconSample, R: ReconSample>(
     src: PlaneSlice<'_, T>,
-    ref_plane: splot_recon::PlaneRef<'_, u16>,
+    ref_plane: splot_recon::PlaneRef<'_, R>,
     (x0, y0, w, h): (usize, usize, usize, usize),
 ) -> Option<u64> {
     let dims = crate::kernels::BlockDims::new(w, h).ok()?;
@@ -254,10 +254,10 @@ fn plane_sad<T: ReconSample>(
 /// `skip_segment_ref`.
 #[cold]
 #[inline(never)]
-fn assign_static_segments<T: ReconSample>(
+fn assign_static_segments<T: ReconSample, R: ReconSample>(
     map: &mut [u8],
     source: [Option<PlaneSlice<'_, T>>; 3],
-    ref_frame: &splot_recon::SharedFrame<u16>,
+    ref_frame: &DecodedFrame<R>,
     (sb_cols, sb_rows, sb_size): (usize, usize, usize),
     (qindex, bit_depth, chroma): (u32, BitDepth, ChromaFormatIdc),
 ) {

@@ -66,7 +66,7 @@ pub use splot_decode::encoder_syntax::Bawp;
 use splot_decode::error::{DecodeError, DecodeHeaderStateError, Result};
 
 use super::SingleMvs;
-use super::samples::{Lists, TileSamples};
+use super::samples::{Lists, Samples};
 
 /// The cells of a grid rectangle and the leaf records and models they name,
 /// renumbered from 1 and 0 (`0` is absent).
@@ -939,7 +939,7 @@ impl EncoderInterTile {
         &mut self,
         frontier: &DecodeBlockFrontier,
         motion: EncoderMotion,
-        samples: &mut TileSamples,
+        samples: &mut Samples,
         block_state: (&TileBlockDecodedState, bool),
     ) -> Result<[MotionVector; 2]> {
         let key = (frontier.r, frontier.c, block_size4(frontier), motion);
@@ -975,7 +975,7 @@ impl EncoderInterTile {
         &self,
         residual: &EncoderInterResidual,
         use_intrabc: bool,
-        samples: &mut TileSamples,
+        samples: &mut Samples,
     ) -> Result<()> {
         if residual.is_empty() || residual.coeffs.is_empty() {
             return Ok(());
@@ -991,7 +991,7 @@ impl EncoderInterTile {
         frontier: &DecodeBlockFrontier,
         motion: EncoderMotion,
         skip: bool,
-        samples: &mut TileSamples,
+        samples: &mut Samples,
     ) -> Result<[MotionVector; 2]> {
         self.last_resolved = None;
         self.clear_leaf_caches();
@@ -1036,7 +1036,7 @@ impl EncoderInterTile {
                 None
             };
             compound_path::append_temporal_motion(
-                samples.backend,
+                samples.backend(),
                 &mut self.tip_records,
                 &self.ref_facts,
                 &placed,
@@ -1058,7 +1058,7 @@ impl EncoderInterTile {
     fn tip_motion(
         &mut self,
         placed: &PlacedInterBlock,
-        samples: &mut TileSamples,
+        samples: &mut Samples,
         records: &mut Vec<TemporalMotionBlock>,
         predict: bool,
     ) -> Result<()> {
@@ -1342,7 +1342,7 @@ impl EncoderInterTile {
         }
     }
 
-    /// The references of the frame, as [`TileSamples`] reads them.
+    /// The references of the frame, as [`Samples`] reads them.
     pub(crate) fn lists(&self) -> Lists<'_> {
         (&self.ref_frame_idx, &self.ref_facts)
     }

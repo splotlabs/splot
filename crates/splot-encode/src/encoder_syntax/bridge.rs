@@ -10,10 +10,9 @@ use std::sync::Arc;
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::span::ByteOffset;
 use splot_core::types::{EmbeddedLayerId, ObuType, TemporalLayerId};
-use splot_recon::{DecodedFrame, SharedFrame};
 
-use super::EncoderReferences;
-use super::{EncoderSyntaxError, Result, rule};
+use super::{EncoderReferences, EncoderSyntaxError, ReconFrame, Result, SharedRecon, rule};
+use crate::frame::by_depth;
 use splot_decode::codec_shared::pipeline::{derive_visible_luma_rect, frame_ref_update_from_core};
 use splot_decode::codec_shared::prediction::inter::{
     MotionFieldHandle, bridge, hold_reference_slot, resolve_initial_frame_cdfs,
@@ -32,7 +31,7 @@ impl EncoderReferences {
     /// fails.
     #[cold]
     #[inline(never)]
-    pub fn bridge_frame(&self, core: &FrameHeaderCore) -> Result<DecodedFrame<u16>> {
+    pub(crate) fn bridge_frame(&self, core: &FrameHeaderCore) -> Result<ReconFrame> {
         if !core.is_bridge || core.obu_type != ObuType::BridgeFrame {
             return Err(EncoderSyntaxError::Unsupported(
                 "bridge_frame requires an OBU_BRIDGE_FRAME header",
@@ -47,9 +46,13 @@ impl EncoderReferences {
             .ok_or(EncoderSyntaxError::Unsupported(
                 "bridge frame without bridge_frame_ref_idx",
             ))?;
-        let source =
-            hold_reference_slot(&self.state, ref_slot).map_err(rule("bridge reference slot"))?;
-        let ref_size = source.info().coded_luma_size();
+        let ref_size = self
+            .reference_slot_frame(ref_slot)
+            .ok_or(EncoderSyntaxError::Unsupported(
+                "missing bridge reference slot",
+            ))?
+            .info()
+            .coded_luma_size();
         let ref_w = ref_size.width() as u64;
         let ref_h = ref_size.height() as u64;
         let w = u64::from(frame_size.width);
@@ -65,17 +68,21 @@ impl EncoderReferences {
             .ok_or(EncoderSyntaxError::Unsupported("missing frame_is_intra"))?;
         let visible = derive_visible_luma_rect(&self.sequence, frame_size.width, frame_size.height)
             .map_err(rule("bridge visible rect"))?;
-        bridge::reconstruct(
-            self.backend,
-            &source,
-            partition,
-            frame_is_intra,
-            frame_size,
-            visible,
-            0,
-            ByteOffset::new(0),
-        )
-        .map_err(rule("bridge reconstruction"))
+        Ok(by_depth!(map &self.state, state => {
+            let source =
+                hold_reference_slot(state, ref_slot).map_err(rule("bridge reference slot"))?;
+            bridge::reconstruct(
+                self.backend,
+                &source,
+                partition,
+                frame_is_intra,
+                frame_size,
+                visible,
+                0,
+                ByteOffset::new(0),
+            )
+            .map_err(rule("bridge reconstruction"))?
+        }))
     }
 
     /// Reconstructs the `OBU_BRIDGE_FRAME` described by `core` and applies the
@@ -89,11 +96,11 @@ impl EncoderReferences {
     /// § 7.23 reference update cannot settle.
     #[cold]
     #[inline(never)]
-    pub fn update_bridge(
+    pub(crate) fn update_bridge(
         &mut self,
         core: &FrameHeaderCore,
         (mlayer, tlayer): (EmbeddedLayerId, TemporalLayerId),
-    ) -> Result<SharedFrame<u16>> {
+    ) -> Result<SharedRecon> {
         let frame = self.bridge_frame(core)?;
         let frame_size = core
             .frame_size
@@ -106,17 +113,21 @@ impl EncoderReferences {
         let ref_slot_index = usize::try_from(ref_slot)
             .map_err(|_| EncoderSyntaxError::Unsupported("bridge_frame_ref_idx"))?;
         let reference_order_hint = self
-            .state
-            .header_state
+            .header_view()
             .slot_facts_or_default(ref_slot_index)
             .map(|f| f.order_hint)
             .ok_or(EncoderSyntaxError::Unsupported("bridge ref order hint"))?;
         let current_order_hint = core
             .display_order_hint()
             .ok_or(EncoderSyntaxError::Unsupported("missing bridge order hint"))?;
-        let cdfs =
-            resolve_initial_frame_cdfs(core, &self.sequence, &self.state, None, ByteOffset::new(0))
-                .map_err(rule("bridge CDFs"))?;
+        let cdfs = resolve_initial_frame_cdfs(
+            core,
+            &self.sequence,
+            self.metadata(),
+            None,
+            ByteOffset::new(0),
+        )
+        .map_err(rule("bridge CDFs"))?;
         let stores_motion = core.refresh_frame_flags.is_some_and(|flags| flags != 0)
             && self.sequence.inter.enable_ref_frame_mvs;
         let motion = if stores_motion {
@@ -152,7 +163,7 @@ impl EncoderReferences {
             self.frames.push(None);
         }
         let segment_ids = super::merge_frame_segment_ids(core, &[])?;
-        let shared = SharedFrame::new(frame);
+        let shared = SharedRecon::new(frame);
         self.frames[index] = Some((
             shared.share(),
             cdfs,
@@ -172,6 +183,7 @@ impl EncoderReferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::frame::sample_type;
     use crate::headers::{
         BridgeFrameParams, EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles,
         KeyFrameTxParams, build_bridge_frame_header, build_encoder_sequence_header,
@@ -180,16 +192,16 @@ mod tests {
     use splot_core::headers::frame::FrameSize;
     use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
     use splot_recon::{
-        BitDepth, CurrentFrameWorkspace, DecodedFrameInfo, OutputIndex, PixelFormat, PlaneId,
-        PlaneRect, PlaneSize,
+        BitDepth, CurrentFrameWorkspace, DecodedFrame, DecodedFrameInfo, OutputIndex, PixelFormat,
+        PlaneId, PlaneRect, PlaneSize, ReconSample,
     };
 
-    fn patterned_u16_frame(
+    fn patterned_frame<T: ReconSample>(
         width: usize,
         height: usize,
         bit_depth: BitDepth,
         pixel_format: PixelFormat,
-    ) -> DecodedFrame<u16> {
+    ) -> DecodedFrame<T> {
         let storage_w = width.next_multiple_of(8);
         let storage_h = height.next_multiple_of(8);
         let info = DecodedFrameInfo::new(
@@ -202,7 +214,7 @@ mod tests {
         .unwrap()
         .with_storage_luma_size(PlaneSize::new(storage_w, storage_h).unwrap())
         .unwrap();
-        let mut ws = CurrentFrameWorkspace::new(info, 0u16).unwrap();
+        let mut ws = CurrentFrameWorkspace::new(info, T::default()).unwrap();
         let max_val = (1u16 << bit_depth.bits()) - 1;
         let sub_x = usize::from(pixel_format.subsampling_x());
         let sub_y = usize::from(pixel_format.subsampling_y());
@@ -214,7 +226,8 @@ mod tests {
             let mut samples = Vec::with_capacity(pw * ph);
             for y in 0..ph {
                 for x in 0..pw {
-                    samples.push(((x * 7 + y * 13 + bias) % usize::from(max_val)) as u16);
+                    let sample = (x * 7 + y * 13 + bias) % usize::from(max_val);
+                    samples.push(T::try_from_u16(sample as u16).unwrap());
                 }
             }
             ws.write_rect_with(
@@ -277,10 +290,12 @@ mod tests {
             .finish()
             .unwrap()
             .1;
-            let key_frame = patterned_u16_frame(320, 200, bit_depth, pixel_format);
+            let key_frame = by_depth!(map sample_type(bit_depth), () => {
+                patterned_frame(320, 200, bit_depth, pixel_format)
+            });
             refs.update(
                 &key_core,
-                SharedFrame::new(key_frame),
+                SharedRecon::new(key_frame),
                 &start,
                 &[tile],
                 &[],
@@ -298,7 +313,7 @@ mod tests {
             let committed1 = refs
                 .update_bridge(&b1.core, (EmbeddedLayerId::BASE, TemporalLayerId::BASE))
                 .unwrap();
-            assert_eq!(committed1.get(), &preview1);
+            assert!(committed1.same_frame(&SharedRecon::new(preview1)));
             assert_eq!(refs.header_view().valid_facts(0).unwrap().width, 160);
             assert_eq!(refs.header_view().valid_facts(0).unwrap().height, 100);
 
@@ -309,7 +324,7 @@ mod tests {
                 .update_bridge(&b2.core, (EmbeddedLayerId::BASE, TemporalLayerId::BASE))
                 .unwrap();
             assert_eq!(
-                committed2.get().coded_luma_size(),
+                committed2.info().coded_luma_size(),
                 PlaneSize::new(120, 80).unwrap()
             );
             assert_eq!(refs.header_view().valid_facts(0).unwrap().width, 160);

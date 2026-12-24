@@ -11,10 +11,11 @@ use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::span::ByteOffset;
 use splot_core::symbol::Symbol;
 use splot_core::types::{EmbeddedLayerId, ObuType, TemporalLayerId};
-use splot_recon::SharedFrame;
 
 use super::encoder_leaf::EncoderMotion;
-use super::{EncoderReferences, EncoderSyntaxError, IntraTileSyntax, LeafBlock, Result, rule};
+use super::{
+    EncoderReferences, EncoderSyntaxError, IntraTileSyntax, LeafBlock, Result, SharedRecon, rule,
+};
 use splot_decode::codec_shared::pipeline::{frame_ref_update_from_core, is_key_or_switch};
 use splot_decode::codec_shared::prediction::inter::{
     MotionFieldHandle, bru_ref_slot, reference_order_hints, resolve_initial_frame_cdfs,
@@ -122,7 +123,7 @@ impl EncoderReferences {
     #[cold]
     #[inline(never)]
     #[must_use]
-    pub fn reference_slot_frame(&self, slot: u32) -> Option<SharedFrame<u16>> {
+    pub(crate) fn reference_slot_frame(&self, slot: u32) -> Option<SharedRecon> {
         let index = self.buffer.frame_index_for_slot(slot).ok()?;
         self.frames
             .get(index)?
@@ -138,7 +139,7 @@ impl EncoderReferences {
     /// header, the referenced slot is missing, or its coded size differs.
     #[cold]
     #[inline(never)]
-    pub fn reconstruct_bru_inactive(&self, core: &FrameHeaderCore) -> Result<SharedFrame<u16>> {
+    pub(crate) fn reconstruct_bru_inactive(&self, core: &FrameHeaderCore) -> Result<SharedRecon> {
         if !core
             .inter
             .as_ref()
@@ -159,7 +160,7 @@ impl EncoderReferences {
             .ok_or(EncoderSyntaxError::Unsupported(
                 "missing BRU reference slot",
             ))?;
-        let coded = shared.get().coded_luma_size();
+        let coded = shared.info().coded_luma_size();
         if coded.width() != frame_size.width as usize
             || coded.height() != frame_size.height as usize
         {
@@ -178,10 +179,10 @@ impl EncoderReferences {
     /// Returns [`EncoderSyntaxError`] when header or reference state is invalid.
     #[cold]
     #[inline(never)]
-    pub fn update_bru_inactive(
+    pub(crate) fn update_bru_inactive(
         &mut self,
         core: &FrameHeaderCore,
-        frame: SharedFrame<u16>,
+        frame: SharedRecon,
         (mlayer, tlayer): (EmbeddedLayerId, TemporalLayerId),
     ) -> Result<()> {
         let frame_size = core
@@ -194,17 +195,21 @@ impl EncoderReferences {
             .map_err(|_| EncoderSyntaxError::Unsupported("bru_ref slot"))?;
         let search_cache = self.ref_slot_cache(ref_slot).unwrap_or_default();
         let reference_order_hint = self
-            .state
-            .header_state
+            .header_view()
             .slot_facts_or_default(ref_slot_index)
             .map(|f| f.order_hint)
             .ok_or(EncoderSyntaxError::Unsupported("bru_ref order hint"))?;
         let current_order_hint = core
             .display_order_hint()
             .ok_or(EncoderSyntaxError::Unsupported("missing order hint"))?;
-        let cdfs =
-            resolve_initial_frame_cdfs(core, &self.sequence, &self.state, None, ByteOffset::new(0))
-                .map_err(rule("BRU inactive CDFs"))?;
+        let cdfs = resolve_initial_frame_cdfs(
+            core,
+            &self.sequence,
+            self.metadata(),
+            None,
+            ByteOffset::new(0),
+        )
+        .map_err(rule("BRU inactive CDFs"))?;
         let stores_motion = core.refresh_frame_flags.is_some_and(|flags| flags != 0)
             && self.sequence.inter.enable_ref_frame_mvs;
         let motion = if stores_motion {
@@ -219,7 +224,7 @@ impl EncoderReferences {
                 partition.seq_sb_size(),
                 frame_is_intra,
             );
-            let ref_hints = reference_order_hints(&inter.ref_frame_idx, &self.state.header_state);
+            let ref_hints = reference_order_hints(&inter.ref_frame_idx, self.header_view());
             let field = splot_decode::codec_shared::prediction::inter::bridge::motion_field(
                 frame_size,
                 sb_h4,

@@ -6,7 +6,7 @@
 use core::result::Result;
 
 use super::*;
-use crate::encoder_syntax::TileSamples;
+use crate::encoder_syntax::Samples;
 use crate::preset::{PRESETS, PresetParams};
 use crate::rd::partition::{Candidates, PartitionSearch, search_partition};
 use crate::tile_writer::LeafChoice;
@@ -1177,8 +1177,8 @@ fn hme_depth_floor_handles_frame_edge_forced_split() {
 }
 
 /// The samples of a tile with the 64x64 luma source `plane`.
-fn luma(plane: &[u16], depth: BitDepth) -> TileSamples {
-    TileSamples::with_luma(plane, 64, depth)
+fn luma(plane: &[u16], depth: BitDepth) -> Samples {
+    Samples::with_luma(plane, 64, depth)
 }
 
 /// Intra spatial-variance PD0 keeps flat regions unsplit, splits high-contrast

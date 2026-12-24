@@ -23,8 +23,9 @@ use splot_recon::{
     SubpelPredictParams, subpel_predict_block_strided_into_with,
 };
 
-use super::{CodedSample, LumaRect, TileSamples, rule};
+use super::{LumaRect, TileSamples, rule};
 use crate::encoder_syntax::IntraTileSyntax;
+use crate::frame::{ByDepth, by_depth};
 
 /// `ref_frame_idx` of a frame and the facts of the references it lists.
 pub(in crate::encoder_syntax) type Lists<'a> = (&'a [u32], &'a FrameRefFacts);
@@ -83,7 +84,7 @@ impl<T: ReconSample> TileSamples<T> {
         Ok(read(view, &params))
     }
 
-    /// [`IntraTileSyntax::predict_luma_into`] from the references of `lists`.
+    /// [`ReferenceLuma::predict_into`] from the references of `lists`.
     pub(super) fn predict_luma_into(
         &self,
         lists: Lists<'_>,
@@ -226,23 +227,42 @@ impl<T: CodecSample> TileSamples<T> {
     }
 }
 
+/// The luma of the reference frames that the lists of a frame name.
+pub(crate) struct ReferenceLuma<'a, T: ReconSample> {
+    samples: &'a TileSamples<T>,
+    lists: Lists<'a>,
+}
+
 impl IntraTileSyntax {
+    /// The luma of the reference frames in the sample type of the video.
+    ///
+    /// # Errors
+    /// Returns an error in an intra frame.
+    #[inline]
+    pub(crate) fn reference_luma(
+        &self,
+    ) -> super::Result<ByDepth<ReferenceLuma<'_, u8>, ReferenceLuma<'_, u16>>> {
+        let lists = self.inter_ref()?.tile.lists();
+        Ok(by_depth!(map &self.samples, samples => ReferenceLuma { samples, lists }))
+    }
+}
+
+impl<T: ReconSample> ReferenceLuma<'_, T> {
     /// Writes the decoder's row-major luma prediction of `rect` from list
     /// reference `ref_frame` with `motion` to the front of `predicted`, which
     /// only grows, and returns its length.
     ///
     /// # Errors
-    /// Returns an error in an intra frame or for a missing reference.
-    pub(crate) fn predict_luma_into(
+    /// Returns an error for a missing reference.
+    pub(crate) fn predict_into(
         &self,
         ref_frame: usize,
         rect: LumaRect,
         motion: (MotionVector, InterpolationFilter),
-        predicted: &mut Vec<CodedSample>,
+        predicted: &mut Vec<T>,
     ) -> super::Result<usize> {
-        let lists = self.inter_ref()?.tile.lists();
         self.samples
-            .predict_luma_into(lists, ref_frame, rect, motion, predicted)
+            .predict_luma_into(self.lists, ref_frame, rect, motion, predicted)
             .map_err(rule("luma prediction"))
     }
 
@@ -251,16 +271,15 @@ impl IntraTileSyntax {
     /// tell the scale of a reference of another size.
     ///
     /// # Errors
-    /// Returns an error in an intra frame or for a missing reference.
-    pub(crate) fn with_reference_luma<R>(
+    /// Returns an error for a missing reference.
+    pub(crate) fn read<R>(
         &self,
         ref_frame: usize,
-        read: impl FnOnce(&PlaneSlice<'_, CodedSample>, &SubpelPredictParams) -> R,
+        read: impl FnOnce(&PlaneSlice<'_, T>, &SubpelPredictParams) -> R,
     ) -> super::Result<R> {
-        let lists = self.inter_ref()?.tile.lists();
         let motion = (MotionVector::ZERO, InterpolationFilter::EightTap);
         self.samples
-            .with_luma_subpel(lists, ref_frame, (0, 0, 8, 8), motion, read)
+            .with_luma_subpel(self.lists, ref_frame, (0, 0, 8, 8), motion, read)
             .map_err(rule("reference luma"))
     }
 }

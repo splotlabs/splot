@@ -4,8 +4,8 @@
 //! Edge-replicated source planes shared across frame coding, mode decision,
 //! motion search, and palette search.
 
-use crate::encoder_syntax::{CodedSample, IntraTileSyntax, TransformBlock};
-use crate::frame::{ByDepth, SourceFrame, SourcePlanes};
+use crate::encoder_syntax::{IntraTileSyntax, TransformBlock};
+use crate::frame::{ByDepth, SourceFrame, SourcePlanes, depth_methods};
 use crate::hme::Plane;
 use crate::kernels::{BlockDims, kernels};
 use crate::tile_writer::TileWriterError;
@@ -15,29 +15,27 @@ use std::sync::Arc;
 /// A shared luma plane in the sample type of the video.
 pub(crate) type LumaPlane = ByDepth<Arc<Plane<u8>>, Arc<Plane<u16>>>;
 
+/// The [`PaddedSource`] of a frame in the sample type of the video.
+pub(crate) type Source = ByDepth<Arc<PaddedSource<u8>>, Arc<PaddedSource<u16>>>;
+
 /// Source planes extended by edge replication to cover every coded block;
 /// the chroma planes of a monochrome source stay empty.
-pub(crate) struct PaddedSource<T = CodedSample> {
+pub(crate) struct PaddedSource<T> {
     planes: [Arc<Plane<T>>; 3],
     luma: LumaPlane,
     visible: [Option<PlaneSize>; 3],
     subsampling: (u8, u8),
 }
 
-impl PaddedSource {
+impl Source {
     /// `source` extended over every superblock that starts in the frame of `syntax`.
     pub(crate) fn for_tile(
         source: &SourceFrame,
         format: PixelFormat,
         syntax: &IntraTileSyntax,
-    ) -> Arc<Self> {
+    ) -> Self {
         let ((rows, cols), sb4) = (syntax.mi_dimensions(), syntax.superblock_size4());
-        Arc::new(Self::new(
-            source,
-            format,
-            (cols + sb4) * 4,
-            (rows + sb4) * 4,
-        ))
+        Self::new(source, format, (cols + sb4) * 4, (rows + sb4) * 4)
     }
 
     pub(crate) fn new(
@@ -62,21 +60,27 @@ impl PaddedSource {
                 (planes, ByDepth::Ten(luma))
             }
         };
-        Self {
+        Self::Ten(Arc::new(PaddedSource {
             planes,
             luma,
             visible: core::array::from_fn(|p| sizes.get(p).copied()),
             subsampling: (sub_x, sub_y),
-        }
+        }))
     }
 
     /// The source of the same samples whose shared luma has `u16` samples.
     #[cfg(test)]
-    pub(crate) fn with_words(self: Arc<Self>) -> Self {
-        let words = Arc::clone(&self.planes[0]);
-        let mut source = Arc::into_inner(self).unwrap();
-        source.luma = ByDepth::Ten(words);
-        source
+    pub(crate) fn with_words(self) -> Self {
+        let mut source = Arc::into_inner(self.ten().unwrap()).unwrap();
+        source.luma = ByDepth::Ten(Arc::clone(&source.planes[0]));
+        Self::Ten(Arc::new(source))
+    }
+
+    depth_methods! {
+        pub(crate) fn shared_luma(&self) -> LumaPlane;
+        pub(crate) fn subsampling(&self) -> (u8, u8);
+        pub(crate) fn visible_luma(&self)
+            -> core::result::Result<(usize, usize), TileWriterError>;
     }
 }
 

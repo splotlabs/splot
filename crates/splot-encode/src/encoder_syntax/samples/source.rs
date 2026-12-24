@@ -154,7 +154,7 @@ fn predict_from_source<T: ReconSample>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::encoder_syntax::Samples;
     use splot_recon::BitDepth;
 
     /// Rows that brighten by 8 and columns that brighten by 1: the 8 row sums
@@ -163,7 +163,7 @@ mod tests {
     #[test]
     fn a_ramp_varies_more_between_its_rows() {
         let plane: Vec<u16> = (0..64 * 64).map(|i| 8 * (i / 64) + i % 64).collect();
-        let mut tile = TileSamples::with_luma(&plane, 64, BitDepth::Ten);
+        let mut tile = Samples::with_luma(&plane, 64, BitDepth::Ten).ten().unwrap();
         let rect = (8, 16, 16, 8);
         let spread = |n: u64, step: u64| n * n * (n * n - 1) / 12 * step * step;
         let expected = [spread(8, 8 * 16), spread(16, 8)];
@@ -191,7 +191,7 @@ mod tests {
             let plane: Vec<u16> = (0..64 * 64)
                 .map(|i| (300 + i % 64 * steps.0 + i / 64 * steps.1) as u16 + rng.below(4) as u16)
                 .collect();
-            let mut tile = TileSamples::with_luma(&plane, 64, BitDepth::Ten);
+            let mut tile = Samples::with_luma(&plane, 64, BitDepth::Ten).ten().unwrap();
             for (x, y, w, h) in [
                 (0, 0, 16, 16),
                 (0, 8, 4, 16),
@@ -226,7 +226,9 @@ mod tests {
                 assert_eq!(out, best.unwrap(), "{steps:?} {rect:?}");
             }
         }
-        let mut flat = TileSamples::with_luma(&[90; 64 * 64], 64, BitDepth::Ten);
+        let mut flat = Samples::with_luma(&[90; 64 * 64], 64, BitDepth::Ten)
+            .ten()
+            .unwrap();
         let mut out = [0; 128];
         assert!(
             !flat

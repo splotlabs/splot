@@ -16,7 +16,7 @@ use splot_decode::codec_shared::tile_payload::{
     luma_transform_records_for_partition,
 };
 
-use super::samples::{LeafContext, TileSamples};
+use super::samples::{LeafContext, Samples};
 
 const TX_4X4: usize = 0;
 /// Transform units of the largest block: three planes of its sixteen 64x64 chunks.
@@ -90,7 +90,7 @@ impl GeneralIntraResidualPlan {
     /// Reconstructs unit `index` of the `eob` levels `quant` in `samples`.
     pub(super) fn reconstruct_unit(
         &self,
-        samples: &mut TileSamples,
+        samples: &mut Samples,
         (index, quant, eob): (usize, &[i32], usize),
         (plane_tx_type, lossless, use_tcq, intra_ist): (usize, bool, bool, Option<IntraIstSyntax>),
         palette_map: Option<&[u8]>,
@@ -120,7 +120,7 @@ impl GeneralIntraResidualPlan {
     /// Reconstructs the chroma units `u` and `v` with a CCTX in `samples`.
     pub(super) fn reconstruct_cctx_pair(
         &self,
-        samples: &mut TileSamples,
+        samples: &mut Samples,
         [u, v]: [(usize, &[i32], usize); 2],
         (plane_tx_type, cctx_type): (usize, usize),
         block_decoded: &TileBlockDecodedState,

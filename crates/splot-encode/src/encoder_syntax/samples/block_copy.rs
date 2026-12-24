@@ -17,7 +17,7 @@ use crate::kernels::kernels;
 use crate::rd::Lambda;
 
 /// A vector and the squared error of its copy.
-type BlockCopy = ([i32; 2], u64);
+pub(super) type BlockCopy = ([i32; 2], u64);
 
 /// The half-sample and quarter-sample steps of [`TileSamples::bv_refine`].
 const SUBPEL_STEPS: [i32; 2] = [4, 2];
@@ -151,7 +151,7 @@ impl<T: ReconSample> TileSamples<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::encoder_syntax::Samples;
     use splot_recon::BitDepth;
 
     /// A block between two columns of an earlier one: the half-sample step
@@ -163,7 +163,7 @@ mod tests {
             let copied = 4 * 64 + 8 + at;
             plane[20 * 64 + 40 + at] = u16::midpoint(plane[copied], plane[copied + 1]);
         }
-        let mut tile = TileSamples::with_luma(&plane, 64, BitDepth::Ten);
+        let mut tile = Samples::with_luma(&plane, 64, BitDepth::Ten).ten().unwrap();
         let rect = (40, 20, 16, 8);
         let (whole, half) = ([-16 * 8, -32 * 8], [-16 * 8, -32 * 8 + 4]);
         let sse = tile.bv_sse(rect, whole).unwrap().unwrap();

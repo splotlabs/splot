@@ -11,25 +11,24 @@ use splot_core::headers::sequence::SequenceHeader;
 use splot_decode::codec_shared::CodecSample;
 use splot_recon::{DecodedFrame, DecodedFrameInfo, Plane, PlaneId, PlaneSlice, ReconSample};
 
+use super::ccso::UnitRow;
 use super::coding;
 use crate::encoder_syntax::{
-    FilterRecorder, GdfFlags, LrUnit, LrUnitType, RestorationSources, apply_loop_filters,
-    apply_loop_restoration, merge_tiles,
+    CcsoGrid, FilterRecorder, GdfFlags, GdfGrid, LrSourceBlock, LrUnit, LrUnitType,
+    PcWienerClassMap, ReconFrame, RestorationSources, apply_loop_filters, apply_loop_restoration,
+    merge_tiles,
 };
 use crate::error::{Error, Result};
+use crate::frame::{ByDepth, MixedDepths, by_depth, depth_methods};
 use crate::kernels::kernels;
-use crate::padded_source::PaddedSource;
+use crate::kernels::wiener::{LumaAccumulator, WienerStats};
+use crate::padded_source::{PaddedSource, Source};
 
 mod ccso;
 mod gdf;
 mod wiener;
 
-/// The sample type of tile coding, whose frames the filters read and write.
-type Sample = u16;
-/// A whole frame that the search only passes on.
-pub(crate) type ReconFrame = DecodedFrame<Sample>;
-/// The [`Frames`] of a frame that tile coding left.
-pub(super) type FilterFrames<'a> = Frames<'a, Sample>;
+use gdf::GdfErrors;
 
 /// A plane and the `(left, top, width, height)` to measure in it.
 pub(super) type Region = (usize, (usize, usize, usize, usize));
@@ -64,6 +63,9 @@ pub(super) struct Frames<'a, T: ReconSample> {
     kept: [Option<DecodedFrame<T>>; 3],
 }
 
+/// The [`Frames`] of a frame in the sample type of the video.
+pub(super) type FilterFrames<'a> = ByDepth<Frames<'a, u8>, Frames<'a, u16>>;
+
 impl<'a> FilterFrames<'a> {
     /// The frames before any filter: the `tiles` of the frame `core`, coded
     /// with `seq` and with the transforms of `recorder`, become one
@@ -71,13 +73,129 @@ impl<'a> FilterFrames<'a> {
     ///
     /// # Errors
     /// Returns [`Error::ReconSizeMismatch`] unless `source` has the planes and
-    /// sizes of the reconstruction.
+    /// sizes of the reconstruction, and an error when it has another sample
+    /// type.
     pub(super) fn new(
         seq: &'a SequenceHeader,
         recorder: &'a FilterRecorder,
-        source: &'a PaddedSource,
+        source: &'a Source,
         (core, tiles): (&FrameHeaderCore, Vec<ReconFrame>),
     ) -> Result<Self> {
+        Ok(match source {
+            Source::Eight(source) => {
+                let tiles = tiles.into_iter().map(ReconFrame::eight);
+                Self::Eight(Frames::new(
+                    (seq, recorder),
+                    source,
+                    (core, tiles.collect()),
+                )?)
+            }
+            Source::Ten(source) => {
+                let tiles = tiles.into_iter().map(ReconFrame::ten);
+                Self::Ten(Frames::new(
+                    (seq, recorder),
+                    source,
+                    (core, tiles.collect()),
+                )?)
+            }
+        })
+    }
+
+    /// Keeps `frame` as the one `stage` left.
+    ///
+    /// # Errors
+    /// Returns an error when `frame` has another sample type.
+    pub(super) fn keep(&mut self, stage: Stage, frame: ReconFrame) -> Result<()> {
+        let pair = self.as_mut().zip(frame);
+        by_depth!(pair.map_err(coding("filtered frame"))?, (frames, frame) => {
+            frames.keep(stage, frame);
+        });
+        Ok(())
+    }
+
+    /// The frame `stage` left, without the others.
+    pub(super) fn into_frame(self, stage: Stage) -> ReconFrame {
+        by_depth!(map self, frames => frames.into_frame(stage))
+    }
+
+    /// Runs the filters of the frame `core` on the frame `from` left. Returns
+    /// the squared error of the result as [`Frames::sse`], and the result.
+    pub(super) fn trial(
+        &self,
+        from: Stage,
+        core: &FrameHeaderCore,
+        choices: Choices<'_>,
+        lr_on: &[(LrUnit, LrUnitType)],
+        regions: &[Region],
+    ) -> Result<(Vec<u64>, ReconFrame)> {
+        Ok(match self {
+            Self::Eight(frames) => {
+                let (sse, frame) = frames.trial(from, core, choices, lr_on, regions)?;
+                (sse, ReconFrame::Eight(frame))
+            }
+            Self::Ten(frames) => {
+                let (sse, frame) = frames.trial(from, core, choices, lr_on, regions)?;
+                (sse, ReconFrame::Ten(frame))
+            }
+        })
+    }
+
+    depth_methods! {
+        pub(super) fn info(&self) -> DecodedFrameInfo;
+        pub(super) fn has(&self, stage: Stage) -> bool;
+        pub(super) fn drop_after(&mut self, stage: Stage);
+        pub(super) fn sse(&self, stage: Stage, regions: &[Region]) -> Vec<u64>;
+        pub(super) fn advance(
+            &mut self,
+            steps: (Stage, Stage),
+            core: &FrameHeaderCore,
+            choices: Choices<'_>,
+            lr_on: &[(LrUnit, LrUnitType)]
+        ) -> Result<()>;
+
+        pub(crate) fn ccso_stats(
+            &self,
+            core: &FrameHeaderCore,
+            row: (CcsoGrid, usize),
+            planes: (usize, bool),
+            ladder: &[(u8, u8, u8)]
+        ) -> Result<UnitRow>;
+        pub(crate) fn gdf_sums(
+            &self,
+            core: &FrameHeaderCore,
+            grid: Option<GdfGrid>,
+            flags: GdfFlags<'_>
+        ) -> Result<(Vec<[u64; 5]>, GdfErrors)>;
+        pub(crate) fn add_gdf(
+            &mut self,
+            core: &FrameHeaderCore,
+            units: (Option<GdfGrid>, &[u8]),
+            errors: &GdfErrors,
+            scale_idx: u8
+        ) -> Result<()>;
+
+        pub(crate) fn pc_wiener_classes(&self, core: &FrameHeaderCore)
+            -> Result<PcWienerClassMap>;
+        pub(crate) fn add_luma_unit(
+            &self,
+            blocks: &[LrSourceBlock],
+            class: &dyn Fn(usize, usize) -> Option<u8>,
+            accumulators: &mut [LumaAccumulator]
+        ) -> Result<()>;
+        pub(crate) fn chroma_unit_stats(&self, blocks: &[LrSourceBlock], planes: [bool; 2])
+            -> Result<[WienerStats; 2]>;
+    }
+}
+
+impl<'a, T: ReconSample> Frames<'a, T> {
+    /// [`FilterFrames::new`] for `tiles`, which are `None` where a tile has
+    /// another sample type.
+    fn new(
+        (seq, recorder): (&'a SequenceHeader, &'a FilterRecorder),
+        source: &'a PaddedSource<T>,
+        (core, tiles): (&FrameHeaderCore, Option<Vec<DecodedFrame<T>>>),
+    ) -> Result<Self> {
+        let tiles = tiles.ok_or(MixedDepths).map_err(coding("tile merge"))?;
         let recon = match <[_; 1]>::try_from(tiles) {
             Ok([recon]) => recon,
             Err(tiles) => merge_tiles(core, &tiles).map_err(coding("tile merge"))?,
@@ -105,17 +223,17 @@ impl<T: CodecSample> Frames<'_, T> {
         kept.unwrap_or(&self.recon)
     }
 
-    pub(super) fn info(&self) -> DecodedFrameInfo {
+    fn info(&self) -> DecodedFrameInfo {
         self.recon.info()
     }
 
     /// Whether `stage` has a frame of its own.
-    pub(super) fn has(&self, stage: Stage) -> bool {
+    fn has(&self, stage: Stage) -> bool {
         stage == Stage::Recon || self.kept[stage as usize - 1].is_some()
     }
 
     /// Keeps `frame` as the one `stage` left.
-    pub(super) fn keep(&mut self, stage: Stage, frame: DecodedFrame<T>) {
+    fn keep(&mut self, stage: Stage, frame: DecodedFrame<T>) {
         match stage {
             Stage::Recon => self.recon = frame,
             _ => self.kept[stage as usize - 1] = Some(frame),
@@ -123,25 +241,25 @@ impl<T: CodecSample> Frames<'_, T> {
     }
 
     /// Drops the frames of the stages after `stage`.
-    pub(super) fn drop_after(&mut self, stage: Stage) {
+    fn drop_after(&mut self, stage: Stage) {
         self.kept[stage as usize..].fill_with(|| None);
     }
 
     /// The frame `stage` left, without the others.
-    pub(super) fn into_frame(self, stage: Stage) -> DecodedFrame<T> {
+    fn into_frame(self, stage: Stage) -> DecodedFrame<T> {
         let kept = self.kept.into_iter().take(stage as usize).flatten();
         kept.last().unwrap_or(self.recon)
     }
 
     /// The squared error of the frame `stage` left over the visible part of
     /// each region; `0` in a plane the frame does not have.
-    pub(super) fn sse(&self, stage: Stage, regions: &[Region]) -> Vec<u64> {
+    fn sse(&self, stage: Stage, regions: &[Region]) -> Vec<u64> {
         self.measure(self.frame(stage), regions)
     }
 
     /// Runs the filters of the frame `core` on the frame `from` left. Returns
     /// the squared error of the result as [`Self::sse`], and the result.
-    pub(super) fn trial(
+    fn trial(
         &self,
         from: Stage,
         core: &FrameHeaderCore,
@@ -155,7 +273,7 @@ impl<T: CodecSample> Frames<'_, T> {
 
     /// Runs the filters of the frame `core` on the frame `from` left, and
     /// keeps the result as the one `to` left.
-    pub(super) fn advance(
+    fn advance(
         &mut self,
         (from, to): (Stage, Stage),
         core: &FrameHeaderCore,

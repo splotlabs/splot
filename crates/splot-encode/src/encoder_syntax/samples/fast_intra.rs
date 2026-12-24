@@ -205,6 +205,7 @@ impl<T: ReconSample> Edges<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoder_syntax::Samples;
     use crate::tile_writer::INTRA_MODES;
     use splot_recon::PlaneRect;
 
@@ -217,7 +218,9 @@ mod tests {
             samples.collect()
         };
         let (source, frame) = (noise(1), noise(3));
-        let mut tile = TileSamples::with_luma(&source, 64, BitDepth::Ten);
+        let mut tile = Samples::with_luma(&source, 64, BitDepth::Ten)
+            .ten()
+            .unwrap();
         let whole = PlaneRect::new(0, 0, 64, 64).unwrap();
         tile.workspace
             .write_rect_with(tile.backend, PlaneId::Y, whole, &frame, 64)

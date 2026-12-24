@@ -245,7 +245,7 @@ impl EncoderInterTile {
         frontier: &DecodeBlockFrontier,
         mv: MotionVector,
         morph: bool,
-        samples: &mut TileSamples,
+        samples: &mut Samples,
     ) -> Result<()> {
         let (n4w, n4h) = block_size4(frontier);
         let info = IntrabcInfo {

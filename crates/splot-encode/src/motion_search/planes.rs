@@ -15,7 +15,7 @@ use splot_recon::{
 };
 
 use super::FULL;
-use crate::encoder_syntax::{IntraTileSyntax, MotionVector};
+use crate::encoder_syntax::{MotionVector, ReferenceLuma};
 use crate::hme::Plane;
 use crate::kernels::bilinear::{fast_bilinear_predict, fast_bilinear_sad, rounded_average};
 use crate::kernels::motion::sad8x8;
@@ -202,12 +202,12 @@ pub(super) struct SearchPlanes<T> {
 }
 
 impl<T: ReconSample> SearchPlanes<T> {
-    /// The planes for the frame of `syntax`, whose luma shows `visible` samples
-    /// of `source`. `caches` holds one entry for each list reference. A
-    /// reference gets `pad` samples of padding, and one of another size is
-    /// resampled to the size of the frame.
+    /// The planes for a frame that shows `visible` samples of `source` and
+    /// predicts from `decoded`. `caches` holds one entry for each list
+    /// reference. A reference gets `pad` samples of padding, and one of another
+    /// size is resampled to the size of the frame.
     pub(super) fn new(
-        syntax: &IntraTileSyntax,
+        decoded: &ReferenceLuma<'_, u16>,
         (source, visible): (Arc<Plane<T>>, (usize, usize)),
         caches: &[Option<Arc<MotionRefSlotCache>>],
         (pad, build_coarse): (usize, bool),
@@ -216,7 +216,7 @@ impl<T: ReconSample> SearchPlanes<T> {
         let backend = simd_backend()?;
         let reference = |(ref_frame, cache): (usize, &Option<Arc<MotionRefSlotCache>>)| {
             let cache = cache.as_deref().map(luma);
-            syntax.with_reference_luma(ref_frame, |view, params| {
+            decoded.read(ref_frame, |view, params| {
                 if (params.step_x, params.step_y) != (SCALE_ONE, SCALE_ONE)
                     || view.width() < visible.0
                     || view.height() < visible.1
@@ -350,7 +350,7 @@ impl<T: ReconSample> SearchPlanes<T> {
     /// is checked on all rows.
     pub(super) fn vector_sad(
         &self,
-        syntax: &IntraTileSyntax,
+        decoded: &ReferenceLuma<'_, u16>,
         ref_frame: usize,
         block: Rect,
         mv: MotionVector,
@@ -371,14 +371,14 @@ impl<T: ReconSample> SearchPlanes<T> {
                 fast_bilinear_sad((source, stride), (pred, pred_stride), dims, phase, step)
             };
             if decimate && sad == 0 {
-                return self.vector_sad(syntax, ref_frame, block, mv, 1);
+                return self.vector_sad(decoded, ref_frame, block, mv, 1);
             }
             return Ok(sad);
         }
         let dims = block_dims(block)?;
         let motion = (mv, InterpolationFilter::Bilinear);
         with_predictions(|[predicted, ..]| {
-            let n = syntax.predict_luma_into(ref_frame, block, motion, predicted)?;
+            let n = decoded.predict_into(ref_frame, block, motion, predicted)?;
             let sad = kernels().sad(source, stride, &predicted[..n], width, dims);
             Ok(u64::from(sad))
         })
@@ -413,13 +413,13 @@ impl<T: ReconSample> SearchPlanes<T> {
     /// rounded average.
     pub(super) fn decoded_satd(
         &self,
-        syntax: &IntraTileSyntax,
+        decoded: &ReferenceLuma<'_, u16>,
         lists: &[(usize, MotionVector)],
         filter: InterpolationFilter,
         block: Rect,
     ) -> Result<u64> {
         let predict = |(ref_frame, mv), out: &mut _| {
-            syntax.predict_luma_into(ref_frame, block, (mv, filter), out)
+            decoded.predict_into(ref_frame, block, (mv, filter), out)
         };
         with_predictions(|[p0, p1, average]| match *lists {
             [list] => {
