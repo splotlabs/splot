@@ -554,7 +554,7 @@ pub(crate) fn half_row<T: ReconSample, U: ReconSample>(
     reason = "keeps the store in the caller's target-feature scope"
 )]
 #[inline(always)]
-fn store16<S: Simd, T: ReconSample>(values: u16x16<S>, out: &mut [T; 16]) {
+pub(super) fn store16<S: Simd, T: ReconSample>(values: u16x16<S>, out: &mut [T; 16]) {
     if let Some(words) = T::u16_slice_mut(out) {
         values.store_slice(words);
     } else if let Some(bytes) = T::u8_slice_mut(out) {

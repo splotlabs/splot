@@ -14,7 +14,7 @@ use splot_recon::{
 };
 
 use super::FULL;
-use crate::encoder_syntax::{MotionVector, ReferenceLuma};
+use crate::encoder_syntax::{MotionVector, ReferenceLuma, front};
 use crate::hme::Plane;
 use crate::kernels::bilinear::{fast_bilinear_predict, fast_bilinear_sad, rounded_average};
 use crate::kernels::motion::sad8x8;
@@ -100,14 +100,6 @@ fn with_predictions<T: ReconSample, R>(f: impl FnOnce([&mut Vec<T>; 3]) -> R) ->
         Ok(mut buffers) => of_type(&mut buffers),
         Err(_) => of_type(&mut Default::default()),
     })
-}
-
-/// The first `len` samples of `buffer`, which only grows.
-fn front<T: ReconSample>(buffer: &mut Vec<T>, len: usize) -> &mut [T] {
-    if buffer.len() < len {
-        buffer.resize(len, T::default());
-    }
-    &mut buffer[..len]
 }
 
 #[inline]

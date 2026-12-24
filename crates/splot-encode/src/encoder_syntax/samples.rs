@@ -373,7 +373,7 @@ fn shown<'a, T: ReconSample>(
 }
 
 /// The first `len` entries of `buffer`, which only grows.
-fn front<T: Clone + Default>(buffer: &mut Vec<T>, len: usize) -> &mut [T] {
+pub(crate) fn front<T: Clone + Default>(buffer: &mut Vec<T>, len: usize) -> &mut [T] {
     if buffer.len() < len {
         buffer.resize(len, T::default());
     }

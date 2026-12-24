@@ -81,7 +81,7 @@ mod parity;
 mod region;
 mod rollback;
 mod samples;
-pub(crate) use samples::{ReconFrame, ReferenceLuma, Samples, Saved};
+pub(crate) use samples::{ReconFrame, ReferenceLuma, Samples, Saved, front};
 mod segment;
 mod tcq;
 mod transform;

@@ -320,8 +320,8 @@ impl<T: CodecSample> Frames<'_, T> {
 
 /// SSE of each visible plane of `frame` against `source`, which must have the
 /// same planes and sizes.
-pub(crate) fn frame_sse<S: ReconSample, T: ReconSample>(
-    source: [Option<PlaneSlice<'_, S>>; 3],
+pub(crate) fn frame_sse<T: ReconSample>(
+    source: [Option<PlaneSlice<'_, T>>; 3],
     frame: &DecodedFrame<T>,
 ) -> Result<[u64; 3]> {
     let mut sse = [0; 3];
@@ -340,8 +340,8 @@ pub(crate) fn frame_sse<S: ReconSample, T: ReconSample>(
 
 /// SSE of `plane` against `source` over the visible part of
 /// `(left, top, width, height)`.
-pub(super) fn plane_sse<S: ReconSample, T: ReconSample>(
-    source: PlaneSlice<'_, S>,
+pub(super) fn plane_sse<T: ReconSample>(
+    source: PlaneSlice<'_, T>,
     plane: &Plane<T>,
     (left, top, width, height): (usize, usize, usize, usize),
 ) -> u64 {

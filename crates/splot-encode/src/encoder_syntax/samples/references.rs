@@ -23,7 +23,7 @@ use splot_recon::{
     SubpelPredictParams, subpel_predict_block_strided_into_with,
 };
 
-use super::{LumaRect, TileSamples, rule};
+use super::{LumaRect, TileSamples, front, rule};
 use crate::encoder_syntax::IntraTileSyntax;
 use crate::frame::{ByDepth, by_depth};
 
@@ -94,10 +94,7 @@ impl<T: ReconSample> TileSamples<T> {
         predicted: &mut Vec<T>,
     ) -> Result<usize> {
         let (width, n) = (rect.2, rect.2 * rect.3);
-        if predicted.len() < n {
-            predicted.resize(n, T::default());
-        }
-        let out = &mut predicted[..n];
+        let out = front(predicted, n);
         self.with_luma_subpel(lists, ref_frame, rect, motion, |view, params| {
             subpel_predict_block_strided_into_with(self.backend, view, params, out, width)
         })??;

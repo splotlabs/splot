@@ -172,11 +172,16 @@ pub(crate) fn ac_energy_loss<T: ReconSample>(
     dims: BlockDims,
     psy_rd: u8,
 ) -> u64 {
-    const ZERO: [u16; 64 * 64] = [0; 64 * 64];
     let w = dims.width();
     let ac = |(block, stride): (&[T], usize)| {
-        let satd = kernels().satd(block, stride, &ZERO, w, dims);
-        satd.saturating_sub(u64::from(kernels().sad(block, stride, &ZERO, w, dims)))
+        let satd = kernels().satd(block, stride, T::ZERO_BLOCK, w, dims);
+        satd.saturating_sub(u64::from(kernels().sad(
+            block,
+            stride,
+            T::ZERO_BLOCK,
+            w,
+            dims,
+        )))
     };
     let tile_gain = if w.min(dims.height()) < 8 { 2 } else { 1 };
     let loss = ac(source).abs_diff(ac(recon)) * tile_gain;
