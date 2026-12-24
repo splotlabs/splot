@@ -464,7 +464,9 @@ pub struct PresetParams {
     /// `4` codes a direct single-pass open-loop quadtree without speculative
     /// split trials. With screen tools `3` keeps the shape that the screen
     /// content prefers, `2` keeps both halvings of a square, and `4` takes the
-    /// halves of a first pass on lossy intra frames.
+    /// halves of a first pass on lossy intra frames. At p5 and p6 the key and
+    /// base frames take `1` above the [`CoeffLevel::High`] limit, and `2` and
+    /// `3` up to it.
     pub fast_partition: Levels<u8>,
     /// Reference statistics: a leaf of an inter frame skips the intra search
     /// when no intra leaf of its primary reference covers its collocated
@@ -921,14 +923,19 @@ impl FrameKind {
 
 /// The coefficient level of a frame, from its qindex: a fine quantizer
 /// leaves high levels.
+///
+/// The limit 104 is the qindex of a base frame at CRF 32. Up to it, the wider
+/// partition search of [`PresetParams::fast_partition`] costs more work at p5
+/// and p6 than its gain in rate is worth; the gain grows with the qindex. No
+/// preset row uses the limit 192.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CoeffLevel {
     /// qindex above 192.
     Low,
-    /// qindex 129..=192.
+    /// qindex 105..=192.
     #[default]
     Normal,
-    /// qindex at most 128.
+    /// qindex at most 104.
     High,
 }
 
@@ -937,8 +944,8 @@ impl CoeffLevel {
     #[must_use]
     pub const fn of(qindex: u32) -> Self {
         match qindex {
-            ..=128 => Self::High,
-            129..=192 => Self::Normal,
+            ..=104 => Self::High,
+            105..=192 => Self::Normal,
             _ => Self::Low,
         }
     }
@@ -1043,16 +1050,32 @@ const fn frames<T: Copy>(rows: [[T; 11]; 4]) -> [Levels<T>; 11] {
 /// inter frames at p7 (see `pd_window`) or boost the key frame (see
 /// `key_qindex_boost`); 720p loses with them.
 const fn frames_sd<T: Copy>(rows: [[T; 11]; 4], sd: [[T; 11]; 4]) -> [Levels<T>; 11] {
-    let (mut out, sd) = (frames(rows), frames(sd));
+    with_class(frames(rows), frames(sd), 3, ResolutionClass::Sd as usize)
+}
+
+/// [`frames`] of `rows`, with the [`CoeffLevel::High`] contexts from `high`
+/// instead.
+const fn frames_high<T: Copy>(rows: [[T; 11]; 4], high: [[T; 11]; 4]) -> [Levels<T>; 11] {
+    with_class(frames(rows), frames(high), 1, CoeffLevel::High as usize)
+}
+
+/// `rows`, with the contexts of `class` from `other` instead, on the axis of
+/// [`Levels`] whose classes are `stride` cells apart.
+const fn with_class<T: Copy>(
+    mut rows: [Levels<T>; 11],
+    other: [Levels<T>; 11],
+    stride: usize,
+    class: usize,
+) -> [Levels<T>; 11] {
     let mut i = 0;
     while i < 11 * 36 {
         let (preset, cell) = (i / 36, i % 36);
-        if cell % 9 / 3 == ResolutionClass::Sd as usize {
-            out[preset].0[cell] = sd[preset].0[cell];
+        if cell / stride % 3 == class {
+            rows[preset].0[cell] = other[preset].0[cell];
         }
         i += 1;
     }
-    out
+    rows
 }
 
 /// A preset field override that [`PresetParams::set`] rejects.
@@ -1812,9 +1835,13 @@ preset_table! {
         "Open-loop adaptive partition depth floor for uniform low-SAD squares during the first pass. Zero disables this check." [0, 32]
         hme_depth_floor:       frames([[    0,     0,     0,     0,     0,     0,     0,     8,     8,     8,     8]; 4]),
         "Fast partition search level per frame kind (0 off, 1 intra variance PD0, 2 quadtree with merged quadrants, 3 quadtree only, 4 direct open-loop quadtree)." [0, 4]
-        fast_partition:        frames([
-                               [    0,     0,     0,     1,     1,     1,     2,     2,     3,     3,     4],
-                               [    0,     0,     0,     1,     1,     1,     3,     3,     3,     4,     4],
+        fast_partition:        frames_high([
+                               [    0,     0,     0,     1,     1,     1,     1,     2,     3,     3,     4],
+                               [    0,     0,     0,     1,     1,     1,     1,     3,     3,     4,     4],
+                               [    0,     0,     0,     1,     2,     3,     3,     3,     4,     4,     4],
+                               [    0,     0,     0,     1,     2,     3,     3,     3,     4,     4,     4]], [
+                               [    0,     0,     0,     1,     1,     2,     2,     2,     3,     3,     4],
+                               [    0,     0,     0,     1,     1,     3,     3,     3,     3,     4,     4],
                                [    0,     0,     0,     1,     2,     3,     3,     3,     4,     4,     4],
                                [    0,     0,     0,     1,     2,     3,     3,     3,     4,     4,     4]]),
         "Margin in 8x8 cells for skipping intra search based on the primary reference. Use 255 to disable this check."
