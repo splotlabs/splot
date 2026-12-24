@@ -719,11 +719,7 @@ impl IntraFrameCoder {
             return Vec::new();
         }
         let grid = self.superblock_grid(plan, src);
-        let tpl::BlockImportance {
-            grid: blocks,
-            strength,
-            ..
-        } = self.importance;
+        let (blocks, strength) = (self.importance.grid, self.importance.strength);
         let mut quant = importance.map_or_else(
             || vec![(0, 0); grid.0 * grid.1],
             |logs| tpl::superblock_quant(logs, blocks, grid, strength),

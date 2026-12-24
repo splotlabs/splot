@@ -256,7 +256,7 @@ pub(super) fn tpl_stream_of(
 
 /// The temporal model's superblock qindex and lambda change the stream, which
 /// decodes to the encoder recon in mini-GOPs at both superblock sizes, every
-/// chroma format and both centrings, with the same bytes on 1, 2 and 8 threads. Some
+/// chroma format, with the same bytes on 1, 2 and 8 threads. Some
 /// frames code `delta_q_present` and some do not, and every loop filter
 /// codes in some frame.
 #[test]

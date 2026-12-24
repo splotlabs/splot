@@ -298,6 +298,8 @@ pub struct Encoder {
     steady_frames: Vec<u64>,
     /// The last frame qindex, which estimates the next ones.
     last_qindex: Option<u16>,
+    /// [`Self::last_qindex`] without the offset of its frame.
+    last_base_qindex: Option<u16>,
     /// The decoder buffer of [`RateControlMode::CappedCrf`] and [`RateControlMode::Cbr`].
     buffer: Option<DecoderBuffer>,
     /// The mini-GOP whose next wave [`Self::receive_packet`] codes.
@@ -467,6 +469,7 @@ impl Encoder {
             global_models: BTreeMap::new(),
             steady_frames: Vec::new(),
             last_qindex: None,
+            last_base_qindex: None,
             buffer: DecoderBuffer::new(&config),
             resized,
             config,
@@ -752,6 +755,7 @@ impl Encoder {
         self.block_importance.clear();
         self.global_models.clear();
         self.last_qindex = None;
+        self.last_base_qindex = None;
         self.buffer = buffer;
         self.coding = None;
         self.tu_data.clear();
@@ -917,7 +921,7 @@ impl Encoder {
         let window = self.planner.window().max(min_frames);
         let mut remaining = self.pending.len().min(window);
         let mut plan = Vec::new();
-        let (mut first_step, mut planned, mut steps_count) = (None, 0, 0usize);
+        let (mut planned, mut steps_count) = (0, 0usize);
         let dynamic = self.row.dynamic_mini_gop;
         let max_steps = if dynamic { 2 } else { usize::MAX };
         while steps_count < max_steps
@@ -951,19 +955,11 @@ impl Encoder {
             if !is_key {
                 steps_count += 1;
             }
-            if planned >= min_frames {
-                first_step.get_or_insert(plan.len());
-            }
         }
         let next = self.planner.next_display();
         let first = self.coding.as_ref().map_or(next, |run| run.first);
         let coded_before = (next > self.seq_display_base).then(|| next - 1);
         let dpb_multi_ref = self.row.tpl_pyramid > 0;
-        let block_frames = match self.row.tpl_delta_q {
-            0 => 0,
-            _ if dpb_multi_ref => plan.len(),
-            _ => first_step.unwrap_or(0) + 1,
-        };
         let extra_q = u16::from(self.config.bit_depth.bits() - 8) * 24;
         let base_q8 = self.base_qindex_estimate().saturating_sub(extra_q).min(255) as u8;
         let tpl_opts = tpl::TplOptions {
@@ -971,7 +967,6 @@ impl Encoder {
             pyramid_qp: self.row.tpl_pyramid >= 2,
             base_q8: Some(base_q8),
             noise: tpl::quantization_noise(self.base_qindex_estimate(), self.config.bit_depth),
-            block_frames,
         };
         let model = tpl::analyze(&mut self.lookahead, &plan, coded_before, tpl_opts);
         self.cancel.check()?;
@@ -1009,7 +1004,8 @@ impl Encoder {
             self.coder.set_global_motion(self.global_models.clone());
             self.cancel.check()?;
         }
-        self.block_importance.retain(|&frame, _| frame >= first);
+        self.block_importance
+            .retain(|frame, _| (first..next).contains(frame));
         let max_size = (self.config.width, self.config.height);
         let window: Vec<FramePlanInfo> = plan
             .iter()
@@ -1019,12 +1015,9 @@ impl Encoder {
                     .config
                     .scheduled_dimensions(frame.display_index)
                     .is_some_and(|dims| dims != max_size);
-                let importance = model.block_importance;
-                if scaled || importance.is_empty() {
-                    self.block_importance.remove(&frame.display_index);
-                } else {
+                if !scaled && !model.block_importance.is_empty() {
                     self.block_importance
-                        .insert(frame.display_index, importance);
+                        .insert(frame.display_index, model.block_importance);
                 }
                 let is_screen = self.lookahead.is_screen;
                 let source = self.pending.get((frame.display_index - next) as usize);
@@ -1052,7 +1045,7 @@ impl Encoder {
                 }
             })
             .collect();
-        if block_frames > 0 {
+        if self.row.tpl_delta_q > 0 {
             let (cols, rows) = self.lookahead.grid();
             self.coder.set_block_importance(tpl::BlockImportance {
                 grid: (cols, rows, self.lookahead.block_luma()),
@@ -1570,6 +1563,11 @@ impl Encoder {
             max_qindex(self.config.bit_depth),
         );
         self.last_qindex = Some(qindex);
+        self.last_base_qindex = Some(
+            qindex
+                .saturating_add_signed(plan.qindex_offset.saturating_neg())
+                .min(max_qindex(self.config.bit_depth)),
+        );
         Ok(qindex)
     }
 
@@ -1585,8 +1583,10 @@ impl Encoder {
         }
     }
 
+    /// The qindex that the frame offsets apply to.
     fn base_qindex_estimate(&self) -> u16 {
         self.config_qindex()
+            .or(self.last_base_qindex)
             .unwrap_or_else(|| self.qindex_estimate())
     }
 

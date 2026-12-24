@@ -76,12 +76,12 @@ pub(crate) struct TplFrame {
     /// The suggested change to the base qindex.
     pub(crate) qindex_offset: i16,
     /// The [`BlockLog`] of each block in raster order; empty for a frame
-    /// below the top layer or past [`TplOptions::block_frames`].
+    /// below the top layer.
     pub(crate) block_importance: Vec<BlockLog>,
 }
 
 /// The importance of a block to later frames.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BlockLog {
     /// `log2(importance)` in Q8.
     pub(crate) log2: u16,
@@ -117,8 +117,6 @@ pub(crate) struct TplOptions {
     pub(crate) base_q8: Option<u8>,
     /// The [`quantization_noise`] of the frames.
     pub(crate) noise: u32,
-    /// The number of frames that keep their block importances.
-    pub(crate) block_frames: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -254,7 +252,7 @@ fn propagate(
     let floor = covered * u64::from(MIN_BLOCK_COMPLEXITY);
     let mut received = vec![vec![Received::default(); blocks]; plan.len()];
     let mut complexity = vec![0u64; plan.len()];
-    let mut weights = vec![vec![1u16; blocks]; plan.len()];
+    let mut block_importance = vec![Vec::new(); plan.len()];
     for (slot, frame) in plan.iter().enumerate().rev() {
         let display = frame.display_index;
         let Some(intra) = lookahead.intra(display) else {
@@ -268,34 +266,27 @@ fn propagate(
             Some((target, motion))
         });
         for (index, &cost) in intra.iter().enumerate() {
-            let mut best: [Option<(Option<usize>, BlockMotion)>; 2] = [None; 2];
-            for (target, motion) in motion.iter().flatten() {
-                let Some(&block) = motion.get(index) else {
-                    continue;
-                };
-                let [low, next] = best.map(|kept| kept.map_or(cost, |(_, kept)| kept.cost));
-                if block.cost < low {
-                    best = [Some((*target, block)), best[0]];
-                } else if block.cost <= next {
-                    best[1] = Some((*target, block));
-                }
-            }
-            let [first, second] = best;
+            let [first, second] = closest(
+                cost,
+                motion.iter().flatten().filter_map(|(target, motion)| {
+                    motion.get(index).map(|&block| (*target, block))
+                }),
+            );
             let best_cost = first.map_or(cost, |(_, block)| block.cost);
             complexity[slot] += (u64::from(best_cost) * satd).max(floor);
-            let error = first.map_or_else(
+            let own = received[slot][index];
+            let coded_error = first.map_or_else(
                 || satd_error(u64::from(cost) * satd / covered),
                 |(_, block)| block.error,
             );
-            weights[slot][index] = coded_weight(error, options.noise);
+            block_importance[slot].push(BlockLog {
+                log2: log2_ratio((ONE + own.noise) >> 8),
+                weight: coded_weight(coded_error, options.noise),
+            });
             let Some((_, block)) = first else {
                 continue;
             };
-            let second = second.filter(|(_, other)| {
-                u64::from(other.cost) * 100 <= u64::from(best_cost) * COMPOUND_COST_PERCENT
-            });
             let error = second.map_or(block.error, |(_, other)| block.error.min(other.error));
-            let own = received[slot][index];
             let tied = second.is_some_and(|(_, other)| other.cost == best_cost);
             let cost_share = block_share(cost, best_cost, own.cost) >> u32::from(tied);
             let noise = noise_share(own.noise, options.noise, error);
@@ -356,15 +347,8 @@ fn propagate(
                 complexity: complexity[node_idx],
                 min_complexity: blocks as u64 * floor,
                 qindex_offset: offset as i16,
-                block_importance: if node_idx < options.block_frames && frame.layer == 0 {
-                    received[node_idx]
-                        .iter()
-                        .zip(&weights[node_idx])
-                        .map(|(r, &weight)| BlockLog {
-                            log2: log2_ratio((ONE + r.noise) >> 8),
-                            weight,
-                        })
-                        .collect()
+                block_importance: if frame.layer == 0 {
+                    core::mem::take(&mut block_importance[node_idx])
                 } else {
                     Vec::new()
                 },
@@ -437,6 +421,29 @@ fn pyramid_qindex_offset(
     -(decrease * percent / 100).min(max_dec) + layer_offset
 }
 
+/// A reference's plan slot, `None` outside the window, and the motion to it.
+type Prediction = (Option<usize>, BlockMotion);
+
+/// The cheapest of the `predictions` that cost less than `intra`, and the
+/// next one, the last of equals, if compound prediction would use it.
+fn closest(intra: u32, predictions: impl Iterator<Item = Prediction>) -> [Option<Prediction>; 2] {
+    let mut best: [Option<Prediction>; 2] = [None; 2];
+    for new in predictions.filter(|(_, block)| block.cost < intra) {
+        let [low, next] = best.map(|kept| kept.map_or(u32::MAX, |(_, block)| block.cost));
+        if new.1.cost < low {
+            best = [Some(new), best[0]];
+        } else if new.1.cost <= next {
+            best[1] = Some(new);
+        }
+    }
+    let [first, second] = best;
+    let limit = first.map_or(0, |(_, block)| {
+        u64::from(block.cost) * COMPOUND_COST_PERCENT
+    });
+    let second = second.filter(|(_, block)| u64::from(block.cost) * 100 <= limit);
+    [first, second]
+}
+
 /// What later blocks pass on to a block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct Received {
@@ -462,7 +469,7 @@ fn noise_share(received: u64, noise: u32, error: u32) -> u64 {
 }
 
 /// The mean squared error, in 1/16, of a residual whose 8x8 Hadamard SATD is
-/// `satd`: about 410 deviations for white noise.
+/// `satd` at the lookahead scale: about 410 deviations for white noise.
 fn satd_error(satd: u64) -> u32 {
     u32::try_from(satd * satd * 16 / (410 * 410)).unwrap_or(u32::MAX)
 }
@@ -893,6 +900,26 @@ mod tests {
         assert_eq!(received.map(|r| r.noise), [69, 0, 41, 0]);
     }
 
+    #[test]
+    fn compound_takes_the_last_close_reference() {
+        let slots = |intra, costs: &[u32]| {
+            let motion = |cost| BlockMotion {
+                cost,
+                error: 0,
+                mv: (0, 0),
+            };
+            let predictions = costs.iter().enumerate();
+            closest(intra, predictions.map(|(i, &cost)| (Some(i), motion(cost))))
+                .map(|found| found.and_then(|(slot, _)| slot))
+        };
+        assert_eq!(slots(1000, &[400, 500]), [Some(0), Some(1)]);
+        assert_eq!(slots(1000, &[501, 400]), [Some(1), None]);
+        assert_eq!(slots(1000, &[400, 400, 400]), [Some(0), Some(2)]);
+        assert_eq!(slots(1000, &[450, 500, 400, 480]), [Some(2), Some(0)]);
+        assert_eq!(slots(400, &[400, 390]), [Some(1), None]);
+        assert_eq!(slots(400, &[400, 500]), [None; 2]);
+    }
+
     /// On still content every block passes all its units on, a quarter to each
     /// of two references; without quantization noise nothing is passed on.
     #[test]
@@ -914,7 +941,6 @@ mod tests {
                 .collect();
             let options = TplOptions {
                 noise,
-                block_frames: 2,
                 ..TplOptions::default()
             };
             let model = analyze(&mut lookahead, &plan, None, options);
@@ -1009,7 +1035,6 @@ mod tests {
             pyramid_qp: true,
             base_q8: None,
             noise: quantization_noise(128, BitDepth::Eight),
-            block_frames: plan.len(),
         };
         let res = analyze(&mut lookahead, &plan, None, options);
         assert_eq!(res.len(), plan.len());
