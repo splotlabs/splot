@@ -80,6 +80,23 @@ fn tap_packs<S: Simd, T: ReconSample, const TAPS: usize>(
             ]
         }
     };
+    let mut wide = {
+        #[inline(always)]
+        |width: usize| {
+            row_groups::<_, 1>(
+                (src, sa),
+                (pred, sb),
+                (width, height, last),
+                #[inline(always)]
+                |a, b| {
+                    for (i, a) in a.as_chunks::<32>().0.iter().enumerate() {
+                        let b = &b[32 * i..][..32 + last];
+                        visit(&[pack(a, b), pack(&a[16..], &b[16..])]);
+                    }
+                },
+            );
+        }
+    };
     match dims.width() {
         4 => row_groups::<_, 4>(
             (src, sa),
@@ -118,18 +135,9 @@ fn tap_packs<S: Simd, T: ReconSample, const TAPS: usize>(
                 visit(&[pack(a, b), pack(&a[sa..], &b[sb..])]);
             },
         ),
-        width => row_groups::<_, 1>(
-            (src, sa),
-            (pred, sb),
-            (width, height, last),
-            #[inline(always)]
-            |a, b| {
-                for (i, a) in a.as_chunks::<32>().0.iter().enumerate() {
-                    let b = &b[32 * i..][..32 + last];
-                    visit(&[pack(a, b), pack(&a[16..], &b[16..])]);
-                }
-            },
-        ),
+        32 => wide(32),
+        64 => wide(64),
+        width => wide(width),
     }
 }
 
