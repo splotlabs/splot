@@ -872,7 +872,7 @@ pub struct PresetParams {
     /// writer codes them in raster order with the exact CDFs. Superblock
     /// qindex targets stay on the `delta_q_res` steps of `base_q_idx`,
     /// where each row starts. Off searches in raster order from the exact
-    /// running CDFs. On at p1-p10; without effect with `palette`.
+    /// running CDFs. On at p1-p10 and in every row of `SCREEN_PRESETS`.
     pub wavefront: bool,
     /// [`crate::TileLayout::Auto`] codes up to four tiles by the frame size.
     /// Off in the screen-content rows, where tiles cost 2 to 19% bitrate, and
