@@ -83,12 +83,7 @@ impl IntrabcReconPrediction {
 impl IntrabcReconCommand {
     inter_fns! {
         pub fn new(prediction: IntrabcReconPrediction, residual: Option<InterResidual>, segment_id: u8, qindex: u32, luma_use_tcq: bool, bit_depth: BitDepth) -> Self => Self { prediction, residual, segment_id, qindex, luma_use_tcq, bit_depth };
-        pub fn predict_u16(&self, backend: splot_core::simd::SimdBackend, workspace: &mut CurrentFrameWorkspace<u16>) -> Result<()> => {
-            let mut res_ws = crate::pipeline::general_intra::ResidualWorkspace::default();
-            res_ws.quantizer.refresh_from_tls();
-            mc::with_mc_scratch(|mc_sc| self.reconstruct(backend, &[], &[], workspace, mc_sc, &mut res_ws))
-        };
-        pub(super) fn reconstruct[T: ReconSample](&self, backend: splot_core::simd::SimdBackend, residual_blocks: &[InterResidualBlock], residual_coeffs: &[i32], workspace: &mut CurrentFrameWorkspace<T>, mc_scratch: &mut mc::McScratch, res_ws: &mut crate::pipeline::general_intra::ResidualWorkspace) -> Result<()> => {
+        pub(crate) fn reconstruct[T: ReconSample](&self, backend: splot_core::simd::SimdBackend, residual_blocks: &[InterResidualBlock], residual_coeffs: &[i32], workspace: &mut CurrentFrameWorkspace<T>, mc_scratch: &mut mc::McScratch, res_ws: &mut crate::pipeline::general_intra::ResidualWorkspace) -> Result<()> => {
             let p = &self.prediction;
             let target = p.luma_target.rect()?;
             match p.luma_source {

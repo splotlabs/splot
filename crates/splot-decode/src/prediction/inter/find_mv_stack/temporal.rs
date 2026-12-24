@@ -681,7 +681,7 @@ impl TemporalMvContext {
     }
 
     #[cfg(test)]
-    pub(in crate::prediction::inter) fn with_tip_sample(
+    pub(crate) fn with_tip_sample(
         mi_rows: usize,
         mi_cols: usize,
         references: TipReferencePair,

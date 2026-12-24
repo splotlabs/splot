@@ -6,6 +6,7 @@
 use splot_core::simd::SimdBackend;
 use splot_recon::{CurrentFrameWorkspace, PlaneId};
 
+use splot_decode::codec_shared::CodecSample;
 use splot_decode::codec_shared::pipeline::general_intra::GeneralIntraReconScratch;
 use splot_decode::codec_shared::prediction::intra_edge::IntraEdgeCtx;
 use splot_decode::codec_shared::residual::pipeline::{
@@ -123,7 +124,8 @@ impl GeneralIntraResidualPlan {
             intra_edge,
             luma_context,
         };
-        plane.reconstruct_u16(
+        CodecSample::reconstruct_intra_block(
+            &plane,
             &mut ctx,
             block_decoded,
             CoeffBlock::new(&coeffs, quant)?,
@@ -164,7 +166,8 @@ impl GeneralIntraResidualPlan {
             intra_edge,
             luma_context,
         };
-        u_plane.reconstruct_chroma_pair_u16(
+        CodecSample::reconstruct_intra_chroma_pair(
+            &u_plane,
             &mut ctx,
             block_decoded,
             [
