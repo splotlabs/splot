@@ -444,11 +444,14 @@ pub(crate) struct EncoderInterTile {
 
 type RefinementKey = (usize, usize, (usize, usize), EncoderCompoundMotion);
 
+/// The block of a stack of one list and its `(tip, temporal_first)`.
+type ListKey = (MvBlockContext, (bool, bool));
+
 /// The last § 7.12 stacks, each with every candidate.
 #[derive(Default)]
 struct LeafStacks {
-    /// The stacks of one list, by the block and `(tip, temporal_first)`.
-    lists: [Option<((MvBlockContext, (bool, bool)), MvStack)>; 4],
+    /// The stacks of one list.
+    lists: [Option<(ListKey, MvStack)>; 4],
     /// The entry of `lists` that the next stack replaces.
     next: usize,
     /// The stack of a reference pair, by the block and `temporal_allowed`.
@@ -664,8 +667,7 @@ impl EncoderInterTile {
 
     #[inline]
     fn clear_leaf_caches(&mut self) {
-        self.stacks.lists.fill_with(|| None);
-        self.stacks.pair = None;
+        self.stacks = LeafStacks::default();
         self.last_mode_ctx = Cell::new(None);
         self.last_refinement = Cell::new(None);
     }
@@ -1090,7 +1092,7 @@ impl EncoderInterTile {
         block: &MvBlockContext,
         syntax: &InterBlockSyntax,
     ) -> Result<ResolvedInterBlock> {
-        match &syntax.motion {
+        let resolved = match &syntax.motion {
             InterMotionSyntax::Single(single) if single.mode != SINGLE_MODE_GLOBALMV => {
                 let stack = self.list_stack(block, (single.tip_ref, single.use_temporal_first));
                 let precision = (syntax.precision, syntax.use_amvd);
@@ -1124,7 +1126,22 @@ impl EncoderInterTile {
                 warp_params: [None, None],
                 blend: syntax.blend,
             }),
+        }?;
+        #[cfg(test)]
+        {
+            let decoded = self.with_resolution_state(block, |state| match &syntax.motion {
+                InterMotionSyntax::Single(s) => Ok(resolve_single(block, syntax, s, state)),
+                InterMotionSyntax::Compound(c) => {
+                    let candidate = || resolve::compound_candidate(block, c, state);
+                    compound_motion(block, syntax, c, candidate, state)
+                }
+                InterMotionSyntax::Warp(w) => warp_motion(block, syntax, w, state),
+                InterMotionSyntax::Bru => Ok(ResolvedInterBlock { ..resolved }),
+            })?;
+            let read = |r: &ResolvedInterBlock| (r.mv, r.blend);
+            assert_eq!(read(&resolved), read(&decoded), "{block:?}: a kept stack");
         }
+        Ok(resolved)
     }
 
     /// The resolution state of a leaf at `block`, with the banks reset for it

@@ -509,15 +509,12 @@ fn bawp_templates_fit_only_inside_the_reference() {
     assert_eq!(checked, 1);
 }
 
-/// The compound search derives the `NEAR_NEARMV` vectors of a reference
-/// pair in one batch; every batched pair is checked against the decoder's
-/// one-at-a-time derivation while the stream codes.
+/// `EncoderInterTile::resolve_motion` compares the vectors from its kept stacks
+/// with the derivation of the decoder for each motion that a search resolves.
 #[test]
-fn batched_near_near_vectors_match_the_decoder() {
-    crate::mode_decision::NEAR_NEAR_CHECKED.set(0);
+fn kept_stacks_give_the_vectors_of_the_decoder() {
     let (units, expected, ..) = searched_stream(150, 1);
-    assert!(crate::mode_decision::NEAR_NEAR_CHECKED.get() > 0);
-    assert_same_samples(&decode(&units), &expected, "batched NEAR_NEARMV");
+    assert_same_samples(&decode(&units), &expected, "kept stacks");
 }
 
 /// A noisy texture whose horizontal speed grows by 2 luma samples per frame

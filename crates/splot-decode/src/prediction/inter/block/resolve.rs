@@ -367,7 +367,7 @@ inter_fns! {
         [block.ref_frame0, compound.ref_frame1].map(|r| global_motion_mv(state.core, r, block, state.frame_precision));
     /// The candidate that the DRL indices of a compound or skip-mode block name.
     #[inline(always)]
-    fn compound_candidate(block: &MvBlockContext, compound: &CompoundMotionSyntax, state: &MvResolutionState<'_>) -> CompoundMvCandidate => {
+    pub fn compound_candidate(block: &MvBlockContext, compound: &CompoundMotionSyntax, state: &MvResolutionState<'_>) -> CompoundMvCandidate => {
         select_near_near_candidates(
             compound.independent_idx.map(|i| i.map(usize::from)), usize::from(compound.ref_mv_idx),
             |idx| compound_mv_stack(block, compound, state, idx).candidate(idx),
