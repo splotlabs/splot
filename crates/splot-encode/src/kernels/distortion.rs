@@ -145,7 +145,8 @@ pub(super) fn window<T>(samples: &[T], stride: usize, rows: usize, width: usize)
 /// Calls `visit` with each `ROWS` rows of both blocks. The last row of the
 /// prediction has `more` samples after the block. With bounded strides the
 /// length of a window cannot overflow, so one check of each block covers the
-/// rows of a group and the step to the next one.
+/// rows of a group and the step to the next one. Without `more`, a slice can
+/// go on to the end of its last stride.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
 pub(super) fn row_groups<T, const ROWS: usize>(
@@ -154,13 +155,19 @@ pub(super) fn row_groups<T, const ROWS: usize>(
     (width, height, more): (usize, usize, usize),
     mut visit: impl FnMut(&[T], &[T]),
 ) {
-    assert!([sa, sb, width, more].iter().all(|&len| len <= 1 << 24));
+    assert!([sa, sb, more].iter().all(|&len| len <= 1 << 24) && sa >= width && sb >= width);
     let spans = [(ROWS - 1) * sa + width, (ROWS - 1) * sb + width + more];
     for _ in 1..height / ROWS {
-        let steps = [ROWS * sa, ROWS * sb];
-        assert!(src.len() >= spans[0].max(steps[0]) && pred.len() >= spans[1].max(steps[1]));
-        visit(&src[..spans[0]], &pred[..spans[1]]);
-        (src, pred) = (&src[steps[0]..], &pred[steps[1]..]);
+        let (a, b);
+        (a, src) = src.split_at(ROWS * sa);
+        if more == 0 {
+            (b, pred) = pred.split_at(ROWS * sb);
+            visit(a, b);
+        } else {
+            assert!(pred.len() >= spans[1].max(ROWS * sb));
+            (b, pred) = (&pred[..spans[1]], &pred[ROWS * sb..]);
+            visit(&a[..spans[0]], b);
+        }
     }
     visit(&src[..spans[0]], &pred[..spans[1]]);
 }
