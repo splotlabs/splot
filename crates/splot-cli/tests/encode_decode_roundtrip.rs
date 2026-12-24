@@ -37,12 +37,8 @@ fn enc_exit2(inp: &Tmp, out: &Tmp, cases: &[&str]) {
 #[track_caller]
 fn enc_fail(inp: &Tmp, out: &Tmp, cases: &[&str]) {
     for flags in cases {
-        assert!(
-            !run_flags(&["encode", inp.s(), "-o", out.s()], flags)
-                .status
-                .success(),
-            "{flags}"
-        );
+        let res = run_flags(&["encode", inp.s(), "-o", out.s()], flags);
+        assert!(!res.status.success(), "{flags}: {res:?}");
     }
 }
 #[track_caller]
@@ -892,14 +888,14 @@ fn encode_failure_preserves_input_and_output() {
 #[cfg(unix)]
 #[test]
 fn encode_follows_output_links() {
-    let (input, path, link, alias) = (
-        y4m8(3),
-        Tmp::out("ivf"),
-        Tmp::out("link"),
-        Tmp::out("alias"),
-    );
+    use std::io::Seek;
+    let input = y4m8(3);
+    let path = Tmp::out("ivf");
+    let link = Tmp::out("link");
+    let alias = Tmp::out("alias");
+    let short = "--preset 10 --limit 1";
     std::os::unix::fs::symlink(path.file_name().unwrap(), &*link).unwrap();
-    enc(&input, &link, "--preset 10 --limit 1");
+    enc(&input, &link, short);
     assert!(link.is_symlink());
     val(&path);
     std::fs::hard_link(&*path, &*alias).unwrap();
@@ -908,6 +904,16 @@ fn encode_follows_output_links() {
     assert_ne!(alias.read(), first);
     assert_eq!(alias.read(), path.read());
     val(&alias);
+    let mut file = std::fs::File::options().write(true).open(&*alias).unwrap();
+    file.seek(std::io::SeekFrom::Start(7)).unwrap();
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_splot"))
+        .args(["encode", input.s(), "-o", "/dev/stdout"])
+        .args(short.split_ascii_whitespace())
+        .stdout(file)
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    assert_eq!(alias.read(), first);
 }
 #[test]
 fn sequence_change_cli_annexb_validates_strict_and_ivf_refuses_dim_change() {
@@ -932,30 +938,24 @@ fn sequence_change_cli_annexb_validates_strict_and_ivf_refuses_dim_change() {
         "ivf",
         "--output-format ivf --preset 10 --sequence-change 4:72x24",
     );
-    let ivf_bytes = same.read();
     let mut seq_ids = Vec::new();
-    for (_, payload) in ivf_frames(&ivf_bytes) {
+    for (_, payload) in ivf_frames(&same.read()) {
         let parsed = splot_core::annexb::parse_annex_b_obus_partial(payload);
         assert!(parsed.error.is_none());
-        for o in parsed
-            .obus
-            .into_iter()
-            .filter(|o| o.header.obu_type == splot_core::types::ObuType::SequenceHeader)
-        {
-            let mut r =
-                splot_core::bitio::BitReader::new(o.payload, splot_core::span::ByteOffset::new(0));
-            seq_ids.push(
-                splot_core::headers::sequence::parse_sequence_header(&mut r)
-                    .unwrap()
-                    .general
-                    .seq_header_id
-                    .get(),
-            );
+        for o in parsed.obus {
+            if o.header.obu_type == splot_core::types::ObuType::SequenceHeader {
+                let mut r = splot_core::bitio::BitReader::new(
+                    o.payload,
+                    splot_core::span::ByteOffset::new(0),
+                );
+                let seq = splot_core::headers::sequence::parse_sequence_header(&mut r).unwrap();
+                seq_ids.push(seq.general.seq_header_id.get());
+            }
         }
     }
     assert_eq!(seq_ids, [0, 1]);
     let bad_crop = Tmp::out("obu");
-    let _ = std::fs::remove_file(&*bad_crop);
+    assert!(!bad_crop.exists());
     let r = run_flags(
         &["encode", inp.s(), "-o", bad_crop.s()],
         "--output-format annexb --preset 10 --crop 0,20,0,0 --sequence-change 4:16x24",
@@ -968,7 +968,7 @@ fn sequence_change_cli_annexb_validates_strict_and_ivf_refuses_dim_change() {
     );
     assert_eq!(
         dec_raw(&obu, "").len(),
-        4 * (WIDTH * HEIGHT * 3 / 2) + 4 * (48 * 24 * 3 / 2)
+        4 * (frame_bytes(WIDTH, HEIGHT) + frame_bytes(48, 24))
     );
 }
 #[test]

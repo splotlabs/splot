@@ -386,7 +386,9 @@ struct PendingOutput(Option<(PathBuf, Destination)>);
 
 impl Drop for PendingOutput {
     fn drop(&mut self) {
-        if let Some((temp, _)) = &self.0 {
+        if let Some((temp, destination)) = &self.0
+            && (!cfg!(windows) || matches!(destination, Destination::New(_)))
+        {
             let _ = fs::remove_file(temp);
         }
     }
@@ -429,6 +431,9 @@ impl PendingOutput {
                         .iter()
                         .any(|name| path == std::path::Path::new(name))
                 {
+                    let mut file = file;
+                    file.rewind()?;
+                    file.set_len(0)?;
                     return Ok(file);
                 }
                 Destination::Existing(file)
@@ -454,7 +459,13 @@ impl PendingOutput {
                 #[cfg(unix)]
                 std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
                 #[cfg(windows)]
-                std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
+                {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+                    options
+                        .share_mode(0)
+                        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+                }
                 path
             }
         };
