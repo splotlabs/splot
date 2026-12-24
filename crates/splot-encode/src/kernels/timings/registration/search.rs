@@ -3,7 +3,7 @@
 
 use splot_recon::ReconSample;
 
-use super::super::{bytes, motion, samples};
+use super::super::{bytes, samples};
 use super::*;
 
 pub(super) fn register(depth: BitDepth, source: &[u16], prediction: &[u16]) {

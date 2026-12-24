@@ -620,4 +620,4 @@ fn fast_bilinear_sad_simd<S: Simd, T: ReconSample>(
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

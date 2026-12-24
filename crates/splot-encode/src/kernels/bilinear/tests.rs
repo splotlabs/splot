@@ -27,6 +27,21 @@ fn predict_scalar<T: ReconSample>(
     rows.map(|(x, y)| sample(x, y)).collect()
 }
 
+/// [`fast_bilinear_sad`] against [`predict_scalar`].
+pub(in crate::kernels) fn sad_scalar<T: ReconSample>(
+    (src, stride): (&[T], usize),
+    pred: (&[T], usize),
+    (width, height): (usize, usize),
+    frac: (u32, u32),
+    step: usize,
+) -> u64 {
+    let expected = predict_scalar(pred, (width, (height - 1) * step + 1), frac);
+    let rows = src.chunks(stride).zip(expected.chunks(width)).step_by(step);
+    let pairs = rows.flat_map(|(a, b)| a[..width].iter().zip(b));
+    let sad: u64 = pairs.map(|(a, b)| u64::from(a.to_u16().abs_diff(*b))).sum();
+    sad * step as u64
+}
+
 /// Checks the prediction, and the SAD of every row and of every second row,
 /// on slices that end with the last sample a kernel may read.
 fn check<T: ReconSample>(
@@ -41,15 +56,13 @@ fn check<T: ReconSample>(
         let last = (h - 1) * step;
         let src = &src[..last * sa + w];
         let pred = &pred[..(last + usize::from(yf != 0)) * sb + w + usize::from(xf != 0)];
-        let expected = predict_scalar((pred, sb), (w, last + 1), (xf, yf));
-        let rows = src.chunks(sa).zip(expected.chunks(w)).step_by(step);
-        let pairs = rows.flat_map(|(a, b)| a[..w].iter().zip(b));
-        let sad: u64 = pairs.map(|(a, b)| u64::from(a.to_u16().abs_diff(*b))).sum();
+        let sad = sad_scalar((src, sa), (pred, sb), (w, h), (xf, yf), step);
         let got = fast_bilinear_sad((src, sa), (pred, sb), dims, (xf, yf), step);
-        assert_eq!(got, sad * step as u64, "SAD of every {step}. row, {case}");
+        assert_eq!(got, sad, "SAD of every {step}. row, {case}");
         if step == 1 {
             let mut out: Vec<T> = samples(w * h, 1);
             fast_bilinear_predict(pred, sb, &mut out, dims, (xf, yf));
+            let expected = predict_scalar((pred, sb), (w, h), (xf, yf));
             assert!(out.iter().map(|x| x.to_u16()).eq(expected), "{case}");
         }
     }
