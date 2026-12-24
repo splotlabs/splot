@@ -2404,7 +2404,7 @@ pub(crate) use compound_search::{
     COMPOUND_DEDUP_REPLACED, SAME_REF_PARTNER_STATS, TYPED_DROPPED, TYPED_REFINED, TYPED_UNITS,
 };
 pub(crate) use compound_search::{
-    blend_cost, choose_opfl_refine_type, inverse_cost, mask_can_beat,
+    best_wedge, blend_cost, choose_opfl_refine_type, inverse_cost, mask_can_beat,
 };
 #[path = "estimate_search.rs"]
 pub(crate) mod estimate_search;

@@ -1031,28 +1031,67 @@ const fn bounds(bit_depth: crate::BitDepth) -> (i32, i32) {
 
 type Pass1d = Option<(Kernel1d, bool)>;
 
-const fn dct_symmetric<const N: usize>(kernel: &[[i32; N]; N]) -> bool {
-    let mut j = 0;
-    while j < N {
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[derive(Clone, Copy)]
+enum Basis {
+    Direct,
+    Reversed,
+    Odd,
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+impl Basis {
+    const fn size(self, n: usize) -> usize {
+        match self {
+            Self::Odd => n / 2,
+            _ => n,
+        }
+    }
+
+    const fn weight<const N: usize>(self, kernel: &[[i32; N]; N], row: usize, i: usize) -> i16 {
+        let value = match self {
+            Self::Direct => kernel[row][i],
+            Self::Reversed => kernel[row][N - 1 - i],
+            Self::Odd => kernel[2 * row + 1][i],
+        };
+        assert!(value == value as i16 as i32);
+        value as i16
+    }
+
+    const fn pair<const N: usize>(self, kernel: &[[i32; N]; N], p: usize, i: usize) -> [i16; 2] {
+        [
+            self.weight(kernel, 2 * p, i),
+            self.weight(kernel, 2 * p + 1, i),
+        ]
+    }
+}
+
+/// Every even row is a row of the half-size basis followed by its mirror.
+/// Odd rows are antisymmetric. Both column layouts depend on these identities.
+const fn check_dct<const N: usize, const H: usize>(kernel: &[[i32; N]; N], half: &[[i32; H]; H]) {
+    assert!(N == 2 * H);
+    let mut row = 0;
+    while row < N {
+        let even = row % 2 == 0;
+        let sign = if even { 1 } else { -1 };
         let mut i = 0;
-        while i < N {
-            let sign = if j % 2 == 0 { 1 } else { -1 };
-            if kernel[0][i] != kernel[0][0] || kernel[j][N - 1 - i] != sign * kernel[j][i] {
-                return false;
+        while i < H {
+            assert!(kernel[row][N - 1 - i] == sign * kernel[row][i]);
+            if even {
+                assert!(kernel[row][i] == half[row / 2][i]);
             }
             i += 1;
         }
-        j += 1;
+        row += 1;
     }
-    true
 }
 
-const _: () = assert!(
-    dct_symmetric(&DCT_KERNEL4)
-        && dct_symmetric(&DCT_KERNEL8)
-        && dct_symmetric(&DCT_KERNEL16)
-        && dct_symmetric(&DCT_KERNEL32)
-);
+const _: () = {
+    check_dct(&DCT_KERNEL4, &[[64, 64], [64, -64]]);
+    check_dct(&DCT_KERNEL8, &DCT_KERNEL4);
+    check_dct(&DCT_KERNEL16, &DCT_KERNEL8);
+    check_dct(&DCT_KERNEL32, &DCT_KERNEL16);
+};
 
 pub(super) fn run(
     backend: SimdBackend,
