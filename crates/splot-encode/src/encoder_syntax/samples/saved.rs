@@ -18,23 +18,52 @@ pub(crate) struct SavedSamples<T> {
 /// The [`SavedSamples`] of a tile in the sample type of the video.
 pub(crate) type Saved = ByDepth<SavedSamples<u8>, SavedSamples<u16>>;
 
+impl Saved {
+    /// Zeroes the samples of each 4x4 cell for which `keep`, called with the
+    /// plane, the column and the row of the cell, is false.
+    #[cfg(debug_assertions)]
+    pub(in crate::encoder_syntax) fn keep_cells(
+        &mut self,
+        keep: impl Fn(usize, usize, usize) -> bool,
+    ) {
+        by_depth!(self, saved => {
+            let mut data = saved.data.iter_mut();
+            for (plane, rect) in &saved.rects {
+                for at in 0..rect.width() * rect.height() {
+                    let (x, y) = (rect.x() + at % rect.width(), rect.y() + at / rect.width());
+                    if let Some(sample) = data.next()
+                        && !keep(plane.index(), x / 4, y / 4)
+                    {
+                        *sample = Default::default();
+                    }
+                }
+            }
+        });
+    }
+}
+
 impl Samples {
     /// The samples of the luma rectangle `(x, y, w, h)`, clipped to storage, in
-    /// the memory of `reused`. In a subsampled axis the chroma rectangle starts
-    /// at the 8-sample luma origin, which a has-chroma leaf at an odd 4x4
-    /// position codes.
+    /// the planes that `kept` names and the memory of `reused`. In a subsampled
+    /// axis the chroma rectangle starts at the 8-sample luma origin, which a
+    /// has-chroma leaf at an odd 4x4 position codes.
     pub(in crate::encoder_syntax) fn save(
         &self,
         rect: LumaRect,
+        kept: [bool; 3],
         reused: Option<Saved>,
     ) -> Result<Saved> {
         Ok(match self {
-            Self::Eight(tile) => {
-                Saved::Eight(tile.save(rect, reused.and_then(Saved::eight).unwrap_or_default())?)
-            }
-            Self::Ten(tile) => {
-                Saved::Ten(tile.save(rect, reused.and_then(Saved::ten).unwrap_or_default())?)
-            }
+            Self::Eight(tile) => Saved::Eight(tile.save(
+                rect,
+                kept,
+                reused.and_then(Saved::eight).unwrap_or_default(),
+            )?),
+            Self::Ten(tile) => Saved::Ten(tile.save(
+                rect,
+                kept,
+                reused.and_then(Saved::ten).unwrap_or_default(),
+            )?),
         })
     }
 
@@ -46,18 +75,26 @@ impl Samples {
 }
 
 impl<T: ReconSample> TileSamples<T> {
-    fn save(&self, (x, y, w, h): LumaRect, mut saved: SavedSamples<T>) -> Result<SavedSamples<T>> {
+    fn save(
+        &self,
+        (x, y, w, h): LumaRect,
+        kept: [bool; 3],
+        mut saved: SavedSamples<T>,
+    ) -> Result<SavedSamples<T>> {
         saved.rects.clear();
         saved.data.clear();
         let format = self.info().pixel_format();
         let chroma = [format.subsampling_x(), format.subsampling_y()].map(usize::from);
         let planes = [
-            (PlaneId::Y, [0, 0]),
-            (PlaneId::U, chroma),
-            (PlaneId::V, chroma),
+            (PlaneId::Y, [0, 0], kept[0]),
+            (PlaneId::U, chroma, kept[1]),
+            (PlaneId::V, chroma, kept[2]),
         ];
         let count = if format.is_monochrome() { 1 } else { 3 };
-        for &(id, [sx, sy]) in &planes[..count] {
+        for &(id, [sx, sy], kept) in &planes[..count] {
+            if !kept {
+                continue;
+            }
             let plane = self.workspace.plane(id).map_err(rule("snapshot plane"))?;
             let size = plane.storage_size();
             let (px, py) = ((x & !(4 * sx)) >> sx, (y & !(4 * sy)) >> sy);

@@ -11,7 +11,10 @@
 //! those blocks. A snapshot saves those cells, and marks a journal that keeps
 //! the first contents of each CDF row a trial reaches, so neither cost grows
 //! with the frame. The `BlockDecoded` state and the warp bank are
-//! superblock-sized and saved whole. A snapshot enters the node's superblock
+//! superblock-sized and saved whole. Nothing reads the samples of a plane
+//! before a block is coded there, so a snapshot saves only the planes with a
+//! coded block in its cells, and a rollback leaves the others as the trial
+//! wrote them. A snapshot enters the node's superblock
 //! row in every windowed grid first, so no trial moves a window.
 
 use core::cell::RefCell;
@@ -374,7 +377,8 @@ impl Drop for Region {
 #[cfg(debug_assertions)]
 #[derive(PartialEq)]
 struct WholeState {
-    /// The samples of the snapshot cells widened by [`CHECK_MARGIN`].
+    /// The samples of the snapshot cells widened by [`CHECK_MARGIN`], zero
+    /// where no block is coded.
     samples: Saved,
     cdfs: TileCdfSubset,
     coeff: super::TileCoeffContextState,
@@ -510,7 +514,8 @@ impl IntraTileSyntax {
         self.intra_facts.grid_mut().enter_row(rows.start);
         self.visit_cells(&rows, &cols, Some(&mut buffers.cells), &Cells::default());
         let area = cell_area(&rows, &cols, 0);
-        buffers.samples = Some(self.samples.save(area, buffers.samples.take())?);
+        let coded = self.coded_planes(&rows, &cols);
+        buffers.samples = Some(self.samples.save(area, coded, buffers.samples.take())?);
         #[cfg(debug_assertions)]
         let check = self.check_state(&rows, &cols)?;
         let all = self.mi_sizes.palettes_mut();
@@ -537,6 +542,22 @@ impl IntraTileSyntax {
             }),
             #[cfg(debug_assertions)]
             check,
+        })
+    }
+
+    /// The planes with a coded block in the luma 4x4 `rows` x `cols` of the
+    /// superblock.
+    fn coded_planes(&self, rows: &Range<usize>, cols: &Range<usize>) -> [bool; 3] {
+        let state = &self.recon.block_decoded;
+        let sb_mask = state.sb_size4().saturating_sub(1);
+        let planes = block_decoded_rows(state, rows);
+        core::array::from_fn(|plane| {
+            let sub_x = if plane == 0 { 0 } else { self.subsampling().0 };
+            let first = (cols.start & sb_mask) >> sub_x;
+            let last = ((cols.end - 1) & sb_mask) >> sub_x;
+            let cells = (u64::MAX << first) & (u64::MAX >> (63 - last));
+            let mut rows = planes[plane].clone();
+            rows.any(|row| state.raw_rows(plane)[row] & cells != 0)
         })
     }
 
@@ -601,8 +622,20 @@ impl IntraTileSyntax {
     #[cfg(debug_assertions)]
     fn whole_state(&self, rows: &Range<usize>, cols: &Range<usize>) -> Result<WholeState> {
         let area = cell_area(rows, cols, CHECK_MARGIN);
+        let mut samples = self.samples.save(area, [true; 3], None)?;
+        let (state, (sub_x, _)) = (&self.recon.block_decoded, self.subsampling());
+        let first = [cols.start, rows.start].map(|cell| cell - cell % state.sb_size4());
+        samples.keep_cells(|plane, x4, y4| {
+            let sub_x = if plane == 0 { 0 } else { sub_x };
+            let row = y4.checked_sub(first[1] >> state.sub_y(plane));
+            let row = row.filter(|&row| row < state.plane_rows(plane));
+            let col = x4.checked_sub(first[0] >> sub_x);
+            let col = col.filter(|&col| col < state.sb_size4() >> sub_x);
+            let cell = row.zip(col);
+            cell.is_none_or(|(row, col)| state.raw_rows(plane)[row] >> col & 1 != 0)
+        });
         Ok(WholeState {
-            samples: self.samples.save(area, None)?,
+            samples,
             cdfs: self.cdfs.clone(),
             coeff: self.coeff.clone(),
             mi_sizes: self.mi_sizes.clone(),
@@ -671,7 +704,7 @@ impl IntraTileSyntax {
         self.visit_cells(&rows, &cols, Some(&mut cells), &Cells::default());
         let area = (col4 * 4, row4 * 4, w, h);
         Ok(SuperblockEdge {
-            samples: Arc::new(self.samples.save(area, None)?),
+            samples: Arc::new(self.samples.save(area, [true; 3], None)?),
             inter: self
                 .inter
                 .as_ref()
