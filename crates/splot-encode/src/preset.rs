@@ -221,7 +221,8 @@ pub struct PresetParams {
     pub reference_layers: u8,
     /// Strength in percent of the block-level temporal model: each
     /// superblock's qindex and lambda move with the importance of its
-    /// lookahead blocks over the frame's, coded as `delta_q`. `0` is off.
+    /// lookahead blocks over the frame's, coded as `delta_q`. `0` is off, as
+    /// with screen content, where moves cost bitrate in proportion.
     /// `100` in every row.
     pub tpl_delta_q: u8,
     /// Adaptive mini-GOP sizing, DPB multi-ref TPL, and pyramid QP level (`0..=2`, `0` off).
@@ -2358,6 +2359,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             },
             chroma_lambda_pct: if i < 9 { 70 } else { 100 },
             lambda_pct: if fast { 100 } else { natural.lambda_pct },
+            tpl_delta_q: 0,
             tx_type_model_keep: Levels::all(0),
             cctx: true,
             cfl_zero_alpha: i == 0,
