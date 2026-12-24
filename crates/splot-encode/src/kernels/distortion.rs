@@ -640,10 +640,10 @@ fn candidate_lanes_fit<T>(
 }
 
 #[cfg(test)]
-pub(super) fn register_sad_row(
+pub(super) fn register_sad_row<T: ReconSample>(
     case: &super::timings::registration::Workload<impl FnOnce() -> u64>,
-    (src, stride): (&[u16], usize),
-    (pred, pred_stride): (&[u16], usize),
+    (src, stride): (&[T], usize),
+    (pred, pred_stride): (&[T], usize),
     dims: BlockDims,
     count: usize,
     initial: impl Fn() -> Vec<u32>,

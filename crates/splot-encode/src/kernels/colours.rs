@@ -321,10 +321,16 @@ mod tests {
     }
 
     #[test]
-    fn handles_zero_and_u16_max_across_lanes_chunks_and_limits() {
+    fn handles_extreme_samples_across_lanes_chunks_and_limits() {
+        check_extremes::<u8>();
+        check_extremes::<u16>();
+    }
+
+    fn check_extremes<T: ReconSample>() {
+        let [zero, low, high, max] = [0, 10, 42, T::MAX_VALUE].map(|x| T::try_from_u16(x).unwrap());
         for pos in 0..16 {
-            let mut one_chunk = [42u16; 16];
-            one_chunk[pos] = u16::MAX;
+            let mut one_chunk = [high; 16];
+            one_chunk[pos] = max;
             for limit in 0..=MAX_COLOURS {
                 assert_eq!(
                     colours_simd(&one_chunk, limit),
@@ -333,7 +339,7 @@ mod tests {
                 );
             }
             let mut with_zero = one_chunk;
-            with_zero[(pos + 1) % 16] = 0;
+            with_zero[(pos + 1) % 16] = zero;
             for limit in 0..=MAX_COLOURS {
                 assert_eq!(
                     colours_simd(&with_zero, limit),
@@ -342,18 +348,19 @@ mod tests {
                 );
             }
         }
-        let mut two_chunks = [10u16; 35];
-        two_chunks[5] = u16::MAX;
-        two_chunks[21] = u16::MAX;
-        two_chunks[33] = 0;
-        for first in [10u16, u16::MAX, 0] {
+        let mut two_chunks = [low; 35];
+        two_chunks[5] = max;
+        two_chunks[21] = max;
+        two_chunks[33] = zero;
+        for first in [low, max, zero] {
             two_chunks[0] = first;
             for len in 0..=two_chunks.len() {
                 for limit in 0..=MAX_COLOURS {
                     assert_eq!(
                         colours_simd(&two_chunks[..len], limit),
                         colours_scalar(&two_chunks[..len], limit),
-                        "first={first} len={len} limit={limit}"
+                        "first={} len={len} limit={limit}",
+                        first.to_u16()
                     );
                 }
             }

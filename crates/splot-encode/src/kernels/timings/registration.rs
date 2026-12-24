@@ -7,9 +7,10 @@ use std::fmt::{Arguments, Debug};
 
 use super::kernel_timing::{checked_case, fingerprint, selected_case};
 use super::{
-    BitDepth, BlockDims, EncoderKernels as _, Fixture, KernelSource, ScalarKernels, WideProducts,
+    BitDepth, BlockDims, EncoderKernels as _, Fixture, KernelSource, ReconSample, ScalarKernels,
+    WideProducts,
 };
-use super::{MASK_LENGTHS, black_box, build_backend, cctx, compound, distortion, kernels};
+use super::{MASK_LENGTHS, black_box, build_backend, bytes, cctx, compound, distortion, kernels};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Boundary {
@@ -260,11 +261,13 @@ pub(super) fn register(depth: BitDepth) {
         .take(4096)
         .map(|(&x, &y)| i32::from(x) - i32::from(y))
         .collect();
-    distortion_cases(depth, &source, &prediction);
+    match depth {
+        BitDepth::Eight => sample_cases(depth, &bytes(&source), &bytes(&prediction)),
+        BitDepth::Ten => sample_cases(depth, &source, &prediction),
+    }
     let (source, prediction) = (&source[..2048], &prediction[..2048]);
     let coefficients = &residual[..256];
     let reverse: Vec<_> = coefficients.iter().copied().rev().collect();
-    diff_masks(depth, source, prediction);
     mask_moment_cases(depth, &source[..256], coefficients, &reverse);
     cctx_cases(depth, coefficients, &reverse);
     transform::register(depth, source, prediction, &residual);
@@ -273,7 +276,21 @@ pub(super) fn register(depth: BitDepth) {
     wiener_cases::register(depth);
 }
 
-fn distortion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) {
+fn sample_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T]) {
+    distortion_cases(depth, source, prediction);
+    diff_masks(depth, source, prediction);
+}
+
+fn sample_words<'a, T: ReconSample>(
+    source: &'a [T],
+    prediction: &'a [T],
+) -> impl Iterator<Item = u8> + 'a {
+    let samples = source.iter().chain(prediction);
+    samples.flat_map(|x| x.to_u16().to_le_bytes())
+}
+
+fn distortion_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T]) {
+    let sample_bytes = size_of::<T>();
     for (name, width, height, stride, offset) in [
         ("4", 4, 4, 9, 0),
         ("8", 8, 8, 13, 0),
@@ -285,9 +302,9 @@ fn distortion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) {
         let pixels = width * height;
         let src = &source[offset..][..size];
         let pred = &prediction[offset..][..size];
-        let input = || src.iter().chain(pred).flat_map(|x| x.to_le_bytes());
+        let input = || sample_words(src, pred);
         let fields = format!(
-            r#""shape":[{width},{height}],"strides":[{stride},{stride}],"sample_bytes":2,"offsets":[{offset},{offset}],"blocks_per_call":1,"pixels_per_call":{pixels},"seeds":[1,7]"#
+            r#""shape":[{width},{height}],"strides":[{stride},{stride}],"sample_bytes":{sample_bytes},"offsets":[{offset},{offset}],"blocks_per_call":1,"pixels_per_call":{pixels},"seeds":[1,7]"#
         );
         let workload = |op| {
             Workload::new(
@@ -353,9 +370,9 @@ fn distortion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) {
             name,
             "sse-row",
             format_args!(
-                r#""samples":{len},"sample_bytes":2,"pixels_per_call":{len},"seeds":[1,7]"#
+                r#""samples":{len},"sample_bytes":{sample_bytes},"pixels_per_call":{len},"seeds":[1,7]"#
             ),
-            || fingerprint(src.iter().chain(pred).flat_map(|x| x.to_le_bytes())),
+            || fingerprint(sample_words(src, pred)),
         );
         pair!(case, "encoder-sse-row", || (), |kernel, ()| kernel
             .sse_row(black_box(src), black_box(pred)));
@@ -374,10 +391,10 @@ fn distortion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) {
     }
 }
 
-fn sad_row(
+fn sad_row<T: ReconSample>(
     depth: BitDepth,
-    (src, stride): (&[u16], usize),
-    (pred, pred_stride): (&[u16], usize),
+    (src, stride): (&[T], usize),
+    (pred, pred_stride): (&[T], usize),
     dims: BlockDims,
     count: usize,
 ) {
@@ -390,23 +407,17 @@ fn sad_row(
         write!(&mut name, "/{count}-candidates").unwrap();
     }
     let out = || vec![u32::MAX; count + 1];
+    let sample_bytes = size_of::<T>();
     let case = Workload::new(
         depth,
         &name,
         "sad-row",
         format_args!(
-            r#""shape":[{width},{height}],"strides":[{stride},{pred_stride}],"sample_bytes":2,"candidates":{count},"pixels_per_call":{},"output_sample_bytes":4,"guard":{},"seeds":[1,7]"#,
+            r#""shape":[{width},{height}],"strides":[{stride},{pred_stride}],"sample_bytes":{sample_bytes},"candidates":{count},"pixels_per_call":{},"output_sample_bytes":4,"guard":{},"seeds":[1,7]"#,
             width * height * count,
             u32::MAX
         ),
-        || {
-            fingerprint(
-                src.iter()
-                    .chain(pred)
-                    .flat_map(|x| x.to_le_bytes())
-                    .chain(out().into_iter().flat_map(u32::to_le_bytes)),
-            )
-        },
+        || fingerprint(sample_words(src, pred).chain(out().into_iter().flat_map(u32::to_le_bytes))),
     );
     distortion::register_sad_row(&case, (src, stride), (pred, pred_stride), dims, count, out);
 }
@@ -482,7 +493,8 @@ fn mask_moment_cases(depth: BitDepth, source: &[u16], coefficients: &[i32], reve
     }
 }
 
-fn diff_masks(depth: BitDepth, source: &[u16], prediction: &[u16]) {
+fn diff_masks<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T]) {
+    let sample_bytes = size_of::<T>();
     let shift = u32::from(depth.bits()) - 8;
     for len in MASK_LENGTHS {
         let (source, prediction) = (&source[..len], &prediction[..len]);
@@ -492,18 +504,10 @@ fn diff_masks(depth: BitDepth, source: &[u16], prediction: &[u16]) {
             &format!("diff_mask/{len}"),
             "encoder-diff-mask",
             format_args!(
-                r#""sample_count":{len},"input_sample_bytes":2,"output_sample_bytes":1,"offsets":[0,0,0],"units":"samples","pattern":"lcg","seeds":[1,7],"shift":{shift},"guard":255,"mutable_state":"overwrite","logical_bytes_per_call":{},"pixels_per_call":{len}"#,
-                len * 5
+                r#""sample_count":{len},"input_sample_bytes":{sample_bytes},"output_sample_bytes":1,"offsets":[0,0,0],"units":"samples","pattern":"lcg","seeds":[1,7],"shift":{shift},"guard":255,"mutable_state":"overwrite","logical_bytes_per_call":{},"pixels_per_call":{len}"#,
+                len * (2 * sample_bytes + 1)
             ),
-            || {
-                fingerprint(
-                    source
-                        .iter()
-                        .chain(prediction)
-                        .flat_map(|x| x.to_le_bytes())
-                        .chain(out()),
-                )
-            },
+            || fingerprint(sample_words(source, prediction).chain(out())),
         );
         pair!(case, "encoder-diff-mask", out, |kernel, dst| {
             kernel.diff_mask(black_box(source), black_box(prediction), shift, dst);

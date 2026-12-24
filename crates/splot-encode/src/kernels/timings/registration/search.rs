@@ -7,15 +7,26 @@ use super::super::{bytes, motion, samples};
 use super::*;
 
 pub(super) fn register(depth: BitDepth, source: &[u16], prediction: &[u16]) {
-    compound_terms(depth, source, prediction);
+    match depth {
+        BitDepth::Eight => sample_cases(depth, &bytes(source), &bytes(prediction)),
+        BitDepth::Ten => sample_cases(depth, source, prediction),
+    }
     palette(depth, source);
-    hashes(depth, source);
     cfl_selection(depth);
     motion_cases(depth, source, prediction);
 }
 
-fn compound_terms(depth: BitDepth, source: &[u16], prediction: &[u16]) {
-    let close: [u16; 64] = std::array::from_fn(|i| prediction[i].saturating_sub((i % 2) as u16));
+fn sample_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T]) {
+    compound_terms(depth, source, prediction);
+    nearest_cases(depth, source);
+    hashes(depth, source);
+}
+
+fn compound_terms<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T]) {
+    let sample_bytes = size_of::<T>();
+    let close: [T; 64] = std::array::from_fn(|i| {
+        T::try_from_u16(prediction[i].to_u16().saturating_sub((i % 2) as u16)).unwrap()
+    });
     for (suffix, w, h, p1) in [
         ("", 16, 16, &source[1..257]),
         ("/4x4", 4, 4, &source[1..17]),
@@ -30,7 +41,7 @@ fn compound_terms(depth: BitDepth, source: &[u16], prediction: &[u16]) {
             &format!("compound_terms{suffix}"),
             "compound-terms",
             format_args!(
-                r#""block":[{w},{h}],"source_stride":{stride},"sample_bytes":2,"output_sample_bytes":4,"guard":{},"pixels_per_call":{n},"input_pattern":"{suffix}""#,
+                r#""block":[{w},{h}],"source_stride":{stride},"sample_bytes":{sample_bytes},"output_sample_bytes":4,"guard":{},"pixels_per_call":{n},"input_pattern":"{suffix}""#,
                 i32::MAX
             ),
             || {
@@ -38,7 +49,7 @@ fn compound_terms(depth: BitDepth, source: &[u16], prediction: &[u16]) {
                     s.iter()
                         .chain(p0)
                         .chain(p1)
-                        .flat_map(|x| x.to_le_bytes())
+                        .flat_map(|x| x.to_u16().to_le_bytes())
                         .chain(initial().into_iter().flatten().flat_map(i32::to_le_bytes)),
                 )
             },
@@ -94,6 +105,9 @@ fn palette(depth: BitDepth, source: &[u16]) {
             BitDepth::Ten => block_colours(depth, name, values),
         }
     }
+}
+
+fn nearest_cases<T: ReconSample>(depth: BitDepth, source: &[T]) {
     let max = depth.max_sample();
     nearest(depth, "/duplicate/17", &source[..17], &[0, 0, max, max]);
     nearest(depth, "/2", &source[..2], &[0, max]);
@@ -112,23 +126,24 @@ fn palette(depth: BitDepth, source: &[u16]) {
     }
 }
 
-fn nearest(depth: BitDepth, suffix: &str, values: &[u16], palette: &[u16]) {
-    let n = values.len();
+fn nearest<T: ReconSample>(depth: BitDepth, suffix: &str, values: &[T], palette: &[u16]) {
+    let (n, sample_bytes) = (values.len(), size_of::<T>());
     let initial = || vec![u8::MAX; n + 1];
     let case = Workload::new(
         depth,
         &format!("nearest_colours{suffix}"),
         "nearest-colours",
         format_args!(
-            r#""samples":{n},"colours":{},"sample_bytes":2,"output_sample_bytes":1,"pixels_per_call":{n},"guard":255"#,
+            r#""samples":{n},"colours":{},"sample_bytes":{sample_bytes},"output_sample_bytes":1,"pixels_per_call":{n},"guard":255"#,
             palette.len()
         ),
         || {
             fingerprint(
                 values
                     .iter()
-                    .chain(palette)
-                    .flat_map(|x| x.to_le_bytes())
+                    .map(|x| x.to_u16())
+                    .chain(palette.iter().copied())
+                    .flat_map(u16::to_le_bytes)
                     .chain(initial()),
             )
         },
@@ -138,8 +153,9 @@ fn nearest(depth: BitDepth, suffix: &str, values: &[u16], palette: &[u16]) {
     });
 }
 
-fn hashes(depth: BitDepth, source: &[u16]) {
-    let hash_words: Vec<_> = source.iter().copied().map(u32::from).collect();
+fn hashes<T: ReconSample>(depth: BitDepth, source: &[T]) {
+    let sample_bytes = size_of::<T>();
+    let hash_words: Vec<_> = source.iter().map(|x| u32::from(x.to_u16())).collect();
     for (suffix, n, offset) in [
         ("", 256, 0),
         ("/57", 57, 0),
@@ -156,14 +172,14 @@ fn hashes(depth: BitDepth, source: &[u16]) {
             &format!("row_hashes{suffix}"),
             "row-hashes",
             format_args!(
-                r#""columns":{n},"input_samples":{},"sample_bytes":2,"output_sample_bytes":4,"offset":{offset},"guard":{}"#,
+                r#""columns":{n},"input_samples":{},"sample_bytes":{sample_bytes},"output_sample_bytes":4,"offset":{offset},"guard":{}"#,
                 row.len(),
                 u32::MAX
             ),
             || {
                 fingerprint(
                     row.iter()
-                        .flat_map(|x| x.to_le_bytes())
+                        .flat_map(|x| x.to_u16().to_le_bytes())
                         .chain(initial().into_iter().flat_map(u32::to_le_bytes)),
                 )
             },
