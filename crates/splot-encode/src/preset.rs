@@ -798,7 +798,7 @@ pub struct PresetParams {
     pub global_motion_predict: bool,
     /// Compound types beyond `COMPOUND_AVERAGE`, `0..=2`: `1` searches
     /// wedge and difference-weighted masks (`enable_masked_compound`), `2`
-    /// also `cwp_idx` weights (`enable_cwp`). `2` at p0-p6, `0` from p7.
+    /// also `cwp_idx` weights (`enable_cwp`). `2` at p0-p8, `0` from p9.
     pub compound_types: u8,
     /// `enable_imp_msk_bld`: `COMPOUND_AVERAGE` and TIP blocks blend with
     /// the implicit mask the decoder derives, and the compound shortlist
@@ -2056,7 +2056,7 @@ preset_table! {
         "Predict global motion parameters from reference frames. Requires global_motion."
         global_motion_predict: [ true,  true, false, false, false, false, false, false, false, false, false],
         "Number of compound prediction types to search beyond the basic type." [0, super::MAX_COMPOUND_TYPES as i32]
-        compound_types:        [    2,     2,     2,     2,     2,     2,     2,     0,     0,     0,     0],
+        compound_types:        [    2,     2,     2,     2,     2,     2,     2,     2,     2,     0,     0],
         "Allow implicit masks in compound prediction."
         implicit_mask:         [false, false, false, false, false, false, false, false, false, false, false],
         "Test a blend of inter and intra predictions."
@@ -2336,6 +2336,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             subpel_depth: [3, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2][i],
             eighth_pel_max_qindex: if i == 0 { 128 } else { 0 },
             compound_candidates: [6, 6, 6, 6, 4, 4, 3, 2, 1, 1, 1][i],
+            compound_types: if i < 7 { 2 } else { 0 },
             fast_me: match i {
                 0..=3 => Levels::all(0),
                 9 | 10 => Levels::all(2),

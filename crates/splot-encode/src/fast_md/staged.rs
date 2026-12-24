@@ -18,14 +18,12 @@ use crate::encoder_syntax::{
 };
 use crate::intra_frame::SourceResidualCoder;
 use crate::kernels::{BlockDims, kernels};
-use crate::mode_decision::{blend_cost, codable, inverse_cost, mask_can_beat};
+use crate::mode_decision::{best_wedge, blend_cost, codable, inverse_cost, mask_can_beat};
 use crate::motion_search::MotionSearch;
 use crate::preset::FrameKind;
 use crate::rd::coeff_rate::RateSink;
 use crate::rd::{Bits, Lambda};
 use crate::tile_writer::{InterMode, InterModes, LeafChoice, snap_mv, snap_prediction};
-
-const WEDGE_TYPES: usize = 68;
 
 #[derive(Default)]
 struct CompoundScratch {
@@ -255,7 +253,7 @@ fn price_inter_bits(
 }
 
 #[inline(never)]
-fn luma_pred_satd(
+pub(super) fn luma_pred_satd(
     syntax: &mut IntraTileSyntax,
     leaf: &LeafBlock,
     pred: InterPrediction,
@@ -769,17 +767,8 @@ fn inter_shortlist(
 
             if inputs.preset.compound_types > 0
                 && best_comp_satd > (area >> 1)
-                && let Some(blend) = eval_compound_blend(
-                    syntax,
-                    coder,
-                    motion,
-                    leaf,
-                    rect,
-                    best_comp,
-                    fast_me == 0
-                        && inputs.preset.compound_types >= 2
-                        && best_comp_satd > area.saturating_mul(2),
-                )?
+                && let Some(blend) =
+                    eval_compound_blend(syntax, coder, motion, leaf, best_comp, best_comp_satd)?
             {
                 try_comp(
                     syntax,
@@ -899,17 +888,20 @@ fn inter_shortlist(
     slots.build_shortlist(syntax, leaf, intra_margin_pct, (area, max_keep))
 }
 
+/// The compound type that predicts the luma of `leaf` with the least squared
+/// error, `None` if that is the average. `satd` is that of the average: wedges
+/// need more than two per sample.
 #[inline(never)]
-fn eval_compound_blend(
+pub(super) fn eval_compound_blend(
     syntax: &mut IntraTileSyntax,
     coder: &SourceResidualCoder<'_>,
     motion: &MotionSearch,
     leaf: &LeafBlock,
-    rect: (usize, usize, usize, usize),
     best_comp: CompoundModes,
-    try_wedge: bool,
+    satd: u64,
 ) -> crate::tile_writer::Result<Option<CompoundType>> {
-    let (_, _, w, h) = rect;
+    let (w, h) = leaf.dimensions()?;
+    let rect = (leaf.col4() * 4, leaf.row4() * 4, w, h);
     let types = syntax.compound_types(leaf, best_comp);
     let Some(types) = codable(types.map_err(Into::into))? else {
         return Ok(None);
@@ -952,34 +944,11 @@ fn eval_compound_blend(
         }
         let run_masks = mask_can_beat(floor, avg_cost);
         if run_masks
-            && try_wedge
             && types.wedge
-            && w.is_power_of_two()
-            && h.is_power_of_two()
-            && (8..=64).contains(&w)
-            && (8..=64).contains(&h)
+            && satd > 2 * (w * h) as u64
+            && let Some((cost, wedge)) = best_wedge((w, h), [dd, sde, see], (de, ee))
         {
-            for index in 0..WEDGE_TYPES {
-                mask.clear();
-                mask.extend(splot_recon::wedge_mask_rows(w, h, index, false)?.flatten());
-                if mask.len() == src.len() {
-                    let moments = kernels().mask_moments(mask, &de[..src.len()], &ee[..src.len()]);
-                    keep_blend(
-                        blend_cost(dd, moments[0], moments[2]),
-                        CompoundType::Wedge {
-                            index: index as u8,
-                            sign: false,
-                        },
-                    );
-                    keep_blend(
-                        inverse_cost(dd, (sde, see), moments),
-                        CompoundType::Wedge {
-                            index: index as u8,
-                            sign: true,
-                        },
-                    );
-                }
-            }
+            keep_blend(cost, wedge);
         }
         if run_masks && types.masked {
             mask.resize(src.len(), 0);
