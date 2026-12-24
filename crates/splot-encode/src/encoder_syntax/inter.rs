@@ -21,7 +21,8 @@ use splot_core::headers::sequence::{CroppingWindow, SequenceHeader};
 use splot_core::span::ByteOffset;
 use splot_core::types::{EmbeddedLayerId, ObuType};
 use splot_recon::{
-    BitDepth, DecodedFrameInfo, InterIntraMode, InterpolationFilter, ReconSample, SharedFrame,
+    BitDepth, DecodedFrame, DecodedFrameInfo, InterIntraMode, InterpolationFilter, PlanePool,
+    ReconSample, SharedFrame,
 };
 
 use super::compound::InterPrediction;
@@ -112,7 +113,19 @@ pub struct EncoderReferences {
     pub(super) frames: Vec<Option<SettledFrame>>,
     pub(super) state: References,
     pub(super) backend: splot_core::simd::SimdBackend,
+    /// The storage that tiles and frames leave for the next ones. A pool serves
+    /// the tiles at one place, so a buffer keeps the pages that it touches; the
+    /// first tile of a frame becomes the frame.
+    pub(super) pools: [Arc<PlanePool>; TILE_POOLS],
 }
+
+/// Gives the storage of `frame` to `pool`.
+pub(crate) fn recycle<T: ReconSample>(frame: DecodedFrame<T>, pool: &Arc<PlanePool>) {
+    frame.into_plane_samples().with_pool(Some(pool)).release();
+}
+
+/// The count of tiles of an automatic layout.
+const TILE_POOLS: usize = 4;
 
 /// One coded frame: its filtered reconstruction, saved CDFs, motion field,
 /// header, `CcsoBlks`, and saved `SegmentIds`, whose `ccso_params()`,
@@ -148,6 +161,7 @@ impl EncoderReferences {
             frames: Vec::new(),
             state,
             backend,
+            pools: Default::default(),
         })
     }
 
@@ -179,7 +193,13 @@ impl EncoderReferences {
             buffer: self.buffer.clone(), // splot-copy-ok: slot metadata without samples
             frames,
             backend: self.backend,
+            pools: self.pools.clone(),
         })
+    }
+
+    /// The pool of the tile `tile`.
+    pub(crate) const fn pool(&self, tile: usize) -> &Arc<PlanePool> {
+        &self.pools[tile % TILE_POOLS]
     }
 
     /// The references with the same 8-bit samples in words.
@@ -291,12 +311,18 @@ impl EncoderReferences {
     /// Drops the frames no slot holds and derives the reference state of the
     /// next frame.
     pub(super) fn settle(&mut self) -> Result<()> {
+        let mut retired = Vec::new();
         for (index, frame) in self.frames.iter_mut().enumerate() {
             if !self.buffer.retains(index) {
-                *frame = None;
+                retired.extend(frame.take());
             }
         }
         self.state = settled_state(&self.sequence, &self.buffer, &self.frames)?;
+        for (frame, ..) in retired {
+            by_depth!(frame, frame => if let Some(frame) = frame.into_inner() {
+                recycle(frame, self.pool(0));
+            });
+        }
         Ok(())
     }
 

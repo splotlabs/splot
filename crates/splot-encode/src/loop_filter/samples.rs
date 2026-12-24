@@ -9,14 +9,16 @@
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::SequenceHeader;
 use splot_decode::codec_shared::CodecSample;
-use splot_recon::{DecodedFrame, DecodedFrameInfo, Plane, PlaneId, PlaneSlice, ReconSample};
+use splot_recon::{
+    CurrentFrameWorkspace, DecodedFrame, DecodedFrameInfo, Plane, PlaneId, PlaneSlice, ReconSample,
+};
 
 use super::ccso::UnitRow;
 use super::coding;
 use crate::encoder_syntax::{
     CcsoGrid, FilterRecorder, GdfFlags, GdfGrid, LrSourceBlock, LrUnit, LrUnitType,
-    PcWienerClassMap, ReconFrame, RestorationSources, apply_loop_filters, apply_loop_restoration,
-    merge_tiles,
+    PcWienerClassMap, ReconFrame, RestorationSources, TileRecon, apply_loop_filters,
+    apply_loop_restoration, merge_tiles, recycle,
 };
 use crate::error::{Error, Result};
 use crate::frame::{ByDepth, MixedDepths, by_depth, depth_methods};
@@ -79,11 +81,11 @@ impl<'a> FilterFrames<'a> {
         seq: &'a SequenceHeader,
         recorder: &'a FilterRecorder,
         source: &'a Source,
-        (core, tiles): (&FrameHeaderCore, Vec<ReconFrame>),
+        (core, tiles): (&FrameHeaderCore, Vec<TileRecon>),
     ) -> Result<Self> {
         Ok(match source {
             Source::Eight(source) => {
-                let tiles = tiles.into_iter().map(ReconFrame::eight);
+                let tiles = tiles.into_iter().map(TileRecon::eight);
                 Self::Eight(Frames::new(
                     (seq, recorder),
                     source,
@@ -91,7 +93,7 @@ impl<'a> FilterFrames<'a> {
                 )?)
             }
             Source::Ten(source) => {
-                let tiles = tiles.into_iter().map(ReconFrame::ten);
+                let tiles = tiles.into_iter().map(TileRecon::ten);
                 Self::Ten(Frames::new(
                     (seq, recorder),
                     source,
@@ -119,23 +121,24 @@ impl<'a> FilterFrames<'a> {
     }
 
     /// Runs the filters of the frame `core` on the frame `from` left. Returns
-    /// the squared error of the result as [`Frames::sse`], and the result.
+    /// the squared error of the result as [`Frames::sse`], and the result if
+    /// `keep`.
     pub(super) fn trial(
         &self,
         from: Stage,
         core: &FrameHeaderCore,
         choices: Choices<'_>,
         lr_on: &[(LrUnit, LrUnitType)],
-        regions: &[Region],
-    ) -> Result<(Vec<u64>, ReconFrame)> {
+        measure: (&[Region], bool),
+    ) -> Result<(Vec<u64>, Option<ReconFrame>)> {
         Ok(match self {
             Self::Eight(frames) => {
-                let (sse, frame) = frames.trial(from, core, choices, lr_on, regions)?;
-                (sse, ReconFrame::Eight(frame))
+                let (sse, frame) = frames.trial(from, core, choices, lr_on, measure)?;
+                (sse, frame.map(ReconFrame::Eight))
             }
             Self::Ten(frames) => {
-                let (sse, frame) = frames.trial(from, core, choices, lr_on, regions)?;
-                (sse, ReconFrame::Ten(frame))
+                let (sse, frame) = frames.trial(from, core, choices, lr_on, measure)?;
+                (sse, frame.map(ReconFrame::Ten))
             }
         })
     }
@@ -193,13 +196,10 @@ impl<'a, T: ReconSample> Frames<'a, T> {
     fn new(
         (seq, recorder): (&'a SequenceHeader, &'a FilterRecorder),
         source: &'a PaddedSource<T>,
-        (core, tiles): (&FrameHeaderCore, Option<Vec<DecodedFrame<T>>>),
+        (core, tiles): (&FrameHeaderCore, Option<Vec<CurrentFrameWorkspace<T>>>),
     ) -> Result<Self> {
         let tiles = tiles.ok_or(MixedDepths).map_err(coding("tile merge"))?;
-        let recon = match <[_; 1]>::try_from(tiles) {
-            Ok([recon]) => recon,
-            Err(tiles) => merge_tiles(core, &tiles).map_err(coding("tile merge"))?,
-        };
+        let recon = merge_tiles(core, tiles).map_err(coding("tile merge"))?;
         let source = source.views();
         let shown = PLANE_IDS.map(|id| recon.plane(id).map(Plane::visible_size));
         if source.map(|plane| plane.map(|plane| plane.visible_size())) != shown {
@@ -242,13 +242,25 @@ impl<T: CodecSample> Frames<'_, T> {
 
     /// Drops the frames of the stages after `stage`.
     fn drop_after(&mut self, stage: Stage) {
-        self.kept[stage as usize..].fill_with(|| None);
+        for frame in self.kept[stage as usize..]
+            .iter_mut()
+            .filter_map(Option::take)
+        {
+            recycle(frame, &self.recorder.pool);
+        }
     }
 
-    /// The frame `stage` left, without the others.
+    /// The frame `stage` left. The others give their storage back.
     fn into_frame(self, stage: Stage) -> DecodedFrame<T> {
-        let kept = self.kept.into_iter().take(stage as usize).flatten();
-        kept.last().unwrap_or(self.recon)
+        let mut left = self.recon;
+        for (after, frame) in self.kept.into_iter().enumerate() {
+            let Some(mut spare) = frame else { continue };
+            if after < stage as usize {
+                core::mem::swap(&mut left, &mut spare);
+            }
+            recycle(spare, &self.recorder.pool);
+        }
+        left
     }
 
     /// The squared error of the frame `stage` left over the visible part of
@@ -258,17 +270,23 @@ impl<T: CodecSample> Frames<'_, T> {
     }
 
     /// Runs the filters of the frame `core` on the frame `from` left. Returns
-    /// the squared error of the result as [`Self::sse`], and the result.
+    /// the squared error of the result as [`Self::sse`], and the result if
+    /// `keep`.
     fn trial(
         &self,
         from: Stage,
         core: &FrameHeaderCore,
         choices: Choices<'_>,
         lr_on: &[(LrUnit, LrUnitType)],
-        regions: &[Region],
-    ) -> Result<(Vec<u64>, DecodedFrame<T>)> {
+        (regions, keep): (&[Region], bool),
+    ) -> Result<(Vec<u64>, Option<DecodedFrame<T>>)> {
         let frame = self.run(from, core, choices, lr_on)?;
-        Ok((self.measure(&frame, regions), frame))
+        let sse = self.measure(&frame, regions);
+        if keep {
+            return Ok((sse, Some(frame)));
+        }
+        recycle(frame, &self.recorder.pool);
+        Ok((sse, None))
     }
 
     /// Runs the filters of the frame `core` on the frame `from` left, and

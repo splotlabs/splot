@@ -288,7 +288,6 @@ mod tests {
             )
             .unwrap()
             .finish()
-            .unwrap()
             .1;
             let key_frame = by_depth!(map sample_type(bit_depth), () => {
                 patterned_frame(320, 200, bit_depth, pixel_format)

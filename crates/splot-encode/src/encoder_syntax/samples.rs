@@ -50,8 +50,8 @@ use splot_decode::codec_shared::tile_payload::{
 #[cfg(test)]
 use splot_recon::PlaneId;
 use splot_recon::{
-    BitDepth, CurrentFrameWorkspace, DecodedFrame, DecodedFrameInfo, OutputIndex, PixelFormat,
-    PlaneRect, PlaneSize, ReconSample,
+    BitDepth, CurrentFrameWorkspace, DecodedFrame, DecodedFrameInfo, FramePlaneSamples,
+    OutputIndex, PixelFormat, PlanePool, PlaneRect, PlaneSize, ReconSample,
 };
 
 use super::intra::plane_id;
@@ -73,6 +73,8 @@ type Size = (usize, usize);
 
 /// A whole reconstructed frame in the sample type of the video.
 pub(crate) type ReconFrame = ByDepth<DecodedFrame<u8>, DecodedFrame<u16>>;
+/// The reconstruction of one tile in the storage of its frame.
+pub(crate) type TileRecon = ByDepth<CurrentFrameWorkspace<u8>, CurrentFrameWorkspace<u16>>;
 /// The samples of one tile in the sample type of the video.
 pub(crate) type Samples = ByDepth<TileSamples<u8>, TileSamples<u16>>;
 
@@ -90,9 +92,9 @@ impl Samples {
         Ok(())
     }
 
-    /// The reconstruction as a decoded frame.
-    pub(super) fn freeze(self) -> Result<ReconFrame> {
-        Ok(by_depth!(map self, tile => tile.freeze()?))
+    /// The reconstruction without the scratch buffers.
+    pub(super) fn into_recon(self) -> TileRecon {
+        by_depth!(map self, tile => tile.workspace)
     }
 
     depth_methods! {
@@ -237,12 +239,12 @@ impl<T: ReconSample> TileSamples<T> {
     /// `MiCols * 4 x MiRows * 4` storage that predicts from `references`,
     /// without a source.
     pub(super) fn new(
-        (width, height): (usize, usize),
-        chroma: ChromaFormatIdc,
-        bit_depth: BitDepth,
+        ((width, height), chroma, bit_depth): ((usize, usize), ChromaFormatIdc, BitDepth),
         backend: SimdBackend,
         references: Arc<InterReferenceState<T>>,
+        pool: &Arc<PlanePool>,
     ) -> Result<Self> {
+        let mut spare = FramePlaneSamples::default().with_pool(Some(pool));
         let storage = (width.next_multiple_of(8), height.next_multiple_of(8));
         let workspace = PlaneSize::new(width, height)
             .and_then(|size| {
@@ -255,7 +257,7 @@ impl<T: ReconSample> TileSamples<T> {
                 )
             })
             .and_then(|info| info.with_storage_luma_size(PlaneSize::new(storage.0, storage.1)?))
-            .and_then(|info| CurrentFrameWorkspace::new(info, T::default()))
+            .and_then(|info| CurrentFrameWorkspace::new_recycled_for_frame(info, &mut spare, true))
             .map_err(rule("frame workspace"))?;
         Ok(Self {
             workspace,
@@ -268,10 +270,6 @@ impl<T: ReconSample> TileSamples<T> {
             compound: compound::CompoundScratch::default(),
             source: None,
         })
-    }
-
-    fn freeze(self) -> Result<DecodedFrame<T>> {
-        self.workspace.freeze(self.backend).map_err(rule("frame"))
     }
 
     fn set_source(&mut self, source: Arc<PaddedSource<T>>) {
@@ -543,7 +541,7 @@ mod tests {
     pub(super) fn tile(size: Size, chroma: ChromaFormatIdc, bit_depth: BitDepth) -> Samples {
         let backend = crate::test_simd_backend();
         by_depth!(map sample_type(bit_depth), () => {
-            TileSamples::new(size, chroma, bit_depth, backend, no_references()).unwrap()
+            TileSamples::new((size, chroma, bit_depth), backend, no_references(), &Arc::default()).unwrap()
         })
     }
 

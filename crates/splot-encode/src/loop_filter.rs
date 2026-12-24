@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 
 use crate::encoder_syntax::{
     EncoderReferences, FilterRecorder, FrameStart, GdfFlags, IntraTileSyntax, LeafBlock, Palette,
-    ReconFrame, Samples, TileEnd, TransformBlock, cdef_unit_grid,
+    ReconFrame, Samples, TileEnd, TileRecon, TransformBlock, cdef_unit_grid,
 };
 use crate::headers::FrameFilterParams;
 use splot_core::headers::frame::{
@@ -417,7 +417,7 @@ impl ResidualCoder for Replay {
 /// One tile coded by its own writer.
 pub(crate) struct CodedTile {
     bytes: Vec<u8>,
-    recon: ReconFrame,
+    recon: TileRecon,
     cdfs: TileEnd,
     recorder: FilterRecorder,
     decisions: FrameDecisions,
@@ -483,7 +483,7 @@ impl CodedTile {
 struct MergedTiles {
     bytes: Vec<Vec<u8>>,
     cdfs: Vec<TileEnd>,
-    recons: Vec<ReconFrame>,
+    recons: Vec<TileRecon>,
     recorder: FilterRecorder,
     decisions: Vec<FrameDecisions>,
 }
@@ -558,9 +558,10 @@ pub(crate) fn finish_frame(
         bytes,
         cdfs,
         recons,
-        recorder,
+        mut recorder,
         decisions,
     } = MergedTiles::new(pass.tiles)?;
+    recorder.pool = std::sync::Arc::clone(refs.pool(0));
     let frames = FilterFrames::new(seq, &recorder, source, (&pass.core, recons))?;
     let qindex = pass
         .core
@@ -918,8 +919,10 @@ impl Search<'_> {
             .collect();
         let trial = self
             .frames
-            .trial(Stage::Recon, core, choices, &lr_on, &[])?;
-        Ok(trial.1)
+            .trial(Stage::Recon, core, choices, &lr_on, (&[], true))?;
+        trial.1.ok_or(Error::Unsupported {
+            what: "a filter trial without its frame",
+        })
     }
 
     fn header(&self, params: &FrameFilterParams) -> Result<FrameHeaderCore> {
@@ -980,7 +983,7 @@ impl Search<'_> {
             let choices = (&self.cdef_zeros[..], &[][..], None);
             let trial = self
                 .frames
-                .trial(Stage::Recon, &core, choices, &[], planes)?;
+                .trial(Stage::Recon, &core, choices, &[], (planes, false))?;
             Ok(trial.0)
         })
     }
@@ -1146,10 +1149,14 @@ impl Search<'_> {
             };
             let core = self.header(&params)?;
             let choices = (cdef_indices, &[][..], None);
-            let (sse, frame) = self
-                .frames
-                .trial(Stage::Deblocked, &core, choices, &[], regions)?;
-            Ok((per_unit(sse), keep_single.then_some((set, frame))))
+            let (sse, frame) = self.frames.trial(
+                Stage::Deblocked,
+                &core,
+                choices,
+                &[],
+                (regions, keep_single),
+            )?;
+            Ok((per_unit(sse), frame.map(|frame| (set, frame))))
         })?;
         let mut kept = None;
         let mut sse = Vec::with_capacity(results.len());

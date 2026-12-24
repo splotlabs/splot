@@ -20,7 +20,7 @@ use std::collections::BTreeMap;
 
 use super::*;
 use crate::encoder_syntax::{
-    FilterRecorder, RestorationSources, apply_loop_filters, apply_loop_restoration,
+    FilterRecorder, RestorationSources, apply_loop_filters, apply_loop_restoration, tile_count,
 };
 use crate::frame::{SourceFrame, by_depth, sample_type};
 use crate::padded_source::Source;
@@ -306,8 +306,8 @@ fn check_equations(case: &Case, (width, height): (usize, usize)) {
     });
     let units = Units::new(&seq, &core, by_depth!(&curr_frame, frame => frame.info())).unwrap();
     let recorder = FilterRecorder::new(&seq, &core).unwrap();
-    let mut frames =
-        FilterFrames::new(&seq, &recorder, &padded, (&core, vec![curr_frame])).unwrap();
+    let tiles = (0..tile_count(&core)).map(|_| curr_frame.tile()).collect();
+    let mut frames = FilterFrames::new(&seq, &recorder, &padded, (&core, tiles)).unwrap();
     frames.keep(Stage::Filtered, cdef_frame).unwrap();
     let input = (&frames, None);
     let mut by_unit: BTreeMap<(usize, usize, usize, usize), WienerStats> = BTreeMap::new();

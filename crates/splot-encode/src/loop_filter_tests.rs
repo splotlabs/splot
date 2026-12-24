@@ -370,7 +370,8 @@ fn ccso_classes_match_the_decoder_output(tiled: bool) {
         let source = SourceFrame::new(&config, 0, out.samples()).unwrap();
         let (width, height) = (config.width as usize, config.height as usize);
         let padded = Source::new(&source, config.chroma, width + 8, height + 8);
-        let frames = FilterFrames::new(&seq, &recorder, &padded, (&core, vec![recon])).unwrap();
+        let tiles = (0..tile_count(&core)).map(|_| recon.tile()).collect();
+        let frames = FilterFrames::new(&seq, &recorder, &padded, (&core, tiles)).unwrap();
         let input = CcsoInput {
             seq: &seq,
             core: &core,

@@ -27,7 +27,10 @@ use std::sync::Arc;
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::tile::MI_SIZE_LOG2;
-use splot_recon::{CurrentFrameWorkspace, DecodedFrame, PlaneId, PlaneRect, ReconSample};
+use splot_recon::{
+    CurrentFrameWorkspace, DecodedFrame, FramePlaneSamples, FrameRef, PlaneId, PlanePool,
+    PlaneRect, ReconSample,
+};
 
 use super::{
     EncoderSyntaxError, FrameStart, GdfFlags, IntraTileSyntax, LeafBlock, PartitionNode, Result,
@@ -272,6 +275,8 @@ pub struct FilterRecorder {
     chroma_blocks: ChromaDeblockRecords,
     tx_skip: Vec<WienerNsLrTxSkipTransformRecord>,
     bru_modes: Vec<(usize, usize, u8)>,
+    /// The storage for the filtered frames.
+    pub(crate) pool: Arc<PlanePool>,
 }
 
 impl FilterRecorder {
@@ -298,6 +303,7 @@ impl FilterRecorder {
             chroma_blocks: ChromaDeblockRecords::new(),
             tx_skip: Vec::new(),
             bru_modes: Vec::new(),
+            pool: Arc::default(),
         })
     }
 
@@ -857,15 +863,19 @@ pub fn apply_loop_restoration<T: CodecSample>(
     .map_err(rule("loop restoration"))
 }
 
-/// A workspace with the samples of `frame`, and the backend that filled it.
+/// A workspace over storage from `pool` with the samples of `frame`, and the
+/// backend that filled it.
 pub(crate) fn frame_workspace<T: ReconSample>(
     frame: &DecodedFrame<T>,
+    pool: &Arc<PlanePool>,
 ) -> Result<(splot_core::simd::SimdBackend, CurrentFrameWorkspace<T>)> {
     let backend = crate::simd_backend().ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
+    let mut spare = FramePlaneSamples::default().with_pool(Some(pool));
     let mut workspace =
-        CurrentFrameWorkspace::new(frame.info(), T::default()).map_err(rule("workspace"))?;
+        CurrentFrameWorkspace::new_recycled_for_frame(frame.info(), &mut spare, true)
+            .map_err(rule("workspace"))?;
     let whole = (0, 0, usize::MAX, usize::MAX);
-    copy_luma_rect(backend, &mut workspace, frame, whole)?;
+    copy_luma_rect(backend, &mut workspace, &frame.as_frame_ref(), whole)?;
     Ok((backend, workspace))
 }
 
@@ -911,7 +921,7 @@ fn prepare_filter_sink<T: ReconSample>(
     let cdef_grid =
         splot_decode::codec_shared::filters::cdef::CdefUnitGrid::new(rows, cols, cdef_indices)
             .map_err(rule("cdef_idx grid"))?;
-    let (backend, workspace) = frame_workspace(frame)?;
+    let (backend, workspace) = frame_workspace(frame, &recorder.pool)?;
     let luma = frame.coded_luma_size();
     let bru_modes = if core
         .inter
@@ -1174,28 +1184,29 @@ impl PcWienerClassMap {
 }
 
 /// The reconstruction of the frame `core` whose tile `t` holds the samples of
-/// `tiles[t]`, each tile coded by its own facade.
+/// `tiles[t]`, each tile coded by its own facade. The first tile takes the
+/// samples of the others.
 ///
 /// # Errors
 /// Returns [`EncoderSyntaxError`] when the frame has another tile count or the
-/// frames differ in geometry.
+/// tiles differ in geometry.
 pub fn merge_tiles<T: ReconSample>(
     core: &FrameHeaderCore,
-    tiles: &[DecodedFrame<T>],
+    tiles: Vec<CurrentFrameWorkspace<T>>,
 ) -> Result<DecodedFrame<T>> {
-    let first = tiles
-        .first()
-        .filter(|_| tiles.len() == tile_count(core))
+    let count = tiles.len();
+    let mut tiles = tiles.into_iter();
+    let mut workspace = tiles
+        .next()
+        .filter(|_| count == tile_count(core))
         .ok_or(EncoderSyntaxError::Unsupported("one frame per tile"))?;
     let backend = crate::simd_backend().ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
-    let mut workspace =
-        CurrentFrameWorkspace::new(first.info(), T::default()).map_err(rule("workspace"))?;
-    for (tile, frame) in tiles.iter().enumerate() {
+    for (tile, other) in (1..).zip(tiles) {
         let (rows, cols) = tile_ranges(core, tile)?;
         copy_luma_rect(
             backend,
             &mut workspace,
-            frame,
+            &other.as_frame_ref().map_err(rule("tile"))?,
             (
                 cols.start * 4,
                 rows.start * 4,
@@ -1212,7 +1223,7 @@ pub fn merge_tiles<T: ReconSample>(
 fn copy_luma_rect<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     workspace: &mut CurrentFrameWorkspace<T>,
-    frame: &DecodedFrame<T>,
+    frame: &FrameRef<'_, T>,
     (x, y, width, height): (usize, usize, usize, usize),
 ) -> Result<()> {
     let format = frame.info().pixel_format();
