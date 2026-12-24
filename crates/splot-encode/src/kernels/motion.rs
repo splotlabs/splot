@@ -313,13 +313,17 @@ pub(crate) fn sad8x8<T: ReconSample, const N: usize>(
 ) -> [u32; N] {
     super::encode_simd!(simd => {
         if let (Some(a), Some(b)) = (T::u8_slice(source.0), T::u8_slice(reference.0)) {
-            let halves = |bytes: &[u8], stride: usize, x: usize| {
-                [0, 4].map(|y| bytes8x4(simd, &bytes[y * stride + x..], stride))
+            let rows = {
+                #[inline(always)]
+                |(bytes, stride): (&[u8], usize), y: usize, x: usize| {
+                    bytes8x4(simd, &bytes[y * stride + x..], stride)
+                }
             };
-            let source = halves(a, source.1, 0);
-            offsets.map(|offset| {
-                let moved = halves(b, reference.1, offset);
-                (byte_sad(simd, source[0], moved[0]) + byte_sad(simd, source[1], moved[1])).reduce_sum()
+            let (a, b) = ((a, source.1), (b, reference.1));
+            let (upper, lower) = (rows(a, 0, 0), rows(a, 4, 0));
+            offsets.map(|x| {
+                let sums = byte_sad(simd, upper, rows(b, 0, x));
+                (sums + byte_sad(simd, lower, rows(b, 4, x))).reduce_sum()
             })
         } else {
             row_sads(simd, |r| load8(simd, r), source, reference, (0, 0), offsets)

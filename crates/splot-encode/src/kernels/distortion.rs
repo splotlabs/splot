@@ -197,19 +197,22 @@ pub(super) fn packs<S: Simd, A: ReconSample, B: ReconSample>(
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
 pub(super) fn bytes8x4<S: Simd>(simd: S, samples: &[u8], stride: usize) -> u8x32<S> {
-    let rows = core::array::from_fn(
+    let row = {
         #[inline(always)]
-        |y| u64::from_le_bytes(samples[y * stride..].as_chunks().0[0]),
-    );
-    u64x4::load_array(simd, rows).bitcast()
+        |y: usize| u64::from_le_bytes(samples[y * stride..].as_chunks().0[0])
+    };
+    u64x4::load_array(simd, [row(0), row(1), row(2), row(3)]).bitcast()
 }
 
 /// Two rows of sixteen bytes.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
-fn bytes16x2<S: Simd>(simd: S, samples: &[u8], stride: usize) -> u8x32<S> {
-    let row = |y: usize| u8x16::load_array_ref(simd, &samples[y * stride..].as_chunks().0[0]);
-    row(0).combine(row(1))
+pub(super) fn bytes16x2<S: Simd>(simd: S, samples: &[u8], stride: usize) -> u8x32<S> {
+    let row = {
+        #[inline(always)]
+        |samples: &[u8]| u8x16::load_array_ref(simd, &samples.as_chunks().0[0])
+    };
+    row(samples).combine(row(&samples[stride..]))
 }
 
 /// Calls `visit` with the bytes of two blocks at least 8 wide, 32 at a time
@@ -223,8 +226,28 @@ fn byte_packs<S: Simd>(
     dims: BlockDims,
     mut visit: impl FnMut(u8x32<S>, u8x32<S>),
 ) {
-    let (width, height) = (dims.width(), dims.height());
-    match width {
+    let height = dims.height();
+    let mut wide = {
+        #[inline(always)]
+        |width: usize| {
+            row_groups::<_, _, 1>(
+                src,
+                pred,
+                (width, height),
+                #[inline(always)]
+                |a, b| {
+                    let packs = a[..width].as_chunks().0.iter();
+                    for (a, b) in packs.zip(b[..width].as_chunks().0) {
+                        visit(
+                            u8x32::load_array_ref(simd, a),
+                            u8x32::load_array_ref(simd, b),
+                        );
+                    }
+                },
+            );
+        }
+    };
+    match dims.width() {
         8 => row_groups::<_, _, 4>(
             src,
             pred,
@@ -239,21 +262,9 @@ fn byte_packs<S: Simd>(
             #[inline(always)]
             |a, b| visit(bytes16x2(simd, a, src.1), bytes16x2(simd, b, pred.1)),
         ),
-        _ => row_groups::<_, _, 1>(
-            src,
-            pred,
-            (width, height),
-            #[inline(always)]
-            |a, b| {
-                let packs = a[..width].as_chunks().0.iter();
-                for (a, b) in packs.zip(b[..width].as_chunks().0) {
-                    visit(
-                        u8x32::load_array_ref(simd, a),
-                        u8x32::load_array_ref(simd, b),
-                    );
-                }
-            },
-        ),
+        32 => wide(32),
+        64 => wide(64),
+        width => wide(width),
     }
 }
 
