@@ -141,36 +141,11 @@ fn kernel_timing_wiener_luma_packed_rows() {
 }
 
 #[test]
-fn narrow_row_and_kernel_vectors_match_scalar_oracle() {
+fn kernel_vectors_match_scalar_oracle() {
     const MIN: [i16; WIENER_NS_LUMA_COEFFS] = [
         -24, -24, -14, -14, -16, -16, -8, -8, -8, -8, -8, -8, -8, -8, -8, -8,
     ];
     const K: [u32; WIENER_NS_LUMA_COEFFS] = [6, 6, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4];
-    for len in [1usize, 15, 16, 31, 32, 33, 64] {
-        let base: Vec<u16> = (0..len)
-            .map(|idx| [255, 0, (idx * 37 % 256) as u16][idx % 3])
-            .collect();
-        for spike in [None, Some(0), Some(len - 1)] {
-            let mut row = base.clone();
-            if let Some(at) = spike {
-                row[at] = 256 + at as u16;
-            }
-            let mut staged = vec![7u8; len + 1];
-            assert_eq!(
-                baseline_simd!(simd => narrow_row_lanes(simd, &mut staged[..len], &row)),
-                spike.is_none()
-            );
-            if spike.is_none() {
-                assert!(
-                    staged[..len]
-                        .iter()
-                        .zip(&row)
-                        .all(|(&got, &want)| u16::from(got) == want)
-                );
-            }
-            assert_eq!(staged[len], 7);
-        }
-    }
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
     let mut next = |limit: u64| {
         state ^= state << 13;

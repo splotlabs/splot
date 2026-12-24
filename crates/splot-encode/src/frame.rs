@@ -21,12 +21,34 @@ pub enum SourcePlanes<'a> {
     Ten([(&'a [u16], usize); 3]),
 }
 
-/// The owned samples of [`SourcePlanes`], each plane packed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum PlaneStorage {
-    Eight([Vec<u8>; 3]),
-    Ten([Vec<u16>; 3]),
+/// The owner of samples in the type of the video: `u8` for 8 bits, `u16` for
+/// 10 bits. All frames of one encoder have one bit depth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ByDepth<E, T> {
+    Eight(E),
+    Ten(T),
 }
+
+/// Evaluates one expression on what a [`ByDepth`] holds. After `map`, the
+/// result is a [`ByDepth`] of the two values.
+macro_rules! by_depth {
+    (map $owner:expr, $name:ident => $value:expr) => {
+        match $owner {
+            $crate::frame::ByDepth::Eight($name) => $crate::frame::ByDepth::Eight($value),
+            $crate::frame::ByDepth::Ten($name) => $crate::frame::ByDepth::Ten($value),
+        }
+    };
+    ($owner:expr, $name:pat => $value:expr) => {
+        match $owner {
+            $crate::frame::ByDepth::Eight($name) => $value,
+            $crate::frame::ByDepth::Ten($name) => $value,
+        }
+    };
+}
+pub(crate) use by_depth;
+
+/// The owned samples of [`SourcePlanes`], each plane packed.
+pub(crate) type PlaneStorage = ByDepth<[Vec<u8>; 3], [Vec<u16>; 3]>;
 
 /// One input frame. Its plane sizes and bit depth come from the [`Config`] it was
 /// built for, and every sample is in range for that bit depth.

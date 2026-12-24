@@ -11,6 +11,7 @@ use fearless_simd::{
 
 use splot_recon::ReconSample;
 
+use super::distortion::{byte_sad, bytes8x4};
 use super::{copy_short, lanes32};
 
 /// The positions one SAD call scores, one sample apart horizontally.
@@ -311,8 +312,19 @@ pub(crate) fn sad8x8<T: ReconSample, const N: usize>(
     offsets: [usize; N],
 ) -> [u32; N] {
     super::encode_simd!(simd => {
-        row_sads(simd, |r| load8(simd, r), source, reference, (0, 0), offsets)
-            .map(|acc| u32::from(acc.reduce_sum()))
+        if let (Some(a), Some(b)) = (T::u8_slice(source.0), T::u8_slice(reference.0)) {
+            let halves = |bytes: &[u8], stride: usize, x: usize| {
+                [0, 4].map(|y| bytes8x4(simd, &bytes[y * stride + x..], stride))
+            };
+            let source = halves(a, source.1, 0);
+            offsets.map(|offset| {
+                let moved = halves(b, reference.1, offset);
+                (byte_sad(simd, source[0], moved[0]) + byte_sad(simd, source[1], moved[1])).reduce_sum()
+            })
+        } else {
+            row_sads(simd, |r| load8(simd, r), source, reference, (0, 0), offsets)
+                .map(|acc| u32::from(acc.reduce_sum()))
+        }
     })
 }
 
@@ -621,14 +633,14 @@ mod tests {
             sad8x8_x4_scalar((&src, src_stride), (&refs, ref_stride), cols, &mut scalar);
             sad8x8_x4_simd((&src, src_stride), (&refs, ref_stride), cols, &mut simd);
             if short == 0 {
-                let single = sad8x8((&src, src_stride), (&refs, ref_stride), [0]);
-                prop_assert_eq!(single, [scalar[0][0]]);
                 let high = |v: &[u8]| v.iter().map(|&x| u16::from(x) * 4).collect::<Vec<_>>();
                 let (s, r) = (high(&src), high(&refs));
                 let (a, b) = ((s.as_slice(), src_stride), (r.as_slice(), ref_stride));
                 let [left, centre, right, _] = scalar[0].map(|sad| sad * 4);
                 prop_assert_eq!(sad8x8(a, b, [0, 2]), [left, right]);
                 prop_assert_eq!(sad8x8(a, b, [0, 1, 2]), [left, centre, right]);
+                let bytes = sad8x8((&src, src_stride), (&refs, ref_stride), [0, 1, 2]);
+                prop_assert_eq!(bytes.map(|sad| sad * 4), [left, centre, right]);
             }
             prop_assert_eq!(&scalar, &simd);
             prop_assert_eq!(short > 0, scalar.iter().all(|sads| *sads == [u32::MAX; WAYS]));

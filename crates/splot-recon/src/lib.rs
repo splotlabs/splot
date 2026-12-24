@@ -155,7 +155,7 @@ mod reference;
 #[cfg(test)]
 mod restoration_test_pattern;
 mod sample_range;
-pub use sample_range::{CheckedRows, SummedSample, sum_samples_with};
+pub use sample_range::{CheckedRows, SummedSample, convert_samples_with, sum_samples_with};
 mod secondary_transform;
 mod subpel_mc;
 mod transform_params;

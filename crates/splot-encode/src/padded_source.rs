@@ -5,17 +5,21 @@
 //! motion search, and palette search.
 
 use crate::encoder_syntax::{IntraTileSyntax, TransformBlock};
-use crate::frame::{SourceFrame, SourcePlanes};
+use crate::frame::{ByDepth, SourceFrame, SourcePlanes};
 use crate::hme::Plane;
 use crate::kernels::{BlockDims, kernels};
 use crate::tile_writer::TileWriterError;
 use splot_recon::{PixelFormat, PlaneSize, PlaneSlice, ReconSample};
 use std::sync::Arc;
 
+/// A shared luma plane in the sample type of the video.
+pub(crate) type LumaPlane = ByDepth<Arc<Plane<u8>>, Arc<Plane<u16>>>;
+
 /// Source planes extended by edge replication to cover every coded block;
 /// the chroma planes of a monochrome source stay empty.
 pub(crate) struct PaddedSource {
     planes: [Arc<Plane<u16>>; 3],
+    luma: LumaPlane,
     visible: [Option<PlaneSize>; 3],
     subsampling: (u8, u8),
 }
@@ -46,11 +50,21 @@ impl PaddedSource {
         let (sub_x, sub_y) = (format.subsampling_x(), format.subsampling_y());
         let chroma = (width.div_ceil(1 << sub_x), height.div_ceil(1 << sub_y));
         let extents = [(width, height), chroma, chroma];
+        let (planes, luma) = match source.planes() {
+            SourcePlanes::Eight(planes) => {
+                let views = source.views(planes);
+                let luma = Arc::new(extended(views[0], extents[0], |sample| sample));
+                (padded(views, extents), ByDepth::Eight(luma))
+            }
+            SourcePlanes::Ten(planes) => {
+                let planes = padded(source.views(planes), extents);
+                let luma = Arc::clone(&planes[0]);
+                (planes, ByDepth::Ten(luma))
+            }
+        };
         Self {
-            planes: match source.planes() {
-                SourcePlanes::Eight(planes) => padded(source.views(planes), extents),
-                SourcePlanes::Ten(planes) => padded(source.views(planes), extents),
-            },
+            planes,
+            luma,
             visible: core::array::from_fn(|p| sizes.get(p).copied()),
             subsampling: (sub_x, sub_y),
         }
@@ -81,8 +95,18 @@ impl PaddedSource {
         (y.samples(), y.stride, y.width, y.height)
     }
 
-    pub(crate) fn shared_luma(&self) -> Arc<Plane<u16>> {
-        Arc::clone(&self.planes[0])
+    /// The source of the same samples whose shared luma has `u16` samples.
+    #[cfg(test)]
+    pub(crate) fn with_words(self: Arc<Self>) -> Self {
+        let words = Arc::clone(&self.planes[0]);
+        let mut source = Arc::into_inner(self).unwrap();
+        source.luma = ByDepth::Ten(words);
+        source
+    }
+
+    /// The padded luma plane.
+    pub(crate) fn shared_luma(&self) -> LumaPlane {
+        self.luma.clone()
     }
 
     /// The source samples at the top-left of `tx` and their stride.
@@ -118,19 +142,26 @@ fn padded<T: ReconSample>(
     views: [Option<PlaneSlice<'_, T>>; 3],
     extents: [(usize, usize); 3],
 ) -> [Arc<Plane<u16>>; 3] {
-    core::array::from_fn(|plane| {
-        let Some(view) = views[plane] else {
-            return Arc::new(Plane::packed(Vec::new(), 0, 0));
-        };
-        let (width, height) = extents[plane];
-        let mut out = Vec::with_capacity(width * height);
-        for y in 0..height {
-            let row = view.row(y);
-            out.extend(row.iter().map(|sample| sample.to_u16()));
-            out.resize(out.len() + width - row.len(), row[row.len() - 1].to_u16());
-        }
-        Arc::new(Plane::packed(out, width, height))
-    })
+    core::array::from_fn(|p| Arc::new(extended(views[p], extents[p], T::to_u16)))
+}
+
+/// `view` extended by edge replication to `width x height` samples; an empty
+/// plane without a view.
+fn extended<T: ReconSample, O: ReconSample>(
+    view: Option<PlaneSlice<'_, T>>,
+    (width, height): (usize, usize),
+    convert: impl Fn(T) -> O,
+) -> Plane<O> {
+    let Some(view) = view else {
+        return Plane::packed(Vec::new(), 0, 0);
+    };
+    let mut out = Vec::with_capacity(width * height);
+    for y in 0..height {
+        let row = view.row(y);
+        out.extend(row.iter().map(|&sample| convert(sample)));
+        out.resize(out.len() + width - row.len(), convert(row[row.len() - 1]));
+    }
+    Plane::packed(out, width, height)
 }
 
 /// The AC-energy loss of the strided `recon` against the strided `source`,

@@ -13,7 +13,9 @@ use splot_recon::{InverseTransform1dType, InverseTransform2dDim};
 
 use super::partition::FastSplitMask;
 use super::*;
+use crate::frame::{ByDepth, by_depth};
 use crate::kernels::{BlockDims, ForwardTransform2d, Quantizer, limited_energy};
+use crate::motion_search::SearchSamples;
 use crate::palette::PaletteSearch;
 
 /// The price of a coded coefficient in 1/256 bit: 1200 of rate and 185 of
@@ -177,7 +179,7 @@ impl<'a> Pass<'a> {
     pub(super) fn residual_cost(
         &mut self,
         (x, y, w, h): (usize, usize, usize, usize),
-        prediction: Option<(&[u16], usize)>,
+        prediction: Option<SearchSamples<'_>>,
         price: impl Fn(&[i32], (u32, u32)) -> [f32; 2],
     ) -> core::result::Result<f32, TileWriterError> {
         let dims = BlockDims::new(w, h).map_err(kernel)?;
@@ -192,11 +194,11 @@ impl<'a> Pass<'a> {
             ..
         } = &mut *self.buffers;
         let mut sad = u32::MAX;
-        let (prediction, pred_stride) = prediction.unwrap_or_else(|| {
+        let prediction = prediction.unwrap_or_else(|| {
             let samples = (luma, stride, self.mid_sample);
             let prediction;
             (sad, prediction) = predict_from_source(samples, (x, y, w, h), dims, predictions);
-            (prediction, w)
+            ByDepth::Ten((prediction, w))
         });
         if sad == 0 {
             return Ok(0.0);
@@ -206,7 +208,9 @@ impl<'a> Pass<'a> {
             .as_ref()
             .ok_or(TileWriterError::Shape("first pass block"))?;
         let residual = &mut residual[..w * h];
-        kernels().residual(source, stride, prediction, pred_stride, dims, residual);
+        by_depth!(prediction, (prediction, pred_stride) => {
+            kernels().residual(source, stride, prediction, pred_stride, dims, residual);
+        });
         let coeffs = &mut coeffs[..transform.coeff_width() * transform.coeff_height()];
         transform
             .forward_fast_dct_in(residual, coeffs, Some(scratch))
@@ -214,7 +218,9 @@ impl<'a> Pass<'a> {
 
         let [mut cost, coded] = price(coeffs, (log2_w, log2_h));
         if w.max(h) == MAX_SIDE {
-            let sse = kernels().sse(source, stride, prediction, pred_stride, dims);
+            let sse = by_depth!(prediction, (prediction, pred_stride) => {
+                kernels().sse(source, stride, prediction, pred_stride, dims)
+            });
             cost += (sse as f32 * sample_unit(self.lambda) - coded).max(0.0);
         }
         Ok(cost)

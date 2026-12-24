@@ -12,6 +12,7 @@ use super::first_pass::{
 use super::*;
 use crate::encoder_syntax::PALETTE_COLORS;
 use crate::intrabc::BvSearch;
+use crate::motion_search::SearchSamples;
 use crate::padded_source::PaddedSource;
 use crate::palette::nearest;
 
@@ -348,7 +349,11 @@ impl Search<'_> {
     /// whether the transform against `prediction` keeps nothing of it: then
     /// smaller blocks have little to add. A whole superblock must also be cheap,
     /// because its transform can drop a small area of new text.
-    fn residual(&mut self, rect: Rect, prediction: Option<(&[u16], usize)>) -> Costed<(f32, bool)> {
+    fn residual(
+        &mut self,
+        rect: Rect,
+        prediction: Option<SearchSamples<'_>>,
+    ) -> Costed<(f32, bool)> {
         let (lambda, levels) = (self.pass.lambda, self.levels);
         let price = |coeffs: &[i32], size| levels.sums(coeffs, coefficient_unit(lambda, size));
         let cost = self.pass.residual_cost(rect, prediction, price)?;
