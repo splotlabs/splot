@@ -701,7 +701,7 @@ fn cctx_rd_over_every_rotation_decodes_to_the_encoder_recon_on_any_thread_count(
 fn cfl_zero_alpha_streams_decode_to_the_encoder_recon_on_any_thread_count() {
     let (mut differs, mut total) = (false, 0);
     for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
-        let mut config = config(48, 32, bit_depth, 6, 60);
+        let mut config = config(48, 32, bit_depth, 6, 80);
         config.keyint = core::num::NonZeroU32::new(3).unwrap();
         let stream = |zero: bool, threads: usize| -> (Vec<u8>, Vec<u8>) {
             let params: &'static PresetParams = Box::leak(Box::new(PresetParams {
@@ -715,7 +715,7 @@ fn cfl_zero_alpha_streams_decode_to_the_encoder_recon_on_any_thread_count() {
                 .map(|index| {
                     let plan = crate::gop::plan(index, config.keyint);
                     coder
-                        .encode_frame(&synthetic_frame(&config, 90 + index as u32), &plan, 60)
+                        .encode_frame(&synthetic_frame(&config, 90 + index as u32), &plan, 80)
                         .unwrap()
                 })
                 .collect();
@@ -867,8 +867,9 @@ fn dip_trials_streams_decode_to_the_encoder_recon_on_any_thread_count() {
 }
 
 /// The FNV-1a hash of the 8-bit `dip` stream of one trial, recorded with the
-/// quadrants that both binary partition paths share.
-const DIP_ONE_TRIAL_GOLDEN: u64 = 17_176_758_184_922_839_937;
+/// quadrants that both binary partition paths share and again for the TCQ
+/// multiplier.
+const DIP_ONE_TRIAL_GOLDEN: u64 = 15_145_251_794_607_576_109;
 
 /// TCQ off codes no TCQ syntax; p0 to p7 turn TCQ on in key and base frames
 /// only, p8 to p10 in no frame.

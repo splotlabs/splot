@@ -468,7 +468,7 @@ fn write_fast_node<S: crate::symbol_encoder::SymbolSink>(
         let leaf = walk.syntax.leaf(node)?;
         let is_screen =
             state.inputs.preset.palette || state.inputs.preset.fsc || state.coder.intrabc.is_some();
-        let mut screen_buf = ([LeafChoice::DC; 3], 0usize);
+        let mut screen_cands = Vec::new();
         let (mut choice, _) = choose_leaf_candidates(
             walk.syntax,
             state.coder,
@@ -476,18 +476,10 @@ fn write_fast_node<S: crate::symbol_encoder::SymbolSink>(
             state.inputs,
             &leaf,
             state.samples,
-            (state.inputs.level >= 2 && is_screen && !is_chroma_sdp).then_some(&mut screen_buf),
+            (state.inputs.level >= 2 && is_screen && !is_chroma_sdp).then_some(&mut screen_cands),
         )?;
-        let (screen_cands, screen_len) = screen_buf;
-        if screen_len >= 2 {
-            choice = pick_screen_leaf_rd(
-                walk.syntax,
-                state,
-                node,
-                &leaf,
-                &screen_cands[..screen_len],
-                choice,
-            )?;
+        if screen_cands.len() >= 2 {
+            choice = pick_screen_leaf_rd(walk.syntax, state, node, &leaf, &screen_cands, choice)?;
         }
         let (lw, lh) = leaf.dimensions()?;
         if !is_chroma_sdp
@@ -720,7 +712,7 @@ fn choose_leaf_candidates(
     inputs: &FastMdInputs<'_>,
     leaf: &LeafBlock,
     samples: &mut Vec<u16>,
-    screen_cands: Option<&mut ([LeafChoice; 3], usize)>,
+    screen_cands: Option<&mut Vec<LeafChoice>>,
 ) -> crate::tile_writer::Result<(LeafChoice, RdCost)> {
     let (w, h) = leaf.dimensions()?;
     let rect = (leaf.col4() * 4, leaf.row4() * 4, w, h);
@@ -761,7 +753,7 @@ fn choose_inter_leaf(
     rect: (usize, usize, usize, usize),
     motion: &MotionSearch,
     samples: &mut Vec<u16>,
-    mut screen_cands: Option<&mut ([LeafChoice; 3], usize)>,
+    mut screen_cands: Option<&mut Vec<LeafChoice>>,
 ) -> crate::tile_writer::Result<(LeafChoice, RdCost)> {
     type FastInterCandidate = (u64, u64, u32, LeafChoice);
     let screen_tools = inputs.preset.palette || inputs.preset.fsc || coder.intrabc.is_some();
@@ -1017,29 +1009,15 @@ fn choose_inter_leaf(
         }
     }
 
-    let max_extra_refs = {
-        let q_noise = u64::from(coder.qindex / 64);
-        let keep_thresh = area.saturating_mul(if is_base {
-            if has_future { 2 } else { 3 }
-        } else if screen_tools && coder.qindex >= 144 {
-            8
-        } else {
-            4
-        });
-        if !is_base
-            && ((screen_tools
-                && best.is_some_and(|(_, dist, ..)| dist <= area.saturating_mul(5 + q_noise)))
-                || (!screen_tools
-                    && best.is_some_and(|(_, dist, ..)| dist <= area.saturating_mul(4))))
-        {
-            1
-        } else if best.is_none_or(|(_, dist, ..)| dist > keep_thresh) {
-            3
-        } else if !screen_tools {
-            2
-        } else {
-            1
-        }
+    let (close, close_refs) = match (screen_tools, is_base) {
+        (true, _) => (1, 1),
+        (false, false) => (4, 1),
+        (false, true) => (if has_future { 2 } else { 3 }, 2),
+    };
+    let max_extra_refs = if best.is_none_or(|(_, d, ..)| d > area.saturating_mul(close)) {
+        3
+    } else {
+        close_refs
     };
     for ref_frame in 1..ref_count.min(max_extra_refs) {
         if bru_ref == Some(ref_frame) {
@@ -1068,9 +1046,14 @@ fn choose_inter_leaf(
             }
         }
         if (has_future || (is_base && inputs.far_references))
-            && ref_frame == 1
-            && !screen_tools
-            && best.is_none_or(|(_, d, ..)| d > area.saturating_mul(if is_base { 5 } else { 6 }))
+            && (ref_frame == 1 || screen_tools)
+            && best.is_none_or(|(_, d, ..)| {
+                d > area.saturating_mul(match (screen_tools, is_base) {
+                    (true, _) => 1,
+                    (false, true) => 5,
+                    (false, false) => 6,
+                })
+            })
         {
             let mut seeds = [MotionVector::default(); 6];
             let mut seed_len = 0usize;
@@ -1228,11 +1211,10 @@ fn choose_inter_leaf(
     } else {
         7
     });
-    if let Some((buf, len)) = screen_cands.as_deref_mut()
+    if let Some(cands) = screen_cands.as_deref_mut()
         && let Some((_, _, _, inter_choice)) = best
     {
-        buf[*len] = inter_choice;
-        *len += 1;
+        cands.push(inter_choice);
     }
 
     if (screen_tools || coder.qindex < 160)
@@ -1245,12 +1227,10 @@ fn choose_inter_leaf(
             best.map_or(u64::MAX, |(_, d, ..)| d),
         )
     {
-        if let Some((buf, len)) = screen_cands
-            && *len < buf.len()
+        if let Some(cands) = screen_cands.as_deref_mut()
             && best.is_none_or(|(_, d, ..)| ibc_sse <= d.saturating_mul(2).saturating_add(area))
         {
-            buf[*len] = ibc_choice;
-            *len += 1;
+            cands.push(ibc_choice);
         }
         if ibc_sse == 0
             || (screen_cands.is_none()
@@ -1292,15 +1272,13 @@ fn choose_inter_leaf(
             intra_choice.modes.uv_mode =
                 best_chroma_mode(syntax, coder, leaf, intra_choice.modes, true)?;
         }
-        if let Some((buf, len)) = screen_cands
-            && *len < buf.len()
+        if let Some(cands) = screen_cands
             && (intra_choice.modes.palette.is_some()
                 || best.is_none_or(|(_, d, ..)| {
                     intra_satd <= d.saturating_mul(2).saturating_add(area)
                 }))
         {
-            buf[*len] = intra_choice;
-            *len += 1;
+            cands.push(intra_choice);
         }
         let intra_rate_sad = rate_scale * motion.bits_cost(Bits::whole(6));
         let intra_total = intra_satd.saturating_add(intra_rate_sad);

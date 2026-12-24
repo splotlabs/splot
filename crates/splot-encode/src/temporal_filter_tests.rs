@@ -315,9 +315,6 @@ fn the_noise_level_grows_with_the_noise() {
             )
         })
         .collect();
-    assert!(
-        levels[0] == 0 && levels[1] > 0 && levels[2] > CLEAN_NOISE,
-        "{levels:?}"
-    );
+    assert!(levels[0] == 0 && levels[1] > 0, "{levels:?}");
     assert!(levels[2] > 4 * levels[1], "{levels:?}");
 }

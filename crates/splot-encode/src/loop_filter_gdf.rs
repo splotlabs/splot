@@ -11,19 +11,16 @@
 //! exact squared error of each unit at all four scales. The flags then
 //! follow by RD.
 
-use crate::encoder_syntax::{GdfBlockMap, GdfFlags, GdfGrid, LrUnit, LrUnitType, tile_count};
+use crate::encoder_syntax::{GdfBlockMap, GdfFlags, GdfGrid, tile_count};
 use crate::headers::{FrameFilterParams, FrameGdf};
 use crate::symbol_encoder::adapt_cdf_u16;
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::symbol::Symbol;
-#[cfg(test)]
-use splot_recon::DecodedFrameInfo;
 
 use super::ccso::rd;
 #[cfg(test)]
-use super::samples::Region;
-use super::samples::Stage;
-use super::{FilterSyntax, Search, coding};
+use super::samples::{PLANES, Stage};
+use super::{Search, coding};
 use crate::error::{Error, Result};
 use crate::intra_frame::map_tiles;
 use crate::rd::{Bits, Lambda, symbol_cost};
@@ -55,15 +52,13 @@ pub(super) fn has_lossless_segment(core: &FrameHeaderCore) -> bool {
 const HEADER_BITS: u32 = 4;
 
 impl Search<'_> {
-    /// The GDF choice on top of `params` and `syntax`, from the first
-    /// `candidates` entries of [`candidates`]; `None` keeps GDF off.
-    /// Keeps the frames of the earlier stages that it reads and the search has
-    /// not kept, and drops them at the end.
+    /// The GDF choice on top of `params`, from the first `count` entries of
+    /// [`candidates`]; `None` keeps GDF off. The last kept frame becomes the
+    /// output of the choice.
     #[inline(never)]
     pub(super) fn gdf(
         &mut self,
         params: &FrameFilterParams,
-        syntax: &FilterSyntax,
         count: usize,
     ) -> Result<Option<(FrameGdf, Vec<u8>)>> {
         let bit_depth = u32::from(self.info.bit_depth().bits());
@@ -81,28 +76,6 @@ impl Search<'_> {
         })?;
         if has_lossless_segment(&first) {
             return Ok(None);
-        }
-        let lr_on: Vec<(LrUnit, LrUnitType)> = syntax.lr_on.iter().map(|(&u, &t)| (u, t)).collect();
-        let active = !params.cdef_strengths.is_empty() || params.ccso.iter().any(|p| p.ccso_planes);
-        let temporary = active && !self.frames.has(Stage::Filtered);
-        if temporary {
-            let unrestored = FrameFilterParams {
-                lr_luma_unit_size: None,
-                lr_luma_wiener_ns: None,
-                lr_chroma_unit_size: None,
-                lr_chroma_wiener_ns: [None; 2],
-                ..*params
-            };
-            self.filter(&unrestored, syntax)?;
-        }
-        if !lr_on.is_empty() {
-            let core = self.header(&FrameFilterParams {
-                gdf: None,
-                ..*params
-            })?;
-            let steps = (Stage::Filtered, Stage::Restored);
-            self.frames
-                .advance(steps, &core, (&[], &[], None), &lr_on)?;
         }
         let grid = GdfGrid::new(self.seq, &first).map_err(coding("gdf grid"))?;
         let all_on = grid.map_or_else(Vec::new, |grid| vec![1u8; grid.rows * grid.cols]);
@@ -134,38 +107,11 @@ impl Search<'_> {
                 let sums = per_qc
                     .iter()
                     .find(|(qc, _)| *qc == qc_idx)
-                    .map(|(_, sums)| sums)
+                    .map(|(_, (sums, _))| sums)
                     .ok_or(Error::Unsupported {
                         what: "a GDF candidate without errors",
                     })?;
                 let scale = usize::from(scale_idx) + 1;
-                #[cfg(test)]
-                {
-                    let core = self.header(&FrameFilterParams {
-                        gdf: Some(gdf),
-                        ..*params
-                    })?;
-                    let (units, rows) = unit_rows(&core, grid, self.info)?;
-                    let choices = (
-                        &syntax.cdef_indices[..],
-                        &syntax.ccso_blocks[..],
-                        Some(flags),
-                    );
-                    let off = self.frames.sse(Stage::Restored, &rows);
-                    let on = self
-                        .frames
-                        .trial(Stage::Recon, &core, choices, &lr_on, &rows)?;
-                    let mut chain = vec![(0, 0); sums.len()];
-                    for (unit, (off, on)) in units.into_iter().zip(off.into_iter().zip(on.0)) {
-                        chain[unit] = (chain[unit].0 + off, chain[unit].1 + on);
-                    }
-                    let sums = sums.iter().map(|sum| (sum[0], sum[scale]));
-                    if !chain.into_iter().eq(sums) {
-                        return Err(Error::Unsupported {
-                            what: "GDF errors that differ from the filter chain",
-                        });
-                    }
-                }
                 let deltas: Vec<i64> = sums
                     .iter()
                     .map(|sum| sum[scale] as i64 - sum[0] as i64)
@@ -215,12 +161,24 @@ impl Search<'_> {
                 best = Some((cost, gdf, flags));
             }
         }
-        self.frames.drop_after(if temporary {
-            Stage::Deblocked
-        } else {
-            Stage::Filtered
-        });
-        Ok(best.map(|(_, gdf, flags)| (gdf, flags)))
+        let Some((_, gdf, flags)) = best else {
+            return Ok(None);
+        };
+        for (_, found) in per_qc.iter().filter(|(qc, _)| *qc == gdf.qc_idx) {
+            self.frames
+                .add_gdf(&first, (grid, &flags), &found.1, gdf.scale_idx)?;
+            #[cfg(test)]
+            {
+                let scale = |unit| match flags.get(unit) {
+                    Some(0) => 0,
+                    _ => usize::from(gdf.scale_idx) + 1,
+                };
+                let sums = found.0.iter().enumerate();
+                let sse = sums.map(|(unit, sum)| sum[scale(unit)]).sum::<u64>();
+                assert_eq!(self.frames.sse(Stage::Restored, &PLANES[..1]), [sse]);
+            }
+        }
+        Ok(Some((gdf, flags)))
     }
 }
 
@@ -253,27 +211,4 @@ fn gdf_flags(
         }
     }
     Ok((flags, cost))
-}
-
-/// The unit of `grid` (one unit without a grid) that governs each piece of a
-/// luma row of the frame `core` with `info`, and the piece.
-#[cfg(test)]
-fn unit_rows(
-    core: &FrameHeaderCore,
-    grid: Option<GdfGrid>,
-    info: DecodedFrameInfo,
-) -> Result<(Vec<usize>, Vec<Region>)> {
-    let Some(grid) = grid else {
-        return Ok((vec![0], vec![super::samples::PLANES[0]]));
-    };
-    let (mut units, mut rows) = (Vec::new(), Vec::new());
-    let height = info.coded_luma_size().height();
-    for y in 0..height {
-        let row = grid.unit_row(core, y, height).map_err(coding("gdf grid"))?;
-        for col in 0..grid.cols {
-            units.push(row * grid.cols + col);
-            rows.push((0, (col * grid.block_size, y, grid.block_size, 1)));
-        }
-    }
-    Ok((units, rows))
 }

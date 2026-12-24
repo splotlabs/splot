@@ -500,11 +500,12 @@ fn static_content_banks_no_unbounded_credit() {
     }
 }
 
-/// A page of drawn text stands still for 60 frames, then scrolls. VBR stays
-/// under its target. The still page gets a fine qindex, the scroll brings it
+/// A page of drawn text stands still for 60 frames. Then each frame has new
+/// text in seven of its eleven rows, which no motion search finds. VBR stays
+/// under its target. The still page gets a fine qindex, the new text brings it
 /// back in four windows, and then it does not swing.
 #[test]
-fn a_scroll_after_a_still_page_does_not_swing() {
+fn new_text_after_a_still_page_does_not_swing() {
     let mut config = Config::new(192, 128);
     config.preset = Preset::new(10).unwrap();
     config.rate_control = RateControlMode::Vbr { bitrate_kbps: 50 };
@@ -518,7 +519,9 @@ fn a_scroll_after_a_still_page_does_not_swing() {
             let source = frame(&config, index, 0, 0);
             let mut page = source.samples().map(|plane| vec![128; plane.len()]);
             for (at, luma) in page[0].iter_mut().enumerate() {
-                let (x, y) = (at % 192, at / 192 + 20 * index.saturating_sub(60) as usize);
+                let (x, y) = (at % 192, at / 192);
+                let rows = if y < 7 * 12 { 11 } else { 0 };
+                let y = y + 12 * rows * index.saturating_sub(60) as usize;
                 let glyph = ((x / 8 * 37 + y / 12 * 101 + 1) as u32).wrapping_mul(2_654_435_761);
                 let dot = glyph >> (4 + (y % 12 / 2 * 3 + x % 8 / 2 * 2) % 24) & 1;
                 *luma = if y % 12 < 8 && x % 8 < 6 && dot == 1 {

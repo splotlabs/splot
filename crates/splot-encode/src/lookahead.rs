@@ -96,7 +96,7 @@ pub(crate) struct Lookahead {
     pool: Option<WorkerPool>,
     fast_analysis: bool,
     fast_hme: bool,
-    /// Whether the row is for screen content; fast analysis then searches less.
+    /// Whether the frames are screen content: [`Self::set_screen`] was called.
     pub(crate) is_screen: bool,
     has_prev_ratio: bool,
     /// The preset's `bawp`.
@@ -171,6 +171,15 @@ impl Lookahead {
         }
     }
 
+    /// Analyses screen content with the ranges of `preset`: pages move by
+    /// whole samples over long distances, and text needs the exact vector, so
+    /// the fast analysis gets the search at full resolution too.
+    pub(crate) fn set_screen(&mut self, preset: &PresetParams) {
+        self.is_screen = true;
+        self.fast_hme = false;
+        self.ranges = hme::Ranges::new(preset);
+    }
+
     /// Blocks per row and per column.
     pub(crate) fn grid(&self) -> (usize, usize) {
         (self.cols, self.rows)
@@ -184,7 +193,7 @@ impl Lookahead {
     /// Analyses `frame`, the frame after the last one pushed, and returns the
     /// jump that it shows.
     pub(crate) fn push(&mut self, frame: &SourceFrame, display_index: u64) -> Option<Jump> {
-        let (full, pyramid) = if self.fast_hme || (self.is_screen && self.fast_analysis) {
+        let (full, pyramid) = if self.fast_hme {
             (None, Pyramid::from_source(frame))
         } else {
             let full = hme::full_level(frame);
@@ -233,7 +242,7 @@ impl Lookahead {
     /// The intra cost of frame `pair.0`, and the share of it in percent that
     /// the best prediction of each block from frame `pair.1` leaves.
     fn cut_ratio(&mut self, pair: (u64, u64)) -> Option<(u64, u64)> {
-        let (intra_sum, best_sum) = if self.fast_analysis && pair.0 > 1 {
+        let (intra_sum, best_sum) = if self.fast_analysis && (self.is_screen || pair.0 > 1) {
             self.fast_scene_cut_costs(pair.0, pair.1)?
         } else {
             let searched = self.search_pair(pair)?;
@@ -417,8 +426,12 @@ impl Lookahead {
         }
         let (now, then) = (self.frame(current)?, self.frame(reference)?);
         let levels = ((fulls.0, &now.pyramid), (fulls.1, &then.pyramid));
-        let distance = current.abs_diff(reference);
-        let search = if self.fast_hme || (self.is_screen && self.fast_analysis) {
+        let distance = if self.is_screen && self.fast_analysis {
+            1
+        } else {
+            current.abs_diff(reference)
+        };
+        let search = if self.fast_hme {
             hme::search_fast
         } else {
             hme::search
@@ -440,9 +453,7 @@ impl Lookahead {
 
     /// Stores the search of `pair`.
     fn keep(&mut self, pair: (u64, u64), (motion, blocks): (FrameMotion, Vec<BlockMotion>)) {
-        if !(self.is_screen && self.fast_analysis)
-            && let Some(fields) = &mut self.fields
-        {
+        if let Some(fields) = &mut self.fields {
             fields.insert(pair, Arc::new(motion));
         }
         self.motion.insert(pair, blocks);
