@@ -75,20 +75,18 @@ impl ResidualCoder for FixedIst<'_, '_> {
         &mut self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
-        prediction: &[u16],
     ) -> core::result::Result<TransformDecision, TileWriterError> {
-        self.0.code(syntax, tx, prediction)
+        self.0.code(syntax, tx)
     }
 
     fn code_luma(
         &mut self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
-        prediction: &[u16],
         _: &[TxType],
     ) -> core::result::Result<TransformDecision, TileWriterError> {
         let tx = TransformBlock { ist: self.1, ..*tx };
-        self.0.code(syntax, &tx, prediction)
+        self.0.code(syntax, &tx)
     }
 }
 

@@ -401,9 +401,7 @@ fn leaf_coded_follows_the_last_coded_leaf() {
         .unwrap();
     let mut writer =
         KeyFrameTileWriter::new(&frame.sequence, &core, &refs_for(&frame.sequence), 0).unwrap();
-    let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
-    let sb = writer.syntax().superblock_size4() * 4;
-    let padded = PaddedSource::new(&source, frame.chroma, mi_cols * 4 + sb, mi_rows * 4 + sb);
+    let padded = install_source(writer.syntax_mut(), &source, frame.chroma);
     let lambda = Lambda::from_qindex(90, config.bit_depth).unwrap();
     let mut coder = SourceResidualCoder::new(&padded, 90, config.bit_depth, &frame.preset, lambda);
     let flags = writer

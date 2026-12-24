@@ -342,10 +342,9 @@ impl<C: ResidualCoder> ResidualCoder for Recording<'_, C> {
         &mut self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
-        prediction: &[u16],
         tx_types: &[TxType],
     ) -> core::result::Result<TransformDecision, TileWriterError> {
-        let decision = self.coder.code_luma(syntax, tx, prediction, tx_types)?;
+        let decision = self.coder.code_luma(syntax, tx, tx_types)?;
         self.transforms.push(decision.clone());
         Ok(decision)
     }
@@ -354,9 +353,8 @@ impl<C: ResidualCoder> ResidualCoder for Recording<'_, C> {
         &mut self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
-        prediction: &[u16],
     ) -> core::result::Result<TransformDecision, TileWriterError> {
-        let decision = self.coder.code(syntax, tx, prediction)?;
+        let decision = self.coder.code(syntax, tx)?;
         self.transforms.push(decision.clone());
         Ok(decision)
     }
@@ -365,9 +363,8 @@ impl<C: ResidualCoder> ResidualCoder for Recording<'_, C> {
         &mut self,
         syntax: &mut IntraTileSyntax,
         blocks: [&TransformBlock; 2],
-        predictions: [&[u16]; 2],
     ) -> core::result::Result<[TransformDecision; 2], TileWriterError> {
-        let decisions = self.coder.code_chroma_pair(syntax, blocks, predictions)?;
+        let decisions = self.coder.code_chroma_pair(syntax, blocks)?;
         #[cfg(test)]
         crate::mode_decision::CCTX_RECORDED
             .set(crate::mode_decision::CCTX_RECORDED.get() + usize::from(decisions[0].cctx != 0));
@@ -418,7 +415,6 @@ impl ResidualCoder for Replay {
         &mut self,
         _syntax: &mut IntraTileSyntax,
         _tx: &TransformBlock,
-        _prediction: &[u16],
     ) -> core::result::Result<TransformDecision, TileWriterError> {
         self.0
             .next()
