@@ -739,6 +739,11 @@ fn custom_rate_controller_sees_show_existing_bits() -> Result<()> {
     assert_eq!(shown.len(), 2);
     assert_eq!(seen.lock().map(|seen| seen.clone()).ok(), Some(shown));
     assert!(packets.iter().flat_map(|p| &p.stats).all(|s| s.qp == 255));
+    assert_eq!(
+        encoder.base_qindex_estimate(),
+        255,
+        "not that of the config"
+    );
     Ok(())
 }
 

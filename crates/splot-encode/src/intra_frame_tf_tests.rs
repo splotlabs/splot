@@ -244,7 +244,7 @@ fn filtered_streams_decode_to_the_encoder_recon_on_any_thread_count() {
 fn stats_compare_filtered_frames_with_the_input() {
     let config = config(200, 136, BitDepth::Eight, 9, 160);
     let stream = tf_stream(config.clone(), &[ON[0], ("mini_gop_size", "2")], 1);
-    assert_eq!(stream.filtered, [2, 4, 6, 8]);
+    assert_eq!(stream.filtered, [0, 2, 4, 6, 8]);
     assert_eq!(stream.stats.len(), 9);
     for stats in stream.stats {
         let input = noisy_frame(&config, stats.display_index as u32);
@@ -263,16 +263,13 @@ fn stats_compare_filtered_frames_with_the_input() {
     }
 }
 
-/// A zero frame count or strength codes the stream of the filter off, and
-/// the preset rows filter key frames only.
+/// A zero frame count or strength codes the stream of the filter off.
 #[test]
 fn a_zero_count_or_strength_codes_the_unfiltered_stream() {
     let stream =
         |sets: &[(&str, &str)]| tf_stream(config(72, 40, BitDepth::Eight, 9, 255), sets, 1);
     let off = stream(&[("tf_frames", "0")]);
     assert!(off.filtered.is_empty());
-    let row = tf_stream(config(200, 136, BitDepth::Eight, 9, 255), &[], 1);
-    assert_eq!(row.filtered, [0], "preset 9 row");
     assert!(stream(&ON).units != off.units, "the filter is on");
     let zero_strength = [ON[0], ("tf_strength", "0")];
     assert!(stream(&zero_strength).units == off.units, "zero strength");
