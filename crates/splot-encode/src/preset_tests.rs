@@ -192,22 +192,22 @@ fn interp_filter_search_placement() {
     assert_eq!(PRESETS.map(|params| params.interp_filter_search), [0; 11]);
 }
 
-/// The measured placement of inter IST (p0) and DDT (p0 and p4-p6; see
+/// The measured placement of inter IST (p0) and DDT (p0 and p3-p6; see
 /// `ENC-INTER-IST-DDT`).
 #[test]
 fn inter_ist_and_ddt_placement() {
     for (p, params) in PRESETS.iter().enumerate() {
         assert_eq!(params.inter_ist, p == 0);
-        assert_eq!(params.inter_ddt, matches!(p, 0 | 4..=6));
+        assert_eq!(params.inter_ddt, matches!(p, 0 | 3..=6));
     }
 }
 
 /// The measured placement of the MVD tools: `[false, true, true]` at p0 and
-/// p4-p6, off in the other rows (see `ENC-MV-CODING`).
+/// p3-p6, off in the other rows (see `ENC-MV-CODING`).
 #[test]
 fn mvd_tools_placement() {
     for (p, params) in PRESETS.iter().enumerate() {
-        let on = matches!(p, 0 | 4..=6);
+        let on = matches!(p, 0 | 3..=6);
         assert_eq!(params.mvd_tools, [false, on, on]);
     }
 }
@@ -387,8 +387,8 @@ fn contexts_classify_frames() {
     assert_eq!(FrameKind::of(Inter, 0, 0), FrameKind::Base);
     assert_eq!(FrameKind::of(Inter, 1, 2), FrameKind::Mid);
     assert_eq!(FrameKind::of(Inter, 2, 0), FrameKind::Leaf);
-    assert_eq!(CoeffLevel::of(128), CoeffLevel::High);
-    assert_eq!(CoeffLevel::of(129), CoeffLevel::Normal);
+    assert_eq!(CoeffLevel::of(104), CoeffLevel::High);
+    assert_eq!(CoeffLevel::of(105), CoeffLevel::Normal);
     assert_eq!(CoeffLevel::of(193), CoeffLevel::Low);
     let mut values = [0u8; 36];
     for (i, value) in values.iter_mut().enumerate() {
@@ -409,6 +409,13 @@ fn contexts_classify_frames() {
         ..context
     };
     assert_eq!(split.at(sd), 2);
+    let split = frames_high([[1; 11]; 4], [[2; 11]; 4])[5];
+    assert_eq!(split.at(sd), 1);
+    let high = PresetContext {
+        coeff: CoeffLevel::High,
+        ..context
+    };
+    assert_eq!(split.at(high), 2);
 }
 
 #[test]

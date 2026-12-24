@@ -6,13 +6,11 @@
 
 use splot_recon::PlaneId;
 
+use super::source::LumaRect;
 use super::{
     BlockDims, NO_SOURCE, OUTSIDE, Result, Strided, TileSamples, TransformBlock, dims, extended,
     kernels, rule, shown,
 };
-
-/// The left, top, width and height of a luma rectangle.
-type Rect = (usize, usize, usize, usize);
 
 impl TileSamples {
     /// The summed [`Self::block_sse`] of `blocks`.
@@ -60,12 +58,12 @@ impl TileSamples {
     }
 
     /// Whether the frame stores the whole luma `rect`.
-    pub(crate) fn stores_luma(&self, rect: Rect) -> Result<bool> {
+    pub(crate) fn stores_luma(&self, rect: LumaRect) -> Result<bool> {
         Ok(self.stored_luma(rect)?.is_some())
     }
 
     /// The SATD of the luma `rect`, which the frame stores.
-    pub(crate) fn luma_satd(&self, rect: Rect) -> Result<u64> {
+    pub(crate) fn luma_satd(&self, rect: LumaRect) -> Result<u64> {
         let (samples, stride) = self.stored_luma(rect)?.ok_or(OUTSIDE)?;
         let (source, source_stride, ..) = self.source.as_deref().ok_or(NO_SOURCE)?.luma();
         let (x, y, w, h) = rect;
@@ -75,7 +73,7 @@ impl TileSamples {
 
     /// The samples from the top left of the luma rectangle on and their
     /// stride, `None` where the frame does not store all of it.
-    fn stored_luma(&self, (x, y, w, h): Rect) -> Result<Option<Strided<'_>>> {
+    fn stored_luma(&self, (x, y, w, h): LumaRect) -> Result<Option<Strided<'_>>> {
         let plane = self
             .workspace
             .plane(PlaneId::Y)

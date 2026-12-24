@@ -733,15 +733,7 @@ fn inter_shortlist(
 
             if inputs.preset.compound_types > 0
                 && best_comp_satd > (area >> 1)
-                && let Some(blend) = eval_compound_blend(
-                    syntax,
-                    leaf,
-                    rect,
-                    best_comp,
-                    fast_me == 0
-                        && inputs.preset.compound_types >= 2
-                        && best_comp_satd > area.saturating_mul(2),
-                )?
+                && let Some(blend) = eval_compound_blend(syntax, leaf, best_comp, best_comp_satd)?
             {
                 try_comp(
                     syntax,
@@ -847,14 +839,18 @@ fn inter_shortlist(
     slots.build_shortlist(syntax, leaf, intra_margin_pct, (area, max_keep))
 }
 
+/// The compound type that predicts the luma of `leaf` with the least squared
+/// error, `None` if that is the average. `satd` is that of the average: wedges
+/// need more than two per sample.
 #[inline(never)]
-fn eval_compound_blend(
+pub(super) fn eval_compound_blend(
     syntax: &mut IntraTileSyntax,
     leaf: &LeafBlock,
-    rect: (usize, usize, usize, usize),
     best_comp: CompoundModes,
-    try_wedge: bool,
+    satd: u64,
 ) -> crate::tile_writer::Result<Option<CompoundType>> {
+    let (w, h) = leaf.dimensions()?;
+    let rect = (leaf.col4() * 4, leaf.row4() * 4, w, h);
     let types = syntax.compound_types(leaf, best_comp);
     let Some(types) = codable(types.map_err(Into::into))? else {
         return Ok(None);
@@ -871,7 +867,7 @@ fn eval_compound_blend(
         lists: [(best_comp.refs.0, mvs[0]), (best_comp.refs.1, mvs[1])],
         filter: best_comp.filter,
         types: CompoundTypes {
-            wedge: types.wedge && try_wedge,
+            wedge: types.wedge && satd > 2 * (w * h) as u64,
             ..types
         },
         bound: CompoundBound::Average,

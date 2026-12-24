@@ -32,6 +32,8 @@ const MAX_CANDIDATES: usize = 32;
 const MAX_SCAN: usize = 1024;
 const MAX_CANDIDATES_COARSE: usize = 16;
 const MAX_SCAN_COARSE: usize = 256;
+/// The bits of four screen clips do not improve with more positions.
+const MAX_EXACT_SCAN: usize = 32;
 const SUB_MAX_CANDIDATES: usize = 12;
 const SUB_MAX_SCAN: usize = 256;
 /// The refinement reach around the best hashed copy, in samples.
@@ -145,6 +147,39 @@ impl BvSearch {
     pub(crate) fn has_copy(&self, x: usize, y: usize) -> bool {
         let prev = self.prev.get(y * self.columns + x);
         x < self.columns && prev.is_some_and(|&prev| prev != u32::MAX)
+    }
+
+    /// Whether the `w x h` luma block at `(x, y)` has an exact copy with a vector
+    /// that `valid` accepts, among the [`MAX_EXACT_SCAN`] closest earlier
+    /// positions with the hash of its first cell of more than one value.
+    pub(crate) fn has_exact_copy<T: ReconSample>(
+        &self,
+        plane: (&[T], usize),
+        (x, y, w, h): (usize, usize, usize, usize),
+        valid: impl Fn([i32; 2]) -> bool,
+    ) -> bool {
+        let small = w.min(h) < SIDE;
+        let (side, prev, columns) = if small {
+            let prev = self.ensure_prev4(plane.0, plane.1);
+            (SMALL_SIDE, prev, self.columns4)
+        } else {
+            (SIDE, &self.prev[..], self.columns)
+        };
+        let cells = (0..w * h / side).step_by(side);
+        let mut cells = cells.map(|i| (x + i % w, y + i / w * side));
+        let new =
+            |(x, y): (usize, usize)| prev.get(y * columns + x).is_none_or(|&at| at == u32::MAX);
+        if x + w > self.width || cells.clone().any(new) {
+            return false;
+        }
+        let cost = |dy, dx| copy_cost(plane, (x, y, w, h), &valid, (dy, dx));
+        let limits = (MAX_EXACT_SCAN, MAX_EXACT_SCAN, 0);
+        let score = |_, sse| u128::from(sse);
+        cells
+            .find(|&cell| !self.is_uniform(plane, cell, small))
+            .is_some_and(|cell| {
+                Self::scan_chain_rd(prev, columns, cell, limits, &cost, &score, &mut None)
+            })
     }
 
     fn build_coarse_prev<T: ReconSample, const S: usize>(

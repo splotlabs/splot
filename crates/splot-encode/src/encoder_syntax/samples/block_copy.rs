@@ -65,6 +65,16 @@ impl TileSamples {
         Ok(step_search(plane, rect, &valid, price, seed))
     }
 
+    /// [`BvSearch::has_exact_copy`] of the luma `rect`.
+    pub(crate) fn bv_has_exact_copy(
+        &self,
+        search: &BvSearch,
+        rect: LumaRect,
+        valid: impl Fn([i32; 2]) -> bool,
+    ) -> Result<bool> {
+        Ok(search.has_exact_copy(self.luma_plane()?, rect, valid))
+    }
+
     /// `best` or the vector with the lowest squared error of a half-sample and
     /// then a quarter-sample step to the 8 neighbours of the best that `valid`
     /// accepts.

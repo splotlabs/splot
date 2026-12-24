@@ -1,0 +1,229 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+//! The samples behind the CCSO statistics (§ 7.19).
+
+use splot_core::headers::frame::{FrameHeaderCore, ccso_quant_step};
+use splot_decode::codec_shared::CodecSample;
+use splot_recon::PlaneId;
+
+use super::{Frames, Stage};
+use crate::encoder_syntax::{CcsoGrid, ccso_taps};
+use crate::error::{Error, Result};
+use crate::kernels::ccso::{CcsoAccumulator, CcsoRow};
+use crate::loop_filter::ccso::UnitRow;
+use crate::loop_filter::coding;
+
+impl<T: CodecSample> Frames<'_, T> {
+    /// The statistics of row `row` of the CCSO units of `grid`, indexed
+    /// `(plane * ladder.len() + candidate) * grid.cols + unit column`, and with
+    /// `wide` the 64-band statistics of each plane at `plane * grid.cols + unit
+    /// column`.
+    pub(crate) fn ccso_stats(
+        &self,
+        core: &FrameHeaderCore,
+        (grid, row): (CcsoGrid, usize),
+        (planes, wide): (usize, bool),
+        ladder: &[(u8, u8, u8)],
+    ) -> Result<UnitRow> {
+        let missing = || Error::Unsupported {
+            what: "a CCSO plane the frame does not have",
+        };
+        let luma = self
+            .frame(Stage::Deblocked)
+            .plane(PlaneId::Y)
+            .ok_or_else(missing)?;
+        let (luma_width, luma_height) = (luma.storage_size().width(), luma.storage_size().height());
+        let luma_stride = luma.stride_samples();
+        let filtered = self.frame(Stage::Filtered);
+        let format = filtered.info().pixel_format();
+        let band_shift = u32::from(filtered.bit_depth().bits()) - 3;
+        let taps: Vec<[(isize, isize); 2]> = ladder
+            .iter()
+            .map(|&(ext_filter, ..)| ccso_taps(ext_filter))
+            .collect::<core::result::Result<_, _>>()
+            .map_err(coding("ccso taps"))?;
+        let mut stats = vec![CcsoAccumulator::new(); planes * ladder.len() * grid.cols];
+        let mut bands = vec![CcsoAccumulator::new(); if wide { planes * grid.cols } else { 0 }];
+        let tiles = self.tile_starts(core);
+        let x_clamps: Vec<(isize, isize)> = (0..grid.cols)
+            .map(|col| luma_clamp(tiles.1, col << grid.luma_size_log2, luma_width))
+            .collect();
+        let mut unique_taps: Vec<[(isize, isize); 2]> = Vec::new();
+        let tap_indices: Vec<usize> = taps
+            .iter()
+            .map(|pair| {
+                unique_taps
+                    .iter()
+                    .position(|existing| existing == pair)
+                    .unwrap_or_else(|| {
+                        let idx = unique_taps.len();
+                        unique_taps.push(*pair);
+                        idx
+                    })
+            })
+            .collect();
+        let mut center_buf = Vec::new();
+        let mut tap_bufs: Vec<[Vec<T>; 2]> = vec![[Vec::new(), Vec::new()]; unique_taps.len()];
+        let luma_samples = luma.samples();
+        let gather_row = |dst: &mut Vec<T>,
+                          y_luma: isize,
+                          (min_y, max_y): (isize, isize),
+                          (dx, dy): (isize, isize),
+                          (width, sub_x): (usize, usize),
+                          unit_x: &dyn Fn(usize) -> usize| {
+            let ly = (y_luma + dy).clamp(min_y, max_y) as usize;
+            dst.clear();
+            let Some(luma_row) = luma_samples.get(ly * luma_stride..ly * luma_stride + luma_width)
+            else {
+                dst.resize(width, T::default());
+                return;
+            };
+            if sub_x == 0 && dx == 0 {
+                dst.extend_from_slice(&luma_row[..width]);
+                return;
+            }
+            for (col, &(min_x, max_x)) in x_clamps.iter().enumerate() {
+                let x0 = unit_x(col);
+                let x1 = unit_x(col + 1);
+                if x0 >= x1 {
+                    continue;
+                }
+                if sub_x == 0 {
+                    let first_in = (min_x - dx).max(x0 as isize) as usize;
+                    let last_ex = (max_x + 1 - dx).min(x1 as isize).max(first_in as isize) as usize;
+                    let left_fill = first_in.min(x1) - x0;
+                    if left_fill > 0 {
+                        dst.resize(dst.len() + left_fill, luma_row[min_x as usize]);
+                    }
+                    if last_ex > first_in {
+                        let src_start = (first_in as isize + dx) as usize;
+                        let len = last_ex - first_in;
+                        dst.extend_from_slice(&luma_row[src_start..src_start + len]);
+                    }
+                    let right_fill = x1 - last_ex.min(x1);
+                    if right_fill > 0 {
+                        dst.resize(dst.len() + right_fill, luma_row[max_x as usize]);
+                    }
+                } else {
+                    for x in x0..x1 {
+                        let lx = (((x << sub_x) as isize) + dx).clamp(min_x, max_x) as usize;
+                        dst.push(luma_row[lx]);
+                    }
+                }
+            }
+        };
+        for (plane, id) in [PlaneId::Y, PlaneId::U, PlaneId::V]
+            .into_iter()
+            .enumerate()
+            .take(planes)
+        {
+            let (sub_x, sub_y) = if plane == 0 {
+                (0, 0)
+            } else {
+                (
+                    usize::from(format.subsampling_x()),
+                    usize::from(format.subsampling_y()),
+                )
+            };
+            let source = self.source[plane].ok_or_else(missing)?;
+            let size = source.visible_size();
+            let filtered = filtered.plane(id).ok_or_else(missing)?;
+            let unit_x = |col: usize| ((col << grid.luma_size_log2) >> sub_x).min(size.width());
+            let top = (row << grid.luma_size_log2) >> sub_y;
+            let bottom = (((row + 1) << grid.luma_size_log2) >> sub_y).min(size.height());
+            let (min_y, max_y) = luma_clamp(tiles.0, row << grid.luma_size_log2, luma_height);
+            for y in top..bottom {
+                let y_luma = (y << sub_y) as isize;
+                gather_row(
+                    &mut center_buf,
+                    y_luma,
+                    (min_y, max_y),
+                    (0, 0),
+                    (size.width(), sub_x),
+                    &unit_x,
+                );
+                for (pair, bufs) in unique_taps.iter().zip(&mut tap_bufs) {
+                    gather_row(
+                        &mut bufs[0],
+                        y_luma,
+                        (min_y, max_y),
+                        pair[0],
+                        (size.width(), sub_x),
+                        &unit_x,
+                    );
+                    gather_row(
+                        &mut bufs[1],
+                        y_luma,
+                        (min_y, max_y),
+                        pair[1],
+                        (size.width(), sub_x),
+                        &unit_x,
+                    );
+                }
+                let stride = filtered.stride_samples();
+                let (Some(source_row), Some(filtered_row)) = (
+                    source.readable_row(y),
+                    filtered
+                        .samples()
+                        .get(y * stride..y * stride + size.width()),
+                ) else {
+                    return Err(missing());
+                };
+                for (candidate, (&(_, scale, quant), &tap_idx)) in
+                    ladder.iter().zip(&tap_indices).enumerate()
+                {
+                    let [tap0_buf, tap1_buf] = &tap_bufs[tap_idx];
+                    let quant_step = ccso_quant_step(scale, quant);
+                    let base = (plane * ladder.len() + candidate) * grid.cols;
+                    for col in 0..grid.cols {
+                        let span = unit_x(col)..unit_x(col + 1);
+                        let samples = CcsoRow {
+                            center: &center_buf[span.clone()],
+                            tap0: &tap0_buf[span.clone()],
+                            tap1: &tap1_buf[span.clone()],
+                            source: &source_row[span.clone()],
+                            filtered: &filtered_row[span],
+                        };
+                        stats[base + col].add(samples, quant_step, band_shift);
+                        if wide && candidate == 0 {
+                            bands[plane * grid.cols + col].add(samples, quant_step, band_shift - 3);
+                        }
+                    }
+                }
+            }
+        }
+        Ok((
+            stats.iter().map(CcsoAccumulator::stats).collect(),
+            bands.iter().map(CcsoAccumulator::stats).collect(),
+        ))
+    }
+
+    /// The `MiRowStarts` and `MiColStarts` of the frame when its filters stay
+    /// inside their tile, `None` when they read the whole picture.
+    fn tile_starts<'c>(&self, core: &'c FrameHeaderCore) -> (Option<&'c [u32]>, Option<&'c [u32]>) {
+        let across = self.seq.filter.disable_loopfilters_across_tiles;
+        match core.tile_info.as_ref().filter(|_| across) {
+            Some(info) => (Some(&info.mi_row_starts[..]), Some(&info.mi_col_starts[..])),
+            None => (None, None),
+        }
+    }
+}
+
+/// The § 7.19.1 luma clamp range of the unit that starts at luma sample
+/// `start` on a picture axis of `len` samples: its tile with `starts`, else
+/// the picture.
+fn luma_clamp(starts: Option<&[u32]>, start: usize, len: usize) -> (isize, isize) {
+    let frame_max = len as isize - 1;
+    let Some(starts) = starts else {
+        return (0, frame_max);
+    };
+    let mi = start / 4;
+    starts
+        .windows(2)
+        .find(|pair| (pair[0] as usize..pair[1] as usize).contains(&mi))
+        .map_or((0, frame_max), |pair| {
+            let min = (pair[0] as isize * 4).min(frame_max);
+            (min, (pair[1] as isize * 4 - 1).min(frame_max).max(min))
+        })
+}

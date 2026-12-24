@@ -101,7 +101,7 @@ pub use palette::{PALETTE_COLORS, Palette};
 pub use parity::ParityHiding;
 use rollback::CdfJournal;
 pub use rollback::{SuperblockEdge, SyntaxSnapshot};
-pub(crate) use samples::{CompoundBound, CompoundQuery};
+pub(crate) use samples::{CompoundBound, CompoundQuery, LumaRect};
 pub use splot_decode::codec_shared::prediction::chroma::cfl::{CFL_FILTERS_420, CFL_FILTERS_422};
 pub use splot_decode::encoder_syntax::{
     Bawp, BlockEvidenceId, BlockEvidenceTree, ChromaMode, CompoundMode, CompoundModes,
@@ -118,6 +118,7 @@ pub use warp::WarpOptions;
 mod encoder_leaf;
 mod filters;
 mod gdf;
+pub(crate) use filters::frame_workspace;
 pub use filters::{
     CcsoBlockMap, CcsoGrid, CdefIndexMap, CdefSlot, FilterRecorder, LrLayout, LrSourceBlock,
     LrSymbol, LrUnit, LrUnitType, PcWienerClassMap, RestorationSources, apply_loop_filters,
@@ -942,6 +943,13 @@ pub struct TileEnd {
 /// Saved initial CDFs of a tile for single-column wavefront row reuse.
 pub(crate) struct SavedTileCdfs(TileCdfSubset);
 
+#[derive(Default)]
+pub(crate) struct ResidualScratch {
+    pub(crate) levels: Vec<Vec<i32>>,
+    pub(crate) eobs: Vec<usize>,
+    pub(crate) coeff_grid: Option<CoeffLevels>,
+}
+
 /// One tile's CDF rows, neighbour state, and reconstruction.
 pub struct IntraTileSyntax {
     backend: SimdBackend,
@@ -980,6 +988,7 @@ pub struct IntraTileSyntax {
     palette_unit: Vec<u8>,
     /// The mode symbols of the last inter leaf priced or written, reused.
     mode_symbols: Vec<(TileCdfSelector, u8)>,
+    pub(crate) residual: ResidualScratch,
     /// Skip pixel reconstruction in `Replay` pass when Pass 1 already built
     /// the unfiltered frame and filter recorder.
     skip_pixel_recon: bool,
@@ -1086,6 +1095,7 @@ impl IntraTileSyntax {
             palette_map: Vec::new(),
             palette_unit: Vec::new(),
             mode_symbols: Vec::new(),
+            residual: ResidualScratch::default(),
             skip_pixel_recon: false,
         })
     }

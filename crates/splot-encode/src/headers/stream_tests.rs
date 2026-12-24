@@ -97,6 +97,7 @@ fn headers_round_trip_for_every_size_bit_depth_and_superblock() {
                         disable_cdf_update: index == 2,
                         disable_cross_frame_cdf_init: false,
                         choose_primary_ref_frame: false,
+                        allow_bawp: true,
                         qm_level: [None, Some(0), Some(14)][index],
                         segment_qm: None,
                         plane_delta_q: [0; 3],

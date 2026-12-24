@@ -117,6 +117,63 @@ fn measure(
     ((energy / count).sqrt(), cross / pairs)
 }
 
+fn fit_noise(frame: &SourceFrame, chroma: PixelFormat) -> FilmGrainModel {
+    estimate(frame, chroma, GrainModes::default())
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn signed_block_statistics_match_pixel_sums() {
+    let mut rng = crate::test_support::Rng::new(0x51a7);
+    for (w, h) in [(8, 8), (8, 16), (16, 16)] {
+        let stride = w + 3;
+        let len = (h - 1) * stride + w;
+        let checker = (0..len).map(|i| 1023 * (i % 2) as u16).collect::<Vec<_>>();
+        let random = (0..len).map(|_| rng.below(1024) as u16).collect();
+        for pixels in [random, checker] {
+            let src: Vec<u16> = pixels.iter().map(|v| 1023 - v).collect();
+            let at = |i: usize| f64::from(pixels[i]);
+            let d = |i: usize| f64::from(src[i]) - at(i);
+            let second = |i, step| d(i - step) - 2.0 * d(i) + d(i + step);
+            let each = |x: usize, y: usize| {
+                (y..h - y).flat_map(move |r| (x..w - x).map(move |c| r * stride + c))
+            };
+            let (n, sum) = ((w * h) as f64, each(0, 0).map(d).sum::<f64>());
+            let mean = sum / n;
+            let energy: f64 = each(0, 0).map(|i| (d(i) - mean).powi(2)).sum();
+            let moment = |side: usize| n * (side * side - 1) as f64 / 12.0;
+            let center = |v: usize, side: usize| v as f64 - (side - 1) as f64 * 0.5;
+            let sx = each(0, 0)
+                .map(|i| at(i) * center(i % stride, w))
+                .sum::<f64>();
+            let sy = each(0, 0)
+                .map(|i| at(i) * center(i / stride, h))
+                .sum::<f64>();
+            let dh = |i| second(i, 1);
+            let lap = |i| dh(i - stride) - 2.0 * dh(i) + dh(i + stride);
+            let power =
+                |x, y, d: &dyn Fn(usize) -> f64| each(x, y).map(|i| d(i).powi(2)).sum::<f64>();
+            let rms = |x, y, d: &dyn Fn(usize) -> f64| {
+                (power(x, y, d) / (6 * each(x, y).count()) as f64).sqrt()
+            };
+            let got = crate::kernels::encode_simd!(simd => block_stats(simd, &pixels, Some(&src), stride, (w, h)));
+            assert_eq!(got.mean, each(0, 0).map(at).sum::<f64>() / n);
+            assert_eq!(got.slope, [sx / moment(w), sy / moment(h)]);
+            assert_eq!(got.noise_mean, mean);
+            assert_eq!(got.noise_energy, energy);
+            assert_eq!(
+                got.lap,
+                (power(1, 1, &lap) / ((w - 2) * (h - 2)) as f64).sqrt() / 6.0
+            );
+            assert_eq!(
+                got.aniso,
+                (rms(1, 0, &dh) / rms(0, 1, &|i| second(i, stride))).ln()
+            );
+        }
+    }
+}
+
 /// White noise of 3 and 8 samples gives a lag-0 model whose synthesis has
 /// the source deviation within 10% in both halves of every plane, at 8 and
 /// 10 bits and in every subsampled format.
@@ -130,9 +187,7 @@ fn white_noise_synthesizes_its_deviation() {
     ] {
         for sigma in [3.0, 8.0] {
             let (frame, clean) = noisy_frame(bit_depth, chroma, (0.0, 0.0), |_, _| sigma);
-            let model = estimate(&frame, chroma, GrainModes::default())
-                .unwrap()
-                .unwrap();
+            let model = fit_noise(&frame, chroma);
             let name = format!("{bit_depth:?} {chroma:?} {sigma}");
             assert_eq!(model.ar_coeff_lag, 0, "{name}: {model:?}");
             let values: Vec<u32> = model.point_y.iter().map(|point| point.value).collect();
@@ -142,13 +197,9 @@ fn white_noise_synthesizes_its_deviation() {
             );
             let out = grained(bit_depth, chroma, &clean, &model);
             let scale = f64::from(1u32 << (bit_depth.bits() - 8));
-            for plane in 0..3 {
-                let width = WIDTH
-                    >> if plane == 0 {
-                        0
-                    } else {
-                        chroma.subsampling_x()
-                    };
+            let uv = chroma.subsampling_x();
+            for (plane, sub) in [0, uv, uv].into_iter().enumerate() {
+                let width = WIDTH >> sub;
                 for half in [0..width / 2, width / 2..width] {
                     let (measured, _) =
                         measure(&out[plane], &clean[plane], (width, 16), half.clone(), scale);
@@ -172,19 +223,13 @@ fn correlated_noise_synthesizes_its_correlation() {
         (BitDepth::Ten, PixelFormat::Yuv444),
     ] {
         let (frame, clean) = noisy_frame(bit_depth, chroma, (0.5, 0.3), |_, _| 5.0);
-        let model = estimate(&frame, chroma, GrainModes::default())
-            .unwrap()
-            .unwrap();
+        let model = fit_noise(&frame, chroma);
         let name = format!("{bit_depth:?} {chroma:?}");
         assert!(model.ar_coeff_lag >= 1, "{name}: {model:?}");
         let scale = f64::from(1u32 << (bit_depth.bits() - 8));
         let out = grained(bit_depth, chroma, &clean, &model);
-        for plane in 0..3 {
-            let sub = if plane == 0 {
-                0
-            } else {
-                chroma.subsampling_x()
-            };
+        let uv = chroma.subsampling_x();
+        for (plane, sub) in [0, uv, uv].into_iter().enumerate() {
             let (width, block) = (WIDTH >> sub, 16 >> sub);
             let (source_sigma, source_rho) = measure(
                 frame.samples()[plane].as_slice(),
@@ -222,9 +267,7 @@ fn chroma_noise_that_follows_luma_indexes_by_luma() {
         }
     };
     let (frame, clean) = noisy_frame(BitDepth::Eight, chroma, (0.0, 0.0), sigma);
-    let model = estimate(&frame, chroma, GrainModes::default())
-        .unwrap()
-        .unwrap();
+    let model = fit_noise(&frame, chroma);
     assert!(!model.chroma_scaling_from_luma);
     assert_ne!(model.cb_luma_mult, Some(128), "{model:?}");
     let out = grained(BitDepth::Eight, chroma, &clean, &model);
@@ -251,9 +294,7 @@ fn equal_noise_takes_chroma_scaling_from_luma() {
             if luma < 100.0 { 3.0 } else { 6.0 }
         },
     );
-    let model = estimate(&frame, PixelFormat::Yuv444, GrainModes::default())
-        .unwrap()
-        .unwrap();
+    let model = fit_noise(&frame, PixelFormat::Yuv444);
     assert!(model.chroma_scaling_from_luma, "{model:?}");
     assert!(model.point_cb.is_empty() && model.cb_mult.is_none());
     assert_eq!(model.ar_coeffs_cb.len(), 1);
@@ -289,9 +330,7 @@ fn chroma_420_pads_the_plane_without_points() {
             let (frame, _) = noisy_frame(BitDepth::Eight, chroma, (0.0, 0.0), |plane, _| {
                 if plane == noisy { 5.0 } else { 0.0 }
             });
-            let model = estimate(&frame, chroma, GrainModes::default())
-                .unwrap()
-                .unwrap();
+            let model = fit_noise(&frame, chroma);
             let name = format!("{chroma:?} {noisy}");
             let (own, other) = if noisy == 1 {
                 (&model.point_cb, &model.point_cr)
@@ -363,9 +402,7 @@ fn textured_frame_isolates_flat_noise() {
     let mut config = Config::new(WIDTH as u32, HEIGHT as u32);
     config.chroma = chroma;
     frame = SourceFrame::new(&config, 0, planes).unwrap();
-    let model = estimate(&frame, chroma, GrainModes::default())
-        .unwrap()
-        .unwrap();
+    let model = fit_noise(&frame, chroma);
     let out = grained(BitDepth::Eight, chroma, &clean, &model);
     let (measured, _) = measure(&out[0], &clean[0], (WIDTH, 16), 0..32, 1.0);
     assert!(
@@ -419,9 +456,7 @@ fn mixed_zero_and_noisy_blocks_keep_noise() {
     }
     let config = Config::new(WIDTH as u32, HEIGHT as u32);
     let mixed = SourceFrame::new(&config, 0, planes).unwrap();
-    let model = estimate(&mixed, PixelFormat::Yuv420, GrainModes::default())
-        .unwrap()
-        .unwrap();
+    let model = fit_noise(&mixed, PixelFormat::Yuv420);
     assert!(!model.point_y.is_empty(), "{model:?}");
 }
 
@@ -437,9 +472,7 @@ fn padded_420_chroma_with_nonzero_lag_codes_valid_ar() {
             if plane == 1 { 5.0 } else { 0.0 }
         },
     );
-    let model = estimate(&frame, PixelFormat::Yuv420, GrainModes::default())
-        .unwrap()
-        .unwrap();
+    let model = fit_noise(&frame, PixelFormat::Yuv420);
     assert!(model.ar_coeff_lag >= 1, "{model:?}");
     let lag = usize::from(model.ar_coeff_lag);
     let expected_taps = 2 * lag * (lag + 1);
@@ -779,6 +812,22 @@ fn slot_table_reuses_evicts_lru_and_enforces_layer_and_leading_rules() {
 
 #[test]
 fn denoise_residual_fit_matches_source_noise_and_rejects_clean_texture() {
+    fn synth<T: ReconSample>(
+        cfg: &Config,
+        planes: [(&[T], usize); 3],
+        model: &FilmGrainModel,
+    ) -> Vec<u16> {
+        let df = crate::test_support::decoded_frame(
+            cfg.bit_depth,
+            cfg.chroma,
+            planes[0].1,
+            planes.map(|(p, _)| p.to_vec()),
+        );
+        let grained = apply_film_grain(&df, model, 0x1357).unwrap();
+        let [y, _, _] = crate::frame::visible_planes(&grained);
+        y.into_iter().map(ReconSample::to_u16).collect()
+    }
+
     let modes = GrainModes::default();
     for (chroma, bit_depth, correlated) in [
         (PixelFormat::Monochrome, BitDepth::Eight, false),
@@ -840,70 +889,21 @@ fn denoise_residual_fit_matches_source_noise_and_rejects_clean_texture() {
                 "{chroma:?} {bit_depth:?}: expected AR lag >= 1 for correlated residual"
             );
         }
-        let luma_size = sizes[0];
-        let info = splot_recon::DecodedFrameInfo::new(
-            splot_recon::OutputIndex::new(0),
-            bit_depth,
-            chroma,
-            luma_size,
-            splot_recon::PlaneRect::new(0, 0, luma_size.width(), luma_size.height()).unwrap(),
-        )
-        .unwrap();
-        let synth_y = if bit_depth == BitDepth::Eight {
-            let make = |p: usize, s: splot_recon::PlaneSize| {
-                let data: Vec<u8> = denoised.samples()[p].iter().map(|&v| v as u8).collect();
-                let rect = splot_recon::PlaneRect::new(0, 0, s.width(), s.height()).unwrap();
-                splot_recon::Plane::from_vec(s, s.width(), rect, data).unwrap()
-            };
-            let (u, v) = if sizes.len() == 3 {
-                (Some(make(1, sizes[1])), Some(make(2, sizes[2])))
-            } else {
-                (None, None)
-            };
-            let df = splot_recon::DecodedFrame::try_new(
-                crate::test_simd_backend(),
-                info,
-                splot_recon::FramePlanes::new(make(0, sizes[0]), u, v),
-            )
-            .unwrap();
-            let grained = apply_film_grain(&df, &model, 0x1357).unwrap();
-            grained
-                .as_frame_ref()
-                .plane(splot_recon::PlaneId::Y)
-                .unwrap()
-                .visible_rows()
-                .flatten()
-                .map(|&v| f64::from(v))
-                .collect::<Vec<_>>()
-        } else {
-            let df = crate::test_support::decoded_frame(
-                bit_depth,
-                chroma,
-                luma_size.width(),
-                denoised.samples(),
-            );
-            let grained = apply_film_grain(&df, &model, 0x1357).unwrap();
-            grained
-                .as_frame_ref()
-                .plane(splot_recon::PlaneId::Y)
-                .unwrap()
-                .visible_rows()
-                .flatten()
-                .map(|&v| f64::from(v))
-                .collect::<Vec<_>>()
+        let synth_y = match denoised.planes() {
+            SourcePlanes::Eight(p) => synth(&cfg, p, &model),
+            SourcePlanes::Ten(p) => synth(&cfg, p, &model),
         };
-        let rms = |xs: &[f64]| (xs.iter().map(|v| v * v).sum::<f64>() / xs.len() as f64).sqrt();
-        let removed_y: Vec<f64> = noisy.samples()[0]
-            .iter()
-            .zip(&denoised.samples()[0])
-            .map(|(&s, &d)| f64::from(s) - f64::from(d))
-            .collect();
-        let added_y: Vec<f64> = synth_y
-            .iter()
-            .zip(&denoised.samples()[0])
-            .map(|(&g, &d)| g - f64::from(d))
-            .collect();
-        let (std_removed, std_added) = (rms(&removed_y), rms(&added_y));
+        let samples = denoised.samples();
+        let std_dev = |ys: &[u16]| {
+            let power: f64 = ys
+                .iter()
+                .zip(&samples[0])
+                .map(|(&s, &d)| (f64::from(s) - f64::from(d)).powi(2))
+                .sum();
+            (power / ys.len() as f64).sqrt()
+        };
+        let std_removed = std_dev(&noisy.samples()[0]);
+        let std_added = std_dev(&synth_y);
         let rel_err = (std_added - std_removed).abs() / std_removed.max(1e-6);
         assert!(
             rel_err < 0.25,

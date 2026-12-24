@@ -5,14 +5,11 @@
 //! refreshed reference slots and show-existing frames of the stream, and the
 //! frame header and OBUs each coded frame gives.
 //!
-//! The first frame, every frame `keyint` frames after the last key frame, and
-//! every scene cut the lookahead reports are closed-loop key frames; with the
-//! preset's `open_loop_key` every Nth periodic one is an open-loop key frame
-//! (§ 7.4.4) instead: the hidden layer-0 frame of the mini-GOP that ends at it,
-//! whose other frames are leading frames. The frames
-//! between key frames form mini-GOPs of the preset's `mini_gop_size` frames;
-//! the last mini-GOP before a key frame or the end of the input can be
-//! shorter. A mini-GOP codes its last frame first, then the middle frame of
+//! The first frame and scene cuts use closed-loop keys. With `open_loop_key`
+//! set to N, every Nth periodic key opens its mini-GOP as a hidden frame
+//! (§ 7.4.4). Explicit output pairs it with one regular frame (§ 6.17.2).
+//! The preset sets the maximum mini-GOP size between key frames.
+//! A mini-GOP codes its last frame first, then the middle frame of
 //! each open span, recursively. A frame coded before frames that precede it in
 //! display order is hidden, and a show-existing frame outputs it once those
 //! frames are out; every other frame is shown when coded. So size 1 is IPPP,
@@ -20,14 +17,12 @@
 //!
 //! A temporal unit holds the hidden frames coded since the last output and
 //! one output: a shown frame or a show-existing frame (§ 7.3.3, § 7.3.4,
-//! § 7.3.6). A key frame refreshes every slot and keeps only slot 0 valid
-//! (§ 7.23). A frame shown when coded above layer 0 is a non-reference frame
-//! (`refresh_frame_flags = 0`), except the last one of its mini-GOP: the
-//! § 5.18.2 `OrderHint` derivation needs a shown reference within half the
-//! order-hint window, and the other references of a mini-GOP are hidden. The
-//! frames coded after a non-reference frame up to the next reference frame
-//! read the same references: they form one wave and can code at the same
-//! time. Any other frame refreshes one slot: an empty one, else the one
+//! § 7.3.6). A closed-loop key refreshes every slot and keeps only slot 0 valid
+//! (§ 7.23). Shown frames above layer 0 can refresh slots for repeats,
+//! explicit open-loop output or the shown reference that § 5.18.2 needs
+//! within half the order-hint window. Frames through the next slot update
+//! read the same references and can code in parallel.
+//! A refresh selects an empty slot first, then the one
 //! with the oldest display index that no show-existing frame waits for,
 //! other than the newest frame shown when coded, which the § 5.18.2
 //! derivation reads (mini-GOPs of 16 and more fill every slot). The
@@ -254,8 +249,6 @@ pub(crate) struct GopPlanner {
     /// See [`Self::set_window`].
     window_end: u64,
     after_output: bool,
-    /// Display index of the last frame of the mini-GOP being planned.
-    last_display: u64,
     /// Every this many mini-GOPs code their first frame intra-only; `0` never.
     intra_only: u64,
     /// Mini-GOPs planned since the start.
@@ -300,7 +293,31 @@ pub(crate) struct GopPlanner {
     /// Backward reference update (`enable_bru`): inter frames update slot 0 in place.
     bru: bool,
     adapt_ref_layers: bool,
-    active_reference_layers: u8,
+}
+
+struct DisplayOrder {
+    first: u64,
+    last: u64,
+    coded: Vec<u64>,
+    reference_layers: u8,
+}
+
+impl DisplayOrder {
+    fn len(&self) -> usize {
+        if self.coded.is_empty() {
+            (self.last - self.first + 1) as usize
+        } else {
+            self.coded.len()
+        }
+    }
+
+    fn display(&self, index: usize) -> u64 {
+        if self.coded.is_empty() {
+            self.first + index as u64
+        } else {
+            self.coded.get(index).copied().unwrap_or(self.last + 1)
+        }
+    }
 }
 
 impl GopPlanner {
@@ -323,7 +340,6 @@ impl GopPlanner {
             flashes: Vec::new(),
             window_end: 0,
             after_output: true,
-            last_display: 0,
             intra_only: 0,
             mini_gops: 0,
             intra_only_next: false,
@@ -340,7 +356,6 @@ impl GopPlanner {
             embedded_layers: 1,
             bru: false,
             adapt_ref_layers: false,
-            active_reference_layers: u8::MAX,
             switch_frames: 0,
             switch_kind: SwitchKind::Switch,
             switch_next: false,
@@ -352,7 +367,6 @@ impl GopPlanner {
     pub(crate) fn with_reference_layers(self, reference_layers: u8) -> Self {
         Self {
             reference_layers,
-            active_reference_layers: reference_layers,
             ..self
         }
     }
@@ -383,7 +397,6 @@ impl GopPlanner {
             key_display: start_display,
             hint_base: start_display,
             scheduled_key: start_display,
-            last_display: start_display,
             ..self
         }
     }
@@ -453,9 +466,8 @@ impl GopPlanner {
 
     /// The planner that codes every `every`th periodic key frame, `keyint`
     /// frames after the key frame before it, as an open-loop key frame: the
-    /// hidden layer-0 frame of the mini-GOP that ends at it, whose other
-    /// frames are its leading frames. A scene cut and a key frame with no
-    /// frame before it in its mini-GOP stay closed-loop; `0` never codes one.
+    /// hidden layer-0 frame of its mini-GOP. Scene cuts and keys without
+    /// preceding pictures in the group stay closed-loop. Zero disables OLK.
     pub(crate) fn with_open_loop_key(self, every: u8) -> Self {
         Self {
             open_loop_key: u64::from(every),
@@ -744,26 +756,37 @@ impl GopPlanner {
                 self.restrict(anchor);
             }
             let start = anchor + 1;
-            if self.sef_repeat && self.repeats.iter().any(|&r| r > start && r <= last) {
-                self.plan_mini_gop_with_repeats(start, last, key_at, &mut steps)?;
+            let coded = if self.sef_repeat && self.repeats.iter().any(|&r| r > start && r <= last) {
+                (start..=last)
+                    .filter(|&d| d == start || !self.is_marked_repeat(d, key_at))
+                    .collect()
             } else {
-                self.last_display = last;
-                let span = last - anchor;
-                self.active_reference_layers = if self.adapt_ref_layers
-                    && self.reference_layers > 0
-                    && self.reference_layers < u8::MAX
-                    && span > 8
-                {
-                    u8::MAX
-                } else {
-                    self.reference_layers
-                };
-                self.place(anchor, last, 0, &mut steps)?;
-            }
+                Vec::new()
+            };
+            let reference_layers = if self.olk_output(start) {
+                let reserved = 2 + usize::from(!coded.is_empty());
+                self.ref_slots.saturating_sub(reserved) as u8
+            } else if !coded.is_empty()
+                || self.adapt_ref_layers && self.reference_layers > 0 && last - anchor > 8
+            {
+                u8::MAX
+            } else {
+                self.reference_layers
+            };
+            let order = DisplayOrder {
+                first: start,
+                last,
+                coded,
+                reference_layers,
+            };
+            self.place(&order, 0, order.len(), 0, &mut steps)?;
         }
         if let Some(open_loop) = self.open_loop_display.take() {
+            let output = (!self.implicit_output).then_some(first);
             for held in &mut self.slots {
-                if held.is_some_and(|held| held.display_index != open_loop) {
+                if held.is_some_and(|held| {
+                    held.display_index != open_loop && Some(held.display_index) != output
+                }) {
                     *held = None;
                 }
             }
@@ -772,39 +795,63 @@ impl GopPlanner {
         Ok(steps)
     }
 
-    /// Codes `hi` at `layer` and the frames between the coded frame `lo` and `hi`.
-    fn place(&mut self, lo: u64, hi: u64, layer: u8, steps: &mut Vec<GopStep>) -> Result<()> {
-        if hi - lo == 1 {
-            if layer == 0 && self.repack_hidden() {
-                let slot =
-                    self.code_hidden_inter(hi, steps, "a layer-0 frame without a reference slot")?;
-                self.flush_pending_sef(steps);
-                self.defer_hidden(slot, hi);
-                return Ok(());
-            }
-            self.flush_pending_sef(steps);
-            let keep_slot = hi + 1 == self.last_display && self.advance_shown();
-            let base = self.code(hi, FrameType::Inter, true, layer, keep_slot)?;
-            steps.push(GopStep::Code(base));
-            if self.embedded_layers > 1 {
-                steps.push(self.code_embedded_layer1(&base)?);
-            }
-            return Ok(());
-        }
-        let frame_type = if self.open_loop_display == Some(hi) {
+    /// Codes the last picture in `lo..hi` first. Only the coded pictures split
+    /// the pyramid. Each output carries its repeats before the next output.
+    fn place(
+        &mut self,
+        order: &DisplayOrder,
+        lo: usize,
+        hi: usize,
+        layer: u8,
+        steps: &mut Vec<GopStep>,
+    ) -> Result<()> {
+        let display = order.display(hi - 1);
+        let repeats = display + 1..order.display(hi);
+        let hidden = hi - lo > 1 || layer == 0 && self.repack_hidden();
+        let kind = if self.open_loop_display == Some(display) {
             FrameType::Key
         } else {
             FrameType::Inter
         };
-        let frame = self.code(hi, frame_type, false, layer, true)?;
+        let keep = hidden
+            || !repeats.is_empty()
+            || hi + 1 == order.len()
+                && !self.olk_output(order.first)
+                && (!order.coded.is_empty() || self.advance_shown(order.last));
+        if !hidden {
+            self.flush_pending_sef(steps);
+        }
+        let output = self.olk_output(display);
+        let mut frame = self.code(display, kind, !hidden, layer, keep || output)?;
+        if output {
+            let slot = self.hidden_slot(order.last)?;
+            frame.leading = false;
+            frame.ref_slots = 1 << slot;
+            frame.primary_slot = Some(slot);
+        }
         steps.push(GopStep::Code(frame));
-        self.fill(lo, hi, layer + 1, steps)?;
-        self.flush_pending_sef(steps);
-        let slot = self.hidden_slot(hi)?;
-        if self.repack_hidden() {
-            self.defer_hidden(slot, hi);
-        } else {
-            self.show_hidden(slot, hi, true, steps);
+        if hidden {
+            let mut lo = lo;
+            if frame.open_loop && !self.implicit_output {
+                self.place(order, lo, lo + 1, layer + 1, steps)?;
+                lo += 1;
+            }
+            self.fill(order, lo, hi, layer + 1, steps)?;
+            self.flush_pending_sef(steps);
+            let slot = self.hidden_slot(display)?;
+            if self.repack_hidden() && repeats.is_empty() {
+                self.defer_hidden(slot, display);
+            } else {
+                self.show_hidden(slot, display, hi - lo == 1 || self.after_output, steps);
+            }
+        } else if self.embedded_layers > 1 {
+            steps.push(self.code_embedded_layer1(&frame)?);
+        }
+        if !repeats.is_empty() {
+            let slot = frame.first_refresh_slot().ok_or(Error::Unsupported {
+                what: "a repeat of a frame without a reference slot",
+            })?;
+            self.emit_repeats(slot, repeats, steps);
         }
         Ok(())
     }
@@ -813,24 +860,10 @@ impl GopPlanner {
     /// [`Self::with_reference_layers`] limit it does so only when the next
     /// mini-GOP could leave half the order-hint window of the newest shown
     /// frame, whose slot no hidden frame takes (§ 5.18.2).
-    fn advance_shown(&self) -> bool {
-        let next_last = self.last_display + self.mini_gop_size;
+    fn advance_shown(&self, last: u64) -> bool {
+        let next_last = last + self.mini_gop_size;
         self.reference_layers == u8::MAX
             || next_last >= self.max_disp_display() + self.half_order_hint_window()
-    }
-
-    fn code_hidden_inter(
-        &mut self,
-        display: u64,
-        steps: &mut Vec<GopStep>,
-        missing_slot: &'static str,
-    ) -> Result<u32> {
-        let frame = self.code(display, FrameType::Inter, false, 0, true)?;
-        let slot = frame
-            .first_refresh_slot()
-            .ok_or(Error::Unsupported { what: missing_slot })?;
-        steps.push(GopStep::Code(frame));
-        Ok(slot)
     }
 
     fn hidden_slot(&self, display: u64) -> Result<u32> {
@@ -876,16 +909,26 @@ impl GopPlanner {
         self.after_output = true;
     }
 
-    /// Codes the frames between the coded frames `lo` and `hi` from `layer` on.
-    fn fill(&mut self, lo: u64, hi: u64, layer: u8, steps: &mut Vec<GopStep>) -> Result<()> {
-        if layer > self.active_reference_layers {
-            for display in lo + 1..hi {
-                self.place(display - 1, display, layer, steps)?;
+    fn fill(
+        &mut self,
+        order: &DisplayOrder,
+        lo: usize,
+        hi: usize,
+        layer: u8,
+        steps: &mut Vec<GopStep>,
+    ) -> Result<()> {
+        if layer > order.reference_layers {
+            for index in lo + 1..hi {
+                self.place(order, index - 1, index, layer, steps)?;
             }
         } else if hi - lo > 1 {
-            let mid = lo + (hi - lo) / 2;
-            self.place(lo, mid, layer, steps)?;
-            self.fill(mid, hi, layer + 1, steps)?;
+            let mid = if lo == 1 && hi == order.len() && self.olk_output(order.first) {
+                lo + (hi - lo).div_ceil(2)
+            } else {
+                lo + (hi - lo) / 2
+            };
+            self.place(order, lo, mid, layer, steps)?;
+            self.fill(order, mid, hi, layer + 1, steps)?;
         }
         Ok(())
     }
@@ -1116,6 +1159,13 @@ impl GopPlanner {
         })
     }
 
+    /// An explicit OLK unit outputs its first display as a regular frame.
+    /// Leading frames cannot overwrite either refreshed slot (§ 6.17.2).
+    /// A leading picture with repeats needs a third slot.
+    fn olk_output(&self, display: u64) -> bool {
+        !self.implicit_output && self.open_loop_display.is_some() && display == self.next_display
+    }
+
     /// Whether `display_index` precedes the open-loop key frame being planned.
     fn leading(&self, display_index: u64) -> bool {
         self.open_loop_display
@@ -1148,7 +1198,11 @@ impl GopPlanner {
             .filter(|&slot| Some(slot) != pinned)
             .filter_map(|slot| {
                 self.slots[slot]
-                    .filter(|held| !held.awaiting_show && self.tlayer(held.layer) >= tlayer)
+                    .filter(|held| {
+                        !held.awaiting_show
+                            && self.tlayer(held.layer) >= tlayer
+                            && !self.olk_output(held.display_index)
+                    })
                     .map(|held| {
                         (
                             Some(held.display_index) == newest_shown,

@@ -164,7 +164,6 @@ impl EncoderReferences {
         ));
         self.buffer.update(index, &update, false);
         self.buffer.note_frame(core.obu_type, true, &update);
-        self.leading = self.leading && !core.obu_type.is_regular_frame();
         self.settle()?;
         Ok(shared)
     }

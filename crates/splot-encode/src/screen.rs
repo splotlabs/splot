@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use splot_recon::{PlaneSize, ReconSample};
+use splot_recon::{PlaneSize, PlaneSlice, ReconSample};
 
 use crate::frame::{SourceFrame, SourcePlanes};
 use crate::hme::Plane;
@@ -125,16 +125,16 @@ pub(crate) fn uniform_factor_4x4() -> u32 {
     out[0]
 }
 
-fn compute_hashes(
-    plane: &Plane<u16>,
+fn compute_hashes<T: ReconSample>(
+    plane: PlaneSlice<'_, T>,
     side: usize,
     y_step: usize,
-    row_fn: impl Fn(&[u16], &mut [u32]),
+    row_fn: impl Fn(&[T], &mut [u32]),
     col_fn: impl Fn(&[&[u32]], &mut [u32]),
 ) -> DenseHashes {
     let (cols, rows) = (
-        plane.width.saturating_sub(side - 1),
-        plane.height.saturating_sub(side - 1),
+        plane.width().saturating_sub(side - 1),
+        plane.height().saturating_sub(side - 1),
     );
     if cols == 0 || rows == 0 {
         return DenseHashes {
@@ -145,9 +145,9 @@ fn compute_hashes(
     }
     let mut hashes = vec![0u32; cols * rows];
     let mut ring = vec![0u32; cols * side];
-    for y in 0..plane.height {
+    for y in 0..plane.height() {
         let slot = (y % side) * cols;
-        row_fn(&plane.row(y)[..plane.width], &mut ring[slot..slot + cols]);
+        row_fn(plane.row(y), &mut ring[slot..slot + cols]);
         if y + 1 >= side {
             let top = y + 1 - side;
             if y_step > 1 && !top.is_multiple_of(y_step) {
@@ -164,7 +164,7 @@ fn compute_hashes(
     DenseHashes { hashes, cols, rows }
 }
 
-fn hashes_8x8(plane: &Plane<u16>, y_step: usize) -> DenseHashes {
+fn hashes_8x8<T: ReconSample>(plane: PlaneSlice<'_, T>, y_step: usize) -> DenseHashes {
     let k = kernels();
     compute_hashes(
         plane,
@@ -175,16 +175,16 @@ fn hashes_8x8(plane: &Plane<u16>, y_step: usize) -> DenseHashes {
     )
 }
 
-fn hashes_4x4(plane: &Plane<u16>) -> DenseHashes {
+fn hashes_4x4<T: ReconSample>(plane: PlaneSlice<'_, T>) -> DenseHashes {
     compute_hashes(plane, 4, 1, hash_row_4, |rows, out| {
         hash_col_4(core::array::from_fn(|i| rows[i]), out);
     })
 }
 
 /// Whether the positions of `plane` fit in a [`HashEntry`].
-fn hashable(plane: &Plane<u16>) -> bool {
+fn hashable<T: ReconSample>(plane: PlaneSlice<'_, T>) -> bool {
     let sides = 8..usize::from(u16::MAX);
-    sides.contains(&plane.width) && sides.contains(&plane.height)
+    sides.contains(&plane.width()) && sides.contains(&plane.height())
 }
 
 impl SourceHashTables {
@@ -192,17 +192,18 @@ impl SourceHashTables {
     /// when a frame of `preset` searches them; `None` for a frame that is not
     /// [`hashable`].
     pub(crate) fn new(frame: &SourceFrame, preset: &PresetParams) -> Option<Self> {
-        let size = *frame.plane_sizes().first()?;
-        let plane = match frame.planes() {
-            SourcePlanes::Eight([(luma, _), ..]) => luma_plane(luma, size),
-            SourcePlanes::Ten([(luma, _), ..]) => luma_plane(luma, size),
-        };
         let build_4x4 = preset.fast_me.values().iter().any(|&level| level <= 1)
             && preset.min_block_log2.values().iter().any(|&log2| log2 <= 2);
-        Self::of_plane(&plane, build_4x4)
+        match frame.planes() {
+            SourcePlanes::Eight(planes) => Self::of_luma(frame.views(planes)[0]?, build_4x4),
+            SourcePlanes::Ten(planes) => Self::of_luma(frame.views(planes)[0]?, build_4x4),
+        }
     }
 
-    pub(crate) fn of_plane(plane: &Plane<u16>, build_4x4: bool) -> Option<Self> {
+    pub(crate) fn of_luma<T: ReconSample>(
+        plane: PlaneSlice<'_, T>,
+        build_4x4: bool,
+    ) -> Option<Self> {
         hashable(plane).then(|| {
             let scratch = &mut HashBuildScratch::new();
             let mut table = |hashes: &DenseHashes, side, uniform_factor| {
@@ -214,15 +215,6 @@ impl SourceHashTables {
             }
         })
     }
-}
-
-fn luma_plane<T: ReconSample>(luma: &[T], size: PlaneSize) -> Plane<u16> {
-    let width = size.width();
-    Plane::build(width, size.height(), 0, |y, row| {
-        for (dst, src) in row.iter_mut().zip(&luma[y * width..][..width]) {
-            *dst = src.to_u16();
-        }
-    })
 }
 
 struct HashBuildScratch {
@@ -242,8 +234,8 @@ impl HashBuildScratch {
 }
 
 impl BlockHashTable {
-    fn build(
-        plane: &Plane<u16>,
+    fn build<T: ReconSample>(
+        plane: PlaneSlice<'_, T>,
         dense: &DenseHashes,
         side: usize,
         uniform_factor: u32,
@@ -255,7 +247,7 @@ impl BlockHashTable {
             let row = plane.row(y);
             let hrow = &dense.hashes[y * dense.cols..][..dense.cols];
             for (&h, &sample) in hrow.iter().zip(&row[..dense.cols]) {
-                if h != u32::from(sample).wrapping_mul(uniform_factor) {
+                if h != u32::from(sample.to_u16()).wrapping_mul(uniform_factor) {
                     raw_counts[hash_bucket(h)] += 1;
                 }
             }
@@ -282,7 +274,7 @@ impl BlockHashTable {
             let hrow = &dense.hashes[y * dense.cols..][..dense.cols];
             for x in 0..dense.cols {
                 let h = hrow[x];
-                if h == u32::from(row[x]).wrapping_mul(uniform_factor) {
+                if h == u32::from(row[x].to_u16()).wrapping_mul(uniform_factor) {
                     continue;
                 }
                 let b = hash_bucket(h);
@@ -325,8 +317,8 @@ impl BlockHashTable {
     }
 }
 
-fn dominant_frame_mvs(
-    source: &Plane<u16>,
+fn dominant_frame_mvs<T: ReconSample>(
+    source: PlaneSlice<'_, T>,
     src8: &DenseHashes,
     hash8: &BlockHashTable,
 ) -> ([(i32, i32); MAX_DOMINANT_MVS], usize) {
@@ -336,7 +328,7 @@ fn dominant_frame_mvs(
         let row = source.row(sy);
         for sx in (0..src8.cols).step_by(16) {
             let hash = src8.hashes[sy * src8.cols + sx];
-            if hash == u32::from(row[sx]).wrapping_mul(hash8.uniform_factor) {
+            if hash == u32::from(row[sx].to_u16()).wrapping_mul(hash8.uniform_factor) {
                 continue;
             }
             let matches = || hash8.bucket(hash).iter().filter(|e| e.hash == hash);
@@ -375,12 +367,13 @@ impl InterHashIndex {
     /// The index of `source` over the `tables` of its list references, `None`
     /// for a reference without them. With `fast`, only the first reference and
     /// the even rows of the source are hashed.
-    pub(crate) fn build(
-        source: &Plane<u16>,
+    pub(crate) fn build<T: ReconSample>(
+        source: &Plane<T>,
         tables: impl IntoIterator<Item = Option<Arc<SourceHashTables>>>,
         search_4x4: bool,
         fast: bool,
     ) -> Option<Self> {
+        let source = source.visible()?;
         if !hashable(source) {
             return None;
         }
@@ -412,10 +405,10 @@ impl InterHashIndex {
         }
     }
 
-    pub(crate) fn search(
+    pub(crate) fn search<T: ReconSample>(
         &self,
-        source: &Plane<u16>,
-        ref_plane: &Plane<u16>,
+        source: &Plane<T>,
+        ref_plane: &Plane<T>,
         ref_frame: usize,
         block: (usize, usize, usize, usize),
         rate: &impl Fn(i32, i32) -> u64,
@@ -466,14 +459,14 @@ impl InterHashIndex {
 }
 
 #[expect(clippy::too_many_arguments, reason = "hash table lookup helper")]
-fn lookup_table(
-    source: &Plane<u16>,
-    ref_plane: &Plane<u16>,
+fn lookup_table<T: ReconSample>(
+    source: &Plane<T>,
+    ref_plane: &Plane<T>,
     table: &BlockHashTable,
     src_hashes: &DenseHashes,
     (left, top, width, height): (usize, usize, usize, usize),
     dims: BlockDims,
-    src_ptr: &[u16],
+    src_ptr: &[T],
     rate: &impl Fn(i32, i32) -> u64,
     best: &mut Option<((i32, i32), u64, u32)>,
 ) {
@@ -505,7 +498,7 @@ fn lookup_table(
         let Some(&sample) = source.row(sy).get(sx) else {
             continue;
         };
-        if h == u32::from(sample).wrapping_mul(table.uniform_factor) {
+        if h == u32::from(sample.to_u16()).wrapping_mul(table.uniform_factor) {
             continue;
         }
         let matches = table.bucket(h).iter().filter(|e| e.hash == h).count();

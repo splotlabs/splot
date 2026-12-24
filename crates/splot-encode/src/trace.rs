@@ -382,8 +382,9 @@ pub enum ModeOutcome {
     Selected,
     /// Another trial of the comparison cost less.
     Rejected,
-    /// The deadzone trial ranked inside the preset's `full_trials`: the
-    /// candidate got a full trial.
+    /// The candidate got a full trial: its deadzone trial ranked inside the
+    /// preset's `full_trials`, or an IntraBC copy was near a palette or FSC
+    /// leaf that won the deadzone trials.
     Advanced,
     /// The deadzone trial ranked outside the preset's `full_trials`: the
     /// candidate got no full trial.

@@ -139,6 +139,9 @@ impl SearchPlanes {
     }
 }
 
+/// A list reference and a vector `(dx, dy)` of whole samples.
+pub(crate) type WholeVector = (usize, (i32, i32));
+
 /// The motion search state of one frame.
 pub(crate) struct MotionSearch {
     planes: SearchPlanes,
@@ -325,39 +328,45 @@ impl MotionSearch {
         leaf_view(self.open_loop.get(ref_frame)?.as_ref()?, block)
     }
 
-    /// The reference samples of `block` and their stride at the lookahead
-    /// vector with the lowest SAD, or at the zero vector of reference 0 when
-    /// the lookahead has none; `None` when that reference is scaled.
-    pub(crate) fn open_loop_prediction(
+    /// The lookahead vector with the lowest SAD for `block`, or the zero vector
+    /// of reference 0 when the lookahead has none; `None` when that reference is
+    /// scaled.
+    pub(crate) fn open_loop_vector(
         &self,
         block: (usize, usize, usize, usize),
-    ) -> Option<(&[u16], usize)> {
-        let (x, y, width, height) = block;
+    ) -> Option<WholeVector> {
         let (reference, mv) = (0..self.planes.references.len())
             .filter_map(|r| Some((r, self.open_loop_leaf(r, block)?)))
             .min_by_key(|(_, leaf)| leaf.sad)
             .and_then(|(r, leaf)| Some((r, leaf.seeds[0]?)))
             .unwrap_or((0, MotionVector::default()));
-        let reference = self.planes.unscaled(reference)?;
-        let (x, y) = (x as i32 + mv.col / FULL, y as i32 + mv.row / FULL);
-        let samples = reference.full.block(x, y, width, height)?;
-        Some((samples, reference.full.stride))
+        self.readable((reference, (mv.col / FULL, mv.row / FULL)), block)
+    }
+
+    /// `vector` when the search has the samples that it gives `block`.
+    pub(crate) fn readable(
+        &self,
+        vector: WholeVector,
+        block: (usize, usize, usize, usize),
+    ) -> Option<WholeVector> {
+        self.samples_at(vector, block).map(|_| vector)
+    }
+
+    /// The samples that `vector` gives `block` and their stride; `None` when its
+    /// reference is scaled.
+    pub(crate) fn samples_at(
+        &self,
+        (reference, (dx, dy)): WholeVector,
+        (x, y, width, height): (usize, usize, usize, usize),
+    ) -> Option<(&[u16], usize)> {
+        let reference = &self.planes.unscaled(reference)?.full;
+        let samples = reference.block(x as i32 + dx, y as i32 + dy, width, height)?;
+        Some((samples, reference.stride))
     }
 
     /// The lookahead open-loop motion fields stored for each list reference.
     pub(crate) fn open_loop(&self) -> &[Option<Arc<FrameMotion>>] {
         &self.open_loop
-    }
-
-    /// Co-located SAD between `source` and `ref 0` over `(left, top, width, height)`.
-    pub(crate) fn colocated_sad(&self, block: (usize, usize, usize, usize)) -> Option<u64> {
-        let (left, top, width, height) = block;
-        let reference = &self.planes.references.first()?.full;
-        let dims = BlockDims::new(width, height).ok()?;
-        let (src, stride) = self.planes.source_at(block)?;
-        let pred = reference.block(left as i32, top as i32, width, height)?;
-        let sad = fullpel_sad(src, stride, pred, reference.stride, dims);
-        Some(u64::from(sad))
     }
 
     #[cfg(test)]
@@ -897,9 +906,7 @@ impl MotionSearch {
                 return (best.1, false, best.0, true);
             }
         }
-        if (self.fast_me < 2
-            || (u64::from(best_sad) << decimate)
-                > (((width * height) as u64) << usize::from(width.max(height) >= 16)))
+        if (self.fast_me < 2 || (u64::from(best_sad) << decimate) > (width * height) as u64 >> 2)
             && let Some((hpos, hcost, hsad)) = ref_frame
                 .filter(|&r| self.fast_me < 2 || r == 0 || width.max(height) <= 32)
                 .and_then(|r| self.hash_search_cost(r, block, pred))
@@ -1233,8 +1240,11 @@ impl MotionSearch {
 
     /// The SAD of `block` at the zero vector of an unscaled reference 0.
     pub(crate) fn zero_sad(&self, block: (usize, usize, usize, usize)) -> Option<u64> {
-        self.planes.unscaled(0)?;
-        self.colocated_sad(block)
+        let (reference, reference_stride) = self.samples_at((0, (0, 0)), block)?;
+        let (source, stride) = self.planes.source_at(block)?;
+        let dims = BlockDims::new(block.2, block.3).ok()?;
+        let sad = fullpel_sad(source, stride, reference, reference_stride, dims);
+        Some(u64::from(sad))
     }
 
     pub(crate) fn mv_sad_strided(
@@ -2082,28 +2092,28 @@ mod tests {
         }
     }
 
-    #[test]
-    fn inter_hash_index_recovers_large_shift_and_quantized_recon() {
-        let make_plane = |pad: usize, ox: usize, oy: usize, delta: i16| {
-            Plane::build(256, 192, pad, |y, row| {
-                row.fill(234);
+    fn check_hash_search<T: splot_recon::ReconSample>() {
+        let make_plane = |pad: usize, ox: usize, oy: usize, delta: u16| {
+            Plane::<T>::build(256, 192, pad, |y, row| {
+                let sample = |value| T::try_from_u16(value).unwrap();
+                row.fill(sample(234));
                 if (oy + 8..oy + 16).contains(&y) {
                     let dy = y - (oy + 8);
                     for dx in 0..8 {
-                        let v = if (dx + dy * 2).is_multiple_of(3) {
-                            44i16
+                        let dark = (dx + dy * 2).is_multiple_of(3);
+                        let value: u16 = if dark { 44 } else { 234 };
+                        row[ox + 8 + dx] = sample(if (dx ^ dy) & 1 == 0 {
+                            value + delta
                         } else {
-                            234i16
-                        };
-                        row[ox + 8 + dx] = (v + if (dx ^ dy) & 1 == 0 { delta } else { -delta })
-                            .clamp(0, 255) as u16;
+                            value - delta
+                        });
                     }
                 }
             })
         };
         let reference = make_plane(EDGE, 16, 16, 0);
         let source = make_plane(0, 160, 112, 0);
-        let tables = SourceHashTables::of_plane(&reference, true).map(Arc::new);
+        let tables = SourceHashTables::of_luma(reference.visible().unwrap(), true).map(Arc::new);
         let idx = InterHashIndex::build(&source, [tables], true, false).unwrap();
         let hit = idx.search(&source, &reference, 0, (160, 112, 16, 16), &|_, _| 0);
         assert_eq!(hit, Some(((-144, -96), 0, 0)));
@@ -2111,5 +2121,11 @@ mod tests {
         let noisy_ref = make_plane(EDGE, 16, 16, 1);
         let hit_q = idx.search(&source, &noisy_ref, 0, (160, 112, 16, 16), &|_, _| 0);
         assert_eq!(hit_q.map(|(mv, ..)| mv), Some((-144, -96)));
+    }
+
+    #[test]
+    fn inter_hash_index_recovers_large_shift_and_quantized_recon() {
+        check_hash_search::<u8>();
+        check_hash_search::<u16>();
     }
 }

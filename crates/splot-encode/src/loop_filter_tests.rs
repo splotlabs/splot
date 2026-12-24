@@ -17,6 +17,7 @@ use splot_recon::BitDepth;
 
 use super::ccso::{CcsoInput, class_sums};
 use super::cdef_rate;
+use super::samples::{FilterFrames, Stage};
 use crate::config::{Config, RateControlMode, TileLayout};
 use crate::encoder::{CodedFrame, FrameCoder};
 use crate::frame::{SourceFrame, visible_planes};
@@ -332,8 +333,8 @@ fn ccso_classes_match_the_decoder_output(tiled: bool) {
     let (seq, _) = headers(&coded.temporal_unit);
     assert_eq!(seq.filter.disable_loopfilters_across_tiles, tiled);
     let view = seq.clone();
-    let recon = &coded.recon;
     let (_, start, ..) = coded.reference.unwrap();
+    let mut recon = coded.recon.into_inner().unwrap();
     let cases = [
         ccso_plane((false, 2, false), (1, 0, 3), |k| ((k * 5 + 3) % 8) as u8),
         ccso_plane((false, 5, true), (0, 1, 1), |k| (7 - k % 8) as u8),
@@ -360,17 +361,17 @@ fn ccso_classes_match_the_decoder_output(tiled: bool) {
         assert!(grid.rows * grid.cols > 1, "{grid:?}");
         let on = vec![vec![1; grid.rows * grid.cols]; 3];
         let recorder = FilterRecorder::new(&seq, &core).unwrap();
-        let out = apply_loop_filters(&seq, &core, &recorder, recon, (&[], &on, None), &[]).unwrap();
+        let out =
+            apply_loop_filters(&seq, &core, &recorder, &recon, (&[], &on, None), &[]).unwrap();
         let source = SourceFrame::new(&config, 0, visible_planes(&out)).unwrap();
         let (width, height) = (config.width as usize, config.height as usize);
         let padded = PaddedSource::new(&source, config.chroma, width + 8, height + 8);
+        let frames = FilterFrames::new(&seq, &recorder, &padded, (&core, vec![recon])).unwrap();
         let input = CcsoInput {
             seq: &seq,
             core: &core,
             start: &start,
-            deblocked: recon,
-            filtered: recon,
-            source: &padded,
+            frames: &frames,
             lambda: Lambda::from_qindex(u32::from(qp), config.bit_depth).unwrap(),
             pool: None,
             reuse: None,
@@ -413,6 +414,7 @@ fn ccso_classes_match_the_decoder_output(tiled: bool) {
             );
             assert!(moved >= 2, "case {index} plane {plane}: {sums:?}");
         }
+        recon = frames.into_frame(Stage::Recon);
     }
 }
 

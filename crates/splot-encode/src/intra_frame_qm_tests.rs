@@ -36,7 +36,7 @@ fn qm_stream(
 
 const CASES: [((PixelFormat, BitDepth, u16), u8, u8); 3] = [
     ((PixelFormat::Yuv420, BitDepth::Eight, 160), 2, 8),
-    ((PixelFormat::Yuv444, BitDepth::Ten, 240), 3, 11),
+    ((PixelFormat::Yuv444, BitDepth::Ten, 234), 3, 11),
     ((PixelFormat::Yuv422, BitDepth::Eight, 200), 1, 13),
 ];
 
@@ -50,6 +50,10 @@ fn qm_streams_decode_to_the_encoder_recon_on_any_thread_count() {
     each_case(CASES, |(case, quant_matrices, level)| {
         let name = format!("{case:?} quant_matrices {quant_matrices}");
         let (units, recon, cores) = qm_stream(case, quant_matrices, 1);
+        assert!(
+            matches!(parsed_qm_obus(&units).as_slice(), [qm] if qm.qm_bit_map == 0 && qm.chroma_info_present),
+            "{name}: expected one declaration of the default matrices"
+        );
         let mut filters = [false; 5];
         for core in cores
             .iter()
@@ -244,70 +248,52 @@ fn encode_packets(cfg: &Config, frames: u32) -> Vec<Vec<u8>> {
     crate::test_support::encode_units(cfg, (0..frames).map(|i| panning_frame(cfg, i)))
 }
 
-/// Multi-key-frame stream (`keyint = 2`, 4 frames): `reset_qm()` runs at each
-/// key frame and `OBU_QUANTIZATION_MATRIX` is re-emitted before every key
-/// frame TU; `splot decode` matches encoder recon and lossless refuses `4`.
 #[test]
-fn user_qm_reemits_before_every_key_frame_and_refuses_lossless() {
-    let mut cfg = config(136, 72, BitDepth::Eight, 6, 160);
-    cfg.keyint = core::num::NonZeroU32::new(2).unwrap();
-    cfg.preset_overrides
-        .push(("quant_matrices".into(), "4".into()));
-    let packets = encode_packets(&cfg, 4);
-    let mut key_frames = 0usize;
-    for (idx, packet) in packets.iter().enumerate() {
-        let parsed = splot_core::annexb::parse_annex_b_obus_partial(packet);
-        assert!(parsed.error.is_none(), "packet {idx}: {:?}", parsed.error);
-        let qm_positions: Vec<usize> = parsed
-            .obus
-            .iter()
-            .enumerate()
-            .filter_map(|(i, env)| {
-                (env.header.obu_type == ObuType::QuantizationMatrix).then_some(i)
-            })
-            .collect();
-        let key_pos = parsed.obus.iter().position(|env| {
-            matches!(
-                env.header.obu_type,
-                ObuType::ClosedLoopKey | ObuType::OpenLoopKey
-            )
-        });
-        if let Some(key_pos) = key_pos {
-            key_frames += 1;
-            assert_eq!(
-                qm_positions.len(),
-                1,
-                "packet {idx}: key frame TU must carry exactly one QM OBU"
-            );
+fn qm_reemits_before_every_key_frame_and_refuses_lossless() {
+    for mode in ["1", "2", "3", "4"] {
+        let mut cfg = config(136, 72, BitDepth::Eight, 6, 160);
+        cfg.keyint = core::num::NonZeroU32::new(2).unwrap();
+        cfg.preset_overrides
+            .push(("quant_matrices".into(), mode.into()));
+        let packets = encode_packets(&cfg, 4);
+        let mut key_frames = 0;
+        for (idx, packet) in packets.iter().enumerate() {
+            let parsed = splot_core::annexb::parse_annex_b_obus_partial(packet);
+            assert!(parsed.error.is_none(), "packet {idx}: {:?}", parsed.error);
+            let mut matrices = parsed
+                .obus
+                .iter()
+                .enumerate()
+                .filter(|(_, env)| env.header.obu_type == ObuType::QuantizationMatrix);
+            if let Some(key) = parsed.obus.iter().position(|env| {
+                matches!(
+                    env.header.obu_type,
+                    ObuType::ClosedLoopKey | ObuType::OpenLoopKey
+                )
+            }) {
+                key_frames += 1;
+                assert!(
+                    matrices.next().is_some_and(|(pos, _)| pos < key),
+                    "mode {mode}, packet {idx}: expected a matrix before the key frame"
+                );
+            }
             assert!(
-                qm_positions[0] < key_pos,
-                "packet {idx}: QM OBU must precede key frame OBU"
-            );
-        } else {
-            assert!(
-                qm_positions.is_empty(),
-                "packet {idx}: non-key TU must not carry a QM OBU"
+                matrices.next().is_none(),
+                "mode {mode}, packet {idx}: unexpected matrix"
             );
         }
-    }
-    assert!(
-        key_frames >= 2,
-        "expected >= 2 key frames for keyint=2 over 4 frames, got {key_frames}"
-    );
-    let stream: Vec<u8> = packets.iter().flatten().copied().collect();
-    let qm_obus = parsed_qm_obus(&stream);
-    assert_eq!(qm_obus.len(), key_frames);
-    let decoded = decode(&stream);
-    assert_eq!(decoded.len(), 4 * 136 * 72 * 3 / 2);
+        assert!(key_frames >= 2, "mode {mode}: {key_frames} key frames");
+        let stream = packets.concat();
+        assert_eq!(parsed_qm_obus(&stream).len(), key_frames);
+        assert_eq!(decode(&stream).len(), 4 * 136 * 72 * 3 / 2);
 
-    let mut lossless_cfg = config(64, 64, BitDepth::Eight, 6, 0);
-    lossless_cfg
-        .preset_overrides
-        .push(("quant_matrices".into(), "4".into()));
-    assert!(
-        lossless_cfg.validate().is_err(),
-        "lossless must refuse quant_matrices = 4"
-    );
+        let mut lossless = config(64, 64, BitDepth::Eight, 6, 0);
+        lossless.preset_overrides = cfg.preset_overrides;
+        assert!(
+            lossless.validate().is_err(),
+            "lossless accepted quant_matrices = {mode}"
+        );
+    }
 }
 
 /// Mandatory built-in-as-user self-check: writing the AV2 § 9.4 built-in

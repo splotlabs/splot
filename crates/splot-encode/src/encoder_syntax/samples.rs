@@ -14,6 +14,7 @@ mod source;
 
 pub(crate) use compound::{CompoundBound, CompoundQuery};
 pub(crate) use fast_intra::FastIntraBlock;
+pub(crate) use source::LumaRect;
 
 use std::hash::{Hash as _, Hasher};
 use std::sync::Arc;

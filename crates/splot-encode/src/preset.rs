@@ -90,12 +90,13 @@ pub struct PresetParams {
     pub tcq_type_trellis: bool,
     /// The candidates of a mode, transform-partition or leaf choice that
     /// get a full trial, with RDOQ and the transform-type search: `0` gives
-    /// every candidate a `DCT_DCT` deadzone trial and only a leaf's final
-    /// trial runs both; `255` gives every candidate a full trial; between,
-    /// MDS1 ranks every candidate by the deadzone trial and this many of
-    /// the best get the full trial (MDS2) that decides. A `fast_md` 1 search
-    /// of the tree gives none, so at p3 to p5 the `4` of the key frame acts
-    /// only in `leaf_refine`.
+    /// every candidate a `DCT_DCT` deadzone trial, and only a leaf's final
+    /// trial and a choice between an IntraBC copy and the palette or FSC
+    /// leaf that won run both; `255` gives every candidate a full trial;
+    /// between, MDS1 ranks every candidate by the deadzone trial and this
+    /// many of the best get the full trial (MDS2) that decides. A `fast_md`
+    /// 1 search of the tree gives none, so at p3 to p5 the `4` of the key
+    /// frame acts only in `leaf_refine`.
     pub full_trials: Levels<u8>,
     /// Luma transform-type search depth: depth `d` tries the first `2 * d +
     /// 1` types a block offers, most probable first. `0` codes every intra
@@ -136,6 +137,10 @@ pub struct PresetParams {
     /// Open-loop motion estimation of the lookahead: the radius of the
     /// quarter-resolution search against the adjacent frame, in quarter
     /// samples; the radius doubles for references two or more frames away.
+    /// With `fast_md` 2, natural frames search at most 2, and the radius of
+    /// screen content does not double. So p10 finds a page that moved by up to
+    /// 96 luma samples since the reference: 96 for each frame against the
+    /// adjacent frame, 12 for each frame across a mini-GOP of 8.
     pub hme_range: u8,
     /// Open-loop motion estimation of the lookahead: the radius, in luma
     /// samples, of the full-resolution search around the coarse vector; the
@@ -150,7 +155,7 @@ pub struct PresetParams {
     /// Compound skip by open-loop SAD: a leaf skips the compound search
     /// when one reference with lookahead motion predicts its square with a
     /// mean open-loop SAD per sample of at most this value / 16. `0` is
-    /// off. 16 at p0-p3 and 24 at p4-p10.
+    /// off. 16 at p0-p2 and 24 at p3-p10; with screen tools 16 up to p4.
     pub compound_skip_sad: u8,
     /// Open-loop HME and coarse-pyramid reference pruning margin, in 1/16:
     /// references whose coarse SAD exceeds `best_sad + (best_sad * margin) / 16`
@@ -244,7 +249,7 @@ pub struct PresetParams {
     pub tf_frames: Levels<u8>,
     /// The strength of `tf_frames` in percent per frame kind: it scales the
     /// weight decay, so larger values keep more of the neighbours. `0` is
-    /// off.
+    /// off. Key frames: `200` at p0-p7, `100` at p8-p10.
     pub tf_strength: Levels<u8>,
     /// The qindex decrease a key frame takes besides its TPL offset in
     /// `--crf` and bitrate modes, per resolution class (the key-frame cell
@@ -344,12 +349,11 @@ pub struct PresetParams {
     /// frames may still reference the frames before it. `0` in every row
     /// (not measured).
     pub intra_only: u8,
-    /// `n > 0` codes every `n`th periodic key frame as an
-    /// `OBU_OPEN_LOOP_KEY` (§ 7.4.4): the hidden first frame of the mini-GOP
-    /// that ends at it; the other frames of that mini-GOP are leading frames.
-    /// Scene cuts stay closed-loop. Needs `long_term_id_bits = 0`: closed-loop
-    /// long-term slots stay valid after it in sequential decoding but not at
-    /// random access. `0` in every row (not measured).
+    /// Every `n`th periodic key opens its mini-GOP as an `OBU_OPEN_LOOP_KEY`
+    /// (§ 7.4.4). With explicit output the first displayed picture shares
+    /// the key's temporal unit. The other pictures before the key are leading.
+    /// Requires `long_term_id_bits = 0`. Scene cuts stay closed-loop.
+    /// Zero disables open-loop keys and is the default in all presets.
     pub open_loop_key: u8,
     /// `n > 0` codes the layer-0 frame of every `n`th mini-GOP, other than
     /// one of an open-loop key frame, as a `SWITCH_FRAME` (§ 5.18.2) of
@@ -429,15 +433,15 @@ pub struct PresetParams {
     /// coarser block precisions, and coarse differences derive one sign.
     pub mvd_tools: [bool; 3],
     /// Extended partitions: `0` off, `1` adds `HORZ_3` and `VERT_3`, `2` also
-    /// the uneven 4-way shapes. `2` at p0-p2; `0` in p3..p10.
+    /// the uneven 4-way shapes. `2` at p0 and p1; `0` in p2..p10.
     pub ext_partitions: u8,
     /// A three-way shape is tried only when the `NONE` cost is within this
     /// margin, in 1/256, of the best cost so far; `255` always tries it. `8`
-    /// at p0, `4` at p1 and p2; `0` in p3..p10.
+    /// at p0, `4` at p1; `0` in p2..p10.
     pub ext_three_way_margin: u8,
     /// An uneven four-way shape is tried only when the three-way shape of its
     /// axis costs within this margin, in 1/256, of the best; `255` always. `4`
-    /// at p0, `2` at p1 and p2; `0` in p3..p10.
+    /// at p0, `2` at p1; `0` in p2..p10.
     pub ext_four_way_margin: u8,
     /// Two-pass partition decision: an inter-frame superblock with
     /// lookahead motion takes first-pass levels from the open-loop motion
@@ -445,7 +449,9 @@ pub struct PresetParams {
     /// levels of them; `255` searches every partition. At p7, frames of at
     /// most 480p search 1 level on mid frames, with `mds0_budgets` 2,1,1 on
     /// inter frames and `leaf_reuse` 2 on leaf frames; larger frames lose
-    /// with these cells.
+    /// with these cells. With screen tools, `0` gives each 64x64 superblock of
+    /// a lossy frame the cheapest tree of a first pass that prices intra
+    /// blocks, copies, palettes, and in inter frames motion vectors.
     pub pd_window: Levels<u8>,
     /// The first pass charges each square this many bits besides its
     /// residual.
@@ -464,7 +470,10 @@ pub struct PresetParams {
     /// `3` also prunes `HORZ` and `VERT` whenever `NONE` or `SPLIT` is codable;
     /// `4` codes a direct single-pass open-loop quadtree without speculative
     /// split trials. With screen tools `3` keeps the shape that the screen
-    /// content prefers, and `2` keeps both halvings of a square.
+    /// content prefers and `2` keeps both halvings of a square; a first pass of
+    /// `pd_window` 0 replaces the level in lossy frames. At p5 and p6 the key
+    /// and base frames take `1` above the [`CoeffLevel::High`] limit, and `2`
+    /// and `3` up to it.
     pub fast_partition: Levels<u8>,
     /// Reference statistics: a leaf of an inter frame skips the intra search
     /// when no intra leaf of its primary reference covers its collocated
@@ -693,7 +702,7 @@ pub struct PresetParams {
     pub gdf_candidates: u8,
     /// The CDEF search also tries the frame with CDEF on skipped transform
     /// blocks (`cdef_on_skip_txfm_frame_enable`) and keeps the cheaper. On
-    /// at p0 (p0 batch 2). Off in the other rows.
+    /// at p0 and p1. Off in the other rows.
     pub cdef_on_skip: bool,
     /// With `loop_filter_search`, deblocking also moves the vertical and then
     /// the horizontal luma `DfDeltaQ` alone, or turns one direction off,
@@ -708,7 +717,7 @@ pub struct PresetParams {
     /// (always without the deblock search).
     pub df_sub_pu: bool,
     /// `enable_inter_ddt`: inter ADST and FDST sides of length 8 or 16
-    /// transform with the DDT kernels. On at p0 and p4-p6.
+    /// transform with the DDT kernels. On at p0 and p3-p6.
     pub inter_ddt: bool,
     /// `enable_inter_ist`: in a leaf's final trial, a `DCT_DCT` inter luma
     /// block of at least 16x16 ranks the three secondary kernels by kept
@@ -783,14 +792,14 @@ pub struct PresetParams {
     /// with `global_motion` where the content turns or zooms, at `2` in a
     /// layer that picks warp. A leaf gives this many warp models of its best
     /// translational reference an RD trial when their luma SATD plus rate
-    /// beats its `NEWMV`. `2` at p0-p2, `1` at p3-p7, `0` from p8.
+    /// beats its `NEWMV`. `2` at p0 and p1, `1` at p2-p7, `0` from p8.
     pub warp: u8,
     /// Global motion (`enable_global_motion`), `0..=2`: inter frames code
     /// `use_global_motion` with the models the lookahead estimates; `2`
     /// estimates `ROTZOOM` and `AFFINE` models (§ 5.18.9.1) from quarter-
     /// sample vectors and keeps one only where its § 7.13.3.19 block warp
     /// beats the zero model and the best translation by its parameter bits.
-    /// `2` at p0-p2, `1` at p3-p7, `0` from p8.
+    /// `2` at p0 and p1, `1` at p2-p7, `0` from p8.
     pub global_motion: u8,
     /// With `global_motion`, inter frames code the `our_ref` and `their_ref`
     /// (§ 5.18.9.1) of the fewest parameter bits; off, `our_ref =
@@ -798,7 +807,7 @@ pub struct PresetParams {
     pub global_motion_predict: bool,
     /// Compound types beyond `COMPOUND_AVERAGE`, `0..=2`: `1` searches
     /// wedge and difference-weighted masks (`enable_masked_compound`), `2`
-    /// also `cwp_idx` weights (`enable_cwp`). `2` at p0-p6, `0` from p7.
+    /// also `cwp_idx` weights (`enable_cwp`). `2` at p0-p8, `0` from p9.
     pub compound_types: u8,
     /// `enable_imp_msk_bld`: `COMPOUND_AVERAGE` and TIP blocks blend with
     /// the implicit mask the decoder derives, and the compound shortlist
@@ -813,10 +822,10 @@ pub struct PresetParams {
     /// (`wedge_interintra`, § 5.20.7.15) in the RD trials, `0..=1`. `1` at p0;
     /// `0` in p1..p10.
     pub interintra_search: u8,
-    /// Block adaptive weighted prediction (`enable_bawp`, every inter frame
-    /// codes `allow_bawp = 1`): the cheapest single-reference `NEWMV` of a
-    /// leaf adds its best BAWP scale by luma SATD to the RD trials. On at
-    /// p0-p6.
+    /// Block adaptive weighted prediction (`enable_bawp`; `allow_bawp` in the
+    /// inter frames whose brightness differs from their references): the
+    /// cheapest single-reference `NEWMV` of a leaf adds its best BAWP scale by
+    /// luma SATD to the RD trials. On at p0-p8.
     pub bawp: bool,
     /// BAWP variants past the luma-ranked scale of the cheapest `NEWMV`,
     /// `0..=2`: `1` adds that scale without chroma weighting
@@ -921,14 +930,19 @@ impl FrameKind {
 
 /// The coefficient level of a frame, from its qindex: a fine quantizer
 /// leaves high levels.
+///
+/// The limit 104 is the qindex of a base frame at CRF 32. Up to it, the wider
+/// partition search of [`PresetParams::fast_partition`] costs more work at p5
+/// and p6 than its gain in rate is worth; the gain grows with the qindex. No
+/// preset row uses the limit 192.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CoeffLevel {
     /// qindex above 192.
     Low,
-    /// qindex 129..=192.
+    /// qindex 105..=192.
     #[default]
     Normal,
-    /// qindex at most 128.
+    /// qindex at most 104.
     High,
 }
 
@@ -937,8 +951,8 @@ impl CoeffLevel {
     #[must_use]
     pub const fn of(qindex: u32) -> Self {
         match qindex {
-            ..=128 => Self::High,
-            129..=192 => Self::Normal,
+            ..=104 => Self::High,
+            105..=192 => Self::Normal,
             _ => Self::Low,
         }
     }
@@ -1043,16 +1057,32 @@ const fn frames<T: Copy>(rows: [[T; 11]; 4]) -> [Levels<T>; 11] {
 /// inter frames at p7 (see `pd_window`) or boost the key frame (see
 /// `key_qindex_boost`); 720p loses with them.
 const fn frames_sd<T: Copy>(rows: [[T; 11]; 4], sd: [[T; 11]; 4]) -> [Levels<T>; 11] {
-    let (mut out, sd) = (frames(rows), frames(sd));
+    with_class(frames(rows), frames(sd), 3, ResolutionClass::Sd as usize)
+}
+
+/// [`frames`] of `rows`, with the [`CoeffLevel::High`] contexts from `high`
+/// instead.
+const fn frames_high<T: Copy>(rows: [[T; 11]; 4], high: [[T; 11]; 4]) -> [Levels<T>; 11] {
+    with_class(frames(rows), frames(high), 1, CoeffLevel::High as usize)
+}
+
+/// `rows`, with the contexts of `class` from `other` instead, on the axis of
+/// [`Levels`] whose classes are `stride` cells apart.
+const fn with_class<T: Copy>(
+    mut rows: [Levels<T>; 11],
+    other: [Levels<T>; 11],
+    stride: usize,
+    class: usize,
+) -> [Levels<T>; 11] {
     let mut i = 0;
     while i < 11 * 36 {
         let (preset, cell) = (i / 36, i % 36);
-        if cell % 9 / 3 == ResolutionClass::Sd as usize {
-            out[preset].0[cell] = sd[preset].0[cell];
+        if cell / stride % 3 == class {
+            rows[preset].0[cell] = other[preset].0[cell];
         }
         i += 1;
     }
-    out
+    rows
 }
 
 /// A preset field override that [`PresetParams::set`] rejects.
@@ -1792,29 +1822,33 @@ preset_table! {
                                [    1,     1,     1,     1,     1,     1,     1,     1,     2,     2,     2],
                                [    1,     1,     1,     1,     1,     1,     1,     2,     2,     2,     2]]),
         "Depth of the search for extended partition shapes. Zero disables this search." [0, 2]
-        ext_partitions:        [    2,     2,     2,     0,     0,     0,     0,     0,     0,     0,     0],
+        ext_partitions:        [    2,     2,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Cost margin in units of 1/256 for testing three-way partitions. Use 255 to always test these partitions."
-        ext_three_way_margin:  [    8,     4,     4,     0,     0,     0,     0,     0,     0,     0,     0],
+        ext_three_way_margin:  [    8,     4,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Cost margin in units of 1/256 for testing four-way partitions. Use 255 to always test these partitions."
-        ext_four_way_margin:   [    4,     2,     2,     0,     0,     0,     0,     0,     0,     0,     0],
+        ext_four_way_margin:   [    4,     2,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Maximum difference in binary partition levels from the first-pass decision. Use 255 to search every partition."
         pd_window:             frames_sd([
-                               [  255,     6,     6,     4,     2,     2,     2,     2,     2,     2,     0],
-                               [  255,     6,     6,     4,     2,     2,     2,     2,     2,     2,     0],
-                               [  255,     6,     6,     4,     2,     2,     2,     2,     2,     2,     0],
-                               [  255,     6,     6,     4,     2,     2,     2,     2,     2,     2,     0]], [
-                               [  255,     6,     6,     4,     2,     2,     2,     2,     2,     2,     0],
-                               [  255,     6,     6,     4,     2,     2,     2,     2,     2,     2,     0],
-                               [  255,     6,     6,     4,     2,     2,     2,     1,     2,     2,     0],
-                               [  255,     6,     6,     4,     2,     2,     2,     2,     2,     2,     0]]),
+                               [  255,     6,     6,     2,     2,     2,     2,     2,     2,     2,     0],
+                               [  255,     6,     6,     2,     2,     2,     2,     2,     2,     2,     0],
+                               [  255,     6,     6,     2,     2,     2,     2,     2,     2,     2,     0],
+                               [  255,     6,     6,     2,     2,     2,     2,     2,     2,     2,     0]], [
+                               [  255,     6,     6,     2,     2,     2,     2,     2,     2,     2,     0],
+                               [  255,     6,     6,     2,     2,     2,     2,     2,     2,     2,     0],
+                               [  255,     6,     6,     2,     2,     2,     2,     1,     2,     2,     0],
+                               [  255,     6,     6,     2,     2,     2,     2,     2,     2,     2,     0]]),
         "Extra bits to charge each square block in the first partition pass."
         pd0_leaf_bits:         [    8,     8,     8,     8,     8,     8,     8,     8,     8,     8,     8],
         "Open-loop adaptive partition depth floor for uniform low-SAD squares during the first pass. Zero disables this check." [0, 32]
         hme_depth_floor:       frames([[    0,     0,     0,     0,     0,     0,     0,     8,     8,     8,     8]; 4]),
         "Fast partition search level per frame kind (0 off, 1 intra variance PD0, 2 quadtree with merged quadrants, 3 quadtree only, 4 direct open-loop quadtree)." [0, 4]
-        fast_partition:        frames([
-                               [    0,     0,     0,     1,     1,     1,     2,     2,     3,     3,     4],
-                               [    0,     0,     0,     1,     1,     1,     3,     3,     3,     4,     4],
+        fast_partition:        frames_high([
+                               [    0,     0,     0,     1,     1,     1,     1,     2,     3,     3,     4],
+                               [    0,     0,     0,     1,     1,     1,     1,     3,     3,     4,     4],
+                               [    0,     0,     0,     1,     2,     3,     3,     3,     4,     4,     4],
+                               [    0,     0,     0,     1,     2,     3,     3,     3,     4,     4,     4]], [
+                               [    0,     0,     0,     1,     1,     2,     2,     2,     3,     3,     4],
+                               [    0,     0,     0,     1,     1,     3,     3,     3,     3,     4,     4],
                                [    0,     0,     0,     1,     2,     3,     3,     3,     4,     4,     4],
                                [    0,     0,     0,     1,     2,     3,     3,     3,     4,     4,     4]]),
         "Margin in 8x8 cells for skipping intra search based on the primary reference. Use 255 to disable this check."
@@ -1842,7 +1876,7 @@ preset_table! {
     }
     Intra {
         "Number of luma and chroma intra modes to test per block." [1, u8::MAX as i32]
-        intra_modes:           frames([[   13,    12,    12,     9,     8,     8,     8,     1,     1,     1,     1]; 4]),
+        intra_modes:           frames([[   13,    12,    12,     8,     8,     8,     8,     1,     1,     1,     1]; 4]),
         "Number of multiple reference line candidates to test."
         mrl_trials:            [    2,     2,     2,     2,     2,     2,     2,     0,     0,     0,     0],
         "Select the chroma-from-luma downsampling filter from the first frame."
@@ -1923,19 +1957,19 @@ preset_table! {
         "Test each allowed inter secondary transform with a rate-distortion trial. Requires inter_ist."
         inter_ist_rd:          [ true, false, false, false, false, false, false, false, false, false, false],
         "Allow data-driven transforms on inter blocks."
-        inter_ddt:             [ true, false, false, false,  true,  true,  true, false, false, false, false],
+        inter_ddt:             [ true, false, false,  true,  true,  true,  true, false, false, false, false],
     }
     Inter {
         "Full-pel motion search radius in luma samples. Values of 128 or more have the same effect."
         motion_range:          frames([[  256,   128,   128,    64,    64,    64,    64,    24,     8,     8,     8]; 4]),
         "Lookahead motion search radius in quarter-resolution samples. Distant references double the radius."
-        hme_range:             [   16,    16,    16,    12,     8,     8,     8,     8,     4,     4,     4],
+        hme_range:             [   16,    16,    16,     8,     8,     8,     8,     8,     4,     4,     4],
         "Lookahead refinement radius in full-resolution luma samples."
-        me_range:              [   16,    16,    16,    12,     8,     8,     8,     6,     2,     2,     2],
+        me_range:              [   16,    16,    16,     8,     8,     8,     8,     6,     2,     2,     2],
         "Open-loop SAD threshold for reducing the full-pel search near a lookahead vector. Zero disables the extra seeds."
         me_seeds:              [    4,     4,     4,     4,     4,     4,     4,     4,     4,     4,     4],
         "Skip compound search below this mean open-loop SAD per sample, in sixteenths. Zero disables this check."
-        compound_skip_sad:     [   16,    16,    16,    16,    24,    24,    24,    24,    24,    24,    24],
+        compound_skip_sad:     [   16,    16,    16,    24,    24,    24,    24,    24,    24,    24,    24],
         "Prune inter references whose coarse open-loop SAD exceeds the best by more than this margin, in sixteenths. Zero disables this check."
         hme_ref_prune:         [    0,     0,     0,     0,     0,     0,     0,     2,     2,     2,     2],
         "Extra reference candidates within this cost margin, in sixteenths, receive a NEWMV trial. Use 255 to search all references."
@@ -1945,7 +1979,7 @@ preset_table! {
                                [  255,   255,   255,   255,   255,   255,   255,   255,     0,     0,     0],
                                [  255,   255,   255,   255,   255,   255,   255,   255,     0,     0,     0]]),
         "Motion precision to test. Use 0 for full, 1 for half, 2 for quarter, or 3 for eighth samples." [0, 3]
-        subpel_depth:          [    3,     3,     3,     2,     3,     3,     3,     2,     2,     2,     2],
+        subpel_depth:          [    3,     3,     3,     3,     3,     3,     3,     2,     2,     2,     2],
         "Fast motion search level per frame kind (0 full, 1 lazy pyramid/5-pt subpel, 2 3-step diamond/4-pt halfpel, 3 1-step cross/2-pt halfpel)." [0, 3]
         fast_me:               frames([
                                [    0,     0,     0,     1,     1,     1,     1,     1,     1,     1,     2],
@@ -1953,7 +1987,7 @@ preset_table! {
                                [    0,     0,     0,     1,     1,     1,     1,     1,     1,     1,     1],
                                [    0,     0,     0,     1,     1,     1,     1,     1,     1,     1,     1]]),
         "Largest qindex that allows eighth-pel vectors. Requires subpel_depth of 3. Zero disables eighth-pel vectors."
-        eighth_pel_max_qindex: [  128,   128,   128,     0,   128,   128,   128,     0,     0,     0,     0],
+        eighth_pel_max_qindex: [  128,   128,   128,   128,   128,   128,   128,     0,     0,     0,     0],
         "Number of compound candidates to test with full rate-distortion trials. Zero also disables skip-mode blocks."
         compound_candidates:   [    8,     6,     6,     4,     4,     4,     4,     2,     2,     2,     1],
         "Number of closest references to use in compound pairs." [1, 7]
@@ -1977,11 +2011,11 @@ preset_table! {
         "Number of motion-vector stack entries to test, minus one." [1, 5]
         drl_bits:              [    5,     3,     3,     3,     3,     3,     3,     2,     1,     1,     1],
         "Allow dynamic reference list reordering without its usual constraint. Requires mv_prediction."
-        drl_reorder_always:    [ true,  true,  true, false,  true,  true,  true, false,  true,  true, false],
+        drl_reorder_always:    [ true,  true,  true,  true,  true,  true,  true, false,  true,  true, false],
         "Allow motion trajectory projection. Requires mv_prediction."
-        mv_traj:               [ true,  true,  true, false,  true,  true,  true, false, false, false, false],
+        mv_traj:               [ true,  true,  true,  true,  true,  true,  true, false, false, false, false],
         "Flags for adaptive motion-vector differences, derived motion-vector sign, and flexible motion-vector precision, in that order."
-        mvd_tools:             [[false, true, true], [false; 3], [false; 3], [false; 3], [false, true, true], [false, true, true], [false, true, true],
+        mvd_tools:             [[false, true, true], [false; 3], [false; 3], [false, true, true], [false, true, true], [false, true, true], [false, true, true],
                                [false; 3], [false; 3], [false; 3], [false; 3]],
         "Interpolation filter search depth. Zero uses the EIGHTTAP filter." [0, 2]
         interp_filter_search:  [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
@@ -2050,13 +2084,13 @@ preset_table! {
         "Refine TIP motion vectors. Requires opfl or refinemv."
         tip_refinemv:          [ true,  true,  true,  true,  true,  true,  true,  true, false, false, false],
         "Warped motion search level. Zero disables warp." [0, 2]
-        warp:                  [    2,     2,     2,     1,     1,     1,     1,     1,     0,     0,     0],
+        warp:                  [    2,     2,     1,     1,     1,     1,     1,     1,     0,     0,     0],
         "Global motion search level. Zero disables global motion search." [0, 2]
-        global_motion:         [    2,     2,     2,     1,     1,     1,     1,     1,     0,     0,     0],
+        global_motion:         [    2,     2,     1,     1,     1,     1,     1,     1,     0,     0,     0],
         "Predict global motion parameters from reference frames. Requires global_motion."
-        global_motion_predict: [ true,  true,  true, false, false, false, false, false, false, false, false],
+        global_motion_predict: [ true,  true, false, false, false, false, false, false, false, false, false],
         "Number of compound prediction types to search beyond the basic type." [0, super::MAX_COMPOUND_TYPES as i32]
-        compound_types:        [    2,     2,     2,     2,     2,     2,     2,     0,     0,     0,     0],
+        compound_types:        [    2,     2,     2,     2,     2,     2,     2,     2,     2,     0,     0],
         "Allow implicit masks in compound prediction."
         implicit_mask:         [false, false, false, false, false, false, false, false, false, false, false],
         "Test a blend of inter and intra predictions."
@@ -2064,7 +2098,7 @@ preset_table! {
         "Test wedge masks as well as smooth inter-intra masks. Requires interintra." [0, 1]
         interintra_search:     [    1,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Allow block adaptive weighted prediction."
-        bawp:                  [ true,  true,  true,  true,  true,  true,  true, false, false, false, false],
+        bawp:                  [ true,  true,  true,  true,  true,  true,  true,  true,  true, false, false],
         "Search extra block adaptive weights. Requires bawp." [0, 2]
         bawp_search:           [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Test NEWMV for temporal interpolated prediction."
@@ -2072,7 +2106,7 @@ preset_table! {
     }
     Filters {
         "Search depth for deblocking and CDEF parameters." [0, 3]
-        loop_filter_search:    [    3,     2,     2,     2,     1,     1,     1,     0,     0,     0,     0],
+        loop_filter_search:    [    3,     2,     2,     1,     1,     1,     1,     0,     0,     0,     0],
         "Fast in-loop filter search level per frame kind (0 full, 1 coarse/temporal-first, 2 fast diet, 3 leaf bypass)." [0, 3]
         fast_filter_search:    frames([
                                [    0,     0,     0,     0,     0,     0,     0,     0,     1,     2,     2],
@@ -2080,7 +2114,7 @@ preset_table! {
                                [    0,     0,     0,     0,     0,     0,     0,     2,     3,     3,     3],
                                [    0,     0,     0,     0,     0,     0,     0,     2,     3,     3,     3]]),
         "Number of cross-component sample offset candidates to test." [0, 112]
-        ccso_candidates:       [    8,     6,     6,     4,     4,     4,     4,     4,     1,     0,     0],
+        ccso_candidates:       [    8,     6,     4,     4,     4,     4,     4,     4,     1,     0,     0],
         "Maximum log2 band count for CCSO band-only offsets." [3, 6]
         ccso_bo_band_log2:     [    3,     3,     3,     3,     3,     3,     3,     3,     3,     3,     3],
         "Control which earlier CCSO parameters to test again." [0, 2]
@@ -2090,13 +2124,13 @@ preset_table! {
         "Code gdf_unit_matches_sb_size: GDF units use the superblock size. Requires gdf_candidates and max_block_log2 of at most 6."
         gdf_unit_sb:           [false, false, false, false, false, false, false, false, false, false, false],
         "Search depth for the nonseparable luma Wiener filter."
-        wiener_ns:             [    2,     2,     2,     2,     2,     2,     2,     2,     1,     0,     0],
+        wiener_ns:             [    2,     2,     2,     2,     2,     2,     2,     2,     2,     0,     0],
         "Number of luma loop restoration unit sizes to test." [1, 4]
         lr_unit_sizes:         [    4,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
         "Number of chroma loop restoration unit sizes to test." [1, 4]
         lr_chroma_unit_sizes:  [    4,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
         "Search depth for the nonseparable chroma Wiener filter."
-        wiener_ns_chroma:      [    2,     2,     2,     2,     2,     2,     2,     2,     0,     0,     0],
+        wiener_ns_chroma:      [    2,     2,     2,     2,     2,     2,     2,     2,     2,     0,     0],
         "Code lr_tools_disable for luma PC-Wiener, luma Wiener-NS and chroma Wiener-NS, such as 1,0,0."
         lr_tools_disable:      [[false; 3]; 11],
         "Maximum number of classes to test in a luma Wiener filter bank." [1, u8::MAX as i32]
@@ -2112,13 +2146,13 @@ preset_table! {
         "Code CdefOnSkipTxfm: 0 adaptive (cdef_on_skip chooses), 1 always on, 2 disabled." [0, 2]
         cdef_on_skip_mode:     [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Test applying CDEF to skipped transform blocks."
-        cdef_on_skip:          [ true,  true,  true, false, false, false, false, false, false, false, false],
+        cdef_on_skip:          [ true,  true, false, false, false, false, false, false, false, false, false],
         "Search separate vertical and horizontal luma deblocking offsets. Requires loop_filter_search."
         deblock_luma_split:    [false, false, false, false, false, false, false, false, false, false, false],
         "Number of bits available for deblocking offsets." [3, 5]
         deblock_offset_bits:   [    3,     3,     3,     3,     3,     3,     3,     3,     3,     3,     3],
         "Deblock edges inside prediction units."
-        df_sub_pu:             [ true,  true,  true, false, false, false, false, false, false, false, false],
+        df_sub_pu:             [ true,  true, false, false, false, false, false, false, false, false, false],
     }
     ScreenContent {
         "Test forward skip coding on the best intra luma mode."
@@ -2170,7 +2204,7 @@ preset_table! {
         "Block-level temporal model strength, in percent." [0, 200]
         tpl_delta_q:           [  100,   100,   100,   100,   100,   100,   100,   100,   100,   100,   100],
         "Adaptive mini-GOP sizing, DPB multi-ref TPL, and pyramid QP level (0 off, 1 dynamic GOP + DPB TPL, 2 + pyramid QP)." [0, 2]
-        tpl_pyramid:           [    0,     0,     0,     2,     2,     2,     2,     2,     1,     0,     0],
+        tpl_pyramid:           [    0,     2,     2,     2,     2,     2,     2,     2,     1,     0,     0],
         "Strength of variance-based adaptive quantization, in percent." [0, 200]
         ssim_aq:               [   10,    10,    10,    10,    10,    10,    10,     0,     0,     0,     0],
         "Enable segmentation (1: 4-seg ALT_Q; 2: ext seg, SKIP/GLOBALMV, temporal, per-seg QM). Lossless requires 0." [0, 2]
@@ -2178,7 +2212,9 @@ preset_table! {
         "Number of neighboring frames per side for temporal filtering. Zero disables it." [0, 8]
         tf_frames:             frames([[4; 11], [0; 11], [0; 11], [0; 11]]),
         "Temporal filter strength, in percent. Zero disables it."
-        tf_strength:           frames([[100; 11], [25; 11], [25; 11], [25; 11]]),
+        tf_strength:           frames([
+                               [  200,   200,   200,   200,   200,   200,   200,   200,   100,   100,   100],
+                               [25; 11], [25; 11], [25; 11]]),
         "Amount to reduce the key-frame qindex in CRF and bitrate modes."
         key_qindex_boost:      frames_sd([[0; 11]; 4], [
                                [4, 4, 4, 4, 4, 4, 4, 4, 0, 0, 0],
@@ -2237,8 +2273,10 @@ preset_table! {
 /// SDP off. `none_breakout` off: it ends blocks before their IntraBC leaves on
 /// screen content. `leaf_reuse` off, except on the frames of p0 and p1 that
 /// search every partition. p0 to p4 start from the p3 row: the other tools of
-/// p0 to p2 give screen content about 1% for each doubling of the work. The
-/// key frame of p8 has the partition search of p7, because the other frames
+/// p0 to p2 give screen content about 1% for each doubling of the work. p1 to
+/// p4 search more vectors, compounds and filters than that row: its smaller
+/// search saves 1% of the work and costs 0.26% of the bits on screen content.
+/// The key frame of p8 has the partition search of p7, because the other frames
 /// predict from it: this saves 17% to 37% of the bits and doubles the work.
 pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
     let mut rows = PRESETS;
@@ -2267,9 +2305,8 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             sdp_chroma_search: 0,
             extended_sdp: 0,
             min_block_log2: Levels::by_frame(match i {
-                0..=7 => [2; 4],
-                8 => [2, 3, 3, 3],
-                _ => [3; 4],
+                8 | 9 => [2, 3, 3, 3],
+                _ => [2; 4],
             }),
             max_block_log2: 6,
             none_breakout: Levels::all(0),
@@ -2306,13 +2343,14 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             intra_modes: match i {
                 0 => Levels::all(12),
                 1..=3 => Levels::all(10),
+                4 => Levels::all(9),
                 6 => Levels::by_frame([2, 1, 1, 1]),
                 _ => natural.intra_modes,
             },
             chroma_lambda_pct: if i < 9 { 70 } else { 100 },
             lambda_pct: if fast { 100 } else { natural.lambda_pct },
             tx_type_model_keep: Levels::all(0),
-            cctx: i < 10,
+            cctx: true,
             cfl_zero_alpha: i == 0,
             df_sub_pu: i == 0,
             inter_ddt: false,
@@ -2324,18 +2362,20 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             },
             hme_range: match i {
                 0 => 16,
-                1..=9 => 24,
-                _ => natural.hme_range,
+                _ => 24,
             },
             me_range: match i {
                 0 => 16,
+                1..=4 => 12,
                 8 | 9 => 6,
                 _ => natural.me_range,
             },
+            compound_skip_sad: if i < 5 { 16 } else { 24 },
             hme_ref_prune: if i < 5 { 0 } else { 2 },
             subpel_depth: [3, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2][i],
             eighth_pel_max_qindex: if i == 0 { 128 } else { 0 },
             compound_candidates: [6, 6, 6, 6, 4, 4, 3, 2, 1, 1, 1][i],
+            compound_types: if i < 7 { 2 } else { 0 },
             fast_me: match i {
                 0..=3 => Levels::all(0),
                 9 | 10 => Levels::all(2),
@@ -2349,6 +2389,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             opfl: i < 10,
             tip_refinemv: i < 10,
             primary_ref_choose: i < 4,
+            loop_filter_search: if i < 5 { 2 } else { natural.loop_filter_search },
             ccso_candidates: match i {
                 0..=3 => 6,
                 7 => 2,

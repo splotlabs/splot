@@ -962,3 +962,70 @@ fn fast_md_level2_codes_tip_second_skip_mode_and_searched_compounds() {
         );
     }
 }
+
+/// A page of random text in 32 shades, `step` luma levels apart, scrolled up
+/// by `lines`.
+fn text_page(cfg: &Config, pts: u64, lines: usize, step: u16) -> SourceFrame {
+    let sizes = cfg.plane_sizes().unwrap();
+    let planes = core::array::from_fn(|plane| {
+        let (width, height) = (sizes[plane].width(), sizes[plane].height());
+        let sample = |at: usize| {
+            let (x, y) = (at % width, at / width + lines);
+            let mixed = ((x + y * width) as u32).wrapping_mul(0x9E37_79B1);
+            let mixed = (mixed ^ mixed >> 15).wrapping_mul(0x85EB_CA77);
+            if plane > 0 {
+                128
+            } else if x % 8 < 6 && y % 12 < 8 && mixed >> 8 & 1 == 0 {
+                235 - (mixed >> 27) as u16 * step
+            } else {
+                235
+            }
+        };
+        (0..width * height).map(sample).collect()
+    });
+    SourceFrame::new(cfg, pts, planes).unwrap()
+}
+
+/// A page that starts to scroll by whole samples copies its text from the
+/// frames before and after it at p10: the 50 new lines of 192 are the only
+/// text that the inter frames code.
+#[test]
+fn p10_scrolled_text_codes_its_new_lines_only() {
+    let mut cfg = Config::new(256, 192);
+    cfg.preset = Preset::new(10).unwrap();
+    cfg.rate_control = RateControlMode::ConstantQp { qp: 120 };
+    let pages = [0, 0, 0, 0, 10, 20, 30, 40, 50];
+    let frames = pages
+        .iter()
+        .zip(0..)
+        .map(|(&top, pts)| text_page(&cfg, pts, top, 6));
+    let sizes: Vec<usize> = encode_units(&cfg, frames).iter().map(Vec::len).collect();
+    let inter: usize = sizes[1..].iter().sum();
+    assert!(2 * inter < sizes[0], "{sizes:?}");
+}
+
+/// The single pass of p10 keeps the samples of shaded text on a key frame with
+/// about the bytes and the error of the search of p9. A DCT, or a palette
+/// without a residual, needs up to 35% more bytes with three times the error.
+#[test]
+fn p10_key_frame_keeps_shaded_text_like_the_search_of_p9() {
+    for step in [2, 4, 6] {
+        let [searched, single_pass] = [9, 10].map(|preset| {
+            let mut cfg = Config::new(256, 192);
+            cfg.preset = Preset::new(preset).unwrap();
+            cfg.rate_control = RateControlMode::ConstantQp { qp: 60 };
+            let page = text_page(&cfg, 0, 0, step);
+            let luma = page.samples()[0].clone();
+            let (units, recon) = encode_base_layer(&cfg, [page]);
+            let pairs = luma.iter().zip(&recon[0]);
+            let error: u64 = pairs
+                .map(|(&a, &b)| u64::from(a.abs_diff(b.into())).pow(2))
+                .sum();
+            (units.concat().len(), error)
+        });
+        assert!(
+            10 * single_pass.0 <= 11 * searched.0 && single_pass.1 <= 2 * searched.1,
+            "step {step}: {single_pass:?} {searched:?}"
+        );
+    }
+}

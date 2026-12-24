@@ -5,10 +5,10 @@
 
 use std::sync::Arc;
 
+use super::screen_tree::ScreenTree;
 use crate::encoder_syntax::TileSamples;
 use crate::hme::FrameMotion;
 use crate::intrabc::BvSearch;
-use crate::motion_search::MotionSearch;
 use crate::preset::{PresetContext, PresetParams};
 use crate::rd::Lambda;
 use crate::rd::partition::{Levels, select_first_pass_levels};
@@ -17,6 +17,8 @@ pub(super) enum FastLevels {
     None,
     Full(Levels),
     Mask(FastSplitMask),
+    /// The luma partitions of a lossy screen frame.
+    Tree(ScreenTree),
 }
 
 impl FastLevels {
@@ -32,7 +34,7 @@ impl FastLevels {
         (w, h): (u32, u32),
     ) -> Option<crate::tile_writer::Partition> {
         match self {
-            Self::None => None,
+            Self::None | Self::Tree(_) => None,
             Self::Full(levels) => levels
                 .cell_bounds(origin, (w, h))
                 .is_some_and(|(lo, _)| lo < (w + h) as u8)
@@ -46,7 +48,7 @@ impl FastLevels {
     #[inline]
     pub(super) fn allows_child(&self, origin: (usize, usize), (w, h): (u32, u32)) -> bool {
         match self {
-            Self::None | Self::Mask(_) => true,
+            Self::None | Self::Mask(_) | Self::Tree(_) => true,
             Self::Full(levels) => levels.allows_floor(origin, (w, h)),
         }
     }
@@ -153,153 +155,29 @@ impl FastSplitMask {
 
 pub(super) fn select_fast_levels(
     fast_md_level: u8,
-    motion: Option<&MotionSearch>,
     open_loop: Option<&[Option<Arc<FrameMotion>>]>,
     source: (&TileSamples, Option<&BvSearch>),
     rect: Option<(usize, usize, usize)>,
-    (lambda, depth, qindex): (Lambda, u32, u32),
+    (lambda, depth): (Lambda, u32),
     (preset, context): (&PresetParams, PresetContext),
 ) -> crate::encoder_syntax::Result<FastLevels> {
     if fast_md_level >= 2
         && let Some(fields) = open_loop
         && let Some((left, top, side)) = rect
         && side <= 128
+        && !fields.iter().all(Option::is_none)
+        && let Some(mask) = fast_first_pass_levels(
+            fields,
+            (left, top, side),
+            (lambda, depth),
+            (preset, context),
+        )
     {
-        if !fields.iter().all(Option::is_none)
-            && let Some(mask) = fast_first_pass_levels(
-                fields,
-                (left, top, side),
-                (lambda, depth),
-                (preset, context),
-            )
-        {
-            return Ok(FastLevels::Mask(mask));
-        }
-        if fields.iter().all(Option::is_none)
-            && let Some(motion) = motion
-            && let Some(mask) =
-                fast_first_pass_screen_levels(motion, (left, top, side), qindex, (preset, context))
-        {
-            return Ok(FastLevels::Mask(mask));
-        }
+        return Ok(FastLevels::Mask(mask));
     }
     let levels =
         select_first_pass_levels(open_loop, source, rect, (lambda, depth), (preset, context))?;
     Ok(levels.map_or(FastLevels::None, FastLevels::Full))
-}
-
-fn fast_first_pass_screen_levels(
-    motion: &MotionSearch,
-    (left, top, side): (usize, usize, usize),
-    qindex: u32,
-    (preset, context): (&PresetParams, PresetContext),
-) -> Option<FastSplitMask> {
-    let min_side = (1usize << preset.min_block_log2.at(context)).clamp(8, 64);
-    let noise = if qindex >= 132 {
-        u64::from((qindex - 112) >> 4).max(1)
-    } else {
-        0
-    };
-    let mut mask = FastSplitMask::new(left, top);
-    let quarter = side.min(64);
-    let mut any_split = false;
-    for y in (top..top + side).step_by(quarter) {
-        for x in (left..left + side).step_by(quarter) {
-            let sad = motion.colocated_sad((x, y, quarter, quarter))?;
-            let (_, child_split) = fast_first_pass_screen_square(
-                motion,
-                (x, y, quarter),
-                sad,
-                min_side,
-                noise,
-                &mut mask,
-            )?;
-            any_split |= child_split || sad > ((quarter * quarter) as u64 >> 1);
-        }
-    }
-    if quarter < side && any_split {
-        mask.set_split(left, top, side);
-    }
-    Some(mask)
-}
-
-/// The luma SAD of a square against the first reference and whether the square
-/// around it must split. A square that a hash match predicts stays whole, but
-/// the squares around it do not share its displacement.
-fn fast_first_pass_screen_square(
-    motion: &MotionSearch,
-    (x, y, s): (usize, usize, usize),
-    sad: u64,
-    min_side: usize,
-    noise: u64,
-    mask: &mut FastSplitMask,
-) -> Option<(u64, bool)> {
-    let area = (s * s) as u64;
-    if s <= min_side || s <= 8 || sad <= (area >> 4) {
-        return Some((sad, false));
-    }
-    if s >= 32
-        && sad > area.saturating_mul(2)
-        && let Some((_, _, hsad)) = motion.hash_search_cost(
-            0,
-            (x, y, s, s),
-            crate::encoder_syntax::MotionVector::default(),
-        )
-        && u64::from(hsad) <= (area >> 1)
-    {
-        return Some((u64::from(hsad), true));
-    }
-    let half = s / 2;
-    let s0 = motion.colocated_sad((x, y, half, half))?;
-    let s1 = motion.colocated_sad((x + half, y, half, half))?;
-    let s2 = motion.colocated_sad((x, y + half, half, half))?;
-    let s3 = sad.saturating_sub(s0 + s1 + s2);
-    let csads = [s0, s1, s2, s3];
-    let mut min_child_sad = u64::MAX;
-    let mut max_child_sad = 0u64;
-    let mut child_split = false;
-    for (i, (dx, dy)) in [(0, 0), (half, 0), (0, half), (half, half)]
-        .into_iter()
-        .enumerate()
-    {
-        let (csad, csplit) = fast_first_pass_screen_square(
-            motion,
-            (x + dx, y + dy, half),
-            csads[i],
-            min_side,
-            noise,
-            mask,
-        )?;
-        min_child_sad = min_child_sad.min(csad);
-        max_child_sad = max_child_sad.max(csad);
-        child_split |= csplit;
-    }
-    let half_area = (half * half) as u64;
-    let noise_area = if s >= 32 {
-        area.saturating_mul(2)
-    } else {
-        area.saturating_mul(1 + noise)
-    };
-    let non_uniform = sad > (area >> 3)
-        && max_child_sad
-            > min_child_sad
-                .saturating_mul(3)
-                .saturating_add(half_area >> 1);
-    let split = child_split
-        || non_uniform
-        || sad > noise_area
-        || sad
-            > area.saturating_mul(if s == 16 && noise == 0 {
-                1
-            } else if noise > 0 {
-                4
-            } else {
-                2
-            });
-    if split {
-        mask.set_split(x, y, s);
-    }
-    Some((sad, split))
 }
 
 fn fast_first_pass_levels(
