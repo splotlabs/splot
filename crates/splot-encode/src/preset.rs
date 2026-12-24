@@ -246,12 +246,12 @@ pub struct PresetParams {
     /// neighbours that a key frame is filtered from before it is coded; the
     /// lookahead bounds them. Base frames: the most neighbours per side of
     /// a hidden mini-GOP base frame, which its show-existing frame outputs
-    /// filtered. Mid and leaf frames are not filtered. Key frames: `4` in
-    /// every row. Base frames: off in every row.
+    /// filtered. Mid and leaf frames are not filtered. Key frames: `8`, base
+    /// frames: `2` in every row, off in `SCREEN_PRESETS`.
     pub tf_frames: Levels<u8>,
-    /// The strength of `tf_frames` in percent per frame kind: it scales the
-    /// weight decay, so larger values keep more of the neighbours. `0` is
-    /// off. Key frames: `200` at p0-p7, `100` at p8-p10.
+    /// The strength of `tf_frames` in percent per frame kind: the weight of
+    /// a neighbour that equals the frame, against the frame itself. `0` is
+    /// off. `50` in every row.
     pub tf_strength: Levels<u8>,
     /// The qindex decrease a key frame takes besides its TPL offset in
     /// `--crf` and bitrate modes, per resolution class (the key-frame cell
@@ -2219,11 +2219,9 @@ preset_table! {
         "Enable segmentation (1: 4-seg ALT_Q; 2: ext seg, SKIP/GLOBALMV, temporal, per-seg QM). Lossless requires 0." [0, 2]
         segmentation:          [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Number of neighboring frames per side for temporal filtering. Zero disables it." [0, 8]
-        tf_frames:             frames([[4; 11], [0; 11], [0; 11], [0; 11]]),
+        tf_frames:             frames([[8; 11], [2; 11], [0; 11], [0; 11]]),
         "Temporal filter strength, in percent. Zero disables it."
-        tf_strength:           frames([
-                               [  200,   200,   200,   200,   200,   200,   200,   200,   100,   100,   100],
-                               [25; 11], [25; 11], [25; 11]]),
+        tf_strength:           frames([[50; 11]; 4]),
         "Amount to reduce the key-frame qindex in CRF and bitrate modes."
         key_qindex_boost:      frames_sd([[0; 11]; 4], [
                                [4, 4, 4, 4, 4, 4, 4, 4, 0, 0, 0],
@@ -2360,6 +2358,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             chroma_lambda_pct: if i < 9 { 70 } else { 100 },
             lambda_pct: if fast { 100 } else { natural.lambda_pct },
             tpl_delta_q: 0,
+            tf_frames: Levels::all(0),
             tx_type_model_keep: Levels::all(0),
             cctx: true,
             cfl_zero_alpha: i == 0,

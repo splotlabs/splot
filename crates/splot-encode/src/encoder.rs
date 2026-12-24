@@ -1526,9 +1526,10 @@ impl Encoder {
             self.config.chroma.subsampling_y(),
         ];
         let pool = self.coder.pool();
+        let noise = tpl::quantization_noise(self.base_qindex_estimate(), self.config.bit_depth);
         planned
             .iter()
-            .map(|(plan, qp)| {
+            .map(|(plan, _)| {
                 if plan.mlayer.get() > 0 {
                     return None;
                 }
@@ -1536,7 +1537,7 @@ impl Encoder {
                     &self.lookahead,
                     &sources,
                     plan,
-                    *qp,
+                    noise,
                     self.row.temporal_filter,
                     subsampling,
                     pool.as_ref(),
@@ -1577,6 +1578,7 @@ impl Encoder {
     /// The qindex that the frame offsets apply to.
     fn base_qindex_estimate(&self) -> u16 {
         self.config_qindex()
+            .filter(|_| !self.custom_rate_control)
             .or_else(|| self.rate_control.window_base_qindex())
             .unwrap_or_else(|| self.qindex_estimate())
     }

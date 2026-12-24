@@ -274,7 +274,7 @@ pub(super) fn register(depth: BitDepth) {
     cctx_cases(depth, coefficients, &reverse);
     transform::register(depth, source, prediction, &residual);
     search::register(depth, source, prediction);
-    statistics::register(depth, source, prediction);
+    statistics::register(depth, source);
     wiener_cases::register(depth);
 }
 

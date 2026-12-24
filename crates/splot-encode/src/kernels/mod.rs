@@ -893,15 +893,6 @@ define_encoder_kernels! {
     fn keep_best(sads: &[[u32; motion::WAYS]], mv: [i16; 2], best: &mut [motion::Motion])
         => (motion::keep_best_scalar, motion::keep_best_simd);
 
-    /// The weight of each 16x16 quadrant of a temporal-filter neighbour
-    /// ([`temporal_filter::weights_simd`]).
-    fn tf_weights(
-        errors: &[u32; temporal_filter::QUADRANTS],
-        distances: &[u32; temporal_filter::QUADRANTS],
-        decay: u32,
-        out: &mut [u32; temporal_filter::QUADRANTS],
-    ) => (temporal_filter::weights_scalar, temporal_filter::weights_simd);
-
     /// Adds `weight` times each sample of `pred` to `accum`
     /// ([`temporal_filter::accumulate_simd`]).
     fn tf_accumulate<T>(pred: &[T], weight: u32, accum: &mut [u32])

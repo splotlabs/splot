@@ -28,7 +28,6 @@ use crate::kernels::motion::{Motion, sad8x8};
 use crate::kernels::{intra_costs8x8, satd8x8};
 use crate::preset::PresetParams;
 use crate::rate_control::FrameType;
-use crate::temporal_filter::block_error;
 
 /// The open-loop motion of `(frame, reference)` pairs of display indices.
 pub(crate) type OpenLoopMotion = BTreeMap<(u64, u64), Arc<FrameMotion>>;
@@ -395,10 +394,22 @@ impl Lookahead {
     /// Searches `pair` using the cached full-resolution levels held by the
     /// lookahead window.
     fn search_pair(&self, pair: (u64, u64)) -> Option<(FrameMotion, Vec<BlockMotion>)> {
-        let (now, then) = (self.frame(pair.0)?, self.frame(pair.1)?);
-        let full_now = now.full.as_ref().unwrap_or_else(|| now.pyramid.level(1));
-        let full_then = then.full.as_ref().unwrap_or_else(|| then.pyramid.level(1));
-        self.searched(pair, (full_now, full_then))
+        self.searched(pair, self.fulls(pair)?)
+    }
+
+    /// The cached full-resolution levels of `pair`; the fast search, which
+    /// does not read them, gets half levels.
+    fn fulls(&self, pair: (u64, u64)) -> Option<(&Plane, &Plane)> {
+        let full = |display: u64| {
+            let frame = self.frame(display)?;
+            Some(
+                frame
+                    .full
+                    .as_ref()
+                    .unwrap_or_else(|| frame.pyramid.level(1)),
+            )
+        };
+        Some((full(pair.0)?, full(pair.1)?))
     }
 
     /// The open-loop motion of `current` against `reference`, whose full
@@ -452,6 +463,14 @@ impl Lookahead {
     /// pair was searched.
     pub(crate) fn kept_motion(&self, pair: (u64, u64)) -> Option<Arc<FrameMotion>> {
         self.fields.as_ref()?.get(&pair).cloned()
+    }
+
+    /// The open-loop motion of `pair`: the kept search, else a new one that
+    /// is not kept; `None` when either frame is not held or the encoder is
+    /// cancelled.
+    pub(crate) fn pair_motion(&self, pair: (u64, u64)) -> Option<Arc<FrameMotion>> {
+        self.kept_motion(pair)
+            .or_else(|| self.full_motion(pair, self.fulls(pair)?).map(Arc::new))
     }
 
     /// Stores the search of `pair`.
@@ -603,6 +622,16 @@ impl Lookahead {
             out
         })
     }
+}
+
+/// The mean squared error, in 1/16, of a block of `samples` samples whose
+/// SAD is `sad`: about `pi / 2` times the squared mean absolute error.
+fn block_error(sad: u32, samples: u64) -> u32 {
+    const MAX: u32 = 1 << 20;
+    let mad = u64::from(sad) * 16 / samples;
+    u32::try_from(mad.saturating_mul(mad).saturating_mul(25) / 256)
+        .unwrap_or(MAX)
+        .min(MAX)
 }
 
 /// The last frame of `coded` before `display` and the first one after it.

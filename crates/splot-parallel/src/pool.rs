@@ -588,34 +588,6 @@ impl WorkerPool {
         })
     }
 
-    /// Maps `items` across the pool and sums their `u64` results deterministically.
-    pub fn sum_u64<T, F>(&self, mut items: Vec<T>, f: F) -> u64
-    where
-        T: Send,
-        F: Fn(T) -> u64 + Sync,
-    {
-        let len = items.len();
-        if len == 0 {
-            return 0;
-        }
-        if self.can_run_inline(len) {
-            return items.into_iter().map(f).fold(0u64, u64::wrapping_add);
-        }
-        let inputs: Vec<Mutex<Option<T>>> = items.drain(..).map(|v| Mutex::new(Some(v))).collect();
-        let total = Line(AtomicU64::new(0));
-        let run = |idx: usize| {
-            let Some(item) = inputs[idx].lock().take() else {
-                std::process::abort();
-            };
-            total.0.fetch_add(f(item), Ordering::Relaxed);
-        };
-        ScopedTask::with(&run, |task| {
-            let job = PoolJob::linear(len, Arc::clone(task), self.foreign_caller_core());
-            self.execute_job(&job, len);
-        });
-        total.0.into_inner()
-    }
-
     /// Executes a DAG whose node `i` starts with `in_degrees[i]` unmet predecessors and releases `succs_of(i)`.
     ///
     /// Each worker chains its first newly ready successor locally without re-queuing and pushes
@@ -851,7 +823,7 @@ mod tests {
     }
 
     #[test]
-    fn map_sum_try_map_and_cross_pool() {
+    fn map_try_map_and_cross_pool() {
         for t in [1usize, 2, 4, 8] {
             let p = pool(t);
             assert!(p.threads().get() == t && p.install(|| 42usize) == 42);
@@ -863,7 +835,6 @@ mod tests {
                 p.map_range(129, |i| i * i),
                 (0..129).map(|i| i * i).collect::<Vec<_>>()
             );
-            assert_eq!(p.sum_u64((0..1000u64).collect(), |x| x), 499_500);
         }
         let res: Result<Vec<usize>, usize> = pool(4).try_map((0..16usize).collect(), |i| match i {
             3 => {
