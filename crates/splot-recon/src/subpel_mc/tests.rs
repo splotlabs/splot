@@ -152,11 +152,7 @@ fn check_tables_single_ref_and_scaled(be: SimdBackend) {
             PlaneSlice::from_contiguous(&s8, 32, 32).unwrap(),
         );
         for case in 0..36 {
-            let bd = if case % 2 == 0 {
-                BitDepth::Ten
-            } else {
-                BitDepth::Eight
-            };
+            let bd = [BitDepth::Ten, BitDepth::Eight][case % 2];
             let (sx, sy) = if case < 18 {
                 (1024, 1024)
             } else {
@@ -175,23 +171,26 @@ fn check_tables_single_ref_and_scaled(be: SimdBackend) {
                 bit_depth: bd,
                 ..base
             };
-            if bd == BitDepth::Eight {
+            for (start_x, start_y) in [
+                (prm.start_x, prm.start_y),
+                (-160 << 10, 0),
+                (64 << 10, 31 << 10),
+            ] {
+                let p = SubpelPredictParams {
+                    start_x,
+                    start_y,
+                    ..prm
+                };
+                let (put, comp, src) = if bd == BitDepth::Eight {
+                    (pred_block(be, &v8, &p), pred_comp(be, &v8, &p), &w8)
+                } else {
+                    (pred_block(be, &v16, &p), pred_comp(be, &v16, &p), &s16)
+                };
+                assert_eq!(put.unwrap(), reference_subpel(src, 32, 32, &p), "{p:?}");
                 assert_eq!(
-                    pred_block(be, &v8, &prm).unwrap(),
-                    reference_subpel(&w8, 32, 32, &prm)
-                );
-                assert_eq!(
-                    pred_comp(be, &v8, &prm).unwrap(),
-                    reference_subpel_compound(&w8, 32, 32, &prm)
-                );
-            } else {
-                assert_eq!(
-                    pred_block(be, &v16, &prm).unwrap(),
-                    reference_subpel(&s16, 32, 32, &prm)
-                );
-                assert_eq!(
-                    pred_comp(be, &v16, &prm).unwrap(),
-                    reference_subpel_compound(&s16, 32, 32, &prm)
+                    comp.unwrap(),
+                    reference_subpel_compound(src, 32, 32, &p),
+                    "{p:?}"
                 );
             }
         }

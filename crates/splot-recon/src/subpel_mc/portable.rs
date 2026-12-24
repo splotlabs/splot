@@ -350,6 +350,7 @@ fn scaled_with<S: Simd>(
             );
         }
         let last_col = col_plan[w - 1];
+        let inner_col = first_column.clamp(first_x, last_x) as usize;
         for (r, row_out) in stage.chunks_exact_mut(w).enumerate().take(rows) {
             let ref_row = ((start_y >> SCALE_SUBPEL_BITS) + r as i32 - 3).clamp(first_y, last_y);
             let Ok(row_base) = usize::try_from(ref_row).map(|row| row * ref_stride) else {
@@ -359,9 +360,6 @@ fn scaled_with<S: Simd>(
                 usize::try_from(col)
                     .ok()
                     .map_or(0, |col| ref_samples.sample_i16(row_base + col))
-            };
-            let Ok(inner_col) = usize::try_from(first_column + left as i32) else {
-                return;
             };
             line[..left].fill(edge(first_x));
             line[right..span].fill(edge(last_x));
