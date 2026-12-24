@@ -5,7 +5,8 @@
 //! `cwp_idx`): its two single-reference predictions are made once, and every
 //! `cwp_idx` weight, wedge with both signs and difference-weighted mask with
 //! both `mask_type` values is scored from their per-sample terms
-//! ([`crate::kernels::compound`]).
+//! ([`crate::kernels::compound`]), the wedges first from sums of these terms in
+//! 8x8 cells of the block ([`best_wedge`]).
 
 use std::sync::OnceLock;
 
@@ -23,28 +24,90 @@ const WEDGE_TYPES: usize = 68;
 /// Luma block sides with wedge masks: 8, 16, 32 and 64.
 const WEDGE_SIDES: usize = 4;
 
-/// The § 7.13.3.27 wedge masks of each block size with `wedge_sign = 0`,
-/// `WEDGE_TYPES` row-major masks per size, built on first use.
-static WEDGE_MASKS: [OnceLock<Option<Box<[u8]>>>; WEDGE_SIDES * WEDGE_SIDES] =
+/// Cells on each side of a block in which the wedge search ranks the masks.
+const CELL_SIDE: usize = 8;
+const CELLS: usize = CELL_SIDE * CELL_SIDE;
+
+/// The § 7.13.3.27 wedge masks of one block size with `wedge_sign = 0`,
+/// `WEDGE_TYPES` row-major masks in each field.
+struct WedgeMasks {
+    samples: Box<[u8]>,
+    /// The mean weight of `samples` in each cell of the block.
+    cells: Box<[u8]>,
+}
+
+static WEDGE_MASKS: [OnceLock<Option<WedgeMasks>>; WEDGE_SIDES * WEDGE_SIDES] =
     [const { OnceLock::new() }; WEDGE_SIDES * WEDGE_SIDES];
 
-/// The wedge masks of a `width`x`height` luma block, `None` for a size
-/// without them.
-fn wedge_masks(width: usize, height: usize) -> Option<&'static [u8]> {
+/// The wedge masks of a `width`x`height` luma block, built on first use;
+/// `None` for a size without them.
+fn wedge_masks((width, height): (usize, usize)) -> Option<&'static WedgeMasks> {
     let side = |n: usize| {
         (n.is_power_of_two() && (8..=64).contains(&n)).then(|| n.trailing_zeros() as usize - 3)
     };
     let slot = side(width)? * WEDGE_SIDES + side(height)?;
     WEDGE_MASKS[slot]
         .get_or_init(|| {
-            let mut masks = Vec::with_capacity(WEDGE_TYPES * width * height);
+            let area = (width * height / CELLS) as i32;
+            let mut samples = Vec::with_capacity(WEDGE_TYPES * width * height);
+            let mut cells = Vec::with_capacity(WEDGE_TYPES * CELLS);
             for index in 0..WEDGE_TYPES {
                 let rows = splot_recon::wedge_mask_rows(width, height, index, false).ok()?;
-                masks.extend(rows.flatten());
+                let start = samples.len();
+                samples.extend(rows.flatten());
+                let mask: Vec<i32> = samples[start..].iter().map(|&m| i32::from(m)).collect();
+                let sums = cell_sums((width, height), &mask);
+                cells.extend(sums.map(|sum| ((sum + area / 2) / area) as u8));
             }
-            Some(masks.into_boxed_slice())
+            Some(WedgeMasks {
+                samples: samples.into_boxed_slice(),
+                cells: cells.into_boxed_slice(),
+            })
         })
-        .as_deref()
+        .as_ref()
+}
+
+/// The sum of the `width`x`height` samples of `terms` in each cell, at most
+/// 64 samples: compound terms fit in `i32`.
+fn cell_sums((width, height): (usize, usize), terms: &[i32]) -> [i32; CELLS] {
+    let mut sums = [0; CELLS];
+    let bands = terms.chunks_exact(width * (height / CELL_SIDE));
+    for (cells, band) in sums.chunks_exact_mut(CELL_SIDE).zip(bands) {
+        for row in band.chunks_exact(width) {
+            for (cell, samples) in cells.iter_mut().zip(row.chunks_exact(width / CELL_SIDE)) {
+                *cell += samples.iter().sum::<i32>();
+            }
+        }
+    }
+    sums
+}
+
+/// The wedge with its sign that costs least by the cell sums of the compound
+/// terms `[Σd², Σde, Σee]` and `(de, ee)` of a block, and its exact
+/// [`blend_cost`]. In an 8x8 block a cell is a sample, so the choice is exact;
+/// in larger ones it keeps about 98% of the squared error that the best of all
+/// masks saves. `None` for a block size without wedges.
+fn best_wedge(
+    size: (usize, usize),
+    totals: [i64; 3],
+    (de, ee): (&[i32], &[i32]),
+) -> Option<(i64, CompoundType)> {
+    let masks = wedge_masks(size)?;
+    let (cell_de, cell_ee) = (cell_sums(size, de), cell_sums(size, ee));
+    let mut best = (i64::MAX, 0, false);
+    for (index, cells) in masks.cells.chunks_exact(CELLS).enumerate() {
+        let ranked = mask_costs(totals, kernels().mask_moments(cells, &cell_de, &cell_ee));
+        for (cost, sign) in ranked.into_iter().zip([false, true]) {
+            if cost < best.0 {
+                best = (cost, index, sign);
+            }
+        }
+    }
+    let (_, index, sign) = best;
+    let mask = masks.samples.chunks_exact(size.0 * size.1).nth(index)?;
+    let exact = mask_costs(totals, kernels().mask_moments(mask, de, ee))[usize::from(sign)];
+    let index = index as u8;
+    Some((exact, CompoundType::Wedge { index, sign }))
 }
 
 /// `4096` times the squared error of the blend that gives `p0` the mask
@@ -54,10 +117,14 @@ const fn blend_cost(dd: i64, mde: i64, mmee: i64) -> i64 {
     4096 * dd - 128 * mde + mmee
 }
 
-/// [`blend_cost`] of the mask `64 - m`, from the totals `Σde`, `Σee` and
-/// the moments `[Σm·de, Σm·ee, Σm²·ee]` of `m`.
-const fn inverse_cost(dd: i64, (sde, see): (i64, i64), [mde, mee, mmee]: [i64; 3]) -> i64 {
-    blend_cost(dd, 64 * sde - mde, 4096 * see - 128 * mee + mmee)
+/// [`blend_cost`] of a mask `m` and of the mask `64 - m`, from the totals
+/// `[Σd², Σde, Σee]` and the moments `[Σm·de, Σm·ee, Σm²·ee]` of `m`.
+const fn mask_costs([dd, sde, see]: [i64; 3], [mde, mee, mmee]: [i64; 3]) -> [i64; 2] {
+    let inverse = (64 * sde - mde, 4096 * see - 128 * mee + mmee);
+    [
+        blend_cost(dd, mde, mmee),
+        blend_cost(dd, inverse.0, inverse.1),
+    ]
 }
 
 /// The reused buffers of [`IntraTileSyntax::compound_costs`]: the two
@@ -181,25 +248,16 @@ impl TileSamples {
             keep(weight, cost, CompoundType::Average { cwp });
         }
         if 4096 * floor < bound {
-            let costs = |mask: &[u8]| {
-                let moments = kernels().mask_moments(mask, de, ee);
-                let [mde, _, mmee] = moments;
-                let inverse = inverse_cost(dd, (sde, see), moments);
-                [(false, blend_cost(dd, mde, mmee)), (true, inverse)]
-            };
             if query.types.wedge
-                && let Some(masks) = wedge_masks(w, h)
+                && let Some((cost, blend)) = best_wedge((w, h), [dd, sde, see], (de, ee))
             {
-                for (index, mask) in (0u8..).zip(masks.chunks_exact(len)) {
-                    for (sign, cost) in costs(mask) {
-                        keep(wedge, cost, CompoundType::Wedge { index, sign });
-                    }
-                }
+                keep(wedge, cost, blend);
             }
             if query.types.masked {
                 let shift = u32::from(self.workspace.info().bit_depth().bits() - 8);
                 kernels().diff_mask(p0, p1, shift, mask);
-                for (inverse, cost) in costs(mask) {
+                let costs = mask_costs([dd, sde, see], kernels().mask_moments(mask, de, ee));
+                for (cost, inverse) in costs.into_iter().zip([false, true]) {
                     keep(difference, cost, CompoundType::DiffWeighted { inverse });
                 }
             }
@@ -221,7 +279,8 @@ mod tests {
     /// The first cheapest type of each family and every bound equal the
     /// squared error of the blend the decoder's mask or weight gives
     /// (§ 7.13.3.14, § 7.13.3.27, § 7.13.3.28), on blocks inside a 10-bit
-    /// frame and across its edges.
+    /// frame and across its edges. The wedge is the cheapest only in the 8x8
+    /// block, where its ranking is exact.
     #[test]
     fn costs_equal_the_blend_error() {
         let (width, height) = (45, 30);
@@ -240,6 +299,7 @@ mod tests {
         tile.set_source(std::sync::Arc::new(padded));
         let weights: [i16; MAX_CWP_NUM as usize] = [8, 12, 4, 20, -4];
         for rect in [
+            (16, 8, 8, 8),
             (8, 4, 16, 8),
             (32, 8, 8, 16),
             (40, 16, 16, 32),
@@ -282,15 +342,14 @@ mod tests {
                 (blend(&|_| m, &all), CompoundType::Average { cwp })
             });
             let signs = [false, true];
-            let wedges = (0..WEDGE_TYPES).flat_map(|index| {
-                signs.map(|sign| {
-                    let rows = splot_recon::wedge_mask_rows(w, h, index, sign).unwrap();
-                    let mask: Vec<u8> = rows.flatten().copied().collect();
-                    let index = index as u8;
-                    let cost = blend(&|i| i64::from(mask[i]), &all);
-                    (cost, CompoundType::Wedge { index, sign })
-                })
-            });
+            let wedge = |index: u8, sign: bool| {
+                let rows = splot_recon::wedge_mask_rows(w, h, usize::from(index), sign).unwrap();
+                let mask: Vec<u8> = rows.flatten().copied().collect();
+                let cost = blend(&|i| i64::from(mask[i]), &all);
+                (cost, CompoundType::Wedge { index, sign })
+            };
+            let wedges =
+                (0..WEDGE_TYPES as u8).flat_map(|index| signs.map(|sign| wedge(index, sign)));
             let differences = signs.map(|inverse| {
                 let mask = |i: usize| {
                     let difference = predictions[0][i].abs_diff(predictions[1][i]);
@@ -313,8 +372,44 @@ mod tests {
             ] {
                 let costs = costs(bound);
                 assert_eq!(costs.bound, expected, "{rect:?} {bound:?}");
-                let best = best.map(|best| best.filter(|&(cost, _)| cost < expected));
+                let mut best = best.map(|best| best.filter(|&(cost, _)| cost < expected));
+                if (w, h) != (8, 8) {
+                    best[1] = costs.types[1].map(|(_, blend)| match blend {
+                        CompoundType::Wedge { index, sign } => wedge(index, sign),
+                        other => panic!("{other:?} is not a wedge"),
+                    });
+                }
                 assert_eq!(costs.types, best, "{rect:?} {bound:?}");
+            }
+        }
+    }
+
+    /// A 10-bit edge between two flat predictions is the blend of one wedge,
+    /// which the ranking by cells finds.
+    #[test]
+    fn cell_ranking_finds_the_wedge_of_an_edge() {
+        for size in [(16, 16), (32, 16), (16, 64), (64, 64)] {
+            let len = size.0 * size.1;
+            let (p0, p1) = (vec![1023u16; len], vec![0; len]);
+            let (mut de, mut ee) = (vec![0; len], vec![0; len]);
+            for index in 0..WEDGE_TYPES as u8 {
+                for sign in [false, true] {
+                    let rows =
+                        splot_recon::wedge_mask_rows(size.0, size.1, usize::from(index), sign);
+                    let edge = rows.unwrap().flatten();
+                    let s: Vec<u16> = edge.map(|&m| (u32::from(m) * 1023 / 64) as u16).collect();
+                    let (source, dims) = ((&s[..], size.0), dims(size).unwrap());
+                    let [dd, sde, see, _] =
+                        kernels().compound_terms(source, (&p0, &p1), dims, &mut de, &mut ee);
+                    let totals = [dd, sde, see];
+                    let masks = wedge_masks(size).unwrap().samples.chunks_exact(len);
+                    let exact = masks
+                        .flat_map(|mask| mask_costs(totals, kernels().mask_moments(mask, &de, &ee)))
+                        .min();
+                    let (cost, wedge) = best_wedge(size, totals, (&de, &ee)).unwrap();
+                    assert_eq!(wedge, CompoundType::Wedge { index, sign }, "{size:?}");
+                    assert_eq!(Some(cost), exact);
+                }
             }
         }
     }

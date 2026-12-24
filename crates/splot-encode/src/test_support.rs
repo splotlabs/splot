@@ -306,6 +306,10 @@ impl FrameCoder for LayeredRecording {
         self.coder.set_open_loop_motion(motion);
     }
 
+    fn set_steady_frames(&mut self, frames: Vec<u64>) {
+        self.coder.set_steady_frames(frames);
+    }
+
     fn start_sequence(&mut self, first: grain::GrainInput<'_>) -> Result<()> {
         self.coder.start_sequence(first)
     }

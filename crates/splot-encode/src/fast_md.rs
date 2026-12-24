@@ -9,11 +9,12 @@ mod first_pass;
 mod intra;
 mod partition;
 mod residual_model;
+mod screen_tree;
 mod staged;
 mod tip_satd;
 mod zero;
 
-use first_pass::FirstPass;
+pub(crate) use first_pass::FirstPass;
 use intra::{
     INTER_INTRA_MODES, best_chroma_mode, choose_intra_leaf, maybe_pick_screen_intra,
     score_intra_modes, try_intrabc_leaf,
@@ -21,7 +22,8 @@ use intra::{
 use partition::{FastLevels, select_fast_levels};
 
 use crate::mode_decision::estimate_search::EstimateResidualCoder;
-use crate::mode_decision::{codable, two_pass_partition};
+use crate::mode_decision::{codable, luma_prediction_satd, two_pass_partition};
+pub(crate) use screen_tree::ScreenTree;
 pub(crate) use staged::choose_leaf_shortlist;
 pub(crate) use tip_satd::{TIP_VECTORS, TipSatds, tip_satd};
 pub(crate) use zero::FastZeroCache;
@@ -234,7 +236,7 @@ pub(crate) fn code_tile_single_pass(tile: SinglePassTile<'_>) -> Result<CodedTil
     let mut blocks = Vec::with_capacity(8);
     let mut intra_out = Vec::new();
     let mut luma_partitions = HashMap::new();
-    let mut first_pass = FirstPass::new(bit_depth).map_err(coding("first partition pass"))?;
+    let mut first_pass = None;
     let depth = u32::from(bit_depth.bits()) - 8;
 
     while let Some(root) = writer.next_superblock_root() {
@@ -294,21 +296,33 @@ pub(crate) fn code_tile_single_pass(tile: SinglePassTile<'_>) -> Result<CodedTil
             .ok()
             .map(|(w, _)| (root.col4() * 4, root.row4() * 4, w));
         let camera = !(inputs.preset.palette || inputs.preset.fsc || coder.lossless);
-        let levels = if let Some(rect) = rect.filter(|&(_, _, side)| camera && side <= 128) {
-            let presets = (inputs.preset, inputs.context);
+        let presets = (inputs.preset, inputs.context);
+        let syntax = writer.syntax_mut();
+        let tree = ScreenTree::search(
+            &mut first_pass,
+            syntax,
+            &coder,
+            presets,
+            root,
+            inputs.motion,
+        )
+        .map_err(coding("first partition pass"))?;
+        let levels = if let Some(tree) = tree {
+            FastLevels::Tree(tree)
+        } else if let Some(rect) = rect.filter(|&(_, _, side)| camera && side <= 128) {
             FastLevels::Mask(
                 first_pass
+                    .get_or_insert_with(|| FirstPass::new(bit_depth, false))
                     .split_mask(writer.syntax(), &coder, inputs.motion, rect, presets)
                     .map_err(coding("first partition pass"))?,
             )
         } else {
             select_fast_levels(
                 inputs.level,
-                inputs.motion,
                 inputs.motion.map(|_| inputs.open_loop),
                 (coder.source.luma(), coder.intrabc),
                 rect,
-                (lambda, depth, block_qindex),
+                (lambda, depth),
                 (inputs.preset, inputs.context),
             )
         };
@@ -422,27 +436,6 @@ fn write_fast_node<S: crate::symbol_encoder::SymbolSink>(
         state.levels,
         chroma_merge,
     )?;
-    if !walk.syntax.inter_frame()
-        && !is_chroma_sdp
-        && partition != Partition::None
-        && state.inputs.preset.palette
-        && state.inputs.preset.fsc
-        && let Ok((nw, nh)) = node.dimensions()
-        && nw == nh
-        && nw <= 32
-        && (u32::from(state.inputs.preset.min_block_log2.at(state.inputs.context))
-            ..=u32::from(state.inputs.preset.max_block_log2))
-            .contains(&nw.ilog2())
-        && options.allows(Partition::None)
-        && codable_children(walk.syntax, node, Partition::None)?.is_some()
-        && partition::is_flat_screen_luma(
-            state.coder.source.luma(),
-            (node.col4() * 4, node.row4() * 4, nw, nh),
-            if state.coder.qindex >= 128 { 2 } else { 0 },
-        )
-    {
-        partition = Partition::None;
-    }
     if walk.syntax.inter_frame()
         && !is_chroma_sdp
         && partition != Partition::None
@@ -537,10 +530,11 @@ fn node_key(node: PartitionNode) -> crate::tile_writer::Result<(usize, usize, us
     Ok((node.row4(), node.col4(), w, h))
 }
 
-/// The part of the lambda that prices the screen candidates of an intra frame.
-/// The inter frames after it copy its samples with their loss. At 9 frames, 12,
-/// 25 and 50 save bits on text, credits and scrolled pages; 100 loses 4% on a
-/// fast scroll.
+/// The part of the lambda that prices the screen candidates of an intra frame
+/// and its first pass. The inter frames after it copy its samples with their
+/// loss. At 9 frames, 12, 25 and 50 save bits on text, credits and scrolled
+/// pages; 100 loses 4% on a fast scroll. In the first pass, 50 and 100 save no
+/// bits on credits.
 const INTRA_SCREEN_LAMBDA_PCT: u16 = 25;
 
 /// The candidate of `cands` with the least cost of a real trial.
@@ -610,6 +604,14 @@ fn pick_fast_partition(
     let (w, h) = (nw.ilog2(), nh.ilog2());
     if w.max(h) <= min_log2 && options.allows(Partition::None) {
         return Ok(Partition::None);
+    }
+    if let FastLevels::Tree(tree) = levels {
+        let wanted = chroma_merge.unwrap_or_else(|| tree.partition(node));
+        for partition in [wanted, Partition::None] {
+            if options.allows(partition) && codable_children(syntax, node, partition)?.is_some() {
+                return Ok(partition);
+            }
+        }
     }
 
     let check_partition = |p: Partition| -> crate::tile_writer::Result<Option<(bool, bool)>> {
@@ -744,7 +746,8 @@ fn choose_leaf_candidates(
 }
 
 /// Fast inter leaf selection by SATD and mode bits: skip mode, single
-/// references, TIP and compounds, and intra modes when the inter SATD is high.
+/// references, TIP, compounds and the best type of the best compound, and intra
+/// modes when the inter SATD is high.
 /// Screen content takes neither the second skip-mode index nor compounds: at
 /// preset 10 they cost it 0.6% and 0.4%.
 #[allow(clippy::too_many_arguments, reason = "borrows the state in parts")]
@@ -781,6 +784,7 @@ fn choose_inter_leaf(
         if best.is_none_or(|(b_cost, ..)| cost < b_cost) {
             *best = Some((cost, dist, bits_whole, choice));
         }
+        cost
     };
 
     if screen_tools && syntax.skip_mode_allowed(leaf) {
@@ -1156,12 +1160,16 @@ fn choose_inter_leaf(
             local_warp: false,
             blend: CompoundType::default(),
         };
+        let mut best_comp: Option<(u64, u64, u32, u64, CompoundModes)> = None;
         let mut try_comp = |comp: CompoundModes, bits: u32, vectors: u64| {
             let pred = InterPrediction::Compound(comp);
             if let Ok(mvs) = syntax.inter_mvs(leaf, pred) {
                 let lists = [(0, mvs[0]), (1, mvs[1])];
                 let dist = motion.prediction_satd(syntax, &lists, eval_filter, rect)?;
-                consider(&mut best, dist, bits, vectors, LeafChoice::inter(pred));
+                let cost = consider(&mut best, dist, bits, vectors, LeafChoice::inter(pred));
+                if best_comp.is_none_or(|(least, ..)| cost < least) {
+                    best_comp = Some((cost, dist, bits, vectors, comp));
+                }
             }
             Ok::<(), TileWriterError>(())
         };
@@ -1193,6 +1201,22 @@ fn choose_inter_leaf(
                     ..base_comp
                 };
                 try_comp(comp, 6, vectors)?;
+            }
+        }
+        if inputs.preset.compound_types > 0
+            && let Some((_, dist, bits, vectors, comp)) = best_comp
+            && dist > 2 * area
+            && best.is_some_and(|(_, d, ..)| dist <= d.saturating_mul(3) / 2 + area)
+            && let Some(blend) = staged::eval_compound_blend(syntax, leaf, comp, dist)?
+        {
+            let type_bits = match blend {
+                CompoundType::Wedge { .. } => 7,
+                _ => 2,
+            };
+            let pred = InterPrediction::Compound(CompoundModes { blend, ..comp });
+            if let Some(satd) = luma_prediction_satd(syntax, leaf, pred)? {
+                let choice = LeafChoice::inter(pred);
+                consider(&mut best, satd, bits + type_bits, vectors, choice);
             }
         }
     }

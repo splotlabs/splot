@@ -543,6 +543,41 @@ fn a_scroll_after_a_still_page_does_not_swing() {
     assert!(falls.max() <= Some(16), "{qps:?}");
 }
 
+/// The size of a scroll hardly depends on the qindex, and one frame near its
+/// end costs `extra` bits more. The last seven frames do not get coarser if a
+/// still page of `still` frames has paid for that, or if the stream ends within
+/// 2% of its target. Otherwise only the offset of the last four adds 24.
+#[test]
+fn a_late_debt_does_not_spoil_the_last_frames_of_a_scroll() {
+    for (still, extra, rise) in [(60, 14_000, 0), (0, 14_000, 24), (0, 6_000, 0)] {
+        let mut vbr = Vbr::new(50, (30, 1)).unwrap();
+        let count = still + 200;
+        let frame = |index| FramePlanInfo {
+            complexity: if index < still { 5_000 } else { 500_000 },
+            qindex_offset: if index + 4 < count { -24 } else { 0 },
+            is_screen: true,
+            ..plan(index, FrameType::Inter, 0)
+        };
+        let mut qps = Vec::new();
+        for index in 0..count {
+            let window: Vec<_> = (index..count.min(index + 8)).map(frame).collect();
+            vbr.plan_window(&window);
+            let qp = vbr.frame_qp(&window[0]);
+            let bits = if index < still {
+                8
+            } else {
+                1_550 + 2_000 / step(qp, BitDepth::Eight).isqrt()
+            };
+            let extra = if index + 12 == count { extra } else { 0 };
+            vbr.update(&stats(index, qp, bits + extra));
+            qps.push(qp);
+        }
+        let (full, last) = qps.split_at(qps.len() - 7);
+        let limit = full[full.len() - 1] + rise;
+        assert!(last.iter().all(|&qp| qp <= limit), "{qps:?}");
+    }
+}
+
 /// Settings out of range are rejected, and extreme settings, complexities
 /// and frame sizes neither overflow nor panic.
 #[test]

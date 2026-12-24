@@ -340,10 +340,10 @@ pub(crate) fn add_luma<T: ReconSample>(
 /// Adds the cells of a chroma plane: the features are its
 /// `s(tap) + s(-tap) - 2m` over the pairs of [`WIENER_NS_CONFIG_UV`] and then
 /// `s(tap) - m` over all its taps in `luma`, the § 7.20.3 luma samples in the
-/// place of the window.
+/// place of the window, which the decoder computes as `u16` for each `T`.
 pub(crate) fn add_chroma<T: ReconSample>(
     row: &CellRow<'_, T, 8>,
-    luma: [&[T]; 8],
+    luma: [&[u16]; 8],
     accumulator: &mut ChromaAccumulator,
 ) {
     super::encode_simd!(simd => row.for_each(
@@ -369,22 +369,30 @@ pub(crate) fn add_chroma<T: ReconSample>(
     ));
 }
 
-/// Calls `visit` with the source sample of each visible sample of `row`, its
-/// column, and the window moved by a tap.
+/// Calls `visit` with the source sample and the `(y, x)` of each visible
+/// sample of `row`.
 #[cfg(test)]
 fn each_sample<T: ReconSample, const SIDE: usize>(
     row: &CellRow<'_, T, SIDE>,
-    mut visit: impl FnMut(i32, usize, &dyn Fn(&[&[T]; SIDE], (isize, isize)) -> i32),
+    mut visit: impl FnMut(i32, (usize, usize)),
 ) {
-    let reach = (SIDE - CELL) / 2;
     for y in 0..row.visible.1.min(CELL) {
         for x in 0..row.visible.0 {
-            let tap = |window: &[&[T]; SIDE], (dy, dx): (isize, isize)| {
-                let row = window[(y + reach).wrapping_add_signed(dy)];
-                i32::from(row[(x + reach).wrapping_add_signed(dx)].to_u16())
-            };
-            visit(i32::from(row.source[y][x].to_u16()), x, &tap);
+            visit(i32::from(row.source[y][x].to_u16()), (y, x));
         }
+    }
+}
+
+/// The samples of `window` at a tap `(dy, dx)` of the cell sample `(y, x)`.
+#[cfg(test)]
+fn taps_at<T: ReconSample, const SIDE: usize>(
+    window: &[&[T]; SIDE],
+    (y, x): (usize, usize),
+) -> impl Fn(isize, isize) -> i32 {
+    let reach = (SIDE - CELL) / 2;
+    move |dy, dx| {
+        let row = window[(y + reach).wrapping_add_signed(dy)];
+        i32::from(row[(x + reach).wrapping_add_signed(dx)].to_u16())
     }
 }
 
@@ -395,15 +403,15 @@ pub(crate) fn add_luma_scalar<T: ReconSample>(
     classes: &[u8],
     stats: &mut [WienerStats],
 ) {
-    each_sample(row, |source, x, tap| {
-        let centre = tap(&row.window, (0, 0));
-        let features = WIENER_NS_CONFIG_Y_PAIRS.map(|(dy, dx, _)| {
-            [tap(&row.window, (dy, dx)) + tap(&row.window, (-dy, -dx)) - 2 * centre]
-        });
+    each_sample(row, |source, at| {
+        let tap = taps_at(&row.window, at);
+        let centre = tap(0, 0);
+        let features =
+            WIENER_NS_CONFIG_Y_PAIRS.map(|(dy, dx, _)| [tap(dy, dx) + tap(-dy, -dx) - 2 * centre]);
         accumulate_scalar(
             &features.each_ref().map(<[i32; 1]>::as_slice),
             &[source - centre],
-            &mut stats[usize::from(classes[x / CELL])],
+            &mut stats[usize::from(classes[at.1 / CELL])],
         );
     });
 }
@@ -412,17 +420,19 @@ pub(crate) fn add_luma_scalar<T: ReconSample>(
 #[cfg(test)]
 pub(crate) fn add_chroma_scalar<T: ReconSample>(
     row: &CellRow<'_, T, 8>,
-    luma: [&[T]; 8],
+    luma: [&[u16]; 8],
     stats: &mut WienerStats,
 ) {
-    each_sample(row, |source, _, tap| {
-        let centre = tap(&row.window, (0, 0));
-        let pairs = WIENER_NS_CONFIG_UV.iter().step_by(2).map(|&(dy, dx, _)| {
-            [tap(&row.window, (dy, dx)) + tap(&row.window, (-dy, -dx)) - 2 * centre]
-        });
+    each_sample(row, |source, at| {
+        let (tap, luma) = (taps_at(&row.window, at), taps_at(&luma, at));
+        let centre = tap(0, 0);
+        let pairs = WIENER_NS_CONFIG_UV
+            .iter()
+            .step_by(2)
+            .map(|&(dy, dx, _)| [tap(dy, dx) + tap(-dy, -dx) - 2 * centre]);
         let differences = WIENER_NS_CONFIG_UV
             .iter()
-            .map(|&(dy, dx, _)| [tap(&luma, (dy, dx)) - tap(&luma, (0, 0))]);
+            .map(|&(dy, dx, _)| [luma(dy, dx) - luma(0, 0)]);
         let features: Vec<_> = pairs.chain(differences).collect();
         let features: Vec<_> = features.iter().map(<[i32; 1]>::as_slice).collect();
         accumulate_scalar(&features, &[source - centre], stats);
@@ -457,7 +467,8 @@ mod tests {
             let samples = plane(side * (width + side - CELL)).into_iter();
             samples.map(|x| T::try_from_u16(x).unwrap()).collect()
         };
-        let (luma, chroma, chroma_luma) = (plane(12), plane(8), plane(8));
+        let (luma, chroma) = (plane(12), plane(8));
+        let chroma_luma: Vec<u16> = plane(8).into_iter().map(T::to_u16).collect();
         let source = plane(CELL);
         let row = CellRow {
             window: rows(&luma),

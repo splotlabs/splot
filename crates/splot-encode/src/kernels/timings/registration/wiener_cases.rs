@@ -8,10 +8,11 @@ use super::*;
 use wiener::{CELL, CellRow, ChromaAccumulator, LumaAccumulator, WienerStats};
 
 pub(super) fn register(depth: BitDepth) {
-    let planes = [19, 27, 31].map(|seed| samples(STRIDE * STRIDE, depth, seed));
+    let planes = [19, 27].map(|seed| samples(STRIDE * STRIDE, depth, seed));
+    let luma = samples(STRIDE * STRIDE, depth, 31);
     match depth {
-        BitDepth::Eight => blocks(depth, &planes.each_ref().map(|plane| bytes(plane))),
-        BitDepth::Ten => blocks(depth, &planes),
+        BitDepth::Eight => blocks(depth, &planes.each_ref().map(|plane| bytes(plane)), &luma),
+        BitDepth::Ten => blocks(depth, &planes, &luma),
     }
 }
 
@@ -19,7 +20,7 @@ const STRIDE: usize = 72;
 
 /// The row of cells `y` of a block `width` samples wide.
 fn cells<const SIDE: usize, T>(
-    planes: &[Vec<T>; 3],
+    planes: &[Vec<T>; 2],
     y: usize,
     width: usize,
 ) -> CellRow<'_, T, SIDE> {
@@ -34,7 +35,7 @@ fn rows<const N: usize, T>(plane: &[T], y: usize) -> [&[T]; N] {
     core::array::from_fn(|i| &plane[(CELL * y + i) * STRIDE..][..STRIDE])
 }
 
-fn blocks<T: ReconSample>(depth: BitDepth, planes: &[Vec<T>; 3]) {
+fn blocks<T: ReconSample>(depth: BitDepth, planes: &[Vec<T>; 2], chroma_luma: &[u16]) {
     let one = [0; 256];
     let clustered: [u8; 256] = std::array::from_fn(|i| (i / 16 * 64 + i % 16 * 16) as u8);
     let dispersed: [u8; 256] = std::array::from_fn(|i| (i * 149 + 13) as u8);
@@ -71,7 +72,7 @@ fn blocks<T: ReconSample>(depth: BitDepth, planes: &[Vec<T>; 3]) {
         ("wiener_chroma/4", 4, 32),
         ("wiener_chroma/7", 7, 32),
     ] {
-        let luma = |y| rows(black_box(&planes[2]), y);
+        let luma = |y| rows(black_box(chroma_luma), y);
         equations(
             depth,
             (name, 18, (width, height)),
@@ -97,7 +98,7 @@ fn blocks<T: ReconSample>(depth: BitDepth, planes: &[Vec<T>; 3]) {
 fn equations<T: ReconSample, A>(
     depth: BitDepth,
     (name, coefficients, (width, height)): (&str, usize, (usize, usize)),
-    (planes, classes): (&[Vec<T>; 3], &[u8]),
+    (planes, classes): (&[Vec<T>; 2], &[u8]),
     initial: impl Fn() -> A,
     run: impl Fn(&mut A) -> Vec<WienerStats>,
     scalar: impl Fn() -> Vec<WienerStats>,
