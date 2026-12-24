@@ -93,3 +93,23 @@ impl<K: Copy + PartialEq, const N: usize> Recent<K, N> {
         Ok(cost)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Recent;
+
+    #[test]
+    fn recent_measures_a_known_key_once_and_drops_the_oldest() {
+        let mut recent = Recent::<u64, 2>::default();
+        let measured = [1, 1, 2, 1, 3, 2, 1].map(|key| {
+            let mut calls = 0;
+            let cost = recent.get(key, || {
+                calls += 1;
+                Ok(10 * key)
+            });
+            assert_eq!(cost.unwrap(), 10 * key);
+            calls
+        });
+        assert_eq!(measured, [1, 0, 1, 0, 1, 0, 1]);
+    }
+}
