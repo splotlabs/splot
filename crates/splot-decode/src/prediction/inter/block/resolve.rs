@@ -5,9 +5,9 @@
 
 use super::super::compound::CompoundMode;
 use super::super::find_mv_stack::{
-    ALL_CANDIDATES, CompoundMvCandidate, CompoundMvStack, INTRABC_REF_FRAME, MvStack,
-    NeighbourFlagSyntax, NeighbourMotionValues, OrderHintMvContext, RefMvBank, WarpParamBank,
-    compound_motion_mode, find_independent_list_candidates, find_warp_samples, reduce_warp_model,
+    CompoundMvCandidate, CompoundMvStack, INTRABC_REF_FRAME, MvStack, NeighbourFlagSyntax,
+    NeighbourMotionValues, OrderHintMvContext, RefMvBank, WarpParamBank, compound_motion_mode,
+    find_independent_list_candidates, find_warp_samples, reduce_warp_model,
 };
 use super::compound_path::{
     add_mv_clamped, compound_local_warp_models, project_joint_mvd, scale_joint_projected_mvd,
@@ -276,7 +276,7 @@ inter_fns! {
         let (resolved, local_warp, global_mv) = match &syntax.motion {
             InterMotionSyntax::Single(s) => (resolve_single(block, syntax, s, state), false, [!s.tip_ref && s.mode == SINGLE_MODE_GLOBALMV && global(block.ref_frame0), false]),
             InterMotionSyntax::Warp(w) => (warp_motion(block, syntax, w, state)?, true, [false; 2]),
-            InterMotionSyntax::Compound(c) => (compound_motion(block, syntax, c, state)?, c.local_warp, if c.is_global() { [block.ref_frame0, c.ref_frame1].map(global) } else { [false; 2] }),
+            InterMotionSyntax::Compound(c) => (compound_motion(block, syntax, c, || compound_candidate(block, c, state), state)?, c.local_warp, if c.is_global() { [block.ref_frame0, c.ref_frame1].map(global) } else { [false; 2] }),
             InterMotionSyntax::Bru => (ResolvedInterBlock { mv: [MotionVector::ZERO; 2], warp_params: [None; 2], blend: syntax.blend }, false, [false; 2]),
         };
         let splat_warp = if local_warp {
@@ -357,21 +357,33 @@ inter_fns! {
         WarpModelSource::Delta(delta) => apply_warp_delta(warp_candidate(block, warp, state), *delta, mv, block),
         WarpModelSource::Candidate => Ok(IDENTITY_WARP_PARAMS),
     };
-    /// The § 7.12 motion of a compound or skip-mode block, before the warp bank update; the encoder facade calls it too, so its vectors are the ones the decoder resolves.
+    /// The § 7.12 stack of a compound or skip-mode block; the encoder facade calls it too.
+    #[inline]
+    pub fn compound_mv_stack(block: &MvBlockContext, compound: &CompoundMotionSyntax, state: &MvResolutionState<'_>, need: usize) -> CompoundMvStack => {
+        let temporal = if compound.temporal_allowed { state.temporal } else { None };
+        find_compound_mv_stack_upto(state.grid, block, compound_global_mvs(block, compound, state), state.bank(), state.drl_reorder, temporal, need)
+    };
+    fn compound_global_mvs(block: &MvBlockContext, compound: &CompoundMotionSyntax, state: &MvResolutionState<'_>) -> [MotionVector; 2] =>
+        [block.ref_frame0, compound.ref_frame1].map(|r| global_motion_mv(state.core, r, block, state.frame_precision));
+    /// The candidate that the DRL indices of a compound or skip-mode block name.
     #[inline(always)]
-    pub fn compound_motion(block: &MvBlockContext, syntax: &InterBlockSyntax, compound: &CompoundMotionSyntax, state: &MvResolutionState<'_>) -> Result<ResolvedInterBlock> => {
-        let p = state.frame_precision;
-        let global_mvs = [global_motion_mv(state.core, block.ref_frame0, block, p), global_motion_mv(state.core, compound.ref_frame1, block, p)];
-        let paired_temporal = if compound.temporal_allowed { state.temporal } else { None };
-        let paired = |idx: usize| find_compound_mv_stack_upto(state.grid, block, global_mvs, state.bank(), state.drl_reorder, paired_temporal, idx).candidate(idx);
+    fn compound_candidate(block: &MvBlockContext, compound: &CompoundMotionSyntax, state: &MvResolutionState<'_>) -> CompoundMvCandidate => {
+        select_near_near_candidates(
+            compound.independent_idx.map(|i| i.map(usize::from)), usize::from(compound.ref_mv_idx),
+            |idx| compound_mv_stack(block, compound, state, idx).candidate(idx),
+            |idx| CompoundMvCandidate::from_lists(find_independent_list_candidates(
+                state.grid, block, [block.ref_frame0, compound.ref_frame1], compound_global_mvs(block, compound, state), state.bank(), state.drl_reorder, compound.temporal_first, (state.temporal, state.order_hints), idx,
+            )),
+        )
+    };
+    /// The § 7.12 motion of a compound or skip-mode block with the candidate that its DRL indices name, before the warp bank update; the encoder facade calls it too, so its vectors are the ones the decoder resolves.
+    #[inline(always)]
+    pub fn compound_motion(block: &MvBlockContext, syntax: &InterBlockSyntax, compound: &CompoundMotionSyntax, candidate: impl FnOnce() -> CompoundMvCandidate, state: &MvResolutionState<'_>) -> Result<ResolvedInterBlock> => {
         if compound.skip_mode {
-            let c = paired(usize::from(compound.ref_mv_idx));
+            let c = candidate();
             return Ok(ResolvedInterBlock { mv: c.mvs, warp_params: [None, None], blend: syntax.blend.average_with_cwp_weight(c.cwp_weight) });
         }
-        let independent = |idx: [usize; 2]| find_independent_list_candidates(
-            state.grid, block, [block.ref_frame0, compound.ref_frame1], global_mvs, state.bank(), state.drl_reorder, compound.temporal_first, (state.temporal, state.order_hints), idx,
-        );
-        let mv = if compound.is_global() { global_mvs } else { compound_mvs(syntax, compound, &paired, &independent) };
+        let mv = if compound.is_global() { compound_global_mvs(block, compound, state) } else { compound_mvs(syntax, compound, candidate().mvs) };
         let warp_params = if compound.local_warp {
             compound_local_warp_models(state.grid, block, compound.ref_frame1, mv[0], mv[1])?
         } else if compound.is_global() {
@@ -380,66 +392,17 @@ inter_fns! {
         } else { [None, None] };
         Ok(ResolvedInterBlock { mv, warp_params, blend: syntax.blend })
     };
-    #[inline]
-    fn single_list_stack(state: &MvResolutionState<'_>, block: &MvBlockContext, ref_frame: i8, global_mv: MotionVector, use_temporal_first: bool, need: usize) -> MvStack => {
-        let mut single = *block;
-        single.ref_frame0 = ref_frame;
-        single.ref_frame1 = None;
-        find_mv_stack_upto(state.grid, &single, global_mv, state.bank(), (state.drl_reorder, use_temporal_first), (state.temporal, state.order_hints), need)
-    };
-    /// The `NEAR_NEARMV` vectors `compound_motion` resolves for each of `syntaxes`, compound blocks at one position with one reference pair that differ in DRL indices, from one paired stack and one stack per list instead of one per block; `None` for any other block.
-    pub fn near_near_mvs(block: &MvBlockContext, syntaxes: &[([usize; 2], InterBlockSyntax)], state: &MvResolutionState<'_>) -> Vec<([usize; 2], [MotionVector; 2])> => {
-        let mut paired: [Option<CompoundMvStack>; 2] = [None, None];
-        let mut lists: [Option<((i8, bool), MvStack)>; 4] = [None, None, None, None];
-        let mut lists_len = 0usize;
-        let mut out = Vec::with_capacity(syntaxes.len());
-        for &(drl, ref syntax) in syntaxes {
-            let InterMotionSyntax::Compound(c) = &syntax.motion else { continue; };
-            if c.y_mode != CompoundMode::NearNear || c.skip_mode || c.local_warp { continue; }
-            let refs = [block.ref_frame0, c.ref_frame1];
-            let global_mvs = refs.map(|r| global_motion_mv(state.core, r, block, state.frame_precision));
-            let mvs = if let Some(indices) = c.independent_idx {
-                core::array::from_fn(|list| {
-                    let key = (refs[list], c.temporal_first[list]);
-                    let index = lists[..lists_len].iter().position(|e| e.as_ref().is_some_and(|(s, _)| *s == key)).unwrap_or_else(|| {
-                        let stack = single_list_stack(state, block, key.0, global_mvs[list], key.1, ALL_CANDIDATES);
-                        let slot = lists_len;
-                        if let Some(e) = lists.get_mut(slot) { *e = Some((key, stack)); lists_len += 1; }
-                        slot
-                    });
-                    lists.get(index).and_then(Option::as_ref).map_or(MotionVector::ZERO, |(_, s)| s.candidate(usize::from(indices[list])))
-                })
-            } else {
-                let key = c.temporal_allowed;
-                let stack = paired[usize::from(key)].get_or_insert_with(|| {
-                    find_compound_mv_stack_upto(state.grid, block, global_mvs, state.bank(), state.drl_reorder, if key { state.temporal } else { None }, ALL_CANDIDATES)
-                });
-                stack.candidate(usize::from(c.ref_mv_idx)).mvs
-            };
-            out.push((drl, mvs));
-        }
-        out
-    };
     #[inline(always)]
-    fn compound_mvs(
-        syntax: &InterBlockSyntax, compound: &CompoundMotionSyntax,
-        paired: &impl Fn(usize) -> CompoundMvCandidate, independent: &impl Fn([usize; 2]) -> [MotionVector; 2],
-    ) -> [MotionVector; 2] => {
-        let candidates = || select_near_near_candidates(compound.independent_idx.map(|i| i.map(usize::from)), usize::from(compound.ref_mv_idx), |i| paired(i).mvs, independent);
+    fn compound_mvs(syntax: &InterBlockSyntax, compound: &CompoundMotionSyntax, mut mvs: [MotionVector; 2]) -> [MotionVector; 2] => {
         match compound.y_mode {
-            CompoundMode::GlobalGlobal => [MotionVector::ZERO; 2],
-            CompoundMode::NearNear => candidates(),
+            CompoundMode::NearNear | CompoundMode::GlobalGlobal => mvs,
             CompoundMode::NearNew | CompoundMode::NewNear => {
-                let mut mvs = candidates();
                 let new_ref = usize::from(compound.y_mode == CompoundMode::NearNew);
                 mvs[new_ref] = add_mv_clamped(lowered_amvd_pred(syntax, mvs[new_ref]), compound.mvd[new_ref]);
                 mvs
             }
-            CompoundMode::JointNew => joint_new_mvs(syntax, compound, paired(usize::from(compound.ref_mv_idx)).mvs),
-            CompoundMode::NewNew => {
-                let c = paired(usize::from(compound.ref_mv_idx)).mvs;
-                [add_mv_clamped(lowered_amvd_pred(syntax, c[0]), compound.mvd[0]), add_mv_clamped(lowered_amvd_pred(syntax, c[1]), compound.mvd[1])]
-            }
+            CompoundMode::JointNew => joint_new_mvs(syntax, compound, mvs),
+            CompoundMode::NewNew => [0, 1].map(|list| add_mv_clamped(lowered_amvd_pred(syntax, mvs[list]), compound.mvd[list])),
         }
     };
     fn joint_new_mvs(syntax: &InterBlockSyntax, compound: &CompoundMotionSyntax, candidates: [MotionVector; 2]) -> [MotionVector; 2] => {

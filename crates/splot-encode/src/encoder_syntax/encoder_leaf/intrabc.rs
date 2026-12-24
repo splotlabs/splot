@@ -89,7 +89,7 @@ impl EncoderInterTile {
             luma_only: false,
             is_intra_frame: true,
             last_resolved: None,
-            last_single_stack: [None, None],
+            stacks: LeafStacks::default(),
             last_mode_ctx: Cell::new(None),
             last_refinement: Cell::new(None),
         })

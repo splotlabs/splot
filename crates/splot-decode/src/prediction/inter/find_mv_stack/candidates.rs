@@ -151,17 +151,28 @@ pub struct CandidateStack<const LISTS: usize> {
 /// Candidates of a single-reference block.
 pub type MvStack = CandidateStack<1>;
 /// Candidates of a compound block.
-pub(crate) type CompoundMvStack = CandidateStack<2>;
+pub type CompoundMvStack = CandidateStack<2>;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) struct CompoundMvCandidate {
+pub struct CompoundMvCandidate {
     pub(crate) mvs: [MotionVector; 2],
     pub(crate) cwp_weight: i16,
 }
 
+impl CompoundMvCandidate {
+    /// The candidate with one vector from the stack of each list.
+    pub const fn from_lists(mvs: [MotionVector; 2]) -> Self {
+        Self {
+            mvs,
+            cwp_weight: CWP_EQUAL,
+        }
+    }
+}
+
 impl MvStack {
+    /// The candidate at `idx`.
     #[inline]
-    pub(crate) fn candidate(&self, idx: usize) -> MotionVector {
+    pub fn candidate(&self, idx: usize) -> MotionVector {
         self.entry(idx).0[0]
     }
 
@@ -201,8 +212,9 @@ impl CompoundMvStack {
         stack
     }
 
+    /// The candidate at `idx`.
     #[inline]
-    pub(crate) fn candidate(&self, idx: usize) -> CompoundMvCandidate {
+    pub fn candidate(&self, idx: usize) -> CompoundMvCandidate {
         let (mvs, CandidateSource { cwp_weight, .. }) = self.entry(idx);
         CompoundMvCandidate { mvs, cwp_weight }
     }

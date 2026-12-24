@@ -99,9 +99,15 @@ fn resolve_without_neighbours(
         mi_rows: MI_DIM,
         mi_cols: MI_DIM,
     };
-    let mv = compound_motion(&block, &syntax, &compound, &state)
-        .unwrap()
-        .mv;
+    let mv = compound_motion(
+        &block,
+        &syntax,
+        &compound,
+        || compound_candidate(&block, &compound, &state),
+        &state,
+    )
+    .unwrap()
+    .mv;
     let global = |precision| [0, 1].map(|r| global_motion_mv(&core, r, &block, precision));
     (
         mv,

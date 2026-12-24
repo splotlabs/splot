@@ -476,10 +476,10 @@ inter_fns! {
         read_row(symbols, row_at(cdfs.block_rows_mut().use_refinemv(), use_refinemv_ctx(y_mode, use_optflow))) != 0;
     const fn compound_reads_second_drl(compound: super::super::compound::CompoundBlockSyntax) -> bool =>
         !compound.use_optflow && compound.y_mode.has_second_drl();
-    pub(super) fn select_near_near_candidates(
+    pub(super) fn select_near_near_candidates[R](
         independent_indices: Option<[usize; 2]>, paired_idx: usize,
-        paired: impl FnOnce(usize) -> [MotionVector; 2], independent: impl FnOnce([usize; 2]) -> [MotionVector; 2],
-    ) -> [MotionVector; 2] => match independent_indices { Some(idx) => independent(idx), None => paired(paired_idx) };
+        paired: impl FnOnce(usize) -> R, independent: impl FnOnce([usize; 2]) -> R,
+    ) -> R => match independent_indices { Some(idx) => independent(idx), None => paired(paired_idx) };
     pub fn compound_all_opfl_reachable(opfl_refine_type: u32, facts: &FrameRefFacts, compound: super::super::compound::CompoundBlockSyntax, n4w: usize, n4h: usize, blend: mc::CompoundBlend) -> Result<bool> => {
         if opfl_refine_type != REFINE_ALL || !compound_all_opfl_block_allowed(compound, n4w, n4h, blend) { return Ok(false); }
         compound_opfl_reference_allowed(facts, compound)
