@@ -160,8 +160,9 @@ struct WaveRecording {
 impl FrameCoder for WaveRecording {
     fn encode_wave(&self, wave: &[(&SourceFrame, GopFrame, u16)]) -> Result<Vec<CodedFrame>> {
         let frames: Vec<u64> = wave.iter().map(|(_, plan, _)| plan.display_index).collect();
-        for frame in &frames {
-            assert!(self.costs.contains(frame), "{frame}: {:?}", self.costs);
+        for (_, plan, _) in wave {
+            let (frame, top) = (plan.display_index, plan.layer == 0);
+            assert_eq!(self.costs.contains(&frame), top, "{:?}", self.costs);
         }
         self.seen.lock().unwrap().push(frames);
         self.coder.encode_wave(wave)
@@ -192,14 +193,15 @@ impl FrameCoder for WaveRecording {
 
     fn set_block_importance(&mut self, importance: crate::tpl::BlockImportance) {
         self.costs = importance.frames.keys().copied().collect();
-        assert!(self.costs.len() <= 17, "{:?}", self.costs);
+        assert!(self.costs.len() <= 3, "{:?}", self.costs);
         self.coder.set_block_importance(importance);
     }
 }
 
 /// Under `reference_layers` the frames that no frame waits for code with the
-/// references of the next mini-GOP, up to a key frame. They keep the block
-/// importances of their own plan, and the encoder drops those of coded frames.
+/// references of the next mini-GOP, up to a key frame. Key and base frames, and
+/// no others, have block importances, and the encoder drops those of coded
+/// frames.
 /// `warp = 2` ends a wave after each reference.
 #[test]
 fn mini_gops_overlap_and_keep_the_plan_of_waiting_frames() {

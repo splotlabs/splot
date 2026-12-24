@@ -298,8 +298,6 @@ pub struct Encoder {
     steady_frames: Vec<u64>,
     /// The last frame qindex, which estimates the next ones.
     last_qindex: Option<u16>,
-    /// [`Self::last_qindex`] without the offset of its frame.
-    last_base_qindex: Option<u16>,
     /// The decoder buffer of [`RateControlMode::CappedCrf`] and [`RateControlMode::Cbr`].
     buffer: Option<DecoderBuffer>,
     /// The mini-GOP whose next wave [`Self::receive_packet`] codes.
@@ -469,7 +467,6 @@ impl Encoder {
             global_models: BTreeMap::new(),
             steady_frames: Vec::new(),
             last_qindex: None,
-            last_base_qindex: None,
             buffer: DecoderBuffer::new(&config),
             resized,
             config,
@@ -755,7 +752,6 @@ impl Encoder {
         self.block_importance.clear();
         self.global_models.clear();
         self.last_qindex = None;
-        self.last_base_qindex = None;
         self.buffer = buffer;
         self.coding = None;
         self.tu_data.clear();
@@ -1563,11 +1559,6 @@ impl Encoder {
             max_qindex(self.config.bit_depth),
         );
         self.last_qindex = Some(qindex);
-        self.last_base_qindex = Some(
-            qindex
-                .saturating_add_signed(plan.qindex_offset.saturating_neg())
-                .min(max_qindex(self.config.bit_depth)),
-        );
         Ok(qindex)
     }
 
@@ -1586,7 +1577,7 @@ impl Encoder {
     /// The qindex that the frame offsets apply to.
     fn base_qindex_estimate(&self) -> u16 {
         self.config_qindex()
-            .or(self.last_base_qindex)
+            .or_else(|| self.rate_control.window_base_qindex())
             .unwrap_or_else(|| self.qindex_estimate())
     }
 
