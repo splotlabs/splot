@@ -35,11 +35,12 @@ fn enc_exit2(inp: &Tmp, out: &Tmp, cases: &[&str]) {
     }
 }
 #[track_caller]
-fn enc_fail(inp: &Tmp, out: &Tmp, cases: &[&str]) {
-    for flags in cases {
-        let res = run_flags(&["encode", inp.s(), "-o", out.s()], flags);
-        assert!(!res.status.success(), "{flags}: {res:?}");
-    }
+fn assert_encode_error(r: &std::process::Output, message: &str) {
+    assert_eq!(r.status.code(), Some(2), "{r:?}");
+    assert!(
+        String::from_utf8_lossy(&r.stderr).contains(message),
+        "{r:?}"
+    );
 }
 #[track_caller]
 fn dec_raw(inp: &Tmp, flags: &str) -> Vec<u8> {
@@ -467,7 +468,7 @@ fn denoise_noise_level_validates_and_decodes() {
         "ivf",
         "--preset 8 --crf 32 --denoise-noise-level 20 --film-grain-update --film-grain-overlap --film-grain-block-size 32",
     );
-    enc_fail(
+    enc_exit2(
         &inp,
         &dn,
         &[
@@ -536,7 +537,7 @@ fn explicit_tile_clips_validate_and_decode() {
         YUV420,
         "--qp 90 --preset 10 --tile-widths 1 --tile-groups 2",
     );
-    enc_fail(
+    enc_exit2(
         &y4m8(FRAMES),
         &Tmp::out("ivf"),
         &["--tiles 2x1 --tile-widths 1"],
@@ -562,7 +563,7 @@ fn content_flags_write_a_content_interpretation_obu() {
         let c = json.matches(n).count();
         assert!(c > 0 && c % described == 0, "{n}: {c}");
     }
-    enc_fail(
+    enc_exit2(
         &inp,
         &ivf,
         &[
@@ -867,23 +868,26 @@ fn single_atlas_streams_validate_strict_inspect_and_decode() {
 fn encode_failure_preserves_input_and_output() {
     let input = y4m8(3);
     let bytes = input.read();
-    for flags in [
-        "--preset 10",
-        "--output-format annexb --low-delay --preset 10",
-    ] {
-        enc_exit2(&input, &input, &[flags]);
-        assert_eq!(input.read(), bytes);
-    }
-    #[cfg(unix)]
-    {
-        let link = Tmp::out("ivf");
-        std::fs::hard_link(&*input, &*link).unwrap();
-        enc_exit2(&input, &link, &["--preset 10 --low-delay"]);
-        assert_eq!(link.read(), bytes);
-    }
+    let alias = "the input and output are the same file";
+    let rejected = |src: &Tmp, dst: &Tmp, flags: &str, message: &str| {
+        let r = run_flags(&["encode", src.s(), "-o", dst.s()], flags);
+        assert_encode_error(&r, message);
+        assert_eq!(dst.read(), bytes);
+    };
+    let annexb = "--output-format annexb --low-delay --preset 10";
+    rejected(&input, &input, "--preset 10", alias);
+    rejected(&input, &input, annexb, alias);
+    let link = Tmp::out("ivf");
+    std::fs::hard_link(&*input, &*link).unwrap();
+    let message = if cfg!(windows) {
+        "failed to create output file"
+    } else {
+        alias
+    };
+    rejected(&input, &link, "--preset 10 --low-delay", message);
     let short = Tmp::input("y4m", &bytes[..bytes.len() - 1]);
-    enc_exit2(&short, &input, &["--preset 10 --low-delay"]);
-    assert_eq!(input.read(), bytes);
+    let read = "failed to read Y4M input";
+    rejected(&short, &input, "--preset 10 --low-delay", read);
 }
 #[cfg(unix)]
 #[test]
@@ -904,21 +908,33 @@ fn encode_follows_output_links() {
     assert_ne!(alias.read(), first);
     assert_eq!(alias.read(), path.read());
     val(&alias);
-    let mut file = std::fs::File::options().write(true).open(&*alias).unwrap();
-    file.seek(std::io::SeekFrom::Start(7)).unwrap();
-    let result = std::process::Command::new(env!("CARGO_BIN_EXE_splot"))
-        .args(["encode", input.s(), "-o", "/dev/stdout"])
-        .args(short.split_ascii_whitespace())
-        .stdout(file)
-        .output()
-        .unwrap();
-    assert!(result.status.success());
+    let redirect = |src: &Tmp, flags: &str| {
+        let mut file = std::fs::File::options().write(true).open(&*alias).unwrap();
+        file.seek(std::io::SeekFrom::Start(7)).unwrap();
+        std::process::Command::new(env!("CARGO_BIN_EXE_splot"))
+            .args(["encode", src.s(), "-o", "/dev/stdout"])
+            .args(flags.split_ascii_whitespace())
+            .stdout(file)
+            .output()
+            .unwrap()
+    };
+    let saved = alias.read();
+    let mut bytes = input.read();
+    bytes.pop();
+    let r = redirect(&Tmp::input("y4m", &bytes), "--preset 10 --low-delay");
+    assert_encode_error(&r, "failed to read Y4M input");
+    assert_eq!(alias.read(), saved);
+    assert!(redirect(&input, short).status.success());
     assert_eq!(alias.read(), first);
 }
 #[test]
 fn sequence_change_cli_annexb_validates_strict_and_ivf_refuses_dim_change() {
     let inp = y4m8(8);
-    let output = Tmp::input("ivf", b"original");
+    let dir = Tmp::dir("encode-sequence-change");
+    let output = Tmp(dir.join("out.ivf"));
+    std::fs::write(&output, b"original").unwrap();
+    let before = common::read_dir_names(&dir);
+    let _reader = std::fs::File::open(&output).unwrap();
     for (flags, message) in [
         (
             "--output-format ivf --preset 10 --sequence-change 4:48x24",
@@ -929,9 +945,15 @@ fn sequence_change_cli_annexb_validates_strict_and_ivf_refuses_dim_change() {
             "was not reached",
         ),
     ] {
-        let r = run_flags(&["encode", inp.s(), "-o", output.s()], flags);
-        assert!(!r.status.success() && String::from_utf8_lossy(&r.stderr).contains(message));
+        let r = std::process::Command::new(env!("CARGO_BIN_EXE_splot"))
+            .args(["encode", inp.s(), "-o", output.s()])
+            .args(flags.split_ascii_whitespace())
+            .envs(["TMPDIR", "TEMP", "TMP"].map(|key| (key, &*dir)))
+            .output()
+            .unwrap();
+        assert_encode_error(&r, message);
         assert_eq!(output.read(), b"original");
+        assert_eq!(common::read_dir_names(&dir), before);
     }
     let same = enc_val(
         &inp,

@@ -377,21 +377,12 @@ fn validate_sequence_changes(
     Ok(())
 }
 
-enum Destination {
+/// Only streams accept packets directly. A regular destination stays unchanged
+/// until the completed encode is copied from a private file handle.
+enum PendingOutput {
+    Stream,
     Existing(File),
     New(PathBuf),
-}
-
-struct PendingOutput(Option<(PathBuf, Destination)>);
-
-impl Drop for PendingOutput {
-    fn drop(&mut self) {
-        if let Some((temp, destination)) = &self.0
-            && (!cfg!(windows) || matches!(destination, Destination::New(_)))
-        {
-            let _ = fs::remove_file(temp);
-        }
-    }
 }
 
 impl PendingOutput {
@@ -399,16 +390,26 @@ impl PendingOutput {
         let path = &req.output;
         let mut output = File::options();
         output.write(true);
+        let alias = || io::Error::other("the input and output are the same file");
+        #[cfg(not(unix))]
+        if input.is_some()
+            && let Ok(target) = path.canonicalize()
+            && req.input.canonicalize()? == target
+        {
+            return Err(alias());
+        }
         #[cfg(windows)]
-        std::os::windows::fs::OpenOptionsExt::share_mode(&mut output, 0);
-        let destination = match output.open(path) {
+        if input.is_none() {
+            std::os::windows::fs::OpenOptionsExt::share_mode(&mut output, 0);
+        }
+        *self = match output.open(path) {
             Ok(file) => {
                 let output = file.metadata()?;
                 if !output.is_file() {
                     return Ok(file);
                 }
                 #[cfg(unix)]
-                let same = {
+                {
                     use std::os::unix::{fs::MetadataExt, io::AsFd};
                     let stdin;
                     let source = if let Some(file) = input {
@@ -417,26 +418,11 @@ impl PendingOutput {
                         stdin = File::from(io::stdin().as_fd().try_clone_to_owned()?).metadata()?;
                         &stdin
                     };
-                    source.dev() == output.dev() && source.ino() == output.ino()
-                };
-                #[cfg(not(unix))]
-                let same = input.is_some() && req.input.canonicalize()? == path.canonicalize()?;
-                if same {
-                    return Err(io::Error::other("the input and output are the same file"));
+                    if source.dev() == output.dev() && source.ino() == output.ino() {
+                        return Err(alias());
+                    }
                 }
-                #[cfg(unix)]
-                if path.starts_with("/dev/fd")
-                    || path.starts_with("/proc")
-                    || ["/dev/stdout", "/dev/stderr", "/dev/stdin"]
-                        .iter()
-                        .any(|name| path == std::path::Path::new(name))
-                {
-                    let mut file = file;
-                    file.rewind()?;
-                    file.set_len(0)?;
-                    return Ok(file);
-                }
-                Destination::Existing(file)
+                Self::Existing(file)
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let mut target = path.clone();
@@ -447,62 +433,53 @@ impl PendingOutput {
                     target.pop();
                     target.push(link);
                 }
-                Destination::New(target)
+                Self::New(target)
             }
             Err(e) => return Err(e),
         };
+        Self::temporary_file()
+    }
+
+    fn temporary_file() -> io::Result<File> {
+        use std::hash::{BuildHasher, RandomState};
         let mut options = File::options();
         options.create_new(true).read(true).write(true);
-        let target = match &destination {
-            Destination::New(target) => target,
-            Destination::Existing(_) => {
-                #[cfg(unix)]
-                std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::OpenOptionsExt;
-                    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
-                    options
-                        .share_mode(0)
-                        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
-                }
-                path
-            }
-        };
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+            options
+                .share_mode(0)
+                .custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+        }
+        let dir = std::env::temp_dir();
+        let seed = RandomState::new();
         for n in 0..64 {
-            let temp =
-                target.with_file_name(format!(".splot-encode-{}-{n}.tmp", std::process::id()));
-            if temp == *target {
-                continue;
-            }
-            let file = match options.open(&temp) {
+            let name = seed.hash_one((std::process::id(), n));
+            let path = dir.join(format!(".splot-encode-{name:016x}.tmp"));
+            let file = match options.open(&path) {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 result => result?,
             };
-            self.0 = Some((temp, destination));
+            #[cfg(not(windows))]
+            fs::remove_file(path)?;
             return Ok(file);
         }
         Err(io::Error::other("no free temporary output name"))
     }
 
-    fn publish(&mut self, encoded: &mut File) -> io::Result<()> {
-        let Some((temp, destination)) = &mut self.0 else {
-            return Ok(());
-        };
-        let mut new;
-        let output = match destination {
-            Destination::Existing(file) => file,
-            Destination::New(path) => {
-                if fs::hard_link(temp, &*path).is_ok() {
-                    return Ok(());
-                }
-                new = File::create_new(path)?;
-                &mut new
-            }
+    fn publish(self, encoded: &mut File) -> io::Result<()> {
+        let mut output = match self {
+            Self::Stream => return Ok(()),
+            Self::Existing(file) => file,
+            Self::New(path) => File::create_new(path)?,
         };
         encoded.rewind()?;
-        let size = io::copy(encoded, output)?;
-        output.set_len(size)
+        output.rewind()?;
+        output.set_len(0)?;
+        io::copy(encoded, &mut output).map(drop)
     }
 }
 
@@ -544,7 +521,16 @@ pub fn run(
     let input: Box<dyn Read> = if req.input.as_os_str() == "-" {
         Box::new(io::stdin().lock())
     } else {
-        let file = ctx(File::open(&req.input), || {
+        let mut options = File::options();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 1;
+            const FILE_SHARE_DELETE: u32 = 4;
+            options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+        }
+        let file = ctx(options.open(&req.input), || {
             format!("failed to open input file: {}", req.input.display())
         })?;
         input_file = Some(ctx(file.metadata(), || {
@@ -688,7 +674,7 @@ pub fn run(
         frames,
         progress: encoder.progress(),
     });
-    let mut pending = PendingOutput(None);
+    let mut pending = PendingOutput::Stream;
     let mut writer = None;
     let mut stdout = io::stdout().lock();
     if req.stats {
