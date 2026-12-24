@@ -419,6 +419,9 @@ fn quantize_kernel<S: Simd, const ERROR: bool, const DEQUANT: bool>(
 }
 
 /// [`quantize_kernel`] with or without a step for each coefficient.
+///
+/// The bound of a negative reconstruction is one higher. A coefficient and its
+/// reconstruction have one sign, so their difference does not overflow.
 #[inline]
 fn quantize_chunks<S: Simd, const ERROR: bool, const DEQUANT: bool, const WEIGHTED: bool>(
     simd: S,
@@ -470,11 +473,9 @@ fn quantize_chunks<S: Simd, const ERROR: bool, const DEQUANT: bool, const WEIGHT
             nonzero += level.min(1);
             ((level ^ sign) - sign).store_array(l);
             if let Some(d) = d {
-                // The bound of a negative value is one higher.
                 let dq = ((level * steps.q2 + 4) >> shared.shift).min(limit - sign);
                 let dq = (dq ^ sign) - sign;
                 dq.store_array(d);
-                // The two values have one sign, so the difference does not overflow.
                 add_error(c - dq);
             }
         }

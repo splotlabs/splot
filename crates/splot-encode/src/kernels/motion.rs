@@ -133,6 +133,9 @@ pub(super) fn sad8x8_x4_simd(
 /// The SADs at [`WAYS`] offsets of four 8x8 blocks in `rows` rows of `width`
 /// bytes. `load` gives a row of each block: with two columns these are the rows
 /// `r` and `r + 8`.
+///
+/// At the end `left` and `right` hold the 16-bit sums of two offsets each, side
+/// by side, once for each half of the columns of a block.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
 fn four_blocks<S: Simd>(
@@ -168,8 +171,6 @@ fn four_blocks<S: Simd>(
         |sum: u16x16<S>| sum.pairwise_widening_add().bitcast::<u64x4<S>>()
     };
     let [s0, s1, s2, s3] = sums;
-    // The 16-bit sums of the four offsets are the lanes of one block, once for
-    // each half of its columns.
     let left = words(s0) | (words(s1) << 16);
     let right = words(s2) | (words(s3) << 16);
     let fold = {
