@@ -341,8 +341,9 @@ fn the_encoder_estimates_and_codes_global_motion() {
 }
 
 /// FNV-1a of the first `global_motion = 1` stream with rounded lookahead averages,
-/// the wedge ranking by cell sums, and BAWP only where the brightness changes.
-const LEVEL_1_GOLDEN: u64 = 14_481_234_621_523_930_081;
+/// the wedge ranking by cell sums, the TCQ multiplier, the key-frame filter, and
+/// BAWP only where the brightness changes.
+const LEVEL_1_GOLDEN: u64 = 196_532_172_141_747_784;
 
 pub(super) fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
@@ -410,7 +411,7 @@ fn global_motion_predict_changes_only_the_parameter_bits() {
 /// every other displayed frame identical and decoding to the encoder recon.
 #[test]
 fn global_motion_predict_can_keep_normal_frame_over_tip_output() {
-    let case = (160, 96, 6, 115);
+    let case = (160, 96, 6, 116);
     let plain = estimated_stream_frames(case, (2, false), 1, &[], super::warp::zooming_frame);
     let predict = estimated_stream_frames(case, (2, true), 1, &[], super::warp::zooming_frame);
     assert_eq!(plain.counts, (7, 23, 0));

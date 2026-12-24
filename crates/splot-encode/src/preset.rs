@@ -137,6 +137,10 @@ pub struct PresetParams {
     /// Open-loop motion estimation of the lookahead: the radius of the
     /// quarter-resolution search against the adjacent frame, in quarter
     /// samples; the radius doubles for references two or more frames away.
+    /// With `fast_md` 2, natural frames search at most 2, and the radius of
+    /// screen content does not double. So p10 finds a page that moved by up to
+    /// 96 luma samples since the reference: 96 for each frame against the
+    /// adjacent frame, 12 for each frame across a mini-GOP of 8.
     pub hme_range: u8,
     /// Open-loop motion estimation of the lookahead: the radius, in luma
     /// samples, of the full-resolution search around the coarse vector; the
@@ -245,7 +249,7 @@ pub struct PresetParams {
     pub tf_frames: Levels<u8>,
     /// The strength of `tf_frames` in percent per frame kind: it scales the
     /// weight decay, so larger values keep more of the neighbours. `0` is
-    /// off.
+    /// off. Key frames: `200` at p0-p7, `100` at p8-p10.
     pub tf_strength: Levels<u8>,
     /// The qindex decrease a key frame takes besides its TPL offset in
     /// `--crf` and bitrate modes, per resolution class (the key-frame cell
@@ -2208,7 +2212,9 @@ preset_table! {
         "Number of neighboring frames per side for temporal filtering. Zero disables it." [0, 8]
         tf_frames:             frames([[4; 11], [0; 11], [0; 11], [0; 11]]),
         "Temporal filter strength, in percent. Zero disables it."
-        tf_strength:           frames([[100; 11], [25; 11], [25; 11], [25; 11]]),
+        tf_strength:           frames([
+                               [  200,   200,   200,   200,   200,   200,   200,   200,   100,   100,   100],
+                               [25; 11], [25; 11], [25; 11]]),
         "Amount to reduce the key-frame qindex in CRF and bitrate modes."
         key_qindex_boost:      frames_sd([[0; 11]; 4], [
                                [4, 4, 4, 4, 4, 4, 4, 4, 0, 0, 0],
@@ -2299,8 +2305,8 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             sdp_chroma_search: 0,
             extended_sdp: 0,
             min_block_log2: Levels::by_frame(match i {
-                0..=7 => [2; 4],
-                _ => [2, 3, 3, 3],
+                8 | 9 => [2, 3, 3, 3],
+                _ => [2; 4],
             }),
             max_block_log2: 6,
             none_breakout: Levels::all(0),
@@ -2344,7 +2350,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             chroma_lambda_pct: if i < 9 { 70 } else { 100 },
             lambda_pct: if fast { 100 } else { natural.lambda_pct },
             tx_type_model_keep: Levels::all(0),
-            cctx: i < 10,
+            cctx: true,
             cfl_zero_alpha: i == 0,
             df_sub_pu: i == 0,
             inter_ddt: false,
@@ -2356,8 +2362,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             },
             hme_range: match i {
                 0 => 16,
-                1..=9 => 24,
-                _ => natural.hme_range,
+                _ => 24,
             },
             me_range: match i {
                 0 => 16,

@@ -23,7 +23,7 @@ type Tools = [bool; 7];
 
 /// The qp at which the cases code every frame filter tool between them, and
 /// luma and chroma restoration with 64x64 superblocks.
-const QP: u16 = 165;
+const QP: u16 = 170;
 
 /// Codes key frame, inter frame, key frame of panning content with SDP at
 /// `sdp_chroma_search` level `chroma` and asymmetric superblock qindex
