@@ -69,10 +69,10 @@ use crate::tx_choice;
 use crate::user_qm;
 use crate::wavefront;
 
-/// The TCQ trellis multiplier in percent of the RDOQ one: measured best near
-/// 60 on park_joy and paris (100 loses 0.7-1.1% BD-rate), while RDOQ itself
-/// loses at 60.
-const TCQ_LAMBDA_PERCENT: u64 = 60;
+/// The TCQ trellis multiplier in percent of the RDOQ one: at preset 7 on
+/// paris and rush_hour, 60 loses 0.5% BD-rate (mean of four measures) and 100
+/// loses 0.3% in PSNR-Y.
+const TCQ_LAMBDA_PERCENT: u64 = 80;
 /// Quantizer deadzone in Q8 (`128` rounds to nearest).
 pub(crate) const DEADZONE_ROUNDING_Q8: u32 = 96;
 

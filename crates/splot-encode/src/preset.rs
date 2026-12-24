@@ -244,7 +244,7 @@ pub struct PresetParams {
     pub tf_frames: Levels<u8>,
     /// The strength of `tf_frames` in percent per frame kind: it scales the
     /// weight decay, so larger values keep more of the neighbours. `0` is
-    /// off.
+    /// off. Key frames: `200` at p0-p7, `100` at p8-p10.
     pub tf_strength: Levels<u8>,
     /// The qindex decrease a key frame takes besides its TPL offset in
     /// `--crf` and bitrate modes, per resolution class (the key-frame cell
@@ -2178,7 +2178,9 @@ preset_table! {
         "Number of neighboring frames per side for temporal filtering. Zero disables it." [0, 8]
         tf_frames:             frames([[4; 11], [0; 11], [0; 11], [0; 11]]),
         "Temporal filter strength, in percent. Zero disables it."
-        tf_strength:           frames([[100; 11], [25; 11], [25; 11], [25; 11]]),
+        tf_strength:           frames([
+                               [  200,   200,   200,   200,   200,   200,   200,   200,   100,   100,   100],
+                               [25; 11], [25; 11], [25; 11]]),
         "Amount to reduce the key-frame qindex in CRF and bitrate modes."
         key_qindex_boost:      frames_sd([[0; 11]; 4], [
                                [4, 4, 4, 4, 4, 4, 4, 4, 0, 0, 0],
