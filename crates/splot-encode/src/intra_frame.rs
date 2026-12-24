@@ -1318,9 +1318,7 @@ impl IntraFrameCoder {
                     (qindex, tip, film_grain, tools.0.frame_size),
                     grain_obu,
                     &coded,
-                )
-                .ok()
-                .flatten()
+                )?
                 .unwrap_or(coded)
             }
             _ => coded,
@@ -1665,7 +1663,7 @@ thread_local! {
 impl ResidualCoder for SourceResidualCoder<'_> {
     fn prefers_dct_only(&self) -> bool {
         self.fast_zero_cache
-            .prefers_dct_only(self.lossless, self.preset)
+            .prefers_dct_only(self.lossless, (self.preset, self.context))
     }
 
     fn take_last_eob(&mut self) -> Option<usize> {
@@ -1687,8 +1685,12 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         tx_types: &[TxType],
         out: &mut Vec<i32>,
     ) -> core::result::Result<(TxType, Ist, u8), TileWriterError> {
-        let plan =
-            tx_choice::plan_luma_types(self.preset, tx_types, syntax.leaf_is_inter(), self.trial);
+        let plan = tx_choice::plan_luma_types(
+            (self.preset, self.context),
+            tx_types,
+            syntax.leaf_is_inter(),
+            self.trial,
+        );
         if let Some(tx) = plan.direct(self.candidate, tx) {
             return self.code_into(syntax, &tx, out);
         }
@@ -1705,8 +1707,12 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         tx: &TransformBlock,
         tx_types: &[TxType],
     ) -> core::result::Result<TransformDecision, TileWriterError> {
-        let mut plan =
-            tx_choice::plan_luma_types(self.preset, tx_types, syntax.leaf_is_inter(), self.trial);
+        let mut plan = tx_choice::plan_luma_types(
+            (self.preset, self.context),
+            tx_types,
+            syntax.leaf_is_inter(),
+            self.trial,
+        );
         if let Some(tx) = plan.direct(self.candidate, tx) {
             return self.code(syntax, &tx);
         }
