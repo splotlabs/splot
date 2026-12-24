@@ -221,9 +221,9 @@ pub struct PresetParams {
     pub reference_layers: u8,
     /// Strength in percent of the block-level temporal model: each
     /// superblock's qindex and lambda move with the importance of its
-    /// lookahead blocks over the frame's, coded as `delta_q`. `0` is off, as
-    /// with screen content, where moves cost bitrate in proportion.
-    /// `100` in every row.
+    /// lookahead blocks over the frame's, coded as `delta_q`. `0` is off.
+    /// `60` in every row, off in the screen-content rows, where the moves
+    /// only cost bitrate.
     pub tpl_delta_q: u8,
     /// Adaptive mini-GOP sizing, DPB multi-ref TPL, and pyramid QP level (`0..=2`, `0` off).
     /// From `1`, a mini-GOP of more than 2 frames can grow to 16, so the encoder
