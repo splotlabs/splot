@@ -19,6 +19,7 @@
 
 use core::f64::consts::PI;
 use core::num::NonZeroU8;
+use fearless_simd::{Simd, SimdBase as _, f32x16};
 
 use crate::cancel::CancelToken;
 use crate::error::Result;
@@ -183,23 +184,20 @@ fn denoise_plane<T: ReconSample>(
     let noise_psd = estimate_noise_psd(samples, width, height, target_var, tables, cancel)?;
     let mut accum = vec![0.0f32; total];
     let mut weights = vec![0.0f32; total];
-    let row_origins = block_origins(height);
-    let col_origins = block_origins(width);
     let mut block = [0.0f32; BLOCK_AREA];
     let mut freq = [0.0f32; BLOCK_AREA];
-    let mut scratch = [0.0f32; BLOCK_AREA];
 
-    for &top in &row_origins {
+    for top in block_origins(height) {
         cancel.check()?;
-        for &left in &col_origins {
+        for left in block_origins(width) {
             load_block(samples, width, height, top, left, &mut block);
-            transform_2d(&block, &mut freq, &mut scratch, &tables.fwd);
+            transform_2d(&block, &mut freq, &tables.fwd, &tables.inv);
             for (coeff, &threshold) in freq.iter_mut().zip(&noise_psd).skip(1) {
                 let power = *coeff * *coeff;
                 let gain = (power - threshold).max(0.0) / (power + WIENER_EPS);
                 *coeff *= gain;
             }
-            transform_2d(&freq, &mut block, &mut scratch, &tables.inv);
+            transform_2d(&freq, &mut block, &tables.inv, &tables.fwd);
             for r in 0..BLOCK_SIZE {
                 let y = top + r;
                 if y >= height {
@@ -258,7 +256,6 @@ fn estimate_noise_psd<T: ReconSample>(
     let mut energies = Vec::with_capacity(num_blocks);
     let mut block = [0.0f32; BLOCK_AREA];
     let mut freq = [0.0f32; BLOCK_AREA];
-    let mut scratch = [0.0f32; BLOCK_AREA];
     for by in 0..rows {
         cancel.check()?;
         let top = by * BLOCK_SIZE;
@@ -267,7 +264,7 @@ fn estimate_noise_psd<T: ReconSample>(
             if load_block(samples, width, height, top, left, &mut block) {
                 continue;
             }
-            transform_2d(&block, &mut freq, &mut scratch, &tables.fwd);
+            transform_2d(&block, &mut freq, &tables.fwd, &tables.inv);
             let ac_energy: f64 = freq
                 .iter()
                 .skip(1)
@@ -289,7 +286,7 @@ fn estimate_noise_psd<T: ReconSample>(
     for &(_, top, left) in &energies[..anchor_len] {
         cancel.check()?;
         load_block(samples, width, height, top, left, &mut block);
-        transform_2d(&block, &mut freq, &mut scratch, &tables.fwd);
+        transform_2d(&block, &mut freq, &tables.fwd, &tables.inv);
         for (dst, &c) in psd.iter_mut().zip(&freq).skip(1) {
             *dst += f64::from(c) * f64::from(c);
         }
@@ -346,49 +343,42 @@ fn load_block<T: ReconSample>(
 
 /// Block start coordinates along an axis of length `len`, stepping by
 /// [`HOP_SIZE`] and ending at `len.saturating_sub(BLOCK_SIZE)`.
-fn block_origins(len: usize) -> Vec<usize> {
-    if len <= BLOCK_SIZE {
-        return vec![0];
-    }
-    let last = len - BLOCK_SIZE;
-    let mut origins = Vec::with_capacity(last / HOP_SIZE + 2);
-    let mut pos = 0;
-    while pos < last {
-        origins.push(pos);
-        pos += HOP_SIZE;
-    }
-    origins.push(last);
-    origins
+fn block_origins(len: usize) -> impl Iterator<Item = usize> {
+    let last = len.saturating_sub(BLOCK_SIZE);
+    (0..last).step_by(HOP_SIZE).chain([last])
 }
 
-/// Applies the separable 16-point 1D transform `basis` across rows and then
-/// columns.
+/// Use the transposed basis across each row and the original basis
+/// down each column. Each lane keeps the scalar order of products.
 fn transform_2d(
     input: &[f32; BLOCK_AREA],
     output: &mut [f32; BLOCK_AREA],
-    scratch: &mut [f32; BLOCK_AREA],
     basis: &[[f32; BLOCK_SIZE]; BLOCK_SIZE],
+    transposed: &[[f32; BLOCK_SIZE]; BLOCK_SIZE],
 ) {
-    for r in 0..BLOCK_SIZE {
-        let row = &input[r * BLOCK_SIZE..(r + 1) * BLOCK_SIZE];
-        let dst_base = r * BLOCK_SIZE;
-        for (k, coeffs) in basis.iter().enumerate() {
-            let mut sum = 0.0f32;
-            for (&a, &b) in coeffs.iter().zip(row) {
-                sum += a * b;
-            }
-            scratch[dst_base + k] = sum;
+    crate::kernels::encode_simd!(simd => {
+        let columns = transposed.map(|row| f32x16::load_array(simd, row));
+        let mut scratch = [f32x16::splat(simd, 0.0); BLOCK_SIZE];
+        for (row, dst) in input.chunks_exact(BLOCK_SIZE).zip(&mut scratch) {
+            *dst = product(row, &columns);
         }
-    }
-    for c in 0..BLOCK_SIZE {
-        for (k, coeffs) in basis.iter().enumerate() {
-            let mut sum = 0.0f32;
-            for (r, &a) in coeffs.iter().enumerate() {
-                sum += a * scratch[r * BLOCK_SIZE + c];
-            }
-            output[k * BLOCK_SIZE + c] = sum;
+        for (row, dst) in basis.iter().zip(output.chunks_exact_mut(BLOCK_SIZE)) {
+            product(row, &scratch).store_slice(dst);
         }
+    });
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "use the target features of the transform"
+)]
+#[inline(always)]
+fn product<S: Simd>(weights: &[f32], rows: &[f32x16<S>; BLOCK_SIZE]) -> f32x16<S> {
+    let mut sum = f32x16::splat(rows[0].simd, 0.0);
+    for (&weight, &row) in weights.iter().zip(rows) {
+        sum += row * weight;
     }
+    sum
 }
 
 #[cfg(test)]
@@ -399,17 +389,39 @@ mod tests {
     use crate::config::Config;
 
     #[test]
+    fn both_transforms_match_ordered_scalar_sums() {
+        let t = Dct16Tables::cached();
+        let mut rng = crate::test_support::Rng::new(0xdac7);
+        let mut actual = [0.0; BLOCK_AREA];
+        for input in [
+            [0.0; BLOCK_AREA],
+            [1023.0; BLOCK_AREA],
+            core::array::from_fn(|i| if i % 2 == 0 { 1023.0 } else { 0.0 }),
+            core::array::from_fn(|_| rng.below(2047) as f32 - 1023.0),
+        ] {
+            for (basis, transpose) in [(&t.fwd, &t.inv), (&t.inv, &t.fwd)] {
+                transform_2d(&input, &mut actual, basis, transpose);
+                for (i, v) in actual.iter().enumerate() {
+                    let (u, k) = (i / BLOCK_SIZE, i % BLOCK_SIZE);
+                    let mut sum = 0.0f32;
+                    for (r, src) in input.chunks_exact(BLOCK_SIZE).enumerate() {
+                        let row = src.iter().zip(basis[k]).fold(0.0, |s, (&x, b)| s + b * x);
+                        sum += basis[u][r] * row;
+                    }
+                    assert_eq!(v.to_bits(), sum.to_bits(), "coefficient {i}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn dct_roundtrip_and_parseval_hold() {
         let tables = Dct16Tables::cached();
-        let mut input = [0.0f32; BLOCK_AREA];
-        for (i, slot) in input.iter_mut().enumerate() {
-            *slot = ((i * 37 + 11) % 251) as f32;
-        }
+        let input = core::array::from_fn(|i| ((i * 37 + 11) % 251) as f32);
         let mut freq = [0.0f32; BLOCK_AREA];
         let mut recon = [0.0f32; BLOCK_AREA];
-        let mut scratch = [0.0f32; BLOCK_AREA];
-        transform_2d(&input, &mut freq, &mut scratch, &tables.fwd);
-        transform_2d(&freq, &mut recon, &mut scratch, &tables.inv);
+        transform_2d(&input, &mut freq, &tables.fwd, &tables.inv);
+        transform_2d(&freq, &mut recon, &tables.inv, &tables.fwd);
         let in_energy: f32 = input.iter().map(|v| v * v).sum();
         let freq_energy: f32 = freq.iter().map(|v| v * v).sum();
         assert!(
@@ -460,6 +472,16 @@ mod tests {
         }
     }
 
+    fn mean_std(s: &[u16]) -> (f64, f64) {
+        let mean = s.iter().map(|&v| f64::from(v)).sum::<f64>() / s.len() as f64;
+        let var = s
+            .iter()
+            .map(|&v| (f64::from(v) - mean).powi(2))
+            .sum::<f64>()
+            / s.len() as f64;
+        (mean, var.sqrt())
+    }
+
     #[test]
     fn letterbox_zero_bars_do_not_disable_picture_denoising() {
         let cfg = Config::new(128, 96);
@@ -480,16 +502,7 @@ mod tests {
             let v = vec![128u16; 64 * 48];
             let frame = SourceFrame::new(&cfg, 0, [y, u, v]).unwrap();
             let denoised = denoise_frame(&frame, NonZeroU8::new(20).unwrap(), &cancel).unwrap();
-            let active_std = |plane: &[u16]| {
-                let slice = &plane[16 * 128..80 * 128];
-                let mean = slice.iter().map(|&s| f64::from(s)).sum::<f64>() / slice.len() as f64;
-                (slice
-                    .iter()
-                    .map(|&s| (f64::from(s) - mean).powi(2))
-                    .sum::<f64>()
-                    / slice.len() as f64)
-                    .sqrt()
-            };
+            let active_std = |plane: &[u16]| mean_std(&plane[16 * 128..80 * 128]).1;
             let src_std = active_std(&frame.samples()[0]);
             let dst_std = active_std(&denoised.samples()[0]);
             assert!(
@@ -565,14 +578,8 @@ mod tests {
             for (p, size) in sizes.iter().enumerate() {
                 let src = &noisy.samples()[p];
                 let out = &denoised.samples()[p];
-                let mean =
-                    |s: &[u16]| s.iter().map(|&v| f64::from(v)).sum::<f64>() / s.len() as f64;
-                let std = |s: &[u16], m: f64| {
-                    (s.iter().map(|&v| (f64::from(v) - m).powi(2)).sum::<f64>() / s.len() as f64)
-                        .sqrt()
-                };
-                let (ms, md) = (mean(src), mean(out));
-                let (ss, sd) = (std(src, ms), std(out, md));
+                let (ms, ss) = mean_std(src);
+                let (md, sd) = mean_std(out);
                 assert!(
                     (ms - md).abs() < 0.25 * scale,
                     "{chroma:?} {bit_depth:?} corr={correlated} p{p}: DC drifted {ms} -> {md}"
@@ -581,45 +588,24 @@ mod tests {
                     sd < ss * 0.45,
                     "{chroma:?} {bit_depth:?} corr={correlated} p{p}: noise barely reduced {ss:.2} -> {sd:.2}"
                 );
-                let (w, h) = (size.width(), size.height());
-                let (mut hb_e, mut hb_n, mut hi_e, mut hi_n) = (0.0, 0usize, 0.0, 0usize);
-                for y in 0..h {
-                    for x in 1..w {
-                        let d = f64::from(out[y * w + x]) - f64::from(out[y * w + x - 1]);
-                        if x % HOP_SIZE == 0 {
-                            hb_e += d * d;
-                            hb_n += 1;
-                        } else {
-                            hi_e += d * d;
-                            hi_n += 1;
+                let w = size.width();
+                for (axis, step) in [("horizontal", 1), ("vertical", w)] {
+                    let mut groups = [(0.0, 0usize); 2];
+                    for (i, &v) in out.iter().enumerate() {
+                        let pos = if step == 1 { i % w } else { i / w };
+                        if pos != 0 {
+                            let d = f64::from(v) - f64::from(out[i - step]);
+                            let (sum, n) = &mut groups[usize::from(pos.is_multiple_of(HOP_SIZE))];
+                            *sum += d * d;
+                            *n += 1;
                         }
                     }
+                    let [inner, seam] = groups.map(|(e, n)| (e / n.max(1) as f64).sqrt());
+                    assert!(
+                        seam <= inner * 1.25 + 0.1 * scale,
+                        "{chroma:?} {bit_depth:?} corr={correlated} p{p}: {axis} block seam {seam:.3} vs {inner:.3}"
+                    );
                 }
-                let hb_rms = (hb_e / hb_n.max(1) as f64).sqrt();
-                let hi_rms = (hi_e / hi_n.max(1) as f64).sqrt();
-                assert!(
-                    hb_rms <= hi_rms * 1.25 + 0.1 * scale,
-                    "{chroma:?} {bit_depth:?} corr={correlated} p{p}: horizontal block seam {hb_rms:.3} vs {hi_rms:.3}"
-                );
-                let (mut vb_e, mut vb_n, mut vi_e, mut vi_n) = (0.0, 0usize, 0.0, 0usize);
-                for y in 1..h {
-                    for x in 0..w {
-                        let d = f64::from(out[y * w + x]) - f64::from(out[(y - 1) * w + x]);
-                        if y % HOP_SIZE == 0 {
-                            vb_e += d * d;
-                            vb_n += 1;
-                        } else {
-                            vi_e += d * d;
-                            vi_n += 1;
-                        }
-                    }
-                }
-                let vb_rms = (vb_e / vb_n.max(1) as f64).sqrt();
-                let vi_rms = (vi_e / vi_n.max(1) as f64).sqrt();
-                assert!(
-                    vb_rms <= vi_rms * 1.25 + 0.1 * scale,
-                    "{chroma:?} {bit_depth:?} corr={correlated} p{p}: vertical block seam {vb_rms:.3} vs {vi_rms:.3}"
-                );
             }
         }
     }
