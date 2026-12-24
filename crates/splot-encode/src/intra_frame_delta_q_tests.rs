@@ -517,6 +517,7 @@ fn tpl_pyramid_superblock_delta_q_decodes_to_recon_across_threads() {
     for depth in [BitDepth::Eight, BitDepth::Ten] {
         let mut cfg = config(128, 64, depth, 6, 140);
         cfg.keyint = core::num::NonZeroU32::new(12).unwrap();
+        cfg.rate_control = crate::config::RateControlMode::Crf { crf: 35 };
         cfg.preset_overrides
             .push(("tpl_delta_q".into(), "100".into()));
         let run = |threads: usize| {
@@ -524,7 +525,7 @@ fn tpl_pyramid_superblock_delta_q_decodes_to_recon_across_threads() {
             c.threads = crate::ThreadCount::from(threads);
             let coder = IntraFrameCoder::new(&c).unwrap();
             let mut encoder =
-                Encoder::with_coder_tpl_pyramid(c.clone(), Box::new(coder), 2).unwrap();
+                Encoder::with_coder_tpl_pyramid(c.clone(), Box::new(coder), 1).unwrap();
             let mut units = Vec::new();
             for index in 0..18 {
                 let frame = crate::lookahead::tests::frame(&c, index, index as usize * 2, 0);

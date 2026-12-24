@@ -305,7 +305,7 @@ fn set_overrides_one_field() -> core::result::Result<(), PresetError> {
     params.set("skip_early_breakout", "0,2,4,8")?;
     params.set("fast_md", "0,1,2,2")?;
     params.set("leaf_refine", "1,true,2,false")?;
-    params.set("tpl_pyramid", "2")?;
+    params.set("tpl_pyramid", "0")?;
     let expected = PresetParams {
         gdf_candidates: 4,
         rdoq: false,
@@ -321,7 +321,7 @@ fn set_overrides_one_field() -> core::result::Result<(), PresetError> {
         skip_early_breakout: Levels::by_frame([0, 2, 4, 8]),
         fast_md: Levels::by_frame([0, 1, 2, 2]),
         leaf_refine: Levels::by_frame([LeafRefine::All, LeafRefine::All, LeafRefine::Splits, Off]),
-        tpl_pyramid: 2,
+        tpl_pyramid: 0,
         ..PRESETS[6]
     };
     assert_eq!(params, expected);
@@ -600,7 +600,7 @@ fn validate_rejects_unsupported_ranges() {
         ),
         (&[("fast_md", "3")], "fast_md"),
         (&[("fast_md", "0,1,2,3")], "fast_md"),
-        (&[("tpl_pyramid", "3")], "tpl_pyramid"),
+        (&[("tpl_pyramid", "2")], "tpl_pyramid"),
     ] {
         let mut params = *crate::test_support::tool_row(6);
         for (name, value) in overrides {

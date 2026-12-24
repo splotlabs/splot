@@ -956,13 +956,14 @@ impl Encoder {
         let first = self.coding.as_ref().map_or(next, |run| run.first);
         let coded_before = (next > self.seq_display_base).then(|| next - 1);
         let dpb_multi_ref = self.row.tpl_pyramid > 0;
-        let extra_q = u16::from(self.config.bit_depth.bits() - 8) * 24;
-        let base_q8 = self.base_qindex_estimate().saturating_sub(extra_q).min(255) as u8;
+        let constant_qp = matches!(self.config.rate_control, RateControlMode::ConstantQp { .. });
         let tpl_opts = tpl::TplOptions {
             dpb_multi_ref,
-            pyramid_qp: self.row.tpl_pyramid >= 2,
-            base_q8: Some(base_q8),
-            noise: tpl::quantization_noise(self.base_qindex_estimate(), self.config.bit_depth),
+            importance_offsets: (dpb_multi_ref || self.lookahead.is_screen)
+                && !constant_qp
+                && !self.custom_rate_control,
+            base_qindex: self.base_qindex_estimate(),
+            bit_depth: self.config.bit_depth,
         };
         let model = tpl::analyze(&mut self.lookahead, &plan, coded_before, tpl_opts);
         self.cancel.check()?;

@@ -225,8 +225,9 @@ pub struct PresetParams {
     /// `60` in every row, off in the screen-content rows, where the moves
     /// only cost bitrate.
     pub tpl_delta_q: u8,
-    /// Adaptive mini-GOP sizing, DPB multi-ref TPL, and pyramid QP level (`0..=2`, `0` off).
-    /// From `1`, a mini-GOP of more than 2 frames can grow to 16, so the encoder
+    /// `1`: adaptive mini-GOP sizing, a temporal model of the reference slots
+    /// and frame offsets from its importance, which screen content takes at `0`
+    /// too. A mini-GOP of more than 2 frames can grow to 16, so the encoder
     /// queues 24 frames, or 32 when `reference_layers` overlaps two mini-GOPs.
     pub tpl_pyramid: u8,
     /// SSIM adaptive quantization in percent: each superblock moves its
@@ -2212,8 +2213,8 @@ preset_table! {
         reference_layers:      [  255,     2,     2,     2,     2,     2,     2,     2,     2,     2,     1],
         "Block-level temporal model strength, in percent." [0, 200]
         tpl_delta_q:           [   60,    60,    60,    60,    60,    60,    60,    60,    60,    60,    60],
-        "Adaptive mini-GOP sizing, DPB multi-ref TPL, and pyramid QP level (0 off, 1 dynamic GOP + DPB TPL, 2 + pyramid QP)." [0, 2]
-        tpl_pyramid:           [    0,     2,     2,     2,     2,     2,     2,     2,     1,     0,     0],
+        "Adaptive mini-GOP sizing, a temporal model that follows the reference slots, and frame qindex offsets from the measured importance, which screen content takes at 0 too (0 off, 1 on)." [0, 1]
+        tpl_pyramid:           [    0,     1,     1,     1,     1,     1,     1,     1,     1,     0,     0],
         "Strength of variance-based adaptive quantization, in percent." [0, 200]
         ssim_aq:               [   10,    10,    10,    10,    10,    10,    10,     0,     0,     0,     0],
         "Enable segmentation (1: 4-seg ALT_Q; 2: ext seg, SKIP/GLOBALMV, temporal, per-seg QM). Lossless requires 0." [0, 2]

@@ -366,64 +366,50 @@ fn mixed_motion_frame(config: &Config, index: u32) -> SourceFrame {
 }
 
 #[test]
-fn dynamic_mini_gop_and_pyramid_qp_decode_to_recon_and_stay_deterministic() {
-    for level in [1u8, 2] {
-        for (preset, format, depth) in [
-            (6, PixelFormat::Yuv420, BitDepth::Eight),
-            (8, PixelFormat::Yuv444, BitDepth::Eight),
-            (6, PixelFormat::Yuv420, BitDepth::Ten),
-        ] {
-            let mut cfg = config(160, 64, depth, preset, 140);
-            cfg.chroma = format;
-            cfg.keyint = core::num::NonZeroU32::new(25).unwrap();
-            let (units, recon, bases) =
-                pyramid_stream(cfg.clone(), 1, 30, level, &mixed_motion_frame);
-            assert!(bases.contains(&25), "keyframe at 25 missing: {bases:?}");
-            assert_same_samples(
-                &decode(&units.concat()),
-                &recon,
-                &format!("lvl{level}_{format:?}"),
-            );
-            for threads in [2, 8] {
-                let (other, ..) =
-                    pyramid_stream(cfg.clone(), threads, 30, level, &mixed_motion_frame);
-                assert!(
-                    other == units,
-                    "level {level} {format:?} {depth:?} {threads}T mismatch"
-                );
-            }
+fn dynamic_mini_gops_decode_to_recon_and_stay_deterministic() {
+    for (preset, format, depth) in [
+        (6, PixelFormat::Yuv420, BitDepth::Eight),
+        (8, PixelFormat::Yuv444, BitDepth::Eight),
+        (6, PixelFormat::Yuv420, BitDepth::Ten),
+    ] {
+        let mut cfg = config(160, 64, depth, preset, 140);
+        cfg.chroma = format;
+        cfg.keyint = core::num::NonZeroU32::new(25).unwrap();
+        cfg.rate_control = RateControlMode::Crf { crf: 35 };
+        let (units, recon, bases) = pyramid_stream(cfg.clone(), 1, 30, 1, &mixed_motion_frame);
+        assert!(bases.contains(&25), "keyframe at 25 missing: {bases:?}");
+        assert_same_samples(&decode(&units.concat()), &recon, &format!("{format:?}"));
+        for threads in [2, 8] {
+            let (other, ..) = pyramid_stream(cfg.clone(), threads, 30, 1, &mixed_motion_frame);
+            assert!(other == units, "{format:?} {depth:?} {threads}T mismatch");
         }
     }
 }
 
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
-fn avm_decodes_dynamic_mini_gop_and_pyramid_qp_like_splot() {
+fn avm_decodes_dynamic_mini_gops_like_splot() {
     let Some(avmdec) = avm_decoder() else {
         return;
     };
-    for level in [1u8, 2] {
-        for (format, depth) in [
-            (PixelFormat::Yuv420, BitDepth::Eight),
-            (PixelFormat::Yuv444, BitDepth::Eight),
-            (PixelFormat::Yuv420, BitDepth::Ten),
-        ] {
-            let mut cfg = config(160, 64, depth, 6, 140);
-            cfg.chroma = format;
-            cfg.keyint = core::num::NonZeroU32::new(20).unwrap();
-            let (units, recon, _) = pyramid_stream(cfg, 2, 26, level, &mixed_motion_frame);
-            let avm = avm_decode(
-                &avmdec,
-                &units,
-                (160, 64),
-                depth,
-                &format!("tpl_pyramid_{level}_{format:?}_{depth:?}"),
-            );
-            assert!(
-                avm == recon,
-                "AVM output differs for level={level} {format:?} {depth:?}"
-            );
-        }
+    for (format, depth) in [
+        (PixelFormat::Yuv420, BitDepth::Eight),
+        (PixelFormat::Yuv444, BitDepth::Eight),
+        (PixelFormat::Yuv420, BitDepth::Ten),
+    ] {
+        let mut cfg = config(160, 64, depth, 6, 140);
+        cfg.chroma = format;
+        cfg.keyint = core::num::NonZeroU32::new(20).unwrap();
+        cfg.rate_control = RateControlMode::Crf { crf: 35 };
+        let (units, recon, _) = pyramid_stream(cfg, 2, 26, 1, &mixed_motion_frame);
+        let avm = avm_decode(
+            &avmdec,
+            &units,
+            (160, 64),
+            depth,
+            &format!("tpl_pyramid_{format:?}_{depth:?}"),
+        );
+        assert!(avm == recon, "AVM output differs for {format:?} {depth:?}");
     }
 }
 
