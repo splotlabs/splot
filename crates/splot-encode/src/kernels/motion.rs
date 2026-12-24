@@ -596,6 +596,9 @@ mod tests {
         assert_eq!(sads, [64 * 1023; 2]);
         let sads = sad8x8((&[0u8; 64], 8), (&[255; 80], 10), [0, 1, 2]);
         assert_eq!(sads, [64 * 255; 3]);
+        let mut grid = [[0; WAYS]; 5];
+        sad8x8_x4_simd((&[0; 320], 40), (&[255; 344], 43), 5, &mut grid);
+        assert_eq!(grid, [[64 * 255; WAYS]; 5]);
     }
 
     #[test]

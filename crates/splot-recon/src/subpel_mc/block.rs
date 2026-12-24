@@ -694,6 +694,7 @@ pub(super) fn with_stage<R>(
 }
 
 /// Copies the samples of a block without filters; `false` when a slice is too short.
+/// The reference samples are inside the bit depth, so there is no clip.
 #[inline(never)]
 pub(super) fn copy<T: Copy>(block: &Block<'_, T>, output: &mut [T], stride: usize) -> bool {
     let (w, h) = (block.w, block.h);
