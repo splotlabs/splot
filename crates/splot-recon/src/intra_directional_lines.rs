@@ -143,6 +143,7 @@ pub(super) trait LineSample: IntraLaneSample + Default {
 }
 
 impl LineSample for u8 {
+    #[inline(always)]
     fn filter<S: Simd>(
         simd: S,
         #[cfg(target_arch = "x86_64")] avx2: Option<fearless_simd::Avx2>,
@@ -268,6 +269,7 @@ impl LineSample for u8 {
 }
 
 impl LineSample for u16 {
+    #[inline(always)]
     fn filter<S: Simd>(
         simd: S,
         #[cfg(target_arch = "x86_64")] _avx2: Option<fearless_simd::Avx2>,
