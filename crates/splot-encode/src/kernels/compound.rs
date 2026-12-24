@@ -9,22 +9,14 @@
 //! mask is scored from the per-sample terms `d·e` and `e²` without blending.
 
 use fearless_simd::{
-    Bytes as _, Simd, SimdBase, SimdCombine as _, SimdInt as _, SimdIntWiden as _, SimdNarrow as _,
-    SimdSplit as _, SimdWiden as _, i32x8, i64x4, u8x16, u8x32, u16x8,
+    Simd, SimdBase, SimdCombine as _, SimdInt as _, SimdIntWiden as _, SimdNarrow as _,
+    SimdSplit as _, SimdWiden as _, i16x16, i32x8, i64x4, u8x32,
 };
-use splot_recon::ReconSample;
+use splot_recon::{ReconSample, SummedSample as _};
 
 use super::distortion::{packs, products};
-#[cfg(target_arch = "x86_64")]
-use super::pack_top_u8_8;
-use super::{
-    BlockDims, WideProducts, fresh_lanes, lanes32, last_group, load_last_i32x8, load_last_u8x16,
-    store_last,
-};
-#[cfg(target_arch = "x86_64")]
-use fearless_simd::{Avx2, SimdInto as _};
+use super::{BlockDims, lanes32, last_group, store_last};
 
-const LANES: usize = 8;
 /// `38` of the § 7.13.3.28 difference weight.
 const DIFF_BASE: u8 = 38;
 
@@ -137,161 +129,152 @@ pub(crate) fn mask_moments_scalar(mask: &[u8], de: &[i32], ee: &[i32]) -> [i64; 
         })
 }
 
-/// [`mask_moments_scalar`] in eight lanes, sixteen mask samples per load. Every product is of two values
-/// that fit `i32` (`m·m` is below `2^16`), so it is one widening multiply.
+/// [`mask_moments_scalar`] of masks up to 64 over terms from `-2^30` to
+/// `2^30 - 1`. The length is a multiple of 16.
 pub(crate) fn mask_moments_simd(mask: &[u8], de: &[i32], ee: &[i32]) -> [i64; 3] {
-    super::encode_simd!(simd => mask_moments_kernel(simd, WideProducts::for_level(simd.level()), mask, de, ee))
+    assert!(mask.len().is_multiple_of(16));
+    let mask = mask.as_chunks().0;
+    let (de, ee) = (de.as_chunks().0, ee.as_chunks().0);
+    let (de, ee) = (&de[..mask.len()], &ee[..mask.len()]);
+    super::encode_simd!(simd => {
+        let load = {
+            #[inline(always)]
+            |terms: &[i32; 16]| {
+                let halves: &[[i32; 8]] = terms.as_chunks().0;
+                Halves::new(i32x8::load_array_ref(simd, &halves[0]), i32x8::load_array_ref(simd, &halves[1]))
+            }
+        };
+        moments(simd, mask, #[inline(always)] |i| [load(&de[i]), load(&ee[i])])
+    })
 }
 
-#[inline]
-fn mask_moments_kernel<S: Simd>(
-    simd: S,
-    products: WideProducts,
-    mask: &[u8],
-    de: &[i32],
-    ee: &[i32],
-) -> [i64; 3] {
-    let len = mask.len().min(de.len()).min(ee.len());
-    let (mask, de, ee) = (&mask[..len], &de[..len], &ee[..len]);
-    match products {
-        WideProducts::Generic => mask_moments_generic(simd, mask, de, ee),
-        #[cfg(target_arch = "x86_64")]
-        WideProducts::Avx2(avx2) => mask_moments_avx2(avx2, mask, de, ee),
-    }
+/// Sixteen terms in two parts: their low 15 bits and the rest.
+#[derive(Clone, Copy)]
+struct Halves<S: Simd> {
+    low: i16x16<S>,
+    high: i16x16<S>,
 }
 
-#[cfg(target_arch = "aarch64")]
-fearless_simd::kernel!(
+impl<S: Simd> Halves<S> {
+    #[expect(clippy::inline_always, reason = "retain SIMD target features")]
     #[inline(always)]
-    fn accumulate_moment(t: Neon, sum: [i64; 4], a: [i32; 8], b: [i32; 8]) -> [i64; 4] {
-        use core::arch::aarch64::{vget_low_s32, vmlal_high_s32, vmlal_s32};
-        use fearless_simd::{Neon, SimdFrom as _, i32x4, i64x2};
-
-        let add = |z: i64x2<Neon>, x: i32x4<Neon>, y: i32x4<Neon>| {
-            let (x, y) = (x.into(), y.into());
-            let lo = vmlal_s32(z.into(), vget_low_s32(x), vget_low_s32(y));
-            i64x2::simd_from(t, vmlal_high_s32(lo, x, y))
-        };
-        let (s0, s1) = i64x4::load_array(t, sum).split();
-        let (a0, a1) = i32x8::load_array(t, a).split();
-        let (b0, b1) = i32x8::load_array(t, b).split();
-        add(s0, a0, b0).combine(add(s1, a1, b1)).to_array()
+    fn new(a: i32x8<S>, b: i32x8<S>) -> Self {
+        Self {
+            low: (a & 0x7fff).narrow(b & 0x7fff),
+            high: (a >> 15).narrow(b >> 15),
+        }
     }
-);
+}
 
-#[inline]
-pub(super) fn mask_moments_generic<S: Simd>(
+/// `[Σm·de, Σm·ee, Σm²·ee]` over the vectors `[de, ee]` that `terms` gives for
+/// each group of `mask`. A weight up to 64 and its square fit `i16`, and the
+/// sums of the products of eight groups with their squares fit `i32`.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn moments<S: Simd>(
     simd: S,
-    mask: &[u8],
-    de: &[i32],
-    ee: &[i32],
+    mask: &[[u8; 16]],
+    terms: impl Fn(usize) -> [Halves<S>; 2],
 ) -> [i64; 3] {
-    let len = mask.len();
-    let mut acc = [i64x4::splat(simd, 0); 3];
-    let mut add = |m: u16x8<S>, d: i32x8<S>, e: i32x8<S>, keep: i32x8<S>| {
-        let (low, high) = m.widen();
-        let m = low.combine(high).bitcast::<i32x8<S>>() & keep;
-        for (acc, (a, b)) in acc.iter_mut().zip([(m, d), (m, e), (m * m, e)]) {
-            #[cfg(target_arch = "aarch64")]
-            if let Some(neon) = simd.level().as_neon() {
-                let lanes = accumulate_moment(neon, acc.to_array(), a.to_array(), b.to_array());
-                *acc = i64x4::load_array(simd, lanes);
-                continue;
+    let mut total = [i64x4::splat(simd, 0); 3];
+    for (batch, groups) in mask.chunks(8).enumerate() {
+        let zero = i32x8::splat(simd, 0);
+        let mut sums = [[zero; 2]; 3];
+        for (i, m) in groups.iter().enumerate() {
+            let m = u8::lanes(simd, m).cast_signed();
+            let [de, ee] = terms(8 * batch + i);
+            for (sum, (m, term)) in sums.iter_mut().zip([(m, de), (m, ee), (m * m, ee)]) {
+                sum[0] += products(m, term.low);
+                sum[1] += products(m, term.high);
             }
-            let (lo, hi) = a.widening_mul(b);
-            *acc += lo + hi;
         }
+        for (total, [low, high]) in total.iter_mut().zip(sums) {
+            *total += low.pairwise_widening_add() + (high.pairwise_widening_add() << 15);
+        }
+    }
+    total.map(SimdBase::reduce_sum)
+}
+
+/// Cells of a block in which [`wedge_moments_simd`] ranks the masks: eight in
+/// each direction.
+pub(crate) const CELLS: usize = 64;
+
+/// The sum of the `width`x`height` samples of `terms` in each cell, at most
+/// 64 samples: compound terms fit in `i32`.
+pub(crate) fn cell_sums((width, height): (usize, usize), terms: &[i32]) -> [i32; CELLS] {
+    let mut sums = [0; CELLS];
+    let bands = terms.chunks_exact(width * (height / 8));
+    for (cells, band) in sums.chunks_exact_mut(8).zip(bands) {
+        for row in band.chunks_exact(width) {
+            for (cell, samples) in cells.iter_mut().zip(row.chunks_exact(width / 8)) {
+                *cell += samples.iter().sum::<i32>();
+            }
+        }
+    }
+    sums
+}
+
+/// [`mask_moments_scalar`] of each mask in `cells` over the [`cell_sums`] of the
+/// terms of a block.
+#[cfg(test)]
+pub(crate) fn wedge_moments_scalar(
+    cells: &[[u8; CELLS]],
+    size: (usize, usize),
+    (de, ee): (&[i32], &[i32]),
+    out: &mut [[i64; 3]],
+) {
+    let (de, ee) = (cell_sums(size, de), cell_sums(size, ee));
+    for (out, cells) in out.iter_mut().zip(cells) {
+        *out = mask_moments_scalar(cells, &de, &ee);
+    }
+}
+
+/// [`wedge_moments_scalar`] of a block with sides from 8 to 64.
+pub(crate) fn wedge_moments_simd(
+    cells: &[[u8; CELLS]],
+    size: (usize, usize),
+    (de, ee): (&[i32], &[i32]),
+    out: &mut [[i64; 3]],
+) {
+    super::encode_simd!(simd => {
+        let (de, ee) = (cell_rows(simd, size, de), cell_rows(simd, size, ee));
+        for (out, cells) in out.iter_mut().zip(cells) {
+            *out = moments(simd, cells.as_chunks().0, #[inline(always)] |i| [de[i % 4], ee[i % 4]]);
+        }
+    });
+}
+
+/// [`cell_sums`] of a block, two rows of cells in each vector pair.
+#[inline]
+fn cell_rows<S: Simd>(simd: S, (width, height): (usize, usize), terms: &[i32]) -> [Halves<S>; 4] {
+    let zero = i32x8::splat(simd, 0);
+    let mut rows = [zero; 8];
+    for (out, band) in rows
+        .iter_mut()
+        .zip(terms.chunks_exact(width * (height / 8)))
+    {
+        let mut count = (width / 8).min(8);
+        let mut sums = [zero; 8];
+        for (i, sum) in sums[..count].iter_mut().enumerate() {
+            for row in band.chunks_exact(width) {
+                *sum += i32x8::load_array_ref(simd, &row.as_chunks().0[i]);
+            }
+        }
+        while count > 1 {
+            count /= 2;
+            for i in 0..count {
+                let (even, odd) = sums[2 * i].deinterleave(sums[2 * i + 1]);
+                sums[i] = even + odd;
+            }
+        }
+        *out = sums[0];
+    }
+    let pair = {
+        #[inline(always)]
+        |i: usize| Halves::new(rows[2 * i], rows[2 * i + 1])
     };
-    let all = i32x8::splat(simd, -1);
-    let mut i = 0;
-    while i + 2 * LANES <= len {
-        let (lo, hi) = u8x16::from_slice(simd, &mask[i..i + 2 * LANES]).widen();
-        for (at, m) in [(i, lo), (i + LANES, hi)] {
-            let d = i32x8::from_slice(simd, &de[at..at + LANES]);
-            let e = i32x8::from_slice(simd, &ee[at..at + LANES]);
-            add(m, d, e, all);
-        }
-        i += 2 * LANES;
-    }
-    let fresh = len - i;
-    if fresh != 0 {
-        let (lo, hi) = load_last_u8x16(simd, mask).widen();
-        if fresh > LANES {
-            add(
-                lo,
-                load_last_i32x8(simd, &de[..len - LANES]),
-                load_last_i32x8(simd, &ee[..len - LANES]),
-                i32x8::load_array(simd, fresh_lanes(fresh - LANES)),
-            );
-            add(
-                hi,
-                i32x8::from_slice(simd, &de[len - LANES..]),
-                i32x8::from_slice(simd, &ee[len - LANES..]),
-                all,
-            );
-        } else {
-            add(
-                hi,
-                load_last_i32x8(simd, de),
-                load_last_i32x8(simd, ee),
-                i32x8::load_array(simd, fresh_lanes(fresh)),
-            );
-        }
-    }
-    acc.map(SimdBase::reduce_sum)
+    [pair(0), pair(1), pair(2), pair(3)]
 }
-
-#[cfg(all(test, target_arch = "x86_64"))]
-pub(super) fn mask_moments_native(avx2: Avx2, mask: &[u8], de: &[i32], ee: &[i32]) -> [i64; 3] {
-    mask_moments_avx2(avx2, mask, de, ee)
-}
-
-#[cfg(target_arch = "x86_64")]
-fearless_simd::kernel!(
-    /// [`mask_moments_kernel`] in eight-sample groups, each sum from the
-    /// products of the even and of the odd lanes. A final group clears the
-    /// mask of the lanes an earlier group took.
-    #[inline]
-    fn mask_moments_avx2(t: Avx2, mask: &[u8], de: &[i32], ee: &[i32]) -> [i64; 3] {
-        use core::arch::x86_64::{
-            __m256i, _mm_cvtsi64_si128, _mm256_add_epi64, _mm256_and_si256, _mm256_cvtepu8_epi32,
-            _mm256_mullo_epi32, _mm256_setzero_si256,
-        };
-        let mut sums = [_mm256_setzero_si256(); 3];
-        let mut add = |m: i64, d: __m256i, e: __m256i, keep: Option<__m256i>| {
-            let m = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128(m));
-            let m = keep.map_or(m, |keep| _mm256_and_si256(m, keep));
-            let terms = [(m, d), (m, e), (_mm256_mullo_epi32(m, m), e)];
-            for (sum, (x, y)) in sums.iter_mut().zip(terms) {
-                *sum = _mm256_add_epi64(*sum, super::lane_products(t, x, y));
-            }
-        };
-        let groups = mask
-            .as_chunks::<LANES>()
-            .0
-            .iter()
-            .zip(de.as_chunks::<LANES>().0)
-            .zip(ee.as_chunks::<LANES>().0);
-        let load = |lanes: &[i32; LANES]| -> __m256i { i32x8::load_array_ref(t, lanes).into() };
-        for ((m, d), e) in groups {
-            add(i64::from_le_bytes(*m), load(d), load(e), None);
-        }
-        let fresh = mask.len() % LANES;
-        if fresh != 0 {
-            let keep = i32x8::load_array(t, fresh_lanes(fresh)).into();
-            let d = load_last_i32x8(t, de).into();
-            let e = load_last_i32x8(t, ee).into();
-            let m = mask
-                .last_chunk::<LANES>()
-                .map_or_else(|| pack_top_u8_8(mask), |chunk| u64::from_le_bytes(*chunk));
-            add(m as i64, d, e, Some(keep));
-        }
-        sums.map(|sum| {
-            let lanes: i64x4<Avx2> = sum.simd_into(t);
-            lanes.reduce_sum()
-        })
-    }
-);
 
 /// The § 7.13.3.28 difference weight of `p0` over `p1` at sample precision:
 /// `min(38 + (|p0 - p1| >> shift) / 16, 64)`, where `shift` is the bit
@@ -358,7 +341,7 @@ fn diff_mask_kernel<S: Simd, T: ReconSample>(
 
 #[cfg(test)]
 mod tests {
-    use crate::kernels::{GUARDS, bytes, tail_lengths, test_rows, test_samples};
+    use crate::kernels::{GUARDS, tail_lengths, test_rows, test_samples};
     use proptest::prelude::*;
 
     use super::*;
@@ -418,17 +401,6 @@ mod tests {
     }
 
     proptest! {
-        /// Mask moments of any `u8` mask over any `i32` terms, of different
-        /// lengths, need the full widening products.
-        #[test]
-        fn mask_moments_simd_matches_scalar_over_every_value(
-            mask in prop::collection::vec(any::<u8>(), 0..80),
-            de in prop::collection::vec(any::<i32>(), 0..80),
-            ee in prop::collection::vec(any::<i32>(), 0..80),
-        ) {
-            prop_assert_eq!(mask_moments_scalar(&mask, &de, &ee), mask_moments_simd(&mask, &de, &ee));
-        }
-
         /// The squared error of an explicit `m / 64` blend equals the moment
         /// form of the module docs, scaled by 4096, and is at least the floor.
         #[test]
@@ -455,21 +427,58 @@ mod tests {
         }
     }
 
+    /// Random and extreme terms, and more samples than one batch of sums holds.
     #[test]
-    fn moments_match_scalar_at_every_tail_length() {
-        for len in tail_lengths(2 * LANES) {
-            let mask = bytes(&test_samples(len, 8, 8));
-            let [de, ee] = [9, 10].map(|seed| -> Vec<i32> {
-                let words = test_samples(len, 16, seed).into_iter();
-                words
-                    .map(|x| (i32::from(x) - 32_768).wrapping_mul(65_537))
-                    .collect()
-            });
-            assert_eq!(
-                mask_moments_simd(&mask, &de, &ee),
-                mask_moments_scalar(&mask, &de, &ee),
-                "{len}"
-            );
+    fn moments_match_scalar() {
+        let limit = 1 << 30;
+        let terms = |len: usize, seed: u32| -> Vec<i32> {
+            let low = test_samples(len, 16, seed);
+            let high = test_samples(len, 15, seed + 1);
+            let pairs = low.into_iter().zip(high);
+            pairs
+                .map(|(low, high)| (i32::from(low) | i32::from(high) << 16) - limit)
+                .collect()
+        };
+        for len in [0, 16, 32, 112, 128, 144, 4096] {
+            let random: Vec<u8> = test_samples(len, 6, 8)
+                .iter()
+                .map(|&m| m as u8 + 1)
+                .collect();
+            for (mask, de, ee) in [
+                (random, terms(len, 9), terms(len, 11)),
+                (vec![64; len], vec![limit - 1; len], vec![limit - 1; len]),
+                (vec![64; len], vec![0x7fff; len], vec![-limit; len]),
+            ] {
+                let moments = mask_moments_simd(&mask, &de, &ee);
+                assert_eq!(moments, mask_moments_scalar(&mask, &de, &ee), "{len}");
+            }
+        }
+    }
+
+    /// Every block size with wedges, with random terms and the largest ones.
+    #[test]
+    fn wedge_moments_match_scalar() {
+        let cells: Vec<u8> = (0..9 * CELLS).map(|i| (i * 7 % 65) as u8).collect();
+        let cells = cells.as_chunks().0;
+        for size in [8, 16, 32, 64]
+            .into_iter()
+            .flat_map(|w| [8, 16, 32, 64].map(|h| (w, h)))
+        {
+            let len = size.0 * size.1;
+            let random = |seed| -> Vec<i32> {
+                let terms = test_samples(len, 16, seed).into_iter();
+                terms.map(|x| (i32::from(x) - 32_768) * 31).collect()
+            };
+            let largest = 1023 * 1023;
+            for (de, ee) in [
+                (random(3), random(4)),
+                (vec![-largest; len], vec![largest; len]),
+            ] {
+                let mut out = [[[0; 3]; 9]; 2];
+                wedge_moments_simd(cells, size, (&de, &ee), &mut out[0]);
+                wedge_moments_scalar(cells, size, (&de, &ee), &mut out[1]);
+                assert_eq!(out[0], out[1], "{size:?}");
+            }
         }
     }
 }

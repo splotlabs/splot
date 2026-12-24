@@ -820,6 +820,15 @@ define_encoder_kernels! {
     fn mask_moments(mask: &[u8], de: &[i32], ee: &[i32]) -> [i64; 3]
         => (compound::mask_moments_scalar, compound::mask_moments_simd);
 
+    /// The mask moments of each mask in `cells` over the sums of the terms
+    /// `(de, ee)` of a block in 8x8 cells ([`compound::wedge_moments_simd`]).
+    fn wedge_moments(
+        cells: &[[u8; compound::CELLS]],
+        size: (usize, usize),
+        terms: (&[i32], &[i32]),
+        out: &mut [[i64; 3]],
+    ) => (compound::wedge_moments_scalar, compound::wedge_moments_simd);
+
     /// The difference-weighted mask of two predictions
     /// ([`compound::diff_mask_simd`]).
     fn diff_mask<T>(p0: &[T], p1: &[T], shift: u32, out: &mut [u8])
