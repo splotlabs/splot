@@ -857,6 +857,18 @@ pub fn apply_loop_restoration<T: CodecSample>(
     .map_err(rule("loop restoration"))
 }
 
+/// A workspace with the samples of `frame`, and the backend that filled it.
+pub(crate) fn frame_workspace<T: ReconSample>(
+    frame: &DecodedFrame<T>,
+) -> Result<(splot_core::simd::SimdBackend, CurrentFrameWorkspace<T>)> {
+    let backend = crate::simd_backend().ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
+    let mut workspace =
+        CurrentFrameWorkspace::new(frame.info(), T::default()).map_err(rule("workspace"))?;
+    let whole = (0, 0, usize::MAX, usize::MAX);
+    copy_luma_rect(backend, &mut workspace, frame, whole)?;
+    Ok((backend, workspace))
+}
+
 fn prepare_filter_sink<T: ReconSample>(
     seq: &SequenceHeader,
     core: &FrameHeaderCore,
@@ -899,15 +911,7 @@ fn prepare_filter_sink<T: ReconSample>(
     let cdef_grid =
         splot_decode::codec_shared::filters::cdef::CdefUnitGrid::new(rows, cols, cdef_indices)
             .map_err(rule("cdef_idx grid"))?;
-    let backend = crate::simd_backend().ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
-    let mut workspace =
-        CurrentFrameWorkspace::new(frame.info(), T::default()).map_err(rule("workspace"))?;
-    copy_luma_rect(
-        backend,
-        &mut workspace,
-        frame,
-        (0, 0, usize::MAX, usize::MAX),
-    )?;
+    let (backend, workspace) = frame_workspace(frame)?;
     let luma = frame.coded_luma_size();
     let bru_modes = if core
         .inter
