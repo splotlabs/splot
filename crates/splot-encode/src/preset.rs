@@ -826,7 +826,11 @@ pub struct PresetParams {
     /// Block adaptive weighted prediction (`enable_bawp`; `allow_bawp` in the
     /// inter frames whose brightness differs from their references): the
     /// cheapest single-reference `NEWMV` of a leaf adds its best BAWP scale by
-    /// luma SATD to the RD trials. On at p0-p8.
+    /// luma SATD to the RD trials. The single pass of `fast_md` 2 ranks the
+    /// implicit scale on the best candidate of a leaf in a base frame, if that
+    /// has one reference and a large luma SATD: other leaves gain less than the
+    /// second prediction costs. On in every row, off at p8-p10 with screen
+    /// tools.
     pub bawp: bool,
     /// BAWP variants past the luma-ranked scale of the cheapest `NEWMV`,
     /// `0..=2`: `1` adds that scale without chroma weighting
@@ -2099,7 +2103,7 @@ preset_table! {
         "Test wedge masks as well as smooth inter-intra masks. Requires interintra." [0, 1]
         interintra_search:     [    1,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Allow block adaptive weighted prediction."
-        bawp:                  [ true,  true,  true,  true,  true,  true,  true,  true,  true, false, false],
+        bawp:                  [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Search extra block adaptive weights. Requires bawp." [0, 2]
         bawp_search:           [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Test NEWMV for temporal interpolated prediction."
@@ -2410,6 +2414,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             warp: [2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0][i],
             global_motion: [2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0][i],
             global_motion_predict: i == 0,
+            bawp: !fast,
             chroma_fast: Levels::all(false),
             leaf_refine: Levels::all(LeafRefine::Off),
             estimate_residual: Levels::all(false),

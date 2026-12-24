@@ -610,15 +610,16 @@ pub(crate) fn nearest(coded: &[u64], display: u64) -> impl Iterator<Item = u64> 
 fn region_sums(plane: &Plane, size: PlaneSize) -> Vec<u32> {
     let (width, height) = (size.width().div_ceil(4), size.height().div_ceil(4));
     let (cols, rows) = (width.min(REGIONS), height.min(REGIONS));
-    let mut sums = vec![0; cols * rows];
+    let mut sums = Vec::with_capacity(cols * rows);
+    let mut columns = vec![0u32; width];
     for y in 0..height {
-        let row = plane.row(y);
-        for (col, sum) in sums[y * rows / height * cols..][..cols]
-            .iter_mut()
-            .enumerate()
-        {
-            let samples = &row[col * width / cols..(col + 1) * width / cols];
-            *sum += samples.iter().map(|&v| u32::from(v)).sum::<u32>();
+        for (sum, &sample) in columns.iter_mut().zip(plane.row(y)) {
+            *sum += u32::from(sample);
+        }
+        if (y + 1) * rows / height > y * rows / height {
+            let region = |col| &columns[col * width / cols..(col + 1) * width / cols];
+            sums.extend((0..cols).map(|col| region(col).iter().sum::<u32>()));
+            columns.fill(0);
         }
     }
     sums
