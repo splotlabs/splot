@@ -8,7 +8,7 @@ use splot_recon::{DpcmDirection, IntraSmoothMode, PlaneId};
 use crate::bitstream::tile_payload::{CflParams, LumaPalette, SupportedChromaMode};
 use crate::tile::block_context::TxShape;
 
-mod chroma_pair;
+pub(crate) mod chroma_pair;
 mod palette;
 pub use palette::palette_color_index_context;
 mod plan;

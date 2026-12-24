@@ -549,7 +549,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
                         backend, &self.core, (width, frame_height, y0, height, stride), separate_cdef, y_dest.samples_mut(),
                         (grids.gdf_grid, grids.lossless_grid), self.bit_depth, self.disable_loopfilters_across_tiles,
                         self.gdf_reference, self.filter_records.bru_modes.as_deref(), false,
-                        |src, row_y| match src {
+                        &|src, row_y| match src {
                             LoopRestorationSource::CurrFrame => ext_y.and_then(|e| e.row(row_y)).or_else(|| fringes.row(PlaneId::Y, row_y)),
                             LoopRestorationSource::CdefFrame => ov0.and_then(|b| b.row(row_y)).or_else(|| ov1.and_then(|b| b.row(row_y))),
                         },

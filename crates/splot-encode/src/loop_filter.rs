@@ -65,11 +65,9 @@ pub(crate) const CDEF_LADDER: [(u8, u8); 16] = [
     (8, 4),
     (1, 1),
 ];
-/// Coarse CDEF `(pri, sec)` subset probed first by `fast_filter_search`
-/// levels 1 and 2; every entry appears in [`CDEF_LADDER`].
+/// The CDEF `(pri, sec)` subset of `fast_filter_search` level 2; every entry
+/// appears in [`CDEF_LADDER`].
 const CDEF_COARSE: [(u8, u8); 4] = [(0, 0), (2, 0), (4, 1), (8, 2)];
-/// Maximum neighbor candidates evaluated in stage 2 of `fast_filter_search` level 1.
-const CDEF_REFINE_NEIGHBORS: usize = 2;
 /// Approximate frame-header bits of one CDEF strength set.
 const CDEF_SET_HEADER_BITS: u32 = 12;
 
@@ -615,7 +613,7 @@ pub(crate) fn finish_frame(
         cancel,
         fast_level,
         fast_md,
-        is_non_ref: context.frame == FrameKind::Leaf,
+        kind: context.frame,
         #[cfg(test)]
         trial_counts,
     };
@@ -730,7 +728,7 @@ struct Search<'a> {
     cancel: &'a crate::cancel::CancelToken,
     fast_level: u8,
     fast_md: u8,
-    is_non_ref: bool,
+    kind: FrameKind,
     #[cfg(test)]
     trial_counts: Option<std::sync::Arc<TrialCounts>>,
 }
@@ -750,19 +748,19 @@ impl Search<'_> {
         let filter = self.seq.filter;
         let mut params = self.deblocking(preset)?;
         let mut syntax = FilterSyntax::default();
-        let skip_post_cdef = self.fast_level >= 3 && (self.is_non_ref || self.fast_md >= 2);
+        let skip_post_cdef =
+            self.fast_level >= 3 && (self.kind == FrameKind::Leaf || self.fast_md >= 2);
         let ccso = filter.enable_ccso && preset.ccso_candidates > 0 && !skip_post_cdef;
         let cdef = filter.enable_cdef
             && preset.cdef_strengths > 0
-            && !(self.fast_md > 0 && self.is_non_ref && self.fast_level >= 3);
+            && !(self.fast_md > 0 && self.kind == FrameKind::Leaf && self.fast_level >= 3);
         let will_lr = filter.enable_restoration
             && !skip_post_cdef
             && (!filter.lr_pc_wiener_disabled
                 || (!filter.lr_wiener_nonsep_disabled && preset.wiener_ns > 0)
                 || (!filter.lr_uv_wiener_nonsep_disabled && preset.wiener_ns > 0));
         let gdf_cap = match self.fast_level {
-            0 => usize::from(preset.gdf_candidates),
-            1 => usize::from(preset.gdf_candidates).min(4),
+            0 | 1 => usize::from(preset.gdf_candidates),
             _ if skip_post_cdef => 0,
             _ => usize::from(preset.gdf_candidates).min(2),
         };
@@ -1006,7 +1004,7 @@ impl Search<'_> {
         };
         let sub_pu =
             self.seq.inter.enable_df_sub_pu && self.first_pass.frame_type == Some(FrameType::Inter);
-        if self.fast_level >= 3 && self.fast_md >= 2 && self.is_non_ref {
+        if self.fast_level >= 3 && self.fast_md >= 2 && self.kind == FrameKind::Leaf {
             return Ok(FrameFilterParams::default());
         }
         if preset.loop_filter_search == 0 || self.fast_level >= 3 {
@@ -1164,38 +1162,6 @@ impl Search<'_> {
         Ok((sse, kept))
     }
 
-    /// Selects up to `CDEF_REFINE_NEIGHBORS` closest unprobed pairs from
-    /// `cdef_pairs(count)` around the lowest-SSE coarse candidate.
-    #[cold]
-    #[inline(never)]
-    fn cdef_refine_neighbors(
-        candidates: &[(u8, u8)],
-        sse: &[Vec<(u64, u64)>],
-        count: usize,
-    ) -> Vec<(u8, u8)> {
-        let best_coarse = (0..candidates.len())
-            .min_by_key(|&i| sse[i].iter().map(|&(y, uv)| y + uv).sum::<u64>())
-            .unwrap_or(0);
-        let (best_pri, best_sec) = candidates[best_coarse];
-        let pool = cdef_pairs(count);
-        let mut refine = Vec::with_capacity(CDEF_REFINE_NEIGHBORS);
-        for _ in 0..CDEF_REFINE_NEIGHBORS {
-            let next = pool
-                .iter()
-                .copied()
-                .enumerate()
-                .filter(|(_, pair)| !candidates.contains(pair) && !refine.contains(pair))
-                .min_by_key(|&(idx, (pri, sec))| {
-                    (pri.abs_diff(best_pri) + sec.abs_diff(best_sec), idx)
-                })
-                .map(|(_, pair)| pair);
-            if let Some(pair) = next {
-                refine.push(pair);
-            }
-        }
-        refine
-    }
-
     /// The CDEF strength sets and per-unit indices at `damping` that minimize
     /// SSE plus the approximate index rate on the deblocked frame, with CDEF
     /// on skipped transform blocks when `on_skip`, and their RD cost.
@@ -1210,12 +1176,10 @@ impl Search<'_> {
         let has_chroma = self.has_chroma();
         let uv_strengths = |(pri, sec)| if has_chroma { (pri, sec) } else { (0, 0) };
         let preset_max = MAX_CDEF_STRENGTH_SETS.min(usize::from(preset.cdef_strengths));
-        let (mut candidates, tie_chroma, max_sets, do_refine) = match self.fast_level {
-            0 => (cdef_pairs(count), false, preset_max, false),
-            1 if count <= CDEF_COARSE.len() => (cdef_pairs(count), false, preset_max.min(4), false),
-            1 => (CDEF_COARSE.to_vec(), false, preset_max.min(4), true),
-            2 if count < CDEF_COARSE.len() => (cdef_pairs(count), true, preset_max.min(2), false),
-            2 => (CDEF_COARSE.to_vec(), true, preset_max.min(2), false),
+        let (candidates, tie_chroma, max_sets) = match self.fast_level {
+            0 | 1 => (cdef_pairs(count), false, preset_max),
+            2 if count < CDEF_COARSE.len() => (cdef_pairs(count), true, preset_max.min(2)),
+            2 => (CDEF_COARSE.to_vec(), true, preset_max.min(2)),
             _ => (
                 vec![
                     (0, 0),
@@ -1223,32 +1187,18 @@ impl Search<'_> {
                 ],
                 true,
                 1,
-                false,
             ),
         };
-        let single_indices = (self.fast_md > 0 && max_sets == 1 && !on_skip && !do_refine)
+        let single_indices = (self.fast_md > 0 && max_sets == 1 && !on_skip)
             .then(|| self.recorder.single_set_cdef_indices(false));
         let cdef_indices = single_indices.as_deref().unwrap_or(&self.cdef_zeros);
         let (regions, planes) = self.cdef_regions(on_skip || preset.cdef_on_skip);
-        let (mut sse, kept_frame) = self.cdef_candidate_sse(
+        let (sse, kept_frame) = self.cdef_candidate_sse(
             candidates.clone(),
             cdef_indices,
             (&regions, planes),
-            (on_skip, damping, has_chroma, max_sets == 1 && !do_refine),
+            (on_skip, damping, has_chroma, max_sets == 1),
         )?;
-        if do_refine {
-            let refine = Self::cdef_refine_neighbors(&candidates, &sse, count);
-            if !refine.is_empty() {
-                let (refine_sse, _) = self.cdef_candidate_sse(
-                    refine.clone(),
-                    &self.cdef_zeros,
-                    (&regions, planes),
-                    (on_skip, damping, has_chroma, false),
-                )?;
-                candidates.extend(refine);
-                sse.extend(refine_sse);
-            }
-        }
         self.cancel.check()?;
         let pairs: Vec<(usize, usize)> = if tie_chroma {
             (0..candidates.len())
@@ -1386,6 +1336,8 @@ impl Search<'_> {
                 reuse: (!fast_ccso && preset.ccso_reuse > 0).then_some(self.refs),
                 reuse_blocks: !fast_ccso && preset.ccso_reuse > 1,
                 fast: fast_ccso,
+                luma_only: self.fast_level == 1
+                    && matches!(self.kind, FrameKind::Mid | FrameKind::Leaf),
                 #[cfg(test)]
                 trial_counts: self.trial_counts.as_ref(),
             },

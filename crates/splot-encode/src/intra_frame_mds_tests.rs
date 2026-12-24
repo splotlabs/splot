@@ -99,6 +99,7 @@ fn open_budgets_code_the_unstaged_stream() {
         tcq_type_trellis: false,
         cctx: false,
         short_refresh: false,
+        fast_filter_search: Levels::all(0),
         ..*crate::test_support::tool_row(5)
     }));
     assert_eq!(p5.mds0_budgets, Levels::all([u8::MAX; 3]));

@@ -5,16 +5,16 @@
 //! reference frames or, for intra block copy, from the reconstruction.
 
 use splot_core::span::ByteOffset;
+use splot_decode::codec_shared::CodecSample;
 use splot_decode::codec_shared::prediction::inter::block::compound_path::FrameRefFacts;
 use splot_decode::codec_shared::prediction::inter::block::intrabc::IntrabcReconCommand;
-use splot_decode::codec_shared::prediction::inter::block::{prediction, tip};
+use splot_decode::codec_shared::prediction::inter::block::tip;
 use splot_decode::codec_shared::prediction::inter::find_mv_stack::{
     TemporalMotionBlock, TemporalMvContext,
 };
 use splot_decode::codec_shared::prediction::inter::{
     InterReferenceState, InterResidual, InterResidualBlock, MotionVector, PlacedInterBlock,
-    ReferenceMetadata, RowReferences, add_inter_residual_u16, hold_reference_slot,
-    hold_row_references, mc,
+    ReferenceMetadata, RowReferences, hold_reference_slot, hold_row_references, mc,
 };
 use splot_decode::codec_shared::tile_payload::TileBlockDecodedState;
 use splot_decode::error::{DecodeHeaderStateError, Result};
@@ -49,30 +49,6 @@ impl<T: ReconSample> TileSamples<T> {
     /// The geometry of the reconstruction.
     pub(in crate::encoder_syntax) fn info(&self) -> DecodedFrameInfo {
         self.workspace.info()
-    }
-
-    /// Predicts `placed` with its interintra blend or its BAWP, which also
-    /// read the reconstruction around it.
-    pub(in crate::encoder_syntax) fn predict_inter_blend(
-        &mut self,
-        placed: &PlacedInterBlock,
-        lists: Lists<'_>,
-        (block_decoded, enable_ibp): (&TileBlockDecodedState, bool),
-    ) -> Result<()> {
-        let pair = (placed.block.ref_frame0, placed.block.ref_frame1);
-        let bit_depth = self.info().bit_depth();
-        prediction::reconstruct_placed_inter_block(
-            self.backend,
-            &mut self.interintra,
-            &mut self.workspace,
-            placed,
-            block_decoded,
-            (lists.0, &held(&self.references, lists, pair)),
-            &self.references,
-            bit_depth,
-            enable_ibp,
-            ByteOffset::new(0),
-        )
     }
 
     /// Calls `read` with the plane view and the § 7.11.3.3 parameters that
@@ -128,8 +104,28 @@ impl<T: ReconSample> TileSamples<T> {
     }
 }
 
-/// The decoder has these entry points for one sample type only.
-impl TileSamples<CodedSample> {
+impl<T: CodecSample> TileSamples<T> {
+    /// Predicts `placed` with its interintra blend or its BAWP, which also
+    /// read the reconstruction around it: `edges` has the decoded blocks and
+    /// `enable_ibp`.
+    pub(in crate::encoder_syntax) fn predict_inter_blend(
+        &mut self,
+        placed: &PlacedInterBlock,
+        lists: Lists<'_>,
+        edges: (&TileBlockDecodedState, bool),
+    ) -> Result<()> {
+        let pair = (placed.block.ref_frame0, placed.block.ref_frame1);
+        T::predict_inter_block_with_neighbours(
+            self.backend,
+            &mut self.workspace,
+            &mut self.interintra,
+            placed,
+            edges,
+            (lists.0, &held(&self.references, lists, pair)),
+            &self.references,
+        )
+    }
+
     /// Predicts `placed` by motion compensation alone.
     pub(in crate::encoder_syntax) fn predict_inter(
         &mut self,
@@ -137,7 +133,7 @@ impl TileSamples<CodedSample> {
         lists: Lists<'_>,
     ) -> Result<()> {
         let pair = (placed.block.ref_frame0, placed.block.ref_frame1);
-        prediction::reconstruct_pure_inter_block_u16(
+        T::predict_inter_block(
             self.backend,
             &mut CurrentFrameSurface::Frame(&mut self.workspace),
             placed,
@@ -158,16 +154,14 @@ impl TileSamples<CodedSample> {
         predict: bool,
     ) -> Result<()> {
         let pair = (placed.block.ref_frame0, placed.block.ref_frame1);
-        prediction::predict_refined_inter_block_u16(
+        T::predict_refined_inter_block(
             self.backend,
             &mut CurrentFrameSurface::Frame(&mut self.workspace),
             units,
             placed,
             refinemv,
-            (
-                (lists.0, &held(&self.references, lists, pair)),
-                &self.references,
-            ),
+            (lists.0, &held(&self.references, lists, pair)),
+            &self.references,
             predict,
         )
     }
@@ -187,16 +181,16 @@ impl TileSamples<CodedSample> {
     ) -> Result<()> {
         let held = held(&self.references, lists, (pair.0, Some(pair.1)));
         let references = plan.row_references((lists.0, &held), &self.references)?;
-        tip::predict_block_u16(
+        T::predict_tip_block(
             self.backend,
-            scratch,
             &mut CurrentFrameSurface::Frame(&mut self.workspace),
+            scratch,
             records,
-            predict,
             placed,
             plan,
             temporal,
             references,
+            predict,
         )
     }
 
@@ -205,7 +199,7 @@ impl TileSamples<CodedSample> {
         &mut self,
         command: &IntrabcReconCommand,
     ) -> Result<()> {
-        command.predict_u16(self.backend, &mut self.workspace)
+        T::predict_intrabc_block(self.backend, &mut self.workspace, command)
     }
 
     /// Adds the inter residual of `blocks` with their `levels` at `qindex` to
@@ -218,7 +212,7 @@ impl TileSamples<CodedSample> {
         use_ddt: bool,
     ) -> Result<()> {
         let bit_depth = self.info().bit_depth();
-        add_inter_residual_u16(
+        T::add_inter_residual(
             self.backend,
             &mut CurrentFrameSurface::Frame(&mut self.workspace),
             &InterResidual::new(0..blocks.len()),

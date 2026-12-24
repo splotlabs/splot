@@ -73,6 +73,8 @@ pub(crate) struct FastMdInputs<'a> {
     /// frame of a mini-GOP with more than one frame. That whole mini-GOP
     /// predicts from it, so level 2 also searches its second past reference.
     pub(crate) far_references: bool,
+    /// Whether the frame codes `allow_bawp`.
+    pub(crate) bawp: bool,
 }
 
 /// Resolves the superblock quantizer target and lambda from `sb_quant` and
@@ -1191,6 +1193,18 @@ fn choose_inter_leaf(
                 consider(&mut best, satd, bits + type_bits, vectors, choice);
             }
         }
+    }
+
+    if is_base
+        && inputs.bawp
+        && let Some((cost, dist, bits, choice)) = best
+        && let Some(InterPrediction::Single(modes)) = choice.inter
+        && dist > 16 * area
+        && codable(syntax.bawp_reads(leaf, modes).map_err(Into::into))?.unwrap_or(false)
+        && let Some((pred, satd)) = staged::bawp_satd(syntax, leaf, modes, None)?
+    {
+        let vectors = (cost - dist) / rate_scale - motion.bits_cost(Bits::whole(bits));
+        consider(&mut best, satd, bits + 1, vectors, LeafChoice::inter(pred));
     }
 
     let ibc_thresh = area.saturating_mul(if screen_tools {

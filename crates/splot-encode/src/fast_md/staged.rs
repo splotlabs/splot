@@ -235,6 +235,24 @@ fn price_inter_bits(
     })
 }
 
+/// `modes` with a BAWP scale, and its luma SATD; `None` where the template
+/// leaves the reference. `leaf` reads `use_bawp`.
+pub(super) fn bawp_satd(
+    syntax: &mut IntraTileSyntax,
+    leaf: &LeafBlock,
+    modes: InterModes,
+    explicit_scale: Option<bool>,
+) -> crate::tile_writer::Result<Option<(InterPrediction, u64)>> {
+    let pred = InterPrediction::Single(InterModes {
+        bawp: Some(Bawp {
+            explicit_scale,
+            chroma: leaf.has_chroma(),
+        }),
+        ..modes
+    });
+    Ok(luma_prediction_satd(syntax, leaf, pred)?.map(|satd| (pred, satd)))
+}
+
 #[allow(clippy::too_many_arguments, reason = "borrows the state in parts")]
 #[inline(never)]
 fn inter_shortlist(
@@ -508,7 +526,7 @@ fn inter_shortlist(
                 )?;
             }
         }
-        if inputs.preset.bawp
+        if inputs.bawp
             && codable(syntax.bawp_reads(leaf, modes).map_err(Into::into))?.unwrap_or(false)
         {
             let scales: &[Option<bool>] = if fast_me == 0 {
@@ -517,19 +535,7 @@ fn inter_shortlist(
                 &[None]
             };
             for &explicit_scale in scales {
-                let cand_modes = InterModes {
-                    bawp: Some(Bawp {
-                        explicit_scale,
-                        chroma: leaf.has_chroma(),
-                    }),
-                    ..modes
-                };
-                let fits = syntax.bawp_fits(leaf, cand_modes);
-                if !codable(fits.map_err(Into::into))?.unwrap_or(false) {
-                    continue;
-                }
-                let pred = InterPrediction::Single(cand_modes);
-                if let Some(satd) = luma_prediction_satd(syntax, leaf, pred)? {
+                if let Some((pred, satd)) = bawp_satd(syntax, leaf, modes, explicit_scale)? {
                     Slots::push_inter(
                         &mut slots.best_new,
                         Some(&mut slots.second_new),
