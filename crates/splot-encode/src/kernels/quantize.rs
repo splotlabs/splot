@@ -28,8 +28,8 @@
 //! at least `ceil((limit * D - 4) / q2)`. Larger inputs also reach the cap.
 
 use fearless_simd::{
-    Bytes as _, Select as _, Simd, SimdBase as _, SimdCvtFloat as _, SimdCvtTruncate as _,
-    SimdInt as _, SimdIntWiden as _, SimdMask as _, f32x8, i32x8, u32x8, u64x4,
+    Select as _, Simd, SimdBase as _, SimdCvtFloat as _, SimdCvtTruncate as _, SimdInt as _,
+    SimdIntWiden as _, SimdMask as _, f32x8, i32x8, i64x4,
 };
 
 use splot_recon::{BitDepth, qm_weighted_quantizer};
@@ -78,6 +78,11 @@ impl Step {
     /// `r(l)` with the positive `Clip3` bound.
     fn recon(self, level: u32) -> u32 {
         self.raw(level).min(self.limit)
+    }
+
+    /// [`StepLanes::zero_below`].
+    fn zero_below(self, rounding_q8: u32) -> i32 {
+        ((256 - rounding_q8) * self.recon(1)).div_ceil(256) as i32
     }
 }
 
@@ -282,54 +287,59 @@ pub(super) fn quantize_error_scalar(
     Ok((nonzero, error))
 }
 
-/// Per-lane [`Step`] fields.
+/// Per-lane [`Step`] fields. All values and their products are below `2^31`.
+#[derive(Clone, Copy)]
 struct StepLanes<S: Simd> {
-    q2: u32x8<S>,
-    denom_shift: u32x8<S>,
-    max_level: u32x8<S>,
-    limit: u32x8<S>,
+    q2: i32x8<S>,
+    max_level: i32x8<S>,
     reciprocal: f32x8<S>,
     /// `ceil((256 - rounding) * r(1) / 256)`: a magnitude below it is below
     /// `r(1)` and does not round up, so it quantizes to level 0.
-    zero_below: u32x8<S>,
+    zero_below: i32x8<S>,
 }
 
 const LANES: usize = 8;
+
+/// The values that all steps of a [`Quantizer`] share.
+struct Shared<S: Simd> {
+    /// `log2(8 * dqDenom)`.
+    shift: i32x8<S>,
+    /// The positive `Clip3` bound.
+    limit: i32x8<S>,
+    /// `256 - rounding`.
+    threshold: i32x8<S>,
+}
 
 impl<S: Simd> StepLanes<S> {
     /// Lane `i` takes `step(i)`.
     fn new(simd: S, step: impl Fn(usize) -> Step, rounding_q8: u32) -> Self {
         let steps: [Step; LANES] = core::array::from_fn(step);
-        let pick = |f: fn(Step) -> u32| u32x8::from_fn(simd, |i| f(steps[i]));
         Self {
-            q2: pick(|s| s.q2),
-            denom_shift: pick(|s| s.denom_shift),
-            max_level: pick(|s| s.max_level),
-            limit: pick(|s| s.limit),
-            zero_below: u32x8::from_fn(simd, |i| {
-                ((256 - rounding_q8) * steps[i].recon(1)).div_ceil(256)
-            }),
+            q2: i32x8::from_fn(simd, |i| steps[i].q2 as i32),
+            max_level: i32x8::from_fn(simd, |i| steps[i].max_level as i32),
             reciprocal: f32x8::from_fn(simd, |i| steps[i].reciprocal),
+            zero_below: i32x8::from_fn(simd, |i| steps[i].zero_below(rounding_q8)),
+        }
+    }
+
+    /// `self` with the first lane of `dc`.
+    fn with_first(self, dc: Self) -> Self {
+        let first = i32x8::load_array(self.q2.simd, [0, 1, 1, 1, 1, 1, 1, 1]).simd_eq(0);
+        Self {
+            q2: first.select(dc.q2, self.q2),
+            max_level: first.select(dc.max_level, self.max_level),
+            reciprocal: first.select(dc.reciprocal, self.reciprocal),
+            zero_below: first.select(dc.zero_below, self.zero_below),
         }
     }
 
     fn splat(simd: S, step: Step, rounding_q8: u32) -> Self {
         Self {
-            q2: u32x8::splat(simd, step.q2),
-            denom_shift: u32x8::splat(simd, step.denom_shift),
-            max_level: u32x8::splat(simd, step.max_level),
-            limit: u32x8::splat(simd, step.limit),
-            zero_below: u32x8::splat(simd, ((256 - rounding_q8) * step.recon(1)).div_ceil(256)),
+            q2: i32x8::splat(simd, step.q2 as i32),
+            max_level: i32x8::splat(simd, step.max_level as i32),
             reciprocal: f32x8::splat(simd, step.reciprocal),
+            zero_below: i32x8::splat(simd, step.zero_below(rounding_q8)),
         }
-    }
-
-    fn raw(&self, level: u32x8<S>) -> u32x8<S> {
-        ((level * self.q2 + 4) >> 3) >> self.denom_shift
-    }
-
-    fn recon(&self, level: u32x8<S>) -> u32x8<S> {
-        self.raw(level).min(self.limit)
     }
 }
 
@@ -392,31 +402,6 @@ pub(crate) fn limited_energy(coeffs: &[i32], limit: f32) -> [f32; 2] {
     })
 }
 
-/// `(|c| - |dq|)²` of eight lanes, summed into `acc`.
-#[inline]
-fn add_error<S: Simd>(acc: &mut u64x4<S>, c: i32x8<S>, dq: i32x8<S>) {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(t) = c.simd.level().as_avx2() {
-        use core::arch::x86_64::*;
-        use fearless_simd::SimdInto;
-        fearless_simd::kernel!(
-            /// Reconstruction preserves the sign, so squaring the signed difference is exact.
-            #[inline]
-            fn error_pairs(_t: Avx2, e: __m256i) -> __m256i {
-                let odd = _mm256_shuffle_epi32::<0xf5>(e);
-                _mm256_add_epi64(_mm256_mul_epi32(e, e), _mm256_mul_epi32(odd, odd))
-            }
-        );
-        let pairs: u64x4<S> = error_pairs(t, (c - dq).into()).simd_into(c.simd);
-        *acc += pairs;
-        return;
-    }
-    let (a, b) = (c.unsigned_abs(), dq.unsigned_abs());
-    let e = a.max(b) - a.min(b);
-    let (lo, hi) = e.widening_mul(e);
-    *acc = *acc + lo + hi;
-}
-
 #[inline]
 fn quantize_kernel<S: Simd, const ERROR: bool, const DEQUANT: bool>(
     simd: S,
@@ -425,190 +410,104 @@ fn quantize_kernel<S: Simd, const ERROR: bool, const DEQUANT: bool>(
     levels: &mut [i32],
     dequant: &mut [i32],
 ) -> (usize, u64) {
-    let (c_chunks, c_tail) = coeffs.as_chunks::<LANES>();
-    let (l_chunks, l_tail) = levels.as_chunks_mut::<LANES>();
-    let (d_chunks, d_tail) = if DEQUANT {
-        dequant.as_chunks_mut::<LANES>()
-    } else {
-        (&mut [][..], &mut [][..])
-    };
     let rounding = quantizer.rounding_q8;
-    let unweighted = quantizer.weighted.is_none().then(|| {
-        (
-            StepLanes::new(simd, |i| quantizer.step(i), rounding),
-            StepLanes::splat(simd, quantizer.ac, rounding),
-        )
-    });
-    let weighted =
+    let shared = Shared {
+        shift: i32x8::splat(simd, quantizer.ac.denom_shift as i32 + 3),
+        limit: i32x8::splat(simd, quantizer.bound as i32 - 1),
+        threshold: i32x8::splat(simd, 256 - rounding as i32),
+    };
+    let steps_at =
         |chunk: usize| StepLanes::new(simd, |i| quantizer.step(LANES * chunk + i), rounding);
-    let mut lanes;
-    let mut count = 0;
-    let zero = i32x8::splat(simd, 0);
-    let mut error = u64x4::splat(simd, 0);
+    let rest = StepLanes::splat(simd, quantizer.ac, rounding);
+    let mut steps = if quantizer.weighted.is_some() {
+        steps_at(0)
+    } else {
+        rest.with_first(StepLanes::splat(simd, quantizer.dc, rounding))
+    };
+    let limit = shared.limit;
+    let mut nonzero = i32x8::splat(simd, 0);
+    let mut error = i64x4::splat(simd, 0);
+    let mut quantize = {
+        #[inline(always)]
+        |steps: &StepLanes<S>,
+         c: &[i32; LANES],
+         l: &mut [i32; LANES],
+         d: Option<&mut [i32; LANES]>| {
+            let c = i32x8::load_array_ref(simd, c);
+            let a = c.unsigned_abs().min(limit.cast_unsigned()).cast_signed();
+            let sign = c >> 31;
+            let (mut level, mut dq) = (i32x8::splat(simd, 0), i32x8::splat(simd, 0));
+            if !a.simd_lt(steps.zero_below).all_true() {
+                level = magnitudes(&shared, steps, a);
+                nonzero += level.min(1);
+                if DEQUANT {
+                    // The bound of a negative value is one higher.
+                    dq = ((level * steps.q2 + 4) >> shared.shift).min(limit - sign);
+                    dq = (dq ^ sign) - sign;
+                }
+                level = (level ^ sign) - sign;
+            }
+            level.store_array(l);
+            if let Some(d) = d {
+                dq.store_array(d);
+            }
+            if ERROR {
+                // The two values have one sign, so the difference does not overflow.
+                let e = c - dq;
+                let (lo, hi) = e.widening_mul(e);
+                error += lo + hi;
+            }
+        }
+    };
+    let (c_chunks, c_tail) = coeffs.as_chunks();
+    let (l_chunks, l_tail) = levels.as_chunks_mut();
+    let (d_chunks, d_tail) = dequant.as_chunks_mut();
+    let advance = |steps: &mut StepLanes<S>, chunk: usize| {
+        if chunk > 0 {
+            *steps = if quantizer.weighted.is_some() {
+                steps_at(chunk)
+            } else {
+                rest
+            };
+        }
+    };
     for (i, (c, l)) in c_chunks.iter().zip(l_chunks).enumerate() {
-        let steps = match &unweighted {
-            Some((first, _)) if i == 0 => first,
-            Some((_, rest)) => rest,
-            None => {
-                lanes = weighted(i);
-                &lanes
-            }
-        };
-        let c = i32x8::load_array_ref(simd, c);
-        if ERROR && c.simd_eq(0).all_true() {
-            *l = [0; LANES];
-            if DEQUANT {
-                d_chunks[i] = [0; LANES];
-            }
-            continue;
-        }
-        if c.unsigned_abs().simd_lt(steps.zero_below).all_true() {
-            *l = [0; LANES];
-            if DEQUANT {
-                d_chunks[i] = [0; LANES];
-            }
-            if ERROR {
-                add_error(&mut error, c, zero);
-            }
-            continue;
-        }
-        if DEQUANT {
-            let (level, dq) = quantize_lanes(quantizer, steps, c);
-            if ERROR {
-                add_error(&mut error, c, dq);
-            }
-            count += level.simd_ne(0).to_bitmask().count_ones() as usize;
-            level.store_slice(l);
-            dq.store_slice(&mut d_chunks[i]);
-        } else {
-            let level = quantize_levels_lanes(quantizer, steps, c);
-            count += level.simd_ne(0).to_bitmask().count_ones() as usize;
-            level.store_slice(l);
-        }
+        advance(&mut steps, i);
+        quantize(&steps, c, l, DEQUANT.then(|| &mut d_chunks[i]));
     }
     let n = c_tail.len();
     if n > 0 {
-        let steps = match &unweighted {
-            Some((first, _)) if c_chunks.is_empty() => first,
-            Some((_, rest)) => rest,
-            None => {
-                lanes = weighted(c_chunks.len());
-                &lanes
-            }
-        };
-        let mut c = [0; LANES];
+        advance(&mut steps, c_chunks.len());
+        let (mut c, mut l, mut d) = ([0; LANES], [0; LANES], [0; LANES]);
         c[..n].copy_from_slice(c_tail);
-        let c = i32x8::load_array_ref(simd, &c);
-        if DEQUANT {
-            let (level, dq) = quantize_lanes(quantizer, steps, c);
-            if ERROR {
-                add_error(&mut error, c, dq);
-            }
-            count += level.simd_ne(0).to_bitmask().count_ones() as usize;
-            let (mut l, mut d) = ([0; LANES], [0; LANES]);
-            level.store_slice(&mut l);
-            dq.store_slice(&mut d);
-            l_tail.copy_from_slice(&l[..n]);
-            d_tail.copy_from_slice(&d[..n]);
-        } else {
-            let level = quantize_levels_lanes(quantizer, steps, c);
-            count += level.simd_ne(0).to_bitmask().count_ones() as usize;
-            let mut l = [0; LANES];
-            level.store_slice(&mut l);
-            l_tail.copy_from_slice(&l[..n]);
-        }
+        quantize(&steps, &c, &mut l, Some(&mut d));
+        l_tail.copy_from_slice(&l[..n]);
+        d_tail.copy_from_slice(&d[..d_tail.len()]);
     }
-    (count, error.reduce_sum())
+    (
+        nonzero.reduce_sum() as usize,
+        error.reduce_sum().cast_unsigned(),
+    )
 }
 
-#[expect(
-    clippy::inline_always,
-    reason = "hot path of deadzone level-only quantization"
-)]
-#[inline(always)]
-fn quantize_levels_lanes<S: Simd>(
-    quantizer: &Quantizer,
-    steps: &StepLanes<S>,
-    c: i32x8<S>,
-) -> i32x8<S> {
-    let a = c.unsigned_abs();
-    let estimate =
-        u32x8::truncate_from(f32x8::float_from(a) * steps.reciprocal).min(steps.max_level);
-    let candidate = (estimate + 1).min(steps.max_level);
-    let r_est = steps.recon(estimate);
-    let r_cand = steps.recon(candidate);
-    let use_cand = r_cand.simd_le(a);
-    let lo = use_cand.select(candidate, estimate);
-    let r_lo = use_cand.select(r_cand, r_est);
-    let below_max = lo.simd_lt(steps.max_level);
-    let next = (lo + 1).min(steps.max_level);
-    let gap = steps.recon(next) - r_lo;
-    let distance = a.saturating_sub(r_lo).min(gap);
-    let up = below_max & (distance * 256).simd_gt(gap * (256 - quantizer.rounding_q8));
-    let magnitude = (lo + (up.to_vector().bitcast::<u32x8<S>>() & 1)).bitcast::<i32x8<S>>();
-    c.simd_lt(0).select(-magnitude, magnitude)
-}
-
-#[expect(
-    clippy::inline_always,
-    reason = "two callers; out of line it is a call per vector"
-)]
-#[inline(always)]
-fn quantize_lanes<S: Simd>(
-    quantizer: &Quantizer,
-    steps: &StepLanes<S>,
-    c: i32x8<S>,
-) -> (i32x8<S>, i32x8<S>) {
-    let a = c.unsigned_abs();
-    let estimate =
-        u32x8::truncate_from(f32x8::float_from(a) * steps.reciprocal).min(steps.max_level);
-    let candidate = (estimate + 1).min(steps.max_level);
-    let r_est = steps.recon(estimate);
-    let r_cand = steps.recon(candidate);
-    let use_cand = r_cand.simd_le(a);
-    let lo = use_cand.select(candidate, estimate);
-    let r_lo = use_cand.select(r_cand, r_est);
-    let below_max = lo.simd_lt(steps.max_level);
-    let next = (lo + 1).min(steps.max_level);
-    let gap = steps.recon(next) - r_lo;
-    let distance = a.saturating_sub(r_lo).min(gap);
-    let up = below_max & (distance * 256).simd_gt(gap * (256 - quantizer.rounding_q8));
-    let magnitude = lo + (up.to_vector().bitcast::<u32x8<S>>() & 1);
-    let r = steps.raw(magnitude);
-    #[cfg(target_arch = "x86_64")]
-    if let Some(t) = c.simd.level().as_avx2() {
-        use core::arch::x86_64::*;
-        use fearless_simd::SimdInto;
-        fearless_simd::kernel!(
-            /// A negative coefficient admits one extra unit of magnitude at the signed clip limit.
-            #[inline]
-            fn signed_levels(
-                _t: Avx2,
-                c: __m256i,
-                magnitude: __m256i,
-                raw: __m256i,
-                limit: u32,
-            ) -> (__m256i, __m256i) {
-                let hi =
-                    _mm256_sub_epi32(_mm256_set1_epi32(limit as i32), _mm256_srai_epi32::<31>(c));
-                (
-                    _mm256_sign_epi32(magnitude, c),
-                    _mm256_sign_epi32(_mm256_min_epu32(raw, hi), c),
-                )
-            }
-        );
-        let (level, dq) =
-            signed_levels(t, c.into(), magnitude.into(), r.into(), quantizer.bound - 1);
-        return (level.simd_into(c.simd), dq.simd_into(c.simd));
-    }
-    let negative = c.simd_lt(0);
-    let magnitude = magnitude.bitcast::<i32x8<S>>();
-    let level = negative.select(-magnitude, magnitude);
-    let dq = negative.select(
-        -r.min(quantizer.bound).bitcast::<i32x8<S>>(),
-        r.min(quantizer.bound - 1).bitcast::<i32x8<S>>(),
-    );
-    (level, dq)
+/// The level magnitudes of values with the magnitudes `a <= limit`.
+///
+/// One level more adds `q2` to the product, so one multiplication gives the
+/// reconstructions of three levels. The estimate is not above the largest level
+/// whose reconstruction fits `a`, and at most one below it. At the largest level
+/// the next reconstruction is the same, so no value rounds up from it.
+#[inline]
+fn magnitudes<S: Simd>(shared: &Shared<S>, steps: &StepLanes<S>, a: i32x8<S>) -> i32x8<S> {
+    let estimate = i32x8::truncate_from(f32x8::float_from(a) * steps.reciprocal);
+    let product = estimate * steps.q2 + 4;
+    let r0 = product >> shared.shift;
+    let r1 = ((product + steps.q2) >> shared.shift).min(shared.limit);
+    let r2 = ((product + steps.q2 + steps.q2) >> shared.shift).min(shared.limit);
+    let stay = r1.simd_gt(a);
+    let (r, next) = (stay.select(r0, r1), stay.select(r1, r2));
+    let level = (estimate + 1 + stay.to_vector()).min(steps.max_level);
+    let up = ((a - r) << 8).simd_gt((next - r) * shared.threshold);
+    level - up.to_vector()
 }
 
 #[cfg(test)]
