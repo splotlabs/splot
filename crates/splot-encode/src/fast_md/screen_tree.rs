@@ -335,7 +335,8 @@ mod tests {
             .unwrap();
         let mut writer =
             KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
-        let padded = PaddedSource::new(&source, config.chroma, WIDTH + SIDE, 2 * SIDE);
+        let padded = PaddedSource::for_tile(&source, config.chroma, writer.syntax());
+        writer.syntax_mut().samples.set_source(padded.clone());
         let lambda = Lambda::from_qindex(100, config.bit_depth).unwrap();
         let mut residual =
             SourceResidualCoder::new(&padded, 100, config.bit_depth, presets.0, lambda);
