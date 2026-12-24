@@ -1100,6 +1100,7 @@ impl IntraFrameCoder {
                     .flatten()
                     .all(|(display, reference)| display.abs_diff(reference) > 1)
             }),
+            bawp: core.inter_tail.as_ref().is_some_and(|tail| tail.allow_bawp),
         };
         let wavefront = self.preset.wavefront
             && !single_pass
