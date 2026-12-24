@@ -99,8 +99,9 @@ impl IntraTileSyntax {
     /// # Errors
     /// Returns the errors of `symbol`, [`EncoderSyntaxError::Unsupported`] for
     /// a `width` that is not a power of two or does not divide the length of
-    /// `levels`, an `eob` past the scan or a zero level at `eob - 1`, and [`EncoderSyntaxError::Rule`] for a CDF table
-    /// defect or a position outside `grid`.
+    /// `levels`, an `eob` past the scan, a zero level at `eob - 1` or a level
+    /// of `MAX_QUANT_MAGNITUDE` or more, and [`EncoderSyntaxError::Rule`] for a
+    /// CDF table defect or a position outside `grid`.
     #[inline]
     pub fn code_coeff_levels<E: From<EncoderSyntaxError>>(
         &mut self,
@@ -109,8 +110,10 @@ impl IntraTileSyntax {
         (levels, width, eob): (&[i32], usize, usize),
         symbol: impl FnMut(&mut [u16], usize) -> Result<(), E>,
     ) -> Result<(), E> {
-        let _ = self.code_coeff_levels_with::<E>(tx, grid, (levels, width, eob), FnWalk(symbol))?;
-        Ok(())
+        match self.code_coeff_levels_with::<E>(tx, grid, (levels, width, eob), FnWalk(symbol))? {
+            None => Ok(()),
+            Some(_) => Err(EncoderSyntaxError::Unsupported("coefficient level").into()),
+        }
     }
 
     /// Sends `tx`'s level-pass symbols directly to `symbols`, checking

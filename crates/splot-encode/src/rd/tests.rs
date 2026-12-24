@@ -696,6 +696,13 @@ fn the_level_walk_matches_the_per_position_walk() {
             .is_err(),
         "a width that does not divide the levels"
     );
+    let huge = vec![i32::MAX; levels.len()];
+    assert!(
+        syntax
+            .code_coeff_levels(&planned, &mut grid, (&huge, width, 1), ignore)
+            .is_err(),
+        "a level out of range"
+    );
 }
 
 #[test]
