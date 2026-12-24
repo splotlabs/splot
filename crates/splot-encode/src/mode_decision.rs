@@ -122,6 +122,12 @@ thread_local! {
 /// The compound shortlist prices the syntax of this many times as many of
 /// its lowest-SATD candidates as it keeps.
 const PRICED_COMPOUND_SHARE: usize = 2;
+/// A deadzone trial codes the residual of an IntraBC copy with `DCT_DCT`. A
+/// palette or an FSC leaf does not have this loss on text. When one wins, the
+/// full trials decide if the best copy costs at most this many times the
+/// winner. On two screen clips the other copies are 34 to 49% of the samples
+/// and 5 to 8% of the gain.
+const COPY_TRIAL_RATIO: u128 = 3;
 /// One luma sample in `1/8` units.
 const FULL_PEL: i32 = 8;
 /// Luma planes, chroma planes, and all planes of a leaf trial.
@@ -385,17 +391,35 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         } else {
             candidates
         };
-        let candidate = self.preset.full_trials.at(self.coder.context) == 0;
-        let mut best: Option<(u128, LeafChoice)> = None;
-        let traced = self.coder.trace.as_ref().map_or(0, SearchTrace::len);
-        let mut winner = 0;
-        for (index, choice) in candidates.into_iter().enumerate() {
-            let j = self.staged_trial_cost(leaf, choice, planes.clone(), start, candidate)?;
-            if best.is_none_or(|(best_j, _)| j < best_j) {
-                best = Some((j, choice));
-                winner = index;
+        let mut candidate = self.preset.full_trials.at(self.coder.context) == 0;
+        let (best, traced, winner) = loop {
+            let mut best: Option<(u128, LeafChoice)> = None;
+            let mut copy = u128::MAX;
+            let traced = self.coder.trace.as_ref().map_or(0, SearchTrace::len);
+            let mut winner = 0;
+            for (index, &choice) in candidates.iter().enumerate() {
+                let j = self.staged_trial_cost(leaf, choice, planes.clone(), start, candidate)?;
+                if choice.intrabc.is_some() {
+                    copy = copy.min(j);
+                }
+                if best.is_none_or(|(best_j, _)| j < best_j) {
+                    best = Some((j, choice));
+                    winner = index;
+                }
             }
-        }
+            let copy_can_win = best.is_some_and(|(j, choice)| {
+                (choice.modes.palette.is_some() || choice.modes.fsc)
+                    && copy <= j.saturating_mul(COPY_TRIAL_RATIO)
+            });
+            if !candidate || !copy_can_win {
+                break (best, traced, winner);
+            }
+            candidate = false;
+            if let Some(trace) = &mut self.coder.trace {
+                let outcomes = (ModeOutcome::Advanced, ModeOutcome::Pruned);
+                trace.settle(traced, 0..candidates.len(), outcomes);
+            }
+        };
         if let Some(trace) = &mut self.coder.trace {
             let outcomes = (ModeOutcome::Selected, ModeOutcome::Rejected);
             trace.settle(traced, [winner], outcomes);
