@@ -825,7 +825,7 @@ fn denoise_residual_fit_matches_source_noise_and_rejects_clean_texture() {
         );
         let grained = apply_film_grain(&df, model, 0x1357).unwrap();
         let [y, _, _] = crate::frame::visible_planes(&grained);
-        y
+        y.into_iter().map(ReconSample::to_u16).collect()
     }
 
     let modes = GrainModes::default();
