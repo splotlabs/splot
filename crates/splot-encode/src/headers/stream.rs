@@ -358,9 +358,9 @@ pub struct EncoderToolFlags {
     /// `seq_frame_motion_modes_present_flag` (§ 5.4.6): every inter frame
     /// enables inter-intra blocks (§ 5.20.7.15).
     pub interintra: bool,
-    /// `enable_bawp` (§ 5.4.6): every inter frame codes `allow_bawp = 1`, so
-    /// single-reference blocks may code block adaptive weighted prediction
-    /// (§ 5.20.7.6, § 7.13.3.25).
+    /// `enable_bawp` (§ 5.4.6): the single-reference blocks of an inter frame
+    /// with [`KeyFrameTxParams::allow_bawp`] may code block adaptive weighted
+    /// prediction (§ 5.20.7.6, § 7.13.3.25).
     pub bawp: bool,
     /// `seq_cropping_window_present_flag` with these offsets in luma samples
     /// of the maximum frame (§ 5.4.1); the decoder outputs the
@@ -515,6 +515,9 @@ pub struct KeyFrameTxParams {
     /// `PRIMARY_REF_CHOOSE`, so the decoder derives `primary_ref_frame`; a
     /// key frame ignores it.
     pub choose_primary_ref_frame: bool,
+    /// `allow_bawp` (§ 5.18.2) of an inter frame whose sequence enables BAWP;
+    /// a key frame ignores it.
+    pub allow_bawp: bool,
     /// `long_term_id_plus_1` of a key frame (§ 5.18.2), below
     /// `1 << long_term_frame_id_bits`; `0` gives it no long-term id.
     pub long_term_id_plus_1: u32,
@@ -558,6 +561,7 @@ impl Default for KeyFrameTxParams {
             disable_cdf_update: false,
             disable_cross_frame_cdf_init: false,
             choose_primary_ref_frame: false,
+            allow_bawp: true,
             long_term_id_plus_1: 0,
             qm_level: None,
             segment_qm: None,

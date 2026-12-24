@@ -500,11 +500,12 @@ fn static_content_banks_no_unbounded_credit() {
     }
 }
 
-/// A page of drawn text stands still for 60 frames, then scrolls. VBR stays
-/// under its target. The still page gets a fine qindex, the scroll brings it
+/// A page of drawn text stands still for 60 frames. Then each frame has new
+/// text in seven of its eleven rows, which no motion search finds. VBR stays
+/// under its target. The still page gets a fine qindex, the new text brings it
 /// back in four windows, and then it does not swing.
 #[test]
-fn a_scroll_after_a_still_page_does_not_swing() {
+fn new_text_after_a_still_page_does_not_swing() {
     let mut config = Config::new(192, 128);
     config.preset = Preset::new(10).unwrap();
     config.rate_control = RateControlMode::Vbr { bitrate_kbps: 50 };
@@ -518,7 +519,9 @@ fn a_scroll_after_a_still_page_does_not_swing() {
             let source = frame(&config, index, 0, 0);
             let mut page = source.samples().map(|plane| vec![128; plane.len()]);
             for (at, luma) in page[0].iter_mut().enumerate() {
-                let (x, y) = (at % 192, at / 192 + 20 * index.saturating_sub(60) as usize);
+                let (x, y) = (at % 192, at / 192);
+                let rows = if y < 7 * 12 { 11 } else { 0 };
+                let y = y + 12 * rows * index.saturating_sub(60) as usize;
                 let glyph = ((x / 8 * 37 + y / 12 * 101 + 1) as u32).wrapping_mul(2_654_435_761);
                 let dot = glyph >> (4 + (y % 12 / 2 * 3 + x % 8 / 2 * 2) % 24) & 1;
                 *luma = if y % 12 < 8 && x % 8 < 6 && dot == 1 {
@@ -541,6 +544,41 @@ fn a_scroll_after_a_still_page_does_not_swing() {
         .windows(2)
         .map(|pair| pair[0].saturating_sub(pair[1]));
     assert!(falls.max() <= Some(16), "{qps:?}");
+}
+
+/// The size of a scroll hardly depends on the qindex, and one frame near its
+/// end costs `extra` bits more. The last seven frames do not get coarser if a
+/// still page of `still` frames has paid for that, or if the stream ends within
+/// 2% of its target. Otherwise only the offset of the last four adds 24.
+#[test]
+fn a_late_debt_does_not_spoil_the_last_frames_of_a_scroll() {
+    for (still, extra, rise) in [(60, 14_000, 0), (0, 14_000, 24), (0, 6_000, 0)] {
+        let mut vbr = Vbr::new(50, (30, 1)).unwrap();
+        let count = still + 200;
+        let frame = |index| FramePlanInfo {
+            complexity: if index < still { 5_000 } else { 500_000 },
+            qindex_offset: if index + 4 < count { -24 } else { 0 },
+            is_screen: true,
+            ..plan(index, FrameType::Inter, 0)
+        };
+        let mut qps = Vec::new();
+        for index in 0..count {
+            let window: Vec<_> = (index..count.min(index + 8)).map(frame).collect();
+            vbr.plan_window(&window);
+            let qp = vbr.frame_qp(&window[0]);
+            let bits = if index < still {
+                8
+            } else {
+                1_550 + 2_000 / step(qp, BitDepth::Eight).isqrt()
+            };
+            let extra = if index + 12 == count { extra } else { 0 };
+            vbr.update(&stats(index, qp, bits + extra));
+            qps.push(qp);
+        }
+        let (full, last) = qps.split_at(qps.len() - 7);
+        let limit = full[full.len() - 1] + rise;
+        assert!(last.iter().all(|&qp| qp <= limit), "{qps:?}");
+    }
 }
 
 /// Settings out of range are rejected, and extreme settings, complexities

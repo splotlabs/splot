@@ -91,6 +91,10 @@ impl FrameCoder for SourceRecording {
             .show_existing_frame(slot, order_hint, flags, display_index)
     }
 
+    fn set_steady_frames(&mut self, frames: Vec<u64>) {
+        self.coder.set_steady_frames(frames);
+    }
+
     fn set_block_importance(&mut self, importance: crate::tpl::BlockImportance) {
         self.coder.set_block_importance(importance);
     }

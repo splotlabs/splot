@@ -810,7 +810,7 @@ fn inter_frame_header_bits(
         w.write_flag(params.skip_mode_present)?;
     }
     if seq.inter.enable_bawp {
-        w.write_flag(true)?; // allow_bawp
+        w.write_flag(tx.allow_bawp)?;
     }
     if warp {
         w.write_flag(true)?; // allow_warpmv_mode

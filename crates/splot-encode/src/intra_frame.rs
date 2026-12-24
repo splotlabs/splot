@@ -69,10 +69,10 @@ use crate::tx_choice;
 use crate::user_qm;
 use crate::wavefront;
 
-/// The TCQ trellis multiplier in percent of the RDOQ one: measured best near
-/// 60 on park_joy and paris (100 loses 0.7-1.1% BD-rate), while RDOQ itself
-/// loses at 60.
-const TCQ_LAMBDA_PERCENT: u64 = 60;
+/// The TCQ trellis multiplier in percent of the RDOQ one: at preset 7 on
+/// paris and rush_hour, 60 loses 0.5% BD-rate (mean of four measures) and 100
+/// loses 0.3% in PSNR-Y.
+const TCQ_LAMBDA_PERCENT: u64 = 80;
 /// Quantizer deadzone in Q8 (`128` rounds to nearest).
 pub(crate) const DEADZONE_ROUNDING_Q8: u32 = 96;
 
@@ -113,6 +113,8 @@ pub(crate) struct IntraFrameCoder {
     global_models: crate::global_motion::GlobalModels,
     /// The lookahead's open-loop motion of the frames of the current window.
     open_loop: crate::lookahead::OpenLoopMotion,
+    /// The frames of the current window that code `allow_bawp = 0`.
+    steady_frames: Vec<u64>,
     /// The block importances of the next frames to code.
     importance: tpl::BlockImportance,
     /// Show-existing frames output so far, which seed their film grain.
@@ -353,6 +355,7 @@ impl IntraFrameCoder {
             importance: tpl::BlockImportance::default(),
             global_models: crate::global_motion::GlobalModels::new(),
             open_loop: crate::lookahead::OpenLoopMotion::new(),
+            steady_frames: Vec::new(),
             shown_existing: 0,
             grain: grain::GrainSession::new(config),
             user_qm,
@@ -454,6 +457,10 @@ impl FrameCoder for IntraFrameCoder {
 
     fn set_open_loop_motion(&mut self, motion: crate::lookahead::OpenLoopMotion) {
         self.open_loop = motion;
+    }
+
+    fn set_steady_frames(&mut self, frames: Vec<u64>) {
+        self.steady_frames = frames;
     }
 
     fn pool(&self) -> Option<WorkerPool> {
@@ -821,6 +828,7 @@ impl IntraFrameCoder {
         tools.0.disable_cdf_update = self.preset.disable_cdf_update;
         tools.0.disable_cross_frame_cdf_init = self.preset.primary_default_cdfs;
         tools.0.choose_primary_ref_frame = self.preset.primary_ref_choose;
+        tools.0.allow_bawp = !self.steady_frames.contains(&plan.display_index);
         let user_qm = self.user_qm.as_ref();
         let frame_qm = user_qm::frame_qm_level(user_qm, &self.preset, qindex, self.bit_depth);
         tools.0.qm_level = frame_qm;
