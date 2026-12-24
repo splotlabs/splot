@@ -10,7 +10,10 @@ use super::{
     BitDepth, BlockDims, EncoderKernels as _, Fixture, KernelSource, ReconSample, ScalarKernels,
     WideProducts,
 };
-use super::{MASK_LENGTHS, black_box, build_backend, bytes, cctx, compound, distortion, kernels};
+use super::{
+    MASK_LENGTHS, bilinear, black_box, build_backend, bytes, cctx, compound, distortion, kernels,
+    motion,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Boundary {
@@ -278,6 +281,8 @@ pub(super) fn register(depth: BitDepth) {
 
 fn sample_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T]) {
     distortion_cases(depth, source, prediction);
+    block8_cases(depth, source, prediction);
+    bilinear_cases(depth, source, prediction);
     diff_masks(depth, source, prediction);
 }
 
@@ -289,12 +294,81 @@ fn sample_words<'a, T: ReconSample>(
     samples.flat_map(|x| x.to_u16().to_le_bytes())
 }
 
+/// The 8x8 kernels that a search calls without the kernel table.
+fn block8_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T]) {
+    let (dims, stride) = (BlockDims::SQUARE_8, 77);
+    let (src, pred) = (&source[..7 * stride + 8], &prediction[..7 * stride + 10]);
+    let workload = |name, op, offsets| {
+        Workload::new(
+            depth,
+            name,
+            op,
+            format_args!(
+                r#""shape":[8,8],"strides":[{stride},{stride}],"sample_bytes":{},"offsets":{offsets},"seeds":[1,7]"#,
+                size_of::<T>()
+            ),
+            || fingerprint(sample_words(src, pred)),
+        )
+    };
+    workload("sad8x8/3-offsets", "sad8x8", "[0,1,2]").entry(
+        "encoder-sad8x8",
+        || (),
+        |()| [0, 1, 2].map(|x| ScalarKernels.sad(src, stride, &pred[x..], stride, dims)),
+        |()| {
+            motion::sad8x8(
+                (black_box(src), stride),
+                (black_box(pred), stride),
+                [0, 1, 2],
+            )
+        },
+    );
+    workload("satd8x8", "satd8x8", "[0]").entry(
+        "encoder-satd8x8",
+        || (),
+        |()| ScalarKernels.satd(src, stride, pred, stride, dims),
+        |()| distortion::satd8x8((black_box(src), stride), (black_box(pred), stride)),
+    );
+}
+
+fn bilinear_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T]) {
+    for side in [4, 8, 16, 32, 64] {
+        let (dims, stride) = (BlockDims::new(side, side).unwrap(), side + 21);
+        let src = &source[..(side - 1) * stride + side];
+        let pred = &prediction[..=side * stride + side];
+        for frac in [(4, 0), (3, 0), (0, 3), (4, 4), (3, 5)] {
+            let (xf, yf) = frac;
+            Workload::new(
+                depth,
+                &format!("bilinear_sad/{side}/{xf}-{yf}"),
+                "bilinear-sad",
+                format_args!(
+                    r#""shape":[{side},{side}],"strides":[{stride},{stride}],"sample_bytes":{},"phase":[{xf},{yf}],"pixels_per_call":{},"seeds":[1,7]"#,
+                    size_of::<T>(),
+                    side * side
+                ),
+                || fingerprint(sample_words(src, pred)),
+            )
+            .entry(
+                "encoder-bilinear-sad",
+                || (),
+                |()| bilinear::tests::sad_scalar((src, stride), (pred, stride), (side, side), frac, 1),
+                |()| {
+                    let (src, pred) = ((black_box(src), stride), (black_box(pred), stride));
+                    bilinear::fast_bilinear_sad(src, pred, dims, frac, 1)
+                },
+            );
+        }
+    }
+}
+
 fn distortion_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T]) {
     let sample_bytes = size_of::<T>();
     for (name, width, height, stride, offset) in [
         ("4", 4, 4, 9, 0),
         ("8", 8, 8, 13, 0),
+        ("16", 16, 16, 29, 0),
         ("32", 32, 32, 37, 0),
+        ("64", 64, 64, 85, 0),
         ("4x16/padded", 4, 16, 96, 1),
     ] {
         let dims = BlockDims::new(width, height).unwrap();

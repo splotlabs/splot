@@ -14,7 +14,7 @@ use fearless_simd::{
 };
 use splot_recon::ReconSample;
 
-use super::distortion::packs;
+use super::distortion::{packs, products};
 #[cfg(target_arch = "x86_64")]
 use super::pack_top_u8_8;
 use super::{
@@ -102,20 +102,19 @@ fn terms_kernel<S: Simd, T: ReconSample>(
         (p0, dims.width()),
         dims,
         #[inline(always)]
-        |s, p0| {
-            let Some((p1, (de_out, ee_out))) = rest.next() else {
-                return;
-            };
-            let p1 = T::lanes(simd, p1);
-            let (d, e) = ((s - p1).cast_signed(), (p0 - p1).cast_signed());
-            let r = (s - s.max(p0.min(p1)).min(p0.max(p1))).cast_signed();
-            let (de, ee) = (d.widening_mul(e), e.widening_mul(e));
-            sums[0] += d.pairwise_dot_product(d);
-            sums[1] += de.0 + de.1;
-            sums[2] += ee.0 + ee.1;
-            sums[3] += r.pairwise_dot_product(r);
-            de.0.combine(de.1).store_array(de_out);
-            ee.0.combine(ee.1).store_array(ee_out);
+        |pairs| {
+            for (&[s, p0], (p1, (de_out, ee_out))) in pairs.iter().zip(&mut rest) {
+                let p1 = T::lanes(simd, p1);
+                let (d, e) = ((s - p1).cast_signed(), (p0 - p1).cast_signed());
+                let r = (s - s.max(p0.min(p1)).min(p0.max(p1))).cast_signed();
+                let (de, ee) = (d.widening_mul(e), e.widening_mul(e));
+                sums[0] += products(d, d);
+                sums[1] += de.0 + de.1;
+                sums[2] += ee.0 + ee.1;
+                sums[3] += products(r, r);
+                de.0.combine(de.1).store_array(de_out);
+                ee.0.combine(ee.1).store_array(ee_out);
+            }
         },
     );
     sums.map(|sum| {
