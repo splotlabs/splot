@@ -199,6 +199,47 @@ fn column_norms_bound_the_intermediate_range() {
     }
 }
 
+/// The values that [`products`](super::products) takes as 16-bit ones, at the
+/// largest residuals of each shape, type and bit depth.
+#[test]
+fn narrow_products_get_16_bit_values() {
+    for &(log2w, log2h) in &SHAPES {
+        for (row, col) in KINDS
+            .into_iter()
+            .flat_map(|row| KINDS.map(|col| (row, col)))
+        {
+            for bd in [BitDepth::Eight, BitDepth::Ten] {
+                let tx = ForwardTransform2d::new(log2w, log2h, row, col, bd).unwrap();
+                let (w, h) = (tx.coeff_width(), tx.coeff_height());
+                let pairs = tx.residual_len() / (w * h);
+                let residual = ((1i64 << bd.bits()) - 1) * pairs as i64;
+                let weight = |x: usize, k: usize| i64::from(tx.row.raw[x * w + k].abs());
+                let norm = |k| (0..w).map(|x| weight(x, k)).sum::<i64>();
+                let norm = (0..w).map(norm).max().unwrap();
+                let middle = (norm * residual + (1 << tx.row_shift >> 1)) >> tx.row_shift;
+                let largest = |plan: &MatrixPlan, value: i64, n: usize, to: usize| match plan {
+                    MatrixPlan::Diagonal(_) => 0,
+                    MatrixPlan::Symmetric { .. } if n < to => 0,
+                    MatrixPlan::Symmetric { .. } => value * 2 * (n / to) as i64,
+                    MatrixPlan::Dense { .. } if n < to => 0,
+                    MatrixPlan::Dense { .. } => value,
+                };
+                let row_pass = largest(&tx.row.plan, residual, w, 8);
+                let column_pass = largest(&tx.col.plan, middle, h, 16);
+                assert!(
+                    row_pass.max(column_pass) <= i64::from(i16::MAX),
+                    "{log2w}x{log2h} {row:?}/{col:?} {bd:?}: {row_pass} {column_pass}"
+                );
+            }
+        }
+    }
+    for matrix in MATRICES.iter() {
+        let diagonal = matches!(matrix.plan, MatrixPlan::Diagonal(_));
+        let fits = |&weight: &i32| i16::try_from(weight).is_ok();
+        assert!(diagonal || matrix.raw.iter().all(fits));
+    }
+}
+
 #[test]
 fn matrix_classification_detects_diagonal_and_recursive_symmetry() {
     for kind in KINDS {
