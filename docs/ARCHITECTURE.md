@@ -26,7 +26,7 @@ splot-cli ───────┬──> splot-validate ───> splot-parser
 - `splot-validate`: thin multi-diagnostic lint layer over `splot-parser`.
 - `splot-parallel`: sole approved concurrency runtime (`WorkerPool`, `RowScheduler`).
 - `splot-tables`: generated AV2 § 9 tables, dependency-free.
-- `splot-recon`: 64-sample border-padded frame/reference storage, `PlaneSlice` /
+- `splot-recon`: 16-sample border-padded frame/reference storage, `PlaneSlice` /
   `PlaneMut`, SIMD reconstruction and loop-filter kernels, raw/Y4M writers.
 - `splot-decode`: stream/OPS planning, entropy/tile decoding, sentinel-padded
   `MiGrid`, rolling SB-row loop-filter orchestration, and streaming `Decoder`.
@@ -37,14 +37,15 @@ splot-cli ───────┬──> splot-validate ───> splot-parser
 
 ## Encoder
 
-`splot-encode` is a staged pipeline (`SourceFrame`/Y4M -> GOP/reference plan ->
-`RateController` -> frame coding: partition, mode decision, transform/quant,
-tile writer -> temporal unit/IVF):
+Pipeline: `SourceFrame`/Y4M -> GOP/reference plan -> `RateController` -> partition,
+mode decision, transform/quant, tile writer -> temporal unit/IVF.
 
-- Tile and header syntax writers live in `splot-encode`, reusing shared pure
-  CDF/context/MV-resolution helpers from `splot-core` and `splot-decode` and
-  calling `splot-recon` kernels. Tests compare coded frames sample-for-sample
-  against `splot-decode` (and AVM under `SPLOT_AVM_DECODER`).
+- `ByDepth` holds the frame samples: `u8` for 8-bit video, `u16` for 10-bit video.
+  `depth_methods!` selects the type once for each block operation, so partition,
+  mode, rate, and syntax code has no type parameter.
+- Tile and header syntax writers reuse the CDF/context/MV-resolution helpers of
+  `splot-core` and `splot-decode` and the kernels of `splot-recon`. Tests compare
+  coded frames with `splot-decode` (and AVM under `SPLOT_AVM_DECODER`) by sample.
 - RD trial coding runs the tile writer into a rate sink and rolls back via an
   exact snapshot (including append-only records) so no second syntax walk exists.
 - Speed presets are rows of one data table. Hot encoder kernels pair scalar and
@@ -57,10 +58,9 @@ tile writer -> temporal unit/IVF):
 - **Concurrency**: only `splot-parallel` may spawn threads; external thread-pool
   and async crates are banned (`cargo xtask check-concurrency-policy`).
 - **Zero-copy**: algorithms borrow `PlaneSlice`, `PlaneMut`, `FrameRef`, or
-  `FrameMut`; immutable frames share explicitly via `SharedFrame` without
-  implicit `Clone` on storage. Intentional copies carry `splot-copy-ok: <reason>`.
-  `PlaneBuf` is 64-byte aligned with 64-byte stride alignment and 64-sample
-  padded borders (`cargo xtask check-zero-copy-policy`).
+  `FrameMut`; immutable frames share via `SharedFrame`, and storage has no `Clone`.
+  Intentional copies carry `splot-copy-ok: <reason>`. `PlaneBuf` has 64-byte aligned
+  rows and 16-sample padded borders (`cargo xtask check-zero-copy-policy`).
 - **Unsafe and errors**: `unsafe_code = "forbid"` workspace-wide except reviewed
   blocks in `splot-decode`, `splot-parallel`, `splot-recon`, and `splot-capi`.
   Libraries return typed errors without panicking on malformed input; `anyhow`

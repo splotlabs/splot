@@ -100,7 +100,7 @@ fn key_frames_carry_the_content_description() {
             let (types, content) = obus(&frame.temporal_unit);
             let (plain_types, plain_content) = obus(&plain_frame.temporal_unit);
             assert!(plain_content.is_empty());
-            assert_eq!(*frame.recon, *plain_frame.recon);
+            assert!(frame.recon.same_frame(&plain_frame.recon));
             if index % 2 == 1 {
                 assert_eq!(types, plain_types);
                 continue;
@@ -354,7 +354,7 @@ fn key_frames_carry_the_metadata_payloads() {
         let frames = code_stream(&with_payloads(chroma, true), &[3, 4, 5, 6]);
         let plain_frames = code_stream(&with_payloads(chroma, false), &[3, 4, 5, 6]);
         for (index, (frame, plain_frame)) in frames.iter().zip(&plain_frames).enumerate() {
-            assert_eq!(*frame.recon, *plain_frame.recon);
+            assert!(frame.recon.same_frame(&plain_frame.recon));
             let (types, _) = obus(&frame.temporal_unit);
             let (plain_types, _) = obus(&plain_frame.temporal_unit);
             if index % 2 == 1 {

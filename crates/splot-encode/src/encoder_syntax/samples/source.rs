@@ -5,13 +5,42 @@
 
 use splot_recon::ReconSample;
 
-use super::{NO_SOURCE, OUTSIDE, Result, Strided, TileSamples, dims, front, rule};
+use super::{NO_SOURCE, OUTSIDE, Result, Samples, Strided, TileSamples, dims, front, rule};
+use crate::frame::by_depth;
 use crate::kernels::{intra_costs, kernels, moments8x8};
 use crate::motion_search::{MotionSearch, WholeVector};
 use crate::padded_source::PaddedSource;
 
 /// A luma rectangle `(x, y, width, height)`.
 pub(crate) type LumaRect = (usize, usize, usize, usize);
+
+impl Samples {
+    /// The row-major residual of the luma `rect` of the source, sides at most
+    /// 64, in `out`: against a reference of the search at a vector that it can
+    /// read, or else against the best prediction from the source samples around
+    /// `rect`. `false`, and no residual, when that prediction has no error.
+    ///
+    /// # Errors
+    /// Returns an error when the search has another sample type.
+    pub(crate) fn open_loop_residual(
+        &mut self,
+        rect: LumaRect,
+        vector: Option<(&MotionSearch, WholeVector)>,
+        out: &mut [i32],
+    ) -> Result<bool> {
+        let Some((motion, vector)) = vector else {
+            return by_depth!(self, tile => tile.source_residual(rect, out));
+        };
+        let prediction = motion.samples_at(vector, rect).ok_or(OUTSIDE)?;
+        let pair = self.as_ref().zip(prediction);
+        by_depth!(pair.map_err(rule("motion search"))?, (tile, (prediction, stride)) => {
+            let (source, source_stride) = luma(tile.source.as_deref(), rect)?;
+            let size = dims((rect.2, rect.3))?;
+            kernels().residual(source, source_stride, prediction, stride, size, out);
+        });
+        Ok(true)
+    }
+}
 
 impl<T: ReconSample> TileSamples<T> {
     /// The sum and the sum of squares of each 8x8 cell of the luma square
@@ -60,24 +89,11 @@ impl<T: ReconSample> TileSamples<T> {
         Ok(())
     }
 
-    /// The row-major residual of the luma `rect` of the source, sides at most
-    /// 64, in `out`: against a reference of the search at a vector that it can
-    /// read, or else against the best prediction from the source samples around
-    /// `rect`. `false`, and no residual, when that prediction has no error.
-    pub(crate) fn open_loop_residual(
-        &mut self,
-        rect: LumaRect,
-        vector: Option<(&MotionSearch, WholeVector)>,
-        out: &mut [i32],
-    ) -> Result<bool> {
+    /// [`Samples::open_loop_residual`] without a vector.
+    fn source_residual(&mut self, rect: LumaRect, out: &mut [i32]) -> Result<bool> {
         let (source, source_stride) = luma(self.source.as_deref(), rect)?;
         let (_, _, w, h) = rect;
         let size = dims((w, h))?;
-        if let Some((motion, vector)) = vector {
-            let (prediction, stride) = motion.samples_at(vector, rect).ok_or(OUTSIDE)?;
-            kernels().residual(source, source_stride, prediction, stride, size, out);
-            return Ok(true);
-        }
         let (plane, stride, ..) = self.source.as_deref().ok_or(NO_SOURCE)?.luma();
         let mid_sample = 1 << (self.workspace.info().bit_depth().bits() - 1);
         let prediction = front(&mut self.trial, w * h);
@@ -151,19 +167,24 @@ fn predict_from_source<T: ReconSample>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::encoder_syntax::Samples;
     use splot_recon::BitDepth;
 
-    /// Rows that brighten by 8 and columns that brighten by 1: the 8 row sums
-    /// differ by 8 * 16, the 16 column sums by 8, and the column to the left
-    /// is the best prediction.
+    /// Rows that brighten by `step` and columns that brighten by 1: the 8 row
+    /// sums differ by `step * 16`, the 16 column sums by 8, and the column to
+    /// the left is the best prediction.
     #[test]
     fn a_ramp_varies_more_between_its_rows() {
-        let plane: Vec<u16> = (0..64 * 64).map(|i| 8 * (i / 64) + i % 64).collect();
-        let mut tile = TileSamples::with_luma(&plane, 64, BitDepth::Ten);
+        check_ramp(BitDepth::Eight, 3);
+        check_ramp(BitDepth::Ten, 8);
+    }
+
+    fn check_ramp(bit_depth: BitDepth, step: u16) {
+        let plane: Vec<u16> = (0..64 * 64).map(|i| step * (i / 64) + i % 64).collect();
+        let mut tile = Samples::with_luma(&plane, 64, bit_depth);
         let rect = (8, 16, 16, 8);
         let spread = |n: u64, step: u64| n * n * (n * n - 1) / 12 * step * step;
-        let expected = [spread(8, 8 * 16), spread(16, 8)];
+        let expected = [spread(8, u64::from(step) * 16), spread(16, 8)];
         assert_eq!(tile.luma_line_variances(rect).unwrap(), expected);
 
         let mut values = vec![1; 3];
@@ -183,12 +204,17 @@ mod tests {
     /// modes have samples; a block without an error has none.
     #[test]
     fn the_residual_is_the_one_of_the_best_source_prediction() {
+        check_residual(BitDepth::Eight, 1);
+        check_residual(BitDepth::Ten, 5);
+    }
+
+    fn check_residual(bit_depth: BitDepth, step: usize) {
         let mut rng = crate::test_support::Rng::new(5);
-        for steps in [(0, 0), (5, 0), (0, 5), (5, 5)] {
+        for steps in [(0, 0), (step, 0), (0, step), (step, step)] {
             let plane: Vec<u16> = (0..64 * 64)
-                .map(|i| (300 + i % 64 * steps.0 + i / 64 * steps.1) as u16 + rng.below(4) as u16)
+                .map(|i| (100 + i % 64 * steps.0 + i / 64 * steps.1) as u16 + rng.below(4) as u16)
                 .collect();
-            let mut tile = TileSamples::with_luma(&plane, 64, BitDepth::Ten);
+            let mut tile = Samples::with_luma(&plane, 64, bit_depth);
             for (x, y, w, h) in [
                 (0, 0, 16, 16),
                 (0, 8, 4, 16),
@@ -203,7 +229,9 @@ mod tests {
                     .collect();
                 let count = edges.len() as i32;
                 let sum = edges.iter().sum::<i32>() + count / 2;
-                let dc = sum.checked_div(count).unwrap_or(512);
+                let dc = sum
+                    .checked_div(count)
+                    .unwrap_or(1 << (bit_depth.bits() - 1));
                 let residual = |mode: usize| -> Vec<i32> {
                     (0..w * h)
                         .map(|i| (x + i % w, y + i / w))
@@ -223,7 +251,7 @@ mod tests {
                 assert_eq!(out, best.unwrap(), "{steps:?} {rect:?}");
             }
         }
-        let mut flat = TileSamples::with_luma(&[90; 64 * 64], 64, BitDepth::Ten);
+        let mut flat = Samples::with_luma(&[90; 64 * 64], 64, bit_depth);
         let mut out = [0; 128];
         assert!(
             !flat

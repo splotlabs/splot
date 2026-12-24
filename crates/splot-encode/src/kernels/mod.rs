@@ -107,7 +107,6 @@ pub(crate) fn load_as_u32<S: Simd, T: ReconSample>(simd: S, samples: &[T]) -> u3
     lo.combine(hi)
 }
 
-/// The first eight `u16` samples of `samples` in `i32` lanes.
 /// Packs fewer than 16 bytes into the top bytes of two little-endian `u64` words.
 #[expect(
     clippy::inline_always,
@@ -309,7 +308,6 @@ fn load_last_as_u32<S: Simd, T: ReconSample>(simd: S, row: &[T]) -> u32x8<S> {
     lo.combine(hi)
 }
 
-/// Loads the final 8 `u16` values of `row` widened into `i32x8`.
 /// Loads the final 8 `u32` values of `row` in registers (zero-padded below when shorter).
 #[expect(
     clippy::inline_always,
@@ -678,10 +676,10 @@ pub(crate) const fn kernels() -> &'static SimdKernels {
 
 define_encoder_kernels! {
     /// Sum of absolute differences.
-    fn sad<A, B>(
-        src: &[A],
+    fn sad<T>(
+        src: &[T],
         src_stride: usize,
-        pred: &[B],
+        pred: &[T],
         pred_stride: usize,
         dims: BlockDims,
     ) -> u32 => (distortion::sad_scalar, distortion::sad_simd);
@@ -689,33 +687,33 @@ define_encoder_kernels! {
     /// The SADs of `src` against the blocks of `pred` at each of the
     /// `out.len()` horizontal offsets `0, 1, ..` ([`distortion::sad_row_simd`]).
     /// Each row of `pred` holds `out.len() - 1` samples past the block.
-    fn sad_row<A, B>(
-        src: &[A],
+    fn sad_row<T>(
+        src: &[T],
         src_stride: usize,
-        pred: &[B],
+        pred: &[T],
         pred_stride: usize,
         dims: BlockDims,
         out: &mut [u32],
     ) => (distortion::sad_row_scalar, distortion::sad_row_simd);
 
     /// Sum of squared differences.
-    fn sse<A, B>(
-        src: &[A],
+    fn sse<T>(
+        src: &[T],
         src_stride: usize,
-        pred: &[B],
+        pred: &[T],
         pred_stride: usize,
         dims: BlockDims,
     ) -> u64 => (distortion::sse_scalar, distortion::sse_simd);
 
     /// Sum of squared differences of the first `min(a.len(), b.len())` samples.
-    fn sse_row<A, B>(a: &[A], b: &[B]) -> u64 => (distortion::sse_row_scalar, distortion::sse_row_simd);
+    fn sse_row<T>(a: &[T], b: &[T]) -> u64 => (distortion::sse_row_scalar, distortion::sse_row_simd);
 
     /// Sum of squared differences between `src` and `pred + residual`, limited
     /// to `0..=max`, over the top left `visible` samples of a block of `dims`
     /// with at most 32,768 samples. `residual` is row-major.
-    fn residual_sse<A, B>(
-        src: (&[A], usize),
-        pred: (&[B], usize),
+    fn residual_sse<T>(
+        src: (&[T], usize),
+        pred: (&[T], usize),
         residual: &[i32],
         dims: BlockDims,
         visible: (usize, usize),
@@ -725,20 +723,20 @@ define_encoder_kernels! {
     /// Sum of absolute unnormalized Hadamard-transformed differences, so a flat
     /// difference gives the SAD. Blocks with both sides at least 8 use 8x8
     /// tiles; other blocks use 4x4 tiles.
-    fn satd<A, B>(
-        src: &[A],
+    fn satd<T>(
+        src: &[T],
         src_stride: usize,
-        pred: &[B],
+        pred: &[T],
         pred_stride: usize,
         dims: BlockDims,
     ) -> u64 => (distortion::satd_scalar, distortion::satd_simd);
 
     /// The row-major `src - pred` of the block into `out` (`width * height`
     /// values).
-    fn residual<A, B>(
-        src: &[A],
+    fn residual<T>(
+        src: &[T],
         src_stride: usize,
-        pred: &[B],
+        pred: &[T],
         pred_stride: usize,
         dims: BlockDims,
         out: &mut [i32],

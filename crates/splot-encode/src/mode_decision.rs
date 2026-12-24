@@ -23,8 +23,8 @@ use splot_recon::InterpolationFilter;
 
 use crate::coded_state::IntraCells;
 use crate::hme::FrameMotion;
+use crate::intra_frame::SourceResidualCoder;
 use crate::intra_frame::codable_children;
-use crate::intra_frame::{PaddedSource, SourceResidualCoder};
 use crate::loop_filter::FrameDecisions;
 use crate::motion_search::MotionSearch;
 use crate::preset::PresetParams;

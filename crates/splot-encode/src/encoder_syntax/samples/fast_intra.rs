@@ -205,23 +205,27 @@ impl<T: ReconSample> Edges<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::encoder_syntax::Samples;
     use crate::tile_writer::INTRA_MODES;
-    use splot_recon::PlaneRect;
 
     /// The one pass over the source for the first three modes of a list costs
     /// the same as the prediction of each mode.
     #[test]
     fn a_list_costs_the_same_as_its_modes() {
+        for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+            check_modes(bit_depth);
+        }
+    }
+
+    fn check_modes(bit_depth: BitDepth) {
+        let values = usize::from(bit_depth.max_sample()) - 2;
         let noise = |step: usize| -> Vec<u16> {
-            let samples = (0..64 * 64).map(|i| (i * i * step % 1021) as u16);
+            let samples = (0..64 * 64).map(|i| (i * i * step % values) as u16);
             samples.collect()
         };
         let (source, frame) = (noise(1), noise(3));
-        let mut tile = TileSamples::with_luma(&source, 64, BitDepth::Ten);
-        let whole = PlaneRect::new(0, 0, 64, 64).unwrap();
-        tile.workspace
-            .write_rect_with(tile.backend, PlaneId::Y, whole, &frame, 64)
-            .unwrap();
+        let mut tile = Samples::with_luma(&source, 64, bit_depth);
+        tile.write_plane(PlaneId::Y, &frame);
         for (log2_w, log2_h, above_right) in [(2, 2, 4), (3, 4, 8), (5, 3, 0), (4, 5, 16)] {
             let size = IntraRectBlockSize::new(log2_w, log2_h).unwrap();
             let (x, y) = (8, 16);

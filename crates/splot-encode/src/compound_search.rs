@@ -6,8 +6,6 @@
 //! ([`IntraTileSyntax::compound_costs`]), and the best of each family that
 //! beats `COMPOUND_AVERAGE` goes to the exact trial of the caller.
 
-use std::sync::Arc;
-
 use crate::encoder_syntax::{CompoundBound, CompoundQuery, EncoderReferences, tile_count};
 use splot_core::headers::frame::{FrameHeaderCore, FrameType};
 use splot_core::headers::sequence::SequenceHeader;
@@ -17,6 +15,7 @@ use super::*;
 use crate::error::coding;
 use crate::frame::SourceFrame;
 use crate::gop::{REFINE_ALL, REFINE_NONE, REFINE_SWITCHABLE};
+use crate::padded_source::Source;
 use crate::preset::PresetContext;
 use crate::tile_writer::KeyFrameTileWriter;
 
@@ -706,8 +705,9 @@ pub(crate) fn choose_opfl_refine_type(
             .map_err(coding("tile setup"))?;
         let (mi_rows, mi_cols) = writer.syntax().mi_dimensions();
         let padded =
-            padded.get_or_insert_with(|| PaddedSource::for_tile(source, chroma, writer.syntax()));
-        writer.syntax_mut().samples.set_source(Arc::clone(padded));
+            padded.get_or_insert_with(|| Source::for_tile(source, chroma, writer.syntax()));
+        let samples = &mut writer.syntax_mut().samples;
+        samples.set_source(padded).map_err(coding("tile source"))?;
         if motion.is_none() {
             motion = MotionSearch::new_cached(
                 writer.syntax(),

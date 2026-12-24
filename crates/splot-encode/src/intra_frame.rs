@@ -9,8 +9,8 @@ use std::sync::{Arc, OnceLock};
 
 use crate::encoder_syntax::{
     BruMode, EncoderReferences, IntraTileSyntax, Ist, LeafBlock, Palette, ParityHiding, Partition,
-    PartitionNode, TileSamples, TransformBlock, TxType, recon_params_for_segment, tile_count,
-    tx_log2,
+    PartitionNode, Samples, SharedRecon, TransformBlock, TxType, recon_params_for_segment,
+    tile_count, tx_log2,
 };
 use crate::headers::{
     EncoderStreamParams, EncoderToolFlags, FrameFilmGrain, FrameFilterParams, FrameTiles, SeqTiles,
@@ -27,8 +27,7 @@ use splot_core::headers::sequence::{
 use splot_core::types::ExtendedLayerId;
 use splot_parallel::WorkerPool;
 use splot_recon::{
-    BitDepth, CCTX_MTX, DecodedFrame, DequantBlockParams, PixelFormat, PlaneId, SharedFrame,
-    secondary_transform_layout,
+    BitDepth, CCTX_MTX, DequantBlockParams, PixelFormat, PlaneId, secondary_transform_layout,
 };
 
 use crate::bru::{self, BruPrepared};
@@ -39,7 +38,7 @@ use crate::config::{Config, TileLayout};
 use crate::encoder::{CodedFrame, FrameCoder};
 pub(crate) use crate::error::coding;
 use crate::error::{Error, Result};
-use crate::frame::SourceFrame;
+use crate::frame::{SourceFrame, by_depth};
 use crate::gop::{self, GopFrame, TipFrameChoice};
 use crate::grain;
 use crate::intrabc::BvSearch;
@@ -52,7 +51,7 @@ use crate::loop_filter::{
 };
 use crate::mode_decision::refine_tree;
 use crate::motion_search::MotionSearch;
-pub(crate) use crate::padded_source::PaddedSource;
+use crate::padded_source::Source;
 use crate::palette::PaletteSearch;
 use crate::preset::{
     CoeffLevel, FrameKind, LeafRefine, PresetContext, PresetParams, ResolutionClass,
@@ -410,11 +409,9 @@ impl FrameCoder for IntraFrameCoder {
             if (plan.show_frame || plan.implicit_output)
                 && let Some(hash) = self.frame_metadata.0.decoded_frame_hash
             {
-                frame.temporal_unit.extend(hash.obu(
-                    &frame.recon,
-                    &self.sequence,
-                    (self.xlayer, plan.mlayer, plan.tlayer),
-                )?);
+                let layers = (self.xlayer, plan.mlayer, plan.tlayer);
+                let obu = by_depth!(&frame.recon, recon => hash.obu(recon, &self.sequence, layers));
+                frame.temporal_unit.extend(obu?);
             }
             if parents[index + 1..].contains(&Some(index)) {
                 frame.next = Some(state.after(&mut frame)?);
@@ -585,7 +582,8 @@ impl FrameCoder for IntraFrameCoder {
                     what: "a show-existing frame without a stored reference",
                 });
             };
-            let obu = hash.obu(&recon, &self.sequence, (self.xlayer, mlayer, tlayer))?;
+            let layers = (self.xlayer, mlayer, tlayer);
+            let obu = by_depth!(&recon, recon => hash.obu(recon, &self.sequence, layers))?;
             unit.extend_from_slice(&obu);
             self.state.shown_hash = Some((slot, obu));
         }
@@ -1012,7 +1010,7 @@ impl IntraFrameCoder {
         })?;
         let (mi_rows, mi_cols) = first.syntax().mi_dimensions();
         let sb = first.syntax().superblock_size4() * 4;
-        let padded = PaddedSource::for_tile(source, self.chroma, first.syntax());
+        let padded = Source::for_tile(source, self.chroma, first.syntax());
         let lambda = Lambda::from_qindex(qindex, self.bit_depth).map_err(coding("lambda"))?;
         let lambda = lambda.with_scale_pct(u16::from(self.preset.lambda_pct));
         let open_loop = match &core.inter {
@@ -1044,10 +1042,7 @@ impl IntraFrameCoder {
         let want_bv = core.allow_intrabc == Some(true)
             || (inter_ibc
                 && (fast_md_level < 2 || (context.frame != FrameKind::Leaf && qindex < 160)));
-        let bv_search = want_bv.then(|| {
-            let (l, s, w, h) = padded.luma();
-            BvSearch::new(l, s, (w, h), sb)
-        });
+        let bv_search = want_bv.then(|| BvSearch::of_source(&padded, sb));
         let (padded, motion, bv_search) = (&padded, motion.as_ref(), bv_search.as_ref());
         let (bit_depth, preset) = (self.bit_depth, &self.preset);
         let sb_cols = mi_cols.div_ceil(sb / 4);
@@ -1179,11 +1174,12 @@ impl IntraFrameCoder {
         };
         let writers = writers.into_iter().enumerate().collect();
         let with_source = |mut writer: KeyFrameTileWriter| {
-            writer.syntax_mut().samples.set_source(Arc::clone(padded));
-            writer
+            let samples = &mut writer.syntax_mut().samples;
+            samples.set_source(padded).map_err(coding("tile source"))?;
+            Ok(writer)
         };
         let tiles = map_tiles(self.pool.as_ref(), writers, |(tile, writer)| {
-            let mut writer = with_source(writer);
+            let mut writer = with_source(writer)?;
             if single_pass {
                 return crate::fast_md::code_tile_single_pass(crate::fast_md::SinglePassTile {
                     writer,
@@ -1207,7 +1203,7 @@ impl IntraFrameCoder {
                 });
             }
             if wavefront && writer.superblock_grid().0 > 1 {
-                let row_writer = || new_writer(tile).map(with_source);
+                let row_writer = || new_writer(tile).and_then(with_source);
                 return wavefront::code_tile(
                     self.pool.as_ref(),
                     writer,
@@ -1285,7 +1281,7 @@ impl IntraFrameCoder {
         let layers = (plan.mlayer, plan.tlayer);
         let coded = CodedFrame {
             temporal_unit,
-            recon: SharedFrame::new(recon),
+            recon: SharedRecon::new(recon),
             frame_type: plan.frame_type,
             display_index: plan.display_index,
             next: None,
@@ -1331,7 +1327,7 @@ impl IntraFrameCoder {
     fn tip_output_frame(
         &self,
         state: &CodedState,
-        source: &PaddedSource,
+        source: &Source,
         plan: &GopFrame,
         (qindex, tip, film_grain, frame_size): (
             u32,
@@ -1352,8 +1348,11 @@ impl IntraFrameCoder {
             })?;
         let lambda = Lambda::from_qindex(qindex, self.bit_depth).map_err(coding("lambda"))?;
         let lambda = lambda.with_scale_pct(u16::from(self.preset.lambda_pct));
-        let cost = |recon: &DecodedFrame<u16>, bytes: usize| {
-            let sse = frame_sse(source.views(), recon)?;
+        let cost = |recon: &SharedRecon, bytes: usize| {
+            let pair = source.as_ref().zip(recon.as_ref());
+            let sse = by_depth!(pair.map_err(coding("frame error"))?, (source, recon) => {
+                frame_sse(source.views(), recon)?
+            });
             let distortion = sse.into_iter().sum();
             let rate = Bits((bytes as u64 * 8) << Bits::FRAC_BITS);
             Ok::<_, Error>(RdCost { distortion, rate }.cost(lambda))
@@ -1394,11 +1393,12 @@ impl IntraFrameCoder {
                 .references
                 .tip_output(&core)
                 .map_err(coding("TIP output"))?;
+            let frame = SharedRecon::new(frame);
             let tip_cost = cost(&frame, temporal_unit.len())?;
             Ok::<_, Error>((
                 tip_cost,
                 (mv, filter, deblocking, hole_fill),
-                (core, temporal_unit, SharedFrame::new(frame)),
+                (core, temporal_unit, frame),
             ))
         };
         let finish = |(tip, _, (core, temporal_unit, recon)): (u128, _, (_, Vec<u8>, _))| {
@@ -1667,7 +1667,7 @@ impl ResidualCoder for SourceResidualCoder<'_> {
 
     fn palette_map(
         &mut self,
-        samples: &TileSamples,
+        samples: &Samples,
         leaf: &LeafBlock,
         palette: &Palette,
     ) -> core::result::Result<&[u8], TileWriterError> {

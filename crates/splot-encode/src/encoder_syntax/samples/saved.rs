@@ -5,32 +5,50 @@
 
 use splot_recon::{PlaneId, PlaneRect, ReconSample};
 
-use super::{CodedSample, EncoderSyntaxError, LumaRect, Result, TileSamples, rule};
+use super::{EncoderSyntaxError, LumaRect, Result, Samples, TileSamples, rule};
+use crate::frame::{ByDepth, by_depth};
 
 /// The samples of one rectangle of each plane, in plane order.
 #[derive(Default, PartialEq)]
-pub(crate) struct SavedSamples<T = CodedSample> {
+pub(crate) struct SavedSamples<T> {
     rects: Vec<(PlaneId, PlaneRect)>,
     data: Vec<T>,
 }
 
-impl<T> SavedSamples<T> {
-    pub(in crate::encoder_syntax) fn clear(&mut self) {
-        self.rects.clear();
-        self.data.clear();
-    }
-}
+/// The [`SavedSamples`] of a tile in the sample type of the video.
+pub(crate) type Saved = ByDepth<SavedSamples<u8>, SavedSamples<u16>>;
 
-impl<T: ReconSample> TileSamples<T> {
-    /// Appends the samples of the luma rectangle `(x, y, w, h)`, clipped to
-    /// storage, to `saved`. In a subsampled axis the chroma rectangle starts
+impl Samples {
+    /// The samples of the luma rectangle `(x, y, w, h)`, clipped to storage, in
+    /// the memory of `reused`. In a subsampled axis the chroma rectangle starts
     /// at the 8-sample luma origin, which a has-chroma leaf at an odd 4x4
     /// position codes.
     pub(in crate::encoder_syntax) fn save(
         &self,
-        (x, y, w, h): LumaRect,
-        saved: &mut SavedSamples<T>,
-    ) -> Result<()> {
+        rect: LumaRect,
+        reused: Option<Saved>,
+    ) -> Result<Saved> {
+        Ok(match self {
+            Self::Eight(tile) => {
+                Saved::Eight(tile.save(rect, reused.and_then(Saved::eight).unwrap_or_default())?)
+            }
+            Self::Ten(tile) => {
+                Saved::Ten(tile.save(rect, reused.and_then(Saved::ten).unwrap_or_default())?)
+            }
+        })
+    }
+
+    /// Puts what [`Self::save`] read back.
+    pub(in crate::encoder_syntax) fn restore(&mut self, saved: &Saved) -> Result<()> {
+        let pair = self.as_mut().zip(saved.as_ref());
+        by_depth!(pair.map_err(rule("saved samples"))?, (tile, saved) => tile.restore(saved))
+    }
+}
+
+impl<T: ReconSample> TileSamples<T> {
+    fn save(&self, (x, y, w, h): LumaRect, mut saved: SavedSamples<T>) -> Result<SavedSamples<T>> {
+        saved.rects.clear();
+        saved.data.clear();
         let format = self.info().pixel_format();
         let chroma = [format.subsampling_x(), format.subsampling_y()].map(usize::from);
         let planes = [
@@ -57,11 +75,10 @@ impl<T: ReconSample> TileSamples<T> {
             }
             saved.rects.push((id, rect));
         }
-        Ok(())
+        Ok(saved)
     }
 
-    /// Puts what [`Self::save`] appended back.
-    pub(in crate::encoder_syntax) fn restore(&mut self, saved: &SavedSamples<T>) -> Result<()> {
+    fn restore(&mut self, saved: &SavedSamples<T>) -> Result<()> {
         let mut data = &saved.data[..];
         for &(plane, rect) in &saved.rects {
             let len = rect.width() * rect.height();

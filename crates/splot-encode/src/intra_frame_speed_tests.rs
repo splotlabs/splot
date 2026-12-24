@@ -5,6 +5,7 @@
 //! of the other tests.
 
 use super::*;
+use splot_recon::ReconSample;
 
 /// Every preset from 6 codes runs of mini-GOPs up to a key frame and a short
 /// last one, at each chroma format, that decode to the encoder recon with the
@@ -195,7 +196,7 @@ fn fast_me_subpel_and_pyramid_search_paths() {
     let writer =
         KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
     let syntax = writer.syntax();
-    let padded = PaddedSource::new(&frames[1], cfg.chroma, 64, 64);
+    let padded = Source::new(&frames[1], cfg.chroma, 64, 64);
     let lambda = Lambda::from_qindex(100, cfg.bit_depth).unwrap();
 
     let make_ms = |fast_me: u8, range: u16, subpel_depth: u8| {
@@ -360,15 +361,17 @@ fn estimated_trial_scales_chroma_lambda_and_reconstructs_multi_tu_intra() {
             let (log2_w, log2_h) = crate::encoder_syntax::tx_log2(tx.tx_size).unwrap();
             let (w, h) = (1usize << log2_w, 1usize << log2_h);
             let recon = writer.syntax().samples.copy(tx).unwrap();
-            let (source, stride) = padded.at(tx);
-            for (row, src_row) in recon.chunks_exact(w).zip(source.chunks(stride)).take(h) {
+            let source: Vec<_> = by_depth!(&padded, padded => {
+                let (source, stride) = padded.at(tx);
+                let rows = source.chunks(stride).take(h);
+                rows.map(|row| row[..w].iter().map(|sample| sample.to_u16()).collect::<Vec<_>>())
+                    .collect()
+            });
+            for (row, src_row) in recon.chunks_exact(w).zip(source) {
                 assert_eq!(
-                    row,
-                    &src_row[..w],
+                    row, src_row,
                     "{chroma:?} plane {} at ({}, {}) was not replaced with source",
-                    tx.plane,
-                    tx.x,
-                    tx.y
+                    tx.plane, tx.x, tx.y
                 );
             }
         }
@@ -413,7 +416,7 @@ fn uses_estimate_gates_lossless_and_screen_tools() {
             .unwrap();
         let writer =
             KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
-        let padded = PaddedSource::new(&frame, cfg.chroma, 128, 128);
+        let padded = Source::new(&frame, cfg.chroma, 128, 128);
         (cfg, coder.preset, writer, padded)
     };
 
@@ -434,13 +437,7 @@ fn uses_estimate_gates_lossless_and_screen_tools() {
     idtx.idtx_intra = true;
     assert!(!uses_estimate(&idtx, writer.syntax(), &residual));
 
-    let (luma, stride, width, height) = padded.luma();
-    let bv = BvSearch::new(
-        luma,
-        stride,
-        (width, height),
-        writer.syntax().superblock_size4() * 4,
-    );
+    let bv = BvSearch::of_source(&padded, writer.syntax().superblock_size4() * 4);
     residual.intrabc = Some(&bv);
     assert!(!uses_estimate(&p7, writer.syntax(), &residual));
 

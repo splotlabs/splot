@@ -65,7 +65,7 @@ struct FixedIst<'a, 'b>(&'a mut SourceResidualCoder<'b>, Ist);
 impl ResidualCoder for FixedIst<'_, '_> {
     fn palette_map(
         &mut self,
-        samples: &crate::encoder_syntax::TileSamples,
+        samples: &crate::encoder_syntax::Samples,
         leaf: &crate::encoder_syntax::LeafBlock,
         palette: &crate::encoder_syntax::Palette,
     ) -> core::result::Result<&[u8], TileWriterError> {

@@ -12,9 +12,11 @@ use crate::encoder_syntax::{
     MV_PRECISION_EIGHTH_PEL, MotionVector, coded_difference,
 };
 
+use crate::frame::by_depth;
 use crate::intra_frame::SourceResidualCoder;
 use crate::kernels::{BlockDims, kernels};
 use crate::mode_decision::leaf_rect;
+use crate::padded_source::Source;
 use crate::rd::coeff_rate::RateSink;
 use crate::rd::{Bits, Lambda, RdCost};
 use crate::screen::{hash_col_4, hash_row_4, uniform_factor_8x8};
@@ -85,10 +87,18 @@ pub(crate) struct BvSearch {
 }
 
 impl BvSearch {
+    /// [`Self::new`] of the padded luma of `source`.
+    pub(crate) fn of_source(source: &Source, sb: usize) -> Self {
+        by_depth!(source, source => {
+            let (luma, stride, width, height) = source.luma();
+            Self::new(luma, stride, (width, height), sb)
+        })
+    }
+
     /// The hashes of every 8x8 block of the `width x height` plane
     /// `luma` with stride `stride`, coded in superblocks of `sb` samples; 4x4
     /// hashes are built lazily on demand.
-    pub(crate) fn new<T: ReconSample>(
+    fn new<T: ReconSample>(
         luma: &[T],
         stride: usize,
         (width, height): (usize, usize),

@@ -180,8 +180,7 @@ impl IntraTileSyntax {
     /// Returns an error for a block without its references or the source.
     pub(crate) fn compound_costs(&mut self, query: &CompoundQuery) -> Result<CompoundCosts> {
         let inter = self.inter.as_ref().ok_or(INTRA_FRAME)?;
-        self.samples.predict_compound(inter.tile.lists(), query)?;
-        self.samples.compound_costs(query)
+        self.samples.compound_costs(inter.tile.lists(), query)
     }
 }
 
@@ -198,9 +197,19 @@ impl<T: ReconSample> TileSamples<T> {
         Ok(())
     }
 
-    /// [`IntraTileSyntax::compound_costs`] of the two predictions in the
-    /// scratch.
-    fn compound_costs(&mut self, query: &CompoundQuery) -> Result<CompoundCosts> {
+    /// [`IntraTileSyntax::compound_costs`] of `query` from the references of
+    /// `lists`.
+    pub(super) fn compound_costs(
+        &mut self,
+        lists: Lists<'_>,
+        query: &CompoundQuery,
+    ) -> Result<CompoundCosts> {
+        self.predict_compound(lists, query)?;
+        self.scratch_costs(query)
+    }
+
+    /// [`Self::compound_costs`] of the two predictions in the scratch.
+    fn scratch_costs(&mut self, query: &CompoundQuery) -> Result<CompoundCosts> {
         let (left, top, w, h) = query.rect;
         let (size, len) = (dims((w, h))?, w * h);
         let frame = self.source.as_deref().ok_or(NO_SOURCE)?;
@@ -280,31 +289,37 @@ mod tests {
     use super::super::super::{ChromaFormatIdc, MAX_CWP_NUM};
     use super::*;
     use crate::config::Config;
-    use crate::frame::SourceFrame;
-    use crate::padded_source::PaddedSource;
+    use crate::frame::{SourceFrame, by_depth};
+    use crate::padded_source::Source;
     use crate::test_support::Rng;
     use splot_recon::{BitDepth, PixelFormat};
 
     /// The first cheapest type of each family and every bound equal the
     /// squared error of the blend the decoder's mask or weight gives
-    /// (§ 7.13.3.14, § 7.13.3.27, § 7.13.3.28), on blocks inside a 10-bit
-    /// frame and across its edges. The wedge is the cheapest only in the 8x8
-    /// block, where its ranking is exact.
+    /// (§ 7.13.3.14, § 7.13.3.27, § 7.13.3.28), on blocks inside a frame and
+    /// across its edges. The wedge is the cheapest only in the 8x8 block, where
+    /// its ranking is exact.
     #[test]
     fn costs_equal_the_blend_error() {
+        for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+            check_costs(bit_depth);
+        }
+    }
+
+    fn check_costs(bit_depth: BitDepth) {
         let (width, height) = (45, 30);
         let mut config = Config::new(width, height);
-        (config.chroma, config.bit_depth) = (PixelFormat::Monochrome, BitDepth::Ten);
+        (config.chroma, config.bit_depth) = (PixelFormat::Monochrome, bit_depth);
+        let shift = u32::from(bit_depth.bits()) - 8;
         let mut rng = Rng::new(3);
-        let mut next =
-            |from: u64, range: u64| -> u16 { u16::try_from(from + rng.below(range)).unwrap() };
+        let mut next = |from: u64, range: u64| ((from + rng.below(range)) >> (2 - shift)) as u16;
         let (width, height) = (width as usize, height as usize);
         let luma: Vec<u16> = (0..width * height).map(|_| next(200, 600)).collect();
         let frame = SourceFrame::new(&config, 0, [luma.clone(), Vec::new(), Vec::new()]).unwrap();
         let idc = ChromaFormatIdc::Monochrome;
-        let mut tile = super::super::tests::tile((width, height), idc);
-        let padded = PaddedSource::new(&frame, config.chroma, width + 67, height + 66);
-        tile.set_source(std::sync::Arc::new(padded));
+        let mut tile = super::super::tests::tile((width, height), idc, config.bit_depth);
+        let padded = Source::new(&frame, config.chroma, width + 67, height + 66);
+        tile.set_source(&padded).unwrap();
         let weights: [i16; MAX_CWP_NUM as usize] = [8, 12, 4, 20, -4];
         for rect in [
             (16, 8, 8, 8),
@@ -329,7 +344,11 @@ mod tests {
             };
             let all = |_| true;
             let (average, hidden) = (blend(&|_| 32, &all), blend(&|_| 32, &|shown| !shown));
-            tile.compound.predictions.clone_from(&predictions);
+            by_depth!(&mut tile, tile => {
+                let typed = |&sample: &u16| ReconSample::try_from_u16(sample).unwrap();
+                tile.compound.predictions =
+                    predictions.each_ref().map(|list| list.iter().map(typed).collect());
+            });
             let types = CompoundTypes {
                 masked: true,
                 wedge: true,
@@ -343,7 +362,7 @@ mod tests {
                     types,
                     bound,
                 };
-                tile.compound_costs(&query).unwrap()
+                by_depth!(&mut tile, tile => tile.scratch_costs(&query).unwrap())
             };
             let weighted = (1..MAX_CWP_NUM).map(|cwp| {
                 let m = 4 * i64::from(weights[usize::from(cwp)]);
@@ -361,7 +380,7 @@ mod tests {
             let differences = signs.map(|inverse| {
                 let mask = |i: usize| {
                     let difference = predictions[0][i].abs_diff(predictions[1][i]);
-                    let m = (38 + i64::from(difference >> 2) / 16).min(64);
+                    let m = (38 + i64::from(difference >> shift) / 16).min(64);
                     if inverse { 64 - m } else { m }
                 };
                 (blend(&mask, &all), CompoundType::DiffWeighted { inverse })

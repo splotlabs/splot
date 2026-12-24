@@ -5,7 +5,9 @@
 
 use super::*;
 use crate::encoder::{Encoder, Packet};
+use crate::frame::visible_planes;
 use crate::grain::apply_film_grain;
+use crate::test_support::words;
 use splot_core::types::ObuType;
 use splot_decode::{DataProps, Decoder, DecoderSettings, Picture, PictureSamples, SendStatus};
 
@@ -68,9 +70,12 @@ fn grain_stream(
         let frame = &coded.recon;
         let planes = if on {
             let seed = crate::gop::coded_grain_seed(plan.frame_index);
-            visible_planes(&apply_film_grain(frame, model.as_ref().unwrap(), seed).unwrap())
+            by_depth!(frame, frame => {
+                let grained = apply_film_grain(frame, model.as_ref().unwrap(), seed);
+                words(visible_planes(&grained.unwrap()))
+            })
         } else {
-            visible_planes(frame)
+            frame.samples()
         };
         grained.extend(raw_bytes(
             planes.iter().map(Vec::as_slice),

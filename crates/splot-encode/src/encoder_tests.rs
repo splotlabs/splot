@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use super::*;
 use crate::config::TileLayout;
+use crate::encoder_syntax::ReconFrame;
 use crate::preset::{Preset, PresetError};
 
 /// Emits the frame index and qp as the frame's OBUs (after `0xd0` when
@@ -55,7 +56,7 @@ impl FakeCoder {
         let planes = source
             .samples()
             .map(|plane| plane.into_iter().map(|s| s + 1).collect());
-        let recon = SharedFrame::new(crate::test_support::decoded_frame(
+        let recon = SharedRecon::new(ReconFrame::of_words(
             source.bit_depth(),
             crate::PixelFormat::Yuv420,
             source.plane_sizes()[0].width(),

@@ -4,36 +4,34 @@
 //! Edge-replicated source planes shared across frame coding, mode decision,
 //! motion search, and palette search.
 
-use crate::encoder_syntax::{CodedSample, IntraTileSyntax, TransformBlock};
-use crate::frame::{SourceFrame, SourcePlanes};
+use crate::encoder_syntax::{IntraTileSyntax, TransformBlock};
+use crate::frame::{ByDepth, SourceFrame, by_depth, depth_methods};
 use crate::hme::Plane;
 use crate::kernels::{BlockDims, kernels};
 use crate::tile_writer::TileWriterError;
 use splot_recon::{PixelFormat, PlaneSize, PlaneSlice, ReconSample};
 use std::sync::Arc;
 
+/// The [`PaddedSource`] of a frame in the sample type of the video.
+pub(crate) type Source = ByDepth<Arc<PaddedSource<u8>>, Arc<PaddedSource<u16>>>;
+
 /// Source planes extended by edge replication to cover every coded block;
 /// the chroma planes of a monochrome source stay empty.
-pub(crate) struct PaddedSource<T = CodedSample> {
+pub(crate) struct PaddedSource<T> {
     planes: [Arc<Plane<T>>; 3],
     visible: [Option<PlaneSize>; 3],
     subsampling: (u8, u8),
 }
 
-impl PaddedSource {
+impl Source {
     /// `source` extended over every superblock that starts in the frame of `syntax`.
     pub(crate) fn for_tile(
         source: &SourceFrame,
         format: PixelFormat,
         syntax: &IntraTileSyntax,
-    ) -> Arc<Self> {
+    ) -> Self {
         let ((rows, cols), sb4) = (syntax.mi_dimensions(), syntax.superblock_size4());
-        Arc::new(Self::new(
-            source,
-            format,
-            (cols + sb4) * 4,
-            (rows + sb4) * 4,
-        ))
+        Self::new(source, format, (cols + sb4) * 4, (rows + sb4) * 4)
     }
 
     pub(crate) fn new(
@@ -42,22 +40,50 @@ impl PaddedSource {
         width: usize,
         height: usize,
     ) -> Self {
-        let sizes = source.plane_sizes();
-        let (sub_x, sub_y) = (format.subsampling_x(), format.subsampling_y());
-        let chroma = (width.div_ceil(1 << sub_x), height.div_ceil(1 << sub_y));
-        let extents = [(width, height), chroma, chroma];
-        Self {
-            planes: match source.planes() {
-                SourcePlanes::Eight(planes) => padded(source.views(planes), extents),
-                SourcePlanes::Ten(planes) => padded(source.views(planes), extents),
-            },
-            visible: core::array::from_fn(|p| sizes.get(p).copied()),
-            subsampling: (sub_x, sub_y),
-        }
+        by_depth!(map source.depth_views(), views => {
+            Arc::new(PaddedSource::new(views, format, (width, height)))
+        })
+    }
+
+    /// The source with the same 8-bit samples in words.
+    #[cfg(test)]
+    pub(crate) fn with_words(&self) -> Self {
+        let bytes = self.as_ref().eight().unwrap();
+        let words = bytes.planes.each_ref().map(|plane| {
+            let samples = plane.samples().iter().copied().map(u16::from).collect();
+            Arc::new(Plane::packed(samples, plane.width, plane.height))
+        });
+        Self::Ten(Arc::new(PaddedSource {
+            planes: words,
+            visible: bytes.visible,
+            subsampling: bytes.subsampling,
+        }))
+    }
+
+    depth_methods! {
+        pub(crate) fn subsampling(&self) -> (u8, u8);
+        pub(crate) fn visible_luma(&self)
+            -> core::result::Result<(usize, usize), TileWriterError>;
     }
 }
 
 impl<T: ReconSample> PaddedSource<T> {
+    /// The planes of `views` extended for `width x height` luma samples.
+    pub(crate) fn new(
+        views: [Option<PlaneSlice<'_, T>>; 3],
+        format: PixelFormat,
+        (width, height): (usize, usize),
+    ) -> Self {
+        let (sub_x, sub_y) = (format.subsampling_x(), format.subsampling_y());
+        let chroma = (width.div_ceil(1 << sub_x), height.div_ceil(1 << sub_y));
+        let extents = [(width, height), chroma, chroma];
+        Self {
+            planes: core::array::from_fn(|p| Arc::new(extended(views[p], extents[p]))),
+            visible: views.map(|view| Some(view?.visible_size())),
+            subsampling: (sub_x, sub_y),
+        }
+    }
+
     /// Chroma horizontal and vertical subsampling shifts `(sub_x, sub_y)`.
     pub(crate) const fn subsampling(&self) -> (u8, u8) {
         self.subsampling
@@ -83,6 +109,7 @@ impl<T: ReconSample> PaddedSource<T> {
         (y.samples(), y.stride, y.width, y.height)
     }
 
+    /// The padded luma plane.
     pub(crate) fn shared_luma(&self) -> Arc<Plane<T>> {
         Arc::clone(&self.planes[0])
     }
@@ -114,25 +141,22 @@ impl<T: ReconSample> PaddedSource<T> {
     }
 }
 
-/// The planes of `views` extended by edge replication to the widths and
-/// heights `extents`, in a sample type that holds every sample of theirs.
-fn padded<S: ReconSample, T: ReconSample + From<S>>(
-    views: [Option<PlaneSlice<'_, S>>; 3],
-    extents: [(usize, usize); 3],
-) -> [Arc<Plane<T>>; 3] {
-    core::array::from_fn(|plane| {
-        let Some(view) = views[plane] else {
-            return Arc::new(Plane::packed(Vec::new(), 0, 0));
-        };
-        let (width, height) = extents[plane];
-        let mut out = Vec::with_capacity(width * height);
-        for y in 0..height {
-            let row = view.row(y);
-            out.extend(row.iter().map(|&sample| T::from(sample)));
-            out.resize(out.len() + width - row.len(), T::from(row[row.len() - 1]));
-        }
-        Arc::new(Plane::packed(out, width, height))
-    })
+/// `view` extended by edge replication to `width x height` samples; an empty
+/// plane without a view.
+fn extended<T: ReconSample>(
+    view: Option<PlaneSlice<'_, T>>,
+    (width, height): (usize, usize),
+) -> Plane<T> {
+    let Some(view) = view else {
+        return Plane::packed(Vec::new(), 0, 0);
+    };
+    let mut out = Vec::with_capacity(width * height);
+    for y in 0..height {
+        let row = view.row(y);
+        out.extend_from_slice(row);
+        out.resize(out.len() + width - row.len(), row[row.len() - 1]);
+    }
+    Plane::packed(out, width, height)
 }
 
 /// The AC-energy loss of the strided `recon` against the strided `source`,
@@ -148,11 +172,16 @@ pub(crate) fn ac_energy_loss<T: ReconSample>(
     dims: BlockDims,
     psy_rd: u8,
 ) -> u64 {
-    const ZERO: [u16; 64 * 64] = [0; 64 * 64];
     let w = dims.width();
     let ac = |(block, stride): (&[T], usize)| {
-        let satd = kernels().satd(block, stride, &ZERO, w, dims);
-        satd.saturating_sub(u64::from(kernels().sad(block, stride, &ZERO, w, dims)))
+        let satd = kernels().satd(block, stride, T::ZERO_BLOCK, w, dims);
+        satd.saturating_sub(u64::from(kernels().sad(
+            block,
+            stride,
+            T::ZERO_BLOCK,
+            w,
+            dims,
+        )))
     };
     let tile_gain = if w.min(dims.height()) < 8 { 2 } else { 1 };
     let loss = ac(source).abs_diff(ac(recon)) * tile_gain;

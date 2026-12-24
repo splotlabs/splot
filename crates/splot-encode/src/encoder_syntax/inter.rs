@@ -14,16 +14,20 @@
 
 use std::sync::Arc;
 
+use crate::frame::{ByDepth, MixedDepths, by_depth, depth_methods, sample_type};
 use crate::symbol_encoder::SymbolSink;
 use splot_core::headers::frame::{FrameHeaderCore, FrameType, ReferenceHeaderState};
 use splot_core::headers::sequence::{CroppingWindow, SequenceHeader};
 use splot_core::span::ByteOffset;
 use splot_core::types::{EmbeddedLayerId, ObuType};
-use splot_recon::{BitDepth, InterIntraMode, InterpolationFilter, SharedFrame};
+use splot_recon::{
+    BitDepth, DecodedFrameInfo, InterIntraMode, InterpolationFilter, ReconSample, SharedFrame,
+};
 
 use super::compound::InterPrediction;
+use super::intra::sequence_bit_depth;
 use super::{
-    CodedSample, EncoderSyntaxError, FrameStart, IntraTileSyntax, LeafBlock, Result, TileEnd,
+    EncoderSyntaxError, FrameStart, IntraTileSyntax, LeafBlock, ReconFrame, Result, TileEnd,
     TransformBlock, TxPartition, TxType, rule,
 };
 use splot_decode::codec_shared::filters::ccso::CcsoUnitGrid;
@@ -49,8 +53,9 @@ use super::encoder_leaf::{
 };
 use splot_decode::codec_shared::prediction::inter::{
     CcsoGridHandle, FrameCdfHandle, InterIntraPrediction, InterReferenceState, MotionFieldHandle,
-    SINGLE_MODE_GLOBALMV, SINGLE_MODE_NEARMV, SINGLE_MODE_NEWMV, SegmentIdMapHandle, TIP_REF_FRAME,
-    TemporalMvContext, inter_residual_units, resolve_initial_frame_cdfs,
+    ReferenceMetadata, SINGLE_MODE_GLOBALMV, SINGLE_MODE_NEARMV, SINGLE_MODE_NEWMV,
+    SegmentIdMapHandle, TIP_REF_FRAME, TemporalMvContext, inter_residual_units,
+    resolve_initial_frame_cdfs,
 };
 use splot_decode::codec_shared::reference::buffer::RuntimeReferenceBuffer;
 
@@ -79,13 +84,33 @@ pub const INTERP_FILTERS: [InterpolationFilter; 3] = [
     InterpolationFilter::EightTapSharp,
 ];
 
+/// A coded frame that references share, in the sample type of the video.
+pub(crate) type SharedRecon = ByDepth<SharedFrame<u8>, SharedFrame<u16>>;
+impl SharedRecon {
+    pub(crate) fn new(frame: ReconFrame) -> Self {
+        by_depth!(map frame, frame => SharedFrame::new(frame))
+    }
+
+    /// A second handle to the same samples.
+    pub(crate) fn share(&self) -> Self {
+        by_depth!(map self, frame => frame.share())
+    }
+
+    depth_methods! {
+        pub(crate) fn info(&self) -> DecodedFrameInfo;
+    }
+}
+
+/// The decoder's reference state in the sample type of the video.
+pub(super) type References = ByDepth<Arc<InterReferenceState<u8>>, Arc<InterReferenceState<u16>>>;
+
 /// The decoder's § 7.23 reference buffer, filled with the encoder's filtered
 /// reconstructions, saved CDFs and § 7.22 motion fields in coding order.
 pub struct EncoderReferences {
     pub(super) sequence: SequenceHeader,
     pub(super) buffer: RuntimeReferenceBuffer,
     pub(super) frames: Vec<Option<SettledFrame>>,
-    pub(super) state: Arc<InterReferenceState<CodedSample>>,
+    pub(super) state: References,
     pub(super) backend: splot_core::simd::SimdBackend,
 }
 
@@ -93,7 +118,7 @@ pub struct EncoderReferences {
 /// header, `CcsoBlks`, and saved `SegmentIds`, whose `ccso_params()`,
 /// `ccso_blk` flags, and segment map a later frame may reuse (§ 7.21, § 7.23).
 type SettledFrame = (
-    SharedFrame<u16>,
+    SharedRecon,
     Arc<FrameCdfSubset>,
     Option<MotionFieldHandle>,
     Arc<FrameHeaderCore>,
@@ -112,7 +137,7 @@ impl EncoderReferences {
         let slots = seq.inter.num_ref_frames;
         let buffer =
             RuntimeReferenceBuffer::new(usize::from(slots)).map_err(rule("reference buffer"))?;
-        let state = settled_state(&buffer, &[])?;
+        let state = settled_state(seq, &buffer, &[])?;
         let backend =
             crate::simd_backend().ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
         let mut sequence = seq.clone();
@@ -150,11 +175,35 @@ impl EncoderReferences {
             .collect();
         Ok(Self {
             sequence: self.sequence.clone(),
-            state: settled_state(&self.buffer, &frames)?,
+            state: settled_state(&self.sequence, &self.buffer, &frames)?,
             buffer: self.buffer.clone(), // splot-copy-ok: slot metadata without samples
             frames,
             backend: self.backend,
         })
+    }
+
+    /// The references with the same 8-bit samples in words.
+    #[cfg(test)]
+    pub(crate) fn with_words(&self) -> Self {
+        use splot_recon::{DecodedFrame, FramePlanes, Plane, PlaneId};
+
+        let mut words = self.fork().unwrap();
+        for (frame, ..) in words.frames.iter_mut().flatten() {
+            let bytes = frame.as_ref().eight().unwrap();
+            let [y, u, v] = [PlaneId::Y, PlaneId::U, PlaneId::V].map(|id| {
+                let plane = bytes.plane(id)?;
+                let samples = plane.samples().iter().copied().map(u16::from).collect();
+                let (size, stride) = (plane.storage_size(), plane.stride_samples());
+                let plane = Plane::from_vec(size, stride, plane.visible_rect(), samples);
+                Some(plane.unwrap())
+            });
+            let planes = FramePlanes::new(y.unwrap(), u, v);
+            let wide = DecodedFrame::try_new(self.backend, bytes.info(), planes);
+            *frame = SharedRecon::Ten(SharedFrame::new(wide.unwrap()));
+        }
+        let state = reference_state(&words.buffer, &words.frames, SharedRecon::ten);
+        words.state = ByDepth::Ten(state.unwrap());
+        words
     }
 
     /// Stores the coded frame `core` with its filtered reconstruction `frame`,
@@ -172,10 +221,10 @@ impl EncoderReferences {
     /// # Errors
     /// Returns [`EncoderSyntaxError`] for a header without the § 7.23 inputs or
     /// a tile count the header does not have.
-    pub fn update(
+    pub(crate) fn update(
         &mut self,
         core: &FrameHeaderCore,
-        frame: SharedFrame<u16>,
+        frame: SharedRecon,
         initial: &FrameStart,
         tiles: &[TileEnd],
         ccso_blocks: &[Vec<u8>],
@@ -190,8 +239,8 @@ impl EncoderReferences {
                 encoder_motion_field(
                     &self.sequence,
                     core,
-                    &self.state,
-                    frame.bit_depth(),
+                    self.metadata(),
+                    frame.info().bit_depth(),
                     tiles.iter().map(|tile| tile.motion.as_slice()),
                 )
             })
@@ -247,7 +296,7 @@ impl EncoderReferences {
                 *frame = None;
             }
         }
-        self.state = settled_state(&self.buffer, &self.frames)?;
+        self.state = settled_state(&self.sequence, &self.buffer, &self.frames)?;
         Ok(())
     }
 
@@ -316,19 +365,24 @@ impl EncoderReferences {
     /// `RefTLayerId` of `slot` (§ 7.23); `None` outside the slots.
     #[must_use]
     pub fn slot_tlayer_id(&self, slot: u32) -> Option<splot_core::types::TemporalLayerId> {
-        self.state.metadata.slot_tlayer_id(slot as usize)
+        self.metadata().slot_tlayer_id(slot as usize)
     }
 
     /// `RefMLayerId` of `slot` (§ 7.23); `None` outside the slots.
     #[must_use]
     pub fn slot_mlayer_id(&self, slot: u32) -> Option<EmbeddedLayerId> {
-        self.state.metadata.slot_mlayer_id(slot as usize)
+        self.metadata().slot_mlayer_id(slot as usize)
+    }
+
+    /// What a frame reads of its references apart from their samples.
+    pub(super) fn metadata(&self) -> &ReferenceMetadata {
+        by_depth!(&self.state, state => &state.metadata)
     }
 
     /// The reference state the next frame header parses with.
     #[must_use]
     pub fn header_view(&self) -> &ReferenceHeaderState {
-        &self.state.header_state
+        &self.metadata().header_state
     }
 
     /// Whether the frame `core` has the past/future reference pair TIP needs
@@ -336,7 +390,7 @@ impl EncoderReferences {
     /// the decoder reads `tip_mode` in every TIP frame.
     #[must_use]
     pub fn tip_pair_available(&self, core: &FrameHeaderCore) -> bool {
-        splot_decode::codec_shared::prediction::inter::tip_pair_available(core, &self.state)
+        splot_decode::codec_shared::prediction::inter::tip_pair_available(core, self.metadata())
     }
 
     /// The CDFs and projected motion field the frame `core` starts from
@@ -359,7 +413,7 @@ impl EncoderReferences {
             cdfs: resolve_initial_frame_cdfs(
                 core,
                 &self.sequence,
-                &self.state,
+                self.metadata(),
                 None,
                 ByteOffset::new(0),
             )
@@ -368,7 +422,7 @@ impl EncoderReferences {
                 self.backend,
                 &self.sequence,
                 core,
-                &self.state,
+                self.metadata(),
                 super::intra::sequence_bit_depth(&self.sequence),
             )
             .map_err(rule("temporal motion field"))?,
@@ -395,11 +449,10 @@ impl EncoderReferences {
     #[must_use]
     pub fn skip_segment_ref_slot(&self, core: &FrameHeaderCore) -> Option<(usize, u32)> {
         let size = core.frame_size?;
-        let (list_idx, slot) = encoder_skip_segment_ref(core, &self.state)?;
+        let (list_idx, slot) = encoder_skip_segment_ref(core, self.metadata())?;
         let slot_usize = usize::try_from(slot).ok()?;
         let same_size = self
-            .state
-            .header_state
+            .header_view()
             .slot_facts_or_default(slot_usize)
             .is_some_and(|f| f.width == size.width && f.height == size.height);
         same_size.then_some((list_idx, slot))
@@ -421,8 +474,7 @@ impl EncoderReferences {
         let derived = self.primary_ref_frame(core)?;
         let slot = usize::try_from(*inter.ref_frame_idx.get(usize::from(derived))?).ok()?;
         let map = self
-            .state
-            .metadata
+            .metadata()
             .ref_segment_ids
             .get(slot)?
             .as_ref()?
@@ -447,7 +499,7 @@ impl EncoderReferences {
     /// none qualifies). `None` for a frame without an inter header.
     pub fn chosen_primary_ref_frame(&self, core: &FrameHeaderCore) -> Option<u8> {
         let inter = core.inter.as_ref()?;
-        let state = &self.state;
+        let state = self.metadata();
         let (derived, _) =
             splot_decode::codec_shared::prediction::inter::cross_frame::choose_primary_secondary_ref_frame(
                 Some(false),
@@ -464,7 +516,7 @@ impl EncoderReferences {
     /// of a later frame loads with `reuse_ccso`; `None` for a slot without
     /// them.
     pub fn ccso_params(&self, slot: u32) -> Option<&splot_core::headers::frame::CcsoParams> {
-        self.state
+        self.metadata()
             .ref_ccso_headers
             .get(usize::try_from(slot).ok()?)?
             .as_deref()?
@@ -481,8 +533,7 @@ impl EncoderReferences {
         plane: usize,
         sb_reuse_ccso: bool,
     ) -> bool {
-        self.state
-            .header_state
+        self.header_view()
             .valid_facts(slot as usize)
             .is_some_and(|facts| {
                 facts
@@ -505,7 +556,7 @@ impl EncoderReferences {
         if !self.ccso_is_reusable(core, slot, plane, true) {
             return None;
         }
-        self.state
+        self.metadata()
             .ref_ccso_unit_grids
             .get(slot as usize)?
             .as_ref()?
@@ -524,7 +575,7 @@ impl EncoderReferences {
         splot_decode::codec_shared::prediction::inter::resolve_ccso_reference_reuse(
             core,
             &self.sequence,
-            &self.state,
+            self.metadata(),
             ByteOffset::new(0),
             None,
         )
@@ -575,25 +626,55 @@ fn saved_cdfs(
 /// The reference state of `buffer` over settled `frames` with their saved
 /// CDFs and motion fields.
 fn settled_state(
+    sequence: &SequenceHeader,
     buffer: &RuntimeReferenceBuffer,
     frames: &[Option<SettledFrame>],
-) -> Result<Arc<InterReferenceState<CodedSample>>> {
+) -> Result<References> {
+    Ok(match sample_type(sequence_bit_depth(sequence)) {
+        ByDepth::Eight(()) => ByDepth::Eight(reference_state(buffer, frames, SharedRecon::eight)?),
+        ByDepth::Ten(()) => ByDepth::Ten(reference_state(buffer, frames, SharedRecon::ten)?),
+    })
+}
+
+/// [`settled_state`] for the sample type that `samples` takes of a frame.
+fn reference_state<T: ReconSample>(
+    buffer: &RuntimeReferenceBuffer,
+    frames: &[Option<SettledFrame>],
+    samples: fn(SharedRecon) -> Option<SharedFrame<T>>,
+) -> Result<Arc<InterReferenceState<T>>> {
+    let recons = frames.iter().map(|frame| match frame {
+        Some((recon, ..)) => samples(recon.share()).map(Some).ok_or(MixedDepths),
+        None => Ok(None),
+    });
+    let recons: Vec<_> = recons
+        .collect::<core::result::Result<_, _>>()
+        .map_err(rule("reference frames"))?;
     let mut state = buffer
         .state_from(|slot, index| {
-            let (frame, ..) = frames
+            let recon = recons
                 .get(index)
                 .and_then(Option::as_ref)
                 .ok_or(splot_decode::error::DecodeReferenceStateError::MissingFrame { slot })?;
-            Ok((RefFrameSlot::completed(frame.share()), None))
+            Ok((RefFrameSlot::completed(recon.share()), None))
         })
         .map_err(rule("reference state"))?;
+    settle_metadata(&mut state.metadata, buffer, frames);
+    Ok(Arc::new(state))
+}
+
+/// Publishes the saved CDFs, motion fields, CCSO data and segment maps of the
+/// settled `frames` in `metadata`.
+fn settle_metadata(
+    metadata: &mut ReferenceMetadata,
+    buffer: &RuntimeReferenceBuffer,
+    frames: &[Option<SettledFrame>],
+) {
     let settled = |slot: usize| {
         buffer
             .frame_index_for_slot(slot as u32)
             .ok()
             .and_then(|index| frames.get(index)?.as_ref())
     };
-    let metadata = &mut state.metadata;
     for (slot, (cdfs, motion)) in metadata
         .ref_frame_cdfs
         .iter_mut()
@@ -620,7 +701,6 @@ fn settled_state(
                 .map(|map| SegmentIdMapHandle::settled(Arc::clone(map)));
         }
     }
-    Ok(Arc::new(state))
 }
 
 #[cold]
@@ -716,18 +796,29 @@ impl InterLeafState {
             if core.allow_intrabc != Some(true) {
                 return Ok(None);
             }
-            let tile =
-                EncoderInterTile::new_intrabc(seq, core, &refs.state, tile, (qindex, bit_depth))
-                    .map_err(EncoderSyntaxError::Unsupported)?;
+            let tile = EncoderInterTile::new_intrabc(
+                seq,
+                core,
+                refs.metadata(),
+                tile,
+                (qindex, bit_depth),
+            )
+            .map_err(EncoderSyntaxError::Unsupported)?;
             return Ok(Some(Self {
                 tile,
                 planned: None,
                 residual_cache: EncoderInterResidual::default(),
             }));
         }
-        let tile =
-            EncoderInterTile::new(seq, core, &refs.state, temporal, tile, (qindex, bit_depth))
-                .map_err(EncoderSyntaxError::Unsupported)?;
+        let tile = EncoderInterTile::new(
+            seq,
+            core,
+            refs.metadata(),
+            temporal,
+            tile,
+            (qindex, bit_depth),
+        )
+        .map_err(EncoderSyntaxError::Unsupported)?;
         Ok(Some(Self {
             tile,
             planned: None,

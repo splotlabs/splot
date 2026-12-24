@@ -486,7 +486,7 @@ fn page_motion(
     let page = random_page(config, index, 64, |_, y| y + lines);
     MotionSearch::new_cached(
         writer.syntax(),
-        &PaddedSource::new(&page, coder.chroma, 320, 256),
+        &Source::new(&page, coder.chroma, 320, 256),
         (&coder.preset, context),
         Lambda::from_qindex(qindex, BitDepth::Eight).unwrap(),
         Vec::new(),
@@ -1236,13 +1236,8 @@ fn intrabc_drl_streams_code_far_reference_vectors() {
             &tiled_coder.preset,
             lambda,
         );
-        let (luma, stride, width, height) = padded.luma();
-        let bv_search = crate::intrabc::BvSearch::new(
-            luma,
-            stride,
-            (width, height),
-            writer.syntax().superblock_size4() * 4,
-        );
+        let bv_search =
+            crate::intrabc::BvSearch::of_source(&padded, writer.syntax().superblock_size4() * 4);
         residual.intrabc = Some(&bv_search);
         while writer.next_superblock_root().is_some() {
             let (tree, _) = writer
@@ -1322,13 +1317,8 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
         &coder.preset,
         lambda,
     );
-    let (luma, stride, width, height) = padded.luma();
-    let bv_search = crate::intrabc::BvSearch::new(
-        luma,
-        stride,
-        (width, height),
-        writer.syntax().superblock_size4() * 4,
-    );
+    let bv_search =
+        crate::intrabc::BvSearch::of_source(&padded, writer.syntax().superblock_size4() * 4);
     residual.intrabc = Some(&bv_search);
     for _ in 0..6 {
         let tree = PartitionTree::Leaf(LeafChoice::largest(crate::encoder_syntax::IntraModes::DC));
@@ -1517,9 +1507,8 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
         &coder.preset,
         lambda,
     );
-    let (hluma, hstride, hw, hh) = padded_hit.luma();
     let hit_search =
-        crate::intrabc::BvSearch::new(hluma, hstride, (hw, hh), syntax.superblock_size4() * 4);
+        crate::intrabc::BvSearch::of_source(&padded_hit, syntax.superblock_size4() * 4);
     residual_hit.intrabc = Some(&hit_search);
     let mut hit_default = Vec::new();
     crate::intrabc::intrabc_choices(
@@ -1564,9 +1553,8 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
         &coder.preset,
         lambda,
     );
-    let (uluma, ustride, uw, uh) = padded_unique.luma();
     let unique_search =
-        crate::intrabc::BvSearch::new(uluma, ustride, (uw, uh), syntax.superblock_size4() * 4);
+        crate::intrabc::BvSearch::of_source(&padded_unique, syntax.superblock_size4() * 4);
     residual_unique.intrabc = Some(&unique_search);
     let mut off = Vec::new();
     crate::intrabc::intrabc_choices(

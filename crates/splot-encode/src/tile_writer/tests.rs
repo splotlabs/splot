@@ -11,12 +11,12 @@ use std::collections::HashSet;
 
 use crate::encoder_syntax::{
     ChromaMode, Dip, EncoderSyntaxError, IST_SETS, IntraMode, IntraModes, IntraTileSyntax, Ist,
-    LeafBlock, MAX_CFL_ALPHA, Mrl, PALETTE_COLORS, Palette, PartitionNode, TX_PARTITIONS,
-    TileSamples, TransformBlock, coefficient_scan,
+    LeafBlock, MAX_CFL_ALPHA, Mrl, PALETTE_COLORS, Palette, PartitionNode, ReconFrame, Samples,
+    TX_PARTITIONS, TransformBlock, coefficient_scan,
 };
 use splot_core::headers::frame::TxMode;
 use splot_core::tables::conversion::TX_WIDTH;
-use splot_recon::{BitDepth, DecodedFrame, PlaneId};
+use splot_recon::BitDepth;
 
 use super::*;
 use crate::test_support::{Rng, assert_same_samples, avm_decode, avm_decoder, decode, raw_bytes};
@@ -326,12 +326,7 @@ impl RandomLevels {
 impl ResidualCoder for RandomLevels {
     /// Random lines of indices, some uniform or copies of the line before,
     /// along rows or, for a third of the leaves, along columns.
-    fn palette_map(
-        &mut self,
-        _: &TileSamples,
-        leaf: &LeafBlock,
-        palette: &Palette,
-    ) -> Result<&[u8]> {
+    fn palette_map(&mut self, _: &Samples, leaf: &LeafBlock, palette: &Palette) -> Result<&[u8]> {
         let (w, h) = leaf.dimensions()?;
         let size = u64::from(palette.size);
         let columns = self.rng.below(3) == 0;
@@ -691,7 +686,7 @@ fn encode_case(
     case: &Case,
     seed: u64,
     coverage: TxCoverage,
-) -> (Vec<u8>, DecodedFrame<u16>, ModePicker, TxCoverage) {
+) -> (Vec<u8>, ReconFrame, ModePicker, TxCoverage) {
     let seq = build_encoder_sequence_header(&EncoderStreamParams {
         width: case.width,
         height: case.height,
@@ -804,13 +799,8 @@ fn assert_round_trip_modes(
     coverage: TxCoverage,
 ) -> (Vec<u8>, ModePicker, TxCoverage) {
     let (unit, recon, modes, coverage) = encode_case(case, seed, coverage);
-    let view = recon.as_frame_ref();
-    let expected = raw_bytes(
-        [PlaneId::Y, PlaneId::U, PlaneId::V]
-            .into_iter()
-            .flat_map(|plane| view.plane(plane).unwrap().visible_rows()),
-        case.bit_depth(),
-    );
+    let samples = recon.samples();
+    let expected = raw_bytes(samples.iter().map(Vec::as_slice), case.bit_depth());
     let name = format!(
         "{}x{} {:?} sb {:?} seed {seed}",
         case.width, case.height, case.bit_depth, case.sb_size
@@ -1869,12 +1859,7 @@ fn cfl_chroma_of_a_128x128_leaf_reads_the_whole_luma() {
         splot_core::types::ExtendedLayerId::BASE,
     )
     .unwrap();
-    let view = recon.as_frame_ref();
-    let expected = raw_bytes(
-        [PlaneId::Y, PlaneId::U, PlaneId::V]
-            .into_iter()
-            .flat_map(|plane| view.plane(plane).unwrap().visible_rows()),
-        case.bit_depth(),
-    );
+    let samples = recon.samples();
+    let expected = raw_bytes(samples.iter().map(Vec::as_slice), case.bit_depth());
     assert_same_samples(&decode(&unit), &expected, "128x128 CFL leaf");
 }

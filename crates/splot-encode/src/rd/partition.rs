@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::{Bits, Lambda, RdCost};
-use crate::encoder_syntax::TileSamples;
+use crate::encoder_syntax::Samples;
 use crate::hme::FrameMotion;
 use crate::intrabc::BvSearch;
 use crate::preset::{PresetContext, PresetParams};
@@ -1170,7 +1170,7 @@ fn effective_pd_window(preset: &PresetParams, context: PresetContext) -> u8 {
 /// and `fast_partition == 0`.
 pub(crate) fn select_first_pass_levels(
     open_loop: Option<&[Option<Arc<FrameMotion>>]>,
-    source: (&TileSamples, Option<&BvSearch>),
+    source: (&Samples, Option<&BvSearch>),
     rect: Option<(usize, usize, usize)>,
     (lambda, depth): (Lambda, u32),
     (preset, context): (&PresetParams, PresetContext),
@@ -1209,7 +1209,7 @@ const INTRA_PD0_RATE_SCALE: u128 = 4;
 #[cold]
 #[inline(never)]
 pub(crate) fn first_pass_intra_levels(
-    (samples, copies): (&TileSamples, Option<&BvSearch>),
+    (samples, copies): (&Samples, Option<&BvSearch>),
     (left, top, side): (usize, usize, usize),
     (lambda, depth): (Lambda, u32),
     (preset, context): (&PresetParams, PresetContext),
