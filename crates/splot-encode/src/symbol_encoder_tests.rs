@@ -527,7 +527,11 @@ fn adapted_rows_match_the_scalar_update_of_the_decoder() {
                 let mut coded = row.clone();
                 let mut encoder = SymbolEncoder::with_config(trusted);
                 let mut session = encoder.try_fast_coeff_session().unwrap();
-                if session.emit_dyn(&mut coded, symbol as u8).is_ok() {
+                let emitted = session.emit_dyn(&mut coded, symbol as u8);
+                let mut general = SymbolEncoder::with_config(trusted);
+                let written = general.write_symbol_u16(&mut row.clone(), Symbol::new(symbol as u8));
+                assert_eq!(emitted.is_ok(), written.is_ok(), "{row:?} symbol {symbol}");
+                if emitted.is_ok() {
                     assert_eq!(coded, expected, "{row:?} symbol {symbol}");
                 }
             }
