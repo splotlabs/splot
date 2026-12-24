@@ -394,7 +394,7 @@ fn bawp_streams_decode_on_any_thread_count() {
 }
 
 /// `(preset, mini_gop_size)` of the fade streams.
-const FADES: [(u8, &str); 3] = [(4, "8"), (8, "8"), (8, "1")];
+const FADES: [(u8, &str); 4] = [(4, "8"), (8, "8"), (8, "1"), (10, "8")];
 
 /// 14 frames of a 10-bit fade with a scene cut inside it, and their recon.
 fn fade_stream((preset, mini_gop): (u8, &str), threads: usize) -> (Vec<Vec<u8>>, Vec<u8>) {

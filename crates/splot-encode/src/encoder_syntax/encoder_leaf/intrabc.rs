@@ -270,15 +270,15 @@ impl EncoderInterTile {
             (u32::from(subsampling.0), u32::from(subsampling.1)),
             ByteOffset::new(0),
         )?;
-        decode_intrabc::IntrabcReconCommand::new(
+        let command = decode_intrabc::IntrabcReconCommand::new(
             prediction,
             None,
             0,
             self.qindex,
             false,
             self.bit_depth,
-        )
-        .predict_u16(backend, workspace)
+        );
+        CodecSample::predict_intrabc_block(backend, workspace, &command)
     }
 
     /// Publishes a coded IntraBC leaf with block vector `mv`, `morph_pred =

@@ -11,12 +11,11 @@ use super::{
     EncoderReferences, EncoderSyntaxError, FrameStart, IntraTileSyntax, LeafBlock, Result, rule,
     tile_ranges,
 };
-use splot_decode::codec_shared::filters::gdf::{
-    GdfBlockGrid, GdfReferenceContext, apply_stripe, gdf_stripe_row,
-};
+use splot_decode::codec_shared::CodecSample;
+use splot_decode::codec_shared::filters::gdf::{GdfBlockGrid, GdfReferenceContext, gdf_stripe_row};
 use splot_decode::codec_shared::tile_payload::cdf::TileCdfSelector;
 use splot_decode::codec_shared::tile_payload::tile_frontier::minimal_partition_frame_facts;
-use splot_recon::{DecodedFrame, LoopRestorationSource, ReconSample};
+use splot_recon::{DecodedFrame, LoopRestorationSource};
 
 /// The sample GDF adds its errors to: every `i8` error on it fits either sample type.
 const GDF_ERROR_BASE: u8 = 1 << 7;
@@ -181,7 +180,7 @@ impl GdfFlags<'_> {
 /// has a lossless segment (whose samples GDF leaves alone), `core` has
 /// `use_bru == 1` (use [`gdf_errors_with_recorder`] with a [`super::FilterRecorder`]
 /// so § 7.20.5 BRU gating is applied), or a GDF stage rejects its inputs.
-pub fn gdf_errors<T: ReconSample>(
+pub fn gdf_errors<T: CodecSample>(
     seq: &SequenceHeader,
     core: &FrameHeaderCore,
     (deblocked, cdef): (&DecodedFrame<T>, &DecodedFrame<T>),
@@ -197,7 +196,7 @@ pub fn gdf_errors<T: ReconSample>(
 /// Returns [`EncoderSyntaxError`] for the same conditions as [`gdf_errors`],
 /// when `core` has `use_bru == 1` without a `recorder`, or when recorded BRU
 /// superblock modes fail § 7.2 validation.
-pub fn gdf_errors_with_recorder<T: ReconSample>(
+pub fn gdf_errors_with_recorder<T: CodecSample>(
     seq: &SequenceHeader,
     core: &FrameHeaderCore,
     (deblocked, cdef): (&DecodedFrame<T>, &DecodedFrame<T>),
@@ -252,19 +251,18 @@ pub fn gdf_errors_with_recorder<T: ReconSample>(
         let sep = cdef_y
             .get(sep_start..)
             .ok_or_else(|| EncoderSyntaxError::Unsupported("GDF stripe"))?;
-        apply_stripe(
+        T::add_gdf_errors(
             backend,
             core,
             (width, height, start, stripe_h, width),
-            Some((sep, cdef_stride)),
+            (sep, cdef_stride),
             &mut output,
-            (grid.as_ref(), None),
+            grid.as_ref(),
             cdef.bit_depth(),
             disable_across_tiles,
             reference,
             bru_modes.as_deref(),
-            true,
-            |src, row_y| {
+            &|src, row_y| {
                 let (plane, stride) = match src {
                     LoopRestorationSource::CurrFrame => (deblocked_y, deblocked_stride),
                     LoopRestorationSource::CdefFrame => (cdef_y, cdef_stride),

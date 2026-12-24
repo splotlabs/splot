@@ -25,7 +25,7 @@ use crate::bitstream::byte_stream::SourceBytes;
 use crate::bitstream::tile_payload::{
     BlockTarget, CoeffBlock, FrameCdfSubset, FrameQuantizerDeltasScope, FrameSegmentIdMap,
     GeneralIntraResidualError, QuantizerContext, ResidualScratch,
-    add_cctx_pair_residual_in_place_with, add_coeff_block_residual_with, with_residual_scratch,
+    add_cctx_pair_residual_in_place_with, add_coeff_block_residual_with,
 };
 use crate::error::{DecodeError, DecodeHeaderStateError, DecodeReferenceStateError};
 use crate::pipeline::frame_engine::finish::{FilterSinkSetup, FrameWalk, WalkStage};
@@ -662,22 +662,7 @@ inter_fns! {
         let (sa, sb) = (a.relative_dist(cur), b.relative_dist(cur));
         usize::from((sa < 0 && sb < 0) || (sa > 0 && sb > 0) || sa.abs() != sb.abs() || a.is_restricted() != b.is_restricted())
     };
-    pub fn add_inter_residual_u16(backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, u16>, residual: &InterResidual, residual_blocks: &[InterResidualBlock], residual_coeffs: &[i32], qindex: u32, luma_use_tcq: bool, use_ddt: bool, bit_depth: BitDepth) -> Result<()> => add_inter_residual_to_workspace(backend, sink, residual, residual_blocks, residual_coeffs, qindex, luma_use_tcq, use_ddt, bit_depth);
-    pub fn add_inter_residual_to_workspace[T: ReconSample](
-        backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, T>,
-        residual: &InterResidual, residual_blocks: &[InterResidualBlock], residual_coeffs: &[i32],
-        qindex: u32, luma_use_tcq: bool, use_ddt: bool, bit_depth: BitDepth,
-    ) -> Result<()> => {
-        if residual.blocks(residual_blocks).is_some_and(<[_]>::is_empty) { return Ok(()); }
-        let mut quantizer = QuantizerContext::from_tls();
-        with_residual_scratch(|scratch| {
-            add_inter_residual_to_workspace_with(
-                backend, sink, scratch, &mut quantizer, residual, residual_blocks, residual_coeffs,
-                qindex, luma_use_tcq, use_ddt, bit_depth,
-            )
-        })
-    };
-    pub(in crate::prediction::inter) fn add_inter_residual_to_workspace_with[T: ReconSample](
+    pub(crate) fn add_inter_residual_to_workspace_with[T: ReconSample](
         backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, T>,
         scratch: &mut ResidualScratch, quantizer: &mut QuantizerContext, residual: &InterResidual,
         residual_blocks: &[InterResidualBlock], residual_coeffs: &[i32],

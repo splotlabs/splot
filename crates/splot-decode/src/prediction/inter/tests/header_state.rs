@@ -375,7 +375,7 @@ test_fns! {
         for (dim, block_range, blocks, base_q, expected) in residual_cases {
             let mut ws = crate::pipeline::reconstruct::new_general_intra_workspace::<u8>(dim, dim, BitDepth::Eight, PixelFormat::Yuv420).unwrap();
             let err = crate::test_support::with_auto_backend!(backend => {
-                inter::add_inter_residual_to_workspace(backend, &mut CurrentFrameSurface::Frame(&mut ws), &inter::InterResidual { block_range }, &blocks, &[], base_q, false, false, BitDepth::Eight)
+                crate::codec_shared::CodecSample::add_inter_residual(backend, &mut CurrentFrameSurface::Frame(&mut ws), &inter::InterResidual { block_range }, &blocks, &[], base_q, false, false, BitDepth::Eight)
             }).unwrap_err();
             assert_header_err(&err, &expected);
         }

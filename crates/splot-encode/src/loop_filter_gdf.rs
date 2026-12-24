@@ -62,7 +62,10 @@ impl Search<'_> {
         count: usize,
     ) -> Result<Option<(FrameGdf, Vec<u8>)>> {
         let bit_depth = u32::from(self.info.bit_depth().bits());
-        let order = candidates(self.qindex, bit_depth);
+        let mut order = candidates(self.qindex, bit_depth).to_vec();
+        if self.fast_level == 1 {
+            order.retain(|&(qc_idx, _)| qc_idx >= 2);
+        }
         let chosen = &order[..count.min(order.len())];
         let Some(&(first_qc, first_scale)) = chosen.first() else {
             return Ok(None);

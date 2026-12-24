@@ -20,30 +20,20 @@ pub(super) fn cctx_allowed(frame: FrameTileCtx, tx: TxShape) -> bool {
 }
 
 /// Predicts the U and V blocks of one chroma plan and adds their residuals.
-pub fn reconstruct_chroma_pair<T: ReconSample>(
+pub(crate) fn reconstruct_chroma_pair<T: ReconSample>(
     ctx: &mut ReconStep<'_, T>,
     block_decoded: &TileBlockDecodedState,
     plan: &ResidualPlanePlan,
     [u, v]: [CoeffBlock<'_>; 2],
 ) -> core::result::Result<(), GeneralIntraResidualError> {
     let cctx_type = u.cctx_type().unwrap_or(0);
-    if cctx_type == 0 {
-        return plan.reconstruct(
-            ctx,
-            block_decoded,
-            &[(PlaneId::U, u), (PlaneId::V, v)],
-            None,
-        );
+    let cctx = cctx_type != 0;
+    let own = if cctx { [CoeffBlock::EMPTY; 2] } else { [u, v] };
+    let own = [(PlaneId::U, own[0]), (PlaneId::V, own[1])];
+    plan.reconstruct(ctx, block_decoded, &own, None)?;
+    if !cctx {
+        return Ok(());
     }
-    plan.reconstruct(
-        ctx,
-        block_decoded,
-        &[
-            (PlaneId::U, CoeffBlock::EMPTY),
-            (PlaneId::V, CoeffBlock::EMPTY),
-        ],
-        None,
-    )?;
     let size = plan.tx.rect_size()?;
     let (scratch, quantizer) = ctx.scratch.residual.split_mut();
     add_cctx_pair_residual_in_place_with(

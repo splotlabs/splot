@@ -394,9 +394,8 @@ inter_fns! {
         }
         Ok(())
     };
-    pub fn predict_block_u16(backend: splot_core::simd::SimdBackend, scratch: &mut TipReconstructScratch, sink: &mut CurrentFrameSurface<'_, u16>, records: &mut Vec<TemporalMotionBlock>, predict: bool, placed: &PlacedInterBlock, frame: &TipFramePlan, temporal: &TemporalMvContext, references: [ReferenceSamples<'_, u16>; 2]) -> Result<()> => mc::with_mc_scratch(|mc| predict_block(backend, scratch, sink, Some(records), predict, (placed.geom(), placed.block.mv), frame, temporal, references, ByteOffset::new(0), mc));
     /// Derives one § 7.13.3.2 TIP block's units and, with `records`, every unit's § 7.22 temporal record; with `predict`, it also predicts the block into `sink`.
-    pub(super) fn predict_block[T: ReconSample](
+    pub(crate) fn predict_block[T: ReconSample](
         backend: splot_core::simd::SimdBackend, scratch: &mut TipReconstructScratch,
         sink: &mut CurrentFrameSurface<'_, T>, mut records: Option<&mut Vec<TemporalMotionBlock>>,
         predict: bool, (geom, mv): (PlacedInterGeometry, MotionVector), frame: &TipFramePlan, temporal: &TemporalMvContext,
