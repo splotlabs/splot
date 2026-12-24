@@ -1214,7 +1214,7 @@ fn select_hme_refs(sads: &[Option<u32>], backward_mask: u16, margin: u8) -> u16 
 
 #[cfg(test)]
 mod tests {
-    use super::planes::Pyramid;
+    use super::planes::{Pyramid, next_id};
     use super::*;
     use crate::hme::Plane;
     use crate::padded_source::PaddedSource;
@@ -1427,6 +1427,7 @@ mod tests {
             });
             MotionSearch {
                 planes: ByDepth::Ten(SearchPlanes {
+                    id: next_id(),
                     references: vec![Pyramid::build(Arc::new(reference), false, false)],
                     source: Pyramid::build(Arc::new(source), false, false),
                 }),
@@ -1758,6 +1759,45 @@ mod tests {
         decoded.read(0, check).unwrap();
     }
 
+    /// The SATD of a block does not depend on the predictions that the thread
+    /// kept from the measures before it.
+    fn check_kept(search: &MotionSearch, syntax: &IntraTileSyntax) {
+        let satd = |lists: &[_], filter, block| {
+            let satd = search.prediction_satd(syntax, lists, filter, block);
+            satd.unwrap()
+        };
+        let list = |i: i32| {
+            let (row, col) = (3 * i, 5 - 2 * i);
+            ((i % 2) as usize, MotionVector { row, col })
+        };
+        let block = (40, 24, 16, 16);
+        let pairs = [
+            (0, 1),
+            (0, 0),
+            (2, 1),
+            (3, 4),
+            (1, 5),
+            (5, 0),
+            (6, 6),
+            (1, 2),
+        ];
+        let measures = pairs.iter().flat_map(|&(a, b)| {
+            let filters = [InterpolationFilter::EightTap, InterpolationFilter::Bilinear];
+            let lists = [vec![list(a), list(b)], vec![list(b)]];
+            lists
+                .into_iter()
+                .flat_map(move |lists| filters.map(|filter| (lists.clone(), filter)))
+        });
+        let measures: Vec<_> = measures.collect();
+        let kept: Vec<_> = (measures.iter())
+            .map(|(lists, filter)| satd(lists, *filter, block))
+            .collect();
+        for ((lists, filter), kept) in measures.iter().zip(kept) {
+            satd(&[list(0)], *filter, (0, 0, 8, 8));
+            assert_eq!(kept, satd(lists, *filter, block), "{lists:?} {filter:?}");
+        }
+    }
+
     /// The bytes of 8-bit video give the search the same vectors and costs as
     /// the same samples in words, for the search limits of every preset, with
     /// references of the size of the frame and of a larger one. The SAD at a
@@ -1827,6 +1867,8 @@ mod tests {
                 for (found, expected) in answers(&bytes, syntax, size).iter().zip(&expected) {
                     assert_eq!(found, expected, "preset {index}, size {size:?}");
                 }
+                check_kept(&bytes, syntax);
+                check_kept(&words, word_syntax);
                 if size == SIZE {
                     let pair = source.as_ref().zip(syntax.reference_luma().unwrap());
                     by_depth!(pair.unwrap(), (source, decoded) => {
