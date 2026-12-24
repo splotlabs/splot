@@ -27,19 +27,11 @@ pub(crate) fn reconstruct_chroma_pair<T: ReconSample>(
     [u, v]: [CoeffBlock<'_>; 2],
 ) -> core::result::Result<(), GeneralIntraResidualError> {
     let cctx_type = u.cctx_type().unwrap_or(0);
-    let own = |plane, block| {
-        (
-            plane,
-            if cctx_type == 0 {
-                block
-            } else {
-                CoeffBlock::EMPTY
-            },
-        )
-    };
-    let blocks = [own(PlaneId::U, u), own(PlaneId::V, v)];
-    plan.reconstruct(ctx, block_decoded, &blocks, None)?;
-    if cctx_type == 0 {
+    let cctx = cctx_type != 0;
+    let own = if cctx { [CoeffBlock::EMPTY; 2] } else { [u, v] };
+    let own = [(PlaneId::U, own[0]), (PlaneId::V, own[1])];
+    plan.reconstruct(ctx, block_decoded, &own, None)?;
+    if !cctx {
         return Ok(());
     }
     let size = plan.tx.rect_size()?;
