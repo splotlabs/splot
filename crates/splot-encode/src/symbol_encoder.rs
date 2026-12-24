@@ -1081,7 +1081,7 @@ pub struct FastCoeffSession<'a> {
 impl FastCoeffSession<'_> {
     #[cold]
     #[inline(never)]
-    fn settle(&mut self, mut low: u64, mut low_bits: u32) -> WriteResult<(u64, u32)> {
+    fn settle(&mut self, mut low: u64, mut low_bits: u32) -> WriteResult<()> {
         let settled = &self.encoder.settled;
         if settled.capacity().saturating_sub(settled.len()) < 4 {
             self.encoder.grow_settled()?;
@@ -1095,7 +1095,8 @@ impl FastCoeffSession<'_> {
             self.encoder.settled.push(byte as u8);
             low &= (1 << low_bits) - 1;
         }
-        Ok((low, low_bits))
+        (self.low, self.low_bits) = (low, low_bits);
+        Ok(())
     }
 
     #[expect(
@@ -1136,12 +1137,13 @@ impl FastCoeffSession<'_> {
         }
         let width = prev - cur;
         let bits = SYMBOL_VALUE_BITS - floor_log2_u32(width);
-        let mut low = (self.low + u64::from(cur)) << bits;
-        let mut low_bits = self.low_bits + bits;
+        let low = (self.low + u64::from(cur)) << bits;
+        let low_bits = self.low_bits + bits;
         if low_bits >= SETTLE_BITS {
-            (low, low_bits) = self.settle(low, low_bits)?;
+            self.settle(low, low_bits)?;
+        } else {
+            (self.low, self.low_bits) = (low, low_bits);
         }
-        (self.low, self.low_bits) = (low, low_bits);
         self.range = width << bits;
         self.coded_bits += u64::from(bits);
         self.syms += 1;
