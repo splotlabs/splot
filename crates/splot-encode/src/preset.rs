@@ -429,15 +429,15 @@ pub struct PresetParams {
     /// coarser block precisions, and coarse differences derive one sign.
     pub mvd_tools: [bool; 3],
     /// Extended partitions: `0` off, `1` adds `HORZ_3` and `VERT_3`, `2` also
-    /// the uneven 4-way shapes. `2` at p0-p2; `0` in p3..p10.
+    /// the uneven 4-way shapes. `2` at p0 and p1; `0` in p2..p10.
     pub ext_partitions: u8,
     /// A three-way shape is tried only when the `NONE` cost is within this
     /// margin, in 1/256, of the best cost so far; `255` always tries it. `8`
-    /// at p0, `4` at p1 and p2; `0` in p3..p10.
+    /// at p0, `4` at p1; `0` in p2..p10.
     pub ext_three_way_margin: u8,
     /// An uneven four-way shape is tried only when the three-way shape of its
     /// axis costs within this margin, in 1/256, of the best; `255` always. `4`
-    /// at p0, `2` at p1 and p2; `0` in p3..p10.
+    /// at p0, `2` at p1; `0` in p2..p10.
     pub ext_four_way_margin: u8,
     /// Two-pass partition decision: an inter-frame superblock with
     /// lookahead motion takes first-pass levels from the open-loop motion
@@ -784,14 +784,14 @@ pub struct PresetParams {
     /// with `global_motion` where the content turns or zooms, at `2` in a
     /// layer that picks warp. A leaf gives this many warp models of its best
     /// translational reference an RD trial when their luma SATD plus rate
-    /// beats its `NEWMV`. `2` at p0-p2, `1` at p3-p7, `0` from p8.
+    /// beats its `NEWMV`. `2` at p0 and p1, `1` at p2-p7, `0` from p8.
     pub warp: u8,
     /// Global motion (`enable_global_motion`), `0..=2`: inter frames code
     /// `use_global_motion` with the models the lookahead estimates; `2`
     /// estimates `ROTZOOM` and `AFFINE` models (§ 5.18.9.1) from quarter-
     /// sample vectors and keeps one only where its § 7.13.3.19 block warp
     /// beats the zero model and the best translation by its parameter bits.
-    /// `2` at p0-p2, `1` at p3-p7, `0` from p8.
+    /// `2` at p0 and p1, `1` at p2-p7, `0` from p8.
     pub global_motion: u8,
     /// With `global_motion`, inter frames code the `our_ref` and `their_ref`
     /// (§ 5.18.9.1) of the fewest parameter bits; off, `our_ref =
@@ -799,7 +799,7 @@ pub struct PresetParams {
     pub global_motion_predict: bool,
     /// Compound types beyond `COMPOUND_AVERAGE`, `0..=2`: `1` searches
     /// wedge and difference-weighted masks (`enable_masked_compound`), `2`
-    /// also `cwp_idx` weights (`enable_cwp`). `2` at p0-p6, `0` from p7.
+    /// also `cwp_idx` weights (`enable_cwp`). `2` at p0-p8, `0` from p9.
     pub compound_types: u8,
     /// `enable_imp_msk_bld`: `COMPOUND_AVERAGE` and TIP blocks blend with
     /// the implicit mask the decoder derives, and the compound shortlist
@@ -1793,11 +1793,11 @@ preset_table! {
                                [    1,     1,     1,     1,     1,     1,     1,     1,     2,     2,     2],
                                [    1,     1,     1,     1,     1,     1,     1,     2,     2,     2,     2]]),
         "Depth of the search for extended partition shapes. Zero disables this search." [0, 2]
-        ext_partitions:        [    2,     2,     2,     0,     0,     0,     0,     0,     0,     0,     0],
+        ext_partitions:        [    2,     2,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Cost margin in units of 1/256 for testing three-way partitions. Use 255 to always test these partitions."
-        ext_three_way_margin:  [    8,     4,     4,     0,     0,     0,     0,     0,     0,     0,     0],
+        ext_three_way_margin:  [    8,     4,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Cost margin in units of 1/256 for testing four-way partitions. Use 255 to always test these partitions."
-        ext_four_way_margin:   [    4,     2,     2,     0,     0,     0,     0,     0,     0,     0,     0],
+        ext_four_way_margin:   [    4,     2,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Maximum difference in binary partition levels from the first-pass decision. Use 255 to search every partition."
         pd_window:             frames_sd([
                                [  255,     6,     6,     4,     2,     2,     2,     2,     2,     2,     0],
@@ -2051,13 +2051,13 @@ preset_table! {
         "Refine TIP motion vectors. Requires opfl or refinemv."
         tip_refinemv:          [ true,  true,  true,  true,  true,  true,  true,  true, false, false, false],
         "Warped motion search level. Zero disables warp." [0, 2]
-        warp:                  [    2,     2,     2,     1,     1,     1,     1,     1,     0,     0,     0],
+        warp:                  [    2,     2,     1,     1,     1,     1,     1,     1,     0,     0,     0],
         "Global motion search level. Zero disables global motion search." [0, 2]
-        global_motion:         [    2,     2,     2,     1,     1,     1,     1,     1,     0,     0,     0],
+        global_motion:         [    2,     2,     1,     1,     1,     1,     1,     1,     0,     0,     0],
         "Predict global motion parameters from reference frames. Requires global_motion."
-        global_motion_predict: [ true,  true,  true, false, false, false, false, false, false, false, false],
+        global_motion_predict: [ true,  true, false, false, false, false, false, false, false, false, false],
         "Number of compound prediction types to search beyond the basic type." [0, super::MAX_COMPOUND_TYPES as i32]
-        compound_types:        [    2,     2,     2,     2,     2,     2,     2,     0,     0,     0,     0],
+        compound_types:        [    2,     2,     2,     2,     2,     2,     2,     2,     2,     0,     0],
         "Allow implicit masks in compound prediction."
         implicit_mask:         [false, false, false, false, false, false, false, false, false, false, false],
         "Test a blend of inter and intra predictions."
@@ -2336,6 +2336,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             subpel_depth: [3, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2][i],
             eighth_pel_max_qindex: if i == 0 { 128 } else { 0 },
             compound_candidates: [6, 6, 6, 6, 4, 4, 3, 2, 1, 1, 1][i],
+            compound_types: if i < 7 { 2 } else { 0 },
             fast_me: match i {
                 0..=3 => Levels::all(0),
                 9 | 10 => Levels::all(2),

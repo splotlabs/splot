@@ -107,9 +107,12 @@ static MATRICES: LazyLock<Vec<ForwardMatrix>> = LazyLock::new(|| {
     let mut out = Vec::with_capacity(KINDS.len() * 8);
     for kind in KINDS {
         for log2n in 2..=5 {
-            for rescaled in [false, true] {
-                let raw = forward_matrix(kind, log2n, rescaled);
-                let plan = classify_matrix(&raw, 1usize << log2n, log2n);
+            let n = 1usize << log2n;
+            let matrix = invert(inverse_matrix(kind, log2n), n);
+            for rescale in [1.0, 4096.0 / 2896.0] {
+                let scale = f64::from(1u32 << (12 + EXTRA_BITS)) * n as f64 * rescale;
+                let raw: Box<[i32]> = matrix.iter().map(|v| (v * scale).round() as i32).collect();
+                let plan = classify_matrix(&raw, n, log2n);
                 out.push(ForwardMatrix { raw, plan });
             }
         }
@@ -268,16 +271,6 @@ fn invert(mut a: Vec<f64>, n: usize) -> Vec<f64> {
         }
     }
     inv
-}
-
-fn forward_matrix(kind: InverseTransform2dDim, log2n: u32, rescaled: bool) -> Box<[i32]> {
-    let n = 1usize << log2n;
-    let rescale = if rescaled { 4096.0 / 2896.0 } else { 1.0 };
-    let scale = f64::from(1u32 << (12 + EXTRA_BITS)) * n as f64 * rescale;
-    invert(inverse_matrix(kind, log2n), n)
-        .iter()
-        .map(|v| (v * scale).round() as i32)
-        .collect()
 }
 
 /// A validated forward 2D transform: the encoder inverse of one § 7.15.4.1

@@ -940,6 +940,13 @@ pub struct TileEnd {
 /// Saved initial CDFs of a tile for single-column wavefront row reuse.
 pub(crate) struct SavedTileCdfs(TileCdfSubset);
 
+#[derive(Default)]
+pub(crate) struct ResidualScratch {
+    pub(crate) levels: Vec<Vec<i32>>,
+    pub(crate) eobs: Vec<usize>,
+    pub(crate) coeff_grid: Option<CoeffLevels>,
+}
+
 /// One tile's CDF rows, neighbour state, and reconstruction.
 pub struct IntraTileSyntax {
     backend: SimdBackend,
@@ -978,6 +985,7 @@ pub struct IntraTileSyntax {
     palette_unit: Vec<u8>,
     /// The mode symbols of the last inter leaf priced or written, reused.
     mode_symbols: Vec<(TileCdfSelector, u8)>,
+    pub(crate) residual: ResidualScratch,
     /// Skip pixel reconstruction in `Replay` pass when Pass 1 already built
     /// the unfiltered frame and filter recorder.
     skip_pixel_recon: bool,
@@ -1084,6 +1092,7 @@ impl IntraTileSyntax {
             palette_map: Vec::new(),
             palette_unit: Vec::new(),
             mode_symbols: Vec::new(),
+            residual: ResidualScratch::default(),
             skip_pixel_recon: false,
         })
     }

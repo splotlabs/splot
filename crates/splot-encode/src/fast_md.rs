@@ -739,7 +739,8 @@ fn choose_leaf_candidates(
 }
 
 /// Fast inter leaf selection by SATD and mode bits: skip mode, single
-/// references, TIP and compounds, and intra modes when the inter SATD is high.
+/// references, TIP, compounds and the best type of the best compound, and intra
+/// modes when the inter SATD is high.
 /// Screen content takes neither the second skip-mode index nor compounds: at
 /// preset 10 they cost it 0.6% and 0.4%.
 #[allow(clippy::too_many_arguments, reason = "borrows the state in parts")]
@@ -776,6 +777,7 @@ fn choose_inter_leaf(
         if best.is_none_or(|(b_cost, ..)| cost < b_cost) {
             *best = Some((cost, dist, bits_whole, choice));
         }
+        cost
     };
 
     if screen_tools && syntax.skip_mode_allowed(leaf) {
@@ -1151,12 +1153,16 @@ fn choose_inter_leaf(
             local_warp: false,
             blend: CompoundType::default(),
         };
+        let mut best_comp: Option<(u64, u64, u32, u64, CompoundModes)> = None;
         let mut try_comp = |comp: CompoundModes, bits: u32, vectors: u64| {
             let pred = InterPrediction::Compound(comp);
             if let Ok(mvs) = syntax.inter_mvs(leaf, pred) {
                 let lists = [(0, mvs[0]), (1, mvs[1])];
                 let dist = motion.prediction_satd(syntax, &lists, eval_filter, rect)?;
-                consider(&mut best, dist, bits, vectors, LeafChoice::inter(pred));
+                let cost = consider(&mut best, dist, bits, vectors, LeafChoice::inter(pred));
+                if best_comp.is_none_or(|(least, ..)| cost < least) {
+                    best_comp = Some((cost, dist, bits, vectors, comp));
+                }
             }
             Ok::<(), TileWriterError>(())
         };
@@ -1188,6 +1194,23 @@ fn choose_inter_leaf(
                     ..base_comp
                 };
                 try_comp(comp, 6, vectors)?;
+            }
+        }
+        if inputs.preset.compound_types > 0
+            && let Some((_, dist, bits, vectors, comp)) = best_comp
+            && dist > 2 * area
+            && best.is_some_and(|(_, d, ..)| dist <= d.saturating_mul(3) / 2 + area)
+            && let Some(blend) =
+                staged::eval_compound_blend(syntax, coder, motion, leaf, comp, dist)?
+        {
+            let type_bits = match blend {
+                CompoundType::Wedge { .. } => 7,
+                _ => 2,
+            };
+            let pred = InterPrediction::Compound(CompoundModes { blend, ..comp });
+            if let Some(satd) = staged::luma_pred_satd(syntax, leaf, pred)? {
+                let choice = LeafChoice::inter(pred);
+                consider(&mut best, satd, bits + type_bits, vectors, choice);
             }
         }
     }
