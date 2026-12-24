@@ -8,20 +8,20 @@ use splot_tables::tables::transform_1d::{
     DCT_KERNEL32, DDTX_KERNEL8, DDTX_KERNEL16, FDST_KERNEL4, FDST_KERNEL8, FDST_KERNEL16,
 };
 
-const fn pair_kernel<const N: usize, const H: usize>(
+use super::Basis::{self, Direct, Odd, Reversed};
+
+const fn pair_kernel<const N: usize, const W: usize, const H: usize>(
     kernel: &[[i32; N]; N],
-    reversed: bool,
-) -> [[u32; N]; H] {
-    assert!(2 * H == N);
-    let mut out = [[0u32; N]; H];
+    basis: Basis,
+) -> [[u32; W]; H] {
+    assert!(W == 2 * H && W == basis.size(N));
+    let mut out = [[0; W]; H];
     let mut q = 0;
     while q < H {
         let mut i = 0;
-        while i < N {
-            let column = if reversed { N - 1 - i } else { i };
-            let (low, high) = (kernel[2 * q][column], kernel[2 * q + 1][column]);
-            assert!(low == low as i16 as i32 && high == high as i16 as i32);
-            out[q][i] = (low as u16 as u32) | ((high as u16 as u32) << 16);
+        while i < W {
+            let [low, high] = basis.pair(kernel, q, i);
+            out[q][i] = pack(low, high);
             i += 1;
         }
         q += 1;
@@ -29,7 +29,8 @@ const fn pair_kernel<const N: usize, const H: usize>(
     out
 }
 
-const fn diagonal<const N: usize>(scale: i32) -> [[i32; N]; N] {
+const fn diagonal<const N: usize>() -> [[i32; N]; N] {
+    let scale = super::identity_scale(N);
     let mut out = [[0; N]; N];
     let mut i = 0;
     while i < N {
@@ -39,177 +40,81 @@ const fn diagonal<const N: usize>(scale: i32) -> [[i32; N]; N] {
     out
 }
 
-pub(super) static IDENTITY4: [[u32; 4]; 2] = pair_kernel(&diagonal(128), false);
-pub(super) static IDENTITY8: [[u32; 8]; 4] = pair_kernel(&diagonal(181), false);
-pub(super) static DCT4: [[u32; 4]; 2] = pair_kernel(&DCT_KERNEL4, false);
-pub(super) static ADST4: [[u32; 4]; 2] = pair_kernel(&ADST_KERNEL4, false);
-pub(super) static FDST4: [[u32; 4]; 2] = pair_kernel(&FDST_KERNEL4, false);
-pub(super) static DCT8: [[u32; 8]; 4] = pair_kernel(&DCT_KERNEL8, false);
-pub(super) static ADST8: [[u32; 8]; 4] = pair_kernel(&ADST_KERNEL8, false);
-pub(super) static FDST8: [[u32; 8]; 4] = pair_kernel(&FDST_KERNEL8, false);
-pub(super) static DDTX8: [[u32; 8]; 4] = pair_kernel(&DDTX_KERNEL8, false);
-pub(super) static FDDT8: [[u32; 8]; 4] = pair_kernel(&DDTX_KERNEL8, true);
-pub(super) static DCT16: [[u32; 16]; 8] = pair_kernel(&DCT_KERNEL16, false);
-pub(super) static ADST16: [[u32; 16]; 8] = pair_kernel(&ADST_KERNEL16, false);
-pub(super) static FDST16: [[u32; 16]; 8] = pair_kernel(&FDST_KERNEL16, false);
-pub(super) static DDTX16: [[u32; 16]; 8] = pair_kernel(&DDTX_KERNEL16, false);
-pub(super) static FDDT16: [[u32; 16]; 8] = pair_kernel(&DDTX_KERNEL16, true);
-pub(super) static DCT32: [[u32; 32]; 16] = pair_kernel(&DCT_KERNEL32, false);
-pub(super) static DCT16_SPLIT: [[u32; 16]; 8] = split_pair_kernel(&DCT_KERNEL16);
-pub(super) static DCT32_EVEN: [[[u32; 8]; 2]; 4] = dct32_even_pairs();
-pub(super) static DCT32_ODD: [[[u32; 8]; 2]; 8] = dct32_odd_pairs();
+pub(super) static IDENTITY4: [[u32; 4]; 2] = pair_kernel(&diagonal::<4>(), Direct);
+pub(super) static IDENTITY8: [[u32; 8]; 4] = pair_kernel(&diagonal::<8>(), Direct);
+pub(super) static DCT4: [[u32; 4]; 2] = pair_kernel(&DCT_KERNEL4, Direct);
+pub(super) static ADST4: [[u32; 4]; 2] = pair_kernel(&ADST_KERNEL4, Direct);
+pub(super) static FDST4: [[u32; 4]; 2] = pair_kernel(&FDST_KERNEL4, Direct);
+pub(super) static DCT8: [[u32; 8]; 4] = pair_kernel(&DCT_KERNEL8, Direct);
+pub(super) static ADST8: [[u32; 8]; 4] = pair_kernel(&ADST_KERNEL8, Direct);
+pub(super) static FDST8: [[u32; 8]; 4] = pair_kernel(&FDST_KERNEL8, Direct);
+pub(super) static DDTX8: [[u32; 8]; 4] = pair_kernel(&DDTX_KERNEL8, Direct);
+pub(super) static FDDT8: [[u32; 8]; 4] = pair_kernel(&DDTX_KERNEL8, Reversed);
+pub(super) static DCT16: [[u32; 16]; 8] = pair_kernel(&DCT_KERNEL16, Direct);
+pub(super) static ADST16: [[u32; 16]; 8] = pair_kernel(&ADST_KERNEL16, Direct);
+pub(super) static FDST16: [[u32; 16]; 8] = pair_kernel(&FDST_KERNEL16, Direct);
+pub(super) static DDTX16: [[u32; 16]; 8] = pair_kernel(&DDTX_KERNEL16, Direct);
+pub(super) static FDDT16: [[u32; 16]; 8] = pair_kernel(&DDTX_KERNEL16, Reversed);
+pub(super) static DCT32: [[u32; 32]; 16] = pair_kernel(&DCT_KERNEL32, Direct);
 
-#[expect(
-    clippy::many_single_char_names,
-    reason = "kernel k, rows a to d, group g and output n, as in § 7.15.2.1"
-)]
-const fn dct32_even_pairs() -> [[[u32; 8]; 2]; 4] {
-    let k = &DCT_KERNEL32;
-    let mut out = [[[0u32; 8]; 2]; 4];
-    let mut g = 0;
-    while g < 4 {
-        let mut n = 0;
-        while n < 8 {
-            let (a, b, c, d) = (8 * g, 8 * g + 4, 8 * g + 2, 8 * g + 6);
-            assert!(k[a][15 - n] == k[a][n] && k[b][15 - n] == k[b][n]);
-            assert!(k[c][15 - n] == -k[c][n] && k[d][15 - n] == -k[d][n]);
-            out[g][0][n] = pack(k[a][n], k[b][n]);
-            out[g][1][n] = pack(k[c][n], k[d][n]);
-            n += 1;
-        }
-        g += 1;
-    }
-    out
-}
+/// The two-level 32-point pass and the 16-point pass both consume
+/// pairs of even and odd rows of the 16-point basis.
+pub(super) static DCT32_EVEN: [[[u32; 8]; 2]; 4] = [
+    [DCT8[0], ODD16[0]],
+    [DCT8[1], ODD16[1]],
+    [DCT8[2], ODD16[2]],
+    [DCT8[3], ODD16[3]],
+];
 
-#[expect(
-    clippy::many_single_char_names,
-    reason = "kernel k, rows a to d, group g and output n, as in § 7.15.2.1"
-)]
-const fn dct32_odd_pairs() -> [[[u32; 8]; 2]; 8] {
-    let k = &DCT_KERNEL32;
-    let mut out = [[[0u32; 8]; 2]; 8];
-    let mut s = 0;
-    while s < 8 {
-        let (a, b) = (4 * s + 1, 4 * s + 3);
-        let mut n = 0;
-        while n < 16 {
-            assert!(k[a][31 - n] == -k[a][n] && k[b][31 - n] == -k[b][n]);
-            n += 1;
-        }
-        n = 0;
-        while n < 8 {
-            out[s][0][n] = pack(k[a][n], k[b][n]);
-            out[s][1][n] = pack(k[a][15 - n], k[b][15 - n]);
-            n += 1;
-        }
-        s += 1;
-    }
-    out
-}
-
-pub(super) const TWO_LEVEL_ORDER: [u8; 32] = {
-    let words = [0, 4, 2, 6, 1, 3, 5, 7];
-    let mut order = [0u8; 32];
+pub(super) static DCT16_SPLIT: [[u32; 16]; 8] = {
+    let mut out = [[0; 16]; 8];
     let mut i = 0;
-    while i < 32 {
-        order[i] = (2 * words[i % 16 / 2] + i % 2) as u8;
+    while i < 8 {
+        out[i]
+            .split_at_mut(8)
+            .0
+            .copy_from_slice(&DCT32_EVEN[i / 2][i % 2]); // splot-copy-ok: pad packed DCT weights at compile time
         i += 1;
     }
-    order
+    out
 };
 
-const fn split_pair_kernel<const N: usize, const H: usize>(
-    kernel: &[[i32; N]; N],
-) -> [[u32; N]; H] {
-    assert!(2 * H == N);
-    let mut out = [[0u32; N]; H];
-    let mut q = 0;
-    while q < H {
-        let a = 4 * (q / 2) + q % 2;
-        let b = a + 2;
-        let mut i = 0;
-        while i < N / 2 {
-            let (low, high) = (kernel[a][i], kernel[b][i]);
-            assert!(low == low as i16 as i32 && high == high as i16 as i32);
-            assert!(kernel[a][N - 1 - i] == low * (1 - 2 * (a % 2) as i32));
-            assert!(kernel[b][N - 1 - i] == high * (1 - 2 * (b % 2) as i32));
-            out[q][i] = (low as u16 as u32) | ((high as u16 as u32) << 16);
-            i += 1;
-        }
-        q += 1;
-    }
-    out
-}
-
-pub(super) const SPLIT_ORDER: [u8; 32] = {
-    let mut order = [0u8; 32];
+pub(super) static DCT32_ODD: [[[u32; 8]; 2]; 8] = {
+    let mut out = [[[0; 8]; 2]; 8];
     let mut i = 0;
-    while i < 32 {
-        let sample = i % 16 / 2;
-        let swapped = match sample % 4 {
-            1 => sample + 1,
-            2 => sample - 1,
-            _ => sample,
-        };
-        order[i] = (2 * swapped + i % 2) as u8;
-        i += 1;
-    }
-    order
-};
-
-pub(super) const fn pack(low: i32, high: i32) -> u32 {
-    assert!(low == low as i16 as i32 && high == high as i16 as i32);
-    (low as u16 as u32) | ((high as u16 as u32) << 16)
-}
-
-const fn odd_pairs<const N: usize, const H: usize, const P: usize>(
-    kernel: &[[i32; N]; N],
-) -> [[u32; H]; P] {
-    assert!(2 * H == N && 4 * P == N);
-    let mut out = [[0u32; H]; P];
-    let mut p = 0;
-    while p < P {
-        let mut i = 0;
-        while i < H {
-            let (a, b) = (kernel[4 * p + 1], kernel[4 * p + 3]);
-            assert!(a[N - 1 - i] == -a[i] && b[N - 1 - i] == -b[i]);
-            out[p][i] = pack(a[i], b[i]);
-            i += 1;
-        }
-        p += 1;
-    }
-    out
-}
-
-const fn halves<const N: usize, const M: usize>(half: &[[i32; N]; N], full: &[[i32; M]; M]) {
-    assert!(2 * N == M);
-    let mut i = 0;
-    while i < N {
+    while i < 8 {
         let mut j = 0;
-        while j < N {
-            assert!(full[2 * i][j] == half[i][j]);
-            if i % 2 == 0 {
-                assert!(half[i][N - 1 - j] == half[i][j]);
-            }
+        while j < 8 {
+            out[i][0][j] = ODD32[i][j];
+            out[i][1][j] = ODD32[i][15 - j];
             j += 1;
         }
         i += 1;
     }
-}
-
-const _: () = {
-    halves(&DCT_KERNEL4, &DCT_KERNEL8);
-    halves(&DCT_KERNEL8, &DCT_KERNEL16);
-    halves(&DCT_KERNEL16, &DCT_KERNEL32);
-    assert!(DCT_KERNEL4[0][0] == 64 && DCT_KERNEL4[0][1] == 64);
-    assert!(DCT_KERNEL4[2][0] == 64 && DCT_KERNEL4[2][1] == -64);
+    out
 };
 
-pub(super) static ODD4: [[u32; 2]; 1] = odd_pairs(&DCT_KERNEL4);
-pub(super) static ODD8: [[u32; 4]; 2] = odd_pairs(&DCT_KERNEL8);
-pub(super) static ODD16: [[u32; 8]; 4] = odd_pairs(&DCT_KERNEL16);
-pub(super) static ODD32: [[u32; 16]; 8] = odd_pairs(&DCT_KERNEL32);
+pub(super) const TWO_LEVEL_ORDER: [u8; 32] = byte_order([0, 4, 2, 6, 1, 3, 5, 7]);
+pub(super) const SPLIT_ORDER: [u8; 32] = byte_order([0, 2, 1, 3, 4, 6, 5, 7]);
+
+const fn byte_order(words: [u8; 8]) -> [u8; 32] {
+    let mut order = [0; 32];
+    let mut i = 0;
+    while i < 32 {
+        order[i] = 2 * words[i % 16 / 2] + (i % 2) as u8;
+        i += 1;
+    }
+    order
+}
+
+pub(super) const fn pack(low: i16, high: i16) -> u32 {
+    (low as u16 as u32) | ((high as u16 as u32) << 16)
+}
+
+pub(super) static ODD4: [[u32; 2]; 1] = pair_kernel(&DCT_KERNEL4, Odd);
+pub(super) static ODD8: [[u32; 4]; 2] = pair_kernel(&DCT_KERNEL8, Odd);
+pub(super) static ODD16: [[u32; 8]; 4] = pair_kernel(&DCT_KERNEL16, Odd);
+pub(super) static ODD32: [[u32; 16]; 8] = pair_kernel(&DCT_KERNEL32, Odd);
 
 const fn dct_pairs(m: usize) -> [(u8, u8); 16] {
     let mut out = [(0u8, 1u8); 16];
@@ -243,7 +148,10 @@ const fn low_pairs<const N: usize>(kernel: &[[i32; N]; N]) -> [[u32; 3]; N] {
         let mut i = 0;
         while i < 3 {
             let (a, b) = pairs[low_indices(N)[i]];
-            weights[r][i] = pack(kernel[a as usize][r], kernel[b as usize][r]);
+            weights[r][i] = pack(
+                Direct.weight(kernel, a as usize, r),
+                Direct.weight(kernel, b as usize, r),
+            );
             i += 1;
         }
         r += 1;
