@@ -170,7 +170,7 @@ fn noise_level(motion: &FrameMotion) -> u32 {
 
 /// The mean squared error, in 1/16, of a block of `samples` samples whose
 /// SAD is `sad`: about `pi / 2` times the squared mean absolute error.
-fn block_error(sad: u32, samples: u64) -> u32 {
+pub(crate) fn block_error(sad: u32, samples: u64) -> u32 {
     let mad = u64::from(sad) * 16 / samples;
     u32::try_from(mad.saturating_mul(mad).saturating_mul(25) / 256)
         .unwrap_or(MAX_ERROR)

@@ -481,6 +481,7 @@ mod tests {
                 let (u, v) = (m2 * x + m3 * y + tx, m4 * x + m5 * y + ty);
                 BlockMotion {
                     cost: 0,
+                    error: 0,
                     mv: (
                         ((u - x) / 2.0).round() as i32,
                         ((v - y) / 2.0).round() as i32,
