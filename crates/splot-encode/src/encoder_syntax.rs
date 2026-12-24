@@ -116,6 +116,7 @@ pub use warp::WarpOptions;
 mod encoder_leaf;
 mod filters;
 mod gdf;
+pub(crate) use filters::frame_workspace;
 pub use filters::{
     CcsoBlockMap, CcsoGrid, CdefIndexMap, CdefSlot, FilterRecorder, LrLayout, LrSourceBlock,
     LrSymbol, LrUnit, LrUnitType, PcWienerClassMap, RestorationSources, apply_loop_filters,

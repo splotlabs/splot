@@ -30,7 +30,7 @@ use splot_recon::{DecodedFrameInfo, PC_WIENER_LUT_CLASSES};
 
 use super::ccso::rd;
 use super::samples::{FilterFrames, Region, Stage};
-use super::{FilterSyntax, Search, coding};
+use super::{Search, coding};
 use crate::error::{Error, Result};
 use crate::intra_frame::map_tiles;
 use crate::kernels::wiener::{LumaAccumulator, WienerStats};
@@ -148,31 +148,30 @@ type Options = Vec<Vec<(Option<LrUnitType>, i64)>>;
 type StatsInput<'a> = (&'a FilterFrames<'a>, Option<&'a WorkerPool>);
 
 impl Search<'_> {
-    /// The luma PC-Wiener units that lower the SSE of `params` (whose loop
-    /// restoration is on) with the CDEF and CCSO choices of `syntax`.
+    /// The luma PC-Wiener units that lower the SSE of the CDEF and CCSO output
+    /// with the loop restoration of `params`.
     #[inline(never)]
     pub(super) fn restoration(
         &self,
         params: &FrameFilterParams,
-        syntax: &FilterSyntax,
     ) -> Result<BTreeMap<LrUnit, LrUnitType>> {
         let core = self.header(params)?;
         let units = Units::new(self.seq, &core, self.info)?;
-        let choices = (&syntax.cdef_indices[..], &syntax.ccso_blocks[..], None);
-        let sse = |lr_on: &[(LrUnit, LrUnitType)]| {
-            units.sse(None, |regions| {
-                let trial = self
-                    .frames
-                    .trial(Stage::Recon, &core, choices, lr_on, regions)?;
-                Ok(trial.0)
-            })
-        };
         let all: Vec<_> = units
             .coded
             .iter()
             .map(|&(_, unit)| (unit, LrUnitType::PcWiener))
             .collect();
-        let (off, on) = (sse(&[])?, sse(&all)?);
+        let off = units.sse(None, |regions| {
+            Ok(self.frames.sse(Stage::Filtered, regions))
+        })?;
+        let on = units.sse(None, |regions| {
+            let choices = (&[][..], &[][..], None);
+            let trial = self
+                .frames
+                .trial(Stage::Filtered, &core, choices, &all, regions)?;
+            Ok(trial.0)
+        })?;
         let sse = on.into_iter().zip(off);
         let better = all.into_iter().zip(sse).filter(|(_, (on, off))| on < off);
         Ok(better.map(|(unit, _)| unit).collect())
