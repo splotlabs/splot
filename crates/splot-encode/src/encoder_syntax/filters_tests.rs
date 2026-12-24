@@ -442,8 +442,9 @@ fn stage_results<T: CodecSample>(
             .obu(&full, seq, Default::default())
             .unwrap(),
     };
-    let mut frames = vec![coded, unrestored, restored, full];
-    frames.push(merge_tiles(core, &frames[..2]).unwrap());
+    let tiles = [&coded, &unrestored].map(|frame| frame_workspace(frame).unwrap().1);
+    let merged = merge_tiles(core, tiles.into()).unwrap();
+    let frames = [coded, unrestored, restored, full, merged];
     results.frames = (frames.iter().map(crate::frame::visible_planes))
         .map(|planes| planes.map(|plane| plane.into_iter().map(ReconSample::to_u16).collect()))
         .collect();

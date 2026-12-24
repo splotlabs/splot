@@ -9,14 +9,16 @@
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::SequenceHeader;
 use splot_decode::codec_shared::CodecSample;
-use splot_recon::{DecodedFrame, DecodedFrameInfo, Plane, PlaneId, PlaneSlice, ReconSample};
+use splot_recon::{
+    CurrentFrameWorkspace, DecodedFrame, DecodedFrameInfo, Plane, PlaneId, PlaneSlice, ReconSample,
+};
 
 use super::ccso::UnitRow;
 use super::coding;
 use crate::encoder_syntax::{
     CcsoGrid, FilterRecorder, GdfFlags, GdfGrid, LrSourceBlock, LrUnit, LrUnitType,
-    PcWienerClassMap, ReconFrame, RestorationSources, apply_loop_filters, apply_loop_restoration,
-    merge_tiles,
+    PcWienerClassMap, ReconFrame, RestorationSources, TileRecon, apply_loop_filters,
+    apply_loop_restoration, merge_tiles,
 };
 use crate::error::{Error, Result};
 use crate::frame::{ByDepth, MixedDepths, by_depth, depth_methods};
@@ -79,11 +81,11 @@ impl<'a> FilterFrames<'a> {
         seq: &'a SequenceHeader,
         recorder: &'a FilterRecorder,
         source: &'a Source,
-        (core, tiles): (&FrameHeaderCore, Vec<ReconFrame>),
+        (core, tiles): (&FrameHeaderCore, Vec<TileRecon>),
     ) -> Result<Self> {
         Ok(match source {
             Source::Eight(source) => {
-                let tiles = tiles.into_iter().map(ReconFrame::eight);
+                let tiles = tiles.into_iter().map(TileRecon::eight);
                 Self::Eight(Frames::new(
                     (seq, recorder),
                     source,
@@ -91,7 +93,7 @@ impl<'a> FilterFrames<'a> {
                 )?)
             }
             Source::Ten(source) => {
-                let tiles = tiles.into_iter().map(ReconFrame::ten);
+                let tiles = tiles.into_iter().map(TileRecon::ten);
                 Self::Ten(Frames::new(
                     (seq, recorder),
                     source,
@@ -193,13 +195,10 @@ impl<'a, T: ReconSample> Frames<'a, T> {
     fn new(
         (seq, recorder): (&'a SequenceHeader, &'a FilterRecorder),
         source: &'a PaddedSource<T>,
-        (core, tiles): (&FrameHeaderCore, Option<Vec<DecodedFrame<T>>>),
+        (core, tiles): (&FrameHeaderCore, Option<Vec<CurrentFrameWorkspace<T>>>),
     ) -> Result<Self> {
         let tiles = tiles.ok_or(MixedDepths).map_err(coding("tile merge"))?;
-        let recon = match <[_; 1]>::try_from(tiles) {
-            Ok([recon]) => recon,
-            Err(tiles) => merge_tiles(core, &tiles).map_err(coding("tile merge"))?,
-        };
+        let recon = merge_tiles(core, tiles).map_err(coding("tile merge"))?;
         let source = source.views();
         let shown = PLANE_IDS.map(|id| recon.plane(id).map(Plane::visible_size));
         if source.map(|plane| plane.map(|plane| plane.visible_size())) != shown {

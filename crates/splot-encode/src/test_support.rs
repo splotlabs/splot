@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::encoder::{CodedFrame, FrameCoder};
-use crate::encoder_syntax::{ReconFrame, SharedRecon};
+use crate::encoder_syntax::{ReconFrame, SharedRecon, TileRecon, frame_workspace};
 use crate::frame::{by_depth, sample_type, visible_planes};
 use crate::gop::{GopFrame, GopPlanner, GopStep};
 use crate::intra_frame::IntraFrameCoder;
@@ -236,7 +236,20 @@ impl SourceFrame {
     }
 }
 
+impl TileRecon {
+    /// The frame of a tile that is the whole frame.
+    pub(crate) fn freeze(self) -> ReconFrame {
+        let backend = crate::simd_backend().unwrap();
+        by_depth!(map self, tile => tile.freeze(backend).unwrap())
+    }
+}
+
 impl ReconFrame {
+    /// A tile with the samples of the whole frame.
+    pub(crate) fn tile(&self) -> TileRecon {
+        by_depth!(map self, frame => frame_workspace(frame).unwrap().1)
+    }
+
     /// The [`words`] of the visible planes.
     pub(crate) fn samples(&self) -> [Vec<u16>; 3] {
         by_depth!(self, frame => words(visible_planes(frame)))

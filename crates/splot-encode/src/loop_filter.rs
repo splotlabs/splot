@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 
 use crate::encoder_syntax::{
     EncoderReferences, FilterRecorder, FrameStart, GdfFlags, IntraTileSyntax, LeafBlock, Palette,
-    ReconFrame, Samples, TileEnd, TransformBlock, cdef_unit_grid,
+    ReconFrame, Samples, TileEnd, TileRecon, TransformBlock, cdef_unit_grid,
 };
 use crate::headers::FrameFilterParams;
 use splot_core::headers::frame::{
@@ -417,7 +417,7 @@ impl ResidualCoder for Replay {
 /// One tile coded by its own writer.
 pub(crate) struct CodedTile {
     bytes: Vec<u8>,
-    recon: ReconFrame,
+    recon: TileRecon,
     cdfs: TileEnd,
     recorder: FilterRecorder,
     decisions: FrameDecisions,
@@ -483,7 +483,7 @@ impl CodedTile {
 struct MergedTiles {
     bytes: Vec<Vec<u8>>,
     cdfs: Vec<TileEnd>,
-    recons: Vec<ReconFrame>,
+    recons: Vec<TileRecon>,
     recorder: FilterRecorder,
     decisions: Vec<FrameDecisions>,
 }

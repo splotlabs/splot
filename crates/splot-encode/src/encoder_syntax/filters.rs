@@ -27,7 +27,7 @@ use std::sync::Arc;
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::tile::MI_SIZE_LOG2;
-use splot_recon::{CurrentFrameWorkspace, DecodedFrame, PlaneId, PlaneRect, ReconSample};
+use splot_recon::{CurrentFrameWorkspace, DecodedFrame, FrameRef, PlaneId, PlaneRect, ReconSample};
 
 use super::{
     EncoderSyntaxError, FrameStart, GdfFlags, IntraTileSyntax, LeafBlock, PartitionNode, Result,
@@ -865,7 +865,7 @@ pub(crate) fn frame_workspace<T: ReconSample>(
     let mut workspace =
         CurrentFrameWorkspace::new(frame.info(), T::default()).map_err(rule("workspace"))?;
     let whole = (0, 0, usize::MAX, usize::MAX);
-    copy_luma_rect(backend, &mut workspace, frame, whole)?;
+    copy_luma_rect(backend, &mut workspace, &frame.as_frame_ref(), whole)?;
     Ok((backend, workspace))
 }
 
@@ -1174,28 +1174,29 @@ impl PcWienerClassMap {
 }
 
 /// The reconstruction of the frame `core` whose tile `t` holds the samples of
-/// `tiles[t]`, each tile coded by its own facade.
+/// `tiles[t]`, each tile coded by its own facade. The first tile takes the
+/// samples of the others.
 ///
 /// # Errors
 /// Returns [`EncoderSyntaxError`] when the frame has another tile count or the
-/// frames differ in geometry.
+/// tiles differ in geometry.
 pub fn merge_tiles<T: ReconSample>(
     core: &FrameHeaderCore,
-    tiles: &[DecodedFrame<T>],
+    tiles: Vec<CurrentFrameWorkspace<T>>,
 ) -> Result<DecodedFrame<T>> {
-    let first = tiles
-        .first()
-        .filter(|_| tiles.len() == tile_count(core))
+    let count = tiles.len();
+    let mut tiles = tiles.into_iter();
+    let mut workspace = tiles
+        .next()
+        .filter(|_| count == tile_count(core))
         .ok_or(EncoderSyntaxError::Unsupported("one frame per tile"))?;
     let backend = crate::simd_backend().ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
-    let mut workspace =
-        CurrentFrameWorkspace::new(first.info(), T::default()).map_err(rule("workspace"))?;
-    for (tile, frame) in tiles.iter().enumerate() {
+    for (tile, other) in (1..).zip(tiles) {
         let (rows, cols) = tile_ranges(core, tile)?;
         copy_luma_rect(
             backend,
             &mut workspace,
-            frame,
+            &other.as_frame_ref().map_err(rule("tile"))?,
             (
                 cols.start * 4,
                 rows.start * 4,
@@ -1212,7 +1213,7 @@ pub fn merge_tiles<T: ReconSample>(
 fn copy_luma_rect<T: ReconSample>(
     backend: splot_core::simd::SimdBackend,
     workspace: &mut CurrentFrameWorkspace<T>,
-    frame: &DecodedFrame<T>,
+    frame: &FrameRef<'_, T>,
     (x, y, width, height): (usize, usize, usize, usize),
 ) -> Result<()> {
     let format = frame.info().pixel_format();

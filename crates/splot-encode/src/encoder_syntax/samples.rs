@@ -73,6 +73,8 @@ type Size = (usize, usize);
 
 /// A whole reconstructed frame in the sample type of the video.
 pub(crate) type ReconFrame = ByDepth<DecodedFrame<u8>, DecodedFrame<u16>>;
+/// The reconstruction of one tile in the storage of its frame.
+pub(crate) type TileRecon = ByDepth<CurrentFrameWorkspace<u8>, CurrentFrameWorkspace<u16>>;
 /// The samples of one tile in the sample type of the video.
 pub(crate) type Samples = ByDepth<TileSamples<u8>, TileSamples<u16>>;
 
@@ -90,9 +92,9 @@ impl Samples {
         Ok(())
     }
 
-    /// The reconstruction as a decoded frame.
-    pub(super) fn freeze(self) -> Result<ReconFrame> {
-        Ok(by_depth!(map self, tile => tile.freeze()?))
+    /// The reconstruction without the scratch buffers.
+    pub(super) fn into_recon(self) -> TileRecon {
+        by_depth!(map self, tile => tile.workspace)
     }
 
     depth_methods! {
@@ -268,10 +270,6 @@ impl<T: ReconSample> TileSamples<T> {
             compound: compound::CompoundScratch::default(),
             source: None,
         })
-    }
-
-    fn freeze(self) -> Result<DecodedFrame<T>> {
-        self.workspace.freeze(self.backend).map_err(rule("frame"))
     }
 
     fn set_source(&mut self, source: Arc<PaddedSource<T>>) {

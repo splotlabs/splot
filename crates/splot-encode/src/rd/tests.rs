@@ -460,8 +460,8 @@ fn fresh_facade() -> (
 
 /// The visible samples of every plane.
 fn frame_samples(syntax: IntraTileSyntax) -> Vec<u16> {
-    let (frame, _) = syntax.finish().unwrap();
-    frame.samples().concat()
+    let (tile, _) = syntax.finish();
+    tile.freeze().samples().concat()
 }
 
 /// A snapshot after the partition symbols restores the state after them, also

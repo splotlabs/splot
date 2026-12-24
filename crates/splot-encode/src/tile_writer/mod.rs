@@ -16,7 +16,7 @@ use core::ops::Range;
 
 use crate::encoder_syntax::{
     AMVD_STEPS, EncoderReferences, EncoderSyntaxError, FrameStart, IntraTileSyntax, LeafBlock,
-    PartitionNode, ReconFrame, TileEnd, TransformBlock, TxPartition, WarpModel, only_type,
+    PartitionNode, TileEnd, TileRecon, TransformBlock, TxPartition, WarpModel, only_type,
 };
 use crate::symbol_encoder::{SymbolEncoder, SymbolEncoderConfig, SymbolSink};
 use crate::write::WriteError;
@@ -403,16 +403,16 @@ impl KeyFrameTileWriter {
 
     /// The `tile_data` bytes and the reconstructed frame.
     #[cfg(test)]
-    pub(crate) fn finish(self) -> Result<(Vec<u8>, ReconFrame)> {
+    pub(crate) fn finish(self) -> Result<(Vec<u8>, crate::encoder_syntax::ReconFrame)> {
         let (tile, recon, ..) = self.finish_with_filters()?;
-        Ok((tile, recon))
+        Ok((tile, recon.freeze()))
     }
 
-    /// [`Self::finish`] plus the tile's final CDFs, the filter records and the
-    /// coded filter choices.
+    /// The `tile_data` bytes, the reconstruction, the tile's final CDFs, the
+    /// filter records and the coded filter choices.
     pub(crate) fn finish_with_filters(
         self,
-    ) -> Result<(Vec<u8>, ReconFrame, TileEnd, filters::CodedFilters)> {
+    ) -> Result<(Vec<u8>, TileRecon, TileEnd, filters::CodedFilters)> {
         if self.written != self.superblocks {
             return Err(TileWriterError::TileIncomplete {
                 written: self.written,
@@ -429,7 +429,7 @@ impl KeyFrameTileWriter {
             stats[4] += ext_coded;
             CODED_EXT_SEG.set(stats);
         }
-        let (recon, cdfs) = self.syntax.finish()?;
+        let (recon, cdfs) = self.syntax.finish();
         Ok((
             finish_tile_symbols(self.symbols)?,
             recon,
@@ -438,7 +438,7 @@ impl KeyFrameTileWriter {
         ))
     }
 
-    /// Finishes a second-pass filter replay tile without freezing `recon`.
+    /// Finishes a second-pass filter replay tile, which has no reconstruction.
     pub(crate) fn finish_replay(self) -> Result<(Vec<u8>, TileEnd, filters::CodedFilters)> {
         if self.written != self.superblocks {
             return Err(TileWriterError::TileIncomplete {
@@ -446,7 +446,7 @@ impl KeyFrameTileWriter {
                 total: self.superblocks,
             });
         }
-        let cdfs = self.syntax.finish_syntax_only();
+        let (_, cdfs) = self.syntax.finish();
         Ok((
             finish_tile_symbols(self.symbols)?,
             cdfs,

@@ -19,7 +19,7 @@ use super::intra_plan::GeneralIntraResidualPlan;
 use super::palette::{Palette, PlannedPalette, unit_map};
 use super::samples::FastIntraBlock;
 use super::{
-    EncoderSyntaxError, IntraMode, IntraTileSyntax, Ist, LeafBlock, ReconFrame, Result, TileEnd,
+    EncoderSyntaxError, IntraMode, IntraTileSyntax, Ist, LeafBlock, Result, TileEnd, TileRecon,
     TransformBlock, TxPartition, coefficient_scan, rule, tx_log2,
 };
 use splot_decode::codec_shared::filters::wienerns_lr::intrabc_records::frame_allows_intrabc;
@@ -917,41 +917,22 @@ impl IntraTileSyntax {
         Ok(())
     }
 
-    /// The reconstructed frame and the tile's final CDFs and motion records.
-    ///
-    /// # Errors
-    /// Returns [`EncoderSyntaxError::Rule`] if the frame does not freeze.
-    pub(crate) fn finish(self) -> Result<(ReconFrame, TileEnd)> {
+    /// The reconstruction and the tile's final CDFs and motion records.
+    pub(crate) fn finish(self) -> (TileRecon, TileEnd) {
         let motion = self
             .inter
             .as_ref()
             .map(|inter| inter.tile.temporal_records(self.backend))
             .unwrap_or_default();
         let segment_ids = self.segments.map(|segments| segments.ids);
-        Ok((
-            self.samples.freeze()?,
+        (
+            self.samples.into_recon(),
             TileEnd {
                 cdfs: self.cdfs,
                 motion,
                 segment_ids,
             },
-        ))
-    }
-
-    /// Returns the tile's final CDFs and motion records without freezing or
-    /// validating the pixel workspace (for second-pass filter replay).
-    pub(crate) fn finish_syntax_only(self) -> TileEnd {
-        let motion = self
-            .inter
-            .as_ref()
-            .map(|inter| inter.tile.temporal_records(self.backend))
-            .unwrap_or_default();
-        let segment_ids = self.segments.map(|segments| segments.ids);
-        TileEnd {
-            cdfs: self.cdfs,
-            motion,
-            segment_ids,
-        }
+        )
     }
 
     fn reconstruct_with(
