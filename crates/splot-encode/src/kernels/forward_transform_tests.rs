@@ -216,7 +216,8 @@ fn narrow_products_get_16_bit_values() {
                 let weight = |x: usize, k: usize| i64::from(tx.row.raw[x * w + k].abs());
                 let norm = |k| (0..w).map(|x| weight(x, k)).sum::<i64>();
                 let norm = (0..w).map(norm).max().unwrap();
-                let middle = (norm * residual + (1 << tx.row_shift >> 1)) >> tx.row_shift;
+                let middle =
+                    (norm * residual + i64::from(tx.row_shift.offset)) >> tx.row_shift.bits;
                 let largest = |plan: &MatrixPlan, value: i64, n: usize, to: usize| match plan {
                     MatrixPlan::Diagonal(_) => 0,
                     _ if n < to => 0,
