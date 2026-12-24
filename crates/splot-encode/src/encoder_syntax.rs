@@ -30,7 +30,7 @@ use splot_decode::codec_shared::tile_payload::cdf::coeff_context::{
     CoeffBaseContext, CoeffBaseSelection, CoeffBrContext, coeff_base_eob_ctx,
 };
 use splot_decode::codec_shared::tile_payload::cdf::{
-    CoeffBaseRow, CoeffCdfSelector, FrameCdfSubset, TileCdfSelector, TileCdfSubset,
+    CoeffBaseRow, CoeffCdfRows, CoeffCdfSelector, FrameCdfSubset, TileCdfSelector, TileCdfSubset,
 };
 use splot_decode::codec_shared::tile_payload::coeff_loop::sign_symbol::{
     CoeffSignReadSource, CoeffSignSourceDeriveConfig, derive_coeff_sign_source,
@@ -111,7 +111,7 @@ pub use splot_decode::encoder_syntax::{
     MAX_CFL_ALPHA, MAX_CWP_NUM, MotionVector, Partition, TxPartition, TxType, WARP_CANDIDATES,
     WARP_DELTA_HIGH_MAX, WARP_DELTA_LOW_MAX, WarpModel, WarpModes,
 };
-pub use tcq::{TCQ_STATES, tcq_index, tcq_next_state, tcq_quantizer};
+pub use tcq::{TCQ_STATES, split_tcq_level, tcq_index, tcq_next_state, tcq_quantizer};
 pub(crate) use transform::only_type;
 pub use transform::{IST_SETS, Ist, TX_PARTITIONS};
 pub use user_qm::EncoderUserQm;
@@ -468,25 +468,33 @@ impl CoeffLevels {
             return Self::for_block(tx);
         };
         let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
-        let (width, height) = (1 << log2_w.min(5), 1 << log2_h.min(5));
-        grid.scan = type_scan(width, height, tx.tx_type)?;
-        grid.width = width;
-        grid.height = height;
-        grid.level_len = LEVEL_STRIDE * (height + LEVEL_GRID_PAD);
-        if grid.level.len() == LEVEL_GRID_LEN {
-            if let Some(used) = grid.level.get_mut(..grid.dirty_len) {
+        grid.reset(1 << log2_w.min(5), 1 << log2_h.min(5), tx.tx_type)?;
+        Ok(grid)
+    }
+
+    /// Makes this the grid of [`Self::new`] with the buffers that it has.
+    ///
+    /// # Errors
+    /// Returns [`EncoderSyntaxError::Rule`] for an invalid extent.
+    pub(crate) fn reset(&mut self, width: usize, height: usize, tx_type: TxType) -> Result<()> {
+        self.scan = type_scan(width, height, tx_type)?;
+        self.width = width;
+        self.height = height;
+        self.level_len = LEVEL_STRIDE * (height + LEVEL_GRID_PAD);
+        if self.level.len() == LEVEL_GRID_LEN {
+            if let Some(used) = self.level.get_mut(..self.dirty_len) {
                 used.fill(0);
             }
         } else {
-            grid.level.resize(LEVEL_GRID_LEN, 0);
+            self.level.resize(LEVEL_GRID_LEN, 0);
         }
-        grid.dirty_len = 0;
-        grid.quant_sign.clear();
-        grid.class = tx_class(tx.tx_type as usize);
-        grid.hidden = false;
-        grid.tcq = None;
-        grid.nonzero.0 = 0;
-        Ok(grid)
+        self.dirty_len = 0;
+        self.quant_sign.clear();
+        self.class = tx_class(tx_type as usize);
+        self.hidden = false;
+        self.tcq = None;
+        self.nonzero.0 = 0;
+        Ok(())
     }
 
     /// The § 7.15.4 transform class of this grid.
@@ -541,49 +549,14 @@ impl CoeffLevels {
         is_low_frequency: bool,
         plane: usize,
     ) -> (u32, Option<u32>) {
-        let tcq = u32::from(self.tcq.is_some());
-        let threshold = self.max_level(c, is_low_frequency, plane) - tcq;
-        if coded < threshold {
-            return (coded, None);
+        let max_level = self.max_level(c, is_low_frequency, plane);
+        if self.tcq.is_some() {
+            split_tcq_level(coded, max_level)
+        } else if coded < max_level {
+            (coded, None)
+        } else {
+            (max_level, Some(coded - max_level))
         }
-        let level = threshold + ((coded - threshold) & tcq);
-        (level, Some((coded - level) >> tcq))
-    }
-
-    /// Copies the levels at scan indices `scan` from `from`, or zeroes them
-    /// without `from`. The grids must have one shape.
-    pub fn copy_cells(&mut self, from: Option<&Self>, scan: Range<usize>) {
-        self.dirty_len = self.level_len;
-        let log2_w = self.width.trailing_zeros();
-        for &pos in self.scan.get(scan).unwrap_or_default() {
-            let pos = usize::from(pos);
-            let at = (pos >> log2_w) * LEVEL_STRIDE + (pos & ((1 << log2_w) - 1));
-            if let Some(slot) = self.level.get_mut(at) {
-                *slot = from
-                    .and_then(|from| from.level().get(at).copied())
-                    .unwrap_or(0);
-            }
-        }
-    }
-
-    /// The largest scan distance from a coefficient to a level its `coeff_base`
-    /// or `coeff_br` context reads (§ 8.3.2): the contexts at scan index `c`
-    /// read only scan indices `c + 1..=c + context_reach()`.
-    #[must_use]
-    pub fn context_reach(&self) -> usize {
-        static REACH: std::sync::OnceLock<[[[usize; 3]; 4]; 4]> = std::sync::OnceLock::new();
-        let (log2_w, log2_h) = (self.width.trailing_zeros(), self.height.trailing_zeros());
-        let class = tx_class_index(self.class);
-        let table = REACH.get_or_init(|| {
-            core::array::from_fn(|w| {
-                core::array::from_fn(|h| {
-                    [TxType::DctDct, TxType::HDct, TxType::VDct]
-                        .map(|tx_type| scan_reach(4 << w, 4 << h, tx_type))
-                })
-            })
-        });
-        table[(log2_w as usize).saturating_sub(2).min(3)]
-            [(log2_h as usize).saturating_sub(2).min(3)][class]
     }
 
     /// The `(width, height)` extent of this grid in adjusted coordinates.
@@ -638,6 +611,55 @@ impl CoeffLevels {
         coeff_is_low_frequency(CoeffScanEntry::new(0, 0, row, col), plane, self.class)
     }
 
+    /// The `coeff_base` context at `(row, col)`, scan index `c` (§ 8.3.2), for
+    /// a grid whose class has the index `tx_class`.
+    #[expect(
+        clippy::inline_always,
+        reason = "measured: coefficient walk must inline CDF context lookup"
+    )]
+    #[inline(always)]
+    pub(crate) fn base_selection(
+        &self,
+        (plane, tx_class): (usize, usize),
+        (row, col, c): (usize, usize, usize),
+        is_lf: bool,
+    ) -> CoeffBaseSelection {
+        let context = CoeffBaseContext {
+            row,
+            col,
+            stride: LEVEL_STRIDE,
+            plane,
+            is_lf,
+            is_hidden: false,
+            c,
+            tx_class,
+        };
+        if self.hides(c) {
+            hidden_base_selection(context, self.level())
+        } else {
+            context.select(self.level())
+        }
+    }
+
+    /// The `coeff_br` context at `(row, col)` (§ 8.3.2).
+    #[inline]
+    pub(crate) fn br_context(
+        &self,
+        plane: usize,
+        (row, col): (usize, usize),
+        is_lf: bool,
+    ) -> usize {
+        CoeffBrContext {
+            row,
+            col,
+            stride: LEVEL_STRIDE,
+            plane,
+            is_lf,
+            tx_class: tx_class_index(self.class),
+        }
+        .ctx(self.level())
+    }
+
     /// Whether the sign of a nonzero level at `(row, col)` is a CDF symbol
     /// (`dc_sign` or `dc_sign_horz_vert`) rather than an `L(1)` literal.
     #[must_use]
@@ -687,33 +709,6 @@ impl CoeffLevels {
             visible_max_level(is_low_frequency, plane)
         }
     }
-}
-
-/// [`CoeffLevels::context_reach`] of a `width x height` grid coded with `tx_type`.
-fn scan_reach(width: usize, height: usize, tx_type: TxType) -> usize {
-    let Ok(scan) = type_scan(width, height, tx_type) else {
-        return 0;
-    };
-    let class = tx_class_index(tx_class(tx_type as usize));
-    let mut index = vec![0usize; width * height];
-    for (c, &pos) in scan.iter().enumerate() {
-        if let Some(slot) = index.get_mut(usize::from(pos)) {
-            *slot = c;
-        }
-    }
-    let mut reach = 0;
-    for (pos, &c) in index.iter().enumerate() {
-        let (row, col) = (pos / width, pos % width);
-        for [dr, dc] in
-            splot_decode::codec_shared::tile_payload::cdf::coeff_context::context_offsets(class)
-        {
-            let (r, k) = (row + dr, col + dc);
-            if r < height && k < width {
-                reach = reach.max(index[r * width + k].saturating_sub(c));
-            }
-        }
-    }
-    reach
 }
 
 /// The § 6.19.7.23 bound: every coded `Quant` magnitude is below it.
@@ -1465,21 +1460,7 @@ impl IntraTileSyntax {
         (row, col, c): (usize, usize, usize),
         is_lf: bool,
     ) -> Result<&mut [u16]> {
-        let context = CoeffBaseContext {
-            row,
-            col,
-            stride: LEVEL_STRIDE,
-            plane,
-            is_lf,
-            is_hidden: false,
-            c,
-            tx_class,
-        };
-        let selection = if levels.hides(c) {
-            hidden_base_selection(context, levels.level())
-        } else {
-            context.select(levels.level())
-        };
+        let selection = levels.base_selection((plane, tx_class), (row, col, c), is_lf);
         self.coeff_base_row(selection, tx_size_ctx, quantizer)
     }
 
@@ -1581,7 +1562,8 @@ impl IntraTileSyntax {
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError::Rule`] for a CDF table defect.
-    pub fn coeff_base_cdf(
+    #[cfg(test)]
+    pub(crate) fn coeff_base_cdf(
         &mut self,
         levels: &CoeffLevels,
         plane: usize,
@@ -1612,15 +1594,7 @@ impl IntraTileSyntax {
         (row, col): (usize, usize),
         is_lf: bool,
     ) -> Result<&mut [u16]> {
-        let ctx = CoeffBrContext {
-            row,
-            col,
-            stride: LEVEL_STRIDE,
-            plane,
-            is_lf,
-            tx_class: tx_class_index(levels.class),
-        }
-        .ctx(levels.level());
+        let ctx = levels.br_context(plane, (row, col), is_lf);
         self.coeff_br_cdf_ctx(plane, is_lf, ctx)
     }
 
@@ -1749,6 +1723,13 @@ impl IntraTileSyntax {
         let row = select(&mut self.cdfs).map_err(rule(context))?;
         self.journal.log(base, row);
         Ok(row)
+    }
+
+    /// The coefficient rows, for a caller that only prices them: the journal
+    /// does not see a change of a row from here.
+    #[inline]
+    pub(crate) fn coeff_rows_to_price(&mut self) -> &mut CoeffCdfRows {
+        self.cdfs.coeff_rows_mut()
     }
 
     #[inline]

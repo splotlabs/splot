@@ -19,8 +19,6 @@ const DC_POSITIVE: u64 = 0x0202_0202_0202_0202 << DC_CATEGORY_SHIFT;
 const DC_NEGATIVE: u64 = 0x0101_0101_0101_0101 << DC_CATEGORY_SHIFT;
 
 crate_getters! {
-    /// Neighbour offsets `[row, col]` for `coeff_base` and `coeff_br` contexts of `tx_class`.
-    pub fn context_offsets(tx_class: usize) -> [[usize; 2]; SIG_REF_DIFF_OFFSET_NUM] => SIG_OFFSETS[tx_class_idx(tx_class)].map(|[r, c]| [r as usize, c as usize]);
     const fn tx_class_idx(tx_class: usize) -> usize => if tx_class < 3 { tx_class } else { 0 };
     fn clamped_level_at(level: &[u8], stride: usize, row: usize, col: usize, limit: u32) -> u32 => level.get(row.wrapping_mul(stride).wrapping_add(col)).map_or(0, |&v| u32::from(v).min(limit));
     fn level_near(level: &LevelGrid, base: usize, stride: usize, dr: usize, dc: usize, limit: u32) -> u32 => u32::from(level[(base & LEVEL_INDEX_MASK) + (dr.wrapping_mul(stride).wrapping_add(dc) & LEVEL_INDEX_MASK)]).min(limit);

@@ -231,40 +231,24 @@ pub(crate) fn rdoq<K: EncoderKernels, R: CoeffRates + ?Sized>(
     eob
 }
 
-/// The per-block buffers of [`rdoq`].
+/// The grids of [`rdoq`], kept between blocks: the levels chosen so far, and a
+/// grid without levels.
 #[derive(Default)]
-struct RdoqScratch {
-    shape: Option<(usize, usize, TxType)>,
-    walk_levels: Option<CoeffLevels>,
-    empty_levels: Option<CoeffLevels>,
-    dirty: usize,
-}
+struct RdoqScratch(Option<[CoeffLevels; 2]>);
 
 impl RdoqScratch {
-    fn reset_grids(
-        &mut self,
-        width: usize,
-        height: usize,
-        tx_type: TxType,
-        block: &RdoqBlock<'_>,
-    ) -> Result<CoeffLevels, KernelError> {
-        let shape = (width, height, tx_type);
-        if self.shape == Some(shape)
-            && self.empty_levels.is_some()
-            && let Some(mut walk) = self.walk_levels.take()
-        {
-            walk.copy_cells(None, 0..self.dirty);
-            walk.set_hidden(false);
-            return Ok(walk);
+    /// Two zero grids of the shape and type of `block`.
+    fn grids(&mut self, block: &RdoqBlock<'_>) -> Result<[CoeffLevels; 2], KernelError> {
+        let (width, height) = (1 << block.log2_width, 1 << block.log2_height);
+        let new = || CoeffLevels::new(width, height, block.tx_type);
+        match self.0.take() {
+            Some(mut grids) => grids
+                .iter_mut()
+                .try_for_each(|grid| grid.reset(width, height, block.tx_type))
+                .map(|()| grids),
+            None => new().and_then(|levels| Ok([levels, new()?])),
         }
-        self.walk_levels = None;
-        let walk = CoeffLevels::new(width, height, tx_type).map_err(|_| shape_error(block))?;
-        self.empty_levels = None;
-        let empty = CoeffLevels::new(width, height, tx_type).map_err(|_| shape_error(block))?;
-        self.shape = Some(shape);
-        self.empty_levels = Some(empty);
-        self.dirty = 0;
-        Ok(walk)
+        .map_err(|_| shape_error(block))
     }
 }
 
@@ -308,13 +292,8 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
 
     let lambda = u128::from(lambda_q8);
     let cost = |d: u64, rate: u32| (u128::from(d) << 16) + lambda * u128::from(rate);
-    let walk_levels = scratch.reset_grids(width, height, block.tx_type, block)?;
+    let [walk_levels, empty] = scratch.grids(block)?;
     let mut walk = Walk::with_levels(block, width, height, walk_levels);
-    scratch.dirty = eob;
-    let empty = scratch
-        .empty_levels
-        .as_ref()
-        .ok_or_else(|| shape_error(block))?;
     let mut zero_suffix = 0;
     let mut best_eob = eob;
     let mut best_cost = 0u128;
@@ -329,6 +308,12 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
                     .unsigned_abs()
                     .pow(2)
             };
+            let zeroed = cost(distortion(0), 0);
+            if level == 0 {
+                best_cost += zeroed + cost(0, walk.zero_rate(rates, c));
+                zero_suffix += zeroed;
+                continue;
+            }
             let costs = walk.costs(rates, c, is_last, level.unsigned_abs(), None);
             let price = |value: i32, dq| {
                 let (rate, next) = costs.rate(value.unsigned_abs(), walk.hr_level_avg);
@@ -344,7 +329,7 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
             if lo != 0 {
                 consider(lo, quantizer.dequant_at(pos, lo));
             }
-            if !is_last && level != 0 {
+            if !is_last {
                 consider(0, 0);
             }
             let (j, selected, dq, next) = best;
@@ -354,25 +339,27 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
             }
             let level = selected.unsigned_abs();
             best_cost += j;
-            if level != 0 {
-                let last = if is_last {
-                    j
+            let here = zero_suffix + cost(distortion(dq), 0);
+            if level != 0 && (is_last || here < best_cost) {
+                let rate = if is_last {
+                    costs.rate(level, 0).0
                 } else {
-                    let last = walk.costs(rates, c, true, level, Some(empty));
-                    cost(distortion(dq), last.rate(level, 0).0)
+                    walk.costs(rates, c, true, level, Some(&empty))
+                        .rate(level, 0)
+                        .0
                 };
-                let here = last + zero_suffix + cost(0, rates.eob(block, c + 1));
+                let here = here + cost(0, rate) + cost(0, rates.eob(block, c + 1));
                 if is_last || here < best_cost {
                     best_eob = c + 1;
                     best_cost = here;
                 }
             }
-            zero_suffix += cost(distortion(0), 0);
+            zero_suffix += zeroed;
             walk.commit(c, level, &costs, next)?;
         }
         Ok(())
     })();
-    scratch.walk_levels = Some(walk.levels);
+    scratch.0 = Some([walk.levels, empty]);
     loop_result?;
 
     let cutoff = if zero_suffix + cost(0, rates.eob(block, 0)) < best_cost {
@@ -548,6 +535,36 @@ impl<'b> Walk<'b> {
         }
     }
 
+    /// The cost of a zero level at scan index `c` before the last coefficient.
+    fn zero_rate<R: CoeffRates + ?Sized>(&self, rates: &mut R, c: usize) -> u32 {
+        rates.base(&self.context(c, false, &self.levels))[0]
+    }
+
+    /// The context at scan index `c` among the later `levels`.
+    #[inline]
+    fn context<'a>(&self, c: usize, is_last: bool, levels: &'a CoeffLevels) -> LevelContext<'a> {
+        let pos = usize::from(self.scan[c]);
+        let (row, col) = (pos >> self.block.log2_width, pos & (self.width - 1));
+        #[cfg(test)]
+        let (base_class, br_class) = if core::ptr::eq(levels, &raw const self.levels) {
+            self.classes(row, col)
+        } else {
+            (0, 0)
+        };
+        LevelContext {
+            levels,
+            c,
+            row,
+            col,
+            is_lf: levels.is_low_frequency(row, col, self.block.plane),
+            is_last,
+            #[cfg(test)]
+            base_class,
+            #[cfg(test)]
+            br_class,
+        }
+    }
+
     /// The costs at scan index `c` for levels up to `max_candidate`; `empty`
     /// replaces the grid (no later levels) for a coefficient priced as the last.
     fn costs<R: CoeffRates + ?Sized>(
@@ -558,31 +575,12 @@ impl<'b> Walk<'b> {
         max_candidate: u32,
         empty: Option<&CoeffLevels>,
     ) -> LevelCosts {
-        let pos = usize::from(self.scan[c]);
-        let (row, col) = (pos >> self.block.log2_width, pos & (self.width - 1));
         let plane = self.block.plane;
         let levels = empty.unwrap_or(&self.levels);
-        let is_lf = levels.is_low_frequency(row, col, plane);
+        let ctx = self.context(c, is_last, levels);
+        let (row, col, is_lf) = (ctx.row, ctx.col, ctx.is_lf);
         let max = levels.max_level(c, is_lf, plane);
         let shift = u32::from(levels.hides(c));
-        #[cfg(test)]
-        let (base_class, br_class) = if empty.is_some() {
-            (0, 0)
-        } else {
-            self.classes(row, col)
-        };
-        let ctx = LevelContext {
-            levels,
-            c,
-            row,
-            col,
-            is_lf,
-            is_last,
-            #[cfg(test)]
-            base_class,
-            #[cfg(test)]
-            br_class,
-        };
         let has_br =
             |level: u32| (level >> shift).min(max) > base_levels(is_lf) && !(is_lf && plane > 0);
         LevelCosts {
