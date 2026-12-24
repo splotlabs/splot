@@ -33,10 +33,15 @@ pub(super) fn average<S: Simd>(a: u8x32<S>, b: u8x32<S>) -> u8x32<S> {
 }
 
 /// `(a + b + c + d + 2) >> 2`: the average of the averages of two pairs, less
-/// one where both steps have rounded up.
+/// one where both steps have rounded up. NEON widens and narrows in the
+/// instructions that add and shift, so there the 16-bit sum is shorter.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
 fn average_square<S: Simd>([a, b, c, d]: [u8x32<S>; 4]) -> u8x32<S> {
+    if cfg!(target_arch = "aarch64") {
+        let ((al, ah), (cl, ch)) = (a.widening_add(b), c.widening_add(d));
+        return ((al + cl + 2) >> 2).narrow((ah + ch + 2) >> 2);
+    }
     let (upper, lower) = (average(a, b), average(c, d));
     let excess = ((a ^ b) | (c ^ d)) & (upper ^ lower) & 1;
     average(upper, lower) - excess
