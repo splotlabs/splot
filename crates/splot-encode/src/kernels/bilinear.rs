@@ -5,11 +5,13 @@
 //! average of two predictions.
 //!
 //! One kernel serves both sample types: a load widens `u8` in the register.
+//! Bytes of blocks at least 16 wide have their own, in [`bytes`].
 //! Samples have at most 10 bits and the weights of a phase add up to at most
 //! 64, so a weighted sum and its rounding fit a `u16` lane.
 
 use fearless_simd::{
-    Simd, SimdBase, SimdInt as _, SimdIntWiden as _, SimdNarrow as _, SimdSplit as _, i32x8, u16x16,
+    Simd, SimdBase, SimdInt as _, SimdIntWiden as _, SimdNarrow as _, SimdSplit as _, i32x8, u8x32,
+    u16x16,
 };
 #[cfg(target_arch = "aarch64")]
 use fearless_simd::{SimdInto as _, u16x8};
@@ -17,6 +19,8 @@ use splot_recon::ReconSample;
 
 use super::BlockDims;
 use super::distortion::{load4x4, load8x2, rows4x4};
+
+mod bytes;
 
 /// Rounded element-wise average `((a + b + 1) >> 1)` of two contiguous
 /// `dims` blocks into `dst`.
@@ -46,6 +50,20 @@ fn rounded_average_simd<S: Simd, T: ReconSample>(simd: S, a: &[T], b: &[T], dst:
             }
         );
         neon_rounded_average(t, a, b, dst);
+        return;
+    }
+    if dst.len() >= 32
+        && let (Some(a), Some(b), Some(dst)) =
+            (T::u8_slice(a), T::u8_slice(b), T::u8_slice_mut(dst))
+    {
+        let pairs = a.as_chunks().0.iter().zip(b.as_chunks().0);
+        for ((a, b), out) in pairs.zip(dst.as_chunks_mut().0) {
+            let (a, b) = (
+                u8x32::load_array_ref(simd, a),
+                u8x32::load_array_ref(simd, b),
+            );
+            bytes::average(simd, a, b).store_array(out);
+        }
         return;
     }
     let pairs = a.as_chunks().0.iter().zip(b.as_chunks().0);
@@ -197,6 +215,13 @@ pub(crate) fn fast_bilinear_predict<T: ReconSample>(
         )
     {
         return;
+    }
+    if width >= 16
+        && let (Some(pred), Some(dst)) = (T::u8_slice(pred), T::u8_slice_mut(dst))
+    {
+        return super::encode_simd!(simd => {
+            bytes::predict(simd, (pred, pred_stride), dst, dims, frac);
+        });
     }
     super::encode_simd!(simd => {
         fast_bilinear_predict_simd(simd, (pred, pred_stride), dst, dims, frac);
@@ -399,6 +424,12 @@ pub(crate) fn fast_bilinear_sad<A: ReconSample, B: ReconSample>(
         )
     {
         return sum;
+    }
+    if dims.width() >= 16
+        && let (Some(src_samples), Some(pred_samples)) = (A::u8_slice(src.0), B::u8_slice(pred.0))
+    {
+        let (src, pred) = ((src_samples, src.1), (pred_samples, pred.1));
+        return super::encode_simd!(simd => bytes::sad(simd, src, pred, dims, frac, row_step));
     }
     super::encode_simd!(simd => fast_bilinear_sad_simd(simd, src, pred, dims, frac, row_step))
 }
