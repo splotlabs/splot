@@ -336,8 +336,9 @@ fn the_encoder_estimates_and_codes_global_motion() {
     });
 }
 
-/// FNV-1a of the first `global_motion = 1` stream with rounded lookahead averages.
-const LEVEL_1_GOLDEN: u64 = 11_885_048_715_860_163_295;
+/// FNV-1a of the first `global_motion = 1` stream with rounded lookahead averages
+/// and the wedge ranking by cell sums.
+const LEVEL_1_GOLDEN: u64 = 12_624_667_248_320_208_324;
 
 pub(super) fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
