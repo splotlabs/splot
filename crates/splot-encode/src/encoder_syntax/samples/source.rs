@@ -6,6 +6,7 @@
 use splot_recon::ReconSample;
 
 use super::{NO_SOURCE, OUTSIDE, Result, Strided, TileSamples, dims, front, rule};
+use crate::frame::by_depth;
 use crate::kernels::{intra_costs, kernels, moments8x8};
 use crate::motion_search::{MotionSearch, WholeVector};
 use crate::padded_source::PaddedSource;
@@ -74,8 +75,10 @@ impl<T: ReconSample> TileSamples<T> {
         let (_, _, w, h) = rect;
         let size = dims((w, h))?;
         if let Some((motion, vector)) = vector {
-            let (prediction, stride) = motion.samples_at(vector, rect).ok_or(OUTSIDE)?;
-            kernels().residual(source, source_stride, prediction, stride, size, out);
+            let prediction = motion.samples_at(vector, rect).ok_or(OUTSIDE)?;
+            by_depth!(prediction, (prediction, stride) => {
+                kernels().residual(source, source_stride, prediction, stride, size, out);
+            });
             return Ok(true);
         }
         let (plane, stride, ..) = self.source.as_deref().ok_or(NO_SOURCE)?.luma();

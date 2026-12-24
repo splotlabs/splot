@@ -125,6 +125,19 @@ impl IntraTileSyntax {
             .is_some_and(|inter| inter.tile.intrabc_local_area())
     }
 
+    /// How many superblock columns to its right a superblock can copy from, two
+    /// superblock rows up, then three, up to `rows - 1`; empty in a frame
+    /// without the global area.
+    pub(crate) fn copy_reach(&self, rows: usize) -> Vec<usize> {
+        let inter = self.inter.as_ref();
+        if !inter.is_some_and(|inter| inter.tile.intrabc_areas().0) {
+            return Vec::new();
+        }
+        (2..rows)
+            .map(|above| global_reach(self.sb_size4 * 4, above))
+            .collect()
+    }
+
     /// The reference block vector of each `RefMvIdx` of `leaf` (§ 7.12).
     ///
     /// # Errors
@@ -741,6 +754,14 @@ pub(super) fn global_bv_valid(frame: &BvFrame, mv: [i32; 2]) -> bool {
     src_sb_row <= active_sb_row && src_sb64_col < active_sb64_col - INTRABC_DELAY_SB64 + wf_offset
 }
 
+/// How many superblock columns to its right a superblock of `sb_size` samples
+/// can copy from, `above` superblock rows up: the last column that
+/// [`global_bv_valid`] takes for a leaf in its last 64x64 column.
+const fn global_reach(sb_size: usize, above: usize) -> usize {
+    let (sb64, delay) = (sb_size / 64, INTRABC_DELAY_SB64 as usize);
+    ((delay + sb64) * above + sb64 - delay - 2) / sb64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -802,6 +823,32 @@ mod tests {
                 "{sb_size}"
             );
             assert!(global_bv_valid(&left, sample(up(3), 0)), "{sb_size}");
+        }
+    }
+
+    /// The columns that the wavefront search waits for hold every legal source:
+    /// the last valid one in each row is in column [`global_reach`].
+    #[test]
+    fn the_reach_ends_at_the_last_legal_source_column() {
+        for sb_size in [64, 128, 256] {
+            for above in 1..=5 {
+                let column = sb_size / 4;
+                let leaf = BvFrame {
+                    sb_size,
+                    tile: (0..6 * column, 0..40 * column),
+                    ..frame((5 * column, 2 * column - 2), (8, 8))
+                };
+                let copies = |col: usize| {
+                    let to = (col * sb_size) as i32 - (leaf.mi.1 * 4) as i32;
+                    global_bv_valid(&leaf, [-((above * sb_size) as i32) * 8, to * 8])
+                };
+                let last = (0..40).rfind(|&col| copies(col));
+                assert_eq!(
+                    last,
+                    Some(1 + global_reach(sb_size, above)),
+                    "{sb_size} {above}"
+                );
+            }
         }
     }
 

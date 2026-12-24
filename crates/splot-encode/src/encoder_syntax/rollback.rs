@@ -17,6 +17,7 @@
 use core::cell::RefCell;
 use core::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use super::samples::SavedSamples;
 use super::{EncoderSyntaxError, IntraTileSyntax, PartitionNode, Result};
@@ -598,7 +599,7 @@ pub struct SuperblockEdge {
     rows: Range<usize>,
     cols: Range<usize>,
     cells: Cells,
-    samples: SavedSamples,
+    samples: Arc<SavedSamples>,
     inter: Option<super::encoder_leaf::GridEdge>,
     cdfs: TileCdfSubset,
 }
@@ -608,6 +609,11 @@ impl SuperblockEdge {
     #[must_use]
     pub fn same_reconstruction(&self, other: &Self) -> bool {
         self.samples == other.samples
+    }
+
+    /// The reconstruction, for [`IntraTileSyntax::import_samples`].
+    pub(crate) fn samples(&self) -> Arc<SavedSamples> {
+        Arc::clone(&self.samples)
     }
 }
 
@@ -628,7 +634,7 @@ impl IntraTileSyntax {
         let area = (col4 * 4, row4 * 4, w, h);
         self.samples.save(area, &mut samples)?;
         Ok(SuperblockEdge {
-            samples,
+            samples: Arc::new(samples),
             inter: self
                 .inter
                 .as_ref()
@@ -661,6 +667,15 @@ impl IntraTileSyntax {
             inter.tile.import_edge(grid);
         }
         Ok(())
+    }
+
+    /// Publishes the reconstruction of a superblock further up than the row
+    /// above, which IntraBC copies from.
+    ///
+    /// # Errors
+    /// Returns [`EncoderSyntaxError::Rule`] for samples of another frame size.
+    pub(crate) fn import_samples(&mut self, samples: &Arc<SavedSamples>) -> Result<()> {
+        self.samples.restore(samples)
     }
 
     /// Sets the CDFs to those of `edge`, or with `blend` to three parts the

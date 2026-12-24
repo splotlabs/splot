@@ -19,6 +19,8 @@
 //! each block keeps its best vector. Scores are integer SADs per superblock,
 //! so the result does not depend on the thread count.
 
+use core::convert::Infallible;
+
 use splot_parallel::WorkerPool;
 
 use crate::frame::{SourceFrame, SourcePlanes};
@@ -67,27 +69,43 @@ impl<T: Copy + Default> Plane<T> {
         pad: usize,
         mut fill: impl FnMut(usize, &mut [T]),
     ) -> Self {
+        let Ok(plane) = Self::try_build(width, height, pad, |y, row| {
+            fill(y, row);
+            Ok::<_, Infallible>(())
+        });
+        plane
+    }
+
+    /// [`Self::build`] with a `fill` that can fail. It clears one row at a
+    /// time, which is still in the cache when `fill` writes it.
+    pub(crate) fn try_build<E>(
+        width: usize,
+        height: usize,
+        pad: usize,
+        mut fill: impl FnMut(usize, &mut [T]) -> Result<(), E>,
+    ) -> Result<Self, E> {
         let stride = width + 2 * pad;
-        let mut samples = vec![T::default(); stride * (height + 2 * pad)];
+        let mut samples = Vec::with_capacity(stride * (height + 2 * pad));
         for y in 0..height {
-            let row = &mut samples[(y + pad) * stride..][..stride];
-            fill(y, &mut row[pad..pad + width]);
+            let start = samples.len();
+            samples.resize(start + stride, T::default());
+            let row = &mut samples[start..];
+            fill(y, &mut row[pad..pad + width])?;
             let (left, right) = (row[pad], row[pad + width - 1]);
             row[..pad].fill(left);
             row[pad + width..].fill(right);
+            let copies = if y == 0 { pad } else { 0 } + if y + 1 == height { pad } else { 0 };
+            for _ in 0..copies {
+                samples.extend_from_within(start..start + stride);
+            }
         }
-        for y in 0..pad {
-            samples.copy_within(pad * stride..(pad + 1) * stride, y * stride);
-            let last = (pad + height - 1) * stride;
-            samples.copy_within(last..last + stride, (pad + height + y) * stride);
-        }
-        Self {
+        Ok(Self {
             samples,
             stride,
             pad,
             width,
             height,
-        }
+        })
     }
 
     /// The samples from `(x, y)` on, which may lie in the padding; `None`
@@ -109,51 +127,6 @@ impl<T: Copy + Default> Plane<T> {
             samples,
             stride: width,
             pad: 0,
-            width,
-            height,
-        }
-    }
-
-    /// Builds a padded plane from per-row slices without zero-initializing the
-    /// backing buffer.
-    pub(crate) fn build_from_rows<'a>(
-        width: usize,
-        height: usize,
-        pad: usize,
-        mut row_at: impl FnMut(usize) -> &'a [T],
-    ) -> Self
-    where
-        T: 'a,
-    {
-        if width == 0 || height == 0 {
-            return Self::build(width, height, pad, |y, out| {
-                out.copy_from_slice(&row_at(y)[..width]);
-            });
-        }
-        let stride = width + 2 * pad;
-        let mut samples = Vec::with_capacity(stride * (height + 2 * pad));
-        let first = &row_at(0)[..width];
-        samples.resize(pad, first[0]);
-        samples.extend_from_slice(first);
-        samples.resize(stride, first[width - 1]);
-        for _ in 0..pad {
-            samples.extend_from_within(..stride);
-        }
-        for y in 1..height {
-            let row = &row_at(y)[..width];
-            let cur = samples.len();
-            samples.resize(cur + pad, row[0]);
-            samples.extend_from_slice(row);
-            samples.resize(cur + stride, row[width - 1]);
-        }
-        let last = (pad + height - 1) * stride;
-        for _ in 0..pad {
-            samples.extend_from_within(last..last + stride);
-        }
-        Self {
-            samples,
-            stride,
-            pad,
             width,
             height,
         }

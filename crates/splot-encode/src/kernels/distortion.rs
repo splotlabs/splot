@@ -8,10 +8,12 @@
 //! differences and 8x8 Hadamard partial sums fit `i16`, and 4,096 squares fit
 //! a `u32` lane.
 
+#[cfg(target_arch = "x86_64")]
+use fearless_simd::SimdInto as _;
 use fearless_simd::{
     Bytes as _, Simd, SimdBase, SimdCombine as _, SimdInt, SimdIntWiden as _, SimdNarrow as _,
-    SimdSplit as _, SimdWiden as _, i16x8, i16x16, i32x4, i32x8, u8x16, u16x8, u16x16, u32x4,
-    u32x8, u64x4,
+    SimdSplit as _, SimdWiden as _, i16x8, i16x16, i32x4, i32x8, u8x16, u8x32, u16x8, u16x16,
+    u32x4, u32x8, u64x4,
 };
 use splot_recon::ReconSample;
 
@@ -189,6 +191,89 @@ pub(super) fn packs<S: Simd, A: ReconSample, B: ReconSample>(
         64 => wide(64),
         _ => wide(width),
     }
+}
+
+/// Four rows of eight bytes.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(super) fn bytes8x4<S: Simd>(simd: S, samples: &[u8], stride: usize) -> u8x32<S> {
+    let rows = core::array::from_fn(
+        #[inline(always)]
+        |y| u64::from_le_bytes(samples[y * stride..].as_chunks().0[0]),
+    );
+    u64x4::load_array(simd, rows).bitcast()
+}
+
+/// Two rows of sixteen bytes.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn bytes16x2<S: Simd>(simd: S, samples: &[u8], stride: usize) -> u8x32<S> {
+    let row = |y: usize| u8x16::load_array_ref(simd, &samples[y * stride..].as_chunks().0[0]);
+    row(0).combine(row(1))
+}
+
+/// Calls `visit` with the bytes of two blocks at least 8 wide, 32 at a time
+/// in raster order.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn byte_packs<S: Simd>(
+    simd: S,
+    src: (&[u8], usize),
+    pred: (&[u8], usize),
+    dims: BlockDims,
+    mut visit: impl FnMut(u8x32<S>, u8x32<S>),
+) {
+    let (width, height) = (dims.width(), dims.height());
+    match width {
+        8 => row_groups::<_, _, 4>(
+            src,
+            pred,
+            (8, height),
+            #[inline(always)]
+            |a, b| visit(bytes8x4(simd, a, src.1), bytes8x4(simd, b, pred.1)),
+        ),
+        16 => row_groups::<_, _, 2>(
+            src,
+            pred,
+            (16, height),
+            #[inline(always)]
+            |a, b| visit(bytes16x2(simd, a, src.1), bytes16x2(simd, b, pred.1)),
+        ),
+        _ => row_groups::<_, _, 1>(
+            src,
+            pred,
+            (width, height),
+            #[inline(always)]
+            |a, b| {
+                let packs = a[..width].as_chunks().0.iter();
+                for (a, b) in packs.zip(b[..width].as_chunks().0) {
+                    visit(
+                        u8x32::load_array_ref(simd, a),
+                        u8x32::load_array_ref(simd, b),
+                    );
+                }
+            },
+        ),
+    }
+}
+
+/// Lanes that add up to the sum of the absolute differences of `a` and `b`.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(super) fn byte_sad<S: Simd>(simd: S, a: u8x32<S>, b: u8x32<S>) -> u32x8<S> {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(t) = simd.level().as_avx2() {
+        use core::arch::x86_64::{__m256i, _mm256_sad_epu8};
+        fearless_simd::kernel!(
+            #[inline]
+            fn sad_epu8(_t: Avx2, a: __m256i, b: __m256i) -> __m256i {
+                _mm256_sad_epu8(a, b)
+            }
+        );
+        return sad_epu8(t, a.into(), b.into()).simd_into(simd);
+    }
+    let pairs = simd.pairwise_widening_add_u8x32(a.max(b) - a.min(b));
+    simd.pairwise_widening_add_u16x16(pairs)
 }
 
 /// Sum and sum of squares of an 8x8 block.
@@ -441,6 +526,20 @@ fn sad_kernel<S: Simd, A: ReconSample, B: ReconSample>(
             let pred = &pred[..last * pred_stride + width];
             return neon_sad_rows(t, src, src_stride, pred, pred_stride, (width, height));
         }
+    }
+    if dims.width() >= 8
+        && let (Some(src), Some(pred)) = (A::u8_slice(src), B::u8_slice(pred))
+    {
+        let mut acc = u32x8::splat(simd, 0);
+        byte_packs(
+            simd,
+            (src, src_stride),
+            (pred, pred_stride),
+            dims,
+            #[inline(always)]
+            |a, b| acc += byte_sad(simd, a, b),
+        );
+        return acc.reduce_sum();
     }
     let mut acc = i32x8::splat(simd, 0);
     packs(

@@ -16,12 +16,22 @@ fn with_wavefront(preset: u8, max_block_log2: u8, on: bool) -> &'static PresetPa
     }))
 }
 
-/// A key frame and two inter frames of a pan, coded as `case` on `threads`
+/// A key frame and two inter frames of a zoom, coded as `case` on `threads`
 /// threads: the units and the encoder recon.
 fn wavefront_stream(
     threads: usize,
     preset: &'static PresetParams,
     case: WavefrontCase,
+) -> (Vec<Vec<u8>>, Vec<u8>) {
+    source_stream(threads, preset, case, super::tip::zooming_frame)
+}
+
+/// [`wavefront_stream`] of the frames of `source`.
+fn source_stream(
+    threads: usize,
+    preset: &'static PresetParams,
+    case: WavefrontCase,
+    source: fn(&Config, u32) -> SourceFrame,
 ) -> (Vec<Vec<u8>>, Vec<u8>) {
     let (
         (preset_index, _max_block_log2),
@@ -52,13 +62,7 @@ fn wavefront_stream(
             Vec::new()
         };
         let mut coded = coder
-            .code_frame(
-                &coder.state,
-                &super::tip::zooming_frame(&config, index),
-                &plan,
-                qp,
-                &offsets,
-            )
+            .code_frame(&coder.state, &source(&config, index), &plan, qp, &offsets)
             .unwrap();
         coder.commit(&mut coded).unwrap();
         recon.extend(recon_bytes(&coded, config.bit_depth));
@@ -155,6 +159,68 @@ fn wavefront_streams_decode_to_the_encoder_recon_on_any_thread_count() {
         crate::wavefront::row_reuses() > reuses_before,
         "wavefront did not recycle any row facade across multi-row tiles"
     );
+}
+
+/// Frame `index` of random text in four colours, which scrolls by 8 samples a
+/// frame. The only copy of a text line is 128 lines up and 256 samples to the
+/// right: two superblock rows up, in the global area of IntraBC, and further
+/// right than a wavefront that waits for the top-right superblock only.
+fn far_copies(config: &Config, index: u32) -> SourceFrame {
+    let max = u32::from(config.bit_depth.max_sample());
+    let sizes = config.plane_sizes().unwrap();
+    let planes = core::array::from_fn(|plane| {
+        let (width, height) = (sizes[plane].width() as u32, sizes[plane].height() as u32);
+        let sample = |at: u32| {
+            let (x, y) = (at % width + 8 * index, at / width);
+            let (x, y) = (x + 256 * (y / 128), y % 128);
+            let mixed = (x / 2 + y / 2 * 4096).wrapping_mul(0x9E37_79B1);
+            let mixed = (mixed ^ mixed >> 15).wrapping_mul(0x85EB_CA77) >> 24;
+            match plane {
+                0 if x % 16 < 12 && y % 16 < 10 => max * (1 + mixed % 4) / 6,
+                0 => max * 7 / 8,
+                _ => max / 2,
+            }
+        };
+        (0..width * height).map(|at| sample(at) as u16).collect()
+    });
+    SourceFrame::new(config, u64::from(index), planes).unwrap()
+}
+
+/// `((screen preset, 6), size and qindex, format, tiles, offsets)`: key and
+/// inter frames with palettes and IntraBC search their rows in the wavefront
+/// too. They decode to the encoder recon, with the same bytes on 1, 2 and 8
+/// threads, and the far copies of the key frame are found.
+#[test]
+fn screen_wavefront_streams_decode_to_the_encoder_recon_on_any_thread_count() {
+    let eight_444 = (BitDepth::Eight, PixelFormat::Yuv444);
+    let cases: [WavefrontCase; 3] = [
+        ((9, 6), (456, 264, 120), TEN_420, (0, 0), false),
+        ((8, 6), (456, 264, 90), eight_444, (0, 0), true),
+        ((9, 6), (520, 392, 120), TEN_420, (1, 0), false),
+    ];
+    each_case(cases, |case| {
+        let screen = |wavefront: bool, palette: bool| -> &'static PresetParams {
+            Box::leak(Box::new(PresetParams {
+                palette,
+                wavefront,
+                ..crate::preset::SCREEN_PRESETS[usize::from(case.0.0)]
+            }))
+        };
+        let run = |threads, preset| source_stream(threads, preset, case, far_copies);
+        crate::tile_writer::CODED_INTRABC.set(0);
+        let (one, recon) = run(1, screen(true, true));
+        let copies = crate::tile_writer::CODED_INTRABC.get();
+        assert!(copies > 0, "{case:?}: no IntraBC leaf");
+        assert_same_samples(&decode(&one.concat()), &recon, &format!("{case:?}"));
+        for threads in [2, 8] {
+            let same = run(threads, screen(true, true)).0 == one;
+            assert!(same, "{case:?}: {threads} threads");
+        }
+        for (wavefront, palette) in [(false, true), (true, false)] {
+            let other = run(2, screen(wavefront, palette)).0;
+            assert_ne!(other, one, "{case:?}: {wavefront} {palette}");
+        }
+    });
 }
 
 #[test]

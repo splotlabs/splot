@@ -1,0 +1,534 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+//! The luma planes that a [`super::MotionSearch`] reads, in the sample type of
+//! the video, and the operations on them. An operation gives the cost of one
+//! block, so the search itself does not know the sample type.
+
+use std::cell::RefCell;
+use std::sync::{Arc, OnceLock};
+
+use splot_core::simd::SimdBackend;
+use splot_recon::{
+    InterpolationFilter, PlaneSlice, ReconError, ReconSample, SubpelPredictParams,
+    convert_samples_with, subpel_predict_block_strided_into_with,
+};
+
+use super::FULL;
+use crate::encoder_syntax::{IntraTileSyntax, MotionVector};
+use crate::hme::Plane;
+use crate::kernels::bilinear::{fast_bilinear_predict, fast_bilinear_sad, rounded_average};
+use crate::kernels::motion::sad8x8;
+use crate::kernels::{BlockDims, kernels};
+use crate::screen::{InterHashIndex, SourceHashTables};
+use crate::tile_writer::{Result, TileWriterError};
+
+/// Coarse pyramid levels below full resolution.
+pub(super) const MAX_LEVEL: usize = 2;
+/// Reference samples kept past each frame edge at full resolution: a 64-sample
+/// block plus margin. A vector whose block reaches further out is not
+/// searched, so a 128-sample leaf near a frame edge searches fewer vectors.
+pub(super) const EDGE: usize = 80;
+/// `1 << SCALE_SUBPEL_BITS`: unscaled § 7.13.3.18 step per sample.
+const SCALE_ONE: i32 = 1 << 10;
+
+/// The `left, top, width, height` of a luma block.
+pub(super) type Rect = (usize, usize, usize, usize);
+/// Samples from the top left of a block on, and their stride.
+type Strided<'a, T> = (&'a [T], usize);
+
+/// A padded plane and its padding.
+type PaddedLuma<T> = OnceLock<(usize, Arc<Plane<T>>)>;
+
+/// What the searches of all frames that read one reference share. Only the
+/// luma of the sample type of the video is set.
+#[derive(Default)]
+pub(crate) struct MotionRefSlotCache {
+    pub(super) eight: PaddedLuma<u8>,
+    pub(super) ten: PaddedLuma<u16>,
+    pub(crate) source_hashes: OnceLock<Arc<SourceHashTables>>,
+}
+
+/// Full-resolution luma plane with optional half- and quarter-resolution levels.
+pub(super) struct Pyramid<T> {
+    full: Arc<Plane<T>>,
+    coarse: Option<[Plane<T>; MAX_LEVEL]>,
+    scaled: bool,
+}
+
+impl<T: ReconSample> Pyramid<T> {
+    pub(super) fn build(full: Arc<Plane<T>>, build_coarse: bool, scaled: bool) -> Self {
+        let coarse = build_coarse.then(|| {
+            let half = full.halved((EDGE >> 1) + 4);
+            let quarter = half.halved((EDGE >> 2) + 4);
+            [half, quarter]
+        });
+        Self {
+            full,
+            coarse,
+            scaled,
+        }
+    }
+
+    pub(super) fn level(&self, level: usize) -> Option<&Plane<T>> {
+        match level {
+            0 => Some(&self.full),
+            1..=MAX_LEVEL => self.coarse.as_ref().map(|levels| &levels[level - 1]),
+            _ => None,
+        }
+    }
+
+    pub(super) fn max_level(&self) -> usize {
+        if self.coarse.is_some() { MAX_LEVEL } else { 0 }
+    }
+}
+
+thread_local! {
+    /// The two predictions and their average that the operations reuse, for
+    /// each sample type; tiles share one search across threads.
+    static PREDICTIONS: RefCell<[(Vec<u8>, Vec<u16>); 3]> = RefCell::default();
+}
+
+/// Runs `f` on this thread's prediction buffers, or on new ones if they are
+/// in use.
+fn with_predictions<T: ReconSample, R>(f: impl FnOnce([&mut Vec<T>; 3]) -> R) -> R {
+    let of_type = |buffers: &mut [(Vec<u8>, Vec<u16>); 3]| {
+        f(buffers
+            .each_mut()
+            .map(|(eight, ten)| T::depth_vec(eight, ten)))
+    };
+    PREDICTIONS.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut buffers) => of_type(&mut buffers),
+        Err(_) => of_type(&mut Default::default()),
+    })
+}
+
+/// The first `len` samples of `buffer`, which only grows.
+fn front<T: ReconSample>(buffer: &mut Vec<T>, len: usize) -> &mut [T] {
+    if buffer.len() < len {
+        buffer.resize(len, T::default());
+    }
+    &mut buffer[..len]
+}
+
+#[inline]
+fn block_sad<T: ReconSample>(source: Strided<T>, pred: Strided<T>, dims: BlockDims) -> u32 {
+    if dims == BlockDims::SQUARE_8 {
+        sad8x8(source, pred, [0])[0]
+    } else {
+        kernels().sad(source.0, source.1, pred.0, pred.1, dims)
+    }
+}
+
+fn block_dims((_, _, width, height): Rect) -> Result<BlockDims> {
+    BlockDims::new(width, height).map_err(TileWriterError::Kernel)
+}
+
+/// One block of the source at one pyramid level and the reference plane that
+/// its vectors of whole samples read.
+pub(super) struct BlockMatch<'a, T> {
+    source: Strided<'a, T>,
+    reference: &'a Plane<T>,
+    /// The step between the rows of the reference that the SAD compares.
+    stride: usize,
+    corner: (i32, i32),
+    size: (usize, usize),
+    /// The compared rows only.
+    dims: BlockDims,
+}
+
+impl<'a, T: ReconSample> BlockMatch<'a, T> {
+    /// The reference samples at the vector `(dx, dy)`; `None` past the padding.
+    #[inline]
+    fn moved(&self, (dx, dy): (i32, i32)) -> Option<&'a [T]> {
+        let ((x, y), (width, height)) = (self.corner, self.size);
+        self.reference.block(x + dx, y + dy, width, height)
+    }
+
+    /// The SAD of the compared rows at `vector`; `None` past the padding.
+    #[inline]
+    pub(super) fn sad(&self, vector: (i32, i32)) -> Option<u32> {
+        let moved = self.moved(vector)?;
+        Some(block_sad(self.source, (moved, self.stride), self.dims))
+    }
+
+    /// The SADs one sample to the left and to the right of `(dx, dy)`; `None`
+    /// past the padding and for a block that is not compared as 8x8 samples.
+    #[inline]
+    pub(super) fn side_sads(&self, (dx, dy): (i32, i32)) -> Option<[u32; 2]> {
+        if self.dims != BlockDims::SQUARE_8 {
+            return None;
+        }
+        let ((x, y), (width, height)) = (self.corner, self.size);
+        let moved = (self.reference).block(x + dx - 1, y + dy, width + 2, height)?;
+        Some(sad8x8(self.source, (moved, self.stride), [0, 2]))
+    }
+
+    /// The SADs at the vectors `(x, dy)`, `(x + 1, dy)`, .., as many as `sads`
+    /// holds: the first `x` inside the padding, and the values from there on.
+    pub(super) fn row_sads<'s>(
+        &self,
+        (x, dy): (i32, i32),
+        sads: &'s mut [u32],
+    ) -> Option<(i32, &'s [u32])> {
+        let inside = |&x: &i32| self.moved((x, dy)).is_some();
+        let end = x + sads.len() as i32;
+        let first = (x..end).find(inside)?;
+        let sads = &mut sads[..(first..end).take_while(inside).count()];
+        let (moved, stride) = (self.moved((first, dy))?, self.stride);
+        if self.dims == BlockDims::SQUARE_8 {
+            let (groups, tail) = sads.as_chunks_mut::<3>();
+            for (i, group) in groups.iter_mut().enumerate() {
+                *group = sad8x8(self.source, (&moved[3 * i..], stride), [0, 1, 2]);
+            }
+            let rest = (&moved[3 * groups.len()..], stride);
+            if let [a, b] = tail {
+                [*a, *b] = sad8x8(self.source, rest, [0, 1]);
+            } else if let [a] = tail {
+                [*a] = sad8x8(self.source, rest, [0]);
+            }
+        } else {
+            let (source, source_stride) = self.source;
+            kernels().sad_row(source, source_stride, moved, stride, self.dims, sads);
+        }
+        Some((first, sads))
+    }
+}
+
+/// The source of a frame and its list references.
+pub(super) struct SearchPlanes<T> {
+    pub(super) references: Vec<Pyramid<T>>,
+    pub(super) source: Pyramid<T>,
+}
+
+impl<T: ReconSample> SearchPlanes<T> {
+    /// The planes for the frame of `syntax`, whose luma shows `visible` samples
+    /// of `source`. `caches` holds one entry for each list reference. A
+    /// reference gets `pad` samples of padding, and one of another size is
+    /// resampled to the size of the frame.
+    pub(super) fn new(
+        syntax: &IntraTileSyntax,
+        (source, visible): (Arc<Plane<T>>, (usize, usize)),
+        caches: &[Option<Arc<MotionRefSlotCache>>],
+        (pad, build_coarse): (usize, bool),
+        luma: fn(&MotionRefSlotCache) -> &PaddedLuma<T>,
+    ) -> Result<Self> {
+        let backend = simd_backend()?;
+        let reference = |(ref_frame, cache): (usize, &Option<Arc<MotionRefSlotCache>>)| {
+            let cache = cache.as_deref().map(luma);
+            syntax.with_reference_luma(ref_frame, |view, params| {
+                if (params.step_x, params.step_y) != (SCALE_ONE, SCALE_ONE)
+                    || view.width() < visible.0
+                    || view.height() < visible.1
+                {
+                    let resampled = resample_scaled_reference(view, params, visible)?;
+                    return Ok(Pyramid::build(Arc::new(resampled), build_coarse, true));
+                }
+                let cached = cache.and_then(OnceLock::get);
+                if let Some((_, full)) = cached.filter(|(padding, _)| *padding == pad) {
+                    return Ok(Pyramid::build(Arc::clone(full), build_coarse, false));
+                }
+                let full = Plane::try_build(view.width(), view.height(), pad, |y, out| {
+                    convert_samples_with(backend, view.row(y), out)
+                })?;
+                let full = Arc::new(full);
+                if let Some(cache) = cache {
+                    let _ = cache.set((pad, Arc::clone(&full)));
+                }
+                Ok(Pyramid::build(full, build_coarse, false))
+            })?
+        };
+        Ok(Self {
+            references: caches
+                .iter()
+                .enumerate()
+                .map(reference)
+                .collect::<Result<_>>()?,
+            source: Pyramid::build(source, build_coarse, false),
+        })
+    }
+
+    /// The index of the source over the hashes that `caches` holds for the
+    /// unscaled references; see [`InterHashIndex::build`].
+    pub(super) fn hash_index(
+        &self,
+        caches: &[Option<Arc<MotionRefSlotCache>>],
+        search_4x4: bool,
+        fast: bool,
+    ) -> Option<InterHashIndex> {
+        let tables = self.references.iter().zip(caches).map(|(r, cache)| {
+            let cache = cache.as_ref().filter(|_| !r.scaled)?;
+            cache.source_hashes.get().cloned()
+        });
+        InterHashIndex::build(&*self.source.full, tables, search_4x4, fast)
+    }
+
+    /// [`InterHashIndex::search`] of `block` in list reference `ref_frame`.
+    pub(super) fn hash_search(
+        &self,
+        index: &InterHashIndex,
+        ref_frame: usize,
+        block: Rect,
+        rate: &impl Fn(i32, i32) -> u64,
+    ) -> Option<((i32, i32), u64, u32)> {
+        let reference = &self.references.get(ref_frame)?.full;
+        index.search(&*self.source.full, &**reference, ref_frame, block, rate)
+    }
+
+    /// The source from `block` on.
+    fn source_at(&self, (left, top, width, height): Rect) -> Result<Strided<'_, T>> {
+        let source = &self.source.full;
+        let samples = source.block(left as i32, top as i32, width, height);
+        let samples = samples.ok_or(TileWriterError::Unsupported(
+            "source block outside the plane",
+        ))?;
+        Ok((samples, source.stride))
+    }
+
+    /// The samples of list reference `reference` that a vector of whole samples
+    /// gives `block`; `None` past the padding and when the reference is scaled.
+    pub(super) fn samples_at(
+        &self,
+        reference: usize,
+        (dx, dy): (i32, i32),
+        (x, y, width, height): Rect,
+    ) -> Option<Strided<'_, T>> {
+        let reference = &self.references.get(reference).filter(|r| !r.scaled)?.full;
+        let samples = reference.block(x as i32 + dx, y as i32 + dy, width, height)?;
+        Some((samples, reference.stride))
+    }
+
+    /// The match of `block` at pyramid `level` that compares every `step`-th
+    /// row; `None` for a level without planes and a block outside the source.
+    pub(super) fn block_match(
+        &self,
+        ref_frame: usize,
+        level: usize,
+        (left, top, width, height): Rect,
+        step: usize,
+    ) -> Option<BlockMatch<'_, T>> {
+        let reference = self.references.get(ref_frame)?.level(level)?;
+        let source = self.source.level(level)?;
+        let corner = ((left >> level) as i32, (top >> level) as i32);
+        let size = (width >> level, height >> level);
+        let samples = source.block(corner.0, corner.1, size.0, size.1)?;
+        Some(BlockMatch {
+            source: (samples, source.stride * step),
+            reference,
+            stride: reference.stride * step,
+            corner,
+            size,
+            dims: BlockDims::new(size.0, size.1 / step).ok()?,
+        })
+    }
+
+    /// The SAD of `block` at the zero vector of an unscaled reference 0.
+    pub(super) fn zero_sad(&self, block: Rect) -> Option<u64> {
+        let reference = self.samples_at(0, (0, 0), block)?;
+        let source = self.source_at(block).ok()?;
+        let sad = block_sad(source, reference, block_dims(block).ok()?);
+        Some(u64::from(sad))
+    }
+
+    /// The samples that the bilinear prediction of `block` with `mv` reads, and
+    /// the phase of `mv` in eighths of a sample.
+    fn bilinear_samples(
+        &self,
+        ref_frame: usize,
+        (left, top, width, height): Rect,
+        mv: MotionVector,
+    ) -> Option<(Strided<'_, T>, (u32, u32))> {
+        let whole = (mv.col.div_euclid(FULL), mv.row.div_euclid(FULL));
+        let (xf, yf) = (mv.col.rem_euclid(FULL), mv.row.rem_euclid(FULL));
+        let (width, height) = (width + usize::from(xf != 0), height + usize::from(yf != 0));
+        let samples = self.samples_at(ref_frame, whole, (left, top, width, height))?;
+        Some((samples, (xf as u32, yf as u32)))
+    }
+
+    /// The SAD of every `step`-th row of `block` against its bilinear prediction
+    /// with `mv`, times `step`. A `step` of 2 needs at least 16 rows; a sum of 0
+    /// is checked on all rows.
+    pub(super) fn vector_sad(
+        &self,
+        syntax: &IntraTileSyntax,
+        ref_frame: usize,
+        block: Rect,
+        mv: MotionVector,
+        step: usize,
+    ) -> Result<u64> {
+        let (_, _, width, height) = block;
+        let (source, stride) = self.source_at(block)?;
+        if let Some(((pred, pred_stride), phase)) = self.bilinear_samples(ref_frame, block, mv)
+            && (phase == (0, 0) || width <= 64)
+        {
+            let decimate = step == 2 && height >= 16 && height.is_multiple_of(2);
+            let step = if decimate { 2 } else { 1 };
+            let dims = BlockDims::new(width, height / step).map_err(TileWriterError::Kernel)?;
+            let sad = if phase == (0, 0) {
+                let rows = (pred, pred_stride * step);
+                u64::from(block_sad((source, stride * step), rows, dims)) * step as u64
+            } else {
+                fast_bilinear_sad((source, stride), (pred, pred_stride), dims, phase, step)
+            };
+            if decimate && sad == 0 {
+                return self.vector_sad(syntax, ref_frame, block, mv, 1);
+            }
+            return Ok(sad);
+        }
+        let dims = block_dims(block)?;
+        let motion = (mv, InterpolationFilter::Bilinear);
+        with_predictions(|[predicted, ..]| {
+            let n = syntax.predict_luma_into(ref_frame, block, motion, predicted)?;
+            let sad = kernels().sad(source, stride, &predicted[..n], width, dims);
+            Ok(u64::from(sad))
+        })
+    }
+
+    /// The SATD of `block` against the row-major `predicted`.
+    fn satd<P: ReconSample>(&self, block: Rect, predicted: &[P]) -> Result<u64> {
+        let (source, stride) = self.source_at(block)?;
+        Ok(kernels().satd(source, stride, predicted, block.2, block_dims(block)?))
+    }
+
+    /// The SATD of `block` at a vector of whole samples; `None` for another
+    /// vector, past the padding, and when the reference is scaled.
+    pub(super) fn integer_satd(
+        &self,
+        ref_frame: usize,
+        block: Rect,
+        mv: MotionVector,
+    ) -> Option<u64> {
+        if (mv.row | mv.col) & (FULL - 1) != 0 {
+            return None;
+        }
+        let whole = (mv.col / FULL, mv.row / FULL);
+        let (pred, pred_stride) = self.samples_at(ref_frame, whole, block)?;
+        let (source, stride) = self.source_at(block).ok()?;
+        let dims = block_dims(block).ok()?;
+        Some(kernels().satd(source, stride, pred, pred_stride, dims))
+    }
+
+    /// The SATD of `block` against the decoder's prediction with `filter` from
+    /// the one or two `(reference, vector)` of `lists`; two lists take the
+    /// rounded average.
+    pub(super) fn decoded_satd(
+        &self,
+        syntax: &IntraTileSyntax,
+        lists: &[(usize, MotionVector)],
+        filter: InterpolationFilter,
+        block: Rect,
+    ) -> Result<u64> {
+        let predict = |(ref_frame, mv), out: &mut _| {
+            syntax.predict_luma_into(ref_frame, block, (mv, filter), out)
+        };
+        with_predictions(|[p0, p1, average]| match *lists {
+            [list] => {
+                let n = predict(list, p0)?;
+                self.satd(block, &p0[..n])
+            }
+            [first, second] => {
+                let n = predict(first, p0)?;
+                predict(second, p1)?;
+                let average = front(average, n);
+                rounded_average(&p0[..n], &p1[..n], average, block_dims(block)?);
+                self.satd(block, average)
+            }
+            _ => Err(TileWriterError::Unsupported("one or two prediction lists")),
+        })
+    }
+
+    /// Writes the bilinear prediction of `block` with `mv` to the front of
+    /// `out`, or returns `false` where [`Self::samples_at`] has no samples.
+    fn fill_bilinear(
+        &self,
+        ref_frame: usize,
+        block: Rect,
+        mv: MotionVector,
+        out: &mut Vec<T>,
+    ) -> Result<bool> {
+        let Some(((pred, stride), phase)) = self.bilinear_samples(ref_frame, block, mv) else {
+            return Ok(false);
+        };
+        let (dims, width) = (block_dims(block)?, block.2);
+        let out = front(out, width * block.3);
+        if phase == (0, 0) {
+            for (out, row) in out.chunks_exact_mut(width).zip(pred.chunks(stride)) {
+                out.copy_from_slice(&row[..width]);
+            }
+        } else {
+            fast_bilinear_predict(pred, stride, out, dims, phase);
+        }
+        Ok(true)
+    }
+
+    /// [`Self::decoded_satd`] with the bilinear predictions of the padded
+    /// planes; `None` where these do not have the samples.
+    pub(super) fn bilinear_satd(
+        &self,
+        lists: &[(usize, MotionVector)],
+        block: Rect,
+    ) -> Result<Option<u64>> {
+        let fill = |(ref_frame, mv), out: &mut _| self.fill_bilinear(ref_frame, block, mv, out);
+        with_predictions(|[p0, p1, average]| match *lists {
+            [(ref_frame, mv)] => {
+                if let Some(satd) = self.integer_satd(ref_frame, block, mv) {
+                    return Ok(Some(satd));
+                }
+                let filled = fill((ref_frame, mv), p0)?;
+                filled.then(|| self.satd(block, p0)).transpose()
+            }
+            [first, second] => {
+                if !(fill(first, p0)? && fill(second, p1)?) {
+                    return Ok(None);
+                }
+                let average = front(average, block.2 * block.3);
+                rounded_average(p0, p1, average, block_dims(block)?);
+                self.satd(block, average).map(Some)
+            }
+            _ => Ok(None),
+        })
+    }
+}
+
+fn simd_backend() -> Result<SimdBackend> {
+    let missing = ReconError::ArithmeticOverflow {
+        context: "SIMD backend",
+    };
+    crate::simd_backend().ok_or(missing.into())
+}
+
+/// Resamples a differently sized reference luma plane to the current frame's
+/// coded size using the § 7.13.3.18 stepped convolution at zero MV so coarse
+/// pyramid search operates in current-frame coordinates.
+#[cold]
+#[inline(never)]
+fn resample_scaled_reference<T: ReconSample>(
+    view: &PlaneSlice<'_, u16>,
+    base: &SubpelPredictParams,
+    (width, height): (usize, usize),
+) -> Result<Plane<T>> {
+    const TILE: usize = 64;
+    let backend = simd_backend()?;
+    let mut out = vec![T::default(); width * height];
+    let start = |start: i32, at: usize, step: i32, context: &'static str| {
+        i32::try_from(i64::from(start) + at as i64 * i64::from(step))
+            .map_err(|_| ReconError::ArithmeticOverflow { context })
+    };
+    for y in (0..height).step_by(TILE) {
+        for x in (0..width).step_by(TILE) {
+            let params = SubpelPredictParams {
+                interp: InterpolationFilter::EightTap,
+                w: TILE.min(width - x),
+                h: TILE.min(height - y),
+                start_x: start(base.start_x, x, base.step_x, "scaled reference x")?,
+                start_y: start(base.start_y, y, base.step_y, "scaled reference y")?,
+                ..*base
+            };
+            let out = &mut out[y * width + x..];
+            subpel_predict_block_strided_into_with(backend, view, &params, out, width)?;
+        }
+    }
+    Ok(Plane::build(width, height, EDGE, |y, row| {
+        row.copy_from_slice(&out[y * width..][..width]);
+    }))
+}
