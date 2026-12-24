@@ -137,6 +137,10 @@ pub struct PresetParams {
     /// Open-loop motion estimation of the lookahead: the radius of the
     /// quarter-resolution search against the adjacent frame, in quarter
     /// samples; the radius doubles for references two or more frames away.
+    /// With `fast_md` 2, natural frames search at most 2, and the radius of
+    /// screen content does not double. So p10 finds a page that moved by up to
+    /// 96 luma samples since the reference: 96 for each frame against the
+    /// adjacent frame, 12 for each frame across a mini-GOP of 8.
     pub hme_range: u8,
     /// Open-loop motion estimation of the lookahead: the radius, in luma
     /// samples, of the full-resolution search around the coarse vector; the
@@ -2297,8 +2301,8 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             sdp_chroma_search: 0,
             extended_sdp: 0,
             min_block_log2: Levels::by_frame(match i {
-                0..=7 => [2; 4],
-                _ => [2, 3, 3, 3],
+                8 | 9 => [2, 3, 3, 3],
+                _ => [2; 4],
             }),
             max_block_log2: 6,
             none_breakout: Levels::all(0),
@@ -2341,7 +2345,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             chroma_lambda_pct: if i < 9 { 70 } else { 100 },
             lambda_pct: if fast { 100 } else { natural.lambda_pct },
             tx_type_model_keep: Levels::all(0),
-            cctx: i < 10,
+            cctx: true,
             cfl_zero_alpha: i == 0,
             df_sub_pu: i == 0,
             inter_ddt: false,
@@ -2353,8 +2357,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             },
             hme_range: match i {
                 0 => 16,
-                1..=9 => 24,
-                _ => natural.hme_range,
+                _ => 24,
             },
             me_range: match i {
                 0 => 16,
