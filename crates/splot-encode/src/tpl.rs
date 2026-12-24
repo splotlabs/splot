@@ -16,6 +16,15 @@
 //! [`LAYER_DECREASE_PERCENT`] share of its layer of that decrease, bounded at
 //! [`MAX_TPL_QINDEX_DECREASE`], and deeper layers of the mini-GOP add
 //! [`LAYER_QINDEX_OFFSET`] per layer.
+//!
+//! The superblocks of the key and base frames move around the frame qindex by
+//! a second importance, in units of quantization noise. With `D = q^2 / 12` the
+//! noise of the frame quantizer and `e` the squared error of a block's
+//! prediction from the source, the block costs `log2((e + D) / D) / 2` bits a
+//! sample. At `lambda = 2 * ln(2) * D` one unit of noise in its reference
+//! therefore costs the block `D / (e + D)` units, and a quarter of that for each
+//! of two references with close costs, which compound prediction averages. A
+//! block's importance is one unit for itself plus what later blocks pass on.
 
 use std::collections::BTreeMap;
 
@@ -25,7 +34,7 @@ use splot_recon::{BitDepth, PlaneId, PlaneSize, ReconSample};
 use crate::frame::{SourceFrame, SourcePlanes};
 use crate::gop::GopFrame;
 use crate::kernels::moments8x8;
-use crate::lookahead::{BLOCK, Lookahead};
+use crate::lookahead::{BLOCK, BlockMotion, Lookahead};
 use crate::rate_control::FrameType;
 use crate::rd::log2_q8;
 
@@ -43,9 +52,13 @@ const PYRAMID_LAYER_STEP: i32 = 2;
 const MIN_BLOCK_COMPLEXITY: u32 = 128;
 /// qindex change per octave of importance: half of the 24 per step octave.
 pub(crate) const QINDEX_PER_IMPORTANCE_OCTAVE: u64 = 12;
-/// The share of the uniform quantization noise [`recon_noise`] adds to an
-/// inter cost, in percent.
-const RECON_NOISE_PERCENT: u64 = 50;
+/// A second reference whose cost is at most this percentage of the best one's
+/// counts as averaged with it.
+const COMPOUND_COST_PERCENT: u64 = 125;
+/// The largest qindex move of a superblock around its frame.
+const MAX_SUPERBLOCK_MOVE: i32 = 16;
+/// One unit of importance.
+const ONE: u64 = 1 << 16;
 
 /// The model's view of one planned frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,19 +72,9 @@ pub(crate) struct TplFrame {
     pub(crate) min_complexity: u64,
     /// The suggested change to the base qindex.
     pub(crate) qindex_offset: i16,
-    /// The intra cost, at least [`MIN_BLOCK_COMPLEXITY`], and the received
-    /// amount of each block in raster order; empty for a frame outside the
-    /// [`BlockModel`].
-    pub(crate) block_costs: Vec<(u32, u64)>,
-}
-
-/// The block-level pass of the model: propagates across the full window with
-/// inter costs raised by `noise` for a coded reference, storing block costs for
-/// the first `frames` frames.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct BlockModel {
-    pub(crate) frames: usize,
-    pub(crate) noise: u32,
+    /// `log2(importance)` in Q8 of each block in raster order; empty for a
+    /// frame below the top layer or past [`TplOptions::block_frames`].
+    pub(crate) block_importance: Vec<u16>,
 }
 
 /// The block importances the encoder hands its frame coder.
@@ -81,26 +84,18 @@ pub(crate) struct BlockImportance {
     pub(crate) grid: (usize, usize, usize),
     /// The `tpl_delta_q` strength in percent.
     pub(crate) strength: u8,
-    /// Whether the superblock moves average to zero: the rate controller
-    /// adds no [`TplFrame::qindex_offset`] to the frame qindex.
-    pub(crate) centred: bool,
-    /// [`TplFrame::block_costs`] by display index.
-    pub(crate) frames: BTreeMap<u64, Vec<(u32, u64)>>,
+    /// [`TplFrame::block_importance`] by display index.
+    pub(crate) frames: BTreeMap<u64, Vec<u16>>,
 }
 
-/// The lookahead SATD a block of `block_luma` luma samples gains from the
-/// quantization noise of a reference coded at `qindex`: uniform noise of the
-/// § 7.14.2 luma AC step `q` has deviation `q / sqrt(12)`, averaging down to
-/// the lookahead scale divides it by `block_luma / 8`, and an 8x8 Hadamard
-/// SATD of white noise is about 410 deviations. Scaled by
-/// [`RECON_NOISE_PERCENT`].
-pub(crate) fn recon_noise(qindex: u16, bit_depth: BitDepth, block_luma: usize) -> u32 {
+/// The mean squared error, in 1/16 at 8 bits, of a uniform quantizer with the
+/// § 7.14.2 luma AC step of `qindex`.
+pub(crate) fn quantization_noise(qindex: u16, bit_depth: BitDepth) -> u32 {
     let Ok((params, _)) = dct_recon_params(u32::from(qindex), PlaneId::Y, 3, 3, bit_depth) else {
         return 0;
     };
     let step_q6 = u64::from(params.ac_quant) >> (bit_depth.bits() - 8);
-    let noise = step_q6 * 410 * 8 * RECON_NOISE_PERCENT / (64 * 346 * block_luma as u64);
-    u32::try_from(noise).unwrap_or(u32::MAX)
+    u32::try_from(step_q6 * step_q6 * 16 / (12 << 12)).unwrap_or(u32::MAX)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -108,6 +103,10 @@ pub(crate) struct TplOptions {
     pub(crate) dpb_multi_ref: bool,
     pub(crate) pyramid_qp: bool,
     pub(crate) base_q8: Option<u8>,
+    /// The [`quantization_noise`] of the frames.
+    pub(crate) noise: u32,
+    /// The number of frames that keep their block importances.
+    pub(crate) block_frames: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -189,31 +188,13 @@ impl DpbRefs {
     }
 }
 
-#[cfg(test)]
+/// Runs the model over `plan`, the coded frames of the window in coding
+/// order; `coded_before` is the last frame coded before the window. Returns
+/// one entry per frame of `plan`, in the same order.
 pub(crate) fn analyze(
     lookahead: &mut Lookahead,
     plan: &[GopFrame],
     coded_before: Option<u64>,
-    blocks_model: Option<BlockModel>,
-) -> Vec<TplFrame> {
-    analyze_with(
-        lookahead,
-        plan,
-        coded_before,
-        blocks_model,
-        TplOptions::default(),
-    )
-}
-
-/// Runs the model over `plan`, the coded frames of the window in coding
-/// order; `coded_before` is the last frame coded before the window. Returns
-/// one entry per frame of `plan`, in the same order, with block importances
-/// for the frames of `blocks_model`.
-pub(crate) fn analyze_with(
-    lookahead: &mut Lookahead,
-    plan: &[GopFrame],
-    coded_before: Option<u64>,
-    blocks_model: Option<BlockModel>,
     options: TplOptions,
 ) -> Vec<TplFrame> {
     let mut coded: Vec<u64> = coded_before.into_iter().collect();
@@ -223,7 +204,12 @@ pub(crate) fn analyze_with(
     for frame in plan {
         let display = frame.display_index;
         let refs: [Option<u64>; 4] = if options.dpb_multi_ref {
-            dpb.next_refs(frame)
+            let refs = dpb.next_refs(frame);
+            if frame.frame_type == FrameType::Key {
+                [None; 4]
+            } else {
+                refs
+            }
         } else {
             if frame.frame_type == FrameType::Key {
                 coded.clear();
@@ -239,81 +225,79 @@ pub(crate) fn analyze_with(
         references.push(refs);
     }
     lookahead.prefetch_pairs(&pairs);
-    let (frames, noise) = blocks_model.map_or((0, 0), |m| (m.frames, m.noise));
-    if frames > 0 && noise != 0 {
-        propagate(lookahead, plan, &references, options, frames, [0, noise])
-    } else {
-        propagate(lookahead, plan, &references, options, frames, [0])
-    }
+    propagate(lookahead, plan, &references, options)
 }
 
-/// Channel zero models the frame. Only a distinct block noise floor
-/// needs a second channel, which shares the choices and overlap geometry.
 /// An external reference still shares tied costs even though it has no
 /// receiving grid in this window.
-fn propagate<const N: usize>(
+fn propagate(
     lookahead: &Lookahead,
     plan: &[GopFrame],
     references: &[[Option<u64>; 4]],
     options: TplOptions,
-    frames: usize,
-    noise: [u32; N],
 ) -> Vec<TplFrame> {
     let (cols, rows) = lookahead.grid();
     let blocks = cols * rows;
     let (covered, satd) = lookahead.full_units;
     let floor = covered * u64::from(MIN_BLOCK_COMPLEXITY);
-    let mut received = vec![vec![[0u64; N]; blocks]; plan.len()];
+    let mut received = vec![vec![Received::default(); blocks]; plan.len()];
     let mut complexity = vec![0u64; plan.len()];
-    let mut empty = Vec::new();
     for (slot, frame) in plan.iter().enumerate().rev() {
         let display = frame.display_index;
         let Some(intra) = lookahead.intra(display) else {
-            empty.resize(blocks, 0);
             complexity[slot] = blocks as u64 * floor;
             continue;
         };
         let motion = references[slot].map(|r| {
             let d = r?;
-            let mv = lookahead.motion_blocks_only(display, d)?;
+            let motion = lookahead.motion_blocks_only(display, d)?;
             let target = plan.iter().position(|f| f.display_index == d);
-            Some((target, mv))
+            Some((target, motion))
         });
         for (index, &cost) in intra.iter().enumerate() {
-            let mut best = cost;
-            let mut sources = [None; 2];
+            let mut best: [Option<(Option<usize>, BlockMotion)>; 2] = [None; 2];
             for (target, motion) in motion.iter().flatten() {
-                let Some(block) = motion.get(index) else {
+                let Some(&block) = motion.get(index) else {
                     continue;
                 };
-                let source = Some((*target, block.mv));
-                if block.cost < best {
-                    best = block.cost;
-                    sources = [source, None];
-                } else if block.cost == best && sources[0].is_some() {
-                    sources[1] = source;
+                let [low, next] = best.map(|kept| kept.map_or(cost, |(_, kept)| kept.cost));
+                if block.cost < low {
+                    best = [Some((*target, block)), best[0]];
+                } else if block.cost <= next {
+                    best[1] = Some((*target, block));
                 }
             }
-            let complexity_cost = if frame.frame_type == FrameType::Key {
-                cost
-            } else {
-                best
+            let [first, second] = best;
+            let best_cost = first.map_or(cost, |(_, block)| block.cost);
+            complexity[slot] += (u64::from(best_cost) * satd).max(floor);
+            let Some((_, block)) = first else {
+                continue;
             };
-            complexity[slot] += (u64::from(complexity_cost) * satd).max(floor);
-            if sources[0].is_none() {
-                continue;
-            }
-            let split = u32::from(sources[1].is_some());
-            let amount = std::array::from_fn(|i| {
-                block_share(cost, best, received[slot][index][i], noise[i]) >> split
+            let second = second.filter(|(_, other)| {
+                u64::from(other.cost) * 100 <= u64::from(best_cost) * COMPOUND_COST_PERCENT
             });
-            if amount == [0; N] {
-                continue;
-            }
+            let error = second.map_or(block.error, |(_, other)| block.error.min(other.error));
+            let own = received[slot][index];
+            let tied = second.is_some_and(|(_, other)| other.cost == best_cost);
+            let cost_share = block_share(cost, best_cost, own.cost) >> u32::from(tied);
+            let noise = noise_share(own.noise, options.noise, error);
+            let noise = noise >> if second.is_some() { 2 } else { 0 };
             let origin = ((index % cols) as i32, (index / cols) as i32);
-            for (target, mv) in sources.into_iter().flatten() {
-                if let Some(index) = target {
-                    spread(&mut received[index], (cols, rows), origin, mv, amount);
+            for (target, block) in [first, second].into_iter().flatten() {
+                let cost = if block.cost == best_cost {
+                    cost_share
+                } else {
+                    0
+                };
+                if let Some(target) = target {
+                    let amount = Received { cost, noise };
+                    spread(
+                        &mut received[target],
+                        (cols, rows),
+                        origin,
+                        block.mv,
+                        amount,
+                    );
                 }
             }
         }
@@ -330,12 +314,11 @@ fn propagate<const N: usize>(
                     .max()
                     .unwrap_or(0);
             }
-            let costs = lookahead.intra(frame.display_index).unwrap_or(&empty);
+            let costs = lookahead.intra(frame.display_index).unwrap_or(&[]);
             let intra: u64 = costs.iter().map(|&c| u64::from(c)).sum();
-            let gained: u64 = received[node_idx].iter().map(|r| r[0]).sum();
+            let gained: u64 = received[node_idx].iter().map(|r| r.cost).sum();
             let importance_q8 = (((intra + gained) << 8) / intra.max(1)).max(1 << 8);
-            let octaves_q8 =
-                u64::from(log2_q8(u32::try_from(importance_q8).unwrap_or(u32::MAX))) - (8 << 8);
+            let octaves_q8 = u64::from(log2_ratio(importance_q8));
             let decrease = ((octaves_q8 * QINDEX_PER_IMPORTANCE_OCTAVE + 128) >> 8) as i32;
             let offset = if frame.frame_type == FrameType::Key {
                 key_qindex_offset_for_base(decrease, options.base_q8)
@@ -355,16 +338,10 @@ fn propagate<const N: usize>(
                 complexity: complexity[node_idx],
                 min_complexity: blocks as u64 * floor,
                 qindex_offset: offset as i16,
-                block_costs: if node_idx < frames {
-                    costs
+                block_importance: if node_idx < options.block_frames && frame.layer == 0 {
+                    received[node_idx]
                         .iter()
-                        .zip(&received[node_idx])
-                        .map(|(&c, r)| {
-                            (
-                                c.max(MIN_BLOCK_COMPLEXITY),
-                                if frame.layer == 0 { r[N - 1] } else { 0 },
-                            )
-                        })
+                        .map(|r| log2_ratio((ONE + r.noise) >> 8))
                         .collect()
                 } else {
                     Vec::new()
@@ -438,68 +415,75 @@ fn pyramid_qindex_offset(
     -(decrease * percent / 100).min(max_dec) + layer_offset
 }
 
-/// The propagated share wraps before the division.
-fn block_share(intra: u32, best: u32, received: u64, noise: u32) -> u64 {
+/// What later blocks pass on to a block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Received {
+    /// In lookahead cost.
+    cost: u64,
+    /// In units of quantization noise, [`ONE`] each.
+    noise: u64,
+}
+
+/// The share of its intra cost and of `received` that a block takes from its
+/// reference; it wraps before the division.
+fn block_share(intra: u32, best: u32, received: u64) -> u64 {
+    let kept = u64::from(intra.saturating_sub(best));
     let intra = u64::from(intra);
-    let kept = intra.saturating_sub(u64::from(best) + u64::from(noise));
     intra.wrapping_add(received).wrapping_mul(kept) / intra.max(1)
 }
 
-/// `log2((intra + received) / intra)` in Q8.
-fn log2_importance(intra: u64, received: u64) -> i64 {
-    let ratio = (intra + received).saturating_mul(256) / intra.max(1);
-    i64::from(log2_q8(u32::try_from(ratio).unwrap_or(u32::MAX)))
+/// The units that a block predicted at squared `error` pays for one unit of
+/// `noise` in its reference, with its own unit and the `received` ones.
+fn noise_share(received: u64, noise: u32, error: u32) -> u64 {
+    let noise = u64::from(noise);
+    (ONE + received) * noise / (u64::from(error) + noise).max(1)
+}
+
+/// `log2` in Q8 of a `ratio` in Q8 of at least one.
+fn log2_ratio(ratio_q8: u64) -> u16 {
+    (log2_q8(u32::try_from(ratio_q8).unwrap_or(u32::MAX)) - (8 << 8)) as u16
 }
 
 /// The `(qindex offset, lambda log2 Q8)` of each superblock of a
-/// `(sb_cols, sb_rows)` grid of `sb_luma` samples. `costs` holds the
-/// `(intra, received)` of each block of the `(cols, rows)` grid of
-/// `block_luma` blocks. A superblock's `log2_beta` is the mean over its
-/// blocks of the `log2` of their importance `(intra + received) / intra`,
-/// centred around the superblock mean so moves keep the frame lambda on
-/// average, scaled by `strength` percent and clamped to `[-2, 2]` qindex.
+/// `(sb_cols, sb_rows)` grid of `sb_luma` samples from the
+/// [`TplFrame::block_importance`] `logs` of the `(cols, rows)` grid of
+/// `block_luma` blocks. A superblock moves by the mean of its blocks less the
+/// mean over the superblocks, so that the frame keeps its `lambda` on average,
+/// scaled by `strength` percent and bounded at [`MAX_SUPERBLOCK_MOVE`].
 pub(crate) fn superblock_quant(
-    costs: &[(u32, u64)],
+    logs: &[u16],
     (cols, rows, block_luma): (usize, usize, usize),
     (sb_cols, sb_rows, sb_luma): (usize, usize, usize),
-    (strength, centred): (u8, bool),
+    strength: u8,
 ) -> Vec<(i16, i16)> {
-    const MAX_MOVE_Q8: i64 = 43;
+    const MAX_LOG2: i32 = MAX_SUPERBLOCK_MOVE * 256 / QINDEX_PER_IMPORTANCE_OCTAVE as i32;
     let per_sb = (sb_luma / block_luma).max(1);
-    let logs: Vec<Option<i64>> = (0..sb_rows * sb_cols)
+    let means: Vec<Option<i32>> = (0..sb_rows * sb_cols)
         .map(|index| {
             let (row, col) = (index / sb_cols * per_sb, index % sb_cols * per_sb);
-            let (sum, count) = (row..(row + per_sb).min(rows))
-                .flat_map(|r| (col..(col + per_sb).min(cols)).map(move |c| r * cols + c))
-                .filter_map(|i| costs.get(i))
-                .fold((0, 0), |(sum, count), &(intra, received)| {
-                    (sum + log2_importance(u64::from(intra), received), count + 1)
-                });
-            (count > 0).then(|| sum / count)
+            let blocks = (row..(row + per_sb).min(rows))
+                .flat_map(|r| (col..(col + per_sb).min(cols)).map(move |c| r * cols + c));
+            mean(
+                blocks
+                    .filter_map(|i| logs.get(i))
+                    .map(|&log| i32::from(log)),
+            )
         })
         .collect();
-    let (sum, count) = logs
-        .iter()
-        .flatten()
-        .fold((0, 0), |(sum, count), &log| (sum + log, count + 1));
-    let frame = if count == 0 { 0 } else { sum / count };
-    let _ = centred;
-    let raw: Vec<i64> = logs
-        .iter()
-        .map(|log| log.map_or(0, |log| -(log - frame) * i64::from(strength) / 100))
-        .collect();
-    let max_abs = raw.iter().map(|&v| v.abs()).max().unwrap_or(0);
-    raw.into_iter()
-        .map(|move_q8| {
-            let scaled = if max_abs > MAX_MOVE_Q8 {
-                move_q8 * MAX_MOVE_Q8 / max_abs
-            } else {
-                move_q8
-            };
-            let (q, l) = quant_of(scaled as i32);
-            (q.clamp(-2, 2), l.clamp(-43, 43))
+    let frame = mean(means.iter().flatten().copied()).unwrap_or(0);
+    means
+        .into_iter()
+        .map(|log| {
+            let above = log.map_or(0, |log| log - frame);
+            quant_of((-above * i32::from(strength) / 100).clamp(-MAX_LOG2, MAX_LOG2))
         })
         .collect()
+}
+
+/// The mean of `values`, `None` when there are none.
+fn mean(values: impl Iterator<Item = i32>) -> Option<i32> {
+    let (sum, count) = values.fold((0, 0), |(sum, count), value| (sum + value, count + 1));
+    (count > 0).then(|| sum / count)
 }
 
 /// The `(qindex offset, lambda log2 Q8)` of a superblock whose lambda moves
@@ -664,12 +648,12 @@ fn ssim_scores<T: ReconSample>(
 
 /// Adds `amount` to the blocks of `target` under block `(col, row)` moved by
 /// `mv`, in proportion to the overlap.
-fn spread<const N: usize>(
-    target: &mut [[u64; N]],
+fn spread(
+    target: &mut [Received],
     (cols, rows): (usize, usize),
     (col, row): (i32, i32),
     mv: (i32, i32),
-    amount: [u64; N],
+    amount: Received,
 ) {
     let side = BLOCK as i32;
     let (x, y) = (col * side + mv.0, row * side + mv.1);
@@ -684,12 +668,9 @@ fn spread<const N: usize>(
     ] {
         let (c, r) = (c0 + dc, r0 + dr);
         if area > 0 && (0..cols as i32).contains(&c) && (0..rows as i32).contains(&r) {
-            for (dst, v) in target[r as usize * cols + c as usize]
-                .iter_mut()
-                .zip(amount)
-            {
-                *dst += v * area / (side * side);
-            }
+            let block = &mut target[r as usize * cols + c as usize];
+            block.cost += amount.cost * area / (side * side);
+            block.noise += amount.noise * area / (side * side);
         }
     }
 }
@@ -761,7 +742,7 @@ mod tests {
                 GopStep::ShowExisting { .. } => None,
             })
             .collect();
-        analyze(&mut lookahead, &plan, None, None)
+        analyze(&mut lookahead, &plan, None, TplOptions::default())
     }
 
     /// The fast analysis gives the rate control the unit of the full one, at
@@ -781,7 +762,7 @@ mod tests {
                 }
                 lookahead.push(&source, 0);
                 let plan = [crate::gop::plan(0, NonZeroU32::new(100).unwrap())];
-                let model = analyze(&mut lookahead, &plan, None, None);
+                let model = analyze(&mut lookahead, &plan, None, TplOptions::default());
                 (model[0].complexity, model[0].min_complexity)
             };
             let ((full, full_min), (fast, fast_min)) =
@@ -795,55 +776,20 @@ mod tests {
         }
     }
 
-    /// Centred superblock moves keep the frame lambda on average regardless of
-    /// `centred`: important blocks among unreferenced ones redistribute around
-    /// the superblock mean without raising the mean qindex.
-    #[test]
-    fn superblock_moves_average_to_zero() {
-        let costs: Vec<(u32, u64)> = (0..16)
-            .map(|i| (1000, if i % 5 == 0 { 9000 } else { 0 }))
-            .collect();
-        for centred in [true, false] {
-            let quant = superblock_quant(&costs, (4, 4, 16), (2, 2, 32), (100, centred));
-            let lambda: i32 = quant.iter().map(|&(_, l)| i32::from(l)).sum();
-            let qindex: i32 = quant.iter().map(|&(q, _)| i32::from(q)).sum();
-            assert!(lambda.abs() <= 8 && qindex.abs() <= 4, "{quant:?}");
-        }
-    }
-
-    /// A superblock whose blocks later frames predict from gets a lower
-    /// qindex and lambda, one that nothing predicts from higher, scaled and
-    /// bounded symmetrically.
+    /// A superblock whose blocks later frames predict from gets a lower qindex
+    /// and lambda than one that nothing predicts from. The moves average to
+    /// zero, follow the strength and stay in bounds.
     #[test]
     fn superblocks_follow_the_importance_of_their_blocks() {
-        let costs = [
-            (1000, 7000),
-            (1000, 0),
-            (1000, 0),
-            (1000, 1000),
-            (128, 0),
-            (1000, 0),
-        ];
-        let grid = (3, 2, 16);
-        let quant = superblock_quant(&costs, grid, (2, 1, 32), (100, false));
-        let (left, right) = (quant[0], quant[1]);
-        assert!(
-            left.0 < right.0 && left.1 < right.1 && right.0 > 0,
-            "{quant:?}"
-        );
-        let half = superblock_quant(&costs, grid, (2, 1, 32), (50, false));
-        assert!(half[0].1.abs() <= quant[0].1.abs(), "{half:?} vs {quant:?}");
-        let strong = superblock_quant(
-            &[(128, 1 << 20), (128, 0)],
-            (2, 1, 16),
-            (2, 1, 16),
-            (200, false),
-        );
-        assert_eq!(strong, [(-2, -43), (2, 43)]);
-        assert_eq!(
-            superblock_quant(&costs, grid, (2, 1, 32), (0, false)),
-            [(0, 0); 2]
-        );
+        let logs = [768, 0, 0, 256, 0, 0];
+        let quant =
+            |logs: &[u16], strength| superblock_quant(logs, (3, 2, 16), (2, 1, 32), strength);
+        assert_eq!(quant(&logs, 100), [(-6, -128), (6, 128)]);
+        assert_eq!(quant(&logs, 50), [(-3, -64), (3, 64)]);
+        assert_eq!(quant(&logs, 0), [(0, 0); 2]);
+        let far = quant(&[4096, 4096, 0, 4096, 4096, 0], 100);
+        assert_eq!(far, [(-16, -341), (16, 341)]);
+        assert_eq!(superblock_quant(&[], (0, 0, 16), (1, 1, 64), 100), [(0, 0)]);
     }
 
     #[test]
@@ -858,15 +804,11 @@ mod tests {
     }
 
     #[test]
-    fn recon_noise_grows_with_qindex_and_shrinks_with_the_block() {
-        let noise = |qindex, bit_depth, block| recon_noise(qindex, bit_depth, block);
-        assert!(noise(60, BitDepth::Eight, 16) < noise(200, BitDepth::Eight, 16));
-        assert!(noise(200, BitDepth::Eight, 32) < noise(200, BitDepth::Eight, 16));
-        let ten = noise(248, BitDepth::Ten, 16);
-        assert!(
-            ten.abs_diff(noise(200, BitDepth::Eight, 16)) * 20 < ten,
-            "{ten}"
-        );
+    fn quantization_noise_follows_the_step_at_every_bit_depth() {
+        let noise = quantization_noise;
+        let (low, high) = (noise(152, BitDepth::Eight), noise(176, BitDepth::Eight));
+        assert!(high.abs_diff(4 * low) * 20 < high, "{low} {high}");
+        assert!(high.abs_diff(noise(224, BitDepth::Ten)) * 20 < high);
     }
 
     #[test]
@@ -897,16 +839,53 @@ mod tests {
     }
 
     #[test]
-    fn block_share_scales_cost_and_wraps() {
-        assert_eq!(block_share(100, 40, 300, 10), (100 + 300) * 50 / 100);
-        assert_eq!(block_share(100, 100, 9, 10), 0);
-        assert_eq!(block_share(0, 0, 5, 10), 0);
-        let max = u64::from(u32::MAX);
-        let wrapped = max.wrapping_add(u64::MAX).wrapping_mul(max - 10);
-        assert_eq!(block_share(u32::MAX, 0, u64::MAX, 10), wrapped / max);
-        let mut received = [[0; 2]; 4];
-        spread(&mut received, (2, 2), (0, 0), (-1, 3), [64, 127]);
-        assert_eq!(received, [[35, 69], [0, 0], [21, 41], [0, 0]]);
+    fn blocks_pass_shares_on_by_overlap() {
+        assert_eq!(block_share(100, 40, 300), (100 + 300) * 60 / 100);
+        assert_eq!(block_share(100, 100, 9), 0);
+        assert_eq!(block_share(0, 0, 5), 0);
+        assert_eq!(noise_share(ONE, 100, 300), ONE / 2);
+        assert_eq!(noise_share(ONE, 0, 0), 0);
+        let mut received = [Received::default(); 4];
+        let amount = Received {
+            cost: 64,
+            noise: 127,
+        };
+        spread(&mut received, (2, 2), (0, 0), (-1, 3), amount);
+        assert_eq!(received.map(|r| r.cost), [35, 0, 21, 0]);
+        assert_eq!(received.map(|r| r.noise), [69, 0, 41, 0]);
+    }
+
+    /// On still content every block passes all its units on, a quarter to each
+    /// of two references; without quantization noise nothing is passed on.
+    #[test]
+    fn still_blocks_pass_their_units_to_their_references() {
+        let logs = |noise| {
+            let config = Config::new(64, 64);
+            let mut lookahead = Lookahead::new(&config, config.preset.params(), None);
+            for i in 0..3 {
+                lookahead.push(&frame(&config, i, 0, 0), i);
+            }
+            let mut planner = GopPlanner::new(NonZeroU32::new(100).unwrap(), 2);
+            let plan: Vec<GopFrame> = [1, 2]
+                .into_iter()
+                .flat_map(|len| planner.plan(len).unwrap())
+                .filter_map(|step| match step {
+                    GopStep::Code(frame) => Some(frame),
+                    GopStep::ShowExisting { .. } => None,
+                })
+                .collect();
+            let options = TplOptions {
+                noise,
+                block_frames: 2,
+                ..TplOptions::default()
+            };
+            let model = analyze(&mut lookahead, &plan, None, options);
+            assert!(model[2].block_importance.is_empty());
+            [0, 1].map(|i| model[i].block_importance.clone())
+        };
+        let log = |units| vec![log2_ratio(units >> 8); 16];
+        assert_eq!(logs(100), [log(ONE * 5 / 2), log(ONE * 5 / 4)]);
+        assert_eq!(logs(0), [log(ONE), log(ONE)]);
     }
 
     #[test]
@@ -984,29 +963,18 @@ mod tests {
                 GopStep::ShowExisting { .. } => None,
             })
             .collect();
-        let mut run = |noise| {
-            let model = BlockModel {
-                frames: plan.len(),
-                noise,
-            };
-            let options = TplOptions {
-                dpb_multi_ref: true,
-                pyramid_qp: true,
-                base_q8: None,
-            };
-            analyze_with(&mut lookahead, &plan, None, Some(model), options)
+        let options = TplOptions {
+            dpb_multi_ref: true,
+            pyramid_qp: true,
+            base_q8: None,
+            noise: quantization_noise(128, BitDepth::Eight),
+            block_frames: plan.len(),
         };
-        let res = run(0);
-        let mut no_transfer = res.clone();
-        for frame in &mut no_transfer {
-            for (_, received) in &mut frame.block_costs {
-                *received = 0;
-            }
-        }
-        assert_ne!(res, no_transfer);
-        assert_eq!(run(u32::MAX), no_transfer);
+        let res = analyze(&mut lookahead, &plan, None, options);
         assert_eq!(res.len(), plan.len());
-        assert!(res.iter().all(|f| !f.block_costs.is_empty()));
+        for (model, frame) in res.iter().zip(&plan) {
+            assert_eq!(model.block_importance.is_empty(), frame.layer > 0);
+        }
         let base_16 = res.iter().find(|f| f.display_index == 16).unwrap();
         let mid_8 = res.iter().find(|f| f.display_index == 8).unwrap();
         let leaf_1 = res.iter().find(|f| f.display_index == 1).unwrap();
@@ -1115,24 +1083,6 @@ mod tests {
     }
 
     #[test]
-    fn superblock_quant_clamps_extreme_importance_swings() {
-        let costs = [(10, 6400_u64), (10, 6400), (10, 0), (10, 0)];
-        let moves = superblock_quant(&costs, (2, 2, 16), (2, 2, 16), (50, false));
-        assert_eq!(moves[0], (-2, -43));
-        assert_eq!(moves[2], (2, 42));
-
-        let asym = [(1000, 3000_u64), (1000, 0), (1000, 0), (1000, 0)];
-        let asym_moves = superblock_quant(&asym, (2, 2, 16), (2, 2, 16), (100, false));
-        let q_sum: i32 = asym_moves.iter().map(|&(q, _)| i32::from(q)).sum();
-        let l_sum: i32 = asym_moves.iter().map(|&(_, l)| i32::from(l)).sum();
-        assert!(
-            asym_moves.iter().all(|&(q, _)| q.abs() <= 2),
-            "{asym_moves:?}"
-        );
-        assert!(q_sum.abs() <= 2 && l_sum.abs() <= 4, "{asym_moves:?}");
-    }
-
-    #[test]
     fn ssim_log_preserves_variance_order() {
         let end = 936 + MAX_SSIM_TWICE_VAR_Q4 as u32;
         assert!((936..=end).map(log2_q8).is_sorted());
@@ -1147,56 +1097,6 @@ mod tests {
         let source = luma_frame(BitDepth::Eight, (w, h), &luma);
         let moves = ssim_lambda_log2(&source, (2, 1, 128), 45, None);
         assert_eq!(moves, vec![0, 0]);
-    }
-
-    #[test]
-    fn block_model_propagates_full_window_and_stores_first_frames() {
-        let config = Config::new(64, 64);
-        let mut lookahead_full = Lookahead::new(&config, config.preset.params(), None);
-        let mut lookahead_head = Lookahead::new(&config, config.preset.params(), None);
-        let frames: Vec<_> = (0..5).map(|i| frame(&config, i, 0, 0)).collect();
-        for (i, f) in (0..).zip(&frames) {
-            lookahead_full.push(f, i);
-            lookahead_head.push(f, i);
-        }
-        let mut planner = GopPlanner::new(NonZeroU32::new(100).unwrap(), 4);
-        let plan: Vec<GopFrame> = [1, 4]
-            .into_iter()
-            .flat_map(|len| planner.plan(len).unwrap())
-            .filter_map(|step| match step {
-                GopStep::Code(frame) => Some(frame),
-                GopStep::ShowExisting { .. } => None,
-            })
-            .collect();
-        let full = analyze_with(
-            &mut lookahead_full,
-            &plan,
-            None,
-            Some(BlockModel {
-                frames: plan.len(),
-                noise: 0,
-            }),
-            TplOptions::default(),
-        );
-        let head = analyze_with(
-            &mut lookahead_head,
-            &plan,
-            None,
-            Some(BlockModel {
-                frames: 2,
-                noise: 0,
-            }),
-            TplOptions::default(),
-        );
-        assert_eq!(head[0].block_costs, full[0].block_costs);
-        assert_eq!(head[1].block_costs, full[1].block_costs);
-        assert!(
-            head[0]
-                .block_costs
-                .iter()
-                .any(|&(_, received)| received > 0)
-        );
-        assert!(head[2..].iter().all(|f| f.block_costs.is_empty()));
     }
 
     #[test]

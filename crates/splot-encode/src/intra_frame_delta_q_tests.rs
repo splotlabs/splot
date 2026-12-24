@@ -367,19 +367,18 @@ fn offsets_that_snap_to_zero_code_no_delta_q() {
     let mut coder = IntraFrameCoder::new(&config).unwrap();
     let plan = crate::gop::plan(1, config.keyint);
     let (cols, rows) = (13, 9);
-    let mut costs = vec![(1000, 0); cols * rows];
-    costs[0] = (1000, 1_000_000);
+    let mut logs = vec![0; cols * rows];
+    logs[0] = 2560;
     let grid = (cols, rows, 16);
     let (mut empty, mut coded) = (false, false);
     for strength in 1..=100 {
         coder.set_block_importance(crate::tpl::BlockImportance {
             grid,
             strength,
-            centred: false,
-            frames: [(plan.display_index, costs.clone())].into(),
+            frames: [(plan.display_index, logs.clone())].into(),
         });
         let quant = coder.superblock_quant(&plan, &synthetic_frame(&config, 1), 128);
-        let model = crate::tpl::superblock_quant(&costs, grid, (4, 3, 64), (strength, false));
+        let model = crate::tpl::superblock_quant(&logs, grid, (4, 3, 64), strength);
         let snaps_to_zero = model.iter().all(|&(offset, _)| offset.abs() <= 1);
         assert_eq!(quant.is_empty(), snaps_to_zero, "{strength}: {model:?}");
         (empty, coded) = (empty || snaps_to_zero, coded || !snaps_to_zero);
@@ -555,17 +554,16 @@ fn sub_half_step_offsets_snap_lambda_to_zero_under_step_two() {
     let mut coder = IntraFrameCoder::new(&config).unwrap();
     let plan = crate::gop::plan(1, config.keyint);
     let grid = (12, 4, 16);
-    let mut costs = vec![(1000, 500); grid.0 * grid.1];
+    let mut logs = vec![150; grid.0 * grid.1];
     for r in 0..4 {
         for c in 0..4 {
-            costs[r * grid.0 + c] = (1000, 500_000);
+            logs[r * grid.0 + c] = 250;
         }
     }
     coder.set_block_importance(crate::tpl::BlockImportance {
         grid,
         strength: 100,
-        centred: false,
-        frames: [(plan.display_index, costs)].into(),
+        frames: [(plan.display_index, logs)].into(),
     });
     let quant = coder.superblock_quant(&plan, &synthetic_frame(&config, 1), 128);
     assert!(!quant.is_empty());
