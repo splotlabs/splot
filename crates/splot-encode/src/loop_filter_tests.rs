@@ -377,6 +377,7 @@ fn ccso_classes_match_the_decoder_output(tiled: bool) {
             reuse: None,
             reuse_blocks: false,
             fast: false,
+            luma_only: false,
             trial_counts: None,
         };
         let max = config.bit_depth.max_sample();
@@ -605,8 +606,7 @@ fn encode_stream_with_counts(
 }
 
 /// Unit tests for `fast_filter_search` helpers: qindex-derived CDEF strength,
-/// 2% temporal Wiener-NS SSE threshold, `needs_tile_replay`, and
-/// `frame_preset_context` parity with `IntraFrameCoder::preset_context`.
+/// `needs_tile_replay`, and `frame_preset_context` parity with `IntraFrameCoder::preset_context`.
 #[test]
 fn fast_filter_search_helpers_and_frame_context_match_coder() {
     assert_eq!(super::cdef_strength_for_qindex(40, BitDepth::Eight), (1, 0));
@@ -623,11 +623,6 @@ fn fast_filter_search_helpers_and_frame_context_match_coder() {
         (8, 2)
     );
     assert_eq!(super::cdef_strength_for_qindex(148, BitDepth::Ten), (2, 0));
-
-    assert!(!super::wienerns::temporal_sse_enough(100, 0));
-    assert!(!super::wienerns::temporal_sse_enough(1, 100));
-    assert!(super::wienerns::temporal_sse_enough(2, 100));
-    assert!(super::wienerns::temporal_sse_enough(50, 1000));
 
     let mut params = FrameFilterParams::default();
     assert!(!super::needs_tile_replay(&params));
@@ -743,10 +738,10 @@ fn fast_filter_search_reduces_trials_decodes_and_is_thread_deterministic() {
         }
     }
     assert!(
-        counts[0].cdef > counts[1].cdef
+        counts[0].cdef == counts[1].cdef
             && counts[1].cdef > counts[2].cdef
             && counts[2].cdef > counts[3].cdef,
-        "CDEF trials should strictly drop across levels 0..=3: {counts:?}"
+        "CDEF trials should drop at levels 2 and 3: {counts:?}"
     );
     assert!(
         counts[0].gdf_candidates > counts[1].gdf_candidates

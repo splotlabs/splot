@@ -189,14 +189,15 @@ pub struct PresetParams {
     /// or 16 strengths at depth 0, 1 or 2; depth 3 tries 16, as depth 2 does.
     pub loop_filter_search: u8,
     /// Fast in-loop filter search level (`0..=3`), per frame kind: `0` keeps
-    /// the full search; `1` uses a two-stage coarse-then-refine CDEF probe
-    /// with at most 4 strength sets, caps GDF to 4 candidates, and skips
-    /// Wiener-NS refit when the temporal bank lowers SSE by at least 2%;
-    /// `2` evaluates 4 coarse CDEF candidates with at most 2 strength sets and
-    /// tied chroma strength, skips Wiener-NS least-squares fitting, caps GDF
-    /// to 2 candidates, and evaluates only the first CCSO candidate; `3`
-    /// uses qindex-default deblocking, a 2-candidate single-set CDEF check,
-    /// and skips CCSO, Wiener-NS, and GDF on non-reference frames.
+    /// the full search; `1` tries GDF only with `gdf_pic_qc_idx` 2 and 3,
+    /// CCSO only in luma on mid and leaf frames, and no chroma Wiener-NS on
+    /// leaf frames, and on an inter frame with coded blocks in at most half of
+    /// its 64x64 units it tries only the saved bank of the luma Wiener-NS; `2`
+    /// evaluates 4 coarse CDEF candidates with at most 2 strength sets and tied
+    /// chroma strength, skips Wiener-NS least-squares fitting, caps GDF to 2
+    /// candidates, and evaluates only the first CCSO candidate; `3` uses
+    /// qindex-default deblocking, a 2-candidate single-set CDEF check, and
+    /// skips CCSO, Wiener-NS, and GDF on non-reference frames.
     pub fast_filter_search: Levels<u8>,
     /// Frames per mini-GOP, `1..=32`: `1` codes every frame shown (IPPP);
     /// larger sizes code the last frame first as a hidden alt-ref and the
@@ -2107,12 +2108,12 @@ preset_table! {
     Filters {
         "Search depth for deblocking and CDEF parameters." [0, 3]
         loop_filter_search:    [    3,     2,     2,     1,     1,     1,     1,     0,     0,     0,     0],
-        "Fast in-loop filter search level per frame kind (0 full, 1 coarse/temporal-first, 2 fast diet, 3 leaf bypass)." [0, 3]
+        "Fast in-loop filter search level per frame kind (0 full, 1 without rare choices, 2 fast diet, 3 leaf bypass)." [0, 3]
         fast_filter_search:    frames([
-                               [    0,     0,     0,     0,     0,     0,     0,     0,     1,     2,     2],
-                               [    0,     0,     0,     0,     0,     0,     0,     1,     2,     3,     3],
-                               [    0,     0,     0,     0,     0,     0,     0,     2,     3,     3,     3],
-                               [    0,     0,     0,     0,     0,     0,     0,     2,     3,     3,     3]]),
+                               [    0,     0,     0,     0,     1,     1,     1,     1,     1,     2,     2],
+                               [    0,     0,     0,     0,     1,     1,     1,     1,     2,     3,     3],
+                               [    0,     0,     0,     0,     1,     1,     1,     2,     3,     3,     3],
+                               [    0,     0,     0,     0,     1,     1,     1,     2,     3,     3,     3]]),
         "Number of cross-component sample offset candidates to test." [0, 112]
         ccso_candidates:       [    8,     6,     4,     4,     4,     4,     4,     4,     1,     0,     0],
         "Maximum log2 band count for CCSO band-only offsets." [3, 6]
