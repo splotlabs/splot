@@ -122,18 +122,17 @@ fn codes_wiener_ns(lr: &[FrameLr], planes: core::ops::Range<usize>) -> bool {
     })
 }
 
-/// Key and inter frames code luma and chroma Wiener-NS banks, the stream
-/// decodes to the encoder recon, and 1, 2 and 8 threads write the same bytes;
-/// so does a frame whose size is not a multiple of 8, whose restoration reads
-/// the decoded samples past it. Without the tool no plane codes it; without
-/// the chroma fits only luma does.
+/// The key frame gains from a Wiener-NS bank on each plane. A gain on U
+/// must not prevent a bank on V. Check the inter frames, a partial unit at
+/// the frame edge, both thread counts and the luma-only and disabled cases.
 #[test]
 fn wiener_ns_frames_decode_to_the_encoder_recon_on_any_thread_count() {
     let on = full_split();
     let (one, recon, lr) = wiener_stream((1, PixelFormat::Yuv420), on);
-    assert!(codes_wiener_ns(&lr[..1], 0..1), "{lr:?}");
+    for plane in 0..3 {
+        assert!(codes_wiener_ns(&lr[..1], plane..plane + 1), "{lr:?}");
+    }
     assert!(codes_wiener_ns(&lr[1..], 0..1), "{lr:?}");
-    assert!(codes_wiener_ns(&lr, 1..3), "{lr:?}");
     assert_same_samples(&decode(&one.concat()), &recon, "wiener-ns");
     let (odd, odd_recon, odd_lr) = sized_pan_stream((202, 94), (1, PixelFormat::Yuv420), on, 1);
     assert!(codes_wiener_ns(&odd_lr, 0..3), "{odd_lr:?}");
