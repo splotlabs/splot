@@ -194,6 +194,10 @@ impl FrameCoder for Counting {
             .show_existing_frame(slot, order_hint, flags, display_index)
     }
 
+    fn set_steady_frames(&mut self, frames: Vec<u64>) {
+        self.coder.set_steady_frames(frames);
+    }
+
     fn set_block_importance(&mut self, importance: crate::tpl::BlockImportance) {
         self.coder.set_block_importance(importance);
     }
@@ -337,8 +341,9 @@ fn the_encoder_estimates_and_codes_global_motion() {
 }
 
 /// FNV-1a of the first `global_motion = 1` stream with rounded lookahead averages,
-/// the wedge ranking by cell sums, the TCQ multiplier and the key-frame filter.
-const LEVEL_1_GOLDEN: u64 = 9_322_590_507_454_749_304;
+/// the wedge ranking by cell sums, the TCQ multiplier, the key-frame filter, and
+/// BAWP only where the brightness changes.
+const LEVEL_1_GOLDEN: u64 = 196_532_172_141_747_784;
 
 pub(super) fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {

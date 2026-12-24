@@ -22,7 +22,7 @@
 use std::collections::BTreeMap;
 
 use crate::gop::GopFrame;
-use crate::lookahead::{BLOCK, BlockMotion, Lookahead, Sources};
+use crate::lookahead::{BLOCK, BlockMotion, Lookahead, Sources, nearest};
 use crate::rate_control::FrameType;
 
 /// The motion of the `(frame, reference)` pairs of display indices that have a
@@ -92,12 +92,10 @@ pub(crate) fn estimate(
         if frame.frame_type == FrameType::Key {
             coded.clear();
         }
-        let past = coded.iter().filter(|&&d| d < display).max().copied();
-        let future = coded.iter().filter(|&&d| d > display).min().copied();
         let references: Vec<u64> = if level >= 2 {
             coded.iter().copied().filter(|&d| d != display).collect()
         } else {
-            past.into_iter().chain(future).collect()
+            nearest(&coded, display).collect()
         };
         coded.push(display);
         let Some(intra) = lookahead.intra(display).map(<[u32]>::to_vec) else {

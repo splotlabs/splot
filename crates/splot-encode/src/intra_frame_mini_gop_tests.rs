@@ -186,6 +186,10 @@ impl FrameCoder for WaveRecording {
             .show_existing_frame(slot, order_hint, flags, display_index)
     }
 
+    fn set_steady_frames(&mut self, frames: Vec<u64>) {
+        self.coder.set_steady_frames(frames);
+    }
+
     fn set_block_importance(&mut self, importance: crate::tpl::BlockImportance) {
         self.costs = importance.frames.keys().copied().collect();
         assert!(self.costs.len() <= 17, "{:?}", self.costs);
@@ -286,6 +290,10 @@ impl FrameCoder for PyramidRecorder {
 
     fn set_block_importance(&mut self, importance: crate::tpl::BlockImportance) {
         self.coder.set_block_importance(importance);
+    }
+
+    fn set_steady_frames(&mut self, frames: Vec<u64>) {
+        self.coder.set_steady_frames(frames);
     }
 
     fn set_global_motion(&mut self, models: crate::global_motion::GlobalModels) {

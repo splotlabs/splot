@@ -105,6 +105,7 @@ pub(crate) fn pair_sum_v4_impl(
     residual: &[i32],
     out: &mut [i32],
 ) -> bool {
+    use crate::avx512_v4::{load_i32x16 as load, store_i32x16 as store};
     use core::arch::x86_64::*;
     if !pair_width || out_w != 32 || stride != 64 || out_h == 0 {
         return false;
@@ -126,79 +127,31 @@ pub(crate) fn pair_sum_v4_impl(
     let odd_idx = const { [1i32, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31] };
     let ev = crate::avx512_v4::load_i32x16(&even_idx);
     let od = crate::avx512_v4::load_i32x16(&odd_idx);
+    let pair_sum = |a, b| {
+        _mm512_add_epi32(
+            _mm512_permutex2var_epi32(a, ev, b),
+            _mm512_permutex2var_epi32(a, od, b),
+        )
+    };
     if pair_height {
         let (rc, _) = residual.as_chunks::<128>();
         let (oc, _) = out.as_chunks_mut::<32>();
         let groups = rc.len().min(oc.len());
         for i in 0..groups {
-            let r = &rc[i];
-            let (Some(t0), Some(t1), Some(t2), Some(t3)) = (
-                r.first_chunk::<16>(),
-                r[16..].first_chunk::<16>(),
-                r[32..].first_chunk::<16>(),
-                r[48..].first_chunk::<16>(),
-            ) else {
-                return false;
-            };
-            let (Some(b0), Some(b1), Some(b2), Some(b3)) = (
-                r[64..].first_chunk::<16>(),
-                r[80..].first_chunk::<16>(),
-                r[96..].first_chunk::<16>(),
-                r[112..].first_chunk::<16>(),
-            ) else {
-                return false;
-            };
-            let v0 = _mm512_add_epi32(
-                crate::avx512_v4::load_i32x16(t0),
-                crate::avx512_v4::load_i32x16(b0),
-            );
-            let v1 = _mm512_add_epi32(
-                crate::avx512_v4::load_i32x16(t1),
-                crate::avx512_v4::load_i32x16(b1),
-            );
-            let v2 = _mm512_add_epi32(
-                crate::avx512_v4::load_i32x16(t2),
-                crate::avx512_v4::load_i32x16(b2),
-            );
-            let v3 = _mm512_add_epi32(
-                crate::avx512_v4::load_i32x16(t3),
-                crate::avx512_v4::load_i32x16(b3),
-            );
-            if let Some(o0) = oc[i].first_chunk_mut::<16>() {
-                crate::avx512_v4::store_i32x16(
-                    o0,
-                    _mm512_add_epi32(
-                        _mm512_permutex2var_epi32(v0, ev, v1),
-                        _mm512_permutex2var_epi32(v0, od, v1),
-                    ),
-                );
-            }
-            if let Some(o1) = oc[i].last_chunk_mut::<16>() {
-                crate::avx512_v4::store_i32x16(
-                    o1,
-                    _mm512_add_epi32(
-                        _mm512_permutex2var_epi32(v2, ev, v3),
-                        _mm512_permutex2var_epi32(v2, od, v3),
-                    ),
-                );
-            }
+            let (rows, _) = rc[i].as_chunks::<16>();
+            let sum = |k: usize| _mm512_add_epi32(load(&rows[k]), load(&rows[k + 4]));
+            let (v0, v1, v2, v3) = (sum(0), sum(1), sum(2), sum(3));
+            let (dst, _) = oc[i].as_chunks_mut::<16>();
+            store(&mut dst[0], pair_sum(v0, v1));
+            store(&mut dst[1], pair_sum(v2, v3));
         }
     } else {
         let (rc, _) = residual.as_chunks::<32>();
         let (oc, _) = out.as_chunks_mut::<16>();
         let groups = rc.len().min(oc.len());
         for i in 0..groups {
-            let (Some(r0), Some(r1)) = (rc[i].first_chunk::<16>(), rc[i][16..].first_chunk::<16>())
-            else {
-                return false;
-            };
-            let v0 = crate::avx512_v4::load_i32x16(r0);
-            let v1 = crate::avx512_v4::load_i32x16(r1);
-            let s = _mm512_add_epi32(
-                _mm512_permutex2var_epi32(v0, ev, v1),
-                _mm512_permutex2var_epi32(v0, od, v1),
-            );
-            crate::avx512_v4::store_i32x16(&mut oc[i], s);
+            let (row, _) = rc[i].as_chunks::<16>();
+            store(&mut oc[i], pair_sum(load(&row[0]), load(&row[1])));
         }
     }
     true

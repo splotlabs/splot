@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The partition of a screen key-frame superblock from a first pass: every block
-//! that halves reach costs the least of a transform, an exact copy, and a
-//! palette, and the cheapest tree of halves is the partition.
+//! The partition of a screen superblock from a first pass: every block that
+//! halves reach costs the least of a transform, an exact copy, and a palette,
+//! and the cheapest tree of halves is the partition. In an inter frame the
+//! blocks are squares, and three motion vectors compete too.
 
 use super::first_pass::{
     FirstPass, LEVEL_COST, LEVEL_DISTORTION, MAX_SIDE, Pass, coefficient_unit, sample_unit,
@@ -22,6 +23,21 @@ const PARTITION_COST: f32 = 256.0;
 const INTRA_COST: f32 = 5.8 * 256.0;
 /// The rate of an IntraBC leaf that is an exact copy.
 const COPY_COST: f32 = 6.3 * 256.0;
+/// The cost up to which a block stays whole: that of four intra leaves without
+/// coefficients. Half of it for a still superblock changes no result by 0.1%.
+const WHOLE_COST: f32 = 4.0 * (PARTITION_COST + INTRA_COST);
+/// The rate of an inter leaf at the zero vector. This and the next two are means
+/// over the 205645 leaves of inter frames that this search chose at presets 8 to
+/// 10, on four clips at four quantizers.
+const ZERO_COST: f32 = 1.5 * 256.0;
+/// The rate of an inter leaf at another vector: most repeat that of a neighbour.
+const MOVED_COST: f32 = 4.9 * 256.0;
+/// What an intra or a copy leaf costs more in an inter frame.
+const INTER_FRAME_COST: f32 = 2.6 * 256.0;
+/// The share of the lambda that prices an inter frame. On two screen clips 35
+/// costs up to 1.0% more bits and 70 up to 1.0% less, but at 100 the text of one
+/// frame loses 6.6 dB.
+const INTER_LAMBDA_PCT: u16 = 50;
 /// The literals of the smallest palette: a size-2 palette of 8-bit samples.
 const PALETTE_LITERALS: f32 = 15.0 * 256.0;
 /// The log2 of the cost of one quantizer step of error, `q^2`, over `lambda =
@@ -83,33 +99,46 @@ impl ScreenTree {
         found.map_or(Partition::None, |found| found.partition)
     }
 
-    /// The tree of the superblock at `root` in an intra frame with screen tools
-    /// and `fast_partition` 4; `None` elsewhere.
+    /// The tree of the superblock at `root` in a lossy frame with screen tools
+    /// and `pd_window` 0; `None` elsewhere, and in an inter frame that cannot
+    /// read the samples of reference 0 in `motion`.
     pub(crate) fn search(
         buffers: &mut Option<FirstPass>,
         syntax: &mut IntraTileSyntax,
         coder: &SourceResidualCoder<'_>,
         (preset, context): (&PresetParams, PresetContext),
         root: PartitionNode,
+        motion: Option<&MotionSearch>,
     ) -> Costed<Option<Self>> {
-        if syntax.inter_frame()
-            || coder.lossless
+        let origin = (root.col4() * 4, root.row4() * 4);
+        let motion = motion.filter(|motion| {
+            let corner = (origin.0, origin.1, 8, 8);
+            syntax.inter_frame() && motion.samples_at(0, (0, 0), corner).is_some()
+        });
+        if coder.lossless
             || !(preset.palette || preset.fsc)
-            || preset.fast_partition.at(context) < 4
+            || preset.pd_window.at(context) > 0
+            || syntax.inter_frame() != motion.is_some()
             || root.dimensions()? != (MAX_SIDE, MAX_SIDE)
         {
             return Ok(None);
         }
         let buffers = buffers.get_or_insert_with(|| FirstPass::new(coder.bit_depth, true));
-        let origin = (root.col4() * 4, root.row4() * 4);
-        let (palettes, lambda_pct) = if preset.fast_md.at(context) >= 2 {
-            (&SINGLE_PASS_PALETTES, INTRA_SCREEN_LAMBDA_PCT)
+        let single_pass = preset.fast_md.at(context) >= 2;
+        let palettes = if single_pass {
+            &SINGLE_PASS_PALETTES
         } else {
-            (&SEARCHED_PALETTES, 100)
+            &SEARCHED_PALETTES
+        };
+        let lambda_pct = match motion {
+            Some(_) => INTER_LAMBDA_PCT,
+            None if single_pass => INTRA_SCREEN_LAMBDA_PCT,
+            None => 100,
         };
         let mut search = Search {
             pass: Pass::new(buffers, syntax, coder, (preset, context)),
             source: coder.source,
+            motion,
             levels: LevelPrice::new(lambda_pct),
             syntax,
             copies: coder.intrabc,
@@ -128,6 +157,8 @@ impl ScreenTree {
 struct Search<'a> {
     pass: Pass<'a>,
     source: &'a PaddedSource,
+    /// Reference 0 and the vectors of an inter frame.
+    motion: Option<&'a MotionSearch>,
     levels: LevelPrice,
     syntax: &'a mut IntraTileSyntax,
     copies: Option<&'a BvSearch>,
@@ -163,10 +194,18 @@ impl Search<'_> {
             cost: f32::MAX,
             partition: Partition::None,
         };
+        let mut exact = false;
         if fits && w.max(h) <= self.pass.max_side {
-            best.cost = PARTITION_COST + self.leaf(rect)?;
+            (best.cost, exact) = match self.motion {
+                Some(motion) => self.inter_leaf(rect, motion)?,
+                None => (self.leaf(rect)?, false),
+            };
+            best.cost += PARTITION_COST;
         }
-        if best.cost > 4.0 * (PARTITION_COST + INTRA_COST) {
+        let divisible = !exact && best.cost > WHOLE_COST;
+        if divisible && self.motion.is_some() {
+            self.quadrants(rect, &mut best)?;
+        } else if divisible {
             for partition in [Partition::Horz, Partition::Vert] {
                 let [first, second] = halves(rect, partition);
                 let (short, long) = (first.2.min(first.3), first.2.max(first.3));
@@ -186,10 +225,71 @@ impl Search<'_> {
         Ok(best.cost)
     }
 
+    /// Makes the quadrants of the square `rect` its partition when they cost less
+    /// than `best`: halves of halves, and first the cut that a right frame edge
+    /// implies. Rectangles gave up to 2.3 times the work of the squares.
+    fn quadrants(&mut self, rect: Rect, best: &mut Node) -> Costed<()> {
+        let (x, y, w, h) = rect;
+        let half = w / 2;
+        if half < self.pass.min_side {
+            return Ok(());
+        }
+        let mut cost = PARTITION_COST;
+        for (dx, dy) in [(0, 0), (half, 0), (0, half), (half, half)] {
+            if cost < best.cost {
+                cost += self.luma((x + dx, y + dy, half, half))?;
+            }
+        }
+        if cost < best.cost {
+            let (first, second) = if self.outside((x + half, y, half, h)) {
+                (Partition::Vert, Partition::Horz)
+            } else {
+                (Partition::Horz, Partition::Vert)
+            };
+            (best.cost, best.partition) = (cost, first);
+            for part in halves(rect, first) {
+                let slot = self.tree.slot(part);
+                self.tree.nodes[slot] = Some(Node {
+                    cost: cost / 2.0,
+                    partition: second,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// The cost of `rect` as one leaf of an inter frame, and whether a vector
+    /// predicts it so well that no partition can win. The vectors are those that
+    /// the leaf search tries: zero, the best of the lookahead, and an exact match.
+    fn inter_leaf(&mut self, rect: Rect, motion: &MotionSearch) -> Costed<(f32, bool)> {
+        let mut best = f32::MAX;
+        if let Some(zero) = motion.samples_at(0, (0, 0), rect) {
+            let (cost, exact) = self.residual(rect, Some(zero))?;
+            best = cost + ZERO_COST;
+            if exact {
+                return Ok((best, true));
+            }
+        }
+        if let Some(moved) = motion.open_loop_prediction(rect) {
+            best = best.min(MOVED_COST + self.residual(rect, Some(moved))?.0);
+        }
+        if best > MOVED_COST + PARTITION_COST
+            && let Some((vector, ..)) = motion.hash_search_cost(0, rect, MotionVector::default())
+            && let Some(moved) = motion.samples_at(0, vector, rect)
+        {
+            let (cost, exact) = self.residual(rect, Some(moved))?;
+            best = best.min(MOVED_COST + cost);
+            if exact {
+                return Ok((best, true));
+            }
+        }
+        Ok((best.min(INTER_FRAME_COST + self.leaf(rect)?), false))
+    }
+
     /// The cost of `rect` as one luma leaf. A 64x64 leaf codes no copy
     /// (§ 5.20.5.3).
     fn leaf(&mut self, rect: Rect) -> Costed<f32> {
-        let intra = INTRA_COST + self.residual(rect)?;
+        let intra = INTRA_COST + self.residual(rect, None)?.0;
         if intra <= COPY_COST {
             return Ok(intra);
         }
@@ -243,17 +343,26 @@ impl Search<'_> {
         Ok(best)
     }
 
-    /// The cost of the residual of `rect` with one transform or with none,
-    /// whichever is lower.
-    fn residual(&mut self, rect: Rect) -> Costed<f32> {
+    /// The cost of the residual of `rect` against `prediction`, or against its
+    /// neighbours, with one transform or with none, whichever is lower, and
+    /// whether the transform against `prediction` keeps nothing of it: then
+    /// smaller blocks have little to add. A whole superblock must also be cheap,
+    /// because its transform can drop a small area of new text.
+    fn residual(&mut self, rect: Rect, prediction: Option<(&[u16], usize)>) -> Costed<(f32, bool)> {
         let (lambda, levels) = (self.pass.lambda, self.levels);
         let price = |coeffs: &[i32], size| levels.sums(coeffs, coefficient_unit(lambda, size));
-        let cost = self.pass.residual_cost(rect, None, price)?;
-        if cost == 0.0 || rect.2.max(rect.3) == MAX_SIDE {
-            return Ok(cost);
+        let cost = self.pass.residual_cost(rect, prediction, price)?;
+        let superblock = rect.2.max(rect.3) == MAX_SIDE;
+        if cost == 0.0 || (superblock && prediction.is_none()) {
+            return Ok((cost, prediction.is_some()));
         }
         let residual = &self.pass.buffers.residual[..rect.2 * rect.3];
-        Ok(cost.min(levels.sums(residual, sample_unit(lambda))[0]))
+        let [level, energy] = levels.sums(residual, sample_unit(lambda));
+        Ok(if superblock {
+            (cost, energy <= WHOLE_COST)
+        } else {
+            (cost.min(level), energy <= cost * 1.001)
+        })
     }
 }
 
@@ -386,6 +495,41 @@ mod tests {
         assert_eq!(leaves(|_, _| 90), [[1, 0, 0]; 2]);
         for gradient in leaves(|x, y| 40 + (x + y) as u16 / 2) {
             assert!(gradient[0] <= 4 && gradient[2] == 0, "{gradient:?}");
+        }
+    }
+
+    /// Text that appears in a flat superblock of a still page keeps its samples:
+    /// the transform of a whole superblock drops it to about 24 dB.
+    #[test]
+    fn new_text_in_a_still_superblock_keeps_its_samples() {
+        const APPEARS: usize = 5;
+        let block = |i: usize| (24..40).contains(&(i % WIDTH)) && (16..32).contains(&(i / WIDTH));
+        let luma = |frame: usize| -> Vec<u16> {
+            let sample = |i: usize| {
+                let (x, y) = (i % WIDTH, i / WIDTH);
+                let drawn = x >= SIDE || y >= SIDE || (frame >= APPEARS && block(i));
+                if drawn { text(x, y) } else { 220 }
+            };
+            (0..2 * WIDTH * SIDE).map(sample).collect()
+        };
+        for preset in [8, 9] {
+            let mut config = Config::new(WIDTH as u32, 2 * SIDE as u32);
+            config.preset = crate::Preset::new(preset).unwrap();
+            config.rate_control = crate::RateControlMode::ConstantQp { qp: 150 };
+            let chroma = vec![128; WIDTH * SIDE / 2];
+            let frames = (0..APPEARS + 4).map(|frame| {
+                let planes = [luma(frame), chroma.clone(), chroma.clone()];
+                SourceFrame::new(&config, frame as u64, planes).unwrap()
+            });
+            let (_, recons) = crate::test_support::encode_base_layer(&config, frames);
+            for (frame, recon) in recons.iter().enumerate().skip(APPEARS) {
+                let pairs = luma(frame).into_iter().zip(recon).enumerate();
+                let error: u64 = pairs
+                    .filter(|&(i, _)| block(i))
+                    .map(|(_, (source, &coded))| u64::from(source.abs_diff(coded.into())).pow(2))
+                    .sum();
+                assert!(error / 256 < 7, "preset {preset} frame {frame}: {error}");
+            }
         }
     }
 
