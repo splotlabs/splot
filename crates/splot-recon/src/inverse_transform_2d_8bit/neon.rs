@@ -11,6 +11,7 @@ use splot_tables::tables::transform_1d::{
     DCT_KERNEL32, DDTX_KERNEL8, DDTX_KERNEL16, FDST_KERNEL4, FDST_KERNEL8, FDST_KERNEL16,
 };
 
+use super::Basis::{self, Direct, Odd, Reversed};
 use super::{FlatDequant, InverseTransformAdd, InverseTransformAddScratch, bounds, identity_scale};
 use crate::BitDepth;
 
@@ -30,54 +31,37 @@ use rows::{row_pass, scaled};
 #[repr(align(16))]
 pub(super) struct Lanes([i16; 8]);
 
-const fn table<const N: usize, const G: usize>(
+const fn table<const N: usize, const H: usize, const G: usize>(
     kernel: &[[i32; N]; N],
-    reversed: bool,
-) -> [[Lanes; G]; N] {
-    assert!(8 * G >= N);
-    let mut out = [[Lanes([0; 8]); G]; N];
-    let mut j = 0;
-    while j < N {
-        let mut i = 0;
-        while i < N {
-            let v = kernel[j][if reversed { N - 1 - i } else { i }];
-            assert!(v == v as i16 as i32);
-            out[j][i / 8].0[i % 8] = v as i16;
-            i += 1;
-        }
-        j += 1;
-    }
-    out
-}
-
-const fn odd<const N: usize, const H: usize, const G: usize>(
-    kernel: &[[i32; N]; N],
+    basis: Basis,
 ) -> [[Lanes; G]; H] {
-    assert!(2 * H == N && 8 * G >= H);
+    assert!(8 * G >= H && H == basis.size(N));
     let mut out = [[Lanes([0; 8]); G]; H];
-    let mut m = 0;
-    while m < H {
+    let mut row = 0;
+    while row < H {
         let mut i = 0;
         while i < H {
-            out[m][i / 8].0[i % 8] = kernel[2 * m + 1][i] as i16;
+            out[row][i / 8].0[i % 8] = basis.weight(kernel, row, i);
             i += 1;
         }
-        m += 1;
+        row += 1;
     }
     out
 }
 
 const fn pairs<const N: usize, const H: usize, const G: usize>(
     kernel: &[[i32; N]; N],
+    basis: Basis,
 ) -> [[Lanes; G]; H] {
-    assert!(2 * H == N && 8 * G == N);
+    assert!(8 * G == N && 2 * H == basis.size(N));
     let mut out = [[Lanes([0; 8]); G]; H];
     let mut p = 0;
     while p < H {
         let mut i = 0;
-        while i < H {
-            out[p][i / 4].0[i % 4] = kernel[2 * p][i] as i16;
-            out[p][i / 4].0[4 + i % 4] = kernel[2 * p + 1][i] as i16;
+        while i < 4 * G {
+            let [low, high] = basis.pair(kernel, p, i);
+            out[p][i / 4].0[i % 4] = low;
+            out[p][i / 4].0[4 + i % 4] = high;
             i += 1;
         }
         p += 1;
@@ -85,70 +69,25 @@ const fn pairs<const N: usize, const H: usize, const G: usize>(
     out
 }
 
-const fn quads<const N: usize, const Q: usize, const G: usize>(
-    kernel: &[[i32; N]; N],
-    odd: usize,
-) -> [[Lanes; G]; Q] {
-    assert!(4 * Q == N && 4 * G == if odd == 0 { N / 4 } else { N / 2 });
-    let mut out = [[Lanes([0; 8]); G]; Q];
-    let mut q = 0;
-    while q < Q {
-        let mut i = 0;
-        while i < 4 * G {
-            out[q][i / 4].0[i % 4] = kernel[4 * q + odd][i] as i16;
-            out[q][i / 4].0[4 + i % 4] = kernel[4 * q + 2 + odd][i] as i16;
-            i += 1;
-        }
-        q += 1;
-    }
-    out
-}
-
-const fn even_rows_halve<const N: usize, const H: usize>(
-    full: &[[i32; N]; N],
-    half: &[[i32; H]; H],
-) -> bool {
-    let mut m = 0;
-    while m < H {
-        let mut i = 0;
-        while i < H {
-            if full[2 * m][i] != half[m][i] {
-                return false;
-            }
-            i += 1;
-        }
-        m += 1;
-    }
-    true
-}
-
-const _: () = assert!(
-    even_rows_halve(&DCT_KERNEL8, &DCT_KERNEL4)
-        && even_rows_halve(&DCT_KERNEL16, &DCT_KERNEL8)
-        && even_rows_halve(&DCT_KERNEL32, &DCT_KERNEL16)
-);
-
-static DCT4: [[Lanes; 1]; 4] = table(&DCT_KERNEL4, false);
-static ADST4: [[Lanes; 1]; 4] = table(&ADST_KERNEL4, false);
-static FDST4: [[Lanes; 1]; 4] = table(&FDST_KERNEL4, false);
-static ADST8: [[Lanes; 1]; 8] = table(&ADST_KERNEL8, false);
-static FDST8: [[Lanes; 1]; 8] = table(&FDST_KERNEL8, false);
-static DDTX8: [[Lanes; 1]; 8] = table(&DDTX_KERNEL8, false);
-static FDDT8: [[Lanes; 1]; 8] = table(&DDTX_KERNEL8, true);
-static ADST16: [[Lanes; 2]; 16] = table(&ADST_KERNEL16, false);
-static FDST16: [[Lanes; 2]; 16] = table(&FDST_KERNEL16, false);
-static DDTX16: [[Lanes; 2]; 16] = table(&DDTX_KERNEL16, false);
-static FDDT16: [[Lanes; 2]; 16] = table(&DDTX_KERNEL16, true);
-static ODD8: [[Lanes; 1]; 4] = odd(&DCT_KERNEL8);
-static ODD16: [[Lanes; 1]; 8] = odd(&DCT_KERNEL16);
-static ODD32: [[Lanes; 2]; 16] = odd(&DCT_KERNEL32);
-static COL8: [[Lanes; 1]; 4] = pairs(&DCT_KERNEL8);
-static COL16: [[Lanes; 2]; 8] = pairs(&DCT_KERNEL16);
-static COL32: [[Lanes; 4]; 16] = pairs(&DCT_KERNEL32);
-static EVEN16: [[Lanes; 1]; 4] = quads(&DCT_KERNEL16, 0);
-static ODD16C: [[Lanes; 2]; 4] = quads(&DCT_KERNEL16, 1);
-static EVEN32: [[Lanes; 2]; 8] = quads(&DCT_KERNEL32, 0);
-static ODD32C: [[Lanes; 4]; 8] = quads(&DCT_KERNEL32, 1);
+static DCT4: [[Lanes; 1]; 4] = table(&DCT_KERNEL4, Direct);
+static ADST4: [[Lanes; 1]; 4] = table(&ADST_KERNEL4, Direct);
+static FDST4: [[Lanes; 1]; 4] = table(&FDST_KERNEL4, Direct);
+static ADST8: [[Lanes; 1]; 8] = table(&ADST_KERNEL8, Direct);
+static FDST8: [[Lanes; 1]; 8] = table(&FDST_KERNEL8, Direct);
+static DDTX8: [[Lanes; 1]; 8] = table(&DDTX_KERNEL8, Direct);
+static FDDT8: [[Lanes; 1]; 8] = table(&DDTX_KERNEL8, Reversed);
+static ADST16: [[Lanes; 2]; 16] = table(&ADST_KERNEL16, Direct);
+static FDST16: [[Lanes; 2]; 16] = table(&FDST_KERNEL16, Direct);
+static DDTX16: [[Lanes; 2]; 16] = table(&DDTX_KERNEL16, Direct);
+static FDDT16: [[Lanes; 2]; 16] = table(&DDTX_KERNEL16, Reversed);
+static ODD8: [[Lanes; 1]; 4] = table(&DCT_KERNEL8, Odd);
+static ODD16: [[Lanes; 1]; 8] = table(&DCT_KERNEL16, Odd);
+static ODD32: [[Lanes; 2]; 16] = table(&DCT_KERNEL32, Odd);
+static COL8: [[Lanes; 1]; 4] = pairs(&DCT_KERNEL8, Direct);
+static COL16: [[Lanes; 2]; 8] = pairs(&DCT_KERNEL16, Direct);
+static COL32: [[Lanes; 4]; 16] = pairs(&DCT_KERNEL32, Direct);
+static ODD16C: [[Lanes; 2]; 4] = pairs(&DCT_KERNEL16, Odd);
+static ODD32C: [[Lanes; 4]; 8] = pairs(&DCT_KERNEL32, Odd);
 
 type DctTables = (
     [[Lanes; 1]; 4],
