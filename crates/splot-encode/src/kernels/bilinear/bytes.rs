@@ -5,7 +5,9 @@
 //! With AVX2, `vpmaddubsw` weighs two neighbours into one 16-bit lane, so the
 //! samples are never widened.
 
-use fearless_simd::{Simd, SimdBase as _, SimdNarrow as _, SimdWiden as _, u8x32, u16x16, u32x8};
+use fearless_simd::{
+    Simd, SimdBase as _, SimdIntWiden as _, SimdNarrow as _, u8x32, u16x16, u32x8,
+};
 
 use super::super::BlockDims;
 use super::super::distortion::{byte_sad, bytes16x2, row_groups};
@@ -92,10 +94,9 @@ fn blend<S: Simd, const TAPS: usize>(
         return round(t, lo.into(), hi.into(), scale.into()).simd_into(simd);
     }
     for (tap, weight) in taps.into_iter().zip(weights) {
-        let (l, h) = tap.widen();
-        let weight = u16x16::splat(simd, weight as u16);
-        lo += l * weight;
-        hi += h * weight;
+        let (l, h) = tap.widening_mul(u8x32::splat(simd, weight as u8));
+        lo += l;
+        hi += h;
     }
     let half = 1 << (shift - 1);
     ((lo + half) >> shift).narrow((hi + half) >> shift)

@@ -220,11 +220,12 @@ fn block_sads<S: Simd, T: ReconSample, const N: usize>(
     }
     let rows = {
         #[inline(always)]
-        |block: &[T], stride: usize| -> [u16x16<S>; 4] {
-            core::array::from_fn(
+        |block: &[T], stride: usize| {
+            let pair = {
                 #[inline(always)]
-                |y| load8x2(simd, &block[2 * y * stride..], stride),
-            )
+                |y: usize| load8x2(simd, &block[2 * y * stride..], stride)
+            };
+            [pair(0), pair(1), pair(2), pair(3)]
         }
     };
     let source = rows(src, ss);
