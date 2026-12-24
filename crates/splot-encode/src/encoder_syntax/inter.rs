@@ -1688,8 +1688,9 @@ impl IntraTileSyntax {
     /// `interp_filter` that `prediction` codes at `leaf` (§ 5.20.7.17,
     /// § 5.20.7.16, § 5.20.7.6), or the warp
     /// deltas and `warp_inter_intra` of a warp block (§ 5.20.7.7,
-    /// § 5.20.7.15), as [`Self::write_interp_filter`] writes them, then puts
-    /// the CDFs back. A warp block reads no `interp_filter`.
+    /// § 5.20.7.15), as [`Self::write_interp_filter`] writes them.
+    /// Single-reference trials adapt a local row. Other trials restore
+    /// the CDFs after pricing. A warp block reads no `interp_filter`.
     /// Returns whether the decoder reads `interp_filter`: a skip-mode block,
     /// a TIP block, a refined compound block, a large global block and a
     /// frame without `SWITCHABLE` filters read none.
@@ -1703,15 +1704,11 @@ impl IntraTileSyntax {
         prediction: InterPrediction,
         symbols: &mut impl SymbolSink,
     ) -> Result<bool> {
-        let (refs, global, filter) = match prediction {
+        let modes = match prediction {
             InterPrediction::Single(modes) if modes.ref_frame == self.reference_count() => {
                 return Ok(false);
             }
-            InterPrediction::Single(modes) => (
-                (modes.ref_frame, false),
-                modes.mode == InterMode::Global,
-                modes.filter,
-            ),
+            InterPrediction::Single(modes) => modes,
             InterPrediction::SkipMode { .. } => return Ok(false),
             InterPrediction::Compound(_) | InterPrediction::Warp(_) => {
                 let motion = self.motion(leaf, prediction)?;
@@ -1721,24 +1718,27 @@ impl IntraTileSyntax {
                 return written;
             }
         };
-        let ref_frame0 =
-            i8::try_from(refs.0).map_err(|_| EncoderSyntaxError::Unsupported("reference index"))?;
+        let reference = i8::try_from(modes.ref_frame)
+            .map_err(|_| EncoderSyntaxError::Unsupported("reference index"))?;
         let selector = self.inter_ref()?.tile.interp_filter_selector(
             &leaf.frontier,
-            (ref_frame0, refs.1),
-            global,
+            (reference, false),
+            modes.mode == InterMode::Global,
         );
         let Some(selector) = selector else {
             return Ok(false);
         };
         let value = INTERP_FILTERS
             .iter()
-            .position(|&f| f == filter)
+            .position(|&f| f == modes.filter)
             .ok_or(EncoderSyntaxError::Unsupported("interpolation filter"))?;
-        let mark = self.journal.mark();
-        let written = self.put(symbols, selector, value);
-        self.journal.rollback(&mut self.cdfs, mark)?;
-        written.map(|()| true)
+        let row = self.cdfs.row_mut(selector).map_err(rule("CDF row"))?;
+        let mut trial: [u16; INTERP_FILTERS.len() + 1] =
+            (&*row).try_into().map_err(rule("CDF row"))?;
+        symbols
+            .symbol(&mut trial, splot_core::symbol::Symbol::new(value as u8))
+            .map_err(rule("symbol write"))?;
+        Ok(true)
     }
 
     /// Writes the `use_refinemv`, the compound type and the `interp_filter`
@@ -1784,6 +1784,9 @@ impl IntraTileSyntax {
                 .map_err(rule("use_refinemv"))?,
             _ => CompoundRefinement::default(),
         };
+        if motion.skip_mode() {
+            return Ok(false);
+        }
         let (_, interp) = tile
             .interp_filter(&leaf.frontier, motion, &refinement)
             .map_err(rule("interp_filter"))?;

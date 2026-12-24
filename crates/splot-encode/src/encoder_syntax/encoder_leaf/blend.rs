@@ -176,7 +176,7 @@ impl EncoderInterTile {
         reads: CompoundTypeReads,
     ) -> Result<TypeSymbols> {
         let mut out = TypeSymbols::default();
-        if compound.skip_mode || !self.codes_compound_types() {
+        if !self.codes_compound_types() {
             return Ok(out);
         }
         if let Some(ctx) = reads.group_idx_ctx {
