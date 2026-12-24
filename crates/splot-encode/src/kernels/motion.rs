@@ -110,7 +110,6 @@ pub(super) fn sad8x8_x4_simd(
             let at = (&src[8 * (y * src_stride + x)..], &refs[8 * (y * ref_stride + x)..]);
             let out = &mut out[y * cols + x..];
             if cols == 2 && y + 2 <= rows {
-                // Rows `r` and `r + 8` of two blocks.
                 out[..4].copy_from_slice(&four_blocks(simd, at, strides, (16, 16), |row, stride| {
                     bytes16x2(simd, row, 8 * stride)
                 }));
@@ -131,8 +130,9 @@ pub(super) fn sad8x8_x4_simd(
     });
 }
 
-/// The SADs at [`WAYS`] offsets of the four 8x8 blocks whose rows `load` gives.
-/// The blocks take `rows` rows of `width` bytes.
+/// The SADs at [`WAYS`] offsets of four 8x8 blocks in `rows` rows of `width`
+/// bytes. `load` gives a row of each block: with two columns these are the rows
+/// `r` and `r + 8`.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
 fn four_blocks<S: Simd>(
@@ -155,7 +155,6 @@ fn four_blocks<S: Simd>(
                 #[inline(always)]
                 |y| [source[y], load(&refs[y * rs + x..], rs)],
             );
-            // Two parts of the sum of each block.
             byte_sad(simd, &pairs).bitcast()
         },
     );

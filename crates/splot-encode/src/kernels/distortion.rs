@@ -6,7 +6,7 @@
 //! One kernel serves both sample types: a load widens `u8` in the register.
 //! Every slice holds the whole block, and samples have at most 10 bits, so
 //! differences and 8x8 Hadamard partial sums fit `i16`, and 4,096 squares fit
-//! a `u32` lane.
+//! a `u32` lane. Loops keep two sums, because one waits for each addition.
 
 #[cfg(target_arch = "x86_64")]
 use fearless_simd::SimdInto as _;
@@ -336,12 +336,12 @@ pub(super) fn byte_sad<S: Simd>(simd: S, pairs: &[[u8x32<S>; 2]]) -> u32x8<S> {
 }
 
 /// Lanes that add up to the sum of the absolute differences of `a` and `b`,
-/// samples with at most 10 bits.
+/// samples with at most 10 bits. On arm64 the unsigned form and the addition to
+/// a sum are two instructions, `uabd` and `uadalp`.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
 pub(super) fn sample_sad<S: Simd>(a: u16x16<S>, b: u16x16<S>) -> u32x8<S> {
     if cfg!(target_arch = "aarch64") {
-        // Two instructions with the sum: `uabd` and `uadalp`.
         return (a.max(b) - a.min(b)).pairwise_widening_add();
     }
     let diff = (a - b).cast_signed().abs();
@@ -446,7 +446,6 @@ pub(super) fn sse_simd<T: ReconSample>(
         return half(0) + half(height);
     }
     super::encode_simd!(simd => {
-        // Two sums, because one waits for each addition.
         let mut sums = [u32x8::splat(simd, 0); 2];
         if cfg!(target_arch = "aarch64")
             && dims.width() >= 8
@@ -592,7 +591,6 @@ fn sad_kernel<S: Simd, T: ReconSample>(
         );
         return acc.reduce_sum();
     }
-    // Two sums, because one waits for each addition.
     let mut sums = [u32x8::splat(simd, 0); 2];
     packs(
         simd,

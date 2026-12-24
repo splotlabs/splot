@@ -302,6 +302,7 @@ pub(crate) fn fast_bilinear_sad<T: ReconSample>(
     super::encode_simd!(simd => fast_bilinear_sad_simd(simd, src, pred, dims, frac, row_step))
 }
 
+/// Keeps two sums, because one waits for each addition.
 #[inline]
 fn fast_bilinear_sad_simd<S: Simd, T: ReconSample>(
     simd: S,
@@ -311,7 +312,6 @@ fn fast_bilinear_sad_simd<S: Simd, T: ReconSample>(
     frac: (u32, u32),
     row_step: usize,
 ) -> u64 {
-    // Two sums, because one waits for each addition.
     let mut sums = [u32x8::splat(simd, 0); 2];
     interpolate(
         simd,
