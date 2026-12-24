@@ -134,8 +134,8 @@ impl DpbRefs {
             self.external_anchor = None;
             self.open_loop_key = None;
         } else if let Some(k) = self.open_loop_key.filter(|&k| display > k) {
-            for slot in &mut self.slots {
-                if slot.is_some_and(|(d, _)| d < k) {
+            for (i, slot) in self.slots.iter_mut().enumerate() {
+                if frame.ref_slots & (1 << i) == 0 {
                     *slot = None;
                 }
             }
@@ -144,12 +144,16 @@ impl DpbRefs {
             }
             self.open_loop_key = None;
         }
+        let only_key = self
+            .open_loop_key
+            .filter(|&k| display < k && !frame.leading);
         let candidates = self
             .slots
             .iter()
             .flatten()
             .copied()
-            .chain(self.external_anchor.map(|d| (d, 0u8)));
+            .chain(self.external_anchor.map(|d| (d, 0u8)))
+            .filter(|&(d, _)| only_key.is_none_or(|key| key == d));
         let past = candidates
             .clone()
             .filter(|&(d, _)| d < display)
@@ -1087,12 +1091,28 @@ mod tests {
             ..base
         };
         let _ = dpb.next_refs(&frame(16, FrameType::Key, true, 0, 1));
-        let leading = dpb.next_refs(&frame(12, FrameType::Inter, false, 1, 2));
-        assert_eq!(leading[0], Some(8));
-        assert_eq!(leading[2], Some(16));
-        let post_key = dpb.next_refs(&frame(20, FrameType::Inter, false, 0, 4));
-        assert_eq!(post_key[0], Some(16));
-        assert_eq!(post_key[1], None);
+        let leading = GopFrame {
+            leading: true,
+            ..frame(12, FrameType::Inter, false, 1, 2)
+        };
+        let later = GopFrame {
+            ref_slots: 1,
+            ..frame(20, FrameType::Inter, false, 1, 4)
+        };
+        let mut implicit = dpb;
+        assert_eq!(
+            implicit.next_refs(&leading),
+            [Some(8), None, Some(16), None]
+        );
+        assert_eq!(implicit.next_refs(&later), [Some(16), None, None, None]);
+        let output = frame(9, FrameType::Inter, false, 1, 8);
+        assert_eq!(dpb.next_refs(&output), [None, None, Some(16), None]);
+        assert_eq!(dpb.next_refs(&leading), [Some(9), Some(8), Some(16), None]);
+        let post_key = dpb.next_refs(&GopFrame {
+            ref_slots: 9,
+            ..later
+        });
+        assert_eq!(post_key, [Some(16), Some(9), None, None]);
     }
 
     #[test]
