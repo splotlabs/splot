@@ -29,14 +29,18 @@ fn branches() -> impl Strategy<Value = ([u64; STATES], Branches, u32)> {
     ];
     (
         proptest::array::uniform8(cost),
-        proptest::array::uniform3(proptest::array::uniform8(prop_oneof![
+        proptest::array::uniform2(proptest::array::uniform3(prop_oneof![
             1 => Just(MAX_DIST),
             6 => 0u64..MAX_DIST,
         ])),
-        proptest::array::uniform3(proptest::array::uniform8(0u32..(1 << 24))),
+        proptest::array::uniform2(proptest::array::uniform3(0u32..(1 << 23))),
+        proptest::array::uniform3(proptest::array::uniform8(0u32..(1 << 23))),
         0u32..(1 << 30),
     )
-        .prop_map(|(prev, dist, rate, lambda)| (prev, Branches { dist, rate }, lambda))
+        .prop_map(|(prev, dist, shared, rate, lambda)| {
+            let branches = Branches { dist, shared, rate };
+            (prev, branches, lambda)
+        })
 }
 
 proptest! {
@@ -108,7 +112,8 @@ fn simd_step_matches_scalar_on_ties_and_extremes() {
         (
             [100; STATES],
             Branches {
-                dist: [[10; STATES], [10; STATES], [10; STATES]],
+                dist: [[10; 3]; 2],
+                shared: [[0; 3]; 2],
                 rate: [[5; STATES], [5; STATES], [5; STATES]],
             },
             300,
@@ -116,11 +121,8 @@ fn simd_step_matches_scalar_on_ties_and_extremes() {
         (
             [0, 1, 2, 3, 4, 5, 6, 7],
             Branches {
-                dist: [
-                    [10, 20, 30, 40, 50, 60, 70, 80],
-                    [20, 10, 30, 50, 40, 70, 60, 80],
-                    [15, 15, 25, 45, 45, 65, 65, 75],
-                ],
+                dist: [[10, 20, 15], [40, 30, 35]],
+                shared: [[0, 5, 5], [0, 1, 7]],
                 rate: [
                     [3, 9, 1, 7, 4, 2, 8, 6],
                     [9, 3, 1, 2, 8, 4, 7, 6],
@@ -141,11 +143,8 @@ fn simd_step_matches_scalar_on_ties_and_extremes() {
                 MAX_COST - 1,
             ],
             Branches {
-                dist: [
-                    [1, MAX_DIST, 1, 0, MAX_DIST, 1, 2, 1],
-                    [0, MAX_DIST, 2, 1, 0, MAX_DIST, 1, 1],
-                    [2, 1, MAX_DIST, 1, 1, 1, MAX_DIST, 1],
-                ],
+                dist: [[1, MAX_DIST, 0], [MAX_DIST, 2, MAX_DIST]],
+                shared: [[0, 256, 256], [0, 256, 0]],
                 rate: [
                     [10, 20, 30, 40, 50, 60, 70, 80],
                     [10, 20, 30, 40, 50, 60, 70, 80],
@@ -157,11 +156,8 @@ fn simd_step_matches_scalar_on_ties_and_extremes() {
         (
             [10, 20, 30, 40, 50, 60, 70, 80],
             Branches {
-                dist: [
-                    [1, 2, 3, 4, 5, 6, 7, 8],
-                    [2, 1, 4, 3, 6, 5, 8, 7],
-                    [3, 3, 2, 2, 7, 7, 6, 6],
-                ],
+                dist: [[1, 2, 3], [4, 3, 2]],
+                shared: [[1, 1, 0], [0, 2, 1]],
                 rate: [
                     [1, 2, 3, 4, 5, 6, 7, 8],
                     [2, 1, 4, 3, 6, 5, 8, 7],
@@ -444,7 +440,7 @@ fn trellis_is_optimal_on_small_blocks() {
                 magnitude
             };
         }
-        let lambda = 1 + next() % 4000;
+        let lambda = 1 + next() % u64::from(params.ac_quant).pow(2);
         let mut rows = RowCaches::default();
         let mut rates = CdfCoeffRates::new(&mut syntax, &block, &mut rows);
         let mut levels = vec![0; coeffs.len()];
