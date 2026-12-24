@@ -2120,13 +2120,13 @@ preset_table! {
         "Code gdf_unit_matches_sb_size: GDF units use the superblock size. Requires gdf_candidates and max_block_log2 of at most 6."
         gdf_unit_sb:           [false, false, false, false, false, false, false, false, false, false, false],
         "Search depth for the nonseparable luma Wiener filter."
-        wiener_ns:             [    2,     2,     2,     2,     2,     2,     2,     2,     1,     0,     0],
+        wiener_ns:             [    2,     2,     2,     2,     2,     2,     2,     2,     2,     0,     0],
         "Number of luma loop restoration unit sizes to test." [1, 4]
         lr_unit_sizes:         [    4,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
         "Number of chroma loop restoration unit sizes to test." [1, 4]
         lr_chroma_unit_sizes:  [    4,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
         "Search depth for the nonseparable chroma Wiener filter."
-        wiener_ns_chroma:      [    2,     2,     2,     2,     2,     2,     2,     2,     0,     0,     0],
+        wiener_ns_chroma:      [    2,     2,     2,     2,     2,     2,     2,     2,     2,     0,     0],
         "Code lr_tools_disable for luma PC-Wiener, luma Wiener-NS and chroma Wiener-NS, such as 1,0,0."
         lr_tools_disable:      [[false; 3]; 11],
         "Maximum number of classes to test in a luma Wiener filter bank." [1, u8::MAX as i32]
