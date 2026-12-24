@@ -1207,8 +1207,6 @@ fn choose_inter_leaf(
         }
     }
 
-    // The second prediction pays in the frames that others predict from, and
-    // only for a large error.
     if is_base
         && inputs.bawp
         && let Some((cost, dist, bits, choice)) = best

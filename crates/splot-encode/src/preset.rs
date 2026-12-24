@@ -827,8 +827,9 @@ pub struct PresetParams {
     /// cheapest single-reference `NEWMV` of a leaf adds its best BAWP scale by
     /// luma SATD to the RD trials. The single pass of `fast_md` 2 ranks the
     /// implicit scale on the best candidate of a leaf in a base frame, if that
-    /// has one reference and a large luma SATD. On in every row, off at p8-p10
-    /// with screen tools.
+    /// has one reference and a large luma SATD: other leaves gain less than the
+    /// second prediction costs. On in every row, off at p8-p10 with screen
+    /// tools.
     pub bawp: bool,
     /// BAWP variants past the luma-ranked scale of the cheapest `NEWMV`,
     /// `0..=2`: `1` adds that scale without chroma weighting
