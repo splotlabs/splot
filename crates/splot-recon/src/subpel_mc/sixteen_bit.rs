@@ -41,22 +41,28 @@ pub(super) fn predict<T: ReconSample>(
     block: &Block<'_, T>,
     sink: &mut Sink<'_>,
 ) -> bool {
-    let filtered = block.horizontal.is_some() || block.vertical.is_some();
-    let Some(source) = T::u16_slice(block.source).filter(|_| {
-        filtered
-            && fits(block)
-            && matches!(
-                sink,
-                Sink::PutWide { .. }
-                    | Sink::Prep { .. }
-                    | Sink::PrepNarrow { .. }
-                    | Sink::AverageWide { .. }
-                    | Sink::AverageWideNarrow { .. }
-            )
-    }) else {
+    let Some(source) = T::u16_slice(block.source) else {
         return false;
     };
     let block = block.with_source(source);
+    if block.horizontal.is_none() && block.vertical.is_none() {
+        return match sink {
+            Sink::PutWide { output, stride, .. } => block::copy(&block, output, *stride),
+            _ => false,
+        };
+    }
+    if !fits(&block)
+        || !matches!(
+            sink,
+            Sink::PutWide { .. }
+                | Sink::Prep { .. }
+                | Sink::PrepNarrow { .. }
+                | Sink::AverageWide { .. }
+                | Sink::AverageWideNarrow { .. }
+        )
+    {
+        return false;
+    }
     predict_u16(backend, &block, sink);
     true
 }

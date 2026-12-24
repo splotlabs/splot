@@ -16,6 +16,7 @@ use super::super::compound::CompoundTypes;
 use super::super::inter::INTRA_FRAME;
 use super::super::{CompoundType, IntraTileSyntax, MotionVector};
 use super::{Lists, NO_SOURCE, TileSamples, dims, kernels, rule, visible_sse};
+use crate::kernels::compound::{CELLS, cell_sums};
 use crate::tile_writer::Result;
 
 /// `MAX_WEDGE_TYPES`: the `WedgeIndex` values of `Wedge_Angle_Dist_2_Index`
@@ -23,10 +24,6 @@ use crate::tile_writer::Result;
 const WEDGE_TYPES: usize = 68;
 /// Luma block sides with wedge masks: 8, 16, 32 and 64.
 const WEDGE_SIDES: usize = 4;
-
-/// Cells on each side of a block in which the wedge search ranks the masks.
-const CELL_SIDE: usize = 8;
-const CELLS: usize = CELL_SIDE * CELL_SIDE;
 
 /// The § 7.13.3.27 wedge masks of one block size with `wedge_sign = 0`,
 /// `WEDGE_TYPES` row-major masks in each field.
@@ -67,21 +64,6 @@ fn wedge_masks((width, height): (usize, usize)) -> Option<&'static WedgeMasks> {
         .as_ref()
 }
 
-/// The sum of the `width`x`height` samples of `terms` in each cell, at most
-/// 64 samples: compound terms fit in `i32`.
-fn cell_sums((width, height): (usize, usize), terms: &[i32]) -> [i32; CELLS] {
-    let mut sums = [0; CELLS];
-    let bands = terms.chunks_exact(width * (height / CELL_SIDE));
-    for (cells, band) in sums.chunks_exact_mut(CELL_SIDE).zip(bands) {
-        for row in band.chunks_exact(width) {
-            for (cell, samples) in cells.iter_mut().zip(row.chunks_exact(width / CELL_SIDE)) {
-                *cell += samples.iter().sum::<i32>();
-            }
-        }
-    }
-    sums
-}
-
 /// The wedge with its sign that costs least by the cell sums of the compound
 /// terms `[Σd², Σde, Σee]` and `(de, ee)` of a block, and its exact
 /// [`blend_cost`]. In an 8x8 block a cell is a sample, so the choice is exact;
@@ -93,11 +75,11 @@ fn best_wedge(
     (de, ee): (&[i32], &[i32]),
 ) -> Option<(i64, CompoundType)> {
     let masks = wedge_masks(size)?;
-    let (cell_de, cell_ee) = (cell_sums(size, de), cell_sums(size, ee));
+    let mut moments = [[0; 3]; WEDGE_TYPES];
+    kernels().wedge_moments(masks.cells.as_chunks().0, size, (de, ee), &mut moments);
     let mut best = (i64::MAX, 0, false);
-    for (index, cells) in masks.cells.chunks_exact(CELLS).enumerate() {
-        let ranked = mask_costs(totals, kernels().mask_moments(cells, &cell_de, &cell_ee));
-        for (cost, sign) in ranked.into_iter().zip([false, true]) {
+    for (index, moments) in moments.into_iter().enumerate() {
+        for (cost, sign) in mask_costs(totals, moments).into_iter().zip([false, true]) {
             if cost < best.0 {
                 best = (cost, index, sign);
             }

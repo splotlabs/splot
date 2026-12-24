@@ -155,8 +155,9 @@ pub(super) fn row_groups<T, const ROWS: usize>(
     (width, height, more): (usize, usize, usize),
     mut visit: impl FnMut(&[T], &[T]),
 ) {
-    assert!([sa, sb, more].iter().all(|&len| len <= 1 << 24) && sa >= width && sb >= width);
+    assert!([sa, sb, more].iter().all(|&len| len <= 1 << 24));
     let spans = [(ROWS - 1) * sa + width, (ROWS - 1) * sb + width + more];
+    assert!(height < 2 * ROWS || sa >= width && sb >= width);
     for _ in 1..height / ROWS {
         let (a, b);
         (a, src) = src.split_at(ROWS * sa);
@@ -333,11 +334,11 @@ fn byte_packs<S: Simd>(
     }
 }
 
-/// Lanes that add up to the sum of the absolute differences of `pairs`, at
-/// most 128 of them.
+/// Lanes that add up to the sum of the absolute differences in each group of
+/// eight bytes.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
-pub(super) fn byte_sad<S: Simd>(simd: S, pairs: &[[u8x32<S>; 2]]) -> u32x8<S> {
+pub(super) fn group_sads<S: Simd>(simd: S, a: u8x32<S>, b: u8x32<S>) -> u16x16<S> {
     #[cfg(target_arch = "x86_64")]
     if let Some(t) = simd.level().as_avx2() {
         use core::arch::x86_64::{__m256i, _mm256_sad_epu8};
@@ -347,17 +348,35 @@ pub(super) fn byte_sad<S: Simd>(simd: S, pairs: &[[u8x32<S>; 2]]) -> u32x8<S> {
                 _mm256_sad_epu8(a, b)
             }
         );
-        let mut sums = u32x8::splat(simd, 0);
-        for &[a, b] in pairs {
-            let sum: u32x8<S> = sad_epu8(t, a.into(), b.into()).simd_into(simd);
-            sums += sum;
-        }
-        return sums;
+        let sums: u8x32<S> = sad_epu8(t, a.into(), b.into()).simd_into(simd);
+        return sums.bitcast();
     }
+    simd.pairwise_widening_add_u8x32(a.max(b) - a.min(b))
+}
+
+/// Lanes that add up to the sum of the absolute differences of `pairs`, at
+/// most 32 of them.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(super) fn byte_sad<S: Simd>(simd: S, pairs: &[[u8x32<S>; 2]]) -> u32x8<S> {
     let mut sums = u16x16::splat(simd, 0);
     for &[a, b] in pairs {
-        sums += simd.pairwise_widening_add_u8x32(a.max(b) - a.min(b));
+        sums += group_sads(simd, a, b);
     }
+    pair_groups(simd, sums)
+}
+
+/// Adds the lanes of each pair in a sum of [`group_sads`]. On AVX2 the first
+/// lane of a group already holds its complete sum.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(super) fn pair_groups<S: Simd>(simd: S, sums: u16x16<S>) -> u32x8<S> {
+    #[cfg(target_arch = "x86_64")]
+    if simd.level().as_avx2().is_some() {
+        return sums.bitcast();
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = simd;
     sums.pairwise_widening_add()
 }
 

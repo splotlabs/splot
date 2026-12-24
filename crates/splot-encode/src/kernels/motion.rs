@@ -11,7 +11,9 @@ use fearless_simd::{
 
 use splot_recon::ReconSample;
 
-use super::distortion::{byte_sad, bytes8x4, bytes16x2, load8x2, sample_sad, window};
+use super::distortion::{
+    byte_sad, bytes8x4, bytes16x2, group_sads, load8x2, pair_groups, sample_sad, window,
+};
 use super::{copy_short, lanes32};
 
 /// The positions one SAD call scores, one sample apart horizontally.
@@ -110,12 +112,12 @@ pub(super) fn sad8x8_x4_simd(
             let at = (&src[8 * (y * src_stride + x)..], &refs[8 * (y * ref_stride + x)..]);
             let out = &mut out[y * cols + x..];
             if cols == 2 && y + 2 <= rows {
-                out[..4].copy_from_slice(&four_blocks(simd, at, strides, (16, 16), |row, stride| {
+                out[..4].copy_from_slice(&four_blocks(simd, at, strides, (16, 16), #[inline(always)] |row, stride| {
                     bytes16x2(simd, row, 8 * stride)
                 }));
                 y += 2;
             } else if x + 4 <= cols {
-                out[..4].copy_from_slice(&four_blocks(simd, at, strides, (8, 32), |row, _| {
+                out[..4].copy_from_slice(&four_blocks(simd, at, strides, (8, 32), #[inline(always)] |row, _| {
                     u8x32::load_array_ref(simd, &row.as_chunks().0[0])
                 }));
                 x += 4;
@@ -133,6 +135,9 @@ pub(super) fn sad8x8_x4_simd(
 /// The SADs at [`WAYS`] offsets of four 8x8 blocks in `rows` rows of `width`
 /// bytes. `load` gives a row of each block: with two columns these are the rows
 /// `r` and `r + 8`.
+///
+/// At the end `left` and `right` hold the 16-bit sums of two offsets each, side
+/// by side, once for each half of the columns of a block.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
 fn four_blocks<S: Simd>(
@@ -144,30 +149,42 @@ fn four_blocks<S: Simd>(
 ) -> [[u32; WAYS]; 4] {
     let src = window(src, ss, rows, width);
     let refs = window(refs, rs, rows, width + WAYS - 1);
-    let source: [u8x32<S>; 8] = core::array::from_fn(
+    let mut sums = [u16x16::splat(simd, 0); WAYS];
+    let mut add_row = {
         #[inline(always)]
-        |y| load(&src[y * ss..], ss),
-    );
-    let sums: [u64x4<S>; WAYS] = core::array::from_fn(
-        #[inline(always)]
-        |x| {
-            let pairs: [_; 8] = core::array::from_fn(
-                #[inline(always)]
-                |y| [source[y], load(&refs[y * rs + x..], rs)],
-            );
-            byte_sad(simd, &pairs).bitcast()
-        },
-    );
-    let join = {
-        #[inline(always)]
-        |a: u64x4<S>, b: u64x4<S>| ((a + (a >> 32)) & u64::from(u32::MAX)) | ((b + (b >> 32)) << 32)
+        |y: usize| {
+            let a = load(&src[y * ss..], ss);
+            let row = window(&refs[y * rs..], rs, rows - 7, width + WAYS - 1);
+            for (x, sum) in sums.iter_mut().enumerate() {
+                *sum += group_sads(simd, a, load(&row[x..], rs));
+            }
+        }
     };
-    let (upper, lower) = join(sums[0], sums[1]).interleave(join(sums[2], sums[3]));
+    add_row(0);
+    add_row(1);
+    add_row(2);
+    add_row(3);
+    add_row(4);
+    add_row(5);
+    add_row(6);
+    add_row(7);
+    let words = {
+        #[inline(always)]
+        |sum: u16x16<S>| pair_groups(simd, sum).bitcast::<u64x4<S>>()
+    };
+    let [s0, s1, s2, s3] = sums;
+    let left = words(s0) | (words(s1) << 16);
+    let right = words(s2) | (words(s3) << 16);
+    let fold = {
+        #[inline(always)]
+        |pair: u64x4<S>| pair + (pair >> 32)
+    };
+    let low = u64x4::splat(simd, u64::from(u32::MAX));
+    let lanes = (fold(left) & low) | (fold(right) << 32);
+    let (upper, lower) = lanes.bitcast::<u16x16<S>>().widen();
     let mut out = [[0; WAYS]; 4];
-    let halves = out.as_chunks_mut::<2>().0;
-    for (out, sums) in halves.iter_mut().zip([upper, lower]) {
-        sums.bitcast::<u32x8<S>>()
-            .store_slice(out.as_flattened_mut());
+    for (out, sums) in out.as_chunks_mut::<2>().0.iter_mut().zip([upper, lower]) {
+        sums.store_slice(out.as_flattened_mut());
     }
     out
 }
@@ -260,13 +277,23 @@ pub(super) fn sad_quads_scalar(input: &[[u32; WAYS]], cols: usize, out: &mut [[u
 }
 
 /// [`sad_quads_scalar`] in [`WAYS`] `u32` lanes.
-pub(super) fn sad_quads_simd(input: &[[u32; WAYS]], cols: usize, out: &mut [[u32; WAYS]]) {
-    let (half_cols, half_rows) = (cols / 2, input.len() / cols.max(1) / 2);
+pub(super) fn sad_quads_simd(mut input: &[[u32; WAYS]], cols: usize, mut out: &mut [[u32; WAYS]]) {
+    let half_cols = cols / 2;
     super::encode_simd!(simd => {
-        let load = |i: usize| u32x4::load_array_ref(simd, &input[i]);
-        for (index, sum) in out.iter_mut().enumerate().take(half_cols * half_rows) {
-            let at = index / half_cols * 2 * cols + index % half_cols * 2;
-            *sum = *(load(at) + load(at + 1) + load(at + cols) + load(at + cols + 1));
+        while half_cols > 0
+            && !out.is_empty()
+            && let Some((rows, next)) = input.split_at_checked(2 * cols)
+        {
+            let len = half_cols.min(out.len());
+            let (sums, rest) = core::mem::take(&mut out).split_at_mut(len);
+            let (upper, lower) = rows.split_at(cols);
+            let pairs = upper.as_chunks::<2>().0.iter().zip(lower.as_chunks::<2>().0);
+            for (sum, (upper, lower)) in sums.iter_mut().zip(pairs) {
+                let load = |pair: &[[u32; WAYS]; 2]| u32x8::from_slice(simd, pair.as_flattened());
+                let (left, right) = (load(upper) + load(lower)).split();
+                *sum = *(left + right);
+            }
+            (input, out) = (next, rest);
         }
     });
 }
@@ -571,6 +598,9 @@ mod tests {
         assert_eq!(sads, [64 * 1023; 2]);
         let sads = sad8x8((&[0u8; 64], 8), (&[255; 80], 10), [0, 1, 2]);
         assert_eq!(sads, [64 * 255; 3]);
+        let mut grid = [[0; WAYS]; 5];
+        sad8x8_x4_simd((&[0; 320], 40), (&[255; 344], 43), 5, &mut grid);
+        assert_eq!(grid, [[64 * 255; WAYS]; 5]);
     }
 
     #[test]

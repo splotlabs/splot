@@ -533,24 +533,6 @@ fn copy<S: Simd>(simd: S, block: &RawBlock<'_>, sink: &mut Sink<'_>) {
     } = sink
     {
         let (stride, max_v) = (*stride, u16x8::splat(simd, *max));
-        if w.is_multiple_of(8)
-            && let Src::U16(source) = block.source
-        {
-            for row in 0..h {
-                let (s, d) = (block.start(row), row * stride);
-                if let (Some(src), Some(dst)) = (source.get(s..s + w), output.get_mut(d..d + w)) {
-                    for (slot, lanes) in dst
-                        .as_chunks_mut::<8>()
-                        .0
-                        .iter_mut()
-                        .zip(src.as_chunks::<8>().0)
-                    {
-                        *slot = *lanes;
-                    }
-                }
-            }
-            return;
-        }
         for row in 0..h {
             let (row_start, out_row) = (block.start(row), row * stride);
             for col in (0..w).step_by(8) {
