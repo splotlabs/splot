@@ -2306,7 +2306,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             sdp_chroma_search: 0,
             extended_sdp: 0,
             min_block_log2: Levels::by_frame(match i {
-                8 | 9 => [2, 3, 3, 3],
+                9 => [2, 3, 3, 3],
                 _ => [2; 4],
             }),
             max_block_log2: 6,
