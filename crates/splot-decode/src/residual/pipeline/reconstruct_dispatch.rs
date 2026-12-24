@@ -79,10 +79,8 @@ impl ResidualPlanePlan {
         #[inline] pub(super) fn plane_neighbours(&self, frame: FrameTileCtx, block_decoded: &TileBlockDecodedState) -> NeighbourAvailability => {
             frame.neighbours((self.x.into(), self.y.into()), self.tx, self.plane_id, Some(block_decoded))
         };
-        pub fn reconstruct_u16(&self, ctx: &mut ReconStep<'_, u16>, block_decoded: &TileBlockDecodedState, block: CoeffBlock<'_>, palette_color_map: Option<&[u8]>) -> core::result::Result<(), GeneralIntraResidualError> => { ctx.scratch.residual.quantizer.refresh_from_tls(); self.reconstruct(ctx, block_decoded, &[(self.plane_id, block)], palette_color_map) };
-        pub fn reconstruct_chroma_pair_u16(&self, ctx: &mut ReconStep<'_, u16>, block_decoded: &TileBlockDecodedState, pair: [CoeffBlock<'_>; 2]) -> core::result::Result<(), GeneralIntraResidualError> => { ctx.scratch.residual.quantizer.refresh_from_tls(); super::chroma_pair::reconstruct_chroma_pair(ctx, block_decoded, self, pair) };
         /// Reconstructs `blocks`: the luma block, or the chroma blocks that share this plan.
-        pub fn reconstruct[T: ReconSample](&self, ctx: &mut ReconStep<'_, T>, block_decoded: &TileBlockDecodedState, blocks: &[(PlaneId, CoeffBlock<'_>)], palette_color_map: Option<&[u8]>) -> core::result::Result<(), GeneralIntraResidualError> => {
+        pub(crate) fn reconstruct[T: ReconSample](&self, ctx: &mut ReconStep<'_, T>, block_decoded: &TileBlockDecodedState, blocks: &[(PlaneId, CoeffBlock<'_>)], palette_color_map: Option<&[u8]>) -> core::result::Result<(), GeneralIntraResidualError> => {
             let Some((_, coeffs)) = blocks.first() else { return Ok(()); };
             let size = self.tx.rect_size()?;
             let (px, py) = (self.x as usize, self.y as usize);

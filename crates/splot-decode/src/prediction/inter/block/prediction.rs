@@ -50,10 +50,8 @@ impl InterPlacement {
 }
 
 inter_fns! {
-    pub fn reconstruct_placed_inter_block[T: ReconSample](backend: splot_core::simd::SimdBackend, interintra_scratch: &mut super::interintra::InterIntraScratch<T>, workspace: &mut CurrentFrameWorkspace<T>, placed: &PlacedInterBlock, block_decoded: &TileBlockDecodedState, lists: super::super::BlockLists<'_, T>, reference: &InterReferenceState<T>, bit_depth: BitDepth, enable_ibp: bool, tile_offset: ByteOffset) -> Result<()> => super::super::mc::with_mc_scratch(|mc| reconstruct_placed_inter_ref(backend, interintra_scratch, workspace, placed.as_ref(), block_decoded, lists, reference, bit_depth, enable_ibp, tile_offset, mc));
-
     #[cold] #[inline(never)]
-    pub(super) fn reconstruct_placed_inter_ref[T: ReconSample](
+    pub(crate) fn reconstruct_placed_inter_ref[T: ReconSample](
         backend: splot_core::simd::SimdBackend, interintra_scratch: &mut super::interintra::InterIntraScratch<T>,
         workspace: &mut CurrentFrameWorkspace<T>, placed: PlacedInterRef<'_>, block_decoded: &TileBlockDecodedState,
         lists: super::super::BlockLists<'_, T>, reference: &InterReferenceState<T>, bit_depth: BitDepth,
@@ -78,9 +76,8 @@ inter_fns! {
         Ok(())
     };
 
-    pub fn reconstruct_pure_inter_block_u16(backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, u16>, placed: &PlacedInterBlock, lists: super::super::BlockLists<'_, u16>, reference: &InterReferenceState<u16>) -> Result<()> => super::super::mc::with_mc_scratch(|mc| reconstruct_pure_inter_block(backend, sink, placed.as_ref(), lists, reference, ByteOffset::new(0), mc));
     #[inline]
-    pub(super) fn reconstruct_pure_inter_block[T: ReconSample](
+    pub(crate) fn reconstruct_pure_inter_block[T: ReconSample](
         backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, T>, placed: PlacedInterRef<'_>,
         lists: super::super::BlockLists<'_, T>, reference: &InterReferenceState<T>, tile_offset: ByteOffset, mc: &mut super::super::mc::McScratch,
     ) -> Result<()> => {
@@ -126,8 +123,7 @@ inter_fns! {
         );
     };
 
-    pub fn predict_refined_inter_block_u16(backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, u16>, units: &mut mc::RefinedUnits, placed: &PlacedInterBlock, refinemv: (bool, bool), refs: (super::super::BlockLists<'_, u16>, &InterReferenceState<u16>), predict: bool) -> Result<()> => predict_refined_inter_block(backend, sink, units, placed.as_ref(), refinemv, refs, predict, ByteOffset::new(0), |_| Ok(()));
-    pub(super) fn predict_refined_inter_block[T: ReconSample](
+    pub(crate) fn predict_refined_inter_block[T: ReconSample](
         backend: splot_core::simd::SimdBackend, sink: &mut CurrentFrameSurface<'_, T>, units: &mut mc::RefinedUnits,
         placed: PlacedInterRef<'_>, (use_refinemv, refinemv_switchable): (bool, bool),
         (lists, reference): (super::super::BlockLists<'_, T>, &InterReferenceState<T>),

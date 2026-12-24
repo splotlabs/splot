@@ -16,7 +16,9 @@ fn at_most<T: PartialOrd + Copy>(fast: &Levels<T>, slow: &Levels<T>) -> bool {
 /// `pd_window`, `subpel_depth`, `eighth_pel_max_qindex`, `inter_ddt`,
 /// `mvd_tools`, `mv_traj`, `drl_reorder_always` and `tpl_pyramid`. A slower
 /// row may omit `leaf_refine` where `fast_md` is `0`: after a full leaf search
-/// the refinement gains nothing.
+/// the refinement gains nothing. Where only the slower row has `fast_md` `0`,
+/// its `intra_modes` and `fast_partition` may search less: the full decision
+/// at fewer candidates costs more than the fast one.
 #[test]
 fn every_field_is_monotone_from_slow_to_fast() {
     for pair in PRESETS.windows(2) {
@@ -29,7 +31,12 @@ fn every_field_is_monotone_from_slow_to_fast() {
                 .iter()
                 .all(|&m| m <= fast.max_block_log2)
         );
-        assert!(at_most(&fast.intra_modes, &slow.intra_modes));
+        let at_most_or_full = |low: &Levels<u8>, high: &Levels<u8>| {
+            PresetContext::ALL.iter().all(|&at| {
+                low.at(at) <= high.at(at) || (slow.fast_md.at(at) == 0 && fast.fast_md.at(at) > 0)
+            })
+        };
+        assert!(at_most_or_full(&fast.intra_modes, &slow.intra_modes));
         assert!(at_most(&fast.intra_gate, &slow.intra_gate));
         assert!(at_most(&slow.chroma_fast, &fast.chroma_fast));
         let (refined, full) = (slow.leaf_refine.values(), slow.fast_md.values());
@@ -119,7 +126,7 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(fast.ext_four_way_margin <= slow.ext_four_way_margin);
         assert!(fast.pd0_leaf_bits >= slow.pd0_leaf_bits);
         assert!(at_most(&slow.hme_depth_floor, &fast.hme_depth_floor));
-        assert!(at_most(&slow.fast_partition, &fast.fast_partition));
+        assert!(at_most_or_full(&slow.fast_partition, &fast.fast_partition));
         assert!(fast.ref_intra_margin <= slow.ref_intra_margin);
         assert!(fast.ref_intra_refresh >= slow.ref_intra_refresh);
         assert!(fast.ccso_candidates <= slow.ccso_candidates);
@@ -275,7 +282,9 @@ fn p0_tool_placement_and_screen_extended_sdp_reset() {
         ),
         (2, 4, 4, 64, true, true)
     );
-    assert_eq!(SCREEN_PRESETS[0].sdp_chroma_search, 0);
+    for (i, row) in SCREEN_PRESETS.iter().enumerate() {
+        assert_eq!(row.sdp_chroma_search, u8::from(i < 2));
+    }
     assert_eq!(SCREEN_PRESETS[0].extended_sdp, 0);
 }
 

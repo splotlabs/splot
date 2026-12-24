@@ -537,7 +537,7 @@ test_fns! {
         let want = crate::test_support::with_auto_backend!(b => cctx_pair_residuals_with(b, [uc.view(&uq), vc.view(&[])], 101, (3, 2), 5, true, BitDepth::Eight)).unwrap();
         let want = want.map(|res| res.iter().map(|r| (128 + r).clamp(0, 255) as u8).collect::<Vec<_>>());
         let rblks = [rblk(PlaneId::U, 6, 2, uc), rblk(PlaneId::Y, 0, 0, all_zero_inter_coeff_block()), rblk(PlaneId::V, 6, -2, vc)];
-        crate::test_support::with_auto_backend!(b => super::add_inter_residual_to_workspace(b, &mut CurrentFrameSurface::Frame(&mut ws), &super::InterResidual { block_range: 0..3 }, &rblks, &uq, 101, false, true, BitDepth::Eight)).unwrap();
+        crate::test_support::with_auto_backend!(b => crate::codec_shared::CodecSample::add_inter_residual(b, &mut CurrentFrameSurface::Frame(&mut ws), &super::InterResidual { block_range: 0..3 }, &rblks, &uq, 101, false, true, BitDepth::Eight)).unwrap();
         assert_eq!([read_rect(&ws, PlaneId::U, rect), read_rect(&ws, PlaneId::V, rect)], want);
 
         let mut ws10 = crate::pipeline::reconstruct::new_general_intra_workspace::<u16>(16, 16, BitDepth::Ten, PixelFormat::Yuv420).unwrap();
@@ -548,7 +548,7 @@ test_fns! {
         let mut c10 = luma_coeff_block(&q10, 22, None);
         c10.plane_tx_type = 1;
         let b10 = [rblk(PlaneId::Y, 2, 0, c10)];
-        crate::test_support::with_auto_backend!(b => super::add_inter_residual_to_workspace(b, &mut CurrentFrameSurface::Frame(&mut ws10), &super::InterResidual { block_range: 0..1 }, &b10, &q10, 150, false, false, BitDepth::Ten)).unwrap();
+        crate::test_support::with_auto_backend!(b => crate::codec_shared::CodecSample::add_inter_residual(b, &mut CurrentFrameSurface::Frame(&mut ws10), &super::InterResidual { block_range: 0..1 }, &b10, &q10, 150, false, false, BitDepth::Ten)).unwrap();
         assert_eq!(ws10.rect_rows(PlaneId::Y, rect16).unwrap().next().unwrap(), [81, 80, 78, 77, 75, 75, 75, 76, 78, 80, 81, 81, 79, 76, 74, 72]);
 
         let (mut seq, mut core, off) = parse_inter_core_for_validation(TWO_FRAME_INTER_FIXTURE).unwrap();

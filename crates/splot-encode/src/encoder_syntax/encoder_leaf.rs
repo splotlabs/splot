@@ -24,6 +24,7 @@ use splot_recon::{
     InterpolationFilter as ReconInterpolationFilter,
 };
 
+use splot_decode::codec_shared::CodecSample;
 use splot_decode::codec_shared::prediction::inter::block::filter_records::record_inter_deblock_leaf;
 use splot_decode::codec_shared::prediction::inter::block::residual::{
     InterLumaTxTypeMap, push_inter_residual_block,
@@ -59,7 +60,7 @@ use splot_decode::codec_shared::prediction::inter::{
     BawpSyntax, FrameDecodeGeometry, InterBlock, InterIntraPrediction, InterReferenceState,
     InterResidual, InterResidualBlock, MotionFieldHandle, MotionFieldLayout, MotionVector,
     PlacedInterBlock, ReferenceMetadata, RowReferences, SINGLE_MODE_GLOBALMV, SINGLE_MODE_NEARMV,
-    SINGLE_MODE_NEWMV, add_inter_residual_u16, hold_reference_slot, hold_row_references, mc,
+    SINGLE_MODE_NEWMV, hold_reference_slot, hold_row_references, mc,
 };
 use splot_decode::codec_shared::tile::{SbRowWindow, frame_superblock_h4};
 use splot_decode::codec_shared::tile_payload::{
@@ -989,17 +990,14 @@ impl EncoderInterTile {
                 local_refs = self.held_references(&placed.block);
                 &local_refs
             };
-            let predicted = prediction::reconstruct_placed_inter_block(
+            let predicted = CodecSample::predict_inter_block_with_neighbours(
                 backend,
-                &mut scratch,
                 workspace,
+                &mut scratch,
                 &placed,
-                block_decoded,
+                (block_decoded, enable_ibp),
                 (&self.ref_frame_idx, row_refs),
                 &self.reference,
-                self.bit_depth,
-                enable_ibp,
-                ByteOffset::new(0),
             );
             self.interintra_scratch = scratch;
             predicted?;
@@ -1027,7 +1025,7 @@ impl EncoderInterTile {
             local_refs = self.held_references(&placed.block);
             &local_refs
         };
-        prediction::reconstruct_pure_inter_block_u16(
+        CodecSample::predict_inter_block(
             backend,
             &mut CurrentFrameSurface::Frame(workspace),
             &placed,
@@ -1049,7 +1047,7 @@ impl EncoderInterTile {
         if residual.is_empty() || residual.coeffs.is_empty() {
             return Ok(());
         }
-        add_inter_residual_u16(
+        CodecSample::add_inter_residual(
             backend,
             &mut CurrentFrameSurface::Frame(workspace),
             &residual.range(),
@@ -1178,13 +1176,14 @@ impl EncoderInterTile {
             local_refs = self.held_references(&placed.block);
             &local_refs
         };
-        prediction::predict_refined_inter_block_u16(
+        CodecSample::predict_refined_inter_block(
             backend,
             &mut CurrentFrameSurface::Frame(workspace),
             units,
             placed,
             (use_refinemv, switchable),
-            ((&self.ref_frame_idx, row_refs), &self.reference),
+            (&self.ref_frame_idx, row_refs),
+            &self.reference,
             predict,
         )
     }
@@ -1247,16 +1246,16 @@ impl EncoderInterTile {
             &self.reference,
         )?;
         let references = frame.row_references((&self.ref_frame_idx, held), &self.reference)?;
-        tip::predict_block_u16(
+        CodecSample::predict_tip_block(
             backend,
-            &mut self.tip_scratch,
             &mut sink,
+            &mut self.tip_scratch,
             records,
-            predict,
             placed,
             &frame,
             &temporal,
             references,
+            predict,
         )
     }
 
