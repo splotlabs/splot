@@ -24,7 +24,7 @@ impl SourceResidualCoder<'_> {
         #[cfg(test)]
         tx_choice::record_tx_evals(types.len());
         let mut scratch = core::mem::take(&mut self.scratch);
-        let [residual, coeffs, dct] = &mut scratch;
+        let [residual, coeffs, _] = &mut scratch;
         let mut best = (f32::INFINITY, TxType::DctDct);
         let found = syntax
             .samples
@@ -34,8 +34,8 @@ impl SourceResidualCoder<'_> {
                 let size = tx_log2(tx.tx_size)?;
                 for &tx_type in types {
                     let tx = TransformBlock { tx_type, ..*tx };
-                    let out = (&mut *coeffs, Some(&mut *dct));
-                    let (_, forward) = self.forward_residual(&tx, syntax, false, residual, out)?;
+                    let (_, forward) =
+                        self.forward_residual(&tx, syntax, false, residual, coeffs)?;
                     let len = forward.coeff_width() * forward.coeff_height();
                     let mut cost = coefficient_cost(&coeffs[..len], self.lambda, size)[0];
                     if tx_type != TxType::DctDct {
@@ -118,8 +118,7 @@ impl SourceResidualCoder<'_> {
         [residual, coeffs, dequant]: &mut [Vec<i32>; 3],
         levels: &mut Vec<i32>,
     ) -> core::result::Result<Option<u128>, TileWriterError> {
-        let (params, forward) =
-            self.forward_residual(tx, syntax, false, residual, (coeffs, None))?;
+        let (params, forward) = self.forward_residual(tx, syntax, false, residual, coeffs)?;
         let len = forward.coeff_width() * forward.coeff_height();
         let mut user_4x4 = [0u8; 16];
         let block = self.rdoq_block(tx, &params, &forward, &mut user_4x4)?;
@@ -175,7 +174,7 @@ impl SourceResidualCoder<'_> {
         let mut scratch = core::mem::take(&mut self.scratch);
         let [residual, coeffs, _] = &mut scratch;
         let tcq = syntax.uses_tcq(tx);
-        let found = self.forward(tx, syntax, tcq, residual, (coeffs, None));
+        let found = self.forward(tx, syntax, tcq, residual, coeffs);
         self.scratch = scratch;
         let (_, forward) = found?;
         let coeffs = &self.scratch[1][..forward.coeff_width() * forward.coeff_height()];

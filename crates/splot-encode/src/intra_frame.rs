@@ -1883,7 +1883,7 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         let [residual, coeffs, dequant] = &mut scratch;
         syntax.set_scalar_trial(self.candidate || self.trial || self.scalar);
         let tcq_on = syntax.uses_tcq(tx);
-        let fwd = self.forward(tx, syntax, tcq_on, residual, (coeffs, Some(dequant)));
+        let fwd = self.forward(tx, syntax, tcq_on, residual, coeffs);
         let res = fwd.and_then(|(params, forward)| {
             let len = forward.coeff_width() * forward.coeff_height();
             if let Some(secondary) = syntax.secondary_transform(tx)? {
@@ -1995,8 +1995,8 @@ impl SourceResidualCoder<'_> {
         [residual, plain_u, dequant]: &mut [Vec<i32>; 3],
         [u_coeffs, v_coeffs]: &mut [Vec<i32>; 2],
     ) -> core::result::Result<Vec<RotatedPair>, TileWriterError> {
-        let (u_params, u_forward) = self.forward(u, syntax, false, residual, (u_coeffs, None))?;
-        let (v_params, v_forward) = self.forward(v, syntax, false, residual, (v_coeffs, None))?;
+        let (u_params, u_forward) = self.forward(u, syntax, false, residual, u_coeffs)?;
+        let (v_params, v_forward) = self.forward(v, syntax, false, residual, v_coeffs)?;
         u_coeffs.truncate(u_forward.coeff_width() * u_forward.coeff_height());
         v_coeffs.truncate(v_forward.coeff_width() * v_forward.coeff_height());
         let [uu, vv, uv] = kernels().cctx_stats(u_coeffs, v_coeffs);
@@ -2231,10 +2231,10 @@ impl SourceResidualCoder<'_> {
         syntax: &mut IntraTileSyntax,
         use_tcq: bool,
         residual: &mut Vec<i32>,
-        out: (&mut Vec<i32>, Option<&mut Vec<i32>>),
+        coeffs: &mut Vec<i32>,
     ) -> core::result::Result<(DequantBlockParams, ForwardTransform2d), TileWriterError> {
         syntax.samples.block_residual(tx, residual)?;
-        self.forward_residual(tx, syntax, use_tcq, residual, out)
+        self.forward_residual(tx, syntax, use_tcq, residual, coeffs)
     }
 
     pub(crate) fn forward_residual(
@@ -2243,7 +2243,7 @@ impl SourceResidualCoder<'_> {
         syntax: &IntraTileSyntax,
         use_tcq: bool,
         residual: &[i32],
-        (coeffs, dct_scratch): (&mut Vec<i32>, Option<&mut Vec<i32>>),
+        coeffs: &mut Vec<i32>,
     ) -> core::result::Result<(DequantBlockParams, ForwardTransform2d), TileWriterError> {
         let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
         let (params, transform) = recon_params_for_segment(
@@ -2286,15 +2286,9 @@ impl SourceResidualCoder<'_> {
             }
             return Ok((params, forward));
         }
-        if self.fast_zero_cache.is_enabled() && forward.is_dct_dct() {
-            forward
-                .forward_fast_dct_in(res_in, coeffs_out, dct_scratch)
-                .map_err(kernel)?;
-        } else {
-            kernels()
-                .forward_transform_2d(&forward, res_in, coeffs_out)
-                .map_err(kernel)?;
-        }
+        kernels()
+            .forward_transform_2d(&forward, res_in, coeffs_out)
+            .map_err(kernel)?;
         Ok((params, forward))
     }
 }
