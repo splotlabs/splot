@@ -53,34 +53,36 @@ fn fast_rows_code_more_frames_than_the_order_hint_window() {
     });
 }
 
-/// Presets 8 to 10 deblock every coded frame of a panning clip, and code CDEF
-/// in a frame above mini-GOP layer 0 only where it lowers the error: in a
-/// moving one, but not in a copy of its references.
+/// Presets 8 to 10 deblock every coded frame of a panning clip. Its leaf
+/// frames code CDEF at presets 8 and 9, but those of a still clip do not.
 #[test]
-fn fast_rows_filter_mid_and_leaf_frames() {
+fn fast_rows_filter_their_leaf_frames() {
     let still_frame: fn(&Config, u32) -> SourceFrame = |config, _| panning_frame(config, 0);
     for preset in 8..=10 {
         let filters = |frame| {
-            let mut config = config(200, 136, BitDepth::Eight, preset, 200);
+            let mut config = config(200, 136, BitDepth::Eight, preset, 160);
             config.preset_overrides.clear();
             let coder = IntraFrameCoder::new(&config).unwrap();
             let (units, expected, cores, _) =
-                super::carry::planned_stream_of(&config, coder, frame, 200);
+                super::carry::planned_stream_of(&config, coder, frame, 160);
             assert_same_samples(&decode(&units), &expected, &format!("preset {preset}"));
             let deblocked = cores.iter().all(|core| {
                 core.deblocking_filter_params
                     .as_ref()
                     .is_some_and(|params| params.apply_deblocking_filter[0])
             });
-            let cdef = cores[2..].iter().any(|core| {
+            let mut leaves = cores
+                .iter()
+                .filter(|core| core.refresh_frame_flags == Some(0));
+            let leaf_cdef = leaves.any(|core| {
                 core.cdef_params
                     .as_ref()
                     .is_some_and(|params| params.cdef_frame_enable)
             });
-            (deblocked, cdef)
+            (deblocked, leaf_cdef)
         };
-        assert_eq!(filters(panning_frame), (true, true), "preset {preset}");
-        assert!(!filters(still_frame).1, "preset {preset}");
+        assert_eq!(filters(panning_frame), (true, preset < 10), "p{preset}");
+        assert!(!filters(still_frame).1, "p{preset}");
     }
 }
 

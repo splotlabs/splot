@@ -2117,7 +2117,7 @@ preset_table! {
     Filters {
         "Search depth for deblocking and CDEF parameters." [0, 3]
         loop_filter_search:    [    3,     2,     2,     1,     1,     1,     1,     0,     0,     0,     0],
-        "Fast in-loop filter search level per frame kind (0 full, 1 without rare choices, 2 fast diet, 3 deblocking and CDEF, 4 deblocking)." [0, 4]
+        "Fast in-loop filter search level per frame kind (0 full, 1 without rare choices, 2 fast diet, 3 default deblocking and one CDEF strength, 4 the same without CDEF)." [0, 4]
         fast_filter_search:    frames([
                                [    0,     0,     0,     0,     1,     1,     1,     1,     1,     2,     2],
                                [    0,     0,     0,     0,     1,     1,     1,     1,     2,     3,     3],

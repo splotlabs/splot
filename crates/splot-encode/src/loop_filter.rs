@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 
 use crate::encoder_syntax::{
     EncoderReferences, FilterRecorder, FrameStart, GdfFlags, IntraTileSyntax, LeafBlock, Palette,
-    ReconFrame, Samples, TileEnd, TileRecon, TransformBlock, cdef_unit_grid,
+    ReconFrame, Samples, TileEnd, TileRecon, TransformBlock, cdef_unit_grid, recycle,
 };
 use crate::headers::FrameFilterParams;
 use splot_core::headers::frame::{
@@ -33,6 +33,7 @@ use splot_parallel::WorkerPool;
 use splot_recon::{DecodedFrameInfo, PixelFormat, PlaneSize};
 
 use crate::error::{Error, Result};
+use crate::frame::by_depth;
 use crate::intra_frame::map_tiles;
 use crate::padded_source::Source;
 use crate::preset::{CoeffLevel, FrameKind, PresetContext, PresetParams, ResolutionClass};
@@ -753,25 +754,12 @@ impl Search<'_> {
             self.fast_level >= 3 && (self.kind == FrameKind::Leaf || self.fast_md >= 2);
         let ccso = filter.enable_ccso && preset.ccso_candidates > 0 && !skip_post_cdef;
         let cdef = filter.enable_cdef && preset.cdef_strengths > 0 && self.fast_level < 4;
-        let will_lr = filter.enable_restoration
-            && !skip_post_cdef
-            && (!filter.lr_pc_wiener_disabled
-                || (!filter.lr_wiener_nonsep_disabled && preset.wiener_ns > 0)
-                || (!filter.lr_uv_wiener_nonsep_disabled && preset.wiener_ns > 0));
         let gdf_cap = match self.fast_level {
             0 | 1 => usize::from(preset.gdf_candidates),
             _ if skip_post_cdef => 0,
             _ => usize::from(preset.gdf_candidates).min(2),
         };
-        if self.fast_level >= 3
-            && self.fast_md > 0
-            && cdef
-            && !ccso
-            && !will_lr
-            && (!filter.enable_gdf || gdf_cap == 0)
-            && self.kind == FrameKind::Base
-            && (self.qindex >= 64 || self.fast_md >= 2)
-        {
+        if cdef && self.fast_level == 3 && self.fast_md >= 2 && self.kind == FrameKind::Base {
             let (pri, sec) = cdef_strength_for_qindex(self.qindex, self.info.bit_depth());
             let has_chroma = self.has_chroma();
             let (uv_pri, uv_sec) = if has_chroma { (pri, sec) } else { (0, 0) };
@@ -1077,28 +1065,32 @@ impl Search<'_> {
     }
 
     /// The regions of the 64x64 CDEF units that the search measures, plane by
-    /// plane, and their number in each unit: the fastest one samples the luma
-    /// of every eighth unit. The regions of a unit without a coded block are
-    /// empty unless `every_unit`, since CDEF changes such a unit only
-    /// `on_skip`.
+    /// plane, and their number in each unit. The regions of a unit without a
+    /// coded block are empty unless `every_unit`, since CDEF changes such a
+    /// unit only `on_skip`. The fastest search measures the luma of a sample of
+    /// the coded units: at least 8, or all, and up to every ninth. The step is
+    /// odd so that it does not follow a column.
     fn cdef_regions(&self, every_unit: bool) -> (Vec<Region>, usize) {
         let (rows, cols) = self.cdef_grid();
-        let sampled = self.fast_md > 0 && self.fast_level >= 3;
-        let planes = if sampled { 1 } else { 3 };
+        let units = self.recorder.single_set_cdef_indices(every_unit);
+        if self.fast_md > 0 && self.fast_level >= 3 {
+            let coded: Vec<usize> = (0..rows * cols).filter(|&at| units[at].is_some()).collect();
+            let region = |&at: &usize| (0, (at % cols * 64, at / cols * 64, 64, 64));
+            let step = ((coded.len() / 8).clamp(1, 9) - 1) | 1;
+            return (coded.iter().step_by(step).map(region).collect(), 1);
+        }
         let format = self.info.pixel_format();
         let chroma = (64 >> format.subsampling_x(), 64 >> format.subsampling_y());
-        let units = self.recorder.single_set_cdef_indices(every_unit);
         let regions = (0..rows * cols)
             .map(|unit| (unit / cols, unit % cols, units[unit].is_some()))
-            .filter(|(row, col, _)| !sampled || (row + col).is_multiple_of(8))
             .flat_map(|(row, col, measured)| {
-                (0..planes).map(move |plane| {
+                (0..3).map(move |plane| {
                     let (w, h) = if plane == 0 { (64, 64) } else { chroma };
                     (plane, (col * w, row * h, w, if measured { h } else { 0 }))
                 })
             })
             .collect();
-        (regions, planes)
+        (regions, 3)
     }
 
     /// Evaluates each CDEF `(pri, sec)` candidate on the deblocked frame and
@@ -1196,6 +1188,9 @@ impl Search<'_> {
             .then(|| self.recorder.single_set_cdef_indices(false));
         let cdef_indices = single_indices.as_deref().unwrap_or(&self.cdef_zeros);
         let (regions, planes) = self.cdef_regions(on_skip || preset.cdef_on_skip);
+        if regions.is_empty() {
+            return Ok((0, FrameFilterParams::default(), Vec::new(), None));
+        }
         let (sse, kept_frame) = self.cdef_candidate_sse(
             candidates.clone(),
             cdef_indices,
@@ -1264,6 +1259,9 @@ impl Search<'_> {
             }
         }
         if sets.iter().all(|&(y, uv)| y == 0 && uv == 0) {
+            if let Some((_, frame)) = kept_frame {
+                by_depth!(frame, frame => recycle(frame, &self.recorder.pool));
+            }
             return Ok((best_total, FrameFilterParams::default(), Vec::new(), None));
         }
         let indices = if let Some(indices) = single_indices {
