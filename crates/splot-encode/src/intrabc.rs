@@ -695,6 +695,69 @@ impl BvSearch {
             score,
         ))
     }
+
+    /// Searches the DC-invariant gradient hash chain for a brightness-shifted
+    /// copy of `(x, y, w, h)` for § 7.13.3.26 `morph_pred`, scored by
+    /// mean-removed squared error.
+    pub(crate) fn search_morph<T: ReconSample>(
+        &self,
+        (luma, stride): (&[T], usize),
+        (x, y, w, h): (usize, usize, usize, usize),
+        valid: impl Fn([i32; 2]) -> bool,
+        small: bool,
+        shift: u32,
+        price: Option<(&[MotionVector], Lambda)>,
+    ) -> Option<([i32; 2], u64)> {
+        let is_small = w < SIDE || h < SIDE;
+        let side = if is_small { SMALL_SIDE } else { SIDE };
+        if (is_small && !small) || w < side || h < side {
+            return None;
+        }
+        let min_score = price.map_or(0, |(_, l)| {
+            RdCost {
+                distortion: 0,
+                rate: Bits::whole(4),
+            }
+            .cost(l)
+        });
+        let score = |mv, s| price.map_or_else(|| u128::from(s), |(r, l)| approx_bv_rd(mv, s, r, l));
+        let cost = |dy: i64, dx: i64| copy_dc_sse((luma, stride), (x, y, w, h), &valid, (dy, dx));
+        let (prev, cols, rows) = if is_small {
+            (
+                self.ensure_prev4_grad(luma, stride, shift),
+                self.columns4,
+                self.rows4,
+            )
+        } else {
+            (
+                self.ensure_prev8_grad(luma, stride, shift),
+                self.columns,
+                self.rows,
+            )
+        };
+        let mut best: Option<([i32; 2], u64, u128)> = None;
+        let probes = [(0, 0), (w - side, h - side), (w - side, 0), (0, h - side)];
+        for (i, &(ox, oy)) in probes.iter().enumerate() {
+            let (ax, ay) = (x + ox, y + oy);
+            if probes[..i].contains(&(ox, oy)) || ax >= cols || ay >= rows {
+                continue;
+            }
+            if !self.is_uniform((luma, stride), (ax, ay), is_small)
+                && Self::scan_chain_rd(
+                    prev,
+                    cols,
+                    (ax, ay),
+                    (MAX_SCAN_COARSE, MAX_CANDIDATES_COARSE, min_score),
+                    &cost,
+                    &score,
+                    &mut best,
+                )
+            {
+                break;
+            }
+        }
+        best.map(|(mv, sse, _)| (mv, sse))
+    }
 }
 
 /// Full-avalanche 32-bit mix so low-zero hashes spread across all buckets.
@@ -749,6 +812,42 @@ pub(crate) fn copy_cost<T: ReconSample>(
         return None;
     }
     Some((mv, kernels().sse(block, stride, source, stride, dims)))
+}
+
+/// The vector and mean-removed (DC-invariant) squared error of the copy
+/// `(dy, dx)` samples away, matching § 7.13.3.26 `morph_pred`.
+fn copy_dc_sse<T: ReconSample>(
+    (luma, stride): (&[T], usize),
+    (x, y, w, h): (usize, usize, usize, usize),
+    valid: &impl Fn([i32; 2]) -> bool,
+    (dy, dx): (i64, i64),
+) -> Option<([i32; 2], u64)> {
+    let area = u64::try_from(w.checked_mul(h)?).ok().filter(|&a| a > 0)?;
+    let (sy, sx) = (y as i64 + dy, x as i64 + dx);
+    let mv = [i32::try_from(dy * 8).ok()?, i32::try_from(dx * 8).ok()?];
+    if sy < 0 || sx < 0 || !valid(mv) {
+        return None;
+    }
+    let need = (h - 1) * stride + w;
+    let block = luma.get(y * stride + x..).filter(|b| b.len() >= need)?;
+    let source = luma
+        .get(sy as usize * stride + sx as usize..)
+        .filter(|s| s.len() >= need)?;
+    let (mut sum_d, mut sum_sq) = (0i64, 0u64);
+    for row in 0..h {
+        let brow = &block[row * stride..row * stride + w];
+        let srow = &source[row * stride..row * stride + w];
+        for (&cur, &src) in brow.iter().zip(srow) {
+            let diff = i64::from(cur.to_u16()) - i64::from(src.to_u16());
+            sum_d += diff;
+            sum_sq = sum_sq.saturating_add(diff.unsigned_abs().saturating_mul(diff.unsigned_abs()));
+        }
+    }
+    let mean_term = u128::from(sum_d.unsigned_abs()).pow(2) / u128::from(area);
+    Some((
+        mv,
+        sum_sq.saturating_sub(u64::try_from(mean_term).unwrap_or(u64::MAX)),
+    ))
 }
 
 /// `best` or the lowest-score vector within [`REFINE`] samples of it.
@@ -1039,6 +1138,61 @@ pub(crate) fn step_search<T: ReconSample>(
     Some((best_mv, best_sse))
 }
 
+fn nearest_drl(bv: MotionVector, refs: &[MotionVector]) -> usize {
+    (0..refs.len())
+        .min_by_key(|&i| {
+            (bv.row - refs[i].row).unsigned_abs() + (bv.col - refs[i].col).unsigned_abs()
+        })
+        .unwrap_or(0)
+}
+
+fn push_morph_grad_candidate(
+    syntax: &mut IntraTileSyntax,
+    (search, leaf, vectors, rect, small): (
+        &BvSearch,
+        &LeafBlock,
+        &IntrabcVectors,
+        (usize, usize, usize, usize),
+        bool,
+    ),
+    refs: &IntrabcRefMvs,
+    price: Option<(&[MotionVector], Lambda)>,
+    out: &mut Vec<LeafChoice>,
+) -> Result<()> {
+    if !syntax.intrabc_morph_coded() {
+        return Ok(());
+    }
+    let morph_valid = |[row, col]: [i32; 2]| {
+        let bv = MotionVector { row, col };
+        vectors.valid(bv) && vectors.morph_valid(bv)
+    };
+    let Some(([row, col], _)) =
+        syntax
+            .samples
+            .bv_search_morph(search, rect, morph_valid, small, price)?
+    else {
+        return Ok(());
+    };
+    let bv = MotionVector { row, col };
+    let drl = if price.is_some() {
+        let Some((drl, _)) = best_drl_for_refs(syntax, leaf, bv, refs)? else {
+            return Ok(());
+        };
+        drl
+    } else {
+        nearest_drl(bv, refs)
+    };
+    let cand = LeafChoice::intrabc(IntrabcModes {
+        bv,
+        drl,
+        morph: true,
+    });
+    if !out.contains(&cand) {
+        out.push(cand);
+    }
+    Ok(())
+}
+
 /// Price the hash and step-search vectors with [`best_drl_for_refs`]. Also
 /// try every admissible reference as a zero-BVD candidate.
 #[inline(never)]
@@ -1062,7 +1216,18 @@ fn intrabc_choices_drl(
     let valid = |[row, col]: [i32; 2]| vectors.valid(MotionVector { row, col });
     let refs = syntax.intrabc_stack(leaf)?;
     let price = (&refs[..], lambda);
-    let mut hash_cand: Option<(MotionVector, usize)> = None;
+    let mut cands: Vec<(MotionVector, usize)> = Vec::with_capacity(5);
+    let add_priced = |syntax: &mut IntraTileSyntax,
+                      cands: &mut Vec<(MotionVector, usize)>,
+                      bv: MotionVector|
+     -> Result<()> {
+        if cands.iter().all(|&(seen, _)| seen != bv)
+            && let Some((drl, _)) = best_drl_for_refs(syntax, leaf, bv, &refs)?
+        {
+            cands.push((bv, drl));
+        }
+        Ok(())
+    };
     let mut hash_exact = false;
     let mut hash_seed = None;
     if let Some(mut best) = syntax
@@ -1071,22 +1236,30 @@ fn intrabc_choices_drl(
     {
         hash_exact = best.1 == 0;
         hash_seed = Some(best.0);
+        let whole = best.0;
         if subpel && best.1 != 0 {
             best = syntax.samples.bv_refine(rect, valid, best)?;
         }
         let ([row, col], _) = best;
         #[cfg(test)]
         let [row, col] = quarter_moved([row, col], valid);
-        let bv = MotionVector { row, col };
-        if let Some((drl, _)) = best_drl_for_refs(syntax, leaf, bv, &refs)? {
-            hash_cand = Some((bv, drl));
+        add_priced(syntax, &mut cands, MotionVector { row, col })?;
+        if subpel && best.0 != whole {
+            add_priced(
+                syntax,
+                &mut cands,
+                MotionVector {
+                    row: whole[0],
+                    col: whole[1],
+                },
+            )?;
         }
     }
     let mut best_ref: Option<(u128, MotionVector, usize)> = None;
     for (idx, &bv) in refs.iter().enumerate() {
         if !vectors.valid(bv)
             || refs[..idx].contains(&bv)
-            || hash_cand.is_some_and(|(hash_bv, _)| hash_bv == bv)
+            || cands.first().is_some_and(|&(hash_bv, _)| hash_bv == bv)
         {
             continue;
         }
@@ -1105,7 +1278,6 @@ fn intrabc_choices_drl(
             best_ref = Some((j, bv, idx));
         }
     }
-    let mut step_cand: Option<(MotionVector, usize)> = None;
     let area_sse_ok = best_ref.is_some_and(|(j, ..)| j == 0);
     if !hash_exact
         && !area_sse_ok
@@ -1114,28 +1286,29 @@ fn intrabc_choices_drl(
             .samples
             .bv_step_search(search, rect, valid, price, hash_seed)?
     {
+        let whole = best.0;
         if subpel && best.1 != 0 {
             best = syntax.samples.bv_refine(rect, valid, best)?;
         }
-        let bv = MotionVector {
-            row: best.0[0],
-            col: best.0[1],
-        };
-        if hash_cand.is_none_or(|(hbv, _)| hbv != bv)
-            && best_ref.is_none_or(|(_, rbv, _)| rbv != bv)
-            && let Some((drl, _)) = best_drl_for_refs(syntax, leaf, bv, &refs)?
-        {
-            step_cand = Some((bv, drl));
+        for [row, col] in [best.0, whole] {
+            let bv = MotionVector { row, col };
+            if best_ref.is_none_or(|(_, rbv, _)| rbv != bv) {
+                add_priced(syntax, &mut cands, bv)?;
+            }
+            if !subpel || best.0 == whole {
+                break;
+            }
         }
     }
-    if let Some(cand) = hash_cand {
-        push_intrabc_candidate(syntax, vectors, cand, morph, out);
-    }
-    if let Some(cand) = step_cand {
+    for cand in cands {
         push_intrabc_candidate(syntax, vectors, cand, morph, out);
     }
     if let Some((_, bv, drl)) = best_ref {
         push_intrabc_candidate(syntax, vectors, (bv, drl), morph, out);
+    }
+    if morph && !hash_exact {
+        let ctx = (search, leaf, vectors, rect, small);
+        push_morph_grad_candidate(syntax, ctx, &refs, Some(price), out)?;
     }
     Ok(())
 }
@@ -1143,12 +1316,13 @@ fn intrabc_choices_drl(
 /// Appends the IntraBC candidates of `leaf` in a frame whose block hashes
 /// `coder` holds into `out`: the [`BvSearch::search`] copy of its luma source
 /// among the vectors the leaf may code (a leaf under 8 samples on a side only
-/// with `small`), refined to quarter samples with `subpel`, with the
-/// `RefMvIdx` whose reference vector it equals or is closest to
-/// (when `drl_bits == 0`) or minimizes the coded DRL plus BVD rate (when
-/// `drl_bits > 0`, also seeding valid reference vectors as zero-BVD
-/// candidates), and with `morph` where the frame codes `morph_pred` also its
-/// twin with `morph_pred = 1`; none without a copy.
+/// with `small`), refined to quarter samples with `subpel` while retaining the
+/// whole-sample vector for RD comparison, with the `RefMvIdx` whose reference
+/// vector it equals or is closest to (when `drl_bits == 0`) or minimizes the
+/// coded DRL plus BVD rate (when `drl_bits > 0`, also seeding valid reference
+/// vectors as zero-BVD candidates), and with `morph` where the frame codes
+/// `morph_pred` also its twin with `morph_pred = 1` plus a DC-invariant
+/// gradient-hash candidate; none without a copy.
 pub(crate) fn intrabc_choices(
     syntax: &mut IntraTileSyntax,
     coder: &SourceResidualCoder<'_>,
@@ -1176,23 +1350,39 @@ pub(crate) fn intrabc_choices(
     }
     let valid = |[row, col]: [i32; 2]| vectors.valid(MotionVector { row, col });
     let rect = leaf_rect(leaf)?;
-    let Some(mut best) = syntax.samples.bv_search(search, rect, valid, small, None)? else {
-        return Ok(());
-    };
-    if subpel && best.1 != 0 {
-        best = syntax.samples.bv_refine(rect, valid, best)?;
-    }
-    let ([row, col], _) = best;
-    #[cfg(test)]
-    let [row, col] = quarter_moved([row, col], valid);
-    let bv = MotionVector { row, col };
     let refs = syntax.intrabc_stack(leaf)?;
-    let distance =
-        |r: &MotionVector| (bv.row - r.row).unsigned_abs() + (bv.col - r.col).unsigned_abs();
-    let drl = (0..refs.len())
-        .min_by_key(|&i| distance(&refs[i]))
-        .unwrap_or(0);
-    push_intrabc_candidate(syntax, &vectors, (bv, drl), morph, out);
+    let mut hash_exact = false;
+    if let Some(mut best) = syntax.samples.bv_search(search, rect, valid, small, None)? {
+        hash_exact = best.1 == 0;
+        let whole = best.0;
+        if subpel && best.1 != 0 {
+            best = syntax.samples.bv_refine(rect, valid, best)?;
+        }
+        let ([row, col], _) = best;
+        #[cfg(test)]
+        let [row, col] = quarter_moved([row, col], valid);
+        let bv = MotionVector { row, col };
+        push_intrabc_candidate(syntax, &vectors, (bv, nearest_drl(bv, &refs)), morph, out);
+        if subpel && best.0 != whole {
+            let whole_bv = MotionVector {
+                row: whole[0],
+                col: whole[1],
+            };
+            if whole_bv != bv {
+                push_intrabc_candidate(
+                    syntax,
+                    &vectors,
+                    (whole_bv, nearest_drl(whole_bv, &refs)),
+                    morph,
+                    out,
+                );
+            }
+        }
+    }
+    if morph && !hash_exact {
+        let ctx = (search, leaf, &vectors, rect, small);
+        push_morph_grad_candidate(syntax, ctx, &refs, None, out)?;
+    }
     Ok(())
 }
 
@@ -1464,8 +1654,7 @@ mod tests {
         assert_eq!(found, Some(([0, -64 * 8], 0)));
     }
 
-    #[test]
-    fn search_rd_grad_fallback_finds_dc_shifted_copy() {
+    fn dc_shifted_img(delta: u16, decoy: bool) -> Vec<u16> {
         let mut img = vec![24u16; 96 * 32];
         for r in 0..16 {
             for c in 0..16 {
@@ -1477,9 +1666,18 @@ mod tests {
                     180
                 };
                 img[r * 96 + c] = pat;
-                img[r * 96 + 48 + c] = pat + 10;
+                img[r * 96 + 48 + c] = pat + delta;
+                if decoy {
+                    img[r * 96 + 24 + c] = if r < 8 && c < 8 { pat + delta } else { 200 };
+                }
             }
         }
+        img
+    }
+
+    #[test]
+    fn search_rd_grad_fallback_finds_dc_shifted_copy() {
+        let img = dc_shifted_img(10, false);
         let search = BvSearch::new(&img, 96, (96, 32), 64);
         let lambda = Lambda::from_qindex(140, BitDepth::Eight).unwrap();
         let found = search.search(
@@ -1490,5 +1688,84 @@ mod tests {
             Some((&[], lambda, 4)),
         );
         assert_eq!(found, Some(([0, -48 * 8], 256 * 10 * 10)));
+    }
+
+    #[test]
+    fn search_morph_finds_dc_shifted_copy_with_zero_dc_sse() {
+        let img = dc_shifted_img(36, true);
+        let search = BvSearch::new(&img, 96, (96, 32), 64);
+        let lambda = Lambda::from_qindex(140, BitDepth::Eight).unwrap();
+        let found = search.search_morph(
+            (&img, 96),
+            (48, 0, 16, 16),
+            |mv| mv[1] <= -16 * 8,
+            false,
+            4,
+            Some((&[], lambda)),
+        );
+        assert_eq!(found, Some(([0, -48 * 8], 0)));
+    }
+
+    fn morph_subpel_packet(bit_depth: BitDepth, threads: usize) -> Vec<u8> {
+        use crate::{Config, Encoder, PixelFormat, Preset, RateControlMode, SourceFrame};
+        let (width, height, scale) = (128usize, 128usize, bit_depth.max_sample() / 255);
+        let mut luma = vec![28 * scale; width * height];
+        for row in 0..32 {
+            for col in 0..32 {
+                let pat = (30 + ((row * 17 + col * 31 + (row ^ col) * 9) % 140)) as u16 * scale;
+                luma[(8 + row) * width + 8 + col] = pat;
+                luma[(8 + row) * width + 72 + col] = pat + 36 * scale;
+            }
+            for col in 0..31 {
+                let left = luma[(8 + row) * width + 8 + col];
+                let right = luma[(8 + row) * width + 8 + col + 1];
+                luma[(72 + row) * width + 72 + col] = u16::midpoint(left, right);
+            }
+            luma[(72 + row) * width + 72 + 31] = luma[(8 + row) * width + 8 + 31];
+        }
+        let uv = vec![128 * scale; (width / 2) * (height / 2)];
+        let mut config = Config::new(width as u32, height as u32);
+        config.bit_depth = bit_depth;
+        config.chroma = PixelFormat::Yuv420;
+        config.preset = Preset::new(6).unwrap();
+        config.threads = threads.into();
+        config.rate_control = RateControlMode::ConstantQp { qp: 80 };
+        let spec = "screen_detect=0,palette=1,intrabc=1,intrabc_local=1,intrabc_drl=2,intrabc_small=1,intrabc_morph=1,intrabc_subpel=1,bawp=1";
+        config.preset_overrides = spec
+            .split(',')
+            .filter_map(|kv| kv.split_once('='))
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        let frame = SourceFrame::new(&config, 0, [luma, uv.clone(), uv]).unwrap();
+        let mut enc = Encoder::new(config).unwrap();
+        enc.send_frame(frame).unwrap();
+        enc.flush().unwrap();
+        enc.receive_packet().unwrap().unwrap().data
+    }
+
+    #[test]
+    fn morph_grad_and_subpel_intrabc_round_trip() {
+        for bd in [BitDepth::Eight, BitDepth::Ten] {
+            let one = morph_subpel_packet(bd, 1);
+            assert_eq!(one, morph_subpel_packet(bd, 2), "{bd:?} thread determinism");
+            let dec = crate::test_support::decode(&one);
+            let bps = if bd == BitDepth::Eight { 1 } else { 2 };
+            assert_eq!(dec.len(), 128 * 128 * 3 / 2 * bps, "{bd:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+    fn avm_decodes_morph_grad_and_subpel_intrabc_like_splot() {
+        let Some(avmdec) = crate::test_support::avm_decoder() else {
+            return;
+        };
+        for bd in [BitDepth::Eight, BitDepth::Ten] {
+            let units = morph_subpel_packet(bd, 1);
+            let splot = crate::test_support::decode(&units);
+            let avm =
+                crate::test_support::avm_decode(&avmdec, &[units], (128, 128), bd, "ibc-morph");
+            crate::test_support::assert_same_samples(&avm, &splot, "intrabc-morph-subpel");
+        }
     }
 }
