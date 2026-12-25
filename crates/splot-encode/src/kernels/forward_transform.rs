@@ -281,7 +281,6 @@ pub(crate) struct ForwardTransform2d {
     log2_height: u32,
     pair_width: bool,
     pair_height: bool,
-    row_kind: u8,
     row: &'static ForwardMatrix,
     col: &'static ForwardMatrix,
     row_shift: Shift,
@@ -324,14 +323,12 @@ impl ForwardTransform2d {
             24 + lw + lh + pairs + 2 * EXTRA_BITS - u32::from(row_shift) - u32::from(col_shift);
         let bits = u32::from(bit_depth.bits()) + pairs + lw + lh + 2 * EXTRA_BITS + u32::from(odd);
         let row_shift = bits.saturating_sub(18);
-        let row_kind = KINDS.iter().position(|&k| k == row_type).unwrap_or(0);
         Ok(Self {
             log2_width: lw,
             log2_height: lh,
             pair_width: log2_width > 5,
             pair_height: log2_height > 5,
-            row_kind: row_kind as u8,
-            row: &MATRICES[row_kind * 8 + (lw as usize - 2) * 2 + usize::from(odd)],
+            row: &MATRICES[matrix_index(row_type, lw, odd)],
             col: &MATRICES[matrix_index(col_type, lh, false)],
             row_shift: Shift::new(row_shift),
             col_shift: Shift::new(total - row_shift),
@@ -339,14 +336,15 @@ impl ForwardTransform2d {
     }
 
     /// Transforms `residual` into `coeffs`, caching non-diagonal 1D row passes
-    /// in `cache` across separable types of one block (blocks `<= 16x16` offer
-    /// up to 16 types sharing 4 row transforms).
+    /// keyed by `row_type` in `cache` across separable types of one block
+    /// (blocks `<= 16x16` offer up to 16 types sharing 4 row transforms).
     ///
     /// # Errors
     /// Returns [`KernelError::BufferLength`] if `residual` or `coeffs` does not
     /// match this transform's shape.
     pub(crate) fn forward_cached(
         &self,
+        row_type: InverseTransform2dDim,
         residual: &[i32],
         (slots, valid): (&mut [Vec<i32>; Self::CACHE_SLOTS], &mut u8),
         coeffs: &mut [i32],
@@ -359,7 +357,7 @@ impl ForwardTransform2d {
         }
         self.check_buffers(residual, coeffs)?;
         let len = self.coeff_width() * self.coeff_height();
-        let kind = usize::from(self.row_kind);
+        let kind = KINDS.iter().position(|&k| k == row_type).unwrap_or(0);
         let bit = 1u8 << kind;
         let row_buf = &mut slots[kind];
         if *valid & bit != 0 && row_buf.len() >= len {

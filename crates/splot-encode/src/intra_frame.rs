@@ -2005,7 +2005,11 @@ impl SourceResidualCoder<'_> {
         self.rates.0.invalidate();
         let (block, _) = &mut **self.block.get_or_insert_default();
         block.kind = None;
-        block.row_cache.1 = u8::from(cache_rows) << 7;
+        if cache_rows {
+            block.row_cache.get_or_insert_default().1 = 0x80;
+        } else if let Some(cache) = &mut block.row_cache {
+            cache.1 = 0;
+        }
         Ok(syntax.samples.block_residual(tx, &mut block.residual)?)
     }
 
@@ -2345,11 +2349,8 @@ impl SourceResidualCoder<'_> {
         let kind = Some((tx.tx_type, use_tcq));
         if block.kind != kind {
             block.kind = None;
-            let cache = if block.row_cache.1 != 0 {
-                core::slice::from_mut(&mut block.row_cache)
-            } else {
-                &mut []
-            };
+            let cache = block.row_cache.as_deref_mut().filter(|c| c.1 != 0);
+            let cache = cache.map_or(&mut [][..], core::slice::from_mut);
             let out = (&block.residual[..], &mut block.coeffs, &mut block.transform);
             self.forward_residual_in((tx, syntax, use_tcq), out, cache)?;
             block.kind = kind;
@@ -2358,8 +2359,11 @@ impl SourceResidualCoder<'_> {
             .transform
             .as_ref()
             .ok_or(TileWriterError::Shape("no primary coefficients"))?;
-        let len = forward.coeff_width() * forward.coeff_height();
-        Ok((params, forward, &block.coeffs[..len]))
+        Ok((
+            params,
+            forward,
+            &block.coeffs[..forward.coeff_width() * forward.coeff_height()],
+        ))
     }
 
     /// The coefficients of `tx` over its prediction in the samples of `syntax`.
@@ -2389,13 +2393,14 @@ impl SourceResidualCoder<'_> {
         self.forward_residual_in((tx, syntax, use_tcq), (residual, coeffs, made), &mut [])
     }
 
+    #[inline]
     fn forward_residual_in<'t>(
         &self,
         (tx, syntax, use_tcq): (&TransformBlock, &IntraTileSyntax, bool),
         (residual, coeffs, made): (&[i32], &mut Vec<i32>, &'t mut BlockTransform),
         row_cache: &mut [RowCache],
     ) -> core::result::Result<&'t (DequantBlockParams, ForwardTransform2d), TileWriterError> {
-        let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
+        let (lw, lh) = tx_log2(tx.tx_size)?;
         let qm = (
             self.bit_depth,
             syntax.quant_matrices(),
@@ -2404,37 +2409,34 @@ impl SourceResidualCoder<'_> {
         let (params, tf) = recon_params_for_segment(
             self.qindex,
             plane_id(tx.plane)?,
-            (log2_w, log2_h),
+            (lw, lh),
             (tx.tx_type, use_tcq, syntax.uses_ddt()),
             qm,
             syntax.user_quant_matrices(),
             syntax.leaf_segment_id(),
         )?;
-        let forward =
-            ForwardTransform2d::new(log2_w, log2_h, tf.row_type, tf.col_type, self.bit_depth)
-                .map_err(kernel)?;
-        let made = &*made.insert((params, forward));
-        let len = forward.coeff_width() * forward.coeff_height();
-        let res_in = &residual[..(1usize << (log2_w + log2_h))];
+        let fwd = ForwardTransform2d::new(lw, lh, tf.row_type, tf.col_type, self.bit_depth)
+            .map_err(kernel)?;
+        let made = &*made.insert((params, fwd));
+        let len = fwd.coeff_width() * fwd.coeff_height();
+        let res_in = &residual[..1usize << (lw + lh)];
         coeffs.resize(coeffs.len().max(len), 0);
-        let coeffs_out = &mut coeffs[..len];
+        let out = &mut coeffs[..len];
         if self.lossless {
             if tx.tx_type == TxType::Idtx {
-                coeffs_out.copy_from_slice(res_in);
+                out.copy_from_slice(res_in);
             } else {
-                let block = <&[i32; 16]>::try_from(res_in)
+                let b = <&[i32; 16]>::try_from(res_in)
                     .map_err(|_| TileWriterError::Shape("a lossless block that is not 4x4"))?;
-                coeffs_out.copy_from_slice(&crate::kernels::forward_lossless_4x4(
-                    block,
-                    syntax.dpcm(tx),
-                ));
+                out.copy_from_slice(&crate::kernels::forward_lossless_4x4(b, syntax.dpcm(tx)));
             }
             return Ok(made);
         }
         if let Some((slots, valid)) = row_cache.first_mut() {
-            made.1.forward_cached(res_in, (slots, valid), coeffs_out)
+            made.1
+                .forward_cached(tf.row_type, res_in, (slots, valid), out)
         } else {
-            kernels().forward_transform_2d(&made.1, res_in, coeffs_out)
+            kernels().forward_transform_2d(&made.1, res_in, out)
         }
         .map_err(kernel)?;
         Ok(made)
@@ -2478,7 +2480,7 @@ pub(crate) struct PrimaryBlock {
     /// The type of `coeffs` and its use of TCQ.
     kind: Option<(TxType, bool)>,
     transform: BlockTransform,
-    row_cache: RowCache,
+    row_cache: Option<Box<RowCache>>,
 }
 
 fn plane_id(plane: usize) -> core::result::Result<PlaneId, TileWriterError> {

@@ -484,7 +484,7 @@ fn forward_cached_matches_direct_across_all_shapes_and_types() {
                     SimdKernels
                         .forward_transform_2d(&tx, &residual, &mut direct)
                         .unwrap();
-                    tx.forward_cached(&residual, (&mut slots, &mut valid), &mut cached)
+                    tx.forward_cached(row, &residual, (&mut slots, &mut valid), &mut cached)
                         .unwrap();
                     assert_eq!(cached, direct, "{lw}x{lh} {row:?}/{col:?} {bd:?}");
                 }
@@ -523,15 +523,18 @@ fn forward_cached_16_types_microbench() {
         let txs: Vec<_> = kinds
             .iter()
             .flat_map(|&r| {
-                kinds
-                    .iter()
-                    .map(move |&c| ForwardTransform2d::new(lw, lh, r, c, BitDepth::Eight).unwrap())
+                kinds.iter().map(move |&c| {
+                    (
+                        r,
+                        ForwardTransform2d::new(lw, lh, r, c, BitDepth::Eight).unwrap(),
+                    )
+                })
             })
             .collect();
         let mut coeffs = vec![0i32; 1 << (lw + lh)];
         let t0 = Instant::now();
         for _ in 0..iters {
-            for tx in &txs {
+            for (_, tx) in &txs {
                 SimdKernels
                     .forward_transform_2d(tx, black_box(&residual), &mut coeffs)
                     .unwrap();
@@ -542,9 +545,14 @@ fn forward_cached_16_types_microbench() {
         let t1 = Instant::now();
         for _ in 0..iters {
             let mut valid = 0u8;
-            for tx in &txs {
-                tx.forward_cached(black_box(&residual), (&mut slots, &mut valid), &mut coeffs)
-                    .unwrap();
+            for &(row, ref tx) in &txs {
+                tx.forward_cached(
+                    row,
+                    black_box(&residual),
+                    (&mut slots, &mut valid),
+                    &mut coeffs,
+                )
+                .unwrap();
                 black_box(&coeffs);
             }
         }
