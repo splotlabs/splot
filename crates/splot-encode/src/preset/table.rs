@@ -487,6 +487,8 @@ preset_table! {
         screen_detect:         [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Test palette prediction on intra leaves."
         palette:               [false, false, false, false, false, false, false, false, false, false, false],
+        "Test all palette sizes 2..=8 up to 128 distinct values and neighbor PaletteCache-snapped candidates in RD."
+        palette_rdo:           [false, false, false, false, false, false, false, false, false, false, false],
         "Test intra block copy."
         intrabc:               [false, false, false, false, false, false, false, false, false, false, false],
         "Allow local intra block copy in key frames. Requires intrabc."
