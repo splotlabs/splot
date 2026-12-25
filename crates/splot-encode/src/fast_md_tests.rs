@@ -7,6 +7,7 @@
 use crate::encoder_syntax::{CompoundMode, InterPrediction};
 use crate::lookahead::Lookahead;
 use crate::preset::PresetContext;
+use crate::rd::{Bits, Lambda, RdCost};
 use crate::test_support::{
     all_filters_config, assert_same_samples, avm_decode, avm_decoder, decode, encode_base_layer,
     encode_units, moving_frames,
@@ -77,7 +78,8 @@ fn fast_md_zero_matches_default_and_levels_decode_on_all_threads() {
             ("2", 4, true),
             ("2", 4, false),
             ("2", 0, false),
-            ("0,1,2,2", 4, true),
+            ("3", 4, true),
+            ("0,1,2,3", 4, true),
         ] {
             let mut cfg = fast_md_config(bit_depth, chroma, Some(level), fast_part, filters);
             cfg.threads = splot_parallel::ThreadCount::from(1);
@@ -179,7 +181,7 @@ fn avm_decodes_fast_md_frames_like_splot() {
         (PixelFormat::Yuv420, BitDepth::Ten, "420_10b"),
         (PixelFormat::Yuv444, BitDepth::Eight, "444_8b"),
     ] {
-        for (level, filters) in [("1", true), ("2", true), ("2", false), ("0,1,2,2", true)] {
+        for (level, filters) in [("1", true), ("2", true), ("2", false), ("0,1,2,3", true)] {
             let cfg = fast_md_config(bit_depth, chroma, Some(level), 4, filters);
             let frames = moving_frames(&cfg, 6);
             let units = encode_units(&cfg, frames);
@@ -788,6 +790,51 @@ fn fast_md_level2_base_frame_searches_its_second_past_reference() {
     );
 }
 
+/// The trials of level 2 lower the cost of a stream that level 3 codes from
+/// its estimates.
+#[test]
+fn trials_of_level2_lower_the_cost_of_the_stream() {
+    let cost = |level: &str| {
+        let mut cfg = Config::new(192, 128);
+        cfg.preset = Preset::new(8).unwrap();
+        cfg.rate_control = RateControlMode::ConstantQp { qp: 110 };
+        cfg.preset_overrides = vec![("fast_md".to_owned(), level.to_owned())];
+        let frames = noisy_pan(&cfg);
+        let source: Vec<u16> = frames.iter().flat_map(|f| f.samples().concat()).collect();
+        let (units, recons) = encode_base_layer(&cfg, frames);
+        let recon = recons.concat();
+        assert_same_samples(&decode(&units.concat()), &recon, level);
+        let squares = recon
+            .iter()
+            .zip(&source)
+            .map(|(&a, &b)| u16::from(a).abs_diff(b));
+        RdCost {
+            distortion: squares.map(|d| u64::from(d) * u64::from(d)).sum(),
+            rate: Bits::whole(8 * units.concat().len() as u32),
+        }
+        .cost(Lambda::from_qindex(110, BitDepth::Eight).unwrap())
+    };
+    let (tried, estimated) = (cost("1,1,2,2"), cost("1,1,3,3"));
+    assert!(tried < estimated, "{tried} against {estimated}");
+}
+
+/// Nine frames of a texture that moves by two samples a frame, with noise.
+fn noisy_pan(cfg: &Config) -> [SourceFrame; 9] {
+    let mut seed = 1u32;
+    core::array::from_fn(|index| {
+        let pts = index as u64;
+        let texture = crate::lookahead::tests::frame(cfg, pts, 2 * pts as usize, 0);
+        let planes = texture.samples().map(|mut plane| {
+            for sample in &mut plane {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                *sample += (seed >> 16) as u16 % 60;
+            }
+            plane
+        });
+        SourceFrame::new(cfg, pts, planes).unwrap()
+    })
+}
+
 /// New noise in every frame makes the mean of two references a better
 /// prediction than one reference. Preset 10 has `tip` 0 and
 /// `compound_candidates` 1; of these presets only 8 has `opfl`. Level 2 tries
@@ -808,19 +855,7 @@ fn fast_md_level2_codes_tip_second_skip_mode_searched_compounds_and_optical_flow
             DecisionTraceRequest::new(0..9, usize::MAX, usize::MAX)
                 .with_kind(DecisionKind::CommittedBlocks),
         );
-        let mut seed = 1u32;
-        let frames: [SourceFrame; 9] = core::array::from_fn(|index| {
-            let pts = index as u64;
-            let texture = crate::lookahead::tests::frame(&cfg, pts, 2 * pts as usize, 0);
-            let planes = texture.samples().map(|mut plane| {
-                for sample in &mut plane {
-                    seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
-                    *sample += (seed >> 16) as u16 % 60;
-                }
-                plane
-            });
-            SourceFrame::new(&cfg, pts, planes).unwrap()
-        });
+        let frames = noisy_pan(&cfg);
         let (units, recons) = encode_base_layer(&cfg, frames.clone());
         let label = format!("preset {preset}");
         assert_same_samples(&decode(&units.concat()), &recons.concat(), &label);

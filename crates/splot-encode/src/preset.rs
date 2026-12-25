@@ -137,7 +137,7 @@ pub struct PresetParams {
     /// Open-loop motion estimation of the lookahead: the radius of the
     /// quarter-resolution search against the adjacent frame, in quarter
     /// samples; the radius doubles for references two or more frames away.
-    /// With `fast_md` 2, natural frames search at most 2, and the radius of
+    /// From `fast_md` 2, natural frames search at most 2, and the radius of
     /// screen content does not double. So p10 finds a page that moved by up to
     /// 96 luma samples since the reference: 96 for each frame against the
     /// adjacent frame, 12 for each frame across a mini-GOP of 8.
@@ -196,10 +196,10 @@ pub struct PresetParams {
     /// evaluates 4 coarse CDEF candidates with at most 2 strength sets and tied
     /// chroma strength, skips Wiener-NS least-squares fitting, and evaluates at
     /// most 2 GDF candidates and the first CCSO candidate, or neither tool on
-    /// mid frames of `fast_md` 2; `3` uses qindex-default deblocking and one
-    /// CDEF strength of the qindex, always on in base frames of `fast_md` 2 and
-    /// checked against no CDEF in the others, and skips CCSO, restoration and
-    /// GDF on leaf frames and at `fast_md` 2; `4` leaves out CDEF too.
+    /// mid frames from `fast_md` 2; `3` uses qindex-default deblocking and one
+    /// CDEF strength of the qindex, always on in base frames from `fast_md` 2
+    /// and checked against no CDEF in the others, and skips CCSO, restoration
+    /// and GDF on leaf frames and from `fast_md` 2; `4` leaves out CDEF too.
     pub fast_filter_search: Levels<u8>,
     /// Frames per mini-GOP, `1..=32`: `1` codes every frame shown (IPPP);
     /// larger sizes code the last frame first as a hidden alt-ref and the
@@ -277,8 +277,8 @@ pub struct PresetParams {
     /// Compound candidates of an inter leaf that get a full RD trial, best
     /// prediction SATD first; skip-mode candidates are tried besides them.
     /// `0` codes neither compound nor skip-mode blocks. At least `1` in
-    /// every row. `fast_md` 2 has no trial: above `1` it also ranks the
-    /// compounds of searched vectors.
+    /// every row. From `fast_md` 2, above `1` also ranks the compounds of
+    /// searched vectors.
     pub compound_candidates: u8,
     /// References whose pairs the compound search takes, closest first by
     /// the § 7.7 ranking, `1..=7` (`REFS_PER_FRAME`, § 3). `3` in every
@@ -827,7 +827,7 @@ pub struct PresetParams {
     /// Block adaptive weighted prediction (`enable_bawp`; `allow_bawp` in the
     /// inter frames whose brightness differs from their references): the
     /// cheapest single-reference `NEWMV` of a leaf adds its best BAWP scale by
-    /// luma SATD to the RD trials. The single pass of `fast_md` 2 ranks the
+    /// luma SATD to the RD trials. The single pass from `fast_md` 2 ranks the
     /// implicit scale on the best candidate of a leaf in a base frame, if that
     /// has one reference and a large luma SATD: other leaves gain less than the
     /// second prediction costs. On in every row, off at p8-p10 with screen
@@ -861,7 +861,7 @@ pub struct PresetParams {
     /// planes, and its distortion per luma sample is at most
     /// `(level / 64) * lambda`.
     pub skip_early_breakout: Levels<u8>,
-    /// Fast mode decision level per frame kind (`0..=2`; `0` is off). At p1,
+    /// Fast mode decision level per frame kind (`0..=3`; `0` is off). At p1,
     /// key and base frames take the full decision.
     pub fast_md: Levels<u8>,
     /// Psychovisual RD in percent: the trial distortion of a luma block
@@ -2261,12 +2261,12 @@ preset_table! {
                                [    0,     0,     0,     0,     0,     0,     0,     4,     8,     8,     8],
                                [    0,     0,     0,     0,     0,     0,     0,     4,     8,     8,     8],
                                [    0,     0,     0,     0,     0,     0,     0,     4,     8,     8,     8]]),
-        "Fast mode decision level (0 full search, 1 fast cost selection, 2 single-pass direct coding)." [0, 2]
+        "Fast mode decision level (0 full search, 1 fast cost selection, 2 single pass with trials of close inter leaves, 3 single pass)." [0, 3]
         fast_md:               frames([
-                               [    0,     0,     1,     1,     1,     1,     1,     1,     1,     1,     2],
-                               [    0,     0,     1,     1,     1,     1,     1,     1,     1,     2,     2],
-                               [    0,     1,     1,     1,     1,     1,     1,     1,     2,     2,     2],
-                               [    0,     1,     1,     1,     1,     1,     1,     1,     2,     2,     2]]),
+                               [    0,     0,     1,     1,     1,     1,     1,     1,     1,     1,     3],
+                               [    0,     0,     1,     1,     1,     1,     1,     1,     1,     3,     3],
+                               [    0,     1,     1,     1,     1,     1,     1,     1,     2,     3,     3],
+                               [    0,     1,     1,     1,     1,     1,     1,     1,     2,     3,     3]]),
     }
     Threading {
         "Allow parallel searches across rows and frames in a mini-GOP."
@@ -2436,7 +2436,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
                 _ => [1, 1, 1],
             }),
             light_leaf: Levels::all(255),
-            fast_md: Levels::all(if i < 10 { 0 } else { 2 }),
+            fast_md: Levels::all(if i < 10 { 0 } else { 3 }),
             tx_type_depth: Levels::all([3, 3, 3, 3, 3, 2, 2, 2, 2, 1, 1][i]),
             tx_partition_search: Levels::all(false),
             inter_tx_split: if i < 6 { 24 } else { 0 },
