@@ -230,13 +230,11 @@ fn ist(depth: BitDepth, coefficients: &[i32]) {
 
 fn trellis(depth: BitDepth, source: &[u16], prediction: &[u16]) {
     let branches = tcq::Branches {
-        dist: std::array::from_fn(|i| std::array::from_fn(|j| u64::from(source[8 * i + j]))),
-        shared: std::array::from_fn(|i| std::array::from_fn(|j| u32::from(source[8 * j + i]))),
+        levels: std::array::from_fn(|i| (i64::from(source[i]) - i64::from(source[8 + i])) << 16),
         rate: std::array::from_fn(|i| std::array::from_fn(|j| u32::from(prediction[8 * i + j]))),
     };
     let equal = tcq::Branches {
-        dist: [[9; 3]; 2],
-        shared: [[0; 3]; 2],
+        levels: [0; 4],
         rate: std::array::from_fn(|_| [3; TCQ_STATES]),
     };
     for (name, prev, branch) in [
@@ -251,14 +249,13 @@ fn trellis(depth: BitDepth, source: &[u16], prediction: &[u16]) {
         let digest = || {
             fingerprint(
                 prev.iter()
-                    .chain(branch.dist.as_flattened())
+                    .chain(&branch.levels)
                     .flat_map(|x| x.to_le_bytes())
                     .chain(
                         branch
-                            .shared
+                            .rate
                             .as_flattened()
                             .iter()
-                            .chain(branch.rate.as_flattened())
                             .flat_map(|x| x.to_le_bytes()),
                     ),
             )
