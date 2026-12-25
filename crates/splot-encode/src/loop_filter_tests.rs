@@ -688,7 +688,7 @@ fn fast_filter_search_helpers_and_frame_context_match_coder() {
 }
 
 /// `fast_filter_search` level `0` matches the default bitstream identically;
-/// levels `1..=3` strictly reduce filter evaluations, decode bit-identically
+/// levels `1..=4` reduce filter evaluations, decode bit-identically
 /// to encoder recon across 4:2:0 (8/10-bit) and 4:4:4 with all filters
 /// enabled, and produce byte-identical streams on 1, 2, and 8 threads.
 #[test]
@@ -722,8 +722,8 @@ fn fast_filter_search_reduces_trials_decodes_and_is_thread_deterministic() {
         "fast_filter_search=0 must match default identically"
     );
 
-    let mut counts = [counts0; 4];
-    for level in 1u8..=3 {
+    let mut counts = [counts0; 5];
+    for level in 1u8..=4 {
         let level_str = level.to_string();
         let overrides = [
             ("mini_gop_size", "4"),
@@ -745,8 +745,10 @@ fn fast_filter_search_reduces_trials_decodes_and_is_thread_deterministic() {
     assert!(
         counts[0].cdef == counts[1].cdef
             && counts[1].cdef > counts[2].cdef
-            && counts[2].cdef > counts[3].cdef,
-        "CDEF trials should drop at levels 2 and 3: {counts:?}"
+            && counts[2].cdef > counts[3].cdef
+            && counts[3].cdef > 0
+            && counts[4].cdef == 0,
+        "CDEF trials should drop at levels 2, 3 and 4: {counts:?}"
     );
     assert!(
         counts[0].gdf_candidates > counts[1].gdf_candidates
@@ -831,7 +833,7 @@ fn fast_filter_search_reduces_trials_decodes_and_is_thread_deterministic() {
             "444_8b",
         ),
     ] {
-        for level in ["1", "2", "3", "1,1,2,3"] {
+        for level in ["1", "2", "3", "4", "1,1,2,3"] {
             let mut config = Config::new(136, 72);
             config.bit_depth = bit_depth;
             config.chroma = chroma;
@@ -859,6 +861,7 @@ fn fast_filter_search_reduces_trials_decodes_and_is_thread_deterministic() {
                         "1" | "1,1,2,3" => 4,
                         "2" => 2,
                         "3" => 1,
+                        "4" => 0,
                         _ => 8,
                     };
                     assert!(
@@ -891,7 +894,7 @@ fn fast_filter_search_reduces_trials_decodes_and_is_thread_deterministic() {
     }
 }
 
-/// AVM decodes `fast_filter_search` levels 1, 2, 3 and asymmetric `1,1,2,3`
+/// AVM decodes `fast_filter_search` levels 1 to 4 and asymmetric `1,1,2,3`
 /// multi-frame streams identically to splot across 4:2:0 (8/10-bit) and 4:4:4.
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
@@ -919,7 +922,7 @@ fn avm_decodes_fast_filter_search_frames_like_splot() {
             "444_8b",
         ),
     ] {
-        for level in ["1", "2", "3", "1,1,2,3"] {
+        for level in ["1", "2", "3", "4", "1,1,2,3"] {
             let (units, _) = encode_stream_with_counts(
                 (136, 72, bit_depth, chroma, 8, qp),
                 5,
