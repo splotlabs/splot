@@ -95,7 +95,7 @@ pub use fsc::FSC_MAX_LEVEL;
 pub use inter::{
     AMVD_STEPS, EncoderReferences, INTERP_FILTERS, MV_PRECISION_EIGHTH_PEL, SingleMvs,
 };
-pub(crate) use inter::{SharedRecon, recycle};
+pub(crate) use inter::{SettledFrame, SharedRecon, recycle, share_settled};
 pub use intra::{Dip, IntraModes, Mrl};
 pub(crate) use intrabc::coded_difference;
 pub use intrabc::{IntrabcModes, IntrabcVectors};

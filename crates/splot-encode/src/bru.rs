@@ -577,7 +577,7 @@ pub(crate) fn code_bru_inactive_frame(
         frame_type: plan.frame_type,
         display_index: plan.display_index,
         reference: None,
-        next: None,
+        settled: None,
         tip_output: None,
         bru_inactive: Some((core, (plan.mlayer, plan.tlayer))),
         bru_source: None,
