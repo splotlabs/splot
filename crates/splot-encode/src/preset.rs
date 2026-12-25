@@ -817,11 +817,11 @@ pub struct PresetParams {
     /// weight; the `tip = 2` weight search is skipped. On at p0-p7.
     pub tip_refinemv: bool,
     /// Warped motion (`seq_enabled_motion_modes` `LOCALWARP`, `DELTAWARP`,
-    /// `EXTENDWARP`), `0..=2`: inter frames code `allow_warpmv_mode`, at `1`
-    /// with `global_motion` where the content turns or zooms, at `2` in a
-    /// layer that picks warp. A leaf gives this many warp models of its best
-    /// translational reference an RD trial when their luma SATD plus rate
-    /// beats its `NEWMV`. `2` at p0, `1` at p1-p7, `0` from p8.
+    /// `EXTENDWARP`), `0..=3`: inter frames code `allow_warpmv_mode`, at `1`
+    /// with `global_motion` where content turns/zooms, at `2..=3` by layer
+    /// gate. Each leaf trials up to `warp.min(2)` models beating its `NEWMV`;
+    /// `3` adds multi-step and high-precision `DELTAWARP` (§ 5.20.7.7).
+    /// `2` at p0, `1` at p1-p7, `0` from p8.
     pub warp: u8,
     /// Global motion (`enable_global_motion`), `0..=2`: inter frames code
     /// `use_global_motion` with the models the lookahead estimates; `2`
