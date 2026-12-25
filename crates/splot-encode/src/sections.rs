@@ -5,19 +5,23 @@
 //!
 //! No frame reads a frame before its closed-loop key frame, so a section, from
 //! one key frame to the next, codes with a frame coder of its own. The encoder
-//! plans all frames in order and puts the waves in queues instead of coding
-//! them; the packets come out in order.
+//! plans all frames in order and puts the sections on a [`Board`]. The free
+//! threads of the pool code their waves while the encoder plans the next
+//! sections; the packets come out in order.
 //!
 //! One result crosses a key frame: the [`WarpGate`] of `warp = 2`. A section
 //! codes from an estimate of it. Where the exact gate decides otherwise, the
 //! section codes again from that wave; every coded wave stays, because the
 //! gate can lead back to it.
 
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-use splot_parallel::WorkerPool;
+use splot_parallel::{AbortOnUnwind, Background, WorkerPool};
 
 use super::{Encoder, FrameCoder, MiniGop, frame_stats};
+use crate::cancel::CancelToken;
 use crate::coded_state::{CodedState, PastFrames};
 use crate::config::{Config, RateControlMode};
 use crate::error::{Error, Result};
@@ -54,9 +58,9 @@ pub(super) fn limit(config: &Config, params: &PresetParams, custom_rate_control:
 }
 
 /// The planned frames from one closed-loop key frame to the next.
-pub(super) struct Section {
+struct Section {
     coder: IntraFrameCoder,
-    waves: Vec<PlannedWave>,
+    waves: Vec<Arc<PlannedWave>>,
 }
 
 /// The steps that code at the same time, and what their frames read.
@@ -159,9 +163,9 @@ impl PlannedWave {
 }
 
 /// The coding of one section.
-struct Track<'a> {
-    waves: &'a [PlannedWave],
-    /// `None` while a worker codes a wave with it.
+struct Track {
+    waves: Vec<Arc<PlannedWave>>,
+    /// `None` while a thread codes a wave with it, and when no wave needs it.
     coder: Option<IntraFrameCoder>,
     /// The last wave that `coder` coded.
     at: Option<usize>,
@@ -171,12 +175,12 @@ struct Track<'a> {
     reached: usize,
 }
 
-impl Track<'_> {
+impl Track {
     /// The coded waves that `gate`, the gate before the section, leads to.
     /// `gate` becomes the gate after them.
     fn follow(&self, gated: bool, gate: &mut WarpGate) -> Vec<usize> {
         let mut path = Vec::with_capacity(self.waves.len());
-        for wave in self.waves {
+        for wave in &self.waves {
             let allowed = if gated {
                 wave.allowed(gate)
             } else {
@@ -218,65 +222,75 @@ impl Track<'_> {
     }
 }
 
-/// A wave to code: the index of its track, the coded waves before it, and a
+/// A wave to code: the number of its section, the coded waves before it, and a
 /// coder in the state after them.
-struct Task<'a> {
-    track: usize,
+struct Task {
+    section: usize,
     parent: Option<usize>,
     /// The number of waves before `wave`.
     position: usize,
-    wave: &'a PlannedWave,
+    wave: Arc<PlannedWave>,
     coder: IntraFrameCoder,
 }
 
-/// What the workers share.
-struct Board<'a> {
-    tracks: Vec<Track<'a>>,
+/// The planned sections whose packets are not out.
+#[derive(Default)]
+struct Board {
+    tracks: VecDeque<Track>,
+    /// The number of the first of `tracks`.
+    first: usize,
+    /// Whether the coded blocks of a wave decide on the tools of later ones.
     gated: bool,
-    /// The gate before the first section.
+    /// The gate before the first of `tracks`.
     gate: WarpGate,
-    /// The frames coded before the first section.
+    /// The frames whose packets are out.
     frames: u64,
     /// The number of threads that code a wave.
     running: usize,
+    /// The first error, after which no thread starts a wave.
+    error: Option<Error>,
     failed: bool,
 }
 
-impl<'a> Board<'a> {
+impl Board {
     /// The next wave to code: of the first section that is not done, whose gate
     /// is exact; else of a section that codes for the first time; else of one
     /// that an estimate of its gate sends to other decisions.
-    fn next(&mut self) -> Result<Option<Task<'a>>> {
+    fn next(&mut self) -> Result<Option<Task>> {
+        if self.failed {
+            return Ok(None);
+        }
         let mut gate = self.gate.clone();
         let mut exact = true;
-        let mut best: Option<(u8, usize, Vec<usize>, &PlannedWave, WarpGate)> = None;
-        let last = self.tracks.len() - 1;
+        let mut best: Option<(u8, usize, Vec<usize>, WarpGate)> = None;
+        let count = self.tracks.len();
         for (index, track) in self.tracks.iter_mut().enumerate() {
             let path = track.follow(self.gated, &mut gate);
             if exact {
                 track.settle(&path);
             }
-            let Some(wave) = track.waves.get(path.len()) else {
-                if exact && index < last {
+            if path.len() == track.waves.len() {
+                if exact && index + 1 < count {
                     track.coder = None;
                 }
                 continue;
-            };
+            }
             let rank = match (exact, path.len() == track.coded.len()) {
                 (true, _) => 0,
                 (_, true) => 1,
                 (_, false) => 2,
             };
             if track.coder.is_some() && best.as_ref().is_none_or(|&(other, ..)| rank < other) {
-                best = Some((rank, index, path, wave, gate.clone()));
+                best = Some((rank, index, path, gate.clone()));
             }
             exact = !self.gated;
         }
-        let Some((_, index, path, wave, gate)) = best else {
+        let Some((_, index, path, gate)) = best else {
             return Ok(None);
         };
         let parent = path.last().copied();
         let track = &mut self.tracks[index];
+        let wave = Arc::clone(&track.waves[path.len()]);
         let mut coder = track.resume(parent)?;
         coder.past.warp_gate = gate;
         if path.len() < track.reached {
@@ -285,7 +299,7 @@ impl<'a> Board<'a> {
                 .for_each(|_| coder.progress.rewind_frame(self.frames));
         }
         Ok(Some(Task {
-            track: index,
+            section: self.first + index,
             parent,
             position: path.len(),
             wave,
@@ -293,9 +307,13 @@ impl<'a> Board<'a> {
         }))
     }
 
-    /// Takes back the coder of `task` and the wave that it coded.
-    fn finish(&mut self, task: Task<'_>, coded: CodedWave) {
-        let track = &mut self.tracks[task.track];
+    /// Takes back the coder of `task` and the wave that it coded, unless the
+    /// packets of the section are out without them.
+    fn finish(&mut self, task: Task, coded: CodedWave) {
+        let index = task.section.checked_sub(self.first);
+        let Some(track) = index.and_then(|index| self.tracks.get_mut(index)) else {
+            return;
+        };
         track.reached = track.reached.max(task.position + 1);
         track.at = Some(track.coded.len());
         track.coder = Some(task.coder);
@@ -304,80 +322,175 @@ impl<'a> Board<'a> {
             ..coded
         });
     }
-}
 
-/// A thread of [`Board::running`], until it drops, also in a panic.
-struct Running<'a, 'b>(&'a Mutex<Board<'b>>, &'a Condvar);
-
-impl Drop for Running<'_, '_> {
-    fn drop(&mut self) {
-        lock(self.0).running -= 1;
-        self.1.notify_all();
+    /// Takes the first section when it is done, and the coded waves that its
+    /// gate leads to. The last section keeps its coder.
+    fn pop(&mut self) -> Option<(Track, Vec<usize>)> {
+        let track = self.tracks.front()?;
+        let mut gate = self.gate.clone();
+        let path = track.follow(self.gated, &mut gate);
+        if path.len() < track.waves.len() || (self.tracks.len() == 1 && track.coder.is_none()) {
+            return None;
+        }
+        self.gate = gate;
+        self.first += 1;
+        Some((self.tracks.pop_front()?, path))
     }
-}
 
-/// Codes waves of `board` until no wave is left for this worker.
-///
-/// The jobs of a wave are urgent, so a thread that waits for one of them takes
-/// no other item. Without that it could start this function and wait here for
-/// a wave of which it holds a part.
-fn work(board: &Mutex<Board<'_>>, changed: &Condvar) -> Result<()> {
-    loop {
-        let mut shared = lock(board);
-        let mut task = loop {
-            if shared.failed {
-                return Ok(());
-            }
-            if let Some(task) = shared.next()? {
-                break task;
-            }
-            if !shared.gated || shared.running == 0 {
-                return Ok(());
-            }
-            shared = changed.wait(shared).unwrap_or_else(PoisonError::into_inner);
-        };
-        shared.running += 1;
-        drop(shared);
-        let _running = Running(board, changed);
-        let coded = WorkerPool::urgent(true, || task.wave.code(&mut task.coder));
-        let mut shared = lock(board);
-        match coded {
-            Ok(coded) => shared.finish(task, coded),
-            Err(error) => {
-                shared.failed = true;
-                return Err(error);
-            }
+    fn fail(&mut self, error: Error) {
+        if !self.failed {
+            (self.failed, self.error) = (true, Some(error));
         }
     }
 }
 
-fn lock<'a, 'b>(board: &'a Mutex<Board<'b>>) -> MutexGuard<'a, Board<'b>> {
-    board.lock().unwrap_or_else(PoisonError::into_inner)
+/// What the encoder and the threads of its pool share.
+#[derive(Default)]
+pub(super) struct Shared {
+    board: Mutex<Board>,
+    /// A thread changed `board`.
+    changed: Condvar,
+    /// No wave can start until `board` changes.
+    idle: AtomicBool,
+}
+
+impl Shared {
+    fn board(&self) -> MutexGuard<'_, Board> {
+        self.board.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn wait<'a>(&self, board: MutexGuard<'a, Board>) -> MutexGuard<'a, Board> {
+        let board = self.changed.wait(board);
+        board.unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The background work of the pool: codes the next wave.
+    pub(super) fn background(self: &Arc<Self>) -> Background {
+        let shared = Arc::clone(self);
+        Arc::new(move || !shared.idle.load(Ordering::Acquire) && shared.code_wave())
+    }
+
+    fn code_wave(&self) -> bool {
+        let _abort = AbortOnUnwind;
+        let mut board = self.board();
+        let mut task = match board.next() {
+            Ok(Some(task)) => task,
+            none => {
+                self.idle.store(true, Ordering::Release);
+                if let Err(error) = none {
+                    board.fail(error);
+                    self.changed.notify_all();
+                }
+                return false;
+            }
+        };
+        board.running += 1;
+        drop(board);
+        if let Some(pool) = task.coder.pool() {
+            pool.wake_background();
+        }
+        let coded = task.wave.code(&mut task.coder);
+        let mut board = self.board();
+        match coded {
+            Ok(coded) => board.finish(task, coded),
+            Err(error) => {
+                drop(task);
+                board.fail(error);
+            }
+        }
+        board.running -= 1;
+        self.idle.store(false, Ordering::Release);
+        self.changed.notify_all();
+        true
+    }
+}
+
+/// The key-frame sections of an [`Encoder`].
+pub(super) struct Sections {
+    /// The most sections that wait or code; see [`limit`].
+    limit: usize,
+    /// The section whose waves the encoder plans.
+    open: Option<Section>,
+    pub(super) shared: Arc<Shared>,
+    /// Stops the coders of the sections.
+    cancel: CancelToken,
+    /// Each coder holds the pool too, but its last owner must not be one of
+    /// its threads.
+    pool: Option<WorkerPool>,
+}
+
+impl Sections {
+    pub(super) fn new(limit: usize, cancel: &CancelToken, pool: Option<WorkerPool>) -> Self {
+        Self {
+            limit,
+            open: None,
+            shared: Arc::default(),
+            cancel: cancel.child(),
+            pool,
+        }
+    }
+
+    /// The most frames that wait here, with a key frame every `keyint` frames.
+    pub(super) fn delay(&self, keyint: u64) -> u64 {
+        if self.limit > 1 {
+            self.limit as u64 * keyint
+        } else {
+            0
+        }
+    }
+
+    /// The number of sections that wait or code.
+    pub(super) fn len(&self) -> usize {
+        self.shared.board().tracks.len() + usize::from(self.open.is_some())
+    }
+
+    pub(super) fn is_full(&self) -> bool {
+        self.limit > 1 && self.len() >= self.limit
+    }
+}
+
+/// Stops the threads that code a wave, which is then of no section.
+impl Drop for Sections {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        let mut board = self.shared.board();
+        let tracks = core::mem::take(&mut board.tracks);
+        while board.running > 0 {
+            board = self.shared.wait(board);
+        }
+        drop(board);
+        drop(tracks);
+    }
 }
 
 impl Encoder {
-    /// Puts the next wave of `mini_gop` in the queue of its section; `false`
-    /// when the wave codes now.
+    /// Puts the next wave of `mini_gop` in its section; `false` when the wave
+    /// codes now.
     pub(super) fn queue_wave(&mut self, mini_gop: &mut MiniGop) -> Result<bool> {
-        if self.row.sections == 1 {
+        if self.row.sections.limit == 1 {
             return Ok(false);
         }
         if self.trace.is_some() {
-            self.code_sections()?;
+            self.output_sections(0)?;
             return Ok(false);
         }
         let wave = gop::next_wave(mini_gop.steps_left(), self.row.overlap);
         if let Some(GopStep::Code(key)) = wave.first()
             && key.frame_type == FrameType::Key
-            && let Some(coder) = self.coder.as_intra()
         {
+            self.close_section()?;
             let config = self.resized.as_ref().unwrap_or(&self.config);
-            self.sections.push(Section {
-                coder: coder.start_section(config, key)?,
-                waves: Vec::new(),
-            });
+            if let Some(coder) = self.coder.as_intra() {
+                let mut coder = coder.start_section(config, key)?;
+                coder.cancel = self.row.sections.cancel.clone();
+                self.row.sections.open = Some(Section {
+                    coder,
+                    waves: Vec::new(),
+                });
+            }
         }
-        if self.sections.is_empty() {
+        if self.row.sections.open.is_none() {
+            self.output_sections(0)?;
             return Ok(false);
         }
         let steps = wave.to_vec();
@@ -411,53 +524,66 @@ impl Encoder {
             window: window.clone(),
             frames,
         };
-        self.sections
-            .last_mut()
-            .ok_or_else(missing)?
-            .waves
-            .push(wave);
+        let open = self.row.sections.open.as_mut();
+        open.ok_or_else(missing)?.waves.push(Arc::new(wave));
         Ok(true)
     }
 
-    /// Codes the sections in the queue into ready packets.
-    pub(super) fn code_sections(&mut self) -> Result<()> {
-        let sections = core::mem::take(&mut self.sections);
-        if sections.is_empty() {
+    /// Lets the threads of the pool code the section in planning.
+    pub(super) fn close_section(&mut self) -> Result<()> {
+        let Some(section) = self.row.sections.open.take() else {
             return Ok(());
-        }
+        };
         let coder = self.coder.as_intra().ok_or_else(missing)?;
-        let pool = coder.pool().ok_or_else(missing)?;
-        let (gated, mut gate) = (coder.gates_warp(), coder.past.warp_gate.clone());
-        let (waves, coders): (Vec<_>, Vec<_>) = sections
-            .into_iter()
-            .map(|section| (section.waves, section.coder))
-            .unzip();
-        let tracks = waves.iter().zip(coders).map(|(waves, coder)| Track {
-            waves,
-            coder: Some(coder),
+        let shared = &self.row.sections.shared;
+        let mut board = shared.board();
+        board.gated = coder.gates_warp();
+        if board.tracks.is_empty() {
+            board.gate = coder.past.warp_gate.clone();
+            board.frames = self.frames_coded;
+        }
+        board.tracks.push_back(Track {
+            waves: section.waves,
+            coder: Some(section.coder),
             at: None,
             coded: Vec::new(),
             reached: 0,
         });
-        let board = Mutex::new(Board {
-            tracks: tracks.collect(),
-            gated,
-            gate: gate.clone(),
-            frames: self.frames_coded,
-            running: 0,
-            failed: false,
-        });
-        let changed = Condvar::new();
-        let workers = pool.threads().get().min(waves.len());
-        WorkerPool::ordinary(|| pool.try_map_range(workers, |_| work(&board, &changed)))?;
-        let board = board.into_inner().unwrap_or_else(PoisonError::into_inner);
-        let mut end = None;
-        for mut track in board.tracks {
-            let path = track.follow(gated, &mut gate);
-            if track.coder.is_some() {
-                end = Some(track.resume(path.last().copied())?);
-            }
-            for (wave, index) in track.waves.iter().zip(path) {
+        shared.idle.store(false, Ordering::Release);
+        drop(board);
+        let pool = self.row.sections.pool.as_ref();
+        pool.ok_or_else(missing)?.wake_background();
+        Ok(())
+    }
+
+    /// Makes the packets of the first sections that are done, and waits until
+    /// at most `left` sections wait or code.
+    pub(super) fn output_sections(&mut self, left: usize) -> Result<()> {
+        if self.row.sections.limit == 1 {
+            return Ok(());
+        }
+        if left < self.row.sections.limit {
+            self.close_section()?;
+        }
+        loop {
+            let shared = &self.row.sections.shared;
+            let mut board = shared.board();
+            let (mut track, path) = loop {
+                if let Some(error) = board.error.take() {
+                    return Err(error);
+                }
+                if let Some(done) = board.pop() {
+                    break done;
+                }
+                if board.tracks.len() <= left {
+                    return Ok(());
+                }
+                board = shared.wait(board);
+            };
+            let last = board.tracks.is_empty() && self.row.sections.open.is_none();
+            let gate = board.gate.clone();
+            drop(board);
+            for (wave, &index) in track.waves.iter().zip(&path) {
                 let units = core::mem::take(&mut track.coded[index].units);
                 for (step, (unit, stats)) in wave.steps.iter().zip(units) {
                     match (step, stats) {
@@ -477,12 +603,14 @@ impl Encoder {
                     }
                 }
             }
+            let coder = self.coder.as_intra().ok_or_else(missing)?;
+            if last {
+                let end = track.resume(path.last().copied())?;
+                (coder.state, coder.past) = (end.state, end.past);
+                self.progress.set_frames(self.frames_coded);
+            }
+            coder.past.warp_gate = gate;
+            self.row.sections.shared.board().frames = self.frames_coded;
         }
-        let end = end.ok_or_else(missing)?;
-        let coder = self.coder.as_intra().ok_or_else(missing)?;
-        (coder.state, coder.past) = (end.state, end.past);
-        coder.past.warp_gate = gate;
-        self.progress.set_frames(self.frames_coded);
-        Ok(())
     }
 }

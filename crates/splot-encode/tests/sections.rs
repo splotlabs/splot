@@ -7,6 +7,7 @@
 
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use splot_encode::trace::{DecisionTrace, DecisionTraceRequest};
 use splot_encode::{
@@ -19,6 +20,13 @@ const CUT: u64 = 11;
 const SEQUENCE: u64 = 23;
 /// The frame for which the input requests a key frame.
 const REQUEST: u64 = 19;
+/// Preset overrides with which a section is planned after a few more frames.
+const SHORT: [(&str, &str); 4] = [
+    ("bitrate_mini_gop_size", "1"),
+    ("lookahead_frames", "4"),
+    ("mini_gop_size", "2"),
+    ("tpl_pyramid", "0"),
+];
 
 fn config(preset: u8, overrides: &[(&str, &str)]) -> Config {
     let mut config = Config::new(128, 128);
@@ -142,12 +150,7 @@ fn sections_do_not_change_the_packets() {
 /// The capture starts while frames wait in sections.
 #[test]
 fn a_decision_trace_continues_in_order() {
-    let short = [
-        ("lookahead_frames", "4"),
-        ("mini_gop_size", "2"),
-        ("tpl_pyramid", "0"),
-    ];
-    let mut config = config(8, &short);
+    let mut config = config(8, &SHORT);
     let expected = encode(&config, Some(13));
     let trace = expected.2.as_ref().unwrap();
     assert!(!trace.events.is_empty() && trace.dropped_events == 0);
@@ -155,16 +158,26 @@ fn a_decision_trace_continues_in_order() {
     assert!(encode(&config, Some(13)) == expected, "4 sections");
 }
 
+/// A drop stops the threads that code a wave as a cancel does, but it does not
+/// cancel the token of the caller.
 #[test]
-fn a_cancelled_encoder_stops_its_sections() {
-    let mut config = config(10, &[]);
-    config.sections = NonZeroU32::new(9).unwrap();
-    let mut encoder = Encoder::new(config.clone()).unwrap();
-    let cancel: CancelToken = encoder.cancel_token();
-    for index in 0..FRAMES {
-        encoder.send_frame(source(&config, index)).unwrap();
-        assert!(encoder.receive_packet().unwrap().is_none());
+fn a_cancelled_or_dropped_encoder_stops_its_sections() {
+    for cancelled in [true, false] {
+        let mut config = config(0, &SHORT);
+        config.sections = NonZeroU32::new(9).unwrap();
+        let mut encoder = Encoder::new(config.clone()).unwrap();
+        let cancel: CancelToken = encoder.cancel_token();
+        for index in 0..FRAMES {
+            encoder.send_frame(source(&config, index)).unwrap();
+            assert!(encoder.receive_packet().unwrap().is_none());
+        }
+        if cancelled {
+            cancel.cancel();
+            assert!(matches!(encoder.receive_packet(), Err(Error::Cancelled)));
+        }
+        let start = Instant::now();
+        drop(encoder);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(cancel.is_cancelled(), cancelled);
     }
-    cancel.cancel();
-    assert!(matches!(encoder.receive_packet(), Err(Error::Cancelled)));
 }
