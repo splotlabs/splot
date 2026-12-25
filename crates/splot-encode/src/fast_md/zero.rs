@@ -5,11 +5,7 @@
 
 use crate::encoder_syntax::{IntraTileSyntax, TransformBlock, tx_log2};
 use crate::preset::{PresetContext, PresetParams};
-use crate::rd::{Bits, Lambda};
-
-/// The `eob` of a coded block and, when known, the rate of its coefficient
-/// syntax without the transform type.
-pub(crate) type KnownEnd = (usize, Option<Bits>);
+use crate::rd::Lambda;
 
 /// The quantization state of the fast path (`fast_md >= 2`).
 #[derive(Default)]
@@ -19,8 +15,7 @@ pub(crate) struct FastZeroCache {
     non_ref: bool,
     luma_lambda_q16: u64,
     chroma_lambda_q16: u64,
-    /// The end of the last block, when known.
-    last_end: Option<KnownEnd>,
+    last_eob: Option<usize>,
 }
 
 impl FastZeroCache {
@@ -66,12 +61,12 @@ impl FastZeroCache {
             && !preset.inter_ist
     }
 
-    pub(crate) const fn set_last_end(&mut self, end: Option<KnownEnd>) {
-        self.last_end = end;
+    pub(crate) const fn set_last_eob(&mut self, eob: Option<usize>) {
+        self.last_eob = eob;
     }
 
-    pub(crate) const fn take_last_end(&mut self) -> Option<KnownEnd> {
-        self.last_end.take()
+    pub(crate) const fn take_last_eob(&mut self) -> Option<usize> {
+        self.last_eob.take()
     }
 
     pub(crate) const fn is_screen(&self) -> bool {
@@ -141,7 +136,7 @@ impl FastZeroCache {
         }
         if eob == 0 {
             levels.clear();
-            self.last_end = Some((0, None));
+            self.last_eob = Some(0);
             return;
         }
         let tail_mult = if self.non_ref { 14 } else { 8 };
@@ -176,7 +171,7 @@ impl FastZeroCache {
         while new_eob > 0 && levels[usize::from(scan[new_eob - 1])] == 0 {
             new_eob -= 1;
         }
-        self.last_end = Some((new_eob, None));
+        self.last_eob = Some(new_eob);
         if new_eob > 32 {
             return;
         }
@@ -200,7 +195,7 @@ impl FastZeroCache {
         }
         if nnz == 0 {
             levels.clear();
-            self.last_end = Some((0, None));
+            self.last_eob = Some(0);
             return;
         }
         let pos_bits = if last_nz > 0 {
@@ -213,7 +208,7 @@ impl FastZeroCache {
         let sample_gain_num = (sum_gain_q0.max(0) as u64).saturating_mul(dq_sq);
         if (sample_gain_num << 10) <= rate_sse_q16 {
             levels.clear();
-            self.last_end = Some((0, None));
+            self.last_eob = Some(0);
         }
     }
 }

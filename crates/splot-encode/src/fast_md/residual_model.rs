@@ -209,10 +209,10 @@ impl SourceResidualCoder<'_> {
         &mut self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
-        (levels, end): (&[i32], Option<KnownEnd>),
+        (levels, eob): (&[i32], Option<usize>),
         limit: u128,
     ) -> core::result::Result<Option<u128>, TileWriterError> {
-        let eob = known_eob(tx, levels, end.map(|(eob, _)| eob))?;
+        let eob = known_eob(tx, levels, eob)?;
         if !tx_choice::codes_type(syntax, tx, eob)? {
             return Ok(None);
         }
@@ -233,7 +233,7 @@ impl SourceResidualCoder<'_> {
                 Some(eob),
             )
         };
-        cost.rate = match end.and_then(|(_, untyped)| untyped) {
+        cost.rate = match self.rdoq_rate {
             Some(untyped) => {
                 debug_assert_eq!(walked()?, typed_rate(syntax, tx, eob, untyped)?);
                 typed_rate(syntax, tx, eob, untyped)?

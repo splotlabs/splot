@@ -38,7 +38,6 @@ use crate::config::{Config, TileLayout};
 use crate::encoder::{CodedFrame, FrameCoder};
 pub(crate) use crate::error::coding;
 use crate::error::{Error, Result};
-use crate::fast_md::KnownEnd;
 use crate::frame::{SourceFrame, by_depth};
 use crate::gop::{self, GopFrame, TipFrameChoice};
 use crate::grain;
@@ -1573,6 +1572,8 @@ pub(crate) struct SourceResidualCoder<'a> {
     levels_buf: Vec<i32>,
     /// The buffer of a type that lost its search, for the levels of the next type.
     lost_levels: Vec<i32>,
+    /// The rate without the type of the block quantized last, when RDOQ finds it.
+    pub(crate) rdoq_rate: Option<Bits>,
     /// The U and V coefficients of a CCTX trial.
     pub(crate) pair: [Vec<i32>; 2],
     /// The row costs and the trellis buffers reused across blocks.
@@ -1627,6 +1628,7 @@ impl<'a> SourceResidualCoder<'a> {
             block: None,
             levels_buf: vec![0; 2048],
             lost_levels: Vec::new(),
+            rdoq_rate: None,
             pair: Default::default(),
             rates: Default::default(),
             types: None,
@@ -1670,7 +1672,7 @@ impl ResidualCoder for SourceResidualCoder<'_> {
     }
 
     fn take_last_eob(&mut self) -> Option<usize> {
-        self.fast_zero_cache.take_last_end().map(|(eob, _)| eob)
+        self.fast_zero_cache.take_last_eob()
     }
 
     fn palette_map(
@@ -1735,7 +1737,7 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         self.start_block(syntax, tx)?;
         let scalar = self.scalar;
         self.scalar |= plan.scalar_types;
-        let mut dct_cached: Option<(TransformDecision, Option<KnownEnd>)> = None;
+        let mut dct_cached = None;
         if plan.can_eob_skip() {
             let dct_tx = TransformBlock {
                 tx_type: TxType::DctDct,
@@ -1744,7 +1746,7 @@ impl ResidualCoder for SourceResidualCoder<'_> {
             #[cfg(test)]
             tx_choice::record_tx_evals(1);
             let decision = self.code_type(syntax, &dct_tx)?;
-            let dct_end = self.fast_zero_cache.take_last_end();
+            let dct_eob = self.fast_zero_cache.take_last_eob();
             if tx_choice::tx_eob_skip_accepts(plan.eob_skip, eob(&dct_tx, &decision.levels)?) {
                 #[cfg(test)]
                 tx_choice::record_eob_skip();
@@ -1752,12 +1754,12 @@ impl ResidualCoder for SourceResidualCoder<'_> {
                 if plan.scalar_types {
                     return self.code_type(syntax, &dct_tx);
                 }
-                self.fast_zero_cache.set_last_end(dct_end);
+                self.fast_zero_cache.set_last_eob(dct_eob);
                 return Ok(decision);
             }
-            dct_cached = Some((decision, dct_end));
+            dct_cached = Some((decision, dct_eob, self.rdoq_rate));
         }
-        let mut best: Option<(u128, TransformDecision, Option<KnownEnd>)> = None;
+        let mut best: Option<(u128, TransformDecision, Option<usize>)> = None;
         let ranked;
         let order = if plan.keep < plan.offered.len() {
             ranked = self.model_order(syntax, tx, plan.offered, plan.keep)?;
@@ -1772,31 +1774,32 @@ impl ResidualCoder for SourceResidualCoder<'_> {
                 break;
             }
             let tx = TransformBlock { tx_type, ..*tx };
-            let (decision, cand_end) = if tx_type == TxType::DctDct
-                && let Some(cached) = dct_cached.take()
+            let (decision, cand_eob) = if tx_type == TxType::DctDct
+                && let Some((decision, eob, rate)) = dct_cached.take()
             {
-                cached
+                self.rdoq_rate = rate;
+                (decision, eob)
             } else {
                 #[cfg(test)]
                 tx_choice::record_tx_evals(1);
                 let d = self.code_type(syntax, &tx)?;
-                (d, self.fast_zero_cache.take_last_end())
+                (d, self.fast_zero_cache.take_last_eob())
             };
             let ist = plan.ist_sets > 0
-                && known_eob(&tx, &decision.levels, cand_end.map(|(eob, _)| eob))? > 1
+                && known_eob(&tx, &decision.levels, cand_eob)? > 1
                 && syntax.ist_coded(&tx, plan.ist_probe)?;
             if plan.offered.len() == 1 && !ist {
                 self.scalar = scalar;
                 if plan.scalar_types {
                     return self.code_type(syntax, &tx);
                 }
-                self.fast_zero_cache.set_last_end(cand_end);
+                self.fast_zero_cache.set_last_eob(cand_eob);
                 return Ok(decision);
             }
             let mut consider = |coder: &mut Self,
                                 syntax: &mut IntraTileSyntax,
                                 decision: TransformDecision,
-                                cand_end: Option<KnownEnd>| {
+                                cand_eob: Option<usize>| {
                 let coded = TransformBlock {
                     ist: decision.ist,
                     ..tx
@@ -1804,13 +1807,13 @@ impl ResidualCoder for SourceResidualCoder<'_> {
                 #[cfg(test)]
                 exact.extend(
                     coder
-                        .luma_cost(syntax, &coded, (&decision.levels, cand_end), u128::MAX)?
+                        .luma_cost(syntax, &coded, (&decision.levels, cand_eob), u128::MAX)?
                         .map(|cost| (tx_type, cost)),
                 );
                 let limit = best.as_ref().map_or(u128::MAX, |&(cost, ..)| cost);
                 let lost =
-                    match coder.luma_cost(syntax, &coded, (&decision.levels, cand_end), limit)? {
-                        Some(cost) => best.replace((cost, decision, cand_end)).map(|(_, d, _)| d),
+                    match coder.luma_cost(syntax, &coded, (&decision.levels, cand_eob), limit)? {
+                        Some(cost) => best.replace((cost, decision, cand_eob)).map(|(_, d, _)| d),
                         None => Some(decision),
                     };
                 if let Some(lost) = lost {
@@ -1818,24 +1821,24 @@ impl ResidualCoder for SourceResidualCoder<'_> {
                 }
                 Ok::<_, TileWriterError>(())
             };
-            consider(self, syntax, decision, cand_end)?;
+            consider(self, syntax, decision, cand_eob)?;
             if ist && plan.ist_rd {
                 for &ist in &*tx_choice::ist_kernels(syntax, &tx, plan.ist_sets)? {
                     let d = self.code_type(syntax, &TransformBlock { ist, ..tx })?;
-                    let cand_end = self.fast_zero_cache.take_last_end();
-                    consider(self, syntax, d, cand_end)?;
+                    let cand_eob = self.fast_zero_cache.take_last_eob();
+                    consider(self, syntax, d, cand_eob)?;
                 }
             } else if ist {
                 let ist = self.ist_choice(syntax, &tx, plan.ist_sets)?;
                 if ist != Ist::OFF {
                     let d = self.code_type(syntax, &TransformBlock { ist, ..tx })?;
-                    let cand_end = self.fast_zero_cache.take_last_end();
-                    consider(self, syntax, d, cand_end)?;
+                    let cand_eob = self.fast_zero_cache.take_last_eob();
+                    consider(self, syntax, d, cand_eob)?;
                 }
             }
         }
         self.scalar = scalar;
-        let (_, decision, winner_end) =
+        let (_, decision, winner_eob) =
             best.ok_or(TileWriterError::Shape("no luma transform type"))?;
         let chosen = TransformBlock {
             tx_type: decision.tx_type,
@@ -1875,7 +1878,7 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         if plan.scalar_types {
             return self.code_type(syntax, &chosen);
         }
-        self.fast_zero_cache.set_last_end(winner_end);
+        self.fast_zero_cache.set_last_eob(winner_eob);
         Ok(decision)
     }
 
@@ -2015,8 +2018,8 @@ impl SourceResidualCoder<'_> {
                     .map_err(kernel)?;
                 coeffs = out;
             }
-            let end = self.levels_into(syntax, tx, (params, forward), coeffs, dequant, out)?;
-            self.fast_zero_cache.set_last_end(end);
+            let eob = self.levels_into(syntax, tx, (params, forward), coeffs, dequant, out)?;
+            self.fast_zero_cache.set_last_eob(eob);
             self.fast_zero_cache.drop_sparse_inter(
                 syntax,
                 tx,
@@ -2145,7 +2148,7 @@ impl SourceResidualCoder<'_> {
         coeffs: &[i32],
         dequant: &mut Vec<i32>,
         out: &mut Vec<i32>,
-    ) -> core::result::Result<Option<KnownEnd>, TileWriterError> {
+    ) -> core::result::Result<Option<usize>, TileWriterError> {
         if !self.lossless {
             return self.quantize_into(syntax, tx, blocks, coeffs, dequant, out);
         }
@@ -2163,7 +2166,7 @@ impl SourceResidualCoder<'_> {
         coeffs: &[i32],
         dequant: &mut Vec<i32>,
         out: &mut Vec<i32>,
-    ) -> core::result::Result<Option<KnownEnd>, TileWriterError> {
+    ) -> core::result::Result<Option<usize>, TileWriterError> {
         let len = coeffs.len();
         if dequant.len() < len {
             dequant.resize(len, 0);
@@ -2196,7 +2199,8 @@ impl SourceResidualCoder<'_> {
         }
         let dst = &mut levels[..len];
         let (rows, trellis) = &mut self.rates;
-        let (span, mut rate) = if use_tcq || use_rdoq {
+        self.rdoq_rate = None;
+        let span = if use_tcq || use_rdoq {
             let mut rates = CdfCoeffRates::new(syntax, tx, rows);
             if use_tcq {
                 tcq(
@@ -2206,7 +2210,6 @@ impl SourceResidualCoder<'_> {
                     lambda_q8 * TCQ_LAMBDA_PERCENT / 100,
                     dst,
                 )
-                .map(|eob| (eob, None))
             } else {
                 rdoq(
                     kernels(),
@@ -2217,17 +2220,18 @@ impl SourceResidualCoder<'_> {
                     dst,
                     dequant,
                 )
-                .map(|(eob, rate)| (eob, rate.map(|rate| rates.with_dc_sign(rate, dst[0]))))
+                .map(|(eob, rate)| {
+                    self.rdoq_rate = rate.map(|rate| rates.with_dc_sign(rate, dst[0]));
+                    eob
+                })
             }
         } else {
             let quantizer = block.quantizer(rounding_q8).map_err(kernel)?;
-            kernels()
-                .quantize_levels(&quantizer, coeffs, dst)
-                .map(|span| (span, None))
+            kernels().quantize_levels(&quantizer, coeffs, dst)
         }
         .map_err(kernel)?;
         if span >= ParityHiding::MIN_AC as usize && parity.is_some() {
-            rate = None;
+            self.rdoq_rate = None;
             let mut rate_owner =
                 (!self.candidate && !self.trial).then(|| CdfCoeffRates::new(syntax, tx, rows));
             hide(
@@ -2239,12 +2243,12 @@ impl SourceResidualCoder<'_> {
         }
         if span == 0 {
             out.clear();
-            return Ok(Some((0, rate)));
+            return Ok(Some(0));
         }
         core::mem::swap(out, levels);
         out.truncate(len);
         let dc_only = span == 1 && out[0] != 0;
-        Ok((use_tcq || use_rdoq || dc_only).then_some((span, rate)))
+        Ok((use_tcq || use_rdoq || dc_only).then_some(span))
     }
 
     #[inline]

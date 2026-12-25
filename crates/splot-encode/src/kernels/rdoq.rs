@@ -316,79 +316,78 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
     let mut best_eob = eob;
     let mut best_cost = 0u128;
     let (mut coded, mut writes, mut later) = (0, class_2d, usize::MAX);
-    let loop_result = (|| -> Result<(), KernelError> {
-        for c in (0..eob).rev() {
-            let pos = usize::from(scan[c]);
-            let is_last = c + 1 == eob;
-            let level = levels[pos];
-            let lo = level - level.signum();
-            let distortion = |dq: i32| {
-                (i64::from(coeffs[pos]) - i64::from(dq))
-                    .unsigned_abs()
-                    .pow(2)
-            };
-            let zeroed = cost(distortion(0), 0);
-            if level == 0 {
-                let rate = walk.zero_rate(rates, c);
-                coded += u64::from(rate);
-                best_cost += zeroed + cost(0, rate);
-                zero_suffix += zeroed;
-                continue;
-            }
-            let costs = walk.costs(rates, c, is_last, level.unsigned_abs(), None);
-            let price = |value: i32, dq| {
-                let (rate, next) = costs.rate(value.unsigned_abs(), walk.hr_level_avg);
-                (cost(distortion(dq), rate), value, dq, next, rate)
-            };
-            let mut best = price(level, dequant[pos]);
-            let mut consider = |value, dq| {
-                let candidate = price(value, dq);
-                if candidate.0 < best.0 {
-                    best = candidate;
-                }
-            };
-            if lo != 0 {
-                consider(lo, quantizer.dequant_at(pos, lo));
-            }
-            if !is_last {
-                consider(0, 0);
-            }
-            let (j, selected, dq, next, rate) = best;
-            if selected != level {
-                levels[pos] = selected;
-                dequant[pos] = dq;
-            }
-            let level = selected.unsigned_abs();
-            best_cost += j;
+    for c in (0..eob).rev() {
+        let pos = usize::from(scan[c]);
+        let is_last = c + 1 == eob;
+        let level = levels[pos];
+        let lo = level - level.signum();
+        let distortion = |dq: i32| {
+            (i64::from(coeffs[pos]) - i64::from(dq))
+                .unsigned_abs()
+                .pow(2)
+        };
+        let zeroed = cost(distortion(0), 0);
+        if level == 0 {
+            let rate = walk.zero_rate(rates, c);
             coded += u64::from(rate);
-            let here = zero_suffix + cost(distortion(dq), 0);
-            if level != 0 && (is_last || here < best_cost) {
-                let rate = if is_last {
-                    costs.rate(level, 0).0
-                } else {
-                    walk.costs(rates, c, true, level, Some(empty))
-                        .rate(level, 0)
-                        .0
-                };
-                let here = here + cost(0, rate) + cost(0, rates.eob(block, c + 1));
-                if is_last || here < best_cost {
-                    best_eob = c + 1;
-                    best_cost = here;
-                    coded = u64::from(rate);
-                    writes = class_2d && walk.starts_at(c, later);
-                }
-            }
+            best_cost += zeroed + cost(0, rate);
             zero_suffix += zeroed;
-            if level != 0 {
-                later = c;
-            }
-            walk.commit(c, level, &costs, next)?;
+            continue;
         }
-        Ok(())
-    })();
-    loop_result?;
+        let costs = walk.costs(rates, c, is_last, level.unsigned_abs(), None);
+        let price = |value: i32, dq| {
+            let (rate, next) = costs.rate(value.unsigned_abs(), walk.hr_level_avg);
+            (cost(distortion(dq), rate), value, dq, next, rate)
+        };
+        let mut best = price(level, dequant[pos]);
+        let mut consider = |value, dq| {
+            let candidate = price(value, dq);
+            if candidate.0 < best.0 {
+                best = candidate;
+            }
+        };
+        if lo != 0 {
+            consider(lo, quantizer.dequant_at(pos, lo));
+        }
+        if !is_last {
+            consider(0, 0);
+        }
+        let (j, selected, dq, next, rate) = best;
+        if selected != level {
+            levels[pos] = selected;
+            dequant[pos] = dq;
+        }
+        let level = selected.unsigned_abs();
+        best_cost += j;
+        coded += u64::from(rate);
+        let here = zero_suffix + cost(distortion(dq), 0);
+        if level != 0 && (is_last || here < best_cost) {
+            let rate = if is_last {
+                costs.rate(level, 0).0
+            } else {
+                walk.costs(rates, c, true, level, Some(empty))
+                    .rate(level, 0)
+                    .0
+            };
+            let end = rates.eob(block, c + 1);
+            let here = here + cost(0, rate) + cost(0, end);
+            if is_last || here < best_cost {
+                best_eob = c + 1;
+                best_cost = here;
+                coded = u64::from(rate) + u64::from(end);
+                writes = class_2d && walk.starts_at(c, later);
+            }
+        }
+        zero_suffix += zeroed;
+        if level != 0 {
+            later = c;
+        }
+        walk.commit(c, level, &costs, next)?;
+    }
 
-    let cutoff = if zero_suffix + cost(0, rates.eob(block, 0)) < best_cost {
+    let skip = rates.eob(block, 0);
+    let cutoff = if zero_suffix + cost(0, skip) < best_cost {
+        (coded, writes) = (u64::from(skip), true);
         0
     } else {
         best_eob
@@ -397,11 +396,7 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
         let pos = usize::from(pos);
         (levels[pos], dequant[pos]) = (0, 0);
     }
-    if cutoff == 0 {
-        (coded, writes) = (0, true);
-    }
-    let rate = writes.then(|| Bits(coded + u64::from(rates.eob(block, cutoff))));
-    Ok((cutoff, rate))
+    Ok((cutoff, writes.then_some(Bits(coded))))
 }
 
 /// Moving one level of a block by one: the `J` delta, the row-major
