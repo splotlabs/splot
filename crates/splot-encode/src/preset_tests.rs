@@ -598,8 +598,8 @@ fn validate_rejects_unsupported_ranges() {
             &[("skip_early_breakout", "0,0,0,33")],
             "skip_early_breakout",
         ),
-        (&[("fast_md", "3")], "fast_md"),
-        (&[("fast_md", "0,1,2,3")], "fast_md"),
+        (&[("fast_md", "4")], "fast_md"),
+        (&[("fast_md", "0,1,2,4")], "fast_md"),
         (&[("tpl_pyramid", "3")], "tpl_pyramid"),
     ] {
         let mut params = *crate::test_support::tool_row(6);

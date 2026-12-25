@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Intra, palette, FSC, and IntraBC candidate ranking for `fast_md = 1..=2`.
+//! Intra, palette, FSC, and IntraBC candidate ranking for `fast_md = 1..=3`.
 
 use super::{FastMdInputs, rd_from_satd};
 use crate::encoder_syntax::{

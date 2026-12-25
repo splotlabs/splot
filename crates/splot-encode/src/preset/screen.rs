@@ -165,7 +165,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
                 _ => [1, 1, 1],
             }),
             light_leaf: Levels::all(255),
-            fast_md: Levels::all(if i < 10 { 0 } else { 2 }),
+            fast_md: Levels::all(if i < 10 { 0 } else { 3 }),
             tx_type_depth: Levels::all([3, 3, 3, 3, 3, 2, 2, 2, 2, 1, 1][i]),
             tx_partition_search: Levels::all(false),
             inter_tx_split: if i < 6 { 24 } else { 0 },

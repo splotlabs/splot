@@ -151,11 +151,11 @@ pub struct PresetParams {
     /// Open-loop motion estimation of the lookahead: the radius of the
     /// quarter-resolution search against the adjacent frame, in quarter
     /// samples; the radius doubles for references two or more frames away,
-    /// but not with `fast_md` 2 in screen content. Where that matches badly,
+    /// but not from `fast_md` 2 in screen content. Where that matches badly,
     /// every preset also searches 128 luma samples from a sixteenth of the
     /// resolution, which blurs text: p10 finds a page that moved by up to 96
-    /// luma samples since the reference. `fast_md` 2 is meant for a radius of
-    /// 1 in natural content: a larger one costs it much more time.
+    /// luma samples since the reference. From `fast_md` 2, a radius above 1 in
+    /// natural content costs much more time.
     pub hme_range: u8,
     /// Open-loop motion estimation of the lookahead: the radius, in luma
     /// samples, of the full-resolution search around the coarse vector; the
@@ -211,10 +211,10 @@ pub struct PresetParams {
     /// evaluates 4 coarse CDEF candidates with at most 2 strength sets and tied
     /// chroma strength, skips Wiener-NS least-squares fitting, and evaluates at
     /// most 2 GDF candidates and the first CCSO candidate, or neither tool on
-    /// mid frames of `fast_md` 2; `3` uses qindex-default deblocking and one
-    /// CDEF strength of the qindex, always on in base frames of `fast_md` 2 and
-    /// checked against no CDEF in the others, and skips CCSO, restoration and
-    /// GDF on leaf frames and at `fast_md` 2; `4` leaves out CDEF too.
+    /// mid frames from `fast_md` 2; `3` uses qindex-default deblocking and one
+    /// CDEF strength of the qindex, always on in base frames from `fast_md` 2
+    /// and checked against no CDEF in the others, and skips CCSO, restoration
+    /// and GDF on leaf frames and from `fast_md` 2; `4` leaves out CDEF too.
     pub fast_filter_search: Levels<u8>,
     /// Frames per mini-GOP, `1..=32`: `1` codes every frame shown (IPPP);
     /// larger sizes code the last frame first as a hidden alt-ref and the
@@ -292,8 +292,8 @@ pub struct PresetParams {
     /// Compound candidates of an inter leaf that get a full RD trial, best
     /// prediction SATD first; skip-mode candidates are tried besides them.
     /// `0` codes neither compound nor skip-mode blocks. At least `1` in
-    /// every row. `fast_md` 2 has no trial: above `1` it also ranks the
-    /// compounds of searched vectors.
+    /// every row. From `fast_md` 2, above `1` also ranks the compounds of
+    /// searched vectors.
     pub compound_candidates: u8,
     /// References whose pairs the compound search takes, closest first by
     /// the § 7.7 ranking, `1..=7` (`REFS_PER_FRAME`, § 3). `3` in every
@@ -850,7 +850,7 @@ pub struct PresetParams {
     /// Block adaptive weighted prediction (`enable_bawp`; `allow_bawp` in the
     /// inter frames whose brightness differs from their references): the
     /// cheapest single-reference `NEWMV` of a leaf adds its best BAWP scale by
-    /// luma SATD to the RD trials. The single pass of `fast_md` 2 ranks the
+    /// luma SATD to the RD trials. The single pass from `fast_md` 2 ranks the
     /// implicit scale on the best candidate of a leaf in a base frame, if that
     /// has one reference and a large luma SATD: other leaves gain less than the
     /// second prediction costs. On in every row, off at p8-p10 with screen
@@ -884,7 +884,7 @@ pub struct PresetParams {
     /// planes, and its distortion per luma sample is at most
     /// `(level / 64) * lambda`.
     pub skip_early_breakout: Levels<u8>,
-    /// Fast mode decision level per frame kind (`0..=2`; `0` is off). At p1,
+    /// Fast mode decision level per frame kind (`0..=3`; `0` is off). At p1,
     /// key and base frames take the full decision.
     pub fast_md: Levels<u8>,
     /// Psychovisual RD in percent: the trial distortion of a luma block

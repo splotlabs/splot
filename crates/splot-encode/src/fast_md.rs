@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Fast mode decision (`fast_md = 1..=2`): SATD-and-rate leaf selection
-//! without candidate trial coding, and single-pass direct coding when combined
-//! with `fast_partition >= 4`.
+//! Fast mode decision (`fast_md = 1..=3`): SATD-and-rate leaf selection, and
+//! single-pass direct coding from level 2 when combined with
+//! `fast_partition >= 4`; there, only level 2 codes trials of the leaves of
+//! camera content.
 
 mod block_costs;
 mod first_pass;
@@ -202,8 +203,8 @@ pub(crate) struct SinglePassTile<'a> {
 }
 
 /// Codes a complete tile in a single pass with `fast_md >= 2 && fast_partition >= 4`,
-/// eliminating `SyntaxSnapshot`, `TrialCoder`, `RateSink`, and (when
-/// `!may_replay`) `FrameDecisions` replay recording.
+/// eliminating `TrialCoder` and (when `!may_replay`) `FrameDecisions` replay
+/// recording.
 pub(crate) fn code_tile_single_pass(tile: SinglePassTile<'_>) -> Result<CodedTile> {
     let SinglePassTile {
         mut writer,
@@ -466,17 +467,18 @@ fn write_fast_node<S: crate::symbol_encoder::SymbolSink>(
         let leaf = walk.syntax.leaf(node)?;
         let is_screen =
             state.inputs.preset.palette || state.inputs.preset.fsc || state.coder.intrabc.is_some();
-        let mut screen_cands = Vec::new();
+        let tries = is_screen || state.inputs.level == 2 && walk.syntax.inter_frame();
+        let mut trials = Vec::new();
         let (mut choice, _) = choose_leaf_candidates(
             walk.syntax,
             state.coder,
             state.lambda,
             state.inputs,
             &leaf,
-            (state.inputs.level >= 2 && is_screen && !is_chroma_sdp).then_some(&mut screen_cands),
+            (tries && !is_chroma_sdp).then_some(&mut trials),
         )?;
-        if screen_cands.len() >= 2 {
-            choice = pick_screen_leaf_rd(walk.syntax, state, node, &leaf, &screen_cands, choice)?;
+        if trials.len() >= 2 {
+            choice = pick_tried_leaf(walk.syntax, state, node, &leaf, &trials, choice)?;
         }
         let (lw, lh) = leaf.dimensions()?;
         if !is_chroma_sdp
@@ -526,9 +528,17 @@ fn node_key(node: PartitionNode) -> crate::tile_writer::Result<(usize, usize, us
 /// bits on credits.
 const INTRA_SCREEN_LAMBDA_PCT: u16 = 25;
 
+/// Inter candidates of a camera leaf that get a real trial. On the leaves of
+/// eight clips the best estimate costs 4.2% more than the best of six trials.
+const TRIALS: usize = 3;
+/// Least estimated cost of the residual of a camera leaf with trials, in 1/256
+/// bit per sample. The leaves below it hold 60% of the trials and a third of
+/// the gain.
+const TRIAL_FLOOR_Q8: u64 = 75;
+
 /// The candidate of `cands` with the least cost of a real trial.
 #[inline(never)]
-fn pick_screen_leaf_rd(
+fn pick_tried_leaf(
     syntax: &mut IntraTileSyntax,
     state: &mut SinglePassWalk<'_, '_>,
     node: PartitionNode,
@@ -707,7 +717,7 @@ fn choose_leaf_candidates(
     lambda: Lambda,
     inputs: &FastMdInputs<'_>,
     leaf: &LeafBlock,
-    screen_cands: Option<&mut Vec<LeafChoice>>,
+    trials: Option<&mut Vec<LeafChoice>>,
 ) -> crate::tile_writer::Result<(LeafChoice, RdCost)> {
     let (w, h) = leaf.dimensions()?;
     let rect = (leaf.col4() * 4, leaf.row4() * 4, w, h);
@@ -716,24 +726,16 @@ fn choose_leaf_candidates(
         && (inputs.preset.large_inter || w.max(h) <= 64);
 
     if inter_ok && let Some(motion) = inputs.motion {
-        return choose_inter_leaf(
-            syntax,
-            coder,
-            lambda,
-            inputs,
-            leaf,
-            rect,
-            motion,
-            screen_cands,
-        );
+        return choose_inter_leaf(syntax, coder, lambda, inputs, leaf, rect, motion, trials);
     }
 
-    choose_intra_leaf(syntax, coder, lambda, inputs, leaf, screen_cands)
+    choose_intra_leaf(syntax, coder, lambda, inputs, leaf, trials)
 }
 
 /// Fast inter leaf selection by SATD and mode bits: skip mode, single
 /// references, TIP, compounds, optical flow and the best type of the best
-/// compound, and intra modes when the inter SATD is high.
+/// compound, and intra modes when the inter SATD is high. `trials` takes the
+/// candidates that a real trial may put first.
 /// Screen content takes neither the second skip-mode index nor compounds: at
 /// preset 10 they cost it 0.6% and 0.4%.
 #[allow(clippy::too_many_arguments, reason = "borrows the state in parts")]
@@ -746,7 +748,7 @@ fn choose_inter_leaf(
     leaf: &LeafBlock,
     rect: (usize, usize, usize, usize),
     motion: &MotionSearch,
-    mut screen_cands: Option<&mut Vec<LeafChoice>>,
+    mut trials: Option<&mut Vec<LeafChoice>>,
 ) -> crate::tile_writer::Result<(LeafChoice, RdCost)> {
     type FastInterCandidate = (u64, u64, u32, LeafChoice);
     let screen_tools = inputs.preset.palette || inputs.preset.fsc || coder.intrabc.is_some();
@@ -758,15 +760,20 @@ fn choose_inter_leaf(
 
     let is_base = inputs.context.frame == FrameKind::Base;
     let mut best: Option<FastInterCandidate> = None;
-    let consider = |best: &mut Option<FastInterCandidate>,
-                    dist: u64,
-                    bits_whole: u32,
-                    extra_sad: u64,
-                    choice: LeafChoice| {
+    let mut ranked = [None; TRIALS];
+    let ranks = trials.is_some() && !screen_tools;
+    let mut consider = |best: &mut Option<FastInterCandidate>,
+                        dist: u64,
+                        bits_whole: u32,
+                        extra_sad: u64,
+                        choice: LeafChoice| {
         let rate_sad = rate_scale * (motion.bits_cost(Bits::whole(bits_whole)) + extra_sad);
         let cost = dist.saturating_add(rate_sad);
         if best.is_none_or(|(b_cost, ..)| cost < b_cost) {
             *best = Some((cost, dist, bits_whole, choice));
+        }
+        if ranks {
+            rank_trial(&mut ranked, (cost, dist, choice));
         }
         cost
     };
@@ -1203,10 +1210,27 @@ fn choose_inter_leaf(
     } else {
         7
     });
-    if let Some(cands) = screen_cands.as_deref_mut()
-        && let Some((_, _, _, inter_choice)) = best
+    if !screen_tools {
+        let floor = RdCost {
+            distortion: 0,
+            rate: Bits(TRIAL_FLOOR_Q8 * area),
+        };
+        trials = trials.filter(|_| {
+            best.is_some_and(|(_, satd, ..)| {
+                rd_from_satd(lambda, satd, size, 0).cost(lambda) >= floor.cost(lambda)
+            })
+        });
+    }
+    if let Some(cands) = trials.as_deref_mut()
+        && let Some((cost, _, _, inter_choice)) = best
     {
-        cands.push(inter_choice);
+        if screen_tools {
+            cands.push(inter_choice);
+        } else {
+            let close = ranked.iter().flatten();
+            let close = close.take_while(|r| r.0 <= cost.saturating_add(cost / 8));
+            cands.extend(close.map(|r| r.2));
+        }
     }
 
     if (screen_tools || coder.qindex < 160)
@@ -1219,13 +1243,13 @@ fn choose_inter_leaf(
             best.map_or(u64::MAX, |(_, d, ..)| d),
         )?
     {
-        if let Some(cands) = screen_cands.as_deref_mut()
+        if let Some(cands) = trials.as_deref_mut()
             && best.is_none_or(|(_, d, ..)| ibc_sse <= d.saturating_mul(2).saturating_add(area))
         {
             cands.push(ibc_choice);
         }
         if ibc_sse == 0
-            || (screen_cands.is_none()
+            || (trials.is_none()
                 && best.is_none_or(|(_, d, bits, ..)| {
                     ibc_cost.cost(lambda) < rd_from_satd(lambda, d, size, bits).cost(lambda)
                 }))
@@ -1253,30 +1277,31 @@ fn choose_inter_leaf(
             intra_satd = screen_satd;
             intra_cost = rd_from_satd(lambda, intra_satd, size, 6);
         }
-        if leaf.has_chroma() && intra_choice.modes.palette.is_none() && (screen_tools || is_base) {
-            intra_choice.modes.uv_mode =
-                best_chroma_mode(syntax, coder, leaf, intra_choice.modes, true)?;
-        }
-        if let Some(cands) = screen_cands
-            && (intra_choice.modes.palette.is_some()
-                || best.is_none_or(|(_, d, ..)| {
-                    intra_satd <= d.saturating_mul(2).saturating_add(area)
-                }))
-        {
-            cands.push(intra_choice);
-        }
+        let palette = intra_choice.modes.palette.is_some();
         let intra_rate_sad = rate_scale * motion.bits_cost(Bits::whole(6));
         let intra_total = intra_satd.saturating_add(intra_rate_sad);
         let inter_beats = best.is_some_and(|(b_cost, ..)| b_cost <= intra_total);
+        let trials = trials.filter(|_| {
+            palette
+                || best.is_none_or(|(cost, d, ..)| {
+                    if screen_tools {
+                        intra_satd <= d.saturating_mul(2).saturating_add(area)
+                    } else {
+                        intra_total <= cost.saturating_mul(8) / 5
+                    }
+                })
+        });
+        if leaf.has_chroma()
+            && !palette
+            && (screen_tools || is_base || trials.is_some() || !inter_beats)
+        {
+            intra_choice.modes.uv_mode =
+                best_chroma_mode(syntax, coder, leaf, intra_choice.modes, true)?;
+        }
+        if let Some(cands) = trials {
+            cands.push(intra_choice);
+        }
         if !inter_beats {
-            if leaf.has_chroma()
-                && intra_choice.modes.palette.is_none()
-                && !screen_tools
-                && !is_base
-            {
-                intra_choice.modes.uv_mode =
-                    best_chroma_mode(syntax, coder, leaf, intra_choice.modes, true)?;
-            }
             return Ok((intra_choice, intra_cost));
         }
     }
@@ -1285,6 +1310,24 @@ fn choose_inter_leaf(
         return Ok((choice, rd_from_satd(lambda, satd, size, bits)));
     }
     choose_intra_leaf(syntax, coder, lambda, inputs, leaf, None)
+}
+
+/// Inserts `candidate`, a cost, a SATD and a choice, into `ranked` in the order
+/// of the costs. Two with one SATD mostly have one prediction: only the cheaper
+/// stays.
+fn rank_trial(
+    ranked: &mut [Option<(u64, u64, LeafChoice)>; TRIALS],
+    candidate: (u64, u64, LeafChoice),
+) {
+    let cost = |r: &Option<(u64, u64, LeafChoice)>| r.map_or(u64::MAX, |r| r.0);
+    let same = ranked
+        .iter()
+        .position(|r| r.is_some_and(|r| r.1 == candidate.1));
+    let slot = same.unwrap_or(TRIALS - 1);
+    if candidate.0 < cost(&ranked[slot]) {
+        ranked[slot] = Some(candidate);
+        ranked.sort_by_key(cost);
+    }
 }
 
 #[inline]

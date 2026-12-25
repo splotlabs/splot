@@ -573,12 +573,12 @@ preset_table! {
                                [    0,     0,     0,     0,     0,     0,     0,     4,     8,     8,     8],
                                [    0,     0,     0,     0,     0,     0,     0,     4,     8,     8,     8],
                                [    0,     0,     0,     0,     0,     0,     0,     4,     8,     8,     8]]),
-        "Fast mode decision level (0 full search, 1 fast cost selection, 2 single-pass direct coding)." [0, 2]
+        "Fast mode decision level (0 full search, 1 fast cost selection, 2 single pass with trials of close inter leaves, 3 single pass)." [0, 3]
         fast_md:               frames([
-                               [    0,     0,     1,     1,     1,     1,     1,     1,     1,     1,     2],
-                               [    0,     0,     1,     1,     1,     1,     1,     1,     1,     2,     2],
-                               [    0,     1,     1,     1,     1,     1,     1,     1,     2,     2,     2],
-                               [    0,     1,     1,     1,     1,     1,     1,     1,     2,     2,     2]]),
+                               [    0,     0,     1,     1,     1,     1,     1,     1,     1,     1,     3],
+                               [    0,     0,     1,     1,     1,     1,     1,     1,     1,     3,     3],
+                               [    0,     1,     1,     1,     1,     1,     1,     1,     2,     3,     3],
+                               [    0,     1,     1,     1,     1,     1,     1,     1,     2,     3,     3]]),
     }
     Threading {
         "Allow parallel searches across rows and frames in a mini-GOP."
