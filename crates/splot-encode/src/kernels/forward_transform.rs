@@ -103,25 +103,6 @@ struct ForwardMatrix {
     plan: MatrixPlan,
 }
 
-/// Precomputed Q12 Givens `(cos, sin)` rotation pairs for fast DCT-II butterflies
-/// (`M = 2, 4, 8, 16`, sliced at offsets `0..1`, `1..3`, `3..7`, `7..15`).
-static GIVENS_ROT: LazyLock<[(i32, i32); 15]> = LazyLock::new(|| {
-    let mut out = [(0, 0); 15];
-    let mut idx = 0;
-    for m in [2usize, 4, 8, 16] {
-        let half = m >> 1;
-        for n in 0..half {
-            let angle = ((2 * n + 1) as f64) * core::f64::consts::PI / ((4 * m) as f64);
-            out[idx] = (
-                (angle.cos() * 4096.0).round() as i32,
-                (angle.sin() * 4096.0).round() as i32,
-            );
-            idx += 1;
-        }
-    }
-    out
-});
-
 /// Forward matrices, sample-major (`raw[x * n + k]` weights sample `x` into
 /// coefficient `k`), indexed by [`matrix_index`].
 static MATRICES: LazyLock<Vec<ForwardMatrix>> = LazyLock::new(|| {
@@ -300,7 +281,6 @@ pub(crate) struct ForwardTransform2d {
     log2_height: u32,
     pair_width: bool,
     pair_height: bool,
-    dct_dct: bool,
     row: &'static ForwardMatrix,
     col: &'static ForwardMatrix,
     row_shift: Shift,
@@ -340,85 +320,16 @@ impl ForwardTransform2d {
             24 + lw + lh + pairs + 2 * EXTRA_BITS - u32::from(row_shift) - u32::from(col_shift);
         let bits = u32::from(bit_depth.bits()) + pairs + lw + lh + 2 * EXTRA_BITS + u32::from(odd);
         let row_shift = bits.saturating_sub(18);
-        let dct_dct = matches!(
-            (row_type, col_type),
-            (
-                InverseTransform2dDim::Kernel(InverseTransform1dType::Dct),
-                InverseTransform2dDim::Kernel(InverseTransform1dType::Dct)
-            )
-        );
         Ok(Self {
             log2_width: lw,
             log2_height: lh,
             pair_width: log2_width > 5,
             pair_height: log2_height > 5,
-            dct_dct,
             row: &MATRICES[matrix_index(row_type, lw, odd)],
             col: &MATRICES[matrix_index(col_type, lh, false)],
             row_shift: Shift::new(row_shift),
             col_shift: Shift::new(total - row_shift),
         })
-    }
-
-    #[inline]
-    pub(crate) const fn is_dct_dct(&self) -> bool {
-        self.dct_dct
-    }
-
-    /// Fast O(N log N) integer butterfly forward transform for `DctDct` blocks,
-    /// falling back to [`forward_simd`] when non-DCT or `<= 8x8`.
-    pub(crate) fn forward_fast_dct(
-        &self,
-        residual: &[i32],
-        coeffs: &mut [i32],
-    ) -> Result<(), KernelError> {
-        if !self.dct_dct || (self.coeff_width() <= 8 && self.coeff_height() <= 8) {
-            return forward_simd(self, residual, coeffs);
-        }
-        let len = self.coeff_width() * self.coeff_height();
-        if len <= 256 {
-            let mut scratch = [0i32; 512];
-            self.forward_fast_dct_with_scratch(residual, coeffs, &mut scratch)
-        } else {
-            let mut scratch = [0i32; 2048];
-            self.forward_fast_dct_with_scratch(residual, coeffs, &mut scratch)
-        }
-    }
-
-    pub(crate) fn forward_fast_dct_in(
-        &self,
-        residual: &[i32],
-        coeffs: &mut [i32],
-        scratch: Option<&mut Vec<i32>>,
-    ) -> Result<(), KernelError> {
-        let Some(buf) = scratch else {
-            return self.forward_fast_dct(residual, coeffs);
-        };
-        if buf.len() < coeffs.len() * 2 {
-            buf.resize(coeffs.len() * 2, 0);
-        }
-        self.forward_fast_dct_with_scratch(residual, coeffs, buf)
-    }
-
-    pub(crate) fn forward_fast_dct_with_scratch(
-        &self,
-        residual: &[i32],
-        coeffs: &mut [i32],
-        scratch: &mut [i32],
-    ) -> Result<(), KernelError> {
-        if !self.dct_dct || (self.coeff_width() <= 8 && self.coeff_height() <= 8) {
-            return forward_simd(self, residual, coeffs);
-        }
-        self.check_buffers(residual, coeffs)?;
-        let len = self.coeff_width() * self.coeff_height();
-        let (tmp, pair_buf) = scratch.split_at_mut(len);
-        if self.pairs_samples() {
-            pair_sum_simd(self, residual, &mut pair_buf[..len]);
-            super::encode_simd!(simd => forward_fast_dct_2d(simd, self, &pair_buf[..len], tmp, coeffs));
-        } else {
-            super::encode_simd!(simd => forward_fast_dct_2d(simd, self, residual, tmp, coeffs));
-        }
-        Ok(())
     }
 
     #[inline]
@@ -1139,7 +1050,7 @@ fn with_vec_pair<S: Simd, V: Lanes<S>>(simd: S, len: usize, f: impl FnOnce(&mut 
 /// Transforms each row of `input` into `out`. A `scale` is the diagonal column
 /// matrix, applied at once.
 #[inline]
-fn row_pass<S: Simd, V: Lanes<S>, const FAST: bool>(
+fn row_pass<S: Simd, V: Lanes<S>>(
     simd: S,
     tx: &ForwardTransform2d,
     input: &[i32],
@@ -1151,7 +1062,7 @@ fn row_pass<S: Simd, V: Lanes<S>, const FAST: bool>(
     with_vec_pair::<S, V>(simd, width, |columns, freqs| {
         for (input, out) in input.chunks_exact(strip).zip(out.chunks_exact_mut(strip)) {
             V::load_columns(simd, input, width, columns);
-            pass_1d::<S, V, FAST>(tx.row, columns, freqs, tx.row_shift, true);
+            transform_1d::<S, V>(tx.row, columns, freqs, tx.row_shift, true);
             if let Some(scale) = scale {
                 for v in freqs.iter_mut() {
                     *v = (*v * scale).round_shift(tx.col_shift);
@@ -1164,7 +1075,7 @@ fn row_pass<S: Simd, V: Lanes<S>, const FAST: bool>(
 
 /// Transforms the columns that `fill` loads for each strip into `coeffs`.
 #[inline]
-fn column_pass<S: Simd, V: Lanes<S>, const FAST: bool>(
+fn column_pass<S: Simd, V: Lanes<S>>(
     simd: S,
     tx: &ForwardTransform2d,
     coeffs: &mut [i32],
@@ -1174,7 +1085,7 @@ fn column_pass<S: Simd, V: Lanes<S>, const FAST: bool>(
     with_vec_pair::<S, V>(simd, height, |rows, freqs| {
         for strip in (0..width).step_by(V::ROWS) {
             fill(strip, rows);
-            pass_1d::<S, V, FAST>(tx.col, rows, freqs, tx.col_shift, false);
+            transform_1d::<S, V>(tx.col, rows, freqs, tx.col_shift, false);
             for (out, v) in coeffs[strip..].chunks_mut(width).zip(&*freqs) {
                 v.store_slice(&mut out[..V::ROWS]);
             }
@@ -1184,38 +1095,22 @@ fn column_pass<S: Simd, V: Lanes<S>, const FAST: bool>(
 
 /// [`column_pass`] over the row-major `input`.
 #[inline]
-fn column_pass_of<S: Simd, V: Lanes<S>, const FAST: bool>(
+fn column_pass_of<S: Simd, V: Lanes<S>>(
     simd: S,
     tx: &ForwardTransform2d,
     input: &[i32],
     coeffs: &mut [i32],
 ) {
-    column_pass::<S, V, FAST>(simd, tx, coeffs, |strip, rows| {
+    column_pass::<S, V>(simd, tx, coeffs, |strip, rows| {
         for (v, row) in rows.iter_mut().zip(input[strip..].chunks(tx.coeff_width())) {
             *v = V::from_slice(simd, &row[..V::ROWS]);
         }
     });
 }
 
-/// One 1D pass: the matrix, or its butterfly if `FAST`.
+/// Both passes for a symmetric row matrix.
 #[inline]
-fn pass_1d<S: Simd, V: Lanes<S>, const FAST: bool>(
-    matrix: &ForwardMatrix,
-    vals: &mut [V],
-    out: &mut [V],
-    shift: Shift,
-    narrow: bool,
-) {
-    if FAST {
-        fast_dct_1d(matrix, vals, out, shift, narrow, &GIVENS_ROT);
-    } else {
-        transform_1d::<S, V>(matrix, vals, out, shift, narrow);
-    }
-}
-
-/// Both passes for a symmetric row matrix, or the DCT butterflies if `FAST`.
-#[inline]
-fn forward_2d<S: Simd, const FAST: bool>(
+fn forward_2d<S: Simd>(
     simd: S,
     tx: &ForwardTransform2d,
     input: &[i32],
@@ -1224,14 +1119,14 @@ fn forward_2d<S: Simd, const FAST: bool>(
 ) {
     let (w, h) = (tx.coeff_width(), tx.coeff_height());
     if h == 4 {
-        row_pass::<S, i32x4<S>, FAST>(simd, tx, input, tmp, None);
+        row_pass::<S, i32x4<S>>(simd, tx, input, tmp, None);
     } else {
-        row_pass::<S, i32x8<S>, FAST>(simd, tx, input, tmp, None);
+        row_pass::<S, i32x8<S>>(simd, tx, input, tmp, None);
     }
     if w == 4 {
-        column_pass_of::<S, i32x4<S>, FAST>(simd, tx, tmp, coeffs);
+        column_pass_of::<S, i32x4<S>>(simd, tx, tmp, coeffs);
     } else {
-        column_pass_of::<S, i32x8<S>, FAST>(simd, tx, tmp, coeffs);
+        column_pass_of::<S, i32x8<S>>(simd, tx, tmp, coeffs);
     }
 }
 
@@ -1259,16 +1154,16 @@ fn forward_kernel<S: Simd>(simd: S, tx: &ForwardTransform2d, input: &[i32], coef
         }
         if let MatrixPlan::Diagonal(scale) = tx.col.plan {
             return if h == 4 {
-                row_pass::<S, i32x4<S>, false>(simd, tx, input, coeffs, Some(scale));
+                row_pass::<S, i32x4<S>>(simd, tx, input, coeffs, Some(scale));
             } else {
-                row_pass::<S, i32x8<S>, false>(simd, tx, input, coeffs, Some(scale));
+                row_pass::<S, i32x8<S>>(simd, tx, input, coeffs, Some(scale));
             };
         }
         let mut tmp = SYM_SCRATCH.take();
         if tmp.len() < w * h {
             tmp.resize(MAX_DIM * MAX_DIM, 0);
         }
-        forward_2d::<S, false>(simd, tx, input, &mut tmp[..w * h], coeffs);
+        forward_2d(simd, tx, input, &mut tmp[..w * h], coeffs);
         SYM_SCRATCH.set(tmp);
         return;
     }
@@ -1289,7 +1184,7 @@ fn forward_lanes<S: Simd, V: Lanes<S>>(
     coeffs: &mut [i32],
 ) {
     let w = tx.coeff_width();
-    column_pass::<S, V, false>(simd, tx, coeffs, |strip, tmp| {
+    column_pass::<S, V>(simd, tx, coeffs, |strip, tmp| {
         if let MatrixPlan::Diagonal(scale) = tx.row.plan {
             for (slot, x_row) in tmp.iter_mut().zip(input.chunks_exact(w)) {
                 *slot = (V::from_slice(simd, &x_row[strip..strip + V::ROWS]) * scale)
@@ -1350,161 +1245,6 @@ fn walsh_hadamard_kernel<S: Simd>(
         v.store_slice(dst);
     }
     levels
-}
-
-#[inline]
-fn dct_ii_4<S: Simd, V: Lanes<S>>(v: &mut [V], rot: &[(i32, i32); 15]) {
-    let e0 = v[0] + v[3];
-    let e1 = v[1] + v[2];
-    let d0 = v[0] - v[3];
-    let d1 = v[1] - v[2];
-    let (c, s) = rot[0];
-    v[0] = e0 + e1;
-    v[2] = ((e0 - e1) * 2896 + 2048) >> 12;
-    v[1] = (d0 * c + d1 * s + 2048) >> 12;
-    v[3] = (d0 * s - d1 * c + 2048) >> 12;
-}
-
-#[inline]
-fn dct_ii_8_core<S: Simd, V: Lanes<S>>(mut v: [V; 8], rot: &[(i32, i32); 15]) -> [V; 8] {
-    for i in 0..4 {
-        let (a, b) = (v[i], v[7 - i]);
-        v[i] = a + b;
-        v[7 - i] = a - b;
-    }
-    dct_ii_4(&mut v[..4], rot);
-    let (c0, s0) = rot[1];
-    let p0 = (v[7] * c0 + v[4] * s0 + 2048) >> 12;
-    let q0 = (v[4] * c0 - v[7] * s0 + 2048) >> 12;
-    let (c1, s1) = rot[2];
-    let p1 = (v[6] * c1 + v[5] * s1 + 2048) >> 12;
-    let q1 = -((v[5] * c1 - v[6] * s1 + 2048) >> 12);
-    let (op0, op1) = (p0 + p1, ((p0 - p1) * 2896 + 2048) >> 12);
-    let (oq0, oq1) = (q0 + q1, ((q0 - q1) * 2896 + 2048) >> 12);
-    [v[0], op0, v[1], op1 - oq1, v[2], op1 + oq1, v[3], -oq0]
-}
-
-#[inline]
-fn dct_ii_16_core<S: Simd, V: Lanes<S>>(vals: &mut [V], rot: &[(i32, i32); 15]) -> [V; 16] {
-    for i in 0..8 {
-        let (left, right) = (vals[i], vals[15 - i]);
-        vals[i] = left + right;
-        vals[15 - i] = left - right;
-    }
-    let even = dct_ii_8_core(
-        [
-            vals[0], vals[1], vals[2], vals[3], vals[4], vals[5], vals[6], vals[7],
-        ],
-        rot,
-    );
-    let mut odd_p = [vals[0]; 4];
-    let mut odd_q = [vals[0]; 4];
-    for k in 0..4 {
-        let (d0, d1) = (vals[15 - k], vals[8 + k]);
-        let (cos, sin) = rot[3 + k];
-        odd_p[k] = (d0 * cos + d1 * sin + 2048) >> 12;
-        let qk = (d1 * cos - d0 * sin + 2048) >> 12;
-        odd_q[k] = if (k & 1) != 0 { -qk } else { qk };
-    }
-    dct_ii_4(&mut odd_p, rot);
-    dct_ii_4(&mut odd_q, rot);
-    [
-        even[0],
-        odd_p[0],
-        even[1],
-        odd_p[1] - odd_q[3],
-        even[2],
-        odd_p[1] + odd_q[3],
-        even[3],
-        odd_p[2] - odd_q[2],
-        even[4],
-        odd_p[2] + odd_q[2],
-        even[5],
-        odd_p[3] - odd_q[1],
-        even[6],
-        odd_p[3] + odd_q[1],
-        even[7],
-        -odd_q[0],
-    ]
-}
-
-#[inline]
-fn dct_ii_32_scaled<S: Simd, V: Lanes<S>>(
-    vals: &mut [V],
-    out: &mut [V],
-    dc_scale: i32,
-    ac_scale: i32,
-    round: i32,
-    shift: u32,
-    rot: &[(i32, i32); 15],
-) {
-    for i in 0..16 {
-        let (left, right) = (vals[i], vals[31 - i]);
-        vals[i] = left + right;
-        vals[31 - i] = left - right;
-    }
-    let even = dct_ii_16_core(&mut vals[..16], rot);
-    let mut odd_p = [vals[0]; 8];
-    let mut odd_q = [vals[0]; 8];
-    for k in 0..8 {
-        let (d0, d1) = (vals[31 - k], vals[16 + k]);
-        let (cos, sin) = rot[7 + k];
-        odd_p[k] = (d0 * cos + d1 * sin + 2048) >> 12;
-        let qk = (d1 * cos - d0 * sin + 2048) >> 12;
-        odd_q[k] = if (k & 1) != 0 { -qk } else { qk };
-    }
-    let odd_p = dct_ii_8_core(odd_p, rot);
-    let odd_q = dct_ii_8_core(odd_q, rot);
-    out[0] = (even[0] * dc_scale + round) >> shift;
-    for i in 1..16 {
-        out[2 * i] = (even[i] * ac_scale + round) >> shift;
-    }
-    out[1] = (odd_p[0] * ac_scale + round) >> shift;
-    for idx in 1..8 {
-        let qm = odd_q[8 - idx];
-        out[4 * idx - 1] = ((odd_p[idx] - qm) * ac_scale + round) >> shift;
-        out[4 * idx + 1] = ((odd_p[idx] + qm) * ac_scale + round) >> shift;
-    }
-    out[31] = ((-odd_q[0]) * ac_scale + round) >> shift;
-}
-
-#[inline]
-fn fast_dct_1d<S: Simd, V: Lanes<S>>(
-    matrix: &ForwardMatrix,
-    vals: &mut [V],
-    out: &mut [V],
-    shift: Shift,
-    narrow: bool,
-    rot: &[(i32, i32); 15],
-) {
-    let n = vals.len();
-    if n <= 8 {
-        transform_1d::<S, V>(matrix, vals, out, shift, narrow);
-        return;
-    }
-    let (shift, round) = (shift.bits, shift.offset);
-    let dc_scale = matrix.raw[0];
-    let ac_scale = ((i64::from(dc_scale) * 5793 + 2048) >> 12) as i32;
-    if n == 16 {
-        let d = dct_ii_16_core(vals, rot);
-        out[0] = (d[0] * dc_scale + round) >> shift;
-        for (dst, &src) in out[1..16].iter_mut().zip(&d[1..16]) {
-            *dst = (src * ac_scale + round) >> shift;
-        }
-        return;
-    }
-    dct_ii_32_scaled(vals, out, dc_scale, ac_scale, round, shift, rot);
-}
-
-#[inline]
-fn forward_fast_dct_2d<S: Simd>(
-    simd: S,
-    tx: &ForwardTransform2d,
-    input: &[i32],
-    tmp: &mut [i32],
-    coeffs: &mut [i32],
-) {
-    forward_2d::<S, true>(simd, tx, input, tmp, coeffs);
 }
 
 #[cfg(test)]
