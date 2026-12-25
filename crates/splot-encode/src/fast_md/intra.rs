@@ -496,17 +496,23 @@ pub(super) fn score_intra_modes(
     ))
 }
 
+/// Luma prediction SATD of `leaf` under `modes`, scaled to the 8x8 tile
+/// basis of inter SATD when a lossless `>= 8x8` leaf is split into 4x4 units.
 pub(super) fn intra_luma_satd(
     syntax: &mut IntraTileSyntax,
     leaf: &LeafBlock,
     modes: IntraModes,
 ) -> crate::tile_writer::Result<u64> {
+    let (w, h) = leaf.dimensions()?;
+    let scale_4x4 = syntax.is_lossless() && w.min(h) >= 8;
     let blocks = syntax.plan_leaf(leaf, modes)?;
     let mut satd = 0u64;
     for (index, tx) in blocks.iter().enumerate() {
         if tx.plane == 0 {
             syntax.predict(index)?;
-            satd += syntax.samples.block_satd(tx)?;
+            let unit = syntax.samples.block_satd(tx)?;
+            let shift = u32::from(scale_4x4 && tx.tx_size == 0);
+            satd = satd.saturating_add(unit << shift);
         }
     }
     Ok(satd)
@@ -578,4 +584,143 @@ pub(super) fn best_chroma_mode(
         }
     }
     Ok(best.1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::encoder_syntax::{EncoderReferences, Partition, PartitionNode, Samples};
+    use crate::headers::{
+        EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles, KeyFrameTxParams,
+        build_encoder_sequence_header, build_key_frame_header,
+    };
+    use crate::test_support::{
+        Rng, assert_same_samples, decode, encode_units, moving_frames, raw_bytes,
+    };
+    use crate::{BitDepth, Config, PixelFormat, Preset, RateControlMode};
+    use splot_core::headers::frame::TxMode;
+    use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
+
+    fn test_syntax(qindex: u32, tx_mode: TxMode, luma: &[u16]) -> IntraTileSyntax {
+        let seq = build_encoder_sequence_header(&EncoderStreamParams {
+            width: 64,
+            height: 64,
+            bit_depth: BitDepthIdc::Eight,
+            chroma: ChromaFormatIdc::Monochrome,
+            sb_size: SuperblockSize::Block64x64,
+            tools: EncoderToolFlags::default(),
+        })
+        .unwrap();
+        let tx = KeyFrameTxParams {
+            tx_mode,
+            ..KeyFrameTxParams::default()
+        };
+        let core = build_key_frame_header(
+            &seq,
+            qindex,
+            0,
+            &FrameFilterParams::default(),
+            tx,
+            &FrameTiles::default(),
+        )
+        .unwrap();
+        let refs = EncoderReferences::new(&seq).unwrap();
+        let mut syntax = IntraTileSyntax::new(&seq, &core, &refs, 0).unwrap();
+        let source = Samples::with_luma(luma, 64, BitDepth::Eight).source();
+        syntax.samples.set_source(&source).unwrap();
+        let root = syntax.superblock_root(0, 0);
+        syntax.begin_superblock(root);
+        syntax
+    }
+
+    fn leaf_of_size(syntax: &IntraTileSyntax, target_w: usize, target_h: usize) -> LeafBlock {
+        let mut node: PartitionNode = syntax.superblock_root(0, 0);
+        loop {
+            let (w, h) = node.dimensions().unwrap();
+            if (w, h) == (target_w, target_h) {
+                return syntax.leaf(node).unwrap();
+            }
+            let part = if w > target_w && (w >= h || h == target_h) {
+                Partition::Vert
+            } else {
+                Partition::Horz
+            };
+            node = syntax.children(node, part).unwrap()[0];
+        }
+    }
+
+    fn raw_luma_satd(syntax: &mut IntraTileSyntax, leaf: &LeafBlock) -> u64 {
+        let blocks = syntax.plan_leaf(leaf, IntraModes::DC).unwrap();
+        let mut sum = 0u64;
+        for (index, tx) in blocks.iter().enumerate() {
+            if tx.plane == 0 {
+                syntax.predict(index).unwrap();
+                sum += syntax.samples.block_satd(tx).unwrap();
+            }
+        }
+        sum
+    }
+
+    #[test]
+    fn lossless_intra_luma_satd_matches_inter_tile_scale() {
+        let mut rng = Rng::new(42);
+        let luma: Vec<u16> = (0..64 * 64).map(|_| (64 + rng.below(129)) as u16).collect();
+
+        let sizes = [(16, 16), (8, 8), (8, 16), (16, 8), (4, 8), (8, 4), (4, 4)];
+
+        let mut lossless = test_syntax(0, TxMode::Only4x4, &luma);
+        for (w, h) in sizes {
+            let leaf = leaf_of_size(&lossless, w, h);
+            assert_eq!(leaf.dimensions().unwrap(), (w, h));
+            let satd = intra_luma_satd(&mut lossless, &leaf, IntraModes::DC).unwrap();
+            let raw = raw_luma_satd(&mut lossless, &leaf);
+            let whole = lossless.samples.luma_satd((0, 0, w, h)).unwrap();
+            if w.min(h) >= 8 {
+                assert_eq!(satd, raw * 2, "lossless {w}x{h} must double 4x4 SATD sum");
+                assert!(
+                    satd * 5 >= whole * 4 && satd * 4 <= whole * 5,
+                    "lossless {w}x{h}: scaled={satd} vs whole={whole}"
+                );
+            } else {
+                assert_eq!(satd, raw, "lossless {w}x{h} must not double 4x4 SATD");
+                assert_eq!(satd, whole, "lossless {w}x{h} must match 4x4 tile SATD");
+            }
+        }
+
+        let mut lossy = test_syntax(96, TxMode::Select, &luma);
+        for (w, h) in [(16, 16), (8, 8), (8, 16), (4, 8)] {
+            let leaf = leaf_of_size(&lossy, w, h);
+            assert_eq!(leaf.dimensions().unwrap(), (w, h));
+            let satd = intra_luma_satd(&mut lossy, &leaf, IntraModes::DC).unwrap();
+            let whole = lossy.samples.luma_satd((0, 0, w, h)).unwrap();
+            assert_eq!(satd, whole, "lossy {w}x{h} SATD must stay unscaled");
+        }
+    }
+
+    #[test]
+    fn fast_md_lossless_round_trip_matches_source() {
+        for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+            for preset in [6, 8, 10] {
+                let mut cfg = Config::new(72, 48);
+                cfg.preset = Preset::new(preset).unwrap();
+                cfg.bit_depth = bit_depth;
+                cfg.chroma = PixelFormat::Yuv420;
+                cfg.rate_control = RateControlMode::ConstantQp { qp: 0 };
+                let frames = moving_frames(&cfg, 4);
+                let mut source = Vec::new();
+                for frame in &frames {
+                    source.extend(raw_bytes(
+                        frame.samples().iter().map(Vec::as_slice),
+                        bit_depth,
+                    ));
+                }
+                let stream = encode_units(&cfg, frames).concat();
+                assert_same_samples(
+                    &decode(&stream),
+                    &source,
+                    &format!("lossless p{preset} {bit_depth:?}"),
+                );
+            }
+        }
+    }
 }
