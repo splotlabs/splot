@@ -14,11 +14,11 @@ fn at_most<T: PartialOrd + Copy>(fast: &Levels<T>, slow: &Levels<T>) -> bool {
 
 /// Fields without an assertion here have measured rows that are not monotone:
 /// `pd_window`, `subpel_depth`, `eighth_pel_max_qindex`, `inter_ddt`,
-/// `mvd_tools`, `mv_traj` and `drl_reorder_always`. A slower row may omit
-/// `leaf_refine` where `fast_md` is `0`: after a full leaf search the
-/// refinement gains nothing. Where only the slower row has `fast_md` `0`, its
-/// `intra_modes` and `fast_partition` may search less: the full decision at
-/// fewer candidates costs more than the fast one.
+/// `mvd_tools`, `mv_traj`, `drl_reorder_always` and `interp_filter_search`. A
+/// slower row may omit `leaf_refine` where `fast_md` is `0`: after a full leaf
+/// search the refinement gains nothing. Where only the slower row has `fast_md`
+/// `0`, its `intra_modes` and `fast_partition` may search less: the full
+/// decision at fewer candidates costs more than the fast one.
 #[test]
 fn every_field_is_monotone_from_slow_to_fast() {
     for pair in PRESETS.windows(2) {
@@ -121,7 +121,6 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(fast.cdf_carry <= slow.cdf_carry);
         assert!(fast.mv_prediction <= slow.mv_prediction);
         assert!(fast.drl_bits <= slow.drl_bits);
-        assert!(fast.interp_filter_search <= slow.interp_filter_search);
         assert!(fast.ext_partitions <= slow.ext_partitions);
         assert!(fast.ext_three_way_margin <= slow.ext_three_way_margin);
         assert!(fast.ext_four_way_margin <= slow.ext_four_way_margin);
@@ -192,12 +191,14 @@ fn every_field_is_monotone_from_slow_to_fast() {
     }
 }
 
-/// The measured placement of the interpolation filter search: off in
-/// every row (see `ENC-INTERP-FILTER`); a merge must not change it
-/// silently.
+/// The measured placement of the filter search: only the single pass gains
+/// from it (see `ENC-INTERP-FILTER`).
 #[test]
 fn interp_filter_search_placement() {
-    assert_eq!(PRESETS.map(|params| params.interp_filter_search), [0; 11]);
+    for (p, params) in PRESETS.iter().enumerate() {
+        assert_eq!(params.interp_filter_search, u8::from(p >= 8));
+        assert_eq!(SCREEN_PRESETS[p].interp_filter_search, 0);
+    }
 }
 
 /// The measured placement of inter IST (p0) and DDT (p0 and p3-p6; see
@@ -565,7 +566,7 @@ fn validate_rejects_unsupported_ranges() {
         (&[("tip_output_search", "3")], "tip_output_search"),
         (&[("quant_matrices", "5")], "quant_matrices"),
         (&[("opfl", "false")], "tip_refinemv"),
-        (&[("warp", "3")], "warp"),
+        (&[("warp", "4")], "warp"),
         (&[("global_motion", "3")], "global_motion"),
         (&[("compound_types", "4")], "compound_types"),
         (&[("intrabc_morph", "1"), ("bawp", "0")], "intrabc_morph"),

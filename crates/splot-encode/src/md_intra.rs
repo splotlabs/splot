@@ -69,6 +69,10 @@ impl TrialCoder<'_, '_> {
         if staged && ranked.first().is_some_and(|&(satd, _)| satd == 0) {
             return Ok(vec![LeafChoice::largest(ranked[0].1)]);
         }
+        if self.preset.intra_rate_rank {
+            self.add_mode_rate(leaf, &mut ranked, false)?;
+            sort_by_satd(&mut ranked);
+        }
         let budget = usize::from(self.preset.intra_modes.at(self.coder.context).max(1));
         let max_delta_dirs = if staged { 2 } else { budget };
         let mut directional = [IntraModes::DC; INTRA_MODES.len()];
@@ -95,7 +99,11 @@ impl TrialCoder<'_, '_> {
                     ..modes
                 })
         });
+        let base_len = ranked.len();
         self.rank(leaf, deltas, LUMA, &mut ranked)?;
+        if self.preset.intra_rate_rank {
+            self.add_mode_rate(leaf, &mut ranked[base_len..], false)?;
+        }
         let angular = self.preset.dip.then(|| {
             ranked
                 .iter()
@@ -137,15 +145,7 @@ impl TrialCoder<'_, '_> {
             let mut ranked = Vec::with_capacity(dir_len * MRL_LINES.len());
             self.rank(leaf, lines, LUMA, &mut ranked)?;
             if dir_limit > MRL_MODES {
-                let tile = if w.min(h) >= 8 { 8u64 } else { 4u64 };
-                let sad_lambda_q8 = self.lambda.sse_per_bit_q16().isqrt();
-                for (score, modes) in &mut ranked {
-                    let mut sink = RateSink::frozen();
-                    self.syntax.write_intra_modes(leaf, *modes, &mut sink)?;
-                    let rate_cost =
-                        tile.saturating_mul(sink.bits.0.saturating_mul(sad_lambda_q8) >> 16);
-                    *score = score.saturating_add(rate_cost);
-                }
+                self.add_mode_rate(leaf, &mut ranked, false)?;
             }
             sort_by_satd(&mut ranked);
             ranked.truncate(usize::from(self.preset.mrl_trials));
@@ -174,6 +174,9 @@ impl TrialCoder<'_, '_> {
         });
         let mut ranked = Vec::with_capacity(usize::from(modes) * 2);
         self.rank(leaf, candidates, LUMA, &mut ranked)?;
+        if self.preset.intra_rate_rank {
+            self.add_mode_rate(leaf, &mut ranked, false)?;
+        }
         sort_by_satd(&mut ranked);
         let trials = usize::from(self.preset.dip_trials.max(1));
         #[cfg(test)]
@@ -250,6 +253,36 @@ impl TrialCoder<'_, '_> {
         Ok(candidates)
     }
 
+    /// Adds exact AV2 mode syntax cost (`RateSink::frozen()`) scaled by
+    /// luma or chroma `lambda` to each SATD entry in `ranked`.
+    fn add_mode_rate(
+        &mut self,
+        leaf: &LeafBlock,
+        ranked: &mut [(u64, IntraModes)],
+        chroma: bool,
+    ) -> Result<()> {
+        let (w, h) = leaf.dimensions()?;
+        let (tile, lambda) = if chroma {
+            let (sx, sy) = self.coder.subsampling;
+            let (cw, ch) = ((w >> usize::from(sx)).max(4), (h >> usize::from(sy)).max(4));
+            let tile = if cw.min(ch) >= 8 { 8u64 } else { 4u64 };
+            let lambda = self
+                .lambda
+                .for_chroma(self.preset.chroma_lambda_pct, sx, sy);
+            (tile, lambda)
+        } else {
+            (if w.min(h) >= 8 { 8u64 } else { 4u64 }, self.lambda)
+        };
+        let sad_lambda_q8 = lambda.sse_per_bit_q16().isqrt();
+        for (score, mode) in ranked {
+            let mut sink = RateSink::frozen();
+            self.syntax.write_intra_modes(leaf, *mode, &mut sink)?;
+            let rate_cost = tile.saturating_mul(sink.bits.0.saturating_mul(sad_lambda_q8) >> 16);
+            *score = score.saturating_add(rate_cost);
+        }
+        Ok(())
+    }
+
     /// Ranks chroma `modes` by chroma SATD, adding exact § 5.20.5.6 / § 5.20.7.32
     /// chroma mode syntax rate when `preset.cfl_rdo` is enabled.
     fn rank_chroma(
@@ -259,22 +292,8 @@ impl TrialCoder<'_, '_> {
         ranked: &mut Vec<(u64, IntraModes)>,
     ) -> Result<()> {
         self.rank(leaf, modes, CHROMA, ranked)?;
-        if !self.preset.cfl_rdo {
-            return Ok(());
-        }
-        let (w, h) = leaf.dimensions()?;
-        let (sx, sy) = self.coder.subsampling;
-        let (cw, ch) = ((w >> usize::from(sx)).max(4), (h >> usize::from(sy)).max(4));
-        let tile = if cw.min(ch) >= 8 { 8u64 } else { 4u64 };
-        let chroma_lambda = self
-            .lambda
-            .for_chroma(self.preset.chroma_lambda_pct, sx, sy);
-        let sad_lambda_q8 = chroma_lambda.sse_per_bit_q16().isqrt();
-        for (score, mode) in ranked {
-            let mut sink = RateSink::frozen();
-            self.syntax.write_intra_modes(leaf, *mode, &mut sink)?;
-            let rate_cost = tile.saturating_mul(sink.bits.0.saturating_mul(sad_lambda_q8) >> 16);
-            *score = score.saturating_add(rate_cost);
+        if self.preset.cfl_rdo {
+            self.add_mode_rate(leaf, ranked, true)?;
         }
         Ok(())
     }
@@ -346,12 +365,18 @@ impl TrialCoder<'_, '_> {
             return Ok(None);
         }
         let pal_sizes = if self.preset.palette && self.syntax.palette_allowed(leaf) {
-            let distinct = self.coder.palette.count_for_depth(
+            let limit = if self.preset.palette_rdo { 128 } else { 64 };
+            let distinct = self.coder.palette.count_for_depth_limit(
                 &self.syntax.samples,
                 leaf,
                 self.coder.bit_depth,
+                limit,
             )?;
-            crate::palette::PaletteSearch::trial_sizes(distinct)
+            if self.preset.palette_rdo {
+                crate::palette::PaletteSearch::trial_sizes_rdo(distinct)
+            } else {
+                crate::palette::PaletteSearch::trial_sizes(distinct)
+            }
         } else {
             &[]
         };
@@ -371,6 +396,12 @@ impl TrialCoder<'_, '_> {
             }
             if !pal_sizes.is_empty() {
                 let mut candidates = vec![choice];
+                let (cache, cache_len) = if self.preset.palette_rdo {
+                    self.syntax.palette_cache(leaf)
+                } else {
+                    ([0; crate::encoder_syntax::PALETTE_COLORS * 2], 0)
+                };
+                let snap_tol = 4u16 << u32::from(self.coder.bit_depth.bits()).saturating_sub(8);
                 for &size in pal_sizes {
                     if let Some(pal) = self.coder.palette.palette(size) {
                         let pal_choice = LeafChoice::largest(IntraModes {
@@ -379,6 +410,21 @@ impl TrialCoder<'_, '_> {
                         });
                         if !candidates.contains(&pal_choice) {
                             candidates.push(pal_choice);
+                        }
+                        if self.preset.palette_rdo
+                            && let Some(snapped) = crate::palette::PaletteSearch::cache_snapped(
+                                &pal,
+                                &cache[..cache_len],
+                                snap_tol,
+                            )
+                        {
+                            let snap_choice = LeafChoice::largest(IntraModes {
+                                palette: Some(snapped),
+                                ..IntraModes::DC
+                            });
+                            if !candidates.contains(&snap_choice) {
+                                candidates.push(snap_choice);
+                            }
                         }
                     }
                 }

@@ -243,6 +243,18 @@ fn reaches_half_step(block: &RdoqBlock<'_>, pos: usize, coeff: i32) -> bool {
     u64::from(coeff.unsigned_abs()) * 8 * u64::from(block.dq_denom) >= u64::from(q2)
 }
 
+#[inline]
+fn bracket_candidates(below: u64, zero: u64, mut dist: impl FnMut(u32) -> u64) -> Candidates {
+    core::array::from_fn(|z| {
+        let low = ((below + z as u64) / 2).min(u64::from(MAX_QUANT_MAGNITUDE)) as u32;
+        let mut out = [(0, zero), (0, MAX_DIST), (0, MAX_DIST)];
+        for quant in [low, low + 1].into_iter().filter(|&q| q > 0) {
+            out[if quant & 1 == 0 { EVEN } else { ODD }] = (quant, dist(2 * quant - z as u32));
+        }
+        out
+    })
+}
+
 /// Zero and the two levels around `coeff` at `pos` of each quantizer, with
 /// their distortions; [`MAX_DIST`] marks a missing even level. A level `q` of
 /// quantizer `z` reconstructs reconstruction index `2q - z` (§ 5.20.7.27).
@@ -263,22 +275,99 @@ pub(crate) fn candidates(block: &RdoqBlock<'_>, pos: usize, coeff: i32) -> Candi
             .min(MAX_DIST - 1)
     };
     let zero = dist(0);
-    core::array::from_fn(|z| {
-        let low = ((below + z as u64) / 2).min(u64::from(MAX_QUANT_MAGNITUDE)) as u32;
-        let mut out = [(0, zero), (0, MAX_DIST), (0, MAX_DIST)];
-        for quant in [low, low + 1].into_iter().filter(|&q| q > 0) {
-            out[if quant & 1 == 0 { EVEN } else { ODD }] = (quant, dist(2 * quant - z as u32));
-        }
-        out
-    })
+    bracket_candidates(below, zero, dist)
 }
+
+const SMALL_CODED: [[Coded; SLOTS]; 2] = [[
+    Coded {
+        level: 0,
+        base: 0,
+        br: u8::MAX,
+        remainder: NO_REMAINDER,
+    },
+    Coded {
+        level: 0,
+        base: 0,
+        br: u8::MAX,
+        remainder: NO_REMAINDER,
+    },
+    Coded {
+        level: 1,
+        base: 1,
+        br: u8::MAX,
+        remainder: NO_REMAINDER,
+    },
+]; 2];
+
+struct AcStep {
+    q2: u32,
+    dq_shift: u32,
+    bound: i32,
+    recip: u128,
+    thresh: u32,
+    dq1: [u32; 2],
+    dq2: [u32; 2],
+}
+
+impl AcStep {
+    fn for_block(block: &RdoqBlock<'_>) -> Option<Self> {
+        let (q2, denom) = (block.ac_q2, block.dq_denom);
+        if block.qm.is_some()
+            || !denom.is_power_of_two()
+            || denom > 8
+            || !(2..=(1 << 24)).contains(&q2)
+        {
+            return None;
+        }
+        let dq = |i: i32| dequant_coefficient(i, q2, denom, block.bit_depth).unsigned_abs();
+        Some(Self {
+            q2,
+            dq_shift: denom.trailing_zeros(),
+            bound: 1i32 << (7 + u32::from(block.bit_depth.bits())),
+            recip: ((1u128 << 64) + u128::from(q2) - 1) / u128::from(q2),
+            thresh: q2.div_ceil(8 * denom),
+            dq1: [dq(1), dq(-1)],
+            dq2: [dq(2), dq(-2)],
+        })
+    }
+
+    #[inline]
+    fn small_candidates(&self, coeff: i32) -> Candidates {
+        let abs_c = coeff.unsigned_abs();
+        let zero = (u64::from(abs_c) * u64::from(abs_c)).min(MAX_DIST - 1);
+        let neg = usize::from(coeff < 0);
+        let sq = |dq: u32| u64::from(abs_c.abs_diff(dq)).pow(2).min(MAX_DIST - 1);
+        [
+            [(0, zero), (0, MAX_DIST), (1, sq(self.dq2[neg]))],
+            [(0, zero), (0, MAX_DIST), (1, sq(self.dq1[neg]))],
+        ]
+    }
+
+    #[inline]
+    fn candidates(&self, coeff: i32) -> Candidates {
+        let abs_c = coeff.unsigned_abs();
+        if abs_c < self.thresh {
+            return self.small_candidates(coeff);
+        }
+        let zero = (u64::from(abs_c) * u64::from(abs_c)).min(MAX_DIST - 1);
+        let shift = 3 + self.dq_shift;
+        let below = ((u128::from(u64::from(abs_c) << shift) * self.recip) >> 64) as u64;
+        let max_mag = (self.bound - i32::from(coeff >= 0)) as u32;
+        bracket_candidates(below, zero, |index| {
+            let dq = (((index.wrapping_mul(self.q2) & 0xFF_FFFF) + 4) >> shift).min(max_mag);
+            u64::from(abs_c.abs_diff(dq)).pow(2).min(MAX_DIST - 1)
+        })
+    }
+}
+
+type StepRow = ([u8; LANES], [[u32; SLOTS]; 2]);
 
 /// The buffers of [`tcq`], kept across blocks.
 #[derive(Debug, Default)]
 pub(crate) struct TcqScratch {
     zero_suffix: Vec<u64>,
     /// The picks of each coefficient, and the magnitude of each slot by quantizer.
-    steps: Vec<([u8; LANES], [[u32; SLOTS]; 2])>,
+    steps: Vec<StepRow>,
 }
 
 /// TCQ-quantizes `coeffs` (adjusted, row-major) into the coded `levels` of a
@@ -317,15 +406,80 @@ pub(crate) fn tcq(
         }
     }
     levels.fill(0);
-    let end = scan
-        .iter()
-        .rposition(|&pos| reaches_half_step(block, usize::from(pos), coeffs[usize::from(pos)]))
-        .map_or(0, |last| last + 1);
+    let ac = AcStep::for_block(block);
+    let end = if let Some(ac) = &ac {
+        let dc_thresh = block.dc_q2.div_ceil(8 * block.dq_denom);
+        scan.iter()
+            .rposition(|&pos| {
+                let thresh = if pos == 0 { dc_thresh } else { ac.thresh };
+                coeffs[usize::from(pos)].unsigned_abs() >= thresh
+            })
+            .map_or(0, |last| last + 1)
+    } else {
+        scan.iter()
+            .rposition(|&pos| reaches_half_step(block, usize::from(pos), coeffs[usize::from(pos)]))
+            .map_or(0, |last| last + 1)
+    };
+    if end == 0 {
+        return Ok(0);
+    }
     let lambda = lambda_q8.min(MAX_LAMBDA) as u32;
     let scan = &scan[..end];
-    Ok(super::encode_simd!(simd => {
-        trellis(simd, block, (coeffs, scan), (rates, scratch), lambda, levels)
-    }))
+    let weigh = |rate: u32| u64::from(lambda) * u64::from(rate);
+    let TcqScratch { zero_suffix, steps } = scratch;
+    if zero_suffix.len() <= end {
+        zero_suffix.resize(end + 1, 0);
+    }
+    zero_suffix[end] = 0;
+    for c in (0..end).rev() {
+        let d = u64::from(coeffs[usize::from(scan[c])].unsigned_abs()).pow(2);
+        zero_suffix[c] = zero_suffix[c + 1].saturating_add(d.min(MAX_DIST - 1) << 16);
+    }
+    let zero_cost = zero_suffix[0].saturating_add(weigh(rates.eob(block, 0)));
+    let mut min_eob = rates.eob(block, 1);
+    if end >= 2 {
+        min_eob = min_eob.min(rates.eob(block, 2));
+        let (mut lo, mut step_hi) = (3usize, 1usize);
+        while lo <= end {
+            min_eob = min_eob.min(rates.eob(block, lo));
+            if lo + step_hi <= end {
+                min_eob = min_eob.min(rates.eob(block, lo + step_hi));
+            }
+            lo = (lo - 1) * 2 + 1;
+            step_hi <<= 1;
+        }
+    }
+    let dc_sign = rates.dc_sign();
+    let min_sign = if end == 1 { dc_sign } else { BIT.min(dc_sign) };
+    if zero_cost <= weigh(min_eob).saturating_add(weigh(min_sign)).min(MAX_COST) {
+        return Ok(0);
+    }
+    if steps.len() < end {
+        steps.resize(end, ([0; LANES], [[0; SLOTS]; 2]));
+    }
+    let final_cost = super::encode_simd!(simd => {
+        trellis(simd, block, ac.as_ref(), (coeffs, scan), (rates, zero_suffix, steps), (lambda, dc_sign))
+    });
+    let (mut state, best) = (0..TCQ_STATES)
+        .map(|t| (t, final_cost[t]))
+        .min_by_key(|&(_, j)| j)
+        .unwrap_or((0, u64::MAX));
+    if zero_cost <= best {
+        return Ok(0);
+    }
+    for (c, ((picks, magnitudes), &pos)) in steps.iter().zip(scan).enumerate() {
+        let (from, k) = (
+            usize::from(picks[state] >> 2),
+            usize::from(picks[state] & 3),
+        );
+        let pos = usize::from(pos);
+        levels[pos] = sign(coeffs[pos]) * magnitudes[usize::from(QUANTIZERS[from])][k] as i32;
+        if from >= TCQ_STATES {
+            return Ok(c + 1);
+        }
+        state = from;
+    }
+    Ok(end)
 }
 
 /// The lanes of a vector over the paths: the eight states, then paths without levels.
@@ -347,6 +501,8 @@ struct Paths<S: Simd> {
     /// lanes of the paths into the current diagonal.
     near: [u8x16<S>; DIAGONAL_ROWS],
     far: [u8x16<S>; DIAGONAL_ROWS],
+    near_end: usize,
+    far_end: usize,
     /// The lane of each state's path in `near` and `far`.
     lanes: u8x16<S>,
     /// The coded coefficients of the current diagonal: the row, the level of
@@ -363,24 +519,33 @@ impl<S: Simd> Paths<S> {
             simd,
             near: [zero; DIAGONAL_ROWS],
             far: [zero; DIAGONAL_ROWS],
+            near_end: 0,
+            far_end: 0,
             lanes: u8x16::load_array(simd, IDENTITY),
             own: [(0, zero, zero); MAX_SIDE],
             own_len: 0,
         }
     }
 
-    /// Goes on to the next diagonal of a block with `height` rows.
+    /// Goes on to the next diagonal of a block.
     #[inline]
-    fn end_diagonal(&mut self, height: usize) {
+    fn end_diagonal(&mut self) {
         let simd = self.simd;
-        for (far, near) in self.far.iter_mut().zip(&mut self.near).take(height) {
+        let zero = u8x16::splat(simd, 0);
+        for (far, near) in self.far.iter_mut().zip(&mut self.near).take(self.near_end) {
             *far = simd.swizzle_dyn_u8x16(*near, self.lanes);
-            *near = u8x16::splat(simd, 0);
+            *near = zero;
         }
+        if self.far_end > self.near_end {
+            self.far[self.near_end..self.far_end].fill(zero);
+        }
+        self.far_end = self.near_end;
+        self.near_end = 0;
         self.lanes = u8x16::load_array(simd, IDENTITY);
         let mut after = self.lanes;
         for &(row, level, from) in self.own[..self.own_len].iter().rev() {
             self.near[row] = simd.swizzle_dyn_u8x16(level, after);
+            self.near_end = self.near_end.max(row + 1);
             after = simd.swizzle_dyn_u8x16(from, after);
         }
         self.own_len = 0;
@@ -453,22 +618,13 @@ impl<S: Simd> Paths<S> {
 fn trellis<S: Simd>(
     simd: S,
     block: &RdoqBlock<'_>,
+    ac: Option<&AcStep>,
     (coeffs, scan): (&[i32], &[u16]),
-    (rates, scratch): (&mut CdfCoeffRates<'_>, &mut TcqScratch),
-    lambda: u32,
-    levels: &mut [i32],
-) -> usize {
+    (rates, zero_suffix, steps): (&mut CdfCoeffRates<'_>, &[u64], &mut [StepRow]),
+    (lambda, dc_sign): (u32, u32),
+) -> [u64; TCQ_STATES] {
     let end = scan.len();
     let weigh = |rate: u32| u64::from(lambda) * u64::from(rate);
-    let TcqScratch { zero_suffix, steps } = scratch;
-    zero_suffix.clear();
-    zero_suffix.resize(end + 1, 0);
-    for c in (0..end).rev() {
-        let d = u64::from(coeffs[usize::from(scan[c])].unsigned_abs()).pow(2);
-        zero_suffix[c] = zero_suffix[c + 1].saturating_add(d.min(MAX_DIST - 1) << 16);
-    }
-    steps.clear();
-    steps.resize(end, ([0; LANES], [[0; SLOTS]; 2]));
 
     let mut paths = Paths::new(simd);
     let mut diagonal = usize::MAX;
@@ -478,17 +634,31 @@ fn trellis<S: Simd>(
         let pos = usize::from(scan[c]);
         let (row, col) = (pos >> block.log2_width, pos & ((1 << block.log2_width) - 1));
         if row + col != diagonal {
-            paths.end_diagonal(1 << block.log2_height);
+            if diagonal != usize::MAX {
+                paths.end_diagonal();
+            }
             diagonal = row + col;
         }
         let is_lf = diagonal < 4;
         let first_br = if is_lf && c > 0 { 7 } else { 0 };
-        let cand = candidates(block, pos, coeffs[pos]);
-        let coded = cand.map(|slots| slots.map(|(quant, _)| Coded::new(quant, is_lf)));
-        let sign = if c == 0 { rates.dc_sign() } else { BIT };
-        let mut all = coded.iter().flatten();
-        let has_br = all.clone().any(|coded| coded.br != u8::MAX);
-        let has_remainder = all.any(|coded| coded.remainder != NO_REMAINDER);
+        let coeff = coeffs[pos];
+        let (cand, coded, has_br, has_remainder) = match ac {
+            Some(ac) if pos != 0 && coeff.unsigned_abs() < ac.thresh => {
+                (ac.small_candidates(coeff), SMALL_CODED, false, false)
+            }
+            _ => {
+                let cand = match ac {
+                    Some(ac) if pos != 0 => ac.candidates(coeff),
+                    _ => candidates(block, pos, coeff),
+                };
+                let coded = cand.map(|slots| slots.map(|(quant, _)| Coded::new(quant, is_lf)));
+                let mut all = coded.iter().flatten();
+                let has_br = all.clone().any(|coded| coded.br != u8::MAX);
+                let has_remainder = all.any(|coded| coded.remainder != NO_REMAINDER);
+                (cand, coded, has_br, has_remainder)
+            }
+        };
+        let sign = if c == 0 { dc_sign } else { BIT };
 
         let mut next = cost;
         let mut pick = u8x16::splat(simd, START << 2);
@@ -568,26 +738,7 @@ fn trellis<S: Simd>(
         cost = next;
     }
 
-    let (mut state, best) = (0..TCQ_STATES)
-        .map(|t| (t, cost[t]))
-        .min_by_key(|&(_, j)| j)
-        .unwrap_or((0, u64::MAX));
-    if zero_suffix[0].saturating_add(weigh(rates.eob(block, 0))) <= best {
-        return 0;
-    }
-    for (c, ((picks, magnitudes), &pos)) in steps.iter().zip(scan).enumerate() {
-        let (from, k) = (
-            usize::from(picks[state] >> 2),
-            usize::from(picks[state] & 3),
-        );
-        let pos = usize::from(pos);
-        levels[pos] = sign(coeffs[pos]) * magnitudes[usize::from(QUANTIZERS[from])][k] as i32;
-        if from >= TCQ_STATES {
-            return c + 1;
-        }
-        state = from;
-    }
-    end
+    *cost
 }
 
 /// A `Coded::remainder` of a level without a remainder.

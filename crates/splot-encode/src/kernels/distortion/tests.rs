@@ -282,3 +282,36 @@ fn accumulators_hold_the_largest_differences() {
     check_largest_difference::<u8>(255);
     check_largest_difference::<u16>(1023);
 }
+
+#[test]
+fn sad_row_matches_scalar_at_lane_and_accumulator_boundaries() {
+    fn check_all<T: ReconSample>(max: u16) {
+        let hi = T::try_from_u16(max).unwrap();
+        let lo = T::default();
+        for (w, h) in [
+            (4, 4),
+            (4, 32),
+            (4, 64),
+            (4, 256),
+            (8, 4),
+            (8, 32),
+            (8, 256),
+        ] {
+            let dims = BlockDims::new(w, h).unwrap();
+            for count in [0, 1, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 49, 65] {
+                check_sad_row::<T>((w, h), (w + 3, w + count + 1), (count, 0), count as u32 + 9);
+            }
+            let (sa, sb, count) = (w, w + 64, 65);
+            let src = vec![lo; (h - 1) * sa + w];
+            let pred: Vec<T> = (0..(h - 1) * sb + w + count - 1)
+                .map(|i| if i & 1 == 0 { hi } else { lo })
+                .collect();
+            let (mut simd, mut scalar) = (vec![0; count], vec![1; count]);
+            SimdKernels.sad_row(&src, sa, &pred, sb, dims, &mut simd);
+            ScalarKernels.sad_row(&src, sa, &pred, sb, dims, &mut scalar);
+            assert_eq!(simd, scalar, "extremes {w}x{h} {}", T::TYPE_NAME);
+        }
+    }
+    check_all::<u8>(255);
+    check_all::<u16>(1023);
+}
