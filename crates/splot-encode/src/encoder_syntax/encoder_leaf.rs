@@ -1000,10 +1000,14 @@ impl EncoderInterTile {
         }))
     }
 
-    /// The luma SATD kept for `key`.
-    pub(crate) fn score(&self, key: &ScoreKey) -> Option<u64> {
-        let kept = self.scores.get(key.place())?.as_ref();
-        kept.and_then(|(known, satd)| (known == key).then_some(*satd))
+    /// The luma SATD kept for `key`, in place of the next [`Self::predict`].
+    pub(crate) fn score(&mut self, key: &ScoreKey) -> Option<u64> {
+        let (known, satd) = self.scores.get(key.place())?.as_ref()?;
+        if known != key {
+            return None;
+        }
+        self.last_resolved = None;
+        Some(*satd)
     }
 
     /// Keeps the luma SATD `satd` for `key` in place of the one there.
