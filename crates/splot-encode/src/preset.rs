@@ -124,7 +124,7 @@ pub struct PresetParams {
     /// `1` codes the type whose coefficients cost least in the price of the
     /// first partition pass, without a trial, and looks at no other type when
     /// `DCT_DCT` costs at most ten levels. `2` at p6 and for the inter frames
-    /// of p4 and p5, `1` at p10.
+    /// of p4 and p5, `1` at p9 and p10.
     pub tx_type_model_keep: Levels<u8>,
     /// Residual-guided luma transform-type early exit (`0..=2`): `0` disables
     /// early exit; `1` evaluates `DCT_DCT` first when offered and skips the
@@ -235,7 +235,7 @@ pub struct PresetParams {
     /// holds, so that the last frames of a mini-GOP and the base frame of the
     /// next are coded in parallel. It applies to the constant-quality modes
     /// without temporal layers, open-loop keys, switch frames or repeats. `255` sets
-    /// no limit. `1` at p10, whose wall time counts more than its rate.
+    /// no limit.
     pub reference_layers: u8,
     /// Strength in percent of the block-level temporal model: each
     /// superblock's qindex and lambda move with the importance of its

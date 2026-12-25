@@ -89,6 +89,11 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             tpl_delta_q: 0,
             tf_frames: Levels::all(0),
             tx_type_model_keep: Levels::all(0),
+            tcq: if fast {
+                Levels::all(false)
+            } else {
+                natural.tcq
+            },
             cctx: true,
             cfl_zero_alpha: i == 0,
             df_sub_pu: i == 0,

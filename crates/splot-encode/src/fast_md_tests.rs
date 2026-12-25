@@ -836,12 +836,11 @@ fn noisy_pan(cfg: &Config) -> [SourceFrame; 9] {
 }
 
 /// New noise in every frame makes the mean of two references a better
-/// prediction than one reference. Preset 10 has `tip` 0 and
-/// `compound_candidates` 1; of these presets only 8 has `opfl`. Level 2 tries
-/// references 0 to 2, so a `NEARMV` of a later one is TIP.
+/// prediction than one reference. Preset 10 has `tip` 0 and no `opfl`. Level 2
+/// tries references 0 to 2, so a `NEARMV` of a later one is TIP.
 #[test]
 fn fast_md_level2_codes_tip_second_skip_mode_searched_compounds_and_optical_flow() {
-    for (preset, has_all, has_optflow) in [(8, true, true), (9, true, false), (10, false, false)] {
+    for (preset, has_tip_and_optflow) in [(8, true), (9, true), (10, false)] {
         let mut cfg = Config::new(192, 128);
         cfg.preset = Preset::new(preset).unwrap();
         cfg.rate_control = RateControlMode::ConstantQp { qp: 140 };
@@ -890,7 +889,7 @@ fn fast_md_level2_codes_tip_second_skip_mode_searched_compounds_and_optical_flow
         }
         assert_eq!(
             [skip > 0, tip > 0, compound > 0, optflow > 0],
-            [true, has_all, has_all, has_optflow],
+            [true, has_tip_and_optflow, true, has_tip_and_optflow],
             "preset {preset}: {skip} SKIPMODE, {tip} TIP, {compound} compound, {optflow} optical flow"
         );
     }
