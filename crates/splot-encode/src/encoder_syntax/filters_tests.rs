@@ -11,6 +11,7 @@ use splot_core::headers::frame::{
     WienerNsFrameFilterBank, WienerNsFrameFilterClass,
 };
 use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
+use splot_parallel::{ThreadCount, WorkerPool};
 use splot_recon::{BitDepth, DecodedFrameInfo, OutputIndex, PixelFormat, PlaneSize};
 
 use super::super::{EncoderReferences, GdfGrid, Ist, TxType, gdf_errors};
@@ -240,8 +241,9 @@ fn check_cell_classes(bit_depth: BitDepthIdc, cdef_and_ccso: bool) {
         i32::from(plane.samples()[y * plane.stride_samples() + x])
     };
     let filtered =
-        apply_loop_filters(seq, core, recorder, &frame, (cdef, ccso, None), &[]).unwrap();
-    let out = apply_loop_filters(seq, core, recorder, &frame, (cdef, ccso, None), lr_on).unwrap();
+        apply_loop_filters(seq, core, recorder, &frame, (cdef, ccso, None), &[], None).unwrap();
+    let out =
+        apply_loop_filters(seq, core, recorder, &frame, (cdef, ccso, None), lr_on, None).unwrap();
     let restored = apply_loop_restoration(
         seq,
         core,
@@ -251,6 +253,7 @@ fn check_cell_classes(bit_depth: BitDepthIdc, cdef_and_ccso: bool) {
             filtered: &filtered,
         },
         lr_on,
+        None,
     )
     .unwrap();
     for id in [PlaneId::Y, PlaneId::U, PlaneId::V] {
@@ -273,6 +276,7 @@ fn check_cell_classes(bit_depth: BitDepthIdc, cdef_and_ccso: bool) {
                 filtered: &filtered,
             },
             lr_on,
+            None,
         )
         .unwrap();
         assert_ne!(
@@ -374,6 +378,7 @@ fn apply_loop_restoration_rejects_mismatched_frame_geometry() {
             filtered: &full,
         },
         &[],
+        None,
     )
     .expect("matching sample geometry with different output index must succeed");
     for other in [&smaller, &ten_bit] {
@@ -386,6 +391,7 @@ fn apply_loop_restoration_rejects_mismatched_frame_geometry() {
                 filtered: &full,
             },
             &[],
+            None,
         )
         .expect_err("mismatched geometry must be rejected");
         assert!(
@@ -410,6 +416,7 @@ fn stage_results<T: CodecSample>(
     case: &Case,
     chroma: PixelFormat,
     size: (usize, usize),
+    workers: Option<&WorkerPool>,
 ) -> StageResults {
     let (seq, core, recorder) = (&case.seq, &case.core, &case.recorder);
     let refs = EncoderReferences::new(seq).unwrap();
@@ -422,14 +429,15 @@ fn stage_results<T: CodecSample>(
     let coded = textured::<T>(BitDepth::Eight, chroma, size);
     let filter = |gdf, lr_on| {
         let syntax = (&*case.cdef, &*case.ccso, gdf);
-        apply_loop_filters(seq, core, recorder, &coded, syntax, lr_on).unwrap()
+        apply_loop_filters(seq, core, recorder, &coded, syntax, lr_on, workers).unwrap()
     };
     let (unrestored, full) = (filter(None, &[]), filter(Some(gdf), &case.lr_on));
     let sources = RestorationSources {
         deblocked: &coded,
         filtered: &unrestored,
     };
-    let restored = apply_loop_restoration(seq, core, recorder, sources, &case.lr_on).unwrap();
+    let restored =
+        apply_loop_restoration(seq, core, recorder, sources, &case.lr_on, workers).unwrap();
     let pair = (&coded, &unrestored);
     let source = [PlaneId::Y, PlaneId::U, PlaneId::V]
         .map(|id| coded.plane(id).map(splot_recon::Plane::as_plane_ref));
@@ -456,9 +464,11 @@ fn stage_results<T: CodecSample>(
 }
 
 /// Every stage that filters, restores, classifies, compares, hashes or merges
-/// whole frames gives the same result for 8-bit samples in `u8` and in `u16`.
+/// whole frames gives the same result for 8-bit samples in `u8` and in `u16`,
+/// and on one and on three threads.
 #[test]
-fn frame_stages_agree_between_sample_types() {
+fn frame_stages_agree_between_sample_types_and_thread_counts() {
+    let pool = WorkerPool::new(ThreadCount::from_count_or_auto(3)).unwrap();
     for (idc, chroma, size) in [
         (ChromaFormatIdc::Yuv420, PixelFormat::Yuv420, (200, 136)),
         (ChromaFormatIdc::Yuv444, PixelFormat::Yuv444, (136, 200)),
@@ -472,11 +482,15 @@ fn frame_stages_agree_between_sample_types() {
             ..FrameTiles::default()
         };
         let case = Case::new((BitDepthIdc::Eight, idc), size, &filters, &tiles);
-        let eight = stage_results::<u8>(&case, chroma, size);
-        assert!(
-            eight == stage_results::<u16>(&case, chroma, size),
-            "{chroma:?}"
-        );
+        let eight = stage_results::<u8>(&case, chroma, size, None);
+        for workers in [None, Some(&pool)] {
+            assert!(
+                eight == stage_results::<u16>(&case, chroma, size, workers),
+                "{chroma:?}"
+            );
+        }
+        let pooled = stage_results::<u8>(&case, chroma, size, Some(&pool));
+        assert!(eight == pooled, "{chroma:?}");
         for (i, frame) in eight.frames.iter().enumerate() {
             assert!(!eight.frames[..i].contains(frame), "{chroma:?}: frame {i}");
         }

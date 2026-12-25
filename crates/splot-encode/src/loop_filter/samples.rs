@@ -9,6 +9,7 @@
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::SequenceHeader;
 use splot_decode::codec_shared::CodecSample;
+use splot_parallel::WorkerPool;
 use splot_recon::{
     CurrentFrameWorkspace, DecodedFrame, DecodedFrameInfo, Plane, PlaneId, PlaneSlice, ReconSample,
 };
@@ -60,6 +61,7 @@ pub(super) struct Frames<'a, T: ReconSample> {
     seq: &'a SequenceHeader,
     recorder: &'a FilterRecorder,
     source: [Option<PlaneSlice<'a, T>>; 3],
+    workers: Option<&'a WorkerPool>,
     recon: DecodedFrame<T>,
     /// The kept frame of each stage after [`Stage::Recon`].
     kept: [Option<DecodedFrame<T>>; 3],
@@ -81,13 +83,14 @@ impl<'a> FilterFrames<'a> {
         seq: &'a SequenceHeader,
         recorder: &'a FilterRecorder,
         source: &'a Source,
+        workers: Option<&'a WorkerPool>,
         (core, tiles): (&FrameHeaderCore, Vec<TileRecon>),
     ) -> Result<Self> {
         Ok(match source {
             Source::Eight(source) => {
                 let tiles = tiles.into_iter().map(TileRecon::eight);
                 Self::Eight(Frames::new(
-                    (seq, recorder),
+                    (seq, recorder, workers),
                     source,
                     (core, tiles.collect()),
                 )?)
@@ -95,7 +98,7 @@ impl<'a> FilterFrames<'a> {
             Source::Ten(source) => {
                 let tiles = tiles.into_iter().map(TileRecon::ten);
                 Self::Ten(Frames::new(
-                    (seq, recorder),
+                    (seq, recorder, workers),
                     source,
                     (core, tiles.collect()),
                 )?)
@@ -194,7 +197,11 @@ impl<'a, T: ReconSample> Frames<'a, T> {
     /// [`FilterFrames::new`] for `tiles`, which are `None` where a tile has
     /// another sample type.
     fn new(
-        (seq, recorder): (&'a SequenceHeader, &'a FilterRecorder),
+        (seq, recorder, workers): (
+            &'a SequenceHeader,
+            &'a FilterRecorder,
+            Option<&'a WorkerPool>,
+        ),
         source: &'a PaddedSource<T>,
         (core, tiles): (&FrameHeaderCore, Option<Vec<CurrentFrameWorkspace<T>>>),
     ) -> Result<Self> {
@@ -209,6 +216,7 @@ impl<'a, T: ReconSample> Frames<'a, T> {
             seq,
             recorder,
             source,
+            workers,
             recon,
             kept: [None, None, None],
         })
@@ -319,10 +327,10 @@ impl<T: CodecSample> Frames<'_, T> {
                 deblocked: self.frame(Stage::Deblocked),
                 filtered: frame,
             };
-            return apply_loop_restoration(seq, core, recorder, sources, lr_on)
+            return apply_loop_restoration(seq, core, recorder, sources, lr_on, self.workers)
                 .map_err(coding("loop restoration"));
         }
-        apply_loop_filters(seq, core, recorder, frame, choices, lr_on)
+        apply_loop_filters(seq, core, recorder, frame, choices, lr_on, self.workers)
             .map_err(coding("loop filters"))
     }
 

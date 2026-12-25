@@ -365,13 +365,13 @@ fn ccso_classes_match_the_decoder_output(tiled: bool) {
         let on = vec![vec![1; grid.rows * grid.cols]; 3];
         let recorder = FilterRecorder::new(&seq, &core).unwrap();
         let out = by_depth!(map &recon, recon => {
-            apply_loop_filters(&seq, &core, &recorder, recon, (&[], &on, None), &[]).unwrap()
+            apply_loop_filters(&seq, &core, &recorder, recon, (&[], &on, None), &[], None).unwrap()
         });
         let source = SourceFrame::new(&config, 0, out.samples()).unwrap();
         let (width, height) = (config.width as usize, config.height as usize);
         let padded = Source::new(&source, config.chroma, width + 8, height + 8);
         let tiles = (0..tile_count(&core)).map(|_| recon.tile()).collect();
-        let frames = FilterFrames::new(&seq, &recorder, &padded, (&core, tiles)).unwrap();
+        let frames = FilterFrames::new(&seq, &recorder, &padded, None, (&core, tiles)).unwrap();
         let input = CcsoInput {
             seq: &seq,
             core: &core,

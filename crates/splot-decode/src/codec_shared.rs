@@ -9,6 +9,7 @@ use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::simd::SimdBackend;
 use splot_core::span::ByteOffset;
+use splot_parallel::WorkerPool;
 use splot_recon::{
     BitDepth, CurrentFrameSurface, CurrentFrameWorkspace, DecodedFrame, FramePlaneSamples,
     LoopRestorationSource, ReconSample,
@@ -61,12 +62,12 @@ codec_sample! {
     ///
     /// The methods are compiled in this crate for each sample type. [`ReconSample`] seals the trait.
     pub trait CodecSample {
-        /// Runs the loop filters of the frame `core` (§ 7.2) on the samples of `sink`.
-        fn filter_frame(backend: SimdBackend, sink: WienerNsLrReconSink<Self>, core: Arc<FrameHeaderCore>, disable_loopfilters_across_tiles: bool, deblock_quant_deltas: deblock::DeblockQuantDeltas) -> Result<DecodedFrame<Self>> =>
-            sink.into_filtered_frame(backend, core, disable_loopfilters_across_tiles, deblock_quant_deltas, None).and_then(frozen_frame);
-        /// Runs only the loop restoration of the frame `core` on the post-CDEF/CCSO samples of `sink`, with the § 7.20.2 rows outside a stripe from `deblocked`.
-        fn restore_frame(backend: SimdBackend, sink: WienerNsLrReconSink<Self>, core: FrameHeaderCore, disable_loopfilters_across_tiles: bool, deblocked: &DecodedFrame<Self>) -> Result<DecodedFrame<Self>> =>
-            sink.into_restored_frame(backend, core, disable_loopfilters_across_tiles, deblocked).and_then(frozen_frame);
+        /// Runs the loop filters of the frame `core` (§ 7.2) on the samples of `sink`, on the threads of `workers`.
+        fn filter_frame(backend: SimdBackend, sink: WienerNsLrReconSink<Self>, core: Arc<FrameHeaderCore>, disable_loopfilters_across_tiles: bool, deblock_quant_deltas: deblock::DeblockQuantDeltas, workers: Option<&WorkerPool>) -> Result<DecodedFrame<Self>> =>
+            sink.into_filtered_frame(backend, core, disable_loopfilters_across_tiles, deblock_quant_deltas, None, workers).and_then(frozen_frame);
+        /// Runs only the loop restoration of the frame `core` on the post-CDEF/CCSO samples of `sink`, with the § 7.20.2 rows outside a stripe from `deblocked`, on the threads of `workers`.
+        fn restore_frame(backend: SimdBackend, sink: WienerNsLrReconSink<Self>, core: FrameHeaderCore, disable_loopfilters_across_tiles: bool, deblocked: &DecodedFrame<Self>, workers: Option<&WorkerPool>) -> Result<DecodedFrame<Self>> =>
+            sink.into_restored_frame(backend, core, disable_loopfilters_across_tiles, deblocked, workers).and_then(frozen_frame);
         /// Adds the GDF error (§ 7.20.5) of each luma sample of one stripe to `output`. `geometry` has the frame width and height, the first row, the height and the stride of the stripe. `cdef` has its samples after CDEF and CCSO with their stride, and `row` gives the source rows outside it.
         fn add_gdf_errors['a](backend: SimdBackend, core: &FrameHeaderCore, geometry: (usize, usize, usize, usize, usize), cdef: (&'a [Self], usize), output: &mut [Self], grid: Option<&gdf::GdfBlockGrid>, bit_depth: BitDepth, disable_loopfilters_across_tiles: bool, reference: Option<gdf::GdfReferenceContext>, bru_modes: Option<&bru::BruModeMap>, row: &dyn Fn(LoopRestorationSource, usize) -> Option<&'a [Self]>) -> Result<()> =>
             gdf::apply_stripe(backend, core, geometry, Some(cdef), output, (grid, None), bit_depth, disable_loopfilters_across_tiles, reference, bru_modes, true, row);

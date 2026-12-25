@@ -6,6 +6,7 @@
 use parking_lot::Mutex;
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::simd::SimdBackend;
+use splot_parallel::WorkerPool;
 use splot_recon::{
     BitDepth, CurrentFrameWorkspace, DecodedFrame, FramePlaneSamples, LoopRestorationSource,
     PlaneId, PlaneSize, ReconError, ReconSample,
@@ -213,13 +214,13 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
             if self.workspace.is_some() { return Err(lr_pipeline_state_error()); }
             progress.begin(&setup.ranges)?; Ok(OwnedFilterSetup { setup, progress })
         };
-        /// Runs the full rolling loop-filter pipeline inline and returns the filtered frame with recycled records.
-        pub(crate) fn into_filtered_frame(self, backend: SimdBackend, core: Arc<FrameHeaderCore>, disable_loopfilters_across_tiles: bool, deblock_quant_deltas: DeblockQuantDeltas, writer: Option<FrameSlotWriter<T>>) -> FrozenFrame<T> => {
+        /// Runs the full rolling loop-filter pipeline and returns the filtered frame with recycled records.
+        pub(crate) fn into_filtered_frame(self, backend: SimdBackend, core: Arc<FrameHeaderCore>, disable_loopfilters_across_tiles: bool, deblock_quant_deltas: DeblockQuantDeltas, writer: Option<FrameSlotWriter<T>>, workers: Option<&WorkerPool>) -> FrozenFrame<T> => {
             let setup = self.into_owned_filter_setup(core, disable_loopfilters_across_tiles, writer.as_ref().map(FrameSlotWriter::progress_handle))?;
-            OwnedFilterFrontier::start(setup, deblock_quant_deltas, None)?.run_inline(backend, None)?.finish(writer).0
+            OwnedFilterFrontier::start(setup, deblock_quant_deltas, None)?.run(backend, None, workers)?.finish(writer).0
         };
         /// Runs loop restoration alone over post-CDEF/CCSO samples with § 7.20.2 rows from `deblocked`.
-        pub(crate) fn into_restored_frame(self, backend: SimdBackend, mut core: FrameHeaderCore, disable_loopfilters_across_tiles: bool, deblocked: &DecodedFrame<T>) -> FrozenFrame<T> => {
+        pub(crate) fn into_restored_frame(self, backend: SimdBackend, mut core: FrameHeaderCore, disable_loopfilters_across_tiles: bool, deblocked: &DecodedFrame<T>, workers: Option<&WorkerPool>) -> FrozenFrame<T> => {
             let key = |i: splot_recon::DecodedFrameInfo| (i.bit_depth(), i.pixel_format(), i.coded_luma_size(), i.storage_luma_size());
             if key(deblocked.info()) != key(self.fields.info) { return Err(lr_pipeline_state_error()); }
             let mut ext = [None; 3];
@@ -236,7 +237,7 @@ impl<T: ReconSample> WienerNsLrReconSink<T> {
             if ext[0].is_none() { return Err(lr_pipeline_state_error()); }
             (core.deblocking_filter_params, core.cdef_params, core.ccso_params, core.gdf_params) = (None, None, None, None);
             let setup = self.into_owned_filter_setup(Arc::new(core), disable_loopfilters_across_tiles, None)?;
-            OwnedFilterFrontier::start(setup, DeblockQuantDeltas::default(), None)?.run_inline(backend, Some(ext))?.finish(None).0
+            OwnedFilterFrontier::start(setup, DeblockQuantDeltas::default(), None)?.run(backend, Some(ext), workers)?.finish(None).0
         };
     }
 }
@@ -272,6 +273,14 @@ impl<T: ReconSample> OwnedFilterFrontier<T> {
         pub(crate) fn advance(&mut self, backend: SimdBackend) -> Result<Option<OwnedFilterJob<T>>> => {
             let Some(stripe) = self.deblock_next_stripe(backend)? else { return Ok(None); };
             OwnedFilterSetup::window_job(&self.setup, stripe, &mut self.rows, &mut self.carry)?.ok_or_else(lr_pipeline_state_error).map(Some)
+        };
+        /// Filters every stripe: with more than one thread in `workers`, as jobs of that pool after the deblocking of the frame.
+        pub(crate) fn run(mut self, backend: SimdBackend, external_deblocked: Option<ExternalDeblocked<'_, T>>, workers: Option<&WorkerPool>) -> Result<OwnedFilterFinish<T>> => {
+            let Some(workers) = workers.filter(|w| w.threads().get() > 1 && self.stripes() > 1) else { return self.run_inline(backend, external_deblocked); };
+            let mut jobs = Vec::with_capacity(self.stripes());
+            while let Some(job) = self.advance(backend)? { jobs.push(job); }
+            workers.try_map(jobs, |job| job.run(backend, external_deblocked))?;
+            self.finish()
         };
         pub(crate) fn run_inline(mut self, backend: SimdBackend, external_deblocked: Option<ExternalDeblocked<'_, T>>) -> Result<OwnedFilterFinish<T>> => {
             let mut fringes = setup_ref(&self.setup).ok().filter(|s| !s.ranges.is_empty()).and_then(OwnedFilterSetup::take_spare_planes).map(StripeFringes::from_samples).unwrap_or_default();
@@ -464,14 +473,14 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
             }
             Ok(())
         };
-        fn run_window(&self, backend: SimdBackend, stripe: usize, (fringes, plan): FilledStripe<T>) -> Result<()> => {
+        fn run_window(&self, backend: SimdBackend, stripe: usize, (fringes, plan): FilledStripe<T>, external_deblocked: Option<ExternalDeblocked<'_, T>>) -> Result<()> => {
             let range = self.ranges.get(stripe).copied().ok_or_else(lr_pipeline_state_error)?;
             let (snap, plan) = if let Some(plan) = plan { (None, plan) } else {
                 let snap = match &self.stream { Some(s) => s.snapshot_or_finalized(range, self.tile_row_fringes(range))?, None => None };
                 let plan = self.stripe_plan_with(&self.resolved_grids(snap.as_ref()), range, snap.is_some());
                 (snap, plan)
             };
-            let result = self.run_stripe(backend, stripe, &fringes, (plan, snap.as_ref()), None);
+            let result = self.run_stripe(backend, stripe, &fringes, (plan, snap.as_ref()), external_deblocked);
             self.give_spare_planes(fringes.into_samples());
             result
         };
@@ -670,7 +679,7 @@ impl<T: ReconSample> OwnedFilterSetup<T> {
 impl<T: ReconSample> OwnedFilterJob<T> {
     def_fns! {
         pub(crate) const fn stripe(&self) -> usize => self.stripe;
-        pub(crate) fn run(self, backend: SimdBackend) -> Result<()> => setup_ref(&self.setup)?.run_window(backend, self.stripe, self.window);
+        pub(crate) fn run(self, backend: SimdBackend, external_deblocked: Option<ExternalDeblocked<'_, T>>) -> Result<()> => setup_ref(&self.setup)?.run_window(backend, self.stripe, self.window, external_deblocked);
     }
 }
 

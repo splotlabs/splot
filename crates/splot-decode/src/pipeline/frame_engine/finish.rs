@@ -99,7 +99,7 @@ pub(crate) fn finish_walked_frame<T: ReconSample>(
         deblock_quant_deltas,
     } = walked;
     let (frame, records) = crate::test_support::with_auto_backend!(be => {
-        sink.into_filtered_frame(be, core, disable_loopfilters_across_tiles, deblock_quant_deltas, None)
+        sink.into_filtered_frame(be, core, disable_loopfilters_across_tiles, deblock_quant_deltas, None, None)
     })?;
     writer.complete(frame.ok_or_else(crate::filters::wienerns_lr::recon::lr_pipeline_state_error)?);
     Ok(records)
