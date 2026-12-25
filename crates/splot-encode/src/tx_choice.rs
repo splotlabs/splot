@@ -276,9 +276,9 @@ pub(crate) fn record_tx_evals(count: usize) {
 /// coded as `levels` at the front of `residual`, with the decoder's
 /// dequantization and inverse transforms.
 pub(crate) fn decode_residual(
-    syntax: &IntraTileSyntax,
+    syntax: &mut IntraTileSyntax,
     tx: &TransformBlock,
-    levels: &[i32],
+    (levels, known_eob): (&[i32], Option<usize>),
     (qindex, bit_depth): (u32, BitDepth),
     [residual, dequant]: [&mut Vec<i32>; 2],
 ) -> Result<()> {
@@ -311,16 +311,37 @@ pub(crate) fn decode_residual(
     let backend = crate::simd_backend().ok_or(splot_recon::ReconError::ArithmeticOverflow {
         context: "SIMD backend",
     })?;
-    transform_block_residual_with(
-        backend,
-        &syntax.decoder_quant(tx, levels)?,
-        &params,
-        &transform,
-        syntax.secondary_transform(tx)?.as_ref(),
-        (dequant, transform_scratch),
-        residual,
-    )?;
-    Ok(())
+    let secondary = syntax.secondary_transform(tx)?;
+    if !tcq || levels.is_empty() {
+        transform_block_residual_with(
+            backend,
+            levels,
+            &params,
+            &transform,
+            secondary.as_ref(),
+            (dequant, transform_scratch),
+            residual,
+        )?;
+        return Ok(());
+    }
+    let mut quant_buf = core::mem::take(&mut syntax.residual.quant);
+    let res = syntax
+        .decoder_quant_into(tx, levels, known_eob, &mut quant_buf)
+        .map_err(TileWriterError::from)
+        .and_then(|quant| {
+            transform_block_residual_with(
+                backend,
+                quant,
+                &params,
+                &transform,
+                secondary.as_ref(),
+                (dequant, transform_scratch),
+                residual,
+            )
+            .map_err(TileWriterError::from)
+        });
+    syntax.residual.quant = quant_buf;
+    res
 }
 
 #[cfg(test)]

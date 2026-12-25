@@ -944,6 +944,7 @@ pub(crate) struct SavedTileCdfs(TileCdfSubset);
 pub(crate) struct ResidualScratch {
     pub(crate) levels: Vec<Vec<i32>>,
     pub(crate) eobs: Vec<usize>,
+    pub(crate) quant: Vec<i32>,
     pub(crate) coeff_grid: Option<CoeffLevels>,
 }
 

@@ -816,8 +816,12 @@ impl IntraTileSyntax {
                     .rposition(|&pos| levels[usize::from(pos)] != 0)
                     .map_or(0, |last| last + 1),
             };
-            let quant = self.decoder_quant(&coded, levels)?;
-            self.reconstruct_with(index, &quant, eob, &coded)?;
+            let mut quant_buf = core::mem::take(&mut self.residual.quant);
+            let res = self
+                .decoder_quant_into(&coded, levels, Some(eob), &mut quant_buf)
+                .and_then(|quant| self.reconstruct_with(index, quant, eob, &coded));
+            self.residual.quant = quant_buf;
+            res?;
         }
         if let Some(leaf) = &self.recon.leaf {
             let (plan_index, decoded) = (leaf.plan_index(index)?, &mut self.recon.block_decoded);
