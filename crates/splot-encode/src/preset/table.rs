@@ -209,6 +209,8 @@ preset_table! {
         dip:                   [ true, false, false, false, false, false, false, false, false, false, false],
         "Number of derived intra prediction candidates to test."
         dip_trials:            [    4,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
+        "Rank luma base, angle-delta, and DIP shortlist candidates by SATD plus mode syntax rate."
+        intra_rate_rank:       [false, false, false, false, false, false, false, false, false, false, false],
     }
     Transform {
         "Number of ranked candidates that receive full quantization and transform search. Use 255 for all candidates or 0 for only the final leaf trial."

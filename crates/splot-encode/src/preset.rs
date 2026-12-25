@@ -732,6 +732,9 @@ pub struct PresetParams {
     /// DIP predictions by SATD that get an RD trial: `1` gives the best one
     /// a trial when it beats the best angular SATD; more drop that gate.
     pub dip_trials: u8,
+    /// Rank luma base, angle-delta, and DIP shortlist candidates by SATD plus
+    /// exact mode syntax rate (§ 5.20.5.5, § 5.20.7.9).
+    pub intra_rate_rank: bool,
     /// Leaves wider or taller than 64 also try inter, skip-mode and compound
     /// predictions; off, they code intra only.
     pub large_inter: bool,
