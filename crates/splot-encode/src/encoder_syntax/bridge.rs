@@ -292,15 +292,12 @@ mod tests {
             let key_frame = by_depth!(map sample_type(bit_depth), () => {
                 patterned_frame(320, 200, bit_depth, pixel_format)
             });
-            refs.update(
-                &key_core,
-                SharedRecon::new(key_frame),
-                &start,
-                &[tile],
-                &[],
-                (EmbeddedLayerId::BASE, TemporalLayerId::BASE),
-            )
-            .unwrap();
+            let key = SharedRecon::new(key_frame);
+            let key = refs
+                .settled(key_core.clone(), key, &start, &[tile], &[])
+                .unwrap();
+            let layers = (EmbeddedLayerId::BASE, TemporalLayerId::BASE);
+            refs.store(key, layers).unwrap();
 
             let b1 = build_bridge_frame_header(
                 &view,

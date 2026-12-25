@@ -259,7 +259,8 @@ impl IntraFrameCoder {
                     );
                     (bits != 8).then_some(bits)
                 },
-                explicit_ref_frame_map: preset.explicit_refs > 0,
+                explicit_ref_frame_map: preset.explicit_refs > 0
+                    || crate::encoder::overlaps(config, preset, false),
                 seq_tiles: match config.tiles {
                     TileLayout::Auto | TileLayout::Uniform { .. } if preset.seq_tile_info > 0 => {
                         let size = (config.width, config.height);
@@ -372,15 +373,15 @@ impl FrameCoder for IntraFrameCoder {
     fn encode_wave(&self, wave: &[(&SourceFrame, GopFrame, u16)]) -> Result<Vec<CodedFrame>> {
         let refreshes = |index: usize| wave[index].1.refresh_frame_flags != 0;
         let parents: Vec<Option<usize>> = (0..wave.len())
-            .scan(None, |last, index| {
-                let parent = *last;
-                if refreshes(index) {
-                    *last = Some(index);
-                }
-                Some(parent)
+            .map(|index| {
+                let references = wave[index].1.ref_slots;
+                (0..index)
+                    .rev()
+                    .find(|&parent| wave[parent].1.refresh_frame_flags & references != 0)
             })
             .collect();
         let coded: Vec<OnceLock<CodedFrame>> = wave.iter().map(|_| OnceLock::new()).collect();
+        let states: Vec<OnceLock<CodedState>> = wave.iter().map(|_| OnceLock::new()).collect();
         let missing = || Error::Unsupported {
             what: "a frame coded before its references",
         };
@@ -388,10 +389,7 @@ impl FrameCoder for IntraFrameCoder {
             let (source, plan, qp) = &wave[index];
             let state = match parents[index] {
                 None => &self.state,
-                Some(parent) => {
-                    let next = coded[parent].get().and_then(|frame| frame.next.as_ref());
-                    &next.ok_or_else(missing)?.0
-                }
+                Some(parent) => states[parent].get().ok_or_else(missing)?,
             };
             let quant = self.superblock_quant(plan, source, *qp);
             let mut frame = self.code_frame(state, source, plan, *qp, &quant)?;
@@ -403,7 +401,7 @@ impl FrameCoder for IntraFrameCoder {
                 frame.temporal_unit.extend(obu?);
             }
             if parents[index + 1..].contains(&Some(index)) {
-                frame.next = Some(state.after(&mut frame)?);
+                let _ = states[index].set(state.after(&mut frame)?);
             }
             let _ = coded[index].set(frame);
             Ok(())
@@ -478,13 +476,7 @@ impl FrameCoder for IntraFrameCoder {
         if let Some(inactive) = frame.bru_inactive.take() {
             return bru::commit_bru_inactive(self, inactive, frame.recon.share());
         }
-        let core = match frame.next.take() {
-            Some((state, stored)) => {
-                self.state = state;
-                stored
-            }
-            None => self.state.store(frame)?,
-        };
+        let core = self.state.store(frame)?;
         let refreshed = core.refresh_frame_flags.unwrap_or(u32::MAX);
         if let Some(bru_source) = frame.bru_source.take().filter(|_| refreshed & 1 == 1) {
             self.slot0_source = Some(bru_source);
@@ -1310,7 +1302,7 @@ impl IntraFrameCoder {
             recon: SharedRecon::new(recon),
             frame_type: plan.frame_type,
             display_index: plan.display_index,
-            next: None,
+            settled: None,
             reference: Some((core, initial, cdfs, ccso_blocks, layers, source_hashes)),
             tip_output: None,
             bru_inactive: None,
@@ -1436,7 +1428,7 @@ impl IntraFrameCoder {
                     frame_type: plan.frame_type,
                     display_index: plan.display_index,
                     reference: None,
-                    next: None,
+                    settled: None,
                     tip_output: Some(core),
                     bru_inactive: None,
                     bru_source: None,

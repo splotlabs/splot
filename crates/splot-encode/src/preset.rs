@@ -233,11 +233,11 @@ pub struct PresetParams {
     pub lookahead_frames: u8,
     /// The pyramid layers below the base that later frames may reference; the
     /// frames under them are coded in display order and refresh no slot. A
-    /// limit also plans two mini-GOPs as one run, which the lookahead then
-    /// holds, so that the last frames of a mini-GOP and the base frame of the
-    /// next are coded in parallel. It applies to the constant-quality modes
-    /// without temporal layers, open-loop keys, switch frames or repeats. `255` sets
-    /// no limit. `1` at p10, whose wall time counts more than its rate.
+    /// limit also lets a frame reference only the frames above it in the pyramid
+    /// and plans the mini-GOPs that the lookahead holds, at least two, as one
+    /// run, so that their frames are coded in parallel. It applies to the
+    /// constant-quality modes without temporal layers, open-loop keys, switch
+    /// frames or repeats. `255` sets no limit. `1` at p10, whose wall time counts more than its rate.
     pub reference_layers: u8,
     /// Strength in percent of the block-level temporal model: each
     /// superblock's qindex and lambda move with the importance of its

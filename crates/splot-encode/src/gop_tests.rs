@@ -375,10 +375,10 @@ fn leaf_frames_refresh_no_slot_and_code_in_waves() {
     assert!(leaves.is_empty());
 }
 
-/// With overlap, the frames that no frame waits for code with the references of
-/// the next mini-GOP, and alone when none follows.
+/// With overlap, the frames between two base frames code with the second one,
+/// and alone when none follows.
 #[test]
-fn overlapping_waves_end_after_the_last_reference() {
+fn overlapping_waves_end_after_the_last_base_frame() {
     for (layers, expected) in [
         (
             0,
@@ -391,9 +391,9 @@ fn overlapping_waves_end_after_the_last_reference() {
         (
             1,
             [
-                &[8, 4][..],
-                &[1, 2, 3, 5, 6, 7, 16, 12],
-                &[9, 10, 11, 13, 14, 15],
+                &[8][..],
+                &[4, 1, 2, 3, 5, 6, 7, 16],
+                &[12, 9, 10, 11, 13, 14, 15],
             ],
         ),
     ] {
@@ -412,6 +412,59 @@ fn overlapping_waves_end_after_the_last_reference() {
         }
         assert!(steps.is_empty());
         assert_eq!(waves, expected, "{layers} layers");
+    }
+}
+
+/// Under [`GopPlanner::with_parent_references`] a frame reaches the closest
+/// stored frame of a lower layer on each side, a base frame the last base
+/// frame, and of the other frames only the ancestors of these.
+#[test]
+fn frames_reference_only_their_ancestors() {
+    use std::collections::{BTreeMap, BTreeSet};
+    for (size, layers) in [4, 8, 16]
+        .into_iter()
+        .flat_map(|s| (0..=3).map(move |l| (s, l)))
+    {
+        let planner = GopPlanner::new(NonZeroU32::new(40).unwrap(), size)
+            .with_reference_layers(layers)
+            .with_parent_references(true);
+        let mut slots: [Option<u64>; DEFAULT_REF_SLOTS] = [None; DEFAULT_REF_SLOTS];
+        let mut stored: BTreeMap<u64, (u8, BTreeSet<u64>)> = BTreeMap::new();
+        let mut masked = 0;
+        for frame in coded_frames(planner, 100) {
+            let (display, case) = (frame.display_index, format!("{size} {layers} {frame:?}"));
+            if frame.frame_type == FrameType::Key {
+                slots = [None; DEFAULT_REF_SLOTS];
+                slots[0] = Some(display);
+                stored = BTreeMap::from([(display, (0, BTreeSet::new()))]);
+                continue;
+            }
+            let above = |&(_, held): &(&u64, &(u8, _))| held.0 < frame.layer.max(1);
+            let parents = [
+                stored.range(..display).rfind(above),
+                stored.range(display..).find(above),
+            ];
+            let parents = parents.into_iter().flatten();
+            let direct: BTreeSet<u64> = parents.clone().map(|(&parent, _)| parent).collect();
+            let mut ancestors = direct.clone();
+            ancestors.extend(parents.flat_map(|(_, held)| &held.1));
+            let held: BTreeSet<u64> = slots.iter().copied().flatten().collect();
+            let reached: BTreeSet<u64> = (0..DEFAULT_REF_SLOTS)
+                .filter(|slot| frame.ref_slots >> slot & 1 == 1)
+                .map(|slot| slots[slot].unwrap())
+                .collect();
+            assert!(direct.is_subset(&reached), "{case}");
+            assert!(reached.is_subset(&ancestors), "{case}");
+            assert_eq!(frame.explicit_map, reached != held, "{case}");
+            let primary = frame.primary_slot.unwrap();
+            assert_eq!(frame.ref_slots >> primary & 1, 1, "{case}");
+            masked += usize::from(frame.explicit_map);
+            if let Some(slot) = frame.first_refresh_slot() {
+                slots[slot as usize] = Some(display);
+                stored.insert(display, (frame.layer, ancestors));
+            }
+        }
+        assert_eq!(masked > 0, layers > 0, "{size} {layers}");
     }
 }
 
