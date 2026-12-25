@@ -23,7 +23,8 @@ use crate::headers::{FrameFilterParams, FrameWienerNs};
 use crate::symbol_encoder::adapt_cdf_u16;
 use splot_core::headers::frame::DECODE_NUM_FILTER_CLASSES;
 use splot_core::headers::frame::{
-    FrameHeaderCore, FrameRestorationType, FrameType, WienerNsFrameFilterBank,
+    FrameHeaderCore, FrameRestorationType, FrameType, RESTRICTED_ORDER_HINT,
+    WienerNsFrameFilterBank,
 };
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::symbol::Symbol;
@@ -639,6 +640,9 @@ impl Search<'_> {
             let Some(facts) = view.valid_facts(slot) else {
                 return;
             };
+            if facts.order_hint == RESTRICTED_ORDER_HINT {
+                return;
+            }
             let counts = facts.lr_frame_filter_class_counts;
             let held = if plane == 0 {
                 counts[0] > 0
