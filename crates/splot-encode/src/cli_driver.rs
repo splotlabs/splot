@@ -60,6 +60,7 @@ pub struct CliEncodeRequest {
     pub extended_layer: u8,
     pub atlas: bool,
     pub threads: ThreadCount,
+    pub sections: Option<NonZeroU32>,
     pub tiles: TileLayout,
     pub tile_widths: Vec<u32>,
     pub tile_heights: Vec<u32>,
@@ -326,6 +327,9 @@ impl CliEncodeRequest {
         }
     }
 }
+
+/// The input frames that the default of `--sections` lets wait.
+const DEFAULT_SECTION_BYTES: u64 = 1 << 30;
 
 fn ctx<T, E: std::fmt::Display>(
     res: Result<T, E>,
@@ -622,6 +626,19 @@ pub fn run(
     config.tile_groups = req.tile_groups;
     config.disable_loopfilters_across_tiles = req.disable_loopfilters_across_tiles;
     config.keyint = req.keyint;
+    config.sections = req.sections.unwrap_or_else(|| {
+        let section = (header.frame_bytes() as u64).saturating_mul(config.keyint.get().into());
+        let threads = if req.preset == 0 {
+            4 * config.threads.resolve().get()
+        } else {
+            1
+        };
+        let fit = (DEFAULT_SECTION_BYTES / section.max(1)).min(threads as u64);
+        u32::try_from(fit)
+            .ok()
+            .and_then(NonZeroU32::new)
+            .unwrap_or(NonZeroU32::MIN)
+    });
     config.resize_denominator = req.resize_denominator;
     config.resize_schedule.clone_from(&req.resize_schedule);
     config.bridge_frames = req.bridge_frames;

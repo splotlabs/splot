@@ -476,10 +476,10 @@ impl WorkerPool {
         }
     }
 
-    /// Runs `f` on this thread. When `urgent`, the jobs that `f` starts, and the jobs that
-    /// those start, get free workers before all other jobs. It does not change results.
+    /// Runs `f` on this thread. When `urgent`, or in an urgent `f`, the jobs that `f` and its
+    /// jobs start get free workers before all other jobs. It does not change results.
     pub fn urgent<R>(urgent: bool, f: impl FnOnce() -> R) -> R {
-        let outer = URGENT.replace(urgent);
+        let outer = URGENT.replace(urgent || URGENT.get());
         let out = f();
         URGENT.set(outer);
         out
@@ -815,15 +815,17 @@ mod tests {
             0 => {
                 let owner = std::thread::current().id();
                 WorkerPool::urgent(true, || {
-                    p.map_range(2, |_| {
-                        started.store(true, Ordering::Release);
-                        let other = std::thread::current().id() != owner;
-                        held.fetch_or(other, Ordering::AcqRel);
-                        both.wait();
-                        if other {
-                            std::thread::sleep(core::time::Duration::from_millis(20));
-                            held.store(false, Ordering::Release);
-                        }
+                    WorkerPool::urgent(false, || {
+                        p.map_range(2, |_| {
+                            started.store(true, Ordering::Release);
+                            let other = std::thread::current().id() != owner;
+                            held.fetch_or(other, Ordering::AcqRel);
+                            both.wait();
+                            if other {
+                                std::thread::sleep(core::time::Duration::from_millis(20));
+                                held.store(false, Ordering::Release);
+                            }
+                        })
                     })
                 });
                 false
