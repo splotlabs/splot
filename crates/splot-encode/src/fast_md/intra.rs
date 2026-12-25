@@ -3,7 +3,7 @@
 
 //! Intra, palette, FSC, and IntraBC candidate ranking for `fast_md = 1..=3`.
 
-use super::{FastMdInputs, rd_from_satd};
+use super::{FastMdInputs, rd_from_satd, trace_estimated};
 use crate::encoder_syntax::{
     ChromaMode, IntraMode, IntraModes, IntraTileSyntax, IntrabcModes, LeafBlock, MotionVector, Mrl,
     PALETTE_COLORS, TxPartition,
@@ -14,6 +14,7 @@ use crate::palette::PaletteSearch;
 use crate::preset::FrameKind;
 use crate::rd::{Bits, Lambda, RdCost};
 use crate::tile_writer::{LeafChoice, ResidualCoder, TileWriterError};
+use crate::trace::{LeafCandidate, ModeOutcome, SearchTrace};
 
 /// Intra modes ranked at `fast_md = 1` before angle-delta probing.
 pub(super) const INTRA_MODES_L1: [IntraMode; 13] = [
@@ -92,37 +93,39 @@ pub(super) fn choose_intra_leaf(
     } else {
         &INTRA_MODES_L1
     };
-    let (mut choice, mut cost, mut best_satd) =
-        score_intra_modes(syntax, lambda, leaf, modes_slice, fast_intra)?;
+    let (mut choice, mut cost, mut best_satd) = score_intra_modes(
+        syntax,
+        coder.trace.as_mut(),
+        lambda,
+        leaf,
+        modes_slice,
+        fast_intra,
+    )?;
 
     if (inputs.level == 1 || (fast_intra && is_key && !screen_tools))
         && choice.modes.y_mode.is_directional()
     {
-        let base_mode = choice.modes;
         let deltas: &[i8] = if inputs.level == 1 {
             &[-2, -1, 1, 2]
         } else {
             &[-1, 1]
         };
-        let mut best_angle_satd = best_satd;
-        for &delta in deltas {
-            let cand = IntraModes {
-                angle_delta: delta,
-                ..base_mode
-            };
-            if let Some(satd) = codable(intra_luma_satd(syntax, leaf, cand))?
-                && satd < best_angle_satd
-            {
-                best_angle_satd = satd;
-                choice.modes = cand;
-            }
-        }
-        best_satd = best_angle_satd;
+        best_satd = probe_angle_deltas(
+            syntax,
+            coder.trace.as_mut(),
+            lambda,
+            leaf,
+            deltas,
+            &mut choice,
+            best_satd,
+        )?;
     }
 
     let mrl_max = inputs.preset.mrl_trials.min(2);
     if inputs.level == 1 && mrl_max > 0 && choice.modes.y_mode.is_directional() {
         let base_mode = choice.modes;
+        let traced = coder.trace.as_ref().map_or(0, SearchTrace::len);
+        let mut traced_base = false;
         let not_4x4 = leaf.dimensions().is_ok_and(|d| d != (4, 4));
         for index in 1..=mrl_max {
             for secondary in [false, true] {
@@ -133,13 +136,36 @@ pub(super) fn choose_intra_leaf(
                     mrl: Mrl { index, secondary },
                     ..base_mode
                 };
-                if let Some(satd) = codable(intra_luma_satd(syntax, leaf, cand))?
-                    && satd < best_satd
-                {
-                    best_satd = satd;
-                    choice.modes = cand;
+                if let Some(satd) = codable(intra_luma_satd(syntax, leaf, cand))? {
+                    if let Some(trace) = &mut coder.trace {
+                        trace_satd_probe(
+                            trace,
+                            leaf,
+                            intra_scale(lambda, leaf)?,
+                            &mut traced_base,
+                            (choice, best_satd),
+                            (
+                                LeafChoice {
+                                    modes: cand,
+                                    ..choice
+                                },
+                                satd,
+                            ),
+                        );
+                    }
+                    if satd < best_satd {
+                        best_satd = satd;
+                        choice.modes = cand;
+                    }
                 }
             }
+        }
+        if traced_base && let Some(trace) = &mut coder.trace {
+            trace.settle_unsettled(
+                traced,
+                &[choice.into()],
+                (ModeOutcome::Selected, ModeOutcome::Rejected),
+            );
         }
     }
 
@@ -147,6 +173,10 @@ pub(super) fn choose_intra_leaf(
     if let Some((ibc, rd, sse)) = copy
         && (sse == 0 || screen_cands.is_none())
     {
+        if let Some(trace) = &mut coder.trace {
+            let scale = intra_scale(lambda, leaf)?;
+            trace_satd_pair(trace, leaf, scale, ((choice, best_satd), (ibc, sse)), ibc);
+        }
         return Ok((ibc, rd));
     }
     if let Some(cands) = screen_cands {
@@ -163,13 +193,113 @@ pub(super) fn choose_intra_leaf(
         return Ok((cands[0], cost));
     }
 
-    maybe_pick_screen_intra(syntax, coder, inputs, leaf, best_satd, &mut choice)?;
+    maybe_pick_screen_intra(syntax, coder, lambda, inputs, leaf, best_satd, &mut choice)?;
 
     if leaf.has_chroma() && choice.modes.palette.is_none() {
         choice.modes.uv_mode = best_chroma_mode(syntax, coder, leaf, choice.modes, fast_intra)?;
     }
     cost.rate += Bits::whole(2);
     Ok((choice, cost))
+}
+
+/// Refines a directional intra `choice` across `deltas`, returning the best
+/// luma SATD.
+pub(super) fn probe_angle_deltas(
+    syntax: &mut IntraTileSyntax,
+    mut trace: Option<&mut SearchTrace>,
+    lambda: Lambda,
+    leaf: &LeafBlock,
+    deltas: &[i8],
+    choice: &mut LeafChoice,
+    mut best_satd: u64,
+) -> crate::tile_writer::Result<u64> {
+    let base_mode = choice.modes;
+    let traced = trace.as_ref().map_or(0, |t| t.len());
+    let mut traced_base = false;
+    for &delta in deltas {
+        let cand = IntraModes {
+            angle_delta: delta,
+            ..base_mode
+        };
+        if let Some(satd) = codable(intra_luma_satd(syntax, leaf, cand))? {
+            if let Some(trace) = trace.as_deref_mut() {
+                trace_satd_probe(
+                    trace,
+                    leaf,
+                    intra_scale(lambda, leaf)?,
+                    &mut traced_base,
+                    (*choice, best_satd),
+                    (
+                        LeafChoice {
+                            modes: cand,
+                            ..*choice
+                        },
+                        satd,
+                    ),
+                );
+            }
+            if satd < best_satd {
+                best_satd = satd;
+                choice.modes = cand;
+            }
+        }
+    }
+    if traced_base && let Some(trace) = trace {
+        trace.settle_unsettled(
+            traced,
+            &[(*choice).into()],
+            (ModeOutcome::Selected, ModeOutcome::Rejected),
+        );
+    }
+    Ok(best_satd)
+}
+
+/// The score scale of the intra search on `leaf`: SATD tiles of side 8 (or 4)
+/// scale each coefficient by their side.
+fn intra_scale(lambda: Lambda, leaf: &LeafBlock) -> crate::tile_writer::Result<(Lambda, u64)> {
+    let (w, h) = leaf.dimensions()?;
+    let rate_scale = if w.min(h) >= 8 { 8 } else { 4 };
+    Ok((lambda, rate_scale * lambda.sse_per_bit_q16().isqrt()))
+}
+
+/// Records the SATD probe `cand` of a refinement, and before the first probe
+/// the refinement's best candidate `best`, which is then still its start.
+#[cold]
+#[inline(never)]
+fn trace_satd_probe(
+    trace: &mut SearchTrace,
+    leaf: &LeafBlock,
+    scale: (Lambda, u64),
+    traced_base: &mut bool,
+    best: (LeafChoice, u64),
+    cand: (LeafChoice, u64),
+) {
+    if !*traced_base {
+        trace_estimated(trace, leaf, scale, 0..1, best.0, (best.1, 0));
+        *traced_base = true;
+    }
+    trace_estimated(trace, leaf, scale, 0..1, cand.0, (cand.1, 0));
+}
+
+/// Records two candidates that the search compared by SATD alone, and the
+/// outcome for `winner`.
+#[cold]
+#[inline(never)]
+fn trace_satd_pair(
+    trace: &mut SearchTrace,
+    leaf: &LeafBlock,
+    scale: (Lambda, u64),
+    (first, second): ((LeafChoice, u64), (LeafChoice, u64)),
+    winner: LeafChoice,
+) {
+    let from = trace.len();
+    trace_estimated(trace, leaf, scale, 0..1, first.0, (first.1, 0));
+    trace_estimated(trace, leaf, scale, 0..1, second.0, (second.1, 0));
+    trace.settle_unsettled(
+        from,
+        &[winner.into()],
+        (ModeOutcome::Selected, ModeOutcome::Rejected),
+    );
 }
 
 /// Adds the candidates of `leaf` that code text without a transform to
@@ -295,6 +425,7 @@ pub(super) fn try_intrabc_leaf(
 pub(super) fn maybe_pick_screen_intra(
     syntax: &mut IntraTileSyntax,
     coder: &mut SourceResidualCoder<'_>,
+    lambda: Lambda,
     inputs: &FastMdInputs<'_>,
     leaf: &LeafBlock,
     best_satd: u64,
@@ -316,10 +447,16 @@ pub(super) fn maybe_pick_screen_intra(
             && best_satd > (distinct as u64) * 8
             && let Some(pal) = coder.palette.palette(distinct)
         {
-            choice.modes = IntraModes {
+            let modes = IntraModes {
                 palette: Some(pal),
                 ..IntraModes::DC
             };
+            if let Some(trace) = &mut coder.trace {
+                let palette = LeafChoice { modes, ..*choice };
+                let pair = ((*choice, best_satd), (palette, (distinct as u64) * 8));
+                trace_satd_pair(trace, leaf, intra_scale(lambda, leaf)?, pair, palette);
+            }
+            choice.modes = modes;
             picked_satd = Some((distinct as u64) * 4);
         } else if (inputs.level < 2 || (!syntax.inter_frame() && w.max(h) <= 32))
             && distinct <= 32
@@ -332,11 +469,23 @@ pub(super) fn maybe_pick_screen_intra(
             let costs = syntax.samples.fast_intra_costs(&block, &[mode], true)?;
             let intra_sad = costs[mode as usize];
             let pal_sad = coder.palette.sad(&pal);
-            if pal_sad.saturating_add((PALETTE_COLORS as u64) * 24) < intra_sad {
-                choice.modes = IntraModes {
-                    palette: Some(pal),
-                    ..IntraModes::DC
+            let pal_cost = pal_sad.saturating_add((PALETTE_COLORS as u64) * 24);
+            let modes = IntraModes {
+                palette: Some(pal),
+                ..IntraModes::DC
+            };
+            if let Some(trace) = &mut coder.trace {
+                let palette = LeafChoice { modes, ..*choice };
+                let winner = if pal_cost < intra_sad {
+                    palette
+                } else {
+                    *choice
                 };
+                let pair = ((*choice, intra_sad), (palette, pal_cost));
+                trace_satd_pair(trace, leaf, intra_scale(lambda, leaf)?, pair, winner);
+            }
+            if pal_cost < intra_sad {
+                choice.modes = modes;
                 picked_satd = Some(pal_sad.saturating_add((PALETTE_COLORS as u64) * 16));
             }
         }
@@ -421,9 +570,66 @@ pub(super) fn maybe_pick_screen_intra(
     Ok(picked_satd)
 }
 
+#[inline]
+const fn intra_mode_bits(y_mode: IntraMode) -> u32 {
+    match y_mode {
+        IntraMode::Dc => 2,
+        IntraMode::Vertical | IntraMode::Horizontal => 3,
+        _ => 5,
+    }
+}
+
+/// Records one pass of [`score_intra_modes`] over `modes` from its `costs`:
+/// the modes `kept` advance to the next pass, or the first is selected.
+#[cold]
+#[inline(never)]
+fn trace_intra_pass(
+    trace: &mut SearchTrace,
+    leaf: &LeafBlock,
+    (lambda, sad_per_bit, scale): (Lambda, u64, u64),
+    modes: &[IntraMode],
+    costs: &[u64; 13],
+    kept: &[IntraMode],
+) {
+    let from = trace.len();
+    for &y_mode in modes {
+        let choice = LeafChoice::largest(IntraModes {
+            y_mode,
+            ..IntraModes::DC
+        });
+        let rate_sad = scale * ((Bits::whole(intra_mode_bits(y_mode)).0 * sad_per_bit) >> 16);
+        let score = (costs[y_mode as usize], rate_sad);
+        trace_estimated(
+            trace,
+            leaf,
+            (lambda, scale * sad_per_bit),
+            0..1,
+            choice,
+            score,
+        );
+    }
+    let winners: Vec<LeafCandidate> = kept
+        .iter()
+        .map(|&y_mode| {
+            LeafChoice::largest(IntraModes {
+                y_mode,
+                ..IntraModes::DC
+            })
+            .into()
+        })
+        .collect();
+    let outcomes = if kept.len() > 1 {
+        (ModeOutcome::Advanced, ModeOutcome::Pruned)
+    } else {
+        (ModeOutcome::Selected, ModeOutcome::Rejected)
+    };
+    trace.settle_unsettled(from, &winners, outcomes);
+}
+
 #[inline(never)]
 pub(super) fn score_intra_modes(
     syntax: &mut IntraTileSyntax,
+    mut trace: Option<&mut SearchTrace>,
     lambda: Lambda,
     leaf: &LeafBlock,
     modes_list: &[IntraMode],
@@ -436,14 +642,24 @@ pub(super) fn score_intra_modes(
     let rate_scale: u64 = if w.min(h) >= 8 { 8 } else { 4 };
     let fast = syntax.fast_intra_block(leaf)?;
     let shortlist = sad_shortlist && fast.is_some() && modes_list.len() > 2;
-    let mut rank = |modes: &[IntraMode], sad: bool| -> crate::tile_writer::Result<_> {
+    let mut rank = |modes: &[IntraMode],
+                    sad: bool,
+                    keep: usize,
+                    mut trace: Option<&mut SearchTrace>|
+     -> crate::tile_writer::Result<_> {
         let scale = if sad { rate_scale >> 1 } else { rate_scale };
         let costs = match &fast {
             Some(block) => Some(syntax.samples.fast_intra_costs(block, modes, sad)?),
             None => None,
         };
+        let traced = if costs.is_none() {
+            trace.as_ref().map_or(0, |t| t.len())
+        } else {
+            0
+        };
         let mut top = [(u64::MAX, 0, 0, Dc); 2];
         for &y_mode in modes {
+            let bits = intra_mode_bits(y_mode);
             let cost = if let Some(costs) = &costs {
                 costs[y_mode as usize]
             } else {
@@ -457,12 +673,13 @@ pub(super) fn score_intra_modes(
                 let Some(cost) = codable(intra_luma_satd(syntax, leaf, modes))? else {
                     continue;
                 };
+                if let Some(trace) = trace.as_deref_mut() {
+                    let rate_sad = scale * ((Bits::whole(bits).0 * sad_per_bit) >> 16);
+                    let choice = LeafChoice::largest(modes);
+                    let weight = (lambda, scale * sad_per_bit);
+                    trace_estimated(trace, leaf, weight, 0..1, choice, (cost, rate_sad));
+                }
                 cost
-            };
-            let bits = match y_mode {
-                Dc => 2,
-                Vertical | Horizontal => 3,
-                _ => 5,
             };
             let score = cost.saturating_add(scale * ((Bits::whole(bits).0 * sad_per_bit) >> 16));
             let item = (score, cost, bits, y_mode);
@@ -472,16 +689,36 @@ pub(super) fn score_intra_modes(
                 top[1] = item;
             }
         }
+        if let Some(trace) = trace {
+            if let Some(costs) = &costs {
+                if modes.len() > 1 {
+                    let kept = top.map(|(.., mode)| mode);
+                    let weight = (lambda, sad_per_bit, scale);
+                    trace_intra_pass(trace, leaf, weight, modes, costs, &kept[..keep]);
+                }
+            } else if top[0].0 != u64::MAX {
+                let winner = LeafChoice::largest(IntraModes {
+                    y_mode: top[0].3,
+                    ..IntraModes::DC
+                });
+                trace.settle_unsettled(
+                    traced,
+                    &[winner.into()],
+                    (ModeOutcome::Selected, ModeOutcome::Rejected),
+                );
+            }
+        }
         Ok(top)
     };
     let selected;
     let candidates = if shortlist {
-        selected = rank(modes_list, true)?.map(|(.., mode)| mode);
-        &selected[..if modes_list.len() > 5 { 2 } else { 1 }]
+        let keep = if modes_list.len() > 5 { 2 } else { 1 };
+        selected = rank(modes_list, true, keep, trace.as_deref_mut())?.map(|(.., mode)| mode);
+        &selected[..keep]
     } else {
         modes_list
     };
-    let (score, satd, bits, y_mode) = rank(candidates, false)?[0];
+    let (score, satd, bits, y_mode) = rank(candidates, false, 1, trace)?[0];
     if score == u64::MAX {
         return Err(TileWriterError::Shape("no intra mode"));
     }
@@ -521,7 +758,7 @@ pub(super) fn intra_luma_satd(
 #[inline(never)]
 pub(super) fn best_chroma_mode(
     syntax: &mut IntraTileSyntax,
-    coder: &SourceResidualCoder<'_>,
+    coder: &mut SourceResidualCoder<'_>,
     leaf: &LeafBlock,
     base: IntraModes,
     fast_chroma: bool,
@@ -554,6 +791,7 @@ pub(super) fn best_chroma_mode(
     } else {
         1
     };
+    let traced = coder.trace.as_ref().map_or(0, SearchTrace::len);
     let mut luma_ready = leaf.chroma_part_luma().is_some();
     let mut best = (u64::MAX, ChromaMode::Intra(IntraMode::Dc));
     for (cand_idx, &uv_mode) in candidates[..len].iter().enumerate() {
@@ -576,12 +814,40 @@ pub(super) fn best_chroma_mode(
                 satd += syntax.samples.block_satd(tx)?;
             }
         }
+        if let Some(trace) = &mut coder.trace {
+            let (lw, lh) = leaf.dimensions()?;
+            let (sx, sy) = coder.subsampling;
+            let rate_scale = if (lw >> sx).min(lh >> sy) >= 8 { 8 } else { 4 };
+            let scale = (
+                coder.lambda,
+                rate_scale * coder.lambda.sse_per_bit_q16().isqrt(),
+            );
+            trace_estimated(
+                trace,
+                leaf,
+                scale,
+                1..3,
+                LeafChoice::largest(modes),
+                (satd, 0),
+            );
+        }
         if satd < best.0 {
             best = (satd, uv_mode);
         }
         if fast_chroma && cand_idx == 0 && satd <= uv_area.saturating_mul(3) {
-            return Ok(uv_mode);
+            break;
         }
+    }
+    if let Some(trace) = &mut coder.trace {
+        let winner = LeafChoice::largest(IntraModes {
+            uv_mode: best.1,
+            ..base
+        });
+        trace.settle_unsettled(
+            traced,
+            &[winner.into()],
+            (ModeOutcome::Selected, ModeOutcome::Rejected),
+        );
     }
     Ok(best.1)
 }
