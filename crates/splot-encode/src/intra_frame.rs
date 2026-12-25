@@ -1761,7 +1761,7 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         if let Some(known) = self.code_known_type(syntax, tx, (key, &plan))? {
             return Ok(known);
         }
-        self.start_block(syntax, tx)?;
+        self.start_block(syntax, tx, !plan.can_eob_skip() && plan.keep > 2)?;
         let scalar = self.scalar;
         self.scalar |= plan.scalar_types;
         let mut dct_cached = None;
@@ -1923,7 +1923,7 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         tx: &TransformBlock,
         out: &mut Vec<i32>,
     ) -> core::result::Result<(TxType, Ist, u8), TileWriterError> {
-        self.start_block(syntax, tx)?;
+        self.start_block(syntax, tx, false)?;
         self.code_type_into(syntax, tx, out)
     }
 
@@ -2000,11 +2000,12 @@ impl SourceResidualCoder<'_> {
         &mut self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
+        cache_rows: bool,
     ) -> core::result::Result<(), TileWriterError> {
         self.rates.0.invalidate();
         let (block, _) = &mut **self.block.get_or_insert_default();
         block.kind = None;
-        block.row_cache.1 = 0;
+        block.row_cache.1 = u8::from(cache_rows) << 7;
         Ok(syntax.samples.block_residual(tx, &mut block.residual)?)
     }
 
@@ -2344,7 +2345,11 @@ impl SourceResidualCoder<'_> {
         let kind = Some((tx.tx_type, use_tcq));
         if block.kind != kind {
             block.kind = None;
-            let cache = core::slice::from_mut(&mut block.row_cache);
+            let cache = if block.row_cache.1 != 0 {
+                core::slice::from_mut(&mut block.row_cache)
+            } else {
+                &mut []
+            };
             let out = (&block.residual[..], &mut block.coeffs, &mut block.transform);
             self.forward_residual_in((tx, syntax, use_tcq), out, cache)?;
             block.kind = kind;
