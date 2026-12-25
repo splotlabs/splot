@@ -2344,14 +2344,9 @@ impl SourceResidualCoder<'_> {
         let kind = Some((tx.tx_type, use_tcq));
         if block.kind != kind {
             block.kind = None;
-            let (slots, valid) = &mut block.row_cache;
-            self.forward_residual_with(
-                (tx, syntax, use_tcq),
-                &block.residual,
-                &mut block.coeffs,
-                &mut block.transform,
-                |f, r, c| f.forward_cached(r, (slots, valid), c),
-            )?;
+            let cache = core::slice::from_mut(&mut block.row_cache);
+            let out = (&block.residual[..], &mut block.coeffs, &mut block.transform);
+            self.forward_residual_in((tx, syntax, use_tcq), out, cache)?;
             block.kind = kind;
         }
         let (params, forward) = block
@@ -2386,51 +2381,37 @@ impl SourceResidualCoder<'_> {
         coeffs: &mut Vec<i32>,
         made: &'t mut BlockTransform,
     ) -> core::result::Result<&'t (DequantBlockParams, ForwardTransform2d), TileWriterError> {
-        self.forward_residual_with((tx, syntax, use_tcq), residual, coeffs, made, |f, r, c| {
-            kernels().forward_transform_2d(f, r, c)
-        })
+        self.forward_residual_in((tx, syntax, use_tcq), (residual, coeffs, made), &mut [])
     }
 
-    fn forward_residual_with<'t>(
+    fn forward_residual_in<'t>(
         &self,
         (tx, syntax, use_tcq): (&TransformBlock, &IntraTileSyntax, bool),
-        residual: &[i32],
-        coeffs: &mut Vec<i32>,
-        made: &'t mut BlockTransform,
-        run: impl FnOnce(
-            &ForwardTransform2d,
-            &[i32],
-            &mut [i32],
-        ) -> core::result::Result<(), crate::kernels::KernelError>,
+        (residual, coeffs, made): (&[i32], &mut Vec<i32>, &'t mut BlockTransform),
+        row_cache: &mut [RowCache],
     ) -> core::result::Result<&'t (DequantBlockParams, ForwardTransform2d), TileWriterError> {
         let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
-        let (params, transform) = recon_params_for_segment(
+        let qm = (
+            self.bit_depth,
+            syntax.quant_matrices(),
+            syntax.quantizer_deltas(),
+        );
+        let (params, tf) = recon_params_for_segment(
             self.qindex,
             plane_id(tx.plane)?,
             (log2_w, log2_h),
             (tx.tx_type, use_tcq, syntax.uses_ddt()),
-            (
-                self.bit_depth,
-                syntax.quant_matrices(),
-                syntax.quantizer_deltas(),
-            ),
+            qm,
             syntax.user_quant_matrices(),
             syntax.leaf_segment_id(),
         )?;
-        let forward = ForwardTransform2d::new(
-            log2_w,
-            log2_h,
-            transform.row_type,
-            transform.col_type,
-            self.bit_depth,
-        )
-        .map_err(kernel)?;
+        let forward =
+            ForwardTransform2d::new(log2_w, log2_h, tf.row_type, tf.col_type, self.bit_depth)
+                .map_err(kernel)?;
         let made = &*made.insert((params, forward));
         let len = forward.coeff_width() * forward.coeff_height();
-        let res_in = &residual[..(1usize << log2_w) * (1usize << log2_h)];
-        if coeffs.len() < len {
-            coeffs.resize(len, 0);
-        }
+        let res_in = &residual[..(1usize << (log2_w + log2_h))];
+        coeffs.resize(coeffs.len().max(len), 0);
         let coeffs_out = &mut coeffs[..len];
         if self.lossless {
             if tx.tx_type == TxType::Idtx {
@@ -2445,7 +2426,12 @@ impl SourceResidualCoder<'_> {
             }
             return Ok(made);
         }
-        run(&made.1, res_in, coeffs_out).map_err(kernel)?;
+        if let Some((slots, valid)) = row_cache.first_mut() {
+            made.1.forward_cached(res_in, (slots, valid), coeffs_out)
+        } else {
+            kernels().forward_transform_2d(&made.1, res_in, coeffs_out)
+        }
+        .map_err(kernel)?;
         Ok(made)
     }
 }
@@ -2470,6 +2456,7 @@ pub(crate) fn hide<R: CoeffRates>(
 }
 
 type RotatedPair = (Vec<i32>, Vec<i32>, u8);
+type RowCache = ([Vec<i32>; ForwardTransform2d::CACHE_SLOTS], u8);
 
 /// The quantizer, the transform and the coefficients of [`PrimaryBlock`].
 pub(crate) type PrimaryCoeffs<'a> = (&'a DequantBlockParams, &'a ForwardTransform2d, &'a [i32]);
@@ -2486,7 +2473,7 @@ pub(crate) struct PrimaryBlock {
     /// The type of `coeffs` and its use of TCQ.
     kind: Option<(TxType, bool)>,
     transform: BlockTransform,
-    row_cache: ([Vec<i32>; ForwardTransform2d::CACHE_SLOTS], u8),
+    row_cache: RowCache,
 }
 
 fn plane_id(plane: usize) -> core::result::Result<PlaneId, TileWriterError> {
