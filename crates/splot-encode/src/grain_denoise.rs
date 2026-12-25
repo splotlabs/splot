@@ -17,6 +17,7 @@
 //! while keeping clean frames near-unchanged and capping overall strength by
 //! [`crate::Config::denoise_noise_level`].
 
+use super::sort_by_score;
 use core::f64::consts::PI;
 use core::num::NonZeroU8;
 use fearless_simd::{Simd, SimdBase as _, f32x16};
@@ -271,20 +272,21 @@ fn estimate_noise_psd<T: ReconSample>(
                 .map(|&c| f64::from(c) * f64::from(c))
                 .sum();
             if ac_energy > 0.0 {
-                energies.push((ac_energy, top, left));
+                energies.push((ac_energy, top * width + left));
             }
         }
     }
     if energies.is_empty() {
         return Ok([0.0; BLOCK_AREA]);
     }
-    energies.sort_by(|a, b| a.0.total_cmp(&b.0));
+    sort_by_score(&mut energies);
     let anchor_len = (energies.len() / FLAT_FRACTION_DIVISOR)
         .max(MIN_PSD_BLOCKS)
         .min(energies.len());
     let mut psd = [0.0f64; BLOCK_AREA];
-    for &(_, top, left) in &energies[..anchor_len] {
+    for &(_, start) in &energies[..anchor_len] {
         cancel.check()?;
+        let (top, left) = (start / width, start % width);
         load_block(samples, width, height, top, left, &mut block);
         transform_2d(&block, &mut freq, &tables.fwd, &tables.inv);
         for (dst, &c) in psd.iter_mut().zip(&freq).skip(1) {

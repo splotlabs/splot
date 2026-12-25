@@ -684,6 +684,11 @@ fn denoised_flat_mask(sigmas: &[f64], unit: f64) -> Vec<bool> {
     sigmas.iter().map(|&s| s <= limit).collect()
 }
 
+/// Sorts `scored` by its first field, lowest first; ties keep their order.
+fn sort_by_score(scored: &mut [(f64, usize)]) {
+    scored.sort_by(|a, b| a.0.total_cmp(&b.0));
+}
+
 /// Marks the flat blocks of a plane.
 ///
 /// The quietest blocks by the degrees-of-freedom weighted product of plane
@@ -701,11 +706,14 @@ fn mark_flat(
     eligible: Option<&[bool]>,
 ) {
     let allowed = |index: usize| eligible.is_none_or(|mask| mask[index]);
-    let mut nonzero: Vec<usize> = blocks
+    let mut nonzero: Vec<(f64, usize)> = blocks
         .iter()
         .enumerate()
         .filter(|&(index, block)| allowed(index) && block.lap > 0.0 && block.sigma > 0.0)
-        .map(|(index, _)| index)
+        .map(|(index, block)| {
+            let score = freedom * block.sigma.ln() + lap_n * block.lap.ln();
+            (score, index)
+        })
         .collect();
     if nonzero.is_empty() {
         for (index, block) in blocks.iter_mut().enumerate() {
@@ -713,11 +721,7 @@ fn mark_flat(
         }
         return;
     }
-    let score = |index: usize| {
-        let block = blocks[index];
-        freedom * block.sigma.ln() + lap_n * block.lap.ln()
-    };
-    nonzero.sort_by(|&a, &b| score(a).total_cmp(&score(b)));
+    sort_by_score(&mut nonzero);
     let anchor_len = (nonzero.len() / ANCHOR_DIVISOR)
         .max(MIN_BLOCKS)
         .min(nonzero.len());
@@ -729,12 +733,12 @@ fn mark_flat(
     let ratio_base = median(
         anchor
             .iter()
-            .map(|&i| blocks[i].sigma / blocks[i].lap)
+            .map(|&(_, i)| blocks[i].sigma / blocks[i].lap)
             .collect(),
     )
     .clamp(1.0, MAX_NOISE_RATIO);
-    let lap_floor = median(anchor.iter().map(|&i| blocks[i].lap).collect());
-    let aniso_base = median(anchor.iter().map(|&i| blocks[i].aniso).collect())
+    let lap_floor = median(anchor.iter().map(|&(_, i)| blocks[i].lap).collect());
+    let aniso_base = median(anchor.iter().map(|&(_, i)| blocks[i].aniso).collect())
         .clamp(-MAX_NOISE_ANISO, MAX_NOISE_ANISO);
     let inv_root = 1.0 / lap_n.sqrt();
     let ratio_limit = ratio_base * (1.0 + RATIO_SPREAD * inv_root);
