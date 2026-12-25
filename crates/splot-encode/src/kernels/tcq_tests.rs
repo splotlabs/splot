@@ -258,6 +258,16 @@ fn path_cost(
     levels: &[i32],
     lambda: u64,
 ) -> u64 {
+    path_cost_and_rate(rates, b, coeffs, levels, lambda).0
+}
+
+fn path_cost_and_rate(
+    rates: &mut impl CoeffRates,
+    b: &RdoqBlock<'_>,
+    coeffs: &[i32],
+    levels: &[i32],
+    lambda: u64,
+) -> (u64, u64) {
     let mut grid = CoeffLevels::new(1 << b.log2_width, 1 << b.log2_height, b.tx_type).unwrap();
     let scan = grid.scan();
     let eob = scan
@@ -319,7 +329,7 @@ fn path_cost(
         state = tcq_next_state(state, level);
         grid.set_tcq_state(state);
     }
-    cost + lambda * rate
+    (cost + lambda * rate, rate)
 }
 
 /// Visits every path from scan index `c` down in `state` over the candidates `cand`.
@@ -444,7 +454,8 @@ fn trellis_is_optimal_on_small_blocks() {
         let mut rows = RowCaches::default();
         let mut rates = CdfCoeffRates::new(&mut syntax, &block, &mut rows);
         let mut levels = vec![0; coeffs.len()];
-        let eob = tcq(&b, &coeffs, (&mut rates, &mut scratch), lambda, &mut levels).unwrap();
+        let (eob, rate) =
+            tcq(&b, &coeffs, (&mut rates, &mut scratch), lambda, &mut levels).unwrap();
         let end = scan[..span]
             .iter()
             .rposition(|&pos| {
@@ -457,9 +468,13 @@ fn trellis_is_optimal_on_small_blocks() {
                 .rposition(|&pos| levels[usize::from(pos)] != 0)
                 .map_or(0, |l| l + 1)
         );
-        let found = path_cost(&mut rates, &b, &coeffs, &levels, lambda);
+        let (found, found_rate) = path_cost_and_rate(&mut rates, &b, &coeffs, &levels, lambda);
         let best = brute_force(&mut rates, &b, &coeffs, end, lambda);
         assert_eq!(found, best, "case {case}: {coeffs:?} {levels:?}");
+        assert_eq!(
+            rate.0, found_rate,
+            "rate case {case}: {coeffs:?} {levels:?}"
+        );
     }
 }
 

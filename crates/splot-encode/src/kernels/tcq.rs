@@ -30,6 +30,7 @@ use crate::encoder_syntax::{
     MAX_QUANT_MAGNITUDE, TCQ_STATES, split_tcq_level, tcq_next_state, tcq_quantizer, type_scan,
     visible_max_level,
 };
+use crate::rd::Bits;
 use crate::rd::coeff_rate::{CdfCoeffRates, LF_CONTEXTS};
 use splot_recon::{TransformClass, dequant_coefficient, tx_class};
 
@@ -282,7 +283,8 @@ pub(crate) struct TcqScratch {
 }
 
 /// TCQ-quantizes `coeffs` (adjusted, row-major) into the coded `levels` of a
-/// luma block of class 2D, whose `dq_denom` is the TCQ `dqDenom`; returns `eob`.
+/// luma block of class 2D, whose `dq_denom` is the TCQ `dqDenom`; returns `eob`
+/// and the untyped rate of the chosen levels (with the mean DC sign cost).
 ///
 /// # Errors
 /// Returns [`KernelError::InvalidTransformShape`] for an adjusted side outside
@@ -294,7 +296,7 @@ pub(crate) fn tcq(
     (rates, scratch): (&mut CdfCoeffRates<'_>, &mut TcqScratch),
     lambda_q8: u64,
     levels: &mut [i32],
-) -> Result<usize, KernelError> {
+) -> Result<(usize, Bits), KernelError> {
     let shape = || KernelError::InvalidTransformShape {
         log2_width: block.log2_width,
         log2_height: block.log2_height,
@@ -457,7 +459,7 @@ fn trellis<S: Simd>(
     (rates, scratch): (&mut CdfCoeffRates<'_>, &mut TcqScratch),
     lambda: u32,
     levels: &mut [i32],
-) -> usize {
+) -> (usize, Bits) {
     let end = scan.len();
     let weigh = |rate: u32| u64::from(lambda) * u64::from(rate);
     let TcqScratch { zero_suffix, steps } = scratch;
@@ -473,6 +475,7 @@ fn trellis<S: Simd>(
     let mut paths = Paths::new(simd);
     let mut diagonal = usize::MAX;
     let mut cost = u64x8::splat(simd, UNREACHED);
+    let mut rate_sum = [0u64; TCQ_STATES];
     let mut hr = [0u32; TCQ_STATES];
     for c in (0..end).rev() {
         let pos = usize::from(scan[c]);
@@ -492,6 +495,7 @@ fn trellis<S: Simd>(
 
         let mut next = cost;
         let mut pick = u8x16::splat(simd, START << 2);
+        let mut next_rate = [0u64; TCQ_STATES];
         if c + 1 < end {
             let rows = paths.base_rows(row, diagonal);
             let mut branches = Branches {
@@ -517,6 +521,19 @@ fn trellis<S: Simd>(
                 }
             }
             (next, pick) = step(simd, cost, &branches, lambda);
+            let step_picks = *pick;
+            for t in 0..TCQ_STATES {
+                let (from, k) = (
+                    usize::from(step_picks[t] >> 2),
+                    usize::from(step_picks[t] & 3),
+                );
+                if from < TCQ_STATES {
+                    let z = tcq_quantizer(from);
+                    next_rate[t] = rate_sum[from]
+                        + u64::from(branches.shared[z][k])
+                        + u64::from(branches.rate[k][from]);
+                }
+            }
         }
 
         let zero = cand[0][ZERO].1;
@@ -526,7 +543,8 @@ fn trellis<S: Simd>(
             .iter()
             .any(|&(k, t)| cand[0][k].1 < zero && zero_suffix[c + 1] < costs[t])
         {
-            let start = zero_suffix[c + 1].saturating_add(weigh(rates.eob(block, c + 1)));
+            let eob_rate = rates.eob(block, c + 1);
+            let start = zero_suffix[c + 1].saturating_add(weigh(eob_rate));
             let base = *rates.base_eob(c, is_lf);
             let mut picks = *pick;
             for (k, t) in starts {
@@ -543,6 +561,7 @@ fn trellis<S: Simd>(
                     .min(MAX_COST);
                 if dist < zero && j < costs[t] {
                     (costs[t], picks[t]) = (j, k as u8 | START << 2);
+                    next_rate[t] = u64::from(eob_rate) + u64::from(rate);
                 }
             }
             next = u64x8::load_array(simd, costs);
@@ -566,15 +585,18 @@ fn trellis<S: Simd>(
         paths.push(row, pick, slots);
         steps[c] = (picks, cand.map(|slots| slots.map(|(quant, _)| quant)));
         cost = next;
+        rate_sum = next_rate;
     }
 
     let (mut state, best) = (0..TCQ_STATES)
         .map(|t| (t, cost[t]))
         .min_by_key(|&(_, j)| j)
         .unwrap_or((0, u64::MAX));
-    if zero_suffix[0].saturating_add(weigh(rates.eob(block, 0))) <= best {
-        return 0;
+    let skip = rates.eob(block, 0);
+    if zero_suffix[0].saturating_add(weigh(skip)) <= best {
+        return (0, Bits(u64::from(skip)));
     }
+    let best_rate = Bits(rate_sum[state]);
     for (c, ((picks, magnitudes), &pos)) in steps.iter().zip(scan).enumerate() {
         let (from, k) = (
             usize::from(picks[state] >> 2),
@@ -583,11 +605,11 @@ fn trellis<S: Simd>(
         let pos = usize::from(pos);
         levels[pos] = sign(coeffs[pos]) * magnitudes[usize::from(QUANTIZERS[from])][k] as i32;
         if from >= TCQ_STATES {
-            return c + 1;
+            return (c + 1, best_rate);
         }
         state = from;
     }
-    end
+    (end, best_rate)
 }
 
 /// A `Coded::remainder` of a level without a remainder.
