@@ -135,20 +135,12 @@ impl Lookahead {
         let covered = 1 << (2 * (shift - full_shift));
         let satd = if fast_analysis { SATD_PER_FAST_COST } else { 1 };
         let side = |luma: u32| (luma as usize).div_ceil(BLOCK << shift);
-        let ranges = if fast_analysis {
-            let mut fast_preset = *preset;
-            fast_preset.hme_range = fast_preset.hme_range.min(1);
-            fast_preset.me_range = fast_preset.me_range.min(1);
-            hme::Ranges::new(&fast_preset)
-        } else {
-            hme::Ranges::new(preset)
-        };
         Self {
             shift,
             full_units: (covered, covered * satd),
             cols: side(config.width),
             rows: side(config.height),
-            ranges,
+            ranges: hme::Ranges::new(preset),
             pool,
             fast_analysis,
             fast_hme,
@@ -173,13 +165,11 @@ impl Lookahead {
         }
     }
 
-    /// Analyses screen content with the ranges of `preset`: pages move by
-    /// whole samples over long distances, and text needs the exact vector, so
-    /// the fast analysis gets the search at full resolution too.
-    pub(crate) fn set_screen(&mut self, preset: &PresetParams) {
+    /// Analyses screen content: text needs the exact vector, so the fast
+    /// analysis gets the search at full resolution too.
+    pub(crate) fn set_screen(&mut self) {
         self.is_screen = true;
         self.fast_hme = false;
-        self.ranges = hme::Ranges::new(preset);
     }
 
     /// Blocks per row and per column.

@@ -150,11 +150,12 @@ pub struct PresetParams {
     pub motion_range: Levels<u16>,
     /// Open-loop motion estimation of the lookahead: the radius of the
     /// quarter-resolution search against the adjacent frame, in quarter
-    /// samples; the radius doubles for references two or more frames away.
-    /// With `fast_md` 2, natural frames search at most 2, and the radius of
-    /// screen content does not double. So p10 finds a page that moved by up to
-    /// 96 luma samples since the reference: 96 for each frame against the
-    /// adjacent frame, 12 for each frame across a mini-GOP of 8.
+    /// samples; the radius doubles for references two or more frames away,
+    /// but not with `fast_md` 2 in screen content. Where that matches badly,
+    /// every preset also searches 128 luma samples from a sixteenth of the
+    /// resolution, which blurs text: p10 finds a page that moved by up to 96
+    /// luma samples since the reference. `fast_md` 2 is meant for a radius of
+    /// 1 in natural content: a larger one costs it much more time.
     pub hme_range: u8,
     /// Open-loop motion estimation of the lookahead: the radius, in luma
     /// samples, of the full-resolution search around the coarse vector; the

@@ -1740,7 +1740,7 @@ fn row_setups(
     let natural = setup(normal)?;
     let mut screen_setup = normal.screen_detect.then(|| setup(screen)).transpose()?;
     if let Some(setup) = &mut screen_setup {
-        setup.lookahead.set_screen(screen);
+        setup.lookahead.set_screen();
     }
     Ok((natural, screen_setup.map(Box::new)))
 }
