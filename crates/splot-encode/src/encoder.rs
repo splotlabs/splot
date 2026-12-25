@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
-use crate::encoder_syntax::{FrameStart, SharedRecon, TileEnd};
+use crate::encoder_syntax::{FrameStart, SettledFrame, SharedRecon, TileEnd};
 use crate::headers::encode_padding_obu_in_xlayer;
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::types::ExtendedLayerId;
@@ -91,10 +91,7 @@ pub(crate) type CodedReference = (
     FrameStart,
     Vec<TileEnd>,
     Vec<Vec<u8>>,
-    (
-        splot_core::types::EmbeddedLayerId,
-        splot_core::types::TemporalLayerId,
-    ),
+    crate::coded_state::FrameLayers,
     Option<std::sync::Arc<crate::screen::SourceHashTables>>,
 );
 
@@ -111,9 +108,9 @@ pub(crate) struct CodedFrame {
     pub(crate) display_index: u64,
     /// What [`FrameCoder::commit`] stores.
     pub(crate) reference: Option<CodedReference>,
-    /// The state after the frame, which took `reference`, when a later frame of
-    /// the wave reads it.
-    pub(crate) next: Option<(crate::coded_state::CodedState, FrameHeaderCore)>,
+    /// What the slots keep of `reference`, which it took, when another frame of
+    /// the wave coded against the frame.
+    pub(crate) settled: Option<(SettledFrame, crate::coded_state::FrameLayers)>,
     /// The header of a `TIP_FRAME_AS_OUTPUT` frame, which
     /// [`FrameCoder::commit`] records in place of `reference`.
     pub(crate) tip_output: Option<FrameHeaderCore>,
@@ -225,8 +222,8 @@ pub(crate) trait FrameCoder {
 }
 
 /// The mini-GOPs in coding: [`Encoder::receive_packet`] codes them one wave at a
-/// time. With [`Encoder::overlap`] the frames that no other frame waits for code
-/// in one wave with the references of the next mini-GOP.
+/// time. With [`RowSettings::overlap`] the frames after the last base frame code
+/// in one wave with the next mini-GOPs.
 struct MiniGop {
     frames: Vec<Arc<SourceFrame>>,
     /// Pre-denoise source frames matching `frames` when
@@ -811,12 +808,7 @@ impl Encoder {
                 if !ended && queued + waiting < self.row.lookahead_frames {
                     break;
                 }
-                let window = self.row.lookahead_frames.saturating_sub(waiting);
-                self.planner.set_window(window);
-                if self.planner.next_key() != self.planner.next_display()
-                    && let Some(len) = self.planner.next_len(queued, ended)
-                    && let Err(error) = self.start_mini_gop(len)
-                {
+                if let Err(error) = self.extend_run(ended) {
                     return Err(self.fail(error));
                 }
             }
@@ -830,8 +822,8 @@ impl Encoder {
                     break;
                 }
                 self.planner.set_window(self.row.lookahead_frames);
-                let full = self.row.sections.is_full()
-                    && self.planner.next_key() == self.planner.next_display();
+                let key = self.planner.next_key() == self.planner.next_display();
+                let full = key && self.row.sections.is_full();
                 let len = (!full).then(|| self.planner.next_len(queued, ended));
                 let Some(len) = len.flatten() else {
                     let sections = self.row.sections.len();
@@ -897,7 +889,12 @@ impl Encoder {
                     }
                     break;
                 };
-                if let Err(error) = self.start_mini_gop(len) {
+                let planned = if self.row.overlap && !key {
+                    self.extend_run(ended)
+                } else {
+                    self.start_mini_gop(len)
+                };
+                if let Err(error) = planned {
                     return Err(self.fail(error));
                 }
             }
@@ -911,12 +908,11 @@ impl Encoder {
         self.cancel.check().err().unwrap_or(error)
     }
 
-    /// When no frame of [`Self::coding`] refreshes a slot any more, drops its
-    /// coded frames before the first one left, and returns the number of
-    /// frames it still holds.
+    /// When no base frame of [`Self::coding`] is left, drops its coded frames
+    /// before the first one left, and returns the number of frames it still holds.
     fn release_coded_frames(&mut self) -> Option<usize> {
         let run = self.coding.as_mut()?;
-        if run.steps_left().iter().any(GopStep::refreshes) {
+        if run.steps_left().iter().any(GopStep::is_base) {
             return None;
         }
         let first = run.first_left()?;
@@ -934,6 +930,31 @@ impl Encoder {
         self.lookahead
             .retain_from(self.planner.next_display(), first);
         Some(run.frames.len())
+    }
+
+    /// The frames of the lookahead after those in [`Self::coding`].
+    fn lookahead_left(&self) -> usize {
+        let held = self.coding.as_ref().map_or(0, |run| run.frames.len());
+        self.row.lookahead_frames.saturating_sub(held)
+    }
+
+    /// Plans the next mini-GOP before the next key frame into
+    /// [`Self::coding`], and more of them while the lookahead then has more
+    /// frames left than the longest one. They code in one wave.
+    fn extend_run(&mut self, ended: bool) -> Result<()> {
+        loop {
+            self.planner.set_window(self.lookahead_left());
+            if self.planner.next_key() == self.planner.next_display() {
+                return Ok(());
+            }
+            let Some(len) = self.planner.next_len(self.pending.len(), ended) else {
+                return Ok(());
+            };
+            self.start_mini_gop(len)?;
+            if self.lookahead_left() <= self.planner.mini_gop_size() {
+                return Ok(());
+            }
+        }
     }
 
     /// Plans at least `min_frames` (and at least `lookahead_frames`) queued
@@ -1922,6 +1943,7 @@ fn gop_planner_with_pyramid(
         .with_max_tlayer_id(max_tlayer_id)
         .with_embedded_layers(config.embedded_layers)
         .with_reference_layers(reference_layers(config, params))
+        .with_parent_references(overlaps(config, params, custom_rate_control))
         .with_adapt_ref_layers(adapt_gop)
         .with_bru(config.bru))
 }
@@ -1950,29 +1972,38 @@ const fn reference_layers(config: &Config, params: &PresetParams) -> u8 {
     }
 }
 
-/// Whether the waves of two mini-GOPs overlap, see [`MiniGop`]: under a limit of
-/// [`reference_layers`], unless the result of a wave changes the next wave. It
-/// does for a custom rate controller and for the [`crate::warp::WarpGate`] of
-/// `warp = 2`.
-fn overlaps(config: &Config, params: &PresetParams, custom_rate_control: bool) -> bool {
-    !custom_rate_control && params.warp < 2 && reference_layers(config, params) != u8::MAX
+/// Whether the waves of two mini-GOPs overlap, see [`MiniGop`], and each frame
+/// references only its parents: under a limit of [`reference_layers`], unless
+/// the result of a wave changes the next wave. It does for a custom rate
+/// controller, for the [`crate::warp::WarpGate`] of `warp = 2` and for bridge
+/// frames.
+pub(crate) fn overlaps(config: &Config, params: &PresetParams, custom_rate_control: bool) -> bool {
+    !custom_rate_control
+        && params.warp < 2
+        && !config.bridge_frames
+        && reference_layers(config, params) != u8::MAX
 }
 
 /// The frames the encoder queues before it plans: the preset's
-/// `lookahead_frames`, and at least two mini-GOPs when their waves overlap
-/// under [`reference_layers`].
+/// `lookahead_frames`, and at least two mini-GOPs under a limit of
+/// [`reference_layers`]. When their waves overlap, one mini-GOP waits while the
+/// next is planned: a short one then sees half a mini-GOP after its base frame.
 fn lookahead_frames(
     config: &Config,
     params: &PresetParams,
     custom_rate_control: bool,
     tpl_pyramid: u8,
 ) -> usize {
-    let overlap = if reference_layers(config, params) == u8::MAX {
+    let overlap = overlaps(config, params, custom_rate_control);
+    let mini_gop_size = usize::from(params.mini_gop_size);
+    let run = if reference_layers(config, params) == u8::MAX {
         0
+    } else if overlap && mini_gop_size <= 8 {
+        2 * mini_gop_size + mini_gop_size / 2
     } else {
-        2 * usize::from(params.mini_gop_size)
+        2 * mini_gop_size
     };
-    let mut frames = overlap.max(usize::from(params.lookahead_frames));
+    let mut frames = run.max(usize::from(params.lookahead_frames));
     let base_mini_gop = match config.rate_control {
         RateControlMode::Vbr { .. } | RateControlMode::Cbr { .. } => params.bitrate_mini_gop_size,
         _ => params.mini_gop_size,
@@ -1984,11 +2015,7 @@ fn lookahead_frames(
         custom_rate_control,
         tpl_pyramid,
     ) {
-        frames = frames.max(if overlaps(config, params, custom_rate_control) {
-            32
-        } else {
-            24
-        });
+        frames = frames.max(if overlap { 32 } else { 24 });
     }
     frames
 }

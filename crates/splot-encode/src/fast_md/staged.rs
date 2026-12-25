@@ -6,13 +6,13 @@
 use splot_recon::InterpolationFilter;
 
 use super::intra::{
-    INTER_INTRA_MODES, INTRA_MODES_L1, best_chroma_mode, choose_intra_leaf, intra_luma_satd,
-    maybe_pick_screen_intra, score_intra_modes, try_intrabc_leaf,
+    INTER_INTRA_MODES, INTRA_MODES_L1, best_chroma_mode, choose_intra_leaf,
+    maybe_pick_screen_intra, probe_angle_deltas, score_intra_modes, try_intrabc_leaf,
 };
-use super::{BlockCosts, FastMdInputs, single_inter_modes, tip_satd};
+use super::{BlockCosts, FastMdInputs, single_inter_modes, tip_satd, trace_estimated};
 use crate::encoder_syntax::{
     Bawp, CompoundBound, CompoundMode, CompoundModes, CompoundQuery, CompoundType, CompoundTypes,
-    InterPrediction, IntraModes, IntraTileSyntax, LeafBlock, MotionVector,
+    InterPrediction, IntraTileSyntax, LeafBlock, MotionVector,
 };
 use crate::intra_frame::SourceResidualCoder;
 use crate::kernels::BlockDims;
@@ -22,6 +22,7 @@ use crate::preset::FrameKind;
 use crate::rd::coeff_rate::RateSink;
 use crate::rd::{Bits, Lambda};
 use crate::tile_writer::{InterMode, InterModes, LeafChoice, snap_mv, snap_prediction};
+use crate::trace::{LeafCandidate, ModeOutcome, SearchTrace};
 
 #[derive(Clone, Copy)]
 pub(super) struct ScoredCandidate {
@@ -83,6 +84,7 @@ impl Slots {
         slot: &mut Option<ScoredCandidate>,
         second: Option<&mut Option<ScoredCandidate>>,
         (syntax, motion, leaf, rate_scale): (&mut IntraTileSyntax, &MotionSearch, &LeafBlock, u64),
+        trace: Option<(&mut SearchTrace, Lambda)>,
         pred: InterPrediction,
         (satd, also): (u64, u64),
         fallback_bits: u32,
@@ -95,11 +97,12 @@ impl Slots {
         let rate_cost = motion.bits_cost(bits);
         let raw_cost = satd.saturating_add(rate_cost);
         let cost = satd.saturating_add(rate_scale * rate_cost);
-        let cand = ScoredCandidate {
-            cost,
-            satd,
-            choice: LeafChoice::inter(pred),
-        };
+        let choice = LeafChoice::inter(pred);
+        if let Some((trace, lambda)) = trace {
+            let scale = (lambda, rate_scale * motion.sad_lambda_q8());
+            trace_estimated(trace, leaf, scale, 0..1, choice, (satd, cost - satd));
+        }
+        let cand = ScoredCandidate { cost, satd, choice };
         match second {
             Some(sec) => Self::update_pair(slot, sec, cand),
             None => Self::update(slot, cand),
@@ -114,6 +117,7 @@ impl Slots {
         leaf: &LeafBlock,
         intra_margin_pct: u64,
         (area, max_keep): (u64, usize),
+        trace: Option<(&mut SearchTrace, usize)>,
     ) -> crate::tile_writer::Result<([LeafChoice; 4], usize)> {
         let mut primary = [None; 4];
         let mut primary_len = 0usize;
@@ -156,6 +160,7 @@ impl Slots {
         };
         let cost_cap = best.map_or(u64::MAX, |b| b.cost.saturating_mul(5) / 4);
         let mut out = [LeafChoice::DC; 4];
+        let mut advanced = Vec::new();
         let mut kept = 0usize;
         for cand in primary[..primary_len]
             .iter()
@@ -181,8 +186,18 @@ impl Slots {
             if out[..kept].contains(&choice) {
                 continue;
             }
+            if trace.is_some() {
+                advanced.push(LeafCandidate::from(cand.choice));
+            }
             out[kept] = choice;
             kept += 1;
+        }
+        if let Some((trace, traced)) = trace {
+            trace.settle_unsettled(
+                traced,
+                &advanced,
+                (ModeOutcome::Advanced, ModeOutcome::Pruned),
+            );
         }
         if kept == 0 {
             out[0] = LeafChoice::DC;
@@ -190,6 +205,22 @@ impl Slots {
         }
         Ok((out, kept))
     }
+}
+
+#[inline]
+fn single_shortlist(
+    choice: LeafChoice,
+    trace: Option<&mut SearchTrace>,
+    traced: usize,
+) -> ([LeafChoice; 4], usize) {
+    if let Some(trace) = trace {
+        trace.settle_unsettled(
+            traced,
+            &[choice.into()],
+            (ModeOutcome::Advanced, ModeOutcome::Pruned),
+        );
+    }
+    single_list(choice)
 }
 
 #[inline]
@@ -235,14 +266,17 @@ fn price_inter_bits(
     })
 }
 
-/// `modes` with a BAWP scale, and its luma SATD; `None` where the template
-/// leaves the reference. `leaf` reads `use_bawp`.
+/// `modes` with a BAWP scale, and its luma SATD; `None` where `leaf` does not
+/// read `use_bawp` for `modes` or the template leaves the reference.
 pub(super) fn bawp_satd(
     syntax: &mut IntraTileSyntax,
     leaf: &LeafBlock,
     modes: InterModes,
     explicit_scale: Option<bool>,
 ) -> crate::tile_writer::Result<Option<(InterPrediction, u64)>> {
+    if !codable(syntax.bawp_reads(leaf, modes).map_err(Into::into))?.unwrap_or(false) {
+        return Ok(None);
+    }
     let pred = InterPrediction::Single(InterModes {
         bawp: Some(Bawp {
             explicit_scale,
@@ -272,6 +306,7 @@ fn inter_shortlist(
     let eval_filter = InterpolationFilter::EightTap;
     let rate_scale: u64 = if w.min(h) >= 8 { 8 } else { 4 };
     let area = (w * h) as u64;
+    let traced = coder.trace.as_ref().map_or(0, SearchTrace::len);
     let ref_count = syntax.reference_count();
     let bru_ref = syntax.bru_ref();
     let drl_cap = syntax.drl_count().min(if estimate_res { 3 } else { 4 });
@@ -292,12 +327,17 @@ fn inter_shortlist(
                 &mut slots.best_mvp,
                 Some(&mut slots.second_mvp),
                 (syntax, motion, leaf, rate_scale),
+                coder.trace.as_mut().map(|t| (t, lambda)),
                 pred,
                 (satd, 0),
                 2 + drl as u32,
             )?;
             if satd == 0 {
-                return Ok(single_list(LeafChoice::inter(pred)));
+                return Ok(single_shortlist(
+                    LeafChoice::inter(pred),
+                    coder.trace.as_mut(),
+                    traced,
+                ));
             }
         }
     }
@@ -361,6 +401,7 @@ fn inter_shortlist(
                 &mut slots.best_mvp,
                 Some(&mut slots.second_mvp),
                 (syntax, motion, leaf, rate_scale),
+                coder.trace.as_mut().map(|t| (t, lambda)),
                 pred,
                 (satd, best_single.map_or(u64::MAX, |(.., cost)| cost)),
                 3 + drl as u32 + rf as u32,
@@ -370,7 +411,11 @@ fn inter_shortlist(
                 best_single = Some((rf, modes, raw_cost, cost));
             }
             if satd == 0 && rf == 0 && drl == 0 {
-                return Ok(single_list(LeafChoice::inter(pred)));
+                return Ok(single_shortlist(
+                    LeafChoice::inter(pred),
+                    coder.trace.as_mut(),
+                    traced,
+                ));
             }
         }
 
@@ -382,6 +427,7 @@ fn inter_shortlist(
                 &mut slots.best_mvp,
                 Some(&mut slots.second_mvp),
                 (syntax, motion, leaf, rate_scale),
+                coder.trace.as_mut().map(|t| (t, lambda)),
                 pred,
                 (satd, best_single.map_or(u64::MAX, |(.., cost)| cost)),
                 4 + rf as u32,
@@ -446,14 +492,15 @@ fn inter_shortlist(
             let dup =
                 snapped == mvs.global || mvs.near.iter().take(near_limit).any(|&n| n == snapped);
             if !dup {
+                let choice = LeafChoice::inter(pred);
+                if let Some(trace) = &mut coder.trace {
+                    let scale = (lambda, rate_scale * motion.sad_lambda_q8());
+                    trace_estimated(trace, leaf, scale, 0..1, choice, (satd, cost - satd));
+                }
                 Slots::update_pair(
                     &mut slots.best_new,
                     &mut slots.second_new,
-                    ScoredCandidate {
-                        cost,
-                        satd,
-                        choice: LeafChoice::inter(pred),
-                    },
+                    ScoredCandidate { cost, satd, choice },
                 );
             }
         }
@@ -470,6 +517,7 @@ fn inter_shortlist(
                     &mut slots.best_mvp,
                     Some(&mut slots.second_mvp),
                     (syntax, motion, leaf, rate_scale),
+                    coder.trace.as_mut().map(|t| (t, lambda)),
                     pred,
                     (satd, 0),
                     4 + drl as u32,
@@ -495,15 +543,14 @@ fn inter_shortlist(
                     &mut slots.best_new,
                     Some(&mut slots.second_new),
                     (syntax, motion, leaf, rate_scale),
+                    coder.trace.as_mut().map(|t| (t, lambda)),
                     wpred,
                     (satd, 0),
                     6,
                 )?;
             }
         }
-        if inputs.bawp
-            && codable(syntax.bawp_reads(leaf, modes).map_err(Into::into))?.unwrap_or(false)
-        {
+        if syntax.allow_bawp() {
             let scales: &[Option<bool>] = if fast_me == 0 {
                 &[None, Some(true), Some(false)]
             } else {
@@ -515,6 +562,7 @@ fn inter_shortlist(
                         &mut slots.best_new,
                         Some(&mut slots.second_new),
                         (syntax, motion, leaf, rate_scale),
+                        coder.trace.as_mut().map(|t| (t, lambda)),
                         pred,
                         (satd, 0),
                         6,
@@ -566,10 +614,10 @@ fn inter_shortlist(
                 blend: CompoundType::default(),
             };
 
-            let score_comp = |syntax: &mut IntraTileSyntax,
-                              (costs, slots): (&mut BlockCosts<'_>, &mut Slots),
-                              comp: CompoundModes,
-                              mvs: [MotionVector; 2]|
+            let mut score_comp = |syntax: &mut IntraTileSyntax,
+                                  (costs, slots): (&mut BlockCosts<'_>, &mut Slots),
+                                  comp: CompoundModes,
+                                  mvs: [MotionVector; 2]|
              -> crate::tile_writer::Result<()> {
                 let pred = InterPrediction::Compound(comp);
                 let satd = costs.average_satd(syntax, [(r0, mvs[0]), (r1, mvs[1])])?;
@@ -577,6 +625,7 @@ fn inter_shortlist(
                     &mut slots.best_comp,
                     None,
                     (syntax, motion, leaf, rate_scale),
+                    coder.trace.as_mut().map(|t| (t, lambda)),
                     pred,
                     (satd, 0),
                     6,
@@ -666,9 +715,9 @@ fn inter_shortlist(
             ..
         }) = slots.best_comp
         {
-            let try_comp = |syntax: &mut IntraTileSyntax,
-                            slots: &mut Slots,
-                            cand: CompoundModes|
+            let mut try_comp = |syntax: &mut IntraTileSyntax,
+                                slots: &mut Slots,
+                                cand: CompoundModes|
              -> crate::tile_writer::Result<()> {
                 let pred = InterPrediction::Compound(cand);
                 if let Some(satd) = luma_prediction_satd(syntax, leaf, pred)? {
@@ -676,6 +725,7 @@ fn inter_shortlist(
                         &mut slots.best_comp,
                         None,
                         (syntax, motion, leaf, rate_scale),
+                        coder.trace.as_mut().map(|t| (t, lambda)),
                         pred,
                         (satd, 0),
                         7,
@@ -742,6 +792,11 @@ fn inter_shortlist(
         )?
     {
         let ibc_cost = ibc_sse.saturating_add(rate_scale * motion.bits_cost(Bits::whole(8)));
+        if let Some(trace) = &mut coder.trace {
+            let scale = (lambda, rate_scale * motion.sad_lambda_q8());
+            let score = (ibc_sse, ibc_cost - ibc_sse);
+            trace_estimated(trace, leaf, scale, 0..1, ibc_choice, score);
+        }
         Slots::update(
             &mut slots.best_intra,
             ScoredCandidate {
@@ -758,39 +813,54 @@ fn inter_shortlist(
     let can_intra = !skip_intra && syntax.intra_allowed(leaf);
     let intra_satd_floor = area.saturating_mul(if estimate_res { 3 } else { 2 });
     if can_intra && slots.best_inter().is_none_or(|b| b.satd > intra_satd_floor) {
-        let (mut intra_choice, _, mut intra_satd) =
-            score_intra_modes(syntax, lambda, leaf, &INTER_INTRA_MODES, false)?;
+        let (mut intra_choice, _, mut intra_satd) = score_intra_modes(
+            syntax,
+            coder.trace.as_mut(),
+            lambda,
+            leaf,
+            &INTER_INTRA_MODES,
+            false,
+        )?;
         let best_inter_satd = slots.best_inter().map_or(u64::MAX, |b| b.satd);
         if fast_me == 0
             && !estimate_res
             && BlockDims::new(w, h).is_ok()
             && intra_satd * 4 <= best_inter_satd.saturating_mul(5)
         {
-            let (full_choice, _, full_satd) =
-                score_intra_modes(syntax, lambda, leaf, &INTRA_MODES_L1, true)?;
+            let (full_choice, _, full_satd) = score_intra_modes(
+                syntax,
+                coder.trace.as_mut(),
+                lambda,
+                leaf,
+                &INTRA_MODES_L1,
+                true,
+            )?;
             if full_satd < intra_satd {
                 intra_choice = full_choice;
                 intra_satd = full_satd;
             }
         }
         if fast_me == 0 && intra_choice.modes.y_mode.is_directional() {
-            let base_mode = intra_choice.modes;
-            for delta in [-1i8, 1] {
-                let cand = IntraModes {
-                    angle_delta: delta,
-                    ..base_mode
-                };
-                if let Some(s) = codable(intra_luma_satd(syntax, leaf, cand))?
-                    && s < intra_satd
-                {
-                    intra_satd = s;
-                    intra_choice.modes = cand;
-                }
-            }
+            intra_satd = probe_angle_deltas(
+                syntax,
+                coder.trace.as_mut(),
+                lambda,
+                leaf,
+                &[-1, 1],
+                &mut intra_choice,
+                intra_satd,
+            )?;
         }
         if screen_tools
-            && let Some(screen_satd) =
-                maybe_pick_screen_intra(syntax, coder, inputs, leaf, intra_satd, &mut intra_choice)?
+            && let Some(screen_satd) = maybe_pick_screen_intra(
+                syntax,
+                coder,
+                lambda,
+                inputs,
+                leaf,
+                intra_satd,
+                &mut intra_choice,
+            )?
         {
             intra_satd = screen_satd;
         }
@@ -799,6 +869,11 @@ fn inter_shortlist(
                 best_chroma_mode(syntax, coder, leaf, intra_choice.modes, estimate_res)?;
         }
         let intra_cost = intra_satd.saturating_add(rate_scale * motion.bits_cost(Bits::whole(6)));
+        if let Some(trace) = &mut coder.trace {
+            let scale = (lambda, rate_scale * motion.sad_lambda_q8());
+            let score = (intra_satd, intra_cost - intra_satd);
+            trace_estimated(trace, leaf, scale, 0..1, intra_choice, score);
+        }
         Slots::update(
             &mut slots.best_intra,
             ScoredCandidate {
@@ -817,7 +892,13 @@ fn inter_shortlist(
         4
     };
     let intra_margin_pct = 24 + u64::from(inputs.preset.intra_gate.at(inputs.context).min(16));
-    slots.build_shortlist(syntax, leaf, intra_margin_pct, (area, max_keep))
+    slots.build_shortlist(
+        syntax,
+        leaf,
+        intra_margin_pct,
+        (area, max_keep),
+        coder.trace.as_mut().map(|t| (t, traced)),
+    )
 }
 
 /// The compound type that predicts the luma of `leaf` with the least squared

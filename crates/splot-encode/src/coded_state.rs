@@ -9,7 +9,9 @@ use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::types::{EmbeddedLayerId, TemporalLayerId};
 
 use crate::encoder::CodedFrame;
-use crate::encoder_syntax::{EncoderReferences, IntraTileSyntax, PartitionNode};
+use crate::encoder_syntax::{
+    EncoderReferences, IntraTileSyntax, PartitionNode, SettledFrame, share_settled,
+};
 use crate::error::{Error, Result, coding};
 use crate::tile_writer::{PartitionTree, TileWriterError};
 
@@ -23,8 +25,11 @@ pub(crate) struct CodedState {
     pub(crate) shown_hash: Option<(u32, Vec<u8>)>,
 }
 
+/// The `(mlayer, tlayer)` of a frame.
+pub(crate) type FrameLayers = (EmbeddedLayerId, TemporalLayerId);
+
 /// The header and the layers of a frame that a [`CodedState`] stores.
-pub(crate) type StoredFrame = (FrameHeaderCore, (EmbeddedLayerId, TemporalLayerId));
+pub(crate) type StoredFrame = (FrameHeaderCore, FrameLayers);
 
 /// What the committed frames leave for the next ones besides references.
 #[derive(Clone, Default)]
@@ -66,30 +71,35 @@ impl CodedState {
         }
     }
 
-    /// Stores `frame`, which coded against `self`, in the slots it refreshes.
-    pub(crate) fn store(&mut self, frame: &mut CodedFrame) -> Result<FrameHeaderCore> {
+    /// What the slots keep of `frame`, which coded against `self`.
+    fn settle(&self, frame: &mut CodedFrame) -> Result<(SettledFrame, FrameLayers)> {
         let (core, initial, cdfs, ccso_blocks, layers, hashes) =
             frame.reference.take().ok_or(Error::Unsupported {
                 what: "a frame committed twice",
             })?;
+        let settled = self
+            .references
+            .settled(core, frame.recon.share(), &initial, &cdfs, &ccso_blocks)
+            .map_err(coding("reference update"))?;
+        if let Some(hashes) = hashes {
+            let _ = settled.6.source_hashes.set(hashes);
+        }
+        Ok((settled, layers))
+    }
+
+    /// Stores `frame`, which coded against the references that it names in
+    /// `self`, in the slots it refreshes.
+    pub(crate) fn store(&mut self, frame: &mut CodedFrame) -> Result<Arc<FrameHeaderCore>> {
+        let (settled, layers) = match frame.settled.take() {
+            Some(settled) => settled,
+            None => self.settle(frame)?,
+        };
+        let core = Arc::clone(&settled.3);
         let refreshed = core.refresh_frame_flags.unwrap_or(u32::MAX);
         self.refresh_slots(refreshed, frame.intra_cells.as_ref());
         self.references
-            .update(
-                &core,
-                frame.recon.share(),
-                &initial,
-                &cdfs,
-                &ccso_blocks,
-                layers,
-            )
+            .store(settled, layers)
             .map_err(coding("reference update"))?;
-        if let (Some(hashes), Some(cache)) = (
-            hashes,
-            self.references.ref_slot_cache(refreshed.trailing_zeros()),
-        ) {
-            let _ = cache.source_hashes.set(hashes);
-        }
         Ok(core)
     }
 
@@ -103,11 +113,15 @@ impl CodedState {
     }
 
     /// [`Self::store`] into a new state, while other frames read `self`.
-    pub(crate) fn after(&self, frame: &mut CodedFrame) -> Result<(Self, FrameHeaderCore)> {
+    /// `frame` stays ready to store in the committed state.
+    pub(crate) fn after(&self, frame: &mut CodedFrame) -> Result<Self> {
+        let (settled, layers) = self.settle(frame)?;
         let mut next = self.fork()?;
         next.shown_hash = None;
-        let stored = next.store(frame)?;
-        Ok((next, stored))
+        frame.settled = Some((share_settled(&settled), layers));
+        next.store(frame)?;
+        frame.settled = Some((settled, layers));
+        Ok(next)
     }
 }
 
