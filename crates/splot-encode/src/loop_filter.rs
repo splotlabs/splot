@@ -1429,11 +1429,9 @@ pub(crate) fn may_need_tile_replay(
 /// The tools after CDEF that `fast_filter_search` level `level` leaves out in a
 /// frame of `kind`: CCSO with GDF, and loop restoration.
 fn skipped_tools(level: u8, fast_md: u8, kind: FrameKind) -> (bool, bool) {
-    let leaf = level >= 3 && kind == FrameKind::Leaf;
-    (
-        leaf || (level >= 2 && fast_md >= 2),
-        leaf || (level >= 3 && fast_md >= 2),
-    )
+    let restoration = level >= 3 && (fast_md >= 2 || kind == FrameKind::Leaf);
+    let offsets = restoration || (level >= 2 && fast_md >= 2 && kind == FrameKind::Mid);
+    (offsets, restoration)
 }
 
 /// Qindex-derived CDEF `(pri, sec)` candidate for `fast_filter_search` level 3.

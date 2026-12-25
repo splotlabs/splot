@@ -194,12 +194,12 @@ pub struct PresetParams {
     /// leaf frames, and on an inter frame with coded blocks in at most half of
     /// its 64x64 units it tries only the saved bank of the luma Wiener-NS; `2`
     /// evaluates 4 coarse CDEF candidates with at most 2 strength sets and tied
-    /// chroma strength, skips Wiener-NS least-squares fitting, and evaluates 2
-    /// GDF candidates and the first CCSO candidate, or neither tool at
-    /// `fast_md` 2; `3` uses qindex-default deblocking and one CDEF strength of
-    /// the qindex, always on in base frames of `fast_md` 2 and checked against
-    /// no CDEF in the others, and skips CCSO, restoration and GDF on leaf
-    /// frames and at `fast_md` 2; `4` leaves out CDEF too.
+    /// chroma strength, skips Wiener-NS least-squares fitting, and evaluates at
+    /// most 2 GDF candidates and the first CCSO candidate, or neither tool on
+    /// mid frames of `fast_md` 2; `3` uses qindex-default deblocking and one
+    /// CDEF strength of the qindex, always on in base frames of `fast_md` 2 and
+    /// checked against no CDEF in the others, and skips CCSO, restoration and
+    /// GDF on leaf frames and at `fast_md` 2; `4` leaves out CDEF too.
     pub fast_filter_search: Levels<u8>,
     /// Frames per mini-GOP, `1..=32`: `1` codes every frame shown (IPPP);
     /// larger sizes code the last frame first as a hidden alt-ref and the

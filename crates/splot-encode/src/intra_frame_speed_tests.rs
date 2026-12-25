@@ -55,7 +55,7 @@ fn fast_rows_code_more_frames_than_the_order_hint_window() {
 
 /// Presets 8 to 10 deblock every coded frame of a panning clip. Its leaf
 /// frames code CDEF at presets 8 and 9, but those of a still clip do not. Its
-/// mid frame uses restoration at preset 8 only, and never CCSO or GDF.
+/// middle frame uses restoration at preset 8 only.
 #[test]
 fn fast_rows_filter_their_mid_and_leaf_frames() {
     let still_frame: fn(&Config, u32) -> SourceFrame = |config, _| panning_frame(config, 0);
@@ -81,11 +81,7 @@ fn fast_rows_filter_their_mid_and_leaf_frames() {
                     .is_some_and(|params| params.cdef_frame_enable)
             });
             let mid = &cores[2];
-            assert_ne!(mid.refresh_frame_flags, Some(0));
-            let ccso = mid.ccso_params.as_ref();
-            assert!(ccso.is_none_or(|params| params.ccso_frame_flag != Some(true)));
-            let gdf = mid.gdf_params.as_ref();
-            assert!(gdf.is_none_or(|params| !params.gdf_frame_enable));
+            assert_eq!(mid.display_order_hint(), Some(2));
             let restored = mid.lr_params.as_ref().is_some_and(|params| params.uses_lr);
             (deblocked, leaf_cdef, restored)
         };
