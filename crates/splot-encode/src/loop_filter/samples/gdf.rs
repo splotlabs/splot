@@ -10,7 +10,7 @@ use splot_decode::codec_shared::CodecSample;
 use splot_recon::math::round2_signed_i32;
 
 use super::{Frames, Stage};
-use crate::encoder_syntax::{GdfFlags, GdfGrid, frame_workspace, gdf_errors_with_recorder};
+use crate::encoder_syntax::{GdfFlags, GdfGrid, frame_workspace, gdf_errors};
 use crate::error::{Error, Result};
 use crate::kernels::gdf;
 use crate::loop_filter::coding;
@@ -54,9 +54,15 @@ impl<T: CodecSample> Frames<'_, T> {
         flags: GdfFlags<'_>,
     ) -> Result<(Vec<[u64; 5]>, GdfErrors)> {
         let sources = (self.frame(Stage::Deblocked), self.frame(Stage::Filtered));
-        let (width, errors) =
-            gdf_errors_with_recorder(self.seq, core, sources, flags, Some(self.recorder))
-                .map_err(coding("gdf"))?;
+        let (width, errors) = gdf_errors(
+            self.seq,
+            core,
+            sources,
+            flags,
+            Some(self.recorder),
+            self.workers,
+        )
+        .map_err(coding("gdf"))?;
         let Some(source) = self.source[0] else {
             return Err(Error::Unsupported {
                 what: "a GDF frame without luma",

@@ -6,6 +6,7 @@
 use super::first_pass::coefficient_cost;
 use super::*;
 use crate::encoder_syntax::{ParityHiding, tx_log2};
+use crate::intra_frame::PrimaryBlock;
 use crate::tx_choice;
 
 /// The price of a luma type other than `DCT_DCT` in 1/256 bit. Preset 10 gives
@@ -24,7 +25,7 @@ impl SourceResidualCoder<'_> {
         #[cfg(test)]
         tx_choice::record_tx_evals(types.len());
         let mut scratch = core::mem::take(&mut self.scratch);
-        let [residual, coeffs, dct] = &mut scratch;
+        let [residual, coeffs, _] = &mut scratch;
         let mut best = (f32::INFINITY, TxType::DctDct);
         let found = syntax
             .samples
@@ -34,8 +35,9 @@ impl SourceResidualCoder<'_> {
                 let size = tx_log2(tx.tx_size)?;
                 for &tx_type in types {
                     let tx = TransformBlock { tx_type, ..*tx };
-                    let out = (&mut *coeffs, Some(&mut *dct));
-                    let (_, forward) = self.forward_residual(&tx, syntax, false, residual, out)?;
+                    let mut made = None;
+                    let (_, forward) =
+                        self.forward_residual(&tx, syntax, false, residual, coeffs, &mut made)?;
                     let len = forward.coeff_width() * forward.coeff_height();
                     let mut cost = coefficient_cost(&coeffs[..len], self.lambda, size)[0];
                     if tx_type != TxType::DctDct {
@@ -75,8 +77,9 @@ impl SourceResidualCoder<'_> {
         Ok(ordered)
     }
 
-    /// `(model cost, index)` of each of `types`, lowest cost first (ties in
-    /// symbol order).
+    /// `(model cost, index)` of each of `types` for the started block `tx`,
+    /// lowest cost first (ties in symbol order). `DCT_DCT`, the most frequent
+    /// winner, comes last, because the coding that follows can use its transform.
     pub(crate) fn model_ranking(
         &mut self,
         syntax: &mut IntraTileSyntax,
@@ -87,42 +90,37 @@ impl SourceResidualCoder<'_> {
         if types.is_empty() {
             return Ok(ranked);
         }
-        let mut scratch = core::mem::take(&mut self.scratch);
-        let mut levels = core::mem::take(&mut self.pair[0]);
+        let mut buffers = self.block.take().unwrap_or_default();
         syntax.set_scalar_trial(true);
-        let found = (syntax.samples.block_residual(tx, &mut scratch[0]))
-            .map_err(TileWriterError::from)
-            .and_then(|()| {
-                for (index, &tx_type) in types.iter().enumerate() {
-                    let tx = TransformBlock { tx_type, ..*tx };
-                    let cost = self.model_cost(syntax, &tx, &mut scratch, &mut levels)?;
-                    ranked
-                        .push((cost.unwrap_or(u128::MAX), index))
-                        .ok_or(TileWriterError::Shape("more luma transform types than 16"))?;
-                }
-                Ok(())
+        let found = types
+            .iter()
+            .enumerate()
+            .rev()
+            .try_for_each(|(index, &tx_type)| {
+                let tx = TransformBlock { tx_type, ..*tx };
+                let cost = self.model_cost(syntax, &tx, &mut buffers)?;
+                ranked
+                    .push((cost.unwrap_or(u128::MAX), index))
+                    .ok_or(TileWriterError::Shape("more luma transform types than 16"))
             });
         syntax.set_scalar_trial(self.candidate || self.trial || self.scalar);
-        self.scratch = scratch;
-        self.pair[0] = levels;
+        self.block = Some(buffers);
         found?;
         ranked.sort_unstable();
         Ok(ranked)
     }
 
-    /// Model cost in RDOQ units for one transform of the shared residual.
+    /// Model cost in RDOQ units for one transform of the started block.
     fn model_cost(
         &self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
-        [residual, coeffs, dequant]: &mut [Vec<i32>; 3],
-        levels: &mut Vec<i32>,
+        (block, [levels, dequant]): &mut (PrimaryBlock, [Vec<i32>; 2]),
     ) -> core::result::Result<Option<u128>, TileWriterError> {
-        let (params, forward) =
-            self.forward_residual(tx, syntax, false, residual, (coeffs, None))?;
-        let len = forward.coeff_width() * forward.coeff_height();
+        let (params, forward, coeffs) = self.primary(syntax, tx, block)?;
+        let len = coeffs.len();
         let mut user_4x4 = [0u8; 16];
-        let block = self.rdoq_block(tx, &params, &forward, &mut user_4x4)?;
+        let block = self.rdoq_block(tx, params, forward, &mut user_4x4)?;
         let lambda_q8 = self.coeff_lambda_q8(tx)?;
         let quantizer = block.quantizer(DEADZONE_ROUNDING_Q8).map_err(kernel)?;
         levels.resize(len, 0);
@@ -131,14 +129,14 @@ impl SourceResidualCoder<'_> {
         }
         let dequant_slice = &mut dequant[..len];
         let (nonzero, error) = kernels()
-            .quantize_error(&quantizer, &coeffs[..len], levels, dequant_slice)
+            .quantize_error(&quantizer, coeffs, levels, dequant_slice)
             .map_err(kernel)?;
         let parity = syntax
             .parity_hiding(tx)
             .filter(|_| nonzero >= ParityHiding::MIN_AC as usize);
         let moved = hide(
             parity,
-            (&block, &coeffs[..len], lambda_q8),
+            (&block, coeffs, lambda_q8),
             None::<&mut CdfCoeffRates>,
             (levels, dequant_slice),
         )?;
@@ -164,7 +162,7 @@ impl SourceResidualCoder<'_> {
     }
 
     /// The secondary transform of the first `sets` sets whose outputs keep the
-    /// most energy of the primary coefficients of `tx`.
+    /// most energy of the primary coefficients of the started block `tx`.
     pub(crate) fn ist_choice(
         &mut self,
         syntax: &mut IntraTileSyntax,
@@ -172,13 +170,20 @@ impl SourceResidualCoder<'_> {
         sets: u8,
     ) -> core::result::Result<Ist, TileWriterError> {
         let sets = sets.min(syntax.ist_sets(tx)?);
-        let mut scratch = core::mem::take(&mut self.scratch);
-        let [residual, coeffs, _] = &mut scratch;
-        let tcq = syntax.uses_tcq(tx);
-        let found = self.forward(tx, syntax, tcq, residual, (coeffs, None));
-        self.scratch = scratch;
-        let (_, forward) = found?;
-        let coeffs = &self.scratch[1][..forward.coeff_width() * forward.coeff_height()];
+        let mut buffers = self.block.take().unwrap_or_default();
+        let found = self.best_ist(syntax, tx, sets, &mut buffers.0);
+        self.block = Some(buffers);
+        found
+    }
+
+    fn best_ist(
+        &self,
+        syntax: &IntraTileSyntax,
+        tx: &TransformBlock,
+        sets: u8,
+        block: &mut PrimaryBlock,
+    ) -> core::result::Result<Ist, TileWriterError> {
+        let (_, _, coeffs) = self.primary(syntax, tx, block)?;
         let mut best = (0, Ist::OFF);
         for set in 0..sets {
             for sec_tx_type in 1..=3 {
@@ -199,21 +204,28 @@ impl SourceResidualCoder<'_> {
 
     /// `D + lambda * R` of luma block `tx` coded as `levels`, from its exact
     /// reconstruction and the frozen CDF rows; `None` when the decoder would
-    /// infer another type for the levels.
+    /// infer another type for the levels, or when the cost is not below `limit`.
     pub(crate) fn luma_cost(
         &mut self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
-        levels: &[i32],
+        (levels, eob): (&[i32], Option<usize>),
+        limit: u128,
     ) -> core::result::Result<Option<u128>, TileWriterError> {
-        let eob = eob(tx, levels)?;
+        let eob = known_eob(tx, levels, eob)?;
         if !tx_choice::codes_type(syntax, tx, eob)? {
             return Ok(None);
         }
-        let distortion = self.coded_sse(syntax, tx, levels, eob)?;
+        let mut cost = RdCost {
+            distortion: self.coded_sse(syntax, tx, levels, eob)?,
+            rate: Bits(0),
+        };
+        if cost.cost(self.lambda) >= limit {
+            return Ok(None);
+        }
         let mut sink = RateSink::frozen();
-        let rate = block_rate(syntax, &mut sink, tx, levels, false, Some(eob))?;
-        Ok(Some(RdCost { distortion, rate }.cost(self.lambda)))
+        cost.rate = block_rate(syntax, &mut sink, tx, levels, false, Some(eob))?;
+        Ok(Some(cost.cost(self.lambda)).filter(|&cost| cost < limit))
     }
 
     /// The squared error of `tx` coded as `levels` with `eob`.

@@ -44,7 +44,6 @@ pub(crate) struct FirstPass {
     transforms: [[Option<ForwardTransform2d>; 5]; 5],
     pub(super) residual: Vec<i32>,
     coeffs: Vec<i32>,
-    scratch: Vec<i32>,
     pub(super) palette: PaletteSearch,
 }
 
@@ -76,7 +75,6 @@ impl FirstPass {
             transforms: from_fn(|log2_h| from_fn(|log2_w| transform(log2_h, log2_w))),
             residual: vec![0; area],
             coeffs: vec![0; area / 4],
-            scratch: Vec::new(),
             palette: PaletteSearch::default(),
         }
     }
@@ -181,7 +179,6 @@ impl<'a> Pass<'a> {
             transforms,
             residual,
             coeffs,
-            scratch,
             ..
         } = &mut *self.buffers;
         let (log2_w, log2_h) = (w.ilog2(), h.ilog2());
@@ -194,8 +191,8 @@ impl<'a> Pass<'a> {
             return Ok(0.0);
         }
         let coeffs = &mut coeffs[..transform.coeff_width() * transform.coeff_height()];
-        transform
-            .forward_fast_dct_in(residual, coeffs, Some(scratch))
+        kernels()
+            .forward_transform_2d(transform, residual, coeffs)
             .map_err(kernel)?;
 
         let [mut cost, coded] = price(coeffs, (log2_w, log2_h));

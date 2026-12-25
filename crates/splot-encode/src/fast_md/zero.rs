@@ -83,7 +83,8 @@ impl FastZeroCache {
         }
     }
 
-    /// Clears sparse inter blocks whose transform gain trails `lambda * rate`.
+    /// Clears sparse inter blocks whose transform gain trails `lambda * rate`,
+    /// and then sets the last `eob`.
     pub(crate) fn drop_sparse_inter(
         &mut self,
         syntax: &IntraTileSyntax,
@@ -92,7 +93,6 @@ impl FastZeroCache {
         levels: &mut Vec<i32>,
         (lossless, tcq_on, dc_quant, ac_quant, dq_denom): (bool, bool, u32, u32, u32),
     ) {
-        self.last_eob = None;
         if !self.is_enabled()
             || self.screen
             || levels.is_empty()

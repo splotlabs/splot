@@ -563,7 +563,7 @@ pub(crate) fn finish_frame(
         decisions,
     } = MergedTiles::new(pass.tiles)?;
     recorder.pool = std::sync::Arc::clone(refs.pool(0));
-    let frames = FilterFrames::new(seq, &recorder, source, (&pass.core, recons))?;
+    let frames = FilterFrames::new(seq, &recorder, source, pool, (&pass.core, recons))?;
     let qindex = pass
         .core
         .quantization_params

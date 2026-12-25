@@ -849,7 +849,7 @@ impl RowPools {
             let pools = T::pools(self);
             let Some(rows) = rows else {
                 #[cfg(feature = "block-evidence")] let interval = timer.as_ref().map(FrameTimer::start);
-                match walked.into_frontier(finish.progress_handle(), pools.inline_filter_shell.take()).and_then(|f| f.run_inline(be, None)) {
+                match walked.into_frontier(finish.progress_handle(), pools.inline_filter_shell.take()).and_then(|f| f.run(be, None, None)) {
                     Ok(flt) => pools.inline_filter_shell = Some(finish.run_owned_finish(flt)),
                     Err(err) => finish.fail(err),
                 }
@@ -893,7 +893,7 @@ impl<T: SplitSample> StripeFilterRunner<T> {
         };
         fn run_stripe(&self, be: SimdBackend, stripe: usize) -> Result<()> => {
             let job = self.jobs.lock().get_mut(stripe).and_then(Option::take).ok_or_else(inv_sched)?;
-            if let Err(failure) = job.run(be) { self.error.lock().get_or_insert(failure); }
+            if let Err(failure) = job.run(be, None) { self.error.lock().get_or_insert(failure); }
             Ok(())
         };
         fn finish_output(&self, take_finish: impl FnOnce() -> Result<PendingFinish<T>>, take_flt: impl FnOnce() -> Result<Option<OwnedFilterFinish<T>>>) -> Result<()> => {

@@ -146,22 +146,23 @@ struct EobRateCache {
 }
 
 /// [`CoeffRates`] read from the rows the writer will code `tx` with. The rows
-/// stay frozen while one block is quantized. Shortcut: V's `all_zero` is priced
+/// stay frozen until [`RowCaches::invalidate`]. Shortcut: V's `all_zero` is priced
 /// as if U coded nothing; it becomes exact once RDOQ sees U's `eob`.
 pub(crate) struct CdfCoeffRates<'a> {
     syntax: &'a mut IntraTileSyntax,
     tx: &'a TransformBlock,
     tx_size_ctx: usize,
     rows: &'a mut RowCaches,
-    eob_cache: Option<Result<EobRateCache>>,
 }
 
-/// The symbol costs of the level rows priced while one block is quantized;
-/// each [`CdfCoeffRates`] starts a new generation, so the tables are reused
-/// without clearing.
-#[derive(Debug)]
+/// The symbol costs of the rows priced for one transform block. Each quantization
+/// of that block reads them, until [`Self::invalidate`]; another block starts
+/// a new generation, so the tables are reused without clearing.
 pub(crate) struct RowCaches {
     generation: u64,
+    /// The plane, position and size of the block.
+    block: Option<(usize, usize, usize, usize)>,
+    eob: Option<Result<EobRateCache>>,
     /// By [`base_index`] or, for `coeff_base_eob`, from [`EOB_ROWS`] on.
     base: [RowCosts<BASE_SYMBOLS>; 1 << u8::BITS],
     /// By [`br_index`].
@@ -186,9 +187,18 @@ impl Default for RowCaches {
     fn default() -> Self {
         Self {
             generation: 0,
+            block: None,
+            eob: None,
             base: [RowCosts::UNPRICED; 1 << u8::BITS],
             br: [RowCosts::UNPRICED; BR_ROWS],
         }
+    }
+}
+
+impl RowCaches {
+    /// Drops the prices, because the rows or the contexts can be different now.
+    pub(crate) const fn invalidate(&mut self) {
+        self.block = None;
     }
 }
 
@@ -227,13 +237,17 @@ impl<'a> CdfCoeffRates<'a> {
         tx: &'a TransformBlock,
         rows: &'a mut RowCaches,
     ) -> Self {
-        rows.generation += 1;
+        let block = Some((tx.plane, tx.x, tx.y, tx.tx_size));
+        if rows.block != block {
+            rows.generation += 1;
+            rows.eob = None;
+            rows.block = block;
+        }
         Self {
             syntax,
             tx,
             tx_size_ctx: txb_skip_tx_size_ctx(tx.tx_size),
             rows,
-            eob_cache: None,
         }
     }
 
@@ -349,10 +363,10 @@ fn clamp(bits: Bits) -> u32 {
 
 impl CoeffRates for CdfCoeffRates<'_> {
     fn eob(&mut self, _block: &RdoqBlock<'_>, eob: usize) -> u32 {
-        if self.eob_cache.is_none() {
-            self.eob_cache = Some(self.init_eob_cache());
+        if self.rows.eob.is_none() {
+            self.rows.eob = Some(self.init_eob_cache());
         }
-        let Some(Ok(cache)) = self.eob_cache.as_mut() else {
+        let Some(Ok(cache)) = self.rows.eob.as_mut() else {
             return MAX_QUERY_RATE as u32;
         };
         if eob == 0 {

@@ -39,15 +39,19 @@ fn gather(layout: &Layout, coeffs: &[i32], x: &mut [i32; 48]) -> Result<(), Kern
     Ok(())
 }
 
-/// The scalar forward secondary transform of `coeffs`, in place.
+/// The scalar forward secondary transform of `primary` into `coeffs`.
 ///
 /// # Errors
-/// Returns [`KernelError::BufferLength`] if `coeffs` misses a layout position.
+/// Returns [`KernelError::BufferLength`] if a buffer misses a layout position.
 #[cfg(test)]
-pub(crate) fn forward_scalar(layout: &Layout, coeffs: &mut [i32]) -> Result<(), KernelError> {
+pub(crate) fn forward_scalar(
+    layout: &Layout,
+    primary: &[i32],
+    coeffs: &mut [i32],
+) -> Result<(), KernelError> {
     let mut x = [0; 48];
-    gather(layout, coeffs, &mut x)?;
-    coeffs.fill(0);
+    gather(layout, primary, &mut x)?;
+    zeroed(primary, coeffs)?;
     let rows = layout.kernel.chunks_exact(layout.width);
     for (&pos, row) in layout.inputs.iter().zip(rows) {
         let sum = row.iter().zip(&x).map(|(&k, &v)| i32::from(k) * v).sum();
@@ -56,15 +60,34 @@ pub(crate) fn forward_scalar(layout: &Layout, coeffs: &mut [i32]) -> Result<(), 
     Ok(())
 }
 
-/// The in-place forward secondary transform using signed pairwise products.
+/// The forward secondary transform of `primary` into `coeffs` using signed
+/// pairwise products.
 ///
 /// # Errors
-/// Returns [`KernelError::BufferLength`] if `coeffs` misses a layout position.
-pub(crate) fn forward_simd(layout: &Layout, coeffs: &mut [i32]) -> Result<(), KernelError> {
+/// Returns [`KernelError::BufferLength`] if a buffer misses a layout position.
+pub(crate) fn forward_simd(
+    layout: &Layout,
+    primary: &[i32],
+    coeffs: &mut [i32],
+) -> Result<(), KernelError> {
     let mut x = [0; 48];
-    gather(layout, coeffs, &mut x)?;
-    coeffs.fill(0);
+    gather(layout, primary, &mut x)?;
+    zeroed(primary, coeffs)?;
     project(layout, &x, |i, v| coeffs[i] = v);
+    Ok(())
+}
+
+/// Clears `coeffs`, which must be as long as `primary`.
+fn zeroed(primary: &[i32], coeffs: &mut [i32]) -> Result<(), KernelError> {
+    if coeffs.len() != primary.len() {
+        let buffer = KernelBuffer::SecondaryTransformCoefficients;
+        return Err(KernelError::buffer_length(
+            buffer,
+            primary.len(),
+            coeffs.len(),
+        ));
+    }
+    coeffs.fill(0);
     Ok(())
 }
 
@@ -161,12 +184,12 @@ mod tests {
             seed in prop::collection::vec(-300_000i32..170_000, 1024),
         ) {
             let layout = secondary_transform_layout(&params).unwrap();
-            let mut scalar = seed[..params.w * params.h].to_vec();
-            let mut simd = scalar.clone();
-            forward_scalar(&layout, &mut scalar).unwrap();
+            let primary = &seed[..params.w * params.h];
+            let [mut scalar, mut simd] = [vec![7; primary.len()], vec![9; primary.len()]];
+            forward_scalar(&layout, primary, &mut scalar).unwrap();
             let expected = scalar.iter().map(|&v| i64::from(v).pow(2)).sum::<i64>();
-            prop_assert_eq!(energy(&layout, &simd).unwrap(), expected.unsigned_abs());
-            forward_simd(&layout, &mut simd).unwrap();
+            prop_assert_eq!(energy(&layout, primary).unwrap(), expected.unsigned_abs());
+            forward_simd(&layout, primary, &mut simd).unwrap();
             prop_assert_eq!(scalar, simd);
         }
 
@@ -190,7 +213,8 @@ mod tests {
                 &params,
             )
             .unwrap();
-            forward_simd(&layout, &mut coeffs).unwrap();
+            let primary = coeffs.clone();
+            forward_simd(&layout, &primary, &mut coeffs).unwrap();
             let leak = forward.iter().map(|v| v.abs()).sum::<i32>() / 64;
             for (r, &pos) in layout.inputs[..layout.n].iter().enumerate() {
                 let error = (coeffs[usize::from(pos)] - forward[r]).abs();
@@ -212,15 +236,17 @@ mod tests {
             bit_depth: BitDepth::Eight,
         })
         .unwrap();
-        let mut coeffs = [19; 16];
+        let mut coeffs = [19; 64];
         assert!(matches!(
-            energy(&layout, &coeffs),
+            energy(&layout, &coeffs[..16]),
             Err(KernelError::BufferLength { .. })
         ));
-        assert!(matches!(
-            forward_simd(&layout, &mut coeffs),
-            Err(KernelError::BufferLength { .. })
-        ));
-        assert_eq!(coeffs, [19; 16]);
+        for (primary, out) in [(16, 16), (64, 16), (16, 64)] {
+            assert!(matches!(
+                forward_simd(&layout, &[3; 64][..primary], &mut coeffs[..out]),
+                Err(KernelError::BufferLength { .. })
+            ));
+        }
+        assert_eq!(coeffs, [19; 64]);
     }
 }

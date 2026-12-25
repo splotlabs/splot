@@ -19064,7 +19064,7 @@ module = "crates/splot-decode/src/filters/wienerns_lr/recon/final_filters.rs"
 change_id = "optimize-decode-filter-hot-paths"
 owner = "decoder"
 risk = "medium"
-notes = "Filter kernels reuse validated restoration source windows, row snapshots and precomputed bounds/taps. Independent CDEF, CCSO and restoration work uses the owned WorkerPool with ordered publication; direct callers remain serial."
+notes = "Filter kernels reuse validated restoration source windows, row snapshots and precomputed bounds/taps. Independent CDEF, CCSO and restoration work uses the owned WorkerPool with ordered publication. A pass over one coded frame, as the encoder runs it, spreads its stripes over the WorkerPool that the caller gives."
 
 [feature.status]
 mapped = "done"

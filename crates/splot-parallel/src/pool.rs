@@ -324,6 +324,8 @@ impl Drop for PoolInner {
 pub struct WorkerPool {
     inner: Arc<PoolInner>,
     threads: NonZeroUsize,
+    /// See [`WorkerPool::own_items`].
+    own_items: bool,
 }
 
 impl WorkerPool {
@@ -348,7 +350,19 @@ impl WorkerPool {
         Ok(Self {
             inner: Arc::new(PoolInner { core, workers }),
             threads,
+            own_items: false,
         })
+    }
+
+    /// This pool, for maps over short items that do not start jobs: a worker that starts one
+    /// runs only its items and then waits. Otherwise it can take an item of another job, urgent
+    /// or not, which can last longer and hold its memory on top of what this worker holds.
+    #[must_use]
+    pub fn own_items(&self) -> Self {
+        Self {
+            own_items: true,
+            ..self.clone()
+        }
     }
 
     /// The resolved worker count.
@@ -402,7 +416,10 @@ impl WorkerPool {
         .min(self.threads.get());
         core.wake.wake_many(to_wake);
         core.helpers.wake();
-        if in_pool {
+        if in_pool && self.own_items {
+            while job.drain(core, None) {}
+            job.wait_done();
+        } else if in_pool {
             Self::help_until_done(job, core, Some(job));
         } else if let Some(own_core) = foreign_core {
             Self::help_until_done(job, &own_core, None);
@@ -820,6 +837,25 @@ mod tests {
             _ => held.load(Ordering::Acquire),
         });
         assert_eq!(late, [false; 3]);
+    }
+
+    #[test]
+    fn the_owner_of_own_items_starts_no_other_item() {
+        thread_local! {
+            static DEPTH: Cell<usize> = const { Cell::new(0) };
+        }
+        let p = pool(2);
+        let depths = p.map_range(16, |_| {
+            DEPTH.set(DEPTH.get() + 1);
+            let depth = DEPTH.get();
+            let sums = p.own_items().map_range(3, |item| {
+                std::thread::sleep(core::time::Duration::from_millis(item as u64));
+                item
+            });
+            DEPTH.set(DEPTH.get() - 1);
+            (depth, sums)
+        });
+        assert!(depths.iter().all(|got| *got == (1, vec![0, 1, 2])));
     }
 
     #[test]
