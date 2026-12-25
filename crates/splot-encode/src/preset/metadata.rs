@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use super::{FieldValue, PresetContext, PresetParams};
+use super::parse::FieldValue;
+use super::{PresetContext, PresetParams};
 
 /// A group in the preset table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
