@@ -453,6 +453,8 @@ preset_table! {
         lr_tools_disable:      [[false; 3]; 11],
         "Maximum number of classes to test in a luma Wiener filter bank." [1, u8::MAX as i32]
         wiener_ns_classes:     [   16,    16,    16,    16,    16,    16,    16,     4,     4,     4,     4],
+        "Test Wiener-NS filter banks of every active reference frame, not only the primary reference."
+        wiener_ns_all_refs:    [false, false, false, false, false, false, false, false, false, false, false],
         "Number of guided detail filter candidates to test." [0, 16]
         gdf_candidates:        [   16,    16,    16,    16,    16,    16,    16,    16,     2,     0,     0],
         "Maximum number of CDEF strength sets to signal in a frame. Zero disables CDEF." [0, 8]

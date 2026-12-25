@@ -336,3 +336,97 @@ fn avm_decodes_wiener_ns_frames_like_splot() {
     );
     assert!(avm == recon, "class banks: AVM output differs");
 }
+
+/// `(primary_ref_frame, per-plane rst_ref_pic_idx)` recorded for one frame.
+type FrameLrRefs = (Option<u8>, [Option<u8>; 3]);
+
+/// A 3-frame stream whose frame 0 codes a Wiener-NS bank, frame 1 is flat (no
+/// bank, becomes frame 2's primary reference), and frame 2 returns to textured
+/// content so `wiener_ns_all_refs` can reuse frame 0's non-primary bank.
+fn all_refs_stream(threads: usize, all_refs: bool) -> (Vec<Vec<u8>>, Vec<u8>, Vec<FrameLrRefs>) {
+    let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
+        tx_type_depth: Levels::all(1),
+        tx_type_model_keep: Levels::all(0),
+        fast_filter_search: Levels::by_frame([0, 2, 2, 2]),
+        wiener_ns: 1,
+        wiener_ns_chroma: 1,
+        wiener_ns_all_refs: all_refs,
+        ..*crate::test_support::tool_row(6)
+    }));
+    let mut config = config(200, 96, BitDepth::Ten, 6, 198);
+    config.chroma = PixelFormat::Yuv420;
+    config.threads = splot_parallel::ThreadCount::from(threads);
+    let sizes = config.plane_sizes().unwrap();
+    let flat_planes = core::array::from_fn(|p| {
+        sizes
+            .get(p)
+            .map_or_else(Vec::new, |s| vec![512u16; s.width() * s.height()])
+    });
+    let frames = [
+        panning_frame(&config, 0),
+        SourceFrame::new(&config, 1, flat_planes).unwrap(),
+        panning_frame(&config, 3),
+    ];
+    let mut coder = IntraFrameCoder::with_preset(&config, preset).unwrap();
+    let (mut units, mut recon, mut refs_used) = (Vec::new(), Vec::new(), Vec::new());
+    for (index, frame) in frames.iter().enumerate() {
+        let plan = crate::gop::plan(index as u64, config.keyint);
+        let mut coded = coder
+            .code_frame(&coder.state, frame, &plan, 198, &[])
+            .unwrap();
+        let core = &coded.reference.as_ref().unwrap().0;
+        let primary = coder.state.references.primary_ref_frame(core);
+        let planes = &core.lr_params.as_ref().unwrap().planes;
+        let used = core::array::from_fn(|p| planes.get(p).and_then(|pl| pl.rst_ref_pic_idx));
+        refs_used.push((primary, used));
+        coder.commit(&mut coded).unwrap();
+        recon.extend(recon_bytes(&coded, config.bit_depth));
+        units.push(coded.temporal_unit);
+    }
+    (units, recon, refs_used)
+}
+
+/// With `wiener_ns_all_refs` enabled, an inter frame whose primary reference
+/// carries no Wiener-NS bank reuses a non-primary active reference's bank
+/// (§ 5.18.7.11 `rst_ref_pic_idx`), decodes bit-exact, and is thread-invariant.
+#[test]
+fn temporal_wiener_ns_all_refs_reuses_non_primary_reference() {
+    let (_, _, off_refs) = all_refs_stream(1, false);
+    let (primary_off, used_off) = off_refs[2];
+    assert!(
+        used_off.iter().all(|&r| r.is_none() || r == primary_off),
+        "default must only consider primary ref: {off_refs:?}"
+    );
+    let (units, recon, on_refs) = all_refs_stream(1, true);
+    let (primary_on, used_on) = on_refs[2];
+    assert!(
+        used_on.iter().any(|&r| r.is_some() && r != primary_on),
+        "expected non-primary rst_ref_pic_idx reuse on frame 2: {on_refs:?}"
+    );
+    assert_same_samples(&decode(&units.concat()), &recon, "wiener-ns all-refs");
+    assert_eq!(all_refs_stream(2, true).0, units, "2-thread determinism");
+}
+
+/// AVM decodes non-primary `rst_ref_pic_idx` Wiener-NS reuse identically to
+/// splot.
+#[test]
+#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+fn avm_decodes_wiener_ns_all_refs_like_splot() {
+    let Some(avmdec) = avm_decoder() else {
+        return;
+    };
+    let (units, recon, on_refs) = all_refs_stream(1, true);
+    let (primary, used) = on_refs[2];
+    assert!(
+        used.iter().any(|&r| r.is_some() && r != primary),
+        "{on_refs:?}"
+    );
+    let avm = avm_decode(
+        &avmdec,
+        &units,
+        (200, 96),
+        BitDepth::Ten,
+        "wienerns-all-refs",
+    );
+    assert!(avm == recon, "wiener-ns all-refs: AVM output differs");
+}

@@ -22,9 +22,13 @@ use crate::encoder_syntax::{
 use crate::headers::{FrameFilterParams, FrameWienerNs};
 use crate::symbol_encoder::adapt_cdf_u16;
 use splot_core::headers::frame::DECODE_NUM_FILTER_CLASSES;
-use splot_core::headers::frame::{FrameHeaderCore, FrameRestorationType, WienerNsFrameFilterBank};
+use splot_core::headers::frame::{
+    FrameHeaderCore, FrameRestorationType, FrameType, RESTRICTED_ORDER_HINT,
+    WienerNsFrameFilterBank,
+};
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::symbol::Symbol;
+use splot_core::tile::InlineVec;
 use splot_parallel::WorkerPool;
 use splot_recon::{DecodedFrameInfo, PC_WIENER_LUT_CLASSES};
 
@@ -326,7 +330,7 @@ impl Search<'_> {
             Ok(taken.unwrap_or_default())
         };
         if !filter.lr_wiener_nonsep_disabled {
-            if let Some(index) = self.temporal_bank(&core, 0) {
+            for &index in &*self.temporal_banks(&core, 0, preset.wiener_ns_all_refs) {
                 try_bank(Some(index), empty_bank())?;
             }
             if self.fast_level < 2 && !self.few_coded_units() {
@@ -402,8 +406,12 @@ impl Search<'_> {
         }
         let core = self.header(&best.params)?;
         let chroma_has_temporal = self.fast_level < 2
-            || self.temporal_bank(&core, 1).is_some()
-            || self.temporal_bank(&core, 2).is_some();
+            || !self
+                .temporal_banks(&core, 1, preset.wiener_ns_all_refs)
+                .is_empty()
+            || !self
+                .temporal_banks(&core, 2, preset.wiener_ns_all_refs)
+                .is_empty();
         if !chroma_has_temporal {
             return Ok(best);
         }
@@ -545,7 +553,8 @@ impl Search<'_> {
                 }
                 Ok(taken)
             };
-            if let Some(index) = self.temporal_bank(&self.header(&base_params)?, plane) {
+            let base_core = self.header(&base_params)?;
+            for &index in &*self.temporal_banks(&base_core, plane, preset.wiener_ns_all_refs) {
                 try_bank(Some(index), empty_bank())?;
             }
             if self.fast_level >= 2 {
@@ -595,26 +604,65 @@ impl Search<'_> {
         })
     }
 
-    /// `rst_ref_pic_idx` of the primary reference when it holds frame
-    /// filters of `plane` (either chroma plane for a chroma plane).
-    fn temporal_bank(&self, core: &FrameHeaderCore, plane: usize) -> Option<u8> {
-        let inter = core.inter.as_ref()?;
-        let position = self.refs.primary_ref_frame(core)?;
-        if u32::from(position) >= inter.num_total_refs? {
-            return None;
+    /// Candidate `rst_ref_pic_idx` values (§ 5.18.7.11) whose reference holds
+    /// frame filters of `plane` (either chroma plane for chroma): only the
+    /// primary reference when `all_refs` is false, or the primary reference
+    /// followed by every other unique active reference slot when true.
+    fn temporal_banks(
+        &self,
+        core: &FrameHeaderCore,
+        plane: usize,
+        all_refs: bool,
+    ) -> InlineVec<u8, 8> {
+        let mut out = InlineVec::empty(0);
+        if core.frame_type != Some(FrameType::Inter) {
+            return out;
         }
-        let slot = *inter.ref_frame_idx.get(usize::from(position))? as usize;
-        let counts = self
-            .refs
-            .header_view()
-            .valid_facts(slot)?
-            .lr_frame_filter_class_counts;
-        let held = if plane == 0 {
-            counts[0] > 0
-        } else {
-            counts[1] > 0 || counts[2] > 0
+        let Some(inter) = core.inter.as_ref() else {
+            return out;
         };
-        held.then_some(position)
+        let Some(num_refs) = inter.num_total_refs else {
+            return out;
+        };
+        let view = self.refs.header_view();
+        let mut seen_slots = 0u16;
+        let mut push_ref = |position: u8| {
+            if u32::from(position) >= num_refs {
+                return;
+            }
+            let Some(&slot_u32) = inter.ref_frame_idx.get(usize::from(position)) else {
+                return;
+            };
+            let slot = slot_u32 as usize;
+            if slot >= 16 || (seen_slots & (1u16 << slot)) != 0 {
+                return;
+            }
+            let Some(facts) = view.valid_facts(slot) else {
+                return;
+            };
+            if facts.order_hint == RESTRICTED_ORDER_HINT {
+                return;
+            }
+            let counts = facts.lr_frame_filter_class_counts;
+            let held = if plane == 0 {
+                counts[0] > 0
+            } else {
+                counts[1] > 0 || counts[2] > 0
+            };
+            if held {
+                seen_slots |= 1u16 << slot;
+                let _ = out.push(position);
+            }
+        };
+        if let Some(primary) = self.refs.primary_ref_frame(core) {
+            push_ref(primary);
+        }
+        if all_refs {
+            for position in 0..num_refs.min(8) as u8 {
+                push_ref(position);
+            }
+        }
+        out
     }
 
     /// Each unit's cheapest candidate of `options` under the plane types of

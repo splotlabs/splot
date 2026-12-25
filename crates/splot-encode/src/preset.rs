@@ -590,6 +590,9 @@ pub struct PresetParams {
     /// The largest `NumFilterClasses` a luma bank fit tries, over the
     /// § 7.20.4 PC-Wiener classes; `1` fits one class.
     pub wiener_ns_classes: u8,
+    /// Inter frames test Wiener-NS filter banks of every active reference
+    /// (§ 5.18.7.11 `rst_ref_pic_idx`), not only the primary reference.
+    pub wiener_ns_all_refs: bool,
     /// MRL candidates of an intra leaf that get an RD trial besides the luma
     /// shortlist, lowest SATD first; `0` disables MRL in the sequence.
     pub mrl_trials: u8,
