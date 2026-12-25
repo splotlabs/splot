@@ -750,13 +750,13 @@ impl Search<'_> {
         let filter = self.seq.filter;
         let mut params = self.deblocking(preset)?;
         let mut syntax = FilterSyntax::default();
-        let skip_post_cdef =
-            self.fast_level >= 3 && (self.kind == FrameKind::Leaf || self.fast_md >= 2);
-        let ccso = filter.enable_ccso && preset.ccso_candidates > 0 && !skip_post_cdef;
+        let (skip_offsets, skip_restoration) =
+            skipped_tools(self.fast_level, self.fast_md, self.kind);
+        let ccso = filter.enable_ccso && preset.ccso_candidates > 0 && !skip_offsets;
         let cdef = filter.enable_cdef && preset.cdef_strengths > 0 && self.fast_level < 4;
         let gdf_cap = match self.fast_level {
             0 | 1 => usize::from(preset.gdf_candidates),
-            _ if skip_post_cdef => 0,
+            _ if skip_offsets => 0,
             _ => usize::from(preset.gdf_candidates).min(2),
         };
         if cdef && self.fast_level == 3 && self.fast_md >= 2 && self.kind == FrameKind::Base {
@@ -825,7 +825,7 @@ impl Search<'_> {
         if active && !self.frames.has(Stage::Filtered) {
             self.filter(&params, &syntax)?;
         }
-        if filter.enable_restoration && !skip_post_cdef {
+        if filter.enable_restoration && !skip_restoration {
             let sb = self.seq.partition.seq_sb_size();
             let unit = match (sb, self.first_pass.frame_is_intra == Some(true)) {
                 (SuperblockSize::Block256x256, false) => 256,
@@ -1415,15 +1415,25 @@ pub(crate) fn may_need_tile_replay(
     let filter = &seq.filter;
     let fast_level = preset.fast_filter_search.at(context);
     let fast_md = preset.fast_md.at(context);
-    let skip_post_cdef = fast_level >= 3 && (context.frame == FrameKind::Leaf || fast_md >= 2);
+    let (skip_offsets, skip_restoration) = skipped_tools(fast_level, fast_md, context.frame);
     let cdef = filter.enable_cdef && preset.cdef_strengths > 1 && fast_level < 3;
-    let ccso = filter.enable_ccso && preset.ccso_candidates > 0 && !skip_post_cdef;
+    let ccso = filter.enable_ccso && preset.ccso_candidates > 0 && !skip_offsets;
     let lr_luma = !filter.lr_pc_wiener_disabled
         || (!filter.lr_wiener_nonsep_disabled && preset.wiener_ns > 0);
     let lr_chroma = !filter.lr_uv_wiener_nonsep_disabled && preset.wiener_ns > 0;
-    let lr = filter.enable_restoration && !skip_post_cdef && (lr_luma || lr_chroma);
-    let gdf = filter.enable_gdf && preset.gdf_candidates > 0 && !skip_post_cdef;
+    let lr = filter.enable_restoration && !skip_restoration && (lr_luma || lr_chroma);
+    let gdf = filter.enable_gdf && preset.gdf_candidates > 0 && !skip_offsets;
     cdef || ccso || lr || gdf
+}
+
+/// The tools after CDEF that `fast_filter_search` level `level` leaves out in a
+/// frame of `kind`: CCSO with GDF, and loop restoration.
+fn skipped_tools(level: u8, fast_md: u8, kind: FrameKind) -> (bool, bool) {
+    let leaf = level >= 3 && kind == FrameKind::Leaf;
+    (
+        leaf || (level >= 2 && fast_md >= 2),
+        leaf || (level >= 3 && fast_md >= 2),
+    )
 }
 
 /// Qindex-derived CDEF `(pri, sec)` candidate for `fast_filter_search` level 3.
