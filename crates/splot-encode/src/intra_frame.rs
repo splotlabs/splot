@@ -1972,7 +1972,7 @@ impl SourceResidualCoder<'_> {
     ) -> core::result::Result<(), TileWriterError> {
         self.rates.0.invalidate();
         let (block, _) = &mut **self.block.get_or_insert_default();
-        block.primary = None;
+        block.kind = None;
         Ok(syntax.samples.block_residual(tx, &mut block.residual)?)
     }
 
@@ -2044,8 +2044,11 @@ impl SourceResidualCoder<'_> {
         [residual, plain_u, dequant]: &mut [Vec<i32>; 3],
         [u_coeffs, v_coeffs]: &mut [Vec<i32>; 2],
     ) -> core::result::Result<Vec<RotatedPair>, TileWriterError> {
-        let (u_params, u_forward) = self.forward(u, syntax, false, residual, u_coeffs)?;
-        let (v_params, v_forward) = self.forward(v, syntax, false, residual, v_coeffs)?;
+        let (mut u_made, mut v_made) = (None, None);
+        let (u_params, u_forward) =
+            self.forward(u, syntax, false, [residual, u_coeffs], &mut u_made)?;
+        let (v_params, v_forward) =
+            self.forward(v, syntax, false, [residual, v_coeffs], &mut v_made)?;
         u_coeffs.truncate(u_forward.coeff_width() * u_forward.coeff_height());
         v_coeffs.truncate(v_forward.coeff_width() * v_forward.coeff_height());
         let [uu, vv, uv] = kernels().cctx_stats(u_coeffs, v_coeffs);
@@ -2080,7 +2083,7 @@ impl SourceResidualCoder<'_> {
             self.levels_into(
                 syntax,
                 &coded,
-                (&u_params, &u_forward),
+                (u_params, u_forward),
                 u_coeffs,
                 dequant,
                 &mut u_levels,
@@ -2088,7 +2091,7 @@ impl SourceResidualCoder<'_> {
             self.levels_into(
                 syntax,
                 v,
-                (&v_params, &v_forward),
+                (v_params, v_forward),
                 v_coeffs,
                 dequant,
                 &mut v_levels,
@@ -2282,18 +2285,20 @@ impl SourceResidualCoder<'_> {
         tx: &TransformBlock,
         block: &'b mut PrimaryBlock,
     ) -> core::result::Result<PrimaryCoeffs<'b>, TileWriterError> {
-        let kind = (tx.tx_type, syntax.uses_tcq(tx));
+        let use_tcq = syntax.uses_tcq(tx);
+        let kind = Some((tx.tx_type, use_tcq));
         let PrimaryBlock {
             residual,
             coeffs,
-            primary,
+            kind: coded,
+            transform,
         } = block;
-        if primary.as_ref().is_none_or(|(coded, ..)| *coded != kind) {
-            *primary = None;
-            let (params, forward) = self.forward_residual(tx, syntax, kind.1, residual, coeffs)?;
-            *primary = Some((kind, params, forward));
+        if *coded != kind {
+            *coded = None;
+            self.forward_residual(tx, syntax, use_tcq, residual, coeffs, transform)?;
+            *coded = kind;
         }
-        let (_, params, forward) = primary
+        let (params, forward) = transform
             .as_ref()
             .ok_or(TileWriterError::Shape("no primary coefficients"))?;
         let len = forward.coeff_width() * forward.coeff_height();
@@ -2301,26 +2306,29 @@ impl SourceResidualCoder<'_> {
     }
 
     /// The coefficients of `tx` over its prediction in the samples of `syntax`.
-    pub(crate) fn forward(
+    pub(crate) fn forward<'t>(
         &self,
         tx: &TransformBlock,
         syntax: &mut IntraTileSyntax,
         use_tcq: bool,
-        residual: &mut Vec<i32>,
-        coeffs: &mut Vec<i32>,
-    ) -> core::result::Result<(DequantBlockParams, ForwardTransform2d), TileWriterError> {
+        [residual, coeffs]: [&mut Vec<i32>; 2],
+        made: &'t mut BlockTransform,
+    ) -> core::result::Result<&'t (DequantBlockParams, ForwardTransform2d), TileWriterError> {
         syntax.samples.block_residual(tx, residual)?;
-        self.forward_residual(tx, syntax, use_tcq, residual, coeffs)
+        self.forward_residual(tx, syntax, use_tcq, residual, coeffs, made)
     }
 
-    pub(crate) fn forward_residual(
+    /// The coefficients of `residual` in the type of `tx`, with their quantizer and
+    /// transform in `made`.
+    pub(crate) fn forward_residual<'t>(
         &self,
         tx: &TransformBlock,
         syntax: &IntraTileSyntax,
         use_tcq: bool,
         residual: &[i32],
         coeffs: &mut Vec<i32>,
-    ) -> core::result::Result<(DequantBlockParams, ForwardTransform2d), TileWriterError> {
+        made: &'t mut BlockTransform,
+    ) -> core::result::Result<&'t (DequantBlockParams, ForwardTransform2d), TileWriterError> {
         let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
         let (params, transform) = recon_params_for_segment(
             self.qindex,
@@ -2343,6 +2351,7 @@ impl SourceResidualCoder<'_> {
             self.bit_depth,
         )
         .map_err(kernel)?;
+        let made = &*made.insert((params, forward));
         let len = forward.coeff_width() * forward.coeff_height();
         let res_in = &residual[..(1usize << log2_w) * (1usize << log2_h)];
         if coeffs.len() < len {
@@ -2360,12 +2369,12 @@ impl SourceResidualCoder<'_> {
                     syntax.dpcm(tx),
                 ));
             }
-            return Ok((params, forward));
+            return Ok(made);
         }
         kernels()
-            .forward_transform_2d(&forward, res_in, coeffs_out)
+            .forward_transform_2d(&made.1, res_in, coeffs_out)
             .map_err(kernel)?;
-        Ok((params, forward))
+        Ok(made)
     }
 }
 
@@ -2393,14 +2402,18 @@ type RotatedPair = (Vec<i32>, Vec<i32>, u8);
 /// The quantizer, the transform and the coefficients of [`PrimaryBlock`].
 pub(crate) type PrimaryCoeffs<'a> = (&'a DequantBlockParams, &'a ForwardTransform2d, &'a [i32]);
 
+/// The quantizer and the transform of a block, which stay where they are made.
+pub(crate) type BlockTransform = Option<(DequantBlockParams, ForwardTransform2d)>;
+
 /// The residual of one transform block, and its primary coefficients in the
 /// type coded last: the secondary transforms of that type share them.
 #[derive(Default)]
 pub(crate) struct PrimaryBlock {
     residual: Vec<i32>,
     coeffs: Vec<i32>,
-    /// The type of `coeffs` and its use of TCQ, with the quantizer and the transform.
-    primary: Option<((TxType, bool), DequantBlockParams, ForwardTransform2d)>,
+    /// The type of `coeffs` and its use of TCQ.
+    kind: Option<(TxType, bool)>,
+    transform: BlockTransform,
 }
 
 fn plane_id(plane: usize) -> core::result::Result<PlaneId, TileWriterError> {
