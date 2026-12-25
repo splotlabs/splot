@@ -1581,6 +1581,7 @@ type RefinedCdef = (u128, Vec<(usize, usize)>, Vec<usize>);
 /// coordinate descent (Lloyd refinement), placing the majority cluster at
 /// index `0` to favor AV2 § 5.20.10.1 `cdef_index0`, and scoring with exact
 /// § 5.18.7.10 header bits.
+#[inline(never)]
 fn refine_cdef_sets(
     initial: &[(usize, usize)],
     sse: &[Vec<(u64, u64)>],
@@ -1591,28 +1592,27 @@ fn refine_cdef_sets(
     let units = sse.first().map_or(0, Vec::len);
     let unit_sse = |u: usize, (y, uv): (usize, usize)| sse[y][u].0 + sse[uv][u].1;
     let assign_all = |sets: &[(usize, usize)]| -> Vec<usize> {
-        let k = sets.len();
         (0..units)
             .map(|u| {
-                sets.iter()
-                    .enumerate()
-                    .min_by_key(|&(s, &pair)| {
-                        RdCost {
-                            distortion: unit_sse(u, pair),
-                            rate: cdef_unit_bits(s, k),
-                        }
-                        .cost(lambda)
-                    })
-                    .map_or(0, |(s, _)| s)
+                let mut best = (u128::MAX, 0);
+                for (s, &pair) in sets.iter().enumerate() {
+                    let c = RdCost {
+                        distortion: unit_sse(u, pair),
+                        rate: cdef_unit_bits(s, sets.len()),
+                    }
+                    .cost(lambda);
+                    if c < best.0 {
+                        best = (c, s);
+                    }
+                }
+                best.1
             })
             .collect()
     };
     let order_by_size = |assign: &[usize], len: usize| -> Vec<usize> {
         let mut counts = vec![0usize; len];
         for &s in assign {
-            if let Some(c) = counts.get_mut(s) {
-                *c += 1;
-            }
+            counts[s] += 1;
         }
         let mut order: Vec<usize> = (0..len).filter(|&s| counts[s] > 0).collect();
         if order.is_empty() {
@@ -1621,65 +1621,73 @@ fn refine_cdef_sets(
         order.sort_by_key(|&s| core::cmp::Reverse(counts[s]));
         order
     };
-    let best_plane = |assign: &[usize], old_s: usize, n: usize, proj: fn((u64, u64)) -> u64| {
-        (0..n)
-            .min_by_key(|&c| {
-                let dist: u64 = assign
-                    .iter()
-                    .enumerate()
-                    .filter(|&(_, &s)| s == old_s)
-                    .map(|(u, _)| proj(sse[c][u]))
-                    .sum();
-                RdCost {
-                    distortion: dist,
-                    rate: Bits::whole(cdef_plane_header_bits(candidates[c])),
-                }
-                .cost(lambda)
-            })
-            .unwrap_or(0)
-    };
-    let mut cur = initial.to_vec();
-    let mut assign = assign_all(&cur);
-    let chroma_n = if has_chroma { candidates.len() } else { 1 };
-    for _ in 0..4 {
-        let order = order_by_size(&assign, cur.len());
-        let mut next_sets = Vec::with_capacity(order.len());
-        for &old_s in &order {
-            let best_pair = if tie_chroma {
-                let best = (0..candidates.len())
-                    .min_by_key(|&c| {
-                        let uv = if has_chroma { c } else { 0 };
-                        let dist: u64 = assign
+    let best_cand = |assign: &[usize], old_s: usize, mode: u8| {
+        let mut best = (u128::MAX, 0);
+        for c in 0..candidates.len() {
+            let (distortion, rate) = match mode {
+                0 => (
+                    assign
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, &s)| s == old_s)
+                        .map(|(u, _)| sse[c][u].0)
+                        .sum(),
+                    Bits::whole(cdef_plane_header_bits(candidates[c])),
+                ),
+                1 => (
+                    assign
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, &s)| s == old_s)
+                        .map(|(u, _)| sse[c][u].1)
+                        .sum(),
+                    Bits::whole(cdef_plane_header_bits(candidates[c])),
+                ),
+                _ => {
+                    let uv = if has_chroma { c } else { 0 };
+                    (
+                        assign
                             .iter()
                             .enumerate()
                             .filter(|&(_, &s)| s == old_s)
                             .map(|(u, _)| unit_sse(u, (c, uv)))
-                            .sum();
-                        RdCost {
-                            distortion: dist,
-                            rate: cdef_set_header_bits(candidates, (c, uv), has_chroma),
-                        }
-                        .cost(lambda)
-                    })
-                    .unwrap_or(0);
-                (best, if has_chroma { best } else { 0 })
+                            .sum(),
+                        cdef_set_header_bits(candidates, (c, uv), has_chroma),
+                    )
+                }
+            };
+            let cost = RdCost { distortion, rate }.cost(lambda);
+            if cost < best.0 {
+                best = (cost, c);
+            }
+        }
+        best.1
+    };
+    let mut cur = initial.to_vec();
+    let mut assign = assign_all(&cur);
+    for _ in 0..4 {
+        let mut next_sets = Vec::with_capacity(cur.len());
+        for old_s in order_by_size(&assign, cur.len()) {
+            let pair = if tie_chroma {
+                let b = best_cand(&assign, old_s, 2);
+                (b, if has_chroma { b } else { 0 })
             } else {
-                let best_y = best_plane(&assign, old_s, candidates.len(), |p| p.0);
-                let best_uv = if has_chroma {
-                    best_plane(&assign, old_s, chroma_n, |p| p.1)
+                let y = best_cand(&assign, old_s, 0);
+                let uv = if has_chroma {
+                    best_cand(&assign, old_s, 1)
                 } else {
                     0
                 };
-                (best_y, best_uv)
+                (y, uv)
             };
-            if !next_sets.contains(&best_pair) {
-                next_sets.push(best_pair);
+            if !next_sets.contains(&pair) {
+                next_sets.push(pair);
             }
         }
         let next_assign = assign_all(&next_sets);
-        let converged = next_sets == cur && next_assign == assign;
+        let done = next_sets == cur && next_assign == assign;
         (cur, assign) = (next_sets, next_assign);
-        if converged {
+        if done {
             break;
         }
     }
@@ -1688,22 +1696,19 @@ fn refine_cdef_sets(
         .map(|s| cur[s])
         .collect();
     let final_assign = assign_all(&final_sets);
-    let k = final_sets.len();
-    let distortion: u64 = final_assign
-        .iter()
-        .enumerate()
-        .map(|(u, &s)| unit_sse(u, final_sets[s]))
-        .sum();
-    let header_bits: Bits = if final_sets.iter().all(|&(y, uv)| y == 0 && uv == 0) {
+    let mut distortion = 0u64;
+    let mut unit_bits = Bits(0);
+    for (u, &s) in final_assign.iter().enumerate() {
+        distortion += unit_sse(u, final_sets[s]);
+        unit_bits += cdef_unit_bits(s, final_sets.len());
+    }
+    let header_bits = if final_sets.iter().all(|&p| p == (0, 0)) {
         Bits::whole(1)
     } else {
-        Bits::whole(6)
-            + final_sets
-                .iter()
-                .map(|&pair| cdef_set_header_bits(candidates, pair, has_chroma))
-                .sum()
+        final_sets.iter().fold(Bits::whole(6), |acc, &p| {
+            acc + cdef_set_header_bits(candidates, p, has_chroma)
+        })
     };
-    let unit_bits: Bits = final_assign.iter().map(|&s| cdef_unit_bits(s, k)).sum();
     let total = RdCost {
         distortion,
         rate: header_bits + unit_bits,
