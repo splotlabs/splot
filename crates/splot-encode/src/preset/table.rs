@@ -195,6 +195,8 @@ preset_table! {
                                [   13,    12,    12,     8,     8,     8,     8,     1,     1,     1,     1]]),
         "Number of multiple reference line candidates to test."
         mrl_trials:            [    2,     2,     2,     2,     2,     2,     2,     0,     0,     0,     0],
+        "Number of shortlisted directional modes whose MRL lines are ranked. Values above 2 add mode-rate ranking." [1, 56]
+        mrl_modes:             [    2,     2,     2,     2,     2,     2,     2,     2,     2,     2,     2],
         "Select the chroma-from-luma downsampling filter from the first frame."
         cfl_filter:            [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Allow zero alpha in one plane of the explicit chroma-from-luma candidate."

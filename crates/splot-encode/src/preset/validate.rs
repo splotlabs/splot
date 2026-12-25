@@ -215,6 +215,7 @@ impl PresetParams {
         )?;
         check!(drl_bits)?;
         check!(intrabc_drl)?;
+        check!(mrl_modes)?;
         check!(lossless_inter_tx)?;
         check!(lossless_fsc)?;
         check!(reduced_tx_set)?;

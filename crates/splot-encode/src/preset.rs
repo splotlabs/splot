@@ -593,6 +593,8 @@ pub struct PresetParams {
     /// MRL candidates of an intra leaf that get an RD trial besides the luma
     /// shortlist, lowest SATD first; `0` disables MRL in the sequence.
     pub mrl_trials: u8,
+    /// Shortlisted directional modes whose MRL lines are ranked (`1..=56`, § 5.20.5.5); above `2` ranks by SATD plus mode rate.
+    pub mrl_modes: u8,
     /// `most_probable_stx_set` values whose three kernels a luma block ranks
     /// by kept energy in a leaf's final trial when its plain levels code
     /// `eob > 1`; the best gets one RD trial. `0` disables intra IST. `4` at
