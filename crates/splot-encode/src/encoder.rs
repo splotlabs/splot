@@ -300,6 +300,8 @@ pub struct Encoder {
     block_importance: BTreeMap<u64, Vec<tpl::BlockLog>>,
     /// The global motion models of the planned frames.
     global_models: crate::global_motion::GlobalModels,
+    /// The pairs of planned frames that the global motion search is done with.
+    global_pairs: crate::global_motion::SearchedPairs,
     /// The [`Lookahead::steady_frames`] of the planned frames.
     steady_frames: Vec<u64>,
     /// The last frame qindex, which estimates the next ones.
@@ -473,6 +475,7 @@ impl Encoder {
             window: Vec::new(),
             block_importance: BTreeMap::new(),
             global_models: BTreeMap::new(),
+            global_pairs: BTreeMap::new(),
             steady_frames: Vec::new(),
             last_qindex: None,
             buffer: DecoderBuffer::new(&config),
@@ -767,6 +770,7 @@ impl Encoder {
         self.window.clear();
         self.block_importance.clear();
         self.global_models.clear();
+        self.global_pairs.clear();
         self.last_qindex = None;
         self.buffer = buffer;
         self.coding = None;
@@ -1019,8 +1023,10 @@ impl Encoder {
                 &plan,
                 (coded_before, self.row.global_motion, sad_per_bit),
                 &sources,
+                &mut self.global_pairs,
             );
             self.global_models.retain(|&(frame, _), _| frame >= first);
+            self.global_pairs.retain(|&(frame, _), _| frame >= first);
             self.global_models.extend(models);
             self.coder.set_global_motion(self.global_models.clone());
             self.cancel.check()?;
