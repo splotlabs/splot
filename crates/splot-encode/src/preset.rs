@@ -585,6 +585,10 @@ pub struct PresetParams {
     /// The CDEF search also tries every `CdefDamping` `3..=6`, not only the
     /// one derived from the qindex, and keeps the lowest RD cost.
     pub cdef_damping_search: bool,
+    /// Refine greedy CDEF strength sets with coordinate descent, majority-first
+    /// set-0 ordering (§ 5.20.10.1 `cdef_index0`), and exact § 5.18.7.10 header
+    /// bit pricing.
+    pub cdef_refine: bool,
     /// `CdefOnSkipTxfm` (§ 5.4.10): `0` `CDEF_ON_SKIP_TXFM_ADAPTIVE`, where
     /// [`Self::cdef_on_skip`] chooses per frame; `1` `ALWAYS_ON`, where CDEF
     /// filters skipped transform blocks and `cdef_on_skip` has no effect; `2`
@@ -728,6 +732,9 @@ pub struct PresetParams {
     /// DIP predictions by SATD that get an RD trial: `1` gives the best one
     /// a trial when it beats the best angular SATD; more drop that gate.
     pub dip_trials: u8,
+    /// Rank luma base, angle-delta, and DIP shortlist candidates by SATD plus
+    /// exact mode syntax rate (§ 5.20.5.5, § 5.20.7.9).
+    pub intra_rate_rank: bool,
     /// Leaves wider or taller than 64 also try inter, skip-mode and compound
     /// predictions; off, they code intra only.
     pub large_inter: bool,
