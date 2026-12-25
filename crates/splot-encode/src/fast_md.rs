@@ -81,8 +81,6 @@ pub(crate) struct FastMdInputs<'a> {
     /// frame of a mini-GOP with more than one frame. That whole mini-GOP
     /// predicts from it, so the single pass also searches its second reference.
     pub(crate) far_references: bool,
-    /// Whether the frame codes `allow_bawp`.
-    pub(crate) bawp: bool,
 }
 
 /// Resolves the superblock quantizer target and lambda from `sb_quant` and
@@ -897,6 +895,7 @@ fn choose_inter_leaf_inner(
 
     let has_future = syntax.ref_backward_mask() != 0;
     let mut searched = [None; 2];
+    let mut new_ref0 = None;
     let mut best_sad = u64::MAX;
     if let Some(mvs) = ref0_mvs.as_ref() {
         let near_cap = 2;
@@ -1011,18 +1010,18 @@ fn choose_inter_leaf_inner(
         let dup_zero = snapped == mvs.global || mvs.near.first().is_some_and(|&n| snapped == n);
         let mut mvd_sad = motion.rate(snapped, base);
         searched[0] = Some((snapped, mvd_sad));
+        let mut drl = 0;
+        for (index, &other) in mvs.new_bases.iter().enumerate().skip(1) {
+            let rate = motion.rate(snapped, other) + motion.bits_cost(Bits::whole(index as u32));
+            if rate < mvd_sad && snap_mv(snapped, other, syntax.mv_step()) == snapped {
+                (mvd_sad, drl) = (rate, index);
+            }
+        }
+        new_ref0 = Some((InterMode::New, drl, snapped, mvd_sad));
         let skip_hopeless = found_sad != u64::MAX
             && ((best_sad != u64::MAX && found_sad > best_sad.saturating_add(best_sad >> 4))
                 || best.is_some_and(|(b_cost, ..)| found_sad > b_cost.saturating_mul(2)));
         if !dup_zero && !skip_hopeless {
-            let mut drl = 0;
-            for (index, &other) in mvs.new_bases.iter().enumerate().skip(1) {
-                let rate =
-                    motion.rate(snapped, other) + motion.bits_cost(Bits::whole(index as u32));
-                if rate < mvd_sad && snap_mv(snapped, other, syntax.mv_step()) == snapped {
-                    (mvd_sad, drl) = (rate, index);
-                }
-            }
             let new_modes = single_inter_modes(0, InterMode::New, drl, snapped);
             let score = costs.satd(syntax, (0, snapped))?;
             consider(
@@ -1275,22 +1274,26 @@ fn choose_inter_leaf_inner(
         }
     }
 
-    if is_base
-        && inputs.bawp
-        && let Some((cost, dist, bits, choice)) = best
-        && let Some(InterPrediction::Single(modes)) = choice.inter
-        && codable(syntax.bawp_reads(leaf, modes).map_err(Into::into))?.unwrap_or(false)
-        && let Some((pred, satd)) = staged::bawp_satd(syntax, leaf, modes, None)?
+    if motion.matched(0)
+        && inputs.context.frame != FrameKind::Leaf
+        && let Some(mvs) = &ref0_mvs
     {
-        let vectors = (cost - dist) / rate_scale - motion.bits_cost(Bits::whole(bits));
-        consider(
-            &mut best,
-            coder.trace.as_mut(),
-            satd,
-            bits + 1,
-            vectors,
-            LeafChoice::inter(pred),
-        );
+        let near = &mvs.near[..mvs.near.len().min(2)];
+        let zero = MotionVector::default();
+        let nears = (0..near.len()).map(|drl| (InterMode::Near, drl, zero, 0));
+        let new = new_ref0.filter(|(_, _, mv, _)| !near.contains(mv));
+        for (mode, drl, mv, rate) in nears.chain(new) {
+            let modes = single_inter_modes(0, mode, drl, mv);
+            if let Some((pred, satd)) = staged::bawp_satd(syntax, leaf, modes, None)? {
+                let bits = if mode == InterMode::Near {
+                    4 + drl as u32
+                } else {
+                    5
+                };
+                let choice = LeafChoice::inter(pred);
+                consider(&mut best, coder.trace.as_mut(), satd, bits, rate, choice);
+            }
+        }
     }
 
     if inputs.preset.interp_filter_search > 0

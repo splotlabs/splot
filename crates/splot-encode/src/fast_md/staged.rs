@@ -266,14 +266,17 @@ fn price_inter_bits(
     })
 }
 
-/// `modes` with a BAWP scale, and its luma SATD; `None` where the template
-/// leaves the reference. `leaf` reads `use_bawp`.
+/// `modes` with a BAWP scale, and its luma SATD; `None` where `leaf` does not
+/// read `use_bawp` for `modes` or the template leaves the reference.
 pub(super) fn bawp_satd(
     syntax: &mut IntraTileSyntax,
     leaf: &LeafBlock,
     modes: InterModes,
     explicit_scale: Option<bool>,
 ) -> crate::tile_writer::Result<Option<(InterPrediction, u64)>> {
+    if !codable(syntax.bawp_reads(leaf, modes).map_err(Into::into))?.unwrap_or(false) {
+        return Ok(None);
+    }
     let pred = InterPrediction::Single(InterModes {
         bawp: Some(Bawp {
             explicit_scale,
@@ -547,9 +550,7 @@ fn inter_shortlist(
                 )?;
             }
         }
-        if inputs.bawp
-            && codable(syntax.bawp_reads(leaf, modes).map_err(Into::into))?.unwrap_or(false)
-        {
+        if syntax.allow_bawp() {
             let scales: &[Option<bool>] = if fast_me == 0 {
                 &[None, Some(true), Some(false)]
             } else {
