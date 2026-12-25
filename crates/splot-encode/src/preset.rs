@@ -122,8 +122,9 @@ pub struct PresetParams {
     /// type; `k` ranks the offered types by the plain deadzone levels (error in
     /// the coefficient domain plus their frozen rate) and tries the best `k`.
     /// `1` codes the type whose coefficients cost least in the price of the
-    /// first partition pass, without a trial. `2` at p6 and for the inter frames
-    /// of p4 and p5, `1` for the key and base frames of p10.
+    /// first partition pass, without a trial, and looks at no other type when
+    /// `DCT_DCT` costs at most ten levels. `2` at p6 and for the inter frames
+    /// of p4 and p5, `1` at p10.
     pub tx_type_model_keep: Levels<u8>,
     /// Residual-guided luma transform-type early exit (`0..=2`): `0` disables
     /// early exit; `1` evaluates `DCT_DCT` first when offered and skips the

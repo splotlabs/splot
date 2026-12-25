@@ -154,6 +154,18 @@ impl Quantizer {
         }
     }
 
+    /// The energy below which a residual has no level in any type with the steps
+    /// `q2` and above: a transform keeps the energy, so no coefficient can reach
+    /// the first level. The integer kernels raise a coefficient by up to 1.8%: a
+    /// 1/32 covers it with the secondary transform, and one unit the rounding.
+    pub(crate) fn empty_energy(q2: u32, dq_denom: u32, rounding_q8: u32) -> f32 {
+        let first_level = ((q2 + 4) >> 3) / dq_denom;
+        let zero_below = (first_level * (256 - rounding_q8)) as f32 / 256.0;
+        let coefficient = (zero_below * (31.0 / 32.0) - 1.0).max(0.0);
+        let error = coefficient * dq_denom as f32 / 8.0;
+        error * error
+    }
+
     /// The exact § 7.14.4 reconstruction of `level` at raster coefficient `i`.
     #[inline]
     pub(crate) fn dequant_at(&self, i: usize, level: i32) -> i32 {
