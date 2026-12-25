@@ -896,6 +896,32 @@ fn fast_md_level2_codes_tip_second_skip_mode_searched_compounds_and_optical_flow
     }
 }
 
+/// The coder stops at a block that is surely empty, and the stream is the one
+/// that it codes without this check.
+#[test]
+fn blocks_without_a_level_are_found_before_the_transform() {
+    use crate::fast_md::EMPTY_BLOCKS;
+    for (preset, bit_depth, qp) in [
+        (8, BitDepth::Eight, 170),
+        (9, BitDepth::Ten, 200),
+        (10, BitDepth::Eight, 110),
+        (10, BitDepth::Eight, 200),
+    ] {
+        let mut cfg = Config::new(192, 128);
+        cfg.preset = Preset::new(preset).unwrap();
+        cfg.bit_depth = bit_depth;
+        cfg.rate_control = RateControlMode::ConstantQp { qp };
+        cfg.threads = splot_parallel::ThreadCount::from(1);
+        let [(found, coded), (none, all)] = [true, false].map(|on| {
+            EMPTY_BLOCKS.set((on, 0));
+            let units = encode_units(&cfg, moving_frames(&cfg, 9));
+            (EMPTY_BLOCKS.replace((true, 0)).1, units)
+        });
+        assert!(found > 0 && none == 0, "preset {preset}: {found} {none}");
+        assert!(coded == all, "preset {preset}");
+    }
+}
+
 /// A page of random text in 32 shades, `step` luma levels apart, scrolled up
 /// by `lines`.
 fn text_page(cfg: &Config, pts: u64, lines: usize, step: u16) -> SourceFrame {

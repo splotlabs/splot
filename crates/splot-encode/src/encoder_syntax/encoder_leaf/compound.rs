@@ -113,6 +113,25 @@ impl CompoundRefinement {
 }
 
 impl EncoderMotion {
+    /// Whether no two of the mode symbols and differences read one CDF row, as
+    /// a second difference, a second DRL list and a DRL index above 2 do.
+    pub(crate) const fn reads_rows_once(self) -> bool {
+        let idx = match self {
+            Self::Single(single) => single.ref_mv_idx,
+            Self::Warp(warp) => warp.ref_mv_idx,
+            Self::Compound(compound) => {
+                if compound.independent_idx.is_some()
+                    || matches!(compound.y_mode, CompoundMode::NewNew)
+                {
+                    return false;
+                }
+                compound.ref_mv_idx
+            }
+            Self::Bru { .. } => 0,
+        };
+        idx <= 2
+    }
+
     /// The motion vector differences in coding order (§ 5.20.7.7).
     pub(crate) fn coded_mvds(self) -> splot_core::tile::InlineVec<MotionVector, 2> {
         use splot_core::tile::InlineVec;
@@ -568,9 +587,49 @@ impl EncoderInterTile {
         Ok(mvd)
     }
 
-    /// The mode symbols of `motion` at `frontier` into `out` in coding order,
-    /// from `comp_mode` to the DRL indices, with the values the decoder reads.
+    /// The mode symbols of `motion` at `frontier` in coding order, from
+    /// `comp_mode` to the DRL indices, with the values the decoder reads.
+    /// [`Self::keep_symbols`] takes them back.
     pub(crate) fn mode_symbols(
+        &self,
+        frontier: &DecodeBlockFrontier,
+        motion: EncoderMotion,
+    ) -> Result<ModeSymbols> {
+        let of = match motion {
+            EncoderMotion::Compound(compound) => {
+                let choice = EncoderCompoundMotion {
+                    mvd: [MotionVector::ZERO; 2],
+                    ..compound
+                };
+                Some((frontier.r, frontier.c, block_size4(frontier), choice))
+            }
+            _ => None,
+        };
+        let mut symbols = self.symbols.take();
+        let kept = of.is_some() && symbols.of == of;
+        if !kept || cfg!(debug_assertions) {
+            let last = kept.then(|| symbols.list.clone());
+            self.derive_mode_symbols(frontier, motion, &mut symbols.list)?;
+            debug_assert!(last.is_none_or(|last| last == symbols.list), "{motion:?}");
+            symbols.of = of;
+        }
+        Ok(symbols)
+    }
+
+    /// An empty list for the symbols of a motion.
+    pub(crate) fn no_symbols(&self) -> ModeSymbols {
+        let mut symbols = self.symbols.take();
+        symbols.of = None;
+        symbols.list.clear();
+        symbols
+    }
+
+    /// Keeps `symbols` for the next use of their list.
+    pub(crate) fn keep_symbols(&self, symbols: ModeSymbols) {
+        self.symbols.set(symbols);
+    }
+
+    fn derive_mode_symbols(
         &self,
         frontier: &DecodeBlockFrontier,
         motion: EncoderMotion,

@@ -151,11 +151,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             leaf_refine: Levels::all(LeafRefine::Off),
             estimate_residual: Levels::all(false),
             newmv_ref_margin: Levels::all(if fast { 0 } else { 255 }),
-            tpl_pyramid: if i == 0 || fast {
-                0
-            } else {
-                natural.tpl_pyramid
-            },
+            tpl_pyramid: if fast { 0 } else { natural.tpl_pyramid },
             bitrate_mini_gop_size: PRESETS[i].bitrate_mini_gop_size,
             ssim_aq: 0,
             mds0_budgets: Levels::all(match i {

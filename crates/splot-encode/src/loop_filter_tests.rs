@@ -717,7 +717,8 @@ fn single_pass_mid_frames_try_no_ccso_and_no_gdf() {
 /// `fast_filter_search` level `0` matches the default bitstream identically;
 /// levels `1..=4` reduce filter evaluations, decode bit-identically
 /// to encoder recon across 4:2:0 (8/10-bit) and 4:4:4 with all filters
-/// enabled, and produce byte-identical streams on 1, 2, and 8 threads.
+/// enabled, and produce byte-identical streams on 1, 2, and 8 threads. The leaf
+/// frames of the clip need coded blocks, or no level tries CDEF on them.
 #[test]
 fn fast_filter_search_reduces_trials_decodes_and_is_thread_deterministic() {
     let base_case = (
@@ -726,7 +727,7 @@ fn fast_filter_search_reduces_trials_decodes_and_is_thread_deterministic() {
         BitDepth::Eight,
         splot_recon::PixelFormat::Yuv420,
         6,
-        180,
+        100,
     );
     let (default_units, _) = encode_stream_with_counts(
         base_case,

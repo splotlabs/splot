@@ -14,14 +14,14 @@ use crate::secondary_transform::{
     secondary_inverse_transform_prefix_with, secondary_inverse_transform_quant_with,
 };
 
-/// Decodes the residual of one transform block from its quantized coefficients, with an optional AV2 § 7.15.3 secondary inverse transform, using `backend`.
+/// Decodes the residual of one transform block from its quantized coefficients, with an optional AV2 § 7.15.3 secondary inverse transform, using `backend`; the contents of the scratch buffers need not be initialised.
 pub fn transform_block_residual_with(
     backend: SimdBackend,
     quant: &[i32],
     dequant_params: &DequantBlockParams,
     transform: &InverseTransform2dOuter,
     secondary: Option<&SecondaryInverseTransform>,
-    dequant_scratch: &mut [i32],
+    (dequant_scratch, transform_scratch): (&mut [i32], &mut [i32; 32 * 32]),
     residual: &mut [i32],
 ) -> Result<()> {
     let coded = dequantize_with_secondary_and_backend(
@@ -31,7 +31,13 @@ pub fn transform_block_residual_with(
         secondary,
         dequant_scratch,
     )?;
-    inverse_transform_2d_outer_with(backend, transform, &dequant_scratch[..coded], residual)
+    inverse_transform_2d_outer_with(
+        backend,
+        transform,
+        &dequant_scratch[..coded],
+        residual,
+        transform_scratch,
+    )
 }
 
 /// Runs AV2 § 7.14.4 dequantization of `quant` into `dequant`, then the optional § 7.15.3 secondary inverse transform, using `backend`.
@@ -81,6 +87,21 @@ mod tests {
         }
     }
 
+    fn decode(
+        backend: SimdBackend,
+        quant: &[i32],
+        params: &DequantBlockParams,
+        transform: &InverseTransform2dOuter,
+        secondary: Option<&SecondaryInverseTransform>,
+        dequant: &mut [i32],
+        residual: &mut [i32],
+    ) -> Result<()> {
+        let scratch = (dequant, &mut [7; 32 * 32]);
+        transform_block_residual_with(
+            backend, quant, params, transform, secondary, scratch, residual,
+        )
+    }
+
     #[test]
     fn reconstruct_zero_dc_prefix_secondary_and_backend_parity() {
         let be = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Auto).unwrap();
@@ -98,29 +119,22 @@ mod tests {
             .unwrap();
             let par = dq_params(1 << log2.min(5), 1 << log2.min(5), 100, BitDepth::Eight);
             let (mut dq, mut res) = (vec![0i32; na], vec![7i32; no]);
-            transform_block_residual_with(be, &vec![0; na], &par, &tx, None, &mut dq, &mut res)
-                .unwrap();
+            decode(be, &vec![0; na], &par, &tx, None, &mut dq, &mut res).unwrap();
             assert!(res.iter().all(|&r| r == 0));
             for dc in [200i32, -200] {
                 let mut qv = vec![0i32; na];
                 qv[0] = dc;
-                transform_block_residual_with(be, &qv, &par, &tx, None, &mut dq, &mut res).unwrap();
+                decode(be, &qv, &par, &tx, None, &mut dq, &mut res).unwrap();
                 assert!(res.iter().all(|&r| r == res[0]) && dc.signum() == res[0].signum());
             }
         }
         let mut untouched = [7; 16];
         let tx2 =
             InverseTransform2dOuter::resolve(0, 2, 2, false, false, BitDepth::Eight, None).unwrap();
+        let par = dq_params(4, 4, 100, BitDepth::Eight);
+        let short = decode(be, &[0; 16], &par, &tx2, None, &mut [0; 8], &mut untouched);
         assert!(matches!(
-            transform_block_residual_with(
-                be,
-                &[0; 16],
-                &dq_params(4, 4, 100, BitDepth::Eight),
-                &tx2,
-                None,
-                &mut [0; 8],
-                &mut untouched
-            ),
+            short,
             Err(ReconError::BufferLengthMismatch { .. })
         ));
         assert_eq!(untouched, [7; 16]);
@@ -143,19 +157,9 @@ mod tests {
                     dense[last] = -5;
                     let (mut dq, mut want, mut got) =
                         (vec![0; aw * ah], vec![0; cnt], vec![0; cnt]);
-                    transform_block_residual_with(be, &dense, &par, &tx, None, &mut dq, &mut want)
-                        .unwrap();
+                    decode(be, &dense, &par, &tx, None, &mut dq, &mut want).unwrap();
                     dq.fill(i32::MIN);
-                    transform_block_residual_with(
-                        be,
-                        &dense[..=last],
-                        &par,
-                        &tx,
-                        None,
-                        &mut dq,
-                        &mut got,
-                    )
-                    .unwrap();
+                    decode(be, &dense[..=last], &par, &tx, None, &mut dq, &mut got).unwrap();
                     assert_eq!(got, want);
                 }
             }
@@ -206,8 +210,7 @@ mod tests {
         let sec = mk_sec(8, 8, 16, false, BitDepth::Eight);
         let run = |be| {
             let (mut dq, mut res) = (vec![0; 64], vec![0; 64]);
-            transform_block_residual_with(be, &quant, &par, &tx, Some(&sec), &mut dq, &mut res)
-                .unwrap();
+            decode(be, &quant, &par, &tx, Some(&sec), &mut dq, &mut res).unwrap();
             res
         };
         assert_eq!(run(be), run(base));

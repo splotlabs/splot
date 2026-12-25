@@ -1825,11 +1825,11 @@ pub(crate) fn luma_prediction_satd(
     leaf: &LeafBlock,
     prediction: InterPrediction,
 ) -> Result<Option<u64>> {
-    let blocks = syntax.luma_prediction(leaf, prediction);
-    let Some(blocks) = codable(blocks.map_err(Into::into))? else {
-        return Ok(None);
-    };
-    Ok(Some(syntax.samples.blocks_satd(&blocks)?))
+    codable(
+        syntax
+            .luma_prediction_satd(leaf, prediction)
+            .map_err(Into::into),
+    )
 }
 
 impl PartitionSearch for TrialCoder<'_, '_> {

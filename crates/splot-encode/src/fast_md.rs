@@ -29,6 +29,8 @@ use crate::mode_decision::{codable, luma_prediction_satd, two_pass_partition};
 pub(crate) use screen_tree::ScreenTree;
 pub(crate) use staged::choose_leaf_shortlist;
 pub(crate) use tip_satd::{TIP_VECTORS, TipSatds, tip_satd};
+#[cfg(test)]
+pub(crate) use zero::EMPTY_BLOCKS;
 pub(crate) use zero::FastZeroCache;
 
 use std::collections::HashMap;
@@ -738,6 +740,8 @@ fn choose_leaf_candidates(
 /// candidates that a real trial may put first.
 /// Screen content takes neither the second skip-mode index nor compounds: at
 /// preset 10 they cost it 0.6% and 0.4%.
+/// A block with compounds can always code references 0 and 1, and each list of
+/// a near or global compound has the vectors of its reference alone.
 #[allow(clippy::too_many_arguments, reason = "borrows the state in parts")]
 #[inline(never)]
 fn choose_inter_leaf(
@@ -1055,19 +1059,14 @@ fn choose_inter_leaf(
             searched[1] = Some((snapped, mvd_sad));
             if mvs.near.first().is_none_or(|&n| snapped != n) {
                 let new_modes = single_inter_modes(ref_frame, InterMode::New, 0, snapped);
-                if syntax
-                    .inter_mvs(leaf, InterPrediction::Single(new_modes))
-                    .is_ok()
-                {
-                    let score = costs.satd(syntax, (ref_frame, snapped))?;
-                    consider(
-                        &mut best,
-                        score,
-                        5 + ref_penalty,
-                        mvd_sad,
-                        LeafChoice::inter(InterPrediction::Single(new_modes)),
-                    );
-                }
+                let score = costs.satd(syntax, (ref_frame, snapped))?;
+                consider(
+                    &mut best,
+                    score,
+                    5 + ref_penalty,
+                    mvd_sad,
+                    LeafChoice::inter(InterPrediction::Single(new_modes)),
+                );
             }
         }
     }
@@ -1102,7 +1101,9 @@ fn choose_inter_leaf(
         && !screen_tools
         && !motion.skips_compound(rect)
         && best.is_some_and(|(_, d, ..)| d > area)
+        && let Some(first_list) = &ref0_mvs
     {
+        let second_list = syntax.single_mvs(leaf, 1)?;
         let base_comp = CompoundModes {
             refs: (0, 1),
             mode: CompoundMode::NearNear,
@@ -1117,9 +1118,13 @@ fn choose_inter_leaf(
             blend: CompoundType::default(),
         };
         let mut best_comp: Option<(u64, u64, u32, u64, CompoundModes)> = None;
-        let mut try_comp = |comp: CompoundModes, bits: u32, vectors: u64| {
+        let mut try_comp = |syntax: &mut IntraTileSyntax,
+                            comp: CompoundModes,
+                            known: Option<[MotionVector; 2]>,
+                            bits: u32,
+                            vectors: u64| {
             let pred = InterPrediction::Compound(comp);
-            if let Ok(mvs) = syntax.inter_mvs(leaf, pred) {
+            if let Some(mvs) = known.or_else(|| syntax.inter_mvs(leaf, pred).ok()) {
                 let lists = [(0, mvs[0]), (1, mvs[1])];
                 let dist = costs.average_satd(syntax, lists)?;
                 let cost = consider(&mut best, dist, bits, vectors, LeafChoice::inter(pred));
@@ -1129,15 +1134,19 @@ fn choose_inter_leaf(
             }
             Ok::<(), TileWriterError>(())
         };
-        try_comp(base_comp, 4, 0)?;
-        for drl in [[0, 1], [1, 0]] {
-            try_comp(CompoundModes { drl, ..base_comp }, 5, 0)?;
+        for (drl, bits) in [([0, 0], 4), ([0, 1], 5), ([1, 0], 5)] {
+            let lists = (first_list.near.get(drl[0]), second_list.near.get(drl[1]));
+            if let (Some(&first), Some(&second)) = lists {
+                let comp = CompoundModes { drl, ..base_comp };
+                try_comp(syntax, comp, Some([first, second]), bits, 0)?;
+            }
         }
         let global = CompoundModes {
             mode: CompoundMode::GlobalGlobal,
             ..base_comp
         };
-        try_comp(global, 4, 0)?;
+        let global_mvs = [first_list.global, second_list.global];
+        try_comp(syntax, global, Some(global_mvs), 4, 0)?;
         if inputs.preset.compound_candidates > 1 {
             let [first, second] = searched;
             let near = MotionVector::default();
@@ -1156,7 +1165,7 @@ fn choose_inter_leaf(
                     mvs,
                     ..base_comp
                 };
-                try_comp(comp, 6, vectors)?;
+                try_comp(syntax, comp, None, 6, vectors)?;
             }
         }
         if coder.opfl_refine_type == crate::gop::REFINE_SWITCHABLE

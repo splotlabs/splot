@@ -511,9 +511,9 @@ mod tests {
                             (vec![0; s.adjusted], vec![0; s.adjusted], vec![0; n]);
                         q[0] = qdc;
                         dequantize_block_with(be, &s.params, &q, &mut dq).unwrap();
-                        inverse_transform_2d_outer_with(be, &tf, &dq, &mut res).unwrap();
-                        let dc = dct_dc_residual(qdc, &s, tf);
-                        assert!(res.iter().all(|&v| v == dc));
+                        inverse_transform_2d_outer_with(be, &tf, &dq, &mut res, &mut [7; 1024])
+                            .unwrap();
+                        assert_eq!(res, vec![dct_dc_residual(qdc, &s, tf); n]);
                     }
                 }
             }

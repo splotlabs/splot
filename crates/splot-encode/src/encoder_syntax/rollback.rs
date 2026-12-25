@@ -195,6 +195,11 @@ impl CdfJournal {
         }
     }
 
+    /// Logs rows from here if `on`; returns whether it did before.
+    pub(super) const fn record(&mut self, on: bool) -> bool {
+        core::mem::replace(&mut self.recording, on)
+    }
+
     pub(super) fn mark(&mut self) -> usize {
         self.recording = true;
         self.next_epoch();

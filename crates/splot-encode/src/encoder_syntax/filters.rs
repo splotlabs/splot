@@ -333,6 +333,11 @@ impl FilterRecorder {
             .collect()
     }
 
+    /// Whether a block has `skip` equal to `skipped`.
+    pub(crate) fn has_blocks(&self, skipped: bool) -> bool {
+        self.tx_skip.iter().any(|tx| tx.skip_flag == skipped)
+    }
+
     /// Records one coded leaf: `transforms` are all its transform blocks in
     /// § 5.20.7.23 order and `eobs[i]` is the `eob` of `transforms[i]`.
     ///

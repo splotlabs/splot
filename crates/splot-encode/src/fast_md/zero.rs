@@ -3,9 +3,14 @@
 
 //! Fast deadzone rounding and sparse inter block removal (`fast_md >= 2`).
 
+use splot_recon::{ac_quantizer, dc_quantizer};
+
 use crate::encoder_syntax::{IntraTileSyntax, TransformBlock, tx_log2};
+use crate::intra_frame::{SourceResidualCoder, plane_id};
+use crate::kernels::{Quantizer, limited_energy};
 use crate::preset::{PresetContext, PresetParams};
 use crate::rd::Lambda;
+use crate::tile_writer::TileWriterError;
 
 /// The quantization state of the fast path (`fast_md >= 2`).
 #[derive(Default)]
@@ -210,5 +215,52 @@ impl FastZeroCache {
             levels.clear();
             self.last_eob = Some(0);
         }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether [`SourceResidualCoder::find_empty`] finds blocks, and how many it
+    /// found (tests only).
+    pub(crate) static EMPTY_BLOCKS: core::cell::Cell<(bool, usize)> =
+        const { core::cell::Cell::new((true, 0)) };
+}
+
+impl SourceResidualCoder<'_> {
+    /// Sets `PrimaryBlock::empty` of the started `tx` by the energy of its
+    /// residual. Screen content (RDOQ), lossless coding and quantizer matrices
+    /// have other rules for a level.
+    pub(crate) fn find_empty(
+        &mut self,
+        syntax: &IntraTileSyntax,
+        tx: &TransformBlock,
+    ) -> core::result::Result<(), TileWriterError> {
+        if self.fast_zero_cache.is_screen()
+            || self.lossless
+            || syntax.quant_matrices().is_some()
+            || syntax.user_quant_matrices().is_some()
+        {
+            return Ok(());
+        }
+        let (plane, deltas) = (plane_id(tx.plane)?, syntax.quantizer_deltas());
+        let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
+        let dc = dc_quantizer(plane, self.qindex, deltas, self.bit_depth);
+        let ac = ac_quantizer(plane, self.qindex, deltas, self.bit_depth);
+        let rounding = self
+            .fast_zero_cache
+            .rounding_q8(syntax.leaf_is_inter(), self.qindex);
+        let dq_denom = Quantizer::dq_denom_without_tcq(log2_w, log2_h);
+        let limit = Quantizer::empty_energy(dc.min(ac), dq_denom, rounding);
+        let (block, _) = &mut **self.block.get_or_insert_default();
+        let residual = &block.residual[..1 << (log2_w + log2_h)];
+        let [_, energy] = limited_energy(residual, f32::INFINITY);
+        block.empty = energy < limit;
+        #[cfg(test)]
+        EMPTY_BLOCKS.with(|cell| {
+            let (on, found) = cell.get();
+            block.empty &= on;
+            cell.set((on, found + usize::from(block.empty)));
+        });
+        Ok(())
     }
 }

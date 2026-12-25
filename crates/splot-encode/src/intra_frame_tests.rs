@@ -1346,6 +1346,17 @@ fn random_modes(
                 let listed = near.iter().find(|(at, _)| *at == drl).map(|&(_, mvs)| mvs);
                 assert_eq!(listed, derived, "{refs:?} {drl:?}");
             }
+            assert!(pairs.contains(&(0, 1)), "{pairs:?}");
+            let singles = [refs.0, refs.1].map(|list| syntax.single_mvs(leaf, list).unwrap());
+            for (drl, mvs) in near {
+                assert_eq!([0, 1].map(|list| singles[list].near[drl[list]]), mvs);
+            }
+            let global = InterPrediction::Compound(CompoundModes {
+                mode: crate::encoder_syntax::CompoundMode::GlobalGlobal,
+                ..modes
+            });
+            let derived = syntax.inter_mvs(leaf, global).unwrap();
+            assert_eq!([0, 1].map(|list| singles[list].global), derived);
             if modes.amvd && modes.mode == crate::encoder_syntax::CompoundMode::JointNew {
                 let refused = CompoundModes {
                     jmvd_scale_mode: JMVD_AMVD_SCALE_MODES,

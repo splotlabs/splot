@@ -1728,7 +1728,7 @@ impl ResidualCoder for SourceResidualCoder<'_> {
             return self.code_into(syntax, &tx, out);
         }
         let d = self.code_luma(syntax, tx, tx_types)?;
-        *out = d.levels;
+        self.lost_levels = core::mem::replace(out, d.levels);
         Ok((d.tx_type, d.ist, d.cctx))
     }
 
@@ -1751,10 +1751,11 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         }
         let cheapest;
         if plan.keep == 1 && plan.offered.len() > 1 {
+            self.start_block(syntax, tx)?;
             cheapest = [self.cheapest_type(syntax, tx, plan.offered)?];
             plan.offered = &cheapest;
             if let Some(tx) = plan.direct(false, tx) {
-                return self.code(syntax, &tx);
+                return self.code_type(syntax, &tx);
             }
         }
         let key = self.type_key(syntax, tx, &plan)?;
@@ -1837,12 +1838,17 @@ impl ResidualCoder for SourceResidualCoder<'_> {
                         .luma_cost(syntax, &coded, (&decision.levels, cand_eob), u128::MAX)?
                         .map(|cost| (tx_type, cost)),
                 );
-                let limit = best.as_ref().map_or(u128::MAX, |&(cost, ..)| cost);
-                let lost =
-                    match coder.luma_cost(syntax, &coded, (&decision.levels, cand_eob), limit)? {
-                        Some(cost) => best.replace((cost, decision, cand_eob)).map(|(_, d, _)| d),
-                        None => Some(decision),
-                    };
+                let both_empty = cand_eob == Some(0) && matches!(best, Some((.., Some(0))));
+                let cost = if both_empty {
+                    None
+                } else {
+                    let limit = best.as_ref().map_or(u128::MAX, |&(cost, ..)| cost);
+                    coder.luma_cost(syntax, &coded, (&decision.levels, cand_eob), limit)?
+                };
+                let lost = match cost {
+                    Some(cost) => best.replace((cost, decision, cand_eob)).map(|(_, d, _)| d),
+                    None => Some(decision),
+                };
                 if let Some(lost) = lost {
                     coder.lost_levels = lost.levels;
                 }
@@ -2004,7 +2010,11 @@ impl SourceResidualCoder<'_> {
         self.rates.0.invalidate();
         let (block, _) = &mut **self.block.get_or_insert_default();
         block.kind = None;
-        Ok(syntax.samples.block_residual(tx, &mut block.residual)?)
+        syntax.samples.block_residual(tx, &mut block.residual)?;
+        if self.fast_zero_cache.is_enabled() {
+            self.find_empty(syntax, tx)?;
+        }
+        Ok(())
     }
 
     /// The started block `tx` coded with its type and secondary transform.
@@ -2029,10 +2039,17 @@ impl SourceResidualCoder<'_> {
         tx: &TransformBlock,
         out: &mut Vec<i32>,
     ) -> core::result::Result<(TxType, Ist, u8), TileWriterError> {
+        syntax.set_scalar_trial(self.candidate || self.trial || self.scalar);
         let mut buffers = self.block.take().unwrap_or_default();
         let (block, [secondary, dequant]) = &mut *buffers;
-        syntax.set_scalar_trial(self.candidate || self.trial || self.scalar);
         let tcq_on = syntax.uses_tcq(tx);
+        if block.empty && !tcq_on {
+            self.block = Some(buffers);
+            self.rdoq_rate = None;
+            self.fast_zero_cache.set_last_eob(Some(0));
+            out.clear();
+            return Ok((tx.tx_type, tx.ist, 0));
+        }
         let res = self.primary(syntax, tx, block).and_then(|primary| {
             let (params, forward, mut coeffs) = primary;
             if let Some(params) = syntax.secondary_transform(tx)? {
@@ -2341,22 +2358,17 @@ impl SourceResidualCoder<'_> {
     ) -> core::result::Result<PrimaryCoeffs<'b>, TileWriterError> {
         let use_tcq = syntax.uses_tcq(tx);
         let kind = Some((tx.tx_type, use_tcq));
-        let PrimaryBlock {
-            residual,
-            coeffs,
-            kind: coded,
-            transform,
-        } = block;
-        if *coded != kind {
-            *coded = None;
-            self.forward_residual(tx, syntax, use_tcq, residual, coeffs, transform)?;
-            *coded = kind;
+        if block.kind != kind {
+            block.kind = None;
+            let (coeffs, made) = (&mut block.coeffs, &mut block.transform);
+            self.forward_residual(tx, syntax, use_tcq, &block.residual, coeffs, made)?;
+            block.kind = kind;
         }
-        let (params, forward) = transform
+        let (params, forward) = (block.transform)
             .as_ref()
             .ok_or(TileWriterError::Shape("no primary coefficients"))?;
         let len = forward.coeff_width() * forward.coeff_height();
-        Ok((params, forward, &coeffs[..len]))
+        Ok((params, forward, &block.coeffs[..len]))
     }
 
     /// The coefficients of `tx` over its prediction in the samples of `syntax`.
@@ -2463,14 +2475,16 @@ pub(crate) type BlockTransform = Option<(DequantBlockParams, ForwardTransform2d)
 /// type coded last: the secondary transforms of that type share them.
 #[derive(Default)]
 pub(crate) struct PrimaryBlock {
-    residual: Vec<i32>,
-    coeffs: Vec<i32>,
+    pub(crate) residual: Vec<i32>,
+    /// Every type of the block quantizes to zero without TCQ.
+    pub(crate) empty: bool,
+    pub(crate) coeffs: Vec<i32>,
     /// The type of `coeffs` and its use of TCQ.
-    kind: Option<(TxType, bool)>,
-    transform: BlockTransform,
+    pub(crate) kind: Option<(TxType, bool)>,
+    pub(crate) transform: BlockTransform,
 }
 
-fn plane_id(plane: usize) -> core::result::Result<PlaneId, TileWriterError> {
+pub(crate) fn plane_id(plane: usize) -> core::result::Result<PlaneId, TileWriterError> {
     [PlaneId::Y, PlaneId::U, PlaneId::V]
         .get(plane)
         .copied()

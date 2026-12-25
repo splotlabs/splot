@@ -298,13 +298,16 @@ pub(crate) fn decode_residual(
         syntax.user_quant_matrices(),
         syntax.leaf_segment_id(),
     )?;
-    let sizes = [1 << (log2_w + log2_h), 1 << (adj_w + adj_h)];
+    let sizes = [1 << (log2_w + log2_h), 32 * 32 + (1 << (adj_w + adj_h))];
     let [residual, dequant] = [(residual, sizes[0]), (dequant, sizes[1])].map(|(buffer, len)| {
         if buffer.len() < len {
             buffer.resize(len, 0);
         }
         &mut buffer[..len]
     });
+    let (transform_scratch, dequant) = dequant
+        .split_first_chunk_mut()
+        .ok_or(TileWriterError::Shape("a short transform buffer"))?;
     let backend = crate::simd_backend().ok_or(splot_recon::ReconError::ArithmeticOverflow {
         context: "SIMD backend",
     })?;
@@ -314,7 +317,7 @@ pub(crate) fn decode_residual(
         &params,
         &transform,
         syntax.secondary_transform(tx)?.as_ref(),
-        dequant,
+        (dequant, transform_scratch),
         residual,
     )?;
     Ok(())

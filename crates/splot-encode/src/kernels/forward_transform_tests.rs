@@ -5,7 +5,7 @@ use proptest::prelude::*;
 use splot_recon::{
     BitDepth, DpcmDirection, InverseTransform1dType, InverseTransform2d, InverseTransform2dDim,
     InverseTransform2dOuter, inverse_transform_2d_outer_with, inverse_transform_2d_with,
-    transform_shift,
+    quantizer_value, transform_shift,
 };
 
 use super::super::{EncoderKernels, Quantizer, ScalarKernels, SimdKernels};
@@ -240,6 +240,48 @@ fn narrow_products_get_16_bit_values() {
     }
 }
 
+/// A residual with all its energy in one coefficient is the first to get a level.
+#[test]
+fn residuals_below_the_empty_energy_have_no_level() {
+    for (&(log2w, log2h), kind) in SHAPES
+        .iter()
+        .flat_map(|shape| KINDS.map(|kind| (shape, kind)))
+    {
+        for (bd, qindex) in [(BitDepth::Eight, 120), (BitDepth::Ten, 255)] {
+            let tx = ForwardTransform2d::new(log2w, log2h, kind, kind, bd).unwrap();
+            let (w, h) = (tx.coeff_width(), tx.coeff_height());
+            let q2 = quantizer_value(qindex, 0, bd);
+            let dq_denom = Quantizer::dq_denom_without_tcq(log2w, log2h);
+            let quantizer = Quantizer::new(q2, q2, dq_denom, bd, 84).unwrap();
+            for k in 0..w.max(h) {
+                let at = |i: usize| {
+                    let x = ((i & ((1 << log2w) - 1)) * w) >> log2w;
+                    let y = ((i >> log2w) * h) >> log2h;
+                    let [row, col] = [tx.row.raw[x * w + k % w], tx.col.raw[y * h + k % h]];
+                    f64::from(row) * f64::from(col)
+                };
+                let basis: Vec<f64> = (0..1usize << (log2w + log2h)).map(at).collect();
+                let norm = basis.iter().map(|b| b * b).sum::<f64>().sqrt();
+                let count = |energy: f64| {
+                    let scale = energy.sqrt() / norm;
+                    let residual: Vec<i32> = basis.iter().map(|b| (b * scale) as i32).collect();
+                    let [mut coeffs, mut levels] = [0; 2].map(|zero| vec![zero; w * h]);
+                    SimdKernels
+                        .forward_transform_2d(&tx, &residual, &mut coeffs)
+                        .unwrap();
+                    SimdKernels
+                        .quantize_levels(&quantizer, &coeffs, &mut levels)
+                        .unwrap()
+                };
+                let limit = f64::from(Quantizer::empty_energy(q2, dq_denom, 84));
+                let label = format!("{log2w}x{log2h} {kind:?} {bd:?} {k}");
+                assert_eq!(count(limit), 0, "{label}");
+                assert!(count(1.5 * limit) > 0 || qindex < 255, "{label}");
+            }
+        }
+    }
+}
+
 #[test]
 fn matrix_classification_detects_diagonal_and_recursive_symmetry() {
     for kind in KINDS {
@@ -417,7 +459,7 @@ proptest! {
             dpcm: Some(dpcm),
         };
         let mut out = vec![0; 16];
-        inverse_transform_2d_outer_with(crate::test_simd_backend(), &params, &dequant, &mut out).unwrap();
+        inverse_transform_2d_outer_with(crate::test_simd_backend(), &params, &dequant, &mut out, &mut [7; 1024]).unwrap();
         prop_assert_eq!(out, residual.to_vec());
     }
 }

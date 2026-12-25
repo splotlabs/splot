@@ -15,6 +15,7 @@
 use std::sync::Arc;
 
 use crate::frame::{ByDepth, MixedDepths, by_depth, depth_methods, sample_type};
+use crate::rd::coeff_rate::RateSink;
 use crate::symbol_encoder::SymbolSink;
 use splot_core::headers::frame::{FrameHeaderCore, FrameType, ReferenceHeaderState};
 use splot_core::headers::sequence::{CroppingWindow, SequenceHeader};
@@ -49,7 +50,7 @@ pub use splot_decode::encoder_syntax::{InterIntra, InterMode, InterModes, Motion
 
 use super::encoder_leaf::{
     CompoundRefinement, EncoderInterCheckpoint, EncoderInterResidual, EncoderInterTile,
-    EncoderMotion, EncoderSingleMotion, chroma_inter_tx_type, encoder_motion_field,
+    EncoderMotion, EncoderSingleMotion, ModeSymbols, chroma_inter_tx_type, encoder_motion_field,
     encoder_skip_segment_ref, encoder_temporal_context,
 };
 use splot_decode::codec_shared::prediction::inter::{
@@ -952,13 +953,65 @@ impl IntraTileSyntax {
         leaf: &LeafBlock,
         prediction: InterPrediction,
     ) -> Result<Vec<TransformBlock>> {
+        let motion = self.allowed_motion(leaf, prediction)?;
+        self.predict_luma(leaf, motion)
+    }
+
+    /// The motion of `prediction` at `leaf`, which must allow an inter block.
+    fn allowed_motion(
+        &mut self,
+        leaf: &LeafBlock,
+        prediction: InterPrediction,
+    ) -> Result<EncoderMotion> {
+        if !self.inter_allowed(leaf) {
+            return Err(EncoderSyntaxError::Unsupported("an inter block here"));
+        }
+        self.motion(leaf, prediction)
+    }
+
+    /// [`Self::luma_prediction`] of `motion`.
+    fn predict_luma(
+        &mut self,
+        leaf: &LeafBlock,
+        motion: EncoderMotion,
+    ) -> Result<Vec<TransformBlock>> {
+        let mut blocks = Vec::with_capacity(8);
         self.inter_state()?.tile.luma_only = true;
-        let planned = self.plan_inter_leaf(leaf, prediction);
+        let partition = (TxPartition::None, None);
+        let planned = self.plan_motion_leaf(leaf, (motion, None), partition, &mut blocks);
         self.inter_state()?.tile.luma_only = false;
-        let mut blocks = planned?;
+        planned?;
         blocks.retain(|tx| tx.plane == 0);
         self.clear_inter_plan();
         Ok(blocks)
+    }
+
+    /// The SATD of the [`Self::luma_prediction`] of `prediction` at `leaf`. The
+    /// partition search visits a block on many paths with the same motion, so
+    /// the tile keeps the SATD of each resolved block.
+    pub(crate) fn luma_prediction_satd(
+        &mut self,
+        leaf: &LeafBlock,
+        prediction: InterPrediction,
+    ) -> Result<u64> {
+        let motion = self.allowed_motion(leaf, prediction)?;
+        let tile = &mut self.inter_state()?.tile;
+        let key = tile
+            .score_key(&leaf.frontier, motion)
+            .map_err(rule("inter prediction"))?;
+        let kept = key.as_ref().and_then(|key| tile.score(key));
+        if let Some(satd) = kept
+            && !cfg!(debug_assertions)
+        {
+            return Ok(satd);
+        }
+        let blocks = self.predict_luma(leaf, motion)?;
+        let satd = self.samples.blocks_satd(&blocks)?;
+        debug_assert_eq!(kept.unwrap_or(satd), satd, "{motion:?}");
+        if let Some(key) = key {
+            self.inter_state()?.tile.keep_score(key, satd);
+        }
+        Ok(satd)
     }
 
     /// Whether a single-reference leaf `leaf` reads `inter_intra`, and
@@ -1166,10 +1219,7 @@ impl IntraTileSyntax {
         blocks: &mut Vec<TransformBlock>,
     ) -> Result<()> {
         let split = self.partitioned_tx_size(leaf, partition)?;
-        if !self.inter_allowed(leaf) {
-            return Err(EncoderSyntaxError::Unsupported("an inter block here"));
-        }
-        let motion = self.motion(leaf, prediction)?;
+        let motion = self.allowed_motion(leaf, prediction)?;
         self.plan_motion_leaf(leaf, (motion, None), (partition, split), blocks)
     }
 
@@ -1580,50 +1630,74 @@ impl IntraTileSyntax {
     /// Prices into `symbols` the mode syntax and the motion vector difference
     /// that the single-reference `modes` code at `leaf`, as
     /// [`Self::write_inter_modes`] and [`Self::write_mvds`] write them for a
-    /// planned leaf, then puts the CDFs back. The leaf is not planned. A
+    /// planned leaf. The CDFs do not change, and the leaf is not planned. A
     /// `NEWMV` takes `base`, its [`SingleMvs::new_bases`] entry.
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError`] for modes `leaf` cannot code.
-    pub fn price_single_modes(
+    pub(crate) fn price_single_modes(
         &mut self,
         leaf: &LeafBlock,
         (modes, base): (InterModes, MotionVector),
-        symbols: &mut impl SymbolSink,
-    ) -> Result<()> {
-        let mark = self.journal.mark();
-        let written = self.write_single_modes(leaf, (modes, base), symbols);
-        self.journal.rollback(&mut self.cdfs, mark)?;
-        written
-    }
-
-    fn write_single_modes(
-        &mut self,
-        leaf: &LeafBlock,
-        (modes, base): (InterModes, MotionVector),
-        symbols: &mut impl SymbolSink,
+        symbols: &mut RateSink,
     ) -> Result<()> {
         let motion = EncoderMotion::Single(self.single_motion_over(leaf, modes, Some(base))?);
-        self.write_motion_modes(leaf, motion, symbols)
+        self.price_motion(leaf, motion, symbols)
     }
 
     /// Prices into `symbols` the mode syntax and the motion vector
     /// differences that `prediction` codes at `leaf`, as
     /// [`Self::write_inter_modes`] and [`Self::write_mvds`] write them for a
-    /// planned leaf, then puts the CDFs back. The leaf is not planned.
+    /// planned leaf. The CDFs do not change, and the leaf is not planned.
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError`] for a prediction `leaf` cannot code.
-    pub fn price_inter_modes(
+    pub(crate) fn price_inter_modes(
         &mut self,
         leaf: &LeafBlock,
         prediction: InterPrediction,
-        symbols: &mut impl SymbolSink,
+        symbols: &mut RateSink,
+    ) -> Result<()> {
+        let motion = self.motion(leaf, prediction)?;
+        self.price_motion(leaf, motion, symbols)
+    }
+
+    /// Prices the modes and the differences of `motion`. A motion that reads
+    /// no row twice needs neither the adapted rows nor the journal.
+    fn price_motion(
+        &mut self,
+        leaf: &LeafBlock,
+        motion: EncoderMotion,
+        symbols: &mut RateSink,
+    ) -> Result<()> {
+        if !motion.reads_rows_once() {
+            return self.price_adapting(leaf, motion, symbols);
+        }
+        let mut frozen = RateSink::frozen();
+        let recording = self.journal.record(false);
+        let written = self.write_motion_modes(leaf, motion, &mut frozen);
+        self.journal.record(recording);
+        written?;
+        #[cfg(debug_assertions)]
+        {
+            let mut adapting = RateSink::adapting();
+            self.price_adapting(leaf, motion, &mut adapting)?;
+            debug_assert_eq!(frozen.bits, adapting.bits, "{motion:?}");
+        }
+        symbols.bits += frozen.bits;
+        Ok(())
+    }
+
+    /// Prices the modes and the differences of `motion` with rows that adapt
+    /// between them, then puts the CDFs back.
+    fn price_adapting(
+        &mut self,
+        leaf: &LeafBlock,
+        motion: EncoderMotion,
+        symbols: &mut RateSink,
     ) -> Result<()> {
         let mark = self.journal.mark();
-        let written = self
-            .motion(leaf, prediction)
-            .and_then(|motion| self.write_motion_modes(leaf, motion, symbols));
+        let written = self.write_motion_modes(leaf, motion, symbols);
         self.journal.rollback(&mut self.cdfs, mark)?;
         written
     }
@@ -1642,23 +1716,23 @@ impl IntraTileSyntax {
             }
             return Ok(());
         }
-        let mut coded = core::mem::take(&mut self.mode_symbols);
-        self.inter_ref()?
+        let coded = self
+            .inter_ref()?
             .tile
-            .mode_symbols(&leaf.frontier, motion, &mut coded)
+            .mode_symbols(&leaf.frontier, motion)
             .map_err(rule("inter mode syntax"))?;
         self.put_mode_elements(symbols, coded)
     }
 
-    fn put_mode_elements(
+    pub(super) fn put_mode_elements(
         &mut self,
         symbols: &mut impl SymbolSink,
-        coded: Vec<(TileCdfSelector, u8)>,
+        coded: ModeSymbols,
     ) -> Result<()> {
-        for &(selector, value) in &coded {
+        for &(selector, value) in &coded.list {
             self.put(symbols, selector, usize::from(value))?;
         }
-        self.mode_symbols = coded;
+        self.inter_ref()?.tile.keep_symbols(coded);
         Ok(())
     }
 
@@ -1785,11 +1859,9 @@ impl IntraTileSyntax {
         symbols: &mut impl SymbolSink,
     ) -> Result<bool> {
         if let EncoderMotion::Warp(warp) = motion {
-            let mut coded = core::mem::take(&mut self.mode_symbols);
-            coded.clear();
-            self.inter_ref()?
-                .tile
-                .warp_tail(&leaf.frontier, warp, &mut coded)
+            let tile = &self.inter_ref()?.tile;
+            let mut coded = tile.no_symbols();
+            tile.warp_tail(&leaf.frontier, warp, &mut coded.list)
                 .map_err(rule("warp syntax"))?;
             self.put_mode_elements(symbols, coded)?;
             return Ok(false);
