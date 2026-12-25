@@ -215,8 +215,8 @@ pub struct FrameAttempt {
     pub qindex: u32,
     /// The measured size of this coding in bits, as [`crate::FrameStats::bits`].
     pub bits: u64,
-    /// The bits the decoder buffer model had room for; `None` for a rate
-    /// control mode without the model.
+    /// The most bits this coding may take: the room of the decoder buffer
+    /// model or the limit of the rate controller; `None` without either.
     pub buffer_room_bits: Option<u64>,
     /// What the encoder did with the coding.
     pub outcome: FrameOutcome,
@@ -226,8 +226,8 @@ pub struct FrameAttempt {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum FrameOutcome {
-    /// The coding was over the buffer room. The encoder coded the frame again
-    /// at a coarser quantizer.
+    /// The coding took more than [`FrameAttempt::buffer_room_bits`]. The encoder
+    /// coded the frame again at a coarser quantizer.
     Recoded,
     /// The coding is in the output.
     Committed(CommittedFrame),

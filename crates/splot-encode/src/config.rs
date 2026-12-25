@@ -200,7 +200,8 @@ pub enum RateControlMode {
         /// at `max_bitrate_kbps`, `0..=buffer_ms`.
         initial_ms: u32,
     },
-    /// Variable bitrate around a target average.
+    /// Variable bitrate around a target average. A frame that overspends more
+    /// than the frames after it can repay is coded again at a coarser quantizer.
     Vbr {
         /// The target bitrate in kilobits per second.
         bitrate_kbps: u32,

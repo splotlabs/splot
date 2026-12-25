@@ -878,14 +878,21 @@ fn cbr_codes_a_frame_again_instead_of_underflowing_a_small_buffer() {
 }
 
 /// The tries of a frame first coded at `first` and coded again while
-/// [`DecoderBuffer::coarser`] asks, where qindex `q` costs `bits(q)`.
+/// [`coarser`] asks, where qindex `q` costs `bits(q)`.
 fn fit(buffer: &DecoderBuffer, first: u16, bits: impl Fn(u16) -> u64) -> Vec<(u16, u64)> {
     let mut tries = vec![(first, bits(first))];
-    while let Some(next) = buffer.coarser(&tries, (0, 0), BitDepth::Eight) {
+    while let Some(next) = coarser(&tries, buffer.room((0, 0)), BitDepth::Eight) {
         assert!(next > tries.last().unwrap().0, "{tries:?} then {next}");
         tries.push((next, bits(next)));
     }
     tries
+}
+
+/// A custom controller can leave a frame no room: it goes to `MaxQ`.
+#[test]
+fn a_frame_without_room_goes_to_the_maximum_qindex() {
+    let next = coarser(&[(235, 90)], 0, BitDepth::Eight);
+    assert_eq!(next, Some(max_qindex(BitDepth::Eight)));
 }
 
 /// Bits that fall slower than `1 / step`, that rise between two tries, that
@@ -934,6 +941,54 @@ fn repeats_bank_their_budget() {
     let before = cbr.vbr.drift;
     cbr.update_repeat(100, 0);
     assert_eq!(cbr.vbr.drift, before + 100 - frame_bits);
+}
+
+/// A frame may take its budget and the 32 budgets of overspend that VBR can
+/// repay, whatever the frames before it took. A frame coded again above its
+/// planned qindex takes the rest of its window with it.
+#[test]
+fn vbr_limits_a_frame_to_what_it_can_repay() {
+    let mut vbr = Vbr::new(300, (30, 1)).unwrap();
+    let window: Vec<_> = (0..4).map(|i| plan(i, FrameType::Inter, 0)).collect();
+    vbr.plan_window(&window);
+    let planned = vbr.frame_qp(&window[0]);
+    vbr.update(&stats(0, planned + 40, 33 * 10_000));
+    assert_eq!(vbr.frame_limit(&window[1]), Some(33 * 10_000));
+    assert_eq!(vbr.frame_qp(&window[1]), planned + 40);
+    let screen = FramePlanInfo {
+        is_screen: true,
+        ..window[2]
+    };
+    assert_eq!(vbr.frame_limit(&screen), None);
+}
+
+/// Faint grain disappears at a coarse quantizer, so nine such frames say little
+/// about the stronger grain after them. VBR codes the frame that costs more
+/// than it can repay again.
+#[test]
+fn vbr_codes_costly_grain_again() {
+    let mut config = Config::new(192, 128);
+    config.preset = Preset::new(9).unwrap();
+    config.rate_control = RateControlMode::Vbr { bitrate_kbps: 20 };
+    config.preset_overrides = tool_overrides(9);
+    config
+        .preset_overrides
+        .push(("bitrate_mini_gop_size".to_owned(), "8".to_owned()));
+    let sizes = config.plane_sizes().unwrap();
+    let stream = encode_config(&config, |config, index| {
+        let planes = core::array::from_fn(|plane| {
+            let samples = 0..(sizes[plane].width() * sizes[plane].height()) as u32;
+            let bits = if index < 9 { 2 } else { 5 };
+            let grain =
+                |i: u32| (i + 7919 * index as u32).wrapping_mul(2_654_435_761) >> (32 - bits);
+            samples.map(|i| 100 + grain(i) as u16).collect()
+        });
+        SourceFrame::new(config, index, planes).unwrap()
+    });
+    assert!(stream.recodes > 0);
+    let largest = stream.stats.iter().map(|frame| frame.bits).max();
+    assert!(largest <= Some(33 * 20_000 / 30), "{largest:?}");
+    assert_same_samples(&decode(&stream.units.concat()), &stream.expected, "grain");
 }
 
 #[path = "rate_control_padding_tests.rs"]

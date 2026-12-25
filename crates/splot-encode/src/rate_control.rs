@@ -78,6 +78,13 @@ pub trait RateController {
     /// Returns the `base_q_idx` for the planned frame. The encoder clamps it
     /// to `1..=`[`max_qindex`] of the bit depth.
     fn frame_qp(&mut self, info: &FramePlanInfo) -> u16;
+    /// The most bits that the planned frame may take. The encoder asks after
+    /// [`Self::update`] for the frames before it, and codes a larger frame again
+    /// at a coarser qindex, up to [`max_qindex`], before the `update` for it.
+    /// The default, `None`, sets no limit.
+    fn frame_limit(&self, _info: &FramePlanInfo) -> Option<u64> {
+        None
+    }
     /// The qindex to which [`Self::frame_qp`] adds the offsets of the last
     /// planned window. The encoder estimates the quantization noise of the
     /// next window from it. With the default, `None`, it uses the qindex of
@@ -402,6 +409,28 @@ impl Vbr {
         u64::try_from(bits).unwrap_or(u64::MAX)
     }
 
+    /// Adds the frame to the drift, updates its rate model and returns its
+    /// plan, if it had one.
+    fn learn(&mut self, stats: &FrameStats) -> Option<FramePlanInfo> {
+        let planned = self
+            .planned
+            .iter()
+            .position(|(frame, _)| frame.frame_index == stats.frame_index)
+            .and_then(|i| self.planned.remove(i));
+        let Some((frame, budget)) = planned else {
+            self.spend(stats.bits, self.frame_bits);
+            return None;
+        };
+        self.spend(stats.bits, budget);
+        let divisor = u128::from(divisor(stats.qp, frame.bit_depth, frame.is_screen));
+        let observed =
+            ((u128::from(stats.bits) * divisor) << 8) / u128::from(frame.complexity.max(1));
+        let model = &mut self.model_q8[class(&frame)][usize::from(is_flat(&frame))];
+        let blended = model.map_or(observed, |k| (3 * u128::from(k) + observed) / 4);
+        *model = Some(u64::try_from(blended).unwrap_or(u64::MAX));
+        Some(frame)
+    }
+
     /// Adds `bits` spent against `budget` to the drift.
     fn spend(&mut self, bits: u64, budget: u64) {
         let bits = i64::try_from(bits).unwrap_or(i64::MAX);
@@ -469,13 +498,13 @@ impl RateController for Vbr {
             };
             window.iter().try_fold(budget as u64, debit).is_some()
         });
-        let (finer, coarser) = SCREEN_QINDEX_STEPS;
-        let lowest = self.base.saturating_sub(finer);
+        let (fall, rise) = SCREEN_QINDEX_STEPS;
+        let lowest = self.base.saturating_sub(fall);
         if !ending {
             self.ending_limit = base.max(lowest);
         }
         self.base = if is_screen && !is_first {
-            let highest = (self.base + coarser).min(self.ending_limit);
+            let highest = (self.base + rise).min(self.ending_limit);
             base.clamp(lowest, highest.max(lowest))
         } else {
             base
@@ -491,28 +520,27 @@ impl RateController for Vbr {
         with_offset(self.base, info.qindex_offset, info.bit_depth)
     }
 
+    /// The budget of the frame and the largest overspend that the drift holds:
+    /// VBR never repays more. Screen content has no limit, because the size of
+    /// its frames hardly depends on the qindex.
+    fn frame_limit(&self, info: &FramePlanInfo) -> Option<u64> {
+        let overspend = self.drift_limits.1 as u64;
+        (!info.is_screen).then(|| overspend.saturating_add(self.budget(info.display_index)))
+    }
+
     fn window_base_qindex(&self) -> Option<u16> {
         (self.planned_end > 0).then_some(self.base)
     }
 
-    /// Adds the frame to the drift and updates its rate model.
+    /// Learns from the frame. A frame at a higher qindex than planned was
+    /// coded again, and raises the base of the rest of the window as far.
     fn update(&mut self, stats: &FrameStats) {
-        let planned = self
-            .planned
-            .iter()
-            .position(|(frame, _)| frame.frame_index == stats.frame_index)
-            .and_then(|i| self.planned.remove(i));
-        let Some((frame, budget)) = planned else {
-            self.spend(stats.bits, self.frame_bits);
+        let Some(frame) = self.learn(stats) else {
             return;
         };
-        self.spend(stats.bits, budget);
-        let divisor = u128::from(divisor(stats.qp, frame.bit_depth, frame.is_screen));
-        let observed =
-            ((u128::from(stats.bits) * divisor) << 8) / u128::from(frame.complexity.max(1));
-        let model = &mut self.model_q8[class(&frame)][usize::from(is_flat(&frame))];
-        let blended = model.map_or(observed, |k| (3 * u128::from(k) + observed) / 4);
-        *model = Some(u64::try_from(blended).unwrap_or(u64::MAX));
+        let planned = with_offset(self.base, frame.qindex_offset, frame.bit_depth);
+        let raised = self.base + stats.qp.saturating_sub(planned);
+        self.base = raised.min(max_qindex(frame.bit_depth));
     }
 
     fn update_show_existing(&mut self, bits: u64) {
@@ -604,7 +632,7 @@ impl RateController for Cbr {
 
     fn update(&mut self, stats: &FrameStats) {
         self.pending = 0;
-        self.vbr.update(stats);
+        self.vbr.learn(stats);
     }
 
     fn update_show_existing(&mut self, bits: u64) {
@@ -623,10 +651,46 @@ fn log2_q8(x: u64) -> i64 {
     i64::from(k) * 256 + (mantissa & 0xff) as i64
 }
 
-/// Retries of one frame that [`DecoderBuffer::coarser`] aims freely; each
-/// later retry rises at least `2^k` qindex (`k` counting them), so a frame
-/// reaches `MaxQ` (255 or 303) within eight more.
+/// Retries of one frame that [`coarser`] aims freely; each later retry rises
+/// at least `2^k` qindex (`k` counting them), so a frame reaches `MaxQ` (255 or
+/// 303) within eight more.
 pub(crate) const MAX_RECODES: usize = 3;
+
+/// The qindex to code a frame again at after `tries`, its `(qindex, bits)` so
+/// far in rising qindex, or `None` when the last fits `room` or is at `MaxQ`.
+/// The first retry takes the step that fits when bits scale as `1 / step`;
+/// later ones move `log2(bits)` linearly in qindex along the flattest falling
+/// secant from an earlier try to the last, and past [`MAX_RECODES`] rise at
+/// least `2^k`.
+pub(crate) fn coarser(tries: &[(u16, u64)], room: u64, bit_depth: BitDepth) -> Option<u16> {
+    let &(qindex, bits) = tries.last()?;
+    let (room, max) = (room.max(1), max_qindex(bit_depth));
+    if bits <= room || qindex >= max {
+        return None;
+    }
+    let flattest = tries[..tries.len() - 1]
+        .iter()
+        .map(|&(before, more)| {
+            (
+                i64::from(qindex.saturating_sub(before)),
+                log2_q8(more) - log2_q8(bits),
+            )
+        })
+        .filter(|&(apart, fall)| apart > 0 && fall > 0)
+        .min_by(|&(a, fall), &(b, other)| (fall * b).cmp(&(other * a)));
+    let next = if let Some((apart, fall)) = flattest {
+        let need = log2_q8(bits) - log2_q8(room);
+        let rise = (apart * need + fall - 1) / fall;
+        u16::try_from(i64::from(qindex) + rise).unwrap_or(max)
+    } else {
+        let target = u128::from(step(qindex, bit_depth)) * u128::from(bits) / u128::from(room);
+        first_fitting_qindex(qindex + 1, max, |q| {
+            u128::from(step(q, bit_depth)) >= target
+        })
+    };
+    let extra = tries.len().saturating_sub(MAX_RECODES).min(15);
+    Some(next.max(qindex.saturating_add(1 << extra)).min(max))
+}
 
 /// The decoder buffer of [`RateControlMode::CappedCrf`] and
 /// [`RateControlMode::Cbr`], kept as the encoder level (the buffer size less
@@ -665,53 +729,9 @@ impl DecoderBuffer {
         })
     }
 
-    /// The qindex to code a frame again at after `tries`, its `(qindex,
-    /// bits)` so far in rising qindex, or `None` when the last fits or is at
-    /// `MaxQ`. A frame coded before `later` hidden and shown frames of its
-    /// unit leaves them one frame period per hidden (reference) frame and a
-    /// quarter period per shown frame, at most half the room. The first retry
-    /// takes the step that fits when bits scale as `1 / step`; later ones move
-    /// `log2(bits)` linearly in qindex along the flattest falling secant from
-    /// an earlier try to the last, and past [`MAX_RECODES`] rise at least
-    /// `2^k`.
-    pub(crate) fn coarser(
-        &self,
-        tries: &[(u16, u64)],
-        (hidden, shown): (u64, u64),
-        bit_depth: BitDepth,
-    ) -> Option<u16> {
-        let &(qindex, bits) = tries.last()?;
-        let room = self.room((hidden, shown));
-        let max = max_qindex(bit_depth);
-        if bits <= room || qindex >= max {
-            return None;
-        }
-        let flattest = tries[..tries.len() - 1]
-            .iter()
-            .map(|&(before, more)| {
-                (
-                    i64::from(qindex.saturating_sub(before)),
-                    log2_q8(more) - log2_q8(bits),
-                )
-            })
-            .filter(|&(apart, fall)| apart > 0 && fall > 0)
-            .min_by(|&(a, fall), &(b, other)| (fall * b).cmp(&(other * a)));
-        let next = if let Some((apart, fall)) = flattest {
-            let need = log2_q8(bits) - log2_q8(room);
-            let rise = (apart * need + fall - 1) / fall;
-            u16::try_from(i64::from(qindex) + rise).unwrap_or(max)
-        } else {
-            let target = u128::from(step(qindex, bit_depth)) * u128::from(bits) / u128::from(room);
-            first_fitting_qindex(qindex + 1, max, |q| {
-                u128::from(step(q, bit_depth)) >= target
-            })
-        };
-        let extra = tries.len().saturating_sub(MAX_RECODES).min(15);
-        Some(next.max(qindex.saturating_add(1 << extra)).min(max))
-    }
-
     /// The bits a frame coded before `later` hidden and shown frames of its
-    /// unit may take: see [`Self::coarser`].
+    /// unit may take. It leaves them one frame period per hidden (reference)
+    /// frame and a quarter period per shown frame, at most half the room.
     pub(crate) fn room(&self, (hidden, shown): (u64, u64)) -> u64 {
         let room = self.size.saturating_sub(self.level);
         let reserve = hidden.saturating_mul(self.drain) + shown.saturating_mul(self.drain / 4);
