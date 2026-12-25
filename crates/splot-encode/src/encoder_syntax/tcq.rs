@@ -118,23 +118,45 @@ impl IntraTileSyntax {
         if levels.is_empty() || !self.uses_tcq(tx) {
             return Ok(Cow::Borrowed(levels));
         }
+        let mut out = Vec::new();
+        self.decoder_quant_into(tx, levels, None, &mut out)?;
+        Ok(Cow::Owned(out))
+    }
+
+    /// [`Self::decoder_quant`] reusing `out` for TCQ blocks and skipping the
+    /// end-of-block scan when `known_eob` is provided.
+    pub(crate) fn decoder_quant_into<'a>(
+        &self,
+        tx: &TransformBlock,
+        levels: &'a [i32],
+        known_eob: Option<usize>,
+        out: &'a mut Vec<i32>,
+    ) -> Result<&'a [i32]> {
+        if levels.is_empty() || !self.uses_tcq(tx) {
+            return Ok(levels);
+        }
         let scan = coefficient_scan(tx)?;
         let short = || EncoderSyntaxError::Unsupported("levels shorter than the block");
-        let mut out = levels.to_vec();
-        let eob = scan
-            .iter()
-            .rposition(|&pos| levels.get(usize::from(pos)).is_some_and(|&l| l != 0))
-            .map_or(0, |last| last + 1);
+        let eob = match known_eob {
+            Some(eob) if eob <= scan.len() => eob,
+            _ => scan
+                .iter()
+                .rposition(|&pos| levels.get(usize::from(pos)).is_some_and(|&l| l != 0))
+                .map_or(0, |last| last + 1),
+        };
+        out.clear();
+        out.extend_from_slice(levels);
         let mut walk = quant_walk();
         for (c, &pos) in scan[..eob].iter().enumerate().rev() {
             let pos = usize::from(pos);
-            let level = *levels.get(pos).ok_or_else(short)?;
+            let slot = out.get_mut(pos).ok_or_else(short)?;
+            let level = *slot;
             let entry = CoeffScanEntry::new(c, pos, 0, 0);
-            out[pos] = walk
+            *slot = walk
                 .apply_entry(c, entry, level < 0, level.unsigned_abs())
                 .map_err(rule("TCQ reconstruction index"))?;
         }
-        Ok(Cow::Owned(out))
+        Ok(out.as_slice())
     }
 }
 
