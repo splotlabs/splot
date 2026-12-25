@@ -1627,6 +1627,7 @@ impl Encoder {
             psnr_v,
         };
         if gop_frame.mlayer == splot_core::types::EmbeddedLayerId::BASE {
+            self.last_qindex = Some(qp);
             self.rate_control.update(&stats);
         } else {
             self.rate_control.update_show_existing(stats.bits);
