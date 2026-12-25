@@ -33,9 +33,7 @@ use crate::encoder_syntax::{
 use crate::rd::coeff_rate::{CdfCoeffRates, LF_CONTEXTS};
 use splot_recon::{TransformClass, dequant_coefficient, tx_class};
 
-use super::rdoq::{
-    BASE_SYMBOLS, BIT, BR_SYMBOLS, CoeffRates as _, RdoqBlock, base_levels, golomb_bits,
-};
+use super::rdoq::{BIT, BR_SYMBOLS, CoeffRates as _, RdoqBlock, base_levels, golomb_bits};
 use super::{KernelBuffer, KernelError};
 
 /// The candidate slots of a coefficient in one state: zero, the even nonzero
@@ -77,12 +75,14 @@ const fn extend(prev: u64, j: u64) -> u64 {
     }
 }
 
-/// The distortion and rate of each slot in each state at one coefficient.
+/// The distortion and rate of each slot at one coefficient.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Branches {
-    /// At most [`MAX_DIST`].
-    pub(crate) dist: [[u64; TCQ_STATES]; SLOTS],
-    /// In 1/256 bit.
+    /// By quantizer, at most [`MAX_DIST`].
+    pub(crate) dist: [[u64; SLOTS]; 2],
+    /// By quantizer, the part of the rate that all its states share, in 1/256 bit.
+    pub(crate) shared: [[u32; SLOTS]; 2],
+    /// By state, the rest of the rate.
     pub(crate) rate: [[u32; TCQ_STATES]; SLOTS],
 }
 
@@ -94,7 +94,9 @@ pub(crate) type Survivors = ([u64; TCQ_STATES], [u8; TCQ_STATES]);
 #[cfg(test)]
 pub(crate) fn step_scalar(prev: &[u64; TCQ_STATES], b: &Branches, lambda: u32) -> Survivors {
     let j = |k: usize, s: usize| {
-        (b.dist[k][s] << 16).saturating_add(u64::from(lambda) * u64::from(b.rate[k][s]))
+        let z = tcq_quantizer(s);
+        let rate = b.shared[z][k] + b.rate[k][s];
+        (b.dist[z][k] << 16).saturating_add(u64::from(lambda) * u64::from(rate))
     };
     let mut lanes = [(0u64, 0u8); 2 * TCQ_STATES];
     for s in 0..TCQ_STATES {
@@ -175,15 +177,24 @@ const BASE_PICKS: [u8; 2 * TCQ_STATES] = [
     ODD as u8 | (7 << 2),
 ];
 
+/// All bits in the lanes of the states with quantizer 1.
+const QUANTIZER_1: [u64; TCQ_STATES] = [0, 0, u64::MAX, u64::MAX, 0, 0, u64::MAX, u64::MAX];
+
 /// Adds the branch metrics of `b` to the path costs `prev` of every state and
 /// keeps the cheaper branch into each next state (the first on a tie). The
 /// upper eight picks are [`START`].
 #[inline]
 fn step<S: Simd>(simd: S, prev: u64x8<S>, b: &Branches, lambda: u32) -> (u64x8<S>, u8x16<S>) {
+    let narrow_mask = u32x8::load_array(simd, QUANTIZER_1.map(|lane| lane as u32));
+    let mask = u64x8::load_array(simd, QUANTIZER_1);
     let j = |k: usize| {
-        let rates = u32x8::load_array_ref(simd, &b.rate[k]);
+        let [q0, q1] = b.shared.map(|slots| slots[k]);
+        let shared = u32x8::splat(simd, q0) ^ (u32x8::splat(simd, q0 ^ q1) & narrow_mask);
+        let rates = u32x8::load_array_ref(simd, &b.rate[k]) + shared;
         let (lo, hi) = simd.widening_mul_u32x8(rates, u32x8::splat(simd, lambda));
-        (u64x8::load_array_ref(simd, &b.dist[k]) << 16).saturating_add(lo.combine(hi))
+        let [q0, q1] = b.dist.map(|slots| slots[k] << 16);
+        let dist = u64x8::splat(simd, q0) ^ (u64x8::splat(simd, q0 ^ q1) & mask);
+        dist.saturating_add(lo.combine(hi))
     };
     let (zero, even) = (j(ZERO), j(EVEN));
     let take_zero = zero.simd_le(even);
@@ -483,13 +494,16 @@ fn trellis<S: Simd>(
         let mut pick = u8x16::splat(simd, START << 2);
         if c + 1 < end {
             let rows = paths.base_rows(row, diagonal);
-            let mut branches = Branches::default();
+            let mut branches = Branches {
+                dist: cand.map(|slots| slots.map(|(_, dist)| dist)),
+                shared: coded.map(|slots| slots.map(|coded| coded.sign(sign))),
+                rate: [[0; TCQ_STATES]; SLOTS],
+            };
             for s in 0..TCQ_STATES {
                 let z = tcq_quantizer(s);
                 let base = rates.luma_base(rows[s]);
                 for k in [ZERO, EVEN, ODD] {
-                    branches.dist[k][s] = cand[z][k].1;
-                    branches.rate[k][s] = coded[z][k].symbols(base, sign);
+                    branches.rate[k][s] = base[usize::from(coded[z][k].base)];
                 }
             }
             if has_br {
@@ -522,7 +536,7 @@ fn trellis<S: Simd>(
                 } else {
                     0
                 };
-                let rate = coded.symbols(&base, sign) + br + coded.golomb(0);
+                let rate = base[usize::from(coded.base)] + coded.sign(sign) + br + coded.golomb(0);
                 let j = start
                     .saturating_add(dist << 16)
                     .saturating_add(weigh(rate))
@@ -606,10 +620,10 @@ impl Coded {
         }
     }
 
-    /// The rate of the base symbol and of the sign.
+    /// The rate of the sign, which costs `sign` unless the level is zero.
     #[inline]
-    fn symbols(&self, base: &[u32; BASE_SYMBOLS], sign: u32) -> u32 {
-        base[usize::from(self.base)] + if self.level == 0 { 0 } else { sign }
+    fn sign(&self, sign: u32) -> u32 {
+        if self.level == 0 { 0 } else { sign }
     }
 
     /// The rate of the `coeff_br` symbol.
