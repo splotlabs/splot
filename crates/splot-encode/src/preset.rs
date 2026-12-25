@@ -785,8 +785,7 @@ pub struct PresetParams {
     /// TIP refinement (`enable_tip_refinemv`): with `tip` and `opfl` or
     /// `refinemv`, TIP blocks and TIP output frames refine their projected
     /// vectors, and frames with a past and a future reference code no TIP
-    /// weight; the `tip = 2` weight search is skipped. On at p0-p7, as
-    /// `opfl`.
+    /// weight; the `tip = 2` weight search is skipped. On at p0-p7.
     pub tip_refinemv: bool,
     /// Warped motion (`seq_enabled_motion_modes` `LOCALWARP`, `DELTAWARP`,
     /// `EXTENDWARP`), `0..=2`: inter frames code `allow_warpmv_mode`, at `1`

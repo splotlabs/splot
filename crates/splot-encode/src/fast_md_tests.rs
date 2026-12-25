@@ -901,10 +901,10 @@ fn fast_md_level2_base_frame_searches_its_second_past_reference() {
 
 /// New noise in every frame makes the mean of two references a better
 /// prediction than one reference. Preset 10 has `tip` 0 and
-/// `compound_candidates` 1, and only preset 8 has `opfl`. Level 2 tries
+/// `compound_candidates` 1; of these presets only 8 has `opfl`. Level 2 tries
 /// references 0 to 2, so a `NEARMV` of a later one is TIP.
 #[test]
-fn fast_md_level2_codes_tip_second_skip_mode_and_searched_compounds() {
+fn fast_md_level2_codes_tip_second_skip_mode_searched_compounds_and_optical_flow() {
     for (preset, has_all, has_optflow) in [(8, true, true), (9, true, false), (10, false, false)] {
         let mut cfg = Config::new(192, 128);
         cfg.preset = Preset::new(preset).unwrap();
@@ -920,7 +920,8 @@ fn fast_md_level2_codes_tip_second_skip_mode_and_searched_compounds() {
                 .with_kind(DecisionKind::CommittedBlocks),
         );
         let mut seed = 1u32;
-        for pts in 0..9 {
+        let frames: [SourceFrame; 9] = core::array::from_fn(|index| {
+            let pts = index as u64;
             let texture = crate::lookahead::tests::frame(&cfg, pts, 2 * pts as usize, 0);
             let planes = texture.samples().map(|mut plane| {
                 for sample in &mut plane {
@@ -929,7 +930,12 @@ fn fast_md_level2_codes_tip_second_skip_mode_and_searched_compounds() {
                 }
                 plane
             });
-            let frame = SourceFrame::new(&cfg, pts, planes).unwrap();
+            SourceFrame::new(&cfg, pts, planes).unwrap()
+        });
+        let (units, recons) = encode_base_layer(&cfg, frames.clone());
+        let label = format!("preset {preset}");
+        assert_same_samples(&decode(&units.concat()), &recons.concat(), &label);
+        for frame in frames {
             encoder.send_frame(frame).unwrap();
         }
         encoder.flush().unwrap();
