@@ -53,6 +53,37 @@ fn fast_rows_code_more_frames_than_the_order_hint_window() {
     });
 }
 
+/// Presets 8 to 10 deblock every coded frame of a panning clip, and code CDEF
+/// in a frame above mini-GOP layer 0 only where it lowers the error: in a
+/// moving one, but not in a copy of its references.
+#[test]
+fn fast_rows_filter_mid_and_leaf_frames() {
+    let still_frame: fn(&Config, u32) -> SourceFrame = |config, _| panning_frame(config, 0);
+    for preset in 8..=10 {
+        let filters = |frame| {
+            let mut config = config(200, 136, BitDepth::Eight, preset, 200);
+            config.preset_overrides.clear();
+            let coder = IntraFrameCoder::new(&config).unwrap();
+            let (units, expected, cores, _) =
+                super::carry::planned_stream_of(&config, coder, frame, 200);
+            assert_same_samples(&decode(&units), &expected, &format!("preset {preset}"));
+            let deblocked = cores.iter().all(|core| {
+                core.deblocking_filter_params
+                    .as_ref()
+                    .is_some_and(|params| params.apply_deblocking_filter[0])
+            });
+            let cdef = cores[2..].iter().any(|core| {
+                core.cdef_params
+                    .as_ref()
+                    .is_some_and(|params| params.cdef_frame_enable)
+            });
+            (deblocked, cdef)
+        };
+        assert_eq!(filters(panning_frame), (true, true), "preset {preset}");
+        assert!(!filters(still_frame).1, "preset {preset}");
+    }
+}
+
 /// A lossless stream of a fast row, whose search keeps the exact residual,
 /// decodes to its source.
 #[test]

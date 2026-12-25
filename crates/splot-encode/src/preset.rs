@@ -188,7 +188,7 @@ pub struct PresetParams {
     /// `df_par_bits` 3) per plane, by SSE after deblocking. CDEF tries 8, 12
     /// or 16 strengths at depth 0, 1 or 2; depth 3 tries 16, as depth 2 does.
     pub loop_filter_search: u8,
-    /// Fast in-loop filter search level (`0..=3`), per frame kind: `0` keeps
+    /// Fast in-loop filter search level (`0..=4`), per frame kind: `0` keeps
     /// the full search; `1` tries GDF only with `gdf_pic_qc_idx` 2 and 3,
     /// CCSO only in luma on mid and leaf frames, and no chroma Wiener-NS on
     /// leaf frames, and on an inter frame with coded blocks in at most half of
@@ -196,8 +196,10 @@ pub struct PresetParams {
     /// evaluates 4 coarse CDEF candidates with at most 2 strength sets and tied
     /// chroma strength, skips Wiener-NS least-squares fitting, caps GDF to 2
     /// candidates, and evaluates only the first CCSO candidate; `3` uses
-    /// qindex-default deblocking, a 2-candidate single-set CDEF check, and
-    /// skips CCSO, Wiener-NS, and GDF on non-reference frames.
+    /// qindex-default deblocking and one CDEF strength of the qindex, always
+    /// on in base frames of `fast_md` 2 and checked against no CDEF in the
+    /// others, and skips CCSO, Wiener-NS, and GDF on leaf frames and at
+    /// `fast_md` 2; `4` leaves out CDEF too.
     pub fast_filter_search: Levels<u8>,
     /// Frames per mini-GOP, `1..=32`: `1` codes every frame shown (IPPP);
     /// larger sizes code the last frame first as a hidden alt-ref and the
@@ -2115,12 +2117,12 @@ preset_table! {
     Filters {
         "Search depth for deblocking and CDEF parameters." [0, 3]
         loop_filter_search:    [    3,     2,     2,     1,     1,     1,     1,     0,     0,     0,     0],
-        "Fast in-loop filter search level per frame kind (0 full, 1 without rare choices, 2 fast diet, 3 leaf bypass)." [0, 3]
+        "Fast in-loop filter search level per frame kind (0 full, 1 without rare choices, 2 fast diet, 3 deblocking and CDEF, 4 deblocking)." [0, 4]
         fast_filter_search:    frames([
                                [    0,     0,     0,     0,     1,     1,     1,     1,     1,     2,     2],
                                [    0,     0,     0,     0,     1,     1,     1,     1,     2,     3,     3],
                                [    0,     0,     0,     0,     1,     1,     1,     2,     3,     3,     3],
-                               [    0,     0,     0,     0,     1,     1,     1,     2,     3,     3,     3]]),
+                               [    0,     0,     0,     0,     1,     1,     1,     2,     3,     3,     4]]),
         "Number of cross-component sample offset candidates to test." [0, 112]
         ccso_candidates:       [    8,     4,     4,     4,     4,     4,     4,     4,     1,     0,     0],
         "Maximum log2 band count for CCSO band-only offsets." [3, 6]

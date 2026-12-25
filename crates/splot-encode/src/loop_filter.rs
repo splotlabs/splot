@@ -752,9 +752,7 @@ impl Search<'_> {
         let skip_post_cdef =
             self.fast_level >= 3 && (self.kind == FrameKind::Leaf || self.fast_md >= 2);
         let ccso = filter.enable_ccso && preset.ccso_candidates > 0 && !skip_post_cdef;
-        let cdef = filter.enable_cdef
-            && preset.cdef_strengths > 0
-            && !(self.fast_md > 0 && self.kind == FrameKind::Leaf && self.fast_level >= 3);
+        let cdef = filter.enable_cdef && preset.cdef_strengths > 0 && self.fast_level < 4;
         let will_lr = filter.enable_restoration
             && !skip_post_cdef
             && (!filter.lr_pc_wiener_disabled
@@ -771,6 +769,7 @@ impl Search<'_> {
             && !ccso
             && !will_lr
             && (!filter.enable_gdf || gdf_cap == 0)
+            && self.kind == FrameKind::Base
             && (self.qindex >= 64 || self.fast_md >= 2)
         {
             let (pri, sec) = cdef_strength_for_qindex(self.qindex, self.info.bit_depth());
@@ -1007,9 +1006,6 @@ impl Search<'_> {
         };
         let sub_pu =
             self.seq.inter.enable_df_sub_pu && self.first_pass.frame_type == Some(FrameType::Inter);
-        if self.fast_level >= 3 && self.fast_md >= 2 && self.kind == FrameKind::Leaf {
-            return Ok(FrameFilterParams::default());
-        }
         if preset.loop_filter_search == 0 || self.fast_level >= 3 {
             return Ok(FrameFilterParams {
                 deblocking_sub_pu: sub_pu,
@@ -1422,10 +1418,7 @@ pub(crate) fn may_need_tile_replay(
     let fast_level = preset.fast_filter_search.at(context);
     let fast_md = preset.fast_md.at(context);
     let skip_post_cdef = fast_level >= 3 && (context.frame == FrameKind::Leaf || fast_md >= 2);
-    let cdef = filter.enable_cdef
-        && preset.cdef_strengths > 1
-        && fast_level < 3
-        && !(fast_md > 0 && skip_post_cdef);
+    let cdef = filter.enable_cdef && preset.cdef_strengths > 1 && fast_level < 3;
     let ccso = filter.enable_ccso && preset.ccso_candidates > 0 && !skip_post_cdef;
     let lr_luma = !filter.lr_pc_wiener_disabled
         || (!filter.lr_wiener_nonsep_disabled && preset.wiener_ns > 0);
