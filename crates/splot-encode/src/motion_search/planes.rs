@@ -72,6 +72,10 @@ impl<T: ReconSample> Pyramid<T> {
         }
     }
 
+    pub(super) fn scaled(&self) -> bool {
+        self.scaled
+    }
+
     pub(super) fn level(&self, level: usize) -> Option<&Plane<T>> {
         match level {
             0 => Some(&self.full),
