@@ -18,7 +18,14 @@ use crate::{
     Config, Encoder, Packet, PixelFormat, Preset, RateControlMode, SourceFrame, SourcePlanes,
 };
 use crate::{Result, grain};
-use splot_core::headers::frame::FrameSize;
+use splot_core::annexb::parse_annex_b_obus_partial;
+use splot_core::bitio::BitReader;
+use splot_core::headers::frame::{
+    FrameHeaderCore, FrameHeaderParseInput, FrameSize, RefSlotFacts, ReferenceHeaderState,
+    parse_frame_header_core,
+};
+use splot_core::headers::sequence::parse_sequence_header;
+use splot_core::obu::ObuHeader;
 use splot_core::types::{ExtendedLayerId, ObuType};
 use splot_decode::{DecodeContext, DecodeOptions, DecodeRuntimeConfig, OperatingPointSelection};
 use splot_parallel::ThreadCount;
@@ -306,23 +313,30 @@ pub(crate) fn raw_bytes<'a>(
 }
 
 type LayeredRecons = BTreeMap<(u64, u8), Vec<u8>>;
+type LayerAttempts = Vec<(u64, u8, u16)>;
 
-/// Records encoder recon bytes keyed by `(display_index, mlayer_id)`.
+/// Records encoder recon bytes keyed by `(display_index, mlayer_id)` and
+/// every `(display_index, mlayer_id, qp)` coding attempt.
 struct LayeredRecording {
     coder: Box<dyn FrameCoder + Send>,
     bit_depth: BitDepth,
     recons: Arc<Mutex<LayeredRecons>>,
+    attempts: Arc<Mutex<LayerAttempts>>,
 }
 
 impl FrameCoder for LayeredRecording {
     fn encode_wave(&self, wave: &[(&SourceFrame, GopFrame, u16)]) -> Result<Vec<CodedFrame>> {
         let coded = self.coder.encode_wave(wave)?;
-        for ((_, plan, _), frame) in wave.iter().zip(&coded) {
+        for ((_, plan, qp), frame) in wave.iter().zip(&coded) {
             let recon = recon_bytes(frame, self.bit_depth);
             self.recons
                 .lock()
                 .unwrap()
                 .insert((plan.display_index, plan.mlayer.get()), recon);
+            self.attempts
+                .lock()
+                .unwrap()
+                .push((plan.display_index, plan.mlayer.get(), *qp));
         }
         Ok(coded)
     }
@@ -409,17 +423,19 @@ impl FrameCoder for LayeredRecording {
     }
 }
 
-pub(crate) fn encode_layers(
+pub(crate) fn encode_layers_with_attempts(
     cfg: &Config,
     frames: impl IntoIterator<Item = SourceFrame>,
-) -> (Vec<Packet>, LayeredRecons) {
+) -> (Vec<Packet>, LayeredRecons, LayerAttempts) {
     let recons = Arc::default();
+    let attempts = Arc::default();
     let encoder = Encoder::new(cfg.clone()).unwrap();
     let mut encoder = encoder.with_wrapped_coders(|coder| {
         Box::new(LayeredRecording {
             coder,
             bit_depth: cfg.bit_depth,
             recons: Arc::clone(&recons),
+            attempts: Arc::clone(&attempts),
         })
     });
     let mut packets = Vec::new();
@@ -434,6 +450,15 @@ pub(crate) fn encode_layers(
         packets.push(packet);
     }
     let layers = std::mem::take(&mut *recons.lock().unwrap());
+    let attempts = std::mem::take(&mut *attempts.lock().unwrap());
+    (packets, layers, attempts)
+}
+
+pub(crate) fn encode_layers(
+    cfg: &Config,
+    frames: impl IntoIterator<Item = SourceFrame>,
+) -> (Vec<Packet>, LayeredRecons) {
+    let (packets, layers, _) = encode_layers_with_attempts(cfg, frames);
     (packets, layers)
 }
 
@@ -947,4 +972,61 @@ pub(crate) fn decoded_frame<T: ReconSample>(
     let info = DecodedFrameInfo::new(OutputIndex::new(0), bit_depth, chroma, luma, rect).unwrap();
     let planes = FramePlanes::new(plane(luma, y), u, v);
     DecodedFrame::try_new(crate::test_simd_backend(), info, planes).unwrap()
+}
+
+/// Parses the OBU header and [`FrameHeaderCore`] for every coded tile-group or
+/// bridge frame in an Annex B stream while tracking DPB reference state.
+pub(crate) fn coded_frame_headers(annexb: &[u8]) -> Vec<(ObuHeader, FrameHeaderCore)> {
+    let parsed = parse_annex_b_obus_partial(annexb);
+    assert!(parsed.error.is_none(), "parse error: {:?}", parsed.error);
+    let mut seq = None;
+    let mut refs = ReferenceHeaderState::empty(8);
+    let mut out = Vec::new();
+    for obu in parsed.obus {
+        if obu.header.obu_type == ObuType::SequenceHeader {
+            let mut r = BitReader::new(obu.payload, obu.payload_offset());
+            seq = Some(parse_sequence_header(&mut r).unwrap());
+            continue;
+        }
+        let is_bridge = obu.header.obu_type == ObuType::BridgeFrame;
+        if !obu.header.obu_type.is_tile_group() && !is_bridge {
+            continue;
+        }
+        let active_sequence = seq.as_ref().expect("sequence header before frame");
+        let mut r = BitReader::new(obu.payload, obu.payload_offset());
+        if !is_bridge {
+            assert!(
+                r.read_flag().unwrap(),
+                "single tile group carries is_first_tile_group = 1"
+            );
+        }
+        let is_clk = obu.header.obu_type == ObuType::ClosedLoopKey;
+        let core = parse_frame_header_core(
+            &mut r,
+            &FrameHeaderParseInput {
+                obu_type: obu.header.obu_type,
+                obu_mlayer_id: obu.header.embedded_layer_id,
+                obu_tlayer_id: obu.header.temporal_layer_id,
+                first_picture_in_tu: obu.header.embedded_layer_id.get() == 0,
+                active_sequence: Some(active_sequence),
+                mfh_record: None,
+                reference_state: Some(&refs),
+            },
+        )
+        .unwrap();
+        if is_clk {
+            refs.clk_reset(8);
+        }
+        let facts = RefSlotFacts::from_header(
+            &core,
+            active_sequence,
+            obu.header.embedded_layer_id,
+            obu.header.temporal_layer_id,
+            Some(&refs),
+        )
+        .unwrap();
+        refs.apply_refresh(core.refresh_frame_flags.unwrap(), is_clk, facts);
+        out.push((obu.header, core));
+    }
+    out
 }

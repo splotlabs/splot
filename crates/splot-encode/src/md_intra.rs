@@ -9,8 +9,9 @@ use super::*;
 impl TrialCoder<'_, '_> {
     /// The luma shortlist: every mode without an angle delta, then the angle
     /// deltas of the shortlisted directional modes; then the
-    /// `preset.mrl_trials` MRL lines of the [`MRL_MODES`] best directional
-    /// modes with the lowest SATD, appended so they displace no line-0 mode.
+    /// `preset.mrl_trials` MRL lines of the `preset.mrl_modes` best directional
+    /// modes with the lowest SATD (plus mode rate when `mrl_modes > 2`),
+    /// appended so they displace no line-0 mode.
     /// With a `gate` only the [`GATE_MODES`] are ranked, and the list is empty
     /// when the lowest SATD exceeds the gate.
     pub(super) fn luma_shortlist(
@@ -30,7 +31,7 @@ impl TrialCoder<'_, '_> {
                     ..IntraModes::DC
                 });
             self.rank(leaf, base, LUMA, &mut ranked)?;
-            ranked.sort_by_key(|&(satd, _)| satd);
+            sort_by_satd(&mut ranked);
             let limit = gate.or(cross_gate);
             if let (Some(limit), Some(&(satd, _))) = (limit, ranked.first())
                 && satd > limit
@@ -46,7 +47,7 @@ impl TrialCoder<'_, '_> {
                         ..IntraModes::DC
                     });
                 self.rank(leaf, extra, LUMA, &mut ranked)?;
-                ranked.sort_by_key(|&(satd, _)| satd);
+                sort_by_satd(&mut ranked);
             }
         } else {
             let base = INTRA_MODES.iter().map(|&y_mode| IntraModes {
@@ -54,7 +55,7 @@ impl TrialCoder<'_, '_> {
                 ..IntraModes::DC
             });
             self.rank(leaf, base, LUMA, &mut ranked)?;
-            ranked.sort_by_key(|&(satd, _)| satd);
+            sort_by_satd(&mut ranked);
         }
         if staged
             && self.motion.is_some()
@@ -113,14 +114,16 @@ impl TrialCoder<'_, '_> {
             shortlist.extend(self.dip_candidate(leaf, angular)?);
         }
         if self.preset.mrl_trials > 0 {
-            let blend = leaf.dimensions()? != (4, 4); // § 7.13.2.7 `not4x4`
-            let mut dir = [IntraModes::DC; MRL_MODES];
+            let (w, h) = leaf.dimensions()?;
+            let blend = (w, h) != (4, 4); // § 7.13.2.7 `not4x4`
+            let dir_limit = usize::from(self.preset.mrl_modes).clamp(1, 56);
+            let mut dir = [IntraModes::DC; 56];
             let mut dir_len = 0;
             for choice in &shortlist {
                 if choice.modes.y_mode.is_directional() {
                     dir[dir_len] = choice.modes;
                     dir_len += 1;
-                    if dir_len == MRL_MODES {
+                    if dir_len == dir_limit {
                         break;
                     }
                 }
@@ -133,7 +136,18 @@ impl TrialCoder<'_, '_> {
             });
             let mut ranked = Vec::with_capacity(dir_len * MRL_LINES.len());
             self.rank(leaf, lines, LUMA, &mut ranked)?;
-            ranked.sort_by_key(|&(satd, _)| satd);
+            if dir_limit > MRL_MODES {
+                let tile = if w.min(h) >= 8 { 8u64 } else { 4u64 };
+                let sad_lambda_q8 = self.lambda.sse_per_bit_q16().isqrt();
+                for (score, modes) in &mut ranked {
+                    let mut sink = RateSink::frozen();
+                    self.syntax.write_intra_modes(leaf, *modes, &mut sink)?;
+                    let rate_cost =
+                        tile.saturating_mul(sink.bits.0.saturating_mul(sad_lambda_q8) >> 16);
+                    *score = score.saturating_add(rate_cost);
+                }
+            }
+            sort_by_satd(&mut ranked);
             ranked.truncate(usize::from(self.preset.mrl_trials));
             shortlist.extend(
                 ranked
@@ -160,7 +174,7 @@ impl TrialCoder<'_, '_> {
         });
         let mut ranked = Vec::with_capacity(usize::from(modes) * 2);
         self.rank(leaf, candidates, LUMA, &mut ranked)?;
-        ranked.sort_by_key(|&(satd, _)| satd);
+        sort_by_satd(&mut ranked);
         let trials = usize::from(self.preset.dip_trials.max(1));
         #[cfg(test)]
         if trials > 1 {

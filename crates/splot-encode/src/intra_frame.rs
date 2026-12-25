@@ -25,14 +25,14 @@ use splot_core::headers::sequence::{
     BitDepthIdc, CdefOnSkipTxfm, ChromaFormatIdc, LcrId, SequenceHeader, SuperblockSize,
 };
 use splot_core::types::ExtendedLayerId;
-use splot_parallel::WorkerPool;
+use splot_parallel::{Background, WorkerPool};
 use splot_recon::{
     BitDepth, CCTX_MTX, DequantBlockParams, PixelFormat, PlaneId, secondary_transform_layout,
 };
 
 use crate::bru::{self, BruPrepared};
 use crate::cfl_filter::cfl_ds_filter;
-pub(crate) use crate::coded_state::CodedState;
+pub(crate) use crate::coded_state::{CodedState, PastFrames};
 use crate::coded_state::{IntraCells, intra_leaves};
 use crate::config::{Config, TileLayout};
 use crate::encoder::{CodedFrame, FrameCoder};
@@ -76,6 +76,17 @@ const TCQ_LAMBDA_PERCENT: u64 = 80;
 /// Quantizer deadzone in Q8 (`128` rounds to nearest).
 pub(crate) const DEADZONE_ROUNDING_Q8: u32 = 96;
 
+/// What the plan of a lookahead window knows about its frames.
+#[derive(Clone, Default)]
+pub(crate) struct PlannedWindow {
+    global_models: Arc<crate::global_motion::GlobalModels>,
+    /// The lookahead's open-loop motion.
+    open_loop: Arc<crate::lookahead::OpenLoopMotion>,
+    /// The frames that code `allow_bawp = 0`.
+    steady_frames: Arc<Vec<u64>>,
+    importance: Arc<tpl::BlockImportance>,
+}
+
 /// Codes key frames and inter frames.
 pub(crate) struct IntraFrameCoder {
     params: EncoderStreamParams,
@@ -97,8 +108,6 @@ pub(crate) struct IntraFrameCoder {
     key_metadata: Vec<u8>,
     /// [`crate::Config::frame_metadata`] and the frame rate it counts in.
     frame_metadata: (crate::content::FrameMetadata, (u32, u32)),
-    /// The random access points that [`Self::frame_metadata`] counts from.
-    presentation: crate::content::PresentationClock,
     /// [`crate::Config::multi_frame_header`].
     multi_frame_header: bool,
     pub(crate) tiles: FrameTiles,
@@ -109,29 +118,16 @@ pub(crate) struct IntraFrameCoder {
     /// The global motion models every inter frame codes, set by tests.
     #[cfg(test)]
     global_motion: [Option<[i32; 6]>; splot_core::headers::frame::REFS_PER_FRAME],
-    /// The global motion models of the next frames to code.
-    global_models: crate::global_motion::GlobalModels,
-    /// The lookahead's open-loop motion of the frames of the current window.
-    open_loop: crate::lookahead::OpenLoopMotion,
-    /// The frames of the current window that code `allow_bawp = 0`.
-    steady_frames: Vec<u64>,
-    /// The block importances of the next frames to code.
-    importance: tpl::BlockImportance,
+    /// What the plan knows about the next frames to code.
+    pub(crate) window: PlannedWindow,
     /// Show-existing frames output so far, which seed their film grain.
     shown_existing: u64,
     /// Film grain estimation, slot table, and prepared per-wave decisions.
     grain: grain::GrainSession,
     /// Active § 5.13 user-defined quantizer matrices (`quant_matrices == 4`).
     user_qm: Option<user_qm::UserQmConfig>,
-    /// Key frames committed so far; their long-term ids cycle over it.
-    key_frames: u32,
-    /// Frames committed so far: the coding index of the next one.
-    decoded_frames: u64,
-    /// The coding index of the last committed random access point, from
-    /// which `br_time` counts (§ 6.11).
-    random_access: u64,
-    /// Which temporal layers code warped motion, from the committed frames.
-    warp_gate: crate::warp::WarpGate,
+    /// What the committed frames leave besides their references.
+    pub(crate) past: PastFrames,
     /// Source frame and base qindex cached for reference slot 0 when BRU is on.
     pub(crate) slot0_source: Option<(Arc<SourceFrame>, u32)>,
     /// Stops the frames of a cancelled encoder.
@@ -305,7 +301,7 @@ impl IntraFrameCoder {
     /// A coder of `config` with the search limits of `preset`.
     #[cfg(test)]
     pub(crate) fn with_preset(config: &Config, preset: &PresetParams) -> Result<Self> {
-        Self::from_preset(config, preset, worker_pool(config)?, 0)
+        Self::from_preset(config, preset, worker_pool(config, None)?, 0)
     }
 
     #[cold]
@@ -337,7 +333,6 @@ impl IntraFrameCoder {
             content_obus: crate::content::content_obus(config, xlayer, seq_header_id)?,
             key_metadata: config.key_frame_metadata.obus(xlayer)?,
             frame_metadata: (config.frame_metadata.clone(), config.frame_rate),
-            presentation: crate::content::PresentationClock::default(),
             multi_frame_header: config.multi_frame_header,
             sequence,
             bit_depth: config.bit_depth,
@@ -352,17 +347,11 @@ impl IntraFrameCoder {
             pool,
             #[cfg(test)]
             global_motion: [None; splot_core::headers::frame::REFS_PER_FRAME],
-            importance: tpl::BlockImportance::default(),
-            global_models: crate::global_motion::GlobalModels::new(),
-            open_loop: crate::lookahead::OpenLoopMotion::new(),
-            steady_frames: Vec::new(),
+            window: PlannedWindow::default(),
             shown_existing: 0,
             grain: grain::GrainSession::new(config),
             user_qm,
-            key_frames: 0,
-            decoded_frames: 0,
-            random_access: 0,
-            warp_gate: crate::warp::WarpGate::default(),
+            past: PastFrames::default(),
             slot0_source: None,
             cancel: crate::cancel::CancelToken::default(),
             progress: crate::progress::Progress::default(),
@@ -373,9 +362,9 @@ impl IntraFrameCoder {
 
 impl FrameCoder for IntraFrameCoder {
     fn set_sequence_start(&mut self, next_frame: u64, display_index: u64) {
-        self.decoded_frames = next_frame;
-        self.random_access = next_frame;
-        self.presentation = crate::content::PresentationClock::at(display_index);
+        self.past.frames = next_frame;
+        self.past.random_access = next_frame;
+        self.past.presentation = crate::content::PresentationClock::at(display_index);
     }
 
     /// The DAG has the frames in reverse order, so that with few threads the
@@ -442,23 +431,27 @@ impl FrameCoder for IntraFrameCoder {
     }
 
     fn set_block_importance(&mut self, importance: tpl::BlockImportance) {
-        self.importance = importance;
+        self.window.importance = Arc::new(importance);
     }
 
     fn wants_global_motion(&self) -> bool {
         self.preset.global_motion > 0
     }
 
+    fn as_intra(&mut self) -> Option<&mut IntraFrameCoder> {
+        Some(self)
+    }
+
     fn set_global_motion(&mut self, models: crate::global_motion::GlobalModels) {
-        self.global_models = models;
+        self.window.global_models = Arc::new(models);
     }
 
     fn set_open_loop_motion(&mut self, motion: crate::lookahead::OpenLoopMotion) {
-        self.open_loop = motion;
+        self.window.open_loop = Arc::new(motion);
     }
 
     fn set_steady_frames(&mut self, frames: Vec<u64>) {
-        self.steady_frames = frames;
+        self.window.steady_frames = Arc::new(frames);
     }
 
     fn pool(&self) -> Option<WorkerPool> {
@@ -471,10 +464,10 @@ impl FrameCoder for IntraFrameCoder {
 
     fn commit(&mut self, frame: &mut CodedFrame) -> Result<()> {
         if let Some(used) = frame.warp {
-            self.warp_gate.record(used);
+            self.past.warp_gate.record(used);
         }
-        let index = self.decoded_frames;
-        self.decoded_frames += 1;
+        let index = self.past.frames;
+        self.past.frames += 1;
         if let Some(core) = frame.tip_output.take() {
             return self
                 .state
@@ -502,11 +495,11 @@ impl FrameCoder for IntraFrameCoder {
                 | splot_core::types::ObuType::OpenLoopKey
                 | splot_core::types::ObuType::RasFrame
         ) {
-            self.random_access = index;
+            self.past.random_access = index;
         }
         if frame.frame_type == FrameType::Key {
-            self.key_frames = self.key_frames.wrapping_add(1);
-            self.presentation.key(frame.display_index);
+            self.past.key_frames = self.past.key_frames.wrapping_add(1);
+            self.past.presentation.key(frame.display_index);
             self.grain.commit_key();
         }
         Ok(())
@@ -648,10 +641,17 @@ impl FrameCoder for IntraFrameCoder {
     }
 }
 
-/// The workers of an encoder of `config`; `None` with one thread.
-pub(crate) fn worker_pool(config: &Config) -> Result<Option<WorkerPool>> {
+/// The workers of an encoder of `config`, which do `background` while they are
+/// free; `None` with one thread.
+pub(crate) fn worker_pool(
+    config: &Config,
+    background: Option<Background>,
+) -> Result<Option<WorkerPool>> {
     (config.threads.resolve().get() > 1)
-        .then(|| WorkerPool::new(config.threads))
+        .then(|| match background {
+            Some(background) => WorkerPool::with_background(config.threads, background),
+            None => WorkerPool::new(config.threads),
+        })
         .transpose()
         .map_err(coding("worker pool"))
 }
@@ -680,6 +680,29 @@ fn sequence_state(params: &EncoderStreamParams) -> Result<(SequenceHeader, Encod
 }
 
 impl IntraFrameCoder {
+    /// A coder for the frames from the closed-loop key frame `key` on, which
+    /// read no frame before it. `self` goes on as if it had coded `key` too.
+    #[cold]
+    pub(crate) fn start_section(&mut self, config: &Config, key: &GopFrame) -> Result<Self> {
+        let tools = self.params.tools;
+        let pool = self.pool.clone();
+        let mut coder = Self::from_preset(config, &self.preset, pool, tools.seq_header_id)?;
+        coder.set_tools(tools)?;
+        coder.cancel = self.cancel.clone();
+        coder.progress = self.progress.clone();
+        self.past.frames = key.frame_index;
+        coder.past = self.past.clone();
+        self.past.random_access = key.frame_index;
+        self.past.key_frames = self.past.key_frames.wrapping_add(1);
+        self.past.presentation.key(key.display_index);
+        Ok(coder)
+    }
+
+    /// Whether the coded blocks of a frame decide on the tools of later ones.
+    pub(crate) const fn gates_warp(&self) -> bool {
+        self.preset.warp > 1
+    }
+
     /// Rebuilds the sequence with `tools`; call it before the first frame.
     #[cold]
     #[inline(never)]
@@ -713,13 +736,13 @@ impl IntraFrameCoder {
             crate::resize::frame_size_override(src, (self.params.width, self.params.height))
                 .is_some();
         let importance = (!resized)
-            .then(|| self.importance.frames.get(&plan.display_index))
+            .then(|| self.window.importance.frames.get(&plan.display_index))
             .flatten();
         if importance.is_none() && self.preset.ssim_aq == 0 {
             return Vec::new();
         }
         let grid = self.superblock_grid(plan, src);
-        let (blocks, strength) = (self.importance.grid, self.importance.strength);
+        let (blocks, strength) = (self.window.importance.grid, self.window.importance.strength);
         let mut quant = importance.map_or_else(
             || vec![(0, 0); grid.0 * grid.1],
             |logs| tpl::superblock_quant(logs, blocks, grid, strength),
@@ -777,7 +800,7 @@ impl IntraFrameCoder {
         let (metadata, frame_rate) = &self.frame_metadata;
         metadata.obus(
             display_index,
-            self.presentation,
+            self.past.presentation,
             (*frame_rate, self.xlayer, mlayer, tlayer),
         )
     }
@@ -822,12 +845,12 @@ impl IntraFrameCoder {
         }
         let ids = (1u32 << self.preset.long_term_id_bits) - 1;
         if plan.frame_type == FrameType::Key && ids > 0 && !single {
-            tools.0.long_term_id_plus_1 = 1 + self.key_frames % ids;
+            tools.0.long_term_id_plus_1 = 1 + self.past.key_frames % ids;
         }
         tools.0.disable_cdf_update = self.preset.disable_cdf_update;
         tools.0.disable_cross_frame_cdf_init = self.preset.primary_default_cdfs;
         tools.0.choose_primary_ref_frame = self.preset.primary_ref_choose;
-        tools.0.allow_bawp = !self.steady_frames.contains(&plan.display_index);
+        tools.0.allow_bawp = !self.window.steady_frames.contains(&plan.display_index);
         let user_qm = self.user_qm.as_ref();
         let frame_qm = user_qm::frame_qm_level(user_qm, &self.preset, qindex, self.bit_depth);
         tools.0.qm_level = frame_qm;
@@ -845,7 +868,7 @@ impl IntraFrameCoder {
         if plan.frame_type == FrameType::Inter
             && !plan.intra_only
             && tools.0.frame_size.is_none()
-            && !self.global_models.is_empty()
+            && !self.window.global_models.is_empty()
         {
             let probe = plan.header(
                 &self.sequence,
@@ -859,15 +882,15 @@ impl IntraFrameCoder {
                 plan,
                 probe.inter.as_ref(),
                 state.references.header_view(),
-                &self.global_models,
+                &self.window.global_models,
                 max_size,
             );
         }
         tools.2.6 &= if self.preset.warp > 1 {
-            self.warp_gate.allows(plan.layer)
+            self.past.warp_gate.allows(plan.layer)
         } else {
             self.preset.global_motion == 0
-                || crate::global_motion::turns(&self.global_models, plan.display_index)
+                || crate::global_motion::turns(&self.window.global_models, plan.display_index)
         };
         tools.0.delta_q_res = (!sb_quant.is_empty()).then_some(self.preset.delta_q_res);
         let segments = if self.preset.segmentation > 0 {
@@ -895,8 +918,12 @@ impl IntraFrameCoder {
         } else {
             (None, &[][..])
         };
-        let removal =
-            removal_timing_obu(&self.params.tools, plan, self.random_access, self.xlayer)?;
+        let removal = removal_timing_obu(
+            &self.params.tools,
+            plan,
+            self.past.random_access,
+            self.xlayer,
+        )?;
         let key = plan.frame_type == FrameType::Key;
         let chroma = self.sequence.general.chroma_format_idc;
         let qm_obu = user_qm::obu_for_frame(user_qm, &self.preset, chroma, self.xlayer, plan)?;
@@ -1014,12 +1041,12 @@ impl IntraFrameCoder {
         let lambda = Lambda::from_qindex(qindex, self.bit_depth).map_err(coding("lambda"))?;
         let lambda = lambda.with_scale_pct(u16::from(self.preset.lambda_pct));
         let open_loop = match &core.inter {
-            Some(inter) if tools.0.frame_size.is_none() && !self.open_loop.is_empty() => {
+            Some(inter) if tools.0.frame_size.is_none() && !self.window.open_loop.is_empty() => {
                 crate::resize::collect_unscaled_open_loop(
                     plan,
                     inter,
                     state.references.header_view(),
-                    &self.open_loop,
+                    &self.window.open_loop,
                     max_size,
                 )
             }
@@ -1378,7 +1405,7 @@ impl IntraFrameCoder {
                         &removal_timing_obu(
                             &self.params.tools,
                             plan,
-                            self.random_access,
+                            self.past.random_access,
                             self.xlayer,
                         )?[..],
                         grain_obu,

@@ -49,6 +49,20 @@ impl<T: ReconSample> TileSamples<T> {
         Ok(search.search(self.luma_plane()?, rect, valid, small, price))
     }
 
+    /// [`BvSearch::search_morph`] for the luma `rect`, scoring gradient-hash
+    /// matches by DC-invariant squared error for § 7.13.3.26 `morph_pred`.
+    pub(crate) fn bv_search_morph(
+        &self,
+        search: &BvSearch,
+        rect: LumaRect,
+        valid: impl Fn([i32; 2]) -> bool,
+        small: bool,
+        price: Option<(&[MotionVector], Lambda)>,
+    ) -> Result<Option<BlockCopy>> {
+        let shift = u32::from(self.workspace.info().bit_depth().bits()).saturating_sub(4);
+        Ok(search.search_morph(self.luma_plane()?, rect, valid, small, shift, price))
+    }
+
     /// [`step_search`] for the luma `rect`; `None` when `search` knows that
     /// the block is uniform.
     pub(crate) fn bv_step_search(

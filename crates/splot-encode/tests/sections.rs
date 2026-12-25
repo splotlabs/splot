@@ -1,0 +1,183 @@
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
+// SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
+
+//! [`Config::sections`] through the public API: it never changes the packets.
+
+#![expect(clippy::unwrap_used, reason = "fails the test")]
+
+use std::num::NonZeroU32;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use splot_encode::trace::{DecisionTrace, DecisionTraceRequest};
+use splot_encode::{
+    CancelToken, Config, Encoder, Error, Packet, Preset, RateControlMode, SourceFrame, ThreadCount,
+};
+
+const FRAMES: u64 = 30;
+const CUT: u64 = 11;
+/// The first frame of a second sequence.
+const SEQUENCE: u64 = 23;
+/// The frame for which the input requests a key frame.
+const REQUEST: u64 = 19;
+/// Preset overrides with which a section is planned after a few more frames.
+const SHORT: [(&str, &str); 4] = [
+    ("bitrate_mini_gop_size", "1"),
+    ("lookahead_frames", "4"),
+    ("mini_gop_size", "2"),
+    ("tpl_pyramid", "0"),
+];
+
+fn config(preset: u8, overrides: &[(&str, &str)]) -> Config {
+    let mut config = Config::new(128, 128);
+    config.preset = Preset::new(preset).unwrap();
+    config.rate_control = RateControlMode::ConstantQp { qp: 60 };
+    config.keyint = NonZeroU32::new(8).unwrap();
+    config.threads = ThreadCount::from(3);
+    config.preset_overrides = overrides
+        .iter()
+        .map(|&(name, value)| (name.to_owned(), value.to_owned()))
+        .collect();
+    config
+}
+
+/// A fine texture whose tiles of 16x16 samples each move in their own
+/// direction, so that many leaves are inter and few of them warp; another
+/// texture from [`CUT`] on.
+fn source(config: &Config, index: u64) -> SourceFrame {
+    let (width, height) = (config.width as usize, config.height as usize);
+    let seed = if index < CUT { 0x9e37 } else { 0x5bd1 };
+    let texel = |x: usize, y: usize| {
+        let (x, y) = (x as u64 / 3, y as u64 / 3);
+        let hash =
+            (x * 0x1_f123_bb5b + y * 0x5_9e1d_a7c3 + seed).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        60 + (hash >> 57) as u8
+    };
+    let luma: Vec<u8> = (0..width * height)
+        .map(|at| {
+            let (x, y, index) = (at % width, at / width, index as usize);
+            let tile = x / 16 + y / 16 * 5;
+            texel(x + index * (tile % 3), y + index * (tile / 3 % 3))
+        })
+        .collect();
+    let chroma = vec![128; width * height / 4];
+    let planes = [
+        (&*luma, width),
+        (&*chroma, width / 2),
+        (&*chroma, width / 2),
+    ];
+    SourceFrame::from_u8(config, index, planes).unwrap()
+}
+
+/// The packets of a stream, the frames in the order of the stats sink, and the
+/// decisions of frames 20 and 21, captured from input frame `capture` on.
+fn encode(config: &Config, capture: Option<u64>) -> (Vec<Packet>, Vec<u64>, Option<DecisionTrace>) {
+    let mut encoder = Encoder::new(config.clone()).unwrap();
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&order);
+    encoder.set_stats_sink(Box::new(move |stats| {
+        sink.lock().unwrap().push(stats.frame_index);
+    }));
+    let mut packets = Vec::new();
+    for index in 0..FRAMES {
+        if index == SEQUENCE {
+            packets.extend(encoder.reconfigure(config.clone()).unwrap());
+        }
+        let mut frame = source(config, index);
+        if index == REQUEST {
+            frame = frame.with_key_frame();
+        }
+        if capture == Some(index) {
+            encoder.start_decision_trace(DecisionTraceRequest::new(20..22, 1 << 20, 1 << 28));
+        }
+        encoder.send_frame(frame).unwrap();
+        while let Some(packet) = encoder.receive_packet().unwrap() {
+            packets.push(packet);
+        }
+        let delay = encoder.packet_delay().frames;
+        assert!(packets.len() as u64 + delay > index, "frame {index}");
+    }
+    encoder.flush().unwrap();
+    while let Some(packet) = encoder.receive_packet().unwrap() {
+        packets.push(packet);
+    }
+    assert!((encoder.progress().frames() - FRAMES as f64).abs() < 1e-9);
+    let order = order.lock().unwrap().clone();
+    (packets, order, encoder.take_decision_trace())
+}
+
+/// A name, a preset, its overrides and a change of the configuration.
+type Case<'a> = (
+    &'a str,
+    u8,
+    &'a [(&'a str, &'a str)],
+    &'a dyn Fn(&mut Config),
+);
+
+#[test]
+fn sections_do_not_change_the_packets() {
+    let crf = |config: &mut Config| config.rate_control = RateControlMode::Crf { crf: 40 };
+    let bitrate = |config: &mut Config| {
+        config.rate_control = RateControlMode::Vbr { bitrate_kbps: 300 };
+    };
+    let grain = |config: &mut Config| config.film_grain = true;
+    let same = |_: &mut Config| ();
+    let cases: [Case<'_>; 8] = [
+        ("overlapping mini-GOPs", 10, &[], &same),
+        ("crf", 8, &[], &crf),
+        ("a gate that refuses waves", 8, &[("warp", "2")], &same),
+        ("repeats", 10, &[("sef_repeat", "true")], &same),
+        ("open-loop keys", 10, &[("open_loop_key", "1")], &same),
+        ("temporal layers", 10, &[("max_tlayer_id", "2")], &same),
+        ("bitrate", 10, &[], &bitrate),
+        ("film grain", 10, &[], &grain),
+    ];
+    for (name, preset, overrides, change) in cases {
+        let mut config = config(preset, overrides);
+        change(&mut config);
+        let expected = encode(&config, None);
+        assert_eq!(expected.0.len() as u64, FRAMES, "{name}");
+        for sections in [2, 9] {
+            config.sections = NonZeroU32::new(sections).unwrap();
+            assert!(
+                encode(&config, None) == expected,
+                "{name}: {sections} sections"
+            );
+        }
+    }
+}
+
+/// The capture starts while frames wait in sections.
+#[test]
+fn a_decision_trace_continues_in_order() {
+    let mut config = config(8, &SHORT);
+    let expected = encode(&config, Some(13));
+    let trace = expected.2.as_ref().unwrap();
+    assert!(!trace.events.is_empty() && trace.dropped_events == 0);
+    config.sections = NonZeroU32::new(4).unwrap();
+    assert!(encode(&config, Some(13)) == expected, "4 sections");
+}
+
+/// A drop stops the threads that code a wave as a cancel does, but it does not
+/// cancel the token of the caller.
+#[test]
+fn a_cancelled_or_dropped_encoder_stops_its_sections() {
+    for cancelled in [true, false] {
+        let mut config = config(0, &SHORT);
+        config.sections = NonZeroU32::new(9).unwrap();
+        let mut encoder = Encoder::new(config.clone()).unwrap();
+        let cancel: CancelToken = encoder.cancel_token();
+        for index in 0..FRAMES {
+            encoder.send_frame(source(&config, index)).unwrap();
+            assert!(encoder.receive_packet().unwrap().is_none());
+        }
+        if cancelled {
+            cancel.cancel();
+            assert!(matches!(encoder.receive_packet(), Err(Error::Cancelled)));
+        }
+        let start = Instant::now();
+        drop(encoder);
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(cancel.is_cancelled(), cancelled);
+    }
+}

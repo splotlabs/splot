@@ -7,13 +7,8 @@
 //! 8-bit/10-bit and 4:2:0/4:4:4 coverage, and AVM differential oracle parity.
 
 use splot_core::annexb::parse_annex_b_obus_partial;
-use splot_core::bitio::BitReader;
-use splot_core::headers::frame::{
-    FrameHeaderParseInput, FrameSize, RefSlotFacts, ReferenceHeaderState, parse_frame_header_core,
-};
-use splot_core::headers::sequence::parse_sequence_header;
-use splot_core::span::ByteOffset;
-use splot_core::types::{EmbeddedLayerId, ObuType, TemporalLayerId};
+use splot_core::headers::frame::FrameSize;
+use splot_core::types::ObuType;
 use splot_recon::{BitDepth, PixelFormat};
 
 use crate::config::{Config, RateControlMode, TileLayout, scale_dimensions};
@@ -21,76 +16,30 @@ use crate::encoder::Encoder;
 use crate::preset::Preset;
 use crate::test_support::{
     EncodedRun, all_filters_config, assert_same_samples, avm_decode_variable_sizes, avm_decoder,
-    check_resize_threads, decode, encode_ippp_with_recon, encode_units, moving_frames,
+    check_resize_threads, coded_frame_headers, decode, encode_ippp_with_recon, encode_units,
+    moving_frames,
 };
 
 /// Parses every `OBU_BRIDGE_FRAME` and coded frame in an Annex B stream and
 /// returns `(bridge_sizes, coded_sizes)`.
 fn parse_stream_headers(annexb: &[u8]) -> (Vec<FrameSize>, Vec<FrameSize>) {
-    let parsed = parse_annex_b_obus_partial(annexb);
-    assert!(parsed.error.is_none(), "parse error: {:?}", parsed.error);
-    let mut seq = None;
-    let mut refs = ReferenceHeaderState::empty(8);
     let mut bridges = Vec::new();
     let mut coded = Vec::new();
 
-    for obu in parsed.obus {
-        match obu.header.obu_type {
-            ObuType::SequenceHeader => {
-                let mut reader = BitReader::new(obu.payload, ByteOffset::new(0));
-                seq = Some(parse_sequence_header(&mut reader).unwrap());
-            }
-            ObuType::ClosedLoopKey | ObuType::RegularTileGroup | ObuType::BridgeFrame => {
-                let active_sequence = seq.as_ref().expect("sequence header before frame");
-                let mut reader = BitReader::new(obu.payload, ByteOffset::new(0));
-                if obu.header.obu_type != ObuType::BridgeFrame {
-                    assert!(
-                        reader.read_flag().unwrap(),
-                        "single tile group carries is_first_tile_group = 1"
-                    );
-                }
-                let core = parse_frame_header_core(
-                    &mut reader,
-                    &FrameHeaderParseInput {
-                        obu_type: obu.header.obu_type,
-                        obu_mlayer_id: EmbeddedLayerId::BASE,
-                        obu_tlayer_id: TemporalLayerId::BASE,
-                        first_picture_in_tu: true,
-                        active_sequence: Some(active_sequence),
-                        mfh_record: None,
-                        reference_state: Some(&refs),
-                    },
-                )
-                .unwrap();
-                let size = core.frame_size.expect("parsed frame_size");
-                if obu.header.obu_type == ObuType::BridgeFrame {
-                    assert!(core.is_bridge);
-                    assert_eq!(core.immediate_output_frame, Some(false));
-                    assert!(
-                        core.tile_info
-                            .as_ref()
-                            .and_then(|t| t.tile_params.as_ref())
-                            .is_some_and(|p| p.uniform_spacing)
-                    );
-                    bridges.push(size);
-                } else {
-                    coded.push(size);
-                }
-                let is_clk = obu.header.obu_type == ObuType::ClosedLoopKey;
-                if is_clk {
-                    refs.clk_reset(8);
-                }
-                let facts = RefSlotFacts::from_header(
-                    &core,
-                    active_sequence,
-                    EmbeddedLayerId::BASE,
-                    TemporalLayerId::BASE,
-                    Some(&refs),
-                )
-                .unwrap();
-                refs.apply_refresh(core.refresh_frame_flags.unwrap(), is_clk, facts);
-            }
-            _ => {}
+    for (header, core) in coded_frame_headers(annexb) {
+        let size = core.frame_size.expect("parsed frame_size");
+        if header.obu_type == ObuType::BridgeFrame {
+            assert!(core.is_bridge);
+            assert_eq!(core.immediate_output_frame, Some(false));
+            assert!(
+                core.tile_info
+                    .as_ref()
+                    .and_then(|t| t.tile_params.as_ref())
+                    .is_some_and(|p| p.uniform_spacing)
+            );
+            bridges.push(size);
+        } else {
+            coded.push(size);
         }
     }
     (bridges, coded)

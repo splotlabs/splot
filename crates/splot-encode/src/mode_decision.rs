@@ -318,7 +318,7 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
     /// the ranking is deterministic.
     /// [`Self::shortlist`] helper.
     fn shortlist(&self, mut ranked: Vec<(u64, IntraModes)>) -> Vec<LeafChoice> {
-        ranked.sort_by_key(|&(satd, _)| satd);
+        sort_by_satd(&mut ranked);
         let budget = self.preset.intra_modes.at(self.coder.context);
         ranked.truncate(usize::from(budget.max(1)));
         ranked
@@ -1776,6 +1776,12 @@ fn scaled_cost(cost: u64, best: i64, average: i64) -> u64 {
         }
         _ => cost,
     }
+}
+
+/// Sorts `ranked` by the SATD, lowest first; ties keep their order. Each
+/// closure given to a sort makes a copy of the sort, so all callers share one.
+fn sort_by_satd(ranked: &mut [(u64, IntraModes)]) {
+    ranked.sort_by_key(|&(satd, _)| satd);
 }
 
 /// The [`CandidateClass`] of `prediction`.

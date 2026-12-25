@@ -5057,6 +5057,37 @@ fixtures = []
 diagnostics = []
 
 [[feature]]
+id = "ENC-KEY-SECTIONS"
+name = "Key-frame sections in parallel"
+category = "encoder"
+kind = "encoder-tool"
+spec_sections = ["7.20", "7.21"]
+sources = ["https://av2.aomedia.org/v1.0.0/index.html"]
+crate = "splot-encode"
+module = "crates/splot-encode/src/sections.rs"
+change_id = "encoder-key-sections"
+owner = "encoder"
+risk = "medium"
+notes = "Encoder strategy. Config::sections codes that many sections, each from one closed-loop key frame to the next, at the same time on the encoder's WorkerPool. The encoder plans all frames in order, with the plan window, quantizers and filtered sources of the waves of ENC-FRAME-WAVES; at the same time the free workers code the sections that are planned, each with a frame coder of its own. The packets come out in order, so the stream is the stream of one section at a time. Only WarpGate (warp = 2, preset 0) crosses a key frame: a section codes from an estimate of it, and codes again from the first wave in which the exact gate decides otherwise. Streams with bitrate control, film grain, layers, a resize schedule, BRU, bridge frames, open-loop keys or switch frames code one section at a time. splot encode selects 4 sections for each thread at preset 0, within 1 GiB of input frames. Preset 0 on 12 threads of an M2 Max with a key frame every 8 frames (2026-12-25, byte-identical): 6.6x faster on 192 frames of 176x144 at CRF 45. The end of the stream limits the gain, where fewer sections than workers are left."
+
+[feature.status]
+mapped = "done"
+types = "done"
+parse = "not-applicable"
+validate = "not-applicable"
+write = "not-applicable"
+encode = "done"
+decode_check = "done"
+tests = "done"
+avm_diff = "not-applicable"
+perf = "done"
+
+[feature.proof]
+tests = ["crates/splot-encode/tests/sections.rs"]
+fixtures = []
+diagnostics = []
+
+[[feature]]
 id = "ENC-SIMD-KERNELS"
 name = "Encoder SIMD kernels"
 category = "encoder"
@@ -6771,7 +6802,7 @@ module = "crates/splot-encode/src/hme.rs"
 change_id = "enc-hme-seeds"
 owner = "encoder"
 risk = "medium"
-notes = "B1 part 1. Encoder strategy. Each frame has an 8-bit luma pyramid (full, half and quarter per side, 2x2 means, padded); the lookahead keeps the half and quarter levels and builds the full level for each search from the source frame (the queued frames and the last coded frame, which the encoder keeps), so each held frame keeps about 31% of the full-level samples. Per 64x64 superblock and frame pair: a full search on the quarter level over PresetParams::hme_range (doubled for references two or more frames away), a radius-2 refinement on the half level, then full searches at full resolution over half of PresetParams::me_range around the zero vector and over me_range around that centre, the second halved or quartered when the half-level SAD and vector are small. Every position scores the 8x8 blocks four positions at a time (EncoderKernels::sad8x8_x4); 2x2 sums give 16x16, 32x32 and 64x64, and each block keeps its best vector and SAD in flat per-pair arrays. Superblock rows run on the coder's WorkerPool; the result does not depend on the thread count. The lookahead (ENC-LOOKAHEAD-TPL, ENC-SCENE-CUT, ENC-GLOBAL-MOTION) reads the 16x16 and 8x8 results (32x32 and 16x16 above 1080p) instead of its own search. B1 part 2: with PresetParams::me_seeds, compound_skip_sad or hme_ref_prune, the lookahead keeps the open-loop motion of each searched pair until its frame is coded and the frame coder maps it to the list references by order hint. A leaf's NEWMV search also starts from the open-loop vectors of its square (8 to 64), the parent and the four children, and narrows the coarse full-pel window to one sample when the square's open-loop SAD per sample is at most me_seeds (4 in every row); a leaf skips the compound search when one reference predicts its square with an open-loop SAD per sample of at most compound_skip_sad / 16 (16 at p0-p2, 24 at p3-p10; 16 up to p4 in SCREEN_PRESETS; 48 lost paris p6 +0.92% over 30 frames). PresetParams::hme_ref_prune (0 off at p0-p6, 2 from p7; 2 from p5 in SCREEN_PRESETS): scores every active reference on the coarse luma pyramid at its open-loop HME, GLOBALMV and top-2 NEARMV vectors and prunes weak references above best_sad * (16 + margin) / 16 before luma_prediction/SATD, NEWMV and compound pair search while always protecting the best past and best future references; measured at margin=4 (CRF 20..44, 1T CRF 32 instr vs 0): p10 paris f30 6:1:1 -0.05% at 0.948x, niklas f30 -0.52% at 0.917x, rush_hour_444 f60 -0.02% at 0.928x; p6 paris f30 +0.78% at 0.867x (+0.50% at 0.891x for margin=8), niklas f30 +0.63% at 0.783x, rush_hour_444 f60 +0.89% at 0.821x. Earlier B1 measurements 2026-10-31 vs main f683714d4: p6 park_joy +0.29% at 0.91x CPU (10 frames), paris +0.29% at 0.87x (30 frames), p2 paris +0.08% at 0.93x, p10 park_joy -0.27% at 0.99x. Not yet read: temporal filtering and GOP decisions."
+notes = "B1 part 1. Encoder strategy. Each frame has an 8-bit luma pyramid (full to a sixteenth per side, 2x2 means, padded); the lookahead keeps it for its queued frames and the last coded one, without the full level where the fast search does not read it. Per 64x64 superblock and frame pair: a full search on the quarter level over PresetParams::hme_range (doubled for references two or more frames away), a search for a far vector, a radius-2 refinement around both on the half level, then full searches at full resolution over half of PresetParams::me_range around the zero vector and over me_range around that centre, the second halved or quartered when the half-level SAD and vector are small. Every position scores the 8x8 blocks four positions at a time (EncoderKernels::sad8x8_x4); 2x2 sums give 16x16, 32x32 and 64x64, and each block keeps its best vector and SAD in flat per-pair arrays. Superblock rows run on the coder's WorkerPool; the result does not depend on the thread count. The lookahead (ENC-LOOKAHEAD-TPL, ENC-SCENE-CUT, ENC-GLOBAL-MOTION) reads the 16x16 and 8x8 results (32x32 and 16x16 above 1080p) instead of its own search. B1 part 2: with PresetParams::me_seeds, compound_skip_sad or hme_ref_prune, the lookahead keeps the open-loop motion of each searched pair until its frame is coded and the frame coder maps it to the list references by order hint. A leaf's NEWMV search also starts from the open-loop vectors of its square (8 to 64), the parent and the four children, and narrows the coarse full-pel window to one sample when the square's open-loop SAD per sample is at most me_seeds (4 in every row); a leaf skips the compound search when one reference predicts its square with an open-loop SAD per sample of at most compound_skip_sad / 16 (16 at p0-p2, 24 at p3-p10; 16 up to p4 in SCREEN_PRESETS; 48 lost paris p6 +0.92% over 30 frames). PresetParams::hme_ref_prune (0 off at p0-p6, 2 from p7; 2 from p5 in SCREEN_PRESETS): scores every active reference on the coarse luma pyramid at its open-loop HME, GLOBALMV and top-2 NEARMV vectors and prunes weak references above best_sad * (16 + margin) / 16 before luma_prediction/SATD, NEWMV and compound pair search while always protecting the best past and best future references; measured at margin=4 (CRF 20..44, 1T CRF 32 instr vs 0): p10 paris f30 6:1:1 -0.05% at 0.948x, niklas f30 -0.52% at 0.917x, rush_hour_444 f60 -0.02% at 0.928x; p6 paris f30 +0.78% at 0.867x (+0.50% at 0.891x for margin=8), niklas f30 +0.63% at 0.783x, rush_hour_444 f60 +0.89% at 0.821x. Earlier B1 measurements 2026-10-31 vs main f683714d4: p6 park_joy +0.29% at 0.91x CPU (10 frames), paris +0.29% at 0.87x (30 frames), p2 paris +0.08% at 0.93x, p10 park_joy -0.27% at 0.99x. Not yet read: temporal filtering and GOP decisions. Far vectors (2026-12-25): where the near SAD is at least 4 per quarter-level sample, a full search over 128 luma samples on the sixteenth level, refined by one sample on the eighth and quarter levels, gives a far vector if its SAD is below 3/4 of the near one, and it counts when a neighbouring superblock found one within 3 quarter-level samples or its SAD is below 7/16 of the near one. Before, p8 to p10 reached 8 to 10 luma samples and p3 to p7 64. Against main 0fc694b6f, p8, CRF 28 to 48, nine 720p crops of 65 frames: -1.75% luma rate, 6:1:1 -1.91%, MS-SSIM -1.79% (a cyclist followed by the camera -8.0%, a turning glass -6.5%, worst +0.6% on water without coherent motion); without the neighbour rule -1.34% and a worst clip of +1.7%. A handheld pan of 33 samples a frame: -26.6% at p8, -34.5% at p10. Six held-out clips at p8: -2.03%, -3.34%, -3.85%."
 
 [feature.status]
 mapped = "done"
