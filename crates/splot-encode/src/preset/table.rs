@@ -528,7 +528,7 @@ preset_table! {
         "Block-level temporal model strength, in percent." [0, 200]
         tpl_delta_q:           [   60,    60,    60,    60,    60,    60,    60,    60,    60,    60,    60],
         "Adaptive mini-GOP sizing, DPB multi-ref TPL, and pyramid QP level (0 off, 1 dynamic GOP + DPB TPL, 2 + pyramid QP)." [0, 2]
-        tpl_pyramid:           [    0,     2,     2,     2,     2,     2,     2,     2,     1,     0,     0],
+        tpl_pyramid:           [    2,     2,     2,     2,     2,     2,     2,     2,     1,     0,     0],
         "Strength of variance-based adaptive quantization, in percent." [0, 200]
         ssim_aq:               [   10,    10,    10,    10,    10,    10,    10,     0,     0,     0,     0],
         "Enable segmentation (1: 4-seg ALT_Q; 2: ext seg, SKIP/GLOBALMV, temporal, per-seg QM). Lossless requires 0." [0, 2]

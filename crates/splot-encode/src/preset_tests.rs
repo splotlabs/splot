@@ -14,11 +14,11 @@ fn at_most<T: PartialOrd + Copy>(fast: &Levels<T>, slow: &Levels<T>) -> bool {
 
 /// Fields without an assertion here have measured rows that are not monotone:
 /// `pd_window`, `subpel_depth`, `eighth_pel_max_qindex`, `inter_ddt`,
-/// `mvd_tools`, `mv_traj`, `drl_reorder_always` and `tpl_pyramid`. A slower
-/// row may omit `leaf_refine` where `fast_md` is `0`: after a full leaf search
-/// the refinement gains nothing. Where only the slower row has `fast_md` `0`,
-/// its `intra_modes` and `fast_partition` may search less: the full decision
-/// at fewer candidates costs more than the fast one.
+/// `mvd_tools`, `mv_traj` and `drl_reorder_always`. A slower row may omit
+/// `leaf_refine` where `fast_md` is `0`: after a full leaf search the
+/// refinement gains nothing. Where only the slower row has `fast_md` `0`, its
+/// `intra_modes` and `fast_partition` may search less: the full decision at
+/// fewer candidates costs more than the fast one.
 #[test]
 fn every_field_is_monotone_from_slow_to_fast() {
     for pair in PRESETS.windows(2) {
@@ -46,6 +46,7 @@ fn every_field_is_monotone_from_slow_to_fast() {
         );
         assert!(at_most(&slow.estimate_residual, &fast.estimate_residual));
         assert!(fast.reference_layers <= slow.reference_layers);
+        assert!(fast.tpl_pyramid <= slow.tpl_pyramid);
         assert!(at_most(
             &slow.partition_early_exit,
             &fast.partition_early_exit
