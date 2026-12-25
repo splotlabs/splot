@@ -424,18 +424,35 @@ fn quantize_kernel<S: Simd, const ERROR: bool, const DEQUANT: bool>(
     dequant: &mut [i32],
 ) -> (usize, u64) {
     if quantizer.weighted.is_some() {
-        quantize_chunks::<_, ERROR, DEQUANT, true>(simd, quantizer, coeffs, levels, dequant)
+        quantize_chunks::<_, ERROR, DEQUANT, true, 0>(simd, quantizer, coeffs, levels, dequant)
     } else {
-        quantize_chunks::<_, ERROR, DEQUANT, false>(simd, quantizer, coeffs, levels, dequant)
+        match quantizer.ac.denom_shift {
+            0 => quantize_chunks::<_, ERROR, DEQUANT, false, 3>(
+                simd, quantizer, coeffs, levels, dequant,
+            ),
+            1 => quantize_chunks::<_, ERROR, DEQUANT, false, 4>(
+                simd, quantizer, coeffs, levels, dequant,
+            ),
+            _ => quantize_chunks::<_, ERROR, DEQUANT, false, 0>(
+                simd, quantizer, coeffs, levels, dequant,
+            ),
+        }
     }
 }
 
 /// [`quantize_kernel`] with or without a step for each coefficient.
+/// `SHIFT > 0` uses a compile-time immediate shift instead of a variable shift.
 ///
 /// The bound of a negative reconstruction is one higher. A coefficient and its
 /// reconstruction have one sign, so their difference does not overflow.
 #[inline]
-fn quantize_chunks<S: Simd, const ERROR: bool, const DEQUANT: bool, const WEIGHTED: bool>(
+fn quantize_chunks<
+    S: Simd,
+    const ERROR: bool,
+    const DEQUANT: bool,
+    const WEIGHTED: bool,
+    const SHIFT: u32,
+>(
     simd: S,
     quantizer: &Quantizer,
     coeffs: &[i32],
@@ -451,7 +468,6 @@ fn quantize_chunks<S: Simd, const ERROR: bool, const DEQUANT: bool, const WEIGHT
     let steps_at =
         |chunk: usize| StepLanes::new(simd, |i| quantizer.step(LANES * chunk + i), rounding);
     let rest = StepLanes::splat(simd, quantizer.ac, rounding);
-    let mut steps = rest.with_first(StepLanes::splat(simd, quantizer.dc, rounding));
     let limit = shared.limit;
     let mut nonzero = i32x8::splat(simd, 0);
     let mut error = [i64x4::splat(simd, 0); 2];
@@ -462,7 +478,7 @@ fn quantize_chunks<S: Simd, const ERROR: bool, const DEQUANT: bool, const WEIGHT
          l: &mut [i32; LANES],
          d: Option<&mut [i32; LANES]>| {
             let c = i32x8::load_array_ref(simd, c);
-            let a = c.unsigned_abs();
+            let a = c.unsigned_abs().min(limit.cast_unsigned()).cast_signed();
             let mut add_error = {
                 #[inline(always)]
                 |e: i32x8<S>| {
@@ -473,7 +489,7 @@ fn quantize_chunks<S: Simd, const ERROR: bool, const DEQUANT: bool, const WEIGHT
                     }
                 }
             };
-            if a.simd_lt(steps.zero_below.cast_unsigned()).all_true() {
+            if a.simd_lt(steps.zero_below).all_true() {
                 *l = [0; LANES];
                 if let Some(d) = d {
                     *d = [0; LANES];
@@ -481,11 +497,17 @@ fn quantize_chunks<S: Simd, const ERROR: bool, const DEQUANT: bool, const WEIGHT
                 return add_error(c);
             }
             let sign = c >> 31;
-            let level = magnitudes(&shared, steps, a.min(limit.cast_unsigned()).cast_signed());
+            let level = magnitudes::<_, SHIFT>(&shared, steps, a);
             nonzero += level.min(1);
             ((level ^ sign) - sign).store_array(l);
             if let Some(d) = d {
-                let dq = ((level * steps.q2 + 4) >> shared.shift).min(limit - sign);
+                let p = level * steps.q2 + 4;
+                let dq = (if SHIFT > 0 {
+                    p >> SHIFT
+                } else {
+                    p >> shared.shift
+                })
+                .min(limit - sign);
                 let dq = (dq ^ sign) - sign;
                 dq.store_array(d);
                 add_error(c - dq);
@@ -495,6 +517,7 @@ fn quantize_chunks<S: Simd, const ERROR: bool, const DEQUANT: bool, const WEIGHT
     let (c_chunks, c_tail) = coeffs.as_chunks();
     let (l_chunks, l_tail) = levels.as_chunks_mut();
     let (d_chunks, d_tail) = dequant.as_chunks_mut();
+    let mut steps = rest.with_first(StepLanes::splat(simd, quantizer.dc, rounding));
     for (i, (c, l)) in c_chunks.iter().zip(l_chunks).enumerate() {
         if WEIGHTED {
             steps = steps_at(i);
@@ -526,12 +549,25 @@ fn quantize_chunks<S: Simd, const ERROR: bool, const DEQUANT: bool, const WEIGHT
 /// whose reconstruction fits `a`, and at most one below it. At the largest level
 /// the next reconstruction is the same, so no value rounds up from it.
 #[inline]
-fn magnitudes<S: Simd>(shared: &Shared<S>, steps: &StepLanes<S>, a: i32x8<S>) -> i32x8<S> {
+fn magnitudes<S: Simd, const SHIFT: u32>(
+    shared: &Shared<S>,
+    steps: &StepLanes<S>,
+    a: i32x8<S>,
+) -> i32x8<S> {
+    let shift = |v: i32x8<S>| {
+        if SHIFT > 0 {
+            v >> SHIFT
+        } else {
+            v >> shared.shift
+        }
+    };
     let estimate = i32x8::truncate_from(f32x8::float_from(a) * steps.reciprocal);
-    let product = estimate * steps.q2 + 4;
-    let r0 = product >> shared.shift;
-    let r1 = ((product + steps.q2) >> shared.shift).min(shared.limit);
-    let r2 = ((product + steps.q2 + steps.q2) >> shared.shift).min(shared.limit);
+    let p0 = estimate * steps.q2 + 4;
+    let p1 = p0 + steps.q2;
+    let p2 = p1 + steps.q2;
+    let r0 = shift(p0);
+    let r1 = shift(p1).min(shared.limit);
+    let r2 = shift(p2).min(shared.limit);
     let stay = r1.simd_gt(a);
     let (r, next) = (stay.select(r0, r1), stay.select(r1, r2));
     let level = (estimate + 1 + stay.to_vector()).min(steps.max_level);
