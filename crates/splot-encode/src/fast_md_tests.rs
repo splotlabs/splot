@@ -742,7 +742,8 @@ fn refined_leaves_decode_alike_on_any_thread_count() {
 
 /// Frame 2 covers the left half of the texture that moves in frame 4, so only
 /// a new vector into the second past reference of frame 4, frame 0, predicts
-/// that half. The control covers it in frames 0 and 1 too.
+/// that half. The control covers it in frames 0 and 1 too. The frames have one
+/// filter: a choice of filters helps the control, which has no match.
 #[test]
 fn fast_md_level2_base_frame_searches_its_second_past_reference() {
     let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 4, false);
@@ -751,6 +752,7 @@ fn fast_md_level2_base_frame_searches_its_second_past_reference() {
         ("bitrate_mini_gop_size".into(), "2".into()),
         ("mini_gop_size".into(), "2".into()),
         ("fast_me".into(), "1".into()),
+        ("interp_filter_search".into(), "0".into()),
     ]);
     let texture = |pts, shift, scene| crate::lookahead::tests::frame(&cfg, pts, shift, scene);
     let covered = |pts| {
