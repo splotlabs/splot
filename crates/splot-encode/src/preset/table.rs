@@ -141,14 +141,14 @@ preset_table! {
         ext_four_way_margin:   [    4,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Maximum difference in binary partition levels from the first-pass decision. Use 255 to search every partition."
         pd_window:             frames_sd([
-                               [  255,     2,     6,     2,     2,     2,     2,     2,     2,     2,     0],
-                               [  255,     2,     6,     2,     2,     2,     2,     2,     2,     2,     0],
-                               [  255,     6,     6,     2,     2,     2,     2,     2,     2,     2,     0],
-                               [  255,     6,     6,     2,     2,     2,     2,     2,     2,     2,     0]], [
-                               [  255,     2,     6,     2,     2,     2,     2,     2,     2,     2,     0],
-                               [  255,     2,     6,     2,     2,     2,     2,     2,     2,     2,     0],
-                               [  255,     6,     6,     2,     2,     2,     2,     1,     2,     2,     0],
-                               [  255,     6,     6,     2,     2,     2,     2,     2,     2,     2,     0]]),
+                               [  255,     2,     6,     6,     6,     2,     2,     2,     2,     2,     0],
+                               [  255,     2,     6,     6,     6,     2,     2,     2,     2,     2,     0],
+                               [  255,     6,     6,     6,     6,     2,     2,     2,     2,     2,     0],
+                               [  255,     6,     6,     6,     6,     2,     2,     2,     2,     2,     0]], [
+                               [  255,     2,     6,     6,     6,     2,     2,     2,     2,     2,     0],
+                               [  255,     2,     6,     6,     6,     2,     2,     2,     2,     2,     0],
+                               [  255,     6,     6,     6,     6,     2,     2,     1,     2,     2,     0],
+                               [  255,     6,     6,     6,     6,     2,     2,     2,     2,     2,     0]]),
         "Extra bits to charge each square block in the first partition pass."
         pd0_leaf_bits:         [    8,     8,     8,     8,     8,     8,     8,     8,     8,     8,     8],
         "Open-loop adaptive partition depth floor for uniform low-SAD squares during the first pass. Zero disables this check." [0, 32]
