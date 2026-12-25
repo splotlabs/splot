@@ -26,9 +26,10 @@ use splot_decode::codec_shared::prediction::inter::block::residual::{
     InterLumaTxTypeMap, push_inter_residual_block,
 };
 use splot_decode::codec_shared::prediction::inter::block::resolve::{
-    InterBlockSyntax, InterMotionSyntax, MvResolutionState, ResolvedInterBlock, SingleMotionSyntax,
-    compound_motion, near_near_mvs, predict_by_translation_under_integer_mv, resolve_inter_block,
-    resolve_single, single_mode_mv, single_mv_stack, warp_motion,
+    CompoundMotionSyntax, InterBlockSyntax, InterMotionSyntax, MvResolutionState,
+    ResolvedInterBlock, SingleMotionSyntax, compound_motion, compound_mv_stack,
+    predict_by_translation_under_integer_mv, resolve_inter_block, resolve_single, single_mode_mv,
+    single_mv_stack, warp_motion,
 };
 use splot_decode::codec_shared::prediction::inter::block::syntax::effective_force_integer_mv;
 use splot_decode::codec_shared::prediction::inter::block::{
@@ -44,12 +45,12 @@ use splot_decode::codec_shared::prediction::inter::block::{
 };
 use splot_decode::codec_shared::prediction::inter::compound::CompoundMode;
 use splot_decode::codec_shared::prediction::inter::find_mv_stack::{
-    ALL_CANDIDATES, BlockNeighbourContext, BlockPrecisionRecord, INTRABC_REF_FRAME, LeafRecord,
-    ModeContext, MotionMode, MvBlockContext, MvStack, NON_INTER_FLAG_SYNTAX, NeighbourFlagSyntax,
-    NeighbourGridMode, NeighbourMvGrid, OrderHintMvContext, RefMvBank, TIP_REF_FRAME,
-    TemporalMotionBlock, TemporalMvContext, WarpParamBank, ZERO_NEIGHBOUR_MOTION_VALUES,
-    block_neighbour_ctx, find_mode_ctx_with_tip, ref_count_ctx, reference_order_hints,
-    restricted_reference_mask,
+    ALL_CANDIDATES, BlockNeighbourContext, BlockPrecisionRecord, CompoundMvCandidate,
+    CompoundMvStack, INTRABC_REF_FRAME, LeafRecord, ModeContext, MotionMode, MvBlockContext,
+    MvStack, NON_INTER_FLAG_SYNTAX, NeighbourFlagSyntax, NeighbourGridMode, NeighbourMvGrid,
+    OrderHintMvContext, RefMvBank, TIP_REF_FRAME, TemporalMotionBlock, TemporalMvContext,
+    WarpParamBank, ZERO_NEIGHBOUR_MOTION_VALUES, block_neighbour_ctx, find_mode_ctx_with_tip,
+    ref_count_ctx, reference_order_hints, restricted_reference_mask,
 };
 use splot_decode::codec_shared::prediction::inter::read_mv::MvReadConfig;
 use splot_decode::codec_shared::prediction::inter::{
@@ -432,9 +433,8 @@ pub(crate) struct EncoderInterTile {
     /// Cached resolution for `(r, c, b_size, motion)` from [`Self::resolve_mvs`]
     /// reused by the immediately following [`Self::predict`].
     last_resolved: Option<LastResolvedInter>,
-    /// Cached single-ref § 7.12 MV stacks for `(mi_row, mi_col, bw4, bh4, ref_frame, tip, temporal_first)`
-    /// reused across `single_mvs` (e.g. ref 0 + ref 1) and `resolve_motion` until the grid mutates.
-    last_single_stack: [Option<(SingleStackKey, MvStack)>; 2],
+    /// The § 7.12 stacks that the motions of a leaf read, until the grid mutates.
+    stacks: LeafStacks,
     /// The contexts [`Self::mode_ctx`] derived last, until the grid mutates.
     last_mode_ctx: Cell<Option<(MvBlockContext, (BlockNeighbourContext, ModeContext))>>,
     /// The refinement of the last compound choice, its differences and DRL
@@ -444,7 +444,19 @@ pub(crate) struct EncoderInterTile {
 
 type RefinementKey = (usize, usize, (usize, usize), EncoderCompoundMotion);
 
-type SingleStackKey = (usize, usize, usize, usize, i8, bool, bool);
+/// The block of a stack of one list and its `(tip, temporal_first)`.
+type ListKey = (MvBlockContext, (bool, bool));
+
+/// The last § 7.12 stacks, each with every candidate.
+#[derive(Default)]
+struct LeafStacks {
+    /// The stacks of one list.
+    lists: [Option<(ListKey, MvStack)>; 4],
+    /// The entry of `lists` that the next stack replaces.
+    next: usize,
+    /// The stack of a reference pair, by the block and `temporal_allowed`.
+    pair: Option<((MvBlockContext, bool), CompoundMvStack)>,
+}
 
 /// `(use_refinemv, refinemv_switchable)` of a leaf, its placed block and its
 /// motion vectors.
@@ -578,7 +590,7 @@ impl EncoderInterTile {
             luma_only: false,
             is_intra_frame: false,
             last_resolved: None,
-            last_single_stack: [None, None],
+            stacks: LeafStacks::default(),
             last_mode_ctx: Cell::new(None),
             last_refinement: Cell::new(None),
         };
@@ -655,7 +667,7 @@ impl EncoderInterTile {
 
     #[inline]
     fn clear_leaf_caches(&mut self) {
-        self.last_single_stack = [None, None];
+        self.stacks = LeafStacks::default();
         self.last_mode_ctx = Cell::new(None);
         self.last_refinement = Cell::new(None);
     }
@@ -677,20 +689,58 @@ impl EncoderInterTile {
         ctx
     }
 
-    #[inline]
-    fn take_single_stack(&mut self, key: &SingleStackKey) -> Option<MvStack> {
-        for slot in &mut self.last_single_stack {
-            if slot.as_ref().is_some_and(|(k, _)| k == key) {
-                return slot.take().map(|(_, stack)| stack);
-            }
+    /// The stack of the first reference of `block` with `(tip, temporal_first)`.
+    fn list_stack(&mut self, block: &MvBlockContext, flags: (bool, bool)) -> MvStack {
+        let block = MvBlockContext {
+            ref_frame1: None,
+            ..*block
+        };
+        let key = (block, flags);
+        let mut lists = self.stacks.lists.iter().flatten();
+        if let Some((_, stack)) = lists.find(|(known, _)| *known == key) {
+            return stack.clone();
         }
-        None
+        let stack = self.with_resolution_state(&block, |state| {
+            single_mv_stack(&block, flags.0, flags.1, state, ALL_CANDIDATES)
+        });
+        let LeafStacks { lists, next, .. } = &mut self.stacks;
+        lists[*next] = Some((key, stack.clone()));
+        *next = (*next + 1) % lists.len();
+        stack
     }
 
-    #[inline]
-    fn store_single_stack(&mut self, key: SingleStackKey, stack: MvStack) {
-        let prev = self.last_single_stack[0].take();
-        self.last_single_stack = [Some((key, stack)), prev];
+    /// The candidate that the DRL indices of `compound` at `block` name.
+    fn compound_candidate(
+        &mut self,
+        block: &MvBlockContext,
+        compound: &CompoundMotionSyntax,
+    ) -> CompoundMvCandidate {
+        if let Some(indices) = compound.independent_idx {
+            let refs = [block.ref_frame0, compound.ref_frame1];
+            return CompoundMvCandidate::from_lists([0, 1].map(|list| {
+                let block = MvBlockContext {
+                    ref_frame0: refs[list],
+                    ..*block
+                };
+                let stack = self.list_stack(&block, (false, compound.temporal_first[list]));
+                stack.candidate(usize::from(indices[list]))
+            }));
+        }
+        let (key, idx) = (
+            (*block, compound.temporal_allowed),
+            usize::from(compound.ref_mv_idx),
+        );
+        if let Some((known, stack)) = &self.stacks.pair
+            && *known == key
+        {
+            return stack.candidate(idx);
+        }
+        let stack = self.with_resolution_state(block, |state| {
+            compound_mv_stack(block, compound, state, ALL_CANDIDATES)
+        });
+        let candidate = stack.candidate(idx);
+        self.stacks.pair = Some((key, stack));
+        candidate
     }
 
     /// Resets neighbour grids, banks, and records for a reused wavefront row facade.
@@ -815,31 +865,6 @@ impl EncoderInterTile {
         Ok(self.resolve_motion(&block, &syntax)?.mv)
     }
 
-    /// The vectors the decoder resolves for each `NEAR_NEARMV` motion of
-    /// `motions` at `frontier`, which share one reference pair, from one
-    /// paired stack and one stack per list; `None` for a motion the block
-    /// cannot code.
-    pub(crate) fn near_near_vectors(
-        &mut self,
-        frontier: &DecodeBlockFrontier,
-        coded: &[([usize; 2], EncoderCompoundMotion)],
-    ) -> Vec<([usize; 2], [MotionVector; 2])> {
-        let mut block = None;
-        let mut syntaxes = Vec::with_capacity(coded.len());
-        for &(drl, motion) in coded {
-            if let Ok((parsed_block, syntax, _)) =
-                self.inter_syntax(frontier, EncoderMotion::Compound(motion), true)
-            {
-                block.get_or_insert(parsed_block);
-                syntaxes.push((drl, syntax));
-            }
-        }
-        let Some(block) = block else {
-            return Vec::new();
-        };
-        self.with_resolution_state(&block, |state| near_near_mvs(&block, &syntaxes, state))
-    }
-
     /// The vectors `GLOBALMV`, then `NEARMV` and the `NEWMV` bases of the
     /// first `drls` DRL indices code from list reference `ref_frame` at
     /// `frontier`, and the § 7.12 stack they come from, all from one stack.
@@ -853,16 +878,7 @@ impl EncoderInterTile {
         let precision = BlockPrecisionRecord::most_probable(self.precision);
         let tip = ref_frame == TIP_REF_FRAME;
         let temporal_first = !tip && self.temporal_first(ref_frame);
-        let key: SingleStackKey = (
-            block.mi_row,
-            block.mi_col,
-            block.bw4,
-            block.bh4,
-            ref_frame,
-            tip,
-            temporal_first,
-        );
-        let cached = self.take_single_stack(&key);
+        let stack = self.list_stack(&block, (tip, temporal_first));
         let single = |mode, ref_mv_idx| {
             self.single_syntax(EncoderSingleMotion {
                 ref_frame,
@@ -880,30 +896,22 @@ impl EncoderInterTile {
         let global = single(SINGLE_MODE_GLOBALMV, 0);
         let mut near0 = single(SINGLE_MODE_NEARMV, 0);
         let mut new0 = single(SINGLE_MODE_NEWMV, 0);
-        let (result, stack) = self.with_resolution_state(&block, |state| {
-            let stack = cached.unwrap_or_else(|| {
-                single_mv_stack(&block, tip, temporal_first, state, ALL_CANDIDATES)
-            });
-            let result = SingleMvs {
-                global: single_mode_mv(&global, &stack, (precision, false), &block, state),
-                near: (0..drls)
-                    .map(|idx| {
-                        near0.ref_mv_idx = idx as u8;
-                        single_mode_mv(&near0, &stack, (precision, false), &block, state)
-                    })
-                    .collect(),
-                new_bases: (0..drls)
-                    .map(|idx| {
-                        new0.ref_mv_idx = idx as u8;
-                        single_mode_mv(&new0, &stack, (precision, false), &block, state)
-                    })
-                    .collect(),
-                stack: stack.candidates().collect(),
-            };
-            (result, stack)
-        });
-        self.store_single_stack(key, stack);
-        result
+        self.with_resolution_state(&block, |state| SingleMvs {
+            global: single_mode_mv(&global, &stack, (precision, false), &block, state),
+            near: (0..drls)
+                .map(|idx| {
+                    near0.ref_mv_idx = idx as u8;
+                    single_mode_mv(&near0, &stack, (precision, false), &block, state)
+                })
+                .collect(),
+            new_bases: (0..drls)
+                .map(|idx| {
+                    new0.ref_mv_idx = idx as u8;
+                    single_mode_mv(&new0, &stack, (precision, false), &block, state)
+                })
+                .collect(),
+            stack: stack.candidates().collect(),
+        })
     }
 
     /// Resolves the motion vectors of `motion` at `frontier` for the next
@@ -1084,54 +1092,56 @@ impl EncoderInterTile {
         block: &MvBlockContext,
         syntax: &InterBlockSyntax,
     ) -> Result<ResolvedInterBlock> {
-        if let InterMotionSyntax::Single(single) = &syntax.motion
-            && single.mode != SINGLE_MODE_GLOBALMV
-        {
-            let key: SingleStackKey = (
-                block.mi_row,
-                block.mi_col,
-                block.bw4,
-                block.bh4,
-                block.ref_frame0,
-                single.tip_ref,
-                single.use_temporal_first,
-            );
-            let hit_slot = self
-                .last_single_stack
-                .iter()
-                .position(|slot| slot.as_ref().is_some_and(|(k, _)| *k == key));
-            if let Some(slot) = hit_slot
-                && let Some((_, stack)) = self.last_single_stack[slot].take()
-            {
+        let resolved = match &syntax.motion {
+            InterMotionSyntax::Single(single) if single.mode != SINGLE_MODE_GLOBALMV => {
+                let stack = self.list_stack(block, (single.tip_ref, single.use_temporal_first));
+                let precision = (syntax.precision, syntax.use_amvd);
                 let mv = self.with_resolution_state(block, |state| {
-                    single_mode_mv(
-                        single,
-                        &stack,
-                        (syntax.precision, syntax.use_amvd),
-                        block,
-                        state,
-                    )
+                    single_mode_mv(single, &stack, precision, block, state)
                 });
-                self.store_single_stack(key, stack);
-                return Ok(ResolvedInterBlock {
+                Ok(ResolvedInterBlock {
                     mv: [mv, MotionVector::ZERO],
                     warp_params: [None, None],
                     blend: syntax.blend,
-                });
+                })
             }
-        }
-        self.with_resolution_state(block, |state| match &syntax.motion {
-            InterMotionSyntax::Single(single) => Ok(resolve_single(block, syntax, single, state)),
+            InterMotionSyntax::Single(single) => Ok(self.with_resolution_state(block, |state| {
+                resolve_single(block, syntax, single, state)
+            })),
             InterMotionSyntax::Compound(compound) => {
-                compound_motion(block, syntax, compound, state)
+                let candidate = if compound.y_mode == CompoundMode::GlobalGlobal {
+                    CompoundMvCandidate::from_lists([MotionVector::ZERO; 2])
+                } else {
+                    self.compound_candidate(block, compound)
+                };
+                self.with_resolution_state(block, |state| {
+                    compound_motion(block, syntax, compound, || candidate, state)
+                })
             }
-            InterMotionSyntax::Warp(warp) => warp_motion(block, syntax, warp, state),
+            InterMotionSyntax::Warp(warp) => {
+                self.with_resolution_state(block, |state| warp_motion(block, syntax, warp, state))
+            }
             InterMotionSyntax::Bru => Ok(ResolvedInterBlock {
                 mv: [MotionVector::ZERO, MotionVector::ZERO],
                 warp_params: [None, None],
                 blend: syntax.blend,
             }),
-        })
+        }?;
+        #[cfg(test)]
+        {
+            let decoded = self.with_resolution_state(block, |state| match &syntax.motion {
+                InterMotionSyntax::Single(s) => Ok(resolve_single(block, syntax, s, state)),
+                InterMotionSyntax::Compound(c) => {
+                    let candidate = || resolve::compound_candidate(block, c, state);
+                    compound_motion(block, syntax, c, candidate, state)
+                }
+                InterMotionSyntax::Warp(w) => warp_motion(block, syntax, w, state),
+                InterMotionSyntax::Bru => Ok(ResolvedInterBlock { ..resolved }),
+            })?;
+            let read = |r: &ResolvedInterBlock| (r.mv, r.blend);
+            assert_eq!(read(&resolved), read(&decoded), "{block:?}: a kept stack");
+        }
+        Ok(resolved)
     }
 
     /// The resolution state of a leaf at `block`, with the banks reset for it

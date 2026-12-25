@@ -91,9 +91,6 @@ thread_local! {
 }
 #[cfg(test)]
 thread_local! {
-    /// `NEAR_NEARMV` DRL pairs whose batched vectors were checked on this
-    /// thread.
-    pub(crate) static NEAR_NEAR_CHECKED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     /// References that skipped the `NEWMV` search on this thread.
     pub(crate) static NEWMV_PRUNED: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
     /// References pruned by coarse open-loop/pyramid SAD on this thread.
@@ -1209,8 +1206,6 @@ impl<'a> TrialCoder<'a, '_> {
                 .into_iter()
                 .map(|(drl, mvs)| (modes(CompoundMode::NearNear, drl, zero), Some(mvs)))
                 .collect();
-            #[cfg(test)]
-            self.check_near_near(leaf, &derived)?;
             let mut trials = Vec::new();
             let found = (searched.get(refs.0), searched.get(refs.1));
             if refs.0 != refs.1 {
@@ -1436,46 +1431,6 @@ impl<'a> TrialCoder<'a, '_> {
             }
         }
         Ok(out)
-    }
-
-    /// The facade's batched `NEAR_NEARMV` vectors `derived` of one reference
-    /// pair agree with [`IntraTileSyntax::inter_mvs`] of each DRL pair, and
-    /// no codable DRL pair is missing; counts the checked pairs.
-    #[cfg(test)]
-    fn check_near_near(
-        &mut self,
-        leaf: &LeafBlock,
-        derived: &[(CompoundModes, Option<[MotionVector; 2]>)],
-    ) -> Result<()> {
-        let Some((first, _)) = derived.first() else {
-            return Ok(());
-        };
-        let drls = self.syntax.drl_count();
-        let mut listed = derived.iter();
-        for index in 0..drls * drls {
-            let modes = CompoundModes {
-                drl: [index / drls, index % drls],
-                ..*first
-            };
-            let one = codable(
-                self.syntax
-                    .inter_mvs(leaf, InterPrediction::Compound(modes))
-                    .map_err(Into::into),
-            )?;
-            if let Some(mvs) = one {
-                let batched = listed.next().filter(|(seen, _)| seen.drl == modes.drl);
-                if batched.and_then(|&(_, mvs)| mvs) != Some(mvs) {
-                    return Err(TileWriterError::Shape("batched NEAR_NEARMV vectors differ"));
-                }
-                NEAR_NEAR_CHECKED.set(NEAR_NEAR_CHECKED.get() + 1);
-            }
-        }
-        if listed.next().is_some() {
-            return Err(TileWriterError::Shape(
-                "a batched NEAR_NEARMV pair is not codable",
-            ));
-        }
-        Ok(())
     }
 
     /// With [`FORCED_COMPOUND_TYPES`], `trial` without refinement flags and

@@ -113,9 +113,7 @@ impl IntraTileSyntax {
 
     /// Every `NEAR_NEARMV` DRL index pair of reference pair `refs` that
     /// `leaf` can code, in DRL order of the first list, then the second,
-    /// with the vectors the decoder derives for it, as [`Self::inter_mvs`]
-    /// derives them one at a time; the decoder's motion vector stacks are
-    /// built once for all pairs.
+    /// with the vectors that [`Self::inter_mvs`] derives for it.
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError`] in an intra frame.
@@ -141,12 +139,11 @@ impl IntraTileSyntax {
                 local_warp: false,
                 blend: CompoundType::default(),
             };
-            if let Ok(motion) = self.compound_choice(leaf, &modes) {
-                coded.push((drl, motion));
+            if let Ok(mvs) = self.inter_mvs(leaf, InterPrediction::Compound(modes)) {
+                coded.push((drl, mvs));
             }
         }
-        let tile = &mut self.inter_state()?.tile;
-        Ok(tile.near_near_vectors(&leaf.frontier, &coded))
+        Ok(coded)
     }
 
     /// The base vector of each list of `modes` that codes a difference at

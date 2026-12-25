@@ -109,7 +109,7 @@ mod neighbour_grid;
 mod temporal;
 mod warp_bank;
 pub use candidates::{CandidateStack, MvStack};
-pub(crate) use candidates::{CompoundMvCandidate, CompoundMvStack};
+pub use candidates::{CompoundMvCandidate, CompoundMvStack};
 use candidates::{SpatialScan, find_candidates};
 use derived::{derived_pairs, derived_singles};
 use neighbour_grid::{ABSENT_NEIGHBOUR_FLAGS, NeighbourFlags};
