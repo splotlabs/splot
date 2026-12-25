@@ -226,8 +226,8 @@ pub struct FrameAttempt {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum FrameOutcome {
-    /// The coding was over the buffer room. The encoder coded the frame again
-    /// at a coarser quantizer.
+    /// The coding took more than [`FrameAttempt::buffer_room_bits`]. The encoder
+    /// coded the frame again at a coarser quantizer.
     Recoded,
     /// The coding is in the output.
     Committed(CommittedFrame),

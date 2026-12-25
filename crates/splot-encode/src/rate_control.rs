@@ -78,9 +78,10 @@ pub trait RateController {
     /// Returns the `base_q_idx` for the planned frame. The encoder clamps it
     /// to `1..=`[`max_qindex`] of the bit depth.
     fn frame_qp(&mut self, info: &FramePlanInfo) -> u16;
-    /// The most bits that the planned frame may take: the encoder codes a
-    /// larger frame again at a coarser qindex. The default, `None`, sets no
-    /// limit.
+    /// The most bits that the planned frame may take. The encoder asks after
+    /// [`Self::update`] for the frames before it, and codes a larger frame again
+    /// at a coarser qindex, up to [`max_qindex`], before the `update` for it.
+    /// The default, `None`, sets no limit.
     fn frame_limit(&self, _info: &FramePlanInfo) -> Option<u64> {
         None
     }
@@ -497,13 +498,13 @@ impl RateController for Vbr {
             };
             window.iter().try_fold(budget as u64, debit).is_some()
         });
-        let (finer, coarser) = SCREEN_QINDEX_STEPS;
-        let lowest = self.base.saturating_sub(finer);
+        let (fall, rise) = SCREEN_QINDEX_STEPS;
+        let lowest = self.base.saturating_sub(fall);
         if !ending {
             self.ending_limit = base.max(lowest);
         }
         self.base = if is_screen && !is_first {
-            let highest = (self.base + coarser).min(self.ending_limit);
+            let highest = (self.base + rise).min(self.ending_limit);
             base.clamp(lowest, highest.max(lowest))
         } else {
             base
@@ -531,8 +532,8 @@ impl RateController for Vbr {
         (self.planned_end > 0).then_some(self.base)
     }
 
-    /// Learns from the frame. A frame coded again above its limit raises the
-    /// base of the rest of the window as far as its own qindex.
+    /// Learns from the frame. A frame at a higher qindex than planned was
+    /// coded again, and raises the base of the rest of the window as far.
     fn update(&mut self, stats: &FrameStats) {
         let Some(frame) = self.learn(stats) else {
             return;
@@ -663,7 +664,7 @@ pub(crate) const MAX_RECODES: usize = 3;
 /// least `2^k`.
 pub(crate) fn coarser(tries: &[(u16, u64)], room: u64, bit_depth: BitDepth) -> Option<u16> {
     let &(qindex, bits) = tries.last()?;
-    let max = max_qindex(bit_depth);
+    let (room, max) = (room.max(1), max_qindex(bit_depth));
     if bits <= room || qindex >= max {
         return None;
     }

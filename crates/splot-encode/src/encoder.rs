@@ -1454,9 +1454,8 @@ impl Encoder {
     /// limit of the rate controller. `None` without either.
     fn frame_room(&self, plan: &GopFrame, later: (u64, u64)) -> Option<u64> {
         let buffer = self.buffer.as_ref().map(|buffer| buffer.room(later));
-        let limit = plan_info(&self.window, plan)
-            .filter(|_| plan.mlayer == splot_core::types::EmbeddedLayerId::BASE)
-            .and_then(|info| self.rate_control.frame_limit(&info));
+        let info = plan_info(&self.window, plan);
+        let limit = info.and_then(|info| self.rate_control.frame_limit(&info));
         buffer.into_iter().chain(limit).min()
     }
 

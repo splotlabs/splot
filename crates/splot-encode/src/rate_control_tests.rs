@@ -888,6 +888,22 @@ fn fit(buffer: &DecoderBuffer, first: u16, bits: impl Fn(u16) -> u64) -> Vec<(u1
     tries
 }
 
+/// Two passes can give a cheap frame no budget: after a full overspend it has
+/// no room at all and goes to `MaxQ`.
+#[test]
+fn a_frame_without_room_goes_to_the_maximum_qindex() {
+    let mut vbr = Vbr::new(10, (30, 1))
+        .unwrap()
+        .with_first_pass(&[1 << 30, 1]);
+    let window = [plan(0, FrameType::Key, 0), plan(1, FrameType::Inter, -20)];
+    vbr.plan_window(&window);
+    vbr.update(&stats(0, vbr.base, 1 << 20));
+    let room = vbr.frame_limit(&window[1]).unwrap();
+    assert_eq!(room, 0);
+    let next = coarser(&[(235, 90)], room, BitDepth::Eight);
+    assert_eq!(next, Some(max_qindex(BitDepth::Eight)));
+}
+
 /// Bits that fall slower than `1 / step`, that rise between two tries, that
 /// close in on the room from above, or that never fit: the last try fits the
 /// room or is at `MaxQ`, within `MAX_RECODES + 8` retries.
@@ -935,9 +951,6 @@ fn repeats_bank_their_budget() {
     cbr.update_repeat(100, 0);
     assert_eq!(cbr.vbr.drift, before + 100 - frame_bits);
 }
-
-#[path = "rate_control_padding_tests.rs"]
-mod padding;
 
 /// The most a frame may take is its budget and what is left of the 32 budgets
 /// of overspend that VBR repays. A frame coded again above its planned qindex
@@ -988,3 +1001,6 @@ fn vbr_codes_costly_grain_again() {
     assert!(bits <= (FRAMES + 32) * 40_000 / 30, "{bits}");
     assert_same_samples(&decode(&stream.units.concat()), &stream.expected, "grain");
 }
+
+#[path = "rate_control_padding_tests.rs"]
+mod padding;
