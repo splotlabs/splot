@@ -31,6 +31,8 @@ use crate::mode_decision::{
 pub(crate) use screen_tree::ScreenTree;
 pub(crate) use staged::choose_leaf_shortlist;
 pub(crate) use tip_satd::{TIP_VECTORS, TipSatds, tip_satd};
+#[cfg(test)]
+pub(crate) use zero::EMPTY_BLOCKS;
 pub(crate) use zero::FastZeroCache;
 
 use std::collections::HashMap;

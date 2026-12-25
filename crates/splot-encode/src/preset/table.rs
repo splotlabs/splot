@@ -240,14 +240,14 @@ preset_table! {
         tx_type_depth:         frames([
                                [    8,     3,     3,     3,     3,     3,     2,     1,     1,     1,     2],
                                [    8,     3,     3,     3,     2,     2,     2,     1,     1,     1,     2],
-                               [    8,     3,     3,     3,     2,     2,     2,     1,     1,     1,     1],
-                               [    8,     3,     3,     3,     2,     2,     2,     1,     1,     1,     1]]),
+                               [    8,     3,     3,     3,     2,     2,     2,     1,     1,     1,     2],
+                               [    8,     3,     3,     3,     2,     2,     2,     1,     1,     1,     2]]),
         "Number of ranked luma transform types to test exactly. Zero tests all offered types. One codes the cheapest type without a test."
         tx_type_model_keep:    frames([
                                [    0,     0,     0,     0,     0,     0,     2,     0,     0,     0,     1],
                                [    0,     0,     0,     0,     2,     2,     2,     0,     0,     0,     1],
-                               [    0,     0,     0,     0,     2,     2,     2,     0,     0,     0,     0],
-                               [    0,     0,     0,     0,     2,     2,     2,     0,     0,     0,     0]]),
+                               [    0,     0,     0,     0,     2,     2,     2,     0,     0,     0,     1],
+                               [    0,     0,     0,     0,     2,     2,     2,     0,     0,     0,     1]]),
         "Skip remaining luma transform types when DCT_DCT yields eob == 0 (1) or eob <= 1 (2). Zero disables early exit." [0, 2]
         tx_eob_skip:           [    0,     0,     0,     0,     0,     0,     0,     2,     2,     2,     2],
         "Code enable_chroma_dctonly: every chroma block uses DCT_DCT."
@@ -528,7 +528,7 @@ preset_table! {
         "Block-level temporal model strength, in percent." [0, 200]
         tpl_delta_q:           [   60,    60,    60,    60,    60,    60,    60,    60,    60,    60,    60],
         "Adaptive mini-GOP sizing, DPB multi-ref TPL, and pyramid QP level (0 off, 1 dynamic GOP + DPB TPL, 2 + pyramid QP)." [0, 2]
-        tpl_pyramid:           [    0,     2,     2,     2,     2,     2,     2,     2,     1,     0,     0],
+        tpl_pyramid:           [    2,     2,     2,     2,     2,     2,     2,     2,     1,     0,     0],
         "Strength of variance-based adaptive quantization, in percent." [0, 200]
         ssim_aq:               [   10,    10,    10,    10,    10,    10,    10,     0,     0,     0,     0],
         "Enable segmentation (1: 4-seg ALT_Q; 2: ext seg, SKIP/GLOBALMV, temporal, per-seg QM). Lossless requires 0." [0, 2]
