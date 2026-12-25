@@ -542,6 +542,9 @@ pub struct PresetParams {
     /// (§ 5.18.7.12), `3..=6`: above `3` the search also tries 16, 32 and up
     /// to 64 bands from 64-band statistics of each unit.
     pub ccso_bo_band_log2: u8,
+    /// Test all four `ccso_scale_idx` values (`0..=3`) in band-only CCSO mode
+    /// (§ 5.18.7.12) without requiring extra edge-filter ladder candidates.
+    pub ccso_bo_all_scales: bool,
     /// CCSO reuse in inter frames (§ 5.18.7.12), `0..=2`: `1` also prices
     /// `reuse_ccso` of each reference's saved parameters per plane, with
     /// `ccso_blk` coded per unit; `2` also `sb_reuse_ccso` of the saved

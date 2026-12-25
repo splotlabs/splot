@@ -1343,7 +1343,7 @@ impl Search<'_> {
                 trial_counts: self.trial_counts.as_ref(),
             },
             usize::from(preset.ccso_candidates),
-            preset.ccso_bo_band_log2,
+            (preset.ccso_bo_band_log2, preset.ccso_bo_all_scales),
         )
     }
 }

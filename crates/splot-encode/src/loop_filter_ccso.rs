@@ -92,6 +92,7 @@ pub(super) fn placeholder_plane() -> CcsoPlaneParams {
 #[derive(Clone, Copy)]
 struct Variant {
     candidate: usize,
+    scale: u8,
     bo_only: bool,
     edge_clf: bool,
     band_log2: u8,
@@ -133,11 +134,12 @@ const fn offset_delta(sum: i64, count: u32, offset: i32) -> i64 {
 
 /// The CCSO choice of each plane, `candidates` ladder entries deep.
 /// `bo_band_log2`, `3..=6`, is the largest `ccso_max_band_log2` of the band
-/// offsets.
+/// offsets; when `bo_all_scales` is true, band-only mode evaluates all four
+/// `ccso_scale_idx` values (`0..=3`, § 5.18.7.12) on the candidate-0 band stats.
 pub(super) fn search(
     input: &CcsoInput<'_>,
     candidates: usize,
-    bo_band_log2: u8,
+    (bo_band_log2, bo_all_scales): (u8, bool),
 ) -> Result<CcsoChoice> {
     let candidates = if input.fast {
         candidates.min(1)
@@ -164,7 +166,7 @@ pub(super) fn search(
     let reused = reuse_sources(input, grid, planes)?;
     let mut params: [CcsoPlaneParams; 3] = Default::default();
     let mut blocks = Vec::new();
-    let variant_list = variants(ladder, bo_band_log2, input.fast);
+    let variant_list = variants(ladder, bo_band_log2, input.fast, bo_all_scales);
     for plane in 0..planes {
         let layout = (plane, grid.cols, ladder.len());
         let cdfs: Vec<Vec<u16>> = (0..BLK_CONTEXTS)
@@ -352,8 +354,10 @@ fn reuse_choices(
             continue;
         }
         let band_log2 = saved.ccso_max_band_log2.unwrap_or(0);
+        let scale = saved.ccso_scale_idx.unwrap_or(0);
         let variant = Variant {
             candidate: triple,
+            scale,
             bo_only: saved.ccso_bo_only == Some(true),
             edge_clf: saved.ccso_edge_clf == Some(true),
             band_log2,
@@ -364,7 +368,6 @@ fn reuse_choices(
             variant,
             &mut merged,
         );
-        let scale = saved.ccso_scale_idx.unwrap_or(0);
         let offsets: Vec<(u8, i32)> = saved
             .ccso_offset_idx
             .iter()
@@ -444,36 +447,57 @@ fn ladder(count: usize) -> Vec<(u8, u8, u8)> {
 /// Every variant of the ladder: band-offset-only classes of each candidate
 /// with `ccso_ext_filter` and `ccso_quant_idx` `0` (one per scale), and the
 /// band and edge classes of each candidate; then the band offsets of those
-/// candidates with `ccso_max_band_log2` `4..=bo_band_log2`.
+/// candidates with `ccso_max_band_log2` `4..=bo_band_log2`. When
+/// `bo_all_scales` is true, also adds any missing `ccso_scale_idx` in `0..=3`
+/// for band-only mode over candidate `0`'s band statistics.
 #[inline(never)]
-fn variants(ladder: &[(u8, u8, u8)], bo_band_log2: u8, fast: bool) -> Vec<Variant> {
+fn variants(
+    ladder: &[(u8, u8, u8)],
+    bo_band_log2: u8,
+    fast: bool,
+    bo_all_scales: bool,
+) -> Vec<Variant> {
     let mut out = Vec::with_capacity(ladder.len() * 12);
-    let mut push = |candidate, bo_only, edge_clf, band_log2| {
+    let mut push = |candidate, scale, bo_only, edge_clf, band_log2| {
         out.push(Variant {
             candidate,
+            scale,
             bo_only,
             edge_clf,
             band_log2,
         });
     };
+    let mut seen_bo_scales = 0u8;
     for (candidate, &(ext, scale, quant)) in ladder.iter().enumerate() {
         let edge = !fast && ccso_quant_step(scale, quant) != 0;
         let bo_only = !fast && (ext, quant) == (0, 0);
+        if bo_only {
+            seen_bo_scales |= 1u8 << scale;
+        }
         for band_log2 in 0..4u8 {
             if bo_only {
-                push(candidate, true, false, band_log2);
+                push(candidate, scale, true, false, band_log2);
             }
-            push(candidate, false, false, band_log2);
+            push(candidate, scale, false, false, band_log2);
             if edge {
-                push(candidate, false, true, band_log2);
+                push(candidate, scale, false, true, band_log2);
             }
         }
     }
     if !fast {
-        for (candidate, &(ext, _, quant)) in ladder.iter().enumerate() {
+        for (candidate, &(ext, scale, quant)) in ladder.iter().enumerate() {
             if (ext, quant) == (0, 0) {
                 for band_log2 in 4..=bo_band_log2 {
-                    push(candidate, true, false, band_log2);
+                    push(candidate, scale, true, false, band_log2);
+                }
+            }
+        }
+        if bo_all_scales && !ladder.is_empty() {
+            for scale in 0..4u8 {
+                if (seen_bo_scales & (1u8 << scale)) == 0 {
+                    for band_log2 in 0..=bo_band_log2 {
+                        push(0, scale, true, false, band_log2);
+                    }
                 }
             }
         }
@@ -549,7 +573,8 @@ fn evaluate(
 ) -> Result<PlaneChoice> {
     #[cfg(test)]
     super::record_trial(input.trial_counts, |c| &c.ccso_variants);
-    let (ext_filter, scale, quant) = ladder[variant.candidate];
+    let (ext_filter, _, quant) = ladder[variant.candidate];
+    let scale = variant.scale;
     let classes = variant.classes();
     let unit_count = merged.len() / classes;
     let mut on = flags.map_or_else(|| vec![true; unit_count], <[bool]>::to_vec);
@@ -645,7 +670,8 @@ fn header_bits(
     ladder: &[(u8, u8, u8)],
     offsets: &[(u8, i32)],
 ) -> Bits {
-    let (_, scale, quant) = ladder[variant.candidate];
+    let (_, _, quant) = ladder[variant.candidate];
+    let scale = variant.scale;
     let reuse = if input.core.frame_type == Some(FrameType::Inter) {
         2
     } else {
@@ -718,6 +744,7 @@ pub(super) fn class_sums(
     );
     let variant = Variant {
         candidate: 0,
+        scale: entry.1,
         bo_only: params.ccso_bo_only == Some(true),
         edge_clf: params.ccso_edge_clf == Some(true),
         band_log2: params.ccso_max_band_log2.unwrap_or(0),
@@ -736,4 +763,167 @@ pub(super) fn class_sums(
         }
     }
     Ok(sums)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Config, RateControlMode};
+    use crate::frame::SourceFrame;
+    use crate::intra_frame::IntraFrameCoder;
+    use crate::preset::{Levels, PresetParams};
+    use crate::test_support::{assert_same_samples, avm_decode, avm_decoder, decode, recon_bytes};
+    use splot_recon::{BitDepth, PixelFormat};
+
+    #[test]
+    fn bo_all_scales_emits_all_four_scales_without_duplicates() {
+        for (count, bo_log2) in [(1, 3), (8, 3), (8, 6), (112, 6)] {
+            let entries = ladder(count);
+            let off = variants(&entries, bo_log2, false, false);
+            let on = variants(&entries, bo_log2, false, true);
+            let bo_pairs = |list: &[Variant]| -> Vec<(u8, u8)> {
+                list.iter()
+                    .filter(|v| v.bo_only)
+                    .map(|v| (v.scale, v.band_log2))
+                    .collect()
+            };
+            let on_bo = bo_pairs(&on);
+            assert_eq!(on_bo.len(), 4 * usize::from(bo_log2 + 1));
+            for scale in 0..4u8 {
+                for band in 0..=bo_log2 {
+                    assert_eq!(
+                        on_bo.iter().filter(|&&p| p == (scale, band)).count(),
+                        1,
+                        "count={count} bo_log2={bo_log2} scale={scale} band={band}"
+                    );
+                }
+            }
+            if count <= 8 {
+                assert!(bo_pairs(&off).iter().all(|&(scale, _)| scale == 0));
+            } else {
+                assert_eq!(bo_pairs(&off).len(), on_bo.len());
+            }
+        }
+    }
+
+    fn bo_all_scales_stream(
+        threads: usize,
+        bo_all_scales: bool,
+    ) -> (Vec<Vec<u8>>, Vec<u8>, Vec<CcsoPlaneParams>) {
+        let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
+            ccso_candidates: 1,
+            ccso_bo_band_log2: 3,
+            ccso_bo_all_scales: bo_all_scales,
+            cdef_strengths: 0,
+            wiener_ns: 0,
+            wiener_ns_chroma: 0,
+            gdf_candidates: 0,
+            fast_filter_search: Levels::all(0),
+            ..*crate::test_support::tool_row(8)
+        }));
+        let mut config = Config::new(128, 128);
+        config.bit_depth = BitDepth::Ten;
+        config.chroma = PixelFormat::Yuv420;
+        config.rate_control = RateControlMode::ConstantQp { qp: 240 };
+        config.threads = splot_parallel::ThreadCount::from(threads);
+        let sizes = config.plane_sizes().unwrap();
+        let planes = core::array::from_fn(|p| {
+            let s = sizes[p];
+            let mut out = vec![0u16; s.width() * s.height()];
+            for y in 0..s.height() {
+                for x in 0..s.width() {
+                    let stripe = if ((x + y) / 4) % 2 == 0 { 120u16 } else { 880 };
+                    let bias = if p == 0 {
+                        (y as u16 * 3) & 63
+                    } else {
+                        ((x + y) as u16 * 5) & 127
+                    };
+                    out[y * s.width() + x] = (stripe + bias).min(1023);
+                }
+            }
+            out
+        });
+        let frame = SourceFrame::new(&config, 0, planes).unwrap();
+        let mut coder = IntraFrameCoder::with_preset(&config, preset).unwrap();
+        let plan = crate::gop::plan(0, config.keyint);
+        let coded = coder.encode_frame(&frame, &plan, 240).unwrap();
+        let parsed = splot_core::annexb::parse_annex_b_obus_partial(&coded.temporal_unit);
+        let obu = |t| {
+            parsed
+                .obus
+                .iter()
+                .find(|o| o.header.obu_type == t)
+                .unwrap()
+                .payload
+        };
+        let zero = splot_core::span::ByteOffset::new(0);
+        let mut seq_r = splot_core::bitio::BitReader::new(
+            obu(splot_core::types::ObuType::SequenceHeader),
+            zero,
+        );
+        let seq = splot_core::headers::sequence::parse_sequence_header(&mut seq_r).unwrap();
+        let mut fh_r =
+            splot_core::bitio::BitReader::new(obu(splot_core::types::ObuType::ClosedLoopKey), zero);
+        assert_eq!(fh_r.read_bit().unwrap(), 1);
+        let core = splot_core::headers::frame::parse_frame_header_core(
+            &mut fh_r,
+            &splot_core::headers::frame::FrameHeaderParseInput {
+                obu_type: splot_core::types::ObuType::ClosedLoopKey,
+                obu_mlayer_id: splot_core::types::EmbeddedLayerId::BASE,
+                obu_tlayer_id: splot_core::types::TemporalLayerId::BASE,
+                first_picture_in_tu: true,
+                active_sequence: Some(&seq),
+                mfh_record: None,
+                reference_state: None,
+            },
+        )
+        .unwrap();
+        let ccso = core
+            .ccso_params
+            .as_ref()
+            .map_or_else(Vec::new, |c| c.planes.to_vec());
+        let recon = recon_bytes(&coded, config.bit_depth);
+        (vec![coded.temporal_unit], recon, ccso)
+    }
+
+    #[test]
+    fn ccso_bo_all_scales_selects_higher_scale_and_decodes_bit_exact() {
+        let (_, _, off_ccso) = bo_all_scales_stream(1, false);
+        assert!(
+            off_ccso.iter().all(|p| !p.ccso_planes
+                || p.ccso_bo_only != Some(true)
+                || p.ccso_scale_idx == Some(0)),
+            "default at ccso_candidates=1 can only pick scale 0 in band-only mode: {off_ccso:?}"
+        );
+        let (units, recon, on_ccso) = bo_all_scales_stream(1, true);
+        assert!(
+            on_ccso.iter().any(|p| p.ccso_planes
+                && p.ccso_bo_only == Some(true)
+                && p.ccso_scale_idx > Some(0)),
+            "expected band-only scale_idx > 0 with ccso_bo_all_scales: {on_ccso:?}"
+        );
+        assert_same_samples(&decode(&units.concat()), &recon, "ccso bo-all-scales");
+        assert_eq!(
+            bo_all_scales_stream(2, true).0,
+            units,
+            "2-thread determinism"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+    fn avm_decodes_ccso_bo_all_scales_like_splot() {
+        let Some(avmdec) = avm_decoder() else {
+            return;
+        };
+        let (units, recon, on_ccso) = bo_all_scales_stream(1, true);
+        assert!(
+            on_ccso.iter().any(|p| p.ccso_planes
+                && p.ccso_bo_only == Some(true)
+                && p.ccso_scale_idx > Some(0)),
+            "{on_ccso:?}"
+        );
+        let avm = avm_decode(&avmdec, &units, (128, 128), BitDepth::Ten, "ccso-bo-scales");
+        assert!(avm == recon, "ccso bo-all-scales: AVM output differs");
+    }
 }

@@ -435,6 +435,8 @@ preset_table! {
         ccso_candidates:       [    8,     4,     4,     4,     4,     4,     4,     4,     1,     0,     0],
         "Maximum log2 band count for CCSO band-only offsets." [3, 6]
         ccso_bo_band_log2:     [    3,     3,     3,     3,     3,     3,     3,     3,     3,     3,     3],
+        "Test all four CCSO scale indices in band-only mode without extra ladder candidates."
+        ccso_bo_all_scales:    [false, false, false, false, false, false, false, false, false, false, false],
         "Control which earlier CCSO parameters to test again." [0, 2]
         ccso_reuse:            [    2,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Code ccso_unit_matches_sb_size: CCSO units use the superblock size. Requires ccso_candidates."
