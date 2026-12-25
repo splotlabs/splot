@@ -19,7 +19,7 @@ use super::{
     Bits, fill_row_costs_n, row_costs, symbol_cost, symbol_cost_n, symbol_cost_row4, unary_cost,
 };
 use crate::kernels::rdoq::{BASE_SYMBOLS, BIT, BR_SYMBOLS, CoeffRates, LevelContext, RdoqBlock};
-use crate::tile_writer::coeffs::{adjusted_log2, code_coeffs};
+use crate::tile_writer::coeffs::{adjusted_log2, code_coeffs, write_symbol};
 use crate::tile_writer::{Result, TileWriterError};
 
 /// A [`SymbolSink`] that sums the rate of the syntax it receives.
@@ -130,6 +130,24 @@ pub(crate) fn block_rate(
     }
 }
 
+/// [`block_rate`] of a luma block with `eob` whose syntax without the type costs
+/// `untyped`.
+///
+/// # Errors
+/// Returns the facade errors of the type rows.
+pub(crate) fn typed_rate(
+    syntax: &mut IntraTileSyntax,
+    tx: &TransformBlock,
+    eob: usize,
+    untyped: Bits,
+) -> Result<Bits> {
+    let mut sink = RateSink::frozen();
+    if eob > 0 {
+        syntax.code_luma_tx_type(tx, eob, |cdf, value| write_symbol(&mut sink, cdf, value))?;
+    }
+    Ok(untyped + sink.bits)
+}
+
 /// The largest rate a [`CdfCoeffRates`] query returns, so RDOQ sums of
 /// impossible symbols stay inside `u32`.
 const MAX_QUERY_RATE: u64 = 1 << 24;
@@ -163,6 +181,7 @@ pub(crate) struct RowCaches {
     /// The plane, position and size of the block.
     block: Option<(usize, usize, usize, usize)>,
     eob: Option<Result<EobRateCache>>,
+    dc_signs: Option<[u32; 2]>,
     /// By [`base_index`] or, for `coeff_base_eob`, from [`EOB_ROWS`] on.
     base: [RowCosts<BASE_SYMBOLS>; 1 << u8::BITS],
     /// By [`br_index`].
@@ -189,6 +208,7 @@ impl Default for RowCaches {
             generation: 0,
             block: None,
             eob: None,
+            dc_signs: None,
             base: [RowCosts::UNPRICED; 1 << u8::BITS],
             br: [RowCosts::UNPRICED; BR_ROWS],
         }
@@ -241,6 +261,7 @@ impl<'a> CdfCoeffRates<'a> {
         if rows.block != block {
             rows.generation += 1;
             rows.eob = None;
+            rows.dc_signs = None;
             rows.block = block;
         }
         Self {
@@ -340,20 +361,36 @@ impl<'a> CdfCoeffRates<'a> {
         &self.rows.br[index].costs
     }
 
-    /// The cost of the sign of the only or last level of the block at scan index 0.
+    /// The mean cost of the two signs at scan index 0.
     pub(crate) fn dc_sign(&mut self) -> u32 {
-        sign_cost(self.syntax.sign_cdf_origin(self.tx))
+        let [plus, minus] = self.dc_signs();
+        (plus + minus) / 2
+    }
+
+    fn dc_signs(&mut self) -> [u32; 2] {
+        *self
+            .rows
+            .dc_signs
+            .get_or_insert_with(|| sign_costs(self.syntax.sign_cdf_origin(self.tx)))
+    }
+
+    /// `rate` with the cost of the sign of the level `dc` at scan index 0 in
+    /// place of the mean cost.
+    pub(crate) fn with_dc_sign(&mut self, rate: Bits, dc: i32) -> Bits {
+        if dc == 0 {
+            return rate;
+        }
+        let sign = self.dc_signs()[usize::from(dc < 0)];
+        Bits(rate.0 + u64::from(sign) - u64::from(self.dc_sign()))
     }
 }
 
-/// The mean cost of the two signs in `row`, or of the sign bit without a row.
-fn sign_cost(row: crate::encoder_syntax::Result<Option<&mut [u16]>>) -> u32 {
+/// The costs of the two signs in `row`, or of the sign bit without a row.
+fn sign_costs(row: crate::encoder_syntax::Result<Option<&mut [u16]>>) -> [u32; 2] {
     match row {
-        Ok(Some(row)) => clamp(Bits(
-            (symbol_cost_n::<2>(row, 0).0 + symbol_cost_n::<2>(row, 1).0) / 2,
-        )),
-        Ok(None) => BIT,
-        Err(_) => MAX_QUERY_RATE as u32,
+        Ok(Some(row)) => [0, 1].map(|sign| clamp(symbol_cost_n::<2>(row, sign))),
+        Ok(None) => [BIT; 2],
+        Err(_) => [MAX_QUERY_RATE as u32; 2],
     }
 }
 
@@ -404,7 +441,11 @@ impl CoeffRates for CdfCoeffRates<'_> {
         clamp(bits)
     }
 
-    #[inline]
+    #[expect(
+        clippy::inline_always,
+        reason = "measured: RDOQ prices each coefficient"
+    )]
+    #[inline(always)]
     fn base(&mut self, ctx: &LevelContext<'_>) -> [u32; BASE_SYMBOLS] {
         if ctx.is_last {
             return *self.base_eob(ctx.c, ctx.is_lf);
@@ -430,9 +471,12 @@ impl CoeffRates for CdfCoeffRates<'_> {
     }
 
     fn sign(&mut self, ctx: &LevelContext<'_>) -> u32 {
-        sign_cost(
-            self.syntax
-                .sign_cdf(self.tx, ctx.levels, (ctx.row, ctx.col)),
-        )
+        if ctx.c == 0 {
+            return self.dc_sign();
+        }
+        let row = self
+            .syntax
+            .sign_cdf(self.tx, ctx.levels, (ctx.row, ctx.col));
+        sign_costs(row).iter().sum::<u32>() / 2
     }
 }

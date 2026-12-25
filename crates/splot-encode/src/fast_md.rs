@@ -51,7 +51,7 @@ use crate::kernels::kernels;
 use crate::loop_filter::{CodedTile, FrameDecisions};
 use crate::motion_search::MotionSearch;
 use crate::preset::{FrameKind, PresetContext, PresetParams};
-use crate::rd::coeff_rate::{CdfCoeffRates, RateSink, block_rate};
+use crate::rd::coeff_rate::{CdfCoeffRates, RateSink, block_rate, typed_rate};
 use crate::rd::partition::{
     Candidates, PartitionMemo, PartitionSearch, SearchedLeaf, search_guided_with_memo,
     select_first_pass_levels,

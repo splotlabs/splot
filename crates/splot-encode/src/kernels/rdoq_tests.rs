@@ -82,7 +82,7 @@ fn run(
 ) -> (Vec<i32>, Vec<i32>, usize) {
     let mut levels = vec![0; coeffs.len()];
     let mut dequant = vec![0; coeffs.len()];
-    let eob = rdoq(
+    let (eob, rate) = rdoq(
         k,
         b,
         coeffs,
@@ -92,6 +92,9 @@ fn run(
         &mut dequant,
     )
     .unwrap();
+    if let Some(rate) = rate {
+        assert_eq!(rate.0, block_rate(b, &levels, &mut ApproxCoeffRates));
+    }
     (levels, dequant, eob)
 }
 
@@ -271,7 +274,7 @@ fn facade_rows_back_the_rate_model() {
             &mut levels,
             &mut dequant,
         );
-        assert!(eob.unwrap() > 0);
+        assert!(eob.unwrap().0 > 0);
     }
 }
 
