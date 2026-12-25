@@ -35,6 +35,55 @@ impl PaletteSearch {
         &MED
     }
 
+    /// All AV2 § 5.20.8.1 palette sizes `2..=8` for leaves up to 128 distinct
+    /// source luma values when `palette_rdo` is enabled.
+    pub(crate) fn trial_sizes_rdo(distinct: usize) -> &'static [usize] {
+        const ALL: [usize; 7] = [8, 7, 6, 5, 4, 3, 2];
+        if (2..=128).contains(&distinct) {
+            &ALL
+        } else {
+            &[]
+        }
+    }
+
+    /// Snaps each color of `base` within `tol` to the nearest color in the
+    /// § 5.20.8.1 neighbor `PaletteCache` (`cache`), preserving strictly
+    /// ascending distinct order; returns `None` when unchanged or fewer than 2
+    /// distinct colors remain.
+    pub(crate) fn cache_snapped(base: &Palette, cache: &[u16], tol: u16) -> Option<Palette> {
+        if cache.is_empty() || tol == 0 {
+            return None;
+        }
+        let mut colors = [0u16; PALETTE_COLORS];
+        let mut len = 0usize;
+        for &value in base.colors() {
+            let best = cache
+                .iter()
+                .copied()
+                .map(|cached| (value.abs_diff(cached), cached))
+                .min();
+            colors[len] = match best {
+                Some((dist, cached)) if dist <= tol => cached,
+                _ => value,
+            };
+            len += 1;
+        }
+        colors[..len].sort_unstable();
+        let mut unique = [0u16; PALETTE_COLORS];
+        let mut ulen = 0usize;
+        for &c in &colors[..len] {
+            if ulen == 0 || c != unique[ulen - 1] {
+                unique[ulen] = c;
+                ulen += 1;
+            }
+        }
+        if ulen < 2 {
+            return None;
+        }
+        let snapped = palette(unique, ulen);
+        (snapped != *base).then_some(snapped)
+    }
+
     /// Reads the luma source of `leaf` and counts its values; returns the
     /// number of distinct values (falling back to 8-MSB distinct count when
     /// high-bit-depth anti-aliasing exceeds 64 exact levels).
@@ -44,16 +93,27 @@ impl PaletteSearch {
         leaf: &LeafBlock,
         bit_depth: BitDepth,
     ) -> Result<usize> {
+        self.count_for_depth_limit(samples, leaf, bit_depth, 64)
+    }
+
+    /// [`Self::count_for_depth`] with a custom distinct-value cap `limit`.
+    pub(crate) fn count_for_depth_limit(
+        &mut self,
+        samples: &Samples,
+        leaf: &LeafBlock,
+        bit_depth: BitDepth,
+        limit: usize,
+    ) -> Result<usize> {
         let exact = self.count(samples, leaf)?;
         let shift = u32::from(bit_depth.bits()).saturating_sub(8);
-        if shift == 0 || exact <= 64 {
+        if shift == 0 || exact <= limit {
             return Ok(exact);
         }
         let mut coarse: Vec<u16> = self.runs.iter().map(|(_, value)| value >> shift).collect();
         coarse.sort_unstable();
         coarse.dedup();
         let distinct = coarse.len();
-        if distinct > 64 {
+        if distinct > limit {
             return Ok(exact);
         }
         Ok(distinct.max(2))
@@ -277,5 +337,89 @@ mod tests {
         }
         let pal = search.palette(3).unwrap();
         assert_eq!(pal.colors(), &[32, 61], "54 has no nearest sample");
+    }
+
+    #[test]
+    fn cache_snapped_snaps_within_tolerance_and_deduplicates() {
+        let base = palette([22, 102, 238, 0, 0, 0, 0, 0], 3);
+        let cache = [20u16, 100, 240];
+        let snapped = PaletteSearch::cache_snapped(&base, &cache, 4).unwrap();
+        assert_eq!(snapped.colors(), &[20, 100, 240]);
+        assert_eq!(PaletteSearch::cache_snapped(&snapped, &cache, 4), None);
+        assert_eq!(PaletteSearch::cache_snapped(&base, &[200], 4), None);
+        let collapsed = palette([99, 101, 0, 0, 0, 0, 0, 0], 2);
+        assert_eq!(PaletteSearch::cache_snapped(&collapsed, &[100], 4), None);
+    }
+
+    #[test]
+    fn trial_sizes_rdo_covers_all_sizes_up_to_128() {
+        assert_eq!(PaletteSearch::trial_sizes_rdo(1), &[]);
+        assert_eq!(PaletteSearch::trial_sizes_rdo(25), &[8, 7, 6, 5, 4, 3, 2]);
+        assert_eq!(PaletteSearch::trial_sizes_rdo(128), &[8, 7, 6, 5, 4, 3, 2]);
+        assert_eq!(PaletteSearch::trial_sizes_rdo(129), &[]);
+    }
+
+    fn palette_rdo_packet(bit_depth: BitDepth, threads: usize) -> Vec<u8> {
+        use crate::{Config, Encoder, PixelFormat, Preset, RateControlMode, SourceFrame};
+        let (width, height, scale) = (128usize, 64usize, bit_depth.max_sample() / 255);
+        let mut luma = vec![240 * scale; width * height];
+        for row in 0..height {
+            for col in 0..width {
+                let jitter = u16::from(col >= 64) * 2;
+                let shade = match (row % 8, col % 8) {
+                    (0 | 7, _) | (_, 0 | 7) => 32 + jitter,
+                    (2..=5, 2..=5) => 118 + jitter,
+                    (1, _) => 176 + jitter,
+                    _ => 240 - jitter,
+                };
+                luma[row * width + col] = shade * scale;
+            }
+        }
+        let uv = vec![128 * scale; (width / 2) * (height / 2)];
+        let mut config = Config::new(width as u32, height as u32);
+        config.bit_depth = bit_depth;
+        config.chroma = PixelFormat::Yuv420;
+        config.preset = Preset::new(6).unwrap();
+        config.threads = threads.into();
+        config.rate_control = RateControlMode::ConstantQp { qp: 80 };
+        config.preset_overrides = [
+            ("screen_detect", "0"),
+            ("palette", "1"),
+            ("palette_rdo", "1"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect();
+        let frame = SourceFrame::new(&config, 0, [luma, uv.clone(), uv]).unwrap();
+        let mut enc = Encoder::new(config).unwrap();
+        enc.send_frame(frame).unwrap();
+        enc.flush().unwrap();
+        enc.receive_packet().unwrap().unwrap().data
+    }
+
+    #[test]
+    fn palette_rdo_round_trip() {
+        for bd in [BitDepth::Eight, BitDepth::Ten] {
+            let one = palette_rdo_packet(bd, 1);
+            assert_eq!(one, palette_rdo_packet(bd, 2), "{bd:?} thread determinism");
+            let dec = crate::test_support::decode(&one);
+            let bps = if bd == BitDepth::Eight { 1 } else { 2 };
+            assert_eq!(dec.len(), 128 * 64 * 3 / 2 * bps, "{bd:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+    fn avm_decodes_palette_rdo_frames_like_splot() {
+        let Some(avmdec) = crate::test_support::avm_decoder() else {
+            return;
+        };
+        for bd in [BitDepth::Eight, BitDepth::Ten] {
+            let units = palette_rdo_packet(bd, 1);
+            let splot = crate::test_support::decode(&units);
+            let avm =
+                crate::test_support::avm_decode(&avmdec, &[units], (128, 64), bd, "palette-rdo");
+            crate::test_support::assert_same_samples(&avm, &splot, "palette-rdo");
+        }
     }
 }

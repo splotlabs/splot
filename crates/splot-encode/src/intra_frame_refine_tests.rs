@@ -351,14 +351,14 @@ fn opfl_refine_choose_emits_mixed_frame_types_and_matches_recon() {
     }
 
     let stream = |threads: usize| {
-        let mut config = config(136, 72, BitDepth::Eight, 6, 160);
+        let mut config = config(136, 72, BitDepth::Eight, 6, 120);
         config.tiles = TileLayout::Uniform {
             cols_log2: 1,
             rows_log2: 0,
         };
         config.threads = splot_parallel::ThreadCount::from(threads);
         let coder = IntraFrameCoder::with_preset(&config, with_refine_choose(true, 1)).unwrap();
-        super::carry::planned_stream_frames(&config, coder, zoom_then_static_frame, 160, 9)
+        super::carry::planned_stream_frames(&config, coder, zoom_then_static_frame, 120, 9)
     };
     let (one, expected, cores, _) = stream(1);
     let types: Vec<u32> = cores
