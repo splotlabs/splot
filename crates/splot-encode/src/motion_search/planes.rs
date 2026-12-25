@@ -61,12 +61,16 @@ pub(crate) struct MotionRefSlotCache {
     pub(crate) source_hashes: OnceLock<Arc<SourceHashTables>>,
 }
 
+/// A reference with the mean brightness of the source, and its [`brighter`]
+/// gain.
+type Matched<T> = (Plane<T>, u32);
+
 /// Full-resolution luma plane with optional half- and quarter-resolution levels.
 pub(super) struct Pyramid<T> {
     full: Arc<Plane<T>>,
-    /// `full` with the mean brightness of the source, which the vector search
-    /// reads in a frame that changes the brightness; see [`matched`].
-    matched: Option<Plane<T>>,
+    /// What the vector search reads instead of `full` in a frame that changes
+    /// the brightness; see [`matched`].
+    matched: Option<Matched<T>>,
     coarse: Option<[Plane<T>; MAX_LEVEL]>,
     scaled: bool,
 }
@@ -77,12 +81,13 @@ impl<T: ReconSample> Pyramid<T> {
     }
 
     fn with_matched(
-        (full, matched): (Arc<Plane<T>>, Option<Plane<T>>),
+        (full, matched): (Arc<Plane<T>>, Option<Matched<T>>),
         build_coarse: bool,
         scaled: bool,
     ) -> Self {
         let coarse = build_coarse.then(|| {
-            let half = matched.as_ref().unwrap_or(&full).halved((EDGE >> 1) + 4);
+            let read = matched.as_ref().map_or(&*full, |(plane, _)| plane);
+            let half = read.halved((EDGE >> 1) + 4);
             let quarter = half.halved((EDGE >> 2) + 4);
             [half, quarter]
         });
@@ -104,7 +109,7 @@ impl<T: ReconSample> Pyramid<T> {
 
     pub(super) fn level(&self, level: usize) -> Option<&Plane<T>> {
         match level {
-            0 => Some(self.matched.as_ref().unwrap_or(&self.full)),
+            0 => Some(self.matched.as_ref().map_or(&self.full, |(plane, _)| plane)),
             1..=MAX_LEVEL => self.coarse.as_ref().map(|levels| &levels[level - 1]),
             _ => None,
         }
@@ -246,23 +251,30 @@ pub(super) fn matched<T: ReconSample>(
     source: &Plane<T>,
     reference: &Plane<T>,
     (width, height): (usize, usize),
-) -> Option<Plane<T>> {
-    const SHIFT: u32 = 12;
-    const PEAK: u32 = BitDepth::Ten.max_sample() as u32;
+) -> Option<Matched<T>> {
     let rows = || (0..height).step_by(4);
     let sum = |plane: &Plane<T>| {
         let row = |y| plane.row(y)[..width].iter().map(|v| u32::from(v.to_u16()));
         rows().map(|y| u64::from(row(y).sum::<u32>())).sum::<u64>()
     };
-    let gain = ((sum(source) << SHIFT) / sum(reference).max(1)).min(16 << SHIFT) as u32;
-    let scaled = |sample: T| {
-        let scaled = (u32::from(sample.to_u16()) * gain + (1 << (SHIFT - 1))) >> SHIFT;
-        T::try_from_u16(scaled.min(PEAK.min(u32::from(T::MAX_VALUE))) as u16).unwrap_or(sample)
-    };
+    let gain = (sum(source) << GAIN_SHIFT) / sum(reference).max(1);
+    let gain = gain.min(16 << GAIN_SHIFT) as u32;
+    let scaled = |sample| brighter(sample, gain);
     let planes = (source, reference);
     let plain = error(planes, width, rows(), |sample| sample);
     let better = 10 * error(planes, width, rows(), scaled) < 9 * plain;
-    better.then(|| reference.map(scaled))
+    better.then(|| (reference.map(scaled), gain))
+}
+
+/// The fraction bits of the gain of [`brighter`].
+const GAIN_SHIFT: u32 = 12;
+
+/// `sample` times `gain`, at most the largest sample of the video.
+#[inline]
+fn brighter<T: ReconSample>(sample: T, gain: u32) -> T {
+    const PEAK: u16 = BitDepth::Ten.max_sample();
+    let scaled = (u32::from(sample.to_u16()) * gain + (1 << (GAIN_SHIFT - 1))) >> GAIN_SHIFT;
+    T::try_from_u16(scaled.min(PEAK.min(T::MAX_VALUE).into()) as u16).unwrap_or(sample)
 }
 
 /// The absolute differences of the first `width` samples of the `rows` of two
@@ -447,7 +459,7 @@ impl<T: ReconSample> SearchPlanes<T> {
     }
 
     /// The SAD of every `step`-th row of `block` against its bilinear prediction
-    /// with `mv`, times `step`. A `step` of 2 needs at least 16 rows; a sum of 0
+    /// with `mv` from the samples of [`View::Search`], times `step`. A `step` of 2 needs at least 16 rows; a sum of 0
     /// is checked on all rows.
     pub(super) fn vector_sad(
         &self,
@@ -482,7 +494,14 @@ impl<T: ReconSample> SearchPlanes<T> {
         with_predictions(|Predictions { other, .. }| {
             let predicted = T::depth_vec(&mut other.0, &mut other.1);
             let n = decoded.predict_into(ref_frame, block, motion, predicted)?;
-            let sad = kernels().sad(source, stride, &predicted[..n], width, dims);
+            let predicted = &mut predicted[..n];
+            let reference = self.references.get(ref_frame);
+            if let Some(&(_, gain)) = reference.and_then(|r| r.matched.as_ref()) {
+                for sample in &mut *predicted {
+                    *sample = brighter(*sample, gain);
+                }
+            }
+            let sad = kernels().sad(source, stride, predicted, width, dims);
             Ok(u64::from(sad))
         })
     }

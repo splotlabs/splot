@@ -504,7 +504,7 @@ fn inter_shortlist(
                 )?;
             }
         }
-        if inputs.bawp {
+        if syntax.allow_bawp() {
             let scales: &[Option<bool>] = if fast_me == 0 {
                 &[None, Some(true), Some(false)]
             } else {

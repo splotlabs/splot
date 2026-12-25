@@ -1086,7 +1086,7 @@ impl IntraTileSyntax {
             .map_or(0, |inter| inter.tile.ref_backward_mask())
     }
 
-    /// The frame header's `allow_bawp`: the frame changes the brightness.
+    /// The frame header's `allow_bawp`: the frame may change the brightness.
     pub(crate) fn allow_bawp(&self) -> bool {
         let inter = self.inter.as_ref();
         inter.is_some_and(|inter| inter.tile.allow_bawp())
