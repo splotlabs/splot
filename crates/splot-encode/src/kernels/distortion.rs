@@ -380,6 +380,26 @@ pub(super) fn pair_groups<S: Simd>(simd: S, sums: u16x16<S>) -> u32x8<S> {
     sums.pairwise_widening_add()
 }
 
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn abs_diff_u16<S: Simd>(a: u16x16<S>, b: u16x16<S>) -> u16x16<S> {
+    if cfg!(target_arch = "aarch64") {
+        a.max(b) - a.min(b)
+    } else {
+        (a - b).cast_signed().unsigned_abs()
+    }
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn abs_diff_u16x8<S: Simd>(a: u16x8<S>, b: u16x8<S>) -> u16x8<S> {
+    if cfg!(target_arch = "aarch64") {
+        a.max(b) - a.min(b)
+    } else {
+        (a - b).cast_signed().unsigned_abs()
+    }
+}
+
 /// Lanes that add up to the sum of the absolute differences of `a` and `b`,
 /// samples with at most 10 bits. On arm64 the unsigned form and the addition to
 /// a sum are two instructions, `uabd` and `uadalp`.
@@ -668,11 +688,8 @@ pub(super) fn sad_row_scalar<T: ReconSample>(
     }
 }
 
-/// [`sad_row_scalar`] with 8 candidates per lane group: each source sample
-/// is splat against 8 consecutive candidate samples. Lanes across candidates
-/// only beat lanes across a row in 4-wide blocks with enough candidates, so
-/// other calls, and slices that end before the last group, take one SAD per
-/// candidate.
+/// [`sad_row_scalar`] with 16 candidates per lane group in `u16` accumulators
+/// (8 for narrow rows), avoiding per-pixel widening.
 pub(super) fn sad_row_simd<T: ReconSample>(
     src: &[T],
     src_stride: usize,
@@ -681,6 +698,9 @@ pub(super) fn sad_row_simd<T: ReconSample>(
     dims: BlockDims,
     out: &mut [u32],
 ) {
+    if out.is_empty() {
+        return;
+    }
     if dims.width() == 4
         && let (Some(src), Some(pred)) = (T::u16_slice(src), T::u16_slice(pred))
         && splot_recon::encode_v4::distortion::sad_row_candidates_v4(
@@ -696,7 +716,7 @@ pub(super) fn sad_row_simd<T: ReconSample>(
         return;
     }
     super::encode_simd!(simd => {
-        if prefer_candidate_lanes(dims, out.len())
+        if prefer_candidate_lanes::<T>(dims, out.len())
             && candidate_lanes_fit(pred, pred_stride, dims, out.len())
         {
             sad_row_candidates(simd, src, src_stride, pred, pred_stride, dims, out);
@@ -709,11 +729,12 @@ pub(super) fn sad_row_simd<T: ReconSample>(
 const SAD_ROW_LANES: usize = 8;
 
 #[inline]
-fn prefer_candidate_lanes(dims: BlockDims, candidates: usize) -> bool {
-    dims.width() == 4 && candidates >= 6
+fn prefer_candidate_lanes<T: ReconSample>(dims: BlockDims, candidates: usize) -> bool {
+    (dims.width() == 4 && candidates >= 5)
+        || (dims.width() == 8 && const { T::MAX_VALUE > 255 } && candidates >= 8)
 }
 
-/// Whether `pred` holds the last whole lane group of the last row.
+/// Whether `pred` holds every column read by [`sad_row_candidates`].
 #[inline]
 fn candidate_lanes_fit<T>(
     pred: &[T],
@@ -721,8 +742,11 @@ fn candidate_lanes_fit<T>(
     dims: BlockDims,
     candidates: usize,
 ) -> bool {
-    let columns = dims.width() - 1 + candidates.next_multiple_of(SAD_ROW_LANES);
-    pred.len() >= (dims.height() - 1) * pred_stride + columns
+    if candidates == 0 {
+        return true;
+    }
+    let columns = dims.width() - 1 + candidates.max(SAD_ROW_LANES);
+    dims.width() <= 128 && pred.len() >= (dims.height() - 1) * pred_stride + columns
 }
 
 #[cfg(test)]
@@ -744,7 +768,7 @@ pub(super) fn register_sad_row<T: ReconSample>(
         ScalarKernels.sad_row(src, stride, pred, pred_stride, dims, &mut dst[..count]);
     };
     case.entry(
-        if admitted && prefer_candidate_lanes(dims, count) {
+        if admitted && prefer_candidate_lanes::<T>(dims, count) {
             LANES.1
         } else {
             BLOCKS.1
@@ -786,6 +810,118 @@ fn sad_row_by_block<S: Simd, T: ReconSample>(
 }
 
 #[inline]
+fn sad_row_group16<S: Simd, T: ReconSample>(
+    simd: S,
+    (src, ss): (&[T], usize),
+    (pred, ps): (&[T], usize),
+    (width, height): (usize, usize),
+    out: &mut [u32],
+) {
+    splot_core::in_scope!(simd, {
+        let load = {
+            #[inline(always)]
+            |row: &[T]| T::lanes(simd, &row.as_chunks::<16>().0[0])
+        };
+        if width == 4 && height <= 32 {
+            let (mut even, mut odd) = (u16x16::splat(simd, 0), u16x16::splat(simd, 0));
+            row_groups::<_, 1>(
+                (src, ss),
+                (pred, ps),
+                (4, height, 15),
+                #[inline(always)]
+                |sr, pr| {
+                    let src4 = &sr.as_chunks::<4>().0[0];
+                    even += abs_diff_u16(load(pr), u16x16::splat(simd, src4[0].to_u16()));
+                    odd += abs_diff_u16(load(&pr[1..]), u16x16::splat(simd, src4[1].to_u16()));
+                    even += abs_diff_u16(load(&pr[2..]), u16x16::splat(simd, src4[2].to_u16()));
+                    odd += abs_diff_u16(load(&pr[3..]), u16x16::splat(simd, src4[3].to_u16()));
+                },
+            );
+            let ((l0, h0), (l1, h1)) = (even.widen(), odd.widen());
+            (l0 + l1).store_slice(&mut out[..8]);
+            (h0 + h1).store_slice(&mut out[8..16]);
+            return;
+        }
+        let (mut lo, mut hi) = (u32x8::splat(simd, 0), u32x8::splat(simd, 0));
+        let batch = 128 >> width.trailing_zeros();
+        let mut row = 0;
+        while row < height {
+            let rows = batch.min(height - row);
+            let (mut even, mut odd) = (u16x16::splat(simd, 0), u16x16::splat(simd, 0));
+            row_groups::<_, 1>(
+                (&src[row * ss..], ss),
+                (&pred[row * ps..], ps),
+                (width, rows, 15),
+                #[inline(always)]
+                |sr, pr| {
+                    for (cx, src4) in sr.as_chunks::<4>().0.iter().enumerate() {
+                        let win = &pr[4 * cx..][..19];
+                        even += abs_diff_u16(load(win), u16x16::splat(simd, src4[0].to_u16()));
+                        odd += abs_diff_u16(load(&win[1..]), u16x16::splat(simd, src4[1].to_u16()));
+                        even +=
+                            abs_diff_u16(load(&win[2..]), u16x16::splat(simd, src4[2].to_u16()));
+                        odd += abs_diff_u16(load(&win[3..]), u16x16::splat(simd, src4[3].to_u16()));
+                    }
+                },
+            );
+            let ((l0, h0), (l1, h1)) = (even.widen(), odd.widen());
+            lo += l0 + l1;
+            hi += h0 + h1;
+            row += rows;
+        }
+        lo.store_slice(&mut out[..8]);
+        hi.store_slice(&mut out[8..16]);
+    });
+}
+
+#[inline]
+fn sad_row_group8<S: Simd, T: ReconSample>(
+    simd: S,
+    (src, ss): (&[T], usize),
+    (pred, ps): (&[T], usize),
+    (width, height): (usize, usize),
+) -> u32x8<S> {
+    splot_core::in_scope!(simd, {
+        let mut total = u32x8::splat(simd, 0);
+        let batch = 128 >> width.trailing_zeros();
+        let mut row = 0;
+        while row < height {
+            let rows = batch.min(height - row);
+            let (mut even, mut odd) = (u16x8::splat(simd, 0), u16x8::splat(simd, 0));
+            row_groups::<_, 1>(
+                (&src[row * ss..], ss),
+                (&pred[row * ps..], ps),
+                (width, rows, 7),
+                #[inline(always)]
+                |sr, pr| {
+                    for (cx, src4) in sr.as_chunks::<4>().0.iter().enumerate() {
+                        let win = &pr[4 * cx..][..11];
+                        even +=
+                            abs_diff_u16x8(load8(simd, win), u16x8::splat(simd, src4[0].to_u16()));
+                        odd += abs_diff_u16x8(
+                            load8(simd, &win[1..]),
+                            u16x8::splat(simd, src4[1].to_u16()),
+                        );
+                        even += abs_diff_u16x8(
+                            load8(simd, &win[2..]),
+                            u16x8::splat(simd, src4[2].to_u16()),
+                        );
+                        odd += abs_diff_u16x8(
+                            load8(simd, &win[3..]),
+                            u16x8::splat(simd, src4[3].to_u16()),
+                        );
+                    }
+                },
+            );
+            let ((l0, h0), (l1, h1)) = (even.widen(), odd.widen());
+            total += l0.combine(h0) + l1.combine(h1);
+            row += rows;
+        }
+        total
+    })
+}
+
+#[inline]
 fn sad_row_candidates<S: Simd, T: ReconSample>(
     simd: S,
     src: &[T],
@@ -795,24 +931,43 @@ fn sad_row_candidates<S: Simd, T: ReconSample>(
     dims: BlockDims,
     out: &mut [u32],
 ) {
-    const L: usize = SAD_ROW_LANES;
-    let (w, h) = (dims.width(), dims.height());
-    for (group, out) in out.chunks_mut(L).enumerate() {
-        let mut acc = u32x8::splat(simd, 0);
-        for y in 0..h {
-            let row = &pred[y * pred_stride + group * L..];
-            for (x, s) in src[y * src_stride..][..w].iter().enumerate() {
-                let s = s.to_u16();
-                let c = load8(simd, &row[x..]);
-                let (lo, hi) = (c.max(s) - c.min(s)).widen();
-                acc += lo.combine(hi);
-            }
+    let (src, shape, count) = ((src, src_stride), (dims.width(), dims.height()), out.len());
+    if count == 0 {
+        return;
+    }
+    if count >= 16 {
+        let mut col = 0;
+        while col < count {
+            let start = if col + 16 <= count { col } else { count - 16 };
+            sad_row_group16(
+                simd,
+                src,
+                (&pred[start..], pred_stride),
+                shape,
+                &mut out[start..start + 16],
+            );
+            col += 16;
         }
-        if out.len() == L {
-            acc.store_slice(out);
-        } else {
-            out.copy_from_slice(&acc.as_slice()[..out.len()]);
+    } else if pred
+        .len()
+        .saturating_sub((dims.height() - 1).saturating_mul(pred_stride))
+        >= dims.width() + 15
+    {
+        let mut buf = [0u32; 16];
+        sad_row_group16(simd, src, (pred, pred_stride), shape, &mut buf);
+        out.copy_from_slice(&buf[..count]);
+    } else if count >= 8 {
+        if let Some(head) = out.first_chunk_mut::<8>() {
+            sad_row_group8(simd, src, (pred, pred_stride), shape).store_array(head);
         }
+        if count > 8
+            && let Some(tail) = out.last_chunk_mut::<8>()
+        {
+            sad_row_group8(simd, src, (&pred[count - 8..], pred_stride), shape).store_array(tail);
+        }
+    } else {
+        let acc = sad_row_group8(simd, src, (pred, pred_stride), shape);
+        out.copy_from_slice(&acc.as_slice()[..count]);
     }
 }
 
