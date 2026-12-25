@@ -54,6 +54,8 @@ fn rounded_average_simd<S: Simd, T: ReconSample>(simd: S, a: &[T], b: &[T], dst:
 ///
 /// The narrow widths come before the `match`, because its jump table costs a
 /// 4x4 block 5% to 10% more instructions.
+///
+/// Bytes at least 16 wide go to [`bytes`], so their loops are not compiled here.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
 fn tap_packs<S: Simd, T: ReconSample, const TAPS: usize>(
@@ -130,7 +132,7 @@ fn tap_packs<S: Simd, T: ReconSample, const TAPS: usize>(
                 visit(&[[load8x2(simd, a, sa), blend(b)]]);
             },
         );
-    } else {
+    } else if T::u8_slice(src).is_none() {
         match dims.width() {
             16 => row_groups::<_, 2>(
                 (src, sa),

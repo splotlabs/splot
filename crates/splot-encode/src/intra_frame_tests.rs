@@ -1334,6 +1334,18 @@ fn random_modes(
             if syntax.compound_bases(leaf, &modes).is_err() {
                 continue;
             }
+            let near = syntax.near_near_mvs(leaf, refs).unwrap();
+            for index in 0..drls * drls {
+                let drl = [(index / drls) as usize, (index % drls) as usize];
+                let prediction = InterPrediction::Compound(CompoundModes {
+                    mode: crate::encoder_syntax::CompoundMode::NearNear,
+                    drl,
+                    ..modes
+                });
+                let derived = syntax.inter_mvs(leaf, prediction).ok();
+                let listed = near.iter().find(|(at, _)| *at == drl).map(|&(_, mvs)| mvs);
+                assert_eq!(listed, derived, "{refs:?} {drl:?}");
+            }
             if modes.amvd && modes.mode == crate::encoder_syntax::CompoundMode::JointNew {
                 let refused = CompoundModes {
                     jmvd_scale_mode: JMVD_AMVD_SCALE_MODES,

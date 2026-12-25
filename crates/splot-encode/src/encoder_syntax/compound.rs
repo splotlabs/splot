@@ -113,7 +113,8 @@ impl IntraTileSyntax {
 
     /// Every `NEAR_NEARMV` DRL index pair of reference pair `refs` that
     /// `leaf` can code, in DRL order of the first list, then the second,
-    /// with the vectors that [`Self::inter_mvs`] derives for it.
+    /// with the vectors that [`Self::inter_mvs`] derives for it. With equal
+    /// references the second index is larger than the first, or the last one.
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError`] in an intra frame.
@@ -123,24 +124,45 @@ impl IntraTileSyntax {
         refs: (usize, usize),
     ) -> Result<Vec<([usize; 2], [MotionVector; 2])>> {
         let drls = self.drl_count();
+        let least = |first: usize| {
+            if refs.0 == refs.1 {
+                (first + 1).min(drls.saturating_sub(1))
+            } else {
+                0
+            }
+        };
+        let checked = CompoundModes {
+            refs,
+            mode: CompoundMode::NearNear,
+            drl: [0, least(0)],
+            mvs: [MotionVector::default(); 2],
+            jmvd_scale_mode: 0,
+            amvd: false,
+            filter: InterpolationFilter::EightTap,
+            optflow: false,
+            refinemv: false,
+            local_warp: false,
+            blend: CompoundType::default(),
+        };
         let mut coded = Vec::with_capacity(drls * drls);
-        for index in 0..drls * drls {
-            let drl = [index / drls, index % drls];
-            let modes = CompoundModes {
-                refs,
-                mode: CompoundMode::NearNear,
-                drl,
-                mvs: [MotionVector::default(); 2],
-                jmvd_scale_mode: 0,
-                amvd: false,
-                filter: InterpolationFilter::EightTap,
-                optflow: false,
-                refinemv: false,
-                local_warp: false,
-                blend: CompoundType::default(),
+        let Ok(motion) = self.compound_choice(leaf, &checked) else {
+            return Ok(coded);
+        };
+        let tile = &mut self.inter_state()?.tile;
+        let mut near = Vec::with_capacity(drls);
+        for index in 0..drls {
+            let motion = EncoderMotion::Compound(EncoderCompoundMotion {
+                independent_idx: Some([index; 2]),
+                ..motion
+            });
+            let Ok(mvs) = tile.motion_vectors(&leaf.frontier, motion) else {
+                return Ok(coded);
             };
-            if let Ok(mvs) = self.inter_mvs(leaf, InterPrediction::Compound(modes)) {
-                coded.push((drl, mvs));
+            near.push(mvs);
+        }
+        for (first, [mv, _]) in near.iter().enumerate() {
+            for (second, [_, other]) in near.iter().enumerate().skip(least(first)) {
+                coded.push(([first, second], [*mv, *other]));
             }
         }
         Ok(coded)
