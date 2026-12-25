@@ -2337,12 +2337,13 @@ impl SourceResidualCoder<'_> {
         let kind = Some((tx.tx_type, use_tcq));
         if block.kind != kind {
             block.kind = None;
-            self.forward_residual_in(
+            let (slots, valid) = &mut block.row_cache;
+            self.forward_residual_with(
                 (tx, syntax, use_tcq),
                 &block.residual,
                 &mut block.coeffs,
                 &mut block.transform,
-                Some(&mut block.row_cache),
+                |f, r, c| f.forward_cached(r, (slots, valid), c),
             )?;
             block.kind = kind;
         }
@@ -2378,16 +2379,22 @@ impl SourceResidualCoder<'_> {
         coeffs: &mut Vec<i32>,
         made: &'t mut BlockTransform,
     ) -> core::result::Result<&'t (DequantBlockParams, ForwardTransform2d), TileWriterError> {
-        self.forward_residual_in((tx, syntax, use_tcq), residual, coeffs, made, None)
+        self.forward_residual_with((tx, syntax, use_tcq), residual, coeffs, made, |f, r, c| {
+            kernels().forward_transform_2d(f, r, c)
+        })
     }
 
-    fn forward_residual_in<'t>(
+    fn forward_residual_with<'t>(
         &self,
         (tx, syntax, use_tcq): (&TransformBlock, &IntraTileSyntax, bool),
         residual: &[i32],
         coeffs: &mut Vec<i32>,
         made: &'t mut BlockTransform,
-        row_cache: Option<&mut ([Vec<i32>; ForwardTransform2d::CACHE_SLOTS], u8)>,
+        run: impl FnOnce(
+            &ForwardTransform2d,
+            &[i32],
+            &mut [i32],
+        ) -> core::result::Result<(), crate::kernels::KernelError>,
     ) -> core::result::Result<&'t (DequantBlockParams, ForwardTransform2d), TileWriterError> {
         let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
         let (params, transform) = recon_params_for_segment(
@@ -2431,11 +2438,7 @@ impl SourceResidualCoder<'_> {
             }
             return Ok(made);
         }
-        match row_cache {
-            Some((s, v)) => made.1.forward_cached(res_in, (s, v), coeffs_out),
-            None => kernels().forward_transform_2d(&made.1, res_in, coeffs_out),
-        }
-        .map_err(kernel)?;
+        run(&made.1, res_in, coeffs_out).map_err(kernel)?;
         Ok(made)
     }
 }
