@@ -85,6 +85,42 @@ fn avm_decodes_cfl_filters_like_splot() {
     }
 }
 
+/// Preset 9 with rate-aware CfL zero-alpha competition and chroma shortlist ranking.
+fn cfl_rdo_preset() -> &'static PresetParams {
+    preset_with(|p| {
+        p.intra_modes = crate::preset::Levels::all(8);
+        p.chroma_fast = crate::preset::Levels::all(false);
+        p.cfl_zero_alpha = true;
+        p.cfl_rdo = true;
+        p.mhccp = true;
+        p.sdp = true;
+    })
+}
+
+/// Rate-aware CfL RDO streams decode to the encoder recon in every chroma format
+/// and both bit depths, and 1 and 2 threads write identical bytes.
+#[test]
+fn cfl_rdo_frames_decode_to_the_encoder_recon_on_any_thread_count() {
+    let on = cfl_rdo_preset();
+    for chroma in CHROMAS {
+        for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+            let (units, recon, _) = tool_stream((2, chroma, bit_depth), on);
+            let name = format!("cfl_rdo {chroma:?} {bit_depth:?}");
+            assert_same_samples(&decode(&units.concat()), &recon, &name);
+        }
+    }
+    let case = (1, PixelFormat::Yuv420, BitDepth::Ten);
+    let (one, ..) = tool_stream(case, on);
+    assert!(tool_stream((2, case.1, case.2), on).0 == one, "2 threads");
+}
+
+/// AVM decodes the CfL RDO key and inter frames to the encoder recon.
+#[test]
+#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+fn avm_decodes_cfl_rdo_frames_like_splot() {
+    assert_avm_decodes(cfl_rdo_preset(), "cfl-rdo");
+}
+
 /// The key frame of a text page keeps its small leaves at coarse quantizers:
 /// the first pass knows that they copy earlier glyphs, so it does not merge
 /// them into large leaves with a residual.

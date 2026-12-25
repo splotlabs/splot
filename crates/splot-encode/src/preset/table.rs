@@ -201,6 +201,8 @@ preset_table! {
         cfl_filter:            [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Allow zero alpha in one plane of the explicit chroma-from-luma candidate."
         cfl_zero_alpha:        [ true,  true,  true, false, false, false, false, false, false, false, false],
+        "Compete explicit chroma-from-luma zero-alpha variants in RD and rank chroma modes with syntax rate."
+        cfl_rdo:               [false, false, false, false, false, false, false, false, false, false, false],
         "Test multi-hypothesis cross-component prediction on chroma-from-luma leaves."
         mhccp:                 [ true, false, false, false, false, false, false, false, false, false, false],
         "Test the best derived intra prediction when its SATD is lower than the best angular prediction."
