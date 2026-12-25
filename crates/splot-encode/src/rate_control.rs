@@ -520,12 +520,12 @@ impl RateController for Vbr {
         with_offset(self.base, info.qindex_offset, info.bit_depth)
     }
 
-    /// The budget of the frame and the overspend that the drift can still
-    /// hold: VBR does not repay more. Screen content has no limit, because the
-    /// size of its frames hardly depends on the qindex.
+    /// The budget of the frame and the largest overspend that the drift holds:
+    /// VBR never repays more. Screen content has no limit, because the size of
+    /// its frames hardly depends on the qindex.
     fn frame_limit(&self, info: &FramePlanInfo) -> Option<u64> {
-        let left = self.drift_limits.1.saturating_sub(self.drift).max(0) as u64;
-        (!info.is_screen).then(|| left.saturating_add(self.budget(info.display_index)))
+        let overspend = self.drift_limits.1 as u64;
+        (!info.is_screen).then(|| overspend.saturating_add(self.budget(info.display_index)))
     }
 
     fn window_base_qindex(&self) -> Option<u16> {
