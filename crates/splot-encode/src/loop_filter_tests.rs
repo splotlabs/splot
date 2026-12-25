@@ -226,7 +226,7 @@ fn gdf_skips_frames_with_a_lossless_segment() {
         refs: &refs,
     };
     let errors = by_depth!(recon, recon => {
-        crate::encoder_syntax::gdf_errors(&seq, &core, (recon, recon), flags).is_err()
+        crate::encoder_syntax::gdf_errors(&seq, &core, (recon, recon), flags, None, None).is_err()
     });
     assert!(errors);
 }

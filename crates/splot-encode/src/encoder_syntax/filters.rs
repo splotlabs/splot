@@ -779,8 +779,8 @@ impl LrLayout {
 /// holds `ccso_blk` of plane `p` per [`CcsoGrid`] unit in raster order, or is
 /// empty when every unit is off; `gdf` holds the `use_gdf` flags of a frame
 /// that enables GDF (`None` or no flags: every unit is off); `lr_on` lists the
-/// restoring units and their type. The threads of `workers` share the stages
-/// after deblocking, which does not change the result.
+/// restoring units and their type. The threads of `workers`, or without them
+/// this one, filter the frame, with the same result.
 ///
 /// # Errors
 /// Returns [`EncoderSyntaxError::Rule`] when a filter stage rejects its inputs.
@@ -827,6 +827,7 @@ pub struct RestorationSources<'a, T: ReconSample> {
 /// `docs/spec/av2/1.0.0/07-decoding-process.md`) alone on `sources.filtered`,
 /// the CDEF and CCSO output, while taking the § 7.20.2 source samples past
 /// each restoration stripe (and any lossless samples) from `sources.deblocked`.
+/// `workers` is as in [`apply_loop_filters`].
 ///
 /// # Errors
 /// Returns [`EncoderSyntaxError::Unsupported`] when `sources.deblocked` and

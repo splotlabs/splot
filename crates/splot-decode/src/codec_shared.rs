@@ -62,10 +62,10 @@ codec_sample! {
     ///
     /// The methods are compiled in this crate for each sample type. [`ReconSample`] seals the trait.
     pub trait CodecSample {
-        /// Runs the loop filters of the frame `core` (§ 7.2) on the samples of `sink`, on the threads of `workers`.
+        /// Runs the loop filters of the frame `core` (§ 7.2) on the samples of `sink`, on the threads of `workers` or, without them, on this one.
         fn filter_frame(backend: SimdBackend, sink: WienerNsLrReconSink<Self>, core: Arc<FrameHeaderCore>, disable_loopfilters_across_tiles: bool, deblock_quant_deltas: deblock::DeblockQuantDeltas, workers: Option<&WorkerPool>) -> Result<DecodedFrame<Self>> =>
             sink.into_filtered_frame(backend, core, disable_loopfilters_across_tiles, deblock_quant_deltas, None, workers).and_then(frozen_frame);
-        /// Runs only the loop restoration of the frame `core` on the post-CDEF/CCSO samples of `sink`, with the § 7.20.2 rows outside a stripe from `deblocked`, on the threads of `workers`.
+        /// Runs only the loop restoration of the frame `core` on the post-CDEF/CCSO samples of `sink`, with the § 7.20.2 rows outside a stripe from `deblocked`, on the same threads.
         fn restore_frame(backend: SimdBackend, sink: WienerNsLrReconSink<Self>, core: FrameHeaderCore, disable_loopfilters_across_tiles: bool, deblocked: &DecodedFrame<Self>, workers: Option<&WorkerPool>) -> Result<DecodedFrame<Self>> =>
             sink.into_restored_frame(backend, core, disable_loopfilters_across_tiles, deblocked, workers).and_then(frozen_frame);
         /// Adds the GDF error (§ 7.20.5) of each luma sample of one stripe to `output`. `geometry` has the frame width and height, the first row, the height and the stride of the stripe. `cdef` has its samples after CDEF and CCSO with their stride, and `row` gives the source rows outside it.

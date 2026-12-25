@@ -173,32 +173,16 @@ impl GdfFlags<'_> {
 ///
 /// `deblocked` and `cdef` are the chain's frames of the same decisions after
 /// deblocking and after CDEF and CCSO: each 64-row stripe reads the CDEF
-/// output inside the stripe and the deblocked frame outside it. Returns the
-/// row width and the errors.
+/// output inside the stripe and the deblocked frame outside it. The threads of
+/// `workers`, if given, share the stripes. Returns the row width and the errors.
 ///
 /// # Errors
 /// Returns [`EncoderSyntaxError`] when the frames differ in size, the frame
 /// has a lossless segment (whose samples GDF leaves alone), `core` has
-/// `use_bru == 1` (use [`gdf_errors_with_recorder`] with a [`super::FilterRecorder`]
-/// so § 7.20.5 BRU gating is applied), or a GDF stage rejects its inputs.
+/// `use_bru == 1` without a `recorder` for the § 7.20.5 gating of its
+/// superblocks, the recorded modes fail § 7.2 validation, or a GDF stage
+/// rejects its inputs.
 pub fn gdf_errors<T: CodecSample>(
-    seq: &SequenceHeader,
-    core: &FrameHeaderCore,
-    (deblocked, cdef): (&DecodedFrame<T>, &DecodedFrame<T>),
-    gdf: GdfFlags<'_>,
-) -> Result<(usize, Vec<i16>)> {
-    gdf_errors_with_recorder(seq, core, (deblocked, cdef), gdf, None, None)
-}
-
-/// Like [`gdf_errors`], applying § 7.20.5 BRU superblock gating from
-/// `recorder` when `core` has `use_bru == 1`. The threads of `workers` share
-/// the stripes.
-///
-/// # Errors
-/// Returns [`EncoderSyntaxError`] for the same conditions as [`gdf_errors`],
-/// when `core` has `use_bru == 1` without a `recorder`, or when recorded BRU
-/// superblock modes fail § 7.2 validation.
-pub fn gdf_errors_with_recorder<T: CodecSample>(
     seq: &SequenceHeader,
     core: &FrameHeaderCore,
     (deblocked, cdef): (&DecodedFrame<T>, &DecodedFrame<T>),
@@ -287,7 +271,7 @@ pub fn gdf_errors_with_recorder<T: CodecSample>(
         Ok::<(), EncoderSyntaxError>(())
     };
     match workers {
-        Some(workers) => workers.try_map(stripes, filter).map(drop)?,
+        Some(workers) => workers.own_items().try_map(stripes, filter).map(drop)?,
         None => stripes.into_iter().try_for_each(filter)?,
     }
     Ok((width, errors))

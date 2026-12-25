@@ -270,15 +270,19 @@ impl<T: ReconSample> OwnedFilterFrontier<T> {
             self.next += 1;
             OwnedFilterSetup::window_job(&self.setup, stripe, &mut self.rows, &mut self.carry)?.ok_or_else(lr_pipeline_state_error).map(Some)
         };
-        /// Filters every stripe. With more than one thread in `workers`, the stages after deblocking run as jobs of that pool.
-        pub(crate) fn run(mut self, backend: SimdBackend, external_deblocked: Option<ExternalDeblocked<'_, T>>, workers: Option<&WorkerPool>) -> Result<OwnedFilterFinish<T>> => {
-            let workers = workers.filter(|workers| workers.threads().get() > 1);
-            let mut jobs = Vec::new();
-            while let Some(job) = self.advance(backend)? {
-                if workers.is_some() { jobs.push(job); } else { job.run(backend, external_deblocked)?; }
+        /// Filters every stripe, on the threads of `workers` if given: they deblock one after the other and run the later stages side by side.
+        pub(crate) fn run(self, backend: SimdBackend, external_deblocked: Option<ExternalDeblocked<'_, T>>, workers: Option<&WorkerPool>) -> Result<OwnedFilterFinish<T>> => {
+            let stripes = 0..self.stripes();
+            let frontier = Mutex::new(self);
+            let filter = |_| {
+                let job = frontier.lock().advance(backend)?;
+                job.map_or(Ok(()), |job| job.run(backend, external_deblocked))
+            };
+            match workers {
+                Some(workers) => workers.own_items().try_map_range(stripes.len(), filter).map(drop)?,
+                None => stripes.into_iter().try_for_each(filter)?,
             }
-            if let Some(workers) = workers { workers.try_map(jobs, |job| job.run(backend, external_deblocked))?; }
-            self.finish()
+            frontier.into_inner().finish()
         };
         pub(crate) fn finish(self) -> Result<OwnedFilterFinish<T>> => {
             let owner = setup_ref(&self.setup)?;
