@@ -878,10 +878,10 @@ fn cbr_codes_a_frame_again_instead_of_underflowing_a_small_buffer() {
 }
 
 /// The tries of a frame first coded at `first` and coded again while
-/// [`DecoderBuffer::coarser`] asks, where qindex `q` costs `bits(q)`.
+/// [`coarser`] asks, where qindex `q` costs `bits(q)`.
 fn fit(buffer: &DecoderBuffer, first: u16, bits: impl Fn(u16) -> u64) -> Vec<(u16, u64)> {
     let mut tries = vec![(first, bits(first))];
-    while let Some(next) = buffer.coarser(&tries, (0, 0), BitDepth::Eight) {
+    while let Some(next) = coarser(&tries, buffer.room((0, 0)), BitDepth::Eight) {
         assert!(next > tries.last().unwrap().0, "{tries:?} then {next}");
         tries.push((next, bits(next)));
     }
@@ -938,3 +938,53 @@ fn repeats_bank_their_budget() {
 
 #[path = "rate_control_padding_tests.rs"]
 mod padding;
+
+/// The most a frame may take is its budget and what is left of the 32 budgets
+/// of overspend that VBR repays. A frame coded again above its planned qindex
+/// takes the rest of its window with it.
+#[test]
+fn vbr_limits_a_frame_to_what_it_repays() {
+    let mut vbr = Vbr::new(300, (30, 1)).unwrap();
+    let window: Vec<_> = (0..4).map(|i| plan(i, FrameType::Inter, 0)).collect();
+    vbr.plan_window(&window);
+    assert_eq!(vbr.frame_limit(&window[0]), Some(33 * 10_000));
+    let planned = vbr.frame_qp(&window[0]);
+    vbr.update(&stats(0, planned + 40, 21 * 10_000));
+    assert_eq!(vbr.frame_limit(&window[1]), Some(13 * 10_000));
+    assert_eq!(vbr.frame_qp(&window[1]), planned + 40);
+    vbr.update(&stats(1, planned + 40, 90 * 10_000));
+    assert_eq!(vbr.frame_limit(&window[2]), Some(10_000));
+    let screen = FramePlanInfo {
+        is_screen: true,
+        ..window[2]
+    };
+    assert_eq!(vbr.frame_limit(&screen), None);
+}
+
+/// Grain disappears above a quantizer step, so the size of coarse frames says
+/// little about finer ones. VBR codes a frame that costs far more than planned
+/// again, so it spends at most its target and the 32 frame budgets that it
+/// can repay.
+#[test]
+fn vbr_codes_costly_grain_again() {
+    let mut config = Config::new(128, 96);
+    config.preset = Preset::new(9).unwrap();
+    config.rate_control = RateControlMode::Vbr { bitrate_kbps: 40 };
+    config.preset_overrides = tool_overrides(9);
+    config
+        .preset_overrides
+        .push(("bitrate_mini_gop_size".to_owned(), "8".to_owned()));
+    let sizes = config.plane_sizes().unwrap();
+    let stream = encode_config(&config, |config, index| {
+        let planes = core::array::from_fn(|plane| {
+            let samples = 0..(sizes[plane].width() * sizes[plane].height()) as u32;
+            let grain = |i: u32| (i + 7919 * index as u32).wrapping_mul(2_654_435_761) >> 26;
+            samples.map(|i| 100 + grain(i) as u16).collect()
+        });
+        SourceFrame::new(config, index, planes).unwrap()
+    });
+    assert!(stream.recodes > 0);
+    let bits: u64 = stream.stats.iter().map(|frame| frame.bits).sum();
+    assert!(bits <= (FRAMES + 32) * 40_000 / 30, "{bits}");
+    assert_same_samples(&decode(&stream.units.concat()), &stream.expected, "grain");
+}

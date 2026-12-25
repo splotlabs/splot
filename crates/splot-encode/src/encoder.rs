@@ -26,7 +26,8 @@ use crate::loop_filter::frame_sse;
 use crate::preset::{FrameKind, PresetContext, PresetParams, ResolutionClass};
 use crate::progress::Progress;
 use crate::rate_control::{
-    Cbr, ConstantQp, Crf, DecoderBuffer, FramePlanInfo, FrameType, RateController, Vbr, max_qindex,
+    Cbr, ConstantQp, Crf, DecoderBuffer, FramePlanInfo, FrameType, RateController, Vbr, coarser,
+    max_qindex,
 };
 use crate::stats::{FrameStats, psnr};
 use crate::tpl;
@@ -1382,9 +1383,9 @@ impl Encoder {
                             self.state == State::Flushed,
                         );
                     }
-                    let room = self.buffer.as_ref().map(|buffer| buffer.room(later));
+                    let room = self.frame_room(&plan, later);
                     let (qp, mut coded) =
-                        self.fit_buffer((coded_source, plan, qp), coded, later, &bridge_prefix)?;
+                        self.fit_room((coded_source, plan, qp), coded, room, &bridge_prefix)?;
                     let frame = raw_source(plan.display_index)?;
                     let committed = FrameOutcome::Committed(CommittedFrame {
                         frame_type: coded.frame_type,
@@ -1448,24 +1449,31 @@ impl Encoder {
         Ok(None)
     }
 
+    /// The most bits that the frame `plan` may take when `later` hidden and
+    /// shown frames follow in its unit: what fits the [`DecoderBuffer`] and the
+    /// limit of the rate controller. `None` without either.
+    fn frame_room(&self, plan: &GopFrame, later: (u64, u64)) -> Option<u64> {
+        let buffer = self.buffer.as_ref().map(|buffer| buffer.room(later));
+        let limit = plan_info(&self.window, plan)
+            .filter(|_| plan.mlayer == splot_core::types::EmbeddedLayerId::BASE)
+            .and_then(|info| self.rate_control.frame_limit(&info));
+        buffer.into_iter().chain(limit).min()
+    }
+
     /// `coded`, the frame `plan` coded from `source` at `qp`, with its qindex;
-    /// while its unit would underflow the [`DecoderBuffer`] below `MaxQ`, the
-    /// frame coded again at a coarser qindex ([`DecoderBuffer::coarser`]). A
-    /// new coding reruns the frame coder only (mode decision, loop filters
-    /// and entropy coding) with the lookahead motion, TPL and filtered source
-    /// of the first.
-    fn fit_buffer(
+    /// while it takes more than `room` bits below `MaxQ`, the frame coded again
+    /// at a [`coarser`] qindex. A new coding reruns the frame coder only (mode
+    /// decision, loop filters and entropy coding) with the lookahead motion,
+    /// TPL and filtered source of the first.
+    fn fit_room(
         &mut self,
         (source, plan, mut qp): (&SourceFrame, GopFrame, u16),
         mut coded: CodedFrame,
-        later: (u64, u64),
+        room: Option<u64>,
         bridge_prefix: &[u8],
     ) -> Result<(u16, CodedFrame)> {
-        let Some(buffer) = &self.buffer else {
-            return Ok((qp, coded));
-        };
         let mut tries = vec![(qp, coded.temporal_unit.len() as u64 * 8)];
-        while let Some(coarser) = buffer.coarser(&tries, later, self.config.bit_depth) {
+        while let Some(next) = room.and_then(|room| coarser(&tries, room, self.config.bit_depth)) {
             if let Some(capture) = &mut self.trace {
                 let attempt = |plan| FrameAttempt {
                     plan,
@@ -1473,13 +1481,13 @@ impl Encoder {
                     attempt: 0,
                     qindex: u32::from(qp),
                     bits: coded.temporal_unit.len() as u64 * 8,
-                    buffer_room_bits: Some(buffer.room(later)),
+                    buffer_room_bits: room,
                     outcome: FrameOutcome::Recoded,
                 };
                 capture.frame(plan_info(&self.window, &plan).map(attempt), None);
                 self.coder.set_decision_trace(capture.spec());
             }
-            qp = coarser;
+            qp = next;
             self.progress.rewind_frame(self.frames_coded);
             coded =
                 self.coder
