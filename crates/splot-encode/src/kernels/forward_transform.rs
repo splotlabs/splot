@@ -872,15 +872,16 @@ mod avx2 {
     };
 
     fearless_simd::kernel!(
-        /// Packs `N = 2 * M` 16-bit-range vectors once and emits all `N`
-        /// rounded dot products against row-major `weights`.
+        /// Packs `N = 2 * M` 16-bit-range vectors once and writes all `N`
+        /// rounded dot products against row-major `weights` into `out`.
         #[inline]
         pub(super) fn pair_dot_rows<const N: usize, const M: usize>(
             _t: Avx2,
             xs: [__m256i; N],
             weights: &[i32],
-            (offset, bits): (i32, u32),
-            mut emit: impl FnMut(usize, __m256i),
+            offset: i32,
+            bits: u32,
+            out: &mut [__m256i; N],
         ) {
             let mut packed = [xs[0]; M];
             for (slot, pair) in packed.iter_mut().zip(xs.as_chunks::<2>().0) {
@@ -889,12 +890,12 @@ mod avx2 {
             }
             let offset = _mm256_set1_epi32(offset);
             let shift = _mm_cvtsi32_si128(bits as i32);
-            for (k, row) in weights.chunks_exact(M).take(N).enumerate() {
+            for (dst, row) in out.iter_mut().zip(weights.chunks_exact(M)) {
                 let mut sum = _mm256_madd_epi16(packed[0], _mm256_set1_epi32(row[0]));
                 for (&p, &w) in packed[1..].iter().zip(&row[1..]) {
                     sum = _mm256_add_epi32(sum, _mm256_madd_epi16(p, _mm256_set1_epi32(w)));
                 }
-                emit(k, _mm256_sra_epi32(_mm256_add_epi32(sum, offset), shift));
+                *dst = _mm256_sra_epi32(_mm256_add_epi32(sum, offset), shift);
             }
         }
     );
@@ -1050,13 +1051,18 @@ impl<S: Simd> Lanes<S> for i32x8<S> {
         let Some(rows) = weights.get(..N * M) else {
             return false;
         };
+        let mut out = [xs[0].into(); N];
         avx2::pair_dot_rows::<N, M>(
             t,
             xs.map(Into::into),
             rows,
-            (shift.offset, shift.bits),
-            |k, v| emit(k, v.simd_into(simd)),
+            shift.offset,
+            shift.bits,
+            &mut out,
         );
+        for (k, v) in out.into_iter().enumerate() {
+            emit(k, v.simd_into(simd));
+        }
         true
     }
 }
