@@ -338,7 +338,7 @@ preset_table! {
         mvd_tools:             [[false, true, true], [false; 3], [false; 3], [false, true, true], [false, true, true], [false, true, true], [false, true, true],
                                [false; 3], [false; 3], [false; 3], [false; 3]],
         "Interpolation filter search depth. Zero uses the EIGHTTAP filter." [0, 2]
-        interp_filter_search:  [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
+        interp_filter_search:  [    0,     0,     0,     0,     0,     0,     0,     0,     1,     1,     1],
         "Carry symbol probabilities from a reference frame into an inter frame."
         cdf_carry:             [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Average symbol probabilities across tiles. Requires cdf_carry."
@@ -403,7 +403,7 @@ preset_table! {
         refinemv:              [ true,  true,  true,  true,  true,  true,  true,  true, false, false, false],
         "Refine TIP motion vectors. Requires opfl or refinemv."
         tip_refinemv:          [ true,  true,  true,  true,  true,  true,  true,  true, false, false, false],
-        "Warped motion search level. Zero disables warp." [0, 2]
+        "Warped motion search level. Zero disables warp." [0, 3]
         warp:                  [    2,     1,     1,     1,     1,     1,     1,     1,     0,     0,     0],
         "Global motion search level. Zero disables global motion search." [0, 2]
         global_motion:         [    2,     1,     1,     1,     1,     1,     1,     1,     0,     0,     0],
