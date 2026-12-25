@@ -123,7 +123,7 @@ pub struct PresetParams {
     /// the coefficient domain plus their frozen rate) and tries the best `k`.
     /// `1` codes the type whose coefficients cost least in the price of the
     /// first partition pass, without a trial. `2` at p6 and for the inter frames
-    /// of p4 and p5, `1` at p10.
+    /// of p4 and p5, `1` for the key and base frames of p10.
     pub tx_type_model_keep: Levels<u8>,
     /// Residual-guided luma transform-type early exit (`0..=2`): `0` disables
     /// early exit; `1` evaluates `DCT_DCT` first when offered and skips the
@@ -236,7 +236,7 @@ pub struct PresetParams {
     /// holds, so that the last frames of a mini-GOP and the base frame of the
     /// next are coded in parallel. It applies to the constant-quality modes
     /// without temporal layers, open-loop keys, switch frames or repeats. `255` sets
-    /// no limit.
+    /// no limit. `1` at p10, whose wall time counts more than its rate.
     pub reference_layers: u8,
     /// Strength in percent of the block-level temporal model: each
     /// superblock's qindex and lambda move with the importance of its
@@ -715,6 +715,9 @@ pub struct PresetParams {
     /// The explicit CFL candidate may code alpha 0 (`CFL_SIGN_ZERO`) in one
     /// chroma plane when that plane's SATD is lowest there (§ 5.20.7.32).
     pub cfl_zero_alpha: bool,
+    /// Compete explicit CFL zero-alpha variants `(alpha_u, alpha_v)`, `(0, alpha_v)`,
+    /// and `(alpha_u, 0)` in RD and rank chroma modes by SATD plus syntax rate (§ 5.20.5.6, § 5.20.7.32).
+    pub cfl_rdo: bool,
     /// The DIP prediction with the lowest SATD gets one RD trial when it
     /// beats the best angular SATD; off disables `enable_dip`. On at p0.
     pub dip: bool,

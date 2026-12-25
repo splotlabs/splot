@@ -440,6 +440,50 @@ pub(crate) struct EncoderInterTile {
     /// The refinement of the last compound choice, its differences and DRL
     /// indices dropped, until the grid mutates.
     last_refinement: Cell<Option<(RefinementKey, CompoundRefinement)>>,
+    /// The symbols of the last motion, reused until the grid mutates.
+    symbols: Cell<ModeSymbols>,
+    /// The luma SATD of the predictions at [`Self::score_key`].
+    scores: Vec<Option<(ScoreKey, u64)>>,
+}
+
+/// The places of the luma SATDs that a tile keeps.
+const SCORE_BITS: u32 = 10;
+
+/// What the luma prediction of a block reads besides the frame.
+#[derive(Eq, PartialEq)]
+pub(crate) struct ScoreKey {
+    at: (usize, usize, (usize, usize)),
+    refs: (i8, Option<i8>),
+    mvs: [MotionVector; 2],
+    interp: ReconInterpolationFilter,
+    warp_params: [Option<[i32; 6]>; 2],
+    blend: mc::CompoundBlend,
+    optflow_distances: Option<[i32; 2]>,
+    refine: (bool, bool),
+}
+
+impl ScoreKey {
+    /// The one place of the SATD in [`EncoderInterTile::scores`].
+    fn place(&self) -> usize {
+        let (row, col, (width, height)) = self.at;
+        let [first, second] = self.mvs.map(|mv| (mv.row as u64) << 32 ^ mv.col as u64);
+        let at = (row << 32 ^ col << 16 ^ width << 8 ^ height) as u64;
+        let mix = |sum: u64, word: u64| {
+            (sum ^ word)
+                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                .rotate_left(29)
+        };
+        let hash = [first, second, at].into_iter().fold(0, mix);
+        (hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (u64::BITS - SCORE_BITS)) as usize
+    }
+}
+
+/// Mode symbols in coding order with their values.
+#[derive(Default)]
+pub(crate) struct ModeSymbols {
+    /// The compound choice that codes `list`, its differences dropped.
+    of: Option<RefinementKey>,
+    pub(crate) list: Vec<(TileCdfSelector, u8)>,
 }
 
 type RefinementKey = (usize, usize, (usize, usize), EncoderCompoundMotion);
@@ -593,6 +637,8 @@ impl EncoderInterTile {
             stacks: LeafStacks::default(),
             last_mode_ctx: Cell::new(None),
             last_refinement: Cell::new(None),
+            symbols: Cell::default(),
+            scores: Vec::new(),
         };
         tile.compound_pairs = tile.derive_compound_pairs();
         Ok(tile)
@@ -670,6 +716,7 @@ impl EncoderInterTile {
         self.stacks = LeafStacks::default();
         self.last_mode_ctx = Cell::new(None);
         self.last_refinement = Cell::new(None);
+        self.symbols.get_mut().of = None;
     }
 
     /// The neighbour and mode contexts of `block`, derived once until the
@@ -926,6 +973,48 @@ impl EncoderInterTile {
         let key = (frontier.r, frontier.c, block_size4(frontier), motion);
         self.last_resolved = Some((key, resolved));
         Ok(mvs)
+    }
+
+    /// Resolves `motion` at `frontier` for the next [`Self::predict`] and
+    /// returns the key of its luma prediction; `None` for a prediction that
+    /// reads the samples around the block.
+    pub(crate) fn score_key(
+        &mut self,
+        frontier: &DecodeBlockFrontier,
+        motion: EncoderMotion,
+    ) -> Result<Option<ScoreKey>> {
+        self.resolve_mvs(frontier, motion)?;
+        let resolved = self.last_resolved.as_ref();
+        Ok(resolved.and_then(|((r, c, size, _), (refine, placed, _))| {
+            let block = &placed.block;
+            (block.interintra.is_none() && !block.bawp.enabled).then_some(ScoreKey {
+                at: (*r, *c, *size),
+                refs: (block.ref_frame0, block.ref_frame1),
+                mvs: [block.mv, block.mv1],
+                interp: block.interp,
+                warp_params: block.warp_params,
+                blend: block.compound_blend,
+                optflow_distances: block.optflow_distances,
+                refine: *refine,
+            })
+        }))
+    }
+
+    /// The luma SATD kept for `key`, in place of the next [`Self::predict`].
+    pub(crate) fn score(&mut self, key: &ScoreKey) -> Option<u64> {
+        let (known, satd) = self.scores.get(key.place())?.as_ref()?;
+        if known != key {
+            return None;
+        }
+        self.last_resolved = None;
+        Some(*satd)
+    }
+
+    /// Keeps the luma SATD `satd` for `key` in place of the one there.
+    pub(crate) fn keep_score(&mut self, key: ScoreKey, satd: u64) {
+        self.scores.resize_with(1 << SCORE_BITS, || None);
+        let place = key.place();
+        self.scores[place] = Some((key, satd));
     }
 
     fn resolve_placed(

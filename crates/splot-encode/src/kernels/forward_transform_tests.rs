@@ -417,7 +417,7 @@ proptest! {
             dpcm: Some(dpcm),
         };
         let mut out = vec![0; 16];
-        inverse_transform_2d_outer_with(crate::test_simd_backend(), &params, &dequant, &mut out).unwrap();
+        inverse_transform_2d_outer_with(crate::test_simd_backend(), &params, &dequant, &mut out, &mut [7; 1024]).unwrap();
         prop_assert_eq!(out, residual.to_vec());
     }
 }

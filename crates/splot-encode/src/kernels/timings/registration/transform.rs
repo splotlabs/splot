@@ -108,6 +108,7 @@ fn lossless(depth: BitDepth, source: &[u16]) {
                     &inverse,
                     &output.map(|value| value * 8),
                     &mut restored,
+                    &mut [7; 1024],
                 )
                 .unwrap();
                 assert_eq!(restored, input, "{label}, inverse round trip");

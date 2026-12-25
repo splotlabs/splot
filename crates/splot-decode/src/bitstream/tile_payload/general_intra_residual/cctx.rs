@@ -6,7 +6,7 @@
 use splot_core::simd::SimdBackend;
 use splot_recon::{
     BitDepth, CCTX_MTX, CurrentFrameSurface, IntraRectBlockSize, PlaneId, ReconSample,
-    dequantize_cctx_pair_with, inverse_transform_2d_outer_with_scratch_and_backend,
+    dequantize_cctx_pair_with, inverse_transform_2d_outer_with,
 };
 
 use super::reconstruct::{ReconstructBlockSetup, check_dense_len, reconstruct_block_setup_with};
@@ -50,7 +50,7 @@ pub fn cctx_pair_residuals_with(
         )?;
         let mut residuals = [&setups[0], &setups[1]].map(|setup| vec![0; setup.samples]);
         for ((setup, dequant), residual) in setups.iter().zip(dequants).zip(&mut residuals) {
-            inverse_transform_2d_outer_with_scratch_and_backend(
+            inverse_transform_2d_outer_with(
                 backend,
                 &setup.transform()?,
                 dequant,

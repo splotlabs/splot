@@ -510,7 +510,14 @@ impl MotionSearch {
                 let Some((first, row)) = found else {
                     return;
                 };
+                let least = row.iter().copied().min();
+                if least.is_none_or(|sad| u64::from(sad) >= best.0) {
+                    return;
+                }
                 for (x, &sad) in (first..).zip(row) {
+                    if u64::from(sad) >= best.0 {
+                        continue;
+                    }
                     let mv = MotionVector {
                         row: (y * FULL) << level,
                         col: (x * FULL) << level,

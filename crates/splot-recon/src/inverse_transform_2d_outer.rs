@@ -144,31 +144,14 @@ pub(crate) fn inverse_transform_2d_outer(
     dequant: &[i32],
     residual: &mut [i32],
 ) -> Result<()> {
-    inverse_transform_2d_outer_with(crate::test_backend(), params, dequant, residual)
+    let scratch = &mut [7; MAX_ADJ_DIM * MAX_ADJ_DIM];
+    inverse_transform_2d_outer_with(crate::test_backend(), params, dequant, residual, scratch)
 }
 
-/// Applies the AV2 § 7.15.4 outer 2D inverse transform using `backend`.
-#[inline]
-#[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-pub fn inverse_transform_2d_outer_with(
-    backend: SimdBackend,
-    params: &InverseTransform2dOuter,
-    dequant: &[i32],
-    residual: &mut [i32],
-) -> Result<()> {
-    inverse_transform_2d_outer_with_scratch_and_backend(
-        backend,
-        params,
-        dequant,
-        residual,
-        &mut [0i32; MAX_ADJ_DIM * MAX_ADJ_DIM],
-    )
-}
-
-/// `inverse_transform_2d_outer_with` with a caller-supplied 32x32 matrix-transform scratch block, whose contents need not be initialised.
+/// Applies the AV2 § 7.15.4 outer 2D inverse transform using `backend`, over a matrix-transform scratch block, whose contents need not be initialised.
 #[inline(never)]
 #[expect(clippy::missing_errors_doc, reason = "contexts named at return sites")]
-pub fn inverse_transform_2d_outer_with_scratch_and_backend(
+pub fn inverse_transform_2d_outer_with(
     backend: SimdBackend,
     params: &InverseTransform2dOuter,
     dequant: &[i32],

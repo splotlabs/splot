@@ -188,10 +188,10 @@ impl<'a, T: ReconSample> BlockMatch<'a, T> {
         (x, dy): (i32, i32),
         sads: &'s mut [u32],
     ) -> Option<(i32, &'s [u32])> {
-        let inside = |&x: &i32| self.moved((x, dy)).is_some();
-        let end = x + sads.len() as i32;
-        let first = (x..end).find(inside)?;
-        let sads = &mut sads[..(first..end).take_while(inside).count()];
+        let inside = self.reference.columns(self.size.0);
+        let first = x.max(inside.start - self.corner.0);
+        let end = (x + sads.len() as i32).min(inside.end - self.corner.0);
+        let sads = &mut sads[..usize::try_from(end - first).ok()?];
         let (moved, stride) = (self.moved((first, dy))?, self.stride);
         if self.dims == BlockDims::SQUARE_8 {
             let (groups, tail) = sads.as_chunks_mut::<3>();
