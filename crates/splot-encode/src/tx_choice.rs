@@ -278,7 +278,7 @@ pub(crate) fn record_tx_evals(count: usize) {
 pub(crate) fn decode_residual(
     syntax: &mut IntraTileSyntax,
     tx: &TransformBlock,
-    levels: &[i32],
+    (levels, known_eob): (&[i32], Option<usize>),
     (qindex, bit_depth): (u32, BitDepth),
     [residual, dequant]: [&mut Vec<i32>; 2],
 ) -> Result<()> {
@@ -312,9 +312,21 @@ pub(crate) fn decode_residual(
         context: "SIMD backend",
     })?;
     let secondary = syntax.secondary_transform(tx)?;
+    if !tcq || levels.is_empty() {
+        transform_block_residual_with(
+            backend,
+            levels,
+            &params,
+            &transform,
+            secondary.as_ref(),
+            (dequant, transform_scratch),
+            residual,
+        )?;
+        return Ok(());
+    }
     let mut quant_buf = core::mem::take(&mut syntax.residual.quant);
     let res = syntax
-        .decoder_quant_into(tx, levels, None, &mut quant_buf)
+        .decoder_quant_into(tx, levels, known_eob, &mut quant_buf)
         .map_err(TileWriterError::from)
         .and_then(|quant| {
             transform_block_residual_with(
