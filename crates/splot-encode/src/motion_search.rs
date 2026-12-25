@@ -1133,6 +1133,11 @@ impl MotionSearch {
         (bits.0 * self.sad_lambda_q8) >> 16
     }
 
+    /// The cost of one bit in SAD units, in Q8.
+    pub(crate) const fn sad_lambda_q8(&self) -> u64 {
+        self.sad_lambda_q8
+    }
+
     /// Whether `ref_frame` has another size than the frame: its predictions
     /// interpolate at vectors of whole samples too.
     pub(crate) fn scaled(&self, ref_frame: usize) -> bool {

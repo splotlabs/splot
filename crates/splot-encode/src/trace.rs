@@ -273,7 +273,8 @@ pub struct SuperblockSearch {
 pub struct TrialCost {
     /// The estimated rate in units of 1/256 bit.
     pub rate: u64,
-    /// The sum of squared sample errors. With the preset's `psy_rd` it also
+    /// The sum of squared sample errors, or its estimate for
+    /// [`ModeStage::Estimated`]. With the preset's `psy_rd` it also
     /// has the AC energy loss of luma.
     pub distortion: u64,
     /// `distortion * 2^24 + lambda_q16 * rate`, with the multiplier of the
@@ -344,8 +345,8 @@ pub enum PartitionPruning {
     NoneBreakout,
 }
 
-/// A rate-distortion trial of one candidate of a leaf. A candidate that the
-/// search drops before a rate-distortion trial has no event.
+/// A trial of one candidate of a leaf. A candidate that the search drops
+/// before scoring has no event.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub struct ModeTrial {
@@ -353,9 +354,9 @@ pub struct ModeTrial {
     pub block: BlockEvidenceId,
     /// The candidate. The trial decides only its fields for `planes`.
     pub candidate: LeafCandidate,
-    /// Whether the trial coded the Y, U and V planes.
+    /// Whether the trial scored the Y, U and V planes.
     pub planes: [bool; 3],
-    /// How the trial quantized.
+    /// How the trial scored the candidate.
     pub stage: ModeStage,
     /// The cost over `planes`. Compare costs of one stage and plane set only.
     pub cost: TrialCost,
@@ -363,10 +364,16 @@ pub struct ModeTrial {
     pub outcome: Option<ModeOutcome>,
 }
 
-/// How a mode trial quantized its residual.
+/// How a mode trial scored its candidate.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum ModeStage {
+    /// The estimate of the fast mode search, without a transform or entropy
+    /// coding: the SATD of the prediction, or the squared error of an IntraBC
+    /// copy, with approximate mode and vector bits. The SATD is scaled to
+    /// squared error so that `cost` orders the candidates of one comparison
+    /// as the search did.
+    Estimated,
     /// A `DCT_DCT` trial with the deadzone quantizer: an approximate cost.
     Deadzone,
     /// A trial with the preset's transform and quantizer search.
@@ -382,12 +389,13 @@ pub enum ModeOutcome {
     Selected,
     /// Another trial of the comparison cost less.
     Rejected,
-    /// The candidate got a full trial: its deadzone trial ranked inside the
+    /// The candidate advanced to a finer stage: an estimated candidate entered
+    /// a shortlist or deadzone trial, a deadzone trial ranked inside the
     /// preset's `full_trials`, or an IntraBC copy was near a palette or FSC
     /// leaf that won the deadzone trials.
     Advanced,
-    /// The deadzone trial ranked outside the preset's `full_trials`: the
-    /// candidate got no full trial.
+    /// The candidate did not advance to the next stage: it missed the
+    /// shortlist or ranked outside the preset's `full_trials`.
     Pruned,
 }
 
@@ -545,13 +553,15 @@ impl SearchTrace {
         }
     }
 
-    /// Records a trial of `candidate` over `planes` of `leaf`, a deadzone
-    /// trial when `deadzone`, with its cost and `J`.
+    /// Records a trial of `candidate` over `planes` of `leaf` at `stage`, with
+    /// its cost and `J`.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn mode_trial(
         &mut self,
         leaf: &LeafBlock,
         candidate: LeafChoice,
-        (planes, deadzone): (Range<usize>, bool),
+        (planes, stage): (Range<usize>, ModeStage),
         cost: (RdCost, u128),
     ) {
         let block = leaf.block_id(self.tile);
@@ -560,11 +570,7 @@ impl SearchTrace {
                 block,
                 candidate: candidate.into(),
                 planes: [0, 1, 2].map(|plane| planes.contains(&plane)),
-                stage: if deadzone {
-                    ModeStage::Deadzone
-                } else {
-                    ModeStage::Full
-                },
+                stage,
                 cost: TrialCost::new(cost),
                 outcome: None,
             })
@@ -579,6 +585,8 @@ impl SearchTrace {
     /// Sets the outcome of the mode trials stored from `from` on, one per
     /// candidate of a comparison in candidate order: `win` for the candidates
     /// `winners`, `lose` for the others.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn settle(
         &mut self,
         from: usize,
@@ -593,6 +601,30 @@ impl SearchTrace {
         for winner in winners {
             if let Some(DecisionEvent::Mode(trial)) = self.events.get_mut(from + winner) {
                 trial.outcome = Some(win);
+            }
+        }
+    }
+
+    /// Sets the outcome of every mode trial stored from `from` on whose outcome
+    /// is still `None`: `win` when its candidate is in `winners`, `lose`
+    /// otherwise.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn settle_unsettled(
+        &mut self,
+        from: usize,
+        winners: &[LeafCandidate],
+        (win, lose): (ModeOutcome, ModeOutcome),
+    ) {
+        for event in self.events.iter_mut().skip(from) {
+            if let DecisionEvent::Mode(trial) = event
+                && trial.outcome.is_none()
+            {
+                trial.outcome = Some(if winners.contains(&trial.candidate) {
+                    win
+                } else {
+                    lose
+                });
             }
         }
     }
