@@ -33,7 +33,7 @@ use crate::rate_control::FrameType;
 pub(crate) type OpenLoopMotion = BTreeMap<(u64, u64), Arc<FrameMotion>>;
 
 /// The source frames the encoder still holds, by display index.
-pub(crate) type Sources<'a> = &'a dyn Fn(u64) -> Option<&'a SourceFrame>;
+pub(crate) type Sources<'a> = &'a (dyn Fn(u64) -> Option<&'a SourceFrame> + Sync);
 
 /// Side of an analysis block, in downscaled samples.
 pub(crate) const BLOCK: usize = 8;
@@ -363,6 +363,15 @@ impl Lookahead {
                 self.keep(pair, found);
             }
         }
+    }
+
+    /// Maps `items` in input order, on the worker pool when there is one.
+    pub(crate) fn map<T: Send, R: Send>(
+        &self,
+        items: Vec<T>,
+        f: impl Fn(T) -> R + Send + Sync,
+    ) -> Vec<R> {
+        map_pairs(self.pool.as_ref(), items, f)
     }
 
     /// Like [`Self::motion`], reading cached blocks when present and searching

@@ -60,6 +60,7 @@ pub struct CliEncodeRequest {
     pub extended_layer: u8,
     pub atlas: bool,
     pub threads: ThreadCount,
+    pub sections: Option<NonZeroU32>,
     pub tiles: TileLayout,
     pub tile_widths: Vec<u32>,
     pub tile_heights: Vec<u32>,
@@ -325,6 +326,20 @@ impl CliEncodeRequest {
             }
         }
     }
+}
+
+/// The input frames that the default of `--sections` lets wait.
+const DEFAULT_SECTION_BYTES: u64 = 1 << 30;
+
+/// Four sections of `keyint` frames for each thread, or as many as fit in
+/// [`DEFAULT_SECTION_BYTES`] with input frames of `frame_bytes`.
+fn default_sections(threads: usize, keyint: NonZeroU32, frame_bytes: usize) -> NonZeroU32 {
+    let section = (frame_bytes as u64).saturating_mul(keyint.get().into());
+    let fit = (DEFAULT_SECTION_BYTES / section.max(1)).min(4 * threads as u64);
+    u32::try_from(fit)
+        .ok()
+        .and_then(NonZeroU32::new)
+        .unwrap_or(NonZeroU32::MIN)
 }
 
 fn ctx<T, E: std::fmt::Display>(
@@ -652,6 +667,22 @@ pub fn run(
     if !req.sequence_change.is_empty() {
         validate_sequence_changes(req, &config, &header)?;
     }
+    config.sections = match req.sections {
+        Some(sections) => sections,
+        None if req.preset == 0 && !req.low_delay => {
+            let changes = req.sequence_change.iter().map(|&(_, width, height)| {
+                let header = Y4mHeader {
+                    width,
+                    height,
+                    ..header
+                };
+                header.frame_bytes()
+            });
+            let frame_bytes = changes.fold(header.frame_bytes(), usize::max);
+            default_sections(req.threads.resolve().get(), req.keyint, frame_bytes)
+        }
+        None => NonZeroU32::MIN,
+    };
     let requested = req.limit.map_or(u64::MAX, NonZeroU64::get);
     let limit = if req.still { 1 } else { requested };
     let frames = input_file
@@ -859,4 +890,24 @@ pub fn mux_files(
     ctx(crate::mux_streams(&streams, &options), || {
         "failed to mux multistream bitstream".to_owned()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_sections_follow_the_threads_and_the_memory() {
+        let keyint = NonZeroU32::new(120).unwrap();
+        for (threads, frame_bytes, sections) in [
+            (1, 1 << 10, 4),
+            (8, 1 << 10, 32),
+            (8, 640 * 360 * 3 / 2, 25),
+            (8, 1920 * 1080 * 3 / 2, 2),
+            (8, usize::MAX, 1),
+        ] {
+            let found = default_sections(threads, keyint, frame_bytes).get();
+            assert_eq!(found, sections, "{threads} {frame_bytes}");
+        }
+    }
 }

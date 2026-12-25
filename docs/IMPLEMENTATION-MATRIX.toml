@@ -5057,6 +5057,37 @@ fixtures = []
 diagnostics = []
 
 [[feature]]
+id = "ENC-KEY-SECTIONS"
+name = "Key-frame sections in parallel"
+category = "encoder"
+kind = "encoder-tool"
+spec_sections = ["7.20", "7.21"]
+sources = ["https://av2.aomedia.org/v1.0.0/index.html"]
+crate = "splot-encode"
+module = "crates/splot-encode/src/sections.rs"
+change_id = "encoder-key-sections"
+owner = "encoder"
+risk = "medium"
+notes = "Encoder strategy. Config::sections codes that many sections, each from one closed-loop key frame to the next, at the same time on the encoder's WorkerPool. The encoder plans all frames in order, with the plan window, quantizers and filtered sources of the waves of ENC-FRAME-WAVES; at the same time the free workers code the sections that are planned, each with a frame coder of its own. The packets come out in order, so the stream is the stream of one section at a time. Only WarpGate (warp = 2, preset 0) crosses a key frame: a section codes from an estimate of it, and codes again from the first wave in which the exact gate decides otherwise. Streams with bitrate control, film grain, layers, a resize schedule, BRU, bridge frames, open-loop keys or switch frames code one section at a time. splot encode selects 4 sections for each thread at preset 0, within 1 GiB of input frames. Preset 0 on 12 threads of an M2 Max with a key frame every 8 frames (2026-12-25, byte-identical): 6.6x faster on 192 frames of 176x144 at CRF 45. The end of the stream limits the gain, where fewer sections than workers are left."
+
+[feature.status]
+mapped = "done"
+types = "done"
+parse = "not-applicable"
+validate = "not-applicable"
+write = "not-applicable"
+encode = "done"
+decode_check = "done"
+tests = "done"
+avm_diff = "not-applicable"
+perf = "done"
+
+[feature.proof]
+tests = ["crates/splot-encode/tests/sections.rs"]
+fixtures = []
+diagnostics = []
+
+[[feature]]
 id = "ENC-SIMD-KERNELS"
 name = "Encoder SIMD kernels"
 category = "encoder"

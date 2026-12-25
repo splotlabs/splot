@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use core::cell::RefCell;
+use std::sync::Mutex;
 
 use splot_parallel::ThreadCount;
 use splot_recon::{BitDepth, PixelFormat};
@@ -214,9 +214,9 @@ fn neighbours_follow_the_frame_kind() {
         (FrameType::Key, 3, vec![3, 4, 5, 6]),
         (FrameType::Inter, 6, vec![6, 7, 5, 4, 3]),
     ] {
-        let seen = RefCell::new(Vec::new());
+        let seen = Mutex::new(Vec::new());
         let sources = |display: u64| {
-            seen.borrow_mut().push(display);
+            seen.lock().unwrap().push(display);
             noisy.frames.get(usize::try_from(display).ok()?)
         };
         filter_frame(
@@ -228,7 +228,7 @@ fn neighbours_follow_the_frame_kind() {
             [1, 1],
             None,
         );
-        assert_eq!(*seen.borrow(), read, "{kind:?} {display}");
+        assert_eq!(*seen.lock().unwrap(), read, "{kind:?} {display}");
     }
 }
 

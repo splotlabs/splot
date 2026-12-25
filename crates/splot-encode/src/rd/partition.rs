@@ -1401,17 +1401,14 @@ fn candidates<S: PartitionSearch>(
 ) -> Result<Candidates<S::Node>, S::Error> {
     let mut all = coder.partitions(node)?;
     let (w, h) = coder.block_log2(node)?;
-    let halves_long_side = if w > h {
-        Partition::Vert
-    } else {
-        Partition::Horz
-    };
-    all.sort_by_key(|&(partition, _)| match partition {
-        Partition::None => 0,
-        Partition::Split => 1,
-        _ if partition == halves_long_side => 2,
-        _ => 3,
-    });
+    order_candidates(
+        &mut all,
+        if w > h {
+            Partition::Vert
+        } else {
+            Partition::Horz
+        },
+    );
     if !extended {
         all.retain(|(partition, _)| extended_shape(*partition).is_none());
     }
@@ -1442,6 +1439,17 @@ fn candidates<S: PartitionSearch>(
         });
     }
     Ok(all)
+}
+
+/// Puts `NONE` first, then `SPLIT`, then `halves_long_side`. Not generic over
+/// the coder, so the coders share one copy of the sort.
+fn order_candidates<N>(candidates: &mut Candidates<N>, halves_long_side: Partition) {
+    candidates.sort_by_key(|&(partition, _)| match partition {
+        Partition::None => 0,
+        Partition::Split => 1,
+        _ if partition == halves_long_side => 2,
+        _ => 3,
+    });
 }
 
 /// The axis (`0` rows, `1` columns) of an extended shape, and whether it is

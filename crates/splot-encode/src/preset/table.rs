@@ -195,6 +195,8 @@ preset_table! {
                                [   13,    12,    12,     8,     8,     8,     8,     1,     1,     1,     1]]),
         "Number of multiple reference line candidates to test."
         mrl_trials:            [    2,     2,     2,     2,     2,     2,     2,     0,     0,     0,     0],
+        "Number of shortlisted directional modes whose MRL lines are ranked. Values above 2 add mode-rate ranking." [1, 56]
+        mrl_modes:             [    2,     2,     2,     2,     2,     2,     2,     2,     2,     2,     2],
         "Select the chroma-from-luma downsampling filter from the first frame."
         cfl_filter:            [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Allow zero alpha in one plane of the explicit chroma-from-luma candidate."
@@ -451,6 +453,8 @@ preset_table! {
         lr_tools_disable:      [[false; 3]; 11],
         "Maximum number of classes to test in a luma Wiener filter bank." [1, u8::MAX as i32]
         wiener_ns_classes:     [   16,    16,    16,    16,    16,    16,    16,     4,     4,     4,     4],
+        "Test Wiener-NS filter banks of every active reference frame, not only the primary reference."
+        wiener_ns_all_refs:    [false, false, false, false, false, false, false, false, false, false, false],
         "Number of guided detail filter candidates to test." [0, 16]
         gdf_candidates:        [   16,    16,    16,    16,    16,    16,    16,    16,     2,     0,     0],
         "Maximum number of CDEF strength sets to signal in a frame. Zero disables CDEF." [0, 8]

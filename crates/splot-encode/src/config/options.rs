@@ -354,6 +354,7 @@ config_options! {
     preset, Setting, integer(0, Preset::MAX as u64, ""), "Select a speed preset.";
     preset_overrides, PresetOverrides, ValueShape::Overrides, "Apply overrides in order after tune and fast decode.";
     threads, Setting, THREADS, "Set the worker-thread policy.";
+    sections, Setting, integer(1, U32_MAX, "sections"), "Code this many key-frame sections at the same time.", "Holds all their frames in memory.";
     tiles, Setting, ValueShape::Choice(TILE_LAYOUTS), "Set the tile layout for each frame.";
     tile_groups, Setting, integer(1, U32_MAX, "groups per frame"), "Set the number of tile groups.",
         "The encoder limits the number of groups to the number of coded tiles.";

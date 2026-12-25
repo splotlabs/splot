@@ -6,7 +6,12 @@
 //! `GLOBAL_GLOBALMV` leaves over random models are covered by
 //! `random_inter_leaves_decode_to_the_writer_recon`.
 
+use core::num::NonZeroU32;
+use std::collections::BTreeMap;
+
 use super::*;
+use crate::gop::{GopPlanner, GopStep};
+use crate::lookahead::Lookahead;
 use splot_core::headers::frame::{GmType, REFS_PER_FRAME};
 
 /// `ROTZOOM` models of list references 0 and 1 from `seed`: a scale and a
@@ -371,6 +376,38 @@ fn the_quarter_sample_estimator_codes_global_motion_on_any_thread_count() {
             );
         }
     });
+}
+
+/// A second search of a frame with the same weight finds no new pair to search;
+/// another weight searches all pairs again.
+#[test]
+fn a_global_motion_pair_is_searched_once_for_each_weight() {
+    let config = Config::new(192, 112);
+    let mut lookahead = Lookahead::new(&config, config.preset.params(), None);
+    let frames = [0, 1, 2].map(|index| super::warp::zooming_frame(&config, index));
+    let mut planner = GopPlanner::new(NonZeroU32::new(100).unwrap(), 1);
+    let mut plan = Vec::new();
+    for (index, frame) in (0..).zip(&frames) {
+        lookahead.push(frame, index);
+        plan.extend(planner.plan(1).unwrap().into_iter().filter_map(|step| {
+            let GopStep::Code(frame) = step else {
+                return None;
+            };
+            Some(frame)
+        }));
+    }
+    let sources = |display: u64| frames.get(display as usize);
+    let mut searched = BTreeMap::new();
+    let mut search = |weight| {
+        let known = &mut searched;
+        let level = (None, 2, weight);
+        crate::global_motion::estimate(&mut lookahead, &plan, level, &sources, known)
+    };
+    let first = search(90);
+    assert_eq!(first.len(), 3, "{first:?}");
+    assert!(search(90).is_empty());
+    assert_eq!(search(91).len(), 3);
+    assert_eq!(search(90), first);
 }
 
 /// With `global_motion_predict` and no `TIP_FRAME_AS_OUTPUT` frame competition

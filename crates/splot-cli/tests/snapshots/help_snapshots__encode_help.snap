@@ -58,6 +58,8 @@ Options:
           Write a global (`obu_xlayer_id = 31`) `SINGLE_ATLAS` `OBU_ATLAS_SEGMENT` at each random access point. Off by default
       --threads <THREADS>
           Worker-thread policy: `auto` (default), a positive integer, or `0` (alias for auto) [default: auto]
+      --sections <N>
+          Code N key-frame sections, each from one key frame to the next, at the same time: the same output in less time on more threads, for the memory of all their frames. Needs constant QP or CRF without film grain, layers, `--bru` or a resize schedule; other streams code in order. The default is 1; at preset 0 without `--low-delay` it is 4 for each thread, within 1 GiB of input frames, and the encoder takes up to 4 times that memory
       --tiles <COLSxROWS>
           `auto`, or tile columns x rows, each a power of two up to 64. More tiles code faster on more threads and cost some compression. `auto` codes one tile; presets 8 to 10 code two tiles from 259200 luma samples per frame and four from 518400, but not for screen content or lossless coding [default: auto]
       --tile-widths <W1,W2,..>
