@@ -579,6 +579,8 @@ pub struct PresetParams {
     /// MRL candidates of an intra leaf that get an RD trial besides the luma
     /// shortlist, lowest SATD first; `0` disables MRL in the sequence.
     pub mrl_trials: u8,
+    /// Shortlisted directional modes whose MRL lines are ranked (`1..=56`, § 5.20.5.5); above `2` ranks by SATD plus mode rate.
+    pub mrl_modes: u8,
     /// `most_probable_stx_set` values whose three kernels a luma block ranks
     /// by kept energy in a leaf's final trial when its plain levels code
     /// `eob > 1`; the best gets one RD trial. `0` disables intra IST. `4` at
@@ -1334,6 +1336,7 @@ impl PresetParams {
         )?;
         check!(drl_bits)?;
         check!(intrabc_drl)?;
+        check!(mrl_modes)?;
         check!(lossless_inter_tx)?;
         check!(lossless_fsc)?;
         check!(reduced_tx_set)?;
@@ -1729,18 +1732,12 @@ macro_rules! preset_table {
 
         impl PresetParams {
             /// Describes each accepted override field, in table order.
-            pub const FIELD_DESCRIPTORS: &'static [PresetField] = &[
-                $($(
-                    PresetField::new(
-                        stringify!($field),
-                        PresetGroup::$group,
-                        $help,
-                        preset_table!(@range $field $(, $min)?),
-                        |p| &p.$field,
-                        |p, context| p.$field.value_at(context),
-                    ),
-                )*)*
-            ];
+            pub const FIELD_DESCRIPTORS: &'static [PresetField] = &[$($(
+                PresetField::new(
+                    stringify!($field), PresetGroup::$group, $help,
+                    preset_table!(@range $field $(, $min)?), |p| &p.$field, |p, ctx| p.$field.value_at(ctx),
+                ),
+            )*)*];
 
             /// Finds the descriptor for one exact override key.
             #[must_use]
@@ -1889,6 +1886,8 @@ preset_table! {
                                [   13,    12,    12,     8,     8,     8,     8,     1,     1,     1,     1]]),
         "Number of multiple reference line candidates to test."
         mrl_trials:            [    2,     2,     2,     2,     2,     2,     2,     0,     0,     0,     0],
+        "Number of shortlisted directional modes whose MRL lines are ranked. Values above 2 add mode-rate ranking." [1, 56]
+        mrl_modes:             [    2,     2,     2,     2,     2,     2,     2,     2,     2,     2,     2],
         "Select the chroma-from-luma downsampling filter from the first frame."
         cfl_filter:            [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Allow zero alpha in one plane of the explicit chroma-from-luma candidate."

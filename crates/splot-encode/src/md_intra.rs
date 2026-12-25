@@ -113,14 +113,16 @@ impl TrialCoder<'_, '_> {
             shortlist.extend(self.dip_candidate(leaf, angular)?);
         }
         if self.preset.mrl_trials > 0 {
-            let blend = leaf.dimensions()? != (4, 4); // § 7.13.2.7 `not4x4`
-            let mut dir = [IntraModes::DC; MRL_MODES];
+            let (w, h) = leaf.dimensions()?;
+            let blend = (w, h) != (4, 4); // § 7.13.2.7 `not4x4`
+            let dir_limit = usize::from(self.preset.mrl_modes).clamp(1, 56);
+            let mut dir = [IntraModes::DC; 56];
             let mut dir_len = 0;
             for choice in &shortlist {
                 if choice.modes.y_mode.is_directional() {
                     dir[dir_len] = choice.modes;
                     dir_len += 1;
-                    if dir_len == MRL_MODES {
+                    if dir_len == dir_limit {
                         break;
                     }
                 }
@@ -133,7 +135,16 @@ impl TrialCoder<'_, '_> {
             });
             let mut ranked = Vec::with_capacity(dir_len * MRL_LINES.len());
             self.rank(leaf, lines, LUMA, &mut ranked)?;
-            ranked.sort_by_key(|&(satd, _)| satd);
+            if dir_limit > MRL_MODES {
+                let tile = if w.min(h) >= 8 { 8u64 } else { 4u64 };
+                let sad_lambda_q8 = self.lambda.sse_per_bit_q16().isqrt();
+                for (score, modes) in &mut ranked {
+                    let mut sink = RateSink::frozen();
+                    self.syntax.write_intra_modes(leaf, *modes, &mut sink)?;
+                    *score = score.saturating_add(tile * ((sink.bits.0 * sad_lambda_q8) >> 16));
+                }
+            }
+            ranked.sort_by_key(|&(score, _)| score);
             ranked.truncate(usize::from(self.preset.mrl_trials));
             shortlist.extend(
                 ranked

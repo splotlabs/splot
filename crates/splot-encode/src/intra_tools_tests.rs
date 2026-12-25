@@ -214,6 +214,32 @@ fn avm_decodes_mrl_frames_like_splot() {
     assert_avm_decodes(mrl_preset(), "mrl");
 }
 
+/// Preset 9 with expanded rate-aware MRL search across directional modes.
+fn mrl_expanded_preset() -> &'static PresetParams {
+    preset_with(|p| {
+        p.intra_modes = crate::preset::Levels::all(8);
+        p.mrl_trials = 4;
+        p.mrl_modes = 8;
+    })
+}
+
+/// Expanded MRL streams decode to the encoder recon on any thread count.
+#[test]
+fn expanded_mrl_frames_decode_to_the_encoder_recon_on_any_thread_count() {
+    assert_tool_streams(
+        mrl_expanded_preset(),
+        preset_with(|p| p.mrl_trials = 0),
+        |seq| seq.intra.enable_mrls,
+    );
+}
+
+/// AVM decodes the expanded MRL key and inter frames to the encoder recon.
+#[test]
+#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+fn avm_decodes_expanded_mrl_frames_like_splot() {
+    assert_avm_decodes(mrl_expanded_preset(), "mrl-expanded");
+}
+
 /// IST streams decode to the encoder recon on any thread count.
 #[test]
 fn ist_frames_decode_to_the_encoder_recon_on_any_thread_count() {
