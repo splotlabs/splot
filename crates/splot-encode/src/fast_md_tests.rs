@@ -853,7 +853,7 @@ fn single_pass_codes_every_kind_of_inter_candidate() {
         let mut cfg = Config::new(192, 128);
         cfg.preset = Preset::new(preset).unwrap();
         cfg.rate_control = RateControlMode::ConstantQp { qp: 110 };
-        cfg.preset_overrides = ["fast_filter_search=0", "mini_gop_size=4"]
+        cfg.preset_overrides = ["fast_filter_search=0", "mini_gop_size=4", "tpl_pyramid=0"]
             .iter()
             .filter_map(|item| item.split_once('='))
             .map(|(field, value)| (field.to_owned(), value.to_owned()))
