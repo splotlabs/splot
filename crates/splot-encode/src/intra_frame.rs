@@ -2018,7 +2018,11 @@ impl SourceResidualCoder<'_> {
                     .map_err(kernel)?;
                 coeffs = out;
             }
-            let eob = self.levels_into(syntax, tx, (params, forward), coeffs, dequant, out)?;
+            let eob = if tcq_on {
+                self.trellis_into(syntax, tx, (params, forward), coeffs, out)?
+            } else {
+                self.levels_into(syntax, tx, (params, forward), coeffs, dequant, out)?
+            };
             self.fast_zero_cache.set_last_eob(eob);
             self.fast_zero_cache.drop_sparse_inter(
                 syntax,
@@ -2138,8 +2142,32 @@ impl SourceResidualCoder<'_> {
         Ok(RdCost { distortion, rate }.cost(lambda))
     }
 
-    /// Writes the levels of the forward coefficients `coeffs` of `tx` into `out`
-    /// and returns their `eob` when the quantization finds it.
+    /// Writes the TCQ levels of the forward coefficients `coeffs` of `tx` into
+    /// `out` and returns their `eob`.
+    fn trellis_into(
+        &mut self,
+        syntax: &mut IntraTileSyntax,
+        tx: &TransformBlock,
+        (params, forward): (&DequantBlockParams, &ForwardTransform2d),
+        coeffs: &[i32],
+        out: &mut Vec<i32>,
+    ) -> core::result::Result<Option<usize>, TileWriterError> {
+        let mut user_4x4 = [0u8; 16];
+        let block = self.rdoq_block(tx, params, forward, &mut user_4x4)?;
+        let lambda_q8 = self.coeff_lambda_q8(tx)? * TCQ_LAMBDA_PERCENT / 100;
+        self.rdoq_rate = None;
+        out.resize(coeffs.len(), 0);
+        let (rows, trellis) = &mut self.rates;
+        let mut rates = CdfCoeffRates::new(syntax, tx, rows);
+        let eob = tcq(&block, coeffs, (&mut rates, trellis), lambda_q8, out).map_err(kernel)?;
+        if eob == 0 {
+            out.clear();
+        }
+        Ok(Some(eob))
+    }
+
+    /// Writes the scalar or lossless levels of the forward coefficients `coeffs`
+    /// of `tx` into `out` and returns their `eob` when the quantization finds it.
     fn levels_into(
         &mut self,
         syntax: &mut IntraTileSyntax,
@@ -2172,7 +2200,6 @@ impl SourceResidualCoder<'_> {
             dequant.resize(len, 0);
         }
         let dequant = &mut dequant[..len];
-        let use_tcq = syntax.uses_tcq(tx);
         let mut user_4x4 = [0u8; 16];
         let block = self.rdoq_block(tx, params, forward, &mut user_4x4)?;
         let parity = syntax.parity_hiding(tx);
@@ -2188,7 +2215,7 @@ impl SourceResidualCoder<'_> {
         let rounding_q8 = self
             .fast_zero_cache
             .rounding_q8(syntax.leaf_is_inter(), self.qindex);
-        let lambda_q8 = if use_tcq || use_rdoq || parity.is_some() {
+        let lambda_q8 = if use_rdoq || parity.is_some() {
             self.coeff_lambda_q8(tx)?
         } else {
             0
@@ -2198,33 +2225,23 @@ impl SourceResidualCoder<'_> {
             levels.resize(len, 0);
         }
         let dst = &mut levels[..len];
-        let (rows, trellis) = &mut self.rates;
+        let (rows, _) = &mut self.rates;
         self.rdoq_rate = None;
-        let span = if use_tcq || use_rdoq {
+        let span = if use_rdoq {
             let mut rates = CdfCoeffRates::new(syntax, tx, rows);
-            if use_tcq {
-                tcq(
-                    &block,
-                    coeffs,
-                    (&mut rates, trellis),
-                    lambda_q8 * TCQ_LAMBDA_PERCENT / 100,
-                    dst,
-                )
-            } else {
-                rdoq(
-                    kernels(),
-                    &block,
-                    coeffs,
-                    &mut rates,
-                    lambda_q8,
-                    dst,
-                    dequant,
-                )
-                .map(|(eob, rate)| {
-                    self.rdoq_rate = rate.map(|rate| rates.with_dc_sign(rate, dst[0]));
-                    eob
-                })
-            }
+            rdoq(
+                kernels(),
+                &block,
+                coeffs,
+                &mut rates,
+                lambda_q8,
+                dst,
+                dequant,
+            )
+            .map(|(eob, rate)| {
+                self.rdoq_rate = rate.map(|rate| rates.with_dc_sign(rate, dst[0]));
+                eob
+            })
         } else {
             let quantizer = block.quantizer(rounding_q8).map_err(kernel)?;
             kernels().quantize_levels(&quantizer, coeffs, dst)
@@ -2248,7 +2265,7 @@ impl SourceResidualCoder<'_> {
         core::mem::swap(out, levels);
         out.truncate(len);
         let dc_only = span == 1 && out[0] != 0;
-        Ok((use_tcq || use_rdoq || dc_only).then_some(span))
+        Ok((use_rdoq || dc_only).then_some(span))
     }
 
     #[inline]
