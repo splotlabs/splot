@@ -390,16 +390,6 @@ fn abs_diff_u16<S: Simd>(a: u16x16<S>, b: u16x16<S>) -> u16x16<S> {
     }
 }
 
-#[expect(clippy::inline_always, reason = "retain SIMD target features")]
-#[inline(always)]
-fn abs_diff_u16x8<S: Simd>(a: u16x8<S>, b: u16x8<S>) -> u16x8<S> {
-    if cfg!(target_arch = "aarch64") {
-        a.max(b) - a.min(b)
-    } else {
-        (a - b).cast_signed().unsigned_abs()
-    }
-}
-
 /// Lanes that add up to the sum of the absolute differences of `a` and `b`,
 /// samples with at most 10 bits. On arm64 the unsigned form and the addition to
 /// a sum are two instructions, `uabd` and `uadalp`.
@@ -887,7 +877,7 @@ fn sad_row_group8<S: Simd, T: ReconSample>(
         let mut row = 0;
         while row < height {
             let rows = batch.min(height - row);
-            let (mut even, mut odd) = (u16x8::splat(simd, 0), u16x8::splat(simd, 0));
+            let (mut even, mut odd) = (u16x16::splat(simd, 0), u16x16::splat(simd, 0));
             row_groups::<_, 1>(
                 (&src[row * ss..], ss),
                 (&pred[row * ps..], ps),
@@ -896,25 +886,20 @@ fn sad_row_group8<S: Simd, T: ReconSample>(
                 |sr, pr| {
                     for (cx, src4) in sr.as_chunks::<4>().0.iter().enumerate() {
                         let win = &pr[4 * cx..][..11];
-                        even +=
-                            abs_diff_u16x8(load8(simd, win), u16x8::splat(simd, src4[0].to_u16()));
-                        odd += abs_diff_u16x8(
-                            load8(simd, &win[1..]),
-                            u16x8::splat(simd, src4[1].to_u16()),
-                        );
-                        even += abs_diff_u16x8(
-                            load8(simd, &win[2..]),
-                            u16x8::splat(simd, src4[2].to_u16()),
-                        );
-                        odd += abs_diff_u16x8(
-                            load8(simd, &win[3..]),
-                            u16x8::splat(simd, src4[3].to_u16()),
+                        let s02 = u16x8::splat(simd, src4[0].to_u16())
+                            .combine(u16x8::splat(simd, src4[2].to_u16()));
+                        let s13 = u16x8::splat(simd, src4[1].to_u16())
+                            .combine(u16x8::splat(simd, src4[3].to_u16()));
+                        even += abs_diff_u16(load8(simd, win).combine(load8(simd, &win[2..])), s02);
+                        odd += abs_diff_u16(
+                            load8(simd, &win[1..]).combine(load8(simd, &win[3..])),
+                            s13,
                         );
                     }
                 },
             );
             let ((l0, h0), (l1, h1)) = (even.widen(), odd.widen());
-            total += l0.combine(h0) + l1.combine(h1);
+            total += l0 + h0 + l1 + h1;
             row += rows;
         }
         total
