@@ -908,8 +908,8 @@ impl Encoder {
         self.cancel.check().err().unwrap_or(error)
     }
 
-    /// When no base frame of [`Self::coding`] is left, drops its coded frames before the first one left, and returns the number of
-    /// frames it still holds.
+    /// When no base frame of [`Self::coding`] is left, drops its coded frames
+    /// before the first one left, and returns the number of frames it still holds.
     fn release_coded_frames(&mut self) -> Option<usize> {
         let run = self.coding.as_mut()?;
         if run.steps_left().iter().any(GopStep::is_base) {

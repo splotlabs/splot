@@ -1287,9 +1287,9 @@ impl GopPlanner {
 /// The next wave of `steps`. It ends after the next frame that refreshes a slot,
 /// or with `overlap` after the last base frame: the base frame of the next
 /// mini-GOP waits for that one alone, so the frames between the two code beside
-/// it. A show-existing frame does not end a wave: it
-/// changes only the output flag of its slot and the frame counter of the § 7.20
-/// buffer, and coding a frame reads neither.
+/// it. A show-existing frame does not end a wave: it changes only the output
+/// flag of its slot and the frame counter of the § 7.20 buffer, and coding a
+/// frame reads neither.
 pub(crate) fn next_wave(steps: &[GopStep], overlap: bool) -> &[GopStep] {
     let end = if overlap {
         steps.iter().rposition(GopStep::is_base)

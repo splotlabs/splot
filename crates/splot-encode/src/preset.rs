@@ -235,9 +235,9 @@ pub struct PresetParams {
     /// frames under them are coded in display order and refresh no slot. A
     /// limit also lets a frame reference only the frames above it in the pyramid
     /// and plans the mini-GOPs that the lookahead holds, at least two, as one
-    /// run, so that their frames are coded in parallel. It applies to the constant-quality modes
-    /// without temporal layers, open-loop keys, switch frames or repeats. `255` sets
-    /// no limit. `1` at p10, whose wall time counts more than its rate.
+    /// run, so that their frames are coded in parallel. It applies to the
+    /// constant-quality modes without temporal layers, open-loop keys, switch
+    /// frames or repeats. `255` sets no limit. `1` at p10, whose wall time counts more than its rate.
     pub reference_layers: u8,
     /// Strength in percent of the block-level temporal model: each
     /// superblock's qindex and lambda move with the importance of its
