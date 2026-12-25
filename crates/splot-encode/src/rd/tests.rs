@@ -138,7 +138,7 @@ fn lambda_follows_the_sample_domain_step() {
             &params,
             &transform,
             None,
-            &mut dequant,
+            (&mut dequant, &mut [0; 1024]),
             &mut residual,
         )
         .unwrap();

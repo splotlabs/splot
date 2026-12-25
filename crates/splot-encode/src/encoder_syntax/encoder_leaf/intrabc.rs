@@ -92,6 +92,8 @@ impl EncoderInterTile {
             stacks: LeafStacks::default(),
             last_mode_ctx: Cell::new(None),
             last_refinement: Cell::new(None),
+            symbols: Cell::default(),
+            scores: Vec::new(),
         })
     }
 

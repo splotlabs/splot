@@ -146,16 +146,16 @@ impl IntraTileSyntax {
             return Err(NO_WARP_MODES);
         }
         let motion = EncoderMotion::Warp(warp);
-        let mut coded = core::mem::take(&mut self.mode_symbols);
         let tile = &self.inter_ref()?.tile;
-        tile.mode_symbols(&leaf.frontier, motion, &mut coded)
-            .and_then(|()| tile.warp_tail(&leaf.frontier, warp, &mut coded))
+        let coded = tile
+            .mode_symbols(&leaf.frontier, motion)
+            .and_then(|mut coded| {
+                tile.warp_tail(&leaf.frontier, warp, &mut coded.list)?;
+                Ok(coded)
+            })
             .map_err(|_| NO_WARP_MODES)?;
         let coding = tile.mvd_coding(motion).map_err(rule("warp difference"))?;
-        for &(selector, value) in &coded {
-            self.put(symbols, selector, usize::from(value))?;
-        }
-        self.mode_symbols = coded;
+        self.put_mode_elements(symbols, coded)?;
         super::mv::write_mvds(
             (&mut self.cdfs, &mut self.journal),
             coding,
@@ -192,13 +192,15 @@ impl IntraTileSyntax {
     /// decoder's reads.
     fn warp_choice(&mut self, leaf: &LeafBlock, modes: WarpModes) -> Result<EncoderWarpMotion> {
         let motion = self.unchecked_warp_choice(leaf, modes)?;
-        let mut coded = core::mem::take(&mut self.mode_symbols);
         let tile = &self.inter_ref()?.tile;
-        let checked = tile
-            .mode_symbols(&leaf.frontier, EncoderMotion::Warp(motion), &mut coded)
-            .and_then(|()| tile.warp_tail(&leaf.frontier, motion, &mut coded));
-        self.mode_symbols = coded;
-        checked.map(|()| motion).map_err(|_| NO_WARP_MODES)
+        tile.mode_symbols(&leaf.frontier, EncoderMotion::Warp(motion))
+            .and_then(|mut coded| {
+                let checked = tile.warp_tail(&leaf.frontier, motion, &mut coded.list);
+                tile.keep_symbols(coded);
+                checked
+            })
+            .map(|()| motion)
+            .map_err(|_| NO_WARP_MODES)
     }
 
     /// The warp syntax of `modes` with a zero difference.

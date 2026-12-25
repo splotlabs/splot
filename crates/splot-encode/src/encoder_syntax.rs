@@ -983,8 +983,6 @@ pub struct IntraTileSyntax {
     palette_map: Vec<u8>,
     /// The color map of one transform block of the planned palette leaf.
     palette_unit: Vec<u8>,
-    /// The mode symbols of the last inter leaf priced or written, reused.
-    mode_symbols: Vec<(TileCdfSelector, u8)>,
     pub(crate) residual: ResidualScratch,
     /// Skip pixel reconstruction in `Replay` pass when Pass 1 already built
     /// the unfiltered frame and filter recorder.
@@ -1096,7 +1094,6 @@ impl IntraTileSyntax {
             next_lossless_tx_size: false,
             palette_map: Vec::new(),
             palette_unit: Vec::new(),
-            mode_symbols: Vec::new(),
             residual: ResidualScratch::default(),
             skip_pixel_recon: false,
         })
@@ -1193,7 +1190,6 @@ impl IntraTileSyntax {
         self.next_lossless_tx_size = false;
         self.palette_map.clear();
         self.palette_unit.clear();
-        self.mode_symbols.clear();
         Ok(())
     }
 

@@ -109,6 +109,12 @@ impl<T: Copy + Default> Plane<T> {
             .then(|| &self.samples[py * self.stride + px..])
     }
 
+    /// The columns `x` where a block of `w` columns is inside the padded plane.
+    pub(crate) const fn columns(&self, w: usize) -> core::ops::Range<i32> {
+        let pad = self.pad as i32;
+        -pad..self.stride as i32 - pad - w as i32 + 1
+    }
+
     pub(crate) fn samples(&self) -> &[T] {
         &self.samples
     }
