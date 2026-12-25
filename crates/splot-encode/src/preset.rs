@@ -709,6 +709,9 @@ pub struct PresetParams {
     /// The explicit CFL candidate may code alpha 0 (`CFL_SIGN_ZERO`) in one
     /// chroma plane when that plane's SATD is lowest there (§ 5.20.7.32).
     pub cfl_zero_alpha: bool,
+    /// Compete explicit CFL zero-alpha variants `(alpha_u, alpha_v)`, `(0, alpha_v)`,
+    /// and `(alpha_u, 0)` in RD and rank chroma modes by SATD plus syntax rate (§ 5.20.5.6, § 5.20.7.32).
+    pub cfl_rdo: bool,
     /// The DIP prediction with the lowest SATD gets one RD trial when it
     /// beats the best angular SATD; off disables `enable_dip`. On at p0.
     pub dip: bool,

@@ -224,22 +224,59 @@ impl TrialCoder<'_, '_> {
             alpha_u = alpha_u.min((u, alpha));
             alpha_v = alpha_v.min((v, alpha));
         }
-        if self.preset.cfl_zero_alpha {
-            let [_, zero_u, _] = self.plane_satd(leaf, cfl(0, alpha_v.1), 1..2)?;
-            let [_, _, zero_v] = self.plane_satd(leaf, cfl(alpha_u.1, 0), 2..3)?;
-            let gain = |zero: u64, (best, _): (u64, i8)| best.saturating_sub(zero);
-            let (gain_u, gain_v) = (gain(zero_u, alpha_u), gain(zero_v, alpha_v));
-            if gain_u > 0 && gain_u >= gain_v {
-                alpha_u.1 = 0;
-            } else if gain_v > 0 {
-                alpha_v.1 = 0;
+        if self.preset.cfl_rdo {
+            candidates.push(cfl(alpha_u.1, alpha_v.1));
+            if self.preset.cfl_zero_alpha {
+                candidates.push(cfl(0, alpha_v.1));
+                candidates.push(cfl(alpha_u.1, 0));
             }
+        } else {
+            if self.preset.cfl_zero_alpha {
+                let [_, zero_u, _] = self.plane_satd(leaf, cfl(0, alpha_v.1), 1..2)?;
+                let [_, _, zero_v] = self.plane_satd(leaf, cfl(alpha_u.1, 0), 2..3)?;
+                let gain = |zero: u64, (best, _): (u64, i8)| best.saturating_sub(zero);
+                let (gain_u, gain_v) = (gain(zero_u, alpha_u), gain(zero_v, alpha_v));
+                if gain_u > 0 && gain_u >= gain_v {
+                    alpha_u.1 = 0;
+                } else if gain_v > 0 {
+                    alpha_v.1 = 0;
+                }
+            }
+            candidates.push(cfl(alpha_u.1, alpha_v.1));
         }
-        candidates.push(cfl(alpha_u.1, alpha_v.1));
         if self.preset.mhccp && self.syntax.mhccp_allowed(leaf) {
             candidates.extend((0..3).map(|direction| with(ChromaMode::Mhccp { direction })));
         }
         Ok(candidates)
+    }
+
+    /// Ranks chroma `modes` by chroma SATD, adding exact § 5.20.5.6 / § 5.20.7.32
+    /// chroma mode syntax rate when `preset.cfl_rdo` is enabled.
+    fn rank_chroma(
+        &mut self,
+        leaf: &LeafBlock,
+        modes: Vec<IntraModes>,
+        ranked: &mut Vec<(u64, IntraModes)>,
+    ) -> Result<()> {
+        self.rank(leaf, modes, CHROMA, ranked)?;
+        if !self.preset.cfl_rdo {
+            return Ok(());
+        }
+        let (w, h) = leaf.dimensions()?;
+        let (sx, sy) = self.coder.subsampling;
+        let (cw, ch) = ((w >> usize::from(sx)).max(4), (h >> usize::from(sy)).max(4));
+        let tile = if cw.min(ch) >= 8 { 8u64 } else { 4u64 };
+        let chroma_lambda = self
+            .lambda
+            .for_chroma(self.preset.chroma_lambda_pct, sx, sy);
+        let sad_lambda_q8 = chroma_lambda.sse_per_bit_q16().isqrt();
+        for (score, mode) in ranked {
+            let mut sink = RateSink::frozen();
+            self.syntax.write_intra_modes(leaf, *mode, &mut sink)?;
+            let rate_cost = tile.saturating_mul(sink.bits.0.saturating_mul(sad_lambda_q8) >> 16);
+            *score = score.saturating_add(rate_cost);
+        }
+        Ok(())
     }
 
     /// Adds to `candidates` the `V_PRED` and `H_PRED` DPCM luma (`luma`) or
@@ -286,7 +323,7 @@ impl TrialCoder<'_, '_> {
     ) -> Result<LeafChoice> {
         let modes = self.chroma_candidates(leaf, IntraModes::DC)?;
         let mut ranked = Vec::new();
-        self.rank(leaf, modes, CHROMA, &mut ranked)?;
+        self.rank_chroma(leaf, modes, &mut ranked)?;
         let mut candidates = self.shortlist(ranked);
         self.push_dpcm(&mut candidates, LeafChoice::DC, false);
         self.best(leaf, candidates, CHROMA, start)
@@ -419,7 +456,7 @@ impl TrialCoder<'_, '_> {
             let luma = self.save(node, None)?;
             let modes = self.chroma_candidates(leaf, choice.modes)?;
             let mut ranked = Vec::new();
-            self.rank(leaf, modes, CHROMA, &mut ranked)?;
+            self.rank_chroma(leaf, modes, &mut ranked)?;
             let mut chroma: Vec<LeafChoice> = self
                 .shortlist(ranked)
                 .into_iter()
