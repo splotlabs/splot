@@ -252,7 +252,7 @@ pub use inverse_transform_2d::{
 pub use inverse_transform_2d_8bit::{FlatDequant, InverseTransformAdd, InverseTransformAddScratch};
 pub use inverse_transform_2d_outer::{
     DpcmDirection, InverseTransform2dOuter, inverse_transform_2d_outer_adjusted_with,
-    inverse_transform_2d_outer_with, inverse_transform_2d_outer_with_scratch_and_backend,
+    inverse_transform_2d_outer_with,
 };
 pub use loop_restoration::{
     LoopRestorationPlaneBounds, LoopRestorationSource, LoopRestorationSourceBounds,

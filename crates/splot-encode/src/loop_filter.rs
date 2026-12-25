@@ -789,7 +789,11 @@ impl Search<'_> {
             let dampings = (3..=6)
                 .filter(|&d| self.fast_level < 2 && preset.cdef_damping_search && d != derived);
             let skip_trials: &[bool] = match filter.cdef_on_skip_txfm {
-                CdefOnSkipTxfm::Adaptive if self.fast_level < 2 && preset.cdef_on_skip => {
+                CdefOnSkipTxfm::Adaptive
+                    if self.fast_level < 2
+                        && preset.cdef_on_skip
+                        && self.recorder.has_blocks(true) =>
+                {
                     &[false, true]
                 }
                 CdefOnSkipTxfm::Adaptive | CdefOnSkipTxfm::Disabled => &[false],
@@ -1095,7 +1099,8 @@ impl Search<'_> {
 
     /// Evaluates each CDEF `(pri, sec)` candidate on the deblocked frame and
     /// returns per-unit `(luma, chroma)` SSE over the [`Self::cdef_regions`]
-    /// `regions`. `(0, 0)` measures the deblocked frame without a CDEF run.
+    /// `regions`. `(0, 0)` measures the deblocked frame without a CDEF run. The
+    /// candidates share one parsed header, which differs only in the strength set.
     #[inline(never)]
     fn cdef_candidate_sse(
         &self,
@@ -1110,7 +1115,19 @@ impl Search<'_> {
                 .map(|unit| (unit[0], unit[1..].iter().sum()))
                 .collect()
         };
-        let uv_strengths = |(pri, sec)| if has_chroma { (pri, sec) } else { (0, 0) };
+        let header = |set: CdefStrengthSet| {
+            self.header(&FrameFilterParams {
+                cdef_damping: damping,
+                cdef_strengths: cdef_sets(&[set])?,
+                cdef_on_skip: on_skip,
+                ..FrameFilterParams::default()
+            })
+        };
+        let any = CdefStrengthSet {
+            y_pri_strength: 1,
+            ..CdefStrengthSet::default()
+        };
+        let base = header(any)?;
         let keep_single = keep_frame && candidates.len() <= 2;
         let mut results = map_tiles(self.pool, candidates, |(pri, sec)| {
             if (pri, sec) == (0, 0) {
@@ -1122,20 +1139,23 @@ impl Search<'_> {
                 record_worker_trial(self.trial_counts.as_ref(), |c| &c.cdef);
                 record_trial(self.trial_counts.as_ref(), |c| &c.cdef_total);
             }
-            let (uv_pri, uv_sec) = uv_strengths((pri, sec));
+            let (uv_pri, uv_sec) = if has_chroma { (pri, sec) } else { (0, 0) };
             let set = CdefStrengthSet {
                 y_pri_strength: pri,
                 y_sec_strength: sec,
                 uv_pri_strength: uv_pri,
                 uv_sec_strength: uv_sec,
             };
-            let params = FrameFilterParams {
-                cdef_damping: damping,
-                cdef_strengths: cdef_sets(&[set])?,
-                cdef_on_skip: on_skip,
-                ..FrameFilterParams::default()
-            };
-            let core = self.header(&params)?;
+            let mut core = base.clone();
+            if let Some(cdef) = core.cdef_params.as_mut().filter(|c| c.cdef_frame_enable) {
+                cdef.strengths = cdef_sets(&[set])?;
+            }
+            #[cfg(debug_assertions)]
+            {
+                let mut coded = header(set)?;
+                coded.consumed_bits = core.consumed_bits;
+                assert_eq!(core, coded);
+            }
             let choices = (cdef_indices, &[][..], None);
             let (sse, frame) = self.frames.trial(
                 Stage::Deblocked,
@@ -1159,7 +1179,8 @@ impl Search<'_> {
 
     /// The CDEF strength sets and per-unit indices at `damping` that minimize
     /// SSE plus the approximate index rate on the deblocked frame, with CDEF
-    /// on skipped transform blocks when `on_skip`, and their RD cost.
+    /// on skipped transform blocks when `on_skip`, and their RD cost. Without
+    /// `on_skip` no strength changes a frame that codes no block.
     #[inline(never)]
     fn cdef(&self, preset: &PresetParams, on_skip: bool, damping: u8) -> Result<CdefResult> {
         let count = match preset.cdef_pairs {
@@ -1171,7 +1192,7 @@ impl Search<'_> {
         let has_chroma = self.has_chroma();
         let uv_strengths = |(pri, sec)| if has_chroma { (pri, sec) } else { (0, 0) };
         let preset_max = MAX_CDEF_STRENGTH_SETS.min(usize::from(preset.cdef_strengths));
-        let (candidates, tie_chroma, max_sets) = match self.fast_level {
+        let (mut candidates, tie_chroma, max_sets) = match self.fast_level {
             0 | 1 => (cdef_pairs(count), false, preset_max),
             2 if count < CDEF_COARSE.len() => (cdef_pairs(count), true, preset_max.min(2)),
             2 => (CDEF_COARSE.to_vec(), true, preset_max.min(2)),
@@ -1184,6 +1205,9 @@ impl Search<'_> {
                 1,
             ),
         };
+        if !on_skip && !self.recorder.has_blocks(false) {
+            candidates.truncate(1);
+        }
         let single_indices = (self.fast_md > 0 && max_sets == 1 && !on_skip)
             .then(|| self.recorder.single_set_cdef_indices(false));
         let cdef_indices = single_indices.as_deref().unwrap_or(&self.cdef_zeros);
