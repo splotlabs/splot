@@ -3,7 +3,7 @@
 
 //! Fast transform-type and secondary-transform model ranking helpers.
 
-use super::first_pass::coefficient_cost;
+use super::first_pass::{LEVEL_COST, coefficient_cost};
 use super::*;
 use crate::encoder_syntax::{ParityHiding, tx_log2};
 use crate::intra_frame::PrimaryBlock;
@@ -12,45 +12,63 @@ use crate::tx_choice;
 /// The price of a luma type other than `DCT_DCT` in 1/256 bit. Preset 10 gives
 /// the same rate within 0.1% for each value from 0 to 2048 (two clips).
 const TYPE_COST: f32 = 1024.0;
+/// The price of a `DCT_DCT` that is taken without a look at the other types: a
+/// transform keeps the energy, so another type can only save levels, and a block
+/// of ten levels has few to save. At one level the choice is exact.
+const DCT_COST: f32 = TYPE_COST + 10.0 * LEVEL_COST as f32;
 
 impl SourceResidualCoder<'_> {
-    /// The luma type of `types` whose coefficients of `tx` cost least by
-    /// [`coefficient_cost`].
+    /// The luma type of `types` whose coefficients of the started
+    /// block `tx` cost least by [`coefficient_cost`]. The block keeps them.
     pub(crate) fn cheapest_type(
         &mut self,
-        syntax: &mut IntraTileSyntax,
+        syntax: &IntraTileSyntax,
         tx: &TransformBlock,
         types: &[TxType],
     ) -> core::result::Result<TxType, TileWriterError> {
-        #[cfg(test)]
-        tx_choice::record_tx_evals(types.len());
-        let mut scratch = core::mem::take(&mut self.scratch);
-        let [residual, coeffs, _] = &mut scratch;
-        let mut best = (f32::INFINITY, TxType::DctDct);
-        let found = syntax
-            .samples
-            .block_residual(tx, residual)
-            .map_err(TileWriterError::from)
-            .and_then(|()| {
-                let size = tx_log2(tx.tx_size)?;
-                for &tx_type in types {
-                    let tx = TransformBlock { tx_type, ..*tx };
-                    let mut made = None;
-                    let (_, forward) =
-                        self.forward_residual(&tx, syntax, false, residual, coeffs, &mut made)?;
-                    let len = forward.coeff_width() * forward.coeff_height();
-                    let mut cost = coefficient_cost(&coeffs[..len], self.lambda, size)[0];
-                    if tx_type != TxType::DctDct {
-                        cost += TYPE_COST;
-                    }
-                    if cost < best.0 {
-                        best = (cost, tx_type);
-                    }
-                }
-                Ok(())
-            });
-        self.scratch = scratch;
-        found.map(|()| best.1)
+        let mut buffers = self.block.take().unwrap_or_default();
+        let mut spare = core::mem::take(&mut self.scratch[1]);
+        let found = self.cheapest(syntax, tx, types, (&mut buffers.0, &mut spare));
+        self.scratch[1] = spare;
+        self.block = Some(buffers);
+        found
+    }
+
+    fn cheapest(
+        &self,
+        syntax: &IntraTileSyntax,
+        tx: &TransformBlock,
+        types: &[TxType],
+        (block, coeffs): (&mut PrimaryBlock, &mut Vec<i32>),
+    ) -> core::result::Result<TxType, TileWriterError> {
+        let first = types.first().copied().unwrap_or(TxType::DctDct);
+        let mut best = (f32::INFINITY, first);
+        if block.empty {
+            return Ok(first);
+        }
+        let size = tx_log2(tx.tx_size)?;
+        for &tx_type in types {
+            #[cfg(test)]
+            tx_choice::record_tx_evals(1);
+            let tx = TransformBlock { tx_type, ..*tx };
+            let mut made = None;
+            let (_, forward) =
+                self.forward_residual(&tx, syntax, false, &block.residual, coeffs, &mut made)?;
+            let len = forward.coeff_width() * forward.coeff_height();
+            let mut cost = coefficient_cost(&coeffs[..len], self.lambda, size)[0];
+            if tx_type != TxType::DctDct {
+                cost += TYPE_COST;
+            }
+            if cost < best.0 {
+                best = (cost, tx_type);
+                core::mem::swap(&mut block.coeffs, coeffs);
+                (block.kind, block.transform) = (Some((tx_type, false)), made);
+            }
+            if tx_type == TxType::DctDct && cost <= DCT_COST {
+                break;
+            }
+        }
+        Ok(best.1)
     }
 
     /// The offered luma `types` of `tx`: the `keep` with the lowest

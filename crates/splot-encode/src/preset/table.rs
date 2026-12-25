@@ -240,14 +240,14 @@ preset_table! {
         tx_type_depth:         frames([
                                [    8,     3,     3,     3,     3,     3,     2,     1,     1,     1,     2],
                                [    8,     3,     3,     3,     2,     2,     2,     1,     1,     1,     2],
-                               [    8,     3,     3,     3,     2,     2,     2,     1,     1,     1,     1],
-                               [    8,     3,     3,     3,     2,     2,     2,     1,     1,     1,     1]]),
+                               [    8,     3,     3,     3,     2,     2,     2,     1,     1,     1,     2],
+                               [    8,     3,     3,     3,     2,     2,     2,     1,     1,     1,     2]]),
         "Number of ranked luma transform types to test exactly. Zero tests all offered types. One codes the cheapest type without a test."
         tx_type_model_keep:    frames([
                                [    0,     0,     0,     0,     0,     0,     2,     0,     0,     0,     1],
                                [    0,     0,     0,     0,     2,     2,     2,     0,     0,     0,     1],
-                               [    0,     0,     0,     0,     2,     2,     2,     0,     0,     0,     0],
-                               [    0,     0,     0,     0,     2,     2,     2,     0,     0,     0,     0]]),
+                               [    0,     0,     0,     0,     2,     2,     2,     0,     0,     0,     1],
+                               [    0,     0,     0,     0,     2,     2,     2,     0,     0,     0,     1]]),
         "Skip remaining luma transform types when DCT_DCT yields eob == 0 (1) or eob <= 1 (2). Zero disables early exit." [0, 2]
         tx_eob_skip:           [    0,     0,     0,     0,     0,     0,     0,     2,     2,     2,     2],
         "Code enable_chroma_dctonly: every chroma block uses DCT_DCT."
