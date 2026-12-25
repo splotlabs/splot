@@ -732,8 +732,8 @@ fn choose_leaf_candidates(
 }
 
 /// Fast inter leaf selection by SATD and mode bits: skip mode, single
-/// references, TIP, compounds and the best type of the best compound, and intra
-/// modes when the inter SATD is high.
+/// references, TIP, compounds, optical flow and the best type of the best
+/// compound, and intra modes when the inter SATD is high.
 /// Screen content takes neither the second skip-mode index nor compounds: at
 /// preset 10 they cost it 0.6% and 0.4%.
 #[allow(clippy::too_many_arguments, reason = "borrows the state in parts")]
@@ -1150,6 +1150,20 @@ fn choose_inter_leaf(
                     ..base_comp
                 };
                 try_comp(comp, 6, vectors)?;
+            }
+        }
+        if coder.opfl_refine_type == crate::gop::REFINE_SWITCHABLE
+            && let Some((_, dist, bits, vectors, comp)) = best_comp
+            && dist > area
+            && best.is_some_and(|(_, d, ..)| dist <= d.saturating_mul(5) / 4)
+        {
+            let pred = InterPrediction::Compound(CompoundModes {
+                optflow: true,
+                ..comp
+            });
+            if let Some(satd) = luma_prediction_satd(syntax, leaf, pred)? {
+                let choice = LeafChoice::inter(pred);
+                consider(&mut best, satd, bits + 1, vectors, choice);
             }
         }
         if inputs.preset.compound_types > 0

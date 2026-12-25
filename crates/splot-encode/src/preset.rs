@@ -763,7 +763,7 @@ pub struct PresetParams {
     /// Optical-flow refinement (`enable_opfl_refine = REFINE_AUTO`): inter
     /// frames with a past and a future reference code `REFINE_SWITCHABLE`,
     /// so compound blocks may code `use_optflow`; others code
-    /// `REFINE_NONE`. On at p0-p7.
+    /// `REFINE_NONE`. On at p0-p8.
     pub opfl: bool,
     /// With `opfl`, inter frames code `opfl_refine_type = REFINE_ALL`
     /// instead of `REFINE_SWITCHABLE`: every compound block that allows it
@@ -785,8 +785,7 @@ pub struct PresetParams {
     /// TIP refinement (`enable_tip_refinemv`): with `tip` and `opfl` or
     /// `refinemv`, TIP blocks and TIP output frames refine their projected
     /// vectors, and frames with a past and a future reference code no TIP
-    /// weight; the `tip = 2` weight search is skipped. On at p0-p7, as
-    /// `opfl`.
+    /// weight; the `tip = 2` weight search is skipped. On at p0-p7.
     pub tip_refinemv: bool,
     /// Warped motion (`seq_enabled_motion_modes` `LOCALWARP`, `DELTAWARP`,
     /// `EXTENDWARP`), `0..=2`: inter frames code `allow_warpmv_mode`, at `1`
@@ -2081,7 +2080,7 @@ preset_table! {
         "Choose TIP hole fill per frame by luma SSE (ref) or RD cost (output). Requires tip."
         tip_hole_fill_choose:  [false, false, false, false, false, false, false, false, false, false, false],
         "Enable optical flow refinement of compound predictions."
-        opfl:                  [ true,  true,  true,  true,  true,  true,  true,  true, false, false, false],
+        opfl:                  [ true,  true,  true,  true,  true,  true,  true,  true,  true, false, false],
         "Refine all eligible compound predictions. Requires opfl."
         opfl_refine_all:       [ true, false, false, false, false, false, false, false, false, false, false],
         "Choose per-frame optical flow refinement type (none, switchable, or all)."
