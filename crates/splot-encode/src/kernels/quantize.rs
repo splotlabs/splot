@@ -497,11 +497,17 @@ fn quantize_chunks<
                 return add_error(c);
             }
             let sign = c >> 31;
-            let (level, dq_raw) = magnitudes::<_, DEQUANT, SHIFT>(&shared, steps, a);
+            let level = magnitudes::<_, SHIFT>(&shared, steps, a);
             nonzero += level.min(1);
             ((level ^ sign) - sign).store_array(l);
             if let Some(d) = d {
-                let dq = dq_raw.min(limit - sign);
+                let p = level * steps.q2 + 4;
+                let dq = (if SHIFT > 0 {
+                    p >> SHIFT
+                } else {
+                    p >> shared.shift
+                })
+                .min(limit - sign);
                 let dq = (dq ^ sign) - sign;
                 dq.store_array(d);
                 add_error(c - dq);
@@ -511,33 +517,22 @@ fn quantize_chunks<
     let (c_chunks, c_tail) = coeffs.as_chunks();
     let (l_chunks, l_tail) = levels.as_chunks_mut();
     let (d_chunks, d_tail) = dequant.as_chunks_mut();
-    let tail_steps = if WEIGHTED {
-        steps_at(c_chunks.len())
-    } else if let Some((c0, c_rest)) = c_chunks.split_first() {
-        let mut l_iter = l_chunks.iter_mut();
-        let mut d_iter = d_chunks.iter_mut();
-        let dc_steps = rest.with_first(StepLanes::splat(simd, quantizer.dc, rounding));
-        if let Some(l0) = l_iter.next() {
-            quantize(&dc_steps, c0, l0, DEQUANT.then(|| d_iter.next()).flatten());
+    let mut steps = rest.with_first(StepLanes::splat(simd, quantizer.dc, rounding));
+    for (i, (c, l)) in c_chunks.iter().zip(l_chunks).enumerate() {
+        if WEIGHTED {
+            steps = steps_at(i);
         }
-        for (c, l) in c_rest.iter().zip(l_iter) {
-            quantize(&rest, c, l, DEQUANT.then(|| d_iter.next()).flatten());
-        }
-        rest
-    } else {
-        rest.with_first(StepLanes::splat(simd, quantizer.dc, rounding))
-    };
-    if WEIGHTED {
-        for (i, (c, l)) in c_chunks.iter().zip(l_chunks).enumerate() {
-            let steps = steps_at(i);
-            quantize(&steps, c, l, DEQUANT.then(|| &mut d_chunks[i]));
-        }
+        quantize(&steps, c, l, DEQUANT.then(|| &mut d_chunks[i]));
+        steps = rest;
     }
     let n = c_tail.len();
     if n > 0 {
+        if WEIGHTED {
+            steps = steps_at(c_chunks.len());
+        }
         let (mut c, mut l, mut d) = ([0; LANES], [0; LANES], [0; LANES]);
         c[..n].copy_from_slice(c_tail);
-        quantize(&tail_steps, &c, &mut l, Some(&mut d));
+        quantize(&steps, &c, &mut l, Some(&mut d));
         l_tail.copy_from_slice(&l[..n]);
         d_tail.copy_from_slice(&d[..d_tail.len()]);
     }
@@ -547,19 +542,18 @@ fn quantize_chunks<
     )
 }
 
-/// The level magnitudes (and raw positive reconstructions when `DEQUANT`) of
-/// values with magnitudes `a <= limit`.
+/// The level magnitudes of values with the magnitudes `a <= limit`.
 ///
 /// One level more adds `q2` to the product, so one multiplication gives the
 /// reconstructions of three levels. The estimate is not above the largest level
 /// whose reconstruction fits `a`, and at most one below it. At the largest level
 /// the next reconstruction is the same, so no value rounds up from it.
 #[inline]
-fn magnitudes<S: Simd, const DEQUANT: bool, const SHIFT: u32>(
+fn magnitudes<S: Simd, const SHIFT: u32>(
     shared: &Shared<S>,
     steps: &StepLanes<S>,
     a: i32x8<S>,
-) -> (i32x8<S>, i32x8<S>) {
+) -> i32x8<S> {
     let shift = |v: i32x8<S>| {
         if SHIFT > 0 {
             v >> SHIFT
@@ -572,27 +566,13 @@ fn magnitudes<S: Simd, const DEQUANT: bool, const SHIFT: u32>(
     let p1 = p0 + steps.q2;
     let p2 = p1 + steps.q2;
     let r0 = shift(p0);
-    let raw1 = shift(p1);
-    let raw2 = shift(p2);
-    let r1 = raw1.min(shared.limit);
-    let r2 = raw2.min(shared.limit);
+    let r1 = shift(p1).min(shared.limit);
+    let r2 = shift(p2).min(shared.limit);
     let stay = r1.simd_gt(a);
     let (r, next) = (stay.select(r0, r1), stay.select(r1, r2));
-    let raw_level = estimate + 1 + stay.to_vector();
+    let level = (estimate + 1 + stay.to_vector()).min(steps.max_level);
     let up = ((a - r) << 8).simd_gt((next - r) * shared.threshold);
-    let level = raw_level.min(steps.max_level) - up.to_vector();
-    let dq = if DEQUANT {
-        let fast = up.select(stay.select(raw1, raw2), stay.select(r0, raw1));
-        let clamped = raw_level.simd_gt(steps.max_level);
-        if clamped.any_true() {
-            clamped.select(shift(level * steps.q2 + 4), fast)
-        } else {
-            fast
-        }
-    } else {
-        r0
-    };
-    (level, dq)
+    level - up.to_vector()
 }
 
 #[cfg(test)]
