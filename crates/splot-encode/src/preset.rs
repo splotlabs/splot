@@ -191,6 +191,8 @@ pub struct PresetParams {
     /// when `motion_range <= 16` and uses 4-cardinal plus 1 winning diagonal
     /// sub-pel refinement; `2` omits coarse pyramids unconditionally and runs
     /// bounded 3-step small-diamond full-pel plus 4-cardinal half-pel search;
+    /// in the single pass from `fast_md` 2, `1` and `2` alike add the diagonals
+    /// beside the winning direction;
     /// `3` runs a 1-step full-pel cross around the best seed and at most 2
     /// half-pel probes along the winning gradient axis.
     pub fast_me: Levels<u8>,
@@ -231,11 +233,11 @@ pub struct PresetParams {
     pub lookahead_frames: u8,
     /// The pyramid layers below the base that later frames may reference; the
     /// frames under them are coded in display order and refresh no slot. A
-    /// limit also plans two mini-GOPs as one run, which the lookahead then
-    /// holds, so that the last frames of a mini-GOP and the base frame of the
-    /// next are coded in parallel. It applies to the constant-quality modes
-    /// without temporal layers, open-loop keys, switch frames or repeats. `255` sets
-    /// no limit.
+    /// limit also lets a frame reference only the frames above it in the pyramid
+    /// and plans the mini-GOPs that the lookahead holds, at least two, as one
+    /// run, so that their frames are coded in parallel. It applies to the
+    /// constant-quality modes without temporal layers, open-loop keys, switch
+    /// frames or repeats. `255` sets no limit.
     pub reference_layers: u8,
     /// Strength in percent of the block-level temporal model: each
     /// superblock's qindex and lambda move with the importance of its
@@ -446,7 +448,11 @@ pub struct PresetParams {
     /// `SWITCHABLE` frames whose winning inter leaf takes the filter with
     /// the lowest luma prediction SATD plus `interp_filter` rate at its final
     /// vectors; `2` also keeps a filter other than the winner's only when a
-    /// trial confirms it.
+    /// trial confirms it. From `fast_md` 2, `1` and `2` alike give the
+    /// best candidate of camera content the filter with the lowest SATD plus
+    /// rate, except with BAWP, optical flow or a mask, and at `fast_me` 3,
+    /// whose estimates do not tell the filters apart. The shortlist of
+    /// `fast_md` 1 has no search: there it gains nothing.
     pub interp_filter_search: u8,
     /// Sequence MVD tools `[enable_adaptive_mvd, enable_mvd_sign_derive,
     /// enable_flex_mvres]`: a `NEWMV` also tries adaptive-MVD steps and
@@ -579,6 +585,10 @@ pub struct PresetParams {
     /// The CDEF search also tries every `CdefDamping` `3..=6`, not only the
     /// one derived from the qindex, and keeps the lowest RD cost.
     pub cdef_damping_search: bool,
+    /// Refine greedy CDEF strength sets with coordinate descent, majority-first
+    /// set-0 ordering (§ 5.20.10.1 `cdef_index0`), and exact § 5.18.7.10 header
+    /// bit pricing.
+    pub cdef_refine: bool,
     /// `CdefOnSkipTxfm` (§ 5.4.10): `0` `CDEF_ON_SKIP_TXFM_ADAPTIVE`, where
     /// [`Self::cdef_on_skip`] chooses per frame; `1` `ALWAYS_ON`, where CDEF
     /// filters skipped transform blocks and `cdef_on_skip` has no effect; `2`
@@ -664,6 +674,9 @@ pub struct PresetParams {
     /// default. With `integer_mv` on, `allow_screen_content_tools` stays set
     /// even when palette search is off (§ 5.18.3.3).
     pub palette: bool,
+    /// Try all palette sizes `2..=8` up to 128 distinct luma values and add
+    /// neighbor `PaletteCache`-snapped candidates (§ 5.20.8.1) in RD.
+    pub palette_rdo: bool,
     /// Key and `intra_only` frames code `allow_intrabc`, and each leaf of
     /// at most 64x64 (other than 64x64) gets an RD trial of the closest
     /// earlier copy of its luma that the block hashes find. Off in every
@@ -719,6 +732,9 @@ pub struct PresetParams {
     /// DIP predictions by SATD that get an RD trial: `1` gives the best one
     /// a trial when it beats the best angular SATD; more drop that gate.
     pub dip_trials: u8,
+    /// Rank luma base, angle-delta, and DIP shortlist candidates by SATD plus
+    /// exact mode syntax rate (§ 5.20.5.5, § 5.20.7.9).
+    pub intra_rate_rank: bool,
     /// Leaves wider or taller than 64 also try inter, skip-mode and compound
     /// predictions; off, they code intra only.
     pub large_inter: bool,
@@ -817,11 +833,11 @@ pub struct PresetParams {
     /// weight; the `tip = 2` weight search is skipped. On at p0-p7.
     pub tip_refinemv: bool,
     /// Warped motion (`seq_enabled_motion_modes` `LOCALWARP`, `DELTAWARP`,
-    /// `EXTENDWARP`), `0..=2`: inter frames code `allow_warpmv_mode`, at `1`
-    /// with `global_motion` where the content turns or zooms, at `2` in a
-    /// layer that picks warp. A leaf gives this many warp models of its best
-    /// translational reference an RD trial when their luma SATD plus rate
-    /// beats its `NEWMV`. `2` at p0, `1` at p1-p7, `0` from p8.
+    /// `EXTENDWARP`), `0..=3`: inter frames code `allow_warpmv_mode`, at `1`
+    /// with `global_motion` where content turns/zooms, at `2..=3` by layer
+    /// gate. Each leaf trials up to `warp.min(2)` models beating its `NEWMV`;
+    /// `3` adds multi-step and high-precision `DELTAWARP` (§ 5.20.7.7).
+    /// `2` at p0, `1` at p1-p7, `0` from p8.
     pub warp: u8,
     /// Global motion (`enable_global_motion`), `0..=2`: inter frames code
     /// `use_global_motion` with the models the lookahead estimates; `2`
@@ -856,8 +872,7 @@ pub struct PresetParams {
     /// cheapest single-reference `NEWMV` of a leaf adds its best BAWP scale by
     /// luma SATD to the RD trials. The single pass from `fast_md` 2 ranks the
     /// implicit scale on the best candidate of a leaf in a base frame, if that
-    /// has one reference and a large luma SATD: other leaves gain less than the
-    /// second prediction costs. On in every row, off at p8-p10 with screen
+    /// has one reference. On in every row, off at p8-p10 with screen
     /// tools.
     pub bawp: bool,
     /// BAWP variants past the luma-ranked scale of the cheapest `NEWMV`,

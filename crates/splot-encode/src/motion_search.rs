@@ -896,8 +896,9 @@ impl MotionSearch {
     }
 
     /// Fast motion search for `fast_md >= 2`: integer diamond followed by
-    /// Bilinear+SAD half-pel probing along the winning gradient axis, returning
-    /// `(mv, best_sad_with_rate)`. Skips subpel refinement if `fullpel_cost`
+    /// Bilinear+SAD subpel probing, returning `(mv, best_sad_with_rate)`: the
+    /// four directions and the two positions beside the winning one, or at
+    /// `fast_me` 3 half samples along the winning gradient axis. Skips subpel refinement if `fullpel_cost`
     /// already exceeds `cutoff_cost` by more than 25%.
     pub(crate) fn search_fast_sad_cost(
         &self,
@@ -1010,6 +1011,22 @@ impl MotionSearch {
                     }
                 }
             }
+            if self.fast_me < 3 && mv != center {
+                let beside = |d: i32| {
+                    let (row, col) = if mv.row == center.row {
+                        (mv.row + d, mv.col)
+                    } else {
+                        (mv.row, mv.col + d)
+                    };
+                    MotionVector { row, col }
+                };
+                for candidate in [beside(-step), beside(step)] {
+                    let cost = self.subpel_sad_cost(syntax, ref_frame, block, candidate, pred)?;
+                    if cost < best_cost {
+                        (best_cost, mv) = (cost, candidate);
+                    }
+                }
+            }
             if depth == 0 && step >= 2 {
                 step /= 2;
             }
@@ -1114,6 +1131,14 @@ impl MotionSearch {
     /// The cost of `bits` in SAD units.
     pub(crate) fn bits_cost(&self, bits: Bits) -> u64 {
         (bits.0 * self.sad_lambda_q8) >> 16
+    }
+
+    /// Whether `ref_frame` has another size than the frame: its predictions
+    /// interpolate at vectors of whole samples too.
+    pub(crate) fn scaled(&self, ref_frame: usize) -> bool {
+        by_depth!(&self.planes, planes => {
+            planes.references.get(ref_frame).is_some_and(planes::Pyramid::scaled)
+        })
     }
 
     /// Direct whole-pel luma SATD from `ref_frame`'s full plane without
@@ -1817,6 +1842,63 @@ mod tests {
         }
     }
 
+    /// A texture that moves by half a sample in both directions: one step along
+    /// an axis finds the first half, the position beside it the second.
+    #[test]
+    fn single_pass_search_finds_a_diagonal_half_sample() {
+        use crate::gop::{frame_tools, plan};
+        use crate::headers::FrameFilterParams;
+        use crate::intra_frame::IntraFrameCoder;
+        use crate::preset::PRESETS;
+        use crate::tile_writer::KeyFrameTileWriter;
+
+        let mut config = crate::Config::new(64, 64);
+        config.rate_control = crate::RateControlMode::ConstantQp { qp: 20 };
+        let [first, moved] = [0.0, 0.5].map(|shift: f64| {
+            let sizes = config.plane_sizes().unwrap();
+            let planes = core::array::from_fn(|plane| {
+                let width = sizes[plane].width();
+                let sample = |i: usize| {
+                    let (x, y) = ((i % width) as f64 + shift, (i / width) as f64 + shift);
+                    (128.0 + 50.0 * (x / 3.0).sin() + 50.0 * (y / 4.0).sin()) as u16
+                };
+                (0..width * sizes[plane].height()).map(sample).collect()
+            });
+            crate::SourceFrame::new(&config, 0, planes).unwrap()
+        });
+        let mut coder = IntraFrameCoder::with_preset(&config, &PRESETS[8]).unwrap();
+        coder
+            .encode_frame(&first, &plan(0, config.keyint), 20)
+            .unwrap();
+        let references = &coder.state.references;
+        let context = PresetContext::default();
+        let tools = frame_tools((&PRESETS[8], context), &coder.tiles, 20);
+        let filters = FrameFilterParams::default();
+        let core = plan(1, config.keyint)
+            .header(&coder.sequence, references, 20, &filters, tools)
+            .unwrap();
+        let writer = KeyFrameTileWriter::new(&coder.sequence, &core, references, 0).unwrap();
+        let syntax = writer.syntax();
+        let source = Source::for_tile(&moved, config.chroma, syntax);
+        let lambda = Lambda::from_qindex(20, config.bit_depth).unwrap();
+        let preset = (&PRESETS[8], context);
+        let search = MotionSearch::new(syntax, &source, preset, lambda, Vec::new())
+            .unwrap()
+            .unwrap();
+        let (zero, block) = (MotionVector::default(), (16, 16, 16, 16));
+        let (found, _) = search
+            .search_fast_sad_cost(syntax, 0, block, &[zero], zero, u64::MAX)
+            .unwrap();
+        let half = FULL / 2;
+        assert_eq!(
+            found,
+            MotionVector {
+                row: half,
+                col: half
+            }
+        );
+    }
+
     /// The bytes of 8-bit video give the search the same vectors and costs as
     /// the same samples in words, for the search limits of every preset, with
     /// references of the size of the frame and of a larger one. The SAD at a
@@ -1882,6 +1964,7 @@ mod tests {
                 let words = search(word_syntax, &word_source, &word_references);
                 assert!(matches!(bytes.planes, ByDepth::Eight(_)));
                 assert!(matches!(words.planes, ByDepth::Ten(_)));
+                assert_eq!([bytes.scaled(0), words.scaled(1)], [size != SIZE; 2]);
                 let expected = answers(&words, word_syntax, size);
                 for (found, expected) in answers(&bytes, syntax, size).iter().zip(&expected) {
                     assert_eq!(found, expected, "preset {index}, size {size:?}");

@@ -4,7 +4,9 @@
 //! Unit, determinism, loop-filter skip, empty-level, and decoder-oracle tests
 //! for `PresetParams::fast_md`.
 
-use crate::encoder_syntax::{CompoundMode, InterPrediction};
+use splot_recon::InterpolationFilter;
+
+use crate::encoder_syntax::{CompoundMode, InterMode, InterPrediction};
 use crate::lookahead::Lookahead;
 use crate::preset::PresetContext;
 use crate::rd::{Bits, Lambda, RdCost};
@@ -740,7 +742,8 @@ fn refined_leaves_decode_alike_on_any_thread_count() {
 
 /// Frame 2 covers the left half of the texture that moves in frame 4, so only
 /// a new vector into the second past reference of frame 4, frame 0, predicts
-/// that half. The control covers it in frames 0 and 1 too.
+/// that half. The control covers it in frames 0 and 1 too. The frames have one
+/// filter: a choice of filters helps the control, which has no match.
 #[test]
 fn fast_md_level2_base_frame_searches_its_second_past_reference() {
     let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 4, false);
@@ -749,6 +752,7 @@ fn fast_md_level2_base_frame_searches_its_second_past_reference() {
         ("bitrate_mini_gop_size".into(), "2".into()),
         ("mini_gop_size".into(), "2".into()),
         ("fast_me".into(), "1".into()),
+        ("interp_filter_search".into(), "0".into()),
     ]);
     let texture = |pts, shift, scene| crate::lookahead::tests::frame(&cfg, pts, shift, scene);
     let covered = |pts| {
@@ -791,14 +795,14 @@ fn fast_md_level2_base_frame_searches_its_second_past_reference() {
 }
 
 /// The trials of level 2 lower the cost of a stream that level 3 codes from
-/// its estimates.
+/// its estimates, and so does the search of the interpolation filter.
 #[test]
-fn trials_of_level2_lower_the_cost_of_the_stream() {
-    let cost = |level: &str| {
+fn trials_and_filters_lower_the_cost_of_the_stream() {
+    let cost = |preset, field: &str, level: &str| {
         let mut cfg = Config::new(192, 128);
-        cfg.preset = Preset::new(8).unwrap();
+        cfg.preset = Preset::new(preset).unwrap();
         cfg.rate_control = RateControlMode::ConstantQp { qp: 110 };
-        cfg.preset_overrides = vec![("fast_md".to_owned(), level.to_owned())];
+        cfg.preset_overrides = vec![(field.to_owned(), level.to_owned())];
         let frames = noisy_pan(&cfg);
         let source: Vec<u16> = frames.iter().flat_map(|f| f.samples().concat()).collect();
         let (units, recons) = encode_base_layer(&cfg, frames);
@@ -814,8 +818,13 @@ fn trials_of_level2_lower_the_cost_of_the_stream() {
         }
         .cost(Lambda::from_qindex(110, BitDepth::Eight).unwrap())
     };
-    let (tried, estimated) = (cost("1,1,2,2"), cost("1,1,3,3"));
-    assert!(tried < estimated, "{tried} against {estimated}");
+    for (preset, field, on, off) in [
+        (8, "fast_md", "1,1,2,2", "1,1,3,3"),
+        (10, "interp_filter_search", "1", "0"),
+    ] {
+        let (with, without) = (cost(preset, field, on), cost(preset, field, off));
+        assert!(with < without, "{field}: {with} against {without}");
+    }
 }
 
 /// Nine frames of a texture that moves by two samples a frame, with noise.
@@ -839,11 +848,11 @@ fn noisy_pan(cfg: &Config) -> [SourceFrame; 9] {
 /// prediction than one reference. Preset 10 has `tip` 0 and no `opfl`. Level 2
 /// tries references 0 to 2, so a `NEARMV` of a later one is TIP.
 #[test]
-fn fast_md_level2_codes_tip_second_skip_mode_searched_compounds_and_optical_flow() {
+fn single_pass_codes_every_kind_of_inter_candidate() {
     for (preset, has_tip_and_optflow) in [(8, true), (9, true), (10, false)] {
         let mut cfg = Config::new(192, 128);
         cfg.preset = Preset::new(preset).unwrap();
-        cfg.rate_control = RateControlMode::ConstantQp { qp: 140 };
+        cfg.rate_control = RateControlMode::ConstantQp { qp: 110 };
         cfg.preset_overrides = ["fast_filter_search=0", "mini_gop_size=4"]
             .iter()
             .filter_map(|item| item.split_once('='))
@@ -864,6 +873,7 @@ fn fast_md_level2_codes_tip_second_skip_mode_searched_compounds_and_optical_flow
         encoder.flush().unwrap();
         while encoder.receive_packet().unwrap().is_some() {}
         let [mut skip, mut tip, mut compound, mut optflow] = [0; 4];
+        let [mut filters, mut second_near, mut second_base] = [0; 3];
         for event in encoder.take_decision_trace().unwrap().events {
             if let DecisionEvent::Committed(node) = event
                 && let CommittedData::Block(leaf) = node.data
@@ -871,6 +881,14 @@ fn fast_md_level2_codes_tip_second_skip_mode_searched_compounds_and_optical_flow
             {
                 if let InterPrediction::Compound(modes) = prediction {
                     optflow += usize::from(modes.optflow);
+                    filters += usize::from(modes.filter != InterpolationFilter::EightTap);
+                }
+                if let InterPrediction::Single(modes) = prediction {
+                    filters += usize::from(modes.filter != InterpolationFilter::EightTap);
+                    let second = modes.drl == 1 && modes.ref_frame < 3;
+                    let near = second && modes.ref_frame > 0 && modes.mode == InterMode::Near;
+                    second_near += usize::from(near);
+                    second_base += usize::from(second && modes.mode == InterMode::New);
                 }
                 match prediction {
                     InterPrediction::SkipMode { drl: 1 } => skip += 1,
@@ -892,6 +910,33 @@ fn fast_md_level2_codes_tip_second_skip_mode_searched_compounds_and_optical_flow
             [true, has_tip_and_optflow, true, has_tip_and_optflow],
             "preset {preset}: {skip} SKIPMODE, {tip} TIP, {compound} compound, {optflow} optical flow"
         );
+        assert!(
+            filters.min(second_near).min(second_base) > 0,
+            "preset {preset}: {filters} filters, {second_near} second NEARMV, {second_base} second NEWMV base"
+        );
+    }
+}
+
+/// AVM reconstructs the candidates and filters of the single pass like splot.
+#[test]
+#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+fn avm_decodes_single_pass_candidates_like_splot() {
+    let Some(avmdec) = avm_decoder() else {
+        return;
+    };
+    for (preset, bit_depth) in [
+        (8, BitDepth::Ten),
+        (9, BitDepth::Eight),
+        (10, BitDepth::Ten),
+    ] {
+        let mut cfg = Config::new(192, 128);
+        cfg.preset = Preset::new(preset).unwrap();
+        cfg.bit_depth = bit_depth;
+        cfg.rate_control = RateControlMode::ConstantQp { qp: 140 };
+        let units = encode_units(&cfg, noisy_pan(&cfg));
+        let name = format!("single_pass_p{preset}");
+        let avm = avm_decode(&avmdec, &units, (192, 128), bit_depth, &name);
+        assert_same_samples(&avm, &decode(&units.concat()), &name);
     }
 }
 

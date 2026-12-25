@@ -173,6 +173,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             cdef_strengths: if fast { 4 } else { 8 },
             cdef_pairs: 0,
             gdf_candidates: if i < 9 { 8 } else { 0 },
+            interp_filter_search: 0,
             ..natural
         };
         i += 1;

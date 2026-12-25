@@ -193,27 +193,26 @@ impl FrameCoder for WaveRecording {
 
     fn set_block_importance(&mut self, importance: crate::tpl::BlockImportance) {
         self.costs = importance.frames.keys().copied().collect();
-        assert!(self.costs.len() <= 3, "{:?}", self.costs);
+        assert!(self.costs.len() <= 4, "{:?}", self.costs);
         self.coder.set_block_importance(importance);
     }
 }
 
-/// Under `reference_layers` the frames that no frame waits for code with the
-/// references of the next mini-GOP, up to a key frame. Key and base frames, and
+/// Under `reference_layers` the frames between two base frames code with the
+/// second one, up to a key frame. Key and base frames, and
 /// no others, have block importances, and the encoder drops those of coded
 /// frames.
 /// `warp = 2` ends a wave after each reference.
 #[test]
 fn mini_gops_overlap_and_keep_the_plan_of_waiting_frames() {
-    let expected: [&[u64]; 8] = [
+    let expected: [&[u64]; 7] = [
         &[0],
-        &[8, 4],
-        &[1, 2, 3, 5, 6, 7, 16, 12],
-        &[9, 10, 11, 13, 14, 15, 24, 20],
-        &[17, 18, 19, 21, 22, 23],
+        &[8, 4, 1, 2, 3, 5, 6, 7, 16],
+        &[12, 9, 10, 11, 13, 14, 15, 24],
+        &[20, 17, 18, 19, 21, 22, 23],
         &[25],
-        &[33, 29],
-        &[26, 27, 28, 30, 31, 32],
+        &[33],
+        &[29, 26, 27, 28, 30, 31, 32],
     ];
     assert_eq!(coded_waves("0"), expected);
     assert_eq!(coded_waves("1"), expected);
@@ -254,18 +253,18 @@ struct PyramidRecorder {
     coder: IntraFrameCoder,
     bit_depth: BitDepth,
     recon: Arc<std::sync::Mutex<std::collections::BTreeMap<u64, Vec<u8>>>>,
-    bases: Arc<std::sync::Mutex<Vec<u64>>>,
+    /// The base frames of each wave.
+    bases: Arc<std::sync::Mutex<Vec<Vec<u64>>>>,
 }
 
 impl FrameCoder for PyramidRecorder {
     fn encode_wave(&self, wave: &[(&SourceFrame, GopFrame, u16)]) -> Result<Vec<CodedFrame>> {
         let coded = self.coder.encode_wave(wave)?;
-        let mut bases = self.bases.lock().unwrap();
+        let bases = wave.iter().filter(|(_, plan, _)| plan.layer == 0);
+        let bases = bases.map(|(_, plan, _)| plan.display_index).collect();
+        self.bases.lock().unwrap().push(bases);
         let mut recon = self.recon.lock().unwrap();
         for ((_, plan, _), frame) in wave.iter().zip(&coded) {
-            if plan.layer == 0 {
-                bases.push(plan.display_index);
-            }
             recon.insert(plan.display_index, recon_bytes(frame, self.bit_depth));
         }
         Ok(coded)
@@ -321,13 +320,13 @@ fn pyramid_stream(
     count: u32,
     tpl_pyramid: u8,
     make: &dyn Fn(&Config, u32) -> SourceFrame,
-) -> (Vec<Vec<u8>>, Vec<u8>, Vec<u64>) {
+) -> (Vec<Vec<u8>>, Vec<u8>, Vec<Vec<u64>>) {
     config.threads = crate::ThreadCount::from(threads);
     config
         .preset_overrides
         .push(("tpl_delta_q".into(), "100".into()));
     let recon: Arc<std::sync::Mutex<std::collections::BTreeMap<u64, Vec<u8>>>> = Arc::default();
-    let bases: Arc<std::sync::Mutex<Vec<u64>>> = Arc::default();
+    let bases: Arc<std::sync::Mutex<Vec<Vec<u64>>>> = Arc::default();
     let coder = PyramidRecorder {
         coder: IntraFrameCoder::new(&config).unwrap(),
         bit_depth: config.bit_depth,
@@ -357,6 +356,50 @@ fn pyramid_stream(
     (units, recon, bases)
 }
 
+/// A pan with a scene cut at frame 27.
+fn cut_frame(config: &Config, index: u32) -> SourceFrame {
+    let scene = u32::from(index >= 27);
+    crate::lookahead::tests::frame(config, u64::from(index), 2 * index as usize, scene)
+}
+
+/// The TIP output frames have a header, and so a reference map, of their own.
+fn wave_stream(threads: usize) -> (Vec<Vec<u8>>, Vec<u8>, Vec<Vec<u64>>) {
+    let mut config = config(160, 64, BitDepth::Eight, 6, 140);
+    config.preset_overrides.extend(
+        [
+            ("reference_layers", "2"),
+            ("tip", "1"),
+            ("tip_output", "200"),
+        ]
+        .map(|(k, v)| (k.into(), v.into())),
+    );
+    pyramid_stream(config, threads, 46, 2, &cut_frame)
+}
+
+/// Mini-GOPs before and after a scene cut, of which some code in one wave, and
+/// a short last one: the same bytes on 1, 2 and 8 threads, which decode to the
+/// encoder recon.
+#[test]
+fn waves_of_mini_gops_code_the_same_stream_on_any_thread_count() {
+    let (units, recon, bases) = wave_stream(1);
+    let expected: [&[u64]; 9] = [
+        &[0],
+        &[8, 16],
+        &[24],
+        &[26],
+        &[],
+        &[27],
+        &[31, 39, 43],
+        &[45],
+        &[],
+    ];
+    assert_eq!(bases, expected);
+    assert_same_samples(&decode(&units.concat()), &recon, "waves");
+    each_case([2, 8], |threads| {
+        assert!(wave_stream(threads).0 == units, "{threads} threads");
+    });
+}
+
 fn mixed_motion_frame(config: &Config, index: u32) -> SourceFrame {
     if index < 17 {
         pan_frame(config, index)
@@ -378,7 +421,10 @@ fn dynamic_mini_gop_and_pyramid_qp_decode_to_recon_and_stay_deterministic() {
             cfg.keyint = core::num::NonZeroU32::new(25).unwrap();
             let (units, recon, bases) =
                 pyramid_stream(cfg.clone(), 1, 30, level, &mixed_motion_frame);
-            assert!(bases.contains(&25), "keyframe at 25 missing: {bases:?}");
+            assert!(
+                bases.contains(&vec![25]),
+                "keyframe at 25 missing: {bases:?}"
+            );
             assert_same_samples(
                 &decode(&units.concat()),
                 &recon,
@@ -394,6 +440,18 @@ fn dynamic_mini_gop_and_pyramid_qp_decode_to_recon_and_stay_deterministic() {
             }
         }
     }
+}
+
+/// AVM decodes [`wave_stream`] to the encoder recon.
+#[test]
+#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+fn avm_decodes_waves_of_mini_gops_like_splot() {
+    let Some(avmdec) = avm_decoder() else {
+        return;
+    };
+    let (units, recon, _) = wave_stream(2);
+    let avm = avm_decode(&avmdec, &units, (160, 64), BitDepth::Eight, "waves");
+    assert!(avm == recon, "AVM output differs");
 }
 
 #[test]

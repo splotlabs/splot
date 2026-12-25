@@ -101,11 +101,14 @@ fn cfl_rdo_preset() -> &'static PresetParams {
 /// and both bit depths, and 1 and 2 threads write identical bytes.
 #[test]
 fn cfl_rdo_frames_decode_to_the_encoder_recon_on_any_thread_count() {
-    let on = cfl_rdo_preset();
+    assert_recon_and_threads(cfl_rdo_preset(), "cfl_rdo");
+}
+
+fn assert_recon_and_threads(on: &'static PresetParams, label: &str) {
     for chroma in CHROMAS {
         for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
             let (units, recon, _) = tool_stream((2, chroma, bit_depth), on);
-            let name = format!("cfl_rdo {chroma:?} {bit_depth:?}");
+            let name = format!("{label} {chroma:?} {bit_depth:?}");
             assert_same_samples(&decode(&units.concat()), &recon, &name);
         }
     }
@@ -119,6 +122,31 @@ fn cfl_rdo_frames_decode_to_the_encoder_recon_on_any_thread_count() {
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_cfl_rdo_frames_like_splot() {
     assert_avm_decodes(cfl_rdo_preset(), "cfl-rdo");
+}
+
+/// Preset 9 with rate-aware luma base, angle-delta, and DIP shortlist ranking.
+fn intra_rate_rank_preset() -> &'static PresetParams {
+    preset_with(|p| {
+        p.intra_modes = crate::preset::Levels::all(8);
+        p.dip = true;
+        p.dip_trials = 4;
+        p.mrl_trials = 2;
+        p.intra_rate_rank = true;
+    })
+}
+
+/// Rate-aware luma/DIP shortlist streams decode to the encoder recon in every
+/// chroma format and both bit depths, and 1 and 2 threads write identical bytes.
+#[test]
+fn intra_rate_rank_frames_decode_to_the_encoder_recon_on_any_thread_count() {
+    assert_recon_and_threads(intra_rate_rank_preset(), "intra_rate_rank");
+}
+
+/// AVM decodes the rate-aware luma/DIP key and inter frames to the encoder recon.
+#[test]
+#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+fn avm_decodes_intra_rate_rank_frames_like_splot() {
+    assert_avm_decodes(intra_rate_rank_preset(), "intra-rate-rank");
 }
 
 /// The key frame of a text page keeps its small leaves at coarse quantizers:

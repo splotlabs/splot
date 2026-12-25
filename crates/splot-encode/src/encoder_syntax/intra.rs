@@ -1220,6 +1220,13 @@ fn block_modes(
 }
 
 impl IntraTileSyntax {
+    /// Whether the frame is coded losslessly (`CodedLossless`, § 5.18.6.1).
+    #[must_use]
+    #[inline]
+    pub(crate) const fn is_lossless(&self) -> bool {
+        self.tools.lossless
+    }
+
     /// The luma of `leaf` for [`Samples::fast_intra_costs`]; `None` at the
     /// borders of the tile and the frame, where the rare block needs
     /// [`Self::plan_leaf`].
