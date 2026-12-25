@@ -102,9 +102,7 @@ fn assert_avm_intrabc(
     prefix: &str,
     run: impl Fn(PixelFormat, BitDepth) -> (Vec<u8>, Vec<u8>, Vec<FrameHeaderCore>, usize),
 ) {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (chroma, bit_depth) in [
         (PixelFormat::Yuv420, BitDepth::Eight),
         (PixelFormat::Yuv444, BitDepth::Ten),

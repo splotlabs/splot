@@ -16,7 +16,8 @@ use crate::intra_frame::IntraFrameCoder;
 use crate::lookahead::tests::frame;
 use crate::preset::Preset;
 use crate::test_support::{
-    assert_same_samples, avm_decode, avm_decoder, decode, each_case, recon_bytes, tool_overrides,
+    assert_same_samples, avm_decode, decode, each_case, recon_bytes, required_avm_decoder,
+    tool_overrides,
 };
 
 fn plan(frame_index: u64, frame_type: FrameType, offset: i16) -> FramePlanInfo {
@@ -421,9 +422,7 @@ fn vbr_meets_targets_within_three_percent() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_rate_controlled_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let small_cbr = RateControlMode::Cbr {
         bitrate_kbps: 60,
         buffer_ms: 250,

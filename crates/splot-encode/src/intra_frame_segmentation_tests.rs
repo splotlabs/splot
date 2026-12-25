@@ -393,9 +393,7 @@ fn ext_segmentation_keeps_globalmv_lambda_neutral_and_respects_chroma_changes() 
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_segment_maps_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (bit_depth, strength) in [(BitDepth::Eight, 0), (BitDepth::Ten, 100)] {
         let (units, recon, _) = segment_stream(config(200, 136, bit_depth, 6, 0), strength, 2);
         let avm = avm_decode(&avmdec, &units, (200, 136), bit_depth, "segmentation");
@@ -406,9 +404,7 @@ fn avm_decodes_segment_maps_like_splot() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_ext_segmentation_and_per_segment_qm_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let cases = [
         ((PixelFormat::Yuv420, BitDepth::Eight, 120u16), 0u8, 0u8),
         ((PixelFormat::Yuv420, BitDepth::Ten, 220u16), 0u8, 100u8),

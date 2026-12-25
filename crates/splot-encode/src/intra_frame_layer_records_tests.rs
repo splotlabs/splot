@@ -260,9 +260,7 @@ fn layer_records_interactions_with_still_mfh_and_decoder_model() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_layer_records_and_local_operating_points() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (chroma, bit_depth, mode, max_tlayer, tag) in [
         (PixelFormat::Yuv420, BitDepth::Eight, 1u8, 0u8, "lcr420"),
         (PixelFormat::Yuv444, BitDepth::Ten, 1u8, 0u8, "lcr444"),

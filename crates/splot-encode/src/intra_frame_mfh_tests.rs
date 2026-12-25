@@ -146,9 +146,7 @@ fn mfh_streams_decode_to_the_encoder_recon_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_mfh_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for format in [
         (PixelFormat::Yuv420, BitDepth::Eight),
         (PixelFormat::Yuv444, BitDepth::Ten),

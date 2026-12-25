@@ -26,7 +26,8 @@ use crate::padded_source::Source;
 use crate::preset::Preset;
 use crate::rd::Lambda;
 use crate::test_support::{
-    assert_same_samples, avm_decode, avm_decoder, decode, recon_bytes, tool_overrides,
+    assert_same_samples, avm_decode, avm_decoder, decode, recon_bytes, required_avm_decoder,
+    tool_overrides,
 };
 
 /// `(width, height, bit depth, preset, qp)`: both superblock sizes (presets 0
@@ -241,9 +242,7 @@ fn more_cdef_sets_cost_more_bits() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_filtered_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (index, case) in CASES.into_iter().enumerate() {
         let units: Vec<Vec<u8>> = (0..2)
             .map(|seed| code(case, index as u32 * 2 + seed).1.temporal_unit)
@@ -927,9 +926,7 @@ fn fast_filter_search_reduces_trials_decodes_and_is_thread_deterministic() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_fast_filter_search_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (chroma, bit_depth, qp, label) in [
         (
             splot_recon::PixelFormat::Yuv420,
@@ -1018,9 +1015,7 @@ fn cdef_refine_frames_decode_bit_exact_across_thread_counts() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_cdef_refine_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let units = cdef_refine_stream(1);
     let avm = avm_decode(&avmdec, &units, (200, 136), BitDepth::Eight, "cdef-refine");
     assert!(avm == decode(&units.concat()), "cdef_refine: AVM differs");

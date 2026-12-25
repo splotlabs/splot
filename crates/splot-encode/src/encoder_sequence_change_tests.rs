@@ -20,7 +20,8 @@ use splot_recon::{BitDepth, PixelFormat};
 use super::*;
 use crate::preset::Preset;
 use crate::test_support::{
-    FrameLayout, assert_same_samples, avm_decode_segments, avm_decoder, decode, recon_bytes,
+    FrameLayout, assert_same_samples, avm_decode_segments, decode, recon_bytes,
+    required_avm_decoder,
 };
 
 fn segment_config(
@@ -622,9 +623,7 @@ fn reconfigure_resets_buffer_removal_timing_per_sequence() {
 #[test]
 #[ignore = "needs SPLOT_AVM_DECODER=<avm>/build/avmdec"]
 fn avm_decodes_sequence_change_segments() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
 
     let cases: [(&str, Vec<(Config, u64)>); 3] = [
         (

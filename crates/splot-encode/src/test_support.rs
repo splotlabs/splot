@@ -711,19 +711,37 @@ pub(crate) fn assert_same_samples(decoded: &[u8], expected: &[u8], case: &str) {
     }
 }
 
-/// The AVM decoder named by `SPLOT_AVM_DECODER`, if set. A set path that
-/// is not a file fails the test.
-pub(crate) fn avm_decoder() -> Option<PathBuf> {
-    let Some(path) = std::env::var_os("SPLOT_AVM_DECODER").map(PathBuf::from) else {
-        eprintln!("skip: SPLOT_AVM_DECODER is not set");
-        return None;
-    };
+fn avm_decoder_file(value: std::ffi::OsString) -> PathBuf {
+    let path = PathBuf::from(value);
     assert!(
         path.is_file(),
         "SPLOT_AVM_DECODER={} is not a file",
         path.display()
     );
-    Some(path)
+    path
+}
+
+fn required_avm_decoder_from(value: Option<std::ffi::OsString>) -> PathBuf {
+    let Some(value) = value else {
+        panic!("SPLOT_AVM_DECODER is not set; set it to the avmdec binary path");
+    };
+    avm_decoder_file(value)
+}
+
+/// The AVM decoder named by `SPLOT_AVM_DECODER`, if set, for tests that run
+/// by default. A set path that is not a file fails the test.
+pub(crate) fn avm_decoder() -> Option<PathBuf> {
+    let Some(value) = std::env::var_os("SPLOT_AVM_DECODER") else {
+        eprintln!("skip: SPLOT_AVM_DECODER is not set");
+        return None;
+    };
+    Some(avm_decoder_file(value))
+}
+
+/// The AVM decoder named by `SPLOT_AVM_DECODER`, for ignored AVM tests.
+/// Fails the test when the variable is unset or not a file.
+pub(crate) fn required_avm_decoder() -> PathBuf {
+    required_avm_decoder_from(std::env::var_os("SPLOT_AVM_DECODER"))
 }
 
 /// Decodes the Annex B frames `units` of a `width x height` stream with AVM
@@ -1029,4 +1047,22 @@ pub(crate) fn coded_frame_headers(annexb: &[u8]) -> Vec<(ObuHeader, FrameHeaderC
         out.push((obu.header, core));
     }
     out
+}
+
+#[test]
+#[should_panic(expected = "SPLOT_AVM_DECODER is not set")]
+fn required_avm_decoder_panics_when_unset() {
+    let _ = required_avm_decoder_from(None);
+}
+
+#[test]
+#[should_panic(expected = "is not a file")]
+fn required_avm_decoder_panics_when_not_a_file() {
+    let _ = required_avm_decoder_from(Some(std::env::temp_dir().into_os_string()));
+}
+
+#[test]
+fn required_avm_decoder_returns_existing_file() {
+    let exe = std::env::current_exe().unwrap();
+    assert_eq!(required_avm_decoder_from(Some(exe.clone().into())), exe);
 }

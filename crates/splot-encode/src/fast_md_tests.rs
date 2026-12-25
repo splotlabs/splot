@@ -11,8 +11,8 @@ use crate::lookahead::Lookahead;
 use crate::preset::PresetContext;
 use crate::rd::{Bits, Lambda, RdCost};
 use crate::test_support::{
-    all_filters_config, assert_same_samples, avm_decode, avm_decoder, decode, encode_base_layer,
-    encode_units, moving_frames,
+    all_filters_config, assert_same_samples, avm_decode, decode, encode_base_layer, encode_units,
+    moving_frames, required_avm_decoder,
 };
 use crate::trace::{
     CommittedData, DecisionEvent, DecisionKind, DecisionTraceRequest, LeafPrediction,
@@ -175,9 +175,7 @@ fn fast_md_lookahead_uses_quarter_scale_on_hd() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_fast_md_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (chroma, bit_depth, label) in [
         (PixelFormat::Yuv420, BitDepth::Eight, "420_8b"),
         (PixelFormat::Yuv420, BitDepth::Ten, "420_10b"),
@@ -388,9 +386,7 @@ fn fast_md_stage3_fast_hme_single_frame_lookahead() {
 #[test]
 #[ignore = "requires avmdec oracle"]
 fn avm_decodes_fast_md_stage3_and_screen_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for is_screen in [false, true] {
         let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 4, false);
         cfg.rate_control = RateControlMode::ConstantQp { qp: 128 };
@@ -922,9 +918,7 @@ fn single_pass_codes_every_kind_of_inter_candidate() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_single_pass_candidates_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (preset, bit_depth) in [
         (8, BitDepth::Ten),
         (9, BitDepth::Eight),

@@ -127,9 +127,7 @@ fn single_picture_encoder_refuses_a_second_frame() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_still_pictures_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (chroma, depth) in CASES {
         for (size, flat) in [((200, 136), false), ((200, 136), true), ((64, 64), false)] {
             let name = format!("still-{chroma:?}-{depth:?}-{}x{}-{flat}", size.0, size.1);

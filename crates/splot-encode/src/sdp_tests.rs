@@ -264,9 +264,7 @@ fn shape(tree: &PartitionTree) -> Vec<Partition> {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_sdp_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (case, chroma) in SDP_CASES
         .into_iter()
         .flat_map(|case| [(case, 0), (case, 1)])
@@ -347,9 +345,7 @@ fn sdp_screen_streams_decode_to_the_encoder_recon_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_sdp_screen_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for chroma in CHROMAS {
         let (units, recon) = screen_stream(2, chroma, BitDepth::Eight);
         let avm = avm_decode(&avmdec, &[units], (256, 128), BitDepth::Eight, "sdp-screen");

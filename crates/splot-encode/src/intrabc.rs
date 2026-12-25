@@ -1757,9 +1757,7 @@ mod tests {
     #[test]
     #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
     fn avm_decodes_morph_grad_and_subpel_intrabc_like_splot() {
-        let Some(avmdec) = crate::test_support::avm_decoder() else {
-            return;
-        };
+        let avmdec = crate::test_support::required_avm_decoder();
         for bd in [BitDepth::Eight, BitDepth::Ten] {
             let units = morph_subpel_packet(bd, 1);
             let splot = crate::test_support::decode(&units);

@@ -509,9 +509,7 @@ fn global_global_leaves_store_the_model_of_each_global_list() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_global_motion_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for integer_mv in [false, true] {
         let config = config(72, 56, BitDepth::Ten, 6, 180);
         let stream = global_motion_stream(&config, integer_mv);
@@ -534,9 +532,7 @@ fn avm_decodes_global_motion_streams_like_splot() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_estimated_global_motion_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let (units, expected, _) = estimated_stream((160, 96, 6, 120), (2, true), 1);
     let avm = avm_decode(&avmdec, &[units], (160, 96), BitDepth::Eight, "gm-2");
     assert!(avm == expected, "AVM output differs");

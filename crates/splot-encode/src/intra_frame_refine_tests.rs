@@ -83,9 +83,7 @@ fn refined_streams_match_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_refined_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for chroma in [
         PixelFormat::Yuv420,
         PixelFormat::Yuv422,
@@ -174,9 +172,7 @@ fn refine_all_ranks_only_eligible_compound_candidates_refined() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_refine_all_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let config = config(72, 40, BitDepth::Ten, 6, 200);
     let coder = IntraFrameCoder::with_preset(&config, with_refine_all()).unwrap();
     let (units, expected, ..) = super::carry::planned_stream_of(&config, coder, panning_frame, 200);
@@ -448,9 +444,7 @@ fn opfl_refine_choose_handles_tip_disabled_multi_ref_frames() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_opfl_refine_choose_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (chroma, bit_depth) in [
         (PixelFormat::Yuv420, BitDepth::Ten),
         (PixelFormat::Yuv422, BitDepth::Eight),
@@ -649,9 +643,7 @@ fn switchable_optflow_typed_rank_decodes_recon_and_matches_threads() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_switchable_optflow_typed_rank_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let preset = with_switchable_optflow_rank(true);
     for (chroma, bit_depth) in [
         (PixelFormat::Yuv420, BitDepth::Eight),

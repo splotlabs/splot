@@ -395,9 +395,7 @@ fn open_loop_seed_streams_decode_alike_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_open_loop_seed_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let (units, expected) = panning_stream(2, &SEEDED);
     let avm = avm_decode(&avmdec, &units, (136, 72), BitDepth::Eight, "seeded");
     assert!(avm == expected, "AVM output differs");
@@ -607,9 +605,7 @@ fn mvd_bracketing_codes_coarse_precisions_and_amvd_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_mvd_bracketing_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (label, tools, eighth_max, depth, chroma, qp) in [
         (
             "flex-8th-420-8b",

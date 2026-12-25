@@ -333,9 +333,7 @@ fn key_frames_do_not_read_across_a_scene_cut() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_filtered_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (preset, bit_depth, qp) in [(6, BitDepth::Eight, 160), (9, BitDepth::Ten, 240)] {
         let config = config(200, 136, bit_depth, preset, qp);
         let stream = tf_stream(config, &ON, 2);

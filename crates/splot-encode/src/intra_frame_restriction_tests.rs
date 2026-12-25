@@ -273,9 +273,7 @@ fn restriction_switches_refuse_forms_the_syntax_cannot_carry() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_restricted_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (format, preset, overrides) in [
         (YUV420, 3, &[("max_pb_aspect_ratio", "2")][..]),
         (YUV444, 3, &[("max_pb_aspect_ratio", "4")]),

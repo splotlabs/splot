@@ -296,9 +296,7 @@ fn wiener_ns_422_and_444_tiles_decode_to_the_encoder_recon() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_wiener_ns_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for mask in [
         [true, false, false],
         [false, true, false],
@@ -412,9 +410,7 @@ fn temporal_wiener_ns_all_refs_reuses_non_primary_reference() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_wiener_ns_all_refs_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let (units, recon, on_refs) = all_refs_stream(1, true);
     let (primary, used) = on_refs[2];
     assert!(

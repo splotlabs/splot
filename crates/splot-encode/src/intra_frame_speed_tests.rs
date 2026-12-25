@@ -187,9 +187,7 @@ fn fast_me_zero_matches_default_and_levels_decode_with_all_filters_on_all_thread
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_fast_me_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (chroma, bit_depth, label) in [
         (PixelFormat::Yuv420, BitDepth::Eight, "420_8b"),
         (PixelFormat::Yuv420, BitDepth::Ten, "420_10b"),
@@ -624,9 +622,7 @@ fn p6_screen_and_chroma_lambda_decode_and_are_thread_deterministic() {
 fn avm_decodes_p6_chroma_lambda_and_screen_like_splot() {
     use crate::test_support::{encode_units, moving_frames};
 
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (chroma, bit_depth, label) in [
         (PixelFormat::Yuv420, BitDepth::Eight, "p6_cl60_420_8b"),
         (PixelFormat::Yuv420, BitDepth::Ten, "p6_cl60_420_10b"),

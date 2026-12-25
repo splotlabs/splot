@@ -525,9 +525,7 @@ fn fitted_lags_decode_to_the_recon_plus_grain() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_grain_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
         let (units, grained, _) =
             grain_stream(config(72, 40, bit_depth, 9, 120), 1, true, grainy_frame);
@@ -777,9 +775,7 @@ fn grain_modes_decode_to_the_recon_plus_grain() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_grain_modes_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (name, cfg, _) in mode_configs() {
         let (units, grained, _) = grain_stream(cfg.clone(), 1, true, near_range_grainy_frame);
         let avm = avm_decode(&avmdec, &units, (72, 40), cfg.bit_depth, name);

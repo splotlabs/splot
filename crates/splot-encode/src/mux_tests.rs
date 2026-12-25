@@ -5,8 +5,8 @@ use std::num::NonZeroU32;
 
 use super::*;
 use crate::test_support::{
-    assert_same_samples, avm_decode_annexb, avm_decoder, decode_with_options, encode_base_layer,
-    wave_pattern_source,
+    assert_same_samples, avm_decode_annexb, decode_with_options, encode_base_layer,
+    required_avm_decoder, wave_pattern_source,
 };
 use crate::{BitDepth, Config, PixelFormat, Preset, RateControlMode};
 use splot_core::annexb::parse_annex_b_obus;
@@ -1157,9 +1157,7 @@ fn mux_timing_and_truncated_frame_checks() {
 #[test]
 #[ignore = "requires SPLOT_AVM_DECODER=<avm>/build/avmdec"]
 fn avm_decodes_multistream_mux_all_layers_and_select_ops() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
 
     let cfg_a = quick_config(64, 64, PixelFormat::Yuv420, BitDepth::Eight, 3);
     let cfg_b = quick_config(80, 64, PixelFormat::Yuv420, BitDepth::Eight, 3);

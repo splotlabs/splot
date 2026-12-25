@@ -487,9 +487,7 @@ fn two_model_warp_streams_decode_to_the_encoder_recon() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_warp_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (chroma, bit_depth, integer_mv) in [
         (PixelFormat::Yuv420, BitDepth::Ten, false),
         (PixelFormat::Yuv444, BitDepth::Eight, false),
@@ -556,9 +554,7 @@ fn warp_interintra_and_compound_local_warp_decode_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_warp_tools_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let (stream, _) = warp_tools_stream(1);
     let avm = avm_decode(
         &avmdec,

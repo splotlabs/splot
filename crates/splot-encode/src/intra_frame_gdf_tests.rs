@@ -76,9 +76,7 @@ fn gdf_frames_decode_to_the_encoder_recon_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_gdf_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let (units, recon, flags, _) = gdf_stream(2, crate::test_support::tool_row(9));
     assert!(flags.iter().all(|&on| on), "{flags:?}");
     let avm = avm_decode(&avmdec, &units, (200, 136), BitDepth::Ten, "gdf");
