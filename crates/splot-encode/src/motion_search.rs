@@ -1135,6 +1135,11 @@ impl MotionSearch {
         (bits.0 * self.sad_lambda_q8) >> 16
     }
 
+    /// The cost of one bit in SAD units, in Q8.
+    pub(crate) const fn sad_lambda_q8(&self) -> u64 {
+        self.sad_lambda_q8
+    }
+
     /// Whether the search reads `ref_frame` with the brightness of the source.
     pub(crate) fn matched(&self, ref_frame: usize) -> bool {
         by_depth!(&self.planes, planes => {
