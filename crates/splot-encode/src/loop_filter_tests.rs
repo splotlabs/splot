@@ -687,6 +687,33 @@ fn fast_filter_search_helpers_and_frame_context_match_coder() {
     }
 }
 
+/// At level 2 a mid frame of the single-pass decision tries no CCSO and no GDF,
+/// as at level 3. A mid frame of the two-pass decision tries both.
+#[test]
+fn single_pass_mid_frames_try_no_ccso_and_no_gdf() {
+    let case = (
+        136,
+        72,
+        BitDepth::Eight,
+        splot_recon::PixelFormat::Yuv420,
+        8,
+        180,
+    );
+    let trials = |fast_md, level| {
+        let overrides = [
+            ("mini_gop_size", "4"),
+            ("fast_md", fast_md),
+            ("fast_filter_search", level),
+        ];
+        let (_, counts) = encode_stream_with_counts(case, 5, 1, &overrides);
+        [counts.ccso_variants, counts.gdf_candidates]
+    };
+    let single = trials("1,1,2,2", "1,2,2,3");
+    assert_eq!(single, trials("1,1,2,2", "1,2,3,3"));
+    let two_pass = trials("1,1,1,2", "1,2,2,3");
+    assert!(two_pass[0] > single[0] && two_pass[1] > single[1]);
+}
+
 /// `fast_filter_search` level `0` matches the default bitstream identically;
 /// levels `1..=4` reduce filter evaluations, decode bit-identically
 /// to encoder recon across 4:2:0 (8/10-bit) and 4:4:4 with all filters
