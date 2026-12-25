@@ -26,6 +26,22 @@ pub(crate) struct CodedState {
 /// The header and the layers of a frame that a [`CodedState`] stores.
 pub(crate) type StoredFrame = (FrameHeaderCore, (EmbeddedLayerId, TemporalLayerId));
 
+/// What the committed frames leave for the next ones besides references.
+#[derive(Clone, Default)]
+pub(crate) struct PastFrames {
+    /// The number of frames: the coding index of the next one.
+    pub(crate) frames: u64,
+    /// The number of key frames; their long-term ids cycle over it.
+    pub(crate) key_frames: u32,
+    /// The coding index of the last random access point, from which
+    /// `br_time` counts (§ 6.11).
+    pub(crate) random_access: u64,
+    /// The random access points that the frame metadata counts from.
+    pub(crate) presentation: crate::content::PresentationClock,
+    /// Which temporal layers code warped motion.
+    pub(crate) warp_gate: crate::warp::WarpGate,
+}
+
 impl CodedState {
     pub(crate) fn new(references: EncoderReferences) -> Self {
         Self {
@@ -77,13 +93,19 @@ impl CodedState {
         Ok(core)
     }
 
-    /// [`Self::store`] into a new state, while other frames read `self`.
-    pub(crate) fn after(&self, frame: &mut CodedFrame) -> Result<(Self, FrameHeaderCore)> {
-        let mut next = Self {
+    /// The same state, which changes on its own; the two share all samples.
+    pub(crate) fn fork(&self) -> Result<Self> {
+        Ok(Self {
             references: self.references.fork().map_err(coding("reference fork"))?,
             slot_intra: self.slot_intra.clone(),
-            shown_hash: None,
-        };
+            shown_hash: self.shown_hash.clone(),
+        })
+    }
+
+    /// [`Self::store`] into a new state, while other frames read `self`.
+    pub(crate) fn after(&self, frame: &mut CodedFrame) -> Result<(Self, FrameHeaderCore)> {
+        let mut next = self.fork()?;
+        next.shown_hash = None;
         let stored = next.store(frame)?;
         Ok((next, stored))
     }

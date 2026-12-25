@@ -139,7 +139,7 @@ impl Y4mHeader {
         if self.bit_depth > 8 { 2 } else { 1 }
     }
 
-    fn frame_bytes(&self) -> usize {
+    pub(crate) fn frame_bytes(&self) -> usize {
         let samples: usize = self.plane_sizes().iter().map(|(w, h)| w * h).sum();
         samples * self.bytes_per_sample()
     }
