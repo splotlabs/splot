@@ -962,6 +962,7 @@ impl MotionSearch {
         if self.subpel_depth == 0 || (self.fast_me >= 3 && self.hash_index.is_some()) {
             return Ok((mv, best_cost));
         }
+        let row_step = if self.fast_me >= 3 { 2 } else { 1 };
         let mut step = FULL / 2;
         let leaf_ref = syntax.ref_backward_mask() != 0;
         let max_depth = if self.fast_me >= 3 && (leaf_ref || block.2.min(block.3) >= 32) {
@@ -981,14 +982,25 @@ impl MotionSearch {
             };
         for depth in 0..max_depth {
             let center = mv;
-            for &(dr, dc) in offsets {
-                let candidate = MotionVector {
-                    row: center.row + dr * step,
-                    col: center.col + dc * step,
+            for pair in offsets.as_chunks::<2>().0 {
+                let halves = if depth == 0 {
+                    let vertical = pair[0].1 == 0;
+                    by_depth!(&self.planes, planes => planes.half_sads(ref_frame, block, center, vertical, row_step))
+                } else {
+                    None
                 };
-                let cost = self.subpel_sad_cost(syntax, ref_frame, block, candidate, pred)?;
-                if cost < best_cost {
-                    (best_cost, mv) = (cost, candidate);
+                for (side, &(dr, dc)) in pair.iter().enumerate() {
+                    let candidate = MotionVector {
+                        row: center.row + dr * step,
+                        col: center.col + dc * step,
+                    };
+                    let cost = match halves {
+                        Some(sads) => sads[side] + self.rate(candidate, pred),
+                        None => self.subpel_sad_cost(syntax, ref_frame, block, candidate, pred)?,
+                    };
+                    if cost < best_cost {
+                        (best_cost, mv) = (cost, candidate);
+                    }
                 }
             }
             if depth == 0 && step >= 2 {

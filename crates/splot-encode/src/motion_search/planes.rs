@@ -17,7 +17,9 @@ use splot_recon::{
 use super::FULL;
 use crate::encoder_syntax::{MotionVector, ReferenceLuma, front};
 use crate::hme::Plane;
-use crate::kernels::bilinear::{fast_bilinear_predict, fast_bilinear_sad, rounded_average};
+use crate::kernels::bilinear::{
+    fast_bilinear_predict, fast_bilinear_sad, half_sample_sads, rounded_average,
+};
 use crate::kernels::motion::sad8x8;
 use crate::kernels::{BlockDims, kernels};
 use crate::screen::{InterHashIndex, SourceHashTables};
@@ -395,6 +397,34 @@ impl<T: ReconSample> SearchPlanes<T> {
             let sad = kernels().sad(source, stride, &predicted[..n], width, dims);
             Ok(u64::from(sad))
         })
+    }
+
+    /// [`Self::vector_sad`] half a sample before and after the whole-sample
+    /// vector `mv`, above and below it if `vertical`. `None` past the padding,
+    /// for a block wider than 64, and for a sum of 0 that needs all rows.
+    pub(super) fn half_sads(
+        &self,
+        ref_frame: usize,
+        block: Rect,
+        mv: MotionVector,
+        vertical: bool,
+        step: usize,
+    ) -> Option<[u64; 2]> {
+        let (left, top, width, height) = block;
+        if width > 64 {
+            return None;
+        }
+        let (source, stride) = self.source_at(block).ok()?;
+        let (across, down) = (usize::from(!vertical), usize::from(vertical));
+        let first = (mv.col / FULL - across as i32, mv.row / FULL - down as i32);
+        let window = (left, top, width + 2 * across, height + 2 * down);
+        let (pred, pred_stride) = self.samples_at(ref_frame, first, window)?;
+        let decimate = step == 2 && height >= 16 && height.is_multiple_of(2);
+        let step = if decimate { 2 } else { 1 };
+        let dims = BlockDims::new(width, height / step).ok()?;
+        let beside = if vertical { pred_stride } else { 1 };
+        let sads = half_sample_sads((source, stride), (pred, pred_stride), dims, beside, step);
+        (!(decimate && sads.contains(&0))).then_some(sads)
     }
 
     /// The SATD of `block` against the row-major `predicted`.
