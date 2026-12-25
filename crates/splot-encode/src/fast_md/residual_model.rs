@@ -76,8 +76,9 @@ impl SourceResidualCoder<'_> {
         Ok(ordered)
     }
 
-    /// `(model cost, index)` of each of `types`, lowest cost first (ties in
-    /// symbol order).
+    /// `(model cost, index)` of each of `types` for the started block `tx`,
+    /// lowest cost first (ties in symbol order). `DCT_DCT`, the most frequent
+    /// winner, comes last, because the coding that follows can use its transform.
     pub(crate) fn model_ranking(
         &mut self,
         syntax: &mut IntraTileSyntax,
@@ -88,41 +89,37 @@ impl SourceResidualCoder<'_> {
         if types.is_empty() {
             return Ok(ranked);
         }
-        let mut scratch = core::mem::take(&mut self.scratch);
-        let mut levels = core::mem::take(&mut self.pair[0]);
+        let mut buffers = self.block.take().unwrap_or_default();
         syntax.set_scalar_trial(true);
-        let found = (syntax.samples.block_residual(tx, &mut scratch[0]))
-            .map_err(TileWriterError::from)
-            .and_then(|()| {
-                for (index, &tx_type) in types.iter().enumerate() {
-                    let tx = TransformBlock { tx_type, ..*tx };
-                    let cost = self.model_cost(syntax, &tx, &mut scratch, &mut levels)?;
-                    ranked
-                        .push((cost.unwrap_or(u128::MAX), index))
-                        .ok_or(TileWriterError::Shape("more luma transform types than 16"))?;
-                }
-                Ok(())
+        let found = types
+            .iter()
+            .enumerate()
+            .rev()
+            .try_for_each(|(index, &tx_type)| {
+                let tx = TransformBlock { tx_type, ..*tx };
+                let cost = self.model_cost(syntax, &tx, &mut buffers)?;
+                ranked
+                    .push((cost.unwrap_or(u128::MAX), index))
+                    .ok_or(TileWriterError::Shape("more luma transform types than 16"))
             });
         syntax.set_scalar_trial(self.candidate || self.trial || self.scalar);
-        self.scratch = scratch;
-        self.pair[0] = levels;
+        self.block = Some(buffers);
         found?;
         ranked.sort_unstable();
         Ok(ranked)
     }
 
-    /// Model cost in RDOQ units for one transform of the shared residual.
+    /// Model cost in RDOQ units for one transform of the started block.
     fn model_cost(
         &self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
-        [residual, coeffs, dequant]: &mut [Vec<i32>; 3],
-        levels: &mut Vec<i32>,
+        (block, [levels, dequant]): &mut (PrimaryBlock, [Vec<i32>; 2]),
     ) -> core::result::Result<Option<u128>, TileWriterError> {
-        let (params, forward) = self.forward_residual(tx, syntax, false, residual, coeffs)?;
-        let len = forward.coeff_width() * forward.coeff_height();
+        let (params, forward, coeffs) = self.primary(syntax, tx, block)?;
+        let len = coeffs.len();
         let mut user_4x4 = [0u8; 16];
-        let block = self.rdoq_block(tx, &params, &forward, &mut user_4x4)?;
+        let block = self.rdoq_block(tx, params, forward, &mut user_4x4)?;
         let lambda_q8 = self.coeff_lambda_q8(tx)?;
         let quantizer = block.quantizer(DEADZONE_ROUNDING_Q8).map_err(kernel)?;
         levels.resize(len, 0);
@@ -131,14 +128,14 @@ impl SourceResidualCoder<'_> {
         }
         let dequant_slice = &mut dequant[..len];
         let (nonzero, error) = kernels()
-            .quantize_error(&quantizer, &coeffs[..len], levels, dequant_slice)
+            .quantize_error(&quantizer, coeffs, levels, dequant_slice)
             .map_err(kernel)?;
         let parity = syntax
             .parity_hiding(tx)
             .filter(|_| nonzero >= ParityHiding::MIN_AC as usize);
         let moved = hide(
             parity,
-            (&block, &coeffs[..len], lambda_q8),
+            (&block, coeffs, lambda_q8),
             None::<&mut CdfCoeffRates>,
             (levels, dequant_slice),
         )?;
@@ -172,9 +169,9 @@ impl SourceResidualCoder<'_> {
         sets: u8,
     ) -> core::result::Result<Ist, TileWriterError> {
         let sets = sets.min(syntax.ist_sets(tx)?);
-        let mut block = self.block.take().unwrap_or_default();
-        let found = self.best_ist(syntax, tx, sets, &mut block);
-        self.block = Some(block);
+        let mut buffers = self.block.take().unwrap_or_default();
+        let found = self.best_ist(syntax, tx, sets, &mut buffers.0);
+        self.block = Some(buffers);
         found
     }
 

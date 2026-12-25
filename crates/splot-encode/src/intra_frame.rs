@@ -1565,8 +1565,9 @@ pub(crate) struct SourceResidualCoder<'a> {
     pub(crate) tip_satds: crate::fast_md::TipSatds,
     /// Residual, coefficient, and dequantized buffers reused across blocks.
     pub(crate) scratch: [Vec<i32>; 3],
-    /// The block that is coded, with each type that its search tries.
-    pub(crate) block: Option<Box<PrimaryBlock>>,
+    /// The block that is coded, with each type that its search tries, and the
+    /// buffers of its secondary and dequantized coefficients.
+    pub(crate) block: Option<Box<(PrimaryBlock, [Vec<i32>; 2])>>,
     /// Reused level buffer so zero-EOB blocks allocate nothing.
     levels_buf: Vec<i32>,
     /// The buffer of a type that lost its search, for the levels of the next type.
@@ -1970,7 +1971,7 @@ impl SourceResidualCoder<'_> {
         tx: &TransformBlock,
     ) -> core::result::Result<(), TileWriterError> {
         self.rates.0.invalidate();
-        let block = self.block.get_or_insert_default();
+        let (block, _) = &mut **self.block.get_or_insert_default();
         block.primary = None;
         Ok(syntax.samples.block_residual(tx, &mut block.residual)?)
     }
@@ -1997,12 +1998,11 @@ impl SourceResidualCoder<'_> {
         tx: &TransformBlock,
         out: &mut Vec<i32>,
     ) -> core::result::Result<(TxType, Ist, u8), TileWriterError> {
-        let mut scratch = core::mem::take(&mut self.scratch);
-        let mut block = self.block.take().unwrap_or_default();
-        let [_, secondary, dequant] = &mut scratch;
+        let mut buffers = self.block.take().unwrap_or_default();
+        let (block, [secondary, dequant]) = &mut *buffers;
         syntax.set_scalar_trial(self.candidate || self.trial || self.scalar);
         let tcq_on = syntax.uses_tcq(tx);
-        let res = self.primary(syntax, tx, &mut block).and_then(|primary| {
+        let res = self.primary(syntax, tx, block).and_then(|primary| {
             let (params, forward, mut coeffs) = primary;
             if let Some(params) = syntax.secondary_transform(tx)? {
                 if secondary.len() < coeffs.len() {
@@ -2031,7 +2031,7 @@ impl SourceResidualCoder<'_> {
             );
             Ok(())
         });
-        (self.scratch, self.block) = (scratch, Some(block));
+        self.block = Some(buffers);
         res?;
         Ok((tx.tx_type, tx.ist, 0))
     }
@@ -2234,7 +2234,8 @@ impl SourceResidualCoder<'_> {
         }
         core::mem::swap(out, levels);
         out.truncate(len);
-        Ok((use_tcq || use_rdoq).then_some(span))
+        let dc_only = span == 1 && out[0] != 0;
+        Ok((use_tcq || use_rdoq || dc_only).then_some(span))
     }
 
     #[inline]
