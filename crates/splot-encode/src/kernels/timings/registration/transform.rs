@@ -197,7 +197,6 @@ fn ist(depth: BitDepth, coefficients: &[i32]) {
         let len = if suffix.is_empty() { 256 } else { side * side };
         let values = &coefficients[..len];
         let initial = || vec![i32::MAX; len + 1];
-        let reset = |dst: &mut Vec<i32>| dst[..len].copy_from_slice(black_box(values));
         let digest = || {
             fingerprint(
                 values
@@ -216,19 +215,14 @@ fn ist(depth: BitDepth, coefficients: &[i32]) {
             &name,
             "forward-ist",
             format_args!(
-                r#"{fields},"shape":[{side},{side}],"count":{n},"kernel":{kernel},"secondary_type":{kind},"transpose":{transpose},"scan":"{scan:?}","blocks_per_call":1,"copy_control":"encode/{}/{name}/restore""#,
-                depth.bits()
+                r#"{fields},"shape":[{side},{side}],"count":{n},"kernel":{kernel},"secondary_type":{kind},"transpose":{transpose},"scan":"{scan:?}","blocks_per_call":1"#
             ),
             digest,
         );
         pair!(case, "encoder-forward-ist", initial, |kernel, dst| {
-            reset(dst);
             kernel
-                .forward_ist(black_box(&layout), &mut dst[..len])
+                .forward_ist(black_box(&layout), black_box(values), &mut dst[..len])
                 .unwrap();
-        });
-        case.restore_control("restore-ist-input", &fields, digest, initial, reset, || {
-            values.iter().copied().chain([i32::MAX]).collect()
         });
     }
 }

@@ -84,6 +84,16 @@ pub(crate) fn eob(tx: &TransformBlock, levels: &[i32]) -> Result<usize> {
     Ok(scan_eob(coefficient_scan(tx)?, levels))
 }
 
+/// `known`, or the [`eob`] of `levels`.
+pub(crate) fn known_eob(
+    tx: &TransformBlock,
+    levels: &[i32],
+    known: Option<usize>,
+) -> Result<usize> {
+    debug_assert!(known.is_none_or(|known| eob(tx, levels).is_ok_and(|eob| eob == known)));
+    known.map_or_else(|| eob(tx, levels), Ok)
+}
+
 /// Sends the coefficient syntax of `tx` with row-major adjusted `levels`, coded
 /// with `tx.tx_type`, to `sink`, without recording contexts.
 #[inline]
