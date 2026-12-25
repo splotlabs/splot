@@ -208,10 +208,10 @@ impl SourceResidualCoder<'_> {
         &mut self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
-        (levels, eob): (&[i32], Option<usize>),
+        (levels, end): (&[i32], Option<KnownEnd>),
         limit: u128,
     ) -> core::result::Result<Option<u128>, TileWriterError> {
-        let eob = known_eob(tx, levels, eob)?;
+        let eob = known_eob(tx, levels, end.map(|(eob, _)| eob))?;
         if !tx_choice::codes_type(syntax, tx, eob)? {
             return Ok(None);
         }
@@ -222,8 +222,23 @@ impl SourceResidualCoder<'_> {
         if cost.cost(self.lambda) >= limit {
             return Ok(None);
         }
-        let mut sink = RateSink::frozen();
-        cost.rate = block_rate(syntax, &mut sink, tx, levels, false, Some(eob))?;
+        let mut walked = || {
+            block_rate(
+                syntax,
+                &mut RateSink::frozen(),
+                tx,
+                levels,
+                false,
+                Some(eob),
+            )
+        };
+        cost.rate = match end.and_then(|(_, untyped)| untyped) {
+            Some(untyped) => {
+                debug_assert_eq!(walked()?, typed_rate(syntax, tx, eob, untyped)?);
+                typed_rate(syntax, tx, eob, untyped)?
+            }
+            None => walked()?,
+        };
         Ok(Some(cost.cost(self.lambda)).filter(|&cost| cost < limit))
     }
 

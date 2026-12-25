@@ -28,7 +28,7 @@ use crate::mode_decision::{codable, luma_prediction_satd, two_pass_partition};
 pub(crate) use screen_tree::ScreenTree;
 pub(crate) use staged::choose_leaf_shortlist;
 pub(crate) use tip_satd::{TIP_VECTORS, TipSatds, tip_satd};
-pub(crate) use zero::FastZeroCache;
+pub(crate) use zero::{FastZeroCache, KnownEnd};
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -50,7 +50,7 @@ use crate::kernels::kernels;
 use crate::loop_filter::{CodedTile, FrameDecisions};
 use crate::motion_search::MotionSearch;
 use crate::preset::{FrameKind, PresetContext, PresetParams};
-use crate::rd::coeff_rate::{CdfCoeffRates, RateSink, block_rate};
+use crate::rd::coeff_rate::{CdfCoeffRates, RateSink, block_rate, typed_rate};
 use crate::rd::partition::{
     Candidates, PartitionMemo, PartitionSearch, SearchedLeaf, search_guided_with_memo,
     select_first_pass_levels,

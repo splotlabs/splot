@@ -28,7 +28,9 @@ use crate::encoder_syntax::{
     CoeffLevels, MAX_GOLOMB_PREFIX_BITS, MAX_QUANT_MAGNITUDE, ParityHiding, TxType, type_scan,
 };
 use splot_core::coefficient::{COEFF_BASE_RANGE, LF_NUM_BASE_LEVELS, NUM_BASE_LEVELS};
-use splot_recon::{BitDepth, dequant_coefficient, qm_weighted_quantizer};
+use splot_recon::{BitDepth, TransformClass, dequant_coefficient, qm_weighted_quantizer};
+
+use crate::rd::Bits;
 
 use super::{EncoderKernels, KernelBuffer, KernelError, Quantizer};
 
@@ -202,7 +204,9 @@ impl CoeffRates for ApproxCoeffRates {
 }
 
 /// RD-optimizes the quantization of `coeffs` (adjusted, row-major) into
-/// `levels` and their exact § 7.14.4 reconstruction `dequant`; returns `eob`.
+/// `levels` and their exact § 7.14.4 reconstruction `dequant`; returns `eob` and,
+/// for a block of class 2D whose writer has the contexts of the decisions, the
+/// rate of `eob` and the levels.
 ///
 /// # Errors
 /// Returns [`KernelError::InvalidTransformShape`] for an adjusted side outside
@@ -216,9 +220,9 @@ pub(crate) fn rdoq<K: EncoderKernels, R: CoeffRates + ?Sized>(
     lambda_q8: u64,
     levels: &mut [i32],
     dequant: &mut [i32],
-) -> Result<usize, KernelError> {
+) -> Result<(usize, Option<Bits>), KernelError> {
     let mut scratch = RDOQ_SCRATCH.take();
-    let eob = rdoq_in(
+    let end = rdoq_in(
         &mut scratch,
         kernels,
         block,
@@ -228,7 +232,7 @@ pub(crate) fn rdoq<K: EncoderKernels, R: CoeffRates + ?Sized>(
         dequant,
     );
     RDOQ_SCRATCH.set(scratch);
-    eob
+    end
 }
 
 /// The grids of [`rdoq`], kept between blocks: the levels chosen so far, and a
@@ -275,7 +279,7 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
     (rates, lambda_q8): (&mut R, u64),
     levels: &mut [i32],
     dequant: &mut [i32],
-) -> Result<usize, KernelError> {
+) -> Result<(usize, Option<Bits>), KernelError> {
     if !(2..=5).contains(&block.log2_width) || !(2..=5).contains(&block.log2_height) {
         return Err(shape_error(block));
     }
@@ -292,7 +296,7 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
     let quantizer = block.quantizer(128)?;
     let nonzero = kernels.quantize(&quantizer, coeffs, levels, dequant)?;
     if nonzero == 0 {
-        return Ok(0);
+        return Ok((0, None));
     }
     let mut left = nonzero;
     let eob = scan
@@ -307,9 +311,11 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
     let cost = |d: u64, rate: u32| (u128::from(d) << 16) + lambda * u128::from(rate);
     let [walk_levels, empty] = scratch.grids(block)?;
     let mut walk = Walk::new(block, walk_levels);
+    let class_2d = walk.levels.tx_class() == TransformClass::TwoD;
     let mut zero_suffix = 0;
     let mut best_eob = eob;
     let mut best_cost = 0u128;
+    let (mut coded, mut writes, mut later) = (0, class_2d, usize::MAX);
     let loop_result = (|| -> Result<(), KernelError> {
         for c in (0..eob).rev() {
             let pos = usize::from(scan[c]);
@@ -323,14 +329,16 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
             };
             let zeroed = cost(distortion(0), 0);
             if level == 0 {
-                best_cost += zeroed + cost(0, walk.zero_rate(rates, c));
+                let rate = walk.zero_rate(rates, c);
+                coded += u64::from(rate);
+                best_cost += zeroed + cost(0, rate);
                 zero_suffix += zeroed;
                 continue;
             }
             let costs = walk.costs(rates, c, is_last, level.unsigned_abs(), None);
             let price = |value: i32, dq| {
                 let (rate, next) = costs.rate(value.unsigned_abs(), walk.hr_level_avg);
-                (cost(distortion(dq), rate), value, dq, next)
+                (cost(distortion(dq), rate), value, dq, next, rate)
             };
             let mut best = price(level, dequant[pos]);
             let mut consider = |value, dq| {
@@ -345,13 +353,14 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
             if !is_last {
                 consider(0, 0);
             }
-            let (j, selected, dq, next) = best;
+            let (j, selected, dq, next, rate) = best;
             if selected != level {
                 levels[pos] = selected;
                 dequant[pos] = dq;
             }
             let level = selected.unsigned_abs();
             best_cost += j;
+            coded += u64::from(rate);
             let here = zero_suffix + cost(distortion(dq), 0);
             if level != 0 && (is_last || here < best_cost) {
                 let rate = if is_last {
@@ -365,9 +374,14 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
                 if is_last || here < best_cost {
                     best_eob = c + 1;
                     best_cost = here;
+                    coded = u64::from(rate);
+                    writes = class_2d && walk.starts_at(c, later);
                 }
             }
             zero_suffix += zeroed;
+            if level != 0 {
+                later = c;
+            }
             walk.commit(c, level, &costs, next)?;
         }
         Ok(())
@@ -383,7 +397,11 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
         let pos = usize::from(pos);
         (levels[pos], dequant[pos]) = (0, 0);
     }
-    Ok(cutoff)
+    if cutoff == 0 {
+        (coded, writes) = (0, true);
+    }
+    let rate = writes.then(|| Bits(coded + u64::from(rates.eob(block, cutoff))));
+    Ok((cutoff, rate))
 }
 
 /// Moving one level of a block by one: the `J` delta, the row-major
@@ -530,6 +548,17 @@ impl<'b> Walk<'b> {
             chosen: vec![0; 1 << (block.log2_width + block.log2_height)],
             hr_level_avg: 0,
         }
+    }
+
+    /// Whether no context of class 2D from scan index `c` on reads the levels so
+    /// far, the last one at `later`.
+    fn starts_at(&self, c: usize, later: usize) -> bool {
+        let diagonal = |&pos: &u16| {
+            let pos = usize::from(pos);
+            (pos >> self.block.log2_width) + (pos & (self.width - 1))
+        };
+        let next = self.scan.get(later).map_or(usize::MAX, diagonal);
+        self.hr_level_avg == 0 && next > diagonal(&self.scan[c]) + 2
     }
 
     /// The cost of a zero level at scan index `c` before the last coefficient.
