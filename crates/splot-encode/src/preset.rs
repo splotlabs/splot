@@ -233,7 +233,7 @@ pub struct PresetParams {
     pub lookahead_frames: u8,
     /// The pyramid layers below the base that later frames may reference; the
     /// frames under them are coded in display order and refresh no slot. A
-    /// limit also lets a frame reference only the frames above it in the pyramid
+    /// limit also keeps the frames of one layer independent of each other
     /// and plans the mini-GOPs that the lookahead holds, at least two, as one
     /// run, so that their frames are coded in parallel. It applies to the
     /// constant-quality modes without temporal layers, open-loop keys, switch

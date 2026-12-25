@@ -72,7 +72,7 @@ impl CodedState {
     }
 
     /// What the slots keep of `frame`, which coded against `self`.
-    fn settle(&self, frame: &mut CodedFrame) -> Result<(SettledFrame, FrameLayers)> {
+    pub(crate) fn settle(&self, frame: &mut CodedFrame) -> Result<(SettledFrame, FrameLayers)> {
         let (core, initial, cdfs, ccso_blocks, layers, hashes) =
             frame.reference.take().ok_or(Error::Unsupported {
                 what: "a frame committed twice",
@@ -95,12 +95,20 @@ impl CodedState {
             None => self.settle(frame)?,
         };
         let core = Arc::clone(&settled.3);
-        let refreshed = core.refresh_frame_flags.unwrap_or(u32::MAX);
-        self.refresh_slots(refreshed, frame.intra_cells.as_ref());
+        self.refresh(settled, layers, frame.intra_cells.as_ref())?;
+        Ok(core)
+    }
+
+    fn refresh(
+        &mut self,
+        settled: SettledFrame,
+        layers: FrameLayers,
+        cells: Option<&Arc<IntraCells>>,
+    ) -> Result<()> {
+        self.refresh_slots(settled.3.refresh_frame_flags.unwrap_or(u32::MAX), cells);
         self.references
             .store(settled, layers)
-            .map_err(coding("reference update"))?;
-        Ok(core)
+            .map_err(coding("reference update"))
     }
 
     /// The same state, which changes on its own; the two share all samples.
@@ -112,15 +120,17 @@ impl CodedState {
         })
     }
 
-    /// [`Self::store`] into a new state, while other frames read `self`.
-    /// `frame` stays ready to store in the committed state.
-    pub(crate) fn after(&self, frame: &mut CodedFrame) -> Result<Self> {
-        let (settled, layers) = self.settle(frame)?;
+    /// The state after the settled `frames`, in coding order. They stay ready
+    /// to store in the committed state.
+    pub(crate) fn after<'a>(&self, frames: impl Iterator<Item = &'a CodedFrame>) -> Result<Self> {
         let mut next = self.fork()?;
         next.shown_hash = None;
-        frame.settled = Some((share_settled(&settled), layers));
-        next.store(frame)?;
-        frame.settled = Some((settled, layers));
+        for frame in frames {
+            let (settled, layers) = frame.settled.as_ref().ok_or(Error::Unsupported {
+                what: "a frame coded before its references",
+            })?;
+            next.refresh(share_settled(settled), *layers, frame.intra_cells.as_ref())?;
+        }
         Ok(next)
     }
 }
