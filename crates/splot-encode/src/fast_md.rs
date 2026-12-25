@@ -860,11 +860,7 @@ fn choose_inter_leaf(
                         let lists = [(refs.0, mvs[0]), (refs.1, mvs[1])];
                         let satd = costs.average_satd(syntax, lists)?;
                         let choice = LeafChoice::inter(pred);
-                        let bits = 2 + drl as u32;
-                        consider(&mut best, satd, bits, 0, choice);
-                        if satd == 0 {
-                            return Ok((choice, rd_from_satd(lambda, satd, size, bits)));
-                        }
+                        consider(&mut best, satd, 2 + drl as u32, 0, choice);
                     }
                 }
             }
