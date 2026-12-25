@@ -849,7 +849,7 @@ impl RowPools {
             let pools = T::pools(self);
             let Some(rows) = rows else {
                 #[cfg(feature = "block-evidence")] let interval = timer.as_ref().map(FrameTimer::start);
-                match walked.into_frontier(finish.progress_handle(), pools.inline_filter_shell.take()).and_then(|f| f.run_inline(be, None)) {
+                match walked.into_frontier(finish.progress_handle(), pools.inline_filter_shell.take()).and_then(|f| f.run(be, None, None)) {
                     Ok(flt) => pools.inline_filter_shell = Some(finish.run_owned_finish(flt)),
                     Err(err) => finish.fail(err),
                 }

@@ -262,37 +262,22 @@ impl<T: ReconSample> OwnedFilterFrontier<T> {
             Ok(Self { setup, rows, deblock, carry, next: 0 })
         };
         pub(crate) fn stripes(&self) -> usize => self.setup.as_ref().as_ref().map_or(0, |s| s.ranges.len());
-        fn deblock_next_stripe(&mut self, backend: SimdBackend) -> Result<Option<usize>> => {
+        pub(crate) fn advance(&mut self, backend: SimdBackend) -> Result<Option<OwnedFilterJob<T>>> => {
             let setup = setup_ref(&self.setup)?;
             let Some(range) = setup.ranges.get(self.next) else { return Ok(None); };
             advance_deblock_for_stripe(backend, self.deblock.as_mut(), &mut self.rows, range, setup.window_margin(), setup.subsampling.1, setup.bit_depth)?;
             let stripe = self.next;
             self.next += 1;
-            Ok(Some(stripe))
-        };
-        pub(crate) fn advance(&mut self, backend: SimdBackend) -> Result<Option<OwnedFilterJob<T>>> => {
-            let Some(stripe) = self.deblock_next_stripe(backend)? else { return Ok(None); };
             OwnedFilterSetup::window_job(&self.setup, stripe, &mut self.rows, &mut self.carry)?.ok_or_else(lr_pipeline_state_error).map(Some)
         };
-        /// Filters every stripe: with more than one thread in `workers`, as jobs of that pool after the deblocking of the frame.
+        /// Filters every stripe. With more than one thread in `workers`, the stages after deblocking run as jobs of that pool.
         pub(crate) fn run(mut self, backend: SimdBackend, external_deblocked: Option<ExternalDeblocked<'_, T>>, workers: Option<&WorkerPool>) -> Result<OwnedFilterFinish<T>> => {
-            let Some(workers) = workers.filter(|w| w.threads().get() > 1 && self.stripes() > 1) else { return self.run_inline(backend, external_deblocked); };
-            let mut jobs = Vec::with_capacity(self.stripes());
-            while let Some(job) = self.advance(backend)? { jobs.push(job); }
-            workers.try_map(jobs, |job| job.run(backend, external_deblocked))?;
-            self.finish()
-        };
-        pub(crate) fn run_inline(mut self, backend: SimdBackend, external_deblocked: Option<ExternalDeblocked<'_, T>>) -> Result<OwnedFilterFinish<T>> => {
-            let mut fringes = setup_ref(&self.setup).ok().filter(|s| !s.ranges.is_empty()).and_then(OwnedFilterSetup::take_spare_planes).map(StripeFringes::from_samples).unwrap_or_default();
-            while let Some(stripe) = self.deblock_next_stripe(backend)? {
-                let setup = setup_ref(&self.setup)?;
-                let range = setup.ready_stripe(stripe, self.rows.final_luma_rows())?.ok_or_else(lr_pipeline_state_error)?;
-                let grids = setup.resolved_grids(None);
-                let plan = setup.stripe_plan_with(&grids, range, false);
-                fringes.capture(&mut self.rows, &mut self.carry, range, plan.tile_edges, setup.window_reads, plan.skip)?;
-                setup.run_stripe(backend, stripe, &fringes, (plan, None), external_deblocked)?;
+            let workers = workers.filter(|workers| workers.threads().get() > 1);
+            let mut jobs = Vec::new();
+            while let Some(job) = self.advance(backend)? {
+                if workers.is_some() { jobs.push(job); } else { job.run(backend, external_deblocked)?; }
             }
-            if let Ok(setup) = setup_ref(&self.setup) && !setup.ranges.is_empty() { setup.give_spare_planes(fringes.into_samples()); }
+            if let Some(workers) = workers { workers.try_map(jobs, |job| job.run(backend, external_deblocked))?; }
             self.finish()
         };
         pub(crate) fn finish(self) -> Result<OwnedFilterFinish<T>> => {

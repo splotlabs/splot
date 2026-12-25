@@ -14,7 +14,7 @@ use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize
 use splot_parallel::{ThreadCount, WorkerPool};
 use splot_recon::{BitDepth, DecodedFrameInfo, OutputIndex, PixelFormat, PlaneSize};
 
-use super::super::{EncoderReferences, GdfGrid, Ist, TxType, gdf_errors};
+use super::super::{EncoderReferences, GdfGrid, Ist, TxType, gdf_errors_with_recorder};
 use super::*;
 use splot_decode::codec_shared::filters::wienerns_lr::WienerNsLrTxSkipTransformRecord;
 
@@ -444,7 +444,7 @@ fn stage_results<T: CodecSample>(
     let mut results = StageResults {
         frames: Vec::new(),
         classes: pc_wiener_cell_classes(seq, core, recorder, pair).unwrap(),
-        gdf_errors: gdf_errors(seq, core, pair, gdf).unwrap(),
+        gdf_errors: gdf_errors_with_recorder(seq, core, pair, gdf, None, workers).unwrap(),
         sse: crate::loop_filter::frame_sse(source, &full).unwrap(),
         hash: crate::FrameHash::PerPlane
             .obu(&full, seq, Default::default())
