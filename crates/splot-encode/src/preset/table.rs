@@ -467,6 +467,8 @@ preset_table! {
         cdef_pairs:            [   64,    16,    16,    16,    16,    16,    16,     0,     0,     0,     0],
         "Search all allowed CDEF damping values."
         cdef_damping_search:   [ true, false, false, false, false, false, false, false, false, false, false],
+        "Refine CDEF strength sets with coordinate descent and cdef_index0-aware set ordering."
+        cdef_refine:           [false, false, false, false, false, false, false, false, false, false, false],
         "Code CdefOnSkipTxfm: 0 adaptive (cdef_on_skip chooses), 1 always on, 2 disabled." [0, 2]
         cdef_on_skip_mode:     [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Test applying CDEF to skipped transform blocks."
