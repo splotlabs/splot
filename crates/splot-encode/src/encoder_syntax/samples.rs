@@ -140,6 +140,14 @@ impl Samples {
             small: bool,
             price: Option<(&[MotionVector], Lambda)>
         ) -> Result<Option<BlockCopy>>;
+        pub(crate) fn bv_search_morph(
+            &self,
+            search: &BvSearch,
+            rect: LumaRect,
+            valid: impl Fn([i32; 2]) -> bool,
+            small: bool,
+            price: Option<(&[MotionVector], Lambda)>
+        ) -> Result<Option<BlockCopy>>;
         pub(crate) fn bv_step_search(
             &self,
             search: &BvSearch,
