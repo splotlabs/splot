@@ -791,14 +791,15 @@ define_encoder_kernels! {
         dequant: &mut [i32],
     ) -> Result<(usize, u64), KernelError> => (quantize::quantize_error_scalar, quantize::quantize_error_simd);
 
-    /// The forward § 7.15.3 secondary transform of the adjusted `coeffs`
-    /// in place ([`ist::forward_simd`]).
+    /// The forward § 7.15.3 secondary transform of the adjusted `primary`
+    /// coefficients into `coeffs` ([`ist::forward_simd`]).
     ///
     /// # Errors
-    /// Returns [`KernelError::BufferLength`] if `coeffs` misses a position of
+    /// Returns [`KernelError::BufferLength`] if a buffer misses a position of
     /// `layout`.
     fn forward_ist(
         layout: &SecondaryTransformLayout,
+        primary: &[i32],
         coeffs: &mut [i32],
     ) -> Result<(), KernelError> => (ist::forward_scalar, ist::forward_simd);
 

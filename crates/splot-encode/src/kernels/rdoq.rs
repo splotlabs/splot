@@ -234,22 +234,31 @@ pub(crate) fn rdoq<K: EncoderKernels, R: CoeffRates + ?Sized>(
 /// The grids of [`rdoq`], kept between blocks: the levels chosen so far, and a
 /// grid without levels.
 #[derive(Default)]
-struct RdoqScratch(Option<[CoeffLevels; 2]>);
+struct RdoqScratch(Option<Box<[CoeffLevels; 2]>>);
 
 impl RdoqScratch {
     /// Two zero grids of the shape and type of `block`.
-    fn grids(&mut self, block: &RdoqBlock<'_>) -> Result<[CoeffLevels; 2], KernelError> {
+    fn grids(&mut self, block: &RdoqBlock<'_>) -> Result<&mut [CoeffLevels; 2], KernelError> {
         let (width, height) = (1 << block.log2_width, 1 << block.log2_height);
-        let new = || CoeffLevels::new(width, height, block.tx_type);
-        match self.0.take() {
-            Some(mut grids) => grids
-                .iter_mut()
-                .try_for_each(|grid| grid.reset(width, height, block.tx_type))
-                .map(|()| grids),
-            None => new().and_then(|levels| Ok([levels, new()?])),
+        if let Some(grids) = &mut self.0 {
+            for grid in grids.iter_mut() {
+                grid.reset(width, height, block.tx_type)
+                    .map_err(|_| shape_error(block))?;
+            }
+        } else {
+            self.0 = Some(Box::new([level_grid(block)?, level_grid(block)?]));
         }
-        .map_err(|_| shape_error(block))
+        self.0.as_deref_mut().ok_or_else(|| shape_error(block))
     }
+}
+
+/// A zero grid of the shape and type of `block`.
+fn level_grid(block: &RdoqBlock<'_>) -> Result<CoeffLevels, KernelError> {
+    if !(2..=5).contains(&block.log2_width) || !(2..=5).contains(&block.log2_height) {
+        return Err(shape_error(block));
+    }
+    CoeffLevels::new(1 << block.log2_width, 1 << block.log2_height, block.tx_type)
+        .map_err(|_| shape_error(block))
 }
 
 std::thread_local! {
@@ -285,15 +294,19 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
     if nonzero == 0 {
         return Ok(0);
     }
+    let mut left = nonzero;
     let eob = scan
         .iter()
-        .rposition(|&pos| levels[usize::from(pos)] != 0)
+        .position(|&pos| {
+            left -= usize::from(levels[usize::from(pos)] != 0);
+            left == 0
+        })
         .map_or(0, |last| last + 1);
 
     let lambda = u128::from(lambda_q8);
     let cost = |d: u64, rate: u32| (u128::from(d) << 16) + lambda * u128::from(rate);
     let [walk_levels, empty] = scratch.grids(block)?;
-    let mut walk = Walk::with_levels(block, width, height, walk_levels);
+    let mut walk = Walk::new(block, walk_levels);
     let mut zero_suffix = 0;
     let mut best_eob = eob;
     let mut best_cost = 0u128;
@@ -344,7 +357,7 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
                 let rate = if is_last {
                     costs.rate(level, 0).0
                 } else {
-                    walk.costs(rates, c, true, level, Some(&empty))
+                    walk.costs(rates, c, true, level, Some(empty))
                         .rate(level, 0)
                         .0
                 };
@@ -359,7 +372,6 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
         }
         Ok(())
     })();
-    scratch.0 = Some([walk.levels, empty]);
     loop_result?;
 
     let cutoff = if zero_suffix + cost(0, rates.eob(block, 0)) < best_cost {
@@ -405,7 +417,8 @@ pub(crate) fn hide_parity<R: CoeffRates + ?Sized, E: From<KernelError>>(
     if coeffs.len() != scan.len() || levels.len() != scan.len() {
         return Err(shape().into());
     }
-    let mut walk = rates.is_some().then(|| Walk::new(block)).transpose()?;
+    let mut grid = rates.is_some().then(|| level_grid(block)).transpose()?;
+    let mut walk = grid.as_mut().map(|grid| Walk::new(block, grid));
     if let Some(walk) = &mut walk {
         walk.levels.set_hidden(true);
     }
@@ -483,7 +496,7 @@ struct Walk<'b> {
     #[cfg(test)]
     height: usize,
     scan: &'static [u16],
-    levels: CoeffLevels,
+    levels: &'b mut CoeffLevels,
     /// The chosen levels by position, capped at `maxLevel`.
     #[cfg(test)]
     chosen: Vec<u8>,
@@ -504,40 +517,24 @@ struct LevelCosts {
 }
 
 impl<'b> Walk<'b> {
-    fn new(block: &'b RdoqBlock<'b>) -> Result<Self, KernelError> {
-        let invalid = || shape_error(block);
-        if !(2..=5).contains(&block.log2_width) || !(2..=5).contains(&block.log2_height) {
-            return Err(invalid());
-        }
-        let (width, height) = (1 << block.log2_width, 1 << block.log2_height);
-        let levels = CoeffLevels::new(width, height, block.tx_type).map_err(|_| invalid())?;
-        Ok(Self::with_levels(block, width, height, levels))
-    }
-
-    fn with_levels(
-        block: &'b RdoqBlock<'b>,
-        width: usize,
-        height: usize,
-        levels: CoeffLevels,
-    ) -> Self {
-        #[cfg(not(test))]
-        let _ = height;
+    /// The walk of `block` over its zero grid `levels`.
+    fn new(block: &'b RdoqBlock<'b>, levels: &'b mut CoeffLevels) -> Self {
         Self {
             block,
-            width,
+            width: 1 << block.log2_width,
             #[cfg(test)]
-            height,
+            height: 1 << block.log2_height,
             scan: levels.scan(),
             levels,
             #[cfg(test)]
-            chosen: vec![0; width * height],
+            chosen: vec![0; 1 << (block.log2_width + block.log2_height)],
             hr_level_avg: 0,
         }
     }
 
     /// The cost of a zero level at scan index `c` before the last coefficient.
     fn zero_rate<R: CoeffRates + ?Sized>(&self, rates: &mut R, c: usize) -> u32 {
-        rates.base(&self.context(c, false, &self.levels))[0]
+        rates.base(&self.context(c, false, self.levels))[0]
     }
 
     /// The context at scan index `c` among the later `levels`.
@@ -546,7 +543,7 @@ impl<'b> Walk<'b> {
         let pos = usize::from(self.scan[c]);
         let (row, col) = (pos >> self.block.log2_width, pos & (self.width - 1));
         #[cfg(test)]
-        let (base_class, br_class) = if core::ptr::eq(levels, &raw const self.levels) {
+        let (base_class, br_class) = if core::ptr::eq(levels, self.levels) {
             self.classes(row, col)
         } else {
             (0, 0)
@@ -576,7 +573,7 @@ impl<'b> Walk<'b> {
         empty: Option<&CoeffLevels>,
     ) -> LevelCosts {
         let plane = self.block.plane;
-        let levels = empty.unwrap_or(&self.levels);
+        let levels = empty.unwrap_or(self.levels);
         let ctx = self.context(c, is_last, levels);
         let (row, col, is_lf) = (ctx.row, ctx.col, ctx.is_lf);
         let max = levels.max_level(c, is_lf, plane);

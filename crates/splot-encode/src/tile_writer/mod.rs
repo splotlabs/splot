@@ -1023,21 +1023,14 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                     continue;
                 }
                 let out = &mut levels[index];
-                let (tx_type, ist, _) = self.code_block_into(coder, &tx, out)?;
+                let (tx_type, ist, eob) = self.code_block_into(coder, &tx, out)?;
                 let tx = &mut blocks[index];
                 (tx.tx_type, tx.ist) = (tx_type, ist);
-                let eob = if out.is_empty() || self.syntax.uses_fsc(tx) {
-                    None
-                } else {
-                    Some(coeffs::eob(tx, out)?)
-                };
-                block_eobs[index] = eob.unwrap_or(0);
-                if self.syntax.skips_pixel_recon() {
+                block_eobs[index] = eob;
+                if self.syntax.skips_pixel_recon() || (needs_pred && eob == 0) {
                     self.syntax.publish_unit_only(index)?;
-                } else if let Some(eob) = eob {
-                    self.syntax.reconstruct_as_with_eob(index, tx, out, eob)?;
                 } else {
-                    self.syntax.reconstruct_as(index, tx, out)?;
+                    self.syntax.reconstruct_as_with_eob(index, tx, out, eob)?;
                 }
                 coder.reconstructed(self.syntax, tx)?;
                 done[index] = true;
@@ -1263,24 +1256,14 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                     .syntax
                     .inter_chroma_tx_type(leaf, &blocks[..index], &tx)?;
             }
-            let (tx_type, ist, _) = self.code_block_into(coder, &tx, &mut levels[index])?;
-            let known_eob = coder.take_last_eob();
+            let (tx_type, ist, eob) = self.code_block_into(coder, &tx, &mut levels[index])?;
             if tx.plane == 0 && tx_type != TxType::DctDct {
                 any_non_dct_luma = true;
             }
             (tx.tx_type, tx.ist) = (tx_type, ist);
             blocks[index] = tx;
-            let eob = if levels[index].is_empty() {
-                0
-            } else if let Some(eob) = known_eob {
-                eob
-            } else {
-                coeffs::eob(&tx, &levels[index])?
-            };
             eobs[index] = eob;
-            if eob > 0 {
-                skip = false;
-            }
+            skip &= eob == 0;
         }
         if !skip {
             self.syntax.reconstruct_inter_with_eobs(
@@ -1357,9 +1340,14 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         coder: &mut impl ResidualCoder,
         tx: &TransformBlock,
         out: &mut Vec<i32>,
-    ) -> Result<(TxType, Ist, u8)> {
+    ) -> Result<(TxType, Ist, usize)> {
         if tx.plane != 0 {
-            return code_as_into(self.syntax, coder, tx, out);
+            let (tx_type, ist, _) = code_as_into(self.syntax, coder, tx, out)?;
+            return Ok((
+                tx_type,
+                ist,
+                coeffs::known_eob(tx, out, coder.take_last_eob())?,
+            ));
         }
         let tx_types = if coder.prefers_dct_only()
             && self.syntax.leaf_is_inter()
@@ -1370,8 +1358,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         } else {
             self.syntax.allowed_luma_tx_types(tx)?
         };
-        let (mut tx_type, mut ist, mut cctx) =
-            coder.code_luma_into(self.syntax, tx, &tx_types, out)?;
+        let (mut tx_type, mut ist, _) = coder.code_luma_into(self.syntax, tx, &tx_types, out)?;
         if !tx_types.contains(&tx_type) {
             return Err(TileWriterError::Unsupported(
                 "luma transform type outside the offered types",
@@ -1382,19 +1369,19 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             ist,
             ..*tx
         };
-        if coded.ist != Ist::OFF && !self.syntax.ist_coded(&coded, coeffs::eob(&coded, out)?)? {
+        let mut eob = coeffs::known_eob(&coded, out, coder.take_last_eob())?;
+        if coded.ist != Ist::OFF && !self.syntax.ist_coded(&coded, eob)? {
             let tx = TransformBlock {
                 ist: Ist::OFF,
                 ..coded
             };
-            (tx_type, ist, cctx) = code_as_into(self.syntax, coder, &tx, out)?;
+            (tx_type, ist, _) = code_as_into(self.syntax, coder, &tx, out)?;
+            eob = coeffs::known_eob(&tx, out, coder.take_last_eob())?;
         }
         if out.is_empty() {
-            tx_type = tx.tx_type;
-            return Ok((tx_type, ist, cctx));
+            return Ok((tx.tx_type, ist, 0));
         }
         let coded = TransformBlock { tx_type, ..*tx };
-        let eob = coeffs::eob(&coded, out)?;
         let inferred = if eob == 0 {
             Some(tx.tx_type)
         } else {
@@ -1409,11 +1396,12 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                     tx_type: new_type,
                     ..*tx
                 };
-                (tx_type, ist, cctx) = code_as_into(self.syntax, coder, &tx, out)?;
+                (tx_type, ist, _) = code_as_into(self.syntax, coder, &tx, out)?;
+                eob = coeffs::known_eob(&tx, out, coder.take_last_eob())?;
             }
             _ => {}
         }
-        Ok((tx_type, ist, cctx))
+        Ok((tx_type, ist, eob))
     }
 }
 

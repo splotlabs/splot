@@ -406,7 +406,7 @@ pub(super) fn maybe_pick_screen_intra(
                 };
                 syntax.predict(0)?;
                 let d = coder.code(syntax, &tx)?;
-                coder.luma_cost(syntax, &tx, &d.levels)
+                coder.luma_cost(syntax, &tx, (&d.levels, None), u128::MAX)
             };
             if let (Some(c_dct), Some(c_fsc)) = (
                 codable(eval_mode(syntax, coder, dct_modes))?.flatten(),
