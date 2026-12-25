@@ -262,17 +262,21 @@ impl<T: ReconSample> OwnedFilterFrontier<T> {
             Ok(Self { setup, rows, deblock, carry, next: 0 })
         };
         pub(crate) fn stripes(&self) -> usize => self.setup.as_ref().as_ref().map_or(0, |s| s.ranges.len());
+        /// Deblocks what the next stripe needs and gives its job: none after the last stripe or after an error.
         pub(crate) fn advance(&mut self, backend: SimdBackend) -> Result<Option<OwnedFilterJob<T>>> => {
             let setup = setup_ref(&self.setup)?;
             let Some(range) = setup.ranges.get(self.next) else { return Ok(None); };
+            let stripe = core::mem::replace(&mut self.next, usize::MAX);
             advance_deblock_for_stripe(backend, self.deblock.as_mut(), &mut self.rows, range, setup.window_margin(), setup.subsampling.1, setup.bit_depth)?;
-            let stripe = self.next;
-            self.next += 1;
-            OwnedFilterSetup::window_job(&self.setup, stripe, &mut self.rows, &mut self.carry)?.ok_or_else(lr_pipeline_state_error).map(Some)
+            let job = OwnedFilterSetup::window_job(&self.setup, stripe, &mut self.rows, &mut self.carry)?.ok_or_else(lr_pipeline_state_error)?;
+            self.next = stripe + 1;
+            Ok(Some(job))
         };
-        /// Filters every stripe, on the threads of `workers` if given: they deblock one after the other and run the later stages side by side.
+        /// Filters every stripe, on the threads of `workers` if given: they deblock one after the other and run the later stages side by side. A frame without later stages stays on this thread.
         pub(crate) fn run(self, backend: SimdBackend, external_deblocked: Option<ExternalDeblocked<'_, T>>, workers: Option<&WorkerPool>) -> Result<OwnedFilterFinish<T>> => {
-            let stripes = 0..self.stripes();
+            let setup = setup_ref(&self.setup)?;
+            let (stripes, grids) = (0..setup.ranges.len(), setup.resolved_grids(None));
+            let workers = workers.filter(|_| setup.ranges.iter().any(|&range| !setup.stripe_plan_with(&grids, range, false).in_place[0]));
             let frontier = Mutex::new(self);
             let filter = |_| {
                 let job = frontier.lock().advance(backend)?;

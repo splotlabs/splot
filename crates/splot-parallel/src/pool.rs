@@ -354,9 +354,9 @@ impl WorkerPool {
         })
     }
 
-    /// This pool, for jobs with short items that do not start jobs: the thread that starts
-    /// one runs only its items and then waits. Otherwise it can take an item of another job
-    /// meanwhile, which can last longer and hold its memory on top of what this thread holds.
+    /// This pool, for maps over short items that do not start jobs: a worker that starts one
+    /// runs only its items and then waits. Otherwise it can take an item of another job, urgent
+    /// or not, which can last longer and hold its memory on top of what this worker holds.
     #[must_use]
     pub fn own_items(&self) -> Self {
         Self {

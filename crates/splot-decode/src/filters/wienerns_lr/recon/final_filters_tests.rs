@@ -182,16 +182,22 @@ fn inline_mt_restored_bru_and_lr_block_helpers() {
     });
 
     let core_bru = Arc::new(full_core(&tr1, &tr1, false));
-    assert!(populate_sink(make_ws::<u8>(w, h, BitDepth::Eight, 11), (w, h), BitDepth::Eight, &core_bru, &tr1, false, Some(BruModeMap::new(32, 32, 16).unwrap())).into_owned_filter_setup(Arc::clone(&core_bru), false, None).is_err());
-    let bru = |workers| {
-        let active = BruModeMap::new(32, 32, 16).unwrap();
-        for sr in 0..2 { for sc in 0..2 { active.set(sr * 16, sc * 16, u8::from(sc == 0)); } }
-        let sink = populate_sink(make_ws::<u8>(w, h, BitDepth::Eight, 11), (w, h), BitDepth::Eight, &core_bru, &tr1, false, Some(active));
-        with_auto_backend!(backend => {
-            planes(sink.into_filtered_frame(backend, Arc::clone(&core_bru), false, DeblockQuantDeltas::default(), None, workers).unwrap().0.unwrap())
-        })
+    let sink = |modes| populate_sink(make_ws::<u8>(w, h, BitDepth::Eight, 11), (w, h), BitDepth::Eight, &core_bru, &tr1, false, modes);
+    assert!(sink(Some(BruModeMap::new(32, 32, 16).unwrap())).into_owned_filter_setup(Arc::clone(&core_bru), false, None).is_err());
+    let active = || {
+        let modes = BruModeMap::new(32, 32, 16).unwrap();
+        for sr in 0..2 { for sc in 0..2 { modes.set(sr * 16, sc * 16, u8::from(sc == 0)); } }
+        Some(modes)
     };
-    assert_eq!(bru(None), bru(Some(&pool)));
+    let run = |sink: WienerNsLrReconSink<u8>, workers| with_auto_backend!(backend => {
+        sink.into_filtered_frame(backend, Arc::clone(&core_bru), false, DeblockQuantDeltas::default(), None, workers).ok().map(|frame| planes(frame.0.unwrap()))
+    });
+    assert!(run(sink(active()), None).is_some_and(|frame| run(sink(active()), Some(&pool)) == Some(frame)));
+    for workers in [None, Some(&pool)] {
+        let mut broken = sink(None);
+        broken.fields.filter_records.lr_unit_filters.clear();
+        assert!(run(broken, workers).is_none() && run(sink(None), workers).is_some());
+    }
 
     let mk = |plane, x, y| WienerNsLrSourceBlock {
         plane, unit_row: 0, unit_col: 0, restoration_type: LrUnitRestorationType::WienerNonsep, x, y, width: 32, height: 32,
