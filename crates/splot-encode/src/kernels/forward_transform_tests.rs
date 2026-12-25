@@ -466,3 +466,96 @@ fn encoder_kernel_timings_pair_sum() {
         }
     }
 }
+
+#[test]
+fn forward_cached_matches_direct_across_all_shapes_and_types() {
+    let mut rng = Residuals(0x517C_C1B7_2722_0A95);
+    let mut slots: [Vec<i32>; ForwardTransform2d::CACHE_SLOTS] = Default::default();
+    for &(lw, lh) in &SHAPES {
+        for bd in [BitDepth::Eight, BitDepth::Ten] {
+            let residual = rng.block(1 << (lw + lh), u32::from(bd.bits()));
+            let mut valid = 0u8;
+            let len = (1 << lw.min(5)) * (1 << lh.min(5));
+            let mut direct = vec![0i32; len];
+            let mut cached = vec![0i32; len];
+            for row in KINDS {
+                for col in KINDS {
+                    let tx = ForwardTransform2d::new(lw, lh, row, col, bd).unwrap();
+                    SimdKernels
+                        .forward_transform_2d(&tx, &residual, &mut direct)
+                        .unwrap();
+                    tx.forward_cached(&residual, (&mut slots, &mut valid), &mut cached)
+                        .unwrap();
+                    assert_eq!(cached, direct, "{lw}x{lh} {row:?}/{col:?} {bd:?}");
+                }
+            }
+            let expected_valid = if lw >= 5 || lh >= 5 {
+                0
+            } else {
+                ((1u8 << KINDS.len()) - 1) & !1
+            };
+            assert_eq!(valid, expected_valid, "{lw}x{lh} {bd:?}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "microbenchmark"]
+fn forward_cached_16_types_microbench() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let kinds = [
+        InverseTransform2dDim::Kernel(InverseTransform1dType::Dct),
+        InverseTransform2dDim::Kernel(InverseTransform1dType::Adst),
+        InverseTransform2dDim::Kernel(InverseTransform1dType::Fdst),
+        InverseTransform2dDim::Identity,
+    ];
+    let mut rng = Residuals(0x9E37_79B9_7F4A_7C15);
+    let mut slots: [Vec<i32>; ForwardTransform2d::CACHE_SLOTS] = Default::default();
+    for (lw, lh, iters) in [
+        (2, 2, 40_000),
+        (3, 3, 20_000),
+        (4, 4, 8_000),
+        (4, 3, 12_000),
+    ] {
+        let residual = rng.block(1 << (lw + lh), 8);
+        let txs: Vec<_> = kinds
+            .iter()
+            .flat_map(|&r| {
+                kinds
+                    .iter()
+                    .map(move |&c| ForwardTransform2d::new(lw, lh, r, c, BitDepth::Eight).unwrap())
+            })
+            .collect();
+        let mut coeffs = vec![0i32; 1 << (lw + lh)];
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            for tx in &txs {
+                SimdKernels
+                    .forward_transform_2d(tx, black_box(&residual), &mut coeffs)
+                    .unwrap();
+                black_box(&coeffs);
+            }
+        }
+        let direct = t0.elapsed();
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            let mut valid = 0u8;
+            for tx in &txs {
+                tx.forward_cached(black_box(&residual), (&mut slots, &mut valid), &mut coeffs)
+                    .unwrap();
+                black_box(&coeffs);
+            }
+        }
+        let cached = t1.elapsed();
+        eprintln!(
+            "{}x{}: direct={:.2}ms cached={:.2}ms speedup={:.3}x",
+            1 << lw,
+            1 << lh,
+            direct.as_secs_f64() * 1000.0,
+            cached.as_secs_f64() * 1000.0,
+            direct.as_secs_f64() / cached.as_secs_f64()
+        );
+    }
+}

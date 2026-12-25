@@ -281,6 +281,7 @@ pub(crate) struct ForwardTransform2d {
     log2_height: u32,
     pair_width: bool,
     pair_height: bool,
+    row_kind: u8,
     row: &'static ForwardMatrix,
     col: &'static ForwardMatrix,
     row_shift: Shift,
@@ -288,6 +289,9 @@ pub(crate) struct ForwardTransform2d {
 }
 
 impl ForwardTransform2d {
+    /// Cached row-pass buffers (`0..KINDS.len()`) for separable transforms up to 16x16.
+    pub(crate) const CACHE_SLOTS: usize = KINDS.len();
+
     /// The forward transform for an original `2^log2_width x 2^log2_height`
     /// block whose decoder pass types are `row_type` / `col_type` (the
     /// § 7.15.4.1 `get_transform_1d_type` results) at `bit_depth`.
@@ -320,16 +324,59 @@ impl ForwardTransform2d {
             24 + lw + lh + pairs + 2 * EXTRA_BITS - u32::from(row_shift) - u32::from(col_shift);
         let bits = u32::from(bit_depth.bits()) + pairs + lw + lh + 2 * EXTRA_BITS + u32::from(odd);
         let row_shift = bits.saturating_sub(18);
+        let row_kind = KINDS.iter().position(|&k| k == row_type).unwrap_or(0);
         Ok(Self {
             log2_width: lw,
             log2_height: lh,
             pair_width: log2_width > 5,
             pair_height: log2_height > 5,
-            row: &MATRICES[matrix_index(row_type, lw, odd)],
+            row_kind: row_kind as u8,
+            row: &MATRICES[row_kind * 8 + (lw as usize - 2) * 2 + usize::from(odd)],
             col: &MATRICES[matrix_index(col_type, lh, false)],
             row_shift: Shift::new(row_shift),
             col_shift: Shift::new(total - row_shift),
         })
+    }
+
+    /// Transforms `residual` into `coeffs`, caching non-diagonal 1D row passes
+    /// in `cache` across separable types of one block (blocks `<= 16x16` offer
+    /// up to 16 types sharing 4 row transforms).
+    ///
+    /// # Errors
+    /// Returns [`KernelError::BufferLength`] if `residual` or `coeffs` does not
+    /// match this transform's shape.
+    pub(crate) fn forward_cached(
+        &self,
+        residual: &[i32],
+        (slots, valid): (&mut [Vec<i32>; Self::CACHE_SLOTS], &mut u8),
+        coeffs: &mut [i32],
+    ) -> Result<(), KernelError> {
+        if self.log2_width == 5
+            || self.log2_height == 5
+            || matches!(self.row.plan, MatrixPlan::Diagonal(_))
+        {
+            return forward_simd(self, residual, coeffs);
+        }
+        self.check_buffers(residual, coeffs)?;
+        let len = self.coeff_width() * self.coeff_height();
+        let kind = usize::from(self.row_kind);
+        let bit = 1u8 << kind;
+        let row_buf = &mut slots[kind];
+        if *valid & bit != 0 && row_buf.len() >= len {
+            let row_slice = &row_buf[..len];
+            super::encode_simd!(simd => col_pass_kernel(simd, self, row_slice, coeffs));
+            return Ok(());
+        }
+        if row_buf.len() < len {
+            row_buf.resize(len, 0);
+        }
+        let row_slice = &mut row_buf[..len];
+        super::encode_simd!(simd => {
+            row_pass_kernel(simd, self, residual, row_slice);
+            col_pass_kernel(simd, self, row_slice, coeffs);
+        });
+        *valid |= bit;
+        Ok(())
     }
 
     #[inline]
@@ -1127,6 +1174,32 @@ fn forward_2d<S: Simd>(
         column_pass_of::<S, i32x4<S>>(simd, tx, tmp, coeffs);
     } else {
         column_pass_of::<S, i32x8<S>>(simd, tx, tmp, coeffs);
+    }
+}
+
+#[inline]
+fn row_pass_kernel<S: Simd>(simd: S, tx: &ForwardTransform2d, input: &[i32], row_out: &mut [i32]) {
+    if tx.coeff_height() == 4 {
+        row_pass::<S, i32x4<S>>(simd, tx, input, row_out, None);
+    } else {
+        row_pass::<S, i32x8<S>>(simd, tx, input, row_out, None);
+    }
+}
+
+#[inline]
+fn col_pass_kernel<S: Simd>(simd: S, tx: &ForwardTransform2d, row_out: &[i32], coeffs: &mut [i32]) {
+    if let MatrixPlan::Diagonal(cs) = tx.col.plan {
+        for (src, dst) in row_out.chunks_exact(8).zip(coeffs.chunks_exact_mut(8)) {
+            (i32x8::from_slice(simd, src) * cs)
+                .round_shift(tx.col_shift)
+                .store_slice(dst);
+        }
+        return;
+    }
+    if tx.coeff_width() == 4 {
+        column_pass_of::<S, i32x4<S>>(simd, tx, row_out, coeffs);
+    } else {
+        column_pass_of::<S, i32x8<S>>(simd, tx, row_out, coeffs);
     }
 }
 
