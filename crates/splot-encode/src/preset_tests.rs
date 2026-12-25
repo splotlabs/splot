@@ -566,7 +566,7 @@ fn validate_rejects_unsupported_ranges() {
         (&[("tip_output_search", "3")], "tip_output_search"),
         (&[("quant_matrices", "5")], "quant_matrices"),
         (&[("opfl", "false")], "tip_refinemv"),
-        (&[("warp", "3")], "warp"),
+        (&[("warp", "4")], "warp"),
         (&[("global_motion", "3")], "global_motion"),
         (&[("compound_types", "4")], "compound_types"),
         (&[("intrabc_morph", "1"), ("bawp", "0")], "intrabc_morph"),
