@@ -507,3 +507,76 @@ fn candidates_bracket_the_coefficient() {
         }
     }
 }
+
+#[test]
+fn ac_step_matches_candidates_and_all_zero_early_exit() {
+    for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+        let bound = 1i32 << (7 + u32::from(bit_depth.bits()));
+        for dq_denom in [2u32, 4, 8] {
+            for ac_q2 in [2u32, 17, 320, 4097, 1 << 24] {
+                let b = RdoqBlock {
+                    dc_q2: ac_q2,
+                    ac_q2,
+                    dq_denom,
+                    bit_depth,
+                    log2_width: 2,
+                    log2_height: 2,
+                    plane: 0,
+                    tx_type: TxType::DctDct,
+                    qm: None,
+                };
+                let step = super::AcStep::for_block(&b).unwrap();
+                let t = step.thresh as i32;
+                let mut edges = vec![
+                    0,
+                    1,
+                    -1,
+                    t - 1,
+                    -t + 1,
+                    t,
+                    -t,
+                    t + 1,
+                    -t - 1,
+                    bound - 1,
+                    -bound,
+                    bound,
+                    i32::MAX,
+                    i32::MIN,
+                ];
+                let mut s = 0x51a7_u32 ^ ac_q2 ^ dq_denom;
+                for _ in 0..32 {
+                    s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    edges.push(s as i32);
+                }
+                for coeff in edges {
+                    assert_eq!(
+                        step.candidates(coeff),
+                        candidates(&b, 1, coeff),
+                        "{bit_depth:?} denom={dq_denom} q2={ac_q2} c={coeff}"
+                    );
+                }
+            }
+        }
+    }
+    let mut syntax = tcq_syntax(BitDepthIdc::Eight);
+    let block = tx(0, 1, TxType::DctDct);
+    let b = RdoqBlock {
+        dc_q2: 320,
+        ac_q2: 320,
+        dq_denom: 2,
+        bit_depth: BitDepth::Eight,
+        log2_width: 3,
+        log2_height: 3,
+        plane: 0,
+        tx_type: TxType::DctDct,
+        qm: None,
+    };
+    let mut rows = RowCaches::default();
+    let mut rates = CdfCoeffRates::new(&mut syntax, &block, &mut rows);
+    let mut scratch = TcqScratch::default();
+    let coeffs = [19i32; 64];
+    let mut levels = [7i32; 64];
+    let eob = tcq(&b, &coeffs, (&mut rates, &mut scratch), 1024, &mut levels).unwrap();
+    assert_eq!(eob, 0);
+    assert!(levels.iter().all(|&l| l == 0));
+}
