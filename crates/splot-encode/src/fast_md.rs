@@ -930,11 +930,7 @@ fn choose_inter_leaf(
                 }
             }
             let new_modes = single_inter_modes(0, InterMode::New, drl, snapped);
-            let score = if found_sad == mvd_sad && snapped == found {
-                0
-            } else {
-                costs.satd(syntax, (0, snapped))?
-            };
+            let score = costs.satd(syntax, (0, snapped))?;
             consider(
                 &mut best,
                 score,
