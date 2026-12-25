@@ -670,6 +670,9 @@ pub struct PresetParams {
     /// default. With `integer_mv` on, `allow_screen_content_tools` stays set
     /// even when palette search is off (§ 5.18.3.3).
     pub palette: bool,
+    /// Try all palette sizes `2..=8` up to 128 distinct luma values and add
+    /// neighbor `PaletteCache`-snapped candidates (§ 5.20.8.1) in RD.
+    pub palette_rdo: bool,
     /// Key and `intra_only` frames code `allow_intrabc`, and each leaf of
     /// at most 64x64 (other than 64x64) gets an RD trial of the closest
     /// earlier copy of its luma that the block hashes find. Off in every
