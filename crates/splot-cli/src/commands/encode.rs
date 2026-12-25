@@ -100,6 +100,9 @@ pub(crate) struct EncodeArgs {
     /// Worker-thread policy: `auto` (default), a positive integer, or `0` (alias for auto).
     #[arg(long, default_value_t = ThreadCount::Auto)]
     threads: ThreadCount,
+    /// Code N key-frame sections, each from one key frame to the next, at the same time: the same output in less time on more threads, for the memory of all their frames. Needs constant QP or CRF without film grain, layers, `--bru` or a resize schedule; other streams code in order. The default is 1; at preset 0 without `--low-delay` it is 4 for each thread, within 1 GiB of input frames, and the encoder takes up to 4 times that memory.
+    #[arg(long, value_name = "N")]
+    sections: Option<NonZeroU32>,
     /// `auto`, or tile columns x rows, each a power of two up to 64. More tiles code faster on more threads and cost some compression. `auto` codes one tile; presets 8 to 10 code two tiles from 259200 luma samples per frame and four from 518400, but not for screen content or lossless coding.
     #[arg(long, value_name = "COLSxROWS", value_parser = parse_tiles, default_value = "auto")]
     tiles: TileLayout,
@@ -323,7 +326,7 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
         copy: [
             qp, lossless, crf, max_bitrate, bitrate, buffer, initial_buffer, two_pass, preset,
             low_delay, bru, fast_decode, multi_frame_header, still, decoder_model, embedded_layers,
-            extended_layer, atlas, threads, tile_groups, disable_loopfilters_across_tiles, limit,
+            extended_layer, atlas, threads, sections, tile_groups, disable_loopfilters_across_tiles, limit,
             resize_denominator, bridge_frames, crop, profile, film_grain, denoise_noise_level,
             film_grain_overlap, film_grain_update, cbr_padding, color_primaries,
             transfer_characteristics, matrix_coefficients, sar, timing_info, mastering_display,

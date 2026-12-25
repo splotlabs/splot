@@ -30,7 +30,7 @@ impl TrialCoder<'_, '_> {
                     ..IntraModes::DC
                 });
             self.rank(leaf, base, LUMA, &mut ranked)?;
-            ranked.sort_by_key(|&(satd, _)| satd);
+            sort_by_satd(&mut ranked);
             let limit = gate.or(cross_gate);
             if let (Some(limit), Some(&(satd, _))) = (limit, ranked.first())
                 && satd > limit
@@ -46,7 +46,7 @@ impl TrialCoder<'_, '_> {
                         ..IntraModes::DC
                     });
                 self.rank(leaf, extra, LUMA, &mut ranked)?;
-                ranked.sort_by_key(|&(satd, _)| satd);
+                sort_by_satd(&mut ranked);
             }
         } else {
             let base = INTRA_MODES.iter().map(|&y_mode| IntraModes {
@@ -54,7 +54,7 @@ impl TrialCoder<'_, '_> {
                 ..IntraModes::DC
             });
             self.rank(leaf, base, LUMA, &mut ranked)?;
-            ranked.sort_by_key(|&(satd, _)| satd);
+            sort_by_satd(&mut ranked);
         }
         if staged
             && self.motion.is_some()
@@ -133,7 +133,7 @@ impl TrialCoder<'_, '_> {
             });
             let mut ranked = Vec::with_capacity(dir_len * MRL_LINES.len());
             self.rank(leaf, lines, LUMA, &mut ranked)?;
-            ranked.sort_by_key(|&(satd, _)| satd);
+            sort_by_satd(&mut ranked);
             ranked.truncate(usize::from(self.preset.mrl_trials));
             shortlist.extend(
                 ranked
@@ -160,7 +160,7 @@ impl TrialCoder<'_, '_> {
         });
         let mut ranked = Vec::with_capacity(usize::from(modes) * 2);
         self.rank(leaf, candidates, LUMA, &mut ranked)?;
-        ranked.sort_by_key(|&(satd, _)| satd);
+        sort_by_satd(&mut ranked);
         let trials = usize::from(self.preset.dip_trials.max(1));
         #[cfg(test)]
         if trials > 1 {
