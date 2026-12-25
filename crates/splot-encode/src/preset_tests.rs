@@ -558,7 +558,7 @@ fn validate_rejects_unsupported_ranges() {
         (&[("interintra_search", "2")], "interintra_search"),
         (&[("sdp_chroma_search", "2")], "sdp_chroma_search"),
         (&[("extended_sdp", "3")], "extended_sdp"),
-        (&[("warp_interintra", "3")], "warp_interintra"),
+        (&[("warp_interintra", "4")], "warp_interintra"),
         (&[("bawp_search", "3")], "bawp_search"),
         (&[("tip", "3")], "tip"),
         (&[("cdf_update_tile", "2")], "cdf_update_tile"),

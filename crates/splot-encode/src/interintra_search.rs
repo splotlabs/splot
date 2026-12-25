@@ -96,8 +96,9 @@ impl TrialCoder<'_, '_> {
     }
 
     /// The `WARPMV` `base` with its best smooth-mask `warp_inter_intra`
-    /// mode and, with `preset.warp_interintra` 2, its best wedge under that
-    /// mode, each scored as [`Self::cheapest_variant`] scores them; empty
+    /// mode, with `preset.warp_interintra >= 2` its best wedge under that
+    /// mode, and with `3` every mode again under the winning wedge
+    /// (§ 5.20.7.15), each scored as [`Self::cheapest`] scores them; empty
     /// where the block codes none.
     pub(super) fn warp_interintra_choice(
         &mut self,
@@ -117,7 +118,7 @@ impl TrialCoder<'_, '_> {
         };
         let mut out = [Some(best), None];
         if let (
-            2,
+            2..,
             InterPrediction::Warp(WarpModes {
                 interintra: Some(ii),
                 ..
@@ -125,7 +126,18 @@ impl TrialCoder<'_, '_> {
         ) = (self.preset.warp_interintra, best)
         {
             let wedges = (0..WEDGE_TYPES).map(|index| with(ii.mode, Some(index)));
-            out[1] = self.cheapest(leaf, motion, wedges)?;
+            let wedge = self.cheapest(leaf, motion, wedges)?;
+            out[1] = if self.preset.warp_interintra >= 3
+                && let Some(InterPrediction::Warp(WarpModes {
+                    interintra: Some(winner),
+                    ..
+                })) = wedge
+            {
+                let modes = (0..INTERINTRA_MODES).map(|mode| with(mode, winner.wedge));
+                self.cheapest(leaf, motion, modes)?
+            } else {
+                wedge
+            };
         }
         Ok(out)
     }

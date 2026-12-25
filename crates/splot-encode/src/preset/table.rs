@@ -322,7 +322,7 @@ preset_table! {
         compound_amvd:         [false, false, false, false, false, false, false, false, false, false, false],
         "Test adaptive motion-vector differences for TIP NEWMV. Requires the first mvd_tools flag and tip_newmv."
         tip_amvd:              [false, false, false, false, false, false, false, false, false, false, false],
-        "Test warp with smooth inter-intra masks, or also wedge masks at level 2. Requires warp." [0, 2]
+        "Test warp with smooth inter-intra masks, wedge masks at level 2, and wedge mode re-search at level 3. Requires warp." [0, 3]
         warp_interintra:       [    2,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Test local warp for compound NEW_NEWMV. Requires warp."
         compound_local_warp:   [ true, false, false, false, false, false, false, false, false, false, false],

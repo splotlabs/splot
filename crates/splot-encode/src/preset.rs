@@ -320,8 +320,9 @@ pub struct PresetParams {
     /// cheaper coding. Off in every row (not measured at p0).
     pub tip_amvd: bool,
     /// With `warp`, the best `WARPMV` of a leaf also tries each smooth-mask
-    /// `warp_inter_intra` mode (§ 5.20.7.15), and at `2` each wedge, by luma
-    /// SATD, `0..=2`. `2` at p0; `0` in p1..p10.
+    /// `warp_inter_intra` mode (§ 5.20.7.15), at `2` each wedge under that
+    /// mode, and at `3` all modes again under the winning wedge, by luma SATD,
+    /// `0..=3`. `2` at p0; `0` in p1..p10.
     pub warp_interintra: u8,
     /// With `warp`, each compound `NEW_NEWMV` trial also tries
     /// `use_local_warp` (§ 5.20.7.14). On at p0; off in p1..p10.
