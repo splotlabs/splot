@@ -1152,6 +1152,22 @@ fn choose_inter_leaf(
                 try_comp(comp, 6, vectors)?;
             }
         }
+        if inputs.preset.opfl
+            && let Some((_, dist, bits, vectors, comp)) = best_comp
+            && dist > area
+            && best.is_some_and(|(_, d, ..)| dist <= d.saturating_mul(5) / 4)
+            && codable(syntax.compound_refinements(leaf, comp).map_err(Into::into))?
+                .is_some_and(|(reads_optflow, ..)| reads_optflow)
+        {
+            let pred = InterPrediction::Compound(CompoundModes {
+                optflow: true,
+                ..comp
+            });
+            if let Some(satd) = luma_prediction_satd(syntax, leaf, pred)? {
+                let choice = LeafChoice::inter(pred);
+                consider(&mut best, satd, bits + 1, vectors, choice);
+            }
+        }
         if inputs.preset.compound_types > 0
             && let Some((_, dist, bits, vectors, comp)) = best_comp
             && dist > 2 * area

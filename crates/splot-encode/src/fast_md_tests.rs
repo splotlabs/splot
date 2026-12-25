@@ -901,11 +901,11 @@ fn fast_md_level2_base_frame_searches_its_second_past_reference() {
 
 /// New noise in every frame makes the mean of two references a better
 /// prediction than one reference. Preset 10 has `tip` 0 and
-/// `compound_candidates` 1. Level 2 tries references 0 to 2, so a `NEARMV` of
-/// a later one is TIP.
+/// `compound_candidates` 1, and only preset 8 has `opfl`. Level 2 tries
+/// references 0 to 2, so a `NEARMV` of a later one is TIP.
 #[test]
 fn fast_md_level2_codes_tip_second_skip_mode_and_searched_compounds() {
-    for (preset, has_all) in [(9, true), (10, false)] {
+    for (preset, has_all, has_optflow) in [(8, true, true), (9, true, false), (10, false, false)] {
         let mut cfg = Config::new(192, 128);
         cfg.preset = Preset::new(preset).unwrap();
         cfg.rate_control = RateControlMode::ConstantQp { qp: 140 };
@@ -934,12 +934,15 @@ fn fast_md_level2_codes_tip_second_skip_mode_and_searched_compounds() {
         }
         encoder.flush().unwrap();
         while encoder.receive_packet().unwrap().is_some() {}
-        let [mut skip, mut tip, mut compound] = [0; 3];
+        let [mut skip, mut tip, mut compound, mut optflow] = [0; 4];
         for event in encoder.take_decision_trace().unwrap().events {
             if let DecisionEvent::Committed(node) = event
                 && let CommittedData::Block(leaf) = node.data
                 && let LeafPrediction::Inter(prediction) = leaf.prediction
             {
+                if let InterPrediction::Compound(modes) = prediction {
+                    optflow += usize::from(modes.optflow);
+                }
                 match prediction {
                     InterPrediction::SkipMode { drl: 1 } => skip += 1,
                     InterPrediction::Single(modes) if modes.ref_frame > 2 => tip += 1,
@@ -956,9 +959,9 @@ fn fast_md_level2_codes_tip_second_skip_mode_and_searched_compounds() {
             }
         }
         assert_eq!(
-            [skip > 0, tip > 0, compound > 0],
-            [true, has_all, has_all],
-            "preset {preset}: {skip} SKIPMODE, {tip} TIP, {compound} compound"
+            [skip > 0, tip > 0, compound > 0, optflow > 0],
+            [true, has_all, has_all, has_optflow],
+            "preset {preset}: {skip} SKIPMODE, {tip} TIP, {compound} compound, {optflow} optical flow"
         );
     }
 }
