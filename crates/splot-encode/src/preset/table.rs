@@ -338,7 +338,7 @@ preset_table! {
         mvd_tools:             [[false, true, true], [false; 3], [false; 3], [false, true, true], [false, true, true], [false, true, true], [false, true, true],
                                [false; 3], [false; 3], [false; 3], [false; 3]],
         "Interpolation filter search depth. Zero uses the EIGHTTAP filter." [0, 2]
-        interp_filter_search:  [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
+        interp_filter_search:  [    0,     0,     0,     0,     0,     0,     0,     0,     1,     1,     1],
         "Carry symbol probabilities from a reference frame into an inter frame."
         cdf_carry:             [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Average symbol probabilities across tiles. Requires cdf_carry."

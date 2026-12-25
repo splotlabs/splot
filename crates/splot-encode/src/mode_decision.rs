@@ -948,23 +948,10 @@ impl<'a> TrialCoder<'a, '_> {
     /// Sets the filter of `prediction` at `leaf`, which reads one, to the
     /// [`INTERP_FILTERS`] entry whose luma prediction SATD at the decoded
     /// vectors plus `interp_filter` rate is lowest; ties keep the earlier.
-    /// Full-pel vectors predict luma alike with every filter, so their SATD
-    /// is not computed.
     fn choose_filter(&mut self, leaf: &LeafBlock, prediction: &mut InterPrediction) -> Result<()> {
         let Some(motion) = self.motion else {
             return Ok(());
         };
-        let (refs, list_len) = match *prediction {
-            InterPrediction::Single(modes) => ([modes.ref_frame, 0], 1),
-            InterPrediction::Compound(modes) => ([modes.refs.0, modes.refs.1], 2),
-            InterPrediction::SkipMode { .. } | InterPrediction::Warp(_) => return Ok(()),
-        };
-        let mvs = self.syntax.inter_mvs(leaf, *prediction)?;
-        let lists_buf = [(refs[0], mvs[0]), (refs[1], mvs[1])];
-        let lists = &lists_buf[..list_len];
-        let full_pel = lists
-            .iter()
-            .all(|(_, mv)| mv.row % FULL_PEL == 0 && mv.col % FULL_PEL == 0);
         let mut best: Option<(u64, InterpolationFilter)> = None;
         for filter in INTERP_FILTERS {
             let candidate = with_filter(*prediction, filter);
@@ -975,12 +962,8 @@ impl<'a> TrialCoder<'a, '_> {
             {
                 return Ok(());
             }
-            let satd = if full_pel {
-                0
-            } else {
-                motion.prediction_satd(self.syntax, lists, filter, leaf_rect(leaf)?)?
-            };
-            let cost = satd + motion.bits_cost(sink.bits);
+            let satd = filter_satd(self.syntax, motion, leaf, candidate)?;
+            let cost = satd.unwrap_or(0) + motion.bits_cost(sink.bits);
             if best.is_none_or(|(best_cost, _)| cost < best_cost) {
                 best = Some((cost, filter));
             }
@@ -1795,7 +1778,10 @@ fn candidate_class(prediction: InterPrediction) -> CandidateClass {
 }
 
 /// `prediction` with `interp_filter = filter`.
-fn with_filter(prediction: InterPrediction, filter: InterpolationFilter) -> InterPrediction {
+pub(crate) fn with_filter(
+    prediction: InterPrediction,
+    filter: InterpolationFilter,
+) -> InterPrediction {
     match prediction {
         InterPrediction::Single(modes) => InterPrediction::Single(InterModes { filter, ..modes }),
         InterPrediction::Compound(modes) => {
@@ -1803,6 +1789,32 @@ fn with_filter(prediction: InterPrediction, filter: InterpolationFilter) -> Inte
         }
         other @ (InterPrediction::SkipMode { .. } | InterPrediction::Warp(_)) => other,
     }
+}
+
+/// The luma SATD of `prediction` at `leaf` with its filter. `None` for a
+/// prediction without a filter of its own and for vectors of whole samples,
+/// which every filter predicts alike from a reference of the same size.
+pub(crate) fn filter_satd(
+    syntax: &mut IntraTileSyntax,
+    motion: &MotionSearch,
+    leaf: &LeafBlock,
+    prediction: InterPrediction,
+) -> Result<Option<u64>> {
+    let (refs, count, filter) = match prediction {
+        InterPrediction::Single(modes) => ([modes.ref_frame, 0], 1, modes.filter),
+        InterPrediction::Compound(modes) => ([modes.refs.0, modes.refs.1], 2, modes.filter),
+        InterPrediction::SkipMode { .. } | InterPrediction::Warp(_) => return Ok(None),
+    };
+    let mvs = syntax.inter_mvs(leaf, prediction)?;
+    let lists = &[(refs[0], mvs[0]), (refs[1], mvs[1])][..count];
+    if lists
+        .iter()
+        .all(|&(list, mv)| mv.row % FULL_PEL == 0 && mv.col % FULL_PEL == 0 && !motion.scaled(list))
+    {
+        return Ok(None);
+    }
+    let satd = motion.prediction_satd(syntax, lists, filter, leaf_rect(leaf)?)?;
+    Ok(Some(satd))
 }
 
 /// A `use_refinemv` variant wins only below this percentage of the cost of

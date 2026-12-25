@@ -483,8 +483,8 @@ fn newmv_pruned(margin: u8) -> &'static PresetParams {
 
 /// The length and FNV-1a hash of the p10 stream of [`staged_stream`] at qp
 /// 160, recorded from main ac27288bb before `NEWMV` reference pruning and again
-/// for the TCQ multiplier.
-const P10_GOLDEN: (usize, u64) = (13585, 0xf6a1_02e9_a01d_a1bc);
+/// for the TCQ multiplier and for the filters and vectors of the single pass.
+const P10_GOLDEN: (usize, u64) = (13447, 0x3672_37be_8d90_afdc);
 
 /// `NEWMV` reference pruning skips searches in frames that later frames
 /// reference, under deblocking, CDEF, LR, CCSO and GDF; the stream decodes to
@@ -521,8 +521,8 @@ fn light_leaf(margin: u8) -> &'static PresetParams {
 
 /// The length and FNV-1a hash of the p10 stream of [`staged_stream`] at qp
 /// 160, recorded from main 4ebedb463 before the light leaf decision and again
-/// for the TCQ multiplier.
-const P10_LEAF_GOLDEN: (usize, u64) = (13561, 0x7b9b_3bf7_223d_4138);
+/// for the TCQ multiplier and for the filters and vectors of the single pass.
+const P10_LEAF_GOLDEN: (usize, u64) = (13447, 0xc6a4_8e83_71ec_3297);
 
 /// The light leaf decision drops more MDS0 candidates in frames that later
 /// frames reference, under deblocking, CDEF, LR, CCSO and GDF; the stream

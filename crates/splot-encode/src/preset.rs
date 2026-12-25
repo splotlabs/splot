@@ -191,6 +191,8 @@ pub struct PresetParams {
     /// when `motion_range <= 16` and uses 4-cardinal plus 1 winning diagonal
     /// sub-pel refinement; `2` omits coarse pyramids unconditionally and runs
     /// bounded 3-step small-diamond full-pel plus 4-cardinal half-pel search;
+    /// in the single pass from `fast_md` 2, `1` and `2` alike add the diagonals
+    /// beside the winning direction;
     /// `3` runs a 1-step full-pel cross around the best seed and at most 2
     /// half-pel probes along the winning gradient axis.
     pub fast_me: Levels<u8>,
@@ -446,7 +448,11 @@ pub struct PresetParams {
     /// `SWITCHABLE` frames whose winning inter leaf takes the filter with
     /// the lowest luma prediction SATD plus `interp_filter` rate at its final
     /// vectors; `2` also keeps a filter other than the winner's only when a
-    /// trial confirms it.
+    /// trial confirms it. From `fast_md` 2, `1` and `2` alike give the
+    /// best candidate of camera content the filter with the lowest SATD plus
+    /// rate, except with BAWP, optical flow or a mask, and at `fast_me` 3,
+    /// whose estimates do not tell the filters apart. The shortlist of
+    /// `fast_md` 1 has no search: there it gains nothing.
     pub interp_filter_search: u8,
     /// Sequence MVD tools `[enable_adaptive_mvd, enable_mvd_sign_derive,
     /// enable_flex_mvres]`: a `NEWMV` also tries adaptive-MVD steps and
@@ -856,8 +862,7 @@ pub struct PresetParams {
     /// cheapest single-reference `NEWMV` of a leaf adds its best BAWP scale by
     /// luma SATD to the RD trials. The single pass from `fast_md` 2 ranks the
     /// implicit scale on the best candidate of a leaf in a base frame, if that
-    /// has one reference and a large luma SATD: other leaves gain less than the
-    /// second prediction costs. On in every row, off at p8-p10 with screen
+    /// has one reference. On in every row, off at p8-p10 with screen
     /// tools.
     pub bawp: bool,
     /// BAWP variants past the luma-ranked scale of the cheapest `NEWMV`,
