@@ -391,7 +391,7 @@ fn search_superblock(
     ranges: Ranges,
     fast: bool,
 ) -> Tree {
-    let level = |level: usize, windows: &[([i32; 2], i32)]| {
+    let level = |level: usize, windows: &[([i32; 2], i32)], parts: bool| {
         let mut tree = [Motion::NONE; 85];
         let planes = if level == 0 {
             (current.0, reference.0)
@@ -400,23 +400,31 @@ fn search_superblock(
         };
         let origin = (((sx * SB) >> level) as i32, ((sy * SB) >> level) as i32);
         for &(centre, radius) in windows {
-            scan(planes, origin, SB >> level, centre, radius, &mut tree);
+            scan(
+                planes,
+                origin,
+                SB >> level,
+                centre,
+                radius,
+                parts,
+                &mut tree,
+            );
         }
         tree
     };
     let doubled = |motion: Motion| motion.mv.map(|v| 2 * i32::from(v));
     let coarse = i32::from(ranges.coarse);
     let quarter = if fast {
-        level(2, &[([0, 0], coarse)])[OFFSETS[1]]
+        level(2, &[([0, 0], coarse)], false)[OFFSETS[1]]
     } else {
-        level(2, &[([0, 0], 0), ([0, 0], coarse)])[OFFSETS[1]]
+        level(2, &[([0, 0], 0), ([0, 0], coarse)], false)[OFFSETS[1]]
     };
     let centre = doubled(quarter);
     let refine = i32::from(if fast { 1 } else { REFINE });
     let half_tree = if fast {
-        level(1, &[(centre, refine)])
+        level(1, &[(centre, refine)], true)
     } else {
-        level(1, &[(centre, 0), (centre, refine)])
+        level(1, &[(centre, 0), (centre, refine)], false)
     };
     if fast {
         let scale = |m: Motion| Motion {
@@ -461,19 +469,21 @@ fn search_superblock(
         ([0, 0], (full / 2).max(1)),
         (centre, shrunk.max(1)),
     ];
-    level(0, &windows[..if centre == [0, 0] { 2 } else { 3 }])
+    level(0, &windows[..if centre == [0, 0] { 2 } else { 3 }], true)
 }
 
 /// Scores the `side x side` block at `origin` at every vector within
 /// `radius` of `centre`, in rows of [`WAYS`] positions from the window's
-/// left edge, and keeps each sub-block's best in `tree`. It stops when the
-/// whole block matches, because no later vector is better.
+/// left edge, and keeps the best of the whole block, and of each sub-block
+/// with `parts`, in `tree`. It stops when the whole block matches, because no
+/// later vector is better.
 fn scan(
     (current, reference): (&Plane, &Plane),
     (x, y): (i32, i32),
     side: usize,
     centre: [i32; 2],
     radius: i32,
+    parts: bool,
     tree: &mut Tree,
 ) {
     let Some(source) = current.block(x, y, side, side) else {
@@ -504,7 +514,9 @@ fn scan(
                 grid,
                 &mut sums[..blocks],
             );
-            kernels.keep_best(&sums[..blocks], [mv_x, mv_y], &mut tree[..blocks]);
+            if parts {
+                kernels.keep_best(&sums[..blocks], [mv_x, mv_y], &mut tree[..blocks]);
+            }
             let (mut size, mut cols) = (0, grid);
             while cols > 1 {
                 let (lower, upper) = sums.split_at_mut(OFFSETS[size + 1]);
@@ -514,8 +526,10 @@ fn scan(
                     cols,
                     &mut upper[..blocks],
                 );
-                let best = &mut tree[OFFSETS[size + 1]..][..blocks];
-                kernels.keep_best(&upper[..blocks], [mv_x, mv_y], best);
+                if parts || blocks == 1 {
+                    let best = &mut tree[OFFSETS[size + 1]..][..blocks];
+                    kernels.keep_best(&upper[..blocks], [mv_x, mv_y], best);
+                }
                 (size, cols) = (size + 1, cols / 2);
             }
         }
