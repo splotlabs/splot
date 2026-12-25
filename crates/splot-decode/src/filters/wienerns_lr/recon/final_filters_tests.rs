@@ -136,26 +136,24 @@ fn top_left_8x8<T: ReconSample>(samples: &[T], stride: usize) -> Vec<T> {
 #[test]
 fn inline_mt_restored_bru_and_lr_block_helpers() {
     let (w, h, tr2, tc2) = (128, 128, [0u32, 16, 32], [0u32, 16, 32]);
+    let pool = splot_parallel::WorkerPool::new(splot_parallel::ThreadCount::from(3)).unwrap();
+    let planes = |frame: splot_recon::DecodedFrame<u8>| [PlaneId::Y, PlaneId::U, PlaneId::V].map(|pl| packed(frame.plane(pl).unwrap()));
     for (across, lossless) in [(false, false), (true, false), (false, true)] {
         let core = Arc::new(full_core(&tr2, &tc2, lossless));
-        let (ws_a, ws_b) = (make_ws::<u8>(w, h, BitDepth::Eight, 42), make_ws::<u8>(w, h, BitDepth::Eight, 42));
-        let orig_p = ws_a.plane(PlaneId::Y).unwrap();
-        let orig = top_left_8x8(orig_p.samples(), orig_p.stride_samples());
-        let (sa, sb) = (populate_sink(ws_a, (w, h), BitDepth::Eight, &core, &tr2, lossless, None), populate_sink(ws_b, (w, h), BitDepth::Eight, &core, &tr2, lossless, None));
+        let coded = || make_ws::<u8>(w, h, BitDepth::Eight, 42);
+        let sink = || populate_sink(coded(), (w, h), BitDepth::Eight, &core, &tr2, lossless, None);
         with_auto_backend!(backend => {
-            let inline = sa.into_filtered_frame(backend, Arc::clone(&core), across, DeblockQuantDeltas::default(), None).unwrap().0.unwrap();
-            let setup = sb.into_owned_filter_setup(Arc::clone(&core), across, None).unwrap();
+            let inline = sink().into_filtered_frame(backend, Arc::clone(&core), across, DeblockQuantDeltas::default(), None, None).unwrap().0.unwrap();
+            let setup = sink().into_owned_filter_setup(Arc::clone(&core), across, None).unwrap();
             let mut fr = OwnedFilterFrontier::start(setup, DeblockQuantDeltas::default(), None).unwrap();
-            let mut jobs = Vec::new();
-            while let Some(job) = fr.advance(backend).unwrap() { jobs.push(job); }
+            let jobs: Vec<_> = core::iter::from_fn(|| fr.advance(backend).unwrap()).collect();
             assert!(jobs.len() >= 2);
-            for job in jobs.into_iter().rev() { job.run(backend).unwrap(); }
+            for job in jobs.into_iter().rev() { job.run(backend, None).unwrap(); }
             let mt = fr.finish().unwrap().finish(None).0.unwrap().0.unwrap();
-            for pl in [PlaneId::Y, PlaneId::U, PlaneId::V] { assert_eq!(packed(inline.plane(pl).unwrap()), packed(mt.plane(pl).unwrap())); }
-            if lossless {
-                let py = inline.plane(PlaneId::Y).unwrap();
-                assert_eq!(top_left_8x8(py.samples(), py.stride_samples()), orig);
-            }
+            let pooled = sink().into_filtered_frame(backend, Arc::clone(&core), across, DeblockQuantDeltas::default(), None, Some(&pool)).unwrap().0.unwrap();
+            let inline = planes(inline);
+            assert!(inline == planes(mt) && inline == planes(pooled));
+            if lossless { assert_eq!(top_left_8x8(&inline[0], w), top_left_8x8(&planes(coded().freeze_in_place_clamped().unwrap())[0], w)); }
         });
     }
 
@@ -164,7 +162,7 @@ fn inline_mt_restored_bru_and_lr_block_helpers() {
     let deblocked = make_ws::<u16>(w, h, BitDepth::Ten, 7).freeze_in_place_clamped().unwrap();
     let s10 = populate_sink(make_ws::<u16>(w, h, BitDepth::Ten, 99), (w, h), BitDepth::Ten, &core10, &tr1, true, None);
     with_auto_backend!(backend => {
-        let frame = s10.into_restored_frame(backend, core10, false, &deblocked).unwrap().0.unwrap();
+        let frame = s10.into_restored_frame(backend, core10, false, &deblocked, None).unwrap().0.unwrap();
         let (fy, dy) = (frame.plane(PlaneId::Y).unwrap(), deblocked.plane(PlaneId::Y).unwrap());
         assert_eq!(top_left_8x8(fy.samples(), fy.stride_samples()), top_left_8x8(dy.samples(), dy.stride_samples()));
         let seam_core = full_core(&tr2, &tr1, false);
@@ -176,7 +174,7 @@ fn inline_mt_restored_bru_and_lr_block_helpers() {
                     b.luma_stripe_start_y -= 8;
                 }
             }
-            packed(sink.into_restored_frame(backend, seam_core.clone(), false, &deb).unwrap().0.unwrap().plane(PlaneId::U).unwrap())
+            packed(sink.into_restored_frame(backend, seam_core.clone(), false, &deb, None).unwrap().0.unwrap().plane(PlaneId::U).unwrap())
         };
         let (u_a, u_b, u_c) = (run_seam(7, 99), run_seam(555, 99), run_seam(7, 123));
         let (seam, curr) = (32 * 64..36 * 64, 26 * 64..28 * 64);
@@ -184,14 +182,22 @@ fn inline_mt_restored_bru_and_lr_block_helpers() {
     });
 
     let core_bru = Arc::new(full_core(&tr1, &tr1, false));
-    let unset = BruModeMap::new(32, 32, 16).unwrap();
-    assert!(populate_sink(make_ws::<u8>(w, h, BitDepth::Eight, 11), (w, h), BitDepth::Eight, &core_bru, &tr1, false, Some(unset)).into_owned_filter_setup(Arc::clone(&core_bru), false, None).is_err());
-    let active = BruModeMap::new(32, 32, 16).unwrap();
-    for sr in 0..2 { for sc in 0..2 { active.set(sr * 16, sc * 16, u8::from(sc == 0)); } }
-    let s_bru = populate_sink(make_ws::<u8>(w, h, BitDepth::Eight, 11), (w, h), BitDepth::Eight, &core_bru, &tr1, false, Some(active));
-    with_auto_backend!(backend => {
-        assert!(s_bru.into_filtered_frame(backend, core_bru, false, DeblockQuantDeltas::default(), None).unwrap().0.is_some());
+    let sink = |modes| populate_sink(make_ws::<u8>(w, h, BitDepth::Eight, 11), (w, h), BitDepth::Eight, &core_bru, &tr1, false, modes);
+    assert!(sink(Some(BruModeMap::new(32, 32, 16).unwrap())).into_owned_filter_setup(Arc::clone(&core_bru), false, None).is_err());
+    let active = || {
+        let modes = BruModeMap::new(32, 32, 16).unwrap();
+        for sr in 0..2 { for sc in 0..2 { modes.set(sr * 16, sc * 16, u8::from(sc == 0)); } }
+        Some(modes)
+    };
+    let run = |sink: WienerNsLrReconSink<u8>, workers| with_auto_backend!(backend => {
+        sink.into_filtered_frame(backend, Arc::clone(&core_bru), false, DeblockQuantDeltas::default(), None, workers).ok().map(|frame| planes(frame.0.unwrap()))
     });
+    assert!(run(sink(active()), None).is_some_and(|frame| run(sink(active()), Some(&pool)) == Some(frame)));
+    for workers in [None, Some(&pool)] {
+        let mut broken = sink(None);
+        broken.fields.filter_records.lr_unit_filters.clear();
+        assert!(run(broken, workers).is_none() && run(sink(None), workers).is_some());
+    }
 
     let mk = |plane, x, y| WienerNsLrSourceBlock {
         plane, unit_row: 0, unit_col: 0, restoration_type: LrUnitRestorationType::WienerNonsep, x, y, width: 32, height: 32,

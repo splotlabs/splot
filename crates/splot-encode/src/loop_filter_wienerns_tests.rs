@@ -307,7 +307,7 @@ fn check_equations(case: &Case, (width, height): (usize, usize)) {
     let units = Units::new(&seq, &core, by_depth!(&curr_frame, frame => frame.info())).unwrap();
     let recorder = FilterRecorder::new(&seq, &core).unwrap();
     let tiles = (0..tile_count(&core)).map(|_| curr_frame.tile()).collect();
-    let mut frames = FilterFrames::new(&seq, &recorder, &padded, (&core, tiles)).unwrap();
+    let mut frames = FilterFrames::new(&seq, &recorder, &padded, None, (&core, tiles)).unwrap();
     frames.keep(Stage::Filtered, cdef_frame).unwrap();
     let input = (&frames, None);
     let mut by_unit: BTreeMap<(usize, usize, usize, usize), WienerStats> = BTreeMap::new();
@@ -556,6 +556,7 @@ fn candidates_restore_like_the_full_chain() {
         &recon,
         (&cdef_indices, &[], None),
         &[],
+        None,
     )
     .unwrap();
     assert_ne!(
@@ -603,6 +604,7 @@ fn candidates_restore_like_the_full_chain() {
             &recon,
             (&cdef_indices, &[], None),
             &lr_on,
+            None,
         )
         .unwrap();
         let candidate = apply_loop_restoration(
@@ -614,6 +616,7 @@ fn candidates_restore_like_the_full_chain() {
                 filtered: &cdef_out,
             },
             &lr_on,
+            None,
         )
         .unwrap();
         for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
@@ -632,6 +635,7 @@ fn candidates_restore_like_the_full_chain() {
                 filtered: &cdef_out,
             },
             &lr_on,
+            None,
         )
         .unwrap();
         let target_plane = match label {

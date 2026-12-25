@@ -27,6 +27,7 @@ use std::sync::Arc;
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::headers::sequence::SequenceHeader;
 use splot_core::tile::MI_SIZE_LOG2;
+use splot_parallel::WorkerPool;
 use splot_recon::{
     CurrentFrameWorkspace, DecodedFrame, FramePlaneSamples, FrameRef, PlaneId, PlanePool,
     PlaneRect, ReconSample,
@@ -778,7 +779,8 @@ impl LrLayout {
 /// holds `ccso_blk` of plane `p` per [`CcsoGrid`] unit in raster order, or is
 /// empty when every unit is off; `gdf` holds the `use_gdf` flags of a frame
 /// that enables GDF (`None` or no flags: every unit is off); `lr_on` lists the
-/// restoring units and their type.
+/// restoring units and their type. The threads of `workers`, or without them
+/// this one, filter the frame, with the same result.
 ///
 /// # Errors
 /// Returns [`EncoderSyntaxError::Rule`] when a filter stage rejects its inputs.
@@ -789,6 +791,7 @@ pub fn apply_loop_filters<T: CodecSample>(
     frame: &DecodedFrame<T>,
     (cdef_indices, ccso_blocks, gdf): (&[Option<usize>], &[Vec<u8>], Option<GdfFlags<'_>>),
     lr_on: &[(LrUnit, LrUnitType)],
+    workers: Option<&WorkerPool>,
 ) -> Result<DecodedFrame<T>> {
     let (backend, sink) = prepare_filter_sink(
         seq,
@@ -804,6 +807,7 @@ pub fn apply_loop_filters<T: CodecSample>(
         Arc::new(core.clone()),
         seq.filter.disable_loopfilters_across_tiles,
         splot_decode::codec_shared::pipeline::deblock_quant_deltas(seq, core),
+        workers,
     )
     .map_err(rule("loop filters"))
 }
@@ -823,6 +827,7 @@ pub struct RestorationSources<'a, T: ReconSample> {
 /// `docs/spec/av2/1.0.0/07-decoding-process.md`) alone on `sources.filtered`,
 /// the CDEF and CCSO output, while taking the § 7.20.2 source samples past
 /// each restoration stripe (and any lossless samples) from `sources.deblocked`.
+/// `workers` is as in [`apply_loop_filters`].
 ///
 /// # Errors
 /// Returns [`EncoderSyntaxError::Unsupported`] when `sources.deblocked` and
@@ -834,6 +839,7 @@ pub fn apply_loop_restoration<T: CodecSample>(
     recorder: &FilterRecorder,
     sources: RestorationSources<'_, T>,
     lr_on: &[(LrUnit, LrUnitType)],
+    workers: Option<&WorkerPool>,
 ) -> Result<DecodedFrame<T>> {
     let (a, b) = (sources.deblocked.info(), sources.filtered.info());
     if a.bit_depth() != b.bit_depth()
@@ -859,6 +865,7 @@ pub fn apply_loop_restoration<T: CodecSample>(
         core.clone(),
         seq.filter.disable_loopfilters_across_tiles,
         sources.deblocked,
+        workers,
     )
     .map_err(rule("loop restoration"))
 }

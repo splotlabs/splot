@@ -15,6 +15,7 @@ use splot_decode::codec_shared::CodecSample;
 use splot_decode::codec_shared::filters::gdf::{GdfBlockGrid, GdfReferenceContext, gdf_stripe_row};
 use splot_decode::codec_shared::tile_payload::cdf::TileCdfSelector;
 use splot_decode::codec_shared::tile_payload::tile_frontier::minimal_partition_frame_facts;
+use splot_parallel::WorkerPool;
 use splot_recon::{DecodedFrame, LoopRestorationSource};
 
 /// The sample GDF adds its errors to: every `i8` error on it fits either sample type.
@@ -172,36 +173,22 @@ impl GdfFlags<'_> {
 ///
 /// `deblocked` and `cdef` are the chain's frames of the same decisions after
 /// deblocking and after CDEF and CCSO: each 64-row stripe reads the CDEF
-/// output inside the stripe and the deblocked frame outside it. Returns the
-/// row width and the errors.
+/// output inside the stripe and the deblocked frame outside it. The threads of
+/// `workers`, if given, share the stripes. Returns the row width and the errors.
 ///
 /// # Errors
 /// Returns [`EncoderSyntaxError`] when the frames differ in size, the frame
 /// has a lossless segment (whose samples GDF leaves alone), `core` has
-/// `use_bru == 1` (use [`gdf_errors_with_recorder`] with a [`super::FilterRecorder`]
-/// so § 7.20.5 BRU gating is applied), or a GDF stage rejects its inputs.
+/// `use_bru == 1` without a `recorder` for the § 7.20.5 gating of its
+/// superblocks, the recorded modes fail § 7.2 validation, or a GDF stage
+/// rejects its inputs.
 pub fn gdf_errors<T: CodecSample>(
     seq: &SequenceHeader,
     core: &FrameHeaderCore,
     (deblocked, cdef): (&DecodedFrame<T>, &DecodedFrame<T>),
     gdf: GdfFlags<'_>,
-) -> Result<(usize, Vec<i16>)> {
-    gdf_errors_with_recorder(seq, core, (deblocked, cdef), gdf, None)
-}
-
-/// Like [`gdf_errors`], applying § 7.20.5 BRU superblock gating from
-/// `recorder` when `core` has `use_bru == 1`.
-///
-/// # Errors
-/// Returns [`EncoderSyntaxError`] for the same conditions as [`gdf_errors`],
-/// when `core` has `use_bru == 1` without a `recorder`, or when recorded BRU
-/// superblock modes fail § 7.2 validation.
-pub fn gdf_errors_with_recorder<T: CodecSample>(
-    seq: &SequenceHeader,
-    core: &FrameHeaderCore,
-    (deblocked, cdef): (&DecodedFrame<T>, &DecodedFrame<T>),
-    gdf: GdfFlags<'_>,
     recorder: Option<&super::FilterRecorder>,
+    workers: Option<&WorkerPool>,
 ) -> Result<(usize, Vec<i16>)> {
     if core
         .lossless_info
@@ -236,15 +223,21 @@ pub fn gdf_errors_with_recorder<T: CodecSample>(
     let (cdef_y, cdef_stride) = (cdef.y().samples(), cdef.y().stride_samples());
     let disable_across_tiles = seq.filter.disable_loopfilters_across_tiles;
     let mut errors = vec![0i16; width * height];
-    let backend = crate::simd_backend().ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
-    let base = T::try_from_u16(GDF_ERROR_BASE.into()).map_err(rule("GDF"))?;
-    let mut output = Vec::new();
+    let mut stripes = Vec::new();
+    let mut left = errors.as_mut_slice();
     for range in splot_decode::codec_shared::filters::gdf::stripe_ranges(core, height) {
         let (start, end) = range.map_err(rule("GDF stripe"))?;
-        let stripe_h = end - start;
-        let rows = start * width..end * width;
-        output.clear();
-        output.resize(rows.len(), base);
+        let (stripe, rest) = left
+            .split_at_mut_checked((end - start) * width)
+            .ok_or(EncoderSyntaxError::Unsupported("GDF stripe"))?;
+        left = rest;
+        stripes.push((start, stripe));
+    }
+    let backend = crate::simd_backend().ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
+    let base = T::try_from_u16(GDF_ERROR_BASE.into()).map_err(rule("GDF"))?;
+    let filter = |(start, errors): (usize, &mut [i16])| {
+        let stripe_h = errors.len() / width;
+        let mut output = vec![base; errors.len()];
         let sep_start = start
             .checked_mul(cdef_stride)
             .ok_or_else(|| EncoderSyntaxError::Unsupported("GDF stripe"))?;
@@ -272,9 +265,14 @@ pub fn gdf_errors_with_recorder<T: CodecSample>(
             },
         )
         .map_err(rule("GDF"))?;
-        for (error, &sample) in errors[rows].iter_mut().zip(&output) {
+        for (error, &sample) in errors.iter_mut().zip(&output) {
             *error = sample.to_u16() as i16 - i16::from(GDF_ERROR_BASE);
         }
+        Ok::<(), EncoderSyntaxError>(())
+    };
+    match workers {
+        Some(workers) => workers.own_items().try_map(stripes, filter).map(drop)?,
+        None => stripes.into_iter().try_for_each(filter)?,
     }
     Ok((width, errors))
 }
