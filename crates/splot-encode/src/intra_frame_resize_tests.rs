@@ -5,74 +5,28 @@
 //! header override verification, encoder recon == `splot decode`, thread determinism,
 //! 8-bit/10-bit and 4:2:0/4:4:4 coverage, and AVM differential oracle parity.
 
-use splot_core::annexb::parse_annex_b_obus_partial;
-use splot_core::bitio::BitReader;
-use splot_core::headers::frame::{
-    FrameHeaderParseInput, FrameSize, RefSlotFacts, ReferenceHeaderState, parse_frame_header_core,
-};
-use splot_core::headers::sequence::parse_sequence_header;
-use splot_core::span::ByteOffset;
-use splot_core::types::{EmbeddedLayerId, ObuType, TemporalLayerId};
+use splot_core::headers::frame::FrameSize;
 use splot_recon::{BitDepth, PixelFormat};
 
 use crate::config::{Config, RateControlMode, TileLayout, scale_dimensions};
 use crate::preset::Preset;
 use crate::test_support::{
     EncodedRun, all_filters_config, assert_same_samples, avm_decode_variable_sizes, avm_decoder,
-    check_resize_threads, decode, encode_ippp_with_recon, encode_units, moving_frames,
+    check_resize_threads, coded_frame_headers, decode, encode_ippp_with_recon, encode_units,
+    moving_frames,
 };
 
 /// Parses every frame header in an IPPP Annex B stream and returns `(override_flag, frame_size)`.
 fn parsed_frame_sizes(annexb: &[u8]) -> Vec<(bool, FrameSize)> {
-    let parsed = parse_annex_b_obus_partial(annexb);
-    assert!(parsed.error.is_none(), "parse error: {:?}", parsed.error);
-    let mut seq = None;
-    let mut refs = ReferenceHeaderState::empty(8);
-    let mut out = Vec::new();
-    for obu in parsed.obus {
-        match obu.header.obu_type {
-            ObuType::SequenceHeader => {
-                let mut reader = BitReader::new(obu.payload, ByteOffset::new(0));
-                seq = Some(parse_sequence_header(&mut reader).unwrap());
-            }
-            ObuType::ClosedLoopKey | ObuType::RegularTileGroup => {
-                let active_sequence = seq.as_ref().expect("sequence header before frame");
-                let mut reader = BitReader::new(obu.payload, ByteOffset::new(0));
-                assert!(
-                    reader.read_flag().unwrap(),
-                    "single tile group carries frame_header_present_flag = 1"
-                );
-                let input = FrameHeaderParseInput {
-                    obu_type: obu.header.obu_type,
-                    obu_mlayer_id: EmbeddedLayerId::BASE,
-                    obu_tlayer_id: TemporalLayerId::BASE,
-                    first_picture_in_tu: true,
-                    active_sequence: Some(active_sequence),
-                    mfh_record: None,
-                    reference_state: Some(&refs),
-                };
-                let core = parse_frame_header_core(&mut reader, &input).unwrap();
-                let size = core.frame_size.expect("parsed frame_size");
-                let flag = core.frame_size_override_flag.expect("override flag");
-                out.push((flag, size));
-                let is_clk = obu.header.obu_type == ObuType::ClosedLoopKey;
-                if is_clk {
-                    refs.clk_reset(8);
-                }
-                let facts = RefSlotFacts::from_header(
-                    &core,
-                    active_sequence,
-                    EmbeddedLayerId::BASE,
-                    TemporalLayerId::BASE,
-                    Some(&refs),
-                )
-                .unwrap();
-                refs.apply_refresh(core.refresh_frame_flags.unwrap(), is_clk, facts);
-            }
-            _ => {}
-        }
-    }
-    out
+    coded_frame_headers(annexb)
+        .into_iter()
+        .map(|(_, core)| {
+            (
+                core.frame_size_override_flag.expect("override flag"),
+                core.frame_size.expect("parsed frame_size"),
+            )
+        })
+        .collect()
 }
 
 #[test]

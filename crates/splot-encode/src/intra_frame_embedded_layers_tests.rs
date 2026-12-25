@@ -3,8 +3,11 @@
 
 use super::*;
 use crate::gop::GopPlanner;
-use crate::test_support::{avm_decode_annexb, decode_local_op, decode_with_options, encode_layers};
-use crate::{FrameHash, Packet};
+use crate::test_support::{
+    avm_decode_annexb, coded_frame_headers, decode_local_op, decode_with_options, encode_layers,
+    encode_layers_with_attempts,
+};
+use crate::{FrameHash, Packet, Preset, RateControlMode};
 use splot_core::annexb::parse_annex_b_obus_partial;
 use splot_core::bitio::BitReader;
 use splot_core::headers::layer_config_record::{
@@ -27,23 +30,22 @@ struct LayeredOutput {
     all_recon: Vec<u8>,
 }
 
+fn split_layer_recons(
+    map: &std::collections::BTreeMap<(u64, u8), Vec<u8>>,
+) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let collect = |layer: Option<u8>| -> Vec<u8> {
+        map.iter()
+            .filter(|&(&(_, m), _)| layer.is_none_or(|want| m == want))
+            .flat_map(|(_, bytes)| bytes.iter().copied())
+            .collect()
+    };
+    (collect(Some(0)), collect(Some(1)), collect(None))
+}
+
 fn encode_layered(cfg: &Config, frames: u32) -> LayeredOutput {
     let sources: Vec<_> = (0..frames).map(|index| panning_frame(cfg, index)).collect();
     let (packets, map) = encode_layers(cfg, sources.iter().cloned());
-    let ml0_recon: Vec<u8> = map
-        .iter()
-        .filter(|&(&(_, m), _)| m == 0)
-        .flat_map(|(_, bytes)| bytes.iter().copied())
-        .collect();
-    let ml1_recon: Vec<u8> = map
-        .iter()
-        .filter(|&(&(_, m), _)| m == 1)
-        .flat_map(|(_, bytes)| bytes.iter().copied())
-        .collect();
-    let all_recon: Vec<u8> = map
-        .values()
-        .flat_map(|bytes| bytes.iter().copied())
-        .collect();
+    let (ml0_recon, ml1_recon, all_recon) = split_layer_recons(&map);
     LayeredOutput {
         packets,
         sources,
@@ -58,6 +60,25 @@ fn decode_with_selection(annexb: &[u8], selection: EmbeddedLayerSelection) -> Ve
         annexb,
         &DecodeOptions::default().with_embedded_layer_selection(selection),
     )
+}
+
+fn assert_layers_decode(
+    annexb: &[u8],
+    ml0_recon: &[u8],
+    ml1_recon: &[u8],
+    all_recon: &[u8],
+    label: &str,
+) -> (Vec<u8>, Vec<u8>) {
+    let ml0_dec = decode_with_selection(annexb, EmbeddedLayerSelection::BASE_ONLY);
+    let ml1_dec = decode_with_selection(
+        annexb,
+        EmbeddedLayerSelection::Target(EmbeddedLayerId::from_bits(1)),
+    );
+    let all_dec = decode_with_selection(annexb, EmbeddedLayerSelection::All);
+    assert_same_samples(&ml0_dec, ml0_recon, &format!("{label} ML0"));
+    assert_same_samples(&ml1_dec, ml1_recon, &format!("{label} ML1"));
+    assert_same_samples(&all_dec, all_recon, &format!("{label} ALL"));
+    (ml0_dec, ml1_dec)
 }
 
 fn strip_enhancement_obus(annexb: &[u8]) -> Vec<u8> {
@@ -376,17 +397,14 @@ fn embedded_layers_streams_decode_and_improve_quality() {
         assert_embedded_headers(&out.packets, layer_records == 2);
 
         let annexb: Vec<u8> = out.packets.iter().flat_map(|p| p.data.clone()).collect();
-        let ml0_dec = decode_with_selection(&annexb, EmbeddedLayerSelection::BASE_ONLY);
-        let ml1_dec = decode_with_selection(
-            &annexb,
-            EmbeddedLayerSelection::Target(EmbeddedLayerId::from_bits(1)),
-        );
-        let all_dec = decode_with_selection(&annexb, EmbeddedLayerSelection::All);
-
         let label = format!("{chroma:?} {bit_depth:?} lcr={layer_records}");
-        assert_same_samples(&ml0_dec, &out.ml0_recon, &format!("{label} ML0"));
-        assert_same_samples(&ml1_dec, &out.ml1_recon, &format!("{label} ML1"));
-        assert_same_samples(&all_dec, &out.all_recon, &format!("{label} ALL"));
+        let (ml0_dec, ml1_dec) = assert_layers_decode(
+            &annexb,
+            &out.ml0_recon,
+            &out.ml1_recon,
+            &out.all_recon,
+            &label,
+        );
 
         let stripped = strip_enhancement_obus(&annexb);
         assert!(
@@ -544,6 +562,132 @@ fn avm_decodes_embedded_layers_annexb_and_stripped_ml0() {
             &avm_op1,
             &out.all_recon,
             &format!("{tag}: avm op1 vs recon"),
+        );
+    }
+}
+
+/// When rate control recodes a base-layer frame coarser via `fit_room`, the
+/// enhancement layer of the same temporal unit derives its `base_q_idx` from
+/// the recoded base qindex rather than the stale planned qindex, decodes
+/// cleanly, and is identical across thread counts.
+#[test]
+fn embedded_layer_enhancement_qindex_tracks_base_recode() {
+    let cases = [
+        (
+            "capped-crf",
+            RateControlMode::CappedCrf {
+                crf: 15,
+                max_bitrate_kbps: 40,
+                buffer_ms: 500,
+                initial_ms: 250,
+            },
+        ),
+        (
+            "cbr",
+            RateControlMode::Cbr {
+                bitrate_kbps: 40,
+                buffer_ms: 200,
+                initial_ms: 100,
+            },
+        ),
+    ];
+    for (label, mode) in cases {
+        let mut cfg = Config::new(192, 128);
+        cfg.preset = Preset::new(9).unwrap();
+        cfg.rate_control = mode;
+        cfg.embedded_layers = 2;
+        cfg.threads = ThreadCount::from(1);
+        let sizes = cfg.plane_sizes().unwrap();
+        let sources: Vec<_> = (0..4u64)
+            .map(|index| {
+                let planes = core::array::from_fn(|p| {
+                    let count = (sizes[p].width() * sizes[p].height()) as u32;
+                    (0..count)
+                        .map(|i| {
+                            let mix = i
+                                .wrapping_add((index as u32).wrapping_mul(7919))
+                                .wrapping_mul(2_654_435_761);
+                            64 + (mix >> 25) as u16
+                        })
+                        .collect()
+                });
+                SourceFrame::new(&cfg, index, planes).unwrap()
+            })
+            .collect();
+
+        let (packets, map, attempts) = encode_layers_with_attempts(&cfg, sources.iter().cloned());
+        let mut by_layer: std::collections::BTreeMap<(u64, u8), Vec<u16>> =
+            std::collections::BTreeMap::new();
+        for (display, layer, qp) in attempts {
+            by_layer.entry((display, layer)).or_default().push(qp);
+        }
+
+        let annexb: Vec<u8> = packets.iter().flat_map(|p| p.data.clone()).collect();
+        let coded_q: Vec<(u8, u16)> = coded_frame_headers(&annexb)
+            .into_iter()
+            .map(|(header, core)| {
+                (
+                    header.embedded_layer_id.get(),
+                    u16::try_from(core.quantization_params.unwrap().base_q_idx).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(coded_q.len(), packets.len() * 2, "{label}");
+        let mut verified_recode = false;
+        for (tu, (pkt, pair)) in packets.iter().zip(coded_q.chunks_exact(2)).enumerate() {
+            let [(0, ml0_q), (1, ml1_q)] = *pair else {
+                panic!("{label} TU {tu}: expected (ML0, ML1) pair, got {pair:?}");
+            };
+            assert_eq!(pkt.stats.len(), 2, "{label} TU {tu}");
+            assert_eq!(pkt.stats[0].qp, ml0_q, "{label} TU {tu}");
+            assert_eq!(pkt.stats[1].qp, ml1_q, "{label} TU {tu}");
+            let ml0_tries = &by_layer[&(tu as u64, 0)];
+            let ml1_tries = &by_layer[&(tu as u64, 1)];
+            assert_eq!(*ml0_tries.last().unwrap(), ml0_q, "{label} TU {tu}");
+            let expected_ml1 = ml0_q.saturating_sub((ml0_q / 4).clamp(1, 24)).max(1);
+            assert_eq!(
+                ml1_tries[0], expected_ml1,
+                "{label} TU {tu}: ML0 tries={ml0_tries:?} -> expected initial ML1 {expected_ml1}, got {}",
+                ml1_tries[0]
+            );
+            if ml1_tries.len() == 1 {
+                assert_eq!(ml1_q, expected_ml1, "{label} TU {tu}: coded ML1 base_q_idx");
+            }
+            if ml0_tries.len() > 1 {
+                let planned_q = ml0_tries[0];
+                assert!(
+                    ml0_q > planned_q,
+                    "{label} TU {tu}: recode must coarsen ML0"
+                );
+                let stale_ml1 = planned_q
+                    .saturating_sub((planned_q / 4).clamp(1, 24))
+                    .max(1);
+                if expected_ml1 != stale_ml1 {
+                    verified_recode = true;
+                }
+            }
+        }
+        assert!(
+            verified_recode,
+            "{label}: test must trigger a base-layer fit_room recode that shifts ML1 qindex: {by_layer:?}"
+        );
+
+        let (ml0_recon, ml1_recon, all_recon) = split_layer_recons(&map);
+        assert_layers_decode(
+            &annexb,
+            &ml0_recon,
+            &ml1_recon,
+            &all_recon,
+            &format!("{label} recode"),
+        );
+
+        let mut cfg4 = cfg;
+        cfg4.threads = ThreadCount::from(4);
+        let (packets4, _) = encode_layers(&cfg4, sources);
+        let bytes4: Vec<u8> = packets4.iter().flat_map(|p| p.data.clone()).collect();
+        assert!(
+            bytes4 == annexb,
+            "{label}: embedded_layers=2 recode must match on 4 threads"
         );
     }
 }
