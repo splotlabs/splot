@@ -3,8 +3,9 @@
 
 //! Motion estimation of single-reference inter leaves.
 //!
-//! The luma reconstruction of each reference, and the source luma, become
-//! pyramids of 2x2-average levels, built once per frame. A block search starts
+//! The luma reconstruction of each reference, in a fade with the brightness of
+//! the source, and the source luma become pyramids of 2x2-average levels, built
+//! once per frame. A block search starts
 //! at the coarsest level its size allows: it scores the seed vectors, searches
 //! the preset's range scaled to that level around the best one, and refines
 //! by two samples per finer level. Sub-pixel refinement then tries the half,
@@ -33,7 +34,7 @@ use crate::screen::InterHashIndex;
 use crate::tile_writer::{Result, TileWriterError};
 
 pub(crate) use planes::MotionRefSlotCache;
-use planes::{BlockMatch, EDGE, MAX_LEVEL, Rect, SearchPlanes};
+use planes::{BlockMatch, EDGE, MAX_LEVEL, Rect, SearchPlanes, View};
 
 /// Full samples, in `1/8` units.
 const FULL: i32 = 8;
@@ -141,7 +142,7 @@ impl MotionSearch {
         let caches: Vec<_> = (0..syntax.reference_count())
             .map(|ref_frame| ref_caches?.ref_slot_cache(syntax.ref_slot(ref_frame)?))
             .collect();
-        let layout = (pad, build_coarse);
+        let layout = (pad, build_coarse, syntax.allow_bawp());
         let planes = match syntax.reference_luma()?.zip(source.as_ref())? {
             ByDepth::Eight((decoded, source)) => {
                 let luma = (source.shared_luma(), visible);
@@ -212,15 +213,15 @@ impl MotionSearch {
         self.samples_at(vector, block).map(|_| vector)
     }
 
-    /// The samples that `vector` gives `block` and their stride; `None` when its
-    /// reference is scaled.
+    /// The samples that the search compares with `block` at `vector`, and their
+    /// stride; `None` when the reference is scaled.
     pub(crate) fn samples_at(
         &self,
         (reference, vector): WholeVector,
         block: (usize, usize, usize, usize),
     ) -> Option<SearchSamples<'_>> {
         Some(by_depth!(map &self.planes, planes => {
-            planes.samples_at(reference, vector, block)?
+            planes.samples_at(reference, vector, block, View::Search)?
         }))
     }
 
@@ -1034,8 +1035,9 @@ impl MotionSearch {
         Ok((mv, best_cost))
     }
 
-    /// Direct luma SAD of `mv` against `ref_frame` using fast bilinear
-    /// interpolation on padded reference planes when available.
+    /// Direct luma SAD of `mv` against `ref_frame`, which has the brightness of
+    /// the source in a fade, using fast bilinear interpolation on padded
+    /// reference planes when available.
     pub(crate) fn mv_sad(
         &self,
         syntax: &IntraTileSyntax,
@@ -1131,6 +1133,13 @@ impl MotionSearch {
     /// The cost of `bits` in SAD units.
     pub(crate) fn bits_cost(&self, bits: Bits) -> u64 {
         (bits.0 * self.sad_lambda_q8) >> 16
+    }
+
+    /// Whether the search reads `ref_frame` with the brightness of the source.
+    pub(crate) fn matched(&self, ref_frame: usize) -> bool {
+        by_depth!(&self.planes, planes => {
+            planes.references.get(ref_frame).is_some_and(planes::Pyramid::is_matched)
+        })
     }
 
     /// Whether `ref_frame` has another size than the frame: its predictions
@@ -1258,7 +1267,7 @@ fn select_hme_refs(sads: &[Option<u32>], backward_mask: u16, margin: u8) -> u16 
 
 #[cfg(test)]
 mod tests {
-    use super::planes::{Pyramid, next_id};
+    use super::planes::{Pyramid, matched, next_id};
     use super::*;
     use crate::hme::Plane;
     use crate::padded_source::PaddedSource;
@@ -1278,6 +1287,34 @@ mod tests {
         assert_eq!(quarter.row(0), &[6]);
         assert_eq!(half.block(-1, -1, 3, 1).unwrap()[..3], [5, 5, 6]);
         assert_eq!(half.block(-1, 2, 4, 1).unwrap()[..4], [7, 7, 6, 6]);
+    }
+
+    /// A dimmed reference gets the brightness of the source back, up to the
+    /// largest sample of 10 bits; one that only moved stays as it is.
+    #[test]
+    fn only_a_brightness_change_scales_a_reference() {
+        let texture = |x: usize, y: usize| 400 + 200 * ((x / 3 + y / 5) % 4) as u16;
+        let plane = |sample: &dyn Fn(usize, usize) -> u16| {
+            Plane::build(32, 32, 4, |y, out| {
+                for (x, out) in out.iter_mut().enumerate() {
+                    *out = sample(x, y);
+                }
+            })
+        };
+        let source = plane(&texture);
+        let dimmed = plane(&|x, y| texture(x, y) / 2);
+        let (scaled, gain) = matched(&source, &dimmed, (32, 32)).unwrap();
+        assert_eq!(gain, 2 << 12);
+        for y in 0..32 {
+            assert_eq!(scaled.row(y), source.row(y));
+        }
+        let peak = matched(
+            &source,
+            &plane(&|x, _| if x == 0 { 700 } else { 300 }),
+            (32, 32),
+        );
+        assert_eq!(peak.unwrap().0.row(0)[0], 1023);
+        assert!(matched(&source, &plane(&|x, y| texture(x + 1, y)), (32, 32)).is_none());
     }
 
     /// A field of 2x2 superblocks whose cells tell their size and position:
@@ -1842,10 +1879,13 @@ mod tests {
         }
     }
 
-    /// A texture that moves by half a sample in both directions: one step along
-    /// an axis finds the first half, the position beside it the second.
+    /// A texture that moves in both directions and changes its brightness. By
+    /// half a sample, one step along an axis finds the first half and the
+    /// position beside it the second. In a fade the search reads the reference
+    /// with the brightness of the source, inside and past the padding, and the
+    /// SATD reads the decoded samples.
     #[test]
-    fn single_pass_search_finds_a_diagonal_half_sample() {
+    fn single_pass_search_finds_the_motion_of_a_texture() {
         use crate::gop::{frame_tools, plan};
         use crate::headers::FrameFilterParams;
         use crate::intra_frame::IntraFrameCoder;
@@ -1854,49 +1894,61 @@ mod tests {
 
         let mut config = crate::Config::new(64, 64);
         config.rate_control = crate::RateControlMode::ConstantQp { qp: 20 };
-        let [first, moved] = [0.0, 0.5].map(|shift: f64| {
+        let frame = |shift: f64, brightness: f64| {
             let sizes = config.plane_sizes().unwrap();
             let planes = core::array::from_fn(|plane| {
                 let width = sizes[plane].width();
                 let sample = |i: usize| {
                     let (x, y) = ((i % width) as f64 + shift, (i / width) as f64 + shift);
-                    (128.0 + 50.0 * (x / 3.0).sin() + 50.0 * (y / 4.0).sin()) as u16
+                    let texture = 128.0 + 50.0 * (x / 3.0).sin() + 50.0 * (y / 4.0).sin();
+                    (brightness * texture) as u16
                 };
                 (0..width * sizes[plane].height()).map(sample).collect()
             });
             crate::SourceFrame::new(&config, 0, planes).unwrap()
-        });
-        let mut coder = IntraFrameCoder::with_preset(&config, &PRESETS[8]).unwrap();
-        coder
-            .encode_frame(&first, &plan(0, config.keyint), 20)
-            .unwrap();
-        let references = &coder.state.references;
+        };
         let context = PresetContext::default();
-        let tools = frame_tools((&PRESETS[8], context), &coder.tiles, 20);
-        let filters = FrameFilterParams::default();
-        let core = plan(1, config.keyint)
-            .header(&coder.sequence, references, 20, &filters, tools)
-            .unwrap();
-        let writer = KeyFrameTileWriter::new(&coder.sequence, &core, references, 0).unwrap();
-        let syntax = writer.syntax();
-        let source = Source::for_tile(&moved, config.chroma, syntax);
         let lambda = Lambda::from_qindex(20, config.bit_depth).unwrap();
-        let preset = (&PRESETS[8], context);
-        let search = MotionSearch::new(syntax, &source, preset, lambda, Vec::new())
-            .unwrap()
-            .unwrap();
         let (zero, block) = (MotionVector::default(), (16, 16, 16, 16));
-        let (found, _) = search
-            .search_fast_sad_cost(syntax, 0, block, &[zero], zero, u64::MAX)
-            .unwrap();
-        let half = FULL / 2;
-        assert_eq!(
-            found,
-            MotionVector {
-                row: half,
-                col: half
+        for (eighths, brightness, tolerance) in [(FULL / 2, 1.0, 0), (FULL, 0.5, 2)] {
+            let mut coder = IntraFrameCoder::with_preset(&config, &PRESETS[8]).unwrap();
+            coder
+                .encode_frame(&frame(0.0, 1.0), &plan(0, config.keyint), 20)
+                .unwrap();
+            let references = &coder.state.references;
+            let tools = frame_tools((&PRESETS[8], context), &coder.tiles, 20);
+            let filters = FrameFilterParams::default();
+            let core = plan(1, config.keyint)
+                .header(&coder.sequence, references, 20, &filters, tools)
+                .unwrap();
+            let writer = KeyFrameTileWriter::new(&coder.sequence, &core, references, 0).unwrap();
+            let syntax = writer.syntax();
+            let moved = frame(f64::from(eighths) / f64::from(FULL), brightness);
+            let source = Source::for_tile(&moved, config.chroma, syntax);
+            let preset = (&PRESETS[8], context);
+            let search = MotionSearch::new(syntax, &source, preset, lambda, Vec::new())
+                .unwrap()
+                .unwrap();
+            let (found, _) = search
+                .search_fast_sad_cost(syntax, 0, block, &[zero], zero, u64::MAX)
+                .unwrap();
+            let off = [found.row, found.col].map(|axis| axis.abs_diff(eighths));
+            assert!(off.iter().all(|&off| off <= tolerance), "{found:?}");
+            assert_eq!(search.matched(0), brightness < 1.0);
+            if search.matched(0) {
+                let sad = |mv| search.mv_sad(syntax, 0, block, mv).unwrap();
+                let whole = MotionVector {
+                    row: FULL,
+                    col: FULL,
+                };
+                assert!(4 * sad(whole) < search.integer_satd(0, block, whole).unwrap());
+                let [near, far] = [70, 200].map(|left| MotionVector {
+                    row: 0,
+                    col: -left * FULL,
+                });
+                assert!(sad(near) > 0 && sad(near) == sad(far));
             }
-        );
+        }
     }
 
     /// The bytes of 8-bit video give the search the same vectors and costs as
