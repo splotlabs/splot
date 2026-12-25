@@ -2186,8 +2186,7 @@ impl SourceResidualCoder<'_> {
         Ok(RdCost { distortion, rate }.cost(lambda))
     }
 
-    /// Writes the TCQ levels of the forward coefficients `coeffs` of `tx` into
-    /// `out` and returns their `eob`.
+    /// Writes the TCQ levels of `coeffs` into `out` and returns their `eob`.
     fn trellis_into(
         &mut self,
         syntax: &mut IntraTileSyntax,
@@ -2199,14 +2198,14 @@ impl SourceResidualCoder<'_> {
         let mut user_4x4 = [0u8; 16];
         let block = self.rdoq_block(tx, params, forward, &mut user_4x4)?;
         let lambda_q8 = self.coeff_lambda_q8(tx)? * TCQ_LAMBDA_PERCENT / 100;
-        self.rdoq_rate = None;
         out.resize(coeffs.len(), 0);
-        let (rows, trellis) = &mut self.rates;
+        let (rows, t) = &mut self.rates;
         let mut rates = CdfCoeffRates::new(syntax, tx, rows);
-        let eob = tcq(&block, coeffs, (&mut rates, trellis), lambda_q8, out).map_err(kernel)?;
+        let (eob, rate) = tcq(&block, coeffs, (&mut rates, t), lambda_q8, out).map_err(kernel)?;
         if eob == 0 {
             out.clear();
         }
+        self.rdoq_rate = Some(rates.with_dc_sign(rate, out.first().copied().unwrap_or(0)));
         Ok(Some(eob))
     }
 
