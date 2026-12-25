@@ -576,6 +576,9 @@ pub struct PresetParams {
     /// The largest `NumFilterClasses` a luma bank fit tries, over the
     /// § 7.20.4 PC-Wiener classes; `1` fits one class.
     pub wiener_ns_classes: u8,
+    /// Inter frames test Wiener-NS filter banks of every active reference
+    /// (§ 5.18.7.11 `rst_ref_pic_idx`), not only the primary reference.
+    pub wiener_ns_all_refs: bool,
     /// MRL candidates of an intra leaf that get an RD trial besides the luma
     /// shortlist, lowest SATD first; `0` disables MRL in the sequence.
     pub mrl_trials: u8,
@@ -2145,6 +2148,8 @@ preset_table! {
         lr_tools_disable:      [[false; 3]; 11],
         "Maximum number of classes to test in a luma Wiener filter bank." [1, u8::MAX as i32]
         wiener_ns_classes:     [   16,    16,    16,    16,    16,    16,    16,     4,     4,     4,     4],
+        "Test Wiener-NS filter banks of every active reference frame, not only the primary reference."
+        wiener_ns_all_refs:    [false, false, false, false, false, false, false, false, false, false, false],
         "Number of guided detail filter candidates to test." [0, 16]
         gdf_candidates:        [   16,    16,    16,    16,    16,    16,    16,    16,     2,     0,     0],
         "Maximum number of CDEF strength sets to signal in a frame. Zero disables CDEF." [0, 8]
@@ -2313,10 +2318,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             lossless_intrabc: true,
             sdp_chroma_search: if i < 2 { 1 } else { 0 },
             extended_sdp: 0,
-            min_block_log2: Levels::by_frame(match i {
-                9 => [2, 3, 3, 3],
-                _ => [2; 4],
-            }),
+            min_block_log2: Levels::by_frame(if i == 9 { [2, 3, 3, 3] } else { [2; 4] }),
             max_block_log2: 6,
             none_breakout: Levels::all(0),
             breakout_area: Levels::all(255),
@@ -2371,10 +2373,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
                 6 => frames_sd([[48; 11]; 4], [[48; 11], [48; 11], [48; 11], [24; 11]])[i],
                 _ => natural.motion_range,
             },
-            hme_range: match i {
-                0 => 16,
-                _ => 24,
-            },
+            hme_range: if i == 0 { 16 } else { 24 },
             me_range: match i {
                 0 => 16,
                 1..=4 => 12,
