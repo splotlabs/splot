@@ -17,7 +17,7 @@ pub mod watermark;
 pub use completion::CompletionCell;
 pub use error::{FrameDelayParseError, ParallelError, ThreadCountParseError};
 pub use frame_delay::FrameDelay;
-pub use pool::WorkerPool;
+pub use pool::{Background, WorkerPool};
 pub use rows::{Claim, FrameWork, RowScheduler, RowWake, WorkerLoop};
 pub use scoped::AbortOnUnwind;
 pub use stage::{ParallelStage, Stage, StripeStage};

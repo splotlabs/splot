@@ -300,6 +300,8 @@ pub struct Encoder {
     block_importance: BTreeMap<u64, Vec<tpl::BlockLog>>,
     /// The global motion models of the planned frames.
     global_models: crate::global_motion::GlobalModels,
+    /// The pairs of planned frames that the global motion search is done with.
+    global_pairs: crate::global_motion::SearchedPairs,
     /// The [`Lookahead::steady_frames`] of the planned frames.
     steady_frames: Vec<u64>,
     /// The last frame qindex, which estimates the next ones.
@@ -308,8 +310,6 @@ pub struct Encoder {
     buffer: Option<DecoderBuffer>,
     /// The mini-GOP whose next wave [`Self::receive_packet`] codes.
     coding: Option<MiniGop>,
-    /// The planned key-frame sections that wait to code at the same time.
-    sections: Vec<Section>,
     /// The OBUs of the frames coded since the last emitted packet.
     tu_data: Vec<u8>,
     /// The statistics of the frames coded since the last emitted packet.
@@ -473,6 +473,7 @@ impl Encoder {
             window: Vec::new(),
             block_importance: BTreeMap::new(),
             global_models: BTreeMap::new(),
+            global_pairs: BTreeMap::new(),
             steady_frames: Vec::new(),
             last_qindex: None,
             buffer: DecoderBuffer::new(&config),
@@ -480,7 +481,6 @@ impl Encoder {
             config,
             coder: row.coder,
             coding: None,
-            sections: Vec::new(),
             tu_data: Vec::new(),
             tu_stats: Vec::new(),
             pending_outputs: BTreeMap::new(),
@@ -532,11 +532,7 @@ impl Encoder {
     pub fn packet_delay(&self) -> PacketDelay {
         let delay = |planner: &GopPlanner, row: &RowSettings| PacketDelay {
             frames: planner.max_delay(row.lookahead_frames as u64)
-                + if row.sections > 1 {
-                    row.sections as u64 * u64::from(self.config.keyint.get())
-                } else {
-                    0
-                },
+                + row.sections.delay(self.config.keyint.get().into()),
             reorder: planner.reorder_depth(),
         };
         let natural = delay(&self.planner, &self.row);
@@ -556,7 +552,7 @@ impl Encoder {
 
     /// Starts a capture of the decisions of the frames coded from now on that
     /// `request` selects; it replaces a capture in progress. A capture does
-    /// not change the packets. The frames that wait in [`Config::sections`]
+    /// not change the packets. The planned frames of [`Config::sections`]
     /// count as coded, and with a capture no other frames wait there. See
     /// [`crate::trace`].
     pub fn start_decision_trace(&mut self, request: DecisionTraceRequest) {
@@ -767,6 +763,7 @@ impl Encoder {
         self.window.clear();
         self.block_importance.clear();
         self.global_models.clear();
+        self.global_pairs.clear();
         self.last_qindex = None;
         self.buffer = buffer;
         self.coding = None;
@@ -800,6 +797,12 @@ impl Encoder {
             return Err(Error::Failed);
         }
         while self.ready.is_empty() {
+            if let Err(error) = self.output_sections(usize::MAX) {
+                return Err(self.fail(error));
+            }
+            if !self.ready.is_empty() {
+                break;
+            }
             let ended = self.state == State::Flushed;
             let queued = self.pending.len();
             if self.row.overlap
@@ -827,12 +830,13 @@ impl Encoder {
                     break;
                 }
                 self.planner.set_window(self.row.lookahead_frames);
-                let full = self.sections.len() == self.row.sections
+                let full = self.row.sections.is_full()
                     && self.planner.next_key() == self.planner.next_display();
                 let len = (!full).then(|| self.planner.next_len(queued, ended));
                 let Some(len) = len.flatten() else {
-                    if !self.sections.is_empty() && (full || ended) {
-                        if let Err(error) = self.code_sections() {
+                    let sections = self.row.sections.len();
+                    if sections > 0 && (full || ended) {
+                        if let Err(error) = self.output_sections(sections - 1) {
                             return Err(self.fail(error));
                         }
                         continue;
@@ -1019,8 +1023,10 @@ impl Encoder {
                 &plan,
                 (coded_before, self.row.global_motion, sad_per_bit),
                 &sources,
+                &mut self.global_pairs,
             );
             self.global_models.retain(|&(frame, _), _| frame >= first);
+            self.global_pairs.retain(|&(frame, _), _| frame >= first);
             self.global_models.extend(models);
             self.coder.set_global_motion(self.global_models.clone());
             self.cancel.check()?;
@@ -1434,6 +1440,9 @@ impl Encoder {
                     });
                     self.coder.commit(&mut coded)?;
                     let coded_stats = frame_stats(frame, &plan, qp, &coded)?;
+                    if plan.mlayer == splot_core::types::EmbeddedLayerId::BASE {
+                        self.last_qindex = Some(qp);
+                    }
                     self.record(&plan, &coded_stats);
                     if let Some(capture) = &mut self.trace {
                         let attempt = |plan| FrameAttempt {
@@ -1638,7 +1647,6 @@ impl Encoder {
     fn record(&mut self, plan: &GopFrame, stats: &FrameStats) {
         self.frames_coded += 1;
         if plan.mlayer == splot_core::types::EmbeddedLayerId::BASE {
-            self.last_qindex = Some(stats.qp);
             self.rate_control.update(stats);
         } else {
             self.rate_control.update_show_existing(stats.bits);
@@ -1705,7 +1713,7 @@ struct RowSettings {
     /// Whether the waves of two mini-GOPs overlap; see [`overlaps`].
     overlap: bool,
     /// The key-frame sections that code at the same time.
-    sections: usize,
+    sections: Sections,
     /// The preset's `global_motion` estimator level.
     global_motion: u8,
     /// The preset's temporal filter frames and strengths of key and base frames.
@@ -1736,7 +1744,8 @@ impl RowSetup {
             resolution: ResolutionClass::of(coded.width, coded.height),
             ..PresetContext::default()
         };
-        let mut lookahead = Lookahead::new(coded, params, coder.pool());
+        let pool = coder.pool();
+        let mut lookahead = Lookahead::new(coded, params, pool.clone());
         lookahead.cancel = cancel.clone();
         Ok(Self {
             coder,
@@ -1759,7 +1768,11 @@ impl RowSetup {
                     tpl_pyramid,
                 ),
                 overlap: overlaps(config, params, custom_rate_control),
-                sections: sections::limit(config, params, custom_rate_control),
+                sections: Sections::new(
+                    sections::limit(config, params, custom_rate_control),
+                    cancel,
+                    pool,
+                ),
                 global_motion: params.global_motion,
                 temporal_filter: [FrameKind::Key, FrameKind::Base].map(|frame| {
                     let context = PresetContext { frame, ..key };
@@ -1781,20 +1794,27 @@ fn row_setups(
     custom_rate_control: bool,
     (cancel, progress): &(CancelToken, Progress),
 ) -> Result<(RowSetup, Option<Box<RowSetup>>)> {
-    let pool = crate::intra_frame::worker_pool(config)?;
+    let sections = Arc::<sections::Shared>::default();
+    let parallel = [normal, screen]
+        .iter()
+        .any(|params| sections::limit(config, params, custom_rate_control) > 1);
+    let background = parallel.then(|| sections.background());
+    let pool = crate::intra_frame::worker_pool(config, background)?;
     let setup = |params: &PresetParams| {
         let mut coder = IntraFrameCoder::from_preset(coded, params, pool.clone(), seq_header_id)?;
         coder.cancel = cancel.clone();
         coder.progress = progress.clone();
         let level = effective_tpl_pyramid(config, params, custom_rate_control);
         let rate_control = (custom_rate_control, level);
-        RowSetup::new(
+        let mut setup = RowSetup::new(
             (config, coded),
             params,
             Box::new(coder),
             rate_control,
             cancel,
-        )
+        )?;
+        setup.settings.sections.shared = Arc::clone(&sections);
+        Ok::<_, Error>(setup)
     };
     let natural = setup(normal)?;
     let mut screen_setup = normal.screen_detect.then(|| setup(screen)).transpose()?;
@@ -2044,7 +2064,7 @@ fn prepend_bytes(prefix: &[u8], unit: &mut Vec<u8>) {
 
 #[path = "sections.rs"]
 mod sections;
-use sections::Section;
+use sections::Sections;
 
 #[cfg(test)]
 #[path = "encoder_tests.rs"]

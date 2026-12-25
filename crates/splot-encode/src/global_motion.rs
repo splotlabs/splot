@@ -29,6 +29,11 @@ use crate::rate_control::FrameType;
 /// global model or turn.
 pub(crate) type GlobalModels = BTreeMap<(u64, u64), PairMotion>;
 
+/// The `(frame, reference)` pairs that level 2 searched, and the weight of the
+/// parameter bits in the last search of each: a frame stays in the plans of
+/// several mini-GOPs, and the same search finds the same model.
+pub(crate) type SearchedPairs = BTreeMap<(u64, u64), u64>;
+
 /// The motion of the content between a frame and a reference.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PairMotion {
@@ -76,17 +81,20 @@ pub(crate) const TRANS_MAX: i32 = 16383;
 /// nearest past and future coded frames, or with `level` 2 by
 /// [`crate::global_motion_search`] against every coded frame whose source is
 /// held, weighing parameter bits by `sad_per_bit` (Q8); `coded_before` is the
-/// last frame coded before the plan. The motion search reads `sources`.
+/// last frame coded before the plan. The motion search reads `sources` and
+/// skips the pairs that it `searched` before with the same `sad_per_bit`.
 pub(crate) fn estimate(
     lookahead: &mut Lookahead,
     plan: &[GopFrame],
     (coded_before, level, sad_per_bit): (Option<u64>, u8, u64),
     sources: Sources<'_>,
+    searched: &mut SearchedPairs,
 ) -> GlobalModels {
     let (cols, rows) = lookahead.grid();
     let block = lookahead.block_luma();
     let mut coded: Vec<u64> = coded_before.into_iter().collect();
     let mut models = GlobalModels::new();
+    let mut new_pairs = Vec::new();
     for frame in plan {
         let display = frame.display_index;
         if frame.frame_type == FrameType::Key {
@@ -98,31 +106,19 @@ pub(crate) fn estimate(
             nearest(&coded, display).collect()
         };
         coded.push(display);
+        if level >= 2 {
+            let pairs = references.into_iter().map(|reference| (display, reference));
+            new_pairs.extend(pairs.filter(|&(display, reference)| {
+                sources(display).is_some()
+                    && sources(reference).is_some()
+                    && searched.insert((display, reference), sad_per_bit) != Some(sad_per_bit)
+            }));
+            continue;
+        }
         let Some(intra) = lookahead.intra(display).map(<[u32]>::to_vec) else {
             continue;
         };
         for reference in references {
-            if level >= 2 {
-                let (Some(now), Some(then)) = (sources(display), sources(reference)) else {
-                    continue;
-                };
-                let Some(motion) = lookahead.motion_blocks_only(display, reference) else {
-                    continue;
-                };
-                let seed = display ^ reference.rotate_left(32);
-                let model = crate::global_motion_search::estimate(
-                    (now, then),
-                    (&motion, &intra),
-                    ((cols, rows), block),
-                    sad_per_bit,
-                    seed,
-                );
-                if model.is_some() {
-                    let turns = true;
-                    models.insert((display, reference), PairMotion { model, turns });
-                }
-                continue;
-            }
             let Some(motion) = lookahead.motion(display, reference) else {
                 continue;
             };
@@ -133,6 +129,22 @@ pub(crate) fn estimate(
             }
         }
     }
+    let lookahead = &*lookahead;
+    let found = lookahead.map(new_pairs, |(display, reference)| {
+        let model = crate::global_motion_search::estimate(
+            (sources(display)?, sources(reference)?),
+            (
+                &lookahead.motion_blocks_only(display, reference)?,
+                lookahead.intra(display)?,
+            ),
+            ((cols, rows), block),
+            sad_per_bit,
+            display ^ reference.rotate_left(32),
+        )?;
+        let (model, turns) = (Some(model), true);
+        Some(((display, reference), PairMotion { model, turns }))
+    });
+    models.extend(found.into_iter().flatten());
     models
 }
 
