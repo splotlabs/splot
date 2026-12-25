@@ -281,9 +281,9 @@ preset_table! {
         "Full-pel motion search radius in luma samples. Values of 128 or more have the same effect."
         motion_range:          frames([[  256,   128,   128,    64,    64,    64,    64,    24,     8,     8,     8]; 4]),
         "Lookahead motion search radius in quarter-resolution samples. Distant references double the radius."
-        hme_range:             [   16,    16,    16,     8,     8,     8,     8,     8,     4,     4,     4],
+        hme_range:             [   16,    16,    16,     4,     4,     4,     4,     4,     1,     1,     1],
         "Lookahead refinement radius in full-resolution luma samples."
-        me_range:              [   16,    16,    16,     8,     8,     8,     8,     6,     2,     2,     2],
+        me_range:              [   16,    16,    16,     8,     8,     8,     8,     6,     1,     1,     1],
         "Open-loop SAD threshold for reducing the full-pel search near a lookahead vector. Zero disables the extra seeds."
         me_seeds:              [    4,     4,     4,     4,     4,     4,     4,     4,     4,     4,     4],
         "Skip compound search below this mean open-loop SAD per sample, in sixteenths. Zero disables this check."

@@ -107,6 +107,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
                 0 => 16,
                 1..=4 => 12,
                 8 | 9 => 6,
+                10 => 2,
                 _ => natural.me_range,
             },
             compound_skip_sad: if i < 5 { 16 } else { 24 },

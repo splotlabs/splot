@@ -3,14 +3,17 @@
 
 //! Open-loop hierarchical motion estimation on source frames.
 //!
-//! Each frame's luma, reduced to 8 bits, has a full-resolution level and two
-//! rounded 2x2-mean levels (half and quarter per side), each covering
+//! Each frame's luma, reduced to 8 bits, has a full-resolution level and four
+//! rounded 2x2-mean levels (half to a sixteenth per side), each covering
 //! whole 64x64 superblocks and padded by replicated samples. The lookahead
-//! keeps the two small levels and builds the full level from the source
-//! frame for each search. The motion of a frame against another is searched
+//! keeps them, without the full level when the fast search does not read it.
+//! The motion of a frame against another is searched
 //! per superblock: a full search on the quarter level over the preset's
-//! `hme_range`, scaled by the frames' distance; a refinement of [`REFINE`]
-//! samples on the half level; then full searches at full resolution around
+//! `hme_range`, scaled by the frames' distance; a search for a longer vector
+//! from the sixteenth level when that one matches badly ([`far_motion`]), kept
+//! when the superblocks around it confirm it ([`confirmed_far`]); a refinement
+//! of [`REFINE`] samples around both on the half level; then full
+//! searches at full resolution around
 //! the zero vector over half the preset's `me_range` and around that centre
 //! over `me_range`, shrunk when the half-level SAD and vector are small.
 //! Each level first scores the zero (or inherited) vector, so ties keep it.
@@ -34,11 +37,16 @@ pub(crate) const SB: usize = 64;
 const PAD: usize = 128;
 /// The half-level refinement radius around the quarter-level vector.
 const REFINE: i16 = 2;
+/// The radius of the search on the sixteenth level: 128 full samples, and 16
+/// to 32 more to the sides, where [`scan`] scores whole groups of positions.
+const FAR: i32 = 8;
+/// The most by which two far vectors of one motion differ, in quarter samples.
+const FAR_AGREES: u16 = 3;
 /// The reference distance beyond which the coarse range stops growing.
 const MAX_DISTANCE_SCALE: u64 = 2;
 /// Mean half-level SADs per sample at or below which the full-resolution
 /// range halves, and quarters when the vector is also within [`STILL_MV`]
-/// full samples.
+/// full samples. Below the first, the quarter level needs no [`far_motion`].
 const LOW_SAD: u32 = 4;
 const STILL_SAD: u32 = 2;
 const STILL_MV: i16 = 8;
@@ -222,11 +230,10 @@ fn half_plane<T: ReconSample>(luma: &[T], size: PlaneSize, shift: u32) -> Plane 
     )
 }
 
-/// The half and quarter levels of one frame's luma. The full level, which
-/// holds most of the samples, is built from the source frame for each search
-/// instead of being kept.
+/// The levels of one frame's luma below the full one, which holds most of the
+/// samples: [`search_fast`] needs none.
 pub(crate) struct Pyramid {
-    levels: [Plane; 2],
+    levels: [Plane; 4],
 }
 
 impl Pyramid {
@@ -235,7 +242,7 @@ impl Pyramid {
         Self::from_half(full.halved(PAD / 2))
     }
 
-    /// Builds half and quarter levels directly from `frame`'s luma without
+    /// Builds the levels directly from `frame`'s luma without
     /// constructing a padded full-resolution `Plane`.
     pub(crate) fn from_source(frame: &SourceFrame) -> Self {
         let size = frame.plane_sizes()[0];
@@ -248,15 +255,17 @@ impl Pyramid {
 
     fn from_half(half: Plane) -> Self {
         let quarter = half.halved(PAD / 4);
+        let eighth = quarter.halved(PAD / 8);
+        let sixteenth = eighth.halved(PAD / 16);
         Self {
-            levels: [half, quarter],
+            levels: [half, quarter, eighth, sixteenth],
         }
     }
 
-    /// Level `level`: `1` half, `2` quarter per side. The pyramid holds no
-    /// full level, so `0` clamps to half and larger values to quarter.
+    /// Level `level` of `1..=4`: `1` is half and `4` a sixteenth per side. The
+    /// pyramid holds no full level, so `0` clamps to half.
     pub(crate) fn level(&self, level: usize) -> &Plane {
-        &self.levels[level.clamp(1, 2) - 1]
+        &self.levels[level.clamp(1, 4) - 1]
     }
 }
 
@@ -327,8 +336,8 @@ pub(crate) fn search(
     search_impl(current, reference, distance, ranges, false, pool)
 }
 
-/// Fast-preset [`search`] that shrinks coarse/half radii and probes only the
-/// inherited centre at full resolution.
+/// Fast-preset [`search`] that refines by one sample on the half level and
+/// takes the vectors of every block from there.
 pub(crate) fn search_fast(
     current: Levels<'_>,
     reference: Levels<'_>,
@@ -355,19 +364,18 @@ fn search_impl(
     };
     let scale = distance.clamp(1, MAX_DISTANCE_SCALE) as i16;
     let coarse = ranges.coarse.saturating_mul(scale);
-    let ranges = Ranges {
-        coarse: if fast { coarse.min(2) } else { coarse },
-        ..ranges
-    };
-    let row = |sy: usize| -> Vec<Tree> {
-        (0..sb_cols)
-            .map(|sx| search_superblock(current, reference, (sx, sy), ranges, fast))
-            .collect()
-    };
-    let rows: Vec<Vec<Tree>> = match pool {
-        Some(pool) => pool.map_range(sb_rows, row),
-        None => (0..sb_rows).map(row).collect(),
-    };
+    let ranges = Ranges { coarse, ..ranges };
+    let starts = map_rows(pool, sb_rows, |sy| {
+        let start = |sx| quarter_motion((current.1, reference.1), (sx, sy), ranges, fast);
+        (0..sb_cols).map(start).collect()
+    });
+    let rows: Vec<Vec<Tree>> = map_rows(pool, sb_rows, |sy| {
+        let tree = |(sx, &(near, _)): (usize, &Start)| {
+            let start = (near, confirmed_far(&starts, (sx, sy)));
+            search_superblock(current, reference, (sx, sy), start, ranges, fast)
+        };
+        starts[sy].iter().enumerate().map(tree).collect()
+    });
     let blocks = core::array::from_fn(|size| {
         let (side, cols) = (8 >> size, sb_cols << (3 - size));
         let mut blocks = vec![Motion::NONE; cols * (sb_rows << (3 - size))];
@@ -383,11 +391,118 @@ fn search_impl(
     FrameMotion { sb_cols, blocks }
 }
 
-/// The three-level search of superblock `(sx, sy)`.
+fn map_rows<T: Send>(
+    pool: Option<&WorkerPool>,
+    rows: usize,
+    row: impl Fn(usize) -> Vec<T> + Sync,
+) -> Vec<Vec<T>> {
+    match pool {
+        Some(pool) => pool.map_range(rows, row),
+        None => (0..rows).map(row).collect(),
+    }
+}
+
+/// The quarter-level motion of a superblock around the zero vector, and the
+/// one that [`far_motion`] finds.
+type Start = (Motion, Option<Motion>);
+
+fn quarter_motion(
+    planes: (&Pyramid, &Pyramid),
+    (sx, sy): (usize, usize),
+    ranges: Ranges,
+    fast: bool,
+) -> Start {
+    let mut tree = [Motion::NONE; 85];
+    let levels = (planes.0.level(2), planes.1.level(2));
+    let origin = [sx, sy].map(|at| (at * SB / 4) as i32);
+    for radius in [0, i32::from(ranges.coarse)]
+        .into_iter()
+        .skip(usize::from(fast))
+    {
+        scan(
+            levels,
+            (origin[0], origin[1]),
+            SB / 4,
+            [0, 0],
+            radius,
+            false,
+            &mut tree,
+        );
+    }
+    let near = tree[OFFSETS[1]];
+    (near, far_motion(planes, (sx, sy), near.sad))
+}
+
+/// The far motion of superblock `(sx, sy)` when a neighbour found nearly the
+/// same one, or when its SAD is below 7/16 of the near one. Of the far vectors
+/// in water and in crowds, 10% to 16% agree with a neighbour: the others match
+/// by chance and cost more than they save. In pans and in fast objects, 42% to
+/// 95% agree.
+fn confirmed_far(starts: &[Vec<Start>], (sx, sy): (usize, usize)) -> Option<Motion> {
+    let found = |sx: usize, sy: usize| starts.get(sy)?.get(sx).copied();
+    let (near, own) = found(sx, sy)?;
+    let own = own?;
+    let agrees = |(sx, sy): (usize, usize)| {
+        found(sx, sy)
+            .and_then(|start| start.1)
+            .is_some_and(|far| (0..2).all(|i| own.mv[i].abs_diff(far.mv[i]) <= FAR_AGREES))
+    };
+    let neighbours = [
+        (sx.wrapping_sub(1), sy),
+        (sx + 1, sy),
+        (sx, sy.wrapping_sub(1)),
+        (sx, sy + 1),
+    ];
+    (own.sad < near.sad / 16 * 7 || neighbours.into_iter().any(agrees)).then_some(own)
+}
+
+/// The quarter-level motion of superblock `(sx, sy)` from a search over
+/// [`FAR`], when its SAD is clearly below `near`, the least SAD around the
+/// zero vector. On the sixteenth level an 8x8 block covers the superblock and
+/// half of each neighbour: a smaller area finds more vectors that match by
+/// chance.
+fn far_motion(
+    (current, reference): (&Pyramid, &Pyramid),
+    (sx, sy): (usize, usize),
+    near: u32,
+) -> Option<Motion> {
+    let samples = ((SB / 4) * (SB / 4)) as u32;
+    if near < LOW_SAD * samples {
+        return None;
+    }
+    let best = |level: usize, margin: i32, centre: [i32; 2], radius: i32| {
+        let origin = [sx, sy].map(|at| ((at * SB) >> level) as i32 - margin);
+        let side = (SB >> level) + 2 * margin as usize;
+        let mut tree = [Motion::NONE; 85];
+        scan(
+            (current.level(level), reference.level(level)),
+            (origin[0], origin[1]),
+            side,
+            centre,
+            radius,
+            true,
+            &mut tree,
+        );
+        tree[OFFSETS[(side / 8).ilog2() as usize]]
+    };
+    let sixteenth = best(4, 2, [-(WAYS as i32) / 2, 0], FAR);
+    let eighth = best(3, 0, doubled(sixteenth), 1);
+    let quarter = best(2, 0, doubled(eighth), 1);
+    (quarter.sad < near / 4 * 3).then_some(quarter)
+}
+
+/// The vector of `motion` on the next larger level.
+fn doubled(motion: Motion) -> [i32; 2] {
+    motion.mv.map(|v| 2 * i32::from(v))
+}
+
+/// The search of superblock `(sx, sy)` on the half and the full level, from
+/// its near and far motion on the quarter level.
 fn search_superblock(
     current: Levels<'_>,
     reference: Levels<'_>,
     (sx, sy): (usize, usize),
+    (near, far): Start,
     ranges: Ranges,
     fast: bool,
 ) -> Tree {
@@ -412,20 +527,16 @@ fn search_superblock(
         }
         tree
     };
-    let doubled = |motion: Motion| motion.mv.map(|v| 2 * i32::from(v));
-    let coarse = i32::from(ranges.coarse);
-    let quarter = if fast {
-        level(2, &[([0, 0], coarse)], false)[OFFSETS[1]]
-    } else {
-        level(2, &[([0, 0], 0), ([0, 0], coarse)], false)[OFFSETS[1]]
-    };
-    let centre = doubled(quarter);
+    let centre = doubled(near);
+    let far = far.map(doubled);
     let refine = i32::from(if fast { 1 } else { REFINE });
-    let half_tree = if fast {
-        level(1, &[(centre, refine)], true)
-    } else {
-        level(1, &[(centre, 0), (centre, refine)], false)
-    };
+    let windows = [
+        (centre, 0),
+        (centre, refine),
+        (far.unwrap_or(centre), refine),
+    ];
+    let windows = &windows[usize::from(fast)..2 + usize::from(far.is_some())];
+    let half_tree = level(1, windows, fast);
     if fast {
         let scale = |m: Motion| Motion {
             mv: m.mv.map(|v| v.saturating_mul(2)),
@@ -632,25 +743,109 @@ pub(crate) mod tests {
             let total = (0..blocks.len()).filter(|&i| interior(i)).count();
             assert_eq!(found, total, "size {size}");
         }
-        let narrow = Ranges {
-            coarse: 5,
-            ..ranges
+    }
+
+    /// In a flat picture, which needs no far search, the coarse range bounds
+    /// the search, and the distance of the frames scales it.
+    #[test]
+    fn distance_scales_the_quarter_level_range() {
+        let config = Config::new(200, 136);
+        let flat = |shift| {
+            let planes = smooth(&config, shift).samples().map(|mut plane| {
+                for sample in &mut plane {
+                    *sample = 100 + *sample / 12;
+                }
+                plane
+            });
+            levels(&SourceFrame::new(&config, 0, planes).unwrap())
         };
-        let near = search_pair(&frames, 1, narrow, None);
-        assert!(
-            near.blocks(1).1.iter().all(|m| m.mv != [-37, 0]),
-            "the coarse range bounds the search"
+        let frames = [flat(37), flat(0)];
+        let ranges = Ranges { coarse: 5, full: 8 };
+        let found = [1, 2].map(|distance| {
+            let motion = search_pair(&frames, distance, ranges, None);
+            let (_, blocks) = motion.blocks(1);
+            blocks.iter().filter(|m| m.mv == [-37, 0]).count()
+        });
+        assert!(found[0] == 0 && found[1] >= 24, "{found:?}");
+    }
+
+    /// A far vector counts when a neighbour found nearly the same one, or when
+    /// it matches much better than the near one.
+    #[test]
+    fn a_far_vector_needs_a_neighbour_or_a_strong_match() {
+        let motion = |sad, mv| Motion { sad, mv };
+        let start = |sad, mv| (motion(1600, [0, 0]), Some(motion(sad, mv)));
+        let alone = start(1000, [30, -9]);
+        let strong = start(699, [-30, 9]);
+        let none = (motion(1600, [0, 0]), None);
+        let kept = |starts: &[Vec<Start>]| {
+            let kept = |sy| (0..3).filter(move |&sx| confirmed_far(starts, (sx, sy)).is_some());
+            (0..2)
+                .flat_map(|sy| kept(sy).map(move |sx| (sx, sy)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            kept(&[vec![alone, none, strong], vec![none, alone, none]]),
+            [(2, 0)]
         );
-        let far = search_pair(&frames, 2, narrow, None);
-        let found = far.blocks(1).1.iter().filter(|m| m.mv == [-37, 0]).count();
-        assert!(found >= 30, "distance scales the range: {found}");
+        let near = start(1000, [33, -12]);
+        assert_eq!(
+            kept(&[
+                vec![alone, none, none],
+                vec![near, start(1000, [37, -12]), none]
+            ]),
+            [(0, 0), (0, 1)]
+        );
+    }
+
+    /// The sixteenth level finds pans of 144 by 40 samples, which the range
+    /// of the quarter level misses, and a still picture keeps the zero vector.
+    #[test]
+    fn finds_a_pan_beyond_the_quarter_level_range() {
+        let config = Config::new(640, 384);
+        let ranges = Ranges { coarse: 1, full: 1 };
+        for (search, left) in [(search as Search, true), (search_fast, false)] {
+            let ends = [panned(&config, (0, 0)), panned(&config, (144, 40))];
+            let [now, then] = if left { [1, 0] } else { [0, 1] }.map(|i| &ends[i]);
+            let found = |now: &(Plane, Pyramid), mv: [i16; 2]| {
+                let motion = search((&now.0, &now.1), (&then.0, &then.1), 1, ranges, None);
+                let (cols, blocks) = motion.blocks(3);
+                let inside =
+                    |i: &usize| (3..7).contains(&(i % cols)) && (1..5).contains(&(i / cols));
+                (0..blocks.len())
+                    .filter(inside)
+                    .filter(|&i| blocks[i].mv == mv)
+                    .count()
+            };
+            let pan = if left { [144, 40] } else { [-144, -40] };
+            assert_eq!(found(now, pan), 16);
+            assert_eq!(found(then, [0, 0]), 16);
+        }
+    }
+
+    type Search = fn(Levels<'_>, Levels<'_>, u64, Ranges, Option<&WorkerPool>) -> FrameMotion;
+
+    /// The levels of a frame of random squares of 24 samples, moved left and
+    /// up by `pan`.
+    fn panned(config: &Config, (left, up): (usize, usize)) -> (Plane, Pyramid) {
+        let sizes = config.plane_sizes().unwrap();
+        let planes = core::array::from_fn(|plane| {
+            let width = sizes[plane].width();
+            let sample = |i: usize| {
+                let cell = (i % width + left) / 24 + 97 * ((i / width + up) / 24);
+                let mixed = (cell as u32).wrapping_mul(0x9E37_79B1);
+                40 + ((mixed ^ mixed >> 15).wrapping_mul(0x85EB_CA77) >> 25) as u16
+            };
+            (0..width * sizes[plane].height()).map(sample).collect()
+        });
+        levels(&SourceFrame::new(config, 0, planes).unwrap())
     }
 
     #[test]
     fn worker_pools_give_the_same_motion() {
-        let config = Config::new(320, 200);
-        let frames = pair(&config, 5);
-        let ranges = Ranges::new(&PRESETS[0]);
+        let config = Config::new(640, 384);
+        let frames = [panned(&config, (112, 40)), panned(&config, (0, 0))];
+        let ranges = Ranges::new(&PRESETS[8]);
         let serial = search_pair(&frames, 2, ranges, None);
         for threads in [1usize, 2, 8] {
             let pool = WorkerPool::new(ThreadCount::from(threads)).unwrap();
