@@ -314,13 +314,14 @@ pub struct Config {
     pub threads: ThreadCount,
     /// The key-frame sections, each from one key frame to the next, that code
     /// at the same time. It never changes the output bytes. `1`, the default,
-    /// codes the frames in order. With more, the encoder holds all frames of
-    /// that many sections before their first packet, and codes them on the
-    /// workers of [`Self::threads`]. With `warp = 2`, the default of preset 0,
-    /// it takes up to about 4 times the memory of these frames. Needs constant QP or CRF, and no film
-    /// grain, layers, resize schedule, BRU, open-loop key frames, switch frames
-    /// or temporal layers: other streams, and all frames during a decision
-    /// trace, code in order.
+    /// codes the frames in order. With more, the encoder plans up to that many
+    /// sections ahead on one more thread, and the free workers of
+    /// [`Self::threads`] code them; it holds all their input frames. With
+    /// `warp = 2`, the default of preset 0, it takes up to about 4 times the
+    /// memory of these frames. Needs constant QP or CRF, and no film grain,
+    /// layers, resize schedule, BRU, open-loop key frames, switch frames or
+    /// temporal layers: other streams, and all frames during a decision trace,
+    /// code in order.
     pub sections: NonZeroU32,
     /// Tile layout of every frame. The thread count never changes it.
     pub tiles: TileLayout,
