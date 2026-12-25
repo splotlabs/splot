@@ -5,7 +5,7 @@
 
 use core::arch::x86_64::*;
 
-use fearless_simd::{Avx2, SimdBase as _, SimdInto as _, i32x4, i32x8};
+use fearless_simd::{Avx2, SimdBase as _, SimdInto as _, i32x4, i32x8, u32x4, u32x8};
 
 use super::tables::{
     self, ADST4, ADST8, ADST16, DCT4, DCT8, DCT16, DCT16_SPLIT, DCT32, DCT32_EVEN, DCT32_ODD,
@@ -97,58 +97,57 @@ fn bytes(t: Avx2, order: &[u8; 32]) -> __m256i {
 }
 
 #[inline]
-fn chunk_or_zero<const N: usize>(s: &[i32], at: usize) -> [i32; N] {
-    s.get(at..)
-        .and_then(<[i32]>::first_chunk::<N>)
-        .copied()
-        .unwrap_or([0; N])
-}
-
-#[inline]
-fn store_chunk<const N: usize>(s: &mut [i32], at: usize, values: [i32; N]) {
-    if let Some(out) = s.get_mut(at..).and_then(<[i32]>::first_chunk_mut::<N>) {
-        *out = values;
+#[target_feature(enable = "avx2")]
+fn load8(t: Avx2, s: &[i32], at: usize) -> __m256i {
+    match s.get(at..).and_then(<[i32]>::first_chunk::<8>) {
+        Some(c) => i32x8::load_array_ref(t, c).into(),
+        None => _mm256_setzero_si256(),
     }
 }
 
 #[inline]
 #[target_feature(enable = "avx2")]
-fn load8(t: Avx2, s: &[i32], at: usize) -> __m256i {
-    i32x8::load_array(t, chunk_or_zero::<8>(s, at)).into()
-}
-
-#[inline]
-#[target_feature(enable = "avx2")]
 fn load4(t: Avx2, s: &[i32], at: usize) -> __m128i {
-    i32x4::load_array(t, chunk_or_zero::<4>(s, at)).into()
+    match s.get(at..).and_then(<[i32]>::first_chunk::<4>) {
+        Some(c) => i32x4::load_array_ref(t, c).into(),
+        None => _mm_setzero_si128(),
+    }
 }
 
 #[inline]
 #[target_feature(enable = "avx2")]
 fn store8(t: Avx2, s: &mut [i32], at: usize, v: __m256i) {
-    let v: i32x8<Avx2> = v.simd_into(t);
-    store_chunk(s, at, v.to_array());
+    if let Some(out) = s.get_mut(at..).and_then(<[i32]>::first_chunk_mut::<8>) {
+        let v: i32x8<Avx2> = v.simd_into(t);
+        v.store_array(out);
+    }
 }
 
 #[inline]
 #[target_feature(enable = "avx2")]
 fn store4(t: Avx2, s: &mut [i32], at: usize, v: __m128i) {
-    let v: i32x4<Avx2> = v.simd_into(t);
-    store_chunk(s, at, v.to_array());
+    if let Some(out) = s.get_mut(at..).and_then(<[i32]>::first_chunk_mut::<4>) {
+        let v: i32x4<Avx2> = v.simd_into(t);
+        v.store_array(out);
+    }
 }
 
 #[inline]
 #[target_feature(enable = "avx2")]
 fn weights128(t: Avx2, k: &[u32]) -> __m256i {
-    let k = k.first_chunk::<4>().map_or([0; 4], |k| k.map(|k| k as i32));
-    _mm256_broadcastsi128_si256(i32x4::load_array(t, k).into())
+    match k.first_chunk::<4>() {
+        Some(c) => _mm256_broadcastsi128_si256(u32x4::load_array_ref(t, c).into()),
+        None => _mm256_setzero_si256(),
+    }
 }
 
 #[inline]
 #[target_feature(enable = "avx2")]
 fn weights(t: Avx2, k: &[u32]) -> __m256i {
-    let k = k.first_chunk::<8>().map_or([0; 8], |k| k.map(|k| k as i32));
-    i32x8::load_array(t, k).into()
+    match k.first_chunk::<8>() {
+        Some(c) => u32x8::load_array_ref(t, c).into(),
+        None => _mm256_setzero_si256(),
+    }
 }
 
 #[inline]
