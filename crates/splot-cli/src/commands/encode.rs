@@ -100,7 +100,7 @@ pub(crate) struct EncodeArgs {
     /// Worker-thread policy: `auto` (default), a positive integer, or `0` (alias for auto).
     #[arg(long, default_value_t = ThreadCount::Auto)]
     threads: ThreadCount,
-    /// Code N key-frame sections, each from one key frame to the next, at the same time: the same output in less time on more threads, for the memory of all their frames. Needs constant QP or CRF without film grain, layers, `--bru` or a resize schedule; other streams code in order. The default is 1; at preset 0 it is 4 for each thread, within 1 GiB of input frames, and the encoder takes up to 4 times that memory.
+    /// Code N key-frame sections, each from one key frame to the next, at the same time: the same output in less time on more threads, for the memory of all their frames. Needs constant QP or CRF without film grain, layers, `--bru` or a resize schedule; other streams code in order. The default is 1; at preset 0 without `--low-delay` it is 4 for each thread, within 1 GiB of input frames, and the encoder takes up to 4 times that memory.
     #[arg(long, value_name = "N")]
     sections: Option<NonZeroU32>,
     /// `auto`, or tile columns x rows, each a power of two up to 64. More tiles code faster on more threads and cost some compression. `auto` codes one tile; presets 8 to 10 code two tiles from 259200 luma samples per frame and four from 518400, but not for screen content or lossless coding.

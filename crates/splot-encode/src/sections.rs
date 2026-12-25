@@ -235,6 +235,8 @@ struct Board<'a> {
     gated: bool,
     /// The gate before the first section.
     gate: WarpGate,
+    /// The frames coded before the first section.
+    frames: u64,
     /// The number of threads that code a wave.
     running: usize,
     failed: bool,
@@ -280,7 +282,7 @@ impl<'a> Board<'a> {
         if path.len() < track.reached {
             wave.frames
                 .iter()
-                .for_each(|_| coder.progress.rewind_frame(0));
+                .for_each(|_| coder.progress.rewind_frame(self.frames));
         }
         Ok(Some(Task {
             track: index,
@@ -441,12 +443,13 @@ impl Encoder {
             tracks: tracks.collect(),
             gated,
             gate: gate.clone(),
+            frames: self.frames_coded,
             running: 0,
             failed: false,
         });
         let changed = Condvar::new();
         let workers = pool.threads().get().min(waves.len());
-        pool.try_map_range(workers, |_| work(&board, &changed))?;
+        WorkerPool::ordinary(|| pool.try_map_range(workers, |_| work(&board, &changed)))?;
         let board = board.into_inner().unwrap_or_else(PoisonError::into_inner);
         let mut end = None;
         for mut track in board.tracks {

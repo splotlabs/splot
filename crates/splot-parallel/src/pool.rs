@@ -485,6 +485,15 @@ impl WorkerPool {
         out
     }
 
+    /// Runs `f` on this thread. The jobs that `f` starts are not urgent, also in an urgent
+    /// function, so an owner of an urgent job takes none of their items.
+    pub fn ordinary<R>(f: impl FnOnce() -> R) -> R {
+        let outer = URGENT.replace(false);
+        let out = f();
+        URGENT.set(outer);
+        out
+    }
+
     /// Runs `f` on a worker-sized stack owned by this pool.
     pub fn install<F, R>(&self, f: F) -> R
     where
@@ -803,15 +812,16 @@ mod tests {
         assert!(before[1] < items && items == 1000, "{before:?} {items}");
     }
 
-    #[test]
-    fn the_owner_of_an_urgent_job_takes_no_other_item() {
+    /// Three items, the first of which waits for an urgent job: whether the last item
+    /// started during that wait on the waiting thread.
+    fn items_beside_an_urgent_owner() -> Vec<bool> {
         let p = pool(2);
         let (both, started, held) = (
             Barrier::new(2),
             AtomicBool::new(false),
             AtomicBool::new(false),
         );
-        let late = p.map_range(3, |item| match item {
+        p.map_range(3, |item| match item {
             0 => {
                 let owner = std::thread::current().id();
                 WorkerPool::urgent(true, || {
@@ -837,8 +847,14 @@ mod tests {
                 false
             }
             _ => held.load(Ordering::Acquire),
-        });
-        assert_eq!(late, [false; 3]);
+        })
+    }
+
+    #[test]
+    fn the_owner_of_an_urgent_job_takes_no_other_item() {
+        assert_eq!(items_beside_an_urgent_owner(), [false; 3]);
+        let ordinary = || WorkerPool::ordinary(items_beside_an_urgent_owner);
+        assert_eq!(WorkerPool::urgent(true, ordinary), [false; 3]);
     }
 
     #[test]
