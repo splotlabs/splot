@@ -285,9 +285,9 @@ impl PoolCore {
                 self.wake.finish_transit();
             }
             let ran = self.drain_any();
-            if from_wake {
-                self.wake.complete_baton(ran);
-                from_wake = false;
+            if core::mem::take(&mut from_wake) {
+                let only_jobs = background.is_none() && self.background.is_some();
+                self.wake.complete_baton(ran || only_jobs);
             }
             if ran || background.is_some_and(|(_, part)| part()) {
                 continue;
@@ -348,7 +348,7 @@ impl WorkerPool {
     /// [`Self::new`] with threads that do `background` while they have no job; call
     /// [`Self::wake_background`] when a part of it can start. A thread that waits for a job does
     /// not start a part. One more thread does only jobs, so that a job from outside the pool
-    /// does not wait until a part ends.
+    /// does not wait until a part ends; it passes a wake for a part on to another thread.
     ///
     /// # Errors
     /// Returns [`ParallelError::ThreadSpawn`] when a worker thread cannot start.
@@ -906,6 +906,24 @@ mod tests {
         free.store(true, Ordering::Release);
         drop(p);
         assert_eq!(parts.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn a_wake_of_the_job_thread_does_not_lose_background_work() {
+        let ready = Arc::new(AtomicBool::new(false));
+        let flag = ready.clone();
+        let part = move || flag.swap(false, Ordering::AcqRel);
+        let p = WorkerPool::with_background(ThreadCount::from(1), Arc::new(part)).unwrap();
+        for _ in 0..5_000 {
+            p.map_range(2, |_| ());
+            ready.store(true, Ordering::Release);
+            p.wake_background();
+            let start = std::time::Instant::now();
+            while ready.load(Ordering::Acquire) {
+                assert!(start.elapsed().as_secs() < 20, "the pool lost a wake");
+                std::thread::yield_now();
+            }
+        }
     }
 
     #[test]
