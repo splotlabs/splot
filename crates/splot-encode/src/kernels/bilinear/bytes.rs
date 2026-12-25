@@ -5,9 +5,7 @@
 //! With AVX2, `vpmaddubsw` weighs two neighbours into one 16-bit lane, so the
 //! samples are never widened.
 
-use fearless_simd::{
-    Simd, SimdBase as _, SimdIntWiden as _, SimdNarrow as _, u8x32, u16x16, u32x8,
-};
+use fearless_simd::{Simd, SimdBase, SimdIntWiden as _, SimdNarrow as _, u8x32, u16x16, u32x8};
 
 use super::super::BlockDims;
 use super::super::distortion::{byte_sad, bytes16x2, row_groups};
@@ -112,15 +110,16 @@ fn blend<S: Simd, const TAPS: usize>(
 /// bytes at a time.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
-fn tap_packs<S: Simd, const TAPS: usize>(
+fn tap_packs<S: Simd, P: Copy, const TAPS: usize>(
     simd: S,
     (src, sa): (&[u8], usize),
     (pred, sb): (&[u8], usize),
     dims: BlockDims,
     taps: [usize; TAPS],
-    blend: impl Fn([u8x32<S>; TAPS]) -> u8x32<S>,
-    mut visit: impl FnMut(&[[u8x32<S>; 2]]),
+    blend: impl Fn([u8x32<S>; TAPS]) -> P,
+    mut visit: impl FnMut([(u8x32<S>, P); 2]),
 ) {
+    debug_assert!(dims.width() <= 64);
     let (height, last) = (dims.height(), taps[TAPS - 1]);
     let pack = {
         #[inline(always)]
@@ -134,24 +133,7 @@ fn tap_packs<S: Simd, const TAPS: usize>(
                 #[inline(always)]
                 |tap| load(&b[tap..]),
             );
-            [load(a), blend(b)]
-        }
-    };
-    let mut wide = {
-        #[inline(always)]
-        |width: usize| {
-            row_groups::<_, 1>(
-                (src, sa),
-                (pred, sb),
-                (width, height, last),
-                #[inline(always)]
-                |a, b| {
-                    for (i, a) in a[..width].as_chunks::<64>().0.iter().enumerate() {
-                        let b = &b[64 * i..][..64 + last];
-                        visit(&[pack(a, b), pack(&a[32..], &b[32..])]);
-                    }
-                },
-            );
+            (load(a), blend(b))
         }
     };
     match dims.width() {
@@ -170,10 +152,10 @@ fn tap_packs<S: Simd, const TAPS: usize>(
                             #[inline(always)]
                             |tap| bytes16x2(simd, &b[tap..], sb),
                         );
-                        [bytes16x2(simd, a, sa), blend(b)]
+                        (bytes16x2(simd, a, sa), blend(b))
                     }
                 };
-                visit(&[rows(0), rows(2)]);
+                visit([rows(0), rows(2)]);
             },
         ),
         32 => row_groups::<_, 2>(
@@ -181,10 +163,15 @@ fn tap_packs<S: Simd, const TAPS: usize>(
             (pred, sb),
             (32, height, last),
             #[inline(always)]
-            |a, b| visit(&[pack(a, b), pack(&a[sa..], &b[sb..])]),
+            |a, b| visit([pack(a, b), pack(&a[sa..], &b[sb..])]),
         ),
-        64 => wide(64),
-        width => wide(width),
+        _ => row_groups::<_, 1>(
+            (src, sa),
+            (pred, sb),
+            (64, height, last),
+            #[inline(always)]
+            |a, b| visit([pack(a, b), pack(&a[32..], &b[32..])]),
+        ),
     }
 }
 
@@ -198,7 +185,7 @@ fn interpolate<S: Simd>(
     below: usize,
     dims: BlockDims,
     (xf, yf): (u32, u32),
-    visit: impl FnMut(&[[u8x32<S>; 2]]),
+    visit: impl FnMut([(u8x32<S>, u8x32<S>); 2]),
 ) {
     let bounded = |len: usize| len <= 1 << 24;
     assert!(bounded(src.1) && bounded(pred.1) && bounded(below) && bounded(dims.width()));
@@ -243,6 +230,7 @@ fn interpolate<S: Simd>(
 pub(super) fn predict<S: Simd>(
     simd: S,
     pred: (&[u8], usize),
+    below: usize,
     dst: &mut [u8],
     dims: BlockDims,
     frac: (u32, u32),
@@ -252,12 +240,12 @@ pub(super) fn predict<S: Simd>(
         simd,
         pred,
         pred,
-        pred.1,
+        below,
         dims,
         frac,
         #[inline(always)]
         |pairs| {
-            for ([_, predicted], out) in pairs.iter().zip(&mut out) {
+            for ((_, predicted), out) in pairs.iter().zip(&mut out) {
                 predicted.store_array(out);
             }
         },
@@ -283,7 +271,37 @@ pub(super) fn sad<S: Simd>(
         dims,
         frac,
         #[inline(always)]
-        |pairs| acc += byte_sad(simd, pairs),
+        |[(a, b), (c, d)]| acc += byte_sad(simd, &[[a, b], [c, d]]),
     );
     u64::from(acc.reduce_sum()) * row_step as u64
+}
+
+/// [`super::half_sample_sads_simd`] of bytes.
+#[inline]
+pub(super) fn half_sample_sads<S: Simd>(
+    simd: S,
+    (src, src_stride): (&[u8], usize),
+    (pred, pred_stride): (&[u8], usize),
+    dims: BlockDims,
+    beside: usize,
+    row_step: usize,
+) -> [u32; 2] {
+    let bounded = |len: usize| len <= 1 << 24;
+    assert!(bounded(src_stride) && bounded(pred_stride) && bounded(beside));
+    let mut sums = [u32x8::splat(simd, 0); 2];
+    tap_packs(
+        simd,
+        (src, src_stride * row_step),
+        (pred, pred_stride * row_step),
+        dims,
+        [0, beside, 2 * beside],
+        #[inline(always)]
+        |[a, b, c]| [average(a, b), average(b, c)],
+        #[inline(always)]
+        |[(s, p), (t, q)]| {
+            sums[0] += byte_sad(simd, &[[s, p[0]], [t, q[0]]]);
+            sums[1] += byte_sad(simd, &[[s, p[1]], [t, q[1]]]);
+        },
+    );
+    sums.map(SimdBase::reduce_sum)
 }

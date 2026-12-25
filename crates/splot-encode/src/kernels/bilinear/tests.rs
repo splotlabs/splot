@@ -4,7 +4,7 @@
 use proptest::prelude::*;
 use splot_recon::ReconSample;
 
-use super::{fast_bilinear_predict, fast_bilinear_sad, rounded_average};
+use super::{fast_bilinear_predict, fast_bilinear_sad, half_sample_sads, rounded_average};
 use crate::kernels::{BlockDims, samples};
 
 /// The sum of the four samples around a position, weighted by their distance
@@ -56,15 +56,40 @@ fn check<T: ReconSample>(
         let last = (h - 1) * step;
         let src = &src[..last * sa + w];
         let pred = &pred[..(last + usize::from(yf != 0)) * sb + w + usize::from(xf != 0)];
-        let sad = sad_scalar((src, sa), (pred, sb), (w, h), (xf, yf), step);
-        let got = fast_bilinear_sad((src, sa), (pred, sb), dims, (xf, yf), step);
-        assert_eq!(got, sad, "SAD of every {step}. row, {case}");
+        if w <= 64 {
+            let sad = sad_scalar((src, sa), (pred, sb), (w, h), (xf, yf), step);
+            let got = fast_bilinear_sad((src, sa), (pred, sb), dims, (xf, yf), step);
+            assert_eq!(got, sad, "SAD of every {step}. row, {case}");
+        }
         if step == 1 {
             let mut out: Vec<T> = samples(w * h, 1);
             fast_bilinear_predict(pred, sb, &mut out, dims, (xf, yf));
             let expected = predict_scalar((pred, sb), (w, h), (xf, yf));
             assert!(out.iter().map(|x| x.to_u16()).eq(expected), "{case}");
         }
+    }
+}
+
+/// Checks both half-sample SADs on each axis, on slices that end with the last
+/// sample a kernel may read.
+fn check_halves<T: ReconSample>(
+    (src, sa): (&[T], usize),
+    (pred, sb): (&[T], usize),
+    (w, h): (usize, usize),
+) {
+    let dims = BlockDims::new(w, h).unwrap();
+    for (step, vertical) in [(1, false), (1, true), (2, false), (2, true)] {
+        let last = (h - 1) * step;
+        let (beside, frac) = if vertical { (sb, (0, 4)) } else { (1, (4, 0)) };
+        let src = &src[..last * sa + w];
+        let pred = &pred[..last * sb + w + 2 * beside];
+        let expected = [0, beside]
+            .map(|start| sad_scalar((src, sa), (&pred[start..], sb), (w, h), frac, step));
+        let got = half_sample_sads((src, sa), (pred, sb), dims, beside, step);
+        assert_eq!(
+            got, expected,
+            "{w}x{h}, strides {sa} and {sb}, step {step}, {frac:?}"
+        );
     }
 }
 
@@ -77,6 +102,9 @@ fn check_random<T: ReconSample>(
     let len = |stride: usize| 2 * h * stride + w;
     let (src, pred) = (samples::<T>(len(sa), seed), samples::<T>(len(sb), !seed));
     check((&src, sa), (&pred, sb), (w, h), frac);
+    if w <= 64 {
+        check_halves((&src, sa), (&pred, sb), (w, h));
+    }
 }
 
 fn check_average<T: ReconSample>((w, h): (usize, usize), seed: u32) {
@@ -114,15 +142,16 @@ fn check_extremes<T: ReconSample>(max: u16) {
         |_, y| y % 2 == 0,
         |x, y| (x + y) % 2 == 0,
     ];
-    for (w, h) in [(4, 4), (8, 4), (16, 4), (64, 4)] {
+    for (w, h) in [(4, 4), (8, 4), (16, 4), (32, 4), (64, 4)] {
         let stride = w + 1;
         for high in patterns {
             let sample = |on: bool| T::try_from_u16(if on { max } else { 0 }).unwrap();
-            let pred: Vec<T> = (0..2 * h * stride)
+            let pred: Vec<T> = (0..2 * h * stride + w)
                 .map(|i| sample(high(i % stride, i / stride)))
                 .collect();
             for src in [false, true].map(sample) {
                 let src = vec![src; 2 * h * stride];
+                check_halves((&src, stride), (&pred, stride), (w, h));
                 for phase in 1..64 {
                     let frac = (phase % 8, phase / 8);
                     check((&src, stride), (&pred, stride), (w, h), frac);
