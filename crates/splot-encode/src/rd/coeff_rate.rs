@@ -441,7 +441,11 @@ impl CoeffRates for CdfCoeffRates<'_> {
         clamp(bits)
     }
 
-    #[inline]
+    #[expect(
+        clippy::inline_always,
+        reason = "measured: RDOQ prices each coefficient"
+    )]
+    #[inline(always)]
     fn base(&mut self, ctx: &LevelContext<'_>) -> [u32; BASE_SYMBOLS] {
         if ctx.is_last {
             return *self.base_eob(ctx.c, ctx.is_lf);
