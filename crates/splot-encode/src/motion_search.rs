@@ -33,7 +33,7 @@ use crate::screen::InterHashIndex;
 use crate::tile_writer::{Result, TileWriterError};
 
 pub(crate) use planes::MotionRefSlotCache;
-use planes::{BlockMatch, EDGE, MAX_LEVEL, Rect, SearchPlanes};
+use planes::{BlockMatch, EDGE, MAX_LEVEL, Rect, SearchPlanes, View};
 
 /// Full samples, in `1/8` units.
 const FULL: i32 = 8;
@@ -141,7 +141,7 @@ impl MotionSearch {
         let caches: Vec<_> = (0..syntax.reference_count())
             .map(|ref_frame| ref_caches?.ref_slot_cache(syntax.ref_slot(ref_frame)?))
             .collect();
-        let layout = (pad, build_coarse);
+        let layout = (pad, build_coarse, syntax.allow_bawp());
         let planes = match syntax.reference_luma()?.zip(source.as_ref())? {
             ByDepth::Eight((decoded, source)) => {
                 let luma = (source.shared_luma(), visible);
@@ -212,15 +212,15 @@ impl MotionSearch {
         self.samples_at(vector, block).map(|_| vector)
     }
 
-    /// The samples that `vector` gives `block` and their stride; `None` when its
-    /// reference is scaled.
+    /// The samples that the search compares with `block` at `vector`, and their
+    /// stride; `None` when the reference is scaled.
     pub(crate) fn samples_at(
         &self,
         (reference, vector): WholeVector,
         block: (usize, usize, usize, usize),
     ) -> Option<SearchSamples<'_>> {
         Some(by_depth!(map &self.planes, planes => {
-            planes.samples_at(reference, vector, block)?
+            planes.samples_at(reference, vector, block, View::Search)?
         }))
     }
 
@@ -1133,6 +1133,13 @@ impl MotionSearch {
         (bits.0 * self.sad_lambda_q8) >> 16
     }
 
+    /// Whether the search reads `ref_frame` with the brightness of the source.
+    pub(crate) fn matched(&self, ref_frame: usize) -> bool {
+        by_depth!(&self.planes, planes => {
+            planes.references.get(ref_frame).is_some_and(planes::Pyramid::is_matched)
+        })
+    }
+
     /// Whether `ref_frame` has another size than the frame: its predictions
     /// interpolate at vectors of whole samples too.
     pub(crate) fn scaled(&self, ref_frame: usize) -> bool {
@@ -1258,7 +1265,7 @@ fn select_hme_refs(sads: &[Option<u32>], backward_mask: u16, margin: u8) -> u16 
 
 #[cfg(test)]
 mod tests {
-    use super::planes::{Pyramid, next_id};
+    use super::planes::{Pyramid, matched, next_id};
     use super::*;
     use crate::hme::Plane;
     use crate::padded_source::PaddedSource;
@@ -1278,6 +1285,32 @@ mod tests {
         assert_eq!(quarter.row(0), &[6]);
         assert_eq!(half.block(-1, -1, 3, 1).unwrap()[..3], [5, 5, 6]);
         assert_eq!(half.block(-1, 2, 4, 1).unwrap()[..4], [7, 7, 6, 6]);
+    }
+
+    /// A dimmed reference gets the brightness of the source back, up to the
+    /// largest sample of 10 bits; one that only moved stays as it is.
+    #[test]
+    fn only_a_brightness_change_scales_a_reference() {
+        let texture = |x: usize, y: usize| 400 + 200 * ((x / 3 + y / 5) % 4) as u16;
+        let plane = |sample: &dyn Fn(usize, usize) -> u16| {
+            Plane::build(32, 32, 4, |y, out| {
+                for (x, out) in out.iter_mut().enumerate() {
+                    *out = sample(x, y);
+                }
+            })
+        };
+        let source = plane(&texture);
+        let scaled = matched(&source, &plane(&|x, y| texture(x, y) / 2), (32, 32)).unwrap();
+        for y in 0..32 {
+            assert_eq!(scaled.row(y), source.row(y));
+        }
+        let peak = matched(
+            &source,
+            &plane(&|x, _| if x == 0 { 700 } else { 300 }),
+            (32, 32),
+        );
+        assert_eq!(peak.unwrap().row(0)[0], 1023);
+        assert!(matched(&source, &plane(&|x, y| texture(x + 1, y)), (32, 32)).is_none());
     }
 
     /// A field of 2x2 superblocks whose cells tell their size and position:

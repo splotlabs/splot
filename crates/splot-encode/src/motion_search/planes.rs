@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use splot_recon::{
-    InterpolationFilter, PlaneSlice, ReconError, ReconSample, SubpelPredictParams,
+    BitDepth, InterpolationFilter, PlaneSlice, ReconError, ReconSample, SubpelPredictParams,
     subpel_predict_block_strided_into_with,
 };
 
@@ -39,6 +39,16 @@ pub(super) type Rect = (usize, usize, usize, usize);
 /// Samples from the top left of a block on, and their stride.
 type Strided<'a, T> = (&'a [T], usize);
 
+/// Which samples of a reference an operation reads; they differ only in a
+/// frame that changes the brightness, see [`matched`].
+#[derive(Clone, Copy)]
+pub(super) enum View {
+    /// The samples that the decoder predicts from.
+    Decoded,
+    /// The samples with the brightness of the source.
+    Search,
+}
+
 /// A padded plane and its padding.
 type PaddedLuma<T> = OnceLock<(usize, Arc<Plane<T>>)>;
 
@@ -54,22 +64,38 @@ pub(crate) struct MotionRefSlotCache {
 /// Full-resolution luma plane with optional half- and quarter-resolution levels.
 pub(super) struct Pyramid<T> {
     full: Arc<Plane<T>>,
+    /// `full` with the mean brightness of the source, which the vector search
+    /// reads in a frame that changes the brightness; see [`matched`].
+    matched: Option<Plane<T>>,
     coarse: Option<[Plane<T>; MAX_LEVEL]>,
     scaled: bool,
 }
 
 impl<T: ReconSample> Pyramid<T> {
     pub(super) fn build(full: Arc<Plane<T>>, build_coarse: bool, scaled: bool) -> Self {
+        Self::with_matched((full, None), build_coarse, scaled)
+    }
+
+    fn with_matched(
+        (full, matched): (Arc<Plane<T>>, Option<Plane<T>>),
+        build_coarse: bool,
+        scaled: bool,
+    ) -> Self {
         let coarse = build_coarse.then(|| {
-            let half = full.halved((EDGE >> 1) + 4);
+            let half = matched.as_ref().unwrap_or(&full).halved((EDGE >> 1) + 4);
             let quarter = half.halved((EDGE >> 2) + 4);
             [half, quarter]
         });
         Self {
             full,
+            matched,
             coarse,
             scaled,
         }
+    }
+
+    pub(super) fn is_matched(&self) -> bool {
+        self.matched.is_some()
     }
 
     pub(super) fn scaled(&self) -> bool {
@@ -78,7 +104,7 @@ impl<T: ReconSample> Pyramid<T> {
 
     pub(super) fn level(&self, level: usize) -> Option<&Plane<T>> {
         match level {
-            0 => Some(&self.full),
+            0 => Some(self.matched.as_ref().unwrap_or(&self.full)),
             1..=MAX_LEVEL => self.coarse.as_ref().map(|levels| &levels[level - 1]),
             _ => None,
         }
@@ -212,6 +238,49 @@ impl<'a, T: ReconSample> BlockMatch<'a, T> {
     }
 }
 
+/// `reference` scaled to the mean brightness of the `width x height` samples of
+/// `source`, when that takes a tenth off the error without motion, measured on
+/// every fourth row: a fade does, a pan that changes the mean does not. The SAD
+/// of a vector is then about the content and not about the brightness.
+pub(super) fn matched<T: ReconSample>(
+    source: &Plane<T>,
+    reference: &Plane<T>,
+    (width, height): (usize, usize),
+) -> Option<Plane<T>> {
+    const SHIFT: u32 = 12;
+    const PEAK: u32 = BitDepth::Ten.max_sample() as u32;
+    let rows = || (0..height).step_by(4);
+    let sum = |plane: &Plane<T>| {
+        let row = |y| plane.row(y)[..width].iter().map(|v| u32::from(v.to_u16()));
+        rows().map(|y| u64::from(row(y).sum::<u32>())).sum::<u64>()
+    };
+    let gain = ((sum(source) << SHIFT) / sum(reference).max(1)).min(16 << SHIFT) as u32;
+    let scaled = |sample: T| {
+        let scaled = (u32::from(sample.to_u16()) * gain + (1 << (SHIFT - 1))) >> SHIFT;
+        T::try_from_u16(scaled.min(PEAK.min(u32::from(T::MAX_VALUE))) as u16).unwrap_or(sample)
+    };
+    let planes = (source, reference);
+    let plain = error(planes, width, rows(), |sample| sample);
+    let better = 10 * error(planes, width, rows(), scaled) < 9 * plain;
+    better.then(|| reference.map(scaled))
+}
+
+/// The absolute differences of the first `width` samples of the `rows` of two
+/// planes, with `f` of the samples of the second.
+fn error<T: ReconSample>(
+    (source, reference): (&Plane<T>, &Plane<T>),
+    width: usize,
+    rows: impl Iterator<Item = usize>,
+    f: impl Fn(T) -> T,
+) -> u64 {
+    rows.map(|y| {
+        let pairs = source.row(y)[..width].iter().zip(reference.row(y));
+        let row = pairs.map(|(a, &b)| u32::from(a.to_u16().abs_diff(f(b).to_u16())));
+        u64::from(row.sum::<u32>())
+    })
+    .sum()
+}
+
 /// The source of a frame and its list references.
 pub(super) struct SearchPlanes<T> {
     /// Tells this search from the others in this process.
@@ -224,14 +293,21 @@ impl<T: ReconSample> SearchPlanes<T> {
     /// The planes for a frame that shows `visible` samples of `source` and
     /// predicts from `decoded`. `caches` holds one entry for each list
     /// reference. A reference gets `pad` samples of padding, and one of another
-    /// size is resampled to the size of the frame.
+    /// size is resampled to the size of the frame. With `match_brightness` the
+    /// search reads the others with the brightness of the source; see [`matched`].
     pub(super) fn new(
         decoded: &ReferenceLuma<'_, T>,
         (source, visible): (Arc<Plane<T>>, (usize, usize)),
         caches: &[Option<Arc<MotionRefSlotCache>>],
-        (pad, build_coarse): (usize, bool),
+        (pad, build_coarse, match_brightness): (usize, bool, bool),
         luma: fn(&MotionRefSlotCache) -> &PaddedLuma<T>,
     ) -> Result<Self> {
+        let build = |full: Arc<Plane<T>>| {
+            let matched = match_brightness
+                .then(|| matched(&source, &full, visible))
+                .flatten();
+            Pyramid::with_matched((full, matched), build_coarse, false)
+        };
         let reference = |(ref_frame, cache): (usize, &Option<Arc<MotionRefSlotCache>>)| {
             let cache = cache.as_deref().map(luma);
             decoded.read(ref_frame, |view, params| {
@@ -244,7 +320,7 @@ impl<T: ReconSample> SearchPlanes<T> {
                 }
                 let cached = cache.and_then(OnceLock::get);
                 if let Some((_, full)) = cached.filter(|(padding, _)| *padding == pad) {
-                    return Ok(Pyramid::build(Arc::clone(full), build_coarse, false));
+                    return Ok(build(Arc::clone(full)));
                 }
                 let full = Arc::new(Plane::build(view.width(), view.height(), pad, |y, out| {
                     out.copy_from_slice(view.row(y));
@@ -252,7 +328,7 @@ impl<T: ReconSample> SearchPlanes<T> {
                 if let Some(cache) = cache {
                     let _ = cache.set((pad, Arc::clone(&full)));
                 }
-                Ok(Pyramid::build(full, build_coarse, false))
+                Ok(build(full))
             })?
         };
         Ok(Self {
@@ -304,14 +380,20 @@ impl<T: ReconSample> SearchPlanes<T> {
     }
 
     /// The samples of list reference `reference` that a vector of whole samples
-    /// gives `block`; `None` past the padding and when the reference is scaled.
+    /// gives `block`, as the decoder has them or as the search reads them;
+    /// `None` past the padding and when the reference is scaled.
     pub(super) fn samples_at(
         &self,
         reference: usize,
         (dx, dy): (i32, i32),
         (x, y, width, height): Rect,
+        view: View,
     ) -> Option<Strided<'_, T>> {
-        let reference = &self.references.get(reference).filter(|r| !r.scaled)?.full;
+        let reference = self.references.get(reference).filter(|r| !r.scaled)?;
+        let reference = match view {
+            View::Decoded => &reference.full,
+            View::Search => reference.level(0)?,
+        };
         let samples = reference.block(x as i32 + dx, y as i32 + dy, width, height)?;
         Some((samples, reference.stride))
     }
@@ -342,7 +424,7 @@ impl<T: ReconSample> SearchPlanes<T> {
 
     /// The SAD of `block` at the zero vector of an unscaled reference 0.
     pub(super) fn zero_sad(&self, block: Rect) -> Option<u64> {
-        let reference = self.samples_at(0, (0, 0), block)?;
+        let reference = self.samples_at(0, (0, 0), block, View::Decoded)?;
         let source = self.source_at(block).ok()?;
         let sad = block_sad(source, reference, block_dims(block).ok()?);
         Some(u64::from(sad))
@@ -355,11 +437,12 @@ impl<T: ReconSample> SearchPlanes<T> {
         ref_frame: usize,
         (left, top, width, height): Rect,
         mv: MotionVector,
+        view: View,
     ) -> Option<(Strided<'_, T>, (u32, u32))> {
         let whole = (mv.col.div_euclid(FULL), mv.row.div_euclid(FULL));
         let (xf, yf) = (mv.col.rem_euclid(FULL), mv.row.rem_euclid(FULL));
         let (width, height) = (width + usize::from(xf != 0), height + usize::from(yf != 0));
-        let samples = self.samples_at(ref_frame, whole, (left, top, width, height))?;
+        let samples = self.samples_at(ref_frame, whole, (left, top, width, height), view)?;
         Some((samples, (xf as u32, yf as u32)))
     }
 
@@ -376,7 +459,8 @@ impl<T: ReconSample> SearchPlanes<T> {
     ) -> Result<u64> {
         let (_, _, width, height) = block;
         let (source, stride) = self.source_at(block)?;
-        if let Some(((pred, pred_stride), phase)) = self.bilinear_samples(ref_frame, block, mv)
+        if let Some(((pred, pred_stride), phase)) =
+            self.bilinear_samples(ref_frame, block, mv, View::Search)
             && (phase == (0, 0) || width <= 64)
         {
             let decimate = step == 2 && height >= 16 && height.is_multiple_of(2);
@@ -422,7 +506,7 @@ impl<T: ReconSample> SearchPlanes<T> {
         let (across, down) = (usize::from(!vertical), usize::from(vertical));
         let first = (mv.col / FULL - across as i32, mv.row / FULL - down as i32);
         let window = (left, top, width + 2 * across, height + 2 * down);
-        let (pred, pred_stride) = self.samples_at(ref_frame, first, window)?;
+        let (pred, pred_stride) = self.samples_at(ref_frame, first, window, View::Search)?;
         let decimate = step == 2 && height >= 16 && height.is_multiple_of(2);
         let step = if decimate { 2 } else { 1 };
         let dims = BlockDims::new(width, height / step).ok()?;
@@ -449,7 +533,7 @@ impl<T: ReconSample> SearchPlanes<T> {
             return None;
         }
         let whole = (mv.col / FULL, mv.row / FULL);
-        let (pred, pred_stride) = self.samples_at(ref_frame, whole, block)?;
+        let (pred, pred_stride) = self.samples_at(ref_frame, whole, block, View::Decoded)?;
         let (source, stride) = self.source_at(block).ok()?;
         let dims = block_dims(block).ok()?;
         Some(kernels().satd(source, stride, pred, pred_stride, dims))
@@ -530,7 +614,8 @@ impl<T: ReconSample> SearchPlanes<T> {
         mv: MotionVector,
         out: &mut Vec<T>,
     ) -> Result<bool> {
-        let Some(((pred, stride), phase)) = self.bilinear_samples(ref_frame, block, mv) else {
+        let samples = self.bilinear_samples(ref_frame, block, mv, View::Decoded);
+        let Some(((pred, stride), phase)) = samples else {
             return Ok(false);
         };
         let (dims, width) = (block_dims(block)?, block.2);

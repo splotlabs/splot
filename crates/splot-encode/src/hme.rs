@@ -143,6 +143,14 @@ impl<T: ReconSample> Plane<T> {
         PlaneSlice::from_strided(samples, self.stride, self.width, self.height).ok()
     }
 
+    /// The plane, with its padding, of `f` of each sample.
+    pub(crate) fn map(&self, f: impl Fn(T) -> T) -> Self {
+        Self {
+            samples: self.samples.iter().map(|&sample| f(sample)).collect(),
+            ..*self
+        }
+    }
+
     /// The plane of the rounded 2×2 means, padded by `pad`.
     pub(crate) fn halved(&self, pad: usize) -> Self {
         let (width, height) = (self.width.div_ceil(2), self.height.div_ceil(2));

@@ -1140,15 +1140,20 @@ fn choose_inter_leaf(
         }
     }
 
-    if is_base
-        && inputs.bawp
-        && let Some((cost, dist, bits, choice)) = best
-        && let Some(InterPrediction::Single(modes)) = choice.inter
-        && codable(syntax.bawp_reads(leaf, modes).map_err(Into::into))?.unwrap_or(false)
-        && let Some((pred, satd)) = staged::bawp_satd(syntax, leaf, modes, None)?
+    if motion.matched(0)
+        && inputs.context.frame != FrameKind::Leaf
+        && let Some(mvs) = &ref0_mvs
     {
-        let vectors = (cost - dist) / rate_scale - motion.bits_cost(Bits::whole(bits));
-        consider(&mut best, satd, bits + 1, vectors, LeafChoice::inter(pred));
+        let zero = MotionVector::default();
+        let near = (0..mvs.near.len().min(2)).map(|drl| (InterMode::Near, drl, zero, 0));
+        let new = searched[0].map(|(mv, rate)| (InterMode::New, 0, mv, rate));
+        for (mode, drl, mv, rate) in near.chain(new) {
+            let modes = single_inter_modes(0, mode, drl, mv);
+            if let Some((pred, satd)) = staged::bawp_satd(syntax, leaf, modes, None)? {
+                let bits = 4 + drl as u32 + u32::from(mode == InterMode::New);
+                consider(&mut best, satd, bits, rate, LeafChoice::inter(pred));
+            }
+        }
     }
 
     if inputs.preset.interp_filter_search > 0
