@@ -35,8 +35,9 @@ impl SourceResidualCoder<'_> {
                 let size = tx_log2(tx.tx_size)?;
                 for &tx_type in types {
                     let tx = TransformBlock { tx_type, ..*tx };
+                    let mut made = None;
                     let (_, forward) =
-                        self.forward_residual(&tx, syntax, false, residual, coeffs)?;
+                        self.forward_residual(&tx, syntax, false, residual, coeffs, &mut made)?;
                     let len = forward.coeff_width() * forward.coeff_height();
                     let mut cost = coefficient_cost(&coeffs[..len], self.lambda, size)[0];
                     if tx_type != TxType::DctDct {
