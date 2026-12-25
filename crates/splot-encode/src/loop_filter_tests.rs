@@ -966,3 +966,62 @@ fn avm_decodes_fast_filter_search_frames_like_splot() {
         }
     }
 }
+
+#[test]
+fn refine_cdef_sets_moves_stale_set_and_puts_majority_at_index_zero() {
+    let candidates = [(0u8, 0u8), (4, 1), (8, 2), (12, 4)];
+    let mut sse = vec![vec![(10_000u64, 10_000u64); 6]; 4];
+    for u in 0..4 {
+        sse[1][u] = (100, 100);
+        sse[2][u] = (4_000, 4_000);
+    }
+    for u in 4..6 {
+        sse[3][u] = (100, 100);
+        sse[2][u] = (4_000, 4_000);
+    }
+    let lambda = Lambda::from_qindex(160, BitDepth::Eight).unwrap();
+    let (_, sets, assign) =
+        super::refine_cdef_sets(&[(2, 2), (3, 3)], &sse, &candidates, (true, false), lambda);
+    assert_eq!(sets, vec![(1, 1), (3, 3)]);
+    assert_eq!(assign, vec![0, 0, 0, 0, 1, 1]);
+}
+
+fn cdef_refine_stream(threads: usize) -> Vec<Vec<u8>> {
+    encode_stream_with_counts(
+        (
+            200,
+            136,
+            BitDepth::Eight,
+            splot_recon::PixelFormat::Yuv420,
+            6,
+            200,
+        ),
+        3,
+        threads,
+        &[
+            ("cdef_refine", "1"),
+            ("cdef_strengths", "8"),
+            ("cdef_pairs", "16"),
+        ],
+    )
+    .0
+}
+
+#[test]
+fn cdef_refine_frames_decode_bit_exact_across_thread_counts() {
+    let units_1t = cdef_refine_stream(1);
+    assert_eq!(units_1t, cdef_refine_stream(2), "1t vs 2t determinism");
+    assert!(headers(&units_1t[0]).1.cdef_params.is_some());
+    assert!(!decode(&units_1t.concat()).is_empty());
+}
+
+#[test]
+#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+fn avm_decodes_cdef_refine_like_splot() {
+    let Some(avmdec) = avm_decoder() else {
+        return;
+    };
+    let units = cdef_refine_stream(1);
+    let avm = avm_decode(&avmdec, &units, (200, 136), BitDepth::Eight, "cdef-refine");
+    assert!(avm == decode(&units.concat()), "cdef_refine: AVM differs");
+}
