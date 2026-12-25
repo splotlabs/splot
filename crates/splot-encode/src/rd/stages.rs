@@ -39,11 +39,12 @@ impl StageLimits {
     /// Whether each entry of `scored` survives the stage: an unscored
     /// (`None`) candidate always survives; ties keep the earlier candidate.
     pub(crate) fn survivors(self, scored: &[Option<(CandidateClass, u64)>]) -> Vec<bool> {
-        let mut order: Vec<usize> = (0..scored.len()).collect();
-        order.sort_by_key(|&i| scored[i].map(|(_, cost)| cost));
+        let first = |entry: Option<(_, u64)>| entry.map_or(0, |(_, cost)| u128::from(cost) + 1);
+        let mut order: Vec<(u128, usize)> = scored.iter().copied().map(first).zip(0..).collect();
+        order.sort_unstable();
         let mut kept = [0u8; 3];
         let mut out = vec![false; scored.len()];
-        for &i in &order {
+        for &(_, i) in &order {
             out[i] = match scored[i] {
                 None => true,
                 Some((class, _)) if kept[class as usize] < self.budgets[class as usize] => {
@@ -56,7 +57,7 @@ impl StageLimits {
         if self.light_margin != u8::MAX {
             let mut bound: Option<u128> = None;
             let mut second = true;
-            for &i in &order {
+            for &(_, i) in &order {
                 let Some((_, cost)) = scored[i].filter(|_| out[i]) else {
                     continue;
                 };

@@ -223,8 +223,23 @@ impl SourceResidualCoder<'_> {
         if cost.cost(self.lambda) >= limit {
             return Ok(None);
         }
-        let mut sink = RateSink::frozen();
-        cost.rate = block_rate(syntax, &mut sink, tx, levels, false, Some(eob))?;
+        let mut walked = || {
+            block_rate(
+                syntax,
+                &mut RateSink::frozen(),
+                tx,
+                levels,
+                false,
+                Some(eob),
+            )
+        };
+        cost.rate = match self.rdoq_rate {
+            Some(untyped) => {
+                debug_assert_eq!(walked()?, typed_rate(syntax, tx, eob, untyped)?);
+                typed_rate(syntax, tx, eob, untyped)?
+            }
+            None => walked()?,
+        };
         Ok(Some(cost.cost(self.lambda)).filter(|&cost| cost < limit))
     }
 

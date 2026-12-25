@@ -476,10 +476,19 @@ impl WorkerPool {
         }
     }
 
-    /// Runs `f` on this thread. When `urgent`, the jobs that `f` starts, and the jobs that
-    /// those start, get free workers before all other jobs. It does not change results.
+    /// Runs `f` on this thread. When `urgent`, or in an urgent `f`, the jobs that `f` and its
+    /// jobs start get free workers before all other jobs. It does not change results.
     pub fn urgent<R>(urgent: bool, f: impl FnOnce() -> R) -> R {
-        let outer = URGENT.replace(urgent);
+        let outer = URGENT.replace(urgent || URGENT.get());
+        let out = f();
+        URGENT.set(outer);
+        out
+    }
+
+    /// Runs `f` on this thread. The jobs that `f` starts are not urgent, also in an urgent
+    /// function, so an owner of an urgent job takes none of their items.
+    pub fn ordinary<R>(f: impl FnOnce() -> R) -> R {
+        let outer = URGENT.replace(false);
         let out = f();
         URGENT.set(outer);
         out
@@ -803,27 +812,30 @@ mod tests {
         assert!(before[1] < items && items == 1000, "{before:?} {items}");
     }
 
-    #[test]
-    fn the_owner_of_an_urgent_job_takes_no_other_item() {
+    /// Three items, the first of which waits for an urgent job: whether the last item
+    /// started during that wait on the waiting thread.
+    fn items_beside_an_urgent_owner() -> Vec<bool> {
         let p = pool(2);
         let (both, started, held) = (
             Barrier::new(2),
             AtomicBool::new(false),
             AtomicBool::new(false),
         );
-        let late = p.map_range(3, |item| match item {
+        p.map_range(3, |item| match item {
             0 => {
                 let owner = std::thread::current().id();
                 WorkerPool::urgent(true, || {
-                    p.map_range(2, |_| {
-                        started.store(true, Ordering::Release);
-                        let other = std::thread::current().id() != owner;
-                        held.fetch_or(other, Ordering::AcqRel);
-                        both.wait();
-                        if other {
-                            std::thread::sleep(core::time::Duration::from_millis(20));
-                            held.store(false, Ordering::Release);
-                        }
+                    WorkerPool::urgent(false, || {
+                        p.map_range(2, |_| {
+                            started.store(true, Ordering::Release);
+                            let other = std::thread::current().id() != owner;
+                            held.fetch_or(other, Ordering::AcqRel);
+                            both.wait();
+                            if other {
+                                std::thread::sleep(core::time::Duration::from_millis(20));
+                                held.store(false, Ordering::Release);
+                            }
+                        })
                     })
                 });
                 false
@@ -835,8 +847,14 @@ mod tests {
                 false
             }
             _ => held.load(Ordering::Acquire),
-        });
-        assert_eq!(late, [false; 3]);
+        })
+    }
+
+    #[test]
+    fn the_owner_of_an_urgent_job_takes_no_other_item() {
+        assert_eq!(items_beside_an_urgent_owner(), [false; 3]);
+        let ordinary = || WorkerPool::ordinary(items_beside_an_urgent_owner);
+        assert_eq!(WorkerPool::urgent(true, ordinary), [false; 3]);
     }
 
     #[test]

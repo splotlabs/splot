@@ -24,8 +24,8 @@ impl Progress {
     /// [`Encoder::receive_packet`](crate::Encoder::receive_packet) runs; the
     /// frames of a wave are coded together and all add to it. The lookahead
     /// and the loop filters of a frame do not move it. It is a whole
-    /// number whenever no frame is being coded, and steps back by at most one
-    /// frame when rate control codes a frame again.
+    /// number whenever no frame is being coded, and steps back by the frames
+    /// that rate control or a section codes again.
     #[must_use]
     pub fn frames(&self) -> f64 {
         self.0.load(Ordering::Relaxed) as f64 / FRAME as f64
