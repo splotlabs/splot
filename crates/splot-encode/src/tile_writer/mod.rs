@@ -249,6 +249,9 @@ impl KeyFrameTileWriter {
             sink: &mut self.symbols,
             filters: Some(&mut self.filters),
             coded: false,
+            bound: None,
+            pruned: false,
+            distortion: None,
         };
         let out = fast(&mut walk, root);
         self.written += 1;
@@ -293,6 +296,9 @@ impl KeyFrameTileWriter {
                 sink: &mut self.symbols,
                 filters: Some(&mut self.filters),
                 coded: false,
+                bound: None,
+                pruned: false,
+                distortion: None,
             };
             walk.write_node(root, &decision.tree, coder)
         } else {
@@ -700,6 +706,12 @@ pub(crate) struct Walk<'a, S> {
     filters: Option<&'a mut filters::TileFilters>,
     /// Whether the walk has written a nonzero coefficient.
     pub(crate) coded: bool,
+    /// Optional `(bound_j, psy_rd)` for exact distortion branch-and-bound (`(D << 24) > bound_j`).
+    bound: Option<(u128, u8)>,
+    /// True when the trial exited early because partial distortion strictly exceeded `bound`.
+    pub(crate) pruned: bool,
+    /// Cached total distortion computed during a bounded trial.
+    pub(crate) distortion: Option<u64>,
 }
 
 impl<'a, S: SymbolSink> Walk<'a, S> {
@@ -710,7 +722,39 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             sink,
             filters: None,
             coded: false,
+            bound: None,
+            pruned: false,
+            distortion: None,
         }
+    }
+
+    /// A trial pass that exits early once partial distortion strictly exceeds `bound`.
+    pub(crate) fn trial_bounded(
+        syntax: &'a mut IntraTileSyntax,
+        sink: &'a mut S,
+        bound: u128,
+        psy_rd: u8,
+    ) -> Self {
+        Self {
+            bound: Some((bound, psy_rd)),
+            ..Self::trial(syntax, sink)
+        }
+    }
+
+    fn blocks_distortion(
+        &self,
+        blocks: &[TransformBlock],
+        include: impl Fn(&TransformBlock) -> bool,
+        psy_rd: u8,
+    ) -> Result<u64> {
+        let mut distortion = 0u64;
+        for tx in blocks.iter().filter(|tx| include(tx)) {
+            distortion += self.syntax.samples.block_sse(tx)?;
+            if psy_rd > 0 && tx.plane == 0 {
+                distortion += self.syntax.samples.block_ac_loss(tx, psy_rd)?;
+            }
+        }
+        Ok(distortion)
     }
 
     /// Writes loop-restoration unit syntax for `root` when tile filters are attached.
@@ -963,6 +1007,7 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             &mut done_vec[..]
         };
         // Luma first: the decoder reconstructs CFL chroma after the whole luma.
+        let mut luma_dist = 0u64;
         for luma in [true, false] {
             for index in 0..blocks.len() {
                 let tx = blocks[index];
@@ -1034,6 +1079,35 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                 }
                 coder.reconstructed(self.syntax, tx)?;
                 done[index] = true;
+            }
+            if let Some((bound, psy_rd)) = self.bound {
+                if luma {
+                    if planes.contains(&0) {
+                        luma_dist = self.blocks_distortion(&blocks, |tx| tx.plane == 0, psy_rd)?;
+                        if (u128::from(luma_dist) << 24) > bound {
+                            self.syntax.residual.eobs = block_eobs;
+                            self.syntax.residual.levels = levels;
+                            self.pruned = true;
+                            return Ok(blocks);
+                        }
+                    }
+                } else if planes.end <= 1 {
+                    self.distortion = Some(luma_dist);
+                } else {
+                    let chroma_dist = self.blocks_distortion(
+                        &blocks,
+                        |tx| tx.plane > 0 && planes.contains(&tx.plane),
+                        0,
+                    )?;
+                    let total_dist = luma_dist + chroma_dist;
+                    if (u128::from(total_dist) << 24) > bound {
+                        self.syntax.residual.eobs = block_eobs;
+                        self.syntax.residual.levels = levels;
+                        self.pruned = true;
+                        return Ok(blocks);
+                    }
+                    self.distortion = Some(total_dist);
+                }
             }
         }
         #[cfg(test)]
@@ -1125,6 +1199,21 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         } else {
             self.code_inter_residual_in(leaf, blocks, coder)?
         };
+        if self.pruned {
+            return Ok(());
+        }
+        if let Some((bound, psy_rd)) = self.bound {
+            let total_dist = if let Some(luma_dist) = self.distortion {
+                luma_dist + self.blocks_distortion(blocks, |tx| tx.plane > 0, 0)?
+            } else {
+                self.blocks_distortion(blocks, |_| true, psy_rd)?
+            };
+            if (u128::from(total_dist) << 24) > bound {
+                self.pruned = true;
+                return Ok(());
+            }
+            self.distortion = Some(total_dist);
+        }
         #[cfg(test)]
         if self.filters.is_some() && self.syntax.dpcm_allowed() {
             count_lossless_idtx(leaf.dimensions()?, blocks, &self.syntax.residual.levels);
@@ -1192,6 +1281,21 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             MORPH_INTRABC.set(MORPH_INTRABC.get() + 1);
         }
         let skip = self.code_inter_residual_in(leaf, &mut blocks, coder)?;
+        if self.pruned {
+            return Ok(blocks);
+        }
+        if let Some((bound, psy_rd)) = self.bound {
+            let total_dist = if let Some(luma_dist) = self.distortion {
+                luma_dist + self.blocks_distortion(&blocks, |tx| tx.plane > 0, 0)?
+            } else {
+                self.blocks_distortion(&blocks, |_| true, psy_rd)?
+            };
+            if (u128::from(total_dist) << 24) > bound {
+                self.pruned = true;
+                return Ok(blocks);
+            }
+            self.distortion = Some(total_dist);
+        }
         #[cfg(test)]
         if self.filters.is_some() && self.syntax.dpcm_allowed() {
             count_lossless_idtx(
@@ -1249,8 +1353,23 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
         let dct_fast = coder.prefers_dct_only() && !self.syntax.dpcm_allowed();
         let mut any_non_dct_luma = false;
         let mut skip = true;
+        let mut luma_checked = false;
         for index in 0..blocks.len() {
             let mut tx = blocks[index];
+            if tx.plane > 0 && !luma_checked {
+                luma_checked = true;
+                if skip && let Some((bound, psy_rd)) = self.bound {
+                    let luma_dist =
+                        self.blocks_distortion(&blocks[..index], |b| b.plane == 0, psy_rd)?;
+                    if (u128::from(luma_dist) << 24) > bound {
+                        self.syntax.residual.levels = levels;
+                        self.syntax.residual.eobs = eobs;
+                        self.pruned = true;
+                        return Ok(true);
+                    }
+                    self.distortion = Some(luma_dist);
+                }
+            }
             if tx.plane > 0 && (!dct_fast || any_non_dct_luma) {
                 tx.tx_type = self
                     .syntax

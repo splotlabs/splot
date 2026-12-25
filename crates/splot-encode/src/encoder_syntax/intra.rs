@@ -571,6 +571,21 @@ impl IntraTileSyntax {
         self.plan_leaf_partitioned(leaf, modes, TxPartition::None)
     }
 
+    /// Plans `leaf` under `modes` for SATD evaluation over `planes` without
+    /// cloning the planned unit list, returning the unit count for [`Self::unit`]
+    /// and [`Self::predict`].
+    ///
+    /// # Errors
+    /// Returns [`EncoderSyntaxError`] for a mode the leaf cannot code.
+    pub(crate) fn plan_leaf_satd(
+        &mut self,
+        leaf: &LeafBlock,
+        modes: IntraModes,
+        planes: &core::ops::Range<usize>,
+    ) -> Result<usize> {
+        self.plan_leaf_in(leaf, modes, TxPartition::None, Some(planes))
+    }
+
     /// [`Self::plan_leaf`] with the luma transform split by `partition`, one of
     /// [`Self::luma_tx_partitions`].
     ///
@@ -582,6 +597,22 @@ impl IntraTileSyntax {
         modes: IntraModes,
         partition: TxPartition,
     ) -> Result<Vec<TransformBlock>> {
+        self.plan_leaf_in(leaf, modes, partition, None)?;
+        Ok(self
+            .recon
+            .leaf
+            .as_ref()
+            .map(|leaf| leaf.units.clone())
+            .unwrap_or_default())
+    }
+
+    fn plan_leaf_in(
+        &mut self,
+        leaf: &LeafBlock,
+        modes: IntraModes,
+        partition: TxPartition,
+        satd_planes: Option<&core::ops::Range<usize>>,
+    ) -> Result<usize> {
         let modes = part_modes(leaf, modes)?;
         self.clear_inter_plan();
         self.sync_chroma_segment(leaf);
@@ -595,7 +626,15 @@ impl IntraTileSyntax {
         if self.tools.lossless {
             self.plan_dpcm(leaf, modes, &mut block_modes)?;
         }
-        let chroma = rect_chroma_plan(&block_modes, self.tools.cfl_ds_filter_index, self.sb_size4);
+        let luma_only_satd =
+            !leaf.is_chroma_part() && satd_planes.as_ref().is_some_and(|p| p.end <= 1);
+        let chroma_only_satd =
+            !leaf.is_chroma_part() && satd_planes.as_ref().is_some_and(|p| p.start >= 1);
+        let chroma = if luma_only_satd {
+            None
+        } else {
+            rect_chroma_plan(&block_modes, self.tools.cfl_ds_filter_index, self.sb_size4)
+        };
         if modes.fsc && !self.fsc_allowed(leaf) {
             return Err(EncoderSyntaxError::Unsupported("FSC in this block"));
         }
@@ -654,6 +693,11 @@ impl IntraTileSyntax {
             .transform_blocks()
             .enumerate()
             .filter(|&(_, (plane, x, y, ..))| {
+                if let Some(planes) = &satd_planes
+                    && !planes.contains(&plane)
+                {
+                    return false;
+                }
                 let (sx, sy) = if plane > 0 {
                     (sub_x, sub_y)
                 } else {
@@ -664,7 +708,7 @@ impl IntraTileSyntax {
             .map(|(index, (plane, x, y, tx_size, fills_block))| {
                 let tx_type = if (plane == 0 && modes.fsc) || (plane > 0 && lossless_chroma_fsc) {
                     TxType::Idtx
-                } else if plane == 0 || self.tools.lossless {
+                } else if plane == 0 || self.tools.lossless || satd_planes.is_some() {
                     TxType::DctDct
                 } else {
                     tx_type_from_value(
@@ -697,13 +741,20 @@ impl IntraTileSyntax {
             plan_index.push(index);
             units.push(unit);
         }
-        let (above_smooth, left_smooth) = self.intra_neighbours(leaf).smoothness();
-        let chroma_ref = leaf.frontier.chroma_ref_geometry();
-        let (chroma_above_smooth, chroma_left_smooth) = self
-            .mi_sizes
-            .uv_edges(chroma_ref.row(), chroma_ref.col())
-            .smoothness();
-        let planned = units.clone();
+        let (above_smooth, left_smooth) = if chroma_only_satd {
+            (false, false)
+        } else {
+            self.intra_neighbours(leaf).smoothness()
+        };
+        let (chroma_above_smooth, chroma_left_smooth) = if luma_only_satd {
+            (false, false)
+        } else {
+            let chroma_ref = leaf.frontier.chroma_ref_geometry();
+            self.mi_sizes
+                .uv_edges(chroma_ref.row(), chroma_ref.col())
+                .smoothness()
+        };
+        let count = units.len();
         self.recon.set_leaf(Some(PlannedLeaf {
             plan,
             palette,
@@ -719,7 +770,7 @@ impl IntraTileSyntax {
             },
             luma_context: luma_transform_type_context(&block_modes),
         }));
-        Ok(planned)
+        Ok(count)
     }
 
     /// Predicts planned transform block `index` into the frame.
@@ -997,7 +1048,7 @@ impl IntraTileSyntax {
             .ok_or(NO_LEAF)
     }
 
-    fn unit(&self, index: usize) -> Result<TransformBlock> {
+    pub(crate) fn unit(&self, index: usize) -> Result<TransformBlock> {
         self.recon
             .leaf
             .as_ref()

@@ -253,26 +253,54 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         planes: Range<usize>,
         kept: Option<&mut FrameDecisions>,
     ) -> Result<RdCost> {
+        self.coded_trial_bounded(leaf, choice, planes, kept, None)?
+            .ok_or(TileWriterError::Shape("unbounded trial pruned"))
+    }
+
+    fn coded_trial_bounded(
+        &mut self,
+        leaf: &LeafBlock,
+        choice: LeafChoice,
+        planes: Range<usize>,
+        kept: Option<&mut FrameDecisions>,
+        bound: Option<u128>,
+    ) -> Result<Option<RdCost>> {
         let mut sink = RateSink::adapting();
-        let mut walk = Walk::trial(self.syntax, &mut sink);
+        let mut walk = match bound {
+            Some(bound)
+                if kept.is_none()
+                    && ((choice.inter.is_none() && choice.intrabc.is_none()) || planes == ALL) =>
+            {
+                Walk::trial_bounded(self.syntax, &mut sink, bound, self.preset.psy_rd)
+            }
+            _ => Walk::trial(self.syntax, &mut sink),
+        };
         let blocks = if let Some(kept) = kept {
             walk.write_leaf(leaf, choice, &mut kept.recorder(self.coder), planes.clone())?
         } else {
             walk.write_leaf(leaf, choice, self.coder, planes.clone())?
         };
-        self.coded = walk.coded;
-        let mut distortion = 0;
-        for tx in blocks.iter().filter(|tx| planes.contains(&tx.plane)) {
-            let samples = &self.syntax.samples;
-            distortion += samples.block_sse(tx)?;
-            if self.preset.psy_rd > 0 && tx.plane == 0 {
-                distortion += samples.block_ac_loss(tx, self.preset.psy_rd)?;
-            }
+        if walk.pruned {
+            return Ok(None);
         }
-        Ok(RdCost {
+        self.coded = walk.coded;
+        let distortion = if let Some(distortion) = walk.distortion {
+            distortion
+        } else {
+            let mut distortion = 0;
+            for tx in blocks.iter().filter(|tx| planes.contains(&tx.plane)) {
+                let samples = &self.syntax.samples;
+                distortion += samples.block_sse(tx)?;
+                if self.preset.psy_rd > 0 && tx.plane == 0 {
+                    distortion += samples.block_ac_loss(tx, self.preset.psy_rd)?;
+                }
+            }
+            distortion
+        };
+        Ok(Some(RdCost {
             distortion,
             rate: sink.bits,
-        })
+        }))
     }
 
     /// The prediction SATD of the `planes` of `leaf` under `modes`.
@@ -288,12 +316,14 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         planes: Range<usize>,
     ) -> Result<[u64; 3]> {
         let mut cost = [0; 3];
-        for (index, tx) in self.syntax.plan_leaf(leaf, modes)?.iter().enumerate() {
+        let count = self.syntax.plan_leaf_satd(leaf, modes, &planes)?;
+        for index in 0..count {
+            let tx = self.syntax.unit(index)?;
             if let Some(slot) = cost.get_mut(tx.plane)
                 && planes.contains(&tx.plane)
             {
                 self.syntax.predict(index)?;
-                *slot += self.syntax.samples.block_satd(tx)?;
+                *slot += self.syntax.samples.block_satd(&tx)?;
             }
         }
         Ok(cost)
@@ -385,7 +415,17 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
             let traced = self.coder.trace.as_ref().map_or(0, SearchTrace::len);
             let mut winner = 0;
             for (index, &choice) in candidates.iter().enumerate() {
-                let j = self.staged_trial_cost(leaf, choice, planes.clone(), start, candidate)?;
+                let bound = (self.coder.trace.is_none() && choice.intrabc.is_none())
+                    .then(|| best.map(|(best_j, _)| best_j))
+                    .flatten();
+                let j = self.staged_trial_cost_bounded(
+                    leaf,
+                    choice,
+                    planes.clone(),
+                    start,
+                    candidate,
+                    bound,
+                )?;
                 if choice.intrabc.is_some() {
                     copy = copy.min(j);
                 }
@@ -435,10 +475,21 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
             return Ok(candidates);
         }
         let mut ranked = Vec::with_capacity(candidates.len());
+        let mut top = Vec::with_capacity(keep);
         let traced = self.coder.trace.as_ref().map_or(0, SearchTrace::len);
         for (index, &choice) in candidates.iter().enumerate() {
-            let cost = self.staged_trial_cost(leaf, choice, planes.clone(), start, true)?;
+            let bound = (top.len() == keep && self.coder.trace.is_none()).then(|| top[keep - 1]);
+            let cost =
+                self.staged_trial_cost_bounded(leaf, choice, planes.clone(), start, true, bound)?;
             ranked.push((cost, index));
+            if top.len() < keep {
+                let pos = top.partition_point(|&v| v <= cost);
+                top.insert(pos, cost);
+            } else if cost < top[keep - 1] {
+                top.pop();
+                let pos = top.partition_point(|&v| v <= cost);
+                top.insert(pos, cost);
+            }
         }
         ranked.sort_unstable();
         #[cfg(test)]
@@ -478,13 +529,31 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         start: &SyntaxSnapshot,
         candidate: bool,
     ) -> Result<u128> {
+        self.staged_trial_cost_bounded(leaf, choice, planes, start, candidate, None)
+    }
+
+    fn staged_trial_cost_bounded(
+        &mut self,
+        leaf: &LeafBlock,
+        choice: LeafChoice,
+        planes: Range<usize>,
+        start: &SyntaxSnapshot,
+        candidate: bool,
+        bound: Option<u128>,
+    ) -> Result<u128> {
         self.syntax.restore(start)?;
         self.coder.candidate = candidate;
         self.coder.trial = true;
-        let cost = self.trial(leaf, choice, planes.clone());
+        let cost = if self.estimate {
+            self.trial(leaf, choice, planes.clone()).map(Some)
+        } else {
+            self.coded_trial_bounded(leaf, choice, planes.clone(), None, bound)
+        };
         (self.coder.candidate, self.coder.trial) = (false, false);
         self.syntax.set_scalar_trial(false);
-        let cost = cost?;
+        let Some(cost) = cost? else {
+            return Ok(u128::MAX);
+        };
         let lambda = if planes.start > 0 {
             let (sx, sy) = self.coder.subsampling;
             self.lambda
