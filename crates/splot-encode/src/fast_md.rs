@@ -56,7 +56,7 @@ use crate::rd::partition::{
     select_first_pass_levels,
 };
 use crate::rd::{Bits, Lambda, RdCost};
-use crate::tile_writer::coeffs::eob;
+use crate::tile_writer::coeffs::{eob, known_eob};
 use crate::tile_writer::{
     InterMode, InterModes, InterPrediction, KeyFrameTileWriter, LeafChoice, PARTITIONS, Partition,
     PartitionTree, SuperblockDecision, TileWriterError, Walk, snap_mv,

@@ -6,6 +6,7 @@
 use super::first_pass::coefficient_cost;
 use super::*;
 use crate::encoder_syntax::{ParityHiding, tx_log2};
+use crate::intra_frame::PrimaryBlock;
 use crate::tx_choice;
 
 /// The price of a luma type other than `DCT_DCT` in 1/256 bit. Preset 10 gives
@@ -163,7 +164,7 @@ impl SourceResidualCoder<'_> {
     }
 
     /// The secondary transform of the first `sets` sets whose outputs keep the
-    /// most energy of the primary coefficients of `tx`.
+    /// most energy of the primary coefficients of the started block `tx`.
     pub(crate) fn ist_choice(
         &mut self,
         syntax: &mut IntraTileSyntax,
@@ -171,13 +172,20 @@ impl SourceResidualCoder<'_> {
         sets: u8,
     ) -> core::result::Result<Ist, TileWriterError> {
         let sets = sets.min(syntax.ist_sets(tx)?);
-        let mut scratch = core::mem::take(&mut self.scratch);
-        let [residual, coeffs, _] = &mut scratch;
-        let tcq = syntax.uses_tcq(tx);
-        let found = self.forward(tx, syntax, tcq, residual, coeffs);
-        self.scratch = scratch;
-        let (_, forward) = found?;
-        let coeffs = &self.scratch[1][..forward.coeff_width() * forward.coeff_height()];
+        let mut block = self.block.take().unwrap_or_default();
+        let found = self.best_ist(syntax, tx, sets, &mut block);
+        self.block = Some(block);
+        found
+    }
+
+    fn best_ist(
+        &self,
+        syntax: &IntraTileSyntax,
+        tx: &TransformBlock,
+        sets: u8,
+        block: &mut PrimaryBlock,
+    ) -> core::result::Result<Ist, TileWriterError> {
+        let (_, _, coeffs) = self.primary(syntax, tx, block)?;
         let mut best = (0, Ist::OFF);
         for set in 0..sets {
             for sec_tx_type in 1..=3 {
@@ -198,21 +206,28 @@ impl SourceResidualCoder<'_> {
 
     /// `D + lambda * R` of luma block `tx` coded as `levels`, from its exact
     /// reconstruction and the frozen CDF rows; `None` when the decoder would
-    /// infer another type for the levels.
+    /// infer another type for the levels, or when the cost is not below `limit`.
     pub(crate) fn luma_cost(
         &mut self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
-        levels: &[i32],
+        (levels, eob): (&[i32], Option<usize>),
+        limit: u128,
     ) -> core::result::Result<Option<u128>, TileWriterError> {
-        let eob = eob(tx, levels)?;
+        let eob = known_eob(tx, levels, eob)?;
         if !tx_choice::codes_type(syntax, tx, eob)? {
             return Ok(None);
         }
-        let distortion = self.coded_sse(syntax, tx, levels, eob)?;
+        let mut cost = RdCost {
+            distortion: self.coded_sse(syntax, tx, levels, eob)?,
+            rate: Bits(0),
+        };
+        if cost.cost(self.lambda) >= limit {
+            return Ok(None);
+        }
         let mut sink = RateSink::frozen();
-        let rate = block_rate(syntax, &mut sink, tx, levels, false, Some(eob))?;
-        Ok(Some(RdCost { distortion, rate }.cost(self.lambda)))
+        cost.rate = block_rate(syntax, &mut sink, tx, levels, false, Some(eob))?;
+        Ok(Some(cost.cost(self.lambda)).filter(|&cost| cost < limit))
     }
 
     /// The squared error of `tx` coded as `levels` with `eob`.

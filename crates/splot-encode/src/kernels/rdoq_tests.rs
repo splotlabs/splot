@@ -14,7 +14,7 @@ use splot_recon::{BitDepth, PlaneId, dequant_coefficient, max_quantizer_index, q
 use super::super::{EncoderKernels, ForwardTransform2d, Quantizer, ScalarKernels, SimdKernels};
 use super::{
     ApproxCoeffRates, BASE_SYMBOLS, BR_SYMBOLS, CoeffRates, KernelError, LevelContext, RdoqBlock,
-    Walk, base_levels, hide_parity, rdoq,
+    Walk, base_levels, hide_parity, level_grid, rdoq,
 };
 
 /// One type of each class: 2D, identity, vertical and horizontal.
@@ -107,7 +107,8 @@ fn quantize(b: &RdoqBlock<'_>, rounding_q8: u32, coeffs: &[i32]) -> (Vec<i32>, V
 
 /// The rate of `levels` in the writer's coding order under `rates`.
 fn block_rate(b: &RdoqBlock<'_>, levels: &[i32], rates: &mut impl CoeffRates) -> u64 {
-    let mut walk = Walk::new(b).unwrap();
+    let mut grid = level_grid(b).unwrap();
+    let mut walk = Walk::new(b, &mut grid);
     let scan = walk.scan;
     let eob = scan
         .iter()
@@ -284,7 +285,7 @@ proptest! {
     fn levels_are_writable_and_exactly_reconstructed((b, coeffs, lambda) in case()) {
         let (levels, dequant, eob) = run(&SimdKernels, &b, &coeffs, lambda);
         let (nearest, _) = quantize(&b, 128, &coeffs);
-        let scan = Walk::new(&b).unwrap().scan;
+        let scan = level_grid(&b).unwrap().scan();
         let last = scan.iter().rposition(|&pos| levels[usize::from(pos)] != 0).map_or(0, |l| l + 1);
         prop_assert_eq!(eob, last);
         for (i, ((&level, &dq), &l)) in levels.iter().zip(&dequant).zip(&nearest).enumerate() {
@@ -329,7 +330,7 @@ proptest! {
     #[test]
     fn parity_fixup_keeps_the_rule((b, coeffs, lambda) in case(), exact in any::<bool>()) {
         let (mut levels, mut dequant, _) = run(&ScalarKernels, &b, &coeffs, lambda);
-        let scan = Walk::new(&b).unwrap().scan;
+        let scan = level_grid(&b).unwrap().scan();
         let before = levels.clone();
         let held = rule_holds(scan, &levels);
         let mut approx = ApproxCoeffRates;
@@ -354,7 +355,7 @@ proptest! {
 fn parity_fixup_skips_clipped_ac_and_breaks_dc_ties() {
     let (mut levels, mut target) = ([6; 16], [56; 16]);
     (levels[0], target[0]) = (1, 8);
-    let scan = Walk::new(&small_block()).unwrap().scan;
+    let scan = level_grid(&small_block()).unwrap().scan();
     let holds = |l: &[i32]| Ok(rule_holds(scan, l));
     let mut fix = |dq: &mut [i32]| {
         let rates = Some(&mut ApproxCoeffRates);
@@ -385,7 +386,7 @@ fn small_block() -> RdoqBlock<'static> {
 fn ties_keep_the_later_end_of_block() {
     for previous in [0, 1] {
         let mut b = small_block();
-        let pos = usize::from(Walk::new(&b).unwrap().scan[previous]);
+        let pos = usize::from(level_grid(&b).unwrap().scan()[previous]);
         let mut expected = vec![0; 16];
         expected[0] = previous as i32;
         let before = block_rate(&b, &expected, &mut ApproxCoeffRates);
