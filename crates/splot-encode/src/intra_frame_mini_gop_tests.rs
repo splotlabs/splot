@@ -451,9 +451,7 @@ fn dynamic_mini_gop_and_pyramid_qp_decode_to_recon_and_stay_deterministic() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_waves_of_mini_gops_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let (units, recon, _) = wave_stream(2);
     let avm = avm_decode(&avmdec, &units, (160, 64), BitDepth::Eight, "waves");
     assert!(avm == recon, "AVM output differs");
