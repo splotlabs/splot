@@ -66,8 +66,8 @@ pub(crate) mod temporal_filter;
 pub(crate) mod wiener;
 
 pub(crate) use distortion::{
-    abs_diff_row, intra_costs, intra_costs8x8, match_gain, moments8x8, satd8x8, scale_samples,
-    scaled_sad, sse_block, sse_rows,
+    abs_diff_row, intra_costs, intra_costs8x8, line_variances, luma_values, match_gain, moments8x8,
+    satd8x8, scale_samples, scaled_sad, sse_block, sse_rows,
 };
 use fearless_simd::{
     Bytes as _, Simd, SimdBase as _, SimdCombine as _, SimdFrom as _, SimdNarrow as _,

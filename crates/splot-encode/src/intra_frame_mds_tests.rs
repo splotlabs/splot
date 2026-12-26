@@ -308,7 +308,8 @@ fn reference_intra() -> &'static PresetParams {
 /// and CDEF on; the statistics come from the coded trees, so the stream
 /// decodes to the encoder recon and codes the same bytes on 1, 2 and 8
 /// threads. Frames read references that themselves skipped; with the skip
-/// off no leaf skips and the stream differs.
+/// off no leaf skips and the stream differs. A search with an intra gate
+/// skips no leaf.
 #[test]
 fn reference_intra_skip_streams_decode_on_any_thread_count() {
     INTRA_SKIPPED.set(0);
@@ -345,6 +346,12 @@ fn reference_intra_skip_streams_decode_on_any_thread_count() {
     let (unskipped, ..) = staged_stream(off, 230, 1);
     assert_eq!(INTRA_SKIPPED.get(), 0);
     assert!(unskipped != one, "the skip coded the same stream");
+    let gated = Box::leak(Box::new(PresetParams {
+        intra_gate: Levels::all(0),
+        ..*reference_intra()
+    }));
+    staged_stream(gated, 230, 1);
+    assert_eq!(INTRA_SKIPPED.get(), 0, "a gated search skipped a leaf");
 }
 
 /// AVM decodes the stream with the reference-statistics intra skip like
