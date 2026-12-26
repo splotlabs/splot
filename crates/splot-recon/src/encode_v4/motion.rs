@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! Pure-L1 `x86-64-v4` AVX-512 encoder motion search kernels (`zmul = 0`):
-//! half-pel `fast_bilinear` and `sad8x8_x4`.
+//! half-pel `fast_bilinear` and 8×8 SAD for horizontal offsets and HME grids.
 
 use splot_core::simd::SimdBackend;
 
@@ -66,6 +66,20 @@ pub fn fast_bilinear_sad_v4(
     #[cfg(not(target_arch = "x86_64"))]
     let _ = (backend, src, pred, dims, frac, row_step);
     None
+}
+
+/// Byte SAD at nine or more horizontal offsets. Returns false without writing for
+/// shorter outputs, short planes or strides over 2²⁴. Each group selects reference
+/// dwords [0,1,1,2] and [1,2,2,3] for the two halves of each eight-byte row.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub fn sad8x8_row_v4(
+    v4: splot_core::simd::Avx512V4,
+    src: (&[u8], usize),
+    refs: (&[u8], usize),
+    out: &mut [u32],
+) -> bool {
+    crate::avx512_v4::encode_sad8x8_row(v4, src, refs, out)
 }
 
 /// Eight- or four-block ZMM `vpsadbw` HME 8x8 x 4-offset SAD (`zmul = 0`, `cols >= 4`).
@@ -408,6 +422,64 @@ pub(crate) fn fast_bilinear_sad_v4_impl(
     };
     let total = if width == 32 { run(32) } else { run(64) };
     Some(super::reduce_add_u32x16(total))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+pub(crate) fn sad8x8_row_v4_impl(
+    (src, ss): (&[u8], usize),
+    (refs, rs): (&[u8], usize),
+    out: &mut [u32],
+) -> bool {
+    use crate::avx512_v4::{load_u8x16, store_u32x8};
+    use core::arch::x86_64::*;
+    if ss > 1 << 24
+        || rs > 1 << 24
+        || out.len() < 9
+        || src.len() < 7 * ss + 8
+        || refs.len() < 7 * rs + out.len() + 7
+    {
+        return false;
+    }
+    let join = |a, b, c, d| {
+        let pair = |lo, hi| _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo), hi);
+        _mm512_inserti64x4::<1>(_mm512_castsi256_si512(pair(a, b)), pair(c, d))
+    };
+    let src = &src[..7 * ss + 8];
+    let row = |i: usize| _mm_set1_epi64x(i64::from_le_bytes(src[i * ss..].as_chunks().0[0]));
+    let source = |y| join(row(y), row(y + 1), row(y + 2), row(y + 3));
+    let (a0, a1) = (source(0), source(4));
+    let last = out.len() - 9;
+    let mut x = 0;
+    loop {
+        let b = &refs[x..][..7 * rs + 16];
+        let row = |i: usize| load_u8x16(&b[i * rs..].as_chunks().0[0]);
+        let four = |y| join(row(y), row(y + 1), row(y + 2), row(y + 3));
+        let (b0, b1) = (four(0), four(4));
+        let costs = |a, b| {
+            let lo = _mm512_dbsad_epu8::<0x94>(_mm512_shuffle_epi32::<0>(a), b);
+            let hi = _mm512_dbsad_epu8::<0xe9>(_mm512_shuffle_epi32::<0x55>(a), b);
+            _mm512_add_epi16(lo, hi)
+        };
+        let sums = _mm512_add_epi16(costs(a0, b0), costs(a1, b1));
+        let y = _mm256_add_epi16(
+            _mm512_castsi512_si256(sums),
+            _mm512_extracti64x4_epi64::<1>(sums),
+        );
+        let y = _mm_add_epi16(_mm256_castsi256_si128(y), _mm256_extracti128_si256::<1>(y));
+        store_u32x8(&mut out[x..].as_chunks_mut().0[0], _mm256_cvtepu16_epi32(y));
+        if x == last {
+            let end = _mm512_add_epi32(_mm512_sad_epu8(a0, b0), _mm512_sad_epu8(a1, b1));
+            let y = _mm256_add_epi32(
+                _mm512_castsi512_si256(end),
+                _mm512_extracti64x4_epi64::<1>(end),
+            );
+            let y = _mm_add_epi32(_mm256_castsi256_si128(y), _mm256_extracti128_si256::<1>(y));
+            out[x + 8] = _mm_extract_epi32::<2>(y) as u32;
+            return true;
+        }
+        x = (x + 8).min(last);
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
