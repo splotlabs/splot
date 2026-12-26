@@ -5,8 +5,8 @@
 
 use super::avx2::eighths;
 use crate::avx512_v4::{
-    load_i16x16, load_i32x16, load_u16x16, load_u16x32, store_i16x16, store_i32x16, store_u16x16,
-    store_u16x32,
+    load_i16x16, load_i32x16_at, load_u16x16, load_u16x32, store_i16x16, store_i32x16_at,
+    store_u16x16_at, store_u16x32,
 };
 use crate::subpel_mc::block::{Block, Sink, Taps};
 use core::arch::x86_64::*;
@@ -48,163 +48,39 @@ fn clip_u16_v4(x: __m512i, max: __m512i) -> __m256i {
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn pair_v4(previous: __m512i, next: __m512i) -> __m512i {
-    _mm512_mask_mov_epi16(previous, 0xAAAA_AAAAu32, _mm512_slli_epi32::<16>(next))
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn interleave16_v4(x: __m512i) -> __m512i {
-    _mm512_permutexvar_epi32(
-        _mm512_setr_epi32(0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15),
-        x,
-    )
+fn pair_v4<const H: usize>(previous: __m512i, next: __m512i) -> __m512i {
+    let offsets = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    let stride = if H == 0 { 0x10001 } else { 0x20002 };
+    let order = _mm512_add_epi32(
+        _mm512_mullo_epi32(offsets, _mm512_set1_epi32(stride)),
+        _mm512_set1_epi32(32 << 16),
+    );
+    _mm512_permutex2var_epi16(previous, order, next)
 }
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn row_sums16_v4<const P: usize>(row: &[u16], weights: &[__m512i; 4]) -> Option<__m512i> {
-    if P == 1 {
-        let chunk = row.first_chunk::<17>()?;
-        let at0 = load_u16x16(chunk.first_chunk::<16>()?);
-        let at1 = load_u16x16(chunk[1..].first_chunk::<16>()?);
-        let low = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(at0), at1);
-        return Some(_mm512_madd_epi16(low, weights[0]));
-    }
-    let chunk = row.first_chunk::<25>()?;
-    let at0 = load_u16x16(chunk.first_chunk::<16>()?);
-    let at1 = load_u16x16(chunk[1..].first_chunk::<16>()?);
-    let at8 = load_u16x16(chunk[8..].first_chunk::<16>()?);
-    let at9 = load_u16x16(chunk[9..].first_chunk::<16>()?);
-    let low = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(at0), at1);
-    let high = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(at8), at9);
-    let mut sum = _mm512_madd_epi16(low, weights[0]);
-    if P > 1 {
-        sum = _mm512_add_epi32(
-            sum,
-            _mm512_madd_epi16(_mm512_alignr_epi8::<4>(high, low), weights[1]),
-        );
-    }
-    if P > 2 {
-        sum = _mm512_add_epi32(
-            sum,
-            _mm512_madd_epi16(_mm512_alignr_epi8::<8>(high, low), weights[2]),
-        );
-    }
-    if P > 3 {
-        sum = _mm512_add_epi32(
-            sum,
-            _mm512_madd_epi16(_mm512_alignr_epi8::<12>(high, low), weights[3]),
-        );
+    let distance = 2 * P - 1;
+    let chunk = row.get(..16 + distance)?;
+    let lo = load_u16x16(chunk.first_chunk()?);
+    let hi = load_u16x16(chunk[distance..].first_chunk()?);
+    let src = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi);
+    let columns = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    let starts = _mm512_mask_add_epi32(
+        columns,
+        0xff00,
+        columns,
+        _mm512_set1_epi32(16 - distance as i32),
+    );
+    let pairs = _mm512_mullo_epi32(starts, _mm512_set1_epi32(0x10001));
+    let mut sum = _mm512_setzero_si512();
+    for (p, &weight) in weights[..P].iter().enumerate() {
+        let offset = _mm512_set1_epi32((1 << 16) + p as i32 * 0x20002);
+        let samples = _mm512_permutexvar_epi16(_mm512_add_epi32(pairs, offset), src);
+        sum = _mm512_add_epi32(sum, _mm512_madd_epi16(samples, weight));
     }
     Some(sum)
-}
-
-#[inline(never)]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn flush_strip16_v4(
-    sink: &mut Sink<'_>,
-    (row0, n): (usize, usize),
-    col: usize,
-    w: usize,
-    buf: &[[i32; 16]; 16],
-) {
-    match sink {
-        Sink::PutWide {
-            output,
-            stride,
-            max,
-        } => {
-            let max_v = _mm512_set1_epi32(i32::from(*max));
-            let s = *stride;
-            for (r, row) in (row0..row0 + n).zip(buf) {
-                if let Some(slot) = output
-                    .get_mut(r * s + col..)
-                    .and_then(<[u16]>::first_chunk_mut::<16>)
-                {
-                    store_u16x16(slot, clip_u16_v4(load_i32x16(row), max_v));
-                }
-            }
-        }
-        Sink::Prep { output, stride } => {
-            let s = *stride;
-            for (r, row) in (row0..row0 + n).zip(buf) {
-                if let Some(slot) = output
-                    .get_mut(r * s + col..)
-                    .and_then(<[i32]>::first_chunk_mut::<16>)
-                {
-                    store_i32x16(slot, load_i32x16(row));
-                }
-            }
-        }
-        Sink::PrepNarrow { output, stride } => {
-            let bias = _mm512_set1_epi32(crate::subpel_mc::COMPOUND_BIAS_10BIT);
-            let s = *stride;
-            for (r, row) in (row0..row0 + n).zip(buf) {
-                let biased = _mm512_cvtsepi32_epi16(_mm512_sub_epi32(load_i32x16(row), bias));
-                if let Some(slot) = output
-                    .get_mut(r * s + col..)
-                    .and_then(<[i16]>::first_chunk_mut::<16>)
-                {
-                    store_i16x16(slot, biased);
-                }
-            }
-        }
-        Sink::AverageWide {
-            pred0,
-            forward,
-            output,
-            stride,
-            max,
-        } => {
-            let max_v = _mm512_set1_epi32(i32::from(*max));
-            let (fwd, s) = (*forward, *stride);
-            for (r, row) in (row0..row0 + n).zip(buf) {
-                let first = match pred0
-                    .get(r * w + col..)
-                    .and_then(<[i32]>::first_chunk::<16>)
-                {
-                    Some(c) => load_i32x16(c),
-                    None => _mm512_setzero_si512(),
-                };
-                let avg = average_v4(first, load_i32x16(row), fwd);
-                if let Some(slot) = output
-                    .get_mut(r * s + col..)
-                    .and_then(<[u16]>::first_chunk_mut::<16>)
-                {
-                    store_u16x16(slot, clip_u16_v4(avg, max_v));
-                }
-            }
-        }
-        Sink::AverageWideNarrow {
-            pred0,
-            forward,
-            output,
-            stride,
-            max,
-        } => {
-            let bias = _mm512_set1_epi32(crate::subpel_mc::COMPOUND_BIAS_10BIT);
-            let max_v = _mm512_set1_epi32(i32::from(*max));
-            let (fwd, s) = (*forward, *stride);
-            for (r, row) in (row0..row0 + n).zip(buf) {
-                let first = match pred0
-                    .get(r * w + col..)
-                    .and_then(<[i16]>::first_chunk::<16>)
-                {
-                    Some(c) => _mm512_add_epi32(_mm512_cvtepi16_epi32(load_i16x16(c)), bias),
-                    None => _mm512_setzero_si512(),
-                };
-                let avg = average_v4(first, load_i32x16(row), fwd);
-                if let Some(slot) = output
-                    .get_mut(r * s + col..)
-                    .and_then(<[u16]>::first_chunk_mut::<16>)
-                {
-                    store_u16x16(slot, clip_u16_v4(avg, max_v));
-                }
-            }
-        }
-        Sink::Put { .. } | Sink::Average { .. } | Sink::AverageNarrow { .. } => {}
-    }
 }
 
 #[inline(never)]
@@ -304,13 +180,12 @@ fn bilinear32_v4<const H: bool, const V: usize>(
 
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn strip16_v4<const H: usize, const V: usize>(block: &Block<'_, u16>, sink: &mut Sink<'_>) -> bool {
+fn strip16_v4<const H: usize, const V: usize, const DIRECT: bool>(
+    block: &Block<'_, u16>,
+    sink: &mut Sink<'_>,
+) -> bool {
     let (w, h, stride) = (block.w, block.h, block.stride);
-    let reach = match H {
-        0 => 16,
-        1 => 17,
-        _ => 25,
-    };
+    let reach = if H == 0 { 16 } else { 15 + 2 * H };
     let in_rows = if V > 0 { h + 2 * V - 1 } else { h };
     if w < 16 || h == 0 || stride < reach {
         return false;
@@ -331,7 +206,63 @@ fn strip16_v4<const H: usize, const V: usize>(block: &Block<'_, u16>, sink: &mut
     };
     let put_bias = _mm512_set1_epi32(68);
     let want_values = matches!(sink, Sink::PutWide { .. });
-    let mut tmp = [[0i32; 16]; 16];
+    let mut write = {
+        #[inline(always)]
+        |r: usize, col: usize, row: __m512i| {
+            let bias = _mm512_set1_epi32(crate::subpel_mc::COMPOUND_BIAS_10BIT);
+            let clipped = |value, max: u16| clip_u16_v4(value, _mm512_set1_epi32(i32::from(max)));
+            match sink {
+                Sink::PutWide {
+                    output,
+                    stride,
+                    max,
+                } if DIRECT => {
+                    store_u16x16_at(output, r * *stride + col, clipped(row, *max));
+                }
+                Sink::Prep { output, stride } if DIRECT => {
+                    store_i32x16_at(output, r * *stride + col, row);
+                }
+                Sink::PrepNarrow { output, stride } if !DIRECT => {
+                    let biased = _mm512_cvtsepi32_epi16(_mm512_sub_epi32(row, bias));
+                    if let Some(slot) = output
+                        .get_mut(r * *stride + col..)
+                        .and_then(<[i16]>::first_chunk_mut::<16>)
+                    {
+                        store_i16x16(slot, biased);
+                    }
+                }
+                Sink::AverageWide {
+                    pred0,
+                    forward,
+                    output,
+                    stride,
+                    max,
+                } if !DIRECT => {
+                    let first = load_i32x16_at(pred0, r * w + col);
+                    let avg = average_v4(first, row, *forward);
+                    store_u16x16_at(output, r * *stride + col, clipped(avg, *max));
+                }
+                Sink::AverageWideNarrow {
+                    pred0,
+                    forward,
+                    output,
+                    stride,
+                    max,
+                } if !DIRECT => {
+                    let first = match pred0
+                        .get(r * w + col..)
+                        .and_then(<[i16]>::first_chunk::<16>)
+                    {
+                        Some(c) => _mm512_add_epi32(_mm512_cvtepi16_epi32(load_i16x16(c)), bias),
+                        None => _mm512_setzero_si512(),
+                    };
+                    let avg = average_v4(first, row, *forward);
+                    store_u16x16_at(output, r * *stride + col, clipped(avg, *max));
+                }
+                _ => {}
+            }
+        }
+    };
     let mut col = 0;
     while col < w {
         let c = col.min(w - 16);
@@ -341,16 +272,13 @@ fn strip16_v4<const H: usize, const V: usize>(block: &Block<'_, u16>, sink: &mut
                 let Some(s) = row_sums16_v4::<H>(row, &h_weights) else {
                     return false;
                 };
-                let s = interleave16_v4(s);
+
                 let out = if want_values {
                     _mm512_srai_epi32::<7>(_mm512_add_epi32(s, put_bias))
                 } else {
                     round_v4::<3>(s)
                 };
-                store_i32x16(&mut tmp[r % 16], out);
-                if r % 16 == 15 || r + 1 == h {
-                    flush_strip16_v4(sink, (r & !15, r % 16 + 1), c, w, &tmp);
-                }
+                write(r, c, out);
             }
         } else {
             let mut ring = [_mm512_setzero_si512(); 8];
@@ -366,10 +294,10 @@ fn strip16_v4<const H: usize, const V: usize>(block: &Block<'_, u16>, sink: &mut
                     let Some(s) = row.first_chunk::<16>() else {
                         return false;
                     };
-                    _mm512_cvtepu16_epi32(load_u16x16(s))
+                    _mm512_castsi256_si512(load_u16x16(s))
                 };
                 if k > 0 {
-                    ring[k - 1] = pair_v4(last, cur);
+                    ring[k - 1] = pair_v4::<H>(last, cur);
                 }
                 last = cur;
             }
@@ -384,9 +312,9 @@ fn strip16_v4<const H: usize, const V: usize>(block: &Block<'_, u16>, sink: &mut
                     let Some(s) = row.first_chunk::<16>() else {
                         return false;
                     };
-                    _mm512_cvtepu16_epi32(load_u16x16(s))
+                    _mm512_castsi256_si512(load_u16x16(s))
                 };
-                let next_pair = pair_v4(last, cur);
+                let next_pair = pair_v4::<H>(last, cur);
                 last = cur;
                 let mut sum =
                     _mm512_madd_epi16(if V == 1 { next_pair } else { ring[0] }, v_weights[0]);
@@ -394,22 +322,19 @@ fn strip16_v4<const H: usize, const V: usize>(block: &Block<'_, u16>, sink: &mut
                     let paired = if p + 1 < V { ring[2 * p] } else { next_pair };
                     sum = _mm512_add_epi32(sum, _mm512_madd_epi16(paired, v_weights[p]));
                 }
-                let y = if H > 0 { interleave16_v4(sum) } else { sum };
+
                 let out = if want_values {
                     if H > 0 {
-                        round_v4::<11>(y)
+                        round_v4::<11>(sum)
                     } else {
-                        round_v4::<7>(y)
+                        round_v4::<7>(sum)
                     }
                 } else if H > 0 {
-                    round_v4::<7>(y)
+                    round_v4::<7>(sum)
                 } else {
-                    round_v4::<3>(y)
+                    round_v4::<3>(sum)
                 };
-                store_i32x16(&mut tmp[r % 16], out);
-                if r % 16 == 15 || r + 1 == h {
-                    flush_strip16_v4(sink, (r & !15, r % 16 + 1), c, w, &tmp);
-                }
+                write(r, c, out);
                 if V > 1 {
                     if 2 * V > 3 {
                         ring[0] = ring[1];
@@ -435,6 +360,16 @@ fn strip16_v4<const H: usize, const V: usize>(block: &Block<'_, u16>, sink: &mut
     true
 }
 
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn dispatch_sink<const H: usize, const V: usize>(
+    block: &Block<'_, u16>,
+    sink: &mut Sink<'_>,
+) -> bool {
+    match sink {
+        Sink::Prep { .. } | Sink::PutWide { .. } => strip16_v4::<H, V, true>(block, sink),
+        _ => strip16_v4::<H, V, false>(block, sink),
+    }
+}
 macro_rules! dispatch_hv {
     ($h:expr, $v:expr, $call:ident, $args:tt) => {
         match ($h, $v) {
@@ -509,7 +444,7 @@ pub(crate) fn predict_v4(block: &Block<'_, u16>, sink: &mut Sink<'_>) -> bool {
     let h = block.horizontal.map_or(0, |t| t.count);
     let v = block.vertical.map_or(0, |t| t.count);
     if block.w >= 16 {
-        return dispatch_hv!(h, v, strip16_v4, (block, sink));
+        return dispatch_hv!(h, v, dispatch_sink, (block, sink));
     }
     false
 }
