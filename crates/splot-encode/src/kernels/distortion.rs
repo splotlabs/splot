@@ -529,15 +529,23 @@ pub(super) const SSE_BATCH: usize = 32_768;
 
 /// [`sse_row_scalar`] in 16 lanes.
 pub(super) fn sse_row_simd<T: ReconSample>(a: &[T], b: &[T]) -> u64 {
-    let len = a.len().min(b.len());
-    let batches = a[..len].chunks(SSE_BATCH).zip(b[..len].chunks(SSE_BATCH));
-    super::encode_simd!(simd => batches
-        .map(|(a, b)| {
-            let mut acc = u32x8::splat(simd, 0);
-            row_packs(simd, a, b, #[inline(always)] |a, b| acc += square_pairs(a, b));
-            sum_pairs(acc)
-        })
-        .sum())
+    sse_rows(core::iter::once((a, b)))
+}
+
+pub(crate) fn sse_rows<'a, T: ReconSample>(rows: impl Iterator<Item = (&'a [T], &'a [T])>) -> u64 {
+    super::encode_simd!(simd => {
+        let mut total = u64x4::splat(simd, 0);
+        for (a, b) in rows {
+            let len = a.len().min(b.len());
+            for (a, b) in a[..len].chunks(SSE_BATCH).zip(b[..len].chunks(SSE_BATCH)) {
+                let mut acc = u32x8::splat(simd, 0);
+                row_packs(simd, a, b, #[inline(always)] |a, b| acc += square_pairs(a, b));
+                let (lo, hi) = acc.widen();
+                total += lo + hi;
+            }
+        }
+        total.reduce_sum()
+    })
 }
 
 /// The sum and the maximum of the absolute differences of two rows of one

@@ -23,7 +23,7 @@ use crate::encoder_syntax::{
 };
 use crate::error::{Error, Result};
 use crate::frame::{ByDepth, MixedDepths, by_depth, depth_methods};
-use crate::kernels::kernels;
+use crate::kernels::sse_rows;
 use crate::kernels::wiener::{LumaAccumulator, WienerStats};
 use crate::padded_source::{PaddedSource, Source};
 
@@ -374,14 +374,11 @@ pub(super) fn plane_sse<T: ReconSample>(
     let right = left.saturating_add(width).min(source.width());
     let bottom = top.saturating_add(height).min(source.height());
     let stride = plane.stride_samples();
-    let kernels = kernels();
-    (top..bottom)
-        .map(|row| {
-            let coded = plane
-                .samples()
-                .get(row * stride + left..row * stride + right);
-            let original = source.row(row).get(left..right);
-            kernels.sse_row(coded.unwrap_or(&[]), original.unwrap_or(&[]))
-        })
-        .sum()
+    sse_rows((top..bottom).map(|row| {
+        let coded = plane
+            .samples()
+            .get(row * stride + left..row * stride + right);
+        let original = source.row(row).get(left..right);
+        (coded.unwrap_or(&[]), original.unwrap_or(&[]))
+    }))
 }
