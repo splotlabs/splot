@@ -337,6 +337,17 @@ fn simd_matches_scalar_at_every_tail_length() {
 fn limited_energy_clamps_each_coefficient() {
     let mut coeffs = [3; 16];
     (coeffs[0], coeffs[9]) = (-10, 5);
-    let sums = super::limited_energy(&coeffs, 16.0);
+    let sums = super::limited_energy(crate::test_simd_backend(), &coeffs, 16.0);
     assert_eq!(sums, [14.0 * 9.0 + 2.0 * 16.0, 14.0 * 9.0 + 125.0]);
+}
+
+#[test]
+fn residual_energy_keeps_the_high_bit() {
+    let residual: Vec<_> = (0..4096)
+        .map(|i| if i % 2 == 0 { 1023 } else { -1023 })
+        .collect();
+    assert_eq!(
+        super::residual_energy(crate::test_simd_backend(), &residual),
+        4096 * 1023 * 1023
+    );
 }

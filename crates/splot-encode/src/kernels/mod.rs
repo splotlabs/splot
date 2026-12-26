@@ -70,9 +70,9 @@ pub(crate) mod temporal_filter;
 pub(crate) mod wiener;
 
 pub(crate) use distortion::{
-    abs_diff_row, intra_costs, intra_costs8x8, line_variances, luma_values, match_gain, moments8x8,
-    sad_row_with, sad_with, satd_with, satd8x8_with, scale_samples, scaled_sad, sse_block,
-    sse_rows,
+    abs_diff_row, copy_moments, intra_costs, intra_costs8x8, line_variances, luma_contrast,
+    luma_values, match_gain, moments8x8, sad_row_with, sad_with, satd_with, satd8x8_with,
+    scale_samples, scaled_sad, sse_block, sse_rows,
 };
 use fearless_simd::{
     Bytes as _, Simd, SimdBase as _, SimdCombine as _, SimdFrom as _, SimdNarrow as _,
@@ -81,7 +81,7 @@ use fearless_simd::{
 use fearless_simd::{i16x8, i32x4, i32x8, u8x16, u16x8, u16x16, u16x32, u32x4, u32x8, u64x2};
 pub(crate) use forward_transform::{ForwardTransform2d, forward_lossless_4x4};
 pub(crate) use gradient::gradient_products;
-pub(crate) use quantize::{Quantizer, limited_energy};
+pub(crate) use quantize::{Quantizer, limited_energy, residual_energy};
 use splot_recon::{ReconSample, SecondaryTransformLayout};
 
 /// Loads the final 16 samples of `row` in `u16` lanes (zero-padded below when shorter).

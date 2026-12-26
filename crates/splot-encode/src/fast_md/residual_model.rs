@@ -47,6 +47,7 @@ impl SourceResidualCoder<'_> {
             return Ok(first);
         }
         let size = tx_log2(tx.tx_size)?;
+        let backend = syntax.samples.backend();
         for &tx_type in types {
             #[cfg(test)]
             tx_choice::record_tx_evals(1);
@@ -55,7 +56,7 @@ impl SourceResidualCoder<'_> {
             let (_, forward) =
                 self.forward_residual(&tx, syntax, false, &block.residual, coeffs, &mut made)?;
             let len = forward.coeff_width() * forward.coeff_height();
-            let mut cost = coefficient_cost(&coeffs[..len], self.lambda, size)[0];
+            let mut cost = coefficient_cost(backend, &coeffs[..len], self.lambda, size)[0];
             if tx_type != TxType::DctDct {
                 cost += TYPE_COST;
             }

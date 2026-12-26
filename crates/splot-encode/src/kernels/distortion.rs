@@ -648,19 +648,102 @@ pub(super) fn sse_row_simd<T: ReconSample>(a: &[T], b: &[T]) -> u64 {
 }
 
 pub(crate) fn sse_rows<'a, T: ReconSample>(rows: impl Iterator<Item = (&'a [T], &'a [T])>) -> u64 {
-    super::encode_simd!(simd => {
-        let mut total = u64x4::splat(simd, 0);
-        for (a, b) in rows {
-            let len = a.len().min(b.len());
-            for (a, b) in a[..len].chunks(SSE_BATCH).zip(b[..len].chunks(SSE_BATCH)) {
-                let mut acc = u32x8::splat(simd, 0);
-                row_packs(simd, a, b, #[inline(always)] |a, b| acc += square_pairs(a, b));
-                let (lo, hi) = acc.widen();
-                total += lo + hi;
+    super::encode_simd!(simd => error_moments::<_, _, false>(simd, rows).1)
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn error_moments<'a, S: Simd, T: ReconSample, const DC: bool>(
+    simd: S,
+    rows: impl Iterator<Item = (&'a [T], &'a [T])>,
+) -> (i64, u64) {
+    let mut total = u64x4::splat(simd, 0);
+    let mut delta = fearless_simd::i64x4::splat(simd, 0);
+    for (a, b) in rows {
+        let len = a.len().min(b.len());
+        for (a, b) in a[..len].chunks(SSE_BATCH).zip(b[..len].chunks(SSE_BATCH)) {
+            let mut sq = u32x8::splat(simd, 0);
+            let mut sum = i32x8::splat(simd, 0);
+            row_packs(
+                simd,
+                a,
+                b,
+                #[inline(always)]
+                |a, b| {
+                    sq += square_pairs(a, b);
+                    if DC {
+                        sum += (a - b).cast_signed().pairwise_widening_add();
+                    }
+                },
+            );
+            let (lo, hi) = sq.widen();
+            total += lo + hi;
+            if DC {
+                let (lo, hi) = sum.widen();
+                delta += lo + hi;
             }
         }
-        total.reduce_sum()
+    }
+    (delta.reduce_sum(), total.reduce_sum())
+}
+
+pub(crate) fn copy_moments<T: ReconSample>(
+    backend: Option<SimdBackend>,
+    a: &[T],
+    b: &[T],
+    stride: usize,
+    (width, height): (usize, usize),
+) -> (i64, u64) {
+    super::encode_simd!(backend, simd => {
+        if width * height <= SSE_BATCH && (width..=1 << 24).contains(&stride)
+            && let Ok(dims) = BlockDims::new(width, height)
+        {
+            let mut sum = i32x8::splat(simd, 0);
+            let mut sq = u32x8::splat(simd, 0);
+            packs(simd, (a, stride), (b, stride), dims, #[inline(always)] |pairs| {
+                for &[a, b] in pairs {
+                    sum += (a - b).cast_signed().pairwise_widening_add();
+                    sq += square_pairs(a, b);
+                }
+            });
+            (i64::from(sum.reduce_sum()), sum_pairs(sq))
+        } else {
+            let rows = (0..height).map(#[inline(always)] |y| {
+                let at = y * stride;
+                (&a[at..at + width], &b[at..at + width])
+            });
+            error_moments::<_, _, true>(simd, rows)
+        }
     })
+}
+
+/// Each lane sums at most 2,048 differences capped at 16 before widening.
+pub(crate) fn luma_contrast<T: ReconSample>(luma: &[T], width: usize) -> (u64, u64) {
+    let least = (luma.len() / 256) as u64;
+    let total = super::encode_simd!(simd => {
+        let mut total = u64x4::splat(simd, 0);
+        let mut add = {
+            #[inline(always)]
+            |a: &[T], b: &[T]| {
+                for (a, b) in a.chunks(SSE_BATCH).zip(b.chunks(SSE_BATCH)) {
+                    let mut sums = u16x16::splat(simd, 0);
+                    row_packs(simd, a, b, #[inline(always)] |a, b| {
+                        let diff = abs_diff_u16(a, b);
+                        let diff = if T::MAX_VALUE == 255 { diff } else { diff >> 2 };
+                        sums += diff.min(16);
+                    });
+                    let (lo, hi) = sums.pairwise_widening_add().widen();
+                    total += lo + hi;
+                }
+            }
+        };
+        for row in luma.chunks_exact(width) {
+            add(&row[..width - 1], &row[1..]);
+        }
+        add(&luma[..luma.len() - width], &luma[width..]);
+        total.reduce_sum()
+    });
+    (least + total, least)
 }
 
 /// The sum and the maximum of the absolute differences of two rows of one

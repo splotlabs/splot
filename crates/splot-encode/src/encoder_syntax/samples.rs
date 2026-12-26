@@ -100,7 +100,7 @@ impl Samples {
     depth_methods! {
         pub(super) fn info(&self) -> DecodedFrameInfo;
         pub(super) fn reference_metadata(&self) -> &ReferenceMetadata;
-        pub(super) fn backend(&self) -> SimdBackend;
+        pub(crate) fn backend(&self) -> SimdBackend;
 
         pub(crate) fn block_sse(&self, tx: &TransformBlock) -> Result<u64>;
         pub(crate) fn residual_sse(&self, tx: &TransformBlock, residual: &[i32]) -> Result<u64>;

@@ -8,6 +8,32 @@ use proptest::prelude::*;
 
 use super::super::{BlockDims, EncoderKernels, ScalarKernels, SimdKernels};
 
+#[test]
+fn copy_moments_include_only_the_visible_differences() {
+    fn check<T: ReconSample>() {
+        for (w, h) in [(4, 4), (8, 16), (19, 7), (64, 32), (128, 256), (256, 256)] {
+            let stride = w + 3;
+            let len = (h - 1) * stride + w;
+            let a = samples::<T>(len, 87);
+            let b = samples::<T>(len, 15);
+            let (mut sum, mut sq) = (0, 0);
+            for (a, b) in a.chunks(stride).zip(b.chunks(stride)) {
+                for (a, b) in a.iter().zip(b).take(w) {
+                    let d = i64::from(a.to_u16()) - i64::from(b.to_u16());
+                    sum += d;
+                    sq += (d * d) as u64;
+                }
+            }
+            assert_eq!(
+                super::copy_moments(crate::simd_backend(), &a, &b, stride, (w, h)),
+                (sum, sq)
+            );
+        }
+    }
+    check::<u8>();
+    check::<u16>();
+}
+
 fn side() -> impl Strategy<Value = usize> {
     (2u32..=8).prop_map(|log2| 1usize << log2)
 }

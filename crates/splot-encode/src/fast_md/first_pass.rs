@@ -9,12 +9,13 @@
 
 use core::array::from_fn;
 
+use splot_core::simd::SimdBackend;
 use splot_recon::{InverseTransform1dType, InverseTransform2dDim};
 
 use super::partition::FastSplitMask;
 use super::*;
 use crate::encoder_syntax::LumaRect;
-use crate::kernels::{ForwardTransform2d, Quantizer, limited_energy};
+use crate::kernels::{ForwardTransform2d, Quantizer, limited_energy, residual_energy};
 use crate::motion_search::WholeVector;
 use crate::palette::PaletteSearch;
 
@@ -137,7 +138,8 @@ impl<'a> Pass<'a> {
         }
         let lambda = self.lambda;
         let leaf = if s <= self.max_side {
-            let price = |coeffs: &[i32], size| coefficient_cost(coeffs, lambda, size);
+            let backend = self.syntax.samples.backend();
+            let price = |coeffs: &[i32], size| coefficient_cost(backend, coeffs, lambda, size);
             let rect = (x, y, s, s);
             let vector = self
                 .motion
@@ -197,7 +199,7 @@ impl<'a> Pass<'a> {
 
         let [mut cost, coded] = price(coeffs, (log2_w, log2_h));
         if w.max(h) == MAX_SIDE {
-            let sse: u32 = residual.iter().map(|error| (error * error) as u32).sum();
+            let sse = residual_energy(samples.backend(), residual);
             cost += (sse as f32 * sample_unit(self.lambda) - coded).max(0.0);
         }
         Ok(cost)
@@ -207,9 +209,14 @@ impl<'a> Pass<'a> {
 /// The cost of the DCT or ADST coefficients of a `2^log2_w x 2^log2_h` block in
 /// 1/256 bit, when each costs its energy or [`LEVEL_COST`], whichever is lower,
 /// and the cost of all their energy.
-pub(super) fn coefficient_cost(coeffs: &[i32], lambda: Lambda, size: (u32, u32)) -> [f32; 2] {
+pub(super) fn coefficient_cost(
+    backend: SimdBackend,
+    coeffs: &[i32],
+    lambda: Lambda,
+    size: (u32, u32),
+) -> [f32; 2] {
     let in_bits = coefficient_unit(lambda, size);
-    limited_energy(coeffs, LEVEL_COST as f32 / in_bits).map(|energy| energy * in_bits)
+    limited_energy(backend, coeffs, LEVEL_COST as f32 / in_bits).map(|energy| energy * in_bits)
 }
 
 /// The cost of one unit of squared sample error in 1/256 bit.
@@ -337,7 +344,7 @@ mod tests {
             kernels
                 .forward_transform_2d(&transform, &residual, &mut coeffs)
                 .unwrap();
-            coefficient_cost(&coeffs, lambda, (3, 3))[0]
+            coefficient_cost(crate::test_simd_backend(), &coeffs, lambda, (3, 3))[0]
         };
         let [dct, adst] = [InverseTransform1dType::Dct, InverseTransform1dType::Adst]
             .map(InverseTransform2dDim::Kernel);
