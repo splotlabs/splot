@@ -44,7 +44,7 @@ impl PresetParams {
             tx_partition_search = Levels::all(false);
             inter_tx_split = 0;
             tpl_delta_q = 0;
-            tpl_pyramid = 0;
+            tpl_pyramid = false;
             ssim_aq = 0;
             segmentation = 0;
             quant_matrices = 0;
@@ -244,7 +244,6 @@ impl PresetParams {
              § 5.4.10 codes gdf_unit_matches_sb_size with enable_gdf at BLOCK_64X64)",
         )?;
         check!(tpl_delta_q)?;
-        check!(tpl_pyramid)?;
         check!(ssim_aq)?;
         check!(segmentation)?;
         check!(psy_rd)?;

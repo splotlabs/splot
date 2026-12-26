@@ -582,28 +582,52 @@ pub(super) fn sse_simd<T: ReconSample>(
         };
         return half(0) + half(height);
     }
-    super::encode_simd!(simd => {
-        let mut sums = [u32x8::splat(simd, 0); 2];
-        if cfg!(target_arch = "aarch64")
-            && dims.width() >= 8
-            && let (Some(src), Some(pred)) = (T::u8_slice(src), T::u8_slice(pred))
-        {
-            byte_packs(simd, (src, src_stride), (pred, pred_stride), dims, #[inline(always)] |pairs| {
+    super::encode_simd!(simd => sse_block(simd, (src, src_stride), (pred, pred_stride), dims))
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(crate) fn sse_block<S: Simd, T: ReconSample>(
+    simd: S,
+    (src, src_stride): (&[T], usize),
+    (pred, pred_stride): (&[T], usize),
+    dims: BlockDims,
+) -> u64 {
+    debug_assert!(dims.width() * dims.height() <= SSE_BATCH);
+    let mut sums = [u32x8::splat(simd, 0); 2];
+    if cfg!(target_arch = "aarch64")
+        && dims.width() >= 8
+        && let (Some(src), Some(pred)) = (T::u8_slice(src), T::u8_slice(pred))
+    {
+        byte_packs(
+            simd,
+            (src, src_stride),
+            (pred, pred_stride),
+            dims,
+            #[inline(always)]
+            |pairs| {
                 for (sum, &[a, b]) in sums.iter_mut().zip(pairs) {
                     let diff = a.max(b) - a.min(b);
                     let (lo, hi) = diff.widening_mul(diff);
                     *sum += lo.pairwise_widening_add() + hi.pairwise_widening_add();
                 }
-            });
-        } else {
-            packs(simd, (src, src_stride), (pred, pred_stride), dims, #[inline(always)] |pairs| {
+            },
+        );
+    } else {
+        packs(
+            simd,
+            (src, src_stride),
+            (pred, pred_stride),
+            dims,
+            #[inline(always)]
+            |pairs| {
                 for (sum, &[a, b]) in sums.iter_mut().zip(pairs) {
                     *sum += square_pairs(a, b);
                 }
-            });
-        }
-        sum_pairs(sums[0] + sums[1])
-    })
+            },
+        );
+    }
+    sum_pairs(sums[0] + sums[1])
 }
 
 #[cfg(test)]
