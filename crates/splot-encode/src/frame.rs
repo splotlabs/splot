@@ -6,7 +6,8 @@
 
 use core::any::Any;
 
-use splot_recon::{BitDepth, DecodedFrame, Plane, PlaneId, PlaneSize, PlaneSlice, ReconSample};
+use fearless_simd::{Simd, SimdBase as _, SimdMask as _, u16x16};
+use splot_recon::{BitDepth, DecodedFrame, PlaneId, PlaneSize, PlaneSlice, ReconSample};
 
 use crate::config::Config;
 use crate::error::{Error, Result};
@@ -161,19 +162,24 @@ impl SourceFrame {
         let (sizes, plane_count) = config.with_plane_sizes(pack_plane_sizes)?;
         let active = &sizes[..usize::from(plane_count)];
         let max = config.bit_depth.max_sample();
-        for (plane, samples) in planes.iter().enumerate() {
-            let expected = active
-                .get(plane)
-                .map_or(0, |size| size.width() * size.height());
-            if samples.len() != expected {
-                return Err(Error::PlaneSizeMismatch {
-                    plane,
-                    expected,
-                    actual: samples.len(),
-                });
+        let mut narrow = [const { Vec::new() }; 3];
+        crate::kernels::encode_simd!(simd => {
+            for (plane, samples) in planes.iter().enumerate() {
+                let expected = active
+                    .get(plane)
+                    .map_or(0, |size| size.width() * size.height());
+                if samples.len() != expected {
+                    return Err(Error::PlaneSizeMismatch {
+                        plane,
+                        expected,
+                        actual: samples.len(),
+                    });
+                }
+                let bytes = (config.bit_depth == BitDepth::Eight).then(|| &mut narrow[plane]);
+                check_samples(simd, samples, plane, max, bytes)?;
             }
-            check_samples(samples, plane, max)?;
-        }
+            Ok::<_, Error>(())
+        })?;
         Ok(Self {
             pts,
             key_frame: false,
@@ -181,9 +187,7 @@ impl SourceFrame {
             sizes,
             plane_count,
             planes: match sample_type(config.bit_depth) {
-                ByDepth::Eight(()) => PlaneStorage::Eight(
-                    planes.map(|plane| plane.iter().map(|&sample| sample as u8).collect()),
-                ),
+                ByDepth::Eight(()) => PlaneStorage::Eight(narrow),
                 ByDepth::Ten(()) => PlaneStorage::Ten(planes),
             },
         })
@@ -203,7 +207,13 @@ impl SourceFrame {
                 actual: BitDepth::Eight,
             });
         }
-        Self::from_strided(config, pts, planes)
+        Self::from_strided(config, pts, planes, |sizes| {
+            let bytes = pack(planes, sizes, |_, row, dst| {
+                dst.extend_from_slice(row);
+                Ok(())
+            })?;
+            Ok(PlaneStorage::Eight(bytes))
+        })
     }
 
     /// Copies strided 16-bit planes given as `(samples, stride)`. Monochrome
@@ -214,13 +224,26 @@ impl SourceFrame {
     /// bad stride or a short plane, [`Error::SampleOutOfRange`] for a visible
     /// sample above the bit depth, or a configuration error from [`Config::plane_sizes`].
     pub fn from_u16(config: &Config, pts: u64, planes: [(&[u16], usize); 3]) -> Result<Self> {
-        Self::from_strided(config, pts, planes)
+        Self::from_strided(config, pts, planes, |sizes| {
+            let max = config.bit_depth.max_sample();
+            crate::kernels::encode_simd!(simd => match sample_type(config.bit_depth) {
+                ByDepth::Eight(()) => pack(planes, sizes, |p, row, dst| {
+                    check_samples(simd, row, p, max, Some(dst))
+                }).map(PlaneStorage::Eight),
+                ByDepth::Ten(()) => pack(planes, sizes, |p, row, dst| {
+                    check_samples(simd, row, p, max, None)?;
+                    dst.extend_from_slice(row);
+                    Ok(())
+                }).map(PlaneStorage::Ten),
+            })
+        })
     }
 
     fn from_strided<T: ReconSample>(
         config: &Config,
         pts: u64,
         planes: [(&[T], usize); 3],
+        collect: impl FnOnce(&[PlaneSize]) -> Result<PlaneStorage>,
     ) -> Result<Self> {
         let (sizes, plane_count) = config.with_plane_sizes(pack_plane_sizes)?;
         let active = &sizes[..usize::from(plane_count)];
@@ -242,26 +265,13 @@ impl SourceFrame {
                 });
             }
         }
-        let max = config.bit_depth.max_sample();
-        if T::MAX_VALUE > max {
-            for (plane, (&view, &size)) in planes.iter().zip(active).enumerate() {
-                for row in rows(view, size) {
-                    check_samples(row, plane, max)?;
-                }
-            }
-        }
         Ok(Self {
             pts,
             key_frame: false,
             bit_depth: config.bit_depth,
             sizes,
             plane_count,
-            planes: match sample_type(config.bit_depth) {
-                ByDepth::Eight(()) => {
-                    PlaneStorage::Eight(pack(planes, active, |sample| sample.to_u16() as u8))
-                }
-                ByDepth::Ten(()) => PlaneStorage::Ten(pack(planes, active, T::to_u16)),
-            },
+            planes: collect(active)?,
         })
     }
 
@@ -369,39 +379,73 @@ fn rows<T>((samples, stride): (&[T], usize), size: PlaneSize) -> impl Iterator<I
 }
 
 /// The visible samples of `planes`, converted and packed.
-fn pack<T: Copy, O>(
+fn pack<T, O>(
     planes: [(&[T], usize); 3],
     sizes: &[PlaneSize],
-    convert: impl Fn(T) -> O + Copy,
-) -> [Vec<O>; 3] {
-    core::array::from_fn(|p| {
-        let Some(&size) = sizes.get(p) else {
-            return Vec::new();
-        };
-        let mut packed = Vec::with_capacity(size.width() * size.height());
+    append: impl Fn(usize, &[T], &mut Vec<O>) -> Result<()>,
+) -> Result<[Vec<O>; 3]> {
+    let mut packed = [const { Vec::new() }; 3];
+    for (p, &size) in sizes.iter().enumerate() {
+        let dst = &mut packed[p];
+        dst.reserve_exact(size.width() * size.height());
         for row in rows(planes[p], size) {
-            packed.extend(row.iter().copied().map(convert));
+            append(p, row, dst)?;
         }
-        packed
-    })
+    }
+    Ok(packed)
 }
 
-fn check_samples<T: ReconSample>(samples: &[T], plane: usize, max: u16) -> Result<()> {
-    match samples
-        .iter()
-        .map(|sample| sample.to_u16())
-        .find(|&sample| sample > max)
-    {
-        Some(sample) => Err(Error::SampleOutOfRange { plane, sample, max }),
-        None => Ok(()),
+#[inline]
+fn check_samples<S: Simd>(
+    simd: S,
+    samples: &[u16],
+    plane: usize,
+    max: u16,
+    mut narrow: Option<&mut Vec<u8>>,
+) -> Result<()> {
+    if let Some(dst) = &mut narrow {
+        dst.reserve(samples.len());
     }
+    splot_core::in_scope!(simd, {
+        let mut check = {
+            #[inline(always)]
+            |values: u16x16<S>, len| {
+                let mask = values.simd_gt(u16x16::splat(simd, max)).to_bitmask();
+                if mask != 0 {
+                    let sample = values.as_array()[mask.trailing_zeros() as usize];
+                    return Err(Error::SampleOutOfRange { plane, sample, max });
+                }
+                if let Some(dst) = &mut narrow {
+                    let mut group = [0u8; 16];
+                    crate::kernels::motion::store16(values, &mut group);
+                    dst.extend_from_slice(&group[16 - len..]);
+                }
+                Ok(())
+            }
+        };
+        let (groups, rest) = samples.as_chunks();
+        for group in groups {
+            check(u16x16::load_array_ref(simd, group), 16usize)?;
+        }
+        if !rest.is_empty() {
+            check(crate::kernels::load_last16(simd, samples), rest.len())?;
+        }
+        Ok(())
+    })
 }
 
 /// The visible samples of each plane, packed like [`SourceFrame`] planes.
 pub(crate) fn visible_planes<T: ReconSample>(frame: &DecodedFrame<T>) -> [Vec<T>; 3] {
     [PlaneId::Y, PlaneId::U, PlaneId::V].map(|id| {
-        let rows = frame.plane(id).into_iter().flat_map(Plane::visible_rows);
-        rows.flatten().copied().collect()
+        let Some(plane) = frame.plane(id) else {
+            return Vec::new();
+        };
+        let size = plane.visible_size();
+        let mut samples = Vec::with_capacity(size.width() * size.height());
+        for row in plane.visible_rows() {
+            samples.extend_from_slice(row);
+        }
+        samples
     })
 }
 
@@ -511,6 +555,27 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn first_invalid_sample_in_each_vector_lane() {
+        let mut config = Config::new(37, 2);
+        config.chroma = splot_recon::PixelFormat::Monochrome;
+        for depth in [BitDepth::Eight, BitDepth::Ten] {
+            config.bit_depth = depth;
+            let max = depth.max_sample();
+            for x in 0..37 {
+                let mut y = [max; 80];
+                y[37..40].fill(u16::MAX);
+                y[40 + x..].fill(u16::MAX);
+                y[40 + x] = max + 1;
+                let input = [(&y[..77], 40), (&[], 0), (&[], 0)];
+                let err = SourceFrame::from_u16(&config, 0, input).unwrap_err();
+                assert!(
+                    matches!(err, Error::SampleOutOfRange { plane: 0, sample, .. } if sample == max + 1)
+                );
+            }
+        }
     }
 
     #[test]
