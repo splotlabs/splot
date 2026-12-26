@@ -158,8 +158,9 @@ pub struct PresetParams {
     /// natural content costs much more time.
     pub hme_range: u8,
     /// Open-loop motion estimation of the lookahead: the radius, in luma
-    /// samples, of the full-resolution search around the coarse vector; the
-    /// search around the zero vector covers half of it.
+    /// samples, of the full-resolution search around the coarse vector, less
+    /// where the coarse match is good; the search around the zero vector covers
+    /// half of it.
     pub me_range: u8,
     /// Open-loop seeds of the RD motion search: a leaf with lookahead motion
     /// against its reference also starts from the open-loop vectors of its
