@@ -13,15 +13,18 @@ use splot_recon::ReconSample;
 use super::{BlockDims, load4x4, load8x2, rows4x4};
 
 /// Loads the left border, including any extension, in groups of four or eight.
-/// The final group overlaps for a border that includes the top-left corner.
+/// The final group overlaps if the extension has fewer than eight samples.
 #[inline]
 pub(crate) fn read_column<T: ReconSample>(samples: &[T], stride: usize, out: &mut [T]) {
     #[inline]
     fn gather<T: Copy, const N: usize>(samples: &[T], stride: usize, out: &mut [T]) {
+        assert!(stride <= usize::MAX / N);
+        let last = (N - 1) * stride;
         let load = |i: usize| {
+            let group = &samples[i * stride..][..=last];
             splot_core::simd::lanes_from_fn(
                 #[inline(always)]
-                |j| samples[(i + j) * stride],
+                |j| group[j * stride],
             )
         };
         for (i, word) in out.as_chunks_mut::<N>().0.iter_mut().enumerate() {
@@ -140,7 +143,8 @@ pub(crate) fn source_intra<T: ReconSample>(
 }
 
 /// Each lane sums at most 64 absolute differences per strip. At 10 bits
-/// this is at most 65,472. Widen before accumulating the next strip.
+/// this is at most 65,472. With 32 rows or fewer, or more than one
+/// row per pack, the partial sums fit in signed words for a pairwise add.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
 pub(super) fn mode_sads<S: Simd, T: ReconSample>(
@@ -167,8 +171,12 @@ pub(super) fn mode_sads<S: Simd, T: ReconSample>(
             },
         );
         for (dst, sums) in full.iter_mut().zip(partial) {
-            let (lo, hi) = sums.widen();
-            *dst += lo + hi;
+            if left.len() <= 32 || a.len() < 16 {
+                *dst += sums.cast_signed().pairwise_widening_add().cast_unsigned();
+            } else {
+                let (lo, hi) = sums.widen();
+                *dst += lo + hi;
+            }
         }
     }
     full.map(u32x8::reduce_sum)

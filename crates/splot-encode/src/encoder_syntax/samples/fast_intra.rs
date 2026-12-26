@@ -137,7 +137,8 @@ impl<T: ReconSample> Edges<T> {
         above[..top].copy_from_slice(&border[..top]);
         above[top..=w + h].fill(border[top - 1]);
         let bottom = h + block.below_left;
-        crate::kernels::read_column(border, stride, &mut left[..=bottom]);
+        left[0] = above[0];
+        crate::kernels::read_column(&border[stride..], stride, &mut left[1..=bottom]);
         let last = left[bottom];
         left[bottom + 1..=w + h].fill(last);
         Ok(Self {
