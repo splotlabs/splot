@@ -1945,7 +1945,8 @@ impl SourceResidualCoder<'_> {
             self.forward(v, syntax, false, [residual, v_coeffs], &mut v_made)?;
         u_coeffs.truncate(u_forward.coeff_width() * u_forward.coeff_height());
         v_coeffs.truncate(v_forward.coeff_width() * v_forward.coeff_height());
-        let [uu, vv, uv] = kernels().cctx_stats(u_coeffs, v_coeffs);
+        let backend = syntax.samples.backend();
+        let [uu, vv, uv] = kernels().cctx_stats(backend, u_coeffs, v_coeffs);
         let energy = |[c, s]: [i32; 2]| {
             let (c, s) = (i128::from(c), i128::from(s));
             s * s * i128::from(uu) + c * c * i128::from(vv) - 2 * c * s * i128::from(uv)
@@ -1969,7 +1970,7 @@ impl SourceResidualCoder<'_> {
                 u_coeffs.clone_from(plain_u);
                 v_coeffs.clone_from(plain_v);
             }
-            kernels().cctx_rotate(u_coeffs, v_coeffs, CCTX_MTX[index]);
+            kernels().cctx_rotate(backend, u_coeffs, v_coeffs, CCTX_MTX[index]);
             let cctx =
                 u8::try_from(index + 1).map_err(|_| TileWriterError::Unsupported("CCTX type"))?;
             let coded = TransformBlock { cctx, ..*u };

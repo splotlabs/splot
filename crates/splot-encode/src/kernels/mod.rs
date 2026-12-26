@@ -863,11 +863,17 @@ define_encoder_kernels! {
         => (compound::diff_mask_scalar, compound::diff_mask_simd);
 
     /// `[Σ u², Σ v², Σ u·v]` of U and V coefficients ([`cctx::stats_simd`]).
-    fn cctx_stats(u: &[i32], v: &[i32]) -> [i64; 3] => (cctx::stats_scalar, cctx::stats_simd);
+    fn cctx_stats(backend: splot_core::simd::SimdBackend, u: &[i32], v: &[i32]) -> [i64; 3]
+        => (cctx::stats_scalar, cctx::stats_simd);
 
     /// The forward cross-chroma rotation `[cos, sin]` of U and V
     /// coefficients in place ([`cctx::rotate_simd`]).
-    fn cctx_rotate(u: &mut [i32], v: &mut [i32], rotation: [i32; 2])
+    fn cctx_rotate(
+        backend: splot_core::simd::SimdBackend,
+        u: &mut [i32],
+        v: &mut [i32],
+        rotation: [i32; 2],
+    )
         => (cctx::rotate_scalar, cctx::rotate_simd);
 
     /// The index of the color of `colors`, ascending and at most 8, nearest

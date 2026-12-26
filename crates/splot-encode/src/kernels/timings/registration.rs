@@ -650,6 +650,7 @@ fn diff_masks<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T]) {
 }
 
 fn cctx_cases(depth: BitDepth, coefficients: &[i32], reverse: &[i32]) {
+    let backend = crate::test_simd_backend();
     for (name, len) in [
         ("cctx_stats", 256),
         ("cctx_stats/64", 64),
@@ -730,7 +731,7 @@ fn cctx_cases(depth: BitDepth, coefficients: &[i32], reverse: &[i32]) {
         pair!(workload, "encoder-cctx-rotate", initial, |kernel, dst| {
             restore(dst);
             let [a, b] = dst;
-            kernel.cctx_rotate(&mut a[..len], &mut b[..len], [181, 181]);
+            kernel.cctx_rotate(backend, &mut a[..len], &mut b[..len], [181, 181]);
         });
         workload.restore_control(
             "restore-cctx-inputs",
@@ -745,6 +746,7 @@ fn cctx_cases(depth: BitDepth, coefficients: &[i32], reverse: &[i32]) {
 
 fn cctx_stat(depth: BitDepth, name: &str, u: &[i32], v: &[i32], pattern: &str) {
     let len = u.len().min(v.len());
+    let backend = crate::test_simd_backend();
     let production = cctx::stats_products(encoder_level(), len);
     let case = Workload::new(
         depth,
@@ -753,12 +755,12 @@ fn cctx_stat(depth: BitDepth, name: &str, u: &[i32], v: &[i32], pattern: &str) {
         format_args!(r#""coefficients":{len},"sample_bytes":4,"pattern":"{pattern}""#),
         || fingerprint(u.iter().chain(v).flat_map(|x| x.to_le_bytes())),
     );
-    let scalar = |(): &mut ()| ScalarKernels.cctx_stats(u, v);
+    let scalar = |(): &mut ()| ScalarKernels.cctx_stats(backend, u, v);
     case.pair(
         cctx_id(production, len).production(),
         || (),
         scalar,
-        |()| kernels().cctx_stats(black_box(u), black_box(v)),
+        |()| kernels().cctx_stats(backend, black_box(u), black_box(v)),
     );
     dispatch!(Level::baseline(), token => case.variant("generic",
         Implementation::new("encoder-cctx-stats-generic", KernelSource::generic(build_backend())).bound(build_backend()), || (),
