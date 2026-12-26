@@ -259,8 +259,7 @@ impl IntraFrameCoder {
                     );
                     (bits != 8).then_some(bits)
                 },
-                explicit_ref_frame_map: preset.explicit_refs > 0
-                    || crate::encoder::overlaps(config, preset, false),
+                explicit_ref_frame_map: !config.single_picture,
                 seq_tiles: match config.tiles {
                     TileLayout::Auto | TileLayout::Uniform { .. } if preset.seq_tile_info > 0 => {
                         let size = (config.width, config.height);
@@ -672,7 +671,7 @@ mod fork;
 impl IntraFrameCoder {
     /// Whether the coded blocks of a frame decide on the tools of later ones.
     pub(crate) const fn gates_warp(&self) -> bool {
-        self.preset.warp > 1
+        self.preset.warp > 2
     }
 
     /// Rebuilds the sequence with `tools`; call it before the first frame.
@@ -728,8 +727,7 @@ impl IntraFrameCoder {
         plan: &GopFrame,
         source: &SourceFrame,
     ) -> (usize, usize, usize) {
-        let intra = plan.frame_type == FrameType::Key || plan.intra_only;
-        let sb_size = self.sequence.frame_sb_size(intra);
+        let sb_size = self.sequence.frame_sb_size(plan.is_intra());
         let sb = 4 * splot_core::tile::num_4x4_blocks_wide(sb_size) as usize;
         let size = source.plane_sizes()[0];
         (size.width().div_ceil(sb), size.height().div_ceil(sb), sb)
@@ -776,7 +774,7 @@ impl IntraFrameCoder {
     pub(crate) const fn preset_context(&self, plan: &GopFrame, qindex: u32) -> PresetContext {
         PresetContext {
             resolution: ResolutionClass::of(self.params.width, self.params.height),
-            frame: FrameKind::of(plan.frame_type, plan.layer, plan.refresh_frame_flags),
+            frame: FrameKind::of(plan.is_intra(), plan.layer, plan.refresh_frame_flags),
             coeff: CoeffLevel::of(qindex),
         }
     }
@@ -802,7 +800,7 @@ impl IntraFrameCoder {
         }
         let single = self.params.tools.single_picture;
         tools.0.allow_tcq = self.preset.tcq.at(context) && !single;
-        if plan.frame_type == FrameType::Inter && !plan.intra_only {
+        if !plan.is_intra() {
             tools.0.allow_intrabc = self.preset.intrabc_inter;
         }
         let ids = (1u32 << self.preset.long_term_id_bits) - 1;
@@ -827,10 +825,7 @@ impl IntraFrameCoder {
         {
             tools.2.7 = self.global_motion;
         }
-        if plan.frame_type == FrameType::Inter
-            && !plan.intra_only
-            && tools.0.frame_size.is_none()
-            && !self.window.global_models.is_empty()
+        if !plan.is_intra() && tools.0.frame_size.is_none() && !self.window.global_models.is_empty()
         {
             let probe = plan.header(
                 &self.sequence,
@@ -848,11 +843,11 @@ impl IntraFrameCoder {
                 max_size,
             );
         }
-        tools.2.6 &= if self.preset.warp > 1 {
-            self.past.warp_gate.allows(plan.layer)
-        } else {
-            self.preset.global_motion == 0
-                || crate::global_motion::turns(&self.window.global_models, plan.display_index)
+        let turns = crate::global_motion::turns(&self.window.global_models, plan.display_index);
+        tools.2.6 &= match self.preset.warp {
+            0..=1 => turns,
+            2 => true,
+            _ => self.past.warp_gate.allows(plan.layer),
         };
         tools.0.delta_q_res = (!sb_quant.is_empty()).then_some(self.preset.delta_q_res);
         let segments = if self.preset.segmentation > 0 {
@@ -1014,7 +1009,7 @@ impl IntraFrameCoder {
             }
             _ => Vec::new(),
         };
-        let motion = MotionSearch::new_cached(
+        let mut motion = MotionSearch::new_cached(
             first.syntax(),
             &padded,
             (&self.preset, context),
@@ -1023,6 +1018,9 @@ impl IntraFrameCoder {
             Some(&state.references),
         )
         .map_err(coding("motion search"))?;
+        if let Some(motion) = motion.as_mut().filter(|_| self.preset.warp == 2 && !turns) {
+            motion.warp_bits = crate::warp::STEADY_BITS;
+        }
         let fast_md_level = self.preset.fast_md.at(context);
         let inter_ibc = core
             .inter
@@ -1283,13 +1281,11 @@ impl IntraFrameCoder {
                 .then(|| (Arc::new(source.clone()), qindex)),
             intra_cells,
             trace: trace.map(crate::trace::FrameCollector::finish),
-            warp: (plan.frame_type == crate::rate_control::FrameType::Inter).then_some(
-                crate::warp::WarpUse {
-                    layer: plan.layer,
-                    enabled: tools.2.6,
-                    leaves: warp_leaves,
-                },
-            ),
+            warp: (!plan.is_intra()).then_some(crate::warp::WarpUse {
+                layer: plan.layer,
+                enabled: tools.2.6,
+                leaves: warp_leaves,
+            }),
             #[cfg(test)]
             global_leaves,
         };

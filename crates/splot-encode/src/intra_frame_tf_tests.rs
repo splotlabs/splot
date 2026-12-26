@@ -307,12 +307,11 @@ fn cut_frame(config: &Config, index: u32, variant: u32) -> SourceFrame {
 }
 
 /// A key frame before a scene cut reads no frame of the next scene: with
-/// either scene after the cut it codes the same filtered source. Mini-GOPs
-/// of 2 let a cut 3 frames after the key frame make a key frame.
+/// either scene after the cut it codes the same filtered source.
 #[test]
 fn key_frames_do_not_read_across_a_scene_cut() {
     let config = config(96, 64, BitDepth::Eight, 9, 200);
-    let sets = [("tf_frames", "4,0,0,0"), ("mini_gop_size", "2")];
+    let sets = [("tf_frames", "4,0,0,0")];
     let streams: Vec<Stream> = [1, 2]
         .map(|variant| {
             tf_stream_of(config.clone(), &sets, (1, 9), false, &|c, i| {

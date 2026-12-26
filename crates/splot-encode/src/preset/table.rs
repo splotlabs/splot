@@ -113,10 +113,10 @@ preset_table! {
                                [false,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true]]),
         "Threshold for ending the partition search after testing an unsplit block. Zero disables this check."
         none_breakout:         frames([
-                               [    1,     1,     1,     1,     1,     1,     1,     4,     4,     4,     4],
-                               [    1,     1,     1,     1,     1,     1,     1,     4,     4,     4,     4],
-                               [    1,     1,     1,     1,     1,     1,     1,     4,     4,     4,     4],
-                               [    1,     1,     1,     1,     1,     1,     1,     4,     4,     4,     4]]),
+                               [    1,     1,     1,     1,     4,     4,     4,     4,     4,     4,     4],
+                               [    1,     1,     1,     1,     4,     4,     4,     4,     4,     4,     4],
+                               [    1,     1,     1,     1,     4,     4,     4,     4,     4,     4,     4],
+                               [    1,     1,     1,     1,     4,     4,     4,     4,     4,     4,     4]]),
         "Largest unsplit block with no coefficients that can end the search, as a base-2 logarithm of luma area."
         breakout_area:         frames([
                                [  255,   255,   255,   255,   255,   255,   255,   255,   255,   255,   255],
@@ -152,7 +152,7 @@ preset_table! {
         "Extra bits to charge each square block in the first partition pass."
         pd0_leaf_bits:         [    8,     8,     8,     8,     8,     8,     8,     8,     8,     8,     8],
         "Open-loop adaptive partition depth floor for uniform low-SAD squares during the first pass. Zero disables this check." [0, 32]
-        hme_depth_floor:       frames([[    0,     0,     0,     0,     0,     0,     0,     8,     8,     8,     8]; 4]),
+        hme_depth_floor:       frames([[    0,     0,     0,     0,     8,     8,     8,     8,     8,     8,     8]; 4]),
         "Fast partition search level per frame kind (0 off, 1 intra variance PD0, 2 quadtree with merged quadrants, 3 quadtree only, 4 direct open-loop quadtree)." [0, 4]
         fast_partition:        frames_high([
                                [    0,     1,     0,     1,     1,     1,     1,     2,     3,     4,     4],
@@ -292,7 +292,7 @@ preset_table! {
         me_seeds:              [    4,     4,     4,     4,     4,     4,     4,     4,     4,     4,     4],
         "Skip compound search, and TIP in the single pass, below this mean open-loop SAD per sample, in sixteenths. Zero disables this check."
         compound_skip_sad:     [   16,    16,    16,    24,    24,    24,    24,    24,    24,    24,    24],
-        "Prune inter references whose coarse open-loop SAD exceeds the best by more than this margin, in sixteenths. Zero disables this check."
+        "Prune inter references whose SAD exceeds the best by more than this margin, in sixteenths. Zero disables this check, but the staged search then uses 6."
         hme_ref_prune:         [    0,     0,     0,     0,     0,     0,     0,     0,     0,     2,     2],
         "Extra reference candidates within this cost margin, in sixteenths, receive a NEWMV trial. Use 255 to search all references."
         newmv_ref_margin:      frames([
@@ -405,8 +405,8 @@ preset_table! {
         refinemv:              [ true,  true,  true,  true,  true,  true,  true,  true,  true, false, false],
         "Refine TIP motion vectors. Requires opfl or refinemv."
         tip_refinemv:          [ true,  true,  true,  true,  true,  true,  true,  true,  true, false, false],
-        "Warped motion search level. Zero disables warp." [0, 3]
-        warp:                  [    2,     1,     1,     1,     1,     1,     1,     1,     0,     0,     0],
+        "Warped motion search level. Zero disables warp. Level 1 requires global_motion." [0, 4]
+        warp:                  [    3,     2,     2,     2,     2,     2,     2,     1,     0,     0,     0],
         "Global motion search level. Zero disables global motion search." [0, 2]
         global_motion:         [    2,     1,     1,     1,     1,     1,     1,     1,     0,     0,     0],
         "Predict global motion parameters from reference frames. Requires global_motion."
@@ -533,8 +533,8 @@ preset_table! {
         reference_layers:      [  255,     2,     2,     2,     2,     2,     2,     2,     2,     2,     2],
         "Block-level temporal model strength, in percent." [0, 200]
         tpl_delta_q:           [   60,    60,    60,    60,    60,    60,    60,    60,    60,    60,    60],
-        "Adaptive mini-GOP sizing, DPB multi-ref TPL, and pyramid QP level (0 off, 1 dynamic GOP + DPB TPL, 2 + pyramid QP)." [0, 2]
-        tpl_pyramid:           [    2,     2,     2,     2,     2,     2,     2,     2,     1,     1,     0],
+        "Adaptive mini-GOP sizing, and a temporal model that searches every reference of the decoded picture buffer."
+        tpl_pyramid:           [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true, false],
         "Strength of variance-based adaptive quantization, in percent." [0, 200]
         ssim_aq:               [   10,    10,    10,    10,    10,    10,    10,     0,     0,     0,     0],
         "Enable segmentation (1: 4-seg ALT_Q; 2: ext seg, SKIP/GLOBALMV, temporal, per-seg QM). Lossless requires 0." [0, 2]

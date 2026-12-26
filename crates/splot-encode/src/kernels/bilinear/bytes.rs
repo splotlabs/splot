@@ -5,7 +5,9 @@
 //! With AVX2, `vpmaddubsw` weighs two neighbours into one 16-bit lane, so the
 //! samples are never widened.
 
-use fearless_simd::{Simd, SimdBase, SimdIntWiden as _, SimdNarrow as _, u8x32, u16x16, u32x8};
+use fearless_simd::{
+    Simd, SimdBase, SimdIntWiden as _, SimdNarrow as _, SimdWiden as _, u8x32, u16x16, u32x8,
+};
 
 use super::super::BlockDims;
 use super::super::distortion::{byte_sad, bytes16x2, row_groups};
@@ -27,7 +29,8 @@ pub(super) fn average<S: Simd>(a: u8x32<S>, b: u8x32<S>) -> u8x32<S> {
         );
         return avg_epu8(t, a.into(), b.into()).simd_into(a.simd);
     }
-    (a | b) - ((a ^ b) >> 1)
+    let (lo, hi) = a.widening_add(b);
+    ((lo + 1) >> 1).relaxed_narrow((hi + 1) >> 1)
 }
 
 /// `(a + b + c + d + 2) >> 2`: the average of the averages of two pairs, less
@@ -97,12 +100,12 @@ fn blend<S: Simd, const TAPS: usize>(
         return round(t, lo.into(), hi.into(), scale.into()).simd_into(simd);
     }
     for (tap, weight) in taps.into_iter().zip(weights) {
-        let (l, h) = tap.widening_mul(u8x32::splat(simd, weight as u8));
-        lo += l;
-        hi += h;
+        let (l, h) = tap.widen();
+        lo += l * weight as u16;
+        hi += h * weight as u16;
     }
     let half = 1 << (shift - 1);
-    ((lo + half) >> shift).narrow((hi + half) >> shift)
+    ((lo + half) >> shift).relaxed_narrow((hi + half) >> shift)
 }
 
 /// Calls `visit` with the source bytes and the `blend` of the prediction

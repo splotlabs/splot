@@ -3,7 +3,7 @@
 
 //! Active-bit-depth range scans and edge sums shared by the sample kernels.
 
-use fearless_simd::{Bytes as _, Simd, SimdBase, u16x16};
+use fearless_simd::{Bytes as _, Simd, SimdBase, SimdMask as _, u16x16};
 use splot_core::simd::SimdBackend;
 
 use crate::{BitDepth, PlaneId, ReconError, ReconSample, Result};
@@ -26,9 +26,7 @@ impl<'a, T: ReconSample> CheckedRows<'a, T> {
                 for row in rows {
                     let key = (row.as_ptr(), row.len());
                     if prev != Some(key) {
-                        if samples_exceed_with(backend, row, max) && let Some((idx, s)) = row.iter().copied().enumerate().find(|&(_, s)| s.to_u16() > max) {
-                            return Err(ReconError::SampleOutOfRange { plane: PlaneId::Y, sample_index: offset + idx, value: s.to_u16(), max });
-                        }
+                        check_samples_with(backend, row, max, PlaneId::Y, |i| offset + i)?;
                         prev = Some(key);
                     }
                     offset += row.len();
@@ -50,16 +48,65 @@ impl<'a, T: ReconSample> CheckedRows<'a, T> {
 }
 
 #[inline]
-pub(crate) fn samples_exceed_with<T: ReconSample>(
+pub(crate) fn check_samples_with<T: ReconSample>(
     backend: SimdBackend,
     samples: &[T],
     max: u16,
-) -> bool {
-    max < T::MAX_VALUE
-        && T::u16_slice(samples).is_some_and(|s| u16_samples_exceed_with(backend, s, max))
+    plane: PlaneId,
+    index: impl FnOnce(usize) -> usize,
+) -> Result<()> {
+    if let Some((at, value)) = first_excess_with(backend, samples, max) {
+        return Err(ReconError::SampleOutOfRange {
+            plane,
+            sample_index: index(at),
+            value,
+            max,
+        });
+    }
+    Ok(())
 }
 #[inline]
-pub(crate) fn u16_samples_exceed_with(backend: SimdBackend, samples: &[u16], max: u16) -> bool {
+fn first_excess_with<T: ReconSample>(
+    backend: SimdBackend,
+    samples: &[T],
+    max: u16,
+) -> Option<(usize, u16)> {
+    if max >= T::MAX_VALUE {
+        return None;
+    }
+    if let [value] = samples {
+        let v = value.to_u16();
+        return (v > max).then_some((0, v));
+    }
+    if let Some(words) = T::u16_slice(samples)
+        && !u16_samples_exceed_with(backend, words, max)
+    {
+        return None;
+    }
+    locate_excess(backend, samples, max)
+}
+
+#[cold]
+fn locate_excess<T: ReconSample>(
+    backend: SimdBackend,
+    samples: &[T],
+    max: u16,
+) -> Option<(usize, u16)> {
+    splot_core::with_simd!(backend, simd => {
+        let (groups, tail) = samples.as_chunks::<16>();
+        let last = zero_padded_group(tail);
+        for (i, group) in groups.iter().chain([&last]).enumerate() {
+            let mask = T::lanes(simd, group).simd_gt(u16x16::splat(simd, max)).to_bitmask();
+            if mask != 0 {
+                let idx = i * 16 + mask.trailing_zeros() as usize;
+                return Some((idx, samples[idx].to_u16()));
+            }
+        }
+        None
+    })
+}
+#[inline]
+fn u16_samples_exceed_with(backend: SimdBackend, samples: &[u16], max: u16) -> bool {
     #[cfg(target_arch = "x86_64")]
     if samples.len() >= 32
         && let Some(v4) = backend.avx512_v4()
@@ -76,7 +123,7 @@ pub(crate) fn u16_peak_exceeds_v4(samples: &[u16], max: u16) -> bool {
     let Some(tail) = samples.last_chunk::<32>() else {
         return false;
     };
-    let (chunks, _) = samples.as_chunks::<32>();
+    let chunks = samples[..samples.len() - 1].as_chunks::<32>().0;
     let mut peak = crate::avx512_v4::load_u16x32(tail);
     for i in 0..chunks.len() {
         peak = _mm512_max_epu16(peak, crate::avx512_v4::load_u16x32(&chunks[i]));
@@ -90,7 +137,9 @@ fn u16_peak_exceeds<S: Simd>(simd: S, samples: &[u16], max: u16) -> bool {
         .last_chunk::<16>()
         .copied()
         .unwrap_or_else(|| overlapped(samples));
-    let (chunks, _) = samples.as_chunks::<16>();
+    let chunks = samples[..samples.len().saturating_sub(1)]
+        .as_chunks::<16>()
+        .0;
     let peak = chunks.iter().fold(u16x16::from_slice(simd, &tail), |p, c| {
         p.max(u16x16::from_slice(simd, c))
     });
@@ -562,20 +611,15 @@ mod tests {
             state ^= state << 17;
             state as u16
         };
-        let mut lengths: Vec<usize> = (0..=65).collect();
-        lengths.extend([
+        let lengths = (0usize..=65).chain([
             95, 96, 97, 127, 128, 129, 131, 383, 384, 385, 416, 449, 767, 768, 769, 833, 834,
         ]);
         for len in lengths {
             let cases = [
                 vec![0u16; len],
                 vec![u16::MAX; len],
-                (0..len)
-                    .map(|i| if i & 1 == 0 { 0 } else { u16::MAX })
-                    .collect(),
-                (0..len)
-                    .map(|i| if i & 1 == 0 { u16::MAX } else { 0 })
-                    .collect(),
+                [0, u16::MAX].into_iter().cycle().take(len).collect(),
+                [u16::MAX, 0].into_iter().cycle().take(len).collect(),
                 (0..len).map(|_| next_u16()).collect(),
             ];
             for wide in &cases {
@@ -599,15 +643,18 @@ mod tests {
                 }
             }
             for &backend in &backends {
+                let check = |v: &[u16]| {
+                    let want = v.iter().copied().enumerate().find(|&(_, x)| x > 1000);
+                    assert_eq!(first_excess_with(backend, v, 1000), want);
+                };
+                cases.iter().map(Vec::as_slice).for_each(check);
                 if len <= 65 || len == 129 {
+                    let mut v: Vec<_> = cases[4].iter().map(|&x| x % 1001).collect();
+                    check(&v);
                     for hot in 0..len {
-                        let mut samples: Vec<u16> = cases[4].iter().map(|&v| v % 1001).collect();
-                        assert!(!u16_samples_exceed_with(backend, &samples, 1000));
-                        samples[hot] = 1001;
-                        assert!(
-                            u16_samples_exceed_with(backend, &samples, 1000),
-                            "len {len} hot {hot} {backend:?}"
-                        );
+                        v[hot] = 1001;
+                        check(&v);
+                        v[hot] = cases[4][hot] % 1001;
                     }
                 }
             }

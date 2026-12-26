@@ -9,7 +9,7 @@
 //! threads of the pool code their waves while the encoder plans the next
 //! sections; the packets come out in order.
 //!
-//! One result crosses a key frame: the [`WarpGate`] of `warp = 2`. A section
+//! One result crosses a key frame: the [`WarpGate`] of `warp = 3`. A section
 //! codes from an estimate of it. Where the exact gate decides otherwise, the
 //! section codes again from that wave; every coded wave stays, because the
 //! gate can lead back to it.
@@ -101,7 +101,7 @@ struct CodedWave {
 impl PlannedWave {
     /// What `gate` decides for the frames of the wave.
     fn allowed(&self, gate: &WarpGate) -> Vec<bool> {
-        let inter = |frame: &&PlannedFrame| frame.plan.frame_type != FrameType::Key;
+        let inter = |frame: &&PlannedFrame| !frame.plan.is_intra();
         let frames = self.frames.iter().filter(inter);
         frames.map(|frame| gate.allows(frame.plan.layer)).collect()
     }

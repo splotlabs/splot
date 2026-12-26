@@ -25,9 +25,9 @@
 use splot_parallel::WorkerPool;
 
 use crate::frame::{SourceFrame, SourcePlanes};
-use crate::kernels::kernels;
-use crate::kernels::motion::{Motion, WAYS, half_row, luma_row, sad8x8};
+use crate::kernels::motion::{Grid, Motion, WAYS, half_row, luma_row, sad8x8};
 use crate::preset::PresetParams;
+use fearless_simd::Simd;
 use splot_recon::{PlaneSize, PlaneSlice, ReconSample};
 
 /// The side of a superblock, the unit of the search, in full samples.
@@ -143,12 +143,11 @@ impl<T: ReconSample> Plane<T> {
         PlaneSlice::from_strided(samples, self.stride, self.width, self.height).ok()
     }
 
-    /// The plane, with its padding, of `f` of each sample.
-    pub(crate) fn map(&self, f: impl Fn(T) -> T) -> Self {
-        Self {
-            samples: self.samples.iter().map(|&sample| f(sample)).collect(),
-            ..*self
-        }
+    /// The plane, including its padding, scaled by a Q12 brightness gain.
+    pub(crate) fn scaled(&self, gain: u32) -> Self {
+        let mut samples = vec![T::default(); self.samples.len()];
+        crate::kernels::scale_samples(&self.samples, &mut samples, gain);
+        Self { samples, ..*self }
     }
 
     /// The plane of the rounded 2×2 means, padded by `pad`.
@@ -321,16 +320,20 @@ pub(crate) fn search(
     let scale = distance.clamp(1, MAX_DISTANCE_SCALE) as i16;
     let coarse = ranges.coarse.saturating_mul(scale);
     let ranges = Ranges { coarse, ..ranges };
-    let starts = map_rows(pool, sb_rows, |sy| {
-        let start = |sx| quarter_motion((current.1, reference.1), (sx, sy), ranges);
-        (0..sb_cols).map(start).collect()
-    });
-    let rows: Vec<Vec<Tree>> = map_rows(pool, sb_rows, |sy| {
-        let tree = |(sx, &(near, _)): (usize, &Start)| {
-            let start = (near, confirmed_far(&starts, (sx, sy)));
-            search_superblock(current, reference, (sx, sy), start, ranges)
-        };
-        starts[sy].iter().enumerate().map(tree).collect()
+    let backend = crate::simd_backend();
+    let rows: Vec<Vec<Tree>> = crate::kernels::encode_simd!(backend, simd => {
+        let kernels = Grid { simd, backend };
+        let starts = map_rows(pool, sb_rows, |sy| {
+            let start = |sx| quarter_motion(kernels, (current.1, reference.1), (sx, sy), ranges);
+            (0..sb_cols).map(start).collect()
+        });
+        map_rows(pool, sb_rows, |sy| {
+            let tree = |(sx, &(near, _)): (usize, &Start)| {
+                let start = (near, confirmed_far(&starts, (sx, sy)));
+                search_superblock(kernels, current, reference, (sx, sy), start, ranges)
+            };
+            starts[sy].iter().enumerate().map(tree).collect()
+        })
     });
     let blocks = core::array::from_fn(|size| {
         let (side, cols) = (8 >> size, sb_cols << (3 - size));
@@ -362,23 +365,27 @@ fn map_rows<T: Send>(
 /// one that [`far_motion`] finds.
 type Start = (Motion, Option<Motion>);
 
-fn quarter_motion(planes: (&Pyramid, &Pyramid), (sx, sy): (usize, usize), ranges: Ranges) -> Start {
+fn quarter_motion<S: Simd>(
+    kernels: Grid<S>,
+    planes: (&Pyramid, &Pyramid),
+    (sx, sy): (usize, usize),
+    ranges: Ranges,
+) -> Start {
     let mut tree = [Motion::NONE; 85];
     let levels = (planes.0.level(2), planes.1.level(2));
     let origin = [sx, sy].map(|at| (at * SB / 4) as i32);
     for radius in [0, i32::from(ranges.coarse)] {
-        scan(
+        kernels.scan(
             levels,
             (origin[0], origin[1]),
             SB / 4,
-            [0, 0],
-            radius,
+            ([0, 0], radius),
             false,
             &mut tree,
         );
     }
     let near = tree[OFFSETS[1]];
-    (near, far_motion(planes, (sx, sy), near.sad))
+    (near, far_motion(kernels, planes, (sx, sy), near.sad))
 }
 
 /// The far motion of superblock `(sx, sy)` when a neighbour found nearly the
@@ -409,7 +416,8 @@ fn confirmed_far(starts: &[Vec<Start>], (sx, sy): (usize, usize)) -> Option<Moti
 /// zero vector. On the sixteenth level an 8x8 block covers the superblock and
 /// half of each neighbour: a smaller area finds more vectors that match by
 /// chance.
-fn far_motion(
+fn far_motion<S: Simd>(
+    kernels: Grid<S>,
     (current, reference): (&Pyramid, &Pyramid),
     (sx, sy): (usize, usize),
     near: u32,
@@ -422,12 +430,11 @@ fn far_motion(
         let origin = [sx, sy].map(|at| ((at * SB) >> level) as i32 - margin);
         let side = (SB >> level) + 2 * margin as usize;
         let mut tree = [Motion::NONE; 85];
-        scan(
+        kernels.scan(
             (current.level(level), reference.level(level)),
             (origin[0], origin[1]),
             side,
-            centre,
-            radius,
+            (centre, radius),
             true,
             &mut tree,
         );
@@ -446,7 +453,8 @@ fn doubled(motion: Motion) -> [i32; 2] {
 
 /// The search of superblock `(sx, sy)` on the half and the full level, from
 /// its near and far motion on the quarter level.
-fn search_superblock(
+fn search_superblock<S: Simd>(
+    kernels: Grid<S>,
     current: Levels<'_>,
     reference: Levels<'_>,
     (sx, sy): (usize, usize),
@@ -462,12 +470,11 @@ fn search_superblock(
         };
         let origin = (((sx * SB) >> level) as i32, ((sy * SB) >> level) as i32);
         for &(centre, radius) in windows {
-            scan(
+            kernels.scan(
                 planes,
                 origin,
                 SB >> level,
-                centre,
-                radius,
+                (centre, radius),
                 parts,
                 &mut tree,
             );
@@ -502,67 +509,71 @@ fn search_superblock(
     level(0, &windows[..if centre == [0, 0] { 2 } else { 3 }], true)
 }
 
-/// Scores the `side x side` block at `origin` at every vector within
-/// `radius` of `centre`, in rows of [`WAYS`] positions from the window's
-/// left edge, and keeps the best of the whole block, and of each sub-block
-/// with `parts`, in `tree`. It stops when the whole block matches, because no
-/// later vector is better.
-fn scan(
-    (current, reference): (&Plane, &Plane),
-    (x, y): (i32, i32),
-    side: usize,
-    centre: [i32; 2],
-    radius: i32,
-    parts: bool,
-    tree: &mut Tree,
-) {
-    let Some(source) = current.block(x, y, side, side) else {
-        return;
-    };
-    let kernels = kernels();
-    let grid = side / 8;
-    let mut sums = [[0; WAYS]; 85];
-    let groups = (2 * radius + WAYS as i32) / WAYS as i32;
-    let whole = OFFSETS[grid.ilog2() as usize];
-    for dy in -radius..=radius {
-        if tree[whole].sad == 0 {
+impl<S: Simd> Grid<S> {
+    /// Scores the `side x side` block at `origin` at every vector within
+    /// `radius` of `centre`, in rows of [`WAYS`] positions from the window's
+    /// left edge, and keeps the best of the whole block, and of each sub-block
+    /// with `parts`, in `tree`. It stops when the whole block matches, because no
+    /// later vector is better.
+    fn scan(
+        self,
+        (current, reference): (&Plane, &Plane),
+        (x, y): (i32, i32),
+        side: usize,
+        (centre, radius): ([i32; 2], i32),
+        parts: bool,
+        tree: &mut Tree,
+    ) {
+        let Some(source) = current.block(x, y, side, side) else {
             return;
-        }
-        for group in 0..groups {
-            let mv = [centre[0] - radius + group * WAYS as i32, centre[1] + dy];
-            let (Ok(mv_x), Ok(mv_y)) = (i16::try_from(mv[0]), i16::try_from(mv[1])) else {
-                continue;
-            };
-            let Some(candidate) = reference.block(x + mv[0], y + mv[1], side + WAYS - 1, side)
-            else {
-                continue;
-            };
-            let blocks = grid * grid;
-            kernels.sad8x8_x4(
-                (source, current.stride),
-                (candidate, reference.stride),
-                grid,
-                &mut sums[..blocks],
-            );
-            if parts {
-                kernels.keep_best(&sums[..blocks], [mv_x, mv_y], &mut tree[..blocks]);
-            }
-            let (mut size, mut cols) = (0, grid);
-            while cols > 1 {
-                let (lower, upper) = sums.split_at_mut(OFFSETS[size + 1]);
-                let blocks = (cols / 2) * (cols / 2);
-                kernels.sad_quads(
-                    &lower[OFFSETS[size]..][..cols * cols],
-                    cols,
-                    &mut upper[..blocks],
-                );
-                if parts || blocks == 1 {
-                    let best = &mut tree[OFFSETS[size + 1]..][..blocks];
-                    kernels.keep_best(&upper[..blocks], [mv_x, mv_y], best);
+        };
+        splot_core::in_scope!(self.simd, {
+            let grid = side / 8;
+            let mut sums = [[0; WAYS]; 85];
+            let groups = (2 * radius + WAYS as i32) / WAYS as i32;
+            let whole = OFFSETS[grid.ilog2() as usize];
+            for dy in -radius..=radius {
+                if tree[whole].sad == 0 {
+                    return;
                 }
-                (size, cols) = (size + 1, cols / 2);
+                for group in 0..groups {
+                    let mv = [centre[0] - radius + group * WAYS as i32, centre[1] + dy];
+                    let (Ok(mv_x), Ok(mv_y)) = (i16::try_from(mv[0]), i16::try_from(mv[1])) else {
+                        continue;
+                    };
+                    let Some(candidate) =
+                        reference.block(x + mv[0], y + mv[1], side + WAYS - 1, side)
+                    else {
+                        continue;
+                    };
+                    let blocks = grid * grid;
+                    self.sad8x8_x4(
+                        (source, current.stride),
+                        (candidate, reference.stride),
+                        grid,
+                        &mut sums[..blocks],
+                    );
+                    if parts {
+                        self.keep_best(&sums[..blocks], [mv_x, mv_y], &mut tree[..blocks]);
+                    }
+                    let (mut size, mut cols) = (0, grid);
+                    while cols > 1 {
+                        let (lower, upper) = sums.split_at_mut(OFFSETS[size + 1]);
+                        let blocks = (cols / 2) * (cols / 2);
+                        self.sad_quads(
+                            &lower[OFFSETS[size]..][..cols * cols],
+                            cols,
+                            &mut upper[..blocks],
+                        );
+                        if parts || blocks == 1 {
+                            let best = &mut tree[OFFSETS[size + 1]..][..blocks];
+                            self.keep_best(&upper[..blocks], [mv_x, mv_y], best);
+                        }
+                        (size, cols) = (size + 1, cols / 2);
+                    }
+                }
             }
-        }
+        });
     }
 }
 

@@ -257,7 +257,7 @@ fn fast_me_subpel_and_pyramid_search_paths() {
 
     assert_eq!(make_ms(0, 16, 3).max_pyramid_level(), 2);
     assert_eq!(make_ms(1, 16, 3).max_pyramid_level(), 0);
-    assert_eq!(make_ms(1, 24, 3).max_pyramid_level(), 2);
+    assert_eq!(make_ms(1, 24, 3).max_pyramid_level(), 0);
     assert_eq!(make_ms(2, 24, 3).max_pyramid_level(), 0);
     assert_eq!(make_ms(3, 24, 3).max_pyramid_level(), 0);
 

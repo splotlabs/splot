@@ -59,7 +59,7 @@ fn workspace_alloc_copy_freeze_and_validation() {
         w8.copy_rect_within_plane(y, rc(0, 0, 4, 4), rc(0, 0, 2, 2))
             .unwrap_err(),
         CurrentFrameWorkspace::<u8>::new(fi10, 0).unwrap_err(),
-        w10.write_rect_with(b, y, rc(0, 0, 2, 2), &[0, 0, 1024, 0], 2)
+        w10.write_rect_with(b, y, rc(2, 3, 2, 2), &[0, 0, 1024, 1025], 2)
             .unwrap_err(),
     ];
     assert!(matches!(
@@ -71,8 +71,8 @@ fn workspace_alloc_copy_freeze_and_validation() {
             ReconError::BufferLengthMismatch { .. },
             ReconError::InvalidBounds { .. },
             ReconError::SampleTypeUnsupportedBitDepth { .. },
-            ReconError::SampleOutOfRange { .. },
-        ]
+            ReconError::SampleOutOfRange { sample_index, value: 1024, .. },
+        ] if sample_index == 4 * w10.plane(y).unwrap().stride_samples() + 2
     ));
 }
 

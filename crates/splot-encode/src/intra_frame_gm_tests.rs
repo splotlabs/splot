@@ -310,20 +310,26 @@ fn estimated_stream_frames(
     }
 }
 
-/// `warp = 1` with `global_motion = 1` codes warp in no frame of a pan, and
-/// codes warp leaves in frames that zoom and turn.
+/// With `global_motion = 1`, `warp = 1` codes warp in no frame of a pan and
+/// `warp = 2` in each, for leaves with a residual. Both code warp leaves in
+/// frames that zoom and turn.
 #[test]
-fn warp_is_coded_only_where_the_content_turns() {
-    for warps in [false, true] {
-        let source = [parallax_pan_frame, super::warp::zooming_frame][usize::from(warps)];
+fn warp_follows_the_content() {
+    for (level, turns) in [("1", false), ("1", true), ("2", false), ("2", true)] {
+        let source = [parallax_pan_frame, super::warp::zooming_frame][usize::from(turns)];
         let case = (160, 96, 6, 120);
-        let stream = estimated_stream_frames(case, (1, false), 1, &[("warp", "1")], source);
+        let stream = estimated_stream_frames(case, (1, false), 1, &[("warp", level)], source);
         let frames = &stream.warp_frames;
-        assert!(!frames.is_empty(), "{warps}: no inter frame");
-        assert_eq!(frames.iter().any(|&(on, _)| on), warps, "{frames:?}");
-        assert_eq!(frames.iter().any(|&(_, n)| n > 0), warps, "{frames:?}");
+        let name = format!("warp {level}, turns {turns}: {frames:?}");
+        assert!(!frames.is_empty(), "{name}");
+        assert_eq!(
+            frames.iter().any(|&(on, _)| on),
+            turns || level == "2",
+            "{name}"
+        );
+        assert_eq!(frames.iter().any(|&(_, n)| n > 0), turns, "{name}");
         let expected: Vec<u8> = stream.recons.into_values().flatten().collect();
-        assert_same_samples(&decode(&stream.units), &expected, &format!("{warps}"));
+        assert_same_samples(&decode(&stream.units), &expected, &name);
     }
 }
 
@@ -348,8 +354,9 @@ fn the_encoder_estimates_and_codes_global_motion() {
 /// FNV-1a of the first `global_motion = 1` stream with rounded lookahead averages,
 /// the wedge ranking by cell sums, the TCQ multiplier, the key-frame filter,
 /// BAWP only where the brightness changes, superblock moves by quantization
-/// noise, a temporal filter that weighs neighbours by it, and leaf lambdas.
-const LEVEL_1_GOLDEN: u64 = 7_191_340_497_583_942_639;
+/// noise, a temporal filter that weighs neighbours by it, leaf lambdas, and
+/// layer offsets that follow the importance, and `explicit_ref_frame_map`.
+const LEVEL_1_GOLDEN: u64 = 6_670_960_109_802_503_566;
 
 pub(super) fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
@@ -449,7 +456,7 @@ fn global_motion_predict_changes_only_the_parameter_bits() {
 /// every other displayed frame identical and decoding to the encoder recon.
 #[test]
 fn global_motion_predict_can_keep_normal_frame_over_tip_output() {
-    let case = (160, 96, 6, 116);
+    let case = (160, 96, 6, 117);
     let plain = estimated_stream_frames(case, (2, false), 1, &[], super::warp::zooming_frame);
     let predict = estimated_stream_frames(case, (2, true), 1, &[], super::warp::zooming_frame);
     assert_eq!(plain.counts, (7, 23, 0));
