@@ -979,31 +979,29 @@ pub(super) fn register_sad_row<T: ReconSample>(
     let scalar = |dst: &mut Vec<u32>| {
         ScalarKernels.sad_row(src, stride, pred, pred_stride, dims, &mut dst[..count]);
     };
-    let id = if dims == BlockDims::SQUARE_8 {
-        "encoder-sad-row-offsets"
-    } else if admitted && prefer_candidate_lanes::<T>(dims, count) {
-        LANES.1
+    let implementation = if dims == BlockDims::SQUARE_8 {
+        Implementation::offset_row(T::u8_slice(src).is_some(), count)
     } else {
-        BLOCKS.1
-    };
-    case.entry(
+        let id = if admitted && prefer_candidate_lanes::<T>(dims, count) {
+            LANES.1
+        } else {
+            BLOCKS.1
+        };
         Implementation::with_v4(
             id,
             dims.width() == 4 && count >= 16 && T::u16_slice(src).is_some(),
-        ),
-        &initial,
-        scalar,
-        |dst| {
-            kernels().sad_row(
-                black_box(src),
-                stride,
-                black_box(pred),
-                pred_stride,
-                dims,
-                &mut dst[..count],
-            );
-        },
-    );
+        )
+    };
+    case.entry(implementation, &initial, scalar, |dst| {
+        kernels().sad_row(
+            black_box(src),
+            stride,
+            black_box(pred),
+            pred_stride,
+            dims,
+            &mut dst[..count],
+        );
+    });
     if admitted {
         super::encode_simd!(token => {
             case.bound(LANES, &initial, |dst| sad_row_candidates(token, black_box(src), stride, black_box(pred), pred_stride, dims, &mut dst[..count]), scalar);
