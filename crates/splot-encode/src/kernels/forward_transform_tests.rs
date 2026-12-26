@@ -280,7 +280,12 @@ fn residuals_below_the_empty_energy_have_no_level() {
                         )
                         .unwrap();
                     SimdKernels
-                        .quantize_levels(&quantizer, &coeffs, &mut levels)
+                        .quantize_levels(
+                            crate::test_simd_backend(),
+                            &quantizer,
+                            &coeffs,
+                            &mut levels,
+                        )
                         .unwrap()
                 };
                 let limit = f64::from(Quantizer::empty_energy(q2, dq_denom, 84));

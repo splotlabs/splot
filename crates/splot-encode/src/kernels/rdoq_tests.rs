@@ -83,7 +83,7 @@ fn run(
     let mut levels = vec![0; coeffs.len()];
     let mut dequant = vec![0; coeffs.len()];
     let (eob, rate) = rdoq(
-        k,
+        (k, crate::test_simd_backend()),
         b,
         coeffs,
         &mut ApproxCoeffRates,
@@ -103,7 +103,13 @@ fn quantize(b: &RdoqBlock<'_>, rounding_q8: u32, coeffs: &[i32]) -> (Vec<i32>, V
     let mut levels = vec![0; coeffs.len()];
     let mut dequant = vec![0; coeffs.len()];
     SimdKernels
-        .quantize(&q, coeffs, &mut levels, &mut dequant)
+        .quantize(
+            crate::test_simd_backend(),
+            &q,
+            coeffs,
+            &mut levels,
+            &mut dequant,
+        )
         .unwrap();
     (levels, dequant)
 }
@@ -266,7 +272,7 @@ fn facade_rows_back_the_rate_model() {
             .collect();
         let (mut levels, mut dequant) = (vec![0; coeffs.len()], vec![0; coeffs.len()]);
         let eob = rdoq(
-            &SimdKernels,
+            (&SimdKernels, crate::test_simd_backend()),
             &b,
             &coeffs,
             &mut rates,
@@ -303,7 +309,7 @@ proptest! {
         let mut checked = CheckedRates { block: b, scan };
         let mut levels2 = vec![0; scan_len];
         let mut dequant2 = vec![0; scan_len];
-        rdoq(&SimdKernels, &b, &coeffs, &mut checked, lambda, &mut levels2, &mut dequant2).unwrap();
+        rdoq((&SimdKernels, crate::test_simd_backend()), &b, &coeffs, &mut checked, lambda, &mut levels2, &mut dequant2).unwrap();
     }
 
     #[test]
@@ -428,7 +434,7 @@ fn rejects_invalid_blocks() {
         b.log2_width = width;
         assert!(
             rdoq(
-                &SimdKernels,
+                (&SimdKernels, crate::test_simd_backend()),
                 &b,
                 &[0; 16][..n],
                 &mut ApproxCoeffRates,
