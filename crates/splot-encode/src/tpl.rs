@@ -248,8 +248,7 @@ fn propagate(
 ) -> Vec<TplFrame> {
     let (cols, rows) = lookahead.grid();
     let blocks = cols * rows;
-    let (covered, satd) = lookahead.full_units;
-    let floor = covered * u64::from(MIN_BLOCK_COMPLEXITY);
+    let floor = u64::from(MIN_BLOCK_COMPLEXITY);
     let mut received = vec![vec![Received::default(); blocks]; plan.len()];
     let mut complexity = vec![0u64; plan.len()];
     let mut block_importance = vec![Vec::new(); plan.len()];
@@ -273,12 +272,10 @@ fn propagate(
                 }),
             );
             let best_cost = first.map_or(cost, |(_, block)| block.cost);
-            complexity[slot] += (u64::from(best_cost) * satd).max(floor);
+            complexity[slot] += u64::from(best_cost).max(floor);
             let own = received[slot][index];
-            let coded_error = first.map_or_else(
-                || satd_error(u64::from(cost) * satd / covered),
-                |(_, block)| block.error,
-            );
+            let coded_error =
+                first.map_or_else(|| satd_error(u64::from(cost)), |(_, block)| block.error);
             block_importance[slot].push(BlockLog {
                 log2: log2_ratio((ONE + own.noise) >> 8),
                 weight: coded_weight(coded_error, options.noise),

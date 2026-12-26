@@ -1252,13 +1252,8 @@ fn intra_tile<S: Simd, T: ReconSample, const N: usize>(
 }
 
 #[inline]
-pub(crate) fn intra_costs8x8(
-    src: (&[u8], usize),
-    above: [u8; 8],
-    left: [u8; 8],
-    fast: bool,
-) -> [u32; 3] {
-    super::encode_simd!(simd => intra_tile(simd, src, &above, &left, None, fast))
+pub(crate) fn intra_costs8x8(src: (&[u8], usize), above: [u8; 8], left: [u8; 8]) -> [u32; 3] {
+    super::encode_simd!(simd => intra_tile(simd, src, &above, &left, None, false))
 }
 
 /// Costs in IntraMode order for a complete block with one DC value across all tiles.
