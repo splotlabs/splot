@@ -841,7 +841,7 @@ pub struct PresetParams {
     /// other frames for leaves with a residual, at `3..=4` by layer gate. Each
     /// leaf trials one model beating its `NEWMV`, two from `3`; `4` adds
     /// multi-step and high-precision `DELTAWARP` (§ 5.20.7.7). `3` at p0, `2`
-    /// at p1-p5, `1` at p6-p7, `0` from p8.
+    /// at p1-p6, `1` at p7, `0` from p8.
     pub warp: u8,
     /// Global motion (`enable_global_motion`), `0..=2`: inter frames code
     /// `use_global_motion` with the models the lookahead estimates; `2`

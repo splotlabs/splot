@@ -45,9 +45,10 @@ const REFINE_MAX_PERCENT: u64 = 96;
 const WARP_LAYERS: usize = 4;
 
 /// The warp predictions of `leaf` from list reference `ref_frame` whose luma
-/// SATD plus rate beats `beat`, the cost of the leaf's translational `NEWMV`
-/// at `found`, each with that cost, cheapest first and at most one, or two from
-/// level 3; level 4 adds multi-step and high-precision `DELTAWARP` (§ 5.20.7.7).
+/// SATD plus rate beats `beat`, the least cost of the leaf's other predictions,
+/// each with its cost, cheapest first. They start at `found`, the leaf's
+/// translational vector, and are at most one, or two from level 3; level 4 adds
+/// multi-step and high-precision `DELTAWARP` (§ 5.20.7.7).
 pub(crate) fn search(
     syntax: &mut IntraTileSyntax,
     motion: &MotionSearch,
@@ -83,14 +84,15 @@ pub(crate) fn search(
         interintra: None,
     };
     for warp_idx in 0..WARP_CANDIDATES {
-        scorer.score(WarpModes { warp_idx, ..base })?;
+        scorer.score(WarpModes { warp_idx, ..base }, beat)?;
     }
     for warp_idx in 0..2 {
-        scorer.score(WarpModes {
+        let modes = WarpModes {
             warp_idx,
             mv: Some(found),
             ..base
-        })?;
+        };
+        scorer.score(modes, beat)?;
     }
     if options.newmv {
         let zero = WarpModel::Delta {
@@ -104,12 +106,13 @@ pub(crate) fn search(
             options.extend.then_some((WarpModel::Extend, 0)),
         ];
         for (model, warp_idx) in newmv.into_iter().flatten() {
-            scorer.score(WarpModes {
+            let modes = WarpModes {
                 model,
                 warp_idx,
                 mv: Some(found),
                 ..base
-            })?;
+            };
+            scorer.score(modes, beat)?;
         }
         let bar = beat.saturating_mul(REFINE_MAX_PERCENT) / 100;
         if scorer.scored.iter().any(|&(cost, _)| cost <= bar) {
@@ -148,10 +151,10 @@ struct Scorer<'a, 'b> {
 
 impl Scorer<'_, '_> {
     /// Scores `modes`, its vector snapped to its lattice, by luma SATD plus
-    /// the rate of its mode, difference and warp syntax; `None` where the
-    /// leaf cannot code it.
-    fn score(&mut self, mut modes: WarpModes) -> Result<Option<u64>> {
-        match self.try_score(&mut modes) {
+    /// the rate of its mode, difference and warp syntax, or `u64::MAX` when the
+    /// SATD alone reaches `bar`; `None` where the leaf cannot code it.
+    fn score(&mut self, mut modes: WarpModes, bar: u64) -> Result<Option<u64>> {
+        match self.try_score(&mut modes, bar) {
             Ok(cost) => {
                 self.scored.push((cost, modes));
                 Ok(Some(cost))
@@ -164,6 +167,7 @@ impl Scorer<'_, '_> {
     fn try_score(
         &mut self,
         modes: &mut WarpModes,
+        bar: u64,
     ) -> core::result::Result<u64, EncoderSyntaxError> {
         let base = match modes.mv {
             Some(target) => {
@@ -183,16 +187,21 @@ impl Scorer<'_, '_> {
             }
             None => MotionVector::default(),
         };
-        let mut sink = RateSink::adapting();
-        let warp = self
-            .syntax
-            .warp_trial(self.leaf, (*modes, base), &mut sink)?;
+        let (motion, warp) = self.syntax.warp_trial(self.leaf, (*modes, base))?;
         let model = warp.model();
-        if let Some(&(_, satd)) = self.predictions.iter().find(|(seen, _)| *seen == model) {
-            return Ok(satd + self.motion.bits_cost(sink.bits));
+        let satd = match self.predictions.iter().find(|(seen, _)| *seen == model) {
+            Some(&(_, satd)) => satd,
+            None => {
+                let satd = self.syntax.warp_satd(self.leaf, &warp)?;
+                self.predictions.push((model, satd));
+                satd
+            }
+        };
+        if satd >= bar {
+            return Ok(u64::MAX);
         }
-        let satd = self.syntax.warp_satd(self.leaf, &warp)?;
-        self.predictions.push((model, satd));
+        let mut sink = RateSink::adapting();
+        self.syntax.price_warp(self.leaf, motion, &mut sink)?;
         Ok(satd + self.motion.bits_cost(sink.bits))
     }
 
@@ -202,7 +211,7 @@ impl Scorer<'_, '_> {
         let Some(&(mut best, mut modes)) = self
             .scored
             .iter()
-            .filter(|(_, modes)| modes.model != WarpModel::Candidate)
+            .filter(|&&(cost, modes)| cost < u64::MAX && modes.model != WarpModel::Candidate)
             .min_by_key(|&&(cost, _)| cost)
         else {
             return Ok(());
@@ -233,7 +242,7 @@ impl Scorer<'_, '_> {
                 if self.scored.iter().any(|&(_, seen)| seen == candidate) {
                     continue;
                 }
-                if let Some(cost) = self.score(candidate)?
+                if let Some(cost) = self.score(candidate, best)?
                     && cost < best
                 {
                     (best, improved) = (cost, Some(candidate));
@@ -256,7 +265,9 @@ impl Scorer<'_, '_> {
         let Some(&(mut best, mut modes)) = self
             .scored
             .iter()
-            .filter(|(_, modes)| matches!(modes.model, WarpModel::Delta { .. }))
+            .filter(|&&(cost, modes)| {
+                cost < u64::MAX && matches!(modes.model, WarpModel::Delta { .. })
+            })
             .min_by_key(|&&(cost, _)| cost)
         else {
             return Ok(());
@@ -329,7 +340,7 @@ impl Scorer<'_, '_> {
                 if self.scored.iter().any(|&(_, seen)| seen == candidate) {
                     continue;
                 }
-                if let Some(cost) = self.score(candidate)?
+                if let Some(cost) = self.score(candidate, *best)?
                     && cost < *best
                 {
                     (*best, improved) = (cost, Some(candidate));
