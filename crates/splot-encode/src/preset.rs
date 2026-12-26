@@ -145,9 +145,10 @@ pub struct PresetParams {
     /// block with its largest transform (`TX_MODE_LARGEST`). At p8 on key
     /// frames only, off from p9.
     pub tx_partition_search: Levels<bool>,
-    /// Full-pel motion search radius in luma samples. The search clamps it
-    /// to 32 samples at its coarsest (quarter) level, so values from 128 up
-    /// search alike.
+    /// Full-pel motion search radius in luma samples. The pyramid search
+    /// clamps it to 32 samples at its coarsest (quarter) level, so values from
+    /// 128 up search alike; the search from the seeds takes at most 8 steps
+    /// of 2 samples.
     pub motion_range: Levels<u16>,
     /// Open-loop motion estimation of the lookahead: the radius of the
     /// quarter-resolution search against the adjacent frame, in quarter
@@ -174,10 +175,12 @@ pub struct PresetParams {
     /// single pass such a leaf skips the TIP candidates too. `0` is off.
     /// 16 at p0-p2 and 24 at p3-p10; with screen tools 16 up to p4.
     pub compound_skip_sad: u8,
-    /// Open-loop HME and coarse-pyramid reference pruning margin, in 1/16:
-    /// references whose coarse SAD exceeds `best_sad + (best_sad * margin) / 16`
-    /// skip inter search and compound pairs, while always keeping the best past
-    /// and best future references when available. `0` is off.
+    /// Reference pruning margin, in 1/16: references whose least SAD at their
+    /// lookahead, global and stack vectors exceeds
+    /// `best_sad + (best_sad * margin) / 16` skip inter search and compound
+    /// pairs, while always keeping the best past and best future references
+    /// when available. `0` is off, but the staged search then takes 6, or 4
+    /// from `fast_me` 2.
     pub hme_ref_prune: u8,
     /// `NEWMV` reference pruning, per frame kind: when a leaf has more than
     /// two references, only the two whose `GLOBALMV` and `NEARMV`
@@ -188,10 +191,10 @@ pub struct PresetParams {
     /// Sub-pel refinement depth: `0` full-pel, `1` half, `2` quarter, `3` eighth.
     pub subpel_depth: u8,
     /// Fast motion search level (`0..=3`), per frame kind: `0` keeps the full
-    /// pyramid and 8-neighbour sub-pel search; `1` omits half/quarter pyramids
-    /// when `motion_range <= 16` and uses 4-cardinal plus 1 winning diagonal
-    /// sub-pel refinement; `2` omits coarse pyramids unconditionally and runs
-    /// bounded 3-step small-diamond full-pel plus 4-cardinal half-pel search;
+    /// pyramid and 8-neighbour sub-pel search; `1` omits the half and quarter
+    /// pyramids, searches from the seeds and uses 4-cardinal plus 1 winning
+    /// diagonal sub-pel refinement; `2` runs a bounded 3-step small-diamond
+    /// full-pel plus 4-cardinal half-pel search;
     /// in the single pass from `fast_md` 2, `1` and `2` alike add the diagonals
     /// beside the winning direction;
     /// `3` runs a 1-step full-pel cross around the best seed and at most 2
