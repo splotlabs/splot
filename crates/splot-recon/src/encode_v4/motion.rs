@@ -570,8 +570,8 @@ pub(crate) fn sad8x8_x4_v4_impl(
     if cols < 4
         || out.is_empty()
         || !out.len().is_multiple_of(cols * 4)
-        || src_stride > usize::MAX / 8
-        || ref_stride > usize::MAX / 8
+        || src_stride > u32::MAX as usize
+        || ref_stride > u32::MAX as usize
     {
         return false;
     }
@@ -623,8 +623,8 @@ fn grid_sads<const GROUP: usize>(
     dst: &mut [u32],
 ) {
     use core::arch::x86_64::*;
-    let src = &src[(8 * y) * src_stride..(8 * y + 7) * src_stride + GROUP * 8];
-    let refs = &refs[(8 * y) * ref_stride..(8 * y + 7) * ref_stride + GROUP * 8 + 3];
+    let src = &src[(8 * y) * src_stride..][..7 * src_stride + GROUP * 8];
+    let refs = &refs[(8 * y) * ref_stride..][..7 * ref_stride + GROUP * 8 + 3];
     let order =
         crate::avx512_v4::load_i32x16(&[0, 16, 8, 24, 2, 18, 10, 26, 4, 20, 12, 28, 6, 22, 14, 30]);
     let mut sums = [_mm512_setzero_si512(); 4];

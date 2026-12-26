@@ -109,8 +109,9 @@ pub(super) fn sad8x8_x4_simd(
     }
     super::encode_simd!(simd => {
         let strides = (src_stride, ref_stride);
-        let (mut x, mut y) = (0, 0);
+        let (mut x, mut y) = (0usize, 0);
         while y < rows {
+            if cols >= 4 { x = x.min(cols - 4); }
             let at = (&src[8 * (y * src_stride + x)..], &refs[8 * (y * ref_stride + x)..]);
             let out = &mut out[y * cols + x..];
             if cols == 2 && y + 2 <= rows {
@@ -118,7 +119,7 @@ pub(super) fn sad8x8_x4_simd(
                     bytes16x2(simd, row, 8 * stride)
                 }));
                 y += 2;
-            } else if x + 4 <= cols {
+            } else if cols >= 4 {
                 out[..4].copy_from_slice(&four_blocks(simd, at, strides, (8, 32), #[inline(always)] |row, _| {
                     u8x32::load_array_ref(simd, &row.as_chunks().0[0])
                 }));
@@ -224,9 +225,10 @@ fn block_sads<S: Simd, T: ReconSample, const N: usize>(
     let src = window(src, ss, 8, 8);
     if let (Some(src), Some(refs)) = (T::u8_slice(src), T::u8_slice(refs)) {
         let source = [bytes8x4(simd, src, ss), bytes8x4(simd, &src[4 * ss..], ss)];
-        return offsets.map(
+        return splot_core::simd::lanes_from_fn(
             #[inline(always)]
-            |x| {
+            |i| {
+                let x = offsets[i];
                 let block = window(&refs[x..], rs, 8, 8);
                 let lower = bytes8x4(simd, &block[4 * rs..], rs);
                 byte_sad(
@@ -248,9 +250,10 @@ fn block_sads<S: Simd, T: ReconSample, const N: usize>(
         }
     };
     let source = rows(src, ss);
-    offsets.map(
+    splot_core::simd::lanes_from_fn(
         #[inline(always)]
-        |x| {
+        |i| {
+            let x = offsets[i];
             let mut sum = u32x8::splat(simd, 0);
             for (a, b) in source
                 .into_iter()
