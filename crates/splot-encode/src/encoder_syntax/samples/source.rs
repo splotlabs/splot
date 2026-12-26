@@ -64,28 +64,14 @@ impl<T: ReconSample> TileSamples<T> {
     pub(crate) fn luma_line_variances(&self, rect: LumaRect) -> Result<[u64; 2]> {
         let (luma, stride) = luma(self.source.as_deref(), rect)?;
         let (_, _, w, h) = rect;
-        let (mut rows, mut cols) = ([0u32; 64], [0u32; 64]);
-        for (sum, row) in rows[..h].iter_mut().zip(luma.chunks(stride)) {
-            for (col, &sample) in cols[..w].iter_mut().zip(row) {
-                *sum += u32::from(sample.to_u16());
-                *col += u32::from(sample.to_u16());
-            }
-        }
-        let total: u64 = rows.iter().copied().map(u64::from).sum();
-        Ok([&rows[..h], &cols[..w]].map(|sums| {
-            let squares: u64 = sums.iter().map(|&sum| u64::from(sum).pow(2)).sum();
-            (sums.len() as u64 * squares).saturating_sub(total * total)
-        }))
+        Ok(crate::kernels::line_variances(luma, stride, (w, h)))
     }
 
     /// The row-major values of the luma `rect` of the source in `out`.
     pub(crate) fn luma_values(&self, rect: LumaRect, out: &mut Vec<u16>) -> Result<()> {
         let (luma, stride) = luma(self.source.as_deref(), rect)?;
         let (_, _, w, h) = rect;
-        out.clear();
-        for row in luma.chunks(stride).take(h) {
-            out.extend(row[..w].iter().map(|sample| sample.to_u16()));
-        }
+        crate::kernels::luma_values(luma, stride, (w, h), out);
         Ok(())
     }
 
