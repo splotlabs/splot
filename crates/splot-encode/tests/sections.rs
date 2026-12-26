@@ -155,6 +155,37 @@ fn background_frames_do_not_change_the_packets() {
     }
 }
 
+/// With a long lookahead the frames after a key frame are planned while the coder
+/// still has the frames before it. They must not read those, which the noise
+/// would show.
+#[test]
+fn a_waiting_key_frame_empties_the_slots() {
+    let mut config = config(10, &[("lookahead_frames", "144")]);
+    (config.width, config.height) = (64, 64);
+    config.keyint = NonZeroU32::new(150).unwrap();
+    let encode = |threads: usize| {
+        let mut config = config.clone();
+        config.threads = ThreadCount::from(threads);
+        let mut encoder = Encoder::new(config.clone()).unwrap();
+        for index in 0..300 {
+            let noise = |at: u64| (at * 7 + index * 131).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 62;
+            let texel = |at: u64| at / 192 * 29 + (at % 64 + index) / 3 * 31;
+            let luma: Vec<u8> = (0..64 * 64)
+                .map(|at| (50 + texel(at) % 97 + noise(at)) as u8)
+                .collect();
+            let planes = [(&*luma, 64), (&[128; 32 * 32], 32), (&[128; 32 * 32], 32)];
+            let frame = SourceFrame::from_u8(&config, index, planes).unwrap();
+            encoder.send_frame(frame).unwrap();
+        }
+        encoder.flush().unwrap();
+        let packets = core::iter::from_fn(|| encoder.receive_packet().unwrap());
+        packets.collect::<Vec<_>>()
+    };
+    let expected = encode(1);
+    assert_eq!(expected.len(), 300);
+    assert!(encode(3) == expected, "3 threads");
+}
+
 /// The capture starts while frames wait in sections or code.
 #[test]
 fn a_decision_trace_continues_in_order() {

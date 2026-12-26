@@ -11,7 +11,8 @@ use crate::frame::{SourceFrame, by_depth};
 use crate::gop::GopFrame;
 
 impl IntraFrameCoder {
-    /// A coder in the state of this one, which changes on its own.
+    /// A coder in the state of this one, which changes on its own and captures no
+    /// decisions.
     pub(crate) fn fork(&self) -> Result<Self> {
         Ok(Self {
             params: self.params,
@@ -29,7 +30,7 @@ impl IntraFrameCoder {
             slot0_source: self.slot0_source.clone(),
             cancel: self.cancel.clone(),
             progress: self.progress.clone(),
-            trace: self.trace.clone(),
+            trace: None,
             ..*self
         })
     }

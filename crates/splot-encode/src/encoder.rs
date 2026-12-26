@@ -254,8 +254,8 @@ impl MiniGop {
 }
 
 /// Callback that receives the statistics of every coded frame, in coding
-/// order, once the frame is final: after the other frames of its wave are
-/// coded and rate control has settled its quantizer. For how far the encoder
+/// order, once the frame is final: rate control has settled its quantizer, and
+/// the encoder has committed it. For how far the encoder
 /// has come, read [`Progress`].
 pub type StatsSink = Box<dyn FnMut(&FrameStats) + Send>;
 
@@ -555,9 +555,10 @@ impl Encoder {
 
     /// Starts a capture of the decisions of the frames coded from now on that
     /// `request` selects; it replaces a capture in progress. A capture does
-    /// not change the packets. The planned frames of [`Config::sections`]
-    /// count as coded, and with a capture no other frames wait there. See
-    /// [`crate::trace`].
+    /// not change the packets. The frames that code in the background, and the
+    /// planned frames of [`Config::sections`], count as coded: only a capture
+    /// that starts before the first frame does not depend on the number of
+    /// threads. With a capture no other frames code there. See [`crate::trace`].
     pub fn start_decision_trace(&mut self, request: DecisionTraceRequest) {
         self.trace = Some(Capture::new(request));
     }
@@ -788,7 +789,8 @@ impl Encoder {
     /// codes its frames only until a unit is complete, so the units of a
     /// mini-GOP come out as they are coded. Where its frames code in the
     /// background, a call waits only for a unit that [`Self::packet_delay`] makes
-    /// due, so the units do not depend on the speed. Returns `None` when no unit is
+    /// due, or when three planned mini-GOPs wait, so the units that it returns
+    /// do not depend on the speed. Returns `None` when no unit is
     /// ready: send more frames, or after [`Self::flush`] the stream is
     /// complete.
     ///
@@ -1046,7 +1048,7 @@ impl Encoder {
                 None => last_planned.filter(|_| display + 1 == next),
             };
             let lambda = crate::rd::Lambda::from_qindex(
-                u32::from(self.qindex_estimate()),
+                u32::from(self.base_qindex_estimate()),
                 self.config.bit_depth,
             )
             .map_err(crate::intra_frame::coding("global motion lambda"))?
@@ -1653,8 +1655,7 @@ impl Encoder {
         Ok(qindex)
     }
 
-    /// The last frame qindex, or before the first frame the base qindex of
-    /// a constant-qp or constant-quality configuration (a mid qindex else).
+    /// The base qindex of a constant-qp or constant-quality configuration.
     fn config_qindex(&self) -> Option<u16> {
         match self.config.rate_control {
             RateControlMode::ConstantQp { qp } => Some(qp),
@@ -1670,11 +1671,7 @@ impl Encoder {
         self.config_qindex()
             .filter(|_| !self.custom_rate_control)
             .or_else(|| self.rate_control.window_base_qindex())
-            .unwrap_or_else(|| self.qindex_estimate())
-    }
-
-    fn qindex_estimate(&self) -> u16 {
-        self.last_qindex
+            .or(self.last_qindex)
             .or_else(|| self.config_qindex())
             .unwrap_or_else(|| max_qindex(self.config.bit_depth) / 2)
     }

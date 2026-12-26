@@ -24,6 +24,7 @@ use crate::error::{Error, Result};
 use crate::gop::{self, GopFrame, GopStep, ShowExistingFlags};
 use crate::intra_frame::IntraFrameCoder;
 use crate::preset::PresetParams;
+use crate::rate_control::FrameType;
 use crate::stats::FrameStats;
 
 /// The most mini-GOPs on the line when the encoder plans the next ones.
@@ -90,6 +91,8 @@ enum Coding {
     Waiting,
     Running,
     Done(Box<(CodedFrame, FrameStats)>),
+    /// No later frame starts.
+    Failed(Error),
     /// The encoder took the coded frame.
     Committed,
 }
@@ -97,7 +100,8 @@ enum Coding {
 /// A frame on the line.
 struct Entry {
     frame: Planned,
-    /// The coding positions of the frames on the line that it references.
+    /// The coding positions of the frames on the line that its state needs: those
+    /// that it references, and the last key frame, which empties all slots.
     before: Vec<usize>,
     coding: Coding,
     /// What the frames that reference this one read of it, when it is coded.
@@ -115,9 +119,6 @@ struct Line {
     committed: usize,
     /// The number of threads that code a frame.
     running: usize,
-    /// The first error, after which no thread starts a frame.
-    error: Option<Error>,
-    failed: bool,
 }
 
 impl Line {
@@ -131,10 +132,19 @@ impl Line {
             };
             let earlier = self.entries.range(self.committed - self.first..);
             let earlier = earlier.map(|entry| entry.frame.plan());
-            let before = gop::frames_before(earlier, frame.plan());
+            let key = earlier
+                .clone()
+                .rposition(|plan| plan.frame_type == FrameType::Key);
+            let mut before = gop::frames_before(earlier, frame.plan());
+            if let Some(key) = key.filter(|key| before.first() != Some(key)) {
+                before.insert(0, key);
+            }
+            for at in &mut before {
+                *at += self.committed;
+            }
             self.entries.push_back(Entry {
                 frame,
-                before: before.iter().map(|at| at + self.committed).collect(),
+                before,
                 coding: Coding::Waiting,
                 settled: None,
             });
@@ -145,10 +155,11 @@ impl Line {
     /// it reads: of those whose references are coded the first one that others
     /// can reference, else the first one.
     fn next(&mut self) -> Option<(usize, Planned, Vec<Arc<SlotFrame>>)> {
-        if self.failed {
-            return None;
-        }
         let settled = |&position: &usize| self.entries[position - self.first].settled.as_ref();
+        let started = || {
+            let failed = |entry: &&Entry| matches!(entry.coding, Coding::Failed(_));
+            self.entries.iter().take_while(move |entry| !failed(entry))
+        };
         let ready = |entry: &Entry| {
             matches!(entry.coding, Coding::Waiting)
                 && entry
@@ -157,10 +168,9 @@ impl Line {
                     .all(|position| settled(position).is_some())
         };
         let refreshes = |entry: &Entry| entry.frame.plan().refresh_frame_flags != 0;
-        let mut entries = self.entries.iter();
-        let next = entries
+        let next = started()
             .position(|entry| refreshes(entry) && ready(entry))
-            .or_else(|| self.entries.iter().position(ready))?;
+            .or_else(|| started().position(ready))?;
         let entry = &self.entries[next];
         let before = entry.before.iter().filter_map(settled).cloned().collect();
         let frame = Planned {
@@ -171,17 +181,19 @@ impl Line {
         Some((self.first + next, frame, before))
     }
 
-    /// Takes the first frame that is not committed, when it is coded.
-    fn commit(&mut self) -> Option<Box<(CodedFrame, FrameStats)>> {
-        let entry = self.entries.get_mut(self.committed - self.first)?;
+    /// Takes the first frame that is not committed; `None` until it is coded.
+    fn commit(&mut self) -> Result<Option<Box<(CodedFrame, FrameStats)>>> {
+        let next = self.entries.get_mut(self.committed - self.first);
+        let entry = next.ok_or_else(missing)?;
         match core::mem::replace(&mut entry.coding, Coding::Committed) {
             Coding::Done(coded) => {
                 self.committed += 1;
-                Some(coded)
+                Ok(Some(coded))
             }
+            Coding::Failed(error) => Err(error),
             other => {
                 entry.coding = other;
-                None
+                Ok(None)
             }
         }
     }
@@ -194,12 +206,6 @@ impl Line {
         let first = read.map_or(self.committed, |&read| read.min(self.committed));
         let count = first - core::mem::replace(&mut self.first, first);
         self.entries.drain(..count).collect()
-    }
-
-    fn fail(&mut self, error: Error) {
-        if !self.failed {
-            (self.failed, self.error) = (true, Some(error));
-        }
     }
 }
 
@@ -245,14 +251,15 @@ impl Shared {
         let coded = WorkerPool::urgent(urgent, || frame.code(&before));
         drop((frame, before));
         let mut line = self.line();
-        match coded {
-            Ok(coded) => {
-                let index = position - line.first;
-                let entry = &mut line.entries[index];
-                entry.settled.clone_from(&coded.0.settled);
-                entry.coding = Coding::Done(Box::new(coded));
-            }
-            Err(error) => line.fail(error),
+        let index = position - line.first;
+        if let Some(entry) = line.entries.get_mut(index) {
+            entry.coding = match coded {
+                Ok(coded) => {
+                    entry.settled.clone_from(&coded.0.settled);
+                    Coding::Done(Box::new(coded))
+                }
+                Err(error) => Coding::Failed(error),
+            };
         }
         line.running -= 1;
         self.idle.store(false, Ordering::Release);
@@ -312,13 +319,12 @@ impl Drop for Flight {
     fn drop(&mut self) {
         self.cancel.cancel();
         let mut line = self.shared.line();
-        line.failed = true;
+        let entries = core::mem::take(&mut line.entries);
         while line.running > 0 {
             line = self.shared.wait(line);
         }
-        let old = core::mem::take(&mut *line);
         drop(line);
-        drop(old);
+        drop(entries);
     }
 }
 
@@ -380,10 +386,7 @@ impl Encoder {
             GopStep::Code(plan) => {
                 let mut line = flight.shared.line();
                 let (mut coded, stats) = loop {
-                    if let Some(error) = line.error.take() {
-                        return Err(error);
-                    }
-                    if let Some(coded) = line.commit() {
+                    if let Some(coded) = line.commit()? {
                         break *coded;
                     }
                     line = flight.shared.wait(line);
