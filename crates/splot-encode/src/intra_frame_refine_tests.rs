@@ -191,6 +191,7 @@ fn with_typed(on: bool) -> &'static PresetParams {
     Box::leak(Box::new(PresetParams {
         opfl_refine_all: on,
         compound_types: 2,
+        tip_output: 0,
         ..fast_p6()
     }))
 }
@@ -505,6 +506,7 @@ fn with_switchable_optflow_rank(on: bool) -> &'static PresetParams {
         opfl_refine_all: false,
         optflow_typed_rank: on,
         compound_types: 2,
+        tip_output: 0,
         ..fast_p6()
     }))
 }
@@ -535,6 +537,7 @@ fn switchable_optflow_typed_rank_uses_refined_average() {
         opfl_refine_all: true,
         optflow_typed_rank: true,
         compound_types: 2,
+        tip_output: 0,
         ..fast_p6()
     }));
     let refine_all_only = with_typed(true);

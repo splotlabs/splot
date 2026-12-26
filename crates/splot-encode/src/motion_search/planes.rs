@@ -53,13 +53,15 @@ pub(super) enum View {
 /// A padded plane and its padding.
 type PaddedLuma<T> = OnceLock<(usize, Arc<Plane<T>>)>;
 
-/// What the searches of all frames that read one reference share. Only the
-/// luma of the sample type of the video is set.
+/// What all frames that read one reference share. Only the luma of the sample
+/// type of the video is set.
 #[derive(Default)]
 pub(crate) struct MotionRefSlotCache {
     pub(super) eight: PaddedLuma<u8>,
     pub(super) ten: PaddedLuma<u16>,
     pub(crate) source_hashes: OnceLock<Arc<SourceHashTables>>,
+    /// The squared error of the reference against its source in all planes.
+    pub(crate) source_error: OnceLock<u64>,
 }
 
 /// A reference with the mean brightness of the source, and its Q12

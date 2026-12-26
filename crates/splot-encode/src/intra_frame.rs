@@ -13,14 +13,12 @@ use crate::encoder_syntax::{
     tile_count, tx_log2,
 };
 use crate::headers::{
-    EncoderStreamParams, EncoderToolFlags, FrameFilmGrain, FrameFilterParams, FrameTiles, SeqTiles,
+    EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles, SeqTiles,
     build_encoder_sequence_header,
 };
 #[cfg(test)]
 use splot_core::headers::frame::FrameHeaderCore;
-use splot_core::headers::frame::{
-    FrameSize, InterpolationFilter, RESTRICTED_ORDER_HINT, TipGlobalMv,
-};
+use splot_core::headers::frame::{FrameSize, RESTRICTED_ORDER_HINT};
 use splot_core::headers::sequence::{
     BitDepthIdc, CdefOnSkipTxfm, ChromaFormatIdc, LcrId, SequenceHeader, SuperblockSize,
 };
@@ -39,16 +37,14 @@ use crate::encoder::{CodedFrame, FrameCoder};
 pub(crate) use crate::error::coding;
 use crate::error::{Error, Result};
 use crate::frame::{SourceFrame, by_depth};
-use crate::gop::{self, GopFrame, TipFrameChoice};
+use crate::gop::{self, GopFrame};
 use crate::grain;
 use crate::intrabc::BvSearch;
 use crate::kernels::rdoq::{CoeffRates, RdoqBlock, hide_parity, rdoq};
 use crate::kernels::tcq::{TcqScratch, tcq};
 use crate::kernels::{ForwardTransform2d, Quantizer, kernels};
 use crate::level::removal_timing_obu;
-use crate::loop_filter::{
-    CodedTile, FilteredFrame, FirstPass, FrameDecisions, finish_frame, frame_sse,
-};
+use crate::loop_filter::{CodedTile, FilteredFrame, FirstPass, FrameDecisions, finish_frame};
 use crate::mode_decision::refine_tree;
 use crate::motion_search::MotionSearch;
 use crate::padded_source::Source;
@@ -667,6 +663,9 @@ fn sequence_state(params: &EncoderStreamParams) -> Result<(SequenceHeader, Encod
 }
 
 mod fork;
+mod tip_output;
+#[cfg(test)]
+pub(crate) use tip_output::TIP_OUTPUT_FORCED;
 
 impl IntraFrameCoder {
     /// Whether the coded blocks of a frame decide on the tools of later ones.
@@ -997,6 +996,29 @@ impl IntraFrameCoder {
         let padded = Source::for_tile(source, self.chroma, first.syntax());
         let lambda = Lambda::from_qindex(qindex, self.bit_depth).map_err(coding("lambda"))?;
         let lambda = lambda.with_scale_pct(u16::from(self.preset.lambda_pct));
+        let tip_output = match tools.2.3 {
+            Some(tip)
+                if self.params.tools.tip_output
+                    && plan.refresh_frame_flags == 0
+                    && plan.show_frame =>
+            {
+                let tip = self.tip_output(
+                    state,
+                    &padded,
+                    plan,
+                    (tip, film_grain, tools.0.frame_size),
+                    &[&removal, grain_obu, &self.frame_obus(plan)?].concat(),
+                    (&core, qindex, lambda),
+                )?;
+                if self.preset.tip_output >= 100 && tip.keeps_quality(state, &core) {
+                    let (columns, rows, _) = self.superblock_grid(plan, source);
+                    self.progress.superblocks(columns * rows);
+                    return Ok(tip.frame);
+                }
+                Some(tip)
+            }
+            _ => None,
+        };
         let open_loop = match &core.inter {
             Some(inter) if tools.0.frame_size.is_none() && !self.window.open_loop.is_empty() => {
                 crate::resize::collect_unscaled_open_loop(
@@ -1271,13 +1293,26 @@ impl IntraFrameCoder {
             .flatten()
             .map(Arc::new);
         let layers = (plan.mlayer, plan.tlayer);
+        let recon = SharedRecon::new(recon);
+        let source_error = (self.params.tools.tip_output && plan.refresh_frame_flags != 0)
+            .then(|| tip_output::frame_error(padded, &recon))
+            .transpose()?;
+        let reference = (
+            core,
+            initial,
+            cdfs,
+            ccso_blocks,
+            layers,
+            source_hashes,
+            source_error,
+        );
         let coded = CodedFrame {
             temporal_unit,
-            recon: SharedRecon::new(recon),
+            recon,
             frame_type: plan.frame_type,
             display_index: plan.display_index,
             settled: None,
-            reference: Some((core, initial, cdfs, ccso_blocks, layers, source_hashes)),
+            reference: Some(reference),
             tip_output: None,
             bru_inactive: None,
             bru_source: (self.params.tools.bru && plan.refresh_frame_flags & 1 == 1)
@@ -1292,187 +1327,15 @@ impl IntraFrameCoder {
             #[cfg(test)]
             global_leaves,
         };
-        let coded = match tools.2.3 {
-            Some(tip)
-                if self.params.tools.tip_output
-                    && plan.refresh_frame_flags == 0
-                    && plan.show_frame =>
-            {
-                self.tip_output_frame(
-                    state,
-                    padded,
-                    plan,
-                    (qindex, tip, film_grain, tools.0.frame_size),
-                    grain_obu,
-                    &coded,
-                )?
-                .unwrap_or(coded)
+        if let Some(tip) = tip_output {
+            let error = tip_output::frame_error(padded, &coded.recon)?;
+            let normal = tip_output::frame_cost(error, coded.temporal_unit.len(), lambda);
+            if tip.cost * 100 <= normal * u128::from(self.preset.tip_output) {
+                return Ok(tip.frame);
             }
-            _ => coded,
-        };
+        }
         Ok(coded)
     }
-
-    /// The frame `plan`, coded normally at `qindex` with TIP choice `tip`
-    fn tip_output_frame(
-        &self,
-        state: &CodedState,
-        source: &Source,
-        plan: &GopFrame,
-        (qindex, tip, film_grain, frame_size): (
-            u32,
-            TipFrameChoice,
-            Option<FrameFilmGrain>,
-            Option<FrameSize>,
-        ),
-        grain_obu: &[u8],
-        coded: &CodedFrame,
-    ) -> Result<Option<CodedFrame>> {
-        let ref_frame_idx = coded
-            .reference
-            .as_ref()
-            .and_then(|(core, ..)| core.inter.as_ref())
-            .map(|inter| &inter.ref_frame_idx[..])
-            .ok_or(Error::Unsupported {
-                what: "a TIP frame without references",
-            })?;
-        let lambda = Lambda::from_qindex(qindex, self.bit_depth).map_err(coding("lambda"))?;
-        let lambda = lambda.with_scale_pct(u16::from(self.preset.lambda_pct));
-        let cost = |recon: &SharedRecon, bytes: usize| {
-            let pair = source.as_ref().zip(recon.as_ref());
-            let sse = by_depth!(pair.map_err(coding("frame error"))?, (source, recon) => {
-                frame_sse(source.views(), recon)?
-            });
-            let distortion = sse.into_iter().sum();
-            let rate = Bits((bytes as u64 * 8) << Bits::FRAC_BITS);
-            Ok::<_, Error>(RdCost { distortion, rate }.cost(lambda))
-        };
-        let trial = |(mv, filter, deblocking, hole_fill): (
-            TipGlobalMv,
-            Option<InterpolationFilter>,
-            bool,
-            bool,
-        )| {
-            let choice = TipFrameChoice {
-                weight: tip.weight,
-                hole_fill,
-            };
-            let (core, temporal_unit) = plan.tip_output_unit(
-                &self.sequence,
-                &state.references,
-                ref_frame_idx,
-                (choice, film_grain, self.preset.plane_delta_q(), frame_size),
-                (
-                    self.multi_frame_header,
-                    &[
-                        &removal_timing_obu(
-                            &self.params.tools,
-                            plan,
-                            self.past.random_access,
-                            self.xlayer,
-                        )?[..],
-                        grain_obu,
-                        &self.frame_obus(plan)?,
-                    ]
-                    .concat(),
-                    self.xlayer,
-                ),
-                (qindex, mv, filter, deblocking),
-            )?;
-            let (core, frame) = state
-                .references
-                .tip_output(&core)
-                .map_err(coding("TIP output"))?;
-            let frame = SharedRecon::new(frame);
-            let tip_cost = cost(&frame, temporal_unit.len())?;
-            Ok::<_, Error>((
-                tip_cost,
-                (mv, filter, deblocking, hole_fill),
-                (core, temporal_unit, frame),
-            ))
-        };
-        let finish = |(tip, _, (core, temporal_unit, recon)): (u128, _, (_, Vec<u8>, _))| {
-            let normal = cost(&coded.recon, coded.temporal_unit.len())?;
-            Ok(
-                (tip * 100 <= normal * u128::from(self.preset.tip_output)).then(|| CodedFrame {
-                    temporal_unit,
-                    recon,
-                    frame_type: plan.frame_type,
-                    display_index: plan.display_index,
-                    reference: None,
-                    settled: None,
-                    tip_output: Some(core),
-                    bru_inactive: None,
-                    bru_source: None,
-                    warp: None,
-                    intra_cells: None,
-                    trace: None,
-                    #[cfg(test)]
-                    global_leaves: 0,
-                }),
-            )
-        };
-        let zero = TipGlobalMv::default();
-        #[cfg(test)]
-        if let Some((mv, filter, deblock)) = TIP_OUTPUT_FORCED.get() {
-            return finish(trial((mv, filter, deblock, tip.hole_fill))?);
-        }
-        let initial_hole_fill = !self.preset.tip_hole_fill_choose && tip.hole_fill;
-        let mut best = trial((zero, None, false, initial_hole_fill))?;
-        let keep = |best: &mut (u128, _, _), candidate: (u128, _, _)| {
-            if candidate.0 < best.0 {
-                *best = candidate;
-            }
-        };
-        if self.preset.tip_hole_fill_choose {
-            keep(&mut best, trial((zero, None, false, true))?);
-        }
-        let hole_fill = best.1.3;
-        if self.preset.tip_output_search >= 1 {
-            for filter in [
-                InterpolationFilter::Eighttap,
-                InterpolationFilter::EighttapSmooth,
-            ] {
-                keep(&mut best, trial((zero, Some(filter), false, hole_fill))?);
-            }
-        }
-        if self.preset.tip_output_search >= 2 {
-            let filter = best.1.1;
-            let mut axis = |mv: fn(i32) -> TipGlobalMv| -> Result<i32> {
-                let mut pick = (best.0, 0);
-                for step in [-2, -1, 1, 2] {
-                    let candidate = trial((mv(step), filter, false, hole_fill))?;
-                    if candidate.0 < pick.0 {
-                        pick = (candidate.0, step);
-                    }
-                    keep(&mut best, candidate);
-                }
-                Ok(pick.1)
-            };
-            let row = axis(|step| TipGlobalMv::new(step, 0))?;
-            let col = axis(|step| TipGlobalMv::new(0, step))?;
-            if row != 0 && col != 0 {
-                keep(
-                    &mut best,
-                    trial((TipGlobalMv::new(row, col), filter, false, hole_fill))?,
-                );
-            }
-            if self.params.tools.df_sub_pu {
-                let (mv, filter, _, hole_fill) = best.1;
-                keep(&mut best, trial((mv, filter, true, hole_fill))?);
-            }
-        }
-        finish(best)
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// The `(TipGlobalMv, TipInterpFilter, TIP deblocking)` every TIP output
-    /// frame on this thread codes instead of the searched one.
-    pub(crate) static TIP_OUTPUT_FORCED: core::cell::Cell<
-        Option<(TipGlobalMv, Option<InterpolationFilter>, bool)>,
-    > = const { core::cell::Cell::new(None) };
 }
 
 /// The `(frame, reference)` display indices of each list reference of

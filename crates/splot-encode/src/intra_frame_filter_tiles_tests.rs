@@ -31,6 +31,7 @@ fn tiled_stream(
     };
     config.disable_loopfilters_across_tiles = inside;
     config.threads = splot_parallel::ThreadCount::from(threads);
+    config.preset_overrides = vec![("tip_output".into(), "0".into())];
     let coder = IntraFrameCoder::new(&config).unwrap();
     let (units, expected, cores, _) =
         super::carry::planned_stream_of(&config, coder, panning_frame, 200);

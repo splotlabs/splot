@@ -789,7 +789,9 @@ pub struct PresetParams {
     /// shown non-reference frame with a TIP reference pair codes an
     /// `OBU_REGULAR_TIP` `TIP_FRAME_AS_OUTPUT` frame when the RD cost of
     /// the TIP output times 100 is at most this value times the RD cost of
-    /// the frame coded normally; `0` is off. `100` in every row.
+    /// the frame coded normally; `0` is off. From `100` a TIP output with the
+    /// quality of its two references skips the normal frame. `100` in every
+    /// row.
     pub tip_output: u8,
     /// TIP output frame search, `0..=2`: `0` codes zero global MV, the sharp
     /// filter and no TIP deblocking; `1` also tries the regular and smooth
