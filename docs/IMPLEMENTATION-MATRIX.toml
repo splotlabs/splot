@@ -20195,7 +20195,7 @@ module = "crates/splot-encode/src/tpl.rs"
 change_id = "encode-rc-tpl"
 owner = "encoder"
 risk = "medium"
-notes = "PresetParams::tpl_pyramid (0..=2, 2 at p0-p7, 1 at p8 and p9, 0 at p10; 0 at p8 to p10 in SCREEN_PRESETS). Level 1 enables adaptive mini-GOP splitting (16->8->4 via open-loop intra/inter SATD comparison in encoder.rs), adaptive reference-layer expansion above 8 frames in gop.rs, two-mini-GOP TPL lookahead horizon, and DPB slot reference tracking (ignoring non-reference frames and adding distinct closest same-or-lower-layer past/future references). Level 2 also enables mini-GOP depth-scaled hierarchical pyramid QP offsets across temporal layers."
+notes = "PresetParams::tpl_pyramid (0..=2, 2 at p0-p7, 1 at p8 and p9, 0 at p10; 0 at p8 to p10 in SCREEN_PRESETS). Level 1 enables adaptive mini-GOP splitting (16->8, and 8->4 only on screen content, via open-loop intra/inter SATD comparison in encoder.rs), adaptive reference-layer expansion above 8 frames in gop.rs, two-mini-GOP TPL lookahead horizon, and DPB slot reference tracking (ignoring non-reference frames and adding distinct closest same-or-lower-layer past/future references). Level 2 also enables mini-GOP depth-scaled hierarchical pyramid QP offsets across temporal layers."
 
 [feature.status]
 mapped = "done"

@@ -396,7 +396,7 @@ fn waves_of_mini_gops_code_the_same_stream_on_any_thread_count() {
         &[26],
         &[],
         &[27],
-        &[31, 39, 43],
+        &[35, 43],
         &[45],
         &[],
     ];

@@ -248,6 +248,7 @@ pub struct PresetParams {
     /// Adaptive mini-GOP sizing, DPB multi-ref TPL, and pyramid QP level (`0..=2`, `0` off).
     /// From `1`, a mini-GOP of more than 2 frames can grow to 16, so the encoder
     /// queues 24 frames, or 32 when `reference_layers` overlaps two mini-GOPs.
+    /// Only screen content splits a mini-GOP of 8: pages that scroll gain from it.
     pub tpl_pyramid: u8,
     /// SSIM adaptive quantization in percent: each superblock moves its
     /// lambda and qindex by this share of the SSIM weight of its 16x16 luma

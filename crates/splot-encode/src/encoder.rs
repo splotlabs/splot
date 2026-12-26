@@ -1151,6 +1151,7 @@ impl Encoder {
 
     fn choose_mini_gop_len(&mut self, planner: &GopPlanner, max_len: usize) -> usize {
         let anchor = planner.next_display().saturating_sub(1);
+        let is_screen = self.lookahead.is_screen;
         let mut pred_stats = |curr: u64, reference: u64| -> Option<(u64, u64)> {
             let intra = self.lookahead.intra(curr)?.to_vec();
             let motion = self.lookahead.motion(curr, reference)?;
@@ -1179,7 +1180,7 @@ impl Encoder {
                 }
             }
         }
-        if len > 4 && len <= 8 {
+        if is_screen && len > 4 && len <= 8 {
             let half = 4u64;
             if let (Some(top), Some(sub0), Some(sub1)) = (
                 pred_stats(anchor + len as u64, anchor),
