@@ -380,3 +380,44 @@ fn sad_row_matches_scalar_at_lane_and_accumulator_boundaries() {
     check_all::<u8>(255);
     check_all::<u16>(1023);
 }
+
+#[test]
+fn source_lines_and_palette_rows_match_visible_samples() {
+    fn check<T: ReconSample>(max: u16) {
+        let mut values = Vec::new();
+        for (w, h) in [
+            (4, 4),
+            (7, 9),
+            (8, 16),
+            (16, 8),
+            (17, 15),
+            (32, 16),
+            (64, 64),
+        ] {
+            let stride = w + 3;
+            let block: Vec<_> = (0..h * stride)
+                .map(|i| T::try_from_u16(if i % 11 == 0 { 0 } else { max }).unwrap())
+                .collect();
+            let mut rows = vec![0u64; h];
+            let mut cols = vec![0u64; w];
+            let mut expected = Vec::new();
+            for (row, group) in rows.iter_mut().zip(block.chunks(stride)) {
+                for (col, &s) in cols.iter_mut().zip(group) {
+                    let v = s.to_u16();
+                    expected.push(v);
+                    *row += u64::from(v);
+                    *col += u64::from(v);
+                }
+            }
+            let spread = [rows, cols].map(|sums| {
+                sums.len() as u64 * sums.iter().map(|s| s * s).sum::<u64>()
+                    - sums.iter().sum::<u64>().pow(2)
+            });
+            assert_eq!(super::line_variances(&block, stride, (w, h)), spread);
+            super::luma_values(&block, stride, (w, h), &mut values);
+            assert_eq!(values, expected);
+        }
+    }
+    check::<u8>(255);
+    check::<u16>(1023);
+}
