@@ -277,7 +277,7 @@ impl MotionSearch {
         self.fast_subpel(syntax, ref_frame, block, mv, pred, vertical_axis)
     }
 
-    /// Whether `block` skips the compound search: one reference with
+    /// Whether `block` skips the predictions from two references: one with
     /// lookahead motion predicts its square with a mean open-loop SAD per
     /// sample of at most [`PresetParams::compound_skip_sad`] / 16.
     pub(crate) fn skips_compound(&self, block: (usize, usize, usize, usize)) -> bool {
