@@ -3,7 +3,7 @@
 
 //! Block hashes combine row runs, then the row hashes down a column.
 
-use fearless_simd::{Simd, SimdBase as _, SimdInt as _, u32x8};
+use fearless_simd::{Simd, SimdBase as _, SimdInt, u32x8};
 use splot_recon::ReconSample;
 
 use super::{last_group, load_as_u32, load_last_u32x8, store_last};
@@ -123,22 +123,65 @@ pub(crate) fn hash_col_4<S: Simd>(simd: S, rows: [&[u32]; 4], out: &mut [u32]) {
 /// IntraBC chains use XOR after each multiply. The gradient variant skips
 /// the first horizontal difference and the top row's vertical difference.
 pub(crate) fn copy_hashes<T: ReconSample, const SIDE: usize, const GRAD: bool>(
+    backend: Option<splot_core::simd::SimdBackend>,
     luma: &[T],
     stride: usize,
     (width, height): (usize, usize),
     shift: u32,
 ) -> Vec<u32> {
-    super::encode_simd!(simd => copy_rows::<_, _, SIDE, GRAD>(simd, luma, stride, (width, height), shift))
+    #[cfg(target_arch = "x86_64")]
+    if GRAD
+        && SIDE == 8
+        && let Some(t) = backend.and_then(splot_core::simd::SimdBackend::avx512_token)
+    {
+        use fearless_simd::{SimdCombine as _, SimdWiden as _};
+        return t.vectorize(
+            #[inline(always)]
+            || {
+                copy_rows::<_, _, _, 16, SIDE, GRAD>(
+                    t,
+                    luma,
+                    stride,
+                    (width, height),
+                    shift,
+                    #[inline(always)]
+                    |row| {
+                        let lanes = if let Some(full) = row.first_chunk() {
+                            T::lanes(t, full)
+                        } else {
+                            super::load_last16(t, row)
+                        };
+                        let (lo, hi) = lanes.widen();
+                        lo.combine(hi)
+                    },
+                )
+            },
+        );
+    }
+    super::encode_simd!(backend, simd => copy_rows::<_, _, _, LANES, SIDE, GRAD>(
+        simd, luma, stride, (width, height), shift, #[inline(always)] |row| {
+            if row.len() < LANES { super::load_last_as_u32(simd, row) }
+            else { load_as_u32(simd, row) }
+        }
+    ))
 }
 
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
-fn copy_rows<S: Simd, T: ReconSample, const SIDE: usize, const GRAD: bool>(
+fn copy_rows<
+    S: Simd,
+    T: ReconSample,
+    V: SimdInt<S, Element = u32, Unsigned = V, Array = [u32; N]>,
+    const N: usize,
+    const SIDE: usize,
+    const GRAD: bool,
+>(
     simd: S,
     luma: &[T],
     stride: usize,
     (width, height): (usize, usize),
     shift: u32,
+    load: impl Fn(&[T]) -> V,
 ) -> Vec<u32> {
     let cols = (width + 1).saturating_sub(SIDE);
     let rows = (height + 1).saturating_sub(SIDE);
@@ -146,9 +189,14 @@ fn copy_rows<S: Simd, T: ReconSample, const SIDE: usize, const GRAD: bool>(
     if hashes.is_empty() {
         return hashes;
     }
-    let zero = u32x8::splat(simd, 0);
-    let mut dx = vec![[zero; SIDE]; cols.div_ceil(LANES)];
+    let zero = V::splat(simd, 0);
+    let mut dx = vec![[zero; SIDE]; cols.div_ceil(N)];
     let mut dy = if GRAD {
+        vec![[zero; SIDE]; dx.len()]
+    } else {
+        Vec::new()
+    };
+    let mut last = if N == 16 {
         vec![[zero; SIDE]; dx.len()]
     } else {
         Vec::new()
@@ -157,27 +205,21 @@ fn copy_rows<S: Simd, T: ReconSample, const SIDE: usize, const GRAD: bool>(
     for y in 0..height {
         let cur = luma.get(y * stride..y * stride + width);
         for (i, hx) in dx.iter_mut().enumerate() {
-            let x = (i * LANES).min(cols.saturating_sub(LANES));
-            let load = {
+            let x = (i * N).min(cols.saturating_sub(N));
+            let read = {
                 #[inline(always)]
-                |row: &[T], k| {
-                    if cols < LANES {
-                        super::load_last_as_u32(simd, &row[k..k + cols])
-                    } else {
-                        load_as_u32(simd, &row[x + k..])
-                    }
-                }
+                |row: &[T], k| load(&row[x + k..x + k + cols.min(N)])
             };
             let mut row_hash = zero;
             let mut up_hash = zero;
             if let Some(row) = cur {
                 let mut left = zero;
                 for k in 0..SIDE {
-                    let sample = load(row, k);
+                    let sample = read(row, k);
                     if GRAD {
                         let quantize = {
                             #[inline(always)]
-                            |neighbor: u32x8<S>| {
+                            |neighbor: V| {
                                 let diff = (sample - neighbor).cast_signed();
                                 let toward_zero = (diff >> 31) & ((1i32 << shift) - 1);
                                 ((diff + toward_zero) >> shift).cast_unsigned()
@@ -187,7 +229,11 @@ fn copy_rows<S: Simd, T: ReconSample, const SIDE: usize, const GRAD: bool>(
                             row_hash = (row_hash * ROW_BASE) ^ quantize(left);
                         }
                         if let Some(up) = prev {
-                            up_hash = (up_hash * ROW_BASE) ^ quantize(load(up, k));
+                            let top = if N == 16 { last[i][k] } else { read(up, k) };
+                            up_hash = (up_hash * ROW_BASE) ^ quantize(top);
+                        }
+                        if N == 16 {
+                            last[i][k] = sample;
                         }
                         left = sample;
                     } else {
@@ -210,10 +256,10 @@ fn copy_rows<S: Simd, T: ReconSample, const SIDE: usize, const GRAD: bool>(
                     }
                 }
                 let out = &mut hashes[top * cols..][..cols];
-                if cols < LANES {
-                    store_last(out, &hash.into());
+                if cols < N {
+                    store_last(out, hash.as_array());
                 } else {
-                    hash.store_slice(&mut out[x..x + LANES]);
+                    hash.store_slice(&mut out[x..x + N]);
                 }
             }
         }
@@ -420,11 +466,11 @@ mod tests {
             }
             let size = (width, height);
             assert_eq!(
-                copy_hashes::<_, N, false>(&image, stride, size, shift),
+                copy_hashes::<_, N, false>(crate::simd_backend(), &image, stride, size, shift),
                 coarse
             );
             assert_eq!(
-                copy_hashes::<_, N, true>(&image, stride, size, shift),
+                copy_hashes::<_, N, true>(crate::simd_backend(), &image, stride, size, shift),
                 gradient
             );
         }

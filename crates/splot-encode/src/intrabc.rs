@@ -177,6 +177,7 @@ impl BvSearch {
         shift: u32,
     ) -> Vec<u32> {
         let hashes = crate::kernels::hash::copy_hashes::<T, S, GRAD>(
+            self.backend,
             luma,
             stride,
             (self.width, self.height),
