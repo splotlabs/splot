@@ -310,7 +310,9 @@ pub struct Config {
     /// order by [`PresetParams::set`]. They apply to the screen-content row
     /// too, so they win over the screen-content switch.
     pub preset_overrides: Vec<(String, String)>,
-    /// Worker-thread policy. It never changes the output bytes.
+    /// Worker-thread policy. It never changes the output bytes. With four or
+    /// more threads, constant QP or CRF and mini-GOPs, the frames code on these
+    /// threads while the calling thread plans the next ones.
     pub threads: ThreadCount,
     /// The key-frame sections, each from one key frame to the next, that code
     /// at the same time. It never changes the output bytes. `1`, the default,

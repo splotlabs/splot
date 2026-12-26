@@ -62,7 +62,7 @@ struct SlotEntry {
 
 /// Manages the 8 § 5.14 film grain model slots across coded output frames for
 /// [`crate::Config::film_grain_update`].
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct GrainSlotTable {
     slots: [Option<SlotEntry>; MAX_FILM_GRAIN],
     clock: u64,
@@ -70,7 +70,7 @@ pub(crate) struct GrainSlotTable {
 
 /// Per-stream film grain estimation and wave-preparation state owned by
 /// [`crate::intra_frame::IntraFrameCoder`].
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct GrainSession {
     modes: GrainModes,
     xlayer: ExtendedLayerId,

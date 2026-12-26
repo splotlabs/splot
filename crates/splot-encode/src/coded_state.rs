@@ -13,6 +13,8 @@ use crate::encoder_syntax::{
     EncoderReferences, IntraTileSyntax, PartitionNode, SettledFrame, share_settled,
 };
 use crate::error::{Error, Result, coding};
+use crate::gop::GopFrame;
+use crate::rate_control::FrameType;
 use crate::tile_writer::{PartitionTree, TileWriterError};
 
 /// The references of a frame: the committed frames, and with [`Self::after`]
@@ -31,6 +33,24 @@ pub(crate) type FrameLayers = (EmbeddedLayerId, TemporalLayerId);
 /// The header and the layers of a frame that a [`CodedState`] stores.
 pub(crate) type StoredFrame = (FrameHeaderCore, FrameLayers);
 
+/// What the slots keep of a coded frame.
+pub(crate) struct SlotFrame {
+    settled: SettledFrame,
+    layers: FrameLayers,
+    cells: Option<Arc<IntraCells>>,
+}
+
+impl SlotFrame {
+    /// The same frame; the two share all samples.
+    pub(crate) fn share(&self) -> Self {
+        Self {
+            settled: share_settled(&self.settled),
+            layers: self.layers,
+            cells: self.cells.clone(),
+        }
+    }
+}
+
 /// What the committed frames leave for the next ones besides references.
 #[derive(Clone, Default)]
 pub(crate) struct PastFrames {
@@ -45,6 +65,21 @@ pub(crate) struct PastFrames {
     pub(crate) presentation: crate::content::PresentationClock,
     /// Which temporal layers code warped motion.
     pub(crate) warp_gate: crate::warp::WarpGate,
+}
+
+impl PastFrames {
+    /// Adds the frame `plan`, which codes after them.
+    pub(crate) fn plan(&mut self, plan: &GopFrame) {
+        let index = self.frames;
+        self.frames += 1;
+        if plan.is_random_access() {
+            self.random_access = index;
+        }
+        if plan.frame_type == FrameType::Key {
+            self.key_frames = self.key_frames.wrapping_add(1);
+            self.presentation.key(plan.display_index);
+        }
+    }
 }
 
 impl CodedState {
@@ -72,7 +107,7 @@ impl CodedState {
     }
 
     /// What the slots keep of `frame`, which coded against `self`.
-    pub(crate) fn settle(&self, frame: &mut CodedFrame) -> Result<(SettledFrame, FrameLayers)> {
+    pub(crate) fn settle(&self, frame: &mut CodedFrame) -> Result<SlotFrame> {
         let (core, initial, cdfs, ccso_blocks, layers, hashes) =
             frame.reference.take().ok_or(Error::Unsupported {
                 what: "a frame committed twice",
@@ -84,30 +119,30 @@ impl CodedState {
         if let Some(hashes) = hashes {
             let _ = settled.6.source_hashes.set(hashes);
         }
-        Ok((settled, layers))
+        Ok(SlotFrame {
+            settled,
+            layers,
+            cells: frame.intra_cells.clone(),
+        })
     }
 
     /// Stores `frame`, which coded against the references that it names in
     /// `self`, in the slots it refreshes.
     pub(crate) fn store(&mut self, frame: &mut CodedFrame) -> Result<Arc<FrameHeaderCore>> {
-        let (settled, layers) = match frame.settled.take() {
-            Some(settled) => settled,
+        let frame = match frame.settled.take() {
+            Some(frame) => frame.share(),
             None => self.settle(frame)?,
         };
-        let core = Arc::clone(&settled.3);
-        self.refresh(settled, layers, frame.intra_cells.as_ref())?;
+        let core = Arc::clone(&frame.settled.3);
+        self.refresh(frame)?;
         Ok(core)
     }
 
-    fn refresh(
-        &mut self,
-        settled: SettledFrame,
-        layers: FrameLayers,
-        cells: Option<&Arc<IntraCells>>,
-    ) -> Result<()> {
-        self.refresh_slots(settled.3.refresh_frame_flags.unwrap_or(u32::MAX), cells);
+    fn refresh(&mut self, frame: SlotFrame) -> Result<()> {
+        let mask = frame.settled.3.refresh_frame_flags.unwrap_or(u32::MAX);
+        self.refresh_slots(mask, frame.cells.as_ref());
         self.references
-            .store(settled, layers)
+            .store(frame.settled, frame.layers)
             .map_err(coding("reference update"))
     }
 
@@ -120,16 +155,12 @@ impl CodedState {
         })
     }
 
-    /// The state after the settled `frames`, in coding order. They stay ready
-    /// to store in the committed state.
-    pub(crate) fn after<'a>(&self, frames: impl Iterator<Item = &'a CodedFrame>) -> Result<Self> {
+    /// The state after `frames`, in coding order.
+    pub(crate) fn after<'a>(&self, frames: impl Iterator<Item = &'a SlotFrame>) -> Result<Self> {
         let mut next = self.fork()?;
         next.shown_hash = None;
         for frame in frames {
-            let (settled, layers) = frame.settled.as_ref().ok_or(Error::Unsupported {
-                what: "a frame coded before its references",
-            })?;
-            next.refresh(share_settled(settled), *layers, frame.intra_cells.as_ref())?;
+            next.refresh(frame.share())?;
         }
         Ok(next)
     }

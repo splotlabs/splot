@@ -64,17 +64,17 @@ struct Section {
 }
 
 /// The steps that code at the same time, and what their frames read.
-struct PlannedWave {
-    steps: Vec<GopStep>,
-    window: PlannedWindow,
-    frames: Vec<PlannedFrame>,
+pub(super) struct PlannedWave {
+    pub(super) steps: Vec<GopStep>,
+    pub(super) window: PlannedWindow,
+    pub(super) frames: Vec<PlannedFrame>,
 }
 
-struct PlannedFrame {
-    plan: GopFrame,
-    qp: u16,
-    source: Arc<SourceFrame>,
-    filtered: Option<SourceFrame>,
+pub(super) struct PlannedFrame {
+    pub(super) plan: GopFrame,
+    pub(super) qp: u16,
+    pub(super) source: Arc<SourceFrame>,
+    pub(super) filtered: Option<SourceFrame>,
 }
 
 const fn missing() -> Error {
@@ -494,8 +494,21 @@ impl Encoder {
             return Ok(false);
         }
         let steps = wave.to_vec();
+        mini_gop.position += steps.len();
+        let wave = self.plan_wave(mini_gop, &steps)?;
+        let open = self.row.sections.open.as_mut();
+        open.ok_or_else(missing)?.waves.push(Arc::new(wave));
+        Ok(true)
+    }
+
+    /// Plans the frames of `steps`, which are of `mini_gop`.
+    pub(super) fn plan_wave(
+        &mut self,
+        mini_gop: &MiniGop,
+        steps: &[GopStep],
+    ) -> Result<PlannedWave> {
         let mut planned = Vec::new();
-        for step in &steps {
+        for step in steps {
             if let GopStep::Code(plan) = *step {
                 planned.push((plan, self.frame_qp(&plan)?));
             }
@@ -517,16 +530,12 @@ impl Encoder {
                 })
             })
             .collect::<Result<_>>()?;
-        mini_gop.position += steps.len();
         let window = &self.coder.as_intra().ok_or_else(missing)?.window;
-        let wave = PlannedWave {
-            steps,
+        Ok(PlannedWave {
+            steps: steps.to_vec(),
             window: window.clone(),
             frames,
-        };
-        let open = self.row.sections.open.as_mut();
-        open.ok_or_else(missing)?.waves.push(Arc::new(wave));
-        Ok(true)
+        })
     }
 
     /// Lets the threads of the pool code the section in planning.

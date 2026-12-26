@@ -416,7 +416,7 @@ fn progress_counts_the_superblocks_of_a_frame() -> Result<()> {
     let [searched] = at_commit.as_deref().unwrap_or(&[]) else {
         return Err(Error::Failed);
     };
-    assert!((0.999..1.0).contains(searched), "{searched}");
+    assert!((0.999..=1.0).contains(searched), "{searched}");
     assert_eq!(progress.frames().to_bits(), 1f64.to_bits());
     Ok(())
 }

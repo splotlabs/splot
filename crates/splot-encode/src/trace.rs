@@ -34,8 +34,9 @@
 //! The capture keeps at most `max_events` events and at most
 //! `max_bytes / size_of::<DecisionEvent>()`. It accepts events in the order
 //! above. The first event that does not fit stops the capture: it and every
-//! later event are not recorded, and later frames are not traced. The result
-//! does not depend on [`crate::Config::threads`]. The budget limits the
+//! later event are not recorded, and later frames are not traced. The result of
+//! a capture from the first frame on does not depend on
+//! [`crate::Config::threads`]. The budget limits the
 //! trace, not the working memory. While a selected frame codes, the encoder
 //! holds up to the remaining event budget for each superblock in search,
 //! twice that for each frame in coding, and one more copy while it merges a
