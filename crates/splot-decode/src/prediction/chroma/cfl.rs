@@ -203,15 +203,14 @@ pred_fns! {
     };
 
     #[inline]
-    fn cfl_predict_rows[S: Simd, P: CflLaneSample](simd: S, [dc, alpha_q3, average_q3, max]: [i32; 4], luma: &[i16], width: usize, out: &mut [P], stride: usize) => {
+    fn cfl_predict_rows[S: Simd, P: CflLaneSample](simd: S, [dc, alpha_q3, average_q3, max]: [i32; 4], luma: &[i16], width: usize, out: &mut [P], stride: usize) => splot_core::in_scope!(simd, {
         const LANES: usize = 8;
-        let zero = i32x8::splat(simd, 0);
-        let predict = |luma: &[i16]| {
+        let predict = { #[cfg_attr(not(debug_assertions), inline(always))] |luma: &[i16]| {
             let (low, high) = simd.widen_i16x8(i16x8::from_slice(simd, &luma[..LANES]));
             let scaled = (simd.combine_i32x4(low, high) - average_q3) * alpha_q3;
-            let rounded = (scaled.abs() + (1 << (CFL_ALPHA_SHIFT - 1))) >> CFL_ALPHA_SHIFT;
-            (scaled.simd_lt(zero).select(zero - rounded, rounded) + dc).max(0).min(max)
-        };
+            let rounded = (scaled + (scaled >> 31) + (1 << (CFL_ALPHA_SHIFT - 1))) >> CFL_ALPHA_SHIFT;
+            (rounded + dc).max(0).min(max)
+        }};
         if width == LANES / 2 && luma.len().is_multiple_of(LANES) {
             for (pair, luma) in luma.chunks_exact(LANES).enumerate() {
                 let mut rows = [P::from_clipped(0); LANES];
@@ -226,7 +225,7 @@ pred_fns! {
             let out = &mut out[row * stride..row * stride + width];
             for (out, luma) in out.chunks_exact_mut(LANES).zip(luma.chunks_exact(LANES)) { P::store8(simd, out, predict(luma)); }
         }
-    };
+    });
 
     const fn dc_step(len: usize) -> usize => if len > 32 { 2 } else { 1 };
 

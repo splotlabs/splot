@@ -170,7 +170,8 @@ impl SourceResidualCoder<'_> {
             return Ok(None);
         }
         let mut key = DefaultHasher::new();
-        (tx.x, tx.y, tx.tx_size, self.qindex).hash(&mut key);
+        (tx.x, tx.y, tx.tx_size).hash(&mut key);
+        (self.qindex, self.lambda.sse_per_bit_q16()).hash(&mut key);
         (syntax.leaf_is_inter(), self.trial).hash(&mut key);
         (plan.keep, plan.ist_sets).hash(&mut key);
         plan.offered.iter().for_each(|&t| key.write_u8(t as u8));
@@ -308,11 +309,8 @@ pub(crate) fn decode_residual(
     let (transform_scratch, dequant) = dequant
         .split_first_chunk_mut()
         .ok_or(TileWriterError::Shape("a short transform buffer"))?;
-    let backend = crate::simd_backend().ok_or(splot_recon::ReconError::ArithmeticOverflow {
-        context: "SIMD backend",
-    })?;
     transform_block_residual_with(
-        backend,
+        syntax.samples.backend(),
         &syntax.decoder_quant(tx, levels)?,
         &params,
         &transform,

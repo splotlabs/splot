@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::encoder::Encoder;
-use crate::test_support::{avm_decode, avm_decoder};
+use crate::test_support::{avm_decode, required_avm_decoder};
 
 fn frame_size(preset: u8, overrides: &[(&str, &str)]) -> (u32, u32) {
     if SCREEN_SETTINGS.contains(&overrides) {
@@ -55,6 +55,9 @@ fn lossless_stream_traced(
     let mut config = config(width, height, bit_depth, preset, 0);
     config.chroma = chroma;
     config.keyint = core::num::NonZeroU32::new(6).unwrap();
+    if !SCREEN_SETTINGS.contains(&overrides) {
+        config.content_class = crate::ContentClass::Natural;
+    }
     config.threads = splot_parallel::ThreadCount::from(threads);
     config
         .preset_overrides
@@ -208,17 +211,9 @@ fn lossless_inter_chroma_follows_each_luma_rule() {
 const TEXT: fn(&Config, u32) -> SourceFrame = super::intra_tools::screen_frame;
 
 const FSC: [&[(&str, &str)]; 3] = [
-    &[("screen_detect", "0"), ("lossless_fsc", "1")],
-    &[
-        ("screen_detect", "0"),
-        ("lossless_fsc", "2"),
-        ("lossless_dpcm", "1"),
-    ],
-    &[
-        ("screen_detect", "0"),
-        ("lossless_fsc", "2"),
-        ("lossless_inter_tx", "2"),
-    ],
+    &[("lossless_fsc", "1")],
+    &[("lossless_fsc", "2"), ("lossless_dpcm", "1")],
+    &[("lossless_fsc", "2"), ("lossless_inter_tx", "2")],
 ];
 
 /// With `lossless_fsc`, intra leaves of drawn text code `fsc_mode` at
@@ -234,7 +229,7 @@ fn lossless_fsc_streams_decode_to_the_source_on_any_thread_count() {
             crate::tile_writer::LOSSLESS_FSC_CODED.set([0; 3]);
             let (units, source) = lossless_stream_of(TEXT, case, 1, 8, overrides);
             let [small, large, inter] = crate::tile_writer::LOSSLESS_FSC_CODED.get();
-            if overrides[1..]
+            if overrides
                 .iter()
                 .all(|&(field, _)| field != "lossless_inter_tx")
             {
@@ -311,7 +306,7 @@ fn count_chroma_lossless_tx_size(trace: &crate::trace::DecisionTrace) -> usize {
 /// streams decode bit-exact to source and match on 1, 2 and 8 threads.
 #[test]
 fn lossless_fsc_chroma_shortlist_preserves_lossless_tx_size() {
-    let overrides: &[(&str, &str)] = &[("screen_detect", "0"), ("lossless_fsc", "2"), ("sdp", "0")];
+    let overrides: &[(&str, &str)] = &[("lossless_fsc", "2"), ("sdp", "0")];
     for case in [CASES[0], CASES[1], CASES[3]] {
         let name = format!("{case:?} {overrides:?}");
         let (forced_units, forced_source, forced_trace) = {
@@ -417,9 +412,7 @@ fn check_lossless_with_avm(
     overrides: &[&[(&str, &str)]],
     name: &str,
 ) {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for case in CASES {
         for &settings in overrides {
             let (units, source) = lossless_stream_of(content, case, 1, 8, settings);
@@ -485,10 +478,8 @@ fn avm_decodes_lossless_screen_row_to_the_source() {
 #[test]
 #[ignore = "needs SPLOT_AVM_DECODER"]
 fn avm_decodes_lossless_fsc_chroma_to_the_source() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
-    let overrides: &[(&str, &str)] = &[("screen_detect", "0"), ("lossless_fsc", "2"), ("sdp", "0")];
+    let avmdec = required_avm_decoder();
+    let overrides: &[(&str, &str)] = &[("lossless_fsc", "2"), ("sdp", "0")];
     for case in [CASES[0], CASES[1], CASES[3]] {
         let name = format!("{case:?} {overrides:?}");
         let (forced_units, forced_source, forced_trace) = {

@@ -31,6 +31,7 @@ fn tiled_stream(
     };
     config.disable_loopfilters_across_tiles = inside;
     config.threads = splot_parallel::ThreadCount::from(threads);
+    config.preset_overrides = vec![("tip_output".into(), "0".into())];
     let coder = IntraFrameCoder::new(&config).unwrap();
     let (units, expected, cores, _) =
         super::carry::planned_stream_of(&config, coder, panning_frame, 200);
@@ -109,9 +110,7 @@ fn filters_inside_tiles_decode_to_the_encoder_recon_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_filters_inside_tiles_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let mut config = config(256, 192, BitDepth::Eight, 6, 200);
     config.tiles = TileLayout::Uniform {
         cols_log2: 1,

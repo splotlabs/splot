@@ -281,9 +281,7 @@ fn denoise_combines_with_modes_slot_updates_and_single_picture() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_grain_denoise_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (name, chroma, bit_depth, update, overlap_32) in [
         (
             "denoise-420-8",

@@ -81,6 +81,27 @@ fn rejects_unsupported_settings() {
         Err(Error::InvalidFrameRate { .. })
     ));
     config = Config::new(64, 64);
+    config.min_keyint = NonZeroU32::new(9);
+    assert!(config.validate().is_ok());
+    config.keyint = NonZeroU32::new(8).unwrap();
+    assert!(matches!(
+        config.validate(),
+        Err(Error::MinKeyintAboveKeyint {
+            min_keyint: 9,
+            keyint: 8
+        })
+    ));
+    config.scene_cut = false;
+    assert!(matches!(
+        config.validate(),
+        Err(Error::MinKeyintWithoutSceneCut)
+    ));
+    config.single_picture = true;
+    assert!(matches!(
+        config.validate(),
+        Err(Error::SinglePictureWith { .. })
+    ));
+    config = Config::new(64, 64);
     config.rate_control = RateControlMode::ConstantQp { qp: 0 };
     assert!(config.validate().is_ok() && config.is_lossless());
     let refused = |config: &Config| match config.validate() {

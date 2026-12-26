@@ -34,6 +34,7 @@
 //! `T1 = BitDepth + p + log2w + log2h + 2 * EXTRA_BITS + odd - 18` (`p` counts
 //! the pair-summed sides), no sum leaves `i32`.
 
+use splot_core::simd::{SimdBackend, lanes_from_fn};
 use std::sync::LazyLock;
 
 use fearless_simd::{Simd, SimdBase, SimdCombine, SimdInt, SimdInto as _, SimdSplit, i32x4, i32x8};
@@ -417,12 +418,12 @@ fn pair_sum_scalar(tx: &ForwardTransform2d, residual: &[i32], out: &mut [i32]) {
 
 /// Sums row pairs directly when only the height is 64. A 64-sample width
 /// also requires adding the even and odd columns.
-fn pair_sum_simd(tx: &ForwardTransform2d, residual: &[i32], out: &mut [i32]) {
+fn pair_sum_simd(backend: SimdBackend, tx: &ForwardTransform2d, residual: &[i32], out: &mut [i32]) {
     let w = tx.coeff_width();
     let h = tx.coeff_height();
     let stride = w << usize::from(tx.pair_width);
     if splot_recon::encode_v4::misc::pair_sum_v4(
-        crate::simd_backend(),
+        Some(backend),
         stride,
         (w, h),
         (tx.pair_width, tx.pair_height),
@@ -431,16 +432,19 @@ fn pair_sum_simd(tx: &ForwardTransform2d, residual: &[i32], out: &mut [i32]) {
     ) {
         return;
     }
-    super::encode_simd!(simd => pair_sum_kernel(simd, tx, residual, out));
+    super::encode_simd!(Some(backend), simd => pair_sum_kernel(simd, tx, residual, out));
 }
 
 /// Adds corresponding columns of each source row pair into one output row.
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn sum_row_pairs<S: Simd, V: SimdInt<S, Element = i32>, const W: usize, const L: usize>(
     simd: S,
     residual: &[i32],
     out: &mut [i32],
 ) {
+    let residual = &residual[..W * 64];
+    let out = &mut out[..W * 32];
     let source_rows = residual.as_chunks::<W>().0;
     for ([top, bottom], dst) in source_rows
         .as_chunks::<2>()
@@ -460,7 +464,8 @@ fn sum_row_pairs<S: Simd, V: SimdInt<S, Element = i32>, const W: usize, const L:
     }
 }
 
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn pair_sum_kernel<S: Simd>(simd: S, tx: &ForwardTransform2d, residual: &[i32], out: &mut [i32]) {
     if !tx.pair_width {
         return match tx.log2_width {
@@ -479,7 +484,8 @@ fn pair_sum_kernel<S: Simd>(simd: S, tx: &ForwardTransform2d, residual: &[i32], 
 
 /// Reduces the adjacent columns of a 64-wide row, also adding the second
 /// source row when the height is 64.
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn sum_column_pairs<S: Simd, const ROWS: usize>(simd: S, residual: &[i32], out: &mut [i32]) {
     let source_rows = residual.as_chunks::<64>().0;
     for (rows, dst) in source_rows
@@ -515,6 +521,7 @@ fn round_shift(value: i32, shift: Shift) -> i32 {
 
 #[cfg(test)]
 pub(super) fn forward_scalar(
+    _: SimdBackend,
     tx: &ForwardTransform2d,
     residual: &[i32],
     coeffs: &mut [i32],
@@ -553,27 +560,33 @@ std::thread_local! {
 }
 
 pub(super) fn forward_simd(
+    backend: SimdBackend,
     tx: &ForwardTransform2d,
     residual: &[i32],
     coeffs: &mut [i32],
 ) -> Result<(), KernelError> {
     tx.check_buffers(residual, coeffs)?;
     if tx.pairs_samples() {
-        forward_paired_simd(tx, residual, coeffs);
+        forward_paired_simd(backend, tx, residual, coeffs);
     } else {
-        super::encode_simd!(simd => forward_kernel(simd, tx, residual, coeffs));
+        super::encode_simd!(Some(backend), simd => forward_kernel(simd, tx, residual, coeffs));
     }
     Ok(())
 }
 
-fn forward_paired_simd(tx: &ForwardTransform2d, residual: &[i32], coeffs: &mut [i32]) {
+fn forward_paired_simd(
+    backend: SimdBackend,
+    tx: &ForwardTransform2d,
+    residual: &[i32],
+    coeffs: &mut [i32],
+) {
     let mut scratch = PAIR_SCRATCH.take();
     let len = tx.coeff_width() * tx.coeff_height();
     if scratch.len() < len {
         scratch.resize(len, 0);
     }
-    pair_sum_simd(tx, residual, &mut scratch[..len]);
-    super::encode_simd!(simd => forward_kernel(simd, tx, &scratch[..len], coeffs));
+    pair_sum_simd(backend, tx, residual, &mut scratch[..len]);
+    super::encode_simd!(Some(backend), simd => forward_kernel(simd, tx, &scratch[..len], coeffs));
     PAIR_SCRATCH.set(scratch);
 }
 
@@ -624,33 +637,35 @@ fn products<'a, S: Simd, V: Lanes<S> + 'a, const N: usize, const NARROW: bool>(
 }
 
 /// The 4-point DCT.
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn dct4<S: Simd, V: Lanes<S>>(vals: [V; 4], w: &[i32; 6], shift: Shift) -> [V; 4] {
     let (e0, o0) = (vals[0] + vals[3], vals[0] - vals[3]);
     let (e1, o1) = (vals[1] + vals[2], vals[1] - vals[2]);
-    [
+    let terms = [
         (e0 + e1) * w[5],
         o1 * w[0] + o0 * w[1],
         (e0 - e1) * w[4],
         o1 * w[2] + o0 * w[3],
-    ]
-    .map(
+    ];
+    lanes_from_fn(
         #[inline(always)]
-        |v| v.round_shift(shift),
+        |i| terms[i].round_shift(shift),
     )
 }
 
 /// The 8-point DCT with the weights from `at` on.
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn dct8<S: Simd, V: Lanes<S>, const NARROW: bool>(
     vals: &[V; 8],
     (weights, at): (&Weights, usize),
     shift: Shift,
 ) -> [V; 8] {
     let sum = |x: usize| vals[x] + vals[7 - x];
-    let odd = [3, 2, 1, 0].map(
+    let odd = lanes_from_fn(
         #[inline(always)]
-        |x| vals[x] - vals[7 - x],
+        |i| vals[3 - i] - vals[4 + i],
     );
     let odd = products::<S, V, 4, NARROW>(&odd, (weights, at), shift);
     let odd = [odd(0), odd(1), odd(2), odd(3)];
@@ -663,7 +678,8 @@ fn dct8<S: Simd, V: Lanes<S>, const NARROW: bool>(
 
 /// Folds the first `N` of `vals` in place and writes the odd coefficients of
 /// that length to `out`. The differences fit 16 bits in both passes.
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn dct_odd<S: Simd, V: Lanes<S>, const N: usize, const HALF: usize>(
     vals: &mut [V],
     weights: (&Weights, usize),
@@ -690,62 +706,67 @@ fn dct_odd<S: Simd, V: Lanes<S>, const N: usize, const HALF: usize>(
 /// `vals` are residuals: then their 8-point differences fit 16 bits too.
 #[inline]
 fn transform_1d<S: Simd, V: Lanes<S>>(
+    simd: S,
     matrix: &ForwardMatrix,
     vals: &mut [V],
     out: &mut [V],
     shift: Shift,
     narrow: bool,
 ) {
-    match &matrix.plan {
-        MatrixPlan::Diagonal(scale) => {
-            for (dst, &src) in out.iter_mut().zip(vals.iter()) {
-                *dst = (src * *scale).round_shift(shift);
+    splot_core::in_scope!(
+        simd,
+        match &matrix.plan {
+            MatrixPlan::Diagonal(scale) => {
+                for (dst, &src) in out.iter_mut().zip(vals.iter()) {
+                    *dst = (src * *scale).round_shift(shift);
+                }
             }
-        }
-        MatrixPlan::Symmetric { weights } => {
-            if let (Some(vals), Some(weights), 4) =
-                (vals.first_chunk(), weights.each.first_chunk(), out.len())
-            {
-                return out.copy_from_slice(&dct4(*vals, weights, shift));
+            MatrixPlan::Symmetric { weights } => {
+                if let (Some(vals), Some(weights), 4) =
+                    (vals.first_chunk(), weights.each.first_chunk(), out.len())
+                {
+                    return out.copy_from_slice(&dct4(*vals, weights, shift));
+                }
+                let mut at = 0;
+                if out.len() == 32 {
+                    dct_odd::<S, V, 32, 16>(vals, (weights, at), out, shift);
+                    at += 256;
+                }
+                if out.len() >= 16 {
+                    dct_odd::<S, V, 16, 8>(vals, (weights, at), out, shift);
+                    at += 64;
+                }
+                if let Some(vals) = vals.first_chunk() {
+                    let step = out.len() / 8;
+                    let low = if PAIRS && narrow {
+                        dct8::<S, V, true>(vals, (weights, at), shift)
+                    } else {
+                        dct8::<S, V, false>(vals, (weights, at), shift)
+                    };
+                    for (out, v) in out.iter_mut().step_by(step).zip(low) {
+                        *out = v;
+                    }
+                }
             }
-            let mut at = 0;
-            if out.len() == 32 {
-                dct_odd::<S, V, 32, 16>(vals, (weights, at), out, shift);
-                at += 256;
-            }
-            if out.len() >= 16 {
-                dct_odd::<S, V, 16, 8>(vals, (weights, at), out, shift);
-                at += 64;
-            }
-            if let Some(vals) = vals.first_chunk() {
-                let step = out.len() / 8;
-                let low = if PAIRS && narrow {
-                    dct8::<S, V, true>(vals, (weights, at), shift)
-                } else {
-                    dct8::<S, V, false>(vals, (weights, at), shift)
-                };
-                for (out, v) in out.iter_mut().step_by(step).zip(low) {
-                    *out = v;
+            MatrixPlan::Dense { transposed } => {
+                if let Some(vals) = vals.as_array::<4>() {
+                    dense(vals, transposed, out, shift, narrow);
+                } else if let Some(vals) = vals.as_array::<8>() {
+                    dense(vals, transposed, out, shift, narrow);
+                } else if let Some(vals) = vals.as_array::<16>() {
+                    dense(vals, transposed, out, shift, true);
                 }
             }
         }
-        MatrixPlan::Dense { transposed } => {
-            if let Some(vals) = vals.as_array::<4>() {
-                dense(vals, transposed, out, shift, narrow);
-            } else if let Some(vals) = vals.as_array::<8>() {
-                dense(vals, transposed, out, shift, narrow);
-            } else if let Some(vals) = vals.as_array::<16>() {
-                dense(vals, transposed, out, shift, true);
-            }
-        }
-    }
+    );
 }
 
 /// Whether [`products`] of 16-bit values are faster.
 const PAIRS: bool = cfg!(target_arch = "x86_64");
 
 /// Writes all [`products`] of `xs` and `weights` to `out`.
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn dense<S: Simd, V: Lanes<S>, const N: usize>(
     xs: &[V; N],
     weights: &Weights,
@@ -755,14 +776,16 @@ fn dense<S: Simd, V: Lanes<S>, const N: usize>(
 ) {
     if PAIRS && narrow {
         let row = products::<S, V, N, true>(xs, (weights, 0), shift);
-        out.iter_mut()
-            .enumerate()
-            .for_each(|(k, out)| *out = row(k));
+        out.iter_mut().enumerate().for_each(
+            #[inline(always)]
+            |(k, out)| *out = row(k),
+        );
     } else {
         let row = products::<S, V, N, false>(xs, (weights, 0), shift);
-        out.iter_mut()
-            .enumerate()
-            .for_each(|(k, out)| *out = row(k));
+        out.iter_mut().enumerate().for_each(
+            #[inline(always)]
+            |(k, out)| *out = row(k),
+        );
     }
 }
 
@@ -798,29 +821,55 @@ fn transpose_halves<S: Simd>(rows: [i32x8<S>; 4]) -> [i32x8<S>; 4] {
             }
         );
         let simd = rows[0].simd;
-        return in_lanes(t, rows.map(Into::into)).map(|v| v.simd_into(simd));
+        let lanes = in_lanes(
+            t,
+            lanes_from_fn(
+                #[inline(always)]
+                |i| rows[i].into(),
+            ),
+        );
+        return lanes_from_fn(
+            #[inline(always)]
+            |i| lanes[i].simd_into(simd),
+        );
     }
-    let [a, b, c, d] = rows.map(SimdSplit::split);
+    let [a, b, c, d] = lanes_from_fn(
+        #[inline(always)]
+        |i| rows[i].split(),
+    );
     let low = transpose4([a.0, b.0, c.0, d.0]);
     let high = transpose4([a.1, b.1, c.1, d.1]);
-    core::array::from_fn(|i| low[i].combine(high[i]))
+    lanes_from_fn(
+        #[inline(always)]
+        |i| low[i].combine(high[i]),
+    )
 }
 
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn transpose8<S: Simd>(rows: [i32x8<S>; 8]) -> [i32x8<S>; 8] {
-    let halves = rows.map(SimdSplit::split);
-    let left = transpose_halves(core::array::from_fn(|r| {
-        halves[r].0.combine(halves[r + 4].0)
-    }));
-    let right = transpose_halves(core::array::from_fn(|r| {
-        halves[r].1.combine(halves[r + 4].1)
-    }));
-    core::array::from_fn(|k| if k < 4 { left[k] } else { right[k - 4] })
+    let halves: [_; 8] = lanes_from_fn(
+        #[inline(always)]
+        |i| rows[i].split(),
+    );
+    let left = transpose_halves(lanes_from_fn(
+        #[inline(always)]
+        |r| halves[r].0.combine(halves[r + 4].0),
+    ));
+    let right = transpose_halves(lanes_from_fn(
+        #[inline(always)]
+        |r| halves[r].1.combine(halves[r + 4].1),
+    ));
+    lanes_from_fn(
+        #[inline(always)]
+        |k| if k < 4 { left[k] } else { right[k - 4] },
+    )
 }
 
 /// Register-resident square 2D forward transform for 4x4 and 8x8 blocks with a
 /// symmetric row matrix.
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn forward_square_in_reg<S: Simd, V: Lanes<S>, const N: usize>(
     simd: S,
     tx: &ForwardTransform2d,
@@ -828,14 +877,15 @@ fn forward_square_in_reg<S: Simd, V: Lanes<S>, const N: usize>(
     coeffs: &mut [i32],
     transpose: fn([V; N]) -> [V; N],
 ) {
-    let mut rows = transpose(core::array::from_fn(|r| {
-        V::from_slice(simd, &input[r * N..r * N + N])
-    }));
+    let mut rows = transpose(lanes_from_fn(
+        #[inline(always)]
+        |r| V::from_slice(simd, &input[r * N..r * N + N]),
+    ));
     let mut mid = [V::splat(simd, 0); N];
-    transform_1d::<S, V>(tx.row, &mut rows, &mut mid, tx.row_shift, true);
+    transform_1d::<S, V>(simd, tx.row, &mut rows, &mut mid, tx.row_shift, true);
     let mut cols = transpose(mid);
     let mut out = [V::splat(simd, 0); N];
-    transform_1d::<S, V>(tx.col, &mut cols, &mut out, tx.col_shift, false);
+    transform_1d::<S, V>(simd, tx.col, &mut cols, &mut out, tx.col_shift, false);
     for (dst, v) in coeffs.chunks_exact_mut(N).zip(out) {
         v.store_slice(dst);
     }
@@ -929,15 +979,18 @@ fn quads_mut<const ROWS: usize>(rows: &mut [i32], width: usize) -> [&mut [[i32; 
 impl<S: Simd> Lanes<S> for i32x4<S> {
     const ROWS: usize = 4;
 
-    #[inline]
+    #[inline(always)]
     fn load_columns(simd: S, rows: &[i32], width: usize, columns: &mut [Self]) {
         let rows = quads::<4>(rows, width);
         for (x, columns) in columns.as_chunks_mut().0.iter_mut().enumerate() {
-            *columns = transpose4(rows.map(|row| Self::load_array(simd, row[x])));
+            *columns = transpose4(splot_core::simd::lanes_from_fn(
+                #[inline(always)]
+                |i| Self::load_array(simd, rows[i][x]),
+            ));
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn store_columns(columns: &[Self], rows: &mut [i32], width: usize) {
         let mut rows = quads_mut::<4>(rows, width);
         for (x, columns) in columns.as_chunks().0.iter().enumerate() {
@@ -973,16 +1026,19 @@ impl<S: Simd> Lanes<S> for i32x4<S> {
 impl<S: Simd> Lanes<S> for i32x8<S> {
     const ROWS: usize = 8;
 
-    #[inline]
+    #[inline(always)]
     fn load_columns(simd: S, rows: &[i32], width: usize, columns: &mut [Self]) {
         let rows = quads::<8>(rows, width);
         for (x, columns) in columns.as_chunks_mut().0.iter_mut().enumerate() {
             let half = |r: usize| i32x4::load_array(simd, rows[r][x]);
-            *columns = transpose_halves(core::array::from_fn(|r| half(r).combine(half(r + 4))));
+            *columns = transpose_halves(lanes_from_fn(
+                #[inline(always)]
+                |r| half(r).combine(half(r + 4)),
+            ));
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn store_columns(columns: &[Self], rows: &mut [i32], width: usize) {
         let (top, bottom) = rows.split_at_mut(4 * width);
         let rows = [quads_mut::<4>(top, width), quads_mut::<4>(bottom, width)];
@@ -1057,19 +1113,26 @@ fn row_pass<S: Simd, V: Lanes<S>>(
     out: &mut [i32],
     scale: Option<i32>,
 ) {
-    let width = tx.coeff_width();
-    let strip = V::ROWS * width;
-    with_vec_pair::<S, V>(simd, width, |columns, freqs| {
-        for (input, out) in input.chunks_exact(strip).zip(out.chunks_exact_mut(strip)) {
-            V::load_columns(simd, input, width, columns);
-            transform_1d::<S, V>(tx.row, columns, freqs, tx.row_shift, true);
-            if let Some(scale) = scale {
-                for v in freqs.iter_mut() {
-                    *v = (*v * scale).round_shift(tx.col_shift);
+    splot_core::in_scope!(simd, {
+        let width = tx.coeff_width();
+        let strip = V::ROWS * width;
+        with_vec_pair::<S, V>(
+            simd,
+            width,
+            #[inline(always)]
+            |columns, freqs| {
+                for (input, out) in input.chunks_exact(strip).zip(out.chunks_exact_mut(strip)) {
+                    V::load_columns(simd, input, width, columns);
+                    transform_1d::<S, V>(simd, tx.row, columns, freqs, tx.row_shift, true);
+                    if let Some(scale) = scale {
+                        for v in freqs.iter_mut() {
+                            *v = (*v * scale).round_shift(tx.col_shift);
+                        }
+                    }
+                    V::store_columns(freqs, out, width);
                 }
-            }
-            V::store_columns(freqs, out, width);
-        }
+            },
+        );
     });
 }
 
@@ -1081,15 +1144,22 @@ fn column_pass<S: Simd, V: Lanes<S>>(
     coeffs: &mut [i32],
     fill: impl Fn(usize, &mut [V]),
 ) {
-    let (width, height) = (tx.coeff_width(), tx.coeff_height());
-    with_vec_pair::<S, V>(simd, height, |rows, freqs| {
-        for strip in (0..width).step_by(V::ROWS) {
-            fill(strip, rows);
-            transform_1d::<S, V>(tx.col, rows, freqs, tx.col_shift, false);
-            for (out, v) in coeffs[strip..].chunks_mut(width).zip(&*freqs) {
-                v.store_slice(&mut out[..V::ROWS]);
-            }
-        }
+    splot_core::in_scope!(simd, {
+        let (width, height) = (tx.coeff_width(), tx.coeff_height());
+        with_vec_pair::<S, V>(
+            simd,
+            height,
+            #[inline(always)]
+            |rows, freqs| {
+                for strip in (0..width).step_by(V::ROWS) {
+                    fill(strip, rows);
+                    transform_1d::<S, V>(simd, tx.col, rows, freqs, tx.col_shift, false);
+                    for (out, v) in coeffs[strip..].chunks_mut(width).zip(&*freqs) {
+                        v.store_slice(&mut out[..V::ROWS]);
+                    }
+                }
+            },
+        );
     });
 }
 
@@ -1101,11 +1171,17 @@ fn column_pass_of<S: Simd, V: Lanes<S>>(
     input: &[i32],
     coeffs: &mut [i32],
 ) {
-    column_pass::<S, V>(simd, tx, coeffs, |strip, rows| {
-        for (v, row) in rows.iter_mut().zip(input[strip..].chunks(tx.coeff_width())) {
-            *v = V::from_slice(simd, &row[..V::ROWS]);
-        }
-    });
+    column_pass::<S, V>(
+        simd,
+        tx,
+        coeffs,
+        #[inline(always)]
+        |strip, rows| {
+            for (v, row) in rows.iter_mut().zip(input[strip..].chunks(tx.coeff_width())) {
+                *v = V::from_slice(simd, &row[..V::ROWS]);
+            }
+        },
+    );
 }
 
 /// Both passes for a symmetric row matrix.
@@ -1130,7 +1206,8 @@ fn forward_2d<S: Simd>(
     }
 }
 
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn forward_kernel<S: Simd>(simd: S, tx: &ForwardTransform2d, input: &[i32], coeffs: &mut [i32]) {
     let (w, h) = (tx.coeff_width(), tx.coeff_height());
     if let (MatrixPlan::Diagonal(rs), MatrixPlan::Diagonal(cs)) = (&tx.row.plan, &tx.col.plan) {
@@ -1183,24 +1260,35 @@ fn forward_lanes<S: Simd, V: Lanes<S>>(
     input: &[i32],
     coeffs: &mut [i32],
 ) {
-    let w = tx.coeff_width();
-    column_pass::<S, V>(simd, tx, coeffs, |strip, tmp| {
-        if let MatrixPlan::Diagonal(scale) = tx.row.plan {
-            for (slot, x_row) in tmp.iter_mut().zip(input.chunks_exact(w)) {
-                *slot = (V::from_slice(simd, &x_row[strip..strip + V::ROWS]) * scale)
-                    .round_shift(tx.row_shift);
-            }
-        } else {
-            for (slot, x_row) in tmp.iter_mut().zip(input.chunks_exact(w)) {
-                let mut acc = V::splat(simd, 0);
-                let rows = tx.row.raw.chunks_exact(4 * w);
-                for (samples, rows) in x_row.as_chunks().0.iter().zip(rows) {
-                    let row = |i: usize| V::from_slice(simd, &rows[i * w + strip..][..V::ROWS]);
-                    acc = acc.add_products(&core::array::from_fn(row), samples);
+    splot_core::in_scope!(simd, {
+        let w = tx.coeff_width();
+        column_pass::<S, V>(
+            simd,
+            tx,
+            coeffs,
+            #[inline(always)]
+            |strip, tmp| {
+                if let MatrixPlan::Diagonal(scale) = tx.row.plan {
+                    for (slot, x_row) in tmp.iter_mut().zip(input.chunks_exact(w)) {
+                        *slot = (V::from_slice(simd, &x_row[strip..strip + V::ROWS]) * scale)
+                            .round_shift(tx.row_shift);
+                    }
+                } else {
+                    for (slot, x_row) in tmp.iter_mut().zip(input.chunks_exact(w)) {
+                        let mut acc = V::splat(simd, 0);
+                        let rows = tx.row.raw.chunks_exact(4 * w);
+                        for (samples, rows) in x_row.as_chunks().0.iter().zip(rows) {
+                            let row = {
+                                #[inline(always)]
+                                |i: usize| V::from_slice(simd, &rows[i * w + strip..][..V::ROWS])
+                            };
+                            acc = acc.add_products(&splot_core::simd::lanes_from_fn(row), samples);
+                        }
+                        *slot = acc.round_shift(tx.row_shift);
+                    }
                 }
-                *slot = acc.round_shift(tx.row_shift);
-            }
-        }
+            },
+        );
     });
 }
 
@@ -1212,10 +1300,11 @@ fn forward_lanes<S: Simd, V: Lanes<S>>(
 /// transforms the differences to the previous sample along it, which the
 /// § 7.14.4 cumulative sum after the inverse transform maps back.
 pub(crate) fn forward_lossless_4x4(
+    backend: SimdBackend,
     residual: &[i32; 16],
     dpcm: Option<splot_recon::DpcmDirection>,
 ) -> [i32; 16] {
-    super::encode_simd!(simd => walsh_hadamard_kernel(simd, residual, dpcm))
+    super::encode_simd!(Some(backend), simd => walsh_hadamard_kernel(simd, residual, dpcm))
 }
 
 /// [`forward_lossless_4x4`]: the column pass runs on the four row vectors at

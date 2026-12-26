@@ -177,7 +177,9 @@ fn predict_u8(backend: SimdBackend, block: &Block<'_, u8>, sink: &mut Sink<'_>) 
 #[expect(clippy::inline_always, reason = "measured put hot path")]
 #[inline(always)]
 pub(super) fn put(backend: SimdBackend, block: &Block<'_, u8>, output: &mut [u8], stride: usize) {
-    if block.horizontal.is_none() && block.vertical.is_none() && block::copy(block, output, stride)
+    if block.horizontal.is_none()
+        && block.vertical.is_none()
+        && block::copy(backend, block, output, stride)
     {
         return;
     }

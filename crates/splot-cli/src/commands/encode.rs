@@ -15,8 +15,9 @@ use splot_encode::cli_driver::{
     parse_mastering_display, parse_preset_set, parse_sar, parse_sequence_change, parse_tiles,
 };
 use splot_encode::{
-    ChromaSamplePosition, Config, ContentLightLevel, CroppingWindow, FilmGrainBlockSize, FrameHash,
-    LevelIdx, MasteringDisplay, Preset, ThreadCount, Tier, TileLayout, Tune,
+    ChromaSamplePosition, Config, ContentClass, ContentLightLevel, CroppingWindow,
+    FilmGrainBlockSize, FrameHash, LevelIdx, MasteringDisplay, Preset, ThreadCount, Tier,
+    TileLayout, Tune,
 };
 
 use crate::progress::{Meter, ProgressMode, Status};
@@ -211,9 +212,18 @@ pub(crate) struct EncodeArgs {
     /// Every output frame carries an MD5 decoded frame hash metadata OBU (AV2 § 6.16.13) of its samples before film grain, after its frame.
     #[arg(long, value_enum)]
     frame_hash: Option<FrameHashArg>,
-    /// Distance between key frames, in frames.
+    /// The most frames from one key frame to the next; a scene cut can start a key frame earlier.
     #[arg(long, default_value_t = Config::DEFAULT_KEYINT)]
     keyint: NonZeroU32,
+    /// The fewest frames from a key frame to a key frame at a scene cut, at most `--keyint`. By default 16, or 1 with temporal layers and where `--content auto` finds other content. A scene that starts earlier gets no key frame, so no decoder can start there.
+    #[arg(long, value_name = "FRAMES", conflicts_with_all = ["no_scene_cut", "still"])]
+    min_keyint: Option<NonZeroU32>,
+    /// Start no key frames at scene cuts, only one every `--keyint` frames.
+    #[arg(long)]
+    no_scene_cut: bool,
+    /// The content: `screen` for text and user interfaces, `natural` for camera content and animation, or `auto` to look at the source at each key frame and scene cut.
+    #[arg(long, value_enum, value_name = "CLASS", default_value = "auto")]
+    content: ContentArg,
     /// Start a new coded video sequence at input frame FRAME with dimensions WxH; repeat with strictly increasing frame indices > 0. Dimension changes require `--output-format annexb`.
     #[arg(long, value_name = "FRAME:WxH", value_parser = parse_sequence_change)]
     sequence_change: Vec<(u64, u32, u32)>,
@@ -265,6 +275,7 @@ val_enum!(
     OutputFormat { Ivf, Annexb },
     TierArg { Auto, Main, High },
     TuneArg => Tune { Psnr, Ssim, Vq },
+    ContentArg => ContentClass { Auto, Screen, Natural },
 );
 
 macro_rules! build_req {
@@ -330,13 +341,15 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
             resize_denominator, bridge_frames, crop, profile, film_grain, denoise_noise_level,
             film_grain_overlap, film_grain_update, cbr_padding, color_primaries,
             transfer_characteristics, matrix_coefficients, sar, timing_info, mastering_display,
-            content_light, timecode, temporal_point_info, scan_type_info, keyint, stats
+            content_light, timecode, temporal_point_info, scan_type_info, keyint, min_keyint, stats
         ];
         clone: [
             input, output, preset_set, tiles, tile_widths, tile_heights, resize_schedule, icc,
             itut_t35, user_data_unregistered, banding_hints, sequence_change
         ];
         ivf: args.output_format == OutputFormat::Ivf,
+        scene_cut: !args.no_scene_cut,
+        content_class: args.content.into(),
         cbr: args.rc == Some(RcMode::Cbr),
         tune: args.tune.into(),
         level: args.level.0,

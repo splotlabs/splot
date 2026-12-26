@@ -12,6 +12,7 @@ use fearless_simd::{
     Simd, SimdBase, SimdCombine as _, SimdInt as _, SimdIntWiden as _, SimdNarrow as _,
     SimdSplit as _, SimdWiden as _, i16x16, i32x8, i64x4, u8x32,
 };
+use splot_core::simd::SimdBackend;
 use splot_recon::{ReconSample, SummedSample as _};
 
 use super::distortion::{packs, products};
@@ -30,6 +31,7 @@ const BATCH: usize = 1 << 14;
 /// of any mask.
 #[cfg(test)]
 pub(crate) fn terms_scalar<T: ReconSample>(
+    _: SimdBackend,
     (s, stride): (&[T], usize),
     (p0, p1): (&[T], &[T]),
     dims: BlockDims,
@@ -53,28 +55,39 @@ pub(crate) fn terms_scalar<T: ReconSample>(
 
 /// [`terms_scalar`] in 16 lanes.
 pub(crate) fn terms_simd<T: ReconSample>(
+    backend: SimdBackend,
     (s, stride): (&[T], usize),
     (p0, p1): (&[T], &[T]),
     dims: BlockDims,
     de: &mut [i32],
     ee: &mut [i32],
 ) -> [i64; 4] {
-    let len = dims.width() * dims.height();
-    if len > BATCH {
-        let height = dims.height() / 2;
-        let dims = BlockDims { height, ..dims };
-        let ((p0, p0_rest), (p1, p1_rest)) = (p0.split_at(len / 2), p1.split_at(len / 2));
-        let (de, de_rest) = de.split_at_mut(len / 2);
-        let (ee, ee_rest) = ee.split_at_mut(len / 2);
-        let sums = terms_simd((s, stride), (p0, p1), dims, de, ee);
-        let rest = (&s[height * stride..], stride);
-        let rest = terms_simd(rest, (p0_rest, p1_rest), dims, de_rest, ee_rest);
-        return core::array::from_fn(|i| sums[i] + rest[i]);
-    }
-    super::encode_simd!(simd => terms_kernel(simd, (s, stride), (p0, p1), dims, de, ee))
+    super::encode_simd!(Some(backend), simd => {
+        let width = dims.width();
+        let height = dims.height().min(BATCH / width);
+        let batch = BlockDims { height, ..dims };
+        let mut totals = [0; 4];
+        for row in (0..dims.height()).step_by(height) {
+            let at = row * width;
+            let source = (&s[row * stride..], stride);
+            let scores = terms_kernel(
+                simd,
+                source,
+                (&p0[at..], &p1[at..]),
+                batch,
+                &mut de[at..],
+                &mut ee[at..],
+            );
+            for (total, score) in totals.iter_mut().zip(scores) {
+                *total += score;
+            }
+        }
+        totals
+    })
 }
 
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn terms_kernel<S: Simd, T: ReconSample>(
     simd: S,
     s: (&[T], usize),
@@ -109,16 +122,19 @@ fn terms_kernel<S: Simd, T: ReconSample>(
             }
         },
     );
-    sums.map(|sum| {
-        let (lo, hi) = sum.widen();
-        (lo + hi).reduce_sum()
-    })
+    splot_core::simd::lanes_from_fn(
+        #[inline(always)]
+        |i| {
+            let (lo, hi) = sums[i].widen();
+            (lo + hi).reduce_sum()
+        },
+    )
 }
 
 /// `[Σm·de, Σm·ee, Σm²·ee]` of the mask `mask` over the terms of
 /// [`terms_scalar`].
 #[cfg(test)]
-pub(crate) fn mask_moments_scalar(mask: &[u8], de: &[i32], ee: &[i32]) -> [i64; 3] {
+pub(crate) fn mask_moments_scalar(_: SimdBackend, mask: &[u8], de: &[i32], ee: &[i32]) -> [i64; 3] {
     mask.iter()
         .zip(de)
         .zip(ee)
@@ -131,12 +147,17 @@ pub(crate) fn mask_moments_scalar(mask: &[u8], de: &[i32], ee: &[i32]) -> [i64; 
 
 /// [`mask_moments_scalar`] of masks up to 64 over terms from `-2^30` to
 /// `2^30 - 1`. The length is a multiple of 16.
-pub(crate) fn mask_moments_simd(mask: &[u8], de: &[i32], ee: &[i32]) -> [i64; 3] {
+pub(crate) fn mask_moments_simd(
+    backend: SimdBackend,
+    mask: &[u8],
+    de: &[i32],
+    ee: &[i32],
+) -> [i64; 3] {
     assert!(mask.len().is_multiple_of(16));
     let mask = mask.as_chunks().0;
     let (de, ee) = (de.as_chunks().0, ee.as_chunks().0);
     let (de, ee) = (&de[..mask.len()], &ee[..mask.len()]);
-    super::encode_simd!(simd => {
+    super::encode_simd!(Some(backend), simd => {
         let load = {
             #[inline(always)]
             |terms: &[i32; 16]| {
@@ -201,7 +222,8 @@ pub(crate) const CELLS: usize = 64;
 
 /// The sum of the `width`x`height` samples of `terms` in each cell, at most
 /// 64 samples: compound terms fit in `i32`.
-pub(crate) fn cell_sums((width, height): (usize, usize), terms: &[i32]) -> [i32; CELLS] {
+#[cfg(test)]
+fn cell_sums((width, height): (usize, usize), terms: &[i32]) -> [i32; CELLS] {
     let mut sums = [0; CELLS];
     let bands = terms.chunks_exact(width * (height / 8));
     for (cells, band) in sums.chunks_exact_mut(8).zip(bands) {
@@ -218,6 +240,7 @@ pub(crate) fn cell_sums((width, height): (usize, usize), terms: &[i32]) -> [i32;
 /// terms of a block.
 #[cfg(test)]
 pub(crate) fn wedge_moments_scalar(
+    backend: SimdBackend,
     cells: &[[u8; CELLS]],
     size: (usize, usize),
     (de, ee): (&[i32], &[i32]),
@@ -225,18 +248,19 @@ pub(crate) fn wedge_moments_scalar(
 ) {
     let (de, ee) = (cell_sums(size, de), cell_sums(size, ee));
     for (out, cells) in out.iter_mut().zip(cells) {
-        *out = mask_moments_scalar(cells, &de, &ee);
+        *out = mask_moments_scalar(backend, cells, &de, &ee);
     }
 }
 
 /// [`wedge_moments_scalar`] of a block with sides from 8 to 64.
 pub(crate) fn wedge_moments_simd(
+    backend: SimdBackend,
     cells: &[[u8; CELLS]],
     size: (usize, usize),
     (de, ee): (&[i32], &[i32]),
     out: &mut [[i64; 3]],
 ) {
-    super::encode_simd!(simd => {
+    super::encode_simd!(Some(backend), simd => {
         let (de, ee) = (cell_rows(simd, size, de), cell_rows(simd, size, ee));
         for (out, cells) in out.iter_mut().zip(cells) {
             *out = moments(simd, cells.as_chunks().0, #[inline(always)] |i| [de[i % 4], ee[i % 4]]);
@@ -245,8 +269,50 @@ pub(crate) fn wedge_moments_simd(
 }
 
 /// [`cell_sums`] of a block, two rows of cells in each vector pair.
-#[inline]
-fn cell_rows<S: Simd>(simd: S, (width, height): (usize, usize), terms: &[i32]) -> [Halves<S>; 4] {
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn cell_rows<S: Simd>(simd: S, size: (usize, usize), terms: &[i32]) -> [Halves<S>; 4] {
+    let rows = cell_totals(
+        simd,
+        size,
+        terms,
+        #[inline(always)]
+        |g| i32x8::load_array_ref(simd, g),
+    );
+    splot_core::simd::lanes_from_fn(
+        #[inline(always)]
+        |i| Halves::new(rows[2 * i], rows[2 * i + 1]),
+    )
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(crate) fn mask_cells<S: Simd>(simd: S, size: (usize, usize), mask: &[u8]) -> [u8; CELLS] {
+    let area = (size.0 * size.1 / CELLS) as u32;
+    let sums = cell_totals(
+        simd,
+        size,
+        mask,
+        #[inline(always)]
+        |g| super::load_as_u32(simd, g).cast_signed(),
+    );
+    let mut cells = [0; CELLS];
+    for (out, sum) in cells.chunks_exact_mut(8).zip(sums) {
+        let rounded = (sum.cast_unsigned() + area / 2) >> area.trailing_zeros();
+        let (lo, hi) = rounded.split();
+        super::store8(lo.relaxed_narrow(hi), out);
+    }
+    cells
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn cell_totals<S: Simd, T>(
+    simd: S,
+    (width, height): (usize, usize),
+    terms: &[T],
+    load: impl Fn(&[T; 8]) -> i32x8<S>,
+) -> [i32x8<S>; 8] {
     let zero = i32x8::splat(simd, 0);
     let mut rows = [zero; 8];
     for (out, band) in rows
@@ -257,7 +323,7 @@ fn cell_rows<S: Simd>(simd: S, (width, height): (usize, usize), terms: &[i32]) -
         let mut sums = [zero; 8];
         for (i, sum) in sums[..count].iter_mut().enumerate() {
             for row in band.chunks_exact(width) {
-                *sum += i32x8::load_array_ref(simd, &row.as_chunks().0[i]);
+                *sum += load(&row.as_chunks().0[i]);
             }
         }
         while count > 1 {
@@ -269,18 +335,20 @@ fn cell_rows<S: Simd>(simd: S, (width, height): (usize, usize), terms: &[i32]) -
         }
         *out = sums[0];
     }
-    let pair = {
-        #[inline(always)]
-        |i: usize| Halves::new(rows[2 * i], rows[2 * i + 1])
-    };
-    [pair(0), pair(1), pair(2), pair(3)]
+    rows
 }
 
 /// The § 7.13.3.28 difference weight of `p0` over `p1` at sample precision:
 /// `min(38 + (|p0 - p1| >> shift) / 16, 64)`, where `shift` is the bit
 /// depth above 8.
 #[cfg(test)]
-pub(crate) fn diff_mask_scalar<T: ReconSample>(p0: &[T], p1: &[T], shift: u32, out: &mut [u8]) {
+pub(crate) fn diff_mask_scalar<T: ReconSample>(
+    _: SimdBackend,
+    p0: &[T],
+    p1: &[T],
+    shift: u32,
+    out: &mut [u8],
+) {
     let (p0, p1) = (&p0[..out.len()], &p1[..out.len()]);
     for ((o, &a), &b) in out.iter_mut().zip(p0).zip(p1) {
         let diff = a.to_u16().abs_diff(b.to_u16()) >> shift;
@@ -290,23 +358,24 @@ pub(crate) fn diff_mask_scalar<T: ReconSample>(p0: &[T], p1: &[T], shift: u32, o
 
 /// [`diff_mask_scalar`] over 32 samples at a time. A sample of `8 + shift`
 /// bits adds at most 15, so no weight reaches the limit.
-pub(crate) fn diff_mask_simd<T: ReconSample>(p0: &[T], p1: &[T], shift: u32, out: &mut [u8]) {
+pub(crate) fn diff_mask_simd<T: ReconSample>(
+    backend: SimdBackend,
+    p0: &[T],
+    p1: &[T],
+    shift: u32,
+    out: &mut [u8],
+) {
     let (p0, p1) = (&p0[..out.len()], &p1[..out.len()]);
     if let (Some(p0), Some(p1)) = (T::u16_slice(p0), T::u16_slice(p1))
-        && splot_recon::encode_v4::misc::compound_diff_mask_v4(
-            crate::simd_backend(),
-            p0,
-            p1,
-            shift,
-            out,
-        )
+        && splot_recon::encode_v4::misc::compound_diff_mask_v4(Some(backend), p0, p1, shift, out)
     {
         return;
     }
-    super::encode_simd!(simd => diff_mask_kernel(simd, p0, p1, shift, out));
+    super::encode_simd!(Some(backend), simd => diff_mask_kernel(simd, p0, p1, shift, out));
 }
 
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn diff_mask_kernel<S: Simd, T: ReconSample>(
     simd: S,
     p0: &[T],
@@ -347,13 +416,14 @@ mod tests {
     use super::*;
 
     fn check_terms<T: ReconSample>((w, h): (usize, usize)) {
+        let backend = crate::test_simd_backend();
         let (dims, len, stride) = (BlockDims::new(w, h).unwrap(), w * h, w + 3);
         for [s, p0, p1] in test_rows::<T, 3>(stride * h) {
             let mut terms = [(); 2].map(|()| [(); 2].map(|()| vec![-9; len + GUARDS]));
             let [[de, ee], [scalar_de, scalar_ee]] = &mut terms;
             let (s, preds) = ((&s[..], stride), (&p0[..len], &p1[..len]));
-            let sums = terms_simd(s, preds, dims, de, ee);
-            let scalar = terms_scalar(s, preds, dims, scalar_de, scalar_ee);
+            let sums = terms_simd(backend, s, preds, dims, de, ee);
+            let scalar = terms_scalar(backend, s, preds, dims, scalar_de, scalar_ee);
             assert_eq!(sums, scalar, "{dims:?} {}", T::TYPE_NAME);
             assert!(terms[0] == terms[1], "{dims:?} {}", T::TYPE_NAME);
         }
@@ -377,9 +447,10 @@ mod tests {
     }
 
     fn check_diff_mask<T: ReconSample>(p0: &[T], p1: &[T], shift: u32) -> Vec<u8> {
+        let backend = crate::test_simd_backend();
         let mut masks = [(); 2].map(|()| vec![0xff; p0.len() + GUARDS]);
-        diff_mask_simd(p0, p1, shift, &mut masks[0][..p0.len()]);
-        diff_mask_scalar(p0, p1, shift, &mut masks[1][..p0.len()]);
+        diff_mask_simd(backend, p0, p1, shift, &mut masks[0][..p0.len()]);
+        diff_mask_scalar(backend, p0, p1, shift, &mut masks[1][..p0.len()]);
         let [simd, scalar] = masks;
         assert_eq!(simd, scalar, "{} {}", p0.len(), T::TYPE_NAME);
         simd
@@ -410,11 +481,12 @@ mod tests {
             p1 in prop::collection::vec(0u16..200, 32),
             mask in prop::collection::vec(0u8..=64, 32),
         ) {
+            let backend = crate::test_simd_backend();
             let len = s.len();
             let (mut de, mut ee) = (vec![0; len], vec![0; len]);
             let dims = BlockDims::new(8, 4).unwrap();
-            let [dd, _, _, floor] = terms_simd((&s, 8), (&p0, &p1), dims, &mut de, &mut ee);
-            let [mde, _, mmee] = mask_moments_simd(&mask, &de, &ee);
+            let [dd, _, _, floor] = terms_simd(backend, (&s, 8), (&p0, &p1), dims, &mut de, &mut ee);
+            let [mde, _, mmee] = mask_moments_simd(backend, &mask, &de, &ee);
             let explicit: i64 = (0..len)
                 .map(|i| {
                     let (m, a, b) = (i64::from(mask[i]), i64::from(p0[i]), i64::from(p1[i]));
@@ -430,6 +502,7 @@ mod tests {
     /// Random and extreme terms, and more samples than one batch of sums holds.
     #[test]
     fn moments_match_scalar() {
+        let backend = crate::test_simd_backend();
         let limit = 1 << 30;
         let terms = |len: usize, seed: u32| -> Vec<i32> {
             let low = test_samples(len, 16, seed);
@@ -449,8 +522,12 @@ mod tests {
                 (vec![64; len], vec![limit - 1; len], vec![limit - 1; len]),
                 (vec![64; len], vec![0x7fff; len], vec![-limit; len]),
             ] {
-                let moments = mask_moments_simd(&mask, &de, &ee);
-                assert_eq!(moments, mask_moments_scalar(&mask, &de, &ee), "{len}");
+                let moments = mask_moments_simd(backend, &mask, &de, &ee);
+                assert_eq!(
+                    moments,
+                    mask_moments_scalar(backend, &mask, &de, &ee),
+                    "{len}"
+                );
             }
         }
     }
@@ -458,6 +535,7 @@ mod tests {
     /// Every block size with wedges, with random terms and the largest ones.
     #[test]
     fn wedge_moments_match_scalar() {
+        let backend = crate::test_simd_backend();
         let cells: Vec<u8> = (0..9 * CELLS).map(|i| (i * 7 % 65) as u8).collect();
         let cells = cells.as_chunks().0;
         for size in [8, 16, 32, 64]
@@ -469,14 +547,22 @@ mod tests {
                 let terms = test_samples(len, 16, seed).into_iter();
                 terms.map(|x| (i32::from(x) - 32_768) * 31).collect()
             };
+            let mask: Vec<_> = (0..len).map(|i| (i * 37 % 65) as u8).collect();
+            let sums = cell_sums(
+                size,
+                &mask.iter().map(|&m| i32::from(m)).collect::<Vec<_>>(),
+            );
+            let area = (len / CELLS) as i32;
+            let means = sums.map(|s| ((s + area / 2) / area) as u8);
+            assert_eq!(encode_simd!(s => mask_cells(s, size, &mask)), means);
             let largest = 1023 * 1023;
             for (de, ee) in [
                 (random(3), random(4)),
                 (vec![-largest; len], vec![largest; len]),
             ] {
                 let mut out = [[[0; 3]; 9]; 2];
-                wedge_moments_simd(cells, size, (&de, &ee), &mut out[0]);
-                wedge_moments_scalar(cells, size, (&de, &ee), &mut out[1]);
+                wedge_moments_simd(backend, cells, size, (&de, &ee), &mut out[0]);
+                wedge_moments_scalar(backend, cells, size, (&de, &ee), &mut out[1]);
                 assert_eq!(out[0], out[1], "{size:?}");
             }
         }

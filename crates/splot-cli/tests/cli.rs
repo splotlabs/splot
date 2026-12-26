@@ -507,6 +507,7 @@ fn encode_rejects_conflicting_rate_control_flags() {
         ("--lossless --qp 10", "cannot be used with"),
         ("--lossless --film-grain", "cannot be used with"),
         ("--qp 0", "0 is not in 1..=303"),
+        ("--no-scene-cut --min-keyint 8", "cannot be used with"),
         ("--crf 20 --bitrate 100", "cannot be used with"),
         ("--rc cbr", "--bitrate <BITRATE>"),
         ("--two-pass", "--bitrate <BITRATE>"),

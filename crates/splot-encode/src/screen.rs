@@ -11,6 +11,9 @@ use splot_recon::{PlaneSize, PlaneSlice, ReconSample};
 
 use crate::frame::{SourceFrame, SourcePlanes};
 use crate::hme::Plane;
+use crate::kernels::hash::{
+    UNIFORM_8X8, hash_col_4, hash_col_8, hash_row_4, hash_row_8, uniform_factor_4x4,
+};
 use crate::kernels::{BlockDims, kernels};
 use crate::preset::PresetParams;
 
@@ -76,55 +79,6 @@ fn hash_bucket(hash: u32) -> usize {
     ((hash.wrapping_mul(0x9E37_79B9) >> 18) as usize) & HASH_BUCKET_MASK
 }
 
-pub(crate) fn uniform_factor_8x8() -> u32 {
-    let ones = [1u16; 8];
-    let mut r = [0u32; 1];
-    kernels().row_hashes(&ones, &mut r);
-    let mut out = [0u32; 1];
-    kernels().column_hashes([&r; 8], &mut out);
-    out[0]
-}
-
-pub(crate) fn hash_row_4<T: ReconSample>(row: &[T], out: &mut [u32]) {
-    let count = row.len().saturating_sub(3).min(out.len());
-    for (x, dst) in out[..count].iter_mut().enumerate() {
-        let (a, b, c, d) = (
-            u32::from(row[x].to_u16()),
-            u32::from(row[x + 1].to_u16()),
-            u32::from(row[x + 2].to_u16()),
-            u32::from(row[x + 3].to_u16()),
-        );
-        *dst = a
-            .wrapping_add(b.wrapping_mul(0x9E37_79B1))
-            .wrapping_add(c.wrapping_mul(0x6C07_8965))
-            .wrapping_add(d.wrapping_mul(0x2545_F491));
-    }
-}
-
-pub(crate) fn hash_col_4(rows: [&[u32]; 4], out: &mut [u32]) {
-    let count = rows
-        .iter()
-        .map(|r| r.len())
-        .min()
-        .unwrap_or(0)
-        .min(out.len());
-    for x in 0..count {
-        out[x] = rows[0][x]
-            .wrapping_add(rows[1][x].wrapping_mul(0x85EB_CA77))
-            .wrapping_add(rows[2][x].wrapping_mul(0xC2B2_AE3D))
-            .wrapping_add(rows[3][x].wrapping_mul(0x27D4_EB2F));
-    }
-}
-
-pub(crate) fn uniform_factor_4x4() -> u32 {
-    let ones = [1u16; 4];
-    let mut r = [0u32; 1];
-    hash_row_4(&ones, &mut r);
-    let mut out = [0u32; 1];
-    hash_col_4([&r; 4], &mut out);
-    out[0]
-}
-
 fn compute_hashes<T: ReconSample>(
     plane: PlaneSlice<'_, T>,
     side: usize,
@@ -165,20 +119,21 @@ fn compute_hashes<T: ReconSample>(
 }
 
 fn hashes_8x8<T: ReconSample>(plane: PlaneSlice<'_, T>, y_step: usize) -> DenseHashes {
-    let k = kernels();
-    compute_hashes(
+    crate::kernels::encode_simd!(simd => compute_hashes(
         plane,
         8,
         y_step,
-        |row, out| k.row_hashes(row, out),
-        |rows, out| k.column_hashes(core::array::from_fn(|i| rows[i]), out),
-    )
+        |row, out| hash_row_8(simd, row, out),
+        |rows, out| hash_col_8(simd, core::array::from_fn(|i| rows[i]), out),
+    ))
 }
 
 fn hashes_4x4<T: ReconSample>(plane: PlaneSlice<'_, T>) -> DenseHashes {
-    compute_hashes(plane, 4, 1, hash_row_4, |rows, out| {
-        hash_col_4(core::array::from_fn(|i| rows[i]), out);
-    })
+    crate::kernels::encode_simd!(simd => compute_hashes(
+        plane, 4, 1,
+        |row, out| hash_row_4(simd, row, out),
+        |rows, out| hash_col_4(simd, core::array::from_fn(|i| rows[i]), out),
+    ))
 }
 
 /// Whether the positions of `plane` fit in a [`HashEntry`].
@@ -210,7 +165,7 @@ impl SourceHashTables {
                 BlockHashTable::build(plane, hashes, side, uniform_factor, scratch)
             };
             Self {
-                hash8: table(&hashes_8x8(plane, 1), 8, uniform_factor_8x8()),
+                hash8: table(&hashes_8x8(plane, 1), 8, UNIFORM_8X8),
                 hash4: build_4x4.then(|| table(&hashes_4x4(plane), 4, uniform_factor_4x4())),
             }
         })
@@ -563,17 +518,21 @@ const DRAWN_COLOURS: usize = 8;
 const DRAWN_RANGE_8BIT: u16 = 48;
 /// A luma range at most this (in 8-bit steps) is flat.
 const FLAT_RANGE_8BIT: u16 = 8;
-/// The share of drawn blocks among the blocks that are not flat, in 1/64,
-/// that marks screen content: measured at least 5.4/64 on 34 screen clips and
-/// screenshots, at most 2.4/64 on 86 camera, animation and game clips.
-const SCREEN_SHARE_64: usize = 4;
+/// The share of drawn blocks among the blocks that are not flat, in 1/64, from
+/// which a frame is screen content and below which it is natural: measured at
+/// least 5.4/64 on 34 screen clips and screenshots, at most 2.4/64 on 86
+/// camera, animation and game clips.
+const SCREEN_SHARES_64: (usize, usize) = (4, 3);
+/// Screen content draws at least one block of this many: a title on black
+/// draws fewer.
+const DRAWN_AREA: usize = 32;
+/// Natural content has at least one block of this many that is not flat.
+const TEXTURED_AREA: usize = 8;
 
 /// Whether `frame` looks like screen content by the luma of its whole 8x8
-/// blocks.
-pub(crate) fn is_screen_content(frame: &SourceFrame) -> bool {
-    let Some(luma) = frame.plane_sizes().first() else {
-        return false;
-    };
+/// blocks; `None` when it shows too little of either kind.
+pub(crate) fn is_screen_content(frame: &SourceFrame) -> Option<bool> {
+    let luma = frame.plane_sizes().first()?;
     let scale = frame.bit_depth().max_sample().count_ones() - 8;
     match frame.planes() {
         SourcePlanes::Eight([(samples, _), ..]) => looks_drawn(samples, *luma, scale),
@@ -582,27 +541,28 @@ pub(crate) fn is_screen_content(frame: &SourceFrame) -> bool {
 }
 
 /// [`is_screen_content`] of luma `samples` of `8 + scale` bits.
-fn looks_drawn<T: ReconSample>(samples: &[T], size: PlaneSize, scale: u32) -> bool {
+fn looks_drawn<T: ReconSample>(samples: &[T], size: PlaneSize, scale: u32) -> Option<bool> {
     let (width, height) = (size.width(), size.height());
-    let mut block = [T::default(); BLOCK * BLOCK];
-    let (mut textured, mut drawn) = (0usize, 0usize);
-    for y in (0..height / BLOCK * BLOCK).step_by(BLOCK) {
-        for x in (0..width / BLOCK * BLOCK).step_by(BLOCK) {
-            for (dy, dst) in block.chunks_exact_mut(BLOCK).enumerate() {
-                let at = (y + dy) * width + x;
-                if let Some(src) = samples.get(at..at + BLOCK) {
-                    dst.copy_from_slice(src);
-                }
-            }
-            let (colours, range) = kernels().block_colours(&block, DRAWN_COLOURS);
-            if range > FLAT_RANGE_8BIT << scale {
-                textured += 1;
-                let far_apart = range >= DRAWN_RANGE_8BIT << scale;
-                drawn += usize::from(colours <= DRAWN_COLOURS && far_apart);
+    let (textured, drawn) = crate::kernels::encode_simd!(simd => {
+        let (mut textured, mut drawn) = (0usize, 0usize);
+        for y in (0..height / BLOCK * BLOCK).step_by(BLOCK) {
+            for x in (0..width / BLOCK * BLOCK).step_by(BLOCK) {
+                let (colours, range) = crate::kernels::screen_block(
+                    simd, &samples[y * width + x..], width, DRAWN_COLOURS, DRAWN_RANGE_8BIT << scale,
+                );
+                textured += usize::from(range > FLAT_RANGE_8BIT << scale);
+                drawn += usize::from(colours <= DRAWN_COLOURS);
             }
         }
+        (textured, drawn)
+    });
+    let blocks = (width / BLOCK) * (height / BLOCK);
+    let (screen, natural) = SCREEN_SHARES_64;
+    if drawn > 0 && drawn * DRAWN_AREA >= blocks && drawn * 64 >= textured * screen {
+        Some(true)
+    } else {
+        (textured * TEXTURED_AREA >= blocks && drawn * 64 < textured * natural).then_some(false)
     }
-    textured > 0 && drawn * 64 >= textured * SCREEN_SHARE_64
 }
 
 /// The complexity and the least complexity
@@ -610,25 +570,10 @@ fn looks_drawn<T: ReconSample>(samples: &[T], size: PlaneSize, scale: u32) -> bo
 /// content: one for each 16x16 samples, plus the luma differences between
 /// neighbours, across and down, in 8-bit steps and each at most 16.
 pub(crate) fn key_complexity(frame: &SourceFrame) -> (u64, u64) {
-    let scale = frame.bit_depth().max_sample().count_ones() - 8;
     match frame.planes() {
-        SourcePlanes::Eight([(luma, width), ..]) => luma_contrast(luma, width, scale),
-        SourcePlanes::Ten([(luma, width), ..]) => luma_contrast(luma, width, scale),
+        SourcePlanes::Eight([(luma, width), ..]) => crate::kernels::luma_contrast(luma, width),
+        SourcePlanes::Ten([(luma, width), ..]) => crate::kernels::luma_contrast(luma, width),
     }
-}
-
-/// [`key_complexity`] of rows of `width` luma samples of `8 + scale` bits.
-fn luma_contrast<T: ReconSample>(luma: &[T], width: usize, scale: u32) -> (u64, u64) {
-    let contrast = |a: &[T], b: &[T]| -> u64 {
-        let pairs = a.iter().zip(b);
-        pairs
-            .map(|(a, b)| u64::from((a.to_u16().abs_diff(b.to_u16()) >> scale).min(16)))
-            .sum()
-    };
-    let rows = luma.chunks_exact(width);
-    let across: u64 = rows.map(|row| contrast(row, &row[1..])).sum();
-    let least = (luma.len() / 256) as u64;
-    (least + across + contrast(luma, &luma[width..]), least)
 }
 
 #[cfg(test)]
@@ -654,32 +599,75 @@ mod tests {
     }
 
     #[test]
-    fn text_on_a_flat_page_is_screen_content() {
-        for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
-            let scale = bit_depth.max_sample() / 255;
-            let text = frame(bit_depth, |x, y| {
-                if (x * 7 + y * 3) % 11 < 3 {
-                    20 * scale
-                } else {
-                    230 * scale
-                }
-            });
-            assert!(is_screen_content(&text), "{bit_depth:?}");
+    fn contrast_counts_each_edge_once_in_eight_bit_steps() {
+        for (depth, jump, cost) in [
+            (BitDepth::Eight, 255, 16),
+            (BitDepth::Ten, 63, 15),
+            (BitDepth::Ten, 1023, 16),
+        ] {
+            let frame = frame(depth, |x, y| if (x + y) % 2 == 0 { 0 } else { jump });
+            assert_eq!(key_complexity(&frame), (8 + cost * (63 * 32 + 64 * 31), 8));
         }
     }
 
+    fn text(x: usize, y: usize) -> u16 {
+        if (x * 7 + y * 3) % 11 < 3 { 20 } else { 230 }
+    }
+
+    fn noise(x: usize, y: usize) -> u16 {
+        ((x * 37 + y * 91 + x * y * 13) % 97) as u16 + 60
+    }
+
+    /// The frames have 32 blocks: the area of each content is a number of them.
     #[test]
-    fn camera_texture_and_flat_frames_are_not() {
-        let noise = frame(BitDepth::Eight, |x, y| {
-            ((x * 37 + y * 91 + x * y * 13) % 97) as u16 + 60
-        });
-        assert!(!is_screen_content(&noise));
-        assert!(!is_screen_content(&frame(BitDepth::Ten, |_, _| 512)));
-        for (bit_depth, scale) in [(BitDepth::Eight, 1), (BitDepth::Ten, 4)] {
-            let stretched = frame(bit_depth, |x, y| {
-                (((x + 3 * y) % 7) as u16 * 2 + 100) * scale
+    fn a_frame_shows_its_content_from_the_least_area_on() {
+        let split =
+            |blocks: usize, first: fn(usize, usize) -> u16, rest: fn(usize, usize) -> u16| {
+                move |x: usize, y: usize| {
+                    if y / 8 * 8 + x / 8 < blocks {
+                        first(x, y)
+                    } else {
+                        rest(x, y)
+                    }
+                }
+            };
+        let blank = |_, _| 16;
+        let stretched = |x, y| ((x + 3 * y) % 7) as u16 * 2 + 100;
+        for (name, luma, expected) in [
+            ("a page", split(32, text, blank), Some(true)),
+            ("text on black", split(1, text, blank), Some(true)),
+            ("text in a picture", split(2, text, noise), Some(true)),
+            ("less text in a picture", split(1, text, noise), Some(false)),
+            ("camera", split(32, noise, blank), Some(false)),
+            ("camera on black", split(4, noise, blank), Some(false)),
+            ("less camera on black", split(3, noise, blank), None),
+            (
+                "steps of few colours",
+                split(32, stretched, blank),
+                Some(false),
+            ),
+            ("blank", split(0, text, blank), None),
+        ] {
+            for (bit_depth, scale) in [(BitDepth::Eight, 1), (BitDepth::Ten, 4)] {
+                let frame = frame(bit_depth, |x, y| luma(x, y) * scale);
+                assert_eq!(is_screen_content(&frame), expected, "{name} {bit_depth:?}");
+            }
+        }
+    }
+
+    /// The letters of a title cover less than the least area.
+    #[test]
+    fn a_title_on_black_shows_no_content() {
+        let config = Config::new(128, 128);
+        let letters = |x: usize, y: usize| (56..64).contains(&y) && (32..80).contains(&x);
+        for (rows, expected) in [(1, None), (2, Some(true))] {
+            let luma = (0..128 * 128).map(|i| match (i % 128, i / 128) {
+                (x, y) if letters(x, y) || rows == 2 && letters(x, y.wrapping_sub(8)) => text(x, y),
+                _ => 16,
             });
-            assert!(!is_screen_content(&stretched), "{bit_depth:?}");
+            let planes = [luma.collect(), vec![128; 64 * 64], vec![128; 64 * 64]];
+            let frame = SourceFrame::new(&config, 0, planes).unwrap();
+            assert_eq!(is_screen_content(&frame), expected, "{rows} rows");
         }
     }
 
@@ -727,24 +715,17 @@ mod tests {
     fn the_encoder_enables_fsc_for_screen_content() {
         let lossy = RateControlMode::ConstantQp { qp: 120 };
         let lossless = RateControlMode::ConstantQp { qp: 0 };
-        let text = frame(BitDepth::Ten, |x, y| {
-            if (x * 7 + y * 3) % 11 < 3 { 80 } else { 920 }
-        });
+        let text = frame(BitDepth::Ten, |x, y| 4 * text(x, y));
         let seq = encoded_sequence(text.clone(), lossy, &[]);
         assert!(seq.transform_quant_entropy.enable_fsc);
         assert_eq!(seq.inter.seq_max_bvp_drl_bits_minus_1, 2);
         let seq = encoded_sequence(text.clone(), lossy, &[("fsc", "0"), ("intrabc_drl", "0")]);
         assert!(!seq.transform_quant_entropy.enable_fsc);
         assert_eq!(seq.inter.seq_max_bvp_drl_bits_minus_1, 0);
-        let seq = encoded_sequence(text.clone(), lossy, &[("screen_detect", "0")]);
-        assert!(!seq.transform_quant_entropy.enable_fsc);
-        assert_eq!(seq.inter.seq_max_bvp_drl_bits_minus_1, 0);
         let seq = encoded_sequence(text, lossless, &[]);
         assert!(seq.transform_quant_entropy.enable_fsc);
         assert_eq!(seq.inter.seq_max_bvp_drl_bits_minus_1, 2);
-        let noise = frame(BitDepth::Eight, |x, y| {
-            ((x * 37 + y * 91 + x * y * 13) % 97) as u16 + 60
-        });
+        let noise = frame(BitDepth::Eight, noise);
         let seq = encoded_sequence(noise.clone(), lossy, &[]);
         assert!(!seq.transform_quant_entropy.enable_fsc);
         assert_eq!(seq.inter.seq_max_bvp_drl_bits_minus_1, 0);
@@ -760,14 +741,10 @@ mod tests {
     #[test]
     fn p0_screen_detection_clears_extended_sdp() {
         let lossy = RateControlMode::ConstantQp { qp: 120 };
-        let text = frame(BitDepth::Eight, |x, y| {
-            if (x * 7 + y * 3) % 11 < 3 { 20 } else { 230 }
-        });
+        let text = frame(BitDepth::Eight, text);
         let seq = encoded_sequence_at(text, 0, lossy, &[]);
         assert!(!seq.partition.enable_extended_sdp);
-        let noise = frame(BitDepth::Eight, |x, y| {
-            ((x * 37 + y * 91 + x * y * 13) % 97) as u16 + 60
-        });
+        let noise = frame(BitDepth::Eight, noise);
         let seq = encoded_sequence_at(noise, 0, lossy, &[]);
         assert!(seq.partition.enable_extended_sdp);
     }

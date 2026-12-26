@@ -12,6 +12,7 @@ use crate::intrabc::BvSearch;
 use crate::preset::{PresetContext, PresetParams};
 use crate::rd::Lambda;
 use crate::rd::partition::{Levels, select_first_pass_levels};
+use crate::tile_writer::Partition;
 
 pub(super) enum FastLevels {
     None,
@@ -32,17 +33,22 @@ impl FastLevels {
         &self,
         origin: (usize, usize),
         (w, h): (u32, u32),
-    ) -> Option<crate::tile_writer::Partition> {
+    ) -> Option<Partition> {
         match self {
             Self::None | Self::Tree(_) => None,
             Self::Full(levels) => levels
                 .cell_bounds(origin, (w, h))
                 .is_some_and(|(lo, _)| lo < (w + h) as u8)
-                .then_some(crate::tile_writer::Partition::Split),
+                .then_some(Partition::Split),
             Self::Mask(mask) => (w == h)
-                .then(|| mask.preferred_partition(origin.0, origin.1, 1usize << w))
+                .then(|| mask.split((origin.0, origin.1, 1 << w)))
                 .flatten(),
         }
+    }
+
+    /// Whether the rectangle at `origin` is half a square, and one leaf.
+    pub(super) fn keeps_half(&self, origin: (usize, usize), size: (u32, u32)) -> bool {
+        matches!(self, Self::Mask(mask) if mask.keeps_half(origin, size))
     }
 
     #[inline]
@@ -54,13 +60,16 @@ impl FastLevels {
     }
 }
 
+/// How the squares of a superblock split, one bit each.
 #[derive(Clone, Copy)]
 pub(super) struct FastSplitMask {
     left: usize,
     top: usize,
     splits: u128,
-    horz: u128,
-    vert: u128,
+    /// The squares that split into columns when one of their halves stays whole.
+    columns: u128,
+    /// The squares whose first and whose second half stays whole.
+    halves: [u128; 2],
 }
 
 impl FastSplitMask {
@@ -70,86 +79,72 @@ impl FastSplitMask {
             left,
             top,
             splits: 0,
-            horz: 0,
-            vert: 0,
+            columns: 0,
+            halves: [0; 2],
         }
     }
 
+    /// The bit of the square `(x, y, side)`; `None` for one that cannot split.
     #[inline]
-    fn bit_index(dx: usize, dy: usize, side: usize) -> Option<u32> {
+    fn bit(&self, (x, y, side): (usize, usize, usize)) -> Option<u128> {
+        let (dx, dy) = (x.checked_sub(self.left)?, y.checked_sub(self.top)?);
         let base = match side {
-            128 => return Some(0),
+            128 => 0,
             64 => 1,
             32 => 5,
             16 => 21,
             _ => return None,
         };
-        let shift = side.ilog2();
-        let row_cols = 128 >> shift;
-        u32::try_from(base + (dy >> shift) * row_cols + (dx >> shift)).ok()
+        let index = base + dy / side * (128 / side) + dx / side;
+        1u128.checked_shl(index as u32)
     }
 
     #[inline]
-    pub(super) fn set_split(&mut self, x: usize, y: usize, side: usize) {
-        if let (Some(dx), Some(dy)) = (x.checked_sub(self.left), y.checked_sub(self.top))
-            && let Some(bit) = Self::bit_index(dx, dy, side)
-            && bit < 128
-        {
-            self.splits |= 1u128 << bit;
-        }
+    pub(super) fn set_split(&mut self, square: (usize, usize, usize)) {
+        self.splits |= self.bit(square).unwrap_or(0);
     }
 
-    #[inline]
-    fn set_partition(
+    /// Cuts a square in two by `cut`, `HORZ` or `VERT`: a half is one leaf where
+    /// `whole` says so, and its two quadrants elsewhere.
+    pub(super) fn set_halves(
         &mut self,
-        x: usize,
-        y: usize,
-        side: usize,
-        part: crate::tile_writer::Partition,
+        square: (usize, usize, usize),
+        cut: Partition,
+        whole: [bool; 2],
     ) {
-        if let (Some(dx), Some(dy)) = (x.checked_sub(self.left), y.checked_sub(self.top))
-            && let Some(bit) = Self::bit_index(dx, dy, side)
-            && bit < 128
-        {
-            let mask = 1u128 << bit;
-            self.splits |= mask;
-            match part {
-                crate::tile_writer::Partition::Horz => self.horz |= mask,
-                crate::tile_writer::Partition::Vert => self.vert |= mask,
-                _ => {}
-            }
+        let bit = self.bit(square).unwrap_or(0);
+        self.splits |= bit;
+        if cut == Partition::Vert {
+            self.columns |= bit;
+        }
+        for (halves, whole) in self.halves.iter_mut().zip(whole) {
+            *halves |= if whole { bit } else { 0 };
         }
     }
 
+    /// The split of a square; `None` for one that stays whole.
     #[inline]
-    pub(super) fn should_split(&self, x: usize, y: usize, side: usize) -> bool {
-        self.preferred_partition(x, y, side).is_some()
-    }
-
-    #[inline]
-    fn preferred_partition(
-        &self,
-        x: usize,
-        y: usize,
-        side: usize,
-    ) -> Option<crate::tile_writer::Partition> {
-        let dx = x.checked_sub(self.left)?;
-        let dy = y.checked_sub(self.top)?;
-        let bit = Self::bit_index(dx, dy, side)?;
-        if bit >= 128 {
-            return None;
-        }
-        let mask = 1u128 << bit;
-        if (self.splits & mask) == 0 {
-            return None;
-        }
-        if (self.horz & mask) != 0 {
-            Some(crate::tile_writer::Partition::Horz)
-        } else if (self.vert & mask) != 0 {
-            Some(crate::tile_writer::Partition::Vert)
+    pub(super) fn split(&self, square: (usize, usize, usize)) -> Option<Partition> {
+        let bit = self.bit(square).filter(|bit| self.splits & bit != 0)?;
+        Some(if (self.halves[0] | self.halves[1]) & bit == 0 {
+            Partition::Split
+        } else if self.columns & bit == 0 {
+            Partition::Horz
         } else {
-            Some(crate::tile_writer::Partition::Split)
-        }
+            Partition::Vert
+        })
+    }
+
+    /// Whether the block at `(x, y)` of luma log2 size `(w, h)` is a half that
+    /// stays whole.
+    pub(super) fn keeps_half(&self, (x, y): (usize, usize), (w, h): (u32, u32)) -> bool {
+        let side = 1 << w.max(h);
+        let corner = (x & !(side - 1), y & !(side - 1));
+        let second = usize::from((x, y) != corner);
+        w.abs_diff(h) == 1
+            && self.bit((corner.0, corner.1, side)).is_some_and(|bit| {
+                self.halves[second] & bit != 0 && (self.columns & bit != 0) == (h > w)
+            })
     }
 }
 
@@ -195,7 +190,7 @@ fn fast_first_pass_levels(
     let mut any_split = false;
     for y in (top..top + side).step_by(quarter) {
         for x in (left..left + side).step_by(quarter) {
-            let (_, _, uniform, _) = fast_first_pass_square(
+            let (_, _, uniform) = fast_first_pass_square(
                 fields,
                 (x, y, quarter),
                 (min_side, leaf_cost),
@@ -206,7 +201,7 @@ fn fast_first_pass_levels(
         }
     }
     if quarter < side && any_split {
-        mask.set_split(left, top, side);
+        mask.set_split((left, top, side));
     }
     Some(mask)
 }
@@ -217,18 +212,16 @@ fn fast_first_pass_square(
     (min_side, leaf_cost): (usize, u64),
     floor: (u8, Option<u64>, u32),
     mask: &mut FastSplitMask,
-) -> Option<(u64, u64, bool, Option<[i16; 2]>)> {
+) -> Option<(u64, u64, bool)> {
     let size = s.ilog2() as usize - 3;
     let mut sad = u64::MAX;
-    let mut best_mv: Option<[i16; 2]> = None;
     for field in fields.iter().flatten() {
         let (stride, blocks) = field.blocks(size);
         let found = blocks
             .get((y / s) * stride + x / s)
             .filter(|_| x / s < stride)?;
-        if found.sad != u32::MAX && u64::from(found.sad) < sad {
-            sad = u64::from(found.sad);
-            best_mv = Some(found.mv);
+        if found.sad != u32::MAX {
+            sad = sad.min(u64::from(found.sad));
         }
     }
     let leaf = sad.checked_add(leaf_cost)?;
@@ -238,19 +231,14 @@ fn fast_first_pass_square(
         let mut min_child_sad = u64::MAX;
         let mut max_child_sad = 0u64;
         let mut all_uniform = true;
-        let mut children = [(0u64, 0u64, None::<[i16; 2]>); 4];
-        for (i, (dx, dy)) in [(0, 0), (half, 0), (0, half), (half, half)]
-            .into_iter()
-            .enumerate()
-        {
-            let (child_cost, child_sad, child_uniform, child_mv) = fast_first_pass_square(
+        for (dx, dy) in [(0, 0), (half, 0), (0, half), (half, half)] {
+            let (child_cost, child_sad, child_uniform) = fast_first_pass_square(
                 fields,
                 (x + dx, y + dy, half),
                 (min_side, leaf_cost),
                 floor,
                 mask,
             )?;
-            children[i] = (child_cost, child_sad, child_mv);
             split = split.saturating_add(child_cost);
             min_child_sad = min_child_sad.min(child_sad);
             max_child_sad = max_child_sad.max(child_sad);
@@ -267,36 +255,10 @@ fn fast_first_pass_square(
                     && spread * 16 <= u128::from(min_child_sad) * u128::from(floor_level) + thresh
             });
         if !floored && split < leaf {
-            let half_area = (half * half) as u64;
-            let unsplit = |idx: usize| {
-                let (dx, dy) = [(0, 0), (half, 0), (0, half), (half, half)][idx];
-                !mask.should_split(x + dx, y + dy, half)
-            };
-            let pair_ok = |a: usize, b: usize| {
-                if !unsplit(a) || !unsplit(b) {
-                    return false;
-                }
-                let (_, sa, ma) = children[a];
-                let (_, sb, mb) = children[b];
-                let mv_ok = match (ma, mb) {
-                    (Some(va), Some(vb)) => (va[0] - vb[0]).abs() + (va[1] - vb[1]).abs() <= 4,
-                    _ => false,
-                };
-                mv_ok && sa.max(sb) <= sa.min(sb).saturating_mul(2).saturating_add(half_area)
-            };
-            let horz_ok = pair_ok(0, 1) && pair_ok(2, 3);
-            let vert_ok = pair_ok(0, 2) && pair_ok(1, 3);
-            let part = if horz_ok && !vert_ok {
-                crate::tile_writer::Partition::Horz
-            } else if vert_ok && !horz_ok {
-                crate::tile_writer::Partition::Vert
-            } else {
-                crate::tile_writer::Partition::Split
-            };
-            mask.set_partition(x, y, s, part);
-            return Some((split, sad, false, best_mv));
+            mask.set_split((x, y, s));
+            return Some((split, sad, false));
         }
-        return Some((leaf, sad, floored, best_mv));
+        return Some((leaf, sad, floored));
     }
-    Some((leaf, sad, s <= min_side || s == 8, best_mv))
+    Some((leaf, sad, s <= min_side || s == 8))
 }

@@ -36,7 +36,13 @@ impl Samples {
         by_depth!(pair.map_err(rule("motion search"))?, (tile, (prediction, stride)) => {
             let (source, source_stride) = luma(tile.source.as_deref(), rect)?;
             let size = dims((rect.2, rect.3))?;
-            kernels().residual(source, source_stride, prediction, stride, size, out);
+            kernels().residual(
+                Some(tile.backend),
+                (source, source_stride),
+                (prediction, stride),
+                size,
+                out,
+            );
         });
         Ok(true)
     }
@@ -52,10 +58,12 @@ impl<T: ReconSample> TileSamples<T> {
         let (luma, stride) = luma(self.source.as_deref(), (x, y, side, side))?;
         let cells = side / 8;
         let mut moments = [(0, 0); 64];
-        for (cell, moments) in moments[..cells * cells].iter_mut().enumerate() {
-            let (row, col) = (cell / cells * 8, cell % cells * 8);
-            *moments = moments8x8(&luma[row * stride + col..], stride);
-        }
+        crate::kernels::encode_simd!(Some(self.backend), simd => {
+            for (cell, moments) in moments[..cells * cells].iter_mut().enumerate() {
+                let (row, col) = (cell / cells * 8, cell % cells * 8);
+                *moments = moments8x8(simd, &luma[row * stride + col..], stride);
+            }
+        });
         Ok(moments)
     }
 
@@ -64,28 +72,19 @@ impl<T: ReconSample> TileSamples<T> {
     pub(crate) fn luma_line_variances(&self, rect: LumaRect) -> Result<[u64; 2]> {
         let (luma, stride) = luma(self.source.as_deref(), rect)?;
         let (_, _, w, h) = rect;
-        let (mut rows, mut cols) = ([0u32; 64], [0u32; 64]);
-        for (sum, row) in rows[..h].iter_mut().zip(luma.chunks(stride)) {
-            for (col, &sample) in cols[..w].iter_mut().zip(row) {
-                *sum += u32::from(sample.to_u16());
-                *col += u32::from(sample.to_u16());
-            }
-        }
-        let total: u64 = rows.iter().copied().map(u64::from).sum();
-        Ok([&rows[..h], &cols[..w]].map(|sums| {
-            let squares: u64 = sums.iter().map(|&sum| u64::from(sum).pow(2)).sum();
-            (sums.len() as u64 * squares).saturating_sub(total * total)
-        }))
+        Ok(crate::kernels::line_variances(
+            self.backend,
+            luma,
+            stride,
+            (w, h),
+        ))
     }
 
     /// The row-major values of the luma `rect` of the source in `out`.
     pub(crate) fn luma_values(&self, rect: LumaRect, out: &mut Vec<u16>) -> Result<()> {
         let (luma, stride) = luma(self.source.as_deref(), rect)?;
         let (_, _, w, h) = rect;
-        out.clear();
-        for row in luma.chunks(stride).take(h) {
-            out.extend(row[..w].iter().map(|sample| sample.to_u16()));
-        }
+        crate::kernels::luma_values(self.backend, luma, stride, (w, h), out);
         Ok(())
     }
 
@@ -97,9 +96,15 @@ impl<T: ReconSample> TileSamples<T> {
         let (plane, stride, ..) = self.source.as_deref().ok_or(NO_SOURCE)?.luma();
         let mid_sample = 1 << (self.workspace.info().bit_depth().bits() - 1);
         let prediction = front(&mut self.trial, w * h);
-        let sad = predict_from_source((plane, stride, mid_sample), rect, prediction)?;
+        let sad = predict_from_source(self.backend, (plane, stride, mid_sample), rect, prediction)?;
         if sad > 0 {
-            kernels().residual(source, source_stride, prediction, w, size, out);
+            kernels().residual(
+                Some(self.backend),
+                (source, source_stride),
+                (prediction, w),
+                size,
+                out,
+            );
         }
         Ok(sad > 0)
     }
@@ -122,6 +127,7 @@ pub(super) fn luma<T: ReconSample>(
 /// `(x, y, w, h)` from the source samples around it to `out`, in rows of `w`
 /// samples, and returns its SAD.
 fn predict_from_source<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     (luma, stride, mid_sample): (&[T], usize, u16),
     (x, y, w, h): LumaRect,
     out: &mut [T],
@@ -142,7 +148,8 @@ fn predict_from_source<T: ReconSample>(
     let dc = (sum(above) + sum(left) + count / 2)
         .checked_div(count)
         .map_or(mid_sample, |dc| dc as u16);
-    let [flat, vertical, horizontal] = intra_costs((&luma[at..], stride), above, left, dc, true);
+    let [flat, vertical, horizontal] =
+        intra_costs(backend, (&luma[at..], stride), above, left, dc, true);
     let dc = T::try_from_u16(dc).map_err(rule("source prediction"))?;
     let mut best = flat;
     let from_above = y > 0 && vertical < best;

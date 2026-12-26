@@ -163,7 +163,7 @@ type Tokens = fearless_simd::Fallback;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Avx512V4(());
 #[cfg(target_arch = "x86_64")]
-type WideToken = Option<Avx512V4>;
+type WideToken = Option<(Avx512V4, Option<fearless_simd::Avx512>)>;
 #[cfg(not(target_arch = "x86_64"))]
 type WideToken = Option<core::convert::Infallible>;
 /// SIMD capability tokens selected once at startup and carried by value: the level generic kernels run at, and the AVX-512 kernels beyond it.
@@ -206,7 +206,16 @@ impl SimdBackend {
     #[cfg(target_arch = "x86_64")]
     #[inline]
     pub const fn avx512_v4(self) -> Option<Avx512V4> {
-        self.wide
+        match self.wide {
+            Some((v4, _)) => Some(v4),
+            None => None,
+        }
+    }
+    /// The Ice Lake token when both the selected policy and host allow it.
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub fn avx512_token(self) -> Option<fearless_simd::Avx512> {
+        self.wide?.1
     }
     /// The `Avx2` token of an x86-64 backend that runs AVX2.
     #[cfg(target_arch = "x86_64")]
@@ -468,7 +477,8 @@ pub fn resolve_backend(policy: SimdPolicy) -> Result<SimdBackend, UnsupportedBac
                 tokens: X86Simd::Avx2(t),
                 wide: host
                     .avx512_v4
-                    .filter(|_| selected == SelectedBackend::Avx512),
+                    .filter(|_| selected == SelectedBackend::Avx512)
+                    .map(|v4| (v4, host.level.as_avx512())),
             })
             .ok_or_else(err),
         SelectedBackend::Sse2 => {
@@ -599,6 +609,10 @@ mod tests {
             );
             for (backend, wide) in [(auto, caps.has_avx512()), (base, false)] {
                 assert_eq!(backend.avx512_v4().is_some(), wide);
+                assert_eq!(
+                    backend.avx512_token().is_some(),
+                    wide && caps.has_avx512_icelake()
+                );
                 assert_eq!(backend == base, !wide);
             }
             if let Ok(avx2) = resolve_backend(SimdPolicy::Avx2) {

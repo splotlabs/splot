@@ -130,12 +130,13 @@ impl DeblockEdge {
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn chunk_reach(edges: &[DeblockEdge; SEGMENTS]) -> usize {
+fn chunk_reach(edges: &[DeblockEdge]) -> usize {
     let widest = edges
         .iter()
         .fold(0, |widest, edge| widest.max(edge.max_width_pos()));
     match widest {
-        0 | 1 => 3,
+        0 => 0,
+        1 => 3,
         2..=4 => 5,
         _ => REACH,
     }
@@ -297,6 +298,21 @@ pub fn deblock_horizontal_edges_with<T: ReconSample>(
     } else if let Some(samples) = T::u16_slice_mut(samples) {
         #[cfg(target_arch = "x86_64")]
         if let Some(token) = backend.avx2_token() {
+            let (first, runs) = if edges.len() >= 8
+                && let Some(wide) = backend.avx512_token()
+            {
+                avx512::horizontal(wide, samples, stride, first, edges, max_sample);
+                let tail = edges.as_chunks::<8>().1;
+                if tail.is_empty() {
+                    return Ok(());
+                }
+                (
+                    first + (edges.len() - tail.len()) * LINES,
+                    (tail, tail.len(), 1),
+                )
+            } else {
+                (first, runs)
+            };
             words_avx2::<false>(token, samples, stride, first, runs, max_sample);
             return Ok(());
         }
@@ -973,6 +989,139 @@ mod portable {
     }
 
     #[inline(always)]
+    fn widths<S: Simd, V: fearless_simd::SimdInt<S, Element = i16>>(
+        simd: S,
+        [q, side, max_pos, max_neg, flags]: [V; 5],
+        widest: usize,
+        sides: impl Fn(usize) -> V,
+        mean: impl Fn(V) -> V,
+    ) -> [V; 3] {
+        use fearless_simd::Select as _;
+        let e = {
+            #[inline(always)]
+            |j: isize| sides((REACH as isize + j) as usize)
+        };
+        let splat = {
+            #[inline(always)]
+            |value: i16| V::splat(simd, value)
+        };
+        let zero = splat(0);
+        let count = {
+            #[inline(always)]
+            |mask: V::Mask| mask.select(splat(1), zero)
+        };
+        let second = {
+            #[inline(always)]
+            |a: V, b: V, c: V| mean((a + c - b - b).abs())
+        };
+        let (em2, em1, e0, e1) = (e(-2), e(-1), e(0), e(1));
+        let high_deriv = second(e(-3), em2, em1).max(second(e0, e1, e(2)));
+        let one = q.min(side).simd_gt(zero) & high_deriv.simd_le(side);
+        let mut index = count(one);
+        if widest > 1 {
+            let transition = second(em2, em1, e0) + second(em1, e0, e1);
+            let passes = {
+                #[inline(always)]
+                |side_limit: V, q_limit: V| {
+                    high_deriv.simd_le(side_limit) & transition.simd_le(q_limit)
+                }
+            };
+            let two = one & max_pos.simd_gt(splat(1)) & passes(side >> 2, q << 2);
+            let three = two & passes(side >> 3, q * 3);
+            let toward = {
+                #[inline(always)]
+                |edge: V, inner: V, outer: V, n: i16| {
+                    mean((edge - outer - (edge - inner) * n).abs())
+                }
+            };
+            let ends = {
+                #[inline(always)]
+                |dist: i16, end: V| {
+                    let reach = dist as isize;
+                    let neg = max_neg.simd_lt(splat(dist))
+                        | toward(em1, em2, e(-reach - 1), dist).simd_le(end);
+                    neg & toward(e0, e1, e(reach), dist).simd_le(end)
+                }
+            };
+            let three = three & ends(3, (side * 3) >> 4);
+            index += count(two) + count(three);
+            if widest > 3 {
+                let wide = {
+                    #[inline(always)]
+                    |previous, dist: i16, q_first: i32, end| {
+                        let q_limit = (q * q_first as i16) >> 4;
+                        previous
+                            & max_pos.simd_ge(splat(dist))
+                            & transition.simd_le(q_limit)
+                            & ends(dist.min(7), end)
+                    }
+                };
+                let four = wide(three, 4, Q_FIRST[0], side >> 2);
+                index += count(four);
+                if widest > 4 {
+                    let six = wide(four, 6, Q_FIRST[2], (side * 6) >> 4);
+                    index += count(six);
+                    if widest > 6 {
+                        index += count(wide(six, 8, Q_FIRST[4], side >> 1));
+                    }
+                }
+            }
+        }
+        let neg_cap = max_neg - count(max_neg.simd_gt(splat(4))) - count(max_neg.simd_gt(splat(6)));
+        let keep = {
+            #[inline(always)]
+            |index: V, bit: i16| (flags & bit).simd_eq(zero).select(index, zero)
+        };
+        [index, keep(index, 2), keep(index.min(neg_cap), 1)]
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    pub(super) fn filter_words<S, V, R>(
+        simd: S,
+        rows: &mut [R; ROWS],
+        fields: [V; 5],
+        writes: usize,
+        mean: impl Fn(V) -> V,
+        lookup: impl Fn([i16; 8], V) -> V,
+        mulhrs: impl Fn(V, V) -> V,
+    ) -> bool
+    where
+        S: Simd,
+        V: fearless_simd::SimdInt<S, Element = i16> + fearless_simd::SimdFrom<R, S> + Into<R>,
+        R: Copy,
+    {
+        use fearless_simd::SimdMask as _;
+        let row = {
+            #[inline(always)]
+            |i: usize| V::simd_from(simd, rows[i])
+        };
+        let zero = V::splat(simd, 0);
+        let threshold = if writes == 1 { 3 } else { 2 };
+        let inner = row(REACH - 2) - row(REACH + 1) + (row(REACH) - row(REACH - 1)) * 3;
+        if !inner.abs().simd_gt(V::splat(simd, threshold)).any_true() {
+            return false;
+        }
+        let [index, pos, neg] = widths(simd, fields, writes, row, mean);
+        if !index.simd_gt(zero).any_true() {
+            return false;
+        }
+        let cap = fields[0] * lookup(CLAMP, index);
+        let delta = (inner << 2).max(zero - cap).min(cap);
+        for (j, weights) in super::RAMP.iter().take(writes).enumerate() {
+            let quarter = weights.map(|weight| weight / 4);
+            let ramp = {
+                #[inline(always)]
+                |i| mulhrs(delta, lookup(quarter, i))
+            };
+            let (p, n) = (REACH + j, REACH - 1 - j);
+            rows[p] = (V::simd_from(simd, rows[p]) - ramp(pos)).into();
+            rows[n] = (V::simd_from(simd, rows[n]) + ramp(neg)).into();
+        }
+        true
+    }
+
+    #[inline(always)]
     pub(super) fn decide<S: Simd>(
         simd: S,
         sides: impl Fn(usize) -> i16x8<S>,
@@ -995,19 +1144,6 @@ mod portable {
             let (q, side) = (pick(&field(0, 1)), pick(&field(2, 3)));
             let (max_pos, max_neg) = (pick(&field(4, 7)), pick(&field(5, 7)));
             let flags = pick(&field(6, 7));
-            let e = {
-                #[inline(always)]
-                |j: isize| sides((REACH as isize + j) as usize)
-            };
-            let splat = {
-                #[inline(always)]
-                |value: i16| i16x8::splat(simd, value)
-            };
-            let zero = splat(0);
-            let count = {
-                #[inline(always)]
-                |mask| simd.select_i16x8(mask, splat(1), zero)
-            };
             let mean = {
                 #[inline(always)]
                 |x: i16x8<S>| {
@@ -1015,73 +1151,17 @@ mod portable {
                     ((x + simd.slide_u16x8::<4>(x, x) + 1) >> 1).bitcast::<i16x8<S>>()
                 }
             };
-            let second = {
-                #[inline(always)]
-                |a: i16x8<S>, b: i16x8<S>, c: i16x8<S>| mean((a + c - b - b).abs())
-            };
-            let (em2, em1, e0, e1) = (e(-2), e(-1), e(0), e(1));
-            let high_deriv = second(e(-3), em2, em1).max(second(e0, e1, e(2)));
-            let one = q.min(side).simd_gt(zero) & high_deriv.simd_le(side);
-            let mut index = count(one);
-            if widest > 1 {
-                let transition = second(em2, em1, e0) + second(em1, e0, e1);
-                let passes = {
-                    #[inline(always)]
-                    |side_limit: i16x8<S>, q_limit: i16x8<S>| {
-                        high_deriv.simd_le(side_limit) & transition.simd_le(q_limit)
-                    }
-                };
-                let two = one & max_pos.simd_gt(splat(1)) & passes(side >> 2, q << 2);
-                let three = two & passes(side >> 3, q * 3);
-                let toward = {
-                    #[inline(always)]
-                    |edge: i16x8<S>, inner: i16x8<S>, outer: i16x8<S>, n: i16| {
-                        mean((edge - outer - (edge - inner) * n).abs())
-                    }
-                };
-                let ends = {
-                    #[inline(always)]
-                    |dist: i16, end: i16x8<S>| {
-                        let reach = dist as isize;
-                        let neg = max_neg.simd_lt(splat(dist))
-                            | toward(em1, em2, e(-reach - 1), dist).simd_le(end);
-                        neg & toward(e0, e1, e(reach), dist).simd_le(end)
-                    }
-                };
-                let three = three & ends(3, (side * 3) >> 4);
-                index += count(two) + count(three);
-                if widest > 3 {
-                    let wide = {
-                        #[inline(always)]
-                        |previous, dist: i16, q_first: i32, end| {
-                            let q_limit = (q * q_first as i16) >> 4;
-                            previous
-                                & max_pos.simd_ge(splat(dist))
-                                & transition.simd_le(q_limit)
-                                & ends(dist.min(7), end)
-                        }
-                    };
-                    let four = wide(three, 4, Q_FIRST[0], side >> 2);
-                    index += count(four);
-                    if widest > 4 {
-                        let six = wide(four, 6, Q_FIRST[2], (side * 6) >> 4);
-                        index += count(six);
-                        if widest > 6 {
-                            index += count(wide(six, 8, Q_FIRST[4], side >> 1));
-                        }
-                    }
-                }
-            }
+            let [index, pos, neg] = widths(
+                simd,
+                [q, side, max_pos, max_neg, flags],
+                widest,
+                sides,
+                mean,
+            );
             let widest = simd.reduce_max_i16x8(index);
             if widest <= 0 {
                 return None;
             }
-            let neg_cap =
-                max_neg - count(max_neg.simd_gt(splat(4))) - count(max_neg.simd_gt(splat(6)));
-            let keep = |index: i16x8<S>, bit: i16| {
-                simd.select_i16x8((flags & bit).simd_eq(zero), index, zero)
-            };
-            let (pos, neg) = (keep(index, 2), keep(index.min(neg_cap), 1));
             let ramp = Ramp([
                 q * lookup(simd, &CLAMP, index),
                 lookup(simd, &START, pos),
@@ -1182,10 +1262,10 @@ mod neon {
 mod avx2 {
     use core::arch::x86_64::*;
 
-    use fearless_simd::{SimdBase, SimdFrom, kernel, u16x8, u16x16};
+    use fearless_simd::{SimdBase, SimdFrom, i16x16, i64x4, kernel, u16x8, u16x16};
 
     use super::avx2_u8::MAX_STRIDE;
-    use super::{CLAMP, Q_FIRST, RAMP, REACH, ROWS};
+    use super::{REACH, ROWS};
 
     kernel!(
         #[inline(always)]
@@ -1236,147 +1316,6 @@ mod avx2 {
             )
         }
     );
-
-    macro_rules! filter_rows {
-        ($token:ident, $rows:ident, $packed:expr, $reach:expr) => {{
-            let token = $token;
-            let reach: usize = $reach;
-            let packed: [i64; 4] = $packed;
-            let packed = _mm256_setr_epi64x(packed[0], packed[1], packed[2], packed[3]);
-            let q = field(token, packed, 0, 1);
-            let side = field(token, packed, 2, 3);
-            let max_pos = field(token, packed, 4, -128);
-            let max_neg = field(token, packed, 5, -128);
-            let flags = field(token, packed, 6, -128);
-            let zero = _mm256_setzero_si256();
-            let ones = _mm256_set1_epi16(-1);
-            let one_v = _mm256_set1_epi16(1);
-            let lossless_prev = _mm256_cmpeq_epi16(_mm256_and_si256(flags, one_v), one_v);
-            let two_v = _mm256_set1_epi16(2);
-            let lossless_curr = _mm256_cmpeq_epi16(_mm256_and_si256(flags, two_v), two_v);
-            let s = |j: isize| $rows[(REACH as isize + j) as usize];
-            let second = |j: isize| {
-                let sum = _mm256_sub_epi16(
-                    _mm256_add_epi16(s(j - 1), s(j + 1)),
-                    _mm256_add_epi16(s(j), s(j)),
-                );
-                segment_mean(token, _mm256_abs_epi16(sum))
-            };
-            let directional = |edge: isize, inner: isize, outer: isize, n: i16| {
-                let edge = s(edge);
-                let step =
-                    _mm256_mullo_epi16(_mm256_sub_epi16(edge, s(inner)), _mm256_set1_epi16(n));
-                let deriv = _mm256_sub_epi16(_mm256_sub_epi16(edge, s(outer)), step);
-                segment_mean(token, _mm256_abs_epi16(deriv))
-            };
-            let gt = |a, b| _mm256_cmpgt_epi16(a, b);
-            let le = |a, b| _mm256_andnot_si256(_mm256_cmpgt_epi16(a, b), ones);
-            let high = _mm256_max_epi16(second(-2), second(1));
-            let transition = _mm256_add_epi16(second(-1), second(0));
-            let one = _mm256_and_si256(
-                le(high, side),
-                _mm256_and_si256(gt(q, zero), gt(side, zero)),
-            );
-            let inner = _mm256_add_epi16(
-                _mm256_sub_epi16(s(-2), s(1)),
-                _mm256_mullo_epi16(_mm256_sub_epi16(s(0), s(-1)), _mm256_set1_epi16(3)),
-            );
-            let noop = _mm256_sub_epi16(_mm256_set1_epi16(2), _mm256_cmpeq_epi16(max_pos, one_v));
-            let moves = _mm256_and_si256(one, gt(_mm256_abs_epi16(inner), noop));
-            if _mm256_testz_si256(moves, moves) != 0 {
-                false
-            } else {
-                let two = _mm256_and_si256(
-                    _mm256_and_si256(one, gt(max_pos, one_v)),
-                    _mm256_and_si256(
-                        le(high, _mm256_srai_epi16::<2>(side)),
-                        le(transition, _mm256_slli_epi16::<2>(q)),
-                    ),
-                );
-                let mut index = _mm256_sub_epi16(_mm256_sub_epi16(zero, one), two);
-                if reach > 3 {
-                    let three = _mm256_and_si256(
-                        two,
-                        _mm256_and_si256(
-                            le(high, _mm256_srai_epi16::<3>(side)),
-                            le(transition, _mm256_mullo_epi16(q, _mm256_set1_epi16(3))),
-                        ),
-                    );
-                    let neg_ok = |at: i16, deriv, threshold| {
-                        _mm256_andnot_si256(
-                            _mm256_and_si256(
-                                gt(max_neg, _mm256_set1_epi16(at - 1)),
-                                gt(deriv, threshold),
-                            ),
-                            ones,
-                        )
-                    };
-                    let end =
-                        _mm256_srai_epi16::<4>(_mm256_mullo_epi16(side, _mm256_set1_epi16(3)));
-                    let three = _mm256_and_si256(
-                        three,
-                        _mm256_and_si256(
-                            neg_ok(3, directional(-1, -2, -4, 3), end),
-                            le(directional(0, 1, 3, 3), end),
-                        ),
-                    );
-                    let wide = |previous, dist: i16, q_first: i32, end| {
-                        let dist2 = dist.min(7);
-                        let q_limit = _mm256_srai_epi16::<4>(_mm256_mullo_epi16(
-                            q,
-                            _mm256_set1_epi16(q_first as i16),
-                        ));
-                        let outer = dist2 as isize;
-                        _mm256_and_si256(
-                            _mm256_and_si256(previous, gt(max_pos, _mm256_set1_epi16(dist - 1))),
-                            _mm256_and_si256(
-                                le(transition, q_limit),
-                                _mm256_and_si256(
-                                    neg_ok(dist2, directional(-1, -2, -outer - 1, dist2), end),
-                                    le(directional(0, 1, outer, dist2), end),
-                                ),
-                            ),
-                        )
-                    };
-                    let four = wide(three, 4, Q_FIRST[0], _mm256_srai_epi16::<2>(side));
-                    index = _mm256_sub_epi16(_mm256_sub_epi16(index, three), four);
-                    if reach > 5 {
-                        let six_end =
-                            _mm256_srai_epi16::<4>(_mm256_mullo_epi16(side, _mm256_set1_epi16(6)));
-                        let six = wide(four, 6, Q_FIRST[2], six_end);
-                        let eight = wide(six, 8, Q_FIRST[4], _mm256_srai_epi16::<1>(side));
-                        index = _mm256_sub_epi16(_mm256_sub_epi16(index, six), eight);
-                    }
-                }
-                let neg_width = _mm256_add_epi16(
-                    max_neg,
-                    _mm256_add_epi16(
-                        gt(max_neg, _mm256_set1_epi16(4)),
-                        gt(max_neg, _mm256_set1_epi16(6)),
-                    ),
-                );
-                let pos_bytes = table_bytes(token, index);
-                let neg_bytes = table_bytes(token, _mm256_min_epi16(index, neg_width));
-                let q_clamp = _mm256_mullo_epi16(q, table(token, CLAMP, pos_bytes));
-                let delta = _mm256_min_epi16(
-                    _mm256_max_epi16(
-                        _mm256_slli_epi16::<2>(inner),
-                        _mm256_sub_epi16(zero, q_clamp),
-                    ),
-                    q_clamp,
-                );
-                let ramp = |weight| _mm256_mulhrs_epi16(delta, weight);
-                for j in 0..super::chunk_writes(reach) {
-                    let quarter = RAMP[j].map(|weight| weight / 4);
-                    let pos = _mm256_andnot_si256(lossless_curr, table(token, quarter, pos_bytes));
-                    let neg = _mm256_andnot_si256(lossless_prev, table(token, quarter, neg_bytes));
-                    $rows[REACH + j] = _mm256_sub_epi16($rows[REACH + j], ramp(pos));
-                    $rows[REACH - 1 - j] = _mm256_add_epi16($rows[REACH - 1 - j], ramp(neg));
-                }
-                true
-            }
-        }};
-    }
 
     kernel!(
         #[inline(always)]
@@ -1498,7 +1437,35 @@ mod avx2 {
                             rows[j] = load_u16(token, samples, j * stride);
                         }
                     }
-                    if !filter_rows!(token, rows, packed, $reach) {
+                    let packed = i64x4::load_array(token, packed).into();
+                    let word = {
+                        #[inline(always)]
+                        |v: __m256i| i16x16::simd_from(token, v)
+                    };
+                    let load = {
+                        #[inline(always)]
+                        |lo, hi| word(field(token, packed, lo, hi))
+                    };
+                    if !super::portable::filter_words(
+                        token,
+                        &mut rows,
+                        [
+                            load(0, 1),
+                            load(2, 3),
+                            load(4, -128),
+                            load(5, -128),
+                            load(6, -128),
+                        ],
+                        super::chunk_writes($reach),
+                        #[inline(always)]
+                        |v| word(segment_mean(token, v.into())),
+                        #[inline(always)]
+                        |values, indices| {
+                            word(table(token, values, table_bytes(token, indices.into())))
+                        },
+                        #[inline(always)]
+                        |a, b| word(_mm256_mulhrs_epi16(a.into(), b.into())),
+                    ) {
                         return;
                     }
                     if VERTICAL {
@@ -1546,6 +1513,10 @@ mod avx2 {
         }
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+#[path = "edges_wide.rs"]
+mod avx512;
 
 #[cfg(target_arch = "x86_64")]
 #[path = "edges_u8.rs"]

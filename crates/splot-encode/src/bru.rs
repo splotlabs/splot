@@ -21,7 +21,6 @@ use crate::frame::{SourceFrame, by_depth};
 use crate::gop::{FrameTools, GopFrame};
 use crate::intra_frame::coding;
 use crate::kernels::abs_diff_row;
-use crate::rate_control::FrameType;
 use crate::tile_writer::{KeyFrameTileWriter, LeafChoice, PartitionTree, SuperblockDecision};
 
 /// Result of preparing BRU for one frame: either an already-coded inactive
@@ -158,8 +157,7 @@ pub(crate) fn plan_bru_frame(
     (sb_cols, sb_rows, sb_size): (usize, usize, usize),
     (qindex, bit_depth, chroma): (u32, BitDepth, PixelFormat),
 ) -> Result<BruFramePlan> {
-    if plan.frame_type != FrameType::Inter
-        || plan.intra_only
+    if plan.is_intra()
         || plan.switch.is_some()
         || !plan.show_frame
         || plan.refresh_frame_flags & 1 == 0
@@ -577,7 +575,7 @@ pub(crate) fn code_bru_inactive_frame(
         frame_type: plan.frame_type,
         display_index: plan.display_index,
         reference: None,
-        next: None,
+        settled: None,
         tip_output: None,
         bru_inactive: Some((core, (plan.mlayer, plan.tlayer))),
         bru_source: None,

@@ -16,6 +16,15 @@ use super::{load_as_u32, load_last_as_u32, load_last_u32x8, store_last, store8};
 pub(crate) const MAX_WEIGHT: u32 = 1024;
 const LANES: usize = 8;
 
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(crate) fn initialize<S: Simd, T: ReconSample>(simd: S, own: &[T], accum: &mut [u32]) {
+    debug_assert!(accum.len().is_multiple_of(LANES));
+    for (out, samples) in accum.chunks_exact_mut(LANES).zip(own.chunks_exact(LANES)) {
+        (load_as_u32(simd, samples) * MAX_WEIGHT).store_slice(out);
+    }
+}
+
 /// `accum[i] += weight * pred[i]`, wrapping, over the shorter slice.
 #[cfg(test)]
 pub(crate) fn accumulate_scalar<T: ReconSample>(pred: &[T], weight: u32, accum: &mut [u32]) {
@@ -25,27 +34,32 @@ pub(crate) fn accumulate_scalar<T: ReconSample>(pred: &[T], weight: u32, accum: 
 }
 
 /// [`accumulate_scalar`] in eight `u32` lanes. The final group
-/// ([`last_group`]) is computed from the original sums before the loop and
+/// is computed from the original sums before the loop and
 /// stored after it, so no load follows an overlapping store; its lanes that
 /// the whole groups take hold the sums the loop stores there.
-pub(crate) fn accumulate_simd<T: ReconSample>(pred: &[T], weight: u32, accum: &mut [u32]) {
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(crate) fn accumulate<S: Simd, T: ReconSample>(
+    simd: S,
+    pred: &[T],
+    weight: u32,
+    accum: &mut [u32],
+) {
     let len = pred.len().min(accum.len());
     let (pred, accum) = (&pred[..len], &mut accum[..len]);
-    super::encode_simd!(simd => {
-        let last = (!len.is_multiple_of(LANES)).then(|| {
-            let samples = load_last_as_u32(simd, pred);
-            let acc = load_last_u32x8(simd, accum);
-            <[u32; LANES]>::from(acc + samples * weight)
-        });
-        let mut chunks = accum.chunks_exact_mut(LANES);
-        for (acc, samples) in (&mut chunks).zip(pred.chunks_exact(LANES)) {
-            let sum = u32x8::from_slice(simd, acc) + load_as_u32(simd, samples) * weight;
-            sum.store_slice(acc);
-        }
-        if let Some(last) = last {
-            store_last(accum, &last);
-        }
+    let last = (!len.is_multiple_of(LANES)).then(|| {
+        let samples = load_last_as_u32(simd, pred);
+        let acc = load_last_u32x8(simd, accum);
+        <[u32; LANES]>::from(acc + samples * weight)
     });
+    let mut chunks = accum.chunks_exact_mut(LANES);
+    for (acc, samples) in (&mut chunks).zip(pred.chunks_exact(LANES)) {
+        let sum = u32x8::from_slice(simd, acc) + load_as_u32(simd, samples) * weight;
+        sum.store_slice(acc);
+    }
+    if let Some(last) = last {
+        store_last(accum, &last);
+    }
 }
 
 /// `out[i] = (accum[i] + count / 2) / count`, with `count` at least 1,
@@ -68,23 +82,31 @@ pub(crate) fn normalize_scalar<T: ReconSample>(accum: &[u32], count: u32, out: &
 /// is below `2^16`: the quotient is at least `2^-32` below the next integer,
 /// more than the half unit of `f64` below `2^16`. A larger quotient stays at
 /// or above `2^16` and saturates.
-pub(crate) fn normalize_simd<T: ReconSample>(accum: &[u32], count: u32, out: &mut [T]) {
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(crate) fn normalize<S: Simd, T: ReconSample>(
+    simd: S,
+    accum: &[u32],
+    count: u32,
+    out: &mut [T],
+) {
     let len = accum.len().min(out.len());
     let (accum, out) = (&accum[..len], &mut out[..len]);
     let count = count.max(1);
     let (half, divisor) = (u64::from(count / 2), f64::from(count));
     let max = f64::from(T::MAX_VALUE);
-    super::encode_simd!(simd => {
-        for (out, sums) in (&mut out.chunks_exact_mut(LANES)).zip(accum.chunks_exact(LANES)) {
-            store8(quotients(u32x8::from_slice(simd, sums), half, divisor, max), out);
-        }
-        if !len.is_multiple_of(LANES) {
-            let sums = load_last_u32x8(simd, accum);
-            let mut lanes = [T::default(); LANES];
-            store8(quotients(sums, half, divisor, max), &mut lanes);
-            store_last(out, &lanes);
-        }
-    });
+    for (out, sums) in (&mut out.chunks_exact_mut(LANES)).zip(accum.chunks_exact(LANES)) {
+        store8(
+            quotients(u32x8::from_slice(simd, sums), half, divisor, max),
+            out,
+        );
+    }
+    if !len.is_multiple_of(LANES) {
+        let sums = load_last_u32x8(simd, accum);
+        let mut lanes = [T::default(); LANES];
+        store8(quotients(sums, half, divisor, max), &mut lanes);
+        store_last(out, &lanes);
+    }
 }
 
 /// `(sums + half) / divisor` of eight lanes, at most `max`, which fits `u16`.
@@ -133,6 +155,14 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    fn accumulate_simd<T: ReconSample>(pred: &[T], weight: u32, accum: &mut [u32]) {
+        crate::kernels::encode_simd!(simd => accumulate(simd, pred, weight, accum));
+    }
+
+    fn normalize_simd<T: ReconSample>(accum: &[u32], count: u32, out: &mut [T]) {
+        crate::kernels::encode_simd!(simd => normalize(simd, accum, count, out));
+    }
 
     proptest! {
         /// Odd lengths, a longer prediction than accumulator and sums that wrap.
