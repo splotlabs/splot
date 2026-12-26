@@ -110,7 +110,8 @@ impl<T: CodecSample> Frames<'_, T> {
         planes: [bool; 2],
     ) -> Result<[WienerStats; 2]> {
         let sources = [self.source_plane(1)?, self.source_plane(2)?];
-        let mut accumulators = [ChromaAccumulator::new(), ChromaAccumulator::new()];
+        let mut accumulators =
+            core::array::from_fn::<_, 2, _>(|_| ChromaAccumulator::new(self.backend));
         let [mut luma_rows, mut u_rows, mut v_rows] = [const { Vec::new() }; 3];
         let mut scratch = WienerNsChromaScratch::default();
         for block in blocks {

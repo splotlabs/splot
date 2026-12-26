@@ -72,6 +72,13 @@ pub(super) struct Frames<'a, T: ReconSample> {
 pub(super) type FilterFrames<'a> = ByDepth<Frames<'a, u8>, Frames<'a, u16>>;
 
 impl<'a> FilterFrames<'a> {
+    pub(super) fn backend(&self) -> Option<splot_core::simd::SimdBackend> {
+        match self {
+            Self::Eight(frames) => frames.backend,
+            Self::Ten(frames) => frames.backend,
+        }
+    }
+
     /// The frames before any filter: the `tiles` of the frame `core`, coded
     /// with `seq` and with the transforms of `recorder`, become one
     /// reconstruction.
