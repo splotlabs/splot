@@ -242,7 +242,7 @@ pub(crate) fn sad8x8<T: ReconSample, const N: usize>(
 
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
-fn block_sads<S: Simd, T: ReconSample, const N: usize>(
+pub(crate) fn block_sads<S: Simd, T: ReconSample, const N: usize>(
     simd: S,
     source: (&[T], usize),
     reference: (&[T], usize),
@@ -301,25 +301,49 @@ fn fill_sads<S: Simd, T: ReconSample>(
     }
 }
 
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(crate) fn nine_sads<S: Simd>(
+    simd: S,
+    source: (&[u8], usize),
+    reference: (&[u8], usize),
+) -> [u32; 9] {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(t) = simd.level().as_avx2() {
+        let mut out = [0; 9];
+        byte_offsets(t, source, reference, &mut out);
+        return out;
+    }
+    block_sads(simd, source, reference, [0, 1, 2, 3, 4, 5, 6, 7, 8])
+}
+
 #[inline]
 pub(super) fn sad8x8_row<T: ReconSample>(
     source: (&[T], usize),
     reference: (&[T], usize),
     out: &mut [u32],
 ) {
-    super::encode_simd!(simd => {
-        #[cfg(target_arch = "x86_64")]
-        if out.len() >= 9
-            && let (Some(a), Some(b)) = (T::u8_slice(source.0), T::u8_slice(reference.0))
-            && let Some(t) = simd.level().as_avx2()
+    #[cfg(target_arch = "x86_64")]
+    if out.len() >= 9
+        && let (Some(a), Some(b)) = (T::u8_slice(source.0), T::u8_slice(reference.0))
+    {
+        let backend = crate::simd_backend();
+        let (src, refs) = ((a, source.1), (b, reference.1));
+        if out.len() >= 18
+            && let Some(v4) = backend.and_then(SimdBackend::avx512_v4)
+            && splot_recon::encode_v4::motion::sad8x8_row_v4(v4, src, refs, out)
         {
-            byte_offsets(t, (a, source.1), (b, reference.1), out);
-        } else {
-            fill_sads(simd, source, reference, 0..out.len(), out);
+            return;
         }
-        #[cfg(not(target_arch = "x86_64"))]
-        fill_sads(simd, source, reference, 0..out.len(), out);
-    });
+        return super::encode_simd!(backend, simd => {
+            if let Some(t) = simd.level().as_avx2() {
+                byte_offsets(t, src, refs, out);
+            } else {
+                fill_sads(simd, source, reference, 0..out.len(), out);
+            }
+        });
+    }
+    super::encode_simd!(simd => fill_sads(simd, source, reference, 0..out.len(), out));
 }
 
 #[cfg(target_arch = "x86_64")]

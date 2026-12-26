@@ -206,14 +206,33 @@ fn incomplete_mini_gops_split_into_powers_of_two() {
     assert_eq!(lens(repeats, 14, 14), [1, 13]);
 }
 
-/// No mini-GOP ends at a flash, except one of a single frame. One with repeats
+/// A change of the scene that the frame `after` frames past `flash` shows.
+pub(crate) fn change(flash: core::ops::Range<u64>, kind: ChangeKind, after: u64) -> SceneChange {
+    SceneChange {
+        shown_by: flash.end + after,
+        flash: flash.into(),
+        kind,
+    }
+}
+
+pub(crate) fn cut(display_index: u64) -> SceneChange {
+    change(display_index..display_index, ChangeKind::Cut, 0)
+}
+
+/// A cut to `flash` and the return to the scene before it.
+fn flash(flash: core::ops::Range<u64>) -> [SceneChange; 2] {
+    [cut(flash.start), change(flash, ChangeKind::Return, 0)]
+}
+
+/// No mini-GOP ends in a flash, except one that a flash fills. One with repeats
 /// or up to an open-loop key frame keeps its length.
 #[test]
-fn no_mini_gop_ends_at_a_flash() {
-    let lens = |mut planner: GopPlanner, flashes: &[u64], frames: usize, window: usize| {
-        for &flash in flashes {
-            planner.add_cut(flash);
-            planner.add_flash(flash);
+fn no_mini_gop_ends_in_a_flash() {
+    let lens = |mut planner: GopPlanner, flashes: &[u64], length, frames: usize, window: usize| {
+        for &at in flashes {
+            for change in flash(at..at + length) {
+                planner.add_scene_change(change);
+            }
         }
         let (mut lens, mut queued) = (Vec::new(), frames);
         loop {
@@ -227,24 +246,28 @@ fn no_mini_gop_ends_at_a_flash() {
         }
     };
     let planner = GopPlanner::new(NonZeroU32::new(100).unwrap(), 8);
-    for (flashes, frames, window, expected) in [
-        (&[][..], 17, 16, &[1, 8, 8][..]),
-        (&[5], 17, 16, &[1, 8, 8]),
-        (&[8], 17, 16, &[1, 4, 8, 4]),
-        (&[4, 8], 17, 16, &[1, 2, 8, 4, 2]),
-        (&[8, 16], 17, 16, &[1, 4, 8, 2, 1, 1]),
-        (&[7], 8, 16, &[1, 4, 2, 1]),
-        (&[4], 8, 16, &[1, 2, 4, 1]),
-        (&[8], 17, 8, &[1, 4, 8, 4]),
-        (&[8], 17, 4, &[1, 4, 2, 8, 2]),
-        (&[8], 10, 1, &[1, 4, 2, 1, 1, 1]),
+    for (flashes, length, frames, window, expected) in [
+        (&[][..], 1, 17, 16, &[1, 8, 8][..]),
+        (&[5], 1, 17, 16, &[1, 8, 8]),
+        (&[5], 3, 17, 16, &[1, 8, 8]),
+        (&[8], 1, 17, 16, &[1, 4, 8, 4]),
+        (&[6], 4, 17, 16, &[1, 4, 8, 4]),
+        (&[8], 4, 17, 16, &[1, 4, 8, 4]),
+        (&[3], 6, 10, 16, &[1, 2, 4, 2, 1]),
+        (&[4, 8], 1, 17, 16, &[1, 2, 8, 4, 2]),
+        (&[8, 16], 1, 17, 16, &[1, 4, 8, 2, 1, 1]),
+        (&[7], 1, 8, 16, &[1, 4, 2, 1]),
+        (&[4], 1, 8, 16, &[1, 2, 4, 1]),
+        (&[8], 1, 17, 8, &[1, 4, 8, 4]),
+        (&[8], 1, 17, 4, &[1, 4, 2, 8, 2]),
+        (&[8], 1, 10, 1, &[1, 4, 2, 1, 1, 1]),
     ] {
-        let lens = lens(planner.clone(), flashes, frames, window);
-        assert_eq!(lens, expected, "{flashes:?} {window}");
+        let lens = lens(planner.clone(), flashes, length, frames, window);
+        assert_eq!(lens, expected, "{flashes:?} {length} {window}");
     }
     let open_loop = GopPlanner::new(NonZeroU32::new(8).unwrap(), 8).with_open_loop_key(1);
-    assert_eq!(lens(open_loop, &[8], 9, 16), [1, 8]);
-    assert_eq!(lens(planner.with_sef_repeat(true), &[8], 9, 16), [1, 8]);
+    assert_eq!(lens(open_loop, &[8], 1, 9, 16), [1, 8]);
+    assert_eq!(lens(planner.with_sef_repeat(true), &[8], 1, 9, 16), [1, 8]);
 }
 
 #[test]
@@ -273,27 +296,54 @@ fn plans_ippp_with_key_frames_every_keyint() {
 
 /// Scene cuts are key frames and restart the count of `keyint`. A cut near a
 /// key frame is an intra-only frame. No mini-GOP crosses a cut, and no frame
-/// references one of another scene. Each case has the cuts, the flashes among
-/// them, the key frames and the intra-only frames.
+/// references one of another scene. Each case has the changes of the scene, the
+/// key frames and the intra-only frames.
 #[test]
 fn scene_cuts_start_key_frames_or_intra_only_frames() {
     let planner = GopPlanner::new(NonZeroU32::new(40).unwrap(), 8);
-    let cases: [[&[u64]; 4]; 7] = [
-        [&[], &[], &[0, 40, 80], &[]],
-        [&[16, 30], &[], &[0, 16, 56, 96], &[30]],
-        [&[15, 31], &[], &[0, 31, 71], &[15]],
-        [&[3, 6, 9, 20, 22], &[], &[0, 20, 60, 100], &[3, 6, 9, 22]],
-        [&[43, 90], &[], &[0, 40, 80], &[43, 90]],
-        [&[40, 57], &[], &[0, 40, 57, 97], &[]],
-        [&[20, 21, 27], &[20], &[0, 21, 61, 101], &[27]],
+    let cuts = |cuts: &[u64]| cuts.iter().map(|&at| cut(at)).collect::<Vec<_>>();
+    let fade = |at| change(at..at + 1, ChangeKind::Fade, 0);
+    let cases: [(Vec<SceneChange>, &[u64], &[u64]); 15] = [
+        (vec![], &[0, 40, 80], &[]),
+        (cuts(&[16, 30]), &[0, 16, 56, 96], &[30]),
+        (cuts(&[15, 31]), &[0, 31, 71], &[15]),
+        (cuts(&[3, 6, 9, 20, 22]), &[0, 20, 60, 100], &[3, 6, 9, 22]),
+        (cuts(&[43, 90]), &[0, 40, 80], &[43, 90]),
+        (cuts(&[40, 57]), &[0, 40, 57, 97], &[]),
+        (
+            [&flash(20..21)[..], &cuts(&[21, 27])].concat(),
+            &[0, 21, 61, 101],
+            &[27],
+        ),
+        (
+            [&flash(20..24)[..], &cuts(&[22])].concat(),
+            &[0, 40, 80],
+            &[],
+        ),
+        (flash(20..37).to_vec(), &[0, 20, 37, 77], &[]),
+        (flash(38..42).to_vec(), &[0, 40, 80], &[42]),
+        (flash(40..43).to_vec(), &[0, 40, 80], &[43]),
+        (
+            vec![cut(20), change(20..21, ChangeKind::Cut, 1)],
+            &[0, 21, 61, 101],
+            &[],
+        ),
+        (vec![cut(20), fade(20)], &[0, 40, 80], &[]),
+        (vec![cut(40), fade(40)], &[0, 40, 80], &[]),
+        (
+            vec![
+                change(20..20, ChangeKind::Cut, 8),
+                change(50..50, ChangeKind::Cut, 16),
+            ],
+            &[0, 20, 60, 100],
+            &[],
+        ),
     ];
-    for [cuts, flashes, keys, intra_only] in cases {
+    for (changes, keys, intra_only) in cases {
         let mut planner = planner.clone();
-        for &cut in cuts {
-            planner.add_cut(cut);
-        }
-        for &flash in flashes {
-            planner.add_flash(flash);
+        let cuts = format!("{changes:?}");
+        for change in changes {
+            planner.add_scene_change(change);
         }
         let mut coded: Vec<GopFrame> = Vec::new();
         let mut slots = [None; 16];
@@ -324,8 +374,12 @@ fn scene_cuts_start_key_frames_or_intra_only_frames() {
             let kept = coded.iter().filter(|&frame| keep(frame));
             kept.map(|frame| frame.display_index).collect()
         };
-        assert_eq!(shown(|frame| frame.frame_type == FrameType::Key), keys);
-        assert_eq!(shown(|frame| frame.intra_only), intra_only);
+        assert_eq!(
+            shown(|frame| frame.frame_type == FrameType::Key),
+            keys,
+            "{cuts}"
+        );
+        assert_eq!(shown(|frame| frame.intra_only), intra_only, "{cuts}");
     }
     let mut planner = planner;
     planner.request_key(3);
@@ -334,7 +388,7 @@ fn scene_cuts_start_key_frames_or_intra_only_frames() {
     assert_eq!(planner.next_key(), 3, "a requested key frame is never near");
     let mut planner = GopPlanner::new(NonZeroU32::new(8).unwrap(), 8).with_open_loop_key(1);
     planner.plan(1).unwrap();
-    planner.add_cut(8);
+    planner.add_scene_change(cut(8));
     assert_eq!(planner.next_len(20, false), Some(4), "no mini-GOP crosses");
 }
 
@@ -969,8 +1023,8 @@ fn temporal_layers_keep_the_slots_of_each_operating_point() {
                     .with_ref_slots(slots_used)
                     .with_implicit_output(true)
                     .with_max_tlayer_id(max_tlayer_id);
-                for cut in [5, 23, 24, 70, 75] {
-                    planner.add_cut(cut);
+                for at in [5, 23, 24, 70, 75] {
+                    planner.add_scene_change(cut(at));
                 }
                 let mut steps = Vec::new();
                 let mut queued = 0;
