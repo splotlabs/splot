@@ -36,6 +36,8 @@
 
 use std::sync::Arc;
 
+use fearless_simd::Simd;
+use splot_core::simd::SimdBackend;
 use splot_parallel::WorkerPool;
 use splot_recon::{
     BitDepth, InterpolationFilter, PlaneSlice, ReconSample, SubpelPredictParams,
@@ -46,8 +48,8 @@ use crate::frame::{PlaneStorage, SourceFrame, SourcePlanes};
 use crate::gop::GopFrame;
 use crate::hme::{FrameMotion, SB};
 use crate::kernels::motion::Motion;
-use crate::kernels::temporal_filter::MAX_WEIGHT;
-use crate::kernels::{BlockDims, kernels};
+use crate::kernels::temporal_filter::{MAX_WEIGHT, accumulate, initialize, normalize};
+use crate::kernels::{BlockDims, sse_block};
 use crate::lookahead::{Lookahead, Sources};
 
 /// The side of a weight quadrant in luma samples.
@@ -191,18 +193,26 @@ fn filter<T: ReconSample>(
         });
         strips.push((by, strip));
     }
-    let row = |(by, mut out): (usize, [&mut [T]; 3])| {
-        filter_row(centre, &neighbours, weighting, subsampling, by, &mut out);
-    };
-    match pool {
-        Some(pool) => drop(pool.map(strips, row)),
-        None => strips.into_iter().for_each(row),
-    }
+    let backend = crate::simd_backend();
+    crate::kernels::encode_simd!(backend, simd => {
+        let row = |(by, mut out): (usize, [&mut [T]; 3])| {
+            splot_core::in_scope!(simd, filter_row(
+                (simd, backend), centre, &neighbours, weighting, subsampling, by, &mut out,
+            ));
+        };
+        match pool {
+            Some(pool) => drop(pool.map(strips, row)),
+            None => strips.into_iter().for_each(row),
+        }
+    });
     Some(planes)
 }
 
 /// Writes the filtered rows of block row `by` of each plane into `out`.
-fn filter_row<T: ReconSample>(
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn filter_row<S: Simd, T: ReconSample>(
+    (simd, backend): (S, Option<SimdBackend>),
     centre: Views<'_, T>,
     neighbours: &[(Views<'_, T>, &FrameMotion)],
     weighting: Weighting,
@@ -222,9 +232,8 @@ fn filter_row<T: ReconSample>(
             let (bw, bh, qw, qh) = (SB >> sx, SB >> sy, QUAD >> sx, QUAD >> sy);
             let (x0, y0) = ((bx * SB) >> sx, (by * SB) >> sy);
             let (own, stride) = rows_at(plane, [x0 as i32, y0 as i32], (bw, bh), &mut own);
-            accum[..bw * bh].fill(0);
             for (accum, own) in accum.chunks_exact_mut(bw).zip(own.chunks(stride)).take(bh) {
-                kernels().tf_accumulate(&own[..bw], MAX_WEIGHT, accum);
+                initialize(simd, &own[..bw], accum);
             }
             let mut counts = [MAX_WEIGHT; QUADRANTS];
             for ((planes, field), found) in neighbours.iter().zip(&mut found) {
@@ -239,6 +248,8 @@ fn filter_row<T: ReconSample>(
                     }
                     let start = qy * bw + qx;
                     let block = Block {
+                        simd,
+                        backend,
                         own: &own[qy * stride + qx..],
                         stride,
                         at: [(x0 + qx) as i32, (y0 + qy) as i32],
@@ -265,7 +276,7 @@ fn filter_row<T: ReconSample>(
                     counts[q] += weight;
                     let rows = accum[start..].chunks_mut(bw).zip(pred.chunks_exact(qw));
                     for (accum, pred) in rows.take(qh) {
-                        kernels().tf_accumulate(pred, weight, &mut accum[..qw]);
+                        accumulate(simd, pred, weight, &mut accum[..qw]);
                     }
                 }
             }
@@ -277,8 +288,15 @@ fn filter_row<T: ReconSample>(
                         break;
                     }
                     let len = qw.min(width - x);
-                    let i = row * bw + q % GRID * qw;
-                    kernels().tf_normalize(&accum[i..i + len], count, &mut line[x..x + len]);
+                    let dst = &mut line[x..x + len];
+                    let offset = q % GRID * qw;
+                    if count == MAX_WEIGHT {
+                        let i = row * stride + offset;
+                        dst.copy_from_slice(&own[i..i + len]);
+                    } else {
+                        let i = row * bw + offset;
+                        normalize(simd, &accum[i..i + len], count, dst);
+                    }
                 }
             }
         }
@@ -309,7 +327,9 @@ fn quadrant_vectors(
 }
 
 /// A quadrant of a plane of the frame and the plane it predicts from.
-struct Block<'a, T: ReconSample> {
+struct Block<'a, S: Simd, T: ReconSample> {
+    simd: S,
+    backend: Option<SimdBackend>,
     /// The samples of the frame from the quadrant on, in rows of `stride`.
     own: &'a [T],
     stride: usize,
@@ -320,11 +340,14 @@ struct Block<'a, T: ReconSample> {
     bit_depth: BitDepth,
 }
 
-impl<T: ReconSample> Block<'_, T> {
+impl<S: Simd, T: ReconSample> Block<'_, S, T> {
     /// The squared error of the prediction `pred` in rows of `stride`.
     fn sse(&self, pred: &[T], stride: usize) -> u64 {
         let dims = BlockDims::new(self.size.0, self.size.1).unwrap_or(BlockDims::SQUARE_8);
-        kernels().sse(self.own, self.stride, pred, stride, dims)
+        splot_core::in_scope!(
+            self.simd,
+            sse_block(self.simd, (self.own, self.stride), (pred, stride), dims)
+        )
     }
 
     /// Writes the prediction at `mv`, in eighths of a luma sample, to `out`
@@ -347,8 +370,8 @@ impl<T: ReconSample> Block<'_, T> {
             last_y: self.reference.height() as i32 - 1,
             bit_depth: self.bit_depth,
         };
-        let backend = crate::simd_backend()?;
-        subpel_predict_block_strided_into_with(backend, &self.reference, &params, out, w).ok()?;
+        subpel_predict_block_strided_into_with(self.backend?, &self.reference, &params, out, w)
+            .ok()?;
         Some(self.sse(out, w))
     }
 
