@@ -526,7 +526,12 @@ fn rdoq_lowers_rd_cost_on_natural_residuals() {
                 let residual = rng.block(1 << log2_w, 1 << log2_h);
                 let mut coeffs = vec![0; residual.len()];
                 SimdKernels
-                    .forward_transform_2d(&forward, &residual, &mut coeffs)
+                    .forward_transform_2d(
+                        crate::test_simd_backend(),
+                        &forward,
+                        &residual,
+                        &mut coeffs,
+                    )
                     .unwrap();
                 let (dz, dz_dq) = quantize(&b, 96, &coeffs);
                 let (nearest, nearest_dq) = quantize(&b, 128, &coeffs);

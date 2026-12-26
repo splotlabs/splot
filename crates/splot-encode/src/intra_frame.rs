@@ -2405,6 +2405,7 @@ impl SourceResidualCoder<'_> {
                 let block = <&[i32; 16]>::try_from(res_in)
                     .map_err(|_| TileWriterError::Shape("a lossless block that is not 4x4"))?;
                 coeffs_out.copy_from_slice(&crate::kernels::forward_lossless_4x4(
+                    syntax.samples.backend(),
                     block,
                     syntax.dpcm(tx),
                 ));
@@ -2412,7 +2413,7 @@ impl SourceResidualCoder<'_> {
             return Ok(made);
         }
         kernels()
-            .forward_transform_2d(&made.1, res_in, coeffs_out)
+            .forward_transform_2d(syntax.samples.backend(), &made.1, res_in, coeffs_out)
             .map_err(kernel)?;
         Ok(made)
     }

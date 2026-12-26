@@ -34,7 +34,7 @@
 //! `T1 = BitDepth + p + log2w + log2h + 2 * EXTRA_BITS + odd - 18` (`p` counts
 //! the pair-summed sides), no sum leaves `i32`.
 
-use splot_core::simd::lanes_from_fn;
+use splot_core::simd::{SimdBackend, lanes_from_fn};
 use std::sync::LazyLock;
 
 use fearless_simd::{Simd, SimdBase, SimdCombine, SimdInt, SimdInto as _, SimdSplit, i32x4, i32x8};
@@ -418,12 +418,12 @@ fn pair_sum_scalar(tx: &ForwardTransform2d, residual: &[i32], out: &mut [i32]) {
 
 /// Sums row pairs directly when only the height is 64. A 64-sample width
 /// also requires adding the even and odd columns.
-fn pair_sum_simd(tx: &ForwardTransform2d, residual: &[i32], out: &mut [i32]) {
+fn pair_sum_simd(backend: SimdBackend, tx: &ForwardTransform2d, residual: &[i32], out: &mut [i32]) {
     let w = tx.coeff_width();
     let h = tx.coeff_height();
     let stride = w << usize::from(tx.pair_width);
     if splot_recon::encode_v4::misc::pair_sum_v4(
-        crate::simd_backend(),
+        Some(backend),
         stride,
         (w, h),
         (tx.pair_width, tx.pair_height),
@@ -432,16 +432,19 @@ fn pair_sum_simd(tx: &ForwardTransform2d, residual: &[i32], out: &mut [i32]) {
     ) {
         return;
     }
-    super::encode_simd!(simd => pair_sum_kernel(simd, tx, residual, out));
+    super::encode_simd!(Some(backend), simd => pair_sum_kernel(simd, tx, residual, out));
 }
 
 /// Adds corresponding columns of each source row pair into one output row.
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn sum_row_pairs<S: Simd, V: SimdInt<S, Element = i32>, const W: usize, const L: usize>(
     simd: S,
     residual: &[i32],
     out: &mut [i32],
 ) {
+    let residual = &residual[..W * 64];
+    let out = &mut out[..W * 32];
     let source_rows = residual.as_chunks::<W>().0;
     for ([top, bottom], dst) in source_rows
         .as_chunks::<2>()
@@ -461,7 +464,8 @@ fn sum_row_pairs<S: Simd, V: SimdInt<S, Element = i32>, const W: usize, const L:
     }
 }
 
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn pair_sum_kernel<S: Simd>(simd: S, tx: &ForwardTransform2d, residual: &[i32], out: &mut [i32]) {
     if !tx.pair_width {
         return match tx.log2_width {
@@ -480,7 +484,8 @@ fn pair_sum_kernel<S: Simd>(simd: S, tx: &ForwardTransform2d, residual: &[i32], 
 
 /// Reduces the adjacent columns of a 64-wide row, also adding the second
 /// source row when the height is 64.
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn sum_column_pairs<S: Simd, const ROWS: usize>(simd: S, residual: &[i32], out: &mut [i32]) {
     let source_rows = residual.as_chunks::<64>().0;
     for (rows, dst) in source_rows
@@ -516,6 +521,7 @@ fn round_shift(value: i32, shift: Shift) -> i32 {
 
 #[cfg(test)]
 pub(super) fn forward_scalar(
+    _: SimdBackend,
     tx: &ForwardTransform2d,
     residual: &[i32],
     coeffs: &mut [i32],
@@ -554,27 +560,33 @@ std::thread_local! {
 }
 
 pub(super) fn forward_simd(
+    backend: SimdBackend,
     tx: &ForwardTransform2d,
     residual: &[i32],
     coeffs: &mut [i32],
 ) -> Result<(), KernelError> {
     tx.check_buffers(residual, coeffs)?;
     if tx.pairs_samples() {
-        forward_paired_simd(tx, residual, coeffs);
+        forward_paired_simd(backend, tx, residual, coeffs);
     } else {
-        super::encode_simd!(simd => forward_kernel(simd, tx, residual, coeffs));
+        super::encode_simd!(Some(backend), simd => forward_kernel(simd, tx, residual, coeffs));
     }
     Ok(())
 }
 
-fn forward_paired_simd(tx: &ForwardTransform2d, residual: &[i32], coeffs: &mut [i32]) {
+fn forward_paired_simd(
+    backend: SimdBackend,
+    tx: &ForwardTransform2d,
+    residual: &[i32],
+    coeffs: &mut [i32],
+) {
     let mut scratch = PAIR_SCRATCH.take();
     let len = tx.coeff_width() * tx.coeff_height();
     if scratch.len() < len {
         scratch.resize(len, 0);
     }
-    pair_sum_simd(tx, residual, &mut scratch[..len]);
-    super::encode_simd!(simd => forward_kernel(simd, tx, &scratch[..len], coeffs));
+    pair_sum_simd(backend, tx, residual, &mut scratch[..len]);
+    super::encode_simd!(Some(backend), simd => forward_kernel(simd, tx, &scratch[..len], coeffs));
     PAIR_SCRATCH.set(scratch);
 }
 
@@ -1288,10 +1300,11 @@ fn forward_lanes<S: Simd, V: Lanes<S>>(
 /// transforms the differences to the previous sample along it, which the
 /// § 7.14.4 cumulative sum after the inverse transform maps back.
 pub(crate) fn forward_lossless_4x4(
+    backend: SimdBackend,
     residual: &[i32; 16],
     dpcm: Option<splot_recon::DpcmDirection>,
 ) -> [i32; 16] {
-    super::encode_simd!(simd => walsh_hadamard_kernel(simd, residual, dpcm))
+    super::encode_simd!(Some(backend), simd => walsh_hadamard_kernel(simd, residual, dpcm))
 }
 
 /// [`forward_lossless_4x4`]: the column pass runs on the four row vectors at

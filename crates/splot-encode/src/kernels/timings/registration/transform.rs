@@ -62,10 +62,11 @@ fn forward(depth: BitDepth, residual: &[i32]) {
                 )
             },
         );
+        let backend = crate::test_simd_backend();
         let ready = || {
             if tx.pairs_samples() {
                 kernels()
-                    .forward_transform_2d(&tx, residual, &mut vec![0; count])
+                    .forward_transform_2d(backend, &tx, residual, &mut vec![0; count])
                     .unwrap();
             }
             initial()
@@ -78,13 +79,14 @@ fn forward(depth: BitDepth, residual: &[i32]) {
             };
         pair!(case, implementation, ready, |kernel, dst| {
             kernel
-                .forward_transform_2d(&tx, black_box(residual), &mut dst[..count])
+                .forward_transform_2d(backend, &tx, black_box(residual), &mut dst[..count])
                 .unwrap();
         });
     }
 }
 
 fn lossless(depth: BitDepth, source: &[u16]) {
+    let backend = crate::test_simd_backend();
     let reference = samples(16, depth, 17);
     let input = std::array::from_fn(|i| i32::from(source[i]) - i32::from(reference[i]));
     for dpcm in [
@@ -106,7 +108,7 @@ fn lossless(depth: BitDepth, source: &[u16]) {
             "",
             "encoder-forward-walsh-hadamard",
             || (),
-            |()| forward_lossless_4x4(black_box(&input), dpcm),
+            |()| forward_lossless_4x4(backend, black_box(&input), dpcm),
             |label, (), output| {
                 let mut restored = [0; 16];
                 inverse_transform_2d_outer_with(
