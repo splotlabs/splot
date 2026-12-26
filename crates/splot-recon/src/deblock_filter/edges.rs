@@ -130,12 +130,13 @@ impl DeblockEdge {
 
 #[cfg(target_arch = "x86_64")]
 #[inline]
-fn chunk_reach(edges: &[DeblockEdge; SEGMENTS]) -> usize {
+fn chunk_reach(edges: &[DeblockEdge]) -> usize {
     let widest = edges
         .iter()
         .fold(0, |widest, edge| widest.max(edge.max_width_pos()));
     match widest {
-        0 | 1 => 3,
+        0 => 0,
+        1 => 3,
         2..=4 => 5,
         _ => REACH,
     }
@@ -297,6 +298,21 @@ pub fn deblock_horizontal_edges_with<T: ReconSample>(
     } else if let Some(samples) = T::u16_slice_mut(samples) {
         #[cfg(target_arch = "x86_64")]
         if let Some(token) = backend.avx2_token() {
+            let (first, runs) = if edges.len() >= 8
+                && let Some(wide) = backend.avx512_token()
+            {
+                avx512::horizontal(wide, samples, stride, first, edges, max_sample);
+                let tail = edges.as_chunks::<8>().1;
+                if tail.is_empty() {
+                    return Ok(());
+                }
+                (
+                    first + (edges.len() - tail.len()) * LINES,
+                    (tail, tail.len(), 1),
+                )
+            } else {
+                (first, runs)
+            };
             words_avx2::<false>(token, samples, stride, first, runs, max_sample);
             return Ok(());
         }
@@ -1497,6 +1513,10 @@ mod avx2 {
         }
     }
 }
+
+#[cfg(target_arch = "x86_64")]
+#[path = "edges_wide.rs"]
+mod avx512;
 
 #[cfg(target_arch = "x86_64")]
 #[path = "edges_u8.rs"]
