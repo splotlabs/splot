@@ -113,7 +113,7 @@ impl TrialCoder<'_, '_> {
                 ..base
             })
         };
-        let mut best_mode = |this: &mut Self, wedge| {
+        let best_mode = |this: &mut Self, wedge| {
             let modes = (0..INTERINTRA_MODES).map(|mode| with(mode, wedge));
             this.cheapest(leaf, motion, modes)
         };
