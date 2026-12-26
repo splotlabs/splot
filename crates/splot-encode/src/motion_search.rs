@@ -53,6 +53,16 @@ pub(crate) const NEIGHBOURS: [(i32, i32); 8] = [
     (1, 1),
 ];
 
+fn push_unique(seen: &mut [(i32, i32)], len: &mut usize, pos: (i32, i32)) -> bool {
+    if seen[..*len].contains(&pos) {
+        return false;
+    }
+    if *len < seen.len() {
+        seen[*len] = pos;
+        *len += 1;
+    }
+    true
+}
 /// Samples from the top left of a block of a search plane on, and their stride.
 pub(crate) type SearchSamples<'a> = ByDepth<(&'a [u8], usize), (&'a [u16], usize)>;
 
@@ -404,6 +414,8 @@ impl MotionSearch {
                     let at_coarse =
                         |mv: MotionVector| (mv.col.div_euclid(scale), mv.row.div_euclid(scale));
                     let mut best_c = (u64::MAX, (0i32, 0i32));
+                    let mut seen_c = [(0i32, 0i32); 16];
+                    let mut seen_c_len = 0usize;
                     let eval_c = |(dx, dy): (i32, i32)| -> Option<u64> {
                         let sad = by_depth!(&matched, matched => matched.sad((dx, dy)))?;
                         let mv = MotionVector {
@@ -421,7 +433,8 @@ impl MotionSearch {
                         .chain(open_seeds)
                     {
                         let pos = at_coarse(seed);
-                        if let Some(c) = eval_c(pos)
+                        if push_unique(&mut seen_c, &mut seen_c_len, pos)
+                            && let Some(c) = eval_c(pos)
                             && c < best_c.0
                         {
                             best_c = (c, pos);
@@ -431,7 +444,8 @@ impl MotionSearch {
                     for dy in -1..=1 {
                         for dx in -1..=1 {
                             let pos = (cx + dx, cy + dy);
-                            if let Some(c) = eval_c(pos)
+                            if !seen_c[..seen_c_len].contains(&pos)
+                                && let Some(c) = eval_c(pos)
                                 && c < best_c.0
                             {
                                 best_c = (c, pos);
@@ -525,8 +539,13 @@ impl MotionSearch {
             .flat_map(|leaf| leaf.seeds.iter().flatten());
         let zero = [MotionVector::default()];
         let mut best = (u64::MAX, (0, 0));
+        let mut seen = [(0i32, 0i32); 16];
+        let mut seen_len = 0usize;
         for &seed in seeds.iter().chain(&zero).chain(open_seeds.clone()) {
-            consider(&mut best, coarse, at_level(seed, coarse));
+            let pos = at_level(seed, coarse);
+            if push_unique(&mut seen, &mut seen_len, pos) {
+                consider(&mut best, coarse, pos);
+            }
         }
         let confident = open_loop
             .as_ref()
@@ -541,16 +560,25 @@ impl MotionSearch {
             consider_row(&mut best, coarse, (cx, cy + dy), radius);
         }
         let fine_radius = 2;
+        let mut fine_center = (0i32, 0i32);
         for level in (0..coarse).rev() {
             let (cx, cy) = (best.1.0 * 2, best.1.1 * 2);
+            fine_center = (cx, cy);
             best = (u64::MAX, (cx, cy));
             for dy in -fine_radius..=fine_radius {
                 consider_row(&mut best, level, (cx, cy + dy), fine_radius);
             }
         }
         if coarse > 0 {
+            seen_len = 0;
             for &seed in seeds.iter().chain(open_seeds) {
-                consider(&mut best, 0, at_level(seed, 0));
+                let pos = at_level(seed, 0);
+                if ((pos.0 - fine_center.0).abs() > fine_radius
+                    || (pos.1 - fine_center.1).abs() > fine_radius)
+                    && push_unique(&mut seen, &mut seen_len, pos)
+                {
+                    consider(&mut best, 0, pos);
+                }
             }
         }
         let best_rate = self.rate(
@@ -568,32 +596,14 @@ impl MotionSearch {
             best = (hcost, hpos);
             exact = hsad == 0;
         }
-        let mut mv = MotionVector {
+        let mv = MotionVector {
             row: best.1.1 * FULL,
             col: best.1.0 * FULL,
         };
-        if exact {
+        if exact || self.subpel_depth == 0 {
             return Ok(mv);
         }
-        if self.subpel_depth == 0 {
-            return Ok(mv);
-        }
-        let mut best_cost = self.subpel_cost(syntax, ref_frame, block, mv, pred)?;
-        let steps = [FULL / 2, FULL / 4, FULL / 8];
-        for &step in &steps[..usize::from(self.subpel_depth).min(steps.len())] {
-            let center = mv;
-            for (dr, dc) in NEIGHBOURS {
-                let candidate = MotionVector {
-                    row: center.row + dr * step,
-                    col: center.col + dc * step,
-                };
-                let cost = self.subpel_cost(syntax, ref_frame, block, candidate, pred)?;
-                if cost < best_cost {
-                    (best_cost, mv) = (cost, candidate);
-                }
-            }
-        }
-        Ok(mv)
+        self.subpel_refine(syntax, ref_frame, block, mv, pred, (false, false))
     }
 
     /// Full-pel seed evaluation and bounded cardinal diamond refinement at
@@ -750,7 +760,7 @@ impl MotionSearch {
                 let center = best.1;
                 let mut next = *best;
                 last_costs = [u64::MAX; 4];
-                let pair = (step == 1 && prev.is_none())
+                let pair = (step == 1 && prev.is_none_or(|p| p.0 == center.0))
                     .then(|| by_depth!(&matched, matched => matched.side_sads(center)))
                     .flatten();
                 for (i, &(dr, dc)) in CARDINAL.iter().enumerate() {
@@ -820,32 +830,47 @@ impl MotionSearch {
         }
     }
 
-    /// Fast sub-pixel refinement for `fast_me` levels `1..=3`: level 1 probes
-    /// 4 cardinal neighbours plus the winning diagonal corner at every
-    /// `subpel_depth` step; level 2 probes 4 cardinal half-pel neighbours;
-    /// level 3 probes 2 half-pel neighbours along the winning gradient axis.
-    #[cold]
-    #[inline(never)]
     fn fast_subpel(
         &self,
         syntax: &IntraTileSyntax,
         ref_frame: usize,
         block: (usize, usize, usize, usize),
-        mut mv: MotionVector,
+        mv: MotionVector,
         pred: MotionVector,
         vertical_axis: bool,
+    ) -> Result<MotionVector> {
+        self.subpel_refine(syntax, ref_frame, block, mv, pred, (true, vertical_axis))
+    }
+
+    /// Sub-pixel refinement: full 8-neighbour steps when `!fast`, or the
+    /// `fast_me` cardinal/diagonal/axis patterns when `fast`.
+    #[inline(never)]
+    fn subpel_refine(
+        &self,
+        syntax: &IntraTileSyntax,
+        ref_frame: usize,
+        block: (usize, usize, usize, usize),
+        mv: MotionVector,
+        pred: MotionVector,
+        (fast, vertical_axis): (bool, bool),
     ) -> Result<MotionVector> {
         if self.subpel_depth == 0 {
             return Ok(mv);
         }
-        let mut best_cost = self.subpel_cost(syntax, ref_frame, block, mv, pred)?;
+        let filter = if self.fast_me >= 3 && self.fast_md >= 2 {
+            InterpolationFilter::Bilinear
+        } else {
+            InterpolationFilter::EightTap
+        };
         let steps = [FULL / 2, FULL / 4, FULL / 8];
-        let depth = if self.fast_me <= 1 {
+        let depth = if !fast || self.fast_me <= 1 {
             usize::from(self.subpel_depth).min(steps.len())
         } else {
             1
         };
-        let offsets: &[(i32, i32)] = if self.fast_me >= 3 {
+        let offsets: &[(i32, i32)] = if !fast {
+            &NEIGHBOURS
+        } else if self.fast_me >= 3 {
             if vertical_axis {
                 &CARDINAL[..2]
             } else {
@@ -854,32 +879,63 @@ impl MotionSearch {
         } else {
             &CARDINAL
         };
+        let diag_all = fast && self.fast_me <= 1 && self.fast_md == 0;
+        let diag_half = fast && self.fast_me <= 1 && self.fast_md > 0;
+        let mut best = (u64::MAX, mv);
+        let decoded = self.with_decoded(syntax)?;
+        self.subpel_probe(&decoded, (ref_frame, block, filter, mv), pred, &mut best)?;
         for &step in &steps[..depth] {
-            let center = mv;
+            let center = best.1;
             let mut card = [u64::MAX; 4];
             for (i, &(dr, dc)) in offsets.iter().enumerate() {
-                let candidate = MotionVector {
+                let cand = MotionVector {
                     row: center.row + dr * step,
                     col: center.col + dc * step,
                 };
-                let cost = self.subpel_cost(syntax, ref_frame, block, candidate, pred)?;
-                card[i] = cost;
-                if cost < best_cost {
-                    (best_cost, mv) = (cost, candidate);
+                let cost =
+                    self.subpel_probe(&decoded, (ref_frame, block, filter, cand), pred, &mut best)?;
+                if i < card.len() {
+                    card[i] = cost;
                 }
             }
-            if self.fast_me <= 1 && (self.fast_md == 0 || step == FULL / 2) {
+            if diag_all || (diag_half && step == FULL / 2) {
                 let diag = MotionVector {
                     row: center.row + if card[0] <= card[1] { -step } else { step },
                     col: center.col + if card[2] <= card[3] { -step } else { step },
                 };
-                let cost = self.subpel_cost(syntax, ref_frame, block, diag, pred)?;
-                if cost < best_cost {
-                    (best_cost, mv) = (cost, diag);
-                }
+                self.subpel_probe(&decoded, (ref_frame, block, filter, diag), pred, &mut best)?;
             }
         }
-        Ok(mv)
+        planes::commit_probe();
+        Ok(best.1)
+    }
+
+    #[inline(never)]
+    fn subpel_probe(
+        &self,
+        decoded: &DecodedPlanes<'_>,
+        (ref_frame, block, filter, cand): (
+            usize,
+            (usize, usize, usize, usize),
+            InterpolationFilter,
+            MotionVector,
+        ),
+        pred: MotionVector,
+        best: &mut (u64, MotionVector),
+    ) -> Result<u64> {
+        let (satd, uncached) = if let Some(s) = self.integer_satd(ref_frame, block, cand) {
+            (s, false)
+        } else {
+            by_depth!(decoded, (planes, decoded) => {
+                planes.decoded_satd(decoded, &[(ref_frame, cand)], filter, block, false)
+            })?
+        };
+        let cost = satd + self.rate(cand, pred);
+        if cost < best.0 {
+            *best = (cost, cand);
+            planes::promote_probe(uncached);
+        }
+        Ok(cost)
     }
 
     /// Fast motion search for `fast_md >= 2`: integer diamond followed by
@@ -1080,30 +1136,6 @@ impl MotionSearch {
         Ok(sad + self.rate(mv, pred))
     }
 
-    /// SATD of the decoder's prediction of the block with `mv`, plus rate.
-    fn subpel_cost(
-        &self,
-        syntax: &IntraTileSyntax,
-        ref_frame: usize,
-        block: (usize, usize, usize, usize),
-        mv: MotionVector,
-        pred: MotionVector,
-    ) -> Result<u64> {
-        let satd = if let Some(satd) = self.integer_satd(ref_frame, block, mv) {
-            satd
-        } else {
-            let filter = if self.fast_me >= 3 && self.fast_md >= 2 {
-                InterpolationFilter::Bilinear
-            } else {
-                InterpolationFilter::EightTap
-            };
-            by_depth!(self.with_decoded(syntax)?, (planes, decoded) => {
-                planes.decoded_satd(&decoded, &[(ref_frame, mv)], filter, block)
-            })?
-        };
-        Ok(satd + self.rate(mv, pred))
-    }
-
     /// SATD of the luma prediction of the block with `filter` from the one or
     /// two `(reference, vector)` of `lists`; two lists take the rounded
     /// average, which approximates the decoder's `COMPOUND_AVERAGE`, which
@@ -1115,14 +1147,21 @@ impl MotionSearch {
         filter: InterpolationFilter,
         block: (usize, usize, usize, usize),
     ) -> Result<u64> {
-        by_depth!(self.with_decoded(syntax)?, (planes, decoded) => {
-            if (filter == InterpolationFilter::Bilinear || self.fast_me >= 3)
-                && let Some(satd) = planes.bilinear_satd(lists, block)?
-            {
-                return Ok(satd);
-            }
-            planes.decoded_satd(&decoded, lists, filter, block)
-        })
+        if let [(ref_frame, mv)] = *lists
+            && let Some(satd) = self.integer_satd(ref_frame, block, mv)
+        {
+            return Ok(satd);
+        }
+        if (filter == InterpolationFilter::Bilinear || self.fast_me >= 3)
+            && let Some(satd) =
+                by_depth!(&self.planes, planes => planes.bilinear_satd(lists, block)?)
+        {
+            return Ok(satd);
+        }
+        Ok(by_depth!(self.with_decoded(syntax)?, (planes, decoded) => {
+            planes.decoded_satd(&decoded, lists, filter, block, true)
+        })?
+        .0)
     }
 
     /// The cost of `bits` in SAD units.
@@ -1911,6 +1950,15 @@ mod tests {
             satd(&[list(0)], *filter, (0, 0, 8, 8));
             assert_eq!(kept, satd(lists, *filter, block), "{lists:?} {filter:?}");
         }
+        let found = [0, 1].map(|r| {
+            let mv = search
+                .search(syntax, r, block, &[list(0).1], list(0).1)
+                .unwrap();
+            (r, mv)
+        });
+        let warm = satd(&found, InterpolationFilter::EightTap, block);
+        satd(&[list(0)], InterpolationFilter::EightTap, (0, 0, 8, 8));
+        assert_eq!(warm, satd(&found, InterpolationFilter::EightTap, block));
     }
 
     /// A texture that moves in both directions and changes its brightness. By
