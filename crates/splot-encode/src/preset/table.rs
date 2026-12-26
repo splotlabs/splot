@@ -240,10 +240,10 @@ preset_table! {
         tcq_type_trellis:      [ true,  true,  true,  true,  true,  true,  true, false, false, false, false],
         "Depth of the luma transform-type search. Zero uses DCT_DCT for each intra luma block."
         tx_type_depth:         frames([
-                               [    8,     3,     3,     3,     3,     3,     2,     1,     1,     2,     2],
-                               [    8,     3,     3,     3,     2,     2,     2,     1,     1,     2,     2],
-                               [    8,     3,     3,     3,     2,     2,     2,     1,     1,     2,     2],
-                               [    8,     3,     3,     3,     2,     2,     2,     1,     1,     2,     2]]),
+                               [    8,     8,     8,     8,     8,     8,     8,     3,     3,     2,     2],
+                               [    8,     8,     8,     8,     8,     8,     8,     3,     3,     2,     2],
+                               [    8,     8,     8,     8,     8,     8,     8,     3,     3,     2,     2],
+                               [    8,     8,     8,     8,     8,     8,     8,     3,     3,     2,     2]]),
         "Number of ranked luma transform types to test exactly. Zero tests all offered types. One codes the cheapest type without a test."
         tx_type_model_keep:    frames([
                                [    0,     0,     0,     0,     0,     0,     2,     0,     0,     1,     1],
@@ -271,7 +271,7 @@ preset_table! {
         "Use rate-distortion trials to select intra secondary transforms."
         intra_ist_rd:          [ true, false, false, false, false, false, false, false, false, false, false],
         "Test cross-chroma transform rotation in the final leaf trial."
-        cctx:                  [ true,  true,  true,  true,  true,  true,  true,  true, false, false, false],
+        cctx:                  [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true, false],
         "Number of cross-chroma transform candidates to test."
         cctx_candidates:       [    1,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
         "Allow secondary transforms on inter luma blocks."
@@ -290,7 +290,7 @@ preset_table! {
         me_range:              [   16,    16,    16,     8,     8,     8,     8,     6,     1,     1,     1],
         "Open-loop SAD threshold for reducing the full-pel search near a lookahead vector. Zero disables the extra seeds."
         me_seeds:              [    4,     4,     4,     4,     4,     4,     4,     4,     4,     4,     4],
-        "Skip compound search below this mean open-loop SAD per sample, in sixteenths. Zero disables this check."
+        "Skip compound search, and TIP in the single pass, below this mean open-loop SAD per sample, in sixteenths. Zero disables this check."
         compound_skip_sad:     [   16,    16,    16,    24,    24,    24,    24,    24,    24,    24,    24],
         "Prune inter references whose coarse open-loop SAD exceeds the best by more than this margin, in sixteenths. Zero disables this check."
         hme_ref_prune:         [    0,     0,     0,     0,     0,     0,     0,     2,     2,     2,     2],
