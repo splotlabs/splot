@@ -706,8 +706,8 @@ fn avm_decodes_sequence_change_segments() {
     }
 }
 
-/// A frame of the content `scene`: `n`atural texture and `s`creen text that
-/// both pan, a `t`itle on black, or black.
+/// A frame of the content `scene`: natural texture (`n`) or screen text (`s`)
+/// that pans, a title on black (`t`), or black.
 fn content_frame(cfg: &Config, scene: char, pts: u64) -> SourceFrame {
     let (width, height) = (cfg.width as usize, cfg.height as usize);
     let title = |x: usize, y: usize| (x / 8, y / 8) == (4, 4);
