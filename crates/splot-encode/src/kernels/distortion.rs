@@ -880,7 +880,9 @@ pub(super) fn register_sad_row<T: ReconSample>(
     let scalar = |dst: &mut Vec<u32>| {
         ScalarKernels.sad_row(src, stride, pred, pred_stride, dims, &mut dst[..count]);
     };
-    let id = if admitted && prefer_candidate_lanes::<T>(dims, count) {
+    let id = if dims == BlockDims::SQUARE_8 {
+        "encoder-sad-row-offsets"
+    } else if admitted && prefer_candidate_lanes::<T>(dims, count) {
         LANES.1
     } else {
         BLOCKS.1
