@@ -268,25 +268,17 @@ impl BvSearch {
         (ax, ay): (usize, usize),
         small: bool,
     ) -> bool {
-        let Some(sample) = luma.get(ay * stride + ax).map(|v| v.to_u16()) else {
+        let Some(block) = luma.get(ay * stride + ax..) else {
+            return false;
+        };
+        let Some(sample) = block.first().map(|v| v.to_u16()) else {
             return false;
         };
         if small {
-            if ax >= self.columns4 || ay >= self.rows4 {
-                return false;
-            }
-            for r in 0..SMALL_SIDE {
-                let Some(row) = luma
-                    .get((ay + r) * stride + ax..)
-                    .and_then(|s| s.get(..SMALL_SIDE))
-                else {
-                    return false;
-                };
-                if row.iter().any(|v| v.to_u16() != sample) {
-                    return false;
-                }
-            }
-            true
+            ax < self.columns4
+                && ay < self.rows4
+                && block.len() >= (SMALL_SIDE - 1) * stride + SMALL_SIDE
+                && crate::kernels::hash::uniform4(block, stride, sample)
         } else {
             self.hashes8
                 .get(ay * self.columns + ax)
@@ -1391,6 +1383,16 @@ mod tests {
     fn handles_uniform_and_low_zero_bit_planes() {
         let flat = vec![128u16; 64 * 32];
         let search = BvSearch::new(&flat, 64, (64, 32), 64);
+        assert!(search.is_uniform((&flat, 64), (60, 28), true));
+        assert!(!search.is_uniform((&flat[..flat.len() - 1], 64), (60, 28), true));
+        let mut varied = flat.clone();
+        for row in 0..4 {
+            for x in 0..4 {
+                varied[row * 64 + x] = 129;
+                assert!(!search.is_uniform((&varied, 64), (0, 0), true));
+                varied[row * 64 + x] = 128;
+            }
+        }
         assert_eq!(
             search.search(
                 (&flat, 64),

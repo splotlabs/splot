@@ -8,6 +8,15 @@ use splot_recon::ReconSample;
 
 use super::{last_group, load_as_u32, load_last_u32x8, store_last};
 
+pub(crate) fn uniform4<T: ReconSample>(block: &[T], stride: usize, sample: u16) -> bool {
+    use super::distortion::{load4x4, rows4x4};
+    use fearless_simd::SimdMask as _;
+    fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+        let values = load4x4(simd, rows4x4(block, stride));
+        values.simd_eq(sample).all_true()
+    })
+}
+
 /// The block side the hashes cover.
 pub(crate) const HASH_SIDE: usize = 8;
 const LANES: usize = 8;
