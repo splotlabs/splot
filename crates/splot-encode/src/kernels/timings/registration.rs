@@ -565,6 +565,7 @@ fn sad_row<T: ReconSample>(
 }
 
 fn mask_moment_cases(depth: BitDepth, source: &[u16], coefficients: &[i32], reverse: &[i32]) {
+    let backend = crate::test_simd_backend();
     let mask: Vec<_> = source.iter().map(|x| (x % 65) as u8).collect();
     for (name, len) in [("mask_moments", 256), ("mask_moments/16", 16)] {
         let (mask, de, ee) = (&mask[..len], &coefficients[..len], &reverse[..len]);
@@ -586,8 +587,8 @@ fn mask_moment_cases(depth: BitDepth, source: &[u16], coefficients: &[i32], reve
         case.entry(
             "encoder-mask-moments",
             || (),
-            |()| ScalarKernels.mask_moments(mask, de, ee),
-            |()| kernels().mask_moments(black_box(mask), black_box(de), black_box(ee)),
+            |()| ScalarKernels.mask_moments(backend, mask, de, ee),
+            |()| kernels().mask_moments(backend, black_box(mask), black_box(de), black_box(ee)),
         );
     }
     for (width, height) in [(8, 8), (16, 16), (64, 64)] {
@@ -608,6 +609,7 @@ fn mask_moment_cases(depth: BitDepth, source: &[u16], coefficients: &[i32], reve
         );
         pair!(case, "encoder-wedge-moments", out, |kernel, dst| {
             kernel.wedge_moments(
+                backend,
                 black_box(cells),
                 (width, height),
                 (black_box(&de), black_box(&ee)),
@@ -618,6 +620,7 @@ fn mask_moment_cases(depth: BitDepth, source: &[u16], coefficients: &[i32], reve
 }
 
 fn diff_masks<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T]) {
+    let backend = crate::test_simd_backend();
     let sample_bytes = size_of::<T>();
     let shift = u32::from(depth.bits()) - 8;
     for len in MASK_LENGTHS {
@@ -636,6 +639,7 @@ fn diff_masks<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T]) {
         let id = Implementation::with_v4("encoder-diff-mask", depth == BitDepth::Ten && len >= 128);
         pair!(case, id, out, |kernel, dst| {
             kernel.diff_mask(
+                backend,
                 black_box(source),
                 black_box(prediction),
                 shift,

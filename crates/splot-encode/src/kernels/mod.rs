@@ -823,6 +823,7 @@ define_encoder_kernels! {
     /// predictions, with the per-sample `d·e` and `e²` into `de` and `ee`
     /// ([`compound::terms_simd`]).
     fn compound_terms<T>(
+        backend: splot_core::simd::SimdBackend,
         s: (&[T], usize),
         preds: (&[T], &[T]),
         dims: BlockDims,
@@ -831,12 +832,18 @@ define_encoder_kernels! {
     ) -> [i64; 4] => (compound::terms_scalar, compound::terms_simd);
 
     /// `[Σm·de, Σm·ee, Σm²·ee]` of a blend mask ([`compound::mask_moments_simd`]).
-    fn mask_moments(mask: &[u8], de: &[i32], ee: &[i32]) -> [i64; 3]
+    fn mask_moments(
+        backend: splot_core::simd::SimdBackend,
+        mask: &[u8],
+        de: &[i32],
+        ee: &[i32],
+    ) -> [i64; 3]
         => (compound::mask_moments_scalar, compound::mask_moments_simd);
 
     /// The mask moments of each mask in `cells` over the sums of the terms
     /// `(de, ee)` of a block in 8x8 cells ([`compound::wedge_moments_simd`]).
     fn wedge_moments(
+        backend: splot_core::simd::SimdBackend,
         cells: &[[u8; compound::CELLS]],
         size: (usize, usize),
         terms: (&[i32], &[i32]),
@@ -845,7 +852,13 @@ define_encoder_kernels! {
 
     /// The difference-weighted mask of two predictions
     /// ([`compound::diff_mask_simd`]).
-    fn diff_mask<T>(p0: &[T], p1: &[T], shift: u32, out: &mut [u8])
+    fn diff_mask<T>(
+        backend: splot_core::simd::SimdBackend,
+        p0: &[T],
+        p1: &[T],
+        shift: u32,
+        out: &mut [u8],
+    )
         => (compound::diff_mask_scalar, compound::diff_mask_simd);
 
     /// `[Σ u², Σ v², Σ u·v]` of U and V coefficients ([`cctx::stats_simd`]).
