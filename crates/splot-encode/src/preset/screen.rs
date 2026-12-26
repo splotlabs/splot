@@ -148,7 +148,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
                 _ => 2,
             },
             auto_tiles: false,
-            warp: [2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0][i],
+            warp: [3, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0][i],
             global_motion: [2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0][i],
             global_motion_predict: i == 0,
             bawp: !fast,
@@ -156,7 +156,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             leaf_refine: Levels::all(LeafRefine::Off),
             estimate_residual: Levels::all(false),
             newmv_ref_margin: Levels::all(if fast { 0 } else { 255 }),
-            tpl_pyramid: if fast { 0 } else { natural.tpl_pyramid },
+            tpl_pyramid: !fast && natural.tpl_pyramid,
             bitrate_mini_gop_size: PRESETS[i].bitrate_mini_gop_size,
             ssim_aq: 0,
             mds0_budgets: Levels::all(match i {

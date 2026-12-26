@@ -11,64 +11,6 @@ use super::search_window::avx2::{PAIRS_16, SHIFTS};
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn fold_sad_u64(v: __m512i) -> u32 {
-    _mm512_reduce_add_epi64(v) as u32
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn load_rows4_16<const SAD_H: usize, const AREA: usize>(
-    window: &[u8; AREA],
-    dy: i32,
-) -> [__m512i; 3] {
-    let mut out = [_mm512_setzero_si512(); 3];
-    let groups = SAD_H.div_ceil(8);
-    for g in 0..groups {
-        let base = (2 + dy) as usize + 8 * g;
-        let r0 = load_u8x16_at(window, base * 16);
-        let r1 = if 8 * g + 2 < SAD_H {
-            load_u8x16_at(window, (base + 2) * 16)
-        } else {
-            _mm_setzero_si128()
-        };
-        let r2 = if 8 * g + 4 < SAD_H {
-            load_u8x16_at(window, (base + 4) * 16)
-        } else {
-            _mm_setzero_si128()
-        };
-        let r3 = if 8 * g + 6 < SAD_H {
-            load_u8x16_at(window, (base + 6) * 16)
-        } else {
-            _mm_setzero_si128()
-        };
-        let lo = _mm256_set_m128i(r1, r0);
-        let hi = _mm256_set_m128i(r3, r2);
-        out[g] = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi);
-    }
-    out
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn sad_rows4_16<const GROUPS: usize>(
-    a: &[__m512i; 3],
-    b: &[__m512i; 3],
-    left: __m512i,
-    right: __m512i,
-) -> u32 {
-    let mut sum = _mm512_setzero_si512();
-    for g in 0..GROUPS {
-        let s = _mm512_sad_epu8(
-            _mm512_shuffle_epi8(a[g], left),
-            _mm512_shuffle_epi8(b[g], right),
-        );
-        sum = _mm512_add_epi64(sum, s);
-    }
-    fold_sad_u64(sum)
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn search16_v4<const SAD_H: usize, const AREA: usize>(
     [first, second]: [&[u8]; 2],
     allow_center: bool,
@@ -77,55 +19,84 @@ fn search16_v4<const SAD_H: usize, const AREA: usize>(
     else {
         return (0, 0);
     };
-    let shifts = [
-        _mm512_broadcast_i64x4(load_u8x32(&SHIFTS[0])),
-        _mm512_broadcast_i64x4(load_u8x32(&SHIFTS[1])),
-        _mm512_broadcast_i64x4(load_u8x32(&SHIFTS[2])),
-        _mm512_broadcast_i64x4(load_u8x32(&SHIFTS[3])),
-        _mm512_broadcast_i64x4(load_u8x32(&SHIFTS[4])),
-    ];
-    let centre_a = load_rows4_16::<SAD_H, AREA>(first, 0);
-    let centre_b = load_rows4_16::<SAD_H, AREA>(second, 0);
     let mut best_sad = u32::MAX;
-    let mut best = (0, 0);
     if allow_center {
-        let c = if SAD_H == 12 {
-            sad_rows4_16::<2>(&centre_a, &centre_b, shifts[2], shifts[2])
-        } else {
-            sad_rows4_16::<3>(&centre_a, &centre_b, shifts[2], shifts[2])
+        let group = |p: &[u8; AREA], y: usize| {
+            let row = |r: usize| {
+                if y + r < SAD_H {
+                    load_u8x16_at(p, 16 * (2 + y + r))
+                } else {
+                    _mm_setzero_si128()
+                }
+            };
+            let lo = _mm256_set_m128i(row(2), row(0));
+            let hi = _mm256_set_m128i(row(6), row(4));
+            let v = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi);
+            _mm512_shuffle_epi8(v, _mm512_broadcast_i64x4(load_u8x32(&SHIFTS[2])))
         };
+        let mut sum = _mm512_setzero_si512();
+        for y in (0..SAD_H).step_by(8) {
+            sum = _mm512_add_epi64(sum, _mm512_sad_epu8(group(first, y), group(second, y)));
+        }
+        let c = _mm512_reduce_add_epi64(sum) as u32;
         best_sad = c - (c >> 3);
         if best_sad < (24 * SAD_H) as u32 {
             return (0, 0);
         }
     }
-    for dy in -2..=2i32 {
-        let (a, b) = if dy == 0 {
-            (centre_a, centre_b)
-        } else {
-            (
-                load_rows4_16::<SAD_H, AREA>(first, dy),
-                load_rows4_16::<SAD_H, AREA>(second, -dy),
-            )
+    let shifts = splot_core::simd::lanes_from_fn(
+        #[inline(always)]
+        |k| _mm512_broadcast_i64x4(load_u8x32(&SHIFTS[k])),
+    );
+    let mut sums = [_mm512_setzero_si512(); 6];
+    let pair = |a, b| _mm512_shuffle_i64x2::<0x44>(a, b);
+    let [far_left, near_left, _, near_right, far_right] = shifts;
+    let left = _mm512_shuffle_i64x2::<0x88>(pair(far_left, near_left), pair(near_right, far_right));
+    let right = _mm512_shuffle_i64x2::<0x1b>(left, left);
+    let outer_rows = |p: &[u8; AREA], at: usize| {
+        let a = load_u8x32(&p[at..].as_chunks().0[0]);
+        let b = load_u8x32(&p[at + 48..].as_chunks().0[0]);
+        _mm512_inserti64x4::<1>(_mm512_castsi256_si512(a), b)
+    };
+    for y in 0..SAD_H / 2 {
+        let at = 32 * y;
+        let forward = outer_rows(first, at);
+        let rows = outer_rows(second, at);
+        let reverse = _mm512_shuffle_i64x2::<0x1b>(rows, rows);
+        let mut sad = |i: usize, a, b, l, r| {
+            let one = _mm512_shuffle_epi8(a, l);
+            let two = _mm512_shuffle_epi8(b, r);
+            sums[i] = _mm512_add_epi32(sums[i], _mm512_sad_epu8(one, two));
         };
-        for dx in -2..=2i32 {
-            if dy == 0 && dx == 0 {
-                continue;
-            }
-            let left = shifts[(2 + dx) as usize];
-            let right = shifts[(2 - dx) as usize];
-            let s = if SAD_H == 12 {
-                sad_rows4_16::<2>(&a, &b, left, right)
-            } else {
-                sad_rows4_16::<3>(&a, &b, left, right)
-            };
-            if s < best_sad {
-                best_sad = s;
-                best = (dx, dy);
-            }
+        for i in 0..5 {
+            sad(i, forward, reverse, shifts[i], shifts[4 - i]);
         }
+        let center_row = |p: &[u8; AREA]| _mm512_broadcast_i32x4(load_u8x16_at(p, at + 32));
+        sad(5, center_row(first), center_row(second), left, right);
     }
-    best
+    let ranked_costs = |a, b, raster_indices| {
+        let v = _mm512_or_si512(a, _mm512_slli_epi64::<32>(b));
+        let v = _mm512_add_epi32(v, _mm512_shuffle_epi32::<0x4e>(v));
+        _mm512_or_si512(_mm512_slli_epi32::<5>(v), raster_indices)
+    };
+    let ranks = _mm512_setr_epi32(0, 1, 0, 1, 5, 6, 5, 6, 15, 16, 15, 16, 20, 21, 20, 21);
+    let first_pair = ranked_costs(sums[0], sums[1], ranks);
+    let second_pair = ranked_costs(
+        sums[2],
+        sums[3],
+        _mm512_add_epi32(ranks, _mm512_set1_epi32(2)),
+    );
+    let ids = _mm512_setr_epi32(4, 10, 4, 10, 9, 11, 9, 11, 19, 13, 19, 13, 24, 14, 24, 14);
+    let last_pair = ranked_costs(sums[4], sums[5], ids);
+    let best = _mm512_reduce_min_epu32(_mm512_min_epu32(
+        _mm512_min_epu32(first_pair, second_pair),
+        last_pair,
+    ));
+    if best >> 5 >= best_sad {
+        return (0, 0);
+    }
+    let i = (best & 31) as i32;
+    (i % 5 - 2, i / 5 - 2)
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
@@ -136,7 +107,7 @@ pub(crate) fn search_bytes_v4(
 ) -> (i32, i32) {
     match geometry {
         [16, 12] => search16_v4::<12, 256>(windows, allow_center),
-        [16, _] => search16_v4::<20, 384>(windows, allow_center),
+        [16, 20] => search16_v4::<20, 384>(windows, allow_center),
         _ => (0, 0),
     }
 }

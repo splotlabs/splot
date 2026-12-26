@@ -13,7 +13,6 @@ pub(super) fn register(depth: BitDepth, source: &[u16], prediction: &[u16]) {
     }
     palette(depth, source);
     cfl_selection(depth);
-    motion_cases(depth, source, prediction);
 }
 
 fn sample_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T]) {
@@ -270,12 +269,20 @@ fn cfl_selection(depth: BitDepth) {
     }
 }
 
-fn hme_implementation(id: &str) -> Implementation<'_> {
-    if cfg!(target_arch = "x86_64") && matches!(build_backend(), "avx2" | "avx512") {
-        Implementation::new(id, KernelSource::NativeSimd("avx2"))
+fn hme_implementation(id: &str, wide: bool) -> Implementation<'_> {
+    let be = crate::test_simd_backend();
+    let isa = if wide && be.name() == "avx512" {
+        "avx512"
+    } else if matches!(build_backend(), "avx2" | "avx512") {
+        build_backend()
     } else {
-        id.into()
-    }
+        be.without_avx512().name()
+    };
+    let source = match isa {
+        "avx2" | "avx512" => KernelSource::NativeSimd(isa),
+        _ => KernelSource::generic(isa),
+    };
+    Implementation::new(id, source)
 }
 
 fn half_rows<T: ReconSample + Debug + PartialEq>(depth: BitDepth, top: &[T], bottom: &[T]) {
@@ -307,7 +314,7 @@ fn half_rows<T: ReconSample + Debug + PartialEq>(depth: BitDepth, top: &[T], bot
     }
 }
 
-fn motion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) {
+pub(super) fn motion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) {
     let (top, bottom) = (&source[..256], samples(256, depth, 17));
     match depth {
         BitDepth::Eight => half_rows(depth, &bytes(top), &bytes(&bottom)),
@@ -324,6 +331,7 @@ fn motion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) {
         ("", 4, 4),
         ("/one_column", 1, 1),
         ("/odd", 3, 3),
+        ("/full", 8, 8),
         ("/wide", 12, 2),
     ] {
         let (stride, pred_stride) = (cols * 8, cols * 8 + 3);
@@ -351,7 +359,7 @@ fn motion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) {
                 )
             },
         );
-        let implementation = hme_implementation("encoder-hme-grid-sad");
+        let implementation = hme_implementation("encoder-hme-grid-sad", cols == 8);
         pair!(case, implementation, initial, |kernel, dst| {
             kernel.sad8x8_x4(
                 (black_box(src), stride),
@@ -421,7 +429,7 @@ fn motion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) {
         );
         pair!(
             case,
-            hme_implementation("encoder-hme-keep-best"),
+            hme_implementation("encoder-hme-keep-best", false),
             initial,
             |kernel, dst| {
                 restore(dst);

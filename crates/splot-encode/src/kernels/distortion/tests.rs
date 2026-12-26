@@ -196,6 +196,32 @@ fn check_rows<T: ReconSample>() {
         let sum = diffs.iter().copied().map(u32::from).sum();
         let max = diffs.into_iter().max().unwrap_or(0);
         assert_eq!(super::abs_diff_row(&a, &b[..len]), (sum, max), "{len}");
+        let b = &b[..len];
+        let total = |v: &[T]| v.iter().map(|x| u64::from(x.to_u16())).sum::<u64>();
+        let gain = ((total(&a) << 12) / total(b).max(1)).min(65536) as u32;
+        let rows = [(a.as_slice(), b)].into_iter();
+        for g in [0, 2048, 4096, 4097, 65536, gain] {
+            let mut out = vec![T::try_from_u16(165).unwrap(); len + 2];
+            super::scale_samples(b, &mut out[1..=len], g);
+            let scaled = b.iter().map(|x| {
+                let v = (u32::from(x.to_u16()) * g + 2048) >> 12;
+                (v as u16).min(T::MAX_VALUE.min(1023))
+            });
+            assert!(out[1..=len].iter().map(|x| x.to_u16()).eq(scaled.clone()));
+            assert_eq!([out[0], out[len + 1]].map(T::to_u16), [165; 2]);
+            let sad = a
+                .iter()
+                .zip(scaled)
+                .map(|(x, y)| u64::from(x.to_u16().abs_diff(y)))
+                .sum::<u64>();
+            assert_eq!(super::scaled_sad(rows.clone(), g), sad);
+            if g == gain {
+                assert_eq!(
+                    super::match_gain(rows.clone()),
+                    (10 * sad < 9 * u64::from(sum)).then_some(gain)
+                );
+            }
+        }
     }
 }
 
@@ -203,6 +229,9 @@ fn check_rows<T: ReconSample>() {
 fn row_kernels_match_scalar_at_every_tail_length() {
     check_rows::<u8>();
     check_rows::<u16>();
+    let rows = [(&[18u8, 43][..], &[10u8, 20][..]), (&[59][..], &[30][..])].into_iter();
+    assert_eq!(super::match_gain(rows.clone()), Some(2 << 12));
+    assert_eq!(super::scaled_sad(rows, 2 << 12), 6);
 }
 
 /// The SSE after a residual, for whole blocks and for each visible part of
@@ -283,6 +312,21 @@ fn check_largest_difference<T: ReconSample>(value: u16) {
 fn accumulators_hold_the_largest_differences() {
     check_largest_difference::<u8>(255);
     check_largest_difference::<u16>(1023);
+}
+
+#[test]
+fn sad_extremes_match_the_oracle() {
+    for (w, h) in [(16, 4), (16, 16), (32, 8), (32, 32), (64, 16), (256, 256)] {
+        let dims = BlockDims::new(w, h).unwrap();
+        let stride = w + 5;
+        let a: Vec<_> = (0..stride * h)
+            .map(|i| if i % 2 == 0 { 1023u16 } else { 0 })
+            .collect();
+        let b: Vec<_> = a.iter().map(|&v| 1023 - v).collect();
+        let expected = ScalarKernels.sad(&a, stride, &b, stride, dims);
+        assert_eq!(expected, 1023 * (w * h) as u32);
+        assert_eq!(SimdKernels.sad(&a, stride, &b, stride, dims), expected);
+    }
 }
 
 #[test]

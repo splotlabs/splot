@@ -737,6 +737,13 @@ impl GopPlanner {
             .map_or(self.scheduled_key, |key| key.min(self.scheduled_key))
     }
 
+    /// Whether the next [`Self::plan`] starts a scene, as far as the frames of
+    /// [`Self::set_window`] show it.
+    pub(crate) fn window_ends_at_scene(&self) -> bool {
+        let next = self.next_display;
+        next == self.scheduled_key || next <= self.window_end && self.starts_scene()
+    }
+
     /// The number of frames from the next one to the key frame after it.
     pub(crate) fn key_distance(&self) -> usize {
         let next = self.next_display;

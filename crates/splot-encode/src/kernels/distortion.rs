@@ -403,6 +403,88 @@ pub(super) fn sample_sad<S: Simd>(a: u16x16<S>, b: u16x16<S>) -> u32x8<S> {
     diff.pairwise_widening_add().cast_unsigned()
 }
 
+const GAIN_SHIFT: u32 = 12;
+
+/// The high half of (sample << 5) * gain is the Q12 product with one
+/// rounding bit. At gain 65536, using 65535 subtracts at most 1023 before
+/// rounding, less than half a unit from an exact integer.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn brighter<S: Simd, T: ReconSample>(simd: S, v: u16x16<S>, gain: u32) -> u16x16<S> {
+    let peak = u16x16::splat(simd, T::MAX_VALUE.min(1023));
+    let gain = u16x16::splat(simd, u16::try_from(gain).unwrap_or(u16::MAX));
+    let (a, b) = (v << 5).widening_mul(gain);
+    let high = (a >> 16).relaxed_narrow(b >> 16);
+    ((high + 1) >> 1).min(peak)
+}
+
+/// Q12 gain that reduces the measured SAD by more than a tenth.
+pub(crate) fn match_gain<'a, T: ReconSample>(
+    rows: impl Iterator<Item = (&'a [T], &'a [T])> + Clone,
+) -> Option<u32> {
+    super::encode_simd!(simd => {
+        let mut totals = [0u64; 3];
+        for (src, pred) in rows.clone() {
+            let mut sums = [u32x8::splat(simd, 0); 3];
+            row_packs(simd, src, pred, #[inline(always)] |a, b| {
+                sums[0] += a.pairwise_widening_add();
+                sums[1] += b.pairwise_widening_add();
+                sums[2] += sample_sad(a, b);
+            });
+            for (total, sum) in totals.iter_mut().zip(sums) {
+                *total += u64::from(sum.reduce_sum());
+            }
+        }
+        let [source, reference, plain] = totals;
+        let gain = ((source << GAIN_SHIFT) / reference.max(1)).min(16 << GAIN_SHIFT) as u32;
+        (10 * scaled_sad_with(simd, rows, gain) < 9 * plain).then_some(gain)
+    })
+}
+
+pub(crate) fn scaled_sad<'a, T: ReconSample>(
+    rows: impl Iterator<Item = (&'a [T], &'a [T])>,
+    gain: u32,
+) -> u64 {
+    super::encode_simd!(simd => scaled_sad_with(simd, rows, gain))
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn scaled_sad_with<'a, S: Simd, T: ReconSample>(
+    simd: S,
+    rows: impl Iterator<Item = (&'a [T], &'a [T])>,
+    gain: u32,
+) -> u64 {
+    let mut total = 0;
+    for (src, pred) in rows {
+        let mut sum = u32x8::splat(simd, 0);
+        row_packs(
+            simd,
+            src,
+            pred,
+            #[inline(always)]
+            |a, b| {
+                sum += sample_sad(a, brighter::<_, T>(simd, b, gain));
+            },
+        );
+        total += u64::from(sum.reduce_sum());
+    }
+    total
+}
+
+pub(crate) fn scale_samples<T: ReconSample>(src: &[T], dst: &mut [T], gain: u32) {
+    super::encode_simd!(simd => {
+        for (a, b) in src.as_chunks().0.iter().zip(dst.as_chunks_mut().0) {
+            super::motion::store16(brighter::<_, T>(simd, T::lanes(simd, a), gain), b);
+        }
+        if !src.len().is_multiple_of(16) {
+            let mut buf = [T::default(); 16];
+            super::motion::store16(brighter::<_, T>(simd, load_last16(simd, src), gain), &mut buf);
+            super::store_last(dst, &buf);
+        }
+    });
+}
+
 /// Sum and sum of squares of an 8x8 block.
 #[inline]
 pub(crate) fn moments8x8<T: ReconSample>(block: &[T], stride: usize) -> (u64, u64) {
@@ -610,7 +692,8 @@ pub(super) fn sad_simd<T: ReconSample>(
     super::encode_simd!(simd => sad_kernel(simd, src, src_stride, pred, pred_stride, dims))
 }
 
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn sad_kernel<S: Simd, T: ReconSample>(
     simd: S,
     src: &[T],
@@ -619,19 +702,6 @@ fn sad_kernel<S: Simd, T: ReconSample>(
     pred_stride: usize,
     dims: BlockDims,
 ) -> u32 {
-    if let (Some(src), Some(pred)) = (T::u16_slice(src), T::u16_slice(pred))
-        && let Some(sum) = splot_recon::encode_v4::distortion::sad_u16_v4(
-            crate::simd_backend(),
-            src,
-            src_stride,
-            pred,
-            pred_stride,
-            dims.width(),
-            dims.height(),
-        )
-    {
-        return sum;
-    }
     if dims.width() >= 8
         && let (Some(src), Some(pred)) = (T::u8_slice(src), T::u8_slice(pred))
     {
@@ -692,6 +762,7 @@ pub(super) fn sad_row_simd<T: ReconSample>(
         return;
     }
     if dims.width() == 4
+        && out.len() >= 16
         && let (Some(src), Some(pred)) = (T::u16_slice(src), T::u16_slice(pred))
         && splot_recon::encode_v4::distortion::sad_row_candidates_v4(
             crate::simd_backend(),
@@ -794,9 +865,11 @@ fn sad_row_by_block<S: Simd, T: ReconSample>(
     dims: BlockDims,
     out: &mut [u32],
 ) {
-    for (k, out) in out.iter_mut().enumerate() {
-        *out = sad_kernel(simd, src, src_stride, &pred[k..], pred_stride, dims);
-    }
+    splot_core::in_scope!(simd, {
+        for (k, out) in out.iter_mut().enumerate() {
+            *out = sad_kernel(simd, src, src_stride, &pred[k..], pred_stride, dims);
+        }
+    });
 }
 
 #[inline]
