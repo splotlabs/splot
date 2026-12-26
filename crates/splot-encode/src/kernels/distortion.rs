@@ -717,6 +717,35 @@ pub(crate) fn copy_moments<T: ReconSample>(
     })
 }
 
+/// Each lane sums at most 2,048 differences capped at 16 before widening.
+pub(crate) fn luma_contrast<T: ReconSample>(luma: &[T], width: usize) -> (u64, u64) {
+    let least = (luma.len() / 256) as u64;
+    let total = super::encode_simd!(simd => {
+        let mut total = u64x4::splat(simd, 0);
+        let mut add = {
+            #[inline(always)]
+            |a: &[T], b: &[T]| {
+                for (a, b) in a.chunks(SSE_BATCH).zip(b.chunks(SSE_BATCH)) {
+                    let mut sums = u16x16::splat(simd, 0);
+                    row_packs(simd, a, b, #[inline(always)] |a, b| {
+                        let diff = abs_diff_u16(a, b);
+                        let diff = if T::MAX_VALUE == 255 { diff } else { diff >> 2 };
+                        sums += diff.min(16);
+                    });
+                    let (lo, hi) = sums.pairwise_widening_add().widen();
+                    total += lo + hi;
+                }
+            }
+        };
+        for row in luma.chunks_exact(width) {
+            add(&row[..width - 1], &row[1..]);
+        }
+        add(&luma[..luma.len() - width], &luma[width..]);
+        total.reduce_sum()
+    });
+    (least + total, least)
+}
+
 /// The sum and the maximum of the absolute differences of two rows of one
 /// length.
 pub(crate) fn abs_diff_row<T: ReconSample>(a: &[T], b: &[T]) -> (u32, u16) {
