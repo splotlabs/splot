@@ -9,7 +9,7 @@
 //! Samples have at most 10 bits and the weights of a phase add up to at most
 //! 64, so a weighted sum and its rounding fit a `u16` lane.
 
-use fearless_simd::{Simd, SimdBase, u8x32, u16x16, u32x8};
+use fearless_simd::{Simd, SimdBase, SimdInt, SimdIntWiden, u8x32, u16x16, u32x8};
 use splot_recon::ReconSample;
 
 use super::BlockDims;
@@ -390,6 +390,47 @@ fn half_sample_sads_simd<S: Simd, T: ReconSample>(
     sums.map(SimdBase::reduce_sum)
 }
 
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn diagonal_sad<S: Simd, T: ReconSample, const W: usize, const P: usize>(
+    simd: S,
+    (src, ss): (&[T], usize),
+    (pred, ps): (&[T], usize),
+    rows: usize,
+) -> u64 {
+    let line = {
+        #[inline(always)]
+        |r: &[T; P], x: usize| {
+            T::lanes(simd, &r[x..].as_chunks().0[0]) + T::lanes(simd, &r[x + 1..].as_chunks().0[0])
+        }
+    };
+    let src = super::distortion::window(src, ss, rows, W);
+    let pred = super::distortion::window(pred, ps, rows + 1, P);
+    let mut acc = [u16x16::splat(simd, 0); 4];
+    let mut prev = acc;
+    for (k, v) in prev[..W / 16].iter_mut().enumerate() {
+        *v = line(&pred.as_chunks().0[0], k * 16);
+    }
+    for (s, r) in src
+        .array_windows::<W>()
+        .step_by(ss)
+        .zip(pred[ps..].array_windows::<P>().step_by(ps))
+    {
+        for k in 0..W / 16 {
+            let t = line(r, k * 16);
+            let b = (prev[k] + t + 2) >> 2;
+            prev[k] = t;
+            let a = T::lanes(simd, &s[k * 16..].as_chunks().0[0]);
+            acc[k] += (a - b).cast_signed().abs().cast_unsigned();
+        }
+    }
+    let mut total = u32x8::splat(simd, 0);
+    for v in acc {
+        total += v.pairwise_widening_add();
+    }
+    u64::from(total.reduce_sum())
+}
+
 /// Keeps two sums, because one waits for each addition.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
@@ -401,6 +442,15 @@ fn fast_bilinear_sad_simd<S: Simd, T: ReconSample>(
     frac: (u32, u32),
     row_step: usize,
 ) -> u64 {
+    if frac == (4, 4) && row_step == 1 && dims.height() <= 64 && src_stride != 0 && pred_stride != 0
+    {
+        let (a, b, h) = ((src, src_stride), (pred, pred_stride), dims.height());
+        match dims.width() {
+            32 => return diagonal_sad::<_, _, 32, 33>(simd, a, b, h),
+            64 => return diagonal_sad::<_, _, 64, 65>(simd, a, b, h),
+            _ => {}
+        }
+    }
     let mut sums = [u32x8::splat(simd, 0); 2];
     interpolate(
         simd,
