@@ -242,7 +242,7 @@ pub(crate) fn sad8x8<T: ReconSample, const N: usize>(
 
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
-fn block_sads<S: Simd, T: ReconSample, const N: usize>(
+pub(crate) fn block_sads<S: Simd, T: ReconSample, const N: usize>(
     simd: S,
     source: (&[T], usize),
     reference: (&[T], usize),

@@ -1422,15 +1422,24 @@ fn satd8x8_pairs<S: Simd, T: ReconSample>(
 
 /// SATD of an 8x8 block.
 #[inline]
-pub(crate) fn satd8x8<T: ReconSample>((src, sa): (&[T], usize), (pred, sb): (&[T], usize)) -> u64 {
+pub(crate) fn satd8x8<T: ReconSample>(src: (&[T], usize), pred: (&[T], usize)) -> u64 {
+    super::encode_simd!(simd => satd8x8_with(simd, src, pred))
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(crate) fn satd8x8_with<S: Simd, T: ReconSample>(
+    simd: S,
+    (src, sa): (&[T], usize),
+    (pred, sb): (&[T], usize),
+) -> u64 {
     let (src, pred) = (window(src, sa, 8, 8), window(pred, sb, 8, 8));
-    super::encode_simd!(simd => {
-        let mut rows: [i16x8<_>; 8] = core::array::from_fn(|i| {
-            (load8(simd, &src[i * sa..]) - load8(simd, &pred[i * sb..])).cast_signed()
-        });
-        hadamard_columns(&mut rows);
-        satd_from_columns(simd, rows) as u64
-    })
+    let mut rows: [i16x8<_>; 8] = splot_core::simd::lanes_from_fn(
+        #[inline(always)]
+        |i| (load8(simd, &src[i * sa..]) - load8(simd, &pred[i * sb..])).cast_signed(),
+    );
+    hadamard_columns(&mut rows);
+    satd_from_columns(simd, rows) as u64
 }
 
 /// DC, vertical and horizontal over strided 4×4 or 8×8 tiles. Both axes of a
@@ -1474,14 +1483,23 @@ fn intra_tile<S: Simd, T: ReconSample, const N: usize>(
         }
         sums.map(|v| v.cast_signed().pairwise_widening_add().reduce_sum() as u32 * (8 / N) as u32)
     } else {
-        let rows = core::array::from_fn(|i| row(i % N).cast_signed());
+        let rows = splot_core::simd::lanes_from_fn(
+            #[inline(always)]
+            |i| row(i % N).cast_signed(),
+        );
         intra_satds(simd, rows, dc, top, side)
     }
 }
 
-#[inline]
-pub(crate) fn intra_costs8x8(src: (&[u8], usize), above: [u8; 8], left: [u8; 8]) -> [u32; 3] {
-    super::encode_simd!(simd => intra_tile(simd, src, &above, &left, None, false))
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(crate) fn intra_costs8x8<S: Simd>(
+    simd: S,
+    src: (&[u8], usize),
+    above: [u8; 8],
+    left: [u8; 8],
+) -> [u32; 3] {
+    intra_tile(simd, src, &above, &left, None, false)
 }
 
 /// Costs in IntraMode order for a complete block with one DC value across all tiles.
