@@ -818,3 +818,29 @@ fn a_key_frame_with_other_content_starts_a_sequence() {
         }
     }
 }
+
+/// A key frame with other content that waits in the queue takes its
+/// `seq_header_id` before the sequence of `reconfigure`.
+#[test]
+fn reconfigure_follows_a_queued_change_of_the_content() {
+    let mut cfg = Config::new(64, 64);
+    cfg.preset = Preset::new(10).unwrap();
+    let mut encoder = Encoder::new(cfg.clone()).unwrap();
+    let send = |encoder: &mut Encoder, frames: core::ops::Range<u64>| {
+        for pts in frames {
+            let scene = if pts < 17 { 'n' } else { 's' };
+            encoder.send_frame(content_frame(&cfg, scene, pts)).unwrap();
+        }
+    };
+    send(&mut encoder, 0..24);
+    let mut packets = encoder.reconfigure(encoder.config().clone()).unwrap();
+    send(&mut encoder, 24..36);
+    encoder.flush().unwrap();
+    while let Some(packet) = encoder.receive_packet().unwrap() {
+        packets.push(packet);
+    }
+    assert_eq!(
+        sequences(&packets),
+        [(0, 0, false), (17, 1, true), (24, 2, true)]
+    );
+}

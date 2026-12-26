@@ -591,9 +591,8 @@ impl Encoder {
 
     /// Queues a frame for coding and analyses it in the lookahead; a scene cut
     /// makes it a key frame. A frame of the input size is resized to the
-    /// [`Config::coded`] size first. The first frame of a sequence selects the
-    /// natural or the screen-content row of the preset for all its frames. The
-    /// encoder keeps every queued frame until [`Self::receive_packet`] codes it.
+    /// [`Config::coded`] size first. The encoder keeps every queued frame until
+    /// [`Self::receive_packet`] codes it.
     ///
     /// # Errors
     /// Returns [`Error::Cancelled`] after [`CancelToken::cancel`],
@@ -743,17 +742,23 @@ impl Encoder {
         };
         let resized = config.resized();
         let coded = resized.as_ref().unwrap_or(&config);
-        let seq_header_id = self.next_seq_header_id();
-        let rows = row_setups(
-            (&config, coded),
-            &presets,
-            seq_header_id,
-            self.custom_rate_control,
-            &(self.cancel.clone(), self.progress.clone()),
-        )?;
+        let context = (self.cancel.clone(), self.progress.clone());
+        let custom = self.custom_rate_control;
+        let setups = |id| row_setups((&config, coded), &presets, id, custom, &context);
+        let mut seq_header_id = self.next_seq_header_id();
+        let mut rows = setups(seq_header_id)?;
         let buffer = DecoderBuffer::new(&config);
 
-        let flushed = self.finish_sequence()?;
+        let mut flushed = Vec::new();
+        self.state = State::Flushed;
+        while let Some(packet) = self.receive_packet()? {
+            flushed.push(packet);
+        }
+        self.state = State::Accepting;
+        if self.next_seq_header_id() != seq_header_id {
+            seq_header_id = self.next_seq_header_id();
+            rows = setups(seq_header_id)?;
+        }
         self.config = config;
         self.resized = resized;
         self.presets = presets;
@@ -779,19 +784,8 @@ impl Encoder {
         }
     }
 
-    /// Codes all queued frames as the end of the active sequence.
-    fn finish_sequence(&mut self) -> Result<Vec<Packet>> {
-        let state = core::mem::replace(&mut self.state, State::Flushed);
-        let mut packets = Vec::new();
-        while let Some(packet) = self.receive_packet()? {
-            packets.push(packet);
-        }
-        self.state = state;
-        Ok(packets)
-    }
-
-    /// Starts a coded video sequence of `rows` at the next frame, after
-    /// [`Self::finish_sequence`].
+    /// Starts a coded video sequence of `rows` at the next frame, after all
+    /// packets of the active one.
     fn start_sequence(&mut self, seq_header_id: u8, rows: (RowSetup, Option<Box<RowSetup>>)) {
         let (mut row, mut other) = rows;
         let next_frame = self.planner.next_frame();
@@ -812,20 +806,19 @@ impl Encoder {
         self.seq_display_base = next_display;
     }
 
-    /// Starts a new coded video sequence of the other preset row at the next
-    /// frame, a closed-loop key frame, when the frames up to the next key frame
-    /// show its content; `false` when the row stays.
-    fn change_row(&mut self) -> Result<bool> {
+    /// Whether the sequence of the next frame, a closed-loop key frame, up to the
+    /// next key frame needs the other preset row.
+    fn needs_other_row(&self) -> bool {
         let frames = self.planner.key_distance().min(self.row.lookahead_frames);
-        let frames = self.pending.iter().take(frames).map(Arc::as_ref);
-        if !self.shows_other_content(frames) {
-            return Ok(false);
-        }
+        self.shows_other_content(self.pending.iter().take(frames).map(Arc::as_ref))
+    }
+
+    /// Starts a coded video sequence of the other preset row at the next frame.
+    fn change_row(&mut self) -> Result<()> {
         let to_screen = !self.lookahead.is_screen;
         let queued = core::mem::take(&mut self.pending);
         let mut originals = core::mem::take(&mut self.pending_originals).into_iter();
         let seq_header_id = self.next_seq_header_id();
-        let packets = self.finish_sequence()?;
         let coded = self.resized.as_ref().unwrap_or(&self.config);
         let rows = row_setups(
             (&self.config, coded),
@@ -838,11 +831,10 @@ impl Encoder {
         if to_screen {
             self.swap_rows();
         }
-        self.ready.extend(packets);
         for frame in queued {
             self.queue(frame, originals.next())?;
         }
-        Ok(true)
+        Ok(())
     }
 
     /// Returns the next temporal unit. A mini-GOP starts once at least
@@ -903,11 +895,10 @@ impl Encoder {
             } else {
                 self.planner.set_window(self.row.lookahead_frames);
                 let key = self.planner.next_key() == self.planner.next_display();
-                if key && self.change_row()? {
-                    continue;
-                }
+                let change_row = key && self.needs_other_row();
+                let ended = ended || change_row;
                 let full = key && self.row.sections.is_full();
-                let len = (!full).then(|| self.planner.next_len(queued, ended));
+                let len = (!full && !change_row).then(|| self.planner.next_len(queued, ended));
                 let Some(len) = len.flatten() else {
                     let sections = self.row.sections.len();
                     if sections > 0 && (full || ended) {
@@ -965,6 +956,10 @@ impl Encoder {
                             },
                             display_index,
                         )?;
+                        continue;
+                    }
+                    if change_row {
+                        self.change_row()?;
                         continue;
                     }
                     break;

@@ -608,8 +608,8 @@ fn looks_drawn<T: ReconSample>(samples: &[T], size: PlaneSize, scale: u32) -> Op
     }
     let blocks = (width / BLOCK) * (height / BLOCK);
     let (screen, natural) = SCREEN_SHARES_64;
-    if drawn * DRAWN_AREA >= blocks && drawn * 64 >= textured * screen {
-        Some(blocks > 0)
+    if drawn > 0 && drawn * DRAWN_AREA >= blocks && drawn * 64 >= textured * screen {
+        Some(true)
     } else {
         (textured * TEXTURED_AREA >= blocks && drawn * 64 < textured * natural).then_some(false)
     }

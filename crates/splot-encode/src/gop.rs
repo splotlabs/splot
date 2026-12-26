@@ -687,12 +687,10 @@ impl GopPlanner {
     /// after it.
     pub(crate) fn key_distance(&self) -> usize {
         let next = self.next_display;
-        let cuts = self.cuts.iter().filter(|&&cut| !self.is_flash(cut));
-        let distances = cuts.filter_map(|&cut| cut.checked_sub(next).filter(|&frames| frames > 0));
-        let frames = distances.chain([self.keyint]).min();
-        frames.map_or(usize::MAX, |frames| {
-            usize::try_from(frames).unwrap_or(usize::MAX)
-        })
+        let mut cuts = self.cuts.iter().filter(|&&cut| !self.is_flash(cut));
+        let cut = cuts.find(|&&cut| cut > next);
+        let frames = cut.map_or(self.keyint, |cut| (cut - next).min(self.keyint));
+        usize::try_from(frames).unwrap_or(usize::MAX)
     }
 
     /// The number of frames the next [`Self::plan`] takes from `queued` input

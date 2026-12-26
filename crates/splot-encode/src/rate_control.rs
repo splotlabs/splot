@@ -468,8 +468,11 @@ impl RateController for Vbr {
     fn plan_window(&mut self, window: &[FramePlanInfo]) {
         let first = window.first();
         let is_screen = first.is_some_and(|info| info.is_screen);
-        let is_first = self.planned_end == 0 || self.is_screen != is_screen;
-        self.is_screen = is_screen;
+        if self.is_screen != is_screen {
+            self.is_screen = is_screen;
+            self.planned_end = 0;
+        }
+        let is_first = self.planned_end == 0;
         let ends = window
             .iter()
             .map(|info| info.display_index.saturating_add(1));
@@ -516,7 +519,7 @@ impl RateController for Vbr {
         });
         let (fall, rise) = SCREEN_QINDEX_STEPS;
         let lowest = self.base.saturating_sub(fall);
-        if !ending || is_first {
+        if !ending {
             self.ending_limit = base.max(lowest);
         }
         self.base = if is_screen && !is_first {
