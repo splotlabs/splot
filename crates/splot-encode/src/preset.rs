@@ -170,8 +170,9 @@ pub struct PresetParams {
     pub me_seeds: u8,
     /// Compound skip by open-loop SAD: a leaf skips the compound search
     /// when one reference with lookahead motion predicts its square with a
-    /// mean open-loop SAD per sample of at most this value / 16. `0` is
-    /// off. 16 at p0-p2 and 24 at p3-p10; with screen tools 16 up to p4.
+    /// mean open-loop SAD per sample of at most this value / 16. In the
+    /// single pass such a leaf skips the TIP candidates too. `0` is off.
+    /// 16 at p0-p2 and 24 at p3-p10; with screen tools 16 up to p4.
     pub compound_skip_sad: u8,
     /// Open-loop HME and coarse-pyramid reference pruning margin, in 1/16:
     /// references whose coarse SAD exceeds `best_sad + (best_sad * margin) / 16`
@@ -624,7 +625,7 @@ pub struct PresetParams {
     /// p0; off in p1..p10.
     pub intra_ist_rd: bool,
     /// A chroma pair in a leaf's final trial tries the CCTX rotation that
-    /// leaves V the least energy; off disables `enable_cctx`. On at p0-p7.
+    /// leaves V the least energy; off disables `enable_cctx`. On at p0-p9.
     pub cctx: bool,
     /// CCTX rotations a chroma pair compares by RD, least V energy first; `1`
     /// tries the best one only when it leaves less than the smaller plain
