@@ -161,7 +161,7 @@ impl DpbRefs {
 
     fn next_refs(&mut self, frame: &GopFrame) -> [Option<u64>; 4] {
         let display = frame.display_index;
-        if frame.frame_type == FrameType::Key && !frame.open_loop {
+        if frame.starts_scene() {
             self.slots = [None; 16];
             self.external_anchor = None;
             self.open_loop_key = None;
@@ -239,13 +239,9 @@ pub(crate) fn analyze(
         let display = frame.display_index;
         let refs: [Option<u64>; 4] = if options.dpb_multi_ref {
             let refs = dpb.next_refs(frame);
-            if frame.frame_type == FrameType::Key {
-                [None; 4]
-            } else {
-                refs
-            }
+            if frame.is_intra() { [None; 4] } else { refs }
         } else {
-            if frame.frame_type == FrameType::Key {
+            if frame.frame_type == FrameType::Key || frame.starts_scene() {
                 coded.clear();
             }
             let past = coded.iter().filter(|&&d| d < display).max().copied();
@@ -273,7 +269,7 @@ pub(crate) fn analyze(
 /// count as unused, although every later mini-GOP predicts from it.
 fn cut_off_base(plan: &[GopFrame], goes_on: bool) -> Option<usize> {
     let last = plan.iter().rposition(|frame| frame.layer == 0)?;
-    (goes_on && plan[last].frame_type != FrameType::Key).then_some(last)
+    (goes_on && !plan[last].is_intra()).then_some(last)
 }
 
 /// Walks the plan backwards, with one grid of [`Received`] for each frame and a
@@ -424,7 +420,7 @@ impl Window<'_> {
 /// [`PYRAMID_RAISE`] in mini-GOPs with layers. The importance already falls with the
 /// depth of the layer, so no layer scales it again.
 fn qindex_offset(decrease: i32, frame: &GopFrame, raise: i32, base_q8: Option<u8>) -> i32 {
-    if frame.frame_type == FrameType::Key {
+    if frame.is_intra() {
         return (raise - key_decrease(decrease, base_q8)).min(0);
     }
     raise

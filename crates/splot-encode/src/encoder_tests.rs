@@ -419,14 +419,14 @@ fn progress_counts_the_superblocks_of_a_frame() -> Result<()> {
     Ok(())
 }
 
-/// Codes `frames` frames of a 64x64 texture panning by `shift` samples a
+/// Codes 24 frames of a 64x64 texture panning by `shift` samples a
 /// frame, with a new texture from frame `cut`, through the fake coder.
 fn textured(rate_control: RateControlMode, shift: usize, cut: u64) -> Result<Vec<Packet>> {
     let mut config = Config::new(64, 64);
     config.rate_control = rate_control;
     config.preset_overrides = crate::test_support::tool_overrides(6);
     let mut encoder = Encoder::with_coder(config.clone(), Box::new(FakeCoder { fail_at: None }))?;
-    for pts in 0..12 {
+    for pts in 0..24 {
         let scene = u32::from(pts >= cut);
         let frame = crate::lookahead::tests::frame(&config, pts, shift * pts as usize, scene);
         encoder.send_frame(frame)?;
@@ -437,13 +437,13 @@ fn textured(rate_control: RateControlMode, shift: usize, cut: u64) -> Result<Vec
 
 #[test]
 fn a_scene_cut_starts_a_key_frame() -> Result<()> {
-    let packets = textured(RateControlMode::ConstantQp { qp: 40 }, 2, 9)?;
+    let packets = textured(RateControlMode::ConstantQp { qp: 40 }, 2, 19)?;
     let keys: Vec<u64> = packets
         .iter()
         .filter(|packet| packet.frame_type == FrameType::Key)
         .map(|packet| packet.pts)
         .collect();
-    assert_eq!(keys, [0, 9]);
+    assert_eq!(keys, [0, 19]);
     Ok(())
 }
 

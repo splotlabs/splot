@@ -40,7 +40,7 @@ pub(crate) const BLOCK: usize = 8;
 /// A frame is a scene cut when its blocks' best costs against the previous
 /// frame sum to at least this many thousandths of their intra costs (its
 /// ratio) ...
-const SCENE_CUT_RATIO: u64 = 700;
+const SCENE_CUT_RATIO: u64 = 900;
 /// ... and the rest, which the prediction saves, is below the one of a noisy
 /// scene over this: see [`Lookahead::noise_ratio`].
 const SCENE_CUT_SAVING_DIVISOR: u64 = 3;
@@ -48,8 +48,10 @@ const SCENE_CUT_SAVING_DIVISOR: u64 = 3;
 const CUT_HISTORY: usize = 16;
 /// A frame with a lower ratio repeats the frame before it.
 const REPEAT_RATIO: u64 = 100;
-/// The ratio that makes the first frame of the fast analysis a cut.
-const FIRST_CUT_RATIO: u64 = 920;
+/// The ratio of a cut in the first [`FIRST_FRAMES`], which do not show the noise
+/// of the scene yet.
+const FIRST_CUT_RATIO: u64 = 970;
+const FIRST_FRAMES: usize = 5;
 /// Mean intra SATD per block below which a frame is too flat to be a cut.
 const MIN_CUT_INTRA_PER_BLOCK: u64 = 256;
 /// Downscaling by 4 starts above this many luma samples.
@@ -100,7 +102,6 @@ pub(crate) struct Lookahead {
     fast_analysis: bool,
     /// Whether the frames are screen content: [`Self::set_screen`] was called.
     pub(crate) is_screen: bool,
-    has_prev_ratio: bool,
     /// The preset's `bawp`.
     bawp: bool,
     frames: VecDeque<Analysis>,
@@ -108,8 +109,9 @@ pub(crate) struct Lookahead {
     /// The open-loop motion of each searched pair whose current frame is not
     /// coded yet, kept for the frame coder when it reads it.
     fields: Option<OpenLoopMotion>,
-    /// The scene-cut ratios of the last frames pushed, the newest last.
-    ratios: [u64; CUT_HISTORY],
+    /// The scene-cut ratios of the last [`CUT_HISTORY`] frames pushed, the newest
+    /// last.
+    ratios: VecDeque<u64>,
     /// Whether the last frame pushed is a cut: no other cut follows it at once.
     after_cut: bool,
     /// The last frame pushed when it is a scene cut that can still be a
@@ -135,7 +137,6 @@ impl Lookahead {
             pool,
             fast_analysis,
             is_screen: false,
-            has_prev_ratio: false,
             bawp: preset.bawp,
             frames: VecDeque::new(),
             motion: BTreeMap::new(),
@@ -149,7 +150,7 @@ impl Lookahead {
                     .zip(preset.pd_window.values())
                     .any(|(&floor, &window)| floor > 0 && window != u8::MAX))
             .then(OpenLoopMotion::new),
-            ratios: [0; CUT_HISTORY],
+            ratios: VecDeque::new(),
             after_cut: false,
             last_cut: None,
             cancel: crate::cancel::CancelToken::default(),
@@ -190,32 +191,42 @@ impl Lookahead {
             regions,
         });
         let previous = display_index.checked_sub(1)?;
+        let blocks = (self.cols * self.rows) as u64;
         let jumps = |ratio: u64, before: u64| {
             ratio >= SCENE_CUT_RATIO && before + (1000 - ratio) * SCENE_CUT_SAVING_DIVISOR < 1000
         };
         let last_cut = self.last_cut.take();
-        let (intra_sum, ratio) = self.cut_ratio((display_index, previous))?;
+        let before = self.noise_ratio();
+        let mut ratio = self.cut_ratio((display_index, previous), self.fast_analysis)?;
+        let can_be_cut = jumps(ratio, before);
+        if self.fast_analysis && (last_cut.is_some() || can_be_cut) {
+            ratio = self.cut_ratio((display_index, previous), false)?;
+        }
         if let Some((cut, before)) = last_cut
-            && let Some((_, across)) = self.cut_ratio((display_index, cut - 1))
+            && let Some(across) = self.cut_ratio((display_index, cut - 1), false)
             && across < ratio
             && !jumps(across, before)
         {
-            self.ratios[CUT_HISTORY - 1] = across;
+            self.ratios.pop_back();
+            self.ratios.push_back(across);
             self.after_cut = false;
             return Some(Jump::Flash(cut));
         }
-        let before = self.noise_ratio();
-        let cut = intra_sum >= MIN_CUT_INTRA_PER_BLOCK * (self.cols * self.rows) as u64
-            && if self.fast_analysis && !self.has_prev_ratio {
-                !self.is_screen && ratio >= FIRST_CUT_RATIO
-            } else {
-                jumps(ratio, before) && !self.after_cut
-            };
+        let least = if self.ratios.len() < FIRST_FRAMES {
+            FIRST_CUT_RATIO
+        } else {
+            SCENE_CUT_RATIO
+        };
+        let cut = can_be_cut
+            && !self.after_cut
+            && ratio >= least
+            && self.intra_sum(display_index)? >= MIN_CUT_INTRA_PER_BLOCK * blocks;
         self.last_cut = cut.then_some((display_index, before));
-        self.ratios.rotate_left(1);
-        self.ratios[CUT_HISTORY - 1] = ratio;
+        self.ratios.push_back(ratio);
+        if self.ratios.len() > CUT_HISTORY {
+            self.ratios.pop_front();
+        }
         self.after_cut = cut;
-        self.has_prev_ratio = true;
         cut.then_some(Jump::Cut(display_index))
     }
 
@@ -228,36 +239,38 @@ impl Lookahead {
         pairs.map(|(a, b)| *a.min(b)).max().unwrap_or(0)
     }
 
-    /// The intra cost of frame `pair.0`, and the share of it in thousandths that
-    /// the best prediction of each block from frame `pair.1` leaves.
-    fn cut_ratio(&mut self, pair: (u64, u64)) -> Option<(u64, u64)> {
-        let (intra_sum, best_sum) = if self.fast_analysis && (self.is_screen || self.has_prev_ratio)
-        {
-            self.fast_scene_cut_costs(pair.0, pair.1)?
-        } else {
-            let searched = self.search_pair(pair)?;
-            let (mut sum, mut best) = (0u64, 0u64);
-            for (&cost, inter) in self.intra(pair.0)?.iter().zip(&searched.1) {
-                sum += u64::from(cost);
-                best += u64::from(cost.min(inter.cost));
-            }
-            self.keep(pair, searched);
-            (sum, best)
-        };
-        Some((intra_sum, best_sum * 1000 / intra_sum.max(1)))
+    fn intra_sum(&self, display_index: u64) -> Option<u64> {
+        let costs = self.intra(display_index)?;
+        Some(costs.iter().map(|&cost| u64::from(cost)).sum())
     }
 
-    /// Coarse scene-cut costs without full HME. Pyramid padding covers the
-    /// entire ±4 window even for the last partial analysis block.
-    fn fast_scene_cut_costs(&self, current: u64, previous: u64) -> Option<(u64, u64)> {
-        let (now, then) = (self.frame(current)?, self.frame(previous)?);
+    /// The share, in thousandths, of the intra cost of frame `pair.0` that the
+    /// best prediction of each block from frame `pair.1` leaves. The `coarse`
+    /// search misses fast motion, so it can only rule out a cut.
+    fn cut_ratio(&mut self, pair: (u64, u64), coarse: bool) -> Option<u64> {
+        let best_sum = if coarse {
+            self.coarse_inter_cost(pair)?
+        } else {
+            self.motion(pair.0, pair.1)?;
+            let blocks = self.intra(pair.0)?.iter().zip(self.motion.get(&pair)?);
+            blocks
+                .map(|(&cost, inter)| u64::from(cost.min(inter.cost)))
+                .sum()
+        };
+        Some(best_sum * 1000 / self.intra_sum(pair.0)?.max(1))
+    }
+
+    /// The sum of the best costs of the blocks of frame `pair.0` from frame
+    /// `pair.1` without the motion search. Pyramid padding covers the entire ±4
+    /// window even for the last partial analysis block.
+    fn coarse_inter_cost(&self, pair: (u64, u64)) -> Option<u64> {
+        let (now, then) = (self.frame(pair.0)?, self.frame(pair.1)?);
         let level = self.shift as usize;
         let (cur_p, ref_p) = (now.pyramid.level(level), then.pyramid.level(level));
         let intra = &now.intra;
         if intra.is_empty() {
             return None;
         }
-        let mut intra_sum = 0u64;
         let mut best_sum = 0u64;
         for row in 0..self.rows {
             for col in 0..self.cols {
@@ -265,7 +278,6 @@ impl Lookahead {
                 if intra_cost == 0 {
                     continue;
                 }
-                intra_sum += u64::from(intra_cost);
                 let (x, y) = ((col * BLOCK) as i32, (row * BLOCK) as i32);
                 let src = cur_p.block(x, y, BLOCK, BLOCK)?;
                 let window = ref_p.block(x - 4, y - 4, BLOCK + 8, BLOCK + 8)?;
@@ -286,7 +298,7 @@ impl Lookahead {
                 best_sum += u64::from(intra_cost).min(inter);
             }
         }
-        Some((intra_sum, best_sum))
+        Some(best_sum)
     }
 
     /// Drops the frames before the last planned frame, which `next` follows,
@@ -482,7 +494,7 @@ impl Lookahead {
         let mut steady = Vec::new();
         for frame in plan.iter().filter(|_| self.bawp) {
             let display = frame.display_index;
-            if frame.frame_type == FrameType::Key {
+            if frame.frame_type == FrameType::Key || frame.starts_scene() {
                 references.clear();
             }
             if !nearest(&references, display).any(|then| self.brightness_changes(display, then)) {
@@ -682,7 +694,6 @@ pub(crate) mod tests {
         assert_eq!(lookahead.grid(), (6, 4));
         assert_eq!(lookahead.push(&frame(&config, 0, 0, 0), 0), None);
         assert_eq!(lookahead.push(&frame(&config, 1, 4, 0), 1), None);
-        let costs = lookahead.fast_scene_cut_costs(1, 0).unwrap();
         let motion = lookahead.motion(1, 0).unwrap();
         assert!(
             motion.iter().filter(|block| block.mv == (-2, 0)).count() >= 18,
@@ -690,8 +701,7 @@ pub(crate) mod tests {
         );
         let cut = lookahead.push(&frame(&config, 2, 4, 1), 2);
         assert_eq!(cut, Some(Jump::Cut(2)));
-        let (intra, inter) = lookahead.fast_scene_cut_costs(2, 1).unwrap();
-        assert!(inter * costs.0 > costs.1 * intra);
+        assert!(lookahead.cut_ratio((2, 1), true) > lookahead.cut_ratio((1, 0), true));
         lookahead.retain_from(2, 2);
         assert!(lookahead.intra(0).is_none() && lookahead.motion(1, 0).is_none());
         assert!(lookahead.motion(2, 1).is_some());
@@ -700,7 +710,7 @@ pub(crate) mod tests {
     /// The new frames of a noisy scene predict badly, also after repeats that
     /// predict perfectly: only a change of the scene is a cut. A cut hides no
     /// later one, because the planner can refuse it a key frame. Sources of one
-    /// scene differ in their noise; frames 1 to 3 show how strong it is.
+    /// scene differ in their noise.
     #[test]
     fn repeated_frames_of_a_noisy_scene_make_no_cuts() {
         let config = Config::new(128, 128);
@@ -722,11 +732,28 @@ pub(crate) mod tests {
                         plane.into_iter().map(add).collect()
                     });
                     let source = SourceFrame::new(&config, pts, samples).unwrap();
-                    cuts.extend(lookahead.push(&source, pts).filter(|_| pts > 3));
+                    cuts.extend(lookahead.push(&source, pts));
                 }
                 let expected = expected.iter().map(|&at| Jump::Cut(at));
                 assert!(cuts.iter().copied().eq(expected), "{preset:?}: {cuts:?}");
             }
+        }
+    }
+
+    /// A pan by more samples than the coarse search covers is no cut.
+    #[test]
+    fn a_fast_pan_is_no_cut() {
+        let config = Config::new(320, 128);
+        for preset in [4, 10] {
+            let preset = crate::Preset::new(preset).unwrap();
+            let mut lookahead = Lookahead::new(&config, preset.params(), None);
+            for pts in 0..12 {
+                let shift = 24 * pts.max(7) as usize;
+                let jump = lookahead.push(&frame(&config, pts, shift, 0), pts);
+                assert_eq!(jump, None, "{preset:?}: frame {pts}");
+            }
+            let coarse = lookahead.cut_ratio((8, 7), true);
+            assert!(coarse >= Some(SCENE_CUT_RATIO), "{coarse:?}");
         }
     }
 
@@ -782,24 +809,24 @@ pub(crate) mod tests {
     }
 
     /// The frame after a jump shows a flash only when it continues the frame
-    /// before the jump better than the jump: scene 2 predicts badly from scene
-    /// 0, but not so badly that its second frame is a jump too.
+    /// before the jump better than the jump: scene 368 predicts badly from
+    /// scene 0, but not so badly that its second frame is a jump too.
     #[test]
     fn a_cut_to_a_similar_scene_is_no_flash() {
         let config = Config::new(64, 64);
         for (scenes, expected) in [
-            ([0, 0, 2, 2], [Some(Jump::Cut(2)), None]),
-            ([0, 0, 1, 0], [Some(Jump::Cut(2)), Some(Jump::Flash(2))]),
+            ([368, 368], [Some(Jump::Cut(6)), None]),
+            ([1, 0], [Some(Jump::Cut(6)), Some(Jump::Flash(6))]),
         ] {
             let mut lookahead = Lookahead::new(&config, config.preset.params(), None);
             let jumps: Vec<_> = (0..)
-                .zip(scenes)
+                .zip([0; 6].into_iter().chain(scenes))
                 .map(|(pts, scene)| {
                     let shift = 66 + 2 * pts as usize;
                     lookahead.push(&frame(&config, pts, shift, scene), pts)
                 })
                 .collect();
-            assert_eq!(jumps[2..], expected, "{scenes:?}");
+            assert_eq!(jumps[6..], expected, "{scenes:?}");
         }
     }
 
@@ -843,8 +870,7 @@ pub(crate) mod tests {
         lookahead.push(&frame(&config, 0, 0, 0), 0);
         lookahead.push(&frame(&config, 1, 1, 0), 1);
         assert_eq!(lookahead.grid(), (1, 1));
-        let cost = u64::from(lookahead.intra(1).unwrap()[0]);
-        assert_eq!(lookahead.fast_scene_cut_costs(1, 1), Some((cost, 0)));
+        assert_eq!(lookahead.cut_ratio((1, 1), true), Some(0));
         let motion = lookahead.motion(1, 0).unwrap();
         assert!(motion.len() == 1 && motion[0].cost < u32::MAX, "{motion:?}");
     }

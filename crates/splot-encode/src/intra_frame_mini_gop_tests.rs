@@ -111,7 +111,6 @@ fn avm_decodes_32_frame_mini_gops_like_splot() {
 fn a_wave_of_two_mini_gops_codes_as_its_frames_one_by_one() {
     let units = |layers: u8, threads: usize, whole: bool| {
         let mut config = config(160, 64, BitDepth::Eight, 8, 160);
-        config.preset_overrides = vec![("explicit_refs".into(), "1".into())];
         config.threads = crate::ThreadCount::from(threads);
         let mut coder = IntraFrameCoder::new(&config).unwrap();
         let mut planner = crate::gop::GopPlanner::new(config.keyint, 8)

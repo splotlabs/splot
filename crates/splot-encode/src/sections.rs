@@ -101,7 +101,7 @@ struct CodedWave {
 impl PlannedWave {
     /// What `gate` decides for the frames of the wave.
     fn allowed(&self, gate: &WarpGate) -> Vec<bool> {
-        let inter = |frame: &&PlannedFrame| frame.plan.frame_type != FrameType::Key;
+        let inter = |frame: &&PlannedFrame| !frame.plan.is_intra();
         let frames = self.frames.iter().filter(inter);
         frames.map(|frame| gate.allows(frame.plan.layer)).collect()
     }

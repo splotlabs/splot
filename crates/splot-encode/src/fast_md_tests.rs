@@ -163,6 +163,7 @@ fn fast_md_lookahead_is_exact_on_hd() {
         for (display, shift) in [(0, 0), (1, 5)] {
             lookahead.push(&crate::hme::tests::smooth(&cfg, shift), display);
         }
+        lookahead.motion(1, 0).unwrap();
         let motion = lookahead.kept_motion((1, 0)).unwrap();
         let (_, blocks) = motion.blocks(1);
         let exact =

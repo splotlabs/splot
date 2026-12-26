@@ -355,8 +355,8 @@ fn the_encoder_estimates_and_codes_global_motion() {
 /// the wedge ranking by cell sums, the TCQ multiplier, the key-frame filter,
 /// BAWP only where the brightness changes, superblock moves by quantization
 /// noise, a temporal filter that weighs neighbours by it, leaf lambdas, and
-/// layer offsets that follow the importance.
-const LEVEL_1_GOLDEN: u64 = 15_226_039_285_905_034_692;
+/// layer offsets that follow the importance, and `explicit_ref_frame_map`.
+const LEVEL_1_GOLDEN: u64 = 6_670_960_109_802_503_566;
 
 pub(super) fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
