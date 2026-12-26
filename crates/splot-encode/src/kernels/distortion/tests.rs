@@ -170,16 +170,16 @@ fn check_flat_costs<T: ReconSample>(
 fn constant_difference_values() {
     let byte = crate::kernels::encode_simd!(simd => super::intra_costs8x8(simd, (&[255; 64], 8), [0; 8], [0; 8]));
     assert_eq!(byte, [64 * 255; 3]);
-    for fast in [false, true] {
+    for (n, fast) in [(8, false), (8, true), (64, true)] {
         let intra = super::intra_costs(
             crate::test_simd_backend(),
-            (&[1023u16; 64], 8),
-            &[0; 8],
-            &[0; 8],
+            (&[1023u16; 64 * 64][..n * n], n),
+            &[0; 64][..n],
+            &[0; 64][..n],
             0,
             fast,
         );
-        assert_eq!(intra, [64 * 1023; 3]);
+        assert_eq!(intra, [(n * n) as u32 * 1023; 3]);
     }
     for size in [(4, 4), (8, 8), (16, 4), (128, 128), (256, 256)] {
         check_flat_costs::<u16>(&ScalarKernels, size, [300, 297]);
