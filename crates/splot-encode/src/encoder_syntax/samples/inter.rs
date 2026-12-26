@@ -31,7 +31,12 @@ impl<T: ReconSample> TileSamples<T> {
         Ok(core::array::from_fn(|i| {
             let (x, y) = (i % 2 * w / 2, i / 2 * h / 2);
             let (source, samples) = (&source[y * source_stride + x..], &samples[y * stride + x..]);
-            kernels().sse(source, source_stride, samples, stride, quadrant)
+            kernels().sse(
+                Some(self.backend),
+                (source, source_stride),
+                (samples, stride),
+                quadrant,
+            )
         }))
     }
 

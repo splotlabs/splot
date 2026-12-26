@@ -374,11 +374,14 @@ pub(super) fn plane_sse<T: ReconSample>(
     let right = left.saturating_add(width).min(source.width());
     let bottom = top.saturating_add(height).min(source.height());
     let stride = plane.stride_samples();
-    sse_rows((top..bottom).map(|row| {
-        let coded = plane
-            .samples()
-            .get(row * stride + left..row * stride + right);
-        let original = source.row(row).get(left..right);
-        (coded.unwrap_or(&[]), original.unwrap_or(&[]))
-    }))
+    sse_rows(
+        crate::simd_backend(),
+        (top..bottom).map(|row| {
+            let coded = plane
+                .samples()
+                .get(row * stride + left..row * stride + right);
+            let original = source.row(row).get(left..right);
+            (coded.unwrap_or(&[]), original.unwrap_or(&[]))
+        }),
+    )
 }

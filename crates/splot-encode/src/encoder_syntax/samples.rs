@@ -293,7 +293,13 @@ impl<T: ReconSample> TileSamples<T> {
     /// The squared error of `tx` over the visible samples.
     pub(crate) fn block_sse(&self, tx: &TransformBlock) -> Result<u64> {
         let (source, size, shown) = shown(self.source.as_deref(), tx)?;
-        visible_sse(source, inside(&self.workspace, tx, shown)?, size, shown)
+        visible_sse(
+            self.backend,
+            source,
+            inside(&self.workspace, tx, shown)?,
+            size,
+            shown,
+        )
     }
 
     /// [`Self::block_sse`] of `tx` with the row-major `residual` added, which
@@ -418,15 +424,22 @@ fn dims((w, h): Size) -> Result<BlockDims> {
 /// The squared error between two strided blocks of `size` over their `w x h`
 /// visible samples.
 fn visible_sse<T: ReconSample>(
+    backend: SimdBackend,
     (source, source_stride): Strided<'_, T>,
     (samples, stride): Strided<'_, T>,
     size: Size,
     (w, h): Size,
 ) -> Result<u64> {
     if (w, h) == size {
-        return Ok(kernels().sse(source, source_stride, samples, stride, dims(size)?));
+        return Ok(kernels().sse(
+            Some(backend),
+            (source, source_stride),
+            (samples, stride),
+            dims(size)?,
+        ));
     }
     Ok(sse_rows(
+        Some(backend),
         source
             .chunks(source_stride)
             .zip(samples.chunks(stride))

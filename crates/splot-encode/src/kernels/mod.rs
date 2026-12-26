@@ -708,10 +708,9 @@ define_encoder_kernels! {
 
     /// Sum of squared differences.
     fn sse<T>(
-        src: &[T],
-        src_stride: usize,
-        pred: &[T],
-        pred_stride: usize,
+        backend: Option<splot_core::simd::SimdBackend>,
+        src: (&[T], usize),
+        pred: (&[T], usize),
         dims: BlockDims,
     ) -> u64 => (distortion::sse_scalar, distortion::sse_simd);
 
