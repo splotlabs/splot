@@ -273,7 +273,7 @@ impl<'a> Pass<'a> {
         }
         let coeffs = &mut coeffs[..transform.coeff_width() * transform.coeff_height()];
         kernels()
-            .forward_transform_2d(transform, residual, coeffs)
+            .forward_transform_2d(samples.backend(), transform, residual, coeffs)
             .map_err(kernel)?;
 
         let [mut cost, coded] = price(coeffs, (log2_w, log2_h));
@@ -488,7 +488,12 @@ mod tests {
             let mut coeffs = vec![0; 64];
             let kernels = kernels();
             kernels
-                .forward_transform_2d(&transform, &residual, &mut coeffs)
+                .forward_transform_2d(
+                    crate::test_simd_backend(),
+                    &transform,
+                    &residual,
+                    &mut coeffs,
+                )
                 .unwrap();
             coefficient_cost(crate::test_simd_backend(), &coeffs, lambda, (3, 3))[0]
         };

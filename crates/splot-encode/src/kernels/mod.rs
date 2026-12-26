@@ -757,6 +757,7 @@ define_encoder_kernels! {
     /// Returns [`KernelError::BufferLength`] if a buffer length does not match
     /// `tx`.
     fn forward_transform_2d(
+        backend: splot_core::simd::SimdBackend,
         tx: &ForwardTransform2d,
         residual: &[i32],
         coeffs: &mut [i32],
