@@ -346,9 +346,7 @@ fn single_atlas_streams_emit_global_atlas_and_decode_exact() {
 #[test]
 #[ignore = "needs SPLOT_AVM_DECODER=<avm>/build/avmdec"]
 fn avm_decodes_extended_layer_and_single_atlas_streams() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let frames = 6u32;
 
     for (name, xid, chroma, bit_depth) in [

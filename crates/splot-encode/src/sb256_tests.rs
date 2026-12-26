@@ -153,9 +153,7 @@ fn widest_leaf(trees: &[PartitionTree]) -> usize {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_sb256_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for case in SB256_CASES {
         let (units, expected) = sb256_stream(case, 2);
         let avm = avm_decode(&avmdec, &units, (case.0, case.1), case.2, "sb256");
@@ -198,9 +196,7 @@ fn forced_256_leaves_at_the_frame_edge_decode_to_the_encoder_recon() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_forced_256_edge_leaves_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let (units, recon) = forced_edge_stream();
     let avm = avm_decode(&avmdec, &units, (264, 136), BitDepth::Eight, "sb256-edge");
     assert!(avm == recon, "AVM output differs");

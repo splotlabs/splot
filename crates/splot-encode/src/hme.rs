@@ -22,12 +22,15 @@
 //! each block keeps its best vector. Scores are integer SADs per superblock,
 //! so the result does not depend on the thread count.
 
+use std::sync::Arc;
+
+use splot_core::simd::SimdBackend;
 use splot_parallel::WorkerPool;
 
 use crate::frame::{SourceFrame, SourcePlanes};
-use crate::kernels::kernels;
-use crate::kernels::motion::{Motion, WAYS, half_row, luma_row, sad8x8};
+use crate::kernels::motion::{Grid, Motion, WAYS, block_sads, half_row, luma_row};
 use crate::preset::PresetParams;
+use fearless_simd::Simd;
 use splot_recon::{PlaneSize, PlaneSlice, ReconSample};
 
 /// The side of a superblock, the unit of the search, in full samples.
@@ -70,6 +73,8 @@ impl<T: Copy + Default> Plane<T> {
     /// The plane whose row `y` `fill` writes, padded by `pad` copies of its
     /// edge samples. It clears one row at a time, which is still in the cache
     /// when `fill` writes it.
+    #[expect(clippy::inline_always, reason = "retain SIMD target features")]
+    #[inline(always)]
     pub(crate) fn build(
         width: usize,
         height: usize,
@@ -143,13 +148,29 @@ impl<T: ReconSample> Plane<T> {
         PlaneSlice::from_strided(samples, self.stride, self.width, self.height).ok()
     }
 
+    /// The plane, including its padding, scaled by a Q12 brightness gain.
+    pub(crate) fn scaled(&self, gain: u32) -> Self {
+        let mut samples = vec![T::default(); self.samples.len()];
+        crate::kernels::scale_samples(&self.samples, &mut samples, gain);
+        Self { samples, ..*self }
+    }
+
     /// The plane of the rounded 2×2 means, padded by `pad`.
-    pub(crate) fn halved(&self, pad: usize) -> Self {
+    pub(crate) fn halved<S: Simd>(&self, simd: S, pad: usize) -> Self {
         let (width, height) = (self.width.div_ceil(2), self.height.div_ceil(2));
-        Self::build(width, height, pad, |y, out| {
-            let bottom = self.row((2 * y + 1).min(self.height - 1));
-            half_row(self.row(2 * y), bottom, 0, out);
-        })
+        splot_core::in_scope!(
+            simd,
+            Self::build(
+                width,
+                height,
+                pad,
+                #[inline(always)]
+                |y, out| {
+                    let bottom = self.row((2 * y + 1).min(self.height - 1));
+                    half_row(simd, self.row(2 * y), bottom, out);
+                },
+            )
+        )
     }
 }
 
@@ -166,7 +187,10 @@ impl Plane {
 /// The minimum 8x8 SAD over the 3×3 neighbourhood of each centre. Ties
 /// favour the first centre, then rows and columns in `[0, -1, 1]` order.
 /// Keep the four-position search bound for candidates at the padded edge.
-pub(crate) fn best_near(
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(crate) fn best_near<S: Simd>(
+    simd: S,
     (current, reference): (&Plane, &Plane),
     (x, y): (i32, i32),
     centres: &[[i32; 2]],
@@ -179,7 +203,8 @@ pub(crate) fn best_near(
             let Some(candidate) = reference.block(left, top, 8 + WAYS - 1, 8) else {
                 continue;
             };
-            let values = sad8x8(
+            let values = block_sads(
+                simd,
                 (source, current.stride),
                 (candidate, reference.stride),
                 [1, 0, 2],
@@ -197,80 +222,55 @@ pub(crate) fn best_near(
     (best.0 != u32::MAX).then_some(best)
 }
 
-/// The full-resolution level of `frame`'s luma, shifted down to 8 bits and
-/// covering whole superblocks.
-pub(crate) fn full_level(frame: &SourceFrame) -> Plane {
-    let size = frame.plane_sizes()[0];
-    let shift = u32::from(frame.bit_depth().bits() - 8);
-    match frame.planes() {
-        SourcePlanes::Eight([(luma, _), ..]) => full_plane(luma, size, shift),
-        SourcePlanes::Ten([(luma, _), ..]) => full_plane(luma, size, shift),
-    }
-}
-
-fn full_plane<T: ReconSample>(luma: &[T], size: PlaneSize, shift: u32) -> Plane {
+fn full_plane<S: Simd, T: ReconSample>(simd: S, luma: &[T], size: PlaneSize, shift: u32) -> Plane {
     let (width, height) = (size.width(), size.height());
-    Plane::build(
-        width.div_ceil(SB) * SB,
-        height.div_ceil(SB) * SB,
-        PAD,
-        |y, out| {
-            let row = &luma[y.min(height - 1) * width..][..width];
-            luma_row(row, shift, out);
-        },
+    splot_core::in_scope!(
+        simd,
+        Plane::build(
+            width.div_ceil(SB) * SB,
+            height.div_ceil(SB) * SB,
+            PAD,
+            #[inline(always)]
+            |y, out| {
+                let row = &luma[y.min(height - 1) * width..][..width];
+                luma_row(simd, row, shift, out);
+            },
+        )
     )
 }
 
-/// The half level of [`full_plane`] without the full one.
-fn half_plane<T: ReconSample>(luma: &[T], size: PlaneSize, shift: u32) -> Plane {
-    let (width, height) = (size.width(), size.height());
-    Plane::build(
-        width.div_ceil(SB) * SB / 2,
-        height.div_ceil(SB) * SB / 2,
-        PAD / 2,
-        |y, out| {
-            let r0 = &luma[(2 * y).min(height - 1) * width..][..width];
-            let r1 = &luma[(2 * y + 1).min(height - 1) * width..][..width];
-            half_row(r0, r1, shift, out);
-        },
-    )
-}
-
-/// The levels of one frame's luma below the full one, which holds most of the
-/// samples: [`search_fast`] needs none.
+/// The levels of one frame's luma below the full one.
 pub(crate) struct Pyramid {
-    levels: [Plane; 4],
+    levels: [Arc<Plane>; 4],
 }
 
 impl Pyramid {
-    /// The levels below `full`.
-    pub(crate) fn new(full: &Plane) -> Self {
-        Self::from_half(full.halved(PAD / 2))
-    }
-
-    /// Builds the levels directly from `frame`'s luma without
-    /// constructing a padded full-resolution `Plane`.
-    pub(crate) fn from_source(frame: &SourceFrame) -> Self {
+    /// Full-resolution luma shifted to eight bits, and the four levels below it.
+    pub(crate) fn from_frame(backend: Option<SimdBackend>, frame: &SourceFrame) -> (Plane, Self) {
         let size = frame.plane_sizes()[0];
         let shift = u32::from(frame.bit_depth().bits() - 8);
-        Self::from_half(match frame.planes() {
-            SourcePlanes::Eight([(luma, _), ..]) => half_plane(luma, size, shift),
-            SourcePlanes::Ten([(luma, _), ..]) => half_plane(luma, size, shift),
+        crate::kernels::encode_simd!(backend, simd => {
+            let full = match frame.planes() {
+                SourcePlanes::Eight([(luma, _), ..]) => full_plane(simd, luma, size, shift),
+                SourcePlanes::Ten([(luma, _), ..]) => full_plane(simd, luma, size, shift),
+            };
+            let half = full.halved(simd, PAD / 2);
+            let quarter = half.halved(simd, PAD / 4);
+            let eighth = quarter.halved(simd, PAD / 8);
+            let sixteenth = eighth.halved(simd, PAD / 16);
+            let levels = [half, quarter, eighth, sixteenth].map(Arc::new);
+            (full, Self { levels })
         })
-    }
-
-    fn from_half(half: Plane) -> Self {
-        let quarter = half.halved(PAD / 4);
-        let eighth = quarter.halved(PAD / 8);
-        let sixteenth = eighth.halved(PAD / 16);
-        Self {
-            levels: [half, quarter, eighth, sixteenth],
-        }
     }
 
     /// Level `level` of `1..=4`: `1` is half and `4` a sixteenth per side. The
     /// pyramid holds no full level, so `0` clamps to half.
     pub(crate) fn level(&self, level: usize) -> &Plane {
+        self.shared_level(level)
+    }
+
+    /// [`Self::level`] to hold without the rest of the pyramid.
+    pub(crate) fn shared_level(&self, level: usize) -> &Arc<Plane> {
         &self.levels[level.clamp(1, 4) - 1]
     }
 }
@@ -333,54 +333,30 @@ impl FrameMotion {
 /// The motion of `current` against `reference`, `distance` frames apart, on
 /// `pool` by superblock rows when there is one.
 pub(crate) fn search(
+    backend: Option<SimdBackend>,
     current: Levels<'_>,
     reference: Levels<'_>,
     distance: u64,
     ranges: Ranges,
     pool: Option<&WorkerPool>,
 ) -> FrameMotion {
-    search_impl(current, reference, distance, ranges, false, pool)
-}
-
-/// Fast-preset [`search`] that refines by one sample on the half level and
-/// takes the vectors of every block from there.
-pub(crate) fn search_fast(
-    current: Levels<'_>,
-    reference: Levels<'_>,
-    distance: u64,
-    ranges: Ranges,
-    pool: Option<&WorkerPool>,
-) -> FrameMotion {
-    search_impl(current, reference, distance, ranges, true, pool)
-}
-
-fn search_impl(
-    current: Levels<'_>,
-    reference: Levels<'_>,
-    distance: u64,
-    ranges: Ranges,
-    fast: bool,
-    pool: Option<&WorkerPool>,
-) -> FrameMotion {
-    let (sb_cols, sb_rows) = if fast {
-        let half = current.1.level(1);
-        (half.width / (SB / 2), half.height / (SB / 2))
-    } else {
-        (current.0.width / SB, current.0.height / SB)
-    };
+    let (sb_cols, sb_rows) = (current.0.width / SB, current.0.height / SB);
     let scale = distance.clamp(1, MAX_DISTANCE_SCALE) as i16;
     let coarse = ranges.coarse.saturating_mul(scale);
     let ranges = Ranges { coarse, ..ranges };
-    let starts = map_rows(pool, sb_rows, |sy| {
-        let start = |sx| quarter_motion((current.1, reference.1), (sx, sy), ranges, fast);
-        (0..sb_cols).map(start).collect()
-    });
-    let rows: Vec<Vec<Tree>> = map_rows(pool, sb_rows, |sy| {
-        let tree = |(sx, &(near, _)): (usize, &Start)| {
-            let start = (near, confirmed_far(&starts, (sx, sy)));
-            search_superblock(current, reference, (sx, sy), start, ranges, fast)
-        };
-        starts[sy].iter().enumerate().map(tree).collect()
+    let rows: Vec<Vec<Tree>> = crate::kernels::encode_simd!(backend, simd => {
+        let kernels = Grid { simd, backend };
+        let starts = map_rows(pool, sb_rows, |sy| {
+            let start = |sx| quarter_motion(kernels, (current.1, reference.1), (sx, sy), ranges);
+            (0..sb_cols).map(start).collect()
+        });
+        map_rows(pool, sb_rows, |sy| {
+            let tree = |(sx, &(near, _)): (usize, &Start)| {
+                let start = (near, confirmed_far(&starts, (sx, sy)));
+                search_superblock(kernels, current, reference, (sx, sy), start, ranges)
+            };
+            starts[sy].iter().enumerate().map(tree).collect()
+        })
     });
     let blocks = core::array::from_fn(|size| {
         let (side, cols) = (8 >> size, sb_cols << (3 - size));
@@ -412,31 +388,27 @@ fn map_rows<T: Send>(
 /// one that [`far_motion`] finds.
 type Start = (Motion, Option<Motion>);
 
-fn quarter_motion(
+fn quarter_motion<S: Simd>(
+    kernels: Grid<S>,
     planes: (&Pyramid, &Pyramid),
     (sx, sy): (usize, usize),
     ranges: Ranges,
-    fast: bool,
 ) -> Start {
     let mut tree = [Motion::NONE; 85];
     let levels = (planes.0.level(2), planes.1.level(2));
     let origin = [sx, sy].map(|at| (at * SB / 4) as i32);
-    for radius in [0, i32::from(ranges.coarse)]
-        .into_iter()
-        .skip(usize::from(fast))
-    {
-        scan(
+    for radius in [0, i32::from(ranges.coarse)] {
+        kernels.scan(
             levels,
             (origin[0], origin[1]),
             SB / 4,
-            [0, 0],
-            radius,
+            ([0, 0], radius),
             false,
             &mut tree,
         );
     }
     let near = tree[OFFSETS[1]];
-    (near, far_motion(planes, (sx, sy), near.sad))
+    (near, far_motion(kernels, planes, (sx, sy), near.sad))
 }
 
 /// The far motion of superblock `(sx, sy)` when a neighbour found nearly the
@@ -467,7 +439,8 @@ fn confirmed_far(starts: &[Vec<Start>], (sx, sy): (usize, usize)) -> Option<Moti
 /// zero vector. On the sixteenth level an 8x8 block covers the superblock and
 /// half of each neighbour: a smaller area finds more vectors that match by
 /// chance.
-fn far_motion(
+fn far_motion<S: Simd>(
+    kernels: Grid<S>,
     (current, reference): (&Pyramid, &Pyramid),
     (sx, sy): (usize, usize),
     near: u32,
@@ -480,12 +453,11 @@ fn far_motion(
         let origin = [sx, sy].map(|at| ((at * SB) >> level) as i32 - margin);
         let side = (SB >> level) + 2 * margin as usize;
         let mut tree = [Motion::NONE; 85];
-        scan(
+        kernels.scan(
             (current.level(level), reference.level(level)),
             (origin[0], origin[1]),
             side,
-            centre,
-            radius,
+            (centre, radius),
             true,
             &mut tree,
         );
@@ -504,13 +476,13 @@ fn doubled(motion: Motion) -> [i32; 2] {
 
 /// The search of superblock `(sx, sy)` on the half and the full level, from
 /// its near and far motion on the quarter level.
-fn search_superblock(
+fn search_superblock<S: Simd>(
+    kernels: Grid<S>,
     current: Levels<'_>,
     reference: Levels<'_>,
     (sx, sy): (usize, usize),
     (near, far): Start,
     ranges: Ranges,
-    fast: bool,
 ) -> Tree {
     let level = |level: usize, windows: &[([i32; 2], i32)], parts: bool| {
         let mut tree = [Motion::NONE; 85];
@@ -521,12 +493,11 @@ fn search_superblock(
         };
         let origin = (((sx * SB) >> level) as i32, ((sy * SB) >> level) as i32);
         for &(centre, radius) in windows {
-            scan(
+            kernels.scan(
                 planes,
                 origin,
                 SB >> level,
-                centre,
-                radius,
+                (centre, radius),
                 parts,
                 &mut tree,
             );
@@ -535,41 +506,13 @@ fn search_superblock(
     };
     let centre = doubled(near);
     let far = far.map(doubled);
-    let refine = i32::from(if fast { 1 } else { REFINE });
+    let refine = i32::from(REFINE);
     let windows = [
         (centre, 0),
         (centre, refine),
         (far.unwrap_or(centre), refine),
     ];
-    let windows = &windows[usize::from(fast)..2 + usize::from(far.is_some())];
-    let half_tree = level(1, windows, fast);
-    if fast {
-        let scale = |m: Motion| Motion {
-            mv: m.mv.map(|v| v.saturating_mul(2)),
-            sad: m.sad.saturating_mul(4),
-        };
-        let mut tree = [Motion::NONE; 85];
-        for (i, &m) in half_tree[0..16].iter().enumerate() {
-            let parent = scale(m);
-            let child = Motion {
-                mv: parent.mv,
-                sad: m.sad,
-            };
-            tree[OFFSETS[1] + i] = parent;
-            let (hx, hy) = (i % 4, i / 4);
-            for dy in 0..2 {
-                for dx in 0..2 {
-                    tree[(2 * hy + dy) * 8 + (2 * hx + dx)] = child;
-                }
-            }
-        }
-        for (i, &m) in half_tree[OFFSETS[1]..OFFSETS[1] + 4].iter().enumerate() {
-            tree[OFFSETS[2] + i] = scale(m);
-        }
-        tree[OFFSETS[3]] = scale(half_tree[OFFSETS[2]]);
-        return tree;
-    }
-    let half = half_tree[OFFSETS[2]];
+    let half = level(1, &windows[..2 + usize::from(far.is_some())], false)[OFFSETS[2]];
     let centre = doubled(half);
     let samples = ((SB / 2) * (SB / 2)) as u32;
     let still = centre.iter().all(|v| v.abs() <= i32::from(STILL_MV));
@@ -589,67 +532,71 @@ fn search_superblock(
     level(0, &windows[..if centre == [0, 0] { 2 } else { 3 }], true)
 }
 
-/// Scores the `side x side` block at `origin` at every vector within
-/// `radius` of `centre`, in rows of [`WAYS`] positions from the window's
-/// left edge, and keeps the best of the whole block, and of each sub-block
-/// with `parts`, in `tree`. It stops when the whole block matches, because no
-/// later vector is better.
-fn scan(
-    (current, reference): (&Plane, &Plane),
-    (x, y): (i32, i32),
-    side: usize,
-    centre: [i32; 2],
-    radius: i32,
-    parts: bool,
-    tree: &mut Tree,
-) {
-    let Some(source) = current.block(x, y, side, side) else {
-        return;
-    };
-    let kernels = kernels();
-    let grid = side / 8;
-    let mut sums = [[0; WAYS]; 85];
-    let groups = (2 * radius + WAYS as i32) / WAYS as i32;
-    let whole = OFFSETS[grid.ilog2() as usize];
-    for dy in -radius..=radius {
-        if tree[whole].sad == 0 {
+impl<S: Simd> Grid<S> {
+    /// Scores the `side x side` block at `origin` at every vector within
+    /// `radius` of `centre`, in rows of [`WAYS`] positions from the window's
+    /// left edge, and keeps the best of the whole block, and of each sub-block
+    /// with `parts`, in `tree`. It stops when the whole block matches, because no
+    /// later vector is better.
+    fn scan(
+        self,
+        (current, reference): (&Plane, &Plane),
+        (x, y): (i32, i32),
+        side: usize,
+        (centre, radius): ([i32; 2], i32),
+        parts: bool,
+        tree: &mut Tree,
+    ) {
+        let Some(source) = current.block(x, y, side, side) else {
             return;
-        }
-        for group in 0..groups {
-            let mv = [centre[0] - radius + group * WAYS as i32, centre[1] + dy];
-            let (Ok(mv_x), Ok(mv_y)) = (i16::try_from(mv[0]), i16::try_from(mv[1])) else {
-                continue;
-            };
-            let Some(candidate) = reference.block(x + mv[0], y + mv[1], side + WAYS - 1, side)
-            else {
-                continue;
-            };
-            let blocks = grid * grid;
-            kernels.sad8x8_x4(
-                (source, current.stride),
-                (candidate, reference.stride),
-                grid,
-                &mut sums[..blocks],
-            );
-            if parts {
-                kernels.keep_best(&sums[..blocks], [mv_x, mv_y], &mut tree[..blocks]);
-            }
-            let (mut size, mut cols) = (0, grid);
-            while cols > 1 {
-                let (lower, upper) = sums.split_at_mut(OFFSETS[size + 1]);
-                let blocks = (cols / 2) * (cols / 2);
-                kernels.sad_quads(
-                    &lower[OFFSETS[size]..][..cols * cols],
-                    cols,
-                    &mut upper[..blocks],
-                );
-                if parts || blocks == 1 {
-                    let best = &mut tree[OFFSETS[size + 1]..][..blocks];
-                    kernels.keep_best(&upper[..blocks], [mv_x, mv_y], best);
+        };
+        splot_core::in_scope!(self.simd, {
+            let grid = side / 8;
+            let mut sums = [[0; WAYS]; 85];
+            let groups = (2 * radius + WAYS as i32) / WAYS as i32;
+            let whole = OFFSETS[grid.ilog2() as usize];
+            for dy in -radius..=radius {
+                if tree[whole].sad == 0 {
+                    return;
                 }
-                (size, cols) = (size + 1, cols / 2);
+                for group in 0..groups {
+                    let mv = [centre[0] - radius + group * WAYS as i32, centre[1] + dy];
+                    let (Ok(mv_x), Ok(mv_y)) = (i16::try_from(mv[0]), i16::try_from(mv[1])) else {
+                        continue;
+                    };
+                    let Some(candidate) =
+                        reference.block(x + mv[0], y + mv[1], side + WAYS - 1, side)
+                    else {
+                        continue;
+                    };
+                    let blocks = grid * grid;
+                    self.sad8x8_x4(
+                        (source, current.stride),
+                        (candidate, reference.stride),
+                        grid,
+                        &mut sums[..blocks],
+                    );
+                    if parts {
+                        self.keep_best(&sums[..blocks], [mv_x, mv_y], &mut tree[..blocks]);
+                    }
+                    let (mut size, mut cols) = (0, grid);
+                    while cols > 1 {
+                        let (lower, upper) = sums.split_at_mut(OFFSETS[size + 1]);
+                        let blocks = (cols / 2) * (cols / 2);
+                        self.sad_quads(
+                            &lower[OFFSETS[size]..][..cols * cols],
+                            cols,
+                            &mut upper[..blocks],
+                        );
+                        if parts || blocks == 1 {
+                            let best = &mut tree[OFFSETS[size + 1]..][..blocks];
+                            self.keep_best(&upper[..blocks], [mv_x, mv_y], best);
+                        }
+                        (size, cols) = (size + 1, cols / 2);
+                    }
+                }
             }
-        }
+        });
     }
 }
 
@@ -702,9 +649,7 @@ pub(crate) mod tests {
 
     /// The full level and the pyramid of `frame`.
     fn levels(frame: &SourceFrame) -> (Plane, Pyramid) {
-        let full = full_level(frame);
-        let pyramid = Pyramid::new(&full);
-        (full, pyramid)
+        Pyramid::from_frame(crate::simd_backend(), frame)
     }
 
     fn pair(config: &Config, shift: usize) -> [(Plane, Pyramid); 2] {
@@ -718,7 +663,14 @@ pub(crate) mod tests {
         pool: Option<&WorkerPool>,
     ) -> FrameMotion {
         let (current, reference) = ((&current.0, &current.1), (&reference.0, &reference.1));
-        search(current, reference, distance, ranges, pool)
+        search(
+            crate::simd_backend(),
+            current,
+            reference,
+            distance,
+            ranges,
+            pool,
+        )
     }
 
     /// A pan of 37 samples, beyond the full-resolution range, is found
@@ -810,11 +762,18 @@ pub(crate) mod tests {
     fn finds_a_pan_beyond_the_quarter_level_range() {
         let config = Config::new(640, 384);
         let ranges = Ranges { coarse: 1, full: 1 };
-        for (search, left) in [(search as Search, true), (search_fast, false)] {
+        for left in [true, false] {
             let ends = [panned(&config, (0, 0)), panned(&config, (144, 40))];
             let [now, then] = if left { [1, 0] } else { [0, 1] }.map(|i| &ends[i]);
             let found = |now: &(Plane, Pyramid), mv: [i16; 2]| {
-                let motion = search((&now.0, &now.1), (&then.0, &then.1), 1, ranges, None);
+                let motion = search(
+                    crate::simd_backend(),
+                    (&now.0, &now.1),
+                    (&then.0, &then.1),
+                    1,
+                    ranges,
+                    None,
+                );
                 let (cols, blocks) = motion.blocks(3);
                 let inside =
                     |i: &usize| (3..7).contains(&(i % cols)) && (1..5).contains(&(i / cols));
@@ -828,8 +787,6 @@ pub(crate) mod tests {
             assert_eq!(found(then, [0, 0]), 16);
         }
     }
-
-    type Search = fn(Levels<'_>, Levels<'_>, u64, Ranges, Option<&WorkerPool>) -> FrameMotion;
 
     /// The levels of a frame of random squares of 24 samples, moved left and
     /// up by `pan`.
@@ -903,12 +860,9 @@ pub(crate) mod tests {
         let high = SourceFrame::new(&ten, 0, planes).unwrap();
         let ten = levels(&high);
         let eight = levels(&source);
-        let direct = [Pyramid::from_source(&source), Pyramid::from_source(&high)];
         assert_eq!(ten.0.samples, eight.0.samples);
         for level in 1..=2 {
-            for pyramid in [&ten.1, &direct[0], &direct[1]] {
-                assert_eq!(pyramid.level(level).samples, eight.1.level(level).samples);
-            }
+            assert_eq!(ten.1.level(level).samples, eight.1.level(level).samples);
         }
         assert!(
             eight.0.samples.iter().any(|&s| s > 63),
@@ -927,7 +881,7 @@ pub(crate) mod tests {
         assert_eq!(full.sample(63, 63), full.sample(4, 2));
         assert_eq!(full.sample(-1, -1), full.sample(0, 0));
         let x = (full.stride - full.pad - 10) as i32;
-        let pick = |dx| best_near((full, full), (x, 32), &[[dx, 0], [-1, 0]]);
+        let pick = |dx| crate::kernels::encode_simd!(simd => best_near(simd, (full, full), (x, 32), &[[dx, 0], [-1, 0]]));
         assert_eq!(pick(0), Some((0, [0, 0])));
         assert_eq!(pick(1), Some((0, [-1, 0])));
         let motion = search_pair(&frames, 1, Ranges::new(&PRESETS[6]), None);

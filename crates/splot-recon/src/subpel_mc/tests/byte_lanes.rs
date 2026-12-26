@@ -301,10 +301,86 @@ fn kernel_timing_fullpel_cells() {
         source: KernelSource::generic(backend.kind().as_str()),
         production_dispatch: false,
     };
-    fullpel_cells(backend, Some(&fixture));
+    fullpel_cells(resolved, Some(&fixture));
+}
+
+fn check_copy<T: ReconSample>(be: SimdBackend, depth: BitDepth, fixture: Option<&Fixture<'_>>) {
+    let (bits, max) = (depth.bits(), depth.max_sample());
+    for w in [12, 24, 31, 32, 33, 64, 128, 256] {
+        let (h, pitch, step) = (w.min(64), w + 13, w + 5);
+        let wl = format!("subpel/{bits}/{w}x{h}/fullpel-copy");
+        let label = format!("{wl}/shared");
+        if fixture.is_some() && (w < 64 || !selected_case(&label)) {
+            continue;
+        }
+        let mut seed = 0x9E37_79B9;
+        let src: Vec<_> = (0..3 + pitch * (h - 1) + w)
+            .map(|i| {
+                T::try_from_u16(match i % 64 {
+                    0..=31 => max * (i as u16 & 1),
+                    _ => crate::lcg_next(&mut seed) as u16 & max,
+                })
+                .unwrap()
+            })
+            .collect();
+        let blk = block::Block {
+            source: &src,
+            stride: pitch,
+            origin: 3,
+            w,
+            h,
+            horizontal: None,
+            vertical: None,
+        };
+        let mut dst = vec![T::try_from_u16(107).unwrap(); step * h + 1];
+        let run = |out: &mut [T]| block::copy(be, black_box(&blk), &mut out[1..], step);
+        let check = |out: &[T], ok: bool| {
+            assert!(ok);
+            assert_eq!(out[0].to_u16(), 107);
+            for (i, &sample) in out[1..].iter().enumerate() {
+                let col = i % step;
+                let want = if col < w {
+                    src[3 + i / step * pitch + col].to_u16()
+                } else {
+                    107
+                };
+                assert_eq!(sample.to_u16(), want);
+            }
+        };
+        let Some(base) = fixture else {
+            assert!(!run(&mut dst[..(h - 1) * step + w]));
+            assert!(dst.iter().all(|v| v.to_u16() == 107));
+            let ok = run(&mut dst);
+            check(&dst, ok);
+            continue;
+        };
+        let desc = format!(
+            r#"{{"version":1,"parity":true,"bit_depth":{bits},"shape":[{w},{h}],"strides":[{pitch},{step}],"source_origin":3,"destination_offset":1,"guard":107,"pixels_per_call":{}}}"#,
+            w * h
+        );
+        let fix = Fixture {
+            workload_id: &wl,
+            descriptor: &desc,
+            input_fingerprint: fingerprint(
+                src.iter()
+                    .flat_map(|x| x.to_u16().to_le_bytes().into_iter().take(size_of::<T>())),
+            ),
+            implementation: "subpel.fullpel-copy",
+            production_dispatch: true,
+            ..*base
+        };
+        checked_case(&label, &fix, &mut dst[..], run, check);
+    }
 }
 
 fn fullpel_cells(backend: SimdBackend, fixture: Option<&Fixture<'_>>) {
+    check_copy::<u8>(backend, BitDepth::Eight, fixture);
+    check_copy::<u16>(backend, BitDepth::Ten, fixture);
+    let backend = if fixture.is_some() {
+        backend.without_avx512()
+    } else {
+        backend
+    };
     let reg = fixture.map(|base| (base, backend.kind().as_str()));
     let mut seed = 0x9E37_79B9;
     for depth in [BitDepth::Eight, BitDepth::Ten] {

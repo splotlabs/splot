@@ -566,9 +566,7 @@ fn restricted_switch_frames_restrict_every_older_slot() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_switch_streams_from_the_start_and_from_the_ras_frame() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for case in SWITCH_CASES {
         let qp = RateControlMode::ConstantQp { qp: 150 };
         let (config, packets, expected) = switch_stream(case, qp, 1, &[]);
@@ -609,9 +607,7 @@ fn avm_decodes_switch_streams_from_the_start_and_from_the_ras_frame() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_restricted_switch_streams_of_natural_content() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let cases = [
         (PixelFormat::Yuv420, BitDepth::Eight, 2u8, 1usize),
         (PixelFormat::Yuv420, BitDepth::Eight, 1u8, 2usize),

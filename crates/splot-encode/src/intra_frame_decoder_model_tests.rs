@@ -476,9 +476,7 @@ fn decoder_model_refusals() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_decoder_model_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (index, case) in CASES.into_iter().enumerate() {
         let (packets, recon) = model_stream(case, 1);
         let units: Vec<Vec<u8>> = packets.into_iter().map(|p| p.data).collect();

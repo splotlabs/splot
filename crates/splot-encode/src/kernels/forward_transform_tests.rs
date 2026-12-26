@@ -121,7 +121,12 @@ fn round_trip_through_the_decoder_inverse() {
                     let residual = rng.block(tx.residual_len(), u32::from(bd.bits()));
                     let mut coeffs = vec![0i32; tx.coeff_width() * tx.coeff_height()];
                     SimdKernels
-                        .forward_transform_2d(&tx, &residual, &mut coeffs)
+                        .forward_transform_2d(
+                            crate::test_simd_backend(),
+                            &tx,
+                            &residual,
+                            &mut coeffs,
+                        )
                         .unwrap();
                     *slot = slot.max(round_trip_error(shape, row, col, bd, &residual, &coeffs));
                 }
@@ -151,7 +156,7 @@ fn energy_is_preserved() {
                 let residual = rng.block(tx.residual_len(), 9);
                 let mut coeffs = vec![0i32; residual.len()];
                 ScalarKernels
-                    .forward_transform_2d(&tx, &residual, &mut coeffs)
+                    .forward_transform_2d(crate::test_simd_backend(), &tx, &residual, &mut coeffs)
                     .unwrap();
                 let input: f64 = residual.iter().map(|&v| f64::from(v).powi(2)).sum();
                 let output: f64 = coeffs.iter().map(|&c| (f64::from(c) * unit).powi(2)).sum();
@@ -171,7 +176,7 @@ fn flat_residual_is_dc_only() {
     let tx = ForwardTransform2d::new(2, 2, dct, dct, BitDepth::Eight).unwrap();
     let mut coeffs = [0i32; 16];
     ScalarKernels
-        .forward_transform_2d(&tx, &[4; 16], &mut coeffs)
+        .forward_transform_2d(crate::test_simd_backend(), &tx, &[4; 16], &mut coeffs)
         .unwrap();
     assert_eq!(coeffs[0], 128, "the decoder maps a DC of 128 to a flat 4");
     assert!(coeffs[1..].iter().all(|&c| c == 0), "{coeffs:?}");
@@ -267,10 +272,20 @@ fn residuals_below_the_empty_energy_have_no_level() {
                     let residual: Vec<i32> = basis.iter().map(|b| (b * scale) as i32).collect();
                     let [mut coeffs, mut levels] = [0; 2].map(|zero| vec![zero; w * h]);
                     SimdKernels
-                        .forward_transform_2d(&tx, &residual, &mut coeffs)
+                        .forward_transform_2d(
+                            crate::test_simd_backend(),
+                            &tx,
+                            &residual,
+                            &mut coeffs,
+                        )
                         .unwrap();
                     SimdKernels
-                        .quantize_levels(&quantizer, &coeffs, &mut levels)
+                        .quantize_levels(
+                            crate::test_simd_backend(),
+                            &quantizer,
+                            &coeffs,
+                            &mut levels,
+                        )
                         .unwrap()
                 };
                 let limit = f64::from(Quantizer::empty_energy(q2, dq_denom, 84));
@@ -318,10 +333,15 @@ fn simd_matches_scalar_all_shapes_kinds_and_depths() {
                     let mut scalar = vec![0i32; tx.coeff_width() * tx.coeff_height()];
                     let mut simd = scalar.clone();
                     ScalarKernels
-                        .forward_transform_2d(&tx, &residual, &mut scalar)
+                        .forward_transform_2d(
+                            crate::test_simd_backend(),
+                            &tx,
+                            &residual,
+                            &mut scalar,
+                        )
                         .unwrap();
                     SimdKernels
-                        .forward_transform_2d(&tx, &residual, &mut simd)
+                        .forward_transform_2d(crate::test_simd_backend(), &tx, &residual, &mut simd)
                         .unwrap();
                     assert_eq!(scalar, simd, "{log2w}x{log2h} {row:?}/{col:?} {bd:?}");
                 }
@@ -340,12 +360,17 @@ fn rejects_bad_shapes_and_buffers() {
     let mut coeffs = [0i32; 1024];
     assert!(
         SimdKernels
-            .forward_transform_2d(&tx, &[0; 1024], &mut coeffs)
+            .forward_transform_2d(crate::test_simd_backend(), &tx, &[0; 1024], &mut coeffs)
             .is_err()
     );
     assert!(
         ScalarKernels
-            .forward_transform_2d(&tx, &[0; 4096], &mut coeffs[..16])
+            .forward_transform_2d(
+                crate::test_simd_backend(),
+                &tx,
+                &[0; 4096],
+                &mut coeffs[..16]
+            )
             .is_err()
     );
 }
@@ -363,8 +388,8 @@ proptest! {
         let residual = Residuals(seed | 1).block(tx.residual_len(), u32::from(bd.bits()));
         let mut scalar = vec![0i32; tx.coeff_width() * tx.coeff_height()];
         let mut simd = scalar.clone();
-        ScalarKernels.forward_transform_2d(&tx, &residual, &mut scalar).unwrap();
-        SimdKernels.forward_transform_2d(&tx, &residual, &mut simd).unwrap();
+        ScalarKernels.forward_transform_2d(crate::test_simd_backend(), &tx, &residual, &mut scalar).unwrap();
+        SimdKernels.forward_transform_2d(crate::test_simd_backend(), &tx, &residual, &mut simd).unwrap();
         prop_assert_eq!(scalar, simd);
     }
 
@@ -384,7 +409,7 @@ proptest! {
         let mut scalar = vec![0i32; tx.coeff_width() * tx.coeff_height()];
         let mut simd = scalar.clone();
         pair_sum_scalar(&tx, &residual, &mut scalar);
-        pair_sum_simd(&tx, &residual, &mut simd);
+        pair_sum_simd(crate::test_simd_backend(), &tx, &residual, &mut simd);
         prop_assert_eq!(scalar, simd);
     }
 }
@@ -401,7 +426,7 @@ fn coefficient_energy_gain_is_64_over_dq_denom_squared() {
             let residual = vec![10; 1 << (log2_w + log2_h)];
             let mut coeffs = vec![0; forward.coeff_width() * forward.coeff_height()];
             ScalarKernels
-                .forward_transform_2d(&forward, &residual, &mut coeffs)
+                .forward_transform_2d(crate::test_simd_backend(), &forward, &residual, &mut coeffs)
                 .unwrap();
             let energy = |v: &[i32]| v.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>();
             let dq = f64::from(Quantizer::dq_denom_without_tcq(log2_w, log2_h));
@@ -418,7 +443,7 @@ proptest! {
     fn lossless_walsh_hadamard_round_trips_exactly(
         residual in proptest::array::uniform16(-1023i32..=1023),
     ) {
-        let levels = forward_lossless_4x4(&residual, None);
+        let levels = forward_lossless_4x4(crate::test_simd_backend(), &residual, None);
         let dequant: Vec<i32> = levels.iter().map(|&level| level * 8).collect();
         let params = InverseTransform2d {
             log2_width: 2,
@@ -443,7 +468,7 @@ proptest! {
         vertical: bool,
     ) {
         let dpcm = if vertical { DpcmDirection::Vertical } else { DpcmDirection::Horizontal };
-        let levels = forward_lossless_4x4(&residual, Some(dpcm));
+        let levels = forward_lossless_4x4(crate::test_simd_backend(), &residual, Some(dpcm));
         let dequant: Vec<i32> = levels.iter().map(|&level| level * 8).collect();
         let dct = InverseTransform2dDim::Kernel(InverseTransform1dType::Dct);
         let params = InverseTransform2dOuter {
@@ -469,7 +494,10 @@ proptest! {
 fn encoder_kernel_timings_pair_sum() {
     use std::hint::black_box;
 
-    use super::super::timings::{kernel_timing::fingerprint, registration::Workload};
+    use super::super::timings::{
+        kernel_timing::fingerprint,
+        registration::{Implementation, Workload},
+    };
 
     for depth in [BitDepth::Eight, BitDepth::Ten] {
         let dct = InverseTransform2dDim::Kernel(InverseTransform1dType::Dct);
@@ -499,11 +527,12 @@ fn encoder_kernel_timings_pair_sum() {
                     )
                 },
             );
+            let backend = crate::test_simd_backend();
             case.pair(
-                "encoder-pair-sum",
+                Implementation::with_v4("encoder-pair-sum", w == 64),
                 initial,
                 |dst| pair_sum_scalar(&tx, black_box(&input), &mut dst[..count]),
-                |dst| pair_sum_simd(&tx, black_box(&input), &mut dst[..count]),
+                |dst| pair_sum_simd(backend, &tx, black_box(&input), &mut dst[..count]),
             );
         }
     }

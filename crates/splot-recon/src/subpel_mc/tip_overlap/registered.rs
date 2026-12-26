@@ -60,3 +60,57 @@ fn kernel_timing_tip_word_blend() {
         );
     }
 }
+
+#[test]
+#[ignore = "isolated kernel timing"]
+fn kernel_timing_tip_centre() {
+    let (policy, backend) = crate::kernel_backend::policy_and_backend();
+    let isa = backend.without_avx512().kind().as_str();
+    let samples: [u16; 13 * 16] = core::array::from_fn(|i| (i as u16 * 41 + 127) & 1023);
+    let view = PlaneSlice::from_strided(&samples, 16, 13, 13).unwrap();
+    let plane = SearchPlane::new(&view, [12, 12]);
+    for (h, v) in [(0, 0), (11, 13)] {
+        let id = format!("tip/10/centre-12x12/{h}-{v}");
+        let fixture = Fixture {
+            workload_id: &id,
+            descriptor: &format!(
+                r#"{{"version":1,"parity":true,"bit_depth":10,"shape":[12,12],"phase":[{h},{v}],"stride":16,"reuse":false,"pixels_per_call":144}}"#
+            ),
+            input_fingerprint: fingerprint(samples.into_iter().flat_map(u16::to_le_bytes)),
+            requested_policy: policy.as_str(),
+            resolved_backend: backend.name(),
+            implementation: &format!("tip.centre.{isa}"),
+            source: KernelSource::generic(isa),
+            production_dispatch: true,
+        };
+        let mut carry = BilinearOverlapCarry::default();
+        checked_case(
+            &id,
+            &fixture,
+            &mut [u16::MAX; 256],
+            |out| {
+                refinemv_window_centre_with(
+                    backend,
+                    black_box(&plane),
+                    black_box([h - 32, v - 32]),
+                    out,
+                    &mut carry,
+                )
+            },
+            |out, ok| {
+                assert!(ok);
+                let mut expected = [u16::MAX; 256];
+                let row =
+                    |i: usize| i32::from(samples[i]) * (16 - h) + i32::from(samples[i + 1]) * h;
+                for y in 0..12 {
+                    for x in 0..12 {
+                        let i = 16 * y + x;
+                        expected[34 + i] =
+                            ((row(i) * (16 - v) + row(i + 16) * v + 128) >> 8) as u16;
+                    }
+                }
+                assert_eq!(out, &expected);
+            },
+        );
+    }
+}

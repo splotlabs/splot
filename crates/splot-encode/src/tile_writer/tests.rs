@@ -5,6 +5,7 @@ use crate::headers::{
     EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles, KeyFrameTxParams,
     build_encoder_sequence_header, build_key_frame_header, encode_key_frame_temporal_unit,
 };
+use crate::padded_source::Source;
 use crate::test_support::refs_for;
 use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
 use std::collections::HashSet;
@@ -19,7 +20,9 @@ use splot_core::tables::conversion::TX_WIDTH;
 use splot_recon::BitDepth;
 
 use super::*;
-use crate::test_support::{Rng, assert_same_samples, avm_decode, avm_decoder, decode, raw_bytes};
+use crate::test_support::{
+    Rng, assert_same_samples, avm_decode, decode, raw_bytes, required_avm_decoder,
+};
 
 #[derive(Clone, Copy)]
 struct Case {
@@ -1720,9 +1723,7 @@ fn rejects_out_of_range_cfl_alphas() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_random_key_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let mut cases: Vec<Case> = Vec::new();
     for (width, height) in SIZES.into_iter().chain([(200, 136), (352, 288)]) {
         for bit_depth in [BitDepthIdc::Eight, BitDepthIdc::Ten] {
@@ -1862,4 +1863,125 @@ fn cfl_chroma_of_a_128x128_leaf_reads_the_whole_luma() {
     let samples = recon.samples();
     let expected = raw_bytes(samples.iter().map(Vec::as_slice), case.bit_depth());
     assert_same_samples(&decode(&unit), &expected, "128x128 CFL leaf");
+}
+
+/// Codes a random tree of DC leaves below `node`. At each leaf with a fast
+/// block, the modes without an edge filter cost the same from the fast
+/// prediction as from the real one, so both read the same border. Returns the
+/// tree and the number of leaves that compared.
+fn compare_fast_intra(
+    syntax: &mut IntraTileSyntax,
+    node: PartitionNode,
+    coder: &mut RandomLevels,
+) -> (PartitionTree, usize) {
+    const MODES: [IntraMode; 4] = [
+        IntraMode::Smooth,
+        IntraMode::SmoothVertical,
+        IntraMode::SmoothHorizontal,
+        IntraMode::Paeth,
+    ];
+    if !syntax.in_frame(node) {
+        return (PartitionTree::Leaf(LeafChoice::DC), 0);
+    }
+    let options = syntax.partition_options(node).unwrap();
+    let mut allowed: Vec<_> = PARTITIONS.to_vec();
+    allowed.retain(|&p| options.allows(p));
+    if allowed.len() > 1 && coder.rng.below(4) != 0 {
+        allowed.retain(|&p| p != Partition::None);
+    }
+    let implied = options.implied().filter(|&p| options.allows(p));
+    let kind = implied.unwrap_or_else(|| allowed[coder.rng.below(allowed.len() as u64) as usize]);
+    if kind != Partition::None {
+        let nodes = syntax.children(node, kind).unwrap();
+        let children = nodes
+            .into_iter()
+            .map(|child| compare_fast_intra(syntax, child, coder));
+        let (children, counts): (Vec<_>, Vec<usize>) = children.unzip();
+        return (PartitionTree::Split { kind, children }, counts.iter().sum());
+    }
+    let leaf = syntax.leaf(node).unwrap();
+    let fast = syntax.fast_intra_block(&leaf).unwrap();
+    if let Some(block) = &fast {
+        let samples = &mut syntax.samples;
+        let costs = samples.fast_intra_costs(block, &MODES, false).unwrap();
+        for y_mode in MODES {
+            let modes = IntraModes {
+                y_mode,
+                ..IntraModes::DC
+            };
+            let blocks = syntax.plan_leaf(&leaf, modes).unwrap();
+            let mut real = 0;
+            for (index, tx) in blocks.iter().enumerate().filter(|(_, tx)| tx.plane == 0) {
+                syntax.predict(index).unwrap();
+                real += syntax.samples.block_satd(tx).unwrap();
+            }
+            assert_eq!(costs[y_mode as usize], real, "{y_mode:?} {leaf:?}");
+        }
+    }
+    let tree = PartitionTree::Leaf(LeafChoice::DC);
+    let mut sink = crate::rd::coeff_rate::RateSink::adapting();
+    Walk::trial(syntax, &mut sink)
+        .write_node(node, &tree, coder)
+        .unwrap();
+    (tree, usize::from(fast.is_some()))
+}
+
+#[test]
+fn fast_intra_costs_read_the_real_border() {
+    let mut rng = Rng(0xb0d);
+    for (width, height) in [(64, 64), (130, 66), (200, 136)] {
+        let mut case = Case::new(width, height, BitDepthIdc::Ten, SuperblockSize::Block64x64);
+        case.tools.ext_partitions = true;
+        case.tools.uneven_4way_partitions = true;
+        let mut config = crate::Config::new(width, height);
+        config.bit_depth = case.bit_depth();
+        let luma = width as usize * height as usize;
+        let planes = [luma, luma / 4, luma / 4]
+            .map(|len| (0..len).map(|_| rng.below(1024) as u16).collect::<Vec<_>>());
+        let frame = crate::SourceFrame::new(&config, 0, planes).unwrap();
+        let seq = build_encoder_sequence_header(&EncoderStreamParams {
+            width,
+            height,
+            bit_depth: case.bit_depth,
+            chroma: case.chroma,
+            sb_size: case.sb_size,
+            tools: case.tools,
+        })
+        .unwrap();
+        let core = build_key_frame_header(
+            &seq,
+            case.base_q_idx,
+            0,
+            &FrameFilterParams::default(),
+            case.tx,
+            &FrameTiles::default(),
+        )
+        .unwrap();
+        let mut writer = KeyFrameTileWriter::new(&seq, &core, &refs_for(&seq), 0).unwrap();
+        let source = Source::for_tile(&frame, config.chroma, writer.syntax());
+        writer.syntax_mut().samples.set_source(&source).unwrap();
+        let mut coder = RandomLevels {
+            rng: Rng(u64::from(width)),
+            max_level: 40,
+            coverage: TxCoverage::default(),
+            map: Vec::new(),
+        };
+        let mut compared = 0;
+        while writer.next_superblock_root().is_some() {
+            let tree = writer
+                .search_superblock(|syntax, root| {
+                    let (tree, count) = compare_fast_intra(syntax, root, &mut coder);
+                    compared += count;
+                    Ok(tree)
+                })
+                .unwrap();
+            let decision = SuperblockDecision {
+                tree,
+                segment: None,
+                bru_mode: None,
+            };
+            writer.write_superblock(&decision, &mut coder).unwrap();
+        }
+        assert!(compared > 20, "{width}x{height}: {compared}");
+    }
 }

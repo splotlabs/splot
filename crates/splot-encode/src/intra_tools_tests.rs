@@ -70,9 +70,7 @@ fn cfl_filters_decode_to_the_encoder_recon() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_cfl_filters_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (index, bit_depth) in [(1, BitDepth::Eight), (2, BitDepth::Ten)] {
         let (units, recon, _) = cfl_stream(
             (2, PixelFormat::Yuv420, bit_depth),
@@ -234,9 +232,7 @@ fn assert_tool_streams(
 
 /// AVM decodes the key and inter frames of `preset` to the encoder recon.
 fn assert_avm_decodes(preset: &'static PresetParams, name: &str) {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
         let (units, recon, _) = tool_stream((2, PixelFormat::Yuv420, bit_depth), preset);
         let avm = avm_decode(&avmdec, &units, (136, 72), bit_depth, name);
@@ -799,9 +795,7 @@ fn small_intrabc_codes_small_and_chroma_offset_leaves() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_small_intrabc_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (chroma, bit_depth) in [
         (PixelFormat::Yuv420, BitDepth::Eight),
         (PixelFormat::Yuv422, BitDepth::Ten),
@@ -821,9 +815,7 @@ fn avm_decodes_small_intrabc_frames_like_splot() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_intrabc_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let preset = preset_with(|p| p.intrabc = true);
     for (chroma, bit_depth) in [
         (PixelFormat::Yuv420, BitDepth::Eight),
@@ -939,9 +931,7 @@ fn assert_avm_intrabc_cases(
     prefix: &str,
     run: impl Fn(PixelFormat, BitDepth) -> (Vec<u8>, Vec<u8>, usize),
 ) {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for &(chroma, bit_depth) in cases {
         let (units, recon, hits) = run(chroma, bit_depth);
         assert!(hits > 0, "{chroma:?} {bit_depth:?}");
@@ -1017,9 +1007,7 @@ fn quarter_sample_intrabc_frames_decode_to_the_encoder_recon() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_quarter_sample_intrabc_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (preset, chroma, bit_depth) in quarter_intrabc_cases() {
         let (units, recon, _) = quarter_intrabc_stream((1, chroma, bit_depth), preset);
         let name = format!("quarter-intrabc-{chroma:?}");
@@ -1231,9 +1219,7 @@ fn intrabc_copies_from_two_superblock_rows_up() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_intrabc_from_two_superblock_rows_up_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (sb_log2, bit_depth) in [(6, BitDepth::Eight), (7, BitDepth::Ten)] {
         let (units, recon, far) = far_row_stream((2, PixelFormat::Yuv420, bit_depth), sb_log2);
         assert!(far > 0, "sb {sb_log2}");
@@ -1247,9 +1233,7 @@ fn avm_decodes_intrabc_from_two_superblock_rows_up_like_splot() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_local_intrabc_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (sb_log2, bit_depth) in [(6, BitDepth::Eight), (7, BitDepth::Ten)] {
         let preset = local_intrabc_preset(true, sb_log2);
         let (units, recon) = intrabc_stream((2, PixelFormat::Yuv420, bit_depth), preset);
@@ -1680,9 +1664,7 @@ fn intrabc_drl_selection_counts_drl_and_bvd_bits() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_intrabc_drl_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let preset = preset_with(|p| (p.intrabc, p.intrabc_drl) = (true, 2));
     for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
         let (units, recon) = intrabc_stream((2, PixelFormat::Yuv420, bit_depth), preset);
@@ -1776,9 +1758,7 @@ fn avm_decodes_integer_mv_frames_like_splot() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_palette_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let preset = preset_with(|p| p.palette = true);
     for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
         let case = (2, PixelFormat::Yuv420, bit_depth);
@@ -1986,9 +1966,7 @@ fn chroma_lambda_lowers_chroma_distortion_and_is_thread_deterministic() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_chroma_lambda_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let boosted = preset_with(|p| (p.chroma_lambda_pct, p.cctx) = (60, true));
     assert_avm_decodes(boosted, "chroma_lambda_420");
     let (units, recon, _) = tool_stream((2, PixelFormat::Yuv444, BitDepth::Eight), boosted);
@@ -2138,9 +2116,7 @@ fn tx_eob_skip_skips_zero_and_dc_blocks_and_is_thread_deterministic() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_tx_eob_skip_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for level in [1u8, 2] {
         let params: &'static PresetParams = Box::leak(Box::new(PresetParams {
             tx_type_depth: Levels::all(3),
@@ -2253,9 +2229,7 @@ fn fast_decode_streams_decode_to_the_encoder_recon_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_fast_decode_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let (units, recon, ..) = fast_decode_stream(true, 2);
     let avm = avm_decode(&avmdec, &units, (136, 72), BitDepth::Ten, "fast-decode");
     assert!(avm == recon, "fast decode: AVM output differs");

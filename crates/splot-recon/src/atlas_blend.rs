@@ -83,8 +83,8 @@ impl<T: IntraLaneSample> AtlasSample for T {
         if out.len() > avail {
             return Err(len_err(out.len(), avail));
         }
-        if width == src_w && step == 1 {
-            out.copy_from_slice(&source[first as usize..][..out.len()]); // splot-copy-ok: place a native row in the presentation canvas
+        if Some(width) == src_w.checked_mul(step) {
+            out.copy_from_slice(&source[(first / step) as usize..][..out.len()]); // splot-copy-ok: place a native row in the presentation canvas
             return Ok(());
         }
         splot_core::with_simd!(backend, simd => splot_core::in_scope!(simd, {
@@ -93,18 +93,29 @@ impl<T: IntraLaneSample> AtlasSample for T {
             let (mut idx, mut phase) = (first_num / wid, first_num % wid);
             if width == src_w && step == 2 {
                 let (chunks16, rest) = out.as_chunks_mut::<16>();
-                for i in 0..chunks16.len() {
-                    let s = first as usize + i * 32;
-                    let lo = load16(simd, &source[s..]);
-                    let hi = load16(simd, source.get(s + 16..).unwrap_or(&[]));
-                    T::store16(simd, simd.unzip_low_u16x16(lo, hi), &mut chunks16[i]);
+                let source = &source[first as usize..];
+                for (dst, src) in chunks16.iter_mut().zip(source.chunks(32)) {
+                    let lo = T::load16(simd, &group(src));
+                    let hi = T::load16(simd, &group(src.get(16..).unwrap_or(&[])));
+                    T::store16(simd, simd.unzip_low_u16x16(lo, hi), dst);
                 }
-                let base = first as usize + chunks16.len() * 32;
-                for (grp, dst) in rest.chunks_mut(8).enumerate() {
-                    let s = base + grp * 16;
-                    let lo = load(simd, &source[s..]);
-                    let hi = load(simd, source.get(s + 8..).unwrap_or(&[]));
+                let tail = source.get(chunks16.len() * 32..).unwrap_or_default();
+                for (dst, src) in rest.chunks_mut(8).zip(tail.chunks(16)) {
+                    let lo = T::load8(simd, &group(src));
+                    let hi = T::load8(simd, &group(src.get(8..).unwrap_or(&[])));
                     store(simd, simd.unzip_low_u16x8(lo, hi), dst);
+                }
+            } else if delta * 2 == wid && phase < delta {
+                let src = &source[idx as usize..];
+                let (full, tail) = out.as_chunks_mut::<16>();
+                for (dst, src) in full.iter_mut().zip(src.as_chunks::<8>().0) {
+                    let v = T::load8(simd, src);
+                    let (lo, hi) = (simd.zip_low_u16x8(v, v), simd.zip_high_u16x8(v, v));
+                    T::store16(simd, simd.combine_u16x8(lo, hi), dst);
+                }
+                for (dst, part) in tail.chunks_mut(8).zip(src[full.len() * 8..].chunks(4)) {
+                    let v = T::load8(simd, &group(part));
+                    store(simd, simd.zip_low_u16x8(v, v), dst);
                 }
             } else if delta <= wid {
                 let (mut offsets, mut thresh) = ([0u32; 8], [0u32; 8]);
@@ -118,30 +129,22 @@ impl<T: IntraLaneSample> AtlasSample for T {
                     }
                 }
                 let (offsets, thresh) = (u32x8::load_array(simd, offsets), u32x8::load_array(simd, thresh));
-                let shuf = |ph: u64| {
-                    let cross = u32x8::splat(simd, ph as u32).simd_ge(thresh);
-                    let (lo, hi) = simd.split_u32x8(offsets + cross.select(u32x8::splat(simd, 1), u32x8::splat(simd, 0)));
-                    (simd.narrow_u32x4(lo, hi) * 0x0202 + u16::from_ne_bytes([0, 1])).bitcast::<u8x16<_>>()
-                };
-                let write_grp = |dst: &mut [T], at: u64, mask| {
-                    let s = load(simd, &source[at as usize..]).bitcast::<u8x16<_>>();
-                    store(simd, s.swizzle_dyn_precise(mask).bitcast(), dst);
-                };
-                if frac == 0 {
-                    let mask = shuf(phase);
-                    for dst in out.chunks_mut(8) {
-                        write_grp(dst, idx, mask);
-                        idx += adv;
+                let shuf = {
+                    #[inline(always)]
+                    |ph: u64| {
+                        let cross = u32x8::splat(simd, ph as u32).simd_ge(thresh);
+                        let (lo, hi) = simd.split_u32x8(cross.select(offsets + 1, offsets));
+                        (simd.narrow_u32x4(lo, hi) * 0x0202 + u16::from_ne_bytes([0, 1])).bitcast::<u8x16<_>>()
                     }
-                } else {
-                    for dst in out.chunks_mut(8) {
-                        write_grp(dst, idx, shuf(phase));
-                        idx += adv;
-                        phase += frac;
-                        if phase >= wid {
-                            phase -= wid;
-                            idx += 1;
-                        }
+                };
+                for dst in out.chunks_mut(8) {
+                    let s = T::load8(simd, &group(&source[idx as usize..])).bitcast::<u8x16<_>>();
+                    store(simd, s.swizzle_dyn_precise(shuf(phase)).bitcast(), dst);
+                    idx += adv;
+                    phase += frac;
+                    if phase >= wid {
+                        phase -= wid;
+                        idx += 1;
                     }
                 }
             } else {
@@ -165,7 +168,7 @@ impl<T: IntraLaneSample> AtlasSample for T {
                             (sel[2 * lane], sel[2 * lane + 1]) = (byte, byte + 1);
                             lane += 1;
                         }
-                        let s = load(simd, &source[start..]).bitcast::<u8x16<_>>();
+                        let s = T::load8(simd, &group(&source[start..])).bitcast::<u8x16<_>>();
                         val |= s.swizzle_dyn_precise(u8x16::load_array(simd, sel));
                     }
                     store(simd, val.bitcast(), dst);
@@ -176,23 +179,11 @@ impl<T: IntraLaneSample> AtlasSample for T {
     }
 }
 
-fn load<S: Simd, T: IntraLaneSample>(simd: S, src: &[T]) -> u16x8<S> {
-    if let Some(full) = src.first_chunk::<8>() {
-        return T::load8(simd, full);
-    }
-    let mut padded = [T::default(); 8];
-    padded[..src.len()].copy_from_slice(src); // splot-copy-ok: pad a partial SIMD load
-    T::load8(simd, &padded)
-}
-
-fn load16<S: Simd, T: IntraLaneSample>(simd: S, src: &[T]) -> u16x16<S> {
-    if let Some(full) = src.first_chunk::<16>() {
-        return T::load16(simd, full);
-    }
-    let mut padded = [T::default(); 16];
-    let n = src.len().min(16);
-    padded[..n].copy_from_slice(&src[..n]); // splot-copy-ok: pad a partial SIMD load
-    T::load16(simd, &padded)
+#[inline(always)]
+fn group<T: IntraLaneSample, const N: usize>(src: &[T]) -> [T; N] {
+    src.first_chunk()
+        .copied()
+        .unwrap_or_else(|| crate::sample_range::zero_padded_group(src))
 }
 
 /// Center u16 samples for signed dot products and undo that offset using the weight sum.
@@ -250,6 +241,7 @@ fn blend<S: Simd, T: IntraLaneSample, A: IntraLaneSample>(
     });
 }
 
+#[inline(always)]
 fn store<S: Simd, T: IntraLaneSample>(simd: S, value: u16x8<S>, out: &mut [T]) {
     if let Some(chunk) = out.first_chunk_mut::<8>() {
         T::store8(simd, value, chunk);
@@ -314,9 +306,9 @@ mod tests {
                 .map(|i| T::try_from_u16((i * 193 + 37) & mask).unwrap())
                 .collect();
             let guard = T::try_from_u16(251).unwrap();
-            for w in [17u32, 80, 129, 160, u32::MAX] {
+            for w in [17u32, 80, 129, 160, 320, u32::MAX] {
                 for step in [1u32, 2] {
-                    for first in [0u32, 1, 7, 15, w - 9, w - 1] {
+                    for first in [0u32, 1, 2, 7, 15, w - 9, w - 1] {
                         for len in [0, 1, 7, 8, 9, 16, 17, 33] {
                             if len > (w - first).div_ceil(step) as usize {
                                 continue;

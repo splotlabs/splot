@@ -78,7 +78,11 @@ impl GopPlanner {
         {
             return 0;
         }
-        let mut span = next_key.saturating_sub(first);
+        let mut span = if self.starts_scene() {
+            1
+        } else {
+            self.next_scene(first + 1) - first
+        };
         if ended {
             span = span.min(queued as u64);
         }

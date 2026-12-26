@@ -253,7 +253,7 @@ impl SourceResidualCoder<'_> {
         let limit = Quantizer::empty_energy(dc.min(ac), dq_denom, rounding);
         let (block, _) = &mut **self.block.get_or_insert_default();
         let residual = &block.residual[..1 << (log2_w + log2_h)];
-        let [_, energy] = limited_energy(residual, f32::INFINITY);
+        let [_, energy] = limited_energy(syntax.samples.backend(), residual, f32::INFINITY);
         block.empty = energy < limit;
         #[cfg(test)]
         EMPTY_BLOCKS.with(|cell| {
