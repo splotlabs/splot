@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Squared error of a GDF row at every `GdfPixScale` (§ 7.20.5).
+//! GDF scale search and application (§ 7.20.5).
 //!
 //! A GDF sample is `Clip1(lr + Round2Signed(err * scale, shift))`, and `err`
-//! does not depend on the scale. The products saturate in `i16`, which leaves
-//! every output unchanged: a saturated correction still spans the full sample
-//! range.
+//! is independent of scale. Search saturates products in `i16`. Applying a
+//! scale (1–4) bounds errors to ±4096 first. Either limit still spans the
+//! full sample range after the shift.
 
 use fearless_simd::{Simd, SimdBase as _, SimdInt as _, i16x16, u16x16, u32x8};
 use splot_recon::ReconSample;
@@ -70,6 +70,40 @@ pub(crate) fn scale_sse_simd<T: ReconSample>(
     });
 }
 
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(crate) fn apply_scale<S: Simd, T: ReconSample>(
+    simd: S,
+    samples: &mut [T],
+    errors: &[i16],
+    scale: u8,
+    (shift, max): (u32, u16),
+) {
+    let apply = {
+        #[inline(always)]
+        |lr: u16x16<S>, err: i16x16<S>, dst: &mut [T; LANES]| {
+            let value =
+                err.max(-4096).min(4096) * i16::from(scale) + (err >> 15) + (1i16 << (shift - 1));
+            let sample = (lr.cast_signed() + (value >> shift)).max(0).min(max as i16);
+            super::motion::store16(sample.cast_unsigned(), dst);
+        }
+    };
+    let (errors, rest) = errors[..samples.len()].as_chunks();
+    let (rows, tail) = samples.as_chunks_mut();
+    for (row, err) in rows.iter_mut().zip(errors) {
+        apply(T::lanes(simd, row), i16x16::load_array_ref(simd, err), row);
+    }
+    if !tail.is_empty() {
+        let mut buf = [T::default(); LANES];
+        apply(
+            load_last16(simd, tail),
+            load_last_i16x16(simd, rest),
+            &mut buf,
+        );
+        super::store_last(tail, &buf);
+    }
+}
+
 /// Positive scales preserve the error sign. One less than half rounds
 /// negative ties away from zero.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
@@ -128,6 +162,17 @@ mod tests {
         );
         scale_sse_scalar((&lr, &err, &src), (shift, max), &mut scalar);
         assert_eq!(simd, scalar, "{max}, {len} samples");
+        for scale in 1..=4 {
+            let mut out = lr.clone();
+            super::super::encode_simd!(simd=> apply_scale(simd,&mut out,&err,scale,(shift,max)));
+            let mut sums = [0; 5];
+            scale_sse_scalar((&lr, &err, &out), (shift, max), &mut sums);
+            assert_eq!(
+                sums[usize::from(scale)],
+                0,
+                "{max}, {len} samples, scale {scale}"
+            );
+        }
     }
 
     proptest! {

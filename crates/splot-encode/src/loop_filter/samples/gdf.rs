@@ -7,7 +7,6 @@ use core::ops::Range;
 
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_decode::codec_shared::CodecSample;
-use splot_recon::math::round2_signed_i32;
 
 use super::{Frames, Stage};
 use crate::encoder_syntax::{GdfFlags, GdfGrid, frame_workspace, gdf_errors};
@@ -105,21 +104,19 @@ impl<T: CodecSample> Frames<'_, T> {
                 .map_err(coding("gdf"))?;
         if let [Some(luma), ..] = &mut workspace.planes_mut().map_err(coding("gdf"))? {
             let (samples, stride) = luma.prediction_target();
-            for (y, errors) in errors.chunks_exact(*width).enumerate() {
-                for (unit, columns) in row_pieces(core, grid, (y, height), *width)? {
-                    if on.get(unit) == Some(&0) {
-                        continue;
-                    }
-                    let row = y * stride + columns.start..y * stride + columns.end;
-                    let samples = samples.get_mut(row).ok_or(OUTSIDE)?;
-                    for (sample, &error) in samples.iter_mut().zip(&errors[columns]) {
-                        let error = i32::from(error) * (i32::from(scale_idx) + 1);
-                        let value = i32::from(sample.to_u16()) + round2_signed_i32(error, shift);
-                        *sample = T::try_from_u16(value.clamp(0, i32::from(max)) as u16)
-                            .map_err(coding("gdf"))?;
+            crate::kernels::encode_simd!(Some(backend), simd => {
+                for (y, errors) in errors.chunks_exact(*width).enumerate() {
+                    for (unit, columns) in row_pieces(core, grid, (y, height), *width)? {
+                        if on.get(unit) == Some(&0) {
+                            continue;
+                        }
+                        let row = y * stride + columns.start..y * stride + columns.end;
+                        let samples = samples.get_mut(row).ok_or(OUTSIDE)?;
+                        gdf::apply_scale(simd, samples, &errors[columns], scale_idx + 1, (shift, max));
                     }
                 }
-            }
+                Ok::<_, Error>(())
+            })?;
         }
         let frame = workspace.freeze(backend).map_err(coding("gdf"))?;
         self.keep(Stage::Restored, frame);
