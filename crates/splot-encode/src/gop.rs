@@ -683,6 +683,18 @@ impl GopPlanner {
             .map_or(self.scheduled_key, |cut| cut.min(self.scheduled_key))
     }
 
+    /// The number of frames from the next one, a key frame, to the key frame
+    /// after it.
+    pub(crate) fn key_distance(&self) -> usize {
+        let next = self.next_display;
+        let cuts = self.cuts.iter().filter(|&&cut| !self.is_flash(cut));
+        let distances = cuts.filter_map(|&cut| cut.checked_sub(next).filter(|&frames| frames > 0));
+        let frames = distances.chain([self.keyint]).min();
+        frames.map_or(usize::MAX, |frames| {
+            usize::try_from(frames).unwrap_or(usize::MAX)
+        })
+    }
+
     /// The number of frames the next [`Self::plan`] takes from `queued` input
     /// frames: [`Self::next_span`], but a mini-GOP that a key frame or the end
     /// of the input cuts short takes the largest power of two, so that each of

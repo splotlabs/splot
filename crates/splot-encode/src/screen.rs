@@ -563,17 +563,21 @@ const DRAWN_COLOURS: usize = 8;
 const DRAWN_RANGE_8BIT: u16 = 48;
 /// A luma range at most this (in 8-bit steps) is flat.
 const FLAT_RANGE_8BIT: u16 = 8;
-/// The share of drawn blocks among the blocks that are not flat, in 1/64,
-/// that marks screen content: measured at least 5.4/64 on 34 screen clips and
-/// screenshots, at most 2.4/64 on 86 camera, animation and game clips.
-const SCREEN_SHARE_64: usize = 4;
+/// The share of drawn blocks among the blocks that are not flat, in 1/64, from
+/// which a frame is screen content and below which it is natural: measured at
+/// least 5.4/64 on 34 screen clips and screenshots, at most 2.4/64 on 86
+/// camera, animation and game clips.
+const SCREEN_SHARES_64: (usize, usize) = (4, 3);
+/// Screen content draws at least one block of this many: a title on black
+/// draws fewer.
+const DRAWN_AREA: usize = 32;
+/// Natural content has at least one block of this many that is not flat.
+const TEXTURED_AREA: usize = 8;
 
 /// Whether `frame` looks like screen content by the luma of its whole 8x8
-/// blocks.
-pub(crate) fn is_screen_content(frame: &SourceFrame) -> bool {
-    let Some(luma) = frame.plane_sizes().first() else {
-        return false;
-    };
+/// blocks; `None` when it shows too little of either kind.
+pub(crate) fn is_screen_content(frame: &SourceFrame) -> Option<bool> {
+    let luma = frame.plane_sizes().first()?;
     let scale = frame.bit_depth().max_sample().count_ones() - 8;
     match frame.planes() {
         SourcePlanes::Eight([(samples, _), ..]) => looks_drawn(samples, *luma, scale),
@@ -582,7 +586,7 @@ pub(crate) fn is_screen_content(frame: &SourceFrame) -> bool {
 }
 
 /// [`is_screen_content`] of luma `samples` of `8 + scale` bits.
-fn looks_drawn<T: ReconSample>(samples: &[T], size: PlaneSize, scale: u32) -> bool {
+fn looks_drawn<T: ReconSample>(samples: &[T], size: PlaneSize, scale: u32) -> Option<bool> {
     let (width, height) = (size.width(), size.height());
     let mut block = [T::default(); BLOCK * BLOCK];
     let (mut textured, mut drawn) = (0usize, 0usize);
@@ -602,7 +606,13 @@ fn looks_drawn<T: ReconSample>(samples: &[T], size: PlaneSize, scale: u32) -> bo
             }
         }
     }
-    textured > 0 && drawn * 64 >= textured * SCREEN_SHARE_64
+    let blocks = (width / BLOCK) * (height / BLOCK);
+    let (screen, natural) = SCREEN_SHARES_64;
+    if drawn * DRAWN_AREA >= blocks && drawn * 64 >= textured * screen {
+        Some(blocks > 0)
+    } else {
+        (textured * TEXTURED_AREA >= blocks && drawn * 64 < textured * natural).then_some(false)
+    }
 }
 
 /// The complexity and the least complexity
@@ -653,33 +663,64 @@ mod tests {
         SourceFrame::new(&config, 0, [y, chroma(), chroma()]).unwrap()
     }
 
+    fn text(x: usize, y: usize) -> u16 {
+        if (x * 7 + y * 3) % 11 < 3 { 20 } else { 230 }
+    }
+
+    fn noise(x: usize, y: usize) -> u16 {
+        ((x * 37 + y * 91 + x * y * 13) % 97) as u16 + 60
+    }
+
+    /// The frames have 32 blocks: the area of each content is a number of them.
     #[test]
-    fn text_on_a_flat_page_is_screen_content() {
-        for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
-            let scale = bit_depth.max_sample() / 255;
-            let text = frame(bit_depth, |x, y| {
-                if (x * 7 + y * 3) % 11 < 3 {
-                    20 * scale
-                } else {
-                    230 * scale
+    fn a_frame_shows_its_content_from_the_least_area_on() {
+        let split =
+            |blocks: usize, first: fn(usize, usize) -> u16, rest: fn(usize, usize) -> u16| {
+                move |x: usize, y: usize| {
+                    if y / 8 * 8 + x / 8 < blocks {
+                        first(x, y)
+                    } else {
+                        rest(x, y)
+                    }
                 }
-            });
-            assert!(is_screen_content(&text), "{bit_depth:?}");
+            };
+        let blank = |_, _| 16;
+        let stretched = |x, y| ((x + 3 * y) % 7) as u16 * 2 + 100;
+        for (name, luma, expected) in [
+            ("a page", split(32, text, blank), Some(true)),
+            ("text on black", split(1, text, blank), Some(true)),
+            ("text in a picture", split(2, text, noise), Some(true)),
+            ("less text in a picture", split(1, text, noise), Some(false)),
+            ("camera", split(32, noise, blank), Some(false)),
+            ("camera on black", split(4, noise, blank), Some(false)),
+            ("less camera on black", split(3, noise, blank), None),
+            (
+                "steps of few colours",
+                split(32, stretched, blank),
+                Some(false),
+            ),
+            ("blank", split(0, text, blank), None),
+        ] {
+            for (bit_depth, scale) in [(BitDepth::Eight, 1), (BitDepth::Ten, 4)] {
+                let frame = frame(bit_depth, |x, y| luma(x, y) * scale);
+                assert_eq!(is_screen_content(&frame), expected, "{name} {bit_depth:?}");
+            }
         }
     }
 
+    /// The letters of a title cover less than the least area.
     #[test]
-    fn camera_texture_and_flat_frames_are_not() {
-        let noise = frame(BitDepth::Eight, |x, y| {
-            ((x * 37 + y * 91 + x * y * 13) % 97) as u16 + 60
-        });
-        assert!(!is_screen_content(&noise));
-        assert!(!is_screen_content(&frame(BitDepth::Ten, |_, _| 512)));
-        for (bit_depth, scale) in [(BitDepth::Eight, 1), (BitDepth::Ten, 4)] {
-            let stretched = frame(bit_depth, |x, y| {
-                (((x + 3 * y) % 7) as u16 * 2 + 100) * scale
+    fn a_title_on_black_shows_no_content() {
+        let config = Config::new(128, 128);
+        let letters = |x: usize, y: usize| (56..64).contains(&y) && (32..80).contains(&x);
+        for (rows, expected) in [(1, None), (2, Some(true))] {
+            let luma = (0..128 * 128).map(|i| match (i % 128, i / 128) {
+                (x, y) if letters(x, y) || rows == 2 && letters(x, y.wrapping_sub(8)) => text(x, y),
+                _ => 16,
             });
-            assert!(!is_screen_content(&stretched), "{bit_depth:?}");
+            let planes = [luma.collect(), vec![128; 64 * 64], vec![128; 64 * 64]];
+            let frame = SourceFrame::new(&config, 0, planes).unwrap();
+            assert_eq!(is_screen_content(&frame), expected, "{rows} rows");
         }
     }
 
@@ -727,9 +768,7 @@ mod tests {
     fn the_encoder_enables_fsc_for_screen_content() {
         let lossy = RateControlMode::ConstantQp { qp: 120 };
         let lossless = RateControlMode::ConstantQp { qp: 0 };
-        let text = frame(BitDepth::Ten, |x, y| {
-            if (x * 7 + y * 3) % 11 < 3 { 80 } else { 920 }
-        });
+        let text = frame(BitDepth::Ten, |x, y| 4 * text(x, y));
         let seq = encoded_sequence(text.clone(), lossy, &[]);
         assert!(seq.transform_quant_entropy.enable_fsc);
         assert_eq!(seq.inter.seq_max_bvp_drl_bits_minus_1, 2);
@@ -742,9 +781,7 @@ mod tests {
         let seq = encoded_sequence(text, lossless, &[]);
         assert!(seq.transform_quant_entropy.enable_fsc);
         assert_eq!(seq.inter.seq_max_bvp_drl_bits_minus_1, 2);
-        let noise = frame(BitDepth::Eight, |x, y| {
-            ((x * 37 + y * 91 + x * y * 13) % 97) as u16 + 60
-        });
+        let noise = frame(BitDepth::Eight, noise);
         let seq = encoded_sequence(noise.clone(), lossy, &[]);
         assert!(!seq.transform_quant_entropy.enable_fsc);
         assert_eq!(seq.inter.seq_max_bvp_drl_bits_minus_1, 0);
@@ -760,14 +797,10 @@ mod tests {
     #[test]
     fn p0_screen_detection_clears_extended_sdp() {
         let lossy = RateControlMode::ConstantQp { qp: 120 };
-        let text = frame(BitDepth::Eight, |x, y| {
-            if (x * 7 + y * 3) % 11 < 3 { 20 } else { 230 }
-        });
+        let text = frame(BitDepth::Eight, text);
         let seq = encoded_sequence_at(text, 0, lossy, &[]);
         assert!(!seq.partition.enable_extended_sdp);
-        let noise = frame(BitDepth::Eight, |x, y| {
-            ((x * 37 + y * 91 + x * y * 13) % 97) as u16 + 60
-        });
+        let noise = frame(BitDepth::Eight, noise);
         let seq = encoded_sequence_at(noise, 0, lossy, &[]);
         assert!(seq.partition.enable_extended_sdp);
     }

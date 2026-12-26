@@ -294,9 +294,10 @@ pub struct Encoder {
     planner: GopPlanner,
     lookahead: Lookahead,
     row: RowSettings,
-    /// The setup of the screen-content row, until the first frame of the
-    /// sequence selects one of the two rows.
-    screen: Option<Box<RowSetup>>,
+    /// The preset rows of natural and of screen content.
+    presets: [PresetParams; 2],
+    /// The setup of the row that the sequence does not use, with `screen_detect`.
+    other: Option<Box<RowSetup>>,
     /// The planned frames of the current lookahead window.
     window: Vec<FramePlanInfo>,
     /// The [`tpl::BlockImportance::frames`] of the planned frames.
@@ -397,7 +398,7 @@ impl Encoder {
         )?;
         let rate_control = (rate_control, custom_rate_control);
         Ok(Self::with_rows(
-            config,
+            (config, *presets),
             resized,
             rows,
             rate_control,
@@ -412,7 +413,7 @@ impl Encoder {
         wrap: impl Fn(Box<dyn FrameCoder + Send>) -> Box<dyn FrameCoder + Send>,
     ) -> Self {
         self.coder = wrap(self.coder);
-        self.screen = self.screen.map(|mut row| {
+        self.other = self.other.map(|mut row| {
             row.coder = wrap(row.coder);
             row
         });
@@ -445,7 +446,7 @@ impl Encoder {
         )?;
         let rate_control = (rate_control, false);
         Ok(Self::with_rows(
-            config,
+            (config, [params; 2]),
             resized,
             (row, None),
             rate_control,
@@ -455,9 +456,9 @@ impl Encoder {
 
     #[cold]
     fn with_rows(
-        config: Config,
+        (config, presets): (Config, [PresetParams; 2]),
         resized: Option<Config>,
-        (row, screen): (RowSetup, Option<Box<RowSetup>>),
+        (row, other): (RowSetup, Option<Box<RowSetup>>),
         (rate_control, custom_rate_control): (Box<dyn RateController + Send>, bool),
         (cancel, progress): (CancelToken, Progress),
     ) -> Self {
@@ -472,7 +473,8 @@ impl Encoder {
             planner: row.planner,
             lookahead: row.lookahead,
             row: row.settings,
-            screen,
+            presets,
+            other,
             window: Vec::new(),
             block_importance: BTreeMap::new(),
             global_models: BTreeMap::new(),
@@ -508,6 +510,16 @@ impl Encoder {
         } = row;
     }
 
+    /// Changes the row of a sequence without frames.
+    fn swap_rows(&mut self) {
+        if let Some(other) = &mut self.other {
+            core::mem::swap(&mut self.coder, &mut other.coder);
+            core::mem::swap(&mut self.planner, &mut other.planner);
+            core::mem::swap(&mut self.lookahead, &mut other.lookahead);
+            core::mem::swap(&mut self.row, &mut other.settings);
+        }
+    }
+
     /// Returns the configuration.
     #[must_use]
     pub fn config(&self) -> &Config {
@@ -528,9 +540,8 @@ impl Encoder {
         self.progress.clone()
     }
 
-    /// The delay and the order of the packets. [`Self::reconfigure`] can
-    /// change them. The first frame of a sequence can decrease them: until
-    /// then they are the highest values for natural and screen content.
+    /// The delay and the order of the packets, which [`Self::reconfigure`] can
+    /// change: the highest values for natural and screen content.
     #[must_use]
     pub fn packet_delay(&self) -> PacketDelay {
         let delay = |planner: &GopPlanner, row: &RowSettings| PacketDelay {
@@ -538,12 +549,12 @@ impl Encoder {
                 + row.sections.delay(self.config.keyint.get().into()),
             reorder: planner.reorder_depth(),
         };
-        let natural = delay(&self.planner, &self.row);
-        self.screen.as_ref().map_or(natural, |row| {
-            let screen = delay(&row.planner, &row.settings);
+        let active = delay(&self.planner, &self.row);
+        self.other.as_ref().map_or(active, |row| {
+            let other = delay(&row.planner, &row.settings);
             PacketDelay {
-                frames: natural.frames.max(screen.frames),
-                reorder: natural.reorder.max(screen.reorder),
+                frames: active.frames.max(other.frames),
+                reorder: active.reorder.max(other.reorder),
             }
         })
     }
@@ -620,13 +631,25 @@ impl Encoder {
             } else {
                 (frame, None)
             };
-        let display_index = self.planner.next_display() + self.pending.len() as u64;
-        if display_index == self.seq_display_base
-            && let Some(screen) = self.screen.take()
-            && crate::screen::is_screen_content(&frame)
+        if self.planner.next_display() + self.pending.len() as u64 == self.seq_display_base
+            && self.shows_other_content(core::iter::once(&frame))
         {
-            self.use_row(*screen);
+            self.swap_rows();
         }
+        self.queue(Arc::new(frame), original)
+    }
+
+    /// Whether the first of `frames` that shows its content shows the one of the
+    /// other preset row.
+    fn shows_other_content<'a>(&self, mut frames: impl Iterator<Item = &'a SourceFrame>) -> bool {
+        self.other.is_some()
+            && frames.find_map(crate::screen::is_screen_content) == Some(!self.lookahead.is_screen)
+    }
+
+    /// Analyses `frame`, the next input frame, and queues it with its pre-denoise
+    /// `original`.
+    fn queue(&mut self, frame: Arc<SourceFrame>, original: Option<SourceFrame>) -> Result<()> {
+        let display_index = self.planner.next_display() + self.pending.len() as u64;
         match self.lookahead.push(&frame, display_index) {
             Some(Jump::Cut(cut)) => self.planner.force_key(cut),
             Some(Jump::Flash(flash)) => self.planner.add_flash(flash),
@@ -657,7 +680,7 @@ impl Encoder {
         if let Some(original) = original {
             self.pending_originals.push_back(original);
         }
-        self.pending.push_back(Arc::new(frame));
+        self.pending.push_back(frame);
         self.cancel.check()
     }
 
@@ -720,64 +743,106 @@ impl Encoder {
         };
         let resized = config.resized();
         let coded = resized.as_ref().unwrap_or(&config);
-        let has_frames = self.planner.next_display() > self.seq_display_base
-            || !self.pending.is_empty()
-            || self.coding.is_some()
-            || !self.ready.is_empty();
-        let next_seq_id = if has_frames {
-            (self.seq_header_id + 1) % (splot_core::headers::sequence::MAX_SEQ_NUM as u8)
-        } else {
-            self.seq_header_id
-        };
-        let (mut row, mut screen) = row_setups(
+        let seq_header_id = self.next_seq_header_id();
+        let rows = row_setups(
             (&config, coded),
             &presets,
-            next_seq_id,
+            seq_header_id,
             self.custom_rate_control,
             &(self.cancel.clone(), self.progress.clone()),
         )?;
         let buffer = DecoderBuffer::new(&config);
 
-        let mut flushed = Vec::new();
-        if has_frames {
-            self.state = State::Flushed;
-            while let Some(packet) = self.receive_packet()? {
-                flushed.push(packet);
-            }
-            self.state = State::Accepting;
-        }
-        let next_frame = self.planner.next_frame();
-        let next_display = self.planner.next_display();
-        for setup in core::iter::once(&mut row).chain(screen.as_deref_mut()) {
-            setup.planner = setup.planner.clone().with_start(next_frame, next_display);
-            setup.coder.set_sequence_start(next_frame, next_display);
-        }
-
+        let flushed = self.finish_sequence()?;
         self.config = config;
         self.resized = resized;
-        self.use_row(row);
-        self.screen = screen;
+        self.presets = presets;
         if let Some(rate_control) = new_rate_control {
             self.rate_control = rate_control;
         }
-        self.pending.clear();
-        self.pending_originals.clear();
+        self.last_qindex = None;
+        self.buffer = buffer;
+        self.start_sequence(seq_header_id, rows);
+        Ok(flushed)
+    }
+
+    /// The `seq_header_id` of a sequence from the next frame on.
+    fn next_seq_header_id(&self) -> u8 {
+        let has_frames = self.planner.next_display() > self.seq_display_base
+            || !self.pending.is_empty()
+            || self.coding.is_some()
+            || !self.ready.is_empty();
+        if has_frames {
+            (self.seq_header_id + 1) % (splot_core::headers::sequence::MAX_SEQ_NUM as u8)
+        } else {
+            self.seq_header_id
+        }
+    }
+
+    /// Codes all queued frames as the end of the active sequence.
+    fn finish_sequence(&mut self) -> Result<Vec<Packet>> {
+        let state = core::mem::replace(&mut self.state, State::Flushed);
+        let mut packets = Vec::new();
+        while let Some(packet) = self.receive_packet()? {
+            packets.push(packet);
+        }
+        self.state = state;
+        Ok(packets)
+    }
+
+    /// Starts a coded video sequence of `rows` at the next frame, after
+    /// [`Self::finish_sequence`].
+    fn start_sequence(&mut self, seq_header_id: u8, rows: (RowSetup, Option<Box<RowSetup>>)) {
+        let (mut row, mut other) = rows;
+        let next_frame = self.planner.next_frame();
+        let next_display = self.planner.next_display();
+        for setup in core::iter::once(&mut row).chain(other.as_deref_mut()) {
+            setup.planner = setup.planner.clone().with_start(next_frame, next_display);
+            setup.coder.set_sequence_start(next_frame, next_display);
+        }
+        self.use_row(row);
+        self.other = other;
         self.last_coded = None;
         self.last_coded_original = None;
         self.window.clear();
         self.block_importance.clear();
         self.global_models.clear();
         self.global_pairs.clear();
-        self.last_qindex = None;
-        self.buffer = buffer;
-        self.coding = None;
-        self.tu_data.clear();
-        self.tu_stats.clear();
-        self.pending_outputs.clear();
-        self.ready.clear();
-        self.seq_header_id = next_seq_id;
+        self.seq_header_id = seq_header_id;
         self.seq_display_base = next_display;
-        Ok(flushed)
+    }
+
+    /// Starts a new coded video sequence of the other preset row at the next
+    /// frame, a closed-loop key frame, when the frames up to the next key frame
+    /// show its content; `false` when the row stays.
+    fn change_row(&mut self) -> Result<bool> {
+        let frames = self.planner.key_distance().min(self.row.lookahead_frames);
+        let frames = self.pending.iter().take(frames).map(Arc::as_ref);
+        if !self.shows_other_content(frames) {
+            return Ok(false);
+        }
+        let to_screen = !self.lookahead.is_screen;
+        let queued = core::mem::take(&mut self.pending);
+        let mut originals = core::mem::take(&mut self.pending_originals).into_iter();
+        let seq_header_id = self.next_seq_header_id();
+        let packets = self.finish_sequence()?;
+        let coded = self.resized.as_ref().unwrap_or(&self.config);
+        let rows = row_setups(
+            (&self.config, coded),
+            &self.presets,
+            seq_header_id,
+            self.custom_rate_control,
+            &(self.cancel.clone(), self.progress.clone()),
+        )?;
+        self.start_sequence(seq_header_id, rows);
+        if to_screen {
+            self.swap_rows();
+        }
+        self.ready.extend(packets);
+        for frame in queued {
+            self.queue(frame, originals.next())?;
+        }
+        Ok(true)
     }
 
     /// Returns the next temporal unit. A mini-GOP starts once at least
@@ -838,6 +903,9 @@ impl Encoder {
             } else {
                 self.planner.set_window(self.row.lookahead_frames);
                 let key = self.planner.next_key() == self.planner.next_display();
+                if key && self.change_row()? {
+                    continue;
+                }
                 let full = key && self.row.sections.is_full();
                 let len = (!full).then(|| self.planner.next_len(queued, ended));
                 let Some(len) = len.flatten() else {

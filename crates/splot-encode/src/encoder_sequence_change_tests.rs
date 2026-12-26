@@ -705,3 +705,116 @@ fn avm_decodes_sequence_change_segments() {
         assert_same_samples(&splot_decoded, &want_all, &format!("{name} splot-decode"));
     }
 }
+
+/// A frame of the content `scene`: `n`atural texture and `s`creen text that
+/// both pan, a `t`itle on black, or black.
+fn content_frame(cfg: &Config, scene: char, pts: u64) -> SourceFrame {
+    let (width, height) = (cfg.width as usize, cfg.height as usize);
+    let title = |x: usize, y: usize| (x / 8, y / 8) == (4, 4);
+    let text = |x: usize, y: usize| 20 + 210 * u16::from((x * 7 + y * 3) % 11 < 3);
+    let luma = (0..width * height).map(|i| {
+        let (x, y) = (i % width, i / width);
+        let pan = x + 2 * pts as usize;
+        match scene {
+            'n' => 60 + ((pan * 37 + y * 91 + pan * y * 13) % 97) as u16,
+            's' => text(pan, y),
+            't' if title(x, y) => text(x, y),
+            _ => 16,
+        }
+    });
+    let chroma = || vec![128; width * height / 4];
+    SourceFrame::new(cfg, pts, [luma.collect(), chroma(), chroma()]).unwrap()
+}
+
+/// The first display index and the `seq_header_id` of a coded video sequence,
+/// and `enable_fsc`, which only the screen row has.
+type Sequence = (u64, u8, bool);
+
+fn sequences(packets: &[Packet]) -> Vec<Sequence> {
+    let mut found: Vec<Sequence> = Vec::new();
+    for packet in packets {
+        let parsed = parse_annex_b_obus_partial(&packet.data);
+        let headers = parsed.obus.iter();
+        for obu in headers.filter(|obu| obu.header.obu_type == ObuType::SequenceHeader) {
+            let mut reader = BitReader::new(obu.payload, ByteOffset::new(0));
+            let seq = parse_sequence_header(&mut reader).unwrap();
+            let id = seq.general.seq_header_id.get();
+            if found.last().is_none_or(|&(_, last, _)| last != id) {
+                let fsc = seq.transform_quant_entropy.enable_fsc;
+                found.push((packet.display_index, id, fsc));
+            }
+        }
+    }
+    found
+}
+
+/// Each closed-loop key frame selects the preset row of its content, and a
+/// change of the row starts a coded video sequence. A frame that shows too
+/// little, black or a title, leaves the choice to the frames after it and then to
+/// the sequence before it.
+#[test]
+fn a_key_frame_with_other_content_starts_a_sequence() {
+    let crf = RateControlMode::Crf { crf: 40 };
+    let vbr = RateControlMode::Vbr { bitrate_kbps: 200 };
+    let cbr = RateControlMode::Cbr {
+        bitrate_kbps: 200,
+        buffer_ms: 1000,
+        initial_ms: 500,
+    };
+    let cases: [(&str, &[Sequence]); 6] = [
+        ("b17 s12", &[(0, 0, false), (17, 1, true)]),
+        ("b3 s12", &[(0, 0, true)]),
+        ("t20 n12", &[(0, 0, false)]),
+        (
+            "n17 s17 n12",
+            &[(0, 0, false), (17, 1, true), (34, 2, false)],
+        ),
+        ("s17 b17 s9", &[(0, 0, true)]),
+        ("s17 t17 n9", &[(0, 0, true), (34, 1, false)]),
+    ];
+    for (script, expected) in cases {
+        let scenes: String = script
+            .split(' ')
+            .flat_map(|part| {
+                let (scene, count) = part.split_at(1);
+                core::iter::repeat_n(scene, count.parse().unwrap())
+            })
+            .collect();
+        for (preset, rate_control) in [(10, crf), (10, vbr), (10, cbr), (8, crf)] {
+            let mut cfg = Config::new(64, 64);
+            cfg.preset = Preset::new(preset).unwrap();
+            cfg.preset_overrides = vec![("bitrate_mini_gop_size".to_owned(), "8".to_owned())];
+            cfg.rate_control = rate_control;
+            let stream = |cfg: &Config, chunk: usize| {
+                let mut encoder = Encoder::new(cfg.clone()).unwrap();
+                let mut packets = Vec::new();
+                for (pts, scene) in scenes.chars().enumerate() {
+                    encoder
+                        .send_frame(content_frame(cfg, scene, pts as u64))
+                        .unwrap();
+                    while (pts + 1).is_multiple_of(chunk)
+                        && let Some(packet) = encoder.receive_packet().unwrap()
+                    {
+                        packets.push(packet);
+                    }
+                }
+                encoder.flush().unwrap();
+                while let Some(packet) = encoder.receive_packet().unwrap() {
+                    packets.push(packet);
+                }
+                packets
+            };
+            let context = format!("{script} preset {preset} {rate_control:?}");
+            let packets = stream(&cfg, 1);
+            assert_eq!(sequences(&packets), expected, "{context}");
+            let annexb: Vec<u8> = packets.iter().flat_map(|p| p.data.clone()).collect();
+            assert_eq!(decode(&annexb).len(), scenes.len() * 64 * 64 * 3 / 2);
+            assert!(stream(&cfg, 100) == packets, "{context}: bulk input");
+            for (threads, sections) in [(4, 1), (3, 4)] {
+                cfg.threads = ThreadCount::from(threads);
+                cfg.sections = NonZeroU32::new(sections).unwrap();
+                assert!(stream(&cfg, 1) == packets, "{context}: {threads} threads");
+            }
+        }
+    }
+}
