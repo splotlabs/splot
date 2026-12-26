@@ -185,9 +185,14 @@ impl<T: CodecSample> Frames<'_, T> {
                             source: &source_row[span.clone()],
                             filtered: &filtered_row[span],
                         };
-                        stats[base + col].add(samples, quant_step, band_shift);
+                        stats[base + col].add(self.backend, samples, quant_step, band_shift);
                         if wide && candidate == 0 {
-                            bands[plane * grid.cols + col].add(samples, quant_step, band_shift - 3);
+                            bands[plane * grid.cols + col].add(
+                                self.backend,
+                                samples,
+                                quant_step,
+                                band_shift - 3,
+                            );
                         }
                     }
                 }

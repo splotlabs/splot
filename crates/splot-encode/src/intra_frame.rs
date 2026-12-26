@@ -1895,7 +1895,12 @@ impl SourceResidualCoder<'_> {
                 }
                 let out = &mut secondary[..coeffs.len()];
                 kernels()
-                    .forward_ist(&secondary_transform_layout(&params)?, coeffs, out)
+                    .forward_ist(
+                        syntax.samples.backend(),
+                        &secondary_transform_layout(&params)?,
+                        coeffs,
+                        out,
+                    )
                     .map_err(kernel)?;
                 coeffs = out;
             }
@@ -2108,10 +2113,11 @@ impl SourceResidualCoder<'_> {
         let dst = &mut levels[..len];
         let (rows, _) = &mut self.rates;
         self.rdoq_rate = None;
+        let backend = syntax.samples.backend();
         let span = if use_rdoq {
             let mut rates = CdfCoeffRates::new(syntax, tx, rows);
             rdoq(
-                kernels(),
+                (kernels(), backend),
                 &block,
                 coeffs,
                 &mut rates,
@@ -2125,7 +2131,7 @@ impl SourceResidualCoder<'_> {
             })
         } else {
             let quantizer = block.quantizer(rounding_q8).map_err(kernel)?;
-            kernels().quantize_levels(&quantizer, coeffs, dst)
+            kernels().quantize_levels(backend, &quantizer, coeffs, dst)
         }
         .map_err(kernel)?;
         if span >= ParityHiding::MIN_AC as usize && parity.is_some() {

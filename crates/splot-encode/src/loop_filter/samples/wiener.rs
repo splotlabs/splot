@@ -252,7 +252,7 @@ impl<T: CodecSample> Frames<'_, T> {
             mi_rows: info.storage_luma_size().height().div_ceil(4),
             cfl_ds_filter_index: self.seq.intra.cfl_ds_filter_index,
         };
-        let backend = crate::simd_backend().ok_or(Error::Unsupported {
+        let backend = self.backend.ok_or(Error::Unsupported {
             what: "SIMD backend",
         })?;
         let samples = wiener_ns_chroma_luma_window_with(backend, &window, &luma_rows, scratch)

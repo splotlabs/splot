@@ -38,13 +38,14 @@ pub(crate) fn scale_sse_scalar<T: ReconSample>(
 /// Adds squared errors for off and scales 1–4 over the shortest input row,
 /// with `shift = 12 - BitDepth` and `lr` and `src` at most `max`.
 pub(crate) fn scale_sse_simd<T: ReconSample>(
+    backend: Option<splot_core::simd::SimdBackend>,
     (lr, err, src): (&[T], &[i16], &[T]),
     (shift, max): (u32, u16),
     sums: &mut [u64; 5],
 ) {
     let len = lr.len().min(err.len()).min(src.len());
     let (lr, err, src) = (&lr[..len], &err[..len], &src[..len]);
-    super::encode_simd!(simd => {
+    super::encode_simd!(backend, simd => {
         let batches = lr.chunks(SSE_BATCH).zip(err.chunks(SSE_BATCH)).zip(src.chunks(SSE_BATCH));
         for ((lr, err), src) in batches {
             let mut acc = [u32x8::splat(simd, 0); 5];
@@ -119,7 +120,12 @@ mod tests {
             .map(|&e| (e as i16).wrapping_sub((1i32 << (error_bits - 1)) as i16))
             .collect();
         let (mut simd, mut scalar) = ([3u64; 5], [3u64; 5]);
-        scale_sse_simd((&lr, &err, &src), (shift, max), &mut simd);
+        scale_sse_simd(
+            crate::simd_backend(),
+            (&lr, &err, &src),
+            (shift, max),
+            &mut simd,
+        );
         scale_sse_scalar((&lr, &err, &src), (shift, max), &mut scalar);
         assert_eq!(simd, scalar, "{max}, {len} samples");
     }
@@ -150,7 +156,7 @@ mod tests {
             for (lr, src) in [(max / 2, 0), (0, max), (max, 0)] {
                 let rows = (&sample(lr)[..], &[error; LANES][..], &sample(src)[..]);
                 let (mut simd, mut scalar) = ([0; 5], [0; 5]);
-                scale_sse_simd(rows, (shift, max), &mut simd);
+                scale_sse_simd(crate::simd_backend(), rows, (shift, max), &mut simd);
                 scale_sse_scalar(rows, (shift, max), &mut scalar);
                 assert_eq!(simd, scalar, "shift={shift}, error={error}");
             }
@@ -167,7 +173,12 @@ mod tests {
         let len = SSE_BATCH + 17;
         let mut sums = [7; 5];
         let (lr, err, src) = (vec![1023u16; len], vec![i16::MAX; len], vec![0; len]);
-        scale_sse_simd((&lr, &err, &src), (2, 1023), &mut sums);
+        scale_sse_simd(
+            crate::simd_backend(),
+            (&lr, &err, &src),
+            (2, 1023),
+            &mut sums,
+        );
         assert_eq!(sums, [7 + len as u64 * 1023u64.pow(2); 5]);
     }
 
@@ -176,11 +187,21 @@ mod tests {
     fn scales_round_and_clip_like_the_decoder() {
         for (error, sample) in [(3, 129u64), (-3, 127), (2, 129), (-2, 127), (1, 128)] {
             let mut sums = [0; 5];
-            scale_sse_simd((&[128u8], &[error], &[0]), (4, 255), &mut sums);
+            scale_sse_simd(
+                crate::simd_backend(),
+                (&[128u8], &[error], &[0]),
+                (4, 255),
+                &mut sums,
+            );
             assert_eq!(sums[4], sample.pow(2));
         }
         let mut sums = [0; 5];
-        scale_sse_simd((&[250u8; 9], &[40; 9], &[255; 9]), (4, 255), &mut sums);
+        scale_sse_simd(
+            crate::simd_backend(),
+            (&[250u8; 9], &[40; 9], &[255; 9]),
+            (4, 255),
+            &mut sums,
+        );
         assert_eq!(sums, [9 * 25, 9 * 4, 0, 0, 0]);
     }
 }

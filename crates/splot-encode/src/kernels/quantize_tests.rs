@@ -69,7 +69,15 @@ fn coefficients() -> impl Strategy<Value = Vec<i32>> {
 fn run(k: &impl EncoderKernels, q: &Quantizer, coeffs: &[i32]) -> (Vec<i32>, Vec<i32>, usize) {
     let mut levels = vec![0; coeffs.len()];
     let mut dequant = vec![0; coeffs.len()];
-    let nonzero = k.quantize(q, coeffs, &mut levels, &mut dequant).unwrap();
+    let nonzero = k
+        .quantize(
+            crate::test_simd_backend(),
+            q,
+            coeffs,
+            &mut levels,
+            &mut dequant,
+        )
+        .unwrap();
     (levels, dequant, nonzero)
 }
 
@@ -80,7 +88,13 @@ fn run_error(
 ) -> (Vec<i32>, Vec<i32>, (usize, u64)) {
     let (mut levels, mut dequant) = (vec![0; coeffs.len()], vec![0; coeffs.len()]);
     let found = k
-        .quantize_error(q, coeffs, &mut levels, &mut dequant)
+        .quantize_error(
+            crate::test_simd_backend(),
+            q,
+            coeffs,
+            &mut levels,
+            &mut dequant,
+        )
         .unwrap();
     (levels, dequant, found)
 }
@@ -177,7 +191,13 @@ fn rejects_invalid_parameters() {
     let q = Quantizer::new(64, 64, 1, BitDepth::Eight, 64).unwrap();
     assert!(
         SimdKernels
-            .quantize(&q, &[0; 16], &mut [0; 15], &mut [0; 16])
+            .quantize(
+                crate::test_simd_backend(),
+                &q,
+                &[0; 16],
+                &mut [0; 15],
+                &mut [0; 16]
+            )
             .is_err()
     );
 }
@@ -262,10 +282,20 @@ fn weight_table_can_end_inside_a_vector() {
     let mut simd_levels = vec![0; coefficients.len()];
     let mut scalar_levels = vec![0; coefficients.len()];
     let simd_nz = SimdKernels
-        .quantize_levels(&quantizer, &coefficients, &mut simd_levels)
+        .quantize_levels(
+            crate::test_simd_backend(),
+            &quantizer,
+            &coefficients,
+            &mut simd_levels,
+        )
         .unwrap();
     let scalar_nz = ScalarKernels
-        .quantize_levels(&quantizer, &coefficients, &mut scalar_levels)
+        .quantize_levels(
+            crate::test_simd_backend(),
+            &quantizer,
+            &coefficients,
+            &mut scalar_levels,
+        )
         .unwrap();
     assert_eq!((simd_nz, simd_levels), (scalar_nz, scalar_levels));
 }
@@ -315,10 +345,15 @@ fn simd_matches_scalar_at_every_tail_length() {
                     let mut simd_levels = vec![0; len];
                     let mut scalar_levels = vec![0; len];
                     let simd_nz = SimdKernels
-                        .quantize_levels(&q, &coeffs, &mut simd_levels)
+                        .quantize_levels(crate::test_simd_backend(), &q, &coeffs, &mut simd_levels)
                         .unwrap();
                     let scalar_nz = ScalarKernels
-                        .quantize_levels(&q, &coeffs, &mut scalar_levels)
+                        .quantize_levels(
+                            crate::test_simd_backend(),
+                            &q,
+                            &coeffs,
+                            &mut scalar_levels,
+                        )
                         .unwrap();
                     assert_eq!(
                         (simd_levels.clone(), simd_nz),

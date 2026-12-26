@@ -28,6 +28,7 @@ use crate::encoder_syntax::{
     CoeffLevels, MAX_GOLOMB_PREFIX_BITS, MAX_QUANT_MAGNITUDE, ParityHiding, TxType, type_scan,
 };
 use splot_core::coefficient::{COEFF_BASE_RANGE, LF_NUM_BASE_LEVELS, NUM_BASE_LEVELS};
+use splot_core::simd::SimdBackend;
 use splot_recon::{BitDepth, TransformClass, dequant_coefficient, qm_weighted_quantizer};
 
 use crate::rd::Bits;
@@ -213,7 +214,7 @@ impl CoeffRates for ApproxCoeffRates {
 /// `4..=32`, [`KernelError::BufferLength`] for a buffer that does not hold the
 /// block, and [`KernelError::InvalidQuantizer`] for an invalid step.
 pub(crate) fn rdoq<K: EncoderKernels, R: CoeffRates + ?Sized>(
-    kernels: &K,
+    kernels: (&K, SimdBackend),
     block: &RdoqBlock<'_>,
     coeffs: &[i32],
     rates: &mut R,
@@ -273,7 +274,7 @@ std::thread_local! {
 /// [`rdoq`] with its buffers in `scratch`.
 fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
     scratch: &mut RdoqScratch,
-    kernels: &K,
+    (kernels, backend): (&K, SimdBackend),
     block: &RdoqBlock<'_>,
     coeffs: &[i32],
     (rates, lambda_q8): (&mut R, u64),
@@ -294,7 +295,7 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
         ));
     }
     let quantizer = block.quantizer(128)?;
-    let nonzero = kernels.quantize(&quantizer, coeffs, levels, dequant)?;
+    let nonzero = kernels.quantize(backend, &quantizer, coeffs, levels, dequant)?;
     if nonzero == 0 {
         return Ok((0, None));
     }
