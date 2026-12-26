@@ -97,7 +97,7 @@ pub(crate) fn estimate(
     let mut new_pairs = Vec::new();
     for frame in plan {
         let display = frame.display_index;
-        if frame.frame_type == FrameType::Key {
+        if frame.frame_type == FrameType::Key || frame.starts_scene() {
             coded.clear();
         }
         let references: Vec<u64> = if level >= 2 {

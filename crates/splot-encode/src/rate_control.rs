@@ -38,13 +38,13 @@ pub struct FramePlanInfo {
     pub frame_index: u64,
     /// Zero-based input (display) index.
     pub display_index: u64,
-    /// Frame type.
+    /// Frame type; an intra-only frame counts as a key frame.
     pub frame_type: FrameType,
     /// Depth in the mini-GOP hierarchy; `0` for key frames and the last frame
     /// of each mini-GOP.
     pub layer: u8,
     /// Lookahead estimate of the frame's coding cost: the sum of its blocks'
-    /// best SATD on the downscaled luma, each at least a floor. For a key
+    /// best SATD on the downscaled luma, each at least a floor. For an intra
     /// frame of screen content, the contrast between its luma samples.
     pub complexity: u64,
     /// The complexity of a frame whose blocks all cost the floor. Below

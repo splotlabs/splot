@@ -104,7 +104,7 @@ pub(crate) fn filter_frame(
     subsampling: [u8; 2],
     pool: Option<&WorkerPool>,
 ) -> Option<SourceFrame> {
-    let key = plan.frame_type == FrameType::Key;
+    let key = plan.frame_type == FrameType::Key || plan.starts_scene();
     let (frames, strength) = settings[usize::from(!key)];
     let hidden_base = !plan.show_frame && plan.layer == 0;
     if frames == 0 || strength == 0 || !(key || hidden_base) {
@@ -126,7 +126,9 @@ pub(crate) fn filter_frame(
                 0 => display.checked_add(distance),
                 _ => display.checked_sub(distance),
             };
-            match other.filter(|_| *open).and_then(neighbour) {
+            let scene = plan.scene.start..plan.scene.end;
+            let other = other.filter(|other| *open && scene.contains(other));
+            match other.and_then(neighbour) {
                 Some(found) => neighbours.push(found),
                 None => *open = false,
             }

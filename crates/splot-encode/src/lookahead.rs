@@ -108,7 +108,8 @@ pub(crate) struct Lookahead {
     /// The open-loop motion of each searched pair whose current frame is not
     /// coded yet, kept for the frame coder when it reads it.
     fields: Option<OpenLoopMotion>,
-    /// The scene-cut ratios of the last frames pushed, the newest last.
+    /// The scene-cut ratios of the last frames pushed, the newest last. The
+    /// first frame has nothing to predict from.
     ratios: [u64; CUT_HISTORY],
     /// Whether the last frame pushed is a cut: no other cut follows it at once.
     after_cut: bool,
@@ -149,7 +150,7 @@ impl Lookahead {
                     .zip(preset.pd_window.values())
                     .any(|(&floor, &window)| floor > 0 && window != u8::MAX))
             .then(OpenLoopMotion::new),
-            ratios: [0; CUT_HISTORY],
+            ratios: core::array::from_fn(|i| if i + 1 < CUT_HISTORY { 0 } else { 1000 }),
             after_cut: false,
             last_cut: None,
             cancel: crate::cancel::CancelToken::default(),
@@ -482,7 +483,7 @@ impl Lookahead {
         let mut steady = Vec::new();
         for frame in plan.iter().filter(|_| self.bawp) {
             let display = frame.display_index;
-            if frame.frame_type == FrameType::Key {
+            if frame.frame_type == FrameType::Key || frame.starts_scene() {
                 references.clear();
             }
             if !nearest(&references, display).any(|then| self.brightness_changes(display, then)) {

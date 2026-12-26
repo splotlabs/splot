@@ -212,7 +212,7 @@ fn incomplete_mini_gops_split_into_powers_of_two() {
 fn no_mini_gop_ends_at_a_flash() {
     let lens = |mut planner: GopPlanner, flashes: &[u64], frames: usize, window: usize| {
         for &flash in flashes {
-            planner.force_key(flash);
+            planner.add_cut(flash);
             planner.add_flash(flash);
         }
         let (mut lens, mut queued) = (Vec::new(), frames);
@@ -271,39 +271,72 @@ fn plans_ippp_with_key_frames_every_keyint() {
     assert!((0..5).all(|index| plan(index, NonZeroU32::MIN).frame_type == FrameType::Key));
 }
 
+/// Scene cuts are key frames and restart the count of `keyint`. A cut near a
+/// key frame is an intra-only frame. No mini-GOP crosses a cut, and only the
+/// first frame of a scene can reference the frames before it.
 #[test]
-fn scene_cuts_start_key_frames_and_restart_the_keyint_count() {
-    let mut planner = GopPlanner::new(NonZeroU32::new(10).unwrap(), 4);
-    planner.force_key(6);
-    let mut coded = Vec::new();
-    for _ in 0..8 {
-        let len = planner.next_len(100, false).unwrap();
-        for step in planner.plan(len).unwrap() {
-            if let GopStep::Code(frame) = step {
-                coded.push((frame.display_index, frame.frame_type, frame.layer));
+fn scene_cuts_start_key_frames_or_intra_only_frames() {
+    let planner = GopPlanner::new(NonZeroU32::new(40).unwrap(), 8);
+    // The cuts, the flashes among them, the key frames and the intra-only frames.
+    type Case = (
+        &'static [u64],
+        &'static [u64],
+        &'static [u64],
+        &'static [u64],
+    );
+    let cases: [Case; 7] = [
+        (&[], &[], &[0, 40, 80], &[]),
+        (&[16, 30], &[], &[0, 16, 56, 96], &[30]),
+        (&[15, 31], &[], &[0, 31, 71], &[15]),
+        (&[3, 6, 9, 20, 22], &[], &[0, 20, 60, 100], &[3, 6, 9, 22]),
+        (&[43, 90], &[], &[0, 40, 80], &[43, 90]),
+        (&[40, 57], &[], &[0, 40, 57, 97], &[]),
+        (&[20, 21, 27], &[20], &[0, 21, 61, 101], &[27]),
+    ];
+    for (cuts, flashes, keys, intra_only) in cases {
+        let mut planner = planner.clone();
+        cuts.iter().for_each(|&cut| planner.add_cut(cut));
+        flashes.iter().for_each(|&flash| planner.add_flash(flash));
+        let mut coded: Vec<GopFrame> = Vec::new();
+        let mut slots = [None; 16];
+        while planner.next_display() <= 100 {
+            planner.set_window(16);
+            let len = planner.next_len(100, false).unwrap();
+            for step in planner.plan(len).unwrap() {
+                let GopStep::Code(frame) = step else { continue };
+                let references: Vec<u64> = (0..16)
+                    .filter(|slot| frame.ref_slots >> slot & 1 == 1)
+                    .filter_map(|slot: usize| slots[slot])
+                    .collect();
+                if !frame.starts_scene() {
+                    let scene = frame.scene.start..frame.scene.end;
+                    assert!(scene.contains(&frame.display_index), "{cuts:?} {frame:?}");
+                    assert!(!references.is_empty(), "{cuts:?} {frame:?}");
+                    assert!(references.iter().all(|frame| scene.contains(frame)));
+                }
+                for (slot, held) in slots.iter_mut().enumerate() {
+                    if frame.refresh_frame_flags >> slot & 1 == 1 {
+                        *held = Some(frame.display_index);
+                    }
+                }
+                coded.push(frame);
             }
         }
+        let shown = |keep: fn(&GopFrame) -> bool| -> Vec<u64> {
+            let kept = coded.iter().filter(|&frame| keep(frame));
+            kept.map(|frame| frame.display_index).collect()
+        };
+        assert_eq!(shown(|frame| frame.frame_type == FrameType::Key), keys);
+        assert_eq!(shown(|frame| frame.intra_only), intra_only);
     }
-    let keys: Vec<u64> = coded
-        .iter()
-        .filter(|frame| frame.1 == FrameType::Key)
-        .map(|frame| frame.0)
-        .collect();
-    assert_eq!(keys, [0, 6, 16]);
-    let layers: Vec<(u64, u8)> = coded[1..5].iter().map(|f| (f.0, f.2)).collect();
-    assert_eq!(layers, [(4, 0), (2, 1), (1, 2), (3, 2)]);
-    planner.force_key(3);
+    let mut planner = planner;
+    planner.plan(1).unwrap();
+    planner.request_key(3);
     assert_eq!(
         planner.next_key(),
-        planner.scheduled_key,
-        "a planned cut is ignored"
+        3,
+        "a requested key frame at any distance"
     );
-    planner.force_key(34);
-    planner.force_key(37);
-    planner.force_key(41);
-    assert_eq!(planner.cuts, [34, 41], "a cut within a mini-GOP of a key");
-    planner.force_key(52);
-    assert_eq!(planner.cuts, [34, 41], "a cut 1 after the scheduled key 51");
 }
 
 /// The display indices of the coded frames of each wave with coded frames of
@@ -696,7 +729,7 @@ fn a_repeat_run_stops_inside_half_the_order_hint_window() {
 #[test]
 fn periodic_key_frames_open_their_mini_gops() {
     let mut planner = GopPlanner::new(NonZeroU32::new(12).unwrap(), 4).with_open_loop_key(1);
-    planner.force_key(30);
+    planner.request_key(30);
     let mut steps = Vec::new();
     while let Some(len) = planner.next_len(usize::MAX, true) {
         steps.extend(planner.plan(len).unwrap());

@@ -259,8 +259,7 @@ impl IntraFrameCoder {
                     );
                     (bits != 8).then_some(bits)
                 },
-                explicit_ref_frame_map: preset.explicit_refs > 0
-                    || crate::encoder::overlaps(config, preset, false),
+                explicit_ref_frame_map: !config.single_picture,
                 seq_tiles: match config.tiles {
                     TileLayout::Auto | TileLayout::Uniform { .. } if preset.seq_tile_info > 0 => {
                         let size = (config.width, config.height);
@@ -728,8 +727,7 @@ impl IntraFrameCoder {
         plan: &GopFrame,
         source: &SourceFrame,
     ) -> (usize, usize, usize) {
-        let intra = plan.frame_type == FrameType::Key || plan.intra_only;
-        let sb_size = self.sequence.frame_sb_size(intra);
+        let sb_size = self.sequence.frame_sb_size(plan.is_intra());
         let sb = 4 * splot_core::tile::num_4x4_blocks_wide(sb_size) as usize;
         let size = source.plane_sizes()[0];
         (size.width().div_ceil(sb), size.height().div_ceil(sb), sb)
@@ -776,7 +774,7 @@ impl IntraFrameCoder {
     pub(crate) const fn preset_context(&self, plan: &GopFrame, qindex: u32) -> PresetContext {
         PresetContext {
             resolution: ResolutionClass::of(self.params.width, self.params.height),
-            frame: FrameKind::of(plan.frame_type, plan.layer, plan.refresh_frame_flags),
+            frame: FrameKind::of(plan.is_intra(), plan.layer, plan.refresh_frame_flags),
             coeff: CoeffLevel::of(qindex),
         }
     }

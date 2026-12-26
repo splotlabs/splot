@@ -31,7 +31,7 @@ impl ResolutionClass {
 /// The kind of a frame in the mini-GOP hierarchy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FrameKind {
-    /// A key frame.
+    /// A key frame or an intra-only frame.
     #[default]
     Key,
     /// An inter frame of mini-GOP layer 0.
@@ -43,12 +43,12 @@ pub enum FrameKind {
 }
 
 impl FrameKind {
-    /// The kind of a frame of `frame_type` on mini-GOP `layer` that
-    /// refreshes the slots of `refresh_frame_flags`.
+    /// The kind of a frame with or without inter blocks on mini-GOP `layer`
+    /// that refreshes the slots of `refresh_frame_flags`.
     #[must_use]
-    pub const fn of(frame_type: FrameType, layer: u8, refresh_frame_flags: u32) -> Self {
-        match (frame_type, layer, refresh_frame_flags) {
-            (FrameType::Key, ..) => Self::Key,
+    pub const fn of(is_intra: bool, layer: u8, refresh_frame_flags: u32) -> Self {
+        match (is_intra, layer, refresh_frame_flags) {
+            (true, ..) => Self::Key,
             (_, 0, _) => Self::Base,
             (_, _, 0) => Self::Leaf,
             _ => Self::Mid,

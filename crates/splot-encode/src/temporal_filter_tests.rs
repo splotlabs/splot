@@ -73,6 +73,10 @@ fn plan(display: u64, frame_type: FrameType) -> GopFrame {
         switch: None,
         tlayer: splot_core::types::TemporalLayerId::BASE,
         mlayer: splot_core::types::EmbeddedLayerId::BASE,
+        scene: crate::gop::Scene {
+            start: 0,
+            end: u64::MAX,
+        },
     }
 }
 
