@@ -295,6 +295,7 @@ pub(crate) struct TcqScratch {
 /// `4..=32` or a block of another class or plane, and
 /// [`KernelError::BufferLength`] for a buffer that does not hold the block.
 pub(crate) fn tcq(
+    backend: splot_core::simd::SimdBackend,
     block: &RdoqBlock<'_>,
     coeffs: &[i32],
     (rates, scratch): (&mut CdfCoeffRates<'_>, &mut TcqScratch),
@@ -371,7 +372,7 @@ pub(crate) fn tcq(
     if steps.len() < end {
         steps.resize(end, StepRow::default());
     }
-    let final_cost = super::encode_simd!(simd => {
+    let final_cost = super::encode_simd!(Some(backend), simd => {
         trellis(simd, block, ac.as_ref(), (coeffs, scan), (rates, steps), (lambda, dc_sign))
     });
     let (mut state, best) = (0..TCQ_STATES)
