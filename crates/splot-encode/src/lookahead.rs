@@ -100,6 +100,7 @@ struct LastCut {
 
 /// Analysed frames and the open-loop motion of frame pairs, by display index.
 pub(crate) struct Lookahead {
+    backend: Option<splot_core::simd::SimdBackend>,
     shift: u32,
     cols: usize,
     rows: usize,
@@ -147,6 +148,7 @@ impl Lookahead {
         let shift = if area > QUARTER_SCALE_ABOVE { 2 } else { 1 };
         let side = |luma: u32| (luma as usize).div_ceil(BLOCK << shift);
         Self {
+            backend: crate::simd_backend(),
             shift,
             cols: side(config.width),
             rows: side(config.height),
@@ -187,8 +189,7 @@ impl Lookahead {
     /// Analyses `frame`, the frame after the last one pushed, and returns the
     /// change of the scene that it shows.
     pub(crate) fn push(&mut self, frame: &SourceFrame, display_index: u64) -> Option<SceneChange> {
-        let full = hme::full_level(frame);
-        let pyramid = Pyramid::new(&full);
+        let (full, pyramid) = Pyramid::from_frame(self.backend, frame);
         let intra = self.intra_costs(pyramid.level(self.shift as usize));
         let regions = if self.bawp {
             region_sums(pyramid.level(2), frame.plane_sizes()[0])
@@ -341,7 +342,7 @@ impl Lookahead {
         if intra.is_empty() {
             return None;
         }
-        encode_simd!(simd => {
+        encode_simd!(self.backend, simd => {
             let mut best_sum = 0u64;
             let (ss, rs) = (cur_p.stride, ref_p.stride);
             for row in 0..self.rows {
@@ -546,6 +547,7 @@ impl Lookahead {
             current.abs_diff(reference)
         };
         Some(hme::search(
+            self.backend,
             levels.0,
             levels.1,
             distance,
@@ -642,7 +644,7 @@ impl Lookahead {
     }
 
     fn intra_costs(&self, plane: &Plane) -> Vec<u32> {
-        encode_simd!(simd => self.map_rows(|row| {
+        encode_simd!(self.backend, simd => self.map_rows(|row| {
             splot_core::in_scope!(simd, {
                 let mut costs = Vec::with_capacity(self.cols);
                 for col in 0..self.cols {
@@ -685,7 +687,7 @@ impl Lookahead {
             (motion.blocks(size), motion.blocks(size - 1));
         let scaled = |found: &Motion| found.mv.map(|v| i32::from(v) >> self.shift);
         let most = if self.fast_analysis { 1 } else { 6 };
-        encode_simd!(simd => self.map_rows(|row| {
+        encode_simd!(self.backend, simd => self.map_rows(|row| {
             splot_core::in_scope!(simd, {
                 let mut out: Vec<BlockMotion> = Vec::with_capacity(self.cols);
                 for col in 0..self.cols {

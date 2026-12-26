@@ -24,6 +24,7 @@
 
 use std::sync::Arc;
 
+use splot_core::simd::SimdBackend;
 use splot_parallel::WorkerPool;
 
 use crate::frame::{SourceFrame, SourcePlanes};
@@ -155,18 +156,21 @@ impl<T: ReconSample> Plane<T> {
     }
 
     /// The plane of the rounded 2×2 means, padded by `pad`.
-    pub(crate) fn halved(&self, pad: usize) -> Self {
+    pub(crate) fn halved<S: Simd>(&self, simd: S, pad: usize) -> Self {
         let (width, height) = (self.width.div_ceil(2), self.height.div_ceil(2));
-        crate::kernels::encode_simd!(simd => Self::build(
-            width,
-            height,
-            pad,
-            #[inline(always)]
-            |y, out| {
-                let bottom = self.row((2 * y + 1).min(self.height - 1));
-                half_row(simd, self.row(2 * y), bottom, out);
-            },
-        ))
+        splot_core::in_scope!(
+            simd,
+            Self::build(
+                width,
+                height,
+                pad,
+                #[inline(always)]
+                |y, out| {
+                    let bottom = self.row((2 * y + 1).min(self.height - 1));
+                    half_row(simd, self.row(2 * y), bottom, out);
+                },
+            )
+        )
     }
 }
 
@@ -218,29 +222,21 @@ pub(crate) fn best_near<S: Simd>(
     (best.0 != u32::MAX).then_some(best)
 }
 
-/// The full-resolution level of `frame`'s luma, shifted down to 8 bits and
-/// covering whole superblocks.
-pub(crate) fn full_level(frame: &SourceFrame) -> Plane {
-    let size = frame.plane_sizes()[0];
-    let shift = u32::from(frame.bit_depth().bits() - 8);
-    match frame.planes() {
-        SourcePlanes::Eight([(luma, _), ..]) => full_plane(luma, size, shift),
-        SourcePlanes::Ten([(luma, _), ..]) => full_plane(luma, size, shift),
-    }
-}
-
-fn full_plane<T: ReconSample>(luma: &[T], size: PlaneSize, shift: u32) -> Plane {
+fn full_plane<S: Simd, T: ReconSample>(simd: S, luma: &[T], size: PlaneSize, shift: u32) -> Plane {
     let (width, height) = (size.width(), size.height());
-    crate::kernels::encode_simd!(simd => Plane::build(
-        width.div_ceil(SB) * SB,
-        height.div_ceil(SB) * SB,
-        PAD,
-        #[inline(always)]
-        |y, out| {
-            let row = &luma[y.min(height - 1) * width..][..width];
-            luma_row(simd, row, shift, out);
-        },
-    ))
+    splot_core::in_scope!(
+        simd,
+        Plane::build(
+            width.div_ceil(SB) * SB,
+            height.div_ceil(SB) * SB,
+            PAD,
+            #[inline(always)]
+            |y, out| {
+                let row = &luma[y.min(height - 1) * width..][..width];
+                luma_row(simd, row, shift, out);
+            },
+        )
+    )
 }
 
 /// The levels of one frame's luma below the full one.
@@ -249,15 +245,22 @@ pub(crate) struct Pyramid {
 }
 
 impl Pyramid {
-    /// The levels below `full`.
-    pub(crate) fn new(full: &Plane) -> Self {
-        let half = full.halved(PAD / 2);
-        let quarter = half.halved(PAD / 4);
-        let eighth = quarter.halved(PAD / 8);
-        let sixteenth = eighth.halved(PAD / 16);
-        Self {
-            levels: [half, quarter, eighth, sixteenth].map(Arc::new),
-        }
+    /// Full-resolution luma shifted to eight bits, and the four levels below it.
+    pub(crate) fn from_frame(backend: Option<SimdBackend>, frame: &SourceFrame) -> (Plane, Self) {
+        let size = frame.plane_sizes()[0];
+        let shift = u32::from(frame.bit_depth().bits() - 8);
+        crate::kernels::encode_simd!(backend, simd => {
+            let full = match frame.planes() {
+                SourcePlanes::Eight([(luma, _), ..]) => full_plane(simd, luma, size, shift),
+                SourcePlanes::Ten([(luma, _), ..]) => full_plane(simd, luma, size, shift),
+            };
+            let half = full.halved(simd, PAD / 2);
+            let quarter = half.halved(simd, PAD / 4);
+            let eighth = quarter.halved(simd, PAD / 8);
+            let sixteenth = eighth.halved(simd, PAD / 16);
+            let levels = [half, quarter, eighth, sixteenth].map(Arc::new);
+            (full, Self { levels })
+        })
     }
 
     /// Level `level` of `1..=4`: `1` is half and `4` a sixteenth per side. The
@@ -330,6 +333,7 @@ impl FrameMotion {
 /// The motion of `current` against `reference`, `distance` frames apart, on
 /// `pool` by superblock rows when there is one.
 pub(crate) fn search(
+    backend: Option<SimdBackend>,
     current: Levels<'_>,
     reference: Levels<'_>,
     distance: u64,
@@ -340,7 +344,6 @@ pub(crate) fn search(
     let scale = distance.clamp(1, MAX_DISTANCE_SCALE) as i16;
     let coarse = ranges.coarse.saturating_mul(scale);
     let ranges = Ranges { coarse, ..ranges };
-    let backend = crate::simd_backend();
     let rows: Vec<Vec<Tree>> = crate::kernels::encode_simd!(backend, simd => {
         let kernels = Grid { simd, backend };
         let starts = map_rows(pool, sb_rows, |sy| {
@@ -646,9 +649,7 @@ pub(crate) mod tests {
 
     /// The full level and the pyramid of `frame`.
     fn levels(frame: &SourceFrame) -> (Plane, Pyramid) {
-        let full = full_level(frame);
-        let pyramid = Pyramid::new(&full);
-        (full, pyramid)
+        Pyramid::from_frame(crate::simd_backend(), frame)
     }
 
     fn pair(config: &Config, shift: usize) -> [(Plane, Pyramid); 2] {
@@ -662,7 +663,14 @@ pub(crate) mod tests {
         pool: Option<&WorkerPool>,
     ) -> FrameMotion {
         let (current, reference) = ((&current.0, &current.1), (&reference.0, &reference.1));
-        search(current, reference, distance, ranges, pool)
+        search(
+            crate::simd_backend(),
+            current,
+            reference,
+            distance,
+            ranges,
+            pool,
+        )
     }
 
     /// A pan of 37 samples, beyond the full-resolution range, is found
@@ -758,7 +766,14 @@ pub(crate) mod tests {
             let ends = [panned(&config, (0, 0)), panned(&config, (144, 40))];
             let [now, then] = if left { [1, 0] } else { [0, 1] }.map(|i| &ends[i]);
             let found = |now: &(Plane, Pyramid), mv: [i16; 2]| {
-                let motion = search((&now.0, &now.1), (&then.0, &then.1), 1, ranges, None);
+                let motion = search(
+                    crate::simd_backend(),
+                    (&now.0, &now.1),
+                    (&then.0, &then.1),
+                    1,
+                    ranges,
+                    None,
+                );
                 let (cols, blocks) = motion.blocks(3);
                 let inside =
                     |i: &usize| (3..7).contains(&(i % cols)) && (1..5).contains(&(i / cols));
