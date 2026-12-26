@@ -379,7 +379,7 @@ impl FrameCoder for IntraFrameCoder {
                 )
             })
             .collect();
-        let is_reference = |index: usize| waits.iter().any(|before| before.contains(&index));
+        let refreshes = |index: usize| wave[index].1.refresh_frame_flags != 0;
         let coded: Vec<OnceLock<CodedFrame>> = wave.iter().map(|_| OnceLock::new()).collect();
         let missing = || Error::Unsupported {
             what: "a frame coded before its references",
@@ -403,7 +403,7 @@ impl FrameCoder for IntraFrameCoder {
                 let obu = by_depth!(&frame.recon, recon => hash.obu(recon, &self.sequence, layers));
                 frame.temporal_unit.extend(obu?);
             }
-            if is_reference(index) {
+            if waits.iter().any(|before| before.contains(&index)) {
                 frame.settled = Some(state.settle(&mut frame)?);
             }
             let _ = coded[index].set(frame);
@@ -418,7 +418,7 @@ impl FrameCoder for IntraFrameCoder {
             pool.run_dag(
                 &waiting,
                 |node| (0..node).filter(move |&next| waits[index(next)].contains(&index(node))),
-                |node| WorkerPool::urgent(is_reference(index(node)), || code(index(node))),
+                |node| WorkerPool::urgent(refreshes(index(node)), || code(index(node))),
                 || Ok(()),
                 missing,
             )?;

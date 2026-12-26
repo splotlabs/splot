@@ -390,8 +390,9 @@ impl GopPlanner {
 
     /// The planner whose frames reference only the lower layers of their
     /// mini-GOP and the mini-GOPs before it, and whose base frames reference
-    /// only base frames. So the frames of a layer do not wait for each other,
-    /// and a mini-GOP starts after the base frame of the one before it.
+    /// only base frames and frames that are stored although they were shown. So
+    /// the frames of a layer do not wait for each other, and a mini-GOP starts
+    /// after the base frame of the one before it.
     pub(crate) fn with_free_siblings(self, free_siblings: bool) -> Self {
         Self {
             free_siblings,

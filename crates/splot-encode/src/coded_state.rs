@@ -15,8 +15,8 @@ use crate::encoder_syntax::{
 use crate::error::{Error, Result, coding};
 use crate::tile_writer::{PartitionTree, TileWriterError};
 
-/// The references of a frame. A frame that refreshes a slot makes the state
-/// that the frames after it code against.
+/// The references of a frame: the committed frames, and with [`Self::after`]
+/// the frames of its wave that it references.
 pub(crate) struct CodedState {
     pub(crate) references: EncoderReferences,
     /// The intra superblocks of the frame in each reference slot.
