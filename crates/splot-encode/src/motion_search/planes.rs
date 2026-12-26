@@ -416,7 +416,18 @@ impl<T: ReconSample> SearchPlanes<T> {
 
     /// The SAD of `block` at the zero vector of an unscaled reference 0.
     pub(super) fn zero_sad(&self, block: Rect) -> Option<u64> {
-        let reference = self.samples_at(0, (0, 0), block, View::Decoded)?;
+        self.whole_sad((0, (0, 0)), block, View::Decoded)
+    }
+
+    /// The SAD of `block` at a full-sample vector; `None` when the reference is
+    /// scaled or lacks the samples.
+    pub(super) fn whole_sad(
+        &self,
+        (reference, vector): (usize, (i32, i32)),
+        block: Rect,
+        view: View,
+    ) -> Option<u64> {
+        let reference = self.samples_at(reference, vector, block, view)?;
         let source = self.source_at(block).ok()?;
         let sad = block_sad(self.backend, source, reference, block_dims(block).ok()?);
         Some(u64::from(sad))

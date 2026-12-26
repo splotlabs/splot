@@ -485,7 +485,7 @@ pub struct PresetParams {
     /// a lossy frame the cheapest tree of a first pass that prices intra
     /// blocks, copies, palettes, and in inter frames motion vectors.
     pub pd_window: Levels<u8>,
-    /// The first pass charges each square this many bits besides its
+    /// The first pass charges each block this many bits besides its
     /// residual.
     pub pd0_leaf_bits: u8,
     /// Open-loop adaptive partition depth floor, per frame kind (`0..=32`,
@@ -500,8 +500,8 @@ pub struct PresetParams {
     /// early exit when `NONE` beats `SPLIT`; `2` codes a quadtree under
     /// first-pass guidance and merges coded quadrants into `HORZ` and `VERT`;
     /// `3` also prunes `HORZ` and `VERT` whenever `NONE` or `SPLIT` is codable;
-    /// `4` codes a direct single-pass open-loop quadtree without speculative
-    /// split trials. With screen tools `3` keeps the shape that the screen
+    /// `4` codes a direct single-pass open-loop tree, of squares or, for camera
+    /// content, also of halves, without speculative split trials. With screen tools `3` keeps the shape that the screen
     /// content prefers and `2` keeps both halvings of a square; a first pass of
     /// `pd_window` 0 replaces the level in lossy frames. At p5 and p6 the key
     /// and base frames take `1` above the [`CoeffLevel::High`] limit, and `2`
