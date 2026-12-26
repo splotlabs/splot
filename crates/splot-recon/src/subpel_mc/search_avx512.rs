@@ -145,84 +145,63 @@ pub(crate) fn search_bytes_v4(
 pub(crate) fn window_u8_v4(
     source: &[u8],
     [origin, stride]: [usize; 2],
-    [w, h]: [usize; 2],
-    [h_phase, v_phase]: [u8; 2],
+    size: [usize; 2],
+    phases: [u8; 2],
     output: &mut [u8],
 ) -> bool {
-    if w != 16 {
-        return false;
-    }
-    let out_rows = h - 1;
-    let Some(src) = source.get(origin..origin + (h - 2) * stride + 16) else {
+    let (Some(source), Ok(stride)) = (source.get(origin..), u32::try_from(stride)) else {
         return false;
     };
-    if output.len() < out_rows * 16 {
-        return false;
+    match size {
+        [16, 16] => window16::<16>(source, stride, phases, output).is_some(),
+        [16, 24] => window16::<24>(source, stride, phases, output).is_some(),
+        _ => false,
     }
-    let tw = _mm512_set1_epi16(16 - i16::from(v_phase));
-    let bw = _mm512_set1_epi16(i16::from(v_phase));
-    let bias = _mm512_set1_epi16(128);
-    let Some(r0_bytes) = src.first_chunk::<16>() else {
-        return false;
+}
+
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn window16<const H: usize>(
+    source: &[u8],
+    stride: u32,
+    [x, y]: [u8; 2],
+    output: &mut [u8],
+) -> Option<()> {
+    let stride = stride as usize;
+    let src = source.get(..(H - 2) * stride + 16)?;
+    let (first, rest) = output
+        .get_mut(..(H - 1) * 16)?
+        .split_first_chunk_mut::<16>()?;
+    let weights = _mm512_set1_epi16((i16::from(x) << 8) | (16 - i16::from(x)));
+    let pairs = _mm512_broadcast_i64x4(load_u8x32(&PAIRS_16));
+    let horizontal = |v| _mm512_maddubs_epi16(_mm512_shuffle_epi8(v, pairs), weights);
+    let mut prev = horizontal(_mm512_broadcast_i32x4(load_u8x16(src.first_chunk()?)));
+    let head = _mm512_srli_epi16::<4>(_mm512_add_epi16(prev, _mm512_set1_epi16(8)));
+    store_u8x16(first, _mm256_castsi256_si128(_mm512_cvtepi16_epi8(head)));
+    let tw = _mm512_set1_epi16(16 - i16::from(y));
+    let bw = _mm512_set1_epi16(i16::from(y));
+    let load = |i| _mm256_broadcastsi128_si256(load_u8x16_at(src, i * stride));
+    let mut two_rows = {
+        #[inline(always)]
+        |i: usize, dst: &mut [u8; 32]| {
+            let a = load(2 * i + 1);
+            let b = load(2 * i + 2);
+            let bot = horizontal(_mm512_inserti64x4::<1>(_mm512_castsi256_si512(a), b));
+            let top = _mm512_shuffle_i64x2::<0x4e>(prev, bot);
+            let sum = _mm512_add_epi16(_mm512_mullo_epi16(top, tw), _mm512_mullo_epi16(bot, bw));
+            let value = _mm512_srli_epi16::<8>(_mm512_add_epi16(sum, _mm512_set1_epi16(128)));
+            store_u8x32(dst, _mm512_cvtepi16_epi8(value));
+            prev = bot;
+        }
     };
-    let h_w256 = _mm256_set1_epi16((i16::from(h_phase) << 8) | (16 - i16::from(h_phase)));
-    let pairs256 = load_u8x32(&PAIRS_16);
-    let mut prev = _mm256_maddubs_epi16(
-        _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(load_u8x16(r0_bytes)), pairs256),
-        h_w256,
-    );
-    let mut row = 0;
-    while row + 1 < out_rows {
-        let (r_a, r_b) = (row, row + 1);
-        let b_a = if r_a == 0 {
-            prev
-        } else {
-            let Some(bytes) = src.get(r_a * stride..).and_then(<[u8]>::first_chunk::<16>) else {
-                return false;
-            };
-            _mm256_maddubs_epi16(
-                _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(load_u8x16(bytes)), pairs256),
-                h_w256,
-            )
-        };
-        let Some(bytes_b) = src.get(r_b * stride..).and_then(<[u8]>::first_chunk::<16>) else {
-            return false;
-        };
-        let b_b = _mm256_maddubs_epi16(
-            _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(load_u8x16(bytes_b)), pairs256),
-            h_w256,
-        );
-        let top = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(prev), b_a);
-        let bot = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(b_a), b_b);
-        let sum = _mm512_add_epi16(_mm512_mullo_epi16(top, tw), _mm512_mullo_epi16(bot, bw));
-        let packed = _mm512_cvtepi16_epi8(_mm512_srli_epi16::<8>(_mm512_add_epi16(sum, bias)));
-        if let Some(slot) = output
-            .get_mut(row * 16..)
-            .and_then(<[u8]>::first_chunk_mut::<32>)
-        {
-            store_u8x32(slot, packed);
-        }
-        prev = b_b;
-        row += 2;
+    let chunks = rest.as_chunks_mut::<32>().0;
+    for (i, dst) in chunks[..7].iter_mut().enumerate() {
+        two_rows(i, dst);
     }
-    if row < out_rows {
-        let Some(bytes) = src.get(row * stride..).and_then(<[u8]>::first_chunk::<16>) else {
-            return false;
-        };
-        let b_last = _mm256_maddubs_epi16(
-            _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(load_u8x16(bytes)), pairs256),
-            h_w256,
-        );
-        let top = _mm512_castsi256_si512(prev);
-        let bot = _mm512_castsi256_si512(b_last);
-        let sum = _mm512_add_epi16(_mm512_mullo_epi16(top, tw), _mm512_mullo_epi16(bot, bw));
-        let packed = _mm512_cvtepi16_epi8(_mm512_srli_epi16::<8>(_mm512_add_epi16(sum, bias)));
-        if let Some(slot) = output
-            .get_mut(row * 16..)
-            .and_then(<[u8]>::first_chunk_mut::<16>)
-        {
-            store_u8x16(slot, _mm256_castsi256_si128(packed));
+    if H == 24 {
+        for (i, dst) in chunks[7..].iter_mut().enumerate() {
+            two_rows(i + 7, dst);
         }
     }
-    true
+    Some(())
 }
