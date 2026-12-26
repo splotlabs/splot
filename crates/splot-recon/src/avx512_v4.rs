@@ -216,7 +216,7 @@ v4_entries! {
     fn encode_residual_u16(src: &[u16], src_stride: usize, pred: &[u16], pred_stride: usize, width: usize, height: usize, out: &mut [i32]) -> bool => crate::encode_v4::distortion::residual_u16_v4_impl;
     fn encode_sad_row_candidates(src: &[u16], src_stride: usize, pred: &[u16], pred_stride: usize, height: usize, out: &mut [u32]) -> bool => crate::encode_v4::distortion::sad_row_candidates_v4_impl;
     fn encode_fast_bilinear_predict(pred: &[u16], pred_stride: usize, dst: &mut [u16], dims: (usize, usize), frac: (u32, u32)) -> bool => crate::encode_v4::motion::fast_bilinear_predict_v4_impl;
-    fn encode_fast_bilinear_sad(src: &[u16], src_stride: usize, pred: &[u16], pred_stride: usize, dims: (usize, usize), frac: (u32, u32), row_step: usize) -> Option<u64> => crate::encode_v4::motion::fast_bilinear_sad_v4_impl;
+    fn encode_fast_bilinear_sad(src: (&[u16], usize), pred: (&[u16], usize), dims: (usize, usize)) -> Option<u64> => crate::encode_v4::motion::fast_bilinear_sad_v4_impl;
     fn encode_sad8x8_x4(src: &[u8], src_stride: usize, refs: &[u8], ref_stride: usize, cols: usize, out: &mut [u32]) -> bool => crate::encode_v4::motion::sad8x8_x4_v4_impl;
     fn encode_pair_sum(stride: usize, out_w: usize, out_h: usize, pair_width: bool, pair_height: bool, residual: &[i32], out: &mut [i32]) -> bool => crate::encode_v4::misc::pair_sum_v4_impl;
     fn encode_compound_diff_mask(p0: &[u16], p1: &[u16], shift: u32, out: &mut [u8]) => crate::encode_v4::misc::compound_diff_mask_v4_impl;
