@@ -115,8 +115,8 @@ pub struct PresetParams {
     /// Luma transform-type search depth: depth `d` tries the first `2 * d +
     /// 1` types a block offers, most probable first. `0` codes every intra
     /// luma block with `DCT_DCT` and signals no type (`reduced_tx_set =
-    /// 2`). `8` at p0. A `fast_md` 1 search of the tree tries none, so
-    /// at p4 and p5 the `3` of the key frame acts only in `leaf_refine`.
+    /// 2`). `8` at p0 to p6. A `fast_md` 1 search of the tree tries
+    /// none, so on key frames of p4 and p5 it acts only in `leaf_refine`.
     pub tx_type_depth: Levels<u8>,
     /// Luma types per block that get the exact trial: `0` tries every offered
     /// type; `k` ranks the offered types by the plain deadzone levels (error in

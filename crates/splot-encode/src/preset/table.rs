@@ -240,10 +240,10 @@ preset_table! {
         tcq_type_trellis:      [ true,  true,  true,  true,  true,  true,  true, false, false, false, false],
         "Depth of the luma transform-type search. Zero uses DCT_DCT for each intra luma block."
         tx_type_depth:         frames([
-                               [    8,     3,     3,     3,     3,     3,     2,     1,     1,     2,     2],
-                               [    8,     3,     3,     3,     2,     2,     2,     1,     1,     2,     2],
-                               [    8,     3,     3,     3,     2,     2,     2,     1,     1,     2,     2],
-                               [    8,     3,     3,     3,     2,     2,     2,     1,     1,     2,     2]]),
+                               [    8,     8,     8,     8,     8,     8,     8,     3,     3,     2,     2],
+                               [    8,     8,     8,     8,     8,     8,     8,     3,     3,     2,     2],
+                               [    8,     8,     8,     8,     8,     8,     8,     3,     3,     2,     2],
+                               [    8,     8,     8,     8,     8,     8,     8,     3,     3,     2,     2]]),
         "Number of ranked luma transform types to test exactly. Zero tests all offered types. One codes the cheapest type without a test."
         tx_type_model_keep:    frames([
                                [    0,     0,     0,     0,     0,     0,     2,     0,     0,     1,     1],
