@@ -11,6 +11,7 @@ use splot_recon::{PlaneSize, PlaneSlice, ReconSample};
 
 use crate::frame::{SourceFrame, SourcePlanes};
 use crate::hme::Plane;
+use crate::kernels::hash::{hash_col_4, hash_row_4, uniform_factor_4x4};
 use crate::kernels::{BlockDims, kernels};
 use crate::preset::PresetParams;
 
@@ -85,46 +86,6 @@ pub(crate) fn uniform_factor_8x8() -> u32 {
     out[0]
 }
 
-pub(crate) fn hash_row_4<T: ReconSample>(row: &[T], out: &mut [u32]) {
-    let count = row.len().saturating_sub(3).min(out.len());
-    for (x, dst) in out[..count].iter_mut().enumerate() {
-        let (a, b, c, d) = (
-            u32::from(row[x].to_u16()),
-            u32::from(row[x + 1].to_u16()),
-            u32::from(row[x + 2].to_u16()),
-            u32::from(row[x + 3].to_u16()),
-        );
-        *dst = a
-            .wrapping_add(b.wrapping_mul(0x9E37_79B1))
-            .wrapping_add(c.wrapping_mul(0x6C07_8965))
-            .wrapping_add(d.wrapping_mul(0x2545_F491));
-    }
-}
-
-pub(crate) fn hash_col_4(rows: [&[u32]; 4], out: &mut [u32]) {
-    let count = rows
-        .iter()
-        .map(|r| r.len())
-        .min()
-        .unwrap_or(0)
-        .min(out.len());
-    for x in 0..count {
-        out[x] = rows[0][x]
-            .wrapping_add(rows[1][x].wrapping_mul(0x85EB_CA77))
-            .wrapping_add(rows[2][x].wrapping_mul(0xC2B2_AE3D))
-            .wrapping_add(rows[3][x].wrapping_mul(0x27D4_EB2F));
-    }
-}
-
-pub(crate) fn uniform_factor_4x4() -> u32 {
-    let ones = [1u16; 4];
-    let mut r = [0u32; 1];
-    hash_row_4(&ones, &mut r);
-    let mut out = [0u32; 1];
-    hash_col_4([&r; 4], &mut out);
-    out[0]
-}
-
 fn compute_hashes<T: ReconSample>(
     plane: PlaneSlice<'_, T>,
     side: usize,
@@ -176,9 +137,11 @@ fn hashes_8x8<T: ReconSample>(plane: PlaneSlice<'_, T>, y_step: usize) -> DenseH
 }
 
 fn hashes_4x4<T: ReconSample>(plane: PlaneSlice<'_, T>) -> DenseHashes {
-    compute_hashes(plane, 4, 1, hash_row_4, |rows, out| {
-        hash_col_4(core::array::from_fn(|i| rows[i]), out);
-    })
+    crate::kernels::encode_simd!(simd => compute_hashes(
+        plane, 4, 1,
+        |row, out| hash_row_4(simd, row, out),
+        |rows, out| hash_col_4(simd, core::array::from_fn(|i| rows[i]), out),
+    ))
 }
 
 /// Whether the positions of `plane` fit in a [`HashEntry`].

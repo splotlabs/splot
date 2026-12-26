@@ -14,12 +14,13 @@ use crate::encoder_syntax::{
 
 use crate::frame::by_depth;
 use crate::intra_frame::SourceResidualCoder;
+use crate::kernels::hash::{hash_col_4, hash_row_4};
 use crate::kernels::{BlockDims, kernels};
 use crate::mode_decision::leaf_rect;
 use crate::padded_source::Source;
 use crate::rd::coeff_rate::RateSink;
 use crate::rd::{Bits, Lambda, RdCost};
-use crate::screen::{hash_col_4, hash_row_4, uniform_factor_8x8};
+use crate::screen::uniform_factor_8x8;
 use crate::tile_writer::{LeafChoice, Result};
 use splot_decode::codec_shared::filters::wienerns_lr::intrabc_ref_mv_stack::IntrabcRefMvs;
 use splot_recon::ReconSample;
@@ -330,22 +331,25 @@ impl BvSearch {
                     let start = y % SMALL_SIDE * self.columns4;
                     start..start + self.columns4
                 };
-                for y in 0..self.height {
-                    let out = &mut row_hashes4[slot4(y)];
-                    if let Some(row) = luma.get(y * stride..y * stride + self.width) {
-                        hash_row_4(row, out);
-                    } else {
-                        out.fill(0);
+                crate::kernels::encode_simd!(simd => {
+                    for y in 0..self.height {
+                        let out = &mut row_hashes4[slot4(y)];
+                        if let Some(row) = luma.get(y * stride..y * stride + self.width) {
+                            hash_row_4(simd, row, out);
+                        } else {
+                            out.fill(0);
+                        }
+                        if y + 1 >= SMALL_SIDE {
+                            let top = y + 1 - SMALL_SIDE;
+                            let run = |j| &row_hashes4[slot4(top + j)];
+                            hash_col_4(
+                                simd,
+                                core::array::from_fn(run),
+                                &mut hashes4[top * self.columns4..][..self.columns4],
+                            );
+                        }
                     }
-                    if y + 1 >= SMALL_SIDE {
-                        let top = y + 1 - SMALL_SIDE;
-                        let run = |j| &row_hashes4[slot4(top + j)];
-                        hash_col_4(
-                            core::array::from_fn(run),
-                            &mut hashes4[top * self.columns4..][..self.columns4],
-                        );
-                    }
-                }
+                });
             }
             build_prev(&hashes4, self.columns4, self.sb)
         })

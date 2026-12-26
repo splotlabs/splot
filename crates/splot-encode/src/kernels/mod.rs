@@ -52,7 +52,7 @@ pub(crate) mod compound;
 mod distortion;
 mod forward_transform;
 pub(crate) mod gdf;
-mod hash;
+pub(crate) mod hash;
 pub(crate) mod ist;
 pub(crate) mod motion;
 mod quantize;

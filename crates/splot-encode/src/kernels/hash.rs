@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Hashes of 8x8 sample blocks at every position: a polynomial hash of each
-//! eight-sample row run, then of eight row hashes down a column.
+//! Block hashes combine row runs, then the row hashes down a column.
 
 use fearless_simd::{Simd, SimdBase as _, u32x8};
 use splot_recon::ReconSample;
@@ -28,6 +27,88 @@ const fn powers(base: u32) -> [u32; HASH_SIDE] {
 
 const ROW_POWERS: [u32; HASH_SIDE] = powers(ROW_BASE);
 const COLUMN_POWERS: [u32; HASH_SIDE] = powers(COLUMN_BASE);
+
+const ROW4: [u32; 3] = [ROW_BASE, 0x6C07_8965, 0x2545_F491];
+const COL4: [u32; 3] = [COLUMN_BASE, 0xC2B2_AE3D, 0x27D4_EB2F];
+
+pub(crate) const fn uniform_factor_4x4() -> u32 {
+    const fn sum([a, b, c]: [u32; 3]) -> u32 {
+        1u32.wrapping_add(a).wrapping_add(b).wrapping_add(c)
+    }
+    sum(ROW4).wrapping_mul(sum(COL4))
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn hashes4<S: Simd, T: Copy>(
+    rows: [&[T]; 4],
+    powers: [u32; 3],
+    out: &mut [u32],
+    load: impl Fn(&[T; LANES]) -> u32x8<S>,
+    last: impl Fn(&[T]) -> u32x8<S>,
+) {
+    let count = rows
+        .iter()
+        .map(|r| r.len())
+        .min()
+        .unwrap_or(0)
+        .min(out.len());
+    let out = &mut out[..count];
+    let [a, b, c] = powers;
+    let combine = {
+        #[inline(always)]
+        |[p, q, r, s]: [u32x8<S>; 4]| p + q * a + r * b + s * c
+    };
+    for (i, dst) in out.as_chunks_mut::<LANES>().0.iter_mut().enumerate() {
+        let lanes = splot_core::simd::lanes_from_fn(
+            #[inline(always)]
+            |k| load(&rows[k].as_chunks().0[i]),
+        );
+        combine(lanes).store_array(dst);
+    }
+    if !count.is_multiple_of(LANES) {
+        let lanes = splot_core::simd::lanes_from_fn(
+            #[inline(always)]
+            |k| last(&rows[k][..count]),
+        );
+        store_last(out, &combine(lanes).into());
+    }
+}
+
+#[inline]
+pub(crate) fn hash_row_4<S: Simd, T: ReconSample>(simd: S, row: &[T], out: &mut [u32]) {
+    if row.len() >= 4 {
+        let runs = [row, &row[1..], &row[2..], &row[3..]];
+        splot_core::in_scope!(
+            simd,
+            hashes4(
+                runs,
+                ROW4,
+                out,
+                #[inline(always)]
+                |g| load_as_u32(simd, g),
+                #[inline(always)]
+                |g| super::load_last_as_u32(simd, g),
+            )
+        );
+    }
+}
+
+#[inline]
+pub(crate) fn hash_col_4<S: Simd>(simd: S, rows: [&[u32]; 4], out: &mut [u32]) {
+    splot_core::in_scope!(
+        simd,
+        hashes4(
+            rows,
+            COL4,
+            out,
+            #[inline(always)]
+            |g| u32x8::load_array_ref(simd, g),
+            #[inline(always)]
+            |g| load_last_u32x8(simd, g),
+        )
+    );
+}
 
 /// The hash of `row[x..x + 8]`, wrapping: `Σ row[x + i] · ROW_BASE^i`.
 #[cfg(test)]
@@ -182,8 +263,23 @@ mod tests {
 
     use super::*;
 
+    fn hash4([a, b, c, d]: [u32; 4], weights: [u32; 3]) -> u32 {
+        a.wrapping_add(b.wrapping_mul(weights[0]))
+            .wrapping_add(c.wrapping_mul(weights[1]))
+            .wrapping_add(d.wrapping_mul(weights[2]))
+    }
+
     fn check_row_hashes<T: ReconSample>(row: &[T], written: usize) -> Vec<u32> {
         let mut hashes = [(); 2].map(|()| vec![42; written + GUARDS]);
+        for (out, window) in hashes[1][..written].iter_mut().zip(row.windows(4)) {
+            let samples = core::array::from_fn(|i| u32::from(window[i].to_u16()));
+            *out = hash4(samples, [0x9E37_79B1, 0x6C07_8965, 0x2545_F491]);
+        }
+        encode_simd!(s => hash_row_4(s, row, &mut hashes[0][..written]));
+        assert_eq!(hashes[0], hashes[1]);
+        for h in &mut hashes {
+            h.fill(42);
+        }
         row_hashes_simd(row, &mut hashes[0][..written]);
         row_hashes_scalar(row, &mut hashes[1][..written]);
         let [simd, scalar] = hashes;
@@ -213,11 +309,18 @@ mod tests {
         #[test]
         fn column_hashes_simd_match_scalar(
             runs in prop::collection::vec(prop::collection::vec(any::<u32>(), 20..40), 8),
+            len in 0usize..=40,
         ) {
             let rows: [&[u32]; HASH_SIDE] = core::array::from_fn(|j| runs[j].as_slice());
             let (mut scalar, mut simd) = (vec![3; 40], vec![3; 40]);
             column_hashes_scalar(rows, &mut scalar);
             column_hashes_simd(rows, &mut simd);
+            prop_assert_eq!(&scalar, &simd);
+            let short = [rows[0], rows[1], rows[2], rows[3]];
+            for x in 0..len.min(short.iter().map(|r| r.len()).min().unwrap()) {
+                scalar[x] = hash4(short.map(|r| r[x]), [0x85EB_CA77, 0xC2B2_AE3D, 0x27D4_EB2F]);
+            }
+            encode_simd!(s => hash_col_4(s, short, &mut simd[..len]));
             prop_assert_eq!(scalar, simd);
         }
     }
