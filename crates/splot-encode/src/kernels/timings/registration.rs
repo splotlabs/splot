@@ -267,6 +267,7 @@ pub(super) fn register(depth: BitDepth) {
         BitDepth::Eight => sample_cases(depth, &bytes(&source), &bytes(&prediction)),
         BitDepth::Ten => sample_cases(depth, &source, &prediction),
     }
+    search::motion_cases(depth, &source, &prediction);
     let (source, prediction) = (&source[..2048], &prediction[..2048]);
     let coefficients = &residual[..256];
     let reverse: Vec<_> = coefficients.iter().copied().rev().collect();

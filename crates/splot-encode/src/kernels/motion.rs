@@ -94,15 +94,17 @@ pub(super) fn sad8x8_x4_simd(
         out.fill([u32::MAX; WAYS]);
         return;
     }
-    if splot_recon::encode_v4::motion::sad8x8_x4_v4(
-        crate::simd_backend(),
-        src,
-        src_stride,
-        refs,
-        ref_stride,
-        cols,
-        out,
-    ) {
+    if cols == 8
+        && splot_recon::encode_v4::motion::sad8x8_x4_v4(
+            crate::simd_backend(),
+            src,
+            src_stride,
+            refs,
+            ref_stride,
+            cols,
+            out,
+        )
+    {
         return;
     }
     super::encode_simd!(simd => {
@@ -518,12 +520,10 @@ mod tests {
     }
 
     proptest! {
-        /// Different source and reference samples and strides, grids up to
-        /// 5x3 (covering 4-block V4 lanes), and a source or reference slice one
-        /// sample short of the grid.
+        /// Different strides through eight columns, with each input also one sample short.
         #[test]
         fn sads_match_scalar(
-            (cols, rows, src_stride, ref_stride) in (1usize..6, 1usize..4, 0usize..5, 0usize..9),
+            (cols, rows, src_stride, ref_stride) in (1usize..=8, 1usize..4, 0usize..5, 0usize..9),
             seed in prop::collection::vec(any::<u8>(), 4096),
             short in 0u8..3,
         ) {

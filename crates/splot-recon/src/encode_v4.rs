@@ -252,7 +252,7 @@ mod tests {
             }
         }
 
-        for &(cols, rows) in &[(2usize, 1usize), (3, 2), (4, 2), (5, 2), (6, 2), (9, 2)] {
+        for (cols, rows) in [(2, 1), (3, 2), (4, 2), (5, 2), (6, 2), (8, 8), (9, 2)] {
             let ss = cols * 8 + 5;
             let rs = cols * 8 + 7;
             let src: Vec<u8> = samples(&mut seed, rows * 8 * ss, false);
