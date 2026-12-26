@@ -32,7 +32,10 @@ fn samples(len: usize, depth: BitDepth, mut state: u32) -> Vec<u16> {
 }
 
 fn build_backend() -> &'static str {
-    let level = fearless_simd::Level::baseline();
+    level_name(fearless_simd::Level::baseline())
+}
+
+fn level_name(level: fearless_simd::Level) -> &'static str {
     match level {
         #[cfg(target_arch = "aarch64")]
         fearless_simd::Level::Neon(_) => "neon",

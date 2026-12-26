@@ -469,7 +469,10 @@ proptest! {
 fn encoder_kernel_timings_pair_sum() {
     use std::hint::black_box;
 
-    use super::super::timings::{kernel_timing::fingerprint, registration::Workload};
+    use super::super::timings::{
+        kernel_timing::fingerprint,
+        registration::{Implementation, Workload},
+    };
 
     for depth in [BitDepth::Eight, BitDepth::Ten] {
         let dct = InverseTransform2dDim::Kernel(InverseTransform1dType::Dct);
@@ -500,7 +503,7 @@ fn encoder_kernel_timings_pair_sum() {
                 },
             );
             case.pair(
-                "encoder-pair-sum",
+                Implementation::with_v4("encoder-pair-sum", w == 64),
                 initial,
                 |dst| pair_sum_scalar(&tx, black_box(&input), &mut dst[..count]),
                 |dst| pair_sum_simd(&tx, black_box(&input), &mut dst[..count]),

@@ -70,7 +70,13 @@ fn forward(depth: BitDepth, residual: &[i32]) {
             }
             initial()
         };
-        pair!(case, id, ready, |kernel, dst| {
+        let implementation =
+            if tx.pairs_samples() && width == 64 && crate::test_simd_backend().name() == "avx512" {
+                Implementation::new(id, KernelSource::Composite)
+            } else {
+                id.into()
+            };
+        pair!(case, implementation, ready, |kernel, dst| {
             kernel
                 .forward_transform_2d(&tx, black_box(residual), &mut dst[..count])
                 .unwrap();

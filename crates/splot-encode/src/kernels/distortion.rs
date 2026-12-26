@@ -843,6 +843,7 @@ pub(super) fn register_sad_row<T: ReconSample>(
     count: usize,
     initial: impl Fn() -> Vec<u32>,
 ) {
+    use super::timings::registration::Implementation;
     use super::{EncoderKernels as _, ScalarKernels, kernels};
     use std::hint::black_box;
 
@@ -852,12 +853,16 @@ pub(super) fn register_sad_row<T: ReconSample>(
     let scalar = |dst: &mut Vec<u32>| {
         ScalarKernels.sad_row(src, stride, pred, pred_stride, dims, &mut dst[..count]);
     };
+    let id = if admitted && prefer_candidate_lanes::<T>(dims, count) {
+        LANES.1
+    } else {
+        BLOCKS.1
+    };
     case.entry(
-        if admitted && prefer_candidate_lanes::<T>(dims, count) {
-            LANES.1
-        } else {
-            BLOCKS.1
-        },
+        Implementation::with_v4(
+            id,
+            dims.width() == 4 && count >= 16 && T::u16_slice(src).is_some(),
+        ),
         &initial,
         scalar,
         |dst| {

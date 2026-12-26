@@ -16,7 +16,7 @@ use super::super::compound::CompoundTypes;
 use super::super::inter::INTRA_FRAME;
 use super::super::{CompoundType, IntraTileSyntax, MotionVector};
 use super::{Lists, NO_SOURCE, TileSamples, dims, kernels, rule, visible_sse};
-use crate::kernels::compound::{CELLS, cell_sums};
+use crate::kernels::compound::{CELLS, mask_cells};
 use crate::tile_writer::Result;
 
 /// `MAX_WEDGE_TYPES`: the `WedgeIndex` values of `Wedge_Angle_Dist_2_Index`
@@ -45,20 +45,21 @@ fn wedge_masks((width, height): (usize, usize)) -> Option<&'static WedgeMasks> {
     let slot = side(width)? * WEDGE_SIDES + side(height)?;
     WEDGE_MASKS[slot]
         .get_or_init(|| {
-            let area = (width * height / CELLS) as i32;
-            let mut samples = Vec::with_capacity(WEDGE_TYPES * width * height);
-            let mut cells = Vec::with_capacity(WEDGE_TYPES * CELLS);
-            for index in 0..WEDGE_TYPES {
-                let rows = splot_recon::wedge_mask_rows(width, height, index, false).ok()?;
-                let start = samples.len();
-                samples.extend(rows.flatten());
-                let mask: Vec<i32> = samples[start..].iter().map(|&m| i32::from(m)).collect();
-                let sums = cell_sums((width, height), &mask);
-                cells.extend(sums.map(|sum| ((sum + area / 2) / area) as u8));
-            }
-            Some(WedgeMasks {
-                samples: samples.into_boxed_slice(),
-                cells: cells.into_boxed_slice(),
+            crate::kernels::encode_simd!(simd => {
+                let mut samples = Vec::with_capacity(WEDGE_TYPES * width * height);
+                let mut cells = Vec::with_capacity(WEDGE_TYPES * CELLS);
+                for index in 0..WEDGE_TYPES {
+                    let rows = splot_recon::wedge_mask_rows(width, height, index, false).ok()?;
+                    let start = samples.len();
+                    for row in rows {
+                        samples.extend_from_slice(row);
+                    }
+                    cells.extend(mask_cells(simd, (width, height), &samples[start..]));
+                }
+                Some(WedgeMasks {
+                    samples: samples.into_boxed_slice(),
+                    cells: cells.into_boxed_slice(),
+                })
             })
         })
         .as_ref()
