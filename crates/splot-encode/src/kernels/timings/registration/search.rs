@@ -274,6 +274,7 @@ fn cfl_selection(depth: BitDepth) {
 }
 
 fn half_rows<T: ReconSample + Debug + PartialEq>(depth: BitDepth, top: &[T], bottom: &[T]) {
+    let backend = crate::simd_backend();
     let sample_bytes = size_of::<T>();
     for (suffix, n) in [("", 256usize), ("/15", 15), ("/16", 16), ("/17", 17)] {
         let count = n.div_ceil(2);
@@ -296,7 +297,11 @@ fn half_rows<T: ReconSample + Debug + PartialEq>(depth: BitDepth, top: &[T], bot
             "",
             "encoder-half-row",
             initial,
-            |dst| motion::half_row(black_box(a), black_box(b), &mut dst[..count]),
+            |dst| {
+                crate::kernels::encode_simd!(backend, simd => {
+                    motion::half_row(simd, black_box(a), black_box(b), &mut dst[..count]);
+                });
+            },
             |dst| motion::half_row_scalar(a, b, &mut dst[..count]),
         );
     }

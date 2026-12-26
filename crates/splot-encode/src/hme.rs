@@ -72,6 +72,8 @@ impl<T: Copy + Default> Plane<T> {
     /// The plane whose row `y` `fill` writes, padded by `pad` copies of its
     /// edge samples. It clears one row at a time, which is still in the cache
     /// when `fill` writes it.
+    #[expect(clippy::inline_always, reason = "retain SIMD target features")]
+    #[inline(always)]
     pub(crate) fn build(
         width: usize,
         height: usize,
@@ -155,10 +157,16 @@ impl<T: ReconSample> Plane<T> {
     /// The plane of the rounded 2×2 means, padded by `pad`.
     pub(crate) fn halved(&self, pad: usize) -> Self {
         let (width, height) = (self.width.div_ceil(2), self.height.div_ceil(2));
-        Self::build(width, height, pad, |y, out| {
-            let bottom = self.row((2 * y + 1).min(self.height - 1));
-            half_row(self.row(2 * y), bottom, out);
-        })
+        crate::kernels::encode_simd!(simd => Self::build(
+            width,
+            height,
+            pad,
+            #[inline(always)]
+            |y, out| {
+                let bottom = self.row((2 * y + 1).min(self.height - 1));
+                half_row(simd, self.row(2 * y), bottom, out);
+            },
+        ))
     }
 }
 
@@ -223,15 +231,16 @@ pub(crate) fn full_level(frame: &SourceFrame) -> Plane {
 
 fn full_plane<T: ReconSample>(luma: &[T], size: PlaneSize, shift: u32) -> Plane {
     let (width, height) = (size.width(), size.height());
-    Plane::build(
+    crate::kernels::encode_simd!(simd => Plane::build(
         width.div_ceil(SB) * SB,
         height.div_ceil(SB) * SB,
         PAD,
+        #[inline(always)]
         |y, out| {
             let row = &luma[y.min(height - 1) * width..][..width];
-            luma_row(row, shift, out);
+            luma_row(simd, row, shift, out);
         },
-    )
+    ))
 }
 
 /// The levels of one frame's luma below the full one.

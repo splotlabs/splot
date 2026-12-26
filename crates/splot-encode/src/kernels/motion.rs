@@ -549,13 +549,24 @@ fn luma16<S: Simd, T: ReconSample>(simd: S, row: &[T], x: usize, shift: u32) -> 
 }
 
 /// `row >> shift`, which must fit 8 bits, extended by its last sample.
-pub(crate) fn luma_row<T: ReconSample>(row: &[T], shift: u32, out: &mut [u8]) {
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(crate) fn luma_row<S: Simd, T: ReconSample>(simd: S, row: &[T], shift: u32, out: &mut [u8]) {
     debug_assert!(out.len().is_multiple_of(16));
-    super::encode_simd!(simd => {
-        for (i, dst) in out.chunks_exact_mut(16).enumerate() {
-            luma16(simd, row, 16 * i, shift).store_slice(dst);
-        }
-    });
+    let full_width = row.len().min(out.len()) / 16 * 16;
+    let (full, tail) = out.split_at_mut(full_width);
+    for (src, dst) in row
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .zip(full.as_chunks_mut::<16>().0)
+    {
+        let (lo, hi) = (T::lanes(simd, src) >> shift).split();
+        lo.narrow(hi).store_array(dst);
+    }
+    for (i, dst) in tail.chunks_exact_mut(16).enumerate() {
+        luma16(simd, row, full_width + 16 * i, shift).store_slice(dst);
+    }
 }
 
 /// [`half_row`] one sample at a time.
@@ -571,43 +582,52 @@ pub(crate) fn half_row_scalar<T: ReconSample>(top: &[T], bottom: &[T], out: &mut
 }
 
 /// Rounded 2×2 means of `top` and `bottom`, each extended by its last sample.
-#[inline]
-pub(crate) fn half_row<T: ReconSample>(top: &[T], bottom: &[T], out: &mut [T]) {
-    super::encode_simd!(simd => {
-        let means = {
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(crate) fn half_row<S: Simd, T: ReconSample>(simd: S, top: &[T], bottom: &[T], out: &mut [T]) {
+    let means = {
+        #[inline(always)]
+        |a: &[T; 32], b: &[T; 32]| {
+            let sums = if let (Some(a), Some(b)) = (T::u8_slice(a), T::u8_slice(b)) {
+                let (a, b) = (u8x32::from_slice(simd, a), u8x32::from_slice(simd, b));
+                a.pairwise_widening_add() + b.pairwise_widening_add()
+            } else {
+                let columns = lanes32(simd, a) + lanes32(simd, b);
+                let sums = columns
+                    .cast_signed()
+                    .pairwise_widening_add()
+                    .cast_unsigned();
+                let (lo, hi) = sums.split();
+                lo.relaxed_narrow(hi)
+            };
+            (sums + 2) >> 2
+        }
+    };
+    let groups = top.as_chunks().0.iter().zip(bottom.as_chunks().0);
+    let full = groups.len().min(out.len() / 16);
+    for ((a, b), out) in groups.zip(out.as_chunks_mut().0) {
+        store16(means(a, b), out);
+    }
+    for x in (16 * full..out.len()).step_by(16) {
+        let x = x.min(out.len().saturating_sub(16));
+        let means = load_extended(
+            top,
+            2 * x,
             #[inline(always)]
-            |a: &[T; 32], b: &[T; 32]| {
-                let sums = if let (Some(a), Some(b)) = (T::u8_slice(a), T::u8_slice(b)) {
-                    let (a, b) = (u8x32::from_slice(simd, a), u8x32::from_slice(simd, b));
-                    a.pairwise_widening_add() + b.pairwise_widening_add()
-                } else {
-                    let columns = lanes32(simd, a) + lanes32(simd, b);
-                    let sums = columns.cast_signed().pairwise_widening_add().cast_unsigned();
-                    let (lo, hi) = sums.split();
-                    lo.relaxed_narrow(hi)
-                };
-                (sums + 2) >> 2
-            }
-        };
-        let groups = top.as_chunks().0.iter().zip(bottom.as_chunks().0);
-        let full = groups.len().min(out.len() / 16);
-        for ((a, b), out) in groups.zip(out.as_chunks_mut().0) {
-            store16(means(a, b), out);
-        }
-        for x in (16 * full..out.len()).step_by(16) {
-            let x = x.min(out.len().saturating_sub(16));
-            let means = load_extended(
-                top,
-                2 * x,
-                #[inline(always)]
-                |a| load_extended(bottom, 2 * x, #[inline(always)] |b| means(a, b)),
-            );
-            let mut group = [T::default(); 16];
-            store16(means, &mut group);
-            let len = (out.len() - x).min(16);
-            copy_short(&mut out[x..][..len], &group[..len]);
-        }
-    });
+            |a| {
+                load_extended(
+                    bottom,
+                    2 * x,
+                    #[inline(always)]
+                    |b| means(a, b),
+                )
+            },
+        );
+        let mut group = [T::default(); 16];
+        store16(means, &mut group);
+        let len = (out.len() - x).min(16);
+        copy_short(&mut out[x..][..len], &group[..len]);
+    }
 }
 
 /// Stores `values`, which fit `T`, in `out`.
@@ -643,10 +663,10 @@ mod tests {
                     .map(|x| (row[x.min(len - 1)] >> shift) as u8)
                     .collect();
                 let mut out = [0; 112];
-                luma_row(&row, shift, &mut out);
+                encode_simd!(s => luma_row(s, &row, shift, &mut out));
                 assert_eq!(out[..], full, "{bits}-bit, {len}");
                 if bits == 8 {
-                    luma_row(&bytes(&row), shift, &mut out);
+                    encode_simd!(s => luma_row(s, &bytes(&row), shift, &mut out));
                     assert_eq!(out[..], full, "bytes, {len}");
                 }
             }
@@ -658,7 +678,7 @@ mod tests {
             for [top, bottom] in test_rows::<T, 2>(len) {
                 for halved in [len / 2, len.div_ceil(2), 64] {
                     let mut rows = [(); 2].map(|()| vec![T::default(); halved + GUARDS]);
-                    half_row(&top, &bottom, &mut rows[0][..halved]);
+                    encode_simd!(s => half_row(s, &top, &bottom, &mut rows[0][..halved]));
                     half_row_scalar(&top, &bottom, &mut rows[1][..halved]);
                     assert!(rows[0] == rows[1], "{len} to {halved} {}", T::TYPE_NAME);
                 }
@@ -780,11 +800,12 @@ mod tests {
             [Motion { sad: 0, mv: [1, 5] }, Motion { sad: 0, mv: [9, 9] }]
         );
         let mut half = [0; 3];
-        half_row(
+        encode_simd!(s => half_row(
+            s,
             &[0u8, 1, 0, 1, 255, 255],
             &[0, 0, 1, 0, 255, 254],
             &mut half,
-        );
+        ));
         assert_eq!(half, [0u8, 1, 255]);
     }
 }
