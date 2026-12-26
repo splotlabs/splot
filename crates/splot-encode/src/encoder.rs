@@ -813,22 +813,26 @@ impl Encoder {
         self.shows_other_content(self.pending.iter().take(frames).map(Arc::as_ref))
     }
 
-    /// Starts a coded video sequence of the other preset row at the next frame.
+    /// Codes the next frame, a closed-loop key frame, and the frames after it with
+    /// the other preset row, in a new coded video sequence unless it is the first
+    /// frame of its sequence.
     fn change_row(&mut self) -> Result<()> {
         let to_screen = !self.lookahead.is_screen;
         let queued = core::mem::take(&mut self.pending);
         let mut originals = core::mem::take(&mut self.pending_originals).into_iter();
-        let seq_header_id = self.next_seq_header_id();
-        let coded = self.resized.as_ref().unwrap_or(&self.config);
-        let rows = row_setups(
-            (&self.config, coded),
-            &self.presets,
-            seq_header_id,
-            self.custom_rate_control,
-            &(self.cancel.clone(), self.progress.clone()),
-        )?;
-        self.start_sequence(seq_header_id, rows);
-        if to_screen {
+        if self.planner.next_display() > self.seq_display_base {
+            let seq_header_id = self.next_seq_header_id();
+            let coded = self.resized.as_ref().unwrap_or(&self.config);
+            let rows = row_setups(
+                (&self.config, coded),
+                &self.presets,
+                seq_header_id,
+                self.custom_rate_control,
+                &(self.cancel.clone(), self.progress.clone()),
+            )?;
+            self.start_sequence(seq_header_id, rows);
+        }
+        if to_screen != self.lookahead.is_screen {
             self.swap_rows();
         }
         for frame in queued {
