@@ -810,6 +810,7 @@ define_encoder_kernels! {
     /// Returns [`KernelError::BufferLength`] if a buffer misses a position of
     /// `layout`.
     fn forward_ist(
+        backend:splot_core::simd::SimdBackend,
         layout: &SecondaryTransformLayout,
         primary: &[i32],
         coeffs: &mut [i32],

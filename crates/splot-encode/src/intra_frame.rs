@@ -2032,7 +2032,12 @@ impl SourceResidualCoder<'_> {
                 }
                 let out = &mut secondary[..coeffs.len()];
                 kernels()
-                    .forward_ist(&secondary_transform_layout(&params)?, coeffs, out)
+                    .forward_ist(
+                        syntax.samples.backend(),
+                        &secondary_transform_layout(&params)?,
+                        coeffs,
+                        out,
+                    )
                     .map_err(kernel)?;
                 coeffs = out;
             }

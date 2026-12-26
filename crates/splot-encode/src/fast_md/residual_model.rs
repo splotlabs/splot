@@ -203,6 +203,7 @@ impl SourceResidualCoder<'_> {
         block: &mut PrimaryBlock,
     ) -> core::result::Result<Ist, TileWriterError> {
         let (_, _, coeffs) = self.primary(syntax, tx, block)?;
+        let backend = syntax.samples.backend();
         let mut best = (0, Ist::OFF);
         for set in 0..sets {
             for sec_tx_type in 1..=3 {
@@ -212,7 +213,8 @@ impl SourceResidualCoder<'_> {
                     continue;
                 };
                 let layout = secondary_transform_layout(&params)?;
-                let energy = crate::kernels::ist::energy(&layout, coeffs).map_err(kernel)?;
+                let energy =
+                    crate::kernels::ist::energy(backend, &layout, coeffs).map_err(kernel)?;
                 if energy > best.0 {
                     best = (energy, ist);
                 }
