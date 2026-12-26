@@ -229,9 +229,15 @@ fn ist(depth: BitDepth, coefficients: &[i32]) {
             ),
             digest,
         );
+        let backend = crate::test_simd_backend();
         pair!(case, "encoder-forward-ist", initial, |kernel, dst| {
             kernel
-                .forward_ist(black_box(&layout), black_box(values), &mut dst[..len])
+                .forward_ist(
+                    backend,
+                    black_box(&layout),
+                    black_box(values),
+                    &mut dst[..len],
+                )
                 .unwrap();
         });
     }

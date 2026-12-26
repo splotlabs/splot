@@ -309,11 +309,8 @@ pub(crate) fn decode_residual(
     let (transform_scratch, dequant) = dequant
         .split_first_chunk_mut()
         .ok_or(TileWriterError::Shape("a short transform buffer"))?;
-    let backend = crate::simd_backend().ok_or(splot_recon::ReconError::ArithmeticOverflow {
-        context: "SIMD backend",
-    })?;
     transform_block_residual_with(
-        backend,
+        syntax.samples.backend(),
         &syntax.decoder_quant(tx, levels)?,
         &params,
         &transform,
