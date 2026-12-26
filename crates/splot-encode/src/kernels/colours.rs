@@ -286,6 +286,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn later_packs_share_colours_despite_bucket_collisions() {
+        let mut block = [0u16; 64];
+        block[16] = 34;
+        block[32] = 68;
+        block[48..51].copy_from_slice(&[34, 68, 102]);
+        for limit in [2, 3, 4, 8] {
+            assert_eq!(colours_simd(&block, limit), colours_scalar(&block, limit));
+        }
+    }
+
+    #[test]
     fn screen_blocks_match_packed_samples() {
         for stride in [8, 9, 17] {
             for colours in [1, 2, 8, 9, 16, 64] {
