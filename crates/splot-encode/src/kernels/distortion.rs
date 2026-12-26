@@ -797,6 +797,7 @@ pub(super) fn sad_row_scalar<T: ReconSample>(
 
 /// [`sad_row_scalar`] with 16 candidates per lane group in `u16` accumulators
 /// (8 for narrow rows), avoiding per-pixel widening.
+#[inline]
 pub(super) fn sad_row_simd<T: ReconSample>(
     src: &[T],
     src_stride: usize,
@@ -807,6 +808,9 @@ pub(super) fn sad_row_simd<T: ReconSample>(
 ) {
     if out.is_empty() {
         return;
+    }
+    if dims == BlockDims::SQUARE_8 {
+        return super::motion::sad8x8_row((src, src_stride), (pred, pred_stride), out);
     }
     if dims.width() == 4
         && out.len() >= 16
@@ -876,7 +880,9 @@ pub(super) fn register_sad_row<T: ReconSample>(
     let scalar = |dst: &mut Vec<u32>| {
         ScalarKernels.sad_row(src, stride, pred, pred_stride, dims, &mut dst[..count]);
     };
-    let id = if admitted && prefer_candidate_lanes::<T>(dims, count) {
+    let id = if dims == BlockDims::SQUARE_8 {
+        "encoder-sad-row-offsets"
+    } else if admitted && prefer_candidate_lanes::<T>(dims, count) {
         LANES.1
     } else {
         BLOCKS.1

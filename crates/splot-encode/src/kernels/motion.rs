@@ -244,26 +244,39 @@ pub(crate) fn sad8x8<T: ReconSample, const N: usize>(
 #[inline(always)]
 fn block_sads<S: Simd, T: ReconSample, const N: usize>(
     simd: S,
-    (src, ss): (&[T], usize),
-    (refs, rs): (&[T], usize),
+    source: (&[T], usize),
+    reference: (&[T], usize),
     offsets: [usize; N],
 ) -> [u32; N] {
+    let mut out = [0; N];
+    fill_sads(simd, source, reference, offsets.into_iter(), &mut out);
+    out
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn fill_sads<S: Simd, T: ReconSample>(
+    simd: S,
+    (src, ss): (&[T], usize),
+    (refs, rs): (&[T], usize),
+    offsets: impl Iterator<Item = usize>,
+    out: &mut [u32],
+) {
     let src = window(src, ss, 8, 8);
     if let (Some(src), Some(refs)) = (T::u8_slice(src), T::u8_slice(refs)) {
         let source = [bytes8x4(simd, src, ss), bytes8x4(simd, &src[4 * ss..], ss)];
-        return splot_core::simd::lanes_from_fn(
-            #[inline(always)]
-            |i| {
-                let x = offsets[i];
-                let block = window(&refs[x..], rs, 8, 8);
-                let lower = bytes8x4(simd, &block[4 * rs..], rs);
-                byte_sad(
-                    simd,
-                    &[[source[0], bytes8x4(simd, block, rs)], [source[1], lower]],
-                )
-                .reduce_sum()
-            },
-        );
+        for (x, dst) in offsets.zip(out) {
+            let block = window(&refs[x..], rs, 8, 8);
+            *dst = byte_sad(
+                simd,
+                &[
+                    [source[0], bytes8x4(simd, block, rs)],
+                    [source[1], bytes8x4(simd, &block[4 * rs..], rs)],
+                ],
+            )
+            .reduce_sum();
+        }
+        return;
     }
     let rows = {
         #[inline(always)]
@@ -276,20 +289,25 @@ fn block_sads<S: Simd, T: ReconSample, const N: usize>(
         }
     };
     let source = rows(src, ss);
-    splot_core::simd::lanes_from_fn(
-        #[inline(always)]
-        |i| {
-            let x = offsets[i];
-            let mut sum = u32x8::splat(simd, 0);
-            for (a, b) in source
-                .into_iter()
-                .zip(rows(window(&refs[x..], rs, 8, 8), rs))
-            {
-                sum += sample_sad(a, b);
-            }
-            sum.reduce_sum()
-        },
-    )
+    for (x, dst) in offsets.zip(out) {
+        let mut sum = u32x8::splat(simd, 0);
+        for (a, b) in source
+            .into_iter()
+            .zip(rows(window(&refs[x..], rs, 8, 8), rs))
+        {
+            sum += sample_sad(a, b);
+        }
+        *dst = sum.reduce_sum();
+    }
+}
+
+#[inline]
+pub(super) fn sad8x8_row<T: ReconSample>(
+    source: (&[T], usize),
+    reference: (&[T], usize),
+    out: &mut [u32],
+) {
+    super::encode_simd!(simd => fill_sads(simd, source, reference, 0..out.len(), out));
 }
 
 /// `out[i]`: the wrapping sum of each 2x2 group of a `cols`-wide grid of

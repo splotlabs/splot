@@ -358,6 +358,7 @@ fn sad_row_matches_scalar_at_lane_and_accumulator_boundaries() {
             (4, 64),
             (4, 256),
             (8, 4),
+            (8, 8),
             (8, 32),
             (8, 256),
         ] {
