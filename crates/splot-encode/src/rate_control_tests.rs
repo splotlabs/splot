@@ -598,6 +598,29 @@ fn a_late_debt_does_not_spoil_the_last_frames_of_a_scroll() {
     }
 }
 
+/// Natural content does not repay the debt of the screen content before it at
+/// once: its first window gets most of its budget.
+#[test]
+fn natural_content_repays_the_debt_of_screen_content_slowly() {
+    let qindex = |debt: u64| {
+        let mut vbr = Vbr::new(300, (30, 1)).unwrap();
+        for index in 0..40 {
+            let frame = FramePlanInfo {
+                is_screen: true,
+                ..plan(index, FrameType::Inter, 0)
+            };
+            vbr.plan_window(&[frame]);
+            let qp = vbr.frame_qp(&frame);
+            vbr.update(&stats(index, qp, 10_000 + debt / 40));
+        }
+        let window: Vec<_> = (40..48).map(|i| plan(i, FrameType::Inter, 0)).collect();
+        vbr.plan_window(&window);
+        vbr.frame_qp(&window[0])
+    };
+    let (even, late) = (qindex(0), qindex(120_000));
+    assert!(late > even && late < even + 24, "{even} {late}");
+}
+
 /// Settings out of range are rejected, and extreme settings, complexities
 /// and frame sizes neither overflow nor panic.
 #[test]

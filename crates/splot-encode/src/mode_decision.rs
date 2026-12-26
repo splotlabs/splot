@@ -485,20 +485,24 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         (self.coder.candidate, self.coder.trial) = (false, false);
         self.syntax.set_scalar_trial(false);
         let cost = cost?;
-        let lambda = if planes.start > 0 {
-            let (sx, sy) = self.coder.subsampling;
-            self.lambda
-                .for_chroma(self.preset.chroma_lambda_pct, sx, sy)
-        } else {
-            self.lambda
+        let (pct, (sx, sy)) = (self.preset.chroma_lambda_pct, self.coder.subsampling);
+        let price = |cost: RdCost, lambda: Lambda| {
+            if planes.start > 0 {
+                cost.cost(lambda.for_chroma(pct, sx, sy))
+            } else {
+                cost.cost(lambda)
+            }
         };
-        let j = cost.cost(lambda);
+        let j = price(cost, self.lambda);
+        let superblock = self.coder.superblock_lambda();
         if let Some(trace) = &mut self.coder.trace {
             let stage = if candidate {
                 ModeStage::Deadzone
             } else {
                 ModeStage::Full
             };
+            let cost = cost.weighted(self.lambda, superblock);
+            let j = price(cost, superblock);
             trace.mode_trial(leaf, choice, (planes, stage), (cost, j));
         }
         Ok(j)
@@ -1990,7 +1994,7 @@ impl PartitionSearch for TrialCoder<'_, '_> {
                 Err(error) => return Err(error),
             }
         }
-        let found = self.search_leaf(node)?;
+        let found = self.at_leaf_lambda(&leaf, |this| this.search_leaf(node), |(cost, _)| cost)?;
         if reuse > 0 {
             let seen = self.leaves.entry(key).or_default();
             match seen.iter_mut().find(|(block, _)| block.same_block(&leaf)) {
@@ -2007,16 +2011,19 @@ impl PartitionSearch for TrialCoder<'_, '_> {
 
     fn code_leaf(&mut self, node: PartitionNode, choice: LeafChoice) -> Result<RdCost> {
         let leaf = self.syntax.leaf(node)?;
-        if self.kept.is_some() {
-            let mut kept = FrameDecisions::default();
-            let cost = self.coded_trial(&leaf, choice, ALL, Some(&mut kept));
-            self.kept = Some(kept);
-            return cost;
-        }
-        self.coder.scalar = !self.preset.tcq_search_trellis;
-        let cost = self.trial(&leaf, choice, ALL);
-        self.coder.scalar = false;
-        cost
+        let code = |this: &mut Self| {
+            if this.kept.is_some() {
+                let mut kept = FrameDecisions::default();
+                let cost = this.coded_trial(&leaf, choice, ALL, Some(&mut kept));
+                this.kept = Some(kept);
+                return cost;
+            }
+            this.coder.scalar = !this.preset.tcq_search_trellis;
+            let cost = this.trial(&leaf, choice, ALL);
+            this.coder.scalar = false;
+            cost
+        };
+        self.at_leaf_lambda(&leaf, code, |cost| cost)
     }
 
     fn partition_rate(&mut self, node: PartitionNode, partition: Partition) -> Result<Bits> {
@@ -2090,6 +2097,27 @@ impl PartitionSearch for TrialCoder<'_, '_> {
 }
 
 impl TrialCoder<'_, '_> {
+    /// Runs `code` at the lambda of `leaf` and puts its `cost` on the scale of
+    /// the lambda of the superblock. A call inside another one for the same
+    /// leaf changes nothing.
+    fn at_leaf_lambda<T>(
+        &mut self,
+        leaf: &LeafBlock,
+        code: impl FnOnce(&mut Self) -> Result<T>,
+        cost: impl FnOnce(&mut T) -> &mut RdCost,
+    ) -> Result<T> {
+        let outer = self.lambda;
+        crate::tile_writer::ResidualCoder::start_leaf(self.coder, leaf)?;
+        self.lambda = self.coder.lambda;
+        let result = code(self);
+        let own = core::mem::replace(&mut self.lambda, outer);
+        self.coder.set_quantizer(self.coder.qindex, outer);
+        let mut result = result?;
+        let cost = cost(&mut result);
+        *cost = cost.weighted(own, outer);
+        Ok(result)
+    }
+
     /// Scores the cheapest zero-MVD inter candidates (`SkipMode` DRL 0, plus
     /// `GLOBALMV` and `NEARMV` DRL 0 on the first active non-BRU reference)
     /// and returns the coded leaf early when the best candidate passes the

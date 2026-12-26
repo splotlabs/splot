@@ -82,7 +82,7 @@ fn run_case<T: ReconSample + SummedSample>(
     let label = format!("recon/add_residual/{bits}bit/16x16");
     if selected_case(&label) {
         let desc = format!(
-            r#"{{"version":2,"parity":true,"bit_depth":{bits},"samples":256,"writes_prediction":true}}"#
+            r#"{{"version":1,"parity":true,"bit_depth":{bits},"samples":256,"writes_prediction":true}}"#
         );
         let is_u8 = T::u8_slice(&input).is_some();
         let imp = format!(

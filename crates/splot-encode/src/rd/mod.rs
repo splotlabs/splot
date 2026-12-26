@@ -394,6 +394,20 @@ impl RdCost {
     }
 }
 
+impl RdCost {
+    /// The cost of a block coded at `own`, for sums and comparisons at `outer`:
+    /// the distortion takes the weight that made `own` out of `outer`.
+    #[must_use]
+    pub(crate) fn weighted(self, own: Lambda, outer: Lambda) -> Self {
+        let (own, outer) = (own.sse_per_bit_q16().max(1), outer.sse_per_bit_q16());
+        let distortion = u128::from(self.distortion) * u128::from(outer) / u128::from(own);
+        Self {
+            distortion: u64::try_from(distortion).unwrap_or(u64::MAX),
+            ..self
+        }
+    }
+}
+
 impl Add for RdCost {
     type Output = Self;
 

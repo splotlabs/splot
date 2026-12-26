@@ -27,6 +27,10 @@
 //! share of a block's coefficients that the quantizer leaves: a flat block
 //! costs no bits, so its move must not push up the blocks that do.
 
+mod importance;
+
+pub(crate) use importance::{FrameImportance, SuperblockImportance, superblock_quant};
+
 use std::collections::BTreeMap;
 
 use crate::encoder_syntax::dct_recon_params;
@@ -103,6 +107,17 @@ pub(crate) struct BlockImportance {
     pub(crate) strength: u8,
     /// [`TplFrame::block_importance`] by display index.
     pub(crate) frames: BTreeMap<u64, Vec<BlockLog>>,
+}
+
+impl BlockImportance {
+    /// The importance of the blocks of `display_index`, a key or base frame.
+    pub(crate) fn frame(&self, display_index: u64) -> Option<FrameImportance<'_>> {
+        Some(FrameImportance {
+            logs: self.frames.get(&display_index)?,
+            grid: self.grid,
+            strength: self.strength,
+        })
+    }
 }
 
 /// The mean squared error, in 1/16 at 8 bits, of a uniform quantizer with the
@@ -507,41 +522,6 @@ fn log2_ratio(ratio_q8: u64) -> u16 {
     (log2_q8(u32::try_from(ratio_q8).unwrap_or(u32::MAX)) - (8 << 8)) as u16
 }
 
-/// The `(qindex offset, lambda log2 Q8)` of each superblock of a
-/// `(sb_cols, sb_rows)` grid of `sb_luma` samples from the
-/// [`TplFrame::block_importance`] `logs` of the `(cols, rows)` grid of
-/// `block_luma` blocks. A superblock moves by the weighted mean of its blocks
-/// less that of the frame, so that the frame keeps its `lambda` on average,
-/// scaled by `strength` percent and bounded at [`MAX_SUPERBLOCK_MOVE`].
-pub(crate) fn superblock_quant(
-    logs: &[BlockLog],
-    (cols, rows, block_luma): (usize, usize, usize),
-    (sb_cols, sb_rows, sb_luma): (usize, usize, usize),
-    strength: u8,
-) -> Vec<(i16, i16)> {
-    const MAX_LOG2: i32 = MAX_SUPERBLOCK_MOVE * 256 / QINDEX_PER_IMPORTANCE_OCTAVE as i32;
-    let per_sb = (sb_luma / block_luma).max(1);
-    let mean = |(sum, weight): (i64, i64)| (sum / weight.max(1)) as i32;
-    let add = |a: (i64, i64), b: (i64, i64)| (a.0 + b.0, a.1 + b.1);
-    let sums: Vec<(i64, i64)> = (0..sb_rows * sb_cols)
-        .map(|index| {
-            let (row, col) = (index / sb_cols * per_sb, index % sb_cols * per_sb);
-            (row..(row + per_sb).min(rows))
-                .flat_map(|r| (col..(col + per_sb).min(cols)).map(move |c| r * cols + c))
-                .filter_map(|i| logs.get(i))
-                .map(|b| (i64::from(b.log2) * i64::from(b.weight), i64::from(b.weight)))
-                .fold((0, 0), add)
-        })
-        .collect();
-    let frame = mean(sums.iter().copied().fold((0, 0), add));
-    sums.into_iter()
-        .map(|sum| {
-            let above = if sum.1 == 0 { 0 } else { mean(sum) - frame };
-            quant_of((-above * i32::from(strength) / 100).clamp(-MAX_LOG2, MAX_LOG2))
-        })
-        .collect()
-}
-
 /// The `(qindex offset, lambda log2 Q8)` of a superblock whose lambda moves
 /// by `lambda_log2` octaves in Q8: both bounded by
 /// [`MAX_TPL_QINDEX_DECREASE`], the qindex by 12 per octave.
@@ -830,32 +810,6 @@ mod tests {
             );
             assert_eq!(complexity("2", true), (fast_min, fast_min));
         }
-    }
-
-    /// A superblock whose blocks later frames predict from gets a lower qindex
-    /// and lambda than one that nothing predicts from. The moves average to
-    /// zero, follow the strength and stay in bounds.
-    #[test]
-    fn superblocks_follow_the_importance_of_their_blocks() {
-        let quant = |logs: [u16; 6], weights: [u16; 6], strength| {
-            let logs: Vec<BlockLog> = logs
-                .into_iter()
-                .zip(weights)
-                .map(|(log2, weight)| BlockLog { log2, weight })
-                .collect();
-            superblock_quant(&logs, (3, 2, 16), (2, 1, 32), strength)
-        };
-        let (logs, even) = ([768, 0, 256, 256, 0, 256], [1, 1, 2, 1, 1, 2]);
-        assert_eq!(quant(logs, even, 100), [(0, 0); 2]);
-        let logs = [768, 0, 0, 256, 0, 0];
-        assert_eq!(quant(logs, even, 100), [(-6, -128), (6, 128)]);
-        assert_eq!(quant(logs, even, 50), [(-3, -64), (3, 64)]);
-        assert_eq!(quant(logs, even, 0), [(0, 0); 2]);
-        let far = quant([4096, 4096, 0, 4096, 4096, 0], even, 100);
-        assert_eq!(far, [(-16, -341), (16, 341)]);
-        let flat = quant(logs, [1, 1, 62, 1, 1, 62], 100);
-        assert_eq!(flat, [(-12, -248), (0, 8)]);
-        assert_eq!(superblock_quant(&[], (0, 0, 16), (1, 1, 64), 100), [(0, 0)]);
     }
 
     #[test]

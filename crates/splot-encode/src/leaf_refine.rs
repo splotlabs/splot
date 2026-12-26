@@ -55,7 +55,9 @@ pub(crate) fn refine_tree(
     trial.kept = Some(FrameDecisions::default());
     let mut coded = FrameDecisions::default();
     let refined = recode(&mut trial, root, tree, &mut |trial, node, choice| {
-        let best = trial.refine_leaf(node, choice, inputs)?;
+        let leaf = trial.syntax.leaf(node)?;
+        let refine = |trial: &mut TrialCoder| trial.refine_leaf(node, choice, inputs);
+        let best = trial.at_leaf_lambda(&leaf, refine, |best| &mut best.cost)?;
         coded.extend(best.kept);
         *choice = best.choice;
         Ok(best.cost)
