@@ -55,6 +55,7 @@ pub(crate) mod compound;
 mod distortion;
 mod forward_transform;
 pub(crate) mod gdf;
+mod gradient;
 pub(crate) mod hash;
 pub(crate) mod ist;
 pub(crate) mod motion;
@@ -74,6 +75,7 @@ use fearless_simd::{
 };
 use fearless_simd::{i16x8, i32x4, i32x8, u8x16, u16x8, u16x16, u16x32, u32x4, u32x8, u64x2};
 pub(crate) use forward_transform::{ForwardTransform2d, forward_lossless_4x4};
+pub(crate) use gradient::gradient_products;
 pub(crate) use quantize::{Quantizer, limited_energy};
 use splot_recon::{ReconSample, SecondaryTransformLayout};
 

@@ -71,7 +71,8 @@ impl TrialCoder<'_, '_> {
     /// state after it. `choice` competes with the full leaf search, and in a
     /// luma leaf of an inter frame also with the best of the staged list. Such
     /// a leaf replaces the full search with the compounds when `intra_gate`
-    /// puts the inter modes first and the leaf can code `choice`. Last come
+    /// puts the inter modes first and the leaf can code `choice`, and searches
+    /// all intra modes only after an intra mode won. Last come
     /// the transform partitions; they split the residual, so there an inter
     /// choice without one tries none. [`LeafRefine::Splits`] tries only the
     /// transform partitions of a `choice` with a residual.
@@ -121,6 +122,11 @@ impl TrialCoder<'_, '_> {
             };
             choices.extend_from_slice(&list[..count]);
             self.code_ranked(at, &choices, (1, None), &mut best)?;
+            if !full && best.choice.inter.is_none() {
+                self.restore(&start)?;
+                let intra = self.intra_choice(node, &leaf, &start, None, None)?;
+                self.code_ranked(at, intra.as_slice(), (1, None), &mut best)?;
+            }
         }
         if luma && (full || best.coded || (best.choice.inter.is_none() && !light)) {
             let splits: Vec<_> = self

@@ -5,6 +5,7 @@
 //! and the reconstruction stays as it is.
 
 use splot_core::simd::SimdBackend;
+use splot_decode::codec_shared::pipeline::general_intra::wide_angle_mapped_p_angle;
 use splot_recon::{
     BitDepth, CurrentFrameWorkspace, IntraCardinalDirection, IntraDcEdges, IntraDirectionalAngle,
     IntraDirectionalAngleEdges, IntraMiddleDirectionalAngle, IntraMiddleDirectionalAngleEdges,
@@ -18,7 +19,7 @@ use splot_recon::{
 use super::source::luma;
 use super::{OUTSIDE, Result, TileSamples, dims, front, rule};
 use crate::encoder_syntax::IntraMode;
-use crate::kernels::{intra_costs, kernels};
+use crate::kernels::{gradient_products, intra_costs, kernels};
 
 /// A luma block whose whole border the reconstruction holds.
 pub(crate) struct FastIntraBlock {
@@ -26,8 +27,10 @@ pub(crate) struct FastIntraBlock {
     pub(in crate::encoder_syntax) x: usize,
     pub(in crate::encoder_syntax) y: usize,
     pub(in crate::encoder_syntax) size: IntraRectBlockSize,
-    /// The samples above and to the right of the block that it may read.
+    /// The decoded samples to the right of the row above that it may read.
     pub(in crate::encoder_syntax) above_right: usize,
+    /// The decoded samples below the column to the left that it may read.
+    pub(in crate::encoder_syntax) below_left: usize,
 }
 
 /// The border samples of a [`FastIntraBlock`].
@@ -42,10 +45,33 @@ struct Edges<T> {
 }
 
 impl<T: ReconSample> TileSamples<T> {
+    /// The directional modes, the one along which the source of `block` changes
+    /// least first. From the gradients at the positions of the block, one up and
+    /// one to the left, the change along the angle `a` is `xx cos^2(a) + 2 xy
+    /// cos(a) sin(a) + yy sin^2(a)`.
+    pub(crate) fn rank_directions(&self, block: &FastIntraBlock) -> Result<[IntraMode; 8]> {
+        const FACTORS_Q10: [(IntraMode, [i64; 3]); 8] = [
+            (IntraMode::Vertical, [0, 0, 1024]),
+            (IntraMode::Horizontal, [1024, 0, 0]),
+            (IntraMode::D45, [512, 1024, 512]),
+            (IntraMode::D135, [512, -1024, 512]),
+            (IntraMode::D113, [156, -737, 868]),
+            (IntraMode::D157, [868, -737, 156]),
+            (IntraMode::D203, [868, 737, 156]),
+            (IntraMode::D67, [156, 737, 868]),
+        ];
+        let size = (block.size.width(), block.size.height());
+        let rect = (block.x - 2, block.y - 2, size.0 + 2, size.1 + 2);
+        let [xx, xy, yy] = gradient_products(luma(self.source.as_deref(), rect)?, size);
+        let mut ranked = FACTORS_Q10.map(|(mode, [c, m, s])| (c * xx + m * xy + s * yy, mode));
+        ranked.sort_by_key(|&(change, _)| change);
+        Ok(ranked.map(|(_, mode)| mode))
+    }
+
     /// The SAD, or else the SATD, of the source against the prediction of each
-    /// of `modes` without an angle delta, at the value of the mode. For more
-    /// than 2 modes, one pass over the source costs the DC, vertical and
-    /// horizontal modes, which every such list has.
+    /// of `modes` without an angle delta, at the value of the mode. One pass over
+    /// the source costs the DC, vertical and horizontal modes of a list that
+    /// starts with them.
     pub(crate) fn fast_intra_costs(
         &mut self,
         block: &FastIntraBlock,
@@ -57,7 +83,8 @@ impl<T: ReconSample> TileSamples<T> {
         let (source, stride) = luma(self.source.as_deref(), (block.x, block.y, w, h))?;
         let size = dims((w, h))?;
         let mut costs = [0; 13];
-        let direct = if modes.len() > 2 { 3 } else { 0 };
+        let first = [IntraMode::Dc, IntraMode::Vertical, IntraMode::Horizontal];
+        let direct = if modes.starts_with(&first) { 3 } else { 0 };
         if direct > 0 {
             let (above, left) = edges.edges();
             let found = intra_costs((source, stride), above, left, edges.dc()?.to_u16(), sad);
@@ -89,18 +116,19 @@ impl<T: ReconSample> Edges<T> {
             .map_err(rule("fast intra plane"))?;
         let (stored, stride) = (plane.storage_size(), plane.stride_samples());
         let top = 1 + w + block.above_right;
-        if block.x - 1 + top > stored.width() || block.y + h > stored.height() {
+        if block.x - 1 + top > stored.width() || block.y + h + block.below_left > stored.height() {
             return Err(OUTSIDE);
         }
         let border = &plane.samples()[(block.y - 1) * stride + block.x - 1..];
         let (mut above, mut left) = ([T::default(); 129], [T::default(); 129]);
         above[..top].copy_from_slice(&border[..top]);
         above[top..=w + h].fill(border[top - 1]);
-        for (sample, row) in left[..=h].iter_mut().zip(border.chunks(stride)) {
+        let bottom = h + block.below_left;
+        for (sample, row) in left[..=bottom].iter_mut().zip(border.chunks(stride)) {
             *sample = row[0];
         }
-        let last = left[h];
-        left[h + 1..=w + h].fill(last);
+        let last = left[bottom];
+        left[bottom + 1..=w + h].fill(last);
         Ok(Self {
             size: block.size,
             bit_depth: workspace.info().bit_depth(),
@@ -169,11 +197,14 @@ impl<T: ReconSample> Edges<T> {
                     .map_err(rule("fast intra smooth"))?;
             }
             D45 | D67 | D203 => {
-                let angle = match y_mode {
-                    D45 => IntraDirectionalAngle::D45,
-                    D67 => IntraDirectionalAngle::D67,
-                    _ => IntraDirectionalAngle::D203,
+                let nominal = match y_mode {
+                    D45 => 45,
+                    D67 => 67,
+                    _ => 203,
                 };
+                let angle = wide_angle_mapped_p_angle(w, h, nominal);
+                let angle = IntraDirectionalAngle::try_from_p_angle(angle.unsigned_abs() as u16)
+                    .map_err(rule("fast intra angle"))?;
                 let edges = if angle.uses_above_edge() {
                     IntraDirectionalAngleEdges::above(&self.above[1..=w + h])
                 } else {
@@ -226,7 +257,9 @@ mod tests {
         let (source, frame) = (noise(1), noise(3));
         let mut tile = Samples::with_luma(&source, 64, bit_depth);
         tile.write_plane(PlaneId::Y, &frame);
-        for (log2_w, log2_h, above_right) in [(2, 2, 4), (3, 4, 8), (5, 3, 0), (4, 5, 16)] {
+        for (log2_w, log2_h, above_right, below_left) in
+            [(2, 2, 4, 0), (3, 4, 8, 8), (5, 3, 0, 32), (4, 5, 16, 0)]
+        {
             let size = IntraRectBlockSize::new(log2_w, log2_h).unwrap();
             let (x, y) = (8, 16);
             let block = FastIntraBlock {
@@ -234,6 +267,7 @@ mod tests {
                 y,
                 size,
                 above_right,
+                below_left,
             };
             for sad in [false, true] {
                 let list = tile.fast_intra_costs(&block, &INTRA_MODES, sad).unwrap();
@@ -248,6 +282,47 @@ mod tests {
                 .sum();
             let costs = tile.fast_intra_costs(&block, &[IntraMode::Vertical], true);
             assert_eq!(costs.unwrap()[IntraMode::Vertical as usize], vertical);
+        }
+    }
+
+    /// On stripes along each angle, the first direction of the ranking is the
+    /// one whose prediction costs least.
+    #[test]
+    fn stripes_rank_their_own_direction_first() {
+        const SIN_COS_Q10: [(IntraMode, i64, i64); 8] = [
+            (IntraMode::Vertical, 1024, 0),
+            (IntraMode::Horizontal, 0, -1024),
+            (IntraMode::D45, 724, 724),
+            (IntraMode::D135, 724, -724),
+            (IntraMode::D113, 943, -400),
+            (IntraMode::D157, 400, -943),
+            (IntraMode::D203, -400, -943),
+            (IntraMode::D67, 943, 400),
+        ];
+        const PERIOD: i64 = 12 << 10;
+        for (stripes, sin, cos) in SIN_COS_Q10 {
+            let sample = |at: i64| {
+                let across = (at % 64 * sin + at / 64 * cos).rem_euclid(PERIOD);
+                (across.min(PERIOD - across) / 32) as u16
+            };
+            let source: Vec<_> = (0..64 * 64).map(sample).collect();
+            let mut tile = Samples::with_luma(&source, 64, BitDepth::Eight);
+            tile.write_plane(PlaneId::Y, &source);
+            for (log2_w, log2_h) in [(2, 2), (3, 3), (4, 3), (3, 4), (4, 4)] {
+                let size = IntraRectBlockSize::new(log2_w, log2_h).unwrap();
+                let block = FastIntraBlock {
+                    x: 16,
+                    y: 16,
+                    size,
+                    above_right: size.height(),
+                    below_left: size.width(),
+                };
+                let ranked = tile.rank_directions(&block).unwrap();
+                let costs = tile.fast_intra_costs(&block, &ranked, true).unwrap();
+                let least = ranked.iter().min_by_key(|&&mode| costs[mode as usize]);
+                assert_eq!(ranked[0], stripes, "{log2_w} {log2_h}");
+                assert_eq!(least, Some(&stripes), "{log2_w} {log2_h}");
+            }
         }
     }
 }

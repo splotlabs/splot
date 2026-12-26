@@ -6,8 +6,8 @@
 use splot_recon::InterpolationFilter;
 
 use super::intra::{
-    INTER_INTRA_MODES, INTRA_MODES_L1, best_chroma_mode, choose_intra_leaf,
-    maybe_pick_screen_intra, probe_angle_deltas, score_intra_modes, try_intrabc_leaf,
+    PLAIN_INTRA_MODES, best_chroma_mode, choose_intra_leaf, maybe_pick_screen_intra,
+    score_intra_modes, try_intrabc_leaf, widen_intra_modes,
 };
 use super::{BlockCosts, FastMdInputs, single_inter_modes, tip_satd, trace_estimated};
 use crate::encoder_syntax::{
@@ -15,7 +15,6 @@ use crate::encoder_syntax::{
     InterPrediction, IntraTileSyntax, LeafBlock, MotionVector,
 };
 use crate::intra_frame::SourceResidualCoder;
-use crate::kernels::BlockDims;
 use crate::mode_decision::{codable, luma_prediction_satd};
 use crate::motion_search::MotionSearch;
 use crate::preset::FrameKind;
@@ -247,7 +246,7 @@ pub(crate) fn choose_leaf_shortlist(
         return inter_shortlist(syntax, coder, lambda, inputs, leaf, rect, motion);
     }
 
-    let (choice, _) = choose_intra_leaf(syntax, coder, lambda, inputs, leaf, None)?;
+    let choice = choose_intra_leaf(syntax, coder, lambda, inputs, leaf, None)?;
     Ok(single_list(choice))
 }
 
@@ -816,44 +815,17 @@ fn inter_shortlist(
     let can_intra = !skip_intra && syntax.intra_allowed(leaf);
     let intra_satd_floor = area.saturating_mul(if estimate_res { 3 } else { 2 });
     if can_intra && slots.best_inter().is_none_or(|b| b.satd > intra_satd_floor) {
-        let (mut intra_choice, _, mut intra_satd) = score_intra_modes(
+        let first = &PLAIN_INTRA_MODES[..5];
+        let (mut intra_choice, mut intra_satd) =
+            score_intra_modes(syntax, coder.trace.as_mut(), lambda, leaf, first, 0)?;
+        widen_intra_modes(
             syntax,
             coder.trace.as_mut(),
             lambda,
             leaf,
-            &INTER_INTRA_MODES,
-            false,
+            (first.len(), slots.best_inter().map(|b| b.satd)),
+            (&mut intra_choice, &mut intra_satd),
         )?;
-        let best_inter_satd = slots.best_inter().map_or(u64::MAX, |b| b.satd);
-        if fast_me == 0
-            && !estimate_res
-            && BlockDims::new(w, h).is_ok()
-            && intra_satd * 4 <= best_inter_satd.saturating_mul(5)
-        {
-            let (full_choice, _, full_satd) = score_intra_modes(
-                syntax,
-                coder.trace.as_mut(),
-                lambda,
-                leaf,
-                &INTRA_MODES_L1,
-                true,
-            )?;
-            if full_satd < intra_satd {
-                intra_choice = full_choice;
-                intra_satd = full_satd;
-            }
-        }
-        if fast_me == 0 && intra_choice.modes.y_mode.is_directional() {
-            intra_satd = probe_angle_deltas(
-                syntax,
-                coder.trace.as_mut(),
-                lambda,
-                leaf,
-                &[-1, 1],
-                &mut intra_choice,
-                intra_satd,
-            )?;
-        }
         if screen_tools
             && let Some(screen_satd) = maybe_pick_screen_intra(
                 syntax,

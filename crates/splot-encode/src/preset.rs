@@ -519,7 +519,8 @@ pub struct PresetParams {
     /// The leaves of the chosen partition tree are searched again and keep the
     /// choice with the lowest cost at final quality. The search is the full
     /// one, but an inter frame with an `intra_gate` below `255` searches the
-    /// staged list and the compounds. A frame coded in a single pass has no
+    /// staged list and the compounds, and all intra modes only when an intra
+    /// mode has the lowest cost. A frame coded in a single pass has no
     /// tree to refine. `All` at p2-p4, for mid and leaf frames at p1, and for
     /// key frames at p5; `Splits` for the other frames at p5 and at p6.
     pub leaf_refine: Levels<LeafRefine>,

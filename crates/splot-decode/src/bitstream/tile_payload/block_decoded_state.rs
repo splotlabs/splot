@@ -200,13 +200,7 @@ impl TileBlockDecodedState {
     }
 
     #[inline]
-    pub(crate) fn count_top_right_avail(
-        &self,
-        plane: usize,
-        x4: usize,
-        y4: usize,
-        w4: usize,
-    ) -> usize {
+    pub fn count_top_right_avail(&self, plane: usize, x4: usize, y4: usize, w4: usize) -> usize {
         if plane >= self.num_planes {
             return 0;
         }
@@ -222,13 +216,7 @@ impl TileBlockDecodedState {
     }
 
     #[inline]
-    pub(crate) fn count_bottom_left_avail(
-        &self,
-        plane: usize,
-        x4: usize,
-        y4: usize,
-        h4: usize,
-    ) -> usize {
+    pub fn count_bottom_left_avail(&self, plane: usize, x4: usize, y4: usize, h4: usize) -> usize {
         if plane >= self.num_planes {
             return 0;
         }
