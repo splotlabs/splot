@@ -683,6 +683,14 @@ impl GopPlanner {
             .map_or(self.scheduled_key, |cut| cut.min(self.scheduled_key))
     }
 
+    /// Whether the next [`Self::plan`] starts with a key frame, as far as the
+    /// frames of [`Self::set_window`] show it.
+    pub(crate) fn window_ends_at_key(&self) -> bool {
+        let next = self.next_display;
+        let cut = next <= self.window_end && self.next_cut() == Some(next);
+        cut || next == self.scheduled_key
+    }
+
     /// The number of frames from the next one, a key frame, to the key frame
     /// after it.
     pub(crate) fn key_distance(&self) -> usize {

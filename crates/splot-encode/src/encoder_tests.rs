@@ -497,6 +497,7 @@ fn a_flash_starts_no_key_frame() -> Result<()> {
     for (preset, overrides) in rows {
         let mut config = Config::new(64, 64);
         config.preset = Preset::new(preset)?;
+        config.rate_control = RateControlMode::Crf { crf: 30 };
         let named = |&(name, value): &(&str, &str)| (name.to_owned(), value.to_owned());
         config.preset_overrides = overrides.iter().map(named).collect();
         let waits = overrides.len() < low_delay.len();
@@ -614,7 +615,8 @@ fn a_window_searches_against_the_last_coded_frame() -> Result<()> {
     Ok(())
 }
 
-/// Encodes 20 panning frames `width` wide in `tiles` with a cut at 11,
+/// Encodes 48 panning frames `width` wide in `tiles` with a cut at 33, right
+/// after the frames that a plan reads,
 /// sending them `sends` at a time and then receiving up to `receives`
 /// packets, until the input ends.
 fn interleaved(
@@ -629,10 +631,10 @@ fn interleaved(
     let mut encoder = Encoder::new(config.clone())?;
     let mut bytes = Vec::new();
     let mut next = 0;
-    while next < 20 {
+    while next < 48 {
         for _ in 0..sends() {
-            if next < 20 {
-                let scene = u32::from(next >= 11);
+            if next < 48 {
+                let scene = u32::from(next >= 33);
                 let frame = crate::lookahead::tests::frame(&config, next, 2 * next as usize, scene);
                 encoder.send_frame(frame)?;
                 next += 1;
@@ -649,7 +651,7 @@ fn interleaved(
     for packet in drain(&mut encoder)? {
         bytes.extend(packet.data);
     }
-    assert_eq!(encoder.progress().frames().to_bits(), 20f64.to_bits());
+    assert_eq!(encoder.progress().frames().to_bits(), 48f64.to_bits());
     Ok(bytes)
 }
 
@@ -686,7 +688,7 @@ fn output_does_not_depend_on_the_call_pattern() -> Result<()> {
         let per_frame = interleaved(mode.clone(), || 1, || usize::MAX)?;
         assert!(!per_frame.is_empty());
         assert!(
-            per_frame == interleaved(mode.clone(), || 20, || 0)?,
+            per_frame == interleaved(mode.clone(), || 48, || 0)?,
             "{mode:?}"
         );
         for seed in [1, 7, 12_345] {
