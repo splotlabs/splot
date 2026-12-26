@@ -429,17 +429,19 @@ fn dynamic_mini_gop_decodes_to_recon_and_stays_deterministic() {
 #[test]
 fn mini_gops_are_as_long_as_the_prediction_reaches() {
     let vbr = RateControlMode::Vbr { bitrate_kbps: 200 };
-    let still: fn(&Config, u32) -> SourceFrame = |config, _| pan_frame(config, 0);
-    let cases: [(_, fn(&Config, u32) -> SourceFrame, &[u64]); 3] = [
-        (None, still, &[0, 32, 64]),
-        (Some(vbr), still, &[0, 16, 32, 48, 64]),
-        (None, ramp_frame, &[0, 8, 16, 24, 32, 40, 48, 56, 64]),
-    ];
-    for (mode, make, expected) in cases {
+    for (mode, moves, len) in [(None, false, 32), (Some(vbr), false, 16), (None, true, 8)] {
         let mut config = config(160, 64, BitDepth::Eight, 7, 160);
         config.rate_control = mode.unwrap_or(config.rate_control);
+        let make = |config: &Config, index| {
+            if moves {
+                ramp_frame(config, index)
+            } else {
+                pan_frame(config, 0)
+            }
+        };
         let (.., bases) = pyramid_stream(config, 2, 65, &make);
-        assert_eq!(bases.concat(), expected, "{mode:?}");
+        let expected: Vec<u64> = (0..65).step_by(len).collect();
+        assert_eq!(bases.concat(), expected, "{mode:?}, moves {moves}");
     }
 }
 
