@@ -60,9 +60,13 @@ fn pair_v4<const H: usize>(previous: __m512i, next: __m512i) -> __m512i {
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn row_sums16_v4<const P: usize>(row: &[u16], weights: &[__m512i; 4]) -> Option<__m512i> {
-    let distance = 2 * P - 1;
-    let chunk = row.get(..16 + distance)?;
+fn row_sums16_v4<const P: usize>(
+    row: &[u16],
+    weights: &[__m512i; 4],
+    reach: usize,
+) -> Option<__m512i> {
+    let distance = reach - 16;
+    let chunk = row.get(..reach)?;
     let lo = load_u16x16(chunk.first_chunk()?);
     let hi = load_u16x16(chunk[distance..].first_chunk()?);
     let src = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi);
@@ -185,7 +189,11 @@ fn strip16_v4<const H: usize, const V: usize, const DIRECT: bool>(
     sink: &mut Sink<'_>,
 ) -> bool {
     let (w, h, stride) = (block.w, block.h, block.stride);
-    let reach = if H == 0 { 16 } else { 15 + 2 * H };
+    let reach = match (H, V) {
+        (0, _) => 16,
+        (4, 1..) => block.horizontal.map_or(16, |t| 15 + 2 * t.count),
+        _ => 15 + 2 * H,
+    };
     let in_rows = if V > 0 { h + 2 * V - 1 } else { h };
     if w < 16 || h == 0 || stride < reach {
         return false;
@@ -216,10 +224,10 @@ fn strip16_v4<const H: usize, const V: usize, const DIRECT: bool>(
                     output,
                     stride,
                     max,
-                } if DIRECT => {
+                } => {
                     store_u16x16_at(output, r * *stride + col, clipped(row, *max));
                 }
-                Sink::Prep { output, stride } if DIRECT => {
+                Sink::Prep { output, stride } => {
                     store_i32x16_at(output, r * *stride + col, row);
                 }
                 Sink::PrepNarrow { output, stride } if !DIRECT => {
@@ -269,7 +277,7 @@ fn strip16_v4<const H: usize, const V: usize, const DIRECT: bool>(
         if V == 0 {
             for r in 0..h {
                 let row = &src[r * stride + c..];
-                let Some(s) = row_sums16_v4::<H>(row, &h_weights) else {
+                let Some(s) = row_sums16_v4::<H>(row, &h_weights, reach) else {
                     return false;
                 };
 
@@ -286,7 +294,7 @@ fn strip16_v4<const H: usize, const V: usize, const DIRECT: bool>(
             for k in 0..(2 * V - 1) {
                 let row = &src[k * stride + c..];
                 let cur = if H > 0 {
-                    let Some(s) = row_sums16_v4::<H>(row, &h_weights) else {
+                    let Some(s) = row_sums16_v4::<H>(row, &h_weights, reach) else {
                         return false;
                     };
                     round_v4::<3>(s)
@@ -304,7 +312,7 @@ fn strip16_v4<const H: usize, const V: usize, const DIRECT: bool>(
             for r in 0..h {
                 let row = &src[(r + 2 * V - 1) * stride + c..];
                 let cur = if H > 0 {
-                    let Some(s) = row_sums16_v4::<H>(row, &h_weights) else {
+                    let Some(s) = row_sums16_v4::<H>(row, &h_weights, reach) else {
                         return false;
                     };
                     round_v4::<3>(s)
@@ -336,21 +344,9 @@ fn strip16_v4<const H: usize, const V: usize, const DIRECT: bool>(
                 };
                 write(r, c, out);
                 if V > 1 {
-                    if 2 * V > 3 {
-                        ring[0] = ring[1];
-                    }
-                    if 2 * V > 4 {
-                        ring[1] = ring[2];
-                    }
-                    if 2 * V > 5 {
-                        ring[2] = ring[3];
-                    }
-                    if 2 * V > 6 {
-                        ring[3] = ring[4];
-                    }
-                    if 2 * V > 7 {
-                        ring[4] = ring[5];
-                    }
+                    ring = [
+                        ring[1], ring[2], ring[3], ring[4], ring[5], ring[6], ring[7], next_pair,
+                    ];
                     ring[2 * V - 3] = next_pair;
                 }
             }
@@ -358,48 +354,6 @@ fn strip16_v4<const H: usize, const V: usize, const DIRECT: bool>(
         col += 16;
     }
     true
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn dispatch_sink<const H: usize, const V: usize>(
-    block: &Block<'_, u16>,
-    sink: &mut Sink<'_>,
-) -> bool {
-    match sink {
-        Sink::Prep { .. } | Sink::PutWide { .. } => strip16_v4::<H, V, true>(block, sink),
-        _ => strip16_v4::<H, V, false>(block, sink),
-    }
-}
-macro_rules! dispatch_hv {
-    ($h:expr, $v:expr, $call:ident, $args:tt) => {
-        match ($h, $v) {
-            (0, 1) => $call::<0, 1> $args,
-            (0, 2) => $call::<0, 2> $args,
-            (0, 3) => $call::<0, 3> $args,
-            (0, 4) => $call::<0, 4> $args,
-            (1, 0) => $call::<1, 0> $args,
-            (1, 1) => $call::<1, 1> $args,
-            (1, 2) => $call::<1, 2> $args,
-            (1, 3) => $call::<1, 3> $args,
-            (1, 4) => $call::<1, 4> $args,
-            (2, 0) => $call::<2, 0> $args,
-            (2, 1) => $call::<2, 1> $args,
-            (2, 2) => $call::<2, 2> $args,
-            (2, 3) => $call::<2, 3> $args,
-            (2, 4) => $call::<2, 4> $args,
-            (3, 0) => $call::<3, 0> $args,
-            (3, 1) => $call::<3, 1> $args,
-            (3, 2) => $call::<3, 2> $args,
-            (3, 3) => $call::<3, 3> $args,
-            (3, 4) => $call::<3, 4> $args,
-            (4, 0) => $call::<4, 0> $args,
-            (4, 1) => $call::<4, 1> $args,
-            (4, 2) => $call::<4, 2> $args,
-            (4, 3) => $call::<4, 3> $args,
-            (4, 4) => $call::<4, 4> $args,
-            _ => false,
-        }
-    };
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
@@ -443,8 +397,31 @@ pub(crate) fn predict_v4(block: &Block<'_, u16>, sink: &mut Sink<'_>) -> bool {
     }
     let h = block.horizontal.map_or(0, |t| t.count);
     let v = block.vertical.map_or(0, |t| t.count);
-    if block.w >= 16 {
-        return dispatch_hv!(h, v, dispatch_sink, (block, sink));
+    if block.w < 16 {
+        return false;
     }
-    false
+    let direct = matches!(sink, Sink::PutWide { .. } | Sink::Prep { .. });
+    match (h, v) {
+        (0, 1) if direct => strip16_v4::<0, 1, true>(block, sink),
+        (0, 1) => strip16_v4::<0, 1, false>(block, sink),
+        (0, 2) if direct => strip16_v4::<0, 2, true>(block, sink),
+        (0, 2) => strip16_v4::<0, 2, false>(block, sink),
+        (0, 3) if direct => strip16_v4::<0, 3, true>(block, sink),
+        (0, 3) => strip16_v4::<0, 3, false>(block, sink),
+        (0, 4) if direct => strip16_v4::<0, 4, true>(block, sink),
+        (0, 4) => strip16_v4::<0, 4, false>(block, sink),
+        (1, 0) => strip16_v4::<1, 0, false>(block, sink),
+        (2, 0) => strip16_v4::<2, 0, false>(block, sink),
+        (3, 0) => strip16_v4::<3, 0, false>(block, sink),
+        (4, 0) => strip16_v4::<4, 0, false>(block, sink),
+        (1, 1) if direct => strip16_v4::<1, 1, true>(block, sink),
+        (1, 1) => strip16_v4::<1, 1, false>(block, sink),
+        (2, 2) => strip16_v4::<2, 2, false>(block, sink),
+        (3, 3) => strip16_v4::<3, 3, false>(block, sink),
+        (_, 1) => strip16_v4::<4, 1, false>(block, sink),
+        (_, 2) => strip16_v4::<4, 2, false>(block, sink),
+        (_, 3) => strip16_v4::<4, 3, false>(block, sink),
+        (_, 4) => strip16_v4::<4, 4, false>(block, sink),
+        _ => false,
+    }
 }
