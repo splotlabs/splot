@@ -82,7 +82,8 @@ impl Step {
 
     /// [`StepLanes::zero_below`].
     fn zero_below(self, rounding_q8: u32) -> i32 {
-        ((256 - rounding_q8) * self.recon(1)).div_ceil(256) as i32
+        let threshold = (256 - rounding_q8) * self.recon(1);
+        (threshold >> 8) as i32 + i32::from(rounding_q8 != 0)
     }
 }
 
@@ -342,8 +343,8 @@ struct StepLanes<S: Simd, V: QuantLanes<S, N>, const N: usize> {
     q2: V,
     max_level: V,
     reciprocal: V::Floats,
-    /// `ceil((256 - rounding) * r(1) / 256)`: a magnitude below it is below
-    /// `r(1)` and does not round up, so it quantizes to level 0.
+    /// Smallest nonzero magnitude. Below `r(1)` rounding requires a strict
+    /// threshold crossing. With rounding disabled, `r(1)` itself qualifies.
     zero_below: V,
 }
 
@@ -483,6 +484,11 @@ fn quantize_kernel<const ERROR: bool, const DEQUANT: bool>(
     levels: &mut [i32],
     dequant: &mut [i32],
 ) -> (usize, u64) {
+    if quantizer.weighted.is_some() {
+        return super::encode_simd!(Some(backend), simd => {
+            quantize_chunks::<_, i32x8<_>, 8, ERROR, DEQUANT, true>(simd, quantizer, coeffs, levels, dequant)
+        });
+    }
     #[cfg(target_arch = "x86_64")]
     if let Some(simd) = quantizer.wide_token(backend, coeffs.len()) {
         return simd.vectorize(
@@ -495,11 +501,7 @@ fn quantize_kernel<const ERROR: bool, const DEQUANT: bool>(
         );
     }
     super::encode_simd!(Some(backend), simd => {
-        if quantizer.weighted.is_some() {
-            quantize_chunks::<_, i32x8<_>, 8, ERROR, DEQUANT, true>(simd, quantizer, coeffs, levels, dequant)
-        } else {
-            quantize_chunks::<_, i32x8<_>, 8, ERROR, DEQUANT, false>(simd, quantizer, coeffs, levels, dequant)
-        }
+        quantize_chunks::<_, i32x8<_>, 8, ERROR, DEQUANT, false>(simd, quantizer, coeffs, levels, dequant)
     })
 }
 
@@ -539,7 +541,7 @@ fn quantize_chunks<
         StepLanes::<S, V, N>::splat(simd, quantizer.dc, rounding),
     );
     let limit = shared.limit;
-    let mut nonzero = V::splat(simd, 0);
+    let mut nonzero = 0usize;
     let mut error = [V::Widened::splat(simd, 0); 2];
     let mut quantize = {
         #[inline(always)]
@@ -556,20 +558,23 @@ fn quantize_chunks<
                     }
                 }
             };
-            if a.simd_lt(steps.zero_below.cast_unsigned()).all_true() {
+            let active = a.simd_ge(steps.zero_below.cast_unsigned()).to_bitmask();
+            if active == 0 {
                 *l = [0; N];
                 if let Some(d) = d {
                     *d = [0; N];
                 }
                 return add_error(c);
             }
-            let sign = c >> 31;
+            let negative = c.simd_lt(0);
             let level = magnitudes(&shared, steps, a.min(limit.cast_unsigned()).cast_signed());
-            nonzero += level.min(1);
-            ((level ^ sign) - sign).store_array(l);
+            nonzero += active.count_ones() as usize;
+            negative
+                .select(V::splat(simd, 0) - level, level)
+                .store_array(l);
             if let Some(d) = d {
-                let dq = ((level * steps.q2 + 4) >> shared.shift).min(limit - sign);
-                let dq = (dq ^ sign) - sign;
+                let dq = ((level * steps.q2 + 4) >> shared.shift).min(limit - negative.to_vector());
+                let dq = negative.select(V::splat(simd, 0) - dq, dq);
                 dq.store_array(d);
                 add_error(c - dq);
             }
@@ -596,10 +601,7 @@ fn quantize_chunks<
         l_tail.copy_from_slice(&l[..n]);
         d_tail.copy_from_slice(&d[..d_tail.len()]);
     }
-    (
-        nonzero.reduce_sum() as usize,
-        (error[0] + error[1]).reduce_sum().cast_unsigned(),
-    )
+    (nonzero, (error[0] + error[1]).reduce_sum().cast_unsigned())
 }
 
 /// The level magnitudes of values with the magnitudes `a <= limit`.
@@ -622,9 +624,9 @@ fn magnitudes<S: Simd, V: QuantLanes<S, N>, const N: usize>(
     let r2 = ((product + steps.q2 + steps.q2) >> shared.shift).min(shared.limit);
     let stay = r1.simd_gt(a);
     let (r, next) = (stay.select(r0, r1), stay.select(r1, r2));
-    let level = (estimate + 1 + stay.to_vector()).min(steps.max_level);
+    let level = stay.select(estimate, estimate + 1).min(steps.max_level);
     let up = ((a - r) << 8).simd_gt((next - r) * shared.threshold);
-    level - up.to_vector()
+    up.select(level + 1, level)
 }
 
 #[cfg(test)]
