@@ -307,19 +307,27 @@ pub(super) fn sad8x8_row<T: ReconSample>(
     reference: (&[T], usize),
     out: &mut [u32],
 ) {
-    super::encode_simd!(simd => {
-        #[cfg(target_arch = "x86_64")]
-        if out.len() >= 9
-            && let (Some(a), Some(b)) = (T::u8_slice(source.0), T::u8_slice(reference.0))
-            && let Some(t) = simd.level().as_avx2()
+    #[cfg(target_arch = "x86_64")]
+    if out.len() >= 9
+        && let (Some(a), Some(b)) = (T::u8_slice(source.0), T::u8_slice(reference.0))
+    {
+        let backend = crate::simd_backend();
+        let (src, refs) = ((a, source.1), (b, reference.1));
+        if out.len() >= 18
+            && let Some(v4) = backend.and_then(SimdBackend::avx512_v4)
+            && splot_recon::encode_v4::motion::sad8x8_row_v4(v4, src, refs, out)
         {
-            byte_offsets(t, (a, source.1), (b, reference.1), out);
-        } else {
-            fill_sads(simd, source, reference, 0..out.len(), out);
+            return;
         }
-        #[cfg(not(target_arch = "x86_64"))]
-        fill_sads(simd, source, reference, 0..out.len(), out);
-    });
+        return super::encode_simd!(backend, simd => {
+            if let Some(t) = simd.level().as_avx2() {
+                byte_offsets(t, src, refs, out);
+            } else {
+                fill_sads(simd, source, reference, 0..out.len(), out);
+            }
+        });
+    }
+    super::encode_simd!(simd => fill_sads(simd, source, reference, 0..out.len(), out));
 }
 
 #[cfg(target_arch = "x86_64")]
