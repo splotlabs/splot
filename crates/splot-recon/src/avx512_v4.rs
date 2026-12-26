@@ -213,7 +213,6 @@ v4_entries! {
     fn compound_blend_uniform_u8(pred0: &[i32], pred1: &[i32], w: usize, h: usize, max_sample: i32, output: &mut [u8], stride: usize) -> bool => crate::compound_blend_v4::blend_compound_uniform_u8_v4_impl;
     fn compound_blend_uniform_u16(pred0: &[i32], pred1: &[i32], w: usize, h: usize, max_sample: i32, output: &mut [u16], stride: usize) -> bool => crate::compound_blend_v4::blend_compound_uniform_u16_v4_impl;
     fn encode_satd_8x8_block(src: &[u16], src_stride: usize, pred: &[u16], pred_stride: usize, width: usize, height: usize) -> Option<u64> => crate::encode_v4::distortion::satd_8x8_block_v4_impl;
-    fn encode_sad_u16(src: &[u16], src_stride: usize, pred: &[u16], pred_stride: usize, width: usize, height: usize) -> Option<u32> => crate::encode_v4::distortion::sad_u16_v4_impl;
     fn encode_residual_u16(src: &[u16], src_stride: usize, pred: &[u16], pred_stride: usize, width: usize, height: usize, out: &mut [i32]) -> bool => crate::encode_v4::distortion::residual_u16_v4_impl;
     fn encode_sad_row_candidates(src: &[u16], src_stride: usize, pred: &[u16], pred_stride: usize, height: usize, out: &mut [u32]) -> bool => crate::encode_v4::distortion::sad_row_candidates_v4_impl;
     fn encode_fast_bilinear_predict(pred: &[u16], pred_stride: usize, dst: &mut [u16], dims: (usize, usize), frac: (u32, u32)) -> bool => crate::encode_v4::motion::fast_bilinear_predict_v4_impl;
