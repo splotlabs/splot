@@ -273,22 +273,6 @@ fn cfl_selection(depth: BitDepth) {
     }
 }
 
-fn hme_implementation(id: &str, wide: bool) -> Implementation<'_> {
-    let be = crate::test_simd_backend();
-    let isa = if wide && be.name() == "avx512" {
-        "avx512"
-    } else if matches!(build_backend(), "avx2" | "avx512") {
-        build_backend()
-    } else {
-        be.without_avx512().name()
-    };
-    let source = match isa {
-        "avx2" | "avx512" => KernelSource::NativeSimd(isa),
-        _ => KernelSource::generic(isa),
-    };
-    Implementation::new(id, source)
-}
-
 fn half_rows<T: ReconSample + Debug + PartialEq>(depth: BitDepth, top: &[T], bottom: &[T]) {
     let sample_bytes = size_of::<T>();
     for (suffix, n) in [("", 256usize), ("/15", 15), ("/16", 16), ("/17", 17)] {
@@ -329,8 +313,26 @@ pub(super) fn motion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) 
     }
     let source: Vec<_> = source.iter().map(|&x| x as u8).collect();
     let prediction: Vec<_> = prediction.iter().map(|&x| x as u8).collect();
+    let backend = crate::test_simd_backend();
+    splot_core::with_simd!(backend, simd => hme_cases(
+        motion::Grid { simd, backend: Some(backend) }, &source, &prediction,
+    ));
+}
+
+fn hme_cases<S: fearless_simd::Simd>(kernel: motion::Grid<S>, source: &[u8], prediction: &[u8]) {
+    let backend = kernel.backend.expect("bound HME backend");
+    let isa = super::super::level_name(kernel.simd.level());
+    let implementation = |id, wide: bool| {
+        let isa = if wide { backend.name() } else { isa };
+        let source = match isa {
+            "avx2" | "avx512" => KernelSource::NativeSimd(isa),
+            _ => KernelSource::generic(isa),
+        };
+        Implementation::new(id, source).bound(isa)
+    };
+    let depth = BitDepth::Eight;
     let mut baseline_sads = [[0; 4]; 16];
-    ScalarKernels.sad8x8_x4((&source, 32), (&prediction, 35), 4, &mut baseline_sads);
+    motion::sad8x8_x4_scalar((source, 32), (prediction, 35), 4, &mut baseline_sads);
     for (suffix, cols, rows) in [
         ("", 4, 4),
         ("/one_column", 1, 1),
@@ -363,15 +365,19 @@ pub(super) fn motion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) 
                 )
             },
         );
-        let implementation = hme_implementation("encoder-hme-grid-sad", cols == 8);
-        pair!(case, implementation, initial, |kernel, dst| {
-            kernel.sad8x8_x4(
-                (black_box(src), stride),
-                (black_box(pred), pred_stride),
-                cols,
-                &mut dst[..blocks],
-            );
-        });
+        let source = (black_box(src), stride);
+        let reference = (black_box(pred), pred_stride);
+        case.pair(
+            implementation("encoder-hme-grid-sad", cols == 8),
+            initial,
+            |dst| motion::sad8x8_x4_scalar(source, reference, cols, &mut dst[..blocks]),
+            |dst| {
+                splot_core::in_scope!(
+                    kernel.simd,
+                    kernel.sad8x8_x4(source, reference, cols, &mut dst[..blocks])
+                );
+            },
+        );
     }
     let initial = || [[u32::MAX; 4]; 5];
     let sads_bytes = || {
@@ -394,9 +400,17 @@ pub(super) fn motion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) 
             )
         },
     );
-    pair!(case, "encoder-hme-sad-quads", initial, |kernel, dst| {
-        kernel.sad_quads(black_box(&baseline_sads), 4, &mut dst[..4]);
-    });
+    case.pair(
+        Implementation::new("encoder-hme-sad-quads", KernelSource::generic(isa)).bound(isa),
+        initial,
+        |dst| motion::sad_quads_scalar(black_box(&baseline_sads), 4, &mut dst[..4]),
+        |dst| {
+            splot_core::in_scope!(
+                kernel.simd,
+                kernel.sad_quads(black_box(&baseline_sads), 4, &mut dst[..4])
+            );
+        },
+    );
     for (name, mixed) in [("keep_best", false), ("keep_best/mixed", true)] {
         let mv = [7, -2];
         let begin: [motion::Motion; 16] = std::array::from_fn(|i| {
@@ -431,14 +445,20 @@ pub(super) fn motion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) 
             ),
             || fingerprint(sads_bytes().chain(state_bytes())),
         );
-        pair!(
-            case,
-            hme_implementation("encoder-hme-keep-best", false),
+        case.pair(
+            implementation("encoder-hme-keep-best", false),
             initial,
-            |kernel, dst| {
+            |dst| {
                 restore(dst);
-                kernel.keep_best(black_box(&baseline_sads), mv, &mut dst[..16]);
-            }
+                motion::keep_best_scalar(black_box(&baseline_sads), mv, &mut dst[..16]);
+            },
+            |dst| {
+                restore(dst);
+                splot_core::in_scope!(
+                    kernel.simd,
+                    kernel.keep_best(black_box(&baseline_sads), mv, &mut dst[..16])
+                );
+            },
         );
         case.restore_control(
             "restore-hme-winners",
