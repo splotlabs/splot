@@ -532,11 +532,11 @@ preset_table! {
         "Pyramid layers below the base that later frames may reference. Use 255 for every layer."
         reference_layers:      [  255,     2,     2,     2,     2,     2,     2,     2,     2,     2,     2],
         "Block-level temporal model strength, in percent." [0, 200]
-        tpl_delta_q:           [   60,    60,    60,    60,    60,    60,    60,    60,    60,    60,    60],
+        tpl_delta_q:           [   80,    80,    80,    80,    80,    80,    80,    80,    80,    80,    60],
         "Adaptive mini-GOP sizing, and a temporal model that searches every reference of the decoded picture buffer."
         tpl_pyramid:           [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true, false],
         "Strength of variance-based adaptive quantization, in percent." [0, 200]
-        ssim_aq:               [   10,    10,    10,    10,    10,    10,    10,     0,     0,     0,     0],
+        ssim_aq:               [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Enable segmentation (1: 4-seg ALT_Q; 2: ext seg, SKIP/GLOBALMV, temporal, per-seg QM). Lossless requires 0." [0, 2]
         segmentation:          [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Number of neighboring frames per side for temporal filtering. Zero disables it." [0, 8]

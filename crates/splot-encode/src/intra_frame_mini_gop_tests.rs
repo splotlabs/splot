@@ -385,17 +385,7 @@ fn wave_stream(threads: usize) -> (Vec<Vec<u8>>, Vec<u8>, Vec<Vec<u64>>) {
 #[test]
 fn waves_of_mini_gops_code_the_same_stream_on_any_thread_count() {
     let (units, recon, bases) = wave_stream(1);
-    let expected: [&[u64]; 9] = [
-        &[0],
-        &[8, 16],
-        &[24],
-        &[26],
-        &[],
-        &[27],
-        &[35, 43],
-        &[45],
-        &[],
-    ];
+    let expected: [&[u64]; 6] = [&[0], &[16, 24, 26], &[], &[27], &[43, 45], &[]];
     assert_eq!(bases, expected);
     assert_same_samples(&decode(&units.concat()), &recon, "waves");
     each_case([2, 8], |threads| {
@@ -431,6 +421,25 @@ fn dynamic_mini_gop_decodes_to_recon_and_stays_deterministic() {
             let (other, ..) = pyramid_stream(cfg.clone(), threads, 30, &mixed_motion_frame);
             assert!(other == units, "{format:?} {depth:?} {threads}T mismatch");
         }
+    }
+}
+
+/// A mini-GOP grows to 32 frames while inter prediction works across it, to 16 under
+/// a bitrate, and stays at 8 when the scene moves too fast.
+#[test]
+fn mini_gops_are_as_long_as_the_prediction_reaches() {
+    let vbr = RateControlMode::Vbr { bitrate_kbps: 200 };
+    let still: fn(&Config, u32) -> SourceFrame = |config, _| pan_frame(config, 0);
+    let cases: [(_, fn(&Config, u32) -> SourceFrame, &[u64]); 3] = [
+        (None, still, &[0, 32, 64]),
+        (Some(vbr), still, &[0, 16, 32, 48, 64]),
+        (None, ramp_frame, &[0, 8, 16, 24, 32, 40, 48, 56, 64]),
+    ];
+    for (mode, make, expected) in cases {
+        let mut config = config(160, 64, BitDepth::Eight, 7, 160);
+        config.rate_control = mode.unwrap_or(config.rate_control);
+        let (.., bases) = pyramid_stream(config, 2, 65, &make);
+        assert_eq!(bases.concat(), expected, "{mode:?}");
     }
 }
 

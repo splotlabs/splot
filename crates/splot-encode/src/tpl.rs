@@ -43,10 +43,15 @@ use crate::lookahead::{BLOCK, BlockMotion, Lookahead};
 use crate::rate_control::FrameType;
 use crate::rd::log2_q8;
 
-/// The largest qindex decrease the model gives a frame.
+/// The largest qindex decrease the model gives a frame between the base frames, and a
+/// superblock.
 pub(crate) const MAX_TPL_QINDEX_DECREASE: i32 = 32;
+/// The largest qindex decrease of a base frame.
+const MAX_BASE_DECREASE: i32 = 38;
 /// The largest qindex decrease of a key frame.
 const MAX_KEY_DECREASE: i32 = 56;
+/// The largest qindex decrease of a key frame in percent of the base qindex.
+const MAX_KEY_DECREASE_PERCENT: i32 = 45;
 /// The qindex offset of a frame that passes nothing on.
 const UNUSED_FRAME_OFFSET: i32 = 3;
 /// The qindex offset of a base frame that passes nothing on.
@@ -428,7 +433,7 @@ fn qindex_offset(decrease: i32, frame: &GopFrame, raise: i32, base_q8: Option<u8
             if decrease == 0 {
                 UNUSED_BASE_OFFSET
             } else {
-                -decrease.min(MAX_TPL_QINDEX_DECREASE)
+                -decrease.min(MAX_BASE_DECREASE)
             }
         } else if frame.refresh_frame_flags == 0 {
             UNUSED_FRAME_OFFSET
@@ -441,11 +446,11 @@ fn qindex_offset(decrease: i32, frame: &GopFrame, raise: i32, base_q8: Option<u8
 
 /// Key frames anchor the frames up to the next key frame, not only their mini-GOP:
 /// when the propagation persists past one mini-GOP (`decrease > 16`), their
-/// decrease grows faster, up to 35% of the base qindex.
+/// decrease grows faster, up to [`MAX_KEY_DECREASE_PERCENT`].
 fn key_decrease(decrease: i32, base_q8: Option<u8>) -> i32 {
     let extra = (decrease - 16).max(0) * 3 / 4;
     let cap = base_q8.map_or(MAX_KEY_DECREASE, |q8| {
-        (i32::from(q8) * 35 / 100).clamp(26, MAX_KEY_DECREASE)
+        (i32::from(q8) * MAX_KEY_DECREASE_PERCENT / 100).clamp(26, MAX_KEY_DECREASE)
     });
     (decrease + extra).min(cap)
 }
@@ -835,9 +840,9 @@ mod tests {
         assert_eq!(offsets(0, 6), [0, 10, 7, 9, 9]);
         assert_eq!(offsets(12, 6), [-6, -6, -2, 0, 9]);
         assert_eq!(offsets(24, 6), [-24, -18, -11, -9, 9]);
-        assert_eq!(offsets(99, 6), [-50, -26, -25, -23, 9]);
+        assert_eq!(offsets(99, 6), [-50, -32, -25, -23, 9]);
         assert_eq!(key_decrease(12, Some(80)), 12);
-        assert_eq!(key_decrease(99, Some(80)), 28);
+        assert_eq!(key_decrease(99, Some(80)), 36);
         assert_eq!(key_decrease(99, Some(255)), MAX_KEY_DECREASE);
     }
 

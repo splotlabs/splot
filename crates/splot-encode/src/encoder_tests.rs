@@ -792,11 +792,11 @@ fn custom_rate_controller_gets_each_reference_before_the_next_wave() -> Result<(
     Ok(())
 }
 
-/// The lookahead sets the packet delay: 32 frames where a mini-GOP can grow to
-/// 16, else two and a half mini-GOPs.
+/// The lookahead sets the packet delay: 64 frames where a mini-GOP can grow to
+/// 32, else two and a half mini-GOPs.
 #[test]
 fn the_mini_gop_size_sets_the_packet_delay() -> Result<()> {
-    for (preset, expected) in [(6, 31), (10, 19)] {
+    for (preset, expected) in [(6, 63), (10, 19)] {
         let mut config = Config::new(16, 16);
         config.preset = Preset::new(preset)?;
         let delay = Encoder::new(config)?.packet_delay().frames;

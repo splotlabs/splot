@@ -1236,17 +1236,21 @@ impl Encoder {
     }
 
     /// `max_len` frames, or fewer when the base frame of such a mini-GOP is too
-    /// far from the last one: half as many while inter prediction loses against
-    /// intra in [`MAX_BASE_INTRA_PERCENT`] of its blocks.
+    /// far from the last one: the next smaller power of two while inter prediction
+    /// loses against intra in too many of its blocks.
     fn choose_mini_gop_len(&mut self, planner: &GopPlanner, max_len: usize) -> usize {
         let anchor = planner.next_display().saturating_sub(1);
-        let shortest = if self.lookahead.is_screen { 4 } else { 8 };
+        let (shortest, max_intra_percent) = if self.lookahead.is_screen {
+            (4, 15)
+        } else {
+            (8, 35)
+        };
         let mut len = max_len;
         while len > shortest
             && let Some(percent) = self.lookahead.intra_percent(anchor + len as u64, anchor)
-            && percent >= MAX_BASE_INTRA_PERCENT
+            && percent >= max_intra_percent
         {
-            len /= 2;
+            len = len.div_ceil(2).next_power_of_two();
         }
         len
     }
@@ -1915,10 +1919,6 @@ fn row_setups(
 pub(crate) fn gop_planner(config: &Config, params: &PresetParams) -> Result<GopPlanner> {
     gop_planner_with_pyramid(config, params, false, params.tpl_pyramid)
 }
-
-/// From this share of intra blocks, in percent, a base frame is too far from the
-/// last one.
-const MAX_BASE_INTRA_PERCENT: usize = 35;
 
 fn base_mini_gop_size(config: &Config, params: &PresetParams) -> u8 {
     if config.embedded_layers > 1 {
