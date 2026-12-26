@@ -473,7 +473,7 @@ fn short_grain_overlaps_match_scalar_and_preserve_guards() {
                         let mut out = [i16::MIN; 18];
                         let range = (i32::from(lo), i32::from(hi));
                         splot_core::with_simd!(be, simd => super::blend_noise_row(
-                            simd, be, &mut out[1..], &old[..len], &new, [a, b], range,
+                            simd, &mut out[1..], &old[..len], &new, [a, b], range,
                         ));
                         assert_eq!(out, expected);
                     }
@@ -558,18 +558,24 @@ fn film_grain_large_stripe_matches_oracle() {
     let (mut rng, base) = (TestRng(0x5a17_9c31_d4e2_6b0f), film_grain_model());
     let pt = FilmGrainScalingPoint::new;
     let cases = [
-        (PixelFormat::Yuv420, 513, 65, false, 0u8, 0usize),
-        (PixelFormat::Yuv420, 513, 65, true, 1, 1),
-        (PixelFormat::Yuv444, 128, 65, false, 2, 2),
-        (PixelFormat::Yuv444, 129, 65, true, 0, 3),
-        (PixelFormat::Yuv420, 513, 65, false, 0, 3),
-        (PixelFormat::Yuv444, 129, 65, false, 1, 3),
-        (PixelFormat::Yuv420, 513, 65, false, 1, 2),
-        (PixelFormat::Yuv420, 513, 65, true, 2, 3),
+        (PixelFormat::Yuv420, 513, 65, true, false, 0u8, 0usize),
+        (PixelFormat::Yuv420, 513, 65, true, true, 1, 1),
+        (PixelFormat::Yuv444, 128, 65, true, false, 2, 2),
+        (PixelFormat::Yuv444, 129, 65, true, true, 0, 3),
+        (PixelFormat::Yuv420, 513, 65, true, false, 0, 3),
+        (PixelFormat::Yuv444, 129, 65, true, false, 1, 3),
+        (PixelFormat::Yuv420, 513, 65, true, false, 1, 2),
+        (PixelFormat::Yuv420, 513, 65, true, true, 2, 3),
+        (PixelFormat::Yuv420, 256, 1, true, false, 0, 3),
+        (PixelFormat::Yuv420, 129, 17, false, false, 0, 2),
+        (PixelFormat::Yuv444, 128, 17, false, true, 1, 3),
+        (PixelFormat::Yuv422, 257, 18, false, false, 0, 3),
     ];
-    for (idx, &(fmt, width, height, from_luma, table_kind, pattern)) in cases.iter().enumerate() {
+    for (idx, &(fmt, width, height, block32, from_luma, table_kind, pattern)) in
+        cases.iter().enumerate()
+    {
         let mut model = base.clone();
-        (model.overlap_flag, model.film_grain_block_size) = (true, true);
+        (model.overlap_flag, model.film_grain_block_size) = (true, block32);
         model.chroma_scaling_from_luma = from_luma;
         model.clip_to_restricted_range = idx & 1 != 0;
         let pts = match table_kind {

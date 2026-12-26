@@ -19,7 +19,9 @@ use super::*;
 use crate::config::{Config, RateControlMode, TileLayout};
 use crate::error::Error;
 use crate::preset::Preset;
-use crate::test_support::{assert_same_samples, avm_decode, avm_decoder, decode, encode_units};
+use crate::test_support::{
+    assert_same_samples, avm_decode, decode, encode_units, required_avm_decoder,
+};
 
 /// Independent brute-force § 7.2 `bru_region_valid()` checker for tests.
 fn bru_region_valid_reference(sb_rows: usize, sb_cols: usize, modes: &[BruMode]) -> bool {
@@ -342,7 +344,7 @@ fn bru_inactive_and_partial_active_roundtrip_and_validate() {
     let f1 = make_frame(&config, 1, 0); // identical to f0 -> bru_inactive = 1
     let f2 = patch_luma_rect(&config, &f0, 2, (0, 0, 48, 48), 90); // top-left SB only -> bru_inactive = 0
     let f3 = patch_luma_rect(&config, &f0, 3, (0, 0, 48, 48), 90); // identical to f2 -> bru_inactive = 1
-    let f4 = make_frame(&config, 4, 77); // full-frame change -> use_bru = 0
+    let f4 = make_frame(&config, 4, 12); // a pan of the frame, no cut -> use_bru = 0
     let f5 = patch_luma_rect(&config, &f4, 5, (128, 80, 64, 64), 80); // bottom-right border SB -> bru_inactive = 0
 
     let units = encode_units(&config, [f0, f1, f2, f3, f4, f5]);
@@ -532,9 +534,7 @@ fn bru_single_ref_and_4px_border_and_segmentation_roundtrip() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_oracle_bru_8bit_420_single_and_multi_tile() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
 
     let mut cfg = low_delay_bru_config(200, 152, 6);
     cfg.rate_control = RateControlMode::Crf { crf: 32 };
@@ -615,9 +615,7 @@ fn avm_oracle_bru_8bit_420_single_and_multi_tile() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_oracle_bru_10bit_and_444_with_loop_filters() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
 
     let mut cfg10 = low_delay_bru_config(256, 192, 4);
     cfg10.bit_depth = BitDepth::Ten;

@@ -315,6 +315,10 @@ pub(crate) struct Recording<'a, C> {
 }
 
 impl<C: ResidualCoder> ResidualCoder for Recording<'_, C> {
+    fn start_leaf(&mut self, leaf: &LeafBlock) -> core::result::Result<(), TileWriterError> {
+        self.coder.start_leaf(leaf)
+    }
+
     fn needs_prediction(&self) -> bool {
         self.coder.needs_prediction()
     }

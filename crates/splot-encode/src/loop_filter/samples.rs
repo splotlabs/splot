@@ -23,7 +23,7 @@ use crate::encoder_syntax::{
 };
 use crate::error::{Error, Result};
 use crate::frame::{ByDepth, MixedDepths, by_depth, depth_methods};
-use crate::kernels::kernels;
+use crate::kernels::sse_rows;
 use crate::kernels::wiener::{LumaAccumulator, WienerStats};
 use crate::padded_source::{PaddedSource, Source};
 
@@ -58,6 +58,7 @@ pub(super) enum Stage {
 
 /// The source, the reconstruction, and the filtered frames that a search keeps.
 pub(super) struct Frames<'a, T: ReconSample> {
+    backend: Option<splot_core::simd::SimdBackend>,
     seq: &'a SequenceHeader,
     recorder: &'a FilterRecorder,
     source: [Option<PlaneSlice<'a, T>>; 3],
@@ -213,6 +214,7 @@ impl<'a, T: ReconSample> Frames<'a, T> {
             return Err(Error::ReconSizeMismatch);
         }
         Ok(Self {
+            backend: crate::simd_backend(),
             seq,
             recorder,
             source,
@@ -338,7 +340,9 @@ impl<T: CodecSample> Frames<'_, T> {
         let sse = |&(plane, rect): &Region| {
             let coded = frame.plane(PLANE_IDS[plane]);
             let pair = self.source[plane].zip(coded);
-            pair.map_or(0, |(source, coded)| plane_sse(source, coded, rect))
+            pair.map_or(0, |(source, coded)| {
+                plane_sse(self.backend, source, coded, rect)
+            })
         };
         regions.iter().map(sse).collect()
     }
@@ -350,12 +354,13 @@ pub(crate) fn frame_sse<T: ReconSample>(
     source: [Option<PlaneSlice<'_, T>>; 3],
     frame: &DecodedFrame<T>,
 ) -> Result<[u64; 3]> {
+    let backend = crate::simd_backend();
     let mut sse = [0; 3];
     let planes = PLANE_IDS.map(|id| frame.plane(id));
     for (sse, pair) in sse.iter_mut().zip(source.into_iter().zip(planes)) {
         match pair {
             (Some(source), Some(plane)) if source.visible_size() == plane.visible_size() => {
-                *sse = plane_sse(source, plane, WHOLE);
+                *sse = plane_sse(backend, source, plane, WHOLE);
             }
             (None, None) => {}
             _ => return Err(Error::ReconSizeMismatch),
@@ -367,6 +372,7 @@ pub(crate) fn frame_sse<T: ReconSample>(
 /// SSE of `plane` against `source` over the visible part of
 /// `(left, top, width, height)`.
 pub(super) fn plane_sse<T: ReconSample>(
+    backend: Option<splot_core::simd::SimdBackend>,
     source: PlaneSlice<'_, T>,
     plane: &Plane<T>,
     (left, top, width, height): (usize, usize, usize, usize),
@@ -374,14 +380,14 @@ pub(super) fn plane_sse<T: ReconSample>(
     let right = left.saturating_add(width).min(source.width());
     let bottom = top.saturating_add(height).min(source.height());
     let stride = plane.stride_samples();
-    let kernels = kernels();
-    (top..bottom)
-        .map(|row| {
+    sse_rows(
+        backend,
+        (top..bottom).map(|row| {
             let coded = plane
                 .samples()
                 .get(row * stride + left..row * stride + right);
             let original = source.row(row).get(left..right);
-            kernels.sse_row(coded.unwrap_or(&[]), original.unwrap_or(&[]))
-        })
-        .sum()
+            (coded.unwrap_or(&[]), original.unwrap_or(&[]))
+        }),
+    )
 }

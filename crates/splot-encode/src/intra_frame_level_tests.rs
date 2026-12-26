@@ -245,9 +245,7 @@ fn requested_levels_decode_to_the_encoder_recon() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_requested_levels_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for format in [
         (PixelFormat::Yuv420, BitDepth::Eight),
         (PixelFormat::Yuv444, BitDepth::Ten),

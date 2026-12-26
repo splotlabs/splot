@@ -98,12 +98,6 @@ pub fn predict_intra_dc_rect_value<T: ReconSample>(
     predict_intra_dc_rect_value_from_sums(bit_depth, size, left_sum, above_sum)
 }
 
-#[cfg(test)]
-#[inline]
-pub(crate) fn palette_kernel(backend: SimdBackend, len: usize) -> SimdBackend {
-    palette_kernel_for::<u16>(backend, len)
-}
-
 #[inline]
 fn palette_kernel_for<P: PaletteSample>(backend: SimdBackend, len: usize) -> SimdBackend {
     if len >= P::AVX512_MIN_LEN && len.is_multiple_of(64) {

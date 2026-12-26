@@ -77,7 +77,14 @@ impl<T: ReconSample> TileSamples<T> {
         if !search.any_non_uniform(plane, rect) {
             return Ok(None);
         }
-        Ok(step_search(plane, rect, &valid, price, seed))
+        Ok(step_search(
+            Some(self.backend),
+            plane,
+            rect,
+            &valid,
+            price,
+            seed,
+        ))
     }
 
     /// [`BvSearch::has_exact_copy`] of the luma `rect`.
@@ -121,7 +128,13 @@ impl<T: ReconSample> TileSamples<T> {
             return self.subpel_sse(rect, mv).map(Some);
         }
         let step = (i64::from(mv[0] / 8), i64::from(mv[1] / 8));
-        let copy = copy_cost(self.luma_plane()?, rect, &|_| true, step);
+        let copy = copy_cost(
+            Some(self.backend),
+            self.luma_plane()?,
+            rect,
+            &|_| true,
+            step,
+        );
         Ok(copy.map(|(_, sse)| sse))
     }
 
@@ -153,7 +166,7 @@ impl<T: ReconSample> TileSamples<T> {
         let copy = front(&mut self.trial, w * h);
         subpel_predict_block_strided_into_with(self.backend, &view, &params, copy, w)
             .map_err(rule("block copy"))?;
-        Ok(kernels().sse(block, stride, copy, w, size))
+        Ok(kernels().sse(Some(self.backend), (block, stride), (copy, w), size))
     }
 
     /// The padded luma source and its stride.

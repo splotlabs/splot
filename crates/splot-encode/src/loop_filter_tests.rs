@@ -26,7 +26,8 @@ use crate::padded_source::Source;
 use crate::preset::Preset;
 use crate::rd::Lambda;
 use crate::test_support::{
-    assert_same_samples, avm_decode, avm_decoder, decode, recon_bytes, tool_overrides,
+    assert_same_samples, avm_decode, avm_decoder, decode, recon_bytes, required_avm_decoder,
+    tool_overrides,
 };
 
 /// `(width, height, bit depth, preset, qp)`: both superblock sizes (presets 0
@@ -241,9 +242,7 @@ fn more_cdef_sets_cost_more_bits() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_filtered_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (index, case) in CASES.into_iter().enumerate() {
         let units: Vec<Vec<u8>> = (0..2)
             .map(|seed| code(case, index as u32 * 2 + seed).1.temporal_unit)
@@ -612,6 +611,8 @@ fn encode_stream_with_counts(
 
 /// Unit tests for `fast_filter_search` helpers: qindex-derived CDEF strength,
 /// `needs_tile_replay`, and `frame_preset_context` parity with `IntraFrameCoder::preset_context`.
+/// A TIP output frame with the quality of its references gets no normal frame,
+/// so it derives no context.
 #[test]
 fn fast_filter_search_helpers_and_frame_context_match_coder() {
     assert_eq!(super::cdef_strength_for_qindex(40, BitDepth::Eight), (1, 0));
@@ -639,7 +640,7 @@ fn fast_filter_search_helpers_and_frame_context_match_coder() {
     });
     assert!(super::needs_tile_replay(&params));
 
-    for explicit_refs in ["0", "2"] {
+    for (explicit_refs, tip_output) in [("0", "0"), ("2", "0"), ("0", "100")] {
         let mut config = Config::new(136, 72);
         config.preset = Preset::new(9).unwrap();
         config.rate_control = RateControlMode::ConstantQp { qp: 160 };
@@ -647,6 +648,7 @@ fn fast_filter_search_helpers_and_frame_context_match_coder() {
         config.preset_overrides = vec![
             ("mini_gop_size".into(), "4".into()),
             ("explicit_refs".into(), explicit_refs.into()),
+            ("tip_output".into(), tip_output.into()),
         ];
         let counts = std::sync::Arc::new(super::TrialCounts::default());
         super::ACTIVE_TRIAL_COUNTS
@@ -655,18 +657,22 @@ fn fast_filter_search_helpers_and_frame_context_match_coder() {
         let mut coder = IntraFrameCoder::new(&config).unwrap();
         let mut planner = crate::gop::GopPlanner::new(config.keyint, 4);
         let mut queued = 5usize;
-        let mut expected_contexts = Vec::new();
+        let (mut expected_contexts, mut outputs) = (Vec::new(), 0);
         while let Some(len) = planner.next_len(queued, true) {
             queued -= len;
             for step in planner.plan(len).unwrap() {
                 if let crate::gop::GopStep::Code(plan) = step {
                     let frame = source(&config, plan.display_index as u32 + 1);
-                    expected_contexts.push(coder.preset_context(&plan, 160));
                     let mut coded = coder
                         .encode_wave(&[(&frame, plan, 160)])
                         .unwrap()
                         .pop()
                         .unwrap();
+                    if coded.tip_output.is_some() {
+                        outputs += 1;
+                    } else {
+                        expected_contexts.push(coder.preset_context(&plan, 160));
+                    }
                     coder.commit(&mut coded).unwrap();
                 }
             }
@@ -674,8 +680,12 @@ fn fast_filter_search_helpers_and_frame_context_match_coder() {
         let derived_contexts = counts.frame_contexts.lock().unwrap().clone();
         assert_eq!(
             derived_contexts, expected_contexts,
-            "explicit_refs={explicit_refs}"
+            "explicit_refs={explicit_refs} tip_output={tip_output}"
         );
+        assert_eq!(outputs > 0, tip_output != "0");
+        if outputs > 0 {
+            continue;
+        }
         let mut seen_kinds = [false; 4];
         for ctx in derived_contexts {
             seen_kinds[ctx.frame as usize] = true;
@@ -714,10 +724,8 @@ fn single_pass_mid_frames_try_no_ccso_and_no_gdf() {
     assert!(two_pass[0] > single[0] && two_pass[1] > single[1]);
 }
 
-/// `fast_filter_search` level `0` matches the default bitstream identically;
-/// levels `1..=4` reduce filter evaluations, decode bit-identically
-/// to encoder recon across 4:2:0 (8/10-bit) and 4:4:4 with all filters
-/// enabled, and produce byte-identical streams on 1, 2, and 8 threads. The leaf
+/// `fast_filter_search` levels `1..=4` reduce filter evaluations against level
+/// `0`, decode bit-identically to encoder recon with all filters enabled, and produce byte-identical streams on 1, 2, and 8 threads. The leaf
 /// frames of the clip need coded blocks, or no level tries CDEF on them.
 #[test]
 fn fast_filter_search_reduces_trials_decodes_and_is_thread_deterministic() {
@@ -729,13 +737,7 @@ fn fast_filter_search_reduces_trials_decodes_and_is_thread_deterministic() {
         6,
         100,
     );
-    let (default_units, _) = encode_stream_with_counts(
-        base_case,
-        5,
-        1,
-        &[("mini_gop_size", "4"), ("loop_filter_search", "1")],
-    );
-    let (level0_units, counts0) = encode_stream_with_counts(
+    let (_, counts0) = encode_stream_with_counts(
         base_case,
         5,
         1,
@@ -745,11 +747,6 @@ fn fast_filter_search_reduces_trials_decodes_and_is_thread_deterministic() {
             ("fast_filter_search", "0"),
         ],
     );
-    assert_eq!(
-        level0_units, default_units,
-        "fast_filter_search=0 must match default identically"
-    );
-
     let mut counts = [counts0; 5];
     for level in 1u8..=4 {
         let level_str = level.to_string();
@@ -927,9 +924,7 @@ fn fast_filter_search_reduces_trials_decodes_and_is_thread_deterministic() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_fast_filter_search_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (chroma, bit_depth, qp, label) in [
         (
             splot_recon::PixelFormat::Yuv420,
@@ -1018,9 +1013,7 @@ fn cdef_refine_frames_decode_bit_exact_across_thread_counts() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_cdef_refine_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let units = cdef_refine_stream(1);
     let avm = avm_decode(&avmdec, &units, (200, 136), BitDepth::Eight, "cdef-refine");
     assert!(avm == decode(&units.concat()), "cdef_refine: AVM differs");

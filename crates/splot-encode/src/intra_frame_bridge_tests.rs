@@ -15,9 +15,9 @@ use crate::config::{Config, RateControlMode, TileLayout, scale_dimensions};
 use crate::encoder::Encoder;
 use crate::preset::Preset;
 use crate::test_support::{
-    EncodedRun, all_filters_config, assert_same_samples, avm_decode_variable_sizes, avm_decoder,
+    EncodedRun, all_filters_config, assert_same_samples, avm_decode_variable_sizes,
     check_resize_threads, coded_frame_headers, decode, encode_ippp_with_recon, encode_units,
-    moving_frames,
+    moving_frames, required_avm_decoder,
 };
 
 /// Parses every `OBU_BRIDGE_FRAME` and coded frame in an Annex B stream and
@@ -197,7 +197,10 @@ fn bridge_frames_preserves_deferred_pending_sef_and_uses_unwritten_anchor_slot()
 
     let mut tl_cfg = deferred;
     tl_cfg.resize_schedule = vec![8, 24, 8];
-    let tl_frames = moving_frames(&tl_cfg, 4);
+    let tl_frames = (0..4u32).map(|pts| {
+        let pan = f64::from(2 * pts);
+        crate::hme::tests::moved(&tl_cfg, u64::from(pts), |_, _| (pan, 0.0))
+    });
     let tl_units = encode_units(&tl_cfg, tl_frames);
     let tl_annexb: Vec<u8> = tl_units.concat();
     let (tl_bridges, _) = parse_stream_headers(&tl_annexb);
@@ -238,9 +241,7 @@ fn bridge_frames_preserves_deferred_pending_sef_and_uses_unwritten_anchor_slot()
 #[test]
 #[ignore = "requires SPLOT_AVM_DECODER"]
 fn bridge_frames_matches_avm_decoder_bit_for_bit() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let cases = [
         (
             "a09-bridge-320x200-8bit-420",

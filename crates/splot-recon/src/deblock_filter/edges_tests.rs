@@ -156,10 +156,6 @@ fn time_edges<T: ReconSample>(depth: BitDepth) {
     use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
     const STRIDE: usize = 32;
     let (policy, resolved) = crate::kernel_backend::policy_and_backend();
-    let (backend, isa) = (
-        resolved.without_avx512(),
-        resolved.without_avx512().kind().as_str(),
-    );
     let block: [u16; STRIDE * STRIDE] = core::array::from_fn(|i| {
         let (col, row) = (i % STRIDE, i / STRIDE);
         ((64 + col / 8 + row / 8 + 4 * usize::from(col >= 8) + 4 * usize::from(row >= 8)) as u16)
@@ -182,6 +178,15 @@ fn time_edges<T: ReconSample>(depth: BitDepth) {
     let lossless = core::array::from_fn(|i| mk(8, 8, i.is_multiple_of(2), !i.is_multiple_of(2)));
     let disabled = [DeblockEdge::NONE; 8];
     for (dir, across, along) in [("horizontal", STRIDE, 1), ("vertical", 1, STRIDE)] {
+        let backend = resolved.without_avx512();
+        #[cfg(target_arch = "x86_64")]
+        let backend =
+            if across == STRIDE && depth == BitDepth::Ten && resolved.avx512_token().is_some() {
+                resolved
+            } else {
+                backend
+            };
+        let isa = backend.kind().as_str();
         let call = if across == STRIDE {
             deblock_horizontal_edges_with
         } else {
@@ -203,10 +208,10 @@ fn time_edges<T: ReconSample>(depth: BitDepth) {
             );
             let (imp, src_kind) = if !restore {
                 (format!("deblock.{kind}"), KernelSource::Control)
-            } else if isa == "avx2" {
+            } else if matches!(isa, "avx2" | "avx512") {
                 (
-                    format!("deblock.{dir}.native.avx2"),
-                    KernelSource::NativeSimd("avx2"),
+                    format!("deblock.{dir}.native.{isa}"),
+                    KernelSource::NativeSimd(isa),
                 )
             } else {
                 (

@@ -219,8 +219,9 @@ fn luma_avg_u16_64(pairs: &[u16; 64]) -> __m512i {
     )
 }
 
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-pub(crate) fn blend_noise_row_v4(
+fn blend_noise_row_v4(
     output: &mut [i16],
     old: &[i16],
     new: &[i16],
@@ -258,33 +259,6 @@ pub(crate) fn blend_noise_row_v4(
     }
 }
 
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-pub(crate) fn scale_index_row_v4(
-    scale: &mut [i16],
-    index: &[i16],
-    table: &[u8; 256],
-    extra_bits: u8,
-) {
-    let len = scale.len().min(index.len());
-    if len < 32 {
-        return;
-    }
-    let lut_v = build_lut_u16_v4(table, extra_bits);
-    let zero = _mm512_setzero_si512();
-    let mut col = 0usize;
-    while col < len {
-        let c = col.min(len - 32);
-        if let (Some(inp), Some(out)) = (
-            index.get(c..).and_then(<[i16]>::first_chunk::<32>),
-            scale.get_mut(c..).and_then(<[i16]>::first_chunk_mut::<32>),
-        ) {
-            let clamped = _mm512_max_epi16(load_i16x32(inp), zero);
-            store_i16x32(out, scale_from_lut_u16_v4(&lut_v, clamped, extra_bits));
-        }
-        col += 32;
-    }
-}
-
 macro_rules! impl_grain_sample_v4 {
     (
         $ty:ty,
@@ -292,9 +266,6 @@ macro_rules! impl_grain_sample_v4 {
         $load32:ident,
         $store32:ident,
         $luma_avg64:ident,
-        $chroma_idx:ident,
-        $add_noise:ident,
-        $add_luma:ident,
         $apply_stripe:ident,
         $luma_bytes_inner:ident,
         $luma_flat_inner:ident,
@@ -494,133 +465,6 @@ macro_rules! impl_grain_sample_v4 {
         }
 
         #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-        pub(crate) fn $chroma_idx(
-            index: &mut [i16],
-            chroma: &[$ty],
-            luma: &[$ty],
-            sub_x: usize,
-            mix: Option<ChromaMix>,
-            max_index: i32,
-        ) {
-            let len = index.len().min(chroma.len());
-            if len < 32 {
-                return;
-            }
-            let full = (len / 32).min(luma.len() / (32 << sub_x));
-            let mut idx = 0usize;
-            while idx < full {
-                let c = idx * 32;
-                if let (Some(ch), Some(dst)) = (
-                    chroma.get(c..).and_then(<[$ty]>::first_chunk::<32>),
-                    index.get_mut(c..).and_then(<[i16]>::first_chunk_mut::<32>),
-                ) {
-                    let avg = if sub_x == 1 {
-                        if let Some(lp) = luma.get(c * 2..).and_then(<[$ty]>::first_chunk::<64>) {
-                            $luma_avg64(lp)
-                        } else {
-                            break;
-                        }
-                    } else if let Some(lp) = luma.get(c..).and_then(<[$ty]>::first_chunk::<32>) {
-                        $load32(lp)
-                    } else {
-                        break;
-                    };
-                    store_i16x32(dst, merge_chroma_index_v4(avg, $load32(ch), mix, max_index));
-                }
-                idx += 1;
-            }
-            if full * 32 == len {
-                return;
-            }
-            let start = len - 32;
-            let luma_end = luma.len().min(len << sub_x);
-            let window = &luma[start << sub_x..luma_end];
-            let avg = if sub_x == 1 {
-                let mut pairs = [0 as $ty; 64];
-                let copy_len = window.len().min(64);
-                let mut i = 0usize;
-                while i < copy_len {
-                    pairs[i] = window[i];
-                    i += 1;
-                }
-                if copy_len < 64 && (copy_len & 1) == 1 {
-                    pairs[copy_len] = window[copy_len - 1];
-                }
-                $luma_avg64(&pairs)
-            } else if let Some(lp) = window.first_chunk::<32>() {
-                $load32(lp)
-            } else {
-                return;
-            };
-            if let (Some(ch), Some(dst)) = (
-                chroma.get(start..).and_then(<[$ty]>::first_chunk::<32>),
-                index
-                    .get_mut(start..)
-                    .and_then(<[i16]>::first_chunk_mut::<32>),
-            ) {
-                store_i16x32(dst, merge_chroma_index_v4(avg, $load32(ch), mix, max_index));
-            }
-        }
-
-        #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-        pub(crate) fn $add_noise(
-            dst: &mut [$ty],
-            src: &[$ty],
-            scale: &[i16],
-            noise: &[i16],
-            params: NoiseParams,
-        ) {
-            let len = dst.len().min(src.len()).min(scale.len()).min(noise.len());
-            if len < 32 {
-                return;
-            }
-            let extra = params.extra_bits;
-            let shift_xmm = _mm_cvtsi32_si128(i32::from(params.shift - extra - 1));
-            let min_v = _mm512_set1_epi16(params.min as i16);
-            let max_v = _mm512_set1_epi16(params.max as i16);
-            let mut col = 0usize;
-            while col < len {
-                let c = col.min(len - 32);
-                if let (Some(s), Some(sc), Some(ns), Some(out)) = (
-                    src.get(c..).and_then(<[$ty]>::first_chunk::<32>),
-                    scale.get(c..).and_then(<[i16]>::first_chunk::<32>),
-                    noise.get(c..).and_then(<[i16]>::first_chunk::<32>),
-                    dst.get_mut(c..).and_then(<[$ty]>::first_chunk_mut::<32>),
-                ) {
-                    let res = add_noise_vec_v4(
-                        $load32(s),
-                        load_i16x32(sc),
-                        load_i16x32(ns),
-                        extra,
-                        shift_xmm,
-                        min_v,
-                        max_v,
-                    );
-                    $store32(out, res);
-                }
-                col += 32;
-            }
-        }
-
-        #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-        pub(crate) fn $add_luma(
-            dst: &mut [$ty],
-            src: &[$ty],
-            lut: &ScaleLut,
-            noise: &[i16],
-            params: NoiseParams,
-        ) {
-            match &lut.table {
-                ScaleTable::Flat(flat) => $luma_flat_inner(dst, src, noise, *flat, params),
-                ScaleTable::Bytes { table, .. } => {
-                    let extra = if $force_extra0 { 0 } else { params.extra_bits };
-                    let lut_v = build_lut_u16_v4(table, extra);
-                    $luma_bytes_inner(dst, src, noise, &lut_v, params);
-                }
-            }
-        }
-
-        #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
         pub(crate) fn $apply_stripe(
             src_samples: &[$ty],
             src_stride: usize,
@@ -731,9 +575,6 @@ impl_grain_sample_v4!(
     load32_u8,
     store32_u8,
     luma_avg_u8_64,
-    chroma_index_row_v4_u8,
-    add_noise_row_v4_u8,
-    add_luma_noise_row_v4_u8,
     apply_stripe_u8_v4,
     add_luma_row_bytes_u8_inner,
     add_luma_row_flat_u8_inner,
@@ -746,9 +587,6 @@ impl_grain_sample_v4!(
     load_u16x32,
     store_u16x32,
     luma_avg_u16_64,
-    chroma_index_row_v4_u16,
-    add_noise_row_v4_u16,
-    add_luma_noise_row_v4_u16,
     apply_stripe_u16_v4,
     add_luma_row_bytes_u16_inner,
     add_luma_row_flat_u16_inner,

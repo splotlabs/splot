@@ -16,7 +16,8 @@ use crate::intra_frame::IntraFrameCoder;
 use crate::lookahead::tests::frame;
 use crate::preset::Preset;
 use crate::test_support::{
-    assert_same_samples, avm_decode, avm_decoder, decode, each_case, recon_bytes, tool_overrides,
+    assert_same_samples, avm_decode, decode, each_case, recon_bytes, required_avm_decoder,
+    tool_overrides,
 };
 
 fn plan(frame_index: u64, frame_type: FrameType, offset: i16) -> FramePlanInfo {
@@ -421,9 +422,7 @@ fn vbr_meets_targets_within_three_percent() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_rate_controlled_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let small_cbr = RateControlMode::Cbr {
         bitrate_kbps: 60,
         buffer_ms: 250,
@@ -597,6 +596,29 @@ fn a_late_debt_does_not_spoil_the_last_frames_of_a_scroll() {
         let limit = full[full.len() - 1] + rise;
         assert!(last.iter().all(|&qp| qp <= limit), "{qps:?}");
     }
+}
+
+/// Natural content does not repay the debt of the screen content before it at
+/// once: its first window gets most of its budget.
+#[test]
+fn natural_content_repays_the_debt_of_screen_content_slowly() {
+    let qindex = |debt: u64| {
+        let mut vbr = Vbr::new(300, (30, 1)).unwrap();
+        for index in 0..40 {
+            let frame = FramePlanInfo {
+                is_screen: true,
+                ..plan(index, FrameType::Inter, 0)
+            };
+            vbr.plan_window(&[frame]);
+            let qp = vbr.frame_qp(&frame);
+            vbr.update(&stats(index, qp, 10_000 + debt / 40));
+        }
+        let window: Vec<_> = (40..48).map(|i| plan(i, FrameType::Inter, 0)).collect();
+        vbr.plan_window(&window);
+        vbr.frame_qp(&window[0])
+    };
+    let (even, late) = (qindex(0), qindex(120_000));
+    assert!(late > even && late < even + 24, "{even} {late}");
 }
 
 /// Settings out of range are rejected, and extreme settings, complexities
@@ -978,7 +1000,7 @@ fn vbr_codes_costly_grain_again() {
     let stream = encode_config(&config, |config, index| {
         let planes = core::array::from_fn(|plane| {
             let samples = 0..(sizes[plane].width() * sizes[plane].height()) as u32;
-            let bits = if index < 9 { 2 } else { 5 };
+            let bits = if index < 9 { 2 } else { 6 };
             let grain =
                 |i: u32| (i + 7919 * index as u32).wrapping_mul(2_654_435_761) >> (32 - bits);
             samples.map(|i| 100 + grain(i) as u16).collect()

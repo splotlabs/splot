@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use fearless_simd::{Level, dispatch};
+use fearless_simd::{Level, Simd as _, dispatch};
 use std::cell::LazyCell;
 use std::fmt::{Arguments, Debug};
 
@@ -13,6 +13,14 @@ use super::{
 use super::{
     MASK_LENGTHS, bilinear, black_box, build_backend, bytes, cctx, distortion, kernels, motion,
 };
+
+fn encoder_level() -> Level {
+    crate::kernels::encode_simd!(simd => simd.level())
+}
+
+fn encoder_isa() -> &'static str {
+    super::level_name(encoder_level())
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Boundary {
@@ -34,9 +42,37 @@ impl<'a> Implementation<'a> {
         Self {
             name,
             source,
-            backend: build_backend(),
+            backend: match source {
+                KernelSource::NativeSimd(isa) | KernelSource::GenericSimd(isa) => isa,
+                _ => build_backend(),
+            },
             boundary: Boundary::Direct,
         }
+    }
+
+    pub(in crate::kernels) fn with_v4(name: &'a str, eligible: bool) -> Self {
+        if eligible && crate::test_simd_backend().name() == "avx512" {
+            Self::new(name, KernelSource::NativeSimd("avx512"))
+        } else {
+            name.into()
+        }
+    }
+
+    pub(in crate::kernels) fn offset_row(bytes: bool, count: usize) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        if bytes && count >= 18 && crate::test_simd_backend().avx512_v4().is_some() {
+            return Self::new(
+                "encoder-sad-row-offsets",
+                KernelSource::NativeSimd("avx512"),
+            );
+        }
+        #[cfg(target_arch = "x86_64")]
+        if bytes && count >= 9 && encoder_level().as_avx2().is_some() {
+            return Self::new("encoder-sad-row-offsets", KernelSource::NativeSimd("avx2"));
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (bytes, count);
+        "encoder-sad-row-offsets".into()
     }
 
     fn production(mut self) -> Self {
@@ -53,7 +89,7 @@ impl<'a> Implementation<'a> {
 
 impl<'a> From<&'a str> for Implementation<'a> {
     fn from(name: &'a str) -> Self {
-        Self::new(name, KernelSource::generic(build_backend()))
+        Self::new(name, KernelSource::generic(encoder_isa()))
     }
 }
 
@@ -199,7 +235,7 @@ impl<F: FnOnce() -> u64> Workload<F> {
     ) {
         self.variant(
             name,
-            Implementation::from(implementation).bound(build_backend()),
+            Implementation::from(implementation).bound(encoder_isa()),
             initial,
             run,
             oracle,
@@ -267,6 +303,7 @@ pub(super) fn register(depth: BitDepth) {
         BitDepth::Eight => sample_cases(depth, &bytes(&source), &bytes(&prediction)),
         BitDepth::Ten => sample_cases(depth, &source, &prediction),
     }
+    search::motion_cases(depth, &source, &prediction);
     let (source, prediction) = (&source[..2048], &prediction[..2048]);
     let coefficients = &residual[..256];
     let reverse: Vec<_> = coefficients.iter().copied().rev().collect();
@@ -295,6 +332,7 @@ fn sample_words<'a, T: ReconSample>(
 
 /// The 8x8 kernels that a search calls without the kernel table.
 fn block8_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T]) {
+    let backend = crate::simd_backend();
     let (dims, stride) = (BlockDims::SQUARE_8, 77);
     let (src, pred) = (&source[..7 * stride + 8], &prediction[..7 * stride + 10]);
     let workload = |name, op, offsets| {
@@ -315,6 +353,7 @@ fn block8_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T])
         |()| [0, 1, 2].map(|x| ScalarKernels.sad(src, stride, &pred[x..], stride, dims)),
         |()| {
             motion::sad8x8(
+                backend,
                 (black_box(src), stride),
                 (black_box(pred), stride),
                 [0, 1, 2],
@@ -325,16 +364,24 @@ fn block8_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T])
         "encoder-satd8x8",
         || (),
         |()| ScalarKernels.satd(src, stride, pred, stride, dims),
-        |()| distortion::satd8x8((black_box(src), stride), (black_box(pred), stride)),
+        |()| {
+            distortion::satd_with(
+                backend,
+                (black_box(src), stride),
+                (black_box(pred), stride),
+                dims,
+            )
+        },
     );
 }
 
 fn bilinear_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T]) {
+    let backend = crate::simd_backend();
     for side in [4, 8, 16, 32, 64] {
         let (dims, stride) = (BlockDims::new(side, side).unwrap(), side + 21);
         let src = &source[..(side - 1) * stride + side];
         let pred = &prediction[..=side * stride + side];
-        for frac in [(4, 0), (3, 0), (0, 3), (4, 4), (3, 5)] {
+        for frac in [(4, 0), (0, 4), (3, 0), (0, 3), (4, 4), (3, 5)] {
             let (xf, yf) = frac;
             Workload::new(
                 depth,
@@ -348,12 +395,15 @@ fn bilinear_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T
                 || fingerprint(sample_words(src, pred)),
             )
             .entry(
-                "encoder-bilinear-sad",
+                Implementation::with_v4(
+                    "encoder-bilinear-sad",
+                    depth == BitDepth::Ten && side >= 32 && frac == (0, 4),
+                ),
                 || (),
                 |()| bilinear::tests::sad_scalar((src, stride), (pred, stride), (side, side), frac, 1),
                 |()| {
                     let (src, pred) = ((black_box(src), stride), (black_box(pred), stride));
-                    bilinear::fast_bilinear_sad(src, pred, dims, frac, 1)
+                    bilinear::fast_bilinear_sad(backend, src, pred, dims, frac, 1)
                 },
             );
         }
@@ -361,6 +411,7 @@ fn bilinear_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T
 }
 
 fn distortion_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T]) {
+    let backend = crate::simd_backend();
     let sample_bytes = size_of::<T>();
     for (name, width, height, stride, offset) in [
         ("4", 4, 4, 9, 0),
@@ -391,9 +442,15 @@ fn distortion_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &
         pair!(workload("sad"), "encoder-sad", || (), |kernel, ()| kernel
             .sad(black_box(src), stride, black_box(pred), stride, dims));
         pair!(workload("sse"), "encoder-sse", || (), |kernel, ()| kernel
-            .sse(black_box(src), stride, black_box(pred), stride, dims));
+            .sse(
+                backend,
+                (black_box(src), stride),
+                (black_box(pred), stride),
+                dims
+            ));
         let satd = format!("encoder-satd-tile{}", distortion::satd_tile(dims));
-        pair!(workload("satd"), satd.as_str(), || (), |kernel, ()| kernel
+        let wide = |name| Implementation::with_v4(name, depth == BitDepth::Ten && width >= 32);
+        pair!(workload("satd"), wide(&satd), || (), |kernel, ()| kernel
             .satd(black_box(src), stride, black_box(pred), stride, dims));
         let out = || vec![i32::MAX; pixels + 1];
         let residual = Workload::new(
@@ -403,15 +460,20 @@ fn distortion_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &
             format_args!(r#"{fields},"output_sample_bytes":4,"guard":{}"#, i32::MAX),
             || fingerprint(input().chain(out().into_iter().flat_map(i32::to_le_bytes))),
         );
-        pair!(residual, "encoder-residual", out, |kernel, dst| kernel
-            .residual(
-                black_box(src),
-                stride,
-                black_box(pred),
-                stride,
+        let implementation = if width <= 8 {
+            Implementation::new("encoder-residual", KernelSource::generic(build_backend()))
+        } else {
+            wide("encoder-residual")
+        };
+        pair!(residual, implementation, out, |kernel, dst| {
+            kernel.residual(
+                backend,
+                (black_box(src), stride),
+                (black_box(pred), stride),
                 dims,
-                &mut dst[..pixels]
-            ));
+                &mut dst[..pixels],
+            );
+        });
         if offset == 0 {
             let counts: &[usize] = if width == 4 {
                 &[16, 5, 6, 7, 8, 9]
@@ -453,7 +515,14 @@ fn distortion_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &
     let dims = BlockDims::new(8, 8).unwrap();
     let full_resolution = (5, 1280, 1440);
     let quarter_resolution = (17, 368, 368);
-    for (count, stride, pred_stride) in [full_resolution, quarter_resolution] {
+    for (count, stride, pred_stride) in [
+        full_resolution,
+        quarter_resolution,
+        (9, 368, 368),
+        (18, 368, 368),
+        (33, 368, 368),
+        (65, 368, 368),
+    ] {
         sad_row(
             depth,
             (source, stride),
@@ -496,6 +565,7 @@ fn sad_row<T: ReconSample>(
 }
 
 fn mask_moment_cases(depth: BitDepth, source: &[u16], coefficients: &[i32], reverse: &[i32]) {
+    let backend = crate::test_simd_backend();
     let mask: Vec<_> = source.iter().map(|x| (x % 65) as u8).collect();
     for (name, len) in [("mask_moments", 256), ("mask_moments/16", 16)] {
         let (mask, de, ee) = (&mask[..len], &coefficients[..len], &reverse[..len]);
@@ -517,8 +587,8 @@ fn mask_moment_cases(depth: BitDepth, source: &[u16], coefficients: &[i32], reve
         case.entry(
             "encoder-mask-moments",
             || (),
-            |()| ScalarKernels.mask_moments(mask, de, ee),
-            |()| kernels().mask_moments(black_box(mask), black_box(de), black_box(ee)),
+            |()| ScalarKernels.mask_moments(backend, mask, de, ee),
+            |()| kernels().mask_moments(backend, black_box(mask), black_box(de), black_box(ee)),
         );
     }
     for (width, height) in [(8, 8), (16, 16), (64, 64)] {
@@ -539,6 +609,7 @@ fn mask_moment_cases(depth: BitDepth, source: &[u16], coefficients: &[i32], reve
         );
         pair!(case, "encoder-wedge-moments", out, |kernel, dst| {
             kernel.wedge_moments(
+                backend,
                 black_box(cells),
                 (width, height),
                 (black_box(&de), black_box(&ee)),
@@ -549,6 +620,7 @@ fn mask_moment_cases(depth: BitDepth, source: &[u16], coefficients: &[i32], reve
 }
 
 fn diff_masks<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T]) {
+    let backend = crate::test_simd_backend();
     let sample_bytes = size_of::<T>();
     let shift = u32::from(depth.bits()) - 8;
     for len in MASK_LENGTHS {
@@ -564,8 +636,10 @@ fn diff_masks<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T]) {
             ),
             || fingerprint(sample_words(source, prediction).chain(out())),
         );
-        pair!(case, "encoder-diff-mask", out, |kernel, dst| {
+        let id = Implementation::with_v4("encoder-diff-mask", depth == BitDepth::Ten && len >= 128);
+        pair!(case, id, out, |kernel, dst| {
             kernel.diff_mask(
+                backend,
                 black_box(source),
                 black_box(prediction),
                 shift,
@@ -576,6 +650,7 @@ fn diff_masks<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T]) {
 }
 
 fn cctx_cases(depth: BitDepth, coefficients: &[i32], reverse: &[i32]) {
+    let backend = crate::test_simd_backend();
     for (name, len) in [
         ("cctx_stats", 256),
         ("cctx_stats/64", 64),
@@ -656,7 +731,7 @@ fn cctx_cases(depth: BitDepth, coefficients: &[i32], reverse: &[i32]) {
         pair!(workload, "encoder-cctx-rotate", initial, |kernel, dst| {
             restore(dst);
             let [a, b] = dst;
-            kernel.cctx_rotate(&mut a[..len], &mut b[..len], [181, 181]);
+            kernel.cctx_rotate(backend, &mut a[..len], &mut b[..len], [181, 181]);
         });
         workload.restore_control(
             "restore-cctx-inputs",
@@ -671,7 +746,8 @@ fn cctx_cases(depth: BitDepth, coefficients: &[i32], reverse: &[i32]) {
 
 fn cctx_stat(depth: BitDepth, name: &str, u: &[i32], v: &[i32], pattern: &str) {
     let len = u.len().min(v.len());
-    let production = cctx::stats_products(Level::baseline(), len);
+    let backend = crate::test_simd_backend();
+    let production = cctx::stats_products(encoder_level(), len);
     let case = Workload::new(
         depth,
         name,
@@ -679,15 +755,15 @@ fn cctx_stat(depth: BitDepth, name: &str, u: &[i32], v: &[i32], pattern: &str) {
         format_args!(r#""coefficients":{len},"sample_bytes":4,"pattern":"{pattern}""#),
         || fingerprint(u.iter().chain(v).flat_map(|x| x.to_le_bytes())),
     );
-    let scalar = |(): &mut ()| ScalarKernels.cctx_stats(u, v);
+    let scalar = |(): &mut ()| ScalarKernels.cctx_stats(backend, u, v);
     case.pair(
         cctx_id(production, len).production(),
         || (),
         scalar,
-        |()| kernels().cctx_stats(black_box(u), black_box(v)),
+        |()| kernels().cctx_stats(backend, black_box(u), black_box(v)),
     );
     dispatch!(Level::baseline(), token => case.variant("generic",
-        cctx_id(WideProducts::Generic, len).bound(build_backend()), || (),
+        Implementation::new("encoder-cctx-stats-generic", KernelSource::generic(build_backend())).bound(build_backend()), || (),
         |()| cctx::stats_generic(token, black_box(u), black_box(v)), scalar,
     ));
     #[cfg(target_arch = "x86_64")]

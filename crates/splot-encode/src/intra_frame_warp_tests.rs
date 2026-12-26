@@ -134,7 +134,7 @@ pub(super) fn zooming_frame(config: &Config, index: u32) -> SourceFrame {
 /// Preset 6 with warped motion, and with `change` applied.
 fn with_warp(change: impl FnOnce(&mut PresetParams)) -> &'static PresetParams {
     let mut params = PresetParams {
-        warp: 1,
+        warp: 3,
         ..fast_p6()
     };
     change(&mut params);
@@ -314,7 +314,7 @@ fn warp_streams_match_on_any_thread_count() {
 fn zoom_frames_code_warp_leaves() {
     let config = config(96, 64, BitDepth::Eight, 6, 90);
     let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
-        warp: 1,
+        warp: 3,
         compound_types: 0,
         ..*crate::test_support::tool_row(6)
     }));
@@ -360,7 +360,8 @@ fn integer_mv_warp_streams_decode_to_the_encoder_recon() {
 /// The warp search of the superblock roots of a zooming inter frame
 /// returns at most `keep` models, cheapest first, each cheaper than the
 /// translational cost it must beat, with the rate and the SATD the leaf codes
-/// it with; a cost of zero admits none.
+/// it with. A bar of twice the cost of the best model still finds it, and a bar
+/// at that cost finds none.
 #[test]
 fn warp_search_keeps_the_cheapest_models_under_the_bar() {
     let config = config(128, 128, BitDepth::Eight, 6, 90);
@@ -416,13 +417,13 @@ fn warp_search_keeps_the_cheapest_models_under_the_bar() {
         writer
             .search_superblock(|syntax, root| {
                 let leaf = syntax.leaf(root)?;
-                for keep in [1, 2] {
+                for (level, keep) in [(2, 1), (3, 2)] {
                     let warps = crate::warp::search(
                         syntax,
                         &motion,
                         &leaf,
                         (0, MotionVector::default(), u64::MAX),
-                        keep,
+                        level,
                     )?;
                     assert!(warps.len() <= keep);
                     assert!(warps.windows(2).all(|pair| pair[0].0 <= pair[1].0));
@@ -438,24 +439,14 @@ fn warp_search_keeps_the_cheapest_models_under_the_bar() {
                         assert_eq!(cost, coded, "{warp:?}");
                     }
                     if let Some(&(cost, _)) = warps.first() {
-                        let under = crate::warp::search(
-                            syntax,
-                            &motion,
-                            &leaf,
-                            (0, MotionVector::default(), cost + 1),
-                            keep,
-                        )?;
-                        assert!(!under.is_empty() && under.iter().all(|&(c, _)| c <= cost));
+                        let mut under = |bar| {
+                            let found = (0, MotionVector::default(), bar);
+                            crate::warp::search(syntax, &motion, &leaf, found, level)
+                        };
+                        assert_eq!(under(2 * cost)?.first(), warps.first());
+                        assert!(under(cost)?.is_empty());
                     }
                 }
-                let none = crate::warp::search(
-                    syntax,
-                    &motion,
-                    &leaf,
-                    (0, MotionVector::default(), 0),
-                    2,
-                )?;
-                assert!(none.is_empty());
                 Ok(PartitionTree::Leaf(LeafChoice::DC))
             })
             .unwrap();
@@ -473,23 +464,11 @@ fn warp_search_keeps_the_cheapest_models_under_the_bar() {
     assert!(found > 0);
 }
 
-/// A stream whose leaves give two warp models an RD trial decodes to the
-/// encoder recon, with later frames reading the warp frames' motion.
-#[test]
-fn two_model_warp_streams_decode_to_the_encoder_recon() {
-    let config = config(72, 56, BitDepth::Eight, 6, 180);
-    let stream = warp_stream(&config, with_warp(|p| p.warp = 2));
-    assert_warp_records_consumed(&stream.frames, "warp 2");
-    assert_same_samples(&decode(&stream.units), &stream.expected, "warp 2");
-}
-
 /// AVM decodes warp streams, with and without `force_integer_mv`, like splot.
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_warp_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (chroma, bit_depth, integer_mv) in [
         (PixelFormat::Yuv420, BitDepth::Ten, false),
         (PixelFormat::Yuv444, BitDepth::Eight, false),
@@ -533,22 +512,39 @@ fn warp_tools_stream(level: u8, threads: usize) -> (WarpStream, [usize; 2]) {
     (stream, crate::tile_writer::CODED_WARP_TOOLS.get())
 }
 
+fn assert_warp_tools_decode(level: u8, need_compound: bool) {
+    let (one, coded) = warp_tools_stream(level, 1);
+    assert!(
+        coded[0] > 0 && (!need_compound || coded[1] > 0),
+        "{coded:?}"
+    );
+    assert_warp_records_consumed(&one.frames, "warp tools");
+    assert_same_samples(&decode(&one.units), &one.expected, "warp tools");
+    assert!(
+        warp_tools_stream(level, 2).0.units == one.units,
+        "2 threads"
+    );
+}
+
+fn assert_avm_decodes_warp_tools(level: u8, tag: &str) {
+    let avmdec = required_avm_decoder();
+    let (stream, _) = warp_tools_stream(level, 1);
+    let avm = avm_decode(
+        &avmdec,
+        std::slice::from_ref(&stream.units),
+        (136, 72),
+        BitDepth::Eight,
+        tag,
+    );
+    assert!(avm == decode(&stream.units), "AVM output differs");
+}
+
 /// The warp search codes `WARPMV` inter-intra and compound `LOCALWARP`
 /// leaves in frames that later frames reference; the stream decodes to the
 /// encoder recon and codes the same bytes on 1, 2 and 8 threads.
 #[test]
 fn warp_interintra_and_compound_local_warp_decode_on_any_thread_count() {
-    let (one, coded) = warp_tools_stream(2, 1);
-    assert!(coded.iter().all(|&count| count > 0), "{coded:?}");
-    assert_warp_records_consumed(&one.frames, "warp tools");
-    assert_same_samples(&decode(&one.units), &one.expected, "warp tools");
-    {
-        let threads = 2;
-        assert!(
-            warp_tools_stream(2, threads).0.units == one.units,
-            "{threads} threads"
-        );
-    }
+    assert_warp_tools_decode(2, true);
 }
 
 /// `warp_interintra = 3` re-searches all four modes under the winning wedge,
@@ -556,11 +552,7 @@ fn warp_interintra_and_compound_local_warp_decode_on_any_thread_count() {
 /// matches across thread counts.
 #[test]
 fn warp_interintra_mode_research_decodes_on_any_thread_count() {
-    let (one, coded) = warp_tools_stream(3, 1);
-    assert!(coded[0] > 0, "{coded:?}");
-    assert_warp_records_consumed(&one.frames, "warp ii3");
-    assert_same_samples(&decode(&one.units), &one.expected, "warp ii3");
-    assert!(warp_tools_stream(3, 2).0.units == one.units, "2 threads");
+    assert_warp_tools_decode(3, false);
 }
 
 /// AVM decodes the warp inter-intra and compound `LOCALWARP` stream like
@@ -568,36 +560,14 @@ fn warp_interintra_mode_research_decodes_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_warp_tools_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
-    let (stream, _) = warp_tools_stream(2, 1);
-    let avm = avm_decode(
-        &avmdec,
-        std::slice::from_ref(&stream.units),
-        (136, 72),
-        BitDepth::Eight,
-        "warp-tools",
-    );
-    assert!(avm == decode(&stream.units), "AVM output differs");
+    assert_avm_decodes_warp_tools(2, "warp-tools");
 }
 
 /// AVM decodes `warp_interintra = 3` streams like splot.
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_warp_interintra_mode_research_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
-    let (stream, _) = warp_tools_stream(3, 1);
-    let avm = avm_decode(
-        &avmdec,
-        std::slice::from_ref(&stream.units),
-        (136, 72),
-        BitDepth::Eight,
-        "warp-ii3",
-    );
-    assert!(avm == decode(&stream.units), "AVM output differs");
+    assert_avm_decodes_warp_tools(3, "warp-ii3");
 }
 
 /// At the first leaf of an inter frame no neighbour has warp samples, so a

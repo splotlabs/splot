@@ -75,6 +75,8 @@ fn varying_noise_frames(cfg: &Config) -> Vec<SourceFrame> {
         (16, false),
         (0, false),
         (4, false),
+        (4, false),
+        (4, false),
     ];
     regimes
         .iter()
@@ -116,7 +118,7 @@ fn grain_slot_update_populates_reuses_skips_clean_and_evicts_lru() {
     cfg.keyint = core::num::NonZeroU32::new(30).unwrap();
     cfg.film_grain = true;
     cfg.film_grain_update = true;
-    let frame_count = 10usize;
+    let frame_count = 12;
     let units = encode_units(&cfg, varying_noise_frames(&cfg));
     let obu_updates = grain_obu_updates(&units);
     let unique_slots: std::collections::BTreeSet<u8> =
@@ -134,8 +136,8 @@ fn grain_slot_update_populates_reuses_skips_clean_and_evicts_lru() {
         "expected 2 clean frames with apply_grain = 0"
     );
     assert_eq!(
-        noisy_frames, 8,
-        "expected 8 noisy frames with apply_grain = 1"
+        noisy_frames, 10,
+        "expected 10 noisy frames with apply_grain = 1"
     );
     assert!(
         obu_updates.len() < noisy_frames,
@@ -182,7 +184,7 @@ fn grain_slot_update_populates_reuses_skips_clean_and_evicts_lru() {
         let sizes = lru_cfg.plane_sizes().unwrap();
         let bps = if bit_depth == BitDepth::Eight { 1 } else { 2 };
         let frame_bytes: usize = sizes.iter().map(|s| s.width() * s.height()).sum::<usize>() * bps;
-        assert_eq!(decoded.len(), frame_count * frame_bytes);
+        assert_eq!(decoded.len(), 10 * frame_bytes);
         let mut tcfg = lru_cfg.clone();
         tcfg.threads = splot_parallel::ThreadCount::from(2);
         assert_eq!(encode_units(&tcfg, ten_regime_frames(&tcfg)), lru_units);
@@ -203,7 +205,7 @@ fn grain_slot_update_respects_temporal_layers_and_open_loop_keys() {
         ("max_tlayer_id".to_owned(), "2".to_owned()),
         ("implicit_output".to_owned(), "true".to_owned()),
     ]);
-    let frame_count = 10usize;
+    let frame_count = 12;
     let frame_bytes = 128 * 96 * 3 / 2;
     let packets = encode_packets(&cfg, varying_noise_frames(&cfg));
     let tlayers = output_tlayers(&packets);
@@ -265,9 +267,7 @@ fn grain_slot_update_respects_temporal_layers_and_open_loop_keys() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_grain_slot_update_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (name, chroma, bit_depth, preset, tlayers, ten_regimes) in [
         (
             "update-420-8-reuse",

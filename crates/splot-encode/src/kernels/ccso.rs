@@ -139,13 +139,14 @@ impl<const N: usize> CcsoAccumulator<N> {
     /// logarithm of the band count of `N`.
     pub(crate) fn add<T: ReconSample>(
         &mut self,
+        backend: Option<splot_core::simd::SimdBackend>,
         row: CcsoRow<'_, T>,
         quant_step: u16,
         band_shift: u32,
     ) {
         let rows = row.rows();
         let (groups, fresh) = (rows[0].len() / LANES, rows[0].len() % LANES);
-        super::encode_simd!(simd => {
+        super::encode_simd!(backend, simd => {
             let ways = u16x16::load_array(simd, core::array::from_fn(|i| (i % WAYS) as u16));
             let sums = self.sums.as_flattened_mut();
             let mut add = {
@@ -229,7 +230,7 @@ mod tests {
         let mut accumulator = CcsoAccumulator::new();
         for _ in 0..2 {
             accumulate_scalar(row, quant_step, band_shift, &mut expected);
-            accumulator.add(row, quant_step, band_shift);
+            accumulator.add(crate::simd_backend(), row, quant_step, band_shift);
         }
         let len = row.rows()[0].len();
         assert_eq!(accumulator.stats(), expected, "{N} classes, {len} samples");
@@ -271,7 +272,7 @@ mod tests {
             filtered: &[4, 25, 30, 0, 0],
         };
         let mut accumulator = CcsoAccumulator::<CLASSES>::new();
-        accumulator.add(row, 16, 7);
+        accumulator.add(crate::simd_backend(), row, 16, 7);
         let stats = accumulator.stats();
         let class = |cls0: usize, cls1: usize| (cls0 * EDGE_CLASSES + cls1) * BANDS + 4;
         assert_eq!(stats.sum[class(2, 1)], 6);
@@ -295,7 +296,7 @@ mod tests {
             };
             let mut accumulator = CcsoAccumulator::<CLASSES>::new();
             for _ in 0..1024 {
-                accumulator.add(row, 0, 7);
+                accumulator.add(crate::simd_backend(), row, 0, 7);
             }
             let stats = accumulator.stats();
             let class = (EDGE_CLASSES + 1) * BANDS;

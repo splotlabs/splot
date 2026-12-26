@@ -7,8 +7,8 @@
 use splot_recon::{PlaneId, ReconSample};
 
 use super::{
-    BlockDims, LumaRect, NO_SOURCE, OUTSIDE, Result, Strided, TileSamples, TransformBlock, dims,
-    extended, kernels, rule, shown,
+    LumaRect, NO_SOURCE, OUTSIDE, Result, Strided, TileSamples, TransformBlock, dims, extended,
+    kernels, rule, satd_with, shown,
 };
 
 impl<T: ReconSample> TileSamples<T> {
@@ -31,7 +31,12 @@ impl<T: ReconSample> TileSamples<T> {
         Ok(core::array::from_fn(|i| {
             let (x, y) = (i % 2 * w / 2, i / 2 * h / 2);
             let (source, samples) = (&source[y * source_stride + x..], &samples[y * stride + x..]);
-            kernels().sse(source, source_stride, samples, stride, quadrant)
+            kernels().sse(
+                Some(self.backend),
+                (source, source_stride),
+                (samples, stride),
+                quadrant,
+            )
         }))
     }
 
@@ -44,15 +49,16 @@ impl<T: ReconSample> TileSamples<T> {
     ) -> Result<()> {
         let ((source, source_stride), (w, h), _) = shown(self.source.as_deref(), tx)?;
         let (samples, stride) = extended(&self.workspace, &mut self.clip, tx, (w, h))?;
-        for y in (0..h).step_by(8) {
-            for x in (0..w).step_by(8) {
-                let source = &source[y * source_stride + x..];
-                let samples = &samples[y * stride + x..];
-                let unit = BlockDims::SQUARE_8;
-                let satd = kernels().satd(source, source_stride, samples, stride, unit);
-                each((tx.x + x, tx.y + y), satd);
+        crate::kernels::encode_simd!(Some(self.backend), simd => {
+            for y in (0..h).step_by(8) {
+                for x in (0..w).step_by(8) {
+                    let source = &source[y * source_stride + x..];
+                    let samples = &samples[y * stride + x..];
+                    let cost = crate::kernels::satd8x8_with(simd, (source, source_stride), (samples, stride));
+                    each((tx.x + x, tx.y + y), cost);
+                }
             }
-        }
+        });
         Ok(())
     }
 
@@ -67,7 +73,12 @@ impl<T: ReconSample> TileSamples<T> {
         let (source, source_stride, ..) = self.source.as_deref().ok_or(NO_SOURCE)?.luma();
         let (x, y, w, h) = rect;
         let source = &source[y * source_stride + x..];
-        Ok(kernels().satd(source, source_stride, samples, stride, dims((w, h))?))
+        Ok(satd_with(
+            Some(self.backend),
+            (source, source_stride),
+            (samples, stride),
+            dims((w, h))?,
+        ))
     }
 
     /// The samples from the top left of the luma rectangle on and their

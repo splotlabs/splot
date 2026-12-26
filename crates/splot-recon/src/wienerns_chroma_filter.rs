@@ -7,7 +7,7 @@ use crate::PlaneId;
 use crate::error::{bounds_err, len_err, ovf, param_err, stride_err};
 use crate::intra_dc_math::validate_sample_type;
 use crate::loop_restoration::{row_slice, rows_cover};
-use crate::sample_range::u16_samples_exceed_with;
+use crate::sample_range::check_samples_with;
 use crate::wienerns_filter::LumaSimdSource;
 use crate::{BitDepth, ReconError, ReconSample, Result};
 use fearless_simd::{Simd, prelude::*, u16x16};
@@ -311,17 +311,7 @@ fn validate_padded_samples<T: ReconSample>(
     }
     for row in 0..height {
         let values = row_slice(rows, col, row, width).ok_or(len_err(width, 0))?;
-        if let Some(values) = T::u16_slice(values)
-            && u16_samples_exceed_with(backend, values, max_sample)
-            && let Some((c, &value)) = values.iter().enumerate().find(|&(_, &v)| v > max_sample)
-        {
-            return Err(ReconError::SampleOutOfRange {
-                plane: PlaneId::U,
-                sample_index: row * width + c,
-                value,
-                max: max_sample,
-            });
-        }
+        check_samples_with(backend, values, max_sample, PlaneId::U, |i| row * width + i)?;
     }
     Ok(())
 }
@@ -960,42 +950,43 @@ fn filter_chroma_lanes8<S: Simd, O: ChromaOutputSample, T: ReconSample + LumaSim
     luma_ds: &[&[u16]],
     max_sample: u16,
 ) {
-    let reads_luma = params.reads_luma();
-    let weights = lanes8::weights(simd, params.coeffs);
-    let last = params.width.saturating_sub(8);
-    let (mut chroma_copy, mut luma_copy) = ([[0; lanes8::REACH]; 5], [[0; lanes8::REACH]; 5]);
-    for r in 0..params.height {
-        let output = &mut output[r * params.output_stride..][..params.width];
-        let mut c = 0;
-        while c < params.width {
-            c = c.min(last);
-            let chroma_rows = chroma.get(r..).unwrap_or_default();
-            let chroma = match T::u16_table(chroma_rows).and_then(|rows| lanes8::window(rows, c)) {
-                Some(window) => window,
-                None => lanes8::padded_window(simd, chroma_rows, c, &mut chroma_copy),
-            };
-            let luma = if reads_luma {
-                let rows = luma_ds.get(r..).unwrap_or_default();
-                match lanes8::window(rows, c) {
-                    Some(window) => window,
-                    None => lanes8::padded_window(simd, rows, c, &mut luma_copy),
+    splot_core::in_scope!(simd, {
+        let reads_luma = params.reads_luma();
+        let weights = lanes8::weights(simd, params.coeffs);
+        let last = params.width.saturating_sub(8);
+        let (mut chroma_copy, mut luma_copy) = ([[0; lanes8::REACH]; 5], [[0; lanes8::REACH]; 5]);
+        for r in 0..params.height {
+            let output = &mut output[r * params.output_stride..][..params.width];
+            for col in (0..params.width).step_by(8) {
+                let c = col.min(last);
+                let chroma_rows = chroma.get(r..).unwrap_or_default();
+                let chroma =
+                    match T::u16_table(chroma_rows).and_then(|rows| lanes8::window(rows, c)) {
+                        Some(window) => window,
+                        None => lanes8::padded_window(simd, chroma_rows, c, &mut chroma_copy),
+                    };
+                let luma = if reads_luma {
+                    let rows = luma_ds.get(r..).unwrap_or_default();
+                    match lanes8::window(rows, c) {
+                        Some(window) => window,
+                        None => lanes8::padded_window(simd, rows, c, &mut luma_copy),
+                    }
+                } else {
+                    chroma
+                };
+                let values =
+                    lanes8::filter8(simd, &chroma, &luma, &weights, reads_luma, max_sample);
+                if let Some(output) = output.get_mut(c..).and_then(<[O]>::first_chunk_mut::<8>) {
+                    O::write_lanes8(simd, output, values);
+                } else {
+                    let mut lanes = [O::from_clamped_u16(0); 8];
+                    O::write_lanes8(simd, &mut lanes, values);
+                    let tail = &mut output[c..];
+                    tail.copy_from_slice(&lanes[..tail.len()]); // splot-copy-ok: publish narrow chroma Wiener NS block
                 }
-            } else {
-                chroma
-            };
-            let values = lanes8::filter8(simd, &chroma, &luma, &weights, reads_luma, max_sample);
-            if let Some(output) = output.get_mut(c..).and_then(<[O]>::first_chunk_mut::<8>) {
-                O::write_lanes8(simd, output, values);
-            } else {
-                let mut lanes = [O::from_clamped_u16(0); 8];
-                O::write_lanes8(simd, &mut lanes, values);
-                let tail = &mut output[c..];
-                let count = tail.len().min(8);
-                tail[..count].copy_from_slice(&lanes[..count]); // splot-copy-ok: publish narrow chroma Wiener NS block
             }
-            c += 8;
         }
-    }
+    });
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1088,7 +1079,7 @@ pub(super) fn five_rows<'a, S, const N: usize>(
 mod tests;
 
 mod lanes8 {
-    use fearless_simd::{Simd, SimdIntWiden, i16x8, i32x4, prelude::*, u8x16, u16x8};
+    use fearless_simd::{Simd, i16x8, i16x16, prelude::*, u16x8};
 
     use crate::ReconSample;
 
@@ -1108,7 +1099,7 @@ mod lanes8 {
         five_rows(rows, c)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn padded_window<'c, S: Simd, T: ReconSample>(
         simd: S,
         rows: &[&[T]],
@@ -1120,16 +1111,17 @@ mod lanes8 {
                 .get(dy)
                 .and_then(|row| row.get(c..))
                 .unwrap_or_default();
-            let source = &source[..source.len().min(REACH)];
-            *row = [0; REACH];
-            if let Some(source) = T::u16_slice(source) {
-                row[..source.len()].copy_from_slice(source); // splot-copy-ok: zero-padded window row
-            } else if let Some(source) = T::u8_slice(source) {
-                let mut bytes = [0u8; 16];
-                bytes[..source.len()].copy_from_slice(source); // splot-copy-ok: zero-padded window row
-                let (low, high) = simd.widen_u8x16(u8x16::load_array(simd, bytes));
-                let wide: [u16; 16] = simd.combine_u16x8(low, high).into();
-                row.copy_from_slice(&wide[..REACH]); // splot-copy-ok: zero-padded window row
+            if let Some(words) = T::u16_slice(source) {
+                *row = [0; REACH];
+                let len = words.len().min(REACH);
+                row[..len].copy_from_slice(&words[..len]); // splot-copy-ok: zero-padded window
+            } else {
+                let mut pad = [T::ZERO_BLOCK[0]; 16];
+                let pixels = source.first_chunk().unwrap_or_else(|| {
+                    pad[..source.len()].copy_from_slice(source); // splot-copy-ok: widen an incomplete window
+                    &pad
+                });
+                row.copy_from_slice(&T::lanes(simd, pixels).as_array()[..REACH]); // splot-copy-ok: retain active samples
             }
         }
         copy.each_ref()
@@ -1142,26 +1134,23 @@ mod lanes8 {
             .unwrap_or(&[0; 8])
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn weights<S: Simd>(
         simd: S,
         coeffs: &[i16; WIENER_NS_CHROMA_COEFFS],
-    ) -> [i16x8<S>; TERMS] {
-        core::array::from_fn(|term| {
-            let coeff = match WIENER_NS_CONFIG_UV_PAIRS.get(term) {
-                Some(&(_, _, index)) => coeffs[index],
-                None => coeffs[term],
-            };
-            i16x8::splat(simd, coeff)
-        })
+    ) -> [i16x16<S>; TERMS / 2] {
+        splot_core::simd::lanes_from_fn(
+            #[inline(always)]
+            |i| i16x16::from_fn(simd, |j| coeffs[2 * i + (j & 1)]),
+        )
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn filter8<S: Simd>(
         simd: S,
         chroma: &Window<'_>,
         luma: &Window<'_>,
-        weights: &[i16x8<S>; TERMS],
+        weights: &[i16x16<S>; TERMS / 2],
         reads_luma: bool,
         max_sample: u16,
     ) -> [u16; 8] {
@@ -1169,37 +1158,33 @@ mod lanes8 {
             u16x8::load_array_ref(simd, at(window, dy, dx)).bitcast()
         };
         let center = load(chroma, 0, 0);
-        let round = i32x4::splat(simd, 1 << (WIENER_NS_PREC_BITS - 1));
-        let (low, high) = center.widening_mul(i16x8::splat(simd, 1 << WIENER_NS_PREC_BITS));
-        let mut sums = [low + round, high + round];
-        let mut add = |term: i16x8<S>, weight: i16x8<S>| {
-            let (low, high) = term.widening_mul(weight);
-            sums[0] += low;
-            sums[1] += high;
+        let (low, high) = simd.widen_i16x8(center);
+        let mut sum = (simd.combine_i32x4(low, high) << WIENER_NS_PREC_BITS)
+            + (1 << (WIENER_NS_PREC_BITS - 1));
+        let dot = |a, b, weight| {
+            let samples = simd.combine_i16x8(simd.zip_low_i16x8(a, b), simd.zip_high_i16x8(a, b));
+            simd.pairwise_dot_product_i16x16(samples, weight)
         };
-        let twice_center = center + center;
-        for (&(dy, dx, _), &weight) in WIENER_NS_CONFIG_UV_PAIRS.iter().zip(weights) {
-            add(
-                load(chroma, dy, dx) + load(chroma, -dy, -dx) - twice_center,
-                weight,
-            );
+        let delta = |(dy, dx, _): (isize, isize, usize)| {
+            load(chroma, dy, dx) + load(chroma, -dy, -dx) - (center + center)
+        };
+        for (&[a, b], &weight) in WIENER_NS_CONFIG_UV_PAIRS.as_chunks().0.iter().zip(weights) {
+            sum += dot(delta(a), delta(b), weight);
         }
         if reads_luma {
-            let luma_center = load(luma, 0, 0);
-            for (&(dy, dx, _), &weight) in WIENER_NS_CONFIG_UV
-                .iter()
-                .zip(&weights[WIENER_NS_CHROMA_COEFF_SLOTS..])
-            {
-                add(load(luma, dy, dx) - luma_center, weight);
+            let base = load(luma, 0, 0);
+            let delta = |(dy, dx, _)| load(luma, dy, dx) - base;
+            let luma_weights = &weights[WIENER_NS_CHROMA_COEFF_SLOTS / 2..];
+            for (&[a, b], &weight) in WIENER_NS_CONFIG_UV.as_chunks().0.iter().zip(luma_weights) {
+                sum += dot(delta(a), delta(b), weight);
             }
         }
-        let (zero, max) = (i16x8::splat(simd, 0), i16x8::splat(simd, max_sample as i16));
-        let [low, high] = sums.map(|sum| sum >> WIENER_NS_PREC_BITS);
-        let values: u16x8<S> = simd
-            .saturating_narrow_i32x4(low, high)
-            .clamp(zero, max)
+        let (lo, hi) = simd.split_i32x8(sum >> WIENER_NS_PREC_BITS);
+        let out: u16x8<S> = simd
+            .saturating_narrow_i32x4(lo, hi)
+            .clamp(0, max_sample as i16)
             .bitcast();
-        values.into()
+        out.into()
     }
 }
 

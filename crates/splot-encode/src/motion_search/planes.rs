@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use splot_core::simd::SimdBackend;
 use splot_recon::{
     InterpolationFilter, PlaneSlice, ReconError, ReconSample, SubpelPredictParams,
     subpel_predict_block_strided_into_with,
@@ -21,7 +22,7 @@ use crate::kernels::bilinear::{
     fast_bilinear_predict, fast_bilinear_sad, half_sample_sads, rounded_average,
 };
 use crate::kernels::motion::sad8x8;
-use crate::kernels::{BlockDims, kernels};
+use crate::kernels::{BlockDims, match_gain, sad_row_with, sad_with, satd_with, scaled_sad};
 use crate::screen::{InterHashIndex, SourceHashTables};
 use crate::tile_writer::{Result, TileWriterError};
 
@@ -39,37 +40,78 @@ pub(super) type Rect = (usize, usize, usize, usize);
 /// Samples from the top left of a block on, and their stride.
 type Strided<'a, T> = (&'a [T], usize);
 
+/// Which samples of a reference an operation reads; they differ only in a
+/// frame that changes the brightness, see [`matched`].
+#[derive(Clone, Copy)]
+pub(super) enum View {
+    /// The samples that the decoder predicts from.
+    Decoded,
+    /// The samples with the brightness of the source.
+    Search,
+}
+
 /// A padded plane and its padding.
 type PaddedLuma<T> = OnceLock<(usize, Arc<Plane<T>>)>;
 
-/// What the searches of all frames that read one reference share. Only the
-/// luma of the sample type of the video is set.
+/// What all frames that read one reference share. Only the luma of the sample
+/// type of the video is set.
 #[derive(Default)]
 pub(crate) struct MotionRefSlotCache {
     pub(super) eight: PaddedLuma<u8>,
     pub(super) ten: PaddedLuma<u16>,
     pub(crate) source_hashes: OnceLock<Arc<SourceHashTables>>,
+    /// The squared error of the reference against its source in all planes.
+    pub(crate) source_error: OnceLock<u64>,
 }
+
+/// A reference with the mean brightness of the source, and its Q12
+/// gain.
+type Matched<T> = (Plane<T>, u32);
 
 /// Full-resolution luma plane with optional half- and quarter-resolution levels.
 pub(super) struct Pyramid<T> {
     full: Arc<Plane<T>>,
+    /// What the vector search reads instead of `full` in a frame that changes
+    /// the brightness; see [`matched`].
+    matched: Option<Matched<T>>,
     coarse: Option<[Plane<T>; MAX_LEVEL]>,
     scaled: bool,
 }
 
 impl<T: ReconSample> Pyramid<T> {
-    pub(super) fn build(full: Arc<Plane<T>>, build_coarse: bool, scaled: bool) -> Self {
+    pub(super) fn build(
+        backend: Option<SimdBackend>,
+        full: Arc<Plane<T>>,
+        build_coarse: bool,
+        scaled: bool,
+    ) -> Self {
+        Self::with_matched(backend, (full, None), build_coarse, scaled)
+    }
+
+    fn with_matched(
+        backend: Option<SimdBackend>,
+        (full, matched): (Arc<Plane<T>>, Option<Matched<T>>),
+        build_coarse: bool,
+        scaled: bool,
+    ) -> Self {
         let coarse = build_coarse.then(|| {
-            let half = full.halved((EDGE >> 1) + 4);
-            let quarter = half.halved((EDGE >> 2) + 4);
-            [half, quarter]
+            let read = matched.as_ref().map_or(&*full, |(plane, _)| plane);
+            crate::kernels::encode_simd!(backend,simd => {
+                let half = read.halved(simd, (EDGE >> 1) + 4);
+                let quarter = half.halved(simd, (EDGE >> 2) + 4);
+                [half, quarter]
+            })
         });
         Self {
             full,
+            matched,
             coarse,
             scaled,
         }
+    }
+
+    pub(super) fn is_matched(&self) -> bool {
+        self.matched.is_some()
     }
 
     pub(super) fn scaled(&self) -> bool {
@@ -78,7 +120,7 @@ impl<T: ReconSample> Pyramid<T> {
 
     pub(super) fn level(&self, level: usize) -> Option<&Plane<T>> {
         match level {
-            0 => Some(&self.full),
+            0 => Some(self.matched.as_ref().map_or(&self.full, |(plane, _)| plane)),
             1..=MAX_LEVEL => self.coarse.as_ref().map(|levels| &levels[level - 1]),
             _ => None,
         }
@@ -129,11 +171,16 @@ pub(super) fn next_id() -> u64 {
 }
 
 #[inline]
-fn block_sad<T: ReconSample>(source: Strided<T>, pred: Strided<T>, dims: BlockDims) -> u32 {
+fn block_sad<T: ReconSample>(
+    backend: Option<SimdBackend>,
+    source: Strided<T>,
+    pred: Strided<T>,
+    dims: BlockDims,
+) -> u32 {
     if dims == BlockDims::SQUARE_8 {
-        sad8x8(source, pred, [0])[0]
+        sad8x8(backend, source, pred, [0])[0]
     } else {
-        kernels().sad(source.0, source.1, pred.0, pred.1, dims)
+        sad_with(backend, source, pred, dims)
     }
 }
 
@@ -144,6 +191,7 @@ fn block_dims((_, _, width, height): Rect) -> Result<BlockDims> {
 /// One block of the source at one pyramid level and the reference plane that
 /// its vectors of whole samples read.
 pub(super) struct BlockMatch<'a, T> {
+    backend: Option<SimdBackend>,
     source: Strided<'a, T>,
     reference: &'a Plane<T>,
     /// The step between the rows of the reference that the SAD compares.
@@ -166,7 +214,12 @@ impl<'a, T: ReconSample> BlockMatch<'a, T> {
     #[inline]
     pub(super) fn sad(&self, vector: (i32, i32)) -> Option<u32> {
         let moved = self.moved(vector)?;
-        Some(block_sad(self.source, (moved, self.stride), self.dims))
+        Some(block_sad(
+            self.backend,
+            self.source,
+            (moved, self.stride),
+            self.dims,
+        ))
     }
 
     /// The SADs one sample to the left and to the right of `(dx, dy)`; `None`
@@ -178,7 +231,12 @@ impl<'a, T: ReconSample> BlockMatch<'a, T> {
         }
         let ((x, y), (width, height)) = (self.corner, self.size);
         let moved = (self.reference).block(x + dx - 1, y + dy, width + 2, height)?;
-        Some(sad8x8(self.source, (moved, self.stride), [0, 2]))
+        Some(sad8x8(
+            self.backend,
+            self.source,
+            (moved, self.stride),
+            [0, 2],
+        ))
     }
 
     /// The SADs at the vectors `(x, dy)`, `(x + 1, dy)`, .., as many as `sads`
@@ -193,27 +251,38 @@ impl<'a, T: ReconSample> BlockMatch<'a, T> {
         let end = (x + sads.len() as i32).min(inside.end - self.corner.0);
         let sads = &mut sads[..usize::try_from(end - first).ok()?];
         let (moved, stride) = (self.moved((first, dy))?, self.stride);
-        if self.dims == BlockDims::SQUARE_8 {
-            let (groups, tail) = sads.as_chunks_mut::<3>();
-            for (i, group) in groups.iter_mut().enumerate() {
-                *group = sad8x8(self.source, (&moved[3 * i..], stride), [0, 1, 2]);
+        match (self.dims, &mut *sads) {
+            (BlockDims::SQUARE_8, [a]) => {
+                [*a] = sad8x8(self.backend, self.source, (moved, stride), [0]);
             }
-            let rest = (&moved[3 * groups.len()..], stride);
-            if let [a, b] = tail {
-                [*a, *b] = sad8x8(self.source, rest, [0, 1]);
-            } else if let [a] = tail {
-                [*a] = sad8x8(self.source, rest, [0]);
+            (BlockDims::SQUARE_8, [a, b]) => {
+                [*a, *b] = sad8x8(self.backend, self.source, (moved, stride), [0, 1]);
             }
-        } else {
-            let (source, source_stride) = self.source;
-            kernels().sad_row(source, source_stride, moved, stride, self.dims, sads);
+            (dims, out) => sad_row_with(self.backend, self.source, (moved, stride), dims, out),
         }
         Some((first, sads))
     }
 }
 
+/// `reference` scaled to the mean brightness of the `width x height` samples of
+/// `source`, when that takes a tenth off the error without motion, measured on
+/// every fourth row: a fade does, a pan that changes the mean does not. The SAD
+/// of a vector is then about the content and not about the brightness.
+pub(super) fn matched<T: ReconSample>(
+    source: &Plane<T>,
+    reference: &Plane<T>,
+    (width, height): (usize, usize),
+) -> Option<Matched<T>> {
+    let rows = (0..height)
+        .step_by(4)
+        .map(|y| (&source.row(y)[..width], &reference.row(y)[..width]));
+    let gain = match_gain(rows)?;
+    Some((reference.scaled(gain), gain))
+}
+
 /// The source of a frame and its list references.
 pub(super) struct SearchPlanes<T> {
+    pub(super) backend: Option<SimdBackend>,
     /// Tells this search from the others in this process.
     pub(super) id: u64,
     pub(super) references: Vec<Pyramid<T>>,
@@ -224,14 +293,22 @@ impl<T: ReconSample> SearchPlanes<T> {
     /// The planes for a frame that shows `visible` samples of `source` and
     /// predicts from `decoded`. `caches` holds one entry for each list
     /// reference. A reference gets `pad` samples of padding, and one of another
-    /// size is resampled to the size of the frame.
+    /// size is resampled to the size of the frame. With `match_brightness` the
+    /// search reads the others with the brightness of the source; see [`matched`].
     pub(super) fn new(
         decoded: &ReferenceLuma<'_, T>,
         (source, visible): (Arc<Plane<T>>, (usize, usize)),
         caches: &[Option<Arc<MotionRefSlotCache>>],
-        (pad, build_coarse): (usize, bool),
+        (pad, build_coarse, match_brightness): (usize, bool, bool),
         luma: fn(&MotionRefSlotCache) -> &PaddedLuma<T>,
     ) -> Result<Self> {
+        let backend = crate::simd_backend();
+        let build = |full: Arc<Plane<T>>| {
+            let matched = match_brightness
+                .then(|| matched(&source, &full, visible))
+                .flatten();
+            Pyramid::with_matched(backend, (full, matched), build_coarse, false)
+        };
         let reference = |(ref_frame, cache): (usize, &Option<Arc<MotionRefSlotCache>>)| {
             let cache = cache.as_deref().map(luma);
             decoded.read(ref_frame, |view, params| {
@@ -240,11 +317,16 @@ impl<T: ReconSample> SearchPlanes<T> {
                     || view.height() < visible.1
                 {
                     let resampled = resample_scaled_reference(view, params, visible)?;
-                    return Ok(Pyramid::build(Arc::new(resampled), build_coarse, true));
+                    return Ok(Pyramid::build(
+                        backend,
+                        Arc::new(resampled),
+                        build_coarse,
+                        true,
+                    ));
                 }
                 let cached = cache.and_then(OnceLock::get);
                 if let Some((_, full)) = cached.filter(|(padding, _)| *padding == pad) {
-                    return Ok(Pyramid::build(Arc::clone(full), build_coarse, false));
+                    return Ok(build(Arc::clone(full)));
                 }
                 let full = Arc::new(Plane::build(view.width(), view.height(), pad, |y, out| {
                     out.copy_from_slice(view.row(y));
@@ -252,17 +334,18 @@ impl<T: ReconSample> SearchPlanes<T> {
                 if let Some(cache) = cache {
                     let _ = cache.set((pad, Arc::clone(&full)));
                 }
-                Ok(Pyramid::build(full, build_coarse, false))
+                Ok(build(full))
             })?
         };
         Ok(Self {
             id: next_id(),
+            backend,
             references: caches
                 .iter()
                 .enumerate()
                 .map(reference)
                 .collect::<Result<_>>()?,
-            source: Pyramid::build(source, build_coarse, false),
+            source: Pyramid::build(backend, source, build_coarse, false),
         })
     }
 
@@ -304,14 +387,20 @@ impl<T: ReconSample> SearchPlanes<T> {
     }
 
     /// The samples of list reference `reference` that a vector of whole samples
-    /// gives `block`; `None` past the padding and when the reference is scaled.
+    /// gives `block`, as the decoder has them or as the search reads them;
+    /// `None` past the padding and when the reference is scaled.
     pub(super) fn samples_at(
         &self,
         reference: usize,
         (dx, dy): (i32, i32),
         (x, y, width, height): Rect,
+        view: View,
     ) -> Option<Strided<'_, T>> {
-        let reference = &self.references.get(reference).filter(|r| !r.scaled)?.full;
+        let reference = self.references.get(reference).filter(|r| !r.scaled)?;
+        let reference = match view {
+            View::Decoded => &reference.full,
+            View::Search => reference.level(0)?,
+        };
         let samples = reference.block(x as i32 + dx, y as i32 + dy, width, height)?;
         Some((samples, reference.stride))
     }
@@ -331,6 +420,7 @@ impl<T: ReconSample> SearchPlanes<T> {
         let size = (width >> level, height >> level);
         let samples = source.block(corner.0, corner.1, size.0, size.1)?;
         Some(BlockMatch {
+            backend: self.backend,
             source: (samples, source.stride * step),
             reference,
             stride: reference.stride * step,
@@ -342,9 +432,20 @@ impl<T: ReconSample> SearchPlanes<T> {
 
     /// The SAD of `block` at the zero vector of an unscaled reference 0.
     pub(super) fn zero_sad(&self, block: Rect) -> Option<u64> {
-        let reference = self.samples_at(0, (0, 0), block)?;
+        self.whole_sad((0, (0, 0)), block, View::Decoded)
+    }
+
+    /// The SAD of `block` at a full-sample vector; `None` when the reference is
+    /// scaled or lacks the samples.
+    pub(super) fn whole_sad(
+        &self,
+        (reference, vector): (usize, (i32, i32)),
+        block: Rect,
+        view: View,
+    ) -> Option<u64> {
+        let reference = self.samples_at(reference, vector, block, view)?;
         let source = self.source_at(block).ok()?;
-        let sad = block_sad(source, reference, block_dims(block).ok()?);
+        let sad = block_sad(self.backend, source, reference, block_dims(block).ok()?);
         Some(u64::from(sad))
     }
 
@@ -355,16 +456,17 @@ impl<T: ReconSample> SearchPlanes<T> {
         ref_frame: usize,
         (left, top, width, height): Rect,
         mv: MotionVector,
+        view: View,
     ) -> Option<(Strided<'_, T>, (u32, u32))> {
         let whole = (mv.col.div_euclid(FULL), mv.row.div_euclid(FULL));
         let (xf, yf) = (mv.col.rem_euclid(FULL), mv.row.rem_euclid(FULL));
         let (width, height) = (width + usize::from(xf != 0), height + usize::from(yf != 0));
-        let samples = self.samples_at(ref_frame, whole, (left, top, width, height))?;
+        let samples = self.samples_at(ref_frame, whole, (left, top, width, height), view)?;
         Some((samples, (xf as u32, yf as u32)))
     }
 
     /// The SAD of every `step`-th row of `block` against its bilinear prediction
-    /// with `mv`, times `step`. A `step` of 2 needs at least 16 rows; a sum of 0
+    /// with `mv` from the samples of [`View::Search`], times `step`. A `step` of 2 needs at least 16 rows; a sum of 0
     /// is checked on all rows.
     pub(super) fn vector_sad(
         &self,
@@ -376,7 +478,8 @@ impl<T: ReconSample> SearchPlanes<T> {
     ) -> Result<u64> {
         let (_, _, width, height) = block;
         let (source, stride) = self.source_at(block)?;
-        if let Some(((pred, pred_stride), phase)) = self.bilinear_samples(ref_frame, block, mv)
+        if let Some(((pred, pred_stride), phase)) =
+            self.bilinear_samples(ref_frame, block, mv, View::Search)
             && (phase == (0, 0) || width <= 64)
         {
             let decimate = step == 2 && height >= 16 && height.is_multiple_of(2);
@@ -384,9 +487,17 @@ impl<T: ReconSample> SearchPlanes<T> {
             let dims = BlockDims::new(width, height / step).map_err(TileWriterError::Kernel)?;
             let sad = if phase == (0, 0) {
                 let rows = (pred, pred_stride * step);
-                u64::from(block_sad((source, stride * step), rows, dims)) * step as u64
+                u64::from(block_sad(self.backend, (source, stride * step), rows, dims))
+                    * step as u64
             } else {
-                fast_bilinear_sad((source, stride), (pred, pred_stride), dims, phase, step)
+                fast_bilinear_sad(
+                    self.backend,
+                    (source, stride),
+                    (pred, pred_stride),
+                    dims,
+                    phase,
+                    step,
+                )
             };
             if decimate && sad == 0 {
                 return self.vector_sad(decoded, ref_frame, block, mv, 1);
@@ -398,7 +509,16 @@ impl<T: ReconSample> SearchPlanes<T> {
         with_predictions(|Predictions { other, .. }| {
             let predicted = T::depth_vec(&mut other.0, &mut other.1);
             let n = decoded.predict_into(ref_frame, block, motion, predicted)?;
-            let sad = kernels().sad(source, stride, &predicted[..n], width, dims);
+            let predicted = &mut predicted[..n];
+            let reference = self.references.get(ref_frame);
+            if let Some(&(_, gain)) = reference.and_then(|r| r.matched.as_ref()) {
+                let rows = source
+                    .chunks(stride)
+                    .zip(predicted.chunks(width))
+                    .map(|(row, pred)| (&row[..width], pred));
+                return Ok(scaled_sad(rows, gain));
+            }
+            let sad = sad_with(self.backend, (source, stride), (predicted, width), dims);
             Ok(u64::from(sad))
         })
     }
@@ -422,19 +542,31 @@ impl<T: ReconSample> SearchPlanes<T> {
         let (across, down) = (usize::from(!vertical), usize::from(vertical));
         let first = (mv.col / FULL - across as i32, mv.row / FULL - down as i32);
         let window = (left, top, width + 2 * across, height + 2 * down);
-        let (pred, pred_stride) = self.samples_at(ref_frame, first, window)?;
+        let (pred, pred_stride) = self.samples_at(ref_frame, first, window, View::Search)?;
         let decimate = step == 2 && height >= 16 && height.is_multiple_of(2);
         let step = if decimate { 2 } else { 1 };
         let dims = BlockDims::new(width, height / step).ok()?;
         let beside = if vertical { pred_stride } else { 1 };
-        let sads = half_sample_sads((source, stride), (pred, pred_stride), dims, beside, step);
+        let sads = half_sample_sads(
+            self.backend,
+            (source, stride),
+            (pred, pred_stride),
+            dims,
+            beside,
+            step,
+        );
         (!(decimate && sads.contains(&0))).then_some(sads)
     }
 
     /// The SATD of `block` against the row-major `predicted`.
     fn satd(&self, block: Rect, predicted: &[T]) -> Result<u64> {
         let (source, stride) = self.source_at(block)?;
-        Ok(kernels().satd(source, stride, predicted, block.2, block_dims(block)?))
+        Ok(satd_with(
+            self.backend,
+            (source, stride),
+            (predicted, block.2),
+            block_dims(block)?,
+        ))
     }
 
     /// The SATD of `block` at a vector of whole samples; `None` for another
@@ -449,10 +581,15 @@ impl<T: ReconSample> SearchPlanes<T> {
             return None;
         }
         let whole = (mv.col / FULL, mv.row / FULL);
-        let (pred, pred_stride) = self.samples_at(ref_frame, whole, block)?;
+        let (pred, pred_stride) = self.samples_at(ref_frame, whole, block, View::Decoded)?;
         let (source, stride) = self.source_at(block).ok()?;
         let dims = block_dims(block).ok()?;
-        Some(kernels().satd(source, stride, pred, pred_stride, dims))
+        Some(satd_with(
+            self.backend,
+            (source, stride),
+            (pred, pred_stride),
+            dims,
+        ))
     }
 
     /// The SATD of `block` against the decoder's prediction with `filter` from
@@ -513,7 +650,13 @@ impl<T: ReconSample> SearchPlanes<T> {
                 [first, second] => {
                     let p1 = if first == second { p0 } else { p1 };
                     let average = front(T::depth_vec(&mut other.0, &mut other.1), n);
-                    rounded_average(&p0[..n], &p1[..n], average, block_dims(block)?);
+                    rounded_average(
+                        self.backend,
+                        &p0[..n],
+                        &p1[..n],
+                        average,
+                        block_dims(block)?,
+                    );
                     self.satd(block, average).map(Some)
                 }
                 _ => Ok(None),
@@ -530,7 +673,8 @@ impl<T: ReconSample> SearchPlanes<T> {
         mv: MotionVector,
         out: &mut Vec<T>,
     ) -> Result<bool> {
-        let Some(((pred, stride), phase)) = self.bilinear_samples(ref_frame, block, mv) else {
+        let samples = self.bilinear_samples(ref_frame, block, mv, View::Decoded);
+        let Some(((pred, stride), phase)) = samples else {
             return Ok(false);
         };
         let (dims, width) = (block_dims(block)?, block.2);
@@ -540,7 +684,7 @@ impl<T: ReconSample> SearchPlanes<T> {
                 out.copy_from_slice(&row[..width]);
             }
         } else {
-            fast_bilinear_predict(pred, stride, out, dims, phase);
+            fast_bilinear_predict(self.backend, pred, stride, out, dims, phase);
         }
         Ok(true)
     }

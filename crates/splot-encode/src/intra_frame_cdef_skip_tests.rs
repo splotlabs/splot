@@ -93,9 +93,7 @@ fn cdef_on_skip_frames_decode_to_the_encoder_recon_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_cdef_on_skip_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let on = with_cdef_on_skip(crate::test_support::tool_row(9), true);
     let (units, recon, flags) = filter_stream(2, on, on_skip);
     assert!(flags.contains(&true), "{flags:?}");
@@ -156,9 +154,7 @@ fn cdef_on_skip_modes_decode_to_the_encoder_recon() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_cdef_on_skip_modes_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for mode in [1, 2] {
         let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
             cdef_on_skip_mode: mode,
@@ -206,9 +202,7 @@ fn assert_avm_filter_stream(
     check: fn(&FrameHeaderCore) -> bool,
     name: &str,
 ) {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let (units, recon, flags) = filter_stream(2, preset, check);
     assert!(flags.contains(&true), "{flags:?}");
     let avm = avm_decode(&avmdec, &units, (200, 136), BitDepth::Eight, name);
@@ -352,9 +346,7 @@ fn lr_unit_size_frames_decode_to_the_encoder_recon_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_lr_unit_size_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let (units, recon, flags) = tiled_filter_stream(2, with_lr_sizes(), large_lr_units, 0);
     assert!(flags.contains(&true), "{flags:?}");
     let avm = avm_decode(&avmdec, &units, (200, 136), BitDepth::Eight, "lr-sizes");

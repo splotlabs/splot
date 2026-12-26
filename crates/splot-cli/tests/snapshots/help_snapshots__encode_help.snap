@@ -133,7 +133,13 @@ Options:
       --frame-hash <FRAME_HASH>
           Every output frame carries an MD5 decoded frame hash metadata OBU (AV2 § 6.16.13) of its samples before film grain, after its frame [possible values: frame, per-plane]
       --keyint <KEYINT>
-          Distance between key frames, in frames [default: 120]
+          The most frames from one key frame to the next; a scene cut can start a key frame earlier [default: 120]
+      --min-keyint <FRAMES>
+          The fewest frames from a key frame to a key frame at a scene cut, at most `--keyint`. By default 16, or 1 with temporal layers and where `--content auto` finds other content. A scene that starts earlier gets no key frame, so no decoder can start there
+      --no-scene-cut
+          Start no key frames at scene cuts, only one every `--keyint` frames
+      --content <CLASS>
+          The content: `screen` for text and user interfaces, `natural` for camera content and animation, or `auto` to look at the source at each key frame and scene cut [default: auto] [possible values: auto, screen, natural]
       --sequence-change <FRAME:WxH>
           Start a new coded video sequence at input frame FRAME with dimensions WxH; repeat with strictly increasing frame indices > 0. Dimension changes require `--output-format annexb`
       --stats

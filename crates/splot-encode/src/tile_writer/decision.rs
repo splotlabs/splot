@@ -182,6 +182,11 @@ impl TransformDecision {
 /// another type, the writer codes the block again through [`Self::code`] with
 /// `DCT_DCT`; all-zero levels simply take `DCT_DCT`.
 pub(crate) trait ResidualCoder {
+    /// Prepares for the blocks of `leaf`, a leaf of the final tree.
+    fn start_leaf(&mut self, _leaf: &LeafBlock) -> Result<()> {
+        Ok(())
+    }
+
     /// Whether an intra block must be predicted into the samples of the
     /// facade before this coder codes it; a replay reads none.
     fn needs_prediction(&self) -> bool {

@@ -131,7 +131,7 @@ const TILE_POOLS: usize = 4;
 /// One coded frame: its filtered reconstruction, saved CDFs, motion field,
 /// header, `CcsoBlks`, and saved `SegmentIds`, whose `ccso_params()`,
 /// `ccso_blk` flags, and segment map a later frame may reuse (§ 7.21, § 7.23).
-type SettledFrame = (
+pub(crate) type SettledFrame = (
     SharedRecon,
     Arc<FrameCdfSubset>,
     Option<MotionFieldHandle>,
@@ -140,6 +140,20 @@ type SettledFrame = (
     Option<Arc<FrameSegmentIdMap>>,
     Arc<crate::motion_search::MotionRefSlotCache>,
 );
+
+/// The same frame: the two share its samples and tables.
+pub(crate) fn share_settled(frame: &SettledFrame) -> SettledFrame {
+    let (samples, cdfs, motion, core, ccso, segments, cache) = frame;
+    (
+        samples.share(),
+        Arc::clone(cdfs),
+        motion.clone(),
+        Arc::clone(core),
+        ccso.clone(),
+        segments.clone(),
+        Arc::clone(cache),
+    )
+}
 
 impl EncoderReferences {
     /// An empty buffer with the reference slots of `seq`. Its frames are whole
@@ -175,18 +189,7 @@ impl EncoderReferences {
         let frames: Vec<_> = self
             .frames
             .iter()
-            .map(|frame| {
-                let (samples, cdfs, motion, core, ccso, segments, cache) = frame.as_ref()?;
-                Some((
-                    samples.share(),
-                    Arc::clone(cdfs),
-                    motion.clone(),
-                    Arc::clone(core),
-                    ccso.clone(),
-                    segments.clone(),
-                    Arc::clone(cache),
-                ))
-            })
+            .map(|frame| frame.as_ref().map(share_settled))
             .collect();
         Ok(Self {
             sequence: self.sequence.clone(),
@@ -227,39 +230,35 @@ impl EncoderReferences {
         words
     }
 
-    /// Stores the coded frame `core` with its filtered reconstruction `frame`,
-    /// the saved CDFs and motion field of its final `tiles`, in tile order,
-    /// and its `ccso_blk` flags `ccso_blocks` (as [`apply_loop_filters`] takes
-    /// them), in the slots its `refresh_frame_flags` name (§ 7.23), whose
-    /// `RefMLayerId` and `RefTLayerId` become the frame's `(mlayer, tlayer)`.
-    /// A closed-loop key frame invalidates every slot before refreshing
-    /// (§ 5.18.2). `initial` is the [`Self::frame_start`] of `core`. A frame
-    /// that refreshes no slot, or a sequence without `enable_ref_frame_mvs`,
-    /// stores no motion field.
+    /// What the slots keep of the frame `core`, coded against these references:
+    /// its filtered reconstruction `frame`, the saved CDFs and motion field of
+    /// its final `tiles`, in tile order, and its `ccso_blk` flags `ccso_blocks`
+    /// (as [`apply_loop_filters`] takes them). `initial` is the
+    /// [`Self::frame_start`] of `core`. A frame that refreshes no slot, or a
+    /// sequence without `enable_ref_frame_mvs`, has no motion field.
     ///
     /// [`apply_loop_filters`]: super::apply_loop_filters
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError`] for a header without the § 7.23 inputs or
     /// a tile count the header does not have.
-    pub(crate) fn update(
-        &mut self,
-        core: &FrameHeaderCore,
+    pub(crate) fn settled(
+        &self,
+        core: FrameHeaderCore,
         frame: SharedRecon,
         initial: &FrameStart,
         tiles: &[TileEnd],
         ccso_blocks: &[Vec<u8>],
-        (mlayer, tlayer): (EmbeddedLayerId, splot_core::types::TemporalLayerId),
-    ) -> Result<()> {
-        let cdfs = Arc::new(saved_cdfs(&self.sequence, core, initial, tiles)?);
-        let ccso = super::filters::ccso_unit_grid(&self.sequence, core, ccso_blocks)?;
+    ) -> Result<SettledFrame> {
+        let cdfs = Arc::new(saved_cdfs(&self.sequence, &core, initial, tiles)?);
+        let ccso = super::filters::ccso_unit_grid(&self.sequence, &core, ccso_blocks)?;
         let stores_motion = core.refresh_frame_flags.is_some_and(|flags| flags != 0)
             && self.sequence.inter.enable_ref_frame_mvs;
         let motion = stores_motion
             .then(|| {
                 encoder_motion_field(
                     &self.sequence,
-                    core,
+                    &core,
                     self.metadata(),
                     frame.info().bit_depth(),
                     tiles.iter().map(|tile| tile.motion.as_slice()),
@@ -271,10 +270,35 @@ impl EncoderReferences {
             .segmentation_params
             .is_some_and(|seg| seg.segmentation_enabled)
         {
-            merge_frame_segment_ids(core, tiles)?
+            merge_frame_segment_ids(&core, tiles)?
         } else {
             None
         };
+        Ok((
+            frame,
+            cdfs,
+            motion,
+            Arc::new(core),
+            ccso.map(Arc::new),
+            segment_ids,
+            Arc::default(),
+        ))
+    }
+
+    /// Stores `frame` in the slots its `refresh_frame_flags` name (§ 7.23),
+    /// whose `RefMLayerId` and `RefTLayerId` become `(mlayer, tlayer)`. A
+    /// closed-loop key frame invalidates every slot before refreshing
+    /// (§ 5.18.2).
+    ///
+    /// # Errors
+    /// Returns [`EncoderSyntaxError`] for a header without the § 7.23 inputs.
+    pub(crate) fn store(
+        &mut self,
+        frame: SettledFrame,
+        (mlayer, tlayer): (EmbeddedLayerId, splot_core::types::TemporalLayerId),
+    ) -> Result<()> {
+        let core = Arc::clone(&frame.3);
+        let core = core.as_ref();
         if core.obu_type == ObuType::ClosedLoopKey {
             self.buffer.invalidate_all();
         }
@@ -288,15 +312,7 @@ impl EncoderReferences {
         if index == self.frames.len() {
             self.frames.push(None);
         }
-        self.frames[index] = Some((
-            frame,
-            cdfs,
-            motion,
-            Arc::new(core.clone()),
-            ccso.map(Arc::new),
-            segment_ids,
-            Arc::default(),
-        ));
+        self.frames[index] = Some(frame);
         self.buffer.update(index, &update, is_key_or_switch(core));
         self.buffer.note_frame(core.obu_type, first, &update);
         if core.obu_type == ObuType::OpenLoopKey && core.implicit_output_frame != Some(true) {
@@ -1084,6 +1100,12 @@ impl IntraTileSyntax {
         self.inter
             .as_ref()
             .map_or(0, |inter| inter.tile.ref_backward_mask())
+    }
+
+    /// The frame header's `allow_bawp`: the frame may change the brightness.
+    pub(crate) fn allow_bawp(&self) -> bool {
+        let inter = self.inter.as_ref();
+        inter.is_some_and(|inter| inter.tile.allow_bawp())
     }
 
     /// The number of `RefMvIdx` values `NEARMV` and `NEWMV` can code.

@@ -165,9 +165,7 @@ fn tiled_mini_gops_decode_alike_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_tiled_mini_gops_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let (config, units, expected) = tiled_mini_gop(4);
     let size = (config.width, config.height);
     let avm = avm_decode(&avmdec, &units, size, config.bit_depth, "carry");
@@ -478,9 +476,7 @@ fn rate_controlled_intra_only_streams_decode_to_the_encoder_recon() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_intra_only_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for chroma in [PixelFormat::Yuv420, PixelFormat::Yuv444] {
         let (units, expected, _) = intra_only_stream(chroma, 1);
         let name = format!("intraonly{chroma:?}");
@@ -536,9 +532,7 @@ fn implicit_output_streams_decode_in_display_order() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_implicit_output_streams_in_display_order() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let (config, packets, expected) = implicit_output_stream(11, 1);
     let units: Vec<Vec<u8>> = packets.into_iter().map(|packet| packet.data).collect();
     let size = (config.width, config.height);
@@ -750,9 +744,7 @@ fn avm_decodes_open_loop_key_streams_from_the_start_and_from_the_key() {
 }
 
 fn check_open_loop_avm(cases: &[(PixelFormat, BitDepth, bool, bool)], grain: bool) {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for &case in cases {
         let qp = RateControlMode::ConstantQp { qp: 150 };
         let (config, packets, mut expected) = open_loop_stream(case, qp, 1, grain);

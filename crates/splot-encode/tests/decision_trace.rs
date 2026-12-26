@@ -603,3 +603,183 @@ fn an_early_take_or_a_cancelled_encoder_gives_a_partial_trace() {
     assert_eq!(failed.status, stop);
     assert_eq!(failed.events, full.events[..failed.events.len()]);
 }
+
+/// Encodes `frame` once and returns its packets and optional trace.
+fn encode_single(
+    config: &Config,
+    frame: SourceFrame,
+    request: Option<DecisionTraceRequest>,
+) -> (Vec<Packet>, Option<DecisionTrace>) {
+    let mut encoder = Encoder::new(config.clone()).unwrap();
+    if let Some(request) = request {
+        encoder.start_decision_trace(request);
+    }
+    encoder.send_frame(frame).unwrap();
+    encoder.flush().unwrap();
+    let mut packets = Vec::new();
+    while let Some(packet) = encoder.receive_packet().unwrap() {
+        packets.push(packet);
+    }
+    (packets, encoder.take_decision_trace())
+}
+
+#[test]
+fn fast_presets_record_estimated_mode_trials_without_changing_packets() {
+    for preset in [6u8, 8, 10] {
+        for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+            let mut cfg = config(96, 64, bit_depth);
+            cfg.preset = Preset::new(preset).unwrap();
+            cfg.preset_overrides.clear();
+            let (plain, _) = encode(&cfg, 4, None);
+            let (traced, trace) = encode(&cfg, 4, Some(everything(0..u64::MAX)));
+            assert_eq!(traced, plain, "preset {preset} {bit_depth:?}");
+            let trace = trace.unwrap();
+            assert_eq!(trace.status, DecisionTraceStatus::Complete);
+            assert_eq!(trace.dropped_events, 0);
+
+            let (mut est, mut est_intra, mut est_inter) = (0usize, 0usize, 0usize);
+            let (mut advanced, mut pruned, mut selected, mut rejected, mut deadzone) =
+                (0usize, 0usize, 0usize, 0usize, 0usize);
+            for (_, events) in frames(&trace) {
+                let mut lambda_q16 = 0;
+                for event in events {
+                    match event {
+                        DecisionEvent::Superblock(sb) => lambda_q16 = sb.lambda_q16,
+                        DecisionEvent::Mode(trial) => {
+                            assert_cost(trial.cost, lambda_q16);
+                            match trial.stage {
+                                ModeStage::Estimated => {
+                                    est += 1;
+                                    match trial.candidate.prediction {
+                                        LeafPrediction::Intra { .. } => est_intra += 1,
+                                        LeafPrediction::Inter(_) => est_inter += 1,
+                                        _ => {}
+                                    }
+                                    match trial.outcome.unwrap() {
+                                        ModeOutcome::Selected => selected += 1,
+                                        ModeOutcome::Rejected => rejected += 1,
+                                        ModeOutcome::Advanced => advanced += 1,
+                                        ModeOutcome::Pruned => pruned += 1,
+                                        _ => {}
+                                    }
+                                }
+                                ModeStage::Deadzone => deadzone += 1,
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            assert!(
+                est > 0 && est_intra > 0 && est_inter > 0,
+                "preset {preset} {bit_depth:?}: est={est} intra={est_intra} inter={est_inter}"
+            );
+            assert!(
+                selected > 0 && rejected > 0,
+                "preset {preset} {bit_depth:?}: selected={selected} rejected={rejected}"
+            );
+            if preset == 6 {
+                assert!(
+                    advanced > 0 && pruned > 0 && deadzone > 0,
+                    "preset {preset} {bit_depth:?}: advanced={advanced} pruned={pruned} deadzone={deadzone}"
+                );
+            }
+
+            if bit_depth == BitDepth::Eight && matches!(preset, 6 | 10) {
+                let mut threaded = cfg.clone();
+                threaded.threads = ThreadCount::from(3);
+                let (parallel, same) = encode(&threaded, 4, Some(everything(0..u64::MAX)));
+                assert_eq!(parallel, plain, "preset {preset} threaded packets");
+                assert_eq!(same.unwrap(), trace, "preset {preset} threaded trace");
+            }
+        }
+    }
+
+    for preset in 1u8..=10 {
+        let mut cfg = config(32, 32, BitDepth::Eight);
+        cfg.preset = Preset::new(preset).unwrap();
+        cfg.preset_overrides.clear();
+        let (plain, _) = encode(&cfg, 2, None);
+        let (traced, trace) = encode(&cfg, 2, Some(everything(0..u64::MAX)));
+        assert_eq!(traced, plain, "preset {preset}");
+        let trace = trace.unwrap();
+        assert_eq!(trace.status, DecisionTraceStatus::Complete);
+        let mut estimated = 0usize;
+        for (_, events) in frames(&trace) {
+            let mut lambda_q16 = 0;
+            for event in events {
+                match event {
+                    DecisionEvent::Superblock(sb) => lambda_q16 = sb.lambda_q16,
+                    DecisionEvent::Mode(trial) if trial.stage == ModeStage::Estimated => {
+                        assert_cost(trial.cost, lambda_q16);
+                        assert!(trial.outcome.is_some(), "preset {preset}");
+                        estimated += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            estimated > 0 || preset < 6,
+            "preset {preset}: no estimated trial"
+        );
+    }
+}
+
+#[test]
+fn screen_preset_ten_records_estimated_and_deadzone_screen_trials() {
+    let mut cfg = config(128, 64, BitDepth::Eight);
+    cfg.preset = Preset::new(10).unwrap();
+    cfg.preset_overrides.clear();
+    let (plain, _) = encode_single(&cfg, repeated_page(&cfg), None);
+    let (traced, trace) = encode_single(&cfg, repeated_page(&cfg), Some(everything(0..1)));
+    assert_eq!(traced, plain);
+    let trace = trace.unwrap();
+    assert_eq!(trace.status, DecisionTraceStatus::Complete);
+    assert_eq!(trace.dropped_events, 0);
+
+    let mut estimated = 0usize;
+    let mut deadzone: Vec<&ModeTrial> = Vec::new();
+    for event in &trace.events {
+        if let DecisionEvent::Mode(trial) = event {
+            match trial.stage {
+                ModeStage::Estimated => {
+                    assert!(trial.outcome.is_some());
+                    estimated += 1;
+                }
+                ModeStage::Deadzone => {
+                    assert!(trial.outcome.is_some());
+                    deadzone.push(trial);
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(estimated > 0);
+    assert!(!deadzone.is_empty());
+
+    let mut compared = 0usize;
+    for group in deadzone.chunk_by(|a, b| (a.block, a.planes) == (b.block, b.planes)) {
+        let selected = group
+            .iter()
+            .find(|t| t.outcome == Some(ModeOutcome::Selected));
+        let Some(selected) = selected else {
+            continue;
+        };
+        for rejected in group
+            .iter()
+            .filter(|t| t.outcome == Some(ModeOutcome::Rejected))
+        {
+            assert!(
+                selected.cost.cost <= rejected.cost.cost,
+                "selected {} > rejected {} on {:?}",
+                selected.cost.cost,
+                rejected.cost.cost,
+                selected.block
+            );
+            compared += 1;
+        }
+    }
+    assert!(compared > 0);
+}

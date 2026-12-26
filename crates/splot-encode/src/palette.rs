@@ -382,14 +382,11 @@ mod tests {
         config.preset = Preset::new(6).unwrap();
         config.threads = threads.into();
         config.rate_control = RateControlMode::ConstantQp { qp: 80 };
-        config.preset_overrides = [
-            ("screen_detect", "0"),
-            ("palette", "1"),
-            ("palette_rdo", "1"),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.into(), v.into()))
-        .collect();
+        config.content_class = crate::ContentClass::Natural;
+        config.preset_overrides = [("palette", "1"), ("palette_rdo", "1")]
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
         let frame = SourceFrame::new(&config, 0, [luma, uv.clone(), uv]).unwrap();
         let mut enc = Encoder::new(config).unwrap();
         enc.send_frame(frame).unwrap();
@@ -411,9 +408,7 @@ mod tests {
     #[test]
     #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
     fn avm_decodes_palette_rdo_frames_like_splot() {
-        let Some(avmdec) = crate::test_support::avm_decoder() else {
-            return;
-        };
+        let avmdec = crate::test_support::required_avm_decoder();
         for bd in [BitDepth::Eight, BitDepth::Ten] {
             let units = palette_rdo_packet(bd, 1);
             let splot = crate::test_support::decode(&units);

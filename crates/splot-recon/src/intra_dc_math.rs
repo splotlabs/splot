@@ -10,7 +10,8 @@ use splot_core::simd::SimdBackend;
 
 use crate::error::{len_err, ovf};
 use crate::intra::IntraRectBlockSize;
-use crate::{BitDepth, PlaneId, ReconError, ReconSample, Result};
+use crate::sample_range::{check_samples_with, sum_samples_with};
+use crate::{BitDepth, PlaneId, ReconSample, Result};
 
 pub(crate) const DIV_LUT_BITS: u8 = 7;
 const DIV_LUT_PREC_BITS: u8 = 9;
@@ -226,34 +227,7 @@ pub(crate) fn validate_intra_edge_samples<T: ReconSample>(
     if samples.len() != expected_len {
         return Err(len_err(expected_len, samples.len()));
     }
-    let max = bit_depth.max_sample();
-    if samples.len() == 1 {
-        return if samples[0].to_u16() > max {
-            find_exceeded_sample(samples, max)
-        } else {
-            Ok(())
-        };
-    }
-    if crate::sample_range::samples_exceed_with(backend, samples, max) {
-        return find_exceeded_sample(samples, max);
-    }
-    Ok(())
-}
-
-#[cold]
-fn find_exceeded_sample<T: ReconSample>(samples: &[T], max: u16) -> Result<()> {
-    for (sample_index, sample) in samples.iter().copied().enumerate() {
-        let value = sample.to_u16();
-        if value > max {
-            return Err(ReconError::SampleOutOfRange {
-                plane: PlaneId::Y,
-                sample_index,
-                value,
-                max,
-            });
-        }
-    }
-    Ok(())
+    check_samples_with(backend, samples, bit_depth.max_sample(), PlaneId::Y, |i| i)
 }
 
 pub(crate) fn validate_dc_edge<T: ReconSample>(
@@ -266,9 +240,7 @@ pub(crate) fn validate_dc_edge<T: ReconSample>(
         return Ok(None);
     };
     validate_intra_edge_samples(backend, samples, expected_len, bit_depth)?;
-    Ok(Some(crate::sample_range::sum_samples_with(
-        backend, samples, false,
-    )))
+    Ok(Some(sum_samples_with(backend, samples, false)))
 }
 
 pub(crate) fn validate_output_shape(
@@ -414,7 +386,7 @@ mod tests {
         bad[17] = 1024;
         assert!(matches!(
             validate_dc_edge(backend, Some(&bad), 20, BitDepth::Ten),
-            Err(ReconError::SampleOutOfRange { .. })
+            Err(crate::ReconError::SampleOutOfRange { .. })
         ));
     }
 }

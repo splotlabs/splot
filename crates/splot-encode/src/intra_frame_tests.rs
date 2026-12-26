@@ -16,12 +16,12 @@ use crate::encoder_syntax::{
 };
 use crate::gop::{GopFrame, GopStep};
 use crate::mode_decision::TrialCoder;
-use crate::preset::{Levels, PRESETS, Preset, PresetParams};
+use crate::preset::{Levels, PRESETS, Preset, PresetParams, SCREEN_PRESETS};
 use crate::rate_control::FrameType;
 use crate::rd::partition::search_partition;
 use crate::test_support::{
     Rng, assert_same_samples, avm_decode, avm_decoder, decode, each_case, encode_layers, raw_bytes,
-    recon_bytes, refs_for,
+    recon_bytes, refs_for, required_avm_decoder,
 };
 use crate::tile_writer::{
     CompoundModes, InterMode, InterModes, InterPrediction, LeafChoice, MotionVector, PARTITIONS,
@@ -106,7 +106,7 @@ fn config(width: u32, height: u32, bit_depth: BitDepth, preset: u8, qp: u16) -> 
 
 #[test]
 fn effective_rows_match_the_frame_coder() -> Result<()> {
-    use crate::{PresetOrigin, ThreadCount, Tune};
+    use crate::{ContentClass, PresetOrigin, ThreadCount, Tune};
 
     for (depth, speed, tune) in [
         (BitDepth::Eight, 6, Tune::Vq),
@@ -169,9 +169,7 @@ fn effective_rows_match_the_frame_coder() -> Result<()> {
         config.resize_denominator = None;
         config.rate_control = RateControlMode::ConstantQp { qp: 0 };
         config.preset_overrides.push(("tcq".into(), "0".into()));
-        config
-            .preset_overrides
-            .push(("screen_detect".into(), "0".into()));
+        config.content_class = ContentClass::Natural;
         let lossless = config.resolve()?;
         assert_eq!(
             lossless.normal.params,
@@ -867,11 +865,11 @@ fn dip_trials_streams_decode_to_the_encoder_recon_on_any_thread_count() {
 
 /// The FNV-1a hash of the 8-bit `dip` stream of one trial, recorded with the
 /// quadrants that both binary partition paths share and again for the TCQ
-/// multiplier.
-const DIP_ONE_TRIAL_GOLDEN: u64 = 15_145_251_794_607_576_109;
+/// multiplier and for `explicit_ref_frame_map`.
+const DIP_ONE_TRIAL_GOLDEN: u64 = 7_892_983_783_125_817_267;
 
-/// TCQ off codes no TCQ syntax; p0 to p7 turn TCQ on in key and base frames
-/// only, p8 to p10 in no frame.
+/// TCQ off codes no TCQ syntax. Each preset turns TCQ on in key and base frames
+/// only. The three fastest screen rows never use it.
 #[test]
 fn tcq_frames_follow_the_preset() {
     let config = config(16, 16, BitDepth::Eight, 6, 60);
@@ -885,9 +883,9 @@ fn tcq_frames_follow_the_preset() {
         .transform_quant_entropy;
     assert!(!tq.enable_tcq && !tq.choose_tcq_per_frame);
     let base = Levels::by_frame([true, true, false, false]);
-    assert!(PRESETS[..8].iter().all(|params| params.tcq == base));
+    assert!(PRESETS.iter().all(|params| params.tcq == base));
     assert!(
-        PRESETS[8..]
+        SCREEN_PRESETS[8..]
             .iter()
             .all(|params| params.tcq == Levels::all(false))
     );
@@ -949,9 +947,7 @@ fn superblock_search_is_deterministic_and_rolls_back() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_coded_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (index, mut config, name) in chroma_cases() {
         config.keyint = core::num::NonZeroU32::new(3).unwrap();
         let seeds: Vec<u32> = (0..4).map(|seed| index as u32 * 4 + seed).collect();
@@ -1099,9 +1095,7 @@ fn order_hints_wrap_and_decode_to_the_encoder_recon() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_mini_gops_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for chroma in CHROMAS {
         for (index, case) in mini_gop_cases(chroma).enumerate() {
             let (units, expected) = mini_gop_stream(case, chroma);
@@ -1764,9 +1758,7 @@ fn random_inter_leaves_decode_to_the_writer_recon() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_inter_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (index, config, name) in random_inter_cases() {
         let (width, height, bit_depth) = (config.width, config.height, config.bit_depth);
         let RateControlMode::ConstantQp { qp } = config.rate_control else {
@@ -2188,9 +2180,7 @@ fn eighth_pel_vectors_decode_to_the_encoder_recon_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_multi_tile_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (index, case) in TILE_CASES.into_iter().enumerate() {
         let (units, expected) = tiled_stream(case, 4, None);
         let (width, height, bit_depth, ..) = case;

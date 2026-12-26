@@ -85,9 +85,7 @@ fn tile_groups_decode_to_the_encoder_recon_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_tile_groups_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for groups in [3, 8] {
         let format = (PixelFormat::Yuv420, BitDepth::Eight);
         let (units, expected) = grouped_stream(format, groups, 1);

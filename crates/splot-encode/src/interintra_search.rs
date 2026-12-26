@@ -100,6 +100,7 @@ impl TrialCoder<'_, '_> {
     /// mode, and with `3` every mode again under the winning wedge
     /// (§ 5.20.7.15), each scored as [`Self::cheapest`] scores them; empty
     /// where the block codes none.
+    #[inline(never)]
     pub(super) fn warp_interintra_choice(
         &mut self,
         leaf: &LeafBlock,
@@ -112,8 +113,11 @@ impl TrialCoder<'_, '_> {
                 ..base
             })
         };
-        let smooth = (0..INTERINTRA_MODES).map(|mode| with(mode, None));
-        let Some(best) = self.cheapest(leaf, motion, smooth)? else {
+        let mut best_mode = |this: &mut Self, wedge| {
+            let modes = (0..INTERINTRA_MODES).map(|mode| with(mode, wedge));
+            this.cheapest(leaf, motion, modes)
+        };
+        let Some(best) = best_mode(self, None)? else {
             return Ok([None, None]);
         };
         let mut out = [Some(best), None];
@@ -133,8 +137,7 @@ impl TrialCoder<'_, '_> {
                     ..
                 })) = wedge
             {
-                let modes = (0..INTERINTRA_MODES).map(|mode| with(mode, winner.wedge));
-                self.cheapest(leaf, motion, modes)?
+                best_mode(self, winner.wedge)?
             } else {
                 wedge
             };

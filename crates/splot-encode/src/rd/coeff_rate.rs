@@ -4,7 +4,7 @@
 //! Rates of the § 5.20.7.27 `coeffs()` syntax, priced by running the writer's
 //! own walk into a [`RateSink`], and the CDF-backed RDOQ rate model.
 
-use crate::encoder_syntax::{IntraTileSyntax, TransformBlock, tcq_quantizer};
+use crate::encoder_syntax::{IntraTileSyntax, TCQ_STATES, TransformBlock, tcq_quantizer};
 use crate::symbol_encoder::{SymbolSink, adapt_cdf_u16, adapt_cdf_u16_arity, adapt_row4};
 use crate::write::WriteResult;
 use splot_core::symbol::{Symbol, row_word};
@@ -190,9 +190,9 @@ pub(crate) struct RowCaches {
 
 /// The symbol costs of one row, valid in one generation.
 #[derive(Clone, Copy, Debug)]
-struct RowCosts<const N: usize> {
+pub(crate) struct RowCosts<const N: usize> {
     generation: u64,
-    costs: [u32; N],
+    pub(crate) costs: [u32; N],
 }
 
 impl<const N: usize> RowCosts<N> {
@@ -306,21 +306,30 @@ impl<'a> CdfCoeffRates<'a> {
         self.rows.base[index] = RowCosts { generation, costs };
     }
 
-    /// The costs of the `coeff_base` levels of a luma coefficient of class 2D,
-    /// by `2 * ctx + quantizer`, where [`LF_CONTEXTS`] is added to the `ctx` of
-    /// a high-frequency one.
+    /// The costs of the `coeff_base` levels of luma coefficients of class 2D by
+    /// `2 * ctx + quantizer`, where [`LF_CONTEXTS`] is added to the `ctx` of a
+    /// high-frequency one. Only the rows `used` are valid.
     #[inline]
-    pub(crate) fn luma_base(&mut self, index: u8) -> &[u32; BASE_SYMBOLS] {
-        let index = usize::from(index);
-        if self.rows.base[index].generation != self.rows.generation {
-            let (ctx, quantizer) = (index / 2, index % 2);
-            let selection = match ctx.checked_sub(LF_CONTEXTS) {
-                Some(ctx) => CoeffBaseSelection::Hf { ctx },
-                None => CoeffBaseSelection::Lf { ctx },
-            };
-            self.price_base(index, selection, quantizer);
+    pub(crate) fn luma_base(
+        &mut self,
+        used: [u8; TCQ_STATES],
+    ) -> &[RowCosts<BASE_SYMBOLS>; 1 << u8::BITS] {
+        for index in used {
+            if self.rows.base[usize::from(index)].generation != self.rows.generation {
+                self.price_luma_base(usize::from(index));
+            }
         }
-        &self.rows.base[index].costs
+        &self.rows.base
+    }
+
+    #[cold]
+    fn price_luma_base(&mut self, index: usize) {
+        let (ctx, quantizer) = (index / 2, index % 2);
+        let selection = match ctx.checked_sub(LF_CONTEXTS) {
+            Some(ctx) => CoeffBaseSelection::Hf { ctx },
+            None => CoeffBaseSelection::Lf { ctx },
+        };
+        self.price_base(index, selection, quantizer);
     }
 
     /// The costs of the levels of a last coefficient at scan index `c`; index 0

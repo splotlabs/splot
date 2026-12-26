@@ -11,8 +11,8 @@ use crate::lookahead::Lookahead;
 use crate::preset::PresetContext;
 use crate::rd::{Bits, Lambda, RdCost};
 use crate::test_support::{
-    all_filters_config, assert_same_samples, avm_decode, avm_decoder, decode, encode_base_layer,
-    encode_units, moving_frames,
+    all_filters_config, assert_same_samples, avm_decode, decode, encode_base_layer, encode_units,
+    moving_frames, required_avm_decoder,
 };
 use crate::trace::{
     CommittedData, DecisionEvent, DecisionKind, DecisionTraceRequest, LeafPrediction,
@@ -151,33 +151,34 @@ fn loop_filter_skips_replay_when_tile_filters_are_disabled() {
     );
 }
 
+/// The single pass analyses an HD frame like the other rows: the same intra
+/// costs, and vectors of one sample.
 #[test]
-fn fast_md_lookahead_uses_quarter_scale_on_hd() {
-    let mut cfg = Config::new(1280, 720);
-    cfg.preset = Preset::new(10).unwrap();
-    cfg.preset_overrides = vec![("fast_md".to_owned(), "2".to_owned())];
-    let resolved = cfg.resolve().unwrap();
-    let mut la = Lookahead::new(&cfg, &resolved.normal.params, None);
-    assert_eq!(la.block_luma(), 32);
-    assert_eq!(la.grid(), (40, 23));
-
-    for pts in 0..2 {
-        let luma: Vec<u16> = (0..1280 * 720)
-            .map(|i| (((i + pts * 17) % 120) + 40) as u16)
-            .collect();
-        let chroma = vec![128u16; 640 * 360];
-        let frame = SourceFrame::new(&cfg, pts as u64, [luma, chroma.clone(), chroma]).unwrap();
-        let _ = la.push(&frame, pts as u64);
-    }
-    assert!(la.kept_motion((1, 0)).is_some());
+fn fast_md_lookahead_is_exact_on_hd() {
+    let analysed = [4, 10].map(|preset| {
+        let mut cfg = Config::new(1280, 720);
+        cfg.preset = Preset::new(preset).unwrap();
+        let mut lookahead = Lookahead::new(&cfg, cfg.preset.params(), None);
+        assert_eq!((lookahead.grid(), lookahead.block_luma()), ((80, 45), 16));
+        for (display, shift) in [(0, 0), (1, 5)] {
+            lookahead.push(&crate::hme::tests::smooth(&cfg, shift), display);
+        }
+        lookahead.motion(1, 0).unwrap();
+        let motion = lookahead.kept_motion((1, 0)).unwrap();
+        let (_, blocks) = motion.blocks(1);
+        let exact =
+            |motion: &&crate::kernels::motion::Motion| motion.mv == [-5, 0] && motion.sad == 0;
+        let found = blocks.iter().filter(exact).count();
+        assert!(2 * found > blocks.len(), "preset {preset}: {found}");
+        lookahead.intra(1).unwrap().to_vec()
+    });
+    assert_eq!(analysed[0], analysed[1]);
 }
 
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_fast_md_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (chroma, bit_depth, label) in [
         (PixelFormat::Yuv420, BitDepth::Eight, "420_8b"),
         (PixelFormat::Yuv420, BitDepth::Ten, "420_10b"),
@@ -365,7 +366,7 @@ fn fast_md_stage3_level1_inter_and_cfl_decode_match() {
 }
 
 #[test]
-fn fast_md_stage3_fast_hme_single_frame_lookahead() {
+fn fast_md_stage3_single_frame_lookahead() {
     let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 4, false);
     cfg.width = 640;
     cfg.height = 360;
@@ -379,7 +380,7 @@ fn fast_md_stage3_fast_hme_single_frame_lookahead() {
     let frames = moving_frames(&cfg, 3);
     let (units_1t, recons) = encode_base_layer(&cfg, frames.clone());
     let stream_1t = units_1t.concat();
-    assert_same_samples(&decode(&stream_1t), &recons.concat(), "stage3-fast-hme");
+    assert_same_samples(&decode(&stream_1t), &recons.concat(), "stage3-single-frame");
     let mut cfg_2t = cfg.clone();
     cfg_2t.threads = splot_parallel::ThreadCount::from(2);
     assert_eq!(encode_units(&cfg_2t, frames).concat(), stream_1t);
@@ -388,9 +389,7 @@ fn fast_md_stage3_fast_hme_single_frame_lookahead() {
 #[test]
 #[ignore = "requires avmdec oracle"]
 fn avm_decodes_fast_md_stage3_and_screen_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for is_screen in [false, true] {
         let mut cfg = fast_md_config(BitDepth::Eight, PixelFormat::Yuv420, Some("2"), 4, false);
         cfg.rate_control = RateControlMode::ConstantQp { qp: 128 };
@@ -605,7 +604,7 @@ fn fast_md_stage3_level1_shortlist_and_compound_match() {
     cfg.preset_overrides.extend([
         ("compound_candidates".into(), "4".into()),
         ("compound_types".into(), "1".into()),
-        ("warp".into(), "1".into()),
+        ("warp".into(), "2".into()),
         ("estimate_residual".into(), "false".into()),
     ]);
     let mut frames = Vec::with_capacity(5);
@@ -845,16 +844,15 @@ fn noisy_pan(cfg: &Config) -> [SourceFrame; 9] {
 }
 
 /// New noise in every frame makes the mean of two references a better
-/// prediction than one reference. Preset 10 has `tip` 0 and
-/// `compound_candidates` 1; of these presets only 8 has `opfl`. Level 2 tries
-/// references 0 to 2, so a `NEARMV` of a later one is TIP.
+/// prediction than one reference. Preset 10 has `tip` 0 and no `opfl`. Level 2
+/// tries references 0 to 2, so a `NEARMV` of a later one is TIP.
 #[test]
 fn single_pass_codes_every_kind_of_inter_candidate() {
-    for (preset, has_all, has_optflow) in [(8, true, true), (9, true, false), (10, false, false)] {
+    for (preset, has_tip_and_optflow) in [(8, true), (9, true), (10, false)] {
         let mut cfg = Config::new(192, 128);
         cfg.preset = Preset::new(preset).unwrap();
-        cfg.rate_control = RateControlMode::ConstantQp { qp: 140 };
-        cfg.preset_overrides = ["fast_filter_search=0", "mini_gop_size=4"]
+        cfg.rate_control = RateControlMode::ConstantQp { qp: 98 };
+        cfg.preset_overrides = ["fast_filter_search=0", "mini_gop_size=4", "tpl_pyramid=0"]
             .iter()
             .filter_map(|item| item.split_once('='))
             .map(|(field, value)| (field.to_owned(), value.to_owned()))
@@ -908,7 +906,7 @@ fn single_pass_codes_every_kind_of_inter_candidate() {
         }
         assert_eq!(
             [skip > 0, tip > 0, compound > 0, optflow > 0],
-            [true, has_all, has_all, has_optflow],
+            [true, has_tip_and_optflow, true, has_tip_and_optflow],
             "preset {preset}: {skip} SKIPMODE, {tip} TIP, {compound} compound, {optflow} optical flow"
         );
         assert!(
@@ -922,9 +920,7 @@ fn single_pass_codes_every_kind_of_inter_candidate() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_single_pass_candidates_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (preset, bit_depth) in [
         (8, BitDepth::Ten),
         (9, BitDepth::Eight),
