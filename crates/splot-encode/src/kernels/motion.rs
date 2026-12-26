@@ -404,31 +404,19 @@ pub(crate) fn luma_row<T: ReconSample>(row: &[T], shift: u32, out: &mut [u8]) {
 
 /// [`half_row`] one sample at a time.
 #[cfg(test)]
-pub(crate) fn half_row_scalar<T: ReconSample, U: ReconSample>(
-    top: &[T],
-    bottom: &[T],
-    shift: u32,
-    out: &mut [U],
-) {
+pub(crate) fn half_row_scalar<T: ReconSample>(top: &[T], bottom: &[T], out: &mut [T]) {
     for (i, out) in out.iter_mut().enumerate() {
         let pair = |row: &[T]| {
-            let at = |x: usize| row[x.min(row.len() - 1)].to_u16() >> shift;
+            let at = |x: usize| row[x.min(row.len() - 1)].to_u16();
             at(2 * i) + at(2 * i + 1)
         };
-        *out = U::try_from_u16((pair(top) + pair(bottom) + 2) / 4).unwrap();
+        *out = T::try_from_u16((pair(top) + pair(bottom) + 2) / 4).unwrap();
     }
 }
 
-/// Rounded 2×2 means of `top >> shift` and `bottom >> shift`, which fit `U`,
-/// each extended by its last sample. Samples of 8 bits have no `shift`.
+/// Rounded 2×2 means of `top` and `bottom`, each extended by its last sample.
 #[inline]
-pub(crate) fn half_row<T: ReconSample, U: ReconSample>(
-    top: &[T],
-    bottom: &[T],
-    shift: u32,
-    out: &mut [U],
-) {
-    debug_assert!(shift == 0 || T::MAX_VALUE > 255);
+pub(crate) fn half_row<T: ReconSample>(top: &[T], bottom: &[T], out: &mut [T]) {
     super::encode_simd!(simd => {
         let means = {
             #[inline(always)]
@@ -437,7 +425,7 @@ pub(crate) fn half_row<T: ReconSample, U: ReconSample>(
                     let (a, b) = (u8x32::from_slice(simd, a), u8x32::from_slice(simd, b));
                     a.pairwise_widening_add() + b.pairwise_widening_add()
                 } else {
-                    let columns = (lanes32(simd, a) >> shift) + (lanes32(simd, b) >> shift);
+                    let columns = lanes32(simd, a) + lanes32(simd, b);
                     let sums = columns.cast_signed().pairwise_widening_add().cast_unsigned();
                     let (lo, hi) = sums.split();
                     lo.relaxed_narrow(hi)
@@ -458,7 +446,7 @@ pub(crate) fn half_row<T: ReconSample, U: ReconSample>(
                 #[inline(always)]
                 |a| load_extended(bottom, 2 * x, #[inline(always)] |b| means(a, b)),
             );
-            let mut group = [U::default(); 16];
+            let mut group = [T::default(); 16];
             store16(means, &mut group);
             let len = (out.len() - x).min(16);
             copy_short(&mut out[x..][..len], &group[..len]);
@@ -509,13 +497,13 @@ mod tests {
         }
     }
 
-    fn check_half_rows<T: ReconSample, U: ReconSample + PartialEq>(shift: u32) {
+    fn check_half_rows<T: ReconSample + PartialEq>() {
         for len in 1..=100usize {
             for [top, bottom] in test_rows::<T, 2>(len) {
                 for halved in [len / 2, len.div_ceil(2), 64] {
-                    let mut rows = [(); 2].map(|()| vec![U::default(); halved + GUARDS]);
-                    half_row(&top, &bottom, shift, &mut rows[0][..halved]);
-                    half_row_scalar(&top, &bottom, shift, &mut rows[1][..halved]);
+                    let mut rows = [(); 2].map(|()| vec![T::default(); halved + GUARDS]);
+                    half_row(&top, &bottom, &mut rows[0][..halved]);
+                    half_row_scalar(&top, &bottom, &mut rows[1][..halved]);
                     assert!(rows[0] == rows[1], "{len} to {halved} {}", T::TYPE_NAME);
                 }
             }
@@ -525,10 +513,8 @@ mod tests {
     /// Odd and even rows into outputs that end in and past them.
     #[test]
     fn half_rows_match_scalar() {
-        check_half_rows::<u8, u8>(0);
-        check_half_rows::<u8, u16>(0);
-        check_half_rows::<u16, u16>(0);
-        check_half_rows::<u16, u8>(2);
+        check_half_rows::<u8>();
+        check_half_rows::<u16>();
     }
 
     proptest! {
@@ -626,7 +612,6 @@ mod tests {
         half_row(
             &[0u8, 1, 0, 1, 255, 255],
             &[0, 0, 1, 0, 255, 254],
-            0,
             &mut half,
         );
         assert_eq!(half, [0u8, 1, 255]);
