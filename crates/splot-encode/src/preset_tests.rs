@@ -18,11 +18,14 @@ fn at_most<T: PartialOrd + Copy>(fast: &Levels<T>, slow: &Levels<T>) -> bool {
 /// slower row may omit `leaf_refine` where `fast_md` is `0`: after a full leaf
 /// search the refinement gains nothing. Where only the slower row has `fast_md`
 /// `0`, its `intra_modes` and `fast_partition` may search less: the full
-/// decision at fewer candidates costs more than the fast one.
+/// decision at fewer candidates costs more than the fast one. A row with a
+/// `guide_margin` codes each candidate in full, so its candidate limits may be
+/// lower.
 #[test]
 fn every_field_is_monotone_from_slow_to_fast() {
     for pair in PRESETS.windows(2) {
         let (slow, fast) = (&pair[0], &pair[1]);
+        let guided = slow.guide_margin != Levels::all(0);
         assert!(fast.max_block_log2 <= slow.max_block_log2);
         assert!(at_most(&slow.min_block_log2, &fast.min_block_log2));
         assert!(
@@ -37,7 +40,7 @@ fn every_field_is_monotone_from_slow_to_fast() {
             })
         };
         assert!(at_most_or_full(&fast.intra_modes, &slow.intra_modes));
-        assert!(at_most(&fast.intra_gate, &slow.intra_gate));
+        assert!(guided || at_most(&fast.intra_gate, &slow.intra_gate));
         assert!(at_most(&slow.chroma_fast, &fast.chroma_fast));
         let (refined, full) = (slow.leaf_refine.values(), slow.fast_md.values());
         assert!(
@@ -67,7 +70,7 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(fast.tcq_type_trellis <= slow.tcq_type_trellis);
         assert!(fast.tcq_search_trellis || !fast.tcq_type_trellis);
         assert!(fast.rdoq || !fast.rdoq_every_type);
-        assert!(at_most(&fast.full_trials, &slow.full_trials));
+        assert!(guided || at_most(&fast.full_trials, &slow.full_trials));
         let type_work = |p: &PresetParams, context| {
             let offered = crate::tx_choice::tx_type_candidates(p, context);
             match p.tx_type_model_keep.at(context) {
@@ -76,9 +79,10 @@ fn every_field_is_monotone_from_slow_to_fast() {
             }
         };
         assert!(
-            PresetContext::ALL
-                .iter()
-                .all(|&at| type_work(fast, at) <= type_work(slow, at))
+            guided
+                || PresetContext::ALL
+                    .iter()
+                    .all(|&at| type_work(fast, at) <= type_work(slow, at))
         );
         assert!(fast.tx_eob_skip >= slow.tx_eob_skip);
         assert!(at_most(
@@ -110,7 +114,7 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(fast.segmentation <= slow.segmentation);
         assert!(fast.psy_rd <= slow.psy_rd);
         assert!(at_most(&fast.tf_frames, &slow.tf_frames));
-        assert!(fast.compound_candidates <= slow.compound_candidates);
+        assert!(guided || fast.compound_candidates <= slow.compound_candidates);
         assert!(fast.compound_refs <= slow.compound_refs);
         assert!(fast.jmvd_scales <= slow.jmvd_scales);
         assert!(fast.same_ref_modes <= slow.same_ref_modes);
@@ -167,12 +171,14 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(fast.wavefront >= slow.wavefront);
         assert!(fast.auto_tiles >= slow.auto_tiles);
         assert!(
-            fast.mds0_budgets
-                .values()
-                .as_flattened()
-                .iter()
-                .zip(slow.mds0_budgets.values().as_flattened())
-                .all(|(f, s)| f <= s)
+            guided
+                || fast
+                    .mds0_budgets
+                    .values()
+                    .as_flattened()
+                    .iter()
+                    .zip(slow.mds0_budgets.values().as_flattened())
+                    .all(|(f, s)| f <= s)
         );
         assert!(fast.opfl <= slow.opfl);
         assert!(fast.tip_refinemv <= slow.tip_refinemv);
@@ -232,7 +238,7 @@ fn p0_tool_placement_and_screen_extended_sdp_reset() {
             p0.sdp_chroma_search,
             p0.extended_sdp,
         ),
-        (2, 8, 4, 1, 1)
+        (0, 8, 4, 1, 1)
     );
     assert_eq!(
         (p0.cfl_zero_alpha, p0.mhccp, p0.dip, p0.dip_trials),
@@ -258,7 +264,7 @@ fn p0_tool_placement_and_screen_extended_sdp_reset() {
             p0.mv_traj,
             p0.primary_ref_choose,
         ),
-        (5, 2, true, 5, true, true, true)
+        (1, 0, false, 5, true, true, true)
     );
     assert_eq!(
         (
@@ -270,7 +276,7 @@ fn p0_tool_placement_and_screen_extended_sdp_reset() {
             p0.interintra_search,
             p0.tip_newmv,
         ),
-        (2, true, 2, true, true, 1, true)
+        (2, false, 2, true, true, 0, true)
     );
     assert_eq!(
         (
@@ -281,7 +287,7 @@ fn p0_tool_placement_and_screen_extended_sdp_reset() {
             p0.cdef_damping_search,
             p0.df_sub_pu,
         ),
-        (2, 4, 4, 64, true, true)
+        (0, 1, 1, 16, false, false)
     );
     for (i, row) in SCREEN_PRESETS.iter().enumerate() {
         assert_eq!(row.sdp_chroma_search, u8::from(i < 2));
@@ -435,10 +441,17 @@ fn every_row_passes_validate() {
 
 #[test]
 fn screen_presets_enable_screen_intrabc_and_lossless_tools_monotonically() {
-    for params in PRESETS {
-        assert!(!params.intrabc_local && !params.intrabc_inter && !params.intrabc_small);
-        assert_eq!(params.intrabc_drl, 0);
-        assert!(!params.intrabc_subpel && !params.intrabc_morph);
+    for (p, params) in PRESETS.iter().enumerate() {
+        assert_eq!((params.intrabc, params.intrabc_local), (p == 0, p == 0));
+        assert_eq!(
+            (params.intrabc_small, params.intrabc_subpel),
+            (p == 0, p == 0)
+        );
+        assert_eq!(
+            (params.intrabc_inter, params.intrabc_morph),
+            (false, p == 0)
+        );
+        assert_eq!(params.intrabc_drl, if p == 0 { 2 } else { 0 });
         assert!(!params.lossless_dpcm && !params.lossless_palette && !params.lossless_intrabc);
         assert_eq!((params.lossless_inter_tx, params.lossless_fsc), (0, 0));
     }

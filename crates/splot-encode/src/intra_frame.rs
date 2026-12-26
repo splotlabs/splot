@@ -1090,7 +1090,9 @@ impl IntraFrameCoder {
         let may_replay =
             crate::loop_filter::may_need_tile_replay(&self.sequence, &self.preset, context, qindex);
         let open_loop_slice = motion.map_or(&[][..], MotionSearch::open_loop);
+        let guide = self.preset.guide(context);
         let fast_inputs = crate::fast_md::FastMdInputs {
+            guide: guide.as_ref(),
             preset,
             context,
             motion,
