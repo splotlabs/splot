@@ -437,7 +437,15 @@ fn trellis_is_optimal_on_small_blocks() {
         let mut rows = RowCaches::default();
         let mut rates = CdfCoeffRates::new(&mut syntax, &block, &mut rows);
         let mut levels = vec![0; coeffs.len()];
-        let eob = tcq(&b, &coeffs, (&mut rates, &mut scratch), lambda, &mut levels).unwrap();
+        let eob = tcq(
+            crate::test_simd_backend(),
+            &b,
+            &coeffs,
+            (&mut rates, &mut scratch),
+            lambda,
+            &mut levels,
+        )
+        .unwrap();
         let end = scan[..span]
             .iter()
             .rposition(|&pos| {
@@ -566,7 +574,15 @@ fn ac_step_matches_candidates_and_all_zero_early_exit() {
     let mut scratch = TcqScratch::default();
     let coeffs = [19i32; 64];
     let mut levels = [7i32; 64];
-    let eob = tcq(&b, &coeffs, (&mut rates, &mut scratch), 1024, &mut levels).unwrap();
+    let eob = tcq(
+        crate::test_simd_backend(),
+        &b,
+        &coeffs,
+        (&mut rates, &mut scratch),
+        1024,
+        &mut levels,
+    )
+    .unwrap();
     assert_eq!(eob, 0);
     assert!(levels.iter().all(|&l| l == 0));
 }

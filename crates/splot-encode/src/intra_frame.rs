@@ -2181,8 +2181,17 @@ impl SourceResidualCoder<'_> {
         self.rdoq_rate = None;
         out.resize(coeffs.len(), 0);
         let (rows, trellis) = &mut self.rates;
+        let backend = syntax.samples.backend();
         let mut rates = CdfCoeffRates::new(syntax, tx, rows);
-        let eob = tcq(&block, coeffs, (&mut rates, trellis), lambda_q8, out).map_err(kernel)?;
+        let eob = tcq(
+            backend,
+            &block,
+            coeffs,
+            (&mut rates, trellis),
+            lambda_q8,
+            out,
+        )
+        .map_err(kernel)?;
         if eob == 0 {
             out.clear();
         }
