@@ -203,6 +203,7 @@ fn check_lengths(coeffs: &[i32], levels: &[i32], dequant: &[i32]) -> Result<(), 
 
 #[cfg(test)]
 pub(super) fn quantize_levels_scalar(
+    _: SimdBackend,
     quantizer: &Quantizer,
     coeffs: &[i32],
     levels: &mut [i32],
@@ -242,6 +243,7 @@ pub(super) fn quantize_levels_scalar(
 
 #[cfg(test)]
 pub(super) fn quantize_scalar(
+    _: SimdBackend,
     quantizer: &Quantizer,
     coeffs: &[i32],
     levels: &mut [i32],
@@ -284,12 +286,13 @@ pub(super) fn quantize_scalar(
 /// reconstruction in the coefficient domain (wrapping in `u64`).
 #[cfg(test)]
 pub(super) fn quantize_error_scalar(
+    backend: SimdBackend,
     quantizer: &Quantizer,
     coeffs: &[i32],
     levels: &mut [i32],
     dequant: &mut [i32],
 ) -> Result<(usize, u64), KernelError> {
-    let nonzero = quantize_scalar(quantizer, coeffs, levels, dequant)?;
+    let nonzero = quantize_scalar(backend, quantizer, coeffs, levels, dequant)?;
     let error = coeffs
         .iter()
         .zip(dequant.iter())
@@ -357,6 +360,7 @@ impl<S: Simd> StepLanes<S> {
 }
 
 pub(super) fn quantize_levels_simd(
+    backend: SimdBackend,
     quantizer: &Quantizer,
     coeffs: &[i32],
     levels: &mut [i32],
@@ -369,11 +373,12 @@ pub(super) fn quantize_levels_simd(
         ));
     }
     Ok(
-        super::encode_simd!(simd => quantize_kernel::<_, false, false>(simd, quantizer, coeffs, levels, &mut [])).0,
+        super::encode_simd!(Some(backend), simd => quantize_kernel::<_, false, false>(simd, quantizer, coeffs, levels, &mut [])).0,
     )
 }
 
 pub(super) fn quantize_simd(
+    backend: SimdBackend,
     quantizer: &Quantizer,
     coeffs: &[i32],
     levels: &mut [i32],
@@ -381,13 +386,14 @@ pub(super) fn quantize_simd(
 ) -> Result<usize, KernelError> {
     check_lengths(coeffs, levels, dequant)?;
     Ok(
-        super::encode_simd!(simd => quantize_kernel::<_, false, true>(simd, quantizer, coeffs, levels, dequant)).0,
+        super::encode_simd!(Some(backend), simd => quantize_kernel::<_, false, true>(simd, quantizer, coeffs, levels, dequant)).0,
     )
 }
 
 /// [`quantize_simd`] that also sums the squared coefficient-domain error in
 /// the same pass ([`quantize_error_scalar`]).
 pub(super) fn quantize_error_simd(
+    backend: SimdBackend,
     quantizer: &Quantizer,
     coeffs: &[i32],
     levels: &mut [i32],
@@ -395,7 +401,7 @@ pub(super) fn quantize_error_simd(
 ) -> Result<(usize, u64), KernelError> {
     check_lengths(coeffs, levels, dequant)?;
     Ok(
-        super::encode_simd!(simd => quantize_kernel::<_, true, true>(simd, quantizer, coeffs, levels, dequant)),
+        super::encode_simd!(Some(backend), simd => quantize_kernel::<_, true, true>(simd, quantizer, coeffs, levels, dequant)),
     )
 }
 

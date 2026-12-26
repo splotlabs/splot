@@ -126,6 +126,7 @@ fn lossless(depth: BitDepth, source: &[u16]) {
 }
 
 fn quantize(depth: BitDepth, coefficients: &[i32]) {
+    let backend = crate::test_simd_backend();
     let weights = std::array::from_fn::<_, 256, _>(|i| 24 + (i % 24) as u8);
     let zeros = [0; 256];
     let rounding_q8 = 96;
@@ -159,7 +160,7 @@ fn quantize(depth: BitDepth, coefficients: &[i32]) {
                 let op = stringify!($method);
                 let case = Workload::new(depth, &format!("{op}{suffix}"), op,
                     format_args!(r#""coefficients":{len},"sample_bytes":4,"guards":{},"weights":{},"q_dc":160,"q_ac":240,"denom":2,"rounding_q8":{rounding_q8},"seeds":[1,7]"#, i32::MAX, w.len()), digest);
-                pair!(case, $id, initial, |kernel, [levels, dequant]| kernel.$method(&quantizer, black_box(values), &mut levels[..len], &mut dequant[..len]).unwrap());
+                pair!(case, $id, initial, |kernel, [levels, dequant]| kernel.$method(backend, &quantizer, black_box(values), &mut levels[..len], &mut dequant[..len]).unwrap());
             }};
         }
         quantizer_case!(quantize, "encoder-quantize");

@@ -148,7 +148,13 @@ impl SourceResidualCoder<'_> {
         }
         let dequant_slice = &mut dequant[..len];
         let (nonzero, error) = kernels()
-            .quantize_error(&quantizer, coeffs, levels, dequant_slice)
+            .quantize_error(
+                syntax.samples.backend(),
+                &quantizer,
+                coeffs,
+                levels,
+                dequant_slice,
+            )
             .map_err(kernel)?;
         let parity = syntax
             .parity_hiding(tx)
