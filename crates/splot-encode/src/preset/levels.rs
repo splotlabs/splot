@@ -2,7 +2,6 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::PresetParams;
-use crate::rate_control::FrameType;
 
 /// The resolution class of a frame, by luma area.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

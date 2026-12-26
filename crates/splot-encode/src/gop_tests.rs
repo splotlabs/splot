@@ -278,28 +278,26 @@ fn plans_ippp_with_key_frames_every_keyint() {
 fn scene_cuts_start_key_frames_or_intra_only_frames() {
     let planner = GopPlanner::new(NonZeroU32::new(40).unwrap(), 8);
     // The cuts, the flashes among them, the key frames and the intra-only frames.
-    type Case = (
-        &'static [u64],
-        &'static [u64],
-        &'static [u64],
-        &'static [u64],
-    );
-    let cases: [Case; 7] = [
-        (&[], &[], &[0, 40, 80], &[]),
-        (&[16, 30], &[], &[0, 16, 56, 96], &[30]),
-        (&[15, 31], &[], &[0, 31, 71], &[15]),
-        (&[3, 6, 9, 20, 22], &[], &[0, 20, 60, 100], &[3, 6, 9, 22]),
-        (&[43, 90], &[], &[0, 40, 80], &[43, 90]),
-        (&[40, 57], &[], &[0, 40, 57, 97], &[]),
-        (&[20, 21, 27], &[20], &[0, 21, 61, 101], &[27]),
+    let cases: [[&[u64]; 4]; 7] = [
+        [&[], &[], &[0, 40, 80], &[]],
+        [&[16, 30], &[], &[0, 16, 56, 96], &[30]],
+        [&[15, 31], &[], &[0, 31, 71], &[15]],
+        [&[3, 6, 9, 20, 22], &[], &[0, 20, 60, 100], &[3, 6, 9, 22]],
+        [&[43, 90], &[], &[0, 40, 80], &[43, 90]],
+        [&[40, 57], &[], &[0, 40, 57, 97], &[]],
+        [&[20, 21, 27], &[20], &[0, 21, 61, 101], &[27]],
     ];
-    for (cuts, flashes, keys, intra_only) in cases {
+    for [cuts, flashes, keys, intra_only] in cases {
         let mut planner = planner.clone();
-        cuts.iter().for_each(|&cut| planner.add_cut(cut));
-        flashes.iter().for_each(|&flash| planner.add_flash(flash));
+        for &cut in cuts {
+            planner.add_cut(cut);
+        }
+        for &flash in flashes {
+            planner.add_flash(flash);
+        }
         let mut coded: Vec<GopFrame> = Vec::new();
         let mut slots = [None; 16];
-        while planner.next_display() <= 100 {
+        while planner.next_display() < 104 {
             planner.set_window(16);
             let len = planner.next_len(100, false).unwrap();
             for step in planner.plan(len).unwrap() {

@@ -7,9 +7,10 @@
 //!
 //! The first frame and scene cuts use closed-loop keys. A cut less than
 //! `MIN_KEY_DISTANCE` frames after a key frame is an intra-only frame instead.
-//! No mini-GOP crosses a cut, and only its first frame can reference frames
-//! before it. With `open_loop_key` set to N, every Nth periodic key opens its mini-GOP as a hidden frame
-//! (§ 7.4.4). Explicit output pairs it with one regular frame (§ 6.17.2).
+//! No mini-GOP crosses a cut, and no frame references one before the cut.
+//! With `open_loop_key` set to N, every Nth periodic key opens its mini-GOP as
+//! a hidden frame (§ 7.4.4). Explicit output pairs it with one regular frame
+//! (§ 6.17.2).
 //! The preset sets the maximum mini-GOP size between key frames.
 //! A mini-GOP codes its last frame first, then the middle frame of
 //! each open span, recursively. A frame coded before frames that precede it in
@@ -728,12 +729,12 @@ impl GopPlanner {
             .map_or(self.scheduled_key, |key| key.min(self.scheduled_key))
     }
 
-    /// The number of frames from the next one, a key frame, to the key frame
-    /// after it.
+    /// The number of frames from the next one to the key frame after it.
     pub(crate) fn key_distance(&self) -> usize {
         let next = self.next_display;
-        let cut = self.cut_from(next + MIN_KEY_DISTANCE);
-        let frames = cut.map_or(self.keyint, |cut| (cut - next).min(self.keyint));
+        let key = Some(self.next_key()).filter(|&key| key > next);
+        let key = key.or_else(|| self.cut_from(next + MIN_KEY_DISTANCE));
+        let frames = key.map_or(self.keyint, |key| (key - next).min(self.keyint));
         usize::try_from(frames).unwrap_or(usize::MAX)
     }
 
@@ -752,9 +753,9 @@ impl GopPlanner {
     /// The same length without the split, for a window that cannot tell its
     /// own end from the end of the input: the first frame of a scene alone, a
     /// leading repeat alone, else a mini-GOP of up to `mini_gop_size` coded
-    /// frames that stops before the next scene and within half the order-hint window of the
-    /// last shown reference. `None` while too few frames are queued, unless
-    /// the input has `ended`.
+    /// frames that stops before the next scene and within half the order-hint
+    /// window of the last shown reference. `None` while too few frames are
+    /// queued, unless the input has `ended`.
     pub(crate) fn next_span(&self, queued: usize, ended: bool) -> Option<usize> {
         if queued == 0 {
             return None;

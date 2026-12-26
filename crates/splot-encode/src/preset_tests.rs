@@ -388,7 +388,6 @@ fn set_rejects_unknown_fields_and_bad_values() {
 /// Each context axis splits where its type documents.
 #[test]
 fn contexts_classify_frames() {
-    use FrameType::{Inter, Key};
     assert_eq!(ResolutionClass::of(854, 480), ResolutionClass::Sd);
     assert_eq!(ResolutionClass::of(1280, 720), ResolutionClass::Hd);
     assert_eq!(ResolutionClass::of(1920, 1088), ResolutionClass::Hd);

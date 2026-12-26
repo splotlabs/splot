@@ -939,15 +939,14 @@ mod tests {
 
     #[test]
     fn pyramid_qindex_offset_scales_with_mini_gop_depth() {
-        assert_eq!(pyramid_qindex_offset(25, 2, FrameType::Inter, 0, true), -14);
-        assert_eq!(pyramid_qindex_offset(25, 2, FrameType::Inter, 2, false), 4);
-        assert_eq!(pyramid_qindex_offset(25, 3, FrameType::Inter, 0, true), -22);
-        assert_eq!(pyramid_qindex_offset(25, 3, FrameType::Inter, 3, false), 5);
-        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Inter, 0, true), -32);
-        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Inter, 3, true), 1);
-        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Inter, 4, false), 6);
-        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Key, 0, true), -44);
-        assert_eq!(pyramid_qindex_offset(0, 3, FrameType::Inter, 0, true), 4);
+        assert_eq!(pyramid_qindex_offset(25, 2, 0, true), -14);
+        assert_eq!(pyramid_qindex_offset(25, 2, 2, false), 4);
+        assert_eq!(pyramid_qindex_offset(25, 3, 0, true), -22);
+        assert_eq!(pyramid_qindex_offset(25, 3, 3, false), 5);
+        assert_eq!(pyramid_qindex_offset(40, 4, 0, true), -32);
+        assert_eq!(pyramid_qindex_offset(40, 4, 3, true), 1);
+        assert_eq!(pyramid_qindex_offset(40, 4, 4, false), 6);
+        assert_eq!(pyramid_qindex_offset(0, 3, 0, true), 4);
     }
 
     #[test]
