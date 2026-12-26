@@ -9,6 +9,7 @@ use fearless_simd::{
     SimdSplit as _, SimdWiden as _, u8x16, u8x32, u16x8, u16x16, u32x4, u32x8, u64x2, u64x4,
 };
 
+use splot_core::simd::SimdBackend;
 use splot_recon::ReconSample;
 
 use super::distortion::{
@@ -82,47 +83,72 @@ pub(super) fn sad8x8_x4_scalar(
     }
 }
 
-/// [`sad8x8_x4_scalar`] with four blocks in each vector.
-pub(super) fn sad8x8_x4_simd(
-    (src, src_stride): (&[u8], usize),
-    (refs, ref_stride): (&[u8], usize),
-    cols: usize,
-    out: &mut [[u32; WAYS]],
-) {
-    let rows = out.len() / cols.max(1);
-    if !grid_fits((src, src_stride), (refs, ref_stride), cols, rows) {
-        out.fill([u32::MAX; WAYS]);
-        return;
-    }
-    if cols == 8
-        && splot_recon::encode_v4::motion::sad8x8_x4_v4(
-            crate::simd_backend(),
-            src,
-            src_stride,
-            refs,
-            ref_stride,
-            cols,
-            out,
-        )
-    {
-        return;
-    }
-    super::encode_simd!(simd => {
+#[derive(Clone, Copy)]
+pub(crate) struct Grid<S: Simd> {
+    pub(crate) simd: S,
+    pub(crate) backend: Option<SimdBackend>,
+}
+
+impl<S: Simd> Grid<S> {
+    /// [`sad8x8_x4_scalar`] with four blocks in each vector.
+    #[expect(clippy::inline_always, reason = "retain SIMD target features")]
+    #[inline(always)]
+    pub(crate) fn sad8x8_x4(
+        self,
+        (src, src_stride): (&[u8], usize),
+        (refs, ref_stride): (&[u8], usize),
+        cols: usize,
+        out: &mut [[u32; WAYS]],
+    ) {
+        let rows = out.len() / cols.max(1);
+        if !grid_fits((src, src_stride), (refs, ref_stride), cols, rows) {
+            out.fill([u32::MAX; WAYS]);
+            return;
+        }
+        if cols == 8
+            && splot_recon::encode_v4::motion::sad8x8_x4_v4(
+                self.backend,
+                src,
+                src_stride,
+                refs,
+                ref_stride,
+                cols,
+                out,
+            )
+        {
+            return;
+        }
+        let simd = self.simd;
         let strides = (src_stride, ref_stride);
         let (mut x, mut y) = (0usize, 0);
         while y < rows {
-            if cols >= 4 { x = x.min(cols - 4); }
-            let at = (&src[8 * (y * src_stride + x)..], &refs[8 * (y * ref_stride + x)..]);
+            if cols >= 4 {
+                x = x.min(cols - 4);
+            }
+            let at = (
+                &src[8 * (y * src_stride + x)..],
+                &refs[8 * (y * ref_stride + x)..],
+            );
             let out = &mut out[y * cols + x..];
             if cols == 2 && y + 2 <= rows {
-                out[..4].copy_from_slice(&four_blocks(simd, at, strides, (16, 16), #[inline(always)] |row, stride| {
-                    bytes16x2(simd, row, 8 * stride)
-                }));
+                out[..4].copy_from_slice(&four_blocks(
+                    simd,
+                    at,
+                    strides,
+                    (16, 16),
+                    #[inline(always)]
+                    |row, stride| bytes16x2(simd, row, 8 * stride),
+                ));
                 y += 2;
             } else if cols >= 4 {
-                out[..4].copy_from_slice(&four_blocks(simd, at, strides, (8, 32), #[inline(always)] |row, _| {
-                    u8x32::load_array_ref(simd, &row.as_chunks().0[0])
-                }));
+                out[..4].copy_from_slice(&four_blocks(
+                    simd,
+                    at,
+                    strides,
+                    (8, 32),
+                    #[inline(always)]
+                    |row, _| u8x32::load_array_ref(simd, &row.as_chunks().0[0]),
+                ));
                 x += 4;
             } else {
                 out[0] = block_sads(simd, (at.0, src_stride), (at.1, ref_stride), [0, 1, 2, 3]);
@@ -132,7 +158,7 @@ pub(super) fn sad8x8_x4_simd(
                 (x, y) = (0, y + 1);
             }
         }
-    });
+    }
 }
 
 /// The SADs at [`WAYS`] offsets of four 8x8 blocks in `rows` rows of `width`
@@ -281,10 +307,18 @@ pub(super) fn sad_quads_scalar(input: &[[u32; WAYS]], cols: usize, out: &mut [[u
     }
 }
 
-/// [`sad_quads_scalar`] in [`WAYS`] `u32` lanes.
-pub(super) fn sad_quads_simd(mut input: &[[u32; WAYS]], cols: usize, mut out: &mut [[u32; WAYS]]) {
-    let half_cols = cols / 2;
-    super::encode_simd!(simd => {
+impl<S: Simd> Grid<S> {
+    /// [`sad_quads_scalar`] in [`WAYS`] `u32` lanes.
+    #[expect(clippy::inline_always, reason = "retain SIMD target features")]
+    #[inline(always)]
+    pub(crate) fn sad_quads(
+        self,
+        mut input: &[[u32; WAYS]],
+        cols: usize,
+        mut out: &mut [[u32; WAYS]],
+    ) {
+        let half_cols = cols / 2;
+        let simd = self.simd;
         while half_cols > 0
             && !out.is_empty()
             && let Some((rows, next)) = input.split_at_checked(2 * cols)
@@ -292,7 +326,11 @@ pub(super) fn sad_quads_simd(mut input: &[[u32; WAYS]], cols: usize, mut out: &m
             let len = half_cols.min(out.len());
             let (sums, rest) = core::mem::take(&mut out).split_at_mut(len);
             let (upper, lower) = rows.split_at(cols);
-            let pairs = upper.as_chunks::<2>().0.iter().zip(lower.as_chunks::<2>().0);
+            let pairs = upper
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(lower.as_chunks::<2>().0);
             for (sum, (upper, lower)) in sums.iter_mut().zip(pairs) {
                 let load = |pair: &[[u32; WAYS]; 2]| u32x8::from_slice(simd, pair.as_flattened());
                 let (left, right) = (load(upper) + load(lower)).split();
@@ -300,7 +338,7 @@ pub(super) fn sad_quads_simd(mut input: &[[u32; WAYS]], cols: usize, mut out: &m
             }
             (input, out) = (next, rest);
         }
-    });
+    }
 }
 
 /// Moves each `best` to the first lane of its `sads` that scores below it;
@@ -319,13 +357,16 @@ pub(super) fn keep_best_scalar(sads: &[[u32; WAYS]], mv: [i16; 2], best: &mut [M
     }
 }
 
-/// [`keep_best_scalar`] with a lane minimum per block.
-pub(super) fn keep_best_simd(sads: &[[u32; WAYS]], mv: [i16; 2], best: &mut [Motion]) {
-    super::encode_simd!(simd => {
+impl<S: Simd> Grid<S> {
+    /// [`keep_best_scalar`] with a lane minimum per block.
+    #[expect(clippy::inline_always, reason = "retain SIMD target features")]
+    #[inline(always)]
+    pub(crate) fn keep_best(self, sads: &[[u32; WAYS]], mv: [i16; 2], best: &mut [Motion]) {
+        let simd = self.simd;
         for (sads, best) in sads.iter().zip(best.iter_mut()) {
             let sads = u32x4::load_array_ref(simd, sads);
             let select = || {
-                #[cfg(target_arch="x86_64")]
+                #[cfg(target_arch = "x86_64")]
                 if let Some(t) = simd.level().as_avx2() {
                     use core::arch::x86_64::*;
                     fearless_simd::kernel!(
@@ -351,7 +392,7 @@ pub(super) fn keep_best_simd(sads: &[[u32; WAYS]], mv: [i16; 2], best: &mut [Mot
                 };
             }
         }
-    });
+    }
 }
 
 /// Loads the samples of `row` from `x`; its last sample fills the lanes past the end.
@@ -522,6 +563,13 @@ mod tests {
         check_half_rows::<u16>();
     }
 
+    fn bound<S: Simd>(simd: S) -> Grid<S> {
+        Grid {
+            simd,
+            backend: crate::simd_backend(),
+        }
+    }
+
     proptest! {
         /// Different strides through eight columns, with each input also one sample short.
         #[test]
@@ -542,7 +590,7 @@ mod tests {
             }
             let (mut scalar, mut simd) = (vec![[1; WAYS]; cols * rows], vec![[2; WAYS]; cols * rows]);
             sad8x8_x4_scalar((&src, src_stride), (&refs, ref_stride), cols, &mut scalar);
-            sad8x8_x4_simd((&src, src_stride), (&refs, ref_stride), cols, &mut simd);
+            encode_simd!(s => bound(s).sad8x8_x4((&src, src_stride), (&refs, ref_stride), cols, &mut simd));
             if short == 0 {
                 let high = |v: &[u8]| v.iter().map(|&x| u16::from(x) * 4).collect::<Vec<_>>();
                 let (s, r) = (high(&src), high(&refs));
@@ -571,12 +619,12 @@ mod tests {
             let mut scalar = vec![[7; WAYS]; values.len() / 3];
             let mut simd = scalar.clone();
             sad_quads_scalar(&values, cols, &mut scalar);
-            sad_quads_simd(&values, cols, &mut simd);
+            encode_simd!(s => bound(s).sad_quads(&values, cols, &mut simd));
             prop_assert_eq!(scalar, simd);
             let mut scalar: Vec<Motion> = prior.iter().map(|&sad| Motion { sad, mv: [3, -4] }).collect();
             let mut simd = scalar.clone();
             keep_best_scalar(&values, mv, &mut scalar);
-            keep_best_simd(&values, mv, &mut simd);
+            encode_simd!(s => bound(s).keep_best(&values, mv, &mut simd));
             prop_assert_eq!(scalar, simd);
         }
     }
@@ -588,7 +636,7 @@ mod tests {
         let sads = sad8x8((&[0u8; 64], 8), (&[255; 80], 10), [0, 1, 2]);
         assert_eq!(sads, [64 * 255; 3]);
         let mut grid = [[0; WAYS]; 5];
-        sad8x8_x4_simd((&[0; 320], 40), (&[255; 344], 43), 5, &mut grid);
+        encode_simd!(s => bound(s).sad8x8_x4((&[0; 320], 40), (&[255; 344], 43), 5, &mut grid));
         assert_eq!(grid, [[64 * 255; WAYS]; 5]);
     }
 
@@ -600,13 +648,13 @@ mod tests {
             .map(|i| refs[i / 16 * stride + i % 16 + 2])
             .collect();
         let mut sads = [[0; WAYS]; 2];
-        sad8x8_x4_simd((&src, 16), (&refs, stride), 2, &mut sads);
+        encode_simd!(s => bound(s).sad8x8_x4((&src, 16), (&refs, stride), 2, &mut sads));
         assert!(
             sads.iter().all(|s| s[2] == 0 && s[0] > 0 && s[3] > 0),
             "{sads:?}"
         );
         let mut best = [Motion::NONE, Motion { sad: 0, mv: [9, 9] }];
-        keep_best_simd(&sads, [-1, 5], &mut best);
+        encode_simd!(s => bound(s).keep_best(&sads, [-1, 5], &mut best));
         assert_eq!(
             best,
             [Motion { sad: 0, mv: [1, 5] }, Motion { sad: 0, mv: [9, 9] }]
