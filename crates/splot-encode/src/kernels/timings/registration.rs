@@ -58,6 +58,16 @@ impl<'a> Implementation<'a> {
         }
     }
 
+    pub(in crate::kernels) fn offset_row(bytes: bool, count: usize) -> Self {
+        #[cfg(target_arch = "x86_64")]
+        if bytes && count >= 9 && encoder_level().as_avx2().is_some() {
+            return Self::new("encoder-sad-row-offsets", KernelSource::NativeSimd("avx2"));
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = (bytes, count);
+        "encoder-sad-row-offsets".into()
+    }
+
     fn production(mut self) -> Self {
         self.boundary = Boundary::Production;
         self
@@ -354,7 +364,7 @@ fn bilinear_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T
         let (dims, stride) = (BlockDims::new(side, side).unwrap(), side + 21);
         let src = &source[..(side - 1) * stride + side];
         let pred = &prediction[..=side * stride + side];
-        for frac in [(4, 0), (3, 0), (0, 3), (4, 4), (3, 5)] {
+        for frac in [(4, 0), (0, 4), (3, 0), (0, 3), (4, 4), (3, 5)] {
             let (xf, yf) = frac;
             Workload::new(
                 depth,
@@ -370,7 +380,7 @@ fn bilinear_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T
             .entry(
                 Implementation::with_v4(
                     "encoder-bilinear-sad",
-                    depth == BitDepth::Ten && side >= 32 && matches!(frac, (4, 0 | 4) | (0, 4)),
+                    depth == BitDepth::Ten && side >= 32 && frac == (0, 4),
                 ),
                 || (),
                 |()| bilinear::tests::sad_scalar((src, stride), (pred, stride), (side, side), frac, 1),
@@ -478,7 +488,13 @@ fn distortion_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &
     let dims = BlockDims::new(8, 8).unwrap();
     let full_resolution = (5, 1280, 1440);
     let quarter_resolution = (17, 368, 368);
-    for (count, stride, pred_stride) in [full_resolution, quarter_resolution] {
+    for (count, stride, pred_stride) in [
+        full_resolution,
+        quarter_resolution,
+        (9, 368, 368),
+        (33, 368, 368),
+        (65, 368, 368),
+    ] {
         sad_row(
             depth,
             (source, stride),

@@ -224,20 +224,15 @@ impl<'a, T: ReconSample> BlockMatch<'a, T> {
         let end = (x + sads.len() as i32).min(inside.end - self.corner.0);
         let sads = &mut sads[..usize::try_from(end - first).ok()?];
         let (moved, stride) = (self.moved((first, dy))?, self.stride);
-        if self.dims == BlockDims::SQUARE_8 {
-            let (groups, tail) = sads.as_chunks_mut::<3>();
-            for (i, group) in groups.iter_mut().enumerate() {
-                *group = sad8x8(self.source, (&moved[3 * i..], stride), [0, 1, 2]);
+        match (self.dims, &mut *sads) {
+            (BlockDims::SQUARE_8, [a]) => [*a] = sad8x8(self.source, (moved, stride), [0]),
+            (BlockDims::SQUARE_8, [a, b]) => {
+                [*a, *b] = sad8x8(self.source, (moved, stride), [0, 1]);
             }
-            let rest = (&moved[3 * groups.len()..], stride);
-            if let [a, b] = tail {
-                [*a, *b] = sad8x8(self.source, rest, [0, 1]);
-            } else if let [a] = tail {
-                [*a] = sad8x8(self.source, rest, [0]);
+            (dims, out) => {
+                let (source, source_stride) = self.source;
+                kernels().sad_row(source, source_stride, moved, stride, dims, out);
             }
-        } else {
-            let (source, source_stride) = self.source;
-            kernels().sad_row(source, source_stride, moved, stride, self.dims, sads);
         }
         Some((first, sads))
     }
