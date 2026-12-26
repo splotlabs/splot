@@ -269,22 +269,6 @@ fn cfl_selection(depth: BitDepth) {
     }
 }
 
-fn hme_implementation(id: &str, wide: bool) -> Implementation<'_> {
-    let be = crate::test_simd_backend();
-    let isa = if wide && be.name() == "avx512" {
-        "avx512"
-    } else if matches!(build_backend(), "avx2" | "avx512") {
-        build_backend()
-    } else {
-        be.without_avx512().name()
-    };
-    let source = match isa {
-        "avx2" | "avx512" => KernelSource::NativeSimd(isa),
-        _ => KernelSource::generic(isa),
-    };
-    Implementation::new(id, source).bound(isa)
-}
-
 fn half_rows<T: ReconSample + Debug + PartialEq>(depth: BitDepth, top: &[T], bottom: &[T]) {
     let sample_bytes = size_of::<T>();
     for (suffix, n) in [("", 256usize), ("/15", 15), ("/16", 16), ("/17", 17)] {
@@ -332,6 +316,16 @@ pub(super) fn motion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) 
 }
 
 fn hme_cases<S: fearless_simd::Simd>(kernel: motion::Grid<S>, source: &[u8], prediction: &[u8]) {
+    let backend = kernel.backend.expect("bound HME backend");
+    let isa = backend.without_avx512().name();
+    let implementation = |id, wide: bool| {
+        let isa = if wide { backend.name() } else { isa };
+        let source = match isa {
+            "avx2" | "avx512" => KernelSource::NativeSimd(isa),
+            _ => KernelSource::generic(isa),
+        };
+        Implementation::new(id, source).bound(isa)
+    };
     let depth = BitDepth::Eight;
     let mut baseline_sads = [[0; 4]; 16];
     motion::sad8x8_x4_scalar((source, 32), (prediction, 35), 4, &mut baseline_sads);
@@ -367,11 +361,10 @@ fn hme_cases<S: fearless_simd::Simd>(kernel: motion::Grid<S>, source: &[u8], pre
                 )
             },
         );
-        let implementation = hme_implementation("encoder-hme-grid-sad", cols == 8);
         let source = (black_box(src), stride);
         let reference = (black_box(pred), pred_stride);
         case.pair(
-            implementation,
+            implementation("encoder-hme-grid-sad", cols == 8),
             initial,
             |dst| motion::sad8x8_x4_scalar(source, reference, cols, &mut dst[..blocks]),
             |dst| {
@@ -403,7 +396,6 @@ fn hme_cases<S: fearless_simd::Simd>(kernel: motion::Grid<S>, source: &[u8], pre
             )
         },
     );
-    let isa = crate::test_simd_backend().without_avx512().name();
     case.pair(
         Implementation::new("encoder-hme-sad-quads", KernelSource::generic(isa)).bound(isa),
         initial,
@@ -450,7 +442,7 @@ fn hme_cases<S: fearless_simd::Simd>(kernel: motion::Grid<S>, source: &[u8], pre
             || fingerprint(sads_bytes().chain(state_bytes())),
         );
         case.pair(
-            hme_implementation("encoder-hme-keep-best", false),
+            implementation("encoder-hme-keep-best", false),
             initial,
             |dst| {
                 restore(dst);
