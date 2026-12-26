@@ -196,6 +196,32 @@ fn check_rows<T: ReconSample>() {
         let sum = diffs.iter().copied().map(u32::from).sum();
         let max = diffs.into_iter().max().unwrap_or(0);
         assert_eq!(super::abs_diff_row(&a, &b[..len]), (sum, max), "{len}");
+        let b = &b[..len];
+        let total = |v: &[T]| v.iter().map(|x| u64::from(x.to_u16())).sum::<u64>();
+        let gain = ((total(&a) << 12) / total(b).max(1)).min(65536) as u32;
+        let rows = [(a.as_slice(), b)].into_iter();
+        for g in [0, 2048, 4096, 4097, 65536, gain] {
+            let mut out = vec![T::try_from_u16(165).unwrap(); len + 2];
+            super::scale_samples(b, &mut out[1..=len], g);
+            let scaled = b.iter().map(|x| {
+                let v = (u32::from(x.to_u16()) * g + 2048) >> 12;
+                (v as u16).min(T::MAX_VALUE.min(1023))
+            });
+            assert!(out[1..=len].iter().map(|x| x.to_u16()).eq(scaled.clone()));
+            assert_eq!([out[0], out[len + 1]].map(T::to_u16), [165; 2]);
+            let sad = a
+                .iter()
+                .zip(scaled)
+                .map(|(x, y)| u64::from(x.to_u16().abs_diff(y)))
+                .sum::<u64>();
+            assert_eq!(super::scaled_sad(rows.clone(), g), sad);
+            if g == gain {
+                assert_eq!(
+                    super::match_gain(rows.clone()),
+                    (10 * sad < 9 * u64::from(sum)).then_some(gain)
+                );
+            }
+        }
     }
 }
 
