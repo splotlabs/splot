@@ -180,12 +180,11 @@ fn time_edges<T: ReconSample>(depth: BitDepth) {
     for (dir, across, along) in [("horizontal", STRIDE, 1), ("vertical", 1, STRIDE)] {
         let backend = resolved.without_avx512();
         #[cfg(target_arch = "x86_64")]
-        let backend =
-            if across == STRIDE && depth == BitDepth::Ten && resolved.avx512_token().is_some() {
-                resolved
-            } else {
-                backend
-            };
+        let backend = if depth == BitDepth::Ten && resolved.avx512_token().is_some() {
+            resolved
+        } else {
+            backend
+        };
         let isa = backend.kind().as_str();
         let call = if across == STRIDE {
             deblock_horizontal_edges_with
@@ -381,7 +380,8 @@ fn time_deblock<const VERTICAL: bool>() {
                         "restore-and-filter",
                         expected,
                         |out| if VERTICAL {
-                            band_words_avx2(token, out, stride, first, runs, live, max as i16);
+                            let tokens = (token, None);
+                            band_words_x86(tokens, out, stride, first, runs, live, max as i16);
                         } else {
                             words_avx2::<false>(token, out, stride, first, runs, max as i16);
                         }
