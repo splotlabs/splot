@@ -256,6 +256,7 @@ pub(super) fn matched<T: ReconSample>(
 
 /// The source of a frame and its list references.
 pub(super) struct SearchPlanes<T> {
+    pub(super) backend: Option<splot_core::simd::SimdBackend>,
     /// Tells this search from the others in this process.
     pub(super) id: u64,
     pub(super) references: Vec<Pyramid<T>>,
@@ -306,6 +307,7 @@ impl<T: ReconSample> SearchPlanes<T> {
         };
         Ok(Self {
             id: next_id(),
+            backend: crate::simd_backend(),
             references: caches
                 .iter()
                 .enumerate()
@@ -443,7 +445,14 @@ impl<T: ReconSample> SearchPlanes<T> {
                 let rows = (pred, pred_stride * step);
                 u64::from(block_sad((source, stride * step), rows, dims)) * step as u64
             } else {
-                fast_bilinear_sad((source, stride), (pred, pred_stride), dims, phase, step)
+                fast_bilinear_sad(
+                    self.backend,
+                    (source, stride),
+                    (pred, pred_stride),
+                    dims,
+                    phase,
+                    step,
+                )
             };
             if decimate && sad == 0 {
                 return self.vector_sad(decoded, ref_frame, block, mv, 1);
@@ -493,7 +502,14 @@ impl<T: ReconSample> SearchPlanes<T> {
         let step = if decimate { 2 } else { 1 };
         let dims = BlockDims::new(width, height / step).ok()?;
         let beside = if vertical { pred_stride } else { 1 };
-        let sads = half_sample_sads((source, stride), (pred, pred_stride), dims, beside, step);
+        let sads = half_sample_sads(
+            self.backend,
+            (source, stride),
+            (pred, pred_stride),
+            dims,
+            beside,
+            step,
+        );
         (!(decimate && sads.contains(&0))).then_some(sads)
     }
 
@@ -579,7 +595,13 @@ impl<T: ReconSample> SearchPlanes<T> {
                 [first, second] => {
                     let p1 = if first == second { p0 } else { p1 };
                     let average = front(T::depth_vec(&mut other.0, &mut other.1), n);
-                    rounded_average(&p0[..n], &p1[..n], average, block_dims(block)?);
+                    rounded_average(
+                        self.backend,
+                        &p0[..n],
+                        &p1[..n],
+                        average,
+                        block_dims(block)?,
+                    );
                     self.satd(block, average).map(Some)
                 }
                 _ => Ok(None),
@@ -607,7 +629,7 @@ impl<T: ReconSample> SearchPlanes<T> {
                 out.copy_from_slice(&row[..width]);
             }
         } else {
-            fast_bilinear_predict(pred, stride, out, dims, phase);
+            fast_bilinear_predict(self.backend, pred, stride, out, dims, phase);
         }
         Ok(true)
     }

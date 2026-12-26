@@ -1465,6 +1465,7 @@ mod tests {
     ) -> MotionSearch {
         MotionSearch {
             planes: ByDepth::Ten(SearchPlanes {
+                backend: crate::simd_backend(),
                 id: next_id(),
                 references,
                 source,

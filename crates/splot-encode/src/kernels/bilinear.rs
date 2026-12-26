@@ -10,6 +10,7 @@
 //! 64, so a weighted sum and its rounding fit a `u16` lane.
 
 use fearless_simd::{Simd, SimdBase, SimdInt, SimdIntWiden, u8x32, u16x16, u32x8};
+use splot_core::simd::SimdBackend;
 use splot_recon::ReconSample;
 
 use super::BlockDims;
@@ -21,9 +22,15 @@ mod bytes;
 /// Rounded element-wise average `((a + b + 1) >> 1)` of two contiguous
 /// `dims` blocks into `dst`.
 #[inline]
-pub(crate) fn rounded_average<T: ReconSample>(a: &[T], b: &[T], dst: &mut [T], dims: BlockDims) {
+pub(crate) fn rounded_average<T: ReconSample>(
+    backend: Option<SimdBackend>,
+    a: &[T],
+    b: &[T],
+    dst: &mut [T],
+    dims: BlockDims,
+) {
     let n = dims.width() * dims.height();
-    super::encode_simd!(simd => rounded_average_simd(simd, &a[..n], &b[..n], &mut dst[..n]));
+    super::encode_simd!(backend, simd => rounded_average_simd(simd, &a[..n], &b[..n], &mut dst[..n]));
 }
 
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
@@ -230,6 +237,7 @@ fn interpolate<S: Simd, T: ReconSample>(
 /// zero. A row wider than 64 is predicted as a block with rows of 64.
 #[inline]
 pub(crate) fn fast_bilinear_predict<T: ReconSample>(
+    backend: Option<SimdBackend>,
     pred: &[T],
     pred_stride: usize,
     dst: &mut [T],
@@ -240,7 +248,7 @@ pub(crate) fn fast_bilinear_predict<T: ReconSample>(
     let dst = &mut dst[..width * height];
     if let (Some(pred), Some(dst)) = (T::u16_slice(pred), T::u16_slice_mut(dst))
         && splot_recon::encode_v4::motion::fast_bilinear_predict_v4(
-            crate::simd_backend(),
+            backend,
             pred,
             pred_stride,
             dst,
@@ -256,7 +264,7 @@ pub(crate) fn fast_bilinear_predict<T: ReconSample>(
     } else {
         (dst.len(), pred_stride, dims)
     };
-    super::encode_simd!(simd => {
+    super::encode_simd!(backend, simd => {
         for (y, dst) in dst.chunks_exact_mut(len).enumerate() {
             let pred = &pred[y * pred_stride..];
             if width >= 16
@@ -304,6 +312,7 @@ fn fast_bilinear_predict_simd<S: Simd, T: ReconSample>(
 /// compared rows only and is at most 64 wide.
 #[inline]
 pub(crate) fn fast_bilinear_sad<T: ReconSample>(
+    backend: Option<SimdBackend>,
     src: (&[T], usize),
     pred: (&[T], usize),
     dims: BlockDims,
@@ -315,7 +324,7 @@ pub(crate) fn fast_bilinear_sad<T: ReconSample>(
         && dims.width() >= 32
         && let (Some(src_samples), Some(pred_samples)) = (T::u16_slice(src.0), T::u16_slice(pred.0))
         && let Some(sum) = splot_recon::encode_v4::motion::fast_bilinear_sad_v4(
-            crate::simd_backend(),
+            backend,
             (src_samples, src.1),
             (pred_samples, pred.1),
             (dims.width(), dims.height() * row_step),
@@ -329,9 +338,9 @@ pub(crate) fn fast_bilinear_sad<T: ReconSample>(
         && let (Some(src_samples), Some(pred_samples)) = (T::u8_slice(src.0), T::u8_slice(pred.0))
     {
         let (src, pred) = ((src_samples, src.1), (pred_samples, pred.1));
-        return super::encode_simd!(simd => bytes::sad(simd, src, pred, dims, frac, row_step));
+        return super::encode_simd!(backend, simd => bytes::sad(simd, src, pred, dims, frac, row_step));
     }
-    super::encode_simd!(simd => fast_bilinear_sad_simd(simd, src, pred, dims, frac, row_step))
+    super::encode_simd!(backend, simd => fast_bilinear_sad_simd(simd, src, pred, dims, frac, row_step))
 }
 
 /// The [`fast_bilinear_sad`]s of the predictions half a sample before and after
@@ -339,13 +348,14 @@ pub(crate) fn fast_bilinear_sad<T: ReconSample>(
 /// `pred` starts one sample before the position. `dims` is at most 64 wide.
 #[inline]
 pub(crate) fn half_sample_sads<T: ReconSample>(
+    backend: Option<SimdBackend>,
     src: (&[T], usize),
     pred: (&[T], usize),
     dims: BlockDims,
     beside: usize,
     row_step: usize,
 ) -> [u64; 2] {
-    let sums = super::encode_simd!(simd => {
+    let sums = super::encode_simd!(backend, simd => {
         if dims.width() >= 16
             && let (Some(src_bytes), Some(pred_bytes)) = (T::u8_slice(src.0), T::u8_slice(pred.0))
         {
