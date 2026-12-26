@@ -142,11 +142,13 @@ impl Line {
             };
             let earlier = self.entries.range(self.committed - self.first..);
             let earlier = earlier.map(|entry| entry.frame.plan());
-            let key = earlier
-                .clone()
-                .rposition(|plan| plan.frame_type == FrameType::Key);
+            let is_key = |plan: &GopFrame| plan.frame_type == FrameType::Key;
+            let key = earlier.clone().rposition(is_key);
             let mut before = gop::frames_before(earlier, frame.plan());
-            if let Some(key) = key.filter(|key| before.first() != Some(key)) {
+            if let Some(key) = key
+                && !is_key(frame.plan())
+                && before.first() != Some(&key)
+            {
                 before.insert(0, key);
             }
             for at in &mut before {
@@ -191,7 +193,8 @@ impl Line {
         Some((self.first + next, frame, before))
     }
 
-    /// Takes the first frame that is not committed; `None` until it is coded.
+    /// Takes the first frame that is not committed; `None` until it is coded. A
+    /// failed one ends the line.
     fn commit(&mut self) -> Result<Option<Box<(CodedFrame, FrameStats)>>> {
         let next = self.entries.get_mut(self.committed - self.first);
         let entry = next.ok_or_else(missing)?;
@@ -200,7 +203,10 @@ impl Line {
                 self.committed += 1;
                 Ok(Some(coded))
             }
-            Coding::Failed(error) => Err(error),
+            Coding::Failed(error) => {
+                self.entries.clear();
+                Err(error)
+            }
             other => {
                 entry.coding = other;
                 Ok(None)
