@@ -938,8 +938,8 @@ mod tests {
                 })
                 .collect();
             let options = TplOptions {
-                noise,
                 goes_on,
+                noise,
                 ..TplOptions::default()
             };
             let model = analyze(&mut lookahead, &plan, None, options);
