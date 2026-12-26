@@ -43,14 +43,13 @@ const PRODUCT_BITS: u32 = 24;
 #[derive(Clone, Copy, Debug)]
 struct Step {
     q2: u32,
-    denom_shift: u32,
     max_level: u32,
-    limit: u32,
+    zero_below: i32,
     reciprocal: f32,
 }
 
 impl Step {
-    fn new(q2: u32, dq_denom: u32, bound: u32) -> Result<Self, KernelError> {
+    fn new(q2: u32, dq_denom: u32, bound: u32, rounding_q8: u32) -> Result<Self, KernelError> {
         if !dq_denom.is_power_of_two()
             || dq_denom > 8
             || q2 < 8 * dq_denom
@@ -61,29 +60,25 @@ impl Step {
         let denom_shift = dq_denom.trailing_zeros();
         let limit = bound - 1;
         let target = (limit << (3 + denom_shift)) - 4;
+        let first = ((q2 + 4) >> (3 + denom_shift)).min(limit);
+        let threshold = (256 - rounding_q8) * first;
         Ok(Self {
             q2,
-            denom_shift,
             max_level: target.div_ceil(q2),
-            limit,
+            zero_below: (threshold >> 8) as i32 + i32::from(rounding_q8 != 0),
             reciprocal: (8.0 * f64::from(dq_denom) / f64::from(q2)) as f32,
         })
     }
 
     /// `r(l)` without the `Clip3`, for `l <= max_level`.
-    fn raw(self, level: u32) -> u32 {
-        ((level * self.q2 + 4) >> 3) >> self.denom_shift
+    fn raw(self, level: u32, shift: u32) -> u32 {
+        (level * self.q2 + 4) >> shift
     }
 
     /// `r(l)` with the positive `Clip3` bound.
-    fn recon(self, level: u32) -> u32 {
-        self.raw(level).min(self.limit)
-    }
-
-    /// [`StepLanes::zero_below`].
-    fn zero_below(self, rounding_q8: u32) -> i32 {
-        let threshold = (256 - rounding_q8) * self.recon(1);
-        (threshold >> 8) as i32 + i32::from(rounding_q8 != 0)
+    #[cfg(test)]
+    fn recon(self, level: u32, quantizer: &Quantizer) -> u32 {
+        self.raw(level, quantizer.shift).min(quantizer.bound - 1)
     }
 }
 
@@ -92,6 +87,8 @@ impl Step {
 pub(crate) struct Quantizer {
     dc: Step,
     ac: Step,
+    /// `log2(8 * dqDenom)`, shared by every step.
+    shift: u32,
     bound: u32,
     rounding_q8: u32,
     /// The quantization-matrix weighted step of each raster coefficient.
@@ -120,10 +117,11 @@ impl Quantizer {
         }
         let bound = 1u32 << (7 + u32::from(bit_depth.bits()));
         Ok(Self {
-            dc: Step::new(dc_q2, dq_denom, bound)?,
-            ac: Step::new(ac_q2, dq_denom, bound)?,
+            dc: Step::new(dc_q2, dq_denom, bound, rounding_q8)?,
+            ac: Step::new(ac_q2, dq_denom, bound, rounding_q8)?,
             bound,
             rounding_q8,
+            shift: 3 + dq_denom.trailing_zeros(),
             weighted: None,
         })
     }
@@ -136,10 +134,15 @@ impl Quantizer {
     /// [`Self::new`] rejects.
     pub(crate) fn with_weights(mut self, weights: Option<&[u8]>) -> Result<Self, KernelError> {
         if let Some(weights) = weights {
-            let denom = 1 << self.ac.denom_shift;
+            let denom = 1 << (self.shift - 3);
             let steps = weights.iter().enumerate().map(|(i, &m)| {
                 let q = if i == 0 { self.dc.q2 } else { self.ac.q2 };
-                Step::new(qm_weighted_quantizer(q, i32::from(m)), denom, self.bound)
+                Step::new(
+                    qm_weighted_quantizer(q, i32::from(m)),
+                    denom,
+                    self.bound,
+                    self.rounding_q8,
+                )
             });
             self.weighted = Some(steps.collect::<Result<_, _>>()?);
         }
@@ -187,7 +190,7 @@ impl Quantizer {
         if level == 0 {
             return 0;
         }
-        let r = self.step(i).raw(level.unsigned_abs());
+        let r = self.step(i).raw(level.unsigned_abs(), self.shift);
         if level < 0 {
             -(r.min(self.bound) as i32)
         } else {
@@ -233,17 +236,18 @@ pub(super) fn quantize_levels_scalar(
     for (i, (&c, level)) in coeffs.iter().zip(levels.iter_mut()).enumerate() {
         let step = quantizer.step(i);
         let a = c.unsigned_abs();
-        let estimate = (u64::from(a) << (3 + step.denom_shift)) / u64::from(step.q2);
+        let estimate = (u64::from(a) << quantizer.shift) / u64::from(step.q2);
         let mut lo = estimate.min(u64::from(step.max_level)) as u32;
-        while lo < step.max_level && step.recon(lo + 1) <= a {
+        while lo < step.max_level && step.recon(lo + 1, quantizer) <= a {
             lo += 1;
         }
-        while lo > 0 && step.recon(lo) > a {
+        while lo > 0 && step.recon(lo, quantizer) > a {
             lo -= 1;
         }
-        let r_lo = step.recon(lo);
+        let r_lo = step.recon(lo, quantizer);
         let up = lo < step.max_level
-            && (a - r_lo) * 256 > (256 - quantizer.rounding_q8) * (step.recon(lo + 1) - r_lo);
+            && (a - r_lo) * 256
+                > (256 - quantizer.rounding_q8) * (step.recon(lo + 1, quantizer) - r_lo);
         let magnitude = lo + u32::from(up);
         *level = if c < 0 {
             -(magnitude as i32)
@@ -273,19 +277,20 @@ pub(super) fn quantize_scalar(
     {
         let step = quantizer.step(i);
         let a = c.unsigned_abs();
-        let estimate = (u64::from(a) << (3 + step.denom_shift)) / u64::from(step.q2);
+        let estimate = (u64::from(a) << quantizer.shift) / u64::from(step.q2);
         let mut lo = estimate.min(u64::from(step.max_level)) as u32;
-        while lo < step.max_level && step.recon(lo + 1) <= a {
+        while lo < step.max_level && step.recon(lo + 1, quantizer) <= a {
             lo += 1;
         }
-        while lo > 0 && step.recon(lo) > a {
+        while lo > 0 && step.recon(lo, quantizer) > a {
             lo -= 1;
         }
-        let r_lo = step.recon(lo);
+        let r_lo = step.recon(lo, quantizer);
         let up = lo < step.max_level
-            && (a - r_lo) * 256 > (256 - quantizer.rounding_q8) * (step.recon(lo + 1) - r_lo);
+            && (a - r_lo) * 256
+                > (256 - quantizer.rounding_q8) * (step.recon(lo + 1, quantizer) - r_lo);
         let magnitude = lo + u32::from(up);
-        let r = step.raw(magnitude);
+        let r = step.raw(magnitude, quantizer.shift);
         (*level, *dq) = if c < 0 {
             (-(magnitude as i32), -(r.min(quantizer.bound) as i32))
         } else {
@@ -364,13 +369,13 @@ impl<S: Simd, V: QuantLanes<S, N>, const N: usize> StepLanes<S, V, N> {
     /// Lane `i` takes `step(i)`.
     #[expect(clippy::inline_always, reason = "retain SIMD target features")]
     #[inline(always)]
-    fn new(simd: S, step: impl Fn(usize) -> Step, rounding_q8: u32) -> Self {
+    fn new(simd: S, step: impl Fn(usize) -> Step) -> Self {
         let steps: [Step; N] = core::array::from_fn(step);
         Self {
             q2: V::from_fn(simd, |i| steps[i].q2 as i32),
             max_level: V::from_fn(simd, |i| steps[i].max_level as i32),
             reciprocal: V::Floats::from_fn(simd, |i| steps[i].reciprocal),
-            zero_below: V::from_fn(simd, |i| steps[i].zero_below(rounding_q8)),
+            zero_below: V::from_fn(simd, |i| steps[i].zero_below),
         }
     }
 
@@ -394,12 +399,12 @@ impl<S: Simd, V: QuantLanes<S, N>, const N: usize> StepLanes<S, V, N> {
 
     #[expect(clippy::inline_always, reason = "retain SIMD target features")]
     #[inline(always)]
-    fn splat(simd: S, step: Step, rounding_q8: u32) -> Self {
+    fn splat(simd: S, step: Step) -> Self {
         Self {
             q2: V::splat(simd, step.q2 as i32),
             max_level: V::splat(simd, step.max_level as i32),
             reciprocal: V::Floats::splat(simd, step.reciprocal),
-            zero_below: V::splat(simd, step.zero_below(rounding_q8)),
+            zero_below: V::splat(simd, step.zero_below),
         }
     }
 }
@@ -527,19 +532,16 @@ fn quantize_chunks<
 ) -> (usize, u64) {
     let rounding = quantizer.rounding_q8;
     let shared = Shared {
-        shift: V::splat(simd, quantizer.ac.denom_shift as i32 + 3),
+        shift: V::splat(simd, quantizer.shift as i32),
         limit: V::splat(simd, quantizer.bound as i32 - 1),
         threshold: V::splat(simd, 256 - rounding as i32),
     };
     let steps_at = {
         #[inline(always)]
-        |chunk: usize| StepLanes::<S, V, N>::new(simd, |i| quantizer.step(N * chunk + i), rounding)
+        |chunk: usize| StepLanes::<S, V, N>::new(simd, |i| quantizer.step(N * chunk + i))
     };
-    let rest = StepLanes::<S, V, N>::splat(simd, quantizer.ac, rounding);
-    let mut steps = rest.with_first(
-        simd,
-        StepLanes::<S, V, N>::splat(simd, quantizer.dc, rounding),
-    );
+    let rest = StepLanes::<S, V, N>::splat(simd, quantizer.ac);
+    let mut steps = rest.with_first(simd, StepLanes::<S, V, N>::splat(simd, quantizer.dc));
     let limit = shared.limit;
     let mut nonzero = 0usize;
     let mut error = [V::Widened::splat(simd, 0); 2];
