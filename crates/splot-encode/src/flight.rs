@@ -55,7 +55,6 @@ struct Flown {
 }
 
 /// A frame of a [`Flown`] mini-GOP: its index there.
-#[derive(Clone)]
 struct Planned {
     mini_gop: Arc<Flown>,
     index: usize,
@@ -164,7 +163,10 @@ impl Line {
             .or_else(|| self.entries.iter().position(ready))?;
         let entry = &self.entries[next];
         let before = entry.before.iter().filter_map(settled).cloned().collect();
-        let frame = entry.frame.clone();
+        let frame = Planned {
+            mini_gop: Arc::clone(&entry.frame.mini_gop),
+            index: entry.frame.index,
+        };
         self.entries[next].coding = Coding::Running;
         Some((self.first + next, frame, before))
     }
