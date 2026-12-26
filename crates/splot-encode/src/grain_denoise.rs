@@ -20,7 +20,10 @@
 use super::sort_by_score;
 use core::f64::consts::PI;
 use core::num::NonZeroU8;
-use fearless_simd::{Simd, SimdBase as _, f32x16};
+use fearless_simd::{
+    Simd, SimdBase as _, SimdCombine as _, SimdCvtFloat as _, SimdInt as _, SimdMask as _,
+    SimdWiden as _, f32x16, u16x16,
+};
 
 use crate::cancel::CancelToken;
 use crate::error::Result;
@@ -157,10 +160,26 @@ fn denoise_planes<T: ReconSample>(
     sample: impl Fn(f32) -> T + Copy,
     cancel: &CancelToken,
 ) -> Result<[Vec<T>; 3]> {
+    let backend = crate::simd_backend();
+    #[cfg(target_arch = "x86_64")]
+    if let Some(simd) = backend.and_then(splot_core::simd::SimdBackend::avx512_token) {
+        return denoise_with(simd, planes, sizes, limits, sample, cancel);
+    }
+    crate::kernels::encode_simd!(backend, simd => denoise_with(simd, planes, sizes, limits, sample, cancel))
+}
+
+fn denoise_with<S: Simd, T: ReconSample>(
+    simd: S,
+    planes: [(&[T], usize); 3],
+    sizes: &[PlaneSize],
+    limits: (f64, f32),
+    sample: impl Fn(f32) -> T + Copy,
+    cancel: &CancelToken,
+) -> Result<[Vec<T>; 3]> {
     let mut denoised: [Vec<T>; 3] = Default::default();
     for ((out, (samples, _)), &size) in denoised.iter_mut().zip(planes).zip(sizes) {
         cancel.check()?;
-        *out = denoise_plane(samples, size, limits, sample, cancel)?;
+        *out = denoise_plane(simd, samples, size, limits, sample, cancel)?;
     }
     Ok(denoised)
 }
@@ -169,7 +188,8 @@ fn denoise_planes<T: ReconSample>(
 /// the largest sample of `limits`; `sample` converts a rounded value in range.
 #[cold]
 #[inline(never)]
-fn denoise_plane<T: ReconSample>(
+fn denoise_plane<S: Simd, T: ReconSample>(
+    simd: S,
     samples: &[T],
     size: PlaneSize,
     (target_var, max_sample): (f64, f32),
@@ -182,7 +202,7 @@ fn denoise_plane<T: ReconSample>(
     if total == 0 || samples.len() < total {
         return Ok(Vec::new());
     }
-    let noise_psd = estimate_noise_psd(samples, width, height, target_var, tables, cancel)?;
+    let noise_psd = estimate_noise_psd(simd, samples, width, height, target_var, tables, cancel)?;
     let mut accum = vec![0.0f32; total];
     let mut weights = vec![0.0f32; total];
     let mut block = [0.0f32; BLOCK_AREA];
@@ -191,14 +211,14 @@ fn denoise_plane<T: ReconSample>(
     for top in block_origins(height) {
         cancel.check()?;
         for left in block_origins(width) {
-            load_block(samples, width, height, top, left, &mut block);
-            transform_2d(&block, &mut freq, &tables.fwd, &tables.inv);
+            load_block(simd, samples, (width, height), (top, left), &mut block);
+            transform_2d(simd, &block, &mut freq, &tables.fwd, &tables.inv);
             for (coeff, &threshold) in freq.iter_mut().zip(&noise_psd).skip(1) {
                 let power = *coeff * *coeff;
                 let gain = (power - threshold).max(0.0) / (power + WIENER_EPS);
                 *coeff *= gain;
             }
-            transform_2d(&freq, &mut block, &tables.inv, &tables.fwd);
+            transform_2d(simd, &freq, &mut block, &tables.inv, &tables.fwd);
             for r in 0..BLOCK_SIZE {
                 let y = top + r;
                 if y >= height {
@@ -239,7 +259,8 @@ fn denoise_plane<T: ReconSample>(
 /// the anchor while a completely flat plane returns zero thresholds.
 #[cold]
 #[inline(never)]
-fn estimate_noise_psd<T: ReconSample>(
+fn estimate_noise_psd<S: Simd, T: ReconSample>(
+    simd: S,
     samples: &[T],
     width: usize,
     height: usize,
@@ -262,10 +283,10 @@ fn estimate_noise_psd<T: ReconSample>(
         let top = by * BLOCK_SIZE;
         for bx in 0..cols {
             let left = bx * BLOCK_SIZE;
-            if load_block(samples, width, height, top, left, &mut block) {
+            if load_block(simd, samples, (width, height), (top, left), &mut block) {
                 continue;
             }
-            transform_2d(&block, &mut freq, &tables.fwd, &tables.inv);
+            transform_2d(simd, &block, &mut freq, &tables.fwd, &tables.inv);
             let ac_energy: f64 = freq
                 .iter()
                 .skip(1)
@@ -287,8 +308,8 @@ fn estimate_noise_psd<T: ReconSample>(
     for &(_, start) in &energies[..anchor_len] {
         cancel.check()?;
         let (top, left) = (start / width, start % width);
-        load_block(samples, width, height, top, left, &mut block);
-        transform_2d(&block, &mut freq, &tables.fwd, &tables.inv);
+        load_block(simd, samples, (width, height), (top, left), &mut block);
+        transform_2d(simd, &block, &mut freq, &tables.fwd, &tables.inv);
         for (dst, &c) in psd.iter_mut().zip(&freq).skip(1) {
             *dst += f64::from(c) * f64::from(c);
         }
@@ -320,27 +341,36 @@ fn estimate_noise_psd<T: ReconSample>(
 
 /// Copies a 16x16 block anchored at `(top, left)` with edge replication,
 /// returning `true` when every sample in the block has the same value.
-fn load_block<T: ReconSample>(
+fn load_block<S: Simd, T: ReconSample>(
+    simd: S,
     samples: &[T],
-    width: usize,
-    height: usize,
-    top: usize,
-    left: usize,
+    (width, height): (usize, usize),
+    (top, left): (usize, usize),
     block: &mut [f32; BLOCK_AREA],
 ) -> bool {
-    let first = samples[top.min(height - 1) * width + left.min(width - 1)].to_u16();
-    let mut constant = true;
-    for r in 0..BLOCK_SIZE {
-        let y = (top + r).min(height - 1);
-        let row_offset = y * width;
-        for c in 0..BLOCK_SIZE {
-            let x = (left + c).min(width - 1);
-            let sample = samples[row_offset + x].to_u16();
-            constant &= sample == first;
-            block[r * BLOCK_SIZE + c] = f32::from(sample);
-        }
-    }
-    constant
+    simd.vectorize(
+        #[inline(always)]
+        || {
+            let first = u16x16::splat(simd, samples[top * width + left].to_u16());
+            let mut different = u16x16::splat(simd, 0);
+            let len = (width - left).min(BLOCK_SIZE);
+            for (r, dst) in block.as_chunks_mut::<BLOCK_SIZE>().0.iter_mut().enumerate() {
+                let start = (top + r).min(height - 1) * width + left;
+                let row = &samples[start..][..len];
+                let values = if let Some(row) = row.first_chunk() {
+                    T::lanes(simd, row)
+                } else {
+                    let mut padded = [row[len - 1]; BLOCK_SIZE];
+                    padded[..len].copy_from_slice(row);
+                    T::lanes(simd, &padded)
+                };
+                different |= values ^ first;
+                let (lo, hi) = values.widen();
+                f32x16::float_from(lo.combine(hi).cast_signed()).store_array(dst);
+            }
+            different.simd_eq(0).all_true()
+        },
+    )
 }
 
 /// Block start coordinates along an axis of length `len`, stepping by
@@ -352,22 +382,26 @@ fn block_origins(len: usize) -> impl Iterator<Item = usize> {
 
 /// Use the transposed basis across each row and the original basis
 /// down each column. Each lane keeps the scalar order of products.
-fn transform_2d(
+fn transform_2d<S: Simd>(
+    simd: S,
     input: &[f32; BLOCK_AREA],
     output: &mut [f32; BLOCK_AREA],
     basis: &[[f32; BLOCK_SIZE]; BLOCK_SIZE],
     transposed: &[[f32; BLOCK_SIZE]; BLOCK_SIZE],
 ) {
-    crate::kernels::encode_simd!(simd => {
-        let columns = transposed.map(|row| f32x16::load_array(simd, row));
-        let mut scratch = [f32x16::splat(simd, 0.0); BLOCK_SIZE];
-        for (row, dst) in input.chunks_exact(BLOCK_SIZE).zip(&mut scratch) {
-            *dst = product(row, &columns);
-        }
-        for (row, dst) in basis.iter().zip(output.chunks_exact_mut(BLOCK_SIZE)) {
-            product(row, &scratch).store_slice(dst);
-        }
-    });
+    simd.vectorize(
+        #[inline(always)]
+        || {
+            let columns = transposed.map(|row| f32x16::load_array(simd, row));
+            let mut scratch = [f32x16::splat(simd, 0.0); BLOCK_SIZE];
+            for (row, dst) in input.chunks_exact(BLOCK_SIZE).zip(&mut scratch) {
+                *dst = product(row, &columns);
+            }
+            for (row, dst) in basis.iter().zip(output.chunks_exact_mut(BLOCK_SIZE)) {
+                product(row, &scratch).store_slice(dst);
+            }
+        },
+    );
 }
 
 #[expect(
@@ -402,7 +436,7 @@ mod tests {
             core::array::from_fn(|_| rng.below(2047) as f32 - 1023.0),
         ] {
             for (basis, transpose) in [(&t.fwd, &t.inv), (&t.inv, &t.fwd)] {
-                transform_2d(&input, &mut actual, basis, transpose);
+                crate::kernels::encode_simd!(simd => transform_2d(simd, &input, &mut actual, basis, transpose));
                 for (i, v) in actual.iter().enumerate() {
                     let (u, k) = (i / BLOCK_SIZE, i % BLOCK_SIZE);
                     let mut sum = 0.0f32;
@@ -422,8 +456,8 @@ mod tests {
         let input = core::array::from_fn(|i| ((i * 37 + 11) % 251) as f32);
         let mut freq = [0.0f32; BLOCK_AREA];
         let mut recon = [0.0f32; BLOCK_AREA];
-        transform_2d(&input, &mut freq, &tables.fwd, &tables.inv);
-        transform_2d(&freq, &mut recon, &tables.inv, &tables.fwd);
+        crate::kernels::encode_simd!(simd => transform_2d(simd, &input, &mut freq, &tables.fwd, &tables.inv));
+        crate::kernels::encode_simd!(simd => transform_2d(simd, &freq, &mut recon, &tables.inv, &tables.fwd));
         let in_energy: f32 = input.iter().map(|v| v * v).sum();
         let freq_energy: f32 = freq.iter().map(|v| v * v).sum();
         assert!(
