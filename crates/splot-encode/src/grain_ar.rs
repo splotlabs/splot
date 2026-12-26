@@ -539,6 +539,27 @@ fn template_deviations<T: ReconSample>(
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
 fn deviations<S: Simd, T: ReconSample>(simd: S, planes: &[Vec<T>; 3], mid: u16) -> [f64; 3] {
+    let mut template = [0.0; 3];
+    for (deviation, samples) in template
+        .iter_mut()
+        .zip(planes)
+        .filter(|(_, s)| !s.is_empty())
+    {
+        let energy = template_energy(simd, samples, mid) as f64;
+        *deviation = (energy / samples.len() as f64).sqrt() / f64::from(CALIBRATION_SCALING);
+    }
+    template
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn template_energy<S: Simd, T: ReconSample>(simd: S, samples: &[T], mid: u16) -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(token) = simd.level().as_avx512()
+        && let Some(bytes) = T::u8_slice(samples)
+    {
+        return byte_energy(token, bytes);
+    }
     let grey = u16x32::splat(simd, mid);
     let load = {
         #[inline(always)]
@@ -547,26 +568,45 @@ fn deviations<S: Simd, T: ReconSample>(simd: S, planes: &[Vec<T>; 3], mid: u16) 
             simd.pairwise_dot_product_i16x32(d, d).cast_unsigned()
         }
     };
-    let mut template = [0.0; 3];
-    for (deviation, samples) in template
-        .iter_mut()
-        .zip(planes)
-        .filter(|(_, s)| !s.is_empty())
-    {
-        debug_assert!(samples.len().is_multiple_of(64));
-        let mut even = u32x16::splat(simd, 0);
-        let mut odd = even;
-        for [a, b, c, d] in samples.as_chunks::<16>().0.as_chunks::<4>().0 {
-            even += load(a, b);
-            odd += load(c, d);
-        }
-        let (lo, hi) = (even + odd).split();
-        let (a, b) = (lo + hi).widen();
-        let energy = (a + b).reduce_sum() as f64;
-        *deviation = (energy / samples.len() as f64).sqrt() / f64::from(CALIBRATION_SCALING);
+    debug_assert!(samples.len().is_multiple_of(64));
+    let mut even = u32x16::splat(simd, 0);
+    let mut odd = even;
+    for [a, b, c, d] in samples.as_chunks::<16>().0.as_chunks::<4>().0 {
+        even += load(a, b);
+        odd += load(c, d);
     }
-    template
+    let (lo, hi) = (even + odd).split();
+    let (a, b) = (lo + hi).widen();
+    (a + b).reduce_sum()
 }
+
+#[cfg(target_arch = "x86_64")]
+fearless_simd::kernel!(
+    /// For bytes, d = x − 128 is the signed interpretation of x XOR 128.
+    /// Two unsigned-by-signed dot products give x*d − 128*d = d².
+    /// The largest plane sums to at most 65,536 × 128², which fits i32.
+    #[inline(always)]
+    fn byte_energy(simd: Avx512, samples: &[u8]) -> u64 {
+        use core::arch::x86_64::_mm512_dpbusd_epi32;
+        use fearless_simd::{SimdFrom as _, i32x16, u8x64};
+        debug_assert!(samples.len().is_multiple_of(256));
+        let mid = u8x64::splat(simd, 128);
+        let mut products = [i32x16::splat(simd, 0); 4];
+        let mut offsets = products;
+        for group in samples.as_chunks::<64>().0.as_chunks::<4>().0 {
+            for i in 0..4 {
+                let x = u8x64::load_array_ref(simd, &group[i]);
+                let d = (x ^ mid).into();
+                products[i] =
+                    i32x16::simd_from(simd, _mm512_dpbusd_epi32(products[i].into(), x.into(), d));
+                offsets[i] =
+                    i32x16::simd_from(simd, _mm512_dpbusd_epi32(offsets[i].into(), mid.into(), d));
+            }
+        }
+        let total = |[a, b, c, d]: [i32x16<_>; 4]| a + b + c + d;
+        (total(products) - total(offsets)).reduce_sum() as u64
+    }
+);
 
 /// The RMS block deviation per scaling unit of each plane of a calibration
 /// synthesis as the estimator measures it, whose plane fit removes a part of
