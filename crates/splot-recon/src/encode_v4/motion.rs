@@ -70,7 +70,7 @@ pub fn fast_bilinear_sad_v4(
 
 /// Byte SAD at nine or more horizontal offsets. Returns false without writing for
 /// shorter outputs, short planes or strides over 2²⁴. Each group selects reference
-/// dwords [0,1,1,2] and [1,2,2,3] for the two halves of each eight-byte row.
+/// dwords `[0,1,1,2]` and `[1,2,2,3]` for the two halves of each eight-byte row.
 #[cfg(target_arch = "x86_64")]
 #[inline]
 pub fn sad8x8_row_v4(
