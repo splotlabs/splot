@@ -318,7 +318,7 @@ pub(crate) fn code_tile_single_pass(tile: SinglePassTile<'_>) -> Result<CodedTil
         } else if let Some(rect) = rect.filter(|&(_, _, side)| camera && side <= 128) {
             FastLevels::Mask(
                 first_pass
-                    .get_or_insert_with(|| FirstPass::new(bit_depth, false))
+                    .get_or_insert_with(|| FirstPass::new(bit_depth))
                     .split_mask(writer.syntax_mut(), lambda, inputs.motion, rect, presets)
                     .map_err(coding("first partition pass"))?,
             )
@@ -611,7 +611,7 @@ fn pick_tried_leaf(
     Ok(best_rd.map_or(fallback, |(_, best_c)| best_c))
 }
 
-/// Picks the open-loop quadtree partition at `node` under `fast_partition >= 4`.
+/// Picks the open-loop partition at `node` under `fast_partition >= 4`.
 fn pick_fast_partition(
     syntax: &IntraTileSyntax,
     node: PartitionNode,
@@ -674,16 +674,21 @@ fn pick_fast_partition(
     };
 
     if w != h {
+        let origin = (node.col4() * 4, node.row4() * 4);
         let halves_long = if w > h {
             Partition::Vert
         } else {
             Partition::Horz
         };
-        if let Some((true, _)) = check_partition(halves_long)? {
-            return Ok(halves_long);
-        }
-        if let Some((true, _)) = check_partition(Partition::None)? {
-            return Ok(Partition::None);
+        let order = if levels.keeps_half(origin, (w, h)) {
+            [Partition::None, halves_long]
+        } else {
+            [halves_long, Partition::None]
+        };
+        for partition in order {
+            if let Some((true, _)) = check_partition(partition)? {
+                return Ok(partition);
+            }
         }
     } else {
         if let Some((true, _)) = check_partition(Partition::None)? {

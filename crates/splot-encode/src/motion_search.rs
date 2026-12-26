@@ -1036,6 +1036,15 @@ impl MotionSearch {
         self.mv_sad_strided(syntax, ref_frame, block, mv, step)
     }
 
+    /// The SAD of `block` at `vector`, when the search has the samples.
+    pub(crate) fn whole_sad(
+        &self,
+        vector: WholeVector,
+        block: (usize, usize, usize, usize),
+    ) -> Option<u64> {
+        by_depth!(&self.planes, planes => planes.whole_sad(vector, block, View::Search))
+    }
+
     /// The SAD of `block` at the zero vector of an unscaled reference 0.
     pub(crate) fn zero_sad(&self, block: (usize, usize, usize, usize)) -> Option<u64> {
         by_depth!(&self.planes, planes => planes.zero_sad(block))
