@@ -582,8 +582,8 @@ impl GopPlanner {
     }
 
     /// Makes the scene cut `display_index` a key frame, unless it is already
-    /// planned or it is less than `mini_gop_size` frames after the key frame
-    /// before it. Cuts come in display order.
+    /// planned or it is less than `mini_gop_size` frames, at most 16, after the
+    /// key frame before it. Cuts come in display order.
     pub(crate) fn force_key(&mut self, display_index: u64) {
         let last = self
             .cuts
@@ -592,7 +592,7 @@ impl GopPlanner {
             .map_or(self.key_display, |&cut| cut.max(self.key_display));
         let last = display_index.saturating_sub(last) / self.keyint * self.keyint + last;
         if display_index >= self.next_display
-            && display_index.saturating_sub(last) >= self.mini_gop_size
+            && display_index.saturating_sub(last) >= self.mini_gop_size.min(16)
             && !self.cuts.contains(&display_index)
         {
             self.cuts.push(display_index);

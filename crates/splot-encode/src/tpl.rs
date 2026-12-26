@@ -48,8 +48,8 @@ pub(crate) const LAYER_QINDEX_OFFSET: i32 = 2;
 /// The share of its importance decrease a frame keeps, in percent, by mini-
 /// GOP layer (key and base frames first); deeper layers keep the last.
 const LAYER_DECREASE_PERCENT: [i32; 4] = [100, 50, 25, 0];
-const PYRAMID_DECREASE_PERCENT: [i32; 6] = [100, 50, 25, 12, 6, 0];
-const PYRAMID_LAYER_STEP: i32 = 2;
+/// The qindex increase of a frame that no other frame references.
+const LEAF_QINDEX_OFFSET: i32 = 6;
 /// The smallest complexity a block adds: even a perfect prediction costs
 /// mode and vector bits.
 const MIN_BLOCK_COMPLEXITY: u32 = 128;
@@ -408,14 +408,11 @@ fn pyramid_qindex_offset(
             -decrease.min(max_dec)
         };
     }
-    let layer_offset =
-        i32::from(layer).min(2) * PYRAMID_LAYER_STEP + i32::from(layer.saturating_sub(2));
     if !is_ref {
-        return layer_offset;
+        return LEAF_QINDEX_OFFSET;
     }
-    let last = PYRAMID_DECREASE_PERCENT.len() - 1;
-    let percent = PYRAMID_DECREASE_PERCENT[usize::from(layer).min(last)];
-    -(decrease * percent / 100).min(max_dec) + layer_offset
+    let depth = i32::from(mini_gop_max_layer.max(1));
+    -(decrease * (depth - i32::from(layer)) / depth).min(max_dec)
 }
 
 /// A reference's plan slot, `None` outside the window, and the motion to it.
