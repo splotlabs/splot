@@ -47,7 +47,7 @@ pub(super) fn predict<T: ReconSample>(
     let block = block.with_source(source);
     if block.horizontal.is_none() && block.vertical.is_none() {
         return match sink {
-            Sink::PutWide { output, stride, .. } => block::copy(&block, output, *stride),
+            Sink::PutWide { output, stride, .. } => block::copy(backend, &block, output, *stride),
             _ => false,
         };
     }
