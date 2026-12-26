@@ -41,11 +41,13 @@ pub(crate) const BLOCK: usize = 8;
 /// frame sum to at least this many thousandths of their intra costs (its
 /// ratio) ...
 const SCENE_CUT_RATIO: u64 = 700;
-/// ... and the rest, which the prediction saves, is below the lowest one of
-/// the last [`CUT_HISTORY`] frames over this. Noise, which predicts badly in
-/// every frame, then makes no cuts, and nor does a new frame after repeats.
+/// ... and the rest, which the prediction saves, is below the one of a noisy
+/// scene over this: see [`Lookahead::noise_ratio`].
 const SCENE_CUT_SAVING_DIVISOR: u64 = 3;
-const CUT_HISTORY: usize = 8;
+/// Frames that show the noise of a scene.
+const CUT_HISTORY: usize = 16;
+/// A frame with a lower ratio repeats the frame before it.
+const REPEAT_RATIO: u64 = 100;
 /// The ratio that makes the first frame of the fast analysis a cut.
 const FIRST_CUT_RATIO: u64 = 920;
 /// Mean intra SATD per block below which a frame is too flat to be a cut.
@@ -106,9 +108,10 @@ pub(crate) struct Lookahead {
     /// The open-loop motion of each searched pair whose current frame is not
     /// coded yet, kept for the frame coder when it reads it.
     fields: Option<OpenLoopMotion>,
-    /// The scene-cut ratios of the last frames pushed, the newest last. The
-    /// one of a cut is 1000, so that no other cut follows it at once.
+    /// The scene-cut ratios of the last frames pushed, the newest last.
     ratios: [u64; CUT_HISTORY],
+    /// Whether the last frame pushed is a cut: no other cut follows it at once.
+    after_cut: bool,
     /// The last frame pushed when it is a scene cut that can still be a
     /// flash, and the ratio of the frame before it.
     pub(crate) last_cut: Option<(u64, u64)>,
@@ -147,6 +150,7 @@ impl Lookahead {
                     .any(|(&floor, &window)| floor > 0 && window != u8::MAX))
             .then(OpenLoopMotion::new),
             ratios: [0; CUT_HISTORY],
+            after_cut: false,
             last_cut: None,
             cancel: crate::cancel::CancelToken::default(),
         }
@@ -187,7 +191,7 @@ impl Lookahead {
         });
         let previous = display_index.checked_sub(1)?;
         let jumps = |ratio: u64, before: u64| {
-            ratio >= SCENE_CUT_RATIO && (1000 - ratio) * SCENE_CUT_SAVING_DIVISOR < 1000 - before
+            ratio >= SCENE_CUT_RATIO && before + (1000 - ratio) * SCENE_CUT_SAVING_DIVISOR < 1000
         };
         let last_cut = self.last_cut.take();
         let (intra_sum, ratio) = self.cut_ratio((display_index, previous))?;
@@ -197,20 +201,31 @@ impl Lookahead {
             && !jumps(across, before)
         {
             self.ratios[CUT_HISTORY - 1] = across;
+            self.after_cut = false;
             return Some(Jump::Flash(cut));
         }
-        let before = self.ratios.into_iter().max()?;
+        let before = self.noise_ratio();
         let cut = intra_sum >= MIN_CUT_INTRA_PER_BLOCK * (self.cols * self.rows) as u64
             && if self.fast_analysis && !self.has_prev_ratio {
                 !self.is_screen && ratio >= FIRST_CUT_RATIO
             } else {
-                jumps(ratio, before)
+                jumps(ratio, before) && !self.after_cut
             };
         self.last_cut = cut.then_some((display_index, before));
         self.ratios.rotate_left(1);
-        self.ratios[CUT_HISTORY - 1] = if cut { 1000 } else { ratio };
+        self.ratios[CUT_HISTORY - 1] = ratio;
+        self.after_cut = cut;
         self.has_prev_ratio = true;
         cut.then_some(Jump::Cut(display_index))
+    }
+
+    /// The highest ratio that two new frames in a row reach in the history. One
+    /// frame that predicts badly is a cut, two are noise; repeats, which say
+    /// nothing about noise, do not count.
+    fn noise_ratio(&self) -> u64 {
+        let new = self.ratios.iter().filter(|&&ratio| ratio >= REPEAT_RATIO);
+        let pairs = new.clone().zip(new.skip(1));
+        pairs.map(|(a, b)| *a.min(b)).max().unwrap_or(0)
     }
 
     /// The intra cost of frame `pair.0`, and the share of it in thousandths that
@@ -682,30 +697,35 @@ pub(crate) mod tests {
     }
 
     /// The new frames of a noisy scene predict badly, also after repeats that
-    /// predict perfectly: only the change of the scene is a cut. Frame 1 has no
-    /// history yet.
+    /// predict perfectly: only a change of the scene is a cut. A cut hides no
+    /// later one, because the planner can refuse it a key frame. Sources of one
+    /// scene differ in their noise; frames 1 to 3 show how strong it is.
     #[test]
     fn repeated_frames_of_a_noisy_scene_make_no_cuts() {
         let config = Config::new(128, 128);
-        for preset in [4, 10] {
-            let preset = crate::Preset::new(preset).unwrap();
-            let mut lookahead = Lookahead::new(&config, preset.params(), None);
-            let sources = [0, 1, 1, 2, 3, 3, 3, 4, 5, 5, 6, 107, 107, 108, 109];
-            let mut cuts = Vec::new();
-            for (pts, source) in (0..).zip(sources) {
-                let mut state = source + 1;
-                let noisy = frame(&config, pts, 0, source / 100).samples().map(|plane| {
-                    let add = |sample| {
-                        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                        sample + (state >> 26) as u16
-                    };
-                    plane.into_iter().map(add).collect()
-                });
-                let noisy = SourceFrame::new(&config, pts, noisy).unwrap();
-                let jump = lookahead.push(&noisy, pts);
-                cuts.extend(jump.filter(|_| pts > 1));
+        let noisy = [0, 1, 1, 2, 3, 3, 3, 4, 5, 5, 6, 107, 107, 108, 109];
+        let still = [0, 0, 0, 0, 100, 100, 100, 100, 100, 100, 100, 200, 200];
+        for (sources, noise, expected) in [(&noisy[..], 63, &[11][..]), (&still, 0, &[4, 11])] {
+            for preset in [4, 10] {
+                let preset = crate::Preset::new(preset).unwrap();
+                let mut lookahead = Lookahead::new(&config, preset.params(), None);
+                let mut cuts = Vec::new();
+                for (pts, &source) in (0..).zip(sources) {
+                    let mut state = source + 1;
+                    let samples = frame(&config, pts, 0, source / 100).samples();
+                    let samples = samples.map(|plane| {
+                        let add = |sample| {
+                            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                            sample + ((state >> 26) & noise) as u16
+                        };
+                        plane.into_iter().map(add).collect()
+                    });
+                    let source = SourceFrame::new(&config, pts, samples).unwrap();
+                    cuts.extend(lookahead.push(&source, pts).filter(|_| pts > 3));
+                }
+                let expected = expected.iter().map(|&at| Jump::Cut(at));
+                assert!(cuts.iter().copied().eq(expected), "{preset:?}: {cuts:?}");
             }
-            assert_eq!(cuts, [Jump::Cut(11)], "{preset:?}");
         }
     }
 
