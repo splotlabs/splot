@@ -170,7 +170,8 @@ impl SourceResidualCoder<'_> {
             return Ok(None);
         }
         let mut key = DefaultHasher::new();
-        (tx.x, tx.y, tx.tx_size, self.qindex).hash(&mut key);
+        (tx.x, tx.y, tx.tx_size).hash(&mut key);
+        (self.qindex, self.lambda.sse_per_bit_q16()).hash(&mut key);
         (syntax.leaf_is_inter(), self.trial).hash(&mut key);
         (plan.keep, plan.ist_sets).hash(&mut key);
         plan.offered.iter().for_each(|&t| key.write_u8(t as u8));

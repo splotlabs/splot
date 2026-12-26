@@ -702,34 +702,24 @@ impl IntraFrameCoder {
         })
     }
 
+    /// The importance of the blocks of `plan`, unless `src` has another size
+    /// than the lookahead frames.
+    fn importance(&self, plan: &GopFrame, src: &SourceFrame) -> Option<tpl::FrameImportance<'_>> {
+        let max_size = (self.params.width, self.params.height);
+        crate::resize::frame_size_override(src, max_size)
+            .is_none()
+            .then(|| self.window.importance.frame(plan.display_index))?
+    }
+
     /// The `(qindex offset, lambda log2 Q8)` of each superblock of `plan`
     fn superblock_quant(&self, plan: &GopFrame, src: &SourceFrame, qindex: u16) -> Vec<(i16, i16)> {
-        let resized =
-            crate::resize::frame_size_override(src, (self.params.width, self.params.height))
-                .is_some();
-        let importance = (!resized)
-            .then(|| self.window.importance.frames.get(&plan.display_index))
-            .flatten();
-        if importance.is_none() && self.preset.ssim_aq == 0 {
-            return Vec::new();
-        }
         let grid = self.superblock_grid(plan, src);
-        let (blocks, strength) = (self.window.importance.grid, self.window.importance.strength);
-        let mut quant = importance.map_or_else(
-            || vec![(0, 0); grid.0 * grid.1],
-            |logs| tpl::superblock_quant(logs, blocks, grid, strength),
-        );
-        if self.preset.ssim_aq > 0 {
-            let boost = tpl::ssim_lambda_log2(src, grid, self.preset.ssim_aq, Some(qindex));
-            for (sb_quant, lambda_log2) in quant.iter_mut().zip(boost) {
-                *sb_quant = tpl::quant_of(i32::from(sb_quant.1) + lambda_log2);
-            }
-        }
-        if tpl::snap_delta_q_grid(&mut quant, self.preset.delta_q_res) {
-            quant
-        } else {
-            Vec::new()
-        }
+        tpl::superblock_quant(
+            self.importance(plan, src),
+            (src, qindex),
+            grid,
+            &self.preset,
+        )
     }
 
     /// The `(columns, rows, luma side)` of the superblocks of `plan` at `source`'s size.
@@ -1091,6 +1081,7 @@ impl IntraFrameCoder {
             }),
         };
         let wavefront = self.preset.wavefront && !single_pass && bru_params.is_none();
+        let importance = self.importance(plan, source);
         let search = |writer: &mut KeyFrameTileWriter, coder: &mut SourceResidualCoder| {
             self.cancel.check()?;
             let root = writer.next_superblock_root().ok_or(Error::Unsupported {
@@ -1108,6 +1099,7 @@ impl IntraFrameCoder {
             let (lambda, target, block_qindex) = crate::fast_md::resolve_superblock_quant(
                 writer.syntax_mut(),
                 coder,
+                (root, sb),
                 &self.preset,
                 tools.0.segmentation.as_ref(),
                 sb_quant.get(index).copied(),
@@ -1160,6 +1152,7 @@ impl IntraFrameCoder {
         let new_coder = || {
             let mut coder =
                 SourceResidualCoder::new(padded.subsampling(), qindex, bit_depth, preset, lambda);
+            coder.importance = importance.map(|f| tpl::SuperblockImportance::new(f, lambda));
             coder.intrabc = bv_search;
             coder.context = context;
             coder.opfl_refine_type = tools.2.5;
@@ -1551,6 +1544,8 @@ pub(crate) struct SourceResidualCoder<'a> {
     pub(crate) bit_depth: BitDepth,
     preset: &'a PresetParams,
     pub(crate) lambda: Lambda,
+    /// The importance of the blocks of the superblock, in a frame that has it.
+    pub(crate) importance: Option<tpl::SuperblockImportance<'a>>,
     /// A deadzone candidate trial, used when `full_trials` is 0 or to rank
     /// (MDS1): quantize with the deadzone and code `DCT_DCT`.
     pub(crate) candidate: bool,
@@ -1617,6 +1612,7 @@ impl<'a> SourceResidualCoder<'a> {
             bit_depth,
             preset,
             lambda,
+            importance: None,
             candidate: false,
             trial: false,
             scalar: false,
@@ -1664,6 +1660,14 @@ thread_local! {
 }
 
 impl ResidualCoder for SourceResidualCoder<'_> {
+    fn start_leaf(&mut self, leaf: &LeafBlock) -> core::result::Result<(), TileWriterError> {
+        if let Some(importance) = &self.importance {
+            let lambda = importance.leaf_lambda(crate::mode_decision::leaf_rect(leaf)?);
+            self.set_quantizer(self.qindex, lambda);
+        }
+        Ok(())
+    }
+
     fn prefers_dct_only(&self) -> bool {
         self.fast_zero_cache
             .prefers_dct_only(self.lossless, (self.preset, self.context))
