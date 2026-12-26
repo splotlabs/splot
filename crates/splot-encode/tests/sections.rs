@@ -117,7 +117,7 @@ type Case<'a> = (
 
 /// Runs `check` with one thread as the baseline and then with background work.
 fn with_background(config: &mut Config, check: impl Fn(&Config, &str)) {
-    for (threads, sections) in [(3, 1), (3, 2), (3, 9)] {
+    for (threads, sections) in [(4, 1), (3, 2), (3, 9)] {
         config.threads = ThreadCount::from(threads);
         config.sections = NonZeroU32::new(sections).unwrap();
         check(config, &format!("{threads} threads, {sections} sections"));
@@ -183,7 +183,7 @@ fn a_waiting_key_frame_empties_the_slots() {
     };
     let expected = encode(1);
     assert_eq!(expected.len(), 300);
-    assert!(encode(3) == expected, "3 threads");
+    assert!(encode(4) == expected, "4 threads");
 }
 
 /// The capture starts while frames wait in sections or code.
@@ -204,7 +204,7 @@ fn a_decision_trace_continues_in_order() {
 fn a_cancelled_or_dropped_encoder_stops_its_threads() {
     for (cancelled, sections) in [(true, 9), (false, 9), (true, 1), (false, 1)] {
         let mut config = config(0, &SHORT);
-        config.threads = ThreadCount::from(3);
+        config.threads = ThreadCount::from(4);
         config.sections = NonZeroU32::new(sections).unwrap();
         let mut encoder = Encoder::new(config.clone()).unwrap();
         let cancel: CancelToken = encoder.cancel_token();

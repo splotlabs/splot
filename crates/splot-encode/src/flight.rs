@@ -13,7 +13,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
-use splot_parallel::{AbortOnUnwind, Background, WorkerPool};
+use splot_parallel::{AbortOnUnwind, Background, ThreadCount, WorkerPool};
 
 use super::sections::PlannedWave;
 use super::{CodedFrame, Encoder, FrameCoder, MiniGop, frame_stats};
@@ -30,16 +30,26 @@ use crate::stats::FrameStats;
 /// The most mini-GOPs on the line when the encoder plans the next ones.
 const MINI_GOPS: usize = 2;
 
+/// The fewest threads with which background frames save time: one of them does
+/// not start frames, see [`WorkerPool::with_background`].
+const MIN_THREADS: usize = 4;
+
 /// Whether the frames of `config` code in the background: where they need only
 /// their plan, their source and their references, and [`Config::sections`] does
 /// not have its own way to do it.
 pub(super) fn flies(config: &Config, params: &PresetParams, custom_rate_control: bool) -> bool {
     super::overlaps(config, params, custom_rate_control)
-        && config.threads.resolve().get() > 1
+        && config.threads.resolve().get() >= MIN_THREADS
         && super::sections::limit(config, params, custom_rate_control) == 1
         && config.resize_schedule.is_empty()
         && !config.film_grain_enabled()
         && !config.bru
+}
+
+/// The threads that code frames in the background: one less than the threads of
+/// `config`, because the pool has one more.
+pub(super) fn threads(config: &Config) -> ThreadCount {
+    ThreadCount::from(config.threads.resolve().get() - 1)
 }
 
 const fn missing() -> Error {

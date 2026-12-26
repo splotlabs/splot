@@ -4,7 +4,7 @@
 //! The push/pull [`Encoder`]: frames go in with [`Encoder::send_frame`], and
 //! [`Encoder::receive_packet`] returns one temporal unit per frame, in coding
 //! order, which outputs the frames in send order. A call codes only as far as
-//! its packet needs, but with more than one thread the frames of the mini-GOPs
+//! its packet needs, but with four or more threads the frames of the mini-GOPs
 //! that it plans code on until the next calls. [`Encoder::progress`] reports how
 //! far the encoder has come.
 
@@ -1844,9 +1844,9 @@ fn row_setups(
         .iter()
         .any(|params| flight::flies(config, params, custom_rate_control));
     let background = if parallel {
-        Some(sections.background())
+        Some((config.threads, sections.background()))
     } else {
-        flies.then(|| flight.background())
+        flies.then(|| (flight::threads(config), flight.background()))
     };
     let pool = crate::intra_frame::worker_pool(config, background)?;
     let setup = |params: &PresetParams| {
