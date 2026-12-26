@@ -15,6 +15,7 @@ use fearless_simd::{
     SimdSplit as _, SimdWiden as _, i16x8, i16x16, i32x4, i32x8, u8x16, u8x32, u16x8, u16x16,
     u32x4, u32x8, u64x4,
 };
+use splot_core::simd::SimdBackend;
 use splot_recon::ReconSample;
 
 use super::motion::load8;
@@ -351,6 +352,21 @@ pub(super) fn group_sads<S: Simd>(simd: S, a: u8x32<S>, b: u8x32<S>) -> u16x16<S
         let sums: u8x32<S> = sad_epu8(t, a.into(), b.into()).simd_into(simd);
         return sums.bitcast();
     }
+    #[cfg(target_arch = "x86_64")]
+    if let Some(t) = simd.level().as_sse2() {
+        use core::arch::x86_64::{__m128i, _mm_sad_epu8};
+        fearless_simd::kernel!(
+            #[inline]
+            fn sad_epu8(_t: Sse2, a: __m128i, b: __m128i) -> __m128i {
+                _mm_sad_epu8(a, b)
+            }
+        );
+        let (a0, a1) = a.split();
+        let (b0, b1) = b.split();
+        let lo: u8x16<S> = sad_epu8(t, a0.into(), b0.into()).simd_into(simd);
+        let hi: u8x16<S> = sad_epu8(t, a1.into(), b1.into()).simd_into(simd);
+        return lo.combine(hi).bitcast();
+    }
     simd.pairwise_widening_add_u8x32(a.max(b) - a.min(b))
 }
 
@@ -366,18 +382,28 @@ pub(super) fn byte_sad<S: Simd>(simd: S, pairs: &[[u8x32<S>; 2]]) -> u32x8<S> {
     pair_groups(simd, sums)
 }
 
-/// Adds the lanes of each pair in a sum of [`group_sads`]. On AVX2 the first
+/// Adds the lanes of each pair in a sum of [`group_sads`]. On x86-64 the first
 /// lane of a group already holds its complete sum.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
 pub(super) fn pair_groups<S: Simd>(simd: S, sums: u16x16<S>) -> u32x8<S> {
     #[cfg(target_arch = "x86_64")]
-    if simd.level().as_avx2().is_some() {
+    if simd.level().as_sse2().is_some() {
         return sums.bitcast();
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = simd;
     sums.pairwise_widening_add()
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn abs_diff_u16<S: Simd>(a: u16x16<S>, b: u16x16<S>) -> u16x16<S> {
+    if cfg!(target_arch = "aarch64") {
+        a.max(b) - a.min(b)
+    } else {
+        (a - b).cast_signed().unsigned_abs()
+    }
 }
 
 /// Lanes that add up to the sum of the absolute differences of `a` and `b`,
@@ -393,19 +419,205 @@ pub(super) fn sample_sad<S: Simd>(a: u16x16<S>, b: u16x16<S>) -> u32x8<S> {
     diff.pairwise_widening_add().cast_unsigned()
 }
 
-/// Sum and sum of squares of an 8x8 block.
-#[inline]
-pub(crate) fn moments8x8<T: ReconSample>(block: &[T], stride: usize) -> (u64, u64) {
+const GAIN_SHIFT: u32 = 12;
+
+/// The high half of (sample << 5) * gain is the Q12 product with one
+/// rounding bit. At gain 65536, using 65535 subtracts at most 1023 before
+/// rounding, less than half a unit from an exact integer.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn brighter<S: Simd, T: ReconSample>(simd: S, v: u16x16<S>, gain: u32) -> u16x16<S> {
+    let peak = u16x16::splat(simd, T::MAX_VALUE.min(1023));
+    let gain = u16x16::splat(simd, u16::try_from(gain).unwrap_or(u16::MAX));
+    let (a, b) = (v << 5).widening_mul(gain);
+    let high = (a >> 16).relaxed_narrow(b >> 16);
+    ((high + 1) >> 1).min(peak)
+}
+
+/// Q12 gain that reduces the measured SAD by more than a tenth.
+pub(crate) fn match_gain<'a, T: ReconSample>(
+    rows: impl Iterator<Item = (&'a [T], &'a [T])> + Clone,
+) -> Option<u32> {
     super::encode_simd!(simd => {
-        let mut sum = i32x8::splat(simd, 0);
-        let mut squares = i32x8::splat(simd, 0);
-        for y in (0..8).step_by(2) {
-            let v = load8x2(simd, &block[y * stride..], stride).cast_signed();
-            sum += v.pairwise_widening_add();
-            squares += products(v, v);
+        let mut totals = [0u64; 3];
+        for (src, pred) in rows.clone() {
+            let mut sums = [u32x8::splat(simd, 0); 3];
+            row_packs(simd, src, pred, #[inline(always)] |a, b| {
+                sums[0] += a.pairwise_widening_add();
+                sums[1] += b.pairwise_widening_add();
+                sums[2] += sample_sad(a, b);
+            });
+            for (total, sum) in totals.iter_mut().zip(sums) {
+                *total += u64::from(sum.reduce_sum());
+            }
         }
-        (sum.reduce_sum() as u64, squares.reduce_sum() as u64)
+        let [source, reference, plain] = totals;
+        let gain = ((source << GAIN_SHIFT) / reference.max(1)).min(16 << GAIN_SHIFT) as u32;
+        (10 * scaled_sad_with(simd, rows, gain) < 9 * plain).then_some(gain)
     })
+}
+
+pub(crate) fn scaled_sad<'a, T: ReconSample>(
+    rows: impl Iterator<Item = (&'a [T], &'a [T])>,
+    gain: u32,
+) -> u64 {
+    super::encode_simd!(simd => scaled_sad_with(simd, rows, gain))
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn scaled_sad_with<'a, S: Simd, T: ReconSample>(
+    simd: S,
+    rows: impl Iterator<Item = (&'a [T], &'a [T])>,
+    gain: u32,
+) -> u64 {
+    let mut total = 0;
+    for (src, pred) in rows {
+        let mut sum = u32x8::splat(simd, 0);
+        row_packs(
+            simd,
+            src,
+            pred,
+            #[inline(always)]
+            |a, b| {
+                sum += sample_sad(a, brighter::<_, T>(simd, b, gain));
+            },
+        );
+        total += u64::from(sum.reduce_sum());
+    }
+    total
+}
+
+pub(crate) fn scale_samples<T: ReconSample>(src: &[T], dst: &mut [T], gain: u32) {
+    super::encode_simd!(simd => {
+        for (a, b) in src.as_chunks().0.iter().zip(dst.as_chunks_mut().0) {
+            super::motion::store16(brighter::<_, T>(simd, T::lanes(simd, a), gain), b);
+        }
+        if !src.len().is_multiple_of(16) {
+            let mut buf = [T::default(); 16];
+            super::motion::store16(brighter::<_, T>(simd, load_last16(simd, src), gain), &mut buf);
+            super::store_last(dst, &buf);
+        }
+    });
+}
+
+/// Sum and sum of squares of an 8x8 block.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(crate) fn moments8x8<S: Simd, T: ReconSample>(
+    simd: S,
+    block: &[T],
+    stride: usize,
+) -> (u64, u64) {
+    let mut sum = i32x8::splat(simd, 0);
+    let mut squares = i32x8::splat(simd, 0);
+    for y in (0..8).step_by(2) {
+        let v = load8x2(simd, &block[y * stride..], stride).cast_signed();
+        sum += v.pairwise_widening_add();
+        squares += products(v, v);
+    }
+    (sum.reduce_sum() as u64, squares.reduce_sum() as u64)
+}
+
+/// Variances of the row and column sums, scaled by the squared line counts.
+/// Each sum of up to 64 ten-bit samples fits in a word and its square in a double word.
+pub(crate) fn line_variances<T: ReconSample>(
+    backend: SimdBackend,
+    block: &[T],
+    stride: usize,
+    (w, h): (usize, usize),
+) -> [u64; 2] {
+    super::encode_simd!(Some(backend), simd => {
+        let lines = {
+            #[inline(always)]
+            |w: usize| {
+                let zero = u16x16::splat(simd, 0);
+                let mut cols = [zero; 4];
+                let (mut total, mut rows) = (0u64, 0u64);
+                for row in block.chunks(stride).take(h) {
+                    let (full, tail) = row[..w].as_chunks::<16>();
+                    let mut sum = zero;
+                    for (col, group) in cols.iter_mut().zip(full) {
+                        let v = T::lanes(simd, group);
+                        *col += v;
+                        sum += v;
+                    }
+                    if !tail.is_empty() {
+                        let v = load_last16(simd, tail);
+                        cols[full.len()] += v;
+                        sum += v;
+                    }
+                    let s = u64::from(sum.reduce_sum());
+                    total += s;
+                    rows += s * s;
+                }
+                let mut squares = 0;
+                for &col in &cols[..w.div_ceil(16)] {
+                    let (lo, hi) = col.widening_mul(col);
+                    squares += sum_pairs(lo) + sum_pairs(hi);
+                }
+                let square = total * total;
+                [h as u64 * rows - square, w as u64 * squares - square]
+            }
+        };
+        match w {
+            8 => lines(8),
+            16 => lines(16),
+            32 => lines(32),
+            64 => lines(64),
+            _ => lines(w),
+        }
+    })
+}
+
+/// Widen each palette row into the reusable sample buffer.
+pub(crate) fn luma_values<T: ReconSample>(
+    backend: SimdBackend,
+    block: &[T],
+    stride: usize,
+    (w, h): (usize, usize),
+    out: &mut Vec<u16>,
+) {
+    out.clear();
+    out.reserve(w * h);
+    super::encode_simd!(Some(backend), simd => {
+        let mut copy = {
+            #[inline(always)]
+            |width: usize| {
+                for row in block.chunks(stride).take(h) {
+                    let row = &row[..width];
+                    if let Some(words) = T::u16_slice(row) {
+                        out.extend_from_slice(words);
+                    } else {
+                        let (full, tail) = row.as_chunks::<16>();
+                        for group in full {
+                            out.extend_from_slice(T::lanes(simd, group).as_array());
+                        }
+                        if !tail.is_empty() {
+                            let last = load_last16(simd, tail);
+                            out.extend_from_slice(&last.as_array()[16 - tail.len()..]);
+                        }
+                    }
+                }
+            }
+        };
+        match w {
+            4 if h.is_multiple_of(4) => {
+                for row in block.chunks(4 * stride).take(h / 4) {
+                    out.extend_from_slice(load4x4(simd, rows4x4(row, stride)).as_array());
+                }
+            }
+            8 if h.is_multiple_of(2) => {
+                for row in block.chunks(2 * stride).take(h / 2) {
+                    out.extend_from_slice(load8x2(simd, row, stride).as_array());
+                }
+            }
+            16 => copy(16),
+            32 => copy(32),
+            64 => copy(64),
+            _ => copy(w),
+        }
+    });
 }
 
 /// Lanes that add up to the sum of the products of `a` and `b`. Each lane holds
@@ -437,15 +649,109 @@ pub(super) const SSE_BATCH: usize = 32_768;
 
 /// [`sse_row_scalar`] in 16 lanes.
 pub(super) fn sse_row_simd<T: ReconSample>(a: &[T], b: &[T]) -> u64 {
-    let len = a.len().min(b.len());
-    let batches = a[..len].chunks(SSE_BATCH).zip(b[..len].chunks(SSE_BATCH));
-    super::encode_simd!(simd => batches
-        .map(|(a, b)| {
-            let mut acc = u32x8::splat(simd, 0);
-            row_packs(simd, a, b, #[inline(always)] |a, b| acc += square_pairs(a, b));
-            sum_pairs(acc)
-        })
-        .sum())
+    sse_rows(crate::simd_backend(), core::iter::once((a, b)))
+}
+
+pub(crate) fn sse_rows<'a, T: ReconSample>(
+    backend: Option<SimdBackend>,
+    rows: impl Iterator<Item = (&'a [T], &'a [T])>,
+) -> u64 {
+    super::encode_simd!(backend, simd => error_moments::<_, _, false>(simd, rows).1)
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn error_moments<'a, S: Simd, T: ReconSample, const DC: bool>(
+    simd: S,
+    rows: impl Iterator<Item = (&'a [T], &'a [T])>,
+) -> (i64, u64) {
+    let mut total = u64x4::splat(simd, 0);
+    let mut delta = fearless_simd::i64x4::splat(simd, 0);
+    for (a, b) in rows {
+        let len = a.len().min(b.len());
+        for (a, b) in a[..len].chunks(SSE_BATCH).zip(b[..len].chunks(SSE_BATCH)) {
+            let mut sq = u32x8::splat(simd, 0);
+            let mut sum = i32x8::splat(simd, 0);
+            row_packs(
+                simd,
+                a,
+                b,
+                #[inline(always)]
+                |a, b| {
+                    sq += square_pairs(a, b);
+                    if DC {
+                        sum += (a - b).cast_signed().pairwise_widening_add();
+                    }
+                },
+            );
+            let (lo, hi) = sq.widen();
+            total += lo + hi;
+            if DC {
+                let (lo, hi) = sum.widen();
+                delta += lo + hi;
+            }
+        }
+    }
+    (delta.reduce_sum(), total.reduce_sum())
+}
+
+pub(crate) fn copy_moments<T: ReconSample>(
+    backend: Option<SimdBackend>,
+    a: &[T],
+    b: &[T],
+    stride: usize,
+    (width, height): (usize, usize),
+) -> (i64, u64) {
+    super::encode_simd!(backend, simd => {
+        if width * height <= SSE_BATCH && (width..=1 << 24).contains(&stride)
+            && let Ok(dims) = BlockDims::new(width, height)
+        {
+            let mut sum = i32x8::splat(simd, 0);
+            let mut sq = u32x8::splat(simd, 0);
+            packs(simd, (a, stride), (b, stride), dims, #[inline(always)] |pairs| {
+                for &[a, b] in pairs {
+                    sum += (a - b).cast_signed().pairwise_widening_add();
+                    sq += square_pairs(a, b);
+                }
+            });
+            (i64::from(sum.reduce_sum()), sum_pairs(sq))
+        } else {
+            let rows = (0..height).map(#[inline(always)] |y| {
+                let at = y * stride;
+                (&a[at..at + width], &b[at..at + width])
+            });
+            error_moments::<_, _, true>(simd, rows)
+        }
+    })
+}
+
+/// Each lane sums at most 2,048 differences capped at 16 before widening.
+pub(crate) fn luma_contrast<T: ReconSample>(luma: &[T], width: usize) -> (u64, u64) {
+    let least = (luma.len() / 256) as u64;
+    let total = super::encode_simd!(simd => {
+        let mut total = u64x4::splat(simd, 0);
+        let mut add = {
+            #[inline(always)]
+            |a: &[T], b: &[T]| {
+                for (a, b) in a.chunks(SSE_BATCH).zip(b.chunks(SSE_BATCH)) {
+                    let mut sums = u16x16::splat(simd, 0);
+                    row_packs(simd, a, b, #[inline(always)] |a, b| {
+                        let diff = abs_diff_u16(a, b);
+                        let diff = if T::MAX_VALUE == 255 { diff } else { diff >> 2 };
+                        sums += diff.min(16);
+                    });
+                    let (lo, hi) = sums.pairwise_widening_add().widen();
+                    total += lo + hi;
+                }
+            }
+        };
+        for row in luma.chunks_exact(width) {
+            add(&row[..width - 1], &row[1..]);
+        }
+        add(&luma[..luma.len() - width], &luma[width..]);
+        total.reduce_sum()
+    });
+    (least + total, least)
 }
 
 /// The sum and the maximum of the absolute differences of two rows of one
@@ -464,10 +770,9 @@ pub(crate) fn abs_diff_row<T: ReconSample>(a: &[T], b: &[T]) -> (u32, u16) {
 
 #[cfg(test)]
 pub(super) fn sse_scalar<T: ReconSample>(
-    src: &[T],
-    src_stride: usize,
-    pred: &[T],
-    pred_stride: usize,
+    _: Option<SimdBackend>,
+    (src, src_stride): (&[T], usize),
+    (pred, pred_stride): (&[T], usize),
     dims: BlockDims,
 ) -> u64 {
     row_pairs(src, src_stride, pred, pred_stride, dims)
@@ -476,51 +781,79 @@ pub(super) fn sse_scalar<T: ReconSample>(
 }
 
 pub(super) fn sse_simd<T: ReconSample>(
-    src: &[T],
-    src_stride: usize,
-    pred: &[T],
-    pred_stride: usize,
+    backend: Option<SimdBackend>,
+    (src, src_stride): (&[T], usize),
+    (pred, pred_stride): (&[T], usize),
     dims: BlockDims,
 ) -> u64 {
     if dims.width() * dims.height() > SSE_BATCH {
         let height = dims.height() / 2;
         let half = |y: usize| {
             let (a, b) = (&src[y * src_stride..], &pred[y * pred_stride..]);
-            sse_simd(a, src_stride, b, pred_stride, BlockDims { height, ..dims })
+            sse_simd(
+                backend,
+                (a, src_stride),
+                (b, pred_stride),
+                BlockDims { height, ..dims },
+            )
         };
         return half(0) + half(height);
     }
-    super::encode_simd!(simd => {
-        let mut sums = [u32x8::splat(simd, 0); 2];
-        if cfg!(target_arch = "aarch64")
-            && dims.width() >= 8
-            && let (Some(src), Some(pred)) = (T::u8_slice(src), T::u8_slice(pred))
-        {
-            byte_packs(simd, (src, src_stride), (pred, pred_stride), dims, #[inline(always)] |pairs| {
+    super::encode_simd!(backend, simd => sse_block(simd, (src, src_stride), (pred, pred_stride), dims))
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(crate) fn sse_block<S: Simd, T: ReconSample>(
+    simd: S,
+    (src, src_stride): (&[T], usize),
+    (pred, pred_stride): (&[T], usize),
+    dims: BlockDims,
+) -> u64 {
+    debug_assert!(dims.width() * dims.height() <= SSE_BATCH);
+    let mut sums = [u32x8::splat(simd, 0); 2];
+    if cfg!(target_arch = "aarch64")
+        && dims.width() >= 8
+        && let (Some(src), Some(pred)) = (T::u8_slice(src), T::u8_slice(pred))
+    {
+        byte_packs(
+            simd,
+            (src, src_stride),
+            (pred, pred_stride),
+            dims,
+            #[inline(always)]
+            |pairs| {
                 for (sum, &[a, b]) in sums.iter_mut().zip(pairs) {
                     let diff = a.max(b) - a.min(b);
                     let (lo, hi) = diff.widening_mul(diff);
                     *sum += lo.pairwise_widening_add() + hi.pairwise_widening_add();
                 }
-            });
-        } else {
-            packs(simd, (src, src_stride), (pred, pred_stride), dims, #[inline(always)] |pairs| {
+            },
+        );
+    } else {
+        packs(
+            simd,
+            (src, src_stride),
+            (pred, pred_stride),
+            dims,
+            #[inline(always)]
+            |pairs| {
                 for (sum, &[a, b]) in sums.iter_mut().zip(pairs) {
                     *sum += square_pairs(a, b);
                 }
-            });
-        }
-        sum_pairs(sums[0] + sums[1])
-    })
+            },
+        );
+    }
+    sum_pairs(sums[0] + sums[1])
 }
 
 #[cfg(test)]
 pub(super) fn residual_sse_scalar<T: ReconSample>(
+    _: Option<SimdBackend>,
     (src, src_stride): (&[T], usize),
     (pred, pred_stride): (&[T], usize),
     residual: &[i32],
-    dims: BlockDims,
-    (width, height): (usize, usize),
+    (dims, (width, height)): (BlockDims, (usize, usize)),
     max: u16,
 ) -> u64 {
     (0..height)
@@ -551,15 +884,15 @@ fn changed_square_pairs<S: Simd>(
 
 /// [`residual_sse_scalar`] in 16 lanes.
 pub(super) fn residual_sse_simd<T: ReconSample>(
+    backend: Option<SimdBackend>,
     (src, src_stride): (&[T], usize),
     (pred, pred_stride): (&[T], usize),
     residual: &[i32],
-    dims: BlockDims,
-    (width, height): (usize, usize),
+    (dims, (width, height)): (BlockDims, (usize, usize)),
     max: u16,
 ) -> u64 {
     assert!(width * height <= SSE_BATCH, "block of too many samples");
-    super::encode_simd!(simd => {
+    super::encode_simd!(backend, simd => {
         let max = i16x16::splat(simd, max as i16);
         let mut acc = u32x8::splat(simd, 0);
         if (width, height) == (dims.width(), dims.height()) {
@@ -597,10 +930,25 @@ pub(super) fn sad_simd<T: ReconSample>(
     pred_stride: usize,
     dims: BlockDims,
 ) -> u32 {
-    super::encode_simd!(simd => sad_kernel(simd, src, src_stride, pred, pred_stride, dims))
+    let backend = if super::STATIC_BASELINE {
+        None
+    } else {
+        crate::simd_backend()
+    };
+    sad_with(backend, (src, src_stride), (pred, pred_stride), dims)
 }
 
-#[inline]
+pub(crate) fn sad_with<T: ReconSample>(
+    backend: Option<SimdBackend>,
+    (src, src_stride): (&[T], usize),
+    (pred, pred_stride): (&[T], usize),
+    dims: BlockDims,
+) -> u32 {
+    super::encode_simd!(backend, simd => sad_kernel(simd, src, src_stride, pred, pred_stride, dims))
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn sad_kernel<S: Simd, T: ReconSample>(
     simd: S,
     src: &[T],
@@ -609,19 +957,6 @@ fn sad_kernel<S: Simd, T: ReconSample>(
     pred_stride: usize,
     dims: BlockDims,
 ) -> u32 {
-    if let (Some(src), Some(pred)) = (T::u16_slice(src), T::u16_slice(pred))
-        && let Some(sum) = splot_recon::encode_v4::distortion::sad_u16_v4(
-            crate::simd_backend(),
-            src,
-            src_stride,
-            pred,
-            pred_stride,
-            dims.width(),
-            dims.height(),
-        )
-    {
-        return sum;
-    }
     if dims.width() >= 8
         && let (Some(src), Some(pred)) = (T::u8_slice(src), T::u8_slice(pred))
     {
@@ -668,11 +1003,9 @@ pub(super) fn sad_row_scalar<T: ReconSample>(
     }
 }
 
-/// [`sad_row_scalar`] with 8 candidates per lane group: each source sample
-/// is splat against 8 consecutive candidate samples. Lanes across candidates
-/// only beat lanes across a row in 4-wide blocks with enough candidates, so
-/// other calls, and slices that end before the last group, take one SAD per
-/// candidate.
+/// [`sad_row_scalar`] with 16 candidates per lane group in `u16` accumulators
+/// (8 for narrow rows), avoiding per-pixel widening.
+#[inline]
 pub(super) fn sad_row_simd<T: ReconSample>(
     src: &[T],
     src_stride: usize,
@@ -681,10 +1014,34 @@ pub(super) fn sad_row_simd<T: ReconSample>(
     dims: BlockDims,
     out: &mut [u32],
 ) {
+    sad_row_with(
+        crate::simd_backend(),
+        (src, src_stride),
+        (pred, pred_stride),
+        dims,
+        out,
+    );
+}
+
+#[inline]
+pub(crate) fn sad_row_with<T: ReconSample>(
+    backend: Option<SimdBackend>,
+    (src, src_stride): (&[T], usize),
+    (pred, pred_stride): (&[T], usize),
+    dims: BlockDims,
+    out: &mut [u32],
+) {
+    if out.is_empty() {
+        return;
+    }
+    if dims == BlockDims::SQUARE_8 {
+        return super::motion::sad8x8_row(backend, (src, src_stride), (pred, pred_stride), out);
+    }
     if dims.width() == 4
+        && out.len() >= 16
         && let (Some(src), Some(pred)) = (T::u16_slice(src), T::u16_slice(pred))
         && splot_recon::encode_v4::distortion::sad_row_candidates_v4(
-            crate::simd_backend(),
+            backend,
             src,
             src_stride,
             pred,
@@ -695,8 +1052,8 @@ pub(super) fn sad_row_simd<T: ReconSample>(
     {
         return;
     }
-    super::encode_simd!(simd => {
-        if prefer_candidate_lanes(dims, out.len())
+    super::encode_simd!(backend, simd => {
+        if prefer_candidate_lanes::<T>(dims, out.len())
             && candidate_lanes_fit(pred, pred_stride, dims, out.len())
         {
             sad_row_candidates(simd, src, src_stride, pred, pred_stride, dims, out);
@@ -709,11 +1066,12 @@ pub(super) fn sad_row_simd<T: ReconSample>(
 const SAD_ROW_LANES: usize = 8;
 
 #[inline]
-fn prefer_candidate_lanes(dims: BlockDims, candidates: usize) -> bool {
-    dims.width() == 4 && candidates >= 6
+fn prefer_candidate_lanes<T: ReconSample>(dims: BlockDims, candidates: usize) -> bool {
+    (dims.width() == 4 && candidates >= 5)
+        || (dims.width() == 8 && const { T::MAX_VALUE > 255 } && candidates >= 8)
 }
 
-/// Whether `pred` holds the last whole lane group of the last row.
+/// Whether `pred` holds every column read by [`sad_row_candidates`].
 #[inline]
 fn candidate_lanes_fit<T>(
     pred: &[T],
@@ -721,8 +1079,11 @@ fn candidate_lanes_fit<T>(
     dims: BlockDims,
     candidates: usize,
 ) -> bool {
-    let columns = dims.width() - 1 + candidates.next_multiple_of(SAD_ROW_LANES);
-    pred.len() >= (dims.height() - 1) * pred_stride + columns
+    if candidates == 0 {
+        return true;
+    }
+    let columns = dims.width() - 1 + candidates.max(SAD_ROW_LANES);
+    dims.width() <= 128 && pred.len() >= (dims.height() - 1) * pred_stride + columns
 }
 
 #[cfg(test)]
@@ -734,6 +1095,7 @@ pub(super) fn register_sad_row<T: ReconSample>(
     count: usize,
     initial: impl Fn() -> Vec<u32>,
 ) {
+    use super::timings::registration::Implementation;
     use super::{EncoderKernels as _, ScalarKernels, kernels};
     use std::hint::black_box;
 
@@ -743,25 +1105,29 @@ pub(super) fn register_sad_row<T: ReconSample>(
     let scalar = |dst: &mut Vec<u32>| {
         ScalarKernels.sad_row(src, stride, pred, pred_stride, dims, &mut dst[..count]);
     };
-    case.entry(
-        if admitted && prefer_candidate_lanes(dims, count) {
+    let implementation = if dims == BlockDims::SQUARE_8 {
+        Implementation::offset_row(T::u8_slice(src).is_some(), count)
+    } else {
+        let id = if admitted && prefer_candidate_lanes::<T>(dims, count) {
             LANES.1
         } else {
             BLOCKS.1
-        },
-        &initial,
-        scalar,
-        |dst| {
-            kernels().sad_row(
-                black_box(src),
-                stride,
-                black_box(pred),
-                pred_stride,
-                dims,
-                &mut dst[..count],
-            );
-        },
-    );
+        };
+        Implementation::with_v4(
+            id,
+            dims.width() == 4 && count >= 16 && T::u16_slice(src).is_some(),
+        )
+    };
+    case.entry(implementation, &initial, scalar, |dst| {
+        kernels().sad_row(
+            black_box(src),
+            stride,
+            black_box(pred),
+            pred_stride,
+            dims,
+            &mut dst[..count],
+        );
+    });
     if admitted {
         super::encode_simd!(token => {
             case.bound(LANES, &initial, |dst| sad_row_candidates(token, black_box(src), stride, black_box(pred), pred_stride, dims, &mut dst[..count]), scalar);
@@ -780,9 +1146,118 @@ fn sad_row_by_block<S: Simd, T: ReconSample>(
     dims: BlockDims,
     out: &mut [u32],
 ) {
-    for (k, out) in out.iter_mut().enumerate() {
-        *out = sad_kernel(simd, src, src_stride, &pred[k..], pred_stride, dims);
-    }
+    splot_core::in_scope!(simd, {
+        for (k, out) in out.iter_mut().enumerate() {
+            *out = sad_kernel(simd, src, src_stride, &pred[k..], pred_stride, dims);
+        }
+    });
+}
+
+#[inline]
+fn sad_row_group16<S: Simd, T: ReconSample>(
+    simd: S,
+    (src, ss): (&[T], usize),
+    (pred, ps): (&[T], usize),
+    (width, height): (usize, usize),
+    out: &mut [u32],
+) {
+    splot_core::in_scope!(simd, {
+        let load = {
+            #[inline(always)]
+            |row: &[T]| T::lanes(simd, &row.as_chunks::<16>().0[0])
+        };
+        if width == 4 && height <= 32 {
+            let (mut even, mut odd) = (u16x16::splat(simd, 0), u16x16::splat(simd, 0));
+            row_groups::<_, 1>(
+                (src, ss),
+                (pred, ps),
+                (4, height, 15),
+                #[inline(always)]
+                |sr, pr| {
+                    let src4 = &sr.as_chunks::<4>().0[0];
+                    even += abs_diff_u16(load(pr), u16x16::splat(simd, src4[0].to_u16()));
+                    odd += abs_diff_u16(load(&pr[1..]), u16x16::splat(simd, src4[1].to_u16()));
+                    even += abs_diff_u16(load(&pr[2..]), u16x16::splat(simd, src4[2].to_u16()));
+                    odd += abs_diff_u16(load(&pr[3..]), u16x16::splat(simd, src4[3].to_u16()));
+                },
+            );
+            let ((l0, h0), (l1, h1)) = (even.widen(), odd.widen());
+            (l0 + l1).store_slice(&mut out[..8]);
+            (h0 + h1).store_slice(&mut out[8..16]);
+            return;
+        }
+        let (mut lo, mut hi) = (u32x8::splat(simd, 0), u32x8::splat(simd, 0));
+        let batch = 128 >> width.trailing_zeros();
+        let mut row = 0;
+        while row < height {
+            let rows = batch.min(height - row);
+            let (mut even, mut odd) = (u16x16::splat(simd, 0), u16x16::splat(simd, 0));
+            row_groups::<_, 1>(
+                (&src[row * ss..], ss),
+                (&pred[row * ps..], ps),
+                (width, rows, 15),
+                #[inline(always)]
+                |sr, pr| {
+                    for (cx, src4) in sr.as_chunks::<4>().0.iter().enumerate() {
+                        let win = &pr[4 * cx..][..19];
+                        even += abs_diff_u16(load(win), u16x16::splat(simd, src4[0].to_u16()));
+                        odd += abs_diff_u16(load(&win[1..]), u16x16::splat(simd, src4[1].to_u16()));
+                        even +=
+                            abs_diff_u16(load(&win[2..]), u16x16::splat(simd, src4[2].to_u16()));
+                        odd += abs_diff_u16(load(&win[3..]), u16x16::splat(simd, src4[3].to_u16()));
+                    }
+                },
+            );
+            let ((l0, h0), (l1, h1)) = (even.widen(), odd.widen());
+            lo += l0 + l1;
+            hi += h0 + h1;
+            row += rows;
+        }
+        lo.store_slice(&mut out[..8]);
+        hi.store_slice(&mut out[8..16]);
+    });
+}
+
+#[inline]
+fn sad_row_group8<S: Simd, T: ReconSample>(
+    simd: S,
+    (src, ss): (&[T], usize),
+    (pred, ps): (&[T], usize),
+    (width, height): (usize, usize),
+) -> u32x8<S> {
+    splot_core::in_scope!(simd, {
+        let mut total = u32x8::splat(simd, 0);
+        let batch = 128 >> width.trailing_zeros();
+        let mut row = 0;
+        while row < height {
+            let rows = batch.min(height - row);
+            let (mut even, mut odd) = (u16x16::splat(simd, 0), u16x16::splat(simd, 0));
+            row_groups::<_, 1>(
+                (&src[row * ss..], ss),
+                (&pred[row * ps..], ps),
+                (width, rows, 7),
+                #[inline(always)]
+                |sr, pr| {
+                    for (cx, src4) in sr.as_chunks::<4>().0.iter().enumerate() {
+                        let win = &pr[4 * cx..][..11];
+                        let s02 = u16x8::splat(simd, src4[0].to_u16())
+                            .combine(u16x8::splat(simd, src4[2].to_u16()));
+                        let s13 = u16x8::splat(simd, src4[1].to_u16())
+                            .combine(u16x8::splat(simd, src4[3].to_u16()));
+                        even += abs_diff_u16(load8(simd, win).combine(load8(simd, &win[2..])), s02);
+                        odd += abs_diff_u16(
+                            load8(simd, &win[1..]).combine(load8(simd, &win[3..])),
+                            s13,
+                        );
+                    }
+                },
+            );
+            let ((l0, h0), (l1, h1)) = (even.widen(), odd.widen());
+            total += l0 + h0 + l1 + h1;
+            row += rows;
+        }
+        total
+    })
 }
 
 #[inline]
@@ -795,33 +1270,51 @@ fn sad_row_candidates<S: Simd, T: ReconSample>(
     dims: BlockDims,
     out: &mut [u32],
 ) {
-    const L: usize = SAD_ROW_LANES;
-    let (w, h) = (dims.width(), dims.height());
-    for (group, out) in out.chunks_mut(L).enumerate() {
-        let mut acc = u32x8::splat(simd, 0);
-        for y in 0..h {
-            let row = &pred[y * pred_stride + group * L..];
-            for (x, s) in src[y * src_stride..][..w].iter().enumerate() {
-                let s = s.to_u16();
-                let c = load8(simd, &row[x..]);
-                let (lo, hi) = (c.max(s) - c.min(s)).widen();
-                acc += lo.combine(hi);
-            }
+    let (src, shape, count) = ((src, src_stride), (dims.width(), dims.height()), out.len());
+    if count == 0 {
+        return;
+    }
+    if count >= 16 {
+        let mut col = 0;
+        while col < count {
+            let start = if col + 16 <= count { col } else { count - 16 };
+            sad_row_group16(
+                simd,
+                src,
+                (&pred[start..], pred_stride),
+                shape,
+                &mut out[start..start + 16],
+            );
+            col += 16;
         }
-        if out.len() == L {
-            acc.store_slice(out);
-        } else {
-            out.copy_from_slice(&acc.as_slice()[..out.len()]);
+    } else if pred
+        .len()
+        .saturating_sub((dims.height() - 1).saturating_mul(pred_stride))
+        >= dims.width() + 15
+    {
+        let mut buf = [0u32; 16];
+        sad_row_group16(simd, src, (pred, pred_stride), shape, &mut buf);
+        out.copy_from_slice(&buf[..count]);
+    } else if count >= 8 {
+        if let Some(head) = out.first_chunk_mut::<8>() {
+            sad_row_group8(simd, src, (pred, pred_stride), shape).store_array(head);
         }
+        if count > 8
+            && let Some(tail) = out.last_chunk_mut::<8>()
+        {
+            sad_row_group8(simd, src, (&pred[count - 8..], pred_stride), shape).store_array(tail);
+        }
+    } else {
+        let acc = sad_row_group8(simd, src, (pred, pred_stride), shape);
+        out.copy_from_slice(&acc.as_slice()[..count]);
     }
 }
 
 #[cfg(test)]
 pub(super) fn residual_scalar<T: ReconSample>(
-    src: &[T],
-    src_stride: usize,
-    pred: &[T],
-    pred_stride: usize,
+    _: Option<SimdBackend>,
+    (src, src_stride): (&[T], usize),
+    (pred, pred_stride): (&[T], usize),
     dims: BlockDims,
     out: &mut [i32],
 ) {
@@ -834,38 +1327,59 @@ pub(super) fn residual_scalar<T: ReconSample>(
 }
 
 pub(super) fn residual_simd<T: ReconSample>(
-    src: &[T],
-    src_stride: usize,
-    pred: &[T],
-    pred_stride: usize,
+    backend: Option<SimdBackend>,
+    src: (&[T], usize),
+    pred: (&[T], usize),
     dims: BlockDims,
     out: &mut [i32],
 ) {
-    if let (Some(src), Some(pred)) = (T::u16_slice(src), T::u16_slice(pred))
+    if dims.width() <= 8 {
+        return fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+            residual_kernel(simd, src, pred, dims, out);
+        });
+    }
+    if let (Some(a), Some(b)) = (T::u16_slice(src.0), T::u16_slice(pred.0))
         && splot_recon::encode_v4::distortion::residual_u16_v4(
-            crate::simd_backend(),
-            src,
-            src_stride,
-            pred,
-            pred_stride,
+            backend,
+            a,
+            src.1,
+            b,
+            pred.1,
             (dims.width(), dims.height()),
             out,
         )
     {
         return;
     }
-    super::encode_simd!(simd => {
-        let out = &mut out[..dims.width() * dims.height()];
-        let mut out = out.as_chunks_mut::<16>().0.iter_mut();
-        packs(simd, (src, src_stride), (pred, pred_stride), dims, #[inline(always)] |pairs| {
+    super::encode_simd!(backend, simd => residual_kernel(simd, src, pred, dims, out));
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn residual_kernel<S: Simd, T: ReconSample>(
+    simd: S,
+    src: (&[T], usize),
+    pred: (&[T], usize),
+    dims: BlockDims,
+    out: &mut [i32],
+) {
+    let out = &mut out[..dims.width() * dims.height()];
+    let mut out = out.as_chunks_mut::<16>().0.iter_mut();
+    packs(
+        simd,
+        src,
+        pred,
+        dims,
+        #[inline(always)]
+        |pairs| {
             for &[a, b] in pairs {
                 let (lo, hi) = (a - b).cast_signed().widen();
                 if let Some(out) = out.next() {
                     lo.combine(hi).store_array(out);
                 }
             }
-        });
-    });
+        },
+    );
 }
 
 /// The SATD tile side for `dims`: 8 when both sides allow it, else 4.
@@ -887,7 +1401,13 @@ pub(super) fn satd_scalar<T: ReconSample>(
 ) -> u64 {
     let tile = satd_tile(dims);
     let mut residual = vec![0; dims.width() * dims.height()];
-    residual_scalar(src, src_stride, pred, pred_stride, dims, &mut residual);
+    residual_scalar(
+        None,
+        (src, src_stride),
+        (pred, pred_stride),
+        dims,
+        &mut residual,
+    );
     let mut total = 0;
     for band in residual.chunks_exact(tile * dims.width()) {
         for x in (0..dims.width()).step_by(tile) {
@@ -930,17 +1450,32 @@ pub(super) fn satd_simd<T: ReconSample>(
     pred_stride: usize,
     dims: BlockDims,
 ) -> u64 {
-    let (src, pred) = ((src, src_stride), (pred, pred_stride));
+    let backend = if super::STATIC_BASELINE && T::MAX_VALUE == 255 {
+        None
+    } else {
+        crate::simd_backend()
+    };
+    satd_with(backend, (src, src_stride), (pred, pred_stride), dims)
+}
+
+#[inline]
+pub(crate) fn satd_with<T: ReconSample>(
+    backend: Option<SimdBackend>,
+    src: (&[T], usize),
+    pred: (&[T], usize),
+    dims: BlockDims,
+) -> u64 {
+    let (src_stride, pred_stride) = (src.1, pred.1);
     if dims == BlockDims::SQUARE_8 {
-        return satd8x8(src, pred);
+        return super::encode_simd!(backend, simd => satd8x8_with(simd,src,pred));
     }
     let size = (dims.width(), dims.height());
     if satd_tile(dims) == 4 {
-        return super::encode_simd!(simd => satd4x4_tiles(simd, src, pred, size));
+        return super::encode_simd!(backend, simd => satd4x4_tiles(simd, src, pred, size));
     }
     if let (Some(src), Some(pred)) = (T::u16_slice(src.0), T::u16_slice(pred.0))
         && let Some(sum) = splot_recon::encode_v4::distortion::satd_8x8_block_v4(
-            crate::simd_backend(),
+            backend,
             src,
             src_stride,
             pred,
@@ -951,7 +1486,7 @@ pub(super) fn satd_simd<T: ReconSample>(
     {
         return sum;
     }
-    super::encode_simd!(simd => satd8x8_pairs(simd, src, pred, size))
+    super::encode_simd!(backend, simd => satd8x8_pairs(simd, src, pred, size))
 }
 
 /// The 4x4 Hadamard transform of a tile is the 16-point transform of its
@@ -1052,17 +1587,20 @@ fn satd8x8_pairs<S: Simd, T: ReconSample>(
     2 * acc.reduce_sum() as u64
 }
 
-/// SATD of an 8x8 block.
-#[inline]
-pub(crate) fn satd8x8<T: ReconSample>((src, sa): (&[T], usize), (pred, sb): (&[T], usize)) -> u64 {
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(crate) fn satd8x8_with<S: Simd, T: ReconSample>(
+    simd: S,
+    (src, sa): (&[T], usize),
+    (pred, sb): (&[T], usize),
+) -> u64 {
     let (src, pred) = (window(src, sa, 8, 8), window(pred, sb, 8, 8));
-    super::encode_simd!(simd => {
-        let mut rows: [i16x8<_>; 8] = core::array::from_fn(|i| {
-            (load8(simd, &src[i * sa..]) - load8(simd, &pred[i * sb..])).cast_signed()
-        });
-        hadamard_columns(&mut rows);
-        satd_from_columns(simd, rows) as u64
-    })
+    let mut rows: [i16x8<_>; 8] = splot_core::simd::lanes_from_fn(
+        #[inline(always)]
+        |i| (load8(simd, &src[i * sa..]) - load8(simd, &pred[i * sb..])).cast_signed(),
+    );
+    hadamard_columns(&mut rows);
+    satd_from_columns(simd, rows) as u64
 }
 
 /// DC, vertical and horizontal over strided 4×4 or 8×8 tiles. Both axes of a
@@ -1106,24 +1644,29 @@ fn intra_tile<S: Simd, T: ReconSample, const N: usize>(
         }
         sums.map(|v| v.cast_signed().pairwise_widening_add().reduce_sum() as u32 * (8 / N) as u32)
     } else {
-        let rows = core::array::from_fn(|i| row(i % N).cast_signed());
+        let rows = splot_core::simd::lanes_from_fn(
+            #[inline(always)]
+            |i| row(i % N).cast_signed(),
+        );
         intra_satds(simd, rows, dc, top, side)
     }
 }
 
-#[inline]
-pub(crate) fn intra_costs8x8(
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(crate) fn intra_costs8x8<S: Simd>(
+    simd: S,
     src: (&[u8], usize),
     above: [u8; 8],
     left: [u8; 8],
-    fast: bool,
 ) -> [u32; 3] {
-    super::encode_simd!(simd => intra_tile(simd, src, &above, &left, None, fast))
+    intra_tile(simd, src, &above, &left, None, false)
 }
 
 /// Costs in IntraMode order for a complete block with one DC value across all tiles.
 #[inline]
 pub(crate) fn intra_costs<T: ReconSample>(
+    backend: SimdBackend,
     src: (&[T], usize),
     above: &[T],
     left: &[T],
@@ -1152,7 +1695,7 @@ pub(crate) fn intra_costs<T: ReconSample>(
         }
         totals.map(|v| v / (64 / (N * N)) as u32)
     }
-    super::encode_simd!(simd => if above.len().min(left.len()) >= 8 {
+    super::encode_simd!(Some(backend), simd => if above.len().min(left.len()) >= 8 {
         accumulate::<_, _, 8>(simd, src, above, left, dc, fast)
     } else {
         accumulate::<_, _, 4>(simd, src, above, left, dc, fast)

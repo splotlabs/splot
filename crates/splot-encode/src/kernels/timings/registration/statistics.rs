@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
+use crate::kernels::temporal_filter as tf;
 use splot_recon::ReconSample;
 
 use super::super::{bytes, ccso, gdf, samples};
@@ -20,6 +21,16 @@ pub(super) fn register(depth: BitDepth, source: &[u16]) {
 }
 
 fn temporal_rows<T: ReconSample + PartialEq + Debug>(depth: BitDepth, source: &[T]) {
+    let backend = crate::test_simd_backend().without_avx512();
+    splot_core::with_simd!(backend, simd => temporal_cases(simd, backend.name(), depth, source));
+}
+
+fn temporal_cases<S: fearless_simd::Simd, T: ReconSample + PartialEq + Debug>(
+    simd: S,
+    isa: &str,
+    depth: BitDepth,
+    source: &[T],
+) {
     let sample_bytes = size_of::<T>();
     for (suffix, len, base) in [
         ("", 256, 0),
@@ -58,14 +69,21 @@ fn temporal_rows<T: ReconSample + PartialEq + Debug>(depth: BitDepth, source: &[
                 )
             },
         );
-        pair!(
-            case,
-            "encoder-temporal-accumulate",
+        let id = "encoder-temporal-accumulate";
+        case.pair(
+            Implementation::new(id, KernelSource::generic(isa)).bound(isa),
             initial,
-            |kernel, dst| {
+            |dst| {
                 restore(dst);
-                kernel.tf_accumulate(black_box(row), 231, &mut dst[..len]);
-            }
+                tf::accumulate_scalar(black_box(row), 231, &mut dst[..len]);
+            },
+            |dst| {
+                restore(dst);
+                splot_core::in_scope!(
+                    simd,
+                    tf::accumulate(simd, black_box(row), 231, &mut dst[..len])
+                );
+            },
         );
         case.restore_control(
             "restore-temporal-accumulator",
@@ -115,19 +133,27 @@ fn temporal_rows<T: ReconSample + PartialEq + Debug>(depth: BitDepth, source: &[
             },
         );
         let id = "encoder-temporal-normalize";
-        let implementation =
-            if cfg!(target_arch = "x86_64") && matches!(build_backend(), "avx2" | "avx512") {
-                Implementation::new(id, KernelSource::NativeSimd("avx2"))
-            } else {
-                id.into()
-            };
-        pair!(case, implementation, initial, |kernel, dst| {
-            kernel.tf_normalize(black_box(&row), count, &mut dst[..len]);
-        });
+        let implementation = if isa == "avx2" {
+            KernelSource::NativeSimd("avx2")
+        } else {
+            KernelSource::generic(isa)
+        };
+        case.pair(
+            Implementation::new(id, implementation).bound(isa),
+            initial,
+            |dst| tf::normalize_scalar(black_box(&row), count, &mut dst[..len]),
+            |dst| {
+                splot_core::in_scope!(
+                    simd,
+                    tf::normalize(simd, black_box(&row), count, &mut dst[..len])
+                );
+            },
+        );
     }
 }
 
 fn restoration<T: ReconSample>(depth: BitDepth, [source, reference, center]: [&[T]; 3]) {
+    let backend = crate::simd_backend();
     let flat = [source[0]; 17];
     let bits = u32::from(depth.bits());
     for (width, suffix, sparse) in [
@@ -208,6 +234,7 @@ fn restoration<T: ReconSample>(depth: BitDepth, [source, reference, center]: [&[
             |dst| {
                 restore(dst);
                 gdf::scale_sse_simd(
+                    backend,
                     black_box((a, e, b)),
                     params,
                     (&mut dst[..5]).try_into().unwrap(),
@@ -235,6 +262,7 @@ fn ccso_case<const N: usize, T: ReconSample>(
     row: ccso::CcsoRow<'_, T>,
     shift: u32,
 ) {
+    let backend = crate::simd_backend();
     let width = row.center.len();
     let row_bytes = || {
         [row.center, row.tap0, row.tap1, row.source, row.filtered]
@@ -244,7 +272,7 @@ fn ccso_case<const N: usize, T: ReconSample>(
     };
     let dirty = || {
         let mut accumulator = ccso::CcsoAccumulator::<N>::new();
-        accumulator.add(row, 8, shift);
+        accumulator.add(backend, row, 8, shift);
         accumulator
     };
     let restore =
@@ -266,7 +294,7 @@ fn ccso_case<const N: usize, T: ReconSample>(
         dirty,
         |accumulator| {
             restore(accumulator);
-            accumulator.add(black_box(row), 8, shift);
+            accumulator.add(backend, black_box(row), 8, shift);
         },
         |label, accumulator, ()| {
             let mut expected = ccso::CcsoAccumulator::<N>::new().stats();

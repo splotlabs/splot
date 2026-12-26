@@ -58,7 +58,7 @@ use super::intra::plane_id;
 use super::{EncoderSyntaxError, IntraMode, Result, TransformBlock, rule, tx_log2};
 use crate::frame::{ByDepth, by_depth, depth_methods};
 use crate::intrabc::BvSearch;
-use crate::kernels::{BlockDims, kernels};
+use crate::kernels::{BlockDims, kernels, satd_with, sse_rows};
 use crate::padded_source::{PaddedSource, Source, ac_energy_loss};
 use crate::rd::Lambda;
 
@@ -100,7 +100,7 @@ impl Samples {
     depth_methods! {
         pub(super) fn info(&self) -> DecodedFrameInfo;
         pub(super) fn reference_metadata(&self) -> &ReferenceMetadata;
-        pub(super) fn backend(&self) -> SimdBackend;
+        pub(crate) fn backend(&self) -> SimdBackend;
 
         pub(crate) fn block_sse(&self, tx: &TransformBlock) -> Result<u64>;
         pub(crate) fn residual_sse(&self, tx: &TransformBlock, residual: &[i32]) -> Result<u64>;
@@ -125,6 +125,7 @@ impl Samples {
         pub(crate) fn luma_line_variances(&self, rect: LumaRect) -> Result<[u64; 2]>;
         pub(crate) fn luma_values(&self, rect: LumaRect, out: &mut Vec<u16>) -> Result<()>;
 
+        pub(crate) fn rank_directions(&self, block: &FastIntraBlock) -> Result<[IntraMode; 8]>;
         pub(crate) fn fast_intra_costs(
             &mut self,
             block: &FastIntraBlock,
@@ -292,7 +293,13 @@ impl<T: ReconSample> TileSamples<T> {
     /// The squared error of `tx` over the visible samples.
     pub(crate) fn block_sse(&self, tx: &TransformBlock) -> Result<u64> {
         let (source, size, shown) = shown(self.source.as_deref(), tx)?;
-        visible_sse(source, inside(&self.workspace, tx, shown)?, size, shown)
+        visible_sse(
+            self.backend,
+            source,
+            inside(&self.workspace, tx, shown)?,
+            size,
+            shown,
+        )
     }
 
     /// [`Self::block_sse`] of `tx` with the row-major `residual` added, which
@@ -301,7 +308,14 @@ impl<T: ReconSample> TileSamples<T> {
         let (source, size, shown) = shown(self.source.as_deref(), tx)?;
         let samples = inside(&self.workspace, tx, shown)?;
         let max = self.workspace.info().bit_depth().max_sample();
-        Ok(kernels().residual_sse(source, samples, residual, dims(size)?, shown, max))
+        Ok(kernels().residual_sse(
+            Some(self.backend),
+            source,
+            samples,
+            residual,
+            (dims(size)?, shown),
+            max,
+        ))
     }
 
     /// The row-major source less `tx` at the front of `out`; samples past the
@@ -310,7 +324,13 @@ impl<T: ReconSample> TileSamples<T> {
         let ((source, source_stride), size, _) = shown(self.source.as_deref(), tx)?;
         let (samples, stride) = extended(&self.workspace, &mut self.clip, tx, size)?;
         let out = front(out, size.0 * size.1);
-        kernels().residual(source, source_stride, samples, stride, dims(size)?, out);
+        kernels().residual(
+            Some(self.backend),
+            (source, source_stride),
+            (samples, stride),
+            dims(size)?,
+            out,
+        );
         Ok(())
     }
 
@@ -318,7 +338,12 @@ impl<T: ReconSample> TileSamples<T> {
     pub(crate) fn block_satd(&mut self, tx: &TransformBlock) -> Result<u64> {
         let ((source, source_stride), size, _) = shown(self.source.as_deref(), tx)?;
         let (samples, stride) = extended(&self.workspace, &mut self.clip, tx, size)?;
-        Ok(kernels().satd(source, source_stride, samples, stride, dims(size)?))
+        Ok(satd_with(
+            Some(self.backend),
+            (source, source_stride),
+            (samples, stride),
+            dims(size)?,
+        ))
     }
 
     /// The [`ac_energy_loss`] of `tx`; `0` for a block that crosses the edge of
@@ -399,20 +424,28 @@ fn dims((w, h): Size) -> Result<BlockDims> {
 /// The squared error between two strided blocks of `size` over their `w x h`
 /// visible samples.
 fn visible_sse<T: ReconSample>(
+    backend: SimdBackend,
     (source, source_stride): Strided<'_, T>,
     (samples, stride): Strided<'_, T>,
     size: Size,
     (w, h): Size,
 ) -> Result<u64> {
     if (w, h) == size {
-        return Ok(kernels().sse(source, source_stride, samples, stride, dims(size)?));
+        return Ok(kernels().sse(
+            Some(backend),
+            (source, source_stride),
+            (samples, stride),
+            dims(size)?,
+        ));
     }
-    Ok(source
-        .chunks(source_stride)
-        .zip(samples.chunks(stride))
-        .take(h)
-        .map(|(a, b)| kernels().sse_row(&a[..w], &b[..w]))
-        .sum())
+    Ok(sse_rows(
+        Some(backend),
+        source
+            .chunks(source_stride)
+            .zip(samples.chunks(stride))
+            .take(h)
+            .map(|(a, b)| (&a[..w], &b[..w])),
+    ))
 }
 
 /// The samples from the top left of `tx` on, their stride, and the part of

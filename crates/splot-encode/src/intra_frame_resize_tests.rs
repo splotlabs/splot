@@ -11,9 +11,9 @@ use splot_recon::{BitDepth, PixelFormat};
 use crate::config::{Config, RateControlMode, TileLayout, scale_dimensions};
 use crate::preset::Preset;
 use crate::test_support::{
-    EncodedRun, all_filters_config, assert_same_samples, avm_decode_variable_sizes, avm_decoder,
+    EncodedRun, all_filters_config, assert_same_samples, avm_decode_variable_sizes,
     check_resize_threads, coded_frame_headers, decode, encode_ippp_with_recon, encode_units,
-    moving_frames,
+    moving_frames, required_avm_decoder,
 };
 
 /// Parses every frame header in an IPPP Annex B stream and returns `(override_flag, frame_size)`.
@@ -143,9 +143,7 @@ fn resize_schedule_with_denoise_and_deferred_sef_grain_update_decodes_cleanly() 
 #[test]
 #[ignore = "requires SPLOT_AVM_DECODER"]
 fn resize_schedule_matches_avm_decoder_bit_for_bit() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let cases = [
         (
             "a08-down-up-8bit-420",

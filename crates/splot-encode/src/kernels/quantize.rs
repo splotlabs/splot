@@ -32,6 +32,7 @@ use fearless_simd::{
     SimdIntWiden as _, SimdMask as _, f32x8, i32x8, i64x4,
 };
 
+use splot_core::simd::SimdBackend;
 use splot_recon::{BitDepth, qm_weighted_quantizer};
 
 use super::{KernelBuffer, KernelError};
@@ -202,6 +203,7 @@ fn check_lengths(coeffs: &[i32], levels: &[i32], dequant: &[i32]) -> Result<(), 
 
 #[cfg(test)]
 pub(super) fn quantize_levels_scalar(
+    _: SimdBackend,
     quantizer: &Quantizer,
     coeffs: &[i32],
     levels: &mut [i32],
@@ -241,6 +243,7 @@ pub(super) fn quantize_levels_scalar(
 
 #[cfg(test)]
 pub(super) fn quantize_scalar(
+    _: SimdBackend,
     quantizer: &Quantizer,
     coeffs: &[i32],
     levels: &mut [i32],
@@ -283,12 +286,13 @@ pub(super) fn quantize_scalar(
 /// reconstruction in the coefficient domain (wrapping in `u64`).
 #[cfg(test)]
 pub(super) fn quantize_error_scalar(
+    backend: SimdBackend,
     quantizer: &Quantizer,
     coeffs: &[i32],
     levels: &mut [i32],
     dequant: &mut [i32],
 ) -> Result<(usize, u64), KernelError> {
-    let nonzero = quantize_scalar(quantizer, coeffs, levels, dequant)?;
+    let nonzero = quantize_scalar(backend, quantizer, coeffs, levels, dequant)?;
     let error = coeffs
         .iter()
         .zip(dequant.iter())
@@ -324,6 +328,8 @@ struct Shared<S: Simd> {
 
 impl<S: Simd> StepLanes<S> {
     /// Lane `i` takes `step(i)`.
+    #[expect(clippy::inline_always, reason = "retain SIMD target features")]
+    #[inline(always)]
     fn new(simd: S, step: impl Fn(usize) -> Step, rounding_q8: u32) -> Self {
         let steps: [Step; LANES] = core::array::from_fn(step);
         Self {
@@ -335,6 +341,8 @@ impl<S: Simd> StepLanes<S> {
     }
 
     /// `self` with the first lane of `dc`.
+    #[expect(clippy::inline_always, reason = "retain SIMD target features")]
+    #[inline(always)]
     fn with_first(self, dc: Self) -> Self {
         let first = i32x8::load_array(self.q2.simd, [0, 1, 1, 1, 1, 1, 1, 1]).simd_eq(0);
         Self {
@@ -345,6 +353,8 @@ impl<S: Simd> StepLanes<S> {
         }
     }
 
+    #[expect(clippy::inline_always, reason = "retain SIMD target features")]
+    #[inline(always)]
     fn splat(simd: S, step: Step, rounding_q8: u32) -> Self {
         Self {
             q2: i32x8::splat(simd, step.q2 as i32),
@@ -356,6 +366,7 @@ impl<S: Simd> StepLanes<S> {
 }
 
 pub(super) fn quantize_levels_simd(
+    backend: SimdBackend,
     quantizer: &Quantizer,
     coeffs: &[i32],
     levels: &mut [i32],
@@ -368,11 +379,12 @@ pub(super) fn quantize_levels_simd(
         ));
     }
     Ok(
-        super::encode_simd!(simd => quantize_kernel::<_, false, false>(simd, quantizer, coeffs, levels, &mut [])).0,
+        super::encode_simd!(Some(backend), simd => quantize_kernel::<_, false, false>(simd, quantizer, coeffs, levels, &mut [])).0,
     )
 }
 
 pub(super) fn quantize_simd(
+    backend: SimdBackend,
     quantizer: &Quantizer,
     coeffs: &[i32],
     levels: &mut [i32],
@@ -380,13 +392,14 @@ pub(super) fn quantize_simd(
 ) -> Result<usize, KernelError> {
     check_lengths(coeffs, levels, dequant)?;
     Ok(
-        super::encode_simd!(simd => quantize_kernel::<_, false, true>(simd, quantizer, coeffs, levels, dequant)).0,
+        super::encode_simd!(Some(backend), simd => quantize_kernel::<_, false, true>(simd, quantizer, coeffs, levels, dequant)).0,
     )
 }
 
 /// [`quantize_simd`] that also sums the squared coefficient-domain error in
 /// the same pass ([`quantize_error_scalar`]).
 pub(super) fn quantize_error_simd(
+    backend: SimdBackend,
     quantizer: &Quantizer,
     coeffs: &[i32],
     levels: &mut [i32],
@@ -394,14 +407,26 @@ pub(super) fn quantize_error_simd(
 ) -> Result<(usize, u64), KernelError> {
     check_lengths(coeffs, levels, dequant)?;
     Ok(
-        super::encode_simd!(simd => quantize_kernel::<_, true, true>(simd, quantizer, coeffs, levels, dequant)),
+        super::encode_simd!(Some(backend), simd => quantize_kernel::<_, true, true>(simd, quantizer, coeffs, levels, dequant)),
     )
+}
+
+/// Squared error of a first-pass residual, at most 64×64 samples of 10 bits.
+pub(crate) fn residual_energy(backend: SimdBackend, residual: &[i32]) -> u32 {
+    super::encode_simd!(Some(backend), simd => {
+        let mut sums = fearless_simd::u32x8::splat(simd, 0);
+        for chunk in residual.as_chunks::<LANES>().0 {
+            let error = i32x8::load_array_ref(simd, chunk);
+            sums += (error * error).cast_unsigned();
+        }
+        sums.reduce_sum()
+    })
 }
 
 /// The sums of `min(c * c, limit)` and of `c * c` over the `coeffs`, whose
 /// length is a multiple of eight.
-pub(crate) fn limited_energy(coeffs: &[i32], limit: f32) -> [f32; 2] {
-    super::encode_simd!(simd => {
+pub(crate) fn limited_energy(backend: SimdBackend, coeffs: &[i32], limit: f32) -> [f32; 2] {
+    super::encode_simd!(Some(backend), simd => {
         let limit = f32x8::splat(simd, limit);
         let mut sums = [f32x8::splat(simd, 0.0); 2];
         for chunk in coeffs.as_chunks::<LANES>().0 {
@@ -415,7 +440,8 @@ pub(crate) fn limited_energy(coeffs: &[i32], limit: f32) -> [f32; 2] {
 }
 
 /// The count of nonzero levels and, with `ERROR`, the squared error.
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn quantize_kernel<S: Simd, const ERROR: bool, const DEQUANT: bool>(
     simd: S,
     quantizer: &Quantizer,
@@ -434,7 +460,8 @@ fn quantize_kernel<S: Simd, const ERROR: bool, const DEQUANT: bool>(
 ///
 /// The bound of a negative reconstruction is one higher. A coefficient and its
 /// reconstruction have one sign, so their difference does not overflow.
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn quantize_chunks<S: Simd, const ERROR: bool, const DEQUANT: bool, const WEIGHTED: bool>(
     simd: S,
     quantizer: &Quantizer,
@@ -448,8 +475,10 @@ fn quantize_chunks<S: Simd, const ERROR: bool, const DEQUANT: bool, const WEIGHT
         limit: i32x8::splat(simd, quantizer.bound as i32 - 1),
         threshold: i32x8::splat(simd, 256 - rounding as i32),
     };
-    let steps_at =
-        |chunk: usize| StepLanes::new(simd, |i| quantizer.step(LANES * chunk + i), rounding);
+    let steps_at = {
+        #[inline(always)]
+        |chunk: usize| StepLanes::new(simd, |i| quantizer.step(LANES * chunk + i), rounding)
+    };
     let rest = StepLanes::splat(simd, quantizer.ac, rounding);
     let mut steps = rest.with_first(StepLanes::splat(simd, quantizer.dc, rounding));
     let limit = shared.limit;
@@ -525,7 +554,8 @@ fn quantize_chunks<S: Simd, const ERROR: bool, const DEQUANT: bool, const WEIGHT
 /// reconstructions of three levels. The estimate is not above the largest level
 /// whose reconstruction fits `a`, and at most one below it. At the largest level
 /// the next reconstruction is the same, so no value rounds up from it.
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn magnitudes<S: Simd>(shared: &Shared<S>, steps: &StepLanes<S>, a: i32x8<S>) -> i32x8<S> {
     let estimate = i32x8::truncate_from(f32x8::float_from(a) * steps.reciprocal);
     let product = estimate * steps.q2 + 4;

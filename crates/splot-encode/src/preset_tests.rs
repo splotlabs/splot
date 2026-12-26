@@ -5,7 +5,7 @@ use proptest::prelude::*;
 
 use super::LeafRefine::Off;
 use super::*;
-use crate::{Config, Encoder, SourceFrame};
+use crate::{Config, ContentClass, Encoder, SourceFrame};
 
 /// `fast` is at most `slow` in every context.
 fn at_most<T: PartialOrd + Copy>(fast: &Levels<T>, slow: &Levels<T>) -> bool {
@@ -143,7 +143,6 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(fast.palette <= slow.palette);
         assert!(fast.intrabc <= slow.intrabc);
         assert!(fast.integer_mv <= slow.integer_mv);
-        assert!(fast.screen_detect <= slow.screen_detect);
         assert!(fast.cfl_filter <= slow.cfl_filter);
         assert!(fast.cfl_zero_alpha <= slow.cfl_zero_alpha);
         assert!(fast.dip <= slow.dip);
@@ -307,7 +306,7 @@ fn set_overrides_one_field() -> core::result::Result<(), PresetError> {
     params.set("skip_early_breakout", "0,2,4,8")?;
     params.set("fast_md", "0,1,2,2")?;
     params.set("leaf_refine", "1,true,2,false")?;
-    params.set("tpl_pyramid", "2")?;
+    params.set("tpl_pyramid", "0")?;
     let expected = PresetParams {
         gdf_candidates: 4,
         rdoq: false,
@@ -323,7 +322,7 @@ fn set_overrides_one_field() -> core::result::Result<(), PresetError> {
         skip_early_breakout: Levels::by_frame([0, 2, 4, 8]),
         fast_md: Levels::by_frame([0, 1, 2, 2]),
         leaf_refine: Levels::by_frame([LeafRefine::All, LeafRefine::All, LeafRefine::Splits, Off]),
-        tpl_pyramid: 2,
+        tpl_pyramid: false,
         ..PRESETS[6]
     };
     assert_eq!(params, expected);
@@ -358,8 +357,7 @@ fn set_rejects_unknown_fields_and_bad_values() {
         ("fast_md", "256"),
         ("fast_md", "-1"),
         ("fast_md", "1,2"),
-        ("tpl_pyramid", "256"),
-        ("tpl_pyramid", "-1"),
+        ("tpl_pyramid", "2"),
         ("motion_range", "65536"),
         ("rdoq", "2"),
         ("full_trials", "true"),
@@ -388,16 +386,15 @@ fn set_rejects_unknown_fields_and_bad_values() {
 /// Each context axis splits where its type documents.
 #[test]
 fn contexts_classify_frames() {
-    use FrameType::{Inter, Key};
     assert_eq!(ResolutionClass::of(854, 480), ResolutionClass::Sd);
     assert_eq!(ResolutionClass::of(1280, 720), ResolutionClass::Hd);
     assert_eq!(ResolutionClass::of(1920, 1088), ResolutionClass::Hd);
     assert_eq!(ResolutionClass::of(2048, 1088), ResolutionClass::Uhd);
-    assert_eq!(FrameKind::of(Key, 0, 0xff), FrameKind::Key);
-    assert_eq!(FrameKind::of(Inter, 0, 1), FrameKind::Base);
-    assert_eq!(FrameKind::of(Inter, 0, 0), FrameKind::Base);
-    assert_eq!(FrameKind::of(Inter, 1, 2), FrameKind::Mid);
-    assert_eq!(FrameKind::of(Inter, 2, 0), FrameKind::Leaf);
+    assert_eq!(FrameKind::of(true, 0, 0xff), FrameKind::Key);
+    assert_eq!(FrameKind::of(false, 0, 1), FrameKind::Base);
+    assert_eq!(FrameKind::of(false, 0, 0), FrameKind::Base);
+    assert_eq!(FrameKind::of(false, 1, 2), FrameKind::Mid);
+    assert_eq!(FrameKind::of(false, 2, 0), FrameKind::Leaf);
     assert_eq!(CoeffLevel::of(104), CoeffLevel::High);
     assert_eq!(CoeffLevel::of(105), CoeffLevel::Normal);
     assert_eq!(CoeffLevel::of(193), CoeffLevel::Low);
@@ -480,7 +477,7 @@ fn screen_rows_up_to_p9_keep_the_full_search() {
 }
 
 #[test]
-fn disabling_intrabc_local_respects_screen_detect_and_explicit_inter_override() {
+fn disabling_intrabc_local_respects_the_content_class_and_explicit_inter_override() {
     let config_with = |overrides: &[(&str, &str)]| {
         let mut config = Config::new(64, 32);
         config.preset_overrides = overrides
@@ -490,8 +487,9 @@ fn disabling_intrabc_local_respects_screen_detect_and_explicit_inter_override() 
         config
     };
 
-    let disabled_screen = config_with(&[("screen_detect", "0"), ("intrabc_local", "0")]);
-    let resolved = disabled_screen.resolve().unwrap();
+    let mut natural = config_with(&[("intrabc_local", "0")]);
+    natural.content_class = ContentClass::Natural;
+    let resolved = natural.resolve().unwrap();
     assert!(!resolved.normal.params.intrabc_local);
     assert!(resolved.screen.is_none());
 
@@ -566,7 +564,7 @@ fn validate_rejects_unsupported_ranges() {
         (&[("tip_output_search", "3")], "tip_output_search"),
         (&[("quant_matrices", "5")], "quant_matrices"),
         (&[("opfl", "false")], "tip_refinemv"),
-        (&[("warp", "4")], "warp"),
+        (&[("warp", "5")], "warp"),
         (&[("global_motion", "3")], "global_motion"),
         (&[("compound_types", "4")], "compound_types"),
         (&[("intrabc_morph", "1"), ("bawp", "0")], "intrabc_morph"),
@@ -602,7 +600,6 @@ fn validate_rejects_unsupported_ranges() {
         ),
         (&[("fast_md", "4")], "fast_md"),
         (&[("fast_md", "0,1,2,4")], "fast_md"),
-        (&[("tpl_pyramid", "3")], "tpl_pyramid"),
     ] {
         let mut params = *crate::test_support::tool_row(6);
         for (name, value) in overrides {

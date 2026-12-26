@@ -8,6 +8,7 @@
 #[cfg(target_arch = "x86_64")]
 use fearless_simd::{Avx2, SimdInto as _};
 use fearless_simd::{Level, Simd, SimdBase as _, SimdIntWiden as _, i32x8, i64x4};
+use splot_core::simd::SimdBackend;
 
 #[cfg(test)]
 use splot_recon::math::round2_signed_i32;
@@ -22,7 +23,7 @@ const INPUT_BOUND: i32 = 1 << 22;
 
 /// `[Σ u², Σ v², Σ u·v]` over the shorter of `u` and `v`.
 #[cfg(test)]
-pub(crate) fn stats_scalar(u: &[i32], v: &[i32]) -> [i64; 3] {
+pub(crate) fn stats_scalar(_: SimdBackend, u: &[i32], v: &[i32]) -> [i64; 3] {
     u.iter().zip(v).fold([0; 3], |[uu, vv, uv], (&a, &b)| {
         let (a, b) = (i64::from(a), i64::from(b));
         [uu + a * a, vv + b * b, uv + a * b]
@@ -30,9 +31,9 @@ pub(crate) fn stats_scalar(u: &[i32], v: &[i32]) -> [i64; 3] {
 }
 
 /// [`stats_scalar`] in four `i64` lanes.
-pub(crate) fn stats_simd(u: &[i32], v: &[i32]) -> [i64; 3] {
+pub(crate) fn stats_simd(backend: SimdBackend, u: &[i32], v: &[i32]) -> [i64; 3] {
     let len = u.len().min(v.len());
-    super::encode_simd!(simd => match stats_products(simd.level(), len) {
+    super::encode_simd!(Some(backend), simd => match stats_products(simd.level(), len) {
         WideProducts::Generic => stats_generic(simd, u, v),
         #[cfg(target_arch = "x86_64")]
         WideProducts::Avx2(avx2) => stats_native_with_tail(simd, avx2, u, v),
@@ -153,15 +154,15 @@ fn rotate_pair(u: i32, v: i32, [cos, sin]: [i32; 2]) -> (i32, i32) {
 /// Rotates each `(u, v)` by [`rotate_pair`]: the coefficients whose
 /// § 7.14.6 inverse with `[cos, sin]` returns `(u, v)`.
 #[cfg(test)]
-pub(crate) fn rotate_scalar(u: &mut [i32], v: &mut [i32], rotation: [i32; 2]) {
+pub(crate) fn rotate_scalar(_: SimdBackend, u: &mut [i32], v: &mut [i32], rotation: [i32; 2]) {
     for (cu, cv) in u.iter_mut().zip(v.iter_mut()) {
         (*cu, *cv) = rotate_pair(*cu, *cv, rotation);
     }
 }
 
 /// [`rotate_scalar`] in eight lanes.
-pub(crate) fn rotate_simd(u: &mut [i32], v: &mut [i32], rotation: [i32; 2]) {
-    super::encode_simd!(simd => rotate_kernel(simd, u, v, rotation));
+pub(crate) fn rotate_simd(backend: SimdBackend, u: &mut [i32], v: &mut [i32], rotation: [i32; 2]) {
+    super::encode_simd!(Some(backend), simd => rotate_kernel(simd, u, v, rotation));
 }
 
 /// The final group ([`last_group`]) is rotated from the original
@@ -247,20 +248,22 @@ mod tests {
 
     #[test]
     fn stats_widens_signed_products_in_every_lane() {
+        let backend = crate::test_simd_backend();
         for lane in 0..16 {
             let (mut u, mut v) = ([1; 16], [-1; 16]);
             u[lane] = i32::MIN;
             v[lane] = i32::MAX;
-            assert_eq!(stats_simd(&u, &v), stats_scalar(&u, &v));
+            assert_eq!(stats_simd(backend, &u, &v), stats_scalar(backend, &u, &v));
         }
     }
 
     #[test]
     fn rotation_rounds_halfway_values_away_from_zero() {
+        let backend = crate::test_simd_backend();
         let u = [127, 128, 129, -127, -128, -129, 384, -384];
         let (mut actual, mut expected) = ((u, [0; 8]), (u, [0; 8]));
-        rotate_scalar(&mut expected.0, &mut expected.1, [181, 181]);
-        rotate_simd(&mut actual.0, &mut actual.1, [181, 181]);
+        rotate_scalar(backend, &mut expected.0, &mut expected.1, [181, 181]);
+        rotate_simd(backend, &mut actual.0, &mut actual.1, [181, 181]);
         assert_eq!(actual, expected);
     }
 
@@ -272,12 +275,13 @@ mod tests {
             v in prop::collection::vec(-40_000i32..5_000_000, 0..70),
             rotation in 0..6usize,
         ) {
-            prop_assert_eq!(stats_scalar(&u, &v), stats_simd(&u, &v));
+            let backend = crate::test_simd_backend();
+            prop_assert_eq!(stats_scalar(backend, &u, &v), stats_simd(backend, &u, &v));
             let len = u.len().min(v.len());
             let (mut su, mut sv) = (u[..len].to_vec(), v[..len].to_vec());
             let (mut vu, mut vv) = (su.clone(), sv.clone());
-            rotate_scalar(&mut su, &mut sv, CCTX_MTX[rotation]);
-            rotate_simd(&mut vu, &mut vv, CCTX_MTX[rotation]);
+            rotate_scalar(backend, &mut su, &mut sv, CCTX_MTX[rotation]);
+            rotate_simd(backend, &mut vu, &mut vv, CCTX_MTX[rotation]);
             prop_assert_eq!((su, sv), (vu, vv));
         }
 
@@ -289,9 +293,10 @@ mod tests {
             v in -90_000i32..60_000,
             rotation in 0..6usize,
         ) {
+            let backend = crate::test_simd_backend();
             let [c, s] = CCTX_MTX[rotation];
             let (mut p, mut q) = ([u], [v]);
-            rotate_simd(&mut p, &mut q, [c, s]);
+            rotate_simd(backend, &mut p, &mut q, [c, s]);
             let back_u = round2_signed_i32(p[0] * c - q[0] * s, PREC_BITS);
             let back_v = round2_signed_i32(p[0] * s + q[0] * c, PREC_BITS);
             let slack = 2 + (u.abs() + v.abs()) / 256;
@@ -301,6 +306,7 @@ mod tests {
 
     #[test]
     fn simd_matches_scalar_at_every_tail_length() {
+        let backend = crate::test_simd_backend();
         for len in tail_lengths(LANES) {
             let values = |seed| -> Vec<i32> {
                 test_samples(len + GUARDS, 16, seed)
@@ -310,15 +316,15 @@ mod tests {
             };
             let (u, v) = (values(1), values(2));
             assert_eq!(
-                stats_simd(&u[..len], &v),
-                stats_scalar(&u[..len], &v),
+                stats_simd(backend, &u[..len], &v),
+                stats_scalar(backend, &u[..len], &v),
                 "{len}"
             );
             for rotation in [[181, 181], [256, 0], [-128, 222]] {
                 let (mut su, mut sv) = (u[..len].to_vec(), v.clone());
                 let (mut vu, mut vv) = (su.clone(), sv.clone());
-                rotate_scalar(&mut su, &mut sv, rotation);
-                rotate_simd(&mut vu, &mut vv, rotation);
+                rotate_scalar(backend, &mut su, &mut sv, rotation);
+                rotate_simd(backend, &mut vu, &mut vv, rotation);
                 assert_eq!((&vu, &vv), (&su, &sv), "{len}");
                 assert_eq!(vv[len..], v[len..]);
             }

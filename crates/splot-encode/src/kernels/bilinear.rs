@@ -9,7 +9,8 @@
 //! Samples have at most 10 bits and the weights of a phase add up to at most
 //! 64, so a weighted sum and its rounding fit a `u16` lane.
 
-use fearless_simd::{Simd, SimdBase, u8x32, u16x16, u32x8};
+use fearless_simd::{Simd, SimdBase, SimdInt, SimdIntWiden, u8x32, u16x16, u32x8};
+use splot_core::simd::SimdBackend;
 use splot_recon::ReconSample;
 
 use super::BlockDims;
@@ -21,12 +22,19 @@ mod bytes;
 /// Rounded element-wise average `((a + b + 1) >> 1)` of two contiguous
 /// `dims` blocks into `dst`.
 #[inline]
-pub(crate) fn rounded_average<T: ReconSample>(a: &[T], b: &[T], dst: &mut [T], dims: BlockDims) {
+pub(crate) fn rounded_average<T: ReconSample>(
+    backend: Option<SimdBackend>,
+    a: &[T],
+    b: &[T],
+    dst: &mut [T],
+    dims: BlockDims,
+) {
     let n = dims.width() * dims.height();
-    super::encode_simd!(simd => rounded_average_simd(simd, &a[..n], &b[..n], &mut dst[..n]));
+    super::encode_simd!(backend, simd => rounded_average_simd(simd, &a[..n], &b[..n], &mut dst[..n]));
 }
 
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn rounded_average_simd<S: Simd, T: ReconSample>(simd: S, a: &[T], b: &[T], dst: &mut [T]) {
     if dst.len() >= 32
         && let (Some(a), Some(b), Some(dst)) =
@@ -229,6 +237,7 @@ fn interpolate<S: Simd, T: ReconSample>(
 /// zero. A row wider than 64 is predicted as a block with rows of 64.
 #[inline]
 pub(crate) fn fast_bilinear_predict<T: ReconSample>(
+    backend: Option<SimdBackend>,
     pred: &[T],
     pred_stride: usize,
     dst: &mut [T],
@@ -239,7 +248,7 @@ pub(crate) fn fast_bilinear_predict<T: ReconSample>(
     let dst = &mut dst[..width * height];
     if let (Some(pred), Some(dst)) = (T::u16_slice(pred), T::u16_slice_mut(dst))
         && splot_recon::encode_v4::motion::fast_bilinear_predict_v4(
-            crate::simd_backend(),
+            backend,
             pred,
             pred_stride,
             dst,
@@ -255,9 +264,9 @@ pub(crate) fn fast_bilinear_predict<T: ReconSample>(
     } else {
         (dst.len(), pred_stride, dims)
     };
-    for (y, dst) in dst.chunks_exact_mut(len).enumerate() {
-        let pred = &pred[y * pred_stride..];
-        super::encode_simd!(simd => {
+    super::encode_simd!(backend, simd => {
+        for (y, dst) in dst.chunks_exact_mut(len).enumerate() {
+            let pred = &pred[y * pred_stride..];
             if width >= 16
                 && let (Some(pred), Some(dst)) = (T::u8_slice(pred), T::u8_slice_mut(dst))
             {
@@ -265,11 +274,12 @@ pub(crate) fn fast_bilinear_predict<T: ReconSample>(
             } else {
                 fast_bilinear_predict_simd(simd, (pred, step), pred_stride, dst, dims, frac);
             }
-        });
-    }
+        }
+    });
 }
 
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn fast_bilinear_predict_simd<S: Simd, T: ReconSample>(
     simd: S,
     pred: (&[T], usize),
@@ -302,15 +312,19 @@ fn fast_bilinear_predict_simd<S: Simd, T: ReconSample>(
 /// compared rows only and is at most 64 wide.
 #[inline]
 pub(crate) fn fast_bilinear_sad<T: ReconSample>(
+    backend: Option<SimdBackend>,
     src: (&[T], usize),
     pred: (&[T], usize),
     dims: BlockDims,
     frac: (u32, u32),
     row_step: usize,
 ) -> u64 {
-    if let (Some(src_samples), Some(pred_samples)) = (T::u16_slice(src.0), T::u16_slice(pred.0))
+    if frac == (0, 4)
+        && row_step == 1
+        && dims.width() >= 32
+        && let (Some(src_samples), Some(pred_samples)) = (T::u16_slice(src.0), T::u16_slice(pred.0))
         && let Some(sum) = splot_recon::encode_v4::motion::fast_bilinear_sad_v4(
-            crate::simd_backend(),
+            backend,
             (src_samples, src.1),
             (pred_samples, pred.1),
             (dims.width(), dims.height() * row_step),
@@ -324,9 +338,9 @@ pub(crate) fn fast_bilinear_sad<T: ReconSample>(
         && let (Some(src_samples), Some(pred_samples)) = (T::u8_slice(src.0), T::u8_slice(pred.0))
     {
         let (src, pred) = ((src_samples, src.1), (pred_samples, pred.1));
-        return super::encode_simd!(simd => bytes::sad(simd, src, pred, dims, frac, row_step));
+        return super::encode_simd!(backend, simd => bytes::sad(simd, src, pred, dims, frac, row_step));
     }
-    super::encode_simd!(simd => fast_bilinear_sad_simd(simd, src, pred, dims, frac, row_step))
+    super::encode_simd!(backend, simd => fast_bilinear_sad_simd(simd, src, pred, dims, frac, row_step))
 }
 
 /// The [`fast_bilinear_sad`]s of the predictions half a sample before and after
@@ -334,13 +348,14 @@ pub(crate) fn fast_bilinear_sad<T: ReconSample>(
 /// `pred` starts one sample before the position. `dims` is at most 64 wide.
 #[inline]
 pub(crate) fn half_sample_sads<T: ReconSample>(
+    backend: Option<SimdBackend>,
     src: (&[T], usize),
     pred: (&[T], usize),
     dims: BlockDims,
     beside: usize,
     row_step: usize,
 ) -> [u64; 2] {
-    let sums = super::encode_simd!(simd => {
+    let sums = super::encode_simd!(backend, simd => {
         if dims.width() >= 16
             && let (Some(src_bytes), Some(pred_bytes)) = (T::u8_slice(src.0), T::u8_slice(pred.0))
         {
@@ -353,7 +368,8 @@ pub(crate) fn half_sample_sads<T: ReconSample>(
     sums.map(|sum| u64::from(sum) * row_step as u64)
 }
 
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn half_sample_sads_simd<S: Simd, T: ReconSample>(
     simd: S,
     (src, src_stride): (&[T], usize),
@@ -384,8 +400,50 @@ fn half_sample_sads_simd<S: Simd, T: ReconSample>(
     sums.map(SimdBase::reduce_sum)
 }
 
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn diagonal_sad<S: Simd, T: ReconSample, const W: usize, const P: usize>(
+    simd: S,
+    (src, ss): (&[T], usize),
+    (pred, ps): (&[T], usize),
+    rows: usize,
+) -> u64 {
+    let line = {
+        #[inline(always)]
+        |r: &[T; P], x: usize| {
+            T::lanes(simd, &r[x..].as_chunks().0[0]) + T::lanes(simd, &r[x + 1..].as_chunks().0[0])
+        }
+    };
+    let src = super::distortion::window(src, ss, rows, W);
+    let pred = super::distortion::window(pred, ps, rows + 1, P);
+    let mut acc = [u16x16::splat(simd, 0); 4];
+    let mut prev = acc;
+    for (k, v) in prev[..W / 16].iter_mut().enumerate() {
+        *v = line(&pred.as_chunks().0[0], k * 16);
+    }
+    for (s, r) in src
+        .array_windows::<W>()
+        .step_by(ss)
+        .zip(pred[ps..].array_windows::<P>().step_by(ps))
+    {
+        for k in 0..W / 16 {
+            let t = line(r, k * 16);
+            let b = (prev[k] + t + 2) >> 2;
+            prev[k] = t;
+            let a = T::lanes(simd, &s[k * 16..].as_chunks().0[0]);
+            acc[k] += (a - b).cast_signed().abs().cast_unsigned();
+        }
+    }
+    let mut total = u32x8::splat(simd, 0);
+    for v in acc {
+        total += v.pairwise_widening_add();
+    }
+    u64::from(total.reduce_sum())
+}
+
 /// Keeps two sums, because one waits for each addition.
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn fast_bilinear_sad_simd<S: Simd, T: ReconSample>(
     simd: S,
     (src, src_stride): (&[T], usize),
@@ -394,6 +452,15 @@ fn fast_bilinear_sad_simd<S: Simd, T: ReconSample>(
     frac: (u32, u32),
     row_step: usize,
 ) -> u64 {
+    if frac == (4, 4) && row_step == 1 && dims.height() <= 64 && src_stride != 0 && pred_stride != 0
+    {
+        let (a, b, h) = ((src, src_stride), (pred, pred_stride), dims.height());
+        match dims.width() {
+            32 => return diagonal_sad::<_, _, 32, 33>(simd, a, b, h),
+            64 => return diagonal_sad::<_, _, 64, 65>(simd, a, b, h),
+            _ => {}
+        }
+    }
     let mut sums = [u32x8::splat(simd, 0); 2];
     interpolate(
         simd,

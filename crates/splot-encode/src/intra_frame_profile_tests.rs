@@ -112,9 +112,7 @@ fn profiles_that_do_not_allow_the_chroma_format_are_refused() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_requested_profiles_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (chroma, bit_depth, profile) in CASES {
         let (units, recon) = profile_stream((chroma, bit_depth), Some(profile), 1);
         let name = format!("profile{chroma:?}{bit_depth:?}{profile}");

@@ -38,20 +38,21 @@ pub struct FramePlanInfo {
     pub frame_index: u64,
     /// Zero-based input (display) index.
     pub display_index: u64,
-    /// Frame type.
+    /// Frame type; an intra-only frame counts as a key frame.
     pub frame_type: FrameType,
     /// Depth in the mini-GOP hierarchy; `0` for key frames and the last frame
     /// of each mini-GOP.
     pub layer: u8,
     /// Lookahead estimate of the frame's coding cost: the sum of its blocks'
-    /// best SATD on the downscaled luma, each at least a floor. For a key
+    /// best SATD on the downscaled luma, each at least a floor. For an intra
     /// frame of screen content, the contrast between its luma samples.
     pub complexity: u64,
     /// The complexity of a frame whose blocks all cost the floor. Below
     /// twice this value, the controller uses the model for flat frames.
     pub min_complexity: u64,
-    /// The lookahead's suggested change to the base qindex: negative for
-    /// frames that later frames predict from.
+    /// The lookahead's suggested change to the base qindex: lower for frames
+    /// that later frames predict from, and above zero for frames that few or no
+    /// frames predict from.
     pub qindex_offset: i16,
     /// Sample bit depth; it sets the qindex range `1..=`[`max_qindex`].
     pub bit_depth: BitDepth,
@@ -61,8 +62,8 @@ pub struct FramePlanInfo {
 
 /// Picks per-frame quantizers and learns from the coded result.
 ///
-/// The encoder codes the input as a sequence of steps: a key frame alone, or
-/// a mini-GOP. Before each step it calls [`Self::plan_window`] once. Then it
+/// The encoder codes the input as a sequence of steps: the first frame of a
+/// scene alone, or a mini-GOP. Before each step it calls [`Self::plan_window`] once. Then it
 /// codes the frames of that step in waves of frames that read the same
 /// references: [`Self::frame_qp`] for each frame of the wave in coding order,
 /// then [`Self::update`] for each frame and [`Self::update_show_existing`] for
@@ -320,7 +321,13 @@ pub struct Vbr {
     horizon: i64,
     /// Largest underspend and overspend the drift holds.
     drift_limits: (i64, i64),
-    model_q8: [[Option<u64>; 2]; CLASSES],
+    /// The models of natural and of screen content.
+    model_q8: [[[Option<u64>; 2]; CLASSES]; 2],
+    /// Whether the last window was screen content.
+    is_screen: bool,
+    /// The display index after the last frame whose window repays the debt of
+    /// screen content.
+    debt_end: u64,
     /// Bits spent minus bits budgeted so far, within `drift_limits`.
     drift: i64,
     /// Bits spent minus bits budgeted so far, without limits.
@@ -357,7 +364,9 @@ impl Vbr {
             frame_bits,
             horizon,
             drift_limits,
-            model_q8: [[None; 2]; CLASSES],
+            model_q8: [[[None; 2]; CLASSES]; 2],
+            is_screen: false,
+            debt_end: 0,
             drift: 0,
             excess: 0,
             base: 128,
@@ -392,7 +401,7 @@ impl Vbr {
 
     fn predict(&self, info: &FramePlanInfo, qindex: u16) -> u64 {
         let class = class(info);
-        let [detail, flat] = self.model_q8[class];
+        let [detail, flat] = self.model_q8[usize::from(info.is_screen)][class];
         let initial = if info.is_screen {
             INITIAL_SCREEN_MODEL_Q8
         } else {
@@ -425,7 +434,8 @@ impl Vbr {
         let divisor = u128::from(divisor(stats.qp, frame.bit_depth, frame.is_screen));
         let observed =
             ((u128::from(stats.bits) * divisor) << 8) / u128::from(frame.complexity.max(1));
-        let model = &mut self.model_q8[class(&frame)][usize::from(is_flat(&frame))];
+        let models = &mut self.model_q8[usize::from(frame.is_screen)];
+        let model = &mut models[class(&frame)][usize::from(is_flat(&frame))];
         let blended = model.map_or(observed, |k| (3 * u128::from(k) + observed) / 4);
         *model = Some(u64::try_from(blended).unwrap_or(u64::MAX));
         Some(frame)
@@ -450,14 +460,19 @@ impl RateController for Vbr {
     /// `horizon` frames, within a quarter and twice the target. A window without
     /// a new frame holds the last frames before a key frame or the end of the
     /// input. They repay the whole drift, but not more than the `excess` of the
-    /// stream. Screen content repays over `VBR_DEBT_FRAMES`, counts only the
-    /// share of a key frame that its window repays, and moves the qindex at most
-    /// by `SCREEN_QINDEX_STEPS`. Its last frames repay only what is above the rate
+    /// stream. Screen content, and the natural content next after it, repay over
+    /// `VBR_DEBT_FRAMES`. Screen content counts only the share of a key frame
+    /// that its window repays, and moves the qindex at most by
+    /// `SCREEN_QINDEX_STEPS`. Its last frames repay only what is above the rate
     /// error that VBR accepts, 2%, because their size hardly depends on the
     /// qindex.
     fn plan_window(&mut self, window: &[FramePlanInfo]) {
         let first = window.first();
         let is_screen = first.is_some_and(|info| info.is_screen);
+        if self.is_screen != is_screen {
+            self.is_screen = is_screen;
+            self.planned_end = 0;
+        }
         let is_first = self.planned_end == 0;
         let ends = window
             .iter()
@@ -469,15 +484,20 @@ impl RateController for Vbr {
         let target = window.iter().fold(0i64, |sum, info| {
             sum.saturating_add(self.budget(info.display_index) as i64)
         });
-        let horizon = match (ending, is_screen) {
-            (true, _) => frames,
-            (false, true) => frames.max(VBR_DEBT_FRAMES),
-            (false, false) => frames.max(self.horizon),
+        let start = first.map_or(0, |info| info.display_index);
+        if is_screen {
+            self.debt_end = start.saturating_add(VBR_DEBT_FRAMES as u64);
+        }
+        let horizon = if ending {
+            frames
+        } else if start < self.debt_end {
+            frames.max(VBR_DEBT_FRAMES)
+        } else {
+            frames.max(self.horizon)
         };
         let mut drift = i128::from(self.drift);
         if ending {
-            let coded = first.map_or(0, |info| info.display_index);
-            let tolerance = i128::from(coded) * i128::from(self.frame_bits) / 50;
+            let tolerance = i128::from(start) * i128::from(self.frame_bits) / 50;
             let tolerance = if is_screen { tolerance } else { 0 };
             drift = drift.min((i128::from(self.excess) - tolerance).max(0));
         }
@@ -771,7 +791,6 @@ impl FirstPass {
     /// Returns a configuration error, or a coding error when the frame coder
     /// cannot be set up.
     pub fn new(config: &crate::Config) -> Result<Self> {
-        config.validate()?;
         Ok(Self {
             encoder: crate::Encoder::new(config.first_pass_config()?)?,
             bits: Vec::new(),

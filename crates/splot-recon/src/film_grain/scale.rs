@@ -8,8 +8,8 @@ use fearless_simd::{Simd, i8x64, i16x16, prelude::*, u8x64, u16x16};
 use crate::{ReconSample, Result};
 
 use super::{
-    GrainLanes, NoiseParams, PackedScaleLut, ScaleLut, ScaleTable, SimdBackend, add_noise_vector,
-    last_group, store_last_group, validate_noise_max,
+    GrainLanes, NoiseParams, PackedScaleLut, ScaleLut, ScaleTable, add_noise_vector, last_group,
+    store_last_group, validate_noise_max,
 };
 
 #[inline(always)]
@@ -182,24 +182,8 @@ fn map_row_with_noise<T: Copy + Default, const N: usize>(
 }
 
 #[inline(always)]
-pub(super) fn scale_index_row<S: Simd>(
-    simd: S,
-    backend: SimdBackend,
-    scale: &mut [i16],
-    index: &[i16],
-    lut: &ScaleLut,
-) {
+pub(super) fn scale_index_row<S: Simd>(simd: S, scale: &mut [i16], index: &[i16], lut: &ScaleLut) {
     let extra_bits = lut.bit_depth - 8;
-    #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = backend.avx512_v4()
-        && let ScaleTable::Bytes { table, .. } = &lut.table
-        && scale.len().min(index.len()) >= 32
-    {
-        crate::avx512_v4::film_grain_scale_index(v4, scale, index, table, extra_bits);
-        return;
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = backend;
     splot_core::in_scope!(simd, {
         let zero = i16x16::splat(simd, 0);
         let load_clamped = |src: &[i16; 64]| {
@@ -250,29 +234,12 @@ fn add_flat_noise_lanes<S: Simd, L: GrainLanes>(
 #[inline(always)]
 pub(super) fn add_luma_noise_row<S: Simd, T: ReconSample>(
     simd: S,
-    backend: SimdBackend,
     dst: &mut [T],
     src: &[T],
     lut: &ScaleLut,
     noise: &[i16],
     params: NoiseParams,
 ) -> Result<()> {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = backend.avx512_v4() {
-        let len = dst.len().min(src.len()).min(noise.len());
-        if len >= 32 {
-            validate_noise_max::<T>(params.max)?;
-            if let (Some(dst), Some(src)) = (T::u8_slice_mut(dst), T::u8_slice(src)) {
-                crate::avx512_v4::film_grain_add_luma_u8(v4, dst, src, lut, noise, params);
-                return Ok(());
-            } else if let (Some(dst), Some(src)) = (T::u16_slice_mut(dst), T::u16_slice(src)) {
-                crate::avx512_v4::film_grain_add_luma_u16(v4, dst, src, lut, noise, params);
-                return Ok(());
-            }
-        }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = backend;
     splot_core::in_scope!(simd, {
         match &lut.table {
             ScaleTable::Flat(flat) => {

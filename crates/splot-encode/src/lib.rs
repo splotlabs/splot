@@ -122,8 +122,8 @@ pub mod y4m;
 
 pub use cancel::CancelToken;
 pub use config::{
-    Config, FilmGrainBlockSize, MAX_FRAME_DIMENSION, PresetOrigin, RateControlMode, ResolvedConfig,
-    ResolvedPreset, TileLayout, Tune,
+    Config, ContentClass, FilmGrainBlockSize, MAX_FRAME_DIMENSION, PresetOrigin, RateControlMode,
+    ResolvedConfig, ResolvedPreset, TileLayout, Tune,
 };
 pub use content::{
     ChromaSamplePosition, ContentDescription, ContentLightLevel, FrameHash, FrameMetadata,

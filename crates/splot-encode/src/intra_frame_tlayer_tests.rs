@@ -283,9 +283,7 @@ fn temporal_layers_refuse_long_key_frame_intervals() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_temporal_layer_streams_at_each_operating_point() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for case in TLAYER_CASES {
         let (config, packets, expected) = tlayer_stream(case, &[], 1);
         let size = (config.width, config.height);
@@ -666,9 +664,7 @@ fn wide_order_hint_keyint_above_255_decodes_with_temporal_layers_and_ras() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_explicit_output_and_wide_order_hint_temporal_layers() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for case in [TLAYER_CASES[0], TLAYER_CASES[1]] {
         let (cfg, packets, expected) = explicit_tlayer_stream(case, &[("layer_records", "2")], 1);
         let size = (cfg.width, cfg.height);

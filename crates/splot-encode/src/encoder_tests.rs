@@ -74,7 +74,7 @@ impl FakeCoder {
             frame_type: plan.frame_type,
             display_index: plan.display_index,
             reference: None,
-            next: None,
+            settled: None,
             tip_output: None,
             bru_inactive: None,
             bru_source: None,
@@ -278,11 +278,12 @@ fn codes_frames_in_order_with_stats() -> Result<()> {
     Ok(())
 }
 
-/// The first frame selects one row for the planner, the lookahead, the
+/// The first key frame selects one row for the planner, the lookahead, the
 /// sequence tools and the frame coder: a stream that selects a row is the
-/// stream of an encoder that has only this row.
+/// stream of an encoder that has only this row. The packet delay is the one of
+/// the slower row.
 #[test]
-fn the_first_frame_selects_one_row_for_the_sequence() -> Result<()> {
+fn the_first_key_frame_selects_one_row_for_the_sequence() -> Result<()> {
     let mut config = Config::new(64, 64);
     config.preset = Preset::new(10)?;
     let [natural, screen] = config.validated_presets(|_, _| {})?;
@@ -295,32 +296,29 @@ fn the_first_frame_selects_one_row_for_the_sequence() -> Result<()> {
         tcq: crate::preset::Levels::all(true),
         ..screen
     };
-    let stream = |rows: &[PresetParams; 2], text: bool| -> Result<_> {
+    let stream = |rows: &[PresetParams; 2], text: Option<usize>| -> Result<_> {
         let rate_control = rate_controller(&config)?;
         let mut encoder = Encoder::open(config.clone(), rows, rate_control, false)?;
-        let mut delays = vec![encoder.packet_delay()];
         for pts in 0..9 {
             let luma = (0..64 * 64).map(|i| match (i % 64 + 2 * pts, i / 64) {
-                (x, y) if text => 20 + 210 * u16::from((x * 7 + y * 3) % 11 < 3),
+                _ if text.is_some_and(|start| pts < start) => 16,
+                (x, y) if text.is_some() => 20 + 210 * u16::from((x * 7 + y * 3) % 11 < 3),
                 (x, y) => 60 + ((x * 37 + y * 91 + x * y * 13) % 97) as u16,
             });
             let planes = [luma.collect(), vec![128; 32 * 32], vec![128; 32 * 32]];
             encoder.send_frame(SourceFrame::new(&config, pts as u64, planes)?)?;
         }
-        delays.push(encoder.packet_delay());
+        let delay = encoder.packet_delay();
         encoder.flush()?;
-        Ok((drain(&mut encoder)?, delays))
+        Ok((drain(&mut encoder)?, delay))
     };
     let rows = [natural, screen];
-    let (packets, delays) = stream(&rows, true)?;
-    let (screen_packets, screen_delays) = stream(&[screen; 2], true)?;
-    assert_eq!(packets, screen_packets);
-    assert_eq!(delays[1], screen_delays[1]);
-    let (packets, delays) = stream(&rows, false)?;
-    let (natural_packets, natural_delays) = stream(&[natural; 2], false)?;
-    assert_eq!(packets, natural_packets);
-    assert_eq!(delays, natural_delays);
-    assert!(natural_delays[1].frames > screen_delays[1].frames);
+    for (text, row) in [(None, natural), (Some(0), screen), (Some(3), screen)] {
+        let (packets, delay) = stream(&rows, text)?;
+        assert_eq!(packets, stream(&[row; 2], text)?.0, "text from {text:?}");
+        assert_eq!(delay, stream(&[natural; 2], text)?.1, "text from {text:?}");
+        assert!(delay.frames > stream(&[screen; 2], text)?.1.frames);
+    }
     Ok(())
 }
 
@@ -416,19 +414,19 @@ fn progress_counts_the_superblocks_of_a_frame() -> Result<()> {
     let [searched] = at_commit.as_deref().unwrap_or(&[]) else {
         return Err(Error::Failed);
     };
-    assert!((0.999..1.0).contains(searched), "{searched}");
+    assert!((0.999..=1.0).contains(searched), "{searched}");
     assert_eq!(progress.frames().to_bits(), 1f64.to_bits());
     Ok(())
 }
 
-/// Codes `frames` frames of a 64x64 texture panning by `shift` samples a
+/// Codes 24 frames of a 64x64 texture panning by `shift` samples a
 /// frame, with a new texture from frame `cut`, through the fake coder.
 fn textured(rate_control: RateControlMode, shift: usize, cut: u64) -> Result<Vec<Packet>> {
     let mut config = Config::new(64, 64);
     config.rate_control = rate_control;
     config.preset_overrides = crate::test_support::tool_overrides(6);
     let mut encoder = Encoder::with_coder(config.clone(), Box::new(FakeCoder { fail_at: None }))?;
-    for pts in 0..12 {
+    for pts in 0..24 {
         let scene = u32::from(pts >= cut);
         let frame = crate::lookahead::tests::frame(&config, pts, shift * pts as usize, scene);
         encoder.send_frame(frame)?;
@@ -439,34 +437,27 @@ fn textured(rate_control: RateControlMode, shift: usize, cut: u64) -> Result<Vec
 
 #[test]
 fn a_scene_cut_starts_a_key_frame() -> Result<()> {
-    let packets = textured(RateControlMode::ConstantQp { qp: 40 }, 2, 9)?;
+    let packets = textured(RateControlMode::ConstantQp { qp: 40 }, 2, 19)?;
     let keys: Vec<u64> = packets
         .iter()
         .filter(|packet| packet.frame_type == FrameType::Key)
         .map(|packet| packet.pts)
         .collect();
-    assert_eq!(keys, [0, 9]);
+    assert_eq!(keys, [0, 19]);
     Ok(())
 }
 
 /// The key frames and the bytes of 40 frames of `config` through the fake
-/// coder, drained after every `chunk` frames. `content(index)` gives the pan,
-/// the scene and the key request of a frame.
+/// coder, drained after every `chunk` frames.
 fn cut_stream(
     config: &Config,
-    content: &dyn Fn(u64) -> (usize, u32, bool),
+    content: &dyn Fn(u64) -> SourceFrame,
     chunk: u64,
 ) -> Result<(Vec<u64>, Vec<u8>)> {
     let mut encoder = Encoder::with_coder(config.clone(), Box::new(FakeCoder { fail_at: None }))?;
     let mut packets = Vec::new();
     for pts in 0..40 {
-        let (shift, scene, request) = content(pts);
-        let frame = crate::lookahead::tests::frame(config, pts, shift, scene);
-        encoder.send_frame(if request {
-            frame.with_key_frame()
-        } else {
-            frame
-        })?;
+        encoder.send_frame(content(pts))?;
         if (pts + 1) % chunk == 0 {
             packets.extend(drain(&mut encoder)?);
         }
@@ -499,6 +490,7 @@ fn a_flash_starts_no_key_frame() -> Result<()> {
     for (preset, overrides) in rows {
         let mut config = Config::new(64, 64);
         config.preset = Preset::new(preset)?;
+        config.rate_control = RateControlMode::Crf { crf: 30 };
         let named = |&(name, value): &(&str, &str)| (name.to_owned(), value.to_owned());
         config.preset_overrides = overrides.iter().map(named).collect();
         let waits = overrides.len() < low_delay.len();
@@ -512,7 +504,11 @@ fn a_flash_starts_no_key_frame() -> Result<()> {
                         "flash and cut" if pts >= at + 2 => 3,
                         _ => u32::from(pts == at),
                     };
-                    (shift, scene, case == "flash with a request" && pts == at)
+                    let frame = crate::lookahead::tests::frame(&config, pts, shift, scene);
+                    if case == "flash with a request" && pts == at {
+                        return frame.with_key_frame();
+                    }
+                    frame
                 };
                 let keys = match case {
                     "flash" if waits => vec![0],
@@ -527,6 +523,53 @@ fn a_flash_starts_no_key_frame() -> Result<()> {
                     assert!(each == other, "{context} chunk {chunk}: {:?}", other.0);
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// Changes of the scene that take several frames, each with its key frames. A
+/// flash or a fade starts none. A scene starts after a frame that blends it with
+/// the scene before, and a still one where a fade is complete, when the lookahead
+/// shows its first 9 frames. The call pattern changes no decision.
+#[test]
+fn a_change_over_several_frames_starts_at_most_one_key_frame() -> Result<()> {
+    use crate::lookahead::tests::{BLEND, shot};
+    type Content<'a> = &'a dyn Fn(u64) -> (u32, usize);
+    let fade = |pts: u64| match pts {
+        ..8 => (0, 16),
+        8..16 => (0, 30 - 2 * pts as usize),
+        16 => (0, 0),
+        _ => (1, 16.min(2 * (pts as usize - 16))),
+    };
+    let flash = |frames: u64| move |pts| (u32::from((20..20 + frames).contains(&pts)), 16);
+    let blend = |pts: u64| match pts {
+        ..20 => (0, 16),
+        20 => (BLEND, 16),
+        _ => (1000, 16),
+    };
+    let cases: [(&str, Content<'_>, usize, &[u64]); 6] = [
+        ("flash of 2", &flash(2), 2, &[0]),
+        ("flash of 3", &flash(3), 2, &[0]),
+        ("flash of 4", &flash(4), 2, &[0]),
+        ("blend", &blend, 2, &[0, 21]),
+        ("fade to a still scene", &fade, 0, &[0, 24]),
+        ("fade to a pan", &fade, 3, &[0]),
+    ];
+    let crf = RateControlMode::Crf { crf: 30 };
+    let vbr = RateControlMode::Vbr { bitrate_kbps: 300 };
+    for (preset, rate_control) in [(0, crf), (6, crf), (8, crf), (10, crf), (8, vbr)] {
+        let mut config = Config::new(128, 128);
+        config.preset = Preset::new(preset)?;
+        config.rate_control = rate_control;
+        for (case, content, pan, keys) in cases {
+            let is_short = preset == 10 || rate_control == vbr;
+            let keys = if is_short && pan == 0 { &[0] } else { keys };
+            let content = |pts| shot(&config, pts, pan * pts as usize, content(pts));
+            let each = cut_stream(&config, &content, 1)?;
+            assert_eq!(each.0, keys, "preset {preset} {case}");
+            let once = cut_stream(&config, &content, 40)?;
+            assert!(each == once, "preset {preset} {case}: {:?}", once.0);
         }
     }
     Ok(())
@@ -616,7 +659,8 @@ fn a_window_searches_against_the_last_coded_frame() -> Result<()> {
     Ok(())
 }
 
-/// Encodes 20 panning frames `width` wide in `tiles` with a cut at 11,
+/// Encodes 48 panning frames `width` wide in `tiles` with a cut at 33, right
+/// after the frames that a plan reads,
 /// sending them `sends` at a time and then receiving up to `receives`
 /// packets, until the input ends.
 fn interleaved(
@@ -631,10 +675,10 @@ fn interleaved(
     let mut encoder = Encoder::new(config.clone())?;
     let mut bytes = Vec::new();
     let mut next = 0;
-    while next < 20 {
+    while next < 48 {
         for _ in 0..sends() {
-            if next < 20 {
-                let scene = u32::from(next >= 11);
+            if next < 48 {
+                let scene = u32::from(next >= 33);
                 let frame = crate::lookahead::tests::frame(&config, next, 2 * next as usize, scene);
                 encoder.send_frame(frame)?;
                 next += 1;
@@ -651,7 +695,7 @@ fn interleaved(
     for packet in drain(&mut encoder)? {
         bytes.extend(packet.data);
     }
-    assert_eq!(encoder.progress().frames().to_bits(), 20f64.to_bits());
+    assert_eq!(encoder.progress().frames().to_bits(), 48f64.to_bits());
     Ok(bytes)
 }
 
@@ -688,7 +732,7 @@ fn output_does_not_depend_on_the_call_pattern() -> Result<()> {
         let per_frame = interleaved(mode.clone(), || 1, || usize::MAX)?;
         assert!(!per_frame.is_empty());
         assert!(
-            per_frame == interleaved(mode.clone(), || 20, || 0)?,
+            per_frame == interleaved(mode.clone(), || 48, || 0)?,
             "{mode:?}"
         );
         for seed in [1, 7, 12_345] {
@@ -788,6 +832,19 @@ fn custom_rate_controller_gets_each_reference_before_the_next_wave() -> Result<(
     let updates = |display| requests.iter().find(|(frame, _)| *frame == display);
     for expected in [(8, 1), (4, 2), (1, 3), (12, 10), (9, 11)] {
         assert_eq!(updates(expected.0), Some(&expected), "{requests:?}");
+    }
+    Ok(())
+}
+
+/// The lookahead sets the packet delay: 64 frames where a mini-GOP can grow to
+/// 32, else two and a half mini-GOPs.
+#[test]
+fn the_mini_gop_size_sets_the_packet_delay() -> Result<()> {
+    for (preset, expected) in [(6, 63), (10, 19)] {
+        let mut config = Config::new(16, 16);
+        config.preset = Preset::new(preset)?;
+        let delay = Encoder::new(config)?.packet_delay().frames;
+        assert_eq!(delay, expected, "preset {preset}");
     }
     Ok(())
 }

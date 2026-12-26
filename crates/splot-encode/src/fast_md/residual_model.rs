@@ -47,6 +47,7 @@ impl SourceResidualCoder<'_> {
             return Ok(first);
         }
         let size = tx_log2(tx.tx_size)?;
+        let backend = syntax.samples.backend();
         for &tx_type in types {
             #[cfg(test)]
             tx_choice::record_tx_evals(1);
@@ -55,7 +56,7 @@ impl SourceResidualCoder<'_> {
             let (_, forward) =
                 self.forward_residual(&tx, syntax, false, &block.residual, coeffs, &mut made)?;
             let len = forward.coeff_width() * forward.coeff_height();
-            let mut cost = coefficient_cost(&coeffs[..len], self.lambda, size)[0];
+            let mut cost = coefficient_cost(backend, &coeffs[..len], self.lambda, size)[0];
             if tx_type != TxType::DctDct {
                 cost += TYPE_COST;
             }
@@ -147,7 +148,13 @@ impl SourceResidualCoder<'_> {
         }
         let dequant_slice = &mut dequant[..len];
         let (nonzero, error) = kernels()
-            .quantize_error(&quantizer, coeffs, levels, dequant_slice)
+            .quantize_error(
+                syntax.samples.backend(),
+                &quantizer,
+                coeffs,
+                levels,
+                dequant_slice,
+            )
             .map_err(kernel)?;
         let parity = syntax
             .parity_hiding(tx)
@@ -202,6 +209,7 @@ impl SourceResidualCoder<'_> {
         block: &mut PrimaryBlock,
     ) -> core::result::Result<Ist, TileWriterError> {
         let (_, _, coeffs) = self.primary(syntax, tx, block)?;
+        let backend = syntax.samples.backend();
         let mut best = (0, Ist::OFF);
         for set in 0..sets {
             for sec_tx_type in 1..=3 {
@@ -211,7 +219,8 @@ impl SourceResidualCoder<'_> {
                     continue;
                 };
                 let layout = secondary_transform_layout(&params)?;
-                let energy = crate::kernels::ist::energy(&layout, coeffs).map_err(kernel)?;
+                let energy =
+                    crate::kernels::ist::energy(backend, &layout, coeffs).map_err(kernel)?;
                 if energy > best.0 {
                     best = (energy, ist);
                 }

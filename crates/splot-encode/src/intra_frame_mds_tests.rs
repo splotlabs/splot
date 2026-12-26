@@ -85,8 +85,9 @@ fn staged_streams_decode_on_any_thread_count() {
 /// of the chroma reference block samples, for the Wiener-NS normal
 /// equations on the § 7.20.2 stripe sources, for the quadrants that both
 /// binary partition paths share, for the reuse of luma transform types, for
-/// the wedge ranking by cell sums and for the TCQ multiplier.
-const P5_GOLDEN: (usize, u64) = (2487, 0xa626_e12b_89e7_7a13);
+/// the wedge ranking by cell sums, for the TCQ multiplier and for
+/// `explicit_ref_frame_map`.
+const P5_GOLDEN: (usize, u64) = (2487, 0xe42e_1ab8_81d0_d5a2);
 
 /// The p5 row, whose MDS0 budgets are open and whose inter-frame intra
 /// shortlist is `intra_modes`, codes the stream of the unstaged search
@@ -169,9 +170,9 @@ fn mds1_streams_decode_on_any_thread_count() {
 /// `full_trials: true` and again for the long-side-first partition order
 /// alone, for the Wiener-NS normal equations on the § 7.20.2 stripe sources,
 /// for the quadrants that both binary partition paths share, for the reuse
-/// of luma transform types, for the wedge ranking by cell sums and for the TCQ
-/// multiplier.
-const FULL_GOLDEN: (usize, u64) = (2545, 0x199b_6896_ac1b_f1ee);
+/// of luma transform types, for the wedge ranking by cell sums, for the TCQ
+/// multiplier and for `explicit_ref_frame_map`.
+const FULL_GOLDEN: (usize, u64) = (2545, 0x02d4_8eff_9666_2e96);
 
 /// `full_trials` 255 gives every candidate a full trial: without the `NONE`
 /// breakout it codes the stream of the old `full_trials: true`, and MDS1
@@ -252,9 +253,7 @@ fn two_pass_streams_decode_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_two_pass_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let (units, _, passes, _) = two_pass_stream(6, 1);
     assert!(passes > 0);
     let avm = avm_decode(
@@ -271,9 +270,7 @@ fn avm_decodes_two_pass_streams_like_splot() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_staged_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     MDS1_PRUNED.set(0);
     let (units, _, _, pruned) = staged_stream(
         Box::leak(Box::new(PresetParams {
@@ -311,7 +308,8 @@ fn reference_intra() -> &'static PresetParams {
 /// and CDEF on; the statistics come from the coded trees, so the stream
 /// decodes to the encoder recon and codes the same bytes on 1, 2 and 8
 /// threads. Frames read references that themselves skipped; with the skip
-/// off no leaf skips and the stream differs.
+/// off no leaf skips and the stream differs. A search with an intra gate
+/// skips no leaf.
 #[test]
 fn reference_intra_skip_streams_decode_on_any_thread_count() {
     INTRA_SKIPPED.set(0);
@@ -348,6 +346,12 @@ fn reference_intra_skip_streams_decode_on_any_thread_count() {
     let (unskipped, ..) = staged_stream(off, 230, 1);
     assert_eq!(INTRA_SKIPPED.get(), 0);
     assert!(unskipped != one, "the skip coded the same stream");
+    let gated = Box::leak(Box::new(PresetParams {
+        intra_gate: Levels::all(0),
+        ..*reference_intra()
+    }));
+    staged_stream(gated, 230, 1);
+    assert_eq!(INTRA_SKIPPED.get(), 0, "a gated search skipped a leaf");
 }
 
 /// AVM decodes the stream with the reference-statistics intra skip like
@@ -355,9 +359,7 @@ fn reference_intra_skip_streams_decode_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_reference_intra_skip_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     INTRA_SKIPPED.set(0);
     let (units, ..) = staged_stream(reference_intra(), 230, 1);
     assert!(INTRA_SKIPPED.get() > 0);
@@ -483,8 +485,9 @@ fn newmv_pruned(margin: u8) -> &'static PresetParams {
 
 /// The length and FNV-1a hash of the p10 stream of [`staged_stream`] at qp
 /// 160, recorded from main ac27288bb before `NEWMV` reference pruning and again
-/// for the TCQ multiplier and for the filters and vectors of the single pass.
-const P10_GOLDEN: (usize, u64) = (13447, 0x3672_37be_8d90_afdc);
+/// for the TCQ multiplier, for the filters and vectors of the single pass and
+/// for `explicit_ref_frame_map`.
+const P10_GOLDEN: (usize, u64) = (13449, 0xd447_6470_82c1_a1e0);
 
 /// `NEWMV` reference pruning skips searches in frames that later frames
 /// reference, under deblocking, CDEF, LR, CCSO and GDF; the stream decodes to
@@ -521,8 +524,9 @@ fn light_leaf(margin: u8) -> &'static PresetParams {
 
 /// The length and FNV-1a hash of the p10 stream of [`staged_stream`] at qp
 /// 160, recorded from main 4ebedb463 before the light leaf decision and again
-/// for the TCQ multiplier and for the filters and vectors of the single pass.
-const P10_LEAF_GOLDEN: (usize, u64) = (13447, 0xc6a4_8e83_71ec_3297);
+/// for the TCQ multiplier, for the filters and vectors of the single pass and
+/// for `explicit_ref_frame_map`.
+const P10_LEAF_GOLDEN: (usize, u64) = (13447, 0xb35e_e7d6_8870_f1c1);
 
 /// The light leaf decision drops more MDS0 candidates in frames that later
 /// frames reference, under deblocking, CDEF, LR, CCSO and GDF; the stream
@@ -613,9 +617,7 @@ fn hme_ref_prune_streams_decode_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_hme_ref_prune_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let mut cfg = config(136, 72, BitDepth::Ten, 10, 160);
     cfg.tiles = TileLayout::Uniform {
         cols_log2: 1,
@@ -783,9 +785,7 @@ fn skip_early_breakout_streams_decode_on_any_thread_count() {
 }
 
 fn assert_avm_mds_override(field: &str, value: &str, source: fn(&Config, usize) -> SourceFrame) {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let mut cfg = config(136, 72, BitDepth::Ten, 6, 160);
     cfg.tiles = TileLayout::Uniform {
         cols_log2: 1,

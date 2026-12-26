@@ -256,21 +256,7 @@ fn validate_plane_samples<T: ReconSample>(
     samples: &Plane<T>,
     max: u16,
 ) -> Result<()> {
-    let vals = samples.samples();
-    if !crate::sample_range::samples_exceed_with(backend, vals, max) {
-        return Ok(());
-    }
-    let (sample_index, value) = vals
-        .iter()
-        .enumerate()
-        .find_map(|(i, s)| (s.to_u16() > max).then_some((i, s.to_u16())))
-        .unwrap_or((0, max));
-    Err(ReconError::SampleOutOfRange {
-        plane,
-        sample_index,
-        value,
-        max,
-    })
+    crate::sample_range::check_samples_with(backend, samples.samples(), max, plane, |i| i)
 }
 
 #[cfg(test)]

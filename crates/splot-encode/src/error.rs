@@ -249,6 +249,20 @@ pub enum Error {
         max: u32,
     },
 
+    /// [`crate::Config::min_keyint`] is above [`crate::Config::keyint`].
+    #[error("min_keyint {min_keyint} is above keyint {keyint}")]
+    MinKeyintAboveKeyint {
+        /// Requested fewest frames to the key frame of a scene cut.
+        min_keyint: u32,
+        /// Requested key frame interval.
+        keyint: u32,
+    },
+
+    /// [`crate::Config::min_keyint`] is set and [`crate::Config::scene_cut`] is
+    /// off.
+    #[error("min_keyint needs scene_cut: without it no scene cut starts a key frame")]
+    MinKeyintWithoutSceneCut,
+
     /// [`crate::Config::cbr_padding`] is set without CBR rate control.
     #[error("CBR padding needs CBR rate control")]
     PaddingWithoutCbr,

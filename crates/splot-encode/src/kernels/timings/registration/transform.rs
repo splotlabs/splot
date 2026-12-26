@@ -62,23 +62,31 @@ fn forward(depth: BitDepth, residual: &[i32]) {
                 )
             },
         );
+        let backend = crate::test_simd_backend();
         let ready = || {
             if tx.pairs_samples() {
                 kernels()
-                    .forward_transform_2d(&tx, residual, &mut vec![0; count])
+                    .forward_transform_2d(backend, &tx, residual, &mut vec![0; count])
                     .unwrap();
             }
             initial()
         };
-        pair!(case, id, ready, |kernel, dst| {
+        let implementation =
+            if tx.pairs_samples() && width == 64 && crate::test_simd_backend().name() == "avx512" {
+                Implementation::new(id, KernelSource::Composite)
+            } else {
+                id.into()
+            };
+        pair!(case, implementation, ready, |kernel, dst| {
             kernel
-                .forward_transform_2d(&tx, black_box(residual), &mut dst[..count])
+                .forward_transform_2d(backend, &tx, black_box(residual), &mut dst[..count])
                 .unwrap();
         });
     }
 }
 
 fn lossless(depth: BitDepth, source: &[u16]) {
+    let backend = crate::test_simd_backend();
     let reference = samples(16, depth, 17);
     let input = std::array::from_fn(|i| i32::from(source[i]) - i32::from(reference[i]));
     for dpcm in [
@@ -100,7 +108,7 @@ fn lossless(depth: BitDepth, source: &[u16]) {
             "",
             "encoder-forward-walsh-hadamard",
             || (),
-            |()| forward_lossless_4x4(black_box(&input), dpcm),
+            |()| forward_lossless_4x4(backend, black_box(&input), dpcm),
             |label, (), output| {
                 let mut restored = [0; 16];
                 inverse_transform_2d_outer_with(
@@ -118,6 +126,7 @@ fn lossless(depth: BitDepth, source: &[u16]) {
 }
 
 fn quantize(depth: BitDepth, coefficients: &[i32]) {
+    let backend = crate::test_simd_backend();
     let weights = std::array::from_fn::<_, 256, _>(|i| 24 + (i % 24) as u8);
     let zeros = [0; 256];
     let rounding_q8 = 96;
@@ -151,7 +160,7 @@ fn quantize(depth: BitDepth, coefficients: &[i32]) {
                 let op = stringify!($method);
                 let case = Workload::new(depth, &format!("{op}{suffix}"), op,
                     format_args!(r#""coefficients":{len},"sample_bytes":4,"guards":{},"weights":{},"q_dc":160,"q_ac":240,"denom":2,"rounding_q8":{rounding_q8},"seeds":[1,7]"#, i32::MAX, w.len()), digest);
-                pair!(case, $id, initial, |kernel, [levels, dequant]| kernel.$method(&quantizer, black_box(values), &mut levels[..len], &mut dequant[..len]).unwrap());
+                pair!(case, $id, initial, |kernel, [levels, dequant]| kernel.$method(backend, &quantizer, black_box(values), &mut levels[..len], &mut dequant[..len]).unwrap());
             }};
         }
         quantizer_case!(quantize, "encoder-quantize");
@@ -220,9 +229,15 @@ fn ist(depth: BitDepth, coefficients: &[i32]) {
             ),
             digest,
         );
+        let backend = crate::test_simd_backend();
         pair!(case, "encoder-forward-ist", initial, |kernel, dst| {
             kernel
-                .forward_ist(black_box(&layout), black_box(values), &mut dst[..len])
+                .forward_ist(
+                    backend,
+                    black_box(&layout),
+                    black_box(values),
+                    &mut dst[..len],
+                )
                 .unwrap();
         });
     }
@@ -230,13 +245,11 @@ fn ist(depth: BitDepth, coefficients: &[i32]) {
 
 fn trellis(depth: BitDepth, source: &[u16], prediction: &[u16]) {
     let branches = tcq::Branches {
-        dist: std::array::from_fn(|i| std::array::from_fn(|j| u64::from(source[8 * i + j]))),
-        shared: std::array::from_fn(|i| std::array::from_fn(|j| u32::from(source[8 * j + i]))),
+        levels: std::array::from_fn(|i| (i64::from(source[i]) - i64::from(source[8 + i])) << 16),
         rate: std::array::from_fn(|i| std::array::from_fn(|j| u32::from(prediction[8 * i + j]))),
     };
     let equal = tcq::Branches {
-        dist: [[9; 3]; 2],
-        shared: [[0; 3]; 2],
+        levels: [0; 4],
         rate: std::array::from_fn(|_| [3; TCQ_STATES]),
     };
     for (name, prev, branch) in [
@@ -251,14 +264,13 @@ fn trellis(depth: BitDepth, source: &[u16], prediction: &[u16]) {
         let digest = || {
             fingerprint(
                 prev.iter()
-                    .chain(branch.dist.as_flattened())
+                    .chain(&branch.levels)
                     .flat_map(|x| x.to_le_bytes())
                     .chain(
                         branch
-                            .shared
+                            .rate
                             .as_flattened()
                             .iter()
-                            .chain(branch.rate.as_flattened())
                             .flat_map(|x| x.to_le_bytes()),
                     ),
             )

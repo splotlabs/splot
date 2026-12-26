@@ -147,8 +147,8 @@ fn packets_identify_their_frames_and_honour_requests() {
     ][..];
     for (name, overrides, (delay, reorder)) in [
         ("default", &[][..], (7, 0)),
-        ("runs", &[("reference_layers", "0")][..], (15, 0)),
-        ("implicit runs", implicit_runs, (15, 2)),
+        ("runs", &[("reference_layers", "0")][..], (19, 0)),
+        ("implicit runs", implicit_runs, (19, 2)),
         ("hidden", hidden, (11, 0)),
         ("implicit", implicit, (7, 3)),
         ("layers", layers, (8, 0)),

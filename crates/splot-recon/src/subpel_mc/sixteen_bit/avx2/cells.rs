@@ -198,65 +198,58 @@ fn run_program<const W: usize>(
     written
 }
 
-#[inline(never)]
-#[target_feature(enable = "avx2")]
-fn store_cell<const W: usize>(
-    t: Avx2,
-    sources: [&[u16]; 2],
-    ([a, b], alone): ([&Placed; 2], [u64; 2]),
-    (forward, max): (i32, u16),
-    output: &mut [u16],
-    stride: usize,
-) -> bool {
-    let span = (W - 1).checked_mul(stride);
-    if stride < W
-        || span.is_none_or(|span| output.len().checked_sub(W).is_none_or(|room| span > room))
-    {
-        return false;
-    }
-    let still = |placed: &Placed| !placed.1 && placed.2.is_none() && placed.3.is_none();
-    if still(a) && still(b) && alone == [0; 2] && (0..=16).contains(&forward) {
-        let sources = [(sources[0], a.0.stride), (sources[1], b.0.stride)];
-        let origins = [a.0.base, b.0.base];
-        fullpel_simd(t, sources, origins, W, (forward, max), output, stride);
-        return true;
-    }
-    let (Some(first), Some(second)) = (
-        cell_of::<W>(t, sources[0], a),
-        cell_of::<W>(t, sources[1], b),
-    ) else {
-        return false;
-    };
-    let [first, second] = cover::<_, i32x8<_>, _, 8>(t, [first, second], alone);
-    let Some((mut rows, last)) = rows::rows_mut(output, 0, stride, W, W) else {
-        return false;
-    };
-    let mut last = Some(last);
-    let max = _mm_set1_epi16(max as i16);
-    let average = |a, b| {
-        let x = average(a, b, forward);
-        _mm_min_epu16(
-            _mm_packus_epi32(_mm256_castsi256_si128(x), _mm256_extracti128_si256::<1>(x)),
-            max,
-        )
-    };
-    for (&a, &b) in first.iter().zip(&second).take(if W == 4 { 2 } else { 8 }) {
-        let values = average(a, b);
-        let Some(row) = rows.next().or_else(|| last.take()) else {
-            break;
+fearless_simd::kernel!(
+    fn store_cell<const W: usize>(
+        t: Avx2,
+        sources: [&[u16]; 2],
+        inputs: ([&Placed; 2], [u64; 2]),
+        clip: (i32, u16),
+        output: &mut [u16],
+        stride: usize,
+    ) -> bool {
+        let (([a, b], alone), (forward, max)) = (inputs, clip);
+        let span = (W - 1).checked_mul(stride);
+        if stride < W
+            || span.is_none_or(|span| output.len().checked_sub(W).is_none_or(|room| span > room))
+        {
+            return false;
+        }
+        let still = |placed: &Placed| !placed.1 && placed.2.is_none() && placed.3.is_none();
+        if still(a) && still(b) && alone == [0; 2] && (0..=16).contains(&forward) {
+            let sources = [(sources[0], a.0.stride), (sources[1], b.0.stride)];
+            let origins = [a.0.base, b.0.base];
+            fullpel_simd(t, sources, origins, W, (forward, max), output, stride);
+            return true;
+        }
+        let (Some(first), Some(second)) = (
+            cell_of::<W>(t, sources[0], a),
+            cell_of::<W>(t, sources[1], b),
+        ) else {
+            return false;
         };
-        let next = if W == 4 {
-            let Some(next) = rows.next().or_else(|| last.take()) else {
-                break;
+        let [first, second] = cover::<_, i32x8<_>, _, 8>(t, [first, second], alone);
+        let Some((rows, last)) = rows::rows_mut(output, 0, stride, W, W) else {
+            return false;
+        };
+        let mut rows = rows.chain(core::iter::once(last));
+        let max = _mm_set1_epi16(max as i16);
+        let average = |a, b| {
+            let x = average(a, b, forward);
+            _mm_min_epu16(
+                _mm_packus_epi32(_mm256_castsi256_si128(x), _mm256_extracti128_si256::<1>(x)),
+                max,
+            )
+        };
+        for (&a, &b) in first.iter().zip(&second).take(if W == 4 { 2 } else { 8 }) {
+            let Some(row) = rows.next() else {
+                return false;
             };
-            Some(next)
-        } else {
-            None
-        };
-        store_u16(t, row, next, values);
+            let next = if W == 4 { rows.next() } else { None };
+            store_u16(t, row, next, average(a, b));
+        }
+        true
     }
-    true
-}
+);
 
 macro_rules! by_pairs {
     ($h:expr, $v:expr, $c:expr, $w:literal, $common:literal, $args:tt, [$($hh:literal $vv:literal),*]) => {
@@ -355,7 +348,10 @@ fn cell<const W: usize, const H: usize, const V: usize, const C: bool>(
             x
         }
     };
-    let words8 = |r: usize| Some(narrow(load8(t, window.get(at(r)..)?, 0)?));
+    let words8 = {
+        #[inline(always)]
+        |r: usize| Some(narrow(load8(t, window.get(at(r)..)?, 0)?))
+    };
     let words16 = |r: usize| {
         let row = window.get(at(r)..)?.first_chunk::<16>()?;
         if !C {
@@ -374,10 +370,13 @@ fn cell<const W: usize, const H: usize, const V: usize, const C: bool>(
         );
         Some((low, _mm_alignr_epi8::<2>(high, low), high))
     };
-    let finish = |x: __m256i| match (H, V) {
-        (0, 0) => _mm256_slli_epi32::<4>(x),
-        (_, 0) | (0, _) => round::<3>(x),
-        _ => round::<7>(x),
+    let finish = {
+        #[inline(always)]
+        |x: __m256i| match (H, V) {
+            (0, 0) => _mm256_slli_epi32::<4>(x),
+            (_, 0) | (0, _) => round::<3>(x),
+            _ => round::<7>(x),
+        }
     };
     let mut groups = [zero; 8];
     let mut lines = [zero; 16];
