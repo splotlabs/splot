@@ -69,6 +69,7 @@ pub(crate) mod tcq;
 pub(crate) mod temporal_filter;
 pub(crate) mod wiener;
 
+pub(crate) use colours::screen_block;
 pub(crate) use distortion::{
     abs_diff_row, copy_moments, intra_costs, intra_costs8x8, line_variances, luma_contrast,
     luma_values, match_gain, moments8x8, sad_row_with, sad_with, satd_with, satd8x8_with,
@@ -868,11 +869,6 @@ define_encoder_kernels! {
     /// coefficients in place ([`cctx::rotate_simd`]).
     fn cctx_rotate(u: &mut [i32], v: &mut [i32], rotation: [i32; 2])
         => (cctx::rotate_scalar, cctx::rotate_simd);
-
-    /// `(min(distinct values, limit + 1), max - min)` of `block`
-    /// ([`colours::colours_simd`]).
-    fn block_colours<T>(block: &[T], limit: usize) -> (usize, u16)
-        => (colours::colours_scalar, colours::colours_simd);
 
     /// The index of the color of `colors`, ascending and at most 8, nearest
     /// each sample of `samples` into `out` ([`colours::nearest_simd`]).

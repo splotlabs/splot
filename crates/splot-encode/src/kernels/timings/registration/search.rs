@@ -5,6 +5,7 @@ use splot_recon::ReconSample;
 
 use super::super::{bytes, samples};
 use super::*;
+use crate::kernels::colours::{colours_scalar, colours_simd};
 
 pub(super) fn register(depth: BitDepth, source: &[u16], prediction: &[u16]) {
     match depth {
@@ -83,8 +84,12 @@ fn block_colours<T: ReconSample>(depth: BitDepth, name: &str, values: &[T]) {
         ),
         || fingerprint(values.iter().flat_map(|x| x.to_u16().to_le_bytes())),
     );
-    pair!(case, "encoder-block-colours", || (), |kernel, ()| kernel
-        .block_colours(black_box(values), 8));
+    case.pair(
+        "encoder-block-colours",
+        || (),
+        |()| colours_scalar(black_box(values), 8),
+        |()| colours_simd(black_box(values), 8),
+    );
 }
 
 fn palette(depth: BitDepth, source: &[u16]) {
