@@ -59,7 +59,7 @@ pub struct PresetParams {
     /// `NONE` leaf codes no coefficient, or when its distortion per sample
     /// is at most `(level * sqrt(lambda) / 16)^2` and its rate per sample
     /// at most `level / 256` bits, per frame kind; `0` is off. `1` at
-    /// p0-p6, `4` at p7-p10.
+    /// p0-p3, `4` at p4-p10.
     pub none_breakout: Levels<u8>,
     /// The largest log2 luma area (`log2 w + log2 h`) of a block whose
     /// `NONE` leaf with no coefficient ends the search under
