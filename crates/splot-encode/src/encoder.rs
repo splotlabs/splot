@@ -1085,7 +1085,8 @@ impl Encoder {
             }
         }
         let ended = self.pending.len() < window && planned >= self.pending.len();
-        let goes_on = !ended && !planner.window_ends_at_key();
+        let layered = self.planner.mini_gop_size() > 1;
+        let goes_on = layered && !ended && !planner.window_ends_at_key();
         let next = self.planner.next_display();
         let first = self.coding.as_ref().map_or(next, |run| run.first);
         let coded_before = (next > self.seq_display_base).then(|| next - 1);
@@ -1095,6 +1096,7 @@ impl Encoder {
         let tpl_opts = tpl::TplOptions {
             dpb_multi_ref,
             base_q8: Some(base_q8),
+            layered,
             goes_on,
             noise: tpl::quantization_noise(self.base_qindex_estimate(), self.config.bit_depth),
         };
@@ -1922,8 +1924,8 @@ fn row_setups(
         let mut coder = IntraFrameCoder::from_preset(coded, params, pool.clone(), seq_header_id)?;
         coder.cancel = cancel.clone();
         coder.progress = progress.clone();
-        let level = effective_tpl_pyramid(config, params, custom_rate_control);
-        let rate_control = (custom_rate_control, level);
+        let tpl_pyramid = effective_tpl_pyramid(config, params, custom_rate_control);
+        let rate_control = (custom_rate_control, tpl_pyramid);
         let mut setup = RowSetup::new(
             (config, coded),
             params,

@@ -54,8 +54,8 @@ const UNUSED_BASE_OFFSET: i32 = 4;
 /// The share of its importance decrease that a frame between the base frames and
 /// the last layer keeps, in percent.
 const MIDDLE_DECREASE_PERCENT: i32 = 75;
-/// What a plan with layers adds to every offset, so that the coarse and the fine
-/// frames balance: a constant quality gives about the rate of a plan without layers.
+/// What mini-GOPs with layers add to every offset, so that the coarse and the fine
+/// frames balance: a constant quality gives about the rate that it gives without.
 const PYRAMID_RAISE: i32 = 6;
 /// How many mini-GOPs like the last one the model assumes after the window.
 const MINI_GOPS_AFTER_WINDOW: usize = 2;
@@ -134,7 +134,10 @@ pub(crate) fn quantization_noise(qindex: u16, bit_depth: BitDepth) -> u32 {
 pub(crate) struct TplOptions {
     pub(crate) dpb_multi_ref: bool,
     pub(crate) base_q8: Option<u8>,
-    /// Whether the scene goes on after the plan, as far as the window shows it.
+    /// Whether the mini-GOPs have layers. Without them all frames count alike.
+    pub(crate) layered: bool,
+    /// Whether mini-GOPs with layers follow the plan in the same scene, as far as
+    /// the window shows it.
     pub(crate) goes_on: bool,
     /// The [`quantization_noise`] of the frames.
     pub(crate) noise: u32,
@@ -256,7 +259,14 @@ pub(crate) fn analyze(
         references.push(refs);
     }
     lookahead.prefetch_pairs(&pairs);
-    propagate(lookahead, plan, (&references, coded_before), options)
+    let window = Window {
+        lookahead,
+        plan,
+        references: &references,
+        coded_before,
+        noise: options.noise,
+    };
+    propagate(&window, options)
 }
 
 /// The base frame that ends a window with frames after it. Without them it would
@@ -266,22 +276,12 @@ fn cut_off_base(plan: &[GopFrame], goes_on: bool) -> Option<usize> {
     (goes_on && plan[last].frame_type != FrameType::Key).then_some(last)
 }
 
-fn propagate(
-    lookahead: &Lookahead,
-    plan: &[GopFrame],
-    (references, coded_before): (&[[Option<u64>; 4]], Option<u64>),
-    options: TplOptions,
-) -> Vec<TplFrame> {
+/// Walks the plan backwards, with one grid of [`Received`] for each frame and a
+/// last one for the frame coded before the window.
+fn propagate(window: &Window<'_>, options: TplOptions) -> Vec<TplFrame> {
+    let (lookahead, plan) = (window.lookahead, window.plan);
     let (cols, rows) = lookahead.grid();
     let blocks = cols * rows;
-    let window = Window {
-        lookahead,
-        plan,
-        references,
-        coded_before,
-        noise: options.noise,
-    };
-    // The last grid is the one of the frame coded before the window.
     let mut received = vec![vec![Received::default(); blocks]; plan.len() + 1];
     if let Some(last) = cut_off_base(plan, options.goes_on) {
         let before = plan[..last].iter().rposition(|frame| frame.layer == 0);
@@ -303,11 +303,7 @@ fn propagate(
         .map(|slot| window.pass_on(slot, &mut received))
         .collect();
     passed.reverse();
-    let raise = if plan.iter().any(|frame| frame.layer > 0) {
-        PYRAMID_RAISE
-    } else {
-        0
-    };
+    let raise = if options.layered { PYRAMID_RAISE } else { 0 };
     plan.iter()
         .zip(passed)
         .zip(&received)
@@ -425,7 +421,7 @@ impl Window<'_> {
 }
 
 /// The qindex offset of a frame with an importance `decrease`; `raise` is
-/// [`PYRAMID_RAISE`] in a plan with layers. The importance already falls with the
+/// [`PYRAMID_RAISE`] in mini-GOPs with layers. The importance already falls with the
 /// depth of the layer, so no layer scales it again.
 fn qindex_offset(decrease: i32, frame: &GopFrame, raise: i32, base_q8: Option<u8>) -> i32 {
     if frame.frame_type == FrameType::Key {
@@ -442,7 +438,8 @@ fn qindex_offset(decrease: i32, frame: &GopFrame, raise: i32, base_q8: Option<u8
             UNUSED_FRAME_OFFSET
         } else {
             let decrease = decrease * MIDDLE_DECREASE_PERCENT / 100;
-            i32::from(frame.layer) - decrease.min(MAX_TPL_QINDEX_DECREASE)
+            let layer = i32::from(frame.layer).min(UNUSED_FRAME_OFFSET);
+            layer - decrease.min(MAX_TPL_QINDEX_DECREASE)
         }
 }
 
@@ -778,7 +775,11 @@ mod tests {
                 GopStep::ShowExisting { .. } => None,
             })
             .collect();
-        analyze(&mut lookahead, &plan, None, TplOptions::default())
+        let options = TplOptions {
+            layered: true,
+            ..TplOptions::default()
+        };
+        analyze(&mut lookahead, &plan, None, options)
     }
 
     /// The fast analysis gives the rate control the unit of the full one, at
@@ -869,7 +870,6 @@ mod tests {
                 "shift {shift}: {frames:?}"
             );
             assert!(offset(0) < leaf, "shift {shift}: {frames:?}");
-            // Nothing reads frame 1; the next mini-GOP can read frame 3.
             let leaves = [UNUSED_FRAME_OFFSET, 2].map(|own| (PYRAMID_RAISE + own) as i16);
             assert_eq!([offset(1), offset(3)], leaves, "shift {shift}");
             assert!(
@@ -1020,6 +1020,7 @@ mod tests {
         let options = TplOptions {
             dpb_multi_ref: true,
             base_q8: None,
+            layered: true,
             goes_on: false,
             noise: quantization_noise(128, BitDepth::Eight),
         };
