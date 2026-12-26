@@ -147,7 +147,11 @@ fn nearest<T: ReconSample>(depth: BitDepth, suffix: &str, values: &[T], palette:
             )
         },
     );
-    pair!(case, "encoder-palette-midpoints", initial, |kernel, dst| {
+    let id = Implementation::with_v4(
+        "encoder-palette-midpoints",
+        depth == BitDepth::Ten && n >= 64,
+    );
+    pair!(case, id, initial, |kernel, dst| {
         kernel.nearest_colours(black_box(values), black_box(palette), &mut dst[..n]);
     });
 }
