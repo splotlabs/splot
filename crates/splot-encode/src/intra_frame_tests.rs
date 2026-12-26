@@ -867,8 +867,8 @@ fn dip_trials_streams_decode_to_the_encoder_recon_on_any_thread_count() {
 
 /// The FNV-1a hash of the 8-bit `dip` stream of one trial, recorded with the
 /// quadrants that both binary partition paths share and again for the TCQ
-/// multiplier.
-const DIP_ONE_TRIAL_GOLDEN: u64 = 15_145_251_794_607_576_109;
+/// multiplier and for `explicit_ref_frame_map`.
+const DIP_ONE_TRIAL_GOLDEN: u64 = 7_892_983_783_125_817_267;
 
 /// TCQ off codes no TCQ syntax. Each preset turns TCQ on in key and base frames
 /// only. The three fastest screen rows never use it.
