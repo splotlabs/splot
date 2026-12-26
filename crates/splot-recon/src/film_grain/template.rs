@@ -3,7 +3,7 @@
 
 //! AV2 § 7.21.7.3 grain templates.
 
-use fearless_simd::{Simd, i16x16, i32x4, i32x8, prelude::*, u32x8};
+use fearless_simd::{Simd, i16x16, i32x4, i32x8, prelude::*};
 use splot_core::tables::conversion::GAUSSIAN_SEQUENCE;
 
 use super::{ActiveFilmGrain, LUMA_GRAIN_BASE, LUMA_GRAIN_HEIGHT, LUMA_GRAIN_WIDTH};
@@ -99,33 +99,32 @@ pub(super) fn generate_grain<S: Simd>(
 }
 
 fn white_noise<S: Simd>(simd: S, noise: &mut Vec<i16>, seed: Option<u16>, len: usize, shift: u32) {
-    noise.resize(len, 0);
     let Some(seed) = seed else {
+        noise.resize(len, 0);
         noise.fill(0);
         return;
     };
-    let mut window = u32::from(seed);
-    let first_bits = u32x8::from_fn(simd, |lane| lane as u32 + 6);
-    let rounding = (1 << shift) >> 1;
-    let mut sixteen = || {
-        for known in [16, 20, 24, 28] {
-            let state = (window >> (known - 16)) as u16;
-            window |= u32::from(super::advance_four(state) >> 12) << known;
+    noise.resize(len.next_multiple_of(STEP), 0);
+    splot_core::in_scope!(simd, {
+        let mut window = u32::from(seed);
+        let rounding = (1 << shift) >> 1;
+        for step in noise.as_chunks_mut().0 {
+            let bits = window ^ (window >> 1) ^ (window >> 3) ^ (window >> 12);
+            let four = bits ^ (bits << 4);
+            let next = four ^ (four << 8) ^ (bits << 13) ^ (bits << 15);
+            window |= next << 16;
+            let gaussian = |start: usize| {
+                let lanes = i32x8::from_fn(simd, |i| {
+                    GAUSSIAN_SEQUENCE[(window >> (start + i)) as usize & 0x7ff]
+                });
+                (lanes + rounding) >> shift
+            };
+            simd.narrow_i32x8(gaussian(6), gaussian(14))
+                .store_array(step);
+            window >>= 16;
         }
-        let gaussian = |first_bits: u32x8<S>| {
-            let numbers = (u32x8::splat(simd, window) >> first_bits).to_array();
-            let lanes = numbers.map(|number| GAUSSIAN_SEQUENCE[number as usize & 0x7ff]);
-            (i32x8::load_array(simd, lanes) + rounding) >> shift
-        };
-        let samples = simd.narrow_i32x8(gaussian(first_bits), gaussian(first_bits + 8));
-        window >>= 16;
-        samples
-    };
-    let (steps, tail) = noise.as_chunks_mut::<STEP>();
-    for step in steps {
-        sixteen().store_array(step);
-    }
-    tail.copy_from_slice(&sixteen().as_array()[..tail.len()]); // splot-copy-ok: the last step keeps only the samples the plane has left
+    });
+    noise.truncate(len);
 }
 
 struct ArFilter {
