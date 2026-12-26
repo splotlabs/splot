@@ -778,7 +778,7 @@ impl LrCdfCache {
 /// units, on its visible samples, from the § 7.20.2 source samples.
 fn luma_stats((frames, pool): StatsInput<'_>, units: &Units) -> Result<Vec<WienerStats>> {
     map_tiles(pool, units.of_plane(0), |index| {
-        let mut accumulator = [LumaAccumulator::new()];
+        let mut accumulator = [LumaAccumulator::new(frames.backend())];
         let one_class = |_, _| Some(0);
         frames.add_luma_unit(&units.blocks[index], &one_class, &mut accumulator)?;
         Ok(accumulator[0].take())
@@ -886,7 +886,7 @@ fn luma_class_stats_inner(
     }
     let jobs = map_tiles(pool, rows, |row| {
         let mut accumulators: Vec<_> = (0..PC_WIENER_LUT_CLASSES)
-            .map(|_| LumaAccumulator::new())
+            .map(|_| LumaAccumulator::new(frames.backend()))
             .collect();
         let mut totals = vec![WienerStats::new(LUMA_COEFFS); PC_WIENER_LUT_CLASSES];
         let mut singles = Vec::with_capacity(row.len());
