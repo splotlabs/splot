@@ -189,21 +189,25 @@ pub fn deblock_vertical_edge_band_with<T: ReconSample>(
     if stride < ROWS {
         return Err(stride_err(stride, ROWS));
     }
-    let span = LINES * live.len().saturating_sub(1);
+    let span = LINES
+        .saturating_mul(live.len().saturating_sub(1))
+        .saturating_add(REACH);
     let column = first % stride;
-    let end = (segments * LINES)
-        .checked_sub(1)
+    let end = segments
+        .checked_mul(LINES)
+        .and_then(|n| n.checked_sub(1))
         .and_then(|last| last.checked_mul(stride))
-        .and_then(|offset| first.checked_add(offset + span + REACH));
+        .and_then(|offset| first.checked_add(offset))
+        .and_then(|at| at.checked_add(span));
     let last = segments
         .checked_sub(1)
         .and_then(|row| row.checked_mul(edge_stride))
         .and_then(|row| row.checked_add(live.len()));
     let fits = column >= REACH
-        && column + span + REACH <= stride
-        && end.is_none_or(|end| end <= samples.len())
+        && span <= stride - column
+        && (segments == 0 || end.is_some_and(|end| end <= samples.len()))
         && (segments <= 1 || edge_stride >= live.len())
-        && last.is_none_or(|last| live.is_empty() || last <= edges.len());
+        && (segments == 0 || live.is_empty() || last.is_some_and(|last| last <= edges.len()));
     if !fits {
         return Err(bounds_err("DeblockFilterLineTooShort"));
     }
@@ -211,7 +215,7 @@ pub fn deblock_vertical_edge_band_with<T: ReconSample>(
         return Ok(());
     }
     let max_sample = bit_depth.max_sample() as i16;
-    let runs = (edges, segments, edge_stride);
+    let runs = (edges, segments, if segments == 1 { 0 } else { edge_stride });
     if let Some(samples) = T::u8_slice_mut(samples) {
         #[cfg(target_arch = "x86_64")]
         if let Some(token) = backend.avx2_token() {
@@ -517,7 +521,7 @@ fn band_words_x86(
     max_sample: i16,
 ) {
     for (column, _) in live.iter().enumerate().filter(|(_, live)| **live) {
-        let edges = edges.get(column..).unwrap_or_default();
+        let edges = &edges[column..];
         let at = first + LINES * column;
         let done = if segments >= 8
             && let Some(wide) = wide
