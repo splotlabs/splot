@@ -158,6 +158,10 @@ pub struct InterFrameParams {
     /// the smaller of this and the default count, over the first references
     /// of the default map. Needs `explicit_ref_frame_map`.
     pub explicit_refs: Option<u8>,
+    /// `frame_explicit_ref_frame_map = 1` (§ 5.18.2) with the default map of
+    /// these slots alone, up to `explicit_refs` of them. Needs
+    /// `explicit_ref_frame_map`.
+    pub ref_slots: Option<u32>,
     /// `implicit_output_frame` of a hidden frame (§ 5.18.2): the decoder
     /// outputs it by order hint. Needs `monotonic_output_order_flag = 0`.
     pub implicit_output: bool,
@@ -306,11 +310,16 @@ pub fn build_inter_frame_header(
         },
         ..*params
     };
+    let listed = params.ref_slots.map(|slots| ReferenceHeaderState {
+        allowed_frames: Some(slots),
+        ..refs.clone()
+    });
     let header = parse_inter_frame_header(
         seq,
-        refs,
+        listed.as_ref().unwrap_or(refs),
         &InterFrameParams {
             explicit_refs: None,
+            ref_slots: None,
             ..plain
         },
         (None, 0),
@@ -322,14 +331,14 @@ pub fn build_inter_frame_header(
         .as_ref()
         .ok_or(EncoderHeaderError::Incomplete)?;
     let mut num_total_refs = inter.num_total_refs.unwrap_or(0);
-    if let Some(limit) = params.explicit_refs {
-        if !seq.inter.explicit_ref_frame_map || limit == 0 {
-            return Err(unsupported(
-                "an explicit reference map the sequence does not allow",
-            ));
-        }
-        num_total_refs = num_total_refs.min(u32::from(limit));
+    let explicit = params.explicit_refs.is_some() || params.ref_slots.is_some();
+    let limit = params.explicit_refs.map_or(num_total_refs, u32::from);
+    if explicit && (!seq.inter.explicit_ref_frame_map || limit == 0) {
+        return Err(unsupported(
+            "an explicit reference map the sequence does not allow",
+        ));
     }
+    num_total_refs = num_total_refs.min(limit);
     let ref_frame_idx =
         &inter.ref_frame_idx[..inter.ref_frame_idx.len().min(num_total_refs as usize)];
     if let Some(bru) = params.bru {
@@ -350,7 +359,7 @@ pub fn build_inter_frame_header(
         u32::try_from(position).ok()
     });
     if position.is_none()
-        && params.explicit_refs.is_none()
+        && !explicit
         && params.bru.is_none()
         && !params.use_ref_frame_mvs
         && params.filters == plain.filters
@@ -423,6 +432,7 @@ fn build_switch_frame_header(
         use_ref_frame_mvs: false,
         tip_weight: None,
         explicit_refs: None,
+        ref_slots: None,
         skip_mode_present: false,
         global_motion_predict: false,
         ..*params
@@ -460,7 +470,8 @@ fn parse_inter_frame_header(
     .unwrap_or(true);
     let gm = cheapest_gm_base(seq, refs, params, map.1, ref_frame_idx)?;
     let explicit =
-        (params.explicit_refs.is_some() || params.switch.is_some()).then_some(ref_frame_idx);
+        (params.explicit_refs.is_some() || params.ref_slots.is_some() || params.switch.is_some())
+            .then_some(ref_frame_idx);
     let coded_map = if params.switch.is_some() {
         None
     } else if params.tx.choose_primary_ref_frame {
@@ -598,6 +609,26 @@ fn write_frame_size_with_refs(
     Ok(())
 }
 
+/// [`write_frame_size_with_refs`] over the `explicit` map, else over the
+/// default map.
+#[cold]
+fn write_size_from_refs(
+    w: &mut BitWriter,
+    seq: &SequenceHeader,
+    refs: &ReferenceHeaderState,
+    params: &InterFrameParams,
+    explicit: Option<&[u32]>,
+    frame_size: FrameSize,
+) -> Result<(), EncoderHeaderError> {
+    if let Some(slots) = explicit {
+        return write_frame_size_with_refs(w, seq, refs, slots, frame_size);
+    }
+    let (hint, mlayer, tlayer) = (params.order_hint, params.mlayer, params.tlayer);
+    let slots = derive_pre_size_implicit_refs(seq, Some(refs), hint, mlayer, tlayer)
+        .ok_or(EncoderHeaderError::Incomplete)?;
+    write_frame_size_with_refs(w, seq, refs, &slots, frame_size)
+}
+
 fn inter_frame_header_bits(
     seq: &SequenceHeader,
     refs: &ReferenceHeaderState,
@@ -658,19 +689,7 @@ fn inter_frame_header_bits(
             u32::from(seq.general.frame_height_bits.get()),
         )?; // frame_height_minus_1
     } else if override_size {
-        if let Some(slots) = explicit {
-            write_frame_size_with_refs(&mut w, seq, refs, slots, frame_size)?;
-        } else {
-            let pre_size = derive_pre_size_implicit_refs(
-                seq,
-                Some(refs),
-                params.order_hint,
-                params.mlayer,
-                params.tlayer,
-            )
-            .ok_or(EncoderHeaderError::Incomplete)?;
-            write_frame_size_with_refs(&mut w, seq, refs, &pre_size, frame_size)?;
-        }
+        write_size_from_refs(&mut w, seq, refs, params, explicit, frame_size)?;
     }
     if params.bru.is_some() && !seq.inter.enable_bru {
         return Err(unsupported("use_bru without enable_bru"));
@@ -1331,17 +1350,10 @@ pub fn build_tip_output_frame_header(
     w.write_flag(true)?; // signal_primary_ref_frame
     w.write_bits(PRIMARY_REF_NONE, 3)?; // primary_ref_frame
     write_refresh_frame_flags(&mut w, seq, params.refresh_frame_flags)?;
-    write_explicit_ref_map(&mut w, seq, None, true)?;
+    let explicit = params.ref_slots.map(|_| ref_frame_idx);
+    write_explicit_ref_map(&mut w, seq, explicit, true)?;
     if override_size {
-        let pre_size = derive_pre_size_implicit_refs(
-            seq,
-            Some(refs),
-            params.order_hint,
-            params.mlayer,
-            params.tlayer,
-        )
-        .ok_or(EncoderHeaderError::Incomplete)?;
-        write_frame_size_with_refs(&mut w, seq, refs, &pre_size, frame_size)?;
+        write_size_from_refs(&mut w, seq, refs, params, explicit, frame_size)?;
     }
     w.write_flag(true)?; // use_ref_frame_mvs
     if seq.frame_sb_size(false) != SuperblockSize::Block64x64 {

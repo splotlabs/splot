@@ -62,6 +62,7 @@ fn plan(display: u64, frame_type: FrameType) -> GopFrame {
         layer: 0,
         refresh_frame_flags: 1,
         ref_slots: 1,
+        explicit_map: false,
         primary_slot: None,
         opens_temporal_unit: true,
         closes_temporal_unit: frame_type == FrameType::Key,

@@ -16,7 +16,7 @@ use crate::encoder_syntax::{
 };
 use crate::gop::{GopFrame, GopStep};
 use crate::mode_decision::TrialCoder;
-use crate::preset::{Levels, PRESETS, Preset, PresetParams};
+use crate::preset::{Levels, PRESETS, Preset, PresetParams, SCREEN_PRESETS};
 use crate::rate_control::FrameType;
 use crate::rd::partition::search_partition;
 use crate::test_support::{
@@ -870,8 +870,8 @@ fn dip_trials_streams_decode_to_the_encoder_recon_on_any_thread_count() {
 /// multiplier.
 const DIP_ONE_TRIAL_GOLDEN: u64 = 15_145_251_794_607_576_109;
 
-/// TCQ off codes no TCQ syntax; p0 to p7 turn TCQ on in key and base frames
-/// only, p8 to p10 in no frame.
+/// TCQ off codes no TCQ syntax. Each preset turns TCQ on in key and base frames
+/// only. The three fastest screen rows never use it.
 #[test]
 fn tcq_frames_follow_the_preset() {
     let config = config(16, 16, BitDepth::Eight, 6, 60);
@@ -885,9 +885,9 @@ fn tcq_frames_follow_the_preset() {
         .transform_quant_entropy;
     assert!(!tq.enable_tcq && !tq.choose_tcq_per_frame);
     let base = Levels::by_frame([true, true, false, false]);
-    assert!(PRESETS[..8].iter().all(|params| params.tcq == base));
+    assert!(PRESETS.iter().all(|params| params.tcq == base));
     assert!(
-        PRESETS[8..]
+        SCREEN_PRESETS[8..]
             .iter()
             .all(|params| params.tcq == Levels::all(false))
     );

@@ -91,7 +91,7 @@ pub struct PresetParams {
     /// in every row: its gain per CPU does not beat the next slower row.
     pub parity_hiding: bool,
     /// The frames that quantize with TCQ (`allow_tcq`); they code no parity
-    /// hiding. Key and base frames at p0-p7.
+    /// hiding. Key and base frames.
     pub tcq: Levels<bool>,
     /// The final trial of each leaf in the partition search runs the TCQ
     /// trellis; off, it prices TCQ blocks as plain levels and only the frame
@@ -99,7 +99,7 @@ pub struct PresetParams {
     pub tcq_search_trellis: bool,
     /// The luma transform-type search and the luma trial before the chroma
     /// search run the TCQ trellis; off, they price TCQ blocks as plain
-    /// levels. On from p0 to p6. It acts on the TCQ frames only (key and
+    /// levels. On from p0 to p8. It acts on the TCQ frames only (key and
     /// base).
     pub tcq_type_trellis: bool,
     /// The candidates of a mode, transform-partition or leaf choice that
@@ -115,8 +115,8 @@ pub struct PresetParams {
     /// Luma transform-type search depth: depth `d` tries the first `2 * d +
     /// 1` types a block offers, most probable first. `0` codes every intra
     /// luma block with `DCT_DCT` and signals no type (`reduced_tx_set =
-    /// 2`). `8` at p0. A `fast_md` 1 search of the tree tries none, so
-    /// at p4 and p5 the `3` of the key frame acts only in `leaf_refine`.
+    /// 2`). `8` at p0 to p6. A `fast_md` 1 search of the tree tries
+    /// none, so on key frames of p4 and p5 it acts only in `leaf_refine`.
     pub tx_type_depth: Levels<u8>,
     /// Luma types per block that get the exact trial: `0` tries every offered
     /// type; `k` ranks the offered types by the plain deadzone levels (error in
@@ -124,7 +124,7 @@ pub struct PresetParams {
     /// `1` codes the type whose coefficients cost least in the price of the
     /// first partition pass, without a trial, and looks at no other type when
     /// `DCT_DCT` costs at most ten levels. `2` at p6 and for the inter frames
-    /// of p4 and p5, `1` at p10.
+    /// of p4 and p5, `1` at p9 and p10.
     pub tx_type_model_keep: Levels<u8>,
     /// Residual-guided luma transform-type early exit (`0..=2`): `0` disables
     /// early exit; `1` evaluates `DCT_DCT` first when offered and skips the
@@ -170,8 +170,9 @@ pub struct PresetParams {
     pub me_seeds: u8,
     /// Compound skip by open-loop SAD: a leaf skips the compound search
     /// when one reference with lookahead motion predicts its square with a
-    /// mean open-loop SAD per sample of at most this value / 16. `0` is
-    /// off. 16 at p0-p2 and 24 at p3-p10; with screen tools 16 up to p4.
+    /// mean open-loop SAD per sample of at most this value / 16. In the
+    /// single pass such a leaf skips the TIP candidates too. `0` is off.
+    /// 16 at p0-p2 and 24 at p3-p10; with screen tools 16 up to p4.
     pub compound_skip_sad: u8,
     /// Open-loop HME and coarse-pyramid reference pruning margin, in 1/16:
     /// references whose coarse SAD exceeds `best_sad + (best_sad * margin) / 16`
@@ -233,11 +234,11 @@ pub struct PresetParams {
     pub lookahead_frames: u8,
     /// The pyramid layers below the base that later frames may reference; the
     /// frames under them are coded in display order and refresh no slot. A
-    /// limit also plans two mini-GOPs as one run, which the lookahead then
-    /// holds, so that the last frames of a mini-GOP and the base frame of the
-    /// next are coded in parallel. It applies to the constant-quality modes
-    /// without temporal layers, open-loop keys, switch frames or repeats. `255` sets
-    /// no limit. `1` at p10, whose wall time counts more than its rate.
+    /// limit also keeps the frames of one layer independent of each other
+    /// and plans the mini-GOPs that the lookahead holds, at least two, as one
+    /// run, so that their frames are coded in parallel. It applies to the
+    /// constant-quality modes without temporal layers, open-loop keys, switch
+    /// frames or repeats. `255` sets no limit.
     pub reference_layers: u8,
     /// Strength in percent of the block-level temporal model: each
     /// superblock's qindex and lambda move with the importance of its
@@ -248,6 +249,7 @@ pub struct PresetParams {
     /// Adaptive mini-GOP sizing, DPB multi-ref TPL, and pyramid QP level (`0..=2`, `0` off).
     /// From `1`, a mini-GOP of more than 2 frames can grow to 16, so the encoder
     /// queues 24 frames, or 32 when `reference_layers` overlaps two mini-GOPs.
+    /// Only screen content splits a mini-GOP of 8: pages that scroll gain from it.
     pub tpl_pyramid: u8,
     /// SSIM adaptive quantization in percent: each superblock moves its
     /// lambda and qindex by this share of the SSIM weight of its 16x16 luma
@@ -623,7 +625,7 @@ pub struct PresetParams {
     /// p0; off in p1..p10.
     pub intra_ist_rd: bool,
     /// A chroma pair in a leaf's final trial tries the CCTX rotation that
-    /// leaves V the least energy; off disables `enable_cctx`. On at p0-p7.
+    /// leaves V the least energy; off disables `enable_cctx`. On at p0-p9.
     pub cctx: bool,
     /// CCTX rotations a chroma pair compares by RD, least V energy first; `1`
     /// tries the best one only when it leaves less than the smaller plain
@@ -825,12 +827,12 @@ pub struct PresetParams {
     pub optflow_typed_rank: bool,
     /// Decoder-side vector refinement (`enable_refinemv`): compound blocks
     /// with a past and a future reference may code `use_refinemv`. On at
-    /// p0-p7.
+    /// p0-p8.
     pub refinemv: bool,
     /// TIP refinement (`enable_tip_refinemv`): with `tip` and `opfl` or
     /// `refinemv`, TIP blocks and TIP output frames refine their projected
     /// vectors, and frames with a past and a future reference code no TIP
-    /// weight; the `tip = 2` weight search is skipped. On at p0-p7.
+    /// weight; the `tip = 2` weight search is skipped. On at p0-p8.
     pub tip_refinemv: bool,
     /// Warped motion (`seq_enabled_motion_modes` `LOCALWARP`, `DELTAWARP`,
     /// `EXTENDWARP`), `0..=3`: inter frames code `allow_warpmv_mode`, at `1`

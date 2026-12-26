@@ -25,7 +25,7 @@ use splot_core::headers::sequence::{
     BitDepthIdc, CdefOnSkipTxfm, ChromaFormatIdc, LcrId, SequenceHeader, SuperblockSize,
 };
 use splot_core::types::ExtendedLayerId;
-use splot_parallel::{Background, WorkerPool};
+use splot_parallel::{Background, ThreadCount, WorkerPool};
 use splot_recon::{
     BitDepth, CCTX_MTX, DequantBlockParams, PixelFormat, PlaneId, secondary_transform_layout,
 };
@@ -125,7 +125,7 @@ pub(crate) struct IntraFrameCoder {
     /// Film grain estimation, slot table, and prepared per-wave decisions.
     grain: grain::GrainSession,
     /// Active § 5.13 user-defined quantizer matrices (`quant_matrices == 4`).
-    user_qm: Option<user_qm::UserQmConfig>,
+    user_qm: Option<Arc<user_qm::UserQmConfig>>,
     /// What the committed frames leave besides their references.
     pub(crate) past: PastFrames,
     /// Source frame and base qindex cached for reference slot 0 when BRU is on.
@@ -259,7 +259,8 @@ impl IntraFrameCoder {
                     );
                     (bits != 8).then_some(bits)
                 },
-                explicit_ref_frame_map: preset.explicit_refs > 0,
+                explicit_ref_frame_map: preset.explicit_refs > 0
+                    || crate::encoder::overlaps(config, preset, false),
                 seq_tiles: match config.tiles {
                     TileLayout::Auto | TileLayout::Uniform { .. } if preset.seq_tile_info > 0 => {
                         let size = (config.width, config.height);
@@ -350,7 +351,7 @@ impl IntraFrameCoder {
             window: PlannedWindow::default(),
             shown_existing: 0,
             grain: grain::GrainSession::new(config),
-            user_qm,
+            user_qm: user_qm.map(Arc::new),
             past: PastFrames::default(),
             slot0_source: None,
             cancel: crate::cancel::CancelToken::default(),
@@ -370,53 +371,46 @@ impl FrameCoder for IntraFrameCoder {
     /// The DAG has the frames in reverse order, so that with few threads the
     /// frames that others wait for start first.
     fn encode_wave(&self, wave: &[(&SourceFrame, GopFrame, u16)]) -> Result<Vec<CodedFrame>> {
-        let refreshes = |index: usize| wave[index].1.refresh_frame_flags != 0;
-        let parents: Vec<Option<usize>> = (0..wave.len())
-            .scan(None, |last, index| {
-                let parent = *last;
-                if refreshes(index) {
-                    *last = Some(index);
-                }
-                Some(parent)
+        let waits: Vec<Vec<usize>> = (0..wave.len())
+            .map(|index| {
+                gop::frames_before(
+                    wave[..index].iter().map(|(_, plan, _)| plan),
+                    &wave[index].1,
+                )
             })
             .collect();
+        let refreshes = |index: usize| wave[index].1.refresh_frame_flags != 0;
         let coded: Vec<OnceLock<CodedFrame>> = wave.iter().map(|_| OnceLock::new()).collect();
         let missing = || Error::Unsupported {
             what: "a frame coded before its references",
         };
         let code = |index: usize| -> Result<()> {
             let (source, plan, qp) = &wave[index];
-            let state = match parents[index] {
-                None => &self.state,
-                Some(parent) => {
-                    let next = coded[parent].get().and_then(|frame| frame.next.as_ref());
-                    &next.ok_or_else(missing)?.0
-                }
-            };
-            let quant = self.superblock_quant(plan, source, *qp);
-            let mut frame = self.code_frame(state, source, plan, *qp, &quant)?;
-            if (plan.show_frame || plan.implicit_output)
-                && let Some(hash) = self.frame_metadata.0.decoded_frame_hash
-            {
-                let layers = (self.xlayer, plan.mlayer, plan.tlayer);
-                let obu = by_depth!(&frame.recon, recon => hash.obu(recon, &self.sequence, layers));
-                frame.temporal_unit.extend(obu?);
-            }
-            if parents[index + 1..].contains(&Some(index)) {
-                frame.next = Some(state.after(&mut frame)?);
+            let before: Vec<_> = waits[index]
+                .iter()
+                .map(|&frame| coded[frame].get()?.settled.as_deref())
+                .collect::<Option<_>>()
+                .ok_or_else(missing)?;
+            let after = (!before.is_empty())
+                .then(|| self.state.after(before.into_iter()))
+                .transpose()?;
+            let state = after.as_ref().unwrap_or(&self.state);
+            let mut frame = self.code_planned(state, source, plan, *qp)?;
+            if waits.iter().any(|before| before.contains(&index)) {
+                frame.settled = Some(Arc::new(state.settle(&mut frame)?));
             }
             let _ = coded[index].set(frame);
             Ok(())
         };
         if let Some(pool) = &self.pool {
             let index = |node: usize| wave.len() - 1 - node;
-            let waits: Vec<usize> = (0..wave.len())
-                .map(|node| usize::from(parents[index(node)].is_some()))
+            let waiting: Vec<usize> = (0..wave.len())
+                .map(|node| waits[index(node)].len())
                 .collect();
-            let parents = &parents;
+            let waits = &waits;
             pool.run_dag(
-                &waits,
-                |node| (0..node).filter(move |&next| parents[index(next)] == Some(index(node))),
+                &waiting,
+                |node| (0..node).filter(move |&next| waits[index(next)].contains(&index(node))),
                 |node| WorkerPool::urgent(refreshes(index(node)), || code(index(node))),
                 || Ok(()),
                 missing,
@@ -478,13 +472,7 @@ impl FrameCoder for IntraFrameCoder {
         if let Some(inactive) = frame.bru_inactive.take() {
             return bru::commit_bru_inactive(self, inactive, frame.recon.share());
         }
-        let core = match frame.next.take() {
-            Some((state, stored)) => {
-                self.state = state;
-                stored
-            }
-            None => self.state.store(frame)?,
-        };
+        let core = self.state.store(frame)?;
         let refreshed = core.refresh_frame_flags.unwrap_or(u32::MAX);
         if let Some(bru_source) = frame.bru_source.take().filter(|_| refreshed & 1 == 1) {
             self.slot0_source = Some(bru_source);
@@ -641,15 +629,15 @@ impl FrameCoder for IntraFrameCoder {
     }
 }
 
-/// The workers of an encoder of `config`, which do `background` while they are
-/// free; `None` with one thread.
+/// The workers of an encoder of `config`, which do the [`Background`] while they
+/// are free, that many of them; `None` with one thread.
 pub(crate) fn worker_pool(
     config: &Config,
-    background: Option<Background>,
+    background: Option<(ThreadCount, Background)>,
 ) -> Result<Option<WorkerPool>> {
     (config.threads.resolve().get() > 1)
         .then(|| match background {
-            Some(background) => WorkerPool::with_background(config.threads, background),
+            Some((threads, background)) => WorkerPool::with_background(threads, background),
             None => WorkerPool::new(config.threads),
         })
         .transpose()
@@ -679,25 +667,9 @@ fn sequence_state(params: &EncoderStreamParams) -> Result<(SequenceHeader, Encod
     Ok((sequence, references))
 }
 
-impl IntraFrameCoder {
-    /// A coder for the frames from the closed-loop key frame `key` on, which
-    /// read no frame before it. `self` goes on as if it had coded `key` too.
-    #[cold]
-    pub(crate) fn start_section(&mut self, config: &Config, key: &GopFrame) -> Result<Self> {
-        let tools = self.params.tools;
-        let pool = self.pool.clone();
-        let mut coder = Self::from_preset(config, &self.preset, pool, tools.seq_header_id)?;
-        coder.set_tools(tools)?;
-        coder.cancel = self.cancel.clone();
-        coder.progress = self.progress.clone();
-        self.past.frames = key.frame_index;
-        coder.past = self.past.clone();
-        self.past.random_access = key.frame_index;
-        self.past.key_frames = self.past.key_frames.wrapping_add(1);
-        self.past.presentation.key(key.display_index);
-        Ok(coder)
-    }
+mod fork;
 
+impl IntraFrameCoder {
     /// Whether the coded blocks of a frame decide on the tools of later ones.
     pub(crate) const fn gates_warp(&self) -> bool {
         self.preset.warp > 1
@@ -851,7 +823,7 @@ impl IntraFrameCoder {
         tools.0.disable_cross_frame_cdf_init = self.preset.primary_default_cdfs;
         tools.0.choose_primary_ref_frame = self.preset.primary_ref_choose;
         tools.0.allow_bawp = !self.window.steady_frames.contains(&plan.display_index);
-        let user_qm = self.user_qm.as_ref();
+        let user_qm = self.user_qm.as_deref();
         let frame_qm = user_qm::frame_qm_level(user_qm, &self.preset, qindex, self.bit_depth);
         tools.0.qm_level = frame_qm;
         if qindex == 0 {
@@ -1117,7 +1089,6 @@ impl IntraFrameCoder {
                     .flatten()
                     .all(|(display, reference)| display.abs_diff(reference) > 1)
             }),
-            bawp: core.inter_tail.as_ref().is_some_and(|tail| tail.allow_bawp),
         };
         let wavefront = self.preset.wavefront && !single_pass && bru_params.is_none();
         let search = |writer: &mut KeyFrameTileWriter, coder: &mut SourceResidualCoder| {
@@ -1311,7 +1282,7 @@ impl IntraFrameCoder {
             recon: SharedRecon::new(recon),
             frame_type: plan.frame_type,
             display_index: plan.display_index,
-            next: None,
+            settled: None,
             reference: Some((core, initial, cdfs, ccso_blocks, layers, source_hashes)),
             tip_output: None,
             bru_inactive: None,
@@ -1437,7 +1408,7 @@ impl IntraFrameCoder {
                     frame_type: plan.frame_type,
                     display_index: plan.display_index,
                     reference: None,
-                    next: None,
+                    settled: None,
                     tip_output: Some(core),
                     bru_inactive: None,
                     bru_source: None,

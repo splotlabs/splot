@@ -15,32 +15,26 @@ use splot_recon::{BitDepth, PlaneId, QuantizerDeltas, dequant_coefficient};
 
 use super::super::rdoq::{BIT, CoeffRates, LevelContext, base_levels, golomb_bits};
 use super::{
-    Branches, EVEN, FIRST, MAX_COST, MAX_DIST, ODD, QUANTIZERS, RdoqBlock, SECOND, TcqScratch,
-    UNREACHED, ZERO, candidates, step_scalar, step_simd, tcq,
+    Branches, COST_LIMIT, FIRST, MAX_DIST, MAX_LAMBDA, QUANTIZERS, RdoqBlock, SECOND, TcqScratch,
+    UNREACHED, candidates, step_scalar, step_simd, tcq,
 };
 use crate::rd::coeff_rate::{CdfCoeffRates, RowCaches};
 use crate::test_support::refs_for;
 
-fn branches() -> impl Strategy<Value = ([u64; STATES], Branches, u32)> {
+fn branches() -> impl Strategy<Value = ([i64; STATES], Branches, u32)> {
     let cost = prop_oneof![
-        1 => Just(UNREACHED),
-        6 => 0u64..(1 << 60),
-        2 => (MAX_COST - (1 << 50))..=MAX_COST,
+        1 => UNREACHED - COST_LIMIT..=UNREACHED + COST_LIMIT,
+        6 => -COST_LIMIT..=COST_LIMIT,
+        2 => 0i64..1 << 30,
     ];
+    let level = -(MAX_DIST as i64) << 16..=(MAX_DIST as i64) << 16;
     (
         proptest::array::uniform8(cost),
-        proptest::array::uniform2(proptest::array::uniform3(prop_oneof![
-            1 => Just(MAX_DIST),
-            6 => 0u64..MAX_DIST,
-        ])),
-        proptest::array::uniform2(proptest::array::uniform3(0u32..(1 << 23))),
-        proptest::array::uniform3(proptest::array::uniform8(0u32..(1 << 23))),
-        0u32..(1 << 30),
+        proptest::array::uniform4(level),
+        proptest::array::uniform3(proptest::array::uniform8(0u32..1 << 16)),
+        0..=MAX_LAMBDA as u32,
     )
-        .prop_map(|(prev, dist, shared, rate, lambda)| {
-            let branches = Branches { dist, shared, rate };
-            (prev, branches, lambda)
-        })
+        .prop_map(|(prev, levels, rate, lambda)| (prev, Branches { levels, rate }, lambda))
 }
 
 proptest! {
@@ -53,14 +47,14 @@ proptest! {
         );
     }
 
-    /// A next state with a reached predecessor stays reached, however large
-    /// its cost grows.
+    /// A next state is reached when one of its predecessors is.
     #[test]
     fn reached_paths_never_become_unreached((prev, b, lambda) in branches()) {
+        let reached = |cost: i64| cost < UNREACHED / 2;
         let (next, _) = step_simd(&prev, &b, lambda);
         for t in 0..STATES {
-            let reached = [FIRST[t], SECOND[t]].iter().any(|&lane| prev[lane % STATES] != UNREACHED);
-            prop_assert_eq!(next[t] != UNREACHED, reached);
+            let from = [FIRST[t], SECOND[t]].iter().any(|&lane| reached(prev[lane % STATES]));
+            prop_assert_eq!(reached(next[t]), from);
         }
     }
 }
@@ -104,25 +98,23 @@ fn scans_of_class_2d_follow_the_diagonals() {
     }
 }
 
-/// Deterministic tie-breaking, saturation, unreached-lane, permutation, and
-/// largest-lambda parity between [`step_simd`] and [`step_scalar`].
+/// Deterministic tie-breaking, unreached-lane, permutation, and largest-lambda
+/// parity between [`step_simd`] and [`step_scalar`].
 #[test]
 fn simd_step_matches_scalar_on_ties_and_extremes() {
     let cases = [
         (
             [100; STATES],
             Branches {
-                dist: [[10; 3]; 2],
-                shared: [[0; 3]; 2],
-                rate: [[5; STATES], [5; STATES], [5; STATES]],
+                levels: [0; 4],
+                rate: [[5; STATES]; 3],
             },
             300,
         ),
         (
             [0, 1, 2, 3, 4, 5, 6, 7],
             Branches {
-                dist: [[10, 20, 15], [40, 30, 35]],
-                shared: [[0, 5, 5], [0, 1, 7]],
+                levels: [655_360, 327_680, -655_360, -327_680],
                 rate: [
                     [3, 9, 1, 7, 4, 2, 8, 6],
                     [9, 3, 1, 2, 8, 4, 7, 6],
@@ -134,17 +126,16 @@ fn simd_step_matches_scalar_on_ties_and_extremes() {
         (
             [
                 UNREACHED,
-                MAX_COST,
-                MAX_COST - 5,
-                UNREACHED,
+                COST_LIMIT,
+                COST_LIMIT - 5,
+                UNREACHED - COST_LIMIT,
                 0,
-                MAX_COST,
-                UNREACHED,
-                MAX_COST - 1,
+                -COST_LIMIT,
+                UNREACHED + COST_LIMIT,
+                COST_LIMIT - 1,
             ],
             Branches {
-                dist: [[1, MAX_DIST, 0], [MAX_DIST, 2, MAX_DIST]],
-                shared: [[0, 256, 256], [0, 256, 0]],
+                levels: [(MAX_DIST as i64) << 16, 256, 2, -(MAX_DIST as i64) << 16],
                 rate: [
                     [10, 20, 30, 40, 50, 60, 70, 80],
                     [10, 20, 30, 40, 50, 60, 70, 80],
@@ -156,8 +147,7 @@ fn simd_step_matches_scalar_on_ties_and_extremes() {
         (
             [10, 20, 30, 40, 50, 60, 70, 80],
             Branches {
-                dist: [[1, 2, 3], [4, 3, 2]],
-                shared: [[1, 1, 0], [0, 2, 1]],
+                levels: [1, 2, -1, -2],
                 rate: [
                     [1, 2, 3, 4, 5, 6, 7, 8],
                     [2, 1, 4, 3, 6, 5, 8, 7],
@@ -333,12 +323,15 @@ fn walk(
     visit: &mut dyn FnMut(&[i32]),
 ) {
     let pos = usize::from(scan[c]);
-    let slots = cand[c][tcq_quantizer(state)];
-    for (quant, dist) in slots {
-        let last = levels.iter().all(|&l| l == 0);
-        if dist >= MAX_DIST || (last && (quant == 0 || dist >= slots[ZERO].1)) {
-            continue;
-        }
+    let (quants, deltas) = cand[c];
+    let first = tcq_quantizer(state) << 1;
+    let slots = [first, first + 1].map(|level| (quants[level], deltas[level]));
+    let last = levels.iter().all(|&l| l == 0);
+    for (quant, _) in [(0, 0)].into_iter().filter(|_| !last).chain(
+        slots
+            .into_iter()
+            .filter(|&(q, delta)| q > 0 && (!last || delta < 0)),
+    ) {
         levels[pos] = if coeffs[pos] < 0 {
             -(quant as i32)
         } else {
@@ -463,8 +456,8 @@ fn trellis_is_optimal_on_small_blocks() {
     }
 }
 
-/// Slots: zero, then one even and one odd level of each quantizer around the
-/// coefficient, each with the exact distortion.
+/// Of each quantizer one even and one odd level around the coefficient, each
+/// with the exact change of the distortion. An even level can be zero.
 #[test]
 fn candidates_bracket_the_coefficient() {
     let b = RdoqBlock {
@@ -479,29 +472,26 @@ fn candidates_bracket_the_coefficient() {
         qm: None,
     };
     for coeff in -2000..2000 {
-        let cand = candidates(&b, 1, coeff);
-        for (z, slots) in cand.iter().enumerate() {
-            assert_eq!(slots[ZERO], (0, u64::from(coeff.unsigned_abs()).pow(2)));
-            assert_eq!(slots[ODD].0 & 1, 1);
-            assert!(
-                slots[EVEN].1 == MAX_DIST || slots[EVEN].0.is_multiple_of(2) && slots[EVEN].0 > 0
-            );
+        let (quants, deltas) = candidates(&b, 1, coeff);
+        for z in 0..2 {
+            let levels = [2 * z, 2 * z + 1];
+            assert_eq!(levels.map(|level| quants[level] & 1), [0, 1]);
             let state = (0..STATES).find(|&s| tcq_quantizer(s) == z).unwrap();
-            let best = (0..200u32)
-                .map(|q| {
-                    let dq = dequant_coefficient(
-                        if coeff < 0 { -1 } else { 1 } * tcq_index(state, q).unwrap() as i32,
-                        320,
-                        2,
-                        BitDepth::Eight,
-                    );
-                    (i64::from(coeff) - i64::from(dq)).unsigned_abs().pow(2)
-                })
-                .min()
-                .unwrap();
+            let delta = |q: u32| {
+                let dq = dequant_coefficient(
+                    if coeff < 0 { -1 } else { 1 } * tcq_index(state, q).unwrap() as i32,
+                    320,
+                    2,
+                    BitDepth::Eight,
+                );
+                i64::from(coeff - dq).pow(2) - i64::from(coeff).pow(2)
+            };
+            for level in levels {
+                assert_eq!(deltas[level], delta(quants[level]), "{coeff} {z}");
+            }
             assert_eq!(
-                slots.iter().map(|&(_, d)| d).min().unwrap(),
-                best,
+                levels.map(|level| deltas[level]).into_iter().min(),
+                (0..200u32).map(delta).min(),
                 "{coeff} {z}"
             );
         }
@@ -550,7 +540,7 @@ fn ac_step_matches_candidates_and_all_zero_early_exit() {
                 }
                 for coeff in edges {
                     assert_eq!(
-                        step.candidates(coeff),
+                        crate::kernels::encode_simd!(simd => step.candidates(simd, coeff)),
                         candidates(&b, 1, coeff),
                         "{bit_depth:?} denom={dq_denom} q2={ac_q2} c={coeff}"
                     );

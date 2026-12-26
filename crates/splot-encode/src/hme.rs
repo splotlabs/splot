@@ -143,12 +143,20 @@ impl<T: ReconSample> Plane<T> {
         PlaneSlice::from_strided(samples, self.stride, self.width, self.height).ok()
     }
 
+    /// The plane, with its padding, of `f` of each sample.
+    pub(crate) fn map(&self, f: impl Fn(T) -> T) -> Self {
+        Self {
+            samples: self.samples.iter().map(|&sample| f(sample)).collect(),
+            ..*self
+        }
+    }
+
     /// The plane of the rounded 2×2 means, padded by `pad`.
     pub(crate) fn halved(&self, pad: usize) -> Self {
         let (width, height) = (self.width.div_ceil(2), self.height.div_ceil(2));
         Self::build(width, height, pad, |y, out| {
             let bottom = self.row((2 * y + 1).min(self.height - 1));
-            half_row(self.row(2 * y), bottom, 0, out);
+            half_row(self.row(2 * y), bottom, out);
         })
     }
 }
@@ -221,23 +229,7 @@ fn full_plane<T: ReconSample>(luma: &[T], size: PlaneSize, shift: u32) -> Plane 
     )
 }
 
-/// The half level of [`full_plane`] without the full one.
-fn half_plane<T: ReconSample>(luma: &[T], size: PlaneSize, shift: u32) -> Plane {
-    let (width, height) = (size.width(), size.height());
-    Plane::build(
-        width.div_ceil(SB) * SB / 2,
-        height.div_ceil(SB) * SB / 2,
-        PAD / 2,
-        |y, out| {
-            let r0 = &luma[(2 * y).min(height - 1) * width..][..width];
-            let r1 = &luma[(2 * y + 1).min(height - 1) * width..][..width];
-            half_row(r0, r1, shift, out);
-        },
-    )
-}
-
-/// The levels of one frame's luma below the full one, which holds most of the
-/// samples: [`search_fast`] needs none.
+/// The levels of one frame's luma below the full one.
 pub(crate) struct Pyramid {
     levels: [Plane; 4],
 }
@@ -245,21 +237,7 @@ pub(crate) struct Pyramid {
 impl Pyramid {
     /// The levels below `full`.
     pub(crate) fn new(full: &Plane) -> Self {
-        Self::from_half(full.halved(PAD / 2))
-    }
-
-    /// Builds the levels directly from `frame`'s luma without
-    /// constructing a padded full-resolution `Plane`.
-    pub(crate) fn from_source(frame: &SourceFrame) -> Self {
-        let size = frame.plane_sizes()[0];
-        let shift = u32::from(frame.bit_depth().bits() - 8);
-        Self::from_half(match frame.planes() {
-            SourcePlanes::Eight([(luma, _), ..]) => half_plane(luma, size, shift),
-            SourcePlanes::Ten([(luma, _), ..]) => half_plane(luma, size, shift),
-        })
-    }
-
-    fn from_half(half: Plane) -> Self {
+        let half = full.halved(PAD / 2);
         let quarter = half.halved(PAD / 4);
         let eighth = quarter.halved(PAD / 8);
         let sixteenth = eighth.halved(PAD / 16);
@@ -339,46 +317,18 @@ pub(crate) fn search(
     ranges: Ranges,
     pool: Option<&WorkerPool>,
 ) -> FrameMotion {
-    search_impl(current, reference, distance, ranges, false, pool)
-}
-
-/// Fast-preset [`search`] that refines by one sample on the half level and
-/// takes the vectors of every block from there.
-pub(crate) fn search_fast(
-    current: Levels<'_>,
-    reference: Levels<'_>,
-    distance: u64,
-    ranges: Ranges,
-    pool: Option<&WorkerPool>,
-) -> FrameMotion {
-    search_impl(current, reference, distance, ranges, true, pool)
-}
-
-fn search_impl(
-    current: Levels<'_>,
-    reference: Levels<'_>,
-    distance: u64,
-    ranges: Ranges,
-    fast: bool,
-    pool: Option<&WorkerPool>,
-) -> FrameMotion {
-    let (sb_cols, sb_rows) = if fast {
-        let half = current.1.level(1);
-        (half.width / (SB / 2), half.height / (SB / 2))
-    } else {
-        (current.0.width / SB, current.0.height / SB)
-    };
+    let (sb_cols, sb_rows) = (current.0.width / SB, current.0.height / SB);
     let scale = distance.clamp(1, MAX_DISTANCE_SCALE) as i16;
     let coarse = ranges.coarse.saturating_mul(scale);
     let ranges = Ranges { coarse, ..ranges };
     let starts = map_rows(pool, sb_rows, |sy| {
-        let start = |sx| quarter_motion((current.1, reference.1), (sx, sy), ranges, fast);
+        let start = |sx| quarter_motion((current.1, reference.1), (sx, sy), ranges);
         (0..sb_cols).map(start).collect()
     });
     let rows: Vec<Vec<Tree>> = map_rows(pool, sb_rows, |sy| {
         let tree = |(sx, &(near, _)): (usize, &Start)| {
             let start = (near, confirmed_far(&starts, (sx, sy)));
-            search_superblock(current, reference, (sx, sy), start, ranges, fast)
+            search_superblock(current, reference, (sx, sy), start, ranges)
         };
         starts[sy].iter().enumerate().map(tree).collect()
     });
@@ -412,19 +362,11 @@ fn map_rows<T: Send>(
 /// one that [`far_motion`] finds.
 type Start = (Motion, Option<Motion>);
 
-fn quarter_motion(
-    planes: (&Pyramid, &Pyramid),
-    (sx, sy): (usize, usize),
-    ranges: Ranges,
-    fast: bool,
-) -> Start {
+fn quarter_motion(planes: (&Pyramid, &Pyramid), (sx, sy): (usize, usize), ranges: Ranges) -> Start {
     let mut tree = [Motion::NONE; 85];
     let levels = (planes.0.level(2), planes.1.level(2));
     let origin = [sx, sy].map(|at| (at * SB / 4) as i32);
-    for radius in [0, i32::from(ranges.coarse)]
-        .into_iter()
-        .skip(usize::from(fast))
-    {
+    for radius in [0, i32::from(ranges.coarse)] {
         scan(
             levels,
             (origin[0], origin[1]),
@@ -510,7 +452,6 @@ fn search_superblock(
     (sx, sy): (usize, usize),
     (near, far): Start,
     ranges: Ranges,
-    fast: bool,
 ) -> Tree {
     let level = |level: usize, windows: &[([i32; 2], i32)], parts: bool| {
         let mut tree = [Motion::NONE; 85];
@@ -535,41 +476,13 @@ fn search_superblock(
     };
     let centre = doubled(near);
     let far = far.map(doubled);
-    let refine = i32::from(if fast { 1 } else { REFINE });
+    let refine = i32::from(REFINE);
     let windows = [
         (centre, 0),
         (centre, refine),
         (far.unwrap_or(centre), refine),
     ];
-    let windows = &windows[usize::from(fast)..2 + usize::from(far.is_some())];
-    let half_tree = level(1, windows, fast);
-    if fast {
-        let scale = |m: Motion| Motion {
-            mv: m.mv.map(|v| v.saturating_mul(2)),
-            sad: m.sad.saturating_mul(4),
-        };
-        let mut tree = [Motion::NONE; 85];
-        for (i, &m) in half_tree[0..16].iter().enumerate() {
-            let parent = scale(m);
-            let child = Motion {
-                mv: parent.mv,
-                sad: m.sad,
-            };
-            tree[OFFSETS[1] + i] = parent;
-            let (hx, hy) = (i % 4, i / 4);
-            for dy in 0..2 {
-                for dx in 0..2 {
-                    tree[(2 * hy + dy) * 8 + (2 * hx + dx)] = child;
-                }
-            }
-        }
-        for (i, &m) in half_tree[OFFSETS[1]..OFFSETS[1] + 4].iter().enumerate() {
-            tree[OFFSETS[2] + i] = scale(m);
-        }
-        tree[OFFSETS[3]] = scale(half_tree[OFFSETS[2]]);
-        return tree;
-    }
-    let half = half_tree[OFFSETS[2]];
+    let half = level(1, &windows[..2 + usize::from(far.is_some())], false)[OFFSETS[2]];
     let centre = doubled(half);
     let samples = ((SB / 2) * (SB / 2)) as u32;
     let still = centre.iter().all(|v| v.abs() <= i32::from(STILL_MV));
@@ -810,7 +723,7 @@ pub(crate) mod tests {
     fn finds_a_pan_beyond_the_quarter_level_range() {
         let config = Config::new(640, 384);
         let ranges = Ranges { coarse: 1, full: 1 };
-        for (search, left) in [(search as Search, true), (search_fast, false)] {
+        for left in [true, false] {
             let ends = [panned(&config, (0, 0)), panned(&config, (144, 40))];
             let [now, then] = if left { [1, 0] } else { [0, 1] }.map(|i| &ends[i]);
             let found = |now: &(Plane, Pyramid), mv: [i16; 2]| {
@@ -828,8 +741,6 @@ pub(crate) mod tests {
             assert_eq!(found(then, [0, 0]), 16);
         }
     }
-
-    type Search = fn(Levels<'_>, Levels<'_>, u64, Ranges, Option<&WorkerPool>) -> FrameMotion;
 
     /// The levels of a frame of random squares of 24 samples, moved left and
     /// up by `pan`.
@@ -903,12 +814,9 @@ pub(crate) mod tests {
         let high = SourceFrame::new(&ten, 0, planes).unwrap();
         let ten = levels(&high);
         let eight = levels(&source);
-        let direct = [Pyramid::from_source(&source), Pyramid::from_source(&high)];
         assert_eq!(ten.0.samples, eight.0.samples);
         for level in 1..=2 {
-            for pyramid in [&ten.1, &direct[0], &direct[1]] {
-                assert_eq!(pyramid.level(level).samples, eight.1.level(level).samples);
-            }
+            assert_eq!(ten.1.level(level).samples, eight.1.level(level).samples);
         }
         assert!(
             eight.0.samples.iter().any(|&s| s > 63),

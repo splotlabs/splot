@@ -82,9 +82,11 @@ pub(crate) struct GopFrame {
     pub(crate) mlayer: EmbeddedLayerId,
     /// `refresh_frame_flags`.
     pub(crate) refresh_frame_flags: u32,
-    /// The slots that hold a frame when this frame is coded: the frames it may
-    /// reference.
+    /// The slots of the frames that it may reference: all that hold a frame
+    /// when it is coded, or those of [`GopPlanner::with_free_siblings`].
     pub(crate) ref_slots: u32,
+    /// Another slot holds a frame too, so the frame codes its reference map.
+    pub(crate) explicit_map: bool,
     /// The slot whose saved CDFs the frame starts from; `None` for key frames.
     pub(crate) primary_slot: Option<u32>,
     /// The frame starts its temporal unit, after the temporal delimiter.
@@ -209,6 +211,11 @@ impl GopStep {
     pub(crate) fn refreshes(&self) -> bool {
         matches!(self, Self::Code(frame) if frame.refresh_frame_flags != 0)
     }
+
+    /// Whether this step codes a base or key frame.
+    pub(crate) fn is_base(&self) -> bool {
+        matches!(self, Self::Code(frame) if frame.layer == 0)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -293,6 +300,8 @@ pub(crate) struct GopPlanner {
     /// Backward reference update (`enable_bru`): inter frames update slot 0 in place.
     bru: bool,
     adapt_ref_layers: bool,
+    /// See [`Self::with_free_siblings`].
+    free_siblings: bool,
 }
 
 struct DisplayOrder {
@@ -356,6 +365,7 @@ impl GopPlanner {
             embedded_layers: 1,
             bru: false,
             adapt_ref_layers: false,
+            free_siblings: false,
             switch_frames: 0,
             switch_kind: SwitchKind::Switch,
             switch_next: false,
@@ -374,6 +384,18 @@ impl GopPlanner {
     pub(crate) fn with_adapt_ref_layers(self, adapt_ref_layers: bool) -> Self {
         Self {
             adapt_ref_layers,
+            ..self
+        }
+    }
+
+    /// The planner whose frames reference only the lower layers of their
+    /// mini-GOP and the mini-GOPs before it, and whose base frames reference
+    /// only base frames and frames that are stored although they were shown. So
+    /// the frames of a layer do not wait for each other, and a mini-GOP starts
+    /// after the base frame of the one before it.
+    pub(crate) fn with_free_siblings(self, free_siblings: bool) -> Self {
+        Self {
+            free_siblings,
             ..self
         }
     }
@@ -547,6 +569,11 @@ impl GopPlanner {
             ref_slots: usize::from(slots).clamp(1, MAX_REF_SLOTS),
             ..self
         }
+    }
+
+    /// The most coded frames of a mini-GOP.
+    pub(crate) fn mini_gop_size(&self) -> usize {
+        usize::try_from(self.mini_gop_size).unwrap_or(usize::MAX)
     }
 
     /// The display index of the first frame the next [`Self::plan`] takes.
@@ -976,10 +1003,14 @@ impl GopPlanner {
             let slot = self.refresh_slot_in(0..pool_end, show_frame, tlayer)?;
             (Some(slot), 1 << slot)
         };
-        let ref_slots = (0..pool_end)
-            .filter(|&slot| self.slots[slot].is_some())
-            .fold(0, |mask, slot| mask | 1 << slot);
+        let held_slots = self.held_slots(0..pool_end, |_| true);
+        let ref_slots = if self.free_siblings {
+            self.free_sibling_slots(layer)
+        } else {
+            held_slots
+        };
         let primary_slot = (0..pool_end)
+            .filter(|slot| ref_slots >> slot & 1 == 1)
             .filter_map(|slot| {
                 self.slots[slot]
                     .filter(|held| held.layer <= layer && !held.restricted)
@@ -1017,6 +1048,7 @@ impl GopPlanner {
             mlayer: EmbeddedLayerId::BASE,
             refresh_frame_flags,
             ref_slots,
+            explicit_map: ref_slots != held_slots,
             primary_slot,
             opens_temporal_unit: self.after_output,
             closes_temporal_unit,
@@ -1031,6 +1063,22 @@ impl GopPlanner {
         Ok(frame)
     }
 
+    fn held_slots(&self, pool: core::ops::Range<usize>, keep: impl Fn(&Slot) -> bool) -> u32 {
+        pool.filter(|&slot| self.slots[slot].as_ref().is_some_and(&keep))
+            .fold(0, |mask, slot| mask | 1 << slot)
+    }
+
+    /// The slots that a frame of `layer` references under
+    /// [`Self::with_free_siblings`]. A frame that is stored although it was
+    /// shown is above all later frames, because their order hints count from it
+    /// (§ 5.18.2).
+    fn free_sibling_slots(&self, layer: u8) -> u32 {
+        self.held_slots(0..self.ref_slots, |held| {
+            let earlier = held.display_index < self.next_display;
+            held.shown || held.layer < layer.max(1) || layer > 0 && earlier
+        })
+    }
+
     /// Codes the embedded quality refinement layer (`obu_mlayer_id = 1`) for
     /// the temporal unit opened by `base` (`obu_mlayer_id = 0`), refreshing a
     /// slot in the upper disjoint half of the reference buffer.
@@ -1039,9 +1087,7 @@ impl GopPlanner {
     fn code_embedded_layer1(&mut self, base: &GopFrame) -> Result<GopStep> {
         let ml0_slots = self.ref_slots / 2;
         let slot = self.refresh_slot_in(ml0_slots..self.ref_slots, true, 0)?;
-        let ref_slots = (0..self.ref_slots)
-            .filter(|&index| self.slots[index].is_some())
-            .fold(0, |mask, index| mask | 1 << index);
+        let ref_slots = self.held_slots(0..self.ref_slots, |_| true);
         let primary_slot = (ml0_slots..self.ref_slots)
             .filter_map(|index| {
                 self.slots[index].map(|held| {
@@ -1072,6 +1118,7 @@ impl GopPlanner {
             mlayer: EmbeddedLayerId::from_bits(1),
             refresh_frame_flags: 1 << slot,
             ref_slots,
+            explicit_map: false,
             primary_slot,
             opens_temporal_unit: false,
             closes_temporal_unit: true,
@@ -1122,6 +1169,7 @@ impl GopPlanner {
             layer: 0,
             refresh_frame_flags: all & !(1 << key_slot),
             ref_slots: 1 << key_slot,
+            explicit_map: false,
             primary_slot: None,
             opens_temporal_unit: self.after_output,
             closes_temporal_unit: show_frame || self.implicit_output,
@@ -1221,17 +1269,36 @@ impl GopPlanner {
 }
 
 /// The next wave of `steps`. It ends after the next frame that refreshes a slot,
-/// or with `overlap` after the last one, so that the frames after the wave wait
-/// for no other frame of `steps`. A show-existing frame does not end a wave: it
-/// changes only the output flag of its slot and the frame counter of the § 7.20
-/// buffer, and coding a frame reads neither.
+/// or with `overlap` after the last base frame: the base frame of the next
+/// mini-GOP waits for that one alone, so the frames between the two code beside
+/// it. A show-existing frame does not end a wave: it changes only the output
+/// flag of its slot and the frame counter of the § 7.20 buffer, and coding a
+/// frame reads neither.
 pub(crate) fn next_wave(steps: &[GopStep], overlap: bool) -> &[GopStep] {
     let end = if overlap {
-        steps.iter().rposition(GopStep::refreshes)
+        steps.iter().rposition(GopStep::is_base)
     } else {
         steps.iter().position(GopStep::refreshes)
     };
     end.map_or(steps, |end| &steps[..=end])
+}
+
+/// The positions in `earlier`, the frames that code before `frame`, of the last
+/// ones to refresh each slot that `frame` references, in coding order.
+pub(crate) fn frames_before<'a>(
+    earlier: impl DoubleEndedIterator<Item = &'a GopFrame> + ExactSizeIterator,
+    frame: &GopFrame,
+) -> Vec<usize> {
+    let mut slots = frame.ref_slots;
+    let mut before = Vec::new();
+    for (index, other) in earlier.enumerate().rev() {
+        if other.refresh_frame_flags & slots != 0 {
+            slots &= !other.refresh_frame_flags;
+            before.push(index);
+        }
+    }
+    before.reverse();
+    before
 }
 
 /// Frame `frame_index` of an IPPP stream with key frames every `keyint` frames.

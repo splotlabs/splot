@@ -417,8 +417,8 @@ fn estimated_trial_scales_chroma_lambda_and_reconstructs_multi_tu_intra() {
     }
 }
 
-/// `uses_estimate` enables residual estimation for normal lossy presets at `p7..=p10`
-/// and disables it for `p0..=p6`, lossless DPCM, and lossy screen tools.
+/// `uses_estimate` enables residual estimation for normal lossy presets at `p8..=p10`
+/// and disables it for `p0..=p7`, lossless DPCM, and lossy screen tools.
 #[test]
 fn uses_estimate_gates_lossless_and_screen_tools() {
     use crate::gop::{frame_tools, plan};
@@ -459,43 +459,43 @@ fn uses_estimate_gates_lossless_and_screen_tools() {
         (cfg, coder.preset, writer, padded)
     };
 
-    let (cfg, p7, writer, padded) = setup(100, 7);
+    let (cfg, p8, writer, padded) = setup(100, 8);
     let lambda = Lambda::from_qindex(100, cfg.bit_depth).unwrap();
     let mut residual =
-        SourceResidualCoder::new(padded.subsampling(), 100, cfg.bit_depth, &p7, lambda);
-    assert!(uses_estimate(&p7, writer.syntax(), &residual));
-    assert!(!uses_estimate(&PRESETS[6], writer.syntax(), &residual));
+        SourceResidualCoder::new(padded.subsampling(), 100, cfg.bit_depth, &p8, lambda);
+    assert!(uses_estimate(&p8, writer.syntax(), &residual));
+    assert!(!uses_estimate(&PRESETS[7], writer.syntax(), &residual));
 
-    let mut palette = p7;
+    let mut palette = p8;
     palette.palette = true;
     assert!(!uses_estimate(&palette, writer.syntax(), &residual));
-    let mut fsc = p7;
+    let mut fsc = p8;
     fsc.fsc = true;
     assert!(!uses_estimate(&fsc, writer.syntax(), &residual));
-    let mut idtx = p7;
+    let mut idtx = p8;
     idtx.idtx_intra = true;
     assert!(!uses_estimate(&idtx, writer.syntax(), &residual));
 
     let bv = BvSearch::of_source(&padded, writer.syntax().superblock_size4() * 4);
     residual.intrabc = Some(&bv);
-    assert!(!uses_estimate(&p7, writer.syntax(), &residual));
+    assert!(!uses_estimate(&p8, writer.syntax(), &residual));
 
-    let (_, _, lossy_writer, _) = setup(100, 7);
-    let (_, _, lossless_writer, lossless_padded) = setup(0, 7);
+    let (_, _, lossy_writer, _) = setup(100, 8);
+    let (_, _, lossless_writer, lossless_padded) = setup(0, 8);
     let lossless_residual = SourceResidualCoder::new(
         lossless_padded.subsampling(),
         0,
         BitDepth::Eight,
-        &p7,
+        &p8,
         Lambda::from_qindex(1, BitDepth::Eight).unwrap(),
     );
     assert!(uses_estimate(
-        &p7,
+        &p8,
         lossy_writer.syntax(),
-        &SourceResidualCoder::new(padded.subsampling(), 100, BitDepth::Eight, &p7, lambda)
+        &SourceResidualCoder::new(padded.subsampling(), 100, BitDepth::Eight, &p8, lambda)
     ));
     assert!(!uses_estimate(
-        &p7,
+        &p8,
         lossless_writer.syntax(),
         &lossless_residual
     ));

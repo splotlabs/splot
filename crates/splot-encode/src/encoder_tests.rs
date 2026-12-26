@@ -74,7 +74,7 @@ impl FakeCoder {
             frame_type: plan.frame_type,
             display_index: plan.display_index,
             reference: None,
-            next: None,
+            settled: None,
             tip_output: None,
             bru_inactive: None,
             bru_source: None,
@@ -416,7 +416,7 @@ fn progress_counts_the_superblocks_of_a_frame() -> Result<()> {
     let [searched] = at_commit.as_deref().unwrap_or(&[]) else {
         return Err(Error::Failed);
     };
-    assert!((0.999..1.0).contains(searched), "{searched}");
+    assert!((0.999..=1.0).contains(searched), "{searched}");
     assert_eq!(progress.frames().to_bits(), 1f64.to_bits());
     Ok(())
 }
@@ -788,6 +788,19 @@ fn custom_rate_controller_gets_each_reference_before_the_next_wave() -> Result<(
     let updates = |display| requests.iter().find(|(frame, _)| *frame == display);
     for expected in [(8, 1), (4, 2), (1, 3), (12, 10), (9, 11)] {
         assert_eq!(updates(expected.0), Some(&expected), "{requests:?}");
+    }
+    Ok(())
+}
+
+/// The lookahead sets the packet delay: 32 frames where a mini-GOP can grow to
+/// 16, else two and a half mini-GOPs.
+#[test]
+fn the_mini_gop_size_sets_the_packet_delay() -> Result<()> {
+    for (preset, expected) in [(6, 31), (10, 19)] {
+        let mut config = Config::new(16, 16);
+        config.preset = Preset::new(preset)?;
+        let delay = Encoder::new(config)?.packet_delay().frames;
+        assert_eq!(delay, expected, "preset {preset}");
     }
     Ok(())
 }

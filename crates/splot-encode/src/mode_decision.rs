@@ -39,7 +39,7 @@ use crate::tile_writer::{
     LeafChoice, MotionVector, PARTITIONS, Partition, PartitionTree, Result, TileWriterError, Walk,
     bracket_mv, snap_mv, snap_prediction,
 };
-use crate::trace::{ModeOutcome, PartitionOutcome, SearchTrace};
+use crate::trace::{ModeOutcome, ModeStage, PartitionOutcome, SearchTrace};
 
 /// The largest `|AngleDeltaY|` (§ 5.20.5.5).
 const MAX_ANGLE_DELTA: i8 = 3;
@@ -494,7 +494,12 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         };
         let j = cost.cost(lambda);
         if let Some(trace) = &mut self.coder.trace {
-            trace.mode_trial(leaf, choice, (planes, candidate), (cost, j));
+            let stage = if candidate {
+                ModeStage::Deadzone
+            } else {
+                ModeStage::Full
+            };
+            trace.mode_trial(leaf, choice, (planes, stage), (cost, j));
         }
         Ok(j)
     }

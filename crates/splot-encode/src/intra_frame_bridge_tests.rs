@@ -197,7 +197,10 @@ fn bridge_frames_preserves_deferred_pending_sef_and_uses_unwritten_anchor_slot()
 
     let mut tl_cfg = deferred;
     tl_cfg.resize_schedule = vec![8, 24, 8];
-    let tl_frames = moving_frames(&tl_cfg, 4);
+    let tl_frames = (0..4u32).map(|pts| {
+        let pan = f64::from(2 * pts);
+        crate::hme::tests::moved(&tl_cfg, u64::from(pts), |_, _| (pan, 0.0))
+    });
     let tl_units = encode_units(&tl_cfg, tl_frames);
     let tl_annexb: Vec<u8> = tl_units.concat();
     let (tl_bridges, _) = parse_stream_headers(&tl_annexb);

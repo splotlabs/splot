@@ -344,7 +344,7 @@ fn bru_inactive_and_partial_active_roundtrip_and_validate() {
     let f1 = make_frame(&config, 1, 0); // identical to f0 -> bru_inactive = 1
     let f2 = patch_luma_rect(&config, &f0, 2, (0, 0, 48, 48), 90); // top-left SB only -> bru_inactive = 0
     let f3 = patch_luma_rect(&config, &f0, 3, (0, 0, 48, 48), 90); // identical to f2 -> bru_inactive = 1
-    let f4 = make_frame(&config, 4, 77); // full-frame change -> use_bru = 0
+    let f4 = make_frame(&config, 4, 12); // a pan of the frame, no cut -> use_bru = 0
     let f5 = patch_luma_rect(&config, &f4, 5, (128, 80, 64, 64), 80); // bottom-right border SB -> bru_inactive = 0
 
     let units = encode_units(&config, [f0, f1, f2, f3, f4, f5]);
