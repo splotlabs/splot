@@ -415,11 +415,11 @@ fn overlapping_waves_end_after_the_last_base_frame() {
     }
 }
 
-/// Under [`GopPlanner::with_parent_references`] a frame reaches the closest
-/// stored frame of a lower layer on each side, a base frame the last base
-/// frame, and of the other frames only the ancestors of these.
+/// Under [`GopPlanner::with_free_siblings`] a frame reaches the closest stored
+/// frame of a lower layer on each side, a base frame the last base frame, and
+/// no frame of its own layer in its mini-GOP.
 #[test]
-fn frames_reference_only_their_ancestors() {
+fn frames_do_not_reference_their_siblings() {
     use std::collections::{BTreeMap, BTreeSet};
     for (size, layers) in [4, 8, 16]
         .into_iter()
@@ -427,45 +427,94 @@ fn frames_reference_only_their_ancestors() {
     {
         let planner = GopPlanner::new(NonZeroU32::new(40).unwrap(), size)
             .with_reference_layers(layers)
-            .with_parent_references(true);
+            .with_free_siblings(true);
         let mut slots: [Option<u64>; DEFAULT_REF_SLOTS] = [None; DEFAULT_REF_SLOTS];
-        let mut stored: BTreeMap<u64, (u8, BTreeSet<u64>)> = BTreeMap::new();
+        let mut stored: BTreeMap<u64, u8> = BTreeMap::new();
+        let mut bases = [0; 2];
         let mut masked = 0;
         for frame in coded_frames(planner, 100) {
             let (display, case) = (frame.display_index, format!("{size} {layers} {frame:?}"));
             if frame.frame_type == FrameType::Key {
                 slots = [None; DEFAULT_REF_SLOTS];
                 slots[0] = Some(display);
-                stored = BTreeMap::from([(display, (0, BTreeSet::new()))]);
+                stored = BTreeMap::from([(display, 0)]);
+                bases = [display; 2];
                 continue;
             }
-            let above = |&(_, held): &(&u64, &(u8, _))| held.0 < frame.layer.max(1);
-            let parents = [
+            let above = |&(_, &layer): &(&u64, &u8)| layer < frame.layer.max(1);
+            let direct = [
                 stored.range(..display).rfind(above),
                 stored.range(display..).find(above),
             ];
-            let parents = parents.into_iter().flatten();
-            let direct: BTreeSet<u64> = parents.clone().map(|(&parent, _)| parent).collect();
-            let mut ancestors = direct.clone();
-            ancestors.extend(parents.flat_map(|(_, held)| &held.1));
+            let direct: BTreeSet<u64> = direct.into_iter().flatten().map(|(&d, _)| d).collect();
             let held: BTreeSet<u64> = slots.iter().copied().flatten().collect();
             let reached: BTreeSet<u64> = (0..DEFAULT_REF_SLOTS)
                 .filter(|slot| frame.ref_slots >> slot & 1 == 1)
                 .map(|slot| slots[slot].unwrap())
                 .collect();
             assert!(direct.is_subset(&reached), "{case}");
-            assert!(reached.is_subset(&ancestors), "{case}");
+            if frame.layer > 0 {
+                let sibling = |&other: &u64| other > bases[0] && stored[&other] == frame.layer;
+                assert!(!reached.iter().any(sibling), "{case}");
+            } else {
+                bases = [bases[1], display];
+            }
             assert_eq!(frame.explicit_map, reached != held, "{case}");
             let primary = frame.primary_slot.unwrap();
             assert_eq!(frame.ref_slots >> primary & 1, 1, "{case}");
             masked += usize::from(frame.explicit_map);
             if let Some(slot) = frame.first_refresh_slot() {
                 slots[slot as usize] = Some(display);
-                stored.insert(display, (frame.layer, ancestors));
+                stored.insert(display, frame.layer);
             }
         }
         assert_eq!(masked > 0, layers > 0, "{size} {layers}");
     }
+}
+
+/// The frames that each frame waits for, and whether it codes its reference
+/// map: the second mini-GOP starts after the base frame of the first one.
+#[test]
+fn frames_wait_only_for_their_references() {
+    let mut planner = GopPlanner::new(NonZeroU32::new(100).unwrap(), 8)
+        .with_reference_layers(2)
+        .with_free_siblings(true);
+    let mut frames: Vec<GopFrame> = Vec::new();
+    let mut waits = Vec::new();
+    for len in [1, 8, 8] {
+        for step in planner.plan(len).unwrap() {
+            if let GopStep::Code(frame) = step {
+                let before = frames_before(frames.iter(), &frame);
+                let display = |index: usize| frames[index].display_index;
+                let before: Vec<u64> = before.into_iter().map(display).collect();
+                waits.push((frame.display_index, before, frame.explicit_map));
+                frames.push(frame);
+            }
+        }
+    }
+    let expected: [(u64, &[u64], bool); 17] = [
+        (0, &[], false),
+        (8, &[0], false),
+        (4, &[0, 8], false),
+        (2, &[0, 8, 4], false),
+        (1, &[0, 8, 4, 2], false),
+        (3, &[0, 8, 4, 2], false),
+        (6, &[0, 8, 4], true),
+        (5, &[0, 8, 4, 2, 6], false),
+        (7, &[0, 8, 4, 2, 6], false),
+        (16, &[0, 8], true),
+        (12, &[0, 8, 4, 2, 6, 16], false),
+        (10, &[0, 8, 4, 2, 6, 16, 12], false),
+        (9, &[0, 8, 4, 2, 6, 16, 12, 10], false),
+        (11, &[0, 8, 4, 2, 6, 16, 12, 10], false),
+        (14, &[0, 8, 4, 2, 6, 16, 12], true),
+        (13, &[0, 8, 4, 6, 16, 12, 10, 14], false),
+        (15, &[0, 8, 4, 6, 16, 12, 10, 14], false),
+    ];
+    assert_eq!(
+        waits,
+        expected.map(|(frame, before, map)| (frame, before.to_vec(), map))
+    );
 }
 
 /// Each inter frame's primary reference is at or below its layer: the closest

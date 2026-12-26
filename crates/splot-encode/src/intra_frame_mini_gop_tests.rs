@@ -107,14 +107,18 @@ fn avm_decodes_32_frame_mini_gops_like_splot() {
 }
 
 /// Two mini-GOPs coded as one wave, where frames start as soon as their
-/// references are coded, give the bytes of the same frames coded one by one.
+/// references are coded, give the bytes of the same frames coded one by one,
+/// which also see the frames that they do not reference.
 #[test]
 fn a_wave_of_two_mini_gops_codes_as_its_frames_one_by_one() {
-    let units = |threads: usize, whole: bool| {
+    let units = |layers: u8, threads: usize, whole: bool| {
         let mut config = config(160, 64, BitDepth::Eight, 8, 160);
+        config.preset_overrides = vec![("explicit_refs".into(), "1".into())];
         config.threads = crate::ThreadCount::from(threads);
         let mut coder = IntraFrameCoder::new(&config).unwrap();
-        let mut planner = crate::gop::GopPlanner::new(config.keyint, 8).with_reference_layers(1);
+        let mut planner = crate::gop::GopPlanner::new(config.keyint, 8)
+            .with_reference_layers(layers)
+            .with_free_siblings(true);
         let mut units = Vec::new();
         for lens in [&[1][..], &[8, 8]] {
             let plans: Vec<GopFrame> = lens
@@ -143,10 +147,13 @@ fn a_wave_of_two_mini_gops_codes_as_its_frames_one_by_one() {
         }
         units
     };
-    let one_by_one = units(1, false);
-    assert_eq!(one_by_one.len(), 17);
-    each_case([1, 3], |threads| {
-        assert!(units(threads, true) == one_by_one, "{threads} threads");
+    each_case([1, 2], |layers| {
+        let one_by_one = units(layers, 1, false);
+        assert_eq!(one_by_one.len(), 17);
+        for threads in [1, 3] {
+            let wave = units(layers, threads, true);
+            assert!(wave == one_by_one, "{layers} layers, {threads} threads");
+        }
     });
 }
 

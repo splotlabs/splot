@@ -83,7 +83,7 @@ pub(crate) struct GopFrame {
     /// `refresh_frame_flags`.
     pub(crate) refresh_frame_flags: u32,
     /// The slots of the frames that it may reference: all that hold a frame
-    /// when it is coded, or those of [`GopPlanner::with_parent_references`].
+    /// when it is coded, or those of [`GopPlanner::with_free_siblings`].
     pub(crate) ref_slots: u32,
     /// Another slot holds a frame too, so the frame codes its reference map.
     pub(crate) explicit_map: bool,
@@ -220,10 +220,7 @@ impl GopStep {
 
 #[derive(Debug, Clone, Copy)]
 struct Slot {
-    frame_index: u64,
     display_index: u64,
-    /// [`GopFrame::ref_slots`].
-    ref_slots: u32,
     layer: u8,
     awaiting_show: bool,
     shown: bool,
@@ -303,8 +300,8 @@ pub(crate) struct GopPlanner {
     /// Backward reference update (`enable_bru`): inter frames update slot 0 in place.
     bru: bool,
     adapt_ref_layers: bool,
-    /// See [`Self::with_parent_references`].
-    parent_references: bool,
+    /// See [`Self::with_free_siblings`].
+    free_siblings: bool,
 }
 
 struct DisplayOrder {
@@ -368,7 +365,7 @@ impl GopPlanner {
             embedded_layers: 1,
             bru: false,
             adapt_ref_layers: false,
-            parent_references: false,
+            free_siblings: false,
             switch_frames: 0,
             switch_kind: SwitchKind::Switch,
             switch_next: false,
@@ -391,13 +388,14 @@ impl GopPlanner {
         }
     }
 
-    /// The planner whose frames reference only their parent, the last frame
-    /// coded above them in the pyramid, and the references of the parent. So
-    /// two frames wait for each other only when one is above the other, also
-    /// in two mini-GOPs.
-    pub(crate) fn with_parent_references(self, parent_references: bool) -> Self {
+    /// The planner whose frames reference only the lower layers of their
+    /// mini-GOP and the mini-GOPs before it, and whose base frames reference
+    /// only base frames and frames that are stored although they were shown. So
+    /// the frames of a layer do not wait for each other, and a mini-GOP starts
+    /// after the base frame of the one before it.
+    pub(crate) fn with_free_siblings(self, free_siblings: bool) -> Self {
         Self {
-            parent_references,
+            free_siblings,
             ..self
         }
     }
@@ -1006,8 +1004,8 @@ impl GopPlanner {
             (Some(slot), 1 << slot)
         };
         let held_slots = self.held_slots(0..pool_end, |_| true);
-        let ref_slots = if self.parent_references {
-            self.parent_slots(layer)
+        let ref_slots = if self.free_siblings {
+            self.free_sibling_slots(layer)
         } else {
             held_slots
         };
@@ -1030,9 +1028,7 @@ impl GopPlanner {
         let primary_slot = primary_slot.filter(|_| !intra_only && !open_loop && switch.is_none());
         if let Some(slot) = slot {
             self.slots[slot] = Some(Slot {
-                frame_index: self.next_frame,
                 display_index,
-                ref_slots,
                 layer,
                 awaiting_show: !show_frame,
                 shown: show_frame,
@@ -1073,22 +1069,14 @@ impl GopPlanner {
     }
 
     /// The slots that a frame of `layer` references under
-    /// [`Self::with_parent_references`]. The parent of a base frame is the last
-    /// base frame. A frame that is stored although it was shown is above all
-    /// later frames, because their order hints count from it (§ 5.18.2).
-    fn parent_slots(&self, layer: u8) -> u32 {
-        let above = |held: &Slot| held.shown || held.layer < layer.max(1);
-        let slots = self.slots.iter().flatten();
-        let Some(parent) = slots
-            .filter(|held| above(held))
-            .max_by_key(|h| h.frame_index)
-        else {
-            return 0;
-        };
-        let own = |held: &Slot| held.frame_index == parent.frame_index;
-        self.held_slots(0..self.ref_slots, own)
-            | parent.ref_slots
-                & self.held_slots(0..self.ref_slots, |h| h.frame_index < parent.frame_index)
+    /// [`Self::with_free_siblings`]. A frame that is stored although it was
+    /// shown is above all later frames, because their order hints count from it
+    /// (§ 5.18.2).
+    fn free_sibling_slots(&self, layer: u8) -> u32 {
+        self.held_slots(0..self.ref_slots, |held| {
+            let earlier = held.display_index < self.next_display;
+            held.shown || held.layer < layer.max(1) || layer > 0 && earlier
+        })
     }
 
     /// Codes the embedded quality refinement layer (`obu_mlayer_id = 1`) for
@@ -1113,9 +1101,7 @@ impl GopPlanner {
             .map(|(_, index)| index)
             .or_else(|| base.first_refresh_slot());
         self.slots[slot] = Some(Slot {
-            frame_index: self.next_frame,
             display_index: base.display_index,
-            ref_slots,
             layer: 0,
             awaiting_show: false,
             shown: true,
@@ -1168,9 +1154,7 @@ impl GopPlanner {
             }
         }
         self.slots[own] = Some(Slot {
-            frame_index: self.next_frame,
             display_index,
-            ref_slots: 1 << key_slot,
             layer: 0,
             awaiting_show: !show_frame,
             shown: show_frame,
@@ -1297,6 +1281,24 @@ pub(crate) fn next_wave(steps: &[GopStep], overlap: bool) -> &[GopStep] {
         steps.iter().position(GopStep::refreshes)
     };
     end.map_or(steps, |end| &steps[..=end])
+}
+
+/// The positions in `earlier`, the frames that code before `frame`, of the last
+/// ones to refresh each slot that `frame` references, in coding order.
+pub(crate) fn frames_before<'a>(
+    earlier: impl DoubleEndedIterator<Item = &'a GopFrame> + ExactSizeIterator,
+    frame: &GopFrame,
+) -> Vec<usize> {
+    let mut slots = frame.ref_slots;
+    let mut before = Vec::new();
+    for (index, other) in earlier.enumerate().rev() {
+        if other.refresh_frame_flags & slots != 0 {
+            slots &= !other.refresh_frame_flags;
+            before.push(index);
+        }
+    }
+    before.reverse();
+    before
 }
 
 /// Frame `frame_index` of an IPPP stream with key frames every `keyint` frames.

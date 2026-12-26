@@ -371,26 +371,29 @@ impl FrameCoder for IntraFrameCoder {
     /// The DAG has the frames in reverse order, so that with few threads the
     /// frames that others wait for start first.
     fn encode_wave(&self, wave: &[(&SourceFrame, GopFrame, u16)]) -> Result<Vec<CodedFrame>> {
-        let refreshes = |index: usize| wave[index].1.refresh_frame_flags != 0;
-        let parents: Vec<Option<usize>> = (0..wave.len())
+        let waits: Vec<Vec<usize>> = (0..wave.len())
             .map(|index| {
-                let references = wave[index].1.ref_slots;
-                (0..index)
-                    .rev()
-                    .find(|&parent| wave[parent].1.refresh_frame_flags & references != 0)
+                gop::frames_before(
+                    wave[..index].iter().map(|(_, plan, _)| plan),
+                    &wave[index].1,
+                )
             })
             .collect();
+        let refreshes = |index: usize| wave[index].1.refresh_frame_flags != 0;
         let coded: Vec<OnceLock<CodedFrame>> = wave.iter().map(|_| OnceLock::new()).collect();
-        let states: Vec<OnceLock<CodedState>> = wave.iter().map(|_| OnceLock::new()).collect();
         let missing = || Error::Unsupported {
             what: "a frame coded before its references",
         };
         let code = |index: usize| -> Result<()> {
             let (source, plan, qp) = &wave[index];
-            let state = match parents[index] {
-                None => &self.state,
-                Some(parent) => states[parent].get().ok_or_else(missing)?,
-            };
+            let before: Vec<&CodedFrame> = waits[index]
+                .iter()
+                .map(|&frame| coded[frame].get().ok_or_else(missing))
+                .collect::<Result<_>>()?;
+            let after = (!before.is_empty())
+                .then(|| self.state.after(before.into_iter()))
+                .transpose()?;
+            let state = after.as_ref().unwrap_or(&self.state);
             let quant = self.superblock_quant(plan, source, *qp);
             let mut frame = self.code_frame(state, source, plan, *qp, &quant)?;
             if (plan.show_frame || plan.implicit_output)
@@ -400,21 +403,21 @@ impl FrameCoder for IntraFrameCoder {
                 let obu = by_depth!(&frame.recon, recon => hash.obu(recon, &self.sequence, layers));
                 frame.temporal_unit.extend(obu?);
             }
-            if parents[index + 1..].contains(&Some(index)) {
-                let _ = states[index].set(state.after(&mut frame)?);
+            if waits.iter().any(|before| before.contains(&index)) {
+                frame.settled = Some(state.settle(&mut frame)?);
             }
             let _ = coded[index].set(frame);
             Ok(())
         };
         if let Some(pool) = &self.pool {
             let index = |node: usize| wave.len() - 1 - node;
-            let waits: Vec<usize> = (0..wave.len())
-                .map(|node| usize::from(parents[index(node)].is_some()))
+            let waiting: Vec<usize> = (0..wave.len())
+                .map(|node| waits[index(node)].len())
                 .collect();
-            let parents = &parents;
+            let waits = &waits;
             pool.run_dag(
-                &waits,
-                |node| (0..node).filter(move |&next| parents[index(next)] == Some(index(node))),
+                &waiting,
+                |node| (0..node).filter(move |&next| waits[index(next)].contains(&index(node))),
                 |node| WorkerPool::urgent(refreshes(index(node)), || code(index(node))),
                 || Ok(()),
                 missing,
