@@ -233,11 +233,12 @@ pub(super) fn load8<S: Simd, T: ReconSample>(simd: S, row: &[T]) -> u16x8<S> {
 /// SADs for complete 8×8 motion blocks at horizontal sample offsets.
 #[inline]
 pub(crate) fn sad8x8<T: ReconSample, const N: usize>(
+    backend: Option<SimdBackend>,
     source: (&[T], usize),
     reference: (&[T], usize),
     offsets: [usize; N],
 ) -> [u32; N] {
-    super::encode_simd!(simd => block_sads(simd, source, reference, offsets))
+    super::encode_simd!(backend, simd => block_sads(simd, source, reference, offsets))
 }
 
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
@@ -319,6 +320,7 @@ pub(crate) fn nine_sads<S: Simd>(
 
 #[inline]
 pub(super) fn sad8x8_row<T: ReconSample>(
+    backend: Option<SimdBackend>,
     source: (&[T], usize),
     reference: (&[T], usize),
     out: &mut [u32],
@@ -327,7 +329,6 @@ pub(super) fn sad8x8_row<T: ReconSample>(
     if out.len() >= 9
         && let (Some(a), Some(b)) = (T::u8_slice(source.0), T::u8_slice(reference.0))
     {
-        let backend = crate::simd_backend();
         let (src, refs) = ((a, source.1), (b, reference.1));
         if out.len() >= 18
             && let Some(v4) = backend.and_then(SimdBackend::avx512_v4)
@@ -343,7 +344,7 @@ pub(super) fn sad8x8_row<T: ReconSample>(
             }
         });
     }
-    super::encode_simd!(simd => fill_sads(simd, source, reference, 0..out.len(), out));
+    super::encode_simd!(backend, simd => fill_sads(simd, source, reference, 0..out.len(), out));
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -705,9 +706,9 @@ mod tests {
                 let (s, r) = (high(&src), high(&refs));
                 let (a, b) = ((s.as_slice(), src_stride), (r.as_slice(), ref_stride));
                 let [left, centre, right, _] = scalar[0].map(|sad| sad * 4);
-                prop_assert_eq!(sad8x8(a, b, [0, 2]), [left, right]);
-                prop_assert_eq!(sad8x8(a, b, [0, 1, 2]), [left, centre, right]);
-                let bytes = sad8x8((&src, src_stride), (&refs, ref_stride), [0, 1, 2]);
+                prop_assert_eq!(sad8x8(crate::simd_backend(), a, b, [0, 2]), [left, right]);
+                prop_assert_eq!(sad8x8(crate::simd_backend(), a, b, [0, 1, 2]), [left, centre, right]);
+                let bytes = sad8x8(crate::simd_backend(), (&src, src_stride), (&refs, ref_stride), [0, 1, 2]);
                 prop_assert_eq!(bytes.map(|sad| sad * 4), [left, centre, right]);
             }
             prop_assert_eq!(&scalar, &simd);
@@ -740,9 +741,19 @@ mod tests {
 
     #[test]
     fn maximum_motion_sad_fits() {
-        let sads = sad8x8((&[0u16; 64], 8), (&[1023; 80], 10), [0, 2]);
+        let sads = sad8x8(
+            crate::simd_backend(),
+            (&[0u16; 64], 8),
+            (&[1023; 80], 10),
+            [0, 2],
+        );
         assert_eq!(sads, [64 * 1023; 2]);
-        let sads = sad8x8((&[0u8; 64], 8), (&[255; 80], 10), [0, 1, 2]);
+        let sads = sad8x8(
+            crate::simd_backend(),
+            (&[0u8; 64], 8),
+            (&[255; 80], 10),
+            [0, 1, 2],
+        );
         assert_eq!(sads, [64 * 255; 3]);
         let mut grid = [[0; WAYS]; 5];
         encode_simd!(s => bound(s).sad8x8_x4((&[0; 320], 40), (&[255; 344], 43), 5, &mut grid));

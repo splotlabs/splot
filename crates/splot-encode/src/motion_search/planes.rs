@@ -9,6 +9,7 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use splot_core::simd::SimdBackend;
 use splot_recon::{
     InterpolationFilter, PlaneSlice, ReconError, ReconSample, SubpelPredictParams,
     subpel_predict_block_strided_into_with,
@@ -21,7 +22,7 @@ use crate::kernels::bilinear::{
     fast_bilinear_predict, fast_bilinear_sad, half_sample_sads, rounded_average,
 };
 use crate::kernels::motion::sad8x8;
-use crate::kernels::{BlockDims, kernels, match_gain, scaled_sad};
+use crate::kernels::{BlockDims, kernels, match_gain, sad_row_with, sad_with, scaled_sad};
 use crate::screen::{InterHashIndex, SourceHashTables};
 use crate::tile_writer::{Result, TileWriterError};
 
@@ -160,11 +161,16 @@ pub(super) fn next_id() -> u64 {
 }
 
 #[inline]
-fn block_sad<T: ReconSample>(source: Strided<T>, pred: Strided<T>, dims: BlockDims) -> u32 {
+fn block_sad<T: ReconSample>(
+    backend: Option<SimdBackend>,
+    source: Strided<T>,
+    pred: Strided<T>,
+    dims: BlockDims,
+) -> u32 {
     if dims == BlockDims::SQUARE_8 {
-        sad8x8(source, pred, [0])[0]
+        sad8x8(backend, source, pred, [0])[0]
     } else {
-        kernels().sad(source.0, source.1, pred.0, pred.1, dims)
+        sad_with(backend, source, pred, dims)
     }
 }
 
@@ -175,6 +181,7 @@ fn block_dims((_, _, width, height): Rect) -> Result<BlockDims> {
 /// One block of the source at one pyramid level and the reference plane that
 /// its vectors of whole samples read.
 pub(super) struct BlockMatch<'a, T> {
+    backend: Option<SimdBackend>,
     source: Strided<'a, T>,
     reference: &'a Plane<T>,
     /// The step between the rows of the reference that the SAD compares.
@@ -197,7 +204,12 @@ impl<'a, T: ReconSample> BlockMatch<'a, T> {
     #[inline]
     pub(super) fn sad(&self, vector: (i32, i32)) -> Option<u32> {
         let moved = self.moved(vector)?;
-        Some(block_sad(self.source, (moved, self.stride), self.dims))
+        Some(block_sad(
+            self.backend,
+            self.source,
+            (moved, self.stride),
+            self.dims,
+        ))
     }
 
     /// The SADs one sample to the left and to the right of `(dx, dy)`; `None`
@@ -209,7 +221,12 @@ impl<'a, T: ReconSample> BlockMatch<'a, T> {
         }
         let ((x, y), (width, height)) = (self.corner, self.size);
         let moved = (self.reference).block(x + dx - 1, y + dy, width + 2, height)?;
-        Some(sad8x8(self.source, (moved, self.stride), [0, 2]))
+        Some(sad8x8(
+            self.backend,
+            self.source,
+            (moved, self.stride),
+            [0, 2],
+        ))
     }
 
     /// The SADs at the vectors `(x, dy)`, `(x + 1, dy)`, .., as many as `sads`
@@ -225,14 +242,13 @@ impl<'a, T: ReconSample> BlockMatch<'a, T> {
         let sads = &mut sads[..usize::try_from(end - first).ok()?];
         let (moved, stride) = (self.moved((first, dy))?, self.stride);
         match (self.dims, &mut *sads) {
-            (BlockDims::SQUARE_8, [a]) => [*a] = sad8x8(self.source, (moved, stride), [0]),
+            (BlockDims::SQUARE_8, [a]) => {
+                [*a] = sad8x8(self.backend, self.source, (moved, stride), [0]);
+            }
             (BlockDims::SQUARE_8, [a, b]) => {
-                [*a, *b] = sad8x8(self.source, (moved, stride), [0, 1]);
+                [*a, *b] = sad8x8(self.backend, self.source, (moved, stride), [0, 1]);
             }
-            (dims, out) => {
-                let (source, source_stride) = self.source;
-                kernels().sad_row(source, source_stride, moved, stride, dims, out);
-            }
+            (dims, out) => sad_row_with(self.backend, self.source, (moved, stride), dims, out),
         }
         Some((first, sads))
     }
@@ -256,7 +272,7 @@ pub(super) fn matched<T: ReconSample>(
 
 /// The source of a frame and its list references.
 pub(super) struct SearchPlanes<T> {
-    pub(super) backend: Option<splot_core::simd::SimdBackend>,
+    pub(super) backend: Option<SimdBackend>,
     /// Tells this search from the others in this process.
     pub(super) id: u64,
     pub(super) references: Vec<Pyramid<T>>,
@@ -388,6 +404,7 @@ impl<T: ReconSample> SearchPlanes<T> {
         let size = (width >> level, height >> level);
         let samples = source.block(corner.0, corner.1, size.0, size.1)?;
         Some(BlockMatch {
+            backend: self.backend,
             source: (samples, source.stride * step),
             reference,
             stride: reference.stride * step,
@@ -401,7 +418,7 @@ impl<T: ReconSample> SearchPlanes<T> {
     pub(super) fn zero_sad(&self, block: Rect) -> Option<u64> {
         let reference = self.samples_at(0, (0, 0), block, View::Decoded)?;
         let source = self.source_at(block).ok()?;
-        let sad = block_sad(source, reference, block_dims(block).ok()?);
+        let sad = block_sad(self.backend, source, reference, block_dims(block).ok()?);
         Some(u64::from(sad))
     }
 
@@ -443,7 +460,8 @@ impl<T: ReconSample> SearchPlanes<T> {
             let dims = BlockDims::new(width, height / step).map_err(TileWriterError::Kernel)?;
             let sad = if phase == (0, 0) {
                 let rows = (pred, pred_stride * step);
-                u64::from(block_sad((source, stride * step), rows, dims)) * step as u64
+                u64::from(block_sad(self.backend, (source, stride * step), rows, dims))
+                    * step as u64
             } else {
                 fast_bilinear_sad(
                     self.backend,
@@ -473,7 +491,7 @@ impl<T: ReconSample> SearchPlanes<T> {
                     .map(|(row, pred)| (&row[..width], pred));
                 return Ok(scaled_sad(rows, gain));
             }
-            let sad = kernels().sad(source, stride, predicted, width, dims);
+            let sad = sad_with(self.backend, (source, stride), (predicted, width), dims);
             Ok(u64::from(sad))
         })
     }

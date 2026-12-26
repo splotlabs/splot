@@ -13,29 +13,33 @@
 //! `splot-recon` § 7.15.4 inverse transform and § 7.14.4 dequantizer: their
 //! outputs use the scale that those decoder processes expect.
 
+pub(crate) const STATIC_BASELINE: bool = {
+    #[cfg(target_arch = "x86_64")]
+    {
+        matches!(
+            fearless_simd::Level::baseline(),
+            fearless_simd::Level::Avx2(_) | fearless_simd::Level::Avx512(_)
+        )
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        matches!(
+            fearless_simd::Level::baseline(),
+            fearless_simd::Level::Neon(_)
+        )
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        false
+    }
+};
+
 macro_rules! encode_simd {
     ($simd:ident => $body:expr) => {
         crate::kernels::encode_simd!(crate::simd_backend(), $simd => $body)
     };
     ($backend:expr, $simd:ident => $body:expr) => {{
-        const STATIC_BASELINE: bool = {
-            #[cfg(target_arch = "x86_64")]
-            {
-                matches!(
-                    fearless_simd::Level::baseline(),
-                    fearless_simd::Level::Avx2(_) | fearless_simd::Level::Avx512(_)
-                )
-            }
-            #[cfg(target_arch = "aarch64")]
-            {
-                matches!(fearless_simd::Level::baseline(), fearless_simd::Level::Neon(_))
-            }
-            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-            {
-                false
-            }
-        };
-        if STATIC_BASELINE {
+        if crate::kernels::STATIC_BASELINE {
             fearless_simd::dispatch!(fearless_simd::Level::baseline(), $simd => $body)
         } else if let Some(__be) = $backend {
             splot_core::with_simd!(__be, $simd => $body)
@@ -66,7 +70,7 @@ pub(crate) mod wiener;
 
 pub(crate) use distortion::{
     abs_diff_row, intra_costs, intra_costs8x8, line_variances, luma_values, match_gain, moments8x8,
-    satd8x8_with, scale_samples, scaled_sad, sse_block, sse_rows,
+    sad_row_with, sad_with, satd8x8_with, scale_samples, scaled_sad, sse_block, sse_rows,
 };
 use fearless_simd::{
     Bytes as _, Simd, SimdBase as _, SimdCombine as _, SimdFrom as _, SimdNarrow as _,
