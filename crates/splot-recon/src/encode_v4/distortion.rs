@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Pure-L1 `x86-64-v4` AVX-512 encoder distortion kernels (`satd`, `sad`, `residual`, `sad_row`),
+//! Pure-L1 `x86-64-v4` AVX-512 encoder distortion kernels (`satd`, `residual`, `sad_row`),
 //! all `zmul = 0` so Skylake-SP stays at full AVX2 turbo frequency.
 
 use splot_core::simd::SimdBackend;
@@ -29,38 +29,6 @@ pub fn satd_8x8_block_v4(
         && let Some(v4) = backend.and_then(SimdBackend::avx512_v4)
     {
         return crate::avx512_v4::encode_satd_8x8_block(
-            v4,
-            src,
-            src_stride,
-            pred,
-            pred_stride,
-            width,
-            height,
-        );
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = (backend, src, src_stride, pred, pred_stride, width, height);
-    None
-}
-
-/// 32-sample ZMM SAD (`zmul = 0`) for strided `u16` blocks (exact for all `u16` values).
-#[inline]
-pub fn sad_u16_v4(
-    backend: Option<SimdBackend>,
-    src: &[u16],
-    src_stride: usize,
-    pred: &[u16],
-    pred_stride: usize,
-    width: usize,
-    height: usize,
-) -> Option<u32> {
-    #[cfg(target_arch = "x86_64")]
-    if ((width >= 32 && width.is_multiple_of(32)) || (width == 16 && height >= 4))
-        && src_stride >= width
-        && pred_stride >= width
-        && let Some(v4) = backend.and_then(SimdBackend::avx512_v4)
-    {
-        return crate::avx512_v4::encode_sad_u16(
             v4,
             src,
             src_stride,
@@ -368,84 +336,6 @@ pub(crate) fn satd_8x8_block_v4_impl(
         row += 8;
     }
     Some(2 * super::reduce_add_u32x16(acc32))
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-pub(crate) fn sad_u16_v4_impl(
-    src: &[u16],
-    src_stride: usize,
-    pred: &[u16],
-    pred_stride: usize,
-    width: usize,
-    height: usize,
-) -> Option<u32> {
-    use core::arch::x86_64::*;
-    if height == 0 || width == 0 || src_stride < width || pred_stride < width {
-        return None;
-    }
-    let req_s = (height - 1).checked_mul(src_stride)?.checked_add(width)?;
-    let req_p = (height - 1).checked_mul(pred_stride)?.checked_add(width)?;
-    let src = src.get(..req_s)?;
-    let pred = pred.get(..req_p)?;
-    let mask16 = _mm512_set1_epi32(0xffff);
-    let mut acc = _mm512_setzero_si512();
-    let pair_sum = |a, b| {
-        let diff = _mm512_sub_epi16(_mm512_max_epu16(a, b), _mm512_min_epu16(a, b));
-        _mm512_add_epi32(
-            _mm512_and_si512(diff, mask16),
-            _mm512_srli_epi32::<16>(diff),
-        )
-    };
-    if width == 32 {
-        for y in 0..height {
-            let a = crate::avx512_v4::load_u16x32(src.get(y * src_stride..)?.first_chunk::<32>()?);
-            let b =
-                crate::avx512_v4::load_u16x32(pred.get(y * pred_stride..)?.first_chunk::<32>()?);
-            acc = _mm512_add_epi32(acc, pair_sum(a, b));
-        }
-    } else if width.is_multiple_of(32) {
-        for y in 0..height {
-            let sbase = y * src_stride;
-            let pbase = y * pred_stride;
-            let (sc, _) = src.get(sbase..sbase + width)?.as_chunks::<32>();
-            let (pc, _) = pred.get(pbase..pbase + width)?.as_chunks::<32>();
-            let groups = sc.len().min(pc.len());
-            for i in 0..groups {
-                let a = crate::avx512_v4::load_u16x32(&sc[i]);
-                let b = crate::avx512_v4::load_u16x32(&pc[i]);
-                acc = _mm512_add_epi32(acc, pair_sum(a, b));
-            }
-        }
-    } else if width == 16 {
-        let mut y = 0;
-        while y + 2 <= height {
-            let a0 = crate::avx512_v4::load_u16x16(src.get(y * src_stride..)?.first_chunk::<16>()?);
-            let a1 = crate::avx512_v4::load_u16x16(
-                src.get((y + 1) * src_stride..)?.first_chunk::<16>()?,
-            );
-            let b0 =
-                crate::avx512_v4::load_u16x16(pred.get(y * pred_stride..)?.first_chunk::<16>()?);
-            let b1 = crate::avx512_v4::load_u16x16(
-                pred.get((y + 1) * pred_stride..)?.first_chunk::<16>()?,
-            );
-            let a = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(a0), a1);
-            let b = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(b0), b1);
-            acc = _mm512_add_epi32(acc, pair_sum(a, b));
-            y += 2;
-        }
-        if y < height {
-            let a0 = crate::avx512_v4::load_u16x16(src.get(y * src_stride..)?.first_chunk::<16>()?);
-            let b0 =
-                crate::avx512_v4::load_u16x16(pred.get(y * pred_stride..)?.first_chunk::<16>()?);
-            let a = _mm512_zextsi256_si512(a0);
-            let b = _mm512_zextsi256_si512(b0);
-            acc = _mm512_add_epi32(acc, pair_sum(a, b));
-        }
-    } else {
-        return None;
-    }
-    Some(super::reduce_add_u32x16(acc) as u32)
 }
 
 #[cfg(target_arch = "x86_64")]

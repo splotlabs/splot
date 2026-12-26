@@ -315,6 +315,21 @@ fn accumulators_hold_the_largest_differences() {
 }
 
 #[test]
+fn sad_extremes_match_the_oracle() {
+    for (w, h) in [(16, 4), (16, 16), (32, 8), (32, 32), (64, 16), (256, 256)] {
+        let dims = BlockDims::new(w, h).unwrap();
+        let stride = w + 5;
+        let a: Vec<_> = (0..stride * h)
+            .map(|i| if i % 2 == 0 { 1023u16 } else { 0 })
+            .collect();
+        let b: Vec<_> = a.iter().map(|&v| 1023 - v).collect();
+        let expected = ScalarKernels.sad(&a, stride, &b, stride, dims);
+        assert_eq!(expected, 1023 * (w * h) as u32);
+        assert_eq!(SimdKernels.sad(&a, stride, &b, stride, dims), expected);
+    }
+}
+
+#[test]
 fn sad_row_matches_scalar_at_lane_and_accumulator_boundaries() {
     fn check_all<T: ReconSample>(max: u16) {
         let hi = T::try_from_u16(max).unwrap();
