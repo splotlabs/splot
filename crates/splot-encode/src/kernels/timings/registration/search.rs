@@ -301,8 +301,8 @@ fn half_rows<T: ReconSample + Debug + PartialEq>(depth: BitDepth, top: &[T], bot
             "",
             "encoder-half-row",
             initial,
-            |dst| motion::half_row(black_box(a), black_box(b), 0, &mut dst[..count]),
-            |dst| motion::half_row_scalar(a, b, 0, &mut dst[..count]),
+            |dst| motion::half_row(black_box(a), black_box(b), &mut dst[..count]),
+            |dst| motion::half_row_scalar(a, b, &mut dst[..count]),
         );
     }
 }

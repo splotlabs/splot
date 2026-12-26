@@ -38,20 +38,22 @@ pub(crate) type Sources<'a> = &'a (dyn Fn(u64) -> Option<&'a SourceFrame> + Sync
 /// Side of an analysis block, in downscaled samples.
 pub(crate) const BLOCK: usize = 8;
 /// A frame is a scene cut when its blocks' best costs against the previous
-/// frame sum to at least this percentage of their intra costs (its ratio) ...
-const SCENE_CUT_PERCENT: u64 = 70;
-/// ... and its ratio is at least this many points above the previous frame's,
-/// so that noise, which predicts badly in every frame, makes no cuts.
-const SCENE_CUT_JUMP_PERCENT: u64 = 20;
+/// frame sum to at least this many thousandths of their intra costs (its
+/// ratio) ...
+const SCENE_CUT_RATIO: u64 = 700;
+/// ... and the rest, which the prediction saves, is below the one of a noisy
+/// scene over this: see [`Lookahead::noise_ratio`].
+const SCENE_CUT_SAVING_DIVISOR: u64 = 3;
+/// Frames that show the noise of a scene.
+const CUT_HISTORY: usize = 16;
+/// A frame with a lower ratio repeats the frame before it.
+const REPEAT_RATIO: u64 = 100;
+/// The ratio that makes the first frame of the fast analysis a cut.
+const FIRST_CUT_RATIO: u64 = 920;
 /// Mean intra SATD per block below which a frame is too flat to be a cut.
 const MIN_CUT_INTRA_PER_BLOCK: u64 = 256;
 /// Downscaling by 4 starts above this many luma samples.
 const QUARTER_SCALE_ABOVE: u64 = 1920 * 1088;
-/// Minimum luma sample count for quarter-scale lookahead under `fast_md >= 2`.
-const FAST_QUARTER_SCALE_FROM: u64 = 352 * 288;
-/// The SATD of a block per unit of its fast cost at the same scale: the
-/// medians of five clips are 4.1 to 8.0, and the median of these is 6.
-const SATD_PER_FAST_COST: u64 = 6;
 /// Regions per side of a frame in [`Lookahead::steady_frames`].
 const REGIONS: usize = 8;
 
@@ -69,7 +71,7 @@ pub(crate) struct BlockMotion {
 /// One analysed frame.
 struct Analysis {
     display_index: u64,
-    full: Option<Plane>,
+    full: Plane,
     pyramid: Pyramid,
     intra: Vec<u32>,
     /// The [`region_sums`] of a row with BAWP; empty without.
@@ -89,15 +91,13 @@ pub(crate) enum Jump {
 /// Analysed frames and the open-loop motion of frame pairs, by display index.
 pub(crate) struct Lookahead {
     shift: u32,
-    /// The blocks of the full analysis that one block covers, and the SATD
-    /// the full analysis measures in them per unit of the block's cost.
-    pub(crate) full_units: (u64, u64),
     cols: usize,
     rows: usize,
     ranges: hme::Ranges,
     pool: Option<WorkerPool>,
+    /// The rows of the single pass: scene cuts from a small window, and one
+    /// centre per block.
     fast_analysis: bool,
-    fast_hme: bool,
     /// Whether the frames are screen content: [`Self::set_screen`] was called.
     pub(crate) is_screen: bool,
     has_prev_ratio: bool,
@@ -108,8 +108,10 @@ pub(crate) struct Lookahead {
     /// The open-loop motion of each searched pair whose current frame is not
     /// coded yet, kept for the frame coder when it reads it.
     fields: Option<OpenLoopMotion>,
-    /// The scene-cut ratio of the last frame pushed, in percent.
-    last_ratio: u64,
+    /// The scene-cut ratios of the last frames pushed, the newest last.
+    ratios: [u64; CUT_HISTORY],
+    /// Whether the last frame pushed is a cut: no other cut follows it at once.
+    after_cut: bool,
     /// The last frame pushed when it is a scene cut that can still be a
     /// flash, and the ratio of the frame before it.
     pub(crate) last_cut: Option<(u64, u64)>,
@@ -123,27 +125,15 @@ impl Lookahead {
     pub(crate) fn new(config: &Config, preset: &PresetParams, pool: Option<WorkerPool>) -> Self {
         let fast_analysis = preset.fast_md.values().iter().any(|&v| v >= 2);
         let area = u64::from(config.width) * u64::from(config.height);
-        let fast_hme = fast_analysis
-            && ((preset.mini_gop_size <= 1 && preset.lookahead_frames <= 1)
-                || (config.width >= 640 && config.height >= 480));
-        let full_shift = if area > QUARTER_SCALE_ABOVE { 2 } else { 1 };
-        let shift = if fast_analysis && area >= FAST_QUARTER_SCALE_FROM {
-            2
-        } else {
-            full_shift
-        };
-        let covered = 1 << (2 * (shift - full_shift));
-        let satd = if fast_analysis { SATD_PER_FAST_COST } else { 1 };
+        let shift = if area > QUARTER_SCALE_ABOVE { 2 } else { 1 };
         let side = |luma: u32| (luma as usize).div_ceil(BLOCK << shift);
         Self {
             shift,
-            full_units: (covered, covered * satd),
             cols: side(config.width),
             rows: side(config.height),
             ranges: hme::Ranges::new(preset),
             pool,
             fast_analysis,
-            fast_hme,
             is_screen: false,
             has_prev_ratio: false,
             bawp: preset.bawp,
@@ -159,17 +149,16 @@ impl Lookahead {
                     .zip(preset.pd_window.values())
                     .any(|(&floor, &window)| floor > 0 && window != u8::MAX))
             .then(OpenLoopMotion::new),
-            last_ratio: 0,
+            ratios: [0; CUT_HISTORY],
+            after_cut: false,
             last_cut: None,
             cancel: crate::cancel::CancelToken::default(),
         }
     }
 
-    /// Analyses screen content: text needs the exact vector, so the fast
-    /// analysis gets the search at full resolution too.
+    /// Analyses screen content.
     pub(crate) fn set_screen(&mut self) {
         self.is_screen = true;
-        self.fast_hme = false;
     }
 
     /// Blocks per row and per column.
@@ -185,13 +174,8 @@ impl Lookahead {
     /// Analyses `frame`, the frame after the last one pushed, and returns the
     /// jump that it shows.
     pub(crate) fn push(&mut self, frame: &SourceFrame, display_index: u64) -> Option<Jump> {
-        let (full, pyramid) = if self.fast_hme {
-            (None, Pyramid::from_source(frame))
-        } else {
-            let full = hme::full_level(frame);
-            let pyramid = Pyramid::new(&full);
-            (Some(full), pyramid)
-        };
+        let full = hme::full_level(frame);
+        let pyramid = Pyramid::new(&full);
         let intra = self.intra_costs(pyramid.level(self.shift as usize));
         let regions = if self.bawp {
             region_sums(pyramid.level(2), frame.plane_sizes()[0])
@@ -207,7 +191,7 @@ impl Lookahead {
         });
         let previous = display_index.checked_sub(1)?;
         let jumps = |ratio: u64, before: u64| {
-            ratio >= SCENE_CUT_PERCENT && ratio >= before + SCENE_CUT_JUMP_PERCENT
+            ratio >= SCENE_CUT_RATIO && before + (1000 - ratio) * SCENE_CUT_SAVING_DIVISOR < 1000
         };
         let last_cut = self.last_cut.take();
         let (intra_sum, ratio) = self.cut_ratio((display_index, previous))?;
@@ -216,22 +200,35 @@ impl Lookahead {
             && across < ratio
             && !jumps(across, before)
         {
-            self.last_ratio = across;
+            self.ratios[CUT_HISTORY - 1] = across;
+            self.after_cut = false;
             return Some(Jump::Flash(cut));
         }
+        let before = self.noise_ratio();
         let cut = intra_sum >= MIN_CUT_INTRA_PER_BLOCK * (self.cols * self.rows) as u64
             && if self.fast_analysis && !self.has_prev_ratio {
-                !self.is_screen && ratio >= 92
+                !self.is_screen && ratio >= FIRST_CUT_RATIO
             } else {
-                jumps(ratio, self.last_ratio)
+                jumps(ratio, before) && !self.after_cut
             };
-        self.last_cut = cut.then_some((display_index, self.last_ratio));
-        self.last_ratio = ratio;
+        self.last_cut = cut.then_some((display_index, before));
+        self.ratios.rotate_left(1);
+        self.ratios[CUT_HISTORY - 1] = ratio;
+        self.after_cut = cut;
         self.has_prev_ratio = true;
         cut.then_some(Jump::Cut(display_index))
     }
 
-    /// The intra cost of frame `pair.0`, and the share of it in percent that
+    /// The highest ratio that two new frames in a row reach in the history. One
+    /// frame that predicts badly is a cut, two are noise; repeats, which say
+    /// nothing about noise, do not count.
+    fn noise_ratio(&self) -> u64 {
+        let new = self.ratios.iter().filter(|&&ratio| ratio >= REPEAT_RATIO);
+        let pairs = new.clone().zip(new.skip(1));
+        pairs.map(|(a, b)| *a.min(b)).max().unwrap_or(0)
+    }
+
+    /// The intra cost of frame `pair.0`, and the share of it in thousandths that
     /// the best prediction of each block from frame `pair.1` leaves.
     fn cut_ratio(&mut self, pair: (u64, u64)) -> Option<(u64, u64)> {
         let (intra_sum, best_sum) = if self.fast_analysis && (self.is_screen || pair.0 > 1) {
@@ -246,7 +243,7 @@ impl Lookahead {
             self.keep(pair, searched);
             (sum, best)
         };
-        Some((intra_sum, best_sum * 100 / intra_sum.max(1)))
+        Some((intra_sum, best_sum * 1000 / intra_sum.max(1)))
     }
 
     /// Coarse scene-cut costs without full HME. Pyramid padding covers the
@@ -277,11 +274,15 @@ impl Lookahead {
                     continue;
                 }
                 let offsets = [0, 1, 2, 3, 4, 5, 6, 7, 8];
-                let best_sad = [0, 2, 4, 6, 8]
+                let (_, best) = [0, 2, 4, 6, 8]
                     .into_iter()
-                    .flat_map(|dy| sad8x8((src, ss), (&window[dy * rs..], rs), offsets))
+                    .flat_map(|dy| {
+                        let sads = sad8x8((src, ss), (&window[dy * rs..], rs), offsets);
+                        sads.into_iter().zip(offsets.map(|dx| dy * rs + dx))
+                    })
                     .min()?;
-                best_sum += u64::from(intra_cost.min(fast_cost(best_sad)));
+                let inter = satd8x8((src, ss), (&window[best..], rs));
+                best_sum += u64::from(intra_cost).min(inter);
             }
         }
         Some((intra_sum, best_sum))
@@ -396,19 +397,9 @@ impl Lookahead {
         self.searched(pair, self.fulls(pair)?)
     }
 
-    /// The cached full-resolution levels of `pair`; the fast search, which
-    /// does not read them, gets half levels.
+    /// The cached full-resolution levels of `pair`.
     fn fulls(&self, pair: (u64, u64)) -> Option<(&Plane, &Plane)> {
-        let full = |display: u64| {
-            let frame = self.frame(display)?;
-            Some(
-                frame
-                    .full
-                    .as_ref()
-                    .unwrap_or_else(|| frame.pyramid.level(1)),
-            )
-        };
-        Some((full(pair.0)?, full(pair.1)?))
+        Some((&self.frame(pair.0)?.full, &self.frame(pair.1)?.full))
     }
 
     /// The open-loop motion of `current` against `reference`, whose full
@@ -444,12 +435,7 @@ impl Lookahead {
         } else {
             current.abs_diff(reference)
         };
-        let search = if self.fast_hme {
-            hme::search_fast
-        } else {
-            hme::search
-        };
-        Some(search(
+        Some(hme::search(
             levels.0,
             levels.1,
             distance,
@@ -546,14 +532,8 @@ impl Lookahead {
                     .unwrap_or_else(|| core::array::from_fn(|i| plane.sample(x + i as i32, y - 1)));
                 let left: [u8; BLOCK] = core::array::from_fn(|i| plane.sample(x - 1, y + i as i32));
                 let [dc, vertical, horizontal] =
-                    intra_costs8x8((source, plane.stride), above, left, self.fast_analysis);
-                let best = dc.min(vertical).min(horizontal);
-                let cost = if self.fast_analysis {
-                    fast_cost(best)
-                } else {
-                    best
-                };
-                costs.push(cost);
+                    intra_costs8x8((source, plane.stride), above, left);
+                costs.push(dc.min(vertical).min(horizontal));
             }
             costs
         })
@@ -566,12 +546,14 @@ impl Lookahead {
 
     /// Each analysis block's prediction from the open-loop `motion`: the
     /// SATD at the lowest SAD within one sample of the vectors of its luma
-    /// area, of its quadrants and of the left block, the first on a tie.
+    /// area, of its quadrants and of the left block, the first on a tie. The
+    /// fast analysis takes only the vector of the luma area.
     fn block_motion(&self, planes: (&Plane, &Plane), motion: &FrameMotion) -> Vec<BlockMotion> {
         let size = self.shift as usize;
         let ((stride, blocks), (sub_stride, sub_blocks)) =
             (motion.blocks(size), motion.blocks(size - 1));
         let scaled = |found: &Motion| found.mv.map(|v| i32::from(v) >> self.shift);
+        let most = if self.fast_analysis { 1 } else { 6 };
         self.map_rows(|row| {
             let mut out: Vec<BlockMotion> = Vec::with_capacity(self.cols);
             for col in 0..self.cols {
@@ -582,34 +564,25 @@ impl Lookahead {
                     let pred = planes.1.block(at.0 + x, at.1 + y, BLOCK, BLOCK)?;
                     Some(((src, planes.0.stride), (pred, planes.1.stride)))
                 };
-                let chosen = if self.fast_analysis {
-                    parent
-                        .filter(|f| f.sad != u32::MAX)
-                        .map(scaled)
-                        .and_then(|mv| {
-                            let (a, b) = samples(mv)?;
-                            Some((fast_cost(sad8x8(a, b, [0])[0]), mv))
-                        })
-                } else {
-                    let sub =
-                        |i: usize| sub_blocks.get((2 * row + i / 2) * sub_stride + 2 * col + i % 2);
-                    let found = [parent].into_iter().chain((0..4).map(sub));
-                    let left = out.last().map(|b| [b.mv.0, b.mv.1]);
-                    let (mut centres, mut count) = ([[0; 2]; 6], 0);
-                    for centre in found.flatten().map(scaled).chain(left) {
-                        if !centres[..count].contains(&centre) {
-                            centres[count] = centre;
-                            count += 1;
-                        }
+                let sub =
+                    |i: usize| sub_blocks.get((2 * row + i / 2) * sub_stride + 2 * col + i % 2);
+                let found = [parent].into_iter().chain((0..4).map(sub));
+                let left = out.last().map(|b| [b.mv.0, b.mv.1]);
+                let (mut centres, mut count) = ([[0; 2]; 6], 0);
+                for centre in found.flatten().map(scaled).chain(left).take(most) {
+                    if !centres[..count].contains(&centre) {
+                        centres[count] = centre;
+                        count += 1;
                     }
-                    hme::best_near(planes, at, &centres[..count]).and_then(|(sad, mv)| {
-                        if sad == 0 {
-                            return Some((0, mv));
-                        }
-                        let (a, b) = samples(mv)?;
-                        Some((u32::try_from(satd8x8(a, b)).unwrap_or(u32::MAX), mv))
-                    })
-                };
+                }
+                let near = hme::best_near(planes, at, &centres[..count]);
+                let chosen = near.and_then(|(sad, mv)| {
+                    if sad == 0 {
+                        return Some((0, mv));
+                    }
+                    let (a, b) = samples(mv)?;
+                    Some((u32::try_from(satd8x8(a, b)).unwrap_or(u32::MAX), mv))
+                });
                 let (cost, [x, y]) = chosen.unwrap_or((u32::MAX, [0, 0]));
                 let sad = parent.map_or(u32::MAX, |motion| motion.sad);
                 out.push(BlockMotion {
@@ -659,10 +632,6 @@ fn region_sums(plane: &Plane, size: PlaneSize) -> Vec<u32> {
         }
     }
     sums
-}
-
-fn fast_cost(sad: u32) -> u32 {
-    sad + (sad >> 2)
 }
 
 /// Maps `items` in input order, using `pool` when there is one and more than
@@ -725,6 +694,39 @@ pub(crate) mod tests {
         lookahead.retain_from(2, 2);
         assert!(lookahead.intra(0).is_none() && lookahead.motion(1, 0).is_none());
         assert!(lookahead.motion(2, 1).is_some());
+    }
+
+    /// The new frames of a noisy scene predict badly, also after repeats that
+    /// predict perfectly: only a change of the scene is a cut. A cut hides no
+    /// later one, because the planner can refuse it a key frame. Sources of one
+    /// scene differ in their noise; frames 1 to 3 show how strong it is.
+    #[test]
+    fn repeated_frames_of_a_noisy_scene_make_no_cuts() {
+        let config = Config::new(128, 128);
+        let noisy = [0, 1, 1, 2, 3, 3, 3, 4, 5, 5, 6, 107, 107, 108, 109];
+        let still = [0, 0, 0, 0, 100, 100, 100, 100, 100, 100, 100, 200, 200];
+        for (sources, noise, expected) in [(&noisy[..], 63, &[11][..]), (&still, 0, &[4, 11])] {
+            for preset in [4, 10] {
+                let preset = crate::Preset::new(preset).unwrap();
+                let mut lookahead = Lookahead::new(&config, preset.params(), None);
+                let mut cuts = Vec::new();
+                for (pts, &source) in (0..).zip(sources) {
+                    let mut state = source + 1;
+                    let samples = frame(&config, pts, 0, source / 100).samples();
+                    let samples = samples.map(|plane| {
+                        let add = |sample| {
+                            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                            sample + ((state >> 26) & noise) as u16
+                        };
+                        plane.into_iter().map(add).collect()
+                    });
+                    let source = SourceFrame::new(&config, pts, samples).unwrap();
+                    cuts.extend(lookahead.push(&source, pts).filter(|_| pts > 3));
+                }
+                let expected = expected.iter().map(|&at| Jump::Cut(at));
+                assert!(cuts.iter().copied().eq(expected), "{preset:?}: {cuts:?}");
+            }
+        }
     }
 
     /// `frame` with its samples at `level / 16` of their value.

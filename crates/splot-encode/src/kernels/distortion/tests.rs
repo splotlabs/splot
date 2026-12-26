@@ -98,8 +98,10 @@ proptest! {
     ) {
         let src = samples(7 * stride + 8, seed);
         let dc = (above.iter().chain(&left).map(|&x| u16::from(x)).sum::<u16>() + 8) / 16;
-        check_intra_costs((&src, stride), (&above, &left, dc), |sad| {
-            super::intra_costs8x8((&src, stride), above, left, sad)
+        check_intra_costs((&src, stride), (&above, &left, dc), |sad| if sad {
+            super::intra_costs((&src, stride), &above, &left, dc, true)
+        } else {
+            super::intra_costs8x8((&src, stride), above, left)
         });
         for size in [(4, 4), (4, 16), (16, 4), (16, 8), (16, 16)] {
             check_general_intra_costs::<u8>(size, stride, seed);
@@ -137,9 +139,9 @@ fn check_flat_costs<T: ReconSample>(
 
 #[test]
 fn constant_difference_values() {
+    let byte = super::intra_costs8x8((&[255; 64], 8), [0; 8], [0; 8]);
+    assert_eq!(byte, [64 * 255; 3]);
     for fast in [false, true] {
-        let byte = super::intra_costs8x8((&[255; 64], 8), [0; 8], [0; 8], fast);
-        assert_eq!(byte, [64 * 255; 3]);
         let intra = super::intra_costs((&[1023u16; 64], 8), &[0; 8], &[0; 8], 0, fast);
         assert_eq!(intra, [64 * 1023; 3]);
     }
