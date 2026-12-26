@@ -278,11 +278,12 @@ fn codes_frames_in_order_with_stats() -> Result<()> {
     Ok(())
 }
 
-/// The first frame selects one row for the planner, the lookahead, the
+/// The first key frame selects one row for the planner, the lookahead, the
 /// sequence tools and the frame coder: a stream that selects a row is the
-/// stream of an encoder that has only this row.
+/// stream of an encoder that has only this row. The packet delay is the one of
+/// the slower row.
 #[test]
-fn the_first_frame_selects_one_row_for_the_sequence() -> Result<()> {
+fn the_first_key_frame_selects_one_row_for_the_sequence() -> Result<()> {
     let mut config = Config::new(64, 64);
     config.preset = Preset::new(10)?;
     let [natural, screen] = config.validated_presets(|_, _| {})?;
@@ -295,32 +296,29 @@ fn the_first_frame_selects_one_row_for_the_sequence() -> Result<()> {
         tcq: crate::preset::Levels::all(true),
         ..screen
     };
-    let stream = |rows: &[PresetParams; 2], text: bool| -> Result<_> {
+    let stream = |rows: &[PresetParams; 2], text: Option<usize>| -> Result<_> {
         let rate_control = rate_controller(&config)?;
         let mut encoder = Encoder::open(config.clone(), rows, rate_control, false)?;
-        let mut delays = vec![encoder.packet_delay()];
         for pts in 0..9 {
             let luma = (0..64 * 64).map(|i| match (i % 64 + 2 * pts, i / 64) {
-                (x, y) if text => 20 + 210 * u16::from((x * 7 + y * 3) % 11 < 3),
+                _ if text.is_some_and(|start| pts < start) => 16,
+                (x, y) if text.is_some() => 20 + 210 * u16::from((x * 7 + y * 3) % 11 < 3),
                 (x, y) => 60 + ((x * 37 + y * 91 + x * y * 13) % 97) as u16,
             });
             let planes = [luma.collect(), vec![128; 32 * 32], vec![128; 32 * 32]];
             encoder.send_frame(SourceFrame::new(&config, pts as u64, planes)?)?;
         }
-        delays.push(encoder.packet_delay());
+        let delay = encoder.packet_delay();
         encoder.flush()?;
-        Ok((drain(&mut encoder)?, delays))
+        Ok((drain(&mut encoder)?, delay))
     };
     let rows = [natural, screen];
-    let (packets, delays) = stream(&rows, true)?;
-    let (screen_packets, screen_delays) = stream(&[screen; 2], true)?;
-    assert_eq!(packets, screen_packets);
-    assert_eq!(delays[1], screen_delays[1]);
-    let (packets, delays) = stream(&rows, false)?;
-    let (natural_packets, natural_delays) = stream(&[natural; 2], false)?;
-    assert_eq!(packets, natural_packets);
-    assert_eq!(delays, natural_delays);
-    assert!(natural_delays[1].frames > screen_delays[1].frames);
+    for (text, row) in [(None, natural), (Some(0), screen), (Some(3), screen)] {
+        let (packets, delay) = stream(&rows, text)?;
+        assert_eq!(packets, stream(&[row; 2], text)?.0, "text from {text:?}");
+        assert_eq!(delay, stream(&[natural; 2], text)?.1, "text from {text:?}");
+        assert!(delay.frames > stream(&[screen; 2], text)?.1.frames);
+    }
     Ok(())
 }
 

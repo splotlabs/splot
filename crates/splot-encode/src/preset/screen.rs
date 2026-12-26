@@ -4,7 +4,7 @@
 use super::levels::frames_sd;
 use super::{LeafRefine, Levels, PRESETS, PresetParams};
 
-/// The rows of a sequence whose first frame looks like screen content: the
+/// The rows of a sequence that starts with screen content: the
 /// `PRESETS` row in `natural` with the screen-content tools on and extended SDP
 /// off. p0 and p1 search every chroma partition: merges of their luma tree cost
 /// 5% of the bits on 4:4:4 content. `none_breakout` off: it ends blocks before

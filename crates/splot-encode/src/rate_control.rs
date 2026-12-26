@@ -320,7 +320,13 @@ pub struct Vbr {
     horizon: i64,
     /// Largest underspend and overspend the drift holds.
     drift_limits: (i64, i64),
-    model_q8: [[Option<u64>; 2]; CLASSES],
+    /// The models of natural and of screen content.
+    model_q8: [[[Option<u64>; 2]; CLASSES]; 2],
+    /// Whether the last window was screen content.
+    is_screen: bool,
+    /// The display index after the last frame whose window repays the debt of
+    /// screen content.
+    debt_end: u64,
     /// Bits spent minus bits budgeted so far, within `drift_limits`.
     drift: i64,
     /// Bits spent minus bits budgeted so far, without limits.
@@ -357,7 +363,9 @@ impl Vbr {
             frame_bits,
             horizon,
             drift_limits,
-            model_q8: [[None; 2]; CLASSES],
+            model_q8: [[[None; 2]; CLASSES]; 2],
+            is_screen: false,
+            debt_end: 0,
             drift: 0,
             excess: 0,
             base: 128,
@@ -392,7 +400,7 @@ impl Vbr {
 
     fn predict(&self, info: &FramePlanInfo, qindex: u16) -> u64 {
         let class = class(info);
-        let [detail, flat] = self.model_q8[class];
+        let [detail, flat] = self.model_q8[usize::from(info.is_screen)][class];
         let initial = if info.is_screen {
             INITIAL_SCREEN_MODEL_Q8
         } else {
@@ -425,7 +433,8 @@ impl Vbr {
         let divisor = u128::from(divisor(stats.qp, frame.bit_depth, frame.is_screen));
         let observed =
             ((u128::from(stats.bits) * divisor) << 8) / u128::from(frame.complexity.max(1));
-        let model = &mut self.model_q8[class(&frame)][usize::from(is_flat(&frame))];
+        let models = &mut self.model_q8[usize::from(frame.is_screen)];
+        let model = &mut models[class(&frame)][usize::from(is_flat(&frame))];
         let blended = model.map_or(observed, |k| (3 * u128::from(k) + observed) / 4);
         *model = Some(u64::try_from(blended).unwrap_or(u64::MAX));
         Some(frame)
@@ -450,14 +459,19 @@ impl RateController for Vbr {
     /// `horizon` frames, within a quarter and twice the target. A window without
     /// a new frame holds the last frames before a key frame or the end of the
     /// input. They repay the whole drift, but not more than the `excess` of the
-    /// stream. Screen content repays over `VBR_DEBT_FRAMES`, counts only the
-    /// share of a key frame that its window repays, and moves the qindex at most
-    /// by `SCREEN_QINDEX_STEPS`. Its last frames repay only what is above the rate
+    /// stream. Screen content, and the natural content next after it, repay over
+    /// `VBR_DEBT_FRAMES`. Screen content counts only the share of a key frame
+    /// that its window repays, and moves the qindex at most by
+    /// `SCREEN_QINDEX_STEPS`. Its last frames repay only what is above the rate
     /// error that VBR accepts, 2%, because their size hardly depends on the
     /// qindex.
     fn plan_window(&mut self, window: &[FramePlanInfo]) {
         let first = window.first();
         let is_screen = first.is_some_and(|info| info.is_screen);
+        if self.is_screen != is_screen {
+            self.is_screen = is_screen;
+            self.planned_end = 0;
+        }
         let is_first = self.planned_end == 0;
         let ends = window
             .iter()
@@ -469,15 +483,20 @@ impl RateController for Vbr {
         let target = window.iter().fold(0i64, |sum, info| {
             sum.saturating_add(self.budget(info.display_index) as i64)
         });
-        let horizon = match (ending, is_screen) {
-            (true, _) => frames,
-            (false, true) => frames.max(VBR_DEBT_FRAMES),
-            (false, false) => frames.max(self.horizon),
+        let start = first.map_or(0, |info| info.display_index);
+        if is_screen {
+            self.debt_end = start.saturating_add(VBR_DEBT_FRAMES as u64);
+        }
+        let horizon = if ending {
+            frames
+        } else if start < self.debt_end {
+            frames.max(VBR_DEBT_FRAMES)
+        } else {
+            frames.max(self.horizon)
         };
         let mut drift = i128::from(self.drift);
         if ending {
-            let coded = first.map_or(0, |info| info.display_index);
-            let tolerance = i128::from(coded) * i128::from(self.frame_bits) / 50;
+            let tolerance = i128::from(start) * i128::from(self.frame_bits) / 50;
             let tolerance = if is_screen { tolerance } else { 0 };
             drift = drift.min((i128::from(self.excess) - tolerance).max(0));
         }

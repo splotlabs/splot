@@ -231,7 +231,8 @@ impl Lookahead {
     /// The intra cost of frame `pair.0`, and the share of it in thousandths that
     /// the best prediction of each block from frame `pair.1` leaves.
     fn cut_ratio(&mut self, pair: (u64, u64)) -> Option<(u64, u64)> {
-        let (intra_sum, best_sum) = if self.fast_analysis && (self.is_screen || pair.0 > 1) {
+        let (intra_sum, best_sum) = if self.fast_analysis && (self.is_screen || self.has_prev_ratio)
+        {
             self.fast_scene_cut_costs(pair.0, pair.1)?
         } else {
             let searched = self.search_pair(pair)?;
