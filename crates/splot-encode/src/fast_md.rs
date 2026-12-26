@@ -1113,7 +1113,8 @@ fn choose_inter_leaf_inner(
     if let Some((_, 0, bits, choice)) = best {
         return Ok((choice, rd_from_satd(lambda, 0, size, bits)));
     }
-    if inputs.preset.tip > 0 && !motion.skips_compound(rect) && syntax.tip_allowed(leaf)? {
+    let alone = motion.skips_compound(rect);
+    if inputs.preset.tip > 0 && !alone && syntax.tip_allowed(leaf)? {
         let near = syntax.single_mvs(leaf, ref_count)?.near;
         for (drl, &mv) in near.iter().take(syntax.drl_count().min(2)).enumerate() {
             let modes =
@@ -1145,7 +1146,7 @@ fn choose_inter_leaf_inner(
 
     if has_compound
         && !screen_tools
-        && !motion.skips_compound(rect)
+        && !alone
         && let Some(first_list) = &ref0_mvs
     {
         let second_list = syntax.single_mvs(leaf, 1)?;
