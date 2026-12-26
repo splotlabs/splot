@@ -632,7 +632,9 @@ impl BvSearch {
             .cost(l)
         });
         let score = |mv, s| price.map_or_else(|| u128::from(s), |(r, l)| approx_bv_rd(mv, s, r, l));
-        let cost = |dy: i64, dx: i64| copy_dc_sse((luma, stride), (x, y, w, h), &valid, (dy, dx));
+        let cost = |dy: i64, dx: i64| {
+            copy_dc_sse(self.backend, (luma, stride), (x, y, w, h), &valid, (dy, dx))
+        };
         let (prev, cols, rows) = if is_small {
             (
                 self.ensure_prev4_grad(luma, stride, shift),
@@ -728,6 +730,7 @@ pub(crate) fn copy_cost<T: ReconSample>(
 /// The vector and mean-removed (DC-invariant) squared error of the copy
 /// `(dy, dx)` samples away, matching § 7.13.3.26 `morph_pred`.
 fn copy_dc_sse<T: ReconSample>(
+    backend: Option<splot_core::simd::SimdBackend>,
     (luma, stride): (&[T], usize),
     (x, y, w, h): (usize, usize, usize, usize),
     valid: &impl Fn([i32; 2]) -> bool,
@@ -744,16 +747,7 @@ fn copy_dc_sse<T: ReconSample>(
     let source = luma
         .get(sy as usize * stride + sx as usize..)
         .filter(|s| s.len() >= need)?;
-    let (mut sum_d, mut sum_sq) = (0i64, 0u64);
-    for row in 0..h {
-        let brow = &block[row * stride..row * stride + w];
-        let srow = &source[row * stride..row * stride + w];
-        for (&cur, &src) in brow.iter().zip(srow) {
-            let diff = i64::from(cur.to_u16()) - i64::from(src.to_u16());
-            sum_d += diff;
-            sum_sq = sum_sq.saturating_add(diff.unsigned_abs().saturating_mul(diff.unsigned_abs()));
-        }
-    }
+    let (sum_d, sum_sq) = crate::kernels::copy_moments(backend, block, source, stride, (w, h));
     let mean_term = u128::from(sum_d.unsigned_abs()).pow(2) / u128::from(area);
     Some((
         mv,
