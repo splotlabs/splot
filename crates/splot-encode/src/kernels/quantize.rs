@@ -32,6 +32,7 @@ use fearless_simd::{
     SimdIntWiden as _, SimdMask as _, f32x8, i32x8, i64x4,
 };
 
+use splot_core::simd::SimdBackend;
 use splot_recon::{BitDepth, qm_weighted_quantizer};
 
 use super::{KernelBuffer, KernelError};
@@ -398,10 +399,22 @@ pub(super) fn quantize_error_simd(
     )
 }
 
+/// Squared error of a first-pass residual, at most 64×64 samples of 10 bits.
+pub(crate) fn residual_energy(backend: SimdBackend, residual: &[i32]) -> u32 {
+    super::encode_simd!(Some(backend), simd => {
+        let mut sums = fearless_simd::u32x8::splat(simd, 0);
+        for chunk in residual.as_chunks::<LANES>().0 {
+            let error = i32x8::load_array_ref(simd, chunk);
+            sums += (error * error).cast_unsigned();
+        }
+        sums.reduce_sum()
+    })
+}
+
 /// The sums of `min(c * c, limit)` and of `c * c` over the `coeffs`, whose
 /// length is a multiple of eight.
-pub(crate) fn limited_energy(coeffs: &[i32], limit: f32) -> [f32; 2] {
-    super::encode_simd!(simd => {
+pub(crate) fn limited_energy(backend: SimdBackend, coeffs: &[i32], limit: f32) -> [f32; 2] {
+    super::encode_simd!(Some(backend), simd => {
         let limit = f32x8::splat(simd, limit);
         let mut sums = [f32x8::splat(simd, 0.0); 2];
         for chunk in coeffs.as_chunks::<LANES>().0 {
