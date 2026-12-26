@@ -249,7 +249,7 @@ fn time_chroma<T: LumaSimdSource + ChromaOutputSample + Eq + core::fmt::Debug>(d
                     )
                 };
             }
-            let isa = backend.kind().as_str();
+            let isa = backend.without_avx512().name();
             splot_core::with_simd!(backend, simd => register!("generic", isa, KernelSource::generic(isa), |out| {
                 filter_chroma_lanes8(simd, out, &params, &crows, &luma_rows, max);
                 true

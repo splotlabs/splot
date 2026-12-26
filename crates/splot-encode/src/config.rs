@@ -76,10 +76,9 @@ pub struct ResolvedConfig {
     pub resolution: ResolutionClass,
     /// The preset row of a sequence with natural content.
     pub normal: ResolvedPreset,
-    /// The preset row of a sequence whose first frame is screen content.
+    /// The preset row of a sequence that starts with screen content.
     ///
-    /// This field is empty when screen detection is off. The first frame selects
-    /// one row for the full sequence.
+    /// This field is empty when screen detection is off.
     pub screen: Option<ResolvedPreset>,
 }
 
