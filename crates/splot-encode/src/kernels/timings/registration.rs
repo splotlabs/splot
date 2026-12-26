@@ -367,6 +367,7 @@ fn block8_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T])
 }
 
 fn bilinear_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T]) {
+    let backend = crate::simd_backend();
     for side in [4, 8, 16, 32, 64] {
         let (dims, stride) = (BlockDims::new(side, side).unwrap(), side + 21);
         let src = &source[..(side - 1) * stride + side];
@@ -393,7 +394,7 @@ fn bilinear_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T
                 |()| bilinear::tests::sad_scalar((src, stride), (pred, stride), (side, side), frac, 1),
                 |()| {
                     let (src, pred) = ((black_box(src), stride), (black_box(pred), stride));
-                    bilinear::fast_bilinear_sad(src, pred, dims, frac, 1)
+                    bilinear::fast_bilinear_sad(backend, src, pred, dims, frac, 1)
                 },
             );
         }
