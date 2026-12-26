@@ -22,6 +22,7 @@ fn sample_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T])
 }
 
 fn compound_terms<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T]) {
+    let backend = crate::test_simd_backend();
     let sample_bytes = size_of::<T>();
     let close: [T; 64] = std::array::from_fn(|i| {
         T::try_from_u16(prediction[i].to_u16().saturating_sub((i % 2) as u16)).unwrap()
@@ -59,6 +60,7 @@ fn compound_terms<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T
             initial,
             |kernel, [de, ee]| {
                 kernel.compound_terms(
+                    backend,
                     (black_box(s), stride),
                     (black_box(p0), black_box(p1)),
                     dims,
