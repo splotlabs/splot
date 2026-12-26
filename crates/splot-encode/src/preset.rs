@@ -245,18 +245,20 @@ pub struct PresetParams {
     /// superblock's qindex and lambda move with the importance of its
     /// lookahead blocks over the frame's, coded as `delta_q`, and each leaf's
     /// lambda with that of its blocks over the superblock's. `0` is off.
-    /// `60` in every row, off in the screen-content rows, where the moves
-    /// only cost bitrate.
+    /// `80` at p0-p9, `60` at p10, off in the screen-content rows, where the
+    /// moves only cost bitrate.
     pub tpl_delta_q: u8,
     /// Adaptive mini-GOP sizing, and a temporal model that searches every reference
-    /// of the decoded picture buffer. A mini-GOP of more than 2 frames can grow to 16, so the encoder
-    /// queues 24 frames, or 32 when `reference_layers` overlaps two mini-GOPs.
-    /// Only screen content splits a mini-GOP of 8: pages that scroll gain from it.
+    /// of the decoded picture buffer. A mini-GOP of more than 2 frames can grow to 32, so the encoder
+    /// queues 48 frames, or 64 when `reference_layers` overlaps two mini-GOPs. VBR and
+    /// CBR stop at 16, with half of these queues. It gets shorter, down to 8 frames, while
+    /// inter prediction fails in a third of its base frame. Screen content goes down
+    /// to 4 frames and allows half of that: pages that scroll gain from it.
     pub tpl_pyramid: bool,
     /// SSIM adaptive quantization in percent: each superblock moves its
     /// lambda and qindex by this share of the SSIM weight of its 16x16 luma
-    /// blocks against the frame (`tpl::ssim_lambda_log2`). `10` at p0-p6,
-    /// `0` in p7-p10 and `SCREEN_PRESETS`; `Tune::Ssim` and `Tune::Vq` set 30.
+    /// blocks against the frame (`tpl::ssim_lambda_log2`). `0` in every
+    /// row; `Tune::Ssim` and `Tune::Vq` set 30.
     pub ssim_aq: u8,
     /// Segmentation (§ 5.18.7.1), `0..=2`: `0` off; `1` codes a source
     /// activity map of 4 `SEG_LVL_ALT_Q` segments; `2` enables
@@ -523,7 +525,8 @@ pub struct PresetParams {
     /// The leaves of the chosen partition tree are searched again and keep the
     /// choice with the lowest cost at final quality. The search is the full
     /// one, but an inter frame with an `intra_gate` below `255` searches the
-    /// staged list and the compounds. A frame coded in a single pass has no
+    /// staged list and the compounds, and all intra modes only when an intra
+    /// mode has the lowest cost. A frame coded in a single pass has no
     /// tree to refine. `All` at p2-p4, for mid and leaf frames at p1, and for
     /// key frames at p5; `Splits` for the other frames at p5 and at p6.
     pub leaf_refine: Levels<LeafRefine>,

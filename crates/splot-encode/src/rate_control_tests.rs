@@ -1000,7 +1000,7 @@ fn vbr_codes_costly_grain_again() {
     let stream = encode_config(&config, |config, index| {
         let planes = core::array::from_fn(|plane| {
             let samples = 0..(sizes[plane].width() * sizes[plane].height()) as u32;
-            let bits = if index < 9 { 2 } else { 5 };
+            let bits = if index < 9 { 2 } else { 6 };
             let grain =
                 |i: u32| (i + 7919 * index as u32).wrapping_mul(2_654_435_761) >> (32 - bits);
             samples.map(|i| 100 + grain(i) as u16).collect()

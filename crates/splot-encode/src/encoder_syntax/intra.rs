@@ -1247,17 +1247,18 @@ impl IntraTileSyntax {
         if x + w > stored.width() || y + h > stored.height() {
             return Ok(None);
         }
-        let above_right = if y.is_multiple_of(self.sb_size4 * 4) {
-            let right = (tile_cols.end * 4).min(stored.width());
-            right.saturating_sub(x + w).min(h)
-        } else {
-            0
-        };
+        let (col, row) = (leaf.col4() % self.sb_size4, leaf.row4() % self.sb_size4);
+        let decoded = &self.recon.block_decoded;
+        let above_right = 4 * decoded.count_top_right_avail(0, col, row, w / 4);
+        let below_left = 4 * decoded.count_bottom_left_avail(0, col, row, h / 4);
+        let right = (tile_cols.end * 4).min(stored.width());
+        let bottom = (tile_rows.end * 4).min(stored.height());
         Ok(Some(FastIntraBlock {
             x,
             y,
             size,
-            above_right,
+            above_right: above_right.min(h).min(right.saturating_sub(x + w)),
+            below_left: below_left.min(w).min(bottom.saturating_sub(y + h)),
         }))
     }
 

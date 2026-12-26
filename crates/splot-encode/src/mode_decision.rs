@@ -42,7 +42,7 @@ use crate::tile_writer::{
 use crate::trace::{ModeOutcome, ModeStage, PartitionOutcome, SearchTrace};
 
 /// The largest `|AngleDeltaY|` (§ 5.20.5.5).
-const MAX_ANGLE_DELTA: i8 = 3;
+pub(crate) const MAX_ANGLE_DELTA: i8 = 3;
 /// The four orthogonal unit steps tried when MVD sign derivation rejects a
 /// lattice vector (§ 5.20.7.13).
 const SIGN_PARITY_STEPS: [(i32, i32); 4] = [(0, 1), (0, -1), (1, 0), (-1, 0)];

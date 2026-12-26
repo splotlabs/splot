@@ -424,6 +424,17 @@ impl Lookahead {
         self.motion.get(&(current, reference)).map(Vec::as_slice)
     }
 
+    /// The blocks of frame `current`, in percent, that cost no more with intra
+    /// prediction than from frame `reference`; `None` when a frame is not held.
+    pub(crate) fn intra_percent(&mut self, current: u64, reference: u64) -> Option<usize> {
+        self.motion(current, reference)?;
+        let motion = self.motion.get(&(current, reference))?;
+        let intra = self.intra(current)?;
+        let blocks = intra.iter().zip(motion);
+        let wins = blocks.filter(|(cost, block)| **cost <= block.cost).count();
+        Some(wins * 100 / intra.len().max(1))
+    }
+
     /// Searches all uncached `(current, reference)` pairs in `pairs` and keeps
     /// their motion and analysis blocks. Independent pairs run on the worker
     /// pool when available and are committed in input order, so output does not

@@ -125,6 +125,7 @@ impl Samples {
         pub(crate) fn luma_line_variances(&self, rect: LumaRect) -> Result<[u64; 2]>;
         pub(crate) fn luma_values(&self, rect: LumaRect, out: &mut Vec<u16>) -> Result<()>;
 
+        pub(crate) fn rank_directions(&self, block: &FastIntraBlock) -> Result<[IntraMode; 8]>;
         pub(crate) fn fast_intra_costs(
             &mut self,
             block: &FastIntraBlock,

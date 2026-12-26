@@ -19,8 +19,8 @@ mod zero;
 use block_costs::BlockCosts;
 pub(crate) use first_pass::FirstPass;
 use intra::{
-    INTER_INTRA_MODES, best_chroma_mode, choose_intra_leaf, maybe_pick_screen_intra,
-    score_intra_modes, try_intrabc_leaf,
+    PLAIN_INTRA_MODES, best_chroma_mode, choose_intra_leaf, maybe_pick_screen_intra,
+    score_intra_modes, try_intrabc_leaf, widen_intra_modes,
 };
 use partition::{FastLevels, select_fast_levels};
 
@@ -477,7 +477,7 @@ fn write_fast_node<S: crate::symbol_encoder::SymbolSink>(
             state.inputs.preset.palette || state.inputs.preset.fsc || state.coder.intrabc.is_some();
         let tries = is_screen || state.inputs.level == 2 && walk.syntax.inter_frame();
         let mut trials = Vec::new();
-        let (mut choice, _) = choose_leaf_candidates(
+        let mut choice = choose_leaf_candidates(
             walk.syntax,
             state.coder,
             state.lambda,
@@ -725,8 +725,7 @@ fn pick_fast_partition(
     first_allowed.ok_or(TileWriterError::Shape("no valid partition"))
 }
 
-/// Picks the winning [`LeafChoice`] for `leaf` and its estimated RD cost without
-/// running transform/quantize/entropy trials.
+/// Picks the winning [`LeafChoice`] for `leaf` without running transform/quantize/entropy trials.
 #[inline(never)]
 pub(crate) fn choose_leaf(
     syntax: &mut IntraTileSyntax,
@@ -734,7 +733,7 @@ pub(crate) fn choose_leaf(
     lambda: Lambda,
     inputs: &FastMdInputs<'_>,
     leaf: &LeafBlock,
-) -> crate::tile_writer::Result<(LeafChoice, RdCost)> {
+) -> crate::tile_writer::Result<LeafChoice> {
     choose_leaf_candidates(syntax, coder, lambda, inputs, leaf, None)
 }
 
@@ -745,7 +744,7 @@ fn choose_leaf_candidates(
     inputs: &FastMdInputs<'_>,
     leaf: &LeafBlock,
     trials: Option<&mut Vec<LeafChoice>>,
-) -> crate::tile_writer::Result<(LeafChoice, RdCost)> {
+) -> crate::tile_writer::Result<LeafChoice> {
     let (w, h) = leaf.dimensions()?;
     let rect = (leaf.col4() * 4, leaf.row4() * 4, w, h);
     let inter_ok = syntax.inter_frame()
@@ -784,9 +783,9 @@ fn choose_inter_leaf(
     rect: (usize, usize, usize, usize),
     motion: &MotionSearch,
     mut trials: Option<&mut Vec<LeafChoice>>,
-) -> crate::tile_writer::Result<(LeafChoice, RdCost)> {
+) -> crate::tile_writer::Result<LeafChoice> {
     let traced = coder.trace.as_ref().map_or(0, SearchTrace::len);
-    let result = choose_inter_leaf_inner(
+    let choice = choose_inter_leaf_inner(
         syntax,
         coder,
         lambda,
@@ -797,14 +796,9 @@ fn choose_inter_leaf(
         trials.as_deref_mut(),
     )?;
     if let Some(trace) = &mut coder.trace {
-        settle_inter_leaf(
-            trace,
-            traced,
-            trials.as_deref().map(Vec::as_slice),
-            result.0,
-        );
+        settle_inter_leaf(trace, traced, trials.as_deref().map(Vec::as_slice), choice);
     }
-    Ok(result)
+    Ok(choice)
 }
 
 /// Settles the estimated trials of one inter leaf: the candidates that go to
@@ -843,7 +837,7 @@ fn choose_inter_leaf_inner(
     rect: (usize, usize, usize, usize),
     motion: &MotionSearch,
     mut trials: Option<&mut Vec<LeafChoice>>,
-) -> crate::tile_writer::Result<(LeafChoice, RdCost)> {
+) -> crate::tile_writer::Result<LeafChoice> {
     let screen_tools = inputs.preset.palette || inputs.preset.fsc || coder.intrabc.is_some();
     let (_, _, w, h) = rect;
     let rate_scale: u64 = if w.min(h) >= 8 { 8 } else { 4 };
@@ -886,8 +880,7 @@ fn choose_inter_leaf_inner(
             let choice = LeafChoice::inter(pred);
             consider(&mut best, coder.trace.as_mut(), score, 2, 0, choice);
             if score == 0 {
-                let est = rd_from_satd(lambda, score, size, 2);
-                return Ok((choice, est));
+                return Ok(choice);
             }
         }
     }
@@ -921,7 +914,7 @@ fn choose_inter_leaf_inner(
                     let rate_sad = rate_scale * motion.bits_cost(Bits::whole(3));
                     trace_estimated(trace, leaf, scale, 0..1, choice, (0, rate_sad));
                 }
-                return Ok((choice, rd_from_satd(lambda, score, size, 3)));
+                return Ok(choice);
             }
             let prev_best_cost = best.map_or(u64::MAX, |(c, ..)| c);
             consider(
@@ -1003,8 +996,8 @@ fn choose_inter_leaf_inner(
             }
         }
         let base = mvs.new_bases.first().copied().unwrap_or_default();
-        if let Some((_, 0, bits, choice)) = best {
-            return Ok((choice, rd_from_satd(lambda, 0, size, bits)));
+        if let Some((_, 0, _, choice)) = best {
+            return Ok(choice);
         }
         let cutoff = if best_sad != u64::MAX {
             best_sad.saturating_add(best_sad >> 3)
@@ -1040,8 +1033,8 @@ fn choose_inter_leaf_inner(
                 LeafChoice::inter(InterPrediction::Single(new_modes)),
             );
         }
-        if let Some((_, 0, bits, choice)) = best {
-            return Ok((choice, rd_from_satd(lambda, 0, size, bits)));
+        if let Some((_, 0, _, choice)) = best {
+            return Ok(choice);
         }
     }
 
@@ -1117,8 +1110,8 @@ fn choose_inter_leaf_inner(
         }
     }
 
-    if let Some((_, 0, bits, choice)) = best {
-        return Ok((choice, rd_from_satd(lambda, 0, size, bits)));
+    if let Some((_, 0, _, choice)) = best {
+        return Ok(choice);
     }
     let alone = motion.skips_compound(rect);
     if inputs.preset.tip > 0 && !alone && syntax.tip_allowed(leaf)? {
@@ -1380,21 +1373,23 @@ fn choose_inter_leaf_inner(
                     ibc_cost.cost(lambda) < rd_from_satd(lambda, d, size, bits).cost(lambda)
                 }))
         {
-            return Ok((ibc_choice, ibc_cost));
+            return Ok(ibc_choice);
         }
     }
 
     let need_intra = screen_tools
         || best.is_none_or(|(_, satd, ..)| satd > rate_scale * motion.bits_cost(Bits::whole(5)));
     if can_intra && need_intra {
-        let intra_modes = &INTER_INTRA_MODES[..if is_base { 4 } else { 3 }];
-        let (mut intra_choice, mut intra_cost, mut intra_satd) = score_intra_modes(
+        let intra_modes = &PLAIN_INTRA_MODES[..if is_base { 4 } else { 3 }];
+        let (mut intra_choice, mut intra_satd) =
+            score_intra_modes(syntax, coder.trace.as_mut(), lambda, leaf, intra_modes, 1)?;
+        widen_intra_modes(
             syntax,
             coder.trace.as_mut(),
             lambda,
             leaf,
-            intra_modes,
-            true,
+            (intra_modes.len(), best.map(|(_, satd, ..)| satd)),
+            (&mut intra_choice, &mut intra_satd),
         )?;
         if screen_tools
             && let Some(screen_satd) = maybe_pick_screen_intra(
@@ -1408,7 +1403,6 @@ fn choose_inter_leaf_inner(
             )?
         {
             intra_satd = screen_satd;
-            intra_cost = rd_from_satd(lambda, intra_satd, size, 6);
         }
         let palette = intra_choice.modes.palette.is_some();
         let intra_rate_sad = rate_scale * motion.bits_cost(Bits::whole(6));
@@ -1440,12 +1434,12 @@ fn choose_inter_leaf_inner(
             cands.push(intra_choice);
         }
         if !inter_beats {
-            return Ok((intra_choice, intra_cost));
+            return Ok(intra_choice);
         }
     }
 
-    if let Some((_, satd, bits, choice)) = best {
-        return Ok((choice, rd_from_satd(lambda, satd, size, bits)));
+    if let Some((.., choice)) = best {
+        return Ok(choice);
     }
     choose_intra_leaf(syntax, coder, lambda, inputs, leaf, None)
 }
@@ -1932,8 +1926,7 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
             self.coded = best_coded;
             (best_rd, best_choice, best_snap)
         } else {
-            let (mut choice, _) =
-                choose_leaf(self.syntax, self.coder, self.lambda, self.inputs, &leaf)?;
+            let mut choice = choose_leaf(self.syntax, self.coder, self.lambda, self.inputs, &leaf)?;
             if let Some(prediction) = choice.inter {
                 choice.inter = Some(crate::tile_writer::snap_prediction(
                     self.syntax,

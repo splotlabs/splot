@@ -1232,49 +1232,22 @@ impl Encoder {
         Ok(())
     }
 
+    /// `max_len` frames, or fewer when the base frame of such a mini-GOP is too
+    /// far from the last one: the next smaller power of two while inter prediction
+    /// loses against intra in too many of its blocks.
     fn choose_mini_gop_len(&mut self, planner: &GopPlanner, max_len: usize) -> usize {
         let anchor = planner.next_display().saturating_sub(1);
-        let is_screen = self.lookahead.is_screen;
-        let mut pred_stats = |curr: u64, reference: u64| -> Option<(u64, u64)> {
-            let intra = self.lookahead.intra(curr)?.to_vec();
-            let motion = self.lookahead.motion(curr, reference)?;
-            let count = intra.len().max(1) as u64;
-            let mut sum = 0u64;
-            let mut intra_wins = 0u64;
-            for (&ic, bm) in intra.iter().zip(motion) {
-                if ic <= bm.cost {
-                    intra_wins += 1;
-                }
-                sum += u64::from(ic.min(bm.cost));
-            }
-            Some((sum / count, intra_wins * 100 / count))
+        let (shortest, max_intra_percent) = if self.lookahead.is_screen {
+            (4, 15)
+        } else {
+            (8, 35)
         };
         let mut len = max_len;
-        if len > 8 {
-            let half = 8u64;
-            if let (Some(top), Some(sub0), Some(sub1)) = (
-                pred_stats(anchor + len as u64, anchor),
-                pred_stats(anchor + half, anchor),
-                pred_stats(anchor + len as u64, anchor + half),
-            ) {
-                let bias = if len == 16 { 85 } else { 82 };
-                if (sub0.0 + sub1.0) * 100 < top.0 * 2 * bias || top.1 >= 35 {
-                    len = 8;
-                }
-            }
-        }
-        if is_screen && len > 4 && len <= 8 {
-            let half = 4u64;
-            if let (Some(top), Some(sub0), Some(sub1)) = (
-                pred_stats(anchor + len as u64, anchor),
-                pred_stats(anchor + half, anchor),
-                pred_stats(anchor + len as u64, anchor + half),
-            ) {
-                let bias = if len == 8 { 76 } else { 82 };
-                if (sub0.0 + sub1.0) * 100 < top.0 * 2 * bias || top.1 >= 40 {
-                    len = 4;
-                }
-            }
+        while len > shortest
+            && let Some(percent) = self.lookahead.intra_percent(anchor + len as u64, anchor)
+            && percent >= max_intra_percent
+        {
+            len = len.div_ceil(2).next_power_of_two();
         }
         len
     }
@@ -1982,18 +1955,25 @@ fn can_adapt_mini_gop(
         && params.ref_slots() >= 6
 }
 
-fn can_expand_mini_gop(
+/// The most frames that a mini-GOP grows to, `None` when it keeps the size of
+/// the preset. A bitrate controller picks one base qindex per mini-GOP, so it
+/// gets shorter ones.
+fn longest_mini_gop(
     config: &Config,
     params: &PresetParams,
-    base_mini_gop: u8,
     custom_rate_control: bool,
     tpl_pyramid: bool,
-) -> bool {
-    if !can_adapt_mini_gop(config, params, custom_rate_control, tpl_pyramid) || base_mini_gop <= 2 {
-        return false;
-    }
-    let expanded = base_mini_gop.max(16);
-    (base_mini_gop..=expanded).all(|s| params.ref_slots() >= params.required_slots(s))
+) -> Option<u8> {
+    let base = base_mini_gop_size(config, params);
+    let longest = match config.rate_control {
+        RateControlMode::Vbr { .. } | RateControlMode::Cbr { .. } => 16,
+        _ => 32,
+    };
+    let longest = base.max(longest);
+    (base > 2
+        && can_adapt_mini_gop(config, params, custom_rate_control, tpl_pyramid)
+        && params.ref_slots() >= params.required_slots(longest))
+    .then_some(longest)
 }
 
 fn gop_planner_with_pyramid(
@@ -2002,19 +1982,8 @@ fn gop_planner_with_pyramid(
     custom_rate_control: bool,
     tpl_pyramid: bool,
 ) -> Result<GopPlanner> {
-    let base_mini_gop = base_mini_gop_size(config, params);
-    let adapt_gop = can_expand_mini_gop(
-        config,
-        params,
-        base_mini_gop,
-        custom_rate_control,
-        tpl_pyramid,
-    );
-    let mini_gop_size = if adapt_gop {
-        base_mini_gop.max(16)
-    } else {
-        base_mini_gop
-    };
+    let longest = longest_mini_gop(config, params, custom_rate_control, tpl_pyramid);
+    let mini_gop_size = longest.unwrap_or_else(|| base_mini_gop_size(config, params));
     let switch_kind = crate::gop::SwitchKind::from_preset(params.switch_type)?;
     let max_tlayer_id = if config.single_picture {
         0
@@ -2043,7 +2012,7 @@ fn gop_planner_with_pyramid(
         .with_embedded_layers(config.embedded_layers)
         .with_reference_layers(reference_layers(config, params))
         .with_free_siblings(overlaps(config, params, custom_rate_control))
-        .with_adapt_ref_layers(adapt_gop)
+        .with_adapt_ref_layers(longest.is_some())
         .with_bru(config.bru))
 }
 
@@ -2103,18 +2072,9 @@ fn lookahead_frames(
         2 * mini_gop_size
     };
     let mut frames = run.max(usize::from(params.lookahead_frames));
-    let base_mini_gop = match config.rate_control {
-        RateControlMode::Vbr { .. } | RateControlMode::Cbr { .. } => params.bitrate_mini_gop_size,
-        _ => params.mini_gop_size,
-    };
-    if can_expand_mini_gop(
-        config,
-        params,
-        base_mini_gop,
-        custom_rate_control,
-        tpl_pyramid,
-    ) {
-        frames = frames.max(if overlap { 32 } else { 24 });
+    if let Some(longest) = longest_mini_gop(config, params, custom_rate_control, tpl_pyramid) {
+        let longest = usize::from(longest);
+        frames = frames.max(longest + if overlap { longest } else { longest / 2 });
     }
     frames
 }

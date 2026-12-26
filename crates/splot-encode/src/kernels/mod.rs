@@ -13,29 +13,33 @@
 //! `splot-recon` § 7.15.4 inverse transform and § 7.14.4 dequantizer: their
 //! outputs use the scale that those decoder processes expect.
 
+pub(crate) const STATIC_BASELINE: bool = {
+    #[cfg(target_arch = "x86_64")]
+    {
+        matches!(
+            fearless_simd::Level::baseline(),
+            fearless_simd::Level::Avx2(_) | fearless_simd::Level::Avx512(_)
+        )
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        matches!(
+            fearless_simd::Level::baseline(),
+            fearless_simd::Level::Neon(_)
+        )
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        false
+    }
+};
+
 macro_rules! encode_simd {
     ($simd:ident => $body:expr) => {
         crate::kernels::encode_simd!(crate::simd_backend(), $simd => $body)
     };
     ($backend:expr, $simd:ident => $body:expr) => {{
-        const STATIC_BASELINE: bool = {
-            #[cfg(target_arch = "x86_64")]
-            {
-                matches!(
-                    fearless_simd::Level::baseline(),
-                    fearless_simd::Level::Avx2(_) | fearless_simd::Level::Avx512(_)
-                )
-            }
-            #[cfg(target_arch = "aarch64")]
-            {
-                matches!(fearless_simd::Level::baseline(), fearless_simd::Level::Neon(_))
-            }
-            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-            {
-                false
-            }
-        };
-        if STATIC_BASELINE {
+        if crate::kernels::STATIC_BASELINE {
             fearless_simd::dispatch!(fearless_simd::Level::baseline(), $simd => $body)
         } else if let Some(__be) = $backend {
             splot_core::with_simd!(__be, $simd => $body)
@@ -55,6 +59,7 @@ pub(crate) mod compound;
 mod distortion;
 mod forward_transform;
 pub(crate) mod gdf;
+mod gradient;
 pub(crate) mod hash;
 pub(crate) mod ist;
 pub(crate) mod motion;
@@ -66,7 +71,7 @@ pub(crate) mod wiener;
 
 pub(crate) use distortion::{
     abs_diff_row, intra_costs, intra_costs8x8, line_variances, luma_values, match_gain, moments8x8,
-    satd8x8_with, scale_samples, scaled_sad, sse_block, sse_rows,
+    sad_row_with, sad_with, satd8x8_with, scale_samples, scaled_sad, sse_block, sse_rows,
 };
 use fearless_simd::{
     Bytes as _, Simd, SimdBase as _, SimdCombine as _, SimdFrom as _, SimdNarrow as _,
@@ -74,6 +79,7 @@ use fearless_simd::{
 };
 use fearless_simd::{i16x8, i32x4, i32x8, u8x16, u16x8, u16x16, u16x32, u32x4, u32x8, u64x2};
 pub(crate) use forward_transform::{ForwardTransform2d, forward_lossless_4x4};
+pub(crate) use gradient::gradient_products;
 pub(crate) use quantize::{Quantizer, limited_energy};
 use splot_recon::{ReconSample, SecondaryTransformLayout};
 

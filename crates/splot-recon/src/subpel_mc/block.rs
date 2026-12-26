@@ -696,7 +696,12 @@ pub(super) fn with_stage<R>(
 /// Copies the samples of a block without filters; `false` when a slice is too short.
 /// The reference samples are inside the bit depth, so there is no clip.
 #[inline(never)]
-pub(super) fn copy<T: Copy>(block: &Block<'_, T>, output: &mut [T], stride: usize) -> bool {
+pub(super) fn copy<T: Copy>(
+    backend: splot_core::simd::SimdBackend,
+    block: &Block<'_, T>,
+    output: &mut [T],
+    stride: usize,
+) -> bool {
     let (w, h) = (block.w, block.h);
     let fits_len = |len: usize, s: usize| {
         (h - 1)
@@ -710,42 +715,35 @@ pub(super) fn copy<T: Copy>(block: &Block<'_, T>, output: &mut [T], stride: usiz
         return false;
     };
     macro_rules! copy_lines {
-        ($n:literal) => {
+        ($n:expr) => {{
             for row in 0..h {
-                if let (Some(src), Some(dst)) = (
-                    source
-                        .get(row * block.stride..)
-                        .and_then(<[T]>::first_chunk::<$n>),
-                    output
-                        .get_mut(row * stride..)
-                        .and_then(<[T]>::first_chunk_mut::<$n>),
-                ) {
-                    *dst = *src;
-                }
+                let (s, d) = (row * block.stride, row * stride);
+                let Some(src) = source.get(s..s + $n) else {
+                    return false;
+                };
+                let Some(dst) = output.get_mut(d..d + $n) else {
+                    return false;
+                };
+                // splot-copy-ok: a zero-phase prediction is its reference samples
+                dst.copy_from_slice(src);
             }
-        };
+            true
+        }};
     }
     match w {
         2 => copy_lines!(2),
         4 => copy_lines!(4),
         8 => copy_lines!(8),
+        12 => copy_lines!(12),
         16 => copy_lines!(16),
-        32 => copy_lines!(32),
-        64 => copy_lines!(64),
-        128 => copy_lines!(128),
-        256 => copy_lines!(256),
-        _ => {
-            for row in 0..h {
-                let s = row * block.stride;
-                let d = row * stride;
-                if let (Some(src), Some(dst)) = (source.get(s..s + w), output.get_mut(d..d + w)) {
-                    // splot-copy-ok: a zero-phase prediction is its reference samples
-                    dst.copy_from_slice(src);
-                }
-            }
-        }
+        24 => copy_lines!(24),
+        32 if size_of::<T>() == 1 => copy_lines!(32),
+        32 => splot_core::with_simd!(backend, simd => copy_lines!(32)),
+        64 => splot_core::with_simd!(backend, simd => copy_lines!(64)),
+        128 => splot_core::with_simd!(backend, simd => copy_lines!(128)),
+        256 => splot_core::with_simd!(backend, simd => copy_lines!(256)),
+        _ => copy_lines!(w),
     }
-    true
 }
 
 pub(super) fn kernels<T: Sample>(

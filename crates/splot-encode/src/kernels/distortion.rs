@@ -15,6 +15,7 @@ use fearless_simd::{
     SimdSplit as _, SimdWiden as _, i16x8, i16x16, i32x4, i32x8, u8x16, u8x32, u16x8, u16x16,
     u32x4, u32x8, u64x4,
 };
+use splot_core::simd::SimdBackend;
 use splot_recon::ReconSample;
 
 use super::motion::load8;
@@ -835,7 +836,21 @@ pub(super) fn sad_simd<T: ReconSample>(
     pred_stride: usize,
     dims: BlockDims,
 ) -> u32 {
-    super::encode_simd!(simd => sad_kernel(simd, src, src_stride, pred, pred_stride, dims))
+    let backend = if super::STATIC_BASELINE {
+        None
+    } else {
+        crate::simd_backend()
+    };
+    sad_with(backend, (src, src_stride), (pred, pred_stride), dims)
+}
+
+pub(crate) fn sad_with<T: ReconSample>(
+    backend: Option<SimdBackend>,
+    (src, src_stride): (&[T], usize),
+    (pred, pred_stride): (&[T], usize),
+    dims: BlockDims,
+) -> u32 {
+    super::encode_simd!(backend, simd => sad_kernel(simd, src, src_stride, pred, pred_stride, dims))
 }
 
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
@@ -905,17 +920,34 @@ pub(super) fn sad_row_simd<T: ReconSample>(
     dims: BlockDims,
     out: &mut [u32],
 ) {
+    sad_row_with(
+        crate::simd_backend(),
+        (src, src_stride),
+        (pred, pred_stride),
+        dims,
+        out,
+    );
+}
+
+#[inline]
+pub(crate) fn sad_row_with<T: ReconSample>(
+    backend: Option<SimdBackend>,
+    (src, src_stride): (&[T], usize),
+    (pred, pred_stride): (&[T], usize),
+    dims: BlockDims,
+    out: &mut [u32],
+) {
     if out.is_empty() {
         return;
     }
     if dims == BlockDims::SQUARE_8 {
-        return super::motion::sad8x8_row((src, src_stride), (pred, pred_stride), out);
+        return super::motion::sad8x8_row(backend, (src, src_stride), (pred, pred_stride), out);
     }
     if dims.width() == 4
         && out.len() >= 16
         && let (Some(src), Some(pred)) = (T::u16_slice(src), T::u16_slice(pred))
         && splot_recon::encode_v4::distortion::sad_row_candidates_v4(
-            crate::simd_backend(),
+            backend,
             src,
             src_stride,
             pred,
@@ -926,7 +958,7 @@ pub(super) fn sad_row_simd<T: ReconSample>(
     {
         return;
     }
-    super::encode_simd!(simd => {
+    super::encode_simd!(backend, simd => {
         if prefer_candidate_lanes::<T>(dims, out.len())
             && candidate_lanes_fit(pred, pred_stride, dims, out.len())
         {
