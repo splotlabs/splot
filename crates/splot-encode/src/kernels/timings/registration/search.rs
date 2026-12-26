@@ -321,7 +321,7 @@ pub(super) fn motion_cases(depth: BitDepth, source: &[u16], prediction: &[u16]) 
 
 fn hme_cases<S: fearless_simd::Simd>(kernel: motion::Grid<S>, source: &[u8], prediction: &[u8]) {
     let backend = kernel.backend.expect("bound HME backend");
-    let isa = backend.without_avx512().name();
+    let isa = super::super::level_name(kernel.simd.level());
     let implementation = |id, wide: bool| {
         let isa = if wide { backend.name() } else { isa };
         let source = match isa {
