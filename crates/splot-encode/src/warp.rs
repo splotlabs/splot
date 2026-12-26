@@ -7,12 +7,13 @@
 //! Every candidate model is the decoder's own (§ 7.12 warp stack, § 7.13.3
 //! derivations) through the facade; no model is fitted here. The search
 //! scores the `WARPMV` candidates, the local, extended and zero-delta models
-//! at the leaf's translational vector, then moves each `DELTAWARP` parameter
-//! by one step, and the vector of the best `WARP_NEWMV` model by up to two
-//! steps, where that lowers the luma SATD plus exact rate. The best models
-//! that beat the translational cost enter the leaf's RD trials.
+//! at the leaf's translational vector. When one of them is clearly cheaper than
+//! the translation, it moves each `DELTAWARP` parameter by one step, and the
+//! vector of the best `WARP_NEWMV` model by up to two steps, where that lowers
+//! the luma SATD plus exact rate. The best models that beat the translational
+//! cost enter the leaf's RD trials.
 //!
-//! The gate of `warp = 2` keeps, per temporal layer, a decaying count of warp
+//! The gate of `warp = 3` keeps, per temporal layer, a decaying count of warp
 //! leaves and inter leaves of the frames that coded warp, and turns warp off
 //! for a layer whose frames rarely pick it; such a layer probes again every
 //! [`WARP_PROBE_FRAMES`] frames.
@@ -23,7 +24,7 @@ use crate::encoder_syntax::{
 };
 
 use crate::motion_search::MotionSearch;
-use crate::rd::coeff_rate::RateSink;
+use crate::rd::{Bits, coeff_rate::RateSink};
 use crate::tile_writer::{InterPrediction, Result, snap_mv};
 
 /// The warp leaves per thousand inter leaves below which a layer stops coding
@@ -33,21 +34,34 @@ const WARP_MIN_PERMILLE: usize = 10;
 const WARP_MIN_INTER: usize = 64;
 /// A gated-off layer codes warp again after this many frames.
 pub(crate) const WARP_PROBE_FRAMES: u8 = 4;
+/// [`MotionSearch::warp_bits`] of `warp = 2` in a frame that neither turns nor
+/// zooms: a block that a translation predicts well gains less than the search
+/// costs.
+pub(crate) const STEADY_BITS: u64 = 2;
+/// The most that the cheapest unrefined model may cost, in percent of the
+/// translation, for a refinement: one that starts above it seldom wins.
+const REFINE_MAX_PERCENT: u64 = 96;
 /// Temporal layers the gate tracks; deeper layers share the last entry.
 const WARP_LAYERS: usize = 4;
 
 /// The warp predictions of `leaf` from list reference `ref_frame` whose luma
-/// SATD plus rate beats `beat`, the cost of the leaf's translational `NEWMV`
-/// at `found`, each with that cost, cheapest first and at most `level.min(2)`;
-/// `level >= 3` adds multi-step and high-precision `DELTAWARP` (§ 5.20.7.7).
+/// SATD plus rate beats `beat`, the least cost of the leaf's other predictions,
+/// each with its cost, cheapest first. They start at `found`, the leaf's
+/// translational vector, and are at most one, or two from level 3; level 4 adds
+/// multi-step and high-precision `DELTAWARP` (§ 5.20.7.7).
 pub(crate) fn search(
     syntax: &mut IntraTileSyntax,
     motion: &MotionSearch,
     leaf: &LeafBlock,
     (ref_frame, found, beat): (usize, MotionVector, u64),
-    level: usize,
+    level: u8,
 ) -> Result<Vec<(u64, InterPrediction)>> {
-    let keep = level.min(2);
+    let (width, height) = leaf.dimensions()?;
+    let area = (width * height) as u64;
+    if beat < motion.bits_cost(Bits((area * motion.warp_bits) << Bits::FRAC_BITS)) {
+        return Ok(Vec::new());
+    }
+    let keep = if level >= 3 { 2 } else { 1 };
     let Some(options) = syntax.warp_options(leaf, ref_frame)? else {
         return Ok(Vec::new());
     };
@@ -70,14 +84,15 @@ pub(crate) fn search(
         interintra: None,
     };
     for warp_idx in 0..WARP_CANDIDATES {
-        scorer.score(WarpModes { warp_idx, ..base })?;
+        scorer.score(WarpModes { warp_idx, ..base }, beat)?;
     }
     for warp_idx in 0..2 {
-        scorer.score(WarpModes {
+        let modes = WarpModes {
             warp_idx,
             mv: Some(found),
             ..base
-        })?;
+        };
+        scorer.score(modes, beat)?;
     }
     if options.newmv {
         let zero = WarpModel::Delta {
@@ -91,15 +106,19 @@ pub(crate) fn search(
             options.extend.then_some((WarpModel::Extend, 0)),
         ];
         for (model, warp_idx) in newmv.into_iter().flatten() {
-            scorer.score(WarpModes {
+            let modes = WarpModes {
                 model,
                 warp_idx,
                 mv: Some(found),
                 ..base
-            })?;
+            };
+            scorer.score(modes, beat)?;
         }
-        scorer.refine_delta(options.six_param, level >= 3)?;
-        scorer.refine_vector()?;
+        let bar = beat.saturating_mul(REFINE_MAX_PERCENT) / 100;
+        if scorer.scored.iter().any(|&(cost, _)| cost <= bar) {
+            scorer.refine_delta(options.six_param, level >= 4)?;
+            scorer.refine_vector()?;
+        }
     }
     let mut scored = scorer.scored;
     scored.sort_by_key(|&(cost, _)| cost);
@@ -132,10 +151,10 @@ struct Scorer<'a, 'b> {
 
 impl Scorer<'_, '_> {
     /// Scores `modes`, its vector snapped to its lattice, by luma SATD plus
-    /// the rate of its mode, difference and warp syntax; `None` where the
-    /// leaf cannot code it.
-    fn score(&mut self, mut modes: WarpModes) -> Result<Option<u64>> {
-        match self.try_score(&mut modes) {
+    /// the rate of its mode, difference and warp syntax, or `u64::MAX` when the
+    /// SATD alone reaches `bar`; `None` where the leaf cannot code it.
+    fn score(&mut self, mut modes: WarpModes, bar: u64) -> Result<Option<u64>> {
+        match self.try_score(&mut modes, bar) {
             Ok(cost) => {
                 self.scored.push((cost, modes));
                 Ok(Some(cost))
@@ -148,6 +167,7 @@ impl Scorer<'_, '_> {
     fn try_score(
         &mut self,
         modes: &mut WarpModes,
+        bar: u64,
     ) -> core::result::Result<u64, EncoderSyntaxError> {
         let base = match modes.mv {
             Some(target) => {
@@ -167,16 +187,21 @@ impl Scorer<'_, '_> {
             }
             None => MotionVector::default(),
         };
-        let mut sink = RateSink::adapting();
-        let warp = self
-            .syntax
-            .warp_trial(self.leaf, (*modes, base), &mut sink)?;
+        let (motion, warp) = self.syntax.warp_trial(self.leaf, (*modes, base))?;
         let model = warp.model();
-        if let Some(&(_, satd)) = self.predictions.iter().find(|(seen, _)| *seen == model) {
-            return Ok(satd + self.motion.bits_cost(sink.bits));
+        let seen = self.predictions.iter().find(|(seen, _)| *seen == model);
+        let satd = if let Some(&(_, satd)) = seen {
+            satd
+        } else {
+            let satd = self.syntax.warp_satd(self.leaf, &warp)?;
+            self.predictions.push((model, satd));
+            satd
+        };
+        if satd >= bar {
+            return Ok(u64::MAX);
         }
-        let satd = self.syntax.warp_satd(self.leaf, &warp)?;
-        self.predictions.push((model, satd));
+        let mut sink = RateSink::adapting();
+        self.syntax.price_warp(self.leaf, motion, &mut sink)?;
         Ok(satd + self.motion.bits_cost(sink.bits))
     }
 
@@ -186,7 +211,7 @@ impl Scorer<'_, '_> {
         let Some(&(mut best, mut modes)) = self
             .scored
             .iter()
-            .filter(|(_, modes)| modes.model != WarpModel::Candidate)
+            .filter(|&&(cost, modes)| cost < u64::MAX && modes.model != WarpModel::Candidate)
             .min_by_key(|&&(cost, _)| cost)
         else {
             return Ok(());
@@ -217,7 +242,7 @@ impl Scorer<'_, '_> {
                 if self.scored.iter().any(|&(_, seen)| seen == candidate) {
                     continue;
                 }
-                if let Some(cost) = self.score(candidate)?
+                if let Some(cost) = self.score(candidate, best)?
                     && cost < best
                 {
                     (best, improved) = (cost, Some(candidate));
@@ -240,7 +265,9 @@ impl Scorer<'_, '_> {
         let Some(&(mut best, mut modes)) = self
             .scored
             .iter()
-            .filter(|(_, modes)| matches!(modes.model, WarpModel::Delta { .. }))
+            .filter(|&&(cost, modes)| {
+                cost < u64::MAX && matches!(modes.model, WarpModel::Delta { .. })
+            })
             .min_by_key(|&&(cost, _)| cost)
         else {
             return Ok(());
@@ -313,7 +340,7 @@ impl Scorer<'_, '_> {
                 if self.scored.iter().any(|&(_, seen)| seen == candidate) {
                     continue;
                 }
-                if let Some(cost) = self.score(candidate)?
+                if let Some(cost) = self.score(candidate, *best)?
                     && cost < *best
                 {
                     (*best, improved) = (cost, Some(candidate));
@@ -447,7 +474,7 @@ mod tests {
         cfg.rate_control = RateControlMode::ConstantQp { qp: 100 };
         cfg.threads = splot_parallel::ThreadCount::from(threads);
         cfg.preset_overrides = vec![
-            ("warp".to_owned(), "3".to_owned()),
+            ("warp".to_owned(), "4".to_owned()),
             ("global_motion".to_owned(), "0".to_owned()),
             ("mini_gop_size".to_owned(), "4".to_owned()),
             ("lookahead_frames".to_owned(), "4".to_owned()),
@@ -458,14 +485,14 @@ mod tests {
             .collect()
     }
 
-    /// `warp = 3` finds high-precision `DELTAWARP` models (`warp_delta_precision = 1`,
-    /// § 5.20.7.7) that `warp = 2` never emits, validates cleanly, and matches
+    /// `warp = 4` finds high-precision `DELTAWARP` models (`warp_delta_precision = 1`,
+    /// § 5.20.7.7) that `warp = 3` never emits, validates cleanly, and matches
     /// across thread counts.
     #[test]
     fn high_precision_delta_warp_search_discovers_and_decodes() {
         let one = encode_warp_hp(BitDepth::Eight, PixelFormat::Yuv420, 1);
         let two = encode_warp_hp(BitDepth::Eight, PixelFormat::Yuv420, 2);
-        assert_eq!(one, two, "warp=3 must be thread-deterministic");
+        assert_eq!(one, two, "warp=4 must be thread-deterministic");
         let decoded = decode(&one);
         assert_eq!(decoded.len(), 5 * (64 * 64 + 2 * 32 * 32));
         let ten = encode_warp_hp(BitDepth::Ten, PixelFormat::Yuv420, 1);
@@ -528,20 +555,11 @@ mod tests {
         writer
             .search_superblock(|syntax, root| {
                 let leaf = syntax.leaf(root)?;
-                let low = search(
-                    syntax,
-                    &motion,
-                    &leaf,
-                    (0, MotionVector::default(), u64::MAX),
-                    2,
-                )?;
-                let hp = search(
-                    syntax,
-                    &motion,
-                    &leaf,
-                    (0, MotionVector::default(), u64::MAX),
-                    3,
-                )?;
+                let mut at = |level| {
+                    let found = (0, MotionVector::default(), u64::MAX);
+                    search(syntax, &motion, &leaf, found, level)
+                };
+                let (low, hp) = (at(3)?, at(4)?);
                 low_seen.extend_from_slice(&low);
                 hp_seen.extend_from_slice(&hp);
                 saw_low_only &= low.iter().all(|&(_, p)| {
@@ -576,18 +594,18 @@ mod tests {
                 ))
             })
             .unwrap();
-        assert!(saw_low_only, "warp=2 must never emit high-precision deltas");
+        assert!(saw_low_only, "warp=3 must never emit high-precision deltas");
         assert!(
             saw_hp,
-            "warp=3 should discover a high-precision DELTAWARP model; low={low_seen:?} hp={hp_seen:?}"
+            "warp=4 should discover a high-precision DELTAWARP model; low={low_seen:?} hp={hp_seen:?}"
         );
         assert!(
             strictly_cheaper,
-            "warp=3 should strictly beat warp=2 on half-step zoom/turn; low={low_seen:?} hp={hp_seen:?}"
+            "warp=4 should strictly beat warp=3 on half-step zoom/turn; low={low_seen:?} hp={hp_seen:?}"
         );
     }
 
-    /// AVM decodes `warp = 3` high-precision `DELTAWARP` streams like splot.
+    /// AVM decodes `warp = 4` high-precision `DELTAWARP` streams like splot.
     #[test]
     #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
     fn avm_decodes_high_precision_delta_warp_like_splot() {

@@ -2071,11 +2071,11 @@ const fn reference_layers(config: &Config, params: &PresetParams) -> u8 {
 /// Whether the waves of two mini-GOPs overlap, see [`MiniGop`], with
 /// [`GopPlanner::with_free_siblings`]: under a limit of [`reference_layers`], unless
 /// the result of a wave changes the next wave. It does for a custom rate
-/// controller, for the [`crate::warp::WarpGate`] of `warp = 2` and for bridge
+/// controller, for the [`crate::warp::WarpGate`] of `warp = 3` and for bridge
 /// frames.
 pub(crate) fn overlaps(config: &Config, params: &PresetParams, custom_rate_control: bool) -> bool {
     !custom_rate_control
-        && params.warp < 2
+        && params.warp < 3
         && !config.bridge_frames
         && reference_layers(config, params) != u8::MAX
 }

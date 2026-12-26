@@ -526,52 +526,6 @@ fn inter_shortlist(
         }
     }
 
-    if w.min(h) >= 8
-        && best_single_satd > area
-        && let Some((rf, modes, raw_cost, _)) = best_single
-    {
-        if inputs.preset.warp > 0 {
-            let warp_mv = searched_mvs
-                .get(rf)
-                .and_then(|x| *x)
-                .map_or(modes.mv, |(m, _)| m);
-            let warps = crate::warp::search(syntax, motion, leaf, (rf, warp_mv, raw_cost), 1)?;
-            if let Some(&(_, wpred)) = warps.first()
-                && let Some(satd) = luma_prediction_satd(syntax, leaf, wpred)?
-            {
-                Slots::push_inter(
-                    &mut slots.best_new,
-                    Some(&mut slots.second_new),
-                    (syntax, motion, leaf, rate_scale),
-                    coder.trace.as_mut().map(|t| (t, lambda)),
-                    wpred,
-                    (satd, 0),
-                    6,
-                )?;
-            }
-        }
-        if syntax.allow_bawp() {
-            let scales: &[Option<bool>] = if fast_me == 0 {
-                &[None, Some(true), Some(false)]
-            } else {
-                &[None]
-            };
-            for &explicit_scale in scales {
-                if let Some((pred, satd)) = bawp_satd(syntax, leaf, modes, explicit_scale)? {
-                    Slots::push_inter(
-                        &mut slots.best_new,
-                        Some(&mut slots.second_new),
-                        (syntax, motion, leaf, rate_scale),
-                        coder.trace.as_mut().map(|t| (t, lambda)),
-                        pred,
-                        (satd, 0),
-                        6,
-                    )?;
-                }
-            }
-        }
-    }
-
     let has_future = syntax.ref_backward_mask() != 0;
     let has_compound = inputs.preset.compound_candidates > 0
         && (is_leaf || has_future)
@@ -776,6 +730,55 @@ fn inter_shortlist(
                         ..best_comp
                     },
                 )?;
+            }
+        }
+    }
+
+    if w.min(h) >= 8
+        && best_single_satd > area
+        && let Some((rf, modes, raw_cost, _)) = best_single
+    {
+        if inputs.preset.warp > 0 {
+            let warp_mv = searched_mvs
+                .get(rf)
+                .and_then(|x| *x)
+                .map_or(modes.mv, |(m, _)| m);
+            let beat = slots.best_comp.map_or(raw_cost, |comp| {
+                raw_cost.min(comp.satd + (comp.cost - comp.satd) / rate_scale)
+            });
+            let warps = crate::warp::search(syntax, motion, leaf, (rf, warp_mv, beat), 1)?;
+            if let Some(&(_, wpred)) = warps.first()
+                && let Some(satd) = luma_prediction_satd(syntax, leaf, wpred)?
+            {
+                Slots::push_inter(
+                    &mut slots.best_new,
+                    Some(&mut slots.second_new),
+                    (syntax, motion, leaf, rate_scale),
+                    coder.trace.as_mut().map(|t| (t, lambda)),
+                    wpred,
+                    (satd, 0),
+                    6,
+                )?;
+            }
+        }
+        if syntax.allow_bawp() {
+            let scales: &[Option<bool>] = if fast_me == 0 {
+                &[None, Some(true), Some(false)]
+            } else {
+                &[None]
+            };
+            for &explicit_scale in scales {
+                if let Some((pred, satd)) = bawp_satd(syntax, leaf, modes, explicit_scale)? {
+                    Slots::push_inter(
+                        &mut slots.best_new,
+                        Some(&mut slots.second_new),
+                        (syntax, motion, leaf, rate_scale),
+                        coder.trace.as_mut().map(|t| (t, lambda)),
+                        pred,
+                        (satd, 0),
+                        6,
+                    )?;
+                }
             }
         }
     }

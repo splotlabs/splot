@@ -84,9 +84,8 @@ impl IntraTileSyntax {
             .saturating_sub(precision.unwrap_or_else(|| self.mv_precision()))
     }
 
-    /// Prices into `symbols` the mode syntax, the difference and the warp tail
-    /// of `modes` at `leaf`, whose vector is `base`, its [`Self::warp_base`],
-    /// plus its difference, puts the CDFs back and resolves the block.
+    /// The warp syntax of `modes` at `leaf`, whose vector is `base`, its
+    /// [`Self::warp_base`], plus its difference, and the block it resolves to.
     ///
     /// # Errors
     /// Returns [`EncoderSyntaxError`] for modes `leaf` cannot code.
@@ -94,21 +93,18 @@ impl IntraTileSyntax {
         &mut self,
         leaf: &LeafBlock,
         (modes, base): (WarpModes, MotionVector),
-        symbols: &mut impl SymbolSink,
-    ) -> Result<PlacedWarp> {
+    ) -> Result<(EncoderWarpMotion, PlacedWarp)> {
+        if self.leaf_segment_forces_globalmv() {
+            return Err(NO_WARP_MODES);
+        }
         let mut motion = self.unchecked_warp_choice(leaf, modes)?;
         motion.mvd = modes.mv.map(|target| MotionVector {
             row: target.row - base.row,
             col: target.col - base.col,
         });
-        let mark = self.journal.mark();
-        let priced = self.price_warp(leaf, motion, symbols);
-        self.journal.rollback(&mut self.cdfs, mark)?;
-        priced?;
-        self.inter_state()?
-            .tile
-            .place_warp(&leaf.frontier, motion)
-            .map_err(rule("warp motion"))
+        let tile = &mut self.inter_state()?.tile;
+        let placed = tile.place_warp(&leaf.frontier, motion);
+        Ok((motion, placed.map_err(rule("warp motion"))?))
     }
 
     /// The luma SATD of the decoder's prediction of `warp`, a
@@ -135,16 +131,17 @@ impl IntraTileSyntax {
         self.samples.luma_satd(rect)
     }
 
-    /// Sends every symbol `warp` codes at `leaf` to `symbols`.
-    fn price_warp(
+    /// Prices into `symbols` every symbol that `warp`, a [`Self::warp_trial`],
+    /// codes at `leaf`, and puts the CDFs back.
+    ///
+    /// # Errors
+    /// Returns [`EncoderSyntaxError`] for modes `leaf` cannot code.
+    pub(crate) fn price_warp(
         &mut self,
         leaf: &LeafBlock,
         warp: EncoderWarpMotion,
         symbols: &mut impl SymbolSink,
     ) -> Result<()> {
-        if self.leaf_segment_forces_globalmv() {
-            return Err(NO_WARP_MODES);
-        }
         let motion = EncoderMotion::Warp(warp);
         let tile = &self.inter_ref()?.tile;
         let coded = tile
@@ -155,13 +152,17 @@ impl IntraTileSyntax {
             })
             .map_err(|_| NO_WARP_MODES)?;
         let coding = tile.mvd_coding(motion).map_err(rule("warp difference"))?;
-        self.put_mode_elements(symbols, coded)?;
-        super::mv::write_mvds(
-            (&mut self.cdfs, &mut self.journal),
-            coding,
-            &motion.coded_mvds(),
-            symbols,
-        )
+        let mark = self.journal.mark();
+        let priced = self.put_mode_elements(symbols, coded).and_then(|()| {
+            super::mv::write_mvds(
+                (&mut self.cdfs, &mut self.journal),
+                coding,
+                &motion.coded_mvds(),
+                symbols,
+            )
+        });
+        self.journal.rollback(&mut self.cdfs, mark)?;
+        priced
     }
 
     /// The decoder's warp syntax of `modes` at `leaf`, its symbols checked.
