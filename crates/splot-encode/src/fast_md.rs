@@ -97,6 +97,7 @@ pub(crate) fn resolve_superblock_quant(
     wavefront: bool,
 ) -> Result<(Lambda, Option<u32>, u32)> {
     if sb_quant.is_none() && segment.is_none() {
+        coder.set_quantizer(qindex, lambda);
         return Ok((lambda, None, qindex));
     }
     let (offset, mut lambda_log2) = sb_quant.map_or((0, 0), |(o, l)| (o, i32::from(l)));
