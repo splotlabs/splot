@@ -575,25 +575,10 @@ fn looks_drawn<T: ReconSample>(samples: &[T], size: PlaneSize, scale: u32) -> Op
 /// content: one for each 16x16 samples, plus the luma differences between
 /// neighbours, across and down, in 8-bit steps and each at most 16.
 pub(crate) fn key_complexity(frame: &SourceFrame) -> (u64, u64) {
-    let scale = frame.bit_depth().max_sample().count_ones() - 8;
     match frame.planes() {
-        SourcePlanes::Eight([(luma, width), ..]) => luma_contrast(luma, width, scale),
-        SourcePlanes::Ten([(luma, width), ..]) => luma_contrast(luma, width, scale),
+        SourcePlanes::Eight([(luma, width), ..]) => crate::kernels::luma_contrast(luma, width),
+        SourcePlanes::Ten([(luma, width), ..]) => crate::kernels::luma_contrast(luma, width),
     }
-}
-
-/// [`key_complexity`] of rows of `width` luma samples of `8 + scale` bits.
-fn luma_contrast<T: ReconSample>(luma: &[T], width: usize, scale: u32) -> (u64, u64) {
-    let contrast = |a: &[T], b: &[T]| -> u64 {
-        let pairs = a.iter().zip(b);
-        pairs
-            .map(|(a, b)| u64::from((a.to_u16().abs_diff(b.to_u16()) >> scale).min(16)))
-            .sum()
-    };
-    let rows = luma.chunks_exact(width);
-    let across: u64 = rows.map(|row| contrast(row, &row[1..])).sum();
-    let least = (luma.len() / 256) as u64;
-    (least + across + contrast(luma, &luma[width..]), least)
 }
 
 #[cfg(test)]
@@ -616,6 +601,18 @@ mod tests {
         let y = (0..64 * 32).map(|i| luma(i % 64, i / 64)).collect();
         let chroma = || vec![128 << (bit_depth.max_sample().count_ones() - 8); 32 * 16];
         SourceFrame::new(&config, 0, [y, chroma(), chroma()]).unwrap()
+    }
+
+    #[test]
+    fn contrast_counts_each_edge_once_in_eight_bit_steps() {
+        for (depth, jump, cost) in [
+            (BitDepth::Eight, 255, 16),
+            (BitDepth::Ten, 63, 15),
+            (BitDepth::Ten, 1023, 16),
+        ] {
+            let frame = frame(depth, |x, y| if (x + y) % 2 == 0 { 0 } else { jump });
+            assert_eq!(key_complexity(&frame), (8 + cost * (63 * 32 + 64 * 31), 8));
+        }
     }
 
     fn text(x: usize, y: usize) -> u16 {
