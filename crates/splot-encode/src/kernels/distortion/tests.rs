@@ -189,6 +189,8 @@ fn check_rows<T: ReconSample>() {
         let sse = ScalarKernels.sse_row(&a, &b);
         assert_eq!(SimdKernels.sse_row(&a, &b), sse, "{len}");
         assert_eq!(SimdKernels.sse_row(&b, &a), sse, "{len}");
+        let rows = [(&a[..], &b[..]), (&b[..], &a[..]), (&a[..0], &b[..])];
+        assert_eq!(super::sse_rows(rows.into_iter()), 2 * sse);
         let pairs = a.iter().zip(&b);
         let diffs: Vec<_> = pairs
             .map(|(a, b)| a.to_u16().abs_diff(b.to_u16()))
