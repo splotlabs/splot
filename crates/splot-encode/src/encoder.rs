@@ -86,8 +86,8 @@ pub struct PacketDelay {
     pub reorder: u32,
 }
 
-/// The header, initial CDFs, final tile CDFs and
-/// `ccso_blk` flags of a coded frame.
+/// The header, initial CDFs, final tile CDFs, `ccso_blk` flags, layers and
+/// source hashes of a coded frame, and its squared error against its source.
 pub(crate) type CodedReference = (
     FrameHeaderCore,
     FrameStart,
@@ -95,6 +95,7 @@ pub(crate) type CodedReference = (
     Vec<Vec<u8>>,
     crate::coded_state::FrameLayers,
     Option<std::sync::Arc<crate::screen::SourceHashTables>>,
+    Option<u64>,
 );
 
 /// The output of a [`FrameCoder`] for one frame.

@@ -108,7 +108,7 @@ impl CodedState {
 
     /// What the slots keep of `frame`, which coded against `self`.
     pub(crate) fn settle(&self, frame: &mut CodedFrame) -> Result<SlotFrame> {
-        let (core, initial, cdfs, ccso_blocks, layers, hashes) =
+        let (core, initial, cdfs, ccso_blocks, layers, hashes, error) =
             frame.reference.take().ok_or(Error::Unsupported {
                 what: "a frame committed twice",
             })?;
@@ -118,6 +118,9 @@ impl CodedState {
             .map_err(coding("reference update"))?;
         if let Some(hashes) = hashes {
             let _ = settled.6.source_hashes.set(hashes);
+        }
+        if let Some(error) = error {
+            let _ = settled.6.source_error.set(error);
         }
         Ok(SlotFrame {
             settled,

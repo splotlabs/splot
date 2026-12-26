@@ -38,6 +38,12 @@ impl Progress {
             .fetch_add(FRAME / superblocks.max(1) as u64, Ordering::Relaxed);
     }
 
+    /// Counts the `superblocks` of a frame that codes without a search.
+    pub(crate) fn superblocks(&self, superblocks: usize) {
+        let whole = FRAME - FRAME % superblocks.max(1) as u64;
+        self.0.fetch_add(whole, Ordering::Relaxed);
+    }
+
     /// Counts what [`Self::superblock`] left of a searched frame of `superblocks`.
     pub(crate) fn end_frame(&self, superblocks: usize) {
         let rest = FRAME % superblocks.max(1) as u64;

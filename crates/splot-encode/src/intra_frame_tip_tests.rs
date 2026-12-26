@@ -10,7 +10,7 @@ use crate::frame::visible_planes;
 use crate::grain::apply_film_grain;
 use crate::preset::PresetParams;
 use splot_core::headers::FilmGrainModel;
-use splot_core::headers::frame::{FrameHeaderCore, TipFrameMode};
+use splot_core::headers::frame::{FrameHeaderCore, InterpolationFilter, TipFrameMode, TipGlobalMv};
 
 /// Preset 6 with `tip`.
 fn with_tip(tip: u8) -> &'static PresetParams {
