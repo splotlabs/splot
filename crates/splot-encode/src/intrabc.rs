@@ -14,13 +14,12 @@ use crate::encoder_syntax::{
 
 use crate::frame::by_depth;
 use crate::intra_frame::SourceResidualCoder;
-use crate::kernels::hash::{hash_col_4, hash_row_4};
+use crate::kernels::hash::{UNIFORM_8X8, hash_col_4, hash_col_8, hash_row_4, hash_row_8};
 use crate::kernels::{BlockDims, kernels};
 use crate::mode_decision::leaf_rect;
 use crate::padded_source::Source;
 use crate::rd::coeff_rate::RateSink;
 use crate::rd::{Bits, Lambda, RdCost};
-use crate::screen::uniform_factor_8x8;
 use crate::tile_writer::{LeafChoice, Result};
 use splot_decode::codec_shared::filters::wienerns_lr::intrabc_ref_mv_stack::IntrabcRefMvs;
 use splot_recon::ReconSample;
@@ -75,7 +74,7 @@ pub(crate) struct BvSearch {
     height: usize,
     sb: usize,
     hashes8: Vec<u32>,
-    uniform8: u32,
+    backend: Option<splot_core::simd::SimdBackend>,
     /// Previous position with the same 8x8 hash ([`build_prev`]), or `u32::MAX`.
     prev: Vec<u32>,
     columns4: usize,
@@ -107,30 +106,8 @@ impl BvSearch {
     ) -> Self {
         let columns = (width + 1).saturating_sub(SIDE);
         let rows = (height + 1).saturating_sub(SIDE);
-        let mut hashes8 = vec![0u32; columns * rows];
-        if !hashes8.is_empty() {
-            let mut row_hashes = vec![0u32; columns * SIDE];
-            let slot = |y: usize| {
-                let start = y % SIDE * columns;
-                start..start + columns
-            };
-            for y in 0..height {
-                let out = &mut row_hashes[slot(y)];
-                if let Some(row) = luma.get(y * stride..y * stride + width) {
-                    kernels().row_hashes(row, out);
-                } else {
-                    out.fill(0);
-                }
-                if y + 1 >= SIDE {
-                    let top = y + 1 - SIDE;
-                    let run = |j| &row_hashes[slot(top + j)];
-                    kernels().column_hashes(
-                        core::array::from_fn(run),
-                        &mut hashes8[top * columns..][..columns],
-                    );
-                }
-            }
-        }
+        let backend = crate::simd_backend();
+        let hashes8 = Self::exact_hashes::<_, SIDE>(backend, luma, stride, (width, height));
         let columns4 = (width + 1).saturating_sub(SMALL_SIDE);
         let rows4 = (height + 1).saturating_sub(SMALL_SIDE);
         let prev = build_prev(&hashes8, columns, sb);
@@ -141,7 +118,7 @@ impl BvSearch {
             height,
             sb,
             hashes8,
-            uniform8: uniform_factor_8x8(),
+            backend,
             prev,
             columns4,
             rows4,
@@ -228,36 +205,59 @@ impl BvSearch {
             .get_or_init(|| self.hashed_copies::<T, SMALL_SIDE, true>(luma, stride, shift))
     }
 
+    fn exact_hashes<T: ReconSample, const N: usize>(
+        backend: Option<splot_core::simd::SimdBackend>,
+        luma: &[T],
+        stride: usize,
+        (width, height): (usize, usize),
+    ) -> Vec<u32> {
+        let cols = (width + 1).saturating_sub(N);
+        let rows = (height + 1).saturating_sub(N);
+        let mut hashes = vec![0u32; cols * rows];
+        if hashes.is_empty() {
+            return hashes;
+        }
+        let mut ring = vec![0u32; cols * N];
+        let slot = |y: usize| {
+            let at = y % N * cols;
+            at..at + cols
+        };
+        crate::kernels::encode_simd!(backend, simd => {
+            for y in 0..height {
+                let out = &mut ring[slot(y)];
+                if let Some(row) = luma.get(y * stride..y * stride + width) {
+                    if N == SIDE {
+                        hash_row_8(simd, row, out);
+                    } else {
+                        hash_row_4(simd, row, out);
+                    }
+                } else {
+                    out.fill(0);
+                }
+                if y + 1 >= N {
+                    let top = y + 1 - N;
+                    let run = |j| &ring[slot(top + j)];
+                    let dst = &mut hashes[top * cols..][..cols];
+                    if N == SIDE {
+                        hash_col_8(simd, core::array::from_fn(run), dst);
+                    } else {
+                        hash_col_4(simd, core::array::from_fn(run), dst);
+                    }
+                }
+            }
+        });
+        hashes
+    }
+
     fn ensure_prev4<T: ReconSample>(&self, luma: &[T], stride: usize) -> &[u32] {
         self.prev4.get_or_init(|| {
-            let mut hashes4 = vec![0u32; self.columns4 * self.rows4];
-            if !hashes4.is_empty() {
-                let mut row_hashes4 = vec![0u32; self.columns4 * SMALL_SIDE];
-                let slot4 = |y: usize| {
-                    let start = y % SMALL_SIDE * self.columns4;
-                    start..start + self.columns4
-                };
-                crate::kernels::encode_simd!(simd => {
-                    for y in 0..self.height {
-                        let out = &mut row_hashes4[slot4(y)];
-                        if let Some(row) = luma.get(y * stride..y * stride + self.width) {
-                            hash_row_4(simd, row, out);
-                        } else {
-                            out.fill(0);
-                        }
-                        if y + 1 >= SMALL_SIDE {
-                            let top = y + 1 - SMALL_SIDE;
-                            let run = |j| &row_hashes4[slot4(top + j)];
-                            hash_col_4(
-                                simd,
-                                core::array::from_fn(run),
-                                &mut hashes4[top * self.columns4..][..self.columns4],
-                            );
-                        }
-                    }
-                });
-            }
-            build_prev(&hashes4, self.columns4, self.sb)
+            let hashes = Self::exact_hashes::<_, SMALL_SIDE>(
+                self.backend,
+                luma,
+                stride,
+                (self.width, self.height),
+            );
+            build_prev(&hashes, self.columns4, self.sb)
         })
     }
 
@@ -289,7 +289,7 @@ impl BvSearch {
         } else {
             self.hashes8
                 .get(ay * self.columns + ax)
-                .is_some_and(|&h| h == u32::from(sample).wrapping_mul(self.uniform8))
+                .is_some_and(|&h| h == u32::from(sample).wrapping_mul(UNIFORM_8X8))
         }
     }
 

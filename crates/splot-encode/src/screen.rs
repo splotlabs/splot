@@ -11,7 +11,9 @@ use splot_recon::{PlaneSize, PlaneSlice, ReconSample};
 
 use crate::frame::{SourceFrame, SourcePlanes};
 use crate::hme::Plane;
-use crate::kernels::hash::{hash_col_4, hash_row_4, uniform_factor_4x4};
+use crate::kernels::hash::{
+    UNIFORM_8X8, hash_col_4, hash_col_8, hash_row_4, hash_row_8, uniform_factor_4x4,
+};
 use crate::kernels::{BlockDims, kernels};
 use crate::preset::PresetParams;
 
@@ -77,15 +79,6 @@ fn hash_bucket(hash: u32) -> usize {
     ((hash.wrapping_mul(0x9E37_79B9) >> 18) as usize) & HASH_BUCKET_MASK
 }
 
-pub(crate) fn uniform_factor_8x8() -> u32 {
-    let ones = [1u16; 8];
-    let mut r = [0u32; 1];
-    kernels().row_hashes(&ones, &mut r);
-    let mut out = [0u32; 1];
-    kernels().column_hashes([&r; 8], &mut out);
-    out[0]
-}
-
 fn compute_hashes<T: ReconSample>(
     plane: PlaneSlice<'_, T>,
     side: usize,
@@ -126,14 +119,13 @@ fn compute_hashes<T: ReconSample>(
 }
 
 fn hashes_8x8<T: ReconSample>(plane: PlaneSlice<'_, T>, y_step: usize) -> DenseHashes {
-    let k = kernels();
-    compute_hashes(
+    crate::kernels::encode_simd!(simd => compute_hashes(
         plane,
         8,
         y_step,
-        |row, out| k.row_hashes(row, out),
-        |rows, out| k.column_hashes(core::array::from_fn(|i| rows[i]), out),
-    )
+        |row, out| hash_row_8(simd, row, out),
+        |rows, out| hash_col_8(simd, core::array::from_fn(|i| rows[i]), out),
+    ))
 }
 
 fn hashes_4x4<T: ReconSample>(plane: PlaneSlice<'_, T>) -> DenseHashes {
@@ -173,7 +165,7 @@ impl SourceHashTables {
                 BlockHashTable::build(plane, hashes, side, uniform_factor, scratch)
             };
             Self {
-                hash8: table(&hashes_8x8(plane, 1), 8, uniform_factor_8x8()),
+                hash8: table(&hashes_8x8(plane, 1), 8, UNIFORM_8X8),
                 hash4: build_4x4.then(|| table(&hashes_4x4(plane), 4, uniform_factor_4x4())),
             }
         })
