@@ -543,24 +543,19 @@ pub(crate) fn is_screen_content(frame: &SourceFrame) -> Option<bool> {
 /// [`is_screen_content`] of luma `samples` of `8 + scale` bits.
 fn looks_drawn<T: ReconSample>(samples: &[T], size: PlaneSize, scale: u32) -> Option<bool> {
     let (width, height) = (size.width(), size.height());
-    let mut block = [T::default(); BLOCK * BLOCK];
-    let (mut textured, mut drawn) = (0usize, 0usize);
-    for y in (0..height / BLOCK * BLOCK).step_by(BLOCK) {
-        for x in (0..width / BLOCK * BLOCK).step_by(BLOCK) {
-            for (dy, dst) in block.chunks_exact_mut(BLOCK).enumerate() {
-                let at = (y + dy) * width + x;
-                if let Some(src) = samples.get(at..at + BLOCK) {
-                    dst.copy_from_slice(src);
-                }
-            }
-            let (colours, range) = kernels().block_colours(&block, DRAWN_COLOURS);
-            if range > FLAT_RANGE_8BIT << scale {
-                textured += 1;
-                let far_apart = range >= DRAWN_RANGE_8BIT << scale;
-                drawn += usize::from(colours <= DRAWN_COLOURS && far_apart);
+    let (textured, drawn) = crate::kernels::encode_simd!(simd => {
+        let (mut textured, mut drawn) = (0usize, 0usize);
+        for y in (0..height / BLOCK * BLOCK).step_by(BLOCK) {
+            for x in (0..width / BLOCK * BLOCK).step_by(BLOCK) {
+                let (colours, range) = crate::kernels::screen_block(
+                    simd, &samples[y * width + x..], width, DRAWN_COLOURS, DRAWN_RANGE_8BIT << scale,
+                );
+                textured += usize::from(range > FLAT_RANGE_8BIT << scale);
+                drawn += usize::from(colours <= DRAWN_COLOURS);
             }
         }
-    }
+        (textured, drawn)
+    });
     let blocks = (width / BLOCK) * (height / BLOCK);
     let (screen, natural) = SCREEN_SHARES_64;
     if drawn > 0 && drawn * DRAWN_AREA >= blocks && drawn * 64 >= textured * screen {
