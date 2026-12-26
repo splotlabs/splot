@@ -125,7 +125,7 @@ pub(crate) fn emit_bridges_for_frame(
     target: FrameSize,
     protected_sef: u32,
 ) -> Result<Vec<u8>> {
-    if plan.frame_type != FrameType::Inter || plan.intra_only || plan.leading {
+    if plan.is_intra() || plan.leading {
         return Ok(Vec::new());
     }
 

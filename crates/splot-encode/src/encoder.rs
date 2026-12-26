@@ -590,7 +590,7 @@ impl Encoder {
     }
 
     /// Queues a frame for coding and analyses it in the lookahead; a scene cut
-    /// makes it a key frame. A frame of the input size is resized to the
+    /// makes it a key frame, or an intra-only frame near a key frame. A frame of the input size is resized to the
     /// [`Config::coded`] size first. The encoder keeps every queued frame until
     /// [`Self::receive_packet`] codes it.
     ///
@@ -650,7 +650,7 @@ impl Encoder {
     fn queue(&mut self, frame: Arc<SourceFrame>, original: Option<SourceFrame>) -> Result<()> {
         let display_index = self.planner.next_display() + self.pending.len() as u64;
         match self.lookahead.push(&frame, display_index) {
-            Some(Jump::Cut(cut)) => self.planner.force_key(cut),
+            Some(Jump::Cut(cut)) => self.planner.add_cut(cut),
             Some(Jump::Flash(flash)) => self.planner.add_flash(flash),
             None => {}
         }
@@ -806,16 +806,16 @@ impl Encoder {
         self.seq_display_base = next_display;
     }
 
-    /// Whether the sequence of the next frame, a closed-loop key frame, up to the
-    /// next key frame needs the other preset row.
+    /// Whether the next frame, the first one of a scene, and the frames after it
+    /// up to the next key frame need the other preset row.
     fn needs_other_row(&self) -> bool {
         let frames = self.planner.key_distance().min(self.row.lookahead_frames);
         self.shows_other_content(self.pending.iter().take(frames).map(Arc::as_ref))
     }
 
-    /// Codes the next frame, a closed-loop key frame, and the frames after it with
-    /// the other preset row, in a new coded video sequence unless it is the first
-    /// frame of its sequence.
+    /// Codes the next frame, the first one of a scene, and the frames after it
+    /// with the other preset row, in a new coded video sequence unless it is the
+    /// first frame of its sequence.
     fn change_row(&mut self) -> Result<()> {
         let to_screen = !self.lookahead.is_screen;
         let queued = core::mem::take(&mut self.pending);
@@ -899,7 +899,8 @@ impl Encoder {
             } else {
                 self.planner.set_window(self.row.lookahead_frames);
                 let key = self.planner.next_key() == self.planner.next_display();
-                let change_row = key && self.needs_other_row();
+                let scene = self.planner.starts_scene();
+                let change_row = scene && self.needs_other_row();
                 let ended = ended || change_row;
                 let full = key && self.row.sections.is_full();
                 let len = (!full && !change_row).then(|| self.planner.next_len(queued, ended));
@@ -968,7 +969,7 @@ impl Encoder {
                     }
                     break;
                 };
-                if self.row.overlap && !key {
+                if self.row.overlap && !scene {
                     self.extend_run(ended)?;
                 } else {
                     self.start_mini_gop(len)?;
@@ -1020,13 +1021,13 @@ impl Encoder {
         self.row.lookahead_frames.saturating_sub(held)
     }
 
-    /// Plans the next mini-GOP before the next key frame into
+    /// Plans the next mini-GOP before the next scene into
     /// [`Self::coding`], and more of them while the lookahead then has more
     /// frames left than the longest one. They code in one wave.
     fn extend_run(&mut self, ended: bool) -> Result<()> {
         loop {
             self.planner.set_window(self.lookahead_left());
-            if self.planner.next_key() == self.planner.next_display() {
+            if self.planner.starts_scene() {
                 return Ok(());
             }
             let Some(len) = self.planner.next_len(self.pending.len(), ended) else {
@@ -1066,10 +1067,8 @@ impl Encoder {
                 }
                 len = planner.len_off_flash(len);
             }
+            steps_count += usize::from(!planner.starts_scene());
             let added = planner.plan(len)?;
-            let is_key = added
-                .first()
-                .is_some_and(|s| matches!(s, GopStep::Code(f) if f.frame_type == FrameType::Key));
             plan.extend(added.into_iter().filter_map(|step| match step {
                 GopStep::Code(frame)
                     if frame.mlayer == splot_core::types::EmbeddedLayerId::BASE =>
@@ -1080,9 +1079,6 @@ impl Encoder {
             }));
             remaining -= len;
             planned += len;
-            if !is_key {
-                steps_count += 1;
-            }
         }
         let next = self.planner.next_display();
         let first = self.coding.as_ref().map_or(next, |run| run.first);
@@ -1152,21 +1148,24 @@ impl Encoder {
                 let is_screen = self.lookahead.is_screen;
                 let source = self.pending.get((frame.display_index - next) as usize);
                 let source = source.map(Arc::as_ref);
-                let (complexity, min_complexity) = source
-                    .filter(|_| is_screen && frame.frame_type == FrameType::Key)
-                    .map_or(
+                let (complexity, min_complexity) =
+                    source.filter(|_| is_screen && frame.is_intra()).map_or(
                         (model.complexity, model.min_complexity),
                         crate::screen::key_complexity,
                     );
                 FramePlanInfo {
                     frame_index: frame.frame_index,
                     display_index: frame.display_index,
-                    frame_type: frame.frame_type,
+                    frame_type: if frame.is_intra() {
+                        FrameType::Key
+                    } else {
+                        FrameType::Inter
+                    },
                     layer: frame.layer,
                     complexity,
                     min_complexity,
                     qindex_offset: if scaled { 0 } else { model.qindex_offset }
-                        - if frame.frame_type == FrameType::Key {
+                        - if frame.is_intra() {
                             self.row.key_boost
                         } else {
                             0
@@ -1657,9 +1656,8 @@ impl Encoder {
 
     /// The temporally filtered source of each `(plan, qp)` of a wave of the
     /// mini-GOP `frames`, whose first display index is `first`. The filter
-    /// reads the frames of the lookahead window before the next planned key
-    /// frame, so the output does not depend on how the caller interleaves
-    /// sends and receives, nor does a frame read across a scene cut.
+    /// reads the frames of the lookahead window, so the output does not depend
+    /// on how the caller interleaves sends and receives.
     fn temporal_filter(
         &self,
         planned: &[(GopFrame, u16)],
@@ -1667,8 +1665,7 @@ impl Encoder {
         first: u64,
     ) -> Vec<Option<SourceFrame>> {
         let (pending, last_coded) = (&self.pending, &self.last_coded);
-        let end = (first + self.row.lookahead_frames.max(frames.len()) as u64)
-            .min(self.planner.next_key());
+        let end = first + self.row.lookahead_frames.max(frames.len()) as u64;
         let sources = |display: u64| match display.checked_sub(first) {
             Some(index) if display < end => {
                 let index = usize::try_from(index).ok()?;

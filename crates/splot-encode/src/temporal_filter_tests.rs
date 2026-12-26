@@ -8,6 +8,7 @@ use splot_recon::{BitDepth, PixelFormat};
 
 use super::*;
 use crate::config::Config;
+use crate::rate_control::FrameType;
 
 /// A smooth texture panned right by `pan` luma samples per frame, with
 /// uniform noise of up to `amplitude` 8-bit steps from `seed` (more in V
@@ -73,6 +74,7 @@ fn plan(display: u64, frame_type: FrameType) -> GopFrame {
         switch: None,
         tlayer: splot_core::types::TemporalLayerId::BASE,
         mlayer: splot_core::types::EmbeddedLayerId::BASE,
+        scene: (0..u64::MAX).into(),
     }
 }
 

@@ -49,7 +49,6 @@ use crate::kernels::motion::Motion;
 use crate::kernels::temporal_filter::MAX_WEIGHT;
 use crate::kernels::{BlockDims, kernels};
 use crate::lookahead::{Lookahead, Sources};
-use crate::rate_control::FrameType;
 
 /// The side of a weight quadrant in luma samples.
 const QUAD: usize = 16;
@@ -104,7 +103,7 @@ pub(crate) fn filter_frame(
     subsampling: [u8; 2],
     pool: Option<&WorkerPool>,
 ) -> Option<SourceFrame> {
-    let key = plan.frame_type == FrameType::Key;
+    let key = plan.is_intra();
     let (frames, strength) = settings[usize::from(!key)];
     let hidden_base = !plan.show_frame && plan.layer == 0;
     if frames == 0 || strength == 0 || !(key || hidden_base) {
@@ -126,7 +125,8 @@ pub(crate) fn filter_frame(
                 0 => display.checked_add(distance),
                 _ => display.checked_sub(distance),
             };
-            match other.filter(|_| *open).and_then(neighbour) {
+            let other = other.filter(|other| *open && plan.scene.contains(other));
+            match other.and_then(neighbour) {
                 Some(found) => neighbours.push(found),
                 None => *open = false,
             }

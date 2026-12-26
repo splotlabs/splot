@@ -22,8 +22,6 @@ pub use metadata::{
 pub use table::PRESETS;
 
 #[cfg(test)]
-use crate::rate_control::FrameType;
-#[cfg(test)]
 use levels::{frames_high, frames_sd};
 pub(crate) use screen::SCREEN_PRESETS;
 
@@ -412,10 +410,10 @@ pub struct PresetParams {
     /// `0..=max_tlayer_id`. Single-picture streams refuse values above `0`
     /// (`seq_lcr_id` is inferred `0`, § 5.4.1). `0` in every row.
     pub layer_records: u8,
-    /// Explicit reference maps (§ 5.4.6, § 5.18.2), `0..=8`: `0` off; `1` the
-    /// sequence sets `explicit_ref_frame_map` and frames keep the default map;
-    /// `n` above `1` makes inter frames code their map with at most `n - 1`
-    /// references, the first of the default map.
+    /// Explicit reference maps (§ 5.18.2), `0..=8`: `n` above `1` makes inter
+    /// frames code their map with at most `n - 1` references, the first of the
+    /// default map. `0` and `1` keep the default map, except for the frames that
+    /// must not reference a held frame, such as one of another scene.
     pub explicit_refs: u8,
     /// Sequence tile info (§ 5.4.2), `0..=3`: `0` off; `1` the sequence codes
     /// the tile layout and frames reuse it (`allow_tile_info_change = 0`); `2`

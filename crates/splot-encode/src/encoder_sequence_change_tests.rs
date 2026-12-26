@@ -706,8 +706,8 @@ fn avm_decodes_sequence_change_segments() {
     }
 }
 
-/// A frame of the content `scene`: natural texture (`n`) or screen text (`s`)
-/// that pans, a title on black (`t`), or black.
+/// A frame of the content `scene`: one of three natural textures (`m`, `n`, `o`)
+/// or screen text (`s`) that pans, a title on black (`t`), or black.
 fn content_frame(cfg: &Config, scene: char, pts: u64) -> SourceFrame {
     let (width, height) = (cfg.width as usize, cfg.height as usize);
     let title = |x: usize, y: usize| (x / 8, y / 8) == (4, 4);
@@ -716,7 +716,10 @@ fn content_frame(cfg: &Config, scene: char, pts: u64) -> SourceFrame {
         let (x, y) = (i % width, i / width);
         let pan = x + 2 * pts as usize;
         match scene {
-            'n' => 60 + ((pan * 37 + y * 91 + pan * y * 13) % 97) as u16,
+            'm'..='o' => {
+                let step = scene as usize - 'a' as usize;
+                60 + ((pan * 37 + y * 91 + pan * y * step) % 97) as u16
+            }
             's' => text(pan, y),
             't' if title(x, y) => text(x, y),
             _ => 16,
@@ -816,6 +819,43 @@ fn a_key_frame_with_other_content_starts_a_sequence() {
                 assert!(stream(&cfg, 1) == packets, "{context}: {threads} threads");
             }
         }
+    }
+}
+
+/// Frames after a scene cut do not depend on the scene before it, also when the
+/// cut is too near a key frame to be one.
+#[test]
+fn a_scene_does_not_depend_on_the_one_before() {
+    for (preset, warp) in [(8, "0"), (10, "0"), (10, "2")] {
+        let stream = |before: char| {
+            let mut cfg = Config::new(64, 64);
+            cfg.preset = Preset::new(preset).unwrap();
+            cfg.rate_control = RateControlMode::ConstantQp { qp: 120 };
+            cfg.preset_overrides = vec![("warp".to_owned(), warp.to_owned())];
+            let mut encoder = Encoder::new(cfg.clone()).unwrap();
+            for pts in 0..40 {
+                let scene = match pts {
+                    17..23 => before,
+                    _ => 'm',
+                };
+                encoder.send_frame(content_frame(&cfg, scene, pts)).unwrap();
+            }
+            encoder.flush().unwrap();
+            let mut packets = Vec::new();
+            while let Some(packet) = encoder.receive_packet().unwrap() {
+                packets.push(packet);
+            }
+            packets
+        };
+        let [first, second] = ['n', 'o'].map(stream);
+        let keys = first.iter().filter(|p| p.frame_type == FrameType::Key);
+        assert!(keys.map(|packet| packet.pts).eq([0, 17]));
+        let after = |packets: &[Packet]| -> Vec<Vec<u8>> {
+            let packets = packets.iter().filter(|packet| packet.pts >= 23);
+            packets.map(|packet| packet.data.clone()).collect()
+        };
+        assert_eq!(after(&first).len(), 17);
+        assert!(after(&first) == after(&second), "preset {preset}");
     }
 }
 

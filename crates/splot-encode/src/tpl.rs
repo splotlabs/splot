@@ -152,7 +152,7 @@ impl DpbRefs {
 
     fn next_refs(&mut self, frame: &GopFrame) -> [Option<u64>; 4] {
         let display = frame.display_index;
-        if frame.frame_type == FrameType::Key && !frame.open_loop {
+        if frame.starts_scene() {
             self.slots = [None; 16];
             self.external_anchor = None;
             self.open_loop_key = None;
@@ -230,13 +230,9 @@ pub(crate) fn analyze(
         let display = frame.display_index;
         let refs: [Option<u64>; 4] = if options.dpb_multi_ref {
             let refs = dpb.next_refs(frame);
-            if frame.frame_type == FrameType::Key {
-                [None; 4]
-            } else {
-                refs
-            }
+            if frame.is_intra() { [None; 4] } else { refs }
         } else {
-            if frame.frame_type == FrameType::Key {
+            if frame.frame_type == FrameType::Key || frame.starts_scene() {
                 coded.clear();
             }
             let past = coded.iter().filter(|&&d| d < display).max().copied();
@@ -341,13 +337,12 @@ fn propagate(
             let importance_q8 = (((intra + gained) << 8) / intra.max(1)).max(1 << 8);
             let octaves_q8 = u64::from(log2_ratio(importance_q8));
             let decrease = ((octaves_q8 * QINDEX_PER_IMPORTANCE_OCTAVE + 128) >> 8) as i32;
-            let offset = if frame.frame_type == FrameType::Key {
+            let offset = if frame.is_intra() {
                 key_qindex_offset_for_base(decrease, options.base_q8)
             } else if options.pyramid_qp {
                 pyramid_qindex_offset(
                     decrease,
                     mini_gop_max_layer,
-                    frame.frame_type,
                     frame.layer,
                     frame.refresh_frame_flags != 0,
                 )
@@ -401,16 +396,7 @@ fn layer_qindex_offset(decrease: i32, layer: u8) -> i32 {
     -(decrease * percent / 100).min(max_dec) + i32::from(layer) * LAYER_QINDEX_OFFSET
 }
 
-fn pyramid_qindex_offset(
-    decrease: i32,
-    mini_gop_max_layer: u8,
-    frame_type: FrameType,
-    layer: u8,
-    is_ref: bool,
-) -> i32 {
-    if frame_type == FrameType::Key {
-        return key_qindex_offset(decrease);
-    }
+fn pyramid_qindex_offset(decrease: i32, mini_gop_max_layer: u8, layer: u8, is_ref: bool) -> i32 {
     let max_dec = match mini_gop_max_layer {
         0..=2 => 14,
         3 => 22,
@@ -953,15 +939,14 @@ mod tests {
 
     #[test]
     fn pyramid_qindex_offset_scales_with_mini_gop_depth() {
-        assert_eq!(pyramid_qindex_offset(25, 2, FrameType::Inter, 0, true), -14);
-        assert_eq!(pyramid_qindex_offset(25, 2, FrameType::Inter, 2, false), 4);
-        assert_eq!(pyramid_qindex_offset(25, 3, FrameType::Inter, 0, true), -22);
-        assert_eq!(pyramid_qindex_offset(25, 3, FrameType::Inter, 3, false), 5);
-        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Inter, 0, true), -32);
-        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Inter, 3, true), 1);
-        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Inter, 4, false), 6);
-        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Key, 0, true), -44);
-        assert_eq!(pyramid_qindex_offset(0, 3, FrameType::Inter, 0, true), 4);
+        assert_eq!(pyramid_qindex_offset(25, 2, 0, true), -14);
+        assert_eq!(pyramid_qindex_offset(25, 2, 2, false), 4);
+        assert_eq!(pyramid_qindex_offset(25, 3, 0, true), -22);
+        assert_eq!(pyramid_qindex_offset(25, 3, 3, false), 5);
+        assert_eq!(pyramid_qindex_offset(40, 4, 0, true), -32);
+        assert_eq!(pyramid_qindex_offset(40, 4, 3, true), 1);
+        assert_eq!(pyramid_qindex_offset(40, 4, 4, false), 6);
+        assert_eq!(pyramid_qindex_offset(0, 3, 0, true), 4);
     }
 
     #[test]
