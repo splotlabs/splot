@@ -11,6 +11,10 @@
 //! and luma template deviations. A § 7.21.7 synthesis on a flat frame
 //! measures those deviations.
 
+use fearless_simd::{
+    Simd, SimdBase as _, SimdCombine as _, SimdInt as _, SimdSplit as _, SimdWiden as _, u16x32,
+    u32x16,
+};
 use splot_core::headers::film_grain::{FilmGrainModel, FilmGrainScalingPoint};
 use splot_core::simd::SimdBackend;
 use splot_recon::{
@@ -275,6 +279,8 @@ pub(super) fn calibrate<T: ReconSample>(
             .find(|&shift| largest * f64::from(1u32 << shift) <= 127.0)
             .unwrap_or(6)
     };
+    let backend = backend()?;
+    let flat = flat_frame::<T>(backend, format, bit_depth)?;
     let grain_max = f64::from((128u32 << (bit_depth.bits() - 8)) - 1);
     let (mut taps, mut luma) = (fit.taps.clone(), fit.luma);
     let mut ratio = [0.0; 3];
@@ -282,8 +288,8 @@ pub(super) fn calibrate<T: ReconSample>(
         let shift = choose_shift(&taps, &luma, ratio);
         model.ar_coeff_shift_minus_6 = shift - 6;
         code_taps(model, (&taps, &luma), ratio, shift);
-        let planes = synthesize::<T>(model, format, bit_depth, true)?;
-        let template = template_deviations(&planes, bit_depth);
+        let planes = synthesize(backend, &flat, model, true)?;
+        let template = template_deviations(backend, &planes, bit_depth);
         if CLIP_SIGMAS * template.iter().fold(0.0f64, |a, &b| a.max(b)) * 256.0 > grain_max
             && model.grain_scale_shift < 3
         {
@@ -313,7 +319,7 @@ pub(super) fn calibrate<T: ReconSample>(
     let shift = choose_shift(&taps, &luma, ratio);
     model.ar_coeff_shift_minus_6 = shift - 6;
     code_taps(model, (&taps, &luma), ratio, shift);
-    let planes = synthesize::<T>(model, format, bit_depth, false)?;
+    let planes = synthesize(backend, &flat, model, false)?;
     Ok(measured_deviations(
         &planes,
         format,
@@ -360,9 +366,9 @@ fn code_taps(
 /// overlap and its block size when overlap is on, so the measured gain
 /// reflects overlap blending without changing non-overlapped calibration.
 fn synthesize<T: ReconSample>(
+    backend: SimdBackend,
+    flat: &DecodedFrame<T>,
     model: &FilmGrainModel,
-    format: PixelFormat,
-    bit_depth: BitDepth,
     for_template: bool,
 ) -> Result<[Vec<T>; 3]> {
     let point = vec![FilmGrainScalingPoint::new(128, CALIBRATION_SCALING)];
@@ -398,14 +404,9 @@ fn synthesize<T: ReconSample>(
             (*count, *points) = (1, point.clone());
         }
     }
-    let size = PlaneSize::new(CALIBRATION_SIZE, CALIBRATION_SIZE).map_err(coding("film grain"))?;
-    let rect =
-        PlaneRect::new(0, 0, CALIBRATION_SIZE, CALIBRATION_SIZE).map_err(coding("film grain"))?;
-    let info = DecodedFrameInfo::new(OutputIndex::new(0), bit_depth, format, size, rect)
-        .map_err(coding("film grain"))?;
-    let flat = flat_frame::<T>(info)?;
-    Ok(visible_planes(&apply_film_grain(
-        &flat,
+    Ok(visible_planes(&apply_with_backend(
+        backend,
+        flat,
         &flat_model,
         CALIBRATION_SEED,
     )?))
@@ -418,18 +419,37 @@ fn backend() -> Result<SimdBackend> {
 }
 
 /// `frame` with the § 7.21.7 grain of `model` from `grain_seed`.
+#[cfg(test)]
 pub(crate) fn apply_film_grain<T: ReconSample>(
     frame: &DecodedFrame<T>,
     model: &FilmGrainModel,
     grain_seed: u16,
 ) -> Result<DecodedFrame<T>> {
+    apply_with_backend(backend()?, frame, model, grain_seed)
+}
+
+fn apply_with_backend<T: ReconSample>(
+    backend: SimdBackend,
+    frame: &DecodedFrame<T>,
+    model: &FilmGrainModel,
+    grain_seed: u16,
+) -> Result<DecodedFrame<T>> {
     let spare = FramePlaneSamples::default();
-    apply_film_grain_into_with(backend()?, frame, model, grain_seed, spare)
+    apply_film_grain_into_with(backend, frame, model, grain_seed, spare)
         .map_err(coding("film grain"))
 }
 
-/// The flat mid-grey frame of `info`.
-fn flat_frame<T: ReconSample>(info: DecodedFrameInfo) -> Result<DecodedFrame<T>> {
+/// The flat mid-grey frame shared by the calibration passes.
+fn flat_frame<T: ReconSample>(
+    backend: SimdBackend,
+    format: PixelFormat,
+    bit_depth: BitDepth,
+) -> Result<DecodedFrame<T>> {
+    let size = PlaneSize::new(CALIBRATION_SIZE, CALIBRATION_SIZE).map_err(coding("film grain"))?;
+    let rect =
+        PlaneRect::new(0, 0, CALIBRATION_SIZE, CALIBRATION_SIZE).map_err(coding("film grain"))?;
+    let info = DecodedFrameInfo::new(OutputIndex::new(0), bit_depth, format, size, rect)
+        .map_err(coding("film grain"))?;
     let mid = T::try_from_u16(mid(info.bit_depth())).map_err(coding("film grain"))?;
     let plane = |size: PlaneSize| {
         let rect = PlaneRect::new(0, 0, size.width(), size.height())?;
@@ -449,7 +469,7 @@ fn flat_frame<T: ReconSample>(info: DecodedFrameInfo) -> Result<DecodedFrame<T>>
         None => (None, None),
     };
     let planes = FramePlanes::new(plane(luma).map_err(coding("film grain"))?, u, v);
-    DecodedFrame::try_new(backend()?, info, planes).map_err(coding("film grain"))
+    DecodedFrame::try_new(backend, info, planes).map_err(coding("film grain"))
 }
 
 /// The mid-grey sample of `bit_depth`.
@@ -499,21 +519,51 @@ fn grain_noise<T: ReconSample>(
 }
 
 /// The sample deviation per scaling unit of each plane of a calibration synthesis.
-fn template_deviations<T: ReconSample>(planes: &[Vec<T>; 3], bit_depth: BitDepth) -> [f64; 3] {
-    let scaling = f64::from(CALIBRATION_SCALING);
-    let mid = f64::from(mid(bit_depth));
+fn template_deviations<T: ReconSample>(
+    backend: SimdBackend,
+    planes: &[Vec<T>; 3],
+    bit_depth: BitDepth,
+) -> [f64; 3] {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(simd) = backend.avx512_token() {
+        return simd.vectorize(
+            #[inline(always)]
+            || deviations(simd, planes, mid(bit_depth)),
+        );
+    }
+    crate::kernels::encode_simd!(Some(backend), simd => deviations(simd, planes, mid(bit_depth)))
+}
+
+/// Calibration planes have 128 or 256 samples per side. Each 32-bit lane
+/// sums at most 4,096 squares of deviations up to 512 before folding.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn deviations<S: Simd, T: ReconSample>(simd: S, planes: &[Vec<T>; 3], mid: u16) -> [f64; 3] {
+    let grey = u16x32::splat(simd, mid);
+    let load = {
+        #[inline(always)]
+        |a: &[T; 16], b: &[T; 16]| {
+            let d = (T::lanes(simd, a).combine(T::lanes(simd, b)) - grey).cast_signed();
+            simd.pairwise_dot_product_i16x32(d, d).cast_unsigned()
+        }
+    };
     let mut template = [0.0; 3];
     for (deviation, samples) in template
         .iter_mut()
         .zip(planes)
         .filter(|(_, s)| !s.is_empty())
     {
-        let energy: f64 = samples
-            .iter()
-            .map(|s| f64::from(s.to_u16()) - mid)
-            .map(|deviation| deviation * deviation)
-            .sum();
-        *deviation = (energy / samples.len() as f64).sqrt() / scaling;
+        debug_assert!(samples.len().is_multiple_of(64));
+        let mut even = u32x16::splat(simd, 0);
+        let mut odd = even;
+        for [a, b, c, d] in samples.as_chunks::<16>().0.as_chunks::<4>().0 {
+            even += load(a, b);
+            odd += load(c, d);
+        }
+        let (lo, hi) = (even + odd).split();
+        let (a, b) = (lo + hi).widen();
+        let energy = (a + b).reduce_sum() as f64;
+        *deviation = (energy / samples.len() as f64).sqrt() / f64::from(CALIBRATION_SCALING);
     }
     template
 }
