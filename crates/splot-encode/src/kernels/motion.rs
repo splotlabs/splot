@@ -301,6 +301,22 @@ fn fill_sads<S: Simd, T: ReconSample>(
     }
 }
 
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(crate) fn nine_sads<S: Simd>(
+    simd: S,
+    source: (&[u8], usize),
+    reference: (&[u8], usize),
+) -> [u32; 9] {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(t) = simd.level().as_avx2() {
+        let mut out = [0; 9];
+        byte_offsets(t, source, reference, &mut out);
+        return out;
+    }
+    block_sads(simd, source, reference, [0, 1, 2, 3, 4, 5, 6, 7, 8])
+}
+
 #[inline]
 pub(super) fn sad8x8_row<T: ReconSample>(
     source: (&[T], usize),

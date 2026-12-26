@@ -24,8 +24,8 @@ use crate::config::Config;
 use crate::frame::SourceFrame;
 use crate::gop::{ChangeKind, GopFrame, SceneChange};
 use crate::hme::{self, FrameMotion, Plane, Pyramid};
-use crate::kernels::motion::{Motion, sad8x8};
-use crate::kernels::{encode_simd, intra_costs8x8, satd8x8, satd8x8_with};
+use crate::kernels::motion::{Motion, block_sads, nine_sads};
+use crate::kernels::{encode_simd, intra_costs8x8, satd8x8_with};
 use crate::preset::PresetParams;
 use crate::rate_control::FrameType;
 
@@ -346,34 +346,40 @@ impl Lookahead {
         if intra.is_empty() {
             return None;
         }
-        let mut best_sum = 0u64;
-        for row in 0..self.rows {
-            for col in 0..self.cols {
-                let intra_cost = intra[row * self.cols + col];
-                if intra_cost == 0 {
-                    continue;
+        encode_simd!(simd => {
+            let mut best_sum = 0u64;
+            let (ss, rs) = (cur_p.stride, ref_p.stride);
+            for row in 0..self.rows {
+                for col in 0..self.cols {
+                    let intra_cost = intra[row * self.cols + col];
+                    if intra_cost == 0 {
+                        continue;
+                    }
+                    let (x, y) = ((col * BLOCK) as i32, (row * BLOCK) as i32);
+                    let src = (cur_p.block(x, y, BLOCK, BLOCK)?, ss);
+                    let window = ref_p.block(x - 4, y - 4, BLOCK + 8, BLOCK + 8)?;
+                    let centre = &window[4 * rs + 4..];
+                    if block_sads(simd, src, (centre, rs), [0]) == [0] {
+                        continue;
+                    }
+                    let mut best = (u32::MAX, 0);
+                    for dy in [0, 2, 4, 6, 8] {
+                        let top = dy * rs;
+                        let sads = nine_sads(simd, src, (&window[top..], rs));
+                        for (dx, sad) in sads.into_iter().enumerate() {
+                            if sad < best.0 {
+                                best = (sad, top + dx);
+                            }
+                        }
+                    }
+                    if best.0 != 0 {
+                        let inter = satd8x8_with(simd, src, (&window[best.1..], rs));
+                        best_sum += u64::from(intra_cost).min(inter);
+                    }
                 }
-                let (x, y) = ((col * BLOCK) as i32, (row * BLOCK) as i32);
-                let src = cur_p.block(x, y, BLOCK, BLOCK)?;
-                let window = ref_p.block(x - 4, y - 4, BLOCK + 8, BLOCK + 8)?;
-                let (ss, rs) = (cur_p.stride, ref_p.stride);
-                let centre = &window[4 * rs + 4..];
-                if (0..BLOCK).all(|r| src[r * ss..][..BLOCK] == centre[r * rs..][..BLOCK]) {
-                    continue;
-                }
-                let offsets = [0, 1, 2, 3, 4, 5, 6, 7, 8];
-                let (_, best) = [0, 2, 4, 6, 8]
-                    .into_iter()
-                    .flat_map(|dy| {
-                        let sads = sad8x8((src, ss), (&window[dy * rs..], rs), offsets);
-                        sads.into_iter().zip(offsets.map(|dx| dy * rs + dx))
-                    })
-                    .min()?;
-                let inter = satd8x8((src, ss), (&window[best..], rs));
-                best_sum += u64::from(intra_cost).min(inter);
             }
-        }
-        Some(best_sum)
+            Some(best_sum)
+        })
     }
 
     /// Drops the frames before the last planned frame, which `next` follows,

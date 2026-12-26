@@ -1422,7 +1422,7 @@ fn satd8x8_pairs<S: Simd, T: ReconSample>(
 
 /// SATD of an 8x8 block.
 #[inline]
-pub(crate) fn satd8x8<T: ReconSample>(src: (&[T], usize), pred: (&[T], usize)) -> u64 {
+pub(super) fn satd8x8<T: ReconSample>(src: (&[T], usize), pred: (&[T], usize)) -> u64 {
     super::encode_simd!(simd => satd8x8_with(simd, src, pred))
 }
 
