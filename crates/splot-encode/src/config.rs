@@ -74,11 +74,11 @@ pub struct ResolvedConfig {
     pub coded_height: u32,
     /// The resolution class of the coded frame.
     pub resolution: ResolutionClass,
-    /// The preset row of a sequence with natural content.
+    /// The preset row of the stream; with [`ContentClass::Auto`], of a sequence
+    /// with natural content.
     pub normal: ResolvedPreset,
-    /// The preset row of a sequence that starts with screen content.
-    ///
-    /// This field is empty when screen detection is off.
+    /// The preset row of a sequence that starts with screen content, with
+    /// [`ContentClass::Auto`] only.
     pub screen: Option<ResolvedPreset>,
 }
 
@@ -277,6 +277,19 @@ impl TileLayout {
     }
 }
 
+/// The content that the preset row fits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ContentClass {
+    /// The encoder looks at the source and decides at each key frame and scene
+    /// cut. A scene with other content starts a sequence with a key frame.
+    #[default]
+    Auto,
+    /// Screen content: text, user interfaces and other drawn pictures.
+    Screen,
+    /// Camera content and animation.
+    Natural,
+}
+
 /// The encoder configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -333,8 +346,24 @@ pub struct Config {
     /// The in-loop filters stop at tile edges: the sequence codes
     /// `disable_loopfilters_across_tiles = 1` (§ 5.4.10). Off by default.
     pub disable_loopfilters_across_tiles: bool,
-    /// Distance between key frames, in frames.
+    /// The most frames from one key frame to the next.
     pub keyint: NonZeroU32,
+    /// The fewest frames from a key frame to a key frame at a scene cut, up to
+    /// [`Self::keyint`]. `None`, the default, is 16, 1 with temporal layers, and 1
+    /// where [`Self::content_class`] changes the row. The first frame of a scene
+    /// that starts earlier is an intra-only frame, where no decoder can start;
+    /// with temporal layers it is an inter frame.
+    /// Needs [`Self::scene_cut`]. [`SourceFrame::with_key_frame`] always starts
+    /// a key frame.
+    pub min_keyint: Option<NonZeroU32>,
+    /// A scene cut starts a key frame. On by default. When off, there is a key
+    /// frame every [`Self::keyint`] frames and at each
+    /// [`SourceFrame::with_key_frame`], and no other: a scene cut is like one that
+    /// is too early for [`Self::min_keyint`].
+    pub scene_cut: bool,
+    /// The content that the preset row fits. The row never depends on the
+    /// source with a value other than [`ContentClass::Auto`].
+    pub content_class: ContentClass,
     /// Fixed-ratio resize: every frame is coded at `8 / denominator` of the
     /// input size per axis, `9..=16`; `None` codes the input size. AV2 has no
     /// superres, so the stream decodes to the coded size.
@@ -532,6 +561,9 @@ impl Config {
             tile_groups: NonZeroU32::MIN,
             disable_loopfilters_across_tiles: false,
             keyint: Self::DEFAULT_KEYINT,
+            min_keyint: None,
+            scene_cut: true,
+            content_class: ContentClass::Auto,
             resize_denominator: None,
             resize_schedule: Vec::new(),
             bridge_frames: false,
@@ -574,7 +606,8 @@ impl Config {
     /// [`Error::BruWith`], [`Error::PaddingWithoutCbr`],
     /// [`Error::InvalidDenoiseNoiseLevel`],
     /// [`Error::FilmGrainOptionWithoutFilmGrain`],
-    /// [`Error::KeyintWithTemporalLayers`] or
+    /// [`Error::KeyintWithTemporalLayers`],
+    /// [`Error::MinKeyintAboveKeyint`], [`Error::MinKeyintWithoutSceneCut`] or
     /// [`Error::Preset`].
     pub fn validate(&self) -> Result<()> {
         self.validated_presets(|_, _| {}).map(|_| ())
@@ -611,13 +644,35 @@ impl Config {
                 what: what.to_owned(),
             });
         }
-        let normal = self.apply_preset(self.preset.params(), false, record)?;
-        let screen = if normal.screen_detect {
+        let is_screen = self.content_class == ContentClass::Screen;
+        let base = if is_screen {
+            self.preset.screen_params()
+        } else {
+            self.preset.params()
+        };
+        let normal = self.apply_preset(base, is_screen, record)?;
+        let screen = if self.content_class == ContentClass::Auto {
             self.apply_preset(self.preset.screen_params(), true, |_, _| {})?
         } else {
             normal
         };
         let rows = [normal, screen];
+        if let Some(min_keyint) = self.min_keyint {
+            if self.single_picture {
+                return Err(Error::SinglePictureWith {
+                    what: "min_keyint".to_owned(),
+                });
+            }
+            if !self.scene_cut {
+                return Err(Error::MinKeyintWithoutSceneCut);
+            }
+            if min_keyint > self.keyint {
+                return Err(Error::MinKeyintAboveKeyint {
+                    min_keyint: min_keyint.get(),
+                    keyint: self.keyint.get(),
+                });
+            }
+        }
         if self.single_picture && rows.iter().any(|row| row.cdef_on_skip_mode != 0) {
             return Err(Error::SinglePictureWith {
                 what: "cdef_on_skip_mode (CdefOnSkipTxfm is inferred adaptive, § 5.4.10)"
@@ -1066,9 +1121,9 @@ impl Config {
     /// pass of its own.
     ///
     /// # Errors
-    /// Returns [`Error::Preset`] when the preset overrides do not apply.
+    /// Returns the error of [`Self::validate`].
     pub fn first_pass_config(&self) -> Result<Self> {
-        let params = self.override_preset(self.preset.params())?;
+        let [params, _] = self.validated_presets(|_, _| {})?;
         let mut first = self.clone();
         first.resize_denominator = Some(16);
         first.resize_schedule.clear();
@@ -1099,6 +1154,7 @@ impl Config {
     /// [`Self::FAST_DECODE`] (when [`Self::fast_decode`]), then
     /// [`Self::preset_overrides`] applied, checked by
     /// [`PresetParams::validate`].
+    #[cfg(test)]
     pub(crate) fn override_preset(&self, row: &PresetParams) -> Result<PresetParams> {
         self.apply_preset(row, false, |_, _| {})
     }
@@ -1153,24 +1209,26 @@ impl Config {
         let resized = self.resized();
         let coded = resized.as_ref().unwrap_or(self);
         check_frame_setup(coded, &normal)?;
-        if normal.screen_detect {
+        let detects = self.content_class == ContentClass::Auto;
+        if detects {
             check_frame_setup(coded, &screen)?;
         }
         let base = self.preset.params();
+        let screen_base = Some(self.preset.screen_params());
         Ok(ResolvedConfig {
             coded_width: coded.width,
             coded_height: coded.height,
             resolution: ResolutionClass::of(coded.width, coded.height),
-            screen: normal.screen_detect.then(|| ResolvedPreset {
+            screen: detects.then(|| ResolvedPreset {
                 params: screen,
                 base,
-                screen_base: Some(self.preset.screen_params()),
+                screen_base,
                 overrides: overrides.clone(),
             }),
             normal: ResolvedPreset {
                 params: normal,
                 base,
-                screen_base: None,
+                screen_base: screen_base.filter(|_| self.content_class == ContentClass::Screen),
                 overrides,
             },
         })

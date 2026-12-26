@@ -106,7 +106,7 @@ fn config(width: u32, height: u32, bit_depth: BitDepth, preset: u8, qp: u16) -> 
 
 #[test]
 fn effective_rows_match_the_frame_coder() -> Result<()> {
-    use crate::{PresetOrigin, ThreadCount, Tune};
+    use crate::{ContentClass, PresetOrigin, ThreadCount, Tune};
 
     for (depth, speed, tune) in [
         (BitDepth::Eight, 6, Tune::Vq),
@@ -169,9 +169,7 @@ fn effective_rows_match_the_frame_coder() -> Result<()> {
         config.resize_denominator = None;
         config.rate_control = RateControlMode::ConstantQp { qp: 0 };
         config.preset_overrides.push(("tcq".into(), "0".into()));
-        config
-            .preset_overrides
-            .push(("screen_detect".into(), "0".into()));
+        config.content_class = ContentClass::Natural;
         let lossless = config.resolve()?;
         assert_eq!(
             lossless.normal.params,

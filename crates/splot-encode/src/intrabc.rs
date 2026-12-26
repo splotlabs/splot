@@ -1734,7 +1734,8 @@ mod tests {
         config.preset = Preset::new(6).unwrap();
         config.threads = threads.into();
         config.rate_control = RateControlMode::ConstantQp { qp: 80 };
-        let spec = "screen_detect=0,palette=1,intrabc=1,intrabc_local=1,intrabc_drl=2,intrabc_small=1,intrabc_morph=1,intrabc_subpel=1,bawp=1";
+        config.content_class = crate::ContentClass::Natural;
+        let spec = "palette=1,intrabc=1,intrabc_local=1,intrabc_drl=2,intrabc_small=1,intrabc_morph=1,intrabc_subpel=1,bawp=1";
         config.preset_overrides = spec
             .split(',')
             .filter_map(|kv| kv.split_once('='))

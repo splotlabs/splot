@@ -738,9 +738,6 @@ mod tests {
         let seq = encoded_sequence(text.clone(), lossy, &[("fsc", "0"), ("intrabc_drl", "0")]);
         assert!(!seq.transform_quant_entropy.enable_fsc);
         assert_eq!(seq.inter.seq_max_bvp_drl_bits_minus_1, 0);
-        let seq = encoded_sequence(text.clone(), lossy, &[("screen_detect", "0")]);
-        assert!(!seq.transform_quant_entropy.enable_fsc);
-        assert_eq!(seq.inter.seq_max_bvp_drl_bits_minus_1, 0);
         let seq = encoded_sequence(text, lossless, &[]);
         assert!(seq.transform_quant_entropy.enable_fsc);
         assert_eq!(seq.inter.seq_max_bvp_drl_bits_minus_1, 2);

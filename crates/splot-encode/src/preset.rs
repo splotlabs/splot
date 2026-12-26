@@ -673,11 +673,6 @@ pub struct PresetParams {
     /// `lossless_inter_tx` gives it the 4x4 type choice and the
     /// `lossless_tx_size` trial (§ 5.20.6.1, § 5.20.8.2). Off in `PRESETS`, on in `SCREEN_PRESETS`.
     pub lossless_intrabc: bool,
-    /// Each closed-loop key frame that shows other content than its sequence
-    /// starts a new one, with the screen-content row of the preset (screen
-    /// IntraBC, FSC, palette, integer MV, lossless tools) or with the row for
-    /// natural content.
-    pub screen_detect: bool,
     /// Compare the best intra luma mode with `DC_PRED` palettes of 2 to 8
     /// frequent luma values. Only `SCREEN_PRESETS` enables palette trials by
     /// default. With `integer_mv` on, `allow_screen_content_tools` stays set

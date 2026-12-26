@@ -381,6 +381,43 @@ fn scene_cuts_start_key_frames_or_intra_only_frames() {
         );
         assert_eq!(shown(|frame| frame.intra_only), intra_only, "{cuts}");
     }
+    let options = [
+        (None, 0, &[0, 20, 60][..], &[3, 25][..]),
+        (Some(3), 0, &[0, 3, 20, 25, 65], &[]),
+        (Some(21), 0, &[0, 25, 65], &[3, 20]),
+        (Some(40), 0, &[0, 40], &[3, 20, 25]),
+        (None, 1, &[0, 3, 20, 25, 65], &[]),
+        (Some(40), 1, &[0, 40], &[]),
+    ];
+    for (min_keyint, layers, keys, intra_only) in options {
+        let mut planner = planner
+            .clone()
+            .with_max_tlayer_id(layers)
+            .with_min_keyint(min_keyint.and_then(NonZeroU32::new));
+        for change in cuts(&[3, 20, 25]) {
+            planner.add_scene_change(change);
+        }
+        let mut found = (Vec::new(), Vec::new());
+        while planner.next_display() < 70 {
+            planner.set_window(16);
+            let len = planner.next_len(100, false).unwrap();
+            for step in planner.plan(len).unwrap() {
+                match step {
+                    GopStep::Code(frame) if frame.frame_type == FrameType::Key => {
+                        found.0.push(frame.display_index);
+                    }
+                    GopStep::Code(frame) if frame.intra_only => found.1.push(frame.display_index),
+                    _ => {}
+                }
+            }
+        }
+        let context = format!("{min_keyint:?} {layers}");
+        assert_eq!(
+            (&found.0[..], &found.1[..]),
+            (keys, intra_only),
+            "{context}"
+        );
+    }
     let mut planner = planner;
     planner.request_key(3);
     assert_eq!(planner.key_distance(), 3);

@@ -5,7 +5,7 @@ use proptest::prelude::*;
 
 use super::LeafRefine::Off;
 use super::*;
-use crate::{Config, Encoder, SourceFrame};
+use crate::{Config, ContentClass, Encoder, SourceFrame};
 
 /// `fast` is at most `slow` in every context.
 fn at_most<T: PartialOrd + Copy>(fast: &Levels<T>, slow: &Levels<T>) -> bool {
@@ -143,7 +143,6 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(fast.palette <= slow.palette);
         assert!(fast.intrabc <= slow.intrabc);
         assert!(fast.integer_mv <= slow.integer_mv);
-        assert!(fast.screen_detect <= slow.screen_detect);
         assert!(fast.cfl_filter <= slow.cfl_filter);
         assert!(fast.cfl_zero_alpha <= slow.cfl_zero_alpha);
         assert!(fast.dip <= slow.dip);
@@ -478,7 +477,7 @@ fn screen_rows_up_to_p9_keep_the_full_search() {
 }
 
 #[test]
-fn disabling_intrabc_local_respects_screen_detect_and_explicit_inter_override() {
+fn disabling_intrabc_local_respects_the_content_class_and_explicit_inter_override() {
     let config_with = |overrides: &[(&str, &str)]| {
         let mut config = Config::new(64, 32);
         config.preset_overrides = overrides
@@ -488,8 +487,9 @@ fn disabling_intrabc_local_respects_screen_detect_and_explicit_inter_override() 
         config
     };
 
-    let disabled_screen = config_with(&[("screen_detect", "0"), ("intrabc_local", "0")]);
-    let resolved = disabled_screen.resolve().unwrap();
+    let mut natural = config_with(&[("intrabc_local", "0")]);
+    natural.content_class = ContentClass::Natural;
+    let resolved = natural.resolve().unwrap();
     assert!(!resolved.normal.params.intrabc_local);
     assert!(resolved.screen.is_none());
 
