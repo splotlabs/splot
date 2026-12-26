@@ -21,8 +21,9 @@ pub struct Progress(Arc<AtomicU64>);
 impl Progress {
     /// Frames coded so far, in coding order. Each frame being coded counts by
     /// the fraction of its superblocks searched, so the value rises while
-    /// [`Encoder::receive_packet`](crate::Encoder::receive_packet) runs; the
-    /// frames of a wave are coded together and all add to it. The lookahead
+    /// [`Encoder::receive_packet`](crate::Encoder::receive_packet) runs, and
+    /// after it while frames code in the background; frames that are coded
+    /// together all add to it. The lookahead
     /// and the loop filters of a frame do not move it. It is a whole
     /// number whenever no frame is being coded, and steps back by the frames
     /// that rate control or a section codes again.
@@ -35,6 +36,12 @@ impl Progress {
     pub(crate) fn superblock(&self, superblocks: usize) {
         self.0
             .fetch_add(FRAME / superblocks.max(1) as u64, Ordering::Relaxed);
+    }
+
+    /// Counts what [`Self::superblock`] left of a searched frame of `superblocks`.
+    pub(crate) fn end_frame(&self, superblocks: usize) {
+        let rest = FRAME % superblocks.max(1) as u64;
+        self.0.fetch_add(rest, Ordering::Relaxed);
     }
 
     /// Sets the count to `frames` whole frames, once no frame is being coded.

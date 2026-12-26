@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! [`Config::sections`] through the public API: it never changes the packets.
+//! Frames that code in the background, with [`Config::sections`] and without,
+//! through the public API: they never change the packets.
 
 #![expect(clippy::unwrap_used, reason = "fails the test")]
 
@@ -33,7 +34,7 @@ fn config(preset: u8, overrides: &[(&str, &str)]) -> Config {
     config.preset = Preset::new(preset).unwrap();
     config.rate_control = RateControlMode::ConstantQp { qp: 60 };
     config.keyint = NonZeroU32::new(8).unwrap();
-    config.threads = ThreadCount::from(3);
+    config.threads = ThreadCount::from(1);
     config.preset_overrides = overrides
         .iter()
         .map(|&(name, value)| (name.to_owned(), value.to_owned()))
@@ -114,16 +115,27 @@ type Case<'a> = (
     &'a dyn Fn(&mut Config),
 );
 
+/// Runs `check` with one thread as the baseline and then with background work.
+fn with_background(config: &mut Config, check: impl Fn(&Config, &str)) {
+    for (threads, sections) in [(3, 1), (3, 2), (3, 9)] {
+        config.threads = ThreadCount::from(threads);
+        config.sections = NonZeroU32::new(sections).unwrap();
+        check(config, &format!("{threads} threads, {sections} sections"));
+    }
+}
+
 #[test]
-fn sections_do_not_change_the_packets() {
+fn background_frames_do_not_change_the_packets() {
     let crf = |config: &mut Config| config.rate_control = RateControlMode::Crf { crf: 40 };
     let bitrate = |config: &mut Config| {
         config.rate_control = RateControlMode::Vbr { bitrate_kbps: 300 };
     };
     let grain = |config: &mut Config| config.film_grain = true;
     let same = |_: &mut Config| ();
-    let cases: [Case<'_>; 8] = [
+    let long = |config: &mut Config| config.keyint = Config::DEFAULT_KEYINT;
+    let cases: [Case<'_>; 9] = [
         ("overlapping mini-GOPs", 10, &[], &same),
+        ("many mini-GOPs", 8, &[("mini_gop_size", "4")], &long),
         ("crf", 8, &[], &crf),
         ("a gate that refuses waves", 8, &[("warp", "2")], &same),
         ("repeats", 10, &[("sef_repeat", "true")], &same),
@@ -137,39 +149,38 @@ fn sections_do_not_change_the_packets() {
         change(&mut config);
         let expected = encode(&config, None);
         assert_eq!(expected.0.len() as u64, FRAMES, "{name}");
-        for sections in [2, 9] {
-            config.sections = NonZeroU32::new(sections).unwrap();
-            assert!(
-                encode(&config, None) == expected,
-                "{name}: {sections} sections"
-            );
-        }
+        with_background(&mut config, |config, context| {
+            assert!(encode(config, None) == expected, "{name}: {context}");
+        });
     }
 }
 
-/// The capture starts while frames wait in sections.
+/// The capture starts while frames wait in sections or code.
 #[test]
 fn a_decision_trace_continues_in_order() {
     let mut config = config(8, &SHORT);
     let expected = encode(&config, Some(13));
     let trace = expected.2.as_ref().unwrap();
     assert!(!trace.events.is_empty() && trace.dropped_events == 0);
-    config.sections = NonZeroU32::new(4).unwrap();
-    assert!(encode(&config, Some(13)) == expected, "4 sections");
+    with_background(&mut config, |config, context| {
+        assert!(encode(config, Some(13)) == expected, "{context}");
+    });
 }
 
-/// A drop stops the threads that code a wave as a cancel does, but it does not
+/// A drop stops the threads that code a frame as a cancel does, but it does not
 /// cancel the token of the caller.
 #[test]
-fn a_cancelled_or_dropped_encoder_stops_its_sections() {
-    for cancelled in [true, false] {
+fn a_cancelled_or_dropped_encoder_stops_its_threads() {
+    for (cancelled, sections) in [(true, 9), (false, 9), (true, 1), (false, 1)] {
         let mut config = config(0, &SHORT);
-        config.sections = NonZeroU32::new(9).unwrap();
+        config.threads = ThreadCount::from(3);
+        config.sections = NonZeroU32::new(sections).unwrap();
         let mut encoder = Encoder::new(config.clone()).unwrap();
         let cancel: CancelToken = encoder.cancel_token();
-        for index in 0..FRAMES {
+        for index in 0..if sections == 1 { 4 } else { FRAMES } {
             encoder.send_frame(source(&config, index)).unwrap();
-            assert!(encoder.receive_packet().unwrap().is_none());
+            let packet = encoder.receive_packet().unwrap();
+            assert_eq!(packet.is_some(), sections == 1 && index == 3);
         }
         if cancelled {
             cancel.cancel();

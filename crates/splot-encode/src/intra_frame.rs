@@ -125,7 +125,7 @@ pub(crate) struct IntraFrameCoder {
     /// Film grain estimation, slot table, and prepared per-wave decisions.
     grain: grain::GrainSession,
     /// Active § 5.13 user-defined quantizer matrices (`quant_matrices == 4`).
-    user_qm: Option<user_qm::UserQmConfig>,
+    user_qm: Option<Arc<user_qm::UserQmConfig>>,
     /// What the committed frames leave besides their references.
     pub(crate) past: PastFrames,
     /// Source frame and base qindex cached for reference slot 0 when BRU is on.
@@ -351,7 +351,7 @@ impl IntraFrameCoder {
             window: PlannedWindow::default(),
             shown_existing: 0,
             grain: grain::GrainSession::new(config),
-            user_qm,
+            user_qm: user_qm.map(Arc::new),
             past: PastFrames::default(),
             slot0_source: None,
             cancel: crate::cancel::CancelToken::default(),
@@ -386,25 +386,18 @@ impl FrameCoder for IntraFrameCoder {
         };
         let code = |index: usize| -> Result<()> {
             let (source, plan, qp) = &wave[index];
-            let before: Vec<&CodedFrame> = waits[index]
+            let before: Vec<_> = waits[index]
                 .iter()
-                .map(|&frame| coded[frame].get().ok_or_else(missing))
-                .collect::<Result<_>>()?;
+                .map(|&frame| coded[frame].get()?.settled.as_deref())
+                .collect::<Option<_>>()
+                .ok_or_else(missing)?;
             let after = (!before.is_empty())
                 .then(|| self.state.after(before.into_iter()))
                 .transpose()?;
             let state = after.as_ref().unwrap_or(&self.state);
-            let quant = self.superblock_quant(plan, source, *qp);
-            let mut frame = self.code_frame(state, source, plan, *qp, &quant)?;
-            if (plan.show_frame || plan.implicit_output)
-                && let Some(hash) = self.frame_metadata.0.decoded_frame_hash
-            {
-                let layers = (self.xlayer, plan.mlayer, plan.tlayer);
-                let obu = by_depth!(&frame.recon, recon => hash.obu(recon, &self.sequence, layers));
-                frame.temporal_unit.extend(obu?);
-            }
+            let mut frame = self.code_planned(state, source, plan, *qp)?;
             if waits.iter().any(|before| before.contains(&index)) {
-                frame.settled = Some(state.settle(&mut frame)?);
+                frame.settled = Some(Arc::new(state.settle(&mut frame)?));
             }
             let _ = coded[index].set(frame);
             Ok(())
@@ -674,25 +667,9 @@ fn sequence_state(params: &EncoderStreamParams) -> Result<(SequenceHeader, Encod
     Ok((sequence, references))
 }
 
-impl IntraFrameCoder {
-    /// A coder for the frames from the closed-loop key frame `key` on, which
-    /// read no frame before it. `self` goes on as if it had coded `key` too.
-    #[cold]
-    pub(crate) fn start_section(&mut self, config: &Config, key: &GopFrame) -> Result<Self> {
-        let tools = self.params.tools;
-        let pool = self.pool.clone();
-        let mut coder = Self::from_preset(config, &self.preset, pool, tools.seq_header_id)?;
-        coder.set_tools(tools)?;
-        coder.cancel = self.cancel.clone();
-        coder.progress = self.progress.clone();
-        self.past.frames = key.frame_index;
-        coder.past = self.past.clone();
-        self.past.random_access = key.frame_index;
-        self.past.key_frames = self.past.key_frames.wrapping_add(1);
-        self.past.presentation.key(key.display_index);
-        Ok(coder)
-    }
+mod fork;
 
+impl IntraFrameCoder {
     /// Whether the coded blocks of a frame decide on the tools of later ones.
     pub(crate) const fn gates_warp(&self) -> bool {
         self.preset.warp > 1
@@ -846,7 +823,7 @@ impl IntraFrameCoder {
         tools.0.disable_cross_frame_cdf_init = self.preset.primary_default_cdfs;
         tools.0.choose_primary_ref_frame = self.preset.primary_ref_choose;
         tools.0.allow_bawp = !self.window.steady_frames.contains(&plan.display_index);
-        let user_qm = self.user_qm.as_ref();
+        let user_qm = self.user_qm.as_deref();
         let frame_qm = user_qm::frame_qm_level(user_qm, &self.preset, qindex, self.bit_depth);
         tools.0.qm_level = frame_qm;
         if qindex == 0 {
