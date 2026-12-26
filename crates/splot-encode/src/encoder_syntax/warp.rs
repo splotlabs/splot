@@ -107,23 +107,6 @@ impl IntraTileSyntax {
         Ok((motion, placed.map_err(rule("warp motion"))?))
     }
 
-    /// Prices into `symbols` the mode syntax, the difference and the warp tail
-    /// of `motion`, a [`Self::warp_trial`] at `leaf`, and puts the CDFs back.
-    ///
-    /// # Errors
-    /// Returns [`EncoderSyntaxError`] for modes `leaf` cannot code.
-    pub(crate) fn price_warp(
-        &mut self,
-        leaf: &LeafBlock,
-        motion: EncoderWarpMotion,
-        symbols: &mut impl SymbolSink,
-    ) -> Result<()> {
-        let mark = self.journal.mark();
-        let priced = self.put_warp(leaf, motion, symbols);
-        self.journal.rollback(&mut self.cdfs, mark)?;
-        priced
-    }
-
     /// The luma SATD of the decoder's prediction of `warp`, a
     /// [`Self::warp_trial`] at `leaf`. The prediction overwrites the leaf's
     /// luma samples and drops the planned leaf.
@@ -148,8 +131,12 @@ impl IntraTileSyntax {
         self.samples.luma_satd(rect)
     }
 
-    /// Sends every symbol `warp` codes at `leaf` to `symbols`.
-    fn put_warp(
+    /// Prices into `symbols` every symbol that `warp`, a [`Self::warp_trial`],
+    /// codes at `leaf`, and puts the CDFs back.
+    ///
+    /// # Errors
+    /// Returns [`EncoderSyntaxError`] for modes `leaf` cannot code.
+    pub(crate) fn price_warp(
         &mut self,
         leaf: &LeafBlock,
         warp: EncoderWarpMotion,
@@ -165,13 +152,17 @@ impl IntraTileSyntax {
             })
             .map_err(|_| NO_WARP_MODES)?;
         let coding = tile.mvd_coding(motion).map_err(rule("warp difference"))?;
-        self.put_mode_elements(symbols, coded)?;
-        super::mv::write_mvds(
-            (&mut self.cdfs, &mut self.journal),
-            coding,
-            &motion.coded_mvds(),
-            symbols,
-        )
+        let mark = self.journal.mark();
+        let priced = self.put_mode_elements(symbols, coded).and_then(|()| {
+            super::mv::write_mvds(
+                (&mut self.cdfs, &mut self.journal),
+                coding,
+                &motion.coded_mvds(),
+                symbols,
+            )
+        });
+        self.journal.rollback(&mut self.cdfs, mark)?;
+        priced
     }
 
     /// The decoder's warp syntax of `modes` at `leaf`, its symbols checked.

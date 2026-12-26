@@ -189,13 +189,13 @@ impl Scorer<'_, '_> {
         };
         let (motion, warp) = self.syntax.warp_trial(self.leaf, (*modes, base))?;
         let model = warp.model();
-        let satd = match self.predictions.iter().find(|(seen, _)| *seen == model) {
-            Some(&(_, satd)) => satd,
-            None => {
-                let satd = self.syntax.warp_satd(self.leaf, &warp)?;
-                self.predictions.push((model, satd));
-                satd
-            }
+        let seen = self.predictions.iter().find(|(seen, _)| *seen == model);
+        let satd = if let Some(&(_, satd)) = seen {
+            satd
+        } else {
+            let satd = self.syntax.warp_satd(self.leaf, &warp)?;
+            self.predictions.push((model, satd));
+            satd
         };
         if satd >= bar {
             return Ok(u64::MAX);
