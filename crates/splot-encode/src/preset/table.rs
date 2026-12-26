@@ -142,11 +142,11 @@ preset_table! {
         "Maximum difference in binary partition levels from the first-pass decision. Use 255 to search every partition."
         pd_window:             frames_sd([
                                [  255,     2,     6,     6,     6,     2,     2,     2,     2,     0,     0],
-                               [  255,     2,     6,     6,     6,     2,     2,     2,     2,     0,     0],
+                               [  255,     6,     6,     6,     6,     2,     2,     2,     2,     0,     0],
                                [  255,     6,     6,     6,     6,     2,     2,     2,     2,     0,     0],
                                [  255,     6,     6,     6,     6,     2,     2,     2,     2,     0,     0]], [
                                [  255,     2,     6,     6,     6,     2,     2,     2,     2,     0,     0],
-                               [  255,     2,     6,     6,     6,     2,     2,     2,     2,     0,     0],
+                               [  255,     6,     6,     6,     6,     2,     2,     2,     2,     0,     0],
                                [  255,     6,     6,     6,     6,     2,     2,     1,     2,     0,     0],
                                [  255,     6,     6,     6,     6,     2,     2,     2,     2,     0,     0]]),
         "Extra bits to charge each square block in the first partition pass."
@@ -156,11 +156,11 @@ preset_table! {
         "Fast partition search level per frame kind (0 off, 1 intra variance PD0, 2 quadtree with merged quadrants, 3 quadtree only, 4 direct open-loop quadtree)." [0, 4]
         fast_partition:        frames_high([
                                [    0,     1,     0,     1,     1,     1,     1,     2,     3,     4,     4],
-                               [    0,     1,     0,     1,     1,     1,     1,     3,     3,     4,     4],
+                               [    0,     0,     0,     1,     1,     1,     1,     3,     3,     4,     4],
                                [    0,     0,     0,     1,     2,     3,     3,     3,     4,     4,     4],
                                [    0,     0,     0,     1,     2,     3,     3,     3,     4,     4,     4]], [
                                [    0,     1,     0,     1,     1,     2,     2,     2,     3,     4,     4],
-                               [    0,     1,     0,     1,     1,     3,     3,     3,     3,     4,     4],
+                               [    0,     0,     0,     1,     1,     3,     3,     3,     3,     4,     4],
                                [    0,     0,     0,     1,     2,     3,     3,     3,     4,     4,     4],
                                [    0,     0,     0,     1,     2,     3,     3,     3,     4,     4,     4]]),
         "Margin in 8x8 cells for skipping intra search based on the primary reference. Use 255 to disable this check."
@@ -176,7 +176,7 @@ preset_table! {
         "Search the leaves of the chosen partition tree again and keep the choice with the lowest cost at final quality: 1 tries all choices, 2 only the transform partitions."
         leaf_refine:           { use LeafRefine::{All, Off, Splits}; frames([
                                [  Off,   Off,   All,   All,   All,   All,Splits,   Off,   Off,   Off,   Off],
-                               [  Off,   Off,   All,   All,   All,Splits,Splits,   Off,   Off,   Off,   Off],
+                               [  Off,   All,   All,   All,   All,Splits,Splits,   Off,   Off,   Off,   Off],
                                [  Off,   All,   All,   All,   All,Splits,Splits,   Off,   Off,   Off,   Off],
                                [  Off,   All,   All,   All,   All,Splits,Splits,   Off,   Off,   Off,   Off]]) },
         "Estimate the residual cost from the prediction during the search, and code the residual of the chosen tree only."
@@ -194,7 +194,7 @@ preset_table! {
         "Number of luma and chroma intra modes to test per block." [1, u8::MAX as i32]
         intra_modes:           frames([
                                [   13,     6,    12,     8,     8,     8,     8,     1,     1,     1,     1],
-                               [   13,     6,    12,     8,     8,     8,     8,     1,     1,     1,     1],
+                               [   13,    12,    12,     8,     8,     8,     8,     1,     1,     1,     1],
                                [   13,    12,    12,     8,     8,     8,     8,     1,     1,     1,     1],
                                [   13,    12,    12,     8,     8,     8,     8,     1,     1,     1,     1]]),
         "Number of multiple reference line candidates to test."
@@ -586,7 +586,7 @@ preset_table! {
         "Fast mode decision level (0 full search, 1 fast cost selection, 2 single pass with trials of close inter leaves, 3 single pass)." [0, 3]
         fast_md:               frames([
                                [    0,     0,     1,     1,     1,     1,     1,     1,     1,     3,     3],
-                               [    0,     0,     1,     1,     1,     1,     1,     1,     1,     3,     3],
+                               [    0,     1,     1,     1,     1,     1,     1,     1,     1,     3,     3],
                                [    0,     1,     1,     1,     1,     1,     1,     1,     2,     3,     3],
                                [    0,     1,     1,     1,     1,     1,     1,     1,     2,     3,     3]]),
     }

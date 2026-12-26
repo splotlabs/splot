@@ -527,8 +527,8 @@ pub struct PresetParams {
     /// one, but an inter frame with an `intra_gate` below `255` searches the
     /// staged list and the compounds, and all intra modes only when an intra
     /// mode has the lowest cost. A frame coded in a single pass has no
-    /// tree to refine. `All` at p2-p4, for mid and leaf frames at p1, and for
-    /// key frames at p5; `Splits` for the other frames at p5 and at p6.
+    /// tree to refine. `All` at p2-p4, for inter frames at p1, and for key
+    /// frames at p5; `Splits` for the other frames at p5 and at p6.
     pub leaf_refine: Levels<LeafRefine>,
     /// The partition and mode search costs each candidate by the SATD of its
     /// prediction and its exact mode rate, with source samples as the
@@ -912,7 +912,7 @@ pub struct PresetParams {
     /// `(level / 64) * lambda`.
     pub skip_early_breakout: Levels<u8>,
     /// Fast mode decision level per frame kind (`0..=3`; `0` is off). At p1,
-    /// key and base frames take the full decision.
+    /// key frames take the full decision.
     pub fast_md: Levels<u8>,
     /// Psychovisual RD in percent: the trial distortion of a luma block
     /// adds its AC-energy loss (`TileSamples::block_ac_loss`). `0` in every row;
