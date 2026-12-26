@@ -193,133 +193,39 @@ impl BvSearch {
             })
     }
 
-    fn build_coarse_prev<T: ReconSample, const S: usize>(
+    fn hashed_copies<T: ReconSample, const S: usize, const GRAD: bool>(
         &self,
         luma: &[T],
         stride: usize,
         shift: u32,
     ) -> Vec<u32> {
-        let cols = (self.width + 1).saturating_sub(S);
-        let rows = (self.height + 1).saturating_sub(S);
-        let mut hashes = vec![0u32; cols * rows];
-        if !hashes.is_empty() {
-            let mut row_hashes = vec![0u32; cols * S];
-            let slot = |y: usize| {
-                let start = y % S * cols;
-                start..start + cols
-            };
-            for y in 0..self.height {
-                let out = &mut row_hashes[slot(y)];
-                if let Some(row) = luma.get(y * stride..y * stride + self.width) {
-                    for (x, dst) in out[..cols].iter_mut().enumerate() {
-                        let mut h = 0u32;
-                        for &v in &row[x..x + S] {
-                            h = h.wrapping_mul(0x9E37_79B1) ^ u32::from(v.to_u16() >> shift);
-                        }
-                        *dst = h;
-                    }
-                } else {
-                    out.fill(0);
-                }
-                if y + 1 >= S {
-                    let top = y + 1 - S;
-                    for x in 0..cols {
-                        let mut h = 0u32;
-                        for j in 0..S {
-                            h = h.wrapping_mul(0x85EB_CA77) ^ row_hashes[(top + j) % S * cols + x];
-                        }
-                        hashes[top * cols + x] = h;
-                    }
-                }
-            }
-        }
-        build_prev(&hashes, cols, self.sb)
+        let hashes = crate::kernels::hash::copy_hashes::<T, S, GRAD>(
+            luma,
+            stride,
+            (self.width, self.height),
+            shift,
+        );
+        build_prev(&hashes, (self.width + 1).saturating_sub(S), self.sb)
     }
 
     fn ensure_prev8_coarse<T: ReconSample>(&self, luma: &[T], stride: usize, shift: u32) -> &[u32] {
         self.prev8_coarse
-            .get_or_init(|| self.build_coarse_prev::<T, SIDE>(luma, stride, shift))
+            .get_or_init(|| self.hashed_copies::<T, SIDE, false>(luma, stride, shift))
     }
 
     fn ensure_prev4_coarse<T: ReconSample>(&self, luma: &[T], stride: usize, shift: u32) -> &[u32] {
         self.prev4_coarse
-            .get_or_init(|| self.build_coarse_prev::<T, SMALL_SIDE>(luma, stride, shift))
-    }
-
-    fn build_grad_prev<T: ReconSample, const S: usize>(
-        &self,
-        luma: &[T],
-        stride: usize,
-        shift: u32,
-    ) -> Vec<u32> {
-        let cols = (self.width + 1).saturating_sub(S);
-        let rows = (self.height + 1).saturating_sub(S);
-        let mut hashes = vec![0u32; cols * rows];
-        if !hashes.is_empty() {
-            let mut dx_rows = vec![0u32; cols * S];
-            let mut dy_rows = vec![0u32; cols * S];
-            let slot = |y: usize| {
-                let start = y % S * cols;
-                start..start + cols
-            };
-            for y in 0..self.height {
-                let cur = luma.get(y * stride..y * stride + self.width);
-                let prev = y
-                    .checked_sub(1)
-                    .and_then(|py| luma.get(py * stride..py * stride + self.width));
-                let dx_out = &mut dx_rows[slot(y)];
-                let dy_out = &mut dy_rows[slot(y)];
-                if let Some(row) = cur {
-                    let step = 1i32 << shift;
-                    for x in 0..cols {
-                        let mut hx = 0u32;
-                        for k in 1..S {
-                            let d = (i32::from(row[x + k].to_u16())
-                                - i32::from(row[x + k - 1].to_u16()))
-                                / step;
-                            hx = hx.wrapping_mul(0x9E37_79B1) ^ (d as u32);
-                        }
-                        dx_out[x] = hx;
-                        let mut hy = 0u32;
-                        if let Some(prow) = prev {
-                            for k in 0..S {
-                                let d = (i32::from(row[x + k].to_u16())
-                                    - i32::from(prow[x + k].to_u16()))
-                                    / step;
-                                hy = hy.wrapping_mul(0x9E37_79B1) ^ (d as u32);
-                            }
-                        }
-                        dy_out[x] = hy;
-                    }
-                } else {
-                    dx_out.fill(0);
-                    dy_out.fill(0);
-                }
-                if y + 1 >= S {
-                    let top = y + 1 - S;
-                    for x in 0..cols {
-                        let mut h = dx_rows[top % S * cols + x];
-                        for j in 1..S {
-                            let r = (top + j) % S * cols + x;
-                            h = h.wrapping_mul(0x85EB_CA77) ^ dx_rows[r];
-                            h = h.wrapping_mul(0xC2B2_AE35) ^ dy_rows[r];
-                        }
-                        hashes[top * cols + x] = h;
-                    }
-                }
-            }
-        }
-        build_prev(&hashes, cols, self.sb)
+            .get_or_init(|| self.hashed_copies::<T, SMALL_SIDE, false>(luma, stride, shift))
     }
 
     fn ensure_prev8_grad<T: ReconSample>(&self, luma: &[T], stride: usize, shift: u32) -> &[u32] {
         self.prev8_grad
-            .get_or_init(|| self.build_grad_prev::<T, SIDE>(luma, stride, shift))
+            .get_or_init(|| self.hashed_copies::<T, SIDE, true>(luma, stride, shift))
     }
 
     fn ensure_prev4_grad<T: ReconSample>(&self, luma: &[T], stride: usize, shift: u32) -> &[u32] {
         self.prev4_grad
-            .get_or_init(|| self.build_grad_prev::<T, SMALL_SIDE>(luma, stride, shift))
+            .get_or_init(|| self.hashed_copies::<T, SMALL_SIDE, true>(luma, stride, shift))
     }
 
     fn ensure_prev4<T: ReconSample>(&self, luma: &[T], stride: usize) -> &[u32] {

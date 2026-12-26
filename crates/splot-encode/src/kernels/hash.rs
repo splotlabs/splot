@@ -3,7 +3,7 @@
 
 //! Block hashes combine row runs, then the row hashes down a column.
 
-use fearless_simd::{Simd, SimdBase as _, u32x8};
+use fearless_simd::{Simd, SimdBase as _, SimdInt as _, u32x8};
 use splot_recon::ReconSample;
 
 use super::{last_group, load_as_u32, load_last_u32x8, store_last};
@@ -108,6 +108,108 @@ pub(crate) fn hash_col_4<S: Simd>(simd: S, rows: [&[u32]; 4], out: &mut [u32]) {
             |g| load_last_u32x8(simd, g),
         )
     );
+}
+
+/// IntraBC chains use XOR after each multiply. The gradient variant skips
+/// the first horizontal difference and the top row's vertical difference.
+pub(crate) fn copy_hashes<T: ReconSample, const SIDE: usize, const GRAD: bool>(
+    luma: &[T],
+    stride: usize,
+    (width, height): (usize, usize),
+    shift: u32,
+) -> Vec<u32> {
+    super::encode_simd!(simd => copy_rows::<_, _, SIDE, GRAD>(simd, luma, stride, (width, height), shift))
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn copy_rows<S: Simd, T: ReconSample, const SIDE: usize, const GRAD: bool>(
+    simd: S,
+    luma: &[T],
+    stride: usize,
+    (width, height): (usize, usize),
+    shift: u32,
+) -> Vec<u32> {
+    let cols = (width + 1).saturating_sub(SIDE);
+    let rows = (height + 1).saturating_sub(SIDE);
+    let mut hashes = vec![0; cols * rows];
+    if hashes.is_empty() {
+        return hashes;
+    }
+    let zero = u32x8::splat(simd, 0);
+    let mut dx = vec![[zero; SIDE]; cols.div_ceil(LANES)];
+    let mut dy = if GRAD {
+        vec![[zero; SIDE]; dx.len()]
+    } else {
+        Vec::new()
+    };
+    let mut prev = None;
+    for y in 0..height {
+        let cur = luma.get(y * stride..y * stride + width);
+        for (i, hx) in dx.iter_mut().enumerate() {
+            let x = (i * LANES).min(cols.saturating_sub(LANES));
+            let load = {
+                #[inline(always)]
+                |row: &[T], k| {
+                    if cols < LANES {
+                        super::load_last_as_u32(simd, &row[k..k + cols])
+                    } else {
+                        load_as_u32(simd, &row[x + k..])
+                    }
+                }
+            };
+            let mut row_hash = zero;
+            let mut up_hash = zero;
+            if let Some(row) = cur {
+                let mut left = zero;
+                for k in 0..SIDE {
+                    let sample = load(row, k);
+                    if GRAD {
+                        let quantize = {
+                            #[inline(always)]
+                            |neighbor: u32x8<S>| {
+                                let diff = (sample - neighbor).cast_signed();
+                                let toward_zero = (diff >> 31) & ((1i32 << shift) - 1);
+                                ((diff + toward_zero) >> shift).cast_unsigned()
+                            }
+                        };
+                        if k > 0 {
+                            row_hash = (row_hash * ROW_BASE) ^ quantize(left);
+                        }
+                        if let Some(up) = prev {
+                            up_hash = (up_hash * ROW_BASE) ^ quantize(load(up, k));
+                        }
+                        left = sample;
+                    } else {
+                        row_hash = (row_hash * ROW_BASE) ^ (sample >> shift);
+                    }
+                }
+            }
+            hx[y % SIDE] = row_hash;
+            if GRAD {
+                dy[i][y % SIDE] = up_hash;
+            }
+            if y + 1 >= SIDE {
+                let top = y + 1 - SIDE;
+                let mut hash = hx[top % SIDE];
+                for j in 1..SIDE {
+                    let r = (top + j) % SIDE;
+                    hash = (hash * COLUMN_BASE) ^ hx[r];
+                    if GRAD {
+                        hash = (hash * 0xC2B2_AE35) ^ dy[i][r];
+                    }
+                }
+                let out = &mut hashes[top * cols..][..cols];
+                if cols < LANES {
+                    store_last(out, &hash.into());
+                } else {
+                    hash.store_slice(&mut out[x..x + LANES]);
+                }
+            }
+        }
+        prev = cur;
+    }
+    hashes
 }
 
 /// The hash of `row[x..x + 8]`, wrapping: `Σ row[x + i] · ROW_BASE^i`.
@@ -262,6 +364,67 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn copy_hashes_match_the_block_recurrences() {
+        fn check<T: ReconSample, const N: usize>(width: usize, shift: u32) {
+            let stride = width + 3;
+            let height = 2 * N + 1;
+            let peak = T::MAX_VALUE.min(1023);
+            let image: Vec<T> = (0..stride * height)
+                .map(|i| T::try_from_u16((i * i * 113 + i * 31) as u16 & peak).unwrap())
+                .collect();
+            let at = |x: usize, y: usize| i32::from(image[y * stride + x].to_u16());
+            let mut coarse = Vec::new();
+            let mut gradient = Vec::new();
+            for y in 0..=height - N {
+                for x in 0..=width - N {
+                    let (mut block, mut edges) = (0u32, 0u32);
+                    for j in y..y + N {
+                        let (mut quant, mut dx, mut dy) = (0u32, 0u32, 0u32);
+                        for i in x..x + N {
+                            let sample = at(i, j);
+                            quant = quant.wrapping_mul(ROW_BASE) ^ (sample as u32 >> shift);
+                            let delta =
+                                |neighbor: i32| ((sample - neighbor) / (1i32 << shift)) as u32;
+                            if i > x {
+                                dx = dx.wrapping_mul(ROW_BASE) ^ delta(at(i - 1, j));
+                            }
+                            if j > y {
+                                dy = dy.wrapping_mul(ROW_BASE) ^ delta(at(i, j - 1));
+                            }
+                        }
+                        block = block.wrapping_mul(COLUMN_BASE) ^ quant;
+                        edges = edges.wrapping_mul(COLUMN_BASE) ^ dx;
+                        if j > y {
+                            edges = edges.wrapping_mul(0xC2B2_AE35) ^ dy;
+                        }
+                    }
+                    coarse.push(block);
+                    gradient.push(edges);
+                }
+            }
+            let size = (width, height);
+            assert_eq!(
+                copy_hashes::<_, N, false>(&image, stride, size, shift),
+                coarse
+            );
+            assert_eq!(
+                copy_hashes::<_, N, true>(&image, stride, size, shift),
+                gradient
+            );
+        }
+        for width in 4..=26 {
+            for shift in [0, 3, 5] {
+                check::<u8, 4>(width, shift);
+                check::<u16, 4>(width, shift);
+                if width >= 8 {
+                    check::<u8, 8>(width, shift);
+                    check::<u16, 8>(width, shift);
+                }
+            }
+        }
+    }
 
     fn hash4([a, b, c, d]: [u32; 4], weights: [u32; 3]) -> u32 {
         a.wrapping_add(b.wrapping_mul(weights[0]))
