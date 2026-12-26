@@ -296,13 +296,14 @@ impl<T: ReconSample> SearchPlanes<T> {
     /// size is resampled to the size of the frame. With `match_brightness` the
     /// search reads the others with the brightness of the source; see [`matched`].
     pub(super) fn new(
+        backend: SimdBackend,
         decoded: &ReferenceLuma<'_, T>,
         (source, visible): (Arc<Plane<T>>, (usize, usize)),
         caches: &[Option<Arc<MotionRefSlotCache>>],
         (pad, build_coarse, match_brightness): (usize, bool, bool),
         luma: fn(&MotionRefSlotCache) -> &PaddedLuma<T>,
     ) -> Result<Self> {
-        let backend = crate::simd_backend();
+        let backend = Some(backend);
         let build = |full: Arc<Plane<T>>| {
             let matched = match_brightness
                 .then(|| matched(&source, &full, visible))

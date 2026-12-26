@@ -141,15 +141,18 @@ impl MotionSearch {
             .map(|ref_frame| ref_caches?.ref_slot_cache(syntax.ref_slot(ref_frame)?))
             .collect();
         let layout = (pad, build_coarse, syntax.allow_bawp());
+        let backend = syntax.samples.backend();
         let planes = match syntax.reference_luma()?.zip(source.as_ref())? {
             ByDepth::Eight((decoded, source)) => {
                 let luma = (source.shared_luma(), visible);
-                let planes = SearchPlanes::new(&decoded, luma, &caches, layout, |c| &c.eight);
+                let planes =
+                    SearchPlanes::new(backend, &decoded, luma, &caches, layout, |c| &c.eight);
                 ByDepth::Eight(planes?)
             }
             ByDepth::Ten((decoded, source)) => {
                 let luma = (source.shared_luma(), visible);
-                let planes = SearchPlanes::new(&decoded, luma, &caches, layout, |c| &c.ten);
+                let planes =
+                    SearchPlanes::new(backend, &decoded, luma, &caches, layout, |c| &c.ten);
                 ByDepth::Ten(planes?)
             }
         };
