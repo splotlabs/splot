@@ -61,7 +61,10 @@ pub(crate) mod tcq;
 pub(crate) mod temporal_filter;
 pub(crate) mod wiener;
 
-pub(crate) use distortion::{abs_diff_row, intra_costs, intra_costs8x8, moments8x8, satd8x8};
+pub(crate) use distortion::{
+    abs_diff_row, intra_costs, intra_costs8x8, match_gain, moments8x8, satd8x8, scale_samples,
+    scaled_sad,
+};
 use fearless_simd::{
     Bytes as _, Simd, SimdBase as _, SimdCombine as _, SimdFrom as _, SimdNarrow as _,
     SimdWiden as _,
