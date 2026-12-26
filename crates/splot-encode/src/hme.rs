@@ -22,6 +22,8 @@
 //! each block keeps its best vector. Scores are integer SADs per superblock,
 //! so the result does not depend on the thread count.
 
+use std::sync::Arc;
+
 use splot_parallel::WorkerPool;
 
 use crate::frame::{SourceFrame, SourcePlanes};
@@ -230,7 +232,7 @@ fn full_plane<T: ReconSample>(luma: &[T], size: PlaneSize, shift: u32) -> Plane 
 
 /// The levels of one frame's luma below the full one.
 pub(crate) struct Pyramid {
-    levels: [Plane; 4],
+    levels: [Arc<Plane>; 4],
 }
 
 impl Pyramid {
@@ -241,13 +243,18 @@ impl Pyramid {
         let eighth = quarter.halved(PAD / 8);
         let sixteenth = eighth.halved(PAD / 16);
         Self {
-            levels: [half, quarter, eighth, sixteenth],
+            levels: [half, quarter, eighth, sixteenth].map(Arc::new),
         }
     }
 
     /// Level `level` of `1..=4`: `1` is half and `4` a sixteenth per side. The
     /// pyramid holds no full level, so `0` clamps to half.
     pub(crate) fn level(&self, level: usize) -> &Plane {
+        self.shared_level(level)
+    }
+
+    /// [`Self::level`] to hold without the rest of the pyramid.
+    pub(crate) fn shared_level(&self, level: usize) -> &Arc<Plane> {
         &self.levels[level.clamp(1, 4) - 1]
     }
 }

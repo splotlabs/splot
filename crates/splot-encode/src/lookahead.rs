@@ -22,7 +22,7 @@ use splot_recon::PlaneSize;
 
 use crate::config::Config;
 use crate::frame::SourceFrame;
-use crate::gop::GopFrame;
+use crate::gop::{ChangeKind, GopFrame, SceneChange};
 use crate::hme::{self, FrameMotion, Plane, Pyramid};
 use crate::kernels::motion::{Motion, sad8x8};
 use crate::kernels::{intra_costs8x8, satd8x8};
@@ -52,6 +52,15 @@ const REPEAT_RATIO: u64 = 100;
 /// of the scene yet.
 const FIRST_CUT_RATIO: u64 = 970;
 const FIRST_FRAMES: usize = 5;
+/// Frames after which a cut is no flash.
+const LONGEST_FLASH: u64 = 16;
+/// The least ratio of the first frame of a scene after a frame that blends it with
+/// the scene before.
+const BLEND_RATIO: u64 = 800;
+/// A scene is still when this many frames in a row have at most the ratio
+/// [`STILL_RATIO`].
+const STILL_FRAMES: usize = 8;
+const STILL_RATIO: u64 = 200;
 /// Mean intra SATD per block below which a frame is too flat to be a cut.
 const MIN_CUT_INTRA_PER_BLOCK: u64 = 256;
 /// Downscaling by 4 starts above this many luma samples.
@@ -80,14 +89,13 @@ struct Analysis {
     regions: Vec<u32>,
 }
 
-/// What a frame that enters the lookahead shows, with a display index.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Jump {
-    /// It is a scene cut: it differs from the frame before it.
-    Cut(u64),
-    /// The frame before it, a scene cut until now, is a flash: this frame
-    /// continues the frame before the flash, and not the flash.
-    Flash(u64),
+/// The last scene cut that is no flash so far.
+struct LastCut {
+    display_index: u64,
+    /// The [`Lookahead::noise_ratio`] before it.
+    noise: u64,
+    /// The frame before it, once [`Lookahead::frames`] does not hold it.
+    previous: Option<Analysis>,
 }
 
 /// Analysed frames and the open-loop motion of frame pairs, by display index.
@@ -105,20 +113,29 @@ pub(crate) struct Lookahead {
     /// The preset's `bawp`.
     bawp: bool,
     frames: VecDeque<Analysis>,
+    /// The level of the analysis blocks of the frames before [`Self::frames`]
+    /// that [`Self::still_scene`] can read.
+    past: VecDeque<Arc<Plane>>,
     motion: BTreeMap<(u64, u64), Vec<BlockMotion>>,
     /// The open-loop motion of each searched pair whose current frame is not
     /// coded yet, kept for the frame coder when it reads it.
     fields: Option<OpenLoopMotion>,
     /// The scene-cut ratios of the last [`CUT_HISTORY`] frames pushed, the newest
-    /// last.
+    /// last. 0 in a flash and for the frame after it.
     ratios: VecDeque<u64>,
-    /// Whether the last frame pushed is a cut: no other cut follows it at once.
-    after_cut: bool,
-    /// The last frame pushed when it is a scene cut that can still be a
-    /// flash, and the ratio of the frame before it.
-    pub(crate) last_cut: Option<(u64, u64)>,
+    /// The last scene cut in the frames that the lookahead still compares with.
+    last_cut: Option<LastCut>,
     /// Stops the motion searches of a cancelled encoder.
     pub(crate) cancel: crate::cancel::CancelToken,
+}
+
+/// Whether three frames in a row with these intra sums are part of a fade: the
+/// sum follows the brightness, so it changes by nearly the same amount twice.
+fn is_fade([first, second, third]: [u64; 3]) -> bool {
+    let steps = (first.abs_diff(second), second.abs_diff(third));
+    (first < second) == (second < third)
+        && 3 * steps.0.abs_diff(steps.1) <= steps.0 + steps.1
+        && 25 * steps.1 >= second.max(third)
 }
 
 impl Lookahead {
@@ -139,6 +156,7 @@ impl Lookahead {
             is_screen: false,
             bawp: preset.bawp,
             frames: VecDeque::new(),
+            past: VecDeque::new(),
             motion: BTreeMap::new(),
             fields: (preset.me_seeds > 0
                 || preset.compound_skip_sad > 0
@@ -151,7 +169,6 @@ impl Lookahead {
                     .any(|(&floor, &window)| floor > 0 && window != u8::MAX))
             .then(OpenLoopMotion::new),
             ratios: VecDeque::new(),
-            after_cut: false,
             last_cut: None,
             cancel: crate::cancel::CancelToken::default(),
         }
@@ -173,8 +190,8 @@ impl Lookahead {
     }
 
     /// Analyses `frame`, the frame after the last one pushed, and returns the
-    /// jump that it shows.
-    pub(crate) fn push(&mut self, frame: &SourceFrame, display_index: u64) -> Option<Jump> {
+    /// change of the scene that it shows.
+    pub(crate) fn push(&mut self, frame: &SourceFrame, display_index: u64) -> Option<SceneChange> {
         let full = hme::full_level(frame);
         let pyramid = Pyramid::new(&full);
         let intra = self.intra_costs(pyramid.level(self.shift as usize));
@@ -192,42 +209,101 @@ impl Lookahead {
         });
         let previous = display_index.checked_sub(1)?;
         let blocks = (self.cols * self.rows) as u64;
-        let jumps = |ratio: u64, before: u64| {
-            ratio >= SCENE_CUT_RATIO && before + (1000 - ratio) * SCENE_CUT_SAVING_DIVISOR < 1000
+        let stands_out =
+            |ratio: u64, noise: u64| noise + (1000 - ratio) * SCENE_CUT_SAVING_DIVISOR < 1000;
+        let change = |flash: core::ops::Range<u64>, kind| SceneChange {
+            flash: flash.into(),
+            kind,
+            shown_by: display_index,
         };
-        let last_cut = self.last_cut.take();
-        let before = self.noise_ratio();
-        let mut ratio = self.cut_ratio((display_index, previous), self.fast_analysis)?;
-        let can_be_cut = jumps(ratio, before);
-        if self.fast_analysis && (last_cut.is_some() || can_be_cut) {
-            ratio = self.cut_ratio((display_index, previous), false)?;
+        let last_cut = self.last_cut.as_ref();
+        let last_cut = last_cut.map(|cut| (cut.display_index, cut.noise));
+        let last_cut = last_cut.filter(|(cut, _)| display_index - cut <= LONGEST_FLASH);
+        let after_cut = last_cut.is_some_and(|(cut, _)| cut == previous);
+        let can_return = |ratio| after_cut || last_cut.is_some() && ratio >= SCENE_CUT_RATIO;
+        let noise = self.noise_ratio();
+        let mut measured = self.cut_ratio((display_index, previous), self.fast_analysis)?;
+        let can_be_cut = measured >= SCENE_CUT_RATIO && stands_out(measured, noise);
+        if after_cut || can_be_cut {
+            measured = self.cut_ratio((display_index, previous), false)?;
         }
-        if let Some((cut, before)) = last_cut
-            && let Some(across) = self.cut_ratio((display_index, cut - 1), false)
-            && across < ratio
-            && !jumps(across, before)
+        let ratio = if can_return(measured) {
+            self.cut_ratio((display_index, previous), false)?
+        } else {
+            measured
+        };
+        let intra_sum = self.intra_sum(display_index)?;
+        if let Some((cut, noise)) = last_cut
+            && can_return(ratio)
         {
-            self.ratios.pop_back();
-            self.ratios.push_back(across);
-            self.after_cut = false;
-            return Some(Jump::Flash(cut));
+            let across = self.cut_ratio((display_index, cut - 1), false)?;
+            let is_noise = after_cut && !stands_out(across, noise);
+            if across < ratio && (across < SCENE_CUT_RATIO || is_noise) {
+                self.last_cut = None;
+                self.add_ratio(measured);
+                let changed = (display_index - cut) as usize + 1;
+                for ratio in self.ratios.iter_mut().rev().take(changed) {
+                    *ratio = 0;
+                }
+                return Some(change(cut..display_index, ChangeKind::Return));
+            }
+            if after_cut && is_fade([self.intra_sum(cut - 1)?, self.intra_sum(cut)?, intra_sum]) {
+                self.last_cut = None;
+                self.add_ratio(measured);
+                return Some(change(cut..display_index, ChangeKind::Fade));
+            }
         }
         let least = if self.ratios.len() < FIRST_FRAMES {
             FIRST_CUT_RATIO
         } else {
             SCENE_CUT_RATIO
         };
-        let cut = can_be_cut
-            && !self.after_cut
-            && ratio >= least
-            && self.intra_sum(display_index)? >= MIN_CUT_INTRA_PER_BLOCK * blocks;
-        self.last_cut = cut.then_some((display_index, before));
+        let last_ratio = self.ratios.back().copied();
+        self.add_ratio(measured);
+        if can_be_cut
+            && !after_cut
+            && measured >= least
+            && intra_sum >= MIN_CUT_INTRA_PER_BLOCK * blocks
+        {
+            self.last_cut = Some(LastCut {
+                display_index,
+                noise,
+                previous: None,
+            });
+            return Some(change(display_index..display_index, ChangeKind::Cut));
+        }
+        if let Some((cut, _)) = last_cut
+            && cut + 2 == display_index
+            && last_ratio.is_some_and(|last| last >= BLEND_RATIO && stands_out(last, measured))
+        {
+            return Some(change(cut..previous, ChangeKind::Cut));
+        }
+        let still = self.still_scene(display_index)?;
+        Some(change(still..still, ChangeKind::Cut))
+    }
+
+    /// The first frame of a still scene after a dissolve or a fade, which are bad
+    /// predictions in a row, when the frame `display_index` is the last one that
+    /// must be still. A key frame there saves bits, because all later frames
+    /// predict well from it, and the frames before the change do not.
+    fn still_scene(&mut self, display_index: u64) -> Option<u64> {
+        let mut ratios = self.ratios.iter().rev();
+        let still = ratios.by_ref().take(STILL_FRAMES).max()?;
+        let change = ratios.next()?.min(ratios.next()?);
+        if *still > STILL_RATIO || *change <= STILL_RATIO.max(2 * still) {
+            return None;
+        }
+        let first = display_index - STILL_FRAMES as u64;
+        let cut = self.last_cut.as_ref().map_or(0, |cut| cut.display_index);
+        let before = first.checked_sub(CUT_HISTORY as u64)?.max(cut);
+        (self.cut_ratio((first, before), true)? >= SCENE_CUT_RATIO).then_some(first)
+    }
+
+    fn add_ratio(&mut self, ratio: u64) {
         self.ratios.push_back(ratio);
         if self.ratios.len() > CUT_HISTORY {
             self.ratios.pop_front();
         }
-        self.after_cut = cut;
-        cut.then_some(Jump::Cut(display_index))
     }
 
     /// The highest ratio that two new frames in a row reach in the history. One
@@ -264,10 +340,8 @@ impl Lookahead {
     /// `pair.1` without the motion search. Pyramid padding covers the entire ±4
     /// window even for the last partial analysis block.
     fn coarse_inter_cost(&self, pair: (u64, u64)) -> Option<u64> {
-        let (now, then) = (self.frame(pair.0)?, self.frame(pair.1)?);
-        let level = self.shift as usize;
-        let (cur_p, ref_p) = (now.pyramid.level(level), then.pyramid.level(level));
-        let intra = &now.intra;
+        let (cur_p, ref_p) = (self.level(pair.0)?, self.level(pair.1)?);
+        let intra = self.intra(pair.0)?;
         if intra.is_empty() {
             return None;
         }
@@ -306,13 +380,23 @@ impl Lookahead {
     /// that is not coded.
     pub(crate) fn retain_from(&mut self, next: u64, first: u64) {
         let display_index = next.saturating_sub(1);
-        while self
-            .frames
-            .front()
-            .is_some_and(|frame| frame.display_index < display_index)
-        {
-            self.frames.pop_front();
+        let is_old = |frame: &mut Analysis| frame.display_index < display_index;
+        while let Some(frame) = self.frames.pop_front_if(is_old) {
+            let level = frame.pyramid.shared_level(self.shift as usize);
+            self.past.push_back(Arc::clone(level));
+            if let Some(cut) = &mut self.last_cut
+                && cut.display_index == frame.display_index + 1
+            {
+                cut.previous = Some(frame);
+            }
         }
+        if let Some(cut) = &mut self.last_cut
+            && next > cut.display_index + LONGEST_FLASH
+        {
+            cut.previous = None;
+        }
+        let kept = (STILL_FRAMES + CUT_HISTORY).saturating_sub(self.frames.len());
+        self.past.drain(..self.past.len().saturating_sub(kept));
         self.motion
             .retain(|&(current, reference), _| current.min(reference) >= display_index);
         if let Some(fields) = &mut self.fields {
@@ -520,12 +604,27 @@ impl Lookahead {
         10 * changed(true).max(changed(false)) >= 7 * now.regions.len()
     }
 
+    /// The level of the analysis blocks of frame `display_index`, also when it is
+    /// one of [`Self::past`].
+    fn level(&self, display_index: u64) -> Option<&Plane> {
+        if let Some(frame) = self.frame(display_index) {
+            return Some(frame.pyramid.level(self.shift as usize));
+        }
+        let first = self.frames.front()?.display_index;
+        let before = usize::try_from(first.checked_sub(display_index)?).ok()?;
+        let level = self.past.get(self.past.len().checked_sub(before)?)?;
+        Some(level)
+    }
+
     /// Frame `display_index`; the held frames have consecutive indices.
     fn frame(&self, display_index: u64) -> Option<&Analysis> {
         let first = self.frames.front()?.display_index;
-        let index = usize::try_from(display_index.checked_sub(first)?).ok()?;
+        let Some(index) = display_index.checked_sub(first) else {
+            let previous = self.last_cut.as_ref()?.previous.as_ref();
+            return previous.filter(|frame| frame.display_index == display_index);
+        };
         self.frames
-            .get(index)
+            .get(usize::try_from(index).ok()?)
             .filter(|frame| frame.display_index == display_index)
     }
 
@@ -664,6 +763,7 @@ fn map_pairs<T: Send, R: Send>(
 pub(crate) mod tests {
 
     use super::*;
+    use crate::gop::tests::{change, cut};
     use crate::gop::{GopPlanner, GopStep};
     use splot_recon::BitDepth;
 
@@ -699,8 +799,8 @@ pub(crate) mod tests {
             motion.iter().filter(|block| block.mv == (-2, 0)).count() >= 18,
             "{motion:?}"
         );
-        let cut = lookahead.push(&frame(&config, 2, 4, 1), 2);
-        assert_eq!(cut, Some(Jump::Cut(2)));
+        let change = lookahead.push(&frame(&config, 2, 4, 1), 2);
+        assert_eq!(change, Some(cut(2)));
         assert!(lookahead.cut_ratio((2, 1), true) > lookahead.cut_ratio((1, 0), true));
         lookahead.retain_from(2, 2);
         assert!(lookahead.intra(0).is_none() && lookahead.motion(1, 0).is_none());
@@ -734,8 +834,8 @@ pub(crate) mod tests {
                     let source = SourceFrame::new(&config, pts, samples).unwrap();
                     cuts.extend(lookahead.push(&source, pts));
                 }
-                let expected = expected.iter().map(|&at| Jump::Cut(at));
-                assert!(cuts.iter().copied().eq(expected), "{preset:?}: {cuts:?}");
+                let expected = expected.iter().map(|&at| cut(at));
+                assert!(cuts.iter().cloned().eq(expected), "{preset:?}: {cuts:?}");
             }
         }
     }
@@ -808,25 +908,56 @@ pub(crate) mod tests {
         }
     }
 
-    /// The frame after a jump shows a flash only when it continues the frame
-    /// before the jump better than the jump: scene 368 predicts badly from
-    /// scene 0, but not so badly that its second frame is a jump too.
+    /// [`frame`] of `scene` at `level / 16` of its brightness. [`BLEND`] is the
+    /// mean of the scenes 0 and 1000.
+    pub(crate) fn shot(
+        config: &Config,
+        pts: u64,
+        shift: usize,
+        (scene, level): (u32, usize),
+    ) -> SourceFrame {
+        if scene != BLEND {
+            return dimmed(config, &frame(config, pts, shift, scene), level);
+        }
+        let [mut first, second] = [0, 1000].map(|scene| frame(config, pts, shift, scene).samples());
+        for (first, second) in first.iter_mut().flatten().zip(second.iter().flatten()) {
+            *first = first.midpoint(*second);
+        }
+        SourceFrame::new(config, pts, first).unwrap()
+    }
+
+    pub(crate) const BLEND: u32 = u32::MAX;
+
+    /// A cut is a flash when a later frame continues the scene before the cut
+    /// better than the flash: scene 368 predicts badly from scene 0, but not so
+    /// badly that its second frame is a cut too. A scene starts after a frame
+    /// that blends it with the scene before. Dropping the planned frames changes
+    /// nothing.
     #[test]
-    fn a_cut_to_a_similar_scene_is_no_flash() {
-        let config = Config::new(64, 64);
+    fn later_frames_show_flashes_and_blended_cuts() {
+        let config = Config::new(128, 128);
+        let flash = |end| change(6..end, ChangeKind::Return, 0);
+        let late = change(6..7, ChangeKind::Cut, 1);
         for (scenes, expected) in [
-            ([368, 368], [Some(Jump::Cut(6)), None]),
-            ([1, 0], [Some(Jump::Cut(6)), Some(Jump::Flash(6))]),
+            (&[368, 368, 368][..], &[cut(6)][..]),
+            (&[1, 0, 0], &[cut(6), flash(7)]),
+            (&[1, 1, 1, 0, 0], &[cut(6), flash(9)]),
+            (&[1; 16], &[cut(6)]),
+            (&[1, 1, 1, 368, 368], &[cut(6), cut(9)]),
+            (&[BLEND, 1000, 1000, 1000], &[cut(6), late]),
         ] {
-            let mut lookahead = Lookahead::new(&config, config.preset.params(), None);
-            let jumps: Vec<_> = (0..)
-                .zip([0; 6].into_iter().chain(scenes))
-                .map(|(pts, scene)| {
-                    let shift = 66 + 2 * pts as usize;
-                    lookahead.push(&frame(&config, pts, shift, scene), pts)
-                })
-                .collect();
-            assert_eq!(jumps[6..], expected, "{scenes:?}");
+            for drops in [false, true] {
+                let mut lookahead = Lookahead::new(&config, config.preset.params(), None);
+                let mut changes = Vec::new();
+                for (pts, &scene) in (0..).zip([0; 6].iter().chain(scenes)) {
+                    let frame = shot(&config, pts, 66 + 2 * pts as usize, (scene, 16));
+                    changes.extend(lookahead.push(&frame, pts));
+                    if drops {
+                        lookahead.retain_from(pts, pts);
+                    }
+                }
+                assert_eq!(changes, expected, "{scenes:?}");
+            }
         }
     }
 
