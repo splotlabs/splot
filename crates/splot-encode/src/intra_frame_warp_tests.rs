@@ -360,7 +360,8 @@ fn integer_mv_warp_streams_decode_to_the_encoder_recon() {
 /// The warp search of the superblock roots of a zooming inter frame
 /// returns at most `keep` models, cheapest first, each cheaper than the
 /// translational cost it must beat, with the rate and the SATD the leaf codes
-/// it with; a cost of zero admits none.
+/// it with. A bar of twice the cost of the best model still finds it, and a bar
+/// at that cost finds none.
 #[test]
 fn warp_search_keeps_the_cheapest_models_under_the_bar() {
     let config = config(128, 128, BitDepth::Eight, 6, 90);
@@ -438,24 +439,14 @@ fn warp_search_keeps_the_cheapest_models_under_the_bar() {
                         assert_eq!(cost, coded, "{warp:?}");
                     }
                     if let Some(&(cost, _)) = warps.first() {
-                        let under = crate::warp::search(
-                            syntax,
-                            &motion,
-                            &leaf,
-                            (0, MotionVector::default(), cost + 1),
-                            keep,
-                        )?;
-                        assert!(!under.is_empty() && under.iter().all(|&(c, _)| c <= cost));
+                        let mut under = |bar| {
+                            let found = (0, MotionVector::default(), bar);
+                            crate::warp::search(syntax, &motion, &leaf, found, keep)
+                        };
+                        assert_eq!(under(2 * cost)?.first(), warps.first());
+                        assert!(under(cost)?.is_empty());
                     }
                 }
-                let none = crate::warp::search(
-                    syntax,
-                    &motion,
-                    &leaf,
-                    (0, MotionVector::default(), 0),
-                    2,
-                )?;
-                assert!(none.is_empty());
                 Ok(PartitionTree::Leaf(LeafChoice::DC))
             })
             .unwrap();

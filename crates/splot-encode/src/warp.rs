@@ -7,10 +7,11 @@
 //! Every candidate model is the decoder's own (§ 7.12 warp stack, § 7.13.3
 //! derivations) through the facade; no model is fitted here. The search
 //! scores the `WARPMV` candidates, the local, extended and zero-delta models
-//! at the leaf's translational vector, then moves each `DELTAWARP` parameter
-//! by one step, and the vector of the best `WARP_NEWMV` model by up to two
-//! steps, where that lowers the luma SATD plus exact rate. The best models
-//! that beat the translational cost enter the leaf's RD trials.
+//! at the leaf's translational vector. When one of them is clearly cheaper than
+//! the translation, it moves each `DELTAWARP` parameter by one step, and the
+//! vector of the best `WARP_NEWMV` model by up to two steps, where that lowers
+//! the luma SATD plus exact rate. The best models that beat the translational
+//! cost enter the leaf's RD trials.
 //!
 //! The gate of `warp = 2` keeps, per temporal layer, a decaying count of warp
 //! leaves and inter leaves of the frames that coded warp, and turns warp off
@@ -33,6 +34,9 @@ const WARP_MIN_PERMILLE: usize = 10;
 const WARP_MIN_INTER: usize = 64;
 /// A gated-off layer codes warp again after this many frames.
 pub(crate) const WARP_PROBE_FRAMES: u8 = 4;
+/// The most that the cheapest unrefined model may cost, in percent of the
+/// translation, for a refinement: one that starts above it seldom wins.
+const REFINE_MAX_PERCENT: u64 = 96;
 /// Temporal layers the gate tracks; deeper layers share the last entry.
 const WARP_LAYERS: usize = 4;
 
@@ -98,8 +102,11 @@ pub(crate) fn search(
                 ..base
             })?;
         }
-        scorer.refine_delta(options.six_param, level >= 3)?;
-        scorer.refine_vector()?;
+        let bar = beat.saturating_mul(REFINE_MAX_PERCENT) / 100;
+        if scorer.scored.iter().any(|&(cost, _)| cost <= bar) {
+            scorer.refine_delta(options.six_param, level >= 3)?;
+            scorer.refine_vector()?;
+        }
     }
     let mut scored = scorer.scored;
     scored.sort_by_key(|&(cost, _)| cost);
