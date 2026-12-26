@@ -981,7 +981,19 @@ fn refine_cdef_sets_moves_stale_set_and_puts_majority_at_index_zero() {
     assert_eq!(assign, vec![0, 0, 0, 0, 1, 1]);
 }
 
-fn cdef_refine_stream(threads: usize) -> Vec<Vec<u8>> {
+const CDEF_REFINE_OVERRIDES: &[(&str, &str)] = &[
+    ("cdef_refine", "1"),
+    ("cdef_strengths", "8"),
+    ("cdef_pairs", "16"),
+];
+
+const DEBLOCK_RD_OVERRIDES: &[(&str, &str)] = &[
+    ("deblock_rd", "1"),
+    ("deblock_luma_split", "1"),
+    ("deblock_offset_bits", "5"),
+];
+
+fn filter_override_stream(threads: usize, overrides: &[(&str, &str)]) -> Vec<Vec<u8>> {
     encode_stream_with_counts(
         (
             200,
@@ -993,19 +1005,26 @@ fn cdef_refine_stream(threads: usize) -> Vec<Vec<u8>> {
         ),
         3,
         threads,
-        &[
-            ("cdef_refine", "1"),
-            ("cdef_strengths", "8"),
-            ("cdef_pairs", "16"),
-        ],
+        overrides,
     )
     .0
 }
 
+fn assert_avm_decodes_filter_overrides(label: &str, overrides: &[(&str, &str)]) {
+    let avmdec = required_avm_decoder();
+    let units = filter_override_stream(1, overrides);
+    let avm = avm_decode(&avmdec, &units, (200, 136), BitDepth::Eight, label);
+    assert!(avm == decode(&units.concat()), "{label}: AVM differs");
+}
+
 #[test]
 fn cdef_refine_frames_decode_bit_exact_across_thread_counts() {
-    let units_1t = cdef_refine_stream(1);
-    assert_eq!(units_1t, cdef_refine_stream(2), "1t vs 2t determinism");
+    let units_1t = filter_override_stream(1, CDEF_REFINE_OVERRIDES);
+    assert_eq!(
+        units_1t,
+        filter_override_stream(2, CDEF_REFINE_OVERRIDES),
+        "1t vs 2t determinism"
+    );
     assert!(headers(&units_1t[0]).1.cdef_params.is_some());
     assert!(!decode(&units_1t.concat()).is_empty());
 }
@@ -1013,8 +1032,76 @@ fn cdef_refine_frames_decode_bit_exact_across_thread_counts() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_cdef_refine_like_splot() {
-    let avmdec = required_avm_decoder();
-    let units = cdef_refine_stream(1);
-    let avm = avm_decode(&avmdec, &units, (200, 136), BitDepth::Eight, "cdef-refine");
-    assert!(avm == decode(&units.concat()), "cdef_refine: AVM differs");
+    assert_avm_decodes_filter_overrides("cdef-refine", CDEF_REFINE_OVERRIDES);
+}
+
+#[test]
+fn deblocking_header_bits_matches_bit_writer_and_prunes_costly_offsets() {
+    for (has_chroma, planes) in [
+        (true, [None, None, None, None]),
+        (true, [Some(0), Some(0), None, None]),
+        (true, [Some(3), Some(3), Some(0), Some(-2)]),
+        (true, [Some(3), Some(-1), None, Some(2)]),
+        (true, [None, Some(0), None, None]),
+        (true, [None, Some(3), Some(1), None]),
+        (false, [None, None, None, None]),
+        (false, [Some(2), Some(2), None, None]),
+        (false, [Some(2), Some(-1), None, None]),
+    ] {
+        for minus_2 in 0..=3u8 {
+            let bits = u32::from(minus_2) + 2;
+            let apply = planes.map(|p| p.is_some());
+            let delta = planes.map(|p| p.unwrap_or(0));
+            let present =
+                core::array::from_fn(|i| apply[i] && delta[i] != if i == 1 { delta[0] } else { 0 });
+            let params =
+                splot_core::headers::frame::DeblockingFilterParams::new(apply, present, delta);
+            let mut w = crate::write::BitWriter::new();
+            crate::write::write_deblocking_filter_params(
+                &mut w,
+                &params,
+                false,
+                if has_chroma { 3 } else { 1 },
+                minus_2,
+                false,
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                u64::from(super::deblocking_header_bits(planes, has_chroma, bits)),
+                w.bit_len(),
+                "chroma={has_chroma} bits={bits} planes={planes:?}"
+            );
+        }
+    }
+    let lambda = Lambda::from_qindex(200, BitDepth::Eight).unwrap();
+    let off = [100_000u64, 50_000, 50_000];
+    let ladder = [0, 3];
+    let tiny_gain = [vec![90_000, 49_999, 50_000], vec![89_999, 49_998, 50_000]];
+    assert_eq!(
+        super::choose_deblock_planes_rd(&off, &ladder, &tiny_gain, (true, 5), lambda).0,
+        [Some(0), Some(0), None, None]
+    );
+    let large_gain = [vec![90_000, 40_000, 50_000], vec![50_000, 20_000, 50_000]];
+    assert_eq!(
+        super::choose_deblock_planes_rd(&off, &ladder, &large_gain, (true, 5), lambda).0,
+        [Some(3), Some(3), Some(3), None]
+    );
+}
+
+#[test]
+fn deblock_rd_frames_decode_bit_exact_across_thread_counts() {
+    let units_1t = filter_override_stream(1, DEBLOCK_RD_OVERRIDES);
+    assert_eq!(
+        units_1t,
+        filter_override_stream(2, DEBLOCK_RD_OVERRIDES),
+        "1t vs 2t determinism"
+    );
+    assert!(!decode(&units_1t.concat()).is_empty());
+}
+
+#[test]
+#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+fn avm_decodes_deblock_rd_like_splot() {
+    assert_avm_decodes_filter_overrides("deblock-rd", DEBLOCK_RD_OVERRIDES);
 }

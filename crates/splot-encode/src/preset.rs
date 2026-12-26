@@ -773,6 +773,10 @@ pub struct PresetParams {
     /// the horizontal luma `DfDeltaQ` alone, or turns one direction off,
     /// when that lowers the luma SSE (§ 5.18.5.2).
     pub deblock_luma_split: bool,
+    /// Price AV2 § 5.18.5.2 deblocking header bits (`apply_deblocking_filter`,
+    /// `df_delta_q_present`, `df_par_bits`) with `lambda` during the deblocking
+    /// search instead of comparing raw SSE alone.
+    pub deblock_rd: bool,
     /// `dfParBits` of the sequence (§ 5.4.10), `3..=5`: `DfDeltaQ` spans
     /// `-(1 << (bits - 1))..(1 << (bits - 1))`; `loop_filter_search` 3 tries
     /// the whole span.
