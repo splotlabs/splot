@@ -153,6 +153,7 @@ fn temporal_cases<S: fearless_simd::Simd, T: ReconSample + PartialEq + Debug>(
 }
 
 fn restoration<T: ReconSample>(depth: BitDepth, [source, reference, center]: [&[T]; 3]) {
+    let backend = crate::simd_backend();
     let flat = [source[0]; 17];
     let bits = u32::from(depth.bits());
     for (width, suffix, sparse) in [
@@ -233,6 +234,7 @@ fn restoration<T: ReconSample>(depth: BitDepth, [source, reference, center]: [&[
             |dst| {
                 restore(dst);
                 gdf::scale_sse_simd(
+                    backend,
                     black_box((a, e, b)),
                     params,
                     (&mut dst[..5]).try_into().unwrap(),
@@ -260,6 +262,7 @@ fn ccso_case<const N: usize, T: ReconSample>(
     row: ccso::CcsoRow<'_, T>,
     shift: u32,
 ) {
+    let backend = crate::simd_backend();
     let width = row.center.len();
     let row_bytes = || {
         [row.center, row.tap0, row.tap1, row.source, row.filtered]
@@ -269,7 +272,7 @@ fn ccso_case<const N: usize, T: ReconSample>(
     };
     let dirty = || {
         let mut accumulator = ccso::CcsoAccumulator::<N>::new();
-        accumulator.add(row, 8, shift);
+        accumulator.add(backend, row, 8, shift);
         accumulator
     };
     let restore =
@@ -291,7 +294,7 @@ fn ccso_case<const N: usize, T: ReconSample>(
         dirty,
         |accumulator| {
             restore(accumulator);
-            accumulator.add(black_box(row), 8, shift);
+            accumulator.add(backend, black_box(row), 8, shift);
         },
         |label, accumulator, ()| {
             let mut expected = ccso::CcsoAccumulator::<N>::new().stats();
