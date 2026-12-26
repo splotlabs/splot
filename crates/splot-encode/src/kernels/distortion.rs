@@ -692,7 +692,8 @@ pub(super) fn sad_simd<T: ReconSample>(
     super::encode_simd!(simd => sad_kernel(simd, src, src_stride, pred, pred_stride, dims))
 }
 
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn sad_kernel<S: Simd, T: ReconSample>(
     simd: S,
     src: &[T],
@@ -701,19 +702,6 @@ fn sad_kernel<S: Simd, T: ReconSample>(
     pred_stride: usize,
     dims: BlockDims,
 ) -> u32 {
-    if let (Some(src), Some(pred)) = (T::u16_slice(src), T::u16_slice(pred))
-        && let Some(sum) = splot_recon::encode_v4::distortion::sad_u16_v4(
-            crate::simd_backend(),
-            src,
-            src_stride,
-            pred,
-            pred_stride,
-            dims.width(),
-            dims.height(),
-        )
-    {
-        return sum;
-    }
     if dims.width() >= 8
         && let (Some(src), Some(pred)) = (T::u8_slice(src), T::u8_slice(pred))
     {
@@ -774,6 +762,7 @@ pub(super) fn sad_row_simd<T: ReconSample>(
         return;
     }
     if dims.width() == 4
+        && out.len() >= 16
         && let (Some(src), Some(pred)) = (T::u16_slice(src), T::u16_slice(pred))
         && splot_recon::encode_v4::distortion::sad_row_candidates_v4(
             crate::simd_backend(),
@@ -876,9 +865,11 @@ fn sad_row_by_block<S: Simd, T: ReconSample>(
     dims: BlockDims,
     out: &mut [u32],
 ) {
-    for (k, out) in out.iter_mut().enumerate() {
-        *out = sad_kernel(simd, src, src_stride, &pred[k..], pred_stride, dims);
-    }
+    splot_core::in_scope!(simd, {
+        for (k, out) in out.iter_mut().enumerate() {
+            *out = sad_kernel(simd, src, src_stride, &pred[k..], pred_stride, dims);
+        }
+    });
 }
 
 #[inline]

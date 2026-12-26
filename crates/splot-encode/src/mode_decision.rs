@@ -734,7 +734,7 @@ impl<'a> TrialCoder<'a, '_> {
                 motion,
                 leaf,
                 (ref_frame, found, cost),
-                usize::from(self.preset.warp),
+                self.preset.warp,
             )?;
             let candidate = warps.iter().find_map(|&(_, warp)| match warp {
                 InterPrediction::Warp(modes) if modes.model == WarpModel::Candidate => Some(modes),

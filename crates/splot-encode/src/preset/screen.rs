@@ -148,7 +148,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
                 _ => 2,
             },
             auto_tiles: false,
-            warp: [2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0][i],
+            warp: [3, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0][i],
             global_motion: [2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0][i],
             global_motion_predict: i == 0,
             bawp: !fast,
