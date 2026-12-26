@@ -24,8 +24,8 @@ use crate::config::Config;
 use crate::frame::SourceFrame;
 use crate::gop::{ChangeKind, GopFrame, SceneChange};
 use crate::hme::{self, FrameMotion, Plane, Pyramid};
-use crate::kernels::motion::{Motion, sad8x8};
-use crate::kernels::{intra_costs8x8, satd8x8};
+use crate::kernels::motion::{Motion, block_sads, nine_sads};
+use crate::kernels::{encode_simd, intra_costs8x8, satd8x8_with};
 use crate::preset::PresetParams;
 use crate::rate_control::FrameType;
 
@@ -341,34 +341,40 @@ impl Lookahead {
         if intra.is_empty() {
             return None;
         }
-        let mut best_sum = 0u64;
-        for row in 0..self.rows {
-            for col in 0..self.cols {
-                let intra_cost = intra[row * self.cols + col];
-                if intra_cost == 0 {
-                    continue;
+        encode_simd!(simd => {
+            let mut best_sum = 0u64;
+            let (ss, rs) = (cur_p.stride, ref_p.stride);
+            for row in 0..self.rows {
+                for col in 0..self.cols {
+                    let intra_cost = intra[row * self.cols + col];
+                    if intra_cost == 0 {
+                        continue;
+                    }
+                    let (x, y) = ((col * BLOCK) as i32, (row * BLOCK) as i32);
+                    let src = (cur_p.block(x, y, BLOCK, BLOCK)?, ss);
+                    let window = ref_p.block(x - 4, y - 4, BLOCK + 8, BLOCK + 8)?;
+                    let centre = &window[4 * rs + 4..];
+                    if block_sads(simd, src, (centre, rs), [0]) == [0] {
+                        continue;
+                    }
+                    let mut best = (u32::MAX, 0);
+                    for dy in [0, 2, 4, 6, 8] {
+                        let top = dy * rs;
+                        let sads = nine_sads(simd, src, (&window[top..], rs));
+                        for (dx, sad) in sads.into_iter().enumerate() {
+                            if sad < best.0 {
+                                best = (sad, top + dx);
+                            }
+                        }
+                    }
+                    if best.0 != 0 {
+                        let inter = satd8x8_with(simd, src, (&window[best.1..], rs));
+                        best_sum += u64::from(intra_cost).min(inter);
+                    }
                 }
-                let (x, y) = ((col * BLOCK) as i32, (row * BLOCK) as i32);
-                let src = cur_p.block(x, y, BLOCK, BLOCK)?;
-                let window = ref_p.block(x - 4, y - 4, BLOCK + 8, BLOCK + 8)?;
-                let (ss, rs) = (cur_p.stride, ref_p.stride);
-                let centre = &window[4 * rs + 4..];
-                if (0..BLOCK).all(|r| src[r * ss..][..BLOCK] == centre[r * rs..][..BLOCK]) {
-                    continue;
-                }
-                let offsets = [0, 1, 2, 3, 4, 5, 6, 7, 8];
-                let (_, best) = [0, 2, 4, 6, 8]
-                    .into_iter()
-                    .flat_map(|dy| {
-                        let sads = sad8x8((src, ss), (&window[dy * rs..], rs), offsets);
-                        sads.into_iter().zip(offsets.map(|dx| dy * rs + dx))
-                    })
-                    .min()?;
-                let inter = satd8x8((src, ss), (&window[best..], rs));
-                best_sum += u64::from(intra_cost).min(inter);
             }
-        }
-        Some(best_sum)
+            Some(best_sum)
+        })
     }
 
     /// Drops the frames before the last planned frame, which `next` follows,
@@ -625,26 +631,32 @@ impl Lookahead {
     }
 
     fn intra_costs(&self, plane: &Plane) -> Vec<u32> {
-        self.map_rows(|row| {
-            let mut costs = Vec::with_capacity(self.cols);
-            for col in 0..self.cols {
-                let (x, y) = ((col * BLOCK) as i32, (row * BLOCK) as i32);
-                let Some(source) = plane.block(x, y, BLOCK, BLOCK) else {
-                    costs.push(0);
-                    continue;
-                };
-                let above: [u8; BLOCK] = plane
-                    .block(x, y - 1, BLOCK, 1)
-                    .and_then(|r| r.first_chunk())
-                    .copied()
-                    .unwrap_or_else(|| core::array::from_fn(|i| plane.sample(x + i as i32, y - 1)));
-                let left: [u8; BLOCK] = core::array::from_fn(|i| plane.sample(x - 1, y + i as i32));
-                let [dc, vertical, horizontal] =
-                    intra_costs8x8((source, plane.stride), above, left);
-                costs.push(dc.min(vertical).min(horizontal));
-            }
-            costs
-        })
+        encode_simd!(simd => self.map_rows(|row| {
+            splot_core::in_scope!(simd, {
+                let mut costs = Vec::with_capacity(self.cols);
+                for col in 0..self.cols {
+                    let (x, y) = ((col * BLOCK) as i32, (row * BLOCK) as i32);
+                    let Some(source) = plane.block(x, y, BLOCK, BLOCK) else {
+                        costs.push(0);
+                        continue;
+                    };
+                    let above: [u8; BLOCK] = plane
+                        .block(x, y - 1, BLOCK, 1)
+                        .and_then(|r| r.first_chunk())
+                        .copied()
+                        .unwrap_or_else(|| splot_core::simd::lanes_from_fn(|i| plane.sample(x + i as i32, y - 1)));
+                    let left = if let Some(column) = plane.block(x - 1, y, 1, BLOCK) {
+                        splot_core::simd::lanes_from_fn(|i| column[i * plane.stride])
+                    } else {
+                        splot_core::simd::lanes_from_fn(|i| plane.sample(x - 1, y + i as i32))
+                    };
+                    let [dc, vertical, horizontal] =
+                        intra_costs8x8(simd, (source, plane.stride), above, left);
+                    costs.push(dc.min(vertical).min(horizontal));
+                }
+                costs
+            })
+        }))
     }
 
     /// The analysis blocks of every `row`, in raster order.
@@ -662,45 +674,47 @@ impl Lookahead {
             (motion.blocks(size), motion.blocks(size - 1));
         let scaled = |found: &Motion| found.mv.map(|v| i32::from(v) >> self.shift);
         let most = if self.fast_analysis { 1 } else { 6 };
-        self.map_rows(|row| {
-            let mut out: Vec<BlockMotion> = Vec::with_capacity(self.cols);
-            for col in 0..self.cols {
-                let at = ((col * BLOCK) as i32, (row * BLOCK) as i32);
-                let parent = blocks.get(row * stride + col);
-                let samples = |[x, y]: [i32; 2]| {
-                    let src = planes.0.block(at.0, at.1, BLOCK, BLOCK)?;
-                    let pred = planes.1.block(at.0 + x, at.1 + y, BLOCK, BLOCK)?;
-                    Some(((src, planes.0.stride), (pred, planes.1.stride)))
-                };
-                let sub =
-                    |i: usize| sub_blocks.get((2 * row + i / 2) * sub_stride + 2 * col + i % 2);
-                let found = [parent].into_iter().chain((0..4).map(sub));
-                let left = out.last().map(|b| [b.mv.0, b.mv.1]);
-                let (mut centres, mut count) = ([[0; 2]; 6], 0);
-                for centre in found.flatten().map(scaled).chain(left).take(most) {
-                    if !centres[..count].contains(&centre) {
-                        centres[count] = centre;
-                        count += 1;
+        encode_simd!(simd => self.map_rows(|row| {
+            splot_core::in_scope!(simd, {
+                let mut out: Vec<BlockMotion> = Vec::with_capacity(self.cols);
+                for col in 0..self.cols {
+                    let at = ((col * BLOCK) as i32, (row * BLOCK) as i32);
+                    let parent = blocks.get(row * stride + col);
+                    let samples = |[x, y]: [i32; 2]| {
+                        let src = planes.0.block(at.0, at.1, BLOCK, BLOCK)?;
+                        let pred = planes.1.block(at.0 + x, at.1 + y, BLOCK, BLOCK)?;
+                        Some(((src, planes.0.stride), (pred, planes.1.stride)))
+                    };
+                    let sub =
+                        |i: usize| sub_blocks.get((2 * row + i / 2) * sub_stride + 2 * col + i % 2);
+                    let found = [parent].into_iter().chain((0..4).map(sub));
+                    let left = out.last().map(|b| [b.mv.0, b.mv.1]);
+                    let (mut centres, mut count) = ([[0; 2]; 6], 0);
+                    for centre in found.flatten().map(scaled).chain(left).take(most) {
+                        if !centres[..count].contains(&centre) {
+                            centres[count] = centre;
+                            count += 1;
+                        }
                     }
+                    let near = hme::best_near(simd, planes, at, &centres[..count]);
+                    let chosen = near.and_then(|(sad, mv)| {
+                        if sad == 0 {
+                            return Some((0, mv));
+                        }
+                        let (a, b) = samples(mv)?;
+                        Some((u32::try_from(satd8x8_with(simd, a, b)).unwrap_or(u32::MAX), mv))
+                    });
+                    let (cost, [x, y]) = chosen.unwrap_or((u32::MAX, [0, 0]));
+                    let sad = parent.map_or(u32::MAX, |motion| motion.sad);
+                    out.push(BlockMotion {
+                        cost,
+                        error: block_error(sad, (self.block_luma() * self.block_luma()) as u64),
+                        mv: (x, y),
+                    });
                 }
-                let near = hme::best_near(planes, at, &centres[..count]);
-                let chosen = near.and_then(|(sad, mv)| {
-                    if sad == 0 {
-                        return Some((0, mv));
-                    }
-                    let (a, b) = samples(mv)?;
-                    Some((u32::try_from(satd8x8(a, b)).unwrap_or(u32::MAX), mv))
-                });
-                let (cost, [x, y]) = chosen.unwrap_or((u32::MAX, [0, 0]));
-                let sad = parent.map_or(u32::MAX, |motion| motion.sad);
-                out.push(BlockMotion {
-                    cost,
-                    error: block_error(sad, (self.block_luma() * self.block_luma()) as u64),
-                    mv: (x, y),
-                });
-            }
-            out
-        })
+                out
+            })
+        }))
     }
 }
 
