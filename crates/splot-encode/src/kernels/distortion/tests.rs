@@ -49,7 +49,7 @@ fn costs<T: ReconSample>(
     kernels.residual(crate::simd_backend(), (a, sa), (b, sb), dims, &mut residual);
     (
         kernels.sad(a, sa, b, sb, dims),
-        kernels.sse(a, sa, b, sb, dims),
+        kernels.sse(crate::simd_backend(), (a, sa), (b, sb), dims),
         kernels.satd(a, sa, b, sb, dims),
         residual,
     )
@@ -67,7 +67,7 @@ fn check_block<T: ReconSample>((w, h): (usize, usize), (sa, sb): (usize, usize),
     if w >= 8 && h >= 8 {
         let (dims, zeros) = (BlockDims::SQUARE_8, [T::default(); 64]);
         let sad = ScalarKernels.sad(a.0, sa, &zeros, 8, dims);
-        let sse = ScalarKernels.sse(a.0, sa, &zeros, 8, dims);
+        let sse = ScalarKernels.sse(None, (a.0, sa), (&zeros, 8), dims);
         assert_eq!(super::moments8x8(a.0, sa), (u64::from(sad), sse));
         let satd = ScalarKernels.satd(a.0, sa, b.0, sb, dims);
         assert_eq!(super::satd_with(crate::simd_backend(), a, b, dims), satd);
@@ -216,7 +216,10 @@ fn check_rows<T: ReconSample>() {
         assert_eq!(SimdKernels.sse_row(&a, &b), sse, "{len}");
         assert_eq!(SimdKernels.sse_row(&b, &a), sse, "{len}");
         let rows = [(&a[..], &b[..]), (&b[..], &a[..]), (&a[..0], &b[..])];
-        assert_eq!(super::sse_rows(rows.into_iter()), 2 * sse);
+        assert_eq!(
+            super::sse_rows(crate::simd_backend(), rows.into_iter()),
+            2 * sse
+        );
         let pairs = a.iter().zip(&b);
         let diffs: Vec<_> = pairs
             .map(|(a, b)| a.to_u16().abs_diff(b.to_u16()))

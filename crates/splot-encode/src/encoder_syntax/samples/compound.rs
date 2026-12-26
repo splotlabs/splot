@@ -222,7 +222,8 @@ impl<T: ReconSample> TileSamples<T> {
             );
             let mut cost = 4096 * sse.cast_signed();
             if shown != (w, h) {
-                let sse = |a, b| visible_sse(a, b, (w, h), shown).map(u64::cast_signed);
+                let sse =
+                    |a, b| visible_sse(self.backend, a, b, (w, h), shown).map(u64::cast_signed);
                 let (s, p0, p1) = ((source, stride), (p0, w), (p1, w));
                 cost += average - 1024 * (2 * (sse(s, p0)? + sse(s, p1)?) - sse(p0, p1)?);
             }

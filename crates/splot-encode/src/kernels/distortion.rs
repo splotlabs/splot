@@ -644,11 +644,14 @@ pub(super) const SSE_BATCH: usize = 32_768;
 
 /// [`sse_row_scalar`] in 16 lanes.
 pub(super) fn sse_row_simd<T: ReconSample>(a: &[T], b: &[T]) -> u64 {
-    sse_rows(core::iter::once((a, b)))
+    sse_rows(crate::simd_backend(), core::iter::once((a, b)))
 }
 
-pub(crate) fn sse_rows<'a, T: ReconSample>(rows: impl Iterator<Item = (&'a [T], &'a [T])>) -> u64 {
-    super::encode_simd!(simd => error_moments::<_, _, false>(simd, rows).1)
+pub(crate) fn sse_rows<'a, T: ReconSample>(
+    backend: Option<SimdBackend>,
+    rows: impl Iterator<Item = (&'a [T], &'a [T])>,
+) -> u64 {
+    super::encode_simd!(backend, simd => error_moments::<_, _, false>(simd, rows).1)
 }
 
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
@@ -762,10 +765,9 @@ pub(crate) fn abs_diff_row<T: ReconSample>(a: &[T], b: &[T]) -> (u32, u16) {
 
 #[cfg(test)]
 pub(super) fn sse_scalar<T: ReconSample>(
-    src: &[T],
-    src_stride: usize,
-    pred: &[T],
-    pred_stride: usize,
+    _: Option<SimdBackend>,
+    (src, src_stride): (&[T], usize),
+    (pred, pred_stride): (&[T], usize),
     dims: BlockDims,
 ) -> u64 {
     row_pairs(src, src_stride, pred, pred_stride, dims)
@@ -774,21 +776,25 @@ pub(super) fn sse_scalar<T: ReconSample>(
 }
 
 pub(super) fn sse_simd<T: ReconSample>(
-    src: &[T],
-    src_stride: usize,
-    pred: &[T],
-    pred_stride: usize,
+    backend: Option<SimdBackend>,
+    (src, src_stride): (&[T], usize),
+    (pred, pred_stride): (&[T], usize),
     dims: BlockDims,
 ) -> u64 {
     if dims.width() * dims.height() > SSE_BATCH {
         let height = dims.height() / 2;
         let half = |y: usize| {
             let (a, b) = (&src[y * src_stride..], &pred[y * pred_stride..]);
-            sse_simd(a, src_stride, b, pred_stride, BlockDims { height, ..dims })
+            sse_simd(
+                backend,
+                (a, src_stride),
+                (b, pred_stride),
+                BlockDims { height, ..dims },
+            )
         };
         return half(0) + half(height);
     }
-    super::encode_simd!(simd => sse_block(simd, (src, src_stride), (pred, pred_stride), dims))
+    super::encode_simd!(backend, simd => sse_block(simd, (src, src_stride), (pred, pred_stride), dims))
 }
 
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]

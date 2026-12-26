@@ -160,7 +160,7 @@ impl BvSearch {
         if x + w > self.width || cells.clone().any(new) {
             return false;
         }
-        let cost = |dy, dx| copy_cost(plane, (x, y, w, h), &valid, (dy, dx));
+        let cost = |dy, dx| copy_cost(self.backend, plane, (x, y, w, h), &valid, (dy, dx));
         let limits = (MAX_EXACT_SCAN, MAX_EXACT_SCAN, 0);
         let score = |_, sse| u128::from(sse);
         cells
@@ -381,7 +381,9 @@ impl BvSearch {
             Some((refs, lambda, _)) => approx_bv_rd(mv, sse, refs, lambda),
             None => u128::from(sse),
         };
-        let cost = |dy: i64, dx: i64| copy_cost((luma, stride), (x, y, w, h), &valid, (dy, dx));
+        let cost = |dy: i64, dx: i64| {
+            copy_cost(self.backend, (luma, stride), (x, y, w, h), &valid, (dy, dx))
+        };
         let mut best: Option<([i32; 2], u64, u128)> = None;
         if w < SIDE || h < SIDE {
             if !small {
@@ -700,6 +702,7 @@ fn insert_head(heads: &mut [(u32, u32)], hash: u32, at: u32) -> Option<u32> {
 /// `w x h` luma block at `(x, y)`, `None` when `valid` refuses it or it
 /// leaves `luma`.
 pub(crate) fn copy_cost<T: ReconSample>(
+    backend: Option<splot_core::simd::SimdBackend>,
     (luma, stride): (&[T], usize),
     (x, y, w, h): (usize, usize, usize, usize),
     valid: &impl Fn([i32; 2]) -> bool,
@@ -716,7 +719,10 @@ pub(crate) fn copy_cost<T: ReconSample>(
     if source.len() < (h - 1) * stride + w {
         return None;
     }
-    Some((mv, kernels().sse(block, stride, source, stride, dims)))
+    Some((
+        mv,
+        kernels().sse(backend, (block, stride), (source, stride), dims),
+    ))
 }
 
 /// The vector and mean-removed (DC-invariant) squared error of the copy
@@ -938,6 +944,7 @@ fn approx_bv_rd(mv: [i32; 2], sse: u64, refs: &[MotionVector], lambda: Lambda) -
 /// `seed_mv`, `refs` and usual distances reach; `None` when `valid` accepts
 /// none of them.
 pub(crate) fn step_search<T: ReconSample>(
+    backend: Option<splot_core::simd::SimdBackend>,
     (luma, stride): (&[T], usize),
     rect: (usize, usize, usize, usize),
     valid: &impl Fn([i32; 2]) -> bool,
@@ -986,7 +993,7 @@ pub(crate) fn step_search<T: ReconSample>(
     };
     let mut best: Option<(u128, [i32; 2], u64)> = None;
     let mut eval = |(dy, dx): (i64, i64)| {
-        if let Some((mv, sse)) = copy_cost((luma, stride), rect, valid, (dy, dx)) {
+        if let Some((mv, sse)) = copy_cost(backend, (luma, stride), rect, valid, (dy, dx)) {
             let j = approx_bv_rd(mv, sse, refs, lambda);
             if best.is_none_or(|(bj, ..)| j < bj) {
                 best = Some((j, mv, sse));
@@ -1019,7 +1026,7 @@ pub(crate) fn step_search<T: ReconSample>(
         let (cy, cx) = (i64::from(best_mv[0] / 8), i64::from(best_mv[1] / 8));
         for &(dr, dc) in &dirs {
             let (ny, nx) = (cy + dr * step, cx + dc * step);
-            if let Some((mv, sse)) = copy_cost((luma, stride), rect, valid, (ny, nx)) {
+            if let Some((mv, sse)) = copy_cost(backend, (luma, stride), rect, valid, (ny, nx)) {
                 let j = approx_bv_rd(mv, sse, refs, lambda);
                 if j < best_j {
                     best_j = j;

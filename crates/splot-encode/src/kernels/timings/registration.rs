@@ -442,7 +442,12 @@ fn distortion_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &
         pair!(workload("sad"), "encoder-sad", || (), |kernel, ()| kernel
             .sad(black_box(src), stride, black_box(pred), stride, dims));
         pair!(workload("sse"), "encoder-sse", || (), |kernel, ()| kernel
-            .sse(black_box(src), stride, black_box(pred), stride, dims));
+            .sse(
+                backend,
+                (black_box(src), stride),
+                (black_box(pred), stride),
+                dims
+            ));
         let satd = format!("encoder-satd-tile{}", distortion::satd_tile(dims));
         let wide = |name| Implementation::with_v4(name, depth == BitDepth::Ten && width >= 32);
         pair!(workload("satd"), wide(&satd), || (), |kernel, ()| kernel
