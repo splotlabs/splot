@@ -27,6 +27,7 @@ fn check_word_lanes(be: splot_core::simd::SimdBackend) {
         (8, 8),
         (12, 3),
         (16, 4),
+        (16, 33),
         (20, 4),
         (32, 8),
         (64, 4),
