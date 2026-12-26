@@ -125,8 +125,7 @@ pub(crate) fn filter_frame(
                 0 => display.checked_add(distance),
                 _ => display.checked_sub(distance),
             };
-            let scene = plan.scene.start..plan.scene.end;
-            let other = other.filter(|other| *open && scene.contains(other));
+            let other = other.filter(|other| *open && plan.scene.contains(other));
             match other.and_then(neighbour) {
                 Some(found) => neighbours.push(found),
                 None => *open = false,

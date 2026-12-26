@@ -307,7 +307,7 @@ fn scene_cuts_start_key_frames_or_intra_only_frames() {
                     .filter_map(|slot: usize| slots[slot])
                     .collect();
                 if !frame.starts_scene() {
-                    let scene = frame.scene.start..frame.scene.end;
+                    let scene = frame.scene;
                     assert!(scene.contains(&frame.display_index), "{cuts:?} {frame:?}");
                     assert!(!references.is_empty(), "{cuts:?} {frame:?}");
                     assert!(references.iter().all(|frame| scene.contains(frame)));
@@ -328,13 +328,10 @@ fn scene_cuts_start_key_frames_or_intra_only_frames() {
         assert_eq!(shown(|frame| frame.intra_only), intra_only);
     }
     let mut planner = planner;
-    planner.plan(1).unwrap();
     planner.request_key(3);
-    assert_eq!(
-        planner.next_key(),
-        3,
-        "a requested key frame at any distance"
-    );
+    assert_eq!(planner.key_distance(), 3);
+    planner.plan(1).unwrap();
+    assert_eq!(planner.next_key(), 3, "a requested key frame is never near");
     let mut planner = GopPlanner::new(NonZeroU32::new(8).unwrap(), 8).with_open_loop_key(1);
     planner.plan(1).unwrap();
     planner.add_cut(8);

@@ -48,6 +48,7 @@
 //! frame's quantizer, else quarter-pel.
 
 use core::num::NonZeroU32;
+use core::range::Range;
 
 use splot_core::types::{EmbeddedLayerId, TemporalLayerId};
 
@@ -63,15 +64,6 @@ const DEFAULT_ORDER_HINT_BITS: u8 = 8;
 
 /// See [`GopPlanner::min_key_distance`].
 const MIN_KEY_DISTANCE: u64 = 16;
-
-/// The display indices of the frames from a scene cut or a closed-loop key
-/// frame up to the next cut or key frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Scene {
-    pub(crate) start: u64,
-    /// The first frame after the scene.
-    pub(crate) end: u64,
-}
 
 /// The plan of one coded frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,8 +118,9 @@ pub(crate) struct GopFrame {
     pub(crate) leading: bool,
     /// A layer-0 inter frame coded as a `SWITCH_FRAME` (§ 5.18.2).
     pub(crate) switch: Option<SwitchKind>,
-    /// The scene of the frame, up to the end that is known when it is planned.
-    pub(crate) scene: Scene,
+    /// The display indices of its scene: from a scene cut or a closed-loop key
+    /// frame up to the next one that is known when the frame is planned.
+    pub(crate) scene: Range<u64>,
 }
 
 impl GopFrame {
@@ -278,8 +271,9 @@ pub(crate) struct GopPlanner {
     hint_base: u64,
     /// Display index of the next key frame `keyint` frames after the last one.
     scheduled_key: u64,
-    /// The first frame of the scene of the last planned frame.
-    scene_start: u64,
+    /// The scene of the last planned frame, see [`GopFrame::scene`]; its end is
+    /// not used.
+    scene: Range<u64>,
     /// Requested key frames not planned yet, ascending.
     requested_keys: Vec<u64>,
     /// Scene cuts not planned yet, ascending.
@@ -378,7 +372,7 @@ impl GopPlanner {
             key_display: 0,
             hint_base: 0,
             scheduled_key: 0,
-            scene_start: 0,
+            scene: Range::default(),
             requested_keys: Vec::new(),
             cuts: Vec::new(),
             flashes: Vec::new(),
@@ -454,7 +448,6 @@ impl GopPlanner {
             key_display: start_display,
             hint_base: start_display,
             scheduled_key: start_display,
-            scene_start: start_display,
             ..self
         }
     }
@@ -635,9 +628,6 @@ impl GopPlanner {
     /// or not.
     pub(crate) fn set_window(&mut self, frames: usize) {
         let next = self.next_display;
-        for frames in [&mut self.requested_keys, &mut self.cuts, &mut self.flashes] {
-            frames.retain(|&frame| frame >= next);
-        }
         self.window_end = (next + frames as u64).saturating_sub(1);
     }
 
@@ -668,13 +658,18 @@ impl GopPlanner {
         }
     }
 
-    /// The next key frame that is not a periodic one: a requested one, or a
-    /// scene cut that is not too near the last key frame.
+    /// The first requested key frame after the key frame `key`, or the first
+    /// scene cut that is not too near to it.
+    fn key_after(&self, key: u64) -> Option<u64> {
+        let first = key + self.min_key_distance().min(self.keyint);
+        let requested = self.requested_keys.iter().copied();
+        let requested = requested.filter(|&frame| frame > key);
+        requested.chain(self.cut_from(first)).min()
+    }
+
+    /// The next key frame that is not a periodic one.
     fn early_key(&self) -> Option<u64> {
-        let first = (self.scheduled_key + self.min_key_distance()).saturating_sub(self.keyint);
-        let first = first.min(self.scheduled_key);
-        let requested = self.requested_keys.first().copied();
-        requested.into_iter().chain(self.cut_from(first)).min()
+        self.key_after(self.scheduled_key.saturating_sub(self.keyint))
     }
 
     /// The first scene cut or key frame from `display_index` on.
@@ -746,7 +741,7 @@ impl GopPlanner {
     pub(crate) fn key_distance(&self) -> usize {
         let next = self.next_display;
         let key = Some(self.next_key()).filter(|&key| key > next);
-        let key = key.or_else(|| self.cut_from(next + self.min_key_distance()));
+        let key = key.or_else(|| self.key_after(next));
         let frames = key.map_or(self.keyint, |key| (key - next).min(self.keyint));
         usize::try_from(frames).unwrap_or(usize::MAX)
     }
@@ -812,7 +807,7 @@ impl GopPlanner {
         }
         let starts_scene = self.starts_scene();
         if starts_scene {
-            self.scene_start = first;
+            self.scene.start = first;
         }
         if first == key_at {
             self.flush_pending_sef(&mut steps);
@@ -886,7 +881,7 @@ impl GopPlanner {
             }
         }
         self.next_display = last + 1;
-        for frames in [&mut self.requested_keys, &mut self.cuts] {
+        for frames in [&mut self.requested_keys, &mut self.cuts, &mut self.flashes] {
             frames.retain(|&frame| frame > last);
         }
         let end = self.next_scene(last + 1);
@@ -1085,7 +1080,7 @@ impl GopPlanner {
         } else {
             held_slots
         };
-        if display_index != self.scene_start {
+        if display_index != self.scene.start {
             ref_slots &= self.held_slots(0..pool_end, |held| self.in_scene(held));
         }
         let primary_slot = (0..pool_end)
@@ -1136,7 +1131,7 @@ impl GopPlanner {
             open_loop,
             leading: self.leading(display_index),
             switch,
-            scene: self.scene(),
+            scene: self.scene,
         };
         self.next_frame += 1;
         self.after_output = closes_temporal_unit;
@@ -1149,15 +1144,7 @@ impl GopPlanner {
     }
 
     fn in_scene(&self, held: &Slot) -> bool {
-        held.display_index >= self.scene_start
-    }
-
-    /// The scene of the frame being planned; [`Self::plan`] sets its end.
-    const fn scene(&self) -> Scene {
-        Scene {
-            start: self.scene_start,
-            end: u64::MAX,
-        }
+        held.display_index >= self.scene.start
     }
 
     /// The slots that a frame of `layer` references under
@@ -1222,7 +1209,7 @@ impl GopPlanner {
             open_loop: false,
             leading: false,
             switch: None,
-            scene: self.scene(),
+            scene: self.scene,
         };
         self.next_frame += 1;
         self.after_output = true;
@@ -1274,7 +1261,7 @@ impl GopPlanner {
             open_loop: false,
             leading: false,
             switch: Some(SwitchKind::Ras),
-            scene: self.scene(),
+            scene: self.scene,
             tlayer: TemporalLayerId::BASE,
             mlayer: EmbeddedLayerId::BASE,
         };

@@ -1067,10 +1067,8 @@ impl Encoder {
                 }
                 len = planner.len_off_flash(len);
             }
+            steps_count += usize::from(!planner.starts_scene());
             let added = planner.plan(len)?;
-            let starts_scene = added
-                .first()
-                .is_some_and(|step| matches!(step, GopStep::Code(frame) if frame.starts_scene()));
             plan.extend(added.into_iter().filter_map(|step| match step {
                 GopStep::Code(frame)
                     if frame.mlayer == splot_core::types::EmbeddedLayerId::BASE =>
@@ -1081,9 +1079,6 @@ impl Encoder {
             }));
             remaining -= len;
             planned += len;
-            if !starts_scene {
-                steps_count += 1;
-            }
         }
         let next = self.planner.next_display();
         let first = self.coding.as_ref().map_or(next, |run| run.first);
