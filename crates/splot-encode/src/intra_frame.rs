@@ -1122,6 +1122,7 @@ impl IntraFrameCoder {
             let (lambda, target, block_qindex) = crate::fast_md::resolve_superblock_quant(
                 writer.syntax_mut(),
                 coder,
+                (root, sb),
                 &self.preset,
                 tools.0.segmentation.as_ref(),
                 sb_quant.get(index).copied(),
@@ -1129,9 +1130,6 @@ impl IntraFrameCoder {
                 (qindex, bit_depth, lambda),
                 wavefront,
             )?;
-            if let Some(importance) = &mut coder.importance {
-                importance.start((root.col4() * 4, root.row4() * 4, sb, sb), lambda);
-            }
             coder.trace = trace.as_ref().and_then(|trace| {
                 trace.superblock(writer.tile(), root, (block_qindex, lambda, segment))
             });

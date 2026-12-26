@@ -8,7 +8,9 @@ use super::{
     BlockLog, MAX_SUPERBLOCK_MOVE, QINDEX_PER_IMPORTANCE_OCTAVE, quant_of, snap_delta_q_grid,
     ssim_lambda_log2,
 };
+use crate::encoder_syntax::PartitionNode;
 use crate::frame::SourceFrame;
+use crate::intra_frame::SourceResidualCoder;
 use crate::preset::PresetParams;
 use crate::rd::Lambda;
 
@@ -91,6 +93,26 @@ impl<'a> SuperblockImportance<'a> {
     pub(crate) fn leaf_lambda(&self, leaf: (usize, usize, usize, usize)) -> Lambda {
         let sum = self.frame.sum(leaf);
         self.lambda.scaled(self.frame.lambda_log2(sum, self.sum))
+    }
+}
+
+impl SourceResidualCoder<'_> {
+    /// Starts the superblock of `side` luma samples at `root`, which codes at
+    /// `qindex` and `lambda`.
+    pub(crate) fn start_superblock(
+        &mut self,
+        (root, side): (PartitionNode, usize),
+        (qindex, lambda): (u32, Lambda),
+    ) {
+        self.set_quantizer(qindex, lambda);
+        if let Some(importance) = &mut self.importance {
+            importance.start((root.col4() * 4, root.row4() * 4, side, side), lambda);
+        }
+    }
+
+    /// The lambda of the superblock, for the costs of leaves with their own.
+    pub(crate) fn superblock_lambda(&self) -> Lambda {
+        self.importance.map_or(self.lambda, |blocks| blocks.lambda)
     }
 }
 

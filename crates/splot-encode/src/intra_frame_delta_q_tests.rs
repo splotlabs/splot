@@ -325,14 +325,15 @@ fn ssim_tuned_streams_decode_to_the_encoder_recon_on_any_thread_count() {
 }
 
 /// `Tune::Ssim` and `Tune::Vq` with the temporal model, and a strength that
-/// moves the lambda of leaves but no superblock qindex, write the same bytes at
-/// wavefront presets on any thread count.
+/// moves the lambda of leaves but no superblock qindex in the search with trials
+/// and in the single pass, write the same bytes on any thread count.
 #[test]
 fn tuned_wavefront_streams_are_thread_count_invariant() {
     let cases = [
         (crate::Tune::Ssim, 9, 100),
         (crate::Tune::Vq, 9, 100),
         (crate::Tune::Psnr, 8, 4),
+        (crate::Tune::Psnr, 10, 4),
     ];
     each_case(cases, |(tune, preset, strength)| {
         let config = Config {
@@ -342,10 +343,13 @@ fn tuned_wavefront_streams_are_thread_count_invariant() {
         let stream =
             |strength, threads| tpl_stream_of(config.clone(), strength, threads, half_flat_frame);
         let (units, _, tools) = stream(strength, 1);
-        assert!(stream(strength, 2).0 == units, "{tune:?}: 2 threads");
+        assert!(
+            stream(strength, 2).0 == units,
+            "{tune:?} {preset}: 2 threads"
+        );
         if tune == crate::Tune::Psnr {
             assert!(tools.iter().all(|t| !t[0]), "{tools:?}");
-            assert!(stream(0, 1).0 != units, "no leaf moves");
+            assert!(stream(0, 1).0 != units, "{preset}: no leaf moves");
         }
     });
 }

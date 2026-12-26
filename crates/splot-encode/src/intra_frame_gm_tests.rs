@@ -349,7 +349,7 @@ fn the_encoder_estimates_and_codes_global_motion() {
 /// the wedge ranking by cell sums, the TCQ multiplier, the key-frame filter,
 /// BAWP only where the brightness changes, superblock moves by quantization
 /// noise, a temporal filter that weighs neighbours by it, and leaf lambdas.
-const LEVEL_1_GOLDEN: u64 = 9_807_048_592_972_518_015;
+const LEVEL_1_GOLDEN: u64 = 7_191_340_497_583_942_639;
 
 pub(super) fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
