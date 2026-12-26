@@ -351,6 +351,21 @@ pub(super) fn group_sads<S: Simd>(simd: S, a: u8x32<S>, b: u8x32<S>) -> u16x16<S
         let sums: u8x32<S> = sad_epu8(t, a.into(), b.into()).simd_into(simd);
         return sums.bitcast();
     }
+    #[cfg(target_arch = "x86_64")]
+    if let Some(t) = simd.level().as_sse2() {
+        use core::arch::x86_64::{__m128i, _mm_sad_epu8};
+        fearless_simd::kernel!(
+            #[inline]
+            fn sad_epu8(_t: Sse2, a: __m128i, b: __m128i) -> __m128i {
+                _mm_sad_epu8(a, b)
+            }
+        );
+        let (a0, a1) = a.split();
+        let (b0, b1) = b.split();
+        let lo: u8x16<S> = sad_epu8(t, a0.into(), b0.into()).simd_into(simd);
+        let hi: u8x16<S> = sad_epu8(t, a1.into(), b1.into()).simd_into(simd);
+        return lo.combine(hi).bitcast();
+    }
     simd.pairwise_widening_add_u8x32(a.max(b) - a.min(b))
 }
 
@@ -366,13 +381,13 @@ pub(super) fn byte_sad<S: Simd>(simd: S, pairs: &[[u8x32<S>; 2]]) -> u32x8<S> {
     pair_groups(simd, sums)
 }
 
-/// Adds the lanes of each pair in a sum of [`group_sads`]. On AVX2 the first
+/// Adds the lanes of each pair in a sum of [`group_sads`]. On x86-64 the first
 /// lane of a group already holds its complete sum.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
 pub(super) fn pair_groups<S: Simd>(simd: S, sums: u16x16<S>) -> u32x8<S> {
     #[cfg(target_arch = "x86_64")]
-    if simd.level().as_avx2().is_some() {
+    if simd.level().as_sse2().is_some() {
         return sums.bitcast();
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -881,6 +896,7 @@ pub(super) fn sad_row_scalar<T: ReconSample>(
 
 /// [`sad_row_scalar`] with 16 candidates per lane group in `u16` accumulators
 /// (8 for narrow rows), avoiding per-pixel widening.
+#[inline]
 pub(super) fn sad_row_simd<T: ReconSample>(
     src: &[T],
     src_stride: usize,
@@ -891,6 +907,9 @@ pub(super) fn sad_row_simd<T: ReconSample>(
 ) {
     if out.is_empty() {
         return;
+    }
+    if dims == BlockDims::SQUARE_8 {
+        return super::motion::sad8x8_row((src, src_stride), (pred, pred_stride), out);
     }
     if dims.width() == 4
         && out.len() >= 16
@@ -960,7 +979,9 @@ pub(super) fn register_sad_row<T: ReconSample>(
     let scalar = |dst: &mut Vec<u32>| {
         ScalarKernels.sad_row(src, stride, pred, pred_stride, dims, &mut dst[..count]);
     };
-    let id = if admitted && prefer_candidate_lanes::<T>(dims, count) {
+    let id = if dims == BlockDims::SQUARE_8 {
+        "encoder-sad-row-offsets"
+    } else if admitted && prefer_candidate_lanes::<T>(dims, count) {
         LANES.1
     } else {
         BLOCKS.1

@@ -354,7 +354,7 @@ fn bilinear_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T
         let (dims, stride) = (BlockDims::new(side, side).unwrap(), side + 21);
         let src = &source[..(side - 1) * stride + side];
         let pred = &prediction[..=side * stride + side];
-        for frac in [(4, 0), (3, 0), (0, 3), (4, 4), (3, 5)] {
+        for frac in [(4, 0), (0, 4), (3, 0), (0, 3), (4, 4), (3, 5)] {
             let (xf, yf) = frac;
             Workload::new(
                 depth,
@@ -370,7 +370,7 @@ fn bilinear_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T
             .entry(
                 Implementation::with_v4(
                     "encoder-bilinear-sad",
-                    depth == BitDepth::Ten && side >= 32 && matches!(frac, (4, 0 | 4) | (0, 4)),
+                    depth == BitDepth::Ten && side >= 32 && frac == (0, 4),
                 ),
                 || (),
                 |()| bilinear::tests::sad_scalar((src, stride), (pred, stride), (side, side), frac, 1),

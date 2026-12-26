@@ -310,7 +310,10 @@ pub(crate) fn fast_bilinear_sad<T: ReconSample>(
     frac: (u32, u32),
     row_step: usize,
 ) -> u64 {
-    if let (Some(src_samples), Some(pred_samples)) = (T::u16_slice(src.0), T::u16_slice(pred.0))
+    if frac == (0, 4)
+        && row_step == 1
+        && dims.width() >= 32
+        && let (Some(src_samples), Some(pred_samples)) = (T::u16_slice(src.0), T::u16_slice(pred.0))
         && let Some(sum) = splot_recon::encode_v4::motion::fast_bilinear_sad_v4(
             crate::simd_backend(),
             (src_samples, src.1),
