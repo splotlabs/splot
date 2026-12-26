@@ -176,7 +176,7 @@ preset_table! {
                                [  Off,   All,   All,   All,   All,Splits,Splits,   Off,   Off,   Off,   Off],
                                [  Off,   All,   All,   All,   All,Splits,Splits,   Off,   Off,   Off,   Off]]) },
         "Estimate the residual cost from the prediction during the search, and code the residual of the chosen tree only."
-        estimate_residual:     frames([[false, false, false, false, false, false, false,  true,  true,  true,  true]; 4]),
+        estimate_residual:     frames([[false, false, false, false, false, false, false, false,  true,  true,  true]; 4]),
         "Maximum distance from an intra refresh for the reference-based intra search check."
         ref_intra_refresh:     [    4,     4,     4,     4,     4,     4,     4,     4,     4,     4,     4],
         "Allow separate luma and chroma partition trees."
@@ -235,9 +235,9 @@ preset_table! {
                                [ true; 11],
                                [false; 11], [false; 11]]),
         "Run the quantization trellis in each leaf's final trial during partition search."
-        tcq_search_trellis:    [ true,  true,  true,  true,  true,  true,  true,  true, false, false, false],
+        tcq_search_trellis:    [ true,  true,  true,  true,  true,  true,  true,  true,  true, false, false],
         "Run the quantization trellis during luma transform search and before the chroma search."
-        tcq_type_trellis:      [ true,  true,  true,  true,  true,  true,  true, false, false, false, false],
+        tcq_type_trellis:      [ true,  true,  true,  true,  true,  true,  true,  true,  true, false, false],
         "Depth of the luma transform-type search. Zero uses DCT_DCT for each intra luma block."
         tx_type_depth:         frames([
                                [    8,     8,     8,     8,     8,     8,     8,     3,     3,     2,     2],
@@ -293,7 +293,7 @@ preset_table! {
         "Skip compound search, and TIP in the single pass, below this mean open-loop SAD per sample, in sixteenths. Zero disables this check."
         compound_skip_sad:     [   16,    16,    16,    24,    24,    24,    24,    24,    24,    24,    24],
         "Prune inter references whose coarse open-loop SAD exceeds the best by more than this margin, in sixteenths. Zero disables this check."
-        hme_ref_prune:         [    0,     0,     0,     0,     0,     0,     0,     2,     2,     2,     2],
+        hme_ref_prune:         [    0,     0,     0,     0,     0,     0,     0,     0,     0,     2,     2],
         "Extra reference candidates within this cost margin, in sixteenths, receive a NEWMV trial. Use 255 to search all references."
         newmv_ref_margin:      frames([
                                [  255,   255,   255,   255,   255,   255,   255,   255,     0,     0,     0],
@@ -402,9 +402,9 @@ preset_table! {
         "Score use_optflow in the compound shortlist and compare compound types against it on REFINE_SWITCHABLE frames. Requires opfl or opfl_refine_choose."
         optflow_typed_rank:    [false, false, false, false, false, false, false, false, false, false, false],
         "Allow decoder-side motion vector refinement."
-        refinemv:              [ true,  true,  true,  true,  true,  true,  true,  true, false, false, false],
+        refinemv:              [ true,  true,  true,  true,  true,  true,  true,  true,  true, false, false],
         "Refine TIP motion vectors. Requires opfl or refinemv."
-        tip_refinemv:          [ true,  true,  true,  true,  true,  true,  true,  true, false, false, false],
+        tip_refinemv:          [ true,  true,  true,  true,  true,  true,  true,  true,  true, false, false],
         "Warped motion search level. Zero disables warp." [0, 3]
         warp:                  [    2,     1,     1,     1,     1,     1,     1,     1,     0,     0,     0],
         "Global motion search level. Zero disables global motion search." [0, 2]

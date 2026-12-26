@@ -91,7 +91,7 @@ pub struct PresetParams {
     /// in every row: its gain per CPU does not beat the next slower row.
     pub parity_hiding: bool,
     /// The frames that quantize with TCQ (`allow_tcq`); they code no parity
-    /// hiding. Key and base frames at p0-p7.
+    /// hiding. Key and base frames.
     pub tcq: Levels<bool>,
     /// The final trial of each leaf in the partition search runs the TCQ
     /// trellis; off, it prices TCQ blocks as plain levels and only the frame
@@ -99,7 +99,7 @@ pub struct PresetParams {
     pub tcq_search_trellis: bool,
     /// The luma transform-type search and the luma trial before the chroma
     /// search run the TCQ trellis; off, they price TCQ blocks as plain
-    /// levels. On from p0 to p6. It acts on the TCQ frames only (key and
+    /// levels. On from p0 to p8. It acts on the TCQ frames only (key and
     /// base).
     pub tcq_type_trellis: bool,
     /// The candidates of a mode, transform-partition or leaf choice that
@@ -827,12 +827,12 @@ pub struct PresetParams {
     pub optflow_typed_rank: bool,
     /// Decoder-side vector refinement (`enable_refinemv`): compound blocks
     /// with a past and a future reference may code `use_refinemv`. On at
-    /// p0-p7.
+    /// p0-p8.
     pub refinemv: bool,
     /// TIP refinement (`enable_tip_refinemv`): with `tip` and `opfl` or
     /// `refinemv`, TIP blocks and TIP output frames refine their projected
     /// vectors, and frames with a past and a future reference code no TIP
-    /// weight; the `tip = 2` weight search is skipped. On at p0-p7.
+    /// weight; the `tip = 2` weight search is skipped. On at p0-p8.
     pub tip_refinemv: bool,
     /// Warped motion (`seq_enabled_motion_modes` `LOCALWARP`, `DELTAWARP`,
     /// `EXTENDWARP`), `0..=3`: inter frames code `allow_warpmv_mode`, at `1`
