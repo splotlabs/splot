@@ -27,7 +27,7 @@ use std::sync::Arc;
 use splot_parallel::WorkerPool;
 
 use crate::frame::{SourceFrame, SourcePlanes};
-use crate::kernels::motion::{Grid, Motion, WAYS, half_row, luma_row, sad8x8};
+use crate::kernels::motion::{Grid, Motion, WAYS, block_sads, half_row, luma_row};
 use crate::preset::PresetParams;
 use fearless_simd::Simd;
 use splot_recon::{PlaneSize, PlaneSlice, ReconSample};
@@ -175,7 +175,10 @@ impl Plane {
 /// The minimum 8x8 SAD over the 3×3 neighbourhood of each centre. Ties
 /// favour the first centre, then rows and columns in `[0, -1, 1]` order.
 /// Keep the four-position search bound for candidates at the padded edge.
-pub(crate) fn best_near(
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(crate) fn best_near<S: Simd>(
+    simd: S,
     (current, reference): (&Plane, &Plane),
     (x, y): (i32, i32),
     centres: &[[i32; 2]],
@@ -188,7 +191,8 @@ pub(crate) fn best_near(
             let Some(candidate) = reference.block(left, top, 8 + WAYS - 1, 8) else {
                 continue;
             };
-            let values = sad8x8(
+            let values = block_sads(
+                simd,
                 (source, current.stride),
                 (candidate, reference.stride),
                 [1, 0, 2],
@@ -853,7 +857,7 @@ pub(crate) mod tests {
         assert_eq!(full.sample(63, 63), full.sample(4, 2));
         assert_eq!(full.sample(-1, -1), full.sample(0, 0));
         let x = (full.stride - full.pad - 10) as i32;
-        let pick = |dx| best_near((full, full), (x, 32), &[[dx, 0], [-1, 0]]);
+        let pick = |dx| crate::kernels::encode_simd!(simd => best_near(simd, (full, full), (x, 32), &[[dx, 0], [-1, 0]]));
         assert_eq!(pick(0), Some((0, [0, 0])));
         assert_eq!(pick(1), Some((0, [-1, 0])));
         let motion = search_pair(&frames, 1, Ranges::new(&PRESETS[6]), None);
