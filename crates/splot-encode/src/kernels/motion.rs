@@ -307,8 +307,75 @@ pub(super) fn sad8x8_row<T: ReconSample>(
     reference: (&[T], usize),
     out: &mut [u32],
 ) {
-    super::encode_simd!(simd => fill_sads(simd, source, reference, 0..out.len(), out));
+    super::encode_simd!(simd => {
+        #[cfg(target_arch = "x86_64")]
+        if out.len() >= 9
+            && let (Some(a), Some(b)) = (T::u8_slice(source.0), T::u8_slice(reference.0))
+            && let Some(t) = simd.level().as_avx2()
+        {
+            byte_offsets(t, (a, source.1), (b, reference.1), out);
+        } else {
+            fill_sads(simd, source, reference, 0..out.len(), out);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        fill_sads(simd, source, reference, 0..out.len(), out);
+    });
 }
+
+#[cfg(target_arch = "x86_64")]
+fearless_simd::kernel!(
+    /// Each 128-bit lane compares two four-byte halves at eight consecutive offsets.
+    /// A final eight-byte SAD on the upper halves supplies the ninth offset.
+    #[inline]
+    fn byte_offsets(t: Avx2, source: (&[u8], usize), reference: (&[u8], usize), out: &mut [u32]) {
+        use core::arch::x86_64::*;
+        use fearless_simd::SimdInto as _;
+        let (src, ss) = source;
+        let (refs, rs) = reference;
+        let src = window(src, ss, 8, 8);
+        let pair = |i: usize| {
+            let row =
+                |y: usize| _mm_set1_epi64x(i64::from_le_bytes(src[y * ss..].as_chunks().0[0]));
+            _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(row(i)), row(i + 1))
+        };
+        let rows = [pair(0), pair(2), pair(4), pair(6)];
+        let last = out.len() - 9;
+        let mut x = 0;
+        loop {
+            let block = window(&refs[x..], rs, 8, 16);
+            let row = |y: usize| u8x16::from_slice(t, &block[y * rs..][..16]).into();
+            let mut sums = _mm256_setzero_si256();
+            let mut end = _mm256_setzero_si256();
+            for (i, &a) in rows.iter().enumerate() {
+                let b = _mm256_inserti128_si256::<1>(
+                    _mm256_castsi128_si256(row(2 * i)),
+                    row(2 * i + 1),
+                );
+                let lo = _mm256_mpsadbw_epu8::<0>(b, a);
+                let hi = _mm256_mpsadbw_epu8::<0x2d>(b, a);
+                sums = _mm256_add_epi16(sums, _mm256_add_epi16(lo, hi));
+                if x == last {
+                    end = _mm256_add_epi64(end, _mm256_sad_epu8(a, b));
+                }
+            }
+            let both = _mm_add_epi16(
+                _mm256_castsi256_si128(sums),
+                _mm256_extracti128_si256::<1>(sums),
+            );
+            let costs: u32x8<_> = _mm256_cvtepu16_epi32(both).simd_into(t);
+            costs.store_slice(&mut out[x..x + 8]);
+            if x == last {
+                let tail = _mm_add_epi64(
+                    _mm256_castsi256_si128(end),
+                    _mm256_extracti128_si256::<1>(end),
+                );
+                out[x + 8] = _mm_extract_epi32::<2>(tail) as u32;
+                break;
+            }
+            x = (x + 8).min(last);
+        }
+    }
+);
 
 /// `out[i]`: the wrapping sum of each 2x2 group of a `cols`-wide grid of
 /// `input`, for the `(cols / 2) x (rows / 2)` groups that `out` holds.
