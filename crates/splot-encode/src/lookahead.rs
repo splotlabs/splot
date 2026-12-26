@@ -196,7 +196,11 @@ impl Lookahead {
             ratio >= SCENE_CUT_RATIO && before + (1000 - ratio) * SCENE_CUT_SAVING_DIVISOR < 1000
         };
         let last_cut = self.last_cut.take();
-        let ratio = self.cut_ratio((display_index, previous), self.fast_analysis)?;
+        let before = self.noise_ratio();
+        let mut ratio = self.cut_ratio((display_index, previous), self.fast_analysis)?;
+        if self.fast_analysis && (last_cut.is_some() || jumps(ratio, before)) {
+            ratio = self.cut_ratio((display_index, previous), false)?;
+        }
         if let Some((cut, before)) = last_cut
             && let Some(across) = self.cut_ratio((display_index, cut - 1), false)
             && across < ratio
@@ -207,16 +211,10 @@ impl Lookahead {
             self.after_cut = false;
             return Some(Jump::Flash(cut));
         }
-        let least = if self.ratios.len() < FIRST_FRAMES {
-            FIRST_CUT_RATIO
-        } else {
-            SCENE_CUT_RATIO
-        };
-        let before = self.noise_ratio();
         let cut = jumps(ratio, before)
             && !self.after_cut
-            && self.intra_sum(display_index)? >= MIN_CUT_INTRA_PER_BLOCK * blocks
-            && self.cut_ratio((display_index, previous), false)? >= least;
+            && (ratio >= FIRST_CUT_RATIO || self.ratios.len() >= FIRST_FRAMES)
+            && self.intra_sum(display_index)? >= MIN_CUT_INTRA_PER_BLOCK * blocks;
         self.last_cut = cut.then_some((display_index, before));
         self.ratios.push_back(ratio);
         if self.ratios.len() > CUT_HISTORY {

@@ -27,7 +27,6 @@ use crate::error::{Result, coding};
 use crate::frame::{SourceFrame, by_depth};
 use crate::gop::GopFrame;
 use crate::preset::PresetParams;
-use crate::rate_control::FrameType;
 use crate::tile_writer::{LeafChoice, PartitionTree, TileWriterError};
 use crate::tpl;
 
@@ -77,21 +76,18 @@ pub(crate) fn configure_frame(
     ),
     tools: &mut crate::gop::FrameTools,
 ) -> crate::error::Result<Vec<u8>> {
-    let probe = (preset.segmentation == 2
-        && plan.frame_type == FrameType::Inter
-        && !plan.intra_only
-        && plan.switch.is_none()
-        && !bru_enabled)
-        .then(|| {
-            plan.header(
-                view,
-                refs,
-                qindex,
-                &crate::headers::FrameFilterParams::default(),
-                *tools,
-            )
-        })
-        .transpose()?;
+    let probe =
+        (preset.segmentation == 2 && !plan.is_intra() && plan.switch.is_none() && !bru_enabled)
+            .then(|| {
+                plan.header(
+                    view,
+                    refs,
+                    qindex,
+                    &crate::headers::FrameFilterParams::default(),
+                    *tools,
+                )
+            })
+            .transpose()?;
     let Some(seg) = plan_frame(
         preset,
         plan,
@@ -149,10 +145,7 @@ pub(crate) fn plan_frame(
         }));
     }
 
-    let inter_eligible = plan.frame_type == FrameType::Inter
-        && !plan.intra_only
-        && plan.switch.is_none()
-        && !bru_enabled;
+    let inter_eligible = !plan.is_intra() && plan.switch.is_none() && !bru_enabled;
     let skip_ref = if inter_eligible {
         probe
             .and_then(|core| refs.skip_segment_ref_slot(core))

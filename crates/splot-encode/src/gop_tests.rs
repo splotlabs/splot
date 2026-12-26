@@ -272,12 +272,12 @@ fn plans_ippp_with_key_frames_every_keyint() {
 }
 
 /// Scene cuts are key frames and restart the count of `keyint`. A cut near a
-/// key frame is an intra-only frame. No mini-GOP crosses a cut, and only the
-/// first frame of a scene can reference the frames before it.
+/// key frame is an intra-only frame. No mini-GOP crosses a cut, and no frame
+/// references one of another scene. Each case has the cuts, the flashes among
+/// them, the key frames and the intra-only frames.
 #[test]
 fn scene_cuts_start_key_frames_or_intra_only_frames() {
     let planner = GopPlanner::new(NonZeroU32::new(40).unwrap(), 8);
-    // The cuts, the flashes among them, the key frames and the intra-only frames.
     let cases: [[&[u64]; 4]; 7] = [
         [&[], &[], &[0, 40, 80], &[]],
         [&[16, 30], &[], &[0, 16, 56, 96], &[30]],
@@ -335,6 +335,10 @@ fn scene_cuts_start_key_frames_or_intra_only_frames() {
         3,
         "a requested key frame at any distance"
     );
+    let mut planner = GopPlanner::new(NonZeroU32::new(8).unwrap(), 8).with_open_loop_key(1);
+    planner.plan(1).unwrap();
+    planner.add_cut(8);
+    assert_eq!(planner.next_len(20, false), Some(4), "no mini-GOP crosses");
 }
 
 /// The display indices of the coded frames of each wave with coded frames of
@@ -941,7 +945,8 @@ fn ras_frames_keep_only_the_key_frame() {
 /// `n`, a decoder that drops the frames above temporal layer `n` sees, in
 /// every frame it keeps, the same slots of that frame's layer or below as the
 /// full decoder (§ 6.4.1: the same order hint and reference map). The
-/// combinations that `PresetParams::validate` refuses are skipped.
+/// combinations that `PresetParams::validate` refuses are skipped. Each scene
+/// cut is a key frame.
 #[test]
 fn temporal_layers_keep_the_slots_of_each_operating_point() {
     for max_tlayer_id in 1..=3u8 {
@@ -967,6 +972,9 @@ fn temporal_layers_keep_the_slots_of_each_operating_point() {
                     .with_ref_slots(slots_used)
                     .with_implicit_output(true)
                     .with_max_tlayer_id(max_tlayer_id);
+                for cut in [5, 23, 24, 70, 75] {
+                    planner.add_cut(cut);
+                }
                 let mut steps = Vec::new();
                 let mut queued = 0;
                 for ended in core::iter::repeat_n(false, 300).chain([true]) {
@@ -986,6 +994,7 @@ fn temporal_layers_keep_the_slots_of_each_operating_point() {
                     let GopStep::Code(frame) = *step else {
                         continue;
                     };
+                    assert!(!frame.intra_only, "{case}: {frame:?}");
                     let tlayer = frame.tlayer.get();
                     assert_eq!(tlayer, frame.layer.min(max_tlayer_id), "{case}");
                     coded_layers[usize::from(tlayer)] += 1;

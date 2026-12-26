@@ -7,7 +7,8 @@
 //!
 //! The first frame and scene cuts use closed-loop keys. A cut less than
 //! `MIN_KEY_DISTANCE` frames after a key frame is an intra-only frame instead.
-//! No mini-GOP crosses a cut, and no frame references one before the cut.
+//! No mini-GOP crosses a cut, and no frame but a switch frame references one
+//! before the cut.
 //! With `open_loop_key` set to N, every Nth periodic key opens its mini-GOP as
 //! a hidden frame (§ 7.4.4). Explicit output pairs it with one regular frame
 //! (§ 6.17.2).
@@ -60,7 +61,7 @@ const DEFAULT_REF_SLOTS: usize = 8;
 /// Default `OrderHintBits` (§ 5.4.6): half the window is `128`.
 const DEFAULT_ORDER_HINT_BITS: u8 = 8;
 
-/// The fewest frames from a key frame to the key frame of a scene cut.
+/// See [`GopPlanner::min_key_distance`].
 const MIN_KEY_DISTANCE: u64 = 16;
 
 /// The display indices of the frames from a scene cut or a closed-loop key
@@ -656,10 +657,22 @@ impl GopPlanner {
         cuts.find(|&cut| cut >= display_index && !self.is_flash(cut))
     }
 
+    /// The fewest frames from a key frame to the key frame of a scene cut. With
+    /// temporal layers each cut is a key frame, which empties the slots that the
+    /// frames of the higher layers may not take from the scene before.
+    const fn min_key_distance(&self) -> u64 {
+        if self.max_tlayer_id > 0 {
+            1
+        } else {
+            MIN_KEY_DISTANCE
+        }
+    }
+
     /// The next key frame that is not a periodic one: a requested one, or a
-    /// scene cut at least [`MIN_KEY_DISTANCE`] frames after the last key frame.
+    /// scene cut that is not too near the last key frame.
     fn early_key(&self) -> Option<u64> {
-        let first = (self.scheduled_key + MIN_KEY_DISTANCE).saturating_sub(self.keyint);
+        let first = (self.scheduled_key + self.min_key_distance()).saturating_sub(self.keyint);
+        let first = first.min(self.scheduled_key);
         let requested = self.requested_keys.first().copied();
         requested.into_iter().chain(self.cut_from(first)).min()
     }
@@ -733,7 +746,7 @@ impl GopPlanner {
     pub(crate) fn key_distance(&self) -> usize {
         let next = self.next_display;
         let key = Some(self.next_key()).filter(|&key| key > next);
-        let key = key.or_else(|| self.cut_from(next + MIN_KEY_DISTANCE));
+        let key = key.or_else(|| self.cut_from(next + self.min_key_distance()));
         let frames = key.map_or(self.keyint, |key| (key - next).min(self.keyint));
         usize::try_from(frames).unwrap_or(usize::MAX)
     }

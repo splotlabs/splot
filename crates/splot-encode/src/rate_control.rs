@@ -61,8 +61,8 @@ pub struct FramePlanInfo {
 
 /// Picks per-frame quantizers and learns from the coded result.
 ///
-/// The encoder codes the input as a sequence of steps: a key frame alone, or
-/// a mini-GOP. Before each step it calls [`Self::plan_window`] once. Then it
+/// The encoder codes the input as a sequence of steps: the first frame of a
+/// scene alone, or a mini-GOP. Before each step it calls [`Self::plan_window`] once. Then it
 /// codes the frames of that step in waves of frames that read the same
 /// references: [`Self::frame_qp`] for each frame of the wave in coding order,
 /// then [`Self::update`] for each frame and [`Self::update_show_existing`] for

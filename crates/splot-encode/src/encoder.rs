@@ -590,7 +590,7 @@ impl Encoder {
     }
 
     /// Queues a frame for coding and analyses it in the lookahead; a scene cut
-    /// makes it a key frame. A frame of the input size is resized to the
+    /// makes it a key frame, or an intra-only frame near a key frame. A frame of the input size is resized to the
     /// [`Config::coded`] size first. The encoder keeps every queued frame until
     /// [`Self::receive_packet`] codes it.
     ///
@@ -1068,9 +1068,9 @@ impl Encoder {
                 len = planner.len_off_flash(len);
             }
             let added = planner.plan(len)?;
-            let is_key = added
+            let starts_scene = added
                 .first()
-                .is_some_and(|s| matches!(s, GopStep::Code(f) if f.frame_type == FrameType::Key));
+                .is_some_and(|step| matches!(step, GopStep::Code(frame) if frame.starts_scene()));
             plan.extend(added.into_iter().filter_map(|step| match step {
                 GopStep::Code(frame)
                     if frame.mlayer == splot_core::types::EmbeddedLayerId::BASE =>
@@ -1081,7 +1081,7 @@ impl Encoder {
             }));
             remaining -= len;
             planned += len;
-            if !is_key {
+            if !starts_scene {
                 steps_count += 1;
             }
         }

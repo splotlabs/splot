@@ -800,7 +800,7 @@ impl IntraFrameCoder {
         }
         let single = self.params.tools.single_picture;
         tools.0.allow_tcq = self.preset.tcq.at(context) && !single;
-        if plan.frame_type == FrameType::Inter && !plan.intra_only {
+        if !plan.is_intra() {
             tools.0.allow_intrabc = self.preset.intrabc_inter;
         }
         let ids = (1u32 << self.preset.long_term_id_bits) - 1;
@@ -825,10 +825,7 @@ impl IntraFrameCoder {
         {
             tools.2.7 = self.global_motion;
         }
-        if plan.frame_type == FrameType::Inter
-            && !plan.intra_only
-            && tools.0.frame_size.is_none()
-            && !self.window.global_models.is_empty()
+        if !plan.is_intra() && tools.0.frame_size.is_none() && !self.window.global_models.is_empty()
         {
             let probe = plan.header(
                 &self.sequence,
@@ -1281,13 +1278,11 @@ impl IntraFrameCoder {
                 .then(|| (Arc::new(source.clone()), qindex)),
             intra_cells,
             trace: trace.map(crate::trace::FrameCollector::finish),
-            warp: (plan.frame_type == crate::rate_control::FrameType::Inter).then_some(
-                crate::warp::WarpUse {
-                    layer: plan.layer,
-                    enabled: tools.2.6,
-                    leaves: warp_leaves,
-                },
-            ),
+            warp: (!plan.is_intra()).then_some(crate::warp::WarpUse {
+                layer: plan.layer,
+                enabled: tools.2.6,
+                leaves: warp_leaves,
+            }),
             #[cfg(test)]
             global_leaves,
         };
