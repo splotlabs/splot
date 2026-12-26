@@ -274,7 +274,8 @@ impl Lookahead {
         }
         if let Some((cut, _)) = last_cut
             && cut + 2 == display_index
-            && last_ratio.is_some_and(|last| last >= BLEND_RATIO && stands_out(last, measured))
+            && let Some(last) = last_ratio.filter(|&last| last >= BLEND_RATIO)
+            && stands_out(last, self.cut_ratio((display_index, previous), false)?)
         {
             return Some(change(cut..previous, ChangeKind::Cut));
         }
@@ -932,7 +933,7 @@ pub(crate) mod tests {
     /// better than the flash: scene 368 predicts badly from scene 0, but not so
     /// badly that its second frame is a cut too. A scene starts after a frame
     /// that blends it with the scene before. Dropping the planned frames changes
-    /// nothing.
+    /// nothing, nor does a pan that only the full search follows.
     #[test]
     fn later_frames_show_flashes_and_blended_cuts() {
         let config = Config::new(128, 128);
@@ -946,17 +947,23 @@ pub(crate) mod tests {
             (&[1, 1, 1, 368, 368], &[cut(6), cut(9)]),
             (&[BLEND, 1000, 1000, 1000], &[cut(6), late]),
         ] {
-            for drops in [false, true] {
-                let mut lookahead = Lookahead::new(&config, config.preset.params(), None);
+            for (drops, preset, pan) in [(false, 6, 2), (true, 6, 2), (true, 8, 12)] {
+                let preset = crate::Preset::new(preset).unwrap();
+                let mut lookahead = Lookahead::new(&config, preset.params(), None);
                 let mut changes = Vec::new();
                 for (pts, &scene) in (0..).zip([0; 6].iter().chain(scenes)) {
-                    let frame = shot(&config, pts, 66 + 2 * pts as usize, (scene, 16));
+                    let frame = shot(
+                        &config,
+                        pts,
+                        66 + pan * (pts as usize).saturating_sub(5),
+                        (scene, 16),
+                    );
                     changes.extend(lookahead.push(&frame, pts));
                     if drops {
                         lookahead.retain_from(pts, pts);
                     }
                 }
-                assert_eq!(changes, expected, "{scenes:?}");
+                assert_eq!(changes, expected, "{scenes:?} pan {pan}");
             }
         }
     }
