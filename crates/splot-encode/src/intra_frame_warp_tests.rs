@@ -134,7 +134,7 @@ pub(super) fn zooming_frame(config: &Config, index: u32) -> SourceFrame {
 /// Preset 6 with warped motion, and with `change` applied.
 fn with_warp(change: impl FnOnce(&mut PresetParams)) -> &'static PresetParams {
     let mut params = PresetParams {
-        warp: 1,
+        warp: 3,
         ..fast_p6()
     };
     change(&mut params);
@@ -314,7 +314,7 @@ fn warp_streams_match_on_any_thread_count() {
 fn zoom_frames_code_warp_leaves() {
     let config = config(96, 64, BitDepth::Eight, 6, 90);
     let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
-        warp: 1,
+        warp: 3,
         compound_types: 0,
         ..*crate::test_support::tool_row(6)
     }));
@@ -417,13 +417,13 @@ fn warp_search_keeps_the_cheapest_models_under_the_bar() {
         writer
             .search_superblock(|syntax, root| {
                 let leaf = syntax.leaf(root)?;
-                for keep in [1, 2] {
+                for (level, keep) in [(2, 1), (3, 2)] {
                     let warps = crate::warp::search(
                         syntax,
                         &motion,
                         &leaf,
                         (0, MotionVector::default(), u64::MAX),
-                        keep,
+                        level,
                     )?;
                     assert!(warps.len() <= keep);
                     assert!(warps.windows(2).all(|pair| pair[0].0 <= pair[1].0));
@@ -441,7 +441,7 @@ fn warp_search_keeps_the_cheapest_models_under_the_bar() {
                     if let Some(&(cost, _)) = warps.first() {
                         let mut under = |bar| {
                             let found = (0, MotionVector::default(), bar);
-                            crate::warp::search(syntax, &motion, &leaf, found, keep)
+                            crate::warp::search(syntax, &motion, &leaf, found, level)
                         };
                         assert_eq!(under(2 * cost)?.first(), warps.first());
                         assert!(under(cost)?.is_empty());
@@ -462,16 +462,6 @@ fn warp_search_keeps_the_cheapest_models_under_the_bar() {
             .unwrap();
     }
     assert!(found > 0);
-}
-
-/// A stream whose leaves give two warp models an RD trial decodes to the
-/// encoder recon, with later frames reading the warp frames' motion.
-#[test]
-fn two_model_warp_streams_decode_to_the_encoder_recon() {
-    let config = config(72, 56, BitDepth::Eight, 6, 180);
-    let stream = warp_stream(&config, with_warp(|p| p.warp = 2));
-    assert_warp_records_consumed(&stream.frames, "warp 2");
-    assert_same_samples(&decode(&stream.units), &stream.expected, "warp 2");
 }
 
 /// AVM decodes warp streams, with and without `force_integer_mv`, like splot.

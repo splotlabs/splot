@@ -91,6 +91,9 @@ pub(crate) struct MotionSearch {
     fast_me: u8,
     fast_md: u8,
     hash_index: Option<InterHashIndex>,
+    /// The bits per sample whose cost the translation of a leaf must reach for
+    /// a warp search.
+    pub(crate) warp_bits: u64,
 }
 
 /// The open-loop view of one leaf against one reference: the vectors of its
@@ -176,6 +179,7 @@ impl MotionSearch {
             fast_me,
             fast_md,
             hash_index,
+            warp_bits: 0,
         }))
     }
 
@@ -1527,6 +1531,7 @@ mod tests {
                 fast_me,
                 fast_md: 0,
                 hash_index: None,
+                warp_bits: 0,
             }
         };
         let block = (16, 16, 16, 16);

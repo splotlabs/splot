@@ -137,7 +137,7 @@ fn background_frames_do_not_change_the_packets() {
         ("overlapping mini-GOPs", 10, &[], &same),
         ("many mini-GOPs", 8, &[("mini_gop_size", "4")], &long),
         ("crf", 8, &[], &crf),
-        ("a gate that refuses waves", 8, &[("warp", "2")], &same),
+        ("a gate that refuses waves", 8, &[("warp", "3")], &same),
         ("repeats", 10, &[("sef_repeat", "true")], &same),
         ("open-loop keys", 10, &[("open_loop_key", "1")], &same),
         ("temporal layers", 10, &[("max_tlayer_id", "2")], &same),

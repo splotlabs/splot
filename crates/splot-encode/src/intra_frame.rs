@@ -672,7 +672,7 @@ mod fork;
 impl IntraFrameCoder {
     /// Whether the coded blocks of a frame decide on the tools of later ones.
     pub(crate) const fn gates_warp(&self) -> bool {
-        self.preset.warp > 1
+        self.preset.warp > 2
     }
 
     /// Rebuilds the sequence with `tools`; call it before the first frame.
@@ -848,11 +848,11 @@ impl IntraFrameCoder {
                 max_size,
             );
         }
-        tools.2.6 &= if self.preset.warp > 1 {
-            self.past.warp_gate.allows(plan.layer)
-        } else {
-            self.preset.global_motion == 0
-                || crate::global_motion::turns(&self.window.global_models, plan.display_index)
+        let turns = crate::global_motion::turns(&self.window.global_models, plan.display_index);
+        tools.2.6 &= match self.preset.warp {
+            0..=1 => turns,
+            2 => true,
+            _ => self.past.warp_gate.allows(plan.layer),
         };
         tools.0.delta_q_res = (!sb_quant.is_empty()).then_some(self.preset.delta_q_res);
         let segments = if self.preset.segmentation > 0 {
@@ -1014,7 +1014,7 @@ impl IntraFrameCoder {
             }
             _ => Vec::new(),
         };
-        let motion = MotionSearch::new_cached(
+        let mut motion = MotionSearch::new_cached(
             first.syntax(),
             &padded,
             (&self.preset, context),
@@ -1023,6 +1023,9 @@ impl IntraFrameCoder {
             Some(&state.references),
         )
         .map_err(coding("motion search"))?;
+        if let Some(motion) = motion.as_mut().filter(|_| self.preset.warp == 2 && !turns) {
+            motion.warp_bits = crate::warp::STEADY_BITS;
+        }
         let fast_md_level = self.preset.fast_md.at(context);
         let inter_ibc = core
             .inter

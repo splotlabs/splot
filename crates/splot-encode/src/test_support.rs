@@ -616,7 +616,7 @@ pub(crate) fn all_filters_config(
         ("wiener_ns_chroma".to_owned(), "1".to_owned()),
         ("mv_prediction".to_owned(), "true".to_owned()),
         ("compound_candidates".to_owned(), "2".to_owned()),
-        ("warp".to_owned(), "1".to_owned()),
+        ("warp".to_owned(), "2".to_owned()),
     ]);
     config
 }
