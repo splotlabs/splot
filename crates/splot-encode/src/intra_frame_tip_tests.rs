@@ -429,9 +429,7 @@ fn refined_tip_streams_decode_to_the_encoder_recon() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_refined_tip_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for chroma in [
         PixelFormat::Yuv420,
         PixelFormat::Yuv422,
@@ -462,9 +460,7 @@ fn avm_decodes_refined_tip_streams_like_splot() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_refined_tip_output_chroma_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for chroma in [PixelFormat::Yuv444, PixelFormat::Yuv420] {
         let mut config = config(128, 80, BitDepth::Eight, 6, 250);
         config.chroma = chroma;
@@ -763,9 +759,7 @@ fn tip_output_frames_decode_with_film_grain() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_grain_tip_output_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let (units, _, cores) = tip_grain_stream();
     assert!(cores.iter().any(is_tip_output));
     let avm = avm_decode(
@@ -838,9 +832,7 @@ fn hole_fill_streams_decode_to_the_encoder_recon_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_hole_fill_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let (units, expected, ..) = hole_fill_stream(2);
     let avm = avm_decode(&avmdec, &[units], (136, 72), BitDepth::Eight, "hole-fill");
     assert!(avm == expected, "AVM output differs");
@@ -948,9 +940,7 @@ fn the_staged_leaf_list_codes_tip_leaves() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_tip_newmv_and_bawp_variants_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for mvd_tools in [[false; 3], [true; 3]] {
         let (units, ..) = tip_bawp_stream(180, 1, mvd_tools);
         let avm = avm_decode(
@@ -1047,9 +1037,7 @@ fn tip_output_options_decode_to_the_encoder_recon_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_tip_output_options_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let forced = (
         TipGlobalMv::new(0, 2),
         Some(InterpolationFilter::EighttapSmooth),
@@ -1424,9 +1412,7 @@ fn tip_hole_fill_choose_covers_weight_search_and_444_10bit() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_tip_hole_fill_choose_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
         tip_hole_fill_choose: true,
         tip_output_search: 1,

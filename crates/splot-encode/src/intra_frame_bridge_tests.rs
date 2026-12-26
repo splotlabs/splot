@@ -15,9 +15,9 @@ use crate::config::{Config, RateControlMode, TileLayout, scale_dimensions};
 use crate::encoder::Encoder;
 use crate::preset::Preset;
 use crate::test_support::{
-    EncodedRun, all_filters_config, assert_same_samples, avm_decode_variable_sizes, avm_decoder,
+    EncodedRun, all_filters_config, assert_same_samples, avm_decode_variable_sizes,
     check_resize_threads, coded_frame_headers, decode, encode_ippp_with_recon, encode_units,
-    moving_frames,
+    moving_frames, required_avm_decoder,
 };
 
 /// Parses every `OBU_BRIDGE_FRAME` and coded frame in an Annex B stream and
@@ -241,9 +241,7 @@ fn bridge_frames_preserves_deferred_pending_sef_and_uses_unwritten_anchor_slot()
 #[test]
 #[ignore = "requires SPLOT_AVM_DECODER"]
 fn bridge_frames_matches_avm_decoder_bit_for_bit() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let cases = [
         (
             "a09-bridge-320x200-8bit-420",

@@ -350,9 +350,7 @@ fn mini_gop_spanning_repeats_decode_across_modes_and_threads() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_repeats_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let base = repeat_config(config(72, 40, BitDepth::Eight, 6, 150), &[]);
     let mut grain = base.clone();
     grain.film_grain = true;

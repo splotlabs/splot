@@ -252,9 +252,7 @@ fn two_pass_streams_decode_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_two_pass_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let (units, _, passes, _) = two_pass_stream(6, 1);
     assert!(passes > 0);
     let avm = avm_decode(
@@ -271,9 +269,7 @@ fn avm_decodes_two_pass_streams_like_splot() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_staged_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     MDS1_PRUNED.set(0);
     let (units, _, _, pruned) = staged_stream(
         Box::leak(Box::new(PresetParams {
@@ -355,9 +351,7 @@ fn reference_intra_skip_streams_decode_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_reference_intra_skip_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     INTRA_SKIPPED.set(0);
     let (units, ..) = staged_stream(reference_intra(), 230, 1);
     assert!(INTRA_SKIPPED.get() > 0);
@@ -613,9 +607,7 @@ fn hme_ref_prune_streams_decode_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_hme_ref_prune_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let mut cfg = config(136, 72, BitDepth::Ten, 10, 160);
     cfg.tiles = TileLayout::Uniform {
         cols_log2: 1,
@@ -783,9 +775,7 @@ fn skip_early_breakout_streams_decode_on_any_thread_count() {
 }
 
 fn assert_avm_mds_override(field: &str, value: &str, source: fn(&Config, usize) -> SourceFrame) {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let mut cfg = config(136, 72, BitDepth::Ten, 6, 160);
     cfg.tiles = TileLayout::Uniform {
         cols_log2: 1,

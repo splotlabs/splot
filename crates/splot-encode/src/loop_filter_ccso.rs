@@ -772,7 +772,9 @@ mod tests {
     use crate::frame::SourceFrame;
     use crate::intra_frame::IntraFrameCoder;
     use crate::preset::{Levels, PresetParams};
-    use crate::test_support::{assert_same_samples, avm_decode, avm_decoder, decode, recon_bytes};
+    use crate::test_support::{
+        assert_same_samples, avm_decode, decode, recon_bytes, required_avm_decoder,
+    };
     use splot_recon::{BitDepth, PixelFormat};
 
     #[test]
@@ -913,9 +915,7 @@ mod tests {
     #[test]
     #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
     fn avm_decodes_ccso_bo_all_scales_like_splot() {
-        let Some(avmdec) = avm_decoder() else {
-            return;
-        };
+        let avmdec = required_avm_decoder();
         let (units, recon, on_ccso) = bo_all_scales_stream(1, true);
         assert!(
             on_ccso.iter().any(|p| p.ccso_planes

@@ -261,9 +261,7 @@ fn explicit_tiles_outside_the_frame_are_refused() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_explicit_tiles_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let mut config = config(200, 136, BitDepth::Eight, 7, 150);
     config.tiles = TileLayout::Explicit {
         widths: vec![1],

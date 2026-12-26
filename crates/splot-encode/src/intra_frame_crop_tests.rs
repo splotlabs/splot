@@ -138,9 +138,7 @@ fn windows_that_do_not_fit_the_coded_frame_are_refused() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_cropped_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (chroma, bit_depth) in [
         (PixelFormat::Yuv420, BitDepth::Eight),
         (PixelFormat::Yuv422, BitDepth::Ten),

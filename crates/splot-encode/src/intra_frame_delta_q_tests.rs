@@ -391,9 +391,7 @@ fn offsets_that_snap_to_zero_code_no_delta_q() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_delta_q_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (bit_depth, preset, qp) in [(BitDepth::Eight, 9, 200), (BitDepth::Ten, 6, 240)] {
         let config = config(200, 136, bit_depth, preset, qp);
         let (units, recon, _) = delta_q_stream(config.clone(), 2);
@@ -499,9 +497,7 @@ fn plane_delta_q_streams_decode_alike_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_plane_delta_q_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for chroma in [PixelFormat::Yuv420, PixelFormat::Yuv444] {
         for d in PLANE_DELTAS {
             let (units, expected, _) = plane_delta_stream(chroma, d, 1);

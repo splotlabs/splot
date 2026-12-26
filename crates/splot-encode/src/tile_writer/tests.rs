@@ -19,7 +19,9 @@ use splot_core::tables::conversion::TX_WIDTH;
 use splot_recon::BitDepth;
 
 use super::*;
-use crate::test_support::{Rng, assert_same_samples, avm_decode, avm_decoder, decode, raw_bytes};
+use crate::test_support::{
+    Rng, assert_same_samples, avm_decode, decode, raw_bytes, required_avm_decoder,
+};
 
 #[derive(Clone, Copy)]
 struct Case {
@@ -1720,9 +1722,7 @@ fn rejects_out_of_range_cfl_alphas() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_random_key_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let mut cases: Vec<Case> = Vec::new();
     for (width, height) in SIZES.into_iter().chain([(200, 136), (352, 288)]) {
         for bit_depth in [BitDepthIdc::Eight, BitDepthIdc::Ten] {

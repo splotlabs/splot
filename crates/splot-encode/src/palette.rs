@@ -411,9 +411,7 @@ mod tests {
     #[test]
     #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
     fn avm_decodes_palette_rdo_frames_like_splot() {
-        let Some(avmdec) = crate::test_support::avm_decoder() else {
-            return;
-        };
+        let avmdec = crate::test_support::required_avm_decoder();
         for bd in [BitDepth::Eight, BitDepth::Ten] {
             let units = palette_rdo_packet(bd, 1);
             let splot = crate::test_support::decode(&units);

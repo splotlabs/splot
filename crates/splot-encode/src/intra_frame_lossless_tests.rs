@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::encoder::Encoder;
-use crate::test_support::{avm_decode, avm_decoder};
+use crate::test_support::{avm_decode, required_avm_decoder};
 
 fn frame_size(preset: u8, overrides: &[(&str, &str)]) -> (u32, u32) {
     if SCREEN_SETTINGS.contains(&overrides) {
@@ -417,9 +417,7 @@ fn check_lossless_with_avm(
     overrides: &[&[(&str, &str)]],
     name: &str,
 ) {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for case in CASES {
         for &settings in overrides {
             let (units, source) = lossless_stream_of(content, case, 1, 8, settings);
@@ -485,9 +483,7 @@ fn avm_decodes_lossless_screen_row_to_the_source() {
 #[test]
 #[ignore = "needs SPLOT_AVM_DECODER"]
 fn avm_decodes_lossless_fsc_chroma_to_the_source() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let overrides: &[(&str, &str)] = &[("screen_detect", "0"), ("lossless_fsc", "2"), ("sdp", "0")];
     for case in [CASES[0], CASES[1], CASES[3]] {
         let name = format!("{case:?} {overrides:?}");

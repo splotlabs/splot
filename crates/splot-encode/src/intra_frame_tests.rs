@@ -21,7 +21,7 @@ use crate::rate_control::FrameType;
 use crate::rd::partition::search_partition;
 use crate::test_support::{
     Rng, assert_same_samples, avm_decode, avm_decoder, decode, each_case, encode_layers, raw_bytes,
-    recon_bytes, refs_for,
+    recon_bytes, refs_for, required_avm_decoder,
 };
 use crate::tile_writer::{
     CompoundModes, InterMode, InterModes, InterPrediction, LeafChoice, MotionVector, PARTITIONS,
@@ -949,9 +949,7 @@ fn superblock_search_is_deterministic_and_rolls_back() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_coded_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (index, mut config, name) in chroma_cases() {
         config.keyint = core::num::NonZeroU32::new(3).unwrap();
         let seeds: Vec<u32> = (0..4).map(|seed| index as u32 * 4 + seed).collect();
@@ -1099,9 +1097,7 @@ fn order_hints_wrap_and_decode_to_the_encoder_recon() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_mini_gops_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for chroma in CHROMAS {
         for (index, case) in mini_gop_cases(chroma).enumerate() {
             let (units, expected) = mini_gop_stream(case, chroma);
@@ -1764,9 +1760,7 @@ fn random_inter_leaves_decode_to_the_writer_recon() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_inter_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (index, config, name) in random_inter_cases() {
         let (width, height, bit_depth) = (config.width, config.height, config.bit_depth);
         let RateControlMode::ConstantQp { qp } = config.rate_control else {
@@ -2188,9 +2182,7 @@ fn eighth_pel_vectors_decode_to_the_encoder_recon_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_multi_tile_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (index, case) in TILE_CASES.into_iter().enumerate() {
         let (units, expected) = tiled_stream(case, 4, None);
         let (width, height, bit_depth, ..) = case;

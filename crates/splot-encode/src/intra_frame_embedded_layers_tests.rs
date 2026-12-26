@@ -494,9 +494,7 @@ fn embedded_layers_metadata_and_frame_hash_tag_mlayer() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_embedded_layers_annexb_and_stripped_ml0() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (chroma, bit_depth, tag) in [
         (PixelFormat::Yuv420, BitDepth::Eight, "ml2-420-8b"),
         (PixelFormat::Yuv444, BitDepth::Ten, "ml2-444-10b"),

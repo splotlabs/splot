@@ -137,9 +137,7 @@ fn padding_without_cbr_is_refused() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_padded_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let stream = encode_config(&cbr(true, 1), still);
     let splot = decode(&stream.units.concat());
     let avm = avm_decode(&avmdec, &stream.units, SIZE, BitDepth::Eight, "cbrpadding");

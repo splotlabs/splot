@@ -89,9 +89,7 @@ fn p6_leaf_frames_reuse_intra_choices_and_decode_to_the_recon() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_32_frame_mini_gops_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let config = config(160, 64, BitDepth::Eight, 6, 160);
     let sets = [("mini_gop_size", "32"), ("lookahead_frames", "32")];
     let stream = tf_stream_of(config, &sets, (2, 40), false, &pan_frame);
@@ -453,9 +451,7 @@ fn dynamic_mini_gop_and_pyramid_qp_decode_to_recon_and_stay_deterministic() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_waves_of_mini_gops_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let (units, recon, _) = wave_stream(2);
     let avm = avm_decode(&avmdec, &units, (160, 64), BitDepth::Eight, "waves");
     assert!(avm == recon, "AVM output differs");
@@ -464,9 +460,7 @@ fn avm_decodes_waves_of_mini_gops_like_splot() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_dynamic_mini_gop_and_pyramid_qp_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for level in [1u8, 2] {
         for (format, depth) in [
             (PixelFormat::Yuv420, BitDepth::Eight),

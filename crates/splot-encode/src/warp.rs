@@ -372,7 +372,9 @@ mod tests {
     use crate::config::{Config, RateControlMode};
     use crate::encoder::FrameCoder;
     use crate::frame::SourceFrame;
-    use crate::test_support::{assert_same_samples, avm_decode, avm_decoder, decode, encode_units};
+    use crate::test_support::{
+        assert_same_samples, avm_decode, decode, encode_units, required_avm_decoder,
+    };
     use splot_recon::{BitDepth, PixelFormat};
 
     /// A layer keeps warp while it wins, stops when it does not, and probes
@@ -589,9 +591,7 @@ mod tests {
     #[test]
     #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
     fn avm_decodes_high_precision_delta_warp_like_splot() {
-        let Some(avmdec) = avm_decoder() else {
-            return;
-        };
+        let avmdec = required_avm_decoder();
         for (bit_depth, chroma) in [
             (BitDepth::Eight, PixelFormat::Yuv420),
             (BitDepth::Ten, PixelFormat::Yuv420),

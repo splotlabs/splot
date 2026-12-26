@@ -121,9 +121,7 @@ fn forced_compound_types_decode_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_compound_types_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let preset: &'static PresetParams = Box::leak(Box::new(PresetParams {
         compound_types: crate::mode_decision::FORCED_COMPOUND_TYPES,
         implicit_mask: true,
@@ -310,9 +308,7 @@ fn forced_interintra_at_tile_edges_decodes() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_interintra_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let mut config = config(136, 72, BitDepth::Ten, 6, 200);
     config.tiles = TileLayout::Uniform {
         cols_log2: 1,
@@ -431,9 +427,7 @@ fn fades_code_bawp_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_bawp_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for size in [(136, 72), (130, 70)] {
         let (units, _, _, bawp) = bawp_stream(size, 1);
         assert!(bawp > 0, "no BAWP leaf at {size:?}");
@@ -766,9 +760,7 @@ fn searched_compound_amvd_decodes_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_searched_compound_modes_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let (units, ..) = compound_modes_stream(180, 1, [false; 3]);
     let avm = avm_decode(
         &avmdec,

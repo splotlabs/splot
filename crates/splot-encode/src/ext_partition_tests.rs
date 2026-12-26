@@ -152,9 +152,7 @@ fn sequence_flags_follow_the_preset_level() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_ext_partitions_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let case = (136, 72, BitDepth::Eight, 9, 120, (1, 0));
     let (units, expected) = tiled_stream(case, 2, Some(&*EXT));
     let avm = avm_decode(&avmdec, &units, (136, 72), BitDepth::Eight, "ext");

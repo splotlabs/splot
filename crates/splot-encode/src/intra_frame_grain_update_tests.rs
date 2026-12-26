@@ -265,9 +265,7 @@ fn grain_slot_update_respects_temporal_layers_and_open_loop_keys() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_grain_slot_update_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (name, chroma, bit_depth, preset, tlayers, ten_regimes) in [
         (
             "update-420-8-reuse",
