@@ -7,7 +7,7 @@ use crate::PlaneId;
 use crate::error::{bounds_err, len_err, ovf, param_err, stride_err};
 use crate::intra_dc_math::validate_sample_type;
 use crate::loop_restoration::{row_slice, rows_cover};
-use crate::sample_range::u16_samples_exceed_with;
+use crate::sample_range::check_samples_with;
 use crate::wienerns_filter::LumaSimdSource;
 use crate::{BitDepth, ReconError, ReconSample, Result};
 use fearless_simd::{Simd, prelude::*, u16x16};
@@ -311,17 +311,7 @@ fn validate_padded_samples<T: ReconSample>(
     }
     for row in 0..height {
         let values = row_slice(rows, col, row, width).ok_or(len_err(width, 0))?;
-        if let Some(values) = T::u16_slice(values)
-            && u16_samples_exceed_with(backend, values, max_sample)
-            && let Some((c, &value)) = values.iter().enumerate().find(|&(_, &v)| v > max_sample)
-        {
-            return Err(ReconError::SampleOutOfRange {
-                plane: PlaneId::U,
-                sample_index: row * width + c,
-                value,
-                max: max_sample,
-            });
-        }
+        check_samples_with(backend, values, max_sample, PlaneId::U, |i| row * width + i)?;
     }
     Ok(())
 }
