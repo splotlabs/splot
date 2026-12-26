@@ -59,22 +59,32 @@ pub(crate) fn terms_simd<T: ReconSample>(
     de: &mut [i32],
     ee: &mut [i32],
 ) -> [i64; 4] {
-    let len = dims.width() * dims.height();
-    if len > BATCH {
-        let height = dims.height() / 2;
-        let dims = BlockDims { height, ..dims };
-        let ((p0, p0_rest), (p1, p1_rest)) = (p0.split_at(len / 2), p1.split_at(len / 2));
-        let (de, de_rest) = de.split_at_mut(len / 2);
-        let (ee, ee_rest) = ee.split_at_mut(len / 2);
-        let sums = terms_simd((s, stride), (p0, p1), dims, de, ee);
-        let rest = (&s[height * stride..], stride);
-        let rest = terms_simd(rest, (p0_rest, p1_rest), dims, de_rest, ee_rest);
-        return core::array::from_fn(|i| sums[i] + rest[i]);
-    }
-    super::encode_simd!(simd => terms_kernel(simd, (s, stride), (p0, p1), dims, de, ee))
+    super::encode_simd!(simd => {
+        let width = dims.width();
+        let height = dims.height().min(BATCH / width);
+        let batch = BlockDims { height, ..dims };
+        let mut totals = [0; 4];
+        for row in (0..dims.height()).step_by(height) {
+            let at = row * width;
+            let source = (&s[row * stride..], stride);
+            let scores = terms_kernel(
+                simd,
+                source,
+                (&p0[at..], &p1[at..]),
+                batch,
+                &mut de[at..],
+                &mut ee[at..],
+            );
+            for (total, score) in totals.iter_mut().zip(scores) {
+                *total += score;
+            }
+        }
+        totals
+    })
 }
 
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn terms_kernel<S: Simd, T: ReconSample>(
     simd: S,
     s: (&[T], usize),
@@ -109,10 +119,13 @@ fn terms_kernel<S: Simd, T: ReconSample>(
             }
         },
     );
-    sums.map(|sum| {
-        let (lo, hi) = sum.widen();
-        (lo + hi).reduce_sum()
-    })
+    splot_core::simd::lanes_from_fn(
+        #[inline(always)]
+        |i| {
+            let (lo, hi) = sums[i].widen();
+            (lo + hi).reduce_sum()
+        },
+    )
 }
 
 /// `[Σm·de, Σm·ee, Σm²·ee]` of the mask `mask` over the terms of
@@ -201,7 +214,8 @@ pub(crate) const CELLS: usize = 64;
 
 /// The sum of the `width`x`height` samples of `terms` in each cell, at most
 /// 64 samples: compound terms fit in `i32`.
-pub(crate) fn cell_sums((width, height): (usize, usize), terms: &[i32]) -> [i32; CELLS] {
+#[cfg(test)]
+fn cell_sums((width, height): (usize, usize), terms: &[i32]) -> [i32; CELLS] {
     let mut sums = [0; CELLS];
     let bands = terms.chunks_exact(width * (height / 8));
     for (cells, band) in sums.chunks_exact_mut(8).zip(bands) {
@@ -245,8 +259,50 @@ pub(crate) fn wedge_moments_simd(
 }
 
 /// [`cell_sums`] of a block, two rows of cells in each vector pair.
-#[inline]
-fn cell_rows<S: Simd>(simd: S, (width, height): (usize, usize), terms: &[i32]) -> [Halves<S>; 4] {
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn cell_rows<S: Simd>(simd: S, size: (usize, usize), terms: &[i32]) -> [Halves<S>; 4] {
+    let rows = cell_totals(
+        simd,
+        size,
+        terms,
+        #[inline(always)]
+        |g| i32x8::load_array_ref(simd, g),
+    );
+    splot_core::simd::lanes_from_fn(
+        #[inline(always)]
+        |i| Halves::new(rows[2 * i], rows[2 * i + 1]),
+    )
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(crate) fn mask_cells<S: Simd>(simd: S, size: (usize, usize), mask: &[u8]) -> [u8; CELLS] {
+    let area = (size.0 * size.1 / CELLS) as u32;
+    let sums = cell_totals(
+        simd,
+        size,
+        mask,
+        #[inline(always)]
+        |g| super::load_as_u32(simd, g).cast_signed(),
+    );
+    let mut cells = [0; CELLS];
+    for (out, sum) in cells.chunks_exact_mut(8).zip(sums) {
+        let rounded = (sum.cast_unsigned() + area / 2) >> area.trailing_zeros();
+        let (lo, hi) = rounded.split();
+        super::store8(lo.relaxed_narrow(hi), out);
+    }
+    cells
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn cell_totals<S: Simd, T>(
+    simd: S,
+    (width, height): (usize, usize),
+    terms: &[T],
+    load: impl Fn(&[T; 8]) -> i32x8<S>,
+) -> [i32x8<S>; 8] {
     let zero = i32x8::splat(simd, 0);
     let mut rows = [zero; 8];
     for (out, band) in rows
@@ -257,7 +313,7 @@ fn cell_rows<S: Simd>(simd: S, (width, height): (usize, usize), terms: &[i32]) -
         let mut sums = [zero; 8];
         for (i, sum) in sums[..count].iter_mut().enumerate() {
             for row in band.chunks_exact(width) {
-                *sum += i32x8::load_array_ref(simd, &row.as_chunks().0[i]);
+                *sum += load(&row.as_chunks().0[i]);
             }
         }
         while count > 1 {
@@ -269,11 +325,7 @@ fn cell_rows<S: Simd>(simd: S, (width, height): (usize, usize), terms: &[i32]) -
         }
         *out = sums[0];
     }
-    let pair = {
-        #[inline(always)]
-        |i: usize| Halves::new(rows[2 * i], rows[2 * i + 1])
-    };
-    [pair(0), pair(1), pair(2), pair(3)]
+    rows
 }
 
 /// The § 7.13.3.28 difference weight of `p0` over `p1` at sample precision:
@@ -306,7 +358,8 @@ pub(crate) fn diff_mask_simd<T: ReconSample>(p0: &[T], p1: &[T], shift: u32, out
     super::encode_simd!(simd => diff_mask_kernel(simd, p0, p1, shift, out));
 }
 
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn diff_mask_kernel<S: Simd, T: ReconSample>(
     simd: S,
     p0: &[T],
@@ -469,6 +522,14 @@ mod tests {
                 let terms = test_samples(len, 16, seed).into_iter();
                 terms.map(|x| (i32::from(x) - 32_768) * 31).collect()
             };
+            let mask: Vec<_> = (0..len).map(|i| (i * 37 % 65) as u8).collect();
+            let sums = cell_sums(
+                size,
+                &mask.iter().map(|&m| i32::from(m)).collect::<Vec<_>>(),
+            );
+            let area = (len / CELLS) as i32;
+            let means = sums.map(|s| ((s + area / 2) / area) as u8);
+            assert_eq!(encode_simd!(s => mask_cells(s, size, &mask)), means);
             let largest = 1023 * 1023;
             for (de, ee) in [
                 (random(3), random(4)),

@@ -65,8 +65,8 @@ pub(crate) mod temporal_filter;
 pub(crate) mod wiener;
 
 pub(crate) use distortion::{
-    abs_diff_row, intra_costs, intra_costs8x8, match_gain, moments8x8, satd8x8, scale_samples,
-    scaled_sad, sse_block,
+    abs_diff_row, intra_costs, intra_costs8x8, line_variances, luma_values, match_gain, moments8x8,
+    satd8x8, scale_samples, scaled_sad, sse_block, sse_rows,
 };
 use fearless_simd::{
     Bytes as _, Simd, SimdBase as _, SimdCombine as _, SimdFrom as _, SimdNarrow as _,
@@ -867,26 +867,6 @@ define_encoder_kernels! {
 
     /// Least-squares residuals of the three CfL filters over both chroma planes.
     fn cfl_costs(frame: &crate::frame::SourceFrame) -> [u128; 3] => (cfl::costs_scalar, cfl::costs);
-
-    /// The 8x8 SADs of a block grid at four horizontal positions
-    /// ([`motion::sad8x8_x4_simd`]).
-    fn sad8x8_x4(
-        src: (&[u8], usize),
-        refs: (&[u8], usize),
-        cols: usize,
-        out: &mut [[u32; motion::WAYS]],
-    ) => (motion::sad8x8_x4_scalar, motion::sad8x8_x4_simd);
-
-    /// The 2x2 sums of a grid of four-position SADs ([`motion::sad_quads_simd`]).
-    fn sad_quads(
-        input: &[[u32; motion::WAYS]],
-        cols: usize,
-        out: &mut [[u32; motion::WAYS]],
-    ) => (motion::sad_quads_scalar, motion::sad_quads_simd);
-
-    /// Keeps each block's best of four positions ([`motion::keep_best_simd`]).
-    fn keep_best(sads: &[[u32; motion::WAYS]], mv: [i16; 2], best: &mut [motion::Motion])
-        => (motion::keep_best_scalar, motion::keep_best_simd);
 }
 
 /// Row lengths that end in every remainder of a group of `lanes`, with rows

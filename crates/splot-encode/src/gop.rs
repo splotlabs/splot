@@ -252,6 +252,30 @@ struct Slot {
     restricted: bool,
 }
 
+/// What the frame after [`SceneChange::flash`] does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ChangeKind {
+    /// It starts a scene.
+    Cut,
+    /// It continues the scene before the flash. It starts a scene only when one
+    /// has started in the flash.
+    Return,
+    /// It continues a fade.
+    Fade,
+}
+
+/// A change of the scene between input frames.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SceneChange {
+    /// The frames that belong to neither side, such as a flash: no scene starts
+    /// at one of them, and no mini-GOP ends at one, because the frames around it
+    /// predict badly from it.
+    pub(crate) flash: Range<u64>,
+    pub(crate) kind: ChangeKind,
+    /// The input frame that shows this change.
+    pub(crate) shown_by: u64,
+}
+
 /// Plans key frames and mini-GOPs over the input frames.
 #[derive(Debug, Clone)]
 pub(crate) struct GopPlanner {
@@ -276,10 +300,8 @@ pub(crate) struct GopPlanner {
     scene: Range<u64>,
     /// Requested key frames not planned yet, ascending.
     requested_keys: Vec<u64>,
-    /// Scene cuts not planned yet, ascending.
-    cuts: Vec<u64>,
-    /// Those that are flashes.
-    flashes: Vec<u64>,
+    /// The changes of the scene that end at a frame not planned yet.
+    scene_changes: Vec<SceneChange>,
     /// See [`Self::set_window`].
     window_end: u64,
     after_output: bool,
@@ -374,8 +396,7 @@ impl GopPlanner {
             scheduled_key: 0,
             scene: Range::default(),
             requested_keys: Vec::new(),
-            cuts: Vec::new(),
-            flashes: Vec::new(),
+            scene_changes: Vec::new(),
             window_end: 0,
             after_output: true,
             intra_only: 0,
@@ -610,21 +631,16 @@ impl GopPlanner {
         self.next_display
     }
 
-    /// Starts a scene at the cut `display_index`. Cuts come in display order.
-    pub(crate) fn add_cut(&mut self, display_index: u64) {
-        self.cuts.push(display_index);
+    /// Takes a change of the scene into account from the next plan on, unless the
+    /// frame after its flash is planned already.
+    pub(crate) fn add_scene_change(&mut self, change: SceneChange) {
+        if change.flash.end >= self.next_display {
+            self.scene_changes.push(change);
+        }
     }
 
-    /// Marks the frame `display_index`, given to [`Self::add_cut`] before, as a
-    /// flash: it starts no scene, and no mini-GOP ends at it, because the frames
-    /// around a flash predict badly from it.
-    pub(crate) fn add_flash(&mut self, display_index: u64) {
-        self.flashes.push(display_index);
-    }
-
-    /// Lets the next plans read `frames` input frames. The input frame after a
-    /// scene cut shows whether it is a flash, so a flash at the last of these
-    /// frames or later counts as a cut, whether the caller has sent that frame
+    /// Lets the next plans read `frames` input frames. A cut that only a later
+    /// frame shows to be none does count, whether the caller has sent that frame
     /// or not.
     pub(crate) fn set_window(&mut self, frames: usize) {
         let next = self.next_display;
@@ -637,14 +653,31 @@ impl GopPlanner {
         usize::try_from(frames).unwrap_or(usize::MAX)
     }
 
-    fn is_flash(&self, display_index: u64) -> bool {
-        display_index < self.window_end && self.flashes.contains(&display_index)
+    /// The cuts, the other changes of the scene that the window shows, and whether
+    /// the scene of the last planned frame is from before the change.
+    fn scene_changes(&self) -> impl Iterator<Item = (&SceneChange, bool)> {
+        let shown =
+            |change: &&SceneChange| change.shown_by <= self.window_end.max(change.flash.start);
+        let shown = self.scene_changes.iter().filter(shown);
+        shown.map(|change| (change, self.scene.start < change.flash.start))
+    }
+
+    fn is_in_flash(&self, display_index: u64) -> bool {
+        self.scene_changes()
+            .any(|(change, is_new)| is_new && change.flash.contains(&display_index))
     }
 
     /// The first scene cut from `display_index` on.
     fn cut_from(&self, display_index: u64) -> Option<u64> {
-        let mut cuts = self.cuts.iter().copied();
-        cuts.find(|&cut| cut >= display_index && !self.is_flash(cut))
+        self.scene_changes()
+            .filter(|&(change, is_new)| match change.kind {
+                ChangeKind::Cut => is_new,
+                ChangeKind::Return => !is_new,
+                ChangeKind::Fade => false,
+            })
+            .map(|(change, _)| change.flash.end)
+            .filter(|&cut| cut >= display_index && !self.is_in_flash(cut))
+            .min()
     }
 
     /// The fewest frames from a key frame to the key frame of a scene cut. With
@@ -688,18 +721,16 @@ impl GopPlanner {
         self.open_loop_next() && self.next_scene(self.next_display + 1) == self.scheduled_key
     }
 
-    /// The length of the next mini-GOP in place of `len`, halved while it ends
-    /// at a flash. A mini-GOP with repeats or up to an open-loop key frame
-    /// keeps its length.
-    pub(crate) fn len_off_flash(&self, mut len: usize) -> usize {
-        let ends_at_flash = |len: usize| {
+    /// The length of the next mini-GOP in place of `len`, halved until it does
+    /// not end in a flash. A mini-GOP in one flash, with repeats or up to an
+    /// open-loop key frame keeps its length.
+    pub(crate) fn len_off_flash(&self, len: usize) -> usize {
+        let ends_in_flash = |len: usize| {
             let last = self.next_display + len as u64 - 1;
-            !self.sef_repeat && last < self.next_key() && self.is_flash(last)
+            !self.sef_repeat && last < self.next_key() && self.is_in_flash(last)
         };
-        while len > 1 && ends_at_flash(len) {
-            len /= 2;
-        }
-        len
+        let mut lens = core::iter::successors(Some(len), |&len| (len > 1).then_some(len / 2));
+        lens.find(|&len| !ends_in_flash(len)).unwrap_or(len)
     }
 
     /// Makes the last input frame, `display_index`, a closed-loop key frame,
@@ -888,9 +919,8 @@ impl GopPlanner {
             }
         }
         self.next_display = last + 1;
-        for frames in [&mut self.requested_keys, &mut self.cuts, &mut self.flashes] {
-            frames.retain(|&frame| frame > last);
-        }
+        self.requested_keys.retain(|&frame| frame > last);
+        self.scene_changes.retain(|change| change.flash.end > last);
         let end = self.next_scene(last + 1);
         for step in &mut steps {
             if let GopStep::Code(frame) = step {
@@ -1415,4 +1445,4 @@ use repack::PendingSef;
 
 #[cfg(test)]
 #[path = "gop_tests.rs"]
-mod tests;
+pub(crate) mod tests;

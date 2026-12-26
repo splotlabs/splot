@@ -113,10 +113,10 @@ preset_table! {
                                [false,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true]]),
         "Threshold for ending the partition search after testing an unsplit block. Zero disables this check."
         none_breakout:         frames([
-                               [    1,     1,     1,     1,     1,     1,     1,     4,     4,     4,     4],
-                               [    1,     1,     1,     1,     1,     1,     1,     4,     4,     4,     4],
-                               [    1,     1,     1,     1,     1,     1,     1,     4,     4,     4,     4],
-                               [    1,     1,     1,     1,     1,     1,     1,     4,     4,     4,     4]]),
+                               [    1,     1,     1,     1,     4,     4,     4,     4,     4,     4,     4],
+                               [    1,     1,     1,     1,     4,     4,     4,     4,     4,     4,     4],
+                               [    1,     1,     1,     1,     4,     4,     4,     4,     4,     4,     4],
+                               [    1,     1,     1,     1,     4,     4,     4,     4,     4,     4,     4]]),
         "Largest unsplit block with no coefficients that can end the search, as a base-2 logarithm of luma area."
         breakout_area:         frames([
                                [  255,   255,   255,   255,   255,   255,   255,   255,   255,   255,   255],
@@ -152,7 +152,7 @@ preset_table! {
         "Extra bits to charge each square block in the first partition pass."
         pd0_leaf_bits:         [    8,     8,     8,     8,     8,     8,     8,     8,     8,     8,     8],
         "Open-loop adaptive partition depth floor for uniform low-SAD squares during the first pass. Zero disables this check." [0, 32]
-        hme_depth_floor:       frames([[    0,     0,     0,     0,     0,     0,     0,     8,     8,     8,     8]; 4]),
+        hme_depth_floor:       frames([[    0,     0,     0,     0,     8,     8,     8,     8,     8,     8,     8]; 4]),
         "Fast partition search level per frame kind (0 off, 1 intra variance PD0, 2 quadtree with merged quadrants, 3 quadtree only, 4 direct open-loop quadtree)." [0, 4]
         fast_partition:        frames_high([
                                [    0,     1,     0,     1,     1,     1,     1,     2,     3,     4,     4],
@@ -166,7 +166,11 @@ preset_table! {
         "Margin in 8x8 cells for skipping intra search based on the primary reference. Use 255 to disable this check."
         ref_intra_margin:      [    1,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
         "Margin, in sixteenths, of the best inter cost within which an inter leaf still searches intra modes. Use 255 to search every intra mode first."
-        intra_gate:            frames([[  255,   255,   255,     0,     0,     0,     0,     0,     0,     0,     0]; 4]),
+        intra_gate:            frames([
+                               [  255,   255,   255,     0,     0,     0,     0,     0,     0,     0,     0],
+                               [  255,   255,   255,   255,   255,     0,     0,     0,     0,     0,     0],
+                               [  255,   255,   255,     0,     0,     0,     0,     0,     0,     0,     0],
+                               [  255,   255,   255,     0,     0,     0,     0,     0,     0,     0,     0]]),
         "Search only DC, the luma mode and CFL with derived alphas for chroma."
         chroma_fast:           frames([[false, false, false, false, false,  true,  true,  true,  true,  true,  true]; 4]),
         "Search the leaves of the chosen partition tree again and keep the choice with the lowest cost at final quality: 1 tries all choices, 2 only the transform partitions."

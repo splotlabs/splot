@@ -448,23 +448,16 @@ fn a_scene_cut_starts_a_key_frame() -> Result<()> {
 }
 
 /// The key frames and the bytes of 40 frames of `config` through the fake
-/// coder, drained after every `chunk` frames. `content(index)` gives the pan,
-/// the scene and the key request of a frame.
+/// coder, drained after every `chunk` frames.
 fn cut_stream(
     config: &Config,
-    content: &dyn Fn(u64) -> (usize, u32, bool),
+    content: &dyn Fn(u64) -> SourceFrame,
     chunk: u64,
 ) -> Result<(Vec<u64>, Vec<u8>)> {
     let mut encoder = Encoder::with_coder(config.clone(), Box::new(FakeCoder { fail_at: None }))?;
     let mut packets = Vec::new();
     for pts in 0..40 {
-        let (shift, scene, request) = content(pts);
-        let frame = crate::lookahead::tests::frame(config, pts, shift, scene);
-        encoder.send_frame(if request {
-            frame.with_key_frame()
-        } else {
-            frame
-        })?;
+        encoder.send_frame(content(pts))?;
         if (pts + 1) % chunk == 0 {
             packets.extend(drain(&mut encoder)?);
         }
@@ -511,7 +504,11 @@ fn a_flash_starts_no_key_frame() -> Result<()> {
                         "flash and cut" if pts >= at + 2 => 3,
                         _ => u32::from(pts == at),
                     };
-                    (shift, scene, case == "flash with a request" && pts == at)
+                    let frame = crate::lookahead::tests::frame(&config, pts, shift, scene);
+                    if case == "flash with a request" && pts == at {
+                        return frame.with_key_frame();
+                    }
+                    frame
                 };
                 let keys = match case {
                     "flash" if waits => vec![0],
@@ -526,6 +523,53 @@ fn a_flash_starts_no_key_frame() -> Result<()> {
                     assert!(each == other, "{context} chunk {chunk}: {:?}", other.0);
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// Changes of the scene that take several frames, each with its key frames. A
+/// flash or a fade starts none. A scene starts after a frame that blends it with
+/// the scene before, and a still one where a fade is complete, when the lookahead
+/// shows its first 9 frames. The call pattern changes no decision.
+#[test]
+fn a_change_over_several_frames_starts_at_most_one_key_frame() -> Result<()> {
+    use crate::lookahead::tests::{BLEND, shot};
+    type Content<'a> = &'a dyn Fn(u64) -> (u32, usize);
+    let fade = |pts: u64| match pts {
+        ..8 => (0, 16),
+        8..16 => (0, 30 - 2 * pts as usize),
+        16 => (0, 0),
+        _ => (1, 16.min(2 * (pts as usize - 16))),
+    };
+    let flash = |frames: u64| move |pts| (u32::from((20..20 + frames).contains(&pts)), 16);
+    let blend = |pts: u64| match pts {
+        ..20 => (0, 16),
+        20 => (BLEND, 16),
+        _ => (1000, 16),
+    };
+    let cases: [(&str, Content<'_>, usize, &[u64]); 6] = [
+        ("flash of 2", &flash(2), 2, &[0]),
+        ("flash of 3", &flash(3), 2, &[0]),
+        ("flash of 4", &flash(4), 2, &[0]),
+        ("blend", &blend, 2, &[0, 21]),
+        ("fade to a still scene", &fade, 0, &[0, 24]),
+        ("fade to a pan", &fade, 3, &[0]),
+    ];
+    let crf = RateControlMode::Crf { crf: 30 };
+    let vbr = RateControlMode::Vbr { bitrate_kbps: 300 };
+    for (preset, rate_control) in [(0, crf), (6, crf), (8, crf), (10, crf), (8, vbr)] {
+        let mut config = Config::new(128, 128);
+        config.preset = Preset::new(preset)?;
+        config.rate_control = rate_control;
+        for (case, content, pan, keys) in cases {
+            let is_short = preset == 10 || rate_control == vbr;
+            let keys = if is_short && pan == 0 { &[0] } else { keys };
+            let content = |pts| shot(&config, pts, pan * pts as usize, content(pts));
+            let each = cut_stream(&config, &content, 1)?;
+            assert_eq!(each.0, keys, "preset {preset} {case}");
+            let once = cut_stream(&config, &content, 40)?;
+            assert!(each == once, "preset {preset} {case}: {:?}", once.0);
         }
     }
     Ok(())

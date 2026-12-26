@@ -165,4 +165,10 @@ fn check_extremes<T: ReconSample>(max: u16) {
 fn every_phase_is_exact_at_the_sample_limits() {
     check_extremes::<u8>(255);
     check_extremes::<u16>(1023);
+    check(
+        (&vec![0u16; 128 * 64], 64),
+        (&vec![1023; 128 * 65], 65),
+        (64, 64),
+        (4, 4),
+    );
 }

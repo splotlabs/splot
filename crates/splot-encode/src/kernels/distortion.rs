@@ -351,6 +351,21 @@ pub(super) fn group_sads<S: Simd>(simd: S, a: u8x32<S>, b: u8x32<S>) -> u16x16<S
         let sums: u8x32<S> = sad_epu8(t, a.into(), b.into()).simd_into(simd);
         return sums.bitcast();
     }
+    #[cfg(target_arch = "x86_64")]
+    if let Some(t) = simd.level().as_sse2() {
+        use core::arch::x86_64::{__m128i, _mm_sad_epu8};
+        fearless_simd::kernel!(
+            #[inline]
+            fn sad_epu8(_t: Sse2, a: __m128i, b: __m128i) -> __m128i {
+                _mm_sad_epu8(a, b)
+            }
+        );
+        let (a0, a1) = a.split();
+        let (b0, b1) = b.split();
+        let lo: u8x16<S> = sad_epu8(t, a0.into(), b0.into()).simd_into(simd);
+        let hi: u8x16<S> = sad_epu8(t, a1.into(), b1.into()).simd_into(simd);
+        return lo.combine(hi).bitcast();
+    }
     simd.pairwise_widening_add_u8x32(a.max(b) - a.min(b))
 }
 
@@ -366,13 +381,13 @@ pub(super) fn byte_sad<S: Simd>(simd: S, pairs: &[[u8x32<S>; 2]]) -> u32x8<S> {
     pair_groups(simd, sums)
 }
 
-/// Adds the lanes of each pair in a sum of [`group_sads`]. On AVX2 the first
+/// Adds the lanes of each pair in a sum of [`group_sads`]. On x86-64 the first
 /// lane of a group already holds its complete sum.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
 pub(super) fn pair_groups<S: Simd>(simd: S, sums: u16x16<S>) -> u32x8<S> {
     #[cfg(target_arch = "x86_64")]
-    if simd.level().as_avx2().is_some() {
+    if simd.level().as_sse2().is_some() {
         return sums.bitcast();
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -500,6 +515,105 @@ pub(crate) fn moments8x8<T: ReconSample>(block: &[T], stride: usize) -> (u64, u6
     })
 }
 
+/// Variances of the row and column sums, scaled by the squared line counts.
+/// Each sum of up to 64 ten-bit samples fits in a word and its square in a double word.
+pub(crate) fn line_variances<T: ReconSample>(
+    block: &[T],
+    stride: usize,
+    (w, h): (usize, usize),
+) -> [u64; 2] {
+    super::encode_simd!(simd => {
+        let lines = {
+            #[inline(always)]
+            |w: usize| {
+                let zero = u16x16::splat(simd, 0);
+                let mut cols = [zero; 4];
+                let (mut total, mut rows) = (0u64, 0u64);
+                for row in block.chunks(stride).take(h) {
+                    let (full, tail) = row[..w].as_chunks::<16>();
+                    let mut sum = zero;
+                    for (col, group) in cols.iter_mut().zip(full) {
+                        let v = T::lanes(simd, group);
+                        *col += v;
+                        sum += v;
+                    }
+                    if !tail.is_empty() {
+                        let v = load_last16(simd, tail);
+                        cols[full.len()] += v;
+                        sum += v;
+                    }
+                    let s = u64::from(sum.reduce_sum());
+                    total += s;
+                    rows += s * s;
+                }
+                let mut squares = 0;
+                for &col in &cols[..w.div_ceil(16)] {
+                    let (lo, hi) = col.widening_mul(col);
+                    squares += sum_pairs(lo) + sum_pairs(hi);
+                }
+                let square = total * total;
+                [h as u64 * rows - square, w as u64 * squares - square]
+            }
+        };
+        match w {
+            8 => lines(8),
+            16 => lines(16),
+            32 => lines(32),
+            64 => lines(64),
+            _ => lines(w),
+        }
+    })
+}
+
+/// Widen each palette row into the reusable sample buffer.
+pub(crate) fn luma_values<T: ReconSample>(
+    block: &[T],
+    stride: usize,
+    (w, h): (usize, usize),
+    out: &mut Vec<u16>,
+) {
+    out.clear();
+    out.reserve(w * h);
+    super::encode_simd!(simd => {
+        let mut copy = {
+            #[inline(always)]
+            |width: usize| {
+                for row in block.chunks(stride).take(h) {
+                    let row = &row[..width];
+                    if let Some(words) = T::u16_slice(row) {
+                        out.extend_from_slice(words);
+                    } else {
+                        let (full, tail) = row.as_chunks::<16>();
+                        for group in full {
+                            out.extend_from_slice(T::lanes(simd, group).as_array());
+                        }
+                        if !tail.is_empty() {
+                            let last = load_last16(simd, tail);
+                            out.extend_from_slice(&last.as_array()[16 - tail.len()..]);
+                        }
+                    }
+                }
+            }
+        };
+        match w {
+            4 if h.is_multiple_of(4) => {
+                for row in block.chunks(4 * stride).take(h / 4) {
+                    out.extend_from_slice(load4x4(simd, rows4x4(row, stride)).as_array());
+                }
+            }
+            8 if h.is_multiple_of(2) => {
+                for row in block.chunks(2 * stride).take(h / 2) {
+                    out.extend_from_slice(load8x2(simd, row, stride).as_array());
+                }
+            }
+            16 => copy(16),
+            32 => copy(32),
+            64 => copy(64),
+            _ => copy(w),
+        }
+    });
+}
+
 /// Lanes that add up to the sum of the products of `a` and `b`. Each lane holds
 /// two of them.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
@@ -529,15 +643,23 @@ pub(super) const SSE_BATCH: usize = 32_768;
 
 /// [`sse_row_scalar`] in 16 lanes.
 pub(super) fn sse_row_simd<T: ReconSample>(a: &[T], b: &[T]) -> u64 {
-    let len = a.len().min(b.len());
-    let batches = a[..len].chunks(SSE_BATCH).zip(b[..len].chunks(SSE_BATCH));
-    super::encode_simd!(simd => batches
-        .map(|(a, b)| {
-            let mut acc = u32x8::splat(simd, 0);
-            row_packs(simd, a, b, #[inline(always)] |a, b| acc += square_pairs(a, b));
-            sum_pairs(acc)
-        })
-        .sum())
+    sse_rows(core::iter::once((a, b)))
+}
+
+pub(crate) fn sse_rows<'a, T: ReconSample>(rows: impl Iterator<Item = (&'a [T], &'a [T])>) -> u64 {
+    super::encode_simd!(simd => {
+        let mut total = u64x4::splat(simd, 0);
+        for (a, b) in rows {
+            let len = a.len().min(b.len());
+            for (a, b) in a[..len].chunks(SSE_BATCH).zip(b[..len].chunks(SSE_BATCH)) {
+                let mut acc = u32x8::splat(simd, 0);
+                row_packs(simd, a, b, #[inline(always)] |a, b| acc += square_pairs(a, b));
+                let (lo, hi) = acc.widen();
+                total += lo + hi;
+            }
+        }
+        total.reduce_sum()
+    })
 }
 
 /// The sum and the maximum of the absolute differences of two rows of one
@@ -774,6 +896,7 @@ pub(super) fn sad_row_scalar<T: ReconSample>(
 
 /// [`sad_row_scalar`] with 16 candidates per lane group in `u16` accumulators
 /// (8 for narrow rows), avoiding per-pixel widening.
+#[inline]
 pub(super) fn sad_row_simd<T: ReconSample>(
     src: &[T],
     src_stride: usize,
@@ -784,6 +907,9 @@ pub(super) fn sad_row_simd<T: ReconSample>(
 ) {
     if out.is_empty() {
         return;
+    }
+    if dims == BlockDims::SQUARE_8 {
+        return super::motion::sad8x8_row((src, src_stride), (pred, pred_stride), out);
     }
     if dims.width() == 4
         && out.len() >= 16
@@ -843,6 +969,7 @@ pub(super) fn register_sad_row<T: ReconSample>(
     count: usize,
     initial: impl Fn() -> Vec<u32>,
 ) {
+    use super::timings::registration::Implementation;
     use super::{EncoderKernels as _, ScalarKernels, kernels};
     use std::hint::black_box;
 
@@ -852,25 +979,29 @@ pub(super) fn register_sad_row<T: ReconSample>(
     let scalar = |dst: &mut Vec<u32>| {
         ScalarKernels.sad_row(src, stride, pred, pred_stride, dims, &mut dst[..count]);
     };
-    case.entry(
-        if admitted && prefer_candidate_lanes::<T>(dims, count) {
+    let implementation = if dims == BlockDims::SQUARE_8 {
+        Implementation::offset_row(T::u8_slice(src).is_some(), count)
+    } else {
+        let id = if admitted && prefer_candidate_lanes::<T>(dims, count) {
             LANES.1
         } else {
             BLOCKS.1
-        },
-        &initial,
-        scalar,
-        |dst| {
-            kernels().sad_row(
-                black_box(src),
-                stride,
-                black_box(pred),
-                pred_stride,
-                dims,
-                &mut dst[..count],
-            );
-        },
-    );
+        };
+        Implementation::with_v4(
+            id,
+            dims.width() == 4 && count >= 16 && T::u16_slice(src).is_some(),
+        )
+    };
+    case.entry(implementation, &initial, scalar, |dst| {
+        kernels().sad_row(
+            black_box(src),
+            stride,
+            black_box(pred),
+            pred_stride,
+            dims,
+            &mut dst[..count],
+        );
+    });
     if admitted {
         super::encode_simd!(token => {
             case.bound(LANES, &initial, |dst| sad_row_candidates(token, black_box(src), stride, black_box(pred), pred_stride, dims, &mut dst[..count]), scalar);

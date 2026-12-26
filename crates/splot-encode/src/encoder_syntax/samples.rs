@@ -58,7 +58,7 @@ use super::intra::plane_id;
 use super::{EncoderSyntaxError, IntraMode, Result, TransformBlock, rule, tx_log2};
 use crate::frame::{ByDepth, by_depth, depth_methods};
 use crate::intrabc::BvSearch;
-use crate::kernels::{BlockDims, kernels};
+use crate::kernels::{BlockDims, kernels, sse_rows};
 use crate::padded_source::{PaddedSource, Source, ac_energy_loss};
 use crate::rd::Lambda;
 
@@ -407,12 +407,13 @@ fn visible_sse<T: ReconSample>(
     if (w, h) == size {
         return Ok(kernels().sse(source, source_stride, samples, stride, dims(size)?));
     }
-    Ok(source
-        .chunks(source_stride)
-        .zip(samples.chunks(stride))
-        .take(h)
-        .map(|(a, b)| kernels().sse_row(&a[..w], &b[..w]))
-        .sum())
+    Ok(sse_rows(
+        source
+            .chunks(source_stride)
+            .zip(samples.chunks(stride))
+            .take(h)
+            .map(|(a, b)| (&a[..w], &b[..w])),
+    ))
 }
 
 /// The samples from the top left of `tx` on, their stride, and the part of

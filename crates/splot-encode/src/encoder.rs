@@ -24,7 +24,7 @@ use crate::frame::{SourceFrame, by_depth};
 use crate::gop::{self, GopFrame, GopPlanner, GopStep, ShowExistingFlags};
 use crate::grain::GrainInput;
 use crate::intra_frame::IntraFrameCoder;
-use crate::lookahead::{Jump, Lookahead};
+use crate::lookahead::Lookahead;
 use crate::loop_filter::frame_sse;
 use crate::preset::{FrameKind, PresetContext, PresetParams, ResolutionClass};
 use crate::progress::Progress;
@@ -649,13 +649,8 @@ impl Encoder {
     /// `original`.
     fn queue(&mut self, frame: Arc<SourceFrame>, original: Option<SourceFrame>) -> Result<()> {
         let display_index = self.planner.next_display() + self.pending.len() as u64;
-        match self.lookahead.push(&frame, display_index) {
-            Some(Jump::Cut(cut)) => self.planner.add_cut(cut),
-            Some(Jump::Flash(flash)) => self.planner.add_flash(flash),
-            None => {}
-        }
-        if frame.wants_key_frame() || self.row.lookahead_frames <= 1 {
-            self.lookahead.last_cut = None;
+        if let Some(change) = self.lookahead.push(&frame, display_index) {
+            self.planner.add_scene_change(change);
         }
         if frame.wants_key_frame() {
             self.planner.request_key(display_index);
