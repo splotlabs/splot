@@ -706,7 +706,7 @@ fn avm_decodes_sequence_change_segments() {
     }
 }
 
-/// A frame of the content `scene`: one of three natural textures (`m`, `n`, `o`)
+/// A frame of the content `scene`: one of four natural textures (`m` to `p`)
 /// or screen text (`s`) that pans, a title on black (`t`), or black.
 fn content_frame(cfg: &Config, scene: char, pts: u64) -> SourceFrame {
     let (width, height) = (cfg.width as usize, cfg.height as usize);
@@ -716,7 +716,7 @@ fn content_frame(cfg: &Config, scene: char, pts: u64) -> SourceFrame {
         let (x, y) = (i % width, i / width);
         let pan = x + 2 * pts as usize;
         match scene {
-            'm'..='o' => {
+            'm'..='p' => {
                 let step = scene as usize - 'a' as usize;
                 60 + ((pan * 37 + y * 91 + pan * y * step) % 97) as u16
             }
@@ -835,8 +835,9 @@ fn a_scene_does_not_depend_on_the_one_before() {
             let mut encoder = Encoder::new(cfg.clone()).unwrap();
             for pts in 0..40 {
                 let scene = match pts {
+                    ..17 => 'm',
                     17..23 => before,
-                    _ => 'm',
+                    _ => 'p',
                 };
                 encoder.send_frame(content_frame(&cfg, scene, pts)).unwrap();
             }
