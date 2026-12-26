@@ -92,7 +92,7 @@ pub fn fast_bilinear_sad_v4(
     None
 }
 
-/// 4-block / 2-block ZMM `vpsadbw` HME 8x8 x 4-offset SAD (`zmul = 0`, `cols >= 4`).
+/// Eight- or four-block ZMM `vpsadbw` HME 8x8 x 4-offset SAD (`zmul = 0`, `cols >= 4`).
 #[inline]
 pub fn sad8x8_x4_v4(
     backend: Option<SimdBackend>,
@@ -567,8 +567,12 @@ pub(crate) fn sad8x8_x4_v4_impl(
     cols: usize,
     out: &mut [u32],
 ) -> bool {
-    use core::arch::x86_64::*;
-    if cols < 4 || out.is_empty() || !out.len().is_multiple_of(cols * 4) {
+    if cols < 4
+        || out.is_empty()
+        || !out.len().is_multiple_of(cols * 4)
+        || src_stride > u32::MAX as usize
+        || ref_stride > u32::MAX as usize
+    {
         return false;
     }
     let rows = out.len() / (cols * 4);
@@ -588,132 +592,62 @@ pub(crate) fn sad8x8_x4_v4_impl(
     let (Some(src), Some(refs)) = (src.get(..req_s), refs.get(..req_r)) else {
         return false;
     };
-    let transpose4 = const { [0i32, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15] };
-    let perm4 = crate::avx512_v4::load_i32x16(&transpose4);
-    let transpose2 = const { [0i32, 2, 4, 6, 1, 3, 5, 7] };
-    let perm2 = crate::avx512_v4::load_i32x8(&transpose2);
-    let row_u32s = cols * 4;
-    for y in 0..rows {
-        let Some(out_row) = out.get_mut(y * row_u32s..y * row_u32s + row_u32s) else {
-            return false;
-        };
-        let mut x = 0;
-        let blocks4 = cols / 4;
-        if blocks4 > 0 {
-            let (out_chunks, _) = out_row.as_chunks_mut::<16>();
-            for bx in 0..blocks4.min(out_chunks.len()) {
-                let mut sum01 = _mm512_setzero_si512();
-                let mut sum23 = _mm512_setzero_si512();
-                let col_off = bx * 32;
-                for r in y * 8..y * 8 + 8 {
-                    let (Some(s32), Some(r35)) = (
-                        src.get(r * src_stride + col_off..)
-                            .and_then(<[u8]>::first_chunk::<32>),
-                        refs.get(r * ref_stride + col_off..)
-                            .and_then(<[u8]>::first_chunk::<35>),
-                    ) else {
-                        return false;
-                    };
-                    let (Some(r0), Some(r1), Some(r2), Some(r3)) = (
-                        r35.first_chunk::<32>(),
-                        r35[1..].first_chunk::<32>(),
-                        r35[2..].first_chunk::<32>(),
-                        r35[3..].first_chunk::<32>(),
-                    ) else {
-                        return false;
-                    };
-                    let s = _mm512_broadcast_i64x4(crate::avx512_v4::load_u8x32(s32));
-                    let pair = |lo, hi| {
-                        _mm512_inserti64x4::<1>(
-                            _mm512_castsi256_si512(crate::avx512_v4::load_u8x32(lo)),
-                            crate::avx512_v4::load_u8x32(hi),
-                        )
-                    };
-                    let c01 = pair(r0, r1);
-                    let c23 = pair(r2, r3);
-                    sum01 = _mm512_add_epi64(sum01, _mm512_sad_epu8(s, c01));
-                    sum23 = _mm512_add_epi64(sum23, _mm512_sad_epu8(s, c23));
-                }
-                let lo = _mm512_cvtepi64_epi32(sum01);
-                let hi = _mm512_cvtepi64_epi32(sum23);
-                let packed = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi);
-                let transposed = _mm512_permutexvar_epi32(perm4, packed);
-                crate::avx512_v4::store_u32x16(&mut out_chunks[bx], transposed);
-            }
-            x = blocks4 * 4;
+
+    if cols == 8 {
+        for (y, dst) in out.as_chunks_mut::<32>().0.iter_mut().enumerate() {
+            grid_sads::<8>((src, src_stride), (refs, ref_stride), y, dst);
         }
-        if x + 2 <= cols {
-            let mut sum = _mm512_setzero_si512();
-            let col_off = x * 8;
-            for r in y * 8..y * 8 + 8 {
-                let (Some(s16), Some(r19)) = (
-                    src.get(r * src_stride + col_off..)
-                        .and_then(<[u8]>::first_chunk::<16>),
-                    refs.get(r * ref_stride + col_off..)
-                        .and_then(<[u8]>::first_chunk::<19>),
-                ) else {
-                    return false;
-                };
-                let (Some(r0), Some(r1), Some(r2), Some(r3)) = (
-                    r19.first_chunk::<16>(),
-                    r19[1..].first_chunk::<16>(),
-                    r19[2..].first_chunk::<16>(),
-                    r19[3..].first_chunk::<16>(),
-                ) else {
-                    return false;
-                };
-                let s = _mm512_broadcast_i32x4(crate::avx512_v4::load_u8x16(s16));
-                let c = _mm512_inserti32x4::<3>(
-                    _mm512_inserti32x4::<2>(
-                        _mm512_inserti32x4::<1>(
-                            _mm512_castsi128_si512(crate::avx512_v4::load_u8x16(r0)),
-                            crate::avx512_v4::load_u8x16(r1),
-                        ),
-                        crate::avx512_v4::load_u8x16(r2),
-                    ),
-                    crate::avx512_v4::load_u8x16(r3),
+    } else {
+        for (y, dst) in out.chunks_exact_mut(cols * 4).enumerate() {
+            for col in (0..cols).step_by(4) {
+                let x = col.min(cols - 4);
+                grid_sads::<4>(
+                    (&src[8 * x..], src_stride),
+                    (&refs[8 * x..], ref_stride),
+                    y,
+                    &mut dst[4 * x..],
                 );
-                sum = _mm512_add_epi64(sum, _mm512_sad_epu8(s, c));
-            }
-            let narrowed = _mm256_permutevar8x32_epi32(_mm512_cvtepi64_epi32(sum), perm2);
-            if let Some(dst) = out_row
-                .get_mut(x * 4..)
-                .and_then(<[u32]>::first_chunk_mut::<8>)
-            {
-                crate::avx512_v4::store_u32x8(dst, narrowed);
-            }
-            x += 2;
-        }
-        if x < cols {
-            let mut sums = [_mm_setzero_si128(); 4];
-            let col_off = x * 8;
-            for r in y * 8..y * 8 + 8 {
-                let (Some(s8), Some(r11)) = (
-                    src.get(r * src_stride + col_off..)
-                        .and_then(<[u8]>::first_chunk::<8>),
-                    refs.get(r * ref_stride + col_off..)
-                        .and_then(<[u8]>::first_chunk::<11>),
-                ) else {
-                    return false;
-                };
-                let sv = _mm_cvtsi64_si128(i64::from_le_bytes(*s8));
-                for o in 0..4 {
-                    let Some(r8) = r11[o..].first_chunk::<8>() else {
-                        return false;
-                    };
-                    let rv = _mm_cvtsi64_si128(i64::from_le_bytes(*r8));
-                    sums[o] = _mm_add_epi64(sums[o], _mm_sad_epu8(sv, rv));
-                }
-            }
-            if let Some(slot) = out_row
-                .get_mut(x * 4..)
-                .and_then(<[u32]>::first_chunk_mut::<4>)
-            {
-                for o in 0..4 {
-                    slot[o] = _mm_cvtsi128_si32(sums[o]) as u32;
-                }
             }
         }
     }
     true
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn grid_sads<const GROUP: usize>(
+    (src, src_stride): (&[u8], usize),
+    (refs, ref_stride): (&[u8], usize),
+    y: usize,
+    dst: &mut [u32],
+) {
+    use core::arch::x86_64::*;
+    let src = &src[(8 * y) * src_stride..][..7 * src_stride + GROUP * 8];
+    let refs = &refs[(8 * y) * ref_stride..][..7 * ref_stride + GROUP * 8 + 3];
+    let order =
+        crate::avx512_v4::load_i32x16(&[0, 16, 8, 24, 2, 18, 10, 26, 4, 20, 12, 28, 6, 22, 14, 30]);
+    let mut sums = [_mm512_setzero_si512(); 4];
+    for dy in 0..8 {
+        let load = |row: &[u8]| {
+            if GROUP == 8 {
+                crate::avx512_v4::load_u8x64(&row.as_chunks().0[0])
+            } else {
+                _mm512_zextsi256_si512(crate::avx512_v4::load_u8x32(&row.as_chunks().0[0]))
+            }
+        };
+        let a = load(&src[dy * src_stride..]);
+        let row = &refs[dy * ref_stride..][..GROUP * 8 + 3];
+        for (i, sum) in sums.iter_mut().enumerate() {
+            let b = load(&row[i..]);
+            *sum = _mm512_add_epi32(*sum, _mm512_sad_epu8(a, b));
+        }
+    }
+    let ac = _mm512_permutex2var_epi32(sums[0], order, sums[2]);
+    let bd = _mm512_permutex2var_epi32(sums[1], order, sums[3]);
+    let (blocks, _) = dst.as_chunks_mut::<16>();
+    crate::avx512_v4::store_u32x16(&mut blocks[0], _mm512_unpacklo_epi32(ac, bd));
+    if GROUP == 8 {
+        crate::avx512_v4::store_u32x16(&mut blocks[1], _mm512_unpackhi_epi32(ac, bd));
+    }
 }

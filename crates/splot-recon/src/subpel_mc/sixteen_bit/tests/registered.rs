@@ -54,15 +54,19 @@ fn kernel_timing_word_interpolation() {
         source: KernelSource::generic(isa),
         production_dispatch: false,
     };
-    register(
+    register_prediction(
         "shared",
         &fix,
         &input,
-        [
-            &format!("subpel.word.predict-staged.{isa}"),
-            &format!("subpel.word.compound-u16.{isa}"),
-        ],
+        &format!("subpel.word.predict-staged.{isa}"),
+        4,
         |blk, sk| crate::subpel_mc::block::portable(backend, blk, sk, None),
+    );
+    register_pair(
+        "shared",
+        &fix,
+        &input,
+        &format!("subpel.word.compound-u16.{isa}"),
         |blks, out, st, stg| {
             portable::compound_u16(backend, blks, i32::from(WEIGHT), MAX, stg, out, st);
         },
@@ -77,20 +81,20 @@ fn kernel_timing_word_interpolation() {
             source: KernelSource::NativeSimd(nisa),
             ..fix
         };
-        register(
+        register_prediction(
             nisa,
             &nfix,
             &input,
-            [
-                &format!("subpel.word.predict-lanes.{nisa}"),
-                &format!("subpel.word.compound-cell.{nisa}"),
-            ],
-            |blk, sk| {
-                native::predict(tok, blk, sk);
-            },
-            |blks, out, st, _| {
-                native::compound_cell(tok, blks, CLIP, out, st);
-            },
+            &format!("subpel.word.predict-lanes.{nisa}"),
+            4,
+            |blk, sk| native::predict(tok, blk, sk),
+        );
+        register_pair(
+            nisa,
+            &nfix,
+            &input,
+            &format!("subpel.word.compound-cell.{nisa}"),
+            |blks, out, st, _| native::compound_cell(tok, blks, CLIP, out, st),
         );
         register_cell_routes(
             nisa,
@@ -106,26 +110,13 @@ fn kernel_timing_word_interpolation() {
             source: KernelSource::NativeSimd("avx512"),
             ..fix
         };
-        register(
+        register_prediction(
             "avx512",
             &v4fix,
             &input,
-            [
-                "subpel.word.predict-lanes.avx512",
-                "subpel.word.compound-cell.avx512",
-            ],
-            |blk, sk| {
-                if !crate::avx512_v4::subpel_u16_predict(v4, blk, sk)
-                    && let Some(tok) = backend.avx2_token()
-                {
-                    native::predict(tok, blk, sk);
-                }
-            },
-            |blks, out, st, _| {
-                if let Some(tok) = backend.avx2_token() {
-                    native::compound_cell(tok, blks, CLIP, out, st);
-                }
-            },
+            "subpel.word.predict-lanes.avx512",
+            16,
+            |blk, sk| assert!(crate::avx512_v4::subpel_u16_predict(v4, blk, sk)),
         );
     }
 }
@@ -161,30 +152,27 @@ fn blend(first: impl Iterator<Item = i32>, second: Vec<i32>) -> Vec<u16> {
         .collect()
 }
 
-fn register(
+fn register_prediction(
     var: &str,
     base: &Fixture<'_>,
     input: &[u16],
-    [pred_id, pair_id]: [&str; 2],
+    pred_id: &str,
+    min_width: usize,
     mut predict: impl FnMut(&Block<'_, u16>, &mut Sink<'_>),
-    mut pair: impl FnMut([&Block<'_, u16>; 2], &mut [u16], usize, &mut [i16]),
 ) {
+    use InterpolationFilter::{Bilinear, EightTap, EightTapSharp, EightTapSmooth};
     let pos = |prm: &SubpelPredictParams| [prm.start_x, prm.start_y];
     for (dir, shape, flt, ph) in [
-        (
-            "horizontal",
-            [4, 8],
-            InterpolationFilter::EightTapSmooth,
-            [320, 0],
-        ),
-        ("vertical", [8, 8], InterpolationFilter::EightTap, [0, 640]),
-        (
-            "two-pass",
-            [16, 16],
-            InterpolationFilter::EightTapSharp,
-            [320, 640],
-        ),
+        ("horizontal", [4, 8], EightTapSmooth, [320, 0]),
+        ("vertical", [8, 8], EightTap, [0, 640]),
+        ("horizontal", [16, 8], EightTapSmooth, [320, 0]),
+        ("vertical", [16, 8], EightTap, [0, 640]),
+        ("two-pass", [16, 16], EightTapSharp, [320, 640]),
+        ("bilinear", [32, 16], Bilinear, [384, 640]),
     ] {
+        if shape[0] < min_width {
+            continue;
+        }
         let ([bw, bh], prm) = (shape, params(flt, shape, [12, 12], ph));
         let (blk, wl) = (
             block(input, &prm),
@@ -260,6 +248,16 @@ fn register(
             );
         }
     }
+}
+
+fn register_pair(
+    var: &str,
+    base: &Fixture<'_>,
+    input: &[u16],
+    pair_id: &str,
+    mut pair: impl FnMut([&Block<'_, u16>; 2], &mut [u16], usize, &mut [i16]),
+) {
+    let pos = |prm: &SubpelPredictParams| [prm.start_x, prm.start_y];
     for (ph, offs) in [
         ("integer", [[0, 0]; 2]),
         ("fractional", [[320, 640], [192, 384]]),

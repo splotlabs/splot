@@ -211,11 +211,13 @@ fn kernel_timing_refinemv_bytes() {
         (policy.as_str(), resolved.name()),
         resolved.without_avx512().kind().as_str(),
     );
-    splot_core::with_simd!(be, simd => byte_cases(sel, ("generic", &format!("generic.{isa}"), KernelSource::generic(isa)), simd, search_window::generic::window, search_window::generic::search));
+    let sizes = &[[16, 16], [16, 24], [24, 16], [24, 24]];
+    splot_core::with_simd!(be, simd => byte_cases(sel, sizes, ("generic", &format!("generic.{isa}"), KernelSource::generic(isa)), simd, search_window::generic::window, search_window::generic::search));
     #[cfg(target_arch = "aarch64")]
     if let Some(tok) = be.neon_token() {
         byte_cases(
             sel,
+            sizes,
             ("neon", "neon", KernelSource::NativeSimd("neon")),
             tok,
             search_window::neon::window,
@@ -226,6 +228,7 @@ fn kernel_timing_refinemv_bytes() {
     if let Some(tok) = be.avx2_token() {
         byte_cases(
             sel,
+            sizes,
             ("avx2", "avx2", KernelSource::NativeSimd("avx2")),
             tok,
             search_window::avx2::window,
@@ -233,25 +236,18 @@ fn kernel_timing_refinemv_bytes() {
         );
     }
     #[cfg(target_arch = "x86_64")]
-    if let (Some(v4), Some(tok)) = (resolved.avx512_v4(), be.avx2_token()) {
+    if let Some(v4) = resolved.avx512_v4() {
         byte_cases(
             sel,
+            &[[16, 16], [16, 24]],
             ("avx512", "avx512", KernelSource::NativeSimd("avx512")),
             v4,
             |v4, src, at, sz, ph, out| {
-                if sz[0] == 16 {
-                    let _ = crate::avx512_v4::refinemv_window_u8(v4, src, at, sz, ph, out);
-                } else {
-                    search_window::avx2::window(tok, src, at, sz, ph, out);
-                }
+                assert!(crate::avx512_v4::refinemv_window_u8(
+                    v4, src, at, sz, ph, out
+                ));
             },
-            |v4, windows, geom, allow_center| {
-                if geom[0] == 16 {
-                    crate::avx512_v4::refinemv_search_bytes(v4, windows, geom, allow_center)
-                } else {
-                    search_window::avx2::search(tok, windows, geom, allow_center)
-                }
-            },
+            crate::avx512_v4::refinemv_search_bytes,
         );
     }
 }
@@ -276,6 +272,7 @@ fn mk_fix<'a>(
 
 fn byte_cases<T: Copy>(
     sel: (&str, &str),
+    sizes: &[[usize; 2]],
     (var, body, src): Variant<'_>,
     tok: T,
     window: impl Fn(T, &[u8], [usize; 2], [usize; 2], [u8; 2], &mut [u8]),
@@ -284,7 +281,7 @@ fn byte_cases<T: Copy>(
     let words = plane(3, [STRIDE; 3], 255);
     let bytes: Vec<_> = words.iter().map(|&sv| sv as u8).collect();
     let view = PlaneSlice::from_contiguous(&words, STRIDE, STRIDE).unwrap();
-    for sz @ [bw, bh] in [[16, 16], [16, 24], [24, 16], [24, 24]] {
+    for &sz @ [bw, bh] in sizes {
         let (wl, imp) = (
             format!("refinemv/8/window-{bw}x{bh}"),
             format!("refinemv.byte.window.{body}"),

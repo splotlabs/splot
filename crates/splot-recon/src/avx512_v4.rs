@@ -85,7 +85,6 @@ v4_stores! {
     store_u16x16(u16; 16, __m256i) = _mm256_storeu_si256;
     store_i16x16(i16; 16, __m256i) = _mm256_storeu_si256;
     store_i32x8(i32; 8, __m256i) = _mm256_storeu_si256;
-    store_u32x8(u32; 8, __m256i) = _mm256_storeu_si256;
     store_u8x16(u8; 16, __m128i) = _mm_storeu_si128;
     store_i32x4(i32; 4, __m128i) = _mm_storeu_si128;
 }
