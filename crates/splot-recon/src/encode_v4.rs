@@ -170,7 +170,14 @@ mod tests {
         let expect_v4 = be.is_some_and(|be| be.kind() == SelectedBackend::Avx512);
         let mut seed = 0x2468_ace0_1357_9bdfu64;
 
-        for &(w, h) in &[(16usize, 4usize), (16, 16), (32, 16), (32, 32), (64, 16)] {
+        for &(w, h) in &[
+            (16usize, 4usize),
+            (16, 16),
+            (32, 16),
+            (32, 32),
+            (64, 16),
+            (64, 63),
+        ] {
             let ss = w + 5;
             let ps = w + 7;
             let src: Vec<u16> = samples(&mut seed, h * ss, false);
@@ -212,31 +219,21 @@ mod tests {
                             frac,
                             step,
                         );
-                        assert_eq!(got.is_some(), expect_v4, "fb_sad {w}x{h} {frac:?} s={step}");
+                        assert_eq!(
+                            got.is_some(),
+                            expect_v4 && frac == (0, 4) && step == 1,
+                            "fb_sad {w}x{h} {frac:?} s={step}"
+                        );
                         if let Some(got) = got {
                             let mut exp = 0u64;
-                            let mut y = 0;
-                            while y < h {
+                            for y in 0..h {
                                 for x in 0..w {
-                                    let p00 = u32::from(pred[y * ps + x]);
-                                    let interp = match frac {
-                                        (4, 0) => (p00 + u32::from(pred[y * ps + x + 1]) + 1) >> 1,
-                                        (0, 4) => {
-                                            (p00 + u32::from(pred[(y + 1) * ps + x]) + 1) >> 1
-                                        }
-                                        _ => {
-                                            (p00 + u32::from(pred[y * ps + x + 1])
-                                                + u32::from(pred[(y + 1) * ps + x])
-                                                + u32::from(pred[(y + 1) * ps + x + 1])
-                                                + 2)
-                                                >> 2
-                                        }
-                                    };
-                                    exp += u64::from(u32::from(src[y * ss + x]).abs_diff(interp));
+                                    let i = y * ps + x;
+                                    let value = (pred[i] + pred[i + ps] + 1) >> 1;
+                                    exp += u64::from(src[y * ss + x].abs_diff(value));
                                 }
-                                y += step;
                             }
-                            assert_eq!(got, exp * step as u64, "fb_sad {w}x{h} {frac:?} s={step}");
+                            assert_eq!(got, exp, "vertical SAD {w}x{h}");
                         }
                     }
                 }
