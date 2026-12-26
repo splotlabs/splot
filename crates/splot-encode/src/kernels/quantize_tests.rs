@@ -300,7 +300,7 @@ fn weight_table_can_end_inside_a_vector() {
     assert_eq!((simd_nz, simd_levels), (scalar_nz, scalar_levels));
 }
 
-/// Every tail length after zero, one and two full vectors, with asymmetric
+/// Every tail length, including the switch to 16 lanes at 64, with asymmetric
 /// values that reach the `Clip3` bound and the `i32` range.
 #[test]
 fn simd_matches_scalar_at_every_tail_length() {
@@ -330,7 +330,7 @@ fn simd_matches_scalar_at_every_tail_length() {
                 continue;
             }
             let q = Quantizer::new(dc, ac, denom, bd, rounding).unwrap();
-            for len in 1..=23 {
+            for len in (1..=23).chain(63..=80) {
                 for shift in 0..values.len() {
                     let coeffs: Vec<i32> = (0..len)
                         .map(|i| values[(i * 5 + shift) % values.len()])
