@@ -89,6 +89,7 @@ pub(crate) struct FastMdInputs<'a> {
 pub(crate) fn resolve_superblock_quant(
     syntax: &mut IntraTileSyntax,
     coder: &mut SourceResidualCoder<'_>,
+    superblock: (PartitionNode, usize),
     preset: &PresetParams,
     segmentation: Option<&EncoderSegmentation>,
     sb_quant: Option<(i16, i16)>,
@@ -97,6 +98,7 @@ pub(crate) fn resolve_superblock_quant(
     wavefront: bool,
 ) -> Result<(Lambda, Option<u32>, u32)> {
     if sb_quant.is_none() && segment.is_none() {
+        coder.start_superblock(superblock, (qindex, lambda));
         return Ok((lambda, None, qindex));
     }
     let (offset, mut lambda_log2) = sb_quant.map_or((0, 0), |(o, l)| (o, i32::from(l)));
@@ -128,7 +130,7 @@ pub(crate) fn resolve_superblock_quant(
         (applied + clip_slack) * 128 / per_octave,
     );
     let lambda = lambda.scaled(lambda_log2);
-    coder.set_quantizer(block_qindex, lambda);
+    coder.start_superblock(superblock, (block_qindex, lambda));
     Ok((lambda, target, block_qindex))
 }
 
@@ -251,6 +253,7 @@ pub(crate) fn code_tile_single_pass(tile: SinglePassTile<'_>) -> Result<CodedTil
         let (lambda, target, block_qindex) = resolve_superblock_quant(
             writer.syntax_mut(),
             &mut coder,
+            (root, sb),
             inputs.preset,
             segmentation,
             sb_q,
@@ -492,14 +495,18 @@ fn write_fast_node<S: crate::symbol_encoder::SymbolSink>(
         {
             out.push((leaf.col4() * 4, leaf.row4() * 4, lw, lh));
         }
-        if state.record {
+        crate::tile_writer::ResidualCoder::start_leaf(state.coder, &leaf)?;
+        let tree = if state.record {
             let mut recording = state.decisions.recorder(state.coder);
             walk.write_leaf(&leaf, choice, &mut recording, 0..3)?;
-            return Ok(Some(PartitionTree::Leaf(choice)));
-        }
-        state.decisions.record_leaf(&choice);
-        walk.write_leaf_into(&leaf, choice, state.coder, 0..3, state.blocks)?;
-        return Ok(None);
+            Some(PartitionTree::Leaf(choice))
+        } else {
+            state.decisions.record_leaf(&choice);
+            walk.write_leaf_into(&leaf, choice, state.coder, 0..3, state.blocks)?;
+            None
+        };
+        state.coder.set_quantizer(state.coder.qindex, state.lambda);
+        return Ok(tree);
     }
 
     let calls = walk.syntax.children(node, partition)?;

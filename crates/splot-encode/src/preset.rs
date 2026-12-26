@@ -242,7 +242,8 @@ pub struct PresetParams {
     pub reference_layers: u8,
     /// Strength in percent of the block-level temporal model: each
     /// superblock's qindex and lambda move with the importance of its
-    /// lookahead blocks over the frame's, coded as `delta_q`. `0` is off.
+    /// lookahead blocks over the frame's, coded as `delta_q`, and each leaf's
+    /// lambda with that of its blocks over the superblock's. `0` is off.
     /// `60` in every row, off in the screen-content rows, where the moves
     /// only cost bitrate.
     pub tpl_delta_q: u8,
