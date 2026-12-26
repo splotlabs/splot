@@ -19,7 +19,7 @@ use splot_recon::{
 use super::source::luma;
 use super::{OUTSIDE, Result, TileSamples, dims, front, rule};
 use crate::encoder_syntax::IntraMode;
-use crate::kernels::{gradient_products, intra_costs, kernels};
+use crate::kernels::{gradient_products, intra_costs, sad_with, satd_with};
 
 /// A luma block whose whole border the reconstruction holds.
 pub(crate) struct FastIntraBlock {
@@ -94,9 +94,14 @@ impl<T: ReconSample> TileSamples<T> {
             let prediction = front(&mut self.trial, w * h);
             edges.predict(mode, prediction)?;
             costs[mode as usize] = if sad {
-                u64::from(kernels().sad(source, stride, prediction, w, size))
+                u64::from(sad_with(
+                    Some(self.backend),
+                    (source, stride),
+                    (prediction, w),
+                    size,
+                ))
             } else {
-                kernels().satd(source, stride, prediction, w, size)
+                satd_with(Some(self.backend), (source, stride), (prediction, w), size)
             };
         }
         Ok(costs)

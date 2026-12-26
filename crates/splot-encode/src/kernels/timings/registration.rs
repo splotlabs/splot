@@ -364,7 +364,14 @@ fn block8_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T])
         "encoder-satd8x8",
         || (),
         |()| ScalarKernels.satd(src, stride, pred, stride, dims),
-        |()| distortion::satd8x8((black_box(src), stride), (black_box(pred), stride)),
+        |()| {
+            distortion::satd_with(
+                backend,
+                (black_box(src), stride),
+                (black_box(pred), stride),
+                dims,
+            )
+        },
     );
 }
 

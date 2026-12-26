@@ -1330,17 +1330,32 @@ pub(super) fn satd_simd<T: ReconSample>(
     pred_stride: usize,
     dims: BlockDims,
 ) -> u64 {
-    let (src, pred) = ((src, src_stride), (pred, pred_stride));
+    let backend = if super::STATIC_BASELINE && T::MAX_VALUE == 255 {
+        None
+    } else {
+        crate::simd_backend()
+    };
+    satd_with(backend, (src, src_stride), (pred, pred_stride), dims)
+}
+
+#[inline]
+pub(crate) fn satd_with<T: ReconSample>(
+    backend: Option<SimdBackend>,
+    src: (&[T], usize),
+    pred: (&[T], usize),
+    dims: BlockDims,
+) -> u64 {
+    let (src_stride, pred_stride) = (src.1, pred.1);
     if dims == BlockDims::SQUARE_8 {
-        return satd8x8(src, pred);
+        return super::encode_simd!(backend, simd => satd8x8_with(simd,src,pred));
     }
     let size = (dims.width(), dims.height());
     if satd_tile(dims) == 4 {
-        return super::encode_simd!(simd => satd4x4_tiles(simd, src, pred, size));
+        return super::encode_simd!(backend, simd => satd4x4_tiles(simd, src, pred, size));
     }
     if let (Some(src), Some(pred)) = (T::u16_slice(src.0), T::u16_slice(pred.0))
         && let Some(sum) = splot_recon::encode_v4::distortion::satd_8x8_block_v4(
-            crate::simd_backend(),
+            backend,
             src,
             src_stride,
             pred,
@@ -1351,7 +1366,7 @@ pub(super) fn satd_simd<T: ReconSample>(
     {
         return sum;
     }
-    super::encode_simd!(simd => satd8x8_pairs(simd, src, pred, size))
+    super::encode_simd!(backend, simd => satd8x8_pairs(simd, src, pred, size))
 }
 
 /// The 4x4 Hadamard transform of a tile is the 16-point transform of its
@@ -1450,12 +1465,6 @@ fn satd8x8_pairs<S: Simd, T: ReconSample>(
         );
     }
     2 * acc.reduce_sum() as u64
-}
-
-/// SATD of an 8x8 block.
-#[inline]
-pub(super) fn satd8x8<T: ReconSample>(src: (&[T], usize), pred: (&[T], usize)) -> u64 {
-    super::encode_simd!(simd => satd8x8_with(simd, src, pred))
 }
 
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]

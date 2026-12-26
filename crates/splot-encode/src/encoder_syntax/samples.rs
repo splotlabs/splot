@@ -58,7 +58,7 @@ use super::intra::plane_id;
 use super::{EncoderSyntaxError, IntraMode, Result, TransformBlock, rule, tx_log2};
 use crate::frame::{ByDepth, by_depth, depth_methods};
 use crate::intrabc::BvSearch;
-use crate::kernels::{BlockDims, kernels, sse_rows};
+use crate::kernels::{BlockDims, kernels, satd_with, sse_rows};
 use crate::padded_source::{PaddedSource, Source, ac_energy_loss};
 use crate::rd::Lambda;
 
@@ -319,7 +319,12 @@ impl<T: ReconSample> TileSamples<T> {
     pub(crate) fn block_satd(&mut self, tx: &TransformBlock) -> Result<u64> {
         let ((source, source_stride), size, _) = shown(self.source.as_deref(), tx)?;
         let (samples, stride) = extended(&self.workspace, &mut self.clip, tx, size)?;
-        Ok(kernels().satd(source, source_stride, samples, stride, dims(size)?))
+        Ok(satd_with(
+            Some(self.backend),
+            (source, source_stride),
+            (samples, stride),
+            dims(size)?,
+        ))
     }
 
     /// The [`ac_energy_loss`] of `tx`; `0` for a block that crosses the edge of

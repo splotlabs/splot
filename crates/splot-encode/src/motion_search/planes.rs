@@ -22,7 +22,7 @@ use crate::kernels::bilinear::{
     fast_bilinear_predict, fast_bilinear_sad, half_sample_sads, rounded_average,
 };
 use crate::kernels::motion::sad8x8;
-use crate::kernels::{BlockDims, kernels, match_gain, sad_row_with, sad_with, scaled_sad};
+use crate::kernels::{BlockDims, match_gain, sad_row_with, sad_with, satd_with, scaled_sad};
 use crate::screen::{InterHashIndex, SourceHashTables};
 use crate::tile_writer::{Result, TileWriterError};
 
@@ -534,7 +534,12 @@ impl<T: ReconSample> SearchPlanes<T> {
     /// The SATD of `block` against the row-major `predicted`.
     fn satd(&self, block: Rect, predicted: &[T]) -> Result<u64> {
         let (source, stride) = self.source_at(block)?;
-        Ok(kernels().satd(source, stride, predicted, block.2, block_dims(block)?))
+        Ok(satd_with(
+            self.backend,
+            (source, stride),
+            (predicted, block.2),
+            block_dims(block)?,
+        ))
     }
 
     /// The SATD of `block` at a vector of whole samples; `None` for another
@@ -552,7 +557,12 @@ impl<T: ReconSample> SearchPlanes<T> {
         let (pred, pred_stride) = self.samples_at(ref_frame, whole, block, View::Decoded)?;
         let (source, stride) = self.source_at(block).ok()?;
         let dims = block_dims(block).ok()?;
-        Some(kernels().satd(source, stride, pred, pred_stride, dims))
+        Some(satd_with(
+            self.backend,
+            (source, stride),
+            (pred, pred_stride),
+            dims,
+        ))
     }
 
     /// The SATD of `block` against the decoder's prediction with `filter` from
