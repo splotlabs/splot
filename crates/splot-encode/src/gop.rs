@@ -683,6 +683,14 @@ impl GopPlanner {
             .map_or(self.scheduled_key, |cut| cut.min(self.scheduled_key))
     }
 
+    /// Whether the next [`Self::plan`] starts with a key frame, as far as the
+    /// frames of [`Self::set_window`] show it.
+    pub(crate) fn window_ends_at_key(&self) -> bool {
+        let next = self.next_display;
+        let cut = next <= self.window_end && self.next_cut() == Some(next);
+        cut || next == self.scheduled_key
+    }
+
     /// The number of frames the next [`Self::plan`] takes from `queued` input
     /// frames: [`Self::next_span`], but a mini-GOP that a key frame or the end
     /// of the input cuts short takes the largest power of two, so that each of
