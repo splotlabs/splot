@@ -70,6 +70,7 @@ impl<T: CodecSample> Frames<'_, T> {
         };
         let (off, height) = (self.frame(Stage::Restored).y(), self.luma_height());
         let (stride, size) = (off.stride_samples(), source.visible_size());
+        let range = self.gdf_range();
         let mut sums = vec![[0u64; 5]; grid.map_or(1, |grid| grid.rows * grid.cols)];
         for y in 0..size.height() {
             for (unit, columns) in row_pieces(core, grid, (y, height), size.width())? {
@@ -82,7 +83,7 @@ impl<T: CodecSample> Frames<'_, T> {
                 let (Some(off), Some(errors), Some(source)) = rows else {
                     return Err(OUTSIDE);
                 };
-                gdf::scale_sse_simd((off, errors, source), self.gdf_range(), &mut sums[unit]);
+                gdf::scale_sse_simd(self.backend, (off, errors, source), range, &mut sums[unit]);
             }
         }
         Ok((sums, (width, errors)))
