@@ -268,6 +268,7 @@ impl CcsoBlockMap {
 /// The deblocking and loop-restoration records of every coded transform block.
 #[derive(Clone)]
 pub struct FilterRecorder {
+    pub(crate) backend: Option<splot_core::simd::SimdBackend>,
     qindex: u32,
     subsampling: (u32, u32),
     cdef_cols: usize,
@@ -286,6 +287,14 @@ impl FilterRecorder {
     /// # Errors
     /// Returns [`EncoderSyntaxError::Unsupported`] without quantization params.
     pub fn new(seq: &SequenceHeader, core: &FrameHeaderCore) -> Result<Self> {
+        Self::with_backend(seq, core, crate::simd_backend())
+    }
+
+    pub(crate) fn with_backend(
+        seq: &SequenceHeader,
+        core: &FrameHeaderCore,
+        backend: Option<splot_core::simd::SimdBackend>,
+    ) -> Result<Self> {
         let qindex = core
             .quantization_params
             .ok_or(EncoderSyntaxError::Unsupported(
@@ -296,6 +305,7 @@ impl FilterRecorder {
         let frame_facts = minimal_partition_frame_facts(seq, core).map_err(rule("frame facts"))?;
         let (cdef_rows, cdef_cols) = cdef_unit_grid((frame_facts.mi_rows(), frame_facts.mi_cols()));
         Ok(Self {
+            backend,
             qindex,
             subsampling: (u32::from(sub_x), u32::from(sub_y)),
             cdef_cols,
@@ -878,10 +888,11 @@ pub fn apply_loop_restoration<T: CodecSample>(
 /// A workspace over storage from `pool` with the samples of `frame`, and the
 /// backend that filled it.
 pub(crate) fn frame_workspace<T: ReconSample>(
+    backend: Option<splot_core::simd::SimdBackend>,
     frame: &DecodedFrame<T>,
     pool: &Arc<PlanePool>,
 ) -> Result<(splot_core::simd::SimdBackend, CurrentFrameWorkspace<T>)> {
-    let backend = crate::simd_backend().ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
+    let backend = backend.ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
     let mut spare = FramePlaneSamples::default().with_pool(Some(pool));
     let mut workspace =
         CurrentFrameWorkspace::new_recycled_for_frame(frame.info(), &mut spare, true)
@@ -933,7 +944,7 @@ fn prepare_filter_sink<T: ReconSample>(
     let cdef_grid =
         splot_decode::codec_shared::filters::cdef::CdefUnitGrid::new(rows, cols, cdef_indices)
             .map_err(rule("cdef_idx grid"))?;
-    let (backend, workspace) = frame_workspace(frame, &recorder.pool)?;
+    let (backend, workspace) = frame_workspace(recorder.backend, frame, &recorder.pool)?;
     let luma = frame.coded_luma_size();
     let bru_modes = if core
         .inter
@@ -1081,7 +1092,9 @@ pub fn pc_wiener_cell_classes<T: ReconSample>(
     let outside_stride = outside.stride_samples();
     let (inside, outside) = (inside.samples(), outside.samples());
     let across = seq.filter.disable_loopfilters_across_tiles;
-    let backend = crate::simd_backend().ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
+    let backend = recorder
+        .backend
+        .ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
     let mut scratch = splot_recon::PcWienerClassifyScratch::default();
     let mut cell_out = Vec::new();
     let mut window = Vec::new();
@@ -1206,13 +1219,20 @@ pub fn merge_tiles<T: ReconSample>(
     core: &FrameHeaderCore,
     tiles: Vec<CurrentFrameWorkspace<T>>,
 ) -> Result<DecodedFrame<T>> {
+    merge_tiles_with(crate::simd_backend(), core, tiles)
+}
+pub(crate) fn merge_tiles_with<T: ReconSample>(
+    backend: Option<splot_core::simd::SimdBackend>,
+    core: &FrameHeaderCore,
+    tiles: Vec<CurrentFrameWorkspace<T>>,
+) -> Result<DecodedFrame<T>> {
     let count = tiles.len();
     let mut tiles = tiles.into_iter();
     let mut workspace = tiles
         .next()
         .filter(|_| count == tile_count(core))
         .ok_or(EncoderSyntaxError::Unsupported("one frame per tile"))?;
-    let backend = crate::simd_backend().ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
+    let backend = backend.ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
     for (tile, other) in (1..).zip(tiles) {
         let (rows, cols) = tile_ranges(core, tile)?;
         copy_luma_rect(

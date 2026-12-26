@@ -254,7 +254,7 @@ impl TileRecon {
 impl ReconFrame {
     /// A tile with the samples of the whole frame.
     pub(crate) fn tile(&self) -> TileRecon {
-        by_depth!(map self, frame => frame_workspace(frame, &std::sync::Arc::default()).unwrap().1)
+        by_depth!(map self, frame => frame_workspace(Some(crate::test_simd_backend()), frame, &std::sync::Arc::default()).unwrap().1)
     }
 
     /// The [`words`] of the visible planes.

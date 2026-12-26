@@ -451,9 +451,13 @@ fn stage_results<T: CodecSample>(
             .unwrap(),
     };
     let tiles = [&coded, &unrestored].map(|frame| {
-        frame_workspace(frame, &std::sync::Arc::default())
-            .unwrap()
-            .1
+        frame_workspace(
+            Some(crate::test_simd_backend()),
+            frame,
+            &std::sync::Arc::default(),
+        )
+        .unwrap()
+        .1
     });
     let merged = merge_tiles(core, tiles.into()).unwrap();
     let frames = [coded, unrestored, restored, full, merged];

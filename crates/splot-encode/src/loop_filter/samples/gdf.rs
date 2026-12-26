@@ -99,9 +99,12 @@ impl<T: CodecSample> Frames<'_, T> {
         scale_idx: u8,
     ) -> Result<()> {
         let ((shift, max), height) = (self.gdf_range(), self.luma_height());
-        let (backend, mut workspace) =
-            frame_workspace(self.frame(Stage::Restored), &self.recorder.pool)
-                .map_err(coding("gdf"))?;
+        let (backend, mut workspace) = frame_workspace(
+            self.backend,
+            self.frame(Stage::Restored),
+            &self.recorder.pool,
+        )
+        .map_err(coding("gdf"))?;
         if let [Some(luma), ..] = &mut workspace.planes_mut().map_err(coding("gdf"))? {
             let (samples, stride) = luma.prediction_target();
             crate::kernels::encode_simd!(Some(backend), simd => {

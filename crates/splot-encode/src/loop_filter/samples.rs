@@ -19,7 +19,7 @@ use super::coding;
 use crate::encoder_syntax::{
     CcsoGrid, FilterRecorder, GdfFlags, GdfGrid, LrSourceBlock, LrUnit, LrUnitType,
     PcWienerClassMap, ReconFrame, RestorationSources, TileRecon, apply_loop_filters,
-    apply_loop_restoration, merge_tiles, recycle,
+    apply_loop_restoration, merge_tiles_with, recycle,
 };
 use crate::error::{Error, Result};
 use crate::frame::{ByDepth, MixedDepths, by_depth, depth_methods};
@@ -214,14 +214,15 @@ impl<'a, T: ReconSample> Frames<'a, T> {
         (core, tiles): (&FrameHeaderCore, Option<Vec<CurrentFrameWorkspace<T>>>),
     ) -> Result<Self> {
         let tiles = tiles.ok_or(MixedDepths).map_err(coding("tile merge"))?;
-        let recon = merge_tiles(core, tiles).map_err(coding("tile merge"))?;
+        let recon =
+            merge_tiles_with(recorder.backend, core, tiles).map_err(coding("tile merge"))?;
         let source = source.views();
         let shown = PLANE_IDS.map(|id| recon.plane(id).map(Plane::visible_size));
         if source.map(|plane| plane.map(|plane| plane.visible_size())) != shown {
             return Err(Error::ReconSizeMismatch);
         }
         Ok(Self {
-            backend: crate::simd_backend(),
+            backend: recorder.backend,
             seq,
             recorder,
             source,
