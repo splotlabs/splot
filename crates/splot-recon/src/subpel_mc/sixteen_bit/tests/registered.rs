@@ -96,13 +96,16 @@ fn kernel_timing_word_interpolation() {
             &format!("subpel.word.compound-cell.{nisa}"),
             |blks, out, st, _| native::compound_cell(tok, blks, CLIP, out, st),
         );
-        register_cell_routes(
-            nisa,
-            &nfix,
-            &input,
-            |vs, ws, out, st| native::compound_windows(tok, vs, ws, [BOUNDS; 2], CLIP, out, st),
-            |pls, sh, cells| native::program(tok, pls, sh, cells, CLIP),
-        );
+        for size in [4, 8] {
+            register_cell_routes(
+                nisa,
+                size,
+                &nfix,
+                &input,
+                |vs, ws, out, st| native::compound_windows(tok, vs, ws, [BOUNDS; 2], CLIP, out, st),
+                |pls, sh, cells| native::program(tok, pls, sh, cells, CLIP),
+            );
+        }
     }
     #[cfg(target_arch = "x86_64")]
     if let Some(v4) = resolved.avx512_v4() {
@@ -258,11 +261,12 @@ fn register_pair(
     mut pair: impl FnMut([&Block<'_, u16>; 2], &mut [u16], usize, &mut [i16]),
 ) {
     let pos = |prm: &SubpelPredictParams| [prm.start_x, prm.start_y];
-    for (ph, offs) in [
-        ("integer", [[0, 0]; 2]),
-        ("fractional", [[320, 640], [192, 384]]),
+    for (ph, size, offs) in [
+        ("integer", 8, [[0, 0]; 2]),
+        ("fractional", 4, [[320, 640], [192, 384]]),
+        ("fractional", 8, [[320, 640], [192, 384]]),
     ] {
-        let (flt, shape) = (InterpolationFilter::EightTap, [8; 2]);
+        let (flt, shape) = (InterpolationFilter::EightTap, [size; 2]);
         let (lhs, rhs) = (
             params(flt, shape, [12, 12], offs[0]),
             params(flt, shape, [16, 20], offs[1]),
@@ -274,7 +278,7 @@ fn register_pair(
         );
         let lens = blks.each_ref().map(block::stage_needed);
         let mut stg = vec![0; lens[0].max(lens[1])];
-        let wl = format!("subpel/10/8x8/word-compound-cell/{ph}");
+        let wl = format!("subpel/10/{size}x{size}/word-compound-cell/{ph}");
         WordCase(var, &wl, shape, flt).check(
             "",
             &Fixture {
@@ -293,26 +297,26 @@ fn register_pair(
 #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 fn register_cell_routes(
     var: &str,
+    size: usize,
     base: &Fixture<'_>,
     input: &[u16],
     mut window: impl FnMut([&PlaneSlice<'_, u16>; 2], &[Window; 2], &mut [u16], usize) -> bool,
     mut program: impl FnMut(&mut [Option<Plane<'_, '_, u16>>; 2], &Shape, &[Cell]) -> Written,
 ) {
-    const SZ: usize = 8;
     let (flt, pos) = (
         InterpolationFilter::EightTap,
         |prm: &SubpelPredictParams| [prm.start_x, prm.start_y],
     );
     let clamped = [
-        params(flt, [SZ; 2], [-2, 12], [320, 640]),
-        params(flt, [SZ; 2], [16, 20], [192, 384]),
+        params(flt, [size; 2], [-2, 12], [320, 640]),
+        params(flt, [size; 2], [16, 20], [192, 384]),
     ];
     let interior = [
-        params(flt, [SZ; 2], [8, 12], [576, 384]),
-        params(flt, [SZ; 2], [16, 20], [128, 512]),
+        params(flt, [size; 2], [8, 12], [576, 384]),
+        params(flt, [size; 2], [16, 20], [128, 512]),
     ];
     let view = PlaneSlice::from_contiguous(input, SIDE, SIDE).unwrap();
-    let wins = clamped.map(|prm| Window::new(flt, SZ, SZ, pos(&prm)));
+    let wins = clamped.map(|prm| Window::new(flt, size, size, pos(&prm)));
     assert!(
         wins[0].origin(view.geometry(), BOUNDS).is_none()
             && wins[1].origin(view.geometry(), BOUNDS).is_some()
@@ -322,8 +326,8 @@ fn register_cell_routes(
     };
     WordCase(
         var,
-        "subpel/10/8x8/word-compound-windows/clamped",
-        [SZ; 2],
+        &format!("subpel/10/{size}x{size}/word-compound-windows/clamped"),
+        [size; 2],
         flt,
     )
     .check(
@@ -341,7 +345,7 @@ fn register_cell_routes(
     let starts = [clamped, interior].map(|pr| pr.each_ref().map(pos));
     let cells = [
         ([0, 0], starts[0].map(|st| (st, BOUNDS))),
-        ([0, SZ as u32], starts[1].map(|st| (st, BOUNDS))),
+        ([0, size as u32], starts[1].map(|st| (st, BOUNDS))),
     ];
     let fp = fingerprint(
         input.iter().flat_map(|v| v.to_le_bytes()).chain(
@@ -350,11 +354,16 @@ fn register_cell_routes(
                 .flat_map(|(cp, ..)| cp.iter().flat_map(|v| v.to_le_bytes())),
         ),
     );
-    let key = (usize::from(flt.pass_index(SZ as u32)), SZ, None);
+    let frame = (size == 4).then_some((SIDE, SIDE));
+    let key = (usize::from(flt.pass_index(size as u32)), size, frame);
     WordCase(
         var,
-        "subpel/10/16x8/word-compound-program/two-cells",
-        [2 * SZ, SZ],
+        if frame.is_some() {
+            "subpel/10/8x4/word-compound-program/two-cells-masked"
+        } else {
+            "subpel/10/16x8/word-compound-program/two-cells"
+        },
+        [2 * size, size],
         flt,
     )
     .check(
@@ -375,10 +384,16 @@ fn register_cell_routes(
             )
         },
         || {
-            let (lhs, rhs) = (samples(&clamped), samples(&interior));
+            let (mut lhs, rhs) = (samples(&clamped), samples(&interior));
+            if frame.is_some() {
+                let second = samples(&[clamped[1]; 2]);
+                for (row, only) in lhs.chunks_exact_mut(size).zip(second.chunks_exact(size)) {
+                    [row[0], row[1]] = [only[0], only[1]];
+                }
+            }
             let px = lhs
-                .chunks_exact(SZ)
-                .zip(rhs.chunks_exact(SZ))
+                .chunks_exact(size)
+                .zip(rhs.chunks_exact(size))
                 .flat_map(|(r0, r1)| r0.iter().chain(r1).copied())
                 .collect();
             (px, [[3, 0, 0, 0], [0; 4]])
