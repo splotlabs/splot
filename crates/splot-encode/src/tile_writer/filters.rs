@@ -91,9 +91,14 @@ impl TileFilters {
     /// The state of tile `tile` of the frame `core` coded with `seq`; it codes
     /// every `cdef_idx` as `0` and every restoration unit off until
     /// [`Self::set_syntax`].
-    pub(crate) fn new(seq: &SequenceHeader, core: &FrameHeaderCore, tile: usize) -> Result<Self> {
+    pub(crate) fn new(
+        seq: &SequenceHeader,
+        core: &FrameHeaderCore,
+        tile: usize,
+        backend: splot_core::simd::SimdBackend,
+    ) -> Result<Self> {
         Ok(Self {
-            recorder: FilterRecorder::new(seq, core)?,
+            recorder: FilterRecorder::with_backend(seq, core, Some(backend))?,
             cdef: CdefIndexMap::new(seq, core, tile)?,
             ccso: CcsoBlockMap::new(seq, core, tile)?,
             ccso_cols: CcsoGrid::new(seq, core)?.cols,
