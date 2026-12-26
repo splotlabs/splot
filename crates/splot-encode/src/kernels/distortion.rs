@@ -838,11 +838,11 @@ pub(crate) fn sse_block<S: Simd, T: ReconSample>(
 
 #[cfg(test)]
 pub(super) fn residual_sse_scalar<T: ReconSample>(
+    _: Option<SimdBackend>,
     (src, src_stride): (&[T], usize),
     (pred, pred_stride): (&[T], usize),
     residual: &[i32],
-    dims: BlockDims,
-    (width, height): (usize, usize),
+    (dims, (width, height)): (BlockDims, (usize, usize)),
     max: u16,
 ) -> u64 {
     (0..height)
@@ -873,15 +873,15 @@ fn changed_square_pairs<S: Simd>(
 
 /// [`residual_sse_scalar`] in 16 lanes.
 pub(super) fn residual_sse_simd<T: ReconSample>(
+    backend: Option<SimdBackend>,
     (src, src_stride): (&[T], usize),
     (pred, pred_stride): (&[T], usize),
     residual: &[i32],
-    dims: BlockDims,
-    (width, height): (usize, usize),
+    (dims, (width, height)): (BlockDims, (usize, usize)),
     max: u16,
 ) -> u64 {
     assert!(width * height <= SSE_BATCH, "block of too many samples");
-    super::encode_simd!(simd => {
+    super::encode_simd!(backend, simd => {
         let max = i16x16::splat(simd, max as i16);
         let mut acc = u32x8::splat(simd, 0);
         if (width, height) == (dims.width(), dims.height()) {
@@ -1301,10 +1301,9 @@ fn sad_row_candidates<S: Simd, T: ReconSample>(
 
 #[cfg(test)]
 pub(super) fn residual_scalar<T: ReconSample>(
-    src: &[T],
-    src_stride: usize,
-    pred: &[T],
-    pred_stride: usize,
+    _: Option<SimdBackend>,
+    (src, src_stride): (&[T], usize),
+    (pred, pred_stride): (&[T], usize),
     dims: BlockDims,
     out: &mut [i32],
 ) {
@@ -1317,38 +1316,59 @@ pub(super) fn residual_scalar<T: ReconSample>(
 }
 
 pub(super) fn residual_simd<T: ReconSample>(
-    src: &[T],
-    src_stride: usize,
-    pred: &[T],
-    pred_stride: usize,
+    backend: Option<SimdBackend>,
+    src: (&[T], usize),
+    pred: (&[T], usize),
     dims: BlockDims,
     out: &mut [i32],
 ) {
-    if let (Some(src), Some(pred)) = (T::u16_slice(src), T::u16_slice(pred))
+    if dims.width() <= 8 {
+        return fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => {
+            residual_kernel(simd, src, pred, dims, out);
+        });
+    }
+    if let (Some(a), Some(b)) = (T::u16_slice(src.0), T::u16_slice(pred.0))
         && splot_recon::encode_v4::distortion::residual_u16_v4(
-            crate::simd_backend(),
-            src,
-            src_stride,
-            pred,
-            pred_stride,
+            backend,
+            a,
+            src.1,
+            b,
+            pred.1,
             (dims.width(), dims.height()),
             out,
         )
     {
         return;
     }
-    super::encode_simd!(simd => {
-        let out = &mut out[..dims.width() * dims.height()];
-        let mut out = out.as_chunks_mut::<16>().0.iter_mut();
-        packs(simd, (src, src_stride), (pred, pred_stride), dims, #[inline(always)] |pairs| {
+    super::encode_simd!(backend, simd => residual_kernel(simd, src, pred, dims, out));
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn residual_kernel<S: Simd, T: ReconSample>(
+    simd: S,
+    src: (&[T], usize),
+    pred: (&[T], usize),
+    dims: BlockDims,
+    out: &mut [i32],
+) {
+    let out = &mut out[..dims.width() * dims.height()];
+    let mut out = out.as_chunks_mut::<16>().0.iter_mut();
+    packs(
+        simd,
+        src,
+        pred,
+        dims,
+        #[inline(always)]
+        |pairs| {
             for &[a, b] in pairs {
                 let (lo, hi) = (a - b).cast_signed().widen();
                 if let Some(out) = out.next() {
                     lo.combine(hi).store_array(out);
                 }
             }
-        });
-    });
+        },
+    );
 }
 
 /// The SATD tile side for `dims`: 8 when both sides allow it, else 4.
@@ -1370,7 +1390,13 @@ pub(super) fn satd_scalar<T: ReconSample>(
 ) -> u64 {
     let tile = satd_tile(dims);
     let mut residual = vec![0; dims.width() * dims.height()];
-    residual_scalar(src, src_stride, pred, pred_stride, dims, &mut residual);
+    residual_scalar(
+        None,
+        (src, src_stride),
+        (pred, pred_stride),
+        dims,
+        &mut residual,
+    );
     let mut total = 0;
     for band in residual.chunks_exact(tile * dims.width()) {
         for x in (0..dims.width()).step_by(tile) {

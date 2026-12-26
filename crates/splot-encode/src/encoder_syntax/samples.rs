@@ -302,7 +302,14 @@ impl<T: ReconSample> TileSamples<T> {
         let (source, size, shown) = shown(self.source.as_deref(), tx)?;
         let samples = inside(&self.workspace, tx, shown)?;
         let max = self.workspace.info().bit_depth().max_sample();
-        Ok(kernels().residual_sse(source, samples, residual, dims(size)?, shown, max))
+        Ok(kernels().residual_sse(
+            Some(self.backend),
+            source,
+            samples,
+            residual,
+            (dims(size)?, shown),
+            max,
+        ))
     }
 
     /// The row-major source less `tx` at the front of `out`; samples past the
@@ -311,7 +318,13 @@ impl<T: ReconSample> TileSamples<T> {
         let ((source, source_stride), size, _) = shown(self.source.as_deref(), tx)?;
         let (samples, stride) = extended(&self.workspace, &mut self.clip, tx, size)?;
         let out = front(out, size.0 * size.1);
-        kernels().residual(source, source_stride, samples, stride, dims(size)?, out);
+        kernels().residual(
+            Some(self.backend),
+            (source, source_stride),
+            (samples, stride),
+            dims(size)?,
+            out,
+        );
         Ok(())
     }
 

@@ -722,11 +722,11 @@ define_encoder_kernels! {
     /// to `0..=max`, over the top left `visible` samples of a block of `dims`
     /// with at most 32,768 samples. `residual` is row-major.
     fn residual_sse<T>(
+        backend: Option<splot_core::simd::SimdBackend>,
         src: (&[T], usize),
         pred: (&[T], usize),
         residual: &[i32],
-        dims: BlockDims,
-        visible: (usize, usize),
+        area: (BlockDims, (usize, usize)),
         max: u16,
     ) -> u64 => (distortion::residual_sse_scalar, distortion::residual_sse_simd);
 
@@ -744,10 +744,9 @@ define_encoder_kernels! {
     /// The row-major `src - pred` of the block into `out` (`width * height`
     /// values).
     fn residual<T>(
-        src: &[T],
-        src_stride: usize,
-        pred: &[T],
-        pred_stride: usize,
+        backend: Option<splot_core::simd::SimdBackend>,
+        src: (&[T], usize),
+        pred: (&[T], usize),
         dims: BlockDims,
         out: &mut [i32],
     ) => (distortion::residual_scalar, distortion::residual_simd);
