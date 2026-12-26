@@ -229,6 +229,9 @@ fn check_rows<T: ReconSample>() {
 fn row_kernels_match_scalar_at_every_tail_length() {
     check_rows::<u8>();
     check_rows::<u16>();
+    let rows = [(&[18u8, 43][..], &[10u8, 20][..]), (&[59][..], &[30][..])].into_iter();
+    assert_eq!(super::match_gain(rows.clone()), Some(2 << 12));
+    assert_eq!(super::scaled_sad(rows, 2 << 12), 6);
 }
 
 /// The SSE after a residual, for whole blocks and for each visible part of
