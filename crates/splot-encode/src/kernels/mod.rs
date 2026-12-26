@@ -14,7 +14,10 @@
 //! outputs use the scale that those decoder processes expect.
 
 macro_rules! encode_simd {
-    ($simd:ident => $body:expr) => {{
+    ($simd:ident => $body:expr) => {
+        crate::kernels::encode_simd!(crate::simd_backend(), $simd => $body)
+    };
+    ($backend:expr, $simd:ident => $body:expr) => {{
         const STATIC_BASELINE: bool = {
             #[cfg(target_arch = "x86_64")]
             {
@@ -34,7 +37,7 @@ macro_rules! encode_simd {
         };
         if STATIC_BASELINE {
             fearless_simd::dispatch!(fearless_simd::Level::baseline(), $simd => $body)
-        } else if let Some(__be) = crate::simd_backend() {
+        } else if let Some(__be) = $backend {
             splot_core::with_simd!(__be, $simd => $body)
         } else {
             fearless_simd::dispatch!(fearless_simd::Level::baseline(), $simd => $body)
@@ -63,7 +66,7 @@ pub(crate) mod wiener;
 
 pub(crate) use distortion::{
     abs_diff_row, intra_costs, intra_costs8x8, match_gain, moments8x8, satd8x8, scale_samples,
-    scaled_sad,
+    scaled_sad, sse_block,
 };
 use fearless_simd::{
     Bytes as _, Simd, SimdBase as _, SimdCombine as _, SimdFrom as _, SimdNarrow as _,
@@ -884,16 +887,6 @@ define_encoder_kernels! {
     /// Keeps each block's best of four positions ([`motion::keep_best_simd`]).
     fn keep_best(sads: &[[u32; motion::WAYS]], mv: [i16; 2], best: &mut [motion::Motion])
         => (motion::keep_best_scalar, motion::keep_best_simd);
-
-    /// Adds `weight` times each sample of `pred` to `accum`
-    /// ([`temporal_filter::accumulate_simd`]).
-    fn tf_accumulate<T>(pred: &[T], weight: u32, accum: &mut [u32])
-        => (temporal_filter::accumulate_scalar, temporal_filter::accumulate_simd);
-
-    /// The rounded quotients of `accum` by `count`
-    /// ([`temporal_filter::normalize_simd`]).
-    fn tf_normalize<T>(accum: &[u32], count: u32, out: &mut [T])
-        => (temporal_filter::normalize_scalar, temporal_filter::normalize_simd);
 }
 
 /// Row lengths that end in every remainder of a group of `lanes`, with rows
