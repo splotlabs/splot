@@ -79,20 +79,28 @@ pub(super) struct Pyramid<T> {
 }
 
 impl<T: ReconSample> Pyramid<T> {
-    pub(super) fn build(full: Arc<Plane<T>>, build_coarse: bool, scaled: bool) -> Self {
-        Self::with_matched((full, None), build_coarse, scaled)
+    pub(super) fn build(
+        backend: Option<SimdBackend>,
+        full: Arc<Plane<T>>,
+        build_coarse: bool,
+        scaled: bool,
+    ) -> Self {
+        Self::with_matched(backend, (full, None), build_coarse, scaled)
     }
 
     fn with_matched(
+        backend: Option<SimdBackend>,
         (full, matched): (Arc<Plane<T>>, Option<Matched<T>>),
         build_coarse: bool,
         scaled: bool,
     ) -> Self {
         let coarse = build_coarse.then(|| {
             let read = matched.as_ref().map_or(&*full, |(plane, _)| plane);
-            let half = read.halved((EDGE >> 1) + 4);
-            let quarter = half.halved((EDGE >> 2) + 4);
-            [half, quarter]
+            crate::kernels::encode_simd!(backend,simd => {
+                let half = read.halved(simd, (EDGE >> 1) + 4);
+                let quarter = half.halved(simd, (EDGE >> 2) + 4);
+                [half, quarter]
+            })
         });
         Self {
             full,
@@ -294,11 +302,12 @@ impl<T: ReconSample> SearchPlanes<T> {
         (pad, build_coarse, match_brightness): (usize, bool, bool),
         luma: fn(&MotionRefSlotCache) -> &PaddedLuma<T>,
     ) -> Result<Self> {
+        let backend = crate::simd_backend();
         let build = |full: Arc<Plane<T>>| {
             let matched = match_brightness
                 .then(|| matched(&source, &full, visible))
                 .flatten();
-            Pyramid::with_matched((full, matched), build_coarse, false)
+            Pyramid::with_matched(backend, (full, matched), build_coarse, false)
         };
         let reference = |(ref_frame, cache): (usize, &Option<Arc<MotionRefSlotCache>>)| {
             let cache = cache.as_deref().map(luma);
@@ -308,7 +317,12 @@ impl<T: ReconSample> SearchPlanes<T> {
                     || view.height() < visible.1
                 {
                     let resampled = resample_scaled_reference(view, params, visible)?;
-                    return Ok(Pyramid::build(Arc::new(resampled), build_coarse, true));
+                    return Ok(Pyramid::build(
+                        backend,
+                        Arc::new(resampled),
+                        build_coarse,
+                        true,
+                    ));
                 }
                 let cached = cache.and_then(OnceLock::get);
                 if let Some((_, full)) = cached.filter(|(padding, _)| *padding == pad) {
@@ -325,13 +339,13 @@ impl<T: ReconSample> SearchPlanes<T> {
         };
         Ok(Self {
             id: next_id(),
-            backend: crate::simd_backend(),
+            backend,
             references: caches
                 .iter()
                 .enumerate()
                 .map(reference)
                 .collect::<Result<_>>()?,
-            source: Pyramid::build(source, build_coarse, false),
+            source: Pyramid::build(backend, source, build_coarse, false),
         })
     }
 

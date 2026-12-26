@@ -1275,7 +1275,7 @@ mod tests {
     fn odd_levels_repeat_the_last_sample_and_row() {
         let input = [[1u8, 8, 2], [5, 7, 9], [3, 10, 6]];
         let full = Plane::build(3, 3, 0, |y, out| out.copy_from_slice(&input[y]));
-        let built = Pyramid::build(Arc::new(full), true, false);
+        let built = Pyramid::build(crate::simd_backend(), Arc::new(full), true, false);
         let half = built.level(1).unwrap();
         let quarter = built.level(2).unwrap();
 
@@ -1456,12 +1456,12 @@ mod tests {
     #[test]
     fn pyramid_builds_coarse_levels_on_request() {
         let plane = || Plane::build(8, 8, 0, |y, out| out.fill(y as u16));
-        let lazy = Pyramid::build(Arc::new(plane()), false, false);
+        let lazy = Pyramid::build(crate::simd_backend(), Arc::new(plane()), false, false);
         assert_eq!(lazy.max_level(), 0);
         assert!(lazy.level(0).is_some());
         assert!(lazy.level(1).is_none());
         assert!(lazy.level(2).is_none());
-        let full = Pyramid::build(Arc::new(plane()), true, false);
+        let full = Pyramid::build(crate::simd_backend(), Arc::new(plane()), true, false);
         assert_eq!(full.max_level(), MAX_LEVEL);
         assert!(full.level(1).is_some() && full.level(2).is_some());
     }
@@ -1504,7 +1504,7 @@ mod tests {
                     *dst = (400.0 + 200.0 * (wave(x + shift) + wave(y + shift))) as u16 + lift;
                 }
             });
-            Pyramid::build(Arc::new(plane), true, false)
+            Pyramid::build(crate::simd_backend(), Arc::new(plane), true, false)
         };
         let search = search_of(vec![copy(2, 24), copy(0, 0)], copy(2, 0), 0, 8);
         let at = |samples: i32| crate::encoder_syntax::SingleMvs {
@@ -1538,7 +1538,8 @@ mod tests {
                     *dst = sample(x as i32 + shift.0, y as i32 + shift.1);
                 }
             });
-            let pyramid = |plane| Pyramid::build(Arc::new(plane), false, false);
+            let pyramid =
+                |plane| Pyramid::build(crate::simd_backend(), Arc::new(plane), false, false);
             search_of(vec![pyramid(reference)], pyramid(source), fast_me, range)
         };
         let block = (16, 16, 16, 16);
