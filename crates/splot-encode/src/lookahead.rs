@@ -38,11 +38,16 @@ pub(crate) type Sources<'a> = &'a (dyn Fn(u64) -> Option<&'a SourceFrame> + Sync
 /// Side of an analysis block, in downscaled samples.
 pub(crate) const BLOCK: usize = 8;
 /// A frame is a scene cut when its blocks' best costs against the previous
-/// frame sum to at least this percentage of their intra costs (its ratio) ...
-const SCENE_CUT_PERCENT: u64 = 70;
-/// ... and its ratio is at least this many points above the previous frame's,
-/// so that noise, which predicts badly in every frame, makes no cuts.
-const SCENE_CUT_JUMP_PERCENT: u64 = 20;
+/// frame sum to at least this many thousandths of their intra costs (its
+/// ratio) ...
+const SCENE_CUT_RATIO: u64 = 700;
+/// ... and the rest, which the prediction saves, is below the lowest one of
+/// the last [`CUT_HISTORY`] frames over this. Noise, which predicts badly in
+/// every frame, then makes no cuts, and nor does a new frame after repeats.
+const SCENE_CUT_SAVING_DIVISOR: u64 = 3;
+const CUT_HISTORY: usize = 8;
+/// The ratio that makes the first frame of the fast analysis a cut.
+const FIRST_CUT_RATIO: u64 = 920;
 /// Mean intra SATD per block below which a frame is too flat to be a cut.
 const MIN_CUT_INTRA_PER_BLOCK: u64 = 256;
 /// Downscaling by 4 starts above this many luma samples.
@@ -101,8 +106,9 @@ pub(crate) struct Lookahead {
     /// The open-loop motion of each searched pair whose current frame is not
     /// coded yet, kept for the frame coder when it reads it.
     fields: Option<OpenLoopMotion>,
-    /// The scene-cut ratio of the last frame pushed, in percent.
-    last_ratio: u64,
+    /// The scene-cut ratios of the last frames pushed, the newest last. The
+    /// one of a cut is 1000, so that no other cut follows it at once.
+    ratios: [u64; CUT_HISTORY],
     /// The last frame pushed when it is a scene cut that can still be a
     /// flash, and the ratio of the frame before it.
     pub(crate) last_cut: Option<(u64, u64)>,
@@ -140,7 +146,7 @@ impl Lookahead {
                     .zip(preset.pd_window.values())
                     .any(|(&floor, &window)| floor > 0 && window != u8::MAX))
             .then(OpenLoopMotion::new),
-            last_ratio: 0,
+            ratios: [0; CUT_HISTORY],
             last_cut: None,
             cancel: crate::cancel::CancelToken::default(),
         }
@@ -181,7 +187,7 @@ impl Lookahead {
         });
         let previous = display_index.checked_sub(1)?;
         let jumps = |ratio: u64, before: u64| {
-            ratio >= SCENE_CUT_PERCENT && ratio >= before + SCENE_CUT_JUMP_PERCENT
+            ratio >= SCENE_CUT_RATIO && (1000 - ratio) * SCENE_CUT_SAVING_DIVISOR < 1000 - before
         };
         let last_cut = self.last_cut.take();
         let (intra_sum, ratio) = self.cut_ratio((display_index, previous))?;
@@ -190,22 +196,24 @@ impl Lookahead {
             && across < ratio
             && !jumps(across, before)
         {
-            self.last_ratio = across;
+            self.ratios[CUT_HISTORY - 1] = across;
             return Some(Jump::Flash(cut));
         }
+        let before = self.ratios.into_iter().max()?;
         let cut = intra_sum >= MIN_CUT_INTRA_PER_BLOCK * (self.cols * self.rows) as u64
             && if self.fast_analysis && !self.has_prev_ratio {
-                !self.is_screen && ratio >= 92
+                !self.is_screen && ratio >= FIRST_CUT_RATIO
             } else {
-                jumps(ratio, self.last_ratio)
+                jumps(ratio, before)
             };
-        self.last_cut = cut.then_some((display_index, self.last_ratio));
-        self.last_ratio = ratio;
+        self.last_cut = cut.then_some((display_index, before));
+        self.ratios.rotate_left(1);
+        self.ratios[CUT_HISTORY - 1] = if cut { 1000 } else { ratio };
         self.has_prev_ratio = true;
         cut.then_some(Jump::Cut(display_index))
     }
 
-    /// The intra cost of frame `pair.0`, and the share of it in percent that
+    /// The intra cost of frame `pair.0`, and the share of it in thousandths that
     /// the best prediction of each block from frame `pair.1` leaves.
     fn cut_ratio(&mut self, pair: (u64, u64)) -> Option<(u64, u64)> {
         let (intra_sum, best_sum) = if self.fast_analysis && (self.is_screen || pair.0 > 1) {
@@ -220,7 +228,7 @@ impl Lookahead {
             self.keep(pair, searched);
             (sum, best)
         };
-        Some((intra_sum, best_sum * 100 / intra_sum.max(1)))
+        Some((intra_sum, best_sum * 1000 / intra_sum.max(1)))
     }
 
     /// Coarse scene-cut costs without full HME. Pyramid padding covers the
@@ -671,6 +679,34 @@ pub(crate) mod tests {
         lookahead.retain_from(2, 2);
         assert!(lookahead.intra(0).is_none() && lookahead.motion(1, 0).is_none());
         assert!(lookahead.motion(2, 1).is_some());
+    }
+
+    /// The new frames of a noisy scene predict badly, also after repeats that
+    /// predict perfectly: only the change of the scene is a cut. Frame 1 has no
+    /// history yet.
+    #[test]
+    fn repeated_frames_of_a_noisy_scene_make_no_cuts() {
+        let config = Config::new(128, 128);
+        for preset in [4, 10] {
+            let preset = crate::Preset::new(preset).unwrap();
+            let mut lookahead = Lookahead::new(&config, preset.params(), None);
+            let sources = [0, 1, 1, 2, 3, 3, 3, 4, 5, 5, 6, 107, 107, 108, 109];
+            let mut cuts = Vec::new();
+            for (pts, source) in (0..).zip(sources) {
+                let mut state = source + 1;
+                let noisy = frame(&config, pts, 0, source / 100).samples().map(|plane| {
+                    let add = |sample| {
+                        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        sample + (state >> 26) as u16
+                    };
+                    plane.into_iter().map(add).collect()
+                });
+                let noisy = SourceFrame::new(&config, pts, noisy).unwrap();
+                let jump = lookahead.push(&noisy, pts);
+                cuts.extend(jump.filter(|_| pts > 1));
+            }
+            assert_eq!(cuts, [Jump::Cut(11)], "{preset:?}");
+        }
     }
 
     /// `frame` with its samples at `level / 16` of their value.
