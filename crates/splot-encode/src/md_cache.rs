@@ -6,7 +6,7 @@
 use std::collections::HashMap;
 
 use crate::encoder_syntax::{LeafBlock, MotionVector};
-use crate::preset::{PresetContext, PresetParams};
+use crate::preset::{Levels, PresetContext, PresetParams};
 use crate::tile_writer::LeafChoice;
 
 const MAX_CACHED: usize = 3;
@@ -141,12 +141,13 @@ pub(crate) const fn screen_tools_enabled(preset: &PresetParams) -> bool {
 }
 
 /// Whether coarse-to-fine staged mode decision is active for `preset` in `context`.
+/// A row that gates intra in some frame kinds stages the decision in all of them.
 pub(crate) fn staged_md_active(preset: &PresetParams, context: PresetContext) -> bool {
     preset.full_trials.at(context) == 0
         && (preset.tcq_type_trellis || preset.cctx)
         && (preset.none_breakout.at(context) > 0 || screen_tools_enabled(preset))
         && (screen_tools_enabled(preset)
-            || preset.intra_gate.at(context) != u8::MAX
+            || preset.intra_gate != Levels::all(u8::MAX)
             || preset.chroma_fast.at(context)
             || preset.estimate_residual.at(context))
 }

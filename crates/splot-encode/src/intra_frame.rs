@@ -1042,11 +1042,17 @@ impl IntraFrameCoder {
                 what: "superblock offsets or segments that do not cover the superblock grid",
             });
         }
+        let single_pass = fast_md_level >= 2
+            && self.preset.fast_partition.at(context) >= 4
+            && bru_modes.is_none();
         let publishes = self.preset.ref_intra_margin != u8::MAX;
+        let skips_intra = publishes
+            && plan.frame_type == FrameType::Inter
+            && (single_pass || self.preset.intra_gate.at(context) == u8::MAX);
         let frame_size = (mi_cols * 4, mi_rows * 4);
         let reference_intra = plan
             .primary_slot
-            .filter(|_| plan.frame_type == FrameType::Inter && publishes)
+            .filter(|_| skips_intra)
             .and_then(|slot| state.slot_intra.get(slot as usize)?.clone())
             .filter(|cells| {
                 (cells.cols, cells.rows) == (frame_size.0.div_ceil(8), frame_size.1.div_ceil(8))
@@ -1059,9 +1065,6 @@ impl IntraFrameCoder {
         }
         let intra = std::sync::Mutex::new(Vec::new());
         let trace = crate::trace::FrameCollector::new(self.trace.as_ref(), plan.display_index);
-        let single_pass = fast_md_level >= 2
-            && self.preset.fast_partition.at(context) >= 4
-            && bru_modes.is_none();
         let may_replay =
             crate::loop_filter::may_need_tile_replay(&self.sequence, &self.preset, context, qindex);
         let open_loop_slice = motion.map_or(&[][..], MotionSearch::open_loop);

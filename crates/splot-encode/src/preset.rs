@@ -507,12 +507,16 @@ pub struct PresetParams {
     pub fast_partition: Levels<u8>,
     /// Reference statistics: a leaf of an inter frame skips the intra search
     /// when no intra leaf of its primary reference covers its collocated
-    /// area grown by this many 8x8 cells; `255` is off.
+    /// area grown by this many 8x8 cells; `255` is off. It serves the
+    /// searches that try intra in each leaf: those with an `intra_gate` of
+    /// `255`, and the single pass of `fast_partition` 4.
     pub ref_intra_margin: u8,
     /// Inter-first leaf decision, per frame kind: an inter leaf searches
     /// intra only when the lowest SATD of a few non-angular and cardinal
     /// luma modes is within this margin, in 1/16, of its lowest inter
-    /// prediction cost; `255` searches every mode first.
+    /// prediction cost; `255` searches every mode first. `255` at p0-p2 and
+    /// for the base frames of p3 and p4, whose errors each later frame of the
+    /// mini-GOP takes over.
     pub intra_gate: Levels<u8>,
     /// Chroma searches DC, the luma mode and CFL with derived alphas only.
     pub chroma_fast: Levels<bool>,
