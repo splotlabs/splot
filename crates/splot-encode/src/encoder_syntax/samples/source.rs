@@ -36,7 +36,13 @@ impl Samples {
         by_depth!(pair.map_err(rule("motion search"))?, (tile, (prediction, stride)) => {
             let (source, source_stride) = luma(tile.source.as_deref(), rect)?;
             let size = dims((rect.2, rect.3))?;
-            kernels().residual(source, source_stride, prediction, stride, size, out);
+            kernels().residual(
+                Some(tile.backend),
+                (source, source_stride),
+                (prediction, stride),
+                size,
+                out,
+            );
         });
         Ok(true)
     }
@@ -85,7 +91,13 @@ impl<T: ReconSample> TileSamples<T> {
         let prediction = front(&mut self.trial, w * h);
         let sad = predict_from_source((plane, stride, mid_sample), rect, prediction)?;
         if sad > 0 {
-            kernels().residual(source, source_stride, prediction, w, size, out);
+            kernels().residual(
+                Some(self.backend),
+                (source, source_stride),
+                (prediction, w),
+                size,
+                out,
+            );
         }
         Ok(sad > 0)
     }

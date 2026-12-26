@@ -46,7 +46,7 @@ fn costs<T: ReconSample>(
     dims: BlockDims,
 ) -> (u32, u64, u64, Vec<i32>) {
     let mut residual = vec![i32::MAX; dims.width() * dims.height()];
-    kernels.residual(a, sa, b, sb, dims, &mut residual);
+    kernels.residual(crate::simd_backend(), (a, sa), (b, sb), dims, &mut residual);
     (
         kernels.sad(a, sa, b, sb, dims),
         kernels.sse(a, sa, b, sb, dims),
@@ -299,8 +299,22 @@ fn check_residual_sse<T: ReconSample>(max: u16) {
         for visible in sizes.into_iter().chain((1..=w).map(|w| (w, 1))) {
             let cost = |kernels: &dyn Fn(_, _) -> u64| kernels((&source[..], sa), (&pred[..], sb));
             assert_eq!(
-                cost(&|a, b| SimdKernels.residual_sse(a, b, &residual, dims, visible, max)),
-                cost(&|a, b| ScalarKernels.residual_sse(a, b, &residual, dims, visible, max)),
+                cost(&|a, b| SimdKernels.residual_sse(
+                    crate::simd_backend(),
+                    a,
+                    b,
+                    &residual,
+                    (dims, visible),
+                    max
+                )),
+                cost(&|a, b| ScalarKernels.residual_sse(
+                    None,
+                    a,
+                    b,
+                    &residual,
+                    (dims, visible),
+                    max
+                )),
                 "{w}x{h}, visible {visible:?}, max {max}"
             );
         }

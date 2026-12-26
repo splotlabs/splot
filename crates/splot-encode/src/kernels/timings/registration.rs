@@ -411,6 +411,7 @@ fn bilinear_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T
 }
 
 fn distortion_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T]) {
+    let backend = crate::simd_backend();
     let sample_bytes = size_of::<T>();
     for (name, width, height, stride, offset) in [
         ("4", 4, 4, 9, 0),
@@ -454,12 +455,16 @@ fn distortion_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &
             format_args!(r#"{fields},"output_sample_bytes":4,"guard":{}"#, i32::MAX),
             || fingerprint(input().chain(out().into_iter().flat_map(i32::to_le_bytes))),
         );
-        pair!(residual, wide("encoder-residual"), out, |kernel, dst| {
+        let implementation = if width <= 8 {
+            Implementation::new("encoder-residual", KernelSource::generic(build_backend()))
+        } else {
+            wide("encoder-residual")
+        };
+        pair!(residual, implementation, out, |kernel, dst| {
             kernel.residual(
-                black_box(src),
-                stride,
-                black_box(pred),
-                stride,
+                backend,
+                (black_box(src), stride),
+                (black_box(pred), stride),
                 dims,
                 &mut dst[..pixels],
             );
