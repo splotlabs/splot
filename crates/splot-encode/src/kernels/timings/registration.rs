@@ -332,6 +332,7 @@ fn sample_words<'a, T: ReconSample>(
 
 /// The 8x8 kernels that a search calls without the kernel table.
 fn block8_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T]) {
+    let backend = crate::simd_backend();
     let (dims, stride) = (BlockDims::SQUARE_8, 77);
     let (src, pred) = (&source[..7 * stride + 8], &prediction[..7 * stride + 10]);
     let workload = |name, op, offsets| {
@@ -352,6 +353,7 @@ fn block8_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T])
         |()| [0, 1, 2].map(|x| ScalarKernels.sad(src, stride, &pred[x..], stride, dims)),
         |()| {
             motion::sad8x8(
+                backend,
                 (black_box(src), stride),
                 (black_box(pred), stride),
                 [0, 1, 2],
