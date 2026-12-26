@@ -68,7 +68,10 @@ fn check_block<T: ReconSample>((w, h): (usize, usize), (sa, sb): (usize, usize),
         let (dims, zeros) = (BlockDims::SQUARE_8, [T::default(); 64]);
         let sad = ScalarKernels.sad(a.0, sa, &zeros, 8, dims);
         let sse = ScalarKernels.sse(None, (a.0, sa), (&zeros, 8), dims);
-        assert_eq!(super::moments8x8(a.0, sa), (u64::from(sad), sse));
+        assert_eq!(
+            crate::kernels::encode_simd!(simd => super::moments8x8(simd, a.0, sa)),
+            (u64::from(sad), sse)
+        );
         let satd = ScalarKernels.satd(a.0, sa, b.0, sb, dims);
         assert_eq!(super::satd_with(crate::simd_backend(), a, b, dims), satd);
     }
@@ -113,7 +116,7 @@ fn check_general_intra_costs<T: ReconSample>((w, h): (usize, usize), stride: usi
     let (above, left): (Vec<T>, Vec<T>) = (samples(w, !seed), samples(h, seed >> 1));
     let (src, dc) = ((&src[..], stride), src[seed as usize % w].to_u16());
     check_intra_costs(src, (&above, &left, dc), |sad| {
-        super::intra_costs(src, &above, &left, dc, sad)
+        super::intra_costs(crate::test_simd_backend(), src, &above, &left, dc, sad)
     });
 }
 
@@ -125,7 +128,7 @@ proptest! {
         let src = samples(7 * stride + 8, seed);
         let dc = (above.iter().chain(&left).map(|&x| u16::from(x)).sum::<u16>() + 8) / 16;
         check_intra_costs((&src, stride), (&above, &left, dc), |sad| if sad {
-            super::intra_costs((&src, stride), &above, &left, dc, true)
+            super::intra_costs(crate::test_simd_backend(), (&src, stride), &above, &left, dc, true)
         } else {
             crate::kernels::encode_simd!(simd => super::intra_costs8x8(simd, (&src, stride), above, left))
         });
@@ -168,7 +171,14 @@ fn constant_difference_values() {
     let byte = crate::kernels::encode_simd!(simd => super::intra_costs8x8(simd, (&[255; 64], 8), [0; 8], [0; 8]));
     assert_eq!(byte, [64 * 255; 3]);
     for fast in [false, true] {
-        let intra = super::intra_costs((&[1023u16; 64], 8), &[0; 8], &[0; 8], 0, fast);
+        let intra = super::intra_costs(
+            crate::test_simd_backend(),
+            (&[1023u16; 64], 8),
+            &[0; 8],
+            &[0; 8],
+            0,
+            fast,
+        );
         assert_eq!(intra, [64 * 1023; 3]);
     }
     for size in [(4, 4), (8, 8), (16, 4), (128, 128), (256, 256)] {
@@ -340,7 +350,7 @@ fn check_largest_difference<T: ReconSample>(value: u16) {
     );
     let square = u64::from(value).pow(2);
     assert_eq!(
-        super::moments8x8(&b, 8),
+        crate::kernels::encode_simd!(simd => super::moments8x8(simd, &b, 8)),
         (u64::from(value) * 64, square * 64)
     );
     for len in [16, 17, 32_767, 32_768, 32_769, n] {
@@ -456,8 +466,17 @@ fn source_lines_and_palette_rows_match_visible_samples() {
                 sums.len() as u64 * sums.iter().map(|s| s * s).sum::<u64>()
                     - sums.iter().sum::<u64>().pow(2)
             });
-            assert_eq!(super::line_variances(&block, stride, (w, h)), spread);
-            super::luma_values(&block, stride, (w, h), &mut values);
+            assert_eq!(
+                super::line_variances(crate::test_simd_backend(), &block, stride, (w, h)),
+                spread
+            );
+            super::luma_values(
+                crate::test_simd_backend(),
+                &block,
+                stride,
+                (w, h),
+                &mut values,
+            );
             assert_eq!(values, expected);
         }
     }

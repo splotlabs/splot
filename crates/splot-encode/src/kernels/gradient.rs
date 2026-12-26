@@ -15,10 +15,11 @@ use super::distortion::{load4x4, load8x2, rows4x4};
 /// one above minus the one below. `src` starts above and to the left of the first
 /// position.
 pub(crate) fn gradient_products<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     src: (&[T], usize),
     (width, height): (usize, usize),
 ) -> [i64; 3] {
-    super::encode_simd!(simd => if width == 4 || height == 4 {
+    super::encode_simd!(Some(backend), simd => if width == 4 || height == 4 {
         let load = {
             #[inline(always)]
             |simd, rows: &[T], stride| load4x4(simd, rows4x4(rows, stride))
@@ -85,7 +86,7 @@ mod tests {
                 *sum += product;
             }
         }
-        let found = gradient_products((&src, stride), size);
+        let found = gradient_products(crate::test_simd_backend(), (&src, stride), size);
         assert_eq!(found, expected, "{w}x{h}, max {max}, seed {seed}");
     }
 

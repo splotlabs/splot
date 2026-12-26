@@ -62,7 +62,8 @@ impl<T: ReconSample> TileSamples<T> {
         ];
         let size = (block.size.width(), block.size.height());
         let rect = (block.x - 2, block.y - 2, size.0 + 2, size.1 + 2);
-        let [xx, xy, yy] = gradient_products(luma(self.source.as_deref(), rect)?, size);
+        let [xx, xy, yy] =
+            gradient_products(self.backend, luma(self.source.as_deref(), rect)?, size);
         let mut ranked = FACTORS_Q10.map(|(mode, [c, m, s])| (c * xx + m * xy + s * yy, mode));
         ranked.sort_by_key(|&(change, _)| change);
         Ok(ranked.map(|(_, mode)| mode))
@@ -87,7 +88,14 @@ impl<T: ReconSample> TileSamples<T> {
         let direct = if modes.starts_with(&first) { 3 } else { 0 };
         if direct > 0 {
             let (above, left) = edges.edges();
-            let found = intra_costs((source, stride), above, left, edges.dc()?.to_u16(), sad);
+            let found = intra_costs(
+                self.backend,
+                (source, stride),
+                above,
+                left,
+                edges.dc()?.to_u16(),
+                sad,
+            );
             costs[..direct].copy_from_slice(&found.map(u64::from));
         }
         for &mode in modes.iter().filter(|&&mode| mode as usize >= direct) {
