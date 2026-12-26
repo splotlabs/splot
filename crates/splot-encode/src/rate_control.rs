@@ -50,8 +50,9 @@ pub struct FramePlanInfo {
     /// The complexity of a frame whose blocks all cost the floor. Below
     /// twice this value, the controller uses the model for flat frames.
     pub min_complexity: u64,
-    /// The lookahead's suggested change to the base qindex: negative for
-    /// frames that later frames predict from.
+    /// The lookahead's suggested change to the base qindex: lower for frames
+    /// that later frames predict from, and above zero for frames that few or no
+    /// frames predict from.
     pub qindex_offset: i16,
     /// Sample bit depth; it sets the qindex range `1..=`[`max_qindex`].
     pub bit_depth: BitDepth,

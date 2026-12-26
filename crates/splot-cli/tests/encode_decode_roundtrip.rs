@@ -457,8 +457,8 @@ fn denoise_noise_level_validates_and_decodes() {
         ),
     );
     let fg = Tmp::out("ivf");
-    enc(&inp, &fg, "--preset 8 --crf 32 --film-grain");
-    let dn = enc_val(&inp, "ivf", "--preset 8 --crf 32 --denoise-noise-level 20");
+    enc(&inp, &fg, "--preset 8 --crf 28 --film-grain");
+    let dn = enc_val(&inp, "ivf", "--preset 8 --crf 28 --denoise-noise-level 20");
     assert!(std::fs::metadata(&*dn).unwrap().len() < std::fs::metadata(&*fg).unwrap().len());
     assert!(
         inspect_json(&dn).contains("\"slot\": 0") && dec_raw(&dn, "").len() == FRAMES * samples

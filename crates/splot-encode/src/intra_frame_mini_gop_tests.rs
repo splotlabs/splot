@@ -323,7 +323,6 @@ fn pyramid_stream(
     mut config: Config,
     threads: usize,
     count: u32,
-    tpl_pyramid: u8,
     make: &dyn Fn(&Config, u32) -> SourceFrame,
 ) -> (Vec<Vec<u8>>, Vec<u8>, Vec<Vec<u64>>) {
     config.threads = crate::ThreadCount::from(threads);
@@ -339,7 +338,7 @@ fn pyramid_stream(
         bases: Arc::clone(&bases),
     };
     let mut encoder =
-        Encoder::with_coder_tpl_pyramid(config.clone(), Box::new(coder), tpl_pyramid).unwrap();
+        Encoder::with_coder_tpl_pyramid(config.clone(), Box::new(coder), true).unwrap();
     let mut units = Vec::new();
     for index in 0..count {
         encoder.send_frame(make(&config, index)).unwrap();
@@ -378,7 +377,7 @@ fn wave_stream(threads: usize) -> (Vec<Vec<u8>>, Vec<u8>, Vec<Vec<u64>>) {
         ]
         .map(|(k, v)| (k.into(), v.into())),
     );
-    pyramid_stream(config, threads, 46, 2, &cut_frame)
+    pyramid_stream(config, threads, 46, &cut_frame)
 }
 
 /// Mini-GOPs before and after a scene cut, of which some code in one wave, and
@@ -414,35 +413,24 @@ fn mixed_motion_frame(config: &Config, index: u32) -> SourceFrame {
 }
 
 #[test]
-fn dynamic_mini_gop_and_pyramid_qp_decode_to_recon_and_stay_deterministic() {
-    for level in [1u8, 2] {
-        for (preset, format, depth) in [
-            (6, PixelFormat::Yuv420, BitDepth::Eight),
-            (8, PixelFormat::Yuv444, BitDepth::Eight),
-            (6, PixelFormat::Yuv420, BitDepth::Ten),
-        ] {
-            let mut cfg = config(160, 64, depth, preset, 140);
-            cfg.chroma = format;
-            cfg.keyint = core::num::NonZeroU32::new(25).unwrap();
-            let (units, recon, bases) =
-                pyramid_stream(cfg.clone(), 1, 30, level, &mixed_motion_frame);
-            assert!(
-                bases.contains(&vec![25]),
-                "keyframe at 25 missing: {bases:?}"
-            );
-            assert_same_samples(
-                &decode(&units.concat()),
-                &recon,
-                &format!("lvl{level}_{format:?}"),
-            );
-            for threads in [2, 8] {
-                let (other, ..) =
-                    pyramid_stream(cfg.clone(), threads, 30, level, &mixed_motion_frame);
-                assert!(
-                    other == units,
-                    "level {level} {format:?} {depth:?} {threads}T mismatch"
-                );
-            }
+fn dynamic_mini_gop_decodes_to_recon_and_stays_deterministic() {
+    for (preset, format, depth) in [
+        (6, PixelFormat::Yuv420, BitDepth::Eight),
+        (8, PixelFormat::Yuv444, BitDepth::Eight),
+        (6, PixelFormat::Yuv420, BitDepth::Ten),
+    ] {
+        let mut cfg = config(160, 64, depth, preset, 140);
+        cfg.chroma = format;
+        cfg.keyint = core::num::NonZeroU32::new(25).unwrap();
+        let (units, recon, bases) = pyramid_stream(cfg.clone(), 1, 30, &mixed_motion_frame);
+        assert!(
+            bases.contains(&vec![25]),
+            "keyframe at 25 missing: {bases:?}"
+        );
+        assert_same_samples(&decode(&units.concat()), &recon, &format!("{format:?}"));
+        for threads in [2, 8] {
+            let (other, ..) = pyramid_stream(cfg.clone(), threads, 30, &mixed_motion_frame);
+            assert!(other == units, "{format:?} {depth:?} {threads}T mismatch");
         }
     }
 }
@@ -459,30 +447,20 @@ fn avm_decodes_waves_of_mini_gops_like_splot() {
 
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
-fn avm_decodes_dynamic_mini_gop_and_pyramid_qp_like_splot() {
+fn avm_decodes_dynamic_mini_gop_like_splot() {
     let avmdec = required_avm_decoder();
-    for level in [1u8, 2] {
-        for (format, depth) in [
-            (PixelFormat::Yuv420, BitDepth::Eight),
-            (PixelFormat::Yuv444, BitDepth::Eight),
-            (PixelFormat::Yuv420, BitDepth::Ten),
-        ] {
-            let mut cfg = config(160, 64, depth, 6, 140);
-            cfg.chroma = format;
-            cfg.keyint = core::num::NonZeroU32::new(20).unwrap();
-            let (units, recon, _) = pyramid_stream(cfg, 2, 26, level, &mixed_motion_frame);
-            let avm = avm_decode(
-                &avmdec,
-                &units,
-                (160, 64),
-                depth,
-                &format!("tpl_pyramid_{level}_{format:?}_{depth:?}"),
-            );
-            assert!(
-                avm == recon,
-                "AVM output differs for level={level} {format:?} {depth:?}"
-            );
-        }
+    for (format, depth) in [
+        (PixelFormat::Yuv420, BitDepth::Eight),
+        (PixelFormat::Yuv444, BitDepth::Eight),
+        (PixelFormat::Yuv420, BitDepth::Ten),
+    ] {
+        let mut cfg = config(160, 64, depth, 6, 140);
+        cfg.chroma = format;
+        cfg.keyint = core::num::NonZeroU32::new(20).unwrap();
+        let (units, recon, _) = pyramid_stream(cfg, 2, 26, &mixed_motion_frame);
+        let name = format!("tpl_pyramid_{format:?}_{depth:?}");
+        let avm = avm_decode(&avmdec, &units, (160, 64), depth, &name);
+        assert!(avm == recon, "AVM output differs for {format:?} {depth:?}");
     }
 }
 
@@ -500,6 +478,6 @@ fn tpl_pyramid_respects_eight_slot_limit_with_implicit_output_and_temporal_layer
         ]
         .map(|(k, v)| (k.into(), v.into())),
     );
-    let (units, recon, _) = pyramid_stream(cfg, 1, 26, 1, &pan_frame);
+    let (units, recon, _) = pyramid_stream(cfg, 1, 26, &pan_frame);
     assert_same_samples(&decode(&units.concat()), &recon, "8slot_implicit_tlayer3");
 }
