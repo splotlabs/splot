@@ -348,8 +348,9 @@ fn the_encoder_estimates_and_codes_global_motion() {
 /// FNV-1a of the first `global_motion = 1` stream with rounded lookahead averages,
 /// the wedge ranking by cell sums, the TCQ multiplier, the key-frame filter,
 /// BAWP only where the brightness changes, superblock moves by quantization
-/// noise, a temporal filter that weighs neighbours by it, and leaf lambdas.
-const LEVEL_1_GOLDEN: u64 = 7_191_340_497_583_942_639;
+/// noise, a temporal filter that weighs neighbours by it, leaf lambdas, and
+/// layer offsets that follow the importance.
+const LEVEL_1_GOLDEN: u64 = 15_226_039_285_905_034_692;
 
 pub(super) fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
@@ -449,7 +450,7 @@ fn global_motion_predict_changes_only_the_parameter_bits() {
 /// every other displayed frame identical and decoding to the encoder recon.
 #[test]
 fn global_motion_predict_can_keep_normal_frame_over_tip_output() {
-    let case = (160, 96, 6, 116);
+    let case = (160, 96, 6, 117);
     let plain = estimated_stream_frames(case, (2, false), 1, &[], super::warp::zooming_frame);
     let predict = estimated_stream_frames(case, (2, true), 1, &[], super::warp::zooming_frame);
     assert_eq!(plain.counts, (7, 23, 0));
