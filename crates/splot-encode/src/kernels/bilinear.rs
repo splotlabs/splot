@@ -26,7 +26,8 @@ pub(crate) fn rounded_average<T: ReconSample>(a: &[T], b: &[T], dst: &mut [T], d
     super::encode_simd!(simd => rounded_average_simd(simd, &a[..n], &b[..n], &mut dst[..n]));
 }
 
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn rounded_average_simd<S: Simd, T: ReconSample>(simd: S, a: &[T], b: &[T], dst: &mut [T]) {
     if dst.len() >= 32
         && let (Some(a), Some(b), Some(dst)) =
@@ -255,9 +256,9 @@ pub(crate) fn fast_bilinear_predict<T: ReconSample>(
     } else {
         (dst.len(), pred_stride, dims)
     };
-    for (y, dst) in dst.chunks_exact_mut(len).enumerate() {
-        let pred = &pred[y * pred_stride..];
-        super::encode_simd!(simd => {
+    super::encode_simd!(simd => {
+        for (y, dst) in dst.chunks_exact_mut(len).enumerate() {
+            let pred = &pred[y * pred_stride..];
             if width >= 16
                 && let (Some(pred), Some(dst)) = (T::u8_slice(pred), T::u8_slice_mut(dst))
             {
@@ -265,11 +266,12 @@ pub(crate) fn fast_bilinear_predict<T: ReconSample>(
             } else {
                 fast_bilinear_predict_simd(simd, (pred, step), pred_stride, dst, dims, frac);
             }
-        });
-    }
+        }
+    });
 }
 
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn fast_bilinear_predict_simd<S: Simd, T: ReconSample>(
     simd: S,
     pred: (&[T], usize),
@@ -353,7 +355,8 @@ pub(crate) fn half_sample_sads<T: ReconSample>(
     sums.map(|sum| u64::from(sum) * row_step as u64)
 }
 
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn half_sample_sads_simd<S: Simd, T: ReconSample>(
     simd: S,
     (src, src_stride): (&[T], usize),
@@ -385,7 +388,8 @@ fn half_sample_sads_simd<S: Simd, T: ReconSample>(
 }
 
 /// Keeps two sums, because one waits for each addition.
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 fn fast_bilinear_sad_simd<S: Simd, T: ReconSample>(
     simd: S,
     (src, src_stride): (&[T], usize),

@@ -405,8 +405,8 @@ preset_table! {
         refinemv:              [ true,  true,  true,  true,  true,  true,  true,  true,  true, false, false],
         "Refine TIP motion vectors. Requires opfl or refinemv."
         tip_refinemv:          [ true,  true,  true,  true,  true,  true,  true,  true,  true, false, false],
-        "Warped motion search level. Zero disables warp." [0, 3]
-        warp:                  [    2,     1,     1,     1,     1,     1,     1,     1,     0,     0,     0],
+        "Warped motion search level. Zero disables warp. Level 1 requires global_motion." [0, 4]
+        warp:                  [    3,     2,     2,     2,     2,     2,     2,     1,     0,     0,     0],
         "Global motion search level. Zero disables global motion search." [0, 2]
         global_motion:         [    2,     1,     1,     1,     1,     1,     1,     1,     0,     0,     0],
         "Predict global motion parameters from reference frames. Requires global_motion."
@@ -487,7 +487,7 @@ preset_table! {
         fsc:                   [false, false, false, false, false, false, false, false, false, false, false],
         "Test an identity transform on the best intra luma mode when fsc is disabled."
         idtx_intra:            [false, false, false, false, false, false, false, false, false, false, false],
-        "Select screen content tools when the first frame has screen content."
+        "Select the screen content tools at each key frame with screen content."
         screen_detect:         [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Test palette prediction on intra leaves."
         palette:               [false, false, false, false, false, false, false, false, false, false, false],

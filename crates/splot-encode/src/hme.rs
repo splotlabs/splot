@@ -143,12 +143,11 @@ impl<T: ReconSample> Plane<T> {
         PlaneSlice::from_strided(samples, self.stride, self.width, self.height).ok()
     }
 
-    /// The plane, with its padding, of `f` of each sample.
-    pub(crate) fn map(&self, f: impl Fn(T) -> T) -> Self {
-        Self {
-            samples: self.samples.iter().map(|&sample| f(sample)).collect(),
-            ..*self
-        }
+    /// The plane, including its padding, scaled by a Q12 brightness gain.
+    pub(crate) fn scaled(&self, gain: u32) -> Self {
+        let mut samples = vec![T::default(); self.samples.len()];
+        crate::kernels::scale_samples(&self.samples, &mut samples, gain);
+        Self { samples, ..*self }
     }
 
     /// The plane of the rounded 2×2 means, padded by `pad`.

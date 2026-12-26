@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use super::{palette_kernel, *};
+use super::*;
 use crate::intra_basic::{
     IntraPaethEdges, paeth_kernel, predict_intra_paeth_rect_into_with as paeth_into,
 };
@@ -18,11 +18,10 @@ use splot_core::simd::{SelectedBackend, SimdBackend, SimdPolicy};
 const GUARD: u16 = 165;
 
 fn table_source(be: SimdBackend) -> (&'static str, KernelSource<'static>) {
-    let path = match be.kind() {
-        SelectedBackend::Avx512 => "wide-table",
-        _ => "fearless",
-    };
-    (path, KernelSource::generic(be.kind().as_str()))
+    match be.kind() {
+        SelectedBackend::Avx512 => ("wide-table", KernelSource::NativeSimd("avx512")),
+        kind => ("fearless", KernelSource::generic(kind.as_str())),
+    }
 }
 
 fn case<T: ReconSample, R: PartialEq + core::fmt::Debug>(
@@ -84,7 +83,7 @@ fn samples(len: usize, depth: BitDepth) -> Vec<u16> {
         .collect()
 }
 
-fn run<T: ReconSample>(sel @ (_, be): (SimdPolicy, SimdBackend), depth: BitDepth) {
+fn run<T: ReconSample + PaletteSample>(sel @ (_, be): (SimdPolicy, SimdBackend), depth: BitDepth) {
     let (base, bits, bytes) = (be.without_avx512(), depth.bits(), size_of::<T>());
     let cast =
         |src: &[u16]| -> Vec<T> { src.iter().map(|&v| T::try_from_u16(v).unwrap()).collect() };
@@ -186,7 +185,7 @@ fn run<T: ReconSample>(sel @ (_, be): (SimdPolicy, SimdBackend), depth: BitDepth
                 sel,
                 &lbl,
                 &desc,
-                table_source(palette_kernel(be, map.len())),
+                table_source(palette_kernel_for::<T>(be, map.len())),
                 colors.into_iter().chain(map.iter().map(|&v| u16::from(v))),
                 (&rf, *map.iter().max().unwrap()),
                 |out| predict_intra_palette_into_with(be, &colors, &map, out).unwrap(),

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use splot_recon::{
-    BitDepth, InterpolationFilter, PlaneSlice, ReconError, ReconSample, SubpelPredictParams,
+    InterpolationFilter, PlaneSlice, ReconError, ReconSample, SubpelPredictParams,
     subpel_predict_block_strided_into_with,
 };
 
@@ -21,7 +21,7 @@ use crate::kernels::bilinear::{
     fast_bilinear_predict, fast_bilinear_sad, half_sample_sads, rounded_average,
 };
 use crate::kernels::motion::sad8x8;
-use crate::kernels::{BlockDims, kernels};
+use crate::kernels::{BlockDims, kernels, match_gain, scaled_sad};
 use crate::screen::{InterHashIndex, SourceHashTables};
 use crate::tile_writer::{Result, TileWriterError};
 
@@ -61,7 +61,7 @@ pub(crate) struct MotionRefSlotCache {
     pub(crate) source_hashes: OnceLock<Arc<SourceHashTables>>,
 }
 
-/// A reference with the mean brightness of the source, and its [`brighter`]
+/// A reference with the mean brightness of the source, and its Q12
 /// gain.
 type Matched<T> = (Plane<T>, u32);
 
@@ -252,45 +252,11 @@ pub(super) fn matched<T: ReconSample>(
     reference: &Plane<T>,
     (width, height): (usize, usize),
 ) -> Option<Matched<T>> {
-    let rows = || (0..height).step_by(4);
-    let sum = |plane: &Plane<T>| {
-        let row = |y| plane.row(y)[..width].iter().map(|v| u32::from(v.to_u16()));
-        rows().map(|y| u64::from(row(y).sum::<u32>())).sum::<u64>()
-    };
-    let gain = (sum(source) << GAIN_SHIFT) / sum(reference).max(1);
-    let gain = gain.min(16 << GAIN_SHIFT) as u32;
-    let scaled = |sample| brighter(sample, gain);
-    let planes = (source, reference);
-    let plain = error(planes, width, rows(), |sample| sample);
-    let better = 10 * error(planes, width, rows(), scaled) < 9 * plain;
-    better.then(|| (reference.map(scaled), gain))
-}
-
-/// The fraction bits of the gain of [`brighter`].
-const GAIN_SHIFT: u32 = 12;
-
-/// `sample` times `gain`, at most the largest sample of the video.
-#[inline]
-fn brighter<T: ReconSample>(sample: T, gain: u32) -> T {
-    const PEAK: u16 = BitDepth::Ten.max_sample();
-    let scaled = (u32::from(sample.to_u16()) * gain + (1 << (GAIN_SHIFT - 1))) >> GAIN_SHIFT;
-    T::try_from_u16(scaled.min(PEAK.min(T::MAX_VALUE).into()) as u16).unwrap_or(sample)
-}
-
-/// The absolute differences of the first `width` samples of the `rows` of two
-/// planes, with `f` of the samples of the second.
-fn error<T: ReconSample>(
-    (source, reference): (&Plane<T>, &Plane<T>),
-    width: usize,
-    rows: impl Iterator<Item = usize>,
-    f: impl Fn(T) -> T,
-) -> u64 {
-    rows.map(|y| {
-        let pairs = source.row(y)[..width].iter().zip(reference.row(y));
-        let row = pairs.map(|(a, &b)| u32::from(a.to_u16().abs_diff(f(b).to_u16())));
-        u64::from(row.sum::<u32>())
-    })
-    .sum()
+    let rows = (0..height)
+        .step_by(4)
+        .map(|y| (&source.row(y)[..width], &reference.row(y)[..width]));
+    let gain = match_gain(rows)?;
+    Some((reference.scaled(gain), gain))
 }
 
 /// The source of a frame and its list references.
@@ -497,9 +463,11 @@ impl<T: ReconSample> SearchPlanes<T> {
             let predicted = &mut predicted[..n];
             let reference = self.references.get(ref_frame);
             if let Some(&(_, gain)) = reference.and_then(|r| r.matched.as_ref()) {
-                for sample in &mut *predicted {
-                    *sample = brighter(*sample, gain);
-                }
+                let rows = source
+                    .chunks(stride)
+                    .zip(predicted.chunks(width))
+                    .map(|(row, pred)| (&row[..width], pred));
+                return Ok(scaled_sad(rows, gain));
             }
             let sad = kernels().sad(source, stride, predicted, width, dims);
             Ok(u64::from(sad))

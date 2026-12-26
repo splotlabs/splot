@@ -603,7 +603,7 @@ fn fast_md_stage3_level1_shortlist_and_compound_match() {
     cfg.preset_overrides.extend([
         ("compound_candidates".into(), "4".into()),
         ("compound_types".into(), "1".into()),
-        ("warp".into(), "1".into()),
+        ("warp".into(), "2".into()),
         ("estimate_residual".into(), "false".into()),
     ]);
     let mut frames = Vec::with_capacity(5);

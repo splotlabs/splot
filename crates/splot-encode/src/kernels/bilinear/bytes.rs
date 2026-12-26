@@ -226,7 +226,8 @@ fn interpolate<S: Simd>(
 }
 
 /// [`super::fast_bilinear_predict`] of bytes.
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 pub(super) fn predict<S: Simd>(
     simd: S,
     pred: (&[u8], usize),
@@ -253,7 +254,8 @@ pub(super) fn predict<S: Simd>(
 }
 
 /// [`super::fast_bilinear_sad`] of bytes.
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 pub(super) fn sad<S: Simd>(
     simd: S,
     (src, src_stride): (&[u8], usize),
@@ -277,7 +279,8 @@ pub(super) fn sad<S: Simd>(
 }
 
 /// [`super::half_sample_sads_simd`] of bytes.
-#[inline]
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
 pub(super) fn half_sample_sads<S: Simd>(
     simd: S,
     (src, src_stride): (&[u8], usize),

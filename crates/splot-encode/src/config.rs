@@ -76,10 +76,9 @@ pub struct ResolvedConfig {
     pub resolution: ResolutionClass,
     /// The preset row of a sequence with natural content.
     pub normal: ResolvedPreset,
-    /// The preset row of a sequence whose first frame is screen content.
+    /// The preset row of a sequence that starts with screen content.
     ///
-    /// This field is empty when screen detection is off. The first frame selects
-    /// one row for the full sequence.
+    /// This field is empty when screen detection is off.
     pub screen: Option<ResolvedPreset>,
 }
 
@@ -319,7 +318,7 @@ pub struct Config {
     /// codes the frames in order. With more, the encoder plans up to that many
     /// sections ahead on one more thread, and the free workers of
     /// [`Self::threads`] code them; it holds all their input frames. With
-    /// `warp = 2`, the default of preset 0, it takes up to about 4 times the
+    /// `warp = 3`, the default of preset 0, it takes up to about 4 times the
     /// memory of these frames. Needs constant QP or CRF, and no film grain,
     /// layers, resize schedule, BRU, open-loop key frames, switch frames or
     /// temporal layers: other streams, and all frames during a decision trace,

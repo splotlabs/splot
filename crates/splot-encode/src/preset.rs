@@ -668,9 +668,10 @@ pub struct PresetParams {
     /// `lossless_inter_tx` gives it the 4x4 type choice and the
     /// `lossless_tx_size` trial (§ 5.20.6.1, § 5.20.8.2). Off in `PRESETS`, on in `SCREEN_PRESETS`.
     pub lossless_intrabc: bool,
-    /// The first frame switches the sequence to the screen-content row of
-    /// its preset (screen IntraBC, FSC, palette, integer MV, lossless tools)
-    /// when it looks like screen content.
+    /// Each closed-loop key frame that shows other content than its sequence
+    /// starts a new one, with the screen-content row of the preset (screen
+    /// IntraBC, FSC, palette, integer MV, lossless tools) or with the row for
+    /// natural content.
     pub screen_detect: bool,
     /// Compare the best intra luma mode with `DC_PRED` palettes of 2 to 8
     /// frequent luma values. Only `SCREEN_PRESETS` enables palette trials by
@@ -836,11 +837,12 @@ pub struct PresetParams {
     /// weight; the `tip = 2` weight search is skipped. On at p0-p8.
     pub tip_refinemv: bool,
     /// Warped motion (`seq_enabled_motion_modes` `LOCALWARP`, `DELTAWARP`,
-    /// `EXTENDWARP`), `0..=3`: inter frames code `allow_warpmv_mode`, at `1`
-    /// with `global_motion` where content turns/zooms, at `2..=3` by layer
-    /// gate. Each leaf trials up to `warp.min(2)` models beating its `NEWMV`;
-    /// `3` adds multi-step and high-precision `DELTAWARP` (§ 5.20.7.7).
-    /// `2` at p0, `1` at p1-p7, `0` from p8.
+    /// `EXTENDWARP`), `0..=4`: inter frames code `allow_warpmv_mode`, at `1`
+    /// where `global_motion` finds that content turns/zooms, at `2` also in
+    /// other frames for leaves with a residual, at `3..=4` by layer gate. Each
+    /// leaf trials one model beating its `NEWMV`, two from `3`; `4` adds
+    /// multi-step and high-precision `DELTAWARP` (§ 5.20.7.7). `3` at p0, `2`
+    /// at p1-p6, `1` at p7, `0` from p8.
     pub warp: u8,
     /// Global motion (`enable_global_motion`), `0..=2`: inter frames code
     /// `use_global_motion` with the models the lookahead estimates; `2`
