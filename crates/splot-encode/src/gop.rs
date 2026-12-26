@@ -6,9 +6,9 @@
 //! frame header and OBUs each coded frame gives.
 //!
 //! The first frame and scene cuts use closed-loop keys. A cut less than
-//! `MIN_KEY_DISTANCE` frames after a key frame is an intra-only frame instead.
-//! No mini-GOP crosses a cut, and no frame but a switch frame references one
-//! before the cut.
+//! [`GopPlanner::min_key_distance`] after a key frame is an intra-only frame
+//! instead, or a plain inter frame with temporal layers. No mini-GOP crosses the
+//! start of a scene, and no frame but a switch frame references one before it.
 //! With `open_loop_key` set to N, every Nth periodic key opens its mini-GOP as
 //! a hidden frame (§ 7.4.4). Explicit output pairs it with one regular frame
 //! (§ 6.17.2).
@@ -338,6 +338,8 @@ pub(crate) struct GopPlanner {
     switch_next: bool,
     /// `max_tlayer_id`: the highest temporal layer a frame takes.
     max_tlayer_id: u8,
+    /// See [`Self::with_min_keyint`].
+    min_keyint: Option<NonZeroU32>,
     /// `OrderHintBits` (`1..=16`) of the sequence (§ 5.4.6).
     order_hint_bits: u8,
     /// Deferred show-existing output when repacking hidden frames into
@@ -410,6 +412,7 @@ impl GopPlanner {
             periodic_keys: 0,
             open_loop_display: None,
             max_tlayer_id: 0,
+            min_keyint: None,
             order_hint_bits: DEFAULT_ORDER_HINT_BITS,
             pending_sef: None,
             embedded_layers: 1,
@@ -521,6 +524,12 @@ impl GopPlanner {
             max_tlayer_id,
             ..self
         }
+    }
+
+    /// The planner whose scene cuts start a key frame at least `min_keyint` frames
+    /// after the last one, `None` for the default.
+    pub(crate) fn with_min_keyint(self, min_keyint: Option<NonZeroU32>) -> Self {
+        Self { min_keyint, ..self }
     }
 
     /// The planner that codes `embedded_layers` (`1` or `2`) quality layers
@@ -681,20 +690,21 @@ impl GopPlanner {
     }
 
     /// The fewest frames from a key frame to the key frame of a scene cut. With
-    /// temporal layers each cut is a key frame, which empties the slots that the
-    /// frames of the higher layers may not take from the scene before.
-    const fn min_key_distance(&self) -> u64 {
-        if self.max_tlayer_id > 0 {
-            1
-        } else {
-            MIN_KEY_DISTANCE
-        }
+    /// temporal layers only a key frame can start a scene, so none is too near by
+    /// default.
+    fn min_key_distance(&self) -> u64 {
+        let distance = match self.min_keyint {
+            Some(min_keyint) => min_keyint.get().into(),
+            None if self.max_tlayer_id > 0 => 1,
+            None => MIN_KEY_DISTANCE,
+        };
+        distance.min(self.keyint)
     }
 
     /// The first requested key frame after the key frame `key`, or the first
     /// scene cut that is not too near to it.
     fn key_after(&self, key: u64) -> Option<u64> {
-        let first = key + self.min_key_distance().min(self.keyint);
+        let first = key + self.min_key_distance();
         let requested = self.requested_keys.iter().copied();
         let requested = requested.filter(|&frame| frame > key);
         requested.chain(self.cut_from(first)).min()
@@ -705,9 +715,14 @@ impl GopPlanner {
         self.key_after(self.scheduled_key.saturating_sub(self.keyint))
     }
 
-    /// The first scene cut or key frame from `display_index` on.
+    /// The first scene cut or key frame from `display_index` on. With temporal
+    /// layers a scene starts only at a key frame, which empties the slots that the
+    /// frames of the higher layers may not take from the scene before.
     fn next_scene(&self, display_index: u64) -> u64 {
         let key = self.next_key();
+        if self.max_tlayer_id > 0 {
+            return key;
+        }
         self.cut_from(display_index).map_or(key, |cut| cut.min(key))
     }
 

@@ -301,6 +301,7 @@ fn plans_ippp_with_key_frames_every_keyint() {
 #[test]
 fn scene_cuts_start_key_frames_or_intra_only_frames() {
     let planner = GopPlanner::new(NonZeroU32::new(40).unwrap(), 8);
+    let is_key = |frame: &GopFrame| frame.frame_type == FrameType::Key;
     let cuts = |cuts: &[u64]| cuts.iter().map(|&at| cut(at)).collect::<Vec<_>>();
     let fade = |at| change(at..at + 1, ChangeKind::Fade, 0);
     let cases: [(Vec<SceneChange>, &[u64], &[u64]); 15] = [
@@ -370,16 +371,37 @@ fn scene_cuts_start_key_frames_or_intra_only_frames() {
                 coded.push(frame);
             }
         }
-        let shown = |keep: fn(&GopFrame) -> bool| -> Vec<u64> {
-            let kept = coded.iter().filter(|&frame| keep(frame));
-            kept.map(|frame| frame.display_index).collect()
-        };
+        assert_eq!(shown(&coded, is_key), keys, "{cuts}");
         assert_eq!(
-            shown(|frame| frame.frame_type == FrameType::Key),
-            keys,
+            shown(&coded, |frame| frame.intra_only),
+            intra_only,
             "{cuts}"
         );
-        assert_eq!(shown(|frame| frame.intra_only), intra_only, "{cuts}");
+    }
+    let options = [
+        (None, 0, &[0, 20, 60][..], &[3, 25][..]),
+        (Some(3), 0, &[0, 3, 20, 25, 65], &[]),
+        (Some(21), 0, &[0, 25, 65], &[3, 20]),
+        (Some(40), 0, &[0, 40], &[3, 20, 25]),
+        (None, 1, &[0, 3, 20, 25, 65], &[]),
+        (Some(40), 1, &[0, 40], &[]),
+    ];
+    for (min_keyint, layers, keys, intra_only) in options {
+        let mut planner = planner
+            .clone()
+            .with_max_tlayer_id(layers)
+            .with_min_keyint(min_keyint.and_then(NonZeroU32::new));
+        for change in cuts(&[3, 20, 25]) {
+            planner.add_scene_change(change);
+        }
+        let coded = coded_frames(planner, 70);
+        let context = format!("{min_keyint:?} {layers}");
+        assert_eq!(shown(&coded, is_key), keys, "{context}");
+        assert_eq!(
+            shown(&coded, |frame| frame.intra_only),
+            intra_only,
+            "{context}"
+        );
     }
     let mut planner = planner;
     planner.request_key(3);
@@ -916,6 +938,12 @@ fn key_frames_without_leading_frames_stay_closed_loop() {
         }
     }
     assert_eq!(keys, [0, 5, 10, 15]);
+}
+
+/// The input indices of the frames of `coded` that `keep` accepts.
+fn shown(coded: &[GopFrame], keep: fn(&GopFrame) -> bool) -> Vec<u64> {
+    let kept = coded.iter().filter(|&frame| keep(frame));
+    kept.map(|frame| frame.display_index).collect()
 }
 
 /// The coded frames of `planner` over the first `frames` input frames.

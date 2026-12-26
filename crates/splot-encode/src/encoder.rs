@@ -18,7 +18,7 @@ use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::types::ExtendedLayerId;
 
 use crate::cancel::CancelToken;
-use crate::config::{Config, RateControlMode};
+use crate::config::{Config, ContentClass, RateControlMode};
 use crate::error::{Error, Result, coding};
 use crate::frame::{SourceFrame, by_depth};
 use crate::gop::{self, GopFrame, GopPlanner, GopStep, ShowExistingFlags};
@@ -296,7 +296,8 @@ pub struct Encoder {
     row: RowSettings,
     /// The preset rows of natural and of screen content.
     presets: [PresetParams; 2],
-    /// The setup of the row that the sequence does not use, with `screen_detect`.
+    /// The setup of the row that the sequence does not use, with
+    /// [`ContentClass::Auto`].
     other: Option<Box<RowSetup>>,
     /// The planned frames of the current lookahead window.
     window: Vec<FramePlanInfo>,
@@ -590,8 +591,8 @@ impl Encoder {
     }
 
     /// Queues a frame for coding and analyses it in the lookahead; a scene cut
-    /// makes it a key frame, or an intra-only frame near a key frame. A frame of the input size is resized to the
-    /// [`Config::coded`] size first. The encoder keeps every queued frame until
+    /// makes it a key frame, as [`Config::min_keyint`] says. A frame of the input
+    /// size is resized to the [`Config::coded`] size first. The encoder keeps every queued frame until
     /// [`Self::receive_packet`] codes it.
     ///
     /// # Errors
@@ -895,7 +896,8 @@ impl Encoder {
                 self.planner.set_window(self.row.lookahead_frames);
                 let key = self.planner.next_key() == self.planner.next_display();
                 let scene = self.planner.starts_scene();
-                let change_row = scene && self.needs_other_row();
+                let any_scene = self.config.scene_cut && self.config.min_keyint.is_none();
+                let change_row = (key || scene && any_scene) && self.needs_other_row();
                 let ended = ended || change_row;
                 let full = key && self.row.sections.is_full();
                 let len = (!full && !change_row).then(|| self.planner.next_len(queued, ended));
@@ -1861,8 +1863,8 @@ impl RowSetup {
     }
 }
 
-/// The setup of the natural row and, with `screen_detect`, of the
-/// screen-content row of `presets`, on one worker pool.
+/// The setup of the first row of `presets` and, with [`ContentClass::Auto`], of
+/// the screen-content row, on one worker pool.
 #[cold]
 fn row_setups(
     (config, coded): (&Config, &Config),
@@ -1885,7 +1887,7 @@ fn row_setups(
         flies.then(|| (flight::threads(config), flight.background()))
     };
     let pool = crate::intra_frame::worker_pool(config, background)?;
-    let setup = |params: &PresetParams| {
+    let setup = |params: &PresetParams, is_screen| {
         let mut coder = IntraFrameCoder::from_preset(coded, params, pool.clone(), seq_header_id)?;
         coder.cancel = cancel.clone();
         coder.progress = progress.clone();
@@ -1900,14 +1902,14 @@ fn row_setups(
         )?;
         setup.settings.sections.shared = Arc::clone(&sections);
         setup.settings.flight.shared = Arc::clone(&flight);
+        setup.lookahead.is_screen = is_screen;
         Ok::<_, Error>(setup)
     };
-    let natural = setup(normal)?;
-    let mut screen_setup = normal.screen_detect.then(|| setup(screen)).transpose()?;
-    if let Some(setup) = &mut screen_setup {
-        setup.lookahead.set_screen();
-    }
-    Ok((natural, screen_setup.map(Box::new)))
+    let first = setup(normal, config.content_class == ContentClass::Screen)?;
+    let other = (config.content_class == ContentClass::Auto)
+        .then(|| setup(screen, true).map(Box::new))
+        .transpose()?;
+    Ok((first, other))
 }
 
 /// The coding-order planner of `config` with the preset `params`.
@@ -2002,6 +2004,11 @@ fn gop_planner_with_pyramid(
         .with_implicit_output(params.implicit_output)
         .with_sef_repeat(params.sef_repeat)
         .with_max_tlayer_id(max_tlayer_id)
+        .with_min_keyint(if config.scene_cut {
+            config.min_keyint
+        } else {
+            Some(config.keyint)
+        })
         .with_embedded_layers(config.embedded_layers)
         .with_reference_layers(reference_layers(config, params))
         .with_free_siblings(overlaps(config, params, custom_rate_control))

@@ -382,14 +382,11 @@ mod tests {
         config.preset = Preset::new(6).unwrap();
         config.threads = threads.into();
         config.rate_control = RateControlMode::ConstantQp { qp: 80 };
-        config.preset_overrides = [
-            ("screen_detect", "0"),
-            ("palette", "1"),
-            ("palette_rdo", "1"),
-        ]
-        .into_iter()
-        .map(|(k, v)| (k.into(), v.into()))
-        .collect();
+        config.content_class = crate::ContentClass::Natural;
+        config.preset_overrides = [("palette", "1"), ("palette_rdo", "1")]
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
         let frame = SourceFrame::new(&config, 0, [luma, uv.clone(), uv]).unwrap();
         let mut enc = Encoder::new(config).unwrap();
         enc.send_frame(frame).unwrap();

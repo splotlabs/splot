@@ -885,3 +885,57 @@ fn reconfigure_follows_a_queued_change_of_the_content() {
         [(0, 0, false), (17, 1, true), (24, 2, true)]
     );
 }
+
+/// [`Config::content_class`] fixes the preset row of the stream.
+/// [`Config::min_keyint`] and [`Config::scene_cut`] hold back the key frames of
+/// scene cuts, also those that change the row.
+#[test]
+fn the_options_fix_the_row_and_hold_back_key_frames() {
+    let auto = |at| vec![(0, 0, false), (at, 1, true)];
+    let natural = vec![(0, 0, false)];
+    let cases = [
+        (ContentClass::Auto, None, true, vec![0, 20, 24], auto(24)),
+        (
+            ContentClass::Auto,
+            Some(5),
+            true,
+            vec![0, 20],
+            natural.clone(),
+        ),
+        (ContentClass::Auto, Some(4), true, vec![0, 20, 24], auto(24)),
+        (ContentClass::Auto, Some(24), true, vec![0, 24], auto(24)),
+        (ContentClass::Auto, None, false, vec![0, 32], auto(32)),
+        (
+            ContentClass::Screen,
+            None,
+            true,
+            vec![0, 20],
+            vec![(0, 0, true)],
+        ),
+        (ContentClass::Natural, None, false, vec![0, 32], natural),
+    ];
+    for (content_class, min_keyint, scene_cut, keys, expected) in cases {
+        let mut cfg = Config::new(64, 64);
+        cfg.preset = Preset::new(10).unwrap();
+        cfg.keyint = NonZeroU32::new(32).unwrap();
+        cfg.content_class = content_class;
+        cfg.min_keyint = min_keyint.and_then(NonZeroU32::new);
+        cfg.scene_cut = scene_cut;
+        let mut encoder = Encoder::new(cfg.clone()).unwrap();
+        for pts in 0..40 {
+            let scene = match pts {
+                ..20 => 'n',
+                20..24 => 'm',
+                _ => 's',
+            };
+            encoder.send_frame(content_frame(&cfg, scene, pts)).unwrap();
+        }
+        encoder.flush().unwrap();
+        let packets: Vec<Packet> =
+            core::iter::from_fn(|| encoder.receive_packet().unwrap()).collect();
+        let context = format!("{content_class:?} {min_keyint:?} {scene_cut}");
+        let key = packets.iter().filter(|p| p.frame_type == FrameType::Key);
+        assert!(key.map(|p| p.pts).eq(keys), "{context}");
+        assert_eq!(sequences(&packets), expected, "{context}");
+    }
+}

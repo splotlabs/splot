@@ -125,13 +125,12 @@ fn windows_that_do_not_fit_the_coded_frame_are_refused() {
     assert!(config.validate().is_ok());
     config.chroma = PixelFormat::Yuv420;
     config.crop = Some(CroppingWindow { left: 40, ..WINDOW });
-    assert!(config.validate().is_ok());
+    assert!(config.first_pass_config().unwrap().crop.is_none());
     config.resize_denominator = Some(16);
     assert!(matches!(
         config.validate(),
         Err(Error::InvalidCrop { width: 36, .. })
     ));
-    assert!(config.first_pass_config().unwrap().crop.is_none());
 }
 
 /// AVM decodes cropped streams to the same window as splot.

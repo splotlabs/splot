@@ -108,7 +108,7 @@ pub(crate) struct Lookahead {
     /// The rows of the single pass: scene cuts from a small window, and one
     /// centre per block.
     fast_analysis: bool,
-    /// Whether the frames are screen content: [`Self::set_screen`] was called.
+    /// Whether the frames are screen content.
     pub(crate) is_screen: bool,
     /// The preset's `bawp`.
     bawp: bool,
@@ -172,11 +172,6 @@ impl Lookahead {
             last_cut: None,
             cancel: crate::cancel::CancelToken::default(),
         }
-    }
-
-    /// Analyses screen content.
-    pub(crate) fn set_screen(&mut self) {
-        self.is_screen = true;
     }
 
     /// Blocks per row and per column.

@@ -491,8 +491,6 @@ preset_table! {
         fsc:                   [false, false, false, false, false, false, false, false, false, false, false],
         "Test an identity transform on the best intra luma mode when fsc is disabled."
         idtx_intra:            [false, false, false, false, false, false, false, false, false, false, false],
-        "Select the screen content tools at each key frame with screen content."
-        screen_detect:         [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Test palette prediction on intra leaves."
         palette:               [false, false, false, false, false, false, false, false, false, false, false],
         "Test all palette sizes 2..=8 up to 128 distinct values and neighbor PaletteCache-snapped candidates in RD."
