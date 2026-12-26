@@ -28,6 +28,16 @@ const fn powers(base: u32) -> [u32; HASH_SIDE] {
 const ROW_POWERS: [u32; HASH_SIDE] = powers(ROW_BASE);
 const COLUMN_POWERS: [u32; HASH_SIDE] = powers(COLUMN_BASE);
 
+pub(crate) const UNIFORM_8X8: u32 = {
+    let (mut row, mut col, mut i) = (0u32, 0u32, 0);
+    while i < HASH_SIDE {
+        row = row.wrapping_add(ROW_POWERS[i]);
+        col = col.wrapping_add(COLUMN_POWERS[i]);
+        i += 1;
+    }
+    row.wrapping_mul(col)
+};
+
 const ROW4: [u32; 3] = [ROW_BASE, 0x6C07_8965, 0x2545_F491];
 const COL4: [u32; 3] = [COLUMN_BASE, 0xC2B2_AE3D, 0x27D4_EB2F];
 
@@ -247,25 +257,27 @@ pub(crate) fn row_hashes_scalar<T: ReconSample>(row: &[T], out: &mut [u32]) {
 
 /// [`row_hashes_scalar`] over eight positions per step.
 pub(crate) fn row_hashes_simd<T: ReconSample>(row: &[T], out: &mut [u32]) {
-    super::encode_simd!(simd => row_hashes_kernel(simd, row, out));
+    super::encode_simd!(simd => hash_row_8(simd, row, out));
 }
 
 #[inline]
-fn row_hashes_kernel<S: Simd, T: ReconSample>(simd: S, row: &[T], out: &mut [u32]) {
-    let count = (row.len() + 1).saturating_sub(HASH_SIDE).min(out.len());
-    let out = &mut out[..count];
-    if let Some(last) = out.last_chunk_mut() {
-        if !count.is_multiple_of(LANES) {
-            row_groups(simd, &row[count - LANES..], core::slice::from_mut(last));
+pub(crate) fn hash_row_8<S: Simd, T: ReconSample>(simd: S, row: &[T], out: &mut [u32]) {
+    splot_core::in_scope!(simd, {
+        let count = (row.len() + 1).saturating_sub(HASH_SIDE).min(out.len());
+        let out = &mut out[..count];
+        if let Some(last) = out.last_chunk_mut() {
+            if !count.is_multiple_of(LANES) {
+                row_groups(simd, &row[count - LANES..], core::slice::from_mut(last));
+            }
+            row_groups(simd, row, out.as_chunks_mut().0);
+        } else if count > 0 {
+            let mut hashes = [[0; LANES]];
+            let mut pad = [T::default(); LANES + HASH_SIDE - 1];
+            let samples = last_group(&row[..count + HASH_SIDE - 1], &mut pad);
+            row_groups(simd, samples, &mut hashes);
+            store_last(out, &hashes[0]);
         }
-        row_groups(simd, row, out.as_chunks_mut().0);
-    } else if count > 0 {
-        let mut hashes = [[0; LANES]];
-        let mut pad = [T::default(); LANES + HASH_SIDE - 1];
-        let samples = last_group(&row[..count + HASH_SIDE - 1], &mut pad);
-        row_groups(simd, samples, &mut hashes);
-        store_last(out, &hashes[0]);
-    }
+    });
 }
 
 /// The row hashes of whole groups of positions. The hash of two samples gives
@@ -313,35 +325,37 @@ pub(crate) fn column_hashes_scalar(rows: [&[u32]; HASH_SIDE], out: &mut [u32]) {
 
 /// [`column_hashes_scalar`] over eight positions per step.
 pub(crate) fn column_hashes_simd(rows: [&[u32]; HASH_SIDE], out: &mut [u32]) {
-    super::encode_simd!(simd => column_hashes_kernel(simd, rows, out));
+    super::encode_simd!(simd => hash_col_8(simd, rows, out));
 }
 
 #[inline]
-fn column_hashes_kernel<S: Simd>(simd: S, rows: [&[u32]; HASH_SIDE], out: &mut [u32]) {
-    let count = rows
-        .iter()
-        .map(|row| row.len())
-        .min()
-        .unwrap_or(0)
-        .min(out.len());
-    let out = &mut out[..count];
-    let mut x = 0;
-    while x + LANES <= count {
-        column_group_at(simd, &rows, x).store_slice(&mut out[x..x + LANES]);
-        x += LANES;
-    }
-    if !count.is_multiple_of(LANES) {
-        let hashes = if count >= LANES {
-            column_group_at(simd, &rows, count - LANES)
-        } else {
-            let mut hash = u32x8::splat(simd, 0);
-            for (row, power) in rows.iter().zip(COLUMN_POWERS) {
-                hash += load_last_u32x8(simd, &row[..count]) * power;
-            }
-            hash
-        };
-        store_last(out, &hashes.into());
-    }
+pub(crate) fn hash_col_8<S: Simd>(simd: S, rows: [&[u32]; HASH_SIDE], out: &mut [u32]) {
+    splot_core::in_scope!(simd, {
+        let count = rows
+            .iter()
+            .map(|row| row.len())
+            .min()
+            .unwrap_or(0)
+            .min(out.len());
+        let out = &mut out[..count];
+        let mut x = 0;
+        while x + LANES <= count {
+            column_group_at(simd, &rows, x).store_slice(&mut out[x..x + LANES]);
+            x += LANES;
+        }
+        if !count.is_multiple_of(LANES) {
+            let hashes = if count >= LANES {
+                column_group_at(simd, &rows, count - LANES)
+            } else {
+                let mut hash = u32x8::splat(simd, 0);
+                for (row, power) in rows.iter().zip(COLUMN_POWERS) {
+                    hash += load_last_u32x8(simd, &row[..count]) * power;
+                }
+                hash
+            };
+            store_last(out, &hashes.into());
+        }
+    });
 }
 
 /// The block hashes of one full group of positions starting at `x`.
