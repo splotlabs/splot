@@ -21,8 +21,9 @@ use super::sort_by_score;
 use core::f64::consts::PI;
 use core::num::NonZeroU8;
 use fearless_simd::{
-    Simd, SimdBase as _, SimdCombine as _, SimdCvtFloat as _, SimdInt as _, SimdMask as _,
-    SimdWiden as _, f32x16, u16x16,
+    Select as _, Simd, SimdBase as _, SimdCombine as _, SimdCvtFloat as _, SimdCvtTruncate as _,
+    SimdFloat as _, SimdInt as _, SimdMask as _, SimdNarrow as _, SimdSplit as _, SimdWiden as _,
+    f32x16, i32x16, u16x16,
 };
 
 use crate::cancel::CancelToken;
@@ -141,12 +142,10 @@ pub(crate) fn denoise_frame(
     let limits = (target_var, max_sample);
     let planes = match frame.planes() {
         SourcePlanes::Eight(planes) => {
-            let sample = |value| value as u8;
-            PlaneStorage::Eight(denoise_planes(planes, sizes, limits, sample, cancel)?)
+            PlaneStorage::Eight(denoise_planes(planes, sizes, limits, cancel)?)
         }
         SourcePlanes::Ten(planes) => {
-            let sample = |value| value as u16;
-            PlaneStorage::Ten(denoise_planes(planes, sizes, limits, sample, cancel)?)
+            PlaneStorage::Ten(denoise_planes(planes, sizes, limits, cancel)?)
         }
     };
     Ok(frame.with_planes(sizes, planes))
@@ -157,15 +156,14 @@ fn denoise_planes<T: ReconSample>(
     planes: [(&[T], usize); 3],
     sizes: &[PlaneSize],
     limits: (f64, f32),
-    sample: impl Fn(f32) -> T + Copy,
     cancel: &CancelToken,
 ) -> Result<[Vec<T>; 3]> {
     let backend = crate::simd_backend();
     #[cfg(target_arch = "x86_64")]
     if let Some(simd) = backend.and_then(splot_core::simd::SimdBackend::avx512_token) {
-        return denoise_with(simd, planes, sizes, limits, sample, cancel);
+        return denoise_with(simd, planes, sizes, limits, cancel);
     }
-    crate::kernels::encode_simd!(backend, simd => denoise_with(simd, planes, sizes, limits, sample, cancel))
+    crate::kernels::encode_simd!(backend, simd => denoise_with(simd, planes, sizes, limits, cancel))
 }
 
 fn denoise_with<S: Simd, T: ReconSample>(
@@ -173,19 +171,22 @@ fn denoise_with<S: Simd, T: ReconSample>(
     planes: [(&[T], usize); 3],
     sizes: &[PlaneSize],
     limits: (f64, f32),
-    sample: impl Fn(f32) -> T + Copy,
     cancel: &CancelToken,
 ) -> Result<[Vec<T>; 3]> {
     let mut denoised: [Vec<T>; 3] = Default::default();
     for ((out, (samples, _)), &size) in denoised.iter_mut().zip(planes).zip(sizes) {
         cancel.check()?;
-        *out = denoise_plane(simd, samples, size, limits, sample, cancel)?;
+        *out = denoise_plane(simd, samples, size, limits, cancel)?;
     }
     Ok(denoised)
 }
 
 /// Denoises one tightly packed plane of `size` with the noise variance and
-/// the largest sample of `limits`; `sample` converts a rounded value in range.
+/// the largest sample of `limits`.
+///
+/// Each block fits horizontally unless the plane is narrower than one block.
+/// In that case zero window weights keep the extra lanes from contributing
+/// to the next row. Both accumulators include space for the final store.
 #[cold]
 #[inline(never)]
 fn denoise_plane<S: Simd, T: ReconSample>(
@@ -193,7 +194,6 @@ fn denoise_plane<S: Simd, T: ReconSample>(
     samples: &[T],
     size: PlaneSize,
     (target_var, max_sample): (f64, f32),
-    sample: impl Fn(f32) -> T,
     cancel: &CancelToken,
 ) -> Result<Vec<T>> {
     let tables = Dct16Tables::cached();
@@ -203,54 +203,78 @@ fn denoise_plane<S: Simd, T: ReconSample>(
         return Ok(Vec::new());
     }
     let noise_psd = estimate_noise_psd(simd, samples, width, height, target_var, tables, cancel)?;
-    let mut accum = vec![0.0f32; total];
-    let mut weights = vec![0.0f32; total];
-    let mut block = [0.0f32; BLOCK_AREA];
-    let mut freq = [0.0f32; BLOCK_AREA];
+    simd.vectorize(
+        #[inline(always)]
+        || {
+            let mut accum = vec![0.0f32; total + BLOCK_SIZE - 1];
+            let mut weights = vec![0.0f32; total + BLOCK_SIZE - 1];
+            let mut block = [0.0f32; BLOCK_AREA];
+            let mut freq = [0.0f32; BLOCK_AREA];
 
-    for top in block_origins(height) {
-        cancel.check()?;
-        for left in block_origins(width) {
-            load_block(simd, samples, (width, height), (top, left), &mut block);
-            transform_2d(simd, &block, &mut freq, &tables.fwd, &tables.inv);
-            for (coeff, &threshold) in freq.iter_mut().zip(&noise_psd).skip(1) {
-                let power = *coeff * *coeff;
-                let gain = (power - threshold).max(0.0) / (power + WIENER_EPS);
-                *coeff *= gain;
-            }
-            transform_2d(simd, &freq, &mut block, &tables.inv, &tables.fwd);
-            for r in 0..BLOCK_SIZE {
-                let y = top + r;
-                if y >= height {
-                    break;
-                }
-                let wy = tables.window[r];
-                let row_offset = y * width;
-                for c in 0..BLOCK_SIZE {
-                    let x = left + c;
-                    if x >= width {
-                        break;
+            let mut window = tables.window;
+            window[width.min(BLOCK_SIZE)..].fill(0.0);
+            let horizontal = f32x16::load_array(simd, window);
+            for top in block_origins(height) {
+                cancel.check()?;
+                for left in block_origins(width) {
+                    load_block(simd, samples, (width, height), (top, left), &mut block);
+                    transform_2d(simd, &block, &mut freq, &tables.fwd, &tables.inv);
+                    let dc = freq[0];
+                    for (row, thresholds) in freq
+                        .as_chunks_mut::<BLOCK_SIZE>()
+                        .0
+                        .iter_mut()
+                        .zip(noise_psd.as_chunks().0)
+                    {
+                        let coeff = f32x16::load_array_ref(simd, row);
+                        let floor = f32x16::load_array_ref(simd, thresholds);
+                        let power = coeff * coeff;
+                        let gain = (power - floor).max(0.0) / (power + WIENER_EPS);
+                        (coeff * gain).store_array(row);
                     }
-                    let w = wy * tables.window[c];
-                    let dst = row_offset + x;
-                    accum[dst] += block[r * BLOCK_SIZE + c] * w;
-                    weights[dst] += w;
+                    freq[0] = dc;
+                    transform_2d(simd, &freq, &mut block, &tables.inv, &tables.fwd);
+                    for (r, row) in block
+                        .as_chunks::<BLOCK_SIZE>()
+                        .0
+                        .iter()
+                        .take(height - top)
+                        .enumerate()
+                    {
+                        let weight = horizontal * tables.window[r];
+                        let start = (top + r) * width + left;
+                        let sums = &mut accum[start..][..BLOCK_SIZE];
+                        let total_weight = &mut weights[start..][..BLOCK_SIZE];
+                        let value = f32x16::load_array_ref(simd, row);
+                        (f32x16::from_slice(simd, sums) + value * weight).store_slice(sums);
+                        (f32x16::from_slice(simd, total_weight) + weight).store_slice(total_weight);
+                    }
                 }
             }
-        }
-    }
-
-    Ok(accum
-        .iter()
-        .zip(&weights)
-        .map(|(&sum, &w)| {
-            if w > 0.0 {
-                sample((sum / w).round().clamp(0.0, max_sample))
-            } else {
-                T::default()
+            let mut output = vec![T::default(); total];
+            for ((sum, w), dst) in accum
+                .as_chunks::<BLOCK_SIZE>()
+                .0
+                .iter()
+                .zip(weights.as_chunks().0)
+                .zip(output.chunks_mut(BLOCK_SIZE))
+            {
+                let w = f32x16::load_array_ref(simd, w);
+                let sum = f32x16::load_array_ref(simd, sum);
+                let v = w.simd_gt(0.0).select(sum / w, f32x16::splat(simd, 0.0));
+                let (lo, hi) = i32x16::truncate_from(v.max(0.0).min(max_sample).round()).split();
+                let words = lo.narrow(hi).cast_unsigned();
+                let len = dst.len();
+                if let Some(out) = T::u16_slice_mut(dst) {
+                    out.copy_from_slice(&<[u16; BLOCK_SIZE]>::from(words)[..len]);
+                } else if let Some(out) = T::u8_slice_mut(dst) {
+                    let (lo, hi) = words.split();
+                    out.copy_from_slice(&<[u8; BLOCK_SIZE]>::from(lo.narrow(hi))[..len]);
+                }
             }
-        })
-        .collect())
+            Ok(output)
+        },
+    )
 }
 
 /// Estimates per-band Wiener shrinkage thresholds `alpha * P_n(u,v)` from the
