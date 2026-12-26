@@ -44,7 +44,7 @@ fn check_block<T: ReconSample>((w, h): (usize, usize), (sa, sb): (usize, usize),
         let sse = ScalarKernels.sse(a.0, sa, &zeros, 8, dims);
         assert_eq!(super::moments8x8(a.0, sa), (u64::from(sad), sse));
         let satd = ScalarKernels.satd(a.0, sa, b.0, sb, dims);
-        assert_eq!(super::satd8x8(a, b), satd);
+        assert_eq!(super::satd_with(crate::simd_backend(), a, b, dims), satd);
     }
 }
 
