@@ -60,6 +60,13 @@ impl<'a> Implementation<'a> {
 
     pub(in crate::kernels) fn offset_row(bytes: bool, count: usize) -> Self {
         #[cfg(target_arch = "x86_64")]
+        if bytes && count >= 18 && crate::test_simd_backend().avx512_v4().is_some() {
+            return Self::new(
+                "encoder-sad-row-offsets",
+                KernelSource::NativeSimd("avx512"),
+            );
+        }
+        #[cfg(target_arch = "x86_64")]
         if bytes && count >= 9 && encoder_level().as_avx2().is_some() {
             return Self::new("encoder-sad-row-offsets", KernelSource::NativeSimd("avx2"));
         }
@@ -492,6 +499,7 @@ fn distortion_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &
         full_resolution,
         quarter_resolution,
         (9, 368, 368),
+        (18, 368, 368),
         (33, 368, 368),
         (65, 368, 368),
     ] {
