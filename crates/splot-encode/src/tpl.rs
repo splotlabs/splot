@@ -650,6 +650,7 @@ fn ssim_scores<T: ReconSample>(
     depth_shift: u8,
     (sb_cols, sb_rows, sb_luma): (usize, usize, usize),
 ) -> Vec<Option<i64>> {
+    let backend = crate::simd_backend();
     let width = size.width();
     let (cols, rows) = (width / SSIM_BLOCK, size.height() / SSIM_BLOCK);
     let shift = 7 + 2 * depth_shift;
@@ -659,15 +660,17 @@ fn ssim_scores<T: ReconSample>(
         .map(|index| {
             let (row, col) = (index / sb_cols * per_sb, index % sb_cols * per_sb);
             sb_vals.clear();
-            for r in row..(row + per_sb).min(rows) {
-                for c in col..(col + per_sb).min(cols) {
-                    let at = (r * width + c) * SSIM_BLOCK;
-                    let block = luma.get(at..).unwrap_or_default();
-                    let (sum, squares) = moments8x8(block, width);
-                    let variance = (64 * squares - sum * sum) >> shift;
-                    sb_vals.push(variance.min(MAX_SSIM_TWICE_VAR_Q4) as u16);
+            crate::kernels::encode_simd!(backend, simd => {
+                for r in row..(row + per_sb).min(rows) {
+                    for c in col..(col + per_sb).min(cols) {
+                        let at = (r * width + c) * SSIM_BLOCK;
+                        let block = luma.get(at..).unwrap_or_default();
+                        let (sum, squares) = moments8x8(simd, block, width);
+                        let variance = (64 * squares - sum * sum) >> shift;
+                        sb_vals.push(variance.min(MAX_SSIM_TWICE_VAR_Q4) as u16);
+                    }
                 }
-            }
+            });
             let len = sb_vals.len();
             if len == 0 {
                 return None;

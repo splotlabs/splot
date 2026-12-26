@@ -502,28 +502,32 @@ pub(crate) fn scale_samples<T: ReconSample>(src: &[T], dst: &mut [T], gain: u32)
 }
 
 /// Sum and sum of squares of an 8x8 block.
-#[inline]
-pub(crate) fn moments8x8<T: ReconSample>(block: &[T], stride: usize) -> (u64, u64) {
-    super::encode_simd!(simd => {
-        let mut sum = i32x8::splat(simd, 0);
-        let mut squares = i32x8::splat(simd, 0);
-        for y in (0..8).step_by(2) {
-            let v = load8x2(simd, &block[y * stride..], stride).cast_signed();
-            sum += v.pairwise_widening_add();
-            squares += products(v, v);
-        }
-        (sum.reduce_sum() as u64, squares.reduce_sum() as u64)
-    })
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(crate) fn moments8x8<S: Simd, T: ReconSample>(
+    simd: S,
+    block: &[T],
+    stride: usize,
+) -> (u64, u64) {
+    let mut sum = i32x8::splat(simd, 0);
+    let mut squares = i32x8::splat(simd, 0);
+    for y in (0..8).step_by(2) {
+        let v = load8x2(simd, &block[y * stride..], stride).cast_signed();
+        sum += v.pairwise_widening_add();
+        squares += products(v, v);
+    }
+    (sum.reduce_sum() as u64, squares.reduce_sum() as u64)
 }
 
 /// Variances of the row and column sums, scaled by the squared line counts.
 /// Each sum of up to 64 ten-bit samples fits in a word and its square in a double word.
 pub(crate) fn line_variances<T: ReconSample>(
+    backend: SimdBackend,
     block: &[T],
     stride: usize,
     (w, h): (usize, usize),
 ) -> [u64; 2] {
-    super::encode_simd!(simd => {
+    super::encode_simd!(Some(backend), simd => {
         let lines = {
             #[inline(always)]
             |w: usize| {
@@ -568,6 +572,7 @@ pub(crate) fn line_variances<T: ReconSample>(
 
 /// Widen each palette row into the reusable sample buffer.
 pub(crate) fn luma_values<T: ReconSample>(
+    backend: SimdBackend,
     block: &[T],
     stride: usize,
     (w, h): (usize, usize),
@@ -575,7 +580,7 @@ pub(crate) fn luma_values<T: ReconSample>(
 ) {
     out.clear();
     out.reserve(w * h);
-    super::encode_simd!(simd => {
+    super::encode_simd!(Some(backend), simd => {
         let mut copy = {
             #[inline(always)]
             |width: usize| {
@@ -1661,6 +1666,7 @@ pub(crate) fn intra_costs8x8<S: Simd>(
 /// Costs in IntraMode order for a complete block with one DC value across all tiles.
 #[inline]
 pub(crate) fn intra_costs<T: ReconSample>(
+    backend: SimdBackend,
     src: (&[T], usize),
     above: &[T],
     left: &[T],
@@ -1689,7 +1695,7 @@ pub(crate) fn intra_costs<T: ReconSample>(
         }
         totals.map(|v| v / (64 / (N * N)) as u32)
     }
-    super::encode_simd!(simd => if above.len().min(left.len()) >= 8 {
+    super::encode_simd!(Some(backend), simd => if above.len().min(left.len()) >= 8 {
         accumulate::<_, _, 8>(simd, src, above, left, dc, fast)
     } else {
         accumulate::<_, _, 4>(simd, src, above, left, dc, fast)
