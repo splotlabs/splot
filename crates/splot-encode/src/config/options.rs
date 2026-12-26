@@ -381,7 +381,7 @@ config_options! {
     scene_cut, Setting, ValueShape::Boolean, "Start a key frame at each scene cut.",
         "When off, key frames start only every keyint frames and on request.";
     content_class, Setting, ValueShape::Choice(CONTENT_CLASSES), "Select the preset row for screen or natural content.",
-        "Auto decides from the source at each key frame and scene cut.";
+        "Auto decides from the source at each closed-loop key frame and each scene cut that may start one.";
     resize_denominator, Setting, ValueShape::Optional(&integer(
         *Config::RESIZE_DENOMINATORS.start() as u64, *Config::RESIZE_DENOMINATORS.end() as u64, "",
     )), "Encode each axis at eight divided by this value.", "Lossless coding requires the original size.";

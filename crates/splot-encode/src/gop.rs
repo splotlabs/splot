@@ -720,10 +720,10 @@ impl GopPlanner {
     /// frames of the higher layers may not take from the scene before.
     fn next_scene(&self, display_index: u64) -> u64 {
         let key = self.next_key();
-        let cut = self
-            .cut_from(display_index)
-            .filter(|_| self.max_tlayer_id == 0);
-        cut.map_or(key, |cut| cut.min(key))
+        if self.max_tlayer_id > 0 {
+            return key;
+        }
+        self.cut_from(display_index).map_or(key, |cut| cut.min(key))
     }
 
     /// Whether the next frame is a scene cut or a closed-loop key frame.

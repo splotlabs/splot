@@ -791,7 +791,6 @@ impl FirstPass {
     /// Returns a configuration error, or a coding error when the frame coder
     /// cannot be set up.
     pub fn new(config: &crate::Config) -> Result<Self> {
-        config.validate()?;
         Ok(Self {
             encoder: crate::Encoder::new(config.first_pass_config()?)?,
             bits: Vec::new(),

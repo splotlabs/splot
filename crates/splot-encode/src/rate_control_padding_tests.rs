@@ -123,13 +123,13 @@ fn streams_that_do_not_overflow_get_no_padding() {
     assert_eq!(stream.units, encode_config(&cbr(false, 1), panning).units);
 }
 
-/// Padding needs CBR, and the VBR first pass codes none.
+/// Padding needs CBR, and the first pass codes none.
 #[test]
 fn padding_without_cbr_is_refused() {
     let mut config = cbr(true, 1);
+    assert!(!config.first_pass_config().unwrap().cbr_padding);
     config.rate_control = RateControlMode::Vbr { bitrate_kbps: 60 };
     assert!(matches!(config.validate(), Err(Error::PaddingWithoutCbr)));
-    assert!(!config.first_pass_config().unwrap().cbr_padding);
     assert!(cbr(true, 1).validate().is_ok());
 }
 

@@ -280,8 +280,10 @@ impl TileLayout {
 /// The content that the preset row fits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ContentClass {
-    /// The encoder looks at the source and decides at each key frame and scene
-    /// cut. A scene with other content starts a sequence with a key frame.
+    /// The encoder looks at the source and decides at each closed-loop key frame
+    /// and, unless [`Config::min_keyint`] or [`Config::scene_cut`] holds back its
+    /// key frame, at each scene cut. A scene with other content starts a sequence
+    /// with a key frame.
     #[default]
     Auto,
     /// Screen content: text, user interfaces and other drawn pictures.
@@ -353,12 +355,12 @@ pub struct Config {
     /// where [`Self::content_class`] changes the row. The first frame of a scene
     /// that starts earlier is an intra-only frame, where no decoder can start;
     /// with temporal layers it is an inter frame.
-    /// Needs [`Self::scene_cut`]. [`SourceFrame::with_key_frame`] always starts
+    /// Needs [`Self::scene_cut`]. [`crate::SourceFrame::with_key_frame`] always starts
     /// a key frame.
     pub min_keyint: Option<NonZeroU32>,
     /// A scene cut starts a key frame. On by default. When off, there is a key
     /// frame every [`Self::keyint`] frames and at each
-    /// [`SourceFrame::with_key_frame`], and no other: a scene cut is like one that
+    /// [`crate::SourceFrame::with_key_frame`], and no other: a scene cut is like one that
     /// is too early for [`Self::min_keyint`].
     pub scene_cut: bool,
     /// The content that the preset row fits. The row never depends on the
@@ -1214,7 +1216,6 @@ impl Config {
             check_frame_setup(coded, &screen)?;
         }
         let base = self.preset.params();
-        let screen_base = Some(self.preset.screen_params());
         Ok(ResolvedConfig {
             coded_width: coded.width,
             coded_height: coded.height,
@@ -1222,13 +1223,14 @@ impl Config {
             screen: detects.then(|| ResolvedPreset {
                 params: screen,
                 base,
-                screen_base,
+                screen_base: Some(self.preset.screen_params()),
                 overrides: overrides.clone(),
             }),
             normal: ResolvedPreset {
                 params: normal,
                 base,
-                screen_base: screen_base.filter(|_| self.content_class == ContentClass::Screen),
+                screen_base: (self.content_class == ContentClass::Screen)
+                    .then(|| self.preset.screen_params()),
                 overrides,
             },
         })

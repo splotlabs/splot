@@ -1914,7 +1914,7 @@ fn row_setups(
         flies.then(|| (flight::threads(config), flight.background()))
     };
     let pool = crate::intra_frame::worker_pool(config, background)?;
-    let setup = |params: &PresetParams| {
+    let setup = |params: &PresetParams, is_screen| {
         let mut coder = IntraFrameCoder::from_preset(coded, params, pool.clone(), seq_header_id)?;
         coder.cancel = cancel.clone();
         coder.progress = progress.clone();
@@ -1929,18 +1929,14 @@ fn row_setups(
         )?;
         setup.settings.sections.shared = Arc::clone(&sections);
         setup.settings.flight.shared = Arc::clone(&flight);
+        setup.lookahead.is_screen = is_screen;
         Ok::<_, Error>(setup)
     };
-    let mut first = setup(normal)?;
-    if config.content_class == ContentClass::Screen {
-        first.lookahead.set_screen();
-    }
-    if config.content_class != ContentClass::Auto {
-        return Ok((first, None));
-    }
-    let mut other = setup(screen)?;
-    other.lookahead.set_screen();
-    Ok((first, Some(Box::new(other))))
+    let first = setup(normal, config.content_class == ContentClass::Screen)?;
+    let other = (config.content_class == ContentClass::Auto)
+        .then(|| setup(screen, true).map(Box::new))
+        .transpose()?;
+    Ok((first, other))
 }
 
 /// The coding-order planner of `config` with the preset `params`.
