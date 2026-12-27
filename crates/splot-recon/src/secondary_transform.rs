@@ -147,7 +147,8 @@ pub(crate) fn secondary_inverse_transform_prefix_with(
     params: &SecondaryInverseTransform,
 ) -> Result<usize> {
     let (scan, bound) = validated(params, dequant.len(), coded)?;
-    let mut coefs = raster_inputs(&dequant[..coded], &scan[..params.n]);
+    let mut coefs = [0i32; IST_8X8_HEIGHT];
+    gather_raster(&mut coefs[..params.n], &dequant[..coded], scan);
     splot_core::with_simd!(backend, simd => {
         let groups = coefs.as_chunks_mut::<8>().0;
         for chunk in groups.iter_mut().take(params.n.div_ceil(8)) {
@@ -216,12 +217,10 @@ pub fn secondary_inverse_transform_scan_with(
 }
 
 #[inline]
-fn raster_inputs(values: &[i32], scan: &[u16]) -> [i32; IST_8X8_HEIGHT] {
-    let mut coefs = [0; IST_8X8_HEIGHT];
-    for (slot, &pos) in coefs.iter_mut().zip(scan) {
+fn gather_raster(out: &mut [i32], values: &[i32], scan: &[u16]) {
+    for (slot, &pos) in out.iter_mut().zip(scan) {
         *slot = values.get(usize::from(pos)).copied().unwrap_or(0);
     }
-    coefs
 }
 
 #[inline]
@@ -236,8 +235,8 @@ fn dequant_ist_pow2<S: Simd>(
     for (k, chunk) in groups.iter_mut().take(n.div_ceil(8)).enumerate() {
         let first = if k == 0 { dc } else { ac };
         let q2 = u32x8::load_array(simd, [first, ac, ac, ac, ac, ac, ac, ac]);
-        let input = i32x8::load_array_ref(simd, chunk);
-        crate::dequant_process::dequant_lanes(simd, input, q2, shift, bound).store_array(chunk);
+        let input = i32x8::from_slice(simd, chunk);
+        crate::dequant_process::dequant_lanes(simd, input, q2, shift, bound).store_slice(chunk);
     }
 }
 
@@ -304,17 +303,16 @@ fn dequantized_inputs_with(
 ) -> Result<[i32; IST_8X8_HEIGHT]> {
     let (SecondaryQuant::Raster(values) | SecondaryQuant::Scan(values)) = quant;
     let (scan, bound) = validated(params, len, values.len())?;
-    let mut coefs = match quant {
-        SecondaryQuant::Raster(values) => raster_inputs(values, &scan[..params.n]),
+    let mut coefs = [0i32; IST_8X8_HEIGHT];
+    match quant {
+        SecondaryQuant::Raster(values) => gather_raster(&mut coefs[..params.n], values, scan),
         SecondaryQuant::Scan(values) => {
-            let mut coefs = [0; IST_8X8_HEIGHT];
             let dst = coefs[..params.n]
                 .get_mut(..values.len())
                 .ok_or(len_err(0, 0))?;
             dst.copy_from_slice(values); // splot-copy-ok: scan-ordered inputs go directly into the dequantization lanes.
-            coefs
         }
-    };
+    }
     let dq_denom = dq_denom.max(1);
     if !dq_denom.is_power_of_two() {
         return Err(crate::error::param_err("InvalidDequantDenominator"));
