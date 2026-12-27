@@ -687,9 +687,10 @@ impl RateController for Vbr {
             .clamp(target / 4, target.saturating_mul(2));
         let max = first.map_or(1, |info| max_qindex(info.bit_depth));
         let inter = first.is_some_and(|f| f.frame_type == FrameType::Inter);
-        let buffer_high = self.horizon == 1 && self.drift < -self.drift_limits.0 / 2;
+        let cbr = self.horizon == 1;
+        let buffer_high = cbr && self.drift < -self.drift_limits.0 / 2;
+        let credit = -self.drift.min(0);
         let min = if inter && !is_first && !buffer_high {
-            let credit = -self.drift.min(0);
             let extra = credit * i64::from(INTER_QINDEX_DROP) / self.drift_limits.0.max(1);
             self.base
                 .saturating_sub(INTER_QINDEX_DROP + extra as u16)
@@ -697,13 +698,26 @@ impl RateController for Vbr {
         } else {
             1
         };
-        self.base = first_fitting_qindex(min, max, |base| {
+        let startup = is_first
+            && !inter
+            && self.budgets.is_empty()
+            && frames >= VBR_HORIZON_FRAMES
+            && window[1..].iter().all(|f| f.frame_type == FrameType::Inter);
+        let budget = if startup {
+            let loan = (VBR_DEBT_FRAMES - VBR_HORIZON_FRAMES - frames).max(0);
+            budget.saturating_add(loan * self.frame_bits as i64)
+        } else {
+            budget
+        };
+        let desired = first_fitting_qindex(if cbr { 1 } else { min }, max, |base| {
             let debit = |left: u64, info: &FramePlanInfo| {
                 let qindex = with_offset(base, info.qindex_offset, info.bit_depth);
                 left.checked_sub(self.predict(info, qindex))
             };
             window.iter().try_fold(budget as u64, debit).is_some()
         });
+        let release = (min.saturating_sub(desired) / 4).min(INTER_QINDEX_DROP);
+        self.base = desired.max(min - release);
     }
 
     fn frame_qp(&mut self, info: &FramePlanInfo) -> u16 {

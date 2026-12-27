@@ -104,6 +104,40 @@ fn bitrate_plans_keep_the_same_relative_step_at_both_depths() {
 }
 
 #[test]
+fn short_cbr_stream_spends_credit_after_motion_slows() {
+    let mut cbr = Cbr::new(200, (1000, 500), (30, 1)).unwrap();
+    let bits = simulate(&mut cbr, 4, |i| FramePlanInfo {
+        complexity: if i < 4 { 50_000 } else { 30_000 },
+        ..plan(i, FrameType::Inter, 0)
+    });
+    let target = 16 * (200_000 / 30);
+    let actual = bits.iter().sum::<u64>();
+    assert!(actual.abs_diff(target) * 20 < target, "{bits:?}");
+}
+
+#[test]
+fn a_short_lookahead_does_not_starve_the_opening_key_frame() {
+    for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+        let q = |len| {
+            let mut frames = vec![FramePlanInfo {
+                bit_depth,
+                complexity: 400_000,
+                ..plan(0, FrameType::Key, -20)
+            }];
+            frames.extend((1..len).map(|i| FramePlanInfo {
+                bit_depth,
+                ..plan(i, FrameType::Inter, 0)
+            }));
+            let mut vbr = Vbr::new(60, (30, 1)).unwrap();
+            vbr.plan_window(&frames);
+            vbr.frame_qp(&frames[0])
+        };
+        assert!(q(8) < q(24));
+        assert!(q(1) > q(8));
+    }
+}
+
+#[test]
 fn inter_windows_limit_refinement_as_credit_grows() {
     let mut vbr = Vbr::new(60, (30, 1)).unwrap();
     let first = plan(0, FrameType::Key, 0);
