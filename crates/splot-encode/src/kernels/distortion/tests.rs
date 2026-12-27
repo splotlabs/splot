@@ -483,3 +483,19 @@ fn source_lines_and_palette_rows_match_visible_samples() {
     check::<u8>(255);
     check::<u16>(1023);
 }
+
+#[test]
+fn left_border_ends_on_the_last_available_sample() {
+    let plane: Vec<u16> = (0..4096).map(|i| i % 1024).collect();
+    for n in 4..=129 {
+        let samples = &plane[..=(n - 1) * 21];
+        let mut column = vec![0; n];
+        super::read_column(samples, 21, &mut column);
+        assert!(
+            column
+                .iter()
+                .copied()
+                .eq(samples.iter().step_by(21).copied())
+        );
+    }
+}

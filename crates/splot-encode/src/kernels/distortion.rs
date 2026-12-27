@@ -19,6 +19,7 @@ use splot_core::simd::SimdBackend;
 use splot_recon::ReconSample;
 
 mod source;
+pub(crate) use source::{read_column, source_intra};
 
 use super::motion::load8;
 use super::{BlockDims, fresh_lanes, load_last_i32x8, load_last16};

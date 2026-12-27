@@ -5,9 +5,9 @@
 
 use splot_recon::ReconSample;
 
-use super::{NO_SOURCE, OUTSIDE, Result, Samples, Strided, TileSamples, dims, front, rule};
+use super::{NO_SOURCE, OUTSIDE, Result, Samples, Strided, TileSamples, dims, rule};
 use crate::frame::by_depth;
-use crate::kernels::{intra_costs, kernels, moments8x8};
+use crate::kernels::{kernels, moments8x8, source_intra};
 use crate::motion_search::{MotionSearch, WholeVector};
 use crate::padded_source::PaddedSource;
 
@@ -90,23 +90,12 @@ impl<T: ReconSample> TileSamples<T> {
 
     /// [`Samples::open_loop_residual`] without a vector.
     fn source_residual(&mut self, rect: LumaRect, out: &mut [i32]) -> Result<bool> {
-        let (source, source_stride) = luma(self.source.as_deref(), rect)?;
-        let (_, _, w, h) = rect;
+        luma(self.source.as_deref(), rect)?;
+        let (x, y, w, h) = rect;
         let size = dims((w, h))?;
         let (plane, stride, ..) = self.source.as_deref().ok_or(NO_SOURCE)?.luma();
-        let mid_sample = 1 << (self.workspace.info().bit_depth().bits() - 1);
-        let prediction = front(&mut self.trial, w * h);
-        let sad = predict_from_source(self.backend, (plane, stride, mid_sample), rect, prediction)?;
-        if sad > 0 {
-            kernels().residual(
-                Some(self.backend),
-                (source, source_stride),
-                (prediction, w),
-                size,
-                out,
-            );
-        }
-        Ok(sad > 0)
+        let mid = 1 << (self.workspace.info().bit_depth().bits() - 1);
+        Ok(source_intra(self.backend, (plane, stride, mid), (x, y), size, out) > 0)
     }
 }
 
@@ -121,55 +110,6 @@ pub(super) fn luma<T: ReconSample>(
         return Err(OUTSIDE);
     }
     Ok((&luma[y * stride + x..], stride))
-}
-
-/// Writes the best of the DC, vertical, and horizontal predictions of
-/// `(x, y, w, h)` from the source samples around it to `out`, in rows of `w`
-/// samples, and returns its SAD.
-fn predict_from_source<T: ReconSample>(
-    backend: splot_core::simd::SimdBackend,
-    (luma, stride, mid_sample): (&[T], usize, u16),
-    (x, y, w, h): LumaRect,
-    out: &mut [T],
-) -> Result<u32> {
-    let at = y * stride + x;
-    let (mut above, mut left) = ([T::default(); 64], [T::default(); 64]);
-    let (above, left) = (&mut above[..w], &mut left[..h]);
-    if y > 0 {
-        above.copy_from_slice(&luma[at - stride..][..w]);
-    }
-    if x > 0 {
-        for (sample, row) in left.iter_mut().zip(luma[at - 1..].chunks(stride)) {
-            *sample = row[0];
-        }
-    }
-    let count = (if y > 0 { w } else { 0 } + if x > 0 { h } else { 0 }) as u32;
-    let sum = |edge: &[T]| -> u32 { edge.iter().map(|s| u32::from(s.to_u16())).sum() };
-    let dc = (sum(above) + sum(left) + count / 2)
-        .checked_div(count)
-        .map_or(mid_sample, |dc| dc as u16);
-    let [flat, vertical, horizontal] =
-        intra_costs(backend, (&luma[at..], stride), above, left, dc, true);
-    let dc = T::try_from_u16(dc).map_err(rule("source prediction"))?;
-    let mut best = flat;
-    let from_above = y > 0 && vertical < best;
-    if from_above {
-        best = vertical;
-    }
-    let from_left = x > 0 && horizontal < best;
-    if from_left {
-        best = horizontal;
-    }
-    for (row, &sample) in out.chunks_exact_mut(w).zip(&*left) {
-        if from_left {
-            row.fill(sample);
-        } else if from_above {
-            row.copy_from_slice(above);
-        } else {
-            row.fill(dc);
-        }
-    }
-    Ok(best)
 }
 
 #[cfg(test)]
@@ -224,6 +164,11 @@ mod tests {
             let mut tile = Samples::with_luma(&plane, 64, bit_depth);
             for (x, y, w, h) in [
                 (0, 0, 16, 16),
+                (0, 0, 64, 64),
+                (3, 5, 4, 4),
+                (7, 9, 8, 4),
+                (0, 1, 64, 4),
+                (1, 0, 4, 64),
                 (0, 8, 4, 16),
                 (16, 0, 32, 8),
                 (32, 32, 32, 32),
@@ -259,11 +204,12 @@ mod tests {
             }
         }
         let mut flat = Samples::with_luma(&[90; 64 * 64], 64, bit_depth);
-        let mut out = [0; 128];
+        let mut out = [123; 128];
         assert!(
             !flat
                 .open_loop_residual((8, 16, 16, 8), None, &mut out)
                 .unwrap()
         );
+        assert_eq!(out, [123; 128]);
     }
 }
