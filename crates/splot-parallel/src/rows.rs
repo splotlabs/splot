@@ -13,6 +13,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use parking_lot::Mutex;
 
@@ -162,7 +163,7 @@ impl<W: FrameWork + Clone> Core<W> {
             handoff: Line(Mutex::new(VecDeque::with_capacity(workers.max(4)))),
             handoff_len: Line(AtomicUsize::new(0)),
             parked_lists: (0..workers).map(|_| Line(Mutex::new((0, None)))).collect(),
-            idle: IdleWake::new(workers),
+            idle: IdleWake::new(workers, Duration::ZERO),
             driver: WaitSignal::default(),
             #[cfg(test)]
             transit_hold: Mutex::new(()),

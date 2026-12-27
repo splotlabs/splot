@@ -83,6 +83,7 @@ impl EncoderInterTile {
             bit_depth,
             tip_ref_pair: None,
             tip_records: Vec::new(),
+            before_superblock: (0, 0, 0),
             tip_trial_records: Vec::new(),
             tip_scratch: tip::TipReconstructScratch::default(),
             refined: mc::RefinedUnits::default(),

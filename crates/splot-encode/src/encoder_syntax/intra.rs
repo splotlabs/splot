@@ -642,6 +642,7 @@ impl IntraTileSyntax {
     ) -> Result<Vec<TransformBlock>> {
         let modes = part_modes(leaf, modes)?;
         self.clear_inter_plan();
+        self.plan_stamps(leaf);
         self.sync_chroma_segment(leaf);
         self.plan_cctx(leaf);
         self.fsc_leaf = modes.fsc;

@@ -13,7 +13,7 @@ use crate::rd::Lambda;
 use crate::tile_writer::TileWriterError;
 
 /// The quantization state of the fast path (`fast_md >= 2`).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct FastZeroCache {
     enabled: bool,
     screen: bool,
