@@ -986,12 +986,12 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                     let u_eob = if u_decision.levels.is_empty() {
                         0
                     } else {
-                        coeffs::eob(&tx, &u_decision.levels)?
+                        coeffs::eob(self.syntax.samples.backend(), &tx, &u_decision.levels)?
                     };
                     let v_eob = if v_decision.levels.is_empty() {
                         0
                     } else {
-                        coeffs::eob(&v, &v_decision.levels)?
+                        coeffs::eob(self.syntax.samples.backend(), &v, &v_decision.levels)?
                     };
                     block_eobs[index] = u_eob;
                     block_eobs[v_index] = v_eob;
@@ -1326,9 +1326,10 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             ..*u
         };
         if coded.cctx != 0
-            && !self
-                .syntax
-                .cctx_coded(&coded, coeffs::eob(&coded, &u_decision.levels)?)
+            && !self.syntax.cctx_coded(
+                &coded,
+                coeffs::eob(self.syntax.samples.backend(), &coded, &u_decision.levels)?,
+            )
         {
             for (tx, d) in [u, v].into_iter().zip(&mut decisions) {
                 (d.tx_type, d.ist, d.cctx) = code_as_into(self.syntax, coder, tx, &mut d.levels)?;
@@ -1349,7 +1350,12 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             return Ok((
                 tx_type,
                 ist,
-                coeffs::known_eob(tx, out, coder.take_last_eob())?,
+                coeffs::known_eob(
+                    self.syntax.samples.backend(),
+                    tx,
+                    out,
+                    coder.take_last_eob(),
+                )?,
             ));
         }
         let tx_types = if coder.prefers_dct_only()
@@ -1372,14 +1378,24 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
             ist,
             ..*tx
         };
-        let mut eob = coeffs::known_eob(&coded, out, coder.take_last_eob())?;
+        let mut eob = coeffs::known_eob(
+            self.syntax.samples.backend(),
+            &coded,
+            out,
+            coder.take_last_eob(),
+        )?;
         if coded.ist != Ist::OFF && !self.syntax.ist_coded(&coded, eob)? {
             let tx = TransformBlock {
                 ist: Ist::OFF,
                 ..coded
             };
             (tx_type, ist, _) = code_as_into(self.syntax, coder, &tx, out)?;
-            eob = coeffs::known_eob(&tx, out, coder.take_last_eob())?;
+            eob = coeffs::known_eob(
+                self.syntax.samples.backend(),
+                &tx,
+                out,
+                coder.take_last_eob(),
+            )?;
         }
         if out.is_empty() {
             return Ok((tx.tx_type, ist, 0));
@@ -1400,7 +1416,12 @@ impl<'a, S: SymbolSink> Walk<'a, S> {
                     ..*tx
                 };
                 (tx_type, ist, _) = code_as_into(self.syntax, coder, &tx, out)?;
-                eob = coeffs::known_eob(&tx, out, coder.take_last_eob())?;
+                eob = coeffs::known_eob(
+                    self.syntax.samples.backend(),
+                    &tx,
+                    out,
+                    coder.take_last_eob(),
+                )?;
             }
             _ => {}
         }

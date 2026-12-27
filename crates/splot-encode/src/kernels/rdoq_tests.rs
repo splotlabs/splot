@@ -43,11 +43,19 @@ fn raster_maximum_matches_each_scan_position() {
                 let levels = &mut samples[1..];
                 let end =
                     |v: &[i32], count| super::eob::end(backend, &block, scan, v, count).unwrap();
+                let unknown = |v: &[i32]| {
+                    super::scan_end(backend, (width, height), tx_type, scan, v).unwrap()
+                };
                 assert_eq!(end(levels, 0), 0);
+                assert_eq!(unknown(levels), 0);
+                assert_eq!(unknown(&[]), 0);
                 for (rank, &pos) in scan.iter().enumerate() {
                     let i = usize::from(pos);
                     levels[i] = if rank % 2 == 0 { i32::MIN } else { i32::MAX };
                     assert_eq!(end(levels, 1), rank + 1);
+                    assert_eq!(unknown(levels), rank + 1);
+                    assert_eq!(unknown(&levels[..=i]), rank + 1);
+                    assert_eq!(unknown(&levels[..i]), 0);
                     if rank != 0 {
                         levels[0] = -1;
                         assert_eq!(end(levels, 2), rank + 1);
@@ -58,7 +66,10 @@ fn raster_maximum_matches_each_scan_position() {
                 for (i, &pos) in scan.iter().enumerate().step_by(2) {
                     levels[usize::from(pos)] = 1;
                     assert_eq!(end(levels, i / 2 + 1), i + 1);
+                    assert_eq!(unknown(levels), i + 1);
                 }
+                samples.push(i32::MIN);
+                assert_eq!(unknown(&samples[1..]), scan.len() - 1);
             }
         }
     }
