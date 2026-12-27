@@ -1154,6 +1154,23 @@ impl IntraTileSyntax {
         SavedTileCdfs(self.cdfs.clone())
     }
 
+    /// Sets whether CDF row mutations are recorded in the rollback journal and
+    /// returns the previous setting.
+    #[inline]
+    pub(crate) fn set_cdf_journal_recording(&mut self, recording: bool) -> bool {
+        self.journal.record(recording)
+    }
+
+    /// Runs `f` with the rollback journal paused for read-only / frozen rate
+    /// pricing that never mutates CDF rows.
+    #[inline]
+    pub(crate) fn without_cdf_journal<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let recording = self.journal.record(false);
+        let result = f(self);
+        self.journal.record(recording);
+        result
+    }
+
     /// Resets per-row syntax state while retaining large tile workspace and scratch buffers.
     pub(crate) fn reset_for_row(&mut self, initial_cdfs: Option<&SavedTileCdfs>) -> Result<()> {
         let (rows, cols) = self.tile.clone();
