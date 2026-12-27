@@ -149,8 +149,9 @@ fn inter_ist_and_ddt_streams_decode_to_the_encoder_recon() {
 }
 
 /// Trials of all three inter IST kernels change the stream against the trial of
-/// the first one and choose another kernel; the streams decode to the encoder recon at both
-/// bit depths with the same bytes on 1 and 2 threads.
+/// the first one and choose another kernel; the tool row has no intra kernels.
+/// The streams decode to the encoder recon at both bit depths with the same
+/// bytes on 1 and 2 threads.
 #[test]
 fn inter_ist_trials_streams_decode_to_the_encoder_recon_on_any_thread_count() {
     let mut differs = false;
