@@ -362,7 +362,7 @@ impl<T: ReconSample> SearchPlanes<T> {
             let cache = cache.as_ref().filter(|_| !r.scaled)?;
             cache.source_hashes.get().cloned()
         });
-        InterHashIndex::build(&*self.source.full, tables, search_4x4, fast)
+        InterHashIndex::build(self.backend, &*self.source.full, tables, search_4x4, fast)
     }
 
     /// [`InterHashIndex::search`] of `block` in list reference `ref_frame`.

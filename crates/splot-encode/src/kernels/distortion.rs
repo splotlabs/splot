@@ -729,9 +729,13 @@ pub(crate) fn copy_moments<T: ReconSample>(
 }
 
 /// Each lane sums at most 2,048 differences capped at 16 before widening.
-pub(crate) fn luma_contrast<T: ReconSample>(luma: &[T], width: usize) -> (u64, u64) {
+pub(crate) fn luma_contrast<T: ReconSample>(
+    backend: Option<SimdBackend>,
+    luma: &[T],
+    width: usize,
+) -> (u64, u64) {
     let least = (luma.len() / 256) as u64;
-    let total = super::encode_simd!(simd => {
+    let total = super::encode_simd!(backend,simd => {
         let mut total = u64x4::splat(simd, 0);
         let mut add = {
             #[inline(always)]

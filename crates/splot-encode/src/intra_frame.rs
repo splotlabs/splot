@@ -1289,7 +1289,7 @@ impl IntraFrameCoder {
             bru_params.zip(bru_tile_active.as_deref()),
         )?;
         let source_hashes = (self.hashes_sources && plan.refresh_frame_flags != 0)
-            .then(|| SourceHashTables::new(source, preset))
+            .then(|| SourceHashTables::new(state.references.backend, source, preset))
             .flatten()
             .map(Arc::new);
         let layers = (plan.mlayer, plan.tlayer);
