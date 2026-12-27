@@ -239,27 +239,43 @@ fn filtered_streams_decode_to_the_encoder_recon_on_any_thread_count() {
 }
 
 /// The statistics compare the recon with the input frame, also where the
-/// encoder coded a filtered source.
+/// encoder coded a filtered source or the coded planes are larger. XPSNR has the
+/// history of the display order.
 #[test]
 fn stats_compare_filtered_frames_with_the_input() {
-    let config = config(200, 136, BitDepth::Eight, 9, 160);
+    let config = config(197, 135, BitDepth::Eight, 9, 160);
+    let sizes = [197 * 135, 99 * 68, 99 * 68];
     let stream = tf_stream(config.clone(), &[ON[0], ("mini_gop_size", "2")], 1);
     assert_eq!(stream.filtered, [0, 2, 4, 6, 8]);
     assert_eq!(stream.stats.len(), 9);
+    let mut xpsnr = [[0.0; 3]; 9];
     for stats in stream.stats {
+        xpsnr[stats.display_index as usize] = [stats.xpsnr_y, stats.xpsnr_u, stats.xpsnr_v];
         let input = noisy_frame(&config, stats.display_index as u32);
-        let mut recon = &stream.recon[stats.display_index as usize * (200 * 136 * 3 / 2)..];
+        let mut recon = &stream.recon[stats.display_index as usize * sizes.iter().sum::<usize>()..];
         let psnr = [stats.psnr_y, stats.psnr_u, stats.psnr_v];
         for (plane, psnr) in input.samples().iter().zip(psnr) {
             let coded = recon.split_off(..plane.len()).unwrap();
-            let error = plane
+            let error: u64 = plane
                 .iter()
                 .zip(coded)
                 .map(|(&a, &b)| u64::from(a.abs_diff(b.into())).pow(2))
                 .sum();
-            let expected = crate::stats::psnr(error, plane.len(), BitDepth::Eight);
+            let expected = crate::xpsnr::psnr(error as f64, plane.len(), BitDepth::Eight);
             assert_eq!(psnr.to_bits(), expected.to_bits(), "{stats:?}");
         }
+    }
+    let mut evaluator = crate::xpsnr::Evaluator::new(config.frame_rate);
+    let mut recon = stream.recon.as_slice();
+    for (index, xpsnr) in xpsnr.into_iter().enumerate() {
+        let planes = sizes.map(|samples| {
+            let plane = recon.split_off(..samples).unwrap();
+            plane.iter().map(|&v| v.into()).collect()
+        });
+        let decoded = SourceFrame::new(&config, 0, planes).unwrap();
+        let input = noisy_frame(&config, index as u32);
+        let expected = evaluator.frame(input, &decoded).unwrap();
+        assert_eq!(xpsnr, expected.xpsnr, "frame {index}");
     }
 }
 
