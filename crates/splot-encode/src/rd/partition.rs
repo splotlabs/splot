@@ -334,20 +334,14 @@ impl Levels {
 
     /// The levels of the leaves of `mask`; a flat square is a floor with `floor`.
     pub(crate) fn of_mask(
-        mask: FastSplitMask,
+        mask: &FastSplitMask,
         rect: (usize, usize, usize),
         window: u8,
         floor: bool,
     ) -> Self {
         let mut levels = Self::new(rect, window, floor);
-        let (left, top, side) = rect;
-        let quarter = side.min(64);
-        for y in (top..top + side).step_by(quarter) {
-            for x in (left..left + side).step_by(quarter) {
-                levels.fill_mask(&mask, (x, y, quarter));
-            }
-        }
-        levels.cuts = Some(mask);
+        levels.fill_mask(mask, rect);
+        levels.cuts = Some(*mask);
         levels
     }
 

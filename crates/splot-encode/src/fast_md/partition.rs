@@ -63,55 +63,71 @@ impl FastLevels {
     }
 }
 
-/// How the squares of a superblock split, one bit each.
+/// How one square of a superblock splits. A new one is all zeros, which makes a
+/// new mask cheap.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Square {
+    split: bool,
+    /// Whether the halves are columns.
+    columns: bool,
+    /// Whether the first and the second half stay whole.
+    whole: [bool; 2],
+    /// Whether the square costs too little for a split.
+    flat: bool,
+}
+
+/// How the squares of a superblock split, from 256 to 16 samples.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FastSplitMask {
     left: usize,
     top: usize,
-    splits: u128,
-    /// The squares that split into columns when one of their halves stays whole.
-    columns: u128,
-    /// The squares whose first and whose second half stays whole.
-    halves: [u128; 2],
-    /// The squares that cost too little for a split.
-    flat: u128,
+    squares: [Square; 341],
 }
 
 impl FastSplitMask {
-    /// The mask of the superblock at `(left, top)` without a split.
+    /// No splits in the superblock at `(left, top)`.
     pub(crate) fn new(left: usize, top: usize) -> Self {
         Self {
             left,
             top,
-            splits: 0,
-            columns: 0,
-            halves: [0; 2],
-            flat: 0,
+            squares: [Square::default(); 341],
         }
     }
 
-    /// The bit of the square `(x, y, side)`; `None` for one that cannot split.
+    /// The place of the square `(x, y, side)`; `None` for one that cannot split.
     #[inline]
-    fn bit(&self, (x, y, side): (usize, usize, usize)) -> Option<u128> {
+    fn place(&self, (x, y, side): (usize, usize, usize)) -> Option<usize> {
         let (dx, dy) = (x.checked_sub(self.left)?, y.checked_sub(self.top)?);
-        let base = match side {
-            128 => 0,
-            64 => 1,
-            32 => 5,
-            16 => 21,
+        let (first, log2) = match side {
+            256 => (0, 8),
+            128 => (1, 7),
+            64 => (5, 6),
+            32 => (21, 5),
+            16 => (85, 4),
             _ => return None,
         };
-        let index = base + dy / side * (128 / side) + dx / side;
-        1u128.checked_shl(index as u32)
+        (dx.max(dy) < 256).then(|| first + (dy >> log2 << (8 - log2)) + (dx >> log2))
+    }
+
+    #[inline]
+    fn square(&self, square: (usize, usize, usize)) -> Option<&Square> {
+        self.squares.get(self.place(square)?)
+    }
+
+    fn square_mut(&mut self, square: (usize, usize, usize)) -> Option<&mut Square> {
+        let place = self.place(square)?;
+        self.squares.get_mut(place)
     }
 
     #[inline]
     pub(crate) fn set_split(&mut self, square: (usize, usize, usize)) {
-        self.splits |= self.bit(square).unwrap_or(0);
+        self.set_halves(square, Partition::Split, [false; 2]);
     }
 
     pub(crate) fn set_flat(&mut self, square: (usize, usize, usize)) {
-        self.flat |= self.bit(square).unwrap_or(0);
+        if let Some(square) = self.square_mut(square) {
+            square.flat = true;
+        }
     }
 
     /// Cuts a square in two by `cut`, `HORZ` or `VERT`: a half is one leaf where
@@ -122,32 +138,27 @@ impl FastSplitMask {
         cut: Partition,
         whole: [bool; 2],
     ) {
-        let bit = self.bit(square).unwrap_or(0);
-        self.splits |= bit;
-        if cut == Partition::Vert {
-            self.columns |= bit;
-        }
-        for (halves, whole) in self.halves.iter_mut().zip(whole) {
-            *halves |= if whole { bit } else { 0 };
+        if let Some(square) = self.square_mut(square) {
+            square.split = true;
+            square.columns = cut == Partition::Vert;
+            square.whole = whole;
         }
     }
 
     /// The split of a square; `None` for one that stays whole.
     #[inline]
     pub(crate) fn split(&self, square: (usize, usize, usize)) -> Option<Partition> {
-        let bit = self.bit(square).filter(|bit| self.splits & bit != 0)?;
-        Some(if (self.halves[0] | self.halves[1]) & bit == 0 {
-            Partition::Split
-        } else if self.columns & bit == 0 {
-            Partition::Horz
-        } else {
-            Partition::Vert
+        let square = self.square(square).filter(|square| square.split)?;
+        Some(match (square.whole, square.columns) {
+            ([false, false], _) => Partition::Split,
+            (_, true) => Partition::Vert,
+            (_, false) => Partition::Horz,
         })
     }
 
     /// Whether a square costs too little for a split.
     pub(crate) fn is_flat(&self, square: (usize, usize, usize)) -> bool {
-        self.bit(square).is_some_and(|bit| self.flat & bit != 0)
+        self.square(square).is_some_and(|square| square.flat)
     }
 
     /// Whether the block at `(x, y)` of luma log2 size `(w, h)` is a half that
@@ -157,15 +168,15 @@ impl FastSplitMask {
         let corner = (x & !(side - 1), y & !(side - 1));
         let second = usize::from((x, y) != corner);
         w.abs_diff(h) == 1
-            && self.bit((corner.0, corner.1, side)).is_some_and(|bit| {
-                self.halves[second] & bit != 0 && (self.columns & bit != 0) == (h > w)
-            })
+            && self
+                .square((corner.0, corner.1, side))
+                .is_some_and(|square| square.whole[second] && square.columns == (h > w))
     }
 }
 
 /// The levels that guide the partition search of the superblock `rect`: those of
-/// the transforms of [`FirstPass`] for lossy camera content in superblocks of at
-/// most 128x128, and those of [`select_first_pass_levels`] elsewhere. Frames
+/// the transforms of [`FirstPass`] for lossy camera content, and those of
+/// [`select_first_pass_levels`] elsewhere. Frames
 /// without lookahead motion have levels only with `fast_partition` above 0.
 pub(super) fn guide_levels(
     first_pass: &mut Option<FirstPass>,
@@ -178,7 +189,7 @@ pub(super) fn guide_levels(
 ) -> core::result::Result<Option<Levels>, TileWriterError> {
     let window = effective_pd_window(preset, context);
     if window != u8::MAX
-        && let Some(rect) = rect.filter(|&(_, _, side)| side <= 128)
+        && let Some(rect) = rect
         && FirstPass::serves(preset, coder.lossless)
         && (motion.is_some() || preset.fast_partition.at(context) > 0)
     {
@@ -186,7 +197,7 @@ pub(super) fn guide_levels(
             .get_or_insert_with(|| FirstPass::new(coder.bit_depth))
             .split_mask(syntax, lambda, motion, rect, (preset, context))?;
         let floor = preset.hme_depth_floor.at(context) > 0;
-        return Ok(Some(Levels::of_mask(mask, rect, window, floor)));
+        return Ok(Some(Levels::of_mask(&mask, rect, window, floor)));
     }
     Ok(select_first_pass_levels(
         motion.map(|_| open_loop),
@@ -224,6 +235,8 @@ pub(super) fn select_fast_levels(
     Ok(levels.map_or(FastLevels::None, FastLevels::Full))
 }
 
+/// The mask from the open-loop SADs of a superblock of at most 128x128 samples:
+/// they end at 64x64, so a larger square splits when one of those does.
 fn fast_first_pass_levels(
     fields: &[Option<Arc<FrameMotion>>],
     (left, top, side): (usize, usize, usize),
@@ -310,4 +323,33 @@ fn fast_first_pass_square(
         return Some((leaf, sad, floored));
     }
     Some((leaf, sad, s <= min_side || s == 8))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_square_of_a_superblock_has_its_own_split() {
+        let squares: Vec<_> = [256, 128, 64, 32, 16]
+            .into_iter()
+            .flat_map(|s| {
+                (0..(256 / s) * (256 / s)).map(move |i| (256 + i * s % 256, i * s / 256 * s, s))
+            })
+            .collect();
+        assert_eq!(squares.len(), 341);
+        for &square in &squares {
+            let mut mask = FastSplitMask::new(256, 0);
+            mask.set_halves(square, Partition::Vert, [false, true]);
+            mask.set_flat(square);
+            for &(x, y, s) in &squares {
+                let own = (x, y, s) == square;
+                let log2 = s.ilog2();
+                assert_eq!(mask.split((x, y, s)), own.then_some(Partition::Vert));
+                assert_eq!(mask.is_flat((x, y, s)), own);
+                assert_eq!(mask.keeps_half((x + s / 2, y), (log2 - 1, log2)), own);
+                assert!(!mask.keeps_half((x, y), (log2 - 1, log2)));
+            }
+        }
+    }
 }

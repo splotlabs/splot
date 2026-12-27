@@ -480,8 +480,8 @@ pub struct PresetParams {
     /// Two-pass partition decision: a superblock takes levels from a first pass,
     /// and searches a block only within this many binary partition levels of
     /// them; `255` searches every partition. With `fast_md` above 0 the first
-    /// pass of lossy camera content codes one transform per block; elsewhere it
-    /// reads the open-loop motion alone. A frame without lookahead motion has
+    /// pass of lossy camera content codes blocks with one transform, or one for
+    /// each 64x64 part; elsewhere it reads the open-loop motion alone. A frame without lookahead motion has
     /// levels only with `fast_partition` above 0. At p7, frames of at
     /// most 480p search 1 level on mid frames, with `mds0_budgets` 2,1,1 on
     /// inter frames and `leaf_reuse` 2 on leaf frames; larger frames lose
