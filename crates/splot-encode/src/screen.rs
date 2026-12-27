@@ -33,19 +33,54 @@ struct HashEntry {
 
 struct DenseHashes {
     hashes: Vec<u32>,
+    /// One bit per column, rounded up to words at each row.
+    nonuniform: Vec<u16>,
     cols: usize,
     rows: usize,
 }
 
 impl DenseHashes {
     fn get(&self, x: usize, y: usize) -> Option<u32> {
-        (x < self.cols && y < self.rows).then(|| self.hashes[y * self.cols + x])
+        (x < self.cols
+            && y < self.rows
+            && self.nonuniform[y * self.cols.div_ceil(16) + x / 16] & (1 << (x % 16)) != 0)
+            .then(|| self.hashes[y * self.cols + x])
+    }
+
+    /// Keep raster order even when a bucket needs thinning.
+    #[expect(
+        clippy::inline_always,
+        reason = "keep bucket operations inside the mask traversal"
+    )]
+    #[inline(always)]
+    fn visit(&self, mut visit: impl FnMut(usize, usize, u32)) {
+        let words = self.cols.div_ceil(16);
+        for (y, (row, masks)) in self
+            .hashes
+            .chunks(self.cols.max(1))
+            .zip(self.nonuniform.chunks(words.max(1)))
+            .enumerate()
+        {
+            for (i, (bucket, &mask)) in row.chunks(16).zip(masks).enumerate() {
+                let mut bits = mask;
+                if bits == u16::MAX {
+                    for (offset, &h) in bucket.iter().enumerate() {
+                        visit(i * 16 + offset, y, h);
+                    }
+                    continue;
+                }
+                while bits != 0 {
+                    let offset = bits.trailing_zeros() as usize;
+                    visit(i * 16 + offset, y, bucket[offset]);
+                    bits &= bits - 1;
+                }
+            }
+        }
     }
 }
 
 struct BlockHashTable {
     side: usize,
-    uniform_factor: u32,
     offsets: Vec<u32>,
     entries: Vec<HashEntry>,
 }
@@ -79,7 +114,10 @@ fn hash_bucket(hash: u32) -> usize {
     ((hash.wrapping_mul(0x9E37_79B9) >> 18) as usize) & HASH_BUCKET_MASK
 }
 
-fn compute_hashes<T: ReconSample>(
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn compute_hashes<S: fearless_simd::Simd, T: ReconSample>(
+    simd: S,
     plane: PlaneSlice<'_, T>,
     side: usize,
     y_step: usize,
@@ -93,34 +131,54 @@ fn compute_hashes<T: ReconSample>(
     if cols == 0 || rows == 0 {
         return DenseHashes {
             hashes: Vec::new(),
+            nonuniform: Vec::new(),
             cols: 0,
             rows: 0,
         };
     }
     let mut hashes = vec![0u32; cols * rows];
+    let words = cols.div_ceil(16);
+    let mut nonuniform = vec![0u16; words * rows];
+    let factor = if side == 8 {
+        UNIFORM_8X8
+    } else {
+        uniform_factor_4x4()
+    };
     let mut ring = vec![0u32; cols * side];
     for y in 0..plane.height() {
         let slot = (y % side) * cols;
         row_fn(plane.row(y), &mut ring[slot..slot + cols]);
         if y + 1 >= side {
             let top = y + 1 - side;
-            if y_step > 1 && !top.is_multiple_of(y_step) {
-                continue;
+            let row = &mut hashes[top * cols..][..cols];
+            if top.is_multiple_of(y_step) {
+                let mut ptrs: [&[u32]; 8] = [&[]; 8];
+                for (j, ptr) in ptrs[..side].iter_mut().enumerate() {
+                    let s = ((top + j) % side) * cols;
+                    *ptr = &ring[s..s + cols];
+                }
+                col_fn(&ptrs[..side], row);
             }
-            let mut ptrs: [&[u32]; 8] = [&[]; 8];
-            for (j, ptr) in ptrs[..side].iter_mut().enumerate() {
-                let s = ((top + j) % side) * cols;
-                *ptr = &ring[s..s + cols];
-            }
-            col_fn(&ptrs[..side], &mut hashes[top * cols..][..cols]);
+            crate::kernels::hash::mark_nonuniform(
+                simd,
+                plane.row(top),
+                row,
+                factor,
+                &mut nonuniform[top * words..][..words],
+            );
         }
     }
-    DenseHashes { hashes, cols, rows }
+    DenseHashes {
+        hashes,
+        nonuniform,
+        cols,
+        rows,
+    }
 }
 
 fn hashes_8x8<T: ReconSample>(plane: PlaneSlice<'_, T>, y_step: usize) -> DenseHashes {
     crate::kernels::encode_simd!(simd => compute_hashes(
-        plane,
+        simd, plane,
         8,
         y_step,
         |row, out| hash_row_8(simd, row, out),
@@ -130,7 +188,7 @@ fn hashes_8x8<T: ReconSample>(plane: PlaneSlice<'_, T>, y_step: usize) -> DenseH
 
 fn hashes_4x4<T: ReconSample>(plane: PlaneSlice<'_, T>) -> DenseHashes {
     crate::kernels::encode_simd!(simd => compute_hashes(
-        plane, 4, 1,
+        simd, plane, 4, 1,
         |row, out| hash_row_4(simd, row, out),
         |rows, out| hash_col_4(simd, core::array::from_fn(|i| rows[i]), out),
     ))
@@ -160,58 +218,44 @@ impl SourceHashTables {
         build_4x4: bool,
     ) -> Option<Self> {
         hashable(plane).then(|| {
-            let scratch = &mut HashBuildScratch::new();
-            let mut table = |hashes: &DenseHashes, side, uniform_factor| {
-                BlockHashTable::build(plane, hashes, side, uniform_factor, scratch)
-            };
+            let mut buckets = vec![Bucket::default(); HASH_BUCKETS];
+            let mut table =
+                |hashes: &DenseHashes, side| BlockHashTable::build(hashes, side, &mut buckets);
             Self {
-                hash8: table(&hashes_8x8(plane, 1), 8, UNIFORM_8X8),
-                hash4: build_4x4.then(|| table(&hashes_4x4(plane), 4, uniform_factor_4x4())),
+                hash8: table(&hashes_8x8(plane, 1), 8),
+                hash4: build_4x4.then(|| table(&hashes_4x4(plane), 4)),
             }
         })
     }
 }
 
-struct HashBuildScratch {
-    raw_counts: Vec<u32>,
-    seen: Vec<u32>,
-    write_pos: Vec<u32>,
-}
-
-impl HashBuildScratch {
-    fn new() -> Self {
-        Self {
-            raw_counts: vec![0u32; HASH_BUCKETS],
-            seen: vec![0u32; HASH_BUCKETS],
-            write_pos: vec![0u32; HASH_BUCKETS],
-        }
-    }
+#[derive(Clone, Copy, Default)]
+struct Bucket {
+    /// Population on the first pass, then its excess over the bucket limit.
+    count: u32,
+    /// For an oversubscribed bucket this starts each step at
+    /// LIMIT − 1 + written × population − seen × LIMIT.
+    /// A balance below LIMIT therefore selects exactly the next target.
+    balance: u32,
+    pos: u32,
 }
 
 impl BlockHashTable {
-    fn build<T: ReconSample>(
-        plane: PlaneSlice<'_, T>,
-        dense: &DenseHashes,
-        side: usize,
-        uniform_factor: u32,
-        scratch: &mut HashBuildScratch,
-    ) -> Self {
-        scratch.raw_counts.fill(0);
-        let raw_counts = &mut scratch.raw_counts;
-        for y in 0..dense.rows {
-            let row = plane.row(y);
-            let hrow = &dense.hashes[y * dense.cols..][..dense.cols];
-            for (&h, &sample) in hrow.iter().zip(&row[..dense.cols]) {
-                if h != u32::from(sample.to_u16()).wrapping_mul(uniform_factor) {
-                    raw_counts[hash_bucket(h)] += 1;
-                }
-            }
-        }
+    fn build(dense: &DenseHashes, side: usize, buckets: &mut [Bucket]) -> Self {
+        const LIMIT: u32 = MAX_BUCKET_ENTRIES as u32;
+        buckets.fill(Bucket::default());
+        dense.visit(
+            #[inline(always)]
+            |_, _, h| buckets[hash_bucket(h)].count += 1,
+        );
         let mut offsets = vec![0u32; HASH_BUCKETS + 1];
         let mut total = 0u32;
-        for (b, &cnt) in raw_counts.iter().enumerate() {
-            offsets[b] = total;
-            total += cnt.min(MAX_BUCKET_ENTRIES as u32);
+        for (start, q) in offsets.iter_mut().zip(&mut *buckets) {
+            *start = total;
+            q.pos = total;
+            q.balance = LIMIT - 1;
+            total += q.count.min(LIMIT);
+            q.count = q.count.saturating_sub(LIMIT);
         }
         offsets[HASH_BUCKETS] = total;
         let mut entries = vec![
@@ -221,45 +265,24 @@ impl BlockHashTable {
             };
             total as usize
         ];
-        scratch.seen.fill(0);
-        scratch.write_pos.copy_from_slice(&offsets[..HASH_BUCKETS]);
-        let (seen, write_pos) = (&mut scratch.seen, &mut scratch.write_pos);
-        for y in 0..dense.rows {
-            let row = plane.row(y);
-            let hrow = &dense.hashes[y * dense.cols..][..dense.cols];
-            for x in 0..dense.cols {
-                let h = hrow[x];
-                if h == u32::from(row[x].to_u16()).wrapping_mul(uniform_factor) {
-                    continue;
-                }
-                let b = hash_bucket(h);
-                let raw = raw_counts[b];
-                let pos = write_pos[b];
-                if raw <= MAX_BUCKET_ENTRIES as u32 {
-                    entries[pos as usize] = HashEntry {
+        dense.visit(
+            #[inline(always)]
+            |x, y, h| {
+                let q = &mut buckets[hash_bucket(h)];
+                if q.balance < LIMIT {
+                    entries[q.pos as usize] = HashEntry {
                         hash: h,
                         packed_xy: (x as u32) | ((y as u32) << 16),
                     };
-                    write_pos[b] = pos + 1;
+                    q.pos += 1;
+                    q.balance += q.count;
                 } else {
-                    let w = pos - offsets[b];
-                    let s = seen[b];
-                    seen[b] = s + 1;
-                    if w < MAX_BUCKET_ENTRIES as u32
-                        && u64::from(s) * MAX_BUCKET_ENTRIES as u64 >= u64::from(w) * u64::from(raw)
-                    {
-                        entries[pos as usize] = HashEntry {
-                            hash: h,
-                            packed_xy: (x as u32) | ((y as u32) << 16),
-                        };
-                        write_pos[b] = pos + 1;
-                    }
+                    q.balance -= LIMIT;
                 }
-            }
-        }
+            },
+        );
         Self {
             side,
-            uniform_factor,
             offsets,
             entries,
         }
@@ -272,20 +295,17 @@ impl BlockHashTable {
     }
 }
 
-fn dominant_frame_mvs<T: ReconSample>(
-    source: PlaneSlice<'_, T>,
+fn dominant_frame_mvs(
     src8: &DenseHashes,
     hash8: &BlockHashTable,
 ) -> ([(i32, i32); MAX_DOMINANT_MVS], usize) {
     let mut votes = [(0i32, 0i32, 0u16); 32];
     let mut nvotes = 0usize;
     for sy in (0..src8.rows).step_by(16) {
-        let row = source.row(sy);
         for sx in (0..src8.cols).step_by(16) {
-            let hash = src8.hashes[sy * src8.cols + sx];
-            if hash == u32::from(row[sx].to_u16()).wrapping_mul(hash8.uniform_factor) {
+            let Some(hash) = src8.get(sx, sy) else {
                 continue;
-            }
+            };
             let matches = || hash8.bucket(hash).iter().filter(|e| e.hash == hash);
             if matches().count() > 4 {
                 continue;
@@ -338,7 +358,7 @@ impl InterHashIndex {
             .enumerate()
             .map(|(idx, tables)| {
                 let tables = tables.filter(|_| !(fast && idx > 0))?;
-                let (dominant, dominant_len) = dominant_frame_mvs(source, &source8, &tables.hash8);
+                let (dominant, dominant_len) = dominant_frame_mvs(&source8, &tables.hash8);
                 Some(RefHashTables {
                     tables,
                     dominant,
@@ -450,12 +470,6 @@ fn lookup_table<T: ReconSample>(
         let Some(h) = src_hashes.get(sx, sy) else {
             continue;
         };
-        let Some(&sample) = source.row(sy).get(sx) else {
-            continue;
-        };
-        if h == u32::from(sample.to_u16()).wrapping_mul(table.uniform_factor) {
-            continue;
-        }
         let matches = table.bucket(h).iter().filter(|e| e.hash == h).count();
         if matches == 0 {
             continue;
@@ -588,6 +602,64 @@ mod tests {
     use crate::config::{Config, RateControlMode};
     use crate::preset::Preset;
     use crate::{BitDepth, Encoder, PixelFormat};
+
+    #[test]
+    fn hashes_keep_raster_order_across_masks_and_bucket_limits() {
+        fn check<T: ReconSample>() {
+            let mut buckets = vec![Bucket::default(); HASH_BUCKETS];
+            for w in 8..=40 {
+                let (stride, h) = (w + 5, 37);
+                let samples = (0..stride * h)
+                    .map(|i| {
+                        let (x, y) = (i % stride, i / stride);
+                        let value = match y {
+                            0..=9 => 1,
+                            10..=25 => ((x + y) & 1) as u16,
+                            _ => noise(x, y),
+                        };
+                        T::try_from_u16(value * if T::MAX_VALUE == 255 { 1 } else { 4 }).unwrap()
+                    })
+                    .collect::<Vec<_>>();
+                let plane = PlaneSlice::from_strided(&samples, stride, w, h).unwrap();
+                for (dense, side, factor) in [
+                    (hashes_4x4(plane), 4, uniform_factor_4x4()),
+                    (hashes_8x8(plane, 1), 8, UNIFORM_8X8),
+                    (hashes_8x8(plane, 2), 8, UNIFORM_8X8),
+                ] {
+                    let mut raw = Vec::new();
+                    for y in 0..dense.rows {
+                        for x in 0..dense.cols {
+                            let hash = dense.hashes[y * dense.cols + x];
+                            let first = u32::from(samples[y * stride + x].to_u16());
+                            let keep = hash != first.wrapping_mul(factor);
+                            assert_eq!(dense.get(x, y), keep.then_some(hash));
+                            if keep {
+                                raw.push((hash, (x | (y << 16)) as u32));
+                            }
+                        }
+                    }
+                    raw.sort_by_key(|&(hash, _)| hash_bucket(hash));
+                    let table = BlockHashTable::build(&dense, side, &mut buckets);
+                    let mut total = 0;
+                    for group in raw.chunk_by(|a, b| hash_bucket(a.0) == hash_bucket(b.0)) {
+                        let found = table.bucket(group[0].0);
+                        let kept = group.len().min(MAX_BUCKET_ENTRIES);
+                        assert_eq!(found.len(), kept);
+                        for (i, e) in found.iter().enumerate() {
+                            assert_eq!(
+                                (e.hash, e.packed_xy),
+                                group[(i * group.len()).div_ceil(kept)]
+                            );
+                        }
+                        total += kept;
+                    }
+                    assert_eq!(table.entries.len(), total);
+                }
+            }
+        }
+        check::<u8>();
+        check::<u16>();
+    }
 
     fn frame(bit_depth: BitDepth, luma: impl Fn(usize, usize) -> u16) -> SourceFrame {
         let mut config = Config::new(64, 32);

@@ -142,6 +142,7 @@ impl KeyFrameTileWriter {
         }
         let mut symbols = SymbolEncoder::with_config(config);
         symbols.pre_reserve(2048);
+        let filters = filters::TileFilters::new(seq, core, tile, syntax.samples.backend())?;
         Ok(Self {
             syntax,
             symbols,
@@ -150,7 +151,7 @@ impl KeyFrameTileWriter {
             sb_cols: cols.len().div_ceil(sb4),
             superblocks: cols.len().div_ceil(sb4) * rows.len().div_ceil(sb4),
             written: 0,
-            filters: filters::TileFilters::new(seq, core, tile)?,
+            filters,
             bru_tile_active: None,
         })
     }

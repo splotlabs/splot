@@ -120,13 +120,13 @@ pub use warp::WarpOptions;
 mod encoder_leaf;
 mod filters;
 mod gdf;
-pub(crate) use filters::frame_workspace;
 pub use filters::{
     CcsoBlockMap, CcsoGrid, CdefIndexMap, CdefSlot, FilterRecorder, LrLayout, LrSourceBlock,
     LrSymbol, LrUnit, LrUnitType, PcWienerClassMap, RestorationSources, apply_loop_filters,
     apply_loop_restoration, ccso_offset, ccso_taps, cdef_unit_grid, merge_tiles,
     pc_wiener_cell_classes,
 };
+pub(crate) use filters::{frame_workspace, merge_tiles_with};
 pub use gdf::{GdfBlockMap, GdfFlags, GdfGrid, gdf_errors};
 /// The first tap `(dy, dx, coeff_index)` of each § 7.20.3 luma pair; the partner is `(-dy, -dx)`.
 pub use splot_recon::WIENER_NS_CONFIG_Y_PAIRS;
@@ -1053,8 +1053,7 @@ impl IntraTileSyntax {
             base_q_idx,
             start.prev_segment_ids.clone(),
         )?;
-        let backend =
-            crate::simd_backend().ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
+        let backend = refs.backend;
         let mut coeff = TileCoeffContextState::default();
         coeff
             .reset_for_tile_chroma(rows.clone(), cols.clone(), chroma)

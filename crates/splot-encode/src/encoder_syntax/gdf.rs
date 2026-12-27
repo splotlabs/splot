@@ -233,7 +233,9 @@ pub fn gdf_errors<T: CodecSample>(
         left = rest;
         stripes.push((start, stripe));
     }
-    let backend = crate::simd_backend().ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
+    let backend = recorder
+        .map_or_else(crate::simd_backend, |filter| filter.backend)
+        .ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
     let base = T::try_from_u16(GDF_ERROR_BASE.into()).map_err(rule("GDF"))?;
     let filter = |(start, errors): (usize, &mut [i16])| {
         let stripe_h = errors.len() / width;
