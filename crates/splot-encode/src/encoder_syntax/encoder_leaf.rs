@@ -1647,6 +1647,7 @@ impl EncoderInterResidual {
     /// coefficients with `tx_type`, `Lossless` when `lossless`.
     pub(crate) fn push(
         &mut self,
+        backend: splot_core::simd::SimdBackend,
         (plane, x, y, tx_size): (usize, usize, usize, usize),
         levels: &[i32],
         eob: usize,
@@ -1657,15 +1658,10 @@ impl EncoderInterResidual {
             .get(plane)
             .copied()
             .ok_or(DecodeHeaderStateError::InvalidInterResidualCoefficientState)?;
-        let coded = if eob == 0 {
-            0
-        } else if eob == 1 && levels[0] != 0 {
+        let coded = if eob == 1 && levels[0] != 0 {
             32.min(levels.len())
         } else {
-            levels
-                .iter()
-                .rposition(|&q| q != 0)
-                .map_or(0, |last| (last + 1).next_multiple_of(32).min(levels.len()))
+            crate::kernels::rdoq::coded_len(backend, levels, eob)
         };
         let start = self.coeffs.len();
         let coeffs = LumaCoeffBlock {

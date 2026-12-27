@@ -73,10 +73,7 @@ impl IntraTileSyntax {
     ) -> Result<[Vec<i32>; 2]> {
         check_cctx_pair(u, v)?;
         let block = |tx: &TransformBlock, levels: &[i32], tool| -> Result<LumaCoeffBlock> {
-            let nonzero = levels
-                .iter()
-                .rposition(|&q| q != 0)
-                .map_or(0, |last| last + 1);
+            let nonzero = crate::kernels::rdoq::raster_end(self.backend, levels);
             Ok(LumaCoeffBlock {
                 eob: block_eob(self.backend, tx, levels)? as u16,
                 quant_start: 0,

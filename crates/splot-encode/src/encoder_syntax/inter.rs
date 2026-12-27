@@ -1501,6 +1501,7 @@ impl IntraTileSyntax {
             planned
                 .residual
                 .push(
+                    self.backend,
                     (tx.plane, tx.x, tx.y, tx.tx_size),
                     dense,
                     eob,
