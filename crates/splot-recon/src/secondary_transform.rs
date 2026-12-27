@@ -12,7 +12,9 @@ use core::arch::x86_64::{
     _mm512_min_epi32, _mm512_permutexvar_epi32, _mm512_set1_epi32, _mm512_setzero_si512,
     _mm512_slli_epi32, _mm512_srai_epi32,
 };
-use fearless_simd::{Bytes as _, Simd, SimdBase as _, SimdIntWiden as _, i16x16, i32x8, u32x8};
+use fearless_simd::{
+    Bytes as _, Simd, SimdBase as _, SimdIntWiden as _, SimdMask as _, i16x16, i32x8, u32x8,
+};
 #[cfg(target_arch = "aarch64")]
 use fearless_simd::{SimdCombine as _, i16x8, i32x4};
 
@@ -146,10 +148,11 @@ pub(crate) fn secondary_inverse_transform_prefix_with(
     coded: usize,
     params: &SecondaryInverseTransform,
 ) -> Result<usize> {
-    let (scan, _) = validated(params, dequant.len(), coded)?;
+    let (scan, bound) = validated(params, dequant.len(), coded)?;
     let mut coefs = raster_inputs(&dequant[..coded], scan);
     Ok(splot_core::with_simd!(backend, simd => {
-        transform_into(simd, backend, &mut coefs, None, params, params.w, dequant, coded)
+        let wide = prepare_inputs(simd, &mut coefs, params.n, None, bound);
+        transform_into(simd, backend, &coefs, wide, params, params.w, dequant, coded)
     }))
 }
 
@@ -185,7 +188,7 @@ pub(crate) fn secondary_inverse_transform_quant_with(
         }
     };
     let (SecondaryQuant::Raster(values) | SecondaryQuant::Scan(values)) = quant;
-    let (scan, _) = validated(params, len, values.len())?;
+    let (scan, bound) = validated(params, len, values.len())?;
     let mut coefs = match quant {
         SecondaryQuant::Raster(values) => raster_inputs(values, scan),
         SecondaryQuant::Scan(values) => {
@@ -204,7 +207,8 @@ pub(crate) fn secondary_inverse_transform_quant_with(
     }
     let scales = Some((dc, ac, denom.trailing_zeros()));
     Ok(splot_core::with_simd!(backend, simd => {
-        transform_into(simd, backend, &mut coefs, scales, params, w, dst, 0)
+        let wide = prepare_inputs(simd, &mut coefs, params.n, scales, bound);
+        transform_into(simd, backend, &coefs, wide, params, w, dst, 0)
     }))
 }
 
@@ -235,7 +239,7 @@ fn raster_inputs(values: &[i32], scan: &[u16]) -> [i32; IST_8X8_HEIGHT] {
     coefs
 }
 
-#[inline]
+#[inline(always)]
 fn prepare_inputs<S: Simd>(
     simd: S,
     coefs: &mut [i32; IST_8X8_HEIGHT],
@@ -243,9 +247,10 @@ fn prepare_inputs<S: Simd>(
     scales: Option<(u32, u32, u32)>,
     bound: i32,
 ) -> bool {
-    let mut bits = u32x8::splat(simd, 0);
-    for (k, chunk) in coefs.chunks_exact_mut(8).take(n.div_ceil(8)).enumerate() {
-        let v = i32x8::from_slice(simd, chunk);
+    let mut bits = i32x8::splat(simd, 0);
+    let groups = coefs.as_chunks_mut::<8>().0;
+    for (k, chunk) in groups.iter_mut().take(n.div_ceil(8)).enumerate() {
+        let v = i32x8::load_array_ref(simd, chunk);
         let clipped = if let Some((dc, ac, shift)) = scales {
             let first = if k == 0 { dc } else { ac };
             let q2 = u32x8::load_array(simd, [first, ac, ac, ac, ac, ac, ac, ac]);
@@ -254,13 +259,10 @@ fn prepare_inputs<S: Simd>(
             v.max(i32x8::splat(simd, -bound))
                 .min(i32x8::splat(simd, bound - 1))
         };
-        if bound > 1 << 15 {
-            let biased: u32x8<S> = (clipped + (1 << 15)).bitcast();
-            bits |= biased;
-        }
-        clipped.store_slice(chunk);
+        bits |= clipped + (1 << 15);
+        clipped.store_array(chunk);
     }
-    bound > 1 << 15 && bits.reduce_max() > u32::from(u16::MAX)
+    bound > 1 << 15 && !(bits >> 16).simd_eq(0).all_true()
 }
 
 #[inline]
@@ -354,8 +356,8 @@ fn validated(
 fn transform_into<S: Simd>(
     simd: S,
     backend: SimdBackend,
-    coefs: &mut [i32; IST_8X8_HEIGHT],
-    scales: Option<(u32, u32, u32)>,
+    coefs: &[i32; IST_8X8_HEIGHT],
+    wide: bool,
     params: &SecondaryInverseTransform,
     w: usize,
     dequant: &mut [i32],
@@ -383,7 +385,6 @@ fn transform_into<S: Simd>(
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = backend;
-    let wide = prepare_inputs(simd, coefs, n, scales, bound);
     let coefs = coefs.get(..n.div_ceil(2) * 2).unwrap_or(&coefs[..]);
     let stx = sec_tx_type - 1;
     if large {
