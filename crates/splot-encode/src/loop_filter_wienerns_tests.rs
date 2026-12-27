@@ -650,3 +650,25 @@ fn candidates_restore_like_the_full_chain() {
         );
     }
 }
+
+#[test]
+fn chroma_sse_enough_checks_relative_floor_without_overflow() {
+    let denom = super::CHROMA_MIN_GAIN_DENOM as u64;
+    let cases = [
+        (0, 0, false),
+        (1, 0, false),
+        (0, 1000, false),
+        (denom - 1, denom * denom, false),
+        (denom, denom * denom, true),
+        (225, 100_000, false),
+        (1500, 100_000, true),
+        (u64::MAX / denom + 1, u64::MAX, true),
+    ];
+    for (gain, base, expected) in cases {
+        assert_eq!(
+            super::chroma_sse_enough(gain, base),
+            expected,
+            "{gain}/{base}"
+        );
+    }
+}
