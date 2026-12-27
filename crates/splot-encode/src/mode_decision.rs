@@ -1758,7 +1758,7 @@ pub(crate) fn guided_partition(
     scratch.leaves.clear();
     scratch.modes.clear();
     if preset.tx_partition_search.at(coder.context) {
-        coder.types.get_or_insert_default().clear();
+        coder.types.get_or_insert_default().clear()?;
     }
     let mut memo = core::mem::take(&mut scratch.memo);
     let mut trial = TrialCoder::with_scratch(syntax, coder, preset, lambda, motion, scratch);

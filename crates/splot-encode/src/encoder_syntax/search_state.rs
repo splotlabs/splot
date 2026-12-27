@@ -104,6 +104,11 @@ impl Stamps {
         (self.log.len(), self.version)
     }
 
+    /// Whether no leaf is planned since `mark`, so the cells hold its state.
+    pub(super) fn holds(&self, mark: (usize, u64)) -> bool {
+        self.planned.is_empty() && self.mark() == mark
+    }
+
     /// Puts the stamps at the time of `mark` back.
     pub(super) fn restore(&mut self, (len, version): (usize, u64)) {
         self.planned.clear();
@@ -220,6 +225,9 @@ impl IntraTileSyntax {
         self.clear_inter_plan();
         self.journal.copy(&mut self.cdfs, from.cdfs, whole);
         (self.delta_q, self.tools.qindex) = (from.delta_q, from.qindex);
+        if let (Some(inter), Some(from)) = (&mut self.inter, &from.inter) {
+            inter.tile.copy_search_banks(from);
+        }
         if self.stamps.version != from.stamps.version {
             self.copy_cells(from, whole)?;
         }
@@ -245,8 +253,9 @@ impl IntraTileSyntax {
             let (x, y) = (start(cols.start), start(rows.start));
             let right = (cols.start + self.sb_size4 * 2) * 4 + 16;
             let bottom = (rows.start + self.sb_size4) * 4 + 16;
+            let area = (x, y, right - x, bottom - y);
             self.samples
-                .copy_area(from.samples, (x, y, right - x, bottom - y))?;
+                .copy_area(from.samples, area, &mut self.copied)?;
         } else {
             let subsampling = self.subsampling();
             self.coeff
@@ -255,9 +264,14 @@ impl IntraTileSyntax {
             for (rows, cols) in &changed {
                 let grid = self.intra_facts.grid_mut();
                 grid.copy_cells(from.intra_facts.grid(), rows.clone(), cols);
-                let (x, y) = (cols.start * 4, rows.start * 4);
+                let area = (
+                    cols.start * 4,
+                    rows.start * 4,
+                    cols.len() * 4,
+                    rows.len() * 4,
+                );
                 self.samples
-                    .copy_area(from.samples, (x, y, cols.len() * 4, rows.len() * 4))?;
+                    .copy_area(from.samples, area, &mut self.copied)?;
             }
         }
         if let (Some(inter), Some(from)) = (&mut self.inter, &from.inter) {
@@ -295,7 +309,8 @@ impl IntraTileSyntax {
         };
         let (x, w) = span(block.col(), block.size().width_samples(), bv.col);
         let (y, h) = span(block.row(), block.size().height_samples(), bv.row);
-        self.samples.copy_area(from.samples, (x, y, w, h))
+        self.samples
+            .copy_area(from.samples, (x, y, w, h), &mut self.copied)
     }
 
     /// Fails where this facade still differs from `from` in the superblock.
@@ -311,7 +326,7 @@ impl IntraTileSyntax {
                 == self.coded_samples(from.samples, (&rows, &cols), 0)?
             && inter
                 .zip(from.inter.as_ref())
-                .is_none_or(|(to, from)| to.same_cells(from));
+                .is_none_or(|(to, from)| to.same(from));
         equal.then_some(()).ok_or(super::EncoderSyntaxError::Rule {
             stage: "search state copy",
             source: "a copy that differs from its source".into(),

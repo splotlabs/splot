@@ -1773,7 +1773,7 @@ impl ResidualCoder for SourceResidualCoder<'_> {
             ist: decision.ist,
             ..*tx
         };
-        self.remember_type(key, &chosen);
+        self.remember_type(key, &chosen)?;
         #[cfg(test)]
         if !self.trial && decision.ist != Ist::OFF {
             let plain = TransformBlock {

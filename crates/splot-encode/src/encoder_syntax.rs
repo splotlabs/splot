@@ -987,6 +987,8 @@ pub struct IntraTileSyntax {
     inter: Option<inter::InterLeafState>,
     journal: CdfJournal,
     stamps: search_state::Stamps,
+    /// The memory for samples that a state copy moves.
+    copied: Option<samples::Saved>,
     sdp: SdpPartitionState,
     tile: (Range<usize>, Range<usize>),
     delta_q: delta_q::DeltaQ,
@@ -1134,6 +1136,7 @@ impl IntraTileSyntax {
             inter,
             journal,
             stamps: search_state::Stamps::new(sb_size4),
+            copied: None,
             sdp: SdpPartitionState::default(),
             tile: (rows, cols),
             delta_q,

@@ -126,8 +126,11 @@ impl<'b> TrialCoder<'_, 'b> {
         let pool = workers.pool.own_items();
         let trials = WorkerPool::urgent(true, || pool.try_map_range(candidates.len(), trial))?;
         for (&choice, (cost, trial)) in candidates.iter().zip(trials) {
-            let types = self.coder.types.as_mut().zip(trial);
-            costs.push(if types.is_none_or(|(types, trial)| types.merge(trial)) {
+            let stands = match self.coder.types.as_mut().zip(trial) {
+                Some((types, trial)) => types.merge(trial)?,
+                None => true,
+            };
+            costs.push(if stands {
                 cost
             } else {
                 self.staged_trial_cost(leaf, choice, planes.clone(), start, candidate)?

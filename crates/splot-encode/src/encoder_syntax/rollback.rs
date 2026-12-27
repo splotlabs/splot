@@ -525,7 +525,29 @@ impl IntraTileSyntax {
     /// Returns [`EncoderSyntaxError`] when the snapshot is no longer live.
     pub fn restore(&mut self, snapshot: &SyntaxSnapshot) -> Result<()> {
         self.check_live(snapshot)?;
+        let kept = snapshot.stamps.is_some_and(|mark| self.stamps.holds(mark));
         self.journal.rollback(&mut self.cdfs, snapshot.mark)?;
+        self.sdp = snapshot.sdp;
+        self.recon.set_leaf(None);
+        if !kept {
+            self.restore_region(snapshot)?;
+        }
+        self.inter_restore(&snapshot.region.inter, kept);
+        self.restore_segment(snapshot.region.segment);
+        #[cfg(debug_assertions)]
+        if let Some(whole) = &snapshot.check
+            && **whole != self.whole_state(&snapshot.region.rows, &snapshot.region.cols)?
+        {
+            return Err(EncoderSyntaxError::Rule {
+                stage: "rollback",
+                source: "a rollback that differs from the saved state".into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Puts back what the leaves in the region of `snapshot` changed.
+    fn restore_region(&mut self, snapshot: &SyntaxSnapshot) -> Result<()> {
         let region = &*snapshot.region;
         let saved = &region.buffers;
         self.journal.replay(&mut self.cdfs, &saved.rows)?;
@@ -544,21 +566,7 @@ impl IntraTileSyntax {
             Some(mark) => self.stamps.restore(mark),
             None => self.stamps.change(&region.rows, &region.cols),
         }
-        self.sdp = snapshot.sdp;
-        self.recon.set_leaf(None);
-        self.samples.restore(saved.samples.as_ref().ok_or(STALE)?)?;
-        self.inter_restore(&region.inter);
-        self.restore_segment(region.segment);
-        #[cfg(debug_assertions)]
-        if let Some(whole) = &snapshot.check
-            && **whole != self.whole_state(&region.rows, &region.cols)?
-        {
-            return Err(EncoderSyntaxError::Rule {
-                stage: "rollback",
-                source: "a rollback that differs from the saved state".into(),
-            });
-        }
-        Ok(())
+        self.samples.restore(saved.samples.as_ref().ok_or(STALE)?)
     }
 
     /// Whether another facade can copy the state of `snapshot`.

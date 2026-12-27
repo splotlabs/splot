@@ -2012,10 +2012,10 @@ impl IntraTileSyntax {
         })
     }
 
-    /// Puts an [`Self::inter_snapshot`] back.
-    pub(super) fn inter_restore(&mut self, snapshot: &InterSnapshot) {
+    /// Puts an [`Self::inter_snapshot`] back; `kept` when no leaf is planned since.
+    pub(super) fn inter_restore(&mut self, snapshot: &InterSnapshot, kept: bool) {
         if let (Some(inter), Some(checkpoint)) = (&mut self.inter, snapshot) {
-            inter.tile.rollback(checkpoint);
+            inter.tile.rollback(checkpoint, kept);
             inter.recycle_planned();
         }
     }

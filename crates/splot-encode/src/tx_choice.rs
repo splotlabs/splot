@@ -179,17 +179,23 @@ impl TypeMemo {
 
     /// Adds the types of `trial`; `false`, without them, when the memo no longer
     /// has what the trial read.
-    pub(crate) fn merge(&mut self, trial: TrialTypes) -> bool {
+    pub(crate) fn merge(&mut self, trial: TrialTypes) -> Result<bool> {
         let mut seen = trial.seen.iter();
         let same = seen.all(|(key, known)| self.types.get(key) == known.as_ref());
         if same && !trial.added.is_empty() {
-            Arc::make_mut(&mut self.types).extend(trial.added);
+            self.own()?.extend(trial.added);
         }
-        same
+        Ok(same)
     }
 
-    pub(crate) fn clear(&mut self) {
-        Arc::make_mut(&mut self.types).clear();
+    pub(crate) fn clear(&mut self) -> Result<()> {
+        self.own()?.clear();
+        Ok(())
+    }
+
+    /// The types, which no trial reads any more.
+    fn own(&mut self) -> Result<&mut HashMap<u64, LumaType>> {
+        Arc::get_mut(&mut self.types).ok_or(TileWriterError::Shape("type memo in use by a trial"))
     }
 
     pub(crate) fn get(&mut self, key: u64) -> Option<LumaType> {
@@ -204,13 +210,13 @@ impl TypeMemo {
         })
     }
 
-    pub(crate) fn insert(&mut self, key: u64, chosen: LumaType) {
-        match &mut self.trial {
-            Some(trial) => trial.added.push((key, chosen)),
-            None => {
-                Arc::make_mut(&mut self.types).insert(key, chosen);
-            }
+    pub(crate) fn insert(&mut self, key: u64, chosen: LumaType) -> Result<()> {
+        if let Some(trial) = &mut self.trial {
+            trial.added.push((key, chosen));
+        } else {
+            self.own()?.insert(key, chosen);
         }
+        Ok(())
     }
 }
 
@@ -272,9 +278,10 @@ impl SourceResidualCoder<'_> {
     }
 
     /// Keeps the type of `tx` for `key`.
-    pub(crate) fn remember_type(&mut self, key: Option<u64>, tx: &TransformBlock) {
-        if let (Some(types), Some(key)) = (&mut self.types, key) {
-            types.insert(key, (tx.tx_type, tx.ist));
+    pub(crate) fn remember_type(&mut self, key: Option<u64>, tx: &TransformBlock) -> Result<()> {
+        match (&mut self.types, key) {
+            (Some(types), Some(key)) => types.insert(key, (tx.tx_type, tx.ist)),
+            _ => Ok(()),
         }
     }
 }
@@ -383,6 +390,29 @@ pub(crate) fn decode_residual(
 mod tests {
     use super::*;
     use crate::preset::PRESETS;
+
+    #[test]
+    fn a_trial_merges_only_while_the_memo_has_what_it_read() {
+        let (dct, idtx) = ((TxType::DctDct, Ist::OFF), (TxType::Idtx, Ist::OFF));
+        let mut memo = TypeMemo::default();
+        memo.insert(1, dct).unwrap();
+        let [mut first, mut second, mut third] = [(); 3].map(|()| memo.for_trials());
+        assert_eq!((first.get(1), first.get(2)), (Some(dct), None));
+        first.insert(2, idtx).unwrap();
+        assert_eq!(first.get(2), Some(idtx));
+        assert_eq!(second.get(2), None);
+        assert_eq!(third.get(1), Some(dct));
+        third.insert(3, dct).unwrap();
+        assert!(memo.insert(4, dct).is_err(), "trials still read the memo");
+        let [first, second, third] = [first, second, third].map(|mut trial| trial.take_trial());
+        assert!(memo.merge(first).unwrap());
+        assert!(!memo.merge(second).unwrap(), "a miss that is now a hit");
+        assert!(memo.merge(third).unwrap());
+        assert_eq!(
+            [1, 2, 3].map(|key| memo.get(key)),
+            [dct, idtx, dct].map(Some)
+        );
+    }
 
     #[test]
     fn tx_eob_skip_thresholds_and_plan_guard() {

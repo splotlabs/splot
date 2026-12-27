@@ -91,9 +91,11 @@ pub(crate) struct InterSearchState<'a> {
 
 #[cfg(debug_assertions)]
 impl InterSearchState<'_> {
-    /// Whether the grids of both states name the same leaves.
-    pub(crate) fn same_cells(&self, other: &Self) -> bool {
-        self.grid.planes().cells == other.grid.planes().cells
+    /// Whether the banks are equal and the grids of both states name the same leaves.
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        self.warp_bank == other.warp_bank
+            && self.ref_mv_bank == other.ref_mv_bank
+            && self.grid.planes().cells == other.grid.planes().cells
     }
 }
 
@@ -922,8 +924,6 @@ impl EncoderInterTile {
         take_after(&mut to.leaves, &planes.leaves, kept.0);
         take_after(&mut to.models, &planes.models, kept.1);
         take_after(&mut self.tip_records, from.tip_records, kept.2);
-        self.warp_bank.clone_from(from.warp_bank);
-        self.ref_mv_bank.clone_from(from.ref_mv_bank);
         self.before_superblock = from.before;
         self.qindex = qindex;
     }
@@ -957,13 +957,26 @@ impl EncoderInterTile {
         &self.tip_records
     }
 
-    /// Puts a [`Self::checkpoint`] back.
-    pub(crate) fn rollback(&mut self, checkpoint: &EncoderInterCheckpoint) {
+    fn copy_banks(&mut self, (warp, ref_mv): (&WarpParamBank, &Option<RefMvBank>)) {
+        self.warp_bank.clone_from(warp);
+        self.ref_mv_bank.clone_from(ref_mv);
+    }
+
+    /// Takes the banks of `from`, a state of the same tile.
+    pub(crate) fn copy_search_banks(&mut self, from: &InterSearchState<'_>) {
+        self.copy_banks((from.warp_bank, from.ref_mv_bank));
+    }
+
+    /// Puts a [`Self::checkpoint`] back. When `kept`, no leaf is planned since,
+    /// and only the banks differ: a leaf resets them to read its vectors.
+    pub(crate) fn rollback(&mut self, checkpoint: &EncoderInterCheckpoint, kept: bool) {
+        self.copy_banks((&checkpoint.warp_bank, &checkpoint.ref_mv_bank));
+        if kept {
+            return;
+        }
         self.last_resolved = None;
         self.clear_leaf_caches();
         grid_rollback(&mut self.grid, &checkpoint.grid);
-        self.warp_bank.clone_from(&checkpoint.warp_bank);
-        self.ref_mv_bank.clone_from(&checkpoint.ref_mv_bank);
         self.tip_records.truncate(checkpoint.tip_records.0);
         self.tip_records
             .extend_from_slice(&checkpoint.tip_records.1);

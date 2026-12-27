@@ -372,6 +372,17 @@ impl IdleWake {
         self.wake_slow(count);
     }
 
+    /// Signals an item to the `idle` workers: those that spin see it, and one unparks when all
+    /// are parked.
+    #[inline]
+    pub(crate) fn wake_next(&self, idle: usize) {
+        self.work_epoch.0.fetch_add(1, Ordering::SeqCst);
+        let (parked, _, _) = unpack_counts(self.counts_mirror.0.load(Ordering::SeqCst));
+        if parked != 0 && idle <= parked {
+            self.wake_slow(1);
+        }
+    }
+
     #[cold]
     fn wake_slow(&self, count: usize) {
         let mut inline = [0usize; INLINE_UNPARK_BATCH];

@@ -55,6 +55,8 @@ enum JobKind {
 struct PoolJob {
     /// See [`WorkerPool::urgent`].
     urgent: bool,
+    /// See [`WorkerPool::own_items`].
+    own_items: bool,
     kind: JobKind,
     task: Arc<ScopedTask>,
     /// Remaining items for `Linear`, or `queued + executing` nodes for `Dag`.
@@ -65,9 +67,14 @@ struct PoolJob {
 }
 
 impl PoolJob {
-    fn linear(len: usize, task: Arc<ScopedTask>, caller_core: Option<Weak<PoolCore>>) -> Arc<Self> {
+    fn linear(
+        (len, own_items): (usize, bool),
+        task: Arc<ScopedTask>,
+        caller_core: Option<Weak<PoolCore>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             urgent: URGENT.get(),
+            own_items,
             kind: JobKind::Linear {
                 next: Line(AtomicUsize::new(0)),
                 len,
@@ -88,6 +95,7 @@ impl PoolJob {
         let count = roots.len();
         Arc::new(Self {
             urgent: URGENT.get(),
+            own_items: false,
             kind: JobKind::Dag {
                 queue: Mutex::new(roots),
                 queued: AtomicUsize::new(count),
@@ -149,6 +157,9 @@ impl PoolJob {
                     let idx = next.0.fetch_add(1, Ordering::Relaxed);
                     if idx >= *len {
                         break;
+                    }
+                    if self.own_items && local_done == 0 && idx + 1 < *len {
+                        core.wake.wake_next(core.idle.0.load(Ordering::Relaxed));
                     }
                     local_done += 1;
                     let ok = guard.as_ref().is_some_and(|g| g.call(idx));
@@ -401,6 +412,7 @@ impl WorkerPool {
     /// This pool, for maps over short items that do not start jobs: a worker that starts one
     /// runs only its items and then waits. Otherwise it can take an item of another job, urgent
     /// or not, which can last longer and hold its memory on top of what this worker holds.
+    /// Each thread that takes its first item wakes at most one more for the items left.
     #[must_use]
     pub fn own_items(&self) -> Self {
         Self {
@@ -477,9 +489,11 @@ impl WorkerPool {
             wake_hint
         }
         .min(self.threads.get());
-        core.wake.wake_many(to_wake);
+        if !(in_pool && job.own_items) {
+            core.wake.wake_many(to_wake);
+        }
         core.helpers.wake();
-        if in_pool && self.own_items {
+        if in_pool && job.own_items {
             while job.drain(core, None) {}
             if !core.wake.spin_until(|| job.is_done()) {
                 job.wait_done();
@@ -568,7 +582,7 @@ impl WorkerPool {
             *output.lock() = Some(f());
         };
         ScopedTask::with(&run, |task| {
-            let job = PoolJob::linear(1, Arc::clone(task), self.foreign_caller_core());
+            let job = PoolJob::linear((1, false), Arc::clone(task), self.foreign_caller_core());
             self.execute_job(&job, 1);
         });
         let Some(res) = output.into_inner() else {
@@ -629,7 +643,11 @@ impl WorkerPool {
             *slots[idx].lock() = Some(outcome);
         };
         ScopedTask::with(&run, |task| {
-            let job = PoolJob::linear(len, Arc::clone(task), self.foreign_caller_core());
+            let job = PoolJob::linear(
+                (len, self.own_items),
+                Arc::clone(task),
+                self.foreign_caller_core(),
+            );
             self.execute_job(&job, len);
         });
         let mut out = Vec::with_capacity(len);
