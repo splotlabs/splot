@@ -708,7 +708,7 @@ impl RateController for Vbr {
         let cbr = self.horizon == 1;
         let terminal = first.is_some_and(|f| f.end_of_input);
         let inter = first.is_some_and(|f| f.frame_type == FrameType::Inter);
-        let mut horizon = if ending {
+        let horizon = if ending {
             frames
         } else if start < self.debt_end {
             frames.max(VBR_DEBT_FRAMES)
@@ -719,27 +719,44 @@ impl RateController for Vbr {
         if ending {
             drift = drift.min(i128::from(self.excess).max(0));
         }
-        let after_key = first.is_some_and(|f| f.frame_index == 1);
-        if cbr && after_key && start >= self.debt_end && !ending && !terminal && drift > 0 {
-            match trial {
-                "early" | "bridge" | "repay" | "roll" | "slow" | "fast" | "fit" => {
-                    horizon = horizon.max(VBR_DEBT_FRAMES);
+        let after_key = inter && first.is_some_and(|f| f.frame_index == 1);
+        let ten = first.is_some_and(|f| f.bit_depth == BitDepth::Ten);
+        if after_key && !ending && !terminal && drift > 0 {
+            let initial = INITIAL_MODEL_Q8[0] << if ten { 2 } else { 0 };
+            let [detail, flat] = self.model_q8[0][0];
+            let k = detail.or(flat).unwrap_or(initial);
+            let scaled = (u128::from(k) * 256 / u128::from(initial)).min(4096) as i128;
+            let debt = drift.min(i128::from(self.excess)).max(0);
+            let share = if cbr && start >= self.debt_end {
+                match trial {
+                    "basehalf" | "plus" | "open" => 256,
+                    "thresh" if scaled <= 384 => 256,
+                    "safe" if scaled <= 512 => 256,
+                    "third" => 171,
+                    "depth" if ten => 256,
+                    "steady" | "depth" => 128,
+                    "conserve" => (640 - scaled).clamp(0, 256),
+                    "model" => (512 - scaled).clamp(0, 256),
+                    "surprise" => (scaled - 128).clamp(0, 256),
+                    "weighted" => (384 - scaled / 2).clamp(0, 256),
+                    "soft" => (debt * 512 / i128::from(target.max(1))).min(256),
+                    "quiet" => (768 - 2 * scaled).clamp(0, 256),
+                    "runtime" | "" => (768 - scaled).clamp(0, 256),
+                    _ => 0,
                 }
-                "time" | "project" | "scheduled" => {
-                    let target = i128::from(target);
-                    drift = drift * target / (target + drift);
+            } else if !cbr && ten && frames >= 24 {
+                match trial {
+                    "v24" | "v32" | "v40" | "v48" => 256,
+                    "vsoft" => 128,
+                    _ => 0,
                 }
-                "half" | "halfroll" | "tiny" => drift /= 2,
-                "third" | "smooth" | "small" | "" => drift = drift * 2 / 3,
-                _ => {}
-            }
-        }
-        if start < self.debt_end {
-            horizon = match trial {
-                "debt16" | "key28short" => frames.max(16),
-                "debt24" | "key28steady" => frames.max(24),
-                _ => horizon,
+            } else {
+                0
             };
+            drift = drift - debt + debt * (512 - share) / 512;
+            if std::env::var_os("SPLOT_RC_TRACE").is_some() {
+                eprintln!("RCestimate {initial} {k} {scaled} {debt} {share}");
+            }
         }
         let repaid = drift * i128::from(frames) / i128::from(horizon.max(1));
         let budget = target
@@ -749,7 +766,13 @@ impl RateController for Vbr {
         let credit = -self.drift.min(0);
         let buffer_high = cbr && credit > self.drift_limits.0 / 2;
         let min = if inter && !is_first && !buffer_high {
-            let extra = credit * i64::from(INTER_QINDEX_DROP) / self.drift_limits.0.max(1);
+            let short = cbr && !matches!(trial, "stock" | "basehalf" | "runtime" | "open");
+            let limit = if short {
+                self.drift_limits.0.min(target)
+            } else {
+                self.drift_limits.0
+            };
+            let extra = credit.min(limit) * i64::from(INTER_QINDEX_DROP) / limit.max(1);
             let drop = INTER_QINDEX_DROP + extra as u16;
             self.base.saturating_sub(drop).clamp(1, max)
         } else {
@@ -763,15 +786,14 @@ impl RateController for Vbr {
             && window[1..].iter().all(|f| f.frame_type == FrameType::Inter);
         let budget = if startup && trial != "stock" {
             let period = match trial {
-                "key20" => 20,
-                "key26" => 26,
-                "key28" | "key28short" | "key28steady" | "key28long" => 28,
-                "key32" => 32,
+                "v32" | "vsoft" => 32,
+                "v40" | "vkey" => 40,
+                "v48" => 48,
                 _ => VBR_DEBT_FRAMES - VBR_HORIZON_FRAMES,
             };
             let loan = (period - frames).max(0);
-            if loan > 0 && trial != "instant" {
-                self.debt_end = if trial == "key28long" { 16 } else { end };
+            if loan > 0 && !matches!(trial, "v32" | "v40" | "v48" | "vsoft") {
+                self.debt_end = end;
             }
             budget.saturating_add(loan * self.frame_bits as i64)
         } else {
@@ -785,18 +807,11 @@ impl RateController for Vbr {
             window.iter().try_fold(budget as u64, debit).is_some()
         });
         let gap = min.saturating_sub(desired);
-        let release = match trial {
-            "repay" | "smooth" | "scheduled" => gap / 4,
-            "early" | "time" | "half" | "third" | "stock" | "roll" | "halfroll" | "slow" | "fast"
-            | "fit" => 0,
-            "small" if credit > 0 => gap / 8,
-            "tiny" if credit > 0 => gap / 12,
-            "bridge" | "project" | "" if credit > 0 => gap / 6,
-            "firm" if credit > 0 => gap / 3,
-            _ if credit > 0 => gap / 4,
-            _ => 0,
-        }
-        .min(INTER_QINDEX_DROP);
+        let release = if trial == "open" && credit > 0 {
+            (gap * 2 / 3).min(INTER_QINDEX_DROP)
+        } else {
+            0
+        };
         if std::env::var_os("SPLOT_RC_TRACE").is_some() {
             eprintln!(
                 "RCwindow {start} {frames} {ending} {target} {budget} {} {} {} {min} {desired} {release} {terminal}",
@@ -860,9 +875,6 @@ pub struct Cbr {
     buffer_bits: u64,
     /// The predicted drift of the frames of this wave that have a qindex.
     pending: i64,
-    left: Vec<FramePlanInfo>,
-    length: usize,
-    gain: i64,
 }
 
 impl Cbr {
@@ -891,9 +903,6 @@ impl Cbr {
             vbr,
             buffer_bits,
             pending: 0,
-            left: Vec::new(),
-            length: 0,
-            gain: 0,
         })
     }
 }
@@ -901,70 +910,12 @@ impl Cbr {
 impl RateController for Cbr {
     fn plan_window(&mut self, window: &[FramePlanInfo]) {
         self.vbr.plan_window(window);
-        self.left.clear();
-        let method = std::env::var("SPLOT_RC_TRIAL").unwrap_or_default();
-        let trial = method.as_str();
-        self.gain = match trial {
-            "roll" | "halfroll" | "late" | "even" | "earlyroll" | "final" => 6,
-            "slow" => 3,
-            "fast" | "slowstart" => 9,
-            "fit" | "feedback" => 12,
-            "recede" => 18,
-            _ => 0,
-        };
-        let applies = window.first().is_some_and(|f| {
-            f.frame_type == FrameType::Inter && !f.is_screen && (f.end_of_input || trial == "even")
-        });
-        if applies && self.gain != 0 {
-            self.left.extend(window.iter().rev().copied());
-        }
-        self.length = self.left.len();
     }
 
     /// The VBR qindex, raised until the predicted frame fits the buffer and
     /// the room left after one frame budget drains.
     fn frame_qp(&mut self, info: &FramePlanInfo) -> u16 {
         let mut qindex = self.vbr.frame_qp(info);
-        if self
-            .left
-            .last()
-            .is_some_and(|f| f.frame_index == info.frame_index)
-        {
-            let study = std::env::var("SPLOT_RC_TRIAL").unwrap_or_default();
-            let trial = study.as_str();
-            let count = self.left.len();
-            let actual = self.vbr.drift.saturating_add(self.pending);
-            let remaining = (count as i64).saturating_mul(self.vbr.frame_bits as i64);
-            let bits = remaining.saturating_sub(actual);
-            let estimate = self.left.iter().fold(0u64, |sum, f| {
-                let q = with_offset(self.vbr.base, f.qindex_offset, f.bit_depth);
-                sum.saturating_add(self.vbr.predict(f, q))
-            });
-            let delta = log2_q8(estimate) - log2_q8(bits.max(1) as u64);
-            let shift = (delta * self.gain / 256).clamp(-12, 12) as i16;
-            let active = match trial {
-                "earlyroll" => true,
-                "late" | "slowstart" => count <= self.length / 2,
-                _ => count < self.length,
-            };
-            if active {
-                let shift = match trial {
-                    "final" => shift.min(0),
-                    "slowstart" => shift.max(-8),
-                    _ => shift,
-                };
-                qindex = qindex
-                    .saturating_add_signed(shift)
-                    .clamp(1, max_qindex(info.bit_depth));
-                if std::env::var_os("SPLOT_RC_TRACE").is_some() {
-                    eprintln!(
-                        "RCwave {} {count} {actual} {bits} {estimate} {shift} {qindex}",
-                        info.frame_index
-                    );
-                }
-            }
-            self.left.pop();
-        }
         let level = (self.buffer_bits as i64 / 2)
             .saturating_add(self.vbr.drift)
             .saturating_add(self.pending)

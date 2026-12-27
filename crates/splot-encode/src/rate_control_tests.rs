@@ -117,6 +117,47 @@ fn short_cbr_stream_spends_credit_after_motion_slows() {
 }
 
 #[test]
+fn short_cbr_stream_keeps_spending_after_an_expensive_key() {
+    let frame_bits = 200_000 / 30;
+    for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+        let mut cbr = Cbr::new(200, (1000, 500), (30, 1)).unwrap();
+        let k = 24 << (bit_depth.bits() - 8);
+        let mut spent = 0u64;
+        for (start, count) in [(0, 1), (1, 16), (17, 16), (33, 16)] {
+            let end = (start + 24).min(49);
+            let frames: Vec<_> = (start..end)
+                .map(|i| {
+                    let mut frame = if i == 0 {
+                        plan(i, FrameType::Key, -20)
+                    } else {
+                        plan(i, FrameType::Inter, 0)
+                    };
+                    if i == 0 {
+                        frame.complexity *= 9;
+                    }
+                    frame.bit_depth = bit_depth;
+                    frame.end_of_input = end == 49;
+                    frame
+                })
+                .collect();
+            cbr.plan_window(&frames);
+            for f in &frames[..count] {
+                let qp = cbr.frame_qp(f);
+                let bits = if f.frame_index == 0 {
+                    13 * frame_bits
+                } else {
+                    k * f.complexity / step(qp, bit_depth)
+                };
+                cbr.update(&stats(f.frame_index, qp, bits));
+                spent += bits;
+            }
+        }
+        let target = 49 * frame_bits;
+        assert!(spent.abs_diff(target) * 20 < target, "{bit_depth:?} {spent}");
+    }
+}
+
+#[test]
 fn the_opening_key_borrows_only_when_the_reference_can_live_on() {
     let q = |len, end_of_input| {
         let bit_depth = BitDepth::Ten;

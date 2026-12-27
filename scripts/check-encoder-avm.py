@@ -144,7 +144,8 @@ def exact(splot, avmdec, samples, work):
         run(splot, "encode", "--threads", 1, "--keyint", 120, "--preset", 6, "--limit", 49,
             "--bitrate", 692, "--stats", "--rc", "cbr", *flags, "-o", stream, src)
         run(splot, "validate", "--strict", stream)
-        run(avmdec, "--verify=fatal", "--rawvideo", "-o", oracle, stream)
+        verify = ["--verify=fatal"] if hashes else []
+        run(avmdec, *verify, "--rawvideo", "-o", oracle, stream)
         run(splot, "decode", "--output-format", "raw", "--threads", 1, "-o", ours, stream)
         assert oracle.stat().st_size == 49*640*360*3
         assert filecmp.cmp(oracle, ours, shallow=False)

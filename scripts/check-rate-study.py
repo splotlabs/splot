@@ -155,6 +155,8 @@ def measure(job):
     extra = dict(cpu=cpu, rss=usage.ru_maxrss, pad=pad, late=late, spill=overflow,
                  timing=(len(packets) == n and all(i == p for i, (p, _) in enumerate(packets))),
                  drift=drift, burst=burst, coded=coded, last=ys[-1])
+    if "xpsnr_y" in rows[0]:
+        extra["x"] = min(300., sum(float(r["xpsnr_y"]) for r in rows)/len(rows))
     if env.get("SPLOT_RC_STATS") and variant not in ("base", "pre", "post"):
         extra["recode"] = stderr.count("RCrecode")
     if n > 32:
@@ -170,8 +172,13 @@ def measure(job):
             low, level, groups, round(wall, 2), digest(path), len(packets), extra]
     log = ["RCdata " + json.dumps(data, separators=(",", ":"))]
     if trace:
-        log.append("RCpackets " + key + " " + json.dumps(packets, separators=(",", ":")))
-        log.extend("RCtrace " + key + " " + line for line in stderr.splitlines() if line.startswith("RC"))
+        if clip == "lanczos":
+            log.append("RCpackets " + key + " " + json.dumps(packets, separators=(",", ":")))
+        for line in stderr.splitlines():
+            if line.startswith("RCframe") and clip != "lanczos" and line.split()[4] != "0":
+                continue
+            if line.startswith("RC"):
+                log.append("RCtrace " + key + " " + line)
     return data, "\n".join(log), ys, packets
 
 
@@ -423,63 +430,106 @@ for key, clip in dev.items():
     scale(sources[clip], sources[key], 49, *dim, "yuv420p10le" if key == "d" else "yuv420p")
 
 
-
 point = ("lanczos", "cbr", 6, 49, 692)
-variants = ["early","half","third","time","bridge","project","small","tiny","roll","slow","fit","halfroll","scheduled","smooth"]
-tracing.update([(*point, v) for v in ("roll", "time", "head", "half")])
-exact = run([(*point, v) for v in ("base", "head", *variants)])
-assert exact[0][0][14] == "f04f79dd12f94dd03326354e06b6bd31e1125918aaa156592011bb5e6f60e68e"
+cases = ["base", "stock", "head", "norm", "basehalf", "plus", "thresh", "safe", "conserve",
+         "model", "surprise", "depth", "soft", "quiet", "weighted", "third"]
+tracing.update([(*point, v) for v in ("stock", "head", "basehalf")])
+exact = run([(*point, v) for v in cases])
+assert exact[0][0][14] == exact[1][0][14] == "f04f79dd12f94dd03326354e06b6bd31e1125918aaa156592011bb5e6f60e68e"
 frame_pairs(exact)
-
-# Use the already calibrated targets from the previous release comparison.
-targets = [["d",33,1005],["d",33,454],["d",33,203],["d",33,89],["d",49,955],["d",49,403],["d",49,169],["d",49,71],["p",33,521],["p",33,300],["p",33,157],["p",33,73],["p",49,443],["p",49,237],["p",49,118],["p",49,55],["s",33,520],["s",33,191],["s",33,64],["s",33,27],["s",49,503],["s",49,183],["s",49,58],["s",49,25],["v",33,443],["v",33,172],["v",33,45],["v",33,13],["v",49,435],["v",49,163],["v",49,39],["v",49,12]]
-runs = run([(c, "cbr", 6, n, t, v) for c,n,t in targets
-            for v in ("head", *variants)])
-
-
-fetch([roller])
-sources["roller"] = work / "roller-200.y4m"
-decode(roller, sources["roller"], 200)
-probe = run([("roller", "vbr", p, 33, 2500, v) for p in (8, 10)
-             for v in ("base", "head", "key20", "key28")])
-probe += run([("drive", "vbr", 6, 33, 2500, v) for v in ("base", "head", "key28", "key32")])
-frame_pairs(probe)
-
-
-def availability():
-    # Probe raw input headers only. Do not encode or inspect the final panel during development.
-    import urllib.request
-    for name in ("y4m/akiyo_cif.y4m", "y4m/mobile_cif.y4m", "y4m/crew_cif.y4m",
-                 "ElFuente/Netflix_BoxingPractice_4096x2160_60fps_10bit_420.y4m",
-                 "ElFuente/Netflix_SquareAndTimelapse_4096x2160_60fps_10bit_420.y4m"):
-        url = "https://media.xiph.org/video/derf/" + name
-        req = urllib.request.Request(url, headers={"Range": "bytes=0-159"})
-        try:
-            with urllib.request.urlopen(req, timeout=15) as r:
-                header = r.readline(160)
-                print("RCavailable", name, r.status, header[:125] if header.startswith(b"YUV4MPEG2") else "unexpected header", flush=True)
-        except OSError as err:
-            print("RCunavailable", name, str(err)[:144], flush=True)
-
-
-availability()
-
-
 panel = {
     "aerial": "Aerial3200_1920x1080_5994_10bit_420_qp135_551f.ivf",
     "bees": "Vertical_bees_2997_1080x1920_qp135_150f.ivf",
     "dota": "DOTA2_1920x1080_60_8bit_420_qp110_130f.ivf",
     "ocean": "Noise_Ocean_1920x1080_60fps_filmgrain_qp135_130f.ivf"
 }
-compressed(panel, ("aerial", "bees", "ocean", "dota"))
-generated()
-scenes = [*panel, "change", "cuts"]
-short = sample_grid(scenes, (33, 49), ["base","head","early","half","time","third","project","roll"], quality=False)
-
-
-modes["multi"] = ("cbr", ["--keyint", "32"], 1000, 500)
-modes["witness"] = ("crf", ["--keyint", "32"], 1000, 500)
-long = sample_grid(["aerial", "bees", "ocean", "change"], (129,),
-                   ["base", "head", "early", "half", "time"], qs=(26, 34, 42), mode="multi",
-                   label="witness", quality=False)
-qualities(exact + probe + [x for x in short if x[0][5] in ("base", "head")])
+compressed(panel, ())
+targets = [
+    ["d",33,1005],
+    ["d",33,454],
+    ["d",33,203],
+    ["d",33,89],
+    ["d",49,955],
+    ["d",49,403],
+    ["d",49,169],
+    ["d",49,71],
+    ["p",33,521],
+    ["p",33,300],
+    ["p",33,157],
+    ["p",33,73],
+    ["p",49,443],
+    ["p",49,237],
+    ["p",49,118],
+    ["p",49,55],
+    ["s",33,520],
+    ["s",33,191],
+    ["s",33,64],
+    ["s",33,27],
+    ["s",49,503],
+    ["s",49,183],
+    ["s",49,58],
+    ["s",49,25],
+    ["v",33,443],
+    ["v",33,172],
+    ["v",33,45],
+    ["v",33,13],
+    ["v",49,435],
+    ["v",49,163],
+    ["v",49,39],
+    ["v",49,12],
+    ["aerial",33,765],
+    ["aerial",33,429],
+    ["aerial",33,244],
+    ["aerial",33,140],
+    ["aerial",33,72],
+    ["aerial",49,689],
+    ["aerial",49,357],
+    ["aerial",49,196],
+    ["aerial",49,103],
+    ["aerial",49,53],
+    ["bees",33,554],
+    ["bees",33,291],
+    ["bees",33,161],
+    ["bees",33,86],
+    ["bees",33,46],
+    ["bees",49,510],
+    ["bees",49,260],
+    ["bees",49,136],
+    ["bees",49,69],
+    ["bees",49,35],
+    ["dota",33,1135],
+    ["dota",33,704],
+    ["dota",33,405],
+    ["dota",33,210],
+    ["dota",33,96],
+    ["dota",49,1101],
+    ["dota",49,663],
+    ["dota",49,366],
+    ["dota",49,179],
+    ["dota",49,81],
+    ["ocean",33,100],
+    ["ocean",33,52],
+    ["ocean",33,30],
+    ["ocean",33,19],
+    ["ocean",33,13],
+    ["ocean",49,96],
+    ["ocean",49,47],
+    ["ocean",49,28],
+    ["ocean",49,17],
+    ["ocean",49,11]
+]
+tracing.update([(c, "cbr", 6, n, t, "stock") for c, n, t in targets])
+jobs = []
+for i, (c, n, t) in enumerate(targets):
+    order = [v for v in cases if v not in ("basehalf", "base", "safe", "thresh", "quiet", "weighted")]
+    order += ["runtime", "steady"]
+    if i % 2:
+        order.reverse()
+    jobs.extend((c, "cbr", 6, n, t, v) for v in order)
+short = run(jobs)
+frame_pairs(short)
+# Separately check whether the longer high-depth VBR lookahead also benefits.
+tracing.add(("drive", "vbr", 6, 33, 2500, "stock"))
+vbr = run([("drive", "vbr", 6, 33, t, v) for t in (1000, 2500, 5000, 10000)
+           for v in ("stock", "v24", "v32", "v40", "v48", "vkey")])
+qualities(exact + [x for x in vbr if x[0][4] == 2500])
