@@ -4512,7 +4512,7 @@ module = "crates/splot-encode/src/encoder.rs"
 change_id = "encoder-context-receive-packet"
 owner = "encoder"
 risk = "low"
-notes = "Encoder::receive_packet returns one Annex B temporal unit per output frame: the hidden frames coded since the last packet and one shown or show-existing frame, with the display index, the pts and the frame type of the output frame, a random access flag for a closed-loop key frame, and the FrameStats (bits, PSNR) of each coded frame. The display index identifies the input frame across reordering and reconfiguration. The frame coder is ENC-INTRA-KEYFRAME-DC with ENC-INTER-FRAME-HEADERS. Encoder::start_decision_trace captures a bounded trace of the decisions of selected frames: each coding of a frame with its quantizer, measured bits and buffer room, partition and mode trials with their rate, distortion and outcome, and the committed partition nodes under the identity of decoder block evidence. A capture does not change the packets."
+notes = "Encoder::receive_packet returns one Annex B temporal unit per output frame: the hidden frames coded since the last packet and one shown or show-existing frame, with the display index, the pts and the frame type of the output frame, a random access flag for a closed-loop key frame, and the FrameStats (bits, PSNR, XPSNR) of each coded frame. The display index identifies the input frame across reordering and reconfiguration. The frame coder is ENC-INTRA-KEYFRAME-DC with ENC-INTER-FRAME-HEADERS. Encoder::start_decision_trace captures a bounded trace of the decisions of selected frames: each coding of a frame with its quantizer, measured bits and buffer room, partition and mode trials with their rate, distortion and outcome, and the committed partition nodes under the identity of decoder block evidence. A capture does not change the packets."
 
 [feature.status]
 mapped = "done"
@@ -5146,6 +5146,37 @@ perf = "done"
 
 [feature.proof]
 tests = ["xtask/src/encode_perf.rs", "xtask/src/bd_rate.rs"]
+fixtures = []
+diagnostics = []
+
+[[feature]]
+id = "ENC-XPSNR"
+name = "XPSNR of encoded frames"
+category = "encoder"
+kind = "encoder-api"
+spec_sections = []
+sources = []
+crate = "splot-encode"
+module = "crates/splot-encode/src/xpsnr.rs"
+change_id = "encode-xpsnr"
+owner = "encoder"
+risk = "low"
+notes = "XPSNR weighs the squared error of each luma block, and of the chroma blocks below it, by the reciprocal of the activity of the source block: the mean output of a high-pass filter plus twice the mean change between frames (first order below 32 frames per second, second order from there). Encoder::send_frame measures the activity of each frame in display order, so FrameStats has XPSNR and PSNR of each plane whatever the coding order is; --stats prints both and the progress line shows XPSNR-Y. A frame that Config::resize_schedule codes in another size has XPSNR NaN. xpsnr::Evaluator measures a decoded video against its source. The kernels activity_sums and sse_blocks are generic over the SIMD level and the sample type. Checked on 2026-12-27 against the xpsnr filter of FFmpeg 9.1 with the source as its first input: 19 formats of three clips and seven synthetic videos, 8 and 10 bits, 4:0:0 to 4:4:4, 40x40 to 3840x2160, 24 to 60 frames per second; no frame and no video differs by more than 0.0002 dB (limit 0.001 dB). CI compares the synthetic videos with the recorded numbers and does not run FFmpeg."
+
+[feature.status]
+mapped = "done"
+types = "done"
+parse = "not-applicable"
+validate = "not-applicable"
+write = "not-applicable"
+encode = "not-applicable"
+decode_check = "not-applicable"
+tests = "done"
+avm_diff = "not-applicable"
+perf = "not-applicable"
+
+[feature.proof]
+tests = ["crates/splot-encode/src/xpsnr_tests.rs", "crates/splot-encode/src/kernels/activity.rs", "crates/splot-encode/src/intra_frame_tf_tests.rs"]
 fixtures = []
 diagnostics = []
 
@@ -18752,7 +18783,7 @@ module = "crates/splot-cli/src/commands/encode.rs"
 change_id = "encode-cli-y4m-to-ivf"
 owner = "cli"
 risk = "medium"
-notes = "splot encode reads Y4M (file or stdin), builds Config from the stream header and --qp/--preset/--threads/--keyint, sends frames up to --limit, and writes AV02 IVF, or with --output-format annexb (2026-11-22) the temporal units back to back as raw AV2 Annex B with no container header; --stats prints frame,qp,bits,psnr_y,psnr_u,psnr_v CSV lines. Unsupported input (bit depth other than 8/10, non-4:2:0) fails before the output file is created. Encoding fails with Unsupported until the frame coder is wired."
+notes = "splot encode reads Y4M (file or stdin), builds Config from the stream header and --qp/--preset/--threads/--keyint, sends frames up to --limit, and writes AV02 IVF, or with --output-format annexb (2026-11-22) the temporal units back to back as raw AV2 Annex B with no container header; --stats prints frame,pts,qp,bits,psnr_y,psnr_u,psnr_v,xpsnr_y,xpsnr_u,xpsnr_v CSV lines. Unsupported input (bit depth other than 8/10, non-4:2:0) fails before the output file is created. Encoding fails with Unsupported until the frame coder is wired."
 
 [feature.status]
 mapped = "done"

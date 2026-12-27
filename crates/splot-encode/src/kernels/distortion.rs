@@ -16,7 +16,7 @@ use fearless_simd::{
     u32x4, u32x8, u64x4,
 };
 use splot_core::simd::SimdBackend;
-use splot_recon::ReconSample;
+use splot_recon::{PlaneSlice, ReconSample};
 
 mod source;
 pub(crate) use source::{read_column, source_intra};
@@ -667,6 +667,75 @@ pub(crate) fn sse_rows<'a, T: ReconSample>(
     rows: impl Iterator<Item = (&'a [T], &'a [T])>,
 ) -> u64 {
     super::encode_simd!(backend, simd => error_moments::<_, _, false>(simd, rows).1)
+}
+
+/// The rows of pairs of squared 10-bit differences whose sum fits a `u32`.
+const MAX_PAIR_ROWS: usize = 2048;
+
+/// The SSE of each block of `(width, height)` samples of two planes, in raster
+/// order. `width` is even, or not less than that of `a`. The rows of `b` can be
+/// longer than those of `a`.
+pub(crate) fn sse_blocks<T: ReconSample>(
+    backend: Option<SimdBackend>,
+    a: PlaneSlice<'_, T>,
+    b: PlaneSlice<'_, T>,
+    block: (usize, usize),
+) -> Vec<u64> {
+    super::encode_simd!(backend, simd => block_errors(simd, a, b, block))
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn block_errors<S: Simd, T: ReconSample>(
+    simd: S,
+    a: PlaneSlice<'_, T>,
+    b: PlaneSlice<'_, T>,
+    (width, height): (usize, usize),
+) -> Vec<u64> {
+    let columns = a.width().div_ceil(width);
+    let mut sums = vec![0; columns * a.height().div_ceil(height)];
+    let mut line = vec![0; a.width().div_ceil(16) * 8];
+    let add = {
+        #[inline(always)]
+        |out: &mut [u32; 8], [a, b]: [&[T; 16]; 2]| {
+            let change = (T::lanes(simd, a) - T::lanes(simd, b)).cast_signed();
+            let squares = change.pairwise_dot_product(change).cast_unsigned();
+            (u32x8::load_array_ref(simd, out) + squares).store_array(out);
+        }
+    };
+    for y in 0..a.height() {
+        let [(groups_a, last_a), (groups_b, last_b)] =
+            [a, b].map(|plane| plane.row(y)[..a.width()].as_chunks());
+        let out = line.as_chunks_mut().0;
+        for ((out, a), b) in out.iter_mut().zip(groups_a).zip(groups_b) {
+            add(out, [a, b]);
+        }
+        if let (Some(out), false) = (out.last_mut(), last_a.is_empty()) {
+            let last = [last_a, last_b].map(|last| {
+                let mut group = [T::default(); 16];
+                super::copy_short(&mut group[..last.len()], last);
+                group
+            });
+            add(out, last.each_ref());
+        }
+        let next = y + 1;
+        if next % height == 0 || next == a.height() || next % MAX_PAIR_ROWS == 0 {
+            let blocks = line[..a.width().div_ceil(2)].chunks(width.div_ceil(2));
+            for (sum, block) in sums[y / height * columns..].iter_mut().zip(blocks) {
+                let (groups, last) = block.as_chunks();
+                for group in groups {
+                    *sum += sum_pairs(u32x8::load_array_ref(simd, group));
+                }
+                if !last.is_empty() {
+                    let mut group = [0; 8];
+                    super::copy_short(&mut group[..last.len()], last);
+                    *sum += sum_pairs(u32x8::load_array(simd, group));
+                }
+            }
+            line.fill(0);
+        }
+    }
+    sums
 }
 
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]

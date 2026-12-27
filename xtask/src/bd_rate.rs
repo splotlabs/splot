@@ -331,14 +331,11 @@ fn parse_stats(csv: &str, frame_rate: f64, frames: usize) -> Result<Point> {
     let (mut bits, mut noise, mut count) = (0.0, [0.0; 3], 0);
     for line in csv.lines().skip(1) {
         let fields: Vec<&str> = line.split(',').collect();
-        let [_, _, _, frame_bits, planes @ ..] = fields.as_slice() else {
+        let [_, _, _, frame_bits, y, u, v, ..] = fields.as_slice() else {
             bail!("unexpected line {line}");
         };
-        if planes.len() != noise.len() {
-            bail!("unexpected line {line}");
-        }
         bits += frame_bits.parse::<f64>()?;
-        for (sum, psnr) in noise.iter_mut().zip(planes) {
+        for (sum, psnr) in noise.iter_mut().zip([y, u, v]) {
             *sum += 10f64.powf(-psnr.parse::<f64>()? / 10.0);
         }
         count += 1;

@@ -48,7 +48,7 @@ fn encode_reports_each_pass_and_keeps_its_output() {
     assert_contains_all(lines[1], &["pass 1/2", "frame 5/5", " fps", "x"]);
     assert_contains_all(
         lines[2],
-        &["pass 2/2", "frame 5/5", " fps", "b/s", "B", "PSNR-Y"],
+        &["pass 2/2", "frame 5/5", " fps", "b/s", "B", "XPSNR-Y"],
     );
     let (_, whole) = encode("--preset 10 --threads 2 --progress on");
     assert_contains_all(&whole, &["encode  ", "frame 6/6"]);
@@ -134,7 +134,7 @@ fn decode_bitrate_ignores_the_timestamp_unit_and_the_layer_count() {
 }
 
 #[test]
-fn an_exactly_coded_frame_keeps_the_mean_psnr_finite() {
+fn an_exactly_coded_frame_keeps_the_mean_xpsnr_finite() {
     let mut y4m = b"YUV4MPEG2 W64 H64 F30:1 Ip A1:1 C420jpeg\n".to_vec();
     y4m.extend_from_slice(b"FRAME\n");
     y4m.extend([128; 64 * 64 * 3 / 2]);
@@ -147,7 +147,7 @@ fn an_exactly_coded_frame_keeps_the_mean_psnr_finite() {
     let stats = String::from_utf8(run.stdout).expect("UTF-8");
     assert!(stats.contains("inf"), "{stats}");
     assert!(
-        shown.contains("PSNR-Y ") && !shown.contains("inf"),
+        shown.contains("XPSNR-Y ") && !shown.contains("inf"),
         "{shown}"
     );
 }
