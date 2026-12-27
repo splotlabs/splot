@@ -6,7 +6,7 @@
 use fearless_simd::{Bytes as _, Simd, SimdBase as _, i32x4, i64x2};
 use splot_core::simd::SimdBackend;
 
-use crate::inverse_transform::{InverseTransform1dType, Kernel1d, select_kernel};
+use crate::inverse_transform::{InverseTransform1dType, select_kernel};
 use crate::inverse_transform_2d_8bit::{Transform8, inverse_transform_2d_8bit};
 use crate::{BitDepth, ReconError, Result};
 
@@ -129,23 +129,15 @@ pub struct DctWeights {
 }
 
 fn dct_weights(len: usize, output: usize) -> Option<[i32; MAX_DIM]> {
-    fn column<const N: usize>(kernel: &[[i32; N]; N], output: usize) -> [i32; MAX_DIM] {
-        let mut weights = [0; MAX_DIM];
-        for (weight, row) in weights.iter_mut().zip(kernel) {
-            *weight = row[output];
-        }
-        weights
-    }
     if output >= len {
         return None;
     }
-    match select_kernel(len, InverseTransform1dType::Dct)? {
-        Kernel1d::N4(k) => Some(column(k, output)),
-        Kernel1d::N8(k, false) => Some(column(k, output)),
-        Kernel1d::N16(k, false) => Some(column(k, output)),
-        Kernel1d::N32(k) => Some(column(k, output)),
-        _ => None,
+    let kernel = select_kernel(len, InverseTransform1dType::Dct)?;
+    let mut weights = [0; MAX_DIM];
+    for (i, dst) in weights[..len].iter_mut().enumerate() {
+        *dst = kernel.row(i).0[output];
     }
+    Some(weights)
 }
 
 impl crate::InverseTransform2dOuter {

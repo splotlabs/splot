@@ -1176,12 +1176,7 @@ fn transform<S: Simd>(
         && (1..=2).contains(&rows.coded)
         && let Some((kernel, true)) = col
     {
-        let (dc, ac): (i32, &[i32]) = match kernel {
-            Kernel1d::N4(k) => (k[0][0], &k[1]),
-            Kernel1d::N8(k, _) => (k[0][0], &k[1]),
-            Kernel1d::N16(k, _) => (k[0][0], &k[1]),
-            Kernel1d::N32(k) => (k[0][0], &k[1]),
-        };
+        let (dc, ac) = (kernel.row(0).0[0], kernel.row(1).0);
         let chunks = pass.w / 8;
         let input = scratch.as_chunks::<8>().0;
         for c in 0..chunks {
@@ -1261,19 +1256,15 @@ const fn identity_scale(len: usize) -> i32 {
 
 fn first_kernel_row(pass: Pass1d, len: usize) -> [i32; 32] {
     let mut row = [0; 32];
-    let (first, reversed): (&[i32], bool) = match pass {
-        None => {
-            row[0] = identity_scale(len);
-            return row;
+    if let Some((kernel, _)) = pass {
+        let (first, reversed) = kernel.row(0);
+        let dst = &mut row[..first.len()];
+        dst.copy_from_slice(first); // splot-copy-ok: expand the first transform matrix row into the 32-entry DC weights.
+        if reversed {
+            dst.reverse();
         }
-        Some((Kernel1d::N4(k), _)) => (&k[0], false),
-        Some((Kernel1d::N8(k, reversed), _)) => (&k[0], reversed),
-        Some((Kernel1d::N16(k, reversed), _)) => (&k[0], reversed),
-        Some((Kernel1d::N32(k), _)) => (&k[0], false),
-    };
-    let len = first.len();
-    for (i, slot) in row.iter_mut().take(len).enumerate() {
-        *slot = first[if reversed { len - 1 - i } else { i }];
+    } else {
+        row[0] = identity_scale(len);
     }
     row
 }
