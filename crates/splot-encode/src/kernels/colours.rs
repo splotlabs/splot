@@ -7,7 +7,8 @@
 
 use fearless_simd::{
     Bytes as _, Simd, SimdBase as _, SimdInt as _, SimdMask as _, SimdNarrow as _, SimdSplit as _,
-    SimdWiden as _, i8x32, i16x32, mask8x32, mask16x16, u8x32, u16x16, u16x32, u32x8, u64x4,
+    SimdWiden as _, i8x32, i16x32, mask8x32, mask16x16, u8x32, u16x16, u16x32, u32x8, u32x16,
+    u64x4,
 };
 use splot_core::simd::SimdBackend;
 use splot_recon::ReconSample;
@@ -199,6 +200,22 @@ fn lane_byte_mask<S: Simd>(mask: mask16x16<S>) -> u32 {
     mask8x32::from_vector(mask.to_vector().bitcast::<i8x32<S>>()).to_bitmask() as u32
 }
 
+/// Count occupied 8-bit bins in the complete 10-bit histogram. Signed
+/// saturation preserves zero versus nonzero even for counts above 255.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn coarse_colours<S: Simd>(simd: S, counts: &[u32]) -> usize {
+    let mut total = u32x16::splat(simd, 0);
+    for row in counts.as_chunks::<64>().0 {
+        let lanes = |i| u32x16::from_slice(simd, &row[i..i + 16]).cast_signed();
+        let lo = lanes(0).saturating_narrow(lanes(16));
+        let hi = lanes(32).saturating_narrow(lanes(48));
+        let bins = lo.saturating_narrow(hi).bitcast::<u32x16<S>>();
+        total -= bins.simd_ne(0).to_vector().cast_unsigned();
+    }
+    total.reduce_sum() as usize
+}
+
 /// Add lengths of equal-color runs to the histogram, recording each new
 /// color once. Bit i marks the last sample of a run.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
@@ -208,9 +225,10 @@ pub(crate) fn colour_runs<S: Simd>(
     block: &[u16],
     counts: &mut [u32],
     runs: &mut Vec<(u32, u16)>,
-) {
+    coarse_limit: Option<usize>,
+) -> usize {
     if block.is_empty() {
-        return;
+        return 0;
     }
     let mut start = 0;
     let mut add = {
@@ -239,6 +257,16 @@ pub(crate) fn colour_runs<S: Simd>(
     let last = u16x32::load_array_ref(simd, last_group(block, &mut [0; 32]));
     let edges = last.simd_ne(last.slide::<1>(last)).to_bitmask() as u32;
     add(pos, (edges | 1 << 31) >> (32 - (block.len() - pos)));
+    let exact = runs.len();
+    if let Some(limit) = coarse_limit
+        && exact > limit
+    {
+        let distinct = coarse_colours(simd, counts);
+        if distinct <= limit {
+            return distinct.max(2);
+        }
+    }
+    exact
 }
 
 /// Writes the index of the color nearest each sample; ties and equal colors
@@ -422,6 +450,21 @@ mod tests {
     }
 
     #[test]
+    fn coarse_histogram_keeps_only_the_high_eight_bits() {
+        let mut counts = [0; 1024];
+        for i in 0..1024 {
+            let at = (i * 397) % 1024;
+            counts[at] = [1, 256, 65_536, u32::MAX][i % 4];
+            let expected = counts
+                .chunks_exact(4)
+                .filter(|c| c.iter().any(|&v| v != 0))
+                .count();
+            let got = crate::kernels::encode_simd!(simd => coarse_colours(simd, &counts));
+            assert_eq!(got, expected);
+        }
+    }
+
+    #[test]
     fn counts_two_colours_of_a_text_edge() {
         let block: Vec<u16> = (0..64).map(|i| if i % 8 < 3 { 16 } else { 235 }).collect();
         assert_eq!(colours_simd(&block, 8), (2, 219));
@@ -440,7 +483,7 @@ mod tests {
                 }
                 let mut counts = [0; 1024];
                 let mut runs = Vec::new();
-                crate::kernels::encode_simd!(simd => colour_runs(simd, &samples, &mut counts, &mut runs));
+                crate::kernels::encode_simd!(simd => colour_runs(simd, &samples, &mut counts, &mut runs, None));
                 assert_eq!(counts, expected);
                 assert_eq!(runs.len(), expected.iter().filter(|&&c| c != 0).count());
                 for limit in [1, 7, MAX_COLOURS] {
