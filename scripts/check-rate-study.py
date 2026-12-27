@@ -97,6 +97,7 @@ def measure(job):
     env = os.environ.copy()
     if variant not in bins:
         env["SPLOT_RC_TRIAL"] = variant
+    env["SPLOT_RC_STATS"] = "1"
     trace = job in tracing
     if trace:
         env["SPLOT_RC_TRACE"] = "1"
@@ -109,10 +110,23 @@ def measure(job):
     if "--threads" not in flags and (clip not in ("drive", "roller") or n != 200):
         common += ["--threads", "1"]
     rate = ["--bitrate", str(target), "--rc", rc] if rc in ("vbr", "cbr") else ["--" + rc, str(target)]
+    if rc == "lossless":
+        rate = ["--lossless"]
     cmd = [exe, "encode", *common, "--preset", str(preset), "--limit", str(n), *rate,
            "--stats", "--progress", "off", *flags, "-o", path, source]
     stdout, stderr, wall, usage = encode(cmd, env)
     rows = sorted(csv.DictReader(io.StringIO(stdout)), key=lambda r: int(r["pts"]))
+    coded = len(rows)
+    if coded < n:
+        # Splot omits a stats row for a show-existing repeat of an identical input.
+        keyed = {int(r["pts"]): r for r in rows}
+        rows = []
+        for i in range(n):
+            if i in keyed:
+                rows.append(keyed[i])
+            else:
+                assert i > 0
+                rows.append(dict(rows[-1], bits=0))
     assert len(rows) == n, (key, len(rows), n)
     packets = []
     pad = 0
@@ -124,16 +138,11 @@ def measure(job):
             assert len(packet) == size
             pad += padding(packet)
             packets.append((pts, 8 * size))
-    budget = target * 1000 * den // num
-    level = target * initial
-    low = level
-    late = overflow = 0
-    for _, size in packets:
-        low = min(low, level - size)
-        late += int(level < size)
-        level = max(0, level - size) + budget
-        overflow += max(0, level - target * buffer)
-        level = min(level, target * buffer)
+    if "--max-bitrate" in flags:
+        limit_rate = int(flags[flags.index("--max-bitrate") + 1])
+    else:
+        limit_rate = target
+    low, level, late, overflow, drift, burst = buffer_result(packets, limit_rate, (num, den), buffer, initial)
     bits = sum(b for _, b in packets)
     y, u, v = planes(rows)
     groups = []
@@ -141,10 +150,22 @@ def measure(job):
         group = rows[lo:hi]
         if group:
             groups.append([int(group[0]["qp"]), sum(int(r["bits"]) for r in group), planes(group)[0]])
-    ys = [round(float(r["psnr_y"]), 3) for r in rows]
+    ys = [round(min(300., float(r["psnr_y"])), 3) for r in rows]
     cpu = round(usage.ru_utime + usage.ru_stime, 5)
     extra = dict(cpu=cpu, rss=usage.ru_maxrss, pad=pad, late=late, spill=overflow,
-                 timing=all(i == p for i, (p, _) in enumerate(packets)), last=ys[-1])
+                 timing=(len(packets) == n and all(i == p for i, (p, _) in enumerate(packets))),
+                 drift=drift, burst=burst, coded=coded, last=ys[-1])
+    if env.get("SPLOT_RC_STATS") and variant not in ("base", "pre", "post"):
+        extra["recode"] = stderr.count("RCrecode")
+    if n > 32:
+        extra["f32"] = [int(rows[32]["qp"]), int(rows[32]["bits"]), ys[32]]
+    if n > 64:
+        extra["f64"] = [int(rows[64]["qp"]), int(rows[64]["bits"]), ys[64]]
+    if rc == "crf" and "--max-bitrate" not in flags:
+        t = max(1, round((bits-pad)*num/(n*den*1000)))
+        extra["target"] = t
+        reserve = buffer_result(packets, t, (num, den), buffer, initial)[0]
+        extra["witness"] = reserve >= 0 and abs((bits-pad)*num/(n*den*1000*t)-1) <= 0.05 and extra["timing"]
     data = [*job, bits, round((bits-pad)*num/(n*den*1000), 5), y, (6*y+u+v)/8,
             low, level, groups, round(wall, 2), digest(path), len(packets), extra]
     log = ["RCdata " + json.dumps(data, separators=(",", ":"))]
@@ -206,64 +227,259 @@ def prepare_drive():
     print("RCinput", digest(small) == "3cf686259f0edd089fd0c7d7d35ae82dbca2d1d180cd07f1e49d67c9c22d2fd2")
 
 
-def reference(rev, label):
+def rate_settings(clip):
+    with sources[clip].open("rb") as f:
+        header = f.readline().decode().strip()
+    return tuple(map(int, next(k for k in header.split() if k.startswith("F"))[1:].split(":")))
+
+
+def buffer_result(packets, target, fps, buffer=1000, initial=500):
+    num, den = fps
+    budget = max(1, target * 1000 * den // num)
+    level = low = target * initial
+    late = overflow = 0
+    worst = maximum = spent = 0
+    for i, (pts, size) in enumerate(packets):
+        assert pts == i, (pts, i)
+        low = min(low, level - size)
+        late += int(level < size)
+        level = max(0, level - size) + budget
+        overflow += max(0, level - target * buffer)
+        level = min(level, target * buffer)
+        spent += size
+        worst = max(worst, abs(spent - budget*(i+1)))
+    for i in range(0, len(packets), 16):
+        group = packets[i:i+16]
+        maximum = max(maximum, abs(sum(b for _, b in group)-budget*len(group)))
+    return low, level, late, overflow, worst, maximum
+
+
+def sample_grid(titles, lengths, variants, preset=6, qs=(22, 28, 34, 40, 46), mode="cbr",
+                quality=True, label="crf"):
+    cases = [(k, label, preset, n, q, "base") for k in titles for n in lengths for q in qs]
+    captures = run(cases)
+    jobs = []
+    for i, (d, _, _) in enumerate(captures):
+        order = variants if i % 2 == 0 else variants[::-1]
+        jobs.extend((d[0], mode, preset, d[3], d[-1]["target"], v) for v in order)
+    results = run(list(dict.fromkeys(jobs)))
+    frame_pairs(results)
+    if quality:
+        qualities([x for x in results if x[0][5] in ("base", "head")])
+    return results
+
+
+def compare_threads(clip, n, rate, preset, mode):
+    jobs = []
+    for nt in (1, 2, 8):
+        name = f"thread{nt}{mode}"
+        modes[name] = (mode, ["--threads", str(nt), "--keyint", "32"], 1000, 500)
+        jobs.append((clip, name, preset, n, rate, "head"))
+    hashes = [d[14] for d, _, _ in run(jobs)]
+    assert len(set(hashes)) == 1, (clip, hashes)
+    print("RCthreads", clip, n, rate, preset, mode, hashes[0], flush=True)
+
+
+def metrics(entry):
+    import re
+    data, ys, packets = entry
+    clip, mode, preset, n, target, variant = data[:6]
+    key = "-".join(map(str, data[:6]))
+    path = out / (key + ".ivf")
     with tempfile.TemporaryDirectory(dir=out) as folder:
-        src = Path(folder)
-        with subprocess.Popen(["git", "archive", "--format=tar", rev], stdout=subprocess.PIPE) as archive:
-            subprocess.run(["tar", "-xf", "-", "-C", src], stdin=archive.stdout, check=True)
-        if archive.returncode:
-            raise RuntimeError("git archive failed")
-        target = src / "target"
-        subprocess.run(["cargo", "build", "--release", "-p", "splot-cli", "--locked",
-                        "--target-dir", target], cwd=src, check=True)
-        dest = out / ("splot-" + rev[:9])
-        shutil.copy2(target / "release" / "splot", dest)
-        bins[label] = dest
-        print("RCbinary", label, rev, digest(dest), flush=True)
+        folder = Path(folder)
+        dec = folder.resolve() / "test.y4m"
+        subprocess.run([base, "decode", path, "--threads", "1", "--output-format", "y4m", "-o", dec],
+                       capture_output=True, check=True)
+        filters = (f"[0:v]trim=end_frame={n},settb=1/25,setpts=N,split=2[a][b];"
+                   f"[1:v]trim=end_frame={n},settb=1/25,setpts=N,split=2[c][d];"
+                   "[a][c]libvmaf=n_threads=1:log_fmt=json:log_path=scores.json[v];"
+                   "[b][d]ssim=stats_file=ssim.txt[s]")
+        cmd = [ffmpeg.resolve(), "-nostdin", "-v", "error", "-filter_complex_threads", "1", "-threads", "1",
+               "-i", dec, "-threads", "1", "-i", sources[clip].resolve(),
+               "-filter_complex", filters, "-map", "[v]", "-map", "[s]", "-f", "null", "-"]
+        subprocess.run(cmd, check=True, cwd=folder)
+        scores = json.loads((folder / "scores.json").read_text())
+        ssim = [float(t) for t in re.findall(r"All:([0-9.]+)", (folder / "ssim.txt").read_text())]
+        vmaf = [f["metrics"]["vmaf"] for f in scores["frames"]]
+        assert len(ssim) == n == len(vmaf), (key, len(vmaf), len(ssim), n)
+        return sum(vmaf)/n, -10 * math.log10(max(1.e-12, 1-sum(ssim)/n)), min(vmaf)
 
 
-print("Rate study: downloading checksum-pinned FFmpeg 8.1 and building the two reference CLIs", flush=True)
+def qualities(entries):
+    unique = {}
+    for entry in entries:
+        data = entry[0]
+        unique.setdefault((data[0], data[14]), entry)
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+        scores = dict(zip(unique, pool.map(metrics, unique.values())))
+    for data, _, _ in entries:
+        metrics_row = scores[data[0], data[14]]
+        print("RCmetric", *data[:6], *[round(x, 6) for x in metrics_row], flush=True)
+
+
+def frame_pairs(results):
+    from statistics import pstdev
+    pairs = {}
+    for data, ys, packets in results:
+        pairs.setdefault(tuple(data[:5]), {})[data[5]] = (ys, packets)
+    for key, rows in pairs.items():
+        if "base" not in rows or "head" not in rows:
+            continue
+        a, b = rows["base"][0], rows["head"][0]
+        if not all(math.isfinite(x) for x in a+b):
+            continue
+        q = [y-x for x,y in zip(a,b)]
+        def movement(ys):
+            return sum(abs(x-y) for x,y in zip(ys,ys[1:]))/(len(ys)-1)
+        worst_jump = max(abs(j-i) - abs(y-x) for x,y,i,j in zip(a,a[1:],b,b[1:]))
+        vals = [pstdev(a), pstdev(b), movement(a), movement(b), min(q), q.index(min(q)),
+                min(a), min(b), worst_jump]
+        print("RCquality", *key, *[round(t, 3) for t in vals], flush=True)
+
+
+def compressed(panel, long_names):
+    for key, sample in panel.items():
+        n = 129 if key in long_names else 49
+        fetch([sample])
+        with tempfile.TemporaryDirectory(dir=out) as folder:
+            original = Path(folder) / "source.y4m"
+            decode(sample, original, n)
+            with original.open("rb") as f:
+                header = f.readline().decode().strip()
+            pix = "yuv420p10le" if "p10" in header else "yuv420p"
+            size = (144, 256) if key in ("bees", "carnaby") else (256, 144)
+            dst = out / (key + ".y4m")
+            scale(original, dst, n, *size, pix)
+            sources[key] = dst
+            print("RCclip", key, n, header, flush=True)
+
+
+def raw_sample(key, name, ten=False):
+    import urllib.request
+    url = "https://media.xiph.org/video/derf/" + name
+    n = 49
+    max_bytes = (4096 * 2160 * 3 if ten else 352 * 288 * 3 // 2) * n + 65536
+    request = urllib.request.Request(url, headers={"Range": f"bytes=0-{max_bytes-1}"})
+    with tempfile.TemporaryDirectory(dir=out) as folder:
+        src = Path(folder) / "raw.y4m"
+        with urllib.request.urlopen(request, timeout=90) as r, src.open("wb") as file:
+            header = r.readline(512)
+            assert b"YUV4MPEG2 " in header and ((b"p10" in header) == ten), header[:68]
+            w, h = (4096, 2160) if ten else (352, 288)
+            assert f"W{w} H{h}".encode() in header
+            file.write(header)
+            size = w*h*3 if ten else w*h*3//2
+            for _ in range(n):
+                marker = r.readline(512)
+                assert marker.startswith(b"FRAME"), marker[:44]
+                frame = r.read(size)
+                assert len(frame) == size
+                file.write(marker)
+                file.write(frame)
+        print("RCraw", key, header.decode().strip(), digest(src))
+        dest = out / (key + ".y4m")
+        scale(src, dest, n, 320 if ten else 192, 180 if ten else 144,
+              "yuv420p10le" if ten else "yuv420p")
+        sources[key] = dest
+
+
+def generated():
+    w, h = 192, 128
+    for name in ("change", "static", "cuts"):
+        dst = out / (name + ".y4m")
+        with dst.open("wb") as f:
+            f.write(f"YUV4MPEG2 W{w} H{h} F30:1 Ip A1:1 C420jpeg\n".encode())
+            for i in range(129):
+                shift = 0 if name == "static" else max(0, i-15)*3
+                scene = i // 32 if name == "cuts" else 0
+                offset = 357*scene + shift
+                plane = bytearray()
+                for y in range(h):
+                    for x in range(w):
+                        u, v = x + offset, y + 97*scene
+                        tile = (((u//12)*5+(v//9)*3) % 7) * 17
+                        k = (u*73471 + v*14599) ^ ((u//3)*v*3121)
+                        if name == "change" and 16 <= i < 80:
+                            k ^= i * ((u+1)*143 + v*1177)
+                        plane.append(30 + tile + ((k >> 6) & 63))
+                f.write(b"FRAME\n" + plane + bytes([128])*(w*h//2))
+        sources[name] = dst
+
+
+print("Checking requested rates and decoded quality with the release CLIs.", flush=True)
 ffmpeg = ffmpeg_tool()
 small = work / "lanczos.y4m"
 camera = work / "driving-66.y4m"
 prepare_drive()
 sources["drive"] = work / "drive-200.y4m"
 decode(drive, sources["drive"], 200)
-point = ("lanczos", "cbr", 6, 49, 692)
-tracing.update([(*point, "head"), (*point, "stock"), ("drive", "vbr", 8, 33, 2500, "head")])
-results = run([(*point, v) for v in ("base", "stock", "head", "fixed", "free", "credit", "horizon",
-                "last", "smooth", "strong", "project", "pressure", "gain", "repay", "half",
-                "soft", "mix", "balance")])
-assert results[0][0][14] == results[1][0][14]
-print("RCmatch", results[0][0][14] == "f04f79dd12f94dd03326354e06b6bd31e1125918aaa156592011bb5e6f60e68e")
-run([("drive", "vbr", p, 33, 2500, v) for p in (8, 10)
-     for v in ("base", "head", "key20", "key26", "key28", "key32", "debt16")])
-run([("drive", "cbr", 8, 33, 2500, v) for v in ("base", "head", "instant")])
-for v in ("base", "head"):
-    run([("drive", "vbr", 8, 200, 2500, v)])
 
-# Four previously viewed titles. None are counted toward the held-out result.
+
 dev = {"d": "lanczos", "p": "people", "s": "sky", "v": "shore"}
 for key, clip in dev.items():
     sources[key] = work / ("dev-" + key + ".y4m")
     dim = (144, 256) if key == "v" else (256, 144)
     scale(sources[clip], sources[key], 49, *dim, "yuv420p10le" if key == "d" else "yuv420p")
-cases = [(k, "crf", 6, n, q, "base") for k in dev for n in (33, 49) for q in (22, 30, 38, 46)]
-cal = run(cases)
-variants = ["base", "head", "smooth", "project", "mix", "repay", "pressure", "balance", "early", "soft"]
-jobs = list(dict.fromkeys((d[0], "cbr", 6, d[3], max(1, round(d[7])), v)
-                          for d, _, _ in cal for v in variants))
-run(jobs)
 
-# Build both historical release CLIs from the exact references in the issue.
-reference("4338aa219a3909be0ed5272034ac7ea96c3726a5", "pre")
-reference("13d6848926168aaf681b355159fc0f5e2ea1a555", "post")
-prior = work / "prior-drive-200.y4m"
-subprocess.run([bins["post"], "decode", inputs / drive, "--limit", "200", "--output-format", "y4m",
-                "-o", prior], check=True, capture_output=True)
-print("RCinputs", digest(sources["drive"]), digest(prior))
-sources["drive"] = prior
-for v in ("pre", "post"):
-    run([("drive", "vbr", 8, 200, 2500, v)])
-run([("drive", "vbr", 8, 33, t, v) for t in (1000, 2500, 5000, 10000)
-     for v in ("pre", "post", "base", "head", "key28", "debt16") if t != 2500 or v in ("pre", "post")])
+
+
+point = ("lanczos", "cbr", 6, 49, 692)
+variants = ["early","half","third","time","bridge","project","small","tiny","roll","slow","fit","halfroll","scheduled","smooth"]
+tracing.update([(*point, v) for v in ("roll", "time", "head", "half")])
+exact = run([(*point, v) for v in ("base", "head", *variants)])
+assert exact[0][0][14] == "f04f79dd12f94dd03326354e06b6bd31e1125918aaa156592011bb5e6f60e68e"
+frame_pairs(exact)
+
+# Use the already calibrated targets from the previous release comparison.
+targets = [["d",33,1005],["d",33,454],["d",33,203],["d",33,89],["d",49,955],["d",49,403],["d",49,169],["d",49,71],["p",33,521],["p",33,300],["p",33,157],["p",33,73],["p",49,443],["p",49,237],["p",49,118],["p",49,55],["s",33,520],["s",33,191],["s",33,64],["s",33,27],["s",49,503],["s",49,183],["s",49,58],["s",49,25],["v",33,443],["v",33,172],["v",33,45],["v",33,13],["v",49,435],["v",49,163],["v",49,39],["v",49,12]]
+runs = run([(c, "cbr", 6, n, t, v) for c,n,t in targets
+            for v in ("head", *variants)])
+
+
+fetch([roller])
+sources["roller"] = work / "roller-200.y4m"
+decode(roller, sources["roller"], 200)
+probe = run([("roller", "vbr", p, 33, 2500, v) for p in (8, 10)
+             for v in ("base", "head", "key20", "key28")])
+probe += run([("drive", "vbr", 6, 33, 2500, v) for v in ("base", "head", "key28", "key32")])
+frame_pairs(probe)
+
+
+def availability():
+    # Probe raw input headers only. Do not encode or inspect the final panel during development.
+    import urllib.request
+    for name in ("y4m/akiyo_cif.y4m", "y4m/mobile_cif.y4m", "y4m/crew_cif.y4m",
+                 "ElFuente/Netflix_BoxingPractice_4096x2160_60fps_10bit_420.y4m",
+                 "ElFuente/Netflix_SquareAndTimelapse_4096x2160_60fps_10bit_420.y4m"):
+        url = "https://media.xiph.org/video/derf/" + name
+        req = urllib.request.Request(url, headers={"Range": "bytes=0-159"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                header = r.readline(160)
+                print("RCavailable", name, r.status, header[:125] if header.startswith(b"YUV4MPEG2") else "unexpected header", flush=True)
+        except OSError as err:
+            print("RCunavailable", name, str(err)[:144], flush=True)
+
+
+availability()
+
+
+panel = {
+    "aerial": "Aerial3200_1920x1080_5994_10bit_420_qp135_551f.ivf",
+    "bees": "Vertical_bees_2997_1080x1920_qp135_150f.ivf",
+    "dota": "DOTA2_1920x1080_60_8bit_420_qp110_130f.ivf",
+    "ocean": "Noise_Ocean_1920x1080_60fps_filmgrain_qp135_130f.ivf"
+}
+compressed(panel, ("aerial", "bees", "ocean", "dota"))
+generated()
+scenes = [*panel, "change", "cuts"]
+short = sample_grid(scenes, (33, 49), ["base","head","early","half","time","third","project","roll"], quality=False)
+
+
+modes["multi"] = ("cbr", ["--keyint", "32"], 1000, 500)
+modes["witness"] = ("crf", ["--keyint", "32"], 1000, 500)
+long = sample_grid(["aerial", "bees", "ocean", "change"], (129,),
+                   ["base", "head", "early", "half", "time"], qs=(26, 34, 42), mode="multi",
+                   label="witness", quality=False)
+qualities(exact + probe + [x for x in short if x[0][5] in ("base", "head")])

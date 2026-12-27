@@ -1185,7 +1185,7 @@ impl Encoder {
                         },
                     bit_depth: self.config.bit_depth,
                     is_screen,
-                    end_of_input: ended,
+                    end_of_input: ended || planner.window_ends_at_scene(),
                 }
             })
             .collect();
@@ -1612,6 +1612,9 @@ impl Encoder {
     ) -> Result<(u16, CodedFrame)> {
         let mut tries = vec![(qp, coded.temporal_unit.len() as u64 * 8)];
         while let Some(next) = room.and_then(|room| coarser(&tries, room, self.config.bit_depth)) {
+            if std::env::var_os("SPLOT_RC_STATS").is_some() {
+                eprintln!("RCrecode");
+            }
             if let Some(capture) = &mut self.trace {
                 let attempt = |plan| FrameAttempt {
                     plan,
