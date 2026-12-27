@@ -94,6 +94,7 @@ pub struct GdfTileScratch {
 enum GdfOut<'a> {
     U8(&'a mut [u8]),
     U16(&'a mut [u16]),
+    Errors(&'a mut [i16]),
 }
 
 impl<'a> GdfOut<'a> {
@@ -124,6 +125,55 @@ pub fn gdf_filter_run_with<'a, T: ReconSample>(
     run: &GdfRunConfig,
     separate_cdef: Option<(&'a [T], usize)>,
     output: &mut [T],
+    scratch: &mut GdfTileScratch,
+    external_row: impl Fn(LoopRestorationSource, usize) -> Option<&'a [T]>,
+) -> bool {
+    run_tile_rows(
+        backend,
+        bounds,
+        run,
+        separate_cdef,
+        (output, None),
+        scratch,
+        external_row,
+    )
+}
+
+impl GdfTileScratch {
+    /// Writes the unscaled signed GDF errors for a run of post-CDEF samples.
+    /// Uses `run.base_stride` for `errors` and ignores the pixel scale and clamp.
+    pub fn collect_errors<'a, T: ReconSample>(
+        &mut self,
+        backend: SimdBackend,
+        bounds: &LoopRestorationPlaneBounds,
+        run: &GdfRunConfig,
+        cdef: (&'a [T], usize),
+        errors: &mut [i16],
+        external_row: impl Fn(LoopRestorationSource, usize) -> Option<&'a [T]>,
+    ) -> bool {
+        let raw = GdfRunConfig {
+            pix_scale: 1 << (12 - run.bit_depth.bits()),
+            max_sample: 255,
+            ..*run
+        };
+        run_tile_rows(
+            backend,
+            bounds,
+            &raw,
+            Some(cdef),
+            (&mut [], Some(errors)),
+            self,
+            external_row,
+        )
+    }
+}
+
+fn run_tile_rows<'a, T: ReconSample>(
+    backend: SimdBackend,
+    bounds: &LoopRestorationPlaneBounds,
+    run: &GdfRunConfig,
+    separate_cdef: Option<(&'a [T], usize)>,
+    (output, mut signed): (&mut [T], Option<&mut [i16]>),
     scratch: &mut GdfTileScratch,
     external_row: impl Fn(LoopRestorationSource, usize) -> Option<&'a [T]>,
 ) -> bool {
@@ -195,7 +245,11 @@ pub fn gdf_filter_run_with<'a, T: ReconSample>(
         let key = (run.ref_dst_idx, run.qp_idx, run.pix_scale, run.bit_depth);
         let params = match &mut scratch.run_params {
             Some((k, p)) if *k == key => &*p,
-            slot => &slot.insert((key, RunParams::new(run))).1,
+            _ if run.pix_scale <= 0 => return None,
+            slot => {
+                error_table(run)?;
+                &slot.insert((key, RunParams::new(run))).1
+            }
         };
         let cs = &mut scratch.class_scratch;
         let buffer = |i: usize| i % buffers * area..(i % buffers + 1) * area;
@@ -223,7 +277,10 @@ pub fn gdf_filter_run_with<'a, T: ReconSample>(
                 backend,
                 samples,
                 (&tile, params),
-                &mut GdfOut::of(output)?,
+                &mut match signed.as_deref_mut() {
+                    Some(errors) => GdfOut::Errors(errors),
+                    None => GdfOut::of(output)?,
+                },
                 cs,
             )?;
         }
@@ -1006,11 +1063,29 @@ fn filter_run_with<S: Simd, P: RowPairs<S>>(
                 (block, &params.sym),
             );
         }
-        let start = (2 * row_pair * block.base_stride).checked_add(block.x)?;
+        let start = (2 * row_pair)
+            .checked_mul(block.base_stride)?
+            .checked_add(block.x)?;
         let errs = [&top_errors[..run], &bottom_errors[..run]];
         match output {
             GdfOut::U8(o) => apply_pair(simd, o, start, (run, full), errs, block)?,
             GdfOut::U16(o) => apply_pair(simd, o, start, (run, full), errs, block)?,
+            GdfOut::Errors(o) => {
+                let rows = output_pair(o, start, block)?;
+                for (out, err) in rows.into_iter().zip([&*top_errors, &*bottom_errors]) {
+                    let mut wide = err.as_chunks::<16>().0.iter().map(|bytes| {
+                        let (lo, hi) = simd.widen_i8x16(i8x16::load_array_ref(simd, bytes));
+                        simd.combine_i16x8(lo, hi)
+                    });
+                    let (whole, rest) = out.as_chunks_mut::<16>();
+                    for (dst, values) in whole.iter_mut().zip(&mut wide) {
+                        values.store_array(dst);
+                    }
+                    if !rest.is_empty() {
+                        rest.copy_from_slice(&wide.next()?.to_array()[..rest.len()]); // splot-copy-ok: signed GDF tail
+                    }
+                }
+            }
         }
     }
     Some(())
@@ -1045,6 +1120,18 @@ fn add_ends<S: Simd, O: IntraLaneSample, const N: usize>(
 }
 
 #[inline]
+fn output_pair<'a, T>(
+    out: &'a mut [T],
+    start: usize,
+    block: &GdfRunConfig,
+) -> Option<[&'a mut [T]; 2]> {
+    let (top, bot) = out
+        .get_mut(start..)?
+        .split_at_mut_checked(block.base_stride)?;
+    Some([top.get_mut(..block.width)?, bot.get_mut(..block.width)?])
+}
+
+#[inline]
 fn apply_pair<S: Simd, O: IntraLaneSample>(
     simd: S,
     out: &mut [O],
@@ -1054,10 +1141,7 @@ fn apply_pair<S: Simd, O: IntraLaneSample>(
     block: &GdfRunConfig,
 ) -> Option<()> {
     splot_core::in_scope!(simd, {
-        let (top, bot) = out
-            .get_mut(start..)?
-            .split_at_mut_checked(block.base_stride)?;
-        let mut rows = [top.get_mut(..run)?, bot.get_mut(..run)?];
+        let mut rows = output_pair(out, start, block)?;
         for (row, err) in rows.iter_mut().zip(errs) {
             add_residuals(simd, err, row, block);
         }
@@ -1123,27 +1207,36 @@ mod tests {
         backend: SimdBackend,
         (bounds, run, separate): (&LoopRestorationPlaneBounds, &GdfRunConfig, bool),
         (deb, cdf, base): (&[T], &[T], &[T]),
-        want: &[u16],
+        (want, signed): (&[u16], &[i16]),
         scratch: &mut GdfTileScratch,
     ) {
         let mut got = base.to_vec(); // splot-copy-ok: test output buffer
         let w = run.width;
         let sep = separate.then_some((&cdf[2 * w..(2 + run.height) * w], w));
-        assert!(gdf_filter_run_with(
-            backend,
-            bounds,
-            run,
-            sep,
-            &mut got,
-            scratch,
-            |src, r| {
-                match src {
-                    LoopRestorationSource::CurrFrame => deb,
-                    LoopRestorationSource::CdefFrame => cdf,
-                }
-                .get(r * w..(r + 1) * w)
+        let row = |src, r: usize| {
+            match src {
+                LoopRestorationSource::CurrFrame => deb,
+                LoopRestorationSource::CdefFrame => cdf,
             }
-        ));
+            .get(r * w..(r + 1) * w)
+        };
+        assert!(gdf_filter_run_with(backend, bounds, run, sep, &mut got, scratch, row));
+        let stride = w + 3;
+        let mut delta = vec![i16::MIN; stride * run.height];
+        let x = if w >= 8 && run.pix_scale > 2 { 2 } else { 0 };
+        let end = w - x;
+        let padded = GdfRunConfig {
+            x,
+            width: end - x,
+            base_stride: stride,
+            ..*run
+        };
+        let cdef = (&cdf[2 * w..], w);
+        assert!(scratch.collect_errors(backend, bounds, &padded, cdef, &mut delta, row));
+        for (out, want) in delta.chunks_exact(stride).zip(signed.chunks_exact(w)) {
+            assert_eq!(&out[x..end], &want[x..end]);
+            assert!(out[..x].iter().chain(&out[end..]).all(|&v| v == i16::MIN));
+        }
         assert!(got.iter().map(|v| v.to_u16()).eq(want.iter().copied()));
     }
 
@@ -1227,6 +1320,12 @@ mod tests {
                         };
                         i32::from(plane[at.y * width + at.x]) << shift
                     };
+                    let raw = GdfRunConfig {
+                        pix_scale: 1 << (12 - bit_depth.bits()),
+                        max_sample: 255,
+                        ..run
+                    };
+                    let mut signed = vec![0i16; base.len()];
                     let mut want = base.clone();
                     for by in (0..height).step_by(2) {
                         for bx in (0..width).step_by(2) {
@@ -1234,24 +1333,24 @@ mod tests {
                                 wide_tests::scalar_class(&run, (run.x + bx, run.y + by), &sample);
                             for (ry, rx) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
                                 let idx = (by + ry) * width + bx + rx;
-                                want[idx] = wide_tests::scalar_eval(
-                                    &run,
-                                    (run.x + bx + rx, run.y + by + ry),
-                                    cls,
-                                    want[idx],
-                                    &sample,
-                                );
+                                let pos = (run.x + bx + rx, run.y + by + ry);
+                                want[idx] =
+                                    wide_tests::scalar_eval(&run, pos, cls, want[idx], &sample);
+                                signed[idx] =
+                                    wide_tests::scalar_eval(&raw, pos, cls, 128, &sample) as i16
+                                        - 128;
                             }
                         }
                     }
                     let cfg = (&bounds, &run, separate);
+                    let expected = (&want[..], &signed[..]);
                     let inputs = (&deblocked[..], &cdef[..], &base[..]);
                     for be in core::iter::once(backend).chain(floor) {
-                        check_run(be, cfg, inputs, &want, &mut scratch);
+                        check_run(be, cfg, inputs, expected, &mut scratch);
                         if bit_depth == BitDepth::Eight {
                             let [a, b, c] = [inputs.0, inputs.1, inputs.2]
                                 .map(|s| s.iter().map(|&v| v as u8).collect::<Vec<_>>());
-                            check_run(be, cfg, (&a, &b, &c), &want, &mut scratch);
+                            check_run(be, cfg, (&a, &b, &c), expected, &mut scratch);
                         }
                     }
                     if bit_depth == BitDepth::Eight && !separate && pat == 0 && width == 16 {
