@@ -529,7 +529,8 @@ pub struct PresetParams {
     /// staged list and the compounds, and all intra modes only when an intra
     /// mode has the lowest cost. A frame coded in a single pass has no
     /// tree to refine. `All` at p2-p4, for inter frames at p1, and for key
-    /// frames at p5; `Splits` for the other frames at p5 and at p6.
+    /// frames at p5 and p6; `Splits` for the other frames at p5 and p6, and
+    /// for key frames at p7.
     pub leaf_refine: Levels<LeafRefine>,
     /// The partition and mode search costs each candidate by the SATD of its
     /// prediction and its exact mode rate, with source samples as the
