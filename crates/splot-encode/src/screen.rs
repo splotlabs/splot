@@ -15,7 +15,7 @@ use crate::hme::Plane;
 use crate::kernels::hash::{
     UNIFORM_8X8, hash_col_4, hash_col_8, hash_row_4, hash_row_8, uniform_factor_4x4,
 };
-use crate::kernels::{BlockDims, kernels};
+use crate::kernels::{BlockDims, sad_with};
 use crate::preset::PresetParams;
 
 const HASH_BUCKETS: usize = 1 << 14;
@@ -105,6 +105,7 @@ struct RefHashTables {
 /// Block hashes of a source frame and the hash tables of its unscaled
 /// references, for screen-content inter motion search.
 pub(crate) struct InterHashIndex {
+    backend: Option<SimdBackend>,
     source8: DenseHashes,
     source4: Option<DenseHashes>,
     refs: Vec<Option<RefHashTables>>,
@@ -385,6 +386,7 @@ impl InterHashIndex {
             })
             .collect();
         Some(Self {
+            backend,
             source8,
             source4: search_4x4.then(|| hashes_4x4(backend, source)),
             refs,
@@ -410,19 +412,24 @@ impl InterHashIndex {
         let (left, top, width, height) = block;
         let dims = BlockDims::new(width, height).ok()?;
         let src_ptr = source.block(left as i32, top as i32, width, height)?;
-        let k = kernels();
+        let score = |dx, dy| {
+            let pred = ref_plane.block(left as i32 + dx, top as i32 + dy, width, height)?;
+            let sad = sad_with(
+                self.backend,
+                (src_ptr, source.stride),
+                (pred, ref_plane.stride),
+                dims,
+            );
+            Some((u64::from(sad) + rate(dx * FULL, dy * FULL), sad))
+        };
         let mut best: Option<((i32, i32), u64, u32)> = None;
         for &(dx, dy) in &rt.dominant[..rt.dominant_len] {
-            if let Some(pred_ptr) =
-                ref_plane.block(left as i32 + dx, top as i32 + dy, width, height)
+            if let Some((cost, sad)) = score(dx, dy)
+                && best.is_none_or(|(_, bc, _)| cost < bc)
             {
-                let sad = k.sad(src_ptr, source.stride, pred_ptr, ref_plane.stride, dims);
-                let cost = u64::from(sad) + rate(dx * FULL, dy * FULL);
-                if best.is_none_or(|(_, bc, _)| cost < bc) {
-                    best = Some(((dx, dy), cost, sad));
-                    if sad == 0 {
-                        return best;
-                    }
+                best = Some(((dx, dy), cost, sad));
+                if sad == 0 {
+                    return best;
                 }
             }
         }
@@ -431,36 +438,19 @@ impl InterHashIndex {
             return best;
         }
         if width >= 8 && height >= 8 {
-            lookup_table(
-                source,
-                ref_plane,
-                &rt.tables.hash8,
-                &self.source8,
-                block,
-                dims,
-                src_ptr,
-                rate,
-                &mut best,
-            );
+            lookup_table(&rt.tables.hash8, &self.source8, block, &score, &mut best);
         } else if let (Some(h4), Some(s4)) = (&rt.tables.hash4, &self.source4) {
-            lookup_table(
-                source, ref_plane, h4, s4, block, dims, src_ptr, rate, &mut best,
-            );
+            lookup_table(h4, s4, block, &score, &mut best);
         }
         best
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "hash table lookup helper")]
-fn lookup_table<T: ReconSample>(
-    source: &Plane<T>,
-    ref_plane: &Plane<T>,
+fn lookup_table(
     table: &BlockHashTable,
     src_hashes: &DenseHashes,
     (left, top, width, height): (usize, usize, usize, usize),
-    dims: BlockDims,
-    src_ptr: &[T],
-    rate: &impl Fn(i32, i32) -> u64,
+    score: &impl Fn(i32, i32) -> Option<(u64, u32)>,
     best: &mut Option<((i32, i32), u64, u32)>,
 ) {
     let side = table.side;
@@ -524,14 +514,10 @@ fn lookup_table<T: ReconSample>(
             break;
         }
     }
-    let k = kernels();
     for &(dx, dy) in &cands[..ncands] {
-        let Some(pred_ptr) = ref_plane.block(left as i32 + dx, top as i32 + dy, width, height)
-        else {
+        let Some((cost, sad)) = score(dx, dy) else {
             continue;
         };
-        let sad = k.sad(src_ptr, source.stride, pred_ptr, ref_plane.stride, dims);
-        let cost = u64::from(sad) + rate(dx * FULL, dy * FULL);
         if best.is_none_or(|(_, bc, _)| cost < bc) {
             *best = Some(((dx, dy), cost, sad));
             if sad == 0 {

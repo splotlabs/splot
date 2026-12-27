@@ -354,7 +354,8 @@ impl<T: ReconSample> TileSamples<T> {
             return Ok(0);
         }
         let samples = inside(&self.workspace, tx, size)?;
-        Ok(ac_energy_loss(source, samples, dims(size)?, psy_rd))
+        let dims = dims(size)?;
+        Ok(ac_energy_loss(self.backend, source, samples, dims, psy_rd))
     }
 
     /// Feeds the samples of `tx` that the frame stores to `state`.
@@ -690,7 +691,7 @@ mod tests {
                             .sum()
                     };
                     let whole = x + w <= shown.0 && y + h <= shown.1;
-                    let loss = ac_energy_loss((&source, w), (&recon, w), size, 60);
+                    let loss = ac_energy_loss(tile.backend(), (&source, w), (&recon, w), size, 60);
                     assert_eq!(tile.copy(&tx).unwrap(), recon, "{tx:?}");
                     assert_eq!(tile.block_sse(&tx).unwrap(), sse(&recon), "{tx:?}");
                     if w.min(h) >= 8 {
