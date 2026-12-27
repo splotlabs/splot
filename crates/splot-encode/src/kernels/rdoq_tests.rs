@@ -28,6 +28,41 @@ const TYPES: [TxType; 6] = [
 ];
 
 #[test]
+fn syntax_end_matches_the_reverse_scan() {
+    use crate::encoder_syntax::{Ist, block_eob, coefficient_scan};
+    let backend = crate::test_simd_backend();
+    for tx_size in 0..splot_core::tables::conversion::TX_WIDTH_LOG2.len() {
+        for tx_type in TYPES {
+            let tx = TransformBlock {
+                tx_type,
+                tx_size,
+                x: 0,
+                y: 0,
+                plane: 1,
+                fills_block: true,
+                ist: Ist::OFF,
+                cctx: 0,
+            };
+            let scan = coefficient_scan(&tx).unwrap();
+            let n = scan.len();
+            let mut levels = vec![0; n + 1];
+            for i in 0..=n {
+                levels[i] = if i % 2 == 0 { i32::MIN } else { i32::MAX };
+                for prefix in [0, i, i + 1, n, n + 1] {
+                    let v = &levels[..prefix];
+                    let expected = scan
+                        .iter()
+                        .rposition(|&p| v.get(usize::from(p)).is_some_and(|&q| q != 0))
+                        .map_or(0, |i| i + 1);
+                    assert_eq!(block_eob(backend, &tx, v).unwrap(), expected);
+                }
+                levels[i] = 0;
+            }
+        }
+    }
+}
+
+#[test]
 fn raster_maximum_matches_each_scan_position() {
     let backend = crate::test_simd_backend();
     let mut block = small_block();
