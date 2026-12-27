@@ -149,9 +149,9 @@ impl<T: ReconSample> Plane<T> {
     }
 
     /// The plane, including its padding, scaled by a Q12 brightness gain.
-    pub(crate) fn scaled(&self, gain: u32) -> Self {
+    pub(crate) fn scaled(&self, backend: SimdBackend, gain: u32) -> Self {
         let mut samples = vec![T::default(); self.samples.len()];
-        crate::kernels::scale_samples(&self.samples, &mut samples, gain);
+        crate::kernels::scale_samples(backend, &self.samples, &mut samples, gain);
         Self { samples, ..*self }
     }
 

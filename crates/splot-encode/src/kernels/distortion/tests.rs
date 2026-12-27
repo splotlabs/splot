@@ -243,7 +243,7 @@ fn check_rows<T: ReconSample>() {
         let rows = [(a.as_slice(), b)].into_iter();
         for g in [0, 2048, 4096, 4097, 65536, gain] {
             let mut out = vec![T::try_from_u16(165).unwrap(); len + 2];
-            super::scale_samples(b, &mut out[1..=len], g);
+            super::scale_samples(crate::test_simd_backend(), b, &mut out[1..=len], g);
             let scaled = b.iter().map(|x| {
                 let v = (u32::from(x.to_u16()) * g + 2048) >> 12;
                 (v as u16).min(T::MAX_VALUE.min(1023))
@@ -255,10 +255,13 @@ fn check_rows<T: ReconSample>() {
                 .zip(scaled)
                 .map(|(x, y)| u64::from(x.to_u16().abs_diff(y)))
                 .sum::<u64>();
-            assert_eq!(super::scaled_sad(rows.clone(), g), sad);
+            assert_eq!(
+                super::scaled_sad(crate::simd_backend(), rows.clone(), g),
+                sad
+            );
             if g == gain {
                 assert_eq!(
-                    super::match_gain(rows.clone()),
+                    super::match_gain(crate::test_simd_backend(), rows.clone()),
                     (10 * sad < 9 * u64::from(sum)).then_some(gain)
                 );
             }
@@ -271,8 +274,11 @@ fn row_kernels_match_scalar_at_every_tail_length() {
     check_rows::<u8>();
     check_rows::<u16>();
     let rows = [(&[18u8, 43][..], &[10u8, 20][..]), (&[59][..], &[30][..])].into_iter();
-    assert_eq!(super::match_gain(rows.clone()), Some(2 << 12));
-    assert_eq!(super::scaled_sad(rows, 2 << 12), 6);
+    assert_eq!(
+        super::match_gain(crate::test_simd_backend(), rows.clone()),
+        Some(2 << 12)
+    );
+    assert_eq!(super::scaled_sad(crate::simd_backend(), rows, 2 << 12), 6);
 }
 
 /// The SSE after a residual, for whole blocks and for each visible part of
