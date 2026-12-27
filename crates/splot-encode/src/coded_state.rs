@@ -148,12 +148,7 @@ impl CodedState {
     fn refresh(&mut self, frame: SlotFrame) -> Result<()> {
         let core = &frame.settled.3;
         match core.obu_type {
-            ObuType::Switch
-                if core
-                    .inter
-                    .as_ref()
-                    .is_some_and(|inter| inter.restricted_prediction_switch) =>
-            {
+            ObuType::Switch if core.restricted_prediction_switch == Some(true) => {
                 self.restricted_switch_open = true;
                 self.switch_olk_open = false;
             }
@@ -162,7 +157,7 @@ impl CodedState {
                 self.switch_olk_open = false;
             }
             ObuType::OpenLoopKey => self.switch_olk_open = true,
-            ObuType::Regular if self.switch_olk_open => {
+            ty if self.switch_olk_open && ty.is_regular_frame() => {
                 self.restricted_switch_open = false;
                 self.switch_olk_open = false;
             }
