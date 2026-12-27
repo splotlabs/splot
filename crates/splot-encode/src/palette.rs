@@ -105,19 +105,8 @@ impl PaletteSearch {
         bit_depth: BitDepth,
         limit: usize,
     ) -> Result<usize> {
-        let exact = self.count(samples, leaf)?;
-        let shift = u32::from(bit_depth.bits()).saturating_sub(8);
-        if shift == 0 || exact <= limit {
-            return Ok(exact);
-        }
-        let mut coarse: Vec<u16> = self.runs.iter().map(|(_, value)| value >> shift).collect();
-        coarse.sort_unstable();
-        coarse.dedup();
-        let distinct = coarse.len();
-        if distinct > limit {
-            return Ok(exact);
-        }
-        Ok(distinct.max(2))
+        let coarse_limit = (bit_depth == BitDepth::Ten).then_some(limit);
+        self.count_luma(samples, leaf_rect(leaf)?, coarse_limit)
     }
 
     /// Reads the luma source of `leaf` and counts its values; returns the
@@ -128,17 +117,27 @@ impl PaletteSearch {
 
     /// [`Self::count`] of the luma rectangle `rect`.
     pub(crate) fn count_rect(&mut self, samples: &Samples, rect: LumaRect) -> Result<usize> {
+        self.count_luma(samples, rect, None)
+    }
+
+    fn count_luma(
+        &mut self,
+        samples: &Samples,
+        rect: LumaRect,
+        coarse_limit: Option<usize>,
+    ) -> Result<usize> {
         samples.luma_values(rect, &mut self.block)?;
         for (_, value) in self.runs.drain(..) {
             self.counts[usize::from(value)] = 0;
         }
         self.counts
             .resize(usize::from(BitDepth::Ten.max_sample()) + 1, 0);
-        crate::kernels::encode_simd!(Some(samples.backend()), simd => {
-            crate::kernels::colour_runs(simd, &self.block, &mut self.counts, &mut self.runs);
-        });
         self.ranked = false;
-        Ok(self.runs.len())
+        Ok(
+            crate::kernels::encode_simd!(Some(samples.backend()), simd => {
+                crate::kernels::colour_runs(simd, &self.block, &mut self.counts, &mut self.runs, coarse_limit)
+            }),
+        )
     }
 
     /// The palette of at most `size` colors of the leaf [`Self::count`]
