@@ -1142,9 +1142,13 @@ pub fn pc_wiener_cell_classes<T: ReconSample>(
                 let origin_y = top as isize - radius as isize;
                 let win_w = (block_end_x + 1 - block_x) + 2 * radius;
                 let win_h = (bottom - top) + 2 * radius;
-                window.clear();
-                window.reserve(win_w * win_h);
-                for dy in 0..win_h {
+                let left = radius.saturating_sub(block_x - start_x);
+                let first = block_x
+                    .saturating_sub(radius)
+                    .max(start_x)
+                    .min(storage.width() - 1);
+                let last = (block_end_x + radius).min(end_x).min(storage.width() - 1);
+                let source = (0..win_h).map(|dy| {
                     let sy = ((origin_y + dy as isize).max(start_y as isize) as usize)
                         .min(end_y)
                         .clamp(stripe_start.saturating_sub(2), stripe_end + 2)
@@ -1155,14 +1159,21 @@ pub fn pc_wiener_cell_classes<T: ReconSample>(
                         (outside, outside_stride)
                     };
                     let base_idx = sy * row_stride;
-                    for dx in 0..win_w {
-                        let sx = ((origin_x + dx as isize).max(start_x as isize) as usize)
-                            .min(end_x)
-                            .min(storage.width() - 1);
-                        window.push(src[base_idx + sx]);
+                    &src[base_idx + first..=base_idx + last]
+                });
+                let row_ptrs: Vec<&[T]> = if last - first + 1 == win_w {
+                    source.collect()
+                } else {
+                    window.clear();
+                    window.reserve(win_w * win_h);
+                    for row in source {
+                        let end = window.len() + win_w;
+                        window.resize(window.len() + left, row[0]);
+                        window.extend_from_slice(row);
+                        window.resize(end, row[row.len() - 1]);
                     }
-                }
-                let row_ptrs: Vec<&[T]> = window.chunks_exact(win_w).collect();
+                    window.chunks_exact(win_w).collect()
+                };
                 let rows = splot_recon::CheckedRows::new_with(backend, &row_ptrs, params.bit_depth)
                     .map_err(rule("PC-Wiener classes"))?;
                 let cells = splot_recon::pc_wiener_classify_grid_padded_classes_into_with(
@@ -1177,9 +1188,9 @@ pub fn pc_wiener_cell_classes<T: ReconSample>(
                     &mut cell_out,
                 )
                 .map_err(rule("PC-Wiener classes"))?;
-                for (index, &class) in cells.iter().enumerate() {
-                    let (row, col) = (top / 4 + index / cell_cols, block_x / 4 + index % cell_cols);
-                    classes[row * mi_cols + col] = class;
+                for (dy, row) in cells.chunks_exact(cell_cols).enumerate() {
+                    let start = (top / 4 + dy) * mi_cols + block_x / 4;
+                    classes[start..start + cell_cols].copy_from_slice(row);
                 }
             }
         }
