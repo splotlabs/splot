@@ -6,6 +6,7 @@
 use splot_recon::PixelFormat;
 
 use super::*;
+use crate::cli_driver::compare_files;
 use crate::config::Config;
 
 /// A video and the XPSNR of Y, U and V of its frames and of the whole video.
@@ -142,6 +143,28 @@ impl Case {
         let [(y, dy), (u, du), (v, dv)] = planes;
         [[y, u, v], [dy, du, dv]]
     }
+
+    /// The Y4M files of the source and of the decoded video.
+    fn y4m(&self) -> [Vec<u8>; 2] {
+        let tag = match (self.chroma, self.bit_depth) {
+            (PixelFormat::Monochrome, BitDepth::Eight) => "mono",
+            (PixelFormat::Yuv444, BitDepth::Eight) => "444",
+            (PixelFormat::Yuv420, BitDepth::Ten) => "420p10 XYSCSS=420P10",
+            _ => "420jpeg",
+        };
+        let ((width, height), (num, den)) = (self.size, self.frame_rate);
+        let header = format!("YUV4MPEG2 W{width} H{height} F{num}:{den} Ip A1:1 C{tag}\n");
+        let mut files = [header.clone().into_bytes(), header.into_bytes()];
+        for index in 0..self.frames.len() {
+            for (file, planes) in files.iter_mut().zip(self.planes(index as u32)) {
+                file.extend_from_slice(b"FRAME\n");
+                let bytes = usize::from(self.bit_depth.bits().div_ceil(8));
+                let samples = planes.iter().flatten();
+                file.extend(samples.flat_map(|v| v.to_le_bytes().into_iter().take(bytes)));
+            }
+        }
+        files
+    }
 }
 
 fn assert_close(found: [f64; 3], expected: [f64; 3], case: &str) {
@@ -178,27 +201,52 @@ fn xpsnr_matches_ffmpeg() {
 fn write_the_videos() {
     let directory = std::path::PathBuf::from(std::env::var_os("XPSNR_VIDEOS").unwrap());
     for (at, case) in CASES.iter().enumerate() {
-        let tag = match (case.chroma, case.bit_depth) {
-            (PixelFormat::Monochrome, BitDepth::Eight) => "mono",
-            (PixelFormat::Yuv444, BitDepth::Eight) => "444",
-            (PixelFormat::Yuv420, BitDepth::Ten) => "420p10 XYSCSS=420P10",
-            _ => "420jpeg",
-        };
-        let ((width, height), (num, den)) = (case.size, case.frame_rate);
-        let header = format!("YUV4MPEG2 W{width} H{height} F{num}:{den} Ip A1:1 C{tag}\n");
-        let mut files = [header.clone().into_bytes(), header.into_bytes()];
-        for index in 0..case.frames.len() {
-            for (file, planes) in files.iter_mut().zip(case.planes(index as u32)) {
-                file.extend_from_slice(b"FRAME\n");
-                let bytes = usize::from(case.bit_depth.bits().div_ceil(8));
-                let samples = planes.iter().flatten();
-                file.extend(samples.flat_map(|v| v.to_le_bytes().into_iter().take(bytes)));
-            }
-        }
-        for (file, name) in files.iter().zip(["source", "decoded"]) {
+        for (file, name) in case.y4m().iter().zip(["source", "decoded"]) {
             std::fs::write(directory.join(format!("{at}-{name}.y4m")), file).unwrap();
         }
     }
+}
+
+#[test]
+fn files_compare_like_their_frames() {
+    let name = format!("splot-xpsnr-{}", std::process::id());
+    let directory = std::env::temp_dir().join(name);
+    std::fs::create_dir_all(&directory).unwrap();
+    let write = |name: &str, bytes: &[u8]| {
+        let path = directory.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    };
+    for case in [&CASES[1], &CASES[2]] {
+        let [source, decoded] = case.y4m();
+        let frame = (source.len() - source.iter().position(|&b| b == b'\n').unwrap() - 1)
+            / case.frames.len();
+        let header = source.len() - frame * case.frames.len();
+        let (source_path, decoded_path) = (write("source", &source), write("decoded", &decoded));
+        let (frames, quality) = compare_files(&source_path, &decoded_path).unwrap();
+        assert_eq!(frames, case.frames.len() as u64);
+        assert_close(quality.xpsnr, case.video, "files");
+        let first = write("first", &decoded[..header + frame]);
+        let (frames, quality) = compare_files(&source_path, &first).unwrap();
+        assert_eq!(frames, 1);
+        assert_close(quality.xpsnr, case.frames[0], "the first frame");
+        let other = write("other", &CASES[6].y4m()[1]);
+        let empty = write("empty", &decoded[..header]);
+        for (source, decoded, message) in [
+            (&first, &decoded_path, "has only 1 frames"),
+            (&source_path, &empty, "has no frames"),
+            (&source_path, &other, "failed to compare frame 0"),
+            (
+                &directory.join("missing"),
+                &decoded_path,
+                "failed to open input file",
+            ),
+        ] {
+            let error = compare_files(source, decoded).unwrap_err();
+            assert!(error.contains(message), "{error}");
+        }
+    }
+    std::fs::remove_dir_all(&directory).unwrap();
 }
 
 /// An exact frame is infinite, and a video with a coded frame that is not exact

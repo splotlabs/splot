@@ -6,9 +6,10 @@
 use std::fs::{self, File, Metadata};
 use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::num::{NonZeroU32, NonZeroU64};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::ivf::IvfWriter;
+use crate::xpsnr::{Evaluator, Quality};
 use crate::y4m::{Y4mHeader, Y4mReader};
 use crate::{
     BitDepth, ChromaSamplePosition, Config, ContentClass, ContentLightLevel, CroppingWindow,
@@ -561,18 +562,7 @@ pub fn run(
         "failed to read Y4M input".to_owned()
     })?;
     let header = *reader.header();
-    let mut config = Config::new(header.width, header.height);
-    config.bit_depth = match header.bit_depth {
-        8 => BitDepth::Eight,
-        10 => BitDepth::Ten,
-        bits => {
-            return Err(format!(
-                "{bits}-bit input is not supported; use 8-bit or 10-bit input"
-            ));
-        }
-    };
-    config.chroma = header.format;
-    config.frame_rate = header.frame_rate;
+    let mut config = y4m_config(&header)?;
     config.content = header.content_description();
     let content = &mut config.content;
     if let Some(code_point) = req.color_primaries {
@@ -697,6 +687,7 @@ pub fn run(
         .filter(|file| file.is_file())
         .map(|file| reader.frames_in(file.len()).min(limit))
         .or_else(|| (limit != u64::MAX).then_some(limit));
+    config.frame_count_hint = frames;
     if req.two_pass {
         ctx(config.validate(), || {
             "failed to create the encoder".to_owned()
@@ -836,12 +827,7 @@ fn first_pass(
     if req.input.as_os_str() == "-" {
         return Err("--two-pass reads the input twice and needs a file, not stdin".to_owned());
     }
-    let input = ctx(File::open(&req.input), || {
-        format!("failed to open input file: {}", req.input.display())
-    })?;
-    let mut reader = ctx(Y4mReader::new(BufReader::new(input)), || {
-        "failed to read Y4M input".to_owned()
-    })?;
+    let mut reader = open_y4m(&req.input)?;
     let mut first = ctx(FirstPass::new(config), || {
         "failed to create the first pass".to_owned()
     })?;
@@ -863,6 +849,70 @@ fn first_pass(
             .map_err(|e| e.to_string())?;
     }
     first.finish().map_err(|e| e.to_string())
+}
+
+/// Opens a Y4M file with the reader type of [`run`], so that the binary has the
+/// code of the reader one time.
+fn open_y4m(path: &Path) -> Result<Y4mReader<BufReader<Box<dyn Read>>>, String> {
+    let input: Box<dyn Read> = Box::new(ctx(File::open(path), || {
+        format!("failed to open input file: {}", path.display())
+    })?);
+    ctx(Y4mReader::new(BufReader::new(input)), || {
+        format!("failed to read Y4M input: {}", path.display())
+    })
+}
+
+/// The configuration of an encoder for the format of `header`.
+fn y4m_config(header: &Y4mHeader) -> Result<Config, String> {
+    let mut config = Config::new(header.width, header.height);
+    config.bit_depth = match header.bit_depth {
+        8 => BitDepth::Eight,
+        10 => BitDepth::Ten,
+        bits => {
+            return Err(format!(
+                "{bits}-bit input is not supported; use 8-bit or 10-bit input"
+            ));
+        }
+    };
+    config.chroma = header.format;
+    config.frame_rate = header.frame_rate;
+    Ok(config)
+}
+
+/// Compares the Y4M file `decoded` with the first frames of the Y4M file
+/// `source` for `splot xpsnr`. Returns the number of frames and their quality.
+///
+/// # Errors
+/// Returns an error message for an unreadable file, for files of different
+/// formats, and for a `source` with fewer frames.
+#[cold]
+#[inline(never)]
+pub fn compare_files(source: &Path, decoded: &Path) -> Result<(u64, Quality), String> {
+    let open = |path: &Path| {
+        let reader = open_y4m(path)?;
+        let config = y4m_config(reader.header())?;
+        Ok::<_, String>((reader, config))
+    };
+    let next = |(reader, config): &mut (Y4mReader<_>, Config), path: &Path| {
+        let message = || format!("failed to read a frame of {}", path.display());
+        let frame = ctx(reader.read_source(config, 0), message)?;
+        ctx(frame.transpose(), message)
+    };
+    let (mut sources, mut frames) = (open(source)?, open(decoded)?);
+    let mut evaluator = Evaluator::new(sources.1.frame_rate);
+    let mut count = 0;
+    while let Some(frame) = next(&mut frames, decoded)? {
+        let original = next(&mut sources, source)?
+            .ok_or_else(|| format!("{} has only {count} frames", source.display()))?;
+        ctx(evaluator.frame(original, &frame), || {
+            format!("failed to compare frame {count}")
+        })?;
+        count += 1;
+    }
+    if count == 0 {
+        return Err(format!("{} has no frames", decoded.display()));
+    }
+    Ok((count, evaluator.video()))
 }
 
 /// Validates and muxes independent Annex B streams for `splot mux`.

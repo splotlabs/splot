@@ -1107,6 +1107,14 @@ impl Encoder {
             || planner.window_ends_at_scene();
         let layered = self.planner.mini_gop_size() > 1;
         let goes_on = layered && !end_of_group;
+        let group_end = if end_of_group {
+            planner.next_display()
+        } else {
+            self.config
+                .frame_count_hint
+                .unwrap_or(u64::MAX)
+                .min(planner.next_key())
+        };
         let next = self.planner.next_display();
         let first = self.coding.as_ref().map_or(next, |run| run.first);
         let coded_before = (next > self.seq_display_base).then(|| next - 1);
@@ -1200,7 +1208,7 @@ impl Encoder {
                         },
                     bit_depth: self.config.bit_depth,
                     is_screen,
-                    end_of_group,
+                    group_end,
                 }
             })
             .collect();

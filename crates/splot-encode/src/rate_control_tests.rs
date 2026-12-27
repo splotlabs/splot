@@ -31,7 +31,7 @@ fn plan(frame_index: u64, frame_type: FrameType, offset: i16) -> FramePlanInfo {
         qindex_offset: offset,
         bit_depth: BitDepth::Eight,
         is_screen: false,
-        end_of_group: false,
+        group_end: u64::MAX,
     }
 }
 
@@ -136,7 +136,7 @@ fn short_cbr_stream_keeps_spending_after_an_expensive_key() {
                         frame.complexity *= 9;
                     }
                     frame.bit_depth = bit_depth;
-                    frame.end_of_group = end == 49;
+                    frame.group_end = 49;
                     frame
                 })
                 .collect();
@@ -162,16 +162,16 @@ fn short_cbr_stream_keeps_spending_after_an_expensive_key() {
 
 #[test]
 fn the_opening_key_borrows_only_when_the_reference_can_live_on() {
-    let q = |len, bit_depth, end_of_group, first_pass: &[u64]| {
+    let q = |len, bit_depth, group_end, first_pass: &[u64]| {
         let mut frames = vec![FramePlanInfo {
             bit_depth,
-            end_of_group,
+            group_end,
             complexity: 400_000,
             ..plan(0, FrameType::Key, -20)
         }];
         frames.extend((1..len).map(|i| FramePlanInfo {
             bit_depth,
-            end_of_group,
+            group_end,
             ..plan(i, FrameType::Inter, 0)
         }));
         let mut vbr = Vbr::new(60, (30, 1)).unwrap().with_first_pass(first_pass);
@@ -179,11 +179,16 @@ fn the_opening_key_borrows_only_when_the_reference_can_live_on() {
         vbr.frame_qp(&frames[0])
     };
     let ten = BitDepth::Ten;
-    let closed = q(8, ten, true, &[]);
-    assert!(q(8, ten, false, &[]) < closed);
-    assert_eq!(q(8, ten, false, &[1; 8]), closed);
-    for (n, depth) in [(1, ten), (32, ten), (8, BitDepth::Eight)] {
-        assert_eq!(q(n, depth, false, &[]), q(n, depth, true, &[]));
+    let closed = q(8, ten, 8, &[]);
+    for end in [8, 9, 17, 24, 25, 31] {
+        assert_eq!(q(8, ten, end, &[]), closed);
+    }
+    let open = q(8, ten, 32, &[]);
+    assert!(open < closed);
+    assert_eq!(open, q(8, ten, u64::MAX, &[]));
+    assert_eq!(q(8, ten, u64::MAX, &[1; 8]), closed);
+    for (n, depth) in [(1, ten), (24, ten), (32, ten), (8, BitDepth::Eight)] {
+        assert_eq!(q(n, depth, u64::MAX, &[]), q(n, depth, 8, &[]));
     }
 }
 
@@ -202,7 +207,7 @@ fn cbr_spreads_opening_debt_only_while_the_stream_continues() {
             let frames: Vec<_> = (1..=8)
                 .map(|i| FramePlanInfo {
                     bit_depth,
-                    end_of_group,
+                    group_end: if end_of_group { 9 } else { u64::MAX },
                     ..plan(i, FrameType::Inter, 0)
                 })
                 .collect();
@@ -234,7 +239,7 @@ fn short_cbr_credit_yields_to_a_burst_of_motion() {
             let frame = FramePlanInfo {
                 bit_depth,
                 complexity,
-                end_of_group: true,
+                group_end: 5,
                 ..plan(4, FrameType::Inter, 0)
             };
             let mut probe = cbr.clone();
@@ -249,7 +254,6 @@ fn short_cbr_credit_yields_to_a_burst_of_motion() {
 
 #[test]
 fn the_first_inter_projection_leaves_the_initial_buffer_deficit_alone() {
-    // At 60 kb/s the decoder starts 15,000 bits below its midpoint.
     let mut cbr = Cbr::new(60, (1000, 250), (30, 1)).unwrap();
     let key = plan(0, FrameType::Key, 0);
     cbr.plan_window(&[key]);
@@ -600,7 +604,10 @@ fn rate_controlled_streams_do_not_depend_on_the_thread_count() {
         assert!(!one.is_empty());
         {
             let threads = 2;
-            assert!(stream(threads) == one, "{mode:?} {bit_depth:?} at {threads}");
+            assert!(
+                stream(threads) == one,
+                "{mode:?} {bit_depth:?} at {threads}"
+            );
         }
         streams.push(one);
     }

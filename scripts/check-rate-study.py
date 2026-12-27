@@ -96,7 +96,11 @@ def measure(job):
     num, den = map(int, next(k for k in header if k.startswith("F"))[1:].split(":"))
     env = os.environ.copy()
     trace = job in tracing
-    exe = bins[variant]
+    exe = base if variant == "base" else head
+    if variant != "base":
+        env["SPLOT_RC_TRIAL"] = variant
+        if trace:
+            env["SPLOT_RC_TRACE"] = "1"
     special = mode in modes
     rc, flags, buffer, initial = modes.get(mode, (mode, [], 1000, 500))
     common = [] if clip in ("drive", "roller") else ["--keyint", "120"]
@@ -168,7 +172,11 @@ def measure(job):
     log = ["RCdata " + json.dumps(data, separators=(",", ":"))]
     if trace:
         log.append("RCpackets " + key + " " + json.dumps(packets, separators=(",", ":")))
-        log.extend("RCtrace " + key + " " + line for line in stderr.splitlines() if line.startswith("RC"))
+        for line in stderr.splitlines():
+            if line.startswith("RCframe") and line.split()[4] != "0":
+                continue
+            if line.startswith("RC"):
+                log.append("RCtrace " + key + " " + line)
     return data, "\n".join(log), ys, packets
 
 
@@ -352,40 +360,6 @@ def compressed(panel, long_names):
             print("RCclip", key, n, header, flush=True)
 
 
-def raw_sample(key, name, ten=False):
-    import urllib.request
-    url = "https://media.xiph.org/video/derf/" + name
-    n = 49
-    max_bytes = (4096 * 2160 * 3 if ten else 352 * 288 * 3 // 2) * n + 65536
-    request = urllib.request.Request(url, headers={"Range": f"bytes=0-{max_bytes-1}"})
-    with tempfile.TemporaryDirectory(dir=out) as folder:
-        src = Path(folder) / "raw.y4m"
-        with urllib.request.urlopen(request, timeout=90) as r, src.open("wb") as file:
-            header = r.readline(512)
-            assert b"YUV4MPEG2 " in header and ((b"p10" in header) == ten), header[:68]
-            w, h = (4096, 2160) if ten else (352, 288)
-            assert f"W{w} H{h}".encode() in header
-            file.write(header)
-            size = w*h*3 if ten else w*h*3//2
-            lower = 0
-            for _ in range(n):
-                marker = r.readline(512)
-                assert marker.startswith(b"FRAME"), marker[:44]
-                frame = r.read(size)
-                assert len(frame) == size
-                if ten:
-                    lower += sum(1 for x in frame[:w*h*2:2048] if x & 3)
-                file.write(marker)
-                file.write(frame)
-        print("RCraw", key, header.decode().strip(), digest(src), "nonshifted", lower, flush=True)
-        if ten:
-            assert lower > 0, "10-bit samples are aligned to 8 bits"
-        dest = out / (key + ".y4m")
-        scale(src, dest, n, 320 if ten else 192, 180 if ten else 144,
-              "yuv420p10le" if ten else "yuv420p")
-        sources[key] = dest
-
-
 def generated():
     w, h = 192, 128
     for name in ("change", "static", "cuts"):
@@ -409,296 +383,13 @@ def generated():
         sources[name] = dst
 
 
-def reference(rev, label):
-    with tempfile.TemporaryDirectory(dir=out) as folder:
-        src = Path(folder)
-        with subprocess.Popen(["git", "archive", "--format=tar", rev], stdout=subprocess.PIPE) as archive:
-            subprocess.run(["tar", "-xf", "-", "-C", src], stdin=archive.stdout, check=True)
-        if archive.returncode:
-            raise RuntimeError("git archive failed")
-        if label in ("rec0", "rec1"):
-            path = src / "crates/splot-encode/src/encoder.rs"
-            text = path.read_text()
-            guard = "        while let Some(next) = room.and_then(|room| coarser(&tries, room, self.config.bit_depth)) {"
-            assert text.count(guard) == 1
-            path.write_text(text.replace(guard, guard + '\n            eprintln!("RCrecode");'))
-        if label == "v32":
-            path = src / "crates/splot-encode/src/rate_control.rs"
-            text = path.read_text()
-            guard = "        let drift = self.window_drift(window, ending);"
-            adjust = """        let mut drift = self.window_drift(window, ending);
-        if self.horizon != 1 && self.budgets.is_empty() && frames >= OPENING_FRAMES
-            && !ending && first.is_some_and(|f| f.frame_index == 1
-                && f.frame_type == FrameType::Inter && !f.end_of_group && f.bit_depth == BitDepth::Ten)
-        {
-            let debt = drift.min(i128::from(self.excess)).max(0);
-            drift = drift - debt + debt / 2;
-        }"""
-            assert text.count(guard) == 1
-            text = text.replace(guard, adjust)
-            guard = "        let max = first.map_or(1, |info| max_qindex(info.bit_depth));"
-            adjust = """        if let Some((key, rest)) = window.split_first()
-            && self.horizon != 1 && self.budgets.is_empty()
-            && (OPENING_FRAMES..VBR_DEBT_FRAMES).contains(&frames)
-            && key.frame_index == 0 && key.frame_type == FrameType::Key
-            && key.bit_depth == BitDepth::Ten && !key.end_of_group
-            && rest.iter().all(|f| f.frame_type == FrameType::Inter)
-        {
-            budget += (VBR_DEBT_FRAMES - frames) * self.frame_bits as i64;
-        }
-"""
-            assert text.count(guard) == 1
-            path.write_text(text.replace(guard, adjust + guard))
-        target = src / "target"
-        subprocess.run(["cargo", "build", "--release", "-p", "splot-cli", "--locked",
-                        "--target-dir", target], cwd=src, check=True)
-        dest = out / ("splot-" + label)
-        shutil.copy2(target / "release" / "splot", dest)
-        bins[label] = dest
-        print("RCbinary", label, rev, digest(dest), flush=True)
-
-
-def originals():
-    reference("4338aa219a3909be0ed5272034ac7ea96c3726a5", "pre")
-    reference("13d6848926168aaf681b355159fc0f5e2ea1a555", "post")
-
-
-def original_input(clip, name):
-    prior = work / ("prior-" + clip + "-200.y4m")
-    subprocess.run([bins["post"], "decode", inputs / name, "--limit", "200", "--output-format", "y4m",
-                    "-o", prior], check=True, capture_output=True)
-    if clip in sources:
-        print("RCinputs", clip, digest(sources[clip]), digest(prior), flush=True)
-        assert digest(sources[clip]) == digest(prior)
-    else:
-        print("RCinputs", clip, digest(prior), flush=True)
-    sources[clip] = prior
-
-
-def stage(name, function):
-    import traceback
-    print("RCstart", name, flush=True)
-    try:
-        result = function()
-        print("RCdone", name, flush=True)
-        return result
-    except Exception:
-        traceback.print_exc()
-        failed.append(name)
-        return []
-
-
-failed = []
-
-
-def chart():
-    # Original small glyphs, thin diagonal edges, repeated textures and a sharp change in motion.
-    glyphs = ((15,16,16,14,1,1,30), (30,17,17,30,16,16,16), (16,16,16,16,16,16,31),
-              (14,17,17,17,17,17,14), (31,4,4,4,4,4,4), (0,0,0,0,0,0,0),
-              (4,12,4,4,4,4,14), (14,17,1,2,4,8,31), (30,1,1,14,1,1,30))
-    w, h = 192, 128
-    dst = out / "type.y4m"
-    with dst.open("wb") as file:
-        file.write(f"YUV4MPEG2 W{w} H{h} F30:1 Ip A1:1 C420jpeg\n".encode())
-        for i in range(49):
-            shift = 0 if i < 8 else i-8
-            plane = bytearray()
-            for y in range(h):
-                for x in range(w):
-                    u = (x + shift) % w
-                    v = 50 + ((u // 8) * (y // 8) * 63 % 129)
-                    if y < 46:
-                        v = 20 + (x+y)//8
-                        for scale, top in [(1, 6), (2, 22)]:
-                            gx, gy = (u-12)//scale, (y-top)//scale
-                            if 0 <= gy < 7 and 0 <= gx < 54:
-                                if glyphs[gx//6][gy] & (32 >> (gx%6)):
-                                    v = 232
-                    elif y < 75:
-                        v = 92 + ((3*u + y//3) % 8) * 11 + (((u*y*14599) >> 3) & 31)
-                    elif min((u+y)%43, (2*u-y)%37) == 1:
-                        v = 222
-                    plane.append(v)
-            file.write(b"FRAME\n" + plane + bytes([128])*(w*h//2))
-    sources["type"] = dst
-
-
-def inspect_chart(rows):
-    # Only this procedurally generated chart is shown. No pixels from third-party clips.
-    import base64
-    paths = [sources["type"]]
-    for data, _, _ in rows:
-        assert data[0] == "type"
-        path = out / ("-".join(map(str, data[:6])) + ".ivf")
-        dec = path.with_suffix(".y4m")
-        subprocess.run([base, "decode", path, "--threads", "1", "--output-format", "y4m", "-o", dec],
-                       capture_output=True, check=True)
-        paths.append(dec)
-    assert len(paths) == 3
-    with tempfile.TemporaryDirectory(dir=out) as folder:
-        frames = []
-        for path in paths:
-            with path.open("rb") as f:
-                assert b"W192 H128" in f.readline()
-                luma = []
-                for i in range(49):
-                    assert f.readline().startswith(b"FRAME")
-                    luma.append(f.read(192*128))
-                    f.read(192*64)
-                frames.append(luma)
-        patch = Path(folder) / "chart.gray"
-        with patch.open("wb") as f:
-            for i in (0, 16, 17, 32, 48):
-                for y in range(4, 76):
-                    for samples in frames:
-                        x = (12 - max(0, i-8)) % 192
-                        line = samples[i][y*192:(y+1)*192]
-                        f.write((line+line)[x:x+112])
-        png = subprocess.check_output([ffmpeg, "-v", "error", "-f", "rawvideo", "-s", "336x360",
-            "-pixel_format", "gray", "-i", patch, "-frames:v", "1", "-vf", "scale=672:720:flags=neighbor",
-            "-c:v", "png", "-compression_level", "9", "-f", "image2pipe", "-"])
-        encoded = base64.b64encode(png).decode()
-        for i in range(0, len(encoded), 2048):
-            print("RCcrop type", rows[0][0][4], encoded[i:i+2048], flush=True)
-
-
-def controls():
-    modes["cap"] = ("crf", ["--max-bitrate", "200", "--keyint", "32"], 1000, 500)
-    modes["screen"] = ("cbr", ["--content", "screen", "--keyint", "32"], 1000, 500)
-    modes["twopass"] = ("vbr", ["--two-pass"], 1000, 500)
-    jobs = []
-    for c, n, p, m, t in [
-            ("aerial", 33, 6, "crf", 32), ("aerial", 17, 8, "qp", 140),
-            ("aerial", 33, 6, "cap", 29), ("aerial", 33, 8, "twopass", 300),
-            ("ocean", 9, 8, "lossless", 1), ("ocean", 49, 8, "vbr", 300),
-            ("type", 49, 6, "screen", 120), ("dota", 49, 8, "screen", 250)]:
-        jobs.extend((c, m, p, n, t, v) for v in ("base", "head"))
-    streams = run(jobs)
-    for (x, _, _), (y, _, _) in zip(streams[::2], streams[1::2]):
-        print("RCprotected", *x[:5], x[14] == y[14], flush=True)
-
-
-def stress():
-    modes["delay"] = ("cbr", ["--low-delay", "--keyint", "32"], 1000, 500)
-    for b, i in [(250, 125), (500, 100), (1000, 800), (2000, 1000)]:
-        modes[f"buffer{b}"] = ("cbr", ["--buffer", str(b), "--initial-buffer", str(i),
-                                      "--keyint", "32"], b, i)
-    modes["padded"] = ("cbr", ["--cbr-padding", "--buffer", "400", "--initial-buffer", "200",
-                              "--keyint", "32"], 400, 200)
-    modes["plain"] = ("cbr", ["--buffer", "400", "--initial-buffer", "200", "--keyint", "32"], 400, 200)
-    jobs = [(c, m, 6, 49, t, v) for c, t in [("aerial", 400), ("bees", 240), ("change", 260)]
-            for m in ("delay", "buffer250", "buffer500", "buffer1000", "buffer2000", "plain", "padded")
-            for v in ("base", "head")]
-    jobs += [("static", m, 6, 49, 300, v) for m in ("padded", "plain") for v in ("base", "head")]
-    jobs += [("type", "cbr", 6, 49, t, v) for t in (100, 240) for v in ("base", "head")]
-    results = run(jobs)
-    frame_pairs(results)
-    for target in (100, 240):
-        inspect_chart([x for x in results if x[0][0] == "type" and x[0][4] == target])
-    compare_threads("aerial", 49, 360, 8, "vbr")
-    compare_threads("bees", 49, 240, 6, "cbr")
-    return results
-
-
-def speeds():
-    sources["a"] = out / "small10.y4m"
-    sources["b"] = out / "small8.y4m"
-    scale(sources["aerial"], sources["a"], 33, 96, 64, "yuv420p10le")
-    scale(sources["bees"], sources["b"], 33, 64, 96, "yuv420p")
-    for p in (8, 10, 3):
-        sample_grid(("aerial", "bees"), (33,), ["base", "head"], preset=p, quality=False)
-    results = run([(k, "cbr", 0, 33, t, v) for k, t in (("a", 160), ("b", 100)) for v in ("base", "head")])
-    frame_pairs(results)
-
-
-def recodes(samples):
-    # Rebuild copies of both revisions with a counter on the existing retry loop.
-    for ref, label in (("HEAD^1", "rec0"), ("HEAD", "rec1")):
-        rev = subprocess.check_output(["git", "rev-parse", ref], text=True).strip()
-        reference(rev, label)
-    jobs = []
-    hashes = {}
-    for d, _, _ in samples:
-        key = (*d[:5], "rec0" if d[5] == "base" else "rec1")
-        jobs.append(key)
-        hashes[key] = d[14]
-    for d, _, _ in run(jobs):
-        assert hashes[tuple(d[:6])] == d[14], d[:6]
-    print("RCcounter_matches", len(jobs), flush=True)
-
-
-def profile():
-    for trial in range(4):
-        order = ["base", "head"] if trial in (0, 3) else ["head", "base"]
-        label = f"wall{trial}"
-        modes[label] = ("cbr", ["--keyint", "120"], 1000, 500)
-        for v in order:
-            run([("lanczos", label, 6, 49, 692, v)])
-
-
-def cbr_reproduction():
-    # Keep launch order balanced for CPU comparisons inside the same release run.
-    trials = []
-    for i, t in enumerate((346, 489, 692, 979, 1384)):
-        order = ["base", "head"] if i % 2 == 0 else ["head", "base"]
-        trials.extend(("lanczos", "cbr", 6, 49, t, v) for v in order)
-    results = run(trials)
-    current = next(d for d, _, _ in results if d[4:6] == [692, "base"])
-    assert current[14] == "f04f79dd12f94dd03326354e06b6bd31e1125918aaa156592011bb5e6f60e68e"
-    frame_pairs(results)
-    qualities(results)
-    return results
-
-
-def tiny_windows():
-    # Include the ambiguous boundary at exactly one full window and a very short tail.
-    rows = run([("aerial", m, p, n, 360, v) for m in ("cbr", "vbr") for p in (6, 8)
-                for n in (1, 7, 8, 9, 15, 17, 24, 25) for v in ("base", "head")])
-    for (a, _, _), (b, _, _) in zip(rows[::2], rows[1::2]):
-        print("RCboundary", *a[:5], a[14] == b[14], a[7], b[7])
-
-
-def prior_curve():
-    rows = run([("lanczos", "cbr", 6, 49, t, v)
-                for t in (346, 489, 692, 979, 1384) for v in ("pre", "post")])
-    qualities([x for x in rows if x[0][4] == 692])
-
-
-def historical_vbr():
-    print("Evaluating the issue's historical revisions and 720p curves.", flush=True)
-    fetch([roller])
-    original_input("drive", drive)
-    original_input("roller", roller)
-    runs = []
-    for c in ("drive", "roller"):
-        for n in (33, 65, 200):
-            jobs = []
-            for t in (1000, 2500, 5000, 10000):
-                for v in ("base", "head", "pre", "post"):
-                    if c == "drive" and v != "head" and (n == 33 or n == 200 and t == 2500):
-                        continue
-                    jobs.append((c, "vbr", 8, n, t, v))
-            # For the reproduction use the default thread count in isolation.
-            if n == 200:
-                for job in jobs:
-                    runs.extend(run([job]))
-            else:
-                runs.extend(run(jobs))
-        runs.extend(run([(c, "vbr", 10, 33, t, v) for t in (1000, 2500, 5000, 10000)
-                         for v in ("base", "head", "pre", "post")]))
-        runs.extend(run([(c, m, p, 33, 2500, v) for m,p in (("vbr", 6), ("cbr", 8))
-                         for v in ("base", "head", "pre", "post")]))
-    frame_pairs(runs)
-    qualities([x for x in runs if x[0][4] == 2500])
-
-
 print("Checking requested rates and decoded quality with the release CLIs.", flush=True)
 ffmpeg = ffmpeg_tool()
 small = work / "lanczos.y4m"
 camera = work / "driving-66.y4m"
 prepare_drive()
 sources["drive"] = work / "drive-200.y4m"
-decode(drive, sources["drive"], 200)
+decode(drive, sources["drive"], 33)
 
 
 dev = {"d": "lanczos", "p": "people", "s": "sky", "v": "shore"}
@@ -709,9 +400,17 @@ for key, clip in dev.items():
 
 
 
-def validation_points():
-    modes["multi"] = ("cbr", ["--keyint", "32"], 1000, 500)
-    points = [
+
+panel = {
+    "aerial": "Aerial3200_1920x1080_5994_10bit_420_qp135_551f.ivf",
+    "bees": "Vertical_bees_2997_1080x1920_qp135_150f.ivf",
+    "dota": "DOTA2_1920x1080_60_8bit_420_qp110_130f.ivf",
+    "ocean": "Noise_Ocean_1920x1080_60fps_filmgrain_qp135_130f.ivf"
+}
+compressed(panel, ())
+generated()
+
+points = [
     ["d","cbr",6,33,1005],
     ["d","cbr",6,33,454],
     ["d","cbr",6,33,203],
@@ -804,62 +503,85 @@ def validation_points():
     ["cuts","cbr",6,49,132],
     ["cuts","cbr",6,49,91],
     ["cuts","cbr",6,49,51],
-    ["aerial","multi",6,129,560],
-    ["aerial","multi",6,129,257],
-    ["aerial","multi",6,129,112],
-    ["bees","multi",6,129,389],
-    ["bees","multi",6,129,173],
-    ["bees","multi",6,129,73],
-    ["ocean","multi",6,129,68],
-    ["ocean","multi",6,129,33],
-    ["ocean","multi",6,129,17],
-    ["change","multi",6,129,1168],
-    ["change","multi",6,129,646],
-    ["change","multi",6,129,115]
-    ]
-    jobs = []
-    for i, p in enumerate(points):
-        order = ["base", "head"] if i % 2 == 0 else ["head", "base"]
-        jobs += [(*p, v) for v in order]
-    tested = run(jobs)
-    frame_pairs(tested)
-    qualities(tested)
-    print("RCreplayed", len(tested), flush=True)
+    ["aerial","cbr",8,33,849],
+    ["aerial","cbr",8,33,472],
+    ["aerial","cbr",8,33,269],
+    ["aerial","cbr",8,33,144],
+    ["aerial","cbr",8,33,70],
+    ["bees","cbr",8,33,576],
+    ["bees","cbr",8,33,303],
+    ["bees","cbr",8,33,162],
+    ["bees","cbr",8,33,83],
+    ["bees","cbr",8,33,43],
+    ["aerial","cbr",10,33,1010],
+    ["aerial","cbr",10,33,583],
+    ["aerial","cbr",10,33,313],
+    ["aerial","cbr",10,33,157],
+    ["aerial","cbr",10,33,75],
+    ["bees","cbr",10,33,652],
+    ["bees","cbr",10,33,353],
+    ["bees","cbr",10,33,180],
+    ["bees","cbr",10,33,90],
+    ["bees","cbr",10,33,45]
+]
+
+modes["delay"] = ("cbr", ["--low-delay", "--keyint", "32"], 1000, 500)
+for b, i in [(250, 125), (500, 100), (1000, 800), (2000, 1000)]:
+    modes[f"buffer{b}"] = ("cbr", ["--buffer", str(b), "--initial-buffer", str(i),
+                                  "--keyint", "32"], b, i)
+jobs = {}
+def test(point, variants, trace=()):
+    for v in variants.split():
+        job = (*point, v)
+        jobs[job] = 1
+        if v in trace:
+            tracing.add(job)
 
 
-def longer_vbr():
-    reference("HEAD", "v32")
-    jobs = [(c, "vbr", 6, 33, t, v) for c in ("drive", "roller")
-            for t in (1000, 2500, 5000, 10000) for v in ("base", "v32") if t != 2500 or v != "base"]
-    rows = run(jobs)
-    jobs = [(c, "vbr", 6, n, t, v) for c in ("aerial", "d") for n in (33, 49)
-            for t in (70, 150, 300, 600, 900) for v in ("base", "v32")]
-    rows.extend(run(jobs))
-    qualities(rows)
+for c, rate in [("aerial", 400), ("bees", 240), ("change", 260)]:
+    test((c, "delay", 6, 49, rate), "base head", ("head",) if c=="aerial" else ())
+    for b in (250, 500, 1000, 2000):
+        more = " nodefer noshort limited" if c == "change" else ""
+        test((c, f"buffer{b}", 6, 49, rate), "base head" + more,
+             ("stock", "head", "nodefer", "noshort") if b == 2000 else ())
+for n in (7, 8, 9, 15, 17, 24, 25, 31, 32, 33):
+    for p in (6, 8, 10):
+        for rc in ("vbr", "cbr"):
+            test(("aerial", rc, p, n, 360), "base head", ("head",) if n in (8, 31, 32) else ())
+for t in (346, 489, 692, 979, 1384):
+    test(("lanczos", "cbr", 6, 49, t),
+         "base head open20 open28 open32 open36 extra both learn shrink soft",
+         ("head", "open28", "open32", "both", "shrink") if t == 692 else ())
 
+for c, rc, p, n, t in points:
+    extra = ""
+    if p == 6 and c in ("aerial", "d"):
+        extra = " open20 open28 open32 open36 extra both learn shrink soft"
+    elif p == 6 and c in ("change", "cuts"):
+        extra = " nodefer noshort limited soft"
+    elif p == 6:
+        extra = " soft noshort"
+    elif c == "aerial":
+        extra = " k12 k16 k20 k28 k32 six eight ten twelve loan noshort"
+    elif c == "bees":
+        extra = " nodefer noshort"
+    test((c, rc, p, n, t), "base head" + extra,
+         ("head", "k16", "eight") if p > 6 or c in ("cuts","change") else ())
 
-tracing.update(("lanczos", "cbr", 6, 49, 692, v) for v in ("base", "head"))
-reproduction = stage("issue-3129", cbr_reproduction)
-stage("isolated-cpu", profile)
-panel = {
-    "aerial": "Aerial3200_1920x1080_5994_10bit_420_qp135_551f.ivf",
-    "bees": "Vertical_bees_2997_1080x1920_qp135_150f.ivf",
-    "dota": "DOTA2_1920x1080_60_8bit_420_qp110_130f.ivf",
-    "ocean": "Noise_Ocean_1920x1080_60fps_filmgrain_qp135_130f.ivf"
-}
-compressed(panel, list(panel))
-generated()
-chart()
-stage("controls", controls)
-stage("validation", validation_points)
-stage("window-boundary", tiny_windows)
-stress_rows = stage("buffers-threads-chart", stress)
-stage("preset-grid", speeds)
-stage("recode-counts", lambda: recodes(reproduction + stress_rows))
-stage("historical-releases", originals)
-if "pre" in bins and "post" in bins:
-    stage("historical-cbr", prior_curve)
-    stage("issue-3139", historical_vbr)
-    stage("longer-vbr-projection", longer_vbr)
-if failed:
-    raise RuntimeError(f"Failed comparisons: {failed}")
+print("RCstart allocation", len(jobs), flush=True)
+results = run(jobs)
+frame_pairs([x for x in results if x[0][3] > 1])
+print("RCdone allocation", len(jobs), flush=True)
+fetch([roller])
+sources["roller"] = work / "roller-33.y4m"
+decode(roller, sources["roller"], 33)
+jobs.clear()
+for c in ("drive", "roller"):
+    for p in (8, 10):
+        for t in (1000, 2500, 5000, 10000):
+            test((c, "vbr", p, 33, t), "head k16 k20 k28 k32 six eight ten",
+                 ("head",) if t == 2500 else ())
+        test((c, "cbr", p, 33, 2500), "base head k16 k20 eight ten", ("head",))
+print("RCstart highdepth", len(jobs), flush=True)
+run(jobs)
+print("RCdone highdepth", len(jobs), flush=True)
