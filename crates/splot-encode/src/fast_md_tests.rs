@@ -1034,3 +1034,34 @@ fn p10_key_frame_keeps_shaded_text_like_the_search_of_p9() {
         );
     }
 }
+
+#[test]
+fn fast_md_psy_rd_changes_stream_and_decodes_deterministically() {
+    for preset in [6, 8] {
+        let mut base = Config::new(136, 72);
+        base.preset = Preset::new(preset).unwrap();
+        base.rate_control = RateControlMode::ConstantQp { qp: 140 };
+        base.preset_overrides
+            .push(("mini_gop_size".into(), "4".into()));
+        let frames = moving_frames(&base, 6);
+        let stream_off = encode_units(&base, frames.clone()).concat();
+
+        let mut psy = base.clone();
+        psy.preset_overrides.push(("psy_rd".into(), "50".into()));
+        let (units_1t, recons) = encode_base_layer(&psy, frames.clone());
+        let stream_1t = units_1t.concat();
+        assert_ne!(
+            stream_1t, stream_off,
+            "p{preset}: psy_rd must change stream"
+        );
+        assert_same_samples(
+            &decode(&stream_1t),
+            &recons.concat(),
+            &format!("p{preset} psy_rd"),
+        );
+
+        let mut psy_2t = psy;
+        psy_2t.threads = splot_parallel::ThreadCount::from(2);
+        assert_eq!(encode_units(&psy_2t, frames).concat(), stream_1t);
+    }
+}
