@@ -148,6 +148,9 @@ struct Predictions {
     kept: [(Option<Key>, Samples); 4],
     /// The average of two predictions, or a prediction that is not kept.
     other: Samples,
+    /// Uncached probe currently in `other` and promoted winner in `kept[3]`.
+    probed: Option<Key>,
+    winner: Option<Key>,
 }
 
 thread_local! {
@@ -162,6 +165,34 @@ fn with_predictions<R>(f: impl FnOnce(&mut Predictions) -> R) -> R {
         Ok(mut buffers) => f(&mut buffers),
         Err(_) => f(&mut Predictions::default()),
     })
+}
+
+/// Keeps the last uncached subpel probe in the tail slot while clearing any
+/// previous uncached winner when an already-cached or integer vector wins.
+pub(super) fn promote_probe(uncached: bool) {
+    with_predictions(|p| {
+        if uncached && let Some(key) = p.probed.take() {
+            let last = p.kept.len() - 1;
+            p.kept[last].0 = None;
+            core::mem::swap(&mut p.other, &mut p.kept[last].1);
+            p.winner = Some(key);
+        } else {
+            p.probed = None;
+            p.winner = None;
+        }
+    });
+}
+
+/// Publishes the promoted subpel winner into `kept[0]`.
+pub(super) fn commit_probe() {
+    with_predictions(|p| {
+        if let Some(key) = p.winner.take() {
+            let last = p.kept.len() - 1;
+            p.kept[last].0 = Some(key);
+            p.kept.rotate_right(1);
+        }
+        p.probed = None;
+    });
 }
 
 /// The number of a new search.
@@ -596,19 +627,22 @@ impl<T: ReconSample> SearchPlanes<T> {
 
     /// The SATD of `block` against the decoder's prediction with `filter` from
     /// the one or two `(reference, vector)` of `lists`; two lists take the
-    /// rounded average.
+    /// rounded average. When `cache` is `false`, a single-list miss predicts
+    /// into `other` without evicting `kept` and returns `true` in the second
+    /// tuple field.
     pub(super) fn decoded_satd(
         &self,
         decoded: &ReferenceLuma<'_, T>,
         lists: &[List],
         filter: InterpolationFilter,
         block: Rect,
-    ) -> Result<u64> {
+        cache: bool,
+    ) -> Result<(u64, bool)> {
         let predict = |(ref_frame, mv), out: &mut _| {
             decoded.predict_into(ref_frame, block, (mv, filter), out)?;
             Ok(true)
         };
-        let satd = self.predicted_satd(lists, Some(filter), block, predict)?;
+        let satd = self.predicted_satd(lists, Some(filter), block, cache, predict)?;
         satd.ok_or(TileWriterError::Unsupported("one or two prediction lists"))
     }
 
@@ -620,22 +654,41 @@ impl<T: ReconSample> SearchPlanes<T> {
         lists: &[List],
         filter: Option<InterpolationFilter>,
         block: Rect,
+        cache: bool,
         predict: impl Fn(List, &mut Vec<T>) -> Result<bool>,
-    ) -> Result<Option<u64>> {
-        with_predictions(|Predictions { of, kept, other }| {
-            if *of != (self.id, block) {
-                *of = (self.id, block);
-                for (key, _) in kept.iter_mut() {
+    ) -> Result<Option<(u64, bool)>> {
+        with_predictions(|p| {
+            if p.of != (self.id, block) {
+                p.of = (self.id, block);
+                for (key, _) in &mut p.kept {
                     *key = None;
                 }
+                p.probed = None;
+                p.winner = None;
+            }
+            let n = block.2 * block.3;
+            if !cache && let [list] = *lists {
+                let key = Some((list, filter));
+                if let Some((_, (eight, ten))) = p.kept.iter_mut().find(|(k, _)| *k == key) {
+                    p.probed = None;
+                    return self
+                        .satd(block, &T::depth_vec(eight, ten)[..n])
+                        .map(|s| Some((s, false)));
+                }
+                let out = T::depth_vec(&mut p.other.0, &mut p.other.1);
+                if !predict(list, out)? {
+                    return Ok(None);
+                }
+                p.probed = key;
+                return self.satd(block, &out[..n]).map(|s| Some((s, true)));
             }
             for &list in lists {
                 let key = Some((list, filter));
-                let known = kept.iter().position(|(known, _)| *known == key);
-                let last = known.unwrap_or(kept.len() - 1);
-                kept[..=last].rotate_right(1);
+                let known = p.kept.iter().position(|(known, _)| *known == key);
+                let last = known.unwrap_or(p.kept.len() - 1);
+                p.kept[..=last].rotate_right(1);
                 if known.is_none() {
-                    let (known, (eight, ten)) = &mut kept[0];
+                    let (known, (eight, ten)) = &mut p.kept[0];
                     *known = None;
                     if !predict(list, T::depth_vec(eight, ten))? {
                         return Ok(None);
@@ -643,15 +696,15 @@ impl<T: ReconSample> SearchPlanes<T> {
                     *known = key;
                 }
             }
-            let n = block.2 * block.3;
-            let [p0, p1, ..] = kept
+            let [p0, p1, ..] = p
+                .kept
                 .each_mut()
                 .map(|(_, (eight, ten))| &*T::depth_vec(eight, ten));
             match *lists {
-                [_] => self.satd(block, &p0[..n]).map(Some),
+                [_] => self.satd(block, &p0[..n]).map(|s| Some((s, false))),
                 [first, second] => {
                     let p1 = if first == second { p0 } else { p1 };
-                    let average = front(T::depth_vec(&mut other.0, &mut other.1), n);
+                    let average = front(T::depth_vec(&mut p.other.0, &mut p.other.1), n);
                     rounded_average(
                         self.backend,
                         &p0[..n],
@@ -659,7 +712,7 @@ impl<T: ReconSample> SearchPlanes<T> {
                         average,
                         block_dims(block)?,
                     );
-                    self.satd(block, average).map(Some)
+                    self.satd(block, average).map(|s| Some((s, false)))
                 }
                 _ => Ok(None),
             }
@@ -699,9 +752,11 @@ impl<T: ReconSample> SearchPlanes<T> {
         {
             return Ok(Some(satd));
         }
-        self.predicted_satd(lists, None, block, |(ref_frame, mv), out| {
-            self.fill_bilinear(ref_frame, block, mv, out)
-        })
+        Ok(self
+            .predicted_satd(lists, None, block, true, |(ref_frame, mv), out| {
+                self.fill_bilinear(ref_frame, block, mv, out)
+            })?
+            .map(|(satd, _)| satd))
     }
 }
 

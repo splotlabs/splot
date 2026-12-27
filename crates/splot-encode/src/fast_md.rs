@@ -661,6 +661,21 @@ const TRIALS: usize = 3;
 /// the gain.
 const TRIAL_FLOOR_Q8: u64 = 75;
 
+fn leaf_distortion(
+    syntax: &IntraTileSyntax,
+    blocks: &[TransformBlock],
+    psy_rd: u8,
+) -> crate::tile_writer::Result<u64> {
+    let mut distortion = 0u64;
+    for tx in blocks {
+        distortion += syntax.samples.block_sse(tx)?;
+        if psy_rd > 0 && tx.plane == 0 {
+            distortion += syntax.samples.block_ac_loss(tx, psy_rd)?;
+        }
+    }
+    Ok(distortion)
+}
+
 /// The candidate of `cands` with the least cost of a real trial.
 #[inline(never)]
 fn pick_tried_leaf(
@@ -685,6 +700,7 @@ fn pick_tried_leaf(
     } else {
         state.lambda.with_scale_pct(INTRA_SCREEN_LAMBDA_PCT)
     };
+    let psy_rd = state.inputs.preset.psy_rd;
     for (idx, &cand) in cands.iter().enumerate() {
         if idx > 0 {
             syntax.restore(&start)?;
@@ -692,10 +708,7 @@ fn pick_tried_leaf(
         let mut sink = RateSink::adapting();
         let mut trial = Walk::trial(syntax, &mut sink);
         if let Some(blocks) = codable(trial.write_leaf(leaf, cand, state.coder, 0..3))? {
-            let mut distortion = 0u64;
-            for tx in &blocks {
-                distortion += syntax.samples.block_sse(tx)?;
-            }
+            let distortion = leaf_distortion(syntax, &blocks, psy_rd)?;
             let rd = RdCost {
                 distortion,
                 rate: sink.bits,
@@ -2133,10 +2146,7 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
         self.coder.scalar = prev_scalar;
         let blocks = blocks?;
         self.coded = walk.coded;
-        let mut distortion = 0;
-        for tx in &blocks {
-            distortion += self.syntax.samples.block_sse(tx)?;
-        }
+        let distortion = leaf_distortion(self.syntax, &blocks, self.inputs.preset.psy_rd)?;
         Ok(RdCost {
             distortion,
             rate: sink.bits,

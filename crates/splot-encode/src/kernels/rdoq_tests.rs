@@ -190,11 +190,12 @@ fn block_rate(b: &RdoqBlock<'_>, levels: &[i32], rates: &mut impl CoeffRates) ->
         .map_or(0, |last| last + 1);
     let mut rate = u64::from(rates.eob(b, eob));
     for c in (0..eob).rev() {
-        let level = levels[usize::from(scan[c])].unsigned_abs();
+        let pos = usize::from(scan[c]);
+        let level = levels[pos].unsigned_abs();
         let costs = walk.costs(rates, c, c + 1 == eob, level, None);
         let (bits, next) = costs.rate(level, walk.hr_level_avg);
         rate += u64::from(bits);
-        walk.commit(c, level, &costs, next).unwrap();
+        walk.commit(pos, level, &costs, next);
     }
     rate
 }

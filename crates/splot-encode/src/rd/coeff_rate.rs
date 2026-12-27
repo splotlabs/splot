@@ -49,6 +49,10 @@ impl RateSink {
             adapt: true,
         }
     }
+
+    pub(crate) const fn is_frozen(&self) -> bool {
+        !self.adapt
+    }
 }
 
 impl SymbolSink for RateSink {
@@ -123,7 +127,14 @@ pub(crate) fn block_rate(
     eob: Option<usize>,
 ) -> Result<Bits> {
     let start = sink.bits;
-    match code_coeffs(syntax, sink, tx, levels, eob_u_nonzero, eob, None) {
+    let coded = if sink.is_frozen() {
+        syntax.without_cdf_journal(|syntax| {
+            code_coeffs(syntax, sink, tx, levels, eob_u_nonzero, eob, None)
+        })
+    } else {
+        code_coeffs(syntax, sink, tx, levels, eob_u_nonzero, eob, None)
+    };
+    match coded {
         Ok(_) => Ok(Bits(sink.bits.0 - start.0)),
         Err(TileWriterError::LevelOutOfRange(_)) => Ok(Bits::IMPOSSIBLE),
         Err(error) => Err(error),
@@ -143,7 +154,9 @@ pub(crate) fn typed_rate(
 ) -> Result<Bits> {
     let mut sink = RateSink::frozen();
     if eob > 0 {
-        syntax.code_luma_tx_type(tx, eob, |cdf, value| write_symbol(&mut sink, cdf, value))?;
+        syntax.without_cdf_journal(|syntax| {
+            syntax.code_luma_tx_type(tx, eob, |cdf, value| write_symbol(&mut sink, cdf, value))
+        })?;
     }
     Ok(untyped + sink.bits)
 }
@@ -171,6 +184,14 @@ pub(crate) struct CdfCoeffRates<'a> {
     tx: &'a TransformBlock,
     tx_size_ctx: usize,
     rows: &'a mut RowCaches,
+    was_recording: bool,
+}
+
+impl Drop for CdfCoeffRates<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.syntax.set_cdf_journal_recording(self.was_recording);
+    }
 }
 
 /// The symbol costs of the rows priced for one transform block. Each quantization
@@ -264,11 +285,13 @@ impl<'a> CdfCoeffRates<'a> {
             rows.dc_signs = None;
             rows.block = block;
         }
+        let was_recording = syntax.set_cdf_journal_recording(false);
         Self {
             syntax,
             tx,
             tx_size_ctx: txb_skip_tx_size_ctx(tx.tx_size),
             rows,
+            was_recording,
         }
     }
 

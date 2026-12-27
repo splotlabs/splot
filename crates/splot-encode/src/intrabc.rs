@@ -795,16 +795,18 @@ pub(crate) fn intrabc_bv_rate(
     refs: &IntrabcRefMvs,
 ) -> Result<Option<Bits>> {
     let mut sink = RateSink::frozen();
-    match syntax.write_intrabc_with_refs(
-        leaf,
-        IntrabcModes {
-            bv,
-            drl,
-            morph: false,
-        },
-        refs,
-        &mut sink,
-    ) {
+    match syntax.without_cdf_journal(|syntax| {
+        syntax.write_intrabc_with_refs(
+            leaf,
+            IntrabcModes {
+                bv,
+                drl,
+                morph: false,
+            },
+            refs,
+            &mut sink,
+        )
+    }) {
         Ok(()) => Ok(Some(sink.bits)),
         Err(EncoderSyntaxError::Unsupported(_)) => Ok(None),
         Err(error) => Err(error.into()),

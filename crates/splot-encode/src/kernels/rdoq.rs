@@ -26,7 +26,7 @@
 
 mod eob;
 
-pub(crate) use eob::scan_end;
+pub(crate) use eob::{ranks_2d, scan_end};
 
 use crate::encoder_syntax::{
     CoeffLevels, MAX_GOLOMB_PREFIX_BITS, MAX_QUANT_MAGNITUDE, ParityHiding, TxType, type_scan,
@@ -275,7 +275,10 @@ std::thread_local! {
     static RDOQ_SCRATCH: core::cell::Cell<RdoqScratch> = core::cell::Cell::default();
 }
 
-/// [`rdoq`] with its buffers in `scratch`.
+/// [`rdoq`] with its buffers in `scratch`. Measure each suffix relative to a
+/// zero reconstruction. A quantized sample has `|q| <= 2^17`, so the delta
+/// `(x - q)² - x² = q(q - 2x)` fits in i64 before scaling by 2^16. Each rate
+/// term is below 2^96. The sum over at most 1024 coefficients fits in i128.
 #[inline(never)]
 fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
     scratch: &mut RdoqScratch,
@@ -306,37 +309,32 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
     }
     let eob = eob::end(backend, block, scan, levels, nonzero)?;
 
-    let lambda = u128::from(lambda_q8);
-    let cost = |d: u64, rate: u32| (u128::from(d) << 16) + lambda * u128::from(rate);
+    let rate_cost = |rate: u32| i128::from(lambda_q8) * i128::from(rate);
     let [walk_levels, empty] = scratch.grids(block)?;
     let mut walk = Walk::new(block, walk_levels);
     let class_2d = walk.levels.tx_class() == TransformClass::TwoD;
-    let mut zero_suffix = 0;
     let mut best_eob = eob;
-    let mut best_cost = 0u128;
+    let mut best_cost = 0i128;
     let (mut coded, mut writes, mut later) = (0, class_2d, usize::MAX);
     for c in (0..eob).rev() {
         let pos = usize::from(scan[c]);
         let is_last = c + 1 == eob;
         let level = levels[pos];
-        let lo = level - level.signum();
-        let distortion = |dq: i32| {
-            (i64::from(coeffs[pos]) - i64::from(dq))
-                .unsigned_abs()
-                .pow(2)
-        };
-        let zeroed = cost(distortion(0), 0);
         if level == 0 {
             let rate = walk.zero_rate(rates, c);
             coded += u64::from(rate);
-            best_cost += zeroed + cost(0, rate);
-            zero_suffix += zeroed;
+            best_cost += rate_cost(rate);
             continue;
         }
+        let lo = level - level.signum();
+        let delta = |dq: i32| {
+            let q = i64::from(dq);
+            i128::from(q * (q - 2 * i64::from(coeffs[pos]))) << 16
+        };
         let costs = walk.costs(rates, c, is_last, level.unsigned_abs(), None);
         let price = |value: i32, dq| {
             let (rate, next) = costs.rate(value.unsigned_abs(), walk.hr_level_avg);
-            (cost(distortion(dq), rate), value, dq, next, rate)
+            (delta(dq) + rate_cost(rate), value, dq, next, rate)
         };
         let mut best = price(level, dequant[pos]);
         let mut consider = |value, dq| {
@@ -359,7 +357,7 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
         let level = selected.unsigned_abs();
         best_cost += j;
         coded += u64::from(rate);
-        let here = zero_suffix + cost(distortion(dq), 0);
+        let here = j - rate_cost(rate);
         if level != 0 && (is_last || here < best_cost) {
             let rate = if is_last {
                 costs.rate(level, 0).0
@@ -369,7 +367,7 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
                     .0
             };
             let end = rates.eob(block, c + 1);
-            let here = here + cost(0, rate) + cost(0, end);
+            let here = here + rate_cost(rate) + rate_cost(end);
             if is_last || here < best_cost {
                 best_eob = c + 1;
                 best_cost = here;
@@ -377,15 +375,14 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
                 writes = class_2d && walk.starts_at(c, later);
             }
         }
-        zero_suffix += zeroed;
         if level != 0 {
             later = c;
         }
-        walk.commit(c, level, &costs, next)?;
+        walk.commit(pos, level, &costs, next);
     }
 
     let skip = rates.eob(block, 0);
-    let cutoff = if zero_suffix + cost(0, skip) < best_cost {
+    let cutoff = if rate_cost(skip) < best_cost {
         (coded, writes) = (u64::from(skip), true);
         0
     } else {
@@ -497,7 +494,7 @@ pub(crate) fn hide_parity<R: CoeffRates + ?Sized, E: From<KernelError>>(
             }
         }
         if let (Some(walk), Some((costs, _))) = (&mut walk, &costs) {
-            walk.commit(c, level, costs, next)?;
+            walk.commit(pos, level, costs, next);
         }
     }
     let mv = best.ok_or(KernelError::HiddenParity)?;
@@ -536,6 +533,7 @@ struct LevelCosts {
 impl<'b> Walk<'b> {
     /// The walk of `block` over its zero grid `levels`.
     fn new(block: &'b RdoqBlock<'b>, levels: &'b mut CoeffLevels) -> Self {
+        levels.touch_rows((1 << block.log2_height) - 1);
         Self {
             block,
             width: 1 << block.log2_width,
@@ -648,16 +646,9 @@ impl<'b> Walk<'b> {
         )
     }
 
-    /// Records `level` at scan index `c` as the writer's grid and remainder state do.
+    /// Records the chosen level at the raster position from this block's scan.
     #[inline]
-    fn commit(
-        &mut self,
-        c: usize,
-        level: u32,
-        costs: &LevelCosts,
-        next_hr: u32,
-    ) -> Result<(), KernelError> {
-        let pos = usize::from(self.scan[c]);
+    fn commit(&mut self, pos: usize, level: u32, costs: &LevelCosts, next_hr: u32) {
         let capped = (level >> costs.shift).min(costs.max);
         self.hr_level_avg = next_hr;
         #[cfg(test)]
@@ -665,8 +656,7 @@ impl<'b> Walk<'b> {
             self.chosen[pos] = capped as u8;
         }
         self.levels
-            .set(pos >> self.block.log2_width, pos & (self.width - 1), capped)
-            .map_err(|_| shape_error(self.block))
+            .set_in_bounds(pos >> self.block.log2_width, pos & (self.width - 1), capped);
     }
 }
 

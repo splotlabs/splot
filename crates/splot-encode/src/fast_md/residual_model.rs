@@ -3,11 +3,14 @@
 
 //! Fast transform-type and secondary-transform model ranking helpers.
 
-use super::first_pass::{LEVEL_COST, coefficient_cost};
+use splot_core::tile::InlineVec;
+
+use super::first_pass::{LEVEL_COST, coefficient_cost, coefficient_unit};
 use super::*;
 use crate::encoder_syntax::{ParityHiding, tx_log2};
 use crate::intra_frame::PrimaryBlock;
-use crate::tx_choice;
+use crate::kernels::ist::{self, Corner};
+use crate::tx_choice::{self, IST_KERNELS, RANKED_IST_SETS};
 
 /// The price of a luma type other than `DCT_DCT` in 1/256 bit. Preset 10 gives
 /// the same rate within 0.1% for each value from 0 to 2048 (two clips).
@@ -16,6 +19,12 @@ const TYPE_COST: f32 = 1024.0;
 /// transform keeps the energy, so another type can only save levels, and a block
 /// of ten levels has few to save. At one level the choice is exact.
 const DCT_COST: f32 = TYPE_COST + 10.0 * LEVEL_COST as f32;
+
+/// The price of a step to the next `most_probable_stx_set` value in 1/256 bit.
+const SET_COST: f32 = 256.0;
+
+/// Secondary transforms with their energy above [`LEVEL_COST`].
+type IstCandidates = InlineVec<(u64, Ist), IST_KERNELS>;
 
 impl SourceResidualCoder<'_> {
     /// The luma type of `types` whose coefficients of the started
@@ -186,31 +195,39 @@ impl SourceResidualCoder<'_> {
         Ok(Some(error + u128::from(lambda_q8) * u128::from(rate.0)))
     }
 
-    /// The secondary transform of the first `sets` sets whose outputs keep the
-    /// most energy of the primary coefficients of the started block `tx`.
-    pub(crate) fn ist_choice(
+    /// The `trials` secondary transforms of the started block `tx` whose outputs
+    /// have the most energy above [`LEVEL_COST`] after [`SET_COST`], with that
+    /// energy, best first. An output below the cost of a level codes none, so it
+    /// does not speak for a kernel. Nothing is ranked if each kernel gets a trial.
+    pub(crate) fn ist_candidates(
         &mut self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
-        sets: u8,
-    ) -> core::result::Result<Ist, TileWriterError> {
-        let sets = sets.min(syntax.ist_sets(tx)?);
+        trials: usize,
+    ) -> core::result::Result<IstCandidates, TileWriterError> {
+        let sets = syntax.ist_sets(tx)?.min(RANKED_IST_SETS);
         let mut buffers = self.block.take().unwrap_or_default();
-        let found = self.best_ist(syntax, tx, sets, &mut buffers.0);
+        let ranked = self.ranked_ist(syntax, tx, (sets, trials), &mut buffers.0);
         self.block = Some(buffers);
-        found
+        let mut ranked = ranked?;
+        ranked.truncate(trials);
+        Ok(ranked)
     }
 
-    fn best_ist(
+    fn ranked_ist(
         &self,
         syntax: &IntraTileSyntax,
         tx: &TransformBlock,
-        sets: u8,
+        (sets, trials): (u8, usize),
         block: &mut PrimaryBlock,
-    ) -> core::result::Result<Ist, TileWriterError> {
+    ) -> core::result::Result<IstCandidates, TileWriterError> {
         let (_, _, coeffs) = self.primary(syntax, tx, block)?;
         let backend = syntax.samples.backend();
-        let mut best = (0, Ist::OFF);
+        let unit = coefficient_unit(self.lambda, tx_log2(tx.tx_size)?);
+        let [floor, set_cost] = [LEVEL_COST as f32, SET_COST].map(|cost| (cost / unit) as u64);
+        let mut ranked = InlineVec::empty((0, Ist::OFF));
+        let mut corner = None;
+        let ranks = trials < 3 * usize::from(sets);
         for set in 0..sets {
             for sec_tx_type in 1..=3 {
                 let ist = Ist { sec_tx_type, set };
@@ -218,15 +235,28 @@ impl SourceResidualCoder<'_> {
                 else {
                     continue;
                 };
-                let layout = secondary_transform_layout(&params)?;
-                let energy =
-                    crate::kernels::ist::energy(backend, &layout, coeffs).map_err(kernel)?;
-                if energy > best.0 {
-                    best = (energy, ist);
+                let excess = if ranks {
+                    let layout = secondary_transform_layout(&params)?;
+                    let corner = match &corner {
+                        Some(corner) => corner,
+                        None => corner.insert(Corner::new(&layout, coeffs).map_err(kernel)?),
+                    };
+                    ist::excess(backend, &layout, corner, floor)
+                        .saturating_sub(u64::from(set) * set_cost)
+                } else {
+                    1
+                };
+                if excess > 0 {
+                    ranked
+                        .push((excess, ist))
+                        .ok_or(TileWriterError::Unsupported(
+                            "more IST kernels than IST_KERNELS",
+                        ))?;
                 }
             }
         }
-        Ok(best.1)
+        ranked.sort_by_key(|&(excess, _)| core::cmp::Reverse(excess));
+        Ok(ranked)
     }
 
     /// `D + lambda * R` of luma block `tx` coded as `levels`, from its exact
@@ -284,7 +314,7 @@ impl SourceResidualCoder<'_> {
         }
         let quant = (self.qindex, self.bit_depth);
         let [residual, _, dequant] = &mut self.scratch;
-        tx_choice::decode_residual(syntax, tx, levels, quant, [residual, dequant])?;
+        tx_choice::decode_residual(syntax, tx, (levels, Some(eob)), quant, [residual, dequant])?;
         Ok(syntax.samples.residual_sse(tx, residual)?)
     }
 }

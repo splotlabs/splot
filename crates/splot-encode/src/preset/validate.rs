@@ -51,10 +51,9 @@ impl PresetParams {
             tf_frames = Levels::all(0);
             tf_strength = Levels::all(0);
             tip_output = 0;
-            ist_sets = 0;
-            intra_ist_rd = false;
-            inter_ist = false;
-            inter_ist_rd = false;
+            intra_ist_trials = 0;
+            intra_ist_mode_trials = 0;
+            inter_ist_trials = 0;
             inter_ddt = false;
             cctx = false;
             fsc = self.lossless_fsc == 2;
@@ -220,6 +219,9 @@ impl PresetParams {
         check!(lossless_fsc)?;
         check!(reduced_tx_set)?;
         check!(tx_eob_skip)?;
+        check!(intra_ist_trials)?;
+        check!(intra_ist_mode_trials)?;
+        check!(inter_ist_trials)?;
         if !matches!(self.max_pb_aspect_ratio, 0 | 2 | 4) {
             return Err(PresetError::OutOfRange {
                 field: "max_pb_aspect_ratio",

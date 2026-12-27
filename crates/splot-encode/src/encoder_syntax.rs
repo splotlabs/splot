@@ -592,7 +592,7 @@ impl CoeffLevels {
     }
 
     /// Marks the rows up to `last` for the next clearing of the buffer.
-    fn touch_rows(&mut self, last: usize) {
+    pub(crate) fn touch_rows(&mut self, last: usize) {
         let end = (last + 1 + LEVEL_GRID_PAD) * LEVEL_STRIDE;
         self.dirty_len = self.dirty_len.max(end.min(self.level_len));
     }
@@ -945,6 +945,7 @@ pub(crate) struct SavedTileCdfs(TileCdfSubset);
 pub(crate) struct ResidualScratch {
     pub(crate) levels: Vec<Vec<i32>>,
     pub(crate) eobs: Vec<usize>,
+    pub(crate) quant: Vec<i32>,
     pub(crate) coeff_grid: Option<CoeffLevels>,
 }
 
@@ -1151,6 +1152,23 @@ impl IntraTileSyntax {
     /// Clones the current tile CDF subset so a reused wavefront row can restore it.
     pub(crate) fn save_cdfs(&self) -> SavedTileCdfs {
         SavedTileCdfs(self.cdfs.clone())
+    }
+
+    /// Sets whether CDF row mutations are recorded in the rollback journal and
+    /// returns the previous setting.
+    #[inline]
+    pub(crate) fn set_cdf_journal_recording(&mut self, recording: bool) -> bool {
+        self.journal.record(recording)
+    }
+
+    /// Runs `f` with the rollback journal paused for read-only / frozen rate
+    /// pricing that never mutates CDF rows.
+    #[inline]
+    pub(crate) fn without_cdf_journal<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let recording = self.journal.record(false);
+        let result = f(self);
+        self.journal.record(recording);
+        result
     }
 
     /// Resets per-row syntax state while retaining large tile workspace and scratch buffers.

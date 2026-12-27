@@ -135,7 +135,7 @@ pub_structs! {
     pub struct FrameQuantizerSnapshot {
         deltas: QuantizerDeltas, qm: Option<QmFrameLevels>, user_qm: Option<FrameUserQmLevels>,
     }
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     pub struct LumaTransformTypeContext {
         y_mode: IntraYMode, angle_delta_y: i8, mrl_index: u8, dpcm: Option<DpcmDirection>,
     }

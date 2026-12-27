@@ -672,7 +672,7 @@ fn time_cdef_gather<T: crate::ReconSample, const PACKED: bool>(
                         ("pair", false) => Some("cdef_gather_pair/16x4"),
                         _ => None,
                     };
-                    let alias = legacy.filter(|_| spread == (1 << depth) - 1 && selected_route(backend, $name))
+                    let alias = legacy.filter(|_| spread == (1 << depth) - 1 && ($plane == "pair" || selected_route(backend, $name)))
                         .map(|case| format!("recon/{case}/{depth}bit"));
                     checked_alias(
                         &format!("{workload}/{}", $name), alias,
@@ -705,22 +705,22 @@ fn time_cdef_gather<T: crate::ReconSample, const PACKED: bool>(
                     assert_eq!(out.pad, ey);
                 }
             });
-            measure!("pair", &mut CdefPairSegment::default(), |out| {
-                if PACKED {
-                    gather_pair_bytes_with($simd, $bounds, [up, vp].map(|plane| T::u8_slice(plane).unwrap()), 22, 24, &mut out.bytes, (3, 3))
-                } else {
-                    gather_pair_with($simd, $bounds, [up, vp].map(|plane| T::u16_slice(plane).unwrap()), 22, 24, &mut out.pad, (3, 3))
-                }
-            }, |out, bounds| {
-                assert_eq!(bounds, Some(buv));
-                if PACKED {
-                    for (blk, win) in out.bytes.chunks_exact(PAIR_BYTE_BLOCK).take(4).enumerate() {
-                        assert!(win.iter().enumerate().all(|(idx, &got)| got ^ 0x80 == euv[40 * (idx / 16) + 8 * blk + idx % 16] as u8));
+            if $name == "generic" {
+                measure!("pair", &mut CdefPairSegment::default(), |out| {
+                    if PACKED {
+                        gather_pair_bytes_with($simd, [up, vp].map(|plane| T::u8_slice(plane).unwrap()), 22, 24, &mut out.bytes, (3, 3))
+                    } else {
+                        gather_pair_with($simd, [up, vp].map(|plane| T::u16_slice(plane).unwrap()), 22, 24, &mut out.pad, (3, 3))
                     }
-                } else {
-                    assert_eq!(out.pad, euv);
-                }
-            });
+                }, |out, bounds| {
+                    assert_eq!(bounds, Some(buv));
+                    if PACKED {
+                        for (blk, win) in out.bytes.chunks_exact(PAIR_BYTE_BLOCK).take(4).enumerate() {
+                            assert!(win.iter().enumerate().all(|(idx, &got)| got ^ 0x80 == euv[40 * (idx / 16) + 8 * blk + idx % 16] as u8));
+                        }
+                    } else { assert_eq!(out.pad, euv); }
+                });
+            }
         }};
     }
     time_segment_routes!(backend, register);

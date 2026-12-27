@@ -63,7 +63,7 @@ impl FastZeroCache {
         self.enabled
             && !lossless
             && crate::tx_choice::tx_type_candidates(preset, context) <= 1
-            && !preset.inter_ist
+            && preset.inter_ist_trials == 0
     }
 
     pub(crate) const fn set_last_eob(&mut self, eob: Option<usize>) {

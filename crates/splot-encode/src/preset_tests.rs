@@ -138,8 +138,8 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(fast.wiener_ns_chroma <= slow.wiener_ns_chroma);
         assert!(fast.wiener_ns_classes <= slow.wiener_ns_classes);
         assert!(fast.mrl_trials <= slow.mrl_trials);
-        assert!(fast.ist_sets <= slow.ist_sets);
-        assert!(fast.intra_ist_rd <= slow.intra_ist_rd);
+        assert!(fast.intra_ist_trials <= slow.intra_ist_trials);
+        assert!(fast.intra_ist_mode_trials <= slow.intra_ist_mode_trials);
         assert!(fast.cctx <= slow.cctx);
         assert!(fast.cctx_candidates <= slow.cctx_candidates);
         assert!(fast.mhccp <= slow.mhccp);
@@ -155,8 +155,7 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(fast.gdf_candidates <= slow.gdf_candidates);
         assert!(fast.cdef_strengths <= slow.cdef_strengths);
         assert!(fast.cdef_on_skip <= slow.cdef_on_skip);
-        assert!(fast.inter_ist <= slow.inter_ist);
-        assert!(fast.inter_ist_rd <= slow.inter_ist_rd);
+        assert!(fast.inter_ist_trials <= slow.inter_ist_trials);
         assert!(fast.tip <= slow.tip);
         assert!(fast.warp <= slow.warp);
         assert!(fast.global_motion <= slow.global_motion);
@@ -206,12 +205,15 @@ fn interp_filter_search_placement() {
     }
 }
 
-/// The measured placement of inter IST (p0) and DDT (p0 and p3-p6; see
-/// `ENC-INTER-IST-DDT`).
+/// The measured placement of IST (p0 to p8, not in screen rows) and inter DDT
+/// (p0 and p3 to p6).
 #[test]
-fn inter_ist_and_ddt_placement() {
+fn ist_and_ddt_placement() {
     for (p, params) in PRESETS.iter().enumerate() {
-        assert_eq!(params.inter_ist, p == 0);
+        assert_eq!(params.inter_ist_trials > 0, p <= 8);
+        assert_eq!(params.intra_ist_trials > 0, p <= 8);
+        let screen = &SCREEN_PRESETS[p];
+        assert_eq!((screen.intra_ist_trials, screen.inter_ist_trials), (0, 0));
         assert_eq!(params.inter_ddt, matches!(p, 0 | 3..=6));
     }
 }
@@ -246,13 +248,12 @@ fn p0_tool_placement_and_screen_extended_sdp_reset() {
     );
     assert_eq!(
         (
-            p0.ist_sets,
-            p0.intra_ist_rd,
-            p0.inter_ist,
-            p0.inter_ist_rd,
+            p0.intra_ist_trials,
+            p0.intra_ist_mode_trials,
+            p0.inter_ist_trials,
             p0.inter_ddt,
         ),
-        (4, true, true, true, true)
+        (12, 12, 3, true)
     );
     assert_eq!(
         (
@@ -530,6 +531,8 @@ fn validate_rejects_unsupported_ranges() {
         (&[("max_block_log2", "9")], "max_block_log2"),
         (&[("sb256_min_height", "63")], "sb256_min_height"),
         (&[("drl_bits", "6")], "drl_bits"),
+        (&[("intra_ist_trials", "13")], "intra_ist_trials"),
+        (&[("inter_ist_trials", "4")], "inter_ist_trials"),
         (&[("lossless_fsc", "3")], "lossless_fsc"),
         (&[("drl_bits", "0")], "drl_bits"),
         (&[("lookahead_frames", "3")], "lookahead_frames"),
@@ -569,7 +572,7 @@ fn validate_rejects_unsupported_ranges() {
         (&[("interintra_search", "2")], "interintra_search"),
         (&[("sdp_chroma_search", "2")], "sdp_chroma_search"),
         (&[("extended_sdp", "3")], "extended_sdp"),
-        (&[("warp_interintra", "3")], "warp_interintra"),
+        (&[("warp_interintra", "4")], "warp_interintra"),
         (&[("bawp_search", "3")], "bawp_search"),
         (&[("tip", "3")], "tip"),
         (&[("cdf_update_tile", "2")], "cdf_update_tile"),

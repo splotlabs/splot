@@ -16,7 +16,7 @@ use byte_filter::{
 };
 #[cfg(target_arch = "x86_64")]
 use fearless_simd::Avx2;
-use fearless_simd::{i8x16, i8x32, u8x32, u64x4};
+use fearless_simd::{i8x16, i8x32, u8x32, u16x32, u64x4};
 use luma_bytes::*;
 use pair_bytes::*;
 
@@ -146,47 +146,37 @@ impl Default for CdefPairSegment {
     }
 }
 
+macro_rules! pair_gather {
+    ($attr:meta, $name:ident, $sample:ty, $pad:ident, $kernel:ident) => {
+        /// Gathers the U and V `planes` using `backend`.
+        #[$attr]
+        pub fn $name(
+            &mut self,
+            backend: SimdBackend,
+            planes: [&[$sample]; 2],
+            width: usize,
+            stride: usize,
+            origin: (usize, usize),
+        ) -> bool {
+            let ranges = splot_core::with_simd!(backend, simd =>
+                $kernel(simd, planes, width, stride, &mut self.$pad, origin)
+            );
+            self.ranges = ranges.unwrap_or([u16::MAX; CDEF_SEGMENT_BLOCKS]);
+            self.sample_size = if ranges.is_some() { size_of::<$sample>() } else { 0 };
+            ranges.is_some()
+        }
+    };
+}
+
 impl CdefPairSegment {
-    /// Gathers the U and V `planes` using `backend`.
-    #[inline]
-    pub fn gather_with(
-        &mut self,
-        backend: SimdBackend,
-        planes: [&[u16]; 2],
-        width: usize,
-        stride: usize,
-        origin: (usize, usize),
-    ) -> bool {
-        let ranges = run_gather!(
-            backend,
-            gather_pair_with(planes, width, stride, &mut self.pad, origin)
-        );
-        self.finish::<u16>(ranges)
-    }
-
-    /// `gather_with` for 8-bit samples.
-    #[inline(never)]
-    pub fn gather_bytes_with(
-        &mut self,
-        backend: SimdBackend,
-        planes: [&[u8]; 2],
-        width: usize,
-        stride: usize,
-        origin: (usize, usize),
-    ) -> bool {
-        let ranges = run_gather!(
-            backend,
-            gather_pair_bytes_with(planes, width, stride, &mut self.bytes, origin)
-        );
-        self.finish::<u8>(ranges)
-    }
-
-    #[inline]
-    fn finish<T>(&mut self, ranges: Option<[u16; CDEF_SEGMENT_BLOCKS]>) -> bool {
-        self.ranges = ranges.unwrap_or([u16::MAX; CDEF_SEGMENT_BLOCKS]);
-        self.sample_size = if ranges.is_some() { size_of::<T>() } else { 0 };
-        ranges.is_some()
-    }
+    pair_gather!(inline, gather_with, u16, pad, gather_pair_with);
+    pair_gather!(
+        inline(never),
+        gather_bytes_with,
+        u8,
+        bytes,
+        gather_pair_bytes_with
+    );
 
     #[inline]
     fn block_bytes(&self, block: usize) -> Option<&[u8; PAIR_PADDED_BYTES]> {
@@ -298,26 +288,27 @@ fn gather_luma_with<S: SimdToken, R: LaneBounds<S>>(
     pad: &mut [u16; LUMA_SEGMENT_AREA],
     origin: (usize, usize),
 ) -> Option<[[u16; 2]; CDEF_SEGMENT_BLOCKS]> {
-    const STARTS: [usize; 5] = [0, 8, 16, 24, CDEF_SEGMENT_STRIDE - 8];
     const { assert!(CDEF_SEGMENT_BLOCKS == 4 && CDEF_SEGMENT_STRIDE == 36) };
     let rows = reach_rows(samples, width, stride, origin, (CDEF_SEGMENT_STRIDE, 12))?;
-    let mut min = [u16x8::splat(simd, u16::MAX); 5];
-    let mut max = [u16x8::splat(simd, 0); 5];
-    for row in 0..12 {
-        let src = rows
-            .get(row * stride..)?
-            .first_chunk::<CDEF_SEGMENT_STRIDE>()?;
-        let dst = pad
-            .get_mut(row * CDEF_SEGMENT_STRIDE..)?
-            .first_chunk_mut::<CDEF_SEGMENT_STRIDE>()?;
-        let chunks = STARTS.map(|start| u16x8::from_slice(simd, &src[start..start + 8]));
-        for (chunk, (start, lanes)) in STARTS.into_iter().zip(chunks).enumerate() {
-            lanes.store_slice(&mut dst[start..start + 8]);
-            min[chunk] = min[chunk].min(lanes);
-            max[chunk] = max[chunk].max(lanes);
-        }
+    let splat = |x| (u16x32::splat(simd, x), u16x8::splat(simd, x));
+    let (mut min, mut max) = (splat(u16::MAX), splat(0));
+    let (outputs, _) = pad.as_chunks_mut::<CDEF_SEGMENT_STRIDE>();
+    for (src, dst) in rows.chunks(stride).zip(outputs) {
+        let src = src.first_chunk::<CDEF_SEGMENT_STRIDE>()?;
+        let head = u16x32::from_slice(simd, &src[..32]);
+        let tail = u16x8::from_slice(simd, &src[28..]);
+        min = (min.0.min(head), min.1.min(tail));
+        max = (max.0.max(head), max.1.max(tail));
+        head.store_slice(&mut dst[..32]);
+        tail.store_slice(&mut dst[28..]);
     }
-    Some(segment_bounds(simd, reduce, min, max))
+    let chunks = |(head, tail)| {
+        let (low, high) = simd.split_u16x32(head);
+        let (a, b) = simd.split_u16x16(low);
+        let (c, d) = simd.split_u16x16(high);
+        [a, b, c, d, tail]
+    };
+    Some(segment_bounds(simd, reduce, chunks(min), chunks(max)))
 }
 
 #[expect(clippy::inline_always, reason = "measured CDEF gather hot path")]
@@ -342,9 +333,8 @@ fn segment_bounds<S: SimdToken, R: LaneBounds<S>>(
 
 #[expect(clippy::inline_always, reason = "measured CDEF gather hot path")]
 #[inline(always)]
-fn gather_pair_with<S: SimdToken, R: LaneBounds<S>>(
+fn gather_pair_with<S: SimdToken>(
     simd: S,
-    reduce: R,
     [u_samples, v_samples]: [&[u16]; 2],
     width: usize,
     stride: usize,
@@ -354,68 +344,67 @@ fn gather_pair_with<S: SimdToken, R: LaneBounds<S>>(
     const { assert!(CDEF_SEGMENT_BLOCKS == 4 && PAIR_SPAN == 20) };
     let u_rows = reach_rows(u_samples, width, stride, origin, (PAIR_SPAN, PAIR_ROWS))?;
     let v_rows = reach_rows(v_samples, width, stride, origin, (PAIR_SPAN, PAIR_ROWS))?;
-    let mut min = [[u16x8::splat(simd, u16::MAX); 3]; 2];
-    let mut max = [[u16x8::splat(simd, 0); 3]; 2];
-    for row in 0..PAIR_ROWS {
-        let u_row = u_rows.get(row * stride..)?.first_chunk::<PAIR_SPAN>()?;
-        let v_row = v_rows.get(row * stride..)?.first_chunk::<PAIR_SPAN>()?;
-        let lanes = pad
-            .get_mut(row * CDEF_PAIR_SEGMENT_STRIDE..)?
-            .first_chunk_mut::<CDEF_PAIR_SEGMENT_STRIDE>()?;
-        let planes = [pair_eighths(simd, u_row), pair_eighths(simd, v_row)];
-        for (chunk, start) in [0, 8, PAIR_SPAN - 8].into_iter().enumerate() {
-            for plane in 0..2 {
-                min[plane][chunk] = min[plane][chunk].min(planes[plane][chunk]);
-                max[plane][chunk] = max[plane][chunk].max(planes[plane][chunk]);
-            }
-            let (u, v) = (planes[0][chunk], planes[1][chunk]);
-            simd.zip_low_u16x8(u, v)
-                .store_slice(&mut lanes[2 * start..2 * start + 8]);
-            simd.zip_high_u16x8(u, v)
-                .store_slice(&mut lanes[2 * start + 8..2 * start + 16]);
+    let splat = |val| [(u16x16::splat(simd, val), u16x8::splat(simd, val)); 2];
+    let (mut min, mut max) = (splat(u16::MAX), splat(0));
+    for ((u_row, v_row), lanes) in u_rows
+        .chunks(stride)
+        .zip(v_rows.chunks(stride))
+        .zip(pad.as_chunks_mut::<CDEF_PAIR_SEGMENT_STRIDE>().0)
+    {
+        let u_row = u_row.first_chunk::<PAIR_SPAN>()?;
+        let v_row = v_row.first_chunk::<PAIR_SPAN>()?;
+        let u = u16x16::from_slice(simd, &u_row[..16]);
+        let v = u16x16::from_slice(simd, &v_row[..16]);
+        let last_u = u16x8::from_slice(simd, &u_row[12..]);
+        let last_v = u16x8::from_slice(simd, &v_row[12..]);
+        for (i, (a, b)) in [(u, last_u), (v, last_v)].into_iter().enumerate() {
+            min[i] = (min[i].0.min(a), min[i].1.min(b));
+            max[i] = (max[i].0.max(a), max[i].1.max(b));
         }
+        u.zip_low(v).store_slice(&mut lanes[..16]);
+        u.zip_high(v).store_slice(&mut lanes[16..32]);
+        last_u.zip_high(last_v).store_slice(&mut lanes[32..]);
     }
-    Some(pair_ranges(simd, reduce, min, max))
+    let chunks = |(head, tail): (u16x16<S>, u16x8<S>)| {
+        let (first, second) = simd.split_u16x16(head);
+        [first, second, tail]
+    };
+    Some(pair_ranges(simd, min.map(chunks), max.map(chunks)))
 }
 
+/// Adjacent groups of four columns share a window. Fold the low and high
+/// halves of each window, then zip U and V to reduce all eight in parallel.
 #[expect(clippy::inline_always, reason = "measured CDEF gather hot path")]
 #[inline(always)]
-fn pair_ranges<S: SimdToken, R: LaneBounds<S>>(
+fn pair_ranges<S: SimdToken>(
     simd: S,
-    reduce: R,
     min: [[u16x8<S>; 3]; 2],
     max: [[u16x8<S>; 3]; 2],
 ) -> [u16; CDEF_SEGMENT_BLOCKS] {
     splot_core::in_scope!(simd, {
-        let range = {
+        let fold = {
             #[inline(always)]
-            |plane: usize, block: usize| {
-                let pick = {
-                    #[inline(always)]
-                    |[first, second, third]: [u16x8<S>; 3]| match block {
-                        0 => first,
-                        1 => simd.slide_u16x8::<4>(first, second),
-                        2 => second,
-                        _ => third,
-                    }
-                };
-                let [least, greatest] = reduce.bounds(simd, pick(min[plane]), pick(max[plane]));
-                greatest - least
+            |[a, b, c]: [u16x8<S>; 3]| {
+                let left = a.min(simd.slide_u16x8::<4>(a, b));
+                let right = b.min(c);
+                let (lo, hi) = (left.zip_low(right), left.zip_high(right));
+                lo.zip_low(hi).min(lo.zip_high(hi)).bitcast::<u64x2<S>>()
             }
         };
-        let block = {
+        let pair = {
             #[inline(always)]
-            |block: usize| range(0, block).max(range(1, block))
+            |[a, b]: [[u16x8<S>; 3]; 2]| {
+                let (a, b) = (fold(a), fold(b));
+                a.zip_low(b)
+                    .bitcast::<u16x8<S>>()
+                    .min(a.zip_high(b).bitcast::<u16x8<S>>())
+            }
         };
-        [block(0), block(1), block(2), block(3)]
+        let invert = |[a, b, c]: [u16x8<S>; 3]| [!a, !b, !c];
+        let range = !pair([invert(max[0]), invert(max[1])]) - pair(min);
+        let [a, b, c, d, ..] = range.max(simd.slide_u16x8::<4>(range, range)).to_array();
+        [a, b, c, d]
     })
-}
-
-#[expect(clippy::inline_always, reason = "measured CDEF gather hot path")]
-#[inline(always)]
-fn pair_eighths<S: SimdToken>(simd: S, row: &[u16; PAIR_SPAN]) -> [u16x8<S>; 3] {
-    let eighth = |start: usize| u16x8::from_slice(simd, &row[start..start + 8]);
-    [eighth(0), eighth(8), eighth(PAIR_SPAN - 8)]
 }
 
 #[inline(always)]

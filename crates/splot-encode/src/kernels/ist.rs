@@ -20,24 +20,37 @@ use super::{KernelBuffer, KernelError};
 
 const LANES: usize = 16;
 
-/// The clipped primary coefficients the kernel columns weigh, after checking
-/// that `coeffs` holds every layout position.
-fn gather(layout: &Layout, coeffs: &[i32], x: &mut [i32; 48]) -> Result<(), KernelError> {
-    let needed = layout.inputs[..layout.n]
-        .iter()
-        .chain(&layout.outputs[..layout.width])
-        .copied()
-        .max()
-        .map_or(0, |p| usize::from(p) + 1);
-    if coeffs.len() < needed || layout.kernel.len() != layout.n * layout.width {
-        let buffer = KernelBuffer::SecondaryTransformCoefficients;
-        return Err(KernelError::buffer_length(buffer, needed, coeffs.len()));
+/// The clipped primary coefficients of the block corner that the kernels weigh.
+pub(crate) struct Corner([i32; 64]);
+
+impl Corner {
+    /// Reads the corner of `layout` in `coeffs`, which holds every layout
+    /// position. The corner serves every kernel of the block.
+    ///
+    /// # Errors
+    /// Returns [`KernelError::BufferLength`] if `coeffs` misses a layout position.
+    pub(crate) fn new(layout: &Layout, coeffs: &[i32]) -> Result<Self, KernelError> {
+        let positions = layout.inputs.iter().chain(layout.corner);
+        let needed = positions.max().map_or(0, |&p| usize::from(p) + 1);
+        if coeffs.len() < needed {
+            let buffer = KernelBuffer::SecondaryTransformCoefficients;
+            return Err(KernelError::buffer_length(buffer, needed, coeffs.len()));
+        }
+        let (mut corner, bound) = ([0; 64], layout.bound);
+        for (slot, &pos) in corner.iter_mut().zip(layout.corner) {
+            *slot = coeffs[usize::from(pos)].clamp(-bound, bound - 1);
+        }
+        Ok(Self(corner))
     }
-    let bound = layout.bound;
-    for (slot, &pos) in x.iter_mut().zip(&layout.outputs[..layout.width]) {
-        *slot = coeffs[usize::from(pos)].clamp(-bound, bound - 1);
+
+    /// The coefficients in the order of the kernel columns of `layout`.
+    fn columns(&self, layout: &Layout) -> [i32; 48] {
+        let mut x = [0; 48];
+        for (slot, &column) in x.iter_mut().zip(layout.outputs) {
+            *slot = self.0[column as usize % 64];
+        }
+        x
     }
-    Ok(())
 }
 
 /// The scalar forward secondary transform of `primary` into `coeffs`.
@@ -51,10 +64,9 @@ pub(crate) fn forward_scalar(
     primary: &[i32],
     coeffs: &mut [i32],
 ) -> Result<(), KernelError> {
-    let mut x = [0; 48];
-    gather(layout, primary, &mut x)?;
+    let x = Corner::new(layout, primary)?.columns(layout);
     zeroed(primary, coeffs)?;
-    let rows = layout.kernel.chunks_exact(layout.width);
+    let rows = layout.kernel.chunks_exact(layout.outputs.len());
     for (&pos, row) in layout.inputs.iter().zip(rows) {
         let sum = row.iter().zip(&x).map(|(&k, &v)| i32::from(k) * v).sum();
         coeffs[usize::from(pos)] = round2_signed_i32(sum, 7);
@@ -73,10 +85,9 @@ pub(crate) fn forward_simd(
     primary: &[i32],
     coeffs: &mut [i32],
 ) -> Result<(), KernelError> {
-    let mut x = [0; 48];
-    gather(layout, primary, &mut x)?;
+    let corner = Corner::new(layout, primary)?;
     zeroed(primary, coeffs)?;
-    project(backend, layout, &x, |i, v| coeffs[i] = v);
+    project(backend, layout, &corner, |i, v| coeffs[i] = v);
     Ok(())
 }
 
@@ -94,19 +105,19 @@ fn zeroed(primary: &[i32], coeffs: &mut [i32]) -> Result<(), KernelError> {
     Ok(())
 }
 
-/// The sum of squares of the rounded outputs without writing the transformed block.
-pub(crate) fn energy(
-    backend: SimdBackend,
-    layout: &Layout,
-    coeffs: &[i32],
-) -> Result<u64, KernelError> {
-    let mut x = [0; 48];
-    gather(layout, coeffs, &mut x)?;
-    let mut cost = 0;
-    project(backend, layout, &x, |_, v| {
-        cost += u64::from(v.unsigned_abs()).pow(2);
+/// The outputs that [`excess`] reads. A kernel puts most of its energy there, and
+/// a ranking by all 32 saves no more bits.
+const RANKED_OUTPUTS: usize = 16;
+
+/// The sum of what the square of each of the first [`RANKED_OUTPUTS`] rounded
+/// outputs exceeds `floor` by.
+pub(crate) fn excess(backend: SimdBackend, layout: &Layout, corner: &Corner, floor: u64) -> u64 {
+    let inputs = &layout.inputs[..layout.inputs.len().min(RANKED_OUTPUTS)];
+    let mut sum = 0;
+    project(backend, &Layout { inputs, ..*layout }, corner, |_, v| {
+        sum += u64::from(v.unsigned_abs()).pow(2).saturating_sub(floor);
     });
-    Ok(cost)
+    sum
 }
 
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
@@ -166,7 +177,7 @@ fn project_spec<S: Simd, const CHUNKS: usize, const SPLIT: bool>(
                 }
             }
         };
-        let (groups, tail_pos) = layout.inputs[..layout.n].as_chunks::<4>();
+        let (groups, tail_pos) = layout.inputs.as_chunks::<4>();
         let mut row_groups = layout.kernel.chunks_exact(4 * width);
         for (pos4, chunk) in groups.iter().zip(row_groups.by_ref()) {
             let mut acc = [i32x8::splat(simd, 0); 4];
@@ -190,8 +201,9 @@ fn project_spec<S: Simd, const CHUNKS: usize, const SPLIT: bool>(
 }
 
 #[inline]
-fn project(backend: SimdBackend, layout: &Layout, x: &[i32; 48], emit: impl FnMut(usize, i32)) {
-    super::encode_simd!(Some(backend), simd => match (layout.width, layout.bound > 1 << 15) {
+fn project(backend: SimdBackend, layout: &Layout, corner: &Corner, emit: impl FnMut(usize, i32)) {
+    let x = &corner.columns(layout);
+    super::encode_simd!(Some(backend), simd => match (layout.outputs.len(), layout.bound > 1 << 15) {
         (16, false) => project_spec::<_, 1, false>(simd, layout, x, emit),
         (16, true) => project_spec::<_, 1, true>(simd, layout, x, emit),
         (_, false) => project_spec::<_, 3, false>(simd, layout, x, emit),
@@ -246,13 +258,16 @@ mod tests {
         fn simd_matches_scalar(
             params in params(),
             seed in prop::collection::vec(-300_000i32..170_000, 1024),
+            floor in prop_oneof![Just(0u64), 1..1u64 << 34],
         ) {
             let layout = secondary_transform_layout(&params).unwrap();
             let primary = &seed[..params.w * params.h];
             let [mut scalar, mut simd] = [vec![7; primary.len()], vec![9; primary.len()]];
             forward_scalar(crate::test_simd_backend(),&layout, primary, &mut scalar).unwrap();
-            let expected = scalar.iter().map(|&v| i64::from(v).pow(2)).sum::<i64>();
-            prop_assert_eq!(energy(crate::test_simd_backend(),&layout, primary).unwrap(), expected.unsigned_abs());
+            let ranked = layout.inputs.iter().take(RANKED_OUTPUTS).map(|&pos| scalar[usize::from(pos)]);
+            let expected: i64 = ranked.map(|v| (i64::from(v).pow(2) - floor as i64).max(0)).sum();
+            let corner = Corner::new(&layout, primary).unwrap();
+            prop_assert_eq!(excess(crate::test_simd_backend(), &layout, &corner, floor), expected.unsigned_abs());
             forward_simd(crate::test_simd_backend(),&layout, primary, &mut simd).unwrap();
             prop_assert_eq!(scalar, simd);
         }
@@ -267,8 +282,8 @@ mod tests {
         ) {
             let layout = secondary_transform_layout(&params).unwrap();
             let mut coeffs = vec![0; params.w * params.h];
-            let forward = &values[..layout.n];
-            for (r, &pos) in layout.inputs[..layout.n].iter().enumerate() {
+            let forward = &values[..params.n];
+            for (r, &pos) in layout.inputs.iter().enumerate() {
                 coeffs[usize::from(pos)] = forward[r];
             }
             secondary_inverse_transform_with(
@@ -280,7 +295,7 @@ mod tests {
             let primary = coeffs.clone();
             forward_simd(crate::test_simd_backend(),&layout, &primary, &mut coeffs).unwrap();
             let leak = forward.iter().map(|v| v.abs()).sum::<i32>() / 64;
-            for (r, &pos) in layout.inputs[..layout.n].iter().enumerate() {
+            for (r, &pos) in layout.inputs.iter().enumerate() {
                 let error = (coeffs[usize::from(pos)] - forward[r]).abs();
                 prop_assert!(error <= 4 + leak, "row {r}: {error} above {leak}");
             }
@@ -302,7 +317,7 @@ mod tests {
         .unwrap();
         let mut coeffs = [19; 64];
         assert!(matches!(
-            energy(crate::test_simd_backend(), &layout, &coeffs[..16]),
+            Corner::new(&layout, &coeffs[..16]),
             Err(KernelError::BufferLength { .. })
         ));
         for (primary, out) in [(16, 16), (64, 16), (16, 64)] {

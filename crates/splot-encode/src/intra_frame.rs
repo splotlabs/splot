@@ -178,9 +178,9 @@ impl IntraFrameCoder {
                 ibp: true,
                 intra_edge_filter: true,
                 mrls: preset.mrl_trials > 0,
-                intra_ist: preset.ist_sets > 0,
+                intra_ist: preset.intra_ist_trials > 0,
                 inter_ddt: preset.inter_ddt,
-                inter_ist: preset.inter_ist,
+                inter_ist: preset.inter_ist_trials > 0,
                 tip: preset.tip > 0 && preset.mv_prediction,
                 tip_output: preset.tip > 0 && preset.mv_prediction && preset.tip_output > 0,
                 tip_explicit_qp: preset.tip > 0
@@ -1545,8 +1545,8 @@ thread_local! {
     pub(crate) static CCTX_LATER_ROTATIONS: core::cell::Cell<usize> =
         const { core::cell::Cell::new(0) };
     /// Luma blocks outside mode trials whose RD-chosen IST kernel is
-    /// not the one that keeps the most energy (tests only).
-    pub(crate) static IST_RD_OTHER: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    /// not the first of its candidates, by `most_probable_stx_set` (tests only).
+    pub(crate) static IST_LATER_KERNELS: core::cell::Cell<[usize; 4]> = const { core::cell::Cell::new([0; 4]) };
 }
 
 impl ResidualCoder for SourceResidualCoder<'_> {
@@ -1681,7 +1681,7 @@ impl ResidualCoder for SourceResidualCoder<'_> {
                 let d = self.code_type(syntax, &tx)?;
                 (d, self.fast_zero_cache.take_last_eob())
             };
-            let ist = plan.ist_sets > 0
+            let ist = plan.ist_trials > 0
                 && known_eob(syntax.samples.backend(), &tx, &decision.levels, cand_eob)? > 1
                 && syntax.ist_coded(&tx, plan.ist_probe)?;
             if plan.offered.len() == 1 && !ist {
@@ -1723,15 +1723,8 @@ impl ResidualCoder for SourceResidualCoder<'_> {
                 Ok::<_, TileWriterError>(())
             };
             consider(self, syntax, decision, cand_eob)?;
-            if ist && plan.ist_rd {
-                for &ist in &*tx_choice::ist_kernels(syntax, &tx, plan.ist_sets)? {
-                    let d = self.code_type(syntax, &TransformBlock { ist, ..tx })?;
-                    let cand_eob = self.fast_zero_cache.take_last_eob();
-                    consider(self, syntax, d, cand_eob)?;
-                }
-            } else if ist {
-                let ist = self.ist_choice(syntax, &tx, plan.ist_sets)?;
-                if ist != Ist::OFF {
+            if ist {
+                for &(_, ist) in &*self.ist_candidates(syntax, &tx, plan.ist_trials.into())? {
                     let d = self.code_type(syntax, &TransformBlock { ist, ..tx })?;
                     let cand_eob = self.fast_zero_cache.take_last_eob();
                     consider(self, syntax, d, cand_eob)?;
@@ -1748,13 +1741,15 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         };
         self.remember_type(key, &chosen);
         #[cfg(test)]
-        if !self.trial && plan.ist_rd && decision.ist != Ist::OFF {
+        if !self.trial && decision.ist != Ist::OFF {
             let plain = TransformBlock {
                 tx_type: decision.tx_type,
                 ..*tx
             };
-            if self.ist_choice(syntax, &plain, plan.ist_sets)? != decision.ist {
-                IST_RD_OTHER.set(IST_RD_OTHER.get() + 1);
+            if self.ist_candidates(syntax, &plain, 1)?.first().map(|k| k.1) != Some(decision.ist) {
+                let mut later = IST_LATER_KERNELS.get();
+                later[usize::from(decision.ist.set)] += 1;
+                IST_LATER_KERNELS.set(later);
             }
         }
         #[cfg(test)]
@@ -1809,18 +1804,17 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         syntax: &mut IntraTileSyntax,
         [u, v]: [&TransformBlock; 2],
     ) -> core::result::Result<[TransformDecision; 2], TileWriterError> {
-        let plain = [self.code(syntax, u)?, self.code(syntax, v)?];
         if self.candidate || !self.preset.cctx || u.tx_type != v.tx_type || !syntax.cctx_coded(u, 2)
         {
-            return Ok(plain);
+            return Ok([self.code(syntax, u)?, self.code(syntax, v)?]);
         }
         let mut scratch = core::mem::take(&mut self.scratch);
         let mut pair = core::mem::take(&mut self.pair);
-        let rotated = self.rotated_pairs(syntax, [u, v], &mut scratch, &mut pair);
+        let res = self.code_and_rotate_chroma_pair(syntax, [u, v], &mut scratch, &mut pair);
         (self.scratch, self.pair) = (scratch, pair);
+        let (plain, rotated) = res?;
         let mut best_cost: Option<u128> = None;
         let mut winner: Option<[TransformDecision; 2]> = None;
-        let rotated = rotated?;
         #[cfg(test)]
         let least_energy = rotated.first().map(|&(_, _, cctx)| cctx);
         for (u_levels, v_levels, cctx) in rotated {
@@ -1940,20 +1934,7 @@ impl SourceResidualCoder<'_> {
             } else {
                 self.levels_into(syntax, tx, (params, forward), coeffs, dequant, out)?
             };
-            self.fast_zero_cache.set_last_eob(eob);
-            self.fast_zero_cache.drop_sparse_inter(
-                syntax,
-                tx,
-                coeffs,
-                out,
-                (
-                    self.lossless,
-                    tcq_on,
-                    params.dc_quant,
-                    params.ac_quant,
-                    params.dq_denom,
-                ),
-            );
+            self.finish_levels(syntax, tx, coeffs, out, (tcq_on, params, eob));
             Ok(())
         });
         self.block = Some(buffers);
@@ -1961,14 +1942,36 @@ impl SourceResidualCoder<'_> {
         Ok((tx.tx_type, tx.ist, 0))
     }
 
-    /// The levels of `u` and `v` rotated by each of the preset's
-    fn rotated_pairs(
+    fn finish_levels(
+        &mut self,
+        syntax: &IntraTileSyntax,
+        tx: &TransformBlock,
+        coeffs: &[i32],
+        out: &mut Vec<i32>,
+        (tcq_on, params, eob): (bool, &DequantBlockParams, Option<usize>),
+    ) {
+        self.fast_zero_cache.set_last_eob(eob);
+        let q = (
+            self.lossless,
+            tcq_on,
+            params.dc_quant,
+            params.ac_quant,
+            params.dq_denom,
+        );
+        self.fast_zero_cache
+            .drop_sparse_inter(syntax, tx, coeffs, out, q);
+    }
+
+    /// Codes plain `u` and `v` and their rotated CCTX candidates from a single
+    /// forward transform of each plane.
+    fn code_and_rotate_chroma_pair(
         &mut self,
         syntax: &mut IntraTileSyntax,
         [u, v]: [&TransformBlock; 2],
         [residual, plain_u, dequant]: &mut [Vec<i32>; 3],
         [u_coeffs, v_coeffs]: &mut [Vec<i32>; 2],
-    ) -> core::result::Result<Vec<RotatedPair>, TileWriterError> {
+    ) -> core::result::Result<([TransformDecision; 2], Vec<RotatedPair>), TileWriterError> {
+        syntax.set_scalar_trial(self.candidate || self.trial || self.scalar);
         let (mut u_made, mut v_made) = (None, None);
         let (u_params, u_forward) =
             self.forward(u, syntax, false, [residual, u_coeffs], &mut u_made)?;
@@ -1976,6 +1979,25 @@ impl SourceResidualCoder<'_> {
             self.forward(v, syntax, false, [residual, v_coeffs], &mut v_made)?;
         u_coeffs.truncate(u_forward.coeff_width() * u_forward.coeff_height());
         v_coeffs.truncate(v_forward.coeff_width() * v_forward.coeff_height());
+        let [plain_u_res, plain_v_res] = [
+            (u, u_params, u_forward, u_coeffs.as_slice()),
+            (v, v_params, v_forward, v_coeffs.as_slice()),
+        ]
+        .map(
+            |(tx, p, f, c)| -> core::result::Result<_, TileWriterError> {
+                self.rates.0.invalidate();
+                let mut levels = Vec::new();
+                let eob = self.levels_into(syntax, tx, (p, f), c, dequant, &mut levels)?;
+                self.finish_levels(syntax, tx, c, &mut levels, (false, p, eob));
+                Ok(TransformDecision {
+                    tx_type: tx.tx_type,
+                    ist: tx.ist,
+                    cctx: 0,
+                    levels,
+                })
+            },
+        );
+        let plain = [plain_u_res?, plain_v_res?];
         let backend = syntax.samples.backend();
         let [uu, vv, uv] = kernels().cctx_stats(backend, u_coeffs, v_coeffs);
         let energy = |[c, s]: [i32; 2]| {
@@ -1989,7 +2011,7 @@ impl SourceResidualCoder<'_> {
         ranked.sort_unstable();
         let keep = usize::from(self.preset.cctx_candidates.max(1));
         if keep == 1 && ranked[0].0 >= i128::from(uu.min(vv)) << 16 {
-            return Ok(Vec::new());
+            return Ok((plain, Vec::new()));
         }
         let plain_v = (keep > 1).then(|| {
             plain_u.clone_from(u_coeffs);
@@ -2024,7 +2046,7 @@ impl SourceResidualCoder<'_> {
             )?;
             out.push((u_levels, v_levels, cctx));
         }
-        Ok(out)
+        Ok((plain, out))
     }
 
     /// `D + lambda * R` of chroma blocks `u` and `v` coded as `levels`, with

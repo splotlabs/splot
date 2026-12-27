@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The § 5.20.7.27 level pass of a transform block in one call: the contexts
-//! of every scan position come from the decoder's own context functions,
-//! inside the decoder crate, so the writer and the rate models share one walk.
+//! The writer and the rate models share this § 5.20.7.27 level pass.
+//! The coefficient grid supplies the contexts. For a clean 2D grid the
+//! high-frequency contexts can also be prepared together in raster order.
 
+use fearless_simd::{i32x16, prelude::*, u8x32, u16x16};
 use splot_core::coefficient::{LF_NUM_BASE_LEVELS, NUM_BASE_LEVELS};
 use splot_core::symbol::Symbol;
 use splot_core::write::WriteError;
@@ -12,8 +13,9 @@ use splot_core::write::WriteError;
 use crate::symbol_encoder::{FastCoeffSession, SymbolSink};
 
 use super::{
-    CoeffLevels, EncoderSyntaxError, IntraTileSyntax, MAX_QUANT_MAGNITUDE, TransformBlock,
-    tcq_next_state, tcq_quantizer, tx_class_index, txb_skip_tx_size_ctx, visible_max_level,
+    CoeffBaseSelection, CoeffLevels, EncoderSyntaxError, IntraTileSyntax, MAX_QUANT_MAGNITUDE,
+    TransformBlock, tcq_next_state, tcq_quantizer, tx_class_index, txb_skip_tx_size_ctx,
+    visible_max_level,
 };
 
 trait WalkSymbol<E> {
@@ -261,10 +263,24 @@ impl IntraTileSyntax {
         if !rest.is_empty() {
             grid.nonzero.push(last, level);
         }
+        let mut packed;
+        let contexts = if hf.len() >= 16 && grid.dirty_len == 0 {
+            packed = [0; SCRATCH];
+            let diag = row + col;
+            let n = ((diag + 1) * width).min(levels.len()).next_multiple_of(16);
+            let ranks = crate::kernels::rdoq::ranks_2d(width, levels.len() / width);
+            crate::kernels::encode_simd!(Some(self.backend), simd =>
+                high_contexts(simd, tx.plane, log2_w, &levels[..n], &ranks[..n], scan.len(), &mut packed)
+            );
+            Some(&packed[..])
+        } else {
+            None
+        };
         grid.set_in_bounds(row, col, level);
         grid.touch_rows(row + col);
         let tcq = grid.tcq_state();
         let mut pass = LevelPass {
+            contexts,
             syntax: self,
             levels,
             log2_w,
@@ -301,6 +317,7 @@ const LUMA_LF_LEN: usize = 10;
 /// The `coeff_base` and `coeff_br` symbols before the last coefficient of a
 /// block of class 2D.
 struct LevelPass<'a> {
+    contexts: Option<&'a [u8]>,
     syntax: &'a mut IntraTileSyntax,
     levels: &'a [i32],
     log2_w: u32,
@@ -342,7 +359,24 @@ impl LevelPass<'_> {
                 threshold + ((magnitude - threshold) & self.tcq)
             };
             let base = level.min(base_levels + 1);
-            let cdf = if LUMA {
+            let packed = if LF {
+                None
+            } else {
+                self.contexts.map(|rows| rows[pos])
+            };
+            let cdf = if let Some(pair) = packed {
+                let ctx = usize::from(pair & 15);
+                if LUMA {
+                    self.syntax.coeff_base_row(
+                        CoeffBaseSelection::Hf { ctx },
+                        self.tx_size_ctx,
+                        tcq_quantizer(self.state),
+                    )?
+                } else {
+                    self.syntax
+                        .coeff_base_row(CoeffBaseSelection::Uv { ctx }, 0, 0)?
+                }
+            } else if LUMA {
                 let table = (self.tx_size_ctx, tcq_quantizer(self.state));
                 self.syntax
                     .coeff_base_2d_luma_row(grid.level(), table, (row, col), LF)?
@@ -352,7 +386,12 @@ impl LevelPass<'_> {
             };
             walk.emit::<N>(cdf, base as usize)?;
             if base > base_levels && (LUMA || !LF) {
-                let cdf = self.syntax.coeff_br_cdf(grid, self.plane, (row, col), LF)?;
+                let cdf = if let Some(pair) = packed {
+                    self.syntax
+                        .coeff_br_cdf_ctx(self.plane, false, usize::from(pair >> 4))?
+                } else {
+                    self.syntax.coeff_br_cdf(grid, self.plane, (row, col), LF)?
+                };
                 walk.emit::<4>(cdf, (level - base) as usize)?;
             }
             grid.set_in_bounds(row, col, level);
@@ -362,5 +401,70 @@ impl LevelPass<'_> {
             }
         }
         Ok(None)
+    }
+}
+
+/// Two zero rows follow the largest adjusted block.
+const SCRATCH: usize = 32 * (32 + 2);
+
+/// Pack the high-frequency base and BR contexts into the low and high
+/// nibbles. Every neighbor is later in the 2D scan. The BR cap of five is
+/// at most the smallest visible HF level cap, including TCQ.
+#[expect(clippy::inline_always, reason = "use the caller's SIMD scope")]
+#[inline(always)]
+fn high_contexts<S: Simd>(
+    simd: S,
+    plane: usize,
+    log2_w: u32,
+    levels: &[i32],
+    ranks: &[u16],
+    end: usize,
+    data: &mut [u8; SCRATCH],
+) {
+    let width = 1usize << log2_w;
+    let input = levels.as_chunks::<16>().0;
+    let positions = ranks.as_chunks::<16>().0;
+    for ((x, r), out) in input
+        .iter()
+        .zip(positions)
+        .zip(data.as_chunks_mut::<16>().0)
+    {
+        let (a, b) = i32x16::load_array_ref(simd, x).split();
+        let mag = a.saturating_narrow(b).abs().cast_unsigned().min(5);
+        let valid = u16x16::load_array_ref(simd, r)
+            .cast_signed()
+            .simd_lt(end as i16);
+        let (lo, hi) = (mag.cast_signed() & valid.to_vector()).split();
+        lo.saturating_narrow(hi).cast_unsigned().store_array(out);
+    }
+    let lane = u8x32::load_array_ref(
+        simd,
+        &[
+            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+            24, 25, 26, 27, 28, 29, 30, 31,
+        ],
+    );
+    let col = lane & (width - 1) as u8;
+    let right = col.simd_lt((width - 1) as u8).to_vector().cast_unsigned();
+    let far = col.simd_lt((width - 2) as u8).to_vector().cast_unsigned();
+    for start in (0..levels.len()).step_by(32) {
+        let read = {
+            #[inline(always)]
+            |k: usize| u8x32::from_slice(simd, &data[start + k..][..32])
+        };
+        let x = read(1) & right;
+        let y = read(width);
+        let z = read(width + 1) & right;
+        let near = x.min(3) + y.min(3) + z.min(3) + 1;
+        let base = if plane == 0 {
+            let sum = near + (read(2) & far).min(3) + read(2 * width).min(3);
+            let diag = (lane >> log2_w) + ((start >> log2_w) as u8) + col;
+            let band = -(diag.simd_ge(6).to_vector() + diag.simd_ge(8).to_vector());
+            (sum >> 1).min(4) + band.cast_unsigned() * 5
+        } else {
+            (near >> 1).min(3) + if plane == 1 { 0 } else { 4 }
+        };
+        let br = ((x + y + z + 1) >> 1).min(if plane == 0 { 6 } else { 3 });
+        (base | (br << 4)).store_slice(&mut data[start..][..32]);
     }
 }
