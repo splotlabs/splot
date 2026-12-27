@@ -704,6 +704,7 @@ fn restricted_switch_disables_bawp_when_refinement_is_on() {
         ("opfl", "false"),
         ("opfl_refine_choose", "false"),
         ("refinemv", "false"),
+        ("tip_refinemv", "false"),
     ]);
     assert!(
         without_refine
