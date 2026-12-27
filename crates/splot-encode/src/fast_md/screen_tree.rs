@@ -325,7 +325,7 @@ impl Search<'_> {
                 })
                 .sum();
             if loss + rate < best {
-                let map = search.map_counted(&palette);
+                let map = search.map_counted(self.pass.syntax.samples.backend(), &palette);
                 let bits = self
                     .pass
                     .syntax

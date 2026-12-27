@@ -9,6 +9,7 @@ use fearless_simd::{
     Bytes as _, Simd, SimdBase as _, SimdInt as _, SimdMask as _, SimdNarrow as _, SimdSplit as _,
     SimdWiden as _, i8x32, i16x32, mask8x32, mask16x16, u8x32, u16x16, u32x8, u64x4,
 };
+use splot_core::simd::SimdBackend;
 use splot_recon::ReconSample;
 
 use super::{lanes32, last_group, store_last};
@@ -201,7 +202,12 @@ fn lane_byte_mask<S: Simd>(mask: mask16x16<S>) -> u32 {
 /// Writes the index of the color nearest each sample; ties and equal colors
 /// take the lower index.
 #[cfg(test)]
-pub(crate) fn nearest_scalar<T: ReconSample>(samples: &[T], colors: &[u16], out: &mut [u8]) {
+pub(crate) fn nearest_scalar<T: ReconSample>(
+    _: SimdBackend,
+    samples: &[T],
+    colors: &[u16],
+    out: &mut [u8],
+) {
     for (sample, out) in samples[..out.len()].iter().zip(out) {
         let distance = |&index: &usize| colors[index].abs_diff(sample.to_u16());
         *out = (0..colors.len()).min_by_key(distance).unwrap_or(0) as u8;
@@ -212,7 +218,12 @@ pub(crate) fn nearest_scalar<T: ReconSample>(samples: &[T], colors: &[u16], out:
 /// an index is the number of midpoints between neighbours that a sample is
 /// above. The midpoint of equal colors is the one after them. Two colors have a
 /// kernel of their own, which loads one midpoint and not all that there can be.
-pub(crate) fn nearest_simd<T: ReconSample>(samples: &[T], colors: &[u16], out: &mut [u8]) {
+pub(crate) fn nearest_simd<T: ReconSample>(
+    backend: SimdBackend,
+    samples: &[T],
+    colors: &[u16],
+    out: &mut [u8],
+) {
     debug_assert!(colors.is_sorted() && colors.len() <= 8);
     let samples = &samples[..out.len()];
     let mut mids = [i16::MAX as u16; 8];
@@ -226,7 +237,7 @@ pub(crate) fn nearest_simd<T: ReconSample>(samples: &[T], colors: &[u16], out: &
     let mids = &mids[..colors.len().clamp(2, 8) - 1];
     if let Some(samples) = T::u16_slice(samples)
         && splot_recon::encode_v4::misc::colours_nearest_sorted_v4(
-            crate::simd_backend(),
+            Some(backend),
             samples,
             mids,
             out,
@@ -234,7 +245,7 @@ pub(crate) fn nearest_simd<T: ReconSample>(samples: &[T], colors: &[u16], out: &
     {
         return;
     }
-    super::encode_simd!(simd => match mids {
+    super::encode_simd!(Some(backend), simd => match mids {
         &[mid] => nearest_kernel(simd, samples, [mid], out),
         _ => nearest_kernel(simd, samples, mids, out),
     });
@@ -343,8 +354,9 @@ mod tests {
     fn check_nearest<T: ReconSample>(samples: &[T], colors: &[u16]) {
         let len = samples.len();
         let mut indices = [(); 2].map(|()| vec![99; len + GUARDS]);
-        nearest_simd(samples, colors, &mut indices[0][..len]);
-        nearest_scalar(samples, colors, &mut indices[1][..len]);
+        let backend = crate::test_simd_backend();
+        nearest_simd(backend, samples, colors, &mut indices[0][..len]);
+        nearest_scalar(backend, samples, colors, &mut indices[1][..len]);
         assert_eq!(indices[0], indices[1], "{len} {} {colors:?}", T::TYPE_NAME);
     }
 
