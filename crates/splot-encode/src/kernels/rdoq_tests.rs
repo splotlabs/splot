@@ -27,6 +27,43 @@ const TYPES: [TxType; 6] = [
     TxType::VFlipadst,
 ];
 
+#[test]
+fn raster_maximum_matches_each_scan_position() {
+    let backend = crate::test_simd_backend();
+    let mut block = small_block();
+    for log2_width in 2..=5 {
+        for log2_height in 2..=5 {
+            block.log2_width = log2_width;
+            block.log2_height = log2_height;
+            let (width, height) = (1 << log2_width, 1 << log2_height);
+            for tx_type in [TxType::DctDct, TxType::HAdst, TxType::VDct] {
+                block.tx_type = tx_type;
+                let scan = super::type_scan(width, height, tx_type).unwrap();
+                let mut samples = vec![0; scan.len() + 1];
+                let levels = &mut samples[1..];
+                let end =
+                    |v: &[i32], count| super::eob::end(backend, &block, scan, v, count).unwrap();
+                assert_eq!(end(levels, 0), 0);
+                for (rank, &pos) in scan.iter().enumerate() {
+                    let i = usize::from(pos);
+                    levels[i] = if rank % 2 == 0 { i32::MIN } else { i32::MAX };
+                    assert_eq!(end(levels, 1), rank + 1);
+                    if rank != 0 {
+                        levels[0] = -1;
+                        assert_eq!(end(levels, 2), rank + 1);
+                        levels[0] = 0;
+                    }
+                    levels[i] = 0;
+                }
+                for (i, &pos) in scan.iter().enumerate().step_by(2) {
+                    levels[usize::from(pos)] = 1;
+                    assert_eq!(end(levels, i / 2 + 1), i + 1);
+                }
+            }
+        }
+    }
+}
+
 fn block() -> impl Strategy<Value = RdoqBlock<'static>> {
     (
         (any::<bool>(), 0u32..=1000, -64i32..=64),

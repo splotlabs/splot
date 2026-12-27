@@ -24,6 +24,8 @@
 //! by one. Minimize the distortion change plus the weighted rate change of
 //! that level's symbols in the writer's contexts.
 
+mod eob;
+
 use crate::encoder_syntax::{
     CoeffLevels, MAX_GOLOMB_PREFIX_BITS, MAX_QUANT_MAGNITUDE, ParityHiding, TxType, type_scan,
 };
@@ -299,14 +301,7 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
     if nonzero == 0 {
         return Ok((0, None));
     }
-    let mut left = nonzero;
-    let eob = scan
-        .iter()
-        .position(|&pos| {
-            left -= usize::from(levels[usize::from(pos)] != 0);
-            left == 0
-        })
-        .map_or(0, |last| last + 1);
+    let eob = eob::end(backend, block, scan, levels, nonzero)?;
 
     let lambda = u128::from(lambda_q8);
     let cost = |d: u64, rate: u32| (u128::from(d) << 16) + lambda * u128::from(rate);
