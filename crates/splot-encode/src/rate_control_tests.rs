@@ -73,6 +73,60 @@ fn bitrate_controllers_report_the_base_without_frame_offsets() {
     assert_eq!(ConstantQp { qp: 80 }.window_base_qindex(), None);
 }
 
+#[test]
+fn bitrate_plans_keep_the_same_relative_step_at_both_depths() {
+    for (kind, layer) in [
+        (FrameType::Key, 0),
+        (FrameType::Inter, 0),
+        (FrameType::Inter, 1),
+        (FrameType::Inter, 3),
+    ] {
+        let [eight, ten] = [BitDepth::Eight, BitDepth::Ten].map(|bit_depth| {
+            let frame = FramePlanInfo {
+                layer,
+                bit_depth,
+                ..plan(0, kind, 0)
+            };
+            let mut vbr = Vbr::new(6, (30, 1)).unwrap();
+            vbr.plan_window(&[frame]);
+            let first = vbr.frame_qp(&frame);
+            vbr.update(&stats(0, first, 200));
+            let next = FramePlanInfo {
+                frame_index: 1,
+                display_index: 1,
+                ..frame
+            };
+            vbr.plan_window(&[next]);
+            [first, vbr.frame_qp(&next)]
+        });
+        assert_eq!(ten, eight.map(|q| q + 48), "{kind:?} layer {layer}");
+    }
+}
+
+#[test]
+fn inter_windows_limit_refinement_unless_credit_builds_up() {
+    let mut vbr = Vbr::new(60, (30, 1)).unwrap();
+    let first = plan(0, FrameType::Key, 0);
+    vbr.plan_window(&[first]);
+    let key = vbr.frame_qp(&first);
+    vbr.update(&stats(0, key, 2_000));
+    let quiet = |kind, repeats| {
+        let mut controller = vbr.clone();
+        for i in 1..=repeats {
+            controller.update_repeat(0, i);
+        }
+        let frame = FramePlanInfo {
+            complexity: 1_000,
+            ..plan(repeats + 1, kind, 0)
+        };
+        controller.plan_window(&[frame]);
+        controller.frame_qp(&frame)
+    };
+    assert_eq!(quiet(FrameType::Inter, 0), key - 12);
+    assert!(quiet(FrameType::Inter, 5) < key - 12);
+    assert!(quiet(FrameType::Key, 0) < key - 12);
+}
+
 /// A coder whose frames cost `k * complexity / step` bits, with `k` far from
 /// the initial model: the controllers meet the target within a few windows.
 #[test]
@@ -665,6 +719,11 @@ fn extreme_inputs_do_not_overflow() {
                 FramePlanInfo {
                     complexity,
                     ..plan(1, FrameType::Inter, i16::MAX)
+                },
+                FramePlanInfo {
+                    layer: 3,
+                    complexity,
+                    ..plan(2, FrameType::Inter, i16::MAX)
                 },
             ];
             control.plan_window(&window);
