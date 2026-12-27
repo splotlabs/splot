@@ -1435,8 +1435,8 @@ pub(crate) struct SourceResidualCoder<'a> {
     /// A deadzone candidate trial, used when `full_trials` is 0 or to rank
     /// (MDS1): quantize with the deadzone and code `DCT_DCT`.
     pub(crate) candidate: bool,
-    /// A mode trial of the search: a block that hides the other parity moves
-    /// its scan index 0 level instead of pricing every move.
+    /// A mode trial that prices plain levels: a block that hides the other
+    /// parity moves its scan index 0 level instead of pricing every move.
     pub(crate) trial: bool,
     /// Price TCQ blocks as plain levels ([`IntraTileSyntax::set_scalar_trial`]).
     pub(crate) scalar: bool,
@@ -1451,7 +1451,8 @@ pub(crate) struct SourceResidualCoder<'a> {
     levels_buf: Vec<i32>,
     /// The buffer of a type that lost its search, for the levels of the next type.
     lost_levels: Vec<i32>,
-    /// The rate without the type of the block quantized last, when RDOQ finds it.
+    /// The rate without the type of the block quantized last, when RDOQ or the
+    /// trellis finds it.
     pub(crate) rdoq_rate: Option<Bits>,
     /// The U and V coefficients of a CCTX trial.
     pub(crate) pair: [Vec<i32>; 2],
@@ -2067,12 +2068,11 @@ impl SourceResidualCoder<'_> {
         let mut user_4x4 = [0u8; 16];
         let block = self.rdoq_block(tx, params, forward, &mut user_4x4)?;
         let lambda_q8 = self.coeff_lambda_q8(tx)? * TCQ_LAMBDA_PERCENT / 100;
-        self.rdoq_rate = None;
         out.resize(coeffs.len(), 0);
         let (rows, trellis) = &mut self.rates;
         let backend = syntax.samples.backend();
         let mut rates = CdfCoeffRates::new(syntax, tx, rows);
-        let eob = tcq(
+        let (eob, rate) = tcq(
             backend,
             &block,
             coeffs,
@@ -2081,6 +2081,7 @@ impl SourceResidualCoder<'_> {
             out,
         )
         .map_err(kernel)?;
+        self.rdoq_rate = rate.map(|rate| rates.with_dc_sign(rate, out[0]));
         if eob == 0 {
             out.clear();
         }

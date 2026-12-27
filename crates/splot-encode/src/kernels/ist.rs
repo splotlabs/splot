@@ -8,8 +8,8 @@
 //! `256 * (x >> 8) + (x & 255)` and recombine the dot products before rounding.
 
 use fearless_simd::{
-    Simd as _, SimdBase as _, SimdCombine as _, SimdIntWiden as _, SimdWiden as _, i8x16, i16x16,
-    i32x8,
+    Simd, SimdBase as _, SimdCombine as _, SimdIntWiden as _, SimdSplit as _, SimdWiden as _,
+    i8x16, i16x16, i32x8,
 };
 
 use splot_core::simd::SimdBackend;
@@ -120,42 +120,94 @@ pub(crate) fn excess(backend: SimdBackend, layout: &Layout, corner: &Corner, flo
     sum
 }
 
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn reduce4<S: Simd>([a, b, c, d]: [i32x8<S>; 4]) -> [i32; 4] {
+    let half = {
+        #[inline(always)]
+        |v: i32x8<S>| {
+            let (lo, hi) = v.split();
+            lo + hi
+        }
+    };
+    let (ab0, ab1) = half(a).deinterleave(half(b));
+    let (cd0, cd1) = half(c).deinterleave(half(d));
+    let (even, odd) = (ab0 + ab1).deinterleave(cd0 + cd1);
+    (even + odd).to_array()
+}
+
 #[inline]
-fn project(
-    backend: SimdBackend,
+fn project_spec<S: Simd, const CHUNKS: usize, const SPLIT: bool>(
+    simd: S,
     layout: &Layout,
-    corner: &Corner,
+    x: &[i32; 48],
     mut emit: impl FnMut(usize, i32),
 ) {
-    let (x, width) = (corner.columns(layout), layout.outputs.len());
-    super::encode_simd!(Some(backend),simd => {
-        let split = layout.bound > 1 << 15;
-        let mut packed = [(i16x16::splat(simd, 0), i16x16::splat(simd, 0)); 3];
-        for (pair, v) in packed.iter_mut().zip(x[..width].chunks_exact(LANES)) {
+    splot_core::in_scope!(simd, {
+        let mut packed = [(i16x16::splat(simd, 0), i16x16::splat(simd, 0)); CHUNKS];
+        for (pair, v) in packed.iter_mut().zip(x.chunks_exact(LANES)) {
             let a = i32x8::from_slice(simd, &v[..8]);
             let b = i32x8::from_slice(simd, &v[8..]);
-            if split {
+            if SPLIT {
                 pair.0 = simd.relaxed_narrow_i32x8(a >> 8, b >> 8);
                 pair.1 = simd.relaxed_narrow_i32x8(a & 255, b & 255);
             } else {
                 pair.0 = simd.relaxed_narrow_i32x8(a, b);
             }
         }
-        let rows = layout.kernel.chunks_exact(width);
-        for (&pos, row) in layout.inputs.iter().zip(rows) {
-            let mut acc = i32x8::splat(simd, 0);
-            for (k, &(high, low)) in row.chunks_exact(LANES).zip(&packed) {
-                let (lo, hi) = i8x16::from_slice(simd, k).widen();
-                let w = lo.combine(hi);
-                let dot = high.pairwise_dot_product(w);
-                acc += if split {
-                    (dot << 8) + low.pairwise_dot_product(w)
+        let width = CHUNKS * LANES;
+        let row_dot = {
+            #[inline(always)]
+            |row: &[i8]| {
+                let mut hi_acc = i32x8::splat(simd, 0);
+                let mut lo_acc = i32x8::splat(simd, 0);
+                for chunk in 0..CHUNKS {
+                    let (lo, hi) =
+                        i8x16::from_slice(simd, &row[chunk * LANES..(chunk + 1) * LANES]).widen();
+                    let w = lo.combine(hi);
+                    hi_acc += packed[chunk].0.pairwise_dot_product(w);
+                    if SPLIT {
+                        lo_acc += packed[chunk].1.pairwise_dot_product(w);
+                    }
+                }
+                if SPLIT {
+                    (hi_acc << 8) + lo_acc
                 } else {
-                    dot
-                };
+                    hi_acc
+                }
             }
-            emit(usize::from(pos), round2_signed_i32(acc.reduce_sum(), 7));
+        };
+        let (groups, tail_pos) = layout.inputs.as_chunks::<4>();
+        let mut row_groups = layout.kernel.chunks_exact(4 * width);
+        for (pos4, chunk) in groups.iter().zip(row_groups.by_ref()) {
+            let mut acc = [i32x8::splat(simd, 0); 4];
+            for (slot, row) in acc.iter_mut().zip(chunk.chunks_exact(width)) {
+                *slot = row_dot(row);
+            }
+            for (&pos, sum) in pos4.iter().zip(reduce4(acc)) {
+                emit(usize::from(pos), round2_signed_i32(sum, 7));
+            }
         }
+        for (&pos, row) in tail_pos
+            .iter()
+            .zip(row_groups.remainder().chunks_exact(width))
+        {
+            emit(
+                usize::from(pos),
+                round2_signed_i32(row_dot(row).reduce_sum(), 7),
+            );
+        }
+    });
+}
+
+#[inline]
+fn project(backend: SimdBackend, layout: &Layout, corner: &Corner, emit: impl FnMut(usize, i32)) {
+    let x = &corner.columns(layout);
+    super::encode_simd!(Some(backend), simd => match (layout.outputs.len(), layout.bound > 1 << 15) {
+        (16, false) => project_spec::<_, 1, false>(simd, layout, x, emit),
+        (16, true) => project_spec::<_, 1, true>(simd, layout, x, emit),
+        (_, false) => project_spec::<_, 3, false>(simd, layout, x, emit),
+        (_, true) => project_spec::<_, 3, true>(simd, layout, x, emit),
     });
 }
 

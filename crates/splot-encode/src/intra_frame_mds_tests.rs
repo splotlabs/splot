@@ -87,7 +87,7 @@ fn staged_streams_decode_on_any_thread_count() {
 /// binary partition paths share, for the reuse of luma transform types, for
 /// the wedge ranking by cell sums, for the TCQ multiplier and for
 /// `explicit_ref_frame_map`.
-const P5_GOLDEN: (usize, u64) = (2487, 0xe42e_1ab8_81d0_d5a2);
+const P5_GOLDEN: (usize, u64) = (2498, 0x6980_4a44_d2a0_fce7);
 
 /// The p5 row, whose MDS0 budgets are open and whose inter-frame intra
 /// shortlist is `intra_modes`, codes the stream of the unstaged search
@@ -172,7 +172,7 @@ fn mds1_streams_decode_on_any_thread_count() {
 /// for the quadrants that both binary partition paths share, for the reuse
 /// of luma transform types, for the wedge ranking by cell sums, for the TCQ
 /// multiplier and for `explicit_ref_frame_map`.
-const FULL_GOLDEN: (usize, u64) = (2545, 0x02d4_8eff_9666_2e96);
+const FULL_GOLDEN: (usize, u64) = (2544, 0xbfbb_9e8b_630f_e034);
 
 /// `full_trials` 255 gives every candidate a full trial: without the `NONE`
 /// breakout it codes the stream of the old `full_trials: true`, and MDS1
@@ -487,7 +487,7 @@ fn newmv_pruned(margin: u8) -> &'static PresetParams {
 /// 160, recorded from main ac27288bb before `NEWMV` reference pruning and again
 /// for the TCQ multiplier, for the filters and vectors of the single pass and
 /// for `explicit_ref_frame_map`.
-const P10_GOLDEN: (usize, u64) = (13449, 0xd447_6470_82c1_a1e0);
+const P10_GOLDEN: (usize, u64) = (13391, 0xdd26_7fbd_5f2c_40fe);
 
 /// `NEWMV` reference pruning skips searches in frames that later frames
 /// reference, under deblocking, CDEF, LR, CCSO and GDF; the stream decodes to
@@ -526,7 +526,7 @@ fn light_leaf(margin: u8) -> &'static PresetParams {
 /// 160, recorded from main 4ebedb463 before the light leaf decision and again
 /// for the TCQ multiplier, for the filters and vectors of the single pass and
 /// for `explicit_ref_frame_map`.
-const P10_LEAF_GOLDEN: (usize, u64) = (13447, 0xb35e_e7d6_8870_f1c1);
+const P10_LEAF_GOLDEN: (usize, u64) = (13434, 0x6bad_ebea_fa45_0713);
 
 /// The light leaf decision drops more MDS0 candidates in frames that later
 /// frames reference, under deblocking, CDEF, LR, CCSO and GDF; the stream

@@ -160,7 +160,11 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             estimate_residual: Levels::all(false),
             newmv_ref_margin: Levels::all(if fast { 0 } else { 255 }),
             tpl_pyramid: !fast && natural.tpl_pyramid,
-            bitrate_mini_gop_size: PRESETS[i].bitrate_mini_gop_size,
+            bitrate_mini_gop_size: if i <= 8 {
+                PRESETS[i].mini_gop_size
+            } else {
+                PRESETS[i].bitrate_mini_gop_size
+            },
             ssim_aq: 0,
             mds0_budgets: Levels::all(match i {
                 0..=5 => [255; 3],

@@ -93,11 +93,11 @@ pub struct PresetParams {
     pub tcq: Levels<bool>,
     /// The final trial of each leaf in the partition search runs the TCQ
     /// trellis; off, it prices TCQ blocks as plain levels and only the frame
-    /// write runs the trellis. Mode trials always price plain levels.
+    /// write runs the trellis.
     pub tcq_search_trellis: bool,
-    /// The luma transform-type search and the luma trial before the chroma
-    /// search run the TCQ trellis; off, they price TCQ blocks as plain
-    /// levels. On from p0 to p8. It acts on the TCQ frames only (key and
+    /// The full mode trials, the luma transform-type search and the luma trial
+    /// before the chroma search run the TCQ trellis; off, they price TCQ blocks
+    /// as plain levels. On from p0 to p8. It acts on the TCQ frames only (key and
     /// base).
     pub tcq_type_trellis: bool,
     /// The candidates of a mode, transform-partition or leaf choice that

@@ -392,6 +392,7 @@ impl Encoder {
         let resized = config.resized();
         let handles = (CancelToken::default(), Progress::default());
         let rows = row_setups(
+            crate::simd_backend(),
             (&config, resized.as_ref().unwrap_or(&config)),
             presets,
             0,
@@ -521,6 +522,10 @@ impl Encoder {
             core::mem::swap(&mut self.lookahead, &mut other.lookahead);
             core::mem::swap(&mut self.row, &mut other.settings);
         }
+    }
+
+    pub(crate) fn backend(&self) -> Option<splot_core::simd::SimdBackend> {
+        self.lookahead.backend
     }
 
     /// Returns the configuration.
@@ -745,7 +750,8 @@ impl Encoder {
         let coded = resized.as_ref().unwrap_or(&config);
         let context = (self.cancel.clone(), self.progress.clone());
         let custom = self.custom_rate_control;
-        let setups = |id| row_setups((&config, coded), &presets, id, custom, &context);
+        let backend = self.backend();
+        let setups = |id| row_setups(backend, (&config, coded), &presets, id, custom, &context);
         let mut seq_header_id = self.next_seq_header_id();
         let mut rows = setups(seq_header_id)?;
         let buffer = DecoderBuffer::new(&config);
@@ -825,6 +831,7 @@ impl Encoder {
             let seq_header_id = self.next_seq_header_id();
             let coded = self.resized.as_ref().unwrap_or(&self.config);
             let rows = row_setups(
+                self.backend(),
                 (&self.config, coded),
                 &self.presets,
                 seq_header_id,
@@ -1876,6 +1883,7 @@ impl RowSetup {
 /// the screen-content row, on one worker pool.
 #[cold]
 fn row_setups(
+    backend: Option<splot_core::simd::SimdBackend>,
     (config, coded): (&Config, &Config),
     [normal, screen]: &[PresetParams; 2],
     seq_header_id: u8,
@@ -1896,7 +1904,6 @@ fn row_setups(
         flies.then(|| (flight::threads(config), flight.background()))
     };
     let pool = crate::intra_frame::worker_pool(config, background)?;
-    let backend = crate::simd_backend();
     let setup = |params: &PresetParams, is_screen| {
         let mut coder =
             IntraFrameCoder::from_preset(coded, params, pool.clone(), seq_header_id, backend)?;

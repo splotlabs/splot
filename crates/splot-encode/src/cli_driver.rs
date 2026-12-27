@@ -781,7 +781,9 @@ pub fn run(
         let frame = if active.width == header.width && active.height == header.height {
             frame
         } else {
-            frame.resized(active).map_err(|e| e.to_string())?
+            frame
+                .resized_with(encoder.backend(), active)
+                .map_err(|e| e.to_string())?
         };
         encoder.send_frame(frame).map_err(|e| e.to_string())?;
         while let Some(packet) = encoder.receive_packet().map_err(|e| e.to_string())? {
