@@ -644,7 +644,9 @@ impl Encoder {
     /// other preset row.
     fn shows_other_content<'a>(&self, mut frames: impl Iterator<Item = &'a SourceFrame>) -> bool {
         self.other.is_some()
-            && frames.find_map(crate::screen::is_screen_content) == Some(!self.lookahead.is_screen)
+            && frames
+                .find_map(|frame| crate::screen::is_screen_content(self.lookahead.backend, frame))
+                == Some(!self.lookahead.is_screen)
     }
 
     /// Analyses `frame`, the next input frame, and queues it with its pre-denoise
@@ -1150,11 +1152,11 @@ impl Encoder {
                 let is_screen = self.lookahead.is_screen;
                 let source = self.pending.get((frame.display_index - next) as usize);
                 let source = source.map(Arc::as_ref);
-                let (complexity, min_complexity) =
-                    source.filter(|_| is_screen && frame.is_intra()).map_or(
-                        (model.complexity, model.min_complexity),
-                        crate::screen::key_complexity,
-                    );
+                let (complexity, min_complexity) = source
+                    .filter(|_| is_screen && frame.is_intra())
+                    .map_or((model.complexity, model.min_complexity), |source| {
+                        crate::screen::key_complexity(self.lookahead.backend, source)
+                    });
                 FramePlanInfo {
                     frame_index: frame.frame_index,
                     display_index: frame.display_index,

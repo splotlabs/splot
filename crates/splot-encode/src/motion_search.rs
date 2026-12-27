@@ -1734,8 +1734,11 @@ mod tests {
         };
         let reference = make_plane(EDGE, 16, 16, 0);
         let source = make_plane(0, 160, 112, 0);
-        let tables = SourceHashTables::of_luma(reference.visible().unwrap(), true).map(Arc::new);
-        let idx = InterHashIndex::build(&source, [tables], true, false).unwrap();
+        let tables =
+            SourceHashTables::of_luma(crate::simd_backend(), reference.visible().unwrap(), true)
+                .map(Arc::new);
+        let idx =
+            InterHashIndex::build(crate::simd_backend(), &source, [tables], true, false).unwrap();
         let hit = idx.search(&source, &reference, 0, (160, 112, 16, 16), &|_, _| 0);
         assert_eq!(hit, Some(((-144, -96), 0, 0)));
 
