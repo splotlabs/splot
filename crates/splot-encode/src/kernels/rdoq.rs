@@ -405,6 +405,12 @@ struct ParityMove {
     dequant: i32,
 }
 
+/// RDOQ reports the scan end. Plain quantization reports a nonzero count.
+pub(crate) enum QuantizedSpan {
+    End(usize),
+    Nonzero(SimdBackend, usize),
+}
+
 /// Repair a hidden parity mismatch. A unit change at DC always flips it.
 /// At an AC position the clipped magnitude must change. A move below the
 /// nonzero threshold also satisfies this because it removes a one.
@@ -413,7 +419,7 @@ pub(crate) fn hide_parity<R: CoeffRates + ?Sized, E: From<KernelError>>(
     holds: impl FnOnce(&[i32]) -> Result<bool, E>,
     block: &RdoqBlock<'_>,
     coeffs: &[i32],
-    mut rates: Option<&mut R>,
+    rates: Option<(&mut R, QuantizedSpan)>,
     lambda_q8: u64,
     (levels, dequant): (&mut [i32], &mut [i32]),
 ) -> Result<i128, E> {
@@ -426,18 +432,18 @@ pub(crate) fn hide_parity<R: CoeffRates + ?Sized, E: From<KernelError>>(
     if coeffs.len() != scan.len() || levels.len() != scan.len() {
         return Err(shape().into());
     }
+    let (mut rates, end) = match rates {
+        Some((rates, QuantizedSpan::End(end))) => (Some(rates), end),
+        Some((rates, QuantizedSpan::Nonzero(backend, count))) => {
+            (Some(rates), eob::end(backend, block, scan, levels, count)?)
+        }
+        None => (None, 1),
+    };
     let mut grid = rates.is_some().then(|| level_grid(block)).transpose()?;
     let mut walk = grid.as_mut().map(|grid| Walk::new(block, grid));
     if let Some(walk) = &mut walk {
         walk.levels.set_hidden(true);
     }
-    let end = if rates.is_some() {
-        scan.iter()
-            .rposition(|&pos| levels[usize::from(pos)] != 0)
-            .map_or(0, |last| last + 1)
-    } else {
-        1
-    };
     let lambda = i128::from(lambda_q8);
     let mut best = None;
     for c in (0..end).rev() {

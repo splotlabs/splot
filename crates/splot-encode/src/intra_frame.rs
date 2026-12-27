@@ -40,7 +40,7 @@ use crate::frame::{SourceFrame, by_depth};
 use crate::gop::{self, GopFrame};
 use crate::grain;
 use crate::intrabc::BvSearch;
-use crate::kernels::rdoq::{CoeffRates, RdoqBlock, hide_parity, rdoq};
+use crate::kernels::rdoq::{CoeffRates, QuantizedSpan, RdoqBlock, hide_parity, rdoq};
 use crate::kernels::tcq::{TcqScratch, tcq};
 use crate::kernels::{ForwardTransform2d, Quantizer, kernels};
 use crate::level::removal_timing_obu;
@@ -2171,7 +2171,14 @@ impl SourceResidualCoder<'_> {
             hide(
                 parity,
                 (&block, coeffs, lambda_q8),
-                rate_owner.as_mut(),
+                rate_owner.as_mut().map(|rates| {
+                    let info = if use_rdoq {
+                        QuantizedSpan::End(span)
+                    } else {
+                        QuantizedSpan::Nonzero(backend, span)
+                    };
+                    (rates, info)
+                }),
                 (dst, dequant),
             )?;
         }
@@ -2321,7 +2328,7 @@ impl SourceResidualCoder<'_> {
 pub(crate) fn hide<R: CoeffRates>(
     parity: Option<ParityHiding>,
     (block, coeffs, lambda_q8): (&RdoqBlock<'_>, &[i32], u64),
-    rates: Option<&mut R>,
+    rates: Option<(&mut R, QuantizedSpan)>,
     (levels, dequant): (&mut [i32], &mut [i32]),
 ) -> core::result::Result<i128, TileWriterError> {
     let Some(parity) = parity else {

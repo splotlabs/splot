@@ -159,10 +159,10 @@ impl SourceResidualCoder<'_> {
         let parity = syntax
             .parity_hiding(tx)
             .filter(|_| nonzero >= ParityHiding::MIN_AC as usize);
-        let moved = hide(
+        let moved = hide::<CdfCoeffRates>(
             parity,
             (&block, coeffs, lambda_q8),
-            None::<&mut CdfCoeffRates>,
+            None,
             (levels, dequant_slice),
         )?;
         let eob = match nonzero {
