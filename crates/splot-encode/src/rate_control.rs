@@ -459,10 +459,23 @@ impl Vbr {
         if std::env::var_os("SPLOT_RC_TRACE").is_some() {
             let prior = self.model_q8[usize::from(frame.is_screen)][class(&frame)];
             let planned = with_offset(self.base, frame.qindex_offset, frame.bit_depth);
-            eprintln!("RCframe {} {} {:?} {} {} {} {} {} {} {} {} {} {} {:?}",
-                stats.frame_index, frame.display_index, frame.frame_type, frame.layer,
-                frame.complexity, frame.min_complexity, planned, stats.qp, budget,
-                self.predict(&frame, planned), stats.bits, self.drift, self.excess, prior);
+            eprintln!(
+                "RCframe {} {} {:?} {} {} {} {} {} {} {} {} {} {} {:?}",
+                stats.frame_index,
+                frame.display_index,
+                frame.frame_type,
+                frame.layer,
+                frame.complexity,
+                frame.min_complexity,
+                planned,
+                stats.qp,
+                budget,
+                self.predict(&frame, planned),
+                stats.bits,
+                self.drift,
+                self.excess,
+                prior
+            );
         }
         self.spend(stats.bits, budget);
         if frame.frame_index == 0 && frame.frame_type == FrameType::Key && !frame.is_screen {
@@ -504,8 +517,11 @@ impl Vbr {
             let models = &mut self.model_q8[usize::from(frame.is_screen)];
             let model = &mut models[class(&frame)][usize::from(flat)];
             let mut blended = model.map_or(observed, |k| (3 * u128::from(k) + observed) / 4);
-            if self.horizon == 1 && !frame.is_screen && model.is_none()
-                && frame.frame_type == FrameType::Inter && frame.bit_depth == BitDepth::Ten
+            if self.horizon == 1
+                && !frame.is_screen
+                && model.is_none()
+                && frame.frame_type == FrameType::Inter
+                && frame.bit_depth == BitDepth::Ten
             {
                 let prior = u128::from(INITIAL_MODEL_Q8[class(&frame)]) << 2;
                 match std::env::var("SPLOT_RC_TRIAL").as_deref() {
@@ -789,10 +805,15 @@ impl RateController for Vbr {
             budget = budget.saturating_add(loan);
             self.debt_end = end;
         }
-        if cbr && frames == OPENING_FRAMES && first.is_some_and(|key| {
-            key.frame_index == 0 && key.frame_type == FrameType::Key
-                && key.bit_depth == BitDepth::Ten && key.group_end >= VBR_DEBT_FRAMES as u64
-        }) {
+        if cbr
+            && frames == OPENING_FRAMES
+            && first.is_some_and(|key| {
+                key.frame_index == 0
+                    && key.frame_type == FrameType::Key
+                    && key.bit_depth == BitDepth::Ten
+                    && key.group_end >= VBR_DEBT_FRAMES as u64
+            })
+        {
             let bump = match trial {
                 "open28" => 4,
                 "open32" | "both" => 8,

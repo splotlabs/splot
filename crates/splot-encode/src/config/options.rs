@@ -428,6 +428,8 @@ config_options! {
         "Refused with single_picture or extended_layer above 0.";
     bru, Setting, ValueShape::Boolean, "Enable backward reference update (BRU) in low-delay IPPP coding.",
         "Requires low-delay IPPP (mini_gop_size = 1) and keyint above 1; refused with single_picture, embedded_layers above 1, temporal layers, open_loop_key, switch_frames, implicit_output, or sef_repeat.";
+    frame_count_hint, Source, ValueShape::Optional(&integer(0, u64::MAX, "frames")),
+        "Expected input length for rate control.", "Leave empty for streams of unknown duration.";
     first_pass, FirstPass, ValueShape::List(&integer(0, u64::MAX, "bits per frame")),
         "Supply the coded frame sizes from the first pass.", "Only VBR uses these values. An empty list selects one pass.";
 }
