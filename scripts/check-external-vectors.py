@@ -22,6 +22,7 @@ import urllib.request
 TWELVE_BIT_NAME_RE = re.compile(r"(?:^|[._-])12bit(?:[._-]|$)")
 DOWNLOAD_ATTEMPTS = 3
 DOWNLOAD_IDLE_SECONDS = 30
+DOWNLOAD_RETRY_DELAY_SECONDS = 2
 DOWNLOAD_TIMEOUT_SECONDS = 120
 DECODE_TIMEOUT_SECONDS = 600
 PARALLEL_STREAM_CHECKS = 3
@@ -45,6 +46,10 @@ def download(url, partial, deadline):
             raise OSError(f"expected {length} bytes, received {file.tell()}")
 
 
+def retryable_http_status(error):
+    return isinstance(error, urllib.error.HTTPError) and (error.code == 429 or 500 <= error.code <= 599)
+
+
 def prepare_sample(root, manifest, stream):
     path = root / stream["path"]
     expected = stream["input_sha256"]
@@ -64,12 +69,19 @@ def prepare_sample(root, manifest, stream):
                 partial.replace(path)
         except (OSError, http.client.HTTPException, ValueError) as error:
             reason = error.reason if isinstance(error, urllib.error.URLError) else error
-            if not isinstance(reason, TimeoutError):
+            retry_http = retryable_http_status(error)
+            if isinstance(reason, TimeoutError):
+                message = f"{path.name}: download timed out on attempt {attempt} ({reason})."
+            elif retry_http:
+                message = f"{path.name}: download failed on attempt {attempt} ({error})."
+            else:
                 raise SystemExit(f"{path.name}: download failed ({error}).") from error
-            message = f"{path.name}: download timed out on attempt {attempt} ({reason})."
-            if attempt == DOWNLOAD_ATTEMPTS or time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if attempt == DOWNLOAD_ATTEMPTS or remaining <= 0:
                 raise SystemExit(message) from error
             print(f"{message} Retrying.", flush=True)
+            if retry_http:
+                time.sleep(min(DOWNLOAD_RETRY_DELAY_SECONDS * attempt, remaining))
         else:
             print(f"{path.name}: download verified.", flush=True)
             return
