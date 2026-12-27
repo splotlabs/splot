@@ -28,10 +28,9 @@
 //! at least `ceil((limit * D - 4) / q2)`. Larger inputs also reach the cap.
 
 use fearless_simd::{
-    Select as _, Simd, SimdBase as _, SimdCvtFloat as _, SimdCvtTruncate as _, SimdInt as _,
-    SimdIntWiden as _, SimdMask as _, f32x8, i32x8, i64x4,
+    Select, Simd, SimdBase as _, SimdCvtFloat, SimdCvtTruncate, SimdFloat, SimdInt, SimdIntWiden,
+    SimdMask, f32x8, i32x8,
 };
-
 use splot_core::simd::SimdBackend;
 use splot_recon::{BitDepth, qm_weighted_quantizer};
 
@@ -44,14 +43,13 @@ const PRODUCT_BITS: u32 = 24;
 #[derive(Clone, Copy, Debug)]
 struct Step {
     q2: u32,
-    denom_shift: u32,
     max_level: u32,
-    limit: u32,
+    zero_below: i32,
     reciprocal: f32,
 }
 
 impl Step {
-    fn new(q2: u32, dq_denom: u32, bound: u32) -> Result<Self, KernelError> {
+    fn new(q2: u32, dq_denom: u32, bound: u32, rounding_q8: u32) -> Result<Self, KernelError> {
         if !dq_denom.is_power_of_two()
             || dq_denom > 8
             || q2 < 8 * dq_denom
@@ -62,28 +60,25 @@ impl Step {
         let denom_shift = dq_denom.trailing_zeros();
         let limit = bound - 1;
         let target = (limit << (3 + denom_shift)) - 4;
+        let first = ((q2 + 4) >> (3 + denom_shift)).min(limit);
+        let threshold = (256 - rounding_q8) * first;
         Ok(Self {
             q2,
-            denom_shift,
             max_level: target.div_ceil(q2),
-            limit,
+            zero_below: (threshold >> 8) as i32 + i32::from(rounding_q8 != 0),
             reciprocal: (8.0 * f64::from(dq_denom) / f64::from(q2)) as f32,
         })
     }
 
     /// `r(l)` without the `Clip3`, for `l <= max_level`.
-    fn raw(self, level: u32) -> u32 {
-        ((level * self.q2 + 4) >> 3) >> self.denom_shift
+    fn raw(self, level: u32, shift: u32) -> u32 {
+        (level * self.q2 + 4) >> shift
     }
 
     /// `r(l)` with the positive `Clip3` bound.
-    fn recon(self, level: u32) -> u32 {
-        self.raw(level).min(self.limit)
-    }
-
-    /// [`StepLanes::zero_below`].
-    fn zero_below(self, rounding_q8: u32) -> i32 {
-        ((256 - rounding_q8) * self.recon(1)).div_ceil(256) as i32
+    #[cfg(test)]
+    fn recon(self, level: u32, quantizer: &Quantizer) -> u32 {
+        self.raw(level, quantizer.shift).min(quantizer.bound - 1)
     }
 }
 
@@ -92,6 +87,8 @@ impl Step {
 pub(crate) struct Quantizer {
     dc: Step,
     ac: Step,
+    /// `log2(8 * dqDenom)`, shared by every step.
+    shift: u32,
     bound: u32,
     rounding_q8: u32,
     /// The quantization-matrix weighted step of each raster coefficient.
@@ -120,10 +117,11 @@ impl Quantizer {
         }
         let bound = 1u32 << (7 + u32::from(bit_depth.bits()));
         Ok(Self {
-            dc: Step::new(dc_q2, dq_denom, bound)?,
-            ac: Step::new(ac_q2, dq_denom, bound)?,
+            dc: Step::new(dc_q2, dq_denom, bound, rounding_q8)?,
+            ac: Step::new(ac_q2, dq_denom, bound, rounding_q8)?,
             bound,
             rounding_q8,
+            shift: 3 + dq_denom.trailing_zeros(),
             weighted: None,
         })
     }
@@ -136,14 +134,33 @@ impl Quantizer {
     /// [`Self::new`] rejects.
     pub(crate) fn with_weights(mut self, weights: Option<&[u8]>) -> Result<Self, KernelError> {
         if let Some(weights) = weights {
-            let denom = 1 << self.ac.denom_shift;
+            let denom = 1 << (self.shift - 3);
             let steps = weights.iter().enumerate().map(|(i, &m)| {
                 let q = if i == 0 { self.dc.q2 } else { self.ac.q2 };
-                Step::new(qm_weighted_quantizer(q, i32::from(m)), denom, self.bound)
+                Step::new(
+                    qm_weighted_quantizer(q, i32::from(m)),
+                    denom,
+                    self.bound,
+                    self.rounding_q8,
+                )
             });
             self.weighted = Some(steps.collect::<Result<_, _>>()?);
         }
         Ok(self)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    pub(super) fn wide_token(
+        &self,
+        backend: SimdBackend,
+        len: usize,
+    ) -> Option<fearless_simd::Avx512> {
+        if len >= 64 && self.weighted.is_none() {
+            backend.avx512_token()
+        } else {
+            None
+        }
     }
 
     /// The step of raster coefficient `i`.
@@ -173,7 +190,7 @@ impl Quantizer {
         if level == 0 {
             return 0;
         }
-        let r = self.step(i).raw(level.unsigned_abs());
+        let r = self.step(i).raw(level.unsigned_abs(), self.shift);
         if level < 0 {
             -(r.min(self.bound) as i32)
         } else {
@@ -219,17 +236,18 @@ pub(super) fn quantize_levels_scalar(
     for (i, (&c, level)) in coeffs.iter().zip(levels.iter_mut()).enumerate() {
         let step = quantizer.step(i);
         let a = c.unsigned_abs();
-        let estimate = (u64::from(a) << (3 + step.denom_shift)) / u64::from(step.q2);
+        let estimate = (u64::from(a) << quantizer.shift) / u64::from(step.q2);
         let mut lo = estimate.min(u64::from(step.max_level)) as u32;
-        while lo < step.max_level && step.recon(lo + 1) <= a {
+        while lo < step.max_level && step.recon(lo + 1, quantizer) <= a {
             lo += 1;
         }
-        while lo > 0 && step.recon(lo) > a {
+        while lo > 0 && step.recon(lo, quantizer) > a {
             lo -= 1;
         }
-        let r_lo = step.recon(lo);
+        let r_lo = step.recon(lo, quantizer);
         let up = lo < step.max_level
-            && (a - r_lo) * 256 > (256 - quantizer.rounding_q8) * (step.recon(lo + 1) - r_lo);
+            && (a - r_lo) * 256
+                > (256 - quantizer.rounding_q8) * (step.recon(lo + 1, quantizer) - r_lo);
         let magnitude = lo + u32::from(up);
         *level = if c < 0 {
             -(magnitude as i32)
@@ -259,19 +277,20 @@ pub(super) fn quantize_scalar(
     {
         let step = quantizer.step(i);
         let a = c.unsigned_abs();
-        let estimate = (u64::from(a) << (3 + step.denom_shift)) / u64::from(step.q2);
+        let estimate = (u64::from(a) << quantizer.shift) / u64::from(step.q2);
         let mut lo = estimate.min(u64::from(step.max_level)) as u32;
-        while lo < step.max_level && step.recon(lo + 1) <= a {
+        while lo < step.max_level && step.recon(lo + 1, quantizer) <= a {
             lo += 1;
         }
-        while lo > 0 && step.recon(lo) > a {
+        while lo > 0 && step.recon(lo, quantizer) > a {
             lo -= 1;
         }
-        let r_lo = step.recon(lo);
+        let r_lo = step.recon(lo, quantizer);
         let up = lo < step.max_level
-            && (a - r_lo) * 256 > (256 - quantizer.rounding_q8) * (step.recon(lo + 1) - r_lo);
+            && (a - r_lo) * 256
+                > (256 - quantizer.rounding_q8) * (step.recon(lo + 1, quantizer) - r_lo);
         let magnitude = lo + u32::from(up);
-        let r = step.raw(magnitude);
+        let r = step.raw(magnitude, quantizer.shift);
         (*level, *dq) = if c < 0 {
             (-(magnitude as i32), -(r.min(quantizer.bound) as i32))
         } else {
@@ -303,48 +322,73 @@ pub(super) fn quantize_error_scalar(
     Ok((nonzero, error))
 }
 
+trait QuantLanes<S: Simd, const N: usize>:
+    SimdIntWiden<
+        S,
+        Element = i32,
+        Array = [i32; N],
+        Signed = Self,
+        Mask: SimdMask<S, Ints = Self> + Select<Self> + Select<Self::Floats>,
+        Widened: SimdInt<S, Element = i64>,
+    > + SimdCvtTruncate<Self::Floats>
+{
+    type Floats: SimdFloat<S, Element = f32, Mask = Self::Mask> + SimdCvtFloat<Self>;
+}
+impl<S: Simd> QuantLanes<S, 8> for i32x8<S> {
+    type Floats = f32x8<S>;
+}
+#[cfg(target_arch = "x86_64")]
+impl<S: Simd> QuantLanes<S, 16> for fearless_simd::i32x16<S> {
+    type Floats = fearless_simd::f32x16<S>;
+}
+
 /// Per-lane [`Step`] fields. All values and their products are below `2^31`.
 #[derive(Clone, Copy)]
-struct StepLanes<S: Simd> {
-    q2: i32x8<S>,
-    max_level: i32x8<S>,
-    reciprocal: f32x8<S>,
-    /// `ceil((256 - rounding) * r(1) / 256)`: a magnitude below it is below
-    /// `r(1)` and does not round up, so it quantizes to level 0.
-    zero_below: i32x8<S>,
+struct StepLanes<S: Simd, V: QuantLanes<S, N>, const N: usize> {
+    q2: V,
+    max_level: V,
+    reciprocal: V::Floats,
+    /// Smallest nonzero magnitude. Below `r(1)` rounding requires a strict
+    /// threshold crossing. With rounding disabled, `r(1)` itself qualifies.
+    zero_below: V,
 }
 
 const LANES: usize = 8;
 
 /// The values that all steps of a [`Quantizer`] share.
-struct Shared<S: Simd> {
+struct Shared<V> {
     /// `log2(8 * dqDenom)`.
-    shift: i32x8<S>,
+    shift: V,
     /// The positive `Clip3` bound.
-    limit: i32x8<S>,
+    limit: V,
     /// `256 - rounding`.
-    threshold: i32x8<S>,
+    threshold: V,
 }
 
-impl<S: Simd> StepLanes<S> {
+impl<S: Simd, V: QuantLanes<S, N>, const N: usize> StepLanes<S, V, N> {
     /// Lane `i` takes `step(i)`.
     #[expect(clippy::inline_always, reason = "retain SIMD target features")]
     #[inline(always)]
-    fn new(simd: S, step: impl Fn(usize) -> Step, rounding_q8: u32) -> Self {
-        let steps: [Step; LANES] = core::array::from_fn(step);
+    fn new(simd: S, step: impl Fn(usize) -> Step) -> Self {
+        let steps: [Step; N] = core::array::from_fn(step);
         Self {
-            q2: i32x8::from_fn(simd, |i| steps[i].q2 as i32),
-            max_level: i32x8::from_fn(simd, |i| steps[i].max_level as i32),
-            reciprocal: f32x8::from_fn(simd, |i| steps[i].reciprocal),
-            zero_below: i32x8::from_fn(simd, |i| steps[i].zero_below(rounding_q8)),
+            q2: V::from_fn(simd, |i| steps[i].q2 as i32),
+            max_level: V::from_fn(simd, |i| steps[i].max_level as i32),
+            reciprocal: V::Floats::from_fn(simd, |i| steps[i].reciprocal),
+            zero_below: V::from_fn(simd, |i| steps[i].zero_below),
         }
     }
 
     /// `self` with the first lane of `dc`.
     #[expect(clippy::inline_always, reason = "retain SIMD target features")]
     #[inline(always)]
-    fn with_first(self, dc: Self) -> Self {
-        let first = i32x8::load_array(self.q2.simd, [0, 1, 1, 1, 1, 1, 1, 1]).simd_eq(0);
+    fn with_first(self, simd: S, dc: Self) -> Self {
+        let first = V::load_array(simd, {
+            let mut mask = [0; N];
+            mask[0] = 1;
+            mask
+        })
+        .simd_ne(0);
         Self {
             q2: first.select(dc.q2, self.q2),
             max_level: first.select(dc.max_level, self.max_level),
@@ -355,12 +399,12 @@ impl<S: Simd> StepLanes<S> {
 
     #[expect(clippy::inline_always, reason = "retain SIMD target features")]
     #[inline(always)]
-    fn splat(simd: S, step: Step, rounding_q8: u32) -> Self {
+    fn splat(simd: S, step: Step) -> Self {
         Self {
-            q2: i32x8::splat(simd, step.q2 as i32),
-            max_level: i32x8::splat(simd, step.max_level as i32),
-            reciprocal: f32x8::splat(simd, step.reciprocal),
-            zero_below: i32x8::splat(simd, step.zero_below(rounding_q8)),
+            q2: V::splat(simd, step.q2 as i32),
+            max_level: V::splat(simd, step.max_level as i32),
+            reciprocal: V::Floats::splat(simd, step.reciprocal),
+            zero_below: V::splat(simd, step.zero_below),
         }
     }
 }
@@ -378,9 +422,7 @@ pub(super) fn quantize_levels_simd(
             levels.len(),
         ));
     }
-    Ok(
-        super::encode_simd!(Some(backend), simd => quantize_kernel::<_, false, false>(simd, quantizer, coeffs, levels, &mut [])).0,
-    )
+    Ok(quantize_kernel::<false, false>(backend, quantizer, coeffs, levels, &mut []).0)
 }
 
 pub(super) fn quantize_simd(
@@ -391,9 +433,7 @@ pub(super) fn quantize_simd(
     dequant: &mut [i32],
 ) -> Result<usize, KernelError> {
     check_lengths(coeffs, levels, dequant)?;
-    Ok(
-        super::encode_simd!(Some(backend), simd => quantize_kernel::<_, false, true>(simd, quantizer, coeffs, levels, dequant)).0,
-    )
+    Ok(quantize_kernel::<false, true>(backend, quantizer, coeffs, levels, dequant).0)
 }
 
 /// [`quantize_simd`] that also sums the squared coefficient-domain error in
@@ -406,9 +446,9 @@ pub(super) fn quantize_error_simd(
     dequant: &mut [i32],
 ) -> Result<(usize, u64), KernelError> {
     check_lengths(coeffs, levels, dequant)?;
-    Ok(
-        super::encode_simd!(Some(backend), simd => quantize_kernel::<_, true, true>(simd, quantizer, coeffs, levels, dequant)),
-    )
+    Ok(quantize_kernel::<true, true>(
+        backend, quantizer, coeffs, levels, dequant,
+    ))
 }
 
 /// Squared error of a first-pass residual, at most 64×64 samples of 10 bits.
@@ -442,18 +482,32 @@ pub(crate) fn limited_energy(backend: SimdBackend, coeffs: &[i32], limit: f32) -
 /// The count of nonzero levels and, with `ERROR`, the squared error.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
-fn quantize_kernel<S: Simd, const ERROR: bool, const DEQUANT: bool>(
-    simd: S,
+fn quantize_kernel<const ERROR: bool, const DEQUANT: bool>(
+    backend: SimdBackend,
     quantizer: &Quantizer,
     coeffs: &[i32],
     levels: &mut [i32],
     dequant: &mut [i32],
 ) -> (usize, u64) {
     if quantizer.weighted.is_some() {
-        quantize_chunks::<_, ERROR, DEQUANT, true>(simd, quantizer, coeffs, levels, dequant)
-    } else {
-        quantize_chunks::<_, ERROR, DEQUANT, false>(simd, quantizer, coeffs, levels, dequant)
+        return super::encode_simd!(Some(backend), simd => {
+            quantize_chunks::<_, i32x8<_>, 8, ERROR, DEQUANT, true>(simd, quantizer, coeffs, levels, dequant)
+        });
     }
+    #[cfg(target_arch = "x86_64")]
+    if let Some(simd) = quantizer.wide_token(backend, coeffs.len()) {
+        return simd.vectorize(
+            #[inline(always)]
+            || {
+                quantize_chunks::<_, fearless_simd::i32x16<_>, 16, ERROR, DEQUANT, false>(
+                    simd, quantizer, coeffs, levels, dequant,
+                )
+            },
+        );
+    }
+    super::encode_simd!(Some(backend), simd => {
+        quantize_chunks::<_, i32x8<_>, 8, ERROR, DEQUANT, false>(simd, quantizer, coeffs, levels, dequant)
+    })
 }
 
 /// [`quantize_kernel`] with or without a step for each coefficient.
@@ -462,7 +516,14 @@ fn quantize_kernel<S: Simd, const ERROR: bool, const DEQUANT: bool>(
 /// reconstruction have one sign, so their difference does not overflow.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
-fn quantize_chunks<S: Simd, const ERROR: bool, const DEQUANT: bool, const WEIGHTED: bool>(
+fn quantize_chunks<
+    S: Simd,
+    V: QuantLanes<S, N>,
+    const N: usize,
+    const ERROR: bool,
+    const DEQUANT: bool,
+    const WEIGHTED: bool,
+>(
     simd: S,
     quantizer: &Quantizer,
     coeffs: &[i32],
@@ -471,30 +532,27 @@ fn quantize_chunks<S: Simd, const ERROR: bool, const DEQUANT: bool, const WEIGHT
 ) -> (usize, u64) {
     let rounding = quantizer.rounding_q8;
     let shared = Shared {
-        shift: i32x8::splat(simd, quantizer.ac.denom_shift as i32 + 3),
-        limit: i32x8::splat(simd, quantizer.bound as i32 - 1),
-        threshold: i32x8::splat(simd, 256 - rounding as i32),
+        shift: V::splat(simd, quantizer.shift as i32),
+        limit: V::splat(simd, quantizer.bound as i32 - 1),
+        threshold: V::splat(simd, 256 - rounding as i32),
     };
     let steps_at = {
         #[inline(always)]
-        |chunk: usize| StepLanes::new(simd, |i| quantizer.step(LANES * chunk + i), rounding)
+        |chunk: usize| StepLanes::<S, V, N>::new(simd, |i| quantizer.step(N * chunk + i))
     };
-    let rest = StepLanes::splat(simd, quantizer.ac, rounding);
-    let mut steps = rest.with_first(StepLanes::splat(simd, quantizer.dc, rounding));
+    let rest = StepLanes::<S, V, N>::splat(simd, quantizer.ac);
+    let mut steps = rest.with_first(simd, StepLanes::<S, V, N>::splat(simd, quantizer.dc));
     let limit = shared.limit;
-    let mut nonzero = i32x8::splat(simd, 0);
-    let mut error = [i64x4::splat(simd, 0); 2];
+    let mut nonzero = 0usize;
+    let mut error = [V::Widened::splat(simd, 0); 2];
     let mut quantize = {
         #[inline(always)]
-        |steps: &StepLanes<S>,
-         c: &[i32; LANES],
-         l: &mut [i32; LANES],
-         d: Option<&mut [i32; LANES]>| {
-            let c = i32x8::load_array_ref(simd, c);
+        |steps: &StepLanes<S, V, N>, c: &[i32; N], l: &mut [i32; N], d: Option<&mut [i32; N]>| {
+            let c = V::load_array_ref(simd, c);
             let a = c.unsigned_abs();
             let mut add_error = {
                 #[inline(always)]
-                |e: i32x8<S>| {
+                |e: V| {
                     if ERROR {
                         let (lo, hi) = e.widening_mul(e);
                         error[0] += lo;
@@ -502,20 +560,23 @@ fn quantize_chunks<S: Simd, const ERROR: bool, const DEQUANT: bool, const WEIGHT
                     }
                 }
             };
-            if a.simd_lt(steps.zero_below.cast_unsigned()).all_true() {
-                *l = [0; LANES];
+            let active = a.simd_ge(steps.zero_below.cast_unsigned()).to_bitmask();
+            if active == 0 {
+                *l = [0; N];
                 if let Some(d) = d {
-                    *d = [0; LANES];
+                    *d = [0; N];
                 }
                 return add_error(c);
             }
-            let sign = c >> 31;
+            let negative = c.simd_lt(0);
             let level = magnitudes(&shared, steps, a.min(limit.cast_unsigned()).cast_signed());
-            nonzero += level.min(1);
-            ((level ^ sign) - sign).store_array(l);
+            nonzero += active.count_ones() as usize;
+            negative
+                .select(V::splat(simd, 0) - level, level)
+                .store_array(l);
             if let Some(d) = d {
-                let dq = ((level * steps.q2 + 4) >> shared.shift).min(limit - sign);
-                let dq = (dq ^ sign) - sign;
+                let dq = ((level * steps.q2 + 4) >> shared.shift).min(limit - negative.to_vector());
+                let dq = negative.select(V::splat(simd, 0) - dq, dq);
                 dq.store_array(d);
                 add_error(c - dq);
             }
@@ -536,16 +597,13 @@ fn quantize_chunks<S: Simd, const ERROR: bool, const DEQUANT: bool, const WEIGHT
         if WEIGHTED {
             steps = steps_at(c_chunks.len());
         }
-        let (mut c, mut l, mut d) = ([0; LANES], [0; LANES], [0; LANES]);
+        let (mut c, mut l, mut d) = ([0; N], [0; N], [0; N]);
         c[..n].copy_from_slice(c_tail);
         quantize(&steps, &c, &mut l, Some(&mut d));
         l_tail.copy_from_slice(&l[..n]);
         d_tail.copy_from_slice(&d[..d_tail.len()]);
     }
-    (
-        nonzero.reduce_sum() as usize,
-        (error[0] + error[1]).reduce_sum().cast_unsigned(),
-    )
+    (nonzero, (error[0] + error[1]).reduce_sum().cast_unsigned())
 }
 
 /// The level magnitudes of values with the magnitudes `a <= limit`.
@@ -556,17 +614,21 @@ fn quantize_chunks<S: Simd, const ERROR: bool, const DEQUANT: bool, const WEIGHT
 /// the next reconstruction is the same, so no value rounds up from it.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
-fn magnitudes<S: Simd>(shared: &Shared<S>, steps: &StepLanes<S>, a: i32x8<S>) -> i32x8<S> {
-    let estimate = i32x8::truncate_from(f32x8::float_from(a) * steps.reciprocal);
+fn magnitudes<S: Simd, V: QuantLanes<S, N>, const N: usize>(
+    shared: &Shared<V>,
+    steps: &StepLanes<S, V, N>,
+    a: V,
+) -> V {
+    let estimate = V::truncate_from(V::Floats::float_from(a) * steps.reciprocal);
     let product = estimate * steps.q2 + 4;
     let r0 = product >> shared.shift;
     let r1 = ((product + steps.q2) >> shared.shift).min(shared.limit);
     let r2 = ((product + steps.q2 + steps.q2) >> shared.shift).min(shared.limit);
     let stay = r1.simd_gt(a);
     let (r, next) = (stay.select(r0, r1), stay.select(r1, r2));
-    let level = (estimate + 1 + stay.to_vector()).min(steps.max_level);
+    let level = stay.select(estimate, estimate + 1).min(steps.max_level);
     let up = ((a - r) << 8).simd_gt((next - r) * shared.threshold);
-    level - up.to_vector()
+    up.select(level + 1, level)
 }
 
 #[cfg(test)]

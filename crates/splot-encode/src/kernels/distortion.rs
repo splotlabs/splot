@@ -18,6 +18,8 @@ use fearless_simd::{
 use splot_core::simd::SimdBackend;
 use splot_recon::ReconSample;
 
+mod source;
+
 use super::motion::load8;
 use super::{BlockDims, fresh_lanes, load_last_i32x8, load_last16};
 
@@ -1614,7 +1616,6 @@ fn intra_tile<S: Simd, T: ReconSample, const N: usize>(
     above: &[T; N],
     left: &[T; N],
     dc: Option<u16>,
-    fast: bool,
 ) -> [u32; 3] {
     let load = |s: &[T]| {
         if N == 8 {
@@ -1630,26 +1631,11 @@ fn intra_tile<S: Simd, T: ReconSample, const N: usize>(
         (pairs.reduce_sum() as u16 + 8) >> 4
     });
     let row = |i: usize| load(&src[i * stride..]);
-    if fast {
-        let mut sums = [u16x16::splat(simd, 0); 3];
-        let dc = u16x16::splat(simd, dc);
-        let vertical = top.combine(top);
-        for (i, &[a, b]) in left.as_chunks::<2>().0.iter().enumerate() {
-            let pair = row(2 * i).combine(row(2 * i + 1));
-            let splat = |v: T| u16x8::splat(simd, v.to_u16());
-            let horizontal = splat(a).combine(splat(b));
-            for (sum, pred) in sums.iter_mut().zip([dc, vertical, horizontal]) {
-                *sum += (pair - pred).cast_signed().unsigned_abs();
-            }
-        }
-        sums.map(|v| v.cast_signed().pairwise_widening_add().reduce_sum() as u32 * (8 / N) as u32)
-    } else {
-        let rows = splot_core::simd::lanes_from_fn(
-            #[inline(always)]
-            |i| row(i % N).cast_signed(),
-        );
-        intra_satds(simd, rows, dc, top, side)
-    }
+    let rows = splot_core::simd::lanes_from_fn(
+        #[inline(always)]
+        |i| row(i % N).cast_signed(),
+    );
+    intra_satds(simd, rows, dc, top, side)
 }
 
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
@@ -1660,7 +1646,7 @@ pub(crate) fn intra_costs8x8<S: Simd>(
     above: [u8; 8],
     left: [u8; 8],
 ) -> [u32; 3] {
-    intra_tile(simd, src, &above, &left, None, false)
+    intra_tile(simd, src, &above, &left, None)
 }
 
 /// Costs in IntraMode order for a complete block with one DC value across all tiles.
@@ -1681,13 +1667,12 @@ pub(crate) fn intra_costs<T: ReconSample>(
         above: &[T],
         left: &[T],
         dc: u16,
-        fast: bool,
     ) -> [u32; 3] {
         let mut totals = [0; 3];
         for (y, l) in left.as_chunks::<N>().0.iter().enumerate() {
             for (x, a) in above.as_chunks::<N>().0.iter().enumerate() {
                 let block = (&src[N * (y * stride + x)..], stride);
-                let costs = intra_tile(t, block, a, l, Some(dc), fast);
+                let costs = intra_tile(t, block, a, l, Some(dc));
                 for (sum, c) in totals.iter_mut().zip(costs) {
                     *sum += c;
                 }
@@ -1695,10 +1680,12 @@ pub(crate) fn intra_costs<T: ReconSample>(
         }
         totals.map(|v| v / (64 / (N * N)) as u32)
     }
-    super::encode_simd!(Some(backend), simd => if above.len().min(left.len()) >= 8 {
-        accumulate::<_, _, 8>(simd, src, above, left, dc, fast)
+    super::encode_simd!(Some(backend), simd => if fast {
+        source::mode_sads(simd, src, above, left, u16x16::splat(simd, dc))
+    } else if above.len().min(left.len()) >= 8 {
+        accumulate::<_, _, 8>(simd, src, above, left, dc)
     } else {
-        accumulate::<_, _, 4>(simd, src, above, left, dc, fast)
+        accumulate::<_, _, 4>(simd, src, above, left, dc)
     })
 }
 
