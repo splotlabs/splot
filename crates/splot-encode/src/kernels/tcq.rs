@@ -30,7 +30,10 @@ use crate::encoder_syntax::{
     MAX_QUANT_MAGNITUDE, TCQ_STATES, split_tcq_level, tcq_next_state, tcq_quantizer, type_scan,
     visible_max_level,
 };
-use crate::rd::coeff_rate::{CdfCoeffRates, LF_CONTEXTS};
+use crate::rd::{
+    Bits,
+    coeff_rate::{CdfCoeffRates, LF_CONTEXTS},
+};
 use splot_recon::{TransformClass, dequant_coefficient, tx_class};
 
 use super::rdoq::{BIT, BR_SYMBOLS, CoeffRates as _, RdoqBlock, base_levels, golomb_bits};
@@ -278,8 +281,8 @@ impl AcStep {
     }
 }
 
-/// The picks of a coefficient, and the magnitude of each of its levels.
-type StepRow = ([u8; LANES], [u32; LEVELS]);
+/// The picks of a coefficient, and the [`Candidates`] they choose from.
+type StepRow = ([u8; LANES], [u32; LEVELS], [i64; LEVELS]);
 
 /// The buffers of [`tcq`], kept across blocks.
 #[derive(Debug, Default)]
@@ -288,7 +291,8 @@ pub(crate) struct TcqScratch {
 }
 
 /// TCQ-quantizes `coeffs` (adjusted, row-major) into the coded `levels` of a
-/// luma block of class 2D, whose `dq_denom` is the TCQ `dqDenom`; returns `eob`.
+/// luma block of class 2D, whose `dq_denom` is the TCQ `dqDenom`; returns `eob` and,
+/// unless `lambda_q8` is 0, the rate of `eob` and the levels.
 ///
 /// # Errors
 /// Returns [`KernelError::InvalidTransformShape`] for an adjusted side outside
@@ -301,7 +305,7 @@ pub(crate) fn tcq(
     (rates, scratch): (&mut CdfCoeffRates<'_>, &mut TcqScratch),
     lambda_q8: u64,
     levels: &mut [i32],
-) -> Result<usize, KernelError> {
+) -> Result<(usize, Option<Bits>), KernelError> {
     let shape = || KernelError::InvalidTransformShape {
         log2_width: block.log2_width,
         log2_height: block.log2_height,
@@ -338,8 +342,10 @@ pub(crate) fn tcq(
             .rposition(|&pos| reaches_half_step(block, usize::from(pos), coeffs[usize::from(pos)]))
             .map_or(0, |last| last + 1)
     };
+    let zero_rate = rates.eob(block, 0);
+    let zero = (0, Some(Bits(u64::from(zero_rate))));
     if end == 0 {
-        return Ok(0);
+        return Ok(zero);
     }
     let lambda = lambda_q8.min(MAX_LAMBDA) as u32;
     let scan = &scan[..end];
@@ -349,7 +355,7 @@ pub(crate) fn tcq(
         .map(|&pos| coeffs[usize::from(pos)].unsigned_abs().min(MAX_COEFF))
         .map(|abs| u64::from(abs).pow(2))
         .sum();
-    let zero_cost = weigh(rates.eob(block, 0));
+    let zero_cost = weigh(zero_rate);
     let mut min_eob = rates.eob(block, 1);
     if end >= 2 {
         min_eob = min_eob.min(rates.eob(block, 2));
@@ -366,7 +372,7 @@ pub(crate) fn tcq(
     let dc_sign = rates.dc_sign();
     let min_sign = if end == 1 { dc_sign } else { BIT.min(dc_sign) };
     if ((zero_dist as i64) << 16) + zero_cost <= weigh(min_eob) + weigh(min_sign) {
-        return Ok(0);
+        return Ok(zero);
     }
     let TcqScratch { steps } = scratch;
     if steps.len() < end {
@@ -380,24 +386,29 @@ pub(crate) fn tcq(
         .min_by_key(|&(_, j)| j)
         .unwrap_or((0, UNREACHED));
     if zero_cost <= best {
-        return Ok(0);
+        return Ok(zero);
     }
-    for (c, ((picks, magnitudes), &pos)) in steps.iter().zip(scan).enumerate() {
+    let (mut eob, mut distortion) = (end, 0);
+    for (c, ((picks, magnitudes, deltas), &pos)) in steps.iter().zip(scan).enumerate() {
         let (from, k) = (
             usize::from(picks[state] >> 2),
             usize::from(picks[state] & 3),
         );
         let pos = usize::from(pos);
         if k != ZERO {
-            let level = magnitudes[usize::from(QUANTIZERS[from]) << 1 | (k - EVEN)] as i32;
+            let slot = usize::from(QUANTIZERS[from]) << 1 | (k - EVEN);
+            let level = magnitudes[slot] as i32;
             levels[pos] = if coeffs[pos] < 0 { -level } else { level };
+            distortion += deltas[slot];
         }
         if from >= TCQ_STATES {
-            return Ok(c + 1);
+            eob = c + 1;
+            break;
         }
         state = from;
     }
-    Ok(end)
+    let rate = (best - (distortion << 16)).checked_div(i64::from(lambda));
+    Ok((eob, rate.map(|rate| Bits(rate as u64))))
 }
 
 /// The lanes of a vector over the paths: the eight states, then paths without levels.
@@ -653,7 +664,7 @@ fn trellis<S: Simd>(
         let max_levels =
             u32x4::load_array(simd, [max_level, max_level - 1, max_level, max_level - 1]);
         paths.push(row, pick, u32x4::load_array(simd, quants).min(max_levels));
-        steps[c] = (picks, quants);
+        steps[c] = (picks, quants, deltas);
         cost = next;
     }
 

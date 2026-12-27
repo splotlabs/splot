@@ -483,7 +483,7 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
     ) -> Result<u128> {
         self.syntax.restore(start)?;
         self.coder.candidate = candidate;
-        self.coder.trial = true;
+        self.coder.trial = candidate || !self.preset.tcq_type_trellis;
         let cost = self.trial(leaf, choice, planes.clone());
         (self.coder.candidate, self.coder.trial) = (false, false);
         self.syntax.set_scalar_trial(false);
