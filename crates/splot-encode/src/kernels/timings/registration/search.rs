@@ -5,7 +5,8 @@ use splot_recon::ReconSample;
 
 use super::super::{bytes, samples};
 use super::*;
-use crate::kernels::colours::{colours_scalar, colours_simd};
+use crate::kernels::colours::{colours_kernel, colours_scalar};
+use crate::kernels::hash;
 
 pub(super) fn register(depth: BitDepth, source: &[u16], prediction: &[u16]) {
     match depth {
@@ -74,6 +75,7 @@ fn compound_terms<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T
 }
 
 fn block_colours<T: ReconSample>(depth: BitDepth, name: &str, values: &[T]) {
+    let backend = crate::simd_backend();
     let (n, sample_bytes) = (values.len(), size_of::<T>());
     let case = Workload::new(
         depth,
@@ -88,7 +90,10 @@ fn block_colours<T: ReconSample>(depth: BitDepth, name: &str, values: &[T]) {
         "encoder-block-colours",
         || (),
         |()| colours_scalar(black_box(values), 8),
-        |()| colours_simd(black_box(values), 8),
+        |()| {
+            let block = black_box(values);
+            encode_simd!(backend, simd => colours_kernel(simd, block, 8))
+        },
     );
 }
 
@@ -170,6 +175,7 @@ fn nearest<T: ReconSample>(depth: BitDepth, suffix: &str, values: &[T], palette:
 }
 
 fn hashes<T: ReconSample>(depth: BitDepth, source: &[T]) {
+    let backend = crate::simd_backend();
     let sample_bytes = size_of::<T>();
     let hash_words: Vec<_> = source.iter().map(|x| u32::from(x.to_u16())).collect();
     for (suffix, n, offset) in [
@@ -200,9 +206,12 @@ fn hashes<T: ReconSample>(depth: BitDepth, source: &[T]) {
                 )
             },
         );
-        pair!(row_case, "encoder-row-hashes", initial, |kernel, dst| {
-            kernel.row_hashes(black_box(row), &mut dst[..n]);
-        });
+        row_case.entry(
+            "encoder-row-hashes",
+            initial,
+            |dst| ScalarKernels.row_hashes(black_box(row), &mut dst[..n]),
+            |dst| encode_simd!(backend, simd => hash::hash_row_8(simd, black_box(row), &mut dst[..n])),
+        );
         let words = if offset == 0 {
             None
         } else {
@@ -237,9 +246,12 @@ fn hashes<T: ReconSample>(depth: BitDepth, source: &[T]) {
                 )
             },
         );
-        pair!(column, "encoder-column-hashes", initial, |kernel, dst| {
-            kernel.column_hashes(black_box(rows), &mut dst[..n]);
-        });
+        column.entry(
+            "encoder-column-hashes",
+            initial,
+            |dst| ScalarKernels.column_hashes(black_box(rows), &mut dst[..n]),
+            |dst| encode_simd!(backend, simd => hash::hash_col_8(simd, black_box(rows), &mut dst[..n])),
+        );
     }
 }
 

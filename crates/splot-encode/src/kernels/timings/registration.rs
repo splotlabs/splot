@@ -439,8 +439,19 @@ fn distortion_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &
                 || fingerprint(input()),
             )
         };
-        pair!(workload("sad"), "encoder-sad", || (), |kernel, ()| kernel
-            .sad(black_box(src), stride, black_box(pred), stride, dims));
+        workload("sad").entry(
+            "encoder-sad",
+            || (),
+            |()| ScalarKernels.sad(black_box(src), stride, black_box(pred), stride, dims),
+            |()| {
+                distortion::sad_with(
+                    backend,
+                    (black_box(src), stride),
+                    (black_box(pred), stride),
+                    dims,
+                )
+            },
+        );
         pair!(workload("sse"), "encoder-sse", || (), |kernel, ()| kernel
             .sse(
                 backend,
@@ -450,8 +461,19 @@ fn distortion_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &
             ));
         let satd = format!("encoder-satd-tile{}", distortion::satd_tile(dims));
         let implementation = Implementation::with_v4(&satd, width >= 32);
-        pair!(workload("satd"), implementation, || (), |kernel, ()| kernel
-            .satd(black_box(src), stride, black_box(pred), stride, dims));
+        workload("satd").entry(
+            implementation,
+            || (),
+            |()| ScalarKernels.satd(black_box(src), stride, black_box(pred), stride, dims),
+            |()| {
+                distortion::satd_with(
+                    backend,
+                    (black_box(src), stride),
+                    (black_box(pred), stride),
+                    dims,
+                )
+            },
+        );
         let out = || vec![i32::MAX; pixels + 1];
         let residual = Workload::new(
             depth,
@@ -509,8 +531,12 @@ fn distortion_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &
             ),
             || fingerprint(sample_words(src, pred)),
         );
-        pair!(case, "encoder-sse-row", || (), |kernel, ()| kernel
-            .sse_row(black_box(src), black_box(pred)));
+        case.entry(
+            "encoder-sse-row",
+            || (),
+            |()| ScalarKernels.sse_row(black_box(src), black_box(pred)),
+            |()| distortion::sse_rows(backend, core::iter::once((black_box(src), black_box(pred)))),
+        );
     }
     let dims = BlockDims::new(8, 8).unwrap();
     let full_resolution = (5, 1280, 1440);
