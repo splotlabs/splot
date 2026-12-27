@@ -1488,10 +1488,7 @@ impl IntraTileSyntax {
             } else if !use_tcq && let Some(eob) = known_eobs.and_then(|e| e.get(index).copied()) {
                 eob
             } else {
-                super::coefficient_scan(tx)?
-                    .iter()
-                    .rposition(|&pos| levels.get(usize::from(pos)).is_some_and(|&l| l != 0))
-                    .map_or(0, |last| last + 1)
+                super::block_eob(self.backend, tx, levels)?
             };
             let zero_slice;
             let dense = if empty {

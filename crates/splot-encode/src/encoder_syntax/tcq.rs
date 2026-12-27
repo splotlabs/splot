@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 
-use super::{EncoderSyntaxError, IntraTileSyntax, Result, TransformBlock, coefficient_scan, rule};
+use super::{EncoderSyntaxError, IntraTileSyntax, Result, TransformBlock, rule};
 use splot_decode::codec_shared::tile_payload::coeff_loop::CoeffScanEntry;
 use splot_decode::codec_shared::tile_payload::coeff_loop::quant_state::{
     CoeffQuantStateAccumulator, CoeffQuantStateConfig, next_tcq_state,
@@ -135,15 +135,12 @@ impl IntraTileSyntax {
         if levels.is_empty() || !self.uses_tcq(tx) {
             return Ok(levels);
         }
-        let scan = coefficient_scan(tx)?;
-        let short = || EncoderSyntaxError::Unsupported("levels shorter than the block");
+        let scan = super::coefficient_scan(tx)?;
         let eob = match known_eob {
-            Some(eob) if eob <= scan.len() => eob,
-            _ => scan
-                .iter()
-                .rposition(|&pos| levels.get(usize::from(pos)).is_some_and(|&l| l != 0))
-                .map_or(0, |last| last + 1),
+            Some(end) if end <= scan.len() => end,
+            _ => super::block_eob(self.backend, tx, levels)?,
         };
+        let short = || EncoderSyntaxError::Unsupported("levels shorter than the block");
         out.clear();
         out.extend_from_slice(levels);
         let mut walk = quant_walk();

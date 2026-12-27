@@ -313,7 +313,7 @@ fn count_chroma_lossless_tx_size(trace: &crate::trace::DecisionTrace) -> usize {
 /// streams decode bit-exact to source and match on 1, 2 and 8 threads.
 #[test]
 fn lossless_fsc_chroma_shortlist_preserves_lossless_tx_size() {
-    let overrides: &[(&str, &str)] = &[("lossless_fsc", "2"), ("sdp", "0")];
+    let overrides: &[(&str, &str)] = &[("lossless_fsc", "2"), ("lossless_dpcm", "0"), ("sdp", "0")];
     for case in [CASES[0], CASES[1], CASES[3]] {
         let name = format!("{case:?} {overrides:?}");
         let (forced_units, forced_source, forced_trace) = {
@@ -486,7 +486,7 @@ fn avm_decodes_lossless_screen_row_to_the_source() {
 #[ignore = "needs SPLOT_AVM_DECODER"]
 fn avm_decodes_lossless_fsc_chroma_to_the_source() {
     let avmdec = required_avm_decoder();
-    let overrides: &[(&str, &str)] = &[("lossless_fsc", "2"), ("sdp", "0")];
+    let overrides: &[(&str, &str)] = &[("lossless_fsc", "2"), ("lossless_dpcm", "0"), ("sdp", "0")];
     for case in [CASES[0], CASES[1], CASES[3]] {
         let name = format!("{case:?} {overrides:?}");
         let (forced_units, forced_source, forced_trace) = {

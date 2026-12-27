@@ -524,7 +524,7 @@ preset_table! {
     }
     Lossless {
         "Test differential pulse-code modulation on lossless intra leaves."
-        lossless_dpcm:         [false, false, false, false, false, false, false, false, false, false, false],
+        lossless_dpcm:         [ true,  true,  true,  true,  true,  true,  true, false, false, false, false],
         "Test DCT_DCT or IDTX on each 4x4 luma unit of lossless inter leaves (1), and also one IDTX per 32x32 (2)." [0, 2]
         lossless_inter_tx:     [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Test FSC on lossless intra leaves with plain IDTX coefficients (1), or with the FSC coefficient path (2)." [0, 2]

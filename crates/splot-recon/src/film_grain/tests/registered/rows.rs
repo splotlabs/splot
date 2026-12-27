@@ -172,7 +172,7 @@ pub(super) fn scaling<S: Simd, T: ReconSample + std::fmt::Debug + Eq + Into<i64>
                 _ => 80 + pos / 16,
             }
         });
-        let lut = ScaleLut::new(&coarse, depth).unwrap();
+        let lut = ScaleLut::new(simd, &coarse, depth).unwrap();
         let table = match &lut.table {
             ScaleTable::Flat(_) => "flat",
             ScaleTable::Bytes { packed: None, .. } => "bytes",

@@ -22,11 +22,6 @@ where
 }
 
 #[inline(always)]
-fn load_byte_tables<S: Simd>(simd: S, table: &[u8; 256]) -> [u8x64<S>; 4] {
-    load_four(simd, table)
-}
-
-#[inline(always)]
 fn lookup_256<S: Simd>(simd: S, [a, b, c, d]: &[u8x64<S>; 4], index: u8x64<S>) -> u8x64<S> {
     let in_half = index & u8x64::splat(simd, 127);
     index
@@ -44,11 +39,6 @@ fn widen_u8_64<S: Simd>(simd: S, values: u8x64<S>) -> [i16x16<S>; 4] {
     let (v0, v1) = lo.widen();
     let (v2, v3) = hi.widen();
     [v0.bitcast(), v1.bitcast(), v2.bitcast(), v3.bitcast()]
-}
-
-#[inline(always)]
-fn load_u16_64<S: Simd>(simd: S, src: &[u16; 64]) -> [u16x16<S>; 4] {
-    load_four(simd, src)
 }
 
 #[inline(always)]
@@ -118,37 +108,18 @@ fn apply_noise_u16_64<S: Simd>(
 }
 
 #[inline(always)]
-fn store_i16_blocks<S: Simd, const K: usize, const N: usize>(
-    values: [i16x16<S>; K],
-    out: &mut [i16; N],
-) {
-    let halves = out.as_chunks_mut::<16>().0;
-    for k in 0..K {
-        values[k].store_array(&mut halves[k]);
-    }
-}
-
-#[inline(always)]
-fn map_row_to_i16<T: Copy + Default, const N: usize>(
-    dst: &mut [i16],
-    src: &[T],
-    mut apply: impl FnMut(&[T; N], &mut [i16; N]),
-) {
+fn map_row_to_i16(dst: &mut [i16], src: &[i16], mut apply: impl FnMut(&[i16; 64], &mut [i16; 64])) {
     let len = dst.len().min(src.len());
     if len == 0 {
         return;
     }
     let (dst, src) = (&mut dst[..len], &src[..len]);
-    for (output, input) in dst
-        .as_chunks_mut::<N>()
-        .0
-        .iter_mut()
-        .zip(src.as_chunks::<N>().0)
-    {
-        apply(input, output);
+    let input = src.as_chunks::<64>().0;
+    for (out, row) in dst.as_chunks_mut::<64>().0.iter_mut().zip(input) {
+        apply(row, out);
     }
-    if !len.is_multiple_of(N) {
-        let tail = last_group::<T, N>(src);
+    if !len.is_multiple_of(64) {
+        let tail = last_group(src);
         store_last_group(dst, |slot| apply(&tail, slot));
     }
 }
@@ -197,12 +168,15 @@ pub(super) fn scale_index_row<S: Simd>(simd: S, scale: &mut [i16], index: &[i16]
             }
             ScaleTable::Bytes { table, packed } => {
                 let packed = packed.as_ref();
-                let tables = load_byte_tables(simd, packed.map_or(table, |p| &p.bytes));
-                map_row_to_i16::<i16, 64>(scale, index, |src, dst| {
+                let tables = load_four(simd, packed.map_or(table, |p| &p.bytes));
+                map_row_to_i16(scale, index, |src, dst| {
                     splot_core::in_scope!(simd, {
                         let idx = load_clamped(src);
                         let vals = lookup_scale_u16_64(simd, &tables, packed, idx, extra_bits);
-                        store_i16_blocks(vals, dst);
+                        let halves = dst.as_chunks_mut::<16>().0;
+                        for k in 0..4 {
+                            vals[k].store_array(&mut halves[k]);
+                        }
                     });
                 });
             }
@@ -284,7 +258,7 @@ fn add_luma_noise_u8<S: Simd>(
             extra_bits: 0,
             ..params
         };
-        let tables = load_byte_tables(simd, table);
+        let tables = load_four(simd, table);
         map_row_with_noise::<u8, 64>(dst, src, noise, |out, samples, grain| {
             splot_core::in_scope!(simd, {
                 let samples = u8x64::load_array_ref(simd, samples);
@@ -315,10 +289,10 @@ fn add_luma_noise_u16<S: Simd>(
 ) -> Result<()> {
     splot_core::in_scope!(simd, {
         validate_noise_max::<u16>(params.max)?;
-        let tables = load_byte_tables(simd, packed.map_or(table, |p| &p.bytes));
+        let tables = load_four(simd, packed.map_or(table, |p| &p.bytes));
         map_row_with_noise::<u16, 64>(dst, src, noise, |out, samples, grain| {
             splot_core::in_scope!(simd, {
-                let orig = load_u16_64(simd, samples);
+                let orig = load_four(simd, samples);
                 let scale = lookup_scale_u16_64(simd, &tables, packed, orig, params.extra_bits);
                 apply_noise_u16_64(simd, orig, scale, grain, out, params);
             });

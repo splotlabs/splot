@@ -22,7 +22,7 @@ use super::palette::{Palette, PlannedPalette, unit_map};
 use super::samples::FastIntraBlock;
 use super::{
     EncoderSyntaxError, IntraMode, IntraTileSyntax, Ist, LeafBlock, Result, TileEnd, TileRecon,
-    TransformBlock, TxPartition, coefficient_scan, rule, tx_log2,
+    TransformBlock, TxPartition, block_eob, rule, tx_log2,
 };
 use splot_decode::codec_shared::filters::wienerns_lr::intrabc_records::frame_allows_intrabc;
 use splot_decode::codec_shared::pipeline::general_intra::{
@@ -870,10 +870,7 @@ impl IntraTileSyntax {
         } else {
             let eob = match known_eob {
                 Some(eob) => eob,
-                None => coefficient_scan(&coded)?
-                    .iter()
-                    .rposition(|&pos| levels[usize::from(pos)] != 0)
-                    .map_or(0, |last| last + 1),
+                None => block_eob(self.backend, &coded, levels)?,
             };
             let mut quant_buf = core::mem::take(&mut self.residual.quant);
             let res = self
@@ -917,8 +914,8 @@ impl IntraTileSyntax {
         };
         super::cctx::check_cctx_pair(&u, &v)?;
         let (u_eob, v_eob) = (
-            super::cctx::block_eob(&u, u_levels)?,
-            super::cctx::block_eob(&v, v_levels)?,
+            block_eob(self.backend, &u, u_levels)?,
+            block_eob(self.backend, &v, v_levels)?,
         );
         let segment = usize::from(self.leaf_segment());
         let Recon {

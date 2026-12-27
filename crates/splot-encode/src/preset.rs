@@ -663,8 +663,8 @@ pub struct PresetParams {
     /// plain IDTX block without the FSC coefficient path (§ 5.20.5.5).
     pub idtx_intra: bool,
     /// A lossless intra leaf gets RD trials with `use_dpcm_y` and
-    /// `use_dpcm_uv` (§ 5.20.5.5, § 5.20.5.6) in `V_PRED` and `H_PRED`. Off
-    /// in `PRESETS`, on in `SCREEN_PRESETS`; only lossless frames code DPCM.
+    /// `use_dpcm_uv` (§ 5.20.5.5, § 5.20.5.6) in `V_PRED` and `H_PRED`. On in
+    /// `PRESETS[0..=6]` and `SCREEN_PRESETS`; only lossless frames code DPCM.
     pub lossless_dpcm: bool,
     /// A lossless inter leaf: 1 codes each 4x4 luma unit with the cheaper
     /// of `DCT_DCT` and IDTX (`lossless_inter_tx_type`, § 5.20.8.2); 2 also

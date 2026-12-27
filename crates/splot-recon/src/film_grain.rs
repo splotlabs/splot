@@ -224,8 +224,6 @@ fn synthesize<S: Simd, T: ReconSample>(
     grain: &ActiveFilmGrain<'_>,
     spare: &mut FramePlaneSamples<T>,
 ) -> Result<[GrainDestination<T>; 3]> {
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = backend;
     let (model, bit_depth, num_planes, pool) = (
         grain.model,
         geometry.bit_depth,
@@ -246,8 +244,9 @@ fn synthesize<S: Simd, T: ReconSample>(
     });
     let (min_value, max_luma, max_chroma) = output_ranges(grain, bit_depth);
     let mut noise: [Option<PlaneNoise>; 3] = [const { None }; 3];
+    let limits = [max_luma, max_chroma, max_chroma];
     for (p, slot) in noise[..num_planes].iter_mut().enumerate() {
-        *slot = plane_noise(model, p, bit_depth, max_luma, max_chroma)?;
+        *slot = plane_noise(backend, model, p, bit_depth, limits[p])?;
     }
     for (p, output) in outputs[..num_planes].iter_mut().enumerate() {
         if noise[p].is_none() {
@@ -459,18 +458,14 @@ fn synthesize<S: Simd, T: ReconSample>(
 }
 
 fn plane_noise(
+    backend: SimdBackend,
     model: &FilmGrainModel,
     plane: usize,
     bit_depth: u8,
-    max_luma: i32,
-    max_chroma: i32,
+    max: i32,
 ) -> Result<Option<PlaneNoise>> {
-    let active = match plane {
-        0 => model.num_y_points > 0,
-        1 => model.num_cb_points > 0 || model.chroma_scaling_from_luma,
-        _ => model.num_cr_points > 0 || model.chroma_scaling_from_luma,
-    };
-    if !active {
+    let counts = [model.num_y_points, model.num_cb_points, model.num_cr_points];
+    if counts[plane] == 0 && (plane == 0 || !model.chroma_scaling_from_luma) {
         return Ok(None);
     }
     let points = scaling_points_for_plane(model, plane);
@@ -487,8 +482,8 @@ fn plane_noise(
         }
     });
     Ok(Some(PlaneNoise {
-        lut: ScaleLut::from_points(points, bit_depth)?,
-        max: if plane == 0 { max_luma } else { max_chroma },
+        lut: ScaleLut::from_points(backend, points, bit_depth)?,
+        max,
         mix,
     }))
 }
@@ -516,48 +511,80 @@ pub(crate) struct ScaleLut {
 }
 
 impl ScaleLut {
-    fn from_points(points: &[FilmGrainScalingPoint], bit_depth: u8) -> Result<Self> {
+    fn from_points(
+        backend: SimdBackend,
+        points: &[FilmGrainScalingPoint],
+        bit_depth: u8,
+    ) -> Result<Self> {
         let mut coarse = [0; SCALING_LUT_LEN];
         init_scaling_lut(points, &mut coarse);
-        Self::new(&coarse, bit_depth)
+        #[cfg(target_arch = "x86_64")]
+        if let Some(v) = backend.avx512_token() {
+            return v.vectorize(|| Self::new(v, &coarse, bit_depth));
+        }
+        splot_core::with_simd!(backend, simd => Self::new(simd, &coarse, bit_depth))
     }
 
-    fn new(coarse: &[i32; SCALING_LUT_LEN], bit_depth: u8) -> Result<Self> {
-        let mut bytes = [0u8; 256];
-        for (slot, &value) in bytes.iter_mut().zip(coarse) {
-            *slot = u8::try_from(value).map_err(|_| param_err("film grain scaling function"))?;
-        }
-        let table = if bytes.iter().all(|&b| b == bytes[0]) {
-            ScaleTable::Flat(bytes[0])
-        } else {
-            let packed = (bit_depth > 8)
-                .then(|| {
-                    let (mut min_s, mut max_s, mut min_d, mut max_d) =
-                        (coarse[0], coarse[0], i32::MAX, i32::MIN);
-                    for pair in coarse.windows(2) {
-                        let (s, d) = (pair[0], pair[1] - pair[0]);
-                        (min_s, max_s, min_d, max_d) =
-                            (min_s.min(s), max_s.max(s), min_d.min(d), max_d.max(d));
-                    }
-                    let bits = |span: u32| (u32::BITS - span.leading_zeros()) as u8;
-                    let (s_bits, d_bits) =
-                        (bits((max_s - min_s) as u32), bits((max_d - min_d) as u32));
-                    (s_bits < 8 && s_bits + d_bits <= 8).then(|| PackedScaleLut {
-                        bytes: core::array::from_fn(|x| {
-                            ((coarse[x] - min_s) as u8)
-                                | (((coarse[x + 1] - coarse[x] - min_d) as u8) << s_bits)
-                        }),
-                        min_s: min_s as i16,
-                        min_d: min_d as i16,
-                        s_bits,
-                    })
-                })
-                .flatten();
-            ScaleTable::Bytes {
-                table: bytes,
-                packed,
+    /// Signed saturation preserves the byte range test. The next entry after 255 repeats it.
+    #[inline(always)]
+    fn new<S: Simd>(simd: S, coarse: &[i32; SCALING_LUT_LEN], bit_depth: u8) -> Result<Self> {
+        let (mut table, mut deltas) = ([0u8; 256], [0u8; 256]);
+        let splat = |x| S::i16s::splat(simd, x);
+        let (mut min_s, mut max_s) = (splat(i16::MAX), splat(i16::MIN));
+        let (mut min_d, mut max_d) = (min_s, max_s);
+        let (group, words, lanes) = (S::u8s::LEN, S::i16s::LEN, S::i32s::LEN);
+        let load = {
+            #[inline(always)]
+            |k: usize| {
+                S::i32s::from_slice(simd, &coarse[k..k + lanes])
+                    .saturating_narrow(S::i32s::from_slice(simd, &coarse[k + lanes..k + words]))
             }
         };
+        let scales = table.chunks_exact_mut(group);
+        for (i, (dst, diff)) in scales.zip(deltas.chunks_exact_mut(group)).enumerate() {
+            let start = i * group;
+            let (low, high) = (load(start), load(start + words));
+            min_s = min_s.min(low.min(high));
+            max_s = max_s.max(low.max(high));
+            let values = low.cast_unsigned().narrow(high.cast_unsigned());
+            values.store_slice(dst);
+            if bit_depth > 8 {
+                let (x, y) = (load(start + 1) - low, load(start + words + 1) - high);
+                min_d = min_d.min(x.min(y));
+                max_d = max_d.max(x.max(y));
+                let steps = x.cast_unsigned().narrow(y.cast_unsigned());
+                steps.store_slice(diff);
+            }
+        }
+        let (min_s, max_s) = (min_s.reduce_min(), max_s.reduce_max());
+        if min_s < 0 || max_s > 255 {
+            return Err(param_err("film grain scaling function"));
+        }
+        if min_s == max_s {
+            let table = ScaleTable::Flat(min_s as u8);
+            return Ok(Self { table, bit_depth });
+        }
+        let mut packed = None;
+        if bit_depth > 8 {
+            let (min_d, max_d) = (min_d.reduce_min(), max_d.reduce_max());
+            let bits = |v: i16| (16 - v.leading_zeros()) as u8;
+            let (s_bits, d_bits) = (bits(max_s - min_s), bits(max_d - min_d));
+            if s_bits < 8 && s_bits + d_bits <= 8 {
+                let scales = table.chunks_exact(group);
+                for (s, d) in scales.zip(deltas.chunks_exact_mut(group)) {
+                    let a = S::u8s::from_slice(simd, s) - min_s as u8;
+                    let b = S::u8s::from_slice(simd, d) - min_d as u8;
+                    (a | (b << u32::from(s_bits))).store_slice(d);
+                }
+                packed = Some(PackedScaleLut {
+                    bytes: deltas,
+                    min_s,
+                    min_d,
+                    s_bits,
+                });
+            }
+        }
+        let table = ScaleTable::Bytes { table, packed };
         Ok(Self { table, bit_depth })
     }
 }
@@ -890,13 +917,12 @@ fn blend_noise_row<S: Simd>(
 pub(crate) const SCALING_LUT_LEN: usize = 257;
 
 fn scaling_points_for_plane(model: &FilmGrainModel, plane: usize) -> &[FilmGrainScalingPoint] {
-    if plane == 0 || model.chroma_scaling_from_luma {
-        &model.point_y
-    } else if plane == 1 {
-        &model.point_cb
+    let index = if model.chroma_scaling_from_luma {
+        0
     } else {
-        &model.point_cr
-    }
+        plane
+    };
+    [&model.point_y, &model.point_cb, &model.point_cr][index]
 }
 
 fn init_scaling_lut(points: &[FilmGrainScalingPoint], lut: &mut [i32; SCALING_LUT_LEN]) {
