@@ -159,16 +159,18 @@ pub(super) fn search(
         3
     };
     let wide = bo_band_log2 > 3;
+    let reused = reuse_sources(input, planes, ladder)?;
+    let triples = &reused.triples;
+    let collect_wide = wide || reused.wide;
     let rows = map_tiles(input.pool, (0..grid.rows).collect(), |row| {
         let (frames, core) = (input.frames, input.core);
-        frames.ccso_stats(core, (grid, row), (planes, wide), ladder)
+        frames.ccso_stats(core, (grid, row), (planes, collect_wide), triples)
     })?;
-    let reused = reuse_sources(input, grid, planes)?;
     let mut params: [CcsoPlaneParams; 3] = Default::default();
     let mut blocks = Vec::new();
     let variant_list = variants(ladder, bo_band_log2, input.fast, bo_all_scales);
     for plane in 0..planes {
-        let layout = (plane, grid.cols, ladder.len());
+        let layout = (plane, grid.cols, triples.len());
         let cdfs: Vec<Vec<u16>> = (0..BLK_CONTEXTS)
             .map(|ctx| input.start.ccso_blk_cdf(plane, ctx))
             .collect::<core::result::Result<_, _>>()
@@ -184,14 +186,14 @@ pub(super) fn search(
                 input,
                 (plane, &cdfs, grid.cols),
                 &merged_buf,
-                (ladder, variant),
+                (triples, variant),
                 (None, None),
             )?;
             if best.as_ref().is_none_or(|best| choice.cost < best.cost) {
                 best = Some(choice);
             }
         }
-        let mut reuse = reuse_choices(input, (plane, &cdfs, grid), &reused)?;
+        let mut reuse = reuse_choices(input, (plane, &cdfs, grid), &reused, &rows)?;
         for (ref_index, on) in reused.blocks(plane) {
             for &variant in &variant_list {
                 merge_into(&rows, layout, variant, &mut merged_buf);
@@ -199,7 +201,7 @@ pub(super) fn search(
                     input,
                     (plane, &cdfs, grid.cols),
                     &merged_buf,
-                    (ladder, variant),
+                    (triples, variant),
                     (None, Some(on)),
                 )?;
                 choice.cost += rd(0, Bits::whole(ref_index_bits(input)), input.lambda);
@@ -234,7 +236,7 @@ pub(super) fn search(
 struct Reused {
     sources: Vec<ReuseSource>,
     triples: Vec<(u8, u8, u8)>,
-    rows: Vec<UnitRow>,
+    wide: bool,
 }
 
 /// One saved plane of a reference that a plane may reuse.
@@ -278,11 +280,11 @@ fn ref_index_bits(input: &CcsoInput<'_>) -> u32 {
 
 /// The [`Reused`] sources of a regular inter frame with `ccso_reuse`; empty
 /// for intra or switch frames, or without it.
-fn reuse_sources(input: &CcsoInput<'_>, grid: CcsoGrid, planes: usize) -> Result<Reused> {
+fn reuse_sources(input: &CcsoInput<'_>, planes: usize, ladder: &[(u8, u8, u8)]) -> Result<Reused> {
     let mut reused = Reused {
         sources: Vec::new(),
-        triples: Vec::new(),
-        rows: Vec::new(),
+        triples: ladder.to_vec(),
+        wide: false,
     };
     if input.core.frame_type != Some(FrameType::Inter) {
         return Ok(reused);
@@ -319,6 +321,9 @@ fn reuse_sources(input: &CcsoInput<'_>, grid: CcsoGrid, planes: usize) -> Result
                 .then(|| refs.ccso_saved_blocks(input.core, index, plane))
                 .flatten()
                 .map(|blocks| blocks.iter().map(|&value| value != 0).collect());
+            if saved.ccso_max_band_log2.unwrap_or(0) > 3 {
+                reused.wide = true;
+            }
             reused.sources.push(ReuseSource {
                 plane,
                 ref_index: index,
@@ -327,13 +332,6 @@ fn reuse_sources(input: &CcsoInput<'_>, grid: CcsoGrid, planes: usize) -> Result
                 on,
             });
         }
-    }
-    if !reused.sources.is_empty() {
-        let triples = &reused.triples;
-        reused.rows = map_tiles(input.pool, (0..grid.rows).collect(), |row| {
-            let (frames, core) = (input.frames, input.core);
-            frames.ccso_stats(core, (grid, row), (planes, true), triples)
-        })?;
     }
     Ok(reused)
 }
@@ -344,6 +342,7 @@ fn reuse_choices(
     input: &CcsoInput<'_>,
     (plane, cdfs, grid): (usize, &[Vec<u16>], CcsoGrid),
     reused: &Reused,
+    rows: &[UnitRow],
 ) -> Result<Vec<PlaneChoice>> {
     let index_bits = ref_index_bits(input);
     let mut choices = Vec::new();
@@ -363,7 +362,7 @@ fn reuse_choices(
             band_log2,
         };
         merge_into(
-            &reused.rows,
+            rows,
             (plane, grid.cols, reused.triples.len()),
             variant,
             &mut merged,

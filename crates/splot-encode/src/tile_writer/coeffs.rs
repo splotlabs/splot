@@ -146,9 +146,9 @@ pub(crate) fn code_coeffs(
     }
 
     let plane = tx.plane;
+    let tcq = syntax.uses_tcq(tx);
     if eob == 1
         && !hidden
-        && !syntax.uses_tcq(tx)
         && scan[0] == 0
         && splot_recon::tx_class(tx.tx_type as usize) == splot_recon::TransformClass::TwoD
     {
@@ -157,8 +157,13 @@ pub(crate) fn code_coeffs(
         if quant >= MAX_QUANT_MAGNITUDE {
             return Err(TileWriterError::LevelOutOfRange(raw));
         }
-        let max_level = crate::encoder_syntax::visible_max_level(true, plane);
-        let level = quant.min(max_level);
+        let tcq_shift = u32::from(tcq);
+        let max_level = crate::encoder_syntax::visible_max_level(true, plane) - tcq_shift;
+        let level = if quant < max_level {
+            quant
+        } else {
+            max_level + ((quant - max_level) & tcq_shift)
+        };
         let base_levels = splot_core::coefficient::LF_NUM_BASE_LEVELS;
         let base = level.min(base_levels + 1);
         let base_cdf = syntax.coeff_base_eob_cdf(plane, tx.tx_size, 0, (log2_w, height), true)?;
@@ -173,7 +178,7 @@ pub(crate) fn code_coeffs(
             None => symbols.literal_bit(u32::from(negative))?,
         }
         if quant >= max_level {
-            write_golomb(symbols, quant - max_level, 0)?;
+            write_golomb(symbols, (quant - max_level) >> tcq_shift, 0)?;
         }
         return Ok(CodedCoeffs {
             eob: 1,
@@ -182,7 +187,6 @@ pub(crate) fn code_coeffs(
         });
     }
 
-    let tcq = syntax.uses_tcq(tx);
     let mut grid = match grid_cache.as_deref_mut() {
         Some(slot) => CoeffLevels::take_cached(slot, tx)?,
         None => CoeffLevels::for_block(tx)?,
@@ -203,11 +207,12 @@ pub(crate) fn code_coeffs(
     let mut cul_level = 0u32;
     let mut dc_category = 0u8;
     let mut hr_level_avg = 0u32;
-    if !hidden && !tcq {
+    if !hidden {
+        let tcq_shift = u32::from(tcq);
         let is_2d = grid.tx_class() == splot_recon::TransformClass::TwoD;
         let width_mask = width - 1;
-        let max_lf = crate::encoder_syntax::visible_max_level(true, plane);
-        let max_hf = crate::encoder_syntax::visible_max_level(false, plane);
+        let max_lf = crate::encoder_syntax::visible_max_level(true, plane) - tcq_shift;
+        let max_hf = crate::encoder_syntax::visible_max_level(false, plane) - tcq_shift;
         let min_max_level = max_lf.min(max_hf);
         let check_dir_sign = plane == 0 && !is_2d;
         let mut step = |pos_u16: u16| -> Result<()> {
@@ -236,7 +241,7 @@ pub(crate) fn code_coeffs(
                     max_hf
                 };
                 if quant >= max_level {
-                    let x = quant - max_level;
+                    let x = (quant - max_level) >> tcq_shift;
                     write_golomb(symbols, x, hr_level_avg)?;
                     hr_level_avg = (x + hr_level_avg) >> 1;
                 }
@@ -273,7 +278,7 @@ pub(crate) fn code_coeffs(
                     max_hf
                 };
                 if quant >= max_level {
-                    let x = quant - max_level;
+                    let x = (quant - max_level) >> tcq_shift;
                     write_golomb(symbols, x, hr_level_avg)?;
                 }
             }
