@@ -1295,7 +1295,7 @@ impl IntraFrameCoder {
         let layers = (plan.mlayer, plan.tlayer);
         let recon = SharedRecon::new(recon);
         let source_error = (self.params.tools.tip_output && plan.refresh_frame_flags != 0)
-            .then(|| tip_output::frame_error(padded, &recon))
+            .then(|| tip_output::frame_error(state, padded, &recon))
             .transpose()?;
         let reference = (
             core,
@@ -1328,7 +1328,10 @@ impl IntraFrameCoder {
             global_leaves,
         };
         if let Some(tip) = tip_output {
-            let error = tip_output::frame_error(padded, &coded.recon)?;
+            let error = match source_error {
+                Some(error) => error,
+                None => tip_output::frame_error(state, padded, &coded.recon)?,
+            };
             let normal = tip_output::frame_cost(error, coded.temporal_unit.len(), lambda);
             if tip.cost * 100 <= normal * u128::from(self.preset.tip_output) {
                 return Ok(tip.frame);

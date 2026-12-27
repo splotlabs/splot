@@ -131,7 +131,13 @@ impl PlannedWave {
                     let (planned, mut frame) = frames.next().ok_or_else(missing)?;
                     coder.commit(&mut frame)?;
                     warp.extend(frame.warp);
-                    let stats = frame_stats(&planned.source, &plan, planned.qp, &frame)?;
+                    let stats = frame_stats(
+                        Some(coder.state.references.backend),
+                        &planned.source,
+                        &plan,
+                        planned.qp,
+                        &frame,
+                    )?;
                     (frame.temporal_unit, Some(stats))
                 }
                 GopStep::ShowExisting {

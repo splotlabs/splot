@@ -145,11 +145,25 @@ pub(crate) fn filter_frame(
     let planes = match centre.planes() {
         SourcePlanes::Eight(planes) => {
             let views = centre.views(planes);
-            PlaneStorage::Eight(filter(views, &neighbours, weighting, subsampling, pool)?)
+            PlaneStorage::Eight(filter(
+                lookahead.backend,
+                views,
+                &neighbours,
+                weighting,
+                subsampling,
+                pool,
+            )?)
         }
         SourcePlanes::Ten(planes) => {
             let views = centre.views(planes);
-            PlaneStorage::Ten(filter(views, &neighbours, weighting, subsampling, pool)?)
+            PlaneStorage::Ten(filter(
+                lookahead.backend,
+                views,
+                &neighbours,
+                weighting,
+                subsampling,
+                pool,
+            )?)
         }
     };
     Some(centre.with_planes(centre.plane_sizes(), planes))
@@ -161,6 +175,7 @@ type Views<'a, T> = [Option<PlaneSlice<'a, T>>; 3];
 /// The filtered planes of `centre`; `None` if a neighbour has another sample
 /// type.
 fn filter<T: ReconSample>(
+    backend: Option<SimdBackend>,
     centre: Views<'_, T>,
     neighbours: &[Neighbour<'_>],
     weighting: Weighting,
@@ -193,7 +208,6 @@ fn filter<T: ReconSample>(
         });
         strips.push((by, strip));
     }
-    let backend = crate::simd_backend();
     crate::kernels::encode_simd!(backend, simd => {
         let row = |(by, mut out): (usize, [&mut [T]; 3])| {
             splot_core::in_scope!(simd, filter_row(

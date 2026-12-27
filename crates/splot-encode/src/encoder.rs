@@ -1519,7 +1519,8 @@ impl Encoder {
                         tip_output: coded.tip_output.is_some(),
                     });
                     self.coder.commit(&mut coded)?;
-                    let coded_stats = frame_stats(frame, &plan, qp, &coded)?;
+                    let coded_stats =
+                        frame_stats(self.lookahead.backend, frame, &plan, qp, &coded)?;
                     if plan.mlayer == splot_core::types::EmbeddedLayerId::BASE {
                         self.last_qindex = Some(qp);
                     }
@@ -1750,6 +1751,7 @@ impl Encoder {
 
 /// The statistics of `coded`, the frame `source` coded as `plan` at `qp`.
 fn frame_stats(
+    backend: Option<splot_core::simd::SimdBackend>,
     source: &SourceFrame,
     plan: &GopFrame,
     qp: u16,
@@ -1758,7 +1760,7 @@ fn frame_stats(
     let bit_depth = source.bit_depth();
     let pair = source.depth_views().zip(coded.recon.as_ref());
     let sse = by_depth!(pair.map_err(coding("frame error"))?, (source, recon) => {
-        frame_sse(source, recon)?
+        frame_sse(backend, source, recon)?
     });
     let sizes = source.plane_sizes();
     let samples = |p: usize| sizes.get(p).map_or(0, |size| size.width() * size.height());
