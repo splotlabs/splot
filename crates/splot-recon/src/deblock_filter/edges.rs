@@ -189,21 +189,25 @@ pub fn deblock_vertical_edge_band_with<T: ReconSample>(
     if stride < ROWS {
         return Err(stride_err(stride, ROWS));
     }
-    let span = LINES * live.len().saturating_sub(1);
+    let span = LINES
+        .saturating_mul(live.len().saturating_sub(1))
+        .saturating_add(REACH);
     let column = first % stride;
-    let end = (segments * LINES)
-        .checked_sub(1)
+    let end = segments
+        .checked_mul(LINES)
+        .and_then(|n| n.checked_sub(1))
         .and_then(|last| last.checked_mul(stride))
-        .and_then(|offset| first.checked_add(offset + span + REACH));
+        .and_then(|offset| first.checked_add(offset))
+        .and_then(|at| at.checked_add(span));
     let last = segments
         .checked_sub(1)
         .and_then(|row| row.checked_mul(edge_stride))
         .and_then(|row| row.checked_add(live.len()));
     let fits = column >= REACH
-        && column + span + REACH <= stride
-        && end.is_none_or(|end| end <= samples.len())
+        && span <= stride - column
+        && (segments == 0 || end.is_some_and(|end| end <= samples.len()))
         && (segments <= 1 || edge_stride >= live.len())
-        && last.is_none_or(|last| live.is_empty() || last <= edges.len());
+        && (segments == 0 || live.is_empty() || last.is_some_and(|last| last <= edges.len()));
     if !fits {
         return Err(bounds_err("DeblockFilterLineTooShort"));
     }
@@ -211,7 +215,7 @@ pub fn deblock_vertical_edge_band_with<T: ReconSample>(
         return Ok(());
     }
     let max_sample = bit_depth.max_sample() as i16;
-    let runs = (edges, segments, edge_stride);
+    let runs = (edges, segments, if segments == 1 { 0 } else { edge_stride });
     if let Some(samples) = T::u8_slice_mut(samples) {
         #[cfg(target_arch = "x86_64")]
         if let Some(token) = backend.avx2_token() {
@@ -222,7 +226,15 @@ pub fn deblock_vertical_edge_band_with<T: ReconSample>(
     } else if let Some(samples) = T::u16_slice_mut(samples) {
         #[cfg(target_arch = "x86_64")]
         if let Some(token) = backend.avx2_token() {
-            band_words_avx2(token, samples, stride, first, runs, live, max_sample);
+            band_words_x86(
+                (token, backend.avx512_token()),
+                samples,
+                stride,
+                first,
+                runs,
+                live,
+                max_sample,
+            );
             return Ok(());
         }
         band::<u16>(backend, samples, stride, first, runs, live, max_sample);
@@ -499,8 +511,8 @@ fn run_with_simd<S: Simd, E: EdgeSample, const VERTICAL: bool>(
 }
 
 #[cfg(target_arch = "x86_64")]
-fn band_words_avx2(
-    token: fearless_simd::Avx2,
+fn band_words_x86(
+    (token, wide): (fearless_simd::Avx2, Option<fearless_simd::Avx512>),
     samples: &mut [u16],
     stride: usize,
     first: usize,
@@ -509,19 +521,32 @@ fn band_words_avx2(
     max_sample: i16,
 ) {
     for (column, _) in live.iter().enumerate().filter(|(_, live)| **live) {
-        let runs = (
-            edges.get(column..).unwrap_or_default(),
-            segments,
-            edge_stride,
-        );
-        words_avx2::<true>(
-            token,
-            samples,
-            stride,
-            first + LINES * column,
-            runs,
-            max_sample,
-        );
+        let edges = &edges[column..];
+        let at = first + LINES * column;
+        let done = if segments >= 8
+            && let Some(wide) = wide
+        {
+            avx512::vertical(
+                wide,
+                samples,
+                stride,
+                at,
+                (edges, segments, edge_stride),
+                max_sample,
+            )
+        } else {
+            0
+        };
+        if done < segments {
+            words_avx2::<true>(
+                token,
+                samples,
+                stride,
+                at + done * LINES * stride,
+                (&edges[done * edge_stride..], segments - done, edge_stride),
+                max_sample,
+            );
+        }
     }
 }
 
@@ -1259,6 +1284,34 @@ mod neon {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn transpose_lanes<V: Copy>(
+    rows: [V; 8],
+    pairs: impl Fn(V, V) -> [V; 2],
+    quads: impl Fn(V, V) -> [V; 2],
+    octets: impl Fn(V, V) -> [V; 2],
+) -> [V; 8] {
+    let pairs = [0, 2, 4, 6].map(
+        #[inline(always)]
+        |i| pairs(rows[i], rows[i + 1]),
+    );
+    let quads = [0, 2].map(
+        #[inline(always)]
+        |i| {
+            [0, 1].map(
+                #[inline(always)]
+                |j| quads(pairs[i][j], pairs[i + 1][j]),
+            )
+        },
+    );
+    let [a, b, c, d] = [0, 1, 2, 3].map(
+        #[inline(always)]
+        |k| octets(quads[0][k / 2][k % 2], quads[1][k / 2][k % 2]),
+    );
+    [a[0], a[1], b[0], b[1], c[0], c[1], d[0], d[1]]
+}
+
+#[cfg(target_arch = "x86_64")]
 mod avx2 {
     use core::arch::x86_64::*;
 
@@ -1362,27 +1415,15 @@ mod avx2 {
     kernel!(
         #[inline(always)]
         fn transpose_halves(token: Avx2, x: [__m256i; 8]) -> [__m256i; 8] {
-            let a = [0, 2, 4, 6].map(|k| {
-                [
-                    _mm256_unpacklo_epi16(x[k], x[k + 1]),
-                    _mm256_unpackhi_epi16(x[k], x[k + 1]),
-                ]
-            });
-            let b = [0, 2].map(|k| {
-                [
-                    _mm256_unpacklo_epi32(a[k][0], a[k + 1][0]),
-                    _mm256_unpackhi_epi32(a[k][0], a[k + 1][0]),
-                    _mm256_unpacklo_epi32(a[k][1], a[k + 1][1]),
-                    _mm256_unpackhi_epi32(a[k][1], a[k + 1][1]),
-                ]
-            });
-            core::array::from_fn(|k| {
-                if k % 2 == 0 {
-                    _mm256_unpacklo_epi64(b[0][k / 2], b[1][k / 2])
-                } else {
-                    _mm256_unpackhi_epi64(b[0][k / 2], b[1][k / 2])
-                }
-            })
+            super::transpose_lanes(
+                x,
+                #[inline(always)]
+                |a, b| [_mm256_unpacklo_epi16(a, b), _mm256_unpackhi_epi16(a, b)],
+                #[inline(always)]
+                |a, b| [_mm256_unpacklo_epi32(a, b), _mm256_unpackhi_epi32(a, b)],
+                #[inline(always)]
+                |a, b| [_mm256_unpacklo_epi64(a, b), _mm256_unpackhi_epi64(a, b)],
+            )
         }
     );
 

@@ -180,12 +180,11 @@ fn time_edges<T: ReconSample>(depth: BitDepth) {
     for (dir, across, along) in [("horizontal", STRIDE, 1), ("vertical", 1, STRIDE)] {
         let backend = resolved.without_avx512();
         #[cfg(target_arch = "x86_64")]
-        let backend =
-            if across == STRIDE && depth == BitDepth::Ten && resolved.avx512_token().is_some() {
-                resolved
-            } else {
-                backend
-            };
+        let backend = if depth == BitDepth::Ten && resolved.avx512_token().is_some() {
+            resolved
+        } else {
+            backend
+        };
         let isa = backend.kind().as_str();
         let call = if across == STRIDE {
             deblock_horizontal_edges_with
@@ -381,7 +380,8 @@ fn time_deblock<const VERTICAL: bool>() {
                         "restore-and-filter",
                         expected,
                         |out| if VERTICAL {
-                            band_words_avx2(token, out, stride, first, runs, live, max as i16);
+                            let tokens = (token, None);
+                            band_words_x86(tokens, out, stride, first, runs, live, max as i16);
                         } else {
                             words_avx2::<false>(token, out, stride, first, runs, max as i16);
                         }
@@ -393,15 +393,14 @@ fn time_deblock<const VERTICAL: bool>() {
 }
 
 fn check_edges(
+    backend: SimdBackend,
     wide: &[u16],
     stride: usize,
     first: usize,
     edges: &[DeblockEdge],
-    vertical: bool,
-    bd: BitDepth,
+    (vertical, bd): (bool, BitDepth),
     exp: &[u16],
 ) {
-    let backend = crate::test_backend();
     let call = |buf: &mut [u16]| {
         if vertical {
             deblock_vertical_edges_with(backend, buf, stride, first, edges, bd).unwrap();
@@ -447,7 +446,16 @@ fn check_edges(
 
 #[test]
 fn edge_runs_patterns_packing_and_bounds_match_spec() {
-    let backend = crate::test_backend();
+    check_edge_runs(crate::test_backend());
+    #[cfg(target_arch = "x86_64")]
+    if let Ok(backend) = splot_core::simd::resolve_backend(splot_core::simd::SimdPolicy::Avx512)
+        && backend.avx512_token().is_some()
+    {
+        check_edge_runs(backend);
+    }
+}
+
+fn check_edge_runs(backend: SimdBackend) {
     for bd in [BitDepth::Eight, BitDepth::Ten] {
         let (max, mut widths) = (i32::from(bd.max_sample()), [0usize; REACH + 1]);
         let mut noise = Noise(0x517c_c1b7 ^ u64::from(bd.bits()));
@@ -490,7 +498,7 @@ fn edge_runs_patterns_packing_and_bounds_match_spec() {
                             bd,
                         )] += 1;
                     }
-                    check_edges(&orig, stride, first, &edges, vertical, bd, &exp);
+                    check_edges(backend, &orig, stride, first, &edges, (vertical, bd), &exp);
                     if vertical && pat < 4 && count >= 4 {
                         let grid: Vec<_> = (0..count * 4)
                             .map(|idx| {
@@ -548,7 +556,46 @@ fn edge_runs_patterns_packing_and_bounds_match_spec() {
         assert!(DeblockEdge::new(q_thr, side, neg, pos, false, false).is_none());
     }
     let edge = [DeblockEdge::new(9, 9, 1, 1, false, false).unwrap()];
+    let mut words = [0u16; 640];
+    let mut band = |stride, first, dims| {
+        deblock_vertical_edge_band_with(
+            backend,
+            &mut words,
+            stride,
+            first,
+            &[DeblockEdge::NONE; 16],
+            dims,
+            &[true, false],
+            BitDepth::Ten,
+        )
+    };
+    for dims in [
+        (8, usize::MAX / 7),
+        (8, usize::MAX),
+        (usize::MAX, 2),
+        (usize::MAX / 4, 2),
+    ] {
+        assert!(band(20, 8, dims).is_err());
+    }
+    for (stride, first) in [(usize::MAX, 8), (20, usize::MAX - 7), (usize::MAX / 31, 8)] {
+        assert!(band(stride, first, (8, 2)).is_err());
+    }
+    assert!(band(20, 8, (0, usize::MAX)).is_ok());
+    assert!(band(20, 8, (1, usize::MAX)).is_ok());
+    assert_eq!(words, [0; 640]);
     let mut buf = vec![0u8; 640];
+    deblock_vertical_edge_band_with(
+        backend,
+        &mut buf,
+        20,
+        8,
+        &edge,
+        (1, usize::MAX),
+        &[true],
+        BitDepth::Eight,
+    )
+    .unwrap();
+    assert_eq!(buf, [0; 640]);
     for (stride, first, bd) in [
         (32, 7, BitDepth::Eight),
         (32, 25, BitDepth::Eight),

@@ -22,7 +22,8 @@ use intra::{
     PLAIN_INTRA_MODES, best_chroma_mode, choose_intra_leaf, maybe_pick_screen_intra,
     score_intra_modes, try_intrabc_leaf, widen_intra_modes,
 };
-use partition::{FastLevels, select_fast_levels};
+pub(crate) use partition::FastSplitMask;
+use partition::{FastLevels, guide_levels, select_fast_levels};
 
 use crate::mode_decision::estimate_search::EstimateResidualCoder;
 use crate::mode_decision::{
@@ -59,7 +60,6 @@ use crate::preset::{FrameKind, PresetContext, PresetParams};
 use crate::rd::coeff_rate::{CdfCoeffRates, RateSink, block_rate, typed_rate};
 use crate::rd::partition::{
     Candidates, PartitionMemo, PartitionSearch, SearchedLeaf, search_guided_with_memo,
-    select_first_pass_levels,
 };
 use crate::rd::{Bits, Lambda, RdCost};
 use crate::tile_writer::coeffs::{eob, known_eob};
@@ -155,13 +155,16 @@ pub(crate) fn search_superblock(
     if syntax.leaf_segment_forces_globalmv() {
         return crate::segmentation::forced_globalmv_tree(syntax, root, inputs.preset);
     }
-    let levels = select_first_pass_levels(
-        inputs.motion.map(|_| inputs.open_loop),
-        (&syntax.samples, coder.intrabc),
+    let mut first_pass = coder.first_pass.take();
+    let levels = guide_levels(
+        &mut first_pass,
+        syntax,
+        coder,
+        (inputs.motion, inputs.open_loop),
         root.dimensions()
             .ok()
             .map(|(w, _)| (root.col4() * 4, root.row4() * 4, w)),
-        (lambda, u32::from(coder.bit_depth.bits()) - 8),
+        lambda,
         (inputs.preset, inputs.context),
     )?;
     let mut memo = PartitionMemo::default();
@@ -182,6 +185,7 @@ pub(crate) fn search_superblock(
         levels.as_ref(),
         &mut memo,
     );
+    coder.first_pass = first_pass;
     Ok(result?.0)
 }
 
@@ -301,7 +305,7 @@ pub(crate) fn code_tile_single_pass(tile: SinglePassTile<'_>) -> Result<CodedTil
             .dimensions()
             .ok()
             .map(|(w, _)| (root.col4() * 4, root.row4() * 4, w));
-        let camera = !(inputs.preset.palette || inputs.preset.fsc || coder.lossless);
+        let camera = FirstPass::serves(inputs.preset, coder.lossless);
         let presets = (inputs.preset, inputs.context);
         let syntax = writer.syntax_mut();
         let tree = ScreenTree::search(

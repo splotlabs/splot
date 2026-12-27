@@ -19,6 +19,7 @@ use splot_core::simd::SimdBackend;
 use splot_recon::ReconSample;
 
 mod source;
+pub(crate) use source::{read_column, source_intra};
 
 use super::motion::load8;
 use super::{BlockDims, fresh_lanes, load_last_i32x8, load_last16};
@@ -438,9 +439,10 @@ fn brighter<S: Simd, T: ReconSample>(simd: S, v: u16x16<S>, gain: u32) -> u16x16
 
 /// Q12 gain that reduces the measured SAD by more than a tenth.
 pub(crate) fn match_gain<'a, T: ReconSample>(
+    backend: SimdBackend,
     rows: impl Iterator<Item = (&'a [T], &'a [T])> + Clone,
 ) -> Option<u32> {
-    super::encode_simd!(simd => {
+    super::encode_simd!(Some(backend), simd => {
         let mut totals = [0u64; 3];
         for (src, pred) in rows.clone() {
             let mut sums = [u32x8::splat(simd, 0); 3];
@@ -460,10 +462,11 @@ pub(crate) fn match_gain<'a, T: ReconSample>(
 }
 
 pub(crate) fn scaled_sad<'a, T: ReconSample>(
+    backend: Option<SimdBackend>,
     rows: impl Iterator<Item = (&'a [T], &'a [T])>,
     gain: u32,
 ) -> u64 {
-    super::encode_simd!(simd => scaled_sad_with(simd, rows, gain))
+    super::encode_simd!(backend, simd => scaled_sad_with(simd, rows, gain))
 }
 
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
@@ -490,8 +493,13 @@ fn scaled_sad_with<'a, S: Simd, T: ReconSample>(
     total
 }
 
-pub(crate) fn scale_samples<T: ReconSample>(src: &[T], dst: &mut [T], gain: u32) {
-    super::encode_simd!(simd => {
+pub(crate) fn scale_samples<T: ReconSample>(
+    backend: SimdBackend,
+    src: &[T],
+    dst: &mut [T],
+    gain: u32,
+) {
+    super::encode_simd!(Some(backend), simd => {
         for (a, b) in src.as_chunks().0.iter().zip(dst.as_chunks_mut().0) {
             super::motion::store16(brighter::<_, T>(simd, T::lanes(simd, a), gain), b);
         }
@@ -728,9 +736,13 @@ pub(crate) fn copy_moments<T: ReconSample>(
 }
 
 /// Each lane sums at most 2,048 differences capped at 16 before widening.
-pub(crate) fn luma_contrast<T: ReconSample>(luma: &[T], width: usize) -> (u64, u64) {
+pub(crate) fn luma_contrast<T: ReconSample>(
+    backend: Option<SimdBackend>,
+    luma: &[T],
+    width: usize,
+) -> (u64, u64) {
     let least = (luma.len() / 256) as u64;
-    let total = super::encode_simd!(simd => {
+    let total = super::encode_simd!(backend,simd => {
         let mut total = u64x4::splat(simd, 0);
         let mut add = {
             #[inline(always)]

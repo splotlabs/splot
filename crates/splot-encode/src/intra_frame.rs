@@ -582,7 +582,7 @@ impl FrameCoder for IntraFrameCoder {
     fn start_sequence(&mut self, first: grain::GrainInput<'_>) -> Result<()> {
         let mut tools = self.params.tools;
         if self.preset.cfl_filter {
-            tools.cfl_ds_filter = cfl_ds_filter(first.frame);
+            tools.cfl_ds_filter = cfl_ds_filter(self.state.references.backend, first.frame);
         }
         if tools.single_picture && tools.film_grain {
             tools.film_grain =
@@ -1289,13 +1289,13 @@ impl IntraFrameCoder {
             bru_params.zip(bru_tile_active.as_deref()),
         )?;
         let source_hashes = (self.hashes_sources && plan.refresh_frame_flags != 0)
-            .then(|| SourceHashTables::new(source, preset))
+            .then(|| SourceHashTables::new(state.references.backend, source, preset))
             .flatten()
             .map(Arc::new);
         let layers = (plan.mlayer, plan.tlayer);
         let recon = SharedRecon::new(recon);
         let source_error = (self.params.tools.tip_output && plan.refresh_frame_flags != 0)
-            .then(|| tip_output::frame_error(padded, &recon))
+            .then(|| tip_output::frame_error(state, padded, &recon))
             .transpose()?;
         let reference = (
             core,
@@ -1328,7 +1328,10 @@ impl IntraFrameCoder {
             global_leaves,
         };
         if let Some(tip) = tip_output {
-            let error = tip_output::frame_error(padded, &coded.recon)?;
+            let error = match source_error {
+                Some(error) => error,
+                None => tip_output::frame_error(state, padded, &coded.recon)?,
+            };
             let normal = tip_output::frame_cost(error, coded.temporal_unit.len(), lambda);
             if tip.cost * 100 <= normal * u128::from(self.preset.tip_output) {
                 return Ok(tip.frame);
@@ -1449,6 +1452,8 @@ pub(crate) struct SourceResidualCoder<'a> {
     pub(crate) trace: Option<crate::trace::SearchTrace>,
     /// Per-superblock scratch buffers reused across the superblock searches.
     pub(crate) trial_scratch: crate::mode_decision::TrialScratch,
+    /// The buffers of the first partition pass, reused in the same way.
+    pub(crate) first_pass: Option<crate::fast_md::FirstPass>,
 }
 
 impl<'a> SourceResidualCoder<'a> {
@@ -1499,6 +1504,7 @@ impl<'a> SourceResidualCoder<'a> {
             cancel: None,
             trace: None,
             trial_scratch: crate::mode_decision::TrialScratch::default(),
+            first_pass: None,
         }
     }
 }

@@ -8,6 +8,38 @@ use splot_recon::ReconSample;
 
 use super::{last_group, load_as_u32, load_last_u32x8, store_last};
 
+/// Keep the same hash comparison even on a skipped row of the fast index.
+#[inline(always)]
+pub(crate) fn mark_nonuniform<S: Simd, T: ReconSample>(
+    simd: S,
+    samples: &[T],
+    hashes: &[u32],
+    factor: u32,
+    out: &mut [u16],
+) {
+    use fearless_simd::{SimdCombine as _, SimdMask as _, SimdWiden as _, u32x16};
+    let n = hashes.len() / 16;
+    for ((samples, h), dst) in samples
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .zip(hashes.as_chunks::<16>().0)
+        .zip(&mut *out)
+    {
+        let (a, b) = T::lanes(simd, samples).widen();
+        *dst = u32x16::load_array_ref(simd, h)
+            .simd_ne(a.combine(b) * factor)
+            .to_bitmask() as u16;
+    }
+    let h = hashes.as_chunks::<16>().1;
+    if !h.is_empty() {
+        let samples = &samples[n * 16..][..h.len()];
+        let (a, b) = super::load_last16(simd, samples).widen();
+        let hash = u32x16::load_array_ref(simd, last_group(h, &mut [0; 16]));
+        out[n] = (hash.simd_ne(a.combine(b) * factor).to_bitmask() >> (16 - h.len())) as u16;
+    }
+}
+
 pub(crate) fn uniform4<T: ReconSample>(block: &[T], stride: usize, sample: u16) -> bool {
     use super::distortion::{load4x4, rows4x4};
     use fearless_simd::SimdMask as _;

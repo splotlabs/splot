@@ -269,6 +269,7 @@ impl<'a, T: ReconSample> BlockMatch<'a, T> {
 /// every fourth row: a fade does, a pan that changes the mean does not. The SAD
 /// of a vector is then about the content and not about the brightness.
 pub(super) fn matched<T: ReconSample>(
+    backend: SimdBackend,
     source: &Plane<T>,
     reference: &Plane<T>,
     (width, height): (usize, usize),
@@ -276,8 +277,8 @@ pub(super) fn matched<T: ReconSample>(
     let rows = (0..height)
         .step_by(4)
         .map(|y| (&source.row(y)[..width], &reference.row(y)[..width]));
-    let gain = match_gain(rows)?;
-    Some((reference.scaled(gain), gain))
+    let gain = match_gain(backend, rows)?;
+    Some((reference.scaled(backend, gain), gain))
 }
 
 /// The source of a frame and its list references.
@@ -296,17 +297,17 @@ impl<T: ReconSample> SearchPlanes<T> {
     /// size is resampled to the size of the frame. With `match_brightness` the
     /// search reads the others with the brightness of the source; see [`matched`].
     pub(super) fn new(
-        backend: SimdBackend,
+        selected: SimdBackend,
         decoded: &ReferenceLuma<'_, T>,
         (source, visible): (Arc<Plane<T>>, (usize, usize)),
         caches: &[Option<Arc<MotionRefSlotCache>>],
         (pad, build_coarse, match_brightness): (usize, bool, bool),
         luma: fn(&MotionRefSlotCache) -> &PaddedLuma<T>,
     ) -> Result<Self> {
-        let backend = Some(backend);
+        let backend = Some(selected);
         let build = |full: Arc<Plane<T>>| {
             let matched = match_brightness
-                .then(|| matched(&source, &full, visible))
+                .then(|| matched(selected, &source, &full, visible))
                 .flatten();
             Pyramid::with_matched(backend, (full, matched), build_coarse, false)
         };
@@ -317,7 +318,7 @@ impl<T: ReconSample> SearchPlanes<T> {
                     || view.width() < visible.0
                     || view.height() < visible.1
                 {
-                    let resampled = resample_scaled_reference(view, params, visible)?;
+                    let resampled = resample_scaled_reference(selected, view, params, visible)?;
                     return Ok(Pyramid::build(
                         backend,
                         Arc::new(resampled),
@@ -362,7 +363,7 @@ impl<T: ReconSample> SearchPlanes<T> {
             let cache = cache.as_ref().filter(|_| !r.scaled)?;
             cache.source_hashes.get().cloned()
         });
-        InterHashIndex::build(&*self.source.full, tables, search_4x4, fast)
+        InterHashIndex::build(self.backend, &*self.source.full, tables, search_4x4, fast)
     }
 
     /// [`InterHashIndex::search`] of `block` in list reference `ref_frame`.
@@ -517,7 +518,7 @@ impl<T: ReconSample> SearchPlanes<T> {
                     .chunks(stride)
                     .zip(predicted.chunks(width))
                     .map(|(row, pred)| (&row[..width], pred));
-                return Ok(scaled_sad(rows, gain));
+                return Ok(scaled_sad(self.backend, rows, gain));
             }
             let sad = sad_with(self.backend, (source, stride), (predicted, width), dims);
             Ok(u64::from(sad))
@@ -710,14 +711,12 @@ impl<T: ReconSample> SearchPlanes<T> {
 #[cold]
 #[inline(never)]
 fn resample_scaled_reference<T: ReconSample>(
+    backend: SimdBackend,
     view: &PlaneSlice<'_, T>,
     base: &SubpelPredictParams,
     (width, height): (usize, usize),
 ) -> Result<Plane<T>> {
     const TILE: usize = 64;
-    let backend = crate::simd_backend().ok_or(ReconError::ArithmeticOverflow {
-        context: "SIMD backend",
-    })?;
     let mut out = vec![T::default(); width * height];
     let start = |start: i32, at: usize, step: i32, context: &'static str| {
         i32::try_from(i64::from(start) + at as i64 * i64::from(step))
