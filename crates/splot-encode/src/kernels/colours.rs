@@ -7,7 +7,7 @@
 
 use fearless_simd::{
     Bytes as _, Simd, SimdBase as _, SimdInt as _, SimdMask as _, SimdNarrow as _, SimdSplit as _,
-    SimdWiden as _, i8x32, i16x32, mask8x32, mask16x16, u8x32, u16x16, u32x8, u64x4,
+    SimdWiden as _, i8x32, i16x32, mask8x32, mask16x16, u8x32, u16x16, u16x32, u32x8, u64x4,
 };
 use splot_core::simd::SimdBackend;
 use splot_recon::ReconSample;
@@ -197,6 +197,48 @@ fn colours_kernel<S: Simd, T: ReconSample>(simd: S, block: &[T], limit: usize) -
 #[inline(always)]
 fn lane_byte_mask<S: Simd>(mask: mask16x16<S>) -> u32 {
     mask8x32::from_vector(mask.to_vector().bitcast::<i8x32<S>>()).to_bitmask() as u32
+}
+
+/// Add lengths of equal-color runs to the histogram, recording each new
+/// color once. Bit i marks the last sample of a run.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(crate) fn colour_runs<S: Simd>(
+    simd: S,
+    block: &[u16],
+    counts: &mut [u32],
+    runs: &mut Vec<(u32, u16)>,
+) {
+    if block.is_empty() {
+        return;
+    }
+    let mut start = 0;
+    let mut add = {
+        #[inline(always)]
+        |base: usize, mut ends: u32| {
+            while ends != 0 {
+                let last = base + ends.trailing_zeros() as usize;
+                ends &= ends - 1;
+                let value = block[last];
+                let count = &mut counts[usize::from(value)];
+                if *count == 0 {
+                    runs.push((0, value));
+                }
+                *count += (last + 1 - start) as u32;
+                start = last + 1;
+            }
+        }
+    };
+    let mut pos = 0;
+    while pos + 32 < block.len() {
+        let a = u16x32::from_slice(simd, &block[pos..][..32]);
+        let b = u16x32::from_slice(simd, &block[pos + 1..][..32]);
+        add(pos, a.simd_ne(b).to_bitmask() as u32);
+        pos += 32;
+    }
+    let last = u16x32::load_array_ref(simd, last_group(block, &mut [0; 32]));
+    let edges = last.simd_ne(last.slide::<1>(last)).to_bitmask() as u32;
+    add(pos, (edges | 1 << 31) >> (32 - (block.len() - pos)));
 }
 
 /// Writes the index of the color nearest each sample; ties and equal colors
@@ -390,8 +432,17 @@ mod tests {
     #[test]
     fn simd_matches_scalar_at_every_tail_length() {
         for bits in [8, 10] {
-            for len in tail_lengths(16) {
+            for len in tail_lengths(32) {
                 let samples = test_samples(len, bits, 11);
+                let mut expected = [0; 1024];
+                for &value in &samples {
+                    expected[usize::from(value)] += 1;
+                }
+                let mut counts = [0; 1024];
+                let mut runs = Vec::new();
+                crate::kernels::encode_simd!(simd => colour_runs(simd, &samples, &mut counts, &mut runs));
+                assert_eq!(counts, expected);
+                assert_eq!(runs.len(), expected.iter().filter(|&&c| c != 0).count());
                 for limit in [1, 7, MAX_COLOURS] {
                     let expected = colours_scalar(&samples, limit);
                     assert_eq!(colours_simd(&samples, limit), expected);
