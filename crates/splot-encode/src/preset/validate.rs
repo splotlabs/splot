@@ -51,10 +51,8 @@ impl PresetParams {
             tf_frames = Levels::all(0);
             tf_strength = Levels::all(0);
             tip_output = 0;
-            ist_sets = 0;
-            intra_ist_rd = false;
-            inter_ist = false;
-            inter_ist_rd = false;
+            intra_ist_trials = 0;
+            inter_ist_trials = 0;
             inter_ddt = false;
             cctx = false;
             fsc = self.lossless_fsc == 2;

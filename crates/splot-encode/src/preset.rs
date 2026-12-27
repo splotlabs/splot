@@ -636,15 +636,11 @@ pub struct PresetParams {
     pub mrl_trials: u8,
     /// Shortlisted directional modes whose MRL lines are ranked (`1..=56`, § 5.20.5.5); above `2` ranks by SATD plus mode rate.
     pub mrl_modes: u8,
-    /// `most_probable_stx_set` values whose three kernels a luma block ranks
-    /// by kept energy in a leaf's final trial when its plain levels code
-    /// `eob > 1`; the best gets one RD trial. `0` disables intra IST. `4` at
-    /// p0 with `intra_ist_rd`, `1` at p1 and p2; `0` in p3..p10.
-    pub ist_sets: u8,
-    /// An intra luma block gives an RD trial to every kernel of the
-    /// `ist_sets` sets in place of the one that keeps the most energy. On at
-    /// p0; off in p1..p10.
-    pub intra_ist_rd: bool,
+    /// Secondary transforms an intra luma type gets an RD trial of when its
+    /// plain levels code `eob > 1`: the ones with the most output energy above
+    /// the cost of one level, of the three kernels of all four
+    /// `most_probable_stx_set` values. `0` disables intra IST.
+    pub intra_ist_trials: u8,
     /// A chroma pair in a leaf's final trial tries the CCTX rotation that
     /// leaves V the least energy; off disables `enable_cctx`. On at p0-p9.
     pub cctx: bool,
@@ -784,13 +780,11 @@ pub struct PresetParams {
     /// `enable_inter_ddt`: inter ADST and FDST sides of length 8 or 16
     /// transform with the DDT kernels. On at p0 and p3-p6.
     pub inter_ddt: bool,
-    /// `enable_inter_ist`: in a leaf's final trial, a `DCT_DCT` inter luma
-    /// block of at least 16x16 ranks the three secondary kernels by kept
-    /// energy and gives the best one an RD trial. On at p0; off in p1..p10.
-    pub inter_ist: bool,
-    /// With `inter_ist`, an inter luma block gives an RD trial to every
-    /// kernel in place of the one that keeps the most energy.
-    pub inter_ist_rd: bool,
+    /// `enable_inter_ist`: in a leaf's final trial, the secondary transforms a
+    /// `DCT_DCT` inter luma block of at least 16x16 gets an RD trial of, chosen
+    /// from its three kernels like [`Self::intra_ist_trials`]. `0` disables
+    /// inter IST.
+    pub inter_ist_trials: u8,
     /// TIP (`enable_tip`), `0..=2`: `1` inter frames with reference MVs and
     /// a TIP reference pair code `TIP_FRAME_AS_REF` with equal weights, and
     /// inter leaves also try the TIP `NEARMV` candidates; `2` also picks the

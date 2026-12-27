@@ -61,21 +61,48 @@ pub struct SecondaryInverseTransform {
     pub bit_depth: BitDepth,
 }
 
-/// The § 7.15.3 geometry of one secondary transform, shared by the inverse and an encoder's forward transform: the row-major block positions of the `n` inputs (the first `n` of the primary scan), the block position of each of the `width` outputs, and the `n` kernel rows.
+/// The § 7.15.3 geometry of one secondary transform, shared by the inverse and an encoder's forward transform.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SecondaryTransformLayout {
-    /// § 7.15.3 `n`.
-    pub n: usize,
-    /// Block positions of the `n` inputs.
-    pub inputs: [u16; IST_8X8_HEIGHT],
-    /// Kernel width: `IST_4X4_WIDTH` or `IST_8X8_WIDTH`.
-    pub width: usize,
-    /// Block position of each of the `width` outputs.
-    pub outputs: [u16; IST_8X8_WIDTH],
-    /// The `n` kernel rows of `width` weights each, row-major.
+    /// Row-major block positions of the `n` inputs, the first `n` of the primary scan.
+    pub inputs: &'static [u16],
+    /// Row-major block positions of the 4x4 or 8x8 corner that holds the outputs. Every kernel of a block has the same corner.
+    pub corner: &'static [u16],
+    /// The entry of `corner` of each output.
+    pub outputs: &'static [i32],
+    /// One kernel row for each input, with one weight for each output.
     pub kernel: &'static [i8],
     /// The `Clip3` bound `1 << (BitDepth + 7)`.
     pub bound: i32,
+}
+
+/// The 4x4 kernels write the whole corner in scan order.
+static OUTPUTS_4X4: [i32; IST_4X4_WIDTH] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+/// [`SecondaryTransformLayout::corner`] by output transpose and `log2(w) - 2`.
+static CORNERS_4X4: [[[u16; 16]; 4]; 2] = [
+    corners(&STX_SCAN_ORDER_4X4, 4, false),
+    corners(&STX_SCAN_ORDER_4X4, 4, true),
+];
+static CORNERS_8X8: [[[u16; 64]; 4]; 2] = [
+    corners(&STX_SCAN_ORDER_8X8, 8, false),
+    corners(&STX_SCAN_ORDER_8X8, 8, true),
+];
+
+const fn corners<const N: usize>(scan: &[usize; N], side: usize, transpose: bool) -> [[u16; N]; 4] {
+    let mut corners = [[0; N]; 4];
+    let mut i = 0;
+    while i < 4 * N {
+        let (width, pos) = (4 << (i / N), scan[i % N]);
+        let (x, y) = (pos % side, pos / side);
+        corners[i / N][i % N] = (if transpose {
+            x * width + y
+        } else {
+            y * width + x
+        }) as u16;
+        i += 1;
+    }
+    corners
 }
 
 /// The § 7.15.3 layout of `params`.
@@ -92,39 +119,25 @@ pub fn secondary_transform_layout(
         ..
     } = *params;
     let (scan, bound) = validated(params, w.wrapping_mul(h), 0)?;
-    let (large, stx) = (w >= 8 && h >= 8, sec_tx_type - 1);
-    let (width, scan_bwl, scan_w) = if large {
-        (IST_8X8_WIDTH, 3u32, 8usize)
+    let stx = sec_tx_type - 1;
+    let (transpose, width) = (usize::from(transpose), w.ilog2() as usize - 2);
+    let inputs = &scan[..n];
+    Ok(if w >= 8 && h >= 8 {
+        SecondaryTransformLayout {
+            inputs,
+            corner: &CORNERS_8X8[transpose][width],
+            outputs: &STX_SCAN_MAP[kernel][stx],
+            kernel: &IST_8X8_KERNEL[kernel][stx].as_flattened()[..n * IST_8X8_WIDTH],
+            bound,
+        }
     } else {
-        (IST_4X4_WIDTH, 2, 4)
-    };
-    let invalid = || crate::error::param_err("SecondaryTransformInvalidParams");
-    let mut inputs = [0u16; IST_8X8_HEIGHT];
-    inputs[..n].copy_from_slice(&scan[..n]); // splot-copy-ok: primary scan prefix of secondary transform inputs
-    let mut outputs = [0u16; IST_8X8_WIDTH];
-    for (idx, slot) in outputs[..width].iter_mut().enumerate() {
-        let pos = if large {
-            STX_SCAN_ORDER_8X8
-                [usize::try_from(STX_SCAN_MAP[kernel][stx][idx]).map_err(|_| invalid())?]
-        } else {
-            STX_SCAN_ORDER_4X4[idx]
-        };
-        let (x, y) = (pos & (scan_w - 1), pos >> scan_bwl);
-        *slot =
-            u16::try_from(if transpose { x * w + y } else { y * w + x }).map_err(|_| invalid())?;
-    }
-    let kernel = if large {
-        &IST_8X8_KERNEL[kernel][stx].as_flattened()[..n * width]
-    } else {
-        &IST_4X4_KERNEL[kernel][stx].as_flattened()[..n * width]
-    };
-    Ok(SecondaryTransformLayout {
-        n,
-        inputs,
-        width,
-        outputs,
-        kernel,
-        bound,
+        SecondaryTransformLayout {
+            inputs,
+            corner: &CORNERS_4X4[transpose][width],
+            outputs: &OUTPUTS_4X4,
+            kernel: &IST_4X4_KERNEL[kernel][stx].as_flattened()[..n * IST_4X4_WIDTH],
+            bound,
+        }
     })
 }
 

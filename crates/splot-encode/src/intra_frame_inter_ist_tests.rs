@@ -12,11 +12,11 @@ use crate::preset::PresetParams;
 use crate::rd::coeff_rate::RateSink;
 use crate::tile_writer::Walk;
 
-/// Preset 6 with `inter_ist` and `inter_ddt`.
+/// Preset 6 with one inter IST trial and `inter_ddt`.
 fn with_tools(inter_ist: bool, inter_ddt: bool) -> &'static PresetParams {
     Box::leak(Box::new(PresetParams {
         inter_ddt,
-        inter_ist,
+        inter_ist_trials: inter_ist.into(),
         ..*preset6(true)
     }))
 }
@@ -148,39 +148,37 @@ fn inter_ist_and_ddt_streams_decode_to_the_encoder_recon() {
     );
 }
 
-/// RD over the inter IST kernels changes the stream against the
-/// most-energy kernel and chooses another kernel; the streams decode to the
-/// encoder recon at both bit depths with the same bytes on 1, 2 and 8
-/// threads.
+/// Trials of all three inter IST kernels change the stream and choose another
+/// kernel than the first one; the streams decode to the encoder recon at both
+/// bit depths with the same bytes on 1 and 2 threads.
 #[test]
-fn inter_ist_rd_streams_decode_to_the_encoder_recon_on_any_thread_count() {
+fn inter_ist_trials_streams_decode_to_the_encoder_recon_on_any_thread_count() {
     let mut differs = false;
     for (bit_depth, qp) in [(BitDepth::Eight, 161), (BitDepth::Ten, 185)] {
-        let stream = |rd: bool, threads: usize| {
+        let stream = |trials: u8, threads: usize| {
             let mut config = config(136, 72, bit_depth, 6, 90);
             config.threads = splot_parallel::ThreadCount::from(threads);
             let params = Box::leak(Box::new(PresetParams {
-                inter_ist: true,
-                inter_ist_rd: rd,
+                inter_ist_trials: trials,
                 ..*crate::test_support::tool_row(6)
             }));
             let coder = IntraFrameCoder::with_preset(&config, params).unwrap();
             super::carry::planned_stream_of(&config, coder, super::panning_frame, qp)
         };
-        IST_RD_OTHER.set(0);
-        let (units, expected, _, _) = stream(true, 1);
+        IST_LATER_KERNELS.set(0);
+        let (units, expected, _, _) = stream(3, 1);
         assert!(
-            IST_RD_OTHER.get() > 0,
-            "{bit_depth:?}: RD never chose another kernel than the energy one"
+            IST_LATER_KERNELS.get() > 0,
+            "{bit_depth:?}: RD never chose another kernel than the first"
         );
         assert_same_samples(&decode(&units), &expected, &format!("{bit_depth:?}"));
-        differs |= stream(false, 1).0 != units;
+        differs |= stream(0, 1).0 != units;
         {
             let threads = 2;
-            assert!(stream(true, threads).0 == units, "{bit_depth:?} {threads}");
+            assert!(stream(3, threads).0 == units, "{bit_depth:?} {threads}");
         }
     }
-    assert!(differs, "RD over the kernels coded the same streams");
+    assert!(differs, "the trials coded the same streams");
 }
 
 /// A tiled stream with inter IST codes the same bytes on 1, 2 and 8 threads.
