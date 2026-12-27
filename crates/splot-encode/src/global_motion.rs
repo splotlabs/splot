@@ -132,6 +132,7 @@ pub(crate) fn estimate(
     let lookahead = &*lookahead;
     let found = lookahead.map(new_pairs, |(display, reference)| {
         let model = crate::global_motion_search::estimate(
+            lookahead.backend?,
             (sources(display)?, sources(reference)?),
             (
                 &lookahead.motion_blocks_only(display, reference)?,
