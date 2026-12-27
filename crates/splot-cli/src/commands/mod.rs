@@ -14,3 +14,4 @@ pub(crate) mod explain;
 pub(crate) mod inspect;
 pub(crate) mod mux;
 pub(crate) mod validate;
+pub(crate) mod xpsnr;

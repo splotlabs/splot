@@ -46,6 +46,9 @@ enum Command {
     Encode(Box<commands::encode::EncodeArgs>),
     /// Mux independent Annex B AV2 streams into a multistream bitstream.
     Mux(commands::mux::MuxArgs),
+    /// Print the XPSNR and the PSNR of a decoded Y4M file. `cargo xtask bd-rate` uses it.
+    #[command(hide = true)]
+    Xpsnr(commands::xpsnr::XpsnrArgs),
     /// Describe a validator diagnostic rule id (or list them all).
     Explain(commands::explain::ExplainArgs),
 }
@@ -67,6 +70,7 @@ fn main() -> ExitCode {
                 .unwrap_or_else(|error| Err(error.into()))
         }
         Command::Mux(args) => commands::mux::run(&args),
+        Command::Xpsnr(args) => commands::xpsnr::run(&args),
         Command::Explain(args) => commands::explain::run(&args),
     };
     match result {
