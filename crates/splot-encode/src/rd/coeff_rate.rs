@@ -177,12 +177,12 @@ struct EobRateCache {
 }
 
 /// [`CoeffRates`] read from the rows the writer will code `tx` with. The rows
-/// stay frozen until [`RowCaches::invalidate`]. Shortcut: V's `all_zero` is priced
-/// as if U coded nothing; it becomes exact once RDOQ sees U's `eob`.
+/// stay frozen until [`RowCaches::invalidate`].
 pub(crate) struct CdfCoeffRates<'a> {
     syntax: &'a mut IntraTileSyntax,
     tx: &'a TransformBlock,
     tx_size_ctx: usize,
+    eob_u_nonzero: bool,
     rows: &'a mut RowCaches,
     was_recording: bool,
 }
@@ -199,8 +199,8 @@ impl Drop for CdfCoeffRates<'_> {
 /// a new generation, so the tables are reused without clearing.
 pub(crate) struct RowCaches {
     generation: u64,
-    /// The plane, position and size of the block.
-    block: Option<(usize, usize, usize, usize)>,
+    /// The plane, position, size, and V-plane `EobU != 0` flag of the block.
+    block: Option<(usize, usize, usize, usize, bool)>,
     eob: Option<Result<EobRateCache>>,
     dc_signs: Option<[u32; 2]>,
     /// By [`base_index`] or, for `coeff_base_eob`, from [`EOB_ROWS`] on.
@@ -277,8 +277,10 @@ impl<'a> CdfCoeffRates<'a> {
         syntax: &'a mut IntraTileSyntax,
         tx: &'a TransformBlock,
         rows: &'a mut RowCaches,
+        eob_u_nonzero: bool,
     ) -> Self {
-        let block = Some((tx.plane, tx.x, tx.y, tx.tx_size));
+        let eob_u_nonzero = tx.plane == 2 && eob_u_nonzero;
+        let block = Some((tx.plane, tx.x, tx.y, tx.tx_size, eob_u_nonzero));
         if rows.block != block {
             rows.generation += 1;
             rows.eob = None;
@@ -290,13 +292,14 @@ impl<'a> CdfCoeffRates<'a> {
             syntax,
             tx,
             tx_size_ctx: txb_skip_tx_size_ctx(tx.tx_size),
+            eob_u_nonzero,
             rows,
             was_recording,
         }
     }
 
     fn init_eob_cache(&mut self) -> Result<EobRateCache> {
-        let skip_row = self.syntax.txb_skip_cdf(self.tx, false)?;
+        let skip_row = self.syntax.txb_skip_cdf(self.tx, self.eob_u_nonzero)?;
         let skip_nonzero = symbol_cost_n::<2>(skip_row, 0).0;
         let skip_zero = symbol_cost_n::<2>(skip_row, 1).0;
         let (log2_w, log2_h) = adjusted_log2(self.tx.tx_size)?;

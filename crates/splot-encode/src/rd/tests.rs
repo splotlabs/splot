@@ -737,3 +737,54 @@ fn residual_estimate_saturates_concavely_and_stays_monotone() {
     let b = low.residual_estimate(1 << 19, size);
     assert!(b - a < a / 4, "expected concave growth: {a} -> {b}");
 }
+
+#[test]
+fn v_plane_coeff_rates_respect_eob_u_nonzero() {
+    use super::coeff_rate::{CdfCoeffRates, RowCaches};
+    use crate::kernels::rdoq::{CoeffRates, RdoqBlock};
+
+    let (seq, core) = headers(64, 64, BitDepthIdc::Eight, 90);
+    let mut syntax = IntraTileSyntax::new(&seq, &core, &refs_for(&seq), 0).unwrap();
+    let root = syntax.superblock_root(0, 0);
+    syntax.begin_superblock(root);
+    let leaf = syntax.leaf(root).unwrap();
+    let blocks = syntax.plan_leaf(&leaf, IntraModes::DC).unwrap();
+    let v_tx = blocks
+        .into_iter()
+        .find(|tx| tx.plane == 2)
+        .expect("4:2:0 leaf has a V block");
+    let (log2_width, log2_height) = crate::encoder_syntax::tx_log2(v_tx.tx_size).unwrap();
+    let rdoq_block = RdoqBlock {
+        dc_q2: 32,
+        ac_q2: 32,
+        dq_denom: 1,
+        bit_depth: BitDepth::Eight,
+        log2_width: log2_width.min(5),
+        log2_height: log2_height.min(5),
+        plane: v_tx.plane,
+        tx_type: v_tx.tx_type,
+        qm: None,
+    };
+    let mut rows = RowCaches::default();
+    let mut costs = [0u32; 2];
+    for (slot, eob_u_nonzero) in [false, true].into_iter().enumerate() {
+        let expected = block_rate(
+            &mut syntax,
+            &mut RateSink::frozen(),
+            &v_tx,
+            &[],
+            eob_u_nonzero,
+            Some(0),
+        )
+        .unwrap()
+        .0 as u32;
+        let mut rates = CdfCoeffRates::new(&mut syntax, &v_tx, &mut rows, eob_u_nonzero);
+        let got = rates.eob(&rdoq_block, 0);
+        assert_eq!(got, expected, "eob_u_nonzero={eob_u_nonzero}");
+        costs[slot] = got;
+    }
+    assert_ne!(
+        costs[0], costs[1],
+        "V-plane all_zero contexts must differ by EobU != 0"
+    );
+}

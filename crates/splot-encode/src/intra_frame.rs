@@ -1454,6 +1454,8 @@ pub(crate) struct SourceResidualCoder<'a> {
     /// The rate without the type of the block quantized last, when RDOQ or the
     /// trellis finds it.
     pub(crate) rdoq_rate: Option<Bits>,
+    /// Whether the most recently coded U-plane block had nonzero levels, for V-plane `txb_skip`.
+    last_u_nonzero: bool,
     /// The U and V coefficients of a CCTX trial.
     pub(crate) pair: [Vec<i32>; 2],
     /// The row costs and the trellis buffers reused across blocks.
@@ -1512,6 +1514,7 @@ impl<'a> SourceResidualCoder<'a> {
             levels_buf: vec![0; 2048],
             lost_levels: Vec::new(),
             rdoq_rate: None,
+            last_u_nonzero: false,
             pair: Default::default(),
             rates: Default::default(),
             types: None,
@@ -1551,6 +1554,7 @@ thread_local! {
 
 impl ResidualCoder for SourceResidualCoder<'_> {
     fn start_leaf(&mut self, leaf: &LeafBlock) -> core::result::Result<(), TileWriterError> {
+        self.last_u_nonzero = false;
         if let Some(importance) = &self.importance {
             let lambda = importance.leaf_lambda(crate::mode_decision::leaf_rect(leaf)?);
             self.set_quantizer(self.qindex, lambda);
@@ -1910,6 +1914,9 @@ impl SourceResidualCoder<'_> {
             self.rdoq_rate = None;
             self.fast_zero_cache.set_last_eob(Some(0));
             out.clear();
+            if tx.plane == 1 {
+                self.last_u_nonzero = false;
+            }
             return Ok((tx.tx_type, tx.ist, 0));
         }
         let res = self.primary(syntax, tx, block).and_then(|primary| {
@@ -1960,6 +1967,9 @@ impl SourceResidualCoder<'_> {
         );
         self.fast_zero_cache
             .drop_sparse_inter(syntax, tx, coeffs, out, q);
+        if tx.plane == 1 {
+            self.last_u_nonzero = !out.is_empty();
+        }
     }
 
     /// Codes plain `u` and `v` and their rotated CCTX candidates from a single
@@ -2098,7 +2108,7 @@ impl SourceResidualCoder<'_> {
         out.resize(coeffs.len(), 0);
         let (rows, trellis) = &mut self.rates;
         let backend = syntax.samples.backend();
-        let mut rates = CdfCoeffRates::new(syntax, tx, rows);
+        let mut rates = CdfCoeffRates::new(syntax, tx, rows, false);
         let (eob, rate) = tcq(
             backend,
             &block,
@@ -2126,12 +2136,21 @@ impl SourceResidualCoder<'_> {
         dequant: &mut Vec<i32>,
         out: &mut Vec<i32>,
     ) -> core::result::Result<Option<usize>, TileWriterError> {
-        if !self.lossless {
-            return self.quantize_into(syntax, tx, blocks, coeffs, dequant, out);
+        let eob = if !self.lossless {
+            self.quantize_into(syntax, tx, blocks, coeffs, dequant, out)?
+        } else {
+            out.clear();
+            out.extend_from_slice(coeffs);
+            None
+        };
+        if tx.plane == 1 {
+            self.last_u_nonzero = if self.lossless {
+                out.iter().any(|&level| level != 0)
+            } else {
+                !out.is_empty()
+            };
         }
-        out.clear();
-        out.extend_from_slice(coeffs);
-        Ok(None)
+        Ok(eob)
     }
 
     /// [`Self::levels_into`] of a lossy block.
@@ -2175,10 +2194,11 @@ impl SourceResidualCoder<'_> {
         }
         let dst = &mut levels[..len];
         let (rows, _) = &mut self.rates;
+        let eob_u_nonzero = tx.plane == 2 && self.last_u_nonzero;
         self.rdoq_rate = None;
         let backend = syntax.samples.backend();
         let span = if use_rdoq {
-            let mut rates = CdfCoeffRates::new(syntax, tx, rows);
+            let mut rates = CdfCoeffRates::new(syntax, tx, rows, eob_u_nonzero);
             rdoq(
                 (kernels(), backend),
                 &block,
@@ -2199,8 +2219,8 @@ impl SourceResidualCoder<'_> {
         .map_err(kernel)?;
         if span >= ParityHiding::MIN_AC as usize && parity.is_some() {
             self.rdoq_rate = None;
-            let mut rate_owner =
-                (!self.candidate && !self.trial).then(|| CdfCoeffRates::new(syntax, tx, rows));
+            let mut rate_owner = (!self.candidate && !self.trial)
+                .then(|| CdfCoeffRates::new(syntax, tx, rows, eob_u_nonzero));
             hide(
                 parity,
                 (&block, coeffs, lambda_q8),
