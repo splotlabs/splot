@@ -337,9 +337,10 @@ pub struct PresetParams {
     /// Inter frames start from the saved CDFs of a reference frame instead of
     /// the default CDFs, and the sequence enables CDF averaging.
     pub cdf_carry: bool,
-    /// With `cdf_carry`, `avg_cdf_type = 1` (§ 5.4.8): inter frames average
-    /// the saved CDFs across tiles instead of blending the primary
-    /// reference's CDFs with a second reference's.
+    /// With `cdf_carry` and more than one tile (when `cdf_update_tile == 0`),
+    /// `avg_cdf_type = 1` (§ 5.4.8): inter frames average the saved CDFs across
+    /// tiles instead of blending the primary reference's CDFs with a second
+    /// reference's. Single-tile sequences keep `avg_cdf_type = 0`.
     pub cdf_avg_across_tiles: bool,
     /// With `cdf_carry`, inter frames keep their primary reference but code
     /// `disable_cross_frame_cdf_init = 1` (§ 5.18.2): they start from the

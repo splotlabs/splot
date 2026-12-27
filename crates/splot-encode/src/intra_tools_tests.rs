@@ -1915,8 +1915,9 @@ fn avm_decodes_vq_tuned_frames_like_splot() {
 /// threads.
 #[test]
 fn chroma_lambda_lowers_chroma_distortion_and_is_thread_deterministic() {
-    let neutral = preset_with(|p| p.cctx = true);
-    let boosted = preset_with(|p| (p.chroma_lambda_pct, p.cctx) = (60, true));
+    let neutral = preset_with(|p| (p.cctx, p.cdf_avg_across_tiles) = (true, false));
+    let boosted =
+        preset_with(|p| (p.chroma_lambda_pct, p.cctx, p.cdf_avg_across_tiles) = (60, true, false));
     for chroma in [PixelFormat::Yuv420, PixelFormat::Yuv444] {
         let mut cfg = config(136, 72, BitDepth::Eight, 9, 120);
         cfg.chroma = chroma;
