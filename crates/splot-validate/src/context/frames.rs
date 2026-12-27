@@ -114,6 +114,15 @@ impl ValidatorContext {
             self.hls.layer_mut(x),
             rep,
         );
+        observe_switch_risk_window(
+            &mut self.switch_risk,
+            &mut self.switch_olk_open,
+            obu,
+            first_pic,
+            parsed.as_deref().ok(),
+            &seq.header,
+            rep,
+        );
         if let Some(slot) = fg_slot {
             self.rap.note_ref(RapHlsKey::Fg(x, slot), x, off);
         }
@@ -216,6 +225,83 @@ impl ValidatorContext {
                 emit_err!(rep, off, "hls/unavailable-multi-frame-header", "7.3.8.7"; "frame header references cur_mfh_id {}, but no multi-frame header with that id is available in-band (external HLS is disabled)", cur.get());
             }
         }
+    }
+}
+
+pub(super) fn observe_switch_risk_window(
+    risk: &mut [[u8; 8]; 32],
+    olk_open: &mut [bool; 32],
+    obu: &ObuEnvelope<'_>,
+    first_pic: bool,
+    core: Option<&FrameHeaderCore>,
+    seq: &SequenceHeader,
+    rep: &mut ValidationReport,
+) {
+    let (x, ty, off) = (
+        obu.header.extended_layer_id,
+        obu.header.obu_type,
+        obu.offset,
+    );
+    let xi = usize::from(x.get());
+    let olk_ended =
+        olk_open[xi] && first_pic && ty.is_regular_frame() && ty != ObuType::OpenLoopKey;
+    if matches!(ty, ObuType::ClosedLoopKey | ObuType::RasFrame) || olk_ended {
+        risk[xi] = [0; 8];
+        olk_open[xi] = false;
+    }
+    if ty == ObuType::OpenLoopKey {
+        olk_open[xi] = true;
+    }
+    let Some(c) = core else {
+        return;
+    };
+    if ty == ObuType::Switch && c.restricted_prediction_switch == Some(true) {
+        let sw_m = obu.header.embedded_layer_id;
+        let sw_t = obu.header.temporal_layer_id.get();
+        let presence = seq.general.mlayer_dependency_map.presence_map();
+        let tmap = &seq.general.tlayer_dependency_map;
+        for raw_m in 0..MAX_NUM_MLAYERS {
+            let m = EmbeddedLayerId::from_bits(raw_m as u8);
+            if !presence.is_present(m, sw_m) {
+                continue;
+            }
+            let mut reach = 1u8 << sw_t;
+            for _ in 0..3 {
+                for t in 0..4u8 {
+                    if (reach & (1 << t)) == 0
+                        && (0..4u8).any(|r| {
+                            (reach & (1 << r)) != 0
+                                && tmap.depends_on(
+                                    m,
+                                    TemporalLayerId::from_bits(t),
+                                    TemporalLayerId::from_bits(r),
+                                )
+                        })
+                    {
+                        reach |= 1 << t;
+                    }
+                }
+            }
+            risk[xi][raw_m] |= reach;
+        }
+        return;
+    }
+    let m = usize::from(obu.header.embedded_layer_id.get());
+    let t = obu.header.temporal_layer_id.get();
+    let in_window = (risk[xi][m] & (1u8 << t)) != 0;
+    let refine_active = seq.inter.enable_opfl_refine != 0 || seq.inter.enable_refinemv;
+    if c.frame_type == Some(FrameType::Inter) && in_window && refine_active {
+        check_err!(
+            c.inter_tail.as_ref().is_some_and(|tail| tail.allow_bawp) => rep, off,
+            "frame-header/switch-inter-allow-bawp-forbidden", "6.17.2";
+            "allow_bawp must be 0 for an inter frame depending on a preceding restricted OBU_SWITCH frame unless enable_opfl_refine == 0 and enable_refinemv == 0"
+        );
+        check_err!(
+            seq.inter.enable_refmvbank
+                && c.inter.as_ref().and_then(|i| i.allow_intrabc) == Some(true) => rep, off,
+            "frame-header/switch-inter-allow-intrabc-forbidden", "6.17.2";
+            "allow_intrabc must be 0 for an inter frame depending on a preceding restricted OBU_SWITCH frame when enable_refmvbank == 1 unless enable_opfl_refine == 0 and enable_refinemv == 0"
+        );
     }
 }
 

@@ -140,6 +140,8 @@ pub(crate) struct ValidatorContext {
     ci_first_celu: [Option<FirstCeluCi>; 32],
     ci_in_tu: [[Option<ByteOffset>; 8]; 32],
     ci_in_tu_x: XLayerSet,
+    switch_risk: [[u8; 8]; 32],
+    switch_olk_open: [bool; 32],
 }
 
 impl ValidatorContext {
