@@ -450,6 +450,14 @@ impl Vbr {
             self.spend(stats.bits, self.frame_bits);
             return None;
         };
+        if std::env::var_os("SPLOT_RC_TRACE").is_some() {
+            let prior = self.model_q8[usize::from(frame.is_screen)][class(&frame)];
+            let planned = with_offset(self.base, frame.qindex_offset, frame.bit_depth);
+            eprintln!("RCframe {} {} {:?} {} {} {} {} {} {} {} {} {} {} {:?}",
+                stats.frame_index, frame.display_index, frame.frame_type, frame.layer,
+                frame.complexity, frame.min_complexity, planned, stats.qp, budget,
+                self.predict(&frame, planned), stats.bits, self.drift, self.excess, prior);
+        }
         self.spend(stats.bits, budget);
         let div = u128::from(divisor(stats.qp, &frame));
         let flat = is_flat(&frame);
@@ -486,7 +494,15 @@ impl Vbr {
                 ((u128::from(stats.bits) * div) << 8) / u128::from(frame.complexity.max(1));
             let models = &mut self.model_q8[usize::from(frame.is_screen)];
             let model = &mut models[class(&frame)][usize::from(flat)];
-            let blended = model.map_or(observed, |k| (3 * u128::from(k) + observed) / 4);
+            let blended = model.map_or(observed, |k| {
+                let k = u128::from(k);
+                if matches!(std::env::var("SPLOT_RC_TRIAL").as_deref(), Ok("gain" | "mix")) {
+                    let rate = if k.abs_diff(observed) > k { 8 } else { 2 };
+                    ((rate - 1) * k + observed) / rate
+                } else {
+                    (3 * k + observed) / 4
+                }
+            });
             *model = Some(u64::try_from(blended).unwrap_or(u64::MAX));
         }
         Some(frame)
@@ -687,13 +703,22 @@ impl RateController for Vbr {
             .clamp(target / 4, target.saturating_mul(2));
         let max = first.map_or(1, |info| max_qindex(info.bit_depth));
         let inter = first.is_some_and(|f| f.frame_type == FrameType::Inter);
+        let study = std::env::var("SPLOT_RC_TRIAL").unwrap_or_default();
+        let trial = study.as_str();
         let cbr = self.horizon == 1;
         let buffer_high = cbr && self.drift < -self.drift_limits.0 / 2;
         let credit = -self.drift.min(0);
         let min = if inter && !is_first && !buffer_high {
             let extra = credit * i64::from(INTER_QINDEX_DROP) / self.drift_limits.0.max(1);
+            let drop = match trial {
+                "free" => max,
+                "fixed" => 24,
+                "credit" | "mix" => 12 + (24 * credit / target.max(1)).min(24) as u16,
+                "horizon" => 12 + (24 * credit / budget.max(1)).min(24) as u16,
+                _ => INTER_QINDEX_DROP + extra as u16,
+            };
             self.base
-                .saturating_sub(INTER_QINDEX_DROP + extra as u16)
+                .saturating_sub(drop)
                 .clamp(1, max)
         } else {
             1
@@ -704,7 +729,15 @@ impl RateController for Vbr {
             && frames >= VBR_HORIZON_FRAMES
             && window[1..].iter().all(|f| f.frame_type == FrameType::Inter);
         let budget = if startup {
-            let loan = (VBR_DEBT_FRAMES - VBR_HORIZON_FRAMES - frames).max(0);
+            let period = match trial {
+                "short" => 16,
+                "long" => 32,
+                "forecast" => 8 + 16 * (first.map_or(0, |f| -i64::from(f.qindex_offset)))
+                    .clamp(0, 24) / 24,
+                "" | "key" | "mix" => VBR_DEBT_FRAMES - VBR_HORIZON_FRAMES,
+                _ => 0,
+            };
+            let loan = (period - frames).max(0);
             budget.saturating_add(loan * self.frame_bits as i64)
         } else {
             budget
@@ -716,7 +749,24 @@ impl RateController for Vbr {
             };
             window.iter().try_fold(budget as u64, debit).is_some()
         });
-        let release = (min.saturating_sub(desired) / 4).min(INTER_QINDEX_DROP);
+        let gap = min.saturating_sub(desired);
+        let release = match trial {
+            "" | "smooth" => gap / 4,
+            "gentle" | "mix" => gap / 6,
+            "strong" => gap / 2,
+            "project" => {
+                let need = window.iter().fold(0u64, |sum, info| {
+                    let q = with_offset(min, info.qindex_offset, info.bit_depth);
+                    sum.saturating_add(self.predict(info, q))
+                });
+                let missing = (log2_q8(budget as u64) - log2_q8(need)).max(0);
+                gap.min((missing * 9 / 256) as u16)
+            }
+            _ => 0,
+        }.min(INTER_QINDEX_DROP);
+        if std::env::var_os("SPLOT_RC_TRACE").is_some() {
+            eprintln!("RCwindow {start} {frames} {ending} {target} {budget} {} {} {} {min} {desired} {release}", self.base, self.drift, self.excess);
+        }
         self.base = desired.max(min - release);
     }
 
