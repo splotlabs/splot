@@ -447,7 +447,7 @@ fn stage_results<T: CodecSample>(
         gdf_errors: gdf_errors(seq, core, pair, gdf, None, workers).unwrap(),
         sse: crate::loop_filter::frame_sse(recorder.backend, source, &full).unwrap(),
         hash: crate::FrameHash::PerPlane
-            .obu(&full, seq, Default::default())
+            .obu(crate::test_simd_backend(), &full, seq, Default::default())
             .unwrap(),
     };
     let tiles = [&coded, &unrestored].map(|frame| {

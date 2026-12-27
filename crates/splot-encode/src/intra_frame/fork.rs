@@ -71,7 +71,7 @@ impl IntraFrameCoder {
             && let Some(hash) = self.frame_metadata.0.decoded_frame_hash
         {
             let layers = (self.xlayer, plan.mlayer, plan.tlayer);
-            let obu = by_depth!(&frame.recon, recon => hash.obu(recon, &self.sequence, layers));
+            let obu = by_depth!(&frame.recon, recon => hash.obu(state.references.backend, recon, &self.sequence, layers));
             frame.temporal_unit.extend(obu?);
         }
         Ok(frame)
