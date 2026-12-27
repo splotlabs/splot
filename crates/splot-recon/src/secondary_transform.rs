@@ -148,11 +148,16 @@ pub(crate) fn secondary_inverse_transform_prefix_with(
 ) -> Result<usize> {
     let (scan, bound) = validated(params, dequant.len(), coded)?;
     let mut coefs = [0i32; IST_8X8_HEIGHT];
-    for (slot, &pos) in coefs[..params.n].iter_mut().zip(scan) {
-        if let Some(&coeff) = dequant[..coded].get(usize::from(pos)) {
-            *slot = coeff.clamp(-bound, bound - 1);
+    gather_raster(&mut coefs[..params.n], &dequant[..coded], scan);
+    splot_core::with_simd!(backend, simd => {
+        let groups = coefs.as_chunks_mut::<8>().0;
+        for chunk in groups.iter_mut().take(params.n.div_ceil(8)) {
+            i32x8::load_array_ref(simd, chunk)
+                .max(i32x8::splat(simd, -bound))
+                .min(i32x8::splat(simd, bound - 1))
+                .store_array(chunk);
         }
-    }
+    });
     Ok(transform_into_with(
         backend, &coefs, params, params.w, dequant, coded,
     ))
@@ -212,36 +217,26 @@ pub fn secondary_inverse_transform_scan_with(
 }
 
 #[inline]
+fn gather_raster(out: &mut [i32], values: &[i32], scan: &[u16]) {
+    for (slot, &pos) in out.iter_mut().zip(scan) {
+        *slot = values.get(usize::from(pos)).copied().unwrap_or(0);
+    }
+}
+
+#[inline]
 fn dequant_ist_pow2<S: Simd>(
     simd: S,
     coefs: &mut [i32; IST_8X8_HEIGHT],
     n: usize,
-    (dc_quant, ac_quant, shift): (u32, u32, u32),
+    (dc, ac, shift): (u32, u32, u32),
     bound: i32,
 ) {
-    let used = n.div_ceil(8);
-    for (k, chunk) in coefs
-        .as_chunks_mut::<8>()
-        .0
-        .iter_mut()
-        .take(used)
-        .enumerate()
-    {
-        let first = if k == 0 { dc_quant } else { ac_quant };
-        let q2 = u32x8::load_array(
-            simd,
-            [
-                first, ac_quant, ac_quant, ac_quant, ac_quant, ac_quant, ac_quant, ac_quant,
-            ],
-        );
-        crate::dequant_process::dequant_lanes(
-            simd,
-            i32x8::from_slice(simd, chunk),
-            q2,
-            shift,
-            bound,
-        )
-        .store_slice(chunk);
+    let groups = coefs.as_chunks_mut::<8>().0;
+    for (k, chunk) in groups.iter_mut().take(n.div_ceil(8)).enumerate() {
+        let first = if k == 0 { dc } else { ac };
+        let q2 = u32x8::load_array(simd, [first, ac, ac, ac, ac, ac, ac, ac]);
+        let input = i32x8::from_slice(simd, chunk);
+        crate::dequant_process::dequant_lanes(simd, input, q2, shift, bound).store_slice(chunk);
     }
 }
 
@@ -310,11 +305,7 @@ fn dequantized_inputs_with(
     let (scan, bound) = validated(params, len, values.len())?;
     let mut coefs = [0i32; IST_8X8_HEIGHT];
     match quant {
-        SecondaryQuant::Raster(values) => {
-            for (slot, &pos) in coefs[..params.n].iter_mut().zip(scan) {
-                *slot = values.get(usize::from(pos)).copied().unwrap_or(0);
-            }
-        }
+        SecondaryQuant::Raster(values) => gather_raster(&mut coefs[..params.n], values, scan),
         SecondaryQuant::Scan(values) => {
             let dst = coefs[..params.n]
                 .get_mut(..values.len())
@@ -941,13 +932,24 @@ mod tests {
         secondary_inverse_transform_with(crate::test_backend(), dequant, p)
     }
     fn check_ref<const N: usize>(base: [i32; N], p: &SecondaryInverseTransform) {
+        use splot_core::simd::{SimdPolicy, resolve_backend};
+        let bound = 1i32 << (u32::from(p.bit_depth.bits()) + 7);
         let mut scan = [0u16; N];
         coefficient_scan_order(p.w, p.h, p.primary_scan_class, &mut scan).unwrap();
-        let coefs: Vec<_> = scan[..p.n].iter().map(|&pos| base[pos as usize]).collect();
-        let (mut got, mut exp) = (base, [0; N]);
-        run_ist(&mut got, p).unwrap();
+        let coefs: Vec<_> = scan[..p.n]
+            .iter()
+            .map(|&pos| base[pos as usize].clamp(-bound, bound - 1))
+            .collect();
+        let mut exp = [0; N];
         reference::inverse(p, &coefs, &mut exp);
-        assert_eq!(got, exp);
+        for backend in core::iter::once(crate::test_backend())
+            .chain(resolve_backend(SimdPolicy::Sse2))
+            .chain(resolve_backend(SimdPolicy::Avx512))
+        {
+            let mut got = base;
+            secondary_inverse_transform_with(backend, &mut got, p).unwrap();
+            assert_eq!(got, exp);
+        }
     }
 
     #[test]
@@ -974,7 +976,7 @@ mod tests {
             for kernel in [0, 5, 10] {
                 for sec in 1..STX_TYPES {
                     for tr in [false, true] {
-                        for pat in 0..4u8 {
+                        for pat in 0..6u8 {
                             let base: [i32; 64] = core::array::from_fn(|idx| match pat {
                                 0 => 0,
                                 1 => bound - 1,
@@ -985,11 +987,13 @@ mod tests {
                                         bound - 1
                                     }
                                 }
+                                3 => [i32::MIN, i32::MAX][idx % 2],
+                                4 => [-32769, -32768, 32767, 32768][idx % 4],
                                 _ => {
                                     (((crate::lcg_next(&mut st) >> 40) as i32) - (1 << 23)) >> range
                                 }
                             });
-                            for cnt in [IST_8X8_HEIGHT, 20, 7] {
+                            for cnt in [1, 7, 8, 9, 15, 16, 17, 20, 31, IST_8X8_HEIGHT] {
                                 check_ref(
                                     base,
                                     &SecondaryInverseTransform {
