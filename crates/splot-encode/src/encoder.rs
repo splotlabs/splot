@@ -1091,6 +1091,7 @@ impl Encoder {
         }
         let ended = self.pending.len() < window && planned >= self.pending.len();
         let layered = self.planner.mini_gop_size() > 1;
+        let low_delay = self.planner.low_delay_hierarchy();
         let goes_on = layered && !ended && !planner.window_ends_at_scene();
         let next = self.planner.next_display();
         let first = self.coding.as_ref().map_or(next, |run| run.first);
@@ -1102,6 +1103,7 @@ impl Encoder {
             dpb_multi_ref,
             base_q8: Some(base_q8),
             layered,
+            low_delay,
             goes_on,
             noise: tpl::quantization_noise(self.base_qindex_estimate(), self.config.bit_depth),
         };
@@ -1936,7 +1938,7 @@ pub(crate) fn gop_planner(config: &Config, params: &PresetParams) -> Result<GopP
     gop_planner_with_pyramid(config, params, false, params.tpl_pyramid)
 }
 
-fn base_mini_gop_size(config: &Config, params: &PresetParams) -> u8 {
+pub(crate) fn base_mini_gop_size(config: &Config, params: &PresetParams) -> u8 {
     if config.embedded_layers > 1 {
         1
     } else {

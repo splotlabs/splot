@@ -921,7 +921,17 @@ impl GopPlanner {
                 coded,
                 reference_layers,
             };
-            self.place(&order, 0, order.len(), 0, &mut steps)?;
+            let start_layer = if self.low_delay_hierarchy()
+                && order.len() == 1
+                && !self.switch_next
+                && !self.intra_only_next
+                && self.open_loop_display != Some(last)
+            {
+                self.low_delay_layer(last)
+            } else {
+                0
+            };
+            self.place(&order, 0, order.len(), start_layer, &mut steps)?;
         }
         if let Some(open_loop) = self.open_loop_display.take() {
             let output = (!self.implicit_output).then_some(first);
@@ -945,6 +955,26 @@ impl GopPlanner {
         Ok(steps)
     }
 
+    /// Whether low-delay (`mini_gop_size == 1`) uses a cyclic 4-frame temporal
+    /// hierarchy (`L0` anchor every 4 frames, `L1` mid-cycle, `L2` leaf).
+    pub(crate) fn low_delay_hierarchy(&self) -> bool {
+        self.mini_gop_size == 1
+            && !self.bru
+            && self.ref_slots >= 3
+            && self.reference_layers >= 2
+            && self.embedded_layers == 1
+            && self.max_tlayer_id == 0
+    }
+
+    /// Cyclic layer (`0`, `1`, or `2`) of a low-delay inter frame at `display`.
+    fn low_delay_layer(&self, display: u64) -> u8 {
+        match (display - self.scene.start) % 4 {
+            0 => 0,
+            2 => 1,
+            _ => 2,
+        }
+    }
+
     /// Codes the last picture in `lo..hi` first. Only the coded pictures split
     /// the pyramid. Each output carries its repeats before the next output.
     fn place(
@@ -963,7 +993,9 @@ impl GopPlanner {
         } else {
             FrameType::Inter
         };
+        let low_delay_keep = self.low_delay_hierarchy() && (layer < 2 || self.ref_slots >= 4);
         let keep = hidden
+            || low_delay_keep
             || !repeats.is_empty()
             || hi + 1 == order.len()
                 && !self.olk_output(order.first)
@@ -1122,6 +1154,9 @@ impl GopPlanner {
             (None, 0)
         } else if self.bru {
             (Some(0), 1)
+        } else if self.low_delay_hierarchy() && show_frame {
+            let slot = self.low_delay_slot_in(0..pool_end, layer)?;
+            (Some(slot), 1 << slot)
         } else {
             let slot = self.refresh_slot_in(0..pool_end, show_frame, tlayer)?;
             (Some(slot), 1 << slot)
@@ -1401,6 +1436,42 @@ impl GopPlanner {
             .ok_or(Error::Unsupported {
                 what: "more hidden frames than reference slots",
             })
+    }
+
+    /// Slot selection for low-delay hierarchy: `L1` and `L2` each reuse their
+    /// dedicated rolling slot (or take an empty slot) so periodic `L0` anchors
+    /// persist across multiple 4-frame cycles; `L0` takes an empty slot or
+    /// evicts the oldest unpinned `L0` slot.
+    fn low_delay_slot_in(&self, range: core::ops::Range<usize>, layer: u8) -> Result<usize> {
+        let pinned = (self.switch_kind == SwitchKind::Ras && self.switch_frames > 0)
+            .then(|| self.key_slot())
+            .flatten();
+        if layer > 0
+            && let Some(slot) = range.clone().find(|&slot| {
+                Some(slot) != pinned
+                    && self.slots[slot]
+                        .is_some_and(|held| !held.awaiting_show && held.layer == layer)
+            })
+        {
+            return Ok(slot);
+        }
+        if let Some(empty) = range.clone().find(|&slot| self.slots[slot].is_none()) {
+            return Ok(empty);
+        }
+        if layer == 0
+            && let Some((_, slot)) = range
+                .clone()
+                .filter(|&slot| Some(slot) != pinned)
+                .filter_map(|slot| {
+                    self.slots[slot]
+                        .filter(|held| !held.awaiting_show && held.layer == 0)
+                        .map(|held| (held.display_index, slot))
+                })
+                .min()
+        {
+            return Ok(slot);
+        }
+        self.refresh_slot_in(range, true, 0)
     }
 }
 
