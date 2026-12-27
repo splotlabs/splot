@@ -196,7 +196,7 @@ fn mrl_preset() -> &'static PresetParams {
 
 /// Preset 9 with one IST trial.
 fn ist_preset() -> &'static PresetParams {
-    preset_with(|p| p.intra_ist_trials = 1)
+    preset_with(|p| (p.intra_ist_trials, p.intra_ist_mode_trials) = (1, 1))
 }
 
 /// Streams of `on` in every chroma format and both bit depths decode to the
@@ -1830,7 +1830,7 @@ fn wave_frame(config: &Config) -> SourceFrame {
 fn search_picks_ist_blocks() {
     let config = config(64, 64, BitDepth::Eight, 9, 90);
     let shared = preset_with(|p| {
-        (p.intra_ist_trials, p.sdp) = (1, false);
+        (p.intra_ist_trials, p.intra_ist_mode_trials, p.sdp) = (1, 1, false);
         p.partition_early_exit = crate::preset::Levels::all(false);
     });
     let coder = IntraFrameCoder::with_preset(&config, shared).unwrap();

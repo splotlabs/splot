@@ -10,7 +10,7 @@ use super::*;
 use crate::encoder_syntax::{ParityHiding, tx_log2};
 use crate::intra_frame::PrimaryBlock;
 use crate::kernels::ist::{self, Corner};
-use crate::tx_choice::{self, IST_KERNELS};
+use crate::tx_choice::{self, IST_KERNELS, RANKED_IST_SETS};
 
 /// The price of a luma type other than `DCT_DCT` in 1/256 bit. Preset 10 gives
 /// the same rate within 0.1% for each value from 0 to 2048 (two clips).
@@ -205,7 +205,7 @@ impl SourceResidualCoder<'_> {
         tx: &TransformBlock,
         trials: usize,
     ) -> core::result::Result<IstCandidates, TileWriterError> {
-        let sets = syntax.ist_sets(tx)?;
+        let sets = syntax.ist_sets(tx)?.min(RANKED_IST_SETS);
         let mut buffers = self.block.take().unwrap_or_default();
         let ranked = self.ranked_ist(syntax, tx, sets, &mut buffers.0);
         self.block = Some(buffers);

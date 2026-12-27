@@ -742,19 +742,20 @@ fn cfl_zero_alpha_streams_decode_to_the_encoder_recon_on_any_thread_count() {
     assert!(total > 0 && differs, "no leaf coded alpha 0");
 }
 
-/// Trials of every intra IST kernel of every set change the stream against
-/// the trial of the first one, which decodes to the encoder recon at both bit depths
+/// A stream with trials of every ranked intra IST kernel differs from one
+/// with the trial of the first kernel and decodes to the encoder recon at both bit depths
 /// (a key frame and the inter frames that reference it, p6 in-loop
 /// filters), with the same bytes on 1, 2 and 8 threads.
 #[test]
 fn intra_ist_trials_streams_decode_to_the_encoder_recon_on_any_thread_count() {
-    let (mut differs, mut chosen) = (false, 0);
+    let (mut differs, mut chosen) = (false, [0; 4]);
     for (width, height, bit_depth) in [(72, 40, BitDepth::Eight), (48, 32, BitDepth::Ten)] {
         let mut config = config(width, height, bit_depth, 6, 140);
         config.keyint = core::num::NonZeroU32::new(3).unwrap();
         let stream = |trials: u8, threads: usize| -> (Vec<u8>, Vec<u8>) {
             let params: &'static PresetParams = Box::leak(Box::new(PresetParams {
                 intra_ist_trials: trials,
+                intra_ist_mode_trials: trials,
                 ..*crate::test_support::tool_row(6)
             }));
             let mut config = config.clone();
@@ -776,11 +777,11 @@ fn intra_ist_trials_streams_decode_to_the_encoder_recon_on_any_thread_count() {
                     .collect(),
             )
         };
-        IST_LATER_KERNELS.set(0);
+        IST_LATER_KERNELS.set([0; 4]);
         let (units, expected) = stream(12, 1);
         let name = format!("{bit_depth:?}");
-        let other = IST_LATER_KERNELS.get();
-        chosen += other;
+        let later = IST_LATER_KERNELS.get();
+        chosen = core::array::from_fn(|set| chosen[set] + later[set]);
         assert_same_samples(&decode(&units), &expected, &name);
         differs |= stream(1, 1).0 != units;
         {
@@ -789,7 +790,7 @@ fn intra_ist_trials_streams_decode_to_the_encoder_recon_on_any_thread_count() {
         }
     }
     assert!(differs, "more trials coded the same streams");
-    assert!(chosen > 0, "RD never chose another kernel than the first");
+    assert!(!chosen.contains(&0), "sets of later kernels: {chosen:?}");
 }
 
 /// RD trials of the four best DIP predictions, without the angular SATD

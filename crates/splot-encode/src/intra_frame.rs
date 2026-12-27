@@ -1539,8 +1539,8 @@ thread_local! {
     pub(crate) static CCTX_LATER_ROTATIONS: core::cell::Cell<usize> =
         const { core::cell::Cell::new(0) };
     /// Luma blocks outside mode trials whose RD-chosen IST kernel is
-    /// not the first of its candidates (tests only).
-    pub(crate) static IST_LATER_KERNELS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    /// not the first of its candidates, by `most_probable_stx_set` (tests only).
+    pub(crate) static IST_LATER_KERNELS: core::cell::Cell<[usize; 4]> = const { core::cell::Cell::new([0; 4]) };
 }
 
 impl ResidualCoder for SourceResidualCoder<'_> {
@@ -1738,7 +1738,9 @@ impl ResidualCoder for SourceResidualCoder<'_> {
                 ..*tx
             };
             if self.ist_candidates(syntax, &plain, 1)?.first().map(|k| k.1) != Some(decision.ist) {
-                IST_LATER_KERNELS.set(IST_LATER_KERNELS.get() + 1);
+                let mut later = IST_LATER_KERNELS.get();
+                later[usize::from(decision.ist.set)] += 1;
+                IST_LATER_KERNELS.set(later);
             }
         }
         #[cfg(test)]

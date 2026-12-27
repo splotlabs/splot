@@ -280,8 +280,10 @@ preset_table! {
                                [ true,  true,  true,  true,  true,  true,  true,  true, false, false, false]]),
         "Residual threshold for testing inter transform splits. Zero disables this test."
         inter_tx_split:        [   24,    24,    24,    24,    24,    24,    24,    24,     0,     0,     0],
-        "Number of secondary transforms to test for each intra luma transform type in the final coding of a leaf. Mode trials test at most one. Zero disables them." [0, 12]
+        "Number of secondary transforms to test for each intra luma transform type. Zero disables them." [0, 12]
         intra_ist_trials:      [   12,     2,     2,     2,     2,     2,     2,     2,     2,     0,     0],
+        "Limit for intra_ist_trials in a mode trial." [0, 12]
+        intra_ist_mode_trials: [   12,     1,     1,     1,     1,     1,     1,     1,     1,     0,     0],
         "Test cross-chroma transform rotation in the final leaf trial."
         cctx:                  [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true, false],
         "Number of cross-chroma transform candidates to test."

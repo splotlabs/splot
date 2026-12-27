@@ -148,13 +148,13 @@ fn inter_ist_and_ddt_streams_decode_to_the_encoder_recon() {
     );
 }
 
-/// Trials of all three inter IST kernels change the stream and choose another
-/// kernel than the first one; the streams decode to the encoder recon at both
+/// Trials of all three inter IST kernels change the stream against the trial of
+/// the first one and choose another kernel; the streams decode to the encoder recon at both
 /// bit depths with the same bytes on 1 and 2 threads.
 #[test]
 fn inter_ist_trials_streams_decode_to_the_encoder_recon_on_any_thread_count() {
     let mut differs = false;
-    for (bit_depth, qp) in [(BitDepth::Eight, 161), (BitDepth::Ten, 185)] {
+    for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
         let stream = |trials: u8, threads: usize| {
             let mut config = config(136, 72, bit_depth, 6, 90);
             config.threads = splot_parallel::ThreadCount::from(threads);
@@ -163,22 +163,22 @@ fn inter_ist_trials_streams_decode_to_the_encoder_recon_on_any_thread_count() {
                 ..*crate::test_support::tool_row(6)
             }));
             let coder = IntraFrameCoder::with_preset(&config, params).unwrap();
-            super::carry::planned_stream_of(&config, coder, super::panning_frame, qp)
+            super::carry::planned_stream_of(&config, coder, super::warp::zooming_frame, 161)
         };
-        IST_LATER_KERNELS.set(0);
+        IST_LATER_KERNELS.set([0; 4]);
         let (units, expected, _, _) = stream(3, 1);
         assert!(
-            IST_LATER_KERNELS.get() > 0,
+            IST_LATER_KERNELS.get()[0] > 0,
             "{bit_depth:?}: RD never chose another kernel than the first"
         );
         assert_same_samples(&decode(&units), &expected, &format!("{bit_depth:?}"));
-        differs |= stream(0, 1).0 != units;
+        differs |= stream(1, 1).0 != units;
         {
             let threads = 2;
             assert!(stream(3, threads).0 == units, "{bit_depth:?} {threads}");
         }
     }
-    assert!(differs, "the trials coded the same streams");
+    assert!(differs, "more trials coded the same streams");
 }
 
 /// A tiled stream with inter IST codes the same bytes on 1, 2 and 8 threads.

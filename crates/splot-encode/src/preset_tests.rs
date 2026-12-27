@@ -139,6 +139,7 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(fast.wiener_ns_classes <= slow.wiener_ns_classes);
         assert!(fast.mrl_trials <= slow.mrl_trials);
         assert!(fast.intra_ist_trials <= slow.intra_ist_trials);
+        assert!(fast.intra_ist_mode_trials <= slow.intra_ist_mode_trials);
         assert!(fast.cctx <= slow.cctx);
         assert!(fast.cctx_candidates <= slow.cctx_candidates);
         assert!(fast.mhccp <= slow.mhccp);
@@ -204,12 +205,15 @@ fn interp_filter_search_placement() {
     }
 }
 
-/// The measured placement of IST (p0 to p8) and inter DDT (p0 and p3 to p6).
+/// The measured placement of IST (p0 to p8, not in screen rows) and inter DDT
+/// (p0 and p3 to p6).
 #[test]
 fn ist_and_ddt_placement() {
     for (p, params) in PRESETS.iter().enumerate() {
         assert_eq!(params.inter_ist_trials > 0, p <= 8);
         assert_eq!(params.intra_ist_trials > 0, p <= 8);
+        let screen = &SCREEN_PRESETS[p];
+        assert_eq!((screen.intra_ist_trials, screen.inter_ist_trials), (0, 0));
         assert_eq!(params.inter_ddt, matches!(p, 0 | 3..=6));
     }
 }
@@ -243,8 +247,13 @@ fn p0_tool_placement_and_screen_extended_sdp_reset() {
         (true, true, true, 4)
     );
     assert_eq!(
-        (p0.intra_ist_trials, p0.inter_ist_trials, p0.inter_ddt),
-        (12, 3, true)
+        (
+            p0.intra_ist_trials,
+            p0.intra_ist_mode_trials,
+            p0.inter_ist_trials,
+            p0.inter_ddt,
+        ),
+        (12, 12, 3, true)
     );
     assert_eq!(
         (
@@ -522,6 +531,8 @@ fn validate_rejects_unsupported_ranges() {
         (&[("max_block_log2", "9")], "max_block_log2"),
         (&[("sb256_min_height", "63")], "sb256_min_height"),
         (&[("drl_bits", "6")], "drl_bits"),
+        (&[("intra_ist_trials", "13")], "intra_ist_trials"),
+        (&[("inter_ist_trials", "4")], "inter_ist_trials"),
         (&[("lossless_fsc", "3")], "lossless_fsc"),
         (&[("drl_bits", "0")], "drl_bits"),
         (&[("lookahead_frames", "3")], "lookahead_frames"),

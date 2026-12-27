@@ -105,8 +105,8 @@ fn zeroed(primary: &[i32], coeffs: &mut [i32]) -> Result<(), KernelError> {
     Ok(())
 }
 
-/// The outputs that [`excess`] reads. The later ones do not change the order of
-/// the kernels.
+/// The outputs that [`excess`] reads. A kernel puts most of its energy there, and
+/// a ranking by all 32 saves no more bits.
 const RANKED_OUTPUTS: usize = 16;
 
 /// The sum of what the square of each of the first [`RANKED_OUTPUTS`] rounded

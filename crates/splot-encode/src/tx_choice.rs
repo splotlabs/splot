@@ -6,7 +6,7 @@
 //! The RD search prices each choice with the writer's own syntax.
 
 use crate::encoder_syntax::{
-    IST_SETS, IntraTileSyntax, Ist, TransformBlock, TxType, recon_params_for_segment, tx_log2,
+    IntraTileSyntax, Ist, TransformBlock, TxType, recon_params_for_segment, tx_log2,
 };
 use crate::headers::KeyFrameTxParams;
 use crate::intra_frame::SourceResidualCoder;
@@ -108,7 +108,7 @@ pub(crate) fn plan_luma_types<'a>(
     let (ist_probe, ist_trials) = match (inter, trial) {
         (true, true) => (4, 0),
         (true, false) => (4, preset.inter_ist_trials),
-        (false, true) => (2, preset.intra_ist_trials.min(1)),
+        (false, true) => (2, preset.intra_ist_trials.min(preset.intra_ist_mode_trials)),
         (false, false) => (2, preset.intra_ist_trials),
     };
     LumaTypePlan {
@@ -166,6 +166,9 @@ impl SourceResidualCoder<'_> {
         (self.qindex, self.lambda.sse_per_bit_q16()).hash(&mut key);
         (syntax.leaf_is_inter(), self.trial).hash(&mut key);
         (plan.keep, plan.ist_trials).hash(&mut key);
+        if plan.ist_trials > 0 && !syntax.leaf_is_inter() {
+            syntax.planned_luma_context()?.hash(&mut key);
+        }
         plan.offered.iter().for_each(|&t| key.write_u8(t as u8));
         syntax.samples.hash_block(tx, &mut key)?;
         Ok(Some(key.finish()))
@@ -218,9 +221,11 @@ pub(crate) fn codes_type(
         && (tx.ist == Ist::OFF || syntax.ist_coded(tx, eob)?))
 }
 
-/// The secondary transforms of every `most_probable_stx_set`: three
-/// `sec_tx_type` kernels per set.
-pub(crate) const IST_KERNELS: usize = 3 * IST_SETS as usize;
+/// The first `most_probable_stx_set` values, which a search ranks. A ranking of
+/// all seven saves no more bits.
+pub(crate) const RANKED_IST_SETS: u8 = 4;
+/// The secondary transforms of those sets, three `sec_tx_type` kernels in each.
+pub(crate) const IST_KERNELS: usize = 3 * RANKED_IST_SETS as usize;
 
 #[cfg(test)]
 thread_local! {

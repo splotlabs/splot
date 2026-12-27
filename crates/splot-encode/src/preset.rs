@@ -638,9 +638,11 @@ pub struct PresetParams {
     pub mrl_modes: u8,
     /// Secondary transforms an intra luma type gets an RD trial of when its
     /// plain levels code `eob > 1`: the ones with the most output energy above
-    /// the cost of one level, of the three kernels of all four
+    /// the cost of one level, of the three kernels of the first four
     /// `most_probable_stx_set` values. `0` disables intra IST.
     pub intra_ist_trials: u8,
+    /// Limit of [`Self::intra_ist_trials`] in a mode trial of a leaf.
+    pub intra_ist_mode_trials: u8,
     /// A chroma pair in a leaf's final trial tries the CCTX rotation that
     /// leaves V the least energy; off disables `enable_cctx`. On at p0-p9.
     pub cctx: bool,

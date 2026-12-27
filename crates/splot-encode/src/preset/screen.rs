@@ -15,6 +15,7 @@ use super::{LeafRefine, Levels, PRESETS, PresetParams};
 /// search saves 1% of the work and costs 0.26% of the bits. The key frame of p8
 /// has the partition search of p7, because the other frames predict from it:
 /// this saves 17% to 37% of the bits and doubles the work.
+/// Secondary transforms are off: they save 0.2% of the bits for 1.7% of the work.
 pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
     let mut rows = PRESETS;
     let mut i = 0;
@@ -97,6 +98,8 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             cctx: true,
             cfl_zero_alpha: i == 0,
             df_sub_pu: i == 0,
+            intra_ist_trials: 0,
+            inter_ist_trials: 0,
             inter_ddt: false,
             motion_range: match i {
                 0 => Levels::all(128),
