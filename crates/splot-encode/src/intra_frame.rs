@@ -582,7 +582,7 @@ impl FrameCoder for IntraFrameCoder {
     fn start_sequence(&mut self, first: grain::GrainInput<'_>) -> Result<()> {
         let mut tools = self.params.tools;
         if self.preset.cfl_filter {
-            tools.cfl_ds_filter = cfl_ds_filter(first.frame);
+            tools.cfl_ds_filter = cfl_ds_filter(self.state.references.backend, first.frame);
         }
         if tools.single_picture && tools.film_grain {
             tools.film_grain =
