@@ -488,10 +488,10 @@ pub struct PresetParams {
     /// a lossy frame the cheapest tree of a first pass that prices intra
     /// blocks, copies, palettes, and in inter frames motion vectors.
     pub pd_window: Levels<u8>,
-    /// Guided partition search: each superblock is searched with
-    /// [`Self::guide`] first, and the search of the preset then tries only
-    /// shapes that cost this many percent more than the best shape of their
-    /// block there; `0` is off. On at p0 on key, base and mid frames; off on its
+    /// Guided partition search: each superblock is searched with the quick
+    /// trials of [`Self::fast_md`] `1` first, and the search of the preset then
+    /// tries only shapes that cost at most this many percent more than the best
+    /// shape of their block there; `0` is off. On at p0 on key, base and mid frames; off on its
     /// leaf frames, in p1..p10 and with screen tools.
     pub guide_margin: Levels<u8>,
     /// The first pass charges each block this many bits besides its
