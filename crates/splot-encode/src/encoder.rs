@@ -1092,7 +1092,13 @@ impl Encoder {
         let ended = self.pending.len() < window && planned >= self.pending.len();
         let layered = self.planner.mini_gop_size() > 1;
         let low_delay = self.planner.low_delay_hierarchy();
-        let goes_on = (layered || low_delay) && !ended && !planner.window_ends_at_scene();
+        let low_delay_ended = (self.state == State::Flushed || self.pending.len() < window)
+            && planned >= self.pending.len();
+        let goes_on = if layered {
+            !ended && !planner.window_ends_at_scene()
+        } else {
+            low_delay && !low_delay_ended && !planner.window_ends_at_scene()
+        };
         let next = self.planner.next_display();
         let first = self.coding.as_ref().map_or(next, |run| run.first);
         let coded_before = (next > self.seq_display_base).then(|| next - 1);
