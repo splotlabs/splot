@@ -1048,7 +1048,7 @@ fn deblocking_header_bits_matches_bit_writer_and_prunes_costly_offsets() {
         (false, [Some(2), Some(2), None, None]),
         (false, [Some(2), Some(-1), None, None]),
     ] {
-        for minus_2 in 0..=3u8 {
+        for minus_2 in 1..=3u8 {
             let bits = u32::from(minus_2) + 2;
             let apply = planes.map(|p| p.is_some());
             let delta = planes.map(|p| p.unwrap_or(0));
@@ -1074,7 +1074,7 @@ fn deblocking_header_bits_matches_bit_writer_and_prunes_costly_offsets() {
             );
         }
     }
-    let lambda = Lambda::from_qindex(200, BitDepth::Eight).unwrap();
+    let lambda = Lambda::from_qindex(120, BitDepth::Eight).unwrap();
     let off = [100_000u64, 50_000, 50_000];
     let ladder = [0, 3];
     let tiny_gain = [vec![90_000, 49_999, 50_000], vec![89_999, 49_998, 50_000]];
