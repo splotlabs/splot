@@ -381,7 +381,7 @@ fn judge(curves: &[Curves], accepts: &[Accept]) -> Result<Vec<Line>> {
                     points.iter().map(|p| (p.0, p.1[plane])).collect()
                 };
                 *rate = bd_rate(&curve(base), &curve(head)).with_context(|| {
-                    format!("{row} {clip}: the curves have no common PSNR range or repeat a PSNR")
+                    format!("{row} {clip}: the curves need four finite, distinct PSNR values and a common range")
                 })?;
                 mean[plane] += *rate / clips.len() as f64;
             }
@@ -568,7 +568,8 @@ fn bd_rate(anchor: &[(f64, f64)], test: &[(f64, f64)]) -> Option<f64> {
         let radius = (hi - lo) / (2.0 * scale);
         Some(constant + quadratic * radius.powi(2) / 3.0)
     };
-    Some((mean(test, lo_t, hi_t)? - mean(anchor, lo_a, hi_a)?).exp_m1() * 100.0)
+    let rate = (mean(test, lo_t, hi_t)? - mean(anchor, lo_a, hi_a)?).exp_m1() * 100.0;
+    rate.is_finite().then_some(rate)
 }
 
 fn cubic_fit(points: &[(f64, f64)], center: f64, scale: f64) -> Option<[f64; 4]> {
@@ -740,6 +741,8 @@ mod tests {
         assert!((delta + 1.0).abs() < 1e-6, "{delta}%");
         let repeated = [(150.0, 45.0), (165.0, 48.0), (180.0, 52.0), (205.0, 52.0)];
         assert!(bd_rate(&close, &repeated).is_none());
+        let exact = [close[0], close[1], close[2], (205.0, f64::INFINITY)];
+        assert!(bd_rate(&close, &exact).is_none());
         let anchor = [0.0, 1.0, 2.0, 3.0].map(|x: f64| (x.exp(), x));
         let test = [1.0, 2.0, 3.0, 4.0].map(|x: f64| ((x + 0.03 * (x - 2.0).powi(2)).exp(), x));
         assert!((bd_rate(&anchor, &test).unwrap() - 0.01_f64.exp_m1() * 100.0).abs() < 1e-6);
