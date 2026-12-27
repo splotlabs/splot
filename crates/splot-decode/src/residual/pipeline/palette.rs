@@ -65,9 +65,8 @@ pal_fns! {
         let rows = ph.min(frame.frame_mi_rows().saturating_mul(4).saturating_sub(oy));
         let dir = pw < 64 && ph < 64 && read_palette_literal(symbols, 1, "palette_direction")? != 0;
         let (ax1_lim, ax2_lim) = if dir { (rows, cols) } else { (cols, rows) };
-        let mut prev_flag = 0usize;
+        let (mut prev_flag, size) = (0usize, palette.size());
         let sym_err = |source| GeneralIntraResidualError::PaletteSymbolRead { source };
-        let idx_err = |color_index| GeneralIntraResidualError::PaletteColorIndex { color_index, palette_size: palette.size() };
         for ax2 in 0..ax2_lim {
             let ctx = if ax2 == 0 { 3 } else { prev_flag };
             let flag = work_unit.cdf_mut().tile_cdfs_mut().read_block_symbol_trace(TileCdfSelector::IdentityRowY { ctx }, symbols).map(splot_core::symbol::Symbol::get).map_err(sym_err)?;
@@ -78,15 +77,19 @@ pal_fns! {
                 else { color_map.copy_within(line - pw..line - pw + cols, line); }
             } else {
                 let coded = if flag == PALETTE_ROW_COPY_LAST { ax1_lim.min(1) } else { ax1_lim };
-                for ax1 in 0..coded {
-                    let (row, col) = if dir { (ax1, ax2) } else { (ax2, ax1) };
-                    color_map[row * pw + col] = if ax2 == 0 && ax1 == 0 {
-                        read_palette_uniform(symbols, palette.size())? as u8
-                    } else {
-                        let (cctx, order) = palette_color_index_context(color_map, pw, row, col).map_err(|c| idx_err(usize::from(c)))?;
-                        let cidx = work_unit.cdf_mut().tile_cdfs_mut().read_palette_y_color(palette.size(), cctx, symbols).map_err(sym_err)? as usize;
-                        *order.get(cidx).ok_or_else(|| idx_err(cidx))?
-                    };
+                let start = if ax2 == 0 && coded > 0 { color_map[0] = read_palette_uniform(symbols, size)? as u8; 1 } else { 0 };
+                if start < coded {
+                    let r = work_unit.cdf_mut().tile_cdfs_mut().block_rows_mut();
+                    match size {
+                        2 => decode_palette_line(r.palette_size_2_y_color(), symbols, color_map, (pw, dir), (ax2, start, coded)),
+                        3 => decode_palette_line(r.palette_size_3_y_color(), symbols, color_map, (pw, dir), (ax2, start, coded)),
+                        4 => decode_palette_line(r.palette_size_4_y_color(), symbols, color_map, (pw, dir), (ax2, start, coded)),
+                        5 => decode_palette_line(r.palette_size_5_y_color(), symbols, color_map, (pw, dir), (ax2, start, coded)),
+                        6 => decode_palette_line(r.palette_size_6_y_color(), symbols, color_map, (pw, dir), (ax2, start, coded)),
+                        7 => decode_palette_line(r.palette_size_7_y_color(), symbols, color_map, (pw, dir), (ax2, start, coded)),
+                        8 => decode_palette_line(r.palette_size_8_y_color(), symbols, color_map, (pw, dir), (ax2, start, coded)),
+                        _ => return Err(GeneralIntraResidualError::PaletteColorIndex { color_index: 0, palette_size: size }),
+                    }
                 }
                 if coded < ax1_lim {
                     if dir { let first = color_map[ax2]; for at in (ax2..).step_by(pw).take(rows).skip(1) { color_map[at] = first; } }
@@ -115,6 +118,36 @@ pal_fns! {
     fn read_palette_literal(symbols: &mut SymbolDecoder<'_>, bits: u32, reason: &'static str) -> core::result::Result<u32, GeneralIntraResidualError> => {
         symbols.read_literal(bits).map_err(|source| GeneralIntraResidualError::PaletteLiteral { reason, source })
     };
+}
+
+fn decode_palette_line<const L: usize>(
+    color_rows: &mut [[u16; L]; 5],
+    symbols: &mut SymbolDecoder<'_>,
+    color_map: &mut [u8],
+    (pw, dir): (usize, bool),
+    (ax2, start, coded): (usize, usize, usize),
+) {
+    let (origin, step) = if dir { (ax2, pw) } else { (ax2 * pw, 1) };
+    let edge_off = if dir == (ax2 == 0) { pw } else { 1 };
+    let mut at = origin + start * step;
+    let edge_count = if ax2 == 0 {
+        coded - start
+    } else {
+        usize::from(start == 0)
+    };
+    for _ in 0..edge_count {
+        let p = usize::from(color_map[at - edge_off] & 7);
+        color_map[at] =
+            COLOR_CONTEXTS[p][p][p].1[symbols.read_trusted(&mut color_rows[0]) as usize & 7];
+        at += step;
+    }
+    for _ in (start + edge_count)..coded {
+        let (cctx, order) = &COLOR_CONTEXTS[usize::from(color_map[at - 1] & 7)]
+            [usize::from(color_map[at - pw] & 7)][usize::from(color_map[at - pw - 1] & 7)];
+        color_map[at] =
+            order[symbols.read_trusted(&mut color_rows[usize::from(*cctx)]) as usize & 7];
+        at += step;
+    }
 }
 
 static COLOR_CONTEXTS: [[[(u8, ColorOrder); PALETTE_MAX_SIZE]; PALETTE_MAX_SIZE];

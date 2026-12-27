@@ -123,10 +123,7 @@ impl PartitionSymbols for SymbolDecoder<'_> {
     }
     #[inline]
     fn bit(&mut self) -> Result<bool, Self::Error> {
-        Ok(self
-            .read_literal(1)
-            .map_err(PartitionDecisionError::Literal)?
-            != 0)
+        Ok(self.read_bool_trusted())
     }
 }
 
