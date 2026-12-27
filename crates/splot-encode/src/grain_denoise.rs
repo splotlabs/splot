@@ -129,6 +129,7 @@ impl Dct16Tables {
 #[cold]
 #[inline(never)]
 pub(crate) fn denoise_frame(
+    backend: Option<splot_core::simd::SimdBackend>,
     frame: &SourceFrame,
     level: NonZeroU8,
     cancel: &CancelToken,
@@ -136,16 +137,14 @@ pub(crate) fn denoise_frame(
     let bit_depth = frame.bit_depth();
     let unit = f64::from(1u32 << (bit_depth.bits() - 8));
     let sigma = SIGMA_PER_LEVEL * f64::from(level.get()) * unit;
-    let target_var = sigma * sigma;
-    let max_sample = f32::from(bit_depth.max_sample());
     let sizes = frame.plane_sizes();
-    let limits = (target_var, max_sample);
+    let limits = (sigma * sigma, f32::from(bit_depth.max_sample()));
     let planes = match frame.planes() {
         SourcePlanes::Eight(planes) => {
-            PlaneStorage::Eight(denoise_planes(planes, sizes, limits, cancel)?)
+            PlaneStorage::Eight(denoise_planes(backend, planes, sizes, limits, cancel)?)
         }
         SourcePlanes::Ten(planes) => {
-            PlaneStorage::Ten(denoise_planes(planes, sizes, limits, cancel)?)
+            PlaneStorage::Ten(denoise_planes(backend, planes, sizes, limits, cancel)?)
         }
     };
     Ok(frame.with_planes(sizes, planes))
@@ -153,12 +152,12 @@ pub(crate) fn denoise_frame(
 
 /// [`denoise_plane`] of each of the `planes` of the `sizes`.
 fn denoise_planes<T: ReconSample>(
+    backend: Option<splot_core::simd::SimdBackend>,
     planes: [(&[T], usize); 3],
     sizes: &[PlaneSize],
     limits: (f64, f32),
     cancel: &CancelToken,
 ) -> Result<[Vec<T>; 3]> {
-    let backend = crate::simd_backend();
     #[cfg(target_arch = "x86_64")]
     if let Some(simd) = backend.and_then(splot_core::simd::SimdBackend::avx512_token) {
         return denoise_with(simd, planes, sizes, limits, cancel);
@@ -442,6 +441,12 @@ fn product<S: Simd>(weights: &[f32], rows: &[f32x16<S>; BLOCK_SIZE]) -> f32x16<S
 }
 
 #[cfg(test)]
+pub(super) fn denoised_frame(frame: &SourceFrame, level: u8) -> SourceFrame {
+    let level = NonZeroU8::new(level).unwrap();
+    denoise_frame(crate::simd_backend(), frame, level, &CancelToken::default()).unwrap()
+}
+
+#[cfg(test)]
 mod tests {
     use splot_recon::{BitDepth, PixelFormat};
 
@@ -522,8 +527,7 @@ mod tests {
                 vec![(117u16 + p as u16 * 23) << shift; s.width() * s.height()]
             });
             let frame = SourceFrame::new(&cfg, 0, planes).unwrap();
-            let cancel = CancelToken::default();
-            let denoised = denoise_frame(&frame, NonZeroU8::new(30).unwrap(), &cancel).unwrap();
+            let denoised = denoised_frame(&frame, 30);
             assert_eq!(
                 denoised.planes(),
                 frame.planes(),
@@ -545,7 +549,6 @@ mod tests {
     #[test]
     fn letterbox_zero_bars_do_not_disable_picture_denoising() {
         let cfg = Config::new(128, 96);
-        let cancel = CancelToken::default();
         for bar_level in [0u16, 16u16] {
             let mut y = vec![bar_level; 128 * 96];
             let mut state = 0x51a7_3319u32;
@@ -561,7 +564,7 @@ mod tests {
             let u = vec![128u16; 64 * 48];
             let v = vec![128u16; 64 * 48];
             let frame = SourceFrame::new(&cfg, 0, [y, u, v]).unwrap();
-            let denoised = denoise_frame(&frame, NonZeroU8::new(20).unwrap(), &cancel).unwrap();
+            let denoised = denoised_frame(&frame, 20);
             let active_std = |plane: &[u16]| mean_std(&plane[16 * 128..80 * 128]).1;
             let src_std = active_std(&frame.samples()[0]);
             let dst_std = active_std(&denoised.samples()[0]);
@@ -583,8 +586,9 @@ mod tests {
         .unwrap();
         let cancel = CancelToken::default();
         cancel.cancel();
+        let level = NonZeroU8::new(20).unwrap();
         assert!(matches!(
-            denoise_frame(&frame, NonZeroU8::new(20).unwrap(), &cancel),
+            denoise_frame(crate::simd_backend(), &frame, level, &cancel),
             Err(crate::Error::Cancelled)
         ));
     }
@@ -633,8 +637,7 @@ mod tests {
                     .collect()
             });
             let noisy = SourceFrame::new(&cfg, 0, planes).unwrap();
-            let cancel = CancelToken::default();
-            let denoised = denoise_frame(&noisy, NonZeroU8::new(25).unwrap(), &cancel).unwrap();
+            let denoised = denoised_frame(&noisy, 25);
             for (p, size) in sizes.iter().enumerate() {
                 let src = &noisy.samples()[p];
                 let out = &denoised.samples()[p];

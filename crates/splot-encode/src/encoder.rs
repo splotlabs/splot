@@ -628,7 +628,8 @@ impl Encoder {
         };
         let (frame, original) =
             if let Some(level) = core::num::NonZeroU8::new(self.config.denoise_noise_level) {
-                let denoised = crate::grain::denoise(&frame, level, &self.cancel)?;
+                let denoised =
+                    crate::grain::denoise(self.lookahead.backend, &frame, level, &self.cancel)?;
                 (denoised, Some(frame))
             } else {
                 (frame, None)
