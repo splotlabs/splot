@@ -150,6 +150,13 @@ impl IntraFrameCoder {
         preset: &PresetParams,
         seq_id: u8,
     ) -> Result<EncoderStreamParams> {
+        let sb_size = match preset.max_block_log2 {
+            8.. if config.height >= u32::from(preset.sb256_min_height) => {
+                SuperblockSize::Block256x256
+            }
+            7.. => SuperblockSize::Block128x128,
+            _ => SuperblockSize::Block64x64,
+        };
         let mut params = EncoderStreamParams {
             width: config.width,
             height: config.height,
@@ -162,13 +169,7 @@ impl IntraFrameCoder {
                     chroma: config.chroma,
                 },
             )?,
-            sb_size: match preset.max_block_log2 {
-                8.. if config.height >= u32::from(preset.sb256_min_height) => {
-                    SuperblockSize::Block256x256
-                }
-                7.. => SuperblockSize::Block128x128,
-                _ => SuperblockSize::Block64x64,
-            },
+            sb_size,
             tools: EncoderToolFlags {
                 cdef: true,
                 loop_restoration: true,
@@ -220,9 +221,11 @@ impl IntraFrameCoder {
                 avg_cdf: preset.cdf_carry.then_some(
                     preset.cdf_avg_across_tiles
                         && preset.cdf_update_tile == 0
-                        && config
-                            .tiles
-                            .has_multiple_tiles(preset.auto_tiles, (config.width, config.height)),
+                        && config.tiles.has_multiple_tiles(
+                            preset.auto_tiles,
+                            (config.width, config.height),
+                            sb_size,
+                        ),
                 ),
                 ref_frame_mvs: preset.mv_prediction,
                 refmvbank: preset.mv_prediction,

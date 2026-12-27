@@ -421,15 +421,30 @@ fn sequence_flag_streams_decode_alike_on_any_thread_count() {
             ..base
         },
     ];
-    let single_tile_cfg = config(136, 72, BitDepth::Eight, 6, 150);
-    let single_tile_coder = IntraFrameCoder::with_preset(&single_tile_cfg, &presets[2]).unwrap();
-    assert_eq!(
-        single_tile_coder
-            .sequence
-            .transform_quant_entropy
-            .avg_cdf_type,
-        0
-    );
+    for (w, h, tiles) in [
+        (136, 72, TileLayout::Auto),
+        (
+            64,
+            64,
+            TileLayout::Uniform {
+                cols_log2: 1,
+                rows_log2: 0,
+            },
+        ),
+        (
+            64,
+            64,
+            TileLayout::Explicit {
+                widths: vec![1],
+                heights: Vec::new(),
+            },
+        ),
+    ] {
+        let mut cfg = config(w, h, BitDepth::Eight, 6, 150);
+        cfg.tiles = tiles;
+        let coder = IntraFrameCoder::with_preset(&cfg, &presets[2]).unwrap();
+        assert_eq!(coder.sequence.transform_quant_entropy.avg_cdf_type, 0);
+    }
     for preset in presets {
         let preset: &'static PresetParams = Box::leak(Box::new(preset));
         let stream = |threads: usize| {

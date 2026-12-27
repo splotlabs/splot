@@ -276,11 +276,32 @@ impl TileLayout {
         }
     }
 
-    /// Whether this layout produces more than one tile for a `width`x`height` frame.
-    pub(crate) fn has_multiple_tiles(&self, auto_tiles: bool, size: (u32, u32)) -> bool {
+    /// Whether this layout resolves to more than one tile on a `width`x`height`
+    /// frame with superblocks of `sb_size`, matching frame tile construction.
+    pub(crate) fn has_multiple_tiles(
+        &self,
+        auto_tiles: bool,
+        (width, height): (u32, u32),
+        sb_size: splot_core::headers::sequence::SuperblockSize,
+    ) -> bool {
+        let sb = 4 * splot_core::tile::num_4x4_blocks_wide(sb_size);
+        let sb_cols = width.next_multiple_of(8).div_ceil(sb);
+        let sb_rows = height.next_multiple_of(8).div_ceil(sb);
         match self {
-            Self::Auto | Self::Uniform { .. } => self.uniform_log2(auto_tiles, size) != (0, 0),
-            Self::Explicit { widths, heights } => !widths.is_empty() || !heights.is_empty(),
+            Self::Auto | Self::Uniform { .. } => {
+                let (cols_log2, rows_log2) = self.uniform_log2(auto_tiles, (width, height));
+                (cols_log2 > 0 && sb_cols > 1) || (rows_log2 > 0 && sb_rows > 1)
+            }
+            Self::Explicit { widths, heights } => {
+                let splits = |sizes: &[u32], sbs: u32| {
+                    let mut start = 0u32;
+                    sizes.iter().any(|&size| {
+                        start = start.saturating_add(size);
+                        start > 0 && start < sbs
+                    })
+                };
+                splits(widths, sb_cols) || splits(heights, sb_rows)
+            }
         }
     }
 }
