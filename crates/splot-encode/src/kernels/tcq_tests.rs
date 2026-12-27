@@ -515,6 +515,74 @@ fn candidates_bracket_the_coefficient() {
 }
 
 #[test]
+fn trellis_prefix_matches_the_quantized_scan() {
+    let backend = crate::test_simd_backend();
+    let mut state = 0x5C17_0983u32;
+    let mut next = || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        state
+    };
+    for log2_width in 2..=5 {
+        for log2_height in 2..=5 {
+            let tx_type = TxType::DctDct;
+            let scan = super::type_scan(1 << log2_width, 1 << log2_height, tx_type).unwrap();
+            let n = scan.len();
+            let weights: Vec<_> = (0..n).map(|_| next() as u8).collect();
+            let mut coeffs = vec![0; n];
+            for qm in [None, Some(&weights[..]), Some(&weights[..n - 1])] {
+                for (ac_q2, dq_denom) in [(321, 2), (1 << 24, 8), (3, 4), (1 << 25, 3)] {
+                    let b = RdoqBlock {
+                        dc_q2: 1024,
+                        ac_q2,
+                        dq_denom,
+                        bit_depth: BitDepth::Ten,
+                        log2_width,
+                        log2_height,
+                        plane: 0,
+                        tx_type,
+                        qm,
+                    };
+                    for count in [0, 1, 2, 3, 4, 5, n / 2, n - 1, n] {
+                        coeffs.fill(0);
+                        for (i, &pos) in scan[..count].iter().enumerate() {
+                            let p = usize::from(pos);
+                            let threshold = b.q2(p).div_ceil(8 * dq_denom) as i32;
+                            coeffs[p] = match i % 5 {
+                                0 => threshold,
+                                1 => -threshold + 1,
+                                2 => i32::MIN,
+                                3 => i32::MAX,
+                                _ => next() as i32,
+                            };
+                        }
+                        let end = scan
+                            .iter()
+                            .rposition(|&p| {
+                                let i = usize::from(p);
+                                u64::from(coeffs[i].unsigned_abs()) * 8 * u64::from(dq_denom)
+                                    >= u64::from(b.q2(i))
+                            })
+                            .map_or(0, |i| i + 1);
+                        let dist = scan[..end]
+                            .iter()
+                            .map(|&p| {
+                                let abs =
+                                    coeffs[usize::from(p)].unsigned_abs().min(super::MAX_COEFF);
+                                u64::from(abs).pow(2)
+                            })
+                            .sum();
+                        assert_eq!(
+                            super::trellis_prefix(backend, &b, &coeffs, scan),
+                            (end, dist)
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn ac_step_matches_candidates_and_all_zero_early_exit() {
     for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
         let bound = 1i32 << (7 + u32::from(bit_depth.bits()));
@@ -532,7 +600,7 @@ fn ac_step_matches_candidates_and_all_zero_early_exit() {
                     qm: None,
                 };
                 let step = super::AcStep::for_block(&b).unwrap();
-                let t = step.thresh as i32;
+                let t = ac_q2.div_ceil(8 * dq_denom) as i32;
                 let mut edges = vec![
                     0,
                     1,
