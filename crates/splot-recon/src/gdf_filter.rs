@@ -165,7 +165,12 @@ impl GdfTileScratch {
             &mut [],
             self,
             external_row,
-            |src, cfg, _, cs| filter_tile(backend, src, cfg, errors, cs),
+            |src, cfg, _, cs| {
+                splot_core::with_simd!(backend, simd => filter_run_with(
+                    simd, TARGET_ROWS, src, cfg,
+                    TileOutput::Errors(errors), cs,
+                ))
+            },
         )
     }
 }
@@ -985,25 +990,30 @@ impl RunParams {
 }
 
 #[inline(never)]
-fn filter_tile<O: RunOutput + ?Sized>(
+fn filter_tile(
     backend: SimdBackend,
     source: &[u16],
     run: (&GdfRunConfig, &RunParams),
-    output: &mut O,
+    output: &mut GdfOut<'_>,
     scratch: &mut ClassScratch,
 ) -> Option<()> {
     splot_core::with_simd!(backend, simd => filter_run_with(
-        simd, TARGET_ROWS, source, run, output, scratch,
+        simd, TARGET_ROWS, source, run, TileOutput::Samples(output), scratch,
     ))
 }
 
+enum TileOutput<'a, 'b> {
+    Samples(&'a mut GdfOut<'b>),
+    Errors(&'a mut [i16]),
+}
+
 #[inline(always)]
-fn filter_run_with<S: Simd, P: RowPairs<S>, O: RunOutput + ?Sized>(
+fn filter_run_with<S: Simd, P: RowPairs<S>>(
     simd: S,
     pairs: P,
     source: &[u16],
     (block, params): (&GdfRunConfig, &RunParams),
-    output: &mut O,
+    mut output: TileOutput<'_, '_>,
     scratch: &mut ClassScratch,
 ) -> Option<()> {
     let run = block.width;
@@ -1060,69 +1070,46 @@ fn filter_run_with<S: Simd, P: RowPairs<S>, O: RunOutput + ?Sized>(
                 (block, &params.sym),
             );
         }
-        // The entire stride product and horizontal extent were checked before tiling.
-        let start = 2 * row_pair * block.base_stride + block.x;
-        let errs = [&top_errors[..error_row], &bottom_errors[..error_row]];
-        output.store_pair(simd, start, (run, full), errs, block)?;
+        let start = (2 * row_pair * block.base_stride).checked_add(block.x)?;
+        match &mut output {
+            TileOutput::Samples(output) => {
+                let errs = [&top_errors[..run], &bottom_errors[..run]];
+                match output {
+                    GdfOut::U8(o) => apply_pair(simd, o, start, (run, full), errs, block)?,
+                    GdfOut::U16(o) => apply_pair(simd, o, start, (run, full), errs, block)?,
+                }
+            }
+            TileOutput::Errors(out) => {
+                store_errors(simd, out, start, block, [top_errors, bottom_errors])?;
+            }
+        }
     }
     Some(())
 }
 
-trait RunOutput {
-    fn store_pair<S: Simd>(
-        &mut self,
-        simd: S,
-        start: usize,
-        size: (usize, usize),
-        errors: [&[i8]; 2],
-        block: &GdfRunConfig,
-    ) -> Option<()>;
-}
-
-impl RunOutput for GdfOut<'_> {
-    #[inline(always)]
-    fn store_pair<S: Simd>(
-        &mut self,
-        simd: S,
-        start: usize,
-        size: (usize, usize),
-        errors: [&[i8]; 2],
-        block: &GdfRunConfig,
-    ) -> Option<()> {
-        let errs = errors.map(|row| &row[..size.0]);
-        match self {
-            Self::U8(o) => apply_pair(simd, o, start, size, errs, block),
-            Self::U16(o) => apply_pair(simd, o, start, size, errs, block),
+#[inline(always)]
+fn store_errors<S: Simd>(
+    simd: S,
+    out: &mut [i16],
+    start: usize,
+    block: &GdfRunConfig,
+    errors: [&[i8]; 2],
+) -> Option<()> {
+    let rows = output_pair(out, start, block.base_stride, block.width)?;
+    for (out, err) in rows.into_iter().zip(errors) {
+        let mut wide = err.as_chunks::<16>().0.iter().map(|bytes| {
+            let (lo, hi) = simd.widen_i8x16(i8x16::load_array_ref(simd, bytes));
+            simd.combine_i16x8(lo, hi)
+        });
+        let (whole, rest) = out.as_chunks_mut::<16>();
+        for (dst, values) in whole.iter_mut().zip(&mut wide) {
+            values.store_array(dst);
+        }
+        if !rest.is_empty() {
+            rest.copy_from_slice(&wide.next()?.to_array()[..rest.len()]); // splot-copy-ok: signed GDF tail
         }
     }
-}
-
-impl RunOutput for [i16] {
-    #[inline(always)]
-    fn store_pair<S: Simd>(
-        &mut self,
-        simd: S,
-        start: usize,
-        _: (usize, usize),
-        errors: [&[i8]; 2],
-        block: &GdfRunConfig,
-    ) -> Option<()> {
-        let rows = output_pair(self, start, block)?;
-        for (out, err) in rows.into_iter().zip(errors) {
-            let mut wide = err.as_chunks::<16>().0.iter().map(|bytes| {
-                let (lo, hi) = simd.widen_i8x16(i8x16::load_array_ref(simd, bytes));
-                simd.combine_i16x8(lo, hi)
-            });
-            let (whole, rest) = out.as_chunks_mut::<16>();
-            for (dst, values) in whole.iter_mut().zip(&mut wide) {
-                values.store_array(dst);
-            }
-            if !rest.is_empty() {
-                rest.copy_from_slice(&wide.next()?.to_array()[..rest.len()]); // splot-copy-ok: signed GDF tail
-            }
-        }
-        Some(())
-    }
+    Some(())
 }
 
 /// Pack both ends of a short row before writing either one. Overlapping lanes must receive the residual only once.
@@ -1153,16 +1140,15 @@ fn add_ends<S: Simd, O: IntraLaneSample, const N: usize>(
     Some(())
 }
 
-#[inline]
-fn output_pair<'a, T>(
-    out: &'a mut [T],
+#[inline(always)]
+fn output_pair<T>(
+    out: &mut [T],
     start: usize,
-    block: &GdfRunConfig,
-) -> Option<[&'a mut [T]; 2]> {
-    let (top, bot) = out
-        .get_mut(start..)?
-        .split_at_mut_checked(block.base_stride)?;
-    Some([top.get_mut(..block.width)?, bot.get_mut(..block.width)?])
+    stride: usize,
+    width: usize,
+) -> Option<[&mut [T]; 2]> {
+    let (top, bot) = out.get_mut(start..)?.split_at_mut_checked(stride)?;
+    Some([top.get_mut(..width)?, bot.get_mut(..width)?])
 }
 
 #[inline]
@@ -1175,7 +1161,7 @@ fn apply_pair<S: Simd, O: IntraLaneSample>(
     block: &GdfRunConfig,
 ) -> Option<()> {
     splot_core::in_scope!(simd, {
-        let mut rows = output_pair(out, start, block)?;
+        let mut rows = output_pair(out, start, block.base_stride, run)?;
         for (row, err) in rows.iter_mut().zip(errs) {
             add_residuals(simd, err, row, block);
         }
