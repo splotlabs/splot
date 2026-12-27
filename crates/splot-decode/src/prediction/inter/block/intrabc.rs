@@ -95,6 +95,11 @@ impl IntrabcReconCommand {
                 let target = chroma.target.rect()?;
                 for plane in [PlaneId::U, PlaneId::V] { mc::intrabc_predict_subpel_plane_into(backend, workspace, plane, target, chroma.scaling, mc_scratch)?; }
             }
+            #[cfg(feature = "block-evidence")]
+            for (plane, target) in [(PlaneId::Y, Some(p.luma_target)), (PlaneId::U, p.chroma.map(|c| c.target)), (PlaneId::V, p.chroma.map(|c| c.target))] {
+                let rect = target.and_then(|t| t.rect().ok());
+                crate::block_evidence::stages::predicted_block(&CurrentFrameSurface::Frame(workspace), plane, rect, self.residual.as_ref().is_some_and(|r| r.has_plane(residual_blocks, plane)));
+            }
             if let Some(residual) = self.residual.as_ref() {
                 let (res_scratch, quantizer) = res_ws.split_mut();
                 quantizer.set_segment(usize::from(self.segment_id));

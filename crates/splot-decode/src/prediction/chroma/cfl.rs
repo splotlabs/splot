@@ -145,7 +145,7 @@ pred_fns! {
                 MhccpPredictor::predict_planes_with(backend, [&u_m, &v_m], linear, centre, block.width, [uf.target(), vf.target()]).then_some(()).ok_or(MHCCP_GEOMETRY)
             })?;
             if predicted.is_some() {
-                for (pid, coeffs, _) in [u, v] { if coeffs.eob != 0 { add_residual_if_nonzero(backend, workspace, residual, coeffs, block.target(pid))?; } }
+                for (pid, coeffs, _) in [u, v] { add_residual_if_nonzero(backend, workspace, residual, coeffs, block.target(pid))?; }
                 return Ok(());
             }
         }
@@ -331,7 +331,7 @@ impl LinearCfl<'_> {
                 cfl_predict_pair(backend, models, self.luma, width, [uf.target(), vf.target()])
             })?;
             if predicted.is_none() { return Ok(false); }
-            for (pid, coeffs, _) in [u, v] { if coeffs.eob != 0 { add_residual_if_nonzero(backend, workspace, residual, coeffs, self.block.target(pid))?; } }
+            for (pid, coeffs, _) in [u, v] { add_residual_if_nonzero(backend, workspace, residual, coeffs, self.block.target(pid))?; }
             Ok(true)
         };
 
@@ -343,7 +343,7 @@ impl LinearCfl<'_> {
                     let (out, stride) = frame.target();
                     cfl_predict_block(backend, model, self.luma, width, out, stride)
                 })?;
-                if predicted.is_some() { return if coeffs.eob != 0 { add_residual_if_nonzero(backend, workspace, residual, coeffs, self.block.target(plane_id)) } else { Ok(()) }; }
+                if predicted.is_some() { return add_residual_if_nonzero(backend, workspace, residual, coeffs, self.block.target(plane_id)); }
             }
             let chroma = PlaneSamples::of(workspace, plane_id)?;
             let model = self.model(plane_id, self.edges.plane_chroma_model(backend, &chroma, self.block, neighbours, self.cfl_params == CflParams::DerivedAlpha)?);

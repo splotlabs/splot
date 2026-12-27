@@ -6,7 +6,7 @@
 mod directional;
 
 #[cfg(feature = "block-evidence")]
-use crate::block_evidence::{DecodeStage, stages};
+use crate::block_evidence::stages;
 use splot_core::simd::SimdBackend;
 use splot_recon as sr;
 use splot_recon::{
@@ -159,17 +159,11 @@ def_fns! {
         Ok(())
     };
 
-    #[cfg(feature = "block-evidence")]
-    #[inline]
-    pub(crate) fn record_pred_evidence[T: ReconSample](target: BlockTarget, eob: u16, samples: &[T], stride: usize) => {
-        if let Some(rect) = stages::block_rect(target.x, target.y, target.size) {
-            stages::transform_samples(DecodeStage::Prediction, target.plane_id, Some(rect), true, |px, py| samples.get(py * stride + px).map(|val| i32::from(val.to_u16())));
-            if eob == 0 { stages::skip_residual(target.plane_id, Some(rect)); }
-        }
-    };
-
+    /// Ends every intra prediction: `ws` holds the predicted block at `tg`.
     #[inline]
     pub(crate) fn add_residual_if_nonzero[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, residual: &mut ResidualWorkspace, block: CoeffBlock<'_>, tg: BlockTarget) -> Res => {
+        #[cfg(feature = "block-evidence")]
+        stages::predicted_block(&sr::CurrentFrameSurface::Frame(ws), tg.plane_id, stages::block_rect(tg.x, tg.y, tg.size), block.eob != 0);
         if block.eob != 0 {
             let (sc, quantizer) = residual.split_mut();
             add_coeff_block_residual_with(be, &mut sr::CurrentFrameSurface::Frame(ws), sc, quantizer, block, &tg)?;
@@ -213,10 +207,7 @@ def_fns! {
     pub(crate) fn predict_intra_in_frame[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, residual: &mut ResidualWorkspace, block: CoeffBlock<'_>, tg: BlockTarget, predict: impl FnOnce(&mut [T], usize) -> Res) -> Res<bool> => {
         let predicted = ws.with_rect_block_rows_mut(tg.plane_id, tg.x, tg.y, tg.size, |rows| {
             let (samples, stride) = rows.prediction_target();
-            let res = predict(samples, stride);
-            #[cfg(feature = "block-evidence")]
-            if res.is_ok() { record_pred_evidence(tg, block.eob, samples, stride); }
-            res
+            predict(samples, stride)
         })?;
         if predicted.is_none() { return Ok(false); }
         add_residual_if_nonzero(be, ws, residual, block, tg)?;
@@ -236,8 +227,6 @@ def_fns! {
         if predict_intra_in_frame(be, ws, &mut scratch.residual, block, tg, &predict)? { Ok(()) } else { predict_intra_staged(be, ws, scratch, block, tg, 0, &|out, st, _| predict(out, st)) };
 
     pub(crate) fn commit_intra_prediction[T: ReconSample](be: SimdBackend, ws: &mut CurrentFrameWorkspace<T>, residual: &mut ResidualWorkspace, block: CoeffBlock<'_>, pred: &[T], tg: BlockTarget) -> Res => {
-        #[cfg(feature = "block-evidence")]
-        record_pred_evidence(tg, block.eob, pred, tg.size.width());
         ws.write_rect_block_with(be, tg.plane_id, tg.x, tg.y, tg.size, pred)?;
         add_residual_if_nonzero(be, ws, residual, block, tg)
     };
@@ -271,11 +260,6 @@ def_fns! {
             if !ibp_dc { observe_dc(frame, tg, av); }
             frame.predict_dc_with(be, tg.size, tg.bit_depth, [av.left, av.above], ibp_dc)
         })?.is_some() {
-            #[cfg(feature = "block-evidence")]
-            if let Some(rect) = stages::block_rect(tg.x, tg.y, tg.size) {
-                stages::surface_prediction(&sr::CurrentFrameSurface::Frame(ws), tg.plane_id, rect);
-                if block.eob == 0 { stages::skip_residual(tg.plane_id, Some(rect)); }
-            }
             return add_residual_if_nonzero(be, ws, &mut scratch.residual, block, tg);
         }
         reconstruct_dc_block_fallback(be, ws, scratch, block, tg, ibp_dc, av)
