@@ -159,11 +159,28 @@ impl SourceFrame {
     /// exceeds the bit depth, or a configuration error from
     /// [`Config::plane_sizes`].
     pub fn new(config: &Config, pts: u64, planes: [Vec<u16>; 3]) -> Result<Self> {
+        Self::new_with_backend(Self::input_backend(), config, pts, planes)
+    }
+
+    pub(crate) fn input_backend() -> Option<splot_core::simd::SimdBackend> {
+        if crate::kernels::STATIC_BASELINE {
+            None
+        } else {
+            crate::simd_backend()
+        }
+    }
+
+    pub(crate) fn new_with_backend(
+        backend: Option<splot_core::simd::SimdBackend>,
+        config: &Config,
+        pts: u64,
+        planes: [Vec<u16>; 3],
+    ) -> Result<Self> {
         let (sizes, plane_count) = config.with_plane_sizes(pack_plane_sizes)?;
         let active = &sizes[..usize::from(plane_count)];
         let max = config.bit_depth.max_sample();
         let mut narrow = [const { Vec::new() }; 3];
-        crate::kernels::encode_simd!(simd => {
+        crate::kernels::encode_simd!(backend, simd => {
             for (plane, samples) in planes.iter().enumerate() {
                 let expected = active
                     .get(plane)
