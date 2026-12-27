@@ -1063,7 +1063,8 @@ impl IntraFrameCoder {
         let want_bv = core.allow_intrabc == Some(true)
             || (inter_ibc
                 && (fast_md_level < 2 || (context.frame != FrameKind::Leaf && qindex < 160)));
-        let bv_search = want_bv.then(|| BvSearch::of_source(&padded, sb));
+        let bv_search =
+            want_bv.then(|| BvSearch::with_backend(state.references.backend, &padded, sb));
         let (padded, motion, bv_search) = (&padded, motion.as_ref(), bv_search.as_ref());
         let (bit_depth, preset) = (self.bit_depth, &self.preset);
         let sb_cols = mi_cols.div_ceil(sb / 4);
