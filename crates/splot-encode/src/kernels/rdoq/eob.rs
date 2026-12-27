@@ -127,3 +127,91 @@ fn last_rank<S: Simd>(simd: S, levels: &[i32], ranks: &[u16], mut left: Option<u
     }
     high.reduce_max() as usize
 }
+
+#[expect(clippy::inline_always, reason = "use the caller's SIMD scope")]
+#[inline(always)]
+fn clear_group<S: Simd>(
+    simd: S,
+    ranks: &[u16],
+    first: u16,
+    levels: &mut [i32],
+    dequant: &mut [i32],
+) {
+    let rank = u16x16::from_slice(simd, ranks).cast_signed();
+    let (lo, hi) = rank.simd_lt(first as i16).to_vector().widen();
+    let mask = lo.combine(hi);
+    (i32x16::from_slice(simd, levels) & mask).store_slice(levels);
+    (i32x16::from_slice(simd, dequant) & mask).store_slice(dequant);
+}
+
+/// Keep the one-pack case in the baseline scope. On a square block
+/// the row and column scans are their own inverses.
+#[expect(clippy::inline_always, reason = "avoid a call on the 4×4 cutoff path")]
+#[inline(always)]
+pub(super) fn clear(
+    backend: SimdBackend,
+    block: &RdoqBlock<'_>,
+    scan: &[u16],
+    discard: core::ops::Range<usize>,
+    levels: &mut [i32],
+    dequant: &mut [i32],
+) -> Result<(), KernelError> {
+    if levels.len() == 16 && dequant.len() == 16 {
+        if discard.start == 0 {
+            levels[..16].fill(0);
+            dequant[..16].fill(0);
+        } else {
+            let ranks = if tx_class(block.tx_type as usize) == TransformClass::TwoD {
+                &RANKS[..16]
+            } else {
+                scan
+            };
+            crate::kernels::encode_simd!(None, simd =>
+                clear_group(simd, ranks, discard.start as u16, levels, dequant)
+            );
+        }
+    } else if discard.start == 0 {
+        levels.fill(0);
+        dequant.fill(0);
+    } else {
+        return clear_tail(backend, block, scan, discard, levels, dequant);
+    }
+    Ok(())
+}
+
+/// Quantization left both buffers zero beyond the original EOB, and the
+/// reverse walk never visits that suffix. Each 16-coefficient raster group
+/// is a rectangle, so the first and last ranks bound all ranks in it.
+#[inline(never)]
+fn clear_tail(
+    backend: SimdBackend,
+    block: &RdoqBlock<'_>,
+    scan: &[u16],
+    discard: core::ops::Range<usize>,
+    levels: &mut [i32],
+    dequant: &mut [i32],
+) -> Result<(), KernelError> {
+    if tx_class(block.tx_type as usize) == TransformClass::Vertical {
+        levels[discard.clone()].fill(0);
+        dequant[discard].fill(0);
+    } else if discard.len() == 1 {
+        let pos = usize::from(scan[discard.start]);
+        (levels[pos], dequant[pos]) = (0, 0);
+    } else {
+        let size = (1 << block.log2_width, 1 << block.log2_height);
+        let ranks = positions(size, block.tx_type, scan).map_err(|_| shape_error(block))?;
+        let (first, end) = (discard.start as u16, discard.end as u16);
+        let chunks = ranks.as_chunks::<16>().0;
+        let l = levels.as_chunks_mut::<16>().0;
+        let d = dequant.as_chunks_mut::<16>().0;
+        crate::kernels::encode_simd!(Some(backend), simd => {
+            for ((ranks, levels), dequant) in chunks.iter().zip(l).zip(d) {
+                if ranks[15] < first || ranks[0] >= end {
+                    continue;
+                }
+                clear_group(simd, ranks, first, levels, dequant);
+            }
+        });
+    }
+    Ok(())
+}
