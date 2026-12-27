@@ -322,6 +322,7 @@ impl IntraTileSyntax {
             && self.coeff == *from.coeff
             && self.mi_sizes == *from.mi_sizes
             && self.intra_facts == *from.intra_facts
+            && self.recon.block_decoded == *from.block_decoded
             && self.coded_samples(&self.samples, (&rows, &cols), 0)?
                 == self.coded_samples(from.samples, (&rows, &cols), 0)?
             && inter

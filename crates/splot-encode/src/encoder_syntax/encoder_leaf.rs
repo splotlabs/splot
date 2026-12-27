@@ -91,11 +91,15 @@ pub(crate) struct InterSearchState<'a> {
 
 #[cfg(debug_assertions)]
 impl InterSearchState<'_> {
-    /// Whether the banks are equal and the grids of both states name the same leaves.
+    /// Whether both states name the same leaves and have equal banks and TIP records.
     pub(crate) fn same(&self, other: &Self) -> bool {
+        let (grid, others) = (self.grid.planes(), other.grid.planes());
         self.warp_bank == other.warp_bank
             && self.ref_mv_bank == other.ref_mv_bank
-            && self.grid.planes().cells == other.grid.planes().cells
+            && self.tip_records == other.tip_records
+            && grid.cells == others.cells
+            && grid.leaves.len() == others.leaves.len()
+            && grid.models == others.models
     }
 }
 
