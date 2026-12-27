@@ -67,62 +67,34 @@ fn wide_secondary_sums_match_the_8_lane_sums() {
     for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
         let wide_input = bit_depth == BitDepth::Ten;
         for transpose in [false, true] {
-            for w in [8usize, 16, 32] {
+            let check = |w, h, n, kernel, seed: usize| {
+                for sec_tx_type in 1..STX_TYPES {
+                    let params = SecondaryInverseTransform {
+                        w,
+                        h,
+                        n,
+                        kernel,
+                        sec_tx_type,
+                        primary_scan_class: TransformClass::TwoD,
+                        transpose,
+                        bit_depth,
+                    };
+                    let c = coefs(n, wide_input, (kernel * seed + sec_tx_type) as u32);
+                    let mut got = vec![0i32; w * h];
+                    let mut exp = vec![0i32; w * h];
+                    reference::inverse(&params, &c[..n], &mut exp);
+                    transform_into_with(be, &c, &params, w, &mut got, 0);
+                    assert_eq!(got, exp, "{params:?}");
+                }
+            };
+            for w in [8, 16, 32] {
                 for kernel in 0..IST_SET_SIZE_8X8 {
-                    for sec_tx_type in 1..STX_TYPES {
-                        let params = SecondaryInverseTransform {
-                            w,
-                            h: 8,
-                            n: IST_8X8_HEIGHT,
-                            kernel,
-                            sec_tx_type,
-                            primary_scan_class: TransformClass::TwoD,
-                            transpose,
-                            bit_depth,
-                        };
-                        let c = coefs(
-                            IST_8X8_HEIGHT,
-                            wide_input,
-                            (kernel * 7 + sec_tx_type) as u32,
-                        );
-                        let mut got = vec![0i32; w * 8];
-                        let mut exp = vec![0i32; w * 8];
-                        transform_into_with(be, &c, &params, w, &mut got, 0);
-                        reference::inverse(&params, &c, &mut exp);
-                        assert_eq!(
-                            got, exp,
-                            "ist_8x8_v4 {bit_depth:?} w={w} k={kernel} s={sec_tx_type} tr={transpose}"
-                        );
-                    }
+                    check(w, 8, IST_8X8_HEIGHT, kernel, 7);
                 }
             }
-            for (w, h) in [(4usize, 4usize), (8, 4), (4, 8), (16, 4), (32, 4)] {
+            for (w, h) in [(4, 4), (8, 4), (4, 8), (16, 4), (32, 4)] {
                 for kernel in [0, 6, 13] {
-                    for sec_tx_type in 1..STX_TYPES {
-                        let params = SecondaryInverseTransform {
-                            w,
-                            h,
-                            n: IST_4X4_HEIGHT,
-                            kernel,
-                            sec_tx_type,
-                            primary_scan_class: TransformClass::TwoD,
-                            transpose,
-                            bit_depth,
-                        };
-                        let c = coefs(
-                            IST_4X4_HEIGHT,
-                            wide_input,
-                            (kernel * 5 + sec_tx_type) as u32,
-                        );
-                        let mut got = vec![0i32; w * h];
-                        let mut exp = vec![0i32; w * h];
-                        transform_into_with(be, &c, &params, w, &mut got, 0);
-                        reference::inverse(&params, &c[..IST_4X4_HEIGHT], &mut exp);
-                        assert_eq!(
-                            got, exp,
-                            "ist_4x4_v4 {bit_depth:?} {w}x{h} k={kernel} s={sec_tx_type} tr={transpose}"
-                        );
-                    }
+                    check(w, h, IST_4X4_HEIGHT, kernel, 5);
                 }
             }
         }
