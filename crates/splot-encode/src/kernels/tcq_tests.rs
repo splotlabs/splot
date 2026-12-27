@@ -463,7 +463,10 @@ fn trellis_is_optimal_on_small_blocks() {
         );
         let found = path_cost(&mut rates, &b, &coeffs, &levels, lambda);
         let without_rate = path_cost(&mut rates, &b, &coeffs, &levels, 0);
-        assert_eq!(rate, Some(Bits((found - without_rate) / lambda)));
+        assert_eq!(
+            rate,
+            (end > 0).then(|| Bits((found - without_rate) / lambda))
+        );
         let best = brute_force(&mut rates, &b, &coeffs, end, lambda);
         assert_eq!(found, best, "case {case}: {coeffs:?} {levels:?}");
     }

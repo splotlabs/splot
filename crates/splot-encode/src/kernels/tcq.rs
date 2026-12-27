@@ -291,8 +291,9 @@ pub(crate) struct TcqScratch {
 }
 
 /// TCQ-quantizes `coeffs` (adjusted, row-major) into the coded `levels` of a
-/// luma block of class 2D, whose `dq_denom` is the TCQ `dqDenom`; returns `eob` and,
-/// unless `lambda_q8` is 0, the rate of `eob` and the levels.
+/// luma block of class 2D, whose `dq_denom` is the TCQ `dqDenom`; returns `eob` and
+/// the rate of `eob` and the levels, `None` when `lambda_q8` is 0 or no
+/// coefficient can have a level.
 ///
 /// # Errors
 /// Returns [`KernelError::InvalidTransformShape`] for an adjusted side outside
@@ -342,10 +343,8 @@ pub(crate) fn tcq(
             .rposition(|&pos| reaches_half_step(block, usize::from(pos), coeffs[usize::from(pos)]))
             .map_or(0, |last| last + 1)
     };
-    let zero_rate = rates.eob(block, 0);
-    let zero = (0, Some(Bits(u64::from(zero_rate))));
     if end == 0 {
-        return Ok(zero);
+        return Ok((0, None));
     }
     let lambda = lambda_q8.min(MAX_LAMBDA) as u32;
     let scan = &scan[..end];
@@ -355,6 +354,8 @@ pub(crate) fn tcq(
         .map(|&pos| coeffs[usize::from(pos)].unsigned_abs().min(MAX_COEFF))
         .map(|abs| u64::from(abs).pow(2))
         .sum();
+    let zero_rate = rates.eob(block, 0);
+    let zero = (0, Some(Bits(u64::from(zero_rate))));
     let zero_cost = weigh(zero_rate);
     let mut min_eob = rates.eob(block, 1);
     if end >= 2 {
