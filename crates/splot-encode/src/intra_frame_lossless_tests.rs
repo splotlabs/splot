@@ -486,7 +486,7 @@ fn avm_decodes_lossless_screen_row_to_the_source() {
 #[ignore = "needs SPLOT_AVM_DECODER"]
 fn avm_decodes_lossless_fsc_chroma_to_the_source() {
     let avmdec = required_avm_decoder();
-    let overrides: &[(&str, &str)] = &[("lossless_fsc", "2"), ("sdp", "0")];
+    let overrides = FSC_CHROMA_OVERRIDES;
     for case in [CASES[0], CASES[1], CASES[3]] {
         let name = format!("{case:?} {overrides:?}");
         let (forced_units, forced_source, forced_trace) = {
