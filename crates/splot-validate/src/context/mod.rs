@@ -140,6 +140,7 @@ pub(crate) struct ValidatorContext {
     ci_first_celu: [Option<FirstCeluCi>; 32],
     ci_in_tu: [[Option<ByteOffset>; 8]; 32],
     ci_in_tu_x: XLayerSet,
+    switch_risk: [splot_core::headers::sequence::SwitchRiskWindow; 32],
 }
 
 impl ValidatorContext {

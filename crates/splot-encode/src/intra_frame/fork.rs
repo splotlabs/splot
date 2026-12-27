@@ -53,7 +53,7 @@ impl IntraFrameCoder {
         coder.progress = self.progress.clone();
         self.past.frames = key.frame_index;
         coder.past = self.past.clone();
-        self.past.plan(key);
+        self.past.plan(&self.sequence.general, key);
         Ok(coder)
     }
 

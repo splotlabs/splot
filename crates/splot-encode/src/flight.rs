@@ -388,7 +388,7 @@ impl Encoder {
         planned
             .frames
             .iter()
-            .for_each(|frame| past.plan(&frame.plan));
+            .for_each(|frame| past.plan(&coder.sequence.general, &frame.plan));
         flight.past = Some(past);
         flight.steps.extend(&planned.steps);
         let mut line = flight.shared.line();

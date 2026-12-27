@@ -652,11 +652,25 @@ fn avm_decodes_restricted_switch_streams_of_natural_content() {
                     inter.opfl_refine_type.is_some_and(|refine| refine > 0)
                         && inter.order_hints[..count].contains(&RESTRICTED_ORDER_HINT)
                 })
-                && core.inter_tail.as_ref().is_some_and(|tail| tail.allow_bawp)
+                && core
+                    .inter_tail
+                    .as_ref()
+                    .is_some_and(|tail| !tail.allow_bawp)
         });
         assert!(
             post_switch_exercises,
-            "{chroma:?} {bit_depth:?} sf={switch_frames}: no post-switch frame exercised BAWP + OPFL + restricted slot"
+            "{chroma:?} {bit_depth:?} sf={switch_frames}: no post-switch frame exercised OPFL + restricted slot with allow_bawp = 0"
+        );
+        assert!(
+            frames[first_switch + 1..]
+                .iter()
+                .filter(|(plan, ..)| !plan.is_intra() && plan.switch.is_none())
+                .all(|(_, core, ..)| {
+                    core.inter_tail
+                        .as_ref()
+                        .is_some_and(|tail| !tail.allow_bawp)
+                }),
+            "{chroma:?} {bit_depth:?} sf={switch_frames}: post-switch inter frame kept allow_bawp = 1"
         );
         let name = format!(
             "restricted-natural-{}-{}-sf{switch_frames}",
@@ -671,4 +685,75 @@ fn avm_decodes_restricted_switch_streams_of_natural_content() {
         let avm = avm_decode(&avmdec, &units, (cfg.width, cfg.height), bit_depth, &name);
         assert!(avm == expected, "{name}: AVM output differs");
     }
+}
+
+/// VCWG-G144: dependent inter frames after a restricted `OBU_SWITCH` code
+/// `allow_bawp = 0` (and `allow_intrabc = 0` when `enable_refmvbank = 1`)
+/// whenever optical flow or MV refinement is enabled, re-enable after a new
+/// closed-loop key frame, and keep `allow_bawp = 1` when both refinement tools
+/// are off.
+#[test]
+fn restricted_switch_enforces_vcwg_g144_bawp_and_intrabc() {
+    let run = |extra: &[(&str, &str)]| {
+        let mut cfg = config(24, 16, BitDepth::Eight, 6, 150);
+        cfg.keyint = core::num::NonZeroU32::new(12).unwrap();
+        cfg.preset_overrides = [
+            ("mini_gop_size", "4"),
+            ("switch_frames", "2"),
+            ("switch_type", "2"),
+            ("bawp", "true"),
+            ("mv_prediction", "true"),
+            ("intrabc_local", "true"),
+            ("intrabc_inter", "true"),
+        ]
+        .into_iter()
+        .chain(extra.iter().copied())
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        planned_stream(&cfg, 17, panning_frame)
+    };
+    let (units, expected, frames) = run(&[("opfl", "true"), ("refinemv", "true")]);
+    assert_same_samples(&decode(&units.concat()), &expected, "vcwg-g144");
+    let sw = frames
+        .iter()
+        .position(|(p, ..)| p.switch == Some(SwitchKind::Restricted))
+        .unwrap();
+    let next_clk = frames[sw + 1..]
+        .iter()
+        .position(|(p, ..)| p.frame_type == FrameType::Key && !p.open_loop)
+        .map(|i| sw + 1 + i)
+        .unwrap();
+    let post_switch: Vec<_> = frames[sw + 1..next_clk]
+        .iter()
+        .filter(|(p, ..)| !p.is_intra() && p.switch.is_none())
+        .collect();
+    assert!(!post_switch.is_empty());
+    assert!(post_switch.iter().all(|(_, c, ..)| {
+        c.inter_tail.as_ref().is_some_and(|t| !t.allow_bawp)
+            && c.inter
+                .as_ref()
+                .is_some_and(|i| i.allow_intrabc != Some(true))
+    }));
+    let after_clk: Vec<_> = frames[next_clk + 1..]
+        .iter()
+        .filter(|(p, ..)| !p.is_intra() && p.switch.is_none())
+        .collect();
+    assert!(after_clk.iter().any(|(_, c, ..)| {
+        c.inter_tail.as_ref().is_some_and(|t| t.allow_bawp)
+            && c.inter
+                .as_ref()
+                .is_some_and(|i| i.allow_intrabc == Some(true))
+    }));
+    let (_, _, no_refine) = run(&[
+        ("opfl", "false"),
+        ("refinemv", "false"),
+        ("tip_refinemv", "false"),
+    ]);
+    let sw2 = no_refine
+        .iter()
+        .position(|(p, ..)| p.switch == Some(SwitchKind::Restricted))
+        .unwrap();
+    assert!(no_refine[sw2 + 1..].iter().any(|(p, c, ..)| {
+        !p.is_intra() && p.switch.is_none() && c.inter_tail.as_ref().is_some_and(|t| t.allow_bawp)
+    }));
 }

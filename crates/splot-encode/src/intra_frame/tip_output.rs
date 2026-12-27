@@ -111,6 +111,7 @@ impl IntraFrameCoder {
                     recon,
                     frame_type: plan.frame_type,
                     display_index: plan.display_index,
+                    opens_temporal_unit: plan.opens_temporal_unit,
                     reference: None,
                     settled: None,
                     tip_output: Some(core),

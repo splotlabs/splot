@@ -109,6 +109,8 @@ pub(crate) struct CodedFrame {
     pub(crate) frame_type: FrameType,
     /// The display index of the frame's plan.
     pub(crate) display_index: u64,
+    /// Whether this frame is the first VCL OBU of its temporal unit.
+    pub(crate) opens_temporal_unit: bool,
     /// What [`FrameCoder::commit`] stores.
     pub(crate) reference: Option<CodedReference>,
     /// What the slots keep of `reference`, which it took, when another frame of

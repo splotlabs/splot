@@ -129,6 +129,19 @@ impl GopFrame {
         matches!(self.frame_type, FrameType::Key) || self.intra_only
     }
 
+    /// The coded OBU type of this frame plan.
+    pub(crate) const fn obu_type(&self) -> splot_core::types::ObuType {
+        use splot_core::types::ObuType;
+        match (self.frame_type, self.open_loop, self.switch, self.leading) {
+            (FrameType::Key, true, _, _) => ObuType::OpenLoopKey,
+            (FrameType::Key, false, _, _) => ObuType::ClosedLoopKey,
+            (_, _, Some(SwitchKind::Ras), _) => ObuType::RasFrame,
+            (_, _, Some(SwitchKind::Switch | SwitchKind::Restricted), _) => ObuType::Switch,
+            (_, _, None, true) => ObuType::LeadingTileGroup,
+            (_, _, None, false) => ObuType::RegularTileGroup,
+        }
+    }
+
     /// Whether it is the first frame of its scene in display order.
     pub(crate) fn starts_scene(&self) -> bool {
         self.display_index == self.scene.start

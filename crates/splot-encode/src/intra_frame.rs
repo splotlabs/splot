@@ -466,6 +466,17 @@ impl FrameCoder for IntraFrameCoder {
         let index = self.past.frames;
         self.past.frames += 1;
         if let Some(core) = frame.tip_output.take() {
+            self.past.switch_risk.observe(
+                self.sequence.general.mlayer_dependency_map,
+                &self.sequence.general.tlayer_dependency_map,
+                core.obu_type,
+                (
+                    splot_core::types::EmbeddedLayerId::BASE,
+                    splot_core::types::TemporalLayerId::BASE,
+                ),
+                frame.opens_temporal_unit,
+                false,
+            );
             return self
                 .state
                 .references
@@ -473,9 +484,25 @@ impl FrameCoder for IntraFrameCoder {
                 .map_err(coding("TIP output update"));
         }
         if let Some(inactive) = frame.bru_inactive.take() {
+            self.past.switch_risk.observe(
+                self.sequence.general.mlayer_dependency_map,
+                &self.sequence.general.tlayer_dependency_map,
+                inactive.0.obu_type,
+                inactive.1,
+                frame.opens_temporal_unit,
+                false,
+            );
             return bru::commit_bru_inactive(self, inactive, frame.recon.share());
         }
-        let core = self.state.store(frame)?;
+        let (core, layers) = self.state.store(frame)?;
+        self.past.switch_risk.observe(
+            self.sequence.general.mlayer_dependency_map,
+            &self.sequence.general.tlayer_dependency_map,
+            core.obu_type,
+            layers,
+            frame.opens_temporal_unit,
+            core.restricted_prediction_switch == Some(true),
+        );
         let refreshed = core.refresh_frame_flags.unwrap_or(u32::MAX);
         if let Some(bru_source) = frame.bru_source.take().filter(|_| refreshed & 1 == 1) {
             self.slot0_source = Some(bru_source);
@@ -581,6 +608,14 @@ impl FrameCoder for IntraFrameCoder {
             .references
             .show_existing(slot, order_hint.is_none(), obu_type)
             .map_err(coding("show-existing frame"))?;
+        self.past.switch_risk.observe(
+            self.sequence.general.mlayer_dependency_map,
+            &self.sequence.general.tlayer_dependency_map,
+            obu_type,
+            (splot_core::types::EmbeddedLayerId::BASE, tlayer),
+            flags.opens_temporal_unit,
+            false,
+        );
         Ok(unit)
     }
 
@@ -813,8 +848,22 @@ impl IntraFrameCoder {
         }
         let single = self.params.tools.single_picture;
         tools.0.allow_tcq = self.preset.tcq.at(context) && !single;
+        let mut risk = self.past.switch_risk;
+        risk.observe(
+            self.sequence.general.mlayer_dependency_map,
+            &self.sequence.general.tlayer_dependency_map,
+            plan.obu_type(),
+            (plan.mlayer, plan.tlayer),
+            plan.opens_temporal_unit,
+            plan.switch == Some(gop::SwitchKind::Restricted),
+        );
+        let switch_restricts = !plan.is_intra()
+            && plan.switch.is_none()
+            && (self.sequence.inter.enable_opfl_refine != 0 || self.sequence.inter.enable_refinemv)
+            && risk.is_active(plan.mlayer, plan.tlayer);
         if !plan.is_intra() {
-            tools.0.allow_intrabc = self.preset.intrabc_inter;
+            tools.0.allow_intrabc = self.preset.intrabc_inter
+                && !(switch_restricts && self.sequence.inter.enable_refmvbank);
         }
         let ids = (1u32 << self.preset.long_term_id_bits) - 1;
         if plan.frame_type == FrameType::Key && ids > 0 && !single {
@@ -823,7 +872,8 @@ impl IntraFrameCoder {
         tools.0.disable_cdf_update = self.preset.disable_cdf_update;
         tools.0.disable_cross_frame_cdf_init = self.preset.primary_default_cdfs;
         tools.0.choose_primary_ref_frame = self.preset.primary_ref_choose;
-        tools.0.allow_bawp = !self.window.steady_frames.contains(&plan.display_index);
+        tools.0.allow_bawp =
+            !self.window.steady_frames.contains(&plan.display_index) && !switch_restricts;
         let user_qm = self.user_qm.as_deref();
         let frame_qm = user_qm::frame_qm_level(user_qm, &self.preset, qindex, self.bit_depth);
         tools.0.qm_level = frame_qm;
@@ -1328,6 +1378,7 @@ impl IntraFrameCoder {
             recon,
             frame_type: plan.frame_type,
             display_index: plan.display_index,
+            opens_temporal_unit: plan.opens_temporal_unit,
             settled: None,
             reference: Some(reference),
             tip_output: None,

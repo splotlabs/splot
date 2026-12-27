@@ -168,3 +168,106 @@ fn closure_and_layer_replacement() -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
+
+#[test]
+fn switch_risk_window_and_vcwg_g144_diagnostics() {
+    use super::{ValidationOptions, ValidatorContext, check_switch_risk};
+    use splot_core::{
+        annexb::parse_annex_b_obus,
+        headers::sequence::{SequenceHeaderId, SwitchRiskWindow},
+        types::{ExtendedLayerId, ObuType},
+    };
+    let mmap = MLayerDependencyMap::default_for(EmbeddedLayerId::from_bits(1));
+    let tmap = TLayerDependencyMap::default_for(
+        TemporalLayerId::from_bits(2),
+        EmbeddedLayerId::from_bits(1),
+    );
+    let (m0, m1) = (EmbeddedLayerId::from_bits(0), EmbeddedLayerId::from_bits(1));
+    let (t0, t1, t2) = (
+        TemporalLayerId::from_bits(0),
+        TemporalLayerId::from_bits(1),
+        TemporalLayerId::from_bits(2),
+    );
+    assert!(tmap.transitively_depends_on(m0, t2, t0));
+    assert!(!tmap.transitively_depends_on(m0, t0, t2));
+    let mut win = SwitchRiskWindow::default();
+    win.observe(mmap, &tmap, ObuType::Switch, (m0, t0), true, false);
+    assert!(!win.is_active(m0, t0));
+    win.observe(mmap, &tmap, ObuType::Switch, (m0, t0), true, true);
+    assert!(win.is_active(m0, t0) && win.is_active(m1, t2));
+    win.observe(mmap, &tmap, ObuType::OpenLoopKey, (m0, t0), true, false);
+    win.observe(
+        mmap,
+        &tmap,
+        ObuType::LeadingTileGroup,
+        (m0, t1),
+        true,
+        false,
+    );
+    assert!(win.is_active(m0, t1));
+    win.observe(mmap, &tmap, ObuType::RegularSef, (m0, t0), true, false);
+    assert!(!win.is_active(m0, t0));
+    win.observe(mmap, &tmap, ObuType::Switch, (m0, t0), true, true);
+    win.observe(mmap, &tmap, ObuType::RasFrame, (m0, t0), true, false);
+    assert!(!win.is_active(m0, t0));
+
+    let obus = parse_annex_b_obus(include_bytes!(
+        "../../../../../tests/conformance/vectors/valid/syn-xlayer-independent-reset-8bit.obu"
+    ))
+    .unwrap();
+    let (mut ctx, mut report, opts) = (
+        ValidatorContext::default(),
+        ValidationReport::new(),
+        ValidationOptions::default(),
+    );
+    for obu in &obus {
+        ctx.observe_obu(obu, &opts, &mut report);
+    }
+    let mut seq = ctx
+        .parser
+        .sequence(
+            ExtendedLayerId::from_bits(3),
+            SequenceHeaderId::try_new(0).unwrap(),
+        )
+        .unwrap()
+        .header
+        .clone();
+    seq.inter.enable_opfl_refine = 1;
+    seq.inter.enable_refinemv = true;
+    seq.inter.enable_refmvbank = true;
+    seq.inter.enable_bawp = true;
+    let run = |seq: &splot_core::headers::sequence::SequenceHeader| {
+        let (mut risk, mut rep) = (SwitchRiskWindow::default(), ValidationReport::new());
+        check_switch_risk(
+            seq,
+            (ObuType::Switch, m0, t0, true),
+            (true, false, false, false),
+            ByteOffset::new(0),
+            &mut risk,
+            &mut rep,
+        );
+        check_switch_risk(
+            seq,
+            (ObuType::RegularTileGroup, m0, t0, true),
+            (false, true, true, true),
+            ByteOffset::new(16),
+            &mut risk,
+            &mut rep,
+        );
+        rep.errors().map(|d| d.rule_id.clone()).collect::<Vec<_>>()
+    };
+    let rules = run(&seq);
+    assert!(
+        rules
+            .iter()
+            .any(|r| r == "frame-header/switch-dependent-bawp-forbidden")
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r == "frame-header/switch-dependent-intrabc-forbidden")
+    );
+    seq.inter.enable_opfl_refine = 0;
+    seq.inter.enable_refinemv = false;
+    assert!(run(&seq).is_empty());
+}

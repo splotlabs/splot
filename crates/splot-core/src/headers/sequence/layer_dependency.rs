@@ -130,6 +130,99 @@ impl TLayerDependencyMap {
             }
         }
     }
+    /// Returns whether `curr` transitively depends on `reference` in `mlayer` (reflexive).
+    #[inline]
+    pub fn transitively_depends_on(
+        &self,
+        mlayer: EmbeddedLayerId,
+        curr: TemporalLayerId,
+        reference: TemporalLayerId,
+    ) -> bool {
+        let (c, r) = (curr.get(), reference.get());
+        if c >= MAX_NUM_TLAYERS as u8 || r >= MAX_NUM_TLAYERS as u8 {
+            return false;
+        }
+        let Some(&plane) = self.0.get(usize::from(mlayer.get())) else {
+            return false;
+        };
+        let mut reach = 1u8 << c;
+        for _ in 0..MAX_NUM_TLAYERS - 1 {
+            let mut next = reach;
+            for u in 0..MAX_NUM_TLAYERS as u8 {
+                if (reach >> u) & 1 != 0 {
+                    next |= ((plane >> (u * MAX_NUM_TLAYERS as u8)) & 0xf) as u8;
+                }
+            }
+            if next == reach {
+                break;
+            }
+            reach = next;
+        }
+        (reach >> r) & 1 != 0
+    }
+}
+
+/// Tracks `(mlayer, tlayer)` pairs inside a restricted `OBU_SWITCH` risk window (VCWG-G144).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SwitchRiskWindow {
+    layers: [u8; MAX_NUM_MLAYERS],
+    olk_encountered: bool,
+}
+
+impl SwitchRiskWindow {
+    /// Updates the window state for one coded frame or show-existing frame OBU.
+    pub fn observe(
+        &mut self,
+        m_map: MLayerDependencyMap,
+        t_map: &TLayerDependencyMap,
+        obu_type: crate::types::ObuType,
+        (mlayer, tlayer): (EmbeddedLayerId, TemporalLayerId),
+        first_vcl_in_tu: bool,
+        restricted_switch: bool,
+    ) {
+        use crate::types::ObuType;
+        let regular_non_olk = matches!(
+            obu_type,
+            ObuType::RegularSef
+                | ObuType::RegularTip
+                | ObuType::Switch
+                | ObuType::RasFrame
+                | ObuType::BridgeFrame
+                | ObuType::RegularTileGroup
+        );
+        let olk_ended = self.olk_encountered && regular_non_olk && first_vcl_in_tu;
+        if matches!(obu_type, ObuType::ClosedLoopKey | ObuType::RasFrame) || olk_ended {
+            self.layers = [0; MAX_NUM_MLAYERS];
+            if obu_type == ObuType::ClosedLoopKey || olk_ended {
+                self.olk_encountered = false;
+            }
+        }
+        if obu_type == ObuType::OpenLoopKey {
+            self.olk_encountered = true;
+        }
+        if obu_type == ObuType::Switch && restricted_switch {
+            let presence = m_map.presence_map();
+            for m in 0..MAX_NUM_MLAYERS as u8 {
+                let ml = EmbeddedLayerId::from_bits(m);
+                if !presence.is_present(ml, mlayer) {
+                    continue;
+                }
+                for t in 0..MAX_NUM_TLAYERS as u8 {
+                    let tl = TemporalLayerId::from_bits(t);
+                    if t_map.transitively_depends_on(ml, tl, tlayer) {
+                        self.layers[usize::from(m)] |= 1 << t;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns whether `(mlayer, tlayer)` depends on a preceding restricted `OBU_SWITCH`.
+    #[inline]
+    pub const fn is_active(&self, mlayer: EmbeddedLayerId, tlayer: TemporalLayerId) -> bool {
+        let (m, t) = (mlayer.get() as usize, tlayer.get());
+        m < MAX_NUM_MLAYERS && t < MAX_NUM_TLAYERS as u8 && ((self.layers[m] >> t) & 1) != 0
+    }
 }
 
 /// Computes the transitive decode temporal-layer masks required to output `output_tlayer_masks`.

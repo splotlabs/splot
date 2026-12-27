@@ -65,11 +65,17 @@ pub(crate) struct PastFrames {
     pub(crate) presentation: crate::content::PresentationClock,
     /// Which temporal layers code warped motion.
     pub(crate) warp_gate: crate::warp::WarpGate,
+    /// Layers inside a restricted `OBU_SWITCH` risk window (VCWG-G144).
+    pub(crate) switch_risk: splot_core::headers::sequence::SwitchRiskWindow,
 }
 
 impl PastFrames {
     /// Adds the frame `plan`, which codes after them.
-    pub(crate) fn plan(&mut self, plan: &GopFrame) {
+    pub(crate) fn plan(
+        &mut self,
+        seq: &splot_core::headers::sequence::SequenceHeaderGeneral,
+        plan: &GopFrame,
+    ) {
         let index = self.frames;
         self.frames += 1;
         if plan.is_random_access() {
@@ -79,6 +85,14 @@ impl PastFrames {
             self.key_frames = self.key_frames.wrapping_add(1);
             self.presentation.key(plan.display_index);
         }
+        self.switch_risk.observe(
+            seq.mlayer_dependency_map,
+            &seq.tlayer_dependency_map,
+            plan.obu_type(),
+            (plan.mlayer, plan.tlayer),
+            plan.opens_temporal_unit,
+            plan.switch == Some(crate::gop::SwitchKind::Restricted),
+        );
     }
 }
 
@@ -131,14 +145,18 @@ impl CodedState {
 
     /// Stores `frame`, which coded against the references that it names in
     /// `self`, in the slots it refreshes.
-    pub(crate) fn store(&mut self, frame: &mut CodedFrame) -> Result<Arc<FrameHeaderCore>> {
+    pub(crate) fn store(
+        &mut self,
+        frame: &mut CodedFrame,
+    ) -> Result<(Arc<FrameHeaderCore>, FrameLayers)> {
         let frame = match frame.settled.take() {
             Some(frame) => frame.share(),
             None => self.settle(frame)?,
         };
         let core = Arc::clone(&frame.settled.3);
+        let layers = frame.layers;
         self.refresh(frame)?;
-        Ok(core)
+        Ok((core, layers))
     }
 
     fn refresh(&mut self, frame: SlotFrame) -> Result<()> {

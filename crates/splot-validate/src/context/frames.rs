@@ -106,11 +106,11 @@ impl ValidatorContext {
             .and_then(|t| t.get(prefix.cur_mfh_id))
             .filter(|m| m.mfh_seq_header_id == sid);
         let (fg_slot, mut qm_mask) = frame_core_checks(
-            obu,
+            (obu, first_pic),
             parsed.as_deref(),
             &seq.header,
             mfh,
-            &mut self.allocs,
+            (&mut self.allocs, &mut self.switch_risk[xi]),
             self.hls.layer_mut(x),
             rep,
         );
@@ -220,11 +220,14 @@ impl ValidatorContext {
 }
 
 fn frame_core_checks(
-    obu: &ObuEnvelope<'_>,
+    (obu, first_pic): (&ObuEnvelope<'_>, bool),
     parsed: Result<&FrameHeaderCore, &Error>,
     seq: &SequenceHeader,
     mfh: Option<&MultiFrameHeaderRecord>,
-    allocs: &mut FrameAllocations,
+    (allocs, switch_risk): (
+        &mut FrameAllocations,
+        &mut splot_core::headers::sequence::SwitchRiskWindow,
+    ),
     st: &LayerHls,
     rep: &mut ValidationReport,
 ) -> (Option<u8>, u16) {
@@ -271,6 +274,26 @@ fn frame_core_checks(
             return (None, 0);
         }
     };
+    check_switch_risk(
+        seq,
+        (
+            ty,
+            obu.header.embedded_layer_id,
+            obu.header.temporal_layer_id,
+            first_pic,
+        ),
+        (
+            c.restricted_prediction_switch == Some(true),
+            c.frame_type == Some(FrameType::Inter),
+            c.inter_tail.as_ref().is_some_and(|t| t.allow_bawp),
+            c.inter
+                .as_ref()
+                .is_some_and(|i| i.allow_intrabc == Some(true)),
+        ),
+        off,
+        switch_risk,
+        rep,
+    );
     check_err!(c.status.is_truncated_in_modeled_region() => rep, off, "frame-header/truncated-frame-header", "6.2.1"; "the OBU payload ends inside the frame header before mandatory frame_header_info() syntax (§5.18.2) could be read (parse stopped: {}); the §6.2.1 OBU payload must contain every mandatory frame-header syntax element", c.status.label());
     if let Some(msg) = c
         .sef_trailing_bits
@@ -404,4 +427,29 @@ fn record_first_fh(
         });
     }
     true
+}
+
+pub(super) fn check_switch_risk(
+    seq: &SequenceHeader,
+    (ty, ml, tl, first_pic): (ObuType, EmbeddedLayerId, TemporalLayerId, bool),
+    (restricted_switch, is_inter, allow_bawp, allow_intrabc): (bool, bool, bool, bool),
+    off: ByteOffset,
+    switch_risk: &mut splot_core::headers::sequence::SwitchRiskWindow,
+    rep: &mut ValidationReport,
+) {
+    switch_risk.observe(
+        seq.general.mlayer_dependency_map,
+        &seq.general.tlayer_dependency_map,
+        ty,
+        (ml, tl),
+        first_pic,
+        restricted_switch,
+    );
+    if is_inter
+        && switch_risk.is_active(ml, tl)
+        && (seq.inter.enable_opfl_refine != 0 || seq.inter.enable_refinemv)
+    {
+        check_err!(allow_bawp => rep, off, "frame-header/switch-dependent-bawp-forbidden", "6.17.2"; "allow_bawp must be 0 for an INTER_FRAME depending on a preceding restricted OBU_SWITCH unless enable_opfl_refine == REFINE_NONE and enable_refinemv == 0 (VCWG-G144)");
+        check_err!(seq.inter.enable_refmvbank && allow_intrabc => rep, off, "frame-header/switch-dependent-intrabc-forbidden", "6.17.2"; "allow_intrabc must be 0 for an INTER_FRAME depending on a preceding restricted OBU_SWITCH when enable_refmvbank == 1 unless enable_opfl_refine == REFINE_NONE and enable_refinemv == 0 (VCWG-G144)");
+    }
 }

@@ -22,7 +22,8 @@ pub use child_configs::{
     parse_sequence_transform_quant_entropy_config,
 };
 pub use layer_dependency::{
-    MAX_NUM_MLAYERS, MAX_NUM_TLAYERS, MLayerDependencyMap, MLayerPresenceMap, TLayerDependencyMap,
+    MAX_NUM_MLAYERS, MAX_NUM_TLAYERS, MLayerDependencyMap, MLayerPresenceMap, SwitchRiskWindow,
+    TLayerDependencyMap,
 };
 pub use profile::ProfileIdc;
 /// `MAX_SEQ_NUM` for `seq_header_id` validation (AV2 v1.0.0 § 6.4.1).
