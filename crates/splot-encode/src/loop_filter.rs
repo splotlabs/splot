@@ -125,7 +125,7 @@ pub(crate) type DecidedSuperblock = (SuperblockDecision, Option<u32>, Option<Fra
 pub(crate) struct FrameDecisions {
     /// Each superblock's decision and its target qindex.
     superblocks: Vec<(SuperblockDecision, Option<u32>)>,
-    transforms: Vec<TransformDecision>,
+    transforms: Vec<(TransformDecision, Option<usize>)>,
     palette_maps: Vec<Vec<u8>>,
     skip_recording: bool,
     warp_leaves: usize,
@@ -177,6 +177,7 @@ impl FrameDecisions {
             coder,
             transforms: &mut self.transforms,
             palette_maps: &mut self.palette_maps,
+            last_eob: None,
         }
     }
 
@@ -214,7 +215,7 @@ impl FrameDecisions {
         write: bool,
     ) -> core::result::Result<(), TileWriterError> {
         if let Some(coded) = coded {
-            let mut replay = Replay::new(coded.transforms, coded.palette_maps);
+            let mut replay = Replay::new(&coded.transforms, &coded.palette_maps);
             let entry = (decision, qindex, None);
             self.record_superblock(writer, entry, &mut replay, write)?;
             return replay.finish();
@@ -245,6 +246,7 @@ impl FrameDecisions {
             coder,
             transforms: &mut self.transforms,
             palette_maps: &mut self.palette_maps,
+            last_eob: None,
         };
         if write {
             writer.write_superblock(&decision, &mut recording)?;
@@ -265,8 +267,8 @@ impl FrameDecisions {
         Self::write_kept(
             writer,
             &committed.superblocks,
-            committed.transforms.clone(),
-            committed.palette_maps.clone(),
+            &committed.transforms,
+            &committed.palette_maps,
         )?;
         self.extend(committed);
         Ok(())
@@ -284,16 +286,16 @@ impl FrameDecisions {
         Self::write_kept(
             writer,
             &self.superblocks,
-            self.transforms,
-            self.palette_maps,
+            &self.transforms,
+            &self.palette_maps,
         )
     }
 
     fn write_kept(
         writer: &mut KeyFrameTileWriter,
         superblocks: &[(SuperblockDecision, Option<u32>)],
-        transforms: Vec<TransformDecision>,
-        palette_maps: Vec<Vec<u8>>,
+        transforms: &[(TransformDecision, Option<usize>)],
+        palette_maps: &[Vec<u8>],
     ) -> core::result::Result<(), TileWriterError> {
         let mut replay = Replay::new(transforms, palette_maps);
         for (decision, qindex) in superblocks {
@@ -310,8 +312,9 @@ impl FrameDecisions {
 /// second pass.
 pub(crate) struct Recording<'a, C> {
     coder: &'a mut C,
-    transforms: &'a mut Vec<TransformDecision>,
+    transforms: &'a mut Vec<(TransformDecision, Option<usize>)>,
     palette_maps: &'a mut Vec<Vec<u8>>,
+    last_eob: Option<usize>,
 }
 
 impl<C: ResidualCoder> ResidualCoder for Recording<'_, C> {
@@ -321,6 +324,14 @@ impl<C: ResidualCoder> ResidualCoder for Recording<'_, C> {
 
     fn needs_prediction(&self) -> bool {
         self.coder.needs_prediction()
+    }
+
+    fn prefers_dct_only(&self) -> bool {
+        self.coder.prefers_dct_only()
+    }
+
+    fn take_last_eob(&mut self) -> Option<usize> {
+        self.last_eob.take()
     }
 
     fn palette_map(
@@ -341,8 +352,38 @@ impl<C: ResidualCoder> ResidualCoder for Recording<'_, C> {
         tx_types: &[TxType],
     ) -> core::result::Result<TransformDecision, TileWriterError> {
         let decision = self.coder.code_luma(syntax, tx, tx_types)?;
-        self.transforms.push(decision.clone());
+        let eob = self
+            .coder
+            .take_last_eob()
+            .or_else(|| decision.levels.is_empty().then_some(0));
+        self.transforms.push((decision.clone(), eob));
+        self.last_eob = eob;
         Ok(decision)
+    }
+
+    fn code_luma_into(
+        &mut self,
+        syntax: &mut IntraTileSyntax,
+        tx: &TransformBlock,
+        tx_types: &[TxType],
+        out: &mut Vec<i32>,
+    ) -> core::result::Result<(TxType, crate::encoder_syntax::Ist, u8), TileWriterError> {
+        let (tx_type, ist, cctx) = self.coder.code_luma_into(syntax, tx, tx_types, out)?;
+        let eob = self
+            .coder
+            .take_last_eob()
+            .or_else(|| out.is_empty().then_some(0));
+        self.transforms.push((
+            TransformDecision {
+                tx_type,
+                ist,
+                cctx,
+                levels: out.clone(),
+            },
+            eob,
+        ));
+        self.last_eob = eob;
+        Ok((tx_type, ist, cctx))
     }
 
     fn code(
@@ -351,8 +392,37 @@ impl<C: ResidualCoder> ResidualCoder for Recording<'_, C> {
         tx: &TransformBlock,
     ) -> core::result::Result<TransformDecision, TileWriterError> {
         let decision = self.coder.code(syntax, tx)?;
-        self.transforms.push(decision.clone());
+        let eob = self
+            .coder
+            .take_last_eob()
+            .or_else(|| decision.levels.is_empty().then_some(0));
+        self.transforms.push((decision.clone(), eob));
+        self.last_eob = eob;
         Ok(decision)
+    }
+
+    fn code_into(
+        &mut self,
+        syntax: &mut IntraTileSyntax,
+        tx: &TransformBlock,
+        out: &mut Vec<i32>,
+    ) -> core::result::Result<(TxType, crate::encoder_syntax::Ist, u8), TileWriterError> {
+        let (tx_type, ist, cctx) = self.coder.code_into(syntax, tx, out)?;
+        let eob = self
+            .coder
+            .take_last_eob()
+            .or_else(|| out.is_empty().then_some(0));
+        self.transforms.push((
+            TransformDecision {
+                tx_type,
+                ist,
+                cctx,
+                levels: out.clone(),
+            },
+            eob,
+        ));
+        self.last_eob = eob;
+        Ok((tx_type, ist, cctx))
     }
 
     fn code_chroma_pair(
@@ -364,35 +434,50 @@ impl<C: ResidualCoder> ResidualCoder for Recording<'_, C> {
         #[cfg(test)]
         crate::mode_decision::CCTX_RECORDED
             .set(crate::mode_decision::CCTX_RECORDED.get() + usize::from(decisions[0].cctx != 0));
-        self.transforms.extend(decisions.iter().cloned());
+        self.transforms.extend(
+            decisions
+                .iter()
+                .map(|d| (d.clone(), d.levels.is_empty().then_some(0))),
+        );
         Ok(decisions)
     }
 }
 
 /// Replays the kept transform decisions and palette maps in coding order.
-struct Replay(
-    std::vec::IntoIter<TransformDecision>,
-    std::vec::IntoIter<Vec<u8>>,
-    Vec<u8>,
-);
+struct Replay<'a> {
+    transforms: core::slice::Iter<'a, (TransformDecision, Option<usize>)>,
+    palette_maps: core::slice::Iter<'a, Vec<u8>>,
+    last_eob: Option<usize>,
+}
 
-impl Replay {
-    fn new(transforms: Vec<TransformDecision>, palette_maps: Vec<Vec<u8>>) -> Self {
-        Self(transforms.into_iter(), palette_maps.into_iter(), Vec::new())
+impl<'a> Replay<'a> {
+    fn new(
+        transforms: &'a [(TransformDecision, Option<usize>)],
+        palette_maps: &'a [Vec<u8>],
+    ) -> Self {
+        Self {
+            transforms: transforms.iter(),
+            palette_maps: palette_maps.iter(),
+            last_eob: None,
+        }
     }
 
     /// Checks that the coding used every kept decision.
     fn finish(mut self) -> core::result::Result<(), TileWriterError> {
-        if self.0.next().is_some() || self.1.next().is_some() {
+        if self.transforms.next().is_some() || self.palette_maps.next().is_some() {
             return Err(TileWriterError::Shape("replayed transform count"));
         }
         Ok(())
     }
 }
 
-impl ResidualCoder for Replay {
+impl ResidualCoder for Replay<'_> {
     fn needs_prediction(&self) -> bool {
         false
+    }
+
+    fn take_last_eob(&mut self) -> Option<usize> {
+        self.last_eob.take()
     }
 
     fn palette_map(
@@ -401,11 +486,10 @@ impl ResidualCoder for Replay {
         _leaf: &LeafBlock,
         _palette: &Palette,
     ) -> core::result::Result<&[u8], TileWriterError> {
-        self.2 = self
-            .1
+        self.palette_maps
             .next()
-            .ok_or(TileWriterError::Shape("replayed palette map count"))?;
-        Ok(&self.2)
+            .map(Vec::as_slice)
+            .ok_or(TileWriterError::Shape("replayed palette map count"))
     }
 
     fn code(
@@ -413,9 +497,38 @@ impl ResidualCoder for Replay {
         _syntax: &mut IntraTileSyntax,
         _tx: &TransformBlock,
     ) -> core::result::Result<TransformDecision, TileWriterError> {
-        self.0
+        let (decision, eob) = self
+            .transforms
             .next()
-            .ok_or(TileWriterError::Shape("replayed transform count"))
+            .ok_or(TileWriterError::Shape("replayed transform count"))?;
+        self.last_eob = *eob;
+        Ok(decision.clone())
+    }
+
+    fn code_into(
+        &mut self,
+        _syntax: &mut IntraTileSyntax,
+        _tx: &TransformBlock,
+        out: &mut Vec<i32>,
+    ) -> core::result::Result<(TxType, crate::encoder_syntax::Ist, u8), TileWriterError> {
+        let (decision, eob) = self
+            .transforms
+            .next()
+            .ok_or(TileWriterError::Shape("replayed transform count"))?;
+        out.clear();
+        out.extend_from_slice(&decision.levels);
+        self.last_eob = *eob;
+        Ok((decision.tx_type, decision.ist, decision.cctx))
+    }
+
+    fn code_luma_into(
+        &mut self,
+        syntax: &mut IntraTileSyntax,
+        tx: &TransformBlock,
+        _tx_types: &[TxType],
+        out: &mut Vec<i32>,
+    ) -> core::result::Result<(TxType, crate::encoder_syntax::Ist, u8), TileWriterError> {
+        self.code_into(syntax, tx, out)
     }
 }
 
