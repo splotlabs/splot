@@ -317,6 +317,7 @@ impl IntraFrameCoder {
     ) -> Result<Self> {
         let params = Self::stream_params(config, preset, seq_header_id)?;
         let (sequence, references) = sequence_state(&params, backend)?;
+        let grain = grain::GrainSession::new(config, references.backend);
         let xlayer = ExtendedLayerId::from_bits(config.extended_layer);
         let pre_seq_obus = crate::content::pre_sequence_obus(
             config.atlas,
@@ -352,7 +353,7 @@ impl IntraFrameCoder {
             global_motion: [None; splot_core::headers::frame::REFS_PER_FRAME],
             window: PlannedWindow::default(),
             shown_existing: 0,
-            grain: grain::GrainSession::new(config),
+            grain,
             user_qm: user_qm.map(Arc::new),
             past: PastFrames::default(),
             slot0_source: None,
@@ -592,8 +593,7 @@ impl FrameCoder for IntraFrameCoder {
             tools.cfl_ds_filter = cfl_ds_filter(self.state.references.backend, first.frame);
         }
         if tools.single_picture && tools.film_grain {
-            tools.film_grain =
-                grain::estimate_with_original(first, self.chroma, self.grain.modes())?.is_some();
+            tools.film_grain = self.grain.estimate(first, self.chroma)?.is_some();
         }
         self.set_tools(tools)
     }

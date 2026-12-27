@@ -23,7 +23,7 @@ use splot_recon::{
 };
 
 use super::{BLOCK, Detrend, PlaneNoise, plane_noise};
-use crate::error::{Error, Result, coding};
+use crate::error::{Result, coding};
 use crate::frame::visible_planes;
 
 /// The largest `ar_coeff_lag`.
@@ -257,6 +257,7 @@ pub(super) fn fit(planes: &[PlaneNoise], noisy: [bool; 3], sub: (usize, usize)) 
 /// rises while a template exceeds [`CLIP_SIGMAS`] deviations in the grain
 /// range, and the luma taps follow the measured template deviations.
 pub(super) fn calibrate<T: ReconSample>(
+    backend: SimdBackend,
     model: &mut FilmGrainModel,
     fit: &ArFit,
     format: PixelFormat,
@@ -279,7 +280,8 @@ pub(super) fn calibrate<T: ReconSample>(
             .find(|&shift| largest * f64::from(1u32 << shift) <= 127.0)
             .unwrap_or(6)
     };
-    let backend = backend()?;
+    let noise =
+        |planes: &[Vec<T>; 3]| grain_noise(backend, planes, format, bit_depth, from_residual);
     let flat = flat_frame::<T>(backend, format, bit_depth)?;
     let grain_max = f64::from((128u32 << (bit_depth.bits() - 8)) - 1);
     let (mut taps, mut luma) = (fit.taps.clone(), fit.luma);
@@ -299,7 +301,7 @@ pub(super) fn calibrate<T: ReconSample>(
             ratio = template.map(|deviation| deviation / template[0]);
         }
         if round < CORRECTIONS {
-            let noise = grain_noise(&planes, format, bit_depth, from_residual);
+            let noise = noise(&planes);
             let tile = Some(CALIBRATION_TILE);
             let (fitted, fitted_luma) = taps_at(
                 &normals(&noise, fit.noisy, fit.sub, tile),
@@ -320,12 +322,7 @@ pub(super) fn calibrate<T: ReconSample>(
     model.ar_coeff_shift_minus_6 = shift - 6;
     code_taps(model, (&taps, &luma), ratio, shift);
     let planes = synthesize(backend, &flat, model, false)?;
-    Ok(measured_deviations(
-        &planes,
-        format,
-        bit_depth,
-        from_residual,
-    ))
+    Ok(measured_deviations(noise(&planes)))
 }
 
 /// Codes `taps` into the AR coefficients of the planes of `model` with
@@ -412,12 +409,6 @@ fn synthesize<T: ReconSample>(
     )?))
 }
 
-fn backend() -> Result<SimdBackend> {
-    crate::simd_backend().ok_or(Error::Unsupported {
-        what: "SIMD backend",
-    })
-}
-
 /// `frame` with the § 7.21.7 grain of `model` from `grain_seed`.
 #[cfg(test)]
 pub(crate) fn apply_film_grain<T: ReconSample>(
@@ -425,7 +416,7 @@ pub(crate) fn apply_film_grain<T: ReconSample>(
     model: &FilmGrainModel,
     grain_seed: u16,
 ) -> Result<DecodedFrame<T>> {
-    apply_with_backend(backend()?, frame, model, grain_seed)
+    apply_with_backend(crate::test_simd_backend(), frame, model, grain_seed)
 }
 
 fn apply_with_backend<T: ReconSample>(
@@ -480,6 +471,7 @@ fn mid(bit_depth: BitDepth) -> u16 {
 /// The block noise of each plane of a calibration synthesis, as the
 /// estimator sees a source.
 fn grain_noise<T: ReconSample>(
+    backend: SimdBackend,
     planes: &[Vec<T>; 3],
     format: PixelFormat,
     bit_depth: BitDepth,
@@ -505,15 +497,8 @@ fn grain_noise<T: ReconSample>(
         } else {
             Detrend::Plane
         };
-        noise.push(plane_noise(
-            samples,
-            CALIBRATION_SIZE >> sub_x,
-            block,
-            grid,
-            unit,
-            luma,
-            mode,
-        ));
+        let src = (samples.as_slice(), CALIBRATION_SIZE >> sub_x);
+        noise.push(plane_noise(backend, src, block, grid, unit, luma, mode));
     }
     noise
 }
@@ -611,19 +596,10 @@ fearless_simd::kernel!(
 /// The RMS block deviation per scaling unit of each plane of a calibration
 /// synthesis as the estimator measures it, whose plane fit removes a part of
 /// correlated noise in the same proportion as from the source.
-fn measured_deviations<T: ReconSample>(
-    planes: &[Vec<T>; 3],
-    format: PixelFormat,
-    bit_depth: BitDepth,
-    from_residual: bool,
-) -> [f64; 3] {
+fn measured_deviations(noise: Vec<PlaneNoise>) -> [f64; 3] {
     let scaling = f64::from(CALIBRATION_SCALING);
     let mut measured = [0.0; 3];
-    for (deviation, noise) in
-        measured
-            .iter_mut()
-            .zip(grain_noise(planes, format, bit_depth, from_residual))
-    {
+    for (deviation, noise) in measured.iter_mut().zip(noise) {
         let energy: f64 = noise
             .blocks
             .iter()
