@@ -19,7 +19,7 @@ mod zero;
 use block_costs::BlockCosts;
 pub(crate) use first_pass::FirstPass;
 use intra::{
-    PLAIN_INTRA_MODES, best_chroma_mode, choose_intra_leaf, maybe_pick_screen_intra,
+    IntraRates, PLAIN_INTRA_MODES, best_chroma_mode, choose_intra_leaf, maybe_pick_screen_intra,
     score_intra_modes, try_intrabc_leaf, widen_intra_modes,
 };
 pub(crate) use partition::FastSplitMask;
@@ -1499,16 +1499,18 @@ fn choose_inter_leaf_inner(
         || best.is_none_or(|(_, satd, ..)| satd > rate_scale * motion.bits_cost(Bits::whole(5)));
     if can_intra && need_intra {
         let intra_modes = &PLAIN_INTRA_MODES[..if is_base { 4 } else { 3 }];
-        let (mut intra_choice, mut intra_satd) =
-            score_intra_modes(syntax, coder.trace.as_mut(), lambda, leaf, intra_modes, 1)?;
-        widen_intra_modes(
+        let rates = IntraRates::new(syntax, lambda, leaf)?;
+        let trace = coder.trace.as_mut();
+        let scores = score_intra_modes(syntax, trace, &rates, leaf, intra_modes, 1)?;
+        let intra = widen_intra_modes(
             syntax,
             coder.trace.as_mut(),
-            lambda,
+            &rates,
             leaf,
             (intra_modes.len(), best.map(|(_, satd, ..)| satd)),
-            (&mut intra_choice, &mut intra_satd),
+            &scores,
         )?;
+        let (mut intra_choice, mut intra_satd) = (intra.choice, intra.satd);
         if screen_tools
             && let Some(screen_satd) = maybe_pick_screen_intra(
                 syntax,

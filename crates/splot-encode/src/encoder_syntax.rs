@@ -96,6 +96,7 @@ pub use inter::{
     AMVD_STEPS, EncoderReferences, INTERP_FILTERS, MV_PRECISION_EIGHTH_PEL, SingleMvs,
 };
 pub(crate) use inter::{SettledFrame, SharedRecon, recycle, share_settled};
+pub(crate) use intra::LumaModeRates;
 pub use intra::{Dip, IntraModes, Mrl};
 pub(crate) use intrabc::coded_difference;
 pub use intrabc::{IntrabcModes, IntrabcVectors};
@@ -103,7 +104,7 @@ pub use palette::{PALETTE_COLORS, Palette};
 pub use parity::ParityHiding;
 use rollback::CdfJournal;
 pub use rollback::{SuperblockEdge, SyntaxSnapshot};
-pub(crate) use samples::{CompoundBound, CompoundQuery, FastIntraBlock, LumaRect};
+pub(crate) use samples::{CompoundBound, CompoundQuery, Direction, FastIntraBlock, LumaRect};
 pub use splot_decode::codec_shared::prediction::chroma::cfl::{CFL_FILTERS_420, CFL_FILTERS_422};
 pub use splot_decode::encoder_syntax::{
     Bawp, BlockEvidenceId, BlockEvidenceTree, ChromaMode, CompoundMode, CompoundModes,
