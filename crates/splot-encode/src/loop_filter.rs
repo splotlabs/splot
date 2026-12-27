@@ -1124,8 +1124,8 @@ impl Search<'_> {
         let bits = u32::from(self.seq.filter.df_par_bits_minus_2) + 2;
         let levels = [0, 3, 5, usize::MAX][usize::from(preset.loop_filter_search).min(3)];
         let ladder: Vec<i32> = deblock_ladder(bits).take(levels).collect();
-        let off = self.frames.sse(Stage::Recon, &PLANES);
-        let mut best: [(u64, Option<i32>); 3] = core::array::from_fn(|plane| (off[plane], None));
+        let off_vec = self.frames.sse(Stage::Recon, &PLANES);
+        let off: [u64; 3] = core::array::from_fn(|plane| off_vec[plane]);
         let trials: Vec<FrameFilterParams> = ladder
             .iter()
             .map(|&delta| FrameFilterParams {
@@ -1133,23 +1133,46 @@ impl Search<'_> {
                 ..on
             })
             .collect();
-        for (&delta, sse) in ladder.iter().zip(self.trial_sse(trials, &PLANES)?) {
-            for (best, sse) in best.iter_mut().zip(sse) {
-                if sse < best.0 {
-                    *best = (sse, Some(delta));
+        let ladder_sse = self.trial_sse(trials, &PLANES)?;
+        let (mut planes, mut plane_sse) = if preset.deblock_rd {
+            choose_deblock_planes_rd(&off, &ladder, &ladder_sse, (chroma, bits), self.lambda)
+        } else {
+            let mut best: [(u64, Option<i32>); 3] =
+                core::array::from_fn(|plane| (off[plane], None));
+            for (&delta, sse) in ladder.iter().zip(ladder_sse) {
+                for (best, sse) in best.iter_mut().zip(sse) {
+                    if sse < best.0 {
+                        *best = (sse, Some(delta));
+                    }
                 }
             }
-        }
-        let [luma, u, v] = best.map(|(_, delta)| delta);
-        let chroma = |delta: Option<i32>| luma.and(delta);
-        let mut planes = [luma, luma, chroma(u), chroma(v)];
+            let [luma, u, v] = best.map(|(_, delta)| delta);
+            let planes = [luma, luma, luma.and(u), luma.and(v)];
+            let plane_sse = if luma.is_some() {
+                best.map(|(sse, _)| sse)
+            } else {
+                off
+            };
+            (planes, plane_sse)
+        };
         let params_of = |planes: [Option<i32>; 4]| FrameFilterParams {
             deblocking: planes.map(|delta| delta.is_some()),
             deblocking_delta_q: planes.map(|delta| delta.unwrap_or(0)),
             ..FrameFilterParams::default()
         };
-        if preset.deblock_luma_split && luma.is_some() {
-            let mut luma_sse = best[0].0;
+        if preset.deblock_luma_split && (planes[0].is_some() || planes[1].is_some()) {
+            let split_score = |sse: u64, p: [Option<i32>; 4]| {
+                if preset.deblock_rd {
+                    RdCost {
+                        distortion: sse,
+                        rate: Bits::whole(deblocking_header_bits(p, chroma, bits)),
+                    }
+                    .cost(self.lambda)
+                } else {
+                    u128::from(sse)
+                }
+            };
+            let mut luma_sse = plane_sse[0];
             for direction in 0..2 {
                 let candidates: Vec<[Option<i32>; 4]> = core::iter::once(None)
                     .chain(ladder.iter().copied().map(Some))
@@ -1163,12 +1186,12 @@ impl Search<'_> {
                     candidates.iter().map(|&trial| params_of(trial)).collect();
                 let errors = self.trial_sse(trials, &PLANES[..1])?;
                 for (trial, sse) in candidates.into_iter().zip(errors) {
-                    if sse[0] < luma_sse {
+                    if split_score(sse[0], trial) < split_score(luma_sse, planes) {
                         (luma_sse, planes) = (sse[0], trial);
                     }
                 }
             }
-            best[0].0 = luma_sse;
+            plane_sse[0] = luma_sse;
         }
         let mut params = params_of(planes);
         if sub_pu && params.deblocking != [false; 4] {
@@ -1177,7 +1200,7 @@ impl Search<'_> {
                 ..params
             })?;
             let sse: u64 = self.frames.sse(Stage::Deblocked, &PLANES).iter().sum();
-            params.deblocking_sub_pu = sse <= best.iter().map(|&(sse, _)| sse).sum();
+            params.deblocking_sub_pu = sse <= plane_sse.iter().sum();
             if !params.deblocking_sub_pu {
                 self.frames.drop_after(Stage::Recon);
             }
@@ -1534,6 +1557,78 @@ fn deblock_ladder(bits: u32) -> impl Iterator<Item = i32> {
     core::iter::once(0)
         .chain((1..=half).flat_map(|k| [k, -k]))
         .filter(move |delta| (-half..half).contains(delta))
+}
+
+/// Exact § 5.18.5.2 header bits of `planes` (`[luma_v, luma_h, u, v]`),
+/// excluding the frame-constant `allow_df_sub_pu` flag.
+fn deblocking_header_bits(planes: [Option<i32>; 4], has_chroma: bool, bits: u32) -> u32 {
+    let luma_on = planes[0].is_some() || planes[1].is_some();
+    let mut total = 2 + if has_chroma && luma_on { 2 } else { 0 };
+    let d0 = planes[0].unwrap_or(0);
+    for (i, plane) in planes.into_iter().enumerate() {
+        if let Some(d) = plane {
+            let inferred = if i == 1 { d0 } else { 0 };
+            total += 1 + if d != inferred { bits } else { 0 };
+        }
+    }
+    total
+}
+
+/// Selects `[luma_v, luma_h, u, v]` minimizing 3-plane SSE plus exact
+/// § 5.18.5.2 header bits at `lambda`.
+#[inline(never)]
+fn choose_deblock_planes_rd(
+    off: &[u64; 3],
+    ladder: &[i32],
+    ladder_sse: &[Vec<u64>],
+    (has_chroma, bits): (bool, u32),
+    lambda: Lambda,
+) -> ([Option<i32>; 4], [u64; 3]) {
+    let rd_of = |distortion: u64, hbits: u32| {
+        RdCost {
+            distortion,
+            rate: Bits::whole(hbits),
+        }
+        .cost(lambda)
+    };
+    let Some((luma_delta, luma_sse)) = ladder
+        .iter()
+        .zip(ladder_sse)
+        .min_by_key(|&(&d, sse)| rd_of(sse[0], if d == 0 { 0 } else { bits }))
+        .map(|(&d, sse)| (d, sse[0]))
+    else {
+        return ([None; 4], *off);
+    };
+    let pick_uv = |plane: usize| -> (Option<i32>, u64) {
+        if !has_chroma {
+            return (None, off[plane]);
+        }
+        let mut best = (rd_of(off[plane], 0), None, off[plane]);
+        for (&d, sse) in ladder.iter().zip(ladder_sse) {
+            let cost = rd_of(sse[plane], 1 + if d == 0 { 0 } else { bits });
+            if cost < best.0 {
+                best = (cost, Some(d), sse[plane]);
+            }
+        }
+        (best.1, best.2)
+    };
+    let (u_opt, u_sse) = pick_uv(1);
+    let (v_opt, v_sse) = pick_uv(2);
+    let on_planes = [Some(luma_delta), Some(luma_delta), u_opt, v_opt];
+    let on_sse = [luma_sse, u_sse, v_sse];
+    let off_cost = rd_of(
+        off[0] + off[1] + off[2],
+        deblocking_header_bits([None; 4], has_chroma, bits),
+    );
+    let on_cost = rd_of(
+        luma_sse + u_sse + v_sse,
+        deblocking_header_bits(on_planes, has_chroma, bits),
+    );
+    if on_cost < off_cost {
+        (on_planes, on_sse)
+    } else {
+        ([None; 4], *off)
+    }
 }
 
 /// Derives the [`PresetContext`] of a frame from its first-pass header,
