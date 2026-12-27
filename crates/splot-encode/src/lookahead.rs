@@ -100,7 +100,7 @@ struct LastCut {
 
 /// Analysed frames and the open-loop motion of frame pairs, by display index.
 pub(crate) struct Lookahead {
-    backend: Option<splot_core::simd::SimdBackend>,
+    pub(crate) backend: Option<splot_core::simd::SimdBackend>,
     shift: u32,
     cols: usize,
     rows: usize,

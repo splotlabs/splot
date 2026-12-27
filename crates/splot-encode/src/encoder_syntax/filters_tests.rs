@@ -445,7 +445,7 @@ fn stage_results<T: CodecSample>(
         frames: Vec::new(),
         classes: pc_wiener_cell_classes(seq, core, recorder, pair).unwrap(),
         gdf_errors: gdf_errors(seq, core, pair, gdf, None, workers).unwrap(),
-        sse: crate::loop_filter::frame_sse(source, &full).unwrap(),
+        sse: crate::loop_filter::frame_sse(recorder.backend, source, &full).unwrap(),
         hash: crate::FrameHash::PerPlane
             .obu(&full, seq, Default::default())
             .unwrap(),

@@ -87,7 +87,13 @@ impl Planned {
             .transpose()?;
         let state = after.as_ref().unwrap_or(&coder.state);
         let mut coded = coder.code_planned(state, source, &frame.plan, frame.qp)?;
-        let stats = frame_stats(&frame.source, &frame.plan, frame.qp, &coded)?;
+        let stats = frame_stats(
+            Some(state.references.backend),
+            &frame.source,
+            &frame.plan,
+            frame.qp,
+            &coded,
+        )?;
         if coded.reference.is_some() {
             coded.settled = Some(Arc::new(state.settle(&mut coded)?));
         }

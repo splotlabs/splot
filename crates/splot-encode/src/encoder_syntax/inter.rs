@@ -113,7 +113,7 @@ pub struct EncoderReferences {
     pub(super) buffer: RuntimeReferenceBuffer,
     pub(super) frames: Vec<Option<SettledFrame>>,
     pub(super) state: References,
-    pub(super) backend: splot_core::simd::SimdBackend,
+    pub(crate) backend: splot_core::simd::SimdBackend,
     /// The storage that tiles and frames leave for the next ones. A pool serves
     /// the tiles at one place, so a buffer keeps the pages that it touches; the
     /// first tile of a frame becomes the frame.

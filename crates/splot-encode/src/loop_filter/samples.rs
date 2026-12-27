@@ -359,10 +359,10 @@ impl<T: CodecSample> Frames<'_, T> {
 /// SSE of each visible plane of `frame` against `source`, which must have the
 /// same planes and sizes.
 pub(crate) fn frame_sse<T: ReconSample>(
+    backend: Option<splot_core::simd::SimdBackend>,
     source: [Option<PlaneSlice<'_, T>>; 3],
     frame: &DecodedFrame<T>,
 ) -> Result<[u64; 3]> {
-    let backend = crate::simd_backend();
     let mut sse = [0; 3];
     let planes = PLANE_IDS.map(|id| frame.plane(id));
     for (sse, pair) in sse.iter_mut().zip(source.into_iter().zip(planes)) {
