@@ -236,7 +236,11 @@ fn check_rows<T: ReconSample>() {
             .collect();
         let sum = diffs.iter().copied().map(u32::from).sum();
         let max = diffs.into_iter().max().unwrap_or(0);
-        assert_eq!(super::abs_diff_row(&a, &b[..len]), (sum, max), "{len}");
+        assert_eq!(
+            crate::kernels::encode_simd!(simd => super::abs_diff_row(simd, &a, &b[..len])),
+            (sum, max),
+            "{len}"
+        );
         let b = &b[..len];
         let total = |v: &[T]| v.iter().map(|x| u64::from(x.to_u16())).sum::<u64>();
         let gain = ((total(&a) << 12) / total(b).max(1)).min(65536) as u32;
@@ -362,7 +366,10 @@ fn check_largest_difference<T: ReconSample>(value: u16) {
     for len in [16, 17, 32_767, 32_768, 32_769, n] {
         assert_eq!(SimdKernels.sse_row(&a[..len], &b), square * len as u64);
         let sum = u32::from(value) * len as u32;
-        assert_eq!(super::abs_diff_row(&a[..len], &b[..len]), (sum, value));
+        assert_eq!(
+            crate::kernels::encode_simd!(simd => super::abs_diff_row(simd, &a[..len], &b[..len])),
+            (sum, value)
+        );
     }
     for size in [(256, 256), (128, 256), (256, 4), (4, 256), (8, 256)] {
         check_flat_costs::<T>(&SimdKernels, size, [0, value]);

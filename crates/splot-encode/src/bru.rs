@@ -192,7 +192,7 @@ pub(crate) fn plan_bru_frame(
     let (sub, limits) = ((sub_x, sub_y), (avg_thresh, max_thresh));
     let pair = source.depth_views().zip(ref_frame.as_ref());
     let active = by_depth!(pair.map_err(coding("BRU reference"))?, (source, ref_frame) => {
-        active_superblocks(source, prev_src, ref_frame, grid, sub, limits)
+        active_superblocks(refs.backend, source, prev_src, ref_frame, grid, sub, limits)
     });
     let Some(active) = active else {
         return Ok(BruFramePlan::Off);
@@ -210,6 +210,7 @@ pub(crate) fn plan_bru_frame(
 /// [`sb_is_active`] of each superblock of the grid `(columns, rows, side)`;
 /// `None` when `reference` lacks a plane of `source` or has another size.
 fn active_superblocks<T: ReconSample + PartialEq>(
+    backend: splot_core::simd::SimdBackend,
     source: [Option<PlaneSlice<'_, T>>; 3],
     prev_src: Option<&SourceFrame>,
     reference: &DecodedFrame<T>,
@@ -227,20 +228,26 @@ fn active_superblocks<T: ReconSample + PartialEq>(
             Some((source, reference.filter(same_size)?))
         })
         .collect::<Option<_>>()?;
-    let active = (0..sb_rows * sb_cols).map(|index| {
-        let (x0, y0) = (index % sb_cols * sb_size, index / sb_cols * sb_size);
-        let rect = (x0, y0, x0 + sb_size, y0 + sb_size);
-        let unchanged = prev.is_some_and(|prev| sb_matches_source(source, prev, rect, sub));
-        !unchanged && sb_is_active(&planes, rect, sub, limits)
-    });
-    Some(active.collect())
+    crate::kernels::encode_simd!(Some(backend), simd => {
+        let active = (0..sb_rows * sb_cols).map(#[inline(always)] |index| {
+            let (x0, y0) = (index % sb_cols * sb_size, index / sb_cols * sb_size);
+            let rect = (x0, y0, x0 + sb_size, y0 + sb_size);
+            let unchanged = prev.is_some_and(|prev| sb_matches_source(source, prev, rect, sub));
+            !unchanged && sb_is_active(simd, &planes, rect, sub, limits)
+        });
+        Some(active.collect())
+    })
 }
 
 /// Returns whether the superblock covering luma `[y0..y1) x [x0..x1)` needs
 /// active coding rather than copying `bru_ref`.
-#[cold]
-#[inline(never)]
-fn sb_is_active<T: ReconSample>(
+#[expect(
+    clippy::inline_always,
+    reason = "retain SIMD target features for the row loop"
+)]
+#[inline(always)]
+fn sb_is_active<S: fearless_simd::Simd, T: ReconSample>(
+    simd: S,
     planes: &[(PlaneSlice<'_, T>, PlaneRef<'_, T>)],
     (x0, y0, x1, y1): (usize, usize, usize, usize),
     (sub_x, sub_y): (usize, usize),
@@ -262,7 +269,7 @@ fn sb_is_active<T: ReconSample>(
             let s_row = &src.row(y)[px0..px1];
             let r_base = (rect.y() + y) * ref_stride + rect.x();
             let r_row = &ref_samples[r_base + px0..r_base + px1];
-            let (sum, max) = abs_diff_row(s_row, r_row);
+            let (sum, max) = abs_diff_row(simd, s_row, r_row);
             if max > max_thresh {
                 return true;
             }
