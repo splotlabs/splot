@@ -12,11 +12,86 @@
 //! different sums of it: an addition would wait for the one before.
 
 use fearless_simd::{
-    Select as _, Simd, SimdBase as _, SimdInt as _, SimdWiden as _, i16x16, u16x16,
+    Bytes as _, Select as _, Simd, SimdBase, SimdInt as _, SimdWiden as _, i16x16, u8x16, u16x16,
 };
 use splot_recon::ReconSample;
 
 use super::load_last16;
+
+/// A chroma tap reads every other luma sample with both ends clamped to the tile.
+pub(crate) fn chroma_tap<T: ReconSample>(
+    backend: Option<splot_core::simd::SimdBackend>,
+    row: &[T],
+    dst: &mut [T],
+    limits: &[(isize, isize)],
+    unit: usize,
+    dx: isize,
+) {
+    super::encode_simd!(backend, simd => {
+        if let (Some(row), Some(out)) = (T::u8_slice(row), T::u8_slice_mut(dst)) {
+            gather_even::<_, u8x16<_>, _>(simd, row, out, limits, unit, dx, #[inline(always)] |a, b| {
+                if cfg!(target_endian = "little") {
+                    simd.narrow_u16x8(a.bitcast(), b.bitcast())
+                } else {
+                    a.unzip_low(b)
+                }
+            });
+        } else if let (Some(row), Some(out)) = (T::u16_slice(row), T::u16_slice_mut(dst)) {
+            gather_even::<_, u16x16<_>, _>(simd, row, out, limits, unit, dx, SimdBase::unzip_low);
+        }
+    });
+}
+
+/// Read pairs wholly inside the tile. A final unpaired sample equals the right edge.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn gather_even<S: Simd, V: SimdBase<S, Element = T, Array = [T; 16]>, T: Copy + Default>(
+    simd: S,
+    row: &[T],
+    dst: &mut [T],
+    limits: &[(isize, isize)],
+    unit: usize,
+    dx: isize,
+    even: impl Fn(V, V) -> V,
+) {
+    let pack = |src: &[T]| {
+        even(
+            V::from_slice(simd, &src[..16]),
+            V::from_slice(simd, &src[16..32]),
+        )
+    };
+    for (col, (out, &(min, max))) in dst.chunks_mut(unit).zip(limits).enumerate() {
+        let start = (col * unit * 2) as isize + dx;
+        let (begin, span) = if start >= min && start + 2 * out.len() as isize <= max + 1 {
+            (start as usize, out)
+        } else {
+            let cut = |x: isize| x.clamp(0, out.len() as isize) as usize;
+            let left = cut((min + 1 - start) >> 1);
+            let end = cut((max + 1 - start) >> 1);
+            out[..left].fill(row[min as usize]);
+            out[end..].fill(row[max as usize]);
+            if left == end {
+                continue;
+            }
+            ((start + 2 * left as isize) as usize, &mut out[left..end])
+        };
+        let n = span.len();
+        let src = &row[begin..begin + 2 * n];
+        let (full, tail) = span.as_chunks_mut::<16>();
+        for (out, pair) in full.iter_mut().zip(src.chunks_exact(32)) {
+            pack(pair).store_array(out);
+        }
+        if !tail.is_empty() {
+            if n >= 16 {
+                pack(&src[2 * (n - 16)..]).store_slice(&mut span[n - 16..]);
+            } else {
+                let mut padded = [T::default(); 32];
+                super::copy_short(&mut padded[..src.len()], src);
+                super::copy_short(span, &pack(&padded).to_array()[..n]);
+            }
+        }
+    }
+}
 
 /// Edge classes of one tap (`CCSO_INPUT_INTERVAL`).
 pub(crate) const EDGE_CLASSES: usize = 3;
@@ -201,6 +276,34 @@ mod tests {
     use super::*;
     use crate::kernels::{tail_lengths, test_samples};
     use proptest::prelude::*;
+
+    #[test]
+    fn chroma_taps_clamp_at_tile_edges_and_odd_widths() {
+        fn check<T: ReconSample>(bits: u32) {
+            let samples: Vec<_> = test_samples(134, bits, 9)
+                .into_iter()
+                .map(|x| T::try_from_u16(x).unwrap())
+                .collect();
+            for w in 1usize..=131 {
+                let row = &samples[3..][..w];
+                let limits: Vec<_> = (0..w)
+                    .step_by(64)
+                    .map(|x| (x as isize, ((x + 64).min(w) - 1) as isize))
+                    .collect();
+                for dx in -3..=3 {
+                    let mut out = vec![T::default(); w.div_ceil(2)];
+                    chroma_tap(crate::simd_backend(), row, &mut out, &limits, 32, dx);
+                    for (x, y) in out.iter().enumerate() {
+                        let (lo, hi) = limits[x / 32];
+                        let pos = (2 * x as isize + dx).clamp(lo, hi);
+                        assert_eq!(y.to_u16(), row[pos as usize].to_u16());
+                    }
+                }
+            }
+        }
+        check::<u8>(8);
+        check::<u16>(10);
+    }
 
     /// The SIMD and scalar forms agree on the samples of `planes`, whose
     /// values fit `T`, with and without edge classes.
