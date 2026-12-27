@@ -381,7 +381,7 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
         if level != 0 {
             later = c;
         }
-        walk.commit(c, level, &costs, next)?;
+        walk.commit(pos, level, &costs, next);
     }
 
     let skip = rates.eob(block, 0);
@@ -497,7 +497,7 @@ pub(crate) fn hide_parity<R: CoeffRates + ?Sized, E: From<KernelError>>(
             }
         }
         if let (Some(walk), Some((costs, _))) = (&mut walk, &costs) {
-            walk.commit(c, level, costs, next)?;
+            walk.commit(pos, level, costs, next);
         }
     }
     let mv = best.ok_or(KernelError::HiddenParity)?;
@@ -536,6 +536,7 @@ struct LevelCosts {
 impl<'b> Walk<'b> {
     /// The walk of `block` over its zero grid `levels`.
     fn new(block: &'b RdoqBlock<'b>, levels: &'b mut CoeffLevels) -> Self {
+        levels.touch_rows((1 << block.log2_height) - 1);
         Self {
             block,
             width: 1 << block.log2_width,
@@ -648,16 +649,9 @@ impl<'b> Walk<'b> {
         )
     }
 
-    /// Records `level` at scan index `c` as the writer's grid and remainder state do.
+    /// Records the chosen level at the raster position from this block's scan.
     #[inline]
-    fn commit(
-        &mut self,
-        c: usize,
-        level: u32,
-        costs: &LevelCosts,
-        next_hr: u32,
-    ) -> Result<(), KernelError> {
-        let pos = usize::from(self.scan[c]);
+    fn commit(&mut self, pos: usize, level: u32, costs: &LevelCosts, next_hr: u32) {
         let capped = (level >> costs.shift).min(costs.max);
         self.hr_level_avg = next_hr;
         #[cfg(test)]
@@ -665,8 +659,7 @@ impl<'b> Walk<'b> {
             self.chosen[pos] = capped as u8;
         }
         self.levels
-            .set(pos >> self.block.log2_width, pos & (self.width - 1), capped)
-            .map_err(|_| shape_error(self.block))
+            .set_in_bounds(pos >> self.block.log2_width, pos & (self.width - 1), capped);
     }
 }
 
