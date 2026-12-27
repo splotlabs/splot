@@ -357,7 +357,7 @@ fn the_encoder_estimates_and_codes_global_motion() {
 /// noise, a temporal filter that weighs neighbours by it, leaf lambdas, and
 /// layer offsets that follow the importance, `explicit_ref_frame_map`, and finer key
 /// and base frames.
-const LEVEL_1_GOLDEN: u64 = 10_634_018_795_924_485_068;
+const LEVEL_1_GOLDEN: u64 = 13_820_474_521_780_950_425;
 
 pub(super) fn fnv1a(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &byte| {
