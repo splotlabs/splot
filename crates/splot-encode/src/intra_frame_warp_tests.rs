@@ -491,10 +491,10 @@ fn avm_decodes_warp_streams_like_splot() {
     }
 }
 
-/// A tiled qp-40 stream with `warp_interintra` 2, `compound_local_warp`
+/// A tiled qp-40 stream with `warp_interintra` `level`, `compound_local_warp`
 /// and every inter candidate in the trials, on `threads` threads, and the
 /// `WARPMV` inter-intra and compound `LOCALWARP` leaves it codes.
-fn warp_tools_stream(threads: usize) -> (WarpStream, [usize; 2]) {
+fn warp_tools_stream(level: u8, threads: usize) -> (WarpStream, [usize; 2]) {
     let mut config = config(136, 72, BitDepth::Eight, 6, 40);
     config.tiles = TileLayout::Uniform {
         cols_log2: 1,
@@ -503,7 +503,7 @@ fn warp_tools_stream(threads: usize) -> (WarpStream, [usize; 2]) {
     config.threads = splot_parallel::ThreadCount::from(threads);
     crate::tile_writer::CODED_WARP_TOOLS.set([0; 2]);
     let preset = with_warp(|p| {
-        p.warp_interintra = 2;
+        p.warp_interintra = level;
         p.compound_local_warp = true;
         p.mds0_budgets = crate::preset::Levels::all([u8::MAX; 3]);
         p.light_leaf = crate::preset::Levels::all(u8::MAX);
@@ -512,22 +512,47 @@ fn warp_tools_stream(threads: usize) -> (WarpStream, [usize; 2]) {
     (stream, crate::tile_writer::CODED_WARP_TOOLS.get())
 }
 
+fn assert_warp_tools_decode(level: u8, need_compound: bool) {
+    let (one, coded) = warp_tools_stream(level, 1);
+    assert!(
+        coded[0] > 0 && (!need_compound || coded[1] > 0),
+        "{coded:?}"
+    );
+    assert_warp_records_consumed(&one.frames, "warp tools");
+    assert_same_samples(&decode(&one.units), &one.expected, "warp tools");
+    assert!(
+        warp_tools_stream(level, 2).0.units == one.units,
+        "2 threads"
+    );
+}
+
+fn assert_avm_decodes_warp_tools(level: u8, tag: &str) {
+    let avmdec = required_avm_decoder();
+    let (stream, _) = warp_tools_stream(level, 1);
+    let avm = avm_decode(
+        &avmdec,
+        std::slice::from_ref(&stream.units),
+        (136, 72),
+        BitDepth::Eight,
+        tag,
+    );
+    assert!(avm == decode(&stream.units), "AVM output differs");
+}
+
 /// The warp search codes `WARPMV` inter-intra and compound `LOCALWARP`
 /// leaves in frames that later frames reference; the stream decodes to the
 /// encoder recon and codes the same bytes on 1, 2 and 8 threads.
 #[test]
 fn warp_interintra_and_compound_local_warp_decode_on_any_thread_count() {
-    let (one, coded) = warp_tools_stream(1);
-    assert!(coded.iter().all(|&count| count > 0), "{coded:?}");
-    assert_warp_records_consumed(&one.frames, "warp tools");
-    assert_same_samples(&decode(&one.units), &one.expected, "warp tools");
-    {
-        let threads = 2;
-        assert!(
-            warp_tools_stream(threads).0.units == one.units,
-            "{threads} threads"
-        );
-    }
+    assert_warp_tools_decode(2, true);
+}
+
+/// `warp_interintra = 3` re-searches all four modes under the winning wedge,
+/// codes `WARPMV` inter-intra leaves, decodes to the encoder recon, and
+/// matches across thread counts.
+#[test]
+fn warp_interintra_mode_research_decodes_on_any_thread_count() {
+    assert_warp_tools_decode(3, false);
 }
 
 /// AVM decodes the warp inter-intra and compound `LOCALWARP` stream like
@@ -535,16 +560,14 @@ fn warp_interintra_and_compound_local_warp_decode_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_warp_tools_like_splot() {
-    let avmdec = required_avm_decoder();
-    let (stream, _) = warp_tools_stream(1);
-    let avm = avm_decode(
-        &avmdec,
-        std::slice::from_ref(&stream.units),
-        (136, 72),
-        BitDepth::Eight,
-        "warp-tools",
-    );
-    assert!(avm == decode(&stream.units), "AVM output differs");
+    assert_avm_decodes_warp_tools(2, "warp-tools");
+}
+
+/// AVM decodes `warp_interintra = 3` streams like splot.
+#[test]
+#[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
+fn avm_decodes_warp_interintra_mode_research_like_splot() {
+    assert_avm_decodes_warp_tools(3, "warp-ii3");
 }
 
 /// At the first leaf of an inter frame no neighbour has warp samples, so a
