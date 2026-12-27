@@ -25,31 +25,33 @@ pub(crate) struct Corner([i32; 64]);
 
 impl Corner {
     /// Reads the corner of `layout` in `coeffs`, which holds every layout
-    /// position. The corner serves every kernel of the block.
+    /// position. Both scans end at bottom right, even after transposition.
     ///
     /// # Errors
     /// Returns [`KernelError::BufferLength`] if `coeffs` misses a layout position.
-    pub(crate) fn new(layout: &Layout, coeffs: &[i32]) -> Result<Self, KernelError> {
-        let positions = layout.inputs.iter().chain(layout.corner);
-        let needed = positions.max().map_or(0, |&p| usize::from(p) + 1);
+    pub(crate) fn new(
+        backend: SimdBackend,
+        layout: &Layout,
+        coeffs: &[i32],
+    ) -> Result<Self, KernelError> {
+        let last = layout.corner.last().copied().unwrap_or(0);
+        debug_assert_eq!(layout.corner.iter().max(), Some(&last));
+        let needed = usize::from(layout.inputs.iter().copied().max().unwrap_or(0).max(last)) + 1;
         if coeffs.len() < needed {
             let buffer = KernelBuffer::SecondaryTransformCoefficients;
             return Err(KernelError::buffer_length(buffer, needed, coeffs.len()));
         }
         let (mut corner, bound) = ([0; 64], layout.bound);
-        for (slot, &pos) in corner.iter_mut().zip(layout.corner) {
-            *slot = coeffs[usize::from(pos)].clamp(-bound, bound - 1);
-        }
+        super::encode_simd!(Some(backend), simd => {
+            let lo = i32x8::splat(simd, -bound);
+            let hi = i32x8::splat(simd, bound - 1);
+            let groups = layout.corner.as_chunks::<8>().0;
+            for (dst, idx) in corner.as_chunks_mut::<8>().0.iter_mut().zip(groups) {
+                let lanes = idx.map(|pos| coeffs[usize::from(pos)]);
+                i32x8::load_array_ref(simd, &lanes).max(lo).min(hi).store_array(dst);
+            }
+        });
         Ok(Self(corner))
-    }
-
-    /// The coefficients in the order of the kernel columns of `layout`.
-    fn columns(&self, layout: &Layout) -> [i32; 48] {
-        let mut x = [0; 48];
-        for (slot, &column) in x.iter_mut().zip(layout.outputs) {
-            *slot = self.0[column as usize % 64];
-        }
-        x
     }
 }
 
@@ -64,7 +66,20 @@ pub(crate) fn forward_scalar(
     primary: &[i32],
     coeffs: &mut [i32],
 ) -> Result<(), KernelError> {
-    let x = Corner::new(layout, primary)?.columns(layout);
+    let positions = layout.inputs.iter().chain(layout.corner);
+    let needed = positions.max().map_or(0, |&p| usize::from(p) + 1);
+    if primary.len() < needed {
+        return Err(KernelError::buffer_length(
+            KernelBuffer::SecondaryTransformCoefficients,
+            needed,
+            primary.len(),
+        ));
+    }
+    let mut x = [0; 48];
+    for (slot, &col) in x.iter_mut().zip(layout.outputs) {
+        let pos = layout.corner[col as usize];
+        *slot = primary[usize::from(pos)].clamp(-layout.bound, layout.bound - 1);
+    }
     zeroed(primary, coeffs)?;
     let rows = layout.kernel.chunks_exact(layout.outputs.len());
     for (&pos, row) in layout.inputs.iter().zip(rows) {
@@ -85,7 +100,7 @@ pub(crate) fn forward_simd(
     primary: &[i32],
     coeffs: &mut [i32],
 ) -> Result<(), KernelError> {
-    let corner = Corner::new(layout, primary)?;
+    let corner = Corner::new(backend, layout, primary)?;
     zeroed(primary, coeffs)?;
     project(backend, layout, &corner, |i, v| coeffs[i] = v);
     Ok(())
@@ -202,7 +217,17 @@ fn project_spec<S: Simd, const CHUNKS: usize, const SPLIT: bool>(
 
 #[inline]
 fn project(backend: SimdBackend, layout: &Layout, corner: &Corner, emit: impl FnMut(usize, i32)) {
-    let x = &corner.columns(layout);
+    let mut sorted = [0; 48];
+    let x = if layout.outputs.len() == 16
+        && let Some(first) = corner.0.first_chunk::<48>()
+    {
+        first
+    } else {
+        for (slot, &column) in sorted.iter_mut().zip(layout.outputs) {
+            *slot = corner.0[column as usize % 64];
+        }
+        &sorted
+    };
     super::encode_simd!(Some(backend), simd => match (layout.outputs.len(), layout.bound > 1 << 15) {
         (16, false) => project_spec::<_, 1, false>(simd, layout, x, emit),
         (16, true) => project_spec::<_, 1, true>(simd, layout, x, emit),
@@ -266,7 +291,7 @@ mod tests {
             forward_scalar(crate::test_simd_backend(),&layout, primary, &mut scalar).unwrap();
             let ranked = layout.inputs.iter().take(RANKED_OUTPUTS).map(|&pos| scalar[usize::from(pos)]);
             let expected: i64 = ranked.map(|v| (i64::from(v).pow(2) - floor as i64).max(0)).sum();
-            let corner = Corner::new(&layout, primary).unwrap();
+            let corner = Corner::new(crate::test_simd_backend(), &layout, primary).unwrap();
             prop_assert_eq!(excess(crate::test_simd_backend(), &layout, &corner, floor), expected.unsigned_abs());
             forward_simd(crate::test_simd_backend(),&layout, primary, &mut simd).unwrap();
             prop_assert_eq!(scalar, simd);
@@ -317,7 +342,7 @@ mod tests {
         .unwrap();
         let mut coeffs = [19; 64];
         assert!(matches!(
-            Corner::new(&layout, &coeffs[..16]),
+            Corner::new(crate::test_simd_backend(), &layout, &coeffs[..16]),
             Err(KernelError::BufferLength { .. })
         ));
         for (primary, out) in [(16, 16), (64, 16), (16, 64)] {
