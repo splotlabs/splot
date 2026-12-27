@@ -1103,9 +1103,10 @@ impl Encoder {
             remaining -= len;
             planned += len;
         }
-        let ended = self.pending.len() < window && planned >= self.pending.len();
+        let end_of_group = self.pending.len() < window && planned >= self.pending.len()
+            || planner.window_ends_at_scene();
         let layered = self.planner.mini_gop_size() > 1;
-        let goes_on = layered && !ended && !planner.window_ends_at_scene();
+        let goes_on = layered && !end_of_group;
         let next = self.planner.next_display();
         let first = self.coding.as_ref().map_or(next, |run| run.first);
         let coded_before = (next > self.seq_display_base).then(|| next - 1);
@@ -1199,7 +1200,7 @@ impl Encoder {
                         },
                     bit_depth: self.config.bit_depth,
                     is_screen,
-                    end_of_input: ended || planner.window_ends_at_scene(),
+                    end_of_group,
                 }
             })
             .collect();
@@ -1626,9 +1627,6 @@ impl Encoder {
     ) -> Result<(u16, CodedFrame)> {
         let mut tries = vec![(qp, coded.temporal_unit.len() as u64 * 8)];
         while let Some(next) = room.and_then(|room| coarser(&tries, room, self.config.bit_depth)) {
-            if std::env::var_os("SPLOT_RC_STATS").is_some() {
-                eprintln!("RCrecode");
-            }
             if let Some(capture) = &mut self.trace {
                 let attempt = |plan| FrameAttempt {
                     plan,

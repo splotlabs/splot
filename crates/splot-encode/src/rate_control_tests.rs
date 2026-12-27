@@ -31,7 +31,7 @@ fn plan(frame_index: u64, frame_type: FrameType, offset: i16) -> FramePlanInfo {
         qindex_offset: offset,
         bit_depth: BitDepth::Eight,
         is_screen: false,
-        end_of_input: false,
+        end_of_group: false,
     }
 }
 
@@ -136,7 +136,7 @@ fn short_cbr_stream_keeps_spending_after_an_expensive_key() {
                         frame.complexity *= 9;
                     }
                     frame.bit_depth = bit_depth;
-                    frame.end_of_input = end == 49;
+                    frame.end_of_group = end == 49;
                     frame
                 })
                 .collect();
@@ -153,32 +153,127 @@ fn short_cbr_stream_keeps_spending_after_an_expensive_key() {
             }
         }
         let target = 49 * frame_bits;
-        assert!(spent.abs_diff(target) * 20 < target, "{bit_depth:?} {spent}");
+        assert!(
+            spent.abs_diff(target) * 20 < target,
+            "{bit_depth:?} {spent}"
+        );
     }
 }
 
 #[test]
 fn the_opening_key_borrows_only_when_the_reference_can_live_on() {
-    let q = |len, end_of_input| {
-        let bit_depth = BitDepth::Ten;
+    let q = |len, bit_depth, end_of_group, first_pass: &[u64]| {
         let mut frames = vec![FramePlanInfo {
             bit_depth,
-            end_of_input,
+            end_of_group,
             complexity: 400_000,
             ..plan(0, FrameType::Key, -20)
         }];
         frames.extend((1..len).map(|i| FramePlanInfo {
             bit_depth,
-            end_of_input,
+            end_of_group,
             ..plan(i, FrameType::Inter, 0)
         }));
-        let mut vbr = Vbr::new(60, (30, 1)).unwrap();
+        let mut vbr = Vbr::new(60, (30, 1)).unwrap().with_first_pass(first_pass);
         vbr.plan_window(&frames);
         vbr.frame_qp(&frames[0])
     };
-    assert!(q(8, false) < q(8, true));
-    assert_eq!(q(1, false), q(1, true));
-    assert_eq!(q(24, false), q(24, true));
+    let ten = BitDepth::Ten;
+    let closed = q(8, ten, true, &[]);
+    assert!(q(8, ten, false, &[]) < closed);
+    assert_eq!(q(8, ten, false, &[1; 8]), closed);
+    for (n, depth) in [(1, ten), (32, ten), (8, BitDepth::Eight)] {
+        assert_eq!(q(n, depth, false, &[]), q(n, depth, true, &[]));
+    }
+}
+
+#[test]
+fn cbr_spreads_opening_debt_only_while_the_stream_continues() {
+    for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+        let q = |bits, end_of_group| {
+            let mut cbr = Cbr::new(60, (1000, 500), (30, 1)).unwrap();
+            let key = FramePlanInfo {
+                bit_depth,
+                ..plan(0, FrameType::Key, 0)
+            };
+            cbr.plan_window(&[key]);
+            let qp = cbr.frame_qp(&key);
+            cbr.update(&stats(0, qp, bits));
+            let frames: Vec<_> = (1..=8)
+                .map(|i| FramePlanInfo {
+                    bit_depth,
+                    end_of_group,
+                    ..plan(i, FrameType::Inter, 0)
+                })
+                .collect();
+            cbr.plan_window(&frames);
+            cbr.frame_qp(&frames[0])
+        };
+        assert_eq!(q(2_000, true), q(2_000, false));
+        let spread = q(10_000, false);
+        assert!(q(2_000, false) < spread && spread < q(10_000, true));
+    }
+}
+
+#[test]
+fn short_cbr_credit_yields_to_a_burst_of_motion() {
+    for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
+        let mut cbr = Cbr::new(200, (500, 250), (30, 1)).unwrap();
+        let key = FramePlanInfo {
+            bit_depth,
+            complexity: 200_000,
+            ..plan(0, FrameType::Key, 0)
+        };
+        cbr.plan_window(&[key]);
+        let qp = cbr.frame_qp(&key);
+        cbr.update(&stats(0, qp, 6_000));
+        for i in 1..=3 {
+            cbr.update_repeat(48, i);
+        }
+        let next = |complexity| {
+            let frame = FramePlanInfo {
+                bit_depth,
+                complexity,
+                end_of_group: true,
+                ..plan(4, FrameType::Inter, 0)
+            };
+            let mut probe = cbr.clone();
+            probe.plan_window(&[frame]);
+            probe.frame_qp(&frame)
+        };
+        assert!(next(10_000) < qp);
+        assert!(next(2_000_000) > qp);
+        assert_eq!(next(u64::MAX), max_qindex(bit_depth));
+    }
+}
+
+#[test]
+fn the_first_inter_projection_leaves_the_initial_buffer_deficit_alone() {
+    // At 60 kb/s the decoder starts 15,000 bits below its midpoint.
+    let mut cbr = Cbr::new(60, (1000, 250), (30, 1)).unwrap();
+    let key = plan(0, FrameType::Key, 0);
+    cbr.plan_window(&[key]);
+    let qp = cbr.frame_qp(&key);
+    cbr.update(&stats(0, qp, 8_000));
+    let projected = |complexity, layer, bit_depth| {
+        let anchor = FramePlanInfo {
+            complexity,
+            bit_depth,
+            ..plan(1, FrameType::Inter, 0)
+        };
+        let next = FramePlanInfo {
+            frame_index: 2,
+            display_index: 2,
+            layer,
+            ..anchor
+        };
+        cbr.vbr.window_drift(&[anchor, next], false)
+    };
+    assert_eq!(projected(25_000, 1, BitDepth::Eight), 21_000);
+    assert_eq!(projected(25_000, 0, BitDepth::Eight), 19_000);
+    assert_eq!(projected(25_000, 0, BitDepth::Ten), 18_000);
+    assert_eq!(projected(u64::MAX, 0, BitDepth::Eight), 18_000);
+    assert_eq!(cbr.vbr.drift, 21_000);
 }
 
 #[test]
@@ -467,17 +562,20 @@ fn rate_controlled_streams_do_not_depend_on_the_thread_count() {
         initial_ms: 125,
     };
     let modes = [
-        cases()[0],
-        cases()[1],
-        capped(30, 100, (500, 250)),
-        small_cbr,
+        (cases()[0], BitDepth::Eight),
+        (cases()[1], BitDepth::Eight),
+        (capped(30, 100, (500, 250)), BitDepth::Eight),
+        (small_cbr, BitDepth::Eight),
+        (cases()[1], BitDepth::Ten),
+        (small_cbr, BitDepth::Ten),
     ];
     let mut streams = Vec::new();
-    for mode in &modes {
+    for (mode, bit_depth) in modes {
         let stream = |threads: usize| {
             let mut config = Config::new(144, 32);
             config.preset = Preset::new(9).unwrap();
-            config.rate_control = *mode;
+            config.rate_control = mode;
+            config.bit_depth = bit_depth;
             config.tiles = TileLayout::Uniform {
                 cols_log2: 1,
                 rows_log2: 0,
@@ -502,7 +600,7 @@ fn rate_controlled_streams_do_not_depend_on_the_thread_count() {
         assert!(!one.is_empty());
         {
             let threads = 2;
-            assert!(stream(threads) == one, "{mode:?} at {threads} threads");
+            assert!(stream(threads) == one, "{mode:?} {bit_depth:?} at {threads}");
         }
         streams.push(one);
     }

@@ -161,8 +161,9 @@ def main():
     splot, avmdec = args.splot.resolve(), args.avmdec.resolve()
     names = sorted({sample for sample, _, _ in CASES})
     args.samples.mkdir(parents=True, exist_ok=True)
-    subprocess.run([sys.executable, pathlib.Path(__file__).with_name("check-external-vectors.py"), "ewouth-av2",
-                    args.samples, *(part for name in names for part in ("--fetch", name))], check=True)
+    for name in names:
+        subprocess.run([sys.executable, pathlib.Path(__file__).with_name("check-external-vectors.py"),
+                        "ewouth-av2", args.samples, "--fetch", name], check=True)
 
     failed = 0
     with tempfile.TemporaryDirectory() as temp, \
