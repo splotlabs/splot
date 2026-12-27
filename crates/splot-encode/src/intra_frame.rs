@@ -23,7 +23,7 @@ use splot_core::headers::sequence::{
     BitDepthIdc, CdefOnSkipTxfm, ChromaFormatIdc, LcrId, SequenceHeader, SuperblockSize,
 };
 use splot_core::types::ExtendedLayerId;
-use splot_parallel::{Background, ThreadCount, WorkerPool};
+use splot_parallel::{Background, WorkerPool};
 use splot_recon::{
     BitDepth, CCTX_MTX, DequantBlockParams, PixelFormat, PlaneId, secondary_transform_layout,
 };
@@ -470,7 +470,7 @@ impl FrameCoder for IntraFrameCoder {
 
     fn commit(&mut self, frame: &mut CodedFrame) -> Result<()> {
         if let Some(used) = frame.warp {
-            self.past.warp_gate.record(used);
+            self.state.warp_gate.record(used);
         }
         let index = self.past.frames;
         self.past.frames += 1;
@@ -642,14 +642,14 @@ impl FrameCoder for IntraFrameCoder {
 }
 
 /// The workers of an encoder of `config`, which do the [`Background`] while they
-/// are free, that many of them; `None` with one thread.
+/// are free; `None` with one thread.
 pub(crate) fn worker_pool(
     config: &Config,
-    background: Option<(ThreadCount, Background)>,
+    background: Option<Background>,
 ) -> Result<Option<WorkerPool>> {
     (config.threads.resolve().get() > 1)
         .then(|| match background {
-            Some((threads, background)) => WorkerPool::with_background(threads, background),
+            Some(background) => WorkerPool::with_background(config.threads, background),
             None => WorkerPool::new(config.threads),
         })
         .transpose()
@@ -873,7 +873,7 @@ impl IntraFrameCoder {
         tools.2.6 &= match self.preset.warp {
             0..=1 => turns,
             2 => true,
-            _ => self.past.warp_gate.allows(plan.layer),
+            _ => state.warp_gate.allows(plan.layer),
         };
         tools.0.delta_q_res = (!sb_quant.is_empty()).then_some(self.preset.delta_q_res);
         let segments = if self.preset.segmentation > 0 {

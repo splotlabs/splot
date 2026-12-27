@@ -286,6 +286,7 @@ fn codes_frames_in_order_with_stats() -> Result<()> {
 fn the_first_key_frame_selects_one_row_for_the_sequence() -> Result<()> {
     let mut config = Config::new(64, 64);
     config.preset = Preset::new(10)?;
+    config.threads = crate::ThreadCount::from(1);
     let [natural, screen] = config.validated_presets(|_, _| {})?;
     let screen = PresetParams {
         mini_gop_size: 4,

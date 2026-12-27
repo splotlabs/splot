@@ -42,7 +42,7 @@ pub(crate) const STEADY_BITS: u64 = 2;
 /// translation, for a refinement: one that starts above it seldom wins.
 const REFINE_MAX_PERCENT: u64 = 96;
 /// Temporal layers the gate tracks; deeper layers share the last entry.
-const WARP_LAYERS: usize = 4;
+pub(crate) const WARP_LAYERS: usize = 4;
 
 /// The warp predictions of `leaf` from list reference `ref_frame` whose luma
 /// SATD plus rate beats `beat`, the least cost of the leaf's other predictions,
@@ -372,9 +372,14 @@ pub(crate) struct WarpGate {
 }
 
 impl WarpGate {
+    /// The index of the counts of `layer`.
+    pub(crate) fn index(layer: u8) -> usize {
+        usize::from(layer).min(WARP_LAYERS - 1)
+    }
+
     /// Whether a frame of `layer` codes warp.
     pub(crate) fn allows(&self, layer: u8) -> bool {
-        let (warp, inter, skipped) = self.layers[usize::from(layer).min(WARP_LAYERS - 1)];
+        let (warp, inter, skipped) = self.layers[Self::index(layer)];
         inter < WARP_MIN_INTER
             || warp * 1000 >= inter * WARP_MIN_PERMILLE
             || skipped >= WARP_PROBE_FRAMES
@@ -382,7 +387,7 @@ impl WarpGate {
 
     /// Adds the frame `used`.
     pub(crate) fn record(&mut self, used: WarpUse) {
-        let (warp, inter, skipped) = &mut self.layers[usize::from(used.layer).min(WARP_LAYERS - 1)];
+        let (warp, inter, skipped) = &mut self.layers[Self::index(used.layer)];
         if used.enabled {
             *warp = *warp / 2 + used.leaves.0;
             *inter = *inter / 2 + used.leaves.1;
