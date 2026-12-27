@@ -217,7 +217,13 @@ impl IntraFrameCoder {
                     1 => CdefOnSkipTxfm::AlwaysOn,
                     _ => CdefOnSkipTxfm::Disabled,
                 },
-                avg_cdf: preset.cdf_carry.then_some(preset.cdf_avg_across_tiles),
+                avg_cdf: preset.cdf_carry.then_some(
+                    preset.cdf_avg_across_tiles
+                        && preset.cdf_update_tile == 0
+                        && config
+                            .tiles
+                            .has_multiple_tiles(preset.auto_tiles, (config.width, config.height)),
+                ),
                 ref_frame_mvs: preset.mv_prediction,
                 refmvbank: preset.mv_prediction,
                 drl_reorder: preset.mv_prediction.then_some(!preset.drl_reorder_always),

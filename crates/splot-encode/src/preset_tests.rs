@@ -123,6 +123,7 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(fast.warp_interintra <= slow.warp_interintra);
         assert!(fast.compound_local_warp <= slow.compound_local_warp);
         assert!(fast.cdf_carry <= slow.cdf_carry);
+        assert!(fast.cdf_avg_across_tiles <= slow.cdf_avg_across_tiles);
         assert!(fast.mv_prediction <= slow.mv_prediction);
         assert!(fast.drl_bits <= slow.drl_bits);
         assert!(fast.ext_partitions <= slow.ext_partitions);

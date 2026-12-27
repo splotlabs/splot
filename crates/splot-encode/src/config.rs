@@ -275,6 +275,14 @@ impl TileLayout {
             Self::Auto | Self::Explicit { .. } => (0, 0),
         }
     }
+
+    /// Whether this layout produces more than one tile for a `width`x`height` frame.
+    pub(crate) fn has_multiple_tiles(&self, auto_tiles: bool, size: (u32, u32)) -> bool {
+        match self {
+            Self::Auto | Self::Uniform { .. } => self.uniform_log2(auto_tiles, size) != (0, 0),
+            Self::Explicit { widths, heights } => !widths.is_empty() || !heights.is_empty(),
+        }
+    }
 }
 
 /// The content that the preset row fits.

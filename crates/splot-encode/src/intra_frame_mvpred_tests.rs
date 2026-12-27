@@ -406,7 +406,10 @@ fn avm_decodes_open_loop_seed_streams_like_splot() {
 /// the encoder recon and codes the same bytes on 1, 2 and 8 threads.
 #[test]
 fn sequence_flag_streams_decode_alike_on_any_thread_count() {
-    let base = fast_p6();
+    let base = PresetParams {
+        cdf_avg_across_tiles: false,
+        ..fast_p6()
+    };
     let presets = [
         PresetParams {
             drl_reorder_always: true,
@@ -421,6 +424,15 @@ fn sequence_flag_streams_decode_alike_on_any_thread_count() {
             ..base
         },
     ];
+    let single_tile_cfg = config(136, 72, BitDepth::Eight, 6, 150);
+    let single_tile_coder = IntraFrameCoder::with_preset(&single_tile_cfg, &presets[2]).unwrap();
+    assert_eq!(
+        single_tile_coder
+            .sequence
+            .transform_quant_entropy
+            .avg_cdf_type,
+        0
+    );
     for preset in presets {
         let preset: &'static PresetParams = Box::leak(Box::new(preset));
         let stream = |threads: usize| {

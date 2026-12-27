@@ -356,7 +356,7 @@ preset_table! {
         "Carry symbol probabilities from a reference frame into an inter frame."
         cdf_carry:             [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Average symbol probabilities across tiles. Requires cdf_carry."
-        cdf_avg_across_tiles:  [false, false, false, false, false, false, false, false, false, false, false],
+        cdf_avg_across_tiles:  [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true,  true],
         "Keep the primary reference and start from default symbol probabilities. Requires cdf_carry."
         primary_default_cdfs:  [false, false, false, false, false, false, false, false, false, false, false],
         "Keep symbol probabilities fixed during each frame."
