@@ -1053,8 +1053,7 @@ impl IntraTileSyntax {
             base_q_idx,
             start.prev_segment_ids.clone(),
         )?;
-        let backend =
-            crate::simd_backend().ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
+        let backend = refs.backend;
         let mut coeff = TileCoeffContextState::default();
         coeff
             .reset_for_tile_chroma(rows.clone(), cols.clone(), chroma)
