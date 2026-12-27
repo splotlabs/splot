@@ -187,24 +187,68 @@ impl TileCoeffContextState {
         Ok((&self.above[plane], &self.left[plane], levels, nonzero))
     }
 
-    pub fn visit_region(
-        &mut self,
-        rows: &Range<usize>,
-        cols: &Range<usize>,
+    /// The spans of the above and left lines of `plane` along luma 4x4 `rows` x `cols`.
+    fn region(
+        &self,
+        plane: usize,
+        (rows, cols): (&Range<usize>, &Range<usize>),
         (sub_x, sub_y): (usize, usize),
-        mut visit: impl FnMut(&mut [u8]),
-    ) {
+    ) -> [Range<usize>; 2] {
         let local = |r: &Range<usize>, shift: usize, origin: usize, len: usize| {
             (r.start >> shift).saturating_sub(origin).min(len)
                 ..r.end.div_ceil(1 << shift).saturating_sub(origin).min(len)
         };
+        let (sx, sy) = if plane == 0 { (0, 0) } else { (sub_x, sub_y) };
+        [
+            local(
+                cols,
+                sx,
+                self.plane_col_origins[plane],
+                self.plane_cols[plane],
+            ),
+            local(
+                rows,
+                sy,
+                self.plane_row_origins[plane],
+                self.plane_rows[plane],
+            ),
+        ]
+    }
+
+    pub fn visit_region(
+        &mut self,
+        rows: &Range<usize>,
+        cols: &Range<usize>,
+        subsampling: (usize, usize),
+        mut visit: impl FnMut(&mut [u8]),
+    ) {
         for p in 0..PLANE_COUNT {
-            let (sx, sy) = if p == 0 { (0, 0) } else { (sub_x, sub_y) };
-            let r = local(rows, sy, self.plane_row_origins[p], self.plane_rows[p]);
-            let c = local(cols, sx, self.plane_col_origins[p], self.plane_cols[p]);
-            for (line, span) in [(&mut self.above[p], &c), (&mut self.left[p], &r)] {
-                if let Some(cells) = line.get_mut(span.clone()) {
+            let [c, r] = self.region(p, (rows, cols), subsampling);
+            for (line, span) in [(&mut self.above[p], c), (&mut self.left[p], r)] {
+                if let Some(cells) = line.get_mut(span) {
                     visit(cells);
+                }
+            }
+        }
+    }
+
+    /// Copies the lines along luma 4x4 `rows` x `cols` from `other`, a state of the same tile.
+    pub fn copy_region(
+        &mut self,
+        other: &Self,
+        rows: &Range<usize>,
+        cols: &Range<usize>,
+        subsampling: (usize, usize),
+    ) {
+        for p in 0..PLANE_COUNT {
+            let [c, r] = self.region(p, (rows, cols), subsampling);
+            let lines = [
+                (&mut self.above[p], &other.above[p], c),
+                (&mut self.left[p], &other.left[p], r),
+            ];
+            for (to, from, span) in lines {
+                if let (Some(to), Some(from)) = (to.get_mut(span.clone()), from.get(span)) {
+                    to.copy_from_slice(from);
                 }
             }
         }

@@ -1199,20 +1199,6 @@ impl IntraFrameCoder {
                 coded,
             ))
         };
-        let new_coder = || {
-            let mut coder =
-                SourceResidualCoder::new(padded.subsampling(), qindex, bit_depth, preset, lambda);
-            coder.importance = importance.map(|f| tpl::SuperblockImportance::new(f, lambda));
-            coder.intrabc = bv_search;
-            coder.context = context;
-            coder.opfl_refine_type = tools.2.5;
-            coder.cancel = Some(&self.cancel);
-            coder.fast_zero_cache.configure(
-                fast_md_level >= 2,
-                context.frame == crate::preset::FrameKind::Leaf,
-            );
-            coder
-        };
         let writers = writers.into_iter().enumerate().collect();
         let with_source = |mut writer: KeyFrameTileWriter| {
             let samples = &mut writer.syntax_mut().samples;
@@ -1220,6 +1206,25 @@ impl IntraFrameCoder {
             Ok(writer)
         };
         let tiles = map_tiles(self.pool.as_ref(), writers, |(tile, writer)| {
+            let new_coder = || {
+                let mut coder = SourceResidualCoder::new(
+                    padded.subsampling(),
+                    qindex,
+                    bit_depth,
+                    preset,
+                    lambda,
+                );
+                coder.importance = importance.map(|f| tpl::SuperblockImportance::new(f, lambda));
+                coder.intrabc = bv_search;
+                coder.context = context;
+                coder.opfl_refine_type = tools.2.5;
+                coder.cancel = Some(&self.cancel);
+                coder.fast_zero_cache.configure(
+                    fast_md_level >= 2,
+                    context.frame == crate::preset::FrameKind::Leaf,
+                );
+                coder
+            };
             let mut writer = with_source(writer)?;
             if single_pass {
                 return crate::fast_md::code_tile_single_pass(crate::fast_md::SinglePassTile {
@@ -1244,24 +1249,21 @@ impl IntraFrameCoder {
                 });
             }
             let sb_rows = writer.superblock_grid().0;
-            let par_md = crate::mode_decision::ParMd::for_tile(
-                self.pool.as_ref(),
-                writer.syntax(),
-                (wavefront, sb_rows),
-                (
-                    &self.sequence,
-                    &core,
-                    &state.references,
-                    &initial,
-                    tile,
-                    padded,
-                ),
-            )?;
+            let trial_worker = || {
+                let refs = &state.references;
+                let mut syntax =
+                    IntraTileSyntax::with_start(&self.sequence, &core, refs, &initial, tile)?;
+                syntax.samples.set_source(padded)?;
+                Ok((syntax, new_coder()))
+            };
+            let workers = self.pool.as_ref();
+            let workers =
+                workers.map(|pool| crate::mode_decision::TrialWorkers::new(pool, &trial_worker));
             if wavefront && sb_rows > 1 {
                 let row_writer = || new_writer(tile).and_then(with_source);
                 let row_coder = || {
                     let mut c = new_coder();
-                    c.trial_scratch.par_md.clone_from(&par_md);
+                    c.workers = workers.as_ref();
                     c
                 };
                 return wavefront::code_tile(
@@ -1273,7 +1275,7 @@ impl IntraFrameCoder {
                 );
             }
             let mut coder = new_coder();
-            coder.trial_scratch.par_md = par_md;
+            coder.workers = workers.as_ref();
             let mut decisions = if may_replay {
                 FrameDecisions::default()
             } else {
@@ -1500,6 +1502,8 @@ pub(crate) struct SourceResidualCoder<'a> {
     pub(crate) trace: Option<crate::trace::SearchTrace>,
     /// Per-superblock scratch buffers reused across the superblock searches.
     pub(crate) trial_scratch: crate::mode_decision::TrialScratch,
+    /// The workers of the tile that take leaf trials when idle.
+    pub(crate) workers: Option<&'a crate::mode_decision::TrialWorkers<'a>>,
     /// The buffers of the first partition pass, reused in the same way.
     pub(crate) first_pass: Option<crate::fast_md::FirstPass>,
 }
@@ -1520,26 +1524,6 @@ impl<'a> SourceResidualCoder<'a> {
         preset: &'a PresetParams,
         lambda: Lambda,
     ) -> Self {
-        let mut coder = Self::new_empty(subsampling, qindex, bit_depth, preset, lambda);
-        coder.tip_satds = crate::fast_md::TipSatds::new(crate::fast_md::TIP_VECTORS);
-        coder.scratch = [vec![0; 2048], vec![0; 2048], vec![0; 2048]];
-        coder.levels_buf = vec![0; 2048];
-        coder.opfl_refine_type = match (preset.opfl, preset.opfl_refine_all) {
-            (false, _) => gop::REFINE_NONE,
-            (true, false) => gop::REFINE_SWITCHABLE,
-            (true, true) => gop::REFINE_ALL,
-        };
-        coder
-    }
-
-    /// Zero-allocation shell coder whose heavy buffers come from [`WorkerCoderBufs`].
-    pub(crate) fn new_empty(
-        subsampling: (u8, u8),
-        qindex: u32,
-        bit_depth: BitDepth,
-        preset: &'a PresetParams,
-        lambda: Lambda,
-    ) -> Self {
         Self {
             subsampling,
             qindex,
@@ -1551,11 +1535,11 @@ impl<'a> SourceResidualCoder<'a> {
             candidate: false,
             trial: false,
             scalar: false,
-            tip_satds: crate::fast_md::TipSatds::new(0),
+            tip_satds: crate::fast_md::TipSatds::new(crate::fast_md::TIP_VECTORS),
             fast_zero_cache: crate::fast_md::FastZeroCache::for_frame(preset, lambda, subsampling),
-            scratch: Default::default(),
+            scratch: [vec![0; 2048], vec![0; 2048], vec![0; 2048]],
             block: None,
-            levels_buf: Vec::new(),
+            levels_buf: vec![0; 2048],
             lost_levels: Vec::new(),
             rdoq_rate: None,
             pair: Default::default(),
@@ -1564,50 +1548,26 @@ impl<'a> SourceResidualCoder<'a> {
             palette: PaletteSearch::default(),
             intrabc: None,
             context: PresetContext::default(),
-            opfl_refine_type: gop::REFINE_NONE,
+            opfl_refine_type: match (preset.opfl, preset.opfl_refine_all) {
+                (false, _) => gop::REFINE_NONE,
+                (true, false) => gop::REFINE_SWITCHABLE,
+                (true, true) => gop::REFINE_ALL,
+            },
             cancel: None,
             trace: None,
             trial_scratch: crate::mode_decision::TrialScratch::default(),
+            workers: None,
             first_pass: None,
         }
     }
 
-    /// Swaps persistent heap buffers with `bufs` in O(1) without allocating.
-    pub(crate) fn swap_worker_bufs(&mut self, bufs: &mut WorkerCoderBufs) {
-        core::mem::swap(&mut self.scratch, &mut bufs.scratch);
-        core::mem::swap(&mut self.block, &mut bufs.block);
-        core::mem::swap(&mut self.levels_buf, &mut bufs.levels_buf);
-        core::mem::swap(&mut self.lost_levels, &mut bufs.lost_levels);
-        core::mem::swap(&mut self.pair, &mut bufs.pair);
-        core::mem::swap(&mut self.rates, &mut bufs.rates);
-        core::mem::swap(&mut self.palette, &mut bufs.palette);
-    }
-}
-
-/// Persistent heap scratch reused across parallel leaf-trial evaluations.
-pub(crate) struct WorkerCoderBufs {
-    scratch: [Vec<i32>; 3],
-    block: Option<Box<(PrimaryBlock, [Vec<i32>; 2])>>,
-    levels_buf: Vec<i32>,
-    lost_levels: Vec<i32>,
-    pair: [Vec<i32>; 2],
-    rates: (RowCaches, TcqScratch),
-    palette: PaletteSearch,
-    pub(crate) types: tx_choice::TypeMemo,
-}
-
-impl Default for WorkerCoderBufs {
-    fn default() -> Self {
-        Self {
-            scratch: [vec![0; 2048], vec![0; 2048], vec![0; 2048]],
-            block: None,
-            levels_buf: vec![0; 2048],
-            lost_levels: Vec::new(),
-            pair: Default::default(),
-            rates: Default::default(),
-            palette: PaletteSearch::default(),
-            types: tx_choice::TypeMemo::default(),
-        }
+    /// Takes the state of `from`, a coder of the same tile, that a leaf trial reads.
+    pub(crate) fn follow(&mut self, from: &Self) {
+        (self.qindex, self.lambda) = (from.qindex, from.lambda);
+        self.fast_zero_cache.clone_from(&from.fast_zero_cache);
+        self.importance = from.importance;
+        self.scalar = from.scalar;
+        self.types = from.types.as_ref().map(tx_choice::TypeMemo::for_trials);
     }
 }
 
@@ -1819,7 +1779,7 @@ impl ResidualCoder for SourceResidualCoder<'_> {
             ist: decision.ist,
             ..*tx
         };
-        self.remember_type(key, &chosen);
+        self.remember_type(key, &chosen)?;
         #[cfg(test)]
         if !self.trial && decision.ist != Ist::OFF {
             let plain = TransformBlock {

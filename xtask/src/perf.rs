@@ -129,7 +129,7 @@ pub(crate) fn run_perf(root: &Path, options: &PerfOptions) -> Result<()> {
         bail!("perf needs Linux with DYNAMORIO_HOME set");
     };
     let streams = root.join(&options.streams);
-    fetch_streams(root, &streams)?;
+    fetch_streams(root, &streams, STREAMS.map(|(_, file, _)| file))?;
     let head = options
         .head_bin
         .clone()
@@ -188,7 +188,12 @@ pub(crate) fn run_perf(root: &Path, options: &PerfOptions) -> Result<()> {
     Ok(())
 }
 
-fn fetch_streams(root: &Path, dir: &Path) -> Result<()> {
+/// Downloads the pinned EwoutH samples `files` that `dir` does not have.
+pub(crate) fn fetch_streams(
+    root: &Path,
+    dir: &Path,
+    files: impl IntoIterator<Item = &'static str>,
+) -> Result<()> {
     ensure_dir(dir)?;
     let mut args = os_args(
         &[],
@@ -198,10 +203,10 @@ fn fetch_streams(root: &Path, dir: &Path) -> Result<()> {
             dir.as_os_str(),
         ],
     );
-    for (_, file, _) in STREAMS {
+    for file in files {
         args.extend([OsString::from("--fetch"), OsString::from(file)]);
     }
-    run_status("python3", &[], &args).context("fetching perf streams failed")
+    run_status("python3", &[], &args).context("fetching the sample streams failed")
 }
 
 fn build_base(root: &Path, sha: &str, cached: Option<&Path>) -> Result<PathBuf> {
@@ -405,7 +410,8 @@ pub(crate) enum Verdict {
     Fail,
 }
 
-fn verdict(delta: f64, limit: f64, effective: f64) -> Verdict {
+/// Compares a rise with its limit and with the larger limit that a trailer accepts.
+pub(crate) fn verdict(delta: f64, limit: f64, effective: f64) -> Verdict {
     if delta > effective {
         Verdict::Fail
     } else if delta > limit {

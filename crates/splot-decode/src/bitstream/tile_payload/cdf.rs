@@ -156,18 +156,43 @@ impl TileCdfSubset {
     #[inline]
     pub fn encoder_row_at(&mut self, offset: usize, len: usize) -> Option<&mut [u16]> {
         let (base, _) = self.rows_span();
-        let TileCdfRows { store, block } = &mut *self.rows;
-        let stores: [&mut [u16]; 4] = [
-            &mut block.coeff.store,
-            &mut block.store,
-            &mut block.read_mv.store,
-            store,
-        ];
-        stores.into_iter().find_map(|store| {
+        self.stores_mut().into_iter().find_map(|store| {
             let first = store.as_ptr().addr().checked_sub(base)? / size_of::<u16>();
             let start = offset.checked_sub(first)?;
             store.get_mut(start..start.checked_add(len)?)
         })
+    }
+    fn stores_mut(&mut self) -> [&mut [u16]; 4] {
+        let TileCdfRows { store, block } = &mut *self.rows;
+        [
+            &mut block.coeff.store,
+            &mut block.store,
+            &mut block.read_mv.store,
+            store,
+        ]
+    }
+    /// Copies the parts of the row table that `differ` names from `other`, each of `part` entries.
+    pub fn copy_parts(&mut self, other: &Self, part: usize, differ: impl Fn(usize) -> bool) {
+        let (base, _) = self.rows_span();
+        let TileCdfRows { store, block } = &*other.rows;
+        let from: [&[u16]; 4] = [
+            &block.coeff.store,
+            &block.store,
+            &block.read_mv.store,
+            store,
+        ];
+        for (to, from) in self.stores_mut().into_iter().zip(from) {
+            let first = to.as_ptr().addr().wrapping_sub(base) / size_of::<u16>();
+            for index in first / part..(first + to.len()).div_ceil(part) {
+                let entries = (index * part).saturating_sub(first)
+                    ..((index + 1) * part - first).min(to.len());
+                if differ(index)
+                    && let (Some(to), Some(from)) = (to.get_mut(entries.clone()), from.get(entries))
+                {
+                    to.copy_from_slice(from);
+                }
+            }
+        }
     }
     /// Averages every row 3:1 with `other`.
     #[inline]

@@ -12,8 +12,8 @@
 //! measures those deviations.
 
 use fearless_simd::{
-    Simd, SimdBase as _, SimdCombine as _, SimdInt as _, SimdSplit as _, SimdWiden as _, u16x32,
-    u32x16,
+    Simd, SimdBase as _, SimdCombine as _, SimdInt as _, SimdSplit as _, SimdWiden as _, f32x4,
+    f32x8, f64x8, u16x32, u32x16,
 };
 use splot_core::headers::film_grain::{FilmGrainModel, FilmGrainScalingPoint};
 use splot_core::simd::SimdBackend;
@@ -83,26 +83,36 @@ pub(super) fn tap_set(lag: usize, luma: bool) -> Vec<usize> {
         .collect()
 }
 
+/// The 26 terms end on a vector boundary. The upper triangle needs
+/// 2, 10, 18 and 26 rows for its four groups of eight columns.
+const COLUMN_START: [usize; 4] = [0, 2, 12, 30];
+const PADDED: usize = 32;
+const PAD: usize = PADDED - TERMS;
+
 /// The accumulated outer products of the terms over the fitted samples.
 struct Normal {
-    sums: Vec<f64>,
+    sums: Vec<[f64; 8]>,
     count: usize,
 }
 
 impl Normal {
+    fn at(&self, i: usize, j: usize) -> f64 {
+        let col = i.max(j) + PAD;
+        self.sums[COLUMN_START[col / 8] + i.min(j)][col % 8]
+    }
+
     /// The coefficients and the relative prediction error of the terms `set`.
     fn solve(&self, set: &[usize]) -> Option<(Vec<f64>, f64)> {
-        let at = |i: usize, j: usize| self.sums[i.min(j) * TERMS + i.max(j)];
         let target = TERMS - 1;
-        let energy = at(target, target);
+        let energy = self.at(target, target);
         if energy <= 0.0 || self.count < SAMPLES_PER_TAP * set.len().max(1) {
             return None;
         }
         let matrix = set
             .iter()
-            .flat_map(|&i| set.iter().map(move |&j| at(i, j)))
+            .flat_map(|&i| set.iter().map(move |&j| self.at(i, j)))
             .collect();
-        let rhs: Vec<f64> = set.iter().map(|&i| at(i, target)).collect();
+        let rhs: Vec<f64> = set.iter().map(|&i| self.at(i, target)).collect();
         let coeffs = solve(matrix, rhs.clone())?;
         let explained: f64 = coeffs.iter().zip(&rhs).map(|(a, b)| a * b).sum();
         Some((coeffs, (energy - explained) / energy))
@@ -114,6 +124,26 @@ impl Normal {
 /// mean of the co-located normalized `luma` noise of subsampling `sub` as
 /// the luma tap.
 fn normal_equations(
+    backend: SimdBackend,
+    plane: &PlaneNoise,
+    luma: Option<&PlaneNoise>,
+    sub: (usize, usize),
+    tile: Option<(usize, usize)>,
+) -> Normal {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(simd) = backend.avx512_token() {
+        return simd.vectorize(
+            #[inline(always)]
+            || gather_terms(simd, plane, luma, sub, tile),
+        );
+    }
+    crate::kernels::encode_simd!(Some(backend),simd => gather_terms(simd, plane, luma, sub, tile))
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn gather_terms<S: Simd>(
+    simd: S,
     plane: &PlaneNoise,
     luma: Option<&PlaneNoise>,
     sub: (usize, usize),
@@ -121,9 +151,13 @@ fn normal_equations(
 ) -> Normal {
     let width = plane.width;
     let height = plane.residual.len() / width.max(1);
-    let mut sums = vec![0.0; TERMS * TERMS];
+    let mut sums = vec![[0.0; 8]; COLUMN_START[3] + TERMS];
+    let mut batch = [[0.0; PADDED]; 4];
+    let mut used = 0;
     let mut count = 0;
-    let mut terms = [0.0f64; TERMS];
+    if !plane.blocks.iter().any(|b| b.flat) {
+        return Normal { sums, count };
+    }
     for y in MAX_LAG..height {
         for x in MAX_LAG..width.saturating_sub(MAX_LAG) {
             let corners = [
@@ -138,38 +172,91 @@ fn normal_equations(
             if !one_tile || !corners.iter().all(|&(x, y)| plane.flat_at(x, y)) {
                 continue;
             }
-            terms[TAPS] = match luma {
+            let luma_term = match luma {
                 Some(luma) => {
                     let (lx, ly) = (x << sub.0, y << sub.1);
                     if !luma.flat_at(lx, ly) {
                         continue;
                     }
-                    let sum: f64 = (0..=sub.1)
-                        .flat_map(|i| (0..=sub.0).map(move |j| (i, j)))
-                        .map(|(i, j)| f64::from(luma.residual[(ly + i) * luma.width + lx + j]))
-                        .sum();
-                    sum / f64::from(1u32 << (sub.0 + sub.1))
+                    let base = ly * luma.width + lx;
+                    let tap = |pos: usize| luma.residual[base + pos];
+                    let (dx, dy) = (sub.0, sub.1 * luma.width);
+                    let cells = f32x4::load_array(simd, [tap(0), tap(dx), tap(dy), tap(dy + dx)]);
+                    let (lo, hi) = simd.widen_f32x4(cells);
+                    let [a, b, c, d] = lo.combine(hi).to_array();
+                    match sub {
+                        (1, 1) => (a + b + c + d) * 0.25,
+                        (1, 0) => (a + b) * 0.5,
+                        (0, 1) => (a + c) * 0.5,
+                        _ => a,
+                    }
                 }
                 None => 0.0,
             };
-            for (term, (row, col)) in terms.iter_mut().zip(offsets()) {
-                *term = f64::from(plane.residual[(y + row - MAX_LAG) * width + x + col - MAX_LAG]);
+            let terms = &mut batch[used];
+            let mut taps = [0.0f32; TAPS];
+            for dy in 0..=MAX_LAG {
+                let base = (y + dy - MAX_LAG) * width + x - MAX_LAG;
+                let n = if dy == MAX_LAG {
+                    MAX_LAG
+                } else {
+                    2 * MAX_LAG + 1
+                };
+                taps[dy * (2 * MAX_LAG + 1)..][..n].copy_from_slice(&plane.residual[base..][..n]);
             }
-            terms[TERMS - 1] = f64::from(plane.residual[y * width + x]);
-            for i in 0..TERMS {
-                for j in i..TERMS {
-                    sums[i * TERMS + j] += terms[i] * terms[j];
-                }
+            for (a, o) in taps
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(terms[PAD..].as_chunks_mut::<8>().0)
+            {
+                let (low, high) = simd.widen_f32x8(f32x8::load_array_ref(simd, a));
+                low.combine(high).store_array(o);
+            }
+            terms[PADDED - 2] = luma_term;
+            terms[PADDED - 1] = f64::from(plane.residual[y * width + x]);
+            used += 1;
+            if used == batch.len() {
+                accumulate_terms(simd, &batch, &mut sums);
+                used = 0;
             }
             count += 1;
         }
     }
+    for values in &batch[..used] {
+        accumulate_terms(simd, core::array::from_ref(values), &mut sums);
+    }
     Normal { sums, count }
+}
+
+/// Lanes span columns. Each sum receives separate products in sample order.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn accumulate_terms<S: Simd, const N: usize>(
+    simd: S,
+    batch: &[[f64; PADDED]; N],
+    sums: &mut [[f64; 8]],
+) {
+    for (k, &first) in COLUMN_START.iter().enumerate() {
+        let rows = &mut sums[first..][..(k + 1) * 8 - PAD];
+        let vectors: [_; N] = splot_core::simd::lanes_from_fn(
+            #[inline(always)]
+            |i| f64x8::load_array_ref(simd, &batch[i].as_chunks::<8>().0[k]),
+        );
+        for (i, row) in rows.iter_mut().enumerate() {
+            let mut acc = f64x8::load_array_ref(simd, row);
+            for j in 0..N {
+                acc += vectors[j] * batch[j][i + PAD];
+            }
+            acc.store_array(row);
+        }
+    }
 }
 
 /// The normal equations of each `noisy` plane; chroma takes the luma tap
 /// when luma is noisy, and a `tile` of luma size keeps the taps in one tile.
 fn normals(
+    backend: SimdBackend,
     planes: &[PlaneNoise],
     noisy: [bool; 3],
     sub: (usize, usize),
@@ -183,7 +270,7 @@ fn normals(
             let sub = if index > 0 { sub } else { (0, 0) };
             noisy[index].then(|| {
                 let tile = tile.map(|side| (side >> sub.0, side >> sub.1));
-                normal_equations(plane, luma.filter(|_| index > 0), sub, tile)
+                normal_equations(backend, plane, luma.filter(|_| index > 0), sub, tile)
             })
         })
         .collect()
@@ -211,8 +298,13 @@ fn taps_at(normals: &[Option<Normal>], lag: usize, with_luma: bool) -> ([Vec<f64
 /// prediction error `error * (n + k) / (n - k)` of `k` taps on `n` samples
 /// is within [`RING_GAIN`] of the best lag that the sample count allows;
 /// the model lag is the largest of them.
-pub(super) fn fit(planes: &[PlaneNoise], noisy: [bool; 3], sub: (usize, usize)) -> ArFit {
-    let normals = normals(planes, noisy, sub, None);
+pub(super) fn fit(
+    backend: SimdBackend,
+    planes: &[PlaneNoise],
+    noisy: [bool; 3],
+    sub: (usize, usize),
+) -> ArFit {
+    let normals = normals(backend, planes, noisy, sub, None);
     let lag = normals
         .iter()
         .enumerate()
@@ -304,7 +396,7 @@ pub(super) fn calibrate<T: ReconSample>(
             let noise = noise(&planes);
             let tile = Some(CALIBRATION_TILE);
             let (fitted, fitted_luma) = taps_at(
-                &normals(&noise, fit.noisy, fit.sub, tile),
+                &normals(backend, &noise, fit.noisy, fit.sub, tile),
                 usize::from(fit.lag),
                 fit.noisy[0],
             );
@@ -642,4 +734,61 @@ pub(super) fn solve(mut matrix: Vec<f64>, mut rhs: Vec<f64>) -> Option<Vec<f64>>
         x[row] = (rhs[row] - tail) / matrix[row * n + row];
     }
     Some(x)
+}
+
+#[test]
+fn normal_sums_keep_the_sample_order() {
+    let noise = |width, height| PlaneNoise {
+        width,
+        block: (width, height),
+        cols: 1,
+        blocks: vec![super::Block {
+            mean: 0.0,
+            sigma: 1.0,
+            lap: 0.0,
+            aniso: 0.0,
+            flat: true,
+        }],
+        residual: (0..width * height)
+            .map(|i| ((i * 73 % 251) as f32 - 127.0) / 53.0)
+            .collect(),
+    };
+    for w in 7..=10 {
+        let plane = noise(w, 6);
+        let luma = noise(2 * w, 12);
+        let actual = normal_equations(
+            crate::test_simd_backend(),
+            &plane,
+            Some(&luma),
+            (1, 1),
+            None,
+        );
+        assert_eq!(actual.count, 3 * (w - 6));
+        let mut reference = [[0.0; TERMS]; TERMS];
+        for y in 3..6 {
+            for x in 3..w - 3 {
+                let mut terms = [0.0; TERMS];
+                for (i, tap) in terms[..TAPS].iter_mut().enumerate() {
+                    *tap = f64::from(plane.residual[(y - 3 + i / 7) * w + x - 3 + i % 7]);
+                }
+                let base = 2 * y * luma.width + 2 * x;
+                terms[TAPS] = [0, 1, luma.width, luma.width + 1]
+                    .into_iter()
+                    .map(|i| f64::from(luma.residual[base + i]))
+                    .sum::<f64>()
+                    * 0.25;
+                terms[TAPS + 1] = f64::from(plane.residual[y * w + x]);
+                for (i, row) in reference.iter_mut().enumerate() {
+                    for (sum, &v) in row.iter_mut().zip(&terms) {
+                        *sum += terms[i] * v;
+                    }
+                }
+            }
+        }
+        for (i, row) in reference.iter().enumerate() {
+            for (j, &expected) in row.iter().enumerate() {
+                assert_eq!(actual.at(i, j).to_bits(), expected.to_bits(), "{w} {i} {j}");
+            }
+        }
+    }
 }

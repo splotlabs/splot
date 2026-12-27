@@ -258,7 +258,7 @@ pub(crate) fn estimate_with_original(
         return Ok(None);
     }
     let pad = chroma == PixelFormat::Yuv420 && noisy[1] != noisy[2];
-    let fit = ar::fit(&planes, noisy, sub);
+    let fit = ar::fit(backend, &planes, noisy, sub);
     let mut model = model_shape(fit.lag, [noisy[0], noisy[1] || pad, noisy[2] || pad], modes);
     let calibrate = match frame.planes() {
         SourcePlanes::Eight(_) => ar::calibrate::<u8>,

@@ -44,7 +44,7 @@ pub(crate) fn refine_tree(
         return Ok(None);
     }
     if inputs.level > 0 {
-        coder.types.get_or_insert_default().clear();
+        coder.types.get_or_insert_default().clear()?;
     }
     let mut scratch = core::mem::take(&mut coder.trial_scratch);
     scratch.leaves.clear();

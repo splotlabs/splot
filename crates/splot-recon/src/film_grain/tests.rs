@@ -9,8 +9,8 @@ use splot_core::types::ObuType;
 use super::template::tests::scalar_templates;
 use super::{
     ActiveFilmGrain, GrainGeometry, SCALING_LUT_LEN, Stripe, apply_film_grain_into_with,
-    init_scaling_lut, output_ranges, plane_axis_lengths, round2, scale_lut,
-    scaling_points_for_plane, stripe_count, stripe_row_slice,
+    output_ranges, plane_axis_lengths, round2, scale_lut, scaling_points_for_plane, stripe_count,
+    stripe_row_slice,
 };
 use crate::{
     BitDepth, DecodedFrame, DecodedFrameInfo, FramePlaneSamples, FramePlanes, OutputIndex,
@@ -48,13 +48,7 @@ pub(super) fn build_model(
         (0..if active { count } else { 0 })
             .map(|idx| match fill {
                 0 => (rng.next() % 256) as i32 - 128,
-                1 => {
-                    if idx & 1 == 0 {
-                        -128
-                    } else {
-                        127
-                    }
-                }
+                1 => [-128, 127][idx & 1],
                 2 => 127,
                 _ => -128,
             })
@@ -103,32 +97,16 @@ fn frame_at_depth<T: ReconSample>(
     depth: BitDepth,
     samples: &[u16],
 ) -> DecodedFrame<T> {
-    let conv = |src: &[u16]| {
-        src.iter()
-            .copied()
-            .map(T::try_from_u16)
-            .collect::<crate::Result<Vec<_>>>()
-            .unwrap()
-    };
+    let conv = |src: &[u16]| src.iter().map(|&x| T::try_from_u16(x).unwrap()).collect();
     let luma_size = PlaneSize::new(width, height).unwrap();
     let y_plane = plane(width, height, conv(&samples[..width * height]));
     let (u_plane, v_plane) = fmt
         .chroma_size(luma_size)
         .unwrap()
         .map_or((None, None), |cs| {
-            let len = cs.width() * cs.height();
-            (
-                Some(plane(
-                    cs.width(),
-                    cs.height(),
-                    conv(&samples[width * height..width * height + len]),
-                )),
-                Some(plane(
-                    cs.width(),
-                    cs.height(),
-                    conv(&samples[width * height + len..width * height + 2 * len]),
-                )),
-            )
+            let (w, h) = (cs.width(), cs.height());
+            let chroma = |start: usize| Some(plane(w, h, conv(&samples[start..start + w * h])));
+            (chroma(width * height), chroma(width * height + w * h))
         });
     let info = DecodedFrameInfo::new(
         OutputIndex::new(7),
@@ -159,6 +137,26 @@ fn output_samples<T: ReconSample>(frame: &DecodedFrame<T>) -> Vec<u16> {
         .copied()
         .map(ReconSample::to_u16)
         .collect()
+}
+
+fn scalar_lut(points: &[FilmGrainScalingPoint]) -> [i32; SCALING_LUT_LEN] {
+    let mut lut = [points.first().map_or(0, |p| p.scaling as i32); SCALING_LUT_LEN];
+    for (i, p) in points.iter().enumerate() {
+        let start = p.value.min(255) as usize;
+        let y = p.scaling as i32;
+        let Some(next) = points.get(i + 1) else {
+            lut[start..].fill(y);
+            break;
+        };
+        let dx = next.value.min(255) as i32 - start as i32;
+        if dx > 0 {
+            let delta = (next.scaling as i32 - y) * ((65536 + (dx >> 1)) / dx);
+            for x in 0..dx {
+                lut[start + x as usize] = y + ((x * delta + 32768) >> 16);
+            }
+        }
+    }
+    lut
 }
 
 fn blend_weights(sub: usize, pos: usize) -> (i32, i32) {
@@ -309,12 +307,8 @@ fn reference_output<T: ReconSample>(
     }
     let (min_v, max_y, max_c) = output_ranges(&grain, bd);
     let sc_shift = model.grain_scaling_minus_8 + 8;
-    let luts: Vec<[i32; SCALING_LUT_LEN]> = (0..num_planes)
-        .map(|pi| {
-            let mut lut = [0; SCALING_LUT_LEN];
-            init_scaling_lut(scaling_points_for_plane(model, pi), &mut lut);
-            lut
-        })
+    let luts: Vec<_> = (0..num_planes)
+        .map(|pi| scalar_lut(scaling_points_for_plane(model, pi)))
         .collect();
     let rows = |plane: &Plane<T>| -> Vec<Vec<i32>> {
         plane
@@ -500,7 +494,14 @@ fn film_grain_matches_oracle_across_formats_depths_and_tables() {
         model.film_grain_block_size = case & 2 != 0;
         model.chroma_scaling_from_luma = case.is_multiple_of(3);
         model.clip_to_restricted_range = case.is_multiple_of(5);
-        if case % 4 == 3 {
+        if case % 4 == 1 {
+            model.point_y = [2, 3, 10, 19, 30, 254, 255]
+                .into_iter()
+                .enumerate()
+                .map(|(i, x)| FilmGrainScalingPoint::new(x, 255 * (i as u32 & 1)))
+                .collect();
+            model.num_y_points = 7;
+        } else if case % 4 == 3 {
             for pt in &mut model.point_y {
                 pt.scaling = rng.next() % 256;
             }
@@ -522,8 +523,7 @@ fn film_grain_matches_oracle_across_formats_depths_and_tables() {
     )
     .unwrap();
     assert_eq!(second.y().samples().as_ptr(), ptr);
-    let mut lut = [0i32; SCALING_LUT_LEN];
-    init_scaling_lut(&base.point_y, &mut lut);
+    let lut = scalar_lut(&base.point_y);
     assert_eq!(scale_lut(&lut, 500, 8), lut[255]);
 }
 
