@@ -274,6 +274,7 @@ std::thread_local! {
 }
 
 /// [`rdoq`] with its buffers in `scratch`.
+#[inline(never)]
 fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
     scratch: &mut RdoqScratch,
     (kernels, backend): (&K, SimdBackend),
