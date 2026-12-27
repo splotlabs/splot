@@ -725,6 +725,7 @@ impl IntraFrameCoder {
     fn superblock_quant(&self, plan: &GopFrame, src: &SourceFrame, qindex: u16) -> Vec<(i16, i16)> {
         let grid = self.superblock_grid(plan, src);
         tpl::superblock_quant(
+            self.state.references.backend,
             self.importance(plan, src),
             (src, qindex),
             grid,
