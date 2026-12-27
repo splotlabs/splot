@@ -194,9 +194,9 @@ fn mrl_preset() -> &'static PresetParams {
     preset_with(|p| p.mrl_trials = crate::test_support::tool_row(6).mrl_trials)
 }
 
-/// Preset 9 with every IST set.
+/// Preset 9 with one IST trial.
 fn ist_preset() -> &'static PresetParams {
-    preset_with(|p| p.ist_sets = crate::encoder_syntax::IST_SETS)
+    preset_with(|p| (p.intra_ist_trials, p.intra_ist_mode_trials) = (1, 1))
 }
 
 /// Streams of `on` in every chroma format and both bit depths decode to the
@@ -303,9 +303,11 @@ fn avm_decodes_expanded_mrl_frames_like_splot() {
 /// IST streams decode to the encoder recon on any thread count.
 #[test]
 fn ist_frames_decode_to_the_encoder_recon_on_any_thread_count() {
-    assert_tool_streams(ist_preset(), preset_with(|p| p.ist_sets = 0), |seq| {
-        seq.transform_quant_entropy.enable_intra_ist
-    });
+    assert_tool_streams(
+        ist_preset(),
+        preset_with(|p| p.intra_ist_trials = 0),
+        |seq| seq.transform_quant_entropy.enable_intra_ist,
+    );
 }
 
 /// CCTX streams decode to the encoder recon on any thread count; a
@@ -1828,7 +1830,7 @@ fn wave_frame(config: &Config) -> SourceFrame {
 fn search_picks_ist_blocks() {
     let config = config(64, 64, BitDepth::Eight, 9, 90);
     let shared = preset_with(|p| {
-        (p.ist_sets, p.sdp) = (crate::encoder_syntax::IST_SETS, false);
+        (p.intra_ist_trials, p.intra_ist_mode_trials, p.sdp) = (1, 1, false);
         p.partition_early_exit = crate::preset::Levels::all(false);
     });
     let coder = IntraFrameCoder::with_preset(&config, shared).unwrap();

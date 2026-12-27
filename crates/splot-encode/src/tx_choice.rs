@@ -6,12 +6,11 @@
 //! The RD search prices each choice with the writer's own syntax.
 
 use crate::encoder_syntax::{
-    IST_SETS, IntraTileSyntax, Ist, TransformBlock, TxType, recon_params_for_segment, tx_log2,
+    IntraTileSyntax, Ist, TransformBlock, TxType, recon_params_for_segment, tx_log2,
 };
 use crate::headers::KeyFrameTxParams;
 use crate::intra_frame::SourceResidualCoder;
 use splot_core::headers::frame::TxMode;
-use splot_core::tile::InlineVec;
 use splot_recon::{BitDepth, PlaneId, transform_block_residual_with};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -77,12 +76,10 @@ pub(crate) struct LumaTypePlan<'a> {
     pub(crate) offered: &'a [TxType],
     /// Number of offered types to evaluate with exact RD cost.
     pub(crate) keep: usize,
-    /// Number of secondary transform sets to evaluate on this block.
-    pub(crate) ist_sets: u8,
+    /// Number of secondary transforms to code for each type of this block.
+    pub(crate) ist_trials: u8,
     /// Minimum `eob` probe passed to [`IntraTileSyntax::ist_coded`].
     pub(crate) ist_probe: usize,
-    /// Whether to evaluate every allowed IST kernel by RD cost.
-    pub(crate) ist_rd: bool,
     /// Whether the type search uses scalar quantization before re-coding the winner.
     pub(crate) scalar_types: bool,
     /// Residual-guided early-exit level (`PresetParams::tx_eob_skip`).
@@ -108,23 +105,18 @@ pub(crate) fn plan_luma_types<'a>(
     } else {
         keep
     };
-    let ist_sets = if inter {
-        u8::from(preset.inter_ist && !trial)
-    } else {
-        preset.ist_sets
-    };
-    let (ist_probe, ist_rd) = if inter {
-        (4, preset.inter_ist_rd)
-    } else {
-        (2, preset.intra_ist_rd)
+    let (ist_probe, ist_trials) = match (inter, trial) {
+        (true, true) => (4, 0),
+        (true, false) => (4, preset.inter_ist_trials),
+        (false, true) => (2, preset.intra_ist_trials.min(preset.intra_ist_mode_trials)),
+        (false, false) => (2, preset.intra_ist_trials),
     };
     LumaTypePlan {
         offered,
         keep,
-        ist_sets,
+        ist_trials,
         ist_probe,
-        ist_rd,
-        scalar_types: (keep > 1 || ist_sets > 0)
+        scalar_types: (keep > 1 || ist_trials > 0)
             && (!preset.tcq_type_trellis || (deadzone_trial && count > 2)),
         eob_skip: preset.tx_eob_skip,
     }
@@ -134,7 +126,7 @@ impl LumaTypePlan<'_> {
     /// `tx` with the first offered type where the block codes that type
     /// without a type or IST search.
     pub(crate) fn direct(&self, candidate: bool, tx: &TransformBlock) -> Option<TransformBlock> {
-        (candidate || (self.offered.len() == 1 && self.ist_sets == 0)).then(|| TransformBlock {
+        (candidate || (self.offered.len() == 1 && self.ist_trials == 0)).then(|| TransformBlock {
             tx_type: self.offered[0],
             ..*tx
         })
@@ -173,7 +165,10 @@ impl SourceResidualCoder<'_> {
         (tx.x, tx.y, tx.tx_size).hash(&mut key);
         (self.qindex, self.lambda.sse_per_bit_q16()).hash(&mut key);
         (syntax.leaf_is_inter(), self.trial).hash(&mut key);
-        (plan.keep, plan.ist_sets).hash(&mut key);
+        (plan.keep, plan.ist_trials).hash(&mut key);
+        if plan.ist_trials > 0 && !syntax.leaf_is_inter() {
+            syntax.planned_luma_context()?.hash(&mut key);
+        }
         plan.offered.iter().for_each(|&t| key.write_u8(t as u8));
         syntax.samples.hash_block(tx, &mut key)?;
         Ok(Some(key.finish()))
@@ -230,32 +225,11 @@ pub(crate) fn codes_type(
         && (tx.ist == Ist::OFF || syntax.ist_coded(tx, eob)?))
 }
 
-/// The secondary transforms of every `most_probable_stx_set`: three
-/// `sec_tx_type` kernels per set.
-const IST_KERNELS: usize = 3 * IST_SETS as usize;
-
-/// Every secondary transform of the first `sets` sets that `tx` can code.
-pub(crate) fn ist_kernels(
-    syntax: &mut IntraTileSyntax,
-    tx: &TransformBlock,
-    sets: u8,
-) -> Result<InlineVec<Ist, IST_KERNELS>> {
-    let mut out = InlineVec::empty(Ist::OFF);
-    for set in 0..sets.min(syntax.ist_sets(tx)?) {
-        for sec_tx_type in 1..=3 {
-            let ist = Ist { sec_tx_type, set };
-            if syntax
-                .secondary_transform(&TransformBlock { ist, ..*tx })?
-                .is_some()
-            {
-                out.push(ist).ok_or(TileWriterError::Unsupported(
-                    "more IST kernels than IST_KERNELS",
-                ))?;
-            }
-        }
-    }
-    Ok(out)
-}
+/// The first `most_probable_stx_set` values, which a search ranks. A ranking of
+/// all seven saves no more bits.
+pub(crate) const RANKED_IST_SETS: u8 = 4;
+/// The secondary transforms of those sets, three `sec_tx_type` kernels in each.
+pub(crate) const IST_KERNELS: usize = 3 * RANKED_IST_SETS as usize;
 
 #[cfg(test)]
 thread_local! {

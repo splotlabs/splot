@@ -22,7 +22,7 @@ const MAX_ADJ_LOG2_DIM: u32 = 5;
 const IDTX_TX_TYPE: usize = 9;
 
 /// AV2 § 7.15.4 DPCM cumulative-sum direction.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum DpcmDirection {
     /// `V_PRED`: cumulative sum down each column (`Residuali += Residuali-1`).
     Vertical,

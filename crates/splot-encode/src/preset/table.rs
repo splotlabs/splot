@@ -280,18 +280,16 @@ preset_table! {
                                [ true,  true,  true,  true,  true,  true,  true,  true, false, false, false]]),
         "Residual threshold for testing inter transform splits. Zero disables this test."
         inter_tx_split:        [   24,    24,    24,    24,    24,    24,    24,    24,     0,     0,     0],
-        "Number of intra secondary transform sets to test."
-        ist_sets:              [    4,     1,     1,     0,     0,     0,     0,     0,     0,     0,     0],
-        "Use rate-distortion trials to select intra secondary transforms."
-        intra_ist_rd:          [ true, false, false, false, false, false, false, false, false, false, false],
+        "Number of secondary transforms to test for each intra luma transform type. Zero disables them." [0, 12]
+        intra_ist_trials:      [   12,     2,     2,     2,     2,     2,     2,     2,     2,     0,     0],
+        "Limit for intra_ist_trials in a mode trial." [0, 12]
+        intra_ist_mode_trials: [   12,     1,     1,     1,     1,     1,     1,     1,     1,     0,     0],
         "Test cross-chroma transform rotation in the final leaf trial."
         cctx:                  [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true, false],
         "Number of cross-chroma transform candidates to test."
         cctx_candidates:       [    1,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
-        "Allow secondary transforms on inter luma blocks."
-        inter_ist:             [ true, false, false, false, false, false, false, false, false, false, false],
-        "Test each allowed inter secondary transform with a rate-distortion trial. Requires inter_ist."
-        inter_ist_rd:          [ true, false, false, false, false, false, false, false, false, false, false],
+        "Number of secondary transforms to test for each inter luma block with DCT_DCT. Zero disables them." [0, 3]
+        inter_ist_trials:      [    3,     1,     1,     1,     1,     1,     1,     1,     1,     0,     0],
         "Allow data-driven transforms on inter blocks."
         inter_ddt:             [ true, false, false,  true,  true,  true,  true, false, false, false, false],
     }

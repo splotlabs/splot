@@ -16,7 +16,7 @@ const TXB_SKIP_CONTEXTS: usize = 10;
 
 pub_enums! {
     /// An intra prediction mode (§ 6.19.5.5 `YMode` or non-CFL `UVMode`).
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
     #[repr(u8)]
     pub enum IntraYMode {
         Dc = 0, Vertical = 1, Horizontal = 2, D45 = 3, D135 = 4, D113 = 5, D157 = 6,

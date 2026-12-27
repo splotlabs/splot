@@ -1039,7 +1039,7 @@ impl IntraTileSyntax {
     }
 
     /// The luma transform-type context of the planned leaf.
-    pub(super) fn planned_luma_context(&self) -> Result<LumaTransformTypeContext> {
+    pub(crate) fn planned_luma_context(&self) -> Result<LumaTransformTypeContext> {
         self.recon
             .leaf
             .as_ref()

@@ -178,9 +178,9 @@ impl IntraFrameCoder {
                 ibp: true,
                 intra_edge_filter: true,
                 mrls: preset.mrl_trials > 0,
-                intra_ist: preset.ist_sets > 0,
+                intra_ist: preset.intra_ist_trials > 0,
                 inter_ddt: preset.inter_ddt,
-                inter_ist: preset.inter_ist,
+                inter_ist: preset.inter_ist_trials > 0,
                 tip: preset.tip > 0 && preset.mv_prediction,
                 tip_output: preset.tip > 0 && preset.mv_prediction && preset.tip_output > 0,
                 tip_explicit_qp: preset.tip > 0
@@ -1545,8 +1545,8 @@ thread_local! {
     pub(crate) static CCTX_LATER_ROTATIONS: core::cell::Cell<usize> =
         const { core::cell::Cell::new(0) };
     /// Luma blocks outside mode trials whose RD-chosen IST kernel is
-    /// not the one that keeps the most energy (tests only).
-    pub(crate) static IST_RD_OTHER: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    /// not the first of its candidates, by `most_probable_stx_set` (tests only).
+    pub(crate) static IST_LATER_KERNELS: core::cell::Cell<[usize; 4]> = const { core::cell::Cell::new([0; 4]) };
 }
 
 impl ResidualCoder for SourceResidualCoder<'_> {
@@ -1681,7 +1681,7 @@ impl ResidualCoder for SourceResidualCoder<'_> {
                 let d = self.code_type(syntax, &tx)?;
                 (d, self.fast_zero_cache.take_last_eob())
             };
-            let ist = plan.ist_sets > 0
+            let ist = plan.ist_trials > 0
                 && known_eob(syntax.samples.backend(), &tx, &decision.levels, cand_eob)? > 1
                 && syntax.ist_coded(&tx, plan.ist_probe)?;
             if plan.offered.len() == 1 && !ist {
@@ -1723,15 +1723,8 @@ impl ResidualCoder for SourceResidualCoder<'_> {
                 Ok::<_, TileWriterError>(())
             };
             consider(self, syntax, decision, cand_eob)?;
-            if ist && plan.ist_rd {
-                for &ist in &*tx_choice::ist_kernels(syntax, &tx, plan.ist_sets)? {
-                    let d = self.code_type(syntax, &TransformBlock { ist, ..tx })?;
-                    let cand_eob = self.fast_zero_cache.take_last_eob();
-                    consider(self, syntax, d, cand_eob)?;
-                }
-            } else if ist {
-                let ist = self.ist_choice(syntax, &tx, plan.ist_sets)?;
-                if ist != Ist::OFF {
+            if ist {
+                for &(_, ist) in &*self.ist_candidates(syntax, &tx, plan.ist_trials.into())? {
                     let d = self.code_type(syntax, &TransformBlock { ist, ..tx })?;
                     let cand_eob = self.fast_zero_cache.take_last_eob();
                     consider(self, syntax, d, cand_eob)?;
@@ -1748,13 +1741,15 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         };
         self.remember_type(key, &chosen);
         #[cfg(test)]
-        if !self.trial && plan.ist_rd && decision.ist != Ist::OFF {
+        if !self.trial && decision.ist != Ist::OFF {
             let plain = TransformBlock {
                 tx_type: decision.tx_type,
                 ..*tx
             };
-            if self.ist_choice(syntax, &plain, plan.ist_sets)? != decision.ist {
-                IST_RD_OTHER.set(IST_RD_OTHER.get() + 1);
+            if self.ist_candidates(syntax, &plain, 1)?.first().map(|k| k.1) != Some(decision.ist) {
+                let mut later = IST_LATER_KERNELS.get();
+                later[usize::from(decision.ist.set)] += 1;
+                IST_LATER_KERNELS.set(later);
             }
         }
         #[cfg(test)]
