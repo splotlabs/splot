@@ -155,11 +155,11 @@ preset_table! {
         hme_depth_floor:       frames([[    0,     0,     0,     0,     8,     8,     8,     8,     8,     8,     8]; 4]),
         "Fast partition search level per frame kind (0 off, 1 intra variance PD0, 2 quadtree with merged quadrants, 3 quadtree only, 4 direct open-loop tree)." [0, 4]
         fast_partition:        frames_high([
-                               [    0,     1,     0,     1,     1,     1,     1,     2,     3,     4,     4],
+                               [    0,     1,     0,     1,     1,     1,     1,     2,     2,     4,     4],
                                [    0,     0,     0,     1,     1,     1,     1,     3,     3,     4,     4],
                                [    0,     0,     0,     1,     2,     3,     3,     3,     4,     4,     4],
                                [    0,     0,     0,     1,     2,     3,     3,     3,     4,     4,     4]], [
-                               [    0,     1,     0,     1,     1,     2,     2,     2,     3,     4,     4],
+                               [    0,     1,     0,     1,     1,     2,     2,     2,     2,     4,     4],
                                [    0,     0,     0,     1,     1,     3,     3,     3,     3,     4,     4],
                                [    0,     0,     0,     1,     2,     3,     3,     3,     4,     4,     4],
                                [    0,     0,     0,     1,     2,     3,     3,     3,     4,     4,     4]]),
