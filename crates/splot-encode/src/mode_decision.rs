@@ -486,26 +486,20 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         self.syntax.set_scalar_trial(false);
         let cost = cost?;
         let (pct, (sx, sy)) = (self.preset.chroma_lambda_pct, self.coder.subsampling);
-        let price = |cost: RdCost, lambda: Lambda| {
-            if planes.start > 0 {
-                cost.cost(lambda.for_chroma(pct, sx, sy))
-            } else {
-                cost.cost(lambda)
-            }
+        let lambda = if planes.start > 0 {
+            self.lambda.for_chroma(pct, sx, sy)
+        } else {
+            self.lambda
         };
-        let j = price(cost, self.lambda);
-        let superblock = self.coder.superblock_lambda();
         if let Some(trace) = &mut self.coder.trace {
             let stage = if candidate {
                 ModeStage::Deadzone
             } else {
                 ModeStage::Full
             };
-            let cost = cost.weighted(self.lambda, superblock);
-            let j = price(cost, superblock);
-            trace.mode_trial(leaf, choice, (planes, stage), (cost, j));
+            trace.mode_trial(leaf, choice, (planes, stage), (cost, lambda));
         }
-        Ok(j)
+        Ok(cost.cost(lambda))
     }
 }
 

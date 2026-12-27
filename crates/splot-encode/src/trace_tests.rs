@@ -40,6 +40,7 @@ fn attempt(display_index: u64) -> FrameAttempt {
 fn searched(cap: usize, events: u32) -> SearchTrace {
     let mut trace = SearchTrace {
         tile: 0,
+        lambda: Lambda::from_qindex(80, BitDepth::Eight).unwrap(),
         region: None,
         kinds: request(0).kinds,
         cap,

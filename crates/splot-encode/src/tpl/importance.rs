@@ -109,11 +109,6 @@ impl SourceResidualCoder<'_> {
             importance.start((root.col4() * 4, root.row4() * 4, side, side), lambda);
         }
     }
-
-    /// The lambda of the superblock, for the costs of leaves with their own.
-    pub(crate) fn superblock_lambda(&self) -> Lambda {
-        self.importance.map_or(self.lambda, |blocks| blocks.lambda)
-    }
 }
 
 /// The `(qindex offset, lambda log2 Q8)` of each superblock of `src`, a frame at

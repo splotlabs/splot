@@ -276,8 +276,8 @@ pub struct TrialCost {
     pub rate: u64,
     /// The sum of squared sample errors, or its estimate for
     /// [`ModeStage::Estimated`]. With the preset's `psy_rd` it also
-    /// has the AC energy loss of luma. A leaf that the search prices with its
-    /// own multiplier has it scaled to the multiplier of the superblock.
+    /// has the AC energy loss of luma. A leaf or chroma that the search prices
+    /// with its own multiplier has it scaled to that of the superblock.
     pub distortion: u64,
     /// `distortion * 2^24 + lambda_q16 * rate`, with the multiplier of the
     /// superblock's [`SuperblockSearch`].
@@ -479,6 +479,8 @@ pub(crate) struct FrameSpec {
 #[derive(Debug)]
 pub(crate) struct SearchTrace {
     tile: usize,
+    /// The multiplier of the superblock.
+    lambda: Lambda,
     region: Option<PlaneRect>,
     kinds: Kinds,
     cap: usize,
@@ -556,7 +558,7 @@ impl SearchTrace {
     }
 
     /// Records a trial of `candidate` over `planes` of `leaf` at `stage`, with
-    /// its cost and `J`.
+    /// its cost and the multiplier that the search priced it with.
     #[cold]
     #[inline(never)]
     pub(crate) fn mode_trial(
@@ -564,16 +566,18 @@ impl SearchTrace {
         leaf: &LeafBlock,
         candidate: LeafChoice,
         (planes, stage): (Range<usize>, ModeStage),
-        cost: (RdCost, u128),
+        (cost, own): (RdCost, Lambda),
     ) {
         let block = leaf.block_id(self.tile);
+        let cost = cost.weighted(own, self.lambda);
+        let cost = TrialCost::new((cost, cost.cost(self.lambda)));
         self.push(DecisionKind::ModeTrials, block, |block| {
             DecisionEvent::Mode(ModeTrial {
                 block,
                 candidate: candidate.into(),
                 planes: [0, 1, 2].map(|plane| planes.contains(&plane)),
                 stage,
-                cost: TrialCost::new(cost),
+                cost,
                 outcome: None,
             })
         });
@@ -742,6 +746,7 @@ impl FrameCollector {
         let request = &self.spec.request;
         let mut trace = SearchTrace {
             tile,
+            lambda,
             region: request.region,
             kinds: request.kinds,
             cap: self.spec.cap,
