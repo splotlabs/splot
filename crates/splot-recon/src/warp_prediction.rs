@@ -20,6 +20,8 @@ use crate::math::{round2_i32, round2_signed, round2_signed_i32};
 pub(crate) mod avx512;
 pub(crate) mod eight_bit;
 mod ext_unit;
+#[cfg(target_arch = "x86_64")]
+mod fixed;
 
 /// AV2 § 7.13.3.19 block-warp predictor side length in samples.
 pub const WARPED_BLOCK_SIZE: usize = 8;
@@ -964,6 +966,21 @@ fn warp_predict_section<S: Simd, T: ReconSample>(
         None
     };
     if let Some((samples, stride, base)) = direct {
+        #[cfg(target_arch = "x86_64")]
+        if shear.beta == 0
+            && shear.delta == 0
+            && !skip_full_8tap
+            && vertical_two_tap.is_none()
+            && let Some(words) = T::u16_slice(samples)
+            && let Some(wide) = backend.avx512_token()
+        {
+            let rows = fixed::section(wide, &words[base..], stride, &projected, shear, round1);
+            let mut store = store;
+            for (row, values) in rows.into_iter().enumerate() {
+                store(row, i32x8::load_array(simd, values))?;
+            }
+            return Ok(());
+        }
         splot_core::in_scope!(simd, {
             if shear.alpha == 0
                 && shear.beta == 0
