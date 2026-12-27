@@ -243,31 +243,32 @@ impl SourceResidualCoder<'_> {
         if !tx_choice::codes_type(syntax, tx, eob)? {
             return Ok(None);
         }
-        let mut cost = RdCost {
-            distortion: self.coded_sse(syntax, tx, levels, eob)?,
-            rate: Bits(0),
+        let lambda = self.lambda;
+        let below = |distortion, rate| {
+            Some(RdCost { distortion, rate }.cost(lambda)).filter(|&cost| cost < limit)
         };
-        if cost.cost(self.lambda) >= limit {
+        let known = match self.rdoq_rate {
+            Some(untyped) => Some(typed_rate(syntax, tx, eob, untyped)?),
+            None => None,
+        };
+        let least = known.unwrap_or(Bits(0));
+        if below(0, least).is_none() {
             return Ok(None);
         }
-        let mut walked = || {
-            block_rate(
-                syntax,
-                &mut RateSink::frozen(),
-                tx,
-                levels,
-                false,
-                Some(eob),
-            )
-        };
-        cost.rate = match self.rdoq_rate {
-            Some(untyped) => {
-                debug_assert_eq!(walked()?, typed_rate(syntax, tx, eob, untyped)?);
-                typed_rate(syntax, tx, eob, untyped)?
+        let distortion = self.coded_sse(syntax, tx, levels, eob)?;
+        if below(distortion, least).is_none() {
+            return Ok(None);
+        }
+        let mut sink = RateSink::frozen();
+        let mut walked = || block_rate(syntax, &mut sink, tx, levels, false, Some(eob));
+        let rate = match known {
+            Some(rate) => {
+                debug_assert_eq!(walked()?, rate);
+                rate
             }
             None => walked()?,
         };
-        Ok(Some(cost.cost(self.lambda)).filter(|&cost| cost < limit))
+        Ok(below(distortion, rate))
     }
 
     /// The squared error of `tx` coded as `levels` with `eob`.
