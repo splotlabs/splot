@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! The first partition pass, from one transform per block: the squares of camera
-//! content and their halves here, the blocks of a screen frame in
+//! The first partition pass, from one transform for each block of at most 64x64
+//! and for each such part of a larger one: the squares of camera content and their halves here, the blocks of a screen frame in
 //! [`super::screen_tree`].
 //!
 //! A sum of absolute differences does not see what a large transform saves on
@@ -105,15 +105,7 @@ impl FirstPass {
         let mut pass = Pass::new(self, syntax, lambda, (preset, context));
         (pass.motion, pass.mask) = (motion, FastSplitMask::new(left, top));
         pass.min_side = pass.min_side.max(8);
-        let quarter = side.min(MAX_SIDE);
-        for y in (top..top + side).step_by(quarter) {
-            for x in (left..left + side).step_by(quarter) {
-                pass.square((x, y, quarter))?;
-                if quarter < side && pass.mask.split((x, y, quarter)).is_some() {
-                    pass.mask.set_split((left, top, side));
-                }
-            }
-        }
+        pass.square((left, top, side))?;
         Ok(pass.mask)
     }
 }
@@ -132,7 +124,7 @@ impl<'a> Pass<'a> {
             motion: None,
             lambda,
             leaf_cost: u64::from(preset.pd0_leaf_bits) << 8,
-            min_side: (1 << preset.min_block_log2.at(context)).min(MAX_SIDE),
+            min_side: 1 << preset.min_block_log2.at(context),
             max_side: 1 << preset.max_block_log2,
             buffers,
             mask: FastSplitMask::new(0, 0),
@@ -146,8 +138,10 @@ impl<'a> Pass<'a> {
             return Ok((0, None));
         }
         let rect = (x, y, s, s);
-        let vector = self.motion.and_then(|motion| motion.open_loop_vector(rect));
-        let leaf = if s <= self.max_side {
+        let vector = self.vector(rect);
+        let half = s / 2;
+        let whole = s <= MAX_SIDE || x + half < self.frame.0 && y + half < self.frame.1;
+        let leaf = if s <= self.max_side && whole {
             self.leaf(rect, vector)?
         } else {
             u64::MAX
@@ -159,7 +153,6 @@ impl<'a> Pass<'a> {
         if s <= self.min_side || flat {
             return Ok((leaf, vector));
         }
-        let half = s / 2;
         let (mut costs, mut vectors) = ([0; 4], [vector; 5]);
         let mut split = 0u64;
         for (i, (dx, dy)) in [(0, 0), (half, 0), (0, half), (half, half)]
@@ -180,6 +173,29 @@ impl<'a> Pass<'a> {
             best = self.cut((x, y, s), best, &costs, &vectors)?;
         }
         Ok((best, vector))
+    }
+
+    /// The lookahead vector of the square `rect`: above [`MAX_SIDE`], the one of
+    /// its quadrants with the lowest SAD.
+    fn vector(&self, rect: LumaRect) -> Option<WholeVector> {
+        let (motion, (x, y, s, _)) = (self.motion?, rect);
+        if s <= MAX_SIDE {
+            return motion.open_loop_vector(rect);
+        }
+        let half = s / 2;
+        let vectors = [(x, y), (x + half, y), (x, y + half), (x + half, y + half)]
+            .map(|(x, y)| self.vector((x, y, half, half)));
+        self.least_sad(rect, vectors)?.1
+    }
+
+    /// The parts of at most [`MAX_SIDE`] of a larger `rect` that start inside the
+    /// frame.
+    fn parts(&self, (left, top, w, h): LumaRect) -> impl Iterator<Item = LumaRect> + use<> {
+        let (right, bottom) = ((left + w).min(self.frame.0), (top + h).min(self.frame.1));
+        let (w, h) = (w.min(MAX_SIDE), h.min(MAX_SIDE));
+        (top..bottom)
+            .step_by(MAX_SIDE)
+            .flat_map(move |y| (left..right).step_by(MAX_SIDE).map(move |x| (x, y, w, h)))
     }
 
     /// Cuts `square` in two when that costs less than `best`, whole
@@ -208,7 +224,8 @@ impl<'a> Pass<'a> {
                 let [one, other] = pairs[i];
                 let pair = costs[one] + costs[other];
                 let vectors = [vectors[4], vectors[one], vectors[other]];
-                let (error, vector) = self.least_sad(rects[i], vectors).unwrap_or((pair, None));
+                let least = vectors[0].and_then(|_| self.least_sad(rects[i], vectors));
+                let (error, vector) = least.unwrap_or((pair, None));
                 (error, rects[i], vector, pair)
             });
             let (first, second) = (parts[0].0, parts[1].0);
@@ -230,23 +247,36 @@ impl<'a> Pass<'a> {
         Ok(cost)
     }
 
-    /// The vector with the lowest SAD for `rect`, after that SAD; `None` when the
-    /// first of `vectors`, that of the square, is.
-    fn least_sad(
+    /// The vector of `vectors` with the lowest SAD for `rect`, after that SAD.
+    fn least_sad<const N: usize>(
         &self,
         rect: LumaRect,
-        vectors: [Option<WholeVector>; 3],
+        vectors: [Option<WholeVector>; N],
     ) -> Option<(u64, Option<WholeVector>)> {
-        let motion = self.motion.filter(|_| vectors[0].is_some())?;
-        (0..3)
+        let motion = self.motion?;
+        let sad = |vector| {
+            if rect.2.max(rect.3) <= MAX_SIDE {
+                return motion.whole_sad(vector, rect);
+            }
+            let mut parts = self.parts(rect);
+            parts.try_fold(0, |sum, part| Some(sum + motion.whole_sad(vector, part)?))
+        };
+        (0..N)
             .filter(|&i| !vectors[..i].contains(&vectors[i]))
-            .filter_map(|i| Some((motion.whole_sad(vectors[i]?, rect)?, vectors[i])))
+            .filter_map(|i| Some((sad(vectors[i]?)?, vectors[i])))
             .min_by_key(|&(sad, _)| sad)
     }
 
     /// The cost of `rect` as one leaf that `vector` predicts, or its neighbours
     /// without one, in 1/256 bit.
     fn leaf(&mut self, rect: LumaRect, vector: Option<WholeVector>) -> Costed<u64> {
+        if rect.2.max(rect.3) > MAX_SIDE {
+            let mut cost = self.leaf_cost;
+            for part in self.parts(rect) {
+                cost += self.leaf(part, vector)? - self.leaf_cost;
+            }
+            return Ok(cost);
+        }
         let (lambda, backend) = (self.lambda, self.syntax.samples.backend());
         let price = |coeffs: &[i32], size| coefficient_cost(backend, coeffs, lambda, size);
         let cost = self.residual_cost(rect, self.motion.zip(vector), price)?;
@@ -341,37 +371,49 @@ mod tests {
     use crate::{Config, Preset, SourceFrame};
 
     const SIDE: usize = 64;
-    /// The frame is wider than the superblock, so that vectors stay inside it.
-    const WIDTH: usize = 2 * SIDE;
 
     /// The mask of the first superblock in the frame of [`at_superblock`].
     fn mask(
+        (side, height): (usize, usize),
         reference: impl Fn(usize, usize) -> u16,
         luma: impl Fn(usize, usize) -> u16,
         vector: Option<&dyn Fn(usize, usize) -> i16>,
     ) -> FastSplitMask {
-        let presets = (&PRESETS[10], PresetContext::default());
-        at_superblock(reference, luma, vector, |syntax, lambda, motion| {
-            FirstPass::new(BitDepth::Eight)
-                .split_mask(syntax, lambda, motion, (0, 0, SIDE), presets)
-                .unwrap()
-        })
+        let preset = PresetParams {
+            max_block_log2: side.ilog2() as u8,
+            ..PRESETS[10]
+        };
+        let presets = (&preset, PresetContext::default());
+        at_superblock(
+            (side, height),
+            reference,
+            luma,
+            vector,
+            |syntax, lambda, motion| {
+                FirstPass::new(BitDepth::Eight)
+                    .split_mask(syntax, lambda, motion, (0, 0, side), presets)
+                    .unwrap()
+            },
+        )
     }
 
-    /// Runs `run` at the first superblock in a frame of `luma` after a frame of
+    /// Runs `run` at the first superblock of `side` samples in a frame of `height`
+    /// rows of `luma`, twice as wide so that vectors stay inside it, after a frame of
     /// `reference`, with the full-sample vector `(vector(x, y), 0)` in the lookahead cell
     /// at `(x, y)`, or without vectors.
     fn at_superblock<T>(
+        (side, height): (usize, usize),
         reference: impl Fn(usize, usize) -> u16,
         luma: impl Fn(usize, usize) -> u16,
         vector: Option<&dyn Fn(usize, usize) -> i16>,
         run: impl FnOnce(&mut IntraTileSyntax, Lambda, Option<&MotionSearch>) -> T,
     ) -> T {
-        let mut config = Config::new(WIDTH as u32, SIDE as u32);
+        let width = 2 * side;
+        let mut config = Config::new(width as u32, height as u32);
         config.preset = Preset::new(10).unwrap();
         let frame = |pts, luma: &dyn Fn(usize, usize) -> u16| {
-            let samples = (0..WIDTH * SIDE).map(|i| luma(i % WIDTH, i / WIDTH));
-            let chroma = vec![128; WIDTH * SIDE / 4];
+            let samples = (0..width * height).map(|i| luma(i % width, i / width));
+            let chroma = vec![128; width * height / 4];
             SourceFrame::new(&config, pts, [samples.collect(), chroma.clone(), chroma]).unwrap()
         };
         let mut coder = IntraFrameCoder::new(&config).unwrap();
@@ -390,14 +432,18 @@ mod tests {
             .unwrap();
         let mut writer =
             KeyFrameTileWriter::new(&coder.sequence, &core, &coder.state.references, 0).unwrap();
-        let padded = Source::new(&frame(1, &luma), config.chroma, WIDTH, SIDE);
+        let rows = height.next_multiple_of(64);
+        let padded = Source::new(&frame(1, &luma), config.chroma, width, rows);
         writer.syntax_mut().samples.set_source(&padded).unwrap();
         let lambda = Lambda::from_qindex(120, config.bit_depth).unwrap();
         let motion = vector.map(|vector| {
-            let field = Arc::new(FrameMotion::from_fn((2, 1), |size, col, row| Motion {
-                sad: 0,
-                mv: [vector(col * (8 << size), row * (8 << size)), 0],
-            }));
+            let field = Arc::new(FrameMotion::from_fn(
+                (width / 64, height.div_ceil(64)),
+                |size, col, row| Motion {
+                    sad: 0,
+                    mv: [vector(col * (8 << size), row * (8 << size)), 0],
+                },
+            ));
             MotionSearch::new(writer.syntax(), &padded, presets, lambda, vec![Some(field)])
                 .unwrap()
                 .unwrap()
@@ -406,20 +452,20 @@ mod tests {
     }
 
     /// The squares `(x, y, side)` that split in `mask`, and how.
-    fn splits(mask: &FastSplitMask) -> Vec<((usize, usize, usize), Partition)> {
-        [64, 32, 16]
+    fn splits(side: usize, mask: &FastSplitMask) -> Vec<((usize, usize, usize), Partition)> {
+        [256, 128, 64, 32, 16]
             .into_iter()
             .flat_map(|s| {
-                (0..SIDE * SIDE / (s * s)).map(move |i| (i * s % SIDE, i * s / SIDE * s, s))
+                (0..side * side / (s * s)).map(move |i| (i * s % side, i * s / side * s, s))
             })
             .filter_map(|square| Some((square, mask.split(square)?)))
             .collect()
     }
 
     /// The mask of a textured frame that moves by `vector`.
-    fn moved(vector: &dyn Fn(usize, usize) -> i16) -> FastSplitMask {
+    fn moved(size: (usize, usize), vector: &dyn Fn(usize, usize) -> i16) -> FastSplitMask {
         let luma = |x: usize, y: usize| texture((x as i32 + i32::from(vector(x, y))) as usize, y);
-        mask(texture, luma, Some(vector))
+        mask(size, texture, luma, Some(vector))
     }
 
     fn texture(x: usize, y: usize) -> u16 {
@@ -428,10 +474,12 @@ mod tests {
 
     #[test]
     fn a_smooth_change_of_a_moving_area_keeps_one_block() {
-        let shaded = |x: usize, y: usize| texture(x + 3, y) + (x + y) as u16 / 8;
-        let mask = mask(texture, shaded, Some(&|_, _| 3));
-        assert_eq!(splits(&mask), []);
-        assert!(mask.is_flat((0, 0, SIDE)));
+        for side in [64, 128, 256] {
+            let shaded = |x, y| texture(x + 3, y) + ((x + y) * 8 / side) as u16;
+            let mask = mask((side, side), texture, shaded, Some(&|_, _| 3));
+            assert_eq!(splits(side, &mask), []);
+            assert_eq!(mask.is_flat((0, 0, side)), side == 64, "one transform");
+        }
     }
 
     #[test]
@@ -445,11 +493,30 @@ mod tests {
             (32, 32, 16),
             (32, 48, 16),
         ];
-        let mask = moved(&|x, _| if x < 40 { 3 } else { -5 });
+        let mask = moved((SIDE, SIDE), &|x, _| if x < 40 { 3 } else { -5 });
         let expected = expected.map(|square| (square, Partition::Vert));
-        assert_eq!(splits(&mask), expected);
+        assert_eq!(splits(SIDE, &mask), expected);
         assert!(!mask.keeps_half((32, 0), (5, 6)), "it has quadrants");
         assert!(mask.is_flat((0, 0, 32)) && !mask.is_flat((32, 0, 32)));
+    }
+
+    #[test]
+    fn a_superblock_of_256_splits_only_at_the_edge_of_two_motions() {
+        let mask = moved((256, 256), &|x, _| if x < 192 { 3 } else { -5 });
+        let expected = [(0, 0, 256), (128, 0, 128), (128, 128, 128)];
+        let expected = expected.map(|square| (square, Partition::Vert));
+        assert_eq!(splits(256, &mask), expected);
+        assert!(mask.keeps_half((0, 0), (7, 8)) && !mask.keeps_half((128, 0), (7, 8)));
+        assert!(mask.keeps_half((192, 128), (6, 7)));
+    }
+
+    #[test]
+    fn a_large_block_at_the_bottom_edge_needs_its_middle_inside_the_frame() {
+        for (height, expected) in [(160, None), (128, Some(Partition::Split))] {
+            let mask = moved((256, height), &|_, _| 3);
+            assert_eq!(mask.split((0, 0, 256)), expected, "{height} rows");
+            assert_eq!(mask.split((0, 0, 128)), None, "{height} rows");
+        }
     }
 
     #[test]
@@ -458,12 +525,12 @@ mod tests {
         for (cut, mask, second) in [
             (
                 Partition::Horz,
-                moved(&|_, y| if y < 32 { 3 } else { 9 }),
+                moved((SIDE, SIDE), &|_, y| if y < 32 { 3 } else { 9 }),
                 (0, 32),
             ),
             (
                 Partition::Vert,
-                moved(&|x, _| if x < 32 { 3 } else { 9 }),
+                moved((SIDE, SIDE), &|x, _| if x < 32 { 3 } else { 9 }),
                 (32, 0),
             ),
         ] {
@@ -472,23 +539,25 @@ mod tests {
             } else {
                 (5, 6)
             };
-            assert_eq!(splits(&mask), [(root, cut)]);
+            assert_eq!(splits(SIDE, &mask), [(root, cut)]);
             assert!(mask.keeps_half((0, 0), size) && mask.keeps_half(second, size));
             assert!(!mask.keeps_half((0, 0), (size.1, size.0)), "the other cut");
         }
-        let corner = moved(&|x, y| [3, 9 - x as i16 / 32 * 14][y / 32]);
-        assert_eq!(splits(&corner), [(root, Partition::Horz)]);
+        let corner = moved((SIDE, SIDE), &|x, y| [3, 9 - x as i16 / 32 * 14][y / 32]);
+        assert_eq!(splits(SIDE, &corner), [(root, Partition::Horz)]);
         assert!(corner.keeps_half((0, 0), (6, 5)) && !corner.keeps_half((0, 32), (6, 5)));
     }
 
     #[test]
     fn a_frame_without_vectors_cuts_texture_from_flat_samples() {
         let below = mask(
+            (SIDE, SIDE),
             texture,
             |x, y| if y < 32 { 90 } else { texture(x, y) },
             None,
         );
         let beside = mask(
+            (SIDE, SIDE),
             texture,
             |x, y| if x < 32 { 90 } else { texture(x, y) },
             None,
@@ -524,14 +593,21 @@ mod tests {
             ("fast partition alone", &every, 120, None, Some(true)),
         ] {
             let moved = |x, y| texture(x + 3, y);
-            let levels = at_superblock(texture, moved, vector, |syntax, lambda, motion| {
-                let coder =
-                    SourceResidualCoder::new((1, 1), qindex, BitDepth::Eight, preset, lambda);
-                let rect = Some((0, 0, SIDE));
-                let presets = (preset, PresetContext::default());
-                let open_loop = (motion, &[][..]);
-                guide_levels(&mut None, syntax, &coder, open_loop, rect, lambda, presets).unwrap()
-            });
+            let levels = at_superblock(
+                (SIDE, SIDE),
+                texture,
+                moved,
+                vector,
+                |syntax, lambda, motion| {
+                    let coder =
+                        SourceResidualCoder::new((1, 1), qindex, BitDepth::Eight, preset, lambda);
+                    let rect = Some((0, 0, SIDE));
+                    let presets = (preset, PresetContext::default());
+                    let open_loop = (motion, &[][..]);
+                    guide_levels(&mut None, syntax, &coder, open_loop, rect, lambda, presets)
+                        .unwrap()
+                },
+            );
             assert_eq!(
                 levels.map(|levels| levels.cuts.is_some()),
                 expected,
