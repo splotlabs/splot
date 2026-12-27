@@ -726,8 +726,28 @@ pub const MAX_GOLOMB_PREFIX_BITS: u32 =
 /// # Errors
 /// Returns [`EncoderSyntaxError`] for an invalid transform size.
 pub fn coefficient_scan(tx: &TransformBlock) -> Result<&'static [u16]> {
-    let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
-    type_scan(1 << log2_w.min(5), 1 << log2_h.min(5), tx.tx_type)
+    let (w, h) = adjusted_size(tx)?;
+    type_scan(w, h, tx.tx_type)
+}
+
+fn adjusted_size(tx: &TransformBlock) -> Result<(usize, usize)> {
+    let (w, h) = tx_log2(tx.tx_size)?;
+    Ok((1 << w.min(5), 1 << h.min(5)))
+}
+
+/// The `eob` of row-major adjusted `levels` in the scan of `tx`.
+#[inline]
+pub(crate) fn block_eob(
+    backend: SimdBackend,
+    tx: &TransformBlock,
+    levels: &[i32],
+) -> Result<usize> {
+    let (w, h) = adjusted_size(tx)?;
+    if let Some(end) = crate::kernels::rdoq::short_end((w, h), tx.tx_type, levels) {
+        return Ok(end);
+    }
+    let scan = type_scan(w, h, tx.tx_type)?;
+    crate::kernels::rdoq::scan_end(backend, (w, h), tx.tx_type, scan, levels)
 }
 
 /// The § 5.20.7.30 coefficient scan of a `width x height` adjusted block

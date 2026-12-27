@@ -3,7 +3,7 @@
 
 //! Find the last nonzero scan position while reading levels in raster order.
 
-use fearless_simd::{i32x16, prelude::*, u16x16};
+use fearless_simd::{i16x16, i32x16, prelude::*, u16x16};
 use splot_core::simd::SimdBackend;
 use splot_recon::{TransformClass, coefficient_scan_position, tx_class};
 
@@ -99,6 +99,61 @@ pub(crate) fn scan_end(
     let high =
         crate::kernels::encode_simd!(Some(backend), simd => last_rank(simd, levels, ranks, None));
     Ok(high + usize::from(high != 0 || levels[0] != 0))
+}
+
+/// The one- and two-group transforms have fixed one-based ranks.
+#[inline]
+pub(crate) fn short_end(size: (usize, usize), ty: TxType, levels: &[i32]) -> Option<usize> {
+    let shape = match (size, levels.len()) {
+        ((4, 4), 16) => 0,
+        ((4, 8), 32) => 1,
+        ((8, 4), 32) => 2,
+        _ => return None,
+    };
+    if levels[levels.len() - 1] != 0 {
+        return Some(levels.len());
+    }
+    Some(
+        fearless_simd::dispatch!(fearless_simd::Level::baseline(), simd => short_rank(simd, shape, ty, levels)),
+    )
+}
+
+#[inline(always)]
+fn short_rank<S: Simd>(simd: S, shape: usize, ty: TxType, levels: &[i32]) -> usize {
+    const fn ranks(wi: usize, hi: usize) -> [[i16; 32]; 3] {
+        let mut table = [[0; 32]; 3];
+        let mut i = 0;
+        while i < 16 << (wi + hi) {
+            let mut j = 0;
+            while j < 3 {
+                let class = [
+                    TransformClass::TwoD,
+                    TransformClass::Horizontal,
+                    TransformClass::Vertical,
+                ][j];
+                table[class as usize][coefficient_scan_position(wi, hi, class, i) as usize] =
+                    1 + i as i16;
+                j += 1;
+            }
+            i += 1;
+        }
+        table
+    }
+    const SMALL: [[[i16; 32]; 3]; 3] = [ranks(0, 0), ranks(0, 1), ranks(1, 0)];
+    let order = &SMALL[shape][tx_class(ty as usize) as usize];
+    let load = {
+        #[inline(always)]
+        |k: usize| {
+            let (a, b) = i32x16::from_slice(simd, &levels[k..k + 16]).split();
+            let mask = a.saturating_narrow(b).simd_ne(0).to_vector();
+            i16x16::from_slice(simd, &order[k..k + 16]) & mask
+        }
+    };
+    let mut result = load(0);
+    if levels.len() == 32 {
+        result = result.max(load(16));
+    }
+    result.reduce_max() as usize
 }
 
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
