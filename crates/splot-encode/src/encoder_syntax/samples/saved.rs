@@ -67,6 +67,20 @@ impl Samples {
         })
     }
 
+    /// Copies the luma rectangle `area` of each plane from `from`, a
+    /// reconstruction of the same frame, through the memory of `spare`.
+    pub(in crate::encoder_syntax) fn copy_area(
+        &mut self,
+        from: &Self,
+        area: LumaRect,
+        spare: &mut Option<Saved>,
+    ) -> Result<()> {
+        let saved = from.save(area, [true; 3], spare.take())?;
+        self.restore(&saved)?;
+        *spare = Some(saved);
+        Ok(())
+    }
+
     /// Puts what [`Self::save`] read back.
     pub(in crate::encoder_syntax) fn restore(&mut self, saved: &Saved) -> Result<()> {
         let pair = self.as_mut().zip(saved.as_ref());

@@ -90,6 +90,15 @@ impl<T: Copy + Default> MiGrid<T> {
         }
     }
 
+    /// The window cells of tile row `row` in columns `cols`; `None` for a row above the window.
+    fn span(&self, row: usize, cols: &Range<usize>) -> Option<Range<usize>> {
+        let row = row
+            .checked_sub(self.origin_row)
+            .and_then(|r| self.window.plane_row(r))?;
+        let local = |col: usize| col.saturating_sub(self.origin_col).min(self.cols);
+        Some(row * self.cols + local(cols.start)..row * self.cols + local(cols.end))
+    }
+
     #[inline]
     pub fn visit_cells(
         &mut self,
@@ -97,20 +106,24 @@ impl<T: Copy + Default> MiGrid<T> {
         cols: &Range<usize>,
         mut visit: impl FnMut(&mut [T]),
     ) {
-        let (start, end) = (
-            cols.start.saturating_sub(self.origin_col).min(self.cols),
-            cols.end.saturating_sub(self.origin_col).min(self.cols),
-        );
         for row in rows {
-            let Some(pr) = row
-                .checked_sub(self.origin_row)
-                .and_then(|r| self.window.plane_row(r))
-            else {
-                continue;
-            };
-            let base = pr * self.cols;
-            if let Some(cells) = self.cells.get_mut(base + start..base + end) {
+            if let Some(span) = self.span(row, cols)
+                && let Some(cells) = self.cells.get_mut(span)
+            {
                 visit(cells);
+            }
+        }
+    }
+
+    /// Copies the cells of `rows` x `cols` from `other`, a grid of the same tile in the same
+    /// superblock row.
+    pub fn copy_cells(&mut self, other: &Self, rows: Range<usize>, cols: &Range<usize>) {
+        for row in rows {
+            if let Some(span) = self.span(row, cols)
+                && let Some(cells) = self.cells.get_mut(span.clone())
+                && let Some(from) = other.cells.get(span)
+            {
+                cells.copy_from_slice(from);
             }
         }
     }
@@ -339,6 +352,7 @@ impl TileIntraFactsState {
     }
     pub_getters! {
         "Whether the leaf at `(r, c)` uses FSC." fn uses_fsc_at(&self, r: usize, c: usize) -> bool => matches!(self.grid.cell(r, c), Some(CollocatedLuma::Intra(_, _, true)));
+        "Backing MI grid." fn grid(&self) -> &MiGrid<CollocatedLuma> => &self.grid;
         "Mutable backing MI grid." fn grid_mut(&mut self) -> &mut MiGrid<CollocatedLuma> => &mut self.grid;
     }
     crate_getters! {

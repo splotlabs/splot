@@ -1264,6 +1264,7 @@ impl IntraTileSyntax {
     ) -> Result<()> {
         let (mi_rows, mi_cols) = self.mi_dimensions();
         self.recon.set_leaf(None);
+        self.plan_stamps(leaf);
         self.plan_cctx(leaf);
         self.fsc_leaf = false;
         self.dpcm_leaf = [None; 2];
@@ -2012,10 +2013,10 @@ impl IntraTileSyntax {
         })
     }
 
-    /// Puts an [`Self::inter_snapshot`] back.
-    pub(super) fn inter_restore(&mut self, snapshot: &InterSnapshot) {
+    /// Puts an [`Self::inter_snapshot`] back; `kept` when no leaf is planned since.
+    pub(super) fn inter_restore(&mut self, snapshot: &InterSnapshot, kept: bool) {
         if let (Some(inter), Some(checkpoint)) = (&mut self.inter, snapshot) {
-            inter.tile.rollback(checkpoint);
+            inter.tile.rollback(checkpoint, kept);
             inter.recycle_planned();
         }
     }
