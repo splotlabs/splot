@@ -1158,7 +1158,8 @@ mod tests {
     }
 
     /// Chroma that follows the detail of the luma gets CFL although no luma mode
-    /// predicts that detail, and flat chroma gets the mode of the least rate.
+    /// predicts that detail and the leaf itself is not coded yet, and flat chroma
+    /// gets the mode of the least rate.
     #[test]
     fn chroma_mode_follows_the_source_luma_and_the_rate() {
         let config = Config::new(64, 64);
@@ -1180,7 +1181,11 @@ mod tests {
             let source = Source::new(&frame, config.chroma, 64, 64);
             let chroma = ChromaFormatIdc::Yuv420;
             let mut syntax = syntax_of(&source, chroma, 120, TxMode::Select);
-            for (plane, samples) in [PlaneId::Y, PlaneId::U, PlaneId::V].iter().zip(&planes) {
+            let mut coded = planes;
+            for row in coded[0].chunks_mut(64).skip(32) {
+                row[32..].fill(0);
+            }
+            for (plane, samples) in [PlaneId::Y, PlaneId::U, PlaneId::V].iter().zip(&coded) {
                 syntax.samples.write_plane(*plane, samples);
             }
             let half = syntax
