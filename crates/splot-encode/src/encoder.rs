@@ -622,14 +622,14 @@ impl Encoder {
         {
             return Err(Error::SecondSinglePicture);
         }
+        let backend = self.lookahead.backend;
         let frame = match &self.resized {
-            Some(coded) => frame.resized(coded)?,
+            Some(coded) => frame.resized_with(backend, coded)?,
             None => frame,
         };
         let (frame, original) =
             if let Some(level) = core::num::NonZeroU8::new(self.config.denoise_noise_level) {
-                let denoised =
-                    crate::grain::denoise(self.lookahead.backend, &frame, level, &self.cancel)?;
+                let denoised = crate::grain::denoise(backend, &frame, level, &self.cancel)?;
                 (denoised, Some(frame))
             } else {
                 (frame, None)
@@ -934,12 +934,12 @@ impl Encoder {
                                 .scheduled_dimensions(display_index)
                                 .filter(|&dims| dims != (self.config.width, self.config.height))
                             {
+                                let resize = |frame: &SourceFrame| {
+                                    frame.resized_to(self.lookahead.backend, (w, h), &self.config)
+                                };
                                 (
-                                    Some(prev.resized_to(w, h, &self.config)?),
-                                    self.last_coded_original
-                                        .as_ref()
-                                        .map(|orig| orig.resized_to(w, h, &self.config))
-                                        .transpose()?,
+                                    Some(resize(prev)?),
+                                    self.last_coded_original.as_ref().map(resize).transpose()?,
                                 )
                             } else {
                                 (None, None)
@@ -1396,6 +1396,7 @@ impl Encoder {
                 })
             };
             crate::resize::WaveResized::build(
+                self.lookahead.backend,
                 &self.config,
                 wave,
                 &planned,

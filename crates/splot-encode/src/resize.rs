@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use splot_core::headers::frame::{FrameSize, InterControl, ReferenceHeaderState};
+use splot_core::simd::SimdBackend;
 use splot_recon::{
     BitDepth, InterpolationFilter, PlaneSize, PlaneSlice, ReconSample, SubpelPredictParams,
     subpel_predict_block_strided_into_with,
@@ -39,6 +40,14 @@ impl SourceFrame {
     /// [`Config::plane_sizes`], or a coding error if resampling or buffer
     /// allocation fails.
     pub fn resized(&self, config: &Config) -> Result<Self> {
+        self.resized_with(crate::simd_backend(), config)
+    }
+
+    pub(crate) fn resized_with(
+        &self,
+        backend: Option<SimdBackend>,
+        config: &Config,
+    ) -> Result<Self> {
         if config.bit_depth != self.bit_depth() {
             return Err(Error::BitDepthMismatch {
                 expected: config.bit_depth,
@@ -49,9 +58,14 @@ impl SourceFrame {
             if sizes.len() != self.plane_sizes().len() {
                 return Err(Error::FrameConfigMismatch);
             }
+            let backend = backend.ok_or(Error::Unsupported {
+                what: "SIMD backend",
+            })?;
             let planes = match self.planes() {
-                SourcePlanes::Eight(planes) => PlaneStorage::Eight(self.resampled(planes, sizes)?),
-                SourcePlanes::Ten(planes) => PlaneStorage::Ten(self.resampled(planes, sizes)?),
+                SourcePlanes::Eight(src) => {
+                    PlaneStorage::Eight(self.resampled(backend, src, sizes)?)
+                }
+                SourcePlanes::Ten(src) => PlaneStorage::Ten(self.resampled(backend, src, sizes)?),
             };
             Ok(self.with_planes(sizes, planes))
         })?
@@ -60,13 +74,14 @@ impl SourceFrame {
     /// The `planes` of this frame resampled to `sizes`.
     fn resampled<T: ReconSample>(
         &self,
+        backend: SimdBackend,
         planes: [(&[T], usize); 3],
         sizes: &[PlaneSize],
     ) -> Result<[Vec<T>; 3]> {
         let mut resampled: [Vec<T>; 3] = Default::default();
         let from = planes.iter().zip(self.plane_sizes());
         for ((out, (&(samples, _), &from)), &to) in resampled.iter_mut().zip(from).zip(sizes) {
-            *out = resample(samples, from, to, self.bit_depth())?;
+            *out = resample(backend, samples, from, to, self.bit_depth())?;
         }
         Ok(resampled)
     }
@@ -75,11 +90,16 @@ impl SourceFrame {
     /// resize, preserving its format, bit depth, and pts.
     #[cold]
     #[inline(never)]
-    pub(crate) fn resized_to(&self, width: u32, height: u32, config: &Config) -> Result<Self> {
+    pub(crate) fn resized_to(
+        &self,
+        backend: Option<SimdBackend>,
+        (width, height): (u32, u32),
+        config: &Config,
+    ) -> Result<Self> {
         let mut target = Config::new(width, height);
         target.bit_depth = config.bit_depth;
         target.chroma = config.chroma;
-        self.resized(&target)
+        self.resized_with(backend, &target)
     }
 }
 
@@ -175,6 +195,7 @@ impl WaveResized {
     #[cold]
     #[inline(never)]
     pub(crate) fn build<'a>(
+        backend: Option<SimdBackend>,
         config: &Config,
         wave: &[GopStep],
         planned: &[(GopFrame, u16)],
@@ -197,11 +218,11 @@ impl WaveResized {
             }
             if let Ok(frame) = source(display_index) {
                 out.raw
-                    .insert(display_index, frame.resized_to(w, h, config)?);
+                    .insert(display_index, frame.resized_to(backend, (w, h), config)?);
             }
             if let Some(orig) = original(display_index) {
                 out.originals
-                    .insert(display_index, orig.resized_to(w, h, config)?);
+                    .insert(display_index, orig.resized_to(backend, (w, h), config)?);
             }
         }
         for ((plan, _), slot) in planned.iter().zip(filtered.iter_mut()) {
@@ -211,7 +232,7 @@ impl WaveResized {
             if let Some((w, h)) = config.scheduled_dimensions(plan.display_index)
                 && (w, h) != max_size
             {
-                *slot = Some(frame.resized_to(w, h, config)?);
+                *slot = Some(frame.resized_to(backend, (w, h), config)?);
             }
         }
         Ok(out)
@@ -235,24 +256,9 @@ const fn scale_step(from: usize, to: usize) -> i64 {
 /// Runs multiple SIMD stages when an axis exceeds the single-pass 2x downscale
 /// or 16x upscale step limit.
 fn resample<T: ReconSample>(
+    backend: SimdBackend,
     samples: &[T],
-    from: PlaneSize,
-    to: PlaneSize,
-    bit_depth: BitDepth,
-) -> Result<Vec<T>> {
-    let step_x = scale_step(from.width(), to.width());
-    let step_y = scale_step(from.height(), to.height());
-    if (ONE / 16..=2 * ONE).contains(&step_x) && (ONE / 16..=2 * ONE).contains(&step_y) {
-        return resample_step(samples, from, to, bit_depth);
-    }
-    resample_multi_step(samples, from, to, bit_depth)
-}
-
-#[cold]
-#[inline(never)]
-fn resample_multi_step<T: ReconSample>(
-    samples: &[T],
-    from: PlaneSize,
+    mut from: PlaneSize,
     to: PlaneSize,
     bit_depth: BitDepth,
 ) -> Result<Vec<T>> {
@@ -266,25 +272,27 @@ fn resample_multi_step<T: ReconSample>(
             dst
         }
     };
-    let mut cur_size = from;
-    let mut owned = Vec::new();
+    let mut owned;
     let mut cur = samples;
-    while cur_size != to {
-        let next_w = next_axis(cur_size.width(), to.width());
-        let next_h = next_axis(cur_size.height(), to.height());
-        let next_size = PlaneSize::new(next_w, next_h).map_err(|source| Error::Coding {
+    loop {
+        let w = next_axis(from.width(), to.width());
+        let h = next_axis(from.height(), to.height());
+        if (w, h) == (to.width(), to.height()) {
+            return resample_step(backend, cur, from, to, bit_depth);
+        }
+        let next = PlaneSize::new(w, h).map_err(|source| Error::Coding {
             stage: "resize",
             source: Box::new(source),
         })?;
-        owned = resample_step(cur, cur_size, next_size, bit_depth)?;
+        owned = resample_step(backend, cur, from, next, bit_depth)?;
         cur = &owned;
-        cur_size = next_size;
+        from = next;
     }
-    Ok(owned)
 }
 
 /// Single-stage SIMD resample of `from`-sized `samples` to `to`.
 fn resample_step<T: ReconSample>(
+    backend: SimdBackend,
     samples: &[T],
     from: PlaneSize,
     to: PlaneSize,
@@ -300,35 +308,30 @@ fn resample_step<T: ReconSample>(
         let step = scale_step(from, to);
         (step, (step - ONE) / 2)
     };
-    let (step_x, offset_x) = axis(from.width(), to.width());
-    let (step_y, offset_y) = axis(from.height(), to.height());
+    let (width, height) = (to.width(), to.height());
+    let (step_x, offset_x) = axis(from.width(), width);
+    let (step_y, offset_y) = axis(from.height(), height);
     let narrow = |value: i64| {
         i32::try_from(value).map_err(|source| Error::Coding {
             stage: "resize position",
             source: Box::new(source),
         })
     };
-    let backend = crate::simd_backend().ok_or(Error::Unsupported {
-        what: "SIMD backend",
+    let len = width.checked_mul(height).ok_or(Error::Unsupported {
+        what: "resize buffer size",
     })?;
-    let len = to
-        .width()
-        .checked_mul(to.height())
-        .ok_or(Error::Unsupported {
-            what: "resize buffer size",
-        })?;
     let mut out = Vec::new();
     out.try_reserve_exact(len).map_err(|source| Error::Coding {
         stage: "resize allocation",
         source: Box::new(source),
     })?;
     out.resize(len, T::default());
-    for y in (0..to.height()).step_by(TILE) {
-        for x in (0..to.width()).step_by(TILE) {
+    for y in (0..height).step_by(TILE) {
+        for x in (0..width).step_by(TILE) {
             let params = SubpelPredictParams {
                 interp: InterpolationFilter::EightTapSmooth,
-                w: TILE.min(to.width() - x),
-                h: TILE.min(to.height() - y),
+                w: TILE.min(width - x),
+                h: TILE.min(height - y),
                 start_x: narrow(x as i64 * step_x + offset_x)?,
                 start_y: narrow(y as i64 * step_y + offset_y)?,
                 step_x: narrow(step_x)?,
@@ -339,15 +342,9 @@ fn resample_step<T: ReconSample>(
                 last_y: narrow(from.height() as i64 - 1)?,
                 bit_depth,
             };
-            let at = y * to.width() + x;
-            subpel_predict_block_strided_into_with(
-                backend,
-                &reference,
-                &params,
-                &mut out[at..],
-                to.width(),
-            )
-            .map_err(failed)?;
+            let dst = &mut out[y * width + x..];
+            subpel_predict_block_strided_into_with(backend, &reference, &params, dst, width)
+                .map_err(failed)?;
         }
     }
     Ok(out)
@@ -360,6 +357,7 @@ mod intra_frame_resize_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_simd_backend as simd;
 
     fn size(width: usize, height: usize) -> PlaneSize {
         PlaneSize::new(width, height).unwrap_or_else(|_| unreachable!("positive size"))
@@ -368,7 +366,7 @@ mod tests {
     #[test]
     fn same_size_is_a_copy() -> Result<()> {
         let samples: Vec<u16> = (0..35u16).map(|i| i * 29 % 251).collect();
-        let out = resample(&samples, size(7, 5), size(7, 5), BitDepth::Eight)?;
+        let out = resample(simd(), &samples, size(7, 5), size(7, 5), BitDepth::Eight)?;
         assert_eq!(out, samples);
         Ok(())
     }
@@ -382,8 +380,8 @@ mod tests {
             .collect();
         let bytes: Vec<u8> = words.iter().map(|&v| v as u8).collect();
         for to in [size(131, 70), size(66, 35), size(90, 48), size(200, 101)] {
-            let wide = resample(&words, size(131, 70), to, BitDepth::Eight)?;
-            let narrow = resample(&bytes, size(131, 70), to, BitDepth::Eight)?;
+            let wide = resample(simd(), &words, size(131, 70), to, BitDepth::Eight)?;
+            let narrow = resample(simd(), &bytes, size(131, 70), to, BitDepth::Eight)?;
             assert!(narrow.iter().map(|&v| u16::from(v)).eq(wide), "{to:?}");
         }
         Ok(())
@@ -396,7 +394,7 @@ mod tests {
             for denominator in 9..=16 {
                 let scale = |value: usize| (value * 8 + denominator / 2) / denominator;
                 let to = size(scale(131), scale(70));
-                let out = resample(&samples, size(131, 70), to, bit_depth)?;
+                let out = resample(simd(), &samples, size(131, 70), to, bit_depth)?;
                 assert!(out.iter().all(|&s| s == sample), "{denominator}");
             }
         }
@@ -411,7 +409,8 @@ mod tests {
         let samples: Vec<u16> = (0..height)
             .flat_map(|_| (0..width).map(|x| 3 * x as u16 + 17))
             .collect();
-        let out = resample(&samples, size(width, height), size(100, 3), BitDepth::Ten)?;
+        let from = size(width, height);
+        let out = resample(simd(), &samples, from, size(100, 3), BitDepth::Ten)?;
         for (x, &sample) in out[..100].iter().enumerate() {
             let centre = 2.0 * x as f64 + 0.5;
             let expected = 3.0 * centre + 17.0;
@@ -426,12 +425,13 @@ mod tests {
     #[test]
     fn multi_step_downscale_and_upscale_preserve_flat_planes() -> Result<()> {
         let flat = vec![142u16; 352 * 288];
-        let small = resample(&flat, size(352, 288), size(48, 32), BitDepth::Eight)?;
+        let from = size(352, 288);
+        let small = resample(simd(), &flat, from, size(48, 32), BitDepth::Eight)?;
         assert_eq!(small.len(), 48 * 32);
         assert!(small.iter().all(|&s| s == 142));
 
         let tiny = vec![512u16; 4 * 4];
-        let big = resample(&tiny, size(4, 4), size(80, 72), BitDepth::Ten)?;
+        let big = resample(simd(), &tiny, size(4, 4), size(80, 72), BitDepth::Ten)?;
         assert_eq!(big.len(), 80 * 72);
         assert!(big.iter().all(|&s| s == 512));
 
