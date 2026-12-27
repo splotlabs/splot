@@ -195,7 +195,11 @@ impl SourceResidualCoder<'_> {
             return Ok(None);
         }
         let decision = self.code(syntax, &tx)?;
-        let coded = codes_type(syntax, &tx, eob(&tx, &decision.levels)?)?;
+        let coded = codes_type(
+            syntax,
+            &tx,
+            eob(syntax.samples.backend(), &tx, &decision.levels)?,
+        )?;
         #[cfg(test)]
         TYPE_MEMO_HITS.set(TYPE_MEMO_HITS.get() + usize::from(coded));
         Ok(coded.then_some(decision))

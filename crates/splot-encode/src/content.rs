@@ -540,13 +540,11 @@ impl FrameHash {
     #[inline(never)]
     pub(crate) fn obu<T: ReconSample>(
         self,
+        backend: splot_core::simd::SimdBackend,
         recon: &DecodedFrame<T>,
         sequence: &SequenceHeader,
         (xlayer, mlayer, tlayer): (ExtendedLayerId, EmbeddedLayerId, TemporalLayerId),
     ) -> Result<Vec<u8>> {
-        let backend = crate::simd_backend().ok_or(Error::Unsupported {
-            what: "SIMD backend",
-        })?;
         let size = recon.coded_luma_size();
         let crop = splot_decode::codec_shared::pipeline::derive_visible_luma_rect(
             sequence,

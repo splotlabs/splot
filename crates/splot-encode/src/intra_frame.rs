@@ -567,7 +567,8 @@ impl FrameCoder for IntraFrameCoder {
                 });
             };
             let layers = (self.xlayer, mlayer, tlayer);
-            let obu = by_depth!(&recon, recon => hash.obu(recon, &self.sequence, layers))?;
+            let obu =
+                by_depth!(&recon, recon => hash.obu(refs.backend, recon, &self.sequence, layers))?;
             unit.extend_from_slice(&obu);
             self.state.shown_hash = Some((slot, obu));
         }
@@ -812,8 +813,11 @@ impl IntraFrameCoder {
         }
         let single = self.params.tools.single_picture;
         tools.0.allow_tcq = self.preset.tcq.at(context) && !single;
+        let post_restricted_switch = state.restricted_switch_open
+            && (self.params.tools.opfl_refine || self.params.tools.refinemv);
         if !plan.is_intra() {
-            tools.0.allow_intrabc = self.preset.intrabc_inter;
+            tools.0.allow_intrabc = self.preset.intrabc_inter
+                && !(post_restricted_switch && self.params.tools.refmvbank);
         }
         let ids = (1u32 << self.preset.long_term_id_bits) - 1;
         if plan.frame_type == FrameType::Key && ids > 0 && !single {
@@ -822,7 +826,8 @@ impl IntraFrameCoder {
         tools.0.disable_cdf_update = self.preset.disable_cdf_update;
         tools.0.disable_cross_frame_cdf_init = self.preset.primary_default_cdfs;
         tools.0.choose_primary_ref_frame = self.preset.primary_ref_choose;
-        tools.0.allow_bawp = !self.window.steady_frames.contains(&plan.display_index);
+        tools.0.allow_bawp =
+            !self.window.steady_frames.contains(&plan.display_index) && !post_restricted_switch;
         let user_qm = self.user_qm.as_deref();
         let frame_qm = user_qm::frame_qm_level(user_qm, &self.preset, qindex, self.bit_depth);
         tools.0.qm_level = frame_qm;
@@ -1634,7 +1639,10 @@ impl ResidualCoder for SourceResidualCoder<'_> {
             tx_choice::record_tx_evals(1);
             let decision = self.code_type(syntax, &dct_tx)?;
             let dct_eob = self.fast_zero_cache.take_last_eob();
-            if tx_choice::tx_eob_skip_accepts(plan.eob_skip, eob(&dct_tx, &decision.levels)?) {
+            if tx_choice::tx_eob_skip_accepts(
+                plan.eob_skip,
+                eob(syntax.samples.backend(), &dct_tx, &decision.levels)?,
+            ) {
                 #[cfg(test)]
                 tx_choice::record_eob_skip();
                 self.scalar = scalar;
@@ -1673,7 +1681,7 @@ impl ResidualCoder for SourceResidualCoder<'_> {
                 (d, self.fast_zero_cache.take_last_eob())
             };
             let ist = plan.ist_trials > 0
-                && known_eob(&tx, &decision.levels, cand_eob)? > 1
+                && known_eob(syntax.samples.backend(), &tx, &decision.levels, cand_eob)? > 1
                 && syntax.ist_coded(&tx, plan.ist_probe)?;
             if plan.offered.len() == 1 && !ist {
                 self.scalar = scalar;
@@ -1811,7 +1819,7 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         let least_energy = rotated.first().map(|&(_, _, cctx)| cctx);
         for (u_levels, v_levels, cctx) in rotated {
             let coded = TransformBlock { cctx, ..*u };
-            if !syntax.cctx_coded(&coded, eob(&coded, &u_levels)?) {
+            if !syntax.cctx_coded(&coded, eob(syntax.samples.backend(), &coded, &u_levels)?) {
                 continue;
             }
             let current_best = match best_cost {
@@ -2022,7 +2030,7 @@ impl SourceResidualCoder<'_> {
         levels: [&[i32]; 2],
         cctx: Option<()>,
     ) -> core::result::Result<u128, TileWriterError> {
-        let u_eob = eob(u, levels[0])?;
+        let u_eob = eob(syntax.samples.backend(), u, levels[0])?;
         let (distortion, v_eob) = if let Some(()) = cctx {
             let [u_residual, v_residual] = syntax.cctx_residuals([u, v], levels)?;
             (
@@ -2031,7 +2039,7 @@ impl SourceResidualCoder<'_> {
                 None,
             )
         } else {
-            let v_eob = eob(v, levels[1])?;
+            let v_eob = eob(syntax.samples.backend(), v, levels[1])?;
             (
                 self.coded_sse(syntax, u, levels[0], u_eob)?
                     + self.coded_sse(syntax, v, levels[1], v_eob)?,

@@ -189,30 +189,6 @@ impl TileCdfSubset {
         Ok(symbol as u8)
     }
 
-    /// Reads the luma palette colour index of context `ctx` (§ 8.3.2).
-    pub(crate) fn read_palette_y_color(
-        &mut self,
-        palette_size: usize,
-        ctx: usize,
-        symbols: &mut SymbolDecoder<'_>,
-    ) -> Result<u8, BlockSymbolTraceReadError> {
-        let rows = &mut self.rows.block;
-        let sym = match palette_size {
-            2 => symbols.read_trusted(row_at(rows.palette_size_2_y_color(), ctx)),
-            3 => symbols.read_trusted(row_at(rows.palette_size_3_y_color(), ctx)),
-            4 => symbols.read_trusted(row_at(rows.palette_size_4_y_color(), ctx)),
-            5 => symbols.read_trusted(row_at(rows.palette_size_5_y_color(), ctx)),
-            6 => symbols.read_trusted(row_at(rows.palette_size_6_y_color(), ctx)),
-            7 => symbols.read_trusted(row_at(rows.palette_size_7_y_color(), ctx)),
-            8 => symbols.read_trusted(row_at(rows.palette_size_8_y_color(), ctx)),
-            _ => {
-                let sel = TileCdfSelector::PaletteYColorIndex { palette_size, ctx };
-                return self.read_block_symbol_trace(sel, symbols).map(Symbol::get);
-            }
-        };
-        Ok(sym as u8)
-    }
-
     crate_getters! {
         pub(crate) fn tile_rows_mut(&mut self) -> &mut TileCdfRows => &mut self.rows;
         pub(crate) fn block_rows_mut(&mut self) -> &mut BlockCdfRows => &mut self.rows.block;

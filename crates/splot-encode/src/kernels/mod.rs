@@ -69,7 +69,7 @@ pub(crate) mod tcq;
 pub(crate) mod temporal_filter;
 pub(crate) mod wiener;
 
-pub(crate) use colours::screen_block;
+pub(crate) use colours::{colour_runs, screen_block};
 pub(crate) use distortion::{
     abs_diff_row, copy_moments, intra_costs, intra_costs8x8, line_variances, luma_contrast,
     luma_values, match_gain, moments8x8, read_column, sad_row_with, sad_with, satd_with,
@@ -878,7 +878,12 @@ define_encoder_kernels! {
 
     /// The index of the color of `colors`, ascending and at most 8, nearest
     /// each sample of `samples` into `out` ([`colours::nearest_simd`]).
-    fn nearest_colours<T>(samples: &[T], colors: &[u16], out: &mut [u8])
+    fn nearest_colours<T>(
+        backend: splot_core::simd::SimdBackend,
+        samples: &[T],
+        colors: &[u16],
+        out: &mut [u8],
+    )
         => (colours::nearest_scalar, colours::nearest_simd);
 
     /// The hash of each eight-sample run of `row` into `out`

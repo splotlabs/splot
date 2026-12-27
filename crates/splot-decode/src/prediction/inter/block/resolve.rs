@@ -183,13 +183,14 @@ inter_fns! {
         superblocks: &[ReconSuperblock], entries: &mut [ReconRowEntry], slots: &mut [LeafSlot], state: &mut MvResolutionState<'_>,
     ) -> Result<()> => {
         let (sb_h4, is_intra) = (state.sb_h4, state.core.frame_is_intra == Some(true));
+        let allow_warpmv = state.core.inter_tail.as_ref().is_some_and(|t| t.allow_warpmv_mode);
         let intrabc_sb_h4 = effective_intrabc_sb_h4(sb_h4, is_intra);
         debug_assert_eq!(intrabc_sb_h4, sb_h4);
         for sb in superblocks {
             let [r, c] = sb.origin;
             if LOCAL_IBC && let Some(ibc) = state.ibc_local.as_mut() { ibc.begin_superblock(r, sb.bru_inactive); }
             if let Some(bank) = state.ref_mv_bank.as_mut() { bank.reset_for_leaf(state.grid, r, c, intrabc_sb_h4, !is_intra); }
-            state.warp_param_bank.reset_for_leaf(state.grid, r, c, sb_h4);
+            if allow_warpmv { state.warp_param_bank.reset_for_leaf(state.grid, r, c, sb_h4); }
             let sb_entries = entries.get_mut(sb.entries.clone()).ok_or_else(invalid_inter_tile_scheduling_state)?;
             for entry in sb_entries {
                 let (mr, mc, w, h) = entry.publication.tree_block(sb.origin);

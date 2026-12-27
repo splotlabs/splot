@@ -7,8 +7,10 @@
 
 use fearless_simd::{
     Bytes as _, Simd, SimdBase as _, SimdInt as _, SimdMask as _, SimdNarrow as _, SimdSplit as _,
-    SimdWiden as _, i8x32, i16x32, mask8x32, mask16x16, u8x32, u16x16, u32x8, u64x4,
+    SimdWiden as _, i8x32, i16x32, mask8x32, mask16x16, u8x32, u16x16, u16x32, u32x8, u32x16,
+    u64x4,
 };
+use splot_core::simd::SimdBackend;
 use splot_recon::ReconSample;
 
 use super::{lanes32, last_group, store_last};
@@ -198,10 +200,84 @@ fn lane_byte_mask<S: Simd>(mask: mask16x16<S>) -> u32 {
     mask8x32::from_vector(mask.to_vector().bitcast::<i8x32<S>>()).to_bitmask() as u32
 }
 
+/// Count occupied 8-bit bins in the complete 10-bit histogram. Signed
+/// saturation preserves zero versus nonzero even for counts above 255.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn coarse_colours<S: Simd>(simd: S, counts: &[u32]) -> usize {
+    let mut total = u32x16::splat(simd, 0);
+    for row in counts.as_chunks::<64>().0 {
+        let lanes = |i| u32x16::from_slice(simd, &row[i..i + 16]).cast_signed();
+        let lo = lanes(0).saturating_narrow(lanes(16));
+        let hi = lanes(32).saturating_narrow(lanes(48));
+        let bins = lo.saturating_narrow(hi).bitcast::<u32x16<S>>();
+        total -= bins.simd_ne(0).to_vector().cast_unsigned();
+    }
+    total.reduce_sum() as usize
+}
+
+/// Add lengths of equal-color runs to the histogram, recording each new
+/// color once. Bit i marks the last sample of a run.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(crate) fn colour_runs<S: Simd>(
+    simd: S,
+    block: &[u16],
+    counts: &mut [u32],
+    runs: &mut Vec<(u32, u16)>,
+    coarse_limit: Option<usize>,
+) -> usize {
+    if block.is_empty() {
+        return 0;
+    }
+    let mut start = 0;
+    let mut add = {
+        #[inline(always)]
+        |base: usize, mut ends: u32| {
+            while ends != 0 {
+                let last = base + ends.trailing_zeros() as usize;
+                ends &= ends - 1;
+                let value = block[last];
+                let count = &mut counts[usize::from(value)];
+                if *count == 0 {
+                    runs.push((0, value));
+                }
+                *count += (last + 1 - start) as u32;
+                start = last + 1;
+            }
+        }
+    };
+    let mut pos = 0;
+    while pos + 32 < block.len() {
+        let a = u16x32::from_slice(simd, &block[pos..][..32]);
+        let b = u16x32::from_slice(simd, &block[pos + 1..][..32]);
+        add(pos, a.simd_ne(b).to_bitmask() as u32);
+        pos += 32;
+    }
+    let last = u16x32::load_array_ref(simd, last_group(block, &mut [0; 32]));
+    let edges = last.simd_ne(last.slide::<1>(last)).to_bitmask() as u32;
+    add(pos, (edges | 1 << 31) >> (32 - (block.len() - pos)));
+    let exact = runs.len();
+    if let Some(limit) = coarse_limit
+        && exact > limit
+    {
+        let distinct = coarse_colours(simd, counts);
+        if distinct <= limit {
+            return distinct.max(2);
+        }
+    }
+    exact
+}
+
 /// Writes the index of the color nearest each sample; ties and equal colors
 /// take the lower index.
 #[cfg(test)]
-pub(crate) fn nearest_scalar<T: ReconSample>(samples: &[T], colors: &[u16], out: &mut [u8]) {
+pub(crate) fn nearest_scalar<T: ReconSample>(
+    _: SimdBackend,
+    samples: &[T],
+    colors: &[u16],
+    out: &mut [u8],
+) {
     for (sample, out) in samples[..out.len()].iter().zip(out) {
         let distance = |&index: &usize| colors[index].abs_diff(sample.to_u16());
         *out = (0..colors.len()).min_by_key(distance).unwrap_or(0) as u8;
@@ -212,7 +288,12 @@ pub(crate) fn nearest_scalar<T: ReconSample>(samples: &[T], colors: &[u16], out:
 /// an index is the number of midpoints between neighbours that a sample is
 /// above. The midpoint of equal colors is the one after them. Two colors have a
 /// kernel of their own, which loads one midpoint and not all that there can be.
-pub(crate) fn nearest_simd<T: ReconSample>(samples: &[T], colors: &[u16], out: &mut [u8]) {
+pub(crate) fn nearest_simd<T: ReconSample>(
+    backend: SimdBackend,
+    samples: &[T],
+    colors: &[u16],
+    out: &mut [u8],
+) {
     debug_assert!(colors.is_sorted() && colors.len() <= 8);
     let samples = &samples[..out.len()];
     let mut mids = [i16::MAX as u16; 8];
@@ -226,7 +307,7 @@ pub(crate) fn nearest_simd<T: ReconSample>(samples: &[T], colors: &[u16], out: &
     let mids = &mids[..colors.len().clamp(2, 8) - 1];
     if let Some(samples) = T::u16_slice(samples)
         && splot_recon::encode_v4::misc::colours_nearest_sorted_v4(
-            crate::simd_backend(),
+            Some(backend),
             samples,
             mids,
             out,
@@ -234,7 +315,7 @@ pub(crate) fn nearest_simd<T: ReconSample>(samples: &[T], colors: &[u16], out: &
     {
         return;
     }
-    super::encode_simd!(simd => match mids {
+    super::encode_simd!(Some(backend), simd => match mids {
         &[mid] => nearest_kernel(simd, samples, [mid], out),
         _ => nearest_kernel(simd, samples, mids, out),
     });
@@ -343,8 +424,9 @@ mod tests {
     fn check_nearest<T: ReconSample>(samples: &[T], colors: &[u16]) {
         let len = samples.len();
         let mut indices = [(); 2].map(|()| vec![99; len + GUARDS]);
-        nearest_simd(samples, colors, &mut indices[0][..len]);
-        nearest_scalar(samples, colors, &mut indices[1][..len]);
+        let backend = crate::test_simd_backend();
+        nearest_simd(backend, samples, colors, &mut indices[0][..len]);
+        nearest_scalar(backend, samples, colors, &mut indices[1][..len]);
         assert_eq!(indices[0], indices[1], "{len} {} {colors:?}", T::TYPE_NAME);
     }
 
@@ -368,6 +450,21 @@ mod tests {
     }
 
     #[test]
+    fn coarse_histogram_keeps_only_the_high_eight_bits() {
+        let mut counts = [0; 1024];
+        for i in 0..1024 {
+            let at = (i * 397) % 1024;
+            counts[at] = [1, 256, 65_536, u32::MAX][i % 4];
+            let expected = counts
+                .chunks_exact(4)
+                .filter(|c| c.iter().any(|&v| v != 0))
+                .count();
+            let got = crate::kernels::encode_simd!(simd => coarse_colours(simd, &counts));
+            assert_eq!(got, expected);
+        }
+    }
+
+    #[test]
     fn counts_two_colours_of_a_text_edge() {
         let block: Vec<u16> = (0..64).map(|i| if i % 8 < 3 { 16 } else { 235 }).collect();
         assert_eq!(colours_simd(&block, 8), (2, 219));
@@ -378,8 +475,17 @@ mod tests {
     #[test]
     fn simd_matches_scalar_at_every_tail_length() {
         for bits in [8, 10] {
-            for len in tail_lengths(16) {
+            for len in tail_lengths(32) {
                 let samples = test_samples(len, bits, 11);
+                let mut expected = [0; 1024];
+                for &value in &samples {
+                    expected[usize::from(value)] += 1;
+                }
+                let mut counts = [0; 1024];
+                let mut runs = Vec::new();
+                crate::kernels::encode_simd!(simd => colour_runs(simd, &samples, &mut counts, &mut runs, None));
+                assert_eq!(counts, expected);
+                assert_eq!(runs.len(), expected.iter().filter(|&&c| c != 0).count());
                 for limit in [1, 7, MAX_COLOURS] {
                     let expected = colours_scalar(&samples, limit);
                     assert_eq!(colours_simd(&samples, limit), expected);

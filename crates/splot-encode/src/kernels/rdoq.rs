@@ -26,6 +26,8 @@
 
 mod eob;
 
+pub(crate) use eob::scan_end;
+
 use crate::encoder_syntax::{
     CoeffLevels, MAX_GOLOMB_PREFIX_BITS, MAX_QUANT_MAGNITUDE, ParityHiding, TxType, type_scan,
 };
@@ -389,9 +391,8 @@ fn rdoq_in<K: EncoderKernels, R: CoeffRates + ?Sized>(
     } else {
         best_eob
     };
-    for &pos in &scan[cutoff..eob] {
-        let pos = usize::from(pos);
-        (levels[pos], dequant[pos]) = (0, 0);
+    if cutoff < eob {
+        eob::clear(backend, block, scan, cutoff..eob, levels, dequant)?;
     }
     Ok((cutoff, writes.then_some(Bits(coded))))
 }

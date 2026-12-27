@@ -2012,7 +2012,9 @@ mod tests {
         }
         let (sequence, references) = (&coder.sequence, &coder.state.references);
         for size in [SIZE, (72, 48)] {
-            let frame = frames[2].resized_to(size.0, size.1, &config).unwrap();
+            let frame = frames[2]
+                .resized_to(crate::simd_backend(), size, &config)
+                .unwrap();
             let mut tools = frame_tools((&SCREEN_PRESETS[10], context), &coder.tiles, 60);
             tools.0.frame_size = crate::resize::frame_size_override(&frame, SIZE);
             let core = plan(2, config.keyint)

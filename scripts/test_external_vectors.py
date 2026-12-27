@@ -26,6 +26,7 @@ class ReleaseTest(unittest.TestCase):
         self.data = b"complete sample"
         self.requests = []
         self.stall_tls = False
+        self.statuses = []
         resume = threading.Event()
         test = self
 
@@ -39,6 +40,12 @@ class ReleaseTest(unittest.TestCase):
 
             def do_GET(self):
                 test.requests.append(self.path)
+                status = test.statuses.pop(0) if test.statuses else 200
+                if status != 200:
+                    self.send_response(status)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(test.data)))
                 self.end_headers()
@@ -58,9 +65,10 @@ class ReleaseTest(unittest.TestCase):
         self.port = server.server_port
         self.enterContext(patch.object(vectors, "__file__", str(self.root / "scripts/check-external-vectors.py")))
         self.enterContext(patch.object(vectors, "DOWNLOAD_IDLE_SECONDS", 0.25))
+        self.enterContext(patch.object(vectors, "DOWNLOAD_RETRY_DELAY_SECONDS", 0.01))
 
-    def fetch(self, body, stalls=0):
-        self.body, self.stalls = body, stalls
+    def fetch(self, body, stalls=0, statuses=()):
+        self.body, self.stalls, self.statuses = body, stalls, list(statuses)
         scheme = "https" if self.stall_tls else "http"
         manifest = self.root / "tests/conformance/ewouth-av2.toml"
         manifest.parent.mkdir(parents=True, exist_ok=True)
@@ -117,3 +125,24 @@ input_sha256 = "{hashlib.sha256(self.data).hexdigest()}"
         with self.assertRaisesRegex(SystemExit, "input SHA-256 differs"):
             self.fetch(self.data)
         self.assertEqual(self.requests, [])
+
+    def test_server_error_and_rate_limit_retry_before_succeeding(self):
+        for status in (503, 429):
+            with self.subTest(status=status):
+                self.sample.unlink(missing_ok=True)
+                self.requests.clear()
+                self.fetch(self.data, statuses=[status, 200])
+                self.assertEqual(self.sample.read_bytes(), self.data)
+                self.assertEqual(len(self.requests), 2)
+
+    def test_repeated_server_error_stops_after_attempts(self):
+        with self.assertRaisesRegex(SystemExit, r"sample\.ivf.*download failed on attempt 3.*503"):
+            self.fetch(self.data, statuses=[503, 503, 503])
+        self.assertEqual(len(self.requests), 3)
+        self.assertFalse(self.sample.exists())
+
+    def test_client_error_fails_without_retry(self):
+        with self.assertRaisesRegex(SystemExit, r"sample\.ivf.*download failed.*404"):
+            self.fetch(self.data, statuses=[404, 200])
+        self.assertEqual(len(self.requests), 1)
+        self.assertFalse(self.sample.exists())

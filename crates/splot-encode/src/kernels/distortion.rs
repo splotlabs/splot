@@ -1493,17 +1493,15 @@ pub(crate) fn satd_with<T: ReconSample>(
     if satd_tile(dims) == 4 {
         return super::encode_simd!(backend, simd => satd4x4_tiles(simd, src, pred, size));
     }
-    if let (Some(src), Some(pred)) = (T::u16_slice(src.0), T::u16_slice(pred.0))
-        && let Some(sum) = splot_recon::encode_v4::distortion::satd_8x8_block_v4(
-            backend,
-            src,
-            src_stride,
-            pred,
-            pred_stride,
-            size.0,
-            size.1,
-        )
-    {
+    if let Some(sum) = splot_recon::encode_v4::distortion::satd_8x8_block_v4(
+        backend,
+        src.0,
+        src_stride,
+        pred.0,
+        pred_stride,
+        size.0,
+        size.1,
+    ) {
         return sum;
     }
     super::encode_simd!(backend, simd => satd8x8_pairs(simd, src, pred, size))
