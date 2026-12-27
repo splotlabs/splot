@@ -104,7 +104,7 @@ fn bitrate_plans_keep_the_same_relative_step_at_both_depths() {
 }
 
 #[test]
-fn inter_windows_limit_refinement_unless_credit_builds_up() {
+fn inter_windows_limit_refinement_as_credit_grows() {
     let mut vbr = Vbr::new(60, (30, 1)).unwrap();
     let first = plan(0, FrameType::Key, 0);
     vbr.plan_window(&[first]);
@@ -123,7 +123,9 @@ fn inter_windows_limit_refinement_unless_credit_builds_up() {
         controller.frame_qp(&frame)
     };
     assert_eq!(quiet(FrameType::Inter, 0), key - 12);
-    assert!(quiet(FrameType::Inter, 5) < key - 12);
+    assert_eq!(quiet(FrameType::Inter, 4), key - 18);
+    assert_eq!(quiet(FrameType::Inter, 8), key - 24);
+    assert_eq!(quiet(FrameType::Inter, 20), key - 24);
     assert!(quiet(FrameType::Key, 0) < key - 12);
 }
 

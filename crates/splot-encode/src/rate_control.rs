@@ -192,9 +192,9 @@ pub const MAX_BUFFER_MS: u32 = 600_000;
 /// Initial 8-bit `k` in Q8. Complexity stays in 8-bit units. Only this
 /// prior needs to scale with sample depth, as observations use native steps.
 const INITIAL_MODEL_Q8: [u64; CLASSES] = [30 << 8, 36 << 8, 29 << 8, 22 << 8];
-/// Half a step octave. A larger drop can spend the remaining window budget
+/// Half a step octave without credit. A larger drop can spend the window budget
 /// refining a coarse reference even when lookahead sees little motion.
-const MAX_INTER_QINDEX_DROP: u16 = 12;
+const INTER_QINDEX_DROP: u16 = 12;
 /// [`INITIAL_MODEL_Q8`] of screen content, for its [`divisor`]: a key frame
 /// costs about `2 * complexity / sqrt(step)` bits.
 const INITIAL_SCREEN_MODEL_Q8: [u64; CLASSES] = [2 << 16, 12 << 8, 6 << 8, 4 << 8];
@@ -643,8 +643,9 @@ impl RateController for Vbr {
     /// `SCREEN_HORIZON_FRAMES`, amortizes key frames over
     /// `SCREEN_KEY_HORIZON_FRAMES`, holds still-page qindex while repaying debt,
     /// and moves the qindex at most by `SCREEN_QINDEX_STEPS`. Natural content
-    /// next after screen content repays over `VBR_DEBT_FRAMES`. A natural
-    /// inter window can refine faster once half the credit limit is saved.
+    /// next after screen content repays over `VBR_DEBT_FRAMES`. Credit lets
+    /// a natural inter window refine by up to a full step octave. A CBR buffer
+    /// above three quarters full takes priority over that limit.
     fn plan_window(&mut self, window: &[FramePlanInfo]) {
         let first = window.first();
         let is_screen = first.is_some_and(|info| info.is_screen);
@@ -685,12 +686,13 @@ impl RateController for Vbr {
             .saturating_sub(repaid as i64)
             .clamp(target / 4, target.saturating_mul(2));
         let max = first.map_or(1, |info| max_qindex(info.bit_depth));
-        let min = if !is_first
-            && self.drift >= -self.drift_limits.0 / 2
-            && first.is_some_and(|f| f.frame_type == FrameType::Inter)
-        {
+        let inter = first.is_some_and(|f| f.frame_type == FrameType::Inter);
+        let buffer_high = self.horizon == 1 && self.drift < -self.drift_limits.0 / 2;
+        let min = if inter && !is_first && !buffer_high {
+            let credit = -self.drift.min(0);
+            let extra = credit * i64::from(INTER_QINDEX_DROP) / self.drift_limits.0.max(1);
             self.base
-                .saturating_sub(MAX_INTER_QINDEX_DROP)
+                .saturating_sub(INTER_QINDEX_DROP + extra as u16)
                 .clamp(1, max)
         } else {
             1
