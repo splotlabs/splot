@@ -943,7 +943,7 @@ fn avm_decodes_single_pass_candidates_like_splot() {
 fn blocks_without_a_level_are_found_before_the_transform() {
     use crate::fast_md::EMPTY_BLOCKS;
     for (preset, bit_depth, qp) in [
-        (8, BitDepth::Eight, 170),
+        (8, BitDepth::Eight, 190),
         (9, BitDepth::Ten, 200),
         (10, BitDepth::Eight, 110),
         (10, BitDepth::Eight, 200),

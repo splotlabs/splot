@@ -139,7 +139,6 @@ pub(crate) struct TrialScratch {
     leaves: HashMap<(usize, usize, usize), Vec<(LeafBlock, LeafChoice)>>,
     modes: md_cache::MdModeCache,
     memo: PartitionMemo<PartitionNode>,
-    first_pass: Option<crate::fast_md::FirstPass>,
 }
 
 /// Codes partition and leaf trials into the facade of one superblock search.
@@ -228,7 +227,6 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
             leaves: self.leaves,
             modes: self.modes,
             memo: PartitionMemo::default(),
-            first_pass: None,
         }
     }
 
@@ -1717,7 +1715,7 @@ pub(crate) fn two_pass_partition(
     if syntax.leaf_segment_forces_globalmv() {
         return crate::segmentation::forced_globalmv_tree(syntax, root, preset);
     }
-    let mut first_pass = coder.trial_scratch.first_pass.take();
+    let mut first_pass = coder.first_pass.take();
     let presets = (preset, coder.context);
     let tree =
         crate::fast_md::ScreenTree::search(&mut first_pass, syntax, coder, presets, root, motion)?;
@@ -1747,7 +1745,8 @@ pub(crate) fn two_pass_partition(
     let result =
         search_guided_with_memo(&mut trial, root, preset, lambda, levels.as_ref(), &mut memo);
     let mut scratch = trial.into_scratch();
-    (scratch.memo, scratch.first_pass) = (memo, first_pass);
+    scratch.memo = memo;
+    coder.first_pass = first_pass;
     coder.trial_scratch = scratch;
     Ok(result?.0)
 }

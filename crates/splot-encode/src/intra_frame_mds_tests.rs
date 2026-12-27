@@ -845,9 +845,9 @@ fn half_static_frame(cfg: &Config, pts: usize) -> SourceFrame {
 
 /// Open-loop adaptive partition depth floor clamps static squares during
 /// first-pass partition guidance, decodes to the encoder reconstruction, and
-/// codes identical bytes on 1, 2 and 8 threads across 10-bit 4:2:0 and 8-bit
-/// 4:4:4 with non-multiple-of-64 dimensions, while `hme_depth_floor = 0`
-/// matches the baseline byte for byte.
+/// codes identical bytes on 1, 2 and 8 threads across 10-bit 4:2:0 with levels
+/// from open-loop SADs and 8-bit 4:4:4 with levels from transforms, with
+/// non-multiple-of-64 dimensions, while `hme_depth_floor = 0` clamps no square.
 #[test]
 fn hme_depth_floor_streams_decode_on_any_thread_count() {
     let run = |bit_depth: BitDepth, chroma: PixelFormat, threads: usize, floor: &str| {
@@ -858,8 +858,11 @@ fn hme_depth_floor_streams_decode_on_any_thread_count() {
             rows_log2: 0,
         };
         cfg.threads = splot_parallel::ThreadCount::from(threads);
-        cfg.preset_overrides
-            .extend([("hme_depth_floor".to_owned(), floor.to_owned())]);
+        let fast_md = u8::from(chroma == PixelFormat::Yuv444).to_string();
+        cfg.preset_overrides.extend([
+            ("hme_depth_floor".to_owned(), floor.to_owned()),
+            ("fast_md".to_owned(), fast_md),
+        ]);
         let frames = (0..9).map(|pts| half_static_frame(&cfg, pts));
         encode_frames(&cfg, frames)
     };

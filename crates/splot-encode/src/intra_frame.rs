@@ -1449,6 +1449,8 @@ pub(crate) struct SourceResidualCoder<'a> {
     pub(crate) trace: Option<crate::trace::SearchTrace>,
     /// Per-superblock scratch buffers reused across the superblock searches.
     pub(crate) trial_scratch: crate::mode_decision::TrialScratch,
+    /// The buffers of the first partition pass, reused in the same way.
+    pub(crate) first_pass: Option<crate::fast_md::FirstPass>,
 }
 
 impl<'a> SourceResidualCoder<'a> {
@@ -1499,6 +1501,7 @@ impl<'a> SourceResidualCoder<'a> {
             cancel: None,
             trace: None,
             trial_scratch: crate::mode_decision::TrialScratch::default(),
+            first_pass: None,
         }
     }
 }
