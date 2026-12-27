@@ -79,8 +79,8 @@ pub struct PresetParams {
     /// Chroma rate-distortion multiplier percentage for 4:2:0 subsampling
     /// (`25..=200`, `100` neutral). Attenuated smoothly by chroma sample
     /// density (`4:2:0` full, `4:2:2` half, `4:4:4` quarter) so chroma
-    /// quantization, CCTX, and chroma mode selection avoid over-spending on
-    /// 4:4:4.
+    /// quantization, CCTX, and the chroma mode of the full search avoid
+    /// over-spending on 4:4:4.
     pub chroma_lambda_pct: u8,
     /// Rate-distortion multiplier percentage (`25..=200`, `100` neutral).
     pub lambda_pct: u8,

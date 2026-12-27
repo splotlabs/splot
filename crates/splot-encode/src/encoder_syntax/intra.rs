@@ -9,6 +9,7 @@
 
 use core::ops::Range;
 
+use crate::rd::coeff_rate::RateSink;
 use crate::rd::{Bits, row_costs};
 use crate::symbol_encoder::SymbolSink;
 use splot_core::headers::frame::{FrameHeaderCore, TxMode};
@@ -561,6 +562,17 @@ impl IntraTileSyntax {
         let row = self.cdfs.row_mut(selector).map_err(rule("CDF row"))?;
         let mut costs = row_costs(row);
         Ok([(); N].map(|()| costs.next().unwrap_or(Bits::IMPOSSIBLE)))
+    }
+
+    /// The rate of the chroma mode of `modes` with the rows as they stand, for
+    /// the leaf that was planned last.
+    ///
+    /// # Errors
+    /// Returns [`EncoderSyntaxError`] for a mode the leaf cannot code.
+    pub(crate) fn chroma_mode_rate(&mut self, leaf: &LeafBlock, modes: IntraModes) -> Result<Bits> {
+        let mut rate = RateSink::frozen();
+        self.without_cdf_journal(|syntax| syntax.write_uv_modes(leaf, modes, &mut rate))?;
+        Ok(rate.bits)
     }
 
     fn write_uv_modes(

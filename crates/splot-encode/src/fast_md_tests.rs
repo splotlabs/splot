@@ -854,9 +854,9 @@ fn noisy_pan(cfg: &Config) -> [SourceFrame; 9] {
 #[test]
 fn single_pass_codes_every_kind_of_inter_candidate() {
     for (preset, has_tip_and_optflow) in [(8, true), (9, true), (10, false)] {
-        let mut cfg = Config::new(192, 128);
+        let mut cfg = Config::new(256, 192);
         cfg.preset = Preset::new(preset).unwrap();
-        cfg.rate_control = RateControlMode::ConstantQp { qp: 98 };
+        cfg.rate_control = RateControlMode::ConstantQp { qp: 106 };
         cfg.preset_overrides = ["fast_filter_search=0", "mini_gop_size=4", "tpl_pyramid=0"]
             .iter()
             .filter_map(|item| item.split_once('='))

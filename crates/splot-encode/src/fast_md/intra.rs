@@ -51,7 +51,7 @@ impl IntraRates {
     ) -> crate::tile_writer::Result<Self> {
         Ok(Self {
             modes: syntax.luma_mode_rates(leaf)?,
-            scale: intra_scale(lambda, leaf)?,
+            scale: intra_scale(lambda, leaf.dimensions()?),
         })
     }
 
@@ -153,14 +153,13 @@ pub(super) fn choose_intra_leaf(
     leaf: &LeafBlock,
     screen_cands: Option<&mut Vec<LeafChoice>>,
 ) -> crate::tile_writer::Result<LeafChoice> {
-    let fast_intra = inputs.level >= 2;
     if let Some((y_mode, angle_delta)) = leaf.chroma_part_luma() {
         let base = IntraModes {
             y_mode,
             angle_delta,
             ..IntraModes::DC
         };
-        let uv_mode = best_chroma_mode(syntax, coder, leaf, base, fast_intra)?;
+        let uv_mode = best_chroma_mode(syntax, coder, leaf, base)?;
         return Ok(LeafChoice::largest(IntraModes { uv_mode, ..base }));
     }
 
@@ -168,7 +167,7 @@ pub(super) fn choose_intra_leaf(
     let block = syntax.fast_intra_block(leaf)?;
     let modes = FastModes::new(syntax, block.as_ref())?;
     let rates = IntraRates::new(syntax, lambda, leaf)?;
-    let keep = if fast_intra { 2 } else { 0 };
+    let keep = if inputs.level >= 2 { 2 } else { 0 };
     let trace = coder.trace.as_mut();
     let scores = score_intra_modes(syntax, trace, &rates, leaf, modes.as_slice(), keep)?;
     let mut best = scores.best;
@@ -231,7 +230,7 @@ pub(super) fn choose_intra_leaf(
         }
         if leaf.has_chroma() {
             for cand in cands.iter_mut().filter(|cand| cand.intrabc.is_none()) {
-                cand.modes.uv_mode = best_chroma_mode(syntax, coder, leaf, cand.modes, fast_intra)?;
+                cand.modes.uv_mode = best_chroma_mode(syntax, coder, leaf, cand.modes)?;
             }
         }
         return Ok(cands[0]);
@@ -240,7 +239,7 @@ pub(super) fn choose_intra_leaf(
     maybe_pick_screen_intra(syntax, coder, lambda, inputs, leaf, best_satd, &mut choice)?;
 
     if leaf.has_chroma() && choice.modes.palette.is_none() {
-        choice.modes.uv_mode = best_chroma_mode(syntax, coder, leaf, choice.modes, fast_intra)?;
+        choice.modes.uv_mode = best_chroma_mode(syntax, coder, leaf, choice.modes)?;
     }
     Ok(choice)
 }
@@ -356,12 +355,11 @@ fn refine_direction(
     Ok(best)
 }
 
-/// The score scale of the intra search on `leaf`: SATD tiles of side 8 (or 4)
+/// The score scale of the intra search on a block: SATD tiles of side 8 (or 4)
 /// scale each coefficient by their side.
-fn intra_scale(lambda: Lambda, leaf: &LeafBlock) -> crate::tile_writer::Result<(Lambda, u64)> {
-    let (w, h) = leaf.dimensions()?;
+fn intra_scale(lambda: Lambda, (w, h): (usize, usize)) -> (Lambda, u64) {
     let rate_scale = if w.min(h) >= 8 { 8 } else { 4 };
-    Ok((lambda, rate_scale * lambda.sse_per_bit_q16().isqrt()))
+    (lambda, rate_scale * lambda.sse_per_bit_q16().isqrt())
 }
 
 /// Records the SATD probe `cand` of a refinement, and before the first probe
@@ -565,7 +563,13 @@ pub(super) fn maybe_pick_screen_intra(
                     ScoredIntra::total(*choice, best_satd),
                     ScoredIntra::total(palette, (distinct as u64) * 8),
                 );
-                trace_satd_pair(trace, leaf, intra_scale(lambda, leaf)?, pair, palette);
+                trace_satd_pair(
+                    trace,
+                    leaf,
+                    intra_scale(lambda, leaf.dimensions()?),
+                    pair,
+                    palette,
+                );
             }
             choice.modes = modes;
             picked_satd = Some((distinct as u64) * 4);
@@ -596,7 +600,13 @@ pub(super) fn maybe_pick_screen_intra(
                     ScoredIntra::total(*choice, intra_sad),
                     ScoredIntra::total(palette, pal_cost),
                 );
-                trace_satd_pair(trace, leaf, intra_scale(lambda, leaf)?, pair, winner);
+                trace_satd_pair(
+                    trace,
+                    leaf,
+                    intra_scale(lambda, leaf.dimensions()?),
+                    pair,
+                    winner,
+                );
             }
             if pal_cost < intra_sad {
                 choice.modes = modes;
@@ -893,57 +903,49 @@ pub(super) fn intra_luma_satd(
     Ok(satd)
 }
 
+/// The chroma mode of `leaf` with the least SATD and rate: DC, the luma mode, or
+/// smooth next to a DC luma mode, and CFL. Where the luma of the leaf is not
+/// coded yet, CFL scales its source: the prediction alone lacks the detail that
+/// CFL carries over. The rate has the multiplier of luma, which measured better
+/// here than `chroma_lambda_pct`.
 #[inline(never)]
 pub(super) fn best_chroma_mode(
     syntax: &mut IntraTileSyntax,
     coder: &mut SourceResidualCoder<'_>,
     leaf: &LeafBlock,
     base: IntraModes,
-    fast_chroma: bool,
 ) -> crate::tile_writer::Result<ChromaMode> {
-    let mut candidates = [ChromaMode::Intra(IntraMode::Dc); 4];
-    let mut len = 1usize;
-    let inter_fast = fast_chroma && syntax.inter_frame();
-    let small_chroma = leaf.dimensions().is_ok_and(|(w, h)| w.max(h) < 32);
-    if fast_chroma && !small_chroma && syntax.inter_frame() && !coder.fast_zero_cache.is_screen() {
-        return Ok(ChromaMode::Intra(IntraMode::Dc));
-    }
-    let allow_cfl = syntax.cfl_allowed(leaf);
-    if !inter_fast && base.y_mode != IntraMode::Dc {
-        candidates[len] = ChromaMode::Intra(base.y_mode);
-        len += 1;
-    } else if !fast_chroma {
-        candidates[len] = ChromaMode::Intra(IntraMode::Smooth);
-        len += 1;
-    }
-    if allow_cfl {
-        candidates[len] = ChromaMode::CflDerived;
-        len += 1;
-    } else if inter_fast && base.y_mode != IntraMode::Dc {
-        candidates[len] = ChromaMode::Intra(base.y_mode);
-        len += 1;
-    }
-    let uv_area = if leaf.has_chroma() {
-        let (lw, lh) = leaf.dimensions()?;
-        ((lw >> 1) * (lh >> 1)).max(1) as u64
-    } else {
-        1
+    let second = match base.y_mode {
+        IntraMode::Dc => IntraMode::Smooth,
+        luma => luma,
     };
+    let candidates = [
+        ChromaMode::Intra(IntraMode::Dc),
+        ChromaMode::Intra(second),
+        ChromaMode::CflDerived,
+    ];
+    let len = candidates.len() - usize::from(!syntax.cfl_allowed(leaf));
+    let ((w, h), (sx, sy)) = (leaf.dimensions()?, coder.subsampling);
+    let units = if syntax.is_lossless() {
+        (4, 4)
+    } else {
+        (w >> sx, h >> sy)
+    };
+    let scale = intra_scale(coder.lambda, units);
     let traced = coder.trace.as_ref().map_or(0, SearchTrace::len);
-    let mut luma_ready = leaf.chroma_part_luma().is_some();
+    let luma_ready = leaf.chroma_part_luma().is_some();
     let mut best = (u64::MAX, ChromaMode::Intra(IntraMode::Dc));
-    for (cand_idx, &uv_mode) in candidates[..len].iter().enumerate() {
+    for &uv_mode in &candidates[..len] {
         let modes = IntraModes { uv_mode, ..base };
         let Ok(blocks) = syntax.plan_leaf(leaf, modes) else {
             continue;
         };
         if uv_mode == ChromaMode::CflDerived && !luma_ready {
-            for (index, tx) in blocks.iter().enumerate() {
+            for tx in &blocks {
                 if tx.plane == 0 {
-                    syntax.predict(index)?;
+                    syntax.samples.copy_source(tx)?;
                 }
             }
-            luma_ready = true;
         }
         let mut satd = 0u64;
         for (index, tx) in blocks.iter().enumerate() {
@@ -952,28 +954,13 @@ pub(super) fn best_chroma_mode(
                 satd += syntax.samples.block_satd(tx)?;
             }
         }
+        let rate = satd_rate(syntax.chroma_mode_rate(leaf, modes)?, scale.1);
         if let Some(trace) = &mut coder.trace {
-            let (lw, lh) = leaf.dimensions()?;
-            let (sx, sy) = coder.subsampling;
-            let rate_scale = if (lw >> sx).min(lh >> sy) >= 8 { 8 } else { 4 };
-            let scale = (
-                coder.lambda,
-                rate_scale * coder.lambda.sse_per_bit_q16().isqrt(),
-            );
-            trace_estimated(
-                trace,
-                leaf,
-                scale,
-                1..3,
-                LeafChoice::largest(modes),
-                (satd, 0),
-            );
+            let choice = LeafChoice::largest(modes);
+            trace_estimated(trace, leaf, scale, 1..3, choice, (satd, rate));
         }
-        if satd < best.0 {
-            best = (satd, uv_mode);
-        }
-        if fast_chroma && cand_idx == 0 && satd <= uv_area.saturating_mul(3) {
-            break;
+        if satd + rate < best.0 {
+            best = (satd + rate, uv_mode);
         }
     }
     if let Some(trace) = &mut coder.trace {
@@ -998,23 +985,36 @@ mod tests {
         EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles, KeyFrameTxParams,
         build_encoder_sequence_header, build_key_frame_header,
     };
+    use crate::padded_source::Source;
     use crate::test_support::{
         Rng, assert_same_samples, decode, encode_units, moving_frames, raw_bytes,
     };
     use crate::tile_writer::INTRA_MODES;
-    use crate::{BitDepth, Config, PixelFormat, Preset, RateControlMode};
+    use crate::{BitDepth, Config, PixelFormat, Preset, RateControlMode, SourceFrame};
     use splot_core::headers::frame::TxMode;
     use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SuperblockSize};
+    use splot_recon::PlaneId;
 
     fn test_syntax(qindex: u32, tx_mode: TxMode, luma: &[u16]) -> IntraTileSyntax {
+        let source = Samples::with_luma(luma, 64, BitDepth::Eight).source();
+        syntax_of(&source, ChromaFormatIdc::Monochrome, qindex, tx_mode)
+    }
+
+    fn syntax_of(
+        source: &Source,
+        chroma: ChromaFormatIdc,
+        qindex: u32,
+        tx_mode: TxMode,
+    ) -> IntraTileSyntax {
         let seq = build_encoder_sequence_header(&EncoderStreamParams {
             width: 64,
             height: 64,
             bit_depth: BitDepthIdc::Eight,
-            chroma: ChromaFormatIdc::Monochrome,
+            chroma,
             sb_size: SuperblockSize::Block64x64,
             tools: EncoderToolFlags {
                 mrls: true,
+                cfl: true,
                 ..EncoderToolFlags::default()
             },
         })
@@ -1034,8 +1034,7 @@ mod tests {
         .unwrap();
         let refs = EncoderReferences::new(&seq).unwrap();
         let mut syntax = IntraTileSyntax::new(&seq, &core, &refs, 0).unwrap();
-        let source = Samples::with_luma(luma, 64, BitDepth::Eight).source();
-        syntax.samples.set_source(&source).unwrap();
+        syntax.samples.set_source(source).unwrap();
         let root = syntax.superblock_root(0, 0);
         syntax.begin_superblock(root);
         syntax
@@ -1158,6 +1157,68 @@ mod tests {
         assert!(indexes.len() > 20, "{indexes:?}");
     }
 
+    /// Chroma that follows the detail of the luma gets CFL although no luma mode
+    /// predicts that detail and the leaf itself is not coded yet, and flat chroma
+    /// gets the mode of the least rate.
+    #[test]
+    fn chroma_mode_follows_the_source_luma_and_the_rate() {
+        let config = Config::new(64, 64);
+        let preset = crate::preset::PRESETS[6];
+        let lambda = Lambda::from_qindex(120, BitDepth::Eight).unwrap();
+        let choose = |base: IntraModes, detail: u64| {
+            let mut rng = Rng::new(7);
+            let cells: Vec<u16> = (0..32 * 32)
+                .map(|_| (128 + rng.below(detail + 1)) as u16)
+                .collect();
+            let planes = [
+                (0..64 * 64)
+                    .map(|i| cells[i / 128 * 32 + i % 64 / 2])
+                    .collect(),
+                cells.iter().map(|cell| cell / 2 + 32).collect(),
+                cells.iter().map(|cell| 224 - cell / 2).collect(),
+            ];
+            let frame = SourceFrame::new(&config, 0, planes.clone()).unwrap();
+            let source = Source::new(&frame, config.chroma, 64, 64);
+            let chroma = ChromaFormatIdc::Yuv420;
+            let mut syntax = syntax_of(&source, chroma, 120, TxMode::Select);
+            let mut coded = planes;
+            for row in coded[0].chunks_mut(64).skip(32) {
+                row[32..].fill(0);
+            }
+            for (plane, samples) in [PlaneId::Y, PlaneId::U, PlaneId::V].iter().zip(&coded) {
+                syntax.samples.write_plane(*plane, samples);
+            }
+            let half = syntax
+                .children(syntax.superblock_root(0, 0), Partition::Horz)
+                .unwrap()[1];
+            let leaf = syntax.children(half, Partition::Vert).unwrap()[1];
+            let leaf = syntax.leaf(leaf).unwrap();
+            let mut coder = SourceResidualCoder::new((1, 1), 120, BitDepth::Eight, &preset, lambda);
+            let mode = best_chroma_mode(&mut syntax, &mut coder, &leaf, base).unwrap();
+            let rate = move |uv_mode| {
+                let modes = IntraModes { uv_mode, ..base };
+                syntax.chroma_mode_rate(&leaf, modes).unwrap().0
+            };
+            (mode, rate)
+        };
+        for y_mode in [IntraMode::Dc, IntraMode::Vertical, IntraMode::D135] {
+            let base = IntraModes {
+                y_mode,
+                ..IntraModes::DC
+            };
+            assert_eq!(choose(base, 64).0, ChromaMode::CflDerived, "{y_mode:?}");
+            let (mode, mut rate) = choose(base, 0);
+            let same = ChromaMode::Intra(y_mode);
+            let rates = [
+                ChromaMode::Intra(IntraMode::Dc),
+                same,
+                ChromaMode::CflDerived,
+            ];
+            let least = rates.map(&mut rate).into_iter().min();
+            assert_eq!(Some(rate(mode)), least, "{y_mode:?}: {mode:?}");
+        }
+    }
+
     /// On stripes between the plain modes, the refinement ends at the direction
     /// with the least score of all.
     #[test]
@@ -1167,7 +1228,7 @@ mod tests {
             for angle_delta in -3..=3 {
                 let luma = crate::test_support::stripes(y_mode, angle_delta);
                 let mut syntax = test_syntax(120, TxMode::Select, &luma);
-                syntax.samples.write_plane(splot_recon::PlaneId::Y, &luma);
+                syntax.samples.write_plane(PlaneId::Y, &luma);
                 let mut node = syntax.superblock_root(0, 0);
                 for (partition, child) in [(Partition::Horz, 1), (Partition::Vert, 1)] {
                     node = syntax.children(node, partition).unwrap()[child];

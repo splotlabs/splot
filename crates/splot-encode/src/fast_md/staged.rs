@@ -842,8 +842,7 @@ fn inter_shortlist(
             intra_satd = screen_satd;
         }
         if leaf.has_chroma() && intra_choice.modes.palette.is_none() {
-            intra_choice.modes.uv_mode =
-                best_chroma_mode(syntax, coder, leaf, intra_choice.modes, estimate_res)?;
+            intra_choice.modes.uv_mode = best_chroma_mode(syntax, coder, leaf, intra_choice.modes)?;
         }
         let intra_cost = intra_satd.saturating_add(rate_scale * motion.bits_cost(Bits::whole(6)));
         if let Some(trace) = &mut coder.trace {

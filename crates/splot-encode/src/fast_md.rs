@@ -1555,8 +1555,7 @@ fn choose_inter_leaf_inner(
             && !palette
             && (screen_tools || is_base || trials.is_some() || !inter_beats)
         {
-            intra_choice.modes.uv_mode =
-                best_chroma_mode(syntax, coder, leaf, intra_choice.modes, true)?;
+            intra_choice.modes.uv_mode = best_chroma_mode(syntax, coder, leaf, intra_choice.modes)?;
         }
         if let Some(trace) = &mut coder.trace {
             let scale = (lambda, rate_scale * motion.sad_lambda_q8());
