@@ -453,8 +453,14 @@ fn screen_presets_enable_screen_intrabc_and_lossless_tools_monotonically() {
             (false, p == 0)
         );
         assert_eq!(params.intrabc_drl, if p == 0 { 2 } else { 0 });
-        assert!(!params.lossless_dpcm && !params.lossless_palette && !params.lossless_intrabc);
+        assert_eq!(params.lossless_dpcm, p <= 6);
+        assert!(!params.lossless_palette && !params.lossless_intrabc);
         assert_eq!((params.lossless_inter_tx, params.lossless_fsc), (0, 0));
+    }
+    for pair in PRESETS.windows(2) {
+        let (slow, fast) = (&pair[0], &pair[1]);
+        assert!(fast.lossless_dpcm <= slow.lossless_dpcm);
+        assert!(fast.lossless_inter_tx <= slow.lossless_inter_tx);
     }
     for params in SCREEN_PRESETS {
         assert!(params.intrabc_local && params.intrabc_inter && params.intrabc_small);
