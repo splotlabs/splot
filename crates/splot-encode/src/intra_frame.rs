@@ -1237,17 +1237,37 @@ impl IntraFrameCoder {
                     trace: trace.as_ref(),
                 });
             }
-            if wavefront && writer.superblock_grid().0 > 1 {
+            let sb_rows = writer.superblock_grid().0;
+            let par_md = crate::mode_decision::ParMd::for_tile(
+                self.pool.as_ref(),
+                writer.syntax(),
+                (wavefront, sb_rows),
+                (
+                    &self.sequence,
+                    &core,
+                    &state.references,
+                    &initial,
+                    tile,
+                    padded,
+                ),
+            )?;
+            if wavefront && sb_rows > 1 {
                 let row_writer = || new_writer(tile).and_then(with_source);
+                let row_coder = || {
+                    let mut c = new_coder();
+                    c.trial_scratch.par_md.clone_from(&par_md);
+                    c
+                };
                 return wavefront::code_tile(
                     self.pool.as_ref(),
                     writer,
                     row_writer,
-                    new_coder,
+                    row_coder,
                     search,
                 );
             }
             let mut coder = new_coder();
+            coder.trial_scratch.par_md = par_md;
             let mut decisions = if may_replay {
                 FrameDecisions::default()
             } else {
@@ -1494,6 +1514,26 @@ impl<'a> SourceResidualCoder<'a> {
         preset: &'a PresetParams,
         lambda: Lambda,
     ) -> Self {
+        let mut coder = Self::new_empty(subsampling, qindex, bit_depth, preset, lambda);
+        coder.tip_satds = crate::fast_md::TipSatds::new(crate::fast_md::TIP_VECTORS);
+        coder.scratch = [vec![0; 2048], vec![0; 2048], vec![0; 2048]];
+        coder.levels_buf = vec![0; 2048];
+        coder.opfl_refine_type = match (preset.opfl, preset.opfl_refine_all) {
+            (false, _) => gop::REFINE_NONE,
+            (true, false) => gop::REFINE_SWITCHABLE,
+            (true, true) => gop::REFINE_ALL,
+        };
+        coder
+    }
+
+    /// Zero-allocation shell coder whose heavy buffers come from [`WorkerCoderBufs`].
+    pub(crate) fn new_empty(
+        subsampling: (u8, u8),
+        qindex: u32,
+        bit_depth: BitDepth,
+        preset: &'a PresetParams,
+        lambda: Lambda,
+    ) -> Self {
         Self {
             subsampling,
             qindex,
@@ -1505,11 +1545,11 @@ impl<'a> SourceResidualCoder<'a> {
             candidate: false,
             trial: false,
             scalar: false,
-            tip_satds: crate::fast_md::TipSatds::new(crate::fast_md::TIP_VECTORS),
+            tip_satds: crate::fast_md::TipSatds::new(0),
             fast_zero_cache: crate::fast_md::FastZeroCache::for_frame(preset, lambda, subsampling),
-            scratch: [vec![0; 2048], vec![0; 2048], vec![0; 2048]],
+            scratch: Default::default(),
             block: None,
-            levels_buf: vec![0; 2048],
+            levels_buf: Vec::new(),
             lost_levels: Vec::new(),
             rdoq_rate: None,
             pair: Default::default(),
@@ -1518,15 +1558,49 @@ impl<'a> SourceResidualCoder<'a> {
             palette: PaletteSearch::default(),
             intrabc: None,
             context: PresetContext::default(),
-            opfl_refine_type: match (preset.opfl, preset.opfl_refine_all) {
-                (false, _) => gop::REFINE_NONE,
-                (true, false) => gop::REFINE_SWITCHABLE,
-                (true, true) => gop::REFINE_ALL,
-            },
+            opfl_refine_type: gop::REFINE_NONE,
             cancel: None,
             trace: None,
             trial_scratch: crate::mode_decision::TrialScratch::default(),
             first_pass: None,
+        }
+    }
+
+    /// Swaps persistent heap buffers with `bufs` in O(1) without allocating.
+    pub(crate) fn swap_worker_bufs(&mut self, bufs: &mut WorkerCoderBufs) {
+        core::mem::swap(&mut self.scratch, &mut bufs.scratch);
+        core::mem::swap(&mut self.block, &mut bufs.block);
+        core::mem::swap(&mut self.levels_buf, &mut bufs.levels_buf);
+        core::mem::swap(&mut self.lost_levels, &mut bufs.lost_levels);
+        core::mem::swap(&mut self.pair, &mut bufs.pair);
+        core::mem::swap(&mut self.rates, &mut bufs.rates);
+        core::mem::swap(&mut self.palette, &mut bufs.palette);
+    }
+}
+
+/// Persistent heap scratch reused across parallel leaf-trial evaluations.
+pub(crate) struct WorkerCoderBufs {
+    scratch: [Vec<i32>; 3],
+    block: Option<Box<(PrimaryBlock, [Vec<i32>; 2])>>,
+    levels_buf: Vec<i32>,
+    lost_levels: Vec<i32>,
+    pair: [Vec<i32>; 2],
+    rates: (RowCaches, TcqScratch),
+    palette: PaletteSearch,
+    pub(crate) types: tx_choice::TypeMemo,
+}
+
+impl Default for WorkerCoderBufs {
+    fn default() -> Self {
+        Self {
+            scratch: [vec![0; 2048], vec![0; 2048], vec![0; 2048]],
+            block: None,
+            levels_buf: vec![0; 2048],
+            lost_levels: Vec::new(),
+            pair: Default::default(),
+            rates: Default::default(),
+            palette: PaletteSearch::default(),
+            types: tx_choice::TypeMemo::default(),
         }
     }
 }
