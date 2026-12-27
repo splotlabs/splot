@@ -190,7 +190,7 @@ enum Task {
     Perf(perf::PerfOptions),
     /// Encoder speed harness over synthetic clips.
     EncodePerf(encode_perf::EncodePerfOptions),
-    /// Local luma BD-rate of release `splot` against `avmenc` or `--baseline`.
+    /// BD-rate of release `splot`: the gate with `--base`, or one clip against `avmenc` or `--baseline`.
     BdRate(bd_rate::BdRateOptions),
     /// Run a short local fuzz smoke session against every fuzz target.
     Fuzz {
