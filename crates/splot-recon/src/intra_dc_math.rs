@@ -321,11 +321,11 @@ pub fn resolve_divisor(den: u64) -> Result<(u8, u16)> {
 
 /// `resolve_divisor` of a nonzero `den`: the fraction below its top bit, rounded to seven bits, selects the scale.
 #[inline]
-pub(crate) fn reciprocal(den: NonZeroU64) -> (u8, u16) {
+pub(crate) const fn reciprocal(den: NonZeroU64) -> (u8, u16) {
     const FRACTION_SHIFT: u32 = u64::BITS - 1 - DIV_LUT_BITS as u32;
     let fraction = (den.get() << den.leading_zeros()) & (u64::MAX >> 1);
     let index = (fraction + (1 << (FRACTION_SHIFT - 1))) >> FRACTION_SHIFT;
-    let scale = DIV_LUT.get(index as usize).copied().unwrap_or_default();
+    let scale = DIV_LUT[index as usize];
     (den.ilog2() as u8 + DIV_LUT_PREC_BITS, scale)
 }
 

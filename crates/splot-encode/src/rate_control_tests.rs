@@ -195,7 +195,7 @@ fn the_opening_key_borrows_only_when_the_reference_can_live_on() {
 #[test]
 fn cbr_spreads_opening_debt_only_while_the_stream_continues() {
     for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
-        let q = |bits, end_of_group| {
+        let q = |bits, group_end| {
             let mut cbr = Cbr::new(60, (1000, 500), (30, 1)).unwrap();
             let key = FramePlanInfo {
                 bit_depth,
@@ -204,20 +204,41 @@ fn cbr_spreads_opening_debt_only_while_the_stream_continues() {
             cbr.plan_window(&[key]);
             let qp = cbr.frame_qp(&key);
             cbr.update(&stats(0, qp, bits));
-            let frames: Vec<_> = (1..=8)
+            let frames: Vec<_> = (1..=24)
                 .map(|i| FramePlanInfo {
                     bit_depth,
-                    group_end: if end_of_group { 9 } else { u64::MAX },
+                    group_end,
                     ..plan(i, FrameType::Inter, 0)
                 })
                 .collect();
             cbr.plan_window(&frames);
             cbr.frame_qp(&frames[0])
         };
-        assert_eq!(q(2_000, true), q(2_000, false));
-        let spread = q(10_000, false);
-        assert!(q(2_000, false) < spread && spread < q(10_000, true));
+        assert_eq!(q(2_000, 25), q(2_000, u64::MAX));
+        let spread = q(10_000, u64::MAX);
+        assert!(q(2_000, 33) < spread && spread < q(10_000, 25));
+        assert_eq!(q(10_000, 32), q(10_000, 25));
+        assert_eq!(q(10_000, 33), spread);
     }
+}
+
+#[test]
+fn a_base_only_plan_leaves_more_for_inter_frames() {
+    let mut frames: Vec<_> = (0..8)
+        .map(|i| FramePlanInfo {
+            bit_depth: BitDepth::Ten,
+            ..plan(i, FrameType::Inter, 0)
+        })
+        .collect();
+    frames[0].frame_type = FrameType::Key;
+    let mut vbr = Vbr::new(60, (30, 1)).unwrap();
+    let allowance = vbr.opening_credit(&frames, 8, 8);
+    frames[1].layer = 1;
+    let layered = vbr.opening_credit(&frames, 8, 8);
+    assert_eq!(allowance.0, layered.0);
+    assert!(allowance.1 < layered.1);
+    frames[7].frame_type = FrameType::Key;
+    assert_eq!(vbr.opening_credit(&frames, 8, 8), (0, 0));
 }
 
 #[test]
@@ -271,7 +292,15 @@ fn the_first_inter_projection_leaves_the_initial_buffer_deficit_alone() {
             layer,
             ..anchor
         };
-        cbr.vbr.window_drift(&[anchor, next], false)
+        let mut frames: Vec<_> = (1..=24)
+            .map(|i| FramePlanInfo {
+                layer: 1,
+                ..plan(i, FrameType::Inter, 0)
+            })
+            .collect();
+        frames[0] = anchor;
+        frames[1] = next;
+        cbr.vbr.window_drift(&frames, false)
     };
     assert_eq!(projected(25_000, 1, BitDepth::Eight), 21_000);
     assert_eq!(projected(25_000, 0, BitDepth::Eight), 19_000);

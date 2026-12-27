@@ -1185,11 +1185,12 @@ pub(super) fn register_sad_row<T: ReconSample>(
     initial: impl Fn() -> Vec<u32>,
 ) {
     use super::timings::registration::Implementation;
-    use super::{EncoderKernels as _, ScalarKernels, kernels};
+    use super::{EncoderKernels as _, ScalarKernels};
     use std::hint::black_box;
 
     const LANES: (&str, &str) = ("candidates", "encoder-sad-row-candidates");
     const BLOCKS: (&str, &str) = ("by-block", "encoder-sad-row-by-block");
+    let backend = crate::simd_backend();
     let admitted = candidate_lanes_fit(pred, pred_stride, dims, count);
     let scalar = |dst: &mut Vec<u32>| {
         ScalarKernels.sad_row(src, stride, pred, pred_stride, dims, &mut dst[..count]);
@@ -1208,17 +1209,16 @@ pub(super) fn register_sad_row<T: ReconSample>(
         )
     };
     case.entry(implementation, &initial, scalar, |dst| {
-        kernels().sad_row(
-            black_box(src),
-            stride,
-            black_box(pred),
-            pred_stride,
+        sad_row_with(
+            backend,
+            (black_box(src), stride),
+            (black_box(pred), pred_stride),
             dims,
             &mut dst[..count],
         );
     });
     if admitted {
-        super::encode_simd!(token => {
+        super::encode_simd!(backend, token => {
             case.bound(LANES, &initial, |dst| sad_row_candidates(token, black_box(src), stride, black_box(pred), pred_stride, dims, &mut dst[..count]), scalar);
             case.bound(BLOCKS, &initial, |dst| sad_row_by_block(token, black_box(src), stride, black_box(pred), pred_stride, dims, &mut dst[..count]), scalar);
         });

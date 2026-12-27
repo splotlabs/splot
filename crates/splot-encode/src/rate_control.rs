@@ -456,27 +456,6 @@ impl Vbr {
             self.spend(stats.bits, self.frame_bits);
             return None;
         };
-        if std::env::var_os("SPLOT_RC_TRACE").is_some() {
-            let prior = self.model_q8[usize::from(frame.is_screen)][class(&frame)];
-            let planned = with_offset(self.base, frame.qindex_offset, frame.bit_depth);
-            eprintln!(
-                "RCframe {} {} {:?} {} {} {} {} {} {} {} {} {} {} {:?}",
-                stats.frame_index,
-                frame.display_index,
-                frame.frame_type,
-                frame.layer,
-                frame.complexity,
-                frame.min_complexity,
-                planned,
-                stats.qp,
-                budget,
-                self.predict(&frame, planned),
-                stats.bits,
-                self.drift,
-                self.excess,
-                prior
-            );
-        }
         self.spend(stats.bits, budget);
         if frame.frame_index == 0 && frame.frame_type == FrameType::Key && !frame.is_screen {
             self.opening_complexity = frame.complexity;
@@ -516,20 +495,7 @@ impl Vbr {
                 ((u128::from(stats.bits) * div) << 8) / u128::from(frame.complexity.max(1));
             let models = &mut self.model_q8[usize::from(frame.is_screen)];
             let model = &mut models[class(&frame)][usize::from(flat)];
-            let mut blended = model.map_or(observed, |k| (3 * u128::from(k) + observed) / 4);
-            if self.horizon == 1
-                && !frame.is_screen
-                && model.is_none()
-                && frame.frame_type == FrameType::Inter
-                && frame.bit_depth == BitDepth::Ten
-            {
-                let prior = u128::from(INITIAL_MODEL_Q8[class(&frame)]) << 2;
-                match std::env::var("SPLOT_RC_TRIAL").as_deref() {
-                    Ok("learn") => blended = (prior + observed) / 2,
-                    Ok("shrink") if frame.layer == 0 => blended = (prior + observed) / 2,
-                    _ => {}
-                }
-            }
+            let blended = model.map_or(observed, |k| (3 * u128::from(k) + observed) / 4);
             *model = Some(u64::try_from(blended).unwrap_or(u64::MAX));
         }
         Some(frame)
@@ -547,13 +513,10 @@ impl Vbr {
         self.excess = self.excess.saturating_add(bits).saturating_sub(budget);
     }
 
-    /// After an expensive key, charging the whole debt to the next window can
-    /// leave the first inter references so coarse that the refinement limit
-    /// holds back even the last window. Estimate how many keys' worth of
-    /// layer-0 work follow, using the first anchor before any inter model has
-    /// been learned. Spread repayment over another half window per key's
-    /// worth, up to two windows. The larger initial 10-bit prior starts one
-    /// half window higher. Only defer actual overspend, never a buffer deficit.
+    /// Charge the initial buffer deficit in full. An expensive first key can
+    /// otherwise force coarse inter references that the refinement limit keeps
+    /// for the whole clip. Leave a window for correction before the next key
+    /// and keep the normal repayment for quiet or short plans.
     fn window_drift(&self, window: &[FramePlanInfo], ending: bool) -> i128 {
         let drift = i128::from(self.drift);
         let excess = i128::from(self.excess).max(0);
@@ -563,24 +526,59 @@ impl Vbr {
         let Some(first) = window.first() else {
             return drift;
         };
+        let debt = drift.min(excess);
         if self.horizon != 1
+            || debt <= 0
             || self.opening_complexity == 0
             || first.frame_index != 1
-            || first.frame_type != FrameType::Inter
             || first.display_index < self.debt_end
-            || window.len() < 2
-            || self.planned_end >= first.group_end
+            || window.len() <= VBR_HORIZON_FRAMES as usize
+            || first.group_end.saturating_sub(self.planned_end) < VBR_HORIZON_FRAMES as u64
+            || window.iter().any(|f| f.frame_type != FrameType::Inter || is_flat(f))
         {
             return drift;
         }
-        let anchors = window
-            .iter()
-            .filter(|f| f.layer == 0 && f.frame_type == FrameType::Inter)
-            .count() as u128;
-        let load = anchors * u128::from(first.complexity) / u128::from(self.opening_complexity);
-        let extra = (load + u128::from(first.bit_depth == BitDepth::Ten)).min(2);
-        let debt = drift.min(excess).max(0);
-        drift - debt + debt * 2 / (2 + extra as i128)
+        let extra = if first.bit_depth == BitDepth::Ten {
+            2
+        } else {
+            let anchors = window.iter().filter(|f| f.layer == 0).count() as u128;
+            let load = anchors * u128::from(first.complexity) / u128::from(self.opening_complexity);
+            load.min(2) as i128
+        };
+        drift - debt + debt * 2 / (2 + extra)
+    }
+
+    /// Extra bits available to a short opening plan and the largest predicted
+    /// key that can borrow them. Reserve half the projection for a hierarchy
+    /// and three quarters where every inter picture is a base picture. A key
+    /// that already fits the original plan can still use that plan in full.
+    fn opening_credit(&mut self, window: &[FramePlanInfo], frames: i64, end: u64) -> (u64, u64) {
+        let span = if self.horizon == 1 && frames >= OPENING_FRAMES {
+            VBR_DEBT_FRAMES
+        } else {
+            OPENING_FRAMES
+        };
+        let Some((key, rest)) = window.split_first() else {
+            return (0, 0);
+        };
+        if key.frame_index != 0
+            || key.frame_type != FrameType::Key
+            || key.bit_depth != BitDepth::Ten
+            || key.group_end <= end
+            || key.group_end < VBR_DEBT_FRAMES as u64
+            || !self.budgets.is_empty()
+            || !(VBR_HORIZON_FRAMES..span).contains(&frames)
+            || rest.iter().any(|f| f.frame_type != FrameType::Inter)
+        {
+            return (0, 0);
+        }
+        if frames < OPENING_FRAMES {
+            self.debt_end = end;
+        }
+        let layered = rest.iter().any(|f| f.layer > 0);
+        let share = if layered { 2 } else { 4 };
+        let extra = (span - frames) as u64 * self.frame_bits;
+        (extra, (span / share) as u64 * self.frame_bits)
     }
 
     fn plan_screen_window(
@@ -750,90 +748,18 @@ impl RateController for Vbr {
         } else {
             frames.max(self.horizon)
         };
-        let study = std::env::var("SPLOT_RC_TRIAL").unwrap_or_default();
-        let trial = study.as_str();
-        let cbr = self.horizon == 1;
-        let terminal = first.is_some_and(|f| end >= f.group_end);
-        let mut drift = self.window_drift(window, ending);
-        if !ending && cbr {
-            let actual = i128::from(self.drift);
-            let d = actual - drift;
-            let near = first.is_some_and(|f| f.group_end.saturating_sub(end) < frames as u64);
-            match trial {
-                "stock" | "nodefer" | "loan" => drift = actual,
-                "limited" if near => drift = actual,
-                "soft" => drift = actual - d * 3 / 4,
-                "heavy" => drift -= d / 2,
-                "extra" | "both" if first.is_some_and(|f| f.bit_depth == BitDepth::Ten) => {
-                    drift -= d / 2;
-                }
-                _ => {}
-            }
-        }
+        let drift = self.window_drift(window, ending);
         let repaid = drift * i128::from(frames) / i128::from(horizon.max(1));
-        let mut budget = target
+        let budget = target
             .saturating_sub(repaid as i64)
             .clamp(target / 4, target.saturating_mul(2));
-        let mut key_cap = u64::MAX;
-        if let Some((key, rest)) = window.split_first()
-            && trial != "stock"
-            && key.frame_index == 0
-            && key.frame_type == FrameType::Key
-            && key.bit_depth == BitDepth::Ten
-            && key.group_end >= VBR_DEBT_FRAMES as u64
-            && self.budgets.is_empty()
-            && (VBR_HORIZON_FRAMES..OPENING_FRAMES).contains(&frames)
-            && rest.iter().all(|f| f.frame_type == FrameType::Inter)
-        {
-            let period = match trial {
-                "k12" => 12,
-                "k16" => 16,
-                "k20" => 20,
-                "k28" => 28,
-                "k32" => 32,
-                _ => OPENING_FRAMES,
-            };
-            let cap = match trial {
-                "six" => 6,
-                "eight" => 8,
-                "ten" => 10,
-                "twelve" => 12,
-                _ => u64::MAX,
-            };
-            key_cap = self.frame_bits.saturating_mul(cap);
-            let loan = (period - frames).max(0) * self.frame_bits as i64;
-            budget = budget.saturating_add(loan);
-            self.debt_end = end;
-        }
-        if cbr
-            && frames == OPENING_FRAMES
-            && first.is_some_and(|key| {
-                key.frame_index == 0
-                    && key.frame_type == FrameType::Key
-                    && key.bit_depth == BitDepth::Ten
-                    && key.group_end >= VBR_DEBT_FRAMES as u64
-            })
-        {
-            let bump = match trial {
-                "open28" => 4,
-                "open32" | "both" => 8,
-                "open36" => 12,
-                "open20" => -4,
-                _ => 0,
-            };
-            budget = budget.saturating_add(bump * self.frame_bits as i64);
-        }
+        let (loan, key_limit) = self.opening_credit(window, frames, end);
         let max = first.map_or(1, |info| max_qindex(info.bit_depth));
         let inter = first.is_some_and(|f| f.frame_type == FrameType::Inter);
         let buffer_high = self.horizon == 1 && self.drift < -self.drift_limits.0 / 2;
         let min = if inter && !is_first && !buffer_high {
             let credit = -self.drift.min(0);
-            let scale = match trial {
-                "stock" | "noshort" | "loan" => false,
-                "long" => frames >= 16,
-                _ => frames > 1,
-            };
-            let limit = if cbr && scale {
+            let limit = if self.horizon == 1 && frames > 1 {
                 self.drift_limits.0.min(target)
             } else {
                 self.drift_limits.0
@@ -845,26 +771,19 @@ impl RateController for Vbr {
         } else {
             1
         };
-        let trace = std::env::var_os("SPLOT_RC_TRACE").is_some();
-        let desired = first_fitting_qindex(if trace { 1 } else { min }, max, |base| {
+        self.base = first_fitting_qindex(min, max, |base| {
             let debit = |left: u64, info: &FramePlanInfo| {
                 let qindex = with_offset(base, info.qindex_offset, info.bit_depth);
                 let bits = self.predict(info, qindex);
-                if info.frame_index == 0 && bits > key_cap {
-                    return None;
-                }
+                let left = if info.frame_index == 0 && bits <= key_limit {
+                    left.saturating_add(loan)
+                } else {
+                    left
+                };
                 left.checked_sub(bits)
             };
             window.iter().try_fold(budget as u64, debit).is_some()
         });
-        if trace {
-            let release = 0;
-            eprintln!(
-                "RCwindow {start} {frames} {ending} {target} {budget} {} {} {} {min} {desired} {release} {terminal}",
-                self.base, self.drift, self.excess
-            );
-        }
-        self.base = desired.max(min);
     }
 
     fn frame_qp(&mut self, info: &FramePlanInfo) -> u16 {
