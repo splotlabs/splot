@@ -20,12 +20,15 @@ pub(crate) fn read_column<T: ReconSample>(samples: &[T], stride: usize, out: &mu
     fn gather<T: Copy, const N: usize>(samples: &[T], stride: usize, out: &mut [T]) {
         assert!(stride <= usize::MAX / N);
         let last = (N - 1) * stride;
-        let load = |i: usize| {
-            let group = &samples[i * stride..][..=last];
-            splot_core::simd::lanes_from_fn(
-                #[inline(always)]
-                |j| group[j * stride],
-            )
+        let load = {
+            #[inline(always)]
+            |i: usize| {
+                let group = &samples[i * stride..][..=last];
+                splot_core::simd::lanes_from_fn(
+                    #[inline(always)]
+                    |j| group[j * stride],
+                )
+            }
         };
         for (i, word) in out.as_chunks_mut::<N>().0.iter_mut().enumerate() {
             *word = load(i * N);
@@ -143,8 +146,8 @@ pub(crate) fn source_intra<T: ReconSample>(
 }
 
 /// Each lane sums at most 64 absolute differences per strip. At 10 bits
-/// this is at most 65,472. With 32 rows or fewer, or more than one
-/// row per pack, the partial sums fit in signed words for a pairwise add.
+/// this is at most 65,472. Signed word pairs suffice for all byte inputs,
+/// and at 10 bits for 32 rows or fewer or more than one row per pack.
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
 pub(super) fn mode_sads<S: Simd, T: ReconSample>(
@@ -171,7 +174,7 @@ pub(super) fn mode_sads<S: Simd, T: ReconSample>(
             },
         );
         for (dst, sums) in full.iter_mut().zip(partial) {
-            if left.len() <= 32 || a.len() < 16 {
+            if T::MAX_VALUE == 255 || left.len() <= 32 || a.len() < 16 {
                 *dst += sums.cast_signed().pairwise_widening_add().cast_unsigned();
             } else {
                 let (lo, hi) = sums.widen();
