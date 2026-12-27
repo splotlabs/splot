@@ -10,7 +10,7 @@ use splot_recon::PlaneId;
 use super::{Frames, Stage};
 use crate::encoder_syntax::{CcsoGrid, ccso_taps};
 use crate::error::{Error, Result};
-use crate::kernels::ccso::{CcsoAccumulator, CcsoRow};
+use crate::kernels::ccso::{CcsoAccumulator, CcsoRow, chroma_tap};
 use crate::loop_filter::ccso::UnitRow;
 use crate::loop_filter::coding;
 
@@ -73,13 +73,19 @@ impl<T: CodecSample> Frames<'_, T> {
                           (width, sub_x): (usize, usize),
                           unit_x: &dyn Fn(usize) -> usize| {
             let ly = (y_luma + dy).clamp(min_y, max_y) as usize;
-            dst.clear();
             let Some(luma_row) = luma_samples.get(ly * luma_stride..ly * luma_stride + luma_width)
             else {
+                dst.clear();
                 dst.resize(width, T::default());
                 return;
             };
-            if sub_x == 0 && dx == 0 {
+            if sub_x != 0 {
+                dst.resize(width, T::default());
+                let unit = if tiles.1.is_none() { width } else { unit_x(1) };
+                return chroma_tap(self.backend, luma_row, dst, &x_clamps, unit.max(1), dx);
+            }
+            dst.clear();
+            if dx == 0 {
                 dst.extend_from_slice(&luma_row[..width]);
                 return;
             }
@@ -89,27 +95,20 @@ impl<T: CodecSample> Frames<'_, T> {
                 if x0 >= x1 {
                     continue;
                 }
-                if sub_x == 0 {
-                    let first_in = (min_x - dx).max(x0 as isize) as usize;
-                    let last_ex = (max_x + 1 - dx).min(x1 as isize).max(first_in as isize) as usize;
-                    let left_fill = first_in.min(x1) - x0;
-                    if left_fill > 0 {
-                        dst.resize(dst.len() + left_fill, luma_row[min_x as usize]);
-                    }
-                    if last_ex > first_in {
-                        let src_start = (first_in as isize + dx) as usize;
-                        let len = last_ex - first_in;
-                        dst.extend_from_slice(&luma_row[src_start..src_start + len]);
-                    }
-                    let right_fill = x1 - last_ex.min(x1);
-                    if right_fill > 0 {
-                        dst.resize(dst.len() + right_fill, luma_row[max_x as usize]);
-                    }
-                } else {
-                    for x in x0..x1 {
-                        let lx = (((x << sub_x) as isize) + dx).clamp(min_x, max_x) as usize;
-                        dst.push(luma_row[lx]);
-                    }
+                let first_in = (min_x - dx).max(x0 as isize) as usize;
+                let last_ex = (max_x + 1 - dx).min(x1 as isize).max(first_in as isize) as usize;
+                let left_fill = first_in.min(x1) - x0;
+                if left_fill > 0 {
+                    dst.resize(dst.len() + left_fill, luma_row[min_x as usize]);
+                }
+                if last_ex > first_in {
+                    let src_start = (first_in as isize + dx) as usize;
+                    let len = last_ex - first_in;
+                    dst.extend_from_slice(&luma_row[src_start..src_start + len]);
+                }
+                let right_fill = x1 - last_ex.min(x1);
+                if right_fill > 0 {
+                    dst.resize(dst.len() + right_fill, luma_row[max_x as usize]);
                 }
             }
         };
