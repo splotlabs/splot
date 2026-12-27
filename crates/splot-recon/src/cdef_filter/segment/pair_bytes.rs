@@ -15,11 +15,11 @@ const PAIR_BYTE_STARTS: CdefTapStarts = cdef_tap_starts(
     2 * LUMA_BYTE_STRIDE + 2 * TAP_REACH,
 );
 
+/// Zip the two planes into groups of four windows in the order 0, 2, 1, 3.
 #[expect(clippy::inline_always, reason = "measured CDEF gather hot path")]
 #[inline(always)]
-pub(super) fn gather_pair_bytes_with<S: SimdToken, R: LaneBounds<S>>(
+pub(super) fn gather_pair_bytes_with<S: SimdToken>(
     simd: S,
-    reduce: R,
     [u_samples, v_samples]: [&[u8]; 2],
     width: usize,
     stride: usize,
@@ -29,36 +29,37 @@ pub(super) fn gather_pair_bytes_with<S: SimdToken, R: LaneBounds<S>>(
     const { assert!(CDEF_SEGMENT_BLOCKS == 4 && PAIR_SPAN == 20) };
     let u_rows = reach_rows(u_samples, width, stride, origin, (PAIR_SPAN, PAIR_ROWS))?;
     let v_rows = reach_rows(v_samples, width, stride, origin, (PAIR_SPAN, PAIR_ROWS))?;
-    let bias = u8x16::splat(simd, 0x80);
-    let mut min = [[u8x16::splat(simd, u8::MAX); 2]; 2];
-    let mut max = [[u8x16::splat(simd, 0); 2]; 2];
+    let mut min = [u8x32::splat(simd, u8::MAX); 2];
+    let mut max = [u8x32::splat(simd, 0); 2];
+    let windows = |r: &[u8]| {
+        let at = |i| u8x16::from_slice(simd, &r[i..i + 16]);
+        simd.combine_u8x16(at(0), at(PAIR_SPAN - 16))
+    };
     for row in 0..PAIR_ROWS {
-        let u_row = u_rows.get(row * stride..)?.first_chunk::<PAIR_SPAN>()?;
-        let v_row = v_rows.get(row * stride..)?.first_chunk::<PAIR_SPAN>()?;
-        for (half, start) in [0, PAIR_SPAN - 16].into_iter().enumerate() {
-            let planes = [
-                u8x16::from_slice(simd, &u_row[start..start + 16]),
-                u8x16::from_slice(simd, &v_row[start..start + 16]),
-            ];
-            for plane in 0..2 {
-                min[plane][half] = min[plane][half].min(planes[plane]);
-                max[plane][half] = max[plane][half].max(planes[plane]);
-            }
-            let pairs = [
-                simd.zip_low_u8x16(planes[0], planes[1]),
-                simd.zip_high_u8x16(planes[0], planes[1]),
-            ];
-            for (index, pair) in pairs.into_iter().enumerate() {
-                let at = (2 * index + half) * PAIR_BYTE_BLOCK + row * LUMA_BYTE_STRIDE;
-                (pair ^ bias).store_slice(&mut bytes[at..at + 16]);
-            }
+        let start = row * stride;
+        let (u_row, v_row) = (windows(&u_rows[start..]), windows(&v_rows[start..]));
+        min = [min[0].min(u_row), min[1].min(v_row)];
+        max = [max[0].max(u_row), max[1].max(v_row)];
+        let ((a, b), (c, d)) = (simd.split_u8x32(u_row), simd.split_u8x32(v_row));
+        let pairs = [a.zip_low(c), b.zip_low(d), a.zip_high(c), b.zip_high(d)];
+        for (index, pair) in pairs.into_iter().enumerate() {
+            let at = index * PAIR_BYTE_BLOCK + row * LUMA_BYTE_STRIDE;
+            (pair ^ 0x80).store_slice(&mut bytes[at..at + 16]);
         }
     }
-    let chunks = |[head, tail]: [u8x16<S>; 2]| {
-        let (first, second) = simd.split_u16x16(widen_u8(simd, head));
-        [first, second, simd.split_u16x16(widen_u8(simd, tail)).1]
+    let fold = {
+        #[inline(always)]
+        |u: u8x32<S>, v: u8x32<S>| {
+            let (even, odd) = (u.zip_low(v), u.zip_high(v));
+            let (first, last) = (even.zip_low(odd), even.zip_high(odd));
+            let (lo, hi) = simd.split_u8x32(first.zip_low(last).max(first.zip_high(last)));
+            let merged = lo.max(hi);
+            merged.max(simd.slide_u8x16::<8>(merged, merged))
+        }
     };
-    Some(pair_ranges(simd, reduce, min.map(chunks), max.map(chunks)))
+    let span = fold(max[0], max[1]) - !fold(!min[0], !min[1]);
+    let [a, c, b, d, ..] = span.max(simd.slide_u8x16::<4>(span, span)).to_array();
+    Some([a, b, c, d].map(u16::from))
 }
 
 #[inline(always)]

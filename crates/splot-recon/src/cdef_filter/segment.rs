@@ -174,9 +174,8 @@ impl CdefPairSegment {
         stride: usize,
         origin: (usize, usize),
     ) -> bool {
-        let ranges = run_gather!(
-            backend,
-            gather_pair_bytes_with(planes, width, stride, &mut self.bytes, origin)
+        let ranges = splot_core::with_simd!(backend, simd =>
+            gather_pair_bytes_with(simd, planes, width, stride, &mut self.bytes, origin)
         );
         self.finish::<u8>(ranges)
     }
