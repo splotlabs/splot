@@ -202,7 +202,8 @@ type Curves = Vec<[Vec<Point>; 2]>;
 
 /// Fails when head has a worse XPSNR BD-rate or target accuracy than `rev`. The head binary
 /// scores the streams of both sides. The encoder is deterministic, so each point runs once
-/// and equal streams give exactly 0.
+/// and equal streams give exactly 0. The files have a directory for each process, because
+/// two runs in one checkout must not score the streams of each other.
 fn run_gate(root: &Path, rev: &str, options: &BdRateOptions) -> Result<()> {
     let head = options.head_bin.clone().map_or_else(
         || crate::conformance::build_splot_binary(root, &["--release"]),
@@ -217,7 +218,7 @@ fn run_gate(root: &Path, rev: &str, options: &BdRateOptions) -> Result<()> {
     let jobs = options
         .jobs
         .map_or_else(std::thread::available_parallelism, Ok)?;
-    let work = root.join("target/bd-rate/gate");
+    let work = root.join(format!("target/bd-rate/gate-{}", std::process::id()));
     ensure_dir(&work)?;
 
     let streams = root.join("target/perf-streams");
@@ -265,6 +266,7 @@ fn run_gate(root: &Path, rev: &str, options: &BdRateOptions) -> Result<()> {
         }
         Ok((kbps, quality))
     })?;
+    std::fs::remove_dir_all(&work)?;
     let mut points = points.chunks(CRF.len()).map(<[Point]>::to_vec);
     let mut next = || points.next().context("an encode is missing");
     let curves: Vec<Curves> = ROWS
