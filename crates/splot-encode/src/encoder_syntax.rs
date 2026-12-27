@@ -103,6 +103,7 @@ pub use intrabc::{IntrabcModes, IntrabcVectors};
 pub use palette::{PALETTE_COLORS, Palette};
 pub use parity::ParityHiding;
 use rollback::CdfJournal;
+pub(crate) use rollback::{EmptyInterSync, TrialSync};
 pub use rollback::{SuperblockEdge, SyntaxSnapshot};
 pub(crate) use samples::{CompoundBound, CompoundQuery, Direction, FastIntraBlock, LumaRect};
 pub use splot_decode::codec_shared::prediction::chroma::cfl::{CFL_FILTERS_420, CFL_FILTERS_422};
