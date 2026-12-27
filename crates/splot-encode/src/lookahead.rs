@@ -140,15 +140,25 @@ fn is_fade([first, second, third]: [u64; 3]) -> bool {
 }
 
 impl Lookahead {
+    #[cfg(test)]
+    pub(crate) fn new(config: &Config, preset: &PresetParams, pool: Option<WorkerPool>) -> Self {
+        Self::with_backend(config, preset, pool, crate::simd_backend())
+    }
+
     /// An empty lookahead for frames of `config`, searching with the ranges
     /// of `preset` on `pool` when there is one.
-    pub(crate) fn new(config: &Config, preset: &PresetParams, pool: Option<WorkerPool>) -> Self {
+    pub(crate) fn with_backend(
+        config: &Config,
+        preset: &PresetParams,
+        pool: Option<WorkerPool>,
+        backend: Option<splot_core::simd::SimdBackend>,
+    ) -> Self {
         let fast_analysis = preset.fast_md.values().iter().any(|&v| v >= 2);
         let area = u64::from(config.width) * u64::from(config.height);
         let shift = if area > QUARTER_SCALE_ABOVE { 2 } else { 1 };
         let side = |luma: u32| (luma as usize).div_ceil(BLOCK << shift);
         Self {
-            backend: crate::simd_backend(),
+            backend,
             shift,
             cols: side(config.width),
             rows: side(config.height),

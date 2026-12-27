@@ -162,12 +162,18 @@ impl EncoderReferences {
     /// # Errors
     /// Returns [`EncoderSyntaxError`] for an incomplete sequence header.
     pub fn new(seq: &SequenceHeader) -> Result<Self> {
+        Self::with_backend(seq, crate::simd_backend())
+    }
+
+    pub(crate) fn with_backend(
+        seq: &SequenceHeader,
+        backend: Option<splot_core::simd::SimdBackend>,
+    ) -> Result<Self> {
         let slots = seq.inter.num_ref_frames;
         let buffer =
             RuntimeReferenceBuffer::new(usize::from(slots)).map_err(rule("reference buffer"))?;
         let state = settled_state(seq, &buffer, &[])?;
-        let backend =
-            crate::simd_backend().ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
+        let backend = backend.ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
         let mut sequence = seq.clone();
         sequence.general.cropping_window = CroppingWindow::default();
         Ok(Self {
