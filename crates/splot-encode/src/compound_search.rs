@@ -777,15 +777,14 @@ pub(crate) fn choose_opfl_refine_type(
                     if !syntax.compound_allowed(&leaf) {
                         continue;
                     }
-                    let pairs = match eligible_pairs.as_deref() {
-                        Some(pairs) => pairs,
-                        None => {
-                            let found = opfl_pairs(syntax, &leaf)?;
-                            if found.is_empty() {
-                                continue;
-                            }
-                            eligible_pairs.insert(found).as_slice()
+                    let pairs = if let Some(pairs) = eligible_pairs.as_deref() {
+                        pairs
+                    } else {
+                        let found = opfl_pairs(syntax, &leaf)?;
+                        if found.is_empty() {
+                            continue;
                         }
+                        eligible_pairs.insert(found).as_slice()
                     };
                     let rect = leaf_rect(&leaf)?;
                     let mut best_plain_sse: Option<u64> = None;
