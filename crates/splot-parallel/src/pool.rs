@@ -230,8 +230,8 @@ pub type Background = Arc<dyn Fn() -> bool + Send + Sync>;
 
 struct PoolCore {
     wake: Arc<IdleWake>,
-    /// See [`WorkerPool::with_background`]; the first `usize` threads do it.
-    background: Option<(usize, Background)>,
+    /// See [`WorkerPool::with_background`].
+    background: Option<Background>,
     jobs_epoch: Line<AtomicU64>,
     /// The running jobs, the urgent ones last; helpers start from the end.
     jobs: RwLock<Vec<Arc<PoolJob>>>,
@@ -297,7 +297,6 @@ impl PoolCore {
         self.wake.register_current(index);
         WORKER.set(Some(index));
         let background = self.background.as_ref();
-        let background = background.filter(|&&(threads, _)| index < threads);
         let mut from_wake = false;
         loop {
             let seen = self.wake.epoch();
@@ -306,10 +305,9 @@ impl PoolCore {
             }
             let ran = self.drain_any();
             if core::mem::take(&mut from_wake) {
-                let only_jobs = background.is_none() && self.background.is_some();
-                self.wake.complete_baton(ran || only_jobs);
+                self.wake.complete_baton(ran);
             }
-            if ran || background.is_some_and(|(_, part)| part()) {
+            if ran || background.is_some_and(|part| part()) {
                 continue;
             }
             self.idle.0.fetch_add(1, Ordering::Relaxed);
@@ -370,8 +368,7 @@ impl WorkerPool {
 
     /// [`Self::new`] with threads that do `background` while they have no job; call
     /// [`Self::wake_background`] when a part of it can start. A thread that waits for a job does
-    /// not start a part. One more thread does only jobs, so that a job from outside the pool
-    /// does not wait until a part ends; it passes a wake for a part on to another thread.
+    /// not start a part, and each thread takes a job before the next part.
     ///
     /// # Errors
     /// Returns [`ParallelError::ThreadSpawn`] when a worker thread cannot start.
@@ -387,18 +384,17 @@ impl WorkerPool {
         background: Option<Background>,
     ) -> Result<Self, ParallelError> {
         let threads = thread_count.resolve();
-        let spawned = threads.get() + usize::from(background.is_some());
-        let wake = Arc::new(IdleWake::new(spawned, SPIN_TIME));
+        let wake = Arc::new(IdleWake::new(threads.get(), SPIN_TIME));
         let core = Arc::new(PoolCore {
             wake: Arc::clone(&wake),
-            background: background.map(|part| (threads.get(), part)),
+            background,
             jobs_epoch: Line(AtomicU64::new(1)),
             jobs: RwLock::new(Vec::with_capacity(4)),
             urgent: Line(AtomicUsize::new(0)),
             idle: Line(AtomicUsize::new(0)),
             helpers: WaitSignal::default(),
         });
-        let workers = wake.spawn_workers(spawned, "splot-worker", true, |index| {
+        let workers = wake.spawn_workers(threads.get(), "splot-worker", true, |index| {
             let core = Arc::clone(&core);
             Box::new(move || core.worker_loop(index))
         })?;
@@ -923,44 +919,44 @@ mod tests {
     }
 
     #[test]
-    fn a_job_does_not_wait_for_background_work() {
-        let (started, parts, free) = (
-            Arc::new(Barrier::new(3)),
-            Arc::new(AtomicUsize::new(2)),
-            Arc::new(AtomicBool::new(false)),
-        );
+    fn a_job_goes_before_the_next_part_of_the_background_work() {
+        let (started, free) = (Arc::new(Barrier::new(3)), Arc::new(Barrier::new(3)));
+        let parts = Arc::new(AtomicUsize::new(0));
         let part = {
-            let (started, parts, free) = (started.clone(), parts.clone(), free.clone());
+            let (started, free, parts) = (started.clone(), free.clone(), parts.clone());
             move || {
-                let took = parts
-                    .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
-                    .is_ok();
-                if took {
+                let is_first = parts.fetch_add(1, Ordering::AcqRel) < 2;
+                if is_first {
                     started.wait();
-                    while !free.load(Ordering::Acquire) {
-                        std::thread::yield_now();
-                    }
+                    free.wait();
                 }
-                took
+                is_first
             }
         };
         let p = WorkerPool::with_background(ThreadCount::from(2), Arc::new(part)).unwrap();
         p.wake_background();
         p.wake_background();
         started.wait();
-        assert_eq!(p.threads().get(), 2);
-        assert_eq!(p.map_range(3, |item| item * 2), [0, 2, 4]);
-        free.store(true, Ordering::Release);
-        drop(p);
-        assert_eq!(parts.load(Ordering::Acquire), 0);
+        let both = Barrier::new(2);
+        let epoch = || p.inner.core.jobs_epoch.0.load(Ordering::Acquire);
+        let without_job = epoch();
+        let item = |_| (parts.load(Ordering::Acquire), both.wait()).0;
+        std::thread::scope(|scope| {
+            let job = scope.spawn(|| p.map_range(2, item));
+            while epoch() == without_job {
+                std::thread::yield_now();
+            }
+            free.wait();
+            assert_eq!(job.join().unwrap(), [2, 2]);
+        });
     }
 
     #[test]
-    fn a_wake_of_the_job_thread_does_not_lose_background_work() {
+    fn a_wake_beside_jobs_does_not_lose_background_work() {
         let ready = Arc::new(AtomicBool::new(false));
         let flag = ready.clone();
         let part = move || flag.swap(false, Ordering::AcqRel);
-        let p = WorkerPool::with_background(ThreadCount::from(1), Arc::new(part)).unwrap();
+        let p = WorkerPool::with_background(ThreadCount::from(2), Arc::new(part)).unwrap();
         for _ in 0..5_000 {
             p.map_range(2, |_| ());
             ready.store(true, Ordering::Release);

@@ -815,9 +815,8 @@ fn a_key_frame_with_other_content_starts_a_sequence() {
             let annexb: Vec<u8> = packets.iter().flat_map(|p| p.data.clone()).collect();
             assert_eq!(decode(&annexb).len(), scenes.len() * 64 * 64 * 3 / 2);
             assert!(stream(&cfg, 100) == packets, "{context}: bulk input");
-            for (threads, sections) in [(4, 1), (3, 4)] {
+            for threads in [2, 4] {
                 cfg.threads = ThreadCount::from(threads);
-                cfg.sections = NonZeroU32::new(sections).unwrap();
                 assert!(stream(&cfg, 1) == packets, "{context}: {threads} threads");
             }
         }

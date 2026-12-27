@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Frames that code in the background, with [`Config::sections`] and without,
-//! through the public API: they never change the packets.
+//! Frames that code in the background, through the public API: they never
+//! change the packets.
 
 #![expect(clippy::unwrap_used, reason = "fails the test")]
 
@@ -21,7 +21,7 @@ const CUT: u64 = 11;
 const SEQUENCE: u64 = 23;
 /// The frame for which the input requests a key frame.
 const REQUEST: u64 = 19;
-/// Preset overrides with which a section is planned after a few more frames.
+/// Preset overrides with which a mini-GOP is planned after a few more frames.
 const SHORT: [(&str, &str); 4] = [
     ("bitrate_mini_gop_size", "1"),
     ("lookahead_frames", "4"),
@@ -117,10 +117,9 @@ type Case<'a> = (
 
 /// Runs `check` with one thread as the baseline and then with background work.
 fn with_background(config: &mut Config, check: impl Fn(&Config, &str)) {
-    for (threads, sections) in [(4, 1), (3, 2), (3, 9)] {
+    for threads in [2, 3, 12] {
         config.threads = ThreadCount::from(threads);
-        config.sections = NonZeroU32::new(sections).unwrap();
-        check(config, &format!("{threads} threads, {sections} sections"));
+        check(config, &format!("{threads} threads"));
     }
 }
 
@@ -149,6 +148,8 @@ fn background_frames_do_not_change_the_packets() {
         change(&mut config);
         let expected = encode(&config, None);
         assert_eq!(expected.0.len() as u64, FRAMES, "{name}");
+        let in_waves = encode(&config, Some(0));
+        assert!(in_waves.0 == expected.0, "{name}: in waves");
         with_background(&mut config, |config, context| {
             assert!(encode(config, None) == expected, "{name}: {context}");
         });
@@ -186,7 +187,7 @@ fn a_waiting_key_frame_empties_the_slots() {
     assert!(encode(4) == expected, "4 threads");
 }
 
-/// The capture starts while frames wait in sections or code.
+/// The capture starts while frames wait or code.
 #[test]
 fn a_decision_trace_continues_in_order() {
     let mut config = config(8, &SHORT);
@@ -202,17 +203,18 @@ fn a_decision_trace_continues_in_order() {
 /// cancel the token of the caller.
 #[test]
 fn a_cancelled_or_dropped_encoder_stops_its_threads() {
-    for (cancelled, sections) in [(true, 9), (false, 9), (true, 1), (false, 1)] {
+    for cancelled in [true, false] {
         let mut config = config(0, &SHORT);
+        config.keyint = NonZeroU32::new(2).unwrap();
         config.threads = ThreadCount::from(4);
-        config.sections = NonZeroU32::new(sections).unwrap();
         let mut encoder = Encoder::new(config.clone()).unwrap();
         let cancel: CancelToken = encoder.cancel_token();
-        for index in 0..if sections == 1 { 4 } else { FRAMES } {
+        let delay = encoder.packet_delay().frames;
+        let mut first = (0..=delay).filter(|&index| {
             encoder.send_frame(source(&config, index)).unwrap();
-            let packet = encoder.receive_packet().unwrap();
-            assert_eq!(packet.is_some(), sections == 1 && index == 3);
-        }
+            encoder.receive_packet().unwrap().is_some()
+        });
+        assert!(first.next().is_some(), "no packet after {delay} frames");
         if cancelled {
             cancel.cancel();
             assert!(matches!(encoder.receive_packet(), Err(Error::Cancelled)));
@@ -221,5 +223,29 @@ fn a_cancelled_or_dropped_encoder_stops_its_threads() {
         drop(encoder);
         assert!(start.elapsed() < Duration::from_secs(1));
         assert_eq!(cancel.is_cancelled(), cancelled);
+    }
+}
+
+/// The frames that wait for the threads grow with their number, up to a limit for
+/// their memory, and one thread holds none.
+#[test]
+fn the_held_frames_follow_the_threads_and_the_memory() {
+    for (preset, threads, keyint, size, held) in [
+        (0, 1, 120, 128, 0),
+        (0, 2, 120, 128, 480),
+        (0, 8, 10, 128, 280),
+        (0, 8, 120, 1920, 240),
+        (0, 8, 1200, 1920, 0),
+        (8, 8, 120, 128, 0),
+    ] {
+        let mut config = config(preset, &[]);
+        (config.width, config.height) = (size, size * 9 / 16);
+        config.keyint = NonZeroU32::new(keyint).unwrap();
+        config.threads = ThreadCount::from(1);
+        let delay = |config: &Config| Encoder::new(config.clone()).unwrap().packet_delay();
+        let alone = delay(&config).frames;
+        config.threads = ThreadCount::from(threads);
+        let found = delay(&config).frames - alone;
+        assert_eq!(found, held, "preset {preset}, {threads} threads, {size}");
     }
 }

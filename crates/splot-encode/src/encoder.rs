@@ -217,7 +217,7 @@ pub(crate) trait FrameCoder {
     fn pool(&self) -> Option<splot_parallel::WorkerPool> {
         None
     }
-    /// The coder that can start sections; `None` codes one section at a time.
+    /// The coder whose frames can go on the line of [`flight`]; `None` codes waves.
     fn as_intra(&mut self) -> Option<&mut IntraFrameCoder> {
         None
     }
@@ -448,7 +448,7 @@ impl Encoder {
             &params,
             coder,
             (false, tpl_pyramid),
-            &handles.0,
+            (&handles.0, None),
             crate::simd_backend(),
         )?;
         let rate_control = (rate_control, false);
@@ -557,8 +557,7 @@ impl Encoder {
     #[must_use]
     pub fn packet_delay(&self) -> PacketDelay {
         let delay = |planner: &GopPlanner, row: &RowSettings| PacketDelay {
-            frames: planner.max_delay(row.lookahead_frames as u64)
-                + row.sections.delay(self.config.keyint.get().into()),
+            frames: planner.max_delay(row.flight.delay()),
             reorder: planner.reorder_depth(),
         };
         let active = delay(&self.planner, &self.row);
@@ -578,10 +577,8 @@ impl Encoder {
 
     /// Starts a capture of the decisions of the frames coded from now on that
     /// `request` selects; it replaces a capture in progress. A capture does
-    /// not change the packets. The frames that code in the background, and the
-    /// planned frames of [`Config::sections`], count as coded: only a capture
-    /// that starts before the first frame does not depend on the number of
-    /// threads. With a capture no other frames code there. See [`crate::trace`].
+    /// not change the packets. The frames that are planned count as coded, and
+    /// with a capture no frame codes in the background. See [`crate::trace`].
     pub fn start_decision_trace(&mut self, request: DecisionTraceRequest) {
         self.trace = Some(Capture::new(request));
     }
@@ -872,8 +869,7 @@ impl Encoder {
     /// codes its frames only until a unit is complete, so the units of a
     /// mini-GOP come out as they are coded. Where its frames code in the
     /// background, a call waits only for a unit that [`Self::packet_delay`] makes
-    /// due, or when three planned mini-GOPs wait, so the units that it returns
-    /// do not depend on the speed. Returns `None` when no unit is
+    /// due, so the units that it returns do not depend on the speed. Returns `None` when no unit is
     /// ready: send more frames, or after [`Self::flush`] the stream is
     /// complete.
     ///
@@ -891,10 +887,6 @@ impl Encoder {
 
     fn next_packet(&mut self) -> Result<Option<Packet>> {
         while self.ready.is_empty() {
-            self.output_sections(usize::MAX)?;
-            if !self.ready.is_empty() {
-                break;
-            }
             let ended = self.state == State::Flushed;
             let queued = self.pending.len();
             let waiting = if self.row.overlap {
@@ -925,15 +917,9 @@ impl Encoder {
                 let any_scene = self.config.scene_cut && self.config.min_keyint.is_none();
                 let change_row = (key || scene && any_scene) && self.needs_other_row();
                 let ended = ended || change_row;
-                let full = key && self.row.sections.is_full();
-                let len = (!full && !change_row).then(|| self.planner.next_len(queued, ended));
+                let len = (!change_row).then(|| self.planner.next_len(queued, ended));
                 let Some(len) = len.flatten() else {
-                    let sections = self.row.sections.len();
-                    if sections > 0 && (full || ended) {
-                        self.output_sections(sections - 1)?;
-                        continue;
-                    }
-                    if ended && !self.row.flight.is_empty() {
+                    if self.is_due() || ended && !self.row.flight.is_empty() {
                         self.land()?;
                         continue;
                     }
@@ -1005,7 +991,7 @@ impl Encoder {
     /// Whether a frame on the line waits as long as [`Self::packet_delay`] says.
     fn is_due(&self) -> bool {
         let received = self.planner.next_display() + self.pending.len() as u64;
-        self.row.flight.is_due(self.row.lookahead_frames, received)
+        self.row.flight.is_due(received)
     }
 
     /// Stops the encoder after `error`; a cancelled encoder reports the cancel.
@@ -1289,17 +1275,6 @@ impl Encoder {
         let unit = self
             .coder
             .show_existing_frame(slot, order_hint, flags, display_index)?;
-        self.output_show_existing(unit, order_hint, display_index)
-    }
-
-    /// Adds the show-existing `unit` to the packet of `display_index` and
-    /// finishes it.
-    fn output_show_existing(
-        &mut self,
-        unit: Vec<u8>,
-        order_hint: Option<u32>,
-        display_index: u64,
-    ) -> Result<()> {
         let bits = unit.len() as u64 * 8;
         if let Some(buffer) = &mut self.buffer {
             buffer.add(bits);
@@ -1354,7 +1329,7 @@ impl Encoder {
     /// Codes the next wave of `mini_gop` into ready packets and returns the
     /// mini-GOP while it has more waves.
     fn code_wave(&mut self, mut mini_gop: MiniGop) -> Result<Option<MiniGop>> {
-        if self.queue_wave(&mut mini_gop)? || self.launch(&mut mini_gop)? {
+        if self.launch(&mut mini_gop)? {
             return Ok(self.next_wave_of(mini_gop));
         }
         let MiniGop {
@@ -1814,8 +1789,6 @@ struct RowSettings {
     dynamic_mini_gop: bool,
     /// Whether the waves of two mini-GOPs overlap; see [`overlaps`].
     overlap: bool,
-    /// The key-frame sections that code at the same time.
-    sections: Sections,
     /// The frames that code while the encoder plans.
     flight: Flight,
     /// The preset's `global_motion` estimator level.
@@ -1835,13 +1808,15 @@ struct RowSetup {
 }
 
 impl RowSetup {
+    /// With `shared`, the line that the pool of `coder` codes, the frames code there
+    /// when they are [`flight::independent`].
     #[cold]
     fn new(
         (config, coded): (&Config, &Config),
         params: &PresetParams,
         coder: Box<dyn FrameCoder + Send>,
         (custom_rate_control, tpl_pyramid): (bool, bool),
-        cancel: &CancelToken,
+        (cancel, shared): (&CancelToken, Option<Arc<flight::Shared>>),
         backend: Option<splot_core::simd::SimdBackend>,
     ) -> Result<Self> {
         let key = PresetContext {
@@ -1852,17 +1827,15 @@ impl RowSetup {
         let pool = coder.pool();
         let mut lookahead = Lookahead::with_backend(coded, params, pool.clone(), backend);
         lookahead.cancel = cancel.clone();
+        let lookahead_frames = lookahead_frames(config, params, custom_rate_control, tpl_pyramid);
+        let held = flight::held_frames(config, params, custom_rate_control)?;
+        let shared = shared.filter(|_| flight::independent(config, params, custom_rate_control));
         Ok(Self {
             coder,
             planner: gop_planner_with_pyramid(config, params, custom_rate_control, tpl_pyramid)?,
             lookahead,
             settings: RowSettings {
-                lookahead_frames: lookahead_frames(
-                    config,
-                    params,
-                    custom_rate_control,
-                    tpl_pyramid,
-                ),
+                lookahead_frames,
                 tpl_delta_q: params.tpl_delta_q,
                 lambda_pct: params.lambda_pct,
                 tpl_pyramid,
@@ -1873,16 +1846,7 @@ impl RowSetup {
                     tpl_pyramid,
                 ),
                 overlap: overlaps(config, params, custom_rate_control),
-                sections: Sections::new(
-                    sections::limit(config, params, custom_rate_control),
-                    cancel,
-                    pool.clone(),
-                ),
-                flight: Flight::new(
-                    flight::flies(config, params, custom_rate_control),
-                    cancel,
-                    pool,
-                ),
+                flight: Flight::new((shared, lookahead_frames + held), cancel, pool),
                 global_motion: params.global_motion,
                 temporal_filter: [FrameKind::Key, FrameKind::Base].map(|frame| {
                     let context = PresetContext { frame, ..key };
@@ -1905,19 +1869,11 @@ fn row_setups(
     custom_rate_control: bool,
     (cancel, progress): &(CancelToken, Progress),
 ) -> Result<(RowSetup, Option<Box<RowSetup>>)> {
-    let sections = Arc::<sections::Shared>::default();
-    let parallel = [normal, screen]
-        .iter()
-        .any(|params| sections::limit(config, params, custom_rate_control) > 1);
     let flight = Arc::<flight::Shared>::default();
     let flies = [normal, screen]
         .iter()
-        .any(|params| flight::flies(config, params, custom_rate_control));
-    let background = if parallel {
-        Some((config.threads, sections.background()))
-    } else {
-        flies.then(|| (flight::threads(config), flight.background()))
-    };
+        .any(|params| flight::independent(config, params, custom_rate_control));
+    let background = flies.then(|| flight.background());
     let pool = crate::intra_frame::worker_pool(config, background)?;
     let setup = |params: &PresetParams, is_screen| {
         let mut coder =
@@ -1931,11 +1887,9 @@ fn row_setups(
             params,
             Box::new(coder),
             rate_control,
-            cancel,
+            (cancel, Some(Arc::clone(&flight))),
             backend,
         )?;
-        setup.settings.sections.shared = Arc::clone(&sections);
-        setup.settings.flight.shared = Arc::clone(&flight);
         setup.lookahead.is_screen = is_screen;
         Ok::<_, Error>(setup)
     };
@@ -2184,10 +2138,7 @@ fn prepend_bytes(prefix: &[u8], unit: &mut Vec<u8>) {
 
 #[path = "flight.rs"]
 mod flight;
-#[path = "sections.rs"]
-mod sections;
 use flight::Flight;
-use sections::Sections;
 
 #[cfg(test)]
 #[path = "encoder_tests.rs"]
