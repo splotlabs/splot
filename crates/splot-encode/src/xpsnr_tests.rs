@@ -236,7 +236,7 @@ fn files_compare_like_their_frames() {
             (&first, &decoded_path, "has only 1 frames"),
             (&source_path, &empty, "has no frames"),
             (&source_path, &other, "failed to compare frame 0"),
-            (&directory.join("missing"), &decoded_path, "failed to read"),
+            (&directory.join("missing"), &decoded_path, "failed to open input file"),
         ] {
             let error = compare_files(source, decoded).unwrap_err();
             assert!(error.contains(message), "{error}");

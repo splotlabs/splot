@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use crate::ivf::IvfWriter;
 use crate::xpsnr::{Evaluator, Quality};
-use crate::y4m::{Y4mError, Y4mHeader, Y4mReader};
+use crate::y4m::{Y4mHeader, Y4mReader};
 use crate::{
     BitDepth, ChromaSamplePosition, Config, ContentClass, ContentLightLevel, CroppingWindow,
     Encoder, FilmGrainBlockSize, FirstPass, FrameHash, LevelIdx, MAX_FRAME_DIMENSION,
@@ -826,12 +826,7 @@ fn first_pass(
     if req.input.as_os_str() == "-" {
         return Err("--two-pass reads the input twice and needs a file, not stdin".to_owned());
     }
-    let input = ctx(File::open(&req.input), || {
-        format!("failed to open input file: {}", req.input.display())
-    })?;
-    let mut reader = ctx(Y4mReader::new(BufReader::new(input)), || {
-        "failed to read Y4M input".to_owned()
-    })?;
+    let mut reader = open_y4m(&req.input)?;
     let mut first = ctx(FirstPass::new(config), || {
         "failed to create the first pass".to_owned()
     })?;
@@ -853,6 +848,17 @@ fn first_pass(
             .map_err(|e| e.to_string())?;
     }
     first.finish().map_err(|e| e.to_string())
+}
+
+/// Opens a Y4M file with the reader type of [`run`], so that the binary has the
+/// code of the reader one time.
+fn open_y4m(path: &Path) -> Result<Y4mReader<BufReader<Box<dyn Read>>>, String> {
+    let input: Box<dyn Read> = Box::new(ctx(File::open(path), || {
+        format!("failed to open input file: {}", path.display())
+    })?);
+    ctx(Y4mReader::new(BufReader::new(input)), || {
+        format!("failed to read Y4M input: {}", path.display())
+    })
 }
 
 /// The configuration of an encoder for the format of `header`.
@@ -882,9 +888,7 @@ fn y4m_config(header: &Y4mHeader) -> Result<Config, String> {
 #[inline(never)]
 pub fn compare_files(source: &Path, decoded: &Path) -> Result<(u64, Quality), String> {
     let open = |path: &Path| {
-        let input = File::open(path).map_err(Y4mError::from);
-        let reader = input.and_then(|file| Y4mReader::new(BufReader::new(file)));
-        let reader = ctx(reader, || format!("failed to read {}", path.display()))?;
+        let reader = open_y4m(path)?;
         let config = y4m_config(reader.header())?;
         Ok::<_, String>((reader, config))
     };
