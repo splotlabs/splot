@@ -307,27 +307,29 @@ fn propagate(window: &Window<'_>, options: TplOptions) -> Vec<TplFrame> {
         .collect();
     passed.reverse();
     let raise = if options.layered { PYRAMID_RAISE } else { 0 };
+    let last_slot = plan.len().saturating_sub(1);
     plan.iter()
+        .enumerate()
         .zip(passed)
         .zip(&received)
-        .map(|((frame, passed), received)| {
+        .map(|(((slot, frame), passed), received)| {
             let costs = lookahead.intra(frame.display_index).unwrap_or(&[]);
             let intra: u64 = costs.iter().map(|&c| u64::from(c)).sum();
             let gained: u64 = received.iter().map(|r| r.cost).sum();
             let importance_q8 = (((intra + gained) << 8) / intra.max(1)).max(1 << 8);
             let octaves_q8 = u64::from(log2_ratio(importance_q8));
             let decrease = ((octaves_q8 * QINDEX_PER_IMPORTANCE_OCTAVE + 128) >> 8) as i32;
+            let has_future = slot < last_slot || options.goes_on;
+            let offset = if options.low_delay && !frame.is_intra() && !has_future {
+                6
+            } else {
+                qindex_offset(decrease, frame, raise, options.low_delay, options.base_q8)
+            };
             TplFrame {
                 display_index: frame.display_index,
                 complexity: passed.complexity,
                 min_complexity: blocks as u64 * u64::from(MIN_BLOCK_COMPLEXITY),
-                qindex_offset: qindex_offset(
-                    decrease,
-                    frame,
-                    raise,
-                    options.low_delay,
-                    options.base_q8,
-                ) as i16,
+                qindex_offset: offset as i16,
                 block_importance: if frame.layer == 0 {
                     passed.importance
                 } else {

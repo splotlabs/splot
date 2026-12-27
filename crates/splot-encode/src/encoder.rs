@@ -1092,7 +1092,7 @@ impl Encoder {
         let ended = self.pending.len() < window && planned >= self.pending.len();
         let layered = self.planner.mini_gop_size() > 1;
         let low_delay = self.planner.low_delay_hierarchy();
-        let goes_on = layered && !ended && !planner.window_ends_at_scene();
+        let goes_on = (layered || low_delay) && !ended && !planner.window_ends_at_scene();
         let next = self.planner.next_display();
         let first = self.coding.as_ref().map_or(next, |run| run.first);
         let coded_before = (next > self.seq_display_base).then(|| next - 1);
@@ -1924,6 +1924,13 @@ fn row_setups(
         setup.settings.sections.shared = Arc::clone(&sections);
         setup.settings.flight.shared = Arc::clone(&flight);
         setup.lookahead.is_screen = is_screen;
+        let is_bitrate = matches!(
+            config.rate_control,
+            RateControlMode::Vbr { .. } | RateControlMode::Cbr { .. }
+        );
+        if is_screen || is_bitrate {
+            setup.planner = setup.planner.with_low_delay_hierarchy(false);
+        }
         Ok::<_, Error>(setup)
     };
     let first = setup(normal, config.content_class == ContentClass::Screen)?;

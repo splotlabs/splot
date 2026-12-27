@@ -353,6 +353,8 @@ pub(crate) struct GopPlanner {
     adapt_ref_layers: bool,
     /// See [`Self::with_free_siblings`].
     free_siblings: bool,
+    /// Enable cyclic 4-frame hierarchy when `mini_gop_size == 1`.
+    low_delay_hierarchy: bool,
 }
 
 struct DisplayOrder {
@@ -422,6 +424,16 @@ impl GopPlanner {
             switch_frames: 0,
             switch_kind: SwitchKind::Switch,
             switch_next: false,
+            low_delay_hierarchy: true,
+        }
+    }
+
+    /// Enables or disables the cyclic 4-frame hierarchy in low-delay mode
+    /// (`mini_gop_size == 1`).
+    pub(crate) fn with_low_delay_hierarchy(self, low_delay_hierarchy: bool) -> Self {
+        Self {
+            low_delay_hierarchy,
+            ..self
         }
     }
 
@@ -958,7 +970,8 @@ impl GopPlanner {
     /// Whether low-delay (`mini_gop_size == 1`) uses a cyclic 4-frame temporal
     /// hierarchy (`L0` anchor every 4 frames, `L1` mid-cycle, `L2` leaf).
     pub(crate) fn low_delay_hierarchy(&self) -> bool {
-        self.mini_gop_size == 1
+        self.low_delay_hierarchy
+            && self.mini_gop_size == 1
             && !self.bru
             && self.ref_slots >= 3
             && self.reference_layers >= 2
@@ -1508,10 +1521,10 @@ pub(crate) fn frames_before<'a>(
     before
 }
 
-/// Frame `frame_index` of an IPPP stream with key frames every `keyint` frames.
+/// Frame `frame_index` of a flat IPPP stream with key frames every `keyint` frames.
 #[cfg(test)]
 pub(crate) fn plan(frame_index: u64, keyint: NonZeroU32) -> GopFrame {
-    let mut planner = GopPlanner::new(keyint, 1);
+    let mut planner = GopPlanner::new(keyint, 1).with_low_delay_hierarchy(false);
     let mut frame = None;
     for _ in 0..=frame_index {
         if let Ok([GopStep::Code(coded)]) = planner.plan(1).as_deref() {
