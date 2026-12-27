@@ -26,6 +26,16 @@ fn coefs(count: usize, wide: bool, seed: u32) -> [i32; IST_8X8_HEIGHT] {
     })
 }
 
+fn run_ist(
+    be: SimdBackend,
+    c: &mut [i32; IST_8X8_HEIGHT],
+    p: &SecondaryInverseTransform,
+    out: &mut [i32],
+) {
+    let (c, p) = black_box((c, p));
+    splot_core::with_simd!(be, simd => transform_into(simd, be, c, None, p, p.w, out, 0));
+}
+
 fn narrow_sums<S: Simd>(
     simd: S,
     pairs: &[[i16; 2 * IST_8X8_WIDTH]],
@@ -80,15 +90,15 @@ fn wide_secondary_sums_match_the_8_lane_sums() {
                             transpose,
                             bit_depth,
                         };
-                        let c = coefs(
+                        let mut c = coefs(
                             IST_8X8_HEIGHT,
                             wide_input,
                             (kernel * 7 + sec_tx_type) as u32,
                         );
                         let mut got = vec![0i32; w * 8];
                         let mut exp = vec![0i32; w * 8];
-                        transform_into_with(be, &c, &params, w, &mut got, 0);
                         reference::inverse(&params, &c, &mut exp);
+                        run_ist(be, &mut c, &params, &mut got);
                         assert_eq!(
                             got, exp,
                             "ist_8x8_v4 {bit_depth:?} w={w} k={kernel} s={sec_tx_type} tr={transpose}"
@@ -109,15 +119,15 @@ fn wide_secondary_sums_match_the_8_lane_sums() {
                             transpose,
                             bit_depth,
                         };
-                        let c = coefs(
+                        let mut c = coefs(
                             IST_4X4_HEIGHT,
                             wide_input,
                             (kernel * 5 + sec_tx_type) as u32,
                         );
                         let mut got = vec![0i32; w * h];
                         let mut exp = vec![0i32; w * h];
-                        transform_into_with(be, &c, &params, w, &mut got, 0);
                         reference::inverse(&params, &c[..IST_4X4_HEIGHT], &mut exp);
+                        run_ist(be, &mut c, &params, &mut got);
                         assert_eq!(
                             got, exp,
                             "ist_4x4_v4 {bit_depth:?} {w}x{h} k={kernel} s={sec_tx_type} tr={transpose}"
@@ -217,18 +227,14 @@ fn kernel_timing_wide_ist_full() {
             bd.bits(),
             w * h
         );
-        let args = || black_box((&c, &params));
+        let (mut generic, mut wide) = (c, c);
         row.compare(
             (name, &layout),
             input,
             vec![0i32; w * h],
-            |out| {
-                let (c, p) = args();
-                transform_into_with(row.backend(), c, p, w, out, 0);
-            },
+            |out| run_ist(row.backend(), &mut generic, &params, out),
             be.avx512_v4().is_some().then_some(|out: &mut Vec<i32>| {
-                let (c, p) = args();
-                transform_into_with(be, c, p, w, out, 0);
+                run_ist(be, &mut wide, &params, out);
             }),
             |out, ()| assert_eq!(out, &expected, "{name}"),
         );

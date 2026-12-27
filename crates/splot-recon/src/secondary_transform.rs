@@ -12,9 +12,7 @@ use core::arch::x86_64::{
     _mm512_min_epi32, _mm512_permutexvar_epi32, _mm512_set1_epi32, _mm512_setzero_si512,
     _mm512_slli_epi32, _mm512_srai_epi32,
 };
-use fearless_simd::{
-    Bytes as _, Simd, SimdBase as _, SimdInt as _, SimdIntWiden as _, i16x16, i32x8, u32x8,
-};
+use fearless_simd::{Bytes as _, Simd, SimdBase as _, SimdIntWiden as _, i16x16, i32x8, u32x8};
 #[cfg(target_arch = "aarch64")]
 use fearless_simd::{SimdCombine as _, i16x8, i32x4};
 
