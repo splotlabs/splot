@@ -449,8 +449,8 @@ fn distortion_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &
                 dims
             ));
         let satd = format!("encoder-satd-tile{}", distortion::satd_tile(dims));
-        let wide = |name| Implementation::with_v4(name, depth == BitDepth::Ten && width >= 32);
-        pair!(workload("satd"), wide(&satd), || (), |kernel, ()| kernel
+        let implementation = Implementation::with_v4(&satd, width >= 32);
+        pair!(workload("satd"), implementation, || (), |kernel, ()| kernel
             .satd(black_box(src), stride, black_box(pred), stride, dims));
         let out = || vec![i32::MAX; pixels + 1];
         let residual = Workload::new(
@@ -463,7 +463,7 @@ fn distortion_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &
         let implementation = if width <= 8 {
             Implementation::new("encoder-residual", KernelSource::generic(build_backend()))
         } else {
-            wide("encoder-residual")
+            "encoder-residual".into()
         };
         pair!(residual, implementation, out, |kernel, dst| {
             kernel.residual(
