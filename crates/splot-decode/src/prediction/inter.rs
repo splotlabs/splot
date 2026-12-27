@@ -326,6 +326,10 @@ impl InterResidual {
         pub fn new(range: core::ops::Range<usize>) -> Self => Self { block_range: range.start as u32..range.end as u32 };
         pub(crate) fn blocks['a](&self, arena: &'a [InterResidualBlock]) -> Option<&'a [InterResidualBlock]> =>
             arena.get(self.block_range.start as usize..self.block_range.end as usize);
+        /// A block can have units in some planes only.
+        #[cfg(feature = "block-evidence")]
+        pub(crate) fn has_plane(&self, arena: &[InterResidualBlock], plane: ReconPlaneId) -> bool =>
+            self.blocks(arena).is_some_and(|blocks| blocks.iter().any(|block| block.plane == plane));
     }
 }
 

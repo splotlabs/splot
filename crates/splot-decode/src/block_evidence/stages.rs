@@ -317,35 +317,35 @@ pub(crate) fn skip_residual(plane: PlaneId, rect: Option<PlaneRect>) {
         });
     }
 }
-pub(crate) fn surface_prediction<T: ReconSample>(
+/// Records the prediction that `sink` holds at `rect`, before the decoder adds a residual.
+#[inline]
+pub(crate) fn predicted_block<T: ReconSample>(
     sink: &CurrentFrameSurface<'_, T>,
     plane: PlaneId,
-    rect: PlaneRect,
+    rect: Option<PlaneRect>,
+    has_residual: bool,
 ) {
-    if !is_active() {
+    if !captures_block(plane, rect) {
         return;
     }
-    let Some(state) = RECON_CAPTURE.with_borrow(Clone::clone) else {
-        return;
-    };
-    let Some((sel, reg)) = state.stage_region().filter(|&(sel, _)| sel == plane) else {
-        return;
-    };
-    let Some(area) = intersection(rect, reg) else {
-        return;
-    };
-    let Ok(mut rows) = sink.rect_rows(sel, area) else {
-        return;
-    };
-    let mut row = rows.next();
-    state.record_stage(D::Prediction, plane, area, true, |x, _| {
-        let x = x - area.x();
-        let value = row?.get(x).map(|v| i32::from(v.to_u16()));
-        if x + 1 == area.width() {
-            row = rows.next();
-        }
-        value
-    });
+    if let Some(state) = RECON_CAPTURE.with_borrow(Clone::clone)
+        && let Some((_, region)) = state.stage_region()
+        && let Some(area) = rect.and_then(|rect| intersection(rect, region))
+        && let Ok(mut rows) = sink.rect_rows(plane, area)
+    {
+        let mut row = rows.next();
+        state.record_stage(D::Prediction, plane, area, true, |x, _| {
+            let x = x - area.x();
+            let value = row?.get(x).map(|v| i32::from(v.to_u16()));
+            if x + 1 == area.width() {
+                row = rows.next();
+            }
+            value
+        });
+    }
+    if !has_residual {
+        skip_residual(plane, rect);
+    }
 }
 
 #[cfg(test)]

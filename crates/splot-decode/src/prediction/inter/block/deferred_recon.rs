@@ -255,7 +255,7 @@ impl<T: ReconSample> InterReconScratch<T> {
         ) -> Result<()> => {
             self.predict(backend, command, sink, Some(block_decoded), records, shared)?;
             #[cfg(feature = "block-evidence")]
-            if !command.is_tip() { super::prediction::capture_inter_prediction(sink, command.placed); }
+            super::prediction::capture_inter_prediction(sink, command.placed, residual_blocks);
             let Some(residual) = command.placed.block.residual.as_ref() else { return Ok(()); };
             let (res_scratch, quantizer) = self.general_intra.residual.split_mut();
             quantizer.set_segment(usize::from(command.segment_id));

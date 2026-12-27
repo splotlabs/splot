@@ -312,8 +312,6 @@ impl ParsedResidualPlane {
                                 let (offset, stride) = plane.palette_unit_origin(&plan)?;
                                 let block = CoeffBlock::new(&unit.coeffs, coeffs_arena)?;
                                 let tg = BlockTarget::from_log2(PlaneId::Y, (plan.x as usize, plan.y as usize), (plan.tx.width_log2(), plan.tx.height_log2()), qindex, ws.info().bit_depth())?.with_luma(use_tcq, Some(luma_context));
-                                #[cfg(feature = "block-evidence")]
-                                reconstruct::record_pred_evidence(tg, block.eob, &pred[offset..], stride);
                                 let rect = splot_recon::PlaneRect::new(tg.x, tg.y, tg.size.width(), tg.size.height())?;
                                 ws.write_rect_with(be, PlaneId::Y, rect, &pred[offset..], stride)?;
                                 reconstruct::add_residual_if_nonzero(be, ws, res, block, tg)?;
