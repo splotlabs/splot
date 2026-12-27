@@ -1707,7 +1707,7 @@ fn quadrants_merge_into_the_cheaper_halves() {
             Some(cut) if cut != split => mask.set_halves((0, 0, 32), cut, [true; 2]),
             _ => mask.set_split((0, 0, 32)),
         }
-        let mut levels = Levels::of_mask(mask, (0, 0, 32), 2, false);
+        let mut levels = Levels::of_mask(&mask, (0, 0, 32), 2, false);
         levels.cuts = levels.cuts.filter(|_| cut.is_some());
         let preset = PresetParams {
             fast_partition: crate::preset::Levels::all(level),
@@ -1757,7 +1757,7 @@ fn a_direct_tree_keeps_the_whole_halves_of_a_mask() {
     };
     let mut mask = FastSplitMask::new(0, 0);
     mask.set_halves((0, 0, 32), Partition::Vert, [true, false]);
-    let levels = Levels::of_mask(mask, (0, 0, 32), 0, false);
+    let levels = Levels::of_mask(&mask, (0, 0, 32), 0, false);
     let mut coder = Synthetic::new(32, sized(&[]));
     coder.binary_only = true;
     let root = (0, 0, 5, 5);
@@ -1766,6 +1766,23 @@ fn a_direct_tree_keeps_the_whole_halves_of_a_mask() {
     leaves(&coder, root, &tree, &mut found);
     assert_eq!(found, [(0, 0, 4, 5), (16, 0, 4, 4), (16, 16, 4, 4)]);
     assert_eq!((coder.evaluated.len(), coder.saves), (3, 0));
+}
+
+/// A mask of a 256x256 superblock gives every cell the level of its leaf.
+#[test]
+fn a_mask_of_256_gives_the_levels_of_large_leaves() {
+    use crate::fast_md::FastSplitMask;
+    use crate::rd::partition::Levels;
+    let mut mask = FastSplitMask::new(0, 256);
+    mask.set_halves((0, 256, 256), Partition::Vert, [true, false]);
+    mask.set_split((128, 384, 128));
+    let levels = Levels::of_mask(&mask, (0, 256, 256), 2, false);
+    let expected = (0..32 * 32).map(|i| match (i % 32, i / 32) {
+        (0..16, _) => 15,
+        (_, 0..16) => 14,
+        _ => 12,
+    });
+    assert!(levels.cells.iter().copied().eq(expected));
 }
 
 /// The levels of a mask are those of its leaves, a half between the squares, and
@@ -1780,7 +1797,7 @@ fn a_mask_gives_the_levels_of_its_leaves() {
     mask.set_split((80, 16, 16));
     mask.set_flat((96, 32, 32));
     for floor in [false, true] {
-        let levels = Levels::of_mask(mask, (64, 0, 64), 2, floor);
+        let levels = Levels::of_mask(&mask, (64, 0, 64), 2, floor);
         #[rustfmt::skip]
         let cells = [
             [ 9,  9,  8,  8, 10, 10, 10, 10],

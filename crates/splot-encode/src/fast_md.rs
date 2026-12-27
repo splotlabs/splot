@@ -428,7 +428,7 @@ pub(crate) fn code_tile_single_pass(tile: SinglePassTile<'_>) -> Result<CodedTil
         .map_err(coding("first partition pass"))?;
         let levels = if let Some(tree) = tree {
             FastLevels::Tree(tree)
-        } else if let Some(rect) = rect.filter(|&(_, _, side)| camera && side <= 128) {
+        } else if let Some(rect) = rect.filter(|_| camera) {
             FastLevels::Mask(
                 first_pass
                     .get_or_insert_with(|| FirstPass::new(bit_depth))
