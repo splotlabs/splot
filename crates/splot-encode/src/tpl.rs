@@ -66,7 +66,7 @@ const PYRAMID_RAISE: i32 = 6;
 const MINI_GOPS_AFTER_WINDOW: usize = 2;
 /// The smallest complexity a block adds: even a perfect prediction costs
 /// mode and vector bits.
-const MIN_BLOCK_COMPLEXITY: u32 = 128;
+pub(crate) const MIN_BLOCK_COMPLEXITY: u32 = 128;
 /// qindex change per octave of importance: half of the 24 per step octave.
 pub(crate) const QINDEX_PER_IMPORTANCE_OCTAVE: u64 = 12;
 /// A second reference whose cost is at most this percentage of the best one's

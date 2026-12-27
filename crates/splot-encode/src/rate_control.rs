@@ -8,9 +8,10 @@
 //! frames predict from get a finer quantizer. [`Vbr`] and [`Cbr`] pick a base
 //! qindex per lookahead window so that the predicted bits of the window meet
 //! the budget, and add the same offsets. Their frame-size model is
-//! `bits = k * complexity / step(qindex)`, with the square root of the step for
-//! screen content. They learn separate values of `k` for flat and detailed
-//! frames in each class. All decisions use integers.
+//! `bits = k * complexity / divisor`. The divisor follows the quantizer step,
+//! with a correction for weak residuals in higher layers and a square root
+//! for screen content. Each class learns separate values of `k` for flat
+//! and detailed frames. All decisions use integers.
 
 use std::collections::VecDeque;
 
@@ -188,8 +189,12 @@ const MAX_FRAME_BITS: u64 = 1 << 40;
 pub const MAX_BITRATE_KBPS: u32 = 1_000_000;
 /// Largest [`Cbr`] buffer: ten minutes.
 pub const MAX_BUFFER_MS: u32 = 600_000;
-/// Initial `k` of key and inter frames in Q8, from 160x90 and 720p encodes.
-const INITIAL_MODEL_Q8: [u64; CLASSES] = [40 << 8, 40 << 8, 32 << 8, 24 << 8];
+/// Initial 8-bit `k` in Q8. Complexity stays in 8-bit units. Only this
+/// prior needs to scale with sample depth, as observations use native steps.
+const INITIAL_MODEL_Q8: [u64; CLASSES] = [30 << 8, 36 << 8, 29 << 8, 22 << 8];
+/// Half a step octave without credit. A larger drop can spend the window budget
+/// refining a coarse reference even when lookahead sees little motion.
+const INTER_QINDEX_DROP: u16 = 12;
 /// [`INITIAL_MODEL_Q8`] of screen content, for its [`divisor`]: a key frame
 /// costs about `2 * complexity / sqrt(step)` bits.
 const INITIAL_SCREEN_MODEL_Q8: [u64; CLASSES] = [2 << 16, 12 << 8, 6 << 8, 4 << 8];
@@ -227,16 +232,22 @@ fn step(qindex: u16, bit_depth: BitDepth) -> u64 {
     u64::from(quantizer_value(u32::from(qindex), 0, bit_depth))
 }
 
-/// What the size of a frame is in inverse proportion to: the [`step`], or its
-/// square root in Q8 for screen content, whose sharp edges and exact repeats
-/// cost almost the same bits at each step.
-fn divisor(qindex: u16, bit_depth: BitDepth, is_screen: bool) -> u64 {
-    let step = step(qindex, bit_depth);
-    if is_screen {
-        (step << 16).isqrt()
-    } else {
-        step
+/// Blend a quarter of a quadratic term into the step for higher inter
+/// layers. The terms agree when the 8-bit step equals the mean block SATD.
+/// At the complexity floor only the cost of modes and vectors is known.
+fn divisor(qindex: u16, info: &FramePlanInfo) -> u64 {
+    let step = step(qindex, info.bit_depth);
+    if info.is_screen {
+        return (step << 16).isqrt();
     }
+    if class(info) != CLASSES - 1 || info.complexity <= info.min_complexity {
+        return step;
+    }
+    let unit = u128::from(crate::tpl::MIN_BLOCK_COMPLEXITY) << (info.bit_depth.bits() - 8);
+    let activity = u128::from(info.complexity) * unit;
+    let floor = u128::from(info.min_complexity);
+    let s = u128::from(step);
+    ((s * (3 * activity + s * floor) + 2 * activity) / (4 * activity)) as u64
 }
 
 fn first_fitting_qindex(mut lo: u16, mut hi: u16, fits: impl Fn(u16) -> bool) -> u16 {
@@ -416,17 +427,13 @@ impl Vbr {
         let class = class(info);
         let [detail, flat] = self.model_q8[usize::from(info.is_screen)][class];
         let initial = if info.is_screen {
-            INITIAL_SCREEN_MODEL_Q8
+            INITIAL_SCREEN_MODEL_Q8[class]
         } else {
-            INITIAL_MODEL_Q8
+            INITIAL_MODEL_Q8[class] << (info.bit_depth.bits() - 8)
         };
-        let k = flat
-            .filter(|_| is_flat(info))
-            .or(detail)
-            .unwrap_or(initial[class]);
-        let model = u128::from(k);
-        let bits = (model * u128::from(info.complexity.max(1))
-            / u128::from(divisor(qindex, info.bit_depth, info.is_screen)))
+        let k = flat.filter(|_| is_flat(info)).or(detail).unwrap_or(initial);
+        let bits = (u128::from(k) * u128::from(info.complexity.max(1))
+            / u128::from(divisor(qindex, info)))
             >> 8;
         u64::try_from(bits).unwrap_or(u64::MAX)
     }
@@ -444,7 +451,7 @@ impl Vbr {
             return None;
         };
         self.spend(stats.bits, budget);
-        let div = u128::from(divisor(stats.qp, frame.bit_depth, frame.is_screen));
+        let div = u128::from(divisor(stats.qp, &frame));
         let flat = is_flat(&frame);
         let mut learn_model = true;
         if frame.is_screen {
@@ -589,7 +596,6 @@ impl Vbr {
         } else {
             0
         };
-        let bd = first.bit_depth;
         let base = first_fitting_qindex(1, max, |b| {
             let Some(wb_key) = win_bits(b, key_h) else {
                 return false;
@@ -605,7 +611,7 @@ impl Vbr {
             if !all_flat && !has_key && non_key > win_budget {
                 return false;
             }
-            let d = u128::from(divisor(b, bd, true)).max(1);
+            let d = u128::from(divisor(b, first)).max(1);
             let future_bits = future.saturating_mul(avg_inter / d + key_reserve_w / d);
             u128::from(wb_key).saturating_add(future_bits) <= proj_budget
         });
@@ -637,7 +643,9 @@ impl RateController for Vbr {
     /// `SCREEN_HORIZON_FRAMES`, amortizes key frames over
     /// `SCREEN_KEY_HORIZON_FRAMES`, holds still-page qindex while repaying debt,
     /// and moves the qindex at most by `SCREEN_QINDEX_STEPS`. Natural content
-    /// next after screen content repays over `VBR_DEBT_FRAMES`.
+    /// next after screen content repays over `VBR_DEBT_FRAMES`. Credit lets
+    /// a natural inter window refine by up to a full step octave. A CBR buffer
+    /// above three quarters full takes priority over that limit.
     fn plan_window(&mut self, window: &[FramePlanInfo]) {
         let first = window.first();
         let is_screen = first.is_some_and(|info| info.is_screen);
@@ -678,19 +686,24 @@ impl RateController for Vbr {
             .saturating_sub(repaid as i64)
             .clamp(target / 4, target.saturating_mul(2));
         let max = first.map_or(1, |info| max_qindex(info.bit_depth));
-        let base = first_fitting_qindex(1, max, |base| {
+        let inter = first.is_some_and(|f| f.frame_type == FrameType::Inter);
+        let buffer_high = self.horizon == 1 && self.drift < -self.drift_limits.0 / 2;
+        let min = if inter && !is_first && !buffer_high {
+            let credit = -self.drift.min(0);
+            let extra = credit * i64::from(INTER_QINDEX_DROP) / self.drift_limits.0.max(1);
+            self.base
+                .saturating_sub(INTER_QINDEX_DROP + extra as u16)
+                .clamp(1, max)
+        } else {
+            1
+        };
+        self.base = first_fitting_qindex(min, max, |base| {
             let debit = |left: u64, info: &FramePlanInfo| {
                 let qindex = with_offset(base, info.qindex_offset, info.bit_depth);
                 left.checked_sub(self.predict(info, qindex))
             };
             window.iter().try_fold(budget as u64, debit).is_some()
         });
-        let (fall, _) = SCREEN_QINDEX_STEPS;
-        let lowest = self.base.saturating_sub(fall);
-        if !ending {
-            self.ending_limit = base.max(lowest);
-        }
-        self.base = base;
     }
 
     fn frame_qp(&mut self, info: &FramePlanInfo) -> u16 {
