@@ -764,12 +764,11 @@ pub(crate) fn finish_frame(
             .enumerate()
             .map(|(tile, decisions)| {
                 let mut writer =
-                    KeyFrameTileWriter::with_start(seq, &core, refs, &pass.start, tile)?;
+                    KeyFrameTileWriter::for_replay(seq, &core, refs, &pass.start, tile)?;
                 if let Some(ref actives) = pass.bru_tile_active {
                     writer.set_bru_tile_active(actives.get(tile).copied());
                 }
                 writer.set_filter_syntax(syntax.clone());
-                writer.set_skip_pixel_recon(true);
                 Ok((writer, decisions))
             })
             .collect::<core::result::Result<Vec<_>, TileWriterError>>()
@@ -783,7 +782,7 @@ pub(crate) fn finish_frame(
         let mut r_bytes = Vec::with_capacity(tiles.len());
         let mut r_cdfs = Vec::with_capacity(tiles.len());
         let mut coded = FilterSyntax::default();
-        for (tile_bytes, tile_cdfs, (_, tile_syntax)) in tiles {
+        for (tile_bytes, tile_cdfs, tile_syntax) in tiles {
             r_bytes.push(tile_bytes);
             r_cdfs.push(tile_cdfs);
             if coded.cdef_indices.is_empty() {

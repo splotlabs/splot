@@ -95,7 +95,8 @@ impl<T: ReconSample> TileSamples<T> {
             if !kept {
                 continue;
             }
-            let plane = self.workspace.plane(id).map_err(rule("snapshot plane"))?;
+            let workspace = self.workspace.workspace()?;
+            let plane = workspace.plane(id).map_err(rule("snapshot plane"))?;
             let size = plane.storage_size();
             let (px, py) = ((x & !(4 * sx)) >> sx, (y & !(4 * sy)) >> sy);
             let right = (x + w).div_ceil(1 << sx).min(size.width());
@@ -105,7 +106,7 @@ impl<T: ReconSample> TileSamples<T> {
                 continue;
             }
             let rect = PlaneRect::new(px, py, pw, ph).map_err(rule("snapshot rect"))?;
-            let rows = self.workspace.rect_rows(id, rect);
+            let rows = workspace.rect_rows(id, rect);
             saved.data.reserve(pw * ph);
             for row in rows.map_err(rule("snapshot rows"))? {
                 saved.data.extend_from_slice(row);
@@ -116,12 +117,13 @@ impl<T: ReconSample> TileSamples<T> {
     }
 
     fn restore(&mut self, saved: &SavedSamples<T>) -> Result<()> {
+        let workspace = self.workspace.workspace_mut()?;
         let mut data = &saved.data[..];
         for &(plane, rect) in &saved.rects {
             let len = rect.width() * rect.height();
             let (samples, rest) = data.split_at_checked(len).ok_or(SHORT)?;
             data = rest;
-            self.workspace
+            workspace
                 .write_rect_with(self.backend, plane, rect, samples, rect.width())
                 .map_err(rule("restore rows"))?;
         }

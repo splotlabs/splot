@@ -140,6 +140,20 @@ impl CdfJournal {
         }
     }
 
+    /// A disabled journal that allocates no stamps, for non-speculative replay.
+    pub(super) const fn empty() -> Self {
+        Self {
+            rows: Vec::new(),
+            len: 0,
+            stamps: Vec::new(),
+            epoch: 0,
+            generation: 0,
+            recording: false,
+            #[cfg(debug_assertions)]
+            snapshots: 0,
+        }
+    }
+
     /// Logs `row` of the table at `base`, unless this epoch has.
     ///
     /// The row goes to a free place in each case, and stays there when it is

@@ -1021,6 +1021,29 @@ impl IntraTileSyntax {
         start: &FrameStart,
         tile: usize,
     ) -> Result<Self> {
+        Self::with_start_mode(seq, core, refs, start, tile, false)
+    }
+
+    /// [`Self::with_start`] for Pass-2 filter replay: skips full-frame pixel
+    /// workspace and CDF-journal stamp allocation and disables pixel recon.
+    pub(crate) fn for_replay(
+        seq: &SequenceHeader,
+        core: &FrameHeaderCore,
+        refs: &EncoderReferences,
+        start: &FrameStart,
+        tile: usize,
+    ) -> Result<Self> {
+        Self::with_start_mode(seq, core, refs, start, tile, true)
+    }
+
+    fn with_start_mode(
+        seq: &SequenceHeader,
+        core: &FrameHeaderCore,
+        refs: &EncoderReferences,
+        start: &FrameStart,
+        tile: usize,
+        replay: bool,
+    ) -> Result<Self> {
         let base_q_idx = core
             .quantization_params
             .ok_or(EncoderSyntaxError::Unsupported(
@@ -1038,7 +1061,11 @@ impl IntraTileSyntax {
         let mut tools = intra::IntraTools::new(seq, core, base_q_idx)?;
         tools.user_qm.clone_from(&start.user_qm);
         let cdfs = start.cdfs.tile_copy();
-        let journal = CdfJournal::new(&cdfs);
+        let journal = if replay {
+            CdfJournal::empty()
+        } else {
+            CdfJournal::new(&cdfs)
+        };
         let inter = inter::InterLeafState::new(
             seq,
             core,
@@ -1060,18 +1087,23 @@ impl IntraTileSyntax {
         coeff
             .reset_for_tile_chroma(rows.clone(), cols.clone(), chroma)
             .map_err(rule("coefficient contexts"))?;
+        let samples = by_depth!(map &refs.state, state => {
+            {
+                let storage = (size, chroma, tools.bit_depth);
+                if replay {
+                    samples::TileSamples::for_replay(storage, backend, Arc::clone(state))?
+                } else {
+                    samples::TileSamples::new(storage, backend, Arc::clone(state), refs.pool(tile))?
+                }
+            }
+        });
         Ok(Self {
             backend,
             frame,
             bounds: TilePartitionBounds::new(rows.clone(), cols.clone()),
             chroma,
             sb_size4,
-            samples: by_depth!(map &refs.state, state => {
-                {
-                    let storage = (size, chroma, tools.bit_depth);
-                    samples::TileSamples::new(storage, backend, Arc::clone(state), refs.pool(tile))?
-                }
-            }),
+            samples,
             recon: intra::Recon::new(chroma, (rows.clone(), cols.clone()), sb_size4)?,
             tools,
             cdfs,
@@ -1096,14 +1128,8 @@ impl IntraTileSyntax {
             palette_map: Vec::new(),
             palette_unit: Vec::new(),
             residual: ResidualScratch::default(),
-            skip_pixel_recon: false,
+            skip_pixel_recon: replay,
         })
-    }
-
-    /// Enables or disables skipping pixel prediction/reconstruction during
-    /// second-pass filter replay.
-    pub(crate) const fn set_skip_pixel_recon(&mut self, skip: bool) {
-        self.skip_pixel_recon = skip;
     }
 
     /// Whether pixel reconstruction is skipped during second-pass filter replay.

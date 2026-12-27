@@ -45,14 +45,13 @@ use splot_decode::codec_shared::prediction::inter::{
 };
 use splot_decode::codec_shared::residual::pipeline::ResidualPlanePlan;
 use splot_decode::codec_shared::tile::block_context::FrameTileCtx;
-use splot_decode::codec_shared::tile_payload::{
-    CoeffBlock, GeneralIntraResidualError, TileBlockDecodedState,
-};
+use splot_decode::codec_shared::tile_payload::{CoeffBlock, TileBlockDecodedState};
 #[cfg(test)]
 use splot_recon::PlaneId;
 use splot_recon::{
-    BitDepth, CurrentFrameWorkspace, DecodedFrame, DecodedFrameInfo, FramePlaneSamples,
-    OutputIndex, PixelFormat, PlanePool, PlaneRect, PlaneSize, ReconSample,
+    BitDepth, CurrentFrameSurface, CurrentFrameWorkspace, DecodedFrame, DecodedFrameInfo,
+    FramePlaneSamples, OutputIndex, OwnedFrameRect, PixelFormat, PlanePool, PlaneRect, PlaneSize,
+    ReconSample,
 };
 
 use super::intra::plane_id;
@@ -66,6 +65,8 @@ use crate::rd::Lambda;
 const NO_SOURCE: EncoderSyntaxError = EncoderSyntaxError::Samples("no source frame");
 const NO_PLANE: EncoderSyntaxError = EncoderSyntaxError::Samples("no such source plane");
 const OUTSIDE: EncoderSyntaxError = EncoderSyntaxError::Samples("block outside the frame storage");
+const NO_WORKSPACE: EncoderSyntaxError =
+    EncoderSyntaxError::Samples("replay tile has no reconstruction workspace");
 
 /// Samples from the top left of a block on, and their stride.
 type Strided<'a, T> = (&'a [T], usize);
@@ -94,8 +95,11 @@ impl Samples {
     }
 
     /// The reconstruction without the scratch buffers.
-    pub(super) fn into_recon(self) -> TileRecon {
-        by_depth!(map self, tile => tile.workspace)
+    pub(super) fn into_recon(self) -> Result<TileRecon> {
+        Ok(match self {
+            ByDepth::Eight(tile) => ByDepth::Eight(tile.workspace.into_frame()?),
+            ByDepth::Ten(tile) => ByDepth::Ten(tile.workspace.into_frame()?),
+        })
     }
 
     depth_methods! {
@@ -182,14 +186,14 @@ impl Samples {
             block_decoded: &TileBlockDecodedState,
             block: CoeffBlock<'_>,
             palette_map: Option<&[u8]>
-        ) -> core::result::Result<(), GeneralIntraResidualError>;
+        ) -> Result<()>;
         pub(super) fn reconstruct_chroma_pair(
             &mut self,
             plan: &ResidualPlanePlan,
             context: (FrameTileCtx, LeafContext),
             block_decoded: &TileBlockDecodedState,
             pair: [CoeffBlock<'_>; 2]
-        ) -> core::result::Result<(), GeneralIntraResidualError>;
+        ) -> Result<()>;
 
         pub(super) fn predict_inter_blend(
             &mut self,
@@ -227,10 +231,71 @@ impl Samples {
     }
 }
 
+/// Full reconstruction storage or a minimal replay surface carrying frame metadata.
+enum TileSurface<T: ReconSample> {
+    Frame(Box<CurrentFrameWorkspace<T>>),
+    Replay(Box<OwnedFrameRect<T>>),
+}
+
+impl<T: ReconSample> TileSurface<T> {
+    fn info(&self) -> DecodedFrameInfo {
+        match self {
+            Self::Frame(workspace) => workspace.info(),
+            Self::Replay(rect) => rect.info(),
+        }
+    }
+
+    fn surface(&mut self) -> CurrentFrameSurface<'_, T> {
+        match self {
+            Self::Frame(workspace) => CurrentFrameSurface::Frame(workspace),
+            Self::Replay(rect) => CurrentFrameSurface::OwnedRect(rect),
+        }
+    }
+
+    fn workspace(&self) -> Result<&CurrentFrameWorkspace<T>> {
+        match self {
+            Self::Frame(workspace) => Ok(workspace),
+            Self::Replay(_) => Err(NO_WORKSPACE),
+        }
+    }
+
+    fn workspace_mut(&mut self) -> Result<&mut CurrentFrameWorkspace<T>> {
+        match self {
+            Self::Frame(workspace) => Ok(workspace),
+            Self::Replay(_) => Err(NO_WORKSPACE),
+        }
+    }
+
+    fn into_frame(self) -> Result<CurrentFrameWorkspace<T>> {
+        match self {
+            Self::Frame(workspace) => Ok(*workspace),
+            Self::Replay(_) => Err(NO_WORKSPACE),
+        }
+    }
+}
+
+fn frame_info(
+    ((width, height), chroma, bit_depth): ((usize, usize), ChromaFormatIdc, BitDepth),
+) -> Result<DecodedFrameInfo> {
+    let storage = (width.next_multiple_of(8), height.next_multiple_of(8));
+    PlaneSize::new(width, height)
+        .and_then(|size| {
+            DecodedFrameInfo::new(
+                OutputIndex::new(0),
+                bit_depth,
+                PixelFormat::from_av2_chroma_format_idc(chroma.get())?,
+                size,
+                PlaneRect::new(0, 0, width, height)?,
+            )
+        })
+        .and_then(|info| info.with_storage_luma_size(PlaneSize::new(storage.0, storage.1)?))
+        .map_err(rule("frame workspace"))
+}
+
 /// The samples of one tile: its reconstruction, the frames it predicts from
 /// and the frame it codes.
 pub(crate) struct TileSamples<T: ReconSample> {
-    workspace: CurrentFrameWorkspace<T>,
+    workspace: TileSurface<T>,
     scratch: GeneralIntraReconScratch<T>,
     backend: SimdBackend,
     references: Arc<InterReferenceState<T>>,
@@ -245,31 +310,12 @@ pub(crate) struct TileSamples<T: ReconSample> {
 }
 
 impl<T: ReconSample> TileSamples<T> {
-    /// A frame of the decoder's geometry: `width x height` samples over
-    /// `MiCols * 4 x MiRows * 4` storage that predicts from `references`,
-    /// without a source.
-    pub(super) fn new(
-        ((width, height), chroma, bit_depth): ((usize, usize), ChromaFormatIdc, BitDepth),
+    fn from_surface(
+        workspace: TileSurface<T>,
         backend: SimdBackend,
         references: Arc<InterReferenceState<T>>,
-        pool: &Arc<PlanePool>,
-    ) -> Result<Self> {
-        let mut spare = FramePlaneSamples::default().with_pool(Some(pool));
-        let storage = (width.next_multiple_of(8), height.next_multiple_of(8));
-        let workspace = PlaneSize::new(width, height)
-            .and_then(|size| {
-                DecodedFrameInfo::new(
-                    OutputIndex::new(0),
-                    bit_depth,
-                    PixelFormat::from_av2_chroma_format_idc(chroma.get())?,
-                    size,
-                    PlaneRect::new(0, 0, width, height)?,
-                )
-            })
-            .and_then(|info| info.with_storage_luma_size(PlaneSize::new(storage.0, storage.1)?))
-            .and_then(|info| CurrentFrameWorkspace::new_recycled_for_frame(info, &mut spare, true))
-            .map_err(rule("frame workspace"))?;
-        Ok(Self {
+    ) -> Self {
+        Self {
             workspace,
             scratch: GeneralIntraReconScratch::default(),
             backend,
@@ -279,7 +325,44 @@ impl<T: ReconSample> TileSamples<T> {
             trial: Vec::new(),
             compound: compound::CompoundScratch::default(),
             source: None,
-        })
+        }
+    }
+
+    /// A frame of the decoder's geometry: `width x height` samples over
+    /// `MiCols * 4 x MiRows * 4` storage that predicts from `references`,
+    /// without a source.
+    pub(super) fn new(
+        storage: ((usize, usize), ChromaFormatIdc, BitDepth),
+        backend: SimdBackend,
+        references: Arc<InterReferenceState<T>>,
+        pool: &Arc<PlanePool>,
+    ) -> Result<Self> {
+        let mut spare = FramePlaneSamples::default().with_pool(Some(pool));
+        let info = frame_info(storage)?;
+        let workspace = CurrentFrameWorkspace::new_recycled_for_frame(info, &mut spare, true)
+            .map_err(rule("frame workspace"))?;
+        Ok(Self::from_surface(
+            TileSurface::Frame(Box::new(workspace)),
+            backend,
+            references,
+        ))
+    }
+
+    /// A minimal surface for Pass-2 filter replay that skips full-frame pixel allocation.
+    pub(super) fn for_replay(
+        storage: ((usize, usize), ChromaFormatIdc, BitDepth),
+        backend: SimdBackend,
+        references: Arc<InterReferenceState<T>>,
+    ) -> Result<Self> {
+        let info = frame_info(storage)?;
+        let rect = PlaneRect::new(0, 0, 8, 8)
+            .and_then(|luma| OwnedFrameRect::new(info, luma, T::default()))
+            .map_err(rule("replay surface"))?;
+        Ok(Self::from_surface(
+            TileSurface::Replay(Box::new(rect)),
+            backend,
+            references,
+        ))
     }
 
     fn set_source(&mut self, source: Arc<PaddedSource<T>>) {
@@ -297,7 +380,7 @@ impl<T: ReconSample> TileSamples<T> {
         visible_sse(
             self.backend,
             source,
-            inside(&self.workspace, tx, shown)?,
+            inside(self.workspace.workspace()?, tx, shown)?,
             size,
             shown,
         )
@@ -307,7 +390,7 @@ impl<T: ReconSample> TileSamples<T> {
     /// the frame does not keep.
     pub(crate) fn residual_sse(&self, tx: &TransformBlock, residual: &[i32]) -> Result<u64> {
         let (source, size, shown) = shown(self.source.as_deref(), tx)?;
-        let samples = inside(&self.workspace, tx, shown)?;
+        let samples = inside(self.workspace.workspace()?, tx, shown)?;
         let max = self.workspace.info().bit_depth().max_sample();
         Ok(kernels().residual_sse(
             Some(self.backend),
@@ -323,7 +406,7 @@ impl<T: ReconSample> TileSamples<T> {
     /// frame storage repeat its edge.
     pub(crate) fn block_residual(&mut self, tx: &TransformBlock, out: &mut Vec<i32>) -> Result<()> {
         let ((source, source_stride), size, _) = shown(self.source.as_deref(), tx)?;
-        let (samples, stride) = extended(&self.workspace, &mut self.clip, tx, size)?;
+        let (samples, stride) = extended(self.workspace.workspace()?, &mut self.clip, tx, size)?;
         let out = front(out, size.0 * size.1);
         kernels().residual(
             Some(self.backend),
@@ -338,7 +421,7 @@ impl<T: ReconSample> TileSamples<T> {
     /// The SATD of `tx`; samples past the frame storage repeat its edge.
     pub(crate) fn block_satd(&mut self, tx: &TransformBlock) -> Result<u64> {
         let ((source, source_stride), size, _) = shown(self.source.as_deref(), tx)?;
-        let (samples, stride) = extended(&self.workspace, &mut self.clip, tx, size)?;
+        let (samples, stride) = extended(self.workspace.workspace()?, &mut self.clip, tx, size)?;
         Ok(satd_with(
             Some(self.backend),
             (source, source_stride),
@@ -354,7 +437,7 @@ impl<T: ReconSample> TileSamples<T> {
         if shown != size {
             return Ok(0);
         }
-        let samples = inside(&self.workspace, tx, size)?;
+        let samples = inside(self.workspace.workspace()?, tx, size)?;
         let dims = dims(size)?;
         Ok(ac_energy_loss(self.backend, source, samples, dims, psy_rd))
     }
@@ -364,7 +447,7 @@ impl<T: ReconSample> TileSamples<T> {
     where
         T: Hash,
     {
-        let (samples, stride, (w, h)) = stored(&self.workspace, tx, extent(tx)?)?;
+        let (samples, stride, (w, h)) = stored(self.workspace.workspace()?, tx, extent(tx)?)?;
         for row in samples.chunks(stride).take(h) {
             T::hash_slice(&row[..w], state);
         }
@@ -376,6 +459,7 @@ impl<T: ReconSample> TileSamples<T> {
         let ((samples, stride), (w, h), _) = shown(self.source.as_deref(), tx)?;
         let rect = PlaneRect::new(tx.x, tx.y, w, h).map_err(rule("source copy"))?;
         self.workspace
+            .workspace_mut()?
             .write_rect_with(self.backend, plane_id(tx.plane)?, rect, samples, stride)
             .map_err(rule("source copy"))
     }
@@ -386,7 +470,7 @@ impl<T: ReconSample> TileSamples<T> {
     pub(crate) fn copy(&self, tx: &TransformBlock) -> Result<Vec<T>> {
         let (w, h) = extent(tx)?;
         let mut clip = Vec::new();
-        let (samples, stride) = extended(&self.workspace, &mut clip, tx, (w, h))?;
+        let (samples, stride) = extended(self.workspace.workspace()?, &mut clip, tx, (w, h))?;
         let mut out = Vec::with_capacity(w * h);
         for row in samples.chunks(stride).take(h) {
             out.extend_from_slice(&row[..w]);
@@ -537,7 +621,9 @@ impl Samples {
 
     /// The stored width and height of `plane` in the reconstruction.
     fn stored(&self, plane: PlaneId) -> Size {
-        let size = by_depth!(self, tile => tile.workspace.plane(plane).unwrap().storage_size());
+        let size = by_depth!(self, tile => {
+            tile.workspace.workspace().unwrap().plane(plane).unwrap().storage_size()
+        });
         (size.width(), size.height())
     }
 
@@ -549,6 +635,8 @@ impl Samples {
             let samples = samples.iter().map(|&s| ReconSample::try_from_u16(s).unwrap());
             let samples: Vec<_> = samples.collect();
             tile.workspace
+                .workspace_mut()
+                .unwrap()
                 .write_rect_with(tile.backend, plane, whole, &samples, width)
                 .unwrap();
         });

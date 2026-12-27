@@ -96,18 +96,20 @@ impl GeneralIntraResidualPlan {
         palette_map: Option<&[u8]>,
         block_decoded: &TileBlockDecodedState,
         leaf: LeafContext,
-    ) -> core::result::Result<(), GeneralIntraResidualError> {
-        let (plane, coeffs) = self.unit_coeffs(
-            (index, quant, eob),
-            LumaCoeffBlock::new(
-                plane_tx_type,
-                lossless,
-                use_tcq,
-                false,
-                intra_ist.map_or(TransformTool::None, TransformTool::Ist),
-            ),
-        )?;
-        let block = CoeffBlock::new(&coeffs, quant)?;
+    ) -> super::Result<()> {
+        let (plane, coeffs) = self
+            .unit_coeffs(
+                (index, quant, eob),
+                LumaCoeffBlock::new(
+                    plane_tx_type,
+                    lossless,
+                    use_tcq,
+                    false,
+                    intra_ist.map_or(TransformTool::None, TransformTool::Ist),
+                ),
+            )
+            .map_err(super::rule("reconstruction"))?;
+        let block = CoeffBlock::new(&coeffs, quant).map_err(super::rule("reconstruction"))?;
         samples.reconstruct_unit(
             &plane,
             (self.frame, leaf),
@@ -125,7 +127,7 @@ impl GeneralIntraResidualPlan {
         (plane_tx_type, cctx_type): (usize, usize),
         block_decoded: &TileBlockDecodedState,
         leaf: LeafContext,
-    ) -> core::result::Result<(), GeneralIntraResidualError> {
+    ) -> super::Result<()> {
         let block = |unit, tool| {
             self.unit_coeffs(
                 unit,
@@ -134,12 +136,13 @@ impl GeneralIntraResidualPlan {
                     ..LumaCoeffBlock::empty(plane_tx_type, false)
                 },
             )
+            .map_err(super::rule("CCTX reconstruction"))
         };
         let (u_plane, u_coeffs) = block(u, TransformTool::Cctx(cctx_type as u8))?;
         let (_, v_coeffs) = block(v, TransformTool::None)?;
         let pair = [
-            CoeffBlock::new(&u_coeffs, u.1)?,
-            CoeffBlock::new(&v_coeffs, v.1)?,
+            CoeffBlock::new(&u_coeffs, u.1).map_err(super::rule("CCTX reconstruction"))?,
+            CoeffBlock::new(&v_coeffs, v.1).map_err(super::rule("CCTX reconstruction"))?,
         ];
         samples.reconstruct_chroma_pair(&u_plane, (self.frame, leaf), block_decoded, pair)
     }

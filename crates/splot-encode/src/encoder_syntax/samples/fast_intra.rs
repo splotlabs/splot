@@ -141,7 +141,7 @@ impl<T: ReconSample> TileSamples<T> {
         modes: &[IntraMode],
         sad: bool,
     ) -> Result<[u64; 13]> {
-        let edges = Edges::read(&self.workspace, self.backend, block)?;
+        let edges = Edges::read(self.workspace.workspace()?, self.backend, block)?;
         let (w, h) = (block.size.width(), block.size.height());
         let (source, stride) = luma(self.source.as_deref(), (block.x, block.y, w, h))?;
         let size = dims((w, h))?;

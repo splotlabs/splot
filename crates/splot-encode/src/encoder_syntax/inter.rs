@@ -1270,8 +1270,11 @@ impl IntraTileSyntax {
         let chroma = self.chroma;
         let state = self.inter.as_mut().ok_or(INTRA_FRAME)?;
         state.recycle_planned();
-        let mvs = if self.skip_pixel_recon && intrabc.is_none() {
-            state.tile.resolve_mvs(&leaf.frontier, motion)
+        let mvs = if self.skip_pixel_recon {
+            match intrabc {
+                None => state.tile.resolve_mvs(&leaf.frontier, motion),
+                Some((mv, _)) => Ok([mv, MotionVector::default()]),
+            }
         } else {
             match intrabc {
                 None => state.tile.predict(
@@ -1452,6 +1455,9 @@ impl IntraTileSyntax {
         levels: &[Vec<i32>],
         known_eobs: Option<&[usize]>,
     ) -> Result<()> {
+        if self.skip_pixel_recon {
+            return Ok(());
+        }
         let segment = usize::from(self.leaf_segment());
         let any_tcq = blocks.iter().any(|tx| self.uses_tcq(tx));
         let mut tcq_levels: Vec<Vec<i32>> = Vec::new();
@@ -1505,9 +1511,6 @@ impl IntraTileSyntax {
                     tx.ist.syntax(true).filter(|_| eob > 0),
                 )
                 .map_err(rule("inter residual"))?;
-        }
-        if self.skip_pixel_recon {
-            return Ok(());
         }
         let _quant = self.tools.quant_scopes(segment);
         state

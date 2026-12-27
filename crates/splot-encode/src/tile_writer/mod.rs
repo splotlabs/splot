@@ -124,6 +124,30 @@ impl KeyFrameTileWriter {
         tile: usize,
     ) -> Result<Self> {
         let syntax = IntraTileSyntax::with_start(seq, core, refs, cdfs, tile)?;
+        let filters = filters::TileFilters::new(seq, core, tile, syntax.samples.backend())?;
+        Ok(Self::from_parts(core, tile, syntax, filters))
+    }
+
+    /// [`Self::with_start`] for Pass-2 filter replay, skipping pixel workspace,
+    /// CDF journal stamps, and filter recording.
+    pub(crate) fn for_replay(
+        seq: &SequenceHeader,
+        core: &FrameHeaderCore,
+        refs: &EncoderReferences,
+        cdfs: &FrameStart,
+        tile: usize,
+    ) -> Result<Self> {
+        let syntax = IntraTileSyntax::for_replay(seq, core, refs, cdfs, tile)?;
+        let filters = filters::TileFilters::for_replay(seq, core, tile)?;
+        Ok(Self::from_parts(core, tile, syntax, filters))
+    }
+
+    fn from_parts(
+        core: &FrameHeaderCore,
+        tile: usize,
+        syntax: IntraTileSyntax,
+        filters: filters::TileFilters,
+    ) -> Self {
         let (rows, cols) = syntax.tile_ranges();
         let sb4 = syntax.superblock_size4();
         let update = if core.disable_cdf_update == Some(true) {
@@ -142,8 +166,7 @@ impl KeyFrameTileWriter {
         }
         let mut symbols = SymbolEncoder::with_config(config);
         symbols.pre_reserve(2048);
-        let filters = filters::TileFilters::new(seq, core, tile, syntax.samples.backend())?;
-        Ok(Self {
+        Self {
             syntax,
             symbols,
             tile,
@@ -153,7 +176,7 @@ impl KeyFrameTileWriter {
             written: 0,
             filters,
             bru_tile_active: None,
-        })
+        }
     }
 
     /// The facade, for planning decisions.
@@ -210,11 +233,6 @@ impl KeyFrameTileWriter {
     #[inline(never)]
     pub(crate) const fn set_bru_tile_active(&mut self, active: Option<bool>) {
         self.bru_tile_active = active;
-    }
-
-    /// Skips pixel prediction/reconstruction during second-pass filter replay.
-    pub(crate) const fn set_skip_pixel_recon(&mut self, skip: bool) {
-        self.syntax.set_skip_pixel_recon(skip);
     }
 
     /// Writes the next superblock. After an error the writer state is partial; drop it.
@@ -430,7 +448,7 @@ impl KeyFrameTileWriter {
             stats[4] += ext_coded;
             CODED_EXT_SEG.set(stats);
         }
-        let (recon, cdfs) = self.syntax.finish();
+        let (recon, cdfs) = self.syntax.finish()?;
         Ok((
             finish_tile_symbols(self.symbols)?,
             recon,
@@ -440,18 +458,18 @@ impl KeyFrameTileWriter {
     }
 
     /// Finishes a second-pass filter replay tile, which has no reconstruction.
-    pub(crate) fn finish_replay(self) -> Result<(Vec<u8>, TileEnd, filters::CodedFilters)> {
+    pub(crate) fn finish_replay(self) -> Result<(Vec<u8>, TileEnd, filters::FilterSyntax)> {
         if self.written != self.superblocks {
             return Err(TileWriterError::TileIncomplete {
                 written: self.written,
                 total: self.superblocks,
             });
         }
-        let (_, cdfs) = self.syntax.finish();
+        let cdfs = self.syntax.finish_replay();
         Ok((
             finish_tile_symbols(self.symbols)?,
             cdfs,
-            self.filters.finish()?,
+            self.filters.finish_syntax()?,
         ))
     }
 }

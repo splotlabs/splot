@@ -19,8 +19,8 @@ use splot_decode::codec_shared::prediction::inter::{
 use splot_decode::codec_shared::tile_payload::TileBlockDecodedState;
 use splot_decode::error::{DecodeHeaderStateError, Result};
 use splot_recon::{
-    CurrentFrameSurface, DecodedFrameInfo, InterpolationFilter, PlaneId, PlaneSlice, ReconSample,
-    SubpelPredictParams, subpel_predict_block_strided_into_with,
+    DecodedFrameInfo, InterpolationFilter, PlaneId, PlaneSlice, ReconSample, SubpelPredictParams,
+    subpel_predict_block_strided_into_with,
 };
 
 use super::{LumaRect, TileSamples, front, rule};
@@ -113,9 +113,13 @@ impl<T: CodecSample> TileSamples<T> {
         edges: (&TileBlockDecodedState, bool),
     ) -> Result<()> {
         let pair = (placed.block.ref_frame0, placed.block.ref_frame1);
+        let workspace = self
+            .workspace
+            .workspace_mut()
+            .map_err(|_| DecodeHeaderStateError::InvalidInterBlockModeState)?;
         T::predict_inter_block_with_neighbours(
             self.backend,
-            &mut self.workspace,
+            workspace,
             &mut self.interintra,
             placed,
             edges,
@@ -131,9 +135,10 @@ impl<T: CodecSample> TileSamples<T> {
         lists: Lists<'_>,
     ) -> Result<()> {
         let pair = (placed.block.ref_frame0, placed.block.ref_frame1);
+        let mut surface = self.workspace.surface();
         T::predict_inter_block(
             self.backend,
-            &mut CurrentFrameSurface::Frame(&mut self.workspace),
+            &mut surface,
             placed,
             (lists.0, &held(&self.references, lists, pair)),
             &self.references,
@@ -152,9 +157,10 @@ impl<T: CodecSample> TileSamples<T> {
         predict: bool,
     ) -> Result<()> {
         let pair = (placed.block.ref_frame0, placed.block.ref_frame1);
+        let mut surface = self.workspace.surface();
         T::predict_refined_inter_block(
             self.backend,
-            &mut CurrentFrameSurface::Frame(&mut self.workspace),
+            &mut surface,
             units,
             placed,
             refinemv,
@@ -179,9 +185,10 @@ impl<T: CodecSample> TileSamples<T> {
     ) -> Result<()> {
         let held = held(&self.references, lists, (pair.0, Some(pair.1)));
         let references = plan.row_references((lists.0, &held), &self.references)?;
+        let mut surface = self.workspace.surface();
         T::predict_tip_block(
             self.backend,
-            &mut CurrentFrameSurface::Frame(&mut self.workspace),
+            &mut surface,
             scratch,
             records,
             placed,
@@ -197,7 +204,11 @@ impl<T: CodecSample> TileSamples<T> {
         &mut self,
         command: &IntrabcReconCommand,
     ) -> Result<()> {
-        T::predict_intrabc_block(self.backend, &mut self.workspace, command)
+        let workspace = self
+            .workspace
+            .workspace_mut()
+            .map_err(|_| DecodeHeaderStateError::InvalidInterBlockModeState)?;
+        T::predict_intrabc_block(self.backend, workspace, command)
     }
 
     /// Adds the inter residual of `blocks` with their `levels` at `qindex` to
@@ -210,9 +221,10 @@ impl<T: CodecSample> TileSamples<T> {
         use_ddt: bool,
     ) -> Result<()> {
         let bit_depth = self.info().bit_depth();
+        let mut surface = self.workspace.surface();
         T::add_inter_residual(
             self.backend,
-            &mut CurrentFrameSurface::Frame(&mut self.workspace),
+            &mut surface,
             &InterResidual::new(0..blocks.len()),
             blocks,
             levels,

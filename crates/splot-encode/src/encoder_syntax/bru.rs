@@ -81,7 +81,7 @@ impl IntraTileSyntax {
     pub fn code_bru_leaf(
         &mut self,
         leaf: &LeafBlock,
-        filters: &mut super::FilterRecorder,
+        filters: Option<&mut super::FilterRecorder>,
     ) -> Result<()> {
         self.clear_inter_plan();
         self.record_bru_segment(leaf);
@@ -93,15 +93,22 @@ impl IntraTileSyntax {
             "bru_mode_info without use_bru",
         ))?;
         let motion = EncoderMotion::Bru { ref_frame };
-        state
-            .tile
-            .predict(
-                &leaf.frontier,
-                motion,
-                &mut self.samples,
-                (&self.recon.block_decoded, self.tools.enable_ibp),
-            )
-            .map_err(rule("BRU leaf prediction"))?;
+        if self.skip_pixel_recon {
+            state
+                .tile
+                .resolve_mvs(&leaf.frontier, motion)
+                .map_err(rule("BRU leaf prediction"))?;
+        } else {
+            state
+                .tile
+                .predict(
+                    &leaf.frontier,
+                    motion,
+                    &mut self.samples,
+                    (&self.recon.block_decoded, self.tools.enable_ibp),
+                )
+                .map_err(rule("BRU leaf prediction"))?;
+        }
         state
             .tile
             .reset_skip_contexts(&leaf.frontier, &mut self.coeff)
@@ -111,7 +118,9 @@ impl IntraTileSyntax {
             .publish(&leaf.frontier, motion, true, &mut self.samples)
             .map_err(rule("BRU leaf publish"))?;
         self.publish_non_intra_modes(leaf)?;
-        filters.record_bru_leaf(self, leaf)?;
+        if let Some(filters) = filters {
+            filters.record_bru_leaf(self, leaf)?;
+        }
         self.end_leaf_segment();
         Ok(())
     }
