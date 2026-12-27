@@ -150,27 +150,30 @@ pub(crate) fn colours_simd<T: ReconSample>(block: &[T], limit: usize) -> (usize,
 
 #[cfg(test)]
 #[inline(always)]
-fn colours_kernel<S: Simd, T: ReconSample>(simd: S, block: &[T], limit: usize) -> (usize, u16) {
+pub(super) fn colours_kernel<S: Simd, T: ReconSample>(
+    simd: S,
+    block: &[T],
+    limit: usize,
+) -> (usize, u16) {
     use super::{fresh_lanes, load_last16};
     let limit = limit.min(MAX_COLOURS - 1);
     if block.len() == 64 {
         return screen_block(simd, block, 8, limit, 0);
     }
-    let mut packs = block.chunks(16).map(
-        #[inline(always)]
-        |row| {
-            if let Some(full) = row.first_chunk() {
-                return T::lanes(simd, full);
-            }
-            let keep = u16x16::load_array(simd, fresh_lanes(row.len()));
-            (load_last16(simd, row) & keep) | (u16x16::splat(simd, row[0].to_u16()) & !keep)
-        },
-    );
-    let Some(a) = packs.next() else { return (0, 0) };
-    let (mut lo, mut hi) = (a, a);
+    if block.is_empty() {
+        return (0, 0);
+    }
+    let mut lo = u16x16::splat(simd, u16::MAX);
+    let mut hi = u16x16::splat(simd, 0);
     let mut palette = [0; MAX_COLOURS];
     let mut count = 0;
-    for v in core::iter::once(a).chain(packs) {
+    for row in block.chunks(16) {
+        let v = if let Some(full) = row.first_chunk() {
+            T::lanes(simd, full)
+        } else {
+            let keep = u16x16::load_array(simd, fresh_lanes(row.len()));
+            (load_last16(simd, row) & keep) | (u16x16::splat(simd, row[0].to_u16()) & !keep)
+        };
         lo = lo.min(v);
         hi = hi.max(v);
         let mut seen = mask16x16::from_bitmask(simd, 0);

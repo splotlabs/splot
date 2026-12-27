@@ -407,7 +407,7 @@ fn tile_case<T: ReconSample>(depth: BitDepth, width: usize, cold: bool) {
             sc.table_key = None;
         }
         let mut gdf_out = GdfOut::of(black_box(out))?;
-        filter_run(
+        filter_tile(
             resolved.without_avx512(),
             black_box(src),
             (&block, &params),

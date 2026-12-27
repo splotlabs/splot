@@ -6,9 +6,10 @@
 use std::fs::{self, File, Metadata};
 use std::io::{self, BufReader, BufWriter, Read, Seek, Write};
 use std::num::{NonZeroU32, NonZeroU64};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::ivf::IvfWriter;
+use crate::xpsnr::{Evaluator, Quality};
 use crate::y4m::{Y4mHeader, Y4mReader};
 use crate::{
     BitDepth, ChromaSamplePosition, Config, ContentClass, ContentLightLevel, CroppingWindow,
@@ -61,7 +62,6 @@ pub struct CliEncodeRequest {
     pub extended_layer: u8,
     pub atlas: bool,
     pub threads: ThreadCount,
-    pub sections: Option<NonZeroU32>,
     pub tiles: TileLayout,
     pub tile_widths: Vec<u32>,
     pub tile_heights: Vec<u32>,
@@ -332,20 +332,6 @@ impl CliEncodeRequest {
     }
 }
 
-/// The input frames that the default of `--sections` lets wait.
-const DEFAULT_SECTION_BYTES: u64 = 1 << 30;
-
-/// Four sections of `keyint` frames for each thread, or as many as fit in
-/// [`DEFAULT_SECTION_BYTES`] with input frames of `frame_bytes`.
-fn default_sections(threads: usize, keyint: NonZeroU32, frame_bytes: usize) -> NonZeroU32 {
-    let section = (frame_bytes as u64).saturating_mul(keyint.get().into());
-    let fit = (DEFAULT_SECTION_BYTES / section.max(1)).min(4 * threads as u64);
-    u32::try_from(fit)
-        .ok()
-        .and_then(NonZeroU32::new)
-        .unwrap_or(NonZeroU32::MIN)
-}
-
 fn ctx<T, E: std::fmt::Display>(
     res: Result<T, E>,
     msg: impl FnOnce() -> String,
@@ -561,18 +547,7 @@ pub fn run(
         "failed to read Y4M input".to_owned()
     })?;
     let header = *reader.header();
-    let mut config = Config::new(header.width, header.height);
-    config.bit_depth = match header.bit_depth {
-        8 => BitDepth::Eight,
-        10 => BitDepth::Ten,
-        bits => {
-            return Err(format!(
-                "{bits}-bit input is not supported; use 8-bit or 10-bit input"
-            ));
-        }
-    };
-    config.chroma = header.format;
-    config.frame_rate = header.frame_rate;
+    let mut config = y4m_config(&header)?;
     config.content = header.content_description();
     let content = &mut config.content;
     if let Some(code_point) = req.color_primaries {
@@ -674,22 +649,6 @@ pub fn run(
     if !req.sequence_change.is_empty() {
         validate_sequence_changes(req, &config, &header)?;
     }
-    config.sections = match req.sections {
-        Some(sections) => sections,
-        None if req.preset == 0 && !req.low_delay => {
-            let changes = req.sequence_change.iter().map(|&(_, width, height)| {
-                let header = Y4mHeader {
-                    width,
-                    height,
-                    ..header
-                };
-                header.frame_bytes()
-            });
-            let frame_bytes = changes.fold(header.frame_bytes(), usize::max);
-            default_sections(req.threads.resolve().get(), req.keyint, frame_bytes)
-        }
-        None => NonZeroU32::MIN,
-    };
     let requested = req.limit.map_or(u64::MAX, NonZeroU64::get);
     let limit = if req.still { 1 } else { requested };
     let frames = input_file
@@ -716,7 +675,11 @@ pub fn run(
     let mut writer = None;
     let mut stdout = io::stdout().lock();
     if req.stats {
-        writeln!(stdout, "frame,pts,qp,bits,psnr_y,psnr_u,psnr_v").map_err(|e| e.to_string())?;
+        writeln!(
+            stdout,
+            "frame,pts,qp,bits,psnr_y,psnr_u,psnr_v,xpsnr_y,xpsnr_u,xpsnr_v"
+        )
+        .map_err(|e| e.to_string())?;
     }
     let mut emit_packet = |packet: &Packet| -> Result<(), String> {
         let sink = if let Some(output) = &mut writer {
@@ -742,8 +705,17 @@ pub fn run(
             for s in &packet.stats {
                 writeln!(
                     stdout,
-                    "{},{},{},{},{:.4},{:.4},{:.4}",
-                    s.frame_index, s.pts, s.qp, s.bits, s.psnr_y, s.psnr_u, s.psnr_v
+                    "{},{},{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}",
+                    s.frame_index,
+                    s.pts,
+                    s.qp,
+                    s.bits,
+                    s.psnr_y,
+                    s.psnr_u,
+                    s.psnr_v,
+                    s.xpsnr_y,
+                    s.xpsnr_u,
+                    s.xpsnr_v
                 )
                 .map_err(|e| e.to_string())?;
             }
@@ -823,12 +795,7 @@ fn first_pass(
     if req.input.as_os_str() == "-" {
         return Err("--two-pass reads the input twice and needs a file, not stdin".to_owned());
     }
-    let input = ctx(File::open(&req.input), || {
-        format!("failed to open input file: {}", req.input.display())
-    })?;
-    let mut reader = ctx(Y4mReader::new(BufReader::new(input)), || {
-        "failed to read Y4M input".to_owned()
-    })?;
+    let mut reader = open_y4m(&req.input)?;
     let mut first = ctx(FirstPass::new(config), || {
         "failed to create the first pass".to_owned()
     })?;
@@ -850,6 +817,70 @@ fn first_pass(
             .map_err(|e| e.to_string())?;
     }
     first.finish().map_err(|e| e.to_string())
+}
+
+/// Opens a Y4M file with the reader type of [`run`], so that the binary has the
+/// code of the reader one time.
+fn open_y4m(path: &Path) -> Result<Y4mReader<BufReader<Box<dyn Read>>>, String> {
+    let input: Box<dyn Read> = Box::new(ctx(File::open(path), || {
+        format!("failed to open input file: {}", path.display())
+    })?);
+    ctx(Y4mReader::new(BufReader::new(input)), || {
+        format!("failed to read Y4M input: {}", path.display())
+    })
+}
+
+/// The configuration of an encoder for the format of `header`.
+fn y4m_config(header: &Y4mHeader) -> Result<Config, String> {
+    let mut config = Config::new(header.width, header.height);
+    config.bit_depth = match header.bit_depth {
+        8 => BitDepth::Eight,
+        10 => BitDepth::Ten,
+        bits => {
+            return Err(format!(
+                "{bits}-bit input is not supported; use 8-bit or 10-bit input"
+            ));
+        }
+    };
+    config.chroma = header.format;
+    config.frame_rate = header.frame_rate;
+    Ok(config)
+}
+
+/// Compares the Y4M file `decoded` with the first frames of the Y4M file
+/// `source` for `splot xpsnr`. Returns the number of frames and their quality.
+///
+/// # Errors
+/// Returns an error message for an unreadable file, for files of different
+/// formats, and for a `source` with fewer frames.
+#[cold]
+#[inline(never)]
+pub fn compare_files(source: &Path, decoded: &Path) -> Result<(u64, Quality), String> {
+    let open = |path: &Path| {
+        let reader = open_y4m(path)?;
+        let config = y4m_config(reader.header())?;
+        Ok::<_, String>((reader, config))
+    };
+    let next = |(reader, config): &mut (Y4mReader<_>, Config), path: &Path| {
+        let message = || format!("failed to read a frame of {}", path.display());
+        let frame = ctx(reader.read_source(config, 0), message)?;
+        ctx(frame.transpose(), message)
+    };
+    let (mut sources, mut frames) = (open(source)?, open(decoded)?);
+    let mut evaluator = Evaluator::new(sources.1.frame_rate);
+    let mut count = 0;
+    while let Some(frame) = next(&mut frames, decoded)? {
+        let original = next(&mut sources, source)?
+            .ok_or_else(|| format!("{} has only {count} frames", source.display()))?;
+        ctx(evaluator.frame(original, &frame), || {
+            format!("failed to compare frame {count}")
+        })?;
+        count += 1;
+    }
+    if count == 0 {
+        return Err(format!("{} has no frames", decoded.display()));
+    }
+    Ok((count, evaluator.video()))
 }
 
 /// Validates and muxes independent Annex B streams for `splot mux`.
@@ -899,24 +930,4 @@ pub fn mux_files(
     ctx(crate::mux_streams(&streams, &options), || {
         "failed to mux multistream bitstream".to_owned()
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_sections_follow_the_threads_and_the_memory() {
-        let keyint = NonZeroU32::new(120).unwrap();
-        for (threads, frame_bytes, sections) in [
-            (1, 1 << 10, 4),
-            (8, 1 << 10, 32),
-            (8, 640 * 360 * 3 / 2, 25),
-            (8, 1920 * 1080 * 3 / 2, 2),
-            (8, usize::MAX, 1),
-        ] {
-            let found = default_sections(threads, keyint, frame_bytes).get();
-            assert_eq!(found, sections, "{threads} {frame_bytes}");
-        }
-    }
 }

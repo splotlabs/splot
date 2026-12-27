@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-use splot_recon::ReconSample;
+use splot_recon::{PlaneSlice, ReconSample};
 
 use crate::kernels::{samples, tail_lengths};
 use proptest::prelude::*;
@@ -521,5 +521,46 @@ fn left_border_ends_on_the_last_available_sample() {
                 .copied()
                 .eq(samples.iter().step_by(21).copied())
         );
+    }
+}
+
+#[test]
+fn sse_blocks_match_scalar() {
+    fn check<T: ReconSample>(max: usize, (width, height): (usize, usize), block: (usize, usize)) {
+        let plane = |seed: usize| -> Vec<T> {
+            let value = |i: usize| match seed {
+                0 => max * usize::from(i % 7 != 3),
+                _ => i.wrapping_mul(i) % 5 * (max / 200),
+            };
+            (0..width * height)
+                .map(|i| T::try_from_u16(value(i) as u16).unwrap())
+                .collect()
+        };
+        let planes = [0, 1].map(plane);
+        let mut expected = vec![0; width.div_ceil(block.0) * height.div_ceil(block.1)];
+        for (y, (a, b)) in planes[0]
+            .chunks(width)
+            .zip(planes[1].chunks(width))
+            .enumerate()
+        {
+            for (x, (a, b)) in a.chunks(block.0).zip(b.chunks(block.0)).enumerate() {
+                expected[y / block.1 * width.div_ceil(block.0) + x] += super::sse_row_scalar(a, b);
+            }
+        }
+        let [a, b] = planes
+            .each_ref()
+            .map(|samples| PlaneSlice::from_contiguous(samples, width, height).unwrap());
+        let found = super::sse_blocks(Some(crate::test_simd_backend()), a, b, block);
+        assert_eq!(found, expected, "{width}x{height} {block:?}");
+    }
+    for (size, block) in [
+        ((1, 3), (3, 3)),
+        ((15, 9), (4, 4)),
+        ((97, 50), (22, 24)),
+        ((64, 33), (44, 12)),
+        ((3, 9000), (9000, 9000)),
+    ] {
+        check::<u8>(255, size, block);
+        check::<u16>(1023, size, block);
     }
 }

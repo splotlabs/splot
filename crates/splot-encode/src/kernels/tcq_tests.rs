@@ -45,7 +45,7 @@ proptest! {
     #[test]
     fn simd_step_matches_scalar((prev, b, lambda) in branches()) {
         prop_assert_eq!(
-            step_simd(&prev, &b, lambda),
+            step_simd(crate::simd_backend(), &prev, &b, lambda),
             step_scalar(&prev, &b, lambda)
         );
     }
@@ -54,7 +54,7 @@ proptest! {
     #[test]
     fn reached_paths_never_become_unreached((prev, b, lambda) in branches()) {
         let reached = |cost: i64| cost < UNREACHED / 2;
-        let (next, _) = step_simd(&prev, &b, lambda);
+        let (next, _) = step_simd(crate::simd_backend(), &prev, &b, lambda);
         for t in 0..STATES {
             let from = [FIRST[t], SECOND[t]].iter().any(|&lane| reached(prev[lane % STATES]));
             prop_assert_eq!(reached(next[t]), from);
@@ -161,7 +161,10 @@ fn simd_step_matches_scalar_on_ties_and_extremes() {
         ),
     ];
     for (prev, b, lambda) in cases {
-        assert_eq!(step_simd(&prev, &b, lambda), step_scalar(&prev, &b, lambda),);
+        assert_eq!(
+            step_simd(crate::simd_backend(), &prev, &b, lambda),
+            step_scalar(&prev, &b, lambda),
+        );
     }
 }
 

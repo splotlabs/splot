@@ -42,7 +42,8 @@ pub(crate) struct Status {
     pub(crate) rate: Option<f64>,
     /// Size of the coded `frames`.
     pub(crate) bytes: u64,
-    /// Mean quantizer index of the coded frames, and the luma PSNR of their mean squared error.
+    /// Mean quantizer index of the coded frames, and the luma XPSNR of the
+    /// measured ones, NaN without one.
     pub(crate) quality: Option<(f64, f64)>,
 }
 
@@ -113,8 +114,11 @@ impl Status {
             }
             add(format_args!("{}B", scaled(self.bytes as f64)));
         }
-        if let Some((quantizer, psnr_y)) = self.quality {
-            add(format_args!("q {quantizer:>3.0}  PSNR-Y {psnr_y:>5.2} dB"));
+        if let Some((quantizer, xpsnr_y)) = self.quality {
+            add(format_args!("q {quantizer:>3.0}"));
+            if !xpsnr_y.is_nan() {
+                add(format_args!("XPSNR-Y {xpsnr_y:>5.2} dB"));
+            }
         }
         line
     }
@@ -282,7 +286,7 @@ mod tests {
             set(&mut status);
             status.line(elapsed, completed)
         };
-        let cases: [(f64, bool, Set, &str); 6] = [
+        let cases: [(f64, bool, Set, &str); 7] = [
             (0.4, false, |_| (), "decode   0.4s  frame     0"),
             (
                 2.0,
@@ -309,13 +313,19 @@ mod tests {
                     (s.frames, s.total, s.rate) = (7446, Some(7446), Some(25.0));
                     (s.bytes, s.quality) = (148_920_000, Some((117.6, 41.234)));
                 },
-                "decode  1:02:03  frame 7446/7446  2.00 fps  0.08x  4.00 Mb/s   149 MB  q 118  PSNR-Y 41.23 dB",
+                "decode  1:02:03  frame 7446/7446  2.00 fps  0.08x  4.00 Mb/s   149 MB  q 118  XPSNR-Y 41.23 dB",
             ),
             (
                 1.0,
                 true,
                 |s| (s.frames, s.bytes, s.quality) = (1, 999, Some((0.0, f64::INFINITY))),
-                "decode   1.0s  frame     1  1.00 fps   999 B  q   0  PSNR-Y   inf dB",
+                "decode   1.0s  frame     1  1.00 fps   999 B  q   0  XPSNR-Y   inf dB",
+            ),
+            (
+                1.0,
+                true,
+                |s| (s.frames, s.bytes, s.quality) = (1, 999, Some((7.0, f64::NAN))),
+                "decode   1.0s  frame     1  1.00 fps   999 B  q   7",
             ),
         ];
         for (elapsed, completed, set, expected) in cases {

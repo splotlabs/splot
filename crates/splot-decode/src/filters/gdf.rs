@@ -107,17 +107,21 @@ def_fns! {
     };
     pub(crate) fn is_active(core: &FrameHeaderCore, block_grid: Option<&GdfBlockGrid>, bit_depth: BitDepth, reference: Option<GdfReferenceContext>) -> Result<bool> =>
         gdf_config(core, block_grid, bit_depth, reference).map(|c| c.is_some());
-    pub(crate) fn apply_stripe['a, T: ReconSample](backend: splot_core::simd::SimdBackend, core: &FrameHeaderCore, geom: (usize, usize, usize, usize, usize), separate_cdef: Option<(&'a [T], usize)>, output: &mut [T], (block_grid, lossless_grid): (Option<&GdfBlockGrid>, Option<&crate::filters::lossless::LosslessBlockGrid>), bit_depth: BitDepth, disable_loopfilters_across_tiles: bool, reference: Option<GdfReferenceContext>, bru_modes: Option<&crate::filters::bru::BruModeMap>, error_mode: bool, external_row: &dyn Fn(LoopRestorationSource, usize) -> Option<&'a [T]>) -> Result<()> => {
-        for_each_gdf_run(core, geom, block_grid, bit_depth, disable_loopfilters_across_tiles, reference, bru_modes, error_mode, &mut |bounds, run_cfg, scratch| {
+    pub(crate) fn apply_stripe['a, T: ReconSample](backend: splot_core::simd::SimdBackend, core: &FrameHeaderCore, geom: (usize, usize, usize, usize, usize), separate_cdef: Option<(&'a [T], usize)>, output: &mut [T], (block_grid, lossless_grid): (Option<&GdfBlockGrid>, Option<&crate::filters::lossless::LosslessBlockGrid>), bit_depth: BitDepth, disable_loopfilters_across_tiles: bool, reference: Option<GdfReferenceContext>, bru_modes: Option<&crate::filters::bru::BruModeMap>, external_row: &dyn Fn(LoopRestorationSource, usize) -> Option<&'a [T]>) -> Result<()> => {
+        for_each_gdf_run(core, geom, block_grid, bit_depth, disable_loopfilters_across_tiles, reference, bru_modes, &mut |bounds, run_cfg, scratch| {
             if let Some(grid) = lossless_grid { keep_lossless_spans(grid, run_cfg, output, &mut scratch.lossless, false)?; }
             if !gdf_filter_run_with(backend, bounds, run_cfg, separate_cdef, output, &mut scratch.tile, external_row) { return Err(gdf_state_error()); }
             if let Some(grid) = lossless_grid { keep_lossless_spans(grid, run_cfg, output, &mut scratch.lossless, true)?; }
             Ok(())
         })
     };
-    fn for_each_gdf_run(core: &FrameHeaderCore, (width, frame_height, y, height, stride): (usize, usize, usize, usize, usize), block_grid: Option<&GdfBlockGrid>, bit_depth: BitDepth, disable_loopfilters_across_tiles: bool, reference: Option<GdfReferenceContext>, bru_modes: Option<&crate::filters::bru::BruModeMap>, error_mode: bool, run_filter: &mut dyn FnMut(&LoopRestorationPlaneBounds, &GdfRunConfig, &mut GdfScratch) -> Result<()>) -> Result<()> => {
-        let Some(mut config) = gdf_config(core, block_grid, bit_depth, reference)? else { return Ok(()); };
-        if error_mode { (config.pix_scale, config.max_sample) = (1 << (12 - i32::from(bit_depth.bits())), i32::from(u8::MAX)); }
+    pub(crate) fn collect_errors['a, T: ReconSample](backend: splot_core::simd::SimdBackend, core: &FrameHeaderCore, geom: (usize, usize, usize, usize, usize), cdef: (&'a [T], usize), errors: &mut [i16], block_grid: Option<&GdfBlockGrid>, bit_depth: BitDepth, disable_loopfilters_across_tiles: bool, reference: Option<GdfReferenceContext>, bru_modes: Option<&crate::filters::bru::BruModeMap>, external_row: &dyn Fn(LoopRestorationSource, usize) -> Option<&'a [T]>) -> Result<()> => {
+        for_each_gdf_run(core, geom, block_grid, bit_depth, disable_loopfilters_across_tiles, reference, bru_modes, &mut |bounds, run_cfg, scratch| {
+            scratch.tile.collect_errors(backend, bounds, run_cfg, cdef, errors, external_row).then_some(()).ok_or_else(gdf_state_error)
+        })
+    };
+    fn for_each_gdf_run(core: &FrameHeaderCore, (width, frame_height, y, height, stride): (usize, usize, usize, usize, usize), block_grid: Option<&GdfBlockGrid>, bit_depth: BitDepth, disable_loopfilters_across_tiles: bool, reference: Option<GdfReferenceContext>, bru_modes: Option<&crate::filters::bru::BruModeMap>, run_filter: &mut dyn FnMut(&LoopRestorationPlaneBounds, &GdfRunConfig, &mut GdfScratch) -> Result<()>) -> Result<()> => {
+        let Some(config) = gdf_config(core, block_grid, bit_depth, reference)? else { return Ok(()); };
         if height < 2 || !height.is_multiple_of(2) || width == 0 { return Err(gdf_state_error()); }
         let end_y = y.checked_add(height).ok_or_else(gdf_state_error)?;
         let (tile_start, tile_end) = core.tile_info.as_ref().map_or(Ok((0, frame_height - 1)), |t| tile_axis_bounds(&t.mi_row_starts, y, frame_height))?;

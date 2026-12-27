@@ -4512,7 +4512,7 @@ module = "crates/splot-encode/src/encoder.rs"
 change_id = "encoder-context-receive-packet"
 owner = "encoder"
 risk = "low"
-notes = "Encoder::receive_packet returns one Annex B temporal unit per output frame: the hidden frames coded since the last packet and one shown or show-existing frame, with the display index, the pts and the frame type of the output frame, a random access flag for a closed-loop key frame, and the FrameStats (bits, PSNR) of each coded frame. The display index identifies the input frame across reordering and reconfiguration. The frame coder is ENC-INTRA-KEYFRAME-DC with ENC-INTER-FRAME-HEADERS. Encoder::start_decision_trace captures a bounded trace of the decisions of selected frames: each coding of a frame with its quantizer, measured bits and buffer room, partition and mode trials with their rate, distortion and outcome, and the committed partition nodes under the identity of decoder block evidence. A capture does not change the packets."
+notes = "Encoder::receive_packet returns one Annex B temporal unit per output frame: the hidden frames coded since the last packet and one shown or show-existing frame, with the display index, the pts and the frame type of the output frame, a random access flag for a closed-loop key frame, and the FrameStats (bits, PSNR, XPSNR) of each coded frame. The display index identifies the input frame across reordering and reconfiguration. The frame coder is ENC-INTRA-KEYFRAME-DC with ENC-INTER-FRAME-HEADERS. Encoder::start_decision_trace captures a bounded trace of the decisions of selected frames: each coding of a frame with its quantizer, measured bits and buffer room, partition and mode trials with their rate, distortion and outcome, and the committed partition nodes under the identity of decoder block evidence. A capture does not change the packets."
 
 [feature.status]
 mapped = "done"
@@ -5037,7 +5037,7 @@ module = "crates/splot-encode/src/encoder.rs"
 change_id = "encoder-m5-frame-waves"
 owner = "encoder"
 risk = "medium"
-notes = "Encoder strategy. With PresetParams::reference_layers below the pyramid depth, the CQP and CRF controllers of the encoder overlap mini-GOPs: gop::next_wave ends a wave after the last base frame, so the frames between two base frames code with the second one (mini-GOP 8 with one reference layer: [8] [4 1 2 3 5 6 7 16] ...). A frame references only the lower layers of its mini-GOP and the mini-GOPs before it, and a base frame only base frames and frames that are stored although they were shown (GopPlanner::with_free_siblings); when another slot holds a frame, the header codes an explicit reference map. The encoder plans mini-GOPs while the lookahead has more frames left than the longest one, and keeps the plan of the frames that wait; the default packet delay is 31 frames at p1 to p9, because tpl_pyramid lets a mini-GOP grow to 16, and 19 frames at p10 (tpl_pyramid off); --low-delay gives 0. FrameCoder::encode_wave runs the frames of a wave as a DAG on the WorkerPool, and each frame starts as soon as the frames that it references are coded (gop::frames_before). CodedState::after puts these frames (references and intra cells) into the state of the frame, so a frame never reads a state that the plan does not give it. With four or more threads the frames code in the background (flight.rs, 2026-12-26): each planned mini-GOP goes on a line at once, the free threads take its frames in the same order as in the DAG, also over the ends of waves, while the encoder reads, analyses and plans the next frames, and receive_packet waits only for the frame whose packet is due, so the packet delay and the bytes stay the same (65 frames of 720p, same number of workers, wall time at p10 and p8: x0.90 to x0.96 and x0.95 at 4 threads, x0.87 and x0.92 at 8, x0.82 and x0.88 at 20). A resize schedule, film grain, BRU, a decision trace and Config::sections do not use it. WorkerPool::urgent gives the jobs of the frames that others wait for the free workers first. Other plans end a wave after each frame that refreshes a slot; a show-existing frame does not end one (it changes only its slot's output flag and the § 7.20 frame counter, which coding a frame does not read). commit stores the frames in coding order. The rate controller gives every frame of a wave its qindex before the wave and takes the coded sizes in coding order after it. Waves come from the GOP plan only, so the stream does not depend on the thread count. Mini-GOP 4 codes waves [4] [2] [1 3]; mini-GOP 8 codes [8] [4] [2] [1 3 6] [5 7]. Paris CIF, 17 frames, preset 6: the non-reference leaf policy is BD-rate -0.31%; 4 and 8 threads encode about 1.2x faster than 1 thread with one tile."
+notes = "Encoder strategy. With PresetParams::reference_layers below the pyramid depth, the CQP and CRF controllers of the encoder overlap mini-GOPs: gop::next_wave ends a wave after the last base frame, so the frames between two base frames code with the second one (mini-GOP 8 with one reference layer: [8] [4 1 2 3 5 6 7 16] ...). A frame references only the lower layers of its mini-GOP and the mini-GOPs before it, and a base frame only base frames and frames that are stored although they were shown (GopPlanner::with_free_siblings); when another slot holds a frame, the header codes an explicit reference map. The encoder plans mini-GOPs while the lookahead has more frames left than the longest one, and keeps the plan of the frames that wait; the default packet delay is 31 frames at p1 to p9, because tpl_pyramid lets a mini-GOP grow to 16, and 19 frames at p10 (tpl_pyramid off); --low-delay gives 0. FrameCoder::encode_wave runs the frames of a wave as a DAG on the WorkerPool, and each frame starts as soon as the frames that it references are coded (gop::frames_before). CodedState::after puts these frames (references and intra cells) into the state of the frame, so a frame never reads a state that the plan does not give it. The frames code in the background (flight.rs): each planned mini-GOP goes on a line at once, the free threads take its frames as soon as their references are coded, also over the ends of waves, while the encoder reads, analyses and plans the next frames, and receive_packet waits only for the frame whose packet is due. One thread codes the same line in order. Streams whose plan needs coded results (bitrate control, film grain, BRU, bridge frames, a resize schedule, layers, open-loop keys, switch frames) and a decision trace code in waves. WorkerPool::urgent gives the jobs of the frames that others wait for the free workers first. Other plans end a wave after each frame that refreshes a slot; a show-existing frame does not end one (it changes only its slot's output flag and the § 7.20 frame counter, which coding a frame does not read). commit stores the frames in coding order. The rate controller gives every frame of a wave its qindex before the wave and takes the coded sizes in coding order after it. Waves come from the GOP plan only, so the stream does not depend on the thread count. Mini-GOP 4 codes waves [4] [2] [1 3]; mini-GOP 8 codes [8] [4] [2] [1 3 6] [5 7]. Paris CIF, 17 frames, preset 6: the non-reference leaf policy is BD-rate -0.31%; 4 and 8 threads encode about 1.2x faster than 1 thread with one tile."
 
 [feature.status]
 mapped = "done"
@@ -5064,11 +5064,11 @@ kind = "encoder-tool"
 spec_sections = ["7.20", "7.21"]
 sources = ["https://av2.aomedia.org/v1.0.0/index.html"]
 crate = "splot-encode"
-module = "crates/splot-encode/src/sections.rs"
+module = "crates/splot-encode/src/flight.rs"
 change_id = "encoder-key-sections"
 owner = "encoder"
 risk = "medium"
-notes = "Encoder strategy. Config::sections codes that many sections, each from one closed-loop key frame to the next, at the same time on the encoder's WorkerPool. The encoder plans all frames in order, with the plan window, quantizers and filtered sources of the waves of ENC-FRAME-WAVES; at the same time the free workers code the sections that are planned, each with a frame coder of its own. The packets come out in order, so the stream is the stream of one section at a time. Only WarpGate (warp = 2, preset 0) crosses a key frame: a section codes from an estimate of it, and codes again from the first wave in which the exact gate decides otherwise. Streams with bitrate control, film grain, layers, a resize schedule, BRU, bridge frames, open-loop keys or switch frames code one section at a time. splot encode selects 4 sections for each thread at preset 0, within 1 GiB of input frames. Preset 0 on 12 threads of an M2 Max with a key frame every 8 frames (2026-12-25, byte-identical): 6.6x faster on 192 frames of 176x144 at CRF 45. The end of the stream limits the gain, where fewer sections than workers are left."
+notes = "Encoder strategy. The sections from one closed-loop key frame to the next code at the same time on the line of ENC-FRAME-WAVES: a key frame needs no other frame. Only WarpGate (warp = 3, preset 0) crosses a key frame: an idle thread codes a frame with an estimate of it, each result is kept with the inputs that it was coded with, and a frame codes again when the exact gate decides otherwise. Where the plans of two mini-GOPs do not overlap, the encoder holds four sections for each thread after the first one, within 1 GiB of input frames, and Encoder::packet_delay counts them. The end of the stream limits the gain, where fewer sections than threads are left."
 
 [feature.status]
 mapped = "done"
@@ -5083,7 +5083,7 @@ avm_diff = "not-applicable"
 perf = "done"
 
 [feature.proof]
-tests = ["crates/splot-encode/tests/sections.rs"]
+tests = ["crates/splot-encode/tests/background_frames.rs"]
 fixtures = []
 diagnostics = []
 
@@ -5130,7 +5130,7 @@ module = "xtask/src/encode_perf.rs"
 change_id = "encoder-m5-perf-harness"
 owner = "encoder"
 risk = "low"
-notes = "cargo xtask encode-perf encodes synthetic clips at fixed presets and prints the executed instructions. With --base REV it also measures the base splot binary on the same host (DynamoRIO, smallest of 3 runs). Each row has the limits of a decode stream in PERF-REGRESSION-GATE: it fails above max(0.10%, 5 x the A/A spread of the base runs) and warns above 0.03%. There is no limit on the total, because preset 0 is almost all of it. An Encode-Perf-Accept: <clip-pN|all> +X% <reason> commit trailer raises that limit. --coverage reports the SIMD share of hot-kernel samples. cargo xtask bd-rate encodes four or more quantizer points with splot and an anchor (avmenc, or another splot binary with --baseline) and prints the luma BD-rate. cargo xtask bd-rate --base REV is the compression gate: short EwoutH clips in CRF, VBR and CBR rows at presets 6 to 10, four points each. A row fails when the mean of its luma or its 6:1:1 BD-rate rises above the limit of the row (0.3% for CRF, 1% with a target bitrate), when one clip rises above three times that limit, or when the mean bitrate error against the targets rises by more than 2 points. Each row has its own limits, because a gain at one preset must not hide a loss at another. A Bd-Rate-Accept: <row|row-error|all> +X% <reason> commit trailer raises the limits of a row. The CI perf and bd-rate jobs measure the PR merge commit against its first parent, and only report on main."
+notes = "cargo xtask encode-perf encodes synthetic clips at fixed presets and prints the executed instructions. With --base REV it also measures the base splot binary on the same host (DynamoRIO, smallest of 3 runs). Each row has the limits of a decode stream in PERF-REGRESSION-GATE: it fails above max(0.10%, 5 x the A/A spread of the base runs) and warns above 0.03%. There is no limit on the total, because preset 0 is almost all of it. An Encode-Perf-Accept: <clip-pN|all> +X% <reason> commit trailer raises that limit. --coverage reports the SIMD share of hot-kernel samples. cargo xtask bd-rate encodes four or more quantizer points with splot and an anchor (avmenc, or another splot binary with --baseline) and prints the luma BD-rate for XPSNR and for PSNR. cargo xtask bd-rate --base REV is the compression gate: short EwoutH clips in CRF, VBR and CBR rows at presets 6 to 10, four points each. The head binary decodes the streams of both sides and measures them with splot xpsnr (ENC-XPSNR), so a base without XPSNR has a score also. A row fails when the mean of its luma or its 6:1:1 XPSNR BD-rate rises above the limit of the row (0.3% for CRF, 1% with a target bitrate), when one clip rises above three times that limit, or when the mean bitrate error against the targets rises by more than 2 points. Each row has its own limits, because a gain at one preset must not hide a loss at another. The PSNR BD-rate is in the table but is not judged. A Bd-Rate-Accept: <row|row-error|all> +X% <reason> commit trailer raises the limits of a row. The CI perf and bd-rate jobs measure the PR merge commit against its first parent, and only report on main."
 
 [feature.status]
 mapped = "done"
@@ -5146,6 +5146,37 @@ perf = "done"
 
 [feature.proof]
 tests = ["xtask/src/encode_perf.rs", "xtask/src/bd_rate.rs"]
+fixtures = []
+diagnostics = []
+
+[[feature]]
+id = "ENC-XPSNR"
+name = "XPSNR of encoded frames"
+category = "encoder"
+kind = "encoder-api"
+spec_sections = []
+sources = []
+crate = "splot-encode"
+module = "crates/splot-encode/src/xpsnr.rs"
+change_id = "encode-xpsnr"
+owner = "encoder"
+risk = "low"
+notes = "XPSNR weighs the squared error of each luma block, and of the chroma blocks below it, by the reciprocal of the activity of the source block: the mean output of a high-pass filter plus twice the mean change between frames (first order below 32 frames per second, second order from there). Encoder::send_frame measures the activity of each frame in display order, so FrameStats has XPSNR and PSNR of each plane whatever the coding order is; --stats prints both and the progress line shows XPSNR-Y. A frame that Config::resize_schedule codes in another size has XPSNR NaN. xpsnr::Evaluator measures a decoded video against its source, and the hidden command splot xpsnr <source.y4m> <decoded.y4m> prints its result. The kernels activity_sums and sse_blocks are generic over the SIMD level and the sample type. Checked on 2026-12-27 against the xpsnr filter of FFmpeg 9.1 with the source as its first input: 19 formats of three clips and seven synthetic videos, 8 and 10 bits, 4:0:0 to 4:4:4, 40x40 to 3840x2160, 24 to 60 frames per second; no frame and no video differs by more than 0.0002 dB (limit 0.001 dB). CI compares the synthetic videos with the recorded numbers and does not run FFmpeg."
+
+[feature.status]
+mapped = "done"
+types = "done"
+parse = "not-applicable"
+validate = "not-applicable"
+write = "not-applicable"
+encode = "not-applicable"
+decode_check = "not-applicable"
+tests = "done"
+avm_diff = "not-applicable"
+perf = "not-applicable"
+
+[feature.proof]
+tests = ["crates/splot-encode/src/xpsnr_tests.rs", "crates/splot-encode/src/kernels/activity.rs", "crates/splot-encode/src/intra_frame_tf_tests.rs"]
 fixtures = []
 diagnostics = []
 
@@ -18752,7 +18783,7 @@ module = "crates/splot-cli/src/commands/encode.rs"
 change_id = "encode-cli-y4m-to-ivf"
 owner = "cli"
 risk = "medium"
-notes = "splot encode reads Y4M (file or stdin), builds Config from the stream header and --qp/--preset/--threads/--keyint, sends frames up to --limit, and writes AV02 IVF, or with --output-format annexb (2026-11-22) the temporal units back to back as raw AV2 Annex B with no container header; --stats prints frame,qp,bits,psnr_y,psnr_u,psnr_v CSV lines. Unsupported input (bit depth other than 8/10, non-4:2:0) fails before the output file is created. Encoding fails with Unsupported until the frame coder is wired."
+notes = "splot encode reads Y4M (file or stdin), builds Config from the stream header and --qp/--preset/--threads/--keyint, sends frames up to --limit, and writes AV02 IVF, or with --output-format annexb (2026-11-22) the temporal units back to back as raw AV2 Annex B with no container header; --stats prints frame,pts,qp,bits,psnr_y,psnr_u,psnr_v,xpsnr_y,xpsnr_u,xpsnr_v CSV lines. Unsupported input (bit depth other than 8/10, non-4:2:0) fails before the output file is created. Encoding fails with Unsupported until the frame coder is wired."
 
 [feature.status]
 mapped = "done"

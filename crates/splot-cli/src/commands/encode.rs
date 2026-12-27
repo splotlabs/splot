@@ -101,9 +101,6 @@ pub(crate) struct EncodeArgs {
     /// Worker-thread policy: `auto` (default), a positive integer, or `0` (alias for auto).
     #[arg(long, default_value_t = ThreadCount::Auto)]
     threads: ThreadCount,
-    /// Code N key-frame sections, each from one key frame to the next, at the same time: the same output in less time on more threads, for the memory of all their frames. Needs constant QP or CRF without film grain, layers, `--bru` or a resize schedule; other streams code in order. The default is 1; at preset 0 without `--low-delay` it is 4 for each thread, within 1 GiB of input frames, and the encoder takes up to 4 times that memory.
-    #[arg(long, value_name = "N")]
-    sections: Option<NonZeroU32>,
     /// `auto`, or tile columns x rows, each a power of two up to 64. More tiles code faster on more threads and cost some compression. `auto` codes one tile; presets 8 to 10 code two tiles from 259200 luma samples per frame and four from 518400, but not for screen content or lossless coding.
     #[arg(long, value_name = "COLSxROWS", value_parser = parse_tiles, default_value = "auto")]
     tiles: TileLayout,
@@ -227,7 +224,7 @@ pub(crate) struct EncodeArgs {
     /// Start a new coded video sequence at input frame FRAME with dimensions WxH; repeat with strictly increasing frame indices > 0. Dimension changes require `--output-format annexb`.
     #[arg(long, value_name = "FRAME:WxH", value_parser = parse_sequence_change)]
     sequence_change: Vec<(u64, u32, u32)>,
-    /// Print `frame,pts,qp,bits,psnr_y,psnr_u,psnr_v` CSV lines to stdout.
+    /// Print `frame,pts,qp,bits,psnr_y,psnr_u,psnr_v,xpsnr_y,xpsnr_u,xpsnr_v` CSV lines to stdout.
     #[arg(long)]
     stats: bool,
     /// Live status line on standard error: `auto` shows it on a terminal unless `--stats` prints there too, `on` always (one line every 10 seconds in a file or pipe), `off` never.
@@ -287,7 +284,8 @@ macro_rules! build_req {
 /// Gives `meter` the numbers of each pass and packet.
 fn event_observer(meter: &Meter, args: &EncodeArgs) -> impl FnMut(EncodeEvent<'_>) {
     let (name, two_pass) = (args.input.display().to_string(), args.two_pass);
-    let (shared, mut coded, mut quantizers, mut noise) = (meter.shared(), 0.0, 0.0, 0.0);
+    let (shared, mut coded, mut quantizers) = (meter.shared(), 0.0, 0.0);
+    let (mut measured, mut noise) = (0.0, 0.0);
     move |event| match event {
         EncodeEvent::Pass {
             analysis,
@@ -322,12 +320,15 @@ fn event_observer(meter: &Meter, args: &EncodeArgs) -> impl FnMut(EncodeEvent<'_
             for frame in &packet.stats {
                 coded += 1.0;
                 quantizers += f64::from(frame.qp);
-                noise += 10f64.powf(-frame.psnr_y / 10.0);
+                if !frame.xpsnr_y.is_nan() {
+                    measured += 1.0;
+                    noise += 10f64.powf(-frame.xpsnr_y / 20.0);
+                }
             }
             let status = &mut shared.lock().status;
             status.frames += 1;
             status.bytes += packet.data.len() as u64;
-            status.quality = Some((quantizers / coded, -10.0 * (noise / coded).log10()));
+            status.quality = Some((quantizers / coded, -20.0 * (noise / measured).log10()));
         }
     }
 }
@@ -337,7 +338,7 @@ pub(crate) fn run(args: &EncodeArgs) -> Result<ExitCode> {
         copy: [
             qp, lossless, crf, max_bitrate, bitrate, buffer, initial_buffer, two_pass, preset,
             low_delay, bru, fast_decode, multi_frame_header, still, decoder_model, embedded_layers,
-            extended_layer, atlas, threads, sections, tile_groups, disable_loopfilters_across_tiles, limit,
+            extended_layer, atlas, threads, tile_groups, disable_loopfilters_across_tiles, limit,
             resize_denominator, bridge_frames, crop, profile, film_grain, denoise_noise_level,
             film_grain_overlap, film_grain_update, cbr_padding, color_primaries,
             transfer_characteristics, matrix_coefficients, sar, timing_info, mastering_display,

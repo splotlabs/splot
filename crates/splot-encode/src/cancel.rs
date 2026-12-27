@@ -20,8 +20,8 @@ use crate::error::{Error, Result};
 #[derive(Debug, Clone, Default)]
 pub struct CancelToken {
     cancelled: Arc<AtomicBool>,
-    /// Set for a [`Self::child`]: whether its parent is cancelled.
-    parent: Option<Arc<AtomicBool>>,
+    /// The token of which this one is a [`Self::child`].
+    parent: Option<Arc<Self>>,
 }
 
 impl CancelToken {
@@ -33,15 +33,15 @@ impl CancelToken {
     /// Whether [`Self::cancel`] was called.
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
-        let set = |flag: &Arc<AtomicBool>| flag.load(Ordering::Relaxed);
-        set(&self.cancelled) || self.parent.as_ref().is_some_and(set)
+        self.cancelled.load(Ordering::Relaxed)
+            || self.parent.as_deref().is_some_and(Self::is_cancelled)
     }
 
     /// A token that this one cancels too, but that does not cancel this one.
     pub(crate) fn child(&self) -> Self {
         Self {
             cancelled: Arc::default(),
-            parent: Some(Arc::clone(&self.cancelled)),
+            parent: Some(Arc::new(self.clone())),
         }
     }
 

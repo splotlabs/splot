@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use anyhow::{Context as _, Result, anyhow, bail};
 
 use crate::perf::{self, Accept, Verdict, accepted_pct, verdict};
-use crate::util::{ensure_dir, read_bytes, run_checked, write_bytes, ws_args};
+use crate::util::{ensure_dir, run_checked, write_bytes, ws_args};
 
 const ACCEPT_KEY: &str = "Bd-Rate-Accept";
 const CRF_LIMIT: f64 = 0.3;
@@ -21,7 +21,8 @@ const TARGET_LIMIT: f64 = 1.0;
 const CLIP_LIMIT_FACTOR: f64 = 3.0;
 const RATE_ERROR_LIMIT: f64 = 2.0;
 
-/// Name, EwoutH sample, and `splot encode` flags.
+/// Name, EwoutH sample, and `splot encode` flags that make the source smaller before
+/// the measured encodes, because the scorer needs a source of the coded size.
 type Clip = (&'static str, &'static str, &'static str);
 const SKY: Clip = ("BlueSky", "BlueSky_360p25_v2_qp110_130f.ivf", "");
 const PEOPLE: Clip = ("FourPeople", "FourPeople_480x270_60_qp110_130f.ivf", "");
@@ -140,7 +141,6 @@ pub(crate) fn run_bd_rate(root: &Path, options: &BdRateOptions) -> Result<()> {
         )?;
         p
     };
-    let source = y4m_luma(&read_bytes(&clip)?, options.frames)?;
     let splot = crate::conformance::build_splot_binary(root, &["--release"])?;
     let avmenc = std::env::var_os("AVMENC").map(PathBuf::from);
     let (anchor_is_splot, anchor_bin) = match (&options.baseline, &avmenc) {
@@ -151,7 +151,7 @@ pub(crate) fn run_bd_rate(root: &Path, options: &BdRateOptions) -> Result<()> {
     if !anchor_is_splot && !options.encoder_args.is_empty() {
         bail!("--encoder-arg needs a --baseline splot anchor");
     }
-    let mut curves = Vec::new();
+    let (mut curves, mut counts) = (Vec::new(), None);
     for (name, is_splot, binary) in [
         ("splot", true, splot.as_path()),
         ("anchor", anchor_is_splot, anchor_bin),
@@ -167,33 +167,43 @@ pub(crate) fn run_bd_rate(root: &Path, options: &BdRateOptions) -> Result<()> {
             )
             .with_context(|| format!("{name} qp {qp} failed"))?;
             let bytes = std::fs::metadata(&ivf)?.len();
-            let decoded = run_checked(
-                &splot,
-                None,
-                &[],
-                ws_args("decode -o -", &[ivf.as_os_str()]),
-            )
-            .with_context(|| format!("decode of {} failed", ivf.display()))?;
-            let psnr = luma_psnr(&source, &y4m_luma(&decoded.stdout, options.frames)?)?;
-            let kbits = bytes as f64 * 8.0 / 1000.0 / source.3.len() as f64;
-            println!("{name:<6} qp {qp:>3}: {kbits:>9.2} kbit/frame  Y-PSNR {psnr:>6.2}");
-            points.push((kbits, psnr));
+            let (frames, quality) = score(&splot, &clip, &ivf)?;
+            let [xpsnr, _, psnr, _] = quality;
+            let kbits = bytes as f64 * 8.0 / 1000.0 / frames as f64;
+            println!(
+                "{name:<6} qp {qp:>3}: {kbits:>9.2} kbit/frame  XPSNR-Y {xpsnr:>6.2}  PSNR-Y {psnr:>6.2}"
+            );
+            if *counts.get_or_insert(frames) != frames {
+                bail!(
+                    "{} has {frames} frames, another stream has more or fewer",
+                    ivf.display()
+                );
+            }
+            points.push((kbits, quality));
         }
         curves.push(points);
     }
-    let rate = bd_rate(&curves[1], &curves[0])
-        .context("Use four distinct PSNR values on each curve and a common PSNR interval.")?;
-    println!("BD-rate splot vs anchor (luma): {rate:+.2}%");
+    let rate = |quality| plane_bd_rate(&curves[1], &curves[0], quality);
+    println!(
+        "BD-rate splot vs anchor (luma): {:+.2}% XPSNR, {:+.2}% PSNR",
+        rate(0)
+            .context("Use four distinct XPSNR values on each curve and a common XPSNR interval.")?,
+        rate(2).unwrap_or(f64::NAN)
+    );
     Ok(())
 }
 
-/// Bitrate in kb/s, then PSNR-Y and 6:1:1 PSNR in dB.
-type Point = (f64, [f64; 2]);
+/// XPSNR-Y, XPSNR 6:1:1, PSNR-Y and PSNR 6:1:1 in dB.
+type Quality = [f64; 4];
+/// Bitrate in kb/s, and the quality.
+type Point = (f64, Quality);
 /// Base and head points of each clip of one row.
 type Curves = Vec<[Vec<Point>; 2]>;
 
-/// Fails when head has a worse BD-rate or target accuracy than `rev`. The encoder is
-/// deterministic, so each point runs once and equal streams give exactly 0.
+/// Fails when head has a worse XPSNR BD-rate or target accuracy than `rev`. The head binary
+/// scores the streams of both sides. The encoder is deterministic, so each point runs once
+/// and equal streams give exactly 0. The files have a directory for each process, because
+/// two runs in one checkout must not score the streams of each other.
 fn run_gate(root: &Path, rev: &str, options: &BdRateOptions) -> Result<()> {
     let head = options.head_bin.clone().map_or_else(
         || crate::conformance::build_splot_binary(root, &["--release"]),
@@ -208,27 +218,37 @@ fn run_gate(root: &Path, rev: &str, options: &BdRateOptions) -> Result<()> {
     let jobs = options
         .jobs
         .map_or_else(std::thread::available_parallelism, Ok)?;
-    let work = root.join("target/bd-rate/gate");
+    let work = root.join(format!("target/bd-rate/gate-{}", std::process::id()));
     ensure_dir(&work)?;
 
     let streams = root.join("target/perf-streams");
     perf::fetch_streams(root, &streams, CLIPS.map(|(_, sample, _)| sample))?;
     let source = |sample: &str| work.join(sample).with_extension("y4m");
-    parallel(jobs, &CLIPS, |(_, sample, _)| {
-        let flags = format!("decode --output-format y4m --limit {SOURCE_FRAMES} -o");
-        let paths = [source(sample), streams.join(sample)];
-        let args = ws_args(&flags, &[paths[0].as_os_str(), paths[1].as_os_str()]);
-        run_checked(&base.bin, None, &[], args)
+    parallel(jobs, &CLIPS, |(_, sample, resize)| {
+        let y4m = source(sample);
+        let run = |flags: &str, output: &Path, input: &Path| {
+            let args = ws_args(flags, &[output.as_os_str(), input.as_os_str()]);
+            run_checked(&base.bin, None, &[], args)
+        };
+        let decode = format!("decode --output-format y4m --limit {SOURCE_FRAMES} -o");
+        run(&decode, &y4m, &streams.join(sample))?;
+        if !resize.is_empty() {
+            let resized = y4m.with_extension("ivf");
+            let encode = format!("encode --qp 1 --preset 10 --progress off {resize} -o");
+            run(&encode, &resized, &y4m)?;
+            run(&decode, &y4m, &resized)?;
+        }
+        Ok(())
     })?;
 
     let mut encodes = Vec::new();
     for (row, flags, points, clips) in &ROWS {
-        for &((clip, sample, clip_flags), frames) in *clips {
+        for &((clip, sample, _), frames) in *clips {
             for (side, bin) in [("base", &base.bin), ("head", &head)] {
                 encodes.extend(points.map(|point| {
                     let output = work.join(format!("{side}-{row}-{clip}-{point}.ivf"));
                     let flags = format!(
-                        "encode --threads 1 --stats --progress off --limit {frames} {clip_flags} {flags} {point} -o"
+                        "encode --threads 1 --stats --progress off --limit {frames} {flags} {point} -o"
                     );
                     (bin, flags, output, source(sample), frames)
                 }));
@@ -238,9 +258,15 @@ fn run_gate(root: &Path, rev: &str, options: &BdRateOptions) -> Result<()> {
     let points = parallel(jobs, &encodes, |(bin, flags, output, source, frames)| {
         let args = ws_args(flags, &[output.as_os_str(), source.as_os_str()]);
         let stats = run_checked(bin, None, &[], args)?.stdout;
-        parse_stats(&String::from_utf8(stats)?, y4m_frame_rate(source)?, *frames)
-            .with_context(|| format!("--stats of {}", output.display()))
+        let kbps = parse_bitrate(&String::from_utf8(stats)?, y4m_frame_rate(source)?, *frames)
+            .with_context(|| format!("--stats of {}", output.display()))?;
+        let (count, quality) = score(&head, source, output)?;
+        if count != *frames {
+            bail!("{} has {count} frames, not {frames}", output.display());
+        }
+        Ok((kbps, quality))
     })?;
+    std::fs::remove_dir_all(&work)?;
     let mut points = points.chunks(CRF.len()).map(<[Point]>::to_vec);
     let mut next = || points.next().context("an encode is missing");
     let curves: Vec<Curves> = ROWS
@@ -250,13 +276,13 @@ fn run_gate(root: &Path, rev: &str, options: &BdRateOptions) -> Result<()> {
 
     let lines = judge(&curves, &base.accepts)?;
     let mut summary = format!(
-        "### BD-rate: head vs base `{}`\n\n| Row | Clip | Result | Limit | Verdict |\n|---|---|---|---:|---|\n",
+        "### XPSNR BD-rate: head vs base `{}`\n\n| Row | Clip | Result | Limit | Verdict | PSNR BD-rate, not judged |\n|---|---|---|---:|---|---|\n",
         &base.sha[..base.sha.len().min(12)]
     );
-    for (row, clip, result, limit, verdict) in &lines {
+    for (row, clip, result, limit, verdict, psnr) in &lines {
         let _ = writeln!(
             summary,
-            "| {row} | {clip} | {result} | {limit:.2}% | {verdict:?} |"
+            "| {row} | {clip} | {result} | {limit:.2}% | {verdict:?} | {psnr} |"
         );
         if *verdict == Verdict::Fail {
             println!("::error::bd-rate {row} {clip}: {result}, limit {limit:.2}%");
@@ -265,15 +291,19 @@ fn run_gate(root: &Path, rev: &str, options: &BdRateOptions) -> Result<()> {
     for (row, pct, reason) in &base.accepts {
         let _ = writeln!(summary, "\n{ACCEPT_KEY}: {row} +{pct}% {reason}");
     }
-    summary.push_str("\n<details><summary>Bitrate and PSNR of each point</summary>\n\n| Row | Clip | Point | kb/s | PSNR-Y | PSNR 6:1:1 |\n|---|---|---:|---:|---:|---:|\n");
+    summary.push_str("\n<details><summary>Bitrate and quality of each point</summary>\n\n| Row | Clip | Point | kb/s | XPSNR-Y | XPSNR 6:1:1 | PSNR-Y | PSNR 6:1:1 |\n|---|---|---:|---:|---:|---:|---:|---:|\n");
     for ((row, _, points, clips), curves) in ROWS.iter().zip(&curves) {
         for (((clip, ..), _), [base, head]) in clips.iter().zip(curves) {
             for (point, (b, h)) in points.iter().zip(base.iter().zip(head)) {
-                let _ = writeln!(
+                let _ = write!(
                     summary,
-                    "| {row} | {clip} | {point} | {:.1} → {:.1} | {:.2} → {:.2} | {:.2} → {:.2} |",
-                    b.0, h.0, b.1[0], h.1[0], b.1[1], h.1[1]
+                    "| {row} | {clip} | {point} | {:.1} → {:.1} |",
+                    b.0, h.0
                 );
+                for (b, h) in b.1.iter().zip(h.1) {
+                    let _ = write!(summary, " {b:.2} → {h:.2} |");
+                }
+                summary.push('\n');
             }
         }
     }
@@ -326,64 +356,79 @@ fn y4m_frame_rate(path: &Path) -> Result<f64> {
     Ok(num.parse::<f64>()? / den.parse::<f64>()?)
 }
 
-/// Reads the `--stats` CSV. The PSNR of a clip comes from its mean squared error.
-fn parse_stats(csv: &str, frame_rate: f64, frames: usize) -> Result<Point> {
-    let (mut bits, mut noise, mut count) = (0.0, [0.0; 3], 0);
-    for line in csv.lines().skip(1) {
-        let fields: Vec<&str> = line.split(',').collect();
-        let [_, _, _, frame_bits, planes @ ..] = fields.as_slice() else {
-            bail!("unexpected line {line}");
-        };
-        if planes.len() != noise.len() {
-            bail!("unexpected line {line}");
-        }
-        bits += frame_bits.parse::<f64>()?;
-        for (sum, psnr) in noise.iter_mut().zip(planes) {
-            *sum += 10f64.powf(-psnr.parse::<f64>()? / 10.0);
-        }
-        count += 1;
+/// Reads the bitrate in kb/s from the `--stats` CSV.
+fn parse_bitrate(csv: &str, frame_rate: f64, frames: usize) -> Result<f64> {
+    let bits = csv.lines().skip(1).map(|line| {
+        let bits = line.split(',').nth(3).context("a line has no bits")?;
+        Ok(bits.parse::<f64>()?)
+    });
+    let bits: Vec<f64> = bits.collect::<Result<_>>()?;
+    if bits.len() != frames {
+        bail!("{} frames, expected {frames}", bits.len());
     }
-    if count != frames {
-        bail!("{count} frames, expected {frames}");
-    }
-    let [y, u, v] = noise.map(|sum| -10.0 * (sum / frames as f64).log10());
-    let kbps = bits * frame_rate / frames as f64 / 1000.0;
-    Ok((kbps, [y, (6.0 * y + u + v) / 8.0]))
+    Ok(bits.iter().sum::<f64>() * frame_rate / frames as f64 / 1000.0)
 }
 
-/// Row, clip, result, limit, and verdict.
-type Line = (String, &'static str, String, f64, Verdict);
+/// Decodes `stream` and compares it with the Y4M file `source`. Returns the number of
+/// frames and the quality.
+fn score(splot: &Path, source: &Path, stream: &Path) -> Result<(usize, Quality)> {
+    let decoded = stream.with_extension("y4m");
+    let paths = [decoded.as_os_str(), stream.as_os_str()];
+    let decode = ws_args("decode --threads 1 --output-format y4m -o", &paths);
+    run_checked(splot, None, &[], decode)?;
+    let compare = ws_args("xpsnr", &[source.as_os_str(), decoded.as_os_str()]);
+    let csv = run_checked(splot, None, &[], compare)?.stdout;
+    std::fs::remove_file(&decoded)?;
+    parse_score(&String::from_utf8(csv)?)
+        .with_context(|| format!("unexpected score of {}", stream.display()))
+}
+
+/// Reads the CSV of `splot xpsnr`.
+fn parse_score(csv: &str) -> Option<(usize, Quality)> {
+    let (count, planes) = csv.lines().nth(1)?.split_once(',')?;
+    let planes: Vec<f64> = planes.split(',').map_while(|p| p.parse().ok()).collect();
+    let yuv = |y: f64, u: f64, v: f64| (6.0 * y + u + v) / 8.0;
+    let [xy, xu, xv, y, u, v] = planes.try_into().ok()?;
+    Some((count.parse().ok()?, [xy, yuv(xy, xu, xv), y, yuv(y, u, v)]))
+}
+
+/// Row, clip, result, limit, verdict, and the PSNR BD-rate.
+type Line = (String, &'static str, String, f64, Verdict, String);
 
 fn error_row(row: &str) -> String {
     format!("{row}-error")
 }
 
-/// Judges the clips and the mean of each row, and the bitrate error of the rows with a target.
+/// Judges the XPSNR of the clips and the mean of each row, and the bitrate error of the rows with a target.
 fn judge(curves: &[Curves], accepts: &[Accept]) -> Result<Vec<Line>> {
     let mut lines = Vec::new();
     for ((row, _, points, clips), curves) in ROWS.iter().zip(curves) {
         let has_target = *points == KBPS;
         let limit = if has_target { TARGET_LIMIT } else { CRF_LIMIT };
-        let mut push = |row: String, clip: &'static str, result, delta, limit: f64| {
+        let mut push = |row: String, clip: &'static str, result, delta, limit: f64, psnr| {
             let effective = limit.max(accepted_pct(accepts, &row));
             let verdict = verdict(delta, limit, effective);
-            lines.push((row, clip, result, effective, verdict));
+            lines.push((row, clip, result, effective, verdict, psnr));
         };
-        let mut push_rates = |clip: &'static str, [y, yuv]: [f64; 2], limit| {
-            let result = format!("{y:+.3}% Y, {yuv:+.3}% 6:1:1");
-            push((*row).to_owned(), clip, result, y.max(yuv), limit);
+        let mut push_rates = |clip: &'static str, rates: Quality, limit| {
+            let [y, yuv, psnr_y, psnr_yuv] = rates;
+            let [result, psnr] = [(y, yuv), (psnr_y, psnr_yuv)]
+                .map(|(y, yuv)| format!("{y:+.3}% Y, {yuv:+.3}% 6:1:1"));
+            push((*row).to_owned(), clip, result, y.max(yuv), limit, psnr);
         };
-        let mut mean = [0.0; 2];
+        let mut mean = [0.0; 4];
         for (((clip, ..), _), [base, head]) in clips.iter().zip(curves) {
-            let mut rates = [0.0; 2];
-            for (plane, rate) in rates.iter_mut().enumerate() {
-                let curve = |points: &[Point]| -> Vec<(f64, f64)> {
-                    points.iter().map(|p| (p.0, p.1[plane])).collect()
+            let mut rates = [0.0; 4];
+            for (quality, rate) in rates.iter_mut().enumerate() {
+                let measured = plane_bd_rate(base, head, quality);
+                *rate = if quality < 2 {
+                    measured.with_context(|| {
+                        format!("{row} {clip}: the curves need four finite, distinct XPSNR values and a common range")
+                    })?
+                } else {
+                    measured.unwrap_or(f64::NAN)
                 };
-                *rate = bd_rate(&curve(base), &curve(head)).with_context(|| {
-                    format!("{row} {clip}: the curves need four finite, distinct PSNR values and a common range")
-                })?;
-                mean[plane] += *rate / clips.len() as f64;
+                mean[quality] += *rate / clips.len() as f64;
             }
             if clips.len() > 1 {
                 push_rates(clip, rates, limit * CLIP_LIMIT_FACTOR);
@@ -409,6 +454,7 @@ fn judge(curves: &[Curves], accepts: &[Accept]) -> Result<Vec<Line>> {
                 result,
                 head - base,
                 RATE_ERROR_LIMIT,
+                String::new(),
             );
         }
     }
@@ -463,91 +509,11 @@ fn encode_args(
     }
 }
 
-type Luma = (usize, usize, u16, Vec<Vec<u16>>);
-
-fn y4m_luma(data: &[u8], limit: usize) -> Result<Luma> {
-    let header_end = data
-        .iter()
-        .position(|&b| b == b'\n')
-        .context("Y4M header has no newline")?;
-    let header = std::str::from_utf8(&data[..header_end]).context("Y4M header is not UTF-8")?;
-    let field = |tag: &str| header.split_whitespace().find_map(|f| f.strip_prefix(tag));
-    let (width, height): (usize, usize) = (
-        field("W").context("Y4M W")?.parse()?,
-        field("H").context("Y4M H")?.parse()?,
-    );
-    let colour = field("C")
-        .or_else(|| field("XYSCSS="))
-        .map(str::to_ascii_lowercase);
-    let bytes: usize = match colour.as_deref() {
-        None | Some("420" | "420jpeg" | "420mpeg2" | "420paldv") => 1,
-        Some("420p10") => 2,
-        Some(c) => bail!("bd-rate measures 8-bit and 10-bit 4:2:0 clips only, not {c}"),
-    };
-    let too_large = || anyhow::anyhow!("Y4M frame size {width}x{height} overflows");
-    let luma_bytes = width
-        .checked_mul(height)
-        .and_then(|s| s.checked_mul(bytes))
-        .ok_or_else(too_large)?;
-    let frame = width
-        .div_ceil(2)
-        .checked_mul(height.div_ceil(2))
-        .and_then(|c| c.checked_mul(2 * bytes))
-        .and_then(|c| c.checked_add(luma_bytes))
-        .ok_or_else(too_large)?;
-    let (mut pos, mut planes) = (header_end + 1, Vec::new());
-    while planes.len() < limit && pos < data.len() {
-        pos += data[pos..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .context("Y4M frame header has no newline")?
-            + 1;
-        let luma = pos
-            .checked_add(luma_bytes)
-            .and_then(|end| data.get(pos..end))
-            .context("Y4M frame is truncated")?;
-        planes.push(if bytes == 1 {
-            luma.iter().map(|&b| u16::from(b)).collect()
-        } else {
-            luma.chunks_exact(2)
-                .map(|p| u16::from_le_bytes([p[0], p[1]]))
-                .collect()
-        });
-        pos = pos.saturating_add(frame);
-    }
-    if planes.is_empty() {
-        bail!("Y4M clip has no frames");
-    }
-    Ok((width, height, if bytes == 1 { 255 } else { 1023 }, planes))
-}
-
-fn luma_psnr(source: &Luma, decoded: &Luma) -> Result<f64> {
-    if (decoded.0, decoded.1, decoded.2) != (source.0, source.1, source.2) {
-        bail!("decoded stream size/bit-depth mismatch");
-    }
-    if decoded.3.len() < source.3.len() {
-        bail!("decoded stream has fewer frames than source");
-    }
-    let peak = f64::from(source.2).powi(2);
-    let sum: f64 = source
-        .3
-        .iter()
-        .zip(&decoded.3)
-        .map(|(src, out)| {
-            let sse: u64 = src
-                .iter()
-                .zip(out)
-                .map(|(&a, &b)| u64::from(a.abs_diff(b)).pow(2))
-                .sum();
-            let mse = sse as f64 / (source.0 * source.1) as f64;
-            if mse == 0.0 {
-                100.0
-            } else {
-                10.0 * (peak / mse).log10()
-            }
-        })
-        .sum();
-    Ok(sum / source.3.len() as f64)
+/// BD-rate for one of the values of [`Quality`].
+fn plane_bd_rate(anchor: &[Point], test: &[Point], quality: usize) -> Option<f64> {
+    let curve =
+        |points: &[Point]| -> Vec<_> { points.iter().map(|p| (p.0, p.1[quality])).collect() };
+    bd_rate(&curve(anchor), &curve(test))
 }
 
 fn bd_rate(anchor: &[(f64, f64)], test: &[(f64, f64)]) -> Option<f64> {
@@ -605,81 +571,49 @@ fn cubic_fit(points: &[(f64, f64)], center: f64, scale: f64) -> Option<[f64; 4]>
 #[cfg(test)]
 mod tests {
     use super::{
-        CRF, Curves, Point, ROWS, Verdict, bd_rate, judge, luma_psnr, parse_stats, run_directory,
-        y4m_luma,
+        CRF, Curves, Point, ROWS, Verdict, bd_rate, judge, parse_bitrate, parse_score,
+        run_directory,
     };
 
-    fn y4m(colour: &str, (w, h): (usize, usize), frames: usize, bytes: usize) -> Vec<u8> {
-        let mut data = format!("YUV4MPEG2 W{w} H{h} F25:1 C{colour}\n").into_bytes();
-        let chroma = 2 * w.div_ceil(2) * h.div_ceil(2);
-        for f in 0..frames {
-            data.extend_from_slice(b"FRAME\n");
-            for s in (0..w * h)
-                .map(|k| (f * 100 + k) as u16)
-                .chain(core::iter::repeat_n(7, chroma))
-            {
-                data.extend_from_slice(&s.to_le_bytes()[..bytes]);
-            }
-        }
-        data
-    }
-
     #[test]
-    fn run_dir_y4m_psnr() {
+    fn each_run_has_its_own_directory() {
         let parent = std::env::temp_dir().join(format!("splot-bd-rate-{}", std::process::id()));
         let first = run_directory(&parent).unwrap();
         let second = run_directory(&parent).unwrap();
         assert!(first != second && first.is_dir() && second.is_dir());
         std::fs::remove_dir_all(&parent).unwrap();
-        let clip = y4m("420p10", (3, 3), 2, 2);
-        let source = y4m_luma(&clip, 8).unwrap();
-        let planes = vec![(0..9).collect::<Vec<u16>>(), (100..109).collect()];
-        assert_eq!(source, (3, 3, 1023, planes));
-        let mut decoded = source.clone();
-        decoded.3.iter_mut().for_each(|p| p[4] += 10);
-        let expected = 10.0 * (1023.0_f64.powi(2) * 9.0 / 100.0).log10();
-        assert!((luma_psnr(&source, &decoded).unwrap() - expected).abs() < 1e-9);
-        for (c, b) in [("420p12", 2), ("422", 1), ("420p9", 2)] {
-            assert!(y4m_luma(&y4m(c, (3, 3), 1, b), 8).is_err());
-        }
-        let mut cut = y4m("420p10", (3, 3), 1, 2);
-        cut.truncate(cut.iter().rposition(|&b| b == b'\n').unwrap() + 2);
-        assert!(y4m_luma(&cut, 8).is_err());
-        let ext = String::from_utf8(clip)
-            .unwrap()
-            .replacen(" C420p10", " XYSCSS=420P10", 1);
-        assert_eq!(y4m_luma(ext.as_bytes(), 8).unwrap().3, source.3);
-        let paldv = y4m_luma(&y4m("420paldv", (3, 3), 2, 1), 8).unwrap();
-        assert_eq!(paldv, (3, 3, 255, source.3));
     }
 
     #[test]
-    fn stats_give_the_bitrate_and_the_psnr_of_the_mean_error() {
-        let header = "frame,pts,qp,bits,psnr_y,psnr_u,psnr_v\n";
-        let csv = format!("{header}0,0,9,3000,20.0,30.0,40.0\n1,1,9,1000,inf,30.0,40.0\n");
-        let (kbps, [y, yuv]) = parse_stats(&csv, 25.0, 2).unwrap();
-        assert!((kbps - 50.0).abs() < 1e-9);
-        let expected = 20.0 + 10.0 * 2f64.log10();
-        assert!((y - expected).abs() < 1e-9);
-        assert!((yuv - (6.0 * expected + 70.0) / 8.0).abs() < 1e-9);
-        for (csv, frames) in [
-            (csv.as_str(), 3),
-            ("h\n0,0,9,3000,20.0", 1),
-            ("h\n0,0,9,x,1,1,1", 1),
+    fn stats_give_the_bitrate_and_the_score_gives_the_quality() {
+        let csv = "frame,pts,qp,bits,psnr_y\n0,0,9,3000,20.0\n1,1,9,1000,inf\n";
+        assert!((parse_bitrate(csv, 25.0, 2).unwrap() - 50.0).abs() < 1e-9);
+        for (csv, frames) in [(csv, 3), ("h\n0,0,9", 1), ("h\n0,0,9,x,1", 1)] {
+            assert!(parse_bitrate(csv, 25.0, frames).is_err(), "{csv}");
+        }
+        let score = parse_score("h\n17,30.0,40.0,42.0,20.0,28.0,inf\n").unwrap();
+        assert_eq!(score, (17, [30.0, 32.75, 20.0, f64::INFINITY]));
+        for csv in [
+            "",
+            "h\n",
+            "h\n17,1,2,3,4,5",
+            "h\n17,1,2,3,4,5,x",
+            "h\nx,1,2,3,4,5,6",
         ] {
-            assert!(parse_stats(csv, 25.0, frames).is_err(), "{csv}");
+            assert_eq!(parse_score(csv), None, "{csv}");
         }
     }
 
     #[test]
-    fn a_loss_fails_in_its_own_row_and_a_trailer_accepts_it() {
+    fn an_xpsnr_loss_fails_in_its_own_row_and_a_trailer_accepts_it() {
         type Head = fn(&str, &str) -> (f64, f64);
         let run = |head: Head, accept: &str| {
             let curve = |points: &[u32; 4], (rate, chroma): (f64, f64)| -> Vec<Point> {
                 let point = |&p: &u32| {
                     let kbps = f64::from(if *points == CRF { 2000 / p } else { p });
-                    let psnr = 10.0 * kbps.log10();
-                    (kbps * rate, [psnr, psnr + chroma])
+                    let xpsnr = 10.0 * kbps.log10();
+                    let psnr = if rate < 1.0 { xpsnr - 1.0 } else { xpsnr };
+                    (kbps * rate, [xpsnr, xpsnr + chroma, psnr, 30.0])
                 };
                 points.iter().map(point).collect()
             };

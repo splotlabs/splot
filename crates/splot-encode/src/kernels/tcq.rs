@@ -114,8 +114,13 @@ pub(crate) fn step_scalar(prev: &[i64; TCQ_STATES], b: &Branches, lambda: u32) -
 
 /// [`step`] between arrays.
 #[cfg(test)]
-pub(crate) fn step_simd(prev: &[i64; TCQ_STATES], b: &Branches, lambda: u32) -> Survivors {
-    super::encode_simd!(simd => {
+pub(crate) fn step_simd(
+    backend: Option<SimdBackend>,
+    prev: &[i64; TCQ_STATES],
+    b: &Branches,
+    lambda: u32,
+) -> Survivors {
+    super::encode_simd!(backend, simd => {
         let rate = b.rate.map(|rate| u32x8::load_array(simd, rate));
         let (cost, picks) = step(simd, i64x8::load_array_ref(simd, prev), &b.levels, rate, lambda);
         (*cost, core::array::from_fn(|t| picks[t]))

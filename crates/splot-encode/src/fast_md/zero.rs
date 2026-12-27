@@ -5,12 +5,13 @@
 
 use splot_recon::{ac_quantizer, dc_quantizer};
 
-use crate::encoder_syntax::{IntraTileSyntax, TransformBlock, tx_log2};
+use crate::encoder_syntax::{IntraTileSyntax, TransformBlock, coefficient_scan, tx_log2};
 use crate::intra_frame::{SourceResidualCoder, plane_id};
 use crate::kernels::{Quantizer, limited_energy};
 use crate::preset::{PresetContext, PresetParams};
 use crate::rd::Lambda;
 use crate::tile_writer::TileWriterError;
+use crate::tile_writer::coeffs::known_eob;
 
 /// The quantization state of the fast path (`fast_md >= 2`).
 #[derive(Clone, Default)]
@@ -121,60 +122,33 @@ impl FastZeroCache {
         let shift = dq_denom.trailing_zeros();
         let dc_step = i64::from(((dc_quant + 4) >> 3) >> shift);
         let ac_step = i64::from(((ac_quant + 4) >> 3) >> shift);
-        let (w, h) = (
-            tx_log2(tx.tx_size).map_or(0, |(lw, _)| 1usize << lw.min(5)),
-            tx_log2(tx.tx_size).map_or(0, |(_, lh)| 1usize << lh.min(5)),
-        );
-        let Ok(scan) = crate::encoder_syntax::type_scan(w, h, tx.tx_type) else {
+        let Ok(scan) = coefficient_scan(tx) else {
             return;
         };
-        let mut eob = 0usize;
-        if levels.first().copied().unwrap_or(0) != 0 && levels[1..].iter().all(|&l| l == 0) {
-            eob = 1;
-        } else {
-            for (c, &pos_u16) in scan.iter().enumerate().rev() {
-                if levels[usize::from(pos_u16)] != 0 {
-                    eob = c + 1;
-                    break;
-                }
-            }
-        }
-        if eob == 0 {
-            levels.clear();
-            self.last_eob = Some(0);
+        let Ok(eob) = known_eob(syntax.samples.backend(), tx, levels, self.last_eob) else {
             return;
-        }
+        };
         let tail_mult = if self.non_ref { 14 } else { 8 };
-        let tail_floor = 1;
+        let eff_rate_q16 = lambda_q16.saturating_mul(tail_mult);
         let dq_sq = u64::from(dq_denom).saturating_mul(u64::from(dq_denom));
-        let mut c = eob;
-        let mut new_eob = eob;
-        while c > 1 && c > tail_floor {
-            c -= 1;
+        let mut new_eob = usize::from(levels[0] != 0);
+        for c in (1..eob).rev() {
             let pos = usize::from(scan[c]);
-            let l = levels[pos];
-            if l == 0 {
+            let level = levels[pos];
+            if level == 0 {
                 continue;
             }
-            if l.abs() > 1 {
-                new_eob = c + 1;
-                break;
+            if level.abs() == 1 {
+                let abs_c = i64::from(coeffs[pos]).abs();
+                let gain = ac_step * (2 * abs_c - ac_step);
+                let gain_q16 = (gain.max(0) as u64).saturating_mul(dq_sq) << 10;
+                if gain_q16 <= eff_rate_q16 {
+                    levels[pos] = 0;
+                    continue;
+                }
             }
-            let step = ac_step;
-            let abs_c = i64::from(coeffs[pos]).abs();
-            let gain_q0 = step * (2 * abs_c - step);
-            let gain_q16 = (gain_q0.max(0) as u64).saturating_mul(dq_sq) << 10;
-            let eff_rate_q16 = lambda_q16.saturating_mul(tail_mult);
-            if gain_q16 <= eff_rate_q16 {
-                levels[pos] = 0;
-                new_eob = c;
-            } else {
-                new_eob = c + 1;
-                break;
-            }
-        }
-        while new_eob > 0 && levels[usize::from(scan[new_eob - 1])] == 0 {
-            new_eob -= 1;
+            new_eob = c + 1;
+            break;
         }
         self.last_eob = Some(new_eob);
         if new_eob > 32 {

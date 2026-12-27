@@ -13,14 +13,11 @@ use super::{
 };
 use splot_decode::codec_shared::CodecSample;
 use splot_decode::codec_shared::filters::gdf::{GdfBlockGrid, GdfReferenceContext, gdf_stripe_row};
+use splot_decode::codec_shared::filters::wienerns_lr::tx_records::gdf::GdfState;
 use splot_decode::codec_shared::tile_payload::cdf::TileCdfSelector;
 use splot_decode::codec_shared::tile_payload::tile_frontier::minimal_partition_frame_facts;
 use splot_parallel::WorkerPool;
 use splot_recon::{DecodedFrame, LoopRestorationSource};
-
-/// The sample GDF adds its errors to: every `i8` error on it fits either sample type.
-const GDF_ERROR_BASE: u8 = 1 << 7;
-use splot_decode::codec_shared::filters::wienerns_lr::tx_records::gdf::GdfState;
 
 impl IntraTileSyntax {
     /// The `use_gdf` CDF row (§ 5.20.10.3).
@@ -236,22 +233,20 @@ pub fn gdf_errors<T: CodecSample>(
     let backend = recorder
         .map_or_else(crate::simd_backend, |filter| filter.backend)
         .ok_or(EncoderSyntaxError::Unsupported("SIMD backend"))?;
-    let base = T::try_from_u16(GDF_ERROR_BASE.into()).map_err(rule("GDF"))?;
     let filter = |(start, errors): (usize, &mut [i16])| {
         let stripe_h = errors.len() / width;
-        let mut output = vec![base; errors.len()];
         let sep_start = start
             .checked_mul(cdef_stride)
             .ok_or_else(|| EncoderSyntaxError::Unsupported("GDF stripe"))?;
         let sep = cdef_y
             .get(sep_start..)
             .ok_or_else(|| EncoderSyntaxError::Unsupported("GDF stripe"))?;
-        T::add_gdf_errors(
+        T::collect_gdf_errors(
             backend,
             core,
             (width, height, start, stripe_h, width),
             (sep, cdef_stride),
-            &mut output,
+            errors,
             grid.as_ref(),
             cdef.bit_depth(),
             disable_across_tiles,
@@ -267,9 +262,6 @@ pub fn gdf_errors<T: CodecSample>(
             },
         )
         .map_err(rule("GDF"))?;
-        for (error, &sample) in errors.iter_mut().zip(&output) {
-            *error = sample.to_u16() as i16 - i16::from(GDF_ERROR_BASE);
-        }
         Ok::<(), EncoderSyntaxError>(())
     };
     match workers {
