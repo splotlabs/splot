@@ -445,6 +445,7 @@ impl Encoder {
             coder,
             (false, tpl_pyramid),
             &handles.0,
+            crate::simd_backend(),
         )?;
         let rate_control = (rate_control, false);
         Ok(Self::with_rows(
@@ -1817,6 +1818,7 @@ impl RowSetup {
         coder: Box<dyn FrameCoder + Send>,
         (custom_rate_control, tpl_pyramid): (bool, bool),
         cancel: &CancelToken,
+        backend: Option<splot_core::simd::SimdBackend>,
     ) -> Result<Self> {
         let key = PresetContext {
             frame: FrameKind::Key,
@@ -1824,7 +1826,7 @@ impl RowSetup {
             ..PresetContext::default()
         };
         let pool = coder.pool();
-        let mut lookahead = Lookahead::new(coded, params, pool.clone());
+        let mut lookahead = Lookahead::with_backend(coded, params, pool.clone(), backend);
         lookahead.cancel = cancel.clone();
         Ok(Self {
             coder,
@@ -1892,8 +1894,10 @@ fn row_setups(
         flies.then(|| (flight::threads(config), flight.background()))
     };
     let pool = crate::intra_frame::worker_pool(config, background)?;
+    let backend = crate::simd_backend();
     let setup = |params: &PresetParams, is_screen| {
-        let mut coder = IntraFrameCoder::from_preset(coded, params, pool.clone(), seq_header_id)?;
+        let mut coder =
+            IntraFrameCoder::from_preset(coded, params, pool.clone(), seq_header_id, backend)?;
         coder.cancel = cancel.clone();
         coder.progress = progress.clone();
         let tpl_pyramid = effective_tpl_pyramid(config, params, custom_rate_control);
@@ -1904,6 +1908,7 @@ fn row_setups(
             Box::new(coder),
             rate_control,
             cancel,
+            backend,
         )?;
         setup.settings.sections.shared = Arc::clone(&sections);
         setup.settings.flight.shared = Arc::clone(&flight);

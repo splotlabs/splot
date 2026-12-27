@@ -87,6 +87,15 @@ pub(crate) trait PartitionSearch {
     fn replays(&self, _tree: &PartitionTree) -> bool {
         true
     }
+    /// Whether the search tries `partition` at `node`; a node with no such
+    /// partition tries all of them.
+    fn admits(&self, _node: Self::Node, _partition: Partition) -> bool {
+        true
+    }
+    /// The cost that stops a shape after another one of cost `best`.
+    fn slack(&self, best: u128) -> u128 {
+        best
+    }
     /// The binary split of a screen node that its row or column variance clearly favors.
     fn preferred_nsq(&self, _node: Self::Node) -> Result<Option<Partition>, Self::Error> {
         Ok(None)
@@ -617,6 +626,9 @@ fn search<S: PartitionSearch>(
         return Ok(Some((tree, luma_cost + chroma_cost)));
     }
     let mut candidates = candidates(coder, node, preset, extended)?;
+    if candidates.iter().any(|&(p, _)| coder.admits(node, p)) {
+        candidates.retain(|&(p, _)| coder.admits(node, p));
+    }
     let fast_part = preset.fast_partition.at(coder.context());
     let screen = crate::mode_decision::md_cache::screen_tools_enabled(preset);
     let merges = levels.is_some_and(|levels| levels.merges(fast_part)) && !screen;
@@ -680,6 +692,7 @@ fn search<S: PartitionSearch>(
     let area = preset.breakout_area.at(coder.context());
     for (index, (partition, children)) in candidates.iter().enumerate() {
         let best_j = best.as_ref().map(|(j, ..)| *j);
+        let slack = best_j.map(|j| coder.slack(j));
         let gate = match extended_shape(*partition) {
             Some((_, false)) => Some((unsplit, preset.ext_three_way_margin)),
             Some((axis, true)) => Some((three_way[axis], preset.ext_four_way_margin)),
@@ -712,8 +725,8 @@ fn search<S: PartitionSearch>(
         let exits = early_exit && unsplit.is_some() && best_split.is_none();
         let bound = match (three_way_shape, exits) {
             (true, _) => None,
-            (false, true) => best_j,
-            (false, false) => lower(best_j, budget),
+            (false, true) => slack,
+            (false, false) => lower(slack, budget),
         };
         let mut ends = false;
         let mut leaf_end = None;

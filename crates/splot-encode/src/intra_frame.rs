@@ -297,7 +297,13 @@ impl IntraFrameCoder {
     /// A coder of `config` with the search limits of `preset`.
     #[cfg(test)]
     pub(crate) fn with_preset(config: &Config, preset: &PresetParams) -> Result<Self> {
-        Self::from_preset(config, preset, worker_pool(config, None)?, 0)
+        Self::from_preset(
+            config,
+            preset,
+            worker_pool(config, None)?,
+            0,
+            crate::simd_backend(),
+        )
     }
 
     #[cold]
@@ -307,9 +313,10 @@ impl IntraFrameCoder {
         preset: &PresetParams,
         pool: Option<WorkerPool>,
         seq_header_id: u8,
+        backend: Option<splot_core::simd::SimdBackend>,
     ) -> Result<Self> {
         let params = Self::stream_params(config, preset, seq_header_id)?;
-        let (sequence, references) = sequence_state(&params)?;
+        let (sequence, references) = sequence_state(&params, backend)?;
         let xlayer = ExtendedLayerId::from_bits(config.extended_layer);
         let pre_seq_obus = crate::content::pre_sequence_obus(
             config.atlas,
@@ -656,9 +663,13 @@ pub(crate) fn sequence_view(params: &EncoderStreamParams) -> Result<SequenceHead
 }
 
 /// The sequence header of the stream and empty references.
-fn sequence_state(params: &EncoderStreamParams) -> Result<(SequenceHeader, EncoderReferences)> {
+fn sequence_state(
+    params: &EncoderStreamParams,
+    backend: Option<splot_core::simd::SimdBackend>,
+) -> Result<(SequenceHeader, EncoderReferences)> {
     let sequence = sequence_view(params)?;
-    let references = EncoderReferences::new(&sequence).map_err(coding("reference buffer"))?;
+    let references =
+        EncoderReferences::with_backend(&sequence, backend).map_err(coding("reference buffer"))?;
     Ok((sequence, references))
 }
 
@@ -679,7 +690,8 @@ impl IntraFrameCoder {
     fn set_tools(&mut self, tools: EncoderToolFlags) -> Result<()> {
         if tools != self.params.tools {
             self.params.tools = tools;
-            let (sequence, references) = sequence_state(&self.params)?;
+            let (sequence, references) =
+                sequence_state(&self.params, Some(self.state.references.backend))?;
             (self.sequence, self.state) = (sequence, CodedState::new(references));
             self.pre_seq_obus = crate::content::pre_sequence_obus(
                 self.atlas,
@@ -1090,7 +1102,9 @@ impl IntraFrameCoder {
         let may_replay =
             crate::loop_filter::may_need_tile_replay(&self.sequence, &self.preset, context, qindex);
         let open_loop_slice = motion.map_or(&[][..], MotionSearch::open_loop);
+        let guide = self.preset.guide(context);
         let fast_inputs = crate::fast_md::FastMdInputs {
+            guide: guide.as_ref(),
             preset,
             context,
             motion,

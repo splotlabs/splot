@@ -41,7 +41,13 @@ impl IntraFrameCoder {
     pub(crate) fn start_section(&mut self, config: &Config, key: &GopFrame) -> Result<Self> {
         let tools = self.params.tools;
         let pool = self.pool.clone();
-        let mut coder = Self::from_preset(config, &self.preset, pool, tools.seq_header_id)?;
+        let mut coder = Self::from_preset(
+            config,
+            &self.preset,
+            pool,
+            tools.seq_header_id,
+            Some(self.state.references.backend),
+        )?;
         coder.set_tools(tools)?;
         coder.cancel = self.cancel.clone();
         coder.progress = self.progress.clone();

@@ -27,7 +27,7 @@ use partition::{FastLevels, guide_levels, select_fast_levels};
 
 use crate::mode_decision::estimate_search::EstimateResidualCoder;
 use crate::mode_decision::{
-    codable, filter_satd, luma_prediction_satd, two_pass_partition, with_filter,
+    codable, filter_satd, guided_partition, luma_prediction_satd, two_pass_partition, with_filter,
 };
 pub(crate) use screen_tree::ScreenTree;
 pub(crate) use staged::choose_leaf_shortlist;
@@ -81,6 +81,9 @@ pub(crate) struct FastMdInputs<'a> {
     /// frame of a mini-GOP with more than one frame. That whole mini-GOP
     /// predicts from it, so the single pass also searches its second reference.
     pub(crate) far_references: bool,
+    /// The preset of the first search of each superblock, with a
+    /// [`PresetParams::guide_margin`].
+    pub(crate) guide: Option<&'a PresetParams>,
 }
 
 /// Resolves the superblock quantizer target and lambda from `sb_quant` and
@@ -134,6 +137,86 @@ pub(crate) fn resolve_superblock_quant(
     Ok((lambda, target, block_qindex))
 }
 
+/// The row and column of a node in 4x4 units, its width and its height.
+type NodeKey = (usize, usize, usize, usize);
+
+/// The cost of each shape that a first search completed, by [`node_key`]; a
+/// chroma tree has none.
+#[derive(Default)]
+pub(crate) struct ShapeCosts {
+    costs: HashMap<NodeKey, Vec<(Partition, u128)>>,
+    /// How much more than the best shape of its node a shape may cost, in
+    /// percent.
+    margin: u8,
+}
+
+impl ShapeCosts {
+    /// The most that a shape may cost beside one of cost `best`.
+    fn most(&self, best: u128) -> u128 {
+        best * (100 + u128::from(self.margin)) / 100
+    }
+
+    fn record(&mut self, node: PartitionNode, shape: Partition, cost: u128) {
+        if let (false, Ok(key)) = (node.is_chroma_part(), node_key(node)) {
+            self.costs.entry(key).or_default().push((shape, cost));
+        }
+    }
+
+    /// Whether the margin admits `shape` at `node`; a node that the first
+    /// search has no cost for admits every shape.
+    pub(crate) fn admits(&self, node: PartitionNode, shape: Partition) -> bool {
+        let costs = node_key(node).ok().and_then(|key| self.costs.get(&key));
+        let Some(costs) = costs.filter(|_| !node.is_chroma_part()) else {
+            return true;
+        };
+        let best = costs.iter().map(|&(_, cost)| cost).min().unwrap_or(0);
+        let most = self.most(best);
+        costs.iter().any(|&(of, cost)| of == shape && cost <= most)
+    }
+}
+
+/// The costs of the search of preset `guide` in the superblock at `root`;
+/// `syntax` keeps its state.
+fn guide_costs(
+    syntax: &mut IntraTileSyntax,
+    coder: &SourceResidualCoder<'_>,
+    lambda: Lambda,
+    (inputs, guide): (&FastMdInputs<'_>, &PresetParams),
+    root: PartitionNode,
+) -> core::result::Result<ShapeCosts, TileWriterError> {
+    let mut first_coder = SourceResidualCoder::new(
+        coder.subsampling,
+        coder.qindex,
+        coder.bit_depth,
+        guide,
+        lambda,
+    );
+    first_coder.importance = coder.importance;
+    first_coder.context = coder.context;
+    first_coder.opfl_refine_type = coder.opfl_refine_type;
+    first_coder.cancel = coder.cancel;
+    let start = syntax.snapshot(root)?;
+    let first = FastMdInputs {
+        preset: guide,
+        level: 1,
+        guide: None,
+        ..*inputs
+    };
+    let mut costs = ShapeCosts {
+        margin: inputs.preset.guide_margin.at(inputs.context),
+        ..ShapeCosts::default()
+    };
+    staged_search(
+        syntax,
+        &mut first_coder,
+        lambda,
+        &first,
+        (root, Some(&mut costs)),
+    )?;
+    syntax.restore(&start)?;
+    Ok(costs)
+}
+
 /// The partition tree of the superblock at `root`, searched at `inputs.level`
 /// (when single-pass direct coding is inactive).
 pub(crate) fn search_superblock(
@@ -144,6 +227,19 @@ pub(crate) fn search_superblock(
     root: PartitionNode,
 ) -> core::result::Result<PartitionTree, TileWriterError> {
     if inputs.level == 0 {
+        if let Some(guide) = inputs.guide
+            && !syntax.leaf_segment_forces_globalmv()
+        {
+            let costs = guide_costs(syntax, coder, lambda, (inputs, guide), root)?;
+            return guided_partition(
+                syntax,
+                coder,
+                (inputs.preset, lambda),
+                inputs.motion,
+                (root, inputs.reference_intra),
+                (None, None, costs),
+            );
+        }
         return two_pass_partition(
             syntax,
             coder,
@@ -155,6 +251,18 @@ pub(crate) fn search_superblock(
     if syntax.leaf_segment_forces_globalmv() {
         return crate::segmentation::forced_globalmv_tree(syntax, root, inputs.preset);
     }
+    staged_search(syntax, coder, lambda, inputs, (root, None))
+}
+
+/// The partition tree of the superblock at `root` from quick trials of each
+/// block, which also go to `costs`.
+fn staged_search(
+    syntax: &mut IntraTileSyntax,
+    coder: &mut SourceResidualCoder<'_>,
+    lambda: Lambda,
+    inputs: &FastMdInputs<'_>,
+    (root, costs): (PartitionNode, Option<&mut ShapeCosts>),
+) -> core::result::Result<PartitionTree, TileWriterError> {
     let mut first_pass = coder.first_pass.take();
     let levels = guide_levels(
         &mut first_pass,
@@ -176,6 +284,7 @@ pub(crate) fn search_superblock(
         luma_tree: HashMap::new(),
         leaves: HashMap::new(),
         coded: false,
+        costs,
     };
     let result = search_guided_with_memo(
         &mut search,
@@ -399,7 +508,7 @@ struct SinglePassWalk<'a, 'b> {
     levels: &'a FastLevels,
     blocks: &'a mut Vec<TransformBlock>,
     decisions: &'a mut FrameDecisions,
-    luma_partitions: &'a mut HashMap<(usize, usize, usize, usize), Partition>,
+    luma_partitions: &'a mut HashMap<NodeKey, Partition>,
     intra_leaves: Option<&'a mut Vec<(usize, usize, usize, usize)>>,
     record: bool,
 }
@@ -532,7 +641,7 @@ fn write_fast_node<S: crate::symbol_encoder::SymbolSink>(
     Ok(None)
 }
 
-fn node_key(node: PartitionNode) -> crate::tile_writer::Result<(usize, usize, usize, usize)> {
+fn node_key(node: PartitionNode) -> crate::tile_writer::Result<NodeKey> {
     let (w, h) = node.dimensions()?;
     Ok((node.row4(), node.col4(), w, h))
 }
@@ -1602,9 +1711,10 @@ struct FastPartitionCoder<'a, 'b> {
     coder: &'a mut SourceResidualCoder<'b>,
     inputs: &'a FastMdInputs<'a>,
     lambda: Lambda,
-    luma_tree: HashMap<(usize, usize, usize, usize), Partition>,
+    luma_tree: HashMap<NodeKey, Partition>,
     leaves: HashMap<(usize, usize, usize), Vec<(LeafBlock, LeafChoice)>>,
     coded: bool,
+    costs: Option<&'a mut ShapeCosts>,
 }
 
 impl FastPartitionCoder<'_, '_> {
@@ -2031,6 +2141,10 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
         })
     }
 
+    fn slack(&self, best: u128) -> u128 {
+        self.costs.as_ref().map_or(best, |costs| costs.most(best))
+    }
+
     fn trace_partition(
         &mut self,
         node: PartitionNode,
@@ -2038,6 +2152,9 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
         cost: Option<RdCost>,
         outcome: PartitionOutcome,
     ) -> Option<usize> {
+        if let (Some(costs), Some(cost)) = (&mut self.costs, cost) {
+            costs.record(node, partition, cost.cost(self.lambda));
+        }
         self.coder
             .trace
             .as_mut()?

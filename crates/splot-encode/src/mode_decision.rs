@@ -22,6 +22,7 @@ use crate::encoder_syntax::{
 use splot_recon::InterpolationFilter;
 
 use crate::coded_state::IntraCells;
+use crate::fast_md::{ScreenTree, ShapeCosts};
 use crate::hme::FrameMotion;
 use crate::intra_frame::SourceResidualCoder;
 use crate::intra_frame::codable_children;
@@ -30,7 +31,8 @@ use crate::motion_search::MotionSearch;
 use crate::preset::PresetParams;
 use crate::rd::coeff_rate::RateSink;
 use crate::rd::partition::{
-    Candidates, PartitionMemo, PartitionSearch, search_guided_with_memo, select_first_pass_levels,
+    Candidates, Levels, PartitionMemo, PartitionSearch, search_guided_with_memo,
+    select_first_pass_levels,
 };
 use crate::rd::stages::{CandidateClass, StageLimits};
 use crate::rd::{Bits, Lambda, RdCost};
@@ -172,7 +174,9 @@ pub(crate) struct TrialCoder<'a, 'b> {
     /// searches the same block again.
     modes: md_cache::MdModeCache,
     /// The only partition of each luma node of a screen key frame.
-    tree: Option<crate::fast_md::ScreenTree>,
+    tree: Option<ScreenTree>,
+    /// What a first search found, which limits the shapes of this one.
+    shapes: ShapeCosts,
 }
 
 impl<'a, 'b> TrialCoder<'a, 'b> {
@@ -217,6 +221,7 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
             leaves: scratch.leaves,
             modes: scratch.modes,
             tree: None,
+            shapes: ShapeCosts::default(),
         }
     }
 
@@ -587,8 +592,7 @@ impl<'a> TrialCoder<'a, '_> {
             }
         };
         let mut searched = Vec::new();
-        let mut warp_base: Option<(u64, usize, MotionVector)> = None;
-        let mut interintra_base: Option<InterModes> = None;
+        let mut bases: Vec<(u64, MotionVector, InterModes)> = Vec::new();
         let (all_mvs, hme_mask, searches) = self.search_references(leaf)?;
         let bru_ref = self.syntax.bru_ref();
         for (ref_frame, mvs) in all_mvs.into_iter().enumerate() {
@@ -618,9 +622,8 @@ impl<'a> TrialCoder<'a, '_> {
             let (Some(motion), Some(found)) = (self.motion, found) else {
                 continue;
             };
-            let bases = mvs.new_bases;
             let mut best: Option<(Bits, InterModes)> = None;
-            for (drl, &base) in bases.iter().enumerate() {
+            for (drl, &base) in mvs.new_bases.iter().enumerate() {
                 let modes = InterModes {
                     mv: snap_mv(found, base, self.syntax.mv_step()),
                     ..mode(InterMode::New, drl)
@@ -648,10 +651,7 @@ impl<'a> TrialCoder<'a, '_> {
                         &mut filter,
                     )?;
                     let cost = cost + motion.bits_cost(filter.bits);
-                    if warp_base.is_none_or(|(best, ..)| cost < best) {
-                        warp_base = Some((cost, ref_frame, found));
-                        interintra_base = Some(coded);
-                    }
+                    bases.push((cost, found, coded));
                 }
             }
         }
@@ -680,6 +680,8 @@ impl<'a> TrialCoder<'a, '_> {
                 push(modes.mv, modes);
             }
         }
+        bases.sort_by_key(|&(cost, ..)| cost);
+        let interintra_base = bases.first().map(|&(.., modes)| modes);
         let mut choices: Vec<LeafChoice> = out.into_iter().map(|(_, choice)| choice).collect();
         if let (Some(motion), Some(base), true) =
             (self.motion, interintra_base, self.preset.interintra)
@@ -719,21 +721,30 @@ impl<'a> TrialCoder<'a, '_> {
                 );
             }
         }
-        let warp_base = warp_base.filter(|_| self.preset.warp > 0);
-        if let (Some(motion), Some((cost, ref_frame, found))) = (self.motion, warp_base) {
-            let warps = crate::warp::search(
+        bases.truncate(match self.preset.warp {
+            0 => 0,
+            1 | 2 => 1,
+            _ => usize::MAX,
+        });
+        let beat = bases.first().map_or(0, |&(cost, ..)| cost);
+        for (index, &(_, found, modes)) in bases.iter().enumerate() {
+            let Some(motion) = self.motion else { break };
+            let mut warps = crate::warp::search(
                 self.syntax,
                 motion,
                 leaf,
-                (ref_frame, found, cost),
+                (modes.ref_frame, found, beat),
                 self.preset.warp,
             )?;
+            if index > 0 {
+                warps.truncate(1);
+            }
             let candidate = warps.iter().find_map(|&(_, warp)| match warp {
                 InterPrediction::Warp(modes) if modes.model == WarpModel::Candidate => Some(modes),
                 _ => None,
             });
             choices.extend(warps.into_iter().map(|(_, warp)| LeafChoice::inter(warp)));
-            if let (Some(base), true) = (candidate, self.preset.warp_interintra > 0) {
+            if let (Some(base), true) = (candidate, index == 0 && self.preset.warp_interintra > 0) {
                 let found = self.warp_interintra_choice(leaf, motion, base)?;
                 choices.extend(found.into_iter().flatten().map(LeafChoice::inter));
             }
@@ -1711,8 +1722,8 @@ pub(crate) fn two_pass_partition(
     }
     let mut first_pass = coder.first_pass.take();
     let presets = (preset, coder.context);
-    let tree =
-        crate::fast_md::ScreenTree::search(&mut first_pass, syntax, coder, presets, root, motion)?;
+    let tree = ScreenTree::search(&mut first_pass, syntax, coder, presets, root, motion)?;
+    coder.first_pass = first_pass;
     let levels = root.dimensions().ok().filter(|_| tree.is_none());
     let levels = select_first_pass_levels(
         motion.map(|_| open_loop),
@@ -1723,6 +1734,27 @@ pub(crate) fn two_pass_partition(
     )?;
     #[cfg(test)]
     PD0_PASSES.set(PD0_PASSES.get() + usize::from(levels.is_some()));
+    guided_partition(
+        syntax,
+        coder,
+        (preset, lambda),
+        motion,
+        (root, reference_intra),
+        (levels.as_ref(), tree, ShapeCosts::default()),
+    )
+}
+
+/// The partition tree of the superblock at `root`, searched with `preset` at
+/// `lambda` in the `levels` of a first pass, along the `tree` of a screen first
+/// pass, or among the best `shapes` of a guide.
+pub(crate) fn guided_partition(
+    syntax: &mut IntraTileSyntax,
+    coder: &mut SourceResidualCoder<'_>,
+    (preset, lambda): (&PresetParams, Lambda),
+    motion: Option<&MotionSearch>,
+    (root, reference_intra): (PartitionNode, Option<&IntraCells>),
+    (levels, tree, shapes): (Option<&Levels>, Option<ScreenTree>, ShapeCosts),
+) -> Result<PartitionTree> {
     let mut scratch = core::mem::take(&mut coder.trial_scratch);
     scratch.luma.clear();
     scratch.scored.clear();
@@ -1734,13 +1766,11 @@ pub(crate) fn two_pass_partition(
     let mut memo = core::mem::take(&mut scratch.memo);
     let mut trial = TrialCoder::with_scratch(syntax, coder, preset, lambda, motion, scratch);
     trial.reference_intra = reference_intra;
-    trial.tree = tree;
+    (trial.tree, trial.shapes) = (tree, shapes);
     trial.estimate = estimate_search::uses_estimate(preset, trial.syntax, trial.coder);
-    let result =
-        search_guided_with_memo(&mut trial, root, preset, lambda, levels.as_ref(), &mut memo);
+    let result = search_guided_with_memo(&mut trial, root, preset, lambda, levels, &mut memo);
     let mut scratch = trial.into_scratch();
     scratch.memo = memo;
-    coder.first_pass = first_pass;
     coder.trial_scratch = scratch;
     Ok(result?.0)
 }
@@ -2065,6 +2095,10 @@ impl PartitionSearch for TrialCoder<'_, '_> {
 
     fn leaf_coded(&self) -> bool {
         self.coded
+    }
+
+    fn admits(&self, node: PartitionNode, partition: Partition) -> bool {
+        self.shapes.admits(node, partition)
     }
 
     fn trace_partition(
