@@ -6,7 +6,7 @@
 use splot_recon::{CCTX_MTX, PlaneId};
 
 use super::{
-    EncoderSyntaxError, IntraTileSyntax, LeafBlock, Result, TransformBlock, coefficient_scan, rule,
+    EncoderSyntaxError, IntraTileSyntax, LeafBlock, Result, TransformBlock, block_eob, rule,
     tx_log2,
 };
 use splot_decode::codec_shared::tile_payload::cdf::TileCdfSelector;
@@ -78,7 +78,7 @@ impl IntraTileSyntax {
                 .rposition(|&q| q != 0)
                 .map_or(0, |last| last + 1);
             Ok(LumaCoeffBlock {
-                eob: (block_eob(tx, levels)?) as u16,
+                eob: block_eob(self.backend, tx, levels)? as u16,
                 quant_start: 0,
                 quant_len: nonzero as u16,
                 zero_tail: (levels.len() - nonzero) as u16,
@@ -113,12 +113,4 @@ impl IntraTileSyntax {
         self.cctx_leaf = leaf.has_chroma()
             && is_cctx_geometry_allowed(sub_x && sub_y, plane.width4() * 4, plane.height4() * 4);
     }
-}
-
-/// The `eob` of row-major adjusted `levels` in the scan of `tx`.
-pub(super) fn block_eob(tx: &TransformBlock, levels: &[i32]) -> Result<usize> {
-    Ok(coefficient_scan(tx)?
-        .iter()
-        .rposition(|&pos| levels.get(usize::from(pos)).is_some_and(|&l| l != 0))
-        .map_or(0, |last| last + 1))
 }

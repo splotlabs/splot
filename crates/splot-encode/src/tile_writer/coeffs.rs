@@ -57,10 +57,7 @@ pub(crate) struct CodedCoeffs {
 
 /// The `eob` of the row-major adjusted `levels` in the scan of `tx.tx_type`.
 pub(crate) fn eob(backend: SimdBackend, tx: &TransformBlock, levels: &[i32]) -> Result<usize> {
-    let (w, h) = adjusted_log2(tx.tx_size)?;
-    let size = (1 << w, 1 << h);
-    let scan = type_scan(size.0, size.1, tx.tx_type)?;
-    Ok(scan_end(backend, size, tx.tx_type, scan, levels)?)
+    Ok(crate::encoder_syntax::block_eob(backend, tx, levels)?)
 }
 
 /// `known`, or the [`eob`] of `levels`.
