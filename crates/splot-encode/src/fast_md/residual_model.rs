@@ -198,7 +198,7 @@ impl SourceResidualCoder<'_> {
     /// The `trials` secondary transforms of the started block `tx` whose outputs
     /// have the most energy above [`LEVEL_COST`] after [`SET_COST`], with that
     /// energy, best first. An output below the cost of a level codes none, so it
-    /// does not speak for a kernel.
+    /// does not speak for a kernel. Nothing is ranked if each kernel gets a trial.
     pub(crate) fn ist_candidates(
         &mut self,
         syntax: &mut IntraTileSyntax,
@@ -207,7 +207,7 @@ impl SourceResidualCoder<'_> {
     ) -> core::result::Result<IstCandidates, TileWriterError> {
         let sets = syntax.ist_sets(tx)?.min(RANKED_IST_SETS);
         let mut buffers = self.block.take().unwrap_or_default();
-        let ranked = self.ranked_ist(syntax, tx, sets, &mut buffers.0);
+        let ranked = self.ranked_ist(syntax, tx, (sets, trials), &mut buffers.0);
         self.block = Some(buffers);
         let mut ranked = ranked?;
         ranked.truncate(trials);
@@ -218,7 +218,7 @@ impl SourceResidualCoder<'_> {
         &self,
         syntax: &IntraTileSyntax,
         tx: &TransformBlock,
-        sets: u8,
+        (sets, trials): (u8, usize),
         block: &mut PrimaryBlock,
     ) -> core::result::Result<IstCandidates, TileWriterError> {
         let (_, _, coeffs) = self.primary(syntax, tx, block)?;
@@ -227,6 +227,7 @@ impl SourceResidualCoder<'_> {
         let [floor, set_cost] = [LEVEL_COST as f32, SET_COST].map(|cost| (cost / unit) as u64);
         let mut ranked = InlineVec::empty((0, Ist::OFF));
         let mut corner = None;
+        let ranks = trials < 3 * usize::from(sets);
         for set in 0..sets {
             for sec_tx_type in 1..=3 {
                 let ist = Ist { sec_tx_type, set };
@@ -234,13 +235,17 @@ impl SourceResidualCoder<'_> {
                 else {
                     continue;
                 };
-                let layout = secondary_transform_layout(&params)?;
-                let corner = match &corner {
-                    Some(corner) => corner,
-                    None => corner.insert(Corner::new(&layout, coeffs).map_err(kernel)?),
+                let excess = if ranks {
+                    let layout = secondary_transform_layout(&params)?;
+                    let corner = match &corner {
+                        Some(corner) => corner,
+                        None => corner.insert(Corner::new(&layout, coeffs).map_err(kernel)?),
+                    };
+                    ist::excess(backend, &layout, corner, floor)
+                        .saturating_sub(u64::from(set) * set_cost)
+                } else {
+                    1
                 };
-                let excess = ist::excess(backend, &layout, corner, floor)
-                    .saturating_sub(u64::from(set) * set_cost);
                 if excess > 0 {
                     ranked
                         .push((excess, ist))
