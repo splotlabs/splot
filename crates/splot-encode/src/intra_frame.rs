@@ -567,7 +567,8 @@ impl FrameCoder for IntraFrameCoder {
                 });
             };
             let layers = (self.xlayer, mlayer, tlayer);
-            let obu = by_depth!(&recon, recon => hash.obu(recon, &self.sequence, layers))?;
+            let obu =
+                by_depth!(&recon, recon => hash.obu(refs.backend, recon, &self.sequence, layers))?;
             unit.extend_from_slice(&obu);
             self.state.shown_hash = Some((slot, obu));
         }
