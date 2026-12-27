@@ -557,12 +557,12 @@ fn check_edge_runs(backend: SimdBackend) {
     }
     let edge = [DeblockEdge::new(9, 9, 1, 1, false, false).unwrap()];
     let mut words = [0u16; 640];
-    let mut band = |stride, dims| {
+    let mut band = |stride, first, dims| {
         deblock_vertical_edge_band_with(
             backend,
             &mut words,
             stride,
-            8,
+            first,
             &[DeblockEdge::NONE; 16],
             dims,
             &[true, false],
@@ -575,13 +575,27 @@ fn check_edge_runs(backend: SimdBackend) {
         (usize::MAX, 2),
         (usize::MAX / 4, 2),
     ] {
-        assert!(band(20, dims).is_err());
+        assert!(band(20, 8, dims).is_err());
     }
-    assert!(band(usize::MAX, (8, 2)).is_err());
-    assert!(band(20, (0, usize::MAX)).is_ok());
-    assert!(band(20, (1, usize::MAX)).is_ok());
+    for (stride, first) in [(usize::MAX, 8), (20, usize::MAX - 7), (usize::MAX / 31, 8)] {
+        assert!(band(stride, first, (8, 2)).is_err());
+    }
+    assert!(band(20, 8, (0, usize::MAX)).is_ok());
+    assert!(band(20, 8, (1, usize::MAX)).is_ok());
     assert_eq!(words, [0; 640]);
     let mut buf = vec![0u8; 640];
+    deblock_vertical_edge_band_with(
+        backend,
+        &mut buf,
+        20,
+        8,
+        &edge,
+        (1, usize::MAX),
+        &[true],
+        BitDepth::Eight,
+    )
+    .unwrap();
+    assert_eq!(buf, [0; 640]);
     for (stride, first, bd) in [
         (32, 7, BitDepth::Eight),
         (32, 25, BitDepth::Eight),
