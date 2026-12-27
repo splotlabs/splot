@@ -402,7 +402,7 @@ fn frozen_rates_leave_rows_unchanged_and_track_adapting_rates() {
     };
     let levels = coder.code(&mut syntax, &tx).unwrap().levels;
     let pristine = syntax.snapshot(root).unwrap();
-    let end = crate::tile_writer::coeffs::eob(&tx, &levels).unwrap();
+    let end = crate::tile_writer::coeffs::eob(crate::test_simd_backend(), &tx, &levels).unwrap();
     let rate =
         |s: &mut _, sink: &mut _, end| block_rate(s, sink, &tx, &levels, false, end).unwrap();
     let frozen = rate(&mut syntax, &mut RateSink::frozen(), Some(end));
@@ -652,7 +652,11 @@ fn the_level_walk_matches_the_per_position_walk() {
                     .rposition(|&pos| levels[usize::from(pos)] != 0)
                     .map_or(0, |last| last + 1);
                 assert_eq!(scan[0], 0);
-                assert_eq!(crate::tile_writer::coeffs::eob(&tx, &levels).unwrap(), eob);
+                assert_eq!(
+                    crate::tile_writer::coeffs::eob(crate::test_simd_backend(), &tx, &levels)
+                        .unwrap(),
+                    eob
+                );
                 for grid in [&mut walked, &mut reference] {
                     grid.set_hidden(hidden);
                     if tcq {

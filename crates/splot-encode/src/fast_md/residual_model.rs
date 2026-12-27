@@ -168,7 +168,7 @@ impl SourceResidualCoder<'_> {
         let eob = match nonzero {
             0 => 0,
             1 if levels[0] != 0 => 1,
-            _ => eob(tx, levels)?,
+            _ => eob(syntax.samples.backend(), tx, levels)?,
         };
         if eob > 0
             && syntax
@@ -239,7 +239,7 @@ impl SourceResidualCoder<'_> {
         (levels, eob): (&[i32], Option<usize>),
         limit: u128,
     ) -> core::result::Result<Option<u128>, TileWriterError> {
-        let eob = known_eob(tx, levels, eob)?;
+        let eob = known_eob(syntax.samples.backend(), tx, levels, eob)?;
         if !tx_choice::codes_type(syntax, tx, eob)? {
             return Ok(None);
         }
