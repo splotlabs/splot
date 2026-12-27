@@ -201,7 +201,7 @@ impl Lookahead {
         let (full, pyramid) = Pyramid::from_frame(self.backend, frame);
         let intra = self.intra_costs(pyramid.level(self.shift as usize));
         let regions = if self.bawp {
-            region_sums(pyramid.level(2), frame.plane_sizes()[0])
+            encode_simd!(self.backend, simd => region_sums(simd, pyramid.level(2), frame.plane_sizes()[0]))
         } else {
             Vec::new()
         };
@@ -760,19 +760,71 @@ pub(crate) fn nearest(coded: &[u64], display: u64) -> impl Iterator<Item = u64> 
 /// The luma sums of a grid of at most [`REGIONS`] regions per side of the
 /// quarter level `plane` of a `size` frame. The plane covers whole
 /// superblocks, but the sums leave out the copies of the frame edge.
-fn region_sums(plane: &Plane, size: PlaneSize) -> Vec<u32> {
+#[inline(always)]
+fn region_sums<S: fearless_simd::Simd>(simd: S, plane: &Plane, size: PlaneSize) -> Vec<u32> {
+    use fearless_simd::{
+        SimdBase as _, SimdCombine as _, SimdInt as _, SimdIntWiden as _, SimdMask as _,
+        SimdWiden as _, u8x16, u16x8, u16x16, u32x4, u32x8,
+    };
+
+    const BATCH: usize = 128;
+    const { assert!(BATCH * u8::MAX as usize <= i16::MAX as usize) };
     let (width, height) = (size.width().div_ceil(4), size.height().div_ceil(4));
     let (cols, rows) = (width.min(REGIONS), height.min(REGIONS));
-    let mut sums = Vec::with_capacity(cols * rows);
-    let mut columns = vec![0u32; width];
-    for y in 0..height {
-        for (sum, &sample) in columns.iter_mut().zip(plane.row(y)) {
-            *sum += u32::from(sample);
+    let x_edge = |i: usize| i * width.max(REGIONS) / REGIONS;
+    let y_edge = |i: usize| (i * height.max(REGIONS)).div_ceil(REGIONS);
+    debug_assert!(plane.width >= width.next_multiple_of(16));
+    if width <= REGIONS || width == 16 {
+        let mut sums = Vec::with_capacity(rows * cols);
+        for r in 0..rows {
+            let mut acc = u32x8::splat(simd, 0);
+            for y in y_edge(r)..y_edge(r + 1) {
+                let v = u8x16::from_slice(simd, &plane.row(y)[..16]);
+                let narrow = if width == 16 {
+                    v.pairwise_widening_add()
+                } else {
+                    v.widen().0
+                };
+                let (a, b) = narrow.widen();
+                acc += a.combine(b);
+            }
+            sums.extend_from_slice(&acc.to_array()[..cols]);
         }
-        if (y + 1) * rows / height > y * rows / height {
-            let region = |col| &columns[col * width / cols..(col + 1) * width / cols];
-            sums.extend((0..cols).map(|col| region(col).iter().sum::<u32>()));
+        return sums;
+    }
+    let mut sums = vec![0; cols * rows];
+    let mut columns = vec![0u16; width + 15];
+    let index = u16x8::from_fn(simd, |i| i as u16);
+    for (r, values) in sums.chunks_exact_mut(cols).enumerate() {
+        let bottom = y_edge(r + 1);
+        for top in (y_edge(r)..bottom).step_by(BATCH) {
             columns.fill(0);
+            for y in top..(top + BATCH).min(bottom) {
+                let src = plane.row(y).as_chunks::<16>().0;
+                for (sum, samples) in columns.as_chunks_mut::<16>().0.iter_mut().zip(src) {
+                    let (lo, hi) = u8x16::load_array_ref(simd, samples).widen();
+                    (u16x16::load_array_ref(simd, sum) + lo.combine(hi)).store_array(sum);
+                }
+            }
+            for (c, dst) in values.iter_mut().enumerate() {
+                let left = x_edge(c);
+                let right = x_edge(c + 1);
+                let last = left + (right - left - 1) / 8 * 8;
+                let mut acc = u32x4::splat(simd, 0);
+                for x in (left..last).step_by(8) {
+                    acc += u16x8::from_slice(simd, &columns[x..x + 8])
+                        .cast_signed()
+                        .pairwise_widening_add()
+                        .cast_unsigned();
+                }
+                let v = u16x8::from_slice(simd, &columns[last..last + 8]);
+                let take = index.simd_lt((right - last) as u16);
+                acc += (v & take.to_vector().cast_unsigned())
+                    .cast_signed()
+                    .pairwise_widening_add()
+                    .cast_unsigned();
+                *dst += acc.reduce_sum();
+            }
         }
     }
     sums
@@ -896,6 +948,46 @@ pub(crate) mod tests {
             plane.into_iter().map(dim).collect()
         });
         SourceFrame::new(config, frame.pts(), planes).unwrap()
+    }
+
+    #[test]
+    fn region_sums_exclude_padding_and_preserve_uneven_edges() {
+        for (w, h) in [
+            (1usize, 1usize),
+            (3, 5),
+            (8, 24),
+            (11, 19),
+            (16, 39),
+            (17, 8),
+            (129, 27),
+            (131, 1031),
+            (16, 2056),
+            (255, 2056),
+        ] {
+            let size = PlaneSize::new(4 * w - 3, 4 * h - 1).unwrap();
+            let plane = Plane::build(w.next_multiple_of(16), h, 3, |y, row| {
+                row.fill(197u8);
+                for (x, v) in row[..w].iter_mut().enumerate() {
+                    *v = if w == 255 {
+                        255
+                    } else {
+                        (x * 53 + y * 31) as u8
+                    };
+                }
+            });
+            let (cols, rows) = (w.min(REGIONS), h.min(REGIONS));
+            let mut expected = vec![0u32; rows * cols];
+            for y in 0..h {
+                for (x, &sample) in plane.row(y)[..w].iter().enumerate() {
+                    let col = ((x + 1) * cols - 1) / w;
+                    expected[y * rows / h * cols + col] += u32::from(sample);
+                }
+            }
+            assert_eq!(
+                encode_simd!(simd => region_sums(simd, &plane, size)),
+                expected
+            );
+        }
     }
 
     /// Each frame of a fade needs BAWP. The key frame and the frames of a
