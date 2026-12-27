@@ -1303,18 +1303,28 @@ mod tests {
         };
         let source = plane(&texture);
         let dimmed = plane(&|x, y| texture(x, y) / 2);
-        let (scaled, gain) = matched(&source, &dimmed, (32, 32)).unwrap();
+        let backend = crate::test_simd_backend();
+        let (scaled, gain) = matched(backend, &source, &dimmed, (32, 32)).unwrap();
         assert_eq!(gain, 2 << 12);
         for y in 0..32 {
             assert_eq!(scaled.row(y), source.row(y));
         }
         let peak = matched(
+            backend,
             &source,
             &plane(&|x, _| if x == 0 { 700 } else { 300 }),
             (32, 32),
         );
         assert_eq!(peak.unwrap().0.row(0)[0], 1023);
-        assert!(matched(&source, &plane(&|x, y| texture(x + 1, y)), (32, 32)).is_none());
+        assert!(
+            matched(
+                backend,
+                &source,
+                &plane(&|x, y| texture(x + 1, y)),
+                (32, 32)
+            )
+            .is_none()
+        );
     }
 
     /// A field of 2x2 superblocks whose cells tell their size and position:
