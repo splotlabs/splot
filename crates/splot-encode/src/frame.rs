@@ -11,6 +11,7 @@ use splot_recon::{BitDepth, DecodedFrame, PlaneId, PlaneSize, PlaneSlice, ReconS
 
 use crate::config::Config;
 use crate::error::{Error, Result};
+use crate::xpsnr::Activity;
 
 /// The Y, U and V planes of a [`SourceFrame`] as `(samples, stride)`, in the
 /// sample type of its bit depth; U and V are empty for monochrome.
@@ -138,6 +139,8 @@ pub struct SourceFrame {
     sizes: [PlaneSize; 3],
     plane_count: u8,
     planes: PlaneStorage,
+    /// Set when the encoder takes the frame.
+    pub(crate) activity: Option<Activity>,
 }
 
 fn pack_plane_sizes(sizes: &[PlaneSize]) -> ([PlaneSize; 3], u8) {
@@ -207,6 +210,7 @@ impl SourceFrame {
                 ByDepth::Eight(()) => PlaneStorage::Eight(narrow),
                 ByDepth::Ten(()) => PlaneStorage::Ten(planes),
             },
+            activity: None,
         })
     }
 
@@ -289,6 +293,7 @@ impl SourceFrame {
             sizes,
             plane_count,
             planes: collect(active)?,
+            activity: None,
         })
     }
 
@@ -385,6 +390,7 @@ impl SourceFrame {
             sizes,
             plane_count,
             planes,
+            activity: None,
         }
     }
 }

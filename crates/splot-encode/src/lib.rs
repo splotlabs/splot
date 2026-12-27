@@ -118,6 +118,7 @@ mod warp;
 mod wavefront;
 #[doc(hidden)]
 pub mod write;
+pub mod xpsnr;
 pub mod y4m;
 
 pub use cancel::CancelToken;
