@@ -1061,11 +1061,7 @@ impl IntraTileSyntax {
         let mut tools = intra::IntraTools::new(seq, core, base_q_idx)?;
         tools.user_qm.clone_from(&start.user_qm);
         let cdfs = start.cdfs.tile_copy();
-        let journal = if replay {
-            CdfJournal::empty()
-        } else {
-            CdfJournal::new(&cdfs)
-        };
+        let journal = CdfJournal::new(&cdfs);
         let inter = inter::InterLeafState::new(
             seq,
             core,

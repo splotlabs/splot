@@ -460,7 +460,7 @@ fn fresh_facade() -> (
 
 /// The visible samples of every plane.
 fn frame_samples(syntax: IntraTileSyntax) -> Vec<u16> {
-    let (tile, _) = syntax.finish().unwrap();
+    let (tile, _) = syntax.finish();
     tile.freeze().samples().concat()
 }
 

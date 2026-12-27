@@ -448,7 +448,7 @@ impl KeyFrameTileWriter {
             stats[4] += ext_coded;
             CODED_EXT_SEG.set(stats);
         }
-        let (recon, cdfs) = self.syntax.finish()?;
+        let (recon, cdfs) = self.syntax.finish();
         Ok((
             finish_tile_symbols(self.symbols)?,
             recon,

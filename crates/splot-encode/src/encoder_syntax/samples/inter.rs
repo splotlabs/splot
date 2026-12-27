@@ -26,7 +26,7 @@ impl<T: ReconSample> TileSamples<T> {
     /// past the edge of the source or of the frame storage repeat it.
     pub(crate) fn quadrant_sse(&mut self, tx: &TransformBlock) -> Result<[u64; 4]> {
         let ((source, source_stride), (w, h), _) = shown(self.source.as_deref(), tx)?;
-        let (samples, stride) = extended(self.workspace.workspace()?, &mut self.clip, tx, (w, h))?;
+        let (samples, stride) = extended(&self.workspace, &mut self.clip, tx, (w, h))?;
         let quadrant = dims((w / 2, h / 2))?;
         Ok(core::array::from_fn(|i| {
             let (x, y) = (i % 2 * w / 2, i / 2 * h / 2);
@@ -48,7 +48,7 @@ impl<T: ReconSample> TileSamples<T> {
         mut each: impl FnMut((usize, usize), u64),
     ) -> Result<()> {
         let ((source, source_stride), (w, h), _) = shown(self.source.as_deref(), tx)?;
-        let (samples, stride) = extended(self.workspace.workspace()?, &mut self.clip, tx, (w, h))?;
+        let (samples, stride) = extended(&self.workspace, &mut self.clip, tx, (w, h))?;
         crate::kernels::encode_simd!(Some(self.backend), simd => {
             for y in (0..h).step_by(8) {
                 for x in (0..w).step_by(8) {
@@ -86,7 +86,6 @@ impl<T: ReconSample> TileSamples<T> {
     fn stored_luma(&self, (x, y, w, h): LumaRect) -> Result<Option<Strided<'_, T>>> {
         let plane = self
             .workspace
-            .workspace()?
             .plane(PlaneId::Y)
             .map_err(rule("luma samples"))?;
         let (size, stride) = (plane.storage_size(), plane.stride_samples());

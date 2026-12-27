@@ -916,13 +916,15 @@ impl IntraTileSyntax {
         let leaf = leaf.as_ref().ok_or(NO_LEAF)?;
         let [u_index, v_index] = [leaf.plan_index(u_index)?, leaf.plan_index(v_index)?];
         let _quant = self.tools.quant_scopes(segment);
-        leaf.plan.reconstruct_cctx_pair(
-            &mut self.samples,
-            [(u_index, u_levels, u_eob), (v_index, v_levels, v_eob)],
-            (u.tx_type as usize, usize::from(u.cctx)),
-            block_decoded,
-            (self.tools.qindex, leaf.intra_edge, leaf.luma_context),
-        )
+        leaf.plan
+            .reconstruct_cctx_pair(
+                &mut self.samples,
+                [(u_index, u_levels, u_eob), (v_index, v_levels, v_eob)],
+                (u.tx_type as usize, usize::from(u.cctx)),
+                block_decoded,
+                (self.tools.qindex, leaf.intra_edge, leaf.luma_context),
+            )
+            .map_err(rule("CCTX reconstruction"))
     }
 
     /// Publishes a coded leaf into the neighbour, smoothness, and `BlockDecoded` state.
@@ -965,7 +967,8 @@ impl IntraTileSyntax {
         Ok(())
     }
 
-    fn finish_parts(self) -> (super::Samples, TileEnd) {
+    /// The reconstruction and the tile's final CDFs and motion records.
+    pub(crate) fn finish(self) -> (TileRecon, TileEnd) {
         let motion = self
             .inter
             .as_ref()
@@ -973,7 +976,7 @@ impl IntraTileSyntax {
             .unwrap_or_default();
         let segment_ids = self.segments.map(|segments| segments.ids);
         (
-            self.samples,
+            self.samples.into_recon(),
             TileEnd {
                 cdfs: self.cdfs,
                 motion,
@@ -982,15 +985,9 @@ impl IntraTileSyntax {
         )
     }
 
-    /// The reconstruction and the tile's final CDFs and motion records.
-    pub(crate) fn finish(self) -> Result<(TileRecon, TileEnd)> {
-        let (samples, end) = self.finish_parts();
-        Ok((samples.into_recon()?, end))
-    }
-
-    /// The tile's final CDFs and motion records without a reconstruction workspace.
+    /// The tile's final CDFs and motion records without returning the workspace.
     pub(crate) fn finish_replay(self) -> TileEnd {
-        self.finish_parts().1
+        self.finish().1
     }
 
     fn reconstruct_with(
@@ -1020,14 +1017,16 @@ impl IntraTileSyntax {
         };
         let _quant = self.tools.quant_scopes(segment);
         let unit_index = leaf.plan_index(index)?;
-        leaf.plan.reconstruct_unit(
-            &mut self.samples,
-            (unit_index, quant, eob),
-            (tx_type as usize, self.tools.lossless, use_tcq, ist),
-            palette_map,
-            block_decoded,
-            (self.tools.qindex, leaf.intra_edge, leaf.luma_context),
-        )
+        leaf.plan
+            .reconstruct_unit(
+                &mut self.samples,
+                (unit_index, quant, eob),
+                (tx_type as usize, self.tools.lossless, use_tcq, ist),
+                palette_map,
+                block_decoded,
+                (self.tools.qindex, leaf.intra_edge, leaf.luma_context),
+            )
+            .map_err(rule("reconstruction"))
     }
 
     /// The palette of the planned leaf.
