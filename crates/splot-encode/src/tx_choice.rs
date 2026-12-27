@@ -14,6 +14,7 @@ use splot_core::headers::frame::TxMode;
 use splot_recon::{BitDepth, PlaneId, transform_block_residual_with};
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
 
 use crate::preset::{PresetContext, PresetParams};
 use crate::tile_writer::{
@@ -144,9 +145,74 @@ pub(crate) const fn tx_eob_skip_accepts(level: u8, eob: usize) -> bool {
     eob < level as usize
 }
 
+/// The transform type and the secondary transform of a luma block.
+type LumaType = (TxType, Ist);
+
 /// The types that the search of a superblock chose for its luma blocks, by
 /// [`SourceResidualCoder::type_key`].
-pub(crate) type TypeMemo = HashMap<u64, (TxType, Ist)>;
+#[derive(Default)]
+pub(crate) struct TypeMemo {
+    types: Arc<HashMap<u64, LumaType>>,
+    /// What a trial on another thread did, in a memo of [`Self::for_trials`].
+    trial: Option<TrialTypes>,
+}
+
+/// What a trial read from the memo it started with, and what it adds to it.
+#[derive(Default)]
+pub(crate) struct TrialTypes {
+    seen: Vec<(u64, Option<LumaType>)>,
+    added: Vec<(u64, LumaType)>,
+}
+
+impl TypeMemo {
+    /// This memo for a coder on another thread, which keeps its additions apart.
+    pub(crate) fn for_trials(&self) -> Self {
+        Self {
+            types: Arc::clone(&self.types),
+            trial: Some(TrialTypes::default()),
+        }
+    }
+
+    pub(crate) fn take_trial(&mut self) -> TrialTypes {
+        self.trial.as_mut().map(core::mem::take).unwrap_or_default()
+    }
+
+    /// Adds the types of `trial`; `false`, without them, when the memo no longer
+    /// has what the trial read.
+    pub(crate) fn merge(&mut self, trial: TrialTypes) -> bool {
+        let mut seen = trial.seen.iter();
+        let same = seen.all(|(key, known)| self.types.get(key) == known.as_ref());
+        if same && !trial.added.is_empty() {
+            Arc::make_mut(&mut self.types).extend(trial.added);
+        }
+        same
+    }
+
+    pub(crate) fn clear(&mut self) {
+        Arc::make_mut(&mut self.types).clear();
+    }
+
+    pub(crate) fn get(&mut self, key: u64) -> Option<LumaType> {
+        let known = self.types.get(&key).copied();
+        let Some(TrialTypes { seen, added }) = &mut self.trial else {
+            return known;
+        };
+        let own = added.iter().rev().find(|(other, _)| *other == key);
+        own.map(|&(_, chosen)| chosen).or_else(|| {
+            seen.push((key, known));
+            known
+        })
+    }
+
+    pub(crate) fn insert(&mut self, key: u64, chosen: LumaType) {
+        match &mut self.trial {
+            Some(trial) => trial.added.push((key, chosen)),
+            None => {
+                Arc::make_mut(&mut self.types).insert(key, chosen);
+            }
+        }
+    }
+}
 
 impl SourceResidualCoder<'_> {
     /// The hash of what the type search of `tx` with `plan` reads, except the
@@ -182,8 +248,8 @@ impl SourceResidualCoder<'_> {
         tx: &TransformBlock,
         (key, plan): (Option<u64>, &LumaTypePlan<'_>),
     ) -> Result<Option<TransformDecision>> {
-        let known = key.and_then(|key| self.types.as_ref()?.get(&key));
-        let Some(&(tx_type, ist)) = known else {
+        let known = key.and_then(|key| self.types.as_mut()?.get(key));
+        let Some((tx_type, ist)) = known else {
             return Ok(None);
         };
         let tx = TransformBlock {

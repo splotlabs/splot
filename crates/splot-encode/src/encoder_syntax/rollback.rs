@@ -19,7 +19,6 @@
 
 use core::cell::RefCell;
 use core::ops::Range;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use super::samples::Saved;
@@ -79,6 +78,12 @@ impl SavedRow {
             .ok_or(STALE)
     }
 
+    /// The parts of the table that hold the first and the last entry.
+    fn parts(&self) -> [usize; 2] {
+        let first = self.slot as usize;
+        [first, first + usize::from(self.len).saturating_sub(1)].map(|entry| entry / CDF_PART)
+    }
+
     fn load(&mut self, row: &[u16]) {
         copy_row(&mut self.entries, row, row.len());
     }
@@ -121,9 +126,17 @@ pub(super) struct CdfJournal {
     epoch: u32,
     generation: u64,
     recording: bool,
+    /// A stamp for each [`CDF_PART`] entries of the table; it names their
+    /// contents after [`Self::stamp`].
+    parts: Vec<u64>,
+    /// For each stamped row the stamp it gave its parts, and theirs before.
+    parts_before: Vec<(u64, [u64; 2])>,
     #[cfg(debug_assertions)]
     snapshots: u32,
 }
+
+/// The entries of a part of the CDF table that has a stamp.
+const CDF_PART: usize = 64;
 
 impl CdfJournal {
     /// A journal for the rows of `cdfs`.
@@ -135,9 +148,43 @@ impl CdfJournal {
             epoch: 0,
             generation: 0,
             recording: false,
+            parts: vec![0; cdfs.rows_span().1.div_ceil(CDF_PART)],
+            parts_before: Vec::new(),
             #[cfg(debug_assertions)]
             snapshots: 0,
         }
+    }
+
+    /// Gives the parts of the rows logged since the last call the stamp
+    /// `stamp`, so that the stamps name the current contents of the table.
+    pub(super) fn stamp(&mut self, stamp: u64) {
+        for row in &self.rows[self.parts_before.len()..self.len] {
+            let parts = row.parts();
+            let before = parts.map(|part| self.parts[part]);
+            self.parts_before.push((stamp, before));
+            for part in parts {
+                self.parts[part] = stamp;
+            }
+        }
+        self.next_epoch();
+    }
+
+    /// Makes `to`, the table of this journal, equal to `from`, the stamped
+    /// table of the journal `other`; copies only parts with other stamps
+    /// unless `whole`. No mark of this journal is live after.
+    pub(super) fn copy(
+        &mut self,
+        to: &mut TileCdfSubset,
+        (other, from): (&Self, &TileCdfSubset),
+        whole: bool,
+    ) {
+        if whole {
+            to.copy_from(from);
+        } else if self.parts != other.parts {
+            to.copy_parts(from, CDF_PART, |part| self.parts[part] != other.parts[part]);
+        }
+        self.parts.copy_from_slice(&other.parts);
+        self.clear();
     }
 
     /// Logs `row` of the table at `base`, unless this epoch has.
@@ -182,6 +229,7 @@ impl CdfJournal {
     /// Forgets every mark.
     pub(super) fn clear(&mut self) {
         self.len = 0;
+        self.parts_before.clear();
         self.generation += 1;
         self.recording = false;
         self.next_epoch();
@@ -210,9 +258,27 @@ impl CdfJournal {
         for saved in self.rows[mark.min(self.len)..self.len].iter().rev() {
             saved.store(saved.row(cdfs)?);
         }
+        self.unstamp(mark);
         self.len = self.len.min(mark);
         self.next_epoch();
         Ok(())
+    }
+
+    /// Puts the stamps from before the rows after `mark` back. The rows before
+    /// `mark` that got the same stamp as one after it lose it too: it names
+    /// contents that the table no longer has.
+    fn unstamp(&mut self, mark: usize) {
+        let mut undone = 0;
+        while let Some(&(stamp, before)) = self.parts_before.last()
+            && (self.parts_before.len() > mark || stamp == undone)
+        {
+            undone = stamp;
+            self.parts_before.pop();
+            let parts = self.rows[self.parts_before.len()].parts();
+            for (part, before) in parts.into_iter().zip(before) {
+                self.parts[part] = before;
+            }
+        }
     }
 
     /// Appends each row reached since `mark` once, with its current contents.
@@ -251,7 +317,7 @@ impl CdfJournal {
 
     /// Whether this snapshot also checks its rollback against a whole copy.
     #[cfg(debug_assertions)]
-    fn sample(&mut self) -> bool {
+    pub(super) fn sample(&mut self) -> bool {
         self.snapshots = self.snapshots.wrapping_add(1);
         self.snapshots.wrapping_mul(0x9E37_79B9) >> 30 == 0
     }
@@ -352,7 +418,9 @@ pub struct SyntaxSnapshot {
     generation: u64,
     mark: usize,
     sdp: super::SdpPartitionState,
-    region: Rc<Region>,
+    /// The mark of the cell stamps; `None` for a [`IntraTileSyntax::snapshot_since`].
+    stamps: Option<(usize, u64)>,
+    region: Arc<Region>,
     #[cfg(debug_assertions)]
     check: Option<Box<WholeState>>,
 }
@@ -444,7 +512,8 @@ impl IntraTileSyntax {
             generation: start.generation,
             mark: self.journal.mark(),
             sdp: self.sdp,
-            region: Rc::clone(&start.region),
+            stamps: start.stamps,
+            region: Arc::clone(&start.region),
             #[cfg(debug_assertions)]
             check: self.check_state(&start.region.rows, &start.region.cols)?,
         })
@@ -471,6 +540,10 @@ impl IntraTileSyntax {
             &region.rows,
             &saved.block_decoded,
         );
+        match snapshot.stamps {
+            Some(mark) => self.stamps.restore(mark),
+            None => self.stamps.change(&region.rows, &region.cols),
+        }
         self.sdp = snapshot.sdp;
         self.recon.set_leaf(None);
         self.samples.restore(saved.samples.as_ref().ok_or(STALE)?)?;
@@ -488,6 +561,27 @@ impl IntraTileSyntax {
         Ok(())
     }
 
+    /// Whether another facade can copy the state of `snapshot`.
+    #[must_use]
+    pub(crate) const fn can_share(&self, snapshot: &SyntaxSnapshot) -> bool {
+        self.segments.is_none() && snapshot.stamps.is_some()
+    }
+
+    /// The snapshot `start` of another facade as one of this facade, whose
+    /// state is that of `start`.
+    pub(super) fn adopt(&mut self, start: &SyntaxSnapshot) -> SyntaxSnapshot {
+        self.sdp = start.sdp;
+        SyntaxSnapshot {
+            generation: self.journal.generation,
+            mark: self.journal.mark(),
+            sdp: self.sdp,
+            stamps: Some(self.stamps.mark()),
+            region: Arc::clone(&start.region),
+            #[cfg(debug_assertions)]
+            check: None,
+        }
+    }
+
     fn check_live(&self, snapshot: &SyntaxSnapshot) -> Result<()> {
         if snapshot.generation == self.journal.generation && snapshot.mark <= self.journal.len {
             Ok(())
@@ -496,9 +590,21 @@ impl IntraTileSyntax {
         }
     }
 
-    /// The neighbour cells and the samples cover the node and its chroma
-    /// reference block, which every chroma block a leaf under the node codes
-    /// lies in, from the 8x8 origin.
+    /// The luma 4x4 rows and columns of the cells and samples that the leaves
+    /// under `node` change: the node and its chroma reference block, which
+    /// every chroma block of such a leaf lies in, from the 8x8 origin.
+    pub(super) fn node_cells(&self, node: PartitionNode) -> Result<(Range<usize>, Range<usize>)> {
+        let (w, h) = node.dimensions()?;
+        let chroma = node.chroma_ref();
+        let size = chroma.size();
+        let (n4w, n4h) = (size.num_4x4_wide(), size.num_4x4_high());
+        let (sub_x, sub_y) = self.subsampling();
+        Ok((
+            node.row4().min(chroma.row()) & !sub_y..(node.row4() + h / 4).max(chroma.row() + n4h),
+            node.col4().min(chroma.col()) & !sub_x..(node.col4() + w / 4).max(chroma.col() + n4w),
+        ))
+    }
+
     fn save(
         &mut self,
         node: PartitionNode,
@@ -508,14 +614,8 @@ impl IntraTileSyntax {
     ) -> Result<SyntaxSnapshot> {
         let (w, h) = node.dimensions()?;
         let (x, y) = (node.col4() * 4, node.row4() * 4);
-        let chroma = node.chroma_ref();
-        let size = chroma.size();
-        let (n4w, n4h) = (size.num_4x4_wide(), size.num_4x4_high());
-        let (sub_x, sub_y) = self.subsampling();
-        let rows =
-            node.row4().min(chroma.row()) & !sub_y..(node.row4() + h / 4).max(chroma.row() + n4h);
-        let cols =
-            node.col4().min(chroma.col()) & !sub_x..(node.col4() + w / 4).max(chroma.col() + n4w);
+        let (rows, cols) = self.node_cells(node)?;
+        self.stamp_planned()?;
         self.intra_facts.grid_mut().enter_row(rows.start);
         self.visit_cells(&rows, &cols, Some(&mut buffers.cells), &Cells::default());
         let area = cell_area(&rows, &cols, 0);
@@ -537,7 +637,8 @@ impl IntraTileSyntax {
             generation: self.journal.generation,
             mark,
             sdp: self.sdp,
-            region: Rc::new(Region {
+            stamps: since.is_none().then_some(self.stamps.mark()),
+            region: Arc::new(Region {
                 rows,
                 cols,
                 palettes,
@@ -567,7 +668,7 @@ impl IntraTileSyntax {
     }
 
     /// `(subsampling_x, subsampling_y)` of the sequence.
-    fn subsampling(&self) -> (usize, usize) {
+    pub(super) fn subsampling(&self) -> (usize, usize) {
         let (x, y) = self.chroma.subsampling();
         (usize::from(x), usize::from(y))
     }
@@ -626,21 +727,8 @@ impl IntraTileSyntax {
 
     #[cfg(debug_assertions)]
     fn whole_state(&self, rows: &Range<usize>, cols: &Range<usize>) -> Result<WholeState> {
-        let area = cell_area(rows, cols, CHECK_MARGIN);
-        let mut samples = self.samples.save(area, [true; 3], None)?;
-        let (state, (sub_x, _)) = (&self.recon.block_decoded, self.subsampling());
-        let first = [cols.start, rows.start].map(|cell| cell - cell % state.sb_size4());
-        samples.keep_cells(|plane, x4, y4| {
-            let sub_x = if plane == 0 { 0 } else { sub_x };
-            let row = y4.checked_sub(first[1] >> state.sub_y(plane));
-            let row = row.filter(|&row| row < state.plane_rows(plane));
-            let col = x4.checked_sub(first[0] >> sub_x);
-            let col = col.filter(|&col| col < state.sb_size4() >> sub_x);
-            let cell = row.zip(col);
-            cell.is_none_or(|(row, col)| state.raw_rows(plane)[row] >> col & 1 != 0)
-        });
         Ok(WholeState {
-            samples,
+            samples: self.coded_samples(&self.samples, (rows, cols), CHECK_MARGIN)?,
             cdfs: self.cdfs.clone(),
             coeff: self.coeff.clone(),
             mi_sizes: self.mi_sizes.clone(),
@@ -664,6 +752,30 @@ impl IntraTileSyntax {
                 .as_ref()
                 .and_then(|inter| inter.tile.intrabc_debug_state()),
         })
+    }
+
+    /// The part of `samples` in the luma 4x4 `rows` x `cols`, widened by
+    /// `margin`, zero where this facade has no coded block.
+    #[cfg(debug_assertions)]
+    pub(super) fn coded_samples(
+        &self,
+        samples: &super::Samples,
+        (rows, cols): (&Range<usize>, &Range<usize>),
+        margin: usize,
+    ) -> Result<Saved> {
+        let mut samples = samples.save(cell_area(rows, cols, margin), [true; 3], None)?;
+        let (state, (sub_x, _)) = (&self.recon.block_decoded, self.subsampling());
+        let first = [cols.start, rows.start].map(|cell| cell - cell % state.sb_size4());
+        samples.keep_cells(|plane, x4, y4| {
+            let sub_x = if plane == 0 { 0 } else { sub_x };
+            let row = y4.checked_sub(first[1] >> state.sub_y(plane));
+            let row = row.filter(|&row| row < state.plane_rows(plane));
+            let col = x4.checked_sub(first[0] >> sub_x);
+            let col = col.filter(|&col| col < state.sb_size4() >> sub_x);
+            let cell = row.zip(col);
+            cell.is_none_or(|(row, col)| state.raw_rows(plane)[row] >> col & 1 != 0)
+        });
+        Ok(samples)
     }
 }
 
@@ -760,274 +872,6 @@ impl IntraTileSyntax {
             self.cdfs.blend_three_to_one(&edge.cdfs);
         } else {
             self.cdfs.copy_from(&edge.cdfs);
-        }
-    }
-
-    /// Whether `self` can be synced into parallel leaf-trial workers.
-    #[must_use]
-    pub(crate) const fn can_sync_for_trial(&self) -> bool {
-        self.segments.is_none()
-    }
-
-    /// Baseline inter checkpoint of an untouched tile facade (`leaves = 1`).
-    #[must_use]
-    pub(crate) fn empty_inter_sync(&self) -> EmptyInterSync {
-        EmptyInterSync(self.inter_snapshot((0, 0, 0, 0), None))
-    }
-
-    /// Snapshots `leaf`'s partition node on a worker facade.
-    pub(crate) fn snapshot_leaf(&mut self, leaf: &super::LeafBlock) -> Result<SyntaxSnapshot> {
-        self.snapshot(PartitionNode(
-            leaf.call,
-            leaf.frontier.chroma_ref_geometry(),
-        ))
-    }
-
-    /// Saves causal state for `leaf` into `slot`: once per superblock for tile
-    /// state outside the superblock, and a superblock-local delta per leaf.
-    #[inline(never)]
-    pub(crate) fn save_trial_sync(
-        &mut self,
-        leaf: &super::LeafBlock,
-        need_inter: bool,
-        empty: &EmptyInterSync,
-        next_id: impl Fn() -> u64,
-        slot: &mut Option<TrialSync>,
-    ) -> Result<()> {
-        let sb4 = self.sb_size4;
-        let (sb_r, sb_c) = (
-            leaf.row4() - leaf.row4() % sb4,
-            leaf.col4() - leaf.col4() % sb4,
-        );
-        let sb_rows = sb_r..(sb_r + sb4).min(self.tile.0.end);
-        let sb_cols = sb_c..(sb_c + sb4).min(self.tile.1.end);
-        self.intra_facts.grid_mut().enter_row(sb_rows.start);
-        let cur_palettes = self.mi_sizes.palettes_mut().len();
-        let refresh_base = slot.as_ref().is_none_or(|s| {
-            s.local_gen != self.journal.generation
-                || s.sb_rows != sb_rows
-                || s.sb_cols != sb_cols
-                || cur_palettes < s.base_palettes
-        });
-        let sync = match slot {
-            Some(s) => s,
-            None => slot.insert(TrialSync::new(&self.cdfs, &self.recon.block_decoded, self)),
-        };
-        if refresh_base {
-            let (x0, y0) = (
-                (sb_c * 4).saturating_sub(16) & !7,
-                (sb_r * 4).saturating_sub(16) & !7,
-            );
-            let border = (
-                x0,
-                y0,
-                (sb_c + sb4 * 2) * 4 + 16 - x0,
-                (sb_r + sb4) * 4 + 16 - y0,
-            );
-            sync.base_samples = Some(self.samples.save(
-                border,
-                [true; 3],
-                sync.base_samples.take(),
-            )?);
-            sync.base_bd.clone_from(&self.recon.block_decoded);
-            sync.base_coeff.clone_from(&self.coeff);
-            sync.base_mi_sizes.clone_from(&self.mi_sizes);
-            sync.base_intra_facts.clone_from(&self.intra_facts);
-            let tile_area = (
-                self.tile.1.start * 4,
-                self.tile.0.start * 4,
-                self.tile.1.len() * 4,
-                self.tile.0.len() * 4,
-            );
-            sync.base_inter = self.inter_snapshot(tile_area, Some(&empty.0));
-            sync.base_palettes = cur_palettes;
-            sync.local_gen = self.journal.generation;
-            sync.sb_rows = sb_rows.clone();
-            sync.sb_cols = sb_cols.clone();
-            sync.sb_id = next_id();
-        }
-        sync.leaf.clear();
-        self.visit_cells(
-            &sb_rows,
-            &sb_cols,
-            Some(&mut sync.leaf.cells),
-            &Cells::default(),
-        );
-        let sb_area = (sb_c * 4, sb_r * 4, sb_cols.len() * 4, sb_rows.len() * 4);
-        let coded = self.coded_planes(&sb_rows, &sb_cols);
-        sync.leaf.samples = Some(
-            self.samples
-                .save(sb_area, coded, sync.leaf.samples.take())?,
-        );
-        let palettes = &self.mi_sizes.palettes_mut()[sync.base_palettes..];
-        sync.leaf.palettes.extend_from_slice(palettes);
-        let state = &self.recon.block_decoded;
-        for (plane, rows) in block_decoded_rows(state, &sb_rows).into_iter().enumerate() {
-            if !rows.is_empty() {
-                sync.leaf
-                    .block_decoded
-                    .extend_from_slice(&state.raw_rows(plane)[rows]);
-            }
-        }
-        sync.cdfs.copy_from(&self.cdfs);
-        sync.has_inter = need_inter && self.inter.is_some();
-        if sync.has_inter {
-            sync.leaf_inter = self.inter_snapshot(sb_area, Some(&empty.0));
-            sync.luma_only = self.inter.as_ref().is_some_and(|i| i.tile.luma_only);
-        }
-        sync.sdp = self.sdp;
-        sync.delta_q = self.delta_q;
-        sync.tools_qindex = self.tools.qindex;
-        sync.scalar_trial = self.tools.scalar_trial;
-        sync.flags = self.trial_flags();
-        sync.palette_map.clone_from(&self.palette_map);
-        sync.palette_unit.clone_from(&self.palette_unit);
-        sync.call_id = next_id();
-        Ok(())
-    }
-
-    /// Loads `sync` into a worker facade in place before evaluating leaf trials.
-    #[inline(never)]
-    pub(crate) fn load_trial_sync(&mut self, sync: &TrialSync, synced_sb: &mut u64) -> Result<()> {
-        if *synced_sb != sync.sb_id {
-            self.enter_inter_superblock(sync.sb_rows.start);
-            self.intra_facts.grid_mut().enter_row(sync.sb_rows.start);
-            self.samples
-                .restore(sync.base_samples.as_ref().ok_or(STALE)?)?;
-            self.recon.block_decoded.clone_from(&sync.base_bd);
-            self.coeff.clone_from(&sync.base_coeff);
-            self.mi_sizes.clone_from(&sync.base_mi_sizes);
-            self.intra_facts.clone_from(&sync.base_intra_facts);
-            self.inter_restore(&sync.base_inter);
-            *synced_sb = sync.sb_id;
-        }
-        self.cdfs.copy_from(&sync.cdfs);
-        if !self.visit_cells(&sync.sb_rows, &sync.sb_cols, None, &sync.leaf.cells) {
-            return Err(STALE);
-        }
-        let palettes = self.mi_sizes.palettes_mut();
-        palettes.truncate(sync.base_palettes);
-        palettes.extend_from_slice(&sync.leaf.palettes);
-        restore_block_decoded_rows(
-            &mut self.recon.block_decoded,
-            &sync.sb_rows,
-            &sync.leaf.block_decoded,
-        );
-        self.samples
-            .restore(sync.leaf.samples.as_ref().ok_or(STALE)?)?;
-        if sync.has_inter {
-            self.inter_restore(&sync.leaf_inter);
-            if let Some(inter) = &mut self.inter {
-                inter.tile.luma_only = sync.luma_only;
-            }
-        }
-        self.recon.set_leaf(None);
-        self.journal.clear();
-        self.sdp = sync.sdp;
-        self.delta_q = sync.delta_q;
-        self.tools.qindex = sync.tools_qindex;
-        self.tools.scalar_trial = sync.scalar_trial;
-        if let Some(inter) = &mut self.inter {
-            inter.tile.set_qindex(sync.tools_qindex);
-        }
-        self.set_trial_flags(sync.flags);
-        self.palette_map.clone_from(&sync.palette_map);
-        self.palette_unit.clone_from(&sync.palette_unit);
-        Ok(())
-    }
-
-    const fn trial_flags(&self) -> TrialFlags {
-        TrialFlags {
-            cctx_leaf: self.cctx_leaf,
-            fsc_leaf: self.fsc_leaf,
-            dpcm_leaf: self.dpcm_leaf,
-            next_dpcm: self.next_dpcm,
-            lossless_tx_size_leaf: self.lossless_tx_size_leaf,
-            next_lossless_tx_size: self.next_lossless_tx_size,
-            skip_pixel_recon: self.skip_pixel_recon,
-        }
-    }
-
-    fn set_trial_flags(&mut self, flags: TrialFlags) {
-        self.cctx_leaf = flags.cctx_leaf;
-        self.fsc_leaf = flags.fsc_leaf;
-        self.dpcm_leaf = flags.dpcm_leaf;
-        self.next_dpcm = flags.next_dpcm;
-        self.lossless_tx_size_leaf = flags.lossless_tx_size_leaf;
-        self.next_lossless_tx_size = flags.next_lossless_tx_size;
-        self.skip_pixel_recon = flags.skip_pixel_recon;
-    }
-}
-
-/// Baseline inter checkpoint of a fresh tile facade (`leaves = 1`).
-pub(crate) struct EmptyInterSync(super::inter::InterSnapshot);
-
-#[derive(Clone, Copy)]
-struct TrialFlags {
-    cctx_leaf: bool,
-    fsc_leaf: bool,
-    dpcm_leaf: [Option<splot_recon::DpcmDirection>; 2],
-    next_dpcm: super::dpcm::Dpcm,
-    lossless_tx_size_leaf: bool,
-    next_lossless_tx_size: bool,
-    skip_pixel_recon: bool,
-}
-
-/// Reusable two-tier causal state synced into parallel leaf-trial workers.
-pub(crate) struct TrialSync {
-    pub(crate) sb_id: u64,
-    pub(crate) call_id: u64,
-    local_gen: u64,
-    sb_rows: Range<usize>,
-    sb_cols: Range<usize>,
-    base_samples: Option<Saved>,
-    base_bd: TileBlockDecodedState,
-    base_coeff: super::TileCoeffContextState,
-    base_mi_sizes: super::TileMiSizeState,
-    base_intra_facts: super::TileIntraFactsState,
-    base_inter: super::inter::InterSnapshot,
-    base_palettes: usize,
-    leaf: Buffers,
-    cdfs: TileCdfSubset,
-    leaf_inter: super::inter::InterSnapshot,
-    has_inter: bool,
-    luma_only: bool,
-    sdp: super::SdpPartitionState,
-    delta_q: super::delta_q::DeltaQ,
-    tools_qindex: u32,
-    scalar_trial: bool,
-    flags: TrialFlags,
-    palette_map: Vec<u8>,
-    palette_unit: Vec<u8>,
-}
-
-impl TrialSync {
-    fn new(cdfs: &TileCdfSubset, bd: &TileBlockDecodedState, s: &IntraTileSyntax) -> Self {
-        Self {
-            sb_id: 0,
-            call_id: 0,
-            local_gen: u64::MAX,
-            sb_rows: 0..0,
-            sb_cols: 0..0,
-            base_samples: None,
-            base_bd: bd.clone(),
-            base_coeff: s.coeff.clone(),
-            base_mi_sizes: s.mi_sizes.clone(),
-            base_intra_facts: s.intra_facts.clone(),
-            base_inter: None,
-            base_palettes: 0,
-            leaf: Buffers::default(),
-            cdfs: cdfs.clone(),
-            leaf_inter: None,
-            has_inter: false,
-            luma_only: false,
-            sdp: s.sdp,
-            delta_q: s.delta_q,
-            tools_qindex: s.tools.qindex,
-            scalar_trial: s.tools.scalar_trial,
-            flags: s.trial_flags(),
-            palette_map: Vec::new(),
-            palette_unit: Vec::new(),
         }
     }
 }

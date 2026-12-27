@@ -241,6 +241,19 @@ impl TileMiSizeState {
         (cache, len)
     }
 
+    /// The spans of the left and above lines along luma 4x4 `rows` x `cols`.
+    fn region(&self, rows: &Range<usize>, cols: &Range<usize>) -> [Range<usize>; 2] {
+        let local = |r: &Range<usize>, o: usize, l: usize| {
+            r.start.saturating_sub(o).min(l)..r.end.saturating_sub(o).min(l)
+        };
+        let r = local(rows, self.origin_row, self.rows);
+        let start = (self.origin_row + r.start) % SB_ROW_SPAN;
+        [
+            start..(start + r.len()).min(SB_ROW_SPAN),
+            local(cols, self.origin_col, self.above_len),
+        ]
+    }
+
     #[inline]
     pub fn visit_region(
         &mut self,
@@ -249,15 +262,7 @@ impl TileMiSizeState {
         mut visit: impl FnMut(&mut [u8]),
         mut visit_facts: impl FnMut(&mut [IntraFacts]),
     ) {
-        let local = |r: &Range<usize>, o: usize, l: usize| {
-            r.start.saturating_sub(o).min(l)..r.end.saturating_sub(o).min(l)
-        };
-        let (r, c) = (
-            local(&rows, self.origin_row, self.rows),
-            local(cols, self.origin_col, self.above_len),
-        );
-        let start = (self.origin_row + r.start) % SB_ROW_SPAN;
-        let r = start..(start + r.len()).min(SB_ROW_SPAN);
+        let [r, c] = self.region(&rows, cols);
         for plane in [LUMA_PLANE, CHROMA_PLANE] {
             let above = self.above_base(plane);
             visit(&mut self.left[plane][r.clone()]);
@@ -265,6 +270,20 @@ impl TileMiSizeState {
         }
         visit_facts(&mut self.left_facts[r]);
         visit_facts(&mut self.above_facts[c]);
+    }
+
+    /// Copies the palettes and the lines along luma 4x4 `rows` x `cols` from `other`, a state of
+    /// the same tile.
+    pub fn copy_region(&mut self, other: &Self, rows: &Range<usize>, cols: &Range<usize>) {
+        let [r, c] = self.region(rows, cols);
+        for plane in [LUMA_PLANE, CHROMA_PLANE] {
+            let above = self.above_base(plane) + c.start..self.above_base(plane) + c.end;
+            self.left[plane][r.clone()].copy_from_slice(&other.left[plane][r.clone()]);
+            self.above[above.clone()].copy_from_slice(&other.above[above]);
+        }
+        self.palettes.clone_from(&other.palettes);
+        self.left_facts[r.clone()].copy_from_slice(&other.left_facts[r]);
+        self.above_facts[c.clone()].copy_from_slice(&other.above_facts[c]);
     }
 
     #[expect(clippy::inline_always, reason = "measured: once per decoded leaf")]

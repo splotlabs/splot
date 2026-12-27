@@ -141,8 +141,6 @@ pub(crate) struct TrialScratch {
     leaves: HashMap<(usize, usize, usize), Vec<(LeafBlock, LeafChoice)>>,
     modes: md_cache::MdModeCache,
     memo: PartitionMemo<PartitionNode>,
-    pub(crate) par_md: Option<ParMd>,
-    trial_sync: Option<crate::encoder_syntax::TrialSync>,
 }
 
 /// Codes partition and leaf trials into the facade of one superblock search.
@@ -179,8 +177,6 @@ pub(crate) struct TrialCoder<'a, 'b> {
     tree: Option<ScreenTree>,
     /// What a first search found, which limits the shapes of this one.
     shapes: ShapeCosts,
-    par_md: Option<ParMd>,
-    trial_sync: Option<crate::encoder_syntax::TrialSync>,
 }
 
 impl<'a, 'b> TrialCoder<'a, 'b> {
@@ -226,8 +222,6 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
             modes: scratch.modes,
             tree: None,
             shapes: ShapeCosts::default(),
-            par_md: scratch.par_md,
-            trial_sync: scratch.trial_sync,
         }
     }
 
@@ -238,8 +232,6 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
             leaves: self.leaves,
             modes: self.modes,
             memo: PartitionMemo::default(),
-            par_md: self.par_md,
-            trial_sync: self.trial_sync,
         }
     }
 
@@ -395,15 +387,8 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
             let mut copy = u128::MAX;
             let traced = self.coder.trace.as_ref().map_or(0, SearchTrace::len);
             let mut winner = 0;
-            let par =
-                self.eval_candidates_parallel(leaf, &candidates, &planes, start, candidate)?;
-            for (index, &choice) in candidates.iter().enumerate() {
-                let j = match &par {
-                    Some(costs) => costs[index],
-                    None => {
-                        self.staged_trial_cost(leaf, choice, planes.clone(), start, candidate)?
-                    }
-                };
+            let costs = self.trial_costs(leaf, &candidates, &planes, start, candidate)?;
+            for (index, (&choice, j)) in candidates.iter().zip(costs).enumerate() {
                 if choice.intrabc.is_some() {
                     copy = copy.min(j);
                 }
@@ -452,16 +437,9 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         if keep == 0 || candidates.len() <= keep {
             return Ok(candidates);
         }
-        let mut ranked = Vec::with_capacity(candidates.len());
         let traced = self.coder.trace.as_ref().map_or(0, SearchTrace::len);
-        let par = self.eval_candidates_parallel(leaf, &candidates, &planes, start, true)?;
-        for (index, &choice) in candidates.iter().enumerate() {
-            let cost = match &par {
-                Some(costs) => costs[index],
-                None => self.staged_trial_cost(leaf, choice, planes.clone(), start, true)?,
-            };
-            ranked.push((cost, index));
-        }
+        let costs = self.trial_costs(leaf, &candidates, &planes, start, true)?;
+        let mut ranked: Vec<(u128, usize)> = costs.into_iter().zip(0..).collect();
         ranked.sort_unstable();
         #[cfg(test)]
         MDS1_PRUNED.set(MDS1_PRUNED.get() + ranked.len() - keep);
@@ -2447,4 +2425,4 @@ pub(crate) mod md_cache;
 mod md_intra;
 #[path = "par_md.rs"]
 mod par_md;
-pub(crate) use par_md::ParMd;
+pub(crate) use par_md::TrialWorkers;

@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use parking_lot::{Mutex, RwLock};
 
@@ -17,10 +18,15 @@ use crate::scoped::ScopedTask;
 use crate::thread_count::ThreadCount;
 use crate::wake::{IdleWake, Line, WaitOutcome, WaitSignal, on_worker_stack};
 
+/// How long an idle thread spins before it parks: about the time to park and wake again.
+const SPIN_TIME: Duration = Duration::from_micros(20);
+
 thread_local! {
     static CURRENT_POOL: RefCell<Option<Weak<PoolCore>>> = const { RefCell::new(None) };
     /// Whether the jobs this thread starts are urgent.
     static URGENT: Cell<bool> = const { Cell::new(false) };
+    /// The index of this thread in its pool.
+    static WORKER: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 fn current_pool_core() -> Option<Arc<PoolCore>> {
@@ -220,6 +226,8 @@ struct PoolCore {
     jobs: RwLock<Vec<Arc<PoolJob>>>,
     /// The number of urgent `jobs`.
     urgent: Line<AtomicUsize>,
+    /// The threads that wait for an item.
+    idle: Line<AtomicUsize>,
     helpers: WaitSignal,
 }
 
@@ -276,6 +284,7 @@ impl PoolCore {
         CURRENT_POOL.with_borrow_mut(|slot| *slot = Some(Arc::downgrade(self)));
         let _worker_guard = PoolWorkerGuard;
         self.wake.register_current(index);
+        WORKER.set(Some(index));
         let background = self.background.as_ref();
         let background = background.filter(|&&(threads, _)| index < threads);
         let mut from_wake = false;
@@ -292,7 +301,10 @@ impl PoolCore {
             if ran || background.is_some_and(|(_, part)| part()) {
                 continue;
             }
-            match self.wake.wait_for_work(index, seen, || {}) {
+            self.idle.0.fetch_add(1, Ordering::Relaxed);
+            let outcome = self.wake.wait_for_work(index, seen, || {});
+            self.idle.0.fetch_sub(1, Ordering::Relaxed);
+            match outcome {
                 WaitOutcome::Spun => {}
                 WaitOutcome::Woken => from_wake = true,
                 WaitOutcome::Shutdown => break,
@@ -365,13 +377,14 @@ impl WorkerPool {
     ) -> Result<Self, ParallelError> {
         let threads = thread_count.resolve();
         let spawned = threads.get() + usize::from(background.is_some());
-        let wake = Arc::new(IdleWake::new(spawned));
+        let wake = Arc::new(IdleWake::new(spawned, SPIN_TIME));
         let core = Arc::new(PoolCore {
             wake: Arc::clone(&wake),
             background: background.map(|part| (threads.get(), part)),
             jobs_epoch: Line(AtomicU64::new(1)),
             jobs: RwLock::new(Vec::with_capacity(4)),
             urgent: Line(AtomicUsize::new(0)),
+            idle: Line(AtomicUsize::new(0)),
             helpers: WaitSignal::default(),
         });
         let workers = wake.spawn_workers(spawned, "splot-worker", true, |index| {
@@ -399,6 +412,20 @@ impl WorkerPool {
     /// Wakes a thread without a job for one part of the background work.
     pub fn wake_background(&self) {
         self.inner.core.wake.wake_many(1);
+    }
+
+    /// The index of the calling thread among the threads of its pool, for state that it reuses.
+    #[must_use]
+    #[inline]
+    pub fn worker_index() -> Option<usize> {
+        WORKER.get()
+    }
+
+    /// The threads that wait for an item now, so a caller can split its work only for them.
+    #[must_use]
+    #[inline]
+    pub fn idle(&self) -> usize {
+        self.inner.core.idle.0.load(Ordering::Relaxed)
     }
 
     /// The resolved worker count.
@@ -454,7 +481,9 @@ impl WorkerPool {
         core.helpers.wake();
         if in_pool && self.own_items {
             while job.drain(core, None) {}
-            job.wait_done();
+            if !core.wake.spin_until(|| job.is_done()) {
+                job.wait_done();
+            }
         } else if in_pool {
             Self::help_until_done(job, core, Some(job));
         } else if let Some(own_core) = foreign_core {
@@ -943,6 +972,25 @@ mod tests {
             (depth, sums)
         });
         assert!(depths.iter().all(|got| *got == (1, vec![0, 1, 2])));
+    }
+
+    #[test]
+    fn short_jobs_for_the_idle_threads_lose_no_wake() {
+        for threads in [2, 3, 8] {
+            let p = pool(threads);
+            let count = |_| {
+                assert!(p.idle() < threads);
+                let round = |_| p.own_items().map_range(p.idle() + 1, |item| item + 1);
+                (0..20_000)
+                    .map(round)
+                    .filter(|items| items.contains(&1))
+                    .count()
+            };
+            assert_eq!(p.map_range(1, count), [20_000]);
+            while p.idle() < threads {
+                std::thread::yield_now();
+            }
+        }
     }
 
     #[test]

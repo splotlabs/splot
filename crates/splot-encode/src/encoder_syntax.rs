@@ -81,6 +81,7 @@ mod parity;
 mod region;
 mod rollback;
 mod samples;
+mod search_state;
 pub(crate) use samples::{ReconFrame, ReferenceLuma, Samples, Saved, TileRecon, front};
 mod segment;
 mod tcq;
@@ -103,7 +104,6 @@ pub use intrabc::{IntrabcModes, IntrabcVectors};
 pub use palette::{PALETTE_COLORS, Palette};
 pub use parity::ParityHiding;
 use rollback::CdfJournal;
-pub(crate) use rollback::{EmptyInterSync, TrialSync};
 pub use rollback::{SuperblockEdge, SyntaxSnapshot};
 pub(crate) use samples::{CompoundBound, CompoundQuery, Direction, FastIntraBlock, LumaRect};
 pub use splot_decode::codec_shared::prediction::chroma::cfl::{CFL_FILTERS_420, CFL_FILTERS_422};
@@ -966,6 +966,7 @@ pub struct IntraTileSyntax {
     intra_facts: TileIntraFactsState,
     inter: Option<inter::InterLeafState>,
     journal: CdfJournal,
+    stamps: search_state::Stamps,
     sdp: SdpPartitionState,
     tile: (Range<usize>, Range<usize>),
     delta_q: delta_q::DeltaQ,
@@ -1112,6 +1113,7 @@ impl IntraTileSyntax {
                 .map_err(rule("neighbour state"))?,
             inter,
             journal,
+            stamps: search_state::Stamps::new(sb_size4),
             sdp: SdpPartitionState::default(),
             tile: (rows, cols),
             delta_q,
@@ -1169,6 +1171,7 @@ impl IntraTileSyntax {
             .block_decoded
             .clear_superblock(root.0.r(), root.0.c());
         self.enter_inter_superblock(root.0.r());
+        self.stamps.begin((root.0.r(), root.0.c()));
         self.begin_delta_q();
     }
 

@@ -9,6 +9,7 @@ use std::panic::resume_unwind;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Arc, OnceLock};
 use std::thread::{JoinHandle, Thread};
+use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 
@@ -203,6 +204,7 @@ pub(crate) struct IdleWake {
     shutdown: Line<AtomicBool>,
     state: Line<Mutex<WakeState>>,
     spin_tries: usize,
+    spin_time: Duration,
     tickets: Box<[AtomicBool]>,
     threads: Box<[OnceLock<Thread>]>,
 }
@@ -214,13 +216,14 @@ impl Drop for IdleWake {
 }
 
 impl IdleWake {
-    pub(crate) fn new(workers: usize) -> Self {
+    /// The wake state of `workers` threads that spin for `spin_time` before they park.
+    pub(crate) fn new(workers: usize, spin_time: Duration) -> Self {
         LIVE_WAKES.fetch_add(1, Ordering::Relaxed);
         let host = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
-        let spin_tries = if workers <= host {
-            DEFAULT_SPIN_TRIES
+        let (spin_tries, spin_time) = if workers <= host {
+            (DEFAULT_SPIN_TRIES, spin_time)
         } else {
-            0
+            (0, Duration::ZERO)
         };
         Self {
             work_epoch: Line(AtomicU64::new(1)),
@@ -233,6 +236,7 @@ impl IdleWake {
                 baton: 0,
             })),
             spin_tries,
+            spin_time,
             tickets: (0..workers).map(|_| AtomicBool::new(false)).collect(),
             threads: (0..workers).map(|_| OnceLock::new()).collect(),
         }
@@ -264,6 +268,23 @@ impl IdleWake {
     pub(crate) fn register_current(&self, worker: usize) {
         if let Some(slot) = self.threads.get(worker) {
             let _ = slot.set(std::thread::current());
+        }
+    }
+
+    /// Spins until `done`, at most for the spin time of the threads; returns whether it is done.
+    #[inline]
+    pub(crate) fn spin_until(&self, done: impl Fn() -> bool) -> bool {
+        let start = (self.spin_time > Duration::ZERO).then(Instant::now);
+        loop {
+            for _ in 0..self.spin_tries {
+                std::hint::spin_loop();
+                if done() {
+                    return true;
+                }
+            }
+            if start.is_none_or(|start| start.elapsed() >= self.spin_time) {
+                return false;
+            }
         }
     }
 
@@ -475,15 +496,12 @@ impl IdleWake {
         seen: u64,
         before_park: impl FnOnce(),
     ) -> WaitOutcome {
-        for _ in 0..self.spin_tries {
-            std::hint::spin_loop();
-            if self.work_epoch.0.load(Ordering::Acquire) != seen || self.is_shutdown() {
-                return if self.is_shutdown() {
-                    WaitOutcome::Shutdown
-                } else {
-                    WaitOutcome::Spun
-                };
-            }
+        if self.spin_until(|| self.epoch() != seen || self.is_shutdown()) {
+            return if self.is_shutdown() {
+                WaitOutcome::Shutdown
+            } else {
+                WaitOutcome::Spun
+            };
         }
         let Some(ticket) = self.tickets.get(worker) else {
             return WaitOutcome::Shutdown;

@@ -3,7 +3,7 @@
 
 //! Reconstructed samples that a snapshot or a superblock edge keeps.
 
-use splot_recon::{PlaneId, PlaneRect, ReconSample};
+use splot_recon::{CurrentFrameSurface, PlaneId, PlaneRect, ReconSample};
 
 use super::{EncoderSyntaxError, LumaRect, Result, Samples, TileSamples, rule};
 use crate::frame::{ByDepth, by_depth};
@@ -67,6 +67,17 @@ impl Samples {
         })
     }
 
+    /// Copies the luma rectangle `area` of each plane from `from`, a
+    /// reconstruction of the same frame.
+    pub(in crate::encoder_syntax) fn copy_area(
+        &mut self,
+        from: &Self,
+        area: LumaRect,
+    ) -> Result<()> {
+        let pair = self.as_mut().zip(from.as_ref());
+        by_depth!(pair.map_err(rule("copied samples"))?, (tile, from) => tile.copy_area(from, area))
+    }
+
     /// Puts what [`Self::save`] read back.
     pub(in crate::encoder_syntax) fn restore(&mut self, saved: &Saved) -> Result<()> {
         let pair = self.as_mut().zip(saved.as_ref());
@@ -75,14 +86,13 @@ impl Samples {
 }
 
 impl<T: ReconSample> TileSamples<T> {
-    fn save(
+    /// The planes that `kept` names, each with its part of the luma rectangle,
+    /// clipped to storage.
+    fn plane_rects(
         &self,
         (x, y, w, h): LumaRect,
         kept: [bool; 3],
-        mut saved: SavedSamples<T>,
-    ) -> Result<SavedSamples<T>> {
-        saved.rects.clear();
-        saved.data.clear();
+    ) -> Result<impl Iterator<Item = (PlaneId, PlaneRect)> + use<T>> {
         let format = self.info().pixel_format();
         let chroma = [format.subsampling_x(), format.subsampling_y()].map(usize::from);
         let planes = [
@@ -90,29 +100,60 @@ impl<T: ReconSample> TileSamples<T> {
             (PlaneId::U, chroma, kept[1]),
             (PlaneId::V, chroma, kept[2]),
         ];
+        let mut rects = [None; 3];
         let count = if format.is_monochrome() { 1 } else { 3 };
-        for &(id, [sx, sy], kept) in &planes[..count] {
+        for (rect, (id, [sx, sy], kept)) in rects.iter_mut().zip(&planes[..count]) {
             if !kept {
                 continue;
             }
-            let plane = self.workspace.plane(id).map_err(rule("snapshot plane"))?;
+            let plane = self.workspace.plane(*id).map_err(rule("snapshot plane"))?;
             let size = plane.storage_size();
             let (px, py) = ((x & !(4 * sx)) >> sx, (y & !(4 * sy)) >> sy);
             let right = (x + w).div_ceil(1 << sx).min(size.width());
             let bottom = (y + h).div_ceil(1 << sy).min(size.height());
             let (pw, ph) = (right.saturating_sub(px), bottom.saturating_sub(py));
-            if pw == 0 || ph == 0 {
-                continue;
+            if pw != 0 && ph != 0 {
+                let area = PlaneRect::new(px, py, pw, ph).map_err(rule("snapshot rect"))?;
+                *rect = Some((*id, area));
             }
-            let rect = PlaneRect::new(px, py, pw, ph).map_err(rule("snapshot rect"))?;
+        }
+        Ok(rects.into_iter().flatten())
+    }
+
+    fn save(
+        &self,
+        area: LumaRect,
+        kept: [bool; 3],
+        mut saved: SavedSamples<T>,
+    ) -> Result<SavedSamples<T>> {
+        saved.rects.clear();
+        saved.data.clear();
+        for (id, rect) in self.plane_rects(area, kept)? {
             let rows = self.workspace.rect_rows(id, rect);
-            saved.data.reserve(pw * ph);
+            saved.data.reserve(rect.width() * rect.height());
             for row in rows.map_err(rule("snapshot rows"))? {
                 saved.data.extend_from_slice(row);
             }
             saved.rects.push((id, rect));
         }
         Ok(saved)
+    }
+
+    /// Copies the luma rectangle `area` of each plane from `from`, a
+    /// reconstruction of the same frame.
+    fn copy_area(&mut self, from: &Self, area: LumaRect) -> Result<()> {
+        for (id, rect) in from.plane_rects(area, [true; 3])? {
+            let rows = from.workspace.rect_rows(id, rect);
+            let mut surface = CurrentFrameSurface::Frame(&mut self.workspace);
+            let (to, stride) = surface.rect_mut(id, rect).ok_or(SHORT)?;
+            for (to, from) in to
+                .chunks_mut(stride)
+                .zip(rows.map_err(rule("copied rows"))?)
+            {
+                to.get_mut(..from.len()).ok_or(SHORT)?.copy_from_slice(from);
+            }
+        }
+        Ok(())
     }
 
     fn restore(&mut self, saved: &SavedSamples<T>) -> Result<()> {

@@ -80,6 +80,29 @@ pub(crate) struct GridEdge {
     models: Vec<[i32; 6]>,
 }
 
+/// The state of an [`EncoderInterTile`] that the leaves of a superblock change.
+pub(crate) struct InterSearchState<'a> {
+    grid: &'a NeighbourMvGrid,
+    warp_bank: &'a WarpParamBank,
+    ref_mv_bank: &'a Option<RefMvBank>,
+    tip_records: &'a [TemporalMotionBlock],
+    before: (usize, usize, usize),
+}
+
+#[cfg(debug_assertions)]
+impl InterSearchState<'_> {
+    /// Whether the grids of both states name the same leaves.
+    pub(crate) fn same_cells(&self, other: &Self) -> bool {
+        self.grid.planes().cells == other.grid.planes().cells
+    }
+}
+
+/// Makes `to` equal to `from`; the first `kept` entries are equal already.
+fn take_after<T: Copy>(to: &mut Vec<T>, from: &[T], kept: usize) {
+    to.truncate(kept);
+    to.extend_from_slice(from.get(kept..).unwrap_or_default());
+}
+
 /// One published leaf: `(r, c, n4w, n4h)`, the references of an inter leaf,
 /// and its resolved motion vectors.
 type PublishedLeaf = (
@@ -421,6 +444,8 @@ pub(crate) struct EncoderInterTile {
     /// The § 7.22 records of the published TIP leaves, which the decoder
     /// derives per TIP unit.
     tip_records: Vec<TemporalMotionBlock>,
+    /// The grid leaves and models and the TIP records before the superblock.
+    before_superblock: (usize, usize, usize),
     /// The unit records a TIP trial derives and drops, kept for reuse.
     tip_trial_records: Vec<TemporalMotionBlock>,
     tip_scratch: tip::TipReconstructScratch,
@@ -628,6 +653,7 @@ impl EncoderInterTile {
             bit_depth,
             tip_ref_pair,
             tip_records: Vec::new(),
+            before_superblock: (0, 0, 0),
             tip_trial_records: Vec::new(),
             tip_scratch: tip::TipReconstructScratch::default(),
             refined: mc::RefinedUnits::default(),
@@ -709,6 +735,12 @@ impl EncoderInterTile {
     pub(crate) fn enter_superblock(&mut self, row: usize) {
         self.clear_leaf_caches();
         self.grid.enter_sb_row(row);
+        let planes = self.grid.planes();
+        self.before_superblock = (
+            planes.leaves.len(),
+            planes.models.len(),
+            self.tip_records.len(),
+        );
     }
 
     #[inline]
@@ -834,6 +866,66 @@ impl EncoderInterTile {
                 self.tip_records.get(kept..).unwrap_or_default().to_vec(),
             ),
         }
+    }
+
+    /// The state that the leaves of a superblock change, borrowed for
+    /// [`Self::copy_search_state`] on any thread.
+    pub(crate) fn search_state(&self) -> InterSearchState<'_> {
+        InterSearchState {
+            grid: &self.grid,
+            warp_bank: &self.warp_bank,
+            ref_mv_bank: &self.ref_mv_bank,
+            tip_records: &self.tip_records,
+            before: self.before_superblock,
+        }
+    }
+
+    /// Takes the state of `from`, a tile state of the same tile in the
+    /// superblock at luma 4x4 row `row` with `qindex`: the grid cells of
+    /// `cells`, or all without it.
+    pub(crate) fn copy_search_state(
+        &mut self,
+        from: &InterSearchState<'_>,
+        (row, qindex): (usize, u32),
+        cells: Option<&[(Range<usize>, Range<usize>)]>,
+    ) {
+        self.last_resolved = None;
+        self.clear_leaf_caches();
+        self.grid.enter_sb_row(row);
+        let kept = if let Some(cells) = cells {
+            for (rows, cols) in cells {
+                for row in rows.clone() {
+                    let Some((_, cols)) = self.grid.raw_footprint(row, cols.start, cols.len(), 1)
+                    else {
+                        break;
+                    };
+                    let Some(span) = self.grid.raw_row_span(row, &cols) else {
+                        break;
+                    };
+                    if let (Some(to), Some(from)) = (
+                        self.grid.planes_mut().cells.get_mut(span.clone()),
+                        from.grid.planes().cells.get(span),
+                    ) {
+                        to.copy_from_slice(from);
+                    }
+                }
+            }
+            from.before
+        } else {
+            self.grid
+                .planes_mut()
+                .cells
+                .clone_from(&from.grid.planes().cells);
+            (0, 0, 0)
+        };
+        let (to, planes) = (self.grid.planes_mut(), from.grid.planes());
+        take_after(&mut to.leaves, &planes.leaves, kept.0);
+        take_after(&mut to.models, &planes.models, kept.1);
+        take_after(&mut self.tip_records, from.tip_records, kept.2);
+        self.warp_bank.clone_from(from.warp_bank);
+        self.ref_mv_bank.clone_from(from.ref_mv_bank);
+        self.before_superblock = from.before;
+        self.qindex = qindex;
     }
 
     /// The neighbour cells of tile rows `rows` x columns `cols`, for

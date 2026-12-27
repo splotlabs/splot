@@ -1264,6 +1264,7 @@ impl IntraTileSyntax {
     ) -> Result<()> {
         let (mi_rows, mi_cols) = self.mi_dimensions();
         self.recon.set_leaf(None);
+        self.plan_stamps(leaf);
         self.plan_cctx(leaf);
         self.fsc_leaf = false;
         self.dpcm_leaf = [None; 2];
