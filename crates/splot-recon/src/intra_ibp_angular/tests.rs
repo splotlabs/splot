@@ -2,8 +2,10 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 use super::*;
+use crate::intra_dc_math::{resolve_divisor_32, round2_u32};
 use apply_ibp_dr_blend_rect as dr_blend;
 use apply_ibp_dr_blend_rect_strided_with as dr_strided;
+use splot_core::simd::{SimdPolicy, resolve_backend};
 
 #[test]
 fn ibp_angular_blend_matches_avm_reference_and_scalar_oracle() {
@@ -25,72 +27,69 @@ fn ibp_angular_blend_matches_avm_reference_and_scalar_oracle() {
     let be = crate::test_backend();
     assert!(dr_strided(be, rect(2, 2), 45, &mut [0u8; 16], 3, &[0u8; 16]).is_err());
     assert!(dr_strided(be, rect(2, 2), 45, &mut [0u8; 20], 6, &[0u8; 16]).is_err());
-    let angles = [6u16, 17, 23, 29, 39, 45, 51, 61, 67, 73, 84];
-    for ang in angles.into_iter().flat_map(|a| [a, ZONE_3_INDEX_BASE - a]) {
-        let [wts, tr] = ibp_weight_table(weight_angle(ang).unwrap()).unwrap();
-        assert!((0..IBP_WEIGHT_SIZE).all(|ri| {
-            (0..IBP_WEIGHT_SIZE).all(|ci| wts[ri][ci] <= 128 && wts[ri][ci] == tr[ci][ri])
-        }));
-        for (lw, lh) in [(2, 2), (2, 3), (3, 2), (4, 3), (5, 4), (6, 6)] {
+    let floor = resolve_backend(SimdPolicy::Sse2).unwrap_or(be);
+    for ang in (1..ZONE_1_MAX).flat_map(|a| [a, ZONE_3_INDEX_BASE - a]) {
+        let angle = weight_angle(ang).unwrap();
+        let [wts, tr] = ibp_weight_table(angle).unwrap();
+        let dy = u32::from(DR_INTRA_DERIVATIVE[usize::from(90 - angle.max(39))]);
+        for (r, row) in wts.iter().enumerate() {
+            for (c, &w) in row.iter().enumerate() {
+                let y = (c as u32 + 1) * dy;
+                let (shift, scale) = resolve_divisor_32((r as u32 + 1) * 64 + y).unwrap();
+                let want = round2_u32(y * u32::from(scale), shift - 7);
+                assert_eq!((u32::from(w), tr[c][r]), (want, w));
+            }
+        }
+        for (lw, lh) in (2..=6).flat_map(|w| (2..=6).map(move |h| (w, h))) {
             let sz = rect(lw, lh);
-            let (bw, bh, pat) = (
-                sz.width(),
-                sz.height(),
-                lw.wrapping_add(lh).wrapping_add(ang as u8) % 4,
-            );
+            let (bw, bh) = (sz.width(), sz.height());
+            let pat = (u16::from(lw + lh) + ang) % 5;
             let mk = |sd: usize| -> Vec<u16> {
+                let mut seed = sd as u32;
                 (0..bw * bh)
                     .map(|i| match pat {
-                        0 => 0,
-                        1 => u16::MAX,
+                        0 => u16::MAX * u16::from(sd == 3),
+                        1 => u16::MAX * u16::from(sd != 3),
                         2 => u16::MAX * u16::from((i + sd) % 2 == 1),
-                        _ => ((i * 7919 + sd) % 65536) as u16,
-                    })
-                    .collect()
-            };
-            let (pv, sv) = (mk(3), mk(11));
-            let mut lanes = pv.clone();
-            dr_blend(sz, ang, &mut lanes, &sv).unwrap();
-            let st = bw + 5;
-            let pad = |src: &[u16], g: u16| -> Vec<u16> {
-                (0..(bh - 1) * st + bw)
-                    .map(|i| {
-                        if i % st < bw {
-                            src[i / st * bw + i % st]
-                        } else {
-                            g
+                        _ => {
+                            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                            (seed >> if pat == 3 { 22 } else { 16 }) as u16
                         }
                     })
                     .collect()
             };
+            let (pv, sv) = (mk(3), mk(112));
+            let mut lanes = pv.clone();
+            dr_blend(sz, ang, &mut lanes, &sv).unwrap();
+            let st = bw + 5;
+            let pad = |src: &[u16], guard| {
+                let mut out = vec![guard; (bh - 1) * st + bw];
+                for (i, &sample) in src.iter().enumerate() {
+                    out[i / bw * st + i % bw] = sample;
+                }
+                out
+            };
             let mut strided = pad(&pv, 777);
-            dr_strided(be, sz, ang, &mut strided, st, &sv).unwrap();
+            dr_strided(floor, sz, ang, &mut strided, st, &sv).unwrap();
+            let bytes = |s: &[u16]| s.iter().map(|&v| v as u8).collect::<Vec<_>>();
+            let (mut s8, sec8, mut pst8) = (bytes(&pv), bytes(&sv), bytes(&pad(&pv, 99)));
+            dr_blend(sz, ang, &mut s8, &sec8).unwrap();
+            dr_strided(floor, sz, ang, &mut pst8, st, &sec8).unwrap();
             for (i, &got) in lanes.iter().enumerate() {
                 let (r, c) = (i / bw, i % bw);
                 let (ri, ci) = (r >> (bh >> 5), c >> (bw >> 5));
-                let w = if ang < ZONE_1_MAX {
-                    wts[ri][ci]
-                } else {
-                    wts[ci][ri]
-                };
+                let (wy, wx) = if ang < ZONE_1_MAX { (ri, ci) } else { (ci, ri) };
+                let w = wts[wy][wx];
                 let want = blend(pv[i], sv[i], w);
+                let want8 = blend(pv[i] & 255, sv[i] & 255, w) as u8;
                 assert_eq!((got, strided[r * st + c]), (want, want));
+                assert_eq!((s8[i], pst8[r * st + c]), (want8, want8));
             }
-            assert!(
-                (0..bh - 1).all(|r| strided[r * st + bw..(r + 1) * st].iter().all(|&v| v == 777))
-            );
-            let (mut s8, sec8): (Vec<u8>, Vec<u8>) = (
-                pv.iter().map(|&v| v as u8).collect(),
-                sv.iter().map(|&v| v as u8).collect(),
-            );
-            let mut pst8: Vec<u8> = pad(&pv, 99).into_iter().map(|v| v as u8).collect();
-            dr_blend(sz, ang, &mut s8, &sec8).unwrap();
-            dr_strided(be, sz, ang, &mut pst8, st, &sec8).unwrap();
-            let mut l16: Vec<u16> = pv.iter().map(|&v| u16::from(v as u8)).collect();
-            let sec16: Vec<u16> = sec8.iter().map(|&v| u16::from(v)).collect();
-            dr_blend(sz, ang, &mut l16, &sec16).unwrap();
-            assert!(l16.iter().map(|&v| v as u8).eq(s8.iter().copied()));
-            assert!((0..bh).all(|r| pst8[r * st..r * st + bw] == s8[r * bw..(r + 1) * bw]));
+            for r in 0..bh - 1 {
+                let tail = r * st + bw..(r + 1) * st;
+                assert!(strided[tail.clone()].iter().all(|&v| v == 777));
+                assert!(pst8[tail].iter().all(|&v| v == 99));
+            }
         }
     }
 }
