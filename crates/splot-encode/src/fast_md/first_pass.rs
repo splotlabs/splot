@@ -17,6 +17,7 @@ use super::partition::FastSplitMask;
 use super::*;
 use crate::encoder_syntax::LumaRect;
 use crate::kernels::{ForwardTransform2d, Quantizer, limited_energy, residual_energy};
+use crate::mode_decision::md_cache::screen_tools_enabled;
 use crate::motion_search::WholeVector;
 use crate::palette::PaletteSearch;
 
@@ -69,6 +70,12 @@ pub(super) struct Pass<'a> {
 }
 
 impl FirstPass {
+    /// Whether the pass gives the partition of these frames: lossy camera
+    /// content.
+    pub(super) fn serves(preset: &PresetParams, lossless: bool) -> bool {
+        !(screen_tools_enabled(preset) || lossless)
+    }
+
     pub(crate) fn new(bit_depth: BitDepth) -> Self {
         let dct = InverseTransform2dDim::Kernel(InverseTransform1dType::Dct);
         let transform = |log2_h: usize, log2_w: usize| {
@@ -145,7 +152,11 @@ impl<'a> Pass<'a> {
         } else {
             u64::MAX
         };
-        if s <= self.min_side || leaf <= SPLIT_FLOOR * self.leaf_cost {
+        let flat = leaf <= SPLIT_FLOOR * self.leaf_cost;
+        if flat {
+            self.mask.set_flat((x, y, s));
+        }
+        if s <= self.min_side || flat {
             return Ok((leaf, vector));
         }
         let half = s / 2;
@@ -326,21 +337,36 @@ mod tests {
     use crate::intra_frame::IntraFrameCoder;
     use crate::kernels::motion::Motion;
     use crate::padded_source::Source;
-    use crate::preset::PRESETS;
+    use crate::preset::{Levels, PRESETS};
     use crate::{Config, Preset, SourceFrame};
 
     const SIDE: usize = 64;
     /// The frame is wider than the superblock, so that vectors stay inside it.
     const WIDTH: usize = 2 * SIDE;
 
-    /// The mask of the first superblock in a frame of `luma` after a frame of
-    /// `reference`, with the full-sample vector `(vector(x, y), 0)` in the lookahead cell
-    /// at `(x, y)`, or without vectors.
+    /// The mask of the first superblock in the frame of [`at_superblock`].
     fn mask(
         reference: impl Fn(usize, usize) -> u16,
         luma: impl Fn(usize, usize) -> u16,
         vector: Option<&dyn Fn(usize, usize) -> i16>,
     ) -> FastSplitMask {
+        let presets = (&PRESETS[10], PresetContext::default());
+        at_superblock(reference, luma, vector, |syntax, lambda, motion| {
+            FirstPass::new(BitDepth::Eight)
+                .split_mask(syntax, lambda, motion, (0, 0, SIDE), presets)
+                .unwrap()
+        })
+    }
+
+    /// Runs `run` at the first superblock in a frame of `luma` after a frame of
+    /// `reference`, with the full-sample vector `(vector(x, y), 0)` in the lookahead cell
+    /// at `(x, y)`, or without vectors.
+    fn at_superblock<T>(
+        reference: impl Fn(usize, usize) -> u16,
+        luma: impl Fn(usize, usize) -> u16,
+        vector: Option<&dyn Fn(usize, usize) -> i16>,
+        run: impl FnOnce(&mut IntraTileSyntax, Lambda, Option<&MotionSearch>) -> T,
+    ) -> T {
         let mut config = Config::new(WIDTH as u32, SIDE as u32);
         config.preset = Preset::new(10).unwrap();
         let frame = |pts, luma: &dyn Fn(usize, usize) -> u16| {
@@ -376,15 +402,7 @@ mod tests {
                 .unwrap()
                 .unwrap()
         });
-        FirstPass::new(config.bit_depth)
-            .split_mask(
-                writer.syntax_mut(),
-                lambda,
-                motion.as_ref(),
-                (0, 0, SIDE),
-                presets,
-            )
-            .unwrap()
+        run(writer.syntax_mut(), lambda, motion.as_ref())
     }
 
     /// The squares `(x, y, side)` that split in `mask`, and how.
@@ -411,7 +429,9 @@ mod tests {
     #[test]
     fn a_smooth_change_of_a_moving_area_keeps_one_block() {
         let shaded = |x: usize, y: usize| texture(x + 3, y) + (x + y) as u16 / 8;
-        assert_eq!(splits(&mask(texture, shaded, Some(&|_, _| 3))), []);
+        let mask = mask(texture, shaded, Some(&|_, _| 3));
+        assert_eq!(splits(&mask), []);
+        assert!(mask.is_flat((0, 0, SIDE)));
     }
 
     #[test]
@@ -429,6 +449,7 @@ mod tests {
         let expected = expected.map(|square| (square, Partition::Vert));
         assert_eq!(splits(&mask), expected);
         assert!(!mask.keeps_half((32, 0), (5, 6)), "it has quadrants");
+        assert!(mask.is_flat((0, 0, 32)) && !mask.is_flat((32, 0, 32)));
     }
 
     #[test]
@@ -476,6 +497,47 @@ mod tests {
         assert!(below.keeps_half((0, 0), (6, 5)));
         assert_eq!(beside.split((0, 0, SIDE)), Some(Partition::Vert));
         assert!(beside.keeps_half((0, 0), (5, 6)));
+    }
+
+    #[test]
+    fn only_lossy_camera_content_takes_the_levels_of_the_transforms() {
+        let with = |set: fn(&mut PresetParams)| {
+            let mut preset = PRESETS[6];
+            set(&mut preset);
+            preset
+        };
+        let camera = with(|_| {});
+        let every = with(|preset| preset.pd_window = Levels::all(255));
+        let window = with(|preset| {
+            preset.pd_window = Levels::all(6);
+            preset.fast_partition = Levels::all(0);
+        });
+        let screen = with(|preset| preset.intrabc = true);
+        let still: &dyn Fn(usize, usize) -> i16 = &|_, _| 3;
+        for (name, preset, qindex, vector, expected) in [
+            ("motion", &camera, 120, Some(still), Some(true)),
+            ("no motion", &camera, 120, None, Some(true)),
+            ("lossless", &camera, 0, None, Some(false)),
+            ("screen tools", &screen, 120, None, Some(false)),
+            ("the window alone", &window, 120, Some(still), Some(true)),
+            ("the window without motion", &window, 120, None, None),
+            ("fast partition alone", &every, 120, None, Some(true)),
+        ] {
+            let moved = |x, y| texture(x + 3, y);
+            let levels = at_superblock(texture, moved, vector, |syntax, lambda, motion| {
+                let coder =
+                    SourceResidualCoder::new((1, 1), qindex, BitDepth::Eight, preset, lambda);
+                let rect = Some((0, 0, SIDE));
+                let presets = (preset, PresetContext::default());
+                let open_loop = (motion, &[][..]);
+                guide_levels(&mut None, syntax, &coder, open_loop, rect, lambda, presets).unwrap()
+            });
+            assert_eq!(
+                levels.map(|levels| levels.cuts.is_some()),
+                expected,
+                "{name}"
+            );
+        }
     }
 
     #[test]

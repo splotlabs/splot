@@ -476,10 +476,12 @@ pub struct PresetParams {
     /// axis costs within this margin, in 1/256, of the best; `255` always. `4`
     /// at p0; `0` in p1..p10.
     pub ext_four_way_margin: u8,
-    /// Two-pass partition decision: an inter-frame superblock with
-    /// lookahead motion takes first-pass levels from the open-loop motion
-    /// alone, and searches a block only within this many binary partition
-    /// levels of them; `255` searches every partition. At p7, frames of at
+    /// Two-pass partition decision: a superblock takes levels from a first pass,
+    /// and searches a block only within this many binary partition levels of
+    /// them; `255` searches every partition. With `fast_md` above 0 the first
+    /// pass of lossy camera content codes one transform per block; elsewhere it
+    /// reads the open-loop motion alone. A frame without lookahead motion has
+    /// levels only with `fast_partition` above 0. At p7, frames of at
     /// most 480p search 1 level on mid frames, with `mds0_budgets` 2,1,1 on
     /// inter frames and `leaf_reuse` 2 on leaf frames; larger frames lose
     /// with these cells. With screen tools, `0` gives each 64x64 superblock of
@@ -489,24 +491,25 @@ pub struct PresetParams {
     /// The first pass charges each block this many bits besides its
     /// residual.
     pub pd0_leaf_bits: u8,
-    /// Open-loop adaptive partition depth floor, per frame kind (`0..=32`,
-    /// `0` off): during the first partition pass (`pd_window != 255`), a
-    /// square of side at least 16 whose open-loop SAD per sample and quadrant
-    /// spread stay below this QP-scaled threshold clamps its cell floor so the
-    /// guided search does not split below that square.
+    /// Partition depth floor, per frame kind (`0..=32`, `0` off): the guided
+    /// search does not split below a square of side at least 16 that the first
+    /// pass (`pd_window != 255`) finds flat. A first pass with transforms calls a
+    /// square flat that costs at most 16 leaves without a residual, at every
+    /// level above `0`. A first pass from open-loop motion compares the SAD per
+    /// sample and the spread of the quadrants with this QP-scaled threshold.
     pub hme_depth_floor: Levels<u8>,
     /// Fast partition search level, per frame kind (`0..=4`, `0` off):
-    /// `1` adds an open-loop spatial-variance first pass on frames without
-    /// lookahead motion (defaulting `pd_window == 255` to `2`) and enforces
-    /// early exit when `NONE` beats `SPLIT`; `2` codes a quadtree under
-    /// first-pass guidance and merges coded quadrants into `HORZ` and `VERT`;
-    /// `3` also prunes `HORZ` and `VERT` whenever `NONE` or `SPLIT` is codable;
-    /// `4` codes a direct single-pass open-loop tree, of squares or, for camera
-    /// content, also of halves, without speculative split trials. With screen tools `3` keeps the shape that the screen
-    /// content prefers and `2` keeps both halvings of a square; a first pass of
-    /// `pd_window` 0 replaces the level in lossy frames. At p5 and p6 the key
-    /// and base frames take `1` above the [`CoeffLevel::High`] limit, and `2`
-    /// and `3` up to it.
+    /// `1` adds a first pass to frames without lookahead motion (defaulting
+    /// `pd_window == 255` to `2`) and enforces early exit when `NONE` beats
+    /// `SPLIT`; `2` codes a quadtree under first-pass guidance and merges coded
+    /// quadrants into `HORZ` and `VERT`; `3` merges them into one of the two, the
+    /// cut of a first pass with transforms (`pd_window`) or else `HORZ`, and
+    /// merges nothing without such a pass; `4` codes the tree of the first pass
+    /// without speculative split trials. With screen tools `3` keeps the shape
+    /// that the screen content prefers and `2` keeps both halvings of a square; a
+    /// first pass of `pd_window` 0 replaces the level in lossy frames. At p5 and
+    /// p6 the key and base frames take `1` above the [`CoeffLevel::High`] limit,
+    /// and `2` and `3` up to it.
     pub fast_partition: Levels<u8>,
     /// Reference statistics: a leaf of an inter frame skips the intra search
     /// when no intra leaf of its primary reference covers its collocated

@@ -562,6 +562,7 @@ fn levels_limit_the_searched_blocks() {
         stride: 4,
         cells: vec![8; 16],
         floors: Vec::new(),
+        cuts: None,
         window,
     };
     let root = (0, 0, 5, 5);
@@ -680,6 +681,7 @@ fn a_forced_partition_outside_the_window_still_codes() {
         stride: 4,
         cells: vec![10; 16],
         floors: Vec::new(),
+        cuts: None,
         window: 0,
     };
     let mut coder = Synthetic::new(24, cost);
@@ -1153,6 +1155,7 @@ fn hme_depth_floor_handles_frame_edge_forced_split() {
         stride: 4,
         cells: vec![10; 16],
         floors: vec![10; 16],
+        cuts: None,
         window: 3,
     };
     let mut coder = Synthetic::new(24, cost);
@@ -1291,6 +1294,7 @@ fn fast_partition_levels_prune_progressively_and_keep_boundaries_codable() {
         stride: 4,
         cells: vec![10; 16],
         floors: Vec::new(),
+        cuts: None,
         window: 2,
     };
     let mut lvl3 = Synthetic::new(32, &prefer_horz);
@@ -1340,6 +1344,7 @@ fn fast_partition_levels_prune_progressively_and_keep_boundaries_codable() {
         stride: 4,
         cells: mixed_cells,
         floors: Vec::new(),
+        cuts: None,
         window: 2,
     };
     let mut lvl4 = Synthetic::new(32, &prefer_horz);
@@ -1402,6 +1407,7 @@ fn fast_partition_levels_prune_progressively_and_keep_boundaries_codable() {
         stride: 4,
         cells: vec![10; 16],
         floors: Vec::new(),
+        cuts: None,
         window: 0,
     };
     for level in [2, 3, 4] {
@@ -1579,13 +1585,16 @@ fn screen_fast_partition_level_2_tries_both_halvings_of_a_square() {
 /// `fast_partition` level 2 merges the coded quadrants of a square into the
 /// halves of `HORZ` and `VERT` without a leaf search of a half, except where a
 /// half cannot code the choices of its quadrants. `VERT` codes nothing when
-/// `NONE` of the square costs less than the quadrants. Level 3 merges nothing.
+/// `NONE` of the square costs less than the quadrants. Level 3 merges only the cut
+/// of the first pass, or rows without a cut, and nothing without a mask.
 #[test]
 fn quadrants_merge_into_the_cheaper_halves() {
+    use crate::fast_md::FastSplitMask;
     use crate::rd::partition::{Levels, search_guided};
     type Case = (
         &'static str,
         u8,
+        Option<Partition>,
         [u64; 3],
         &'static [(u32, u32)],
         &'static [Rect],
@@ -1594,22 +1603,60 @@ fn quadrants_merge_into_the_cheaper_halves() {
     const ROWS: &[Rect] = &[(0, 0, 5, 4), (0, 16, 5, 4)];
     const COLUMNS: &[Rect] = &[(0, 0, 4, 5), (16, 0, 4, 5)];
     const QUADRANTS: &[Rect] = &[(0, 0, 4, 4), (16, 0, 4, 4), (0, 16, 4, 4), (16, 16, 4, 4)];
-    let cases: [Case; 6] = [
-        ("square wins", 2, [150, 250, 10], &[], &[(0, 0, 5, 5)], 0),
-        ("rows win", 2, [1000, 150, 180], &[], ROWS, 0),
-        ("columns win", 2, [1000, 180, 150], &[], COLUMNS, 0),
-        ("quadrants win", 2, [1000, 250, 250], &[], QUADRANTS, 0),
-        ("no choice codes", 2, [1000, 150, 250], &[(5, 4)], ROWS, 2),
-        ("no merge", 3, [1000, 150, 180], &[], QUADRANTS, 0),
+    let split = Partition::Split;
+    let (horz, vert) = (Some(Partition::Horz), Some(Partition::Vert));
+    let cases: [Case; 10] = [
+        (
+            "square wins",
+            2,
+            None,
+            [150, 250, 10],
+            &[],
+            &[(0, 0, 5, 5)],
+            0,
+        ),
+        ("rows win", 2, None, [1000, 150, 180], &[], ROWS, 0),
+        ("columns win", 2, horz, [1000, 180, 150], &[], COLUMNS, 0),
+        (
+            "quadrants win",
+            2,
+            None,
+            [1000, 250, 250],
+            &[],
+            QUADRANTS,
+            0,
+        ),
+        (
+            "no choice codes",
+            2,
+            None,
+            [1000, 150, 250],
+            &[(5, 4)],
+            ROWS,
+            2,
+        ),
+        ("no mask", 3, None, [1000, 150, 180], &[], QUADRANTS, 0),
+        ("no cut", 3, Some(split), [1000, 180, 150], &[], ROWS, 0),
+        ("cut rows", 3, horz, [1000, 180, 150], &[], ROWS, 0),
+        ("cut columns", 3, vert, [1000, 150, 180], &[], COLUMNS, 0),
+        (
+            "no cut codes",
+            3,
+            vert,
+            [1000, 150, 180],
+            &[(4, 5)],
+            COLUMNS,
+            2,
+        ),
     ];
-    let levels = Levels {
-        origin: (0, 0),
-        stride: 4,
-        cells: vec![8; 16],
-        floors: Vec::new(),
-        window: 2,
-    };
-    for (name, level, [square, row, column], refused, expected, searched) in cases {
+    for (name, level, cut, [square, row, column], refused, expected, searched) in cases {
+        let mut mask = FastSplitMask::new(0, 0);
+        match cut {
+            Some(cut) if cut != split => mask.set_halves((0, 0, 32), cut, [true; 2]),
+            _ => mask.set_split((0, 0, 32)),
+        }
+        let mut levels = Levels::of_mask(mask, (0, 0, 32), 2, false);
+        levels.cuts = levels.cuts.filter(|_| cut.is_some());
         let preset = PresetParams {
             fast_partition: crate::preset::Levels::all(level),
             min_block_log2: crate::preset::Levels::all(4),
@@ -1642,5 +1689,60 @@ fn quadrants_merge_into_the_cheaper_halves() {
         assert_eq!(coder.coded, expected, "{name}: the live state");
         let halves = coder.evaluated.keys().filter(|&&(.., w, h)| w != h);
         assert_eq!(halves.count(), searched, "{name}: searched halves");
+    }
+}
+
+/// `fast_partition` level 4 codes the tree of a mask with its whole halves, and
+/// searches no other block.
+#[test]
+fn a_direct_tree_keeps_the_whole_halves_of_a_mask() {
+    use crate::fast_md::FastSplitMask;
+    use crate::rd::partition::{Levels, search_guided};
+    let preset = PresetParams {
+        fast_partition: crate::preset::Levels::all(4),
+        extended_sdp: 0,
+        ..full_search()
+    };
+    let mut mask = FastSplitMask::new(0, 0);
+    mask.set_halves((0, 0, 32), Partition::Vert, [true, false]);
+    let levels = Levels::of_mask(mask, (0, 0, 32), 0, false);
+    let mut coder = Synthetic::new(32, sized(&[]));
+    coder.binary_only = true;
+    let root = (0, 0, 5, 5);
+    let (tree, _) = search_guided(&mut coder, root, &preset, unit_lambda(), Some(&levels)).unwrap();
+    let mut found = Vec::new();
+    leaves(&coder, root, &tree, &mut found);
+    assert_eq!(found, [(0, 0, 4, 5), (16, 0, 4, 4), (16, 16, 4, 4)]);
+    assert_eq!((coder.evaluated.len(), coder.saves), (3, 0));
+}
+
+/// The levels of a mask are those of its leaves, a half between the squares, and
+/// only a flat leaf is a floor.
+#[test]
+fn a_mask_gives_the_levels_of_its_leaves() {
+    use crate::fast_md::FastSplitMask;
+    use crate::rd::partition::Levels;
+    let mut mask = FastSplitMask::new(64, 0);
+    mask.set_split((64, 0, 64));
+    mask.set_halves((64, 0, 32), Partition::Vert, [true, false]);
+    mask.set_split((80, 16, 16));
+    mask.set_flat((96, 32, 32));
+    for floor in [false, true] {
+        let levels = Levels::of_mask(mask, (64, 0, 64), 2, floor);
+        #[rustfmt::skip]
+        let cells = [
+            [ 9,  9,  8,  8, 10, 10, 10, 10],
+            [ 9,  9,  8,  8, 10, 10, 10, 10],
+            [ 9,  9,  6,  6, 10, 10, 10, 10],
+            [ 9,  9,  6,  6, 10, 10, 10, 10],
+            [10, 10, 10, 10, 10, 10, 10, 10],
+            [10, 10, 10, 10, 10, 10, 10, 10],
+            [10, 10, 10, 10, 10, 10, 10, 10],
+            [10, 10, 10, 10, 10, 10, 10, 10],
+        ];
+        assert_eq!(levels.cells, cells.concat());
+        for (origin, allowed) in [((96, 32), !floor), ((96, 0), true), ((64, 32), true)] {
+            assert_eq!(levels.allows_floor(origin, (4, 4)), allowed, "{origin:?}");
+        }
     }
 }
