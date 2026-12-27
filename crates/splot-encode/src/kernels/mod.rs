@@ -878,7 +878,12 @@ define_encoder_kernels! {
 
     /// The index of the color of `colors`, ascending and at most 8, nearest
     /// each sample of `samples` into `out` ([`colours::nearest_simd`]).
-    fn nearest_colours<T>(samples: &[T], colors: &[u16], out: &mut [u8])
+    fn nearest_colours<T>(
+        backend: splot_core::simd::SimdBackend,
+        samples: &[T],
+        colors: &[u16],
+        out: &mut [u8],
+    )
         => (colours::nearest_scalar, colours::nearest_simd);
 
     /// The hash of each eight-sample run of `row` into `out`

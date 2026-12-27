@@ -240,13 +240,17 @@ impl PaletteSearch {
         palette: &Palette,
     ) -> Result<&[u8]> {
         samples.luma_values(leaf_rect(leaf)?, &mut self.block)?;
-        Ok(self.map_counted(palette))
+        Ok(self.map_counted(samples.backend(), palette))
     }
 
     /// The color map of `palette` over the block that [`Self::count`] read.
-    pub(crate) fn map_counted(&mut self, palette: &Palette) -> &[u8] {
+    pub(crate) fn map_counted(
+        &mut self,
+        backend: splot_core::simd::SimdBackend,
+        palette: &Palette,
+    ) -> &[u8] {
         self.map.resize(self.block.len(), 0);
-        kernels().nearest_colours(&self.block, palette.colors(), &mut self.map);
+        kernels().nearest_colours(backend, &self.block, palette.colors(), &mut self.map);
         &self.map
     }
 
