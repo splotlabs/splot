@@ -322,6 +322,38 @@ test_fns! {
         assert!(rep.status == St::Unavailable && rep.frame.is_some() && rep.stages.is_empty());
     }
 
+    fn full_plane_stage_samples_cover_each_block_within_the_budget() {
+        use Stage::{Prediction, Reconstruction, Residual};
+        let area = rect(0, 0, 1 << 14, 1 << 14);
+        for (name, fx) in [
+            ("smooth", &fx!("syn-smooth-intra-64x64-10bit-q80.ivf")[..]), ("DIP and CfL", fx!("syn-cfl-deferred-422-256x192-q220.ivf")),
+            ("CfL 4:4:4", fx!("syn-cfl-444-intra-64x64-q255.ivf")), ("MHCCP", fx!("syn-mhccp-intra-128x128.ivf")),
+            ("IntraBC", COPY), ("TIP", fx!("syn-tip-420-optflow-132x100-q230.ivf")),
+            ("chroma without units", fx!("syn-4frame-inter-skip-chroma-256x128.ivf")),
+        ] {
+            for plane in [PlaneId::Y, PlaneId::U, PlaneId::V] {
+                let req = Req::new(|_| true, None, 0, usize::MAX).with_stage_samples(plane, area).with_frame_limit(NonZeroUsize::MAX);
+                let (mut dec, cap) = Decoder::new_with_block_evidence(settings(4), req).unwrap();
+                assert_eq!(pic_hashes(&decode(&mut dec, fx).unwrap()), base_hashes(fx));
+                let mut walked = 0;
+                while let Some(rep) = cap.take() {
+                    let of = |stage| rep.stages.iter().find(|s| s.stage == stage).unwrap();
+                    let (pred, res, recon) = (of(Prediction), of(Residual), of(Reconstruction));
+                    if recon.status == StEv::Unsupported { continue; }
+                    walked += 1;
+                    assert_eq!((pred.region, res.region), (Some(pred.plane_extent), Some(pred.plane_extent)), "{name} {plane:?}");
+                    let max = (1 << pred.bit_depth.bits()) - 1;
+                    assert!(pred.samples.iter().zip(&res.samples).map(|(p, r)| (p + r).clamp(0, max)).eq(recon.samples.iter().copied()), "{name} {plane:?}");
+                }
+                assert!(walked > 0, "{name} {plane:?}");
+            }
+        }
+        for (budget, status) in [(9 * 4 * 128 * 64, St::Complete), (9 * 4 * 128 * 64 - 1, St::Truncated)] {
+            let (rep, _) = capture(TILES, 1, Req::new(|_| true, None, 0, budget).with_stage_samples(PlaneId::Y, area));
+            assert_eq!(rep.status, status);
+        }
+    }
+
     fn entropy_prefix_attribution_budgets_paging_range_and_cctx() {
         let chk_ent = |fx: &[u8], tile, coded, skip_ctx, cdfs: &[(usize, u32, &[u16])], byp: &[(usize, u32, u8)], states: &[(u16, u16, i64)]| {
             let tx = sel_tx(fx, tile, PlaneId::Y, coded);

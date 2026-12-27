@@ -139,7 +139,7 @@ inter_fns! {
     };
 
     #[cfg(feature = "block-evidence")]
-    pub(super) fn capture_inter_prediction[T: ReconSample](sink: &CurrentFrameSurface<'_, T>, placed: PlacedInterRef<'_>) => {
+    pub(super) fn capture_inter_prediction[T: ReconSample](sink: &CurrentFrameSurface<'_, T>, placed: PlacedInterRef<'_>, residual_blocks: &[super::super::InterResidualBlock]) => {
         use crate::block_evidence::stages;
         let Some(plane) = stages::selected_plane() else { return; };
         let (format, chroma) = (sink.info().pixel_format(), plane != ReconPlaneId::Y);
@@ -147,9 +147,6 @@ inter_fns! {
         let (x, y, w, h) = placed.geom.motion_compensation_rect().plane_rect(
             plane, u32::from(u8::from(chroma) * format.subsampling_x()), u32::from(u8::from(chroma) * format.subsampling_y()),
         );
-        if let Ok(rect) = splot_recon::PlaneRect::new(x, y, w, h) {
-            stages::surface_prediction(sink, plane, rect);
-            if placed.block.residual.is_none() { stages::skip_residual(plane, Some(rect)); }
-        }
+        stages::predicted_block(sink, plane, splot_recon::PlaneRect::new(x, y, w, h).ok(), placed.block.residual.as_ref().is_some_and(|r| r.has_plane(residual_blocks, plane)));
     };
 }
