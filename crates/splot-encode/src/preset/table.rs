@@ -141,11 +141,11 @@ preset_table! {
         ext_four_way_margin:   [    4,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Maximum difference in binary partition levels from the first-pass decision. Use 255 to search every partition."
         pd_window:             frames_sd([
-                               [  255,     2,     6,     6,     6,     2,     2,     2,     2,     0,     0],
+                               [  255,     2,     6,     6,     6,     6,     6,     2,     2,     0,     0],
                                [  255,     6,     6,     6,     6,     2,     2,     2,     2,     0,     0],
                                [  255,     6,     6,     6,     6,     2,     2,     2,     2,     0,     0],
                                [  255,     6,     6,     6,     6,     2,     2,     2,     2,     0,     0]], [
-                               [  255,     2,     6,     6,     6,     2,     2,     2,     2,     0,     0],
+                               [  255,     2,     6,     6,     6,     6,     6,     2,     2,     0,     0],
                                [  255,     6,     6,     6,     6,     2,     2,     2,     2,     0,     0],
                                [  255,     6,     6,     6,     6,     2,     2,     1,     2,     0,     0],
                                [  255,     6,     6,     6,     6,     2,     2,     2,     2,     0,     0]]),
@@ -161,11 +161,11 @@ preset_table! {
         hme_depth_floor:       frames([[    0,     0,     0,     0,     8,     8,     8,     8,     8,     8,     8]; 4]),
         "Fast partition search level per frame kind (0 off, 1 early exit near the first pass, 2 quadtree with quadrants merged both ways, 3 quadtree with quadrants merged one way, 4 direct first-pass tree)." [0, 4]
         fast_partition:        frames_high([
-                               [    0,     1,     0,     1,     1,     1,     1,     2,     3,     4,     4],
+                               [    0,     1,     0,     1,     1,     1,     1,     3,     3,     4,     4],
                                [    0,     0,     0,     1,     1,     1,     1,     3,     3,     4,     4],
                                [    0,     0,     0,     1,     2,     3,     3,     3,     4,     4,     4],
                                [    0,     0,     0,     1,     2,     3,     3,     3,     4,     4,     4]], [
-                               [    0,     1,     0,     1,     1,     2,     2,     2,     3,     4,     4],
+                               [    0,     1,     0,     1,     1,     2,     2,     3,     3,     4,     4],
                                [    0,     0,     0,     1,     1,     3,     3,     3,     3,     4,     4],
                                [    0,     0,     0,     1,     2,     3,     3,     3,     4,     4,     4],
                                [    0,     0,     0,     1,     2,     3,     3,     3,     4,     4,     4]]),
@@ -178,10 +178,14 @@ preset_table! {
                                [    8,   255,   255,     0,     0,     0,     0,     0,     0,     0,     0],
                                [  255,   255,   255,     0,     0,     0,     0,     0,     0,     0,     0]]),
         "Search only DC, the luma mode and CFL with derived alphas for chroma."
-        chroma_fast:           frames([[false, false, false, false, false,  true,  true,  true,  true,  true,  true]; 4]),
+        chroma_fast:           frames([
+                               [false, false, false, false, false, false, false,  true,  true,  true,  true],
+                               [false, false, false, false, false,  true,  true,  true,  true,  true,  true],
+                               [false, false, false, false, false,  true,  true,  true,  true,  true,  true],
+                               [false, false, false, false, false,  true,  true,  true,  true,  true,  true]]),
         "Search the leaves of the chosen partition tree again and keep the choice with the lowest cost at final quality: 1 tries all choices, 2 only the transform partitions."
         leaf_refine:           { use LeafRefine::{All, Off, Splits}; frames([
-                               [  Off,   Off,   All,   All,   All,   All,Splits,   Off,   Off,   Off,   Off],
+                               [  Off,   Off,   All,   All,   All,   All,   All,Splits,   Off,   Off,   Off],
                                [  Off,   All,   All,   All,   All,Splits,Splits,   Off,   Off,   Off,   Off],
                                [  Off,   All,   All,   All,   All,Splits,Splits,   Off,   Off,   Off,   Off],
                                [  All,   All,   All,   All,   All,Splits,Splits,   Off,   Off,   Off,   Off]]) },

@@ -530,7 +530,8 @@ pub struct PresetParams {
     /// p2, for the key and leaf frames of p0, and for the base frames of p3
     /// and p4, whose errors each later frame of the mini-GOP takes over.
     pub intra_gate: Levels<u8>,
-    /// Chroma searches DC, the luma mode and CFL with derived alphas only.
+    /// Chroma searches DC, the luma mode and CFL with derived alphas only. Off
+    /// for the key frames of p5 and p6, where `leaf_refine` searches them all.
     pub chroma_fast: Levels<bool>,
     /// The leaves of the chosen partition tree are searched again and keep the
     /// choice with the lowest cost at final quality. The search is the full
@@ -538,7 +539,8 @@ pub struct PresetParams {
     /// staged list and the compounds, and all intra modes only when an intra
     /// mode has the lowest cost. A frame coded in a single pass has no
     /// tree to refine. `All` at p2-p4, for inter frames at p1, for leaf
-    /// frames at p0, and for key frames at p5; `Splits` for the other frames at p5 and at p6.
+    /// frames at p0, and for key frames at p5 and p6; `Splits` for the other
+    /// frames at p5 and p6, and for key frames at p7.
     pub leaf_refine: Levels<LeafRefine>,
     /// The partition and mode search costs each candidate by the SATD of its
     /// prediction and its exact mode rate, with source samples as the

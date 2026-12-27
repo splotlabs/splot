@@ -625,7 +625,7 @@ fn encode_single(
 
 #[test]
 fn fast_presets_record_estimated_mode_trials_without_changing_packets() {
-    for preset in [6u8, 8, 10] {
+    for preset in [4u8, 6, 8, 10] {
         for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
             let mut cfg = config(96, 64, bit_depth);
             cfg.preset = Preset::new(preset).unwrap();

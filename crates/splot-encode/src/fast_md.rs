@@ -702,7 +702,7 @@ fn pick_tried_leaf(
             };
             let cost = rd.cost(lambda);
             if let Some(trace) = &mut state.coder.trace {
-                trace.mode_trial(leaf, cand, (0..3, ModeStage::Deadzone), (rd, cost));
+                trace.mode_trial(leaf, cand, (0..3, ModeStage::Deadzone), (rd, lambda));
             }
             if best_rd.is_none_or(|(b, _)| cost < b) {
                 best_rd = Some((cost, cand));
@@ -1477,7 +1477,7 @@ fn choose_inter_leaf_inner(
                 leaf,
                 ibc_choice,
                 (0..1, ModeStage::Estimated),
-                (ibc_cost, ibc_cost.cost(lambda)),
+                (ibc_cost, lambda),
             );
         }
         if let Some(cands) = trials.as_deref_mut()
@@ -1700,12 +1700,7 @@ pub(super) fn trace_estimated(
                 rate: Bits::default(),
             },
         };
-    trace.mode_trial(
-        leaf,
-        choice,
-        (planes, ModeStage::Estimated),
-        (rd, rd.cost(lambda)),
-    );
+    trace.mode_trial(leaf, choice, (planes, ModeStage::Estimated), (rd, lambda));
 }
 
 /// [`PartitionSearch`] implementation for `fast_md = 1` (or `fast_md = 2` with
@@ -1983,7 +1978,7 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
                 };
                 let j = rd.cost(self.lambda);
                 if let Some(trace) = &mut self.coder.trace {
-                    trace.mode_trial(&leaf, cand, (0..3, ModeStage::Deadzone), (rd, j));
+                    trace.mode_trial(&leaf, cand, (0..3, ModeStage::Deadzone), (rd, self.lambda));
                 }
                 let coded = self.coded;
                 let better = best
@@ -2024,7 +2019,12 @@ impl PartitionSearch for FastPartitionCoder<'_, '_> {
                 if let Some(rd) = codable(res)? {
                     let j = rd.cost(self.lambda);
                     if let Some(trace) = &mut self.coder.trace {
-                        trace.mode_trial(&leaf, split_cand, (0..3, ModeStage::Deadzone), (rd, j));
+                        trace.mode_trial(
+                            &leaf,
+                            split_cand,
+                            (0..3, ModeStage::Deadzone),
+                            (rd, self.lambda),
+                        );
                     }
                     if j < best_rd.cost(self.lambda) {
                         best_rd = rd;
