@@ -672,7 +672,7 @@ fn time_cdef_gather<T: crate::ReconSample, const PACKED: bool>(
                         ("pair", false) => Some("cdef_gather_pair/16x4"),
                         _ => None,
                     };
-                    let alias = legacy.filter(|_| spread == (1 << depth) - 1 && selected_route(backend, $name))
+                    let alias = legacy.filter(|_| spread == (1 << depth) - 1 && ($plane == "pair" || selected_route(backend, $name)))
                         .map(|case| format!("recon/{case}/{depth}bit"));
                     checked_alias(
                         &format!("{workload}/{}", $name), alias,
@@ -705,12 +705,12 @@ fn time_cdef_gather<T: crate::ReconSample, const PACKED: bool>(
                     assert_eq!(out.pad, ey);
                 }
             });
-            if !PACKED || $name == "generic" {
+            if $name == "generic" {
                 measure!("pair", &mut CdefPairSegment::default(), |out| {
                     if PACKED {
                         gather_pair_bytes_with($simd, [up, vp].map(|plane| T::u8_slice(plane).unwrap()), 22, 24, &mut out.bytes, (3, 3))
                     } else {
-                        gather_pair_with($simd, $bounds, [up, vp].map(|plane| T::u16_slice(plane).unwrap()), 22, 24, &mut out.pad, (3, 3))
+                        gather_pair_with($simd, [up, vp].map(|plane| T::u16_slice(plane).unwrap()), 22, 24, &mut out.pad, (3, 3))
                     }
                 }, |out, bounds| {
                     assert_eq!(bounds, Some(buv));
