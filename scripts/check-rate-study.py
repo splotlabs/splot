@@ -202,7 +202,7 @@ def scale(source, dest, n, w, h, pix):
 def prepare_drive():
     decode(drive, camera, 66)
     scale(camera, small, 65, 640, 360, "yuv420p10le")
-    sources["lanczos"] = (small, [])
+    sources["lanczos"] = small
     print("RCinput", digest(small) == "3cf686259f0edd089fd0c7d7d35ae82dbca2d1d180cd07f1e49d67c9c22d2fd2")
 
 
@@ -237,9 +237,10 @@ results = run([(*point, v) for v in ("base", "stock", "head", "fixed", "free", "
 assert results[0][0][14] == results[1][0][14]
 print("RCmatch", results[0][0][14] == "f04f79dd12f94dd03326354e06b6bd31e1125918aaa156592011bb5e6f60e68e")
 run([("drive", "vbr", p, 33, 2500, v) for p in (8, 10)
-     for v in ("head", "key20", "key26", "key28", "key32", "debt16")])
+     for v in ("base", "head", "key20", "key26", "key28", "key32", "debt16")])
 run([("drive", "cbr", 8, 33, 2500, v) for v in ("base", "head", "instant")])
-run([("drive", "vbr", 8, 200, 2500, "head")])
+for v in ("base", "head"):
+    run([("drive", "vbr", 8, 200, 2500, v)])
 
 # Four previously viewed titles. None are counted toward the held-out result.
 dev = {"d": "lanczos", "p": "people", "s": "sky", "v": "shore"}
@@ -249,7 +250,7 @@ for key, clip in dev.items():
     scale(sources[clip], sources[key], 49, *dim, "yuv420p10le" if key == "d" else "yuv420p")
 cases = [(k, "crf", 6, n, q, "base") for k in dev for n in (33, 49) for q in (22, 30, 38, 46)]
 cal = run(cases)
-variants = ["base", "head", "smooth", "project", "mix", "repay", "pressure", "balance"]
+variants = ["base", "head", "smooth", "project", "mix", "repay", "pressure", "balance", "early", "soft"]
 jobs = list(dict.fromkeys((d[0], "cbr", 6, d[3], max(1, round(d[7])), v)
                           for d, _, _ in cal for v in variants))
 run(jobs)
@@ -265,4 +266,4 @@ sources["drive"] = prior
 for v in ("pre", "post"):
     run([("drive", "vbr", 8, 200, 2500, v)])
 run([("drive", "vbr", 8, 33, t, v) for t in (1000, 2500, 5000, 10000)
-     for v in ("pre", "post", "head", "key28", "debt16") if t != 2500 or v in ("pre", "post")])
+     for v in ("pre", "post", "base", "head", "key28", "debt16") if t != 2500 or v in ("pre", "post")])

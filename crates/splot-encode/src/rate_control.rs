@@ -782,12 +782,10 @@ impl RateController for Vbr {
         });
         let gap = min.saturating_sub(desired);
         let release = match trial {
-            "stock" | "credit" | "horizon" | "gain" | "free" | "fixed" | "early" | "half" => 0,
             "soft" | "repay" | "full" | "smooth" => gap / 4,
             "gentle" | "mix" => gap / 6,
             "strong" => gap / 2,
             "last" if terminal => gap / 3,
-            "last" => 0,
             "project" => {
                 let need = window.iter().fold(0u64, |sum, info| {
                     let q = with_offset(min, info.qindex_offset, info.bit_depth);
@@ -798,7 +796,7 @@ impl RateController for Vbr {
             }
             "pressure" => (i64::from(gap) * credit.min(budget) / budget.max(1)) as u16,
             "balance" if credit > 0 => gap / 3,
-            _ if credit > 0 => gap / 4,
+            "" | "instant" if credit > 0 => gap / 4,
             _ => 0,
         }
         .min(INTER_QINDEX_DROP);
