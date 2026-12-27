@@ -76,7 +76,7 @@ pub(crate) fn lr_unit_symbols(
 
 /// The filter state of one tile.
 pub(crate) struct TileFilters {
-    recorder: FilterRecorder,
+    recorder: Option<FilterRecorder>,
     cdef: CdefIndexMap,
     ccso: CcsoBlockMap,
     ccso_cols: usize,
@@ -97,8 +97,27 @@ impl TileFilters {
         tile: usize,
         backend: splot_core::simd::SimdBackend,
     ) -> Result<Self> {
+        let recorder = FilterRecorder::with_backend(seq, core, Some(backend))?;
+        Self::with_recorder(seq, core, tile, Some(recorder))
+    }
+
+    /// Replay filter syntax state without a [`FilterRecorder`].
+    pub(crate) fn for_replay(
+        seq: &SequenceHeader,
+        core: &FrameHeaderCore,
+        tile: usize,
+    ) -> Result<Self> {
+        Self::with_recorder(seq, core, tile, None)
+    }
+
+    fn with_recorder(
+        seq: &SequenceHeader,
+        core: &FrameHeaderCore,
+        tile: usize,
+        recorder: Option<FilterRecorder>,
+    ) -> Result<Self> {
         Ok(Self {
-            recorder: FilterRecorder::with_backend(seq, core, Some(backend))?,
+            recorder,
             cdef: CdefIndexMap::new(seq, core, tile)?,
             ccso: CcsoBlockMap::new(seq, core, tile)?,
             ccso_cols: CcsoGrid::new(seq, core)?.cols,
@@ -234,7 +253,10 @@ impl TileFilters {
         transforms: &[TransformBlock],
         eobs: &[usize],
     ) -> Result<()> {
-        Ok(self.recorder.record_leaf(syntax, leaf, transforms, eobs)?)
+        if let Some(recorder) = &mut self.recorder {
+            recorder.record_leaf(syntax, leaf, transforms, eobs)?;
+        }
+        Ok(())
     }
 
     /// Records the planned inter leaf of `syntax` before it is published.
@@ -244,15 +266,19 @@ impl TileFilters {
         leaf: &LeafBlock,
         skip: bool,
     ) -> Result<()> {
-        Ok(self.recorder.record_inter_leaf(syntax, leaf, skip)?)
+        if let Some(recorder) = &mut self.recorder {
+            recorder.record_inter_leaf(syntax, leaf, skip)?;
+        }
+        Ok(())
     }
 
     /// Records the § 5.20.2.1 `bru_mode` of the superblock at `root`.
     #[cold]
     #[inline(never)]
     pub(crate) fn record_bru_mode(&mut self, root: PartitionNode, mode: BruMode) {
-        self.recorder
-            .record_bru_mode(root.row4(), root.col4(), mode);
+        if let Some(recorder) = &mut self.recorder {
+            recorder.record_bru_mode(root.row4(), root.col4(), mode);
+        }
     }
 
     /// Writes `use_gdf` and `ccso_blk` for a § 5.20.5.2 `bru_mode_info()` leaf
@@ -284,20 +310,26 @@ impl TileFilters {
         syntax: &mut IntraTileSyntax,
         leaf: &LeafBlock,
     ) -> Result<()> {
-        Ok(syntax.code_bru_leaf(leaf, &mut self.recorder)?)
+        Ok(syntax.code_bru_leaf(leaf, self.recorder.as_mut())?)
+    }
+
+    /// The coded choices without filter records, for Pass-2 replay.
+    pub(crate) fn finish_syntax(self) -> Result<FilterSyntax> {
+        let cdef_indices = self.cdef.into_indices()?;
+        Ok(FilterSyntax {
+            cdef_indices,
+            lr_on: self.syntax.lr_on,
+            ccso_blocks: self.syntax.ccso_blocks,
+            gdf_blocks: self.syntax.gdf_blocks,
+        })
     }
 
     /// The records and the coded choices.
-    pub(crate) fn finish(self) -> Result<CodedFilters> {
-        let cdef_indices = self.cdef.into_indices()?;
-        Ok((
-            self.recorder,
-            FilterSyntax {
-                cdef_indices,
-                lr_on: self.syntax.lr_on,
-                ccso_blocks: self.syntax.ccso_blocks,
-                gdf_blocks: self.syntax.gdf_blocks,
-            },
-        ))
+    pub(crate) fn finish(mut self) -> Result<CodedFilters> {
+        let recorder = self
+            .recorder
+            .take()
+            .ok_or(TileWriterError::Shape("replay tile has no filter recorder"))?;
+        Ok((recorder, self.finish_syntax()?))
     }
 }
