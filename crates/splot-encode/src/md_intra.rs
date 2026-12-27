@@ -274,13 +274,16 @@ impl TrialCoder<'_, '_> {
             (if w.min(h) >= 8 { 8u64 } else { 4u64 }, self.lambda)
         };
         let sad_lambda_q8 = lambda.sse_per_bit_q16().isqrt();
-        for (score, mode) in ranked {
-            let mut sink = RateSink::frozen();
-            self.syntax.write_intra_modes(leaf, *mode, &mut sink)?;
-            let rate_cost = tile.saturating_mul(sink.bits.0.saturating_mul(sad_lambda_q8) >> 16);
-            *score = score.saturating_add(rate_cost);
-        }
-        Ok(())
+        self.syntax.without_cdf_journal(|syntax| {
+            for (score, mode) in ranked {
+                let mut sink = RateSink::frozen();
+                syntax.write_intra_modes(leaf, *mode, &mut sink)?;
+                let rate_cost =
+                    tile.saturating_mul(sink.bits.0.saturating_mul(sad_lambda_q8) >> 16);
+                *score = score.saturating_add(rate_cost);
+            }
+            Ok(())
+        })
     }
 
     /// Ranks chroma `modes` by chroma SATD, adding exact § 5.20.5.6 / § 5.20.7.32

@@ -1702,10 +1702,7 @@ impl IntraTileSyntax {
             return self.price_adapting(leaf, motion, symbols);
         }
         let mut frozen = RateSink::frozen();
-        let recording = self.journal.record(false);
-        let written = self.write_motion_modes(leaf, motion, &mut frozen);
-        self.journal.record(recording);
-        written?;
+        self.without_cdf_journal(|syntax| syntax.write_motion_modes(leaf, motion, &mut frozen))?;
         #[cfg(debug_assertions)]
         {
             let mut adapting = RateSink::adapting();

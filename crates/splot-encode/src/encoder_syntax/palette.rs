@@ -215,11 +215,13 @@ impl IntraTileSyntax {
     ) -> Result<Bits> {
         let sink = &mut RateSink::frozen();
         let size = palette.colors().len();
-        self.put(sink, TileCdfSelector::PaletteYMode, 1)?;
-        self.put(sink, TileCdfSelector::PaletteYSize, size - 2)?;
-        let bits = u32::from(self.tools.bit_depth.bits());
-        write_new_colors(sink, &palette.colors.map(u32::from)[..size], bits)?;
-        self.write_color_map(sink, map, (w, h), (w, h), size)?;
+        self.without_cdf_journal(|syntax| {
+            syntax.put(sink, TileCdfSelector::PaletteYMode, 1)?;
+            syntax.put(sink, TileCdfSelector::PaletteYSize, size - 2)?;
+            let bits = u32::from(syntax.tools.bit_depth.bits());
+            write_new_colors(sink, &palette.colors.map(u32::from)[..size], bits)?;
+            syntax.write_color_map(sink, map, (w, h), (w, h), size)
+        })?;
         Ok(sink.bits)
     }
 
