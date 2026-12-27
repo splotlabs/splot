@@ -489,6 +489,8 @@ preset_table! {
         cdef_on_skip:          [false, false, false, false, false, false, false, false, false, false, false],
         "Search separate vertical and horizontal luma deblocking offsets. Requires loop_filter_search."
         deblock_luma_split:    [false, false, false, false, false, false, false, false, false, false, false],
+        "Price deblocking header bits with lambda instead of minimizing raw SSE alone."
+        deblock_rd:            [false, false, false, false, false, false, false, false, false, false, false],
         "Number of bits available for deblocking offsets." [3, 5]
         deblock_offset_bits:   [    3,     3,     3,     3,     3,     3,     3,     3,     3,     3,     3],
         "Deblock edges inside prediction units."
