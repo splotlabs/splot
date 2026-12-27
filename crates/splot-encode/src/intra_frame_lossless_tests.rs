@@ -195,17 +195,24 @@ fn lossless_inter_tx_streams_decode_to_the_source_on_any_thread_count() {
 /// The three § 5.20.7.29 chroma rules of lossless inter leaves code IDTX
 /// chroma that the decoder reconstructs: of a `lossless_tx_size = 1` leaf,
 /// of the collocated luma unit, and in 4:2:0 of the leaf's first luma unit
-/// when the chroma reference is another leaf (4xN and Nx4 leaves at p0).
+/// when the chroma reference is another leaf (4xN and Nx4 leaves at p0). The
+/// four frames need references to every earlier layer for the second rule.
 #[test]
 fn lossless_inter_chroma_follows_each_luma_rule() {
     let case = (PixelFormat::Yuv420, BitDepth::Eight, 0, 0);
-    for (overrides, slot) in [(INTER_TX[0], 4), (INTER_TX[1], 2)] {
+    let mut rules = [0; 3];
+    for overrides in INTER_TX {
         crate::tile_writer::LOSSLESS_IDTX_CODED.set([0; 5]);
-        let (units, source) = lossless_stream_of(super::warp::zooming_frame, case, 1, 4, overrides);
-        let coded = crate::tile_writer::LOSSLESS_IDTX_CODED.get();
-        assert!(coded[3] > 0 && coded[slot] > 0, "{overrides:?}: {coded:?}");
+        let every_layer = [overrides, &[("reference_layers", "255")]].concat();
+        let (units, source) =
+            lossless_stream_of(super::warp::zooming_frame, case, 1, 4, &every_layer);
+        let [_, _, coded @ ..] = crate::tile_writer::LOSSLESS_IDTX_CODED.get();
+        for (rule, coded) in rules.iter_mut().zip(coded) {
+            *rule += coded;
+        }
         assert_same_samples(&decode(&units.concat()), &source, &format!("{overrides:?}"));
     }
+    assert!(rules.iter().all(|&coded| coded > 0), "{rules:?}");
 }
 
 const TEXT: fn(&Config, u32) -> SourceFrame = super::intra_tools::screen_frame;

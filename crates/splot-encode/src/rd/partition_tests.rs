@@ -36,6 +36,10 @@ struct Synthetic<F> {
     nsq: Option<Partition>,
     /// Log2 sizes that cannot code the choice of another block.
     refused: Vec<(u32, u32)>,
+    /// The only partition that a guide admits.
+    admitted: Option<Partition>,
+    /// How many times the best cost another shape may reach.
+    slack: u128,
 }
 
 impl<F: Fn(Rect) -> RdCost> Synthetic<F> {
@@ -53,6 +57,8 @@ impl<F: Fn(Rect) -> RdCost> Synthetic<F> {
             binary_only: false,
             nsq: None,
             refused: Vec::new(),
+            admitted: None,
+            slack: 1,
         }
     }
 
@@ -142,6 +148,14 @@ impl<F: Fn(Rect) -> RdCost> PartitionSearch for Synthetic<F> {
         Ok((w, h))
     }
 
+    fn admits(&self, _: Rect, partition: Partition) -> bool {
+        self.admitted.is_none_or(|admitted| admitted == partition)
+    }
+
+    fn slack(&self, best: u128) -> u128 {
+        best * self.slack
+    }
+
     fn preferred_nsq(&self, _: Rect) -> Result<Option<Partition>, Self::Error> {
         Ok(self.nsq)
     }
@@ -215,6 +229,10 @@ fn full_search() -> PresetParams {
         none_breakout: crate::preset::Levels::all(0),
         ext_three_way_margin: u8::MAX,
         ext_four_way_margin: u8::MAX,
+        ext_partitions: 2,
+        fsc: false,
+        idtx_intra: false,
+        intrabc: false,
         ..PRESETS[0]
     }
 }
@@ -730,6 +748,40 @@ fn split_stops_at_the_budget_of_the_best_shape() {
         !coder.evaluated.contains_key(&(8, 8, 3, 3)),
         "the last quadrant was coded"
     );
+}
+
+/// A coder with slack completes a shape that costs more than the best one, and
+/// the best one still wins.
+#[test]
+fn slack_completes_dearer_shapes() {
+    let cost = |(.., w, h): Rect| RdCost {
+        distortion: if (w, h) == (4, 4) { 1 << 10 } else { 1 << 9 },
+        rate: Bits::whole(1),
+    };
+    for (slack, completes) in [(1, false), (3, true)] {
+        let mut coder = Synthetic::new(16, cost);
+        coder.slack = slack;
+        let root = (0, 0, 4, 4);
+        let (tree, _) = search_partition(&mut coder, root, &full_search(), unit_lambda()).unwrap();
+        assert!(matches!(tree, PartitionTree::Leaf(_)), "{tree:?}");
+        assert_eq!(coder.evaluated.contains_key(&(8, 8, 3, 3)), completes);
+    }
+}
+
+/// A node tries only the shapes that its coder admits, and every shape when it
+/// codes none of them.
+#[test]
+fn a_guide_limits_the_shapes_of_a_node() {
+    let cost = |(.., w, h): Rect| RdCost {
+        distortion: 1 << (w + h),
+        rate: Bits::whole(1),
+    };
+    for (admitted, limited) in [(Partition::None, true), (Partition::Vert4B, false)] {
+        let mut coder = Synthetic::new(16, cost);
+        coder.admitted = Some(admitted);
+        search_partition(&mut coder, (0, 0, 4, 4), &full_search(), unit_lambda()).unwrap();
+        assert_eq!(coder.evaluated.len() == 1, limited, "{admitted:?}");
+    }
 }
 
 /// A visit that finds no tree under its budget keeps the budget as a bound:
