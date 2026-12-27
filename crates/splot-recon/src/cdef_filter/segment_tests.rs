@@ -660,7 +660,7 @@ fn time_cdef_gather<T: crate::ReconSample, const PACKED: bool>(
     macro_rules! register {
         ($simd:ident, $quads:expr, $bounds:expr, $name:literal, $isa:expr, $source:expr) => {{
             macro_rules! measure {
-                ($plane:literal, $state:expr, $run:expr, $check:expr) => {{
+                ($plane:literal, $state:expr, |$out:ident| $run:block, $check:expr) => {{
                     let workload = format!("recon/cdef-gather/{depth}bit/{packing}/spread{spread}/{}", $plane);
                     let descriptor = format!(
                         r#"{{"version":1,"parity":true,"bit_depth":{depth},"storage_bits":{},"luma_stride":48,"chroma_stride":24,"luma_origin":[4,3],"chroma_origin":[3,3],"luma_window":[36,12],"chroma_window":[20,8],"spread":{spread},"prepared":"{packing}","planes":"{}"}}"#,
@@ -682,7 +682,7 @@ fn time_cdef_gather<T: crate::ReconSample, const PACKED: bool>(
                             implementation: &format!("cdef.gather.{}.{}.{}", $plane, $name, $isa),
                             source: $source, production_dispatch: false,
                         },
-                        $state, $run, $check,
+                        $state, |$out| splot_core::in_scope!($simd, $run), $check,
                     );
                 }};
             }
