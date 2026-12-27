@@ -577,7 +577,10 @@ pub(crate) fn encode_ippp_with_recon(
             .unwrap_or((config.width, config.height));
         let resized;
         let coded_source = if (width, height) != (config.width, config.height) {
-            resized = frame.resized_to(width, height, config).unwrap();
+            let size = (width, height);
+            resized = frame
+                .resized_to(crate::simd_backend(), size, config)
+                .unwrap();
             &resized
         } else {
             frame
