@@ -891,7 +891,7 @@ define_encoder_kernels! {
         => (hash::column_hashes_scalar, hash::column_hashes_simd);
 
     /// Least-squares residuals of the three CfL filters over both chroma planes.
-    fn cfl_costs(frame: &crate::frame::SourceFrame) -> [u128; 3] => (cfl::costs_scalar, cfl::costs);
+    fn cfl_costs(backend: splot_core::simd::SimdBackend,frame: &crate::frame::SourceFrame) -> [u128; 3] => (cfl::costs_scalar, cfl::costs);
 }
 
 /// Row lengths that end in every remainder of a group of `lanes`, with rows

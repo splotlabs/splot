@@ -264,17 +264,18 @@ fn cfl_selection(depth: BitDepth) {
                 },
             )
         };
+        let backend = crate::test_simd_backend();
         case(&format!("cfl_costs/{name}"), "cfl-costs").entry(
             "encoder-cfl-costs",
             || (),
-            |()| ScalarKernels.cfl_costs(black_box(&frame)),
-            |()| kernels().cfl_costs(black_box(&frame)),
+            |()| ScalarKernels.cfl_costs(backend, black_box(&frame)),
+            |()| kernels().cfl_costs(backend, black_box(&frame)),
         );
         case(&selector, "cfl-filter-selection").variant(
             "",
             Implementation::new("encoder-cfl-filter-selection", KernelSource::Composite),
             || (),
-            |()| crate::cfl_filter::cfl_ds_filter(black_box(&frame)),
+            |()| crate::cfl_filter::cfl_ds_filter(backend, black_box(&frame)),
             |()| 1,
         );
     }
