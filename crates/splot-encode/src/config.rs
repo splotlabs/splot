@@ -1177,16 +1177,21 @@ impl Config {
             }
         }
         let mut explicit_intrabc_inter = false;
+        let mut explicit_bitrate_mini_gop = false;
         for (name, value) in &self.preset_overrides {
             if self.is_lossless() && PresetParams::lossless_refuses(name, value) {
                 return Err(Error::LosslessWith { what: name.clone() });
             }
             let field = row.set_field(name, value)?;
             explicit_intrabc_inter |= field == "intrabc_inter";
+            explicit_bitrate_mini_gop |= field == "bitrate_mini_gop_size";
             record(field, PresetOrigin::Explicit);
         }
         if screen_row && !row.intrabc_local && !explicit_intrabc_inter {
             row.intrabc_inter = false;
+        }
+        if screen_row && !explicit_bitrate_mini_gop {
+            row.bitrate_mini_gop_size = row.bitrate_mini_gop_size.min(row.mini_gop_size);
         }
         if self.is_lossless() {
             row.set_lossless_with(|name| record(name, PresetOrigin::Lossless));
