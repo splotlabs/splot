@@ -5,7 +5,7 @@
 
 use fearless_simd::{Simd, i16x8, i16x16, i16x32, i32x8, prelude::*, u8x16, u8x32, u16x16};
 
-use splot_core::headers::film_grain::{FilmGrainModel, FilmGrainScalingPoint};
+use splot_core::headers::film_grain::{FilmGrainModel, FilmGrainScalingPoint as ScalingPoint};
 use splot_core::simd::SimdBackend;
 
 use crate::error::{len_err, ovf, param_err};
@@ -511,18 +511,44 @@ pub(crate) struct ScaleLut {
 }
 
 impl ScaleLut {
-    fn from_points(
-        backend: SimdBackend,
-        points: &[FilmGrainScalingPoint],
-        bit_depth: u8,
-    ) -> Result<Self> {
-        let mut coarse = [0; SCALING_LUT_LEN];
-        init_scaling_lut(points, &mut coarse);
+    fn from_points(backend: SimdBackend, points: &[ScalingPoint], bit_depth: u8) -> Result<Self> {
+        if let [point] = points
+            && let Ok(factor) = u8::try_from(point.scaling)
+        {
+            let table = ScaleTable::Flat(factor);
+            return Ok(Self { table, bit_depth });
+        }
         #[cfg(target_arch = "x86_64")]
         if let Some(v) = backend.avx512_token() {
-            return v.vectorize(|| Self::new(v, &coarse, bit_depth));
+            return v.vectorize(
+                #[inline(always)]
+                || Self::interpolate(v, points, bit_depth),
+            );
         }
-        splot_core::with_simd!(backend, simd => Self::new(simd, &coarse, bit_depth))
+        splot_core::with_simd!(backend, simd => Self::interpolate(simd, points, bit_depth))
+    }
+
+    /// The next interval or final fill replaces the extra lanes of each vector store.
+    #[inline(always)]
+    fn interpolate<S: Simd>(simd: S, points: &[ScalingPoint], depth: u8) -> Result<Self> {
+        let scale = |p: &ScalingPoint| p.scaling as i32;
+        let x = |p: &ScalingPoint| p.value.min(255) as usize;
+        let (n, ramp) = (S::i32s::LEN, S::i32s::from_fn(simd, |i| i as i32));
+        let mut lut = [points.first().map_or(0, scale); SCALING_LUT_LEN];
+        for [a, b] in points.array_windows().filter(|[a, b]| x(a) < x(b)) {
+            let (start, end) = (x(a), x(b));
+            let dx = (end - start) as i32;
+            let step = (scale(b) - scale(a)) * ((65536 + (dx >> 1)) / dx);
+            let mut offsets = ramp * step + 32768;
+            ((offsets >> 16) + scale(a)).store_slice(&mut lut[start..start + n]);
+            for i in (start + n..end).step_by(n) {
+                offsets += step * n as i32;
+                ((offsets >> 16) + scale(a)).store_slice(&mut lut[i..i + n]);
+            }
+        }
+        let last = points.last();
+        lut[last.map_or(0, x)..].fill(last.map_or(0, scale));
+        Self::new(simd, &lut, depth)
     }
 
     /// Signed saturation preserves the byte range test. The next entry after 255 repeats it.
@@ -914,39 +940,13 @@ fn blend_noise_row<S: Simd>(
     });
 }
 
-pub(crate) const SCALING_LUT_LEN: usize = 257;
+pub(crate) const SCALING_LUT_LEN: usize = 256 + 16;
 
-fn scaling_points_for_plane(model: &FilmGrainModel, plane: usize) -> &[FilmGrainScalingPoint] {
-    let index = if model.chroma_scaling_from_luma {
-        0
-    } else {
-        plane
-    };
-    [&model.point_y, &model.point_cb, &model.point_cr][index]
-}
-
-fn init_scaling_lut(points: &[FilmGrainScalingPoint], lut: &mut [i32; SCALING_LUT_LEN]) {
-    let (Some(&first), Some(&last)) = (points.first(), points.last()) else {
-        return;
-    };
-    lut[..first.value.min(255) as usize].fill(first.scaling as i32);
-    for pair in points.windows(2) {
-        let (start_x, end_x) = (
-            pair[0].value.min(255) as usize,
-            pair[1].value.min(255) as usize,
-        );
-        if end_x <= start_x {
-            continue;
-        }
-        let delta_x = (end_x - start_x) as i32;
-        let delta = (pair[1].scaling as i32 - pair[0].scaling as i32)
-            * ((65536 + (delta_x >> 1)) / delta_x);
-        for x in 0..(end_x - start_x) {
-            lut[start_x + x] = pair[0].scaling as i32 + (((x as i32) * delta + 32768) >> 16);
-        }
+fn scaling_points_for_plane(model: &FilmGrainModel, plane: usize) -> &[ScalingPoint] {
+    if model.chroma_scaling_from_luma {
+        return &model.point_y;
     }
-    lut[last.value.min(255) as usize..256].fill(last.scaling as i32);
-    lut[256] = lut[255];
+    [&model.point_y, &model.point_cb, &model.point_cr][plane]
 }
 
 #[derive(Default)]
