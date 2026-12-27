@@ -244,32 +244,31 @@ pub(crate) struct TileSamples<T: ReconSample> {
     source: Option<Arc<PaddedSource<T>>>,
 }
 
+fn frame_info(
+    ((width, height), chroma, bit_depth): ((usize, usize), ChromaFormatIdc, BitDepth),
+) -> Result<DecodedFrameInfo> {
+    let storage = (width.next_multiple_of(8), height.next_multiple_of(8));
+    PlaneSize::new(width, height)
+        .and_then(|size| {
+            DecodedFrameInfo::new(
+                OutputIndex::new(0),
+                bit_depth,
+                PixelFormat::from_av2_chroma_format_idc(chroma.get())?,
+                size,
+                PlaneRect::new(0, 0, width, height)?,
+            )
+        })
+        .and_then(|info| info.with_storage_luma_size(PlaneSize::new(storage.0, storage.1)?))
+        .map_err(rule("frame workspace"))
+}
+
 impl<T: ReconSample> TileSamples<T> {
-    /// A frame of the decoder's geometry: `width x height` samples over
-    /// `MiCols * 4 x MiRows * 4` storage that predicts from `references`,
-    /// without a source.
-    pub(super) fn new(
-        ((width, height), chroma, bit_depth): ((usize, usize), ChromaFormatIdc, BitDepth),
+    fn from_workspace(
+        workspace: CurrentFrameWorkspace<T>,
         backend: SimdBackend,
         references: Arc<InterReferenceState<T>>,
-        pool: &Arc<PlanePool>,
-    ) -> Result<Self> {
-        let mut spare = FramePlaneSamples::default().with_pool(Some(pool));
-        let storage = (width.next_multiple_of(8), height.next_multiple_of(8));
-        let workspace = PlaneSize::new(width, height)
-            .and_then(|size| {
-                DecodedFrameInfo::new(
-                    OutputIndex::new(0),
-                    bit_depth,
-                    PixelFormat::from_av2_chroma_format_idc(chroma.get())?,
-                    size,
-                    PlaneRect::new(0, 0, width, height)?,
-                )
-            })
-            .and_then(|info| info.with_storage_luma_size(PlaneSize::new(storage.0, storage.1)?))
-            .and_then(|info| CurrentFrameWorkspace::new_recycled_for_frame(info, &mut spare, true))
-            .map_err(rule("frame workspace"))?;
-        Ok(Self {
+    ) -> Self {
+        Self {
             workspace,
             scratch: GeneralIntraReconScratch::default(),
             backend,
@@ -279,7 +278,36 @@ impl<T: ReconSample> TileSamples<T> {
             trial: Vec::new(),
             compound: compound::CompoundScratch::default(),
             source: None,
-        })
+        }
+    }
+
+    /// A frame of the decoder's geometry: `width x height` samples over
+    /// `MiCols * 4 x MiRows * 4` storage that predicts from `references`,
+    /// without a source.
+    pub(super) fn new(
+        storage: ((usize, usize), ChromaFormatIdc, BitDepth),
+        backend: SimdBackend,
+        references: Arc<InterReferenceState<T>>,
+        pool: &Arc<PlanePool>,
+    ) -> Result<Self> {
+        let mut spare = FramePlaneSamples::default().with_pool(Some(pool));
+        let info = frame_info(storage)?;
+        let workspace = CurrentFrameWorkspace::new_recycled_for_frame(info, &mut spare, true)
+            .map_err(rule("frame workspace"))?;
+        Ok(Self::from_workspace(workspace, backend, references))
+    }
+
+    /// A minimal 1-row band for Pass-2 filter replay that preserves frame metadata
+    /// without allocating or zeroing full-frame planes.
+    pub(super) fn for_replay(
+        storage: ((usize, usize), ChromaFormatIdc, BitDepth),
+        backend: SimdBackend,
+        references: Arc<InterReferenceState<T>>,
+    ) -> Result<Self> {
+        let info = frame_info(storage)?;
+        let workspace =
+            CurrentFrameWorkspace::new_band(info, 1, None).map_err(rule("replay workspace"))?;
+        Ok(Self::from_workspace(workspace, backend, references))
     }
 
     fn set_source(&mut self, source: Arc<PaddedSource<T>>) {

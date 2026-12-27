@@ -985,6 +985,11 @@ impl IntraTileSyntax {
         )
     }
 
+    /// The tile's final CDFs and motion records without returning the workspace.
+    pub(crate) fn finish_replay(self) -> TileEnd {
+        self.finish().1
+    }
+
     fn reconstruct_with(
         &mut self,
         index: usize,
