@@ -188,7 +188,7 @@ fn the_opening_key_borrows_only_when_the_reference_can_live_on() {
     assert_eq!(open, q(8, ten, u64::MAX, &[]));
     assert_eq!(q(8, ten, u64::MAX, &[1; 8]), closed);
     for (n, depth) in [(1, ten), (24, ten), (32, ten), (8, BitDepth::Eight)] {
-        assert_eq!(q(n, depth, u64::MAX, &[]), q(n, depth, 8, &[]));
+        assert_eq!(q(n, depth, u64::MAX, &[]), q(n, depth, n, &[]));
     }
 }
 
@@ -473,6 +473,23 @@ fn encode_config(config: &Config, source: impl Fn(&Config, u64) -> SourceFrame) 
     }
 }
 
+#[test]
+fn input_length_guides_the_first_key_without_truncating_the_stream() {
+    let first_qp = |hint| {
+        let mut config = Config::new(96, 64);
+        config.bit_depth = BitDepth::Ten;
+        config.preset = Preset::new(8).unwrap();
+        config.rate_control = RateControlMode::Vbr { bitrate_kbps: 60 };
+        config.content_class = crate::config::ContentClass::Natural;
+        config.scene_cut = false;
+        config.frame_count_hint = hint;
+        let stream = encode_config(&config, |c, i| frame(c, i, 2 * i as usize, 0));
+        assert_eq!(stream.units.len(), FRAMES as usize);
+        stream.stats[0].qp
+    };
+    assert!(first_qp(Some(8)) > first_qp(None));
+}
+
 /// `key_qindex_boost` lowers the key frames' qindex in CRF mode by its
 /// cell and leaves the other frames and constant-qp streams as they are.
 #[test]
@@ -602,8 +619,7 @@ fn rate_controlled_streams_do_not_depend_on_the_thread_count() {
         };
         let one = stream(1);
         assert!(!one.is_empty());
-        {
-            let threads = 2;
+        for threads in [2, 8] {
             assert!(
                 stream(threads) == one,
                 "{mode:?} {bit_depth:?} at {threads}"

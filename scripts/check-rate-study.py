@@ -18,6 +18,8 @@ import tempfile
 import time
 
 base, head, inputs, work = map(Path, sys.argv[1:])
+study_dir = tempfile.TemporaryDirectory(prefix="allocation-", dir=work.parent)
+work = Path(study_dir.name)
 drive = "Netflix_DrivingPOV_720p_60fps_10bit_420_qp160_209f.ivf"
 roller = "Netflix_RollerCoaster_720p_60fps_10bit_420_qp135_599f.ivf"
 people = "FourPeople_480x270_60_qp110_130f.ivf"
@@ -388,7 +390,9 @@ ffmpeg = ffmpeg_tool()
 small = work / "lanczos.y4m"
 camera = work / "driving-66.y4m"
 prepare_drive()
-sources["drive"] = work / "drive-200.y4m"
+for clip, name in samples.items():
+    decode(name, sources[clip], 65)
+sources["drive"] = work / "drive-33.y4m"
 decode(drive, sources["drive"], 33)
 
 

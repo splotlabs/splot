@@ -16,6 +16,7 @@ use crate::error::{Error, Result, coding};
 use crate::gop::GopFrame;
 use crate::rate_control::FrameType;
 use crate::tile_writer::{PartitionTree, TileWriterError};
+use crate::warp::WarpGate;
 
 /// The references of a frame: the committed frames, and with [`Self::after`]
 /// the frames of its wave that it references.
@@ -27,6 +28,8 @@ pub(crate) struct CodedState {
     pub(crate) shown_hash: Option<(u32, Vec<u8>)>,
     pub(crate) restricted_switch_open: bool,
     switch_olk_open: bool,
+    /// Which temporal layers code warped motion.
+    pub(crate) warp_gate: WarpGate,
 }
 
 /// The `(mlayer, tlayer)` of a frame.
@@ -65,8 +68,6 @@ pub(crate) struct PastFrames {
     pub(crate) random_access: u64,
     /// The random access points that the frame metadata counts from.
     pub(crate) presentation: crate::content::PresentationClock,
-    /// Which temporal layers code warped motion.
-    pub(crate) warp_gate: crate::warp::WarpGate,
 }
 
 impl PastFrames {
@@ -92,6 +93,7 @@ impl CodedState {
             shown_hash: None,
             restricted_switch_open: false,
             switch_olk_open: false,
+            warp_gate: WarpGate::default(),
         }
     }
 
@@ -178,6 +180,7 @@ impl CodedState {
             shown_hash: self.shown_hash.clone(),
             restricted_switch_open: self.restricted_switch_open,
             switch_olk_open: self.switch_olk_open,
+            warp_gate: self.warp_gate.clone(),
         })
     }
 

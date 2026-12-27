@@ -4,7 +4,6 @@
 //! Frame coders that code beside the coder of an encoder.
 
 use super::{CodedState, IntraFrameCoder};
-use crate::config::Config;
 use crate::encoder::CodedFrame;
 use crate::error::Result;
 use crate::frame::{SourceFrame, by_depth};
@@ -33,28 +32,6 @@ impl IntraFrameCoder {
             trace: None,
             ..*self
         })
-    }
-
-    /// A coder for the frames from the closed-loop key frame `key` on, which
-    /// read no frame before it. `self` goes on as if it had coded `key` too.
-    #[cold]
-    pub(crate) fn start_section(&mut self, config: &Config, key: &GopFrame) -> Result<Self> {
-        let tools = self.params.tools;
-        let pool = self.pool.clone();
-        let mut coder = Self::from_preset(
-            config,
-            &self.preset,
-            pool,
-            tools.seq_header_id,
-            Some(self.state.references.backend),
-        )?;
-        coder.set_tools(tools)?;
-        coder.cancel = self.cancel.clone();
-        coder.progress = self.progress.clone();
-        self.past.frames = key.frame_index;
-        coder.past = self.past.clone();
-        self.past.plan(key);
-        Ok(coder)
     }
 
     /// Codes `source` as `plan` at `qp` against `state`, with the hash of its samples.

@@ -3,6 +3,7 @@
 
 //! [`CancelToken`] through the [`Encoder`], at 8 and 10 bits.
 
+use std::num::NonZeroU32;
 use std::sync::atomic::AtomicUsize;
 
 use super::*;
@@ -10,12 +11,14 @@ use crate::{BitDepth, Config, Encoder, Preset, SourceFrame, ThreadCount};
 
 const DEPTHS: [BitDepth; 2] = [BitDepth::Eight, BitDepth::Ten];
 
+/// The key-frame interval is so long that the encoder holds none for the threads.
 fn config(bit_depth: BitDepth, threads: usize) -> Config {
     let mut config = Config::new(96, 64);
     config.bit_depth = bit_depth;
     config.preset = Preset::new(9).unwrap();
     config.preset_overrides = crate::test_support::tool_overrides(9);
     config.threads = ThreadCount::from_count_or_auto(threads);
+    config.keyint = NonZeroU32::new(1 << 20).unwrap();
     config
 }
 
@@ -69,12 +72,16 @@ fn a_cancel_before_the_first_frame_or_in_the_lookahead_stops_every_call() {
     }
 }
 
+/// The number of frames after which the packets of the first `packets` are due.
+fn due(config: &Config, packets: u64) -> u64 {
+    Encoder::new(config.clone()).unwrap().packet_delay().frames + packets
+}
+
 /// Cancels from the stats sink of the first frame coded after the key frame,
-/// inside the `receive_packet` that codes a mini-GOP of `frames - 1` frames:
-/// the call codes no frame of a later wave.
+/// inside the `receive_packet` that waits for it: no later frame comes out.
 fn cancel_in_mini_gop(bit_depth: BitDepth, frames: u64, flush: bool) {
     let config = config(bit_depth, 2);
-    let mut encoder = fed(&config, frames);
+    let mut encoder = fed(&config, if flush { frames } else { due(&config, frames) });
     if flush {
         encoder.flush().unwrap();
     }
@@ -100,7 +107,7 @@ fn cancel_in_mini_gop(bit_depth: BitDepth, frames: u64, flush: bool) {
 #[test]
 fn a_cancel_inside_a_mini_gop_stops_it() {
     for bit_depth in DEPTHS {
-        cancel_in_mini_gop(bit_depth, 9, false);
+        cancel_in_mini_gop(bit_depth, 2, false);
     }
 }
 
@@ -113,14 +120,14 @@ fn a_cancel_while_flushing_stops_the_last_mini_gop() {
 
 /// Another thread cancels while `receive_packet` searches blocks on the
 /// worker pool; the call returns and the encoder drops. The other thread
-/// waits for the key frame's statistics, so the cancel lands in the call
-/// that codes the 8 frames after it.
+/// waits for the key frame's statistics, so the cancel lands in a call
+/// that waits for the frames after it.
 #[test]
 fn a_cancel_from_another_thread_stops_a_running_call() {
     for bit_depth in DEPTHS {
         let mut config = config(bit_depth, 4);
         (config.width, config.height) = (192, 128);
-        let mut encoder = fed(&config, 9);
+        let mut encoder = fed(&config, due(&config, 9));
         let token = encoder.cancel_token();
         let coded = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&coded);
