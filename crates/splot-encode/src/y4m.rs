@@ -151,6 +151,7 @@ impl Y4mHeader {
 pub struct Y4mReader<R> {
     reader: R,
     header: Y4mHeader,
+    backend: Option<splot_core::simd::SimdBackend>,
     tags: String,
     frames_read: u64,
     buffer: Vec<u8>,
@@ -186,6 +187,7 @@ impl<R: Read> Y4mReader<R> {
         Ok(Self {
             reader,
             header,
+            backend: SourceFrame::input_backend(),
             tags: tags.to_owned(),
             frames_read: 0,
             buffer: Vec::new(),
@@ -241,10 +243,11 @@ impl<R: Read> Y4mReader<R> {
         pts: u64,
     ) -> Result<Option<crate::Result<SourceFrame>>, Y4mError> {
         let header = self.header;
+        let backend = self.backend;
         let planes = self.read_planes()?;
         Ok(planes.map(|planes| {
             if header.bytes_per_sample() == 2 {
-                return SourceFrame::new(config, pts, planes.map(words));
+                return SourceFrame::new_with_backend(backend, config, pts, planes.map(words));
             }
             let sizes = header.plane_sizes();
             SourceFrame::from_u8(config, pts, [0, 1, 2].map(|p| (planes[p], sizes[p].0)))
