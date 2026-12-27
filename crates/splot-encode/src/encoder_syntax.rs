@@ -592,7 +592,7 @@ impl CoeffLevels {
     }
 
     /// Marks the rows up to `last` for the next clearing of the buffer.
-    fn touch_rows(&mut self, last: usize) {
+    pub(crate) fn touch_rows(&mut self, last: usize) {
         let end = (last + 1 + LEVEL_GRID_PAD) * LEVEL_STRIDE;
         self.dirty_len = self.dirty_len.max(end.min(self.level_len));
     }
