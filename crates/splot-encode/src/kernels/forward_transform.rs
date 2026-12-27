@@ -80,7 +80,7 @@ enum MatrixPlan {
 #[derive(Debug)]
 struct Weights {
     each: Box<[i32]>,
-    /// Two weights in each entry, in 16 bits each, for [`Lanes::pair_dot_rows`].
+    /// Two weights in each entry, in 16 bits each, for [`for_products`].
     #[cfg(target_arch = "x86_64")]
     pairs: Box<[i32]>,
 }
@@ -608,8 +608,7 @@ impl Shift {
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
 fn dot<S: Simd, V: Lanes<S>, const N: usize>(xs: &[V; N], weights: &[i32; N]) -> V {
-    #[expect(clippy::eq_op, reason = "a zero without the SIMD token")]
-    let mut sum = xs[0] - xs[0];
+    let mut sum = V::splat(xs[0].token(), 0);
     for (xs, weights) in xs.as_chunks().0.iter().zip(weights.as_chunks().0) {
         sum = sum.add_products(xs, weights);
     }
@@ -628,7 +627,19 @@ fn for_products<S: Simd, V: Lanes<S>, const N: usize, const M: usize, const NARR
     mut emit: impl FnMut(usize, V),
 ) {
     #[cfg(target_arch = "x86_64")]
-    if NARROW && V::pair_dot_rows::<N, M>(xs, &weights.pairs[at / 2..], shift, &mut emit) {
+    if NARROW && let Some(rows) = weights.pairs[at / 2..].get(..N * M) {
+        const { assert!(N == 2 * M && M > 0) };
+        let packed: [V; M] = lanes_from_fn(
+            #[inline(always)]
+            |i| (xs[2 * i] & 0xffff) | (xs[2 * i + 1] << 16),
+        );
+        for (k, row) in rows.as_chunks::<M>().0.iter().enumerate() {
+            let mut sum = V::splat(xs[0].token(), shift.offset);
+            for (&pair, &weight) in packed.iter().zip(row) {
+                sum += pair.pair_dot(weight);
+            }
+            emit(k, sum >> shift.bits);
+        }
         return;
     }
     let rows = weights.each[at..].as_chunks().0;
@@ -816,7 +827,6 @@ fn transpose_halves<S: Simd>(rows: [i32x8<S>; 4]) -> [i32x8<S>; 4] {
             __m256i, _mm256_unpackhi_epi32, _mm256_unpackhi_epi64, _mm256_unpacklo_epi32,
             _mm256_unpacklo_epi64,
         };
-        use fearless_simd::SimdInto as _;
         fearless_simd::kernel!(
             #[inline]
             fn in_lanes(_t: Avx2, r: [__m256i; 4]) -> [__m256i; 4] {
@@ -924,53 +934,12 @@ trait Lanes<S: Simd>: SimdInt<S, Element = i32> + core::ops::Neg<Output = Self> 
     /// `self` divided by `shift`.
     fn round_shift(self, shift: Shift) -> Self;
 
-    /// Packed 16-bit [`dot`] across all `N` rows of [`Weights::pairs`], if the SIMD level has it.
+    /// SIMD token for the current lanes.
+    fn token(self) -> S;
+
+    /// Multiply each pair of signed 16-bit values by two packed weights and add the products.
     #[cfg(target_arch = "x86_64")]
-    fn pair_dot_rows<const N: usize, const M: usize>(
-        _xs: &[Self; N],
-        _weights: &[i32],
-        _shift: Shift,
-        _emit: impl FnMut(usize, Self),
-    ) -> bool {
-        false
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-mod avx2 {
-    use core::arch::x86_64::{
-        __m256i, _mm_cvtsi32_si128, _mm256_add_epi32, _mm256_blend_epi16, _mm256_madd_epi16,
-        _mm256_set1_epi32, _mm256_slli_epi32, _mm256_sra_epi32,
-    };
-
-    fearless_simd::kernel!(
-        /// Packs `N = 2 * M` 16-bit-range vectors once and writes all `N`
-        /// rounded dot products against row-major `weights` into `out`.
-        #[inline]
-        pub(super) fn pair_dot_rows<const N: usize, const M: usize>(
-            _t: Avx2,
-            xs: [__m256i; N],
-            weights: &[i32],
-            offset: i32,
-            bits: u32,
-            out: &mut [__m256i; N],
-        ) {
-            let mut packed = [xs[0]; M];
-            for (slot, pair) in packed.iter_mut().zip(xs.as_chunks::<2>().0) {
-                *slot =
-                    _mm256_blend_epi16::<0b1010_1010>(pair[0], _mm256_slli_epi32::<16>(pair[1]));
-            }
-            let offset = _mm256_set1_epi32(offset);
-            let shift = _mm_cvtsi32_si128(bits as i32);
-            for (dst, row) in out.iter_mut().zip(weights.chunks_exact(M)) {
-                let mut sum = _mm256_madd_epi16(packed[0], _mm256_set1_epi32(row[0]));
-                for (&p, &w) in packed[1..].iter().zip(&row[1..]) {
-                    sum = _mm256_add_epi32(sum, _mm256_madd_epi16(p, _mm256_set1_epi32(w)));
-                }
-                *dst = _mm256_sra_epi32(_mm256_add_epi32(sum, offset), shift);
-            }
-        }
-    );
+    fn pair_dot(self, weights: i32) -> Self;
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -1062,6 +1031,19 @@ impl<S: Simd> Lanes<S> for i32x4<S> {
         }
         (self + shift.offset) >> shift.bits
     }
+
+    #[inline(always)]
+    fn token(self) -> S {
+        self.simd
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline(always)]
+    fn pair_dot(self, weights: i32) -> Self {
+        use fearless_simd::Bytes as _;
+        self.simd
+            .pairwise_dot_product_i16x8(self.bitcast(), Self::splat(self.simd, weights).bitcast())
+    }
 }
 
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
@@ -1114,37 +1096,17 @@ impl<S: Simd> Lanes<S> for i32x8<S> {
         (self + shift.offset) >> shift.bits
     }
 
+    #[inline(always)]
+    fn token(self) -> S {
+        self.simd
+    }
+
     #[cfg(target_arch = "x86_64")]
     #[inline(always)]
-    fn pair_dot_rows<const N: usize, const M: usize>(
-        xs: &[Self; N],
-        weights: &[i32],
-        shift: Shift,
-        mut emit: impl FnMut(usize, Self),
-    ) -> bool {
-        let simd = xs[0].simd;
-        let Some(t) = simd.level().as_avx2() else {
-            return false;
-        };
-        let Some(rows) = weights.get(..N * M) else {
-            return false;
-        };
-        let mut out = [xs[0].into(); N];
-        avx2::pair_dot_rows::<N, M>(
-            t,
-            lanes_from_fn(
-                #[inline(always)]
-                |i| xs[i].into(),
-            ),
-            rows,
-            shift.offset,
-            shift.bits,
-            &mut out,
-        );
-        for (k, v) in out.into_iter().enumerate() {
-            emit(k, v.simd_into(simd));
-        }
-        true
+    fn pair_dot(self, weights: i32) -> Self {
+        use fearless_simd::Bytes as _;
+        self.simd
+            .pairwise_dot_product_i16x16(self.bitcast(), Self::splat(self.simd, weights).bitcast())
     }
 }
 
@@ -1293,6 +1255,9 @@ fn forward_kernel<S: Simd>(simd: S, tx: &ForwardTransform2d, input: &[i32], coef
             } else {
                 row_pass::<S, i32x8<S>>(simd, tx, input, coeffs, Some(scale));
             };
+        }
+        if w * h == 32 {
+            return forward_2d(simd, tx, input, &mut [0; 32], coeffs);
         }
         let mut tmp = SYM_SCRATCH.take();
         if tmp.len() < w * h {

@@ -239,7 +239,9 @@ impl SourceResidualCoder<'_> {
                     let layout = secondary_transform_layout(&params)?;
                     let corner = match &corner {
                         Some(corner) => corner,
-                        None => corner.insert(Corner::new(&layout, coeffs).map_err(kernel)?),
+                        None => {
+                            corner.insert(Corner::new(backend, &layout, coeffs).map_err(kernel)?)
+                        }
                     };
                     ist::excess(backend, &layout, corner, floor)
                         .saturating_sub(u64::from(set) * set_cost)
