@@ -632,7 +632,7 @@ fn the_level_walk_matches_the_per_position_walk() {
                     continue;
                 };
                 let mut reference = CoeffLevels::for_block(&tx).unwrap();
-                let levels: Vec<i32> = (0..width << log2_h)
+                let mut levels: Vec<i32> = (0..width << log2_h)
                     .map(|pos| {
                         let keep = rng.below(5) < 2 || pos < 3;
                         let big = rng.below(4) == 0;
@@ -657,6 +657,9 @@ fn the_level_walk_matches_the_per_position_walk() {
                         .unwrap(),
                     eob
                 );
+                for &pos in &scan[eob..] {
+                    levels[usize::from(pos)] = i32::MIN;
+                }
                 for grid in [&mut walked, &mut reference] {
                     grid.set_hidden(hidden);
                     if tcq {

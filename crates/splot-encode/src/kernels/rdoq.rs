@@ -26,7 +26,7 @@
 
 mod eob;
 
-pub(crate) use eob::scan_end;
+pub(crate) use eob::{ranks_2d, scan_end};
 
 use crate::encoder_syntax::{
     CoeffLevels, MAX_GOLOMB_PREFIX_BITS, MAX_QUANT_MAGNITUDE, ParityHiding, TxType, type_scan,

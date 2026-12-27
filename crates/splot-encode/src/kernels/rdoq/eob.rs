@@ -59,6 +59,12 @@ pub(super) fn end(
     )
 }
 
+/// Inverse 2D scan for a validated adjusted block.
+#[inline]
+pub(crate) fn ranks_2d(width: usize, height: usize) -> &'static [u16] {
+    &RANKS[offset(width, height)..][..width * height]
+}
+
 #[inline]
 fn positions(
     (width, height): (usize, usize),
@@ -66,7 +72,7 @@ fn positions(
     scan: &[u16],
 ) -> encoder_syntax::Result<&[u16]> {
     Ok(match tx_class(ty as usize) {
-        TransformClass::TwoD => &RANKS[offset(width, height)..][..scan.len()],
+        TransformClass::TwoD => ranks_2d(width, height),
         TransformClass::Vertical => scan,
         TransformClass::Horizontal => type_scan(height, width, ty)?,
     })
