@@ -18,6 +18,9 @@ use fearless_simd::{
 use splot_core::simd::SimdBackend;
 use splot_recon::ReconSample;
 
+mod source;
+pub(crate) use source::{read_column, source_intra};
+
 use super::motion::load8;
 use super::{BlockDims, fresh_lanes, load_last_i32x8, load_last16};
 
@@ -436,9 +439,10 @@ fn brighter<S: Simd, T: ReconSample>(simd: S, v: u16x16<S>, gain: u32) -> u16x16
 
 /// Q12 gain that reduces the measured SAD by more than a tenth.
 pub(crate) fn match_gain<'a, T: ReconSample>(
+    backend: SimdBackend,
     rows: impl Iterator<Item = (&'a [T], &'a [T])> + Clone,
 ) -> Option<u32> {
-    super::encode_simd!(simd => {
+    super::encode_simd!(Some(backend), simd => {
         let mut totals = [0u64; 3];
         for (src, pred) in rows.clone() {
             let mut sums = [u32x8::splat(simd, 0); 3];
@@ -458,10 +462,11 @@ pub(crate) fn match_gain<'a, T: ReconSample>(
 }
 
 pub(crate) fn scaled_sad<'a, T: ReconSample>(
+    backend: Option<SimdBackend>,
     rows: impl Iterator<Item = (&'a [T], &'a [T])>,
     gain: u32,
 ) -> u64 {
-    super::encode_simd!(simd => scaled_sad_with(simd, rows, gain))
+    super::encode_simd!(backend, simd => scaled_sad_with(simd, rows, gain))
 }
 
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
@@ -488,8 +493,13 @@ fn scaled_sad_with<'a, S: Simd, T: ReconSample>(
     total
 }
 
-pub(crate) fn scale_samples<T: ReconSample>(src: &[T], dst: &mut [T], gain: u32) {
-    super::encode_simd!(simd => {
+pub(crate) fn scale_samples<T: ReconSample>(
+    backend: SimdBackend,
+    src: &[T],
+    dst: &mut [T],
+    gain: u32,
+) {
+    super::encode_simd!(Some(backend), simd => {
         for (a, b) in src.as_chunks().0.iter().zip(dst.as_chunks_mut().0) {
             super::motion::store16(brighter::<_, T>(simd, T::lanes(simd, a), gain), b);
         }
@@ -726,9 +736,13 @@ pub(crate) fn copy_moments<T: ReconSample>(
 }
 
 /// Each lane sums at most 2,048 differences capped at 16 before widening.
-pub(crate) fn luma_contrast<T: ReconSample>(luma: &[T], width: usize) -> (u64, u64) {
+pub(crate) fn luma_contrast<T: ReconSample>(
+    backend: Option<SimdBackend>,
+    luma: &[T],
+    width: usize,
+) -> (u64, u64) {
     let least = (luma.len() / 256) as u64;
-    let total = super::encode_simd!(simd => {
+    let total = super::encode_simd!(backend,simd => {
         let mut total = u64x4::splat(simd, 0);
         let mut add = {
             #[inline(always)]
@@ -756,16 +770,22 @@ pub(crate) fn luma_contrast<T: ReconSample>(luma: &[T], width: usize) -> (u64, u
 
 /// The sum and the maximum of the absolute differences of two rows of one
 /// length.
-pub(crate) fn abs_diff_row<T: ReconSample>(a: &[T], b: &[T]) -> (u32, u16) {
-    super::encode_simd!(simd => {
-        let (mut sum, mut max) = (i32x8::splat(simd, 0), i16x16::splat(simd, 0));
-        row_packs(simd, a, b, #[inline(always)] |a, b| {
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(crate) fn abs_diff_row<S: Simd, T: ReconSample>(simd: S, a: &[T], b: &[T]) -> (u32, u16) {
+    let (mut sum, mut max) = (i32x8::splat(simd, 0), i16x16::splat(simd, 0));
+    row_packs(
+        simd,
+        a,
+        b,
+        #[inline(always)]
+        |a, b| {
             let diff = (a - b).cast_signed().abs();
             sum += diff.pairwise_widening_add();
             max = max.max(diff);
-        });
-        (sum.reduce_sum() as u32, max.reduce_max() as u16)
-    })
+        },
+    );
+    (sum.reduce_sum() as u32, max.reduce_max() as u16)
 }
 
 #[cfg(test)]
@@ -1338,19 +1358,6 @@ pub(super) fn residual_simd<T: ReconSample>(
             residual_kernel(simd, src, pred, dims, out);
         });
     }
-    if let (Some(a), Some(b)) = (T::u16_slice(src.0), T::u16_slice(pred.0))
-        && splot_recon::encode_v4::distortion::residual_u16_v4(
-            backend,
-            a,
-            src.1,
-            b,
-            pred.1,
-            (dims.width(), dims.height()),
-            out,
-        )
-    {
-        return;
-    }
     super::encode_simd!(backend, simd => residual_kernel(simd, src, pred, dims, out));
 }
 
@@ -1473,17 +1480,15 @@ pub(crate) fn satd_with<T: ReconSample>(
     if satd_tile(dims) == 4 {
         return super::encode_simd!(backend, simd => satd4x4_tiles(simd, src, pred, size));
     }
-    if let (Some(src), Some(pred)) = (T::u16_slice(src.0), T::u16_slice(pred.0))
-        && let Some(sum) = splot_recon::encode_v4::distortion::satd_8x8_block_v4(
-            backend,
-            src,
-            src_stride,
-            pred,
-            pred_stride,
-            size.0,
-            size.1,
-        )
-    {
+    if let Some(sum) = splot_recon::encode_v4::distortion::satd_8x8_block_v4(
+        backend,
+        src.0,
+        src_stride,
+        pred.0,
+        pred_stride,
+        size.0,
+        size.1,
+    ) {
         return sum;
     }
     super::encode_simd!(backend, simd => satd8x8_pairs(simd, src, pred, size))
@@ -1614,7 +1619,6 @@ fn intra_tile<S: Simd, T: ReconSample, const N: usize>(
     above: &[T; N],
     left: &[T; N],
     dc: Option<u16>,
-    fast: bool,
 ) -> [u32; 3] {
     let load = |s: &[T]| {
         if N == 8 {
@@ -1630,26 +1634,11 @@ fn intra_tile<S: Simd, T: ReconSample, const N: usize>(
         (pairs.reduce_sum() as u16 + 8) >> 4
     });
     let row = |i: usize| load(&src[i * stride..]);
-    if fast {
-        let mut sums = [u16x16::splat(simd, 0); 3];
-        let dc = u16x16::splat(simd, dc);
-        let vertical = top.combine(top);
-        for (i, &[a, b]) in left.as_chunks::<2>().0.iter().enumerate() {
-            let pair = row(2 * i).combine(row(2 * i + 1));
-            let splat = |v: T| u16x8::splat(simd, v.to_u16());
-            let horizontal = splat(a).combine(splat(b));
-            for (sum, pred) in sums.iter_mut().zip([dc, vertical, horizontal]) {
-                *sum += (pair - pred).cast_signed().unsigned_abs();
-            }
-        }
-        sums.map(|v| v.cast_signed().pairwise_widening_add().reduce_sum() as u32 * (8 / N) as u32)
-    } else {
-        let rows = splot_core::simd::lanes_from_fn(
-            #[inline(always)]
-            |i| row(i % N).cast_signed(),
-        );
-        intra_satds(simd, rows, dc, top, side)
-    }
+    let rows = splot_core::simd::lanes_from_fn(
+        #[inline(always)]
+        |i| row(i % N).cast_signed(),
+    );
+    intra_satds(simd, rows, dc, top, side)
 }
 
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
@@ -1660,7 +1649,7 @@ pub(crate) fn intra_costs8x8<S: Simd>(
     above: [u8; 8],
     left: [u8; 8],
 ) -> [u32; 3] {
-    intra_tile(simd, src, &above, &left, None, false)
+    intra_tile(simd, src, &above, &left, None)
 }
 
 /// Costs in IntraMode order for a complete block with one DC value across all tiles.
@@ -1681,13 +1670,12 @@ pub(crate) fn intra_costs<T: ReconSample>(
         above: &[T],
         left: &[T],
         dc: u16,
-        fast: bool,
     ) -> [u32; 3] {
         let mut totals = [0; 3];
         for (y, l) in left.as_chunks::<N>().0.iter().enumerate() {
             for (x, a) in above.as_chunks::<N>().0.iter().enumerate() {
                 let block = (&src[N * (y * stride + x)..], stride);
-                let costs = intra_tile(t, block, a, l, Some(dc), fast);
+                let costs = intra_tile(t, block, a, l, Some(dc));
                 for (sum, c) in totals.iter_mut().zip(costs) {
                     *sum += c;
                 }
@@ -1695,10 +1683,12 @@ pub(crate) fn intra_costs<T: ReconSample>(
         }
         totals.map(|v| v / (64 / (N * N)) as u32)
     }
-    super::encode_simd!(Some(backend), simd => if above.len().min(left.len()) >= 8 {
-        accumulate::<_, _, 8>(simd, src, above, left, dc, fast)
+    super::encode_simd!(Some(backend), simd => if fast {
+        source::mode_sads(simd, src, above, left, u16x16::splat(simd, dc))
+    } else if above.len().min(left.len()) >= 8 {
+        accumulate::<_, _, 8>(simd, src, above, left, dc)
     } else {
-        accumulate::<_, _, 4>(simd, src, above, left, dc, fast)
+        accumulate::<_, _, 4>(simd, src, above, left, dc)
     })
 }
 

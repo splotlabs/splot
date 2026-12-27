@@ -12,6 +12,7 @@ use splot_core::coefficient::{COEFF_BASE_RANGE, NUM_BASE_LEVELS};
 #[derive(Clone, Copy, Debug)]
 pub struct ParityHiding {
     tx_size: usize,
+    backend: splot_core::simd::SimdBackend,
 }
 
 impl IntraTileSyntax {
@@ -22,6 +23,7 @@ impl IntraTileSyntax {
         (self.tools.parity_hiding && tx.plane == 0 && tx.tx_type != TxType::Idtx).then_some(
             ParityHiding {
                 tx_size: tx.tx_size,
+                backend: self.samples.backend(),
             },
         )
     }
@@ -47,7 +49,7 @@ impl ParityHiding {
         let (w, h) = super::tx_log2(self.tx_size)?;
         let levels = levels.get(..1 << (w.min(5) + h.min(5))).ok_or(SHORT)?;
         let dc = levels[0].unsigned_abs();
-        let (nonzero, sum) = crate::kernels::encode_simd!(simd => {
+        let (nonzero, sum) = crate::kernels::encode_simd!(Some(self.backend), simd => {
             let mut count = u32x8::splat(simd, 0);
             let mut sum = count;
             for row in levels.as_chunks::<8>().0 {

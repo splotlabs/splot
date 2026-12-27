@@ -18,10 +18,10 @@ use crate::padded_source::Source;
 use crate::rd::{Bits, Lambda, RdCost};
 
 /// The squared error of `recon` against `source` in all planes.
-pub(super) fn frame_error(source: &Source, recon: &SharedRecon) -> Result<u64> {
+pub(super) fn frame_error(state: &CodedState, source: &Source, recon: &SharedRecon) -> Result<u64> {
     let pair = source.as_ref().zip(recon.as_ref());
     let sse = by_depth!(pair.map_err(coding("frame error"))?, (source, recon) => {
-        frame_sse(source.views(), recon)?
+        frame_sse(Some(state.references.backend), source.views(), recon)?
     });
     Ok(sse.into_iter().sum())
 }
@@ -102,7 +102,7 @@ impl IntraFrameCoder {
                 .tip_output(&core)
                 .map_err(coding("TIP output"))?;
             let recon = SharedRecon::new(recon);
-            let error = frame_error(source, &recon)?;
+            let error = frame_error(state, source, &recon)?;
             let tip = TipOutput {
                 error,
                 cost: frame_cost(error, temporal_unit.len(), lambda),

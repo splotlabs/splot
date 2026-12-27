@@ -69,11 +69,11 @@ pub(crate) mod tcq;
 pub(crate) mod temporal_filter;
 pub(crate) mod wiener;
 
-pub(crate) use colours::screen_block;
+pub(crate) use colours::{colour_runs, screen_block};
 pub(crate) use distortion::{
     abs_diff_row, copy_moments, intra_costs, intra_costs8x8, line_variances, luma_contrast,
-    luma_values, match_gain, moments8x8, sad_row_with, sad_with, satd_with, satd8x8_with,
-    scale_samples, scaled_sad, sse_block, sse_rows,
+    luma_values, match_gain, moments8x8, read_column, sad_row_with, sad_with, satd_with,
+    satd8x8_with, scale_samples, scaled_sad, source_intra, sse_block, sse_rows,
 };
 use fearless_simd::{
     Bytes as _, Simd, SimdBase as _, SimdCombine as _, SimdFrom as _, SimdNarrow as _,
@@ -878,7 +878,12 @@ define_encoder_kernels! {
 
     /// The index of the color of `colors`, ascending and at most 8, nearest
     /// each sample of `samples` into `out` ([`colours::nearest_simd`]).
-    fn nearest_colours<T>(samples: &[T], colors: &[u16], out: &mut [u8])
+    fn nearest_colours<T>(
+        backend: splot_core::simd::SimdBackend,
+        samples: &[T],
+        colors: &[u16],
+        out: &mut [u8],
+    )
         => (colours::nearest_scalar, colours::nearest_simd);
 
     /// The hash of each eight-sample run of `row` into `out`
@@ -891,7 +896,7 @@ define_encoder_kernels! {
         => (hash::column_hashes_scalar, hash::column_hashes_simd);
 
     /// Least-squares residuals of the three CfL filters over both chroma planes.
-    fn cfl_costs(frame: &crate::frame::SourceFrame) -> [u128; 3] => (cfl::costs_scalar, cfl::costs);
+    fn cfl_costs(backend: splot_core::simd::SimdBackend,frame: &crate::frame::SourceFrame) -> [u128; 3] => (cfl::costs_scalar, cfl::costs);
 }
 
 /// Row lengths that end in every remainder of a group of `lanes`, with rows

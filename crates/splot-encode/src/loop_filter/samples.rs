@@ -19,7 +19,7 @@ use super::coding;
 use crate::encoder_syntax::{
     CcsoGrid, FilterRecorder, GdfFlags, GdfGrid, LrSourceBlock, LrUnit, LrUnitType,
     PcWienerClassMap, ReconFrame, RestorationSources, TileRecon, apply_loop_filters,
-    apply_loop_restoration, merge_tiles, recycle,
+    apply_loop_restoration, merge_tiles_with, recycle,
 };
 use crate::error::{Error, Result};
 use crate::frame::{ByDepth, MixedDepths, by_depth, depth_methods};
@@ -72,6 +72,13 @@ pub(super) struct Frames<'a, T: ReconSample> {
 pub(super) type FilterFrames<'a> = ByDepth<Frames<'a, u8>, Frames<'a, u16>>;
 
 impl<'a> FilterFrames<'a> {
+    pub(super) fn backend(&self) -> Option<splot_core::simd::SimdBackend> {
+        match self {
+            Self::Eight(frames) => frames.backend,
+            Self::Ten(frames) => frames.backend,
+        }
+    }
+
     /// The frames before any filter: the `tiles` of the frame `core`, coded
     /// with `seq` and with the transforms of `recorder`, become one
     /// reconstruction.
@@ -207,14 +214,15 @@ impl<'a, T: ReconSample> Frames<'a, T> {
         (core, tiles): (&FrameHeaderCore, Option<Vec<CurrentFrameWorkspace<T>>>),
     ) -> Result<Self> {
         let tiles = tiles.ok_or(MixedDepths).map_err(coding("tile merge"))?;
-        let recon = merge_tiles(core, tiles).map_err(coding("tile merge"))?;
+        let recon =
+            merge_tiles_with(recorder.backend, core, tiles).map_err(coding("tile merge"))?;
         let source = source.views();
         let shown = PLANE_IDS.map(|id| recon.plane(id).map(Plane::visible_size));
         if source.map(|plane| plane.map(|plane| plane.visible_size())) != shown {
             return Err(Error::ReconSizeMismatch);
         }
         Ok(Self {
-            backend: crate::simd_backend(),
+            backend: recorder.backend,
             seq,
             recorder,
             source,
@@ -351,10 +359,10 @@ impl<T: CodecSample> Frames<'_, T> {
 /// SSE of each visible plane of `frame` against `source`, which must have the
 /// same planes and sizes.
 pub(crate) fn frame_sse<T: ReconSample>(
+    backend: Option<splot_core::simd::SimdBackend>,
     source: [Option<PlaneSlice<'_, T>>; 3],
     frame: &DecodedFrame<T>,
 ) -> Result<[u64; 3]> {
-    let backend = crate::simd_backend();
     let mut sse = [0; 3];
     let planes = PLANE_IDS.map(|id| frame.plane(id));
     for (sse, pair) in sse.iter_mut().zip(source.into_iter().zip(planes)) {

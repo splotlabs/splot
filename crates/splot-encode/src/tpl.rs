@@ -603,6 +603,7 @@ const MAX_SSIM_TWICE_VAR_Q4: u64 = 2 * 192 * 16;
 /// logarithm lets us select the three ranks before looking up their logs.
 #[inline(never)]
 pub(crate) fn ssim_lambda_log2(
+    backend: splot_core::simd::SimdBackend,
     source: &SourceFrame,
     grid: (usize, usize, usize),
     strength: u8,
@@ -615,8 +616,8 @@ pub(crate) fn ssim_lambda_log2(
     }
     let depth_shift = source.bit_depth().bits() - 8;
     let sb_scores = match source.planes() {
-        SourcePlanes::Eight([(luma, _), ..]) => ssim_scores(luma, size, depth_shift, grid),
-        SourcePlanes::Ten([(luma, _), ..]) => ssim_scores(luma, size, depth_shift, grid),
+        SourcePlanes::Eight([(luma, _), ..]) => ssim_scores(backend, luma, size, depth_shift, grid),
+        SourcePlanes::Ten([(luma, _), ..]) => ssim_scores(backend, luma, size, depth_shift, grid),
     };
     let (q_scale, pos_cap, min_count) = match qindex {
         Some(qp) => {
@@ -645,42 +646,41 @@ pub(crate) fn ssim_lambda_log2(
 /// The octile blend of [`ssim_lambda_log2`] of each superblock; `None` without
 /// a whole subblock. `luma` has `8 + depth_shift` bits.
 fn ssim_scores<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     luma: &[T],
     size: PlaneSize,
     depth_shift: u8,
     (sb_cols, sb_rows, sb_luma): (usize, usize, usize),
 ) -> Vec<Option<i64>> {
-    let backend = crate::simd_backend();
     let width = size.width();
     let (cols, rows) = (width / SSIM_BLOCK, size.height() / SSIM_BLOCK);
     let shift = 7 + 2 * depth_shift;
     let per_sb = (sb_luma / SSIM_BLOCK).max(1);
     let mut sb_vals = Vec::with_capacity(per_sb * per_sb);
-    (0..sb_rows * sb_cols)
-        .map(|index| {
+    let mut scores = Vec::with_capacity(sb_rows * sb_cols);
+    crate::kernels::encode_simd!(Some(backend), simd => {
+        for index in 0..sb_rows * sb_cols {
             let (row, col) = (index / sb_cols * per_sb, index % sb_cols * per_sb);
             sb_vals.clear();
-            crate::kernels::encode_simd!(backend, simd => {
-                for r in row..(row + per_sb).min(rows) {
-                    for c in col..(col + per_sb).min(cols) {
-                        let at = (r * width + c) * SSIM_BLOCK;
-                        let block = luma.get(at..).unwrap_or_default();
-                        let (sum, squares) = moments8x8(simd, block, width);
-                        let variance = (64 * squares - sum * sum) >> shift;
-                        sb_vals.push(variance.min(MAX_SSIM_TWICE_VAR_Q4) as u16);
-                    }
+            for r in row..(row + per_sb).min(rows) {
+                for c in col..(col + per_sb).min(cols) {
+                    let at = (r * width + c) * SSIM_BLOCK;
+                    let block = luma.get(at..).unwrap_or_default();
+                    let (sum, squares) = moments8x8(simd, block, width);
+                    let variance = (64 * squares - sum * sum) >> shift;
+                    sb_vals.push(variance.min(MAX_SSIM_TWICE_VAR_Q4) as u16);
                 }
-            });
-            let len = sb_vals.len();
-            if len == 0 {
-                return None;
             }
-            sb_vals.select_nth_unstable(len / 2);
-            sb_vals[..=len / 2].sort_unstable();
-            let log = |i: usize| i64::from(log2_q8(u32::from(sb_vals[i]) + 936));
-            Some((log(len / 4) + 2 * log(len * 3 / 8) + log(len / 2)) / 4)
-        })
-        .collect()
+            let len = sb_vals.len();
+            scores.push((len != 0).then(|| {
+                sb_vals.select_nth_unstable(len / 2);
+                sb_vals[..=len / 2].sort_unstable();
+                let log = |i: usize| i64::from(log2_q8(u32::from(sb_vals[i]) + 936));
+                (log(len / 4) + 2 * log(len * 3 / 8) + log(len / 2)) / 4
+            }));
+        }
+    });
+    scores
 }
 
 /// Adds `amount` to the blocks of `target` under block `(col, row)` moved by
@@ -718,6 +718,7 @@ mod tests {
     use core::num::NonZeroU32;
 
     use super::*;
+    use crate::test_simd_backend as backend;
 
     use crate::config::Config;
     use crate::gop::{GopPlanner, GopStep};
@@ -749,7 +750,7 @@ mod tests {
             .collect();
         let score = |plane: &[u16], depth, strength| {
             let source = luma_frame(depth, (width, height), plane);
-            ssim_lambda_log2(&source, (2, 1, 32), strength, None)
+            ssim_lambda_log2(backend(), &source, (2, 1, 32), strength, None)
         };
         let moves = score(&luma, BitDepth::Eight, 100);
         assert!(moves[0] < 0 && moves[1] > 0, "{moves:?}");
@@ -1152,7 +1153,7 @@ mod tests {
             .map(|i| [160, 96][(i % w / 4 + i / w / 4) % 2])
             .collect();
         let source = luma_frame(BitDepth::Eight, (w, h), &luma);
-        let moves = ssim_lambda_log2(&source, (2, 1, 128), 45, None);
+        let moves = ssim_lambda_log2(backend(), &source, (2, 1, 128), 45, None);
         assert_eq!(moves, vec![0, 0]);
     }
 
@@ -1166,7 +1167,8 @@ mod tests {
             })
             .collect();
         let boost = |plane: &[u16], depth, q| {
-            ssim_lambda_log2(&luma_frame(depth, (w, h), plane), (2, 1, 32), 40, Some(q))
+            let source = luma_frame(depth, (w, h), plane);
+            ssim_lambda_log2(backend(), &source, (2, 1, 32), 40, Some(q))
         };
         let low_q = boost(&luma, BitDepth::Eight, 80);
         let high_q = boost(&luma, BitDepth::Eight, 160);

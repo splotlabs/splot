@@ -100,7 +100,7 @@ struct LastCut {
 
 /// Analysed frames and the open-loop motion of frame pairs, by display index.
 pub(crate) struct Lookahead {
-    backend: Option<splot_core::simd::SimdBackend>,
+    pub(crate) backend: Option<splot_core::simd::SimdBackend>,
     shift: u32,
     cols: usize,
     rows: usize,
@@ -140,15 +140,25 @@ fn is_fade([first, second, third]: [u64; 3]) -> bool {
 }
 
 impl Lookahead {
+    #[cfg(test)]
+    pub(crate) fn new(config: &Config, preset: &PresetParams, pool: Option<WorkerPool>) -> Self {
+        Self::with_backend(config, preset, pool, crate::simd_backend())
+    }
+
     /// An empty lookahead for frames of `config`, searching with the ranges
     /// of `preset` on `pool` when there is one.
-    pub(crate) fn new(config: &Config, preset: &PresetParams, pool: Option<WorkerPool>) -> Self {
+    pub(crate) fn with_backend(
+        config: &Config,
+        preset: &PresetParams,
+        pool: Option<WorkerPool>,
+        backend: Option<splot_core::simd::SimdBackend>,
+    ) -> Self {
         let fast_analysis = preset.fast_md.values().iter().any(|&v| v >= 2);
         let area = u64::from(config.width) * u64::from(config.height);
         let shift = if area > QUARTER_SCALE_ABOVE { 2 } else { 1 };
         let side = |luma: u32| (luma as usize).div_ceil(BLOCK << shift);
         Self {
-            backend: crate::simd_backend(),
+            backend,
             shift,
             cols: side(config.width),
             rows: side(config.height),
@@ -164,11 +174,10 @@ impl Lookahead {
                 || preset.compound_skip_sad > 0
                 || preset.hme_ref_prune > 0
                 || preset
-                    .hme_depth_floor
+                    .pd_window
                     .values()
                     .iter()
-                    .zip(preset.pd_window.values())
-                    .any(|(&floor, &window)| floor > 0 && window != u8::MAX))
+                    .any(|&window| window != u8::MAX))
             .then(OpenLoopMotion::new),
             ratios: VecDeque::new(),
             last_cut: None,
@@ -1044,29 +1053,22 @@ pub(crate) mod tests {
             me_seeds: 0,
             compound_skip_sad: 0,
             hme_ref_prune: 0,
-            hme_depth_floor: crate::preset::Levels::all(0),
+            pd_window: crate::preset::Levels::all(u8::MAX),
             ..*config.preset.params()
         };
         let prune_only = PresetParams {
             hme_ref_prune: 4,
             ..off
         };
-        let floor_only = PresetParams {
-            hme_depth_floor: crate::preset::Levels::all(2),
+        let window_only = PresetParams {
             pd_window: crate::preset::Levels::all(2),
-            ..off
-        };
-        let floor_without_pd = PresetParams {
-            hme_depth_floor: crate::preset::Levels::all(2),
-            pd_window: crate::preset::Levels::all(u8::MAX),
             ..off
         };
         for (preset, kept) in [
             (off, false),
             (*config.preset.params(), true),
             (prune_only, true),
-            (floor_only, true),
-            (floor_without_pd, false),
+            (window_only, true),
         ] {
             let mut lookahead = Lookahead::new(&config, &preset, None);
             lookahead.push(&frame(&config, 0, 0, 0), 0);

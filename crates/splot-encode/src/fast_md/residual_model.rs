@@ -159,16 +159,16 @@ impl SourceResidualCoder<'_> {
         let parity = syntax
             .parity_hiding(tx)
             .filter(|_| nonzero >= ParityHiding::MIN_AC as usize);
-        let moved = hide(
+        let moved = hide::<CdfCoeffRates>(
             parity,
             (&block, coeffs, lambda_q8),
-            None::<&mut CdfCoeffRates>,
+            None,
             (levels, dequant_slice),
         )?;
         let eob = match nonzero {
             0 => 0,
             1 if levels[0] != 0 => 1,
-            _ => eob(tx, levels)?,
+            _ => eob(syntax.samples.backend(), tx, levels)?,
         };
         if eob > 0
             && syntax
@@ -239,35 +239,36 @@ impl SourceResidualCoder<'_> {
         (levels, eob): (&[i32], Option<usize>),
         limit: u128,
     ) -> core::result::Result<Option<u128>, TileWriterError> {
-        let eob = known_eob(tx, levels, eob)?;
+        let eob = known_eob(syntax.samples.backend(), tx, levels, eob)?;
         if !tx_choice::codes_type(syntax, tx, eob)? {
             return Ok(None);
         }
-        let mut cost = RdCost {
-            distortion: self.coded_sse(syntax, tx, levels, eob)?,
-            rate: Bits(0),
+        let lambda = self.lambda;
+        let below = |distortion, rate| {
+            Some(RdCost { distortion, rate }.cost(lambda)).filter(|&cost| cost < limit)
         };
-        if cost.cost(self.lambda) >= limit {
+        let known = match self.rdoq_rate {
+            Some(untyped) => Some(typed_rate(syntax, tx, eob, untyped)?),
+            None => None,
+        };
+        let least = known.unwrap_or(Bits(0));
+        if below(0, least).is_none() {
             return Ok(None);
         }
-        let mut walked = || {
-            block_rate(
-                syntax,
-                &mut RateSink::frozen(),
-                tx,
-                levels,
-                false,
-                Some(eob),
-            )
-        };
-        cost.rate = match self.rdoq_rate {
-            Some(untyped) => {
-                debug_assert_eq!(walked()?, typed_rate(syntax, tx, eob, untyped)?);
-                typed_rate(syntax, tx, eob, untyped)?
+        let distortion = self.coded_sse(syntax, tx, levels, eob)?;
+        if below(distortion, least).is_none() {
+            return Ok(None);
+        }
+        let mut sink = RateSink::frozen();
+        let mut walked = || block_rate(syntax, &mut sink, tx, levels, false, Some(eob));
+        let rate = match known {
+            Some(rate) => {
+                debug_assert_eq!(walked()?, rate);
+                rate
             }
             None => walked()?,
         };
-        Ok(Some(cost.cost(self.lambda)).filter(|&cost| cost < limit))
+        Ok(below(distortion, rate))
     }
 
     /// The squared error of `tx` coded as `levels` with `eob`.

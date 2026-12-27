@@ -104,6 +104,7 @@ type Cell<const ROWS: usize> = [[i16; CELL * CELL]; ROWS];
 pub(crate) struct WienerAccumulator<const N: usize, const REACH: usize, const ROWS: usize> {
     /// Room for up to [`BATCH`] cells, the first `waiting` of them taken.
     cells: Vec<Cell<ROWS>>,
+    backend: Option<splot_core::simd::SimdBackend>,
     waiting: usize,
     stats: WienerStats,
 }
@@ -114,10 +115,11 @@ pub(crate) type LumaAccumulator = WienerAccumulator<16, 9, 25>;
 pub(crate) type ChromaAccumulator = WienerAccumulator<18, 10, 28>;
 
 impl<const N: usize, const REACH: usize, const ROWS: usize> WienerAccumulator<N, REACH, ROWS> {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(backend: Option<splot_core::simd::SimdBackend>) -> Self {
         const { assert!(N.is_multiple_of(2) && REACH == N / 2 + 1 && ROWS == N + REACH) };
         Self {
             cells: Vec::new(),
+            backend,
             waiting: 0,
             stats: WienerStats::new(N),
         }
@@ -165,7 +167,7 @@ impl<const N: usize, const REACH: usize, const ROWS: usize> WienerAccumulator<N,
         if cells.is_empty() {
             return;
         }
-        super::encode_simd!(simd => {
+        super::encode_simd!(self.backend, simd => {
             for (i, sums) in self.stats.sums.as_chunks_mut::<REACH>().0.iter_mut().enumerate() {
                 let mut lanes = [i32x8::splat(simd, 0); REACH];
                 for cell in cells {
@@ -318,7 +320,10 @@ pub(crate) fn add_luma<T: ReconSample>(
     classes: &[u8],
     accumulators: &mut [LumaAccumulator],
 ) {
-    super::encode_simd!(simd => row.for_each(
+    let backend = accumulators
+        .first()
+        .and_then(|accumulator| accumulator.backend);
+    super::encode_simd!(backend, simd => row.for_each(
         #[inline(always)]
         |i, window, source, visible| {
             let cell = accumulators[usize::from(classes[i])].next(visible.0 * visible.1);
@@ -346,7 +351,7 @@ pub(crate) fn add_chroma<T: ReconSample>(
     luma: [&[u16]; 8],
     accumulator: &mut ChromaAccumulator,
 ) {
-    super::encode_simd!(simd => row.for_each(
+    super::encode_simd!(accumulator.backend, simd => row.for_each(
         #[inline(always)]
         |i, window, source, visible| {
             let cell = accumulator.next(visible.0 * visible.1);
@@ -475,7 +480,8 @@ mod tests {
             source: rows(&source),
             visible,
         };
-        let mut accumulators: [_; CLASSES] = core::array::from_fn(|_| LumaAccumulator::new());
+        let mut accumulators: [_; CLASSES] =
+            core::array::from_fn(|_| LumaAccumulator::new(crate::simd_backend()));
         let mut expected: [_; CLASSES] = core::array::from_fn(|_| WienerStats::new(16));
         for _ in 0..2 {
             add_luma(&row, classes, &mut accumulators);
@@ -492,7 +498,7 @@ mod tests {
             source: rows(&source),
             visible,
         };
-        let mut accumulator = ChromaAccumulator::new();
+        let mut accumulator = ChromaAccumulator::new(crate::simd_backend());
         let mut expected = WienerStats::new(18);
         add_chroma(&row, rows(&chroma_luma), &mut accumulator);
         add_chroma_scalar(&row, rows(&chroma_luma), &mut expected);
@@ -556,7 +562,7 @@ mod tests {
     #[test]
     fn batches_hold_the_largest_products() {
         let cells = 2 * BATCH + 1;
-        let mut accumulator = ChromaAccumulator::new();
+        let mut accumulator = ChromaAccumulator::new(crate::simd_backend());
         for _ in 0..cells {
             for (k, signal) in accumulator.next(16).iter_mut().enumerate() {
                 *signal = [if k % 19 < 9 { 2046 } else { -2046 }; 16];

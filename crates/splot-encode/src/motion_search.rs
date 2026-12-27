@@ -141,15 +141,18 @@ impl MotionSearch {
             .map(|ref_frame| ref_caches?.ref_slot_cache(syntax.ref_slot(ref_frame)?))
             .collect();
         let layout = (pad, build_coarse, syntax.allow_bawp());
+        let backend = syntax.samples.backend();
         let planes = match syntax.reference_luma()?.zip(source.as_ref())? {
             ByDepth::Eight((decoded, source)) => {
                 let luma = (source.shared_luma(), visible);
-                let planes = SearchPlanes::new(&decoded, luma, &caches, layout, |c| &c.eight);
+                let planes =
+                    SearchPlanes::new(backend, &decoded, luma, &caches, layout, |c| &c.eight);
                 ByDepth::Eight(planes?)
             }
             ByDepth::Ten((decoded, source)) => {
                 let luma = (source.shared_luma(), visible);
-                let planes = SearchPlanes::new(&decoded, luma, &caches, layout, |c| &c.ten);
+                let planes =
+                    SearchPlanes::new(backend, &decoded, luma, &caches, layout, |c| &c.ten);
                 ByDepth::Ten(planes?)
             }
         };
@@ -1300,18 +1303,28 @@ mod tests {
         };
         let source = plane(&texture);
         let dimmed = plane(&|x, y| texture(x, y) / 2);
-        let (scaled, gain) = matched(&source, &dimmed, (32, 32)).unwrap();
+        let backend = crate::test_simd_backend();
+        let (scaled, gain) = matched(backend, &source, &dimmed, (32, 32)).unwrap();
         assert_eq!(gain, 2 << 12);
         for y in 0..32 {
             assert_eq!(scaled.row(y), source.row(y));
         }
         let peak = matched(
+            backend,
             &source,
             &plane(&|x, _| if x == 0 { 700 } else { 300 }),
             (32, 32),
         );
         assert_eq!(peak.unwrap().0.row(0)[0], 1023);
-        assert!(matched(&source, &plane(&|x, y| texture(x + 1, y)), (32, 32)).is_none());
+        assert!(
+            matched(
+                backend,
+                &source,
+                &plane(&|x, y| texture(x + 1, y)),
+                (32, 32)
+            )
+            .is_none()
+        );
     }
 
     /// A field of 2x2 superblocks whose cells tell their size and position:
@@ -1731,8 +1744,11 @@ mod tests {
         };
         let reference = make_plane(EDGE, 16, 16, 0);
         let source = make_plane(0, 160, 112, 0);
-        let tables = SourceHashTables::of_luma(reference.visible().unwrap(), true).map(Arc::new);
-        let idx = InterHashIndex::build(&source, [tables], true, false).unwrap();
+        let tables =
+            SourceHashTables::of_luma(crate::simd_backend(), reference.visible().unwrap(), true)
+                .map(Arc::new);
+        let idx =
+            InterHashIndex::build(crate::simd_backend(), &source, [tables], true, false).unwrap();
         let hit = idx.search(&source, &reference, 0, (160, 112, 16, 16), &|_, _| 0);
         assert_eq!(hit, Some(((-144, -96), 0, 0)));
 
@@ -1996,7 +2012,9 @@ mod tests {
         }
         let (sequence, references) = (&coder.sequence, &coder.state.references);
         for size in [SIZE, (72, 48)] {
-            let frame = frames[2].resized_to(size.0, size.1, &config).unwrap();
+            let frame = frames[2]
+                .resized_to(crate::simd_backend(), size, &config)
+                .unwrap();
             let mut tools = frame_tools((&SCREEN_PRESETS[10], context), &coder.tiles, 60);
             tools.0.frame_size = crate::resize::frame_size_override(&frame, SIZE);
             let core = plan(2, config.keyint)

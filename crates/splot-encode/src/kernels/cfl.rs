@@ -10,7 +10,7 @@ use fearless_simd::{Simd, i32x4, prelude::*, u16x8};
 use splot_recon::{PlaneSize, ReconSample};
 
 /// Residual energy for all three CfL filters over complete chroma blocks.
-pub(crate) fn costs(frame: &SourceFrame) -> [u128; 3] {
+pub(crate) fn costs(backend: splot_core::simd::SimdBackend, frame: &SourceFrame) -> [u128; 3] {
     let &[luma, chroma, _] = frame.plane_sizes() else {
         return [0; 3];
     };
@@ -19,17 +19,18 @@ pub(crate) fn costs(frame: &SourceFrame) -> [u128; 3] {
         return [0; 3];
     }
     match frame.planes() {
-        SourcePlanes::Eight(planes) => plane_costs(planes, luma, chroma),
-        SourcePlanes::Ten(planes) => plane_costs(planes, luma, chroma),
+        SourcePlanes::Eight(planes) => plane_costs(backend, planes, luma, chroma),
+        SourcePlanes::Ten(planes) => plane_costs(backend, planes, luma, chroma),
     }
 }
 
 fn plane_costs<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     planes: [(&[T], usize); 3],
     luma: PlaneSize,
     chroma: PlaneSize,
 ) -> [u128; 3] {
-    super::encode_simd!(simd => if luma.height() != chroma.height() {
+    super::encode_simd!(Some(backend),simd => if luma.height() != chroma.height() {
         fit::<_, _, true>(simd, planes, luma, chroma)
     } else {
         fit::<_, _, false>(simd, planes, luma, chroma)
@@ -130,7 +131,10 @@ fn fit<S: Simd, T: ReconSample, const VERTICAL: bool>(
 }
 
 #[cfg(test)]
-pub(crate) fn costs_scalar(frame: &SourceFrame) -> [u128; 3] {
+pub(crate) fn costs_scalar(
+    _backend: splot_core::simd::SimdBackend,
+    frame: &SourceFrame,
+) -> [u128; 3] {
     let &[luma, chroma, _] = frame.plane_sizes() else {
         return [0; 3];
     };
@@ -198,12 +202,15 @@ mod tests {
         });
         let frame = SourceFrame::new(&cfg, 0, data).unwrap();
         assert_eq!(
-            costs(&frame),
-            costs_scalar(&frame),
+            costs(crate::test_simd_backend(), &frame),
+            costs_scalar(crate::test_simd_backend(), &frame),
             "{size:?} {format:?} {depth:?} pattern {pattern}"
         );
         if pattern <= 1 {
-            assert_eq!(crate::cfl_filter::cfl_ds_filter(&frame), 0);
+            assert_eq!(
+                crate::cfl_filter::cfl_ds_filter(crate::test_simd_backend(), &frame),
+                0
+            );
         }
     }
 

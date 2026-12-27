@@ -18,7 +18,10 @@ use super::{
     Branches, COST_LIMIT, FIRST, MAX_DIST, MAX_LAMBDA, QUANTIZERS, RdoqBlock, SECOND, TcqScratch,
     UNREACHED, candidates, step_scalar, step_simd, tcq,
 };
-use crate::rd::coeff_rate::{CdfCoeffRates, RowCaches};
+use crate::rd::{
+    Bits,
+    coeff_rate::{CdfCoeffRates, RowCaches},
+};
 use crate::test_support::refs_for;
 
 fn branches() -> impl Strategy<Value = ([i64; STATES], Branches, u32)> {
@@ -437,7 +440,7 @@ fn trellis_is_optimal_on_small_blocks() {
         let mut rows = RowCaches::default();
         let mut rates = CdfCoeffRates::new(&mut syntax, &block, &mut rows);
         let mut levels = vec![0; coeffs.len()];
-        let eob = tcq(
+        let (eob, rate) = tcq(
             crate::test_simd_backend(),
             &b,
             &coeffs,
@@ -459,6 +462,11 @@ fn trellis_is_optimal_on_small_blocks() {
                 .map_or(0, |l| l + 1)
         );
         let found = path_cost(&mut rates, &b, &coeffs, &levels, lambda);
+        let without_rate = path_cost(&mut rates, &b, &coeffs, &levels, 0);
+        assert_eq!(
+            rate,
+            (end > 0).then(|| Bits((found - without_rate) / lambda))
+        );
         let best = brute_force(&mut rates, &b, &coeffs, end, lambda);
         assert_eq!(found, best, "case {case}: {coeffs:?} {levels:?}");
     }
@@ -574,7 +582,7 @@ fn ac_step_matches_candidates_and_all_zero_early_exit() {
     let mut scratch = TcqScratch::default();
     let coeffs = [19i32; 64];
     let mut levels = [7i32; 64];
-    let eob = tcq(
+    let (eob, _) = tcq(
         crate::test_simd_backend(),
         &b,
         &coeffs,

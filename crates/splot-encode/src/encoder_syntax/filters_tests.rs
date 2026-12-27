@@ -445,15 +445,19 @@ fn stage_results<T: CodecSample>(
         frames: Vec::new(),
         classes: pc_wiener_cell_classes(seq, core, recorder, pair).unwrap(),
         gdf_errors: gdf_errors(seq, core, pair, gdf, None, workers).unwrap(),
-        sse: crate::loop_filter::frame_sse(source, &full).unwrap(),
+        sse: crate::loop_filter::frame_sse(recorder.backend, source, &full).unwrap(),
         hash: crate::FrameHash::PerPlane
-            .obu(&full, seq, Default::default())
+            .obu(crate::test_simd_backend(), &full, seq, Default::default())
             .unwrap(),
     };
     let tiles = [&coded, &unrestored].map(|frame| {
-        frame_workspace(frame, &std::sync::Arc::default())
-            .unwrap()
-            .1
+        frame_workspace(
+            Some(crate::test_simd_backend()),
+            frame,
+            &std::sync::Arc::default(),
+        )
+        .unwrap()
+        .1
     });
     let merged = merge_tiles(core, tiles.into()).unwrap();
     let frames = [coded, unrestored, restored, full, merged];

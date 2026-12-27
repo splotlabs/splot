@@ -7,10 +7,12 @@
 
 use crate::encoder_syntax::{
     CoeffLevels, FSC_MAX_LEVEL, IntraTileSyntax, MAX_GOLOMB_PREFIX_BITS, MAX_QUANT_MAGNITUDE,
-    ParityHiding, TransformBlock, coefficient_scan, tx_log2,
+    ParityHiding, TransformBlock, coefficient_scan, tx_log2, type_scan,
 };
+use crate::kernels::rdoq::scan_end;
 use crate::symbol_encoder::SymbolSink;
 use splot_core::coefficient::NUM_BASE_LEVELS;
+use splot_core::simd::SimdBackend;
 use splot_core::symbol::Symbol;
 
 use super::{Result, TileWriterError};
@@ -53,45 +55,23 @@ pub(crate) struct CodedCoeffs {
     dc_category: u8,
 }
 
-/// The `eob` of the row-major adjusted `levels` in `scan`.
-fn scan_eob(scan: &[u16], levels: &[i32]) -> usize {
-    if levels.is_empty() {
-        return 0;
-    }
-    if (16..=64).contains(&levels.len()) && scan[0] == 0 && levels[1..].iter().all(|&l| l == 0) {
-        return usize::from(levels[0] != 0);
-    }
-    if levels.len() == scan.len() && levels.len().is_power_of_two() {
-        let mask = levels.len() - 1;
-        for (i, &pos) in scan.iter().enumerate().rev() {
-            if levels[usize::from(pos) & mask] != 0 {
-                return i + 1;
-            }
-        }
-        return 0;
-    }
-    scan.iter()
-        .rposition(|&pos| {
-            levels
-                .get(usize::from(pos))
-                .is_some_and(|&level| level != 0)
-        })
-        .map_or(0, |last| last + 1)
-}
-
 /// The `eob` of the row-major adjusted `levels` in the scan of `tx.tx_type`.
-pub(crate) fn eob(tx: &TransformBlock, levels: &[i32]) -> Result<usize> {
-    Ok(scan_eob(coefficient_scan(tx)?, levels))
+pub(crate) fn eob(backend: SimdBackend, tx: &TransformBlock, levels: &[i32]) -> Result<usize> {
+    let (w, h) = adjusted_log2(tx.tx_size)?;
+    let size = (1 << w, 1 << h);
+    let scan = type_scan(size.0, size.1, tx.tx_type)?;
+    Ok(scan_end(backend, size, tx.tx_type, scan, levels)?)
 }
 
 /// `known`, or the [`eob`] of `levels`.
 pub(crate) fn known_eob(
+    backend: SimdBackend,
     tx: &TransformBlock,
     levels: &[i32],
     known: Option<usize>,
 ) -> Result<usize> {
-    debug_assert!(known.is_none_or(|known| eob(tx, levels).is_ok_and(|eob| eob == known)));
-    known.map_or_else(|| eob(tx, levels), Ok)
+    debug_assert!(known.is_none_or(|known| eob(backend, tx, levels).is_ok_and(|eob| eob == known)));
+    known.map_or_else(|| eob(backend, tx, levels), Ok)
 }
 
 /// Sends the coefficient syntax of `tx` with row-major adjusted `levels`, coded
@@ -127,8 +107,17 @@ pub(crate) fn code_coeffs(
         }
         return code_fsc_coeffs(syntax, symbols, tx, levels, eob_u_nonzero);
     }
-    let scan = coefficient_scan(tx)?;
-    let eob = known_eob.unwrap_or_else(|| scan_eob(scan, levels));
+    let scan = type_scan(width, height, tx.tx_type)?;
+    let eob = match known_eob {
+        Some(end) => end,
+        None => scan_end(
+            syntax.samples.backend(),
+            (width, height),
+            tx.tx_type,
+            scan,
+            levels,
+        )?,
+    };
     let mut hidden = false;
     if eob > ParityHiding::MIN_AC as usize
         && let Some(parity) = syntax.parity_hiding(tx)

@@ -102,17 +102,18 @@ mod tests {
             let stride = w + 5;
             let src: Vec<u16> = samples(&mut seed, h * stride, false);
             let pred: Vec<u16> = samples(&mut seed, h * stride, true);
-            let mut res = vec![0i32; w * h];
-            let ran =
-                distortion::residual_u16_v4(be, &src, stride, &pred, stride, (w, h), &mut res);
-            assert_eq!(ran, expect_v4, "residual {w}x{h}");
-            if ran {
-                for y in 0..h {
-                    for x in 0..w {
-                        assert_eq!(
-                            res[y * w + x],
-                            i32::from(src[y * stride + x]) - i32::from(pred[y * stride + x])
-                        );
+            if expect_v4 {
+                for _ in 0..h {
+                    let src8: Vec<u8> = samples(&mut seed, h * stride, false);
+                    let pred8: Vec<u8> = samples(&mut seed, h * stride, true);
+                    let wide = |s: &[u8]| s.iter().copied().map(u16::from).collect::<Vec<_>>();
+                    let got_satd =
+                        distortion::satd_8x8_block_v4(be, &src8, stride, &pred8, stride, w, h);
+                    assert_eq!(got_satd.is_some(), expect_v4, "satd u8 {w}x{h}");
+                    if let Some(got_satd) = got_satd {
+                        let (src, pred) = (wide(&src8), wide(&pred8));
+                        let exp = hadamard8_scalar(&src, stride, &pred, stride, w, h);
+                        assert_eq!(got_satd, exp, "satd u8 {w}x{h}");
                     }
                 }
             }

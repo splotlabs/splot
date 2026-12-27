@@ -7,7 +7,7 @@
 use crate::encoder_syntax::{IntraTileSyntax, TransformBlock};
 use crate::frame::{ByDepth, SourceFrame, by_depth, depth_methods};
 use crate::hme::Plane;
-use crate::kernels::{BlockDims, kernels};
+use crate::kernels::{BlockDims, sad_with, satd_with};
 use crate::tile_writer::TileWriterError;
 use splot_recon::{PixelFormat, PlaneSize, PlaneSlice, ReconSample};
 use std::sync::Arc;
@@ -167,21 +167,17 @@ fn extended<T: ReconSample>(
 /// side under 8, which the loss doubles, so 100% charges a flat recon of noise
 /// its own squared error at every block shape.
 pub(crate) fn ac_energy_loss<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     source: (&[T], usize),
     recon: (&[T], usize),
     dims: BlockDims,
     psy_rd: u8,
 ) -> u64 {
     let w = dims.width();
-    let ac = |(block, stride): (&[T], usize)| {
-        let satd = kernels().satd(block, stride, T::ZERO_BLOCK, w, dims);
-        satd.saturating_sub(u64::from(kernels().sad(
-            block,
-            stride,
-            T::ZERO_BLOCK,
-            w,
-            dims,
-        )))
+    let ac = |samples| {
+        let zero = (T::ZERO_BLOCK.as_slice(), w);
+        let satd = satd_with(Some(backend), samples, zero, dims);
+        satd.saturating_sub(u64::from(sad_with(Some(backend), samples, zero, dims)))
     };
     let tile_gain = if w.min(dims.height()) < 8 { 2 } else { 1 };
     let loss = ac(source).abs_diff(ac(recon)) * tile_gain;

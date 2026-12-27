@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use splot_core::headers::frame::FrameHeaderCore;
-use splot_core::types::{EmbeddedLayerId, TemporalLayerId};
+use splot_core::types::{EmbeddedLayerId, ObuType, TemporalLayerId};
 
 use crate::encoder::CodedFrame;
 use crate::encoder_syntax::{
@@ -25,6 +25,8 @@ pub(crate) struct CodedState {
     pub(crate) slot_intra: [Option<Arc<IntraCells>>; 16],
     /// The last show-existing hash. Repeats of one slot come in display order.
     pub(crate) shown_hash: Option<(u32, Vec<u8>)>,
+    pub(crate) restricted_switch_open: bool,
+    switch_olk_open: bool,
 }
 
 /// The `(mlayer, tlayer)` of a frame.
@@ -88,6 +90,8 @@ impl CodedState {
             references,
             slot_intra: Default::default(),
             shown_hash: None,
+            restricted_switch_open: false,
+            switch_olk_open: false,
         }
     }
 
@@ -142,7 +146,24 @@ impl CodedState {
     }
 
     fn refresh(&mut self, frame: SlotFrame) -> Result<()> {
-        let mask = frame.settled.3.refresh_frame_flags.unwrap_or(u32::MAX);
+        let core = &frame.settled.3;
+        match core.obu_type {
+            ObuType::Switch if core.restricted_prediction_switch == Some(true) => {
+                self.restricted_switch_open = true;
+                self.switch_olk_open = false;
+            }
+            ObuType::ClosedLoopKey | ObuType::RasFrame => {
+                self.restricted_switch_open = false;
+                self.switch_olk_open = false;
+            }
+            ObuType::OpenLoopKey => self.switch_olk_open = true,
+            ty if self.switch_olk_open && ty.is_regular_frame() => {
+                self.restricted_switch_open = false;
+                self.switch_olk_open = false;
+            }
+            _ => {}
+        }
+        let mask = core.refresh_frame_flags.unwrap_or(u32::MAX);
         self.refresh_slots(mask, frame.cells.as_ref());
         self.references
             .store(frame.settled, frame.layers)
@@ -155,6 +176,8 @@ impl CodedState {
             references: self.references.fork().map_err(coding("reference fork"))?,
             slot_intra: self.slot_intra.clone(),
             shown_hash: self.shown_hash.clone(),
+            restricted_switch_open: self.restricted_switch_open,
+            switch_olk_open: self.switch_olk_open,
         })
     }
 

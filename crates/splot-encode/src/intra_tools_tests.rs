@@ -1851,6 +1851,7 @@ fn avm_decodes_ist_frames_like_splot() {
 #[test]
 fn ac_energy_loss_charges_lost_texture() {
     use crate::padded_source::ac_energy_loss;
+    let backend = crate::test_simd_backend();
     for (w, h) in [(16, 8), (4, 32), (32, 4)] {
         let dims = crate::kernels::BlockDims::new(w, h).unwrap();
         let mut state = 0x2545_f491_u32;
@@ -1868,14 +1869,16 @@ fn ac_energy_loss_charges_lost_texture() {
             .iter()
             .map(|&s| u64::from(s.abs_diff(mean)).pow(2))
             .sum();
-        let full = ac_energy_loss((&source, w), (&flat, w), dims, 100);
+        let loss =
+            |recon: &[u16], amount| ac_energy_loss(backend, (&source, w), (recon, w), dims, amount);
+        let full = loss(&flat, 100);
         assert!(
             full > sse * 2 / 3 && full < sse * 3 / 2,
             "{w}x{h}: {full} vs {sse}"
         );
-        assert_eq!(ac_energy_loss((&source, w), (&flat, w), dims, 50), full / 2);
-        assert_eq!(ac_energy_loss((&source, w), (&source, w), dims, 100), 0);
-        assert_eq!(ac_energy_loss((&source, w), (&flat, w), dims, 0), 0);
+        assert_eq!(loss(&flat, 50), full / 2);
+        assert_eq!(loss(&source, 100), 0);
+        assert_eq!(loss(&flat, 0), 0);
     }
 }
 

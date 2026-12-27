@@ -20,7 +20,8 @@ mod source;
 
 use block_copy::BlockCopy;
 pub(crate) use compound::{CompoundBound, CompoundCosts, CompoundQuery};
-pub(crate) use fast_intra::FastIntraBlock;
+use fast_intra::SourceDirections;
+pub(crate) use fast_intra::{Direction, FastIntraBlock};
 pub(super) use reconstruct::LeafContext;
 pub(super) use references::Lists;
 pub(crate) use references::ReferenceLuma;
@@ -125,7 +126,7 @@ impl Samples {
         pub(crate) fn luma_line_variances(&self, rect: LumaRect) -> Result<[u64; 2]>;
         pub(crate) fn luma_values(&self, rect: LumaRect, out: &mut Vec<u16>) -> Result<()>;
 
-        pub(crate) fn rank_directions(&self, block: &FastIntraBlock) -> Result<[IntraMode; 8]>;
+        pub(crate) fn rank_directions(&self, block: &FastIntraBlock) -> Result<Option<SourceDirections>>;
         pub(crate) fn fast_intra_costs(
             &mut self,
             block: &FastIntraBlock,
@@ -354,7 +355,8 @@ impl<T: ReconSample> TileSamples<T> {
             return Ok(0);
         }
         let samples = inside(&self.workspace, tx, size)?;
-        Ok(ac_energy_loss(source, samples, dims(size)?, psy_rd))
+        let dims = dims(size)?;
+        Ok(ac_energy_loss(self.backend, source, samples, dims, psy_rd))
     }
 
     /// Feeds the samples of `tx` that the frame stores to `state`.
@@ -540,7 +542,7 @@ impl Samples {
     }
 
     /// Writes all stored samples of `plane` in the reconstruction.
-    fn write_plane(&mut self, plane: PlaneId, samples: &[u16]) {
+    pub(crate) fn write_plane(&mut self, plane: PlaneId, samples: &[u16]) {
         let (width, height) = self.stored(plane);
         let whole = PlaneRect::new(0, 0, width, height).unwrap();
         by_depth!(self, tile => {
@@ -690,7 +692,7 @@ mod tests {
                             .sum()
                     };
                     let whole = x + w <= shown.0 && y + h <= shown.1;
-                    let loss = ac_energy_loss((&source, w), (&recon, w), size, 60);
+                    let loss = ac_energy_loss(tile.backend(), (&source, w), (&recon, w), size, 60);
                     assert_eq!(tile.copy(&tx).unwrap(), recon, "{tx:?}");
                     assert_eq!(tile.block_sse(&tx).unwrap(), sse(&recon), "{tx:?}");
                     if w.min(h) >= 8 {

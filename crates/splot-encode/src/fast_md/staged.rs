@@ -6,7 +6,7 @@
 use splot_recon::InterpolationFilter;
 
 use super::intra::{
-    PLAIN_INTRA_MODES, best_chroma_mode, choose_intra_leaf, maybe_pick_screen_intra,
+    IntraRates, PLAIN_INTRA_MODES, best_chroma_mode, choose_intra_leaf, maybe_pick_screen_intra,
     score_intra_modes, try_intrabc_leaf, widen_intra_modes,
 };
 use super::{BlockCosts, FastMdInputs, single_inter_modes, tip_satd, trace_estimated};
@@ -816,16 +816,18 @@ fn inter_shortlist(
     let intra_satd_floor = area.saturating_mul(if estimate_res { 3 } else { 2 });
     if can_intra && slots.best_inter().is_none_or(|b| b.satd > intra_satd_floor) {
         let first = &PLAIN_INTRA_MODES[..5];
-        let (mut intra_choice, mut intra_satd) =
-            score_intra_modes(syntax, coder.trace.as_mut(), lambda, leaf, first, 0)?;
-        widen_intra_modes(
+        let rates = IntraRates::new(syntax, lambda, leaf)?;
+        let trace = coder.trace.as_mut();
+        let scores = score_intra_modes(syntax, trace, &rates, leaf, first, 0)?;
+        let intra = widen_intra_modes(
             syntax,
             coder.trace.as_mut(),
-            lambda,
+            &rates,
             leaf,
             (first.len(), slots.best_inter().map(|b| b.satd)),
-            (&mut intra_choice, &mut intra_satd),
+            &scores,
         )?;
+        let (mut intra_choice, mut intra_satd) = (intra.choice, intra.satd);
         if screen_tools
             && let Some(screen_satd) = maybe_pick_screen_intra(
                 syntax,

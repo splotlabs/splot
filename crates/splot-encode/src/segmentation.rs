@@ -134,7 +134,7 @@ pub(crate) fn plan_frame(
     if preset.segmentation == 0 {
         return Ok(None);
     }
-    let activity = tpl::ssim_lambda_log2(source, grid, 100, None);
+    let activity = tpl::ssim_lambda_log2(refs.backend, source, grid, 100, None);
     let floor = 1 - qindex as i16;
     if preset.segmentation == 1 {
         let alt_q = tpl::SEGMENT_LAMBDA_LOG2.map(|log2| tpl::quant_of(log2).0.max(floor));
@@ -172,7 +172,7 @@ pub(crate) fn plan_frame(
         let quant = (qindex, bit_depth, chroma);
         let pair = source.depth_views().zip(ref_frame.as_ref());
         by_depth!(pair.map_err(coding("segmentation reference"))?, (source, ref_frame) => {
-            assign_static_segments(&mut map, source, ref_frame, grid, quant);
+            assign_static_segments(refs.backend, &mut map, source, ref_frame, grid, quant);
         });
         (1u16 << SKIP_SEGMENT, 1u16 << GLOBALMV_SEGMENT)
     } else {
@@ -207,12 +207,13 @@ const fn ext_activity_segment(log2: i32, bins: u8) -> u8 {
     if scaled >= bins { bins - 1 } else { scaled }
 }
 
-/// Computes block SAD using the shared SIMD kernel (`EncoderKernels::sad`).
+/// Computes block SAD with the reference backend.
 /// Returns `None` if the region is not a valid power-of-two `BlockDims` or
 /// falls outside `src`/`ref_plane`.
 #[cold]
 #[inline(never)]
 fn plane_sad<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     src: PlaneSlice<'_, T>,
     ref_plane: splot_recon::PlaneRef<'_, T>,
     (x0, y0, w, h): (usize, usize, usize, usize),
@@ -234,9 +235,12 @@ fn plane_sad<T: ReconSample>(
     let ref_slice = ref_plane
         .samples()
         .get(ref_start..ref_start.checked_add(ref_need)?)?;
-    Some(u64::from(
-        crate::kernels::kernels().sad(src_slice, src_stride, ref_slice, ref_stride, dims),
-    ))
+    Some(u64::from(crate::kernels::sad_with(
+        Some(backend),
+        (src_slice, src_stride),
+        (ref_slice, ref_stride),
+        dims,
+    )))
 }
 
 /// Assigns static / low-SAD superblocks on an inter frame to
@@ -246,6 +250,7 @@ fn plane_sad<T: ReconSample>(
 #[cold]
 #[inline(never)]
 fn assign_static_segments<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     map: &mut [u8],
     source: [Option<PlaneSlice<'_, T>>; 3],
     ref_frame: &DecodedFrame<T>,
@@ -286,7 +291,7 @@ fn assign_static_segments<T: ReconSample>(
             if pixels == 0 {
                 continue;
             }
-            let Some(sad) = plane_sad(luma, ref_y, (x0, y0, bw, bh)) else {
+            let Some(sad) = plane_sad(backend, luma, ref_y, (x0, y0, bw, bh)) else {
                 continue;
             };
             let sad_8 = sad >> shift;
@@ -315,7 +320,8 @@ fn assign_static_segments<T: ReconSample>(
                     if c_pixels == 0 {
                         continue;
                     }
-                    let Some(c_sad) = plane_sad(samples, ref_c, (cx0, cy0, cbw, cbh)) else {
+                    let Some(c_sad) = plane_sad(backend, samples, ref_c, (cx0, cy0, cbw, cbh))
+                    else {
                         allow_skip = false;
                         allow_globalmv = false;
                         break;

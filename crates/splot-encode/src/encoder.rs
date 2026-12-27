@@ -392,6 +392,7 @@ impl Encoder {
         let resized = config.resized();
         let handles = (CancelToken::default(), Progress::default());
         let rows = row_setups(
+            crate::simd_backend(),
             (&config, resized.as_ref().unwrap_or(&config)),
             presets,
             0,
@@ -445,6 +446,7 @@ impl Encoder {
             coder,
             (false, tpl_pyramid),
             &handles.0,
+            crate::simd_backend(),
         )?;
         let rate_control = (rate_control, false);
         Ok(Self::with_rows(
@@ -520,6 +522,10 @@ impl Encoder {
             core::mem::swap(&mut self.lookahead, &mut other.lookahead);
             core::mem::swap(&mut self.row, &mut other.settings);
         }
+    }
+
+    pub(crate) fn backend(&self) -> Option<splot_core::simd::SimdBackend> {
+        self.lookahead.backend
     }
 
     /// Returns the configuration.
@@ -621,13 +627,14 @@ impl Encoder {
         {
             return Err(Error::SecondSinglePicture);
         }
+        let backend = self.lookahead.backend;
         let frame = match &self.resized {
-            Some(coded) => frame.resized(coded)?,
+            Some(coded) => frame.resized_with(backend, coded)?,
             None => frame,
         };
         let (frame, original) =
             if let Some(level) = core::num::NonZeroU8::new(self.config.denoise_noise_level) {
-                let denoised = crate::grain::denoise(&frame, level, &self.cancel)?;
+                let denoised = crate::grain::denoise(backend, &frame, level, &self.cancel)?;
                 (denoised, Some(frame))
             } else {
                 (frame, None)
@@ -644,7 +651,9 @@ impl Encoder {
     /// other preset row.
     fn shows_other_content<'a>(&self, mut frames: impl Iterator<Item = &'a SourceFrame>) -> bool {
         self.other.is_some()
-            && frames.find_map(crate::screen::is_screen_content) == Some(!self.lookahead.is_screen)
+            && frames
+                .find_map(|frame| crate::screen::is_screen_content(self.lookahead.backend, frame))
+                == Some(!self.lookahead.is_screen)
     }
 
     /// Analyses `frame`, the next input frame, and queues it with its pre-denoise
@@ -741,7 +750,8 @@ impl Encoder {
         let coded = resized.as_ref().unwrap_or(&config);
         let context = (self.cancel.clone(), self.progress.clone());
         let custom = self.custom_rate_control;
-        let setups = |id| row_setups((&config, coded), &presets, id, custom, &context);
+        let backend = self.backend();
+        let setups = |id| row_setups(backend, (&config, coded), &presets, id, custom, &context);
         let mut seq_header_id = self.next_seq_header_id();
         let mut rows = setups(seq_header_id)?;
         let buffer = DecoderBuffer::new(&config);
@@ -821,6 +831,7 @@ impl Encoder {
             let seq_header_id = self.next_seq_header_id();
             let coded = self.resized.as_ref().unwrap_or(&self.config);
             let rows = row_setups(
+                self.backend(),
                 (&self.config, coded),
                 &self.presets,
                 seq_header_id,
@@ -930,12 +941,12 @@ impl Encoder {
                                 .scheduled_dimensions(display_index)
                                 .filter(|&dims| dims != (self.config.width, self.config.height))
                             {
+                                let resize = |frame: &SourceFrame| {
+                                    frame.resized_to(self.lookahead.backend, (w, h), &self.config)
+                                };
                                 (
-                                    Some(prev.resized_to(w, h, &self.config)?),
-                                    self.last_coded_original
-                                        .as_ref()
-                                        .map(|orig| orig.resized_to(w, h, &self.config))
-                                        .transpose()?,
+                                    Some(resize(prev)?),
+                                    self.last_coded_original.as_ref().map(resize).transpose()?,
                                 )
                             } else {
                                 (None, None)
@@ -1150,11 +1161,11 @@ impl Encoder {
                 let is_screen = self.lookahead.is_screen;
                 let source = self.pending.get((frame.display_index - next) as usize);
                 let source = source.map(Arc::as_ref);
-                let (complexity, min_complexity) =
-                    source.filter(|_| is_screen && frame.is_intra()).map_or(
-                        (model.complexity, model.min_complexity),
-                        crate::screen::key_complexity,
-                    );
+                let (complexity, min_complexity) = source
+                    .filter(|_| is_screen && frame.is_intra())
+                    .map_or((model.complexity, model.min_complexity), |source| {
+                        crate::screen::key_complexity(self.lookahead.backend, source)
+                    });
                 FramePlanInfo {
                     frame_index: frame.frame_index,
                     display_index: frame.display_index,
@@ -1392,6 +1403,7 @@ impl Encoder {
                 })
             };
             crate::resize::WaveResized::build(
+                self.lookahead.backend,
                 &self.config,
                 wave,
                 &planned,
@@ -1519,7 +1531,8 @@ impl Encoder {
                         tip_output: coded.tip_output.is_some(),
                     });
                     self.coder.commit(&mut coded)?;
-                    let coded_stats = frame_stats(frame, &plan, qp, &coded)?;
+                    let coded_stats =
+                        frame_stats(self.lookahead.backend, frame, &plan, qp, &coded)?;
                     if plan.mlayer == splot_core::types::EmbeddedLayerId::BASE {
                         self.last_qindex = Some(qp);
                     }
@@ -1750,6 +1763,7 @@ impl Encoder {
 
 /// The statistics of `coded`, the frame `source` coded as `plan` at `qp`.
 fn frame_stats(
+    backend: Option<splot_core::simd::SimdBackend>,
     source: &SourceFrame,
     plan: &GopFrame,
     qp: u16,
@@ -1758,7 +1772,7 @@ fn frame_stats(
     let bit_depth = source.bit_depth();
     let pair = source.depth_views().zip(coded.recon.as_ref());
     let sse = by_depth!(pair.map_err(coding("frame error"))?, (source, recon) => {
-        frame_sse(source, recon)?
+        frame_sse(backend, source, recon)?
     });
     let sizes = source.plane_sizes();
     let samples = |p: usize| sizes.get(p).map_or(0, |size| size.width() * size.height());
@@ -1813,6 +1827,7 @@ impl RowSetup {
         coder: Box<dyn FrameCoder + Send>,
         (custom_rate_control, tpl_pyramid): (bool, bool),
         cancel: &CancelToken,
+        backend: Option<splot_core::simd::SimdBackend>,
     ) -> Result<Self> {
         let key = PresetContext {
             frame: FrameKind::Key,
@@ -1820,7 +1835,7 @@ impl RowSetup {
             ..PresetContext::default()
         };
         let pool = coder.pool();
-        let mut lookahead = Lookahead::new(coded, params, pool.clone());
+        let mut lookahead = Lookahead::with_backend(coded, params, pool.clone(), backend);
         lookahead.cancel = cancel.clone();
         Ok(Self {
             coder,
@@ -1868,6 +1883,7 @@ impl RowSetup {
 /// the screen-content row, on one worker pool.
 #[cold]
 fn row_setups(
+    backend: Option<splot_core::simd::SimdBackend>,
     (config, coded): (&Config, &Config),
     [normal, screen]: &[PresetParams; 2],
     seq_header_id: u8,
@@ -1889,7 +1905,8 @@ fn row_setups(
     };
     let pool = crate::intra_frame::worker_pool(config, background)?;
     let setup = |params: &PresetParams, is_screen| {
-        let mut coder = IntraFrameCoder::from_preset(coded, params, pool.clone(), seq_header_id)?;
+        let mut coder =
+            IntraFrameCoder::from_preset(coded, params, pool.clone(), seq_header_id, backend)?;
         coder.cancel = cancel.clone();
         coder.progress = progress.clone();
         let tpl_pyramid = effective_tpl_pyramid(config, params, custom_rate_control);
@@ -1900,6 +1917,7 @@ fn row_setups(
             Box::new(coder),
             rate_control,
             cancel,
+            backend,
         )?;
         setup.settings.sections.shared = Arc::clone(&sections);
         setup.settings.flight.shared = Arc::clone(&flight);

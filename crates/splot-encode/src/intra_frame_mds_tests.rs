@@ -87,7 +87,7 @@ fn staged_streams_decode_on_any_thread_count() {
 /// binary partition paths share, for the reuse of luma transform types, for
 /// the wedge ranking by cell sums, for the TCQ multiplier and for
 /// `explicit_ref_frame_map`.
-const P5_GOLDEN: (usize, u64) = (2487, 0xe42e_1ab8_81d0_d5a2);
+const P5_GOLDEN: (usize, u64) = (2498, 0x6980_4a44_d2a0_fce7);
 
 /// The p5 row, whose MDS0 budgets are open and whose inter-frame intra
 /// shortlist is `intra_modes`, codes the stream of the unstaged search
@@ -172,7 +172,7 @@ fn mds1_streams_decode_on_any_thread_count() {
 /// for the quadrants that both binary partition paths share, for the reuse
 /// of luma transform types, for the wedge ranking by cell sums, for the TCQ
 /// multiplier and for `explicit_ref_frame_map`.
-const FULL_GOLDEN: (usize, u64) = (2545, 0x02d4_8eff_9666_2e96);
+const FULL_GOLDEN: (usize, u64) = (2544, 0xbfbb_9e8b_630f_e034);
 
 /// `full_trials` 255 gives every candidate a full trial: without the `NONE`
 /// breakout it codes the stream of the old `full_trials: true`, and MDS1
@@ -487,7 +487,7 @@ fn newmv_pruned(margin: u8) -> &'static PresetParams {
 /// 160, recorded from main ac27288bb before `NEWMV` reference pruning and again
 /// for the TCQ multiplier, for the filters and vectors of the single pass and
 /// for `explicit_ref_frame_map`.
-const P10_GOLDEN: (usize, u64) = (13449, 0xd447_6470_82c1_a1e0);
+const P10_GOLDEN: (usize, u64) = (13391, 0xdd26_7fbd_5f2c_40fe);
 
 /// `NEWMV` reference pruning skips searches in frames that later frames
 /// reference, under deblocking, CDEF, LR, CCSO and GDF; the stream decodes to
@@ -526,7 +526,7 @@ fn light_leaf(margin: u8) -> &'static PresetParams {
 /// 160, recorded from main 4ebedb463 before the light leaf decision and again
 /// for the TCQ multiplier, for the filters and vectors of the single pass and
 /// for `explicit_ref_frame_map`.
-const P10_LEAF_GOLDEN: (usize, u64) = (13447, 0xb35e_e7d6_8870_f1c1);
+const P10_LEAF_GOLDEN: (usize, u64) = (13434, 0x6bad_ebea_fa45_0713);
 
 /// The light leaf decision drops more MDS0 candidates in frames that later
 /// frames reference, under deblocking, CDEF, LR, CCSO and GDF; the stream
@@ -845,9 +845,9 @@ fn half_static_frame(cfg: &Config, pts: usize) -> SourceFrame {
 
 /// Open-loop adaptive partition depth floor clamps static squares during
 /// first-pass partition guidance, decodes to the encoder reconstruction, and
-/// codes identical bytes on 1, 2 and 8 threads across 10-bit 4:2:0 and 8-bit
-/// 4:4:4 with non-multiple-of-64 dimensions, while `hme_depth_floor = 0`
-/// matches the baseline byte for byte.
+/// codes identical bytes on 1, 2 and 8 threads across 10-bit 4:2:0 with levels
+/// from open-loop SADs and 8-bit 4:4:4 with levels from transforms, with
+/// non-multiple-of-64 dimensions, while `hme_depth_floor = 0` clamps no square.
 #[test]
 fn hme_depth_floor_streams_decode_on_any_thread_count() {
     let run = |bit_depth: BitDepth, chroma: PixelFormat, threads: usize, floor: &str| {
@@ -858,8 +858,11 @@ fn hme_depth_floor_streams_decode_on_any_thread_count() {
             rows_log2: 0,
         };
         cfg.threads = splot_parallel::ThreadCount::from(threads);
-        cfg.preset_overrides
-            .extend([("hme_depth_floor".to_owned(), floor.to_owned())]);
+        let fast_md = u8::from(chroma == PixelFormat::Yuv444).to_string();
+        cfg.preset_overrides.extend([
+            ("hme_depth_floor".to_owned(), floor.to_owned()),
+            ("fast_md".to_owned(), fast_md),
+        ]);
         let frames = (0..9).map(|pts| half_static_frame(&cfg, pts));
         encode_frames(&cfg, frames)
     };

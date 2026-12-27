@@ -21,6 +21,7 @@ use crate::padded_source::Source;
 use crate::rd::coeff_rate::RateSink;
 use crate::rd::{Bits, Lambda, RdCost};
 use crate::tile_writer::{LeafChoice, Result};
+use splot_core::simd::SimdBackend;
 use splot_decode::codec_shared::filters::wienerns_lr::intrabc_ref_mv_stack::IntrabcRefMvs;
 use splot_recon::ReconSample;
 
@@ -74,7 +75,7 @@ pub(crate) struct BvSearch {
     height: usize,
     sb: usize,
     hashes8: Vec<u32>,
-    backend: Option<splot_core::simd::SimdBackend>,
+    backend: Option<SimdBackend>,
     /// Previous position with the same 8x8 hash ([`build_prev`]), or `u32::MAX`.
     prev: Vec<u32>,
     columns4: usize,
@@ -87,18 +88,29 @@ pub(crate) struct BvSearch {
 }
 
 impl BvSearch {
-    /// [`Self::new`] of the padded luma of `source`.
+    #[cfg(test)]
     pub(crate) fn of_source(source: &Source, sb: usize) -> Self {
+        Self::with_backend(crate::test_simd_backend(), source, sb)
+    }
+
+    /// The block hashes of the padded luma of `source`.
+    pub(crate) fn with_backend(backend: SimdBackend, source: &Source, sb: usize) -> Self {
         by_depth!(source, source => {
             let (luma, stride, width, height) = source.luma();
-            Self::new(luma, stride, (width, height), sb)
+            Self::build(Some(backend), luma, stride, (width, height), sb)
         })
+    }
+
+    #[cfg(test)]
+    fn new<T: ReconSample>(luma: &[T], stride: usize, size: (usize, usize), sb: usize) -> Self {
+        Self::build(crate::simd_backend(), luma, stride, size, sb)
     }
 
     /// The hashes of every 8x8 block of the `width x height` plane
     /// `luma` with stride `stride`, coded in superblocks of `sb` samples; 4x4
     /// hashes are built lazily on demand.
-    fn new<T: ReconSample>(
+    fn build<T: ReconSample>(
+        backend: Option<SimdBackend>,
         luma: &[T],
         stride: usize,
         (width, height): (usize, usize),
@@ -106,7 +118,6 @@ impl BvSearch {
     ) -> Self {
         let columns = (width + 1).saturating_sub(SIDE);
         let rows = (height + 1).saturating_sub(SIDE);
-        let backend = crate::simd_backend();
         let hashes8 = Self::exact_hashes::<_, SIDE>(backend, luma, stride, (width, height));
         let columns4 = (width + 1).saturating_sub(SMALL_SIDE);
         let rows4 = (height + 1).saturating_sub(SMALL_SIDE);
@@ -170,44 +181,32 @@ impl BvSearch {
             })
     }
 
-    fn hashed_copies<T: ReconSample, const S: usize, const GRAD: bool>(
+    fn ensure_shifted<T: ReconSample, const S: usize, const GRAD: bool>(
         &self,
         luma: &[T],
         stride: usize,
         shift: u32,
-    ) -> Vec<u32> {
-        let hashes = crate::kernels::hash::copy_hashes::<T, S, GRAD>(
-            self.backend,
-            luma,
-            stride,
-            (self.width, self.height),
-            shift,
-        );
-        build_prev(&hashes, (self.width + 1).saturating_sub(S), self.sb)
-    }
-
-    fn ensure_prev8_coarse<T: ReconSample>(&self, luma: &[T], stride: usize, shift: u32) -> &[u32] {
-        self.prev8_coarse
-            .get_or_init(|| self.hashed_copies::<T, SIDE, false>(luma, stride, shift))
-    }
-
-    fn ensure_prev4_coarse<T: ReconSample>(&self, luma: &[T], stride: usize, shift: u32) -> &[u32] {
-        self.prev4_coarse
-            .get_or_init(|| self.hashed_copies::<T, SMALL_SIDE, false>(luma, stride, shift))
-    }
-
-    fn ensure_prev8_grad<T: ReconSample>(&self, luma: &[T], stride: usize, shift: u32) -> &[u32] {
-        self.prev8_grad
-            .get_or_init(|| self.hashed_copies::<T, SIDE, true>(luma, stride, shift))
-    }
-
-    fn ensure_prev4_grad<T: ReconSample>(&self, luma: &[T], stride: usize, shift: u32) -> &[u32] {
-        self.prev4_grad
-            .get_or_init(|| self.hashed_copies::<T, SMALL_SIDE, true>(luma, stride, shift))
+    ) -> &[u32] {
+        let table = match (S == SIDE, GRAD) {
+            (true, false) => &self.prev8_coarse,
+            (false, false) => &self.prev4_coarse,
+            (true, true) => &self.prev8_grad,
+            (false, true) => &self.prev4_grad,
+        };
+        table.get_or_init(|| {
+            let hashes = crate::kernels::hash::copy_hashes::<T, S, GRAD>(
+                self.backend,
+                luma,
+                stride,
+                (self.width, self.height),
+                shift,
+            );
+            build_prev(&hashes, (self.width + 1).saturating_sub(S), self.sb)
+        })
     }
 
     fn exact_hashes<T: ReconSample, const N: usize>(
-        backend: Option<splot_core::simd::SimdBackend>,
+        backend: Option<SimdBackend>,
         luma: &[T],
         stride: usize,
         (width, height): (usize, usize),
@@ -432,7 +431,7 @@ impl BvSearch {
                 && w >= SMALL_SIDE
                 && h >= SMALL_SIDE
             {
-                let prev4_q = self.ensure_prev4_coarse(luma, stride, shift);
+                let prev4_q = self.ensure_shifted::<_, SMALL_SIDE, false>(luma, stride, shift);
                 for oy in (0..=h - SMALL_SIDE).step_by(SMALL_SIDE) {
                     for ox in (0..=w - SMALL_SIDE).step_by(SMALL_SIDE) {
                         let (ax, ay) = (x + ox, y + oy);
@@ -454,7 +453,7 @@ impl BvSearch {
                     }
                 }
                 if best.is_none() {
-                    let prev4_g = self.ensure_prev4_grad(luma, stride, shift);
+                    let prev4_g = self.ensure_shifted::<_, SMALL_SIDE, true>(luma, stride, shift);
                     for oy in (0..=h - SMALL_SIDE).step_by(SMALL_SIDE) {
                         for ox in (0..=w - SMALL_SIDE).step_by(SMALL_SIDE) {
                             let (ax, ay) = (x + ox, y + oy);
@@ -566,7 +565,7 @@ impl BvSearch {
             && best.is_none_or(|(_, sse, _)| sse > (w * h) as u64)
             && !self.is_uniform((luma, stride), (x, y), false)
         {
-            let prev8_q = self.ensure_prev8_coarse(luma, stride, shift);
+            let prev8_q = self.ensure_shifted::<_, SIDE, false>(luma, stride, shift);
             if Self::scan_chain_rd(
                 prev8_q,
                 self.columns,
@@ -579,7 +578,7 @@ impl BvSearch {
                 return best.map(|(mv, sse, _)| (mv, sse));
             }
             if best.is_none() {
-                let prev8_g = self.ensure_prev8_grad(luma, stride, shift);
+                let prev8_g = self.ensure_shifted::<_, SIDE, true>(luma, stride, shift);
                 if Self::scan_chain_rd(
                     prev8_g,
                     self.columns,
@@ -631,13 +630,13 @@ impl BvSearch {
         };
         let (prev, cols, rows) = if is_small {
             (
-                self.ensure_prev4_grad(luma, stride, shift),
+                self.ensure_shifted::<_, SMALL_SIDE, true>(luma, stride, shift),
                 self.columns4,
                 self.rows4,
             )
         } else {
             (
-                self.ensure_prev8_grad(luma, stride, shift),
+                self.ensure_shifted::<_, SIDE, true>(luma, stride, shift),
                 self.columns,
                 self.rows,
             )
@@ -702,7 +701,7 @@ fn insert_head(heads: &mut [(u32, u32)], hash: u32, at: u32) -> Option<u32> {
 /// `w x h` luma block at `(x, y)`, `None` when `valid` refuses it or it
 /// leaves `luma`.
 pub(crate) fn copy_cost<T: ReconSample>(
-    backend: Option<splot_core::simd::SimdBackend>,
+    backend: Option<SimdBackend>,
     (luma, stride): (&[T], usize),
     (x, y, w, h): (usize, usize, usize, usize),
     valid: &impl Fn([i32; 2]) -> bool,
@@ -728,7 +727,7 @@ pub(crate) fn copy_cost<T: ReconSample>(
 /// The vector and mean-removed (DC-invariant) squared error of the copy
 /// `(dy, dx)` samples away, matching § 7.13.3.26 `morph_pred`.
 fn copy_dc_sse<T: ReconSample>(
-    backend: Option<splot_core::simd::SimdBackend>,
+    backend: Option<SimdBackend>,
     (luma, stride): (&[T], usize),
     (x, y, w, h): (usize, usize, usize, usize),
     valid: &impl Fn([i32; 2]) -> bool,
@@ -944,7 +943,7 @@ fn approx_bv_rd(mv: [i32; 2], sse: u64, refs: &[MotionVector], lambda: Lambda) -
 /// `seed_mv`, `refs` and usual distances reach; `None` when `valid` accepts
 /// none of them.
 pub(crate) fn step_search<T: ReconSample>(
-    backend: Option<splot_core::simd::SimdBackend>,
+    backend: Option<SimdBackend>,
     (luma, stride): (&[T], usize),
     rect: (usize, usize, usize, usize),
     valid: &impl Fn([i32; 2]) -> bool,

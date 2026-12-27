@@ -152,6 +152,13 @@ proptest! {
     }
 }
 
+#[test]
+fn wide_strided_blocks_match_scalar() {
+    for (w, h) in [(32, 8), (32, 32), (64, 16)] {
+        check_block::<u16>((w, h), (w + 5, w + 5), 0x1234_9999);
+    }
+}
+
 /// The costs of two constant blocks.
 fn check_flat_costs<T: ReconSample>(
     kernels: &impl EncoderKernels,
@@ -161,7 +168,11 @@ fn check_flat_costs<T: ReconSample>(
     let dims = BlockDims::new(w, h).unwrap();
     let (area, diff) = ((w * h) as u64, u64::from(a.abs_diff(b)));
     let [src, pred] = [a, b].map(|value| vec![T::try_from_u16(value).unwrap(); w * h]);
-    let (sad, sse, satd, _) = costs(kernels, (&src, w), (&pred, w), dims);
+    let (sad, sse, satd, residual) = costs(kernels, (&src, w), (&pred, w), dims);
+    assert!(
+        residual.iter().all(|&x| x == i32::from(a) - i32::from(b)),
+        "{w}x{h}"
+    );
     let expected = (diff * area, diff * diff * area, diff * area);
     assert_eq!((u64::from(sad), sse, satd), expected, "{w}x{h}");
 }
@@ -170,16 +181,16 @@ fn check_flat_costs<T: ReconSample>(
 fn constant_difference_values() {
     let byte = crate::kernels::encode_simd!(simd => super::intra_costs8x8(simd, (&[255; 64], 8), [0; 8], [0; 8]));
     assert_eq!(byte, [64 * 255; 3]);
-    for fast in [false, true] {
+    for (n, fast) in [(8, false), (8, true), (64, true)] {
         let intra = super::intra_costs(
             crate::test_simd_backend(),
-            (&[1023u16; 64], 8),
-            &[0; 8],
-            &[0; 8],
+            (&[1023u16; 64 * 64][..n * n], n),
+            &[0; 64][..n],
+            &[0; 64][..n],
             0,
             fast,
         );
-        assert_eq!(intra, [64 * 1023; 3]);
+        assert_eq!(intra, [(n * n) as u32 * 1023; 3]);
     }
     for size in [(4, 4), (8, 8), (16, 4), (128, 128), (256, 256)] {
         check_flat_costs::<u16>(&ScalarKernels, size, [300, 297]);
@@ -236,14 +247,18 @@ fn check_rows<T: ReconSample>() {
             .collect();
         let sum = diffs.iter().copied().map(u32::from).sum();
         let max = diffs.into_iter().max().unwrap_or(0);
-        assert_eq!(super::abs_diff_row(&a, &b[..len]), (sum, max), "{len}");
+        assert_eq!(
+            crate::kernels::encode_simd!(simd => super::abs_diff_row(simd, &a, &b[..len])),
+            (sum, max),
+            "{len}"
+        );
         let b = &b[..len];
         let total = |v: &[T]| v.iter().map(|x| u64::from(x.to_u16())).sum::<u64>();
         let gain = ((total(&a) << 12) / total(b).max(1)).min(65536) as u32;
         let rows = [(a.as_slice(), b)].into_iter();
         for g in [0, 2048, 4096, 4097, 65536, gain] {
             let mut out = vec![T::try_from_u16(165).unwrap(); len + 2];
-            super::scale_samples(b, &mut out[1..=len], g);
+            super::scale_samples(crate::test_simd_backend(), b, &mut out[1..=len], g);
             let scaled = b.iter().map(|x| {
                 let v = (u32::from(x.to_u16()) * g + 2048) >> 12;
                 (v as u16).min(T::MAX_VALUE.min(1023))
@@ -255,10 +270,13 @@ fn check_rows<T: ReconSample>() {
                 .zip(scaled)
                 .map(|(x, y)| u64::from(x.to_u16().abs_diff(y)))
                 .sum::<u64>();
-            assert_eq!(super::scaled_sad(rows.clone(), g), sad);
+            assert_eq!(
+                super::scaled_sad(crate::simd_backend(), rows.clone(), g),
+                sad
+            );
             if g == gain {
                 assert_eq!(
-                    super::match_gain(rows.clone()),
+                    super::match_gain(crate::test_simd_backend(), rows.clone()),
                     (10 * sad < 9 * u64::from(sum)).then_some(gain)
                 );
             }
@@ -271,8 +289,11 @@ fn row_kernels_match_scalar_at_every_tail_length() {
     check_rows::<u8>();
     check_rows::<u16>();
     let rows = [(&[18u8, 43][..], &[10u8, 20][..]), (&[59][..], &[30][..])].into_iter();
-    assert_eq!(super::match_gain(rows.clone()), Some(2 << 12));
-    assert_eq!(super::scaled_sad(rows, 2 << 12), 6);
+    assert_eq!(
+        super::match_gain(crate::test_simd_backend(), rows.clone()),
+        Some(2 << 12)
+    );
+    assert_eq!(super::scaled_sad(crate::simd_backend(), rows, 2 << 12), 6);
 }
 
 /// The SSE after a residual, for whole blocks and for each visible part of
@@ -356,7 +377,10 @@ fn check_largest_difference<T: ReconSample>(value: u16) {
     for len in [16, 17, 32_767, 32_768, 32_769, n] {
         assert_eq!(SimdKernels.sse_row(&a[..len], &b), square * len as u64);
         let sum = u32::from(value) * len as u32;
-        assert_eq!(super::abs_diff_row(&a[..len], &b[..len]), (sum, value));
+        assert_eq!(
+            crate::kernels::encode_simd!(simd => super::abs_diff_row(simd, &a[..len], &b[..len])),
+            (sum, value)
+        );
     }
     for size in [(256, 256), (128, 256), (256, 4), (4, 256), (8, 256)] {
         check_flat_costs::<T>(&SimdKernels, size, [0, value]);
@@ -482,4 +506,20 @@ fn source_lines_and_palette_rows_match_visible_samples() {
     }
     check::<u8>(255);
     check::<u16>(1023);
+}
+
+#[test]
+fn left_border_ends_on_the_last_available_sample() {
+    let plane: Vec<u16> = (0..4096).map(|i| i % 1024).collect();
+    for n in 4..=129 {
+        let samples = &plane[..=(n - 1) * 21];
+        let mut column = vec![0; n];
+        super::read_column(samples, 21, &mut column);
+        assert!(
+            column
+                .iter()
+                .copied()
+                .eq(samples.iter().step_by(21).copied())
+        );
+    }
 }

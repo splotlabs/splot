@@ -31,8 +31,9 @@ use crate::global_motion::{
     MIN_TEXTURE, Model, PREC, Pair, TRANS_MAX, TRANS_STEP, centroid, linear_motion, quantize,
     sampler, select_inliers,
 };
-use crate::kernels::{BlockDims, kernels};
+use crate::kernels::{BlockDims, sad_with};
 use crate::lookahead::BlockMotion;
+use splot_core::simd::SimdBackend;
 
 /// RANSAC hypotheses per pair of frames.
 const ITERATIONS: usize = 128;
@@ -52,6 +53,7 @@ const MAX_ERROR_RATIO_DEN: u128 = 100;
 
 /// The packed luma of the current and the reference source frames.
 struct LumaPair<'a, T> {
+    backend: SimdBackend,
     current: &'a [T],
     reference: &'a [T],
     width: usize,
@@ -61,15 +63,25 @@ struct LumaPair<'a, T> {
 
 impl<'a, T: ReconSample> LumaPair<'a, T> {
     /// The pair of `current`, whose luma is `luma`, and `reference`.
-    fn new(luma: &'a [T], current: &SourceFrame, reference: &'a SourceFrame) -> Option<Self> {
+    fn new(
+        backend: SimdBackend,
+        luma: &'a [T],
+        current: &SourceFrame,
+        reference: &'a SourceFrame,
+    ) -> Option<Self> {
         let size = current.plane_sizes()[0];
         Some(Self {
+            backend,
             current: luma,
             reference: reference.planes_of()?[0].0,
             width: size.width(),
             height: size.height(),
             bit_depth: current.bit_depth(),
         })
+    }
+
+    fn sad(&self, src: &[T], other: (&[T], usize), dims: BlockDims) -> u64 {
+        u64::from(sad_with(Some(self.backend), (src, self.width), other, dims))
     }
 }
 
@@ -78,6 +90,7 @@ impl<'a, T: ReconSample> LumaPair<'a, T> {
 /// `((columns, rows), side)` and their intra SATDs in `blocks`; `sad_per_bit`
 /// (Q8) weighs the parameter bits; `seed` makes the sampling deterministic.
 pub(crate) fn estimate(
+    backend: SimdBackend,
     (current, reference): (&SourceFrame, &SourceFrame),
     blocks: (&[BlockMotion], &[u32]),
     grid: ((usize, usize), usize),
@@ -86,11 +99,11 @@ pub(crate) fn estimate(
 ) -> Option<[i32; 6]> {
     match current.planes() {
         SourcePlanes::Eight([(luma, _), ..]) => {
-            let frames = LumaPair::new(luma, current, reference)?;
+            let frames = LumaPair::new(backend, luma, current, reference)?;
             estimate_pair(&frames, blocks, grid, sad_per_bit, seed)
         }
         SourcePlanes::Ten([(luma, _), ..]) => {
-            let frames = LumaPair::new(luma, current, reference)?;
+            let frames = LumaPair::new(backend, luma, current, reference)?;
             estimate_pair(&frames, blocks, grid, sad_per_bit, seed)
         }
     }
@@ -253,13 +266,7 @@ fn block_sad<T: ReconSample>(
             let reference = frames
                 .reference
                 .get(ry as usize * frames.width + rx as usize..)?;
-            return Some(u64::from(kernels().sad(
-                src,
-                frames.width,
-                reference,
-                frames.width,
-                dims,
-            )));
+            return Some(frames.sad(src, (reference, frames.width), dims));
         }
     }
     let view = PlaneSlice::from_contiguous(frames.reference, frames.width, frames.height).ok()?;
@@ -277,21 +284,13 @@ fn block_sad<T: ReconSample>(
         last_y: frames.height as i32 - 1,
         bit_depth: frames.bit_depth,
     };
-    let backend = crate::simd_backend()?;
-    subpel_predict_block_strided_into_with(backend, &view, &params, predicted, side).ok()?;
-    Some(u64::from(kernels().sad(
-        src,
-        frames.width,
-        predicted,
-        side,
-        dims,
-    )))
+    subpel_predict_block_strided_into_with(frames.backend, &view, &params, predicted, side).ok()?;
+    Some(frames.sad(src, (predicted, side), dims))
 }
 
 /// The luma SAD of the decoder's block warp with `params` over the cost grid;
 /// `None` for a model whose shear the decoder refuses.
 fn warp_sad<T: ReconSample>(frames: &LumaPair<'_, T>, params: &[i32; 6]) -> Option<u64> {
-    let backend = crate::simd_backend()?;
     let view = PlaneSlice::from_contiguous(frames.reference, frames.width, frames.height).ok()?;
     let block = WarpPredictBlockParams {
         warp_params: *params,
@@ -312,15 +311,10 @@ fn warp_sad<T: ReconSample>(frames: &LumaPair<'_, T>, params: &[i32; 6]) -> Opti
     let mut sad = 0;
     for y in (0..frames.height.saturating_sub(7)).step_by(COST_GRID) {
         for x in (0..frames.width.saturating_sub(7)).step_by(COST_GRID) {
-            warp.predict_clipped_into_with(backend, &view, [x, y, 8, 8], &mut predicted, 8)
+            warp.predict_clipped_into_with(frames.backend, &view, [x, y, 8, 8], &mut predicted, 8)
                 .ok()?;
-            sad += u64::from(kernels().sad(
-                &frames.current[y * frames.width + x..],
-                frames.width,
-                &predicted,
-                8,
-                BlockDims::SQUARE_8,
-            ));
+            let src = &frames.current[y * frames.width + x..];
+            sad += frames.sad(src, (&predicted, 8), BlockDims::SQUARE_8);
         }
     }
     Some(sad)
@@ -505,6 +499,7 @@ mod tests {
             (sad_per_bit, seed): (u64, u64),
         ) -> Option<[i32; 6]> {
             let frames = LumaPair {
+                backend: crate::test_simd_backend(),
                 current,
                 reference,
                 width: 256,
@@ -529,6 +524,7 @@ mod tests {
             let current: Vec<_> = (0..25 * 24).map(|p| (p * 13) & peak).collect();
             let reference = [peak; 25 * 24];
             let frames = LumaPair {
+                backend: crate::test_simd_backend(),
                 current: &current,
                 reference: &reference,
                 width: 25,
@@ -550,6 +546,7 @@ mod tests {
             if bit_depth == BitDepth::Eight {
                 let current: Vec<u8> = current.iter().map(|&v| v as u8).collect();
                 let frames = LumaPair {
+                    backend: crate::test_simd_backend(),
                     current: &current,
                     reference: &[u8::MAX; 25 * 24],
                     width: 25,

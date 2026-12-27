@@ -13,9 +13,9 @@
 //! from the sixteenth level when that one matches badly ([`far_motion`]), kept
 //! when the superblocks around it confirm it ([`confirmed_far`]); a refinement
 //! of [`REFINE`] samples around both on the half level; then full
-//! searches at full resolution around
-//! the zero vector over half the preset's `me_range` and around that centre
-//! over `me_range`, shrunk when the half-level SAD and vector are small.
+//! searches at full resolution around that centre over `me_range`, shrunk
+//! when the half-level SAD and vector are small, and around the zero vector
+//! over half of that.
 //! Each level first scores the zero (or inherited) vector, so ties keep it.
 //! Every position scores the superblock's 8x8 blocks four horizontal
 //! positions at a time; their SADs sum to 16x16, 32x32 and 64x64 blocks, and
@@ -149,9 +149,9 @@ impl<T: ReconSample> Plane<T> {
     }
 
     /// The plane, including its padding, scaled by a Q12 brightness gain.
-    pub(crate) fn scaled(&self, gain: u32) -> Self {
+    pub(crate) fn scaled(&self, backend: SimdBackend, gain: u32) -> Self {
         let mut samples = vec![T::default(); self.samples.len()];
-        crate::kernels::scale_samples(&self.samples, &mut samples, gain);
+        crate::kernels::scale_samples(backend, &self.samples, &mut samples, gain);
         Self { samples, ..*self }
     }
 
@@ -517,7 +517,7 @@ fn search_superblock<S: Simd>(
     let samples = ((SB / 2) * (SB / 2)) as u32;
     let still = centre.iter().all(|v| v.abs() <= i32::from(STILL_MV));
     let full = i32::from(ranges.full).max(1);
-    let shrunk = if half.sad <= STILL_SAD * samples && still {
+    let range = if half.sad <= STILL_SAD * samples && still {
         full / 4
     } else if half.sad <= LOW_SAD * samples {
         full / 2
@@ -526,8 +526,8 @@ fn search_superblock<S: Simd>(
     };
     let windows = [
         ([0, 0], 0),
-        ([0, 0], (full / 2).max(1)),
-        (centre, shrunk.max(1)),
+        ([0, 0], (range / 2).max(1)),
+        (centre, range.max(1)),
     ];
     level(0, &windows[..if centre == [0, 0] { 2 } else { 3 }], true)
 }

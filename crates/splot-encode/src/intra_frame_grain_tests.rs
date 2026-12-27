@@ -370,6 +370,7 @@ fn every_output_frame_gets_its_own_grain() {
     let units = mini_gop_units(true, true);
     let expected_cfg = config(72, 40, BitDepth::Eight, 6, 120);
     let expected_obu = grain::estimate_obu(
+        crate::test_simd_backend(),
         grain::GrainInput::new(&grainy_frame(&expected_cfg, 31), None),
         expected_cfg.chroma,
         splot_core::headers::sequence::ChromaFormatIdc::Yuv420,

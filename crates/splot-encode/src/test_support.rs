@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::encoder::{CodedFrame, FrameCoder};
-use crate::encoder_syntax::{ReconFrame, SharedRecon, TileRecon, frame_workspace};
+use crate::encoder_syntax::{IntraMode, ReconFrame, SharedRecon, TileRecon, frame_workspace};
 use crate::frame::{by_depth, sample_type, visible_planes};
 use crate::gop::{GopFrame, GopPlanner, GopStep};
 use crate::intra_frame::IntraFrameCoder;
@@ -33,6 +33,29 @@ use splot_recon::{
     BitDepth, DecodedFrame, DecodedFrameInfo, FramePlanes, OutputIndex, Plane, PlaneRect,
     PlaneSize, ReconSample,
 };
+
+/// 64x64 samples of stripes along the angle of `mode` with `angle_delta`.
+pub(crate) fn stripes(mode: IntraMode, angle_delta: i8) -> Vec<u16> {
+    const PERIOD: f64 = 12.0;
+    let plain = match mode {
+        IntraMode::D45 => 45,
+        IntraMode::D67 => 67,
+        IntraMode::D113 => 113,
+        IntraMode::D135 => 135,
+        IntraMode::D157 => 157,
+        IntraMode::Horizontal => 180,
+        IntraMode::D203 => 203,
+        _ => 90,
+    };
+    let (sin, cos) = f64::from(plain + 3 * i32::from(angle_delta))
+        .to_radians()
+        .sin_cos();
+    let sample = |at: u32| {
+        let across = (f64::from(at % 64) * sin + f64::from(at / 64) * cos).rem_euclid(PERIOD);
+        (across.min(PERIOD - across) * 32.0) as u16
+    };
+    (0..64 * 64).map(sample).collect()
+}
 
 /// Values of presets 6 to 10 that keep the tools and searches those rows give
 /// up for speed, so that a test of one tool can start from a fast row.
@@ -254,7 +277,7 @@ impl TileRecon {
 impl ReconFrame {
     /// A tile with the samples of the whole frame.
     pub(crate) fn tile(&self) -> TileRecon {
-        by_depth!(map self, frame => frame_workspace(frame, &std::sync::Arc::default()).unwrap().1)
+        by_depth!(map self, frame => frame_workspace(Some(crate::test_simd_backend()), frame, &std::sync::Arc::default()).unwrap().1)
     }
 
     /// The [`words`] of the visible planes.
@@ -554,7 +577,10 @@ pub(crate) fn encode_ippp_with_recon(
             .unwrap_or((config.width, config.height));
         let resized;
         let coded_source = if (width, height) != (config.width, config.height) {
-            resized = frame.resized_to(width, height, config).unwrap();
+            let size = (width, height);
+            resized = frame
+                .resized_to(crate::simd_backend(), size, config)
+                .unwrap();
             &resized
         } else {
             frame

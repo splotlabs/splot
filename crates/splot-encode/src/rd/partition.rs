@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use super::{Bits, Lambda, RdCost};
 use crate::encoder_syntax::Samples;
+use crate::fast_md::FastSplitMask;
 use crate::hme::FrameMotion;
 use crate::intrabc::BvSearch;
 use crate::preset::{PresetContext, PresetParams};
@@ -85,6 +86,15 @@ pub(crate) trait PartitionSearch {
     /// Whether a memoized `tree` can be coded in any order of the blocks before it.
     fn replays(&self, _tree: &PartitionTree) -> bool {
         true
+    }
+    /// Whether the search tries `partition` at `node`; a node with no such
+    /// partition tries all of them.
+    fn admits(&self, _node: Self::Node, _partition: Partition) -> bool {
+        true
+    }
+    /// The cost that stops a shape after another one of cost `best`.
+    fn slack(&self, best: u128) -> u128 {
+        best
     }
     /// The binary split of a screen node that its row or column variance clearly favors.
     fn preferred_nsq(&self, _node: Self::Node) -> Result<Option<Partition>, Self::Error> {
@@ -173,7 +183,9 @@ pub(crate) trait PartitionSearch {
 /// from the coded quadrants: each half of `HORZ` codes its two quadrants
 /// first and `NONE` last, then `VERT` codes each half as one leaf, unless the
 /// square's `NONE` costs less. Such a leaf tries the choices of the quadrants
-/// it covers and searches only when it can code neither.
+/// it covers and searches only when it can code neither. With the cuts of a first
+/// pass, level 3 does the same for one of the two shapes: the cut of the square,
+/// or else `HORZ`.
 ///
 /// With the preset's `none_breakout` level, a node whose `NONE` leaf codes
 /// no coefficient and whose log2 area is at most `breakout_area`, or whose
@@ -281,10 +293,10 @@ pub(crate) fn search_visits<S: PartitionSearch>(
 }
 
 /// The partition levels of a first pass (PD0) over a superblock: each 8x8
-/// luma cell holds twice the log2 side of the square that covers it, and a
-/// guided search tries a block of `log2 width + log2 height` level `l` only
-/// when `l` is within `window` of the levels of its cells, and splits it only
-/// while a deeper block can be.
+/// luma cell holds twice the log2 side of the square that covers it, or one less
+/// in a half of that square that stays whole. A guided search tries a block of
+/// `log2 width + log2 height` level `l` only when `l` is within `window` of the
+/// levels of its cells, and splits it only while a deeper block can be.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Levels {
     /// The luma sample of cell 0.
@@ -293,10 +305,13 @@ pub(crate) struct Levels {
     pub(crate) stride: usize,
     /// One level per cell, row-major.
     pub(crate) cells: Vec<u8>,
-    /// Optional per-cell minimum level floor from open-loop uniformity (`0` = none).
+    /// Optional per-cell minimum level floor, from open-loop uniformity or from
+    /// the flat squares of a mask (`0` = none).
     pub(crate) floors: Vec<u8>,
     /// The binary partition levels tried around the cell levels.
     pub(crate) window: u8,
+    /// The squares that a first pass with transforms cuts in two.
+    pub(crate) cuts: Option<FastSplitMask>,
 }
 
 impl Levels {
@@ -313,12 +328,58 @@ impl Levels {
                 Vec::new()
             },
             window,
+            cuts: None,
         }
     }
 
-    /// Writes the square `(x, y, s)` into its covered 8x8 cells and optional floor.
-    fn fill_square(&mut self, (x, y, s): (usize, usize, usize), floored: bool) {
+    /// The levels of the leaves of `mask`; a flat square is a floor with `floor`.
+    pub(crate) fn of_mask(
+        mask: FastSplitMask,
+        rect: (usize, usize, usize),
+        window: u8,
+        floor: bool,
+    ) -> Self {
+        let mut levels = Self::new(rect, window, floor);
+        let (left, top, side) = rect;
+        let quarter = side.min(64);
+        for y in (top..top + side).step_by(quarter) {
+            for x in (left..left + side).step_by(quarter) {
+                levels.fill_mask(&mask, (x, y, quarter));
+            }
+        }
+        levels.cuts = Some(mask);
+        levels
+    }
+
+    /// Whether the search at the level `fast_part` of `fast_partition` merges coded
+    /// quadrants into halves.
+    fn merges(&self, fast_part: u8) -> bool {
+        fast_part == 2 || fast_part == 3 && self.cuts.is_some()
+    }
+
+    /// Writes the leaves of `mask` in the square `(x, y, s)`.
+    fn fill_mask(&mut self, mask: &FastSplitMask, (x, y, s): (usize, usize, usize)) {
         let level = 2 * s.ilog2() as u8;
+        if mask.split((x, y, s)).is_none() {
+            let floored = !self.floors.is_empty() && mask.is_flat((x, y, s));
+            return self.fill_square((x, y, s), level, floored);
+        }
+        let (half, log2) = (s / 2, s.ilog2());
+        for (dx, dy) in [(0, 0), (half, 0), (0, half), (half, half)] {
+            let quadrant = (x + dx, y + dy, half);
+            if mask.keeps_half((x, y + dy), (log2, log2 - 1))
+                || mask.keeps_half((x + dx, y), (log2 - 1, log2))
+            {
+                self.fill_square(quadrant, level - 1, false);
+            } else {
+                self.fill_mask(mask, quadrant);
+            }
+        }
+    }
+
+    /// Writes `level` into the 8x8 cells of the square `(x, y, s)`, and into
+    /// their floors when `floored`.
+    fn fill_square(&mut self, (x, y, s): (usize, usize, usize), level: u8, floored: bool) {
         for row in (y - self.origin.1) / 8..(y - self.origin.1 + s) / 8 {
             for col in (x - self.origin.0) / 8..(x - self.origin.0 + s) / 8 {
                 let idx = row * self.stride + col;
@@ -565,9 +626,12 @@ fn search<S: PartitionSearch>(
         return Ok(Some((tree, luma_cost + chroma_cost)));
     }
     let mut candidates = candidates(coder, node, preset, extended)?;
+    if candidates.iter().any(|&(p, _)| coder.admits(node, p)) {
+        candidates.retain(|&(p, _)| coder.admits(node, p));
+    }
     let fast_part = preset.fast_partition.at(coder.context());
     let screen = crate::mode_decision::md_cache::screen_tools_enabled(preset);
-    let merges = levels.is_some() && fast_part == 2 && !screen;
+    let merges = levels.is_some_and(|levels| levels.merges(fast_part)) && !screen;
     if merge.is_some() && candidates.iter().any(|&(p, _)| p == Partition::None) {
         candidates.retain(|&(p, _)| p == Partition::None);
     }
@@ -628,6 +692,7 @@ fn search<S: PartitionSearch>(
     let area = preset.breakout_area.at(coder.context());
     for (index, (partition, children)) in candidates.iter().enumerate() {
         let best_j = best.as_ref().map(|(j, ..)| *j);
+        let slack = best_j.map(|j| coder.slack(j));
         let gate = match extended_shape(*partition) {
             Some((_, false)) => Some((unsplit, preset.ext_three_way_margin)),
             Some((axis, true)) => Some((three_way[axis], preset.ext_four_way_margin)),
@@ -660,8 +725,8 @@ fn search<S: PartitionSearch>(
         let exits = early_exit && unsplit.is_some() && best_split.is_none();
         let bound = match (three_way_shape, exits) {
             (true, _) => None,
-            (false, true) => best_j,
-            (false, false) => lower(best_j, budget),
+            (false, true) => slack,
+            (false, false) => lower(slack, budget),
         };
         let mut ends = false;
         let mut leaf_end = None;
@@ -1064,11 +1129,12 @@ fn quadtree_split<N>(candidates: &Candidates<N>, (w, h): (u32, u32)) -> Option<P
 }
 
 /// Applies `fast_partition` level 2 (a quadtree, then the shapes that merge its
-/// coded quadrants), level 3 (quadtree only) and level 4 (direct single-pass
-/// open-loop quadtree) filtering to `candidates`. At level 2 a square keeps
-/// `HORZ` and `VERT`: the memo replays the quadrants that both reach.
-/// Returns `true` when `candidates` is already finalized without normal window
-/// checks.
+/// coded quadrants), level 3 (a quadtree with one such shape per square) and
+/// level 4 (the tree of the first pass) filtering to `candidates`. At level 2 a
+/// square keeps `HORZ` and `VERT`: the memo replays the quadrants that both
+/// reach. Above it a square reaches its quadrants through the cut of the first
+/// pass, or else through `HORZ`. Returns `true` when `candidates` is already
+/// finalized without normal window checks.
 #[cold]
 #[inline(never)]
 fn filter_fast_candidates<S: PartitionSearch>(
@@ -1103,20 +1169,30 @@ fn filter_fast_candidates<S: PartitionSearch>(
         }
         return Ok(false);
     }
-    let merges = fast_part == 2;
+    let merges = levels.merges(fast_part);
+    let cuts = levels.cuts.as_ref().filter(|_| fast_part > 2);
+    let origin = coder.origin(node);
     if w != h {
-        if let Some(split_kind) = split {
-            candidates.retain(|&(p, _)| p == split_kind || merges && p == Partition::None);
-            if merges {
-                candidates.reverse();
-            }
-            return Ok(true);
+        let Some(split_kind) = split else {
+            return Ok(false);
+        };
+        let whole = !merges && cuts.is_some_and(|cuts| cuts.keeps_half(origin, (w, h)));
+        candidates.retain(|&(p, _)| match p {
+            Partition::None => whole || merges,
+            _ => p == split_kind && !whole,
+        });
+        if merges {
+            candidates.reverse();
         }
-        return Ok(false);
+        return Ok(true);
     }
+    let split = cuts
+        .and_then(|cuts| cuts.split((origin.0, origin.1, 1 << w)))
+        .filter(|&cut| candidates.iter().any(|&(p, _)| p == cut))
+        .or(split);
     let has_none = candidates.iter().any(|&(p, _)| p == Partition::None);
     if has_none || split.is_some() {
-        let vert = merges && split == Some(Partition::Horz);
+        let vert = fast_part == 2 && split == Some(Partition::Horz);
         candidates.retain(|&(p, _)| {
             p == Partition::None || Some(p) == split || vert && p == Partition::Vert
         });
@@ -1124,7 +1200,7 @@ fn filter_fast_candidates<S: PartitionSearch>(
     if fast_part < 4 {
         return Ok(false);
     }
-    let Some((lo, _)) = levels.cell_bounds(coder.origin(node), (w, h)) else {
+    let Some((lo, _)) = levels.cell_bounds(origin, (w, h)) else {
         return Ok(false);
     };
     let level = (w + h) as u8;
@@ -1154,8 +1230,9 @@ fn filter_fast_candidates<S: PartitionSearch>(
 /// `pd_window == u8::MAX`.
 const DEFAULT_FAST_PD_WINDOW: u8 = 2;
 
-/// Effective PD0 level window for `preset` in `context`.
-fn effective_pd_window(preset: &PresetParams, context: PresetContext) -> u8 {
+/// Effective PD0 level window for `preset` in `context`; `u8::MAX` without
+/// guidance.
+pub(crate) fn effective_pd_window(preset: &PresetParams, context: PresetContext) -> u8 {
     let window = preset.pd_window.at(context);
     if window == u8::MAX && preset.fast_partition.at(context) > 0 {
         DEFAULT_FAST_PD_WINDOW
@@ -1302,7 +1379,7 @@ fn first_pass_intra_square(
     if s > 8 && !floored && split < leaf {
         return (sum, sum_sq, split, sad_equiv, false);
     }
-    levels.fill_square((ox + dx, oy + dy, s), floored);
+    levels.fill_square((ox + dx, oy + dy, s), 2 * s.ilog2() as u8, floored);
     (sum, sum_sq, leaf, sad_equiv, s == 8 || floored)
 }
 
@@ -1384,7 +1461,7 @@ fn first_pass_square(
         }
     }
     let leaf = leaf?;
-    levels.fill_square((x, y, s), floored);
+    levels.fill_square((x, y, s), 2 * s.ilog2() as u8, floored);
     Some((leaf, sad, s == 8 || floored))
 }
 

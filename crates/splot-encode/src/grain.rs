@@ -16,6 +16,7 @@
 use crate::headers::{MAX_FILM_GRAIN_POINTS, encode_film_grain_obu};
 use splot_core::headers::film_grain::{FilmGrainModel, FilmGrainScalingPoint};
 use splot_core::headers::sequence::ChromaFormatIdc;
+use splot_core::simd::SimdBackend;
 use splot_core::types::ExtendedLayerId;
 use splot_recon::{PixelFormat, ReconSample};
 
@@ -186,13 +187,14 @@ impl GrainModes {
 #[cold]
 #[inline(never)]
 pub(crate) fn estimate_obu(
+    backend: SimdBackend,
     input: GrainInput<'_>,
     chroma: PixelFormat,
     chroma_idc: ChromaFormatIdc,
     modes: GrainModes,
     xlayer: ExtendedLayerId,
 ) -> Result<Vec<u8>> {
-    let Some(model) = estimate_with_original(input, chroma, modes)? else {
+    let Some(model) = estimate_with_original(backend, input, chroma, modes)? else {
         return Ok(Vec::new());
     };
     encode_film_grain_obu(chroma_idc, &model, xlayer).map_err(coding("film grain"))
@@ -210,7 +212,8 @@ pub(crate) fn estimate(
     chroma: PixelFormat,
     modes: GrainModes,
 ) -> Result<Option<FilmGrainModel>> {
-    estimate_with_original(GrainInput::new(frame, None), chroma, modes)
+    let input = GrainInput::new(frame, None);
+    estimate_with_original(crate::test_simd_backend(), input, chroma, modes)
 }
 
 /// Fits a film grain model from `input`: uses `original - frame` (with `frame`
@@ -219,6 +222,7 @@ pub(crate) fn estimate(
 #[cold]
 #[inline(never)]
 pub(crate) fn estimate_with_original(
+    backend: SimdBackend,
     input: GrainInput<'_>,
     chroma: PixelFormat,
     modes: GrainModes,
@@ -236,13 +240,13 @@ pub(crate) fn estimate_with_original(
         usize::from(chroma.subsampling_y()),
     );
     let from_residual = original.is_some();
+    let count = sizes.len();
+    let shape = (grid, sub);
     let planes = match frame.planes() {
         SourcePlanes::Eight(samples) => {
-            plane_noises(samples, original, sizes.len(), (grid, sub), unit)?
+            plane_noises(backend, samples, original, count, shape, unit)?
         }
-        SourcePlanes::Ten(samples) => {
-            plane_noises(samples, original, sizes.len(), (grid, sub), unit)?
-        }
+        SourcePlanes::Ten(samples) => plane_noises(backend, samples, original, count, shape, unit)?,
     };
     let mut noisy = [false; 3];
     for (noisy, plane) in noisy.iter_mut().zip(&planes) {
@@ -260,7 +264,7 @@ pub(crate) fn estimate_with_original(
         SourcePlanes::Eight(_) => ar::calibrate::<u8>,
         SourcePlanes::Ten(_) => ar::calibrate::<u16>,
     };
-    let gains = calibrate(&mut model, &fit, chroma, bit_depth, from_residual)?;
+    let gains = calibrate(backend, &mut model, &fit, chroma, bit_depth, from_residual)?;
 
     let mut targets: [Vec<(u8, f64)>; 3] = Default::default();
     let mut chroma_blocks: [Vec<(f64, f64, f64)>; 3] = Default::default();
@@ -534,6 +538,7 @@ fn normalize_flat_residuals(
 /// when it is given. `grid` counts the blocks and `sub` is the chroma
 /// subsampling.
 fn plane_noises<T: ReconSample>(
+    backend: SimdBackend,
     planes: [(&[T], usize); 3],
     original: Option<&SourceFrame>,
     count: usize,
@@ -544,7 +549,7 @@ fn plane_noises<T: ReconSample>(
         .map(|frame| frame.planes_of::<T>().ok_or(Error::FrameConfigMismatch))
         .transpose()?;
     let mut noises: Vec<PlaneNoise> = Vec::with_capacity(count);
-    for (plane, (samples, width)) in planes.into_iter().take(count).enumerate() {
+    for (plane, src) in planes.into_iter().take(count).enumerate() {
         let (block, luma) = match noises.first() {
             Some(luma) => (
                 (BLOCK >> sub.0, BLOCK >> sub.1),
@@ -553,7 +558,7 @@ fn plane_noises<T: ReconSample>(
             None => ((BLOCK, BLOCK), None),
         };
         let mode = original.map_or(Detrend::Plane, |src| Detrend::Difference(src[plane].0));
-        noises.push(plane_noise(samples, width, block, grid, unit, luma, mode));
+        noises.push(plane_noise(backend, src, block, grid, unit, luma, mode));
     }
     Ok(noises)
 }
@@ -568,8 +573,8 @@ enum Detrend<'a, T> {
 /// Fit a plane for the decoded samples. The noise is either its fitting
 /// error, the original minus those samples, or a centered calibration signal.
 fn plane_noise<T: ReconSample>(
-    samples: &[T],
-    width: usize,
+    backend: SimdBackend,
+    (samples, width): (&[T], usize),
     block: (usize, usize),
     grid: (usize, usize),
     unit: f64,
@@ -590,7 +595,7 @@ fn plane_noise<T: ReconSample>(
         _ => None,
     };
     let mut denoised = original.map(|_| Vec::with_capacity(cols * rows));
-    crate::kernels::encode_simd!(simd => {
+    crate::kernels::encode_simd!(Some(backend), simd => {
         for top in (0..rows).map(|row| row * h) {
             for left in (0..cols).map(|col| col * w) {
                 let base = top * width + left;
