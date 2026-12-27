@@ -13,8 +13,8 @@ use splot_recon::{BitDepth, PlaneId, dequant_coefficient, max_quantizer_index, q
 
 use super::super::{EncoderKernels, ForwardTransform2d, Quantizer, ScalarKernels, SimdKernels};
 use super::{
-    ApproxCoeffRates, BASE_SYMBOLS, BR_SYMBOLS, CoeffRates, KernelError, LevelContext, RdoqBlock,
-    Walk, base_levels, hide_parity, level_grid, rdoq,
+    ApproxCoeffRates, BASE_SYMBOLS, BR_SYMBOLS, CoeffRates, KernelError, LevelContext,
+    QuantizedSpan, RdoqBlock, Walk, base_levels, hide_parity, level_grid, rdoq,
 };
 
 /// One type of each class: 2D, identity, vertical and horizontal.
@@ -375,14 +375,22 @@ proptest! {
     /// exact reconstruction, and without rates moves only scan index 0.
     #[test]
     fn parity_fixup_keeps_the_rule((b, coeffs, lambda) in case(), exact in any::<bool>()) {
-        let (mut levels, mut dequant, _) = run(&ScalarKernels, &b, &coeffs, lambda);
+        let (mut levels, mut dequant, end) = run(&ScalarKernels, &b, &coeffs, lambda);
         let scan = level_grid(&b).unwrap().scan();
         let before = levels.clone();
         let held = rule_holds(scan, &levels);
         let mut approx = ApproxCoeffRates;
-        let rates = exact.then_some(&mut approx);
+        let count = levels.iter().filter(|&&v| v != 0).count();
+        let rates = exact.then_some((&mut approx, QuantizedSpan::Nonzero(crate::test_simd_backend(), count)));
         let holds = |l: &[i32]| Ok::<_, KernelError>(rule_holds(scan, l));
-        hide_parity(holds, &b, &coeffs, rates, lambda, (&mut levels, &mut dequant)).unwrap();
+        let mut known = before.clone();
+        let mut dq = dequant.clone();
+        let delta = hide_parity(holds, &b, &coeffs, rates, lambda, (&mut levels, &mut dequant)).unwrap();
+        if exact {
+            let rates = Some((&mut approx, QuantizedSpan::End(end)));
+            let moved = hide_parity(holds, &b, &coeffs, rates, lambda, (&mut known, &mut dq)).unwrap();
+            prop_assert_eq!((delta, &levels, &dequant), (moved, &known, &dq));
+        }
         prop_assert!(rule_holds(scan, &levels));
         let changed: Vec<_> = (0..levels.len()).filter(|&i| levels[i] != before[i]).collect();
         prop_assert_eq!(changed.len(), usize::from(!held));
@@ -404,7 +412,7 @@ fn parity_fixup_skips_clipped_ac_and_breaks_dc_ties() {
     let scan = level_grid(&small_block()).unwrap().scan();
     let holds = |l: &[i32]| Ok(rule_holds(scan, l));
     let mut fix = |dq: &mut [i32]| {
-        let rates = Some(&mut ApproxCoeffRates);
+        let rates = Some((&mut ApproxCoeffRates, QuantizedSpan::End(16)));
         let buffers = (&mut levels[..], dq);
         hide_parity(holds, &small_block(), &target, rates, 0, buffers)
     };
