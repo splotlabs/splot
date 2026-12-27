@@ -250,7 +250,10 @@ fn lane_range<S: Simd>(simd: S, low: u16x16<S>, high: u16x16<S>) -> u16 {
     simd.reduce_max_u16x16(high) - simd.reduce_min_u16x16(low)
 }
 
-const ABOVE_OFFSET: u16 = 32512;
+/// Keep the upper and lower differences on opposite sides of the i16 sign
+/// boundary. SSE2 can then clip both with signed min and max. Their combined
+/// offset is -513, so the final signed range is -1024..=-1.
+const ABOVE_OFFSET: u16 = 16384;
 const BELOW_OFFSET: u16 = COMB_OFFSET - ABOVE_OFFSET;
 const COMB_OFFSET: u16 = u16::MAX - 512;
 const COMB_BIAS: i32 = 65536 - COMB_OFFSET as i32;
@@ -271,20 +274,11 @@ fn tap_diffs<S: Simd, const TAP: usize>(
     (above, below): Centers<S>,
 ) -> (u16x16<S>, u16x16<S>) {
     let (dy, dx) = GDF_COORDS[TAP];
-    let row = TAP_REACH;
+    let top = window.row(TAP_REACH - dy as usize);
+    let bottom = window.row(TAP_REACH + dy as usize);
     (
-        above
-            - samples(
-                simd,
-                window.row(row - dy as usize),
-                (TAP_REACH as isize - dx) as usize,
-            ),
-        below
-            - samples(
-                simd,
-                window.row(row + dy as usize),
-                (TAP_REACH as isize + dx) as usize,
-            ),
+        above - samples(simd, top, (TAP_REACH as isize - dx) as usize),
+        below - samples(simd, bottom, (TAP_REACH as isize + dx) as usize),
     )
 }
 
@@ -296,6 +290,12 @@ fn clipped_sum<S: Simd>(
     bounds: &[[u16; 16]; 4],
 ) -> i16x16<S> {
     let bound = |index: usize| u16x16::from_slice(simd, &bounds[index]);
+    if S::u16s::LEN == 8 {
+        let signed = |i| bound(i).bitcast::<i16x16<S>>();
+        let a = above.bitcast::<i16x16<S>>().max(signed(0)).min(signed(1));
+        let b = below.bitcast::<i16x16<S>>().max(signed(2)).min(signed(3));
+        return (a + b).max(-1024).min(-1);
+    }
     let (above, below) = (
         above.max(bound(0)).min(bound(1)),
         below.max(bound(2)).min(bound(3)),
