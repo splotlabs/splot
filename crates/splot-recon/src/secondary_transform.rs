@@ -12,9 +12,7 @@ use core::arch::x86_64::{
     _mm512_min_epi32, _mm512_permutexvar_epi32, _mm512_set1_epi32, _mm512_setzero_si512,
     _mm512_slli_epi32, _mm512_srai_epi32,
 };
-use fearless_simd::{
-    Bytes as _, Simd, SimdBase as _, SimdIntWiden as _, SimdMask as _, i16x16, i32x8, u32x8,
-};
+use fearless_simd::{Bytes as _, Simd, SimdBase as _, SimdIntWiden as _, i16x16, i32x8, u32x8};
 #[cfg(target_arch = "aarch64")]
 use fearless_simd::{SimdCombine as _, i16x8, i32x4};
 
@@ -122,7 +120,7 @@ pub fn secondary_transform_layout(
         )
     };
     Ok(SecondaryTransformLayout {
-        inputs: scan,
+        inputs: &scan[..n],
         corner,
         outputs,
         kernel: &kernel[..n * outputs.len()],
@@ -149,11 +147,19 @@ pub(crate) fn secondary_inverse_transform_prefix_with(
     params: &SecondaryInverseTransform,
 ) -> Result<usize> {
     let (scan, bound) = validated(params, dequant.len(), coded)?;
-    let mut coefs = raster_inputs(&dequant[..coded], scan);
-    Ok(splot_core::with_simd!(backend, simd => {
-        let wide = prepare_inputs(simd, &mut coefs, params.n, None, bound);
-        transform_into(simd, backend, &coefs, wide, params, params.w, dequant, coded)
-    }))
+    let mut coefs = raster_inputs(&dequant[..coded], &scan[..params.n]);
+    splot_core::with_simd!(backend, simd => {
+        let groups = coefs.as_chunks_mut::<8>().0;
+        for chunk in groups.iter_mut().take(params.n.div_ceil(8)) {
+            i32x8::load_array_ref(simd, chunk)
+                .max(i32x8::splat(simd, -bound))
+                .min(i32x8::splat(simd, bound - 1))
+                .store_array(chunk);
+        }
+    });
+    Ok(transform_into_with(
+        backend, &coefs, params, params.w, dequant, coded,
+    ))
 }
 
 /// Quantized inputs of a § 7.15.3 secondary inverse transform.
@@ -187,29 +193,8 @@ pub(crate) fn secondary_inverse_transform_quant_with(
             (params.w.wrapping_mul(params.h), 8, rows.as_mut_slice())
         }
     };
-    let (SecondaryQuant::Raster(values) | SecondaryQuant::Scan(values)) = quant;
-    let (scan, bound) = validated(params, len, values.len())?;
-    let mut coefs = match quant {
-        SecondaryQuant::Raster(values) => raster_inputs(values, scan),
-        SecondaryQuant::Scan(values) => {
-            let mut coefs = [0; IST_8X8_HEIGHT];
-            let dst = coefs[..params.n]
-                .get_mut(..values.len())
-                .ok_or(len_err(0, 0))?;
-            dst.copy_from_slice(values); // splot-copy-ok: scan-ordered inputs go directly into the dequantization lanes.
-            coefs
-        }
-    };
-    let (dc, ac, denom) = quantizers;
-    let denom = denom.max(1);
-    if !denom.is_power_of_two() {
-        return Err(crate::error::param_err("InvalidDequantDenominator"));
-    }
-    let scales = Some((dc, ac, denom.trailing_zeros()));
-    Ok(splot_core::with_simd!(backend, simd => {
-        let wide = prepare_inputs(simd, &mut coefs, params.n, scales, bound);
-        transform_into(simd, backend, &coefs, wide, params, w, dst, 0)
-    }))
+    let coefs = dequantized_inputs_with(backend, quant, quantizers, params, len)?;
+    Ok(transform_into_with(backend, &coefs, params, w, dst, 0))
 }
 
 /// Applies flat dequantization and the secondary inverse transform to a primary-scan prefix.
@@ -239,30 +224,21 @@ fn raster_inputs(values: &[i32], scan: &[u16]) -> [i32; IST_8X8_HEIGHT] {
     coefs
 }
 
-#[inline(always)]
-fn prepare_inputs<S: Simd>(
+#[inline]
+fn dequant_ist_pow2<S: Simd>(
     simd: S,
     coefs: &mut [i32; IST_8X8_HEIGHT],
     n: usize,
-    scales: Option<(u32, u32, u32)>,
+    (dc, ac, shift): (u32, u32, u32),
     bound: i32,
-) -> bool {
-    let mut bits = i32x8::splat(simd, 0);
+) {
     let groups = coefs.as_chunks_mut::<8>().0;
     for (k, chunk) in groups.iter_mut().take(n.div_ceil(8)).enumerate() {
-        let v = i32x8::load_array_ref(simd, chunk);
-        let clipped = if let Some((dc, ac, shift)) = scales {
-            let first = if k == 0 { dc } else { ac };
-            let q2 = u32x8::load_array(simd, [first, ac, ac, ac, ac, ac, ac, ac]);
-            crate::dequant_process::dequant_lanes(simd, v, q2, shift, bound)
-        } else {
-            v.max(i32x8::splat(simd, -bound))
-                .min(i32x8::splat(simd, bound - 1))
-        };
-        bits |= clipped + (1 << 15);
-        clipped.store_array(chunk);
+        let first = if k == 0 { dc } else { ac };
+        let q2 = u32x8::load_array(simd, [first, ac, ac, ac, ac, ac, ac, ac]);
+        let input = i32x8::load_array_ref(simd, chunk);
+        crate::dequant_process::dequant_lanes(simd, input, q2, shift, bound).store_array(chunk);
     }
-    bound > 1 << 15 && !(bits >> 16).simd_eq(0).all_true()
 }
 
 #[inline]
@@ -319,6 +295,37 @@ fn ist_4x4_simd<S: Simd>(
     clipped
 }
 
+fn dequantized_inputs_with(
+    backend: SimdBackend,
+    quant: SecondaryQuant<'_>,
+    (dc_quant, ac_quant, dq_denom): (u32, u32, u32),
+    params: &SecondaryInverseTransform,
+    len: usize,
+) -> Result<[i32; IST_8X8_HEIGHT]> {
+    let (SecondaryQuant::Raster(values) | SecondaryQuant::Scan(values)) = quant;
+    let (scan, bound) = validated(params, len, values.len())?;
+    let mut coefs = match quant {
+        SecondaryQuant::Raster(values) => raster_inputs(values, &scan[..params.n]),
+        SecondaryQuant::Scan(values) => {
+            let mut coefs = [0; IST_8X8_HEIGHT];
+            let dst = coefs[..params.n]
+                .get_mut(..values.len())
+                .ok_or(len_err(0, 0))?;
+            dst.copy_from_slice(values); // splot-copy-ok: scan-ordered inputs go directly into the dequantization lanes.
+            coefs
+        }
+    };
+    let dq_denom = dq_denom.max(1);
+    if !dq_denom.is_power_of_two() {
+        return Err(crate::error::param_err("InvalidDequantDenominator"));
+    }
+    let shift = dq_denom.trailing_zeros();
+    splot_core::with_simd!(backend, simd => {
+        dequant_ist_pow2(simd, &mut coefs, params.n, (dc_quant, ac_quant, shift), bound);
+    });
+    Ok(coefs)
+}
+
 fn validated(
     params: &SecondaryInverseTransform,
     len: usize,
@@ -349,15 +356,12 @@ fn validated(
     if len != w * h || coded > len {
         return Err(len_err(0, 0));
     }
-    Ok((&scan[..n], 1i32 << (u32::from(bit_depth.bits()) + 7)))
+    Ok((scan, 1i32 << (u32::from(bit_depth.bits()) + 7)))
 }
 
-#[inline]
-fn transform_into<S: Simd>(
-    simd: S,
+fn transform_into_with(
     backend: SimdBackend,
     coefs: &[i32; IST_8X8_HEIGHT],
-    wide: bool,
     params: &SecondaryInverseTransform,
     w: usize,
     dequant: &mut [i32],
@@ -383,8 +387,11 @@ fn transform_into<S: Simd>(
     if clear_from < len {
         dequant[clear_from..len].fill(0);
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = backend;
+    let wide = bound > 1 << 15
+        && coefs
+            .iter()
+            .fold(0u32, |bits, &coef| bits | coef.wrapping_add(1 << 15) as u32)
+            > u32::from(u16::MAX);
     let coefs = coefs.get(..n.div_ceil(2) * 2).unwrap_or(&coefs[..]);
     let stx = sec_tx_type - 1;
     if large {
@@ -397,7 +404,9 @@ fn transform_into<S: Simd>(
             crate::avx512_v4::ist_8x8(v4, kernel, coefs, wide, bound, (w, len), dequant);
             return len;
         }
-        ist_8x8_simd(simd, kernel, coefs, wide, bound, (w, len), dequant);
+        splot_core::with_simd!(backend, simd => {
+            ist_8x8_simd(simd, kernel, coefs, wide, bound, (w, len), dequant);
+        });
         return len;
     }
     #[cfg(target_arch = "x86_64")]
@@ -412,7 +421,9 @@ fn transform_into<S: Simd>(
         );
         return len;
     }
-    let clipped = ist_4x4_simd(simd, kernel, stx, coefs, wide, bound);
+    let clipped = splot_core::with_simd!(backend, simd => {
+        ist_4x4_simd(simd, kernel, stx, coefs, wide, bound)
+    });
     let rows = clipped.as_chunks::<4>().0;
     for (y, (dst, &src)) in dequant[..len].chunks_mut(w).zip(rows).enumerate() {
         if let Some(dst) = dst.first_chunk_mut::<4>() {

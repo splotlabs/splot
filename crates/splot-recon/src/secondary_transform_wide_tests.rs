@@ -26,20 +26,6 @@ fn coefs(count: usize, wide: bool, seed: u32) -> [i32; IST_8X8_HEIGHT] {
     })
 }
 
-fn run_ist(
-    be: SimdBackend,
-    c: &mut [i32; IST_8X8_HEIGHT],
-    p: &SecondaryInverseTransform,
-    out: &mut [i32],
-) {
-    let (c, p) = black_box((c, p));
-    let bound = 1i32 << (u32::from(p.bit_depth.bits()) + 7);
-    splot_core::with_simd!(be, simd => {
-        let wide = prepare_inputs(simd, c, p.n, None, bound);
-        transform_into(simd, be, c, wide, p, p.w, out, 0)
-    });
-}
-
 fn narrow_sums<S: Simd>(
     simd: S,
     pairs: &[[i16; 2 * IST_8X8_WIDTH]],
@@ -93,11 +79,11 @@ fn wide_secondary_sums_match_the_8_lane_sums() {
                         transpose,
                         bit_depth,
                     };
-                    let mut c = coefs(n, wide_input, (kernel * seed + sec_tx_type) as u32);
+                    let c = coefs(n, wide_input, (kernel * seed + sec_tx_type) as u32);
                     let mut got = vec![0i32; w * h];
                     let mut exp = vec![0i32; w * h];
                     reference::inverse(&params, &c[..n], &mut exp);
-                    run_ist(be, &mut c, &params, &mut got);
+                    transform_into_with(be, &c, &params, w, &mut got, 0);
                     assert_eq!(got, exp, "{params:?}");
                 }
             };
@@ -203,14 +189,18 @@ fn kernel_timing_wide_ist_full() {
             bd.bits(),
             w * h
         );
-        let (mut generic, mut wide) = (c, c);
+        let args = || black_box((&c, &params));
         row.compare(
             (name, &layout),
             input,
             vec![0i32; w * h],
-            |out| run_ist(row.backend(), &mut generic, &params, out),
+            |out| {
+                let (c, p) = args();
+                transform_into_with(row.backend(), c, p, w, out, 0);
+            },
             be.avx512_v4().is_some().then_some(|out: &mut Vec<i32>| {
-                run_ist(be, &mut wide, &params, out);
+                let (c, p) = args();
+                transform_into_with(be, c, p, w, out, 0);
             }),
             |out, ()| assert_eq!(out, &expected, "{name}"),
         );
