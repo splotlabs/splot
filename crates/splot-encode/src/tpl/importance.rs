@@ -116,6 +116,7 @@ impl SourceResidualCoder<'_> {
 /// `importance` and by [`PresetParams::ssim_aq`], aligned to the coded steps.
 /// Empty when no superblock moves its qindex.
 pub(crate) fn superblock_quant(
+    backend: splot_core::simd::SimdBackend,
     importance: Option<FrameImportance<'_>>,
     (src, qindex): (&SourceFrame, u16),
     grid: (usize, usize, usize),
@@ -129,7 +130,7 @@ pub(crate) fn superblock_quant(
         |importance| importance.superblock_quant(grid),
     );
     if preset.ssim_aq > 0 {
-        let boost = ssim_lambda_log2(src, grid, preset.ssim_aq, Some(qindex));
+        let boost = ssim_lambda_log2(backend, src, grid, preset.ssim_aq, Some(qindex));
         for (sb_quant, lambda_log2) in quant.iter_mut().zip(boost) {
             *sb_quant = quant_of(i32::from(sb_quant.1) + lambda_log2);
         }

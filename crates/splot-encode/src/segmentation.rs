@@ -134,7 +134,7 @@ pub(crate) fn plan_frame(
     if preset.segmentation == 0 {
         return Ok(None);
     }
-    let activity = tpl::ssim_lambda_log2(source, grid, 100, None);
+    let activity = tpl::ssim_lambda_log2(refs.backend, source, grid, 100, None);
     let floor = 1 - qindex as i16;
     if preset.segmentation == 1 {
         let alt_q = tpl::SEGMENT_LAMBDA_LOG2.map(|log2| tpl::quant_of(log2).0.max(floor));
