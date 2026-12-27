@@ -1185,6 +1185,7 @@ impl Encoder {
                         },
                     bit_depth: self.config.bit_depth,
                     is_screen,
+                    end_of_input: ended,
                 }
             })
             .collect();
