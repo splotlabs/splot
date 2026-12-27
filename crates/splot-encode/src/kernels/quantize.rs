@@ -172,6 +172,12 @@ impl Quantizer {
         }
     }
 
+    fn energy_from_zero_below(zero_below: f32, dq_denom: u32) -> f32 {
+        let coefficient = (zero_below * (31.0 / 32.0) - 1.0).max(0.0);
+        let error = coefficient * dq_denom as f32 / 8.0;
+        error * error
+    }
+
     /// The energy below which a residual has no level in any type with the steps
     /// `q2` and above: a transform keeps the energy, so no coefficient can reach
     /// the first level. The integer kernels raise a coefficient by up to 1.8%: a
@@ -179,9 +185,14 @@ impl Quantizer {
     pub(crate) fn empty_energy(q2: u32, dq_denom: u32, rounding_q8: u32) -> f32 {
         let first_level = ((q2 + 4) >> 3) / dq_denom;
         let zero_below = (first_level * (256 - rounding_q8)) as f32 / 256.0;
-        let coefficient = (zero_below * (31.0 / 32.0) - 1.0).max(0.0);
-        let error = coefficient * dq_denom as f32 / 8.0;
-        error * error
+        Self::energy_from_zero_below(zero_below, dq_denom)
+    }
+
+    /// The energy below which no transformed coefficient reaches TCQ's half-step
+    /// threshold (`|c| * 8 * (2 * dq_denom) >= q2`).
+    pub(crate) fn empty_energy_tcq(q2: u32, dq_denom: u32) -> f32 {
+        let zero_below = q2 as f32 / (16.0 * dq_denom as f32);
+        Self::energy_from_zero_below(zero_below, dq_denom)
     }
 
     /// The exact § 7.14.4 reconstruction of `level` at raster coefficient `i`.

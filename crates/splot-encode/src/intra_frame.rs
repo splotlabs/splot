@@ -1428,7 +1428,7 @@ pub(crate) struct SourceResidualCoder<'a> {
     /// The frame is coded lossless (`base_q_idx = 0`, § 5.18.6.1).
     pub(crate) lossless: bool,
     pub(crate) bit_depth: BitDepth,
-    preset: &'a PresetParams,
+    pub(crate) preset: &'a PresetParams,
     pub(crate) lambda: Lambda,
     /// The importance of the blocks of the superblock, in a frame that has it.
     pub(crate) importance: Option<tpl::SuperblockImportance<'a>>,
@@ -1628,6 +1628,16 @@ impl ResidualCoder for SourceResidualCoder<'_> {
             return Ok(known);
         }
         self.start_block(syntax, tx)?;
+        if self.block.as_ref().is_some_and(|b| b.0.empty) {
+            self.rdoq_rate = None;
+            self.fast_zero_cache.set_last_eob(Some(0));
+            return Ok(TransformDecision {
+                tx_type: plan.offered[0],
+                ist: Ist::OFF,
+                cctx: 0,
+                levels: Vec::new(),
+            });
+        }
         let scalar = self.scalar;
         self.scalar |= plan.scalar_types;
         let mut dct_cached = None;
@@ -1642,7 +1652,7 @@ impl ResidualCoder for SourceResidualCoder<'_> {
             let dct_eob = self.fast_zero_cache.take_last_eob();
             if tx_choice::tx_eob_skip_accepts(
                 plan.eob_skip,
-                eob(syntax.samples.backend(), &dct_tx, &decision.levels)?,
+                known_eob(syntax.samples.backend(), &dct_tx, &decision.levels, dct_eob)?,
             ) {
                 #[cfg(test)]
                 tx_choice::record_eob_skip();
@@ -1872,10 +1882,9 @@ impl SourceResidualCoder<'_> {
         self.rates.0.invalidate();
         let (block, _) = &mut **self.block.get_or_insert_default();
         block.kind = None;
+        block.empty = false;
         syntax.samples.block_residual(tx, &mut block.residual)?;
-        if self.fast_zero_cache.is_enabled() {
-            self.find_empty(syntax, tx)?;
-        }
+        self.find_empty(syntax, tx)?;
         Ok(())
     }
 
@@ -1904,14 +1913,14 @@ impl SourceResidualCoder<'_> {
         syntax.set_scalar_trial(self.candidate || self.trial || self.scalar);
         let mut buffers = self.block.take().unwrap_or_default();
         let (block, [secondary, dequant]) = &mut *buffers;
-        let tcq_on = syntax.uses_tcq(tx);
-        if block.empty && !tcq_on {
+        if block.empty {
             self.block = Some(buffers);
             self.rdoq_rate = None;
             self.fast_zero_cache.set_last_eob(Some(0));
             out.clear();
             return Ok((tx.tx_type, tx.ist, 0));
         }
+        let tcq_on = syntax.uses_tcq(tx);
         let res = self.primary(syntax, tx, block).and_then(|primary| {
             let (params, forward, mut coeffs) = primary;
             if let Some(params) = syntax.secondary_transform(tx)? {

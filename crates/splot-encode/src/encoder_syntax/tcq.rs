@@ -55,6 +55,12 @@ pub const fn split_tcq_level(coded: u32, max_level: u32) -> (u32, Option<u32>) {
 }
 
 impl IntraTileSyntax {
+    /// Whether the frame enables trellis-coded quantization (`allow_tcq`).
+    #[must_use]
+    pub const fn tcq_enabled(&self) -> bool {
+        self.tools.tcq
+    }
+
     /// Whether the levels of `tx` are TCQ levels (`useTcq` of § 5.20.7.27):
     /// the frame has `allow_tcq` and `tx` is a luma block of class
     /// `TX_CLASS_2D` without FSC. Such a block dequantizes with `dqDenom`

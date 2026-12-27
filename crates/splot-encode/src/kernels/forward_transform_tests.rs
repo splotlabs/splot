@@ -292,6 +292,42 @@ fn residuals_below_the_empty_energy_have_no_level() {
                 let label = format!("{log2w}x{log2h} {kind:?} {bd:?} {k}");
                 assert_eq!(count(limit), 0, "{label}");
                 assert!(count(1.5 * limit) > 0 || qindex < 255, "{label}");
+
+                let rdoq_q = Quantizer::new(q2, q2, dq_denom, bd, 128).unwrap();
+                let rdoq_limit = f64::from(Quantizer::empty_energy(q2, dq_denom, 128));
+                let tcq_limit = f64::from(Quantizer::empty_energy_tcq(q2, dq_denom));
+                for (tag, energy, tcq) in [("rdoq", rdoq_limit, false), ("tcq", tcq_limit, true)] {
+                    let scale = energy.sqrt() / norm;
+                    let residual: Vec<i32> = basis.iter().map(|b| (b * scale) as i32).collect();
+                    let [mut coeffs, mut levels] = [0; 2].map(|zero| vec![zero; w * h]);
+                    SimdKernels
+                        .forward_transform_2d(
+                            crate::test_simd_backend(),
+                            &tx,
+                            &residual,
+                            &mut coeffs,
+                        )
+                        .unwrap();
+                    if tcq {
+                        assert!(
+                            coeffs
+                                .iter()
+                                .all(|&c| u64::from(c.unsigned_abs()) * 16 * u64::from(dq_denom)
+                                    < u64::from(q2)),
+                            "{label} {tag}"
+                        );
+                    } else {
+                        let nz = SimdKernels
+                            .quantize_levels(
+                                crate::test_simd_backend(),
+                                &rdoq_q,
+                                &coeffs,
+                                &mut levels,
+                            )
+                            .unwrap();
+                        assert_eq!(nz, 0, "{label} {tag}");
+                    }
+                }
             }
         }
     }

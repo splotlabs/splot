@@ -228,15 +228,15 @@ thread_local! {
 
 impl SourceResidualCoder<'_> {
     /// Sets `PrimaryBlock::empty` of the started `tx` by the energy of its
-    /// residual. Screen content (RDOQ), lossless coding and quantizer matrices
-    /// have other rules for a level.
+    /// residual when no transform type can produce a nonzero level under the
+    /// active quantizer (deadzone, RDOQ, or TCQ). Lossless coding and quantizer
+    /// matrices have other rules for a level.
     pub(crate) fn find_empty(
         &mut self,
         syntax: &IntraTileSyntax,
         tx: &TransformBlock,
     ) -> core::result::Result<(), TileWriterError> {
-        if self.fast_zero_cache.is_screen()
-            || self.lossless
+        if self.lossless
             || syntax.quant_matrices().is_some()
             || syntax.user_quant_matrices().is_some()
         {
@@ -246,11 +246,25 @@ impl SourceResidualCoder<'_> {
         let (log2_w, log2_h) = tx_log2(tx.tx_size)?;
         let dc = dc_quantizer(plane, self.qindex, deltas, self.bit_depth);
         let ac = ac_quantizer(plane, self.qindex, deltas, self.bit_depth);
-        let rounding = self
-            .fast_zero_cache
-            .rounding_q8(syntax.leaf_is_inter(), self.qindex);
+        let may_rdoq = self.preset.rdoq
+            && !self.candidate
+            && (!self.fast_zero_cache.is_enabled()
+                || (!self.trial && !syntax.leaf_is_inter() && self.fast_zero_cache.is_screen()));
+        let rounding = if may_rdoq {
+            128
+        } else {
+            self.fast_zero_cache
+                .rounding_q8(syntax.leaf_is_inter(), self.qindex)
+        };
         let dq_denom = Quantizer::dq_denom_without_tcq(log2_w, log2_h);
-        let limit = Quantizer::empty_energy(dc.min(ac), dq_denom, rounding);
+        let q2 = dc.min(ac);
+        let mut limit = Quantizer::empty_energy(q2, dq_denom, rounding);
+        if tx.plane == 0 && syntax.tcq_enabled() && !self.candidate {
+            limit = limit.min(Quantizer::empty_energy_tcq(q2, dq_denom));
+        }
+        if limit <= 0.0 {
+            return Ok(());
+        }
         let (block, _) = &mut **self.block.get_or_insert_default();
         let residual = &block.residual[..1 << (log2_w + log2_h)];
         let [_, energy] = limited_energy(syntax.samples.backend(), residual, f32::INFINITY);
