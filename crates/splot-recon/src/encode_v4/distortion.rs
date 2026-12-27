@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Pure-L1 `x86-64-v4` AVX-512 encoder distortion kernels (`satd`, `residual`, `sad_row`),
+//! Pure-L1 `x86-64-v4` AVX-512 encoder distortion kernels (`satd`, `sad_row`),
 //! all `zmul = 0` so Skylake-SP stays at full AVX2 turbo frequency.
 
 use splot_core::simd::SimdBackend;
@@ -41,52 +41,6 @@ pub fn satd_8x8_block_v4<T: ReconSample>(
     #[cfg(not(target_arch = "x86_64"))]
     let _ = (backend, src, src_stride, pred, pred_stride, width, height);
     None
-}
-
-/// 16-sample ZMM `u16 -> i32` residual (`src - pred`, `zmul = 0`) for strided blocks (`width >= 32`).
-#[inline]
-pub fn residual_u16_v4(
-    backend: Option<SimdBackend>,
-    src: &[u16],
-    src_stride: usize,
-    pred: &[u16],
-    pred_stride: usize,
-    dims: (usize, usize),
-    out: &mut [i32],
-) -> bool {
-    let (width, height) = dims;
-    #[cfg(target_arch = "x86_64")]
-    if width >= 32
-        && width.is_multiple_of(32)
-        && height > 0
-        && src_stride >= width
-        && pred_stride >= width
-        && out.len() >= width * height
-        && let Some(v4) = backend.and_then(SimdBackend::avx512_v4)
-    {
-        return crate::avx512_v4::encode_residual_u16(
-            v4,
-            src,
-            src_stride,
-            pred,
-            pred_stride,
-            width,
-            height,
-            out,
-        );
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = (
-        backend,
-        src,
-        src_stride,
-        pred,
-        pred_stride,
-        width,
-        height,
-        out,
-    );
-    false
 }
 
 /// 16-candidate-per-ZMM SAD (`zmul = 0`) for 4-wide candidate rows (`candidates >= 16`).
@@ -253,66 +207,6 @@ fn satd_8x8_block<T>(
         }
     }
     Some(2 * super::reduce_add_u32x16(acc32))
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-pub(crate) fn residual_u16_v4_impl(
-    src: &[u16],
-    src_stride: usize,
-    pred: &[u16],
-    pred_stride: usize,
-    width: usize,
-    height: usize,
-    out: &mut [i32],
-) -> bool {
-    use core::arch::x86_64::*;
-    if height == 0
-        || width < 16
-        || !width.is_multiple_of(16)
-        || src_stride < width
-        || pred_stride < width
-    {
-        return false;
-    }
-    let (Some(total), Some(req_s), Some(req_p)) = (
-        width.checked_mul(height),
-        (height - 1)
-            .checked_mul(src_stride)
-            .and_then(|v| v.checked_add(width)),
-        (height - 1)
-            .checked_mul(pred_stride)
-            .and_then(|v| v.checked_add(width)),
-    ) else {
-        return false;
-    };
-    let (Some(src), Some(pred), Some(out)) =
-        (src.get(..req_s), pred.get(..req_p), out.get_mut(..total))
-    else {
-        return false;
-    };
-    for y in 0..height {
-        let sbase = y * src_stride;
-        let pbase = y * pred_stride;
-        let obase = y * width;
-        let (Some(sr), Some(pr), Some(or)) = (
-            src.get(sbase..sbase + width),
-            pred.get(pbase..pbase + width),
-            out.get_mut(obase..obase + width),
-        ) else {
-            return false;
-        };
-        let (sc, _) = sr.as_chunks::<16>();
-        let (pc, _) = pr.as_chunks::<16>();
-        let (oc, _) = or.as_chunks_mut::<16>();
-        let groups = sc.len().min(pc.len()).min(oc.len());
-        for i in 0..groups {
-            let va = _mm512_cvtepu16_epi32(crate::avx512_v4::load_u16x16(&sc[i]));
-            let vb = _mm512_cvtepu16_epi32(crate::avx512_v4::load_u16x16(&pc[i]));
-            crate::avx512_v4::store_i32x16(&mut oc[i], _mm512_sub_epi32(va, vb));
-        }
-    }
-    true
 }
 
 #[cfg(target_arch = "x86_64")]

@@ -152,6 +152,13 @@ proptest! {
     }
 }
 
+#[test]
+fn wide_strided_blocks_match_scalar() {
+    for (w, h) in [(32, 8), (32, 32), (64, 16)] {
+        check_block::<u16>((w, h), (w + 5, w + 5), 0x1234_9999);
+    }
+}
+
 /// The costs of two constant blocks.
 fn check_flat_costs<T: ReconSample>(
     kernels: &impl EncoderKernels,
@@ -161,7 +168,11 @@ fn check_flat_costs<T: ReconSample>(
     let dims = BlockDims::new(w, h).unwrap();
     let (area, diff) = ((w * h) as u64, u64::from(a.abs_diff(b)));
     let [src, pred] = [a, b].map(|value| vec![T::try_from_u16(value).unwrap(); w * h]);
-    let (sad, sse, satd, _) = costs(kernels, (&src, w), (&pred, w), dims);
+    let (sad, sse, satd, residual) = costs(kernels, (&src, w), (&pred, w), dims);
+    assert!(
+        residual.iter().all(|&x| x == i32::from(a) - i32::from(b)),
+        "{w}x{h}"
+    );
     let expected = (diff * area, diff * diff * area, diff * area);
     assert_eq!((u64::from(sad), sse, satd), expected, "{w}x{h}");
 }

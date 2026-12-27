@@ -1358,19 +1358,6 @@ pub(super) fn residual_simd<T: ReconSample>(
             residual_kernel(simd, src, pred, dims, out);
         });
     }
-    if let (Some(a), Some(b)) = (T::u16_slice(src.0), T::u16_slice(pred.0))
-        && splot_recon::encode_v4::distortion::residual_u16_v4(
-            backend,
-            a,
-            src.1,
-            b,
-            pred.1,
-            (dims.width(), dims.height()),
-            out,
-        )
-    {
-        return;
-    }
     super::encode_simd!(backend, simd => residual_kernel(simd, src, pred, dims, out));
 }
 
