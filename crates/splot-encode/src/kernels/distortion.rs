@@ -770,16 +770,22 @@ pub(crate) fn luma_contrast<T: ReconSample>(
 
 /// The sum and the maximum of the absolute differences of two rows of one
 /// length.
-pub(crate) fn abs_diff_row<T: ReconSample>(a: &[T], b: &[T]) -> (u32, u16) {
-    super::encode_simd!(simd => {
-        let (mut sum, mut max) = (i32x8::splat(simd, 0), i16x16::splat(simd, 0));
-        row_packs(simd, a, b, #[inline(always)] |a, b| {
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+pub(crate) fn abs_diff_row<S: Simd, T: ReconSample>(simd: S, a: &[T], b: &[T]) -> (u32, u16) {
+    let (mut sum, mut max) = (i32x8::splat(simd, 0), i16x16::splat(simd, 0));
+    row_packs(
+        simd,
+        a,
+        b,
+        #[inline(always)]
+        |a, b| {
             let diff = (a - b).cast_signed().abs();
             sum += diff.pairwise_widening_add();
             max = max.max(diff);
-        });
-        (sum.reduce_sum() as u32, max.reduce_max() as u16)
-    })
+        },
+    );
+    (sum.reduce_sum() as u32, max.reduce_max() as u16)
 }
 
 #[cfg(test)]
