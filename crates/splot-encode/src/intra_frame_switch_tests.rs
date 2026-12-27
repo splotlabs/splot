@@ -695,8 +695,12 @@ fn restricted_switch_disables_bawp_when_refinement_is_on() {
         frames
     };
     let with_refine = run(&[("opfl", "true"), ("refinemv", "true")]);
+    let switch_at = with_refine
+        .iter()
+        .position(|(plan, ..)| plan.switch.is_some())
+        .unwrap();
     assert!(
-        with_refine
+        with_refine[switch_at + 1..]
             .iter()
             .all(|(_, core, ..)| { core.inter_tail.as_ref().is_none_or(|tail| !tail.allow_bawp) })
     );
@@ -706,8 +710,12 @@ fn restricted_switch_disables_bawp_when_refinement_is_on() {
         ("refinemv", "false"),
         ("tip_refinemv", "false"),
     ]);
+    let switch_at = without_refine
+        .iter()
+        .position(|(plan, ..)| plan.switch.is_some())
+        .unwrap();
     assert!(
-        without_refine
+        without_refine[switch_at + 1..]
             .iter()
             .any(|(_, core, ..)| { core.inter_tail.as_ref().is_some_and(|tail| tail.allow_bawp) })
     );

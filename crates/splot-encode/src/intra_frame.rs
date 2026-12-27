@@ -233,10 +233,7 @@ impl IntraFrameCoder {
                 df_sub_pu: preset.df_sub_pu,
                 df_par_bits_extra: preset.deblock_offset_bits.saturating_sub(3),
                 interintra: preset.interintra,
-                bawp: preset.bawp
-                    && !(preset.switch_frames > 0
-                        && preset.switch_type == 2
-                        && (preset.opfl || preset.opfl_refine_choose || preset.refinemv)),
+                bawp: preset.bawp,
                 crop: config.crop,
                 parity_hiding: preset.parity_hiding,
                 long_term_frame_id_bits: preset.long_term_id_bits,
@@ -816,12 +813,11 @@ impl IntraFrameCoder {
         }
         let single = self.params.tools.single_picture;
         tools.0.allow_tcq = self.preset.tcq.at(context) && !single;
+        let post_restricted_switch = state.restricted_switch_open
+            && (self.params.tools.opfl_refine || self.params.tools.refinemv);
         if !plan.is_intra() {
-            let block_intrabc = self.preset.switch_frames > 0
-                && self.preset.switch_type == 2
-                && self.params.tools.refmvbank
-                && (self.params.tools.opfl_refine || self.params.tools.refinemv);
-            tools.0.allow_intrabc = self.preset.intrabc_inter && !block_intrabc;
+            tools.0.allow_intrabc = self.preset.intrabc_inter
+                && !(post_restricted_switch && self.params.tools.refmvbank);
         }
         let ids = (1u32 << self.preset.long_term_id_bits) - 1;
         if plan.frame_type == FrameType::Key && ids > 0 && !single {
@@ -830,7 +826,8 @@ impl IntraFrameCoder {
         tools.0.disable_cdf_update = self.preset.disable_cdf_update;
         tools.0.disable_cross_frame_cdf_init = self.preset.primary_default_cdfs;
         tools.0.choose_primary_ref_frame = self.preset.primary_ref_choose;
-        tools.0.allow_bawp = !self.window.steady_frames.contains(&plan.display_index);
+        tools.0.allow_bawp =
+            !self.window.steady_frames.contains(&plan.display_index) && !post_restricted_switch;
         let user_qm = self.user_qm.as_deref();
         let frame_qm = user_qm::frame_qm_level(user_qm, &self.preset, qindex, self.bit_depth);
         tools.0.qm_level = frame_qm;
