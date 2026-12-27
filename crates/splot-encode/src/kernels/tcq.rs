@@ -22,8 +22,9 @@
 //! at its end.
 
 use fearless_simd::{
-    Bytes as _, Select as _, Simd, SimdBase as _, SimdCombine as _, SimdMask as _, SimdNarrow as _,
-    SimdSplit as _, i64x2, i64x8, mask8x16, mask64x8, u8x16, u32x4, u32x8, u64x2,
+    Bytes as _, Select, Simd, SimdBase as _, SimdCombine as _, SimdInt, SimdIntWiden,
+    SimdMask as _, SimdNarrow as _, SimdSplit as _, i16x16, i32x4, i32x16, i64x2, i64x8, mask8x16,
+    mask64x8, u8x16, u16x16, u32x4, u32x8, u32x16, u64x2,
 };
 
 use crate::encoder_syntax::{
@@ -34,6 +35,7 @@ use crate::rd::{
     Bits,
     coeff_rate::{CdfCoeffRates, LF_CONTEXTS},
 };
+use splot_core::simd::{SimdBackend, lanes_from_fn};
 use splot_recon::{TransformClass, dequant_coefficient, tx_class};
 
 use super::rdoq::{BIT, BR_SYMBOLS, CoeffRates as _, RdoqBlock, base_levels, golomb_bits};
@@ -212,6 +214,151 @@ fn reaches_half_step(block: &RdoqBlock<'_>, pos: usize, coeff: i32) -> bool {
     u64::from(coeff.unsigned_abs()) * 8 * u64::from(block.dq_denom) >= u64::from(q2)
 }
 
+/// Two-dimensional ranks start at zero for DC. Every valid shape contains
+/// whole groups of sixteen coefficients. Rejected lanes become -1 so that
+/// the signed maximum starts at DC and rank loads can be unconditional.
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn last_ac<S: Simd>(
+    simd: S,
+    coeffs: &[i32],
+    ranks: &[u16],
+    threshold: impl Fn(usize) -> u32x16<S>,
+) -> usize {
+    let mut high = i16x16::splat(simd, 0);
+    let groups = coeffs.as_chunks::<16>().0;
+    for (i, (c, r)) in groups.iter().zip(ranks.as_chunks::<16>().0).enumerate() {
+        let abs = i32x16::load_array_ref(simd, c).unsigned_abs();
+        let rank = u16x16::load_array_ref(simd, r).cast_signed();
+        let (lo, hi) = abs.simd_lt(threshold(i)).to_vector().split();
+        high = high.max(lo.saturating_narrow(hi) | rank);
+    }
+    if S::i32s::LEN == 16 && high.simd_eq(0).all_true() {
+        return 0;
+    }
+    high.reduce_max() as usize
+}
+
+/// The last reachable scan position plus one and its prefix distortion at zero.
+/// With a matrix, ceil(floor((w*q+16)/32)/(8*d)) folds to (w*q+256*d-16)/(256*d).
+/// For the fast path, 255 * 2^24 + 256 * 8 fits in u32.
+fn trellis_prefix(
+    backend: SimdBackend,
+    block: &RdoqBlock<'_>,
+    coeffs: &[i32],
+    scan: &[u16],
+) -> (usize, u64) {
+    #[cfg(target_arch = "x86_64")]
+    if coeffs.len() > 32
+        && let Some(v) = backend.avx512_token()
+    {
+        return v.vectorize(
+            #[inline(always)]
+            || prefix(v, block, coeffs, scan),
+        );
+    }
+    super::encode_simd!(Some(backend), simd => prefix(simd, block, coeffs, scan))
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn prefix<S: Simd>(simd: S, block: &RdoqBlock<'_>, coeffs: &[i32], scan: &[u16]) -> (usize, u64) {
+    let ranks = super::rdoq::ranks_2d(1 << block.log2_width, 1 << block.log2_height);
+    let n = coeffs.len();
+    let reached = |i: usize| reaches_half_step(block, i, coeffs[i]);
+    let end = if reached(n - 1) {
+        n
+    } else if block.qm.is_some() && reached(usize::from(scan[n - 2])) {
+        n - 1
+    } else {
+        let denom = block.dq_denom;
+        let threshold = |pos| {
+            let step = block.q2(pos);
+            if denom == 0 {
+                u32::from(step != 0).wrapping_neg()
+            } else {
+                step.div_ceil(denom.saturating_mul(8))
+            }
+        };
+        let last = if let Some(matrix) = block.qm {
+            if matrix.len() >= n && block.ac_q2 <= 1 << 24 && denom.is_power_of_two() && denom <= 8
+            {
+                let weights = matrix.as_chunks::<16>().0;
+                let shift = 8 + denom.trailing_zeros();
+                last_ac(simd, coeffs, ranks, |k| {
+                    let w = u32x16::load_array(simd, weights[k].map(u32::from));
+                    (w * block.ac_q2 + (256 * denom - 16)) >> shift
+                })
+            } else {
+                last_ac(simd, coeffs, ranks, |k| {
+                    u32x16::load_array(simd, lanes_from_fn(|j| threshold(k * 16 + j)))
+                })
+            }
+        } else {
+            let ac = u32x16::splat(simd, threshold(1));
+            last_ac(simd, coeffs, ranks, |_| ac)
+        };
+        if last == 0 {
+            usize::from(reached(0))
+        } else {
+            last + 1
+        }
+    };
+    if end == 0 {
+        return (0, 0);
+    }
+    if end == 1 {
+        return (1, u64::from(coeffs[0].unsigned_abs().min(MAX_COEFF)).pow(2));
+    }
+    if end <= 4 {
+        let c = i32x4::load_array(simd, lanes_from_fn(|i| coeffs[usize::from(scan[i])]));
+        let active = u32x4::load_array(simd, [0, 1, 2, 3]).simd_lt(end as u32);
+        let v = active.select(c.unsigned_abs().min(MAX_COEFF), u32x4::splat(simd, 0));
+        let (lo, hi) = v.widening_mul(v);
+        return (end, (lo + hi).reduce_sum());
+    }
+    let dist = if S::i32s::LEN == 16 {
+        prefix_dist::<_, u32x16<S>, 16>(simd, coeffs, ranks, end)
+    } else {
+        prefix_dist::<_, u32x8<S>, 8>(simd, coeffs, ranks, end)
+    };
+    (end, dist)
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn prefix_dist<S: Simd, V, const N: usize>(
+    simd: S,
+    coeffs: &[i32],
+    ranks: &[u16],
+    end: usize,
+) -> u64
+where
+    V: SimdIntWiden<
+            S,
+            Element = u32,
+            Array = [u32; N],
+            Mask: Select<V>,
+            Signed: SimdInt<S, Element = i32, Array = [i32; N], Unsigned = V>,
+            Widened: SimdInt<S, Element = u64>,
+        >,
+{
+    let mut sums = [V::Widened::splat(simd, 0); 2];
+    let groups = coeffs.as_chunks::<N>().0;
+    for (c, r) in groups.iter().zip(ranks.as_chunks::<N>().0) {
+        let abs = V::Signed::load_array_ref(simd, c).unsigned_abs();
+        let rank = V::load_array(simd, r.map(u32::from));
+        let v = rank
+            .simd_lt(end as u32)
+            .select(abs, V::splat(simd, 0))
+            .min(MAX_COEFF);
+        let (lo, hi) = v.widening_mul(v);
+        sums[0] += lo;
+        sums[1] += hi;
+    }
+    (sums[0] + sums[1]).reduce_sum()
+}
+
 /// The two levels around `coeff` at `pos` of each quantizer. A level `q` of
 /// quantizer `z` reconstructs reconstruction index `2q - z` (§ 5.20.7.27).
 pub(crate) fn candidates(block: &RdoqBlock<'_>, pos: usize, coeff: i32) -> Candidates {
@@ -242,7 +389,6 @@ struct AcStep {
     shift: u32,
     bound: i32,
     recip: u128,
-    thresh: u32,
 }
 
 impl AcStep {
@@ -260,7 +406,6 @@ impl AcStep {
             shift: 3 + denom.trailing_zeros(),
             bound: 1i32 << (7 + u32::from(block.bit_depth.bits())),
             recip: ((1u128 << 64) + u128::from(q2) - 1) / u128::from(q2),
-            thresh: q2.div_ceil(8 * denom),
         })
     }
 
@@ -300,7 +445,7 @@ pub(crate) struct TcqScratch {
 /// `4..=32` or a block of another class or plane, and
 /// [`KernelError::BufferLength`] for a buffer that does not hold the block.
 pub(crate) fn tcq(
-    backend: splot_core::simd::SimdBackend,
+    backend: SimdBackend,
     block: &RdoqBlock<'_>,
     coeffs: &[i32],
     (rates, scratch): (&mut CdfCoeffRates<'_>, &mut TcqScratch),
@@ -329,31 +474,13 @@ pub(crate) fn tcq(
         }
     }
     levels.fill(0);
-    let ac = AcStep::for_block(block);
-    let end = if let Some(ac) = &ac {
-        let dc_thresh = block.dc_q2.div_ceil(8 * block.dq_denom);
-        scan.iter()
-            .rposition(|&pos| {
-                let thresh = if pos == 0 { dc_thresh } else { ac.thresh };
-                coeffs[usize::from(pos)].unsigned_abs() >= thresh
-            })
-            .map_or(0, |last| last + 1)
-    } else {
-        scan.iter()
-            .rposition(|&pos| reaches_half_step(block, usize::from(pos), coeffs[usize::from(pos)]))
-            .map_or(0, |last| last + 1)
-    };
+    let (end, zero_dist) = trellis_prefix(backend, block, coeffs, scan);
     if end == 0 {
         return Ok((0, None));
     }
     let lambda = lambda_q8.min(MAX_LAMBDA) as u32;
     let scan = &scan[..end];
     let weigh = |rate: u32| i64::from(lambda) * i64::from(rate);
-    let zero_dist: u64 = scan
-        .iter()
-        .map(|&pos| coeffs[usize::from(pos)].unsigned_abs().min(MAX_COEFF))
-        .map(|abs| u64::from(abs).pow(2))
-        .sum();
     let zero_rate = rates.eob(block, 0);
     let zero = (0, Some(Bits(u64::from(zero_rate))));
     let zero_cost = weigh(zero_rate);
@@ -379,6 +506,7 @@ pub(crate) fn tcq(
     if steps.len() < end {
         steps.resize(end, StepRow::default());
     }
+    let ac = AcStep::for_block(block);
     let final_cost = super::encode_simd!(Some(backend), simd => {
         trellis(simd, block, ac.as_ref(), (coeffs, scan), (rates, steps), (lambda, dc_sign))
     });
