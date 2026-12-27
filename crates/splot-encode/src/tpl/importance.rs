@@ -13,6 +13,14 @@ use crate::frame::SourceFrame;
 use crate::intra_frame::SourceResidualCoder;
 use crate::preset::PresetParams;
 use crate::rd::Lambda;
+use crate::xpsnr::Activity;
+
+/// `(x, y, width, height)` in luma samples.
+type Rectangle = (usize, usize, usize, usize);
+
+/// The largest lambda move in Q8 octaves of a superblock to coarser steps for
+/// its source: VMAF loses with more on busy texture.
+const MAX_SOURCE_LOG2: i32 = 64;
 
 /// The [`BlockLog`]s of a frame.
 #[derive(Debug, Clone, Copy)]
@@ -22,12 +30,15 @@ pub(crate) struct FrameImportance<'a> {
     pub(crate) grid: (usize, usize, usize),
     /// The `tpl_delta_q` strength in percent.
     pub(crate) strength: u8,
+    /// How visible an error is in each block of the source, and the `xpsnr_aq`
+    /// strength in percent.
+    pub(crate) source: Option<(&'a Activity, i32)>,
 }
 
 impl FrameImportance<'_> {
     /// The weighted sum of the logs of the blocks in the `(x, y, width,
     /// height)` luma rectangle and their weight.
-    fn sum(&self, (x, y, w, h): (usize, usize, usize, usize)) -> (i64, i64) {
+    fn sum(&self, (x, y, w, h): Rectangle) -> (i64, i64) {
         let (cols, rows, side) = self.grid;
         (y / side..(y + h).div_ceil(side).min(rows))
             .flat_map(|r| (x / side..(x + w).div_ceil(side).min(cols)).map(move |c| r * cols + c))
@@ -48,6 +59,16 @@ impl FrameImportance<'_> {
             mean(sum) - mean(outer)
         };
         (-above * i32::from(self.strength) / 100).clamp(-MAX_LOG2, MAX_LOG2)
+    }
+
+    /// The lambda move in Q8 octaves of the `inner` luma rectangle inside the
+    /// `outer` one with the source: an error that is more visible takes a
+    /// smaller lambda.
+    fn source_log2(&self, inner: Rectangle, outer: Rectangle) -> i32 {
+        self.source.map_or(0, |(source, strength)| {
+            let above = source.log2(inner).zip(source.log2(outer));
+            above.map_or(0, |(inner, outer)| (outer - inner) * strength / 100)
+        })
     }
 
     /// The `(qindex offset, lambda log2 Q8)` of each superblock of a
@@ -74,25 +95,32 @@ impl FrameImportance<'_> {
 pub(crate) struct SuperblockImportance<'a> {
     frame: FrameImportance<'a>,
     sum: (i64, i64),
+    superblock: Rectangle,
     lambda: Lambda,
 }
 
 impl<'a> SuperblockImportance<'a> {
     pub(crate) const fn new(frame: FrameImportance<'a>, lambda: Lambda) -> Self {
-        let sum = (0, 0);
-        Self { frame, sum, lambda }
+        Self {
+            frame,
+            sum: (0, 0),
+            superblock: (0, 0, 0, 0),
+            lambda,
+        }
     }
 
     /// Moves to the `superblock` luma rectangle, which codes at `lambda`.
-    pub(crate) fn start(&mut self, superblock: (usize, usize, usize, usize), lambda: Lambda) {
+    pub(crate) fn start(&mut self, superblock: Rectangle, lambda: Lambda) {
         (self.sum, self.lambda) = (self.frame.sum(superblock), lambda);
+        self.superblock = superblock;
     }
 
     /// The lambda of the leaf at the luma rectangle `leaf`: it moves with its
     /// blocks around the superblock as the superblock does around the frame.
-    pub(crate) fn leaf_lambda(&self, leaf: (usize, usize, usize, usize)) -> Lambda {
-        let sum = self.frame.sum(leaf);
-        self.lambda.scaled(self.frame.lambda_log2(sum, self.sum))
+    pub(crate) fn leaf_lambda(&self, leaf: Rectangle) -> Lambda {
+        let importance = self.frame.lambda_log2(self.frame.sum(leaf), self.sum);
+        let source = self.frame.source_log2(leaf, self.superblock);
+        self.lambda.scaled(importance + source)
     }
 }
 
@@ -113,7 +141,9 @@ impl SourceResidualCoder<'_> {
 
 /// The `(qindex offset, lambda log2 Q8)` of each superblock of `src`, a frame at
 /// `qindex`, on the `grid` of [`FrameImportance::superblock_quant`]: the moves by
-/// `importance` and by [`PresetParams::ssim_aq`], aligned to the coded steps.
+/// `importance` and by the activity of `src`, aligned to the coded steps. The
+/// activity moves are those of [`PresetParams::xpsnr_aq`], which segments take
+/// over in a frame that has them, or else of [`PresetParams::ssim_aq`].
 /// Empty when no superblock moves its qindex.
 pub(crate) fn superblock_quant(
     backend: splot_core::simd::SimdBackend,
@@ -129,11 +159,19 @@ pub(crate) fn superblock_quant(
         || vec![(0, 0); grid.0 * grid.1],
         |importance| importance.superblock_quant(grid),
     );
-    if preset.ssim_aq > 0 {
-        let boost = ssim_lambda_log2(backend, src, grid, preset.ssim_aq, Some(qindex));
-        for (sb_quant, lambda_log2) in quant.iter_mut().zip(boost) {
-            *sb_quant = quant_of(i32::from(sb_quant.1) + lambda_log2);
-        }
+    let source = importance.and_then(|frame| frame.source);
+    let moves = if let Some((source, strength)) = source.filter(|_| preset.segmentation == 0) {
+        let moves = source.superblock_moves(grid).into_iter();
+        moves
+            .map(|log2| (log2 * strength / 100).min(MAX_SOURCE_LOG2))
+            .collect()
+    } else if preset.xpsnr_aq == 0 && preset.ssim_aq > 0 {
+        ssim_lambda_log2(backend, src, grid, preset.ssim_aq, Some(qindex))
+    } else {
+        Vec::new()
+    };
+    for (sb_quant, lambda_log2) in quant.iter_mut().zip(moves) {
+        *sb_quant = quant_of(i32::from(sb_quant.1) + lambda_log2);
     }
     if snap_delta_q_grid(&mut quant, preset.delta_q_res) {
         quant
@@ -165,6 +203,7 @@ mod tests {
                 logs: &logs,
                 grid,
                 strength,
+                source: None,
             };
             frame.superblock_quant((2, 1, 32))
         };
@@ -182,6 +221,7 @@ mod tests {
             logs: &[],
             grid: (0, 0, 16),
             strength: 100,
+            source: None,
         };
         assert_eq!(empty.superblock_quant((1, 1, 64)), [(0, 0)]);
     }
@@ -198,6 +238,7 @@ mod tests {
                 logs: &logs,
                 grid: (2, 2, 16),
                 strength,
+                source: None,
             };
             let mut superblock = SuperblockImportance::new(frame, lambda);
             superblock.start((0, 0, 32, 32), lambda);

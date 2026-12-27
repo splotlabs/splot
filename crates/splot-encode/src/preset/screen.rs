@@ -166,6 +166,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
                 PRESETS[i].bitrate_mini_gop_size
             },
             ssim_aq: 0,
+            xpsnr_aq: 0,
             mds0_budgets: Levels::all(match i {
                 0..=5 => [255; 3],
                 6 => [4, 2, 2],

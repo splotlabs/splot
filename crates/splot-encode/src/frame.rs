@@ -380,8 +380,10 @@ impl SourceFrame {
     }
 
     /// The frame with `planes`, which have the sizes `sizes` and the bit depth
-    /// and sample range of this frame.
+    /// and sample range of this frame. It keeps the activity of a frame of the
+    /// same size.
     pub(crate) fn with_planes(&self, sizes: &[PlaneSize], planes: PlaneStorage) -> Self {
+        let same_size = sizes == self.plane_sizes();
         let (sizes, plane_count) = pack_plane_sizes(sizes);
         Self {
             pts: self.pts,
@@ -390,7 +392,7 @@ impl SourceFrame {
             sizes,
             plane_count,
             planes,
-            activity: None,
+            activity: self.activity.clone().filter(|_| same_size),
         }
     }
 }

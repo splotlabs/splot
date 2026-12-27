@@ -121,6 +121,7 @@ impl BlockImportance {
             logs: self.frames.get(&display_index)?,
             grid: self.grid,
             strength: self.strength,
+            source: None,
         })
     }
 }

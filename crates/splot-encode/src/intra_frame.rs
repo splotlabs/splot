@@ -728,13 +728,34 @@ impl IntraFrameCoder {
         })
     }
 
-    /// The importance of the blocks of `plan`, unless `src` has another size
-    /// than the lookahead frames.
-    fn importance(&self, plan: &GopFrame, src: &SourceFrame) -> Option<tpl::FrameImportance<'_>> {
+    /// The importance of the blocks of `plan`: of the lookahead, unless `src` has
+    /// another size than its frames, and of `src`. Only key and base frames have
+    /// it, because later frames keep their quality.
+    fn importance<'a>(
+        &'a self,
+        plan: &GopFrame,
+        src: &'a SourceFrame,
+    ) -> Option<tpl::FrameImportance<'a>> {
         let max_size = (self.params.width, self.params.height);
-        crate::resize::frame_size_override(src, max_size)
+        let importance = crate::resize::frame_size_override(src, max_size)
             .is_none()
-            .then(|| self.window.importance.frame(plan.display_index))?
+            .then(|| self.window.importance.frame(plan.display_index))
+            .flatten();
+        let xpsnr_aq = self.preset.xpsnr_aq;
+        let source = src.activity.as_ref();
+        let source = source.filter(|_| xpsnr_aq > 0 && plan.layer == 0);
+        let source = source.map(|source| (source, i32::from(xpsnr_aq)));
+        let without_lookahead = source.map(|_| tpl::FrameImportance {
+            logs: &[],
+            grid: (0, 0, 1),
+            strength: 0,
+            source,
+        });
+        let importance = importance.or(without_lookahead)?;
+        Some(tpl::FrameImportance {
+            source,
+            ..importance
+        })
     }
 
     /// The `(qindex offset, lambda log2 Q8)` of each superblock of `plan`

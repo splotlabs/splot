@@ -249,6 +249,58 @@ fn files_compare_like_their_frames() {
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
+/// The integer weights of the encoder follow those of the metric in a still
+/// video, where the two use the same activity. The moves of the superblocks are
+/// the mean `log2` of the weights less that of each superblock. A frame without
+/// a past has no moves.
+#[test]
+fn superblock_moves_follow_the_weights_of_the_metric() {
+    for case in &CASES {
+        let [source, _] = case.planes(0);
+        let source = SourceFrame::new(&case.config(), 0, source).unwrap();
+        let activity = |past| Activity::new(crate::simd_backend(), &source, past, (30, 1)).unwrap();
+        let (first, activity) = (activity([None; 2]), activity([Some(&source); 2]));
+        let (block, weights) = activity.weights(case.bit_depth);
+        let (columns, rows) = (case.size.0 as usize, case.size.1 as usize);
+        let (columns, rows) = (columns.div_ceil(block), rows.div_ceil(block));
+        let grid = (columns, rows, block);
+        assert!(first.superblock_moves(grid).iter().all(|&m| m == 0));
+        let moves = activity.superblock_moves(grid);
+        if activity.sums.is_empty() {
+            assert_eq!(moves, [0]);
+            continue;
+        }
+        let logs: Vec<_> = weights.iter().map(|w| 256.0 * w.log2()).collect();
+        let mean = logs.iter().sum::<f64>() / logs.len() as f64;
+        for (at, (&found, log)) in moves.iter().zip(&logs).enumerate() {
+            let expected = mean - log;
+            assert!(
+                (f64::from(found) - expected).abs() < 4.0,
+                "{:?} block {at}: {found} is not {expected}",
+                case.size
+            );
+        }
+        assert!(moves.iter().any(|&m| m < -32) && moves.iter().any(|&m| m > 32));
+        let outside = (columns * block, 0, block, block);
+        assert_eq!(activity.log2(outside), None);
+    }
+}
+
+/// The activity stays with a frame of the same size, and not with another size.
+#[test]
+fn a_changed_frame_of_the_same_size_keeps_the_activity() {
+    let case = &CASES[0];
+    let config = case.config();
+    let [source, _] = case.planes(0);
+    let mut frame = SourceFrame::new(&config, 0, source).unwrap();
+    let activity = Activity::new(crate::simd_backend(), &frame, [None, None], (30, 1));
+    frame.activity = Some(activity.unwrap());
+    let sizes = frame.plane_sizes();
+    let planes = || crate::frame::PlaneStorage::Eight(Default::default());
+    assert_eq!(frame.with_planes(sizes, planes()).activity, frame.activity);
+    assert_eq!(frame.with_planes(&sizes[1..], planes()).activity, None);
+}
+
 /// An exact frame is infinite, and a video with a coded frame that is not exact
 /// stays finite. A missing plane is NaN, and so is a video without frames.
 #[test]
