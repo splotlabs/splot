@@ -91,6 +91,21 @@ pub struct GdfTileScratch {
     run_params: Option<(RunParamsKey, RunParams)>,
 }
 
+enum GdfOut<'a> {
+    U8(&'a mut [u8]),
+    U16(&'a mut [u16]),
+}
+
+impl<'a> GdfOut<'a> {
+    fn of<T: ReconSample>(s: &'a mut [T]) -> Option<Self> {
+        if T::MAX_VALUE <= 255 {
+            T::u8_slice_mut(s).map(Self::U8)
+        } else {
+            T::u16_slice_mut(s).map(Self::U16)
+        }
+    }
+}
+
 enum GdfRowSource<'a, T> {
     RepeatPrev,
     InRun(usize),
@@ -114,12 +129,15 @@ pub fn gdf_filter_run_with<'a, T: ReconSample>(
 ) -> bool {
     run_tile_rows(
         backend,
-        bounds,
-        run,
+        (bounds, run),
         separate_cdef,
-        (output, None),
+        output,
         scratch,
         external_row,
+        |src, cfg, out, cs| {
+            let mut dst = GdfOut::of(out)?;
+            filter_tile(backend, src, cfg, &mut dst, cs)
+        },
     )
 }
 
@@ -142,25 +160,28 @@ impl GdfTileScratch {
         };
         run_tile_rows(
             backend,
-            bounds,
-            &raw,
+            (bounds, &raw),
             Some(cdef),
-            (&mut [], Some(errors)),
+            &mut [],
             self,
             external_row,
+            |src, cfg, _, cs| filter_tile(backend, src, cfg, errors, cs),
         )
     }
 }
 
-fn run_tile_rows<'a, T: ReconSample>(
+fn run_tile_rows<'a, T: ReconSample, F>(
     backend: SimdBackend,
-    bounds: &LoopRestorationPlaneBounds,
-    run: &GdfRunConfig,
+    (bounds, run): (&LoopRestorationPlaneBounds, &GdfRunConfig),
     separate_cdef: Option<(&'a [T], usize)>,
-    (output, mut signed): (&mut [T], Option<&mut [i16]>),
+    output: &mut [T],
     scratch: &mut GdfTileScratch,
     external_row: impl Fn(LoopRestorationSource, usize) -> Option<&'a [T]>,
-) -> bool {
+    mut filter: F,
+) -> bool
+where
+    F: FnMut(&[u16], (&GdfRunConfig, &RunParams), &mut [T], &mut ClassScratch) -> Option<()>,
+{
     (|| -> Option<()> {
         const SIMD_ALIGN: usize = 32;
         const ALIGN_PADDING: usize = SIMD_ALIGN / size_of::<u16>() - 1;
@@ -258,11 +279,7 @@ fn run_tile_rows<'a, T: ReconSample>(
                 ..*run
             };
             let samples = source.get(buffer(index))?;
-            let config = (&tile, params);
-            match signed.as_deref_mut() {
-                Some(errors) => filter_tile(backend, samples, config, errors, cs)?,
-                None => filter_run(backend, samples, config, output, cs)?,
-            }
+            filter(samples, (&tile, params), output, cs)?;
         }
         Some(())
     })()
@@ -967,21 +984,6 @@ impl RunParams {
     }
 }
 
-#[inline]
-fn filter_run<T: ReconSample>(
-    backend: SimdBackend,
-    source: &[u16],
-    run: (&GdfRunConfig, &RunParams),
-    output: &mut [T],
-    scratch: &mut ClassScratch,
-) -> Option<()> {
-    if T::MAX_VALUE <= 255 {
-        filter_tile(backend, source, run, T::u8_slice_mut(output)?, scratch)
-    } else {
-        filter_tile(backend, source, run, T::u16_slice_mut(output)?, scratch)
-    }
-}
-
 #[inline(never)]
 fn filter_tile<O: RunOutput + ?Sized>(
     backend: SimdBackend,
@@ -1034,6 +1036,7 @@ fn filter_run_with<S: Simd, P: RowPairs<S>, O: RunOutput + ?Sized>(
         out.0 = pair_gradients(simd, rows, i).map(SimdBase::to_array);
     }
     let chunk_classes = scratch.classes.get_mut(..run.div_ceil(16))?;
+    let full = run / 16 * 16;
     for (row_pair, rows) in source.array_windows::<WINDOW_ROWS>().step_by(2).enumerate() {
         classify_tiled_gradient_row(
             simd,
@@ -1057,8 +1060,10 @@ fn filter_run_with<S: Simd, P: RowPairs<S>, O: RunOutput + ?Sized>(
                 (block, &params.sym),
             );
         }
-        let start = (2 * row_pair * block.base_stride).checked_add(block.x)?;
-        output.store_pair(simd, start, block, [top_errors, bottom_errors])?;
+        // The entire stride product and horizontal extent were checked before tiling.
+        let start = 2 * row_pair * block.base_stride + block.x;
+        let errs = [&top_errors[..error_row], &bottom_errors[..error_row]];
+        output.store_pair(simd, start, (run, full), errs, block)?;
     }
     Some(())
 }
@@ -1068,39 +1073,27 @@ trait RunOutput {
         &mut self,
         simd: S,
         start: usize,
-        block: &GdfRunConfig,
+        size: (usize, usize),
         errors: [&[i8]; 2],
+        block: &GdfRunConfig,
     ) -> Option<()>;
 }
 
-impl<O: IntraLaneSample> RunOutput for [O] {
+impl RunOutput for GdfOut<'_> {
     #[inline(always)]
     fn store_pair<S: Simd>(
         &mut self,
         simd: S,
         start: usize,
-        block: &GdfRunConfig,
+        size: (usize, usize),
         errors: [&[i8]; 2],
+        block: &GdfRunConfig,
     ) -> Option<()> {
-        let run = block.width;
-        let full = run / 16 * 16;
-        let [top, bottom] = errors;
-        let errs = [&top[..run], &bottom[..run]];
-        let mut rows = output_pair(self, start, block)?;
-        for (row, err) in rows.iter_mut().zip(errs) {
-            add_residuals(simd, err, row, block);
+        let errs = errors.map(|row| &row[..size.0]);
+        match self {
+            Self::U8(o) => apply_pair(simd, o, start, size, errs, block),
+            Self::U16(o) => apply_pair(simd, o, start, size, errs, block),
         }
-        if full < run {
-            let max = i32::from(O::MAX_VALUE).clamp(0, block.max_sample) as u16;
-            let ends = rows.map(|row| &mut row[full..]);
-            let errors = errs.map(|err| &err[full..]);
-            match run - full {
-                2 => add_ends::<S, O, 2>(simd, ends, errors, max)?,
-                4 | 6 => add_ends::<S, O, 4>(simd, ends, errors, max)?,
-                _ => add_ends::<S, O, 8>(simd, ends, errors, max)?,
-            }
-        }
-        Some(())
     }
 }
 
@@ -1110,8 +1103,9 @@ impl RunOutput for [i16] {
         &mut self,
         simd: S,
         start: usize,
-        block: &GdfRunConfig,
+        _: (usize, usize),
         errors: [&[i8]; 2],
+        block: &GdfRunConfig,
     ) -> Option<()> {
         let rows = output_pair(self, start, block)?;
         for (out, err) in rows.into_iter().zip(errors) {
@@ -1169,6 +1163,34 @@ fn output_pair<'a, T>(
         .get_mut(start..)?
         .split_at_mut_checked(block.base_stride)?;
     Some([top.get_mut(..block.width)?, bot.get_mut(..block.width)?])
+}
+
+#[inline]
+fn apply_pair<S: Simd, O: IntraLaneSample>(
+    simd: S,
+    out: &mut [O],
+    start: usize,
+    (run, full): (usize, usize),
+    errs: [&[i8]; 2],
+    block: &GdfRunConfig,
+) -> Option<()> {
+    splot_core::in_scope!(simd, {
+        let mut rows = output_pair(out, start, block)?;
+        for (row, err) in rows.iter_mut().zip(errs) {
+            add_residuals(simd, err, row, block);
+        }
+        if full < run {
+            let max = i32::from(O::MAX_VALUE).clamp(0, block.max_sample) as u16;
+            let ends = rows.map(|row| &mut row[full..]);
+            let errors = errs.map(|err| &err[full..]);
+            match run - full {
+                2 => add_ends::<S, O, 2>(simd, ends, errors, max)?,
+                4 | 6 => add_ends::<S, O, 4>(simd, ends, errors, max)?,
+                _ => add_ends::<S, O, 8>(simd, ends, errors, max)?,
+            }
+        }
+        Some(())
+    })
 }
 
 #[cfg(test)]
