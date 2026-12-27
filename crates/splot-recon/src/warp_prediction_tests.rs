@@ -71,6 +71,10 @@ fn sections_match_oracle() {
             1024,
             (1 << 16) - 1280,
         ],
+        [20_480, 12_288, 67_072, 0, -512, 65_536],
+        [-12_288, 20_480, 65_024, 0, 1536, 65_536],
+        [0, 0, 66_560, 0, -1024, 65_536],
+        [65_535, 65_535, 64_512, 0, 960, 65_536],
     ];
     for bd in [BitDepth::Eight, BitDepth::Ten] {
         let max = bd.max_sample();
@@ -267,4 +271,87 @@ fn ext_warp_and_validation_match_oracle() {
     let (output, stride) = (&mut cl[..16], usize::MAX);
     let mut planes = [(&part, ExtWarpOutput::Clipped { output, stride })];
     assert!(ext_blk(be, &mut planes, &pp, [4, 4], bnd).is_err());
+}
+
+#[test]
+#[ignore = "isolated kernel timing"]
+fn kernel_timing_fixed_word_warp() {
+    use crate::kernel_timing::{Fixture, KernelSource, checked_case, fingerprint};
+    use std::hint::black_box;
+
+    let (policy, resolved) = crate::kernel_backend::policy_and_backend();
+    let backend = resolved.without_avx512();
+    #[cfg(target_arch = "x86_64")]
+    let backend = if resolved.avx512_token().is_some() {
+        resolved
+    } else {
+        backend
+    };
+    let isa = backend.kind().as_str();
+    let source = fill_plane(40 * 36, 1023, 3, &mut 0xa2e1_530d);
+    let hash = fingerprint(source.iter().flat_map(|x| x.to_le_bytes()));
+    let plane = plane_from(40, 36, source);
+    let reference = plane.as_plane_ref();
+    for (name, model, shear) in [
+        (
+            "translation",
+            [20_480, 12_288, 65_536, 0, 0, 65_536],
+            [0; 4],
+        ),
+        (
+            "sheared",
+            [20_480, 12_288, 65_792, 0, 192, 65_536],
+            [256, 0, 192, 0],
+        ),
+        (
+            "steep",
+            [20_480, 12_288, 68_096, 0, -2048, 65_536],
+            [2560, 0, -1984, 0],
+        ),
+    ] {
+        let mut params = wp(8, 8, 40, 36, BitDepth::Ten);
+        params.warp_params = model;
+        let pred = PreparedWarpPrediction::new(&params).unwrap();
+        for (kind, compound, round) in [
+            ("compound", true, INTER_ROUND1_COMPOUND),
+            ("single", false, INTER_ROUND1_NON_COMPOUND),
+        ] {
+            let label = format!("warp/10/{name}/{kind}/direct-interior");
+            let desc = format!(
+                r#"{{"version":1,"parity":true,"bit_depth":10,"shape":[8,8],"source_shape":[40,36],"source_stride":40,"position":[8,8],"clip":[0,0,39,35],"model":{model:?},"round_after_vertical":{round},"pixels_per_call":64}}"#
+            );
+            checked_case(
+                &label,
+                &Fixture {
+                    workload_id: &label,
+                    descriptor: &desc,
+                    input_fingerprint: hash,
+                    requested_policy: policy.as_str(),
+                    resolved_backend: resolved.name(),
+                    implementation: &format!("warp.word-section.interior.{isa}"),
+                    source: KernelSource::generic(isa),
+                    production_dispatch: true,
+                },
+                &mut [0; 64],
+                |out| {
+                    black_box(&pred)
+                        .predict_block_into_with(
+                            backend,
+                            black_box(&reference),
+                            8,
+                            8,
+                            black_box(compound),
+                            out,
+                        )
+                        .unwrap();
+                },
+                |out, ()| {
+                    assert_eq!(
+                        *out,
+                        oracle::section_with_shear(&reference, &params, round, shear)
+                    );
+                },
+            );
+        }
+    }
 }
