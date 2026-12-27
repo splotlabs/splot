@@ -91,21 +91,6 @@ pub struct GdfTileScratch {
     run_params: Option<(RunParamsKey, RunParams)>,
 }
 
-enum GdfOut<'a> {
-    U8(&'a mut [u8]),
-    U16(&'a mut [u16]),
-}
-
-impl<'a> GdfOut<'a> {
-    fn of<T: ReconSample>(s: &'a mut [T]) -> Option<Self> {
-        if T::MAX_VALUE <= 255 {
-            T::u8_slice_mut(s).map(Self::U8)
-        } else {
-            T::u16_slice_mut(s).map(Self::U16)
-        }
-    }
-}
-
 enum GdfRowSource<'a, T> {
     RepeatPrev,
     InRun(usize),
@@ -275,8 +260,8 @@ fn run_tile_rows<'a, T: ReconSample>(
             let samples = source.get(buffer(index))?;
             let config = (&tile, params);
             match signed.as_deref_mut() {
-                Some(errors) => filter_run(backend, samples, config, errors, cs)?,
-                None => filter_run(backend, samples, config, &mut GdfOut::of(output)?, cs)?,
+                Some(errors) => filter_tile(backend, samples, config, errors, cs)?,
+                None => filter_run(backend, samples, config, output, cs)?,
             }
         }
         Some(())
@@ -982,8 +967,23 @@ impl RunParams {
     }
 }
 
+#[inline]
+fn filter_run<T: ReconSample>(
+    backend: SimdBackend,
+    source: &[u16],
+    run: (&GdfRunConfig, &RunParams),
+    output: &mut [T],
+    scratch: &mut ClassScratch,
+) -> Option<()> {
+    if T::MAX_VALUE <= 255 {
+        filter_tile(backend, source, run, T::u8_slice_mut(output)?, scratch)
+    } else {
+        filter_tile(backend, source, run, T::u16_slice_mut(output)?, scratch)
+    }
+}
+
 #[inline(never)]
-fn filter_run<O: RunOutput + ?Sized>(
+fn filter_tile<O: RunOutput + ?Sized>(
     backend: SimdBackend,
     source: &[u16],
     run: (&GdfRunConfig, &RunParams),
@@ -1073,7 +1073,7 @@ trait RunOutput {
     ) -> Option<()>;
 }
 
-impl RunOutput for GdfOut<'_> {
+impl<O: IntraLaneSample> RunOutput for [O] {
     #[inline(always)]
     fn store_pair<S: Simd>(
         &mut self,
@@ -1083,12 +1083,24 @@ impl RunOutput for GdfOut<'_> {
         errors: [&[i8]; 2],
     ) -> Option<()> {
         let run = block.width;
-        let size = (run, run / 16 * 16);
-        let errs = errors.map(|row| &row[..run]);
-        match self {
-            Self::U8(o) => apply_pair(simd, o, start, size, errs, block),
-            Self::U16(o) => apply_pair(simd, o, start, size, errs, block),
+        let full = run / 16 * 16;
+        let [top, bottom] = errors;
+        let errs = [&top[..run], &bottom[..run]];
+        let mut rows = output_pair(self, start, block)?;
+        for (row, err) in rows.iter_mut().zip(errs) {
+            add_residuals(simd, err, row, block);
         }
+        if full < run {
+            let max = i32::from(O::MAX_VALUE).clamp(0, block.max_sample) as u16;
+            let ends = rows.map(|row| &mut row[full..]);
+            let errors = errs.map(|err| &err[full..]);
+            match run - full {
+                2 => add_ends::<S, O, 2>(simd, ends, errors, max)?,
+                4 | 6 => add_ends::<S, O, 4>(simd, ends, errors, max)?,
+                _ => add_ends::<S, O, 8>(simd, ends, errors, max)?,
+            }
+        }
+        Some(())
     }
 }
 
@@ -1157,34 +1169,6 @@ fn output_pair<'a, T>(
         .get_mut(start..)?
         .split_at_mut_checked(block.base_stride)?;
     Some([top.get_mut(..block.width)?, bot.get_mut(..block.width)?])
-}
-
-#[inline]
-fn apply_pair<S: Simd, O: IntraLaneSample>(
-    simd: S,
-    out: &mut [O],
-    start: usize,
-    (run, full): (usize, usize),
-    errs: [&[i8]; 2],
-    block: &GdfRunConfig,
-) -> Option<()> {
-    splot_core::in_scope!(simd, {
-        let mut rows = output_pair(out, start, block)?;
-        for (row, err) in rows.iter_mut().zip(errs) {
-            add_residuals(simd, err, row, block);
-        }
-        if full < run {
-            let max = i32::from(O::MAX_VALUE).clamp(0, block.max_sample) as u16;
-            let ends = rows.map(|row| &mut row[full..]);
-            let errors = errs.map(|err| &err[full..]);
-            match run - full {
-                2 => add_ends::<S, O, 2>(simd, ends, errors, max)?,
-                4 | 6 => add_ends::<S, O, 4>(simd, ends, errors, max)?,
-                _ => add_ends::<S, O, 8>(simd, ends, errors, max)?,
-            }
-        }
-        Some(())
-    })
 }
 
 #[cfg(test)]
