@@ -1220,7 +1220,9 @@ mod tests {
             }
             .get(r * w..(r + 1) * w)
         };
-        assert!(gdf_filter_run_with(backend, bounds, run, sep, &mut got, scratch, row));
+        assert!(gdf_filter_run_with(
+            backend, bounds, run, sep, &mut got, scratch, row
+        ));
         let stride = w + 3;
         let mut delta = vec![i16::MIN; stride * run.height];
         let x = if w >= 8 && run.pix_scale > 2 { 2 } else { 0 };
@@ -1336,9 +1338,9 @@ mod tests {
                                 let pos = (run.x + bx + rx, run.y + by + ry);
                                 want[idx] =
                                     wide_tests::scalar_eval(&run, pos, cls, want[idx], &sample);
-                                signed[idx] =
-                                    wide_tests::scalar_eval(&raw, pos, cls, 128, &sample) as i16
-                                        - 128;
+                                signed[idx] = wide_tests::scalar_eval(&raw, pos, cls, 128, &sample)
+                                    as i16
+                                    - 128;
                             }
                         }
                     }
