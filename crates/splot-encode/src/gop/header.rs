@@ -535,6 +535,7 @@ impl GopFrame {
             show_frame: self.show_frame,
             tip_weight: Some(tip.weight),
             tip_hole_fill: tip.hole_fill,
+            ref_slots: self.map_slots(),
             leading: self.leading,
             tlayer: self.tlayer,
             mlayer: self.mlayer,
@@ -565,6 +566,11 @@ impl GopFrame {
         unit.extend_from_slice(metadata);
         unit.extend(encode_tip_output_frame_obu(&header).map_err(header_error)?);
         Ok((header.core, unit))
+    }
+
+    /// [`InterFrameParams::ref_slots`].
+    fn map_slots(&self) -> Option<u32> {
+        self.explicit_map.then_some(self.ref_slots)
     }
 
     /// The inter frame parameters; `tip_hole_fill` follows `tip` when the
@@ -627,6 +633,7 @@ impl GopFrame {
             global_motion,
             global_motion_predict,
             explicit_refs,
+            ref_slots: self.map_slots(),
             implicit_output: self.implicit_output,
             leading: self.leading,
             switch,

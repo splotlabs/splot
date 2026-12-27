@@ -168,3 +168,110 @@ fn closure_and_layer_replacement() -> Result<(), Box<dyn std::error::Error>> {
     }
     Ok(())
 }
+
+#[test]
+fn switch_risk_window_checks_bawp_and_intrabc() -> Result<(), Box<dyn std::error::Error>> {
+    use super::{ValidationOptions, ValidatorContext};
+    use splot_core::{
+        annexb::parse_annex_b_obus,
+        headers::sequence::SequenceHeaderId,
+        ivf::parse_ivf_partial,
+        types::{ExtendedLayerId, ObuType},
+    };
+    let raw = include_bytes!(
+        "../../../../../tests/conformance/vectors/valid/syn-3frame-restricted-switch-bawp-gate-176x144.ivf"
+    );
+    let parsed = parse_ivf_partial(raw);
+    let (mut ctx, mut rep, opts) = (
+        ValidatorContext::default(),
+        ValidationReport::new(),
+        ValidationOptions::default(),
+    );
+    let mut frames = Vec::new();
+    for frame in &parsed.frames {
+        for obu in parse_annex_b_obus(frame.payload)? {
+            let facts = ctx.observe_obu(&obu, &opts, &mut rep);
+            if let Some(core) = facts.frame.as_ref().and_then(|f| f.core()).cloned() {
+                frames.push((obu.header, core));
+            }
+        }
+    }
+    assert_eq!(
+        rep.diagnostics
+            .iter()
+            .map(|d| d.rule_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["frame-header/switch-inter-allow-bawp-forbidden"],
+    );
+    let mut seq = ctx
+        .parser
+        .sequence(
+            ExtendedLayerId::BASE,
+            SequenceHeaderId::try_new(0).ok_or("id")?,
+        )
+        .ok_or("seq")?
+        .header
+        .clone();
+    let (sw_hdr, sw_core) = frames
+        .iter()
+        .find(|(h, _)| h.obu_type == ObuType::Switch)
+        .ok_or("switch")?
+        .clone();
+    let (inter_hdr, mut inter_core) = frames
+        .iter()
+        .find(|(h, _)| h.obu_type == ObuType::RegularTileGroup)
+        .ok_or("inter")?
+        .clone();
+    inter_core.inter_tail.as_mut().ok_or("tail")?.allow_bawp = true;
+    inter_core.inter.as_mut().ok_or("inter")?.allow_intrabc = Some(true);
+    let env = |header| splot_core::annexb::ObuEnvelope {
+        offset: ByteOffset::new(0),
+        size: 1,
+        header,
+        payload: &[],
+    };
+    let (mut risk, mut olk) = ([[0u8; 8]; 32], [false; 32]);
+    let mut run = |header, core: Option<&splot_core::headers::frame::FrameHeaderCore>, seq: &_| {
+        let mut r = ValidationReport::new();
+        super::observe_switch_risk_window(
+            &mut risk,
+            &mut olk,
+            &env(header),
+            true,
+            core,
+            seq,
+            &mut r,
+        );
+        r.diagnostics
+            .into_iter()
+            .map(|d| d.rule_id)
+            .collect::<Vec<_>>()
+    };
+    seq.inter.enable_opfl_refine = 1;
+    seq.inter.enable_refinemv = false;
+    seq.inter.enable_refmvbank = true;
+    assert!(run(sw_hdr, Some(&sw_core), &seq).is_empty());
+    assert_eq!(
+        run(inter_hdr, Some(&inter_core), &seq),
+        vec![
+            "frame-header/switch-inter-allow-bawp-forbidden",
+            "frame-header/switch-inter-allow-intrabc-forbidden",
+        ]
+    );
+    let mut no_refine = seq.clone();
+    no_refine.inter.enable_opfl_refine = 0;
+    assert!(run(inter_hdr, Some(&inter_core), &no_refine).is_empty());
+    let mut olk_hdr = inter_hdr;
+    olk_hdr.obu_type = ObuType::OpenLoopKey;
+    let mut lead_hdr = inter_hdr;
+    lead_hdr.obu_type = ObuType::LeadingTileGroup;
+    assert!(run(olk_hdr, None, &seq).is_empty());
+    assert_eq!(run(lead_hdr, Some(&inter_core), &seq).len(), 2);
+    assert!(run(inter_hdr, Some(&inter_core), &seq).is_empty());
+    let mut clk_hdr = inter_hdr;
+    clk_hdr.obu_type = ObuType::ClosedLoopKey;
+    assert!(run(sw_hdr, Some(&sw_core), &seq).is_empty());
+    assert!(run(clk_hdr, None, &seq).is_empty());
+    assert!(run(inter_hdr, Some(&inter_core), &seq).is_empty());
+    Ok(())
+}

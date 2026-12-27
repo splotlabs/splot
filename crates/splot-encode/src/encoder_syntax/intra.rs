@@ -9,6 +9,7 @@
 
 use core::ops::Range;
 
+use crate::rd::{Bits, row_costs};
 use crate::symbol_encoder::SymbolSink;
 use splot_core::headers::frame::{FrameHeaderCore, TxMode};
 use splot_core::headers::sequence::{BitDepthIdc, ChromaFormatIdc, SequenceHeader};
@@ -515,6 +516,51 @@ impl IntraTileSyntax {
             }
         }
         Ok(())
+    }
+
+    /// The rates of the luma modes of `leaf` with the rows as they stand.
+    ///
+    /// # Errors
+    /// Returns [`EncoderSyntaxError::Rule`] for a CDF table defect.
+    pub(crate) fn luma_mode_rates(&mut self, leaf: &LeafBlock) -> Result<LumaModeRates> {
+        let neighbours = self.intra_neighbours(leaf);
+        let ctx = neighbours.y_mode_index_ctx();
+        let set = self.symbol_rates(TileCdfSelector::YModeSet)?;
+        let index: [Bits; MODE_INDEX_COUNT as usize] =
+            self.symbol_rates(TileCdfSelector::YModeIndex { ctx })?;
+        let offset: [Bits; FIRST_MODE_COUNT - MODE_INDEX_COUNT as usize + 1] =
+            self.symbol_rates(TileCdfSelector::YModeOffset { ctx })?;
+        let last = index.len() - 1;
+        let first = core::array::from_fn(|mode| match mode.checked_sub(last) {
+            Some(far) => index[last] + offset[far],
+            None => index[mode],
+        });
+        let mrl = if self.tools.enable_mrls {
+            let ctx = neighbours.mrl_index_ctx();
+            let index = self.symbol_rates(TileCdfSelector::MrlIndex { ctx })?;
+            let ctx = neighbours.mrl_sec_index_ctx();
+            Some((
+                index,
+                self.symbol_rates(TileCdfSelector::MrlSecIndex { ctx })?,
+            ))
+        } else {
+            None
+        };
+        Ok(LumaModeRates {
+            neighbours: neighbours.joint_modes(),
+            size4: leaf_size4(leaf),
+            set,
+            first,
+            mrl,
+        })
+    }
+
+    /// The rate of each symbol of a row. The row stays as it is, so the journal
+    /// does not see it.
+    fn symbol_rates<const N: usize>(&mut self, selector: TileCdfSelector) -> Result<[Bits; N]> {
+        let row = self.cdfs.row_mut(selector).map_err(rule("CDF row"))?;
+        let mut costs = row_costs(row);
+        Ok([(); N].map(|()| costs.next().unwrap_or(Bits::IMPOSSIBLE)))
     }
 
     fn write_uv_modes(
@@ -1224,6 +1270,13 @@ fn block_modes(
 }
 
 impl IntraTileSyntax {
+    /// Whether the frame is coded losslessly (`CodedLossless`, § 5.18.6.1).
+    #[must_use]
+    #[inline]
+    pub(crate) const fn is_lossless(&self) -> bool {
+        self.tools.lossless
+    }
+
     /// The luma of `leaf` for [`Samples::fast_intra_costs`]; `None` at the
     /// borders of the tile and the frame, where the rare block needs
     /// [`Self::plan_leaf`].
@@ -1244,17 +1297,18 @@ impl IntraTileSyntax {
         if x + w > stored.width() || y + h > stored.height() {
             return Ok(None);
         }
-        let above_right = if y.is_multiple_of(self.sb_size4 * 4) {
-            let right = (tile_cols.end * 4).min(stored.width());
-            right.saturating_sub(x + w).min(h)
-        } else {
-            0
-        };
+        let (col, row) = (leaf.col4() % self.sb_size4, leaf.row4() % self.sb_size4);
+        let decoded = &self.recon.block_decoded;
+        let above_right = 4 * decoded.count_top_right_avail(0, col, row, w / 4);
+        let below_left = 4 * decoded.count_bottom_left_avail(0, col, row, h / 4);
+        let right = (tile_cols.end * 4).min(stored.width());
+        let bottom = (tile_rows.end * 4).min(stored.height());
         Ok(Some(FastIntraBlock {
             x,
             y,
             size,
-            above_right,
+            above_right: above_right.min(h).min(right.saturating_sub(x + w)),
+            below_left: below_left.min(w).min(bottom.saturating_sub(y + h)),
         }))
     }
 
@@ -1263,6 +1317,47 @@ impl IntraTileSyntax {
         let (n4w, n4h) = leaf_size4(leaf);
         self.mi_sizes
             .intra_neighbours(leaf.frontier.r, leaf.frontier.c, n4w, n4h)
+    }
+}
+
+/// The rates of the luma modes of one leaf, without the symbols that do not
+/// depend on the mode and without the flags of palettes and DIP, which only DC
+/// has. A rate follows the place in the mode list, where the directions of the
+/// neighbours stand before the others: 1 to 3 bits for DC, 8 or more at the end.
+pub(crate) struct LumaModeRates {
+    neighbours: [IntraJointMode; 2],
+    size4: (usize, usize),
+    set: [Bits; 4],
+    first: [Bits; FIRST_MODE_COUNT],
+    /// The rates of the reference line and of its second line, if the frame has
+    /// a choice of lines.
+    mrl: Option<([Bits; 4], [Bits; 2])>,
+}
+
+impl LumaModeRates {
+    /// The rate of `modes`.
+    ///
+    /// # Errors
+    /// Returns [`EncoderSyntaxError::Unsupported`] for a mode without a place in
+    /// the list.
+    pub(crate) fn of(&self, modes: IntraModes) -> Result<Bits> {
+        let (w, h) = self.size4;
+        let index = modes.joint_mode()?.y_mode_index(self.neighbours, w, h);
+        let mut bits = match index.checked_sub(FIRST_MODE_COUNT) {
+            None => self.set[0] + self.first[index],
+            Some(second) => {
+                self.set[1 + second / SECOND_MODE_COUNT] + Bits::whole(Y_SECOND_MODE_BITS)
+            }
+        };
+        if let Some((index, secondary)) = &self.mrl
+            && modes.y_mode.is_directional()
+        {
+            bits += index[usize::from(modes.mrl.index)];
+            if modes.mrl.index > 0 {
+                bits += secondary[usize::from(modes.mrl.secondary)];
+            }
+        }
+        Ok(bits)
     }
 }
 

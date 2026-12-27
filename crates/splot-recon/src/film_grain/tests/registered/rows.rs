@@ -59,11 +59,7 @@ pub(super) fn scaling<S: Simd, T: ReconSample + std::fmt::Debug + Eq + Into<i64>
     depth: u8,
     len: usize,
 ) {
-    let ran = if len < 32 {
-        selection.1.without_avx512()
-    } else {
-        selection.1
-    };
+    let ran = selection.1.without_avx512();
     let (max_val, storage, kind) = ((1 << depth) - 1, T::TYPE_NAME, ran.kind());
     let params = NoiseParams {
         shift: 8,
@@ -149,7 +145,6 @@ pub(super) fn scaling<S: Simd, T: ReconSample + std::fmt::Debug + Eq + Into<i64>
             |dst| {
                 chroma_index_row(
                     simd,
-                    selection.1,
                     dst,
                     black_box(&src),
                     black_box(luma_slice),
@@ -218,7 +213,7 @@ pub(super) fn scaling<S: Simd, T: ReconSample + std::fmt::Debug + Eq + Into<i64>
             &scale,
             i16::MIN,
             |dst| {
-                scale_index_row(simd, selection.1, dst, black_box(&index), black_box(&lut));
+                scale_index_row(simd, dst, black_box(&index), black_box(&lut));
                 Ok(())
             },
         );
@@ -260,7 +255,6 @@ pub(super) fn scaling<S: Simd, T: ReconSample + std::fmt::Debug + Eq + Into<i64>
             if chroma {
                 apply_case!("chroma.noise", |dst| add_noise_row(
                     simd,
-                    selection.1,
                     dst,
                     black_box(&src),
                     black_box(&scale),
@@ -270,7 +264,6 @@ pub(super) fn scaling<S: Simd, T: ReconSample + std::fmt::Debug + Eq + Into<i64>
             } else {
                 apply_case!(format_args!("luma.{table}"), |dst| add_luma_noise_row(
                     simd,
-                    selection.1,
                     dst,
                     black_box(&src),
                     black_box(&lut),
@@ -292,7 +285,7 @@ fn row_kernels_match_scalar_oracle_across_lengths_and_tables() {
             scaling::<_, u16>(false, simd, selection, 10, len);
         }
         let bad = NoiseParams { shift: 8, min: 0, max: 300, extra_bits: 0 };
-        assert!(matches!(add_noise_row(simd, selection.1, &mut [0; 4], &[0u8; 4], &[1; 4], &[1; 4], bad), Err(crate::ReconError::SampleValueUnsupportedStorage { .. })));
-        assert!(matches!(chroma_index_row(simd, selection.1, &mut [0; 4], &[0u8; 4], &[0u8; 6], 1, None, 8), Err(crate::ReconError::BufferLengthMismatch { .. })));
+        assert!(matches!(add_noise_row(simd, &mut [0; 4], &[0u8; 4], &[1; 4], &[1; 4], bad), Err(crate::ReconError::SampleValueUnsupportedStorage { .. })));
+        assert!(matches!(chroma_index_row(simd, &mut [0; 4], &[0u8; 4], &[0u8; 6], 1, None, 8), Err(crate::ReconError::BufferLengthMismatch { .. })));
     });
 }

@@ -19,6 +19,7 @@ use std::collections::VecDeque;
 use crate::headers::{FrameFilmGrain, ObuLayerScope, encode_film_grain_slot_obu};
 use splot_core::headers::film_grain::{FilmGrainModel, MAX_FILM_GRAIN};
 use splot_core::headers::sequence::ChromaFormatIdc;
+use splot_core::simd::SimdBackend;
 use splot_core::types::{EmbeddedLayerId, ExtendedLayerId, TemporalLayerId};
 use splot_recon::PixelFormat;
 
@@ -62,7 +63,7 @@ struct SlotEntry {
 
 /// Manages the 8 § 5.14 film grain model slots across coded output frames for
 /// [`crate::Config::film_grain_update`].
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct GrainSlotTable {
     slots: [Option<SlotEntry>; MAX_FILM_GRAIN],
     clock: u64,
@@ -70,8 +71,9 @@ pub(crate) struct GrainSlotTable {
 
 /// Per-stream film grain estimation and wave-preparation state owned by
 /// [`crate::intra_frame::IntraFrameCoder`].
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct GrainSession {
+    backend: SimdBackend,
     modes: GrainModes,
     xlayer: ExtendedLayerId,
     update: bool,
@@ -84,8 +86,9 @@ pub(crate) struct GrainSession {
 
 impl GrainSession {
     /// Initializes film grain state from `config`.
-    pub(crate) fn new(config: &Config) -> Self {
+    pub(crate) fn new(config: &Config, backend: SimdBackend) -> Self {
         Self {
+            backend,
             modes: GrainModes::from_config(config),
             xlayer: ExtendedLayerId::from_bits(config.extended_layer),
             update: config.film_grain_update,
@@ -97,9 +100,12 @@ impl GrainSession {
         }
     }
 
-    /// The synthesis modes derived from [`Config`].
-    pub(crate) const fn modes(&self) -> GrainModes {
-        self.modes
+    pub(crate) fn estimate(
+        &self,
+        input: GrainInput<'_>,
+        chroma: PixelFormat,
+    ) -> Result<Option<FilmGrainModel>> {
+        estimate_with_original(self.backend, input, chroma, self.modes)
     }
 
     /// Clears prepared per-wave decisions before preparing the next wave.
@@ -128,6 +134,7 @@ impl GrainSession {
         if !self.update {
             if plan.frame_type == FrameType::Key {
                 self.key_obu = Some(estimate_obu(
+                    self.backend,
                     input,
                     chroma,
                     chroma_idc,
@@ -247,7 +254,7 @@ impl GrainSession {
         layers: (EmbeddedLayerId, TemporalLayerId),
         leading: bool,
     ) -> Result<(Option<u8>, Vec<u8>)> {
-        let Some(model) = estimate_with_original(input, chroma, self.modes)? else {
+        let Some(model) = self.estimate(input, chroma)? else {
             return Ok((None, Vec::new()));
         };
         let (fgm_id, obu) = self.slots.select(

@@ -98,57 +98,49 @@ mod tests {
         let expect_v4 = be.is_some_and(|be| be.kind() == SelectedBackend::Avx512);
         let mut seed = 0x51a7_c0de_1234_9999u64;
 
-        for &(w, h) in &[(16, 4), (16, 7), (16, 16), (32, 8), (32, 32), (64, 16)] {
+        for &(w, h) in &[(32usize, 8usize), (32, 32), (64, 16)] {
             let stride = w + 5;
             let src: Vec<u16> = samples(&mut seed, h * stride, false);
             let pred: Vec<u16> = samples(&mut seed, h * stride, true);
-            let got_sad = distortion::sad_u16_v4(be, &src, stride, &pred, stride, w, h);
-            assert_eq!(got_sad.is_some(), expect_v4, "sad {w}x{h}");
-            if let Some(got_sad) = got_sad {
-                let mut exp = 0u32;
-                for y in 0..h {
-                    for x in 0..w {
-                        exp += u32::from(src[y * stride + x].abs_diff(pred[y * stride + x]));
-                    }
-                }
-                assert_eq!(got_sad, exp, "sad {w}x{h}");
-            }
-            if w >= 32 {
-                let mut res = vec![0i32; w * h];
-                let ran =
-                    distortion::residual_u16_v4(be, &src, stride, &pred, stride, (w, h), &mut res);
-                assert_eq!(ran, expect_v4, "residual {w}x{h}");
-                if ran {
-                    for y in 0..h {
-                        for x in 0..w {
-                            assert_eq!(
-                                res[y * w + x],
-                                i32::from(src[y * stride + x]) - i32::from(pred[y * stride + x])
-                            );
-                        }
-                    }
-                }
-                if h.is_multiple_of(8) {
+            if expect_v4 {
+                for _ in 0..h {
+                    let src8: Vec<u8> = samples(&mut seed, h * stride, false);
+                    let pred8: Vec<u8> = samples(&mut seed, h * stride, true);
+                    let wide = |s: &[u8]| s.iter().copied().map(u16::from).collect::<Vec<_>>();
                     let got_satd =
-                        distortion::satd_8x8_block_v4(be, &src, stride, &pred, stride, w, h);
-                    assert_eq!(got_satd.is_some(), expect_v4, "satd {w}x{h}");
+                        distortion::satd_8x8_block_v4(be, &src8, stride, &pred8, stride, w, h);
+                    assert_eq!(got_satd.is_some(), expect_v4, "satd u8 {w}x{h}");
                     if let Some(got_satd) = got_satd {
-                        assert_eq!(
-                            got_satd,
-                            hadamard8_scalar(&src, stride, &pred, stride, w, h),
-                            "satd {w}x{h}"
-                        );
+                        let (src, pred) = (wide(&src8), wide(&pred8));
+                        let exp = hadamard8_scalar(&src, stride, &pred, stride, w, h);
+                        assert_eq!(got_satd, exp, "satd u8 {w}x{h}");
                     }
                 }
+            }
+            let got_satd = distortion::satd_8x8_block_v4(be, &src, stride, &pred, stride, w, h);
+            assert_eq!(got_satd.is_some(), expect_v4, "satd {w}x{h}");
+            if let Some(got_satd) = got_satd {
+                assert_eq!(
+                    got_satd,
+                    hadamard8_scalar(&src, stride, &pred, stride, w, h),
+                    "satd {w}x{h}"
+                );
             }
         }
 
-        let hi_src = vec![65535u16; 32 * 8];
-        let hi_pred = vec![0u16; 32 * 8];
-        let got_hi_sad = distortion::sad_u16_v4(be, &hi_src, 32, &hi_pred, 32, 32, 8);
-        assert_eq!(got_hi_sad.is_some(), expect_v4);
-        if let Some(sad) = got_hi_sad {
-            assert_eq!(sad, 65535 * 32 * 8);
+        let mut hi_sad = [0; 16];
+        let ran = distortion::sad_row_candidates_v4(
+            be,
+            &[u16::MAX; 4 * 8],
+            4,
+            &[0; 19 * 8],
+            19,
+            8,
+            &mut hi_sad,
+        );
+        assert_eq!(ran, expect_v4);
+        if ran {
+            assert_eq!(hi_sad, [65535 * 4 * 8; 16]);
         }
 
         for &(h, count) in &[(4usize, 16usize), (8, 23), (8, 32), (16, 47)] {
@@ -179,7 +171,14 @@ mod tests {
         let expect_v4 = be.is_some_and(|be| be.kind() == SelectedBackend::Avx512);
         let mut seed = 0x2468_ace0_1357_9bdfu64;
 
-        for &(w, h) in &[(16usize, 4usize), (16, 16), (32, 16), (32, 32), (64, 16)] {
+        for &(w, h) in &[
+            (16usize, 4usize),
+            (16, 16),
+            (32, 16),
+            (32, 32),
+            (64, 16),
+            (64, 63),
+        ] {
             let ss = w + 5;
             let ps = w + 7;
             let src: Vec<u16> = samples(&mut seed, h * ss, false);
@@ -221,61 +220,63 @@ mod tests {
                             frac,
                             step,
                         );
-                        assert_eq!(got.is_some(), expect_v4, "fb_sad {w}x{h} {frac:?} s={step}");
+                        assert_eq!(
+                            got.is_some(),
+                            expect_v4 && frac == (0, 4) && step == 1,
+                            "fb_sad {w}x{h} {frac:?} s={step}"
+                        );
                         if let Some(got) = got {
                             let mut exp = 0u64;
-                            let mut y = 0;
-                            while y < h {
+                            for y in 0..h {
                                 for x in 0..w {
-                                    let p00 = u32::from(pred[y * ps + x]);
-                                    let interp = match frac {
-                                        (4, 0) => (p00 + u32::from(pred[y * ps + x + 1]) + 1) >> 1,
-                                        (0, 4) => {
-                                            (p00 + u32::from(pred[(y + 1) * ps + x]) + 1) >> 1
-                                        }
-                                        _ => {
-                                            (p00 + u32::from(pred[y * ps + x + 1])
-                                                + u32::from(pred[(y + 1) * ps + x])
-                                                + u32::from(pred[(y + 1) * ps + x + 1])
-                                                + 2)
-                                                >> 2
-                                        }
-                                    };
-                                    exp += u64::from(u32::from(src[y * ss + x]).abs_diff(interp));
+                                    let i = y * ps + x;
+                                    let value = (pred[i] + pred[i + ps] + 1) >> 1;
+                                    exp += u64::from(src[y * ss + x].abs_diff(value));
                                 }
-                                y += step;
                             }
-                            assert_eq!(got, exp * step as u64, "fb_sad {w}x{h} {frac:?} s={step}");
+                            assert_eq!(got, exp, "vertical SAD {w}x{h}");
                         }
                     }
                 }
             }
         }
 
-        for &(cols, rows) in &[(2usize, 1usize), (3, 2), (4, 2), (5, 2), (6, 2), (9, 2)] {
+        for (cols, rows) in [(2, 1), (3, 2), (4, 2), (5, 2), (6, 2), (8, 8), (9, 2)] {
             let ss = cols * 8 + 5;
             let rs = cols * 8 + 7;
             let src: Vec<u8> = samples(&mut seed, rows * 8 * ss, false);
             let refs: Vec<u8> = samples(&mut seed, rows * 8 * rs, true);
+            let sad = |a: usize, b: usize| {
+                (0..64)
+                    .map(|i| {
+                        u32::from(
+                            src[a + i / 8 * ss + i % 8].abs_diff(refs[b + i / 8 * rs + i % 8]),
+                        )
+                    })
+                    .sum::<u32>()
+            };
             let mut out = vec![[0u32; 4]; cols * rows];
             let ran = motion::sad8x8_x4_v4(be, &src, ss, &refs, rs, cols, &mut out);
             assert_eq!(ran, expect_v4 && cols >= 4, "sad8x8_x4 {cols}x{rows}");
             if ran {
-                for y in 0..rows {
-                    for x in 0..cols {
-                        for lane in 0..4 {
-                            let mut exp = 0u32;
-                            for dy in 0..8 {
-                                for dx in 0..8 {
-                                    let s = src[(y * 8 + dy) * ss + x * 8 + dx];
-                                    let r = refs[(y * 8 + dy) * rs + x * 8 + dx + lane];
-                                    exp += u32::from(s.abs_diff(r));
-                                }
-                            }
-                            assert_eq!(out[y * cols + x][lane], exp, "sad8x8_x4 {cols}x{rows}");
-                        }
-                    }
+                for (i, costs) in out.into_iter().enumerate() {
+                    let at = |stride| 8 * ((i / cols) * stride + i % cols);
+                    assert_eq!(costs, core::array::from_fn(|k| sad(at(ss), at(rs) + k)));
                 }
+            }
+            #[cfg(target_arch = "x86_64")]
+            if let Some(v4) = be.and_then(splot_core::simd::SimdBackend::avx512_v4) {
+                let n = 8 * cols - 7 - usize::from(rows > 1);
+                let end = 7 * rs + n + 7;
+                let mut costs = vec![u32::MAX; n];
+                let run = |len, dst: &mut [u32]| {
+                    motion::sad8x8_row_v4(v4, (&src[..7 * ss + 8], ss), (&refs[..len], rs), dst)
+                };
+                assert!(!run(end - 1, &mut costs));
+                assert!(!run(end, &mut costs[..8]));
+                assert!(costs.iter().all(|&x| x == u32::MAX));
+                assert!(run(end, &mut costs));
+                assert!(costs.into_iter().eq((0..n).map(|x| sad(0, x))));
             }
         }
     }

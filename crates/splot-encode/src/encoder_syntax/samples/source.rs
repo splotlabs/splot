@@ -5,9 +5,9 @@
 
 use splot_recon::ReconSample;
 
-use super::{NO_SOURCE, OUTSIDE, Result, Samples, Strided, TileSamples, dims, front, rule};
+use super::{NO_SOURCE, OUTSIDE, Result, Samples, Strided, TileSamples, dims, rule};
 use crate::frame::by_depth;
-use crate::kernels::{intra_costs, kernels, moments8x8};
+use crate::kernels::{kernels, moments8x8, source_intra};
 use crate::motion_search::{MotionSearch, WholeVector};
 use crate::padded_source::PaddedSource;
 
@@ -36,7 +36,13 @@ impl Samples {
         by_depth!(pair.map_err(rule("motion search"))?, (tile, (prediction, stride)) => {
             let (source, source_stride) = luma(tile.source.as_deref(), rect)?;
             let size = dims((rect.2, rect.3))?;
-            kernels().residual(source, source_stride, prediction, stride, size, out);
+            kernels().residual(
+                Some(tile.backend),
+                (source, source_stride),
+                (prediction, stride),
+                size,
+                out,
+            );
         });
         Ok(true)
     }
@@ -52,10 +58,12 @@ impl<T: ReconSample> TileSamples<T> {
         let (luma, stride) = luma(self.source.as_deref(), (x, y, side, side))?;
         let cells = side / 8;
         let mut moments = [(0, 0); 64];
-        for (cell, moments) in moments[..cells * cells].iter_mut().enumerate() {
-            let (row, col) = (cell / cells * 8, cell % cells * 8);
-            *moments = moments8x8(&luma[row * stride + col..], stride);
-        }
+        crate::kernels::encode_simd!(Some(self.backend), simd => {
+            for (cell, moments) in moments[..cells * cells].iter_mut().enumerate() {
+                let (row, col) = (cell / cells * 8, cell % cells * 8);
+                *moments = moments8x8(simd, &luma[row * stride + col..], stride);
+            }
+        });
         Ok(moments)
     }
 
@@ -64,44 +72,30 @@ impl<T: ReconSample> TileSamples<T> {
     pub(crate) fn luma_line_variances(&self, rect: LumaRect) -> Result<[u64; 2]> {
         let (luma, stride) = luma(self.source.as_deref(), rect)?;
         let (_, _, w, h) = rect;
-        let (mut rows, mut cols) = ([0u32; 64], [0u32; 64]);
-        for (sum, row) in rows[..h].iter_mut().zip(luma.chunks(stride)) {
-            for (col, &sample) in cols[..w].iter_mut().zip(row) {
-                *sum += u32::from(sample.to_u16());
-                *col += u32::from(sample.to_u16());
-            }
-        }
-        let total: u64 = rows.iter().copied().map(u64::from).sum();
-        Ok([&rows[..h], &cols[..w]].map(|sums| {
-            let squares: u64 = sums.iter().map(|&sum| u64::from(sum).pow(2)).sum();
-            (sums.len() as u64 * squares).saturating_sub(total * total)
-        }))
+        Ok(crate::kernels::line_variances(
+            self.backend,
+            luma,
+            stride,
+            (w, h),
+        ))
     }
 
     /// The row-major values of the luma `rect` of the source in `out`.
     pub(crate) fn luma_values(&self, rect: LumaRect, out: &mut Vec<u16>) -> Result<()> {
         let (luma, stride) = luma(self.source.as_deref(), rect)?;
         let (_, _, w, h) = rect;
-        out.clear();
-        for row in luma.chunks(stride).take(h) {
-            out.extend(row[..w].iter().map(|sample| sample.to_u16()));
-        }
+        crate::kernels::luma_values(self.backend, luma, stride, (w, h), out);
         Ok(())
     }
 
     /// [`Samples::open_loop_residual`] without a vector.
     fn source_residual(&mut self, rect: LumaRect, out: &mut [i32]) -> Result<bool> {
-        let (source, source_stride) = luma(self.source.as_deref(), rect)?;
-        let (_, _, w, h) = rect;
+        luma(self.source.as_deref(), rect)?;
+        let (x, y, w, h) = rect;
         let size = dims((w, h))?;
         let (plane, stride, ..) = self.source.as_deref().ok_or(NO_SOURCE)?.luma();
-        let mid_sample = 1 << (self.workspace.info().bit_depth().bits() - 1);
-        let prediction = front(&mut self.trial, w * h);
-        let sad = predict_from_source((plane, stride, mid_sample), rect, prediction)?;
-        if sad > 0 {
-            kernels().residual(source, source_stride, prediction, w, size, out);
-        }
-        Ok(sad > 0)
+        let mid = 1 << (self.workspace.info().bit_depth().bits() - 1);
+        Ok(source_intra(self.backend, (plane, stride, mid), (x, y), size, out) > 0)
     }
 }
 
@@ -116,53 +110,6 @@ pub(super) fn luma<T: ReconSample>(
         return Err(OUTSIDE);
     }
     Ok((&luma[y * stride + x..], stride))
-}
-
-/// Writes the best of the DC, vertical, and horizontal predictions of
-/// `(x, y, w, h)` from the source samples around it to `out`, in rows of `w`
-/// samples, and returns its SAD.
-fn predict_from_source<T: ReconSample>(
-    (luma, stride, mid_sample): (&[T], usize, u16),
-    (x, y, w, h): LumaRect,
-    out: &mut [T],
-) -> Result<u32> {
-    let at = y * stride + x;
-    let (mut above, mut left) = ([T::default(); 64], [T::default(); 64]);
-    let (above, left) = (&mut above[..w], &mut left[..h]);
-    if y > 0 {
-        above.copy_from_slice(&luma[at - stride..][..w]);
-    }
-    if x > 0 {
-        for (sample, row) in left.iter_mut().zip(luma[at - 1..].chunks(stride)) {
-            *sample = row[0];
-        }
-    }
-    let count = (if y > 0 { w } else { 0 } + if x > 0 { h } else { 0 }) as u32;
-    let sum = |edge: &[T]| -> u32 { edge.iter().map(|s| u32::from(s.to_u16())).sum() };
-    let dc = (sum(above) + sum(left) + count / 2)
-        .checked_div(count)
-        .map_or(mid_sample, |dc| dc as u16);
-    let [flat, vertical, horizontal] = intra_costs((&luma[at..], stride), above, left, dc, true);
-    let dc = T::try_from_u16(dc).map_err(rule("source prediction"))?;
-    let mut best = flat;
-    let from_above = y > 0 && vertical < best;
-    if from_above {
-        best = vertical;
-    }
-    let from_left = x > 0 && horizontal < best;
-    if from_left {
-        best = horizontal;
-    }
-    for (row, &sample) in out.chunks_exact_mut(w).zip(&*left) {
-        if from_left {
-            row.fill(sample);
-        } else if from_above {
-            row.copy_from_slice(above);
-        } else {
-            row.fill(dc);
-        }
-    }
-    Ok(best)
 }
 
 #[cfg(test)]
@@ -217,6 +164,11 @@ mod tests {
             let mut tile = Samples::with_luma(&plane, 64, bit_depth);
             for (x, y, w, h) in [
                 (0, 0, 16, 16),
+                (0, 0, 64, 64),
+                (3, 5, 4, 4),
+                (7, 9, 8, 4),
+                (0, 1, 64, 4),
+                (1, 0, 4, 64),
                 (0, 8, 4, 16),
                 (16, 0, 32, 8),
                 (32, 32, 32, 32),
@@ -252,11 +204,12 @@ mod tests {
             }
         }
         let mut flat = Samples::with_luma(&[90; 64 * 64], 64, bit_depth);
-        let mut out = [0; 128];
+        let mut out = [123; 128];
         assert!(
             !flat
                 .open_loop_residual((8, 16, 16, 8), None, &mut out)
                 .unwrap()
         );
+        assert_eq!(out, [123; 128]);
     }
 }

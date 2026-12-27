@@ -97,7 +97,7 @@ pub(crate) fn estimate(
     let mut new_pairs = Vec::new();
     for frame in plan {
         let display = frame.display_index;
-        if frame.frame_type == FrameType::Key {
+        if frame.frame_type == FrameType::Key || frame.starts_scene() {
             coded.clear();
         }
         let references: Vec<u64> = if level >= 2 {
@@ -132,6 +132,7 @@ pub(crate) fn estimate(
     let lookahead = &*lookahead;
     let found = lookahead.map(new_pairs, |(display, reference)| {
         let model = crate::global_motion_search::estimate(
+            lookahead.backend?,
             (sources(display)?, sources(reference)?),
             (
                 &lookahead.motion_blocks_only(display, reference)?,

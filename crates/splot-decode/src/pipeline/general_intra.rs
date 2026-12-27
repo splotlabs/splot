@@ -278,7 +278,9 @@ def_fns! {
         GeneralIntraChromaBlockMode::Cfl(params) => RectChromaPlan::Cfl { params, cfl_ds_filter_index, sb_mib },
     };
 
-    pub(crate) fn wide_angle_mapped_p_angle(wid: usize, hgt: usize, p_angle: i32) -> i32 =>
+    /// The angle at which a block of this size predicts the nominal `p_angle`
+    /// (§ 7.13.2.8, wide angle mapping).
+    pub fn wide_angle_mapped_p_angle(wid: usize, hgt: usize, p_angle: i32) -> i32 =>
         p_angle + tp::general_intra_residual::wide_angle_offset(wid, hgt, p_angle);
 
     fn parse_general_intra_residual_plan(leaf: &mut GeneralIntraLeafParse<'_, '_>, plan: ResidualPlanInput, intra_edge: IntraEdgeCtx, facts: &LeafResidualFacts) -> Result<GeneralIntraReconCommand> => {

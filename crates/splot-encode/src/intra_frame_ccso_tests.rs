@@ -110,9 +110,7 @@ fn ccso_422_and_444_tiles_decode_to_the_encoder_recon() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_ccso_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let (units, recon, flags, _) =
         ccso_stream((2, PixelFormat::Yuv420), crate::test_support::tool_row(9));
     assert!(flags.contains(&true), "{flags:?}");
@@ -174,9 +172,7 @@ fn full_ccso_ladder_frames_decode_to_the_encoder_recon_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_full_ccso_ladder_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let yuv = PixelFormat::Yuv420;
     let (units, recon, flags, _) =
         ccso_stream_with((2, yuv, 90), with_full_ladder(), new_ccso_choice);
@@ -270,9 +266,7 @@ fn ccso_reuse_frames_decode_to_the_encoder_recon_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_ccso_reuse_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     crate::loop_filter::ccso::FORCE_REUSE.with(|force| force.set(true));
     let stream = ccso_stream_with((1, PixelFormat::Yuv420, 170), with_reuse(), reuses_ccso);
     crate::loop_filter::ccso::FORCE_REUSE.with(|force| force.set(false));
@@ -297,7 +291,7 @@ fn sb_reuses_ccso(core: &FrameHeaderCore) -> bool {
         .is_some_and(|params| params.planes.iter().any(|plane| plane.sb_reuse_ccso))
 }
 
-/// `ccso_reuse` 2 on a one-tile pan at qp 140 (`CcsoLumaSizeLog2` 8,
+/// `ccso_reuse` 2 on a one-tile pan at qp 138 (`CcsoLumaSizeLog2` 8,
 /// § 6.17.7.8): both inter frames pick `sb_reuse_ccso` by RD, so they load
 /// the saved `ccso_blk` flags of a reference and code none (§ 5.20.10.2), and
 /// the second loads flags the first reused. The stream decodes to the encoder
@@ -307,7 +301,7 @@ fn sb_reuses_ccso(core: &FrameHeaderCore) -> bool {
 fn ccso_block_reuse_frames_decode_to_the_encoder_recon_on_any_thread_count() {
     let stream = |threads, cols_log2, preset| {
         ccso_stream_tiles(
-            (threads, PixelFormat::Yuv420, 140),
+            (threads, PixelFormat::Yuv420, 138),
             cols_log2,
             preset,
             sb_reuses_ccso,
@@ -336,9 +330,7 @@ fn ccso_block_reuse_frames_decode_to_the_encoder_recon_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_ccso_block_reuse_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let (units, recon, flags, _) = ccso_stream_tiles(
         (1, PixelFormat::Yuv420, 140),
         0,

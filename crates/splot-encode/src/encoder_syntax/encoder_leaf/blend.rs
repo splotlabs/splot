@@ -316,12 +316,7 @@ impl EncoderInterTile {
             self.tile_start.1,
         );
         Ok(super::BawpParseInput {
-            allow_bawp: !single.tip
-                && self
-                    .core
-                    .inter_tail
-                    .as_ref()
-                    .is_some_and(|tail| tail.allow_bawp),
+            allow_bawp: !single.tip && self.allow_bawp(),
             reference_scaled: !single.tip
                 && self.ref_facts.scaled_or_restricted(single.ref_frame)?,
             frame_is_switch: self.core.frame_type == Some(FrameType::Switch),
@@ -333,6 +328,12 @@ impl EncoderInterTile {
             avail_up,
             avail_left,
         })
+    }
+
+    /// The frame header's `allow_bawp`.
+    pub(crate) fn allow_bawp(&self) -> bool {
+        let tail = self.core.inter_tail.as_ref();
+        tail.is_some_and(|tail| tail.allow_bawp)
     }
 
     /// Whether the single-reference block `single` at `frontier` reads
@@ -358,12 +359,7 @@ impl EncoderInterTile {
         frontier: &DecodeBlockFrontier,
         single: EncoderSingleMotion,
     ) -> Result<()> {
-        let allowed = self
-            .core
-            .inter_tail
-            .as_ref()
-            .is_some_and(|tail| tail.allow_bawp);
-        if !allowed || !self.bawp_reads(frontier, single)? {
+        if !self.allow_bawp() || !self.bawp_reads(frontier, single)? {
             return match single.bawp {
                 Some(_) => Err(invalid_type()),
                 None => Ok(()),

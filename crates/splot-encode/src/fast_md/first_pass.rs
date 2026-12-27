@@ -2,19 +2,22 @@
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
 //! The first partition pass, from one transform per block: the squares of camera
-//! content here, the blocks of a screen key frame in [`super::screen_tree`].
+//! content and their halves here, the blocks of a screen frame in
+//! [`super::screen_tree`].
 //!
 //! A sum of absolute differences does not see what a large transform saves on
 //! a smooth residual, so it splits moving flat areas too much.
 
 use core::array::from_fn;
 
+use splot_core::simd::SimdBackend;
 use splot_recon::{InverseTransform1dType, InverseTransform2dDim};
 
 use super::partition::FastSplitMask;
 use super::*;
 use crate::encoder_syntax::LumaRect;
-use crate::kernels::{ForwardTransform2d, Quantizer, limited_energy};
+use crate::kernels::{ForwardTransform2d, Quantizer, limited_energy, residual_energy};
+use crate::mode_decision::md_cache::screen_tools_enabled;
 use crate::motion_search::WholeVector;
 use crate::palette::PaletteSearch;
 
@@ -30,17 +33,22 @@ pub(super) const LEVEL_COST: u64 = 1385;
 pub(super) const LEVEL_DISTORTION: f32 = 185.0;
 
 /// A square tries its quadrants when it costs more than this many leaves
-/// without a residual. At 4 the bound is exact, because four quadrants cost at
-/// least four leaves. At 16 preset 10 does 3% less work for 0.3% more bits.
+/// without a residual. At 2 the bound is exact, because two halves cost at
+/// least two leaves. At 8 preset 10 does 5% more work for 0.6% fewer bits.
 const SPLIT_FLOOR: u64 = 16;
 
+/// What two halves cost above their leaves, in 1/256 bit. At 0 preset 10 codes
+/// 0.1% more bits for 1% more work.
+const HALVES_COST: u64 = 4 << 8;
+
 pub(super) const MAX_SIDE: usize = 64;
+
+pub(super) type Costed<T> = core::result::Result<T, TileWriterError>;
 
 /// The transforms and the buffers of the pass, reused across the superblocks of
 /// a tile.
 pub(crate) struct FirstPass {
-    /// The DCTs by log2 height and log2 width, from 4 to 64 samples; those of
-    /// the rectangles only for a screen key frame.
+    /// The DCTs by log2 height and log2 width, from 4 to 64 samples.
     transforms: [[Option<ForwardTransform2d>; 5]; 5],
     pub(super) residual: Vec<i32>,
     coeffs: Vec<i32>,
@@ -62,13 +70,17 @@ pub(super) struct Pass<'a> {
 }
 
 impl FirstPass {
-    pub(crate) fn new(bit_depth: BitDepth, rectangles: bool) -> Self {
+    /// Whether the pass gives the partition of these frames: lossy camera
+    /// content.
+    pub(super) fn serves(preset: &PresetParams, lossless: bool) -> bool {
+        !(screen_tools_enabled(preset) || lossless)
+    }
+
+    pub(crate) fn new(bit_depth: BitDepth) -> Self {
         let dct = InverseTransform2dDim::Kernel(InverseTransform1dType::Dct);
         let transform = |log2_h: usize, log2_w: usize| {
             let (w, h) = (log2_w as u32 + 2, log2_h as u32 + 2);
-            (rectangles || w == h)
-                .then(|| ForwardTransform2d::new(w, h, dct, dct, bit_depth).ok())
-                .flatten()
+            ForwardTransform2d::new(w, h, dct, dct, bit_depth).ok()
         };
         let area = MAX_SIDE * MAX_SIDE;
         Self {
@@ -80,7 +92,8 @@ impl FirstPass {
     }
 
     /// The split mask of the superblock `(left, top, side)`: a square splits
-    /// when its four quadrants cost less.
+    /// when its four quadrants cost less, and into two halves when these cost
+    /// less than both.
     pub(super) fn split_mask(
         &mut self,
         syntax: &mut IntraTileSyntax,
@@ -88,7 +101,7 @@ impl FirstPass {
         motion: Option<&MotionSearch>,
         (left, top, side): (usize, usize, usize),
         (preset, context): (&PresetParams, PresetContext),
-    ) -> core::result::Result<FastSplitMask, TileWriterError> {
+    ) -> Costed<FastSplitMask> {
         let mut pass = Pass::new(self, syntax, lambda, (preset, context));
         (pass.motion, pass.mask) = (motion, FastSplitMask::new(left, top));
         pass.min_side = pass.min_side.max(8);
@@ -96,8 +109,8 @@ impl FirstPass {
         for y in (top..top + side).step_by(quarter) {
             for x in (left..left + side).step_by(quarter) {
                 pass.square((x, y, quarter))?;
-                if quarter < side && pass.mask.should_split(x, y, quarter) {
-                    pass.mask.set_split(left, top, side);
+                if quarter < side && pass.mask.split((x, y, quarter)).is_some() {
+                    pass.mask.set_split((left, top, side));
                 }
             }
         }
@@ -126,39 +139,118 @@ impl<'a> Pass<'a> {
         }
     }
 
-    /// The cost of the best quadtree of `(x, y, s)` in 1/256 bit; marks the
-    /// squares that split.
-    fn square(
-        &mut self,
-        (x, y, s): (usize, usize, usize),
-    ) -> core::result::Result<u64, TileWriterError> {
+    /// The cost of the best tree of `(x, y, s)` in 1/256 bit, and the lookahead
+    /// vector of the square; marks the squares that split.
+    fn square(&mut self, (x, y, s): (usize, usize, usize)) -> Costed<(u64, Option<WholeVector>)> {
         if x >= self.frame.0 || y >= self.frame.1 {
-            return Ok(0);
+            return Ok((0, None));
         }
-        let lambda = self.lambda;
+        let rect = (x, y, s, s);
+        let vector = self.motion.and_then(|motion| motion.open_loop_vector(rect));
         let leaf = if s <= self.max_side {
-            let price = |coeffs: &[i32], size| coefficient_cost(coeffs, lambda, size);
-            let rect = (x, y, s, s);
-            let vector = self
-                .motion
-                .and_then(|motion| Some((motion, motion.open_loop_vector(rect)?)));
-            self.leaf_cost + self.residual_cost(rect, vector, price)? as u64
+            self.leaf(rect, vector)?
         } else {
             u64::MAX
         };
-        if s <= self.min_side || leaf <= SPLIT_FLOOR * self.leaf_cost {
-            return Ok(leaf);
+        let flat = leaf <= SPLIT_FLOOR * self.leaf_cost;
+        if flat {
+            self.mask.set_flat((x, y, s));
+        }
+        if s <= self.min_side || flat {
+            return Ok((leaf, vector));
         }
         let half = s / 2;
+        let (mut costs, mut vectors) = ([0; 4], [vector; 5]);
         let mut split = 0u64;
-        for (dx, dy) in [(0, 0), (half, 0), (0, half), (half, half)] {
-            split = split.saturating_add(self.square((x + dx, y + dy, half))?);
+        for (i, (dx, dy)) in [(0, 0), (half, 0), (0, half), (half, half)]
+            .into_iter()
+            .enumerate()
+        {
             if split >= leaf {
-                return Ok(leaf);
+                return Ok((leaf, vector));
+            }
+            (costs[i], vectors[i]) = self.square((x + dx, y + dy, half))?;
+            split = split.saturating_add(costs[i]);
+        }
+        if split < leaf {
+            self.mask.set_split((x, y, s));
+        }
+        let mut best = split.min(leaf);
+        if s <= self.max_side && x + s <= self.frame.0 && y + s <= self.frame.1 {
+            best = self.cut((x, y, s), best, &costs, &vectors)?;
+        }
+        Ok((best, vector))
+    }
+
+    /// Cuts `square` in two when that costs less than `best`, whole
+    /// or in quadrants, and gives the lower cost. A half is one leaf or two
+    /// quadrants. `costs` and `vectors` are those of the quadrants; the last
+    /// vector is that of the square.
+    ///
+    /// The cut leaves the least error, and a quarter of what sets the two halves
+    /// apart counts for it: an even error of the square needs no cut. The cut with
+    /// the least error alone gains 0.3% less at preset 10. The error is a SAD, or
+    /// the cost of the quadrants when the square has no vector.
+    fn cut(
+        &mut self,
+        square: (usize, usize, usize),
+        best: u64,
+        costs: &[u64; 4],
+        vectors: &[Option<WholeVector>; 5],
+    ) -> Costed<u64> {
+        let candidates = [
+            (Partition::Horz, [[0, 1], [2, 3]]),
+            (Partition::Vert, [[0, 2], [1, 3]]),
+        ]
+        .map(|(cut, pairs)| {
+            let rects = halves((square.0, square.1, square.2, square.2), cut);
+            let parts: [_; 2] = from_fn(|i| {
+                let [one, other] = pairs[i];
+                let pair = costs[one] + costs[other];
+                let vectors = [vectors[4], vectors[one], vectors[other]];
+                let (error, vector) = self.least_sad(rects[i], vectors).unwrap_or((pair, None));
+                (error, rects[i], vector, pair)
+            });
+            let (first, second) = (parts[0].0, parts[1].0);
+            (first + second - first.abs_diff(second) / 4, cut, parts)
+        });
+        let [rows, columns] = candidates;
+        let (_, cut, parts) = if columns.0 < rows.0 { columns } else { rows };
+        let mut cost = HALVES_COST;
+        let mut whole = [true; 2];
+        for ((_, rect, vector, pair), whole) in parts.into_iter().zip(&mut whole) {
+            let leaf = self.leaf(rect, vector)?;
+            *whole = leaf <= pair;
+            cost += leaf.min(pair);
+            if cost >= best {
+                return Ok(best);
             }
         }
-        self.mask.set_split(x, y, s);
-        Ok(split)
+        self.mask.set_halves(square, cut, whole);
+        Ok(cost)
+    }
+
+    /// The vector with the lowest SAD for `rect`, after that SAD; `None` when the
+    /// first of `vectors`, that of the square, is.
+    fn least_sad(
+        &self,
+        rect: LumaRect,
+        vectors: [Option<WholeVector>; 3],
+    ) -> Option<(u64, Option<WholeVector>)> {
+        let motion = self.motion.filter(|_| vectors[0].is_some())?;
+        (0..3)
+            .filter(|&i| !vectors[..i].contains(&vectors[i]))
+            .filter_map(|i| Some((motion.whole_sad(vectors[i]?, rect)?, vectors[i])))
+            .min_by_key(|&(sad, _)| sad)
+    }
+
+    /// The cost of `rect` as one leaf that `vector` predicts, or its neighbours
+    /// without one, in 1/256 bit.
+    fn leaf(&mut self, rect: LumaRect, vector: Option<WholeVector>) -> Costed<u64> {
+        let (lambda, backend) = (self.lambda, self.syntax.samples.backend());
+        let price = |coeffs: &[i32], size| coefficient_cost(backend, coeffs, lambda, size);
+        let cost = self.residual_cost(rect, self.motion.zip(vector), price)?;
+        Ok(self.leaf_cost + cost as u64)
     }
 
     /// `D / lambda + R` of the [`Samples::open_loop_residual`] of `rect` coded
@@ -173,7 +265,7 @@ impl<'a> Pass<'a> {
         rect: LumaRect,
         vector: Option<(&MotionSearch, WholeVector)>,
         price: impl Fn(&[i32], (u32, u32)) -> [f32; 2],
-    ) -> core::result::Result<f32, TileWriterError> {
+    ) -> Costed<f32> {
         let (_, _, w, h) = rect;
         let FirstPass {
             transforms,
@@ -192,24 +284,37 @@ impl<'a> Pass<'a> {
         }
         let coeffs = &mut coeffs[..transform.coeff_width() * transform.coeff_height()];
         kernels()
-            .forward_transform_2d(transform, residual, coeffs)
+            .forward_transform_2d(samples.backend(), transform, residual, coeffs)
             .map_err(kernel)?;
 
         let [mut cost, coded] = price(coeffs, (log2_w, log2_h));
         if w.max(h) == MAX_SIDE {
-            let sse: u32 = residual.iter().map(|error| (error * error) as u32).sum();
+            let sse = residual_energy(samples.backend(), residual);
             cost += (sse as f32 * sample_unit(self.lambda) - coded).max(0.0);
         }
         Ok(cost)
     }
 }
 
+/// The halves of `(x, y, w, h)` under `partition`.
+pub(super) fn halves((x, y, w, h): LumaRect, partition: Partition) -> [LumaRect; 2] {
+    match partition {
+        Partition::Horz => [(x, y, w, h / 2), (x, y + h / 2, w, h / 2)],
+        _ => [(x, y, w / 2, h), (x + w / 2, y, w / 2, h)],
+    }
+}
+
 /// The cost of the DCT or ADST coefficients of a `2^log2_w x 2^log2_h` block in
 /// 1/256 bit, when each costs its energy or [`LEVEL_COST`], whichever is lower,
 /// and the cost of all their energy.
-pub(super) fn coefficient_cost(coeffs: &[i32], lambda: Lambda, size: (u32, u32)) -> [f32; 2] {
+pub(super) fn coefficient_cost(
+    backend: SimdBackend,
+    coeffs: &[i32],
+    lambda: Lambda,
+    size: (u32, u32),
+) -> [f32; 2] {
     let in_bits = coefficient_unit(lambda, size);
-    limited_energy(coeffs, LEVEL_COST as f32 / in_bits).map(|energy| energy * in_bits)
+    limited_energy(backend, coeffs, LEVEL_COST as f32 / in_bits).map(|energy| energy * in_bits)
 }
 
 /// The cost of one unit of squared sample error in 1/256 bit.
@@ -232,21 +337,36 @@ mod tests {
     use crate::intra_frame::IntraFrameCoder;
     use crate::kernels::motion::Motion;
     use crate::padded_source::Source;
-    use crate::preset::PRESETS;
+    use crate::preset::{Levels, PRESETS};
     use crate::{Config, Preset, SourceFrame};
 
     const SIDE: usize = 64;
     /// The frame is wider than the superblock, so that vectors stay inside it.
     const WIDTH: usize = 2 * SIDE;
 
-    /// The squares of the first superblock that split, as `(x, y, side)`, in a
-    /// frame of `luma` after a frame of `reference`, with the full-sample vector `vector(x)` in
-    /// the lookahead cell that starts at column `x`.
-    fn splits(
+    /// The mask of the first superblock in the frame of [`at_superblock`].
+    fn mask(
         reference: impl Fn(usize, usize) -> u16,
         luma: impl Fn(usize, usize) -> u16,
-        vector: impl Fn(usize) -> i16,
-    ) -> Vec<(usize, usize, usize)> {
+        vector: Option<&dyn Fn(usize, usize) -> i16>,
+    ) -> FastSplitMask {
+        let presets = (&PRESETS[10], PresetContext::default());
+        at_superblock(reference, luma, vector, |syntax, lambda, motion| {
+            FirstPass::new(BitDepth::Eight)
+                .split_mask(syntax, lambda, motion, (0, 0, SIDE), presets)
+                .unwrap()
+        })
+    }
+
+    /// Runs `run` at the first superblock in a frame of `luma` after a frame of
+    /// `reference`, with the full-sample vector `(vector(x, y), 0)` in the lookahead cell
+    /// at `(x, y)`, or without vectors.
+    fn at_superblock<T>(
+        reference: impl Fn(usize, usize) -> u16,
+        luma: impl Fn(usize, usize) -> u16,
+        vector: Option<&dyn Fn(usize, usize) -> i16>,
+        run: impl FnOnce(&mut IntraTileSyntax, Lambda, Option<&MotionSearch>) -> T,
+    ) -> T {
         let mut config = Config::new(WIDTH as u32, SIDE as u32);
         config.preset = Preset::new(10).unwrap();
         let frame = |pts, luma: &dyn Fn(usize, usize) -> u16| {
@@ -273,30 +393,33 @@ mod tests {
         let padded = Source::new(&frame(1, &luma), config.chroma, WIDTH, SIDE);
         writer.syntax_mut().samples.set_source(&padded).unwrap();
         let lambda = Lambda::from_qindex(120, config.bit_depth).unwrap();
-        let field = Arc::new(FrameMotion::from_fn((2, 1), |size, col, _| Motion {
-            sad: 0,
-            mv: [vector(col * (8 << size)), 0],
-        }));
-        let motion =
+        let motion = vector.map(|vector| {
+            let field = Arc::new(FrameMotion::from_fn((2, 1), |size, col, row| Motion {
+                sad: 0,
+                mv: [vector(col * (8 << size), row * (8 << size)), 0],
+            }));
             MotionSearch::new(writer.syntax(), &padded, presets, lambda, vec![Some(field)])
                 .unwrap()
-                .unwrap();
-        let mask = FirstPass::new(config.bit_depth, false)
-            .split_mask(
-                writer.syntax_mut(),
-                lambda,
-                Some(&motion),
-                (0, 0, SIDE),
-                presets,
-            )
-            .unwrap();
+                .unwrap()
+        });
+        run(writer.syntax_mut(), lambda, motion.as_ref())
+    }
+
+    /// The squares `(x, y, side)` that split in `mask`, and how.
+    fn splits(mask: &FastSplitMask) -> Vec<((usize, usize, usize), Partition)> {
         [64, 32, 16]
             .into_iter()
             .flat_map(|s| {
                 (0..SIDE * SIDE / (s * s)).map(move |i| (i * s % SIDE, i * s / SIDE * s, s))
             })
-            .filter(|&(x, y, s)| mask.should_split(x, y, s))
+            .filter_map(|square| Some((square, mask.split(square)?)))
             .collect()
+    }
+
+    /// The mask of a textured frame that moves by `vector`.
+    fn moved(vector: &dyn Fn(usize, usize) -> i16) -> FastSplitMask {
+        let luma = |x: usize, y: usize| texture((x as i32 + i32::from(vector(x, y))) as usize, y);
+        mask(texture, luma, Some(vector))
     }
 
     fn texture(x: usize, y: usize) -> u16 {
@@ -306,13 +429,13 @@ mod tests {
     #[test]
     fn a_smooth_change_of_a_moving_area_keeps_one_block() {
         let shaded = |x: usize, y: usize| texture(x + 3, y) + (x + y) as u16 / 8;
-        assert_eq!(splits(texture, shaded, |_| 3), []);
+        let mask = mask(texture, shaded, Some(&|_, _| 3));
+        assert_eq!(splits(&mask), []);
+        assert!(mask.is_flat((0, 0, SIDE)));
     }
 
     #[test]
-    fn only_the_squares_on_the_edge_of_two_motions_split() {
-        let vector = |x: usize| if x < 40 { 3 } else { -5 };
-        let moved = |x: usize, y: usize| texture((x as i32 + i32::from(vector(x))) as usize, y);
+    fn only_the_blocks_on_the_edge_of_two_motions_split() {
         let expected = [
             (0, 0, 64),
             (32, 0, 32),
@@ -322,7 +445,99 @@ mod tests {
             (32, 32, 16),
             (32, 48, 16),
         ];
-        assert_eq!(splits(texture, moved, vector), expected);
+        let mask = moved(&|x, _| if x < 40 { 3 } else { -5 });
+        let expected = expected.map(|square| (square, Partition::Vert));
+        assert_eq!(splits(&mask), expected);
+        assert!(!mask.keeps_half((32, 0), (5, 6)), "it has quadrants");
+        assert!(mask.is_flat((0, 0, 32)) && !mask.is_flat((32, 0, 32)));
+    }
+
+    #[test]
+    fn an_edge_through_the_middle_leaves_two_halves() {
+        let root = (0, 0, SIDE);
+        for (cut, mask, second) in [
+            (
+                Partition::Horz,
+                moved(&|_, y| if y < 32 { 3 } else { 9 }),
+                (0, 32),
+            ),
+            (
+                Partition::Vert,
+                moved(&|x, _| if x < 32 { 3 } else { 9 }),
+                (32, 0),
+            ),
+        ] {
+            let size = if cut == Partition::Horz {
+                (6, 5)
+            } else {
+                (5, 6)
+            };
+            assert_eq!(splits(&mask), [(root, cut)]);
+            assert!(mask.keeps_half((0, 0), size) && mask.keeps_half(second, size));
+            assert!(!mask.keeps_half((0, 0), (size.1, size.0)), "the other cut");
+        }
+        let corner = moved(&|x, y| [3, 9 - x as i16 / 32 * 14][y / 32]);
+        assert_eq!(splits(&corner), [(root, Partition::Horz)]);
+        assert!(corner.keeps_half((0, 0), (6, 5)) && !corner.keeps_half((0, 32), (6, 5)));
+    }
+
+    #[test]
+    fn a_frame_without_vectors_cuts_texture_from_flat_samples() {
+        let below = mask(
+            texture,
+            |x, y| if y < 32 { 90 } else { texture(x, y) },
+            None,
+        );
+        let beside = mask(
+            texture,
+            |x, y| if x < 32 { 90 } else { texture(x, y) },
+            None,
+        );
+        assert_eq!(below.split((0, 0, SIDE)), Some(Partition::Horz));
+        assert!(below.keeps_half((0, 0), (6, 5)));
+        assert_eq!(beside.split((0, 0, SIDE)), Some(Partition::Vert));
+        assert!(beside.keeps_half((0, 0), (5, 6)));
+    }
+
+    #[test]
+    fn only_lossy_camera_content_takes_the_levels_of_the_transforms() {
+        let with = |set: fn(&mut PresetParams)| {
+            let mut preset = PRESETS[6];
+            set(&mut preset);
+            preset
+        };
+        let camera = with(|_| {});
+        let every = with(|preset| preset.pd_window = Levels::all(255));
+        let window = with(|preset| {
+            preset.pd_window = Levels::all(6);
+            preset.fast_partition = Levels::all(0);
+        });
+        let screen = with(|preset| preset.intrabc = true);
+        let still: &dyn Fn(usize, usize) -> i16 = &|_, _| 3;
+        for (name, preset, qindex, vector, expected) in [
+            ("motion", &camera, 120, Some(still), Some(true)),
+            ("no motion", &camera, 120, None, Some(true)),
+            ("lossless", &camera, 0, None, Some(false)),
+            ("screen tools", &screen, 120, None, Some(false)),
+            ("the window alone", &window, 120, Some(still), Some(true)),
+            ("the window without motion", &window, 120, None, None),
+            ("fast partition alone", &every, 120, None, Some(true)),
+        ] {
+            let moved = |x, y| texture(x + 3, y);
+            let levels = at_superblock(texture, moved, vector, |syntax, lambda, motion| {
+                let coder =
+                    SourceResidualCoder::new((1, 1), qindex, BitDepth::Eight, preset, lambda);
+                let rect = Some((0, 0, SIDE));
+                let presets = (preset, PresetContext::default());
+                let open_loop = (motion, &[][..]);
+                guide_levels(&mut None, syntax, &coder, open_loop, rect, lambda, presets).unwrap()
+            });
+            assert_eq!(
+                levels.map(|levels| levels.cuts.is_some()),
+                expected,
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -335,9 +550,14 @@ mod tests {
             let mut coeffs = vec![0; 64];
             let kernels = kernels();
             kernels
-                .forward_transform_2d(&transform, &residual, &mut coeffs)
+                .forward_transform_2d(
+                    crate::test_simd_backend(),
+                    &transform,
+                    &residual,
+                    &mut coeffs,
+                )
                 .unwrap();
-            coefficient_cost(&coeffs, lambda, (3, 3))[0]
+            coefficient_cost(crate::test_simd_backend(), &coeffs, lambda, (3, 3))[0]
         };
         let [dct, adst] = [InverseTransform1dType::Dct, InverseTransform1dType::Adst]
             .map(InverseTransform2dDim::Kernel);

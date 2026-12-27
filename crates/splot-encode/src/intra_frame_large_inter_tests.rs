@@ -470,9 +470,7 @@ fn compound_and_skip_mode_large_leaves_decode_to_the_writer_recon() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_large_inter_leaves_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (chroma, bit_depth) in [
         (PixelFormat::Yuv420, BitDepth::Eight),
         (PixelFormat::Yuv422, BitDepth::Ten),

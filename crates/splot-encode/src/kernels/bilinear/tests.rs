@@ -58,12 +58,19 @@ fn check<T: ReconSample>(
         let pred = &pred[..(last + usize::from(yf != 0)) * sb + w + usize::from(xf != 0)];
         if w <= 64 {
             let sad = sad_scalar((src, sa), (pred, sb), (w, h), (xf, yf), step);
-            let got = fast_bilinear_sad((src, sa), (pred, sb), dims, (xf, yf), step);
+            let got = fast_bilinear_sad(
+                crate::simd_backend(),
+                (src, sa),
+                (pred, sb),
+                dims,
+                (xf, yf),
+                step,
+            );
             assert_eq!(got, sad, "SAD of every {step}. row, {case}");
         }
         if step == 1 {
             let mut out: Vec<T> = samples(w * h, 1);
-            fast_bilinear_predict(pred, sb, &mut out, dims, (xf, yf));
+            fast_bilinear_predict(crate::simd_backend(), pred, sb, &mut out, dims, (xf, yf));
             let expected = predict_scalar((pred, sb), (w, h), (xf, yf));
             assert!(out.iter().map(|x| x.to_u16()).eq(expected), "{case}");
         }
@@ -85,7 +92,14 @@ fn check_halves<T: ReconSample>(
         let pred = &pred[..last * sb + w + 2 * beside];
         let expected = [0, beside]
             .map(|start| sad_scalar((src, sa), (&pred[start..], sb), (w, h), frac, step));
-        let got = half_sample_sads((src, sa), (pred, sb), dims, beside, step);
+        let got = half_sample_sads(
+            crate::simd_backend(),
+            (src, sa),
+            (pred, sb),
+            dims,
+            beside,
+            step,
+        );
         assert_eq!(
             got, expected,
             "{w}x{h}, strides {sa} and {sb}, step {step}, {frac:?}"
@@ -109,7 +123,13 @@ fn check_random<T: ReconSample>(
 
 fn check_average<T: ReconSample>((w, h): (usize, usize), seed: u32) {
     let [a, b, mut out] = [seed, !seed, 1].map(|seed| samples::<T>(w * h, seed));
-    rounded_average(&a, &b, &mut out, BlockDims::new(w, h).unwrap());
+    rounded_average(
+        crate::simd_backend(),
+        &a,
+        &b,
+        &mut out,
+        BlockDims::new(w, h).unwrap(),
+    );
     let expected = a
         .iter()
         .zip(&b)
@@ -165,4 +185,10 @@ fn check_extremes<T: ReconSample>(max: u16) {
 fn every_phase_is_exact_at_the_sample_limits() {
     check_extremes::<u8>(255);
     check_extremes::<u16>(1023);
+    check(
+        (&vec![0u16; 128 * 64], 64),
+        (&vec![1023; 128 * 65], 65),
+        (64, 64),
+        (4, 4),
+    );
 }

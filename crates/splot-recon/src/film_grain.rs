@@ -196,7 +196,7 @@ struct PlaneNoise {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct ChromaMix {
+pub(super) struct ChromaMix {
     luma_mult: i16,
     mult: i16,
     offset: i32,
@@ -224,6 +224,8 @@ fn synthesize<S: Simd, T: ReconSample>(
     grain: &ActiveFilmGrain<'_>,
     spare: &mut FramePlaneSamples<T>,
 ) -> Result<[GrainDestination<T>; 3]> {
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = backend;
     let (model, bit_depth, num_planes, pool) = (
         grain.model,
         geometry.bit_depth,
@@ -328,7 +330,7 @@ fn synthesize<S: Simd, T: ReconSample>(
                     let row_start = luma_num << stripe_shift;
                     let rows =
                         (1 << stripe_shift).min(geometry.heights[plane].saturating_sub(row_start));
-                    if rows > 0 && plane_width * rows >= 4096 {
+                    if rows > 0 {
                         validate_noise_max::<T>(params.max)?;
                         let cfg = avx512::StripeV4Params {
                             plane,
@@ -391,11 +393,6 @@ fn synthesize<S: Simd, T: ReconSample>(
                         }
                     }
                 }
-                let row_backend = if plane_width >= 128 {
-                    backend
-                } else {
-                    backend.without_avx512()
-                };
                 for stripe_row in 0..(1 << stripe_shift) {
                     let row = (luma_num << stripe_shift) + stripe_row;
                     if row >= geometry.heights[plane] {
@@ -421,15 +418,7 @@ fn synthesize<S: Simd, T: ReconSample>(
                                 _ => [23, 22],
                             };
                             let blended = &mut scratch.noise[..plane_width];
-                            blend_noise_row(
-                                simd,
-                                row_backend,
-                                blended,
-                                old,
-                                fresh,
-                                weights,
-                                grain_range,
-                            );
+                            blend_noise_row(simd, blended, old, fresh, weights, grain_range);
                             blended
                         } else {
                             fresh
@@ -440,14 +429,13 @@ fn synthesize<S: Simd, T: ReconSample>(
                         &plane_noise.lut,
                     );
                     if plane == 0 {
-                        add_luma_noise_row(simd, row_backend, output, src, lut, noise_row, params)?;
+                        add_luma_noise_row(simd, output, src, lut, noise_row, params)?;
                         continue;
                     }
                     let luma = sources[0].row(row << geometry.sub_y);
                     let index = &mut scratch.index[..plane_width];
                     chroma_index_row(
                         simd,
-                        row_backend,
                         index,
                         src,
                         luma,
@@ -456,8 +444,8 @@ fn synthesize<S: Simd, T: ReconSample>(
                         bit_depth,
                     )?;
                     let scale = &mut scratch.scale[..plane_width];
-                    scale_index_row(simd, row_backend, scale, index, lut);
-                    add_noise_row(simd, row_backend, output, src, scale, noise_row, params)?;
+                    scale_index_row(simd, scale, index, lut);
+                    add_noise_row(simd, output, src, scale, noise_row, params)?;
                 }
             }
         }
@@ -576,7 +564,6 @@ impl ScaleLut {
 
 fn chroma_index_row<S: Simd, T: ReconSample>(
     simd: S,
-    backend: SimdBackend,
     index: &mut [i16],
     chroma: &[T],
     luma: &[T],
@@ -590,24 +577,6 @@ fn chroma_index_row<S: Simd, T: ReconSample>(
         return Err(len_err(needed, luma.len()));
     }
     let max_index = (1_i32 << bit_depth) - 1;
-    #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = backend.avx512_v4()
-        && columns >= 32
-    {
-        if let (Some(chroma), Some(luma)) = (T::u8_slice(chroma), T::u8_slice(luma)) {
-            crate::avx512_v4::film_grain_chroma_index_u8(
-                v4, index, chroma, luma, sub_x, mix, max_index,
-            );
-            return Ok(());
-        } else if let (Some(chroma), Some(luma)) = (T::u16_slice(chroma), T::u16_slice(luma)) {
-            crate::avx512_v4::film_grain_chroma_index_u16(
-                v4, index, chroma, luma, sub_x, mix, max_index,
-            );
-            return Ok(());
-        }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = backend;
     if let (Some(chroma), Some(luma)) = (T::u8_slice(chroma), T::u8_slice(luma)) {
         chroma_index_lanes(simd, index, chroma, luma, sub_x, mix, max_index);
     } else if let (Some(chroma), Some(luma)) = (T::u16_slice(chroma), T::u16_slice(luma)) {
@@ -767,7 +736,7 @@ fn chroma_index_lanes<S: Simd, L: GrainLanes>(
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct NoiseParams {
+pub(super) struct NoiseParams {
     shift: u8,
     min: i32,
     max: i32,
@@ -789,7 +758,6 @@ fn validate_noise_max<T: ReconSample>(max: i32) -> Result<()> {
 #[inline(always)]
 fn add_noise_row<S: Simd, T: ReconSample>(
     simd: S,
-    backend: SimdBackend,
     dst: &mut [T],
     src: &[T],
     scale: &[i16],
@@ -797,20 +765,6 @@ fn add_noise_row<S: Simd, T: ReconSample>(
     params: NoiseParams,
 ) -> Result<()> {
     validate_noise_max::<T>(params.max)?;
-    #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = backend.avx512_v4()
-        && dst.len().min(src.len()).min(scale.len()).min(noise.len()) >= 32
-    {
-        if let (Some(dst), Some(src)) = (T::u8_slice_mut(dst), T::u8_slice(src)) {
-            crate::avx512_v4::film_grain_add_noise_u8(v4, dst, src, scale, noise, params);
-            return Ok(());
-        } else if let (Some(dst), Some(src)) = (T::u16_slice_mut(dst), T::u16_slice(src)) {
-            crate::avx512_v4::film_grain_add_noise_u16(v4, dst, src, scale, noise, params);
-            return Ok(());
-        }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = backend;
     if let (Some(dst), Some(src)) = (T::u8_slice_mut(dst), T::u8_slice(src)) {
         add_noise_lanes(simd, dst, src, scale, noise, params);
     } else if let (Some(dst), Some(src)) = (T::u16_slice_mut(dst), T::u16_slice(src)) {
@@ -884,7 +838,6 @@ fn add_noise_lanes<S: Simd, L: GrainLanes>(
 
 fn blend_noise_row<S: Simd>(
     simd: S,
-    backend: SimdBackend,
     output: &mut [i16],
     old: &[i16],
     new: &[i16],
@@ -892,22 +845,6 @@ fn blend_noise_row<S: Simd>(
     (grain_min, grain_max): (i32, i32),
 ) {
     let len = output.len().min(old.len()).min(new.len());
-    #[cfg(target_arch = "x86_64")]
-    if let Some(v4) = backend.avx512_v4()
-        && len >= 32
-    {
-        crate::avx512_v4::film_grain_blend_row(
-            v4,
-            output,
-            old,
-            new,
-            weights,
-            (grain_min, grain_max),
-        );
-        return;
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = backend;
     splot_core::in_scope!(simd, {
         let low = i16x16::splat(simd, grain_min as i16);
         let high = i16x16::splat(simd, grain_max as i16);

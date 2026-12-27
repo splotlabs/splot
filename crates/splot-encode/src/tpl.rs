@@ -12,10 +12,8 @@
 //! importance is `(intra + received) / intra` over all its blocks. Its qindex
 //! decrease is `12 * log2(importance)`: the § 7.14.2 quantizer step doubles
 //! every 24 qindex, so the step shrinks by `sqrt(importance)` and `lambda`,
-//! which goes with the squared step, by `importance`. The frame keeps the
-//! [`LAYER_DECREASE_PERCENT`] share of its layer of that decrease, bounded at
-//! [`MAX_TPL_QINDEX_DECREASE`], and deeper layers of the mini-GOP add
-//! [`LAYER_QINDEX_OFFSET`] per layer.
+//! which goes with the squared step, by `importance`. The importance of a frame
+//! falls with its layer in the mini-GOP on its own, see `qindex_offset`.
 //!
 //! The superblocks of the key and base frames move around the frame qindex by
 //! a second importance, in units of quantization noise. With `D = q^2 / 12` the
@@ -29,6 +27,10 @@
 //! share of a block's coefficients that the quantizer leaves: a flat block
 //! costs no bits, so its move must not push up the blocks that do.
 
+mod importance;
+
+pub(crate) use importance::{FrameImportance, SuperblockImportance, superblock_quant};
+
 use std::collections::BTreeMap;
 
 use crate::encoder_syntax::dct_recon_params;
@@ -41,15 +43,27 @@ use crate::lookahead::{BLOCK, BlockMotion, Lookahead};
 use crate::rate_control::FrameType;
 use crate::rd::log2_q8;
 
-/// The largest qindex decrease the model gives a frame.
+/// The largest qindex decrease the model gives a frame between the base frames, and a
+/// superblock.
 pub(crate) const MAX_TPL_QINDEX_DECREASE: i32 = 32;
-/// The qindex increase per mini-GOP layer below the top one.
-pub(crate) const LAYER_QINDEX_OFFSET: i32 = 2;
-/// The share of its importance decrease a frame keeps, in percent, by mini-
-/// GOP layer (key and base frames first); deeper layers keep the last.
-const LAYER_DECREASE_PERCENT: [i32; 4] = [100, 50, 25, 0];
-const PYRAMID_DECREASE_PERCENT: [i32; 6] = [100, 50, 25, 12, 6, 0];
-const PYRAMID_LAYER_STEP: i32 = 2;
+/// The largest qindex decrease of a base frame.
+const MAX_BASE_DECREASE: i32 = 38;
+/// The largest qindex decrease of a key frame.
+const MAX_KEY_DECREASE: i32 = 56;
+/// The largest qindex decrease of a key frame in percent of the base qindex.
+const MAX_KEY_DECREASE_PERCENT: i32 = 45;
+/// The qindex offset of a frame that passes nothing on.
+const UNUSED_FRAME_OFFSET: i32 = 3;
+/// The qindex offset of a base frame that passes nothing on.
+const UNUSED_BASE_OFFSET: i32 = 4;
+/// The share of its importance decrease that a frame between the base frames and
+/// the last layer keeps, in percent.
+const MIDDLE_DECREASE_PERCENT: i32 = 75;
+/// What mini-GOPs with layers add to every offset, so that the coarse and the fine
+/// frames balance: a constant quality gives about the rate that it gives without.
+const PYRAMID_RAISE: i32 = 6;
+/// How many mini-GOPs like the last one the model assumes after the window.
+const MINI_GOPS_AFTER_WINDOW: usize = 2;
 /// The smallest complexity a block adds: even a perfect prediction costs
 /// mode and vector bits.
 const MIN_BLOCK_COMPLEXITY: u32 = 128;
@@ -100,6 +114,17 @@ pub(crate) struct BlockImportance {
     pub(crate) frames: BTreeMap<u64, Vec<BlockLog>>,
 }
 
+impl BlockImportance {
+    /// The importance of the blocks of `display_index`, a key or base frame.
+    pub(crate) fn frame(&self, display_index: u64) -> Option<FrameImportance<'_>> {
+        Some(FrameImportance {
+            logs: self.frames.get(&display_index)?,
+            grid: self.grid,
+            strength: self.strength,
+        })
+    }
+}
+
 /// The mean squared error, in 1/16 at 8 bits, of a uniform quantizer with the
 /// § 7.14.2 luma AC step of `qindex`.
 pub(crate) fn quantization_noise(qindex: u16, bit_depth: BitDepth) -> u32 {
@@ -113,8 +138,12 @@ pub(crate) fn quantization_noise(qindex: u16, bit_depth: BitDepth) -> u32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct TplOptions {
     pub(crate) dpb_multi_ref: bool,
-    pub(crate) pyramid_qp: bool,
     pub(crate) base_q8: Option<u8>,
+    /// Whether the mini-GOPs have layers. Without them all frames count alike.
+    pub(crate) layered: bool,
+    /// Whether mini-GOPs with layers follow the plan in the same scene, as far as
+    /// the window shows it.
+    pub(crate) goes_on: bool,
     /// The [`quantization_noise`] of the frames.
     pub(crate) noise: u32,
 }
@@ -137,7 +166,7 @@ impl DpbRefs {
 
     fn next_refs(&mut self, frame: &GopFrame) -> [Option<u64>; 4] {
         let display = frame.display_index;
-        if frame.frame_type == FrameType::Key && !frame.open_loop {
+        if frame.starts_scene() {
             self.slots = [None; 16];
             self.external_anchor = None;
             self.open_loop_key = None;
@@ -215,13 +244,9 @@ pub(crate) fn analyze(
         let display = frame.display_index;
         let refs: [Option<u64>; 4] = if options.dpb_multi_ref {
             let refs = dpb.next_refs(frame);
-            if frame.frame_type == FrameType::Key {
-                [None; 4]
-            } else {
-                refs
-            }
+            if frame.is_intra() { [None; 4] } else { refs }
         } else {
-            if frame.frame_type == FrameType::Key {
+            if frame.frame_type == FrameType::Key || frame.starts_scene() {
                 coded.clear();
             }
             let past = coded.iter().filter(|&&d| d < display).max().copied();
@@ -235,36 +260,120 @@ pub(crate) fn analyze(
         references.push(refs);
     }
     lookahead.prefetch_pairs(&pairs);
-    propagate(lookahead, plan, &references, options)
+    let window = Window {
+        lookahead,
+        plan,
+        references: &references,
+        coded_before,
+        noise: options.noise,
+    };
+    propagate(&window, options)
 }
 
-/// An external reference still shares tied costs even though it has no
-/// receiving grid in this window.
-fn propagate(
-    lookahead: &Lookahead,
-    plan: &[GopFrame],
-    references: &[[Option<u64>; 4]],
-    options: TplOptions,
-) -> Vec<TplFrame> {
+/// The base frame that ends a window with frames after it. Without them it would
+/// count as unused, although every later mini-GOP predicts from it.
+fn cut_off_base(plan: &[GopFrame], goes_on: bool) -> Option<usize> {
+    let last = plan.iter().rposition(|frame| frame.layer == 0)?;
+    (goes_on && !plan[last].is_intra()).then_some(last)
+}
+
+/// Walks the plan backwards, with one grid of [`Received`] for each frame and a
+/// last one for the frame coded before the window.
+fn propagate(window: &Window<'_>, options: TplOptions) -> Vec<TplFrame> {
+    let (lookahead, plan) = (window.lookahead, window.plan);
     let (cols, rows) = lookahead.grid();
     let blocks = cols * rows;
-    let (covered, satd) = lookahead.full_units;
-    let floor = covered * u64::from(MIN_BLOCK_COMPLEXITY);
-    let mut received = vec![vec![Received::default(); blocks]; plan.len()];
-    let mut complexity = vec![0u64; plan.len()];
-    let mut block_importance = vec![Vec::new(); plan.len()];
-    for (slot, frame) in plan.iter().enumerate().rev() {
-        let display = frame.display_index;
-        let Some(intra) = lookahead.intra(display) else {
-            complexity[slot] = blocks as u64 * floor;
-            continue;
+    let mut received = vec![vec![Received::default(); blocks]; plan.len() + 1];
+    if let Some(last) = cut_off_base(plan, options.goes_on) {
+        let before = plan[..last].iter().rposition(|frame| frame.layer == 0);
+        let before = before.unwrap_or(plan.len());
+        for _ in 0..MINI_GOPS_AFTER_WINDOW {
+            for slot in (last..plan.len()).rev() {
+                window.pass_on(slot, &mut received);
+            }
+            received.swap(last, before);
+            for (slot, grid) in received.iter_mut().enumerate() {
+                if slot != last {
+                    grid.fill(Received::default());
+                }
+            }
+        }
+    }
+    let mut passed: Vec<Passed> = (0..plan.len())
+        .rev()
+        .map(|slot| window.pass_on(slot, &mut received))
+        .collect();
+    passed.reverse();
+    let raise = if options.layered { PYRAMID_RAISE } else { 0 };
+    plan.iter()
+        .zip(passed)
+        .zip(&received)
+        .map(|((frame, passed), received)| {
+            let costs = lookahead.intra(frame.display_index).unwrap_or(&[]);
+            let intra: u64 = costs.iter().map(|&c| u64::from(c)).sum();
+            let gained: u64 = received.iter().map(|r| r.cost).sum();
+            let importance_q8 = (((intra + gained) << 8) / intra.max(1)).max(1 << 8);
+            let octaves_q8 = u64::from(log2_ratio(importance_q8));
+            let decrease = ((octaves_q8 * QINDEX_PER_IMPORTANCE_OCTAVE + 128) >> 8) as i32;
+            TplFrame {
+                display_index: frame.display_index,
+                complexity: passed.complexity,
+                min_complexity: blocks as u64 * u64::from(MIN_BLOCK_COMPLEXITY),
+                qindex_offset: qindex_offset(decrease, frame, raise, options.base_q8) as i16,
+                block_importance: if frame.layer == 0 {
+                    passed.importance
+                } else {
+                    Vec::new()
+                },
+            }
+        })
+        .collect()
+}
+
+/// What [`Window::pass_on`] found about a frame.
+struct Passed {
+    complexity: u64,
+    importance: Vec<BlockLog>,
+}
+
+/// The frames that the model walks backwards.
+struct Window<'a> {
+    lookahead: &'a Lookahead,
+    plan: &'a [GopFrame],
+    references: &'a [[Option<u64>; 4]],
+    coded_before: Option<u64>,
+    noise: u32,
+}
+
+impl Window<'_> {
+    /// The grid of the frame `display`: its place in the plan, or the last one for
+    /// the frame coded before the window.
+    fn target(&self, display: u64) -> Option<usize> {
+        let place = self.plan.iter().position(|f| f.display_index == display);
+        place.or((Some(display) == self.coded_before).then_some(self.plan.len()))
+    }
+
+    /// Adds to `received` what the blocks of the frame at `slot` pass on to their
+    /// references. A reference without a grid still takes its share of a tie.
+    fn pass_on(&self, slot: usize, received: &mut [Vec<Received>]) -> Passed {
+        let (cols, rows) = self.lookahead.grid();
+        let floor = u64::from(MIN_BLOCK_COMPLEXITY);
+        let display = self.plan[slot].display_index;
+        let Some(intra) = self.lookahead.intra(display) else {
+            return Passed {
+                complexity: (cols * rows) as u64 * floor,
+                importance: Vec::new(),
+            };
         };
-        let motion = references[slot].map(|r| {
-            let d = r?;
-            let motion = lookahead.motion_blocks_only(display, d)?;
-            let target = plan.iter().position(|f| f.display_index == d);
-            Some((target, motion))
+        let motion = self.references[slot].map(|reference| {
+            let reference = reference?;
+            let motion = self.lookahead.motion_blocks_only(display, reference)?;
+            Some((self.target(reference), motion))
         });
+        let mut passed = Passed {
+            complexity: 0,
+            importance: Vec::with_capacity(intra.len()),
+        };
         for (index, &cost) in intra.iter().enumerate() {
             let [first, second] = closest(
                 cost,
@@ -273,15 +382,13 @@ fn propagate(
                 }),
             );
             let best_cost = first.map_or(cost, |(_, block)| block.cost);
-            complexity[slot] += (u64::from(best_cost) * satd).max(floor);
+            passed.complexity += u64::from(best_cost).max(floor);
             let own = received[slot][index];
-            let coded_error = first.map_or_else(
-                || satd_error(u64::from(cost) * satd / covered),
-                |(_, block)| block.error,
-            );
-            block_importance[slot].push(BlockLog {
+            let coded_error =
+                first.map_or_else(|| satd_error(u64::from(cost)), |(_, block)| block.error);
+            passed.importance.push(BlockLog {
                 log2: log2_ratio((ONE + own.noise) >> 8),
-                weight: coded_weight(coded_error, options.noise),
+                weight: coded_weight(coded_error, self.noise),
             });
             let Some((_, block)) = first else {
                 continue;
@@ -289,7 +396,7 @@ fn propagate(
             let error = second.map_or(block.error, |(_, other)| block.error.min(other.error));
             let tied = second.is_some_and(|(_, other)| other.cost == best_cost);
             let cost_share = block_share(cost, best_cost, own.cost) >> u32::from(tied);
-            let noise = noise_share(own.noise, options.noise, error);
+            let noise = noise_share(own.noise, self.noise, error);
             let noise = noise >> if second.is_some() { 2 } else { 0 };
             let origin = ((index % cols) as i32, (index / cols) as i32);
             for (target, block) in [first, second].into_iter().flatten() {
@@ -310,115 +417,42 @@ fn propagate(
                 }
             }
         }
+        passed
     }
-    let mut mini_gop_max_layer = 0u8;
-    plan.iter()
-        .enumerate()
-        .map(|(node_idx, frame)| {
-            if frame.layer == 0 {
-                mini_gop_max_layer = plan[node_idx + 1..]
-                    .iter()
-                    .take_while(|n| n.layer != 0)
-                    .map(|n| n.layer)
-                    .max()
-                    .unwrap_or(0);
-            }
-            let costs = lookahead.intra(frame.display_index).unwrap_or(&[]);
-            let intra: u64 = costs.iter().map(|&c| u64::from(c)).sum();
-            let gained: u64 = received[node_idx].iter().map(|r| r.cost).sum();
-            let importance_q8 = (((intra + gained) << 8) / intra.max(1)).max(1 << 8);
-            let octaves_q8 = u64::from(log2_ratio(importance_q8));
-            let decrease = ((octaves_q8 * QINDEX_PER_IMPORTANCE_OCTAVE + 128) >> 8) as i32;
-            let offset = if frame.frame_type == FrameType::Key {
-                key_qindex_offset_for_base(decrease, options.base_q8)
-            } else if options.pyramid_qp {
-                pyramid_qindex_offset(
-                    decrease,
-                    mini_gop_max_layer,
-                    frame.frame_type,
-                    frame.layer,
-                    frame.refresh_frame_flags != 0,
-                )
+}
+
+/// The qindex offset of a frame with an importance `decrease`; `raise` is
+/// [`PYRAMID_RAISE`] in mini-GOPs with layers. The importance already falls with the
+/// depth of the layer, so no layer scales it again.
+fn qindex_offset(decrease: i32, frame: &GopFrame, raise: i32, base_q8: Option<u8>) -> i32 {
+    if frame.is_intra() {
+        return (raise - key_decrease(decrease, base_q8)).min(0);
+    }
+    raise
+        + if frame.layer == 0 {
+            if decrease == 0 {
+                UNUSED_BASE_OFFSET
             } else {
-                layer_qindex_offset(decrease, frame.layer)
-            };
-            TplFrame {
-                display_index: frame.display_index,
-                complexity: complexity[node_idx],
-                min_complexity: blocks as u64 * floor,
-                qindex_offset: offset as i16,
-                block_importance: if frame.layer == 0 {
-                    core::mem::take(&mut block_importance[node_idx])
-                } else {
-                    Vec::new()
-                },
+                -decrease.min(MAX_BASE_DECREASE)
             }
-        })
-        .collect()
-}
-
-/// Key frames anchor the entire keyint GOP rather than a single mini-GOP;
-/// when propagation persists past a single mini-GOP (`decrease > 16`), give
-/// them a deeper reduction while sparing low-propagation high-motion clips.
-fn key_qindex_offset(decrease: i32) -> i32 {
-    let extra = (decrease - 16).max(0) * 3 / 4;
-    -(decrease + extra).min(44)
-}
-
-fn key_qindex_offset_for_base(decrease: i32, base_q8: Option<u8>) -> i32 {
-    let raw = key_qindex_offset(decrease);
-    let Some(q8) = base_q8 else {
-        return raw;
-    };
-    let cap = (i32::from(q8) * 35 / 100).clamp(26, 44);
-    raw.max(-cap)
-}
-
-/// The frame qindex offset of an importance `decrease` at mini-GOP `layer`.
-fn layer_qindex_offset(decrease: i32, layer: u8) -> i32 {
-    if decrease == 0 && layer == 0 {
-        return 2 * LAYER_QINDEX_OFFSET;
-    }
-    let last = LAYER_DECREASE_PERCENT.len() - 1;
-    let percent = LAYER_DECREASE_PERCENT[usize::from(layer).min(last)];
-    let max_dec = if layer == 0 {
-        24
-    } else {
-        MAX_TPL_QINDEX_DECREASE
-    };
-    -(decrease * percent / 100).min(max_dec) + i32::from(layer) * LAYER_QINDEX_OFFSET
-}
-
-fn pyramid_qindex_offset(
-    decrease: i32,
-    mini_gop_max_layer: u8,
-    frame_type: FrameType,
-    layer: u8,
-    is_ref: bool,
-) -> i32 {
-    if frame_type == FrameType::Key {
-        return key_qindex_offset(decrease);
-    }
-    let max_dec = match mini_gop_max_layer {
-        0..=2 => 14,
-        3 => 22,
-        _ => MAX_TPL_QINDEX_DECREASE,
-    };
-    if layer == 0 {
-        return if decrease == 0 {
-            2 * LAYER_QINDEX_OFFSET
+        } else if frame.refresh_frame_flags == 0 {
+            UNUSED_FRAME_OFFSET
         } else {
-            -decrease.min(max_dec)
-        };
-    }
-    let layer_offset =
-        i32::from(layer).min(2) * PYRAMID_LAYER_STEP + i32::from(layer.saturating_sub(2));
-    if !is_ref {
-        return layer_offset;
-    }
-    let last = PYRAMID_DECREASE_PERCENT.len() - 1;
-    let percent = PYRAMID_DECREASE_PERCENT[usize::from(layer).min(last)];
-    -(decrease * percent / 100).min(max_dec) + layer_offset
+            let decrease = decrease * MIDDLE_DECREASE_PERCENT / 100;
+            let layer = i32::from(frame.layer).min(UNUSED_FRAME_OFFSET);
+            layer - decrease.min(MAX_TPL_QINDEX_DECREASE)
+        }
+}
+
+/// Key frames anchor the frames up to the next key frame, not only their mini-GOP:
+/// when the propagation persists past one mini-GOP (`decrease > 16`), their
+/// decrease grows faster, up to [`MAX_KEY_DECREASE_PERCENT`].
+fn key_decrease(decrease: i32, base_q8: Option<u8>) -> i32 {
+    let extra = (decrease - 16).max(0) * 3 / 4;
+    let cap = base_q8.map_or(MAX_KEY_DECREASE, |q8| {
+        (i32::from(q8) * MAX_KEY_DECREASE_PERCENT / 100).clamp(26, MAX_KEY_DECREASE)
+    });
+    (decrease + extra).min(cap)
 }
 
 /// A reference's plan slot, `None` outside the window, and the motion to it.
@@ -484,41 +518,6 @@ fn coded_weight(error: u32, noise: u32) -> u16 {
 /// `log2` in Q8 of a `ratio` in Q8 of at least one.
 fn log2_ratio(ratio_q8: u64) -> u16 {
     (log2_q8(u32::try_from(ratio_q8).unwrap_or(u32::MAX)) - (8 << 8)) as u16
-}
-
-/// The `(qindex offset, lambda log2 Q8)` of each superblock of a
-/// `(sb_cols, sb_rows)` grid of `sb_luma` samples from the
-/// [`TplFrame::block_importance`] `logs` of the `(cols, rows)` grid of
-/// `block_luma` blocks. A superblock moves by the weighted mean of its blocks
-/// less that of the frame, so that the frame keeps its `lambda` on average,
-/// scaled by `strength` percent and bounded at [`MAX_SUPERBLOCK_MOVE`].
-pub(crate) fn superblock_quant(
-    logs: &[BlockLog],
-    (cols, rows, block_luma): (usize, usize, usize),
-    (sb_cols, sb_rows, sb_luma): (usize, usize, usize),
-    strength: u8,
-) -> Vec<(i16, i16)> {
-    const MAX_LOG2: i32 = MAX_SUPERBLOCK_MOVE * 256 / QINDEX_PER_IMPORTANCE_OCTAVE as i32;
-    let per_sb = (sb_luma / block_luma).max(1);
-    let mean = |(sum, weight): (i64, i64)| (sum / weight.max(1)) as i32;
-    let add = |a: (i64, i64), b: (i64, i64)| (a.0 + b.0, a.1 + b.1);
-    let sums: Vec<(i64, i64)> = (0..sb_rows * sb_cols)
-        .map(|index| {
-            let (row, col) = (index / sb_cols * per_sb, index % sb_cols * per_sb);
-            (row..(row + per_sb).min(rows))
-                .flat_map(|r| (col..(col + per_sb).min(cols)).map(move |c| r * cols + c))
-                .filter_map(|i| logs.get(i))
-                .map(|b| (i64::from(b.log2) * i64::from(b.weight), i64::from(b.weight)))
-                .fold((0, 0), add)
-        })
-        .collect();
-    let frame = mean(sums.iter().copied().fold((0, 0), add));
-    sums.into_iter()
-        .map(|sum| {
-            let above = if sum.1 == 0 { 0 } else { mean(sum) - frame };
-            quant_of((-above * i32::from(strength) / 100).clamp(-MAX_LOG2, MAX_LOG2))
-        })
-        .collect()
 }
 
 /// The `(qindex offset, lambda log2 Q8)` of a superblock whose lambda moves
@@ -604,6 +603,7 @@ const MAX_SSIM_TWICE_VAR_Q4: u64 = 2 * 192 * 16;
 /// logarithm lets us select the three ranks before looking up their logs.
 #[inline(never)]
 pub(crate) fn ssim_lambda_log2(
+    backend: splot_core::simd::SimdBackend,
     source: &SourceFrame,
     grid: (usize, usize, usize),
     strength: u8,
@@ -616,8 +616,8 @@ pub(crate) fn ssim_lambda_log2(
     }
     let depth_shift = source.bit_depth().bits() - 8;
     let sb_scores = match source.planes() {
-        SourcePlanes::Eight([(luma, _), ..]) => ssim_scores(luma, size, depth_shift, grid),
-        SourcePlanes::Ten([(luma, _), ..]) => ssim_scores(luma, size, depth_shift, grid),
+        SourcePlanes::Eight([(luma, _), ..]) => ssim_scores(backend, luma, size, depth_shift, grid),
+        SourcePlanes::Ten([(luma, _), ..]) => ssim_scores(backend, luma, size, depth_shift, grid),
     };
     let (q_scale, pos_cap, min_count) = match qindex {
         Some(qp) => {
@@ -646,6 +646,7 @@ pub(crate) fn ssim_lambda_log2(
 /// The octile blend of [`ssim_lambda_log2`] of each superblock; `None` without
 /// a whole subblock. `luma` has `8 + depth_shift` bits.
 fn ssim_scores<T: ReconSample>(
+    backend: splot_core::simd::SimdBackend,
     luma: &[T],
     size: PlaneSize,
     depth_shift: u8,
@@ -656,29 +657,30 @@ fn ssim_scores<T: ReconSample>(
     let shift = 7 + 2 * depth_shift;
     let per_sb = (sb_luma / SSIM_BLOCK).max(1);
     let mut sb_vals = Vec::with_capacity(per_sb * per_sb);
-    (0..sb_rows * sb_cols)
-        .map(|index| {
+    let mut scores = Vec::with_capacity(sb_rows * sb_cols);
+    crate::kernels::encode_simd!(Some(backend), simd => {
+        for index in 0..sb_rows * sb_cols {
             let (row, col) = (index / sb_cols * per_sb, index % sb_cols * per_sb);
             sb_vals.clear();
             for r in row..(row + per_sb).min(rows) {
                 for c in col..(col + per_sb).min(cols) {
                     let at = (r * width + c) * SSIM_BLOCK;
                     let block = luma.get(at..).unwrap_or_default();
-                    let (sum, squares) = moments8x8(block, width);
+                    let (sum, squares) = moments8x8(simd, block, width);
                     let variance = (64 * squares - sum * sum) >> shift;
                     sb_vals.push(variance.min(MAX_SSIM_TWICE_VAR_Q4) as u16);
                 }
             }
             let len = sb_vals.len();
-            if len == 0 {
-                return None;
-            }
-            sb_vals.select_nth_unstable(len / 2);
-            sb_vals[..=len / 2].sort_unstable();
-            let log = |i: usize| i64::from(log2_q8(u32::from(sb_vals[i]) + 936));
-            Some((log(len / 4) + 2 * log(len * 3 / 8) + log(len / 2)) / 4)
-        })
-        .collect()
+            scores.push((len != 0).then(|| {
+                sb_vals.select_nth_unstable(len / 2);
+                sb_vals[..=len / 2].sort_unstable();
+                let log = |i: usize| i64::from(log2_q8(u32::from(sb_vals[i]) + 936));
+                (log(len / 4) + 2 * log(len * 3 / 8) + log(len / 2)) / 4
+            }));
+        }
+    });
+    scores
 }
 
 /// Adds `amount` to the blocks of `target` under block `(col, row)` moved by
@@ -716,6 +718,7 @@ mod tests {
     use core::num::NonZeroU32;
 
     use super::*;
+    use crate::test_simd_backend as backend;
 
     use crate::config::Config;
     use crate::gop::{GopPlanner, GopStep};
@@ -747,7 +750,7 @@ mod tests {
             .collect();
         let score = |plane: &[u16], depth, strength| {
             let source = luma_frame(depth, (width, height), plane);
-            ssim_lambda_log2(&source, (2, 1, 32), strength, None)
+            ssim_lambda_log2(backend(), &source, (2, 1, 32), strength, None)
         };
         let moves = score(&luma, BitDepth::Eight, 100);
         assert!(moves[0] < 0 && moves[1] > 0, "{moves:?}");
@@ -777,7 +780,11 @@ mod tests {
                 GopStep::ShowExisting { .. } => None,
             })
             .collect();
-        analyze(&mut lookahead, &plan, None, TplOptions::default())
+        let options = TplOptions {
+            layered: true,
+            ..TplOptions::default()
+        };
+        analyze(&mut lookahead, &plan, None, options)
     }
 
     /// The fast analysis gives the rate control the unit of the full one, at
@@ -811,41 +818,36 @@ mod tests {
         }
     }
 
-    /// A superblock whose blocks later frames predict from gets a lower qindex
-    /// and lambda than one that nothing predicts from. The moves average to
-    /// zero, follow the strength and stay in bounds.
     #[test]
-    fn superblocks_follow_the_importance_of_their_blocks() {
-        let quant = |logs: [u16; 6], weights: [u16; 6], strength| {
-            let logs: Vec<BlockLog> = logs
-                .into_iter()
-                .zip(weights)
-                .map(|(log2, weight)| BlockLog { log2, weight })
-                .collect();
-            superblock_quant(&logs, (3, 2, 16), (2, 1, 32), strength)
+    fn offsets_follow_the_importance_at_every_layer() {
+        let mut planner = GopPlanner::new(NonZeroU32::new(100).unwrap(), 1);
+        let Some(GopStep::Code(key)) = planner.plan(1).unwrap().into_iter().next() else {
+            panic!("the first step codes the key frame");
         };
-        let (logs, even) = ([768, 0, 256, 256, 0, 256], [1, 1, 2, 1, 1, 2]);
-        assert_eq!(quant(logs, even, 100), [(0, 0); 2]);
-        let logs = [768, 0, 0, 256, 0, 0];
-        assert_eq!(quant(logs, even, 100), [(-6, -128), (6, 128)]);
-        assert_eq!(quant(logs, even, 50), [(-3, -64), (3, 64)]);
-        assert_eq!(quant(logs, even, 0), [(0, 0); 2]);
-        let far = quant([4096, 4096, 0, 4096, 4096, 0], even, 100);
-        assert_eq!(far, [(-16, -341), (16, 341)]);
-        let flat = quant(logs, [1, 1, 62, 1, 1, 62], 100);
-        assert_eq!(flat, [(-12, -248), (0, 8)]);
-        assert_eq!(superblock_quant(&[], (0, 0, 16), (1, 1, 64), 100), [(0, 0)]);
-    }
-
-    #[test]
-    fn upper_layers_keep_a_shrinking_share_of_the_decrease() {
-        let offsets = [0, 1, 2, 3, 5].map(|layer| layer_qindex_offset(40, layer));
-        assert_eq!(offsets, [-24, -18, -6, 6, 10]);
-        assert_eq!(layer_qindex_offset(0, 0), 4);
-        assert_eq!(layer_qindex_offset(0, 2), 4);
-        assert_eq!(key_qindex_offset(10), -10);
-        assert_eq!(key_qindex_offset(32), -44);
-        assert_eq!(key_qindex_offset(40), -44);
+        let frame = |frame_type, layer, refresh_frame_flags| GopFrame {
+            frame_type,
+            layer,
+            refresh_frame_flags,
+            ..key
+        };
+        let offsets = |decrease: i32, raise: i32| {
+            [
+                frame(FrameType::Key, 0, 255),
+                frame(FrameType::Inter, 0, 1),
+                frame(FrameType::Inter, 1, 1),
+                frame(FrameType::Inter, 3, 1),
+                frame(FrameType::Inter, 4, 0),
+            ]
+            .map(|frame| qindex_offset(decrease, &frame, raise, None))
+        };
+        assert_eq!(offsets(0, 0), [0, 4, 1, 3, 3]);
+        assert_eq!(offsets(0, 6), [0, 10, 7, 9, 9]);
+        assert_eq!(offsets(12, 6), [-6, -6, -2, 0, 9]);
+        assert_eq!(offsets(24, 6), [-24, -18, -11, -9, 9]);
+        assert_eq!(offsets(99, 6), [-50, -32, -25, -23, 9]);
+        assert_eq!(key_decrease(12, Some(80)), 12);
+        assert_eq!(key_decrease(99, Some(80)), 36);
+        assert_eq!(key_decrease(99, Some(255)), MAX_KEY_DECREASE);
     }
 
     #[test]
@@ -868,13 +870,13 @@ mod tests {
                     .qindex_offset
             };
             let leaf = offset(1).max(offset(3));
-            assert_eq!(offset(1), offset(3), "shift {shift}");
             assert!(
                 offset(2) < leaf && offset(4) < offset(2),
                 "shift {shift}: {frames:?}"
             );
             assert!(offset(0) < leaf, "shift {shift}: {frames:?}");
-            assert_eq!(leaf, 2 * LAYER_QINDEX_OFFSET as i16);
+            let leaves = [UNUSED_FRAME_OFFSET, 2].map(|own| (PYRAMID_RAISE + own) as i16);
+            assert_eq!([offset(1), offset(3)], leaves, "shift {shift}");
             assert!(
                 frames[1].complexity < frames[0].complexity / 2,
                 "{frames:?}"
@@ -921,10 +923,11 @@ mod tests {
     }
 
     /// On still content every block passes all its units on, a quarter to each
-    /// of two references; without quantization noise nothing is passed on.
+    /// of two references; without quantization noise nothing is passed on. When
+    /// the scene goes on, the base frame counts two more mini-GOPs.
     #[test]
     fn still_blocks_pass_their_units_to_their_references() {
-        let logs = |noise| {
+        let logs = |noise, goes_on| {
             let config = Config::new(64, 64);
             let mut lookahead = Lookahead::new(&config, config.preset.params(), None);
             for i in 0..3 {
@@ -940,6 +943,7 @@ mod tests {
                 })
                 .collect();
             let options = TplOptions {
+                goes_on,
                 noise,
                 ..TplOptions::default()
             };
@@ -951,8 +955,9 @@ mod tests {
             })
         };
         let log = |units| vec![log2_ratio(units >> 8); 16];
-        assert_eq!(logs(100), [log(ONE * 5 / 2), log(ONE * 5 / 4)]);
-        assert_eq!(logs(0), [log(ONE), log(ONE)]);
+        assert_eq!(logs(100, false), [log(ONE * 5 / 2), log(ONE * 5 / 4)]);
+        assert_eq!(logs(100, true), [log(ONE * 11 / 2), log(ONE * 17 / 4)]);
+        assert_eq!(logs(0, true), [log(ONE), log(ONE)]);
     }
 
     #[test]
@@ -1001,19 +1006,6 @@ mod tests {
     }
 
     #[test]
-    fn pyramid_qindex_offset_scales_with_mini_gop_depth() {
-        assert_eq!(pyramid_qindex_offset(25, 2, FrameType::Inter, 0, true), -14);
-        assert_eq!(pyramid_qindex_offset(25, 2, FrameType::Inter, 2, false), 4);
-        assert_eq!(pyramid_qindex_offset(25, 3, FrameType::Inter, 0, true), -22);
-        assert_eq!(pyramid_qindex_offset(25, 3, FrameType::Inter, 3, false), 5);
-        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Inter, 0, true), -32);
-        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Inter, 3, true), 1);
-        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Inter, 4, false), 6);
-        assert_eq!(pyramid_qindex_offset(40, 4, FrameType::Key, 0, true), -44);
-        assert_eq!(pyramid_qindex_offset(0, 3, FrameType::Inter, 0, true), 4);
-    }
-
-    #[test]
     fn analyze_with_dpb_and_pyramid_populates_all_frames_and_orders_layers() {
         let config = Config::new(64, 64);
         let mut lookahead = Lookahead::new(&config, config.preset.params(), None);
@@ -1032,8 +1024,9 @@ mod tests {
             .collect();
         let options = TplOptions {
             dpb_multi_ref: true,
-            pyramid_qp: true,
             base_q8: None,
+            layered: true,
+            goes_on: false,
             noise: quantization_noise(128, BitDepth::Eight),
         };
         let res = analyze(&mut lookahead, &plan, None, options);
@@ -1046,7 +1039,6 @@ mod tests {
         let leaf_1 = res.iter().find(|f| f.display_index == 1).unwrap();
         assert!(base_16.qindex_offset < mid_8.qindex_offset);
         assert!(mid_8.qindex_offset < leaf_1.qindex_offset);
-        assert_eq!(leaf_1.qindex_offset, 6);
     }
 
     #[test]
@@ -1161,17 +1153,8 @@ mod tests {
             .map(|i| [160, 96][(i % w / 4 + i / w / 4) % 2])
             .collect();
         let source = luma_frame(BitDepth::Eight, (w, h), &luma);
-        let moves = ssim_lambda_log2(&source, (2, 1, 128), 45, None);
+        let moves = ssim_lambda_log2(backend(), &source, (2, 1, 128), 45, None);
         assert_eq!(moves, vec![0, 0]);
-    }
-
-    #[test]
-    fn key_qindex_offset_for_base_caps_low_qindex() {
-        assert_eq!(key_qindex_offset_for_base(40, None), -44);
-        assert_eq!(key_qindex_offset_for_base(40, Some(80)), -28);
-        assert_eq!(key_qindex_offset_for_base(40, Some(112)), -39);
-        assert_eq!(key_qindex_offset_for_base(40, Some(160)), -44);
-        assert_eq!(key_qindex_offset_for_base(12, Some(80)), -12);
     }
 
     #[test]
@@ -1184,7 +1167,8 @@ mod tests {
             })
             .collect();
         let boost = |plane: &[u16], depth, q| {
-            ssim_lambda_log2(&luma_frame(depth, (w, h), plane), (2, 1, 32), 40, Some(q))
+            let source = luma_frame(depth, (w, h), plane);
+            ssim_lambda_log2(backend(), &source, (2, 1, 32), 40, Some(q))
         };
         let low_q = boost(&luma, BitDepth::Eight, 80);
         let high_q = boost(&luma, BitDepth::Eight, 160);

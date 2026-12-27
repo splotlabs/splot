@@ -9,7 +9,7 @@ use crate::intra_dc_math::{
     validate_sample_type,
 };
 use fearless_simd::{
-    Bytes as _, Simd, SimdBase, i16x16, i32x8, u8x16, u8x32, u16x8, u16x16, u32x8,
+    Bytes as _, Select as _, Simd, SimdBase, i16x16, i32x8, u8x16, u8x32, u16x8, u16x16, u32x8,
 };
 
 use crate::{BitDepth, IntraRectBlockSize, ReconSample, Result};
@@ -66,7 +66,6 @@ pub fn predict_intra_dip_rect_into_with<T: ReconSample>(
         stride_samples,
         "DIP intra prediction output buffer length",
     )?;
-    let features = dip_features(size, edges, dip_transpose);
     let block = DipBlock {
         size,
         max: i32::from(bit_depth.max_sample()),
@@ -81,7 +80,15 @@ pub fn predict_intra_dip_rect_into_with<T: ReconSample>(
                 T::$view_mut(output),
             ) {
                 return splot_core::with_simd!(backend, simd => {
-                    predict_dip_samples(simd, block, &features, rows, left, above, output)
+                    let features = dip_features(simd, size, edges, dip_transpose);
+                    let inputs = (&features, rows, left, above);
+                    match size.log2_width() {
+                        2 => dip_bands::<_, _, 4, 1>(simd, block, inputs, output),
+                        3 => dip_bands::<_, _, 8, 1>(simd, block, inputs, output),
+                        4 => dip_bands::<_, _, 16, 1>(simd, block, inputs, output),
+                        5 => dip_bands::<_, _, 32, 2>(simd, block, inputs, output),
+                        _ => dip_bands::<_, _, 64, 4>(simd, block, inputs, output),
+                    }
                 })
                 .ok_or_else(err);
             }
@@ -99,35 +106,15 @@ struct DipBlock {
     stride: usize,
 }
 
-#[inline]
-fn predict_dip_samples<S: Simd, P: IntraLaneSample>(
+#[inline(always)]
+fn dip_features<S: Simd, T: ReconSample>(
     simd: S,
-    block: DipBlock,
-    features: &[u32; DIP_FEATURE_PAIRS],
-    rows: &[[[i16; 16]; DIP_FEATURE_PAIRS]; DIP_GRID_SIDE],
-    left: &[P],
-    above: &[P],
-    output: &mut [P],
-) -> Option<()> {
-    splot_core::in_scope!(simd, {
-        let inputs = (features, rows, left, above);
-        match block.size.log2_width() {
-            2 => dip_bands::<S, P, 4, 1>(simd, block, inputs, output),
-            3 => dip_bands::<S, P, 8, 1>(simd, block, inputs, output),
-            4 => dip_bands::<S, P, 16, 1>(simd, block, inputs, output),
-            5 => dip_bands::<S, P, 32, 2>(simd, block, inputs, output),
-            _ => dip_bands::<S, P, 64, 4>(simd, block, inputs, output),
-        }
-    })
-}
-
-fn dip_features<T: ReconSample>(
     size: IntraRectBlockSize,
     edges: IntraDipEdges<'_, T>,
     dip_transpose: bool,
 ) -> [u32; DIP_FEATURE_PAIRS] {
-    let above = dip_averages(edges.above, size.width(), size.log2_width());
-    let left = dip_averages(edges.left, size.height(), size.log2_height());
+    let above = dip_averages(simd, edges.above, size.log2_width());
+    let left = dip_averages(simd, edges.left, size.log2_height());
     let (x, y) = if dip_transpose {
         (left, above)
     } else {
@@ -139,39 +126,51 @@ fn dip_features<T: ReconSample>(
         pack(x[1], x[2]),
         pack(x[3], y[0]),
         pack(y[1], y[2]),
-        pack(y[3], x[4]),
-        u32::from(y[4]),
+        pack(y[3], x[7]),
+        u32::from(y[7]),
     ]
 }
 
-fn dip_averages<T: ReconSample>(samples: &[T], block_len: usize, log2_len: u8) -> [u16; 5] {
-    #[inline]
-    fn group_sums<T: ReconSample, const N: usize>(samples: &[T]) -> [i32; 5] {
-        let value = |sample: &T| i32::from(sample.to_u16());
-        let sum = |group: &[T; N]| group.iter().map(value).sum::<i32>();
-        let (groups, rest) = samples.as_chunks::<N>();
-        let Some(head) = groups.first_chunk::<4>() else {
-            return [0; 5];
-        };
-        let last = if let Some(group) = groups.get(4) {
-            sum(group)
-        } else {
-            let repeat = samples.last().map_or(0, value);
-            rest.iter().map(value).sum::<i32>() + (N - rest.len()) as i32 * repeat
-        };
-        let [a, b, c, d] = head.each_ref().map(sum);
-        [a, b, c, d, last]
-    }
-    let sums = match block_len >> 2 {
-        1 => group_sums::<T, 1>(samples),
-        2 => group_sums::<T, 2>(samples),
-        4 => group_sums::<T, 4>(samples),
-        8 => group_sums::<T, 8>(samples),
-        _ => group_sums::<T, 16>(samples),
+#[inline(always)]
+fn dip_averages<S: Simd, T: ReconSample>(simd: S, samples: &[T], log2_len: u8) -> [u16; 8] {
+    let len = 1 << log2_len;
+    let end = samples.len().min(len + len / 4);
+    let repeat = samples[end - 1];
+    let extension = if len < 16 {
+        let mut pad = [repeat; 16];
+        if len == 4 {
+            pad[..4].copy_from_slice(&samples[..4]); // splot-copy-ok: replicate the final prepared edge
+            return simd.split_u16x16(T::lanes(simd, &pad)).0.into();
+        }
+        pad[..8].copy_from_slice(&samples[..8]); // splot-copy-ok: replicate the final prepared edge
+        pad[14] = samples[8.min(end - 1)];
+        T::lanes(simd, &pad)
+    } else {
+        let extra = (end - len) as u16;
+        let edge = T::lanes(simd, &samples[end - 16..].as_chunks().0[0]);
+        let from_end = u16x16::from_fn(simd, |i| 16 - i as u16);
+        from_end
+            .simd_gt(extra)
+            .select(u16x16::splat(simd, repeat.to_u16()), edge)
     };
-    let group_log2 = log2_len - 2;
-    let round = (block_len >> 3) as i32;
-    sums.map(|sum| ((sum + round) >> group_log2) as u16)
+    let head = samples.as_chunks().0;
+    let load = |i: usize| T::lanes(simd, &head[i]).bitcast();
+    let pairs = |v| simd.pairwise_widening_add_i16x16(v);
+    let fold = |a, b| simd.relaxed_narrow_i32x8(pairs(a), pairs(b));
+    let last = extension.bitcast();
+    let sums = pairs(match log2_len {
+        3 => last,
+        4 => fold(load(0), last),
+        5 => fold(fold(load(0), load(1)), fold(last, last)),
+        _ => {
+            let leading = fold(fold(load(0), load(1)), fold(load(2), load(3)));
+            let extra = fold(last, last);
+            fold(leading, fold(extra, extra))
+        }
+    });
+    let rounded = (sums + (len >> 3) as i32) >> u32::from(log2_len - 2);
+    let (a, b) = simd.split_u32x8(rounded.bitcast());
+    simd.relaxed_narrow_u32x4(a, b).into()
 }
 
 static DIP_ROW_WEIGHTS: [[[[[i16; 16]; DIP_FEATURE_PAIRS]; DIP_GRID_SIDE]; DIP_MODE_COUNT]; 2] =
@@ -341,7 +340,7 @@ mod tests {
             for (lw, lh) in [(2, 2), (2, 4), (3, 3), (4, 3), (4, 4), (5, 5), (6, 4)] {
                 let sz = rs(lw, lh);
                 let (bw, bh, st) = (sz.width(), sz.height(), sz.width() + 3);
-                for pat in 0..4u8 {
+                for (pat, div) in [(0, 4), (1, 4), (2, 4), (3, 4), (3, 8), (3, 128)] {
                     let mut sample = |idx: usize| match pat {
                         0 => max,
                         1 => 0,
@@ -349,8 +348,8 @@ mod tests {
                         _ => (crate::lcg_next(&mut state) % (u64::from(max) + 1)) as u16,
                     };
                     let (lt, ab, tl): (Vec<u16>, Vec<u16>, u16) = (
-                        (0..bh + bh / 4).map(&mut sample).collect(),
-                        (0..bw + bw / 4).map(&mut sample).collect(),
+                        (0..bh + bh / div).map(&mut sample).collect(),
+                        (0..bw + bw / div).map(&mut sample).collect(),
                         sample(1),
                     );
                     let cast = |es: &[u16]| {

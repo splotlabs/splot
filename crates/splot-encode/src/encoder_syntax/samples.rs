@@ -20,7 +20,8 @@ mod source;
 
 use block_copy::BlockCopy;
 pub(crate) use compound::{CompoundBound, CompoundCosts, CompoundQuery};
-pub(crate) use fast_intra::FastIntraBlock;
+use fast_intra::SourceDirections;
+pub(crate) use fast_intra::{Direction, FastIntraBlock};
 pub(super) use reconstruct::LeafContext;
 pub(super) use references::Lists;
 pub(crate) use references::ReferenceLuma;
@@ -58,7 +59,7 @@ use super::intra::plane_id;
 use super::{EncoderSyntaxError, IntraMode, Result, TransformBlock, rule, tx_log2};
 use crate::frame::{ByDepth, by_depth, depth_methods};
 use crate::intrabc::BvSearch;
-use crate::kernels::{BlockDims, kernels};
+use crate::kernels::{BlockDims, kernels, satd_with, sse_rows};
 use crate::padded_source::{PaddedSource, Source, ac_energy_loss};
 use crate::rd::Lambda;
 
@@ -100,7 +101,7 @@ impl Samples {
     depth_methods! {
         pub(super) fn info(&self) -> DecodedFrameInfo;
         pub(super) fn reference_metadata(&self) -> &ReferenceMetadata;
-        pub(super) fn backend(&self) -> SimdBackend;
+        pub(crate) fn backend(&self) -> SimdBackend;
 
         pub(crate) fn block_sse(&self, tx: &TransformBlock) -> Result<u64>;
         pub(crate) fn residual_sse(&self, tx: &TransformBlock, residual: &[i32]) -> Result<u64>;
@@ -125,6 +126,7 @@ impl Samples {
         pub(crate) fn luma_line_variances(&self, rect: LumaRect) -> Result<[u64; 2]>;
         pub(crate) fn luma_values(&self, rect: LumaRect, out: &mut Vec<u16>) -> Result<()>;
 
+        pub(crate) fn rank_directions(&self, block: &FastIntraBlock) -> Result<Option<SourceDirections>>;
         pub(crate) fn fast_intra_costs(
             &mut self,
             block: &FastIntraBlock,
@@ -292,7 +294,13 @@ impl<T: ReconSample> TileSamples<T> {
     /// The squared error of `tx` over the visible samples.
     pub(crate) fn block_sse(&self, tx: &TransformBlock) -> Result<u64> {
         let (source, size, shown) = shown(self.source.as_deref(), tx)?;
-        visible_sse(source, inside(&self.workspace, tx, shown)?, size, shown)
+        visible_sse(
+            self.backend,
+            source,
+            inside(&self.workspace, tx, shown)?,
+            size,
+            shown,
+        )
     }
 
     /// [`Self::block_sse`] of `tx` with the row-major `residual` added, which
@@ -301,7 +309,14 @@ impl<T: ReconSample> TileSamples<T> {
         let (source, size, shown) = shown(self.source.as_deref(), tx)?;
         let samples = inside(&self.workspace, tx, shown)?;
         let max = self.workspace.info().bit_depth().max_sample();
-        Ok(kernels().residual_sse(source, samples, residual, dims(size)?, shown, max))
+        Ok(kernels().residual_sse(
+            Some(self.backend),
+            source,
+            samples,
+            residual,
+            (dims(size)?, shown),
+            max,
+        ))
     }
 
     /// The row-major source less `tx` at the front of `out`; samples past the
@@ -310,7 +325,13 @@ impl<T: ReconSample> TileSamples<T> {
         let ((source, source_stride), size, _) = shown(self.source.as_deref(), tx)?;
         let (samples, stride) = extended(&self.workspace, &mut self.clip, tx, size)?;
         let out = front(out, size.0 * size.1);
-        kernels().residual(source, source_stride, samples, stride, dims(size)?, out);
+        kernels().residual(
+            Some(self.backend),
+            (source, source_stride),
+            (samples, stride),
+            dims(size)?,
+            out,
+        );
         Ok(())
     }
 
@@ -318,7 +339,12 @@ impl<T: ReconSample> TileSamples<T> {
     pub(crate) fn block_satd(&mut self, tx: &TransformBlock) -> Result<u64> {
         let ((source, source_stride), size, _) = shown(self.source.as_deref(), tx)?;
         let (samples, stride) = extended(&self.workspace, &mut self.clip, tx, size)?;
-        Ok(kernels().satd(source, source_stride, samples, stride, dims(size)?))
+        Ok(satd_with(
+            Some(self.backend),
+            (source, source_stride),
+            (samples, stride),
+            dims(size)?,
+        ))
     }
 
     /// The [`ac_energy_loss`] of `tx`; `0` for a block that crosses the edge of
@@ -329,7 +355,8 @@ impl<T: ReconSample> TileSamples<T> {
             return Ok(0);
         }
         let samples = inside(&self.workspace, tx, size)?;
-        Ok(ac_energy_loss(source, samples, dims(size)?, psy_rd))
+        let dims = dims(size)?;
+        Ok(ac_energy_loss(self.backend, source, samples, dims, psy_rd))
     }
 
     /// Feeds the samples of `tx` that the frame stores to `state`.
@@ -399,20 +426,28 @@ fn dims((w, h): Size) -> Result<BlockDims> {
 /// The squared error between two strided blocks of `size` over their `w x h`
 /// visible samples.
 fn visible_sse<T: ReconSample>(
+    backend: SimdBackend,
     (source, source_stride): Strided<'_, T>,
     (samples, stride): Strided<'_, T>,
     size: Size,
     (w, h): Size,
 ) -> Result<u64> {
     if (w, h) == size {
-        return Ok(kernels().sse(source, source_stride, samples, stride, dims(size)?));
+        return Ok(kernels().sse(
+            Some(backend),
+            (source, source_stride),
+            (samples, stride),
+            dims(size)?,
+        ));
     }
-    Ok(source
-        .chunks(source_stride)
-        .zip(samples.chunks(stride))
-        .take(h)
-        .map(|(a, b)| kernels().sse_row(&a[..w], &b[..w]))
-        .sum())
+    Ok(sse_rows(
+        Some(backend),
+        source
+            .chunks(source_stride)
+            .zip(samples.chunks(stride))
+            .take(h)
+            .map(|(a, b)| (&a[..w], &b[..w])),
+    ))
 }
 
 /// The samples from the top left of `tx` on, their stride, and the part of
@@ -507,7 +542,7 @@ impl Samples {
     }
 
     /// Writes all stored samples of `plane` in the reconstruction.
-    fn write_plane(&mut self, plane: PlaneId, samples: &[u16]) {
+    pub(crate) fn write_plane(&mut self, plane: PlaneId, samples: &[u16]) {
         let (width, height) = self.stored(plane);
         let whole = PlaneRect::new(0, 0, width, height).unwrap();
         by_depth!(self, tile => {
@@ -657,7 +692,7 @@ mod tests {
                             .sum()
                     };
                     let whole = x + w <= shown.0 && y + h <= shown.1;
-                    let loss = ac_energy_loss((&source, w), (&recon, w), size, 60);
+                    let loss = ac_energy_loss(tile.backend(), (&source, w), (&recon, w), size, 60);
                     assert_eq!(tile.copy(&tx).unwrap(), recon, "{tx:?}");
                     assert_eq!(tile.block_sse(&tx).unwrap(), sse(&recon), "{tx:?}");
                     if w.min(h) >= 8 {

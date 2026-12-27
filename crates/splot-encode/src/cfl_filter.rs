@@ -15,8 +15,8 @@ use crate::kernels::kernels;
 /// chroma blocks of U and V, of the residual energy of a least-squares fit
 /// `chroma = alpha * luma + beta`, the model that CfL codes. `0` on a tie and
 /// without horizontal subsampling or chroma.
-pub(crate) fn cfl_ds_filter(frame: &SourceFrame) -> u8 {
-    let costs = kernels().cfl_costs(frame);
+pub(crate) fn cfl_ds_filter(backend: splot_core::simd::SimdBackend, frame: &SourceFrame) -> u8 {
+    let costs = kernels().cfl_costs(backend, frame);
     (0..3u8).min_by_key(|&i| costs[usize::from(i)]).unwrap_or(0)
 }
 
@@ -105,7 +105,11 @@ mod tests {
         for chroma in [PixelFormat::Yuv420, PixelFormat::Yuv422] {
             for index in 0..3 {
                 let frame = sited_frame(chroma, index, BitDepth::Ten);
-                assert_eq!(usize::from(cfl_ds_filter(&frame)), index, "{chroma:?}");
+                assert_eq!(
+                    usize::from(cfl_ds_filter(crate::test_simd_backend(), &frame)),
+                    index,
+                    "{chroma:?}"
+                );
 
                 let mut cropped = Config::new(62, 46);
                 cropped.bit_depth = BitDepth::Ten;
@@ -116,7 +120,11 @@ mod tests {
                 v[..8 * 32].fill(512);
                 let partial =
                     SourceFrame::from_u16(&cropped, 0, [(&y, 64), (&u, 32), (&v, 32)]).unwrap();
-                assert_eq!(usize::from(cfl_ds_filter(&partial)), index, "{chroma:?}");
+                assert_eq!(
+                    usize::from(cfl_ds_filter(crate::test_simd_backend(), &partial)),
+                    index,
+                    "{chroma:?}"
+                );
             }
         }
     }
@@ -149,6 +157,6 @@ mod tests {
         config.chroma = PixelFormat::Yuv444;
         let plane = || (0..256).map(|i| (i * 13 % 251) as u16).collect();
         let frame = SourceFrame::new(&config, 0, [plane(), plane(), plane()]).unwrap();
-        assert_eq!(cfl_ds_filter(&frame), 0);
+        assert_eq!(cfl_ds_filter(crate::test_simd_backend(), &frame), 0);
     }
 }

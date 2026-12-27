@@ -36,6 +36,7 @@ fn rows<const N: usize, T>(plane: &[T], y: usize) -> [&[T]; N] {
 }
 
 fn blocks<T: ReconSample>(depth: BitDepth, planes: &[Vec<T>; 2], chroma_luma: &[u16]) {
+    let backend = crate::simd_backend();
     let one = [0; 256];
     let clustered: [u8; 256] = std::array::from_fn(|i| (i / 16 * 64 + i % 16 * 16) as u8);
     let dispersed: [u8; 256] = std::array::from_fn(|i| (i * 149 + 13) as u8);
@@ -51,7 +52,7 @@ fn blocks<T: ReconSample>(depth: BitDepth, planes: &[Vec<T>; 2], chroma_luma: &[
             depth,
             (name, 16, (width, 64)),
             (planes, classes),
-            || (0..count).map(|_| LumaAccumulator::new()).collect(),
+            || (0..count).map(|_| LumaAccumulator::new(backend)).collect(),
             |accumulators: &mut Vec<_>| {
                 for (y, classes) in lines.iter().enumerate() {
                     wiener::add_luma(&cells(black_box(planes), y, width), classes, accumulators);
@@ -77,7 +78,7 @@ fn blocks<T: ReconSample>(depth: BitDepth, planes: &[Vec<T>; 2], chroma_luma: &[
             depth,
             (name, 18, (width, height)),
             (planes, &[]),
-            ChromaAccumulator::new,
+            || ChromaAccumulator::new(backend),
             |accumulator| {
                 for y in 0..height / CELL {
                     wiener::add_chroma(&cells(black_box(planes), y, width), luma(y), accumulator);

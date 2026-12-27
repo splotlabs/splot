@@ -110,7 +110,8 @@ impl<T: CodecSample> Frames<'_, T> {
         planes: [bool; 2],
     ) -> Result<[WienerStats; 2]> {
         let sources = [self.source_plane(1)?, self.source_plane(2)?];
-        let mut accumulators = [ChromaAccumulator::new(), ChromaAccumulator::new()];
+        let mut accumulators =
+            core::array::from_fn::<_, 2, _>(|_| ChromaAccumulator::new(self.backend));
         let [mut luma_rows, mut u_rows, mut v_rows] = [const { Vec::new() }; 3];
         let mut scratch = WienerNsChromaScratch::default();
         for block in blocks {
@@ -252,7 +253,7 @@ impl<T: CodecSample> Frames<'_, T> {
             mi_rows: info.storage_luma_size().height().div_ceil(4),
             cfl_ds_filter_index: self.seq.intra.cfl_ds_filter_index,
         };
-        let backend = crate::simd_backend().ok_or(Error::Unsupported {
+        let backend = self.backend.ok_or(Error::Unsupported {
             what: "SIMD backend",
         })?;
         let samples = wiener_ns_chroma_luma_window_with(backend, &window, &luma_rows, scratch)

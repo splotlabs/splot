@@ -3,12 +3,10 @@
 
 use super::*;
 #[cfg(target_arch = "x86_64")]
-use fearless_simd::Avx2;
-#[cfg(target_arch = "aarch64")]
-use fearless_simd::Neon;
-#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-use fearless_simd::SimdFrom;
+use fearless_simd::{Avx2, SimdFrom};
 use fearless_simd::{Bytes, Simd, prelude::*, u16x8, u16x16};
+#[cfg(target_arch = "aarch64")]
+use fearless_simd::{Neon, SimdFrom};
 
 /// Output columns 4..12 of the last block that [`refinemv_window_centre_with`] predicted, with the reference and geometry it read them at.
 pub struct BilinearOverlapCarry<'a, T: ReconSample> {
@@ -70,7 +68,10 @@ pub(super) fn bilinear_12x12_block<S: Simd, T: ReconSample, const REUSE: bool>(
     block: Block12x12<'_, T>,
     (h_phase, v_phase): (i32, i32),
 ) {
-    let lanes = |line: &[T], col: usize| sample_lanes(simd, line, col);
+    let lanes = {
+        #[inline(always)]
+        |line: &[T], col: usize| sample_lanes(simd, line, col)
+    };
     let (left_weight, right_weight) = (16 - h_phase as u16, h_phase as u16);
     let horizontal = |line: &[T], col: usize| {
         #[cfg(target_arch = "x86_64")]
@@ -204,11 +205,9 @@ fn bilinear_12x12_rows<S: Simd, T: ReconSample, const REUSE: bool>(
         } else if let Some(left) = output.first_chunk_mut::<8>() {
             vertical(top[0], bottom[0]).store_array(left);
         }
-        let right = vertical(top[1], bottom[1]).to_array();
-        if let Some(slot) = output.last_chunk_mut::<8>() {
-            *slot = right;
-        }
-        *carried = right;
+        let right = vertical(top[1], bottom[1]);
+        right.store_slice(&mut output[4..]);
+        *carried = right.to_array();
         top = bottom;
     }
 }

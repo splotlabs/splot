@@ -14,13 +14,14 @@ use crate::encoder_syntax::{
 
 use crate::frame::by_depth;
 use crate::intra_frame::SourceResidualCoder;
+use crate::kernels::hash::{UNIFORM_8X8, hash_col_4, hash_col_8, hash_row_4, hash_row_8};
 use crate::kernels::{BlockDims, kernels};
 use crate::mode_decision::leaf_rect;
 use crate::padded_source::Source;
 use crate::rd::coeff_rate::RateSink;
 use crate::rd::{Bits, Lambda, RdCost};
-use crate::screen::{hash_col_4, hash_row_4, uniform_factor_8x8};
 use crate::tile_writer::{LeafChoice, Result};
+use splot_core::simd::SimdBackend;
 use splot_decode::codec_shared::filters::wienerns_lr::intrabc_ref_mv_stack::IntrabcRefMvs;
 use splot_recon::ReconSample;
 
@@ -74,7 +75,7 @@ pub(crate) struct BvSearch {
     height: usize,
     sb: usize,
     hashes8: Vec<u32>,
-    uniform8: u32,
+    backend: Option<SimdBackend>,
     /// Previous position with the same 8x8 hash ([`build_prev`]), or `u32::MAX`.
     prev: Vec<u32>,
     columns4: usize,
@@ -87,18 +88,29 @@ pub(crate) struct BvSearch {
 }
 
 impl BvSearch {
-    /// [`Self::new`] of the padded luma of `source`.
+    #[cfg(test)]
     pub(crate) fn of_source(source: &Source, sb: usize) -> Self {
+        Self::with_backend(crate::test_simd_backend(), source, sb)
+    }
+
+    /// The block hashes of the padded luma of `source`.
+    pub(crate) fn with_backend(backend: SimdBackend, source: &Source, sb: usize) -> Self {
         by_depth!(source, source => {
             let (luma, stride, width, height) = source.luma();
-            Self::new(luma, stride, (width, height), sb)
+            Self::build(Some(backend), luma, stride, (width, height), sb)
         })
+    }
+
+    #[cfg(test)]
+    fn new<T: ReconSample>(luma: &[T], stride: usize, size: (usize, usize), sb: usize) -> Self {
+        Self::build(crate::simd_backend(), luma, stride, size, sb)
     }
 
     /// The hashes of every 8x8 block of the `width x height` plane
     /// `luma` with stride `stride`, coded in superblocks of `sb` samples; 4x4
     /// hashes are built lazily on demand.
-    fn new<T: ReconSample>(
+    fn build<T: ReconSample>(
+        backend: Option<SimdBackend>,
         luma: &[T],
         stride: usize,
         (width, height): (usize, usize),
@@ -106,30 +118,7 @@ impl BvSearch {
     ) -> Self {
         let columns = (width + 1).saturating_sub(SIDE);
         let rows = (height + 1).saturating_sub(SIDE);
-        let mut hashes8 = vec![0u32; columns * rows];
-        if !hashes8.is_empty() {
-            let mut row_hashes = vec![0u32; columns * SIDE];
-            let slot = |y: usize| {
-                let start = y % SIDE * columns;
-                start..start + columns
-            };
-            for y in 0..height {
-                let out = &mut row_hashes[slot(y)];
-                if let Some(row) = luma.get(y * stride..y * stride + width) {
-                    kernels().row_hashes(row, out);
-                } else {
-                    out.fill(0);
-                }
-                if y + 1 >= SIDE {
-                    let top = y + 1 - SIDE;
-                    let run = |j| &row_hashes[slot(top + j)];
-                    kernels().column_hashes(
-                        core::array::from_fn(run),
-                        &mut hashes8[top * columns..][..columns],
-                    );
-                }
-            }
-        }
+        let hashes8 = Self::exact_hashes::<_, SIDE>(backend, luma, stride, (width, height));
         let columns4 = (width + 1).saturating_sub(SMALL_SIDE);
         let rows4 = (height + 1).saturating_sub(SMALL_SIDE);
         let prev = build_prev(&hashes8, columns, sb);
@@ -140,7 +129,7 @@ impl BvSearch {
             height,
             sb,
             hashes8,
-            uniform8: uniform_factor_8x8(),
+            backend,
             prev,
             columns4,
             rows4,
@@ -182,7 +171,7 @@ impl BvSearch {
         if x + w > self.width || cells.clone().any(new) {
             return false;
         }
-        let cost = |dy, dx| copy_cost(plane, (x, y, w, h), &valid, (dy, dx));
+        let cost = |dy, dx| copy_cost(self.backend, plane, (x, y, w, h), &valid, (dy, dx));
         let limits = (MAX_EXACT_SCAN, MAX_EXACT_SCAN, 0);
         let score = |_, sse| u128::from(sse);
         cells
@@ -192,162 +181,83 @@ impl BvSearch {
             })
     }
 
-    fn build_coarse_prev<T: ReconSample, const S: usize>(
+    fn ensure_shifted<T: ReconSample, const S: usize, const GRAD: bool>(
         &self,
         luma: &[T],
         stride: usize,
         shift: u32,
+    ) -> &[u32] {
+        let table = match (S == SIDE, GRAD) {
+            (true, false) => &self.prev8_coarse,
+            (false, false) => &self.prev4_coarse,
+            (true, true) => &self.prev8_grad,
+            (false, true) => &self.prev4_grad,
+        };
+        table.get_or_init(|| {
+            let hashes = crate::kernels::hash::copy_hashes::<T, S, GRAD>(
+                self.backend,
+                luma,
+                stride,
+                (self.width, self.height),
+                shift,
+            );
+            build_prev(&hashes, (self.width + 1).saturating_sub(S), self.sb)
+        })
+    }
+
+    fn exact_hashes<T: ReconSample, const N: usize>(
+        backend: Option<SimdBackend>,
+        luma: &[T],
+        stride: usize,
+        (width, height): (usize, usize),
     ) -> Vec<u32> {
-        let cols = (self.width + 1).saturating_sub(S);
-        let rows = (self.height + 1).saturating_sub(S);
+        let cols = (width + 1).saturating_sub(N);
+        let rows = (height + 1).saturating_sub(N);
         let mut hashes = vec![0u32; cols * rows];
-        if !hashes.is_empty() {
-            let mut row_hashes = vec![0u32; cols * S];
-            let slot = |y: usize| {
-                let start = y % S * cols;
-                start..start + cols
-            };
-            for y in 0..self.height {
-                let out = &mut row_hashes[slot(y)];
-                if let Some(row) = luma.get(y * stride..y * stride + self.width) {
-                    for (x, dst) in out[..cols].iter_mut().enumerate() {
-                        let mut h = 0u32;
-                        for &v in &row[x..x + S] {
-                            h = h.wrapping_mul(0x9E37_79B1) ^ u32::from(v.to_u16() >> shift);
-                        }
-                        *dst = h;
+        if hashes.is_empty() {
+            return hashes;
+        }
+        let mut ring = vec![0u32; cols * N];
+        let slot = |y: usize| {
+            let at = y % N * cols;
+            at..at + cols
+        };
+        crate::kernels::encode_simd!(backend, simd => {
+            for y in 0..height {
+                let out = &mut ring[slot(y)];
+                if let Some(row) = luma.get(y * stride..y * stride + width) {
+                    if N == SIDE {
+                        hash_row_8(simd, row, out);
+                    } else {
+                        hash_row_4(simd, row, out);
                     }
                 } else {
                     out.fill(0);
                 }
-                if y + 1 >= S {
-                    let top = y + 1 - S;
-                    for x in 0..cols {
-                        let mut h = 0u32;
-                        for j in 0..S {
-                            h = h.wrapping_mul(0x85EB_CA77) ^ row_hashes[(top + j) % S * cols + x];
-                        }
-                        hashes[top * cols + x] = h;
+                if y + 1 >= N {
+                    let top = y + 1 - N;
+                    let run = |j| &ring[slot(top + j)];
+                    let dst = &mut hashes[top * cols..][..cols];
+                    if N == SIDE {
+                        hash_col_8(simd, core::array::from_fn(run), dst);
+                    } else {
+                        hash_col_4(simd, core::array::from_fn(run), dst);
                     }
                 }
             }
-        }
-        build_prev(&hashes, cols, self.sb)
-    }
-
-    fn ensure_prev8_coarse<T: ReconSample>(&self, luma: &[T], stride: usize, shift: u32) -> &[u32] {
-        self.prev8_coarse
-            .get_or_init(|| self.build_coarse_prev::<T, SIDE>(luma, stride, shift))
-    }
-
-    fn ensure_prev4_coarse<T: ReconSample>(&self, luma: &[T], stride: usize, shift: u32) -> &[u32] {
-        self.prev4_coarse
-            .get_or_init(|| self.build_coarse_prev::<T, SMALL_SIDE>(luma, stride, shift))
-    }
-
-    fn build_grad_prev<T: ReconSample, const S: usize>(
-        &self,
-        luma: &[T],
-        stride: usize,
-        shift: u32,
-    ) -> Vec<u32> {
-        let cols = (self.width + 1).saturating_sub(S);
-        let rows = (self.height + 1).saturating_sub(S);
-        let mut hashes = vec![0u32; cols * rows];
-        if !hashes.is_empty() {
-            let mut dx_rows = vec![0u32; cols * S];
-            let mut dy_rows = vec![0u32; cols * S];
-            let slot = |y: usize| {
-                let start = y % S * cols;
-                start..start + cols
-            };
-            for y in 0..self.height {
-                let cur = luma.get(y * stride..y * stride + self.width);
-                let prev = y
-                    .checked_sub(1)
-                    .and_then(|py| luma.get(py * stride..py * stride + self.width));
-                let dx_out = &mut dx_rows[slot(y)];
-                let dy_out = &mut dy_rows[slot(y)];
-                if let Some(row) = cur {
-                    let step = 1i32 << shift;
-                    for x in 0..cols {
-                        let mut hx = 0u32;
-                        for k in 1..S {
-                            let d = (i32::from(row[x + k].to_u16())
-                                - i32::from(row[x + k - 1].to_u16()))
-                                / step;
-                            hx = hx.wrapping_mul(0x9E37_79B1) ^ (d as u32);
-                        }
-                        dx_out[x] = hx;
-                        let mut hy = 0u32;
-                        if let Some(prow) = prev {
-                            for k in 0..S {
-                                let d = (i32::from(row[x + k].to_u16())
-                                    - i32::from(prow[x + k].to_u16()))
-                                    / step;
-                                hy = hy.wrapping_mul(0x9E37_79B1) ^ (d as u32);
-                            }
-                        }
-                        dy_out[x] = hy;
-                    }
-                } else {
-                    dx_out.fill(0);
-                    dy_out.fill(0);
-                }
-                if y + 1 >= S {
-                    let top = y + 1 - S;
-                    for x in 0..cols {
-                        let mut h = dx_rows[top % S * cols + x];
-                        for j in 1..S {
-                            let r = (top + j) % S * cols + x;
-                            h = h.wrapping_mul(0x85EB_CA77) ^ dx_rows[r];
-                            h = h.wrapping_mul(0xC2B2_AE35) ^ dy_rows[r];
-                        }
-                        hashes[top * cols + x] = h;
-                    }
-                }
-            }
-        }
-        build_prev(&hashes, cols, self.sb)
-    }
-
-    fn ensure_prev8_grad<T: ReconSample>(&self, luma: &[T], stride: usize, shift: u32) -> &[u32] {
-        self.prev8_grad
-            .get_or_init(|| self.build_grad_prev::<T, SIDE>(luma, stride, shift))
-    }
-
-    fn ensure_prev4_grad<T: ReconSample>(&self, luma: &[T], stride: usize, shift: u32) -> &[u32] {
-        self.prev4_grad
-            .get_or_init(|| self.build_grad_prev::<T, SMALL_SIDE>(luma, stride, shift))
+        });
+        hashes
     }
 
     fn ensure_prev4<T: ReconSample>(&self, luma: &[T], stride: usize) -> &[u32] {
         self.prev4.get_or_init(|| {
-            let mut hashes4 = vec![0u32; self.columns4 * self.rows4];
-            if !hashes4.is_empty() {
-                let mut row_hashes4 = vec![0u32; self.columns4 * SMALL_SIDE];
-                let slot4 = |y: usize| {
-                    let start = y % SMALL_SIDE * self.columns4;
-                    start..start + self.columns4
-                };
-                for y in 0..self.height {
-                    let out = &mut row_hashes4[slot4(y)];
-                    if let Some(row) = luma.get(y * stride..y * stride + self.width) {
-                        hash_row_4(row, out);
-                    } else {
-                        out.fill(0);
-                    }
-                    if y + 1 >= SMALL_SIDE {
-                        let top = y + 1 - SMALL_SIDE;
-                        let run = |j| &row_hashes4[slot4(top + j)];
-                        hash_col_4(
-                            core::array::from_fn(run),
-                            &mut hashes4[top * self.columns4..][..self.columns4],
-                        );
-                    }
-                }
-            }
-            build_prev(&hashes4, self.columns4, self.sb)
+            let hashes = Self::exact_hashes::<_, SMALL_SIDE>(
+                self.backend,
+                luma,
+                stride,
+                (self.width, self.height),
+            );
+            build_prev(&hashes, self.columns4, self.sb)
         })
     }
 
@@ -357,29 +267,21 @@ impl BvSearch {
         (ax, ay): (usize, usize),
         small: bool,
     ) -> bool {
-        let Some(sample) = luma.get(ay * stride + ax).map(|v| v.to_u16()) else {
+        let Some(block) = luma.get(ay * stride + ax..) else {
+            return false;
+        };
+        let Some(sample) = block.first().map(|v| v.to_u16()) else {
             return false;
         };
         if small {
-            if ax >= self.columns4 || ay >= self.rows4 {
-                return false;
-            }
-            for r in 0..SMALL_SIDE {
-                let Some(row) = luma
-                    .get((ay + r) * stride + ax..)
-                    .and_then(|s| s.get(..SMALL_SIDE))
-                else {
-                    return false;
-                };
-                if row.iter().any(|v| v.to_u16() != sample) {
-                    return false;
-                }
-            }
-            true
+            ax < self.columns4
+                && ay < self.rows4
+                && block.len() >= (SMALL_SIDE - 1) * stride + SMALL_SIDE
+                && crate::kernels::hash::uniform4(block, stride, sample)
         } else {
             self.hashes8
                 .get(ay * self.columns + ax)
-                .is_some_and(|&h| h == u32::from(sample).wrapping_mul(self.uniform8))
+                .is_some_and(|&h| h == u32::from(sample).wrapping_mul(UNIFORM_8X8))
         }
     }
 
@@ -478,7 +380,9 @@ impl BvSearch {
             Some((refs, lambda, _)) => approx_bv_rd(mv, sse, refs, lambda),
             None => u128::from(sse),
         };
-        let cost = |dy: i64, dx: i64| copy_cost((luma, stride), (x, y, w, h), &valid, (dy, dx));
+        let cost = |dy: i64, dx: i64| {
+            copy_cost(self.backend, (luma, stride), (x, y, w, h), &valid, (dy, dx))
+        };
         let mut best: Option<([i32; 2], u64, u128)> = None;
         if w < SIDE || h < SIDE {
             if !small {
@@ -527,7 +431,7 @@ impl BvSearch {
                 && w >= SMALL_SIDE
                 && h >= SMALL_SIDE
             {
-                let prev4_q = self.ensure_prev4_coarse(luma, stride, shift);
+                let prev4_q = self.ensure_shifted::<_, SMALL_SIDE, false>(luma, stride, shift);
                 for oy in (0..=h - SMALL_SIDE).step_by(SMALL_SIDE) {
                     for ox in (0..=w - SMALL_SIDE).step_by(SMALL_SIDE) {
                         let (ax, ay) = (x + ox, y + oy);
@@ -549,7 +453,7 @@ impl BvSearch {
                     }
                 }
                 if best.is_none() {
-                    let prev4_g = self.ensure_prev4_grad(luma, stride, shift);
+                    let prev4_g = self.ensure_shifted::<_, SMALL_SIDE, true>(luma, stride, shift);
                     for oy in (0..=h - SMALL_SIDE).step_by(SMALL_SIDE) {
                         for ox in (0..=w - SMALL_SIDE).step_by(SMALL_SIDE) {
                             let (ax, ay) = (x + ox, y + oy);
@@ -661,7 +565,7 @@ impl BvSearch {
             && best.is_none_or(|(_, sse, _)| sse > (w * h) as u64)
             && !self.is_uniform((luma, stride), (x, y), false)
         {
-            let prev8_q = self.ensure_prev8_coarse(luma, stride, shift);
+            let prev8_q = self.ensure_shifted::<_, SIDE, false>(luma, stride, shift);
             if Self::scan_chain_rd(
                 prev8_q,
                 self.columns,
@@ -674,7 +578,7 @@ impl BvSearch {
                 return best.map(|(mv, sse, _)| (mv, sse));
             }
             if best.is_none() {
-                let prev8_g = self.ensure_prev8_grad(luma, stride, shift);
+                let prev8_g = self.ensure_shifted::<_, SIDE, true>(luma, stride, shift);
                 if Self::scan_chain_rd(
                     prev8_g,
                     self.columns,
@@ -721,16 +625,18 @@ impl BvSearch {
             .cost(l)
         });
         let score = |mv, s| price.map_or_else(|| u128::from(s), |(r, l)| approx_bv_rd(mv, s, r, l));
-        let cost = |dy: i64, dx: i64| copy_dc_sse((luma, stride), (x, y, w, h), &valid, (dy, dx));
+        let cost = |dy: i64, dx: i64| {
+            copy_dc_sse(self.backend, (luma, stride), (x, y, w, h), &valid, (dy, dx))
+        };
         let (prev, cols, rows) = if is_small {
             (
-                self.ensure_prev4_grad(luma, stride, shift),
+                self.ensure_shifted::<_, SMALL_SIDE, true>(luma, stride, shift),
                 self.columns4,
                 self.rows4,
             )
         } else {
             (
-                self.ensure_prev8_grad(luma, stride, shift),
+                self.ensure_shifted::<_, SIDE, true>(luma, stride, shift),
                 self.columns,
                 self.rows,
             )
@@ -795,6 +701,7 @@ fn insert_head(heads: &mut [(u32, u32)], hash: u32, at: u32) -> Option<u32> {
 /// `w x h` luma block at `(x, y)`, `None` when `valid` refuses it or it
 /// leaves `luma`.
 pub(crate) fn copy_cost<T: ReconSample>(
+    backend: Option<SimdBackend>,
     (luma, stride): (&[T], usize),
     (x, y, w, h): (usize, usize, usize, usize),
     valid: &impl Fn([i32; 2]) -> bool,
@@ -811,12 +718,16 @@ pub(crate) fn copy_cost<T: ReconSample>(
     if source.len() < (h - 1) * stride + w {
         return None;
     }
-    Some((mv, kernels().sse(block, stride, source, stride, dims)))
+    Some((
+        mv,
+        kernels().sse(backend, (block, stride), (source, stride), dims),
+    ))
 }
 
 /// The vector and mean-removed (DC-invariant) squared error of the copy
 /// `(dy, dx)` samples away, matching § 7.13.3.26 `morph_pred`.
 fn copy_dc_sse<T: ReconSample>(
+    backend: Option<SimdBackend>,
     (luma, stride): (&[T], usize),
     (x, y, w, h): (usize, usize, usize, usize),
     valid: &impl Fn([i32; 2]) -> bool,
@@ -833,16 +744,7 @@ fn copy_dc_sse<T: ReconSample>(
     let source = luma
         .get(sy as usize * stride + sx as usize..)
         .filter(|s| s.len() >= need)?;
-    let (mut sum_d, mut sum_sq) = (0i64, 0u64);
-    for row in 0..h {
-        let brow = &block[row * stride..row * stride + w];
-        let srow = &source[row * stride..row * stride + w];
-        for (&cur, &src) in brow.iter().zip(srow) {
-            let diff = i64::from(cur.to_u16()) - i64::from(src.to_u16());
-            sum_d += diff;
-            sum_sq = sum_sq.saturating_add(diff.unsigned_abs().saturating_mul(diff.unsigned_abs()));
-        }
-    }
+    let (sum_d, sum_sq) = crate::kernels::copy_moments(backend, block, source, stride, (w, h));
     let mean_term = u128::from(sum_d.unsigned_abs()).pow(2) / u128::from(area);
     Some((
         mv,
@@ -1041,6 +943,7 @@ fn approx_bv_rd(mv: [i32; 2], sse: u64, refs: &[MotionVector], lambda: Lambda) -
 /// `seed_mv`, `refs` and usual distances reach; `None` when `valid` accepts
 /// none of them.
 pub(crate) fn step_search<T: ReconSample>(
+    backend: Option<SimdBackend>,
     (luma, stride): (&[T], usize),
     rect: (usize, usize, usize, usize),
     valid: &impl Fn([i32; 2]) -> bool,
@@ -1089,7 +992,7 @@ pub(crate) fn step_search<T: ReconSample>(
     };
     let mut best: Option<(u128, [i32; 2], u64)> = None;
     let mut eval = |(dy, dx): (i64, i64)| {
-        if let Some((mv, sse)) = copy_cost((luma, stride), rect, valid, (dy, dx)) {
+        if let Some((mv, sse)) = copy_cost(backend, (luma, stride), rect, valid, (dy, dx)) {
             let j = approx_bv_rd(mv, sse, refs, lambda);
             if best.is_none_or(|(bj, ..)| j < bj) {
                 best = Some((j, mv, sse));
@@ -1122,7 +1025,7 @@ pub(crate) fn step_search<T: ReconSample>(
         let (cy, cx) = (i64::from(best_mv[0] / 8), i64::from(best_mv[1] / 8));
         for &(dr, dc) in &dirs {
             let (ny, nx) = (cy + dr * step, cx + dc * step);
-            if let Some((mv, sse)) = copy_cost((luma, stride), rect, valid, (ny, nx)) {
+            if let Some((mv, sse)) = copy_cost(backend, (luma, stride), rect, valid, (ny, nx)) {
                 let j = approx_bv_rd(mv, sse, refs, lambda);
                 if j < best_j {
                     best_j = j;
@@ -1486,6 +1389,16 @@ mod tests {
     fn handles_uniform_and_low_zero_bit_planes() {
         let flat = vec![128u16; 64 * 32];
         let search = BvSearch::new(&flat, 64, (64, 32), 64);
+        assert!(search.is_uniform((&flat, 64), (60, 28), true));
+        assert!(!search.is_uniform((&flat[..flat.len() - 1], 64), (60, 28), true));
+        let mut varied = flat.clone();
+        for row in 0..4 {
+            for x in 0..4 {
+                varied[row * 64 + x] = 129;
+                assert!(!search.is_uniform((&varied, 64), (0, 0), true));
+                varied[row * 64 + x] = 128;
+            }
+        }
         assert_eq!(
             search.search(
                 (&flat, 64),
@@ -1730,7 +1643,8 @@ mod tests {
         config.preset = Preset::new(6).unwrap();
         config.threads = threads.into();
         config.rate_control = RateControlMode::ConstantQp { qp: 80 };
-        let spec = "screen_detect=0,palette=1,intrabc=1,intrabc_local=1,intrabc_drl=2,intrabc_small=1,intrabc_morph=1,intrabc_subpel=1,bawp=1";
+        config.content_class = crate::ContentClass::Natural;
+        let spec = "palette=1,intrabc=1,intrabc_local=1,intrabc_drl=2,intrabc_small=1,intrabc_morph=1,intrabc_subpel=1,bawp=1";
         config.preset_overrides = spec
             .split(',')
             .filter_map(|kv| kv.split_once('='))
@@ -1757,9 +1671,7 @@ mod tests {
     #[test]
     #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
     fn avm_decodes_morph_grad_and_subpel_intrabc_like_splot() {
-        let Some(avmdec) = crate::test_support::avm_decoder() else {
-            return;
-        };
+        let avmdec = crate::test_support::required_avm_decoder();
         for bd in [BitDepth::Eight, BitDepth::Ten] {
             let units = morph_subpel_packet(bd, 1);
             let splot = crate::test_support::decode(&units);

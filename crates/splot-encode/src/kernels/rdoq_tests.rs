@@ -13,8 +13,8 @@ use splot_recon::{BitDepth, PlaneId, dequant_coefficient, max_quantizer_index, q
 
 use super::super::{EncoderKernels, ForwardTransform2d, Quantizer, ScalarKernels, SimdKernels};
 use super::{
-    ApproxCoeffRates, BASE_SYMBOLS, BR_SYMBOLS, CoeffRates, KernelError, LevelContext, RdoqBlock,
-    Walk, base_levels, hide_parity, level_grid, rdoq,
+    ApproxCoeffRates, BASE_SYMBOLS, BR_SYMBOLS, CoeffRates, KernelError, LevelContext,
+    QuantizedSpan, RdoqBlock, Walk, base_levels, hide_parity, level_grid, rdoq,
 };
 
 /// One type of each class: 2D, identity, vertical and horizontal.
@@ -26,6 +26,71 @@ const TYPES: [TxType; 6] = [
     TxType::HAdst,
     TxType::VFlipadst,
 ];
+
+#[test]
+fn raster_maximum_matches_each_scan_position() {
+    let backend = crate::test_simd_backend();
+    let mut block = small_block();
+    for log2_width in 2..=5 {
+        for log2_height in 2..=5 {
+            block.log2_width = log2_width;
+            block.log2_height = log2_height;
+            let (width, height) = (1 << log2_width, 1 << log2_height);
+            for tx_type in [TxType::DctDct, TxType::HAdst, TxType::VDct] {
+                block.tx_type = tx_type;
+                let scan = super::type_scan(width, height, tx_type).unwrap();
+                let mut samples = vec![0; scan.len() + 1];
+                let levels = &mut samples[1..];
+                let end =
+                    |v: &[i32], count| super::eob::end(backend, &block, scan, v, count).unwrap();
+                let unknown = |v: &[i32]| {
+                    super::scan_end(backend, (width, height), tx_type, scan, v).unwrap()
+                };
+                assert_eq!(end(levels, 0), 0);
+                assert_eq!(unknown(levels), 0);
+                assert_eq!(unknown(&[]), 0);
+                for (rank, &pos) in scan.iter().enumerate() {
+                    let i = usize::from(pos);
+                    levels[i] = if rank % 2 == 0 { i32::MIN } else { i32::MAX };
+                    assert_eq!(end(levels, 1), rank + 1);
+                    assert_eq!(unknown(levels), rank + 1);
+                    assert_eq!(unknown(&levels[..=i]), rank + 1);
+                    assert_eq!(unknown(&levels[..i]), 0);
+                    if rank != 0 {
+                        levels[0] = -1;
+                        assert_eq!(end(levels, 2), rank + 1);
+                        levels[0] = 0;
+                    }
+                    levels[i] = 0;
+                }
+                for (i, &pos) in scan.iter().enumerate().step_by(2) {
+                    levels[usize::from(pos)] = 1;
+                    assert_eq!(end(levels, i / 2 + 1), i + 1);
+                    assert_eq!(unknown(levels), i + 1);
+                }
+                samples.push(i32::MIN);
+                assert_eq!(unknown(&samples[1..]), scan.len() - 1);
+                let levels = &mut samples[1..=scan.len()];
+                levels.fill(0);
+                let mut dequant = vec![0; scan.len()];
+                for cut in 0..scan.len() {
+                    let end = (cut + 1 + cut % 37).min(scan.len());
+                    for &p in &scan[..end] {
+                        levels[usize::from(p)] = -17;
+                        dequant[usize::from(p)] = 29;
+                    }
+                    super::eob::clear(backend, &block, scan, cut..end, levels, &mut dequant)
+                        .unwrap();
+                    for (rank, &p) in scan.iter().enumerate() {
+                        let i = usize::from(p);
+                        let expected = if rank < cut { (-17, 29) } else { (0, 0) };
+                        assert_eq!((levels[i], dequant[i]), expected);
+                    }
+                }
+            }
+        }
+    }
+}
 
 fn block() -> impl Strategy<Value = RdoqBlock<'static>> {
     (
@@ -83,7 +148,7 @@ fn run(
     let mut levels = vec![0; coeffs.len()];
     let mut dequant = vec![0; coeffs.len()];
     let (eob, rate) = rdoq(
-        k,
+        (k, crate::test_simd_backend()),
         b,
         coeffs,
         &mut ApproxCoeffRates,
@@ -103,7 +168,13 @@ fn quantize(b: &RdoqBlock<'_>, rounding_q8: u32, coeffs: &[i32]) -> (Vec<i32>, V
     let mut levels = vec![0; coeffs.len()];
     let mut dequant = vec![0; coeffs.len()];
     SimdKernels
-        .quantize(&q, coeffs, &mut levels, &mut dequant)
+        .quantize(
+            crate::test_simd_backend(),
+            &q,
+            coeffs,
+            &mut levels,
+            &mut dequant,
+        )
         .unwrap();
     (levels, dequant)
 }
@@ -266,7 +337,7 @@ fn facade_rows_back_the_rate_model() {
             .collect();
         let (mut levels, mut dequant) = (vec![0; coeffs.len()], vec![0; coeffs.len()]);
         let eob = rdoq(
-            &SimdKernels,
+            (&SimdKernels, crate::test_simd_backend()),
             &b,
             &coeffs,
             &mut rates,
@@ -303,7 +374,7 @@ proptest! {
         let mut checked = CheckedRates { block: b, scan };
         let mut levels2 = vec![0; scan_len];
         let mut dequant2 = vec![0; scan_len];
-        rdoq(&SimdKernels, &b, &coeffs, &mut checked, lambda, &mut levels2, &mut dequant2).unwrap();
+        rdoq((&SimdKernels, crate::test_simd_backend()), &b, &coeffs, &mut checked, lambda, &mut levels2, &mut dequant2).unwrap();
     }
 
     #[test]
@@ -332,14 +403,22 @@ proptest! {
     /// exact reconstruction, and without rates moves only scan index 0.
     #[test]
     fn parity_fixup_keeps_the_rule((b, coeffs, lambda) in case(), exact in any::<bool>()) {
-        let (mut levels, mut dequant, _) = run(&ScalarKernels, &b, &coeffs, lambda);
+        let (mut levels, mut dequant, end) = run(&ScalarKernels, &b, &coeffs, lambda);
         let scan = level_grid(&b).unwrap().scan();
         let before = levels.clone();
         let held = rule_holds(scan, &levels);
         let mut approx = ApproxCoeffRates;
-        let rates = exact.then_some(&mut approx);
+        let count = levels.iter().filter(|&&v| v != 0).count();
+        let rates = exact.then_some((&mut approx, QuantizedSpan::Nonzero(crate::test_simd_backend(), count)));
         let holds = |l: &[i32]| Ok::<_, KernelError>(rule_holds(scan, l));
-        hide_parity(holds, &b, &coeffs, rates, lambda, (&mut levels, &mut dequant)).unwrap();
+        let mut known = before.clone();
+        let mut dq = dequant.clone();
+        let delta = hide_parity(holds, &b, &coeffs, rates, lambda, (&mut levels, &mut dequant)).unwrap();
+        if exact {
+            let rates = Some((&mut approx, QuantizedSpan::End(end)));
+            let moved = hide_parity(holds, &b, &coeffs, rates, lambda, (&mut known, &mut dq)).unwrap();
+            prop_assert_eq!((delta, &levels, &dequant), (moved, &known, &dq));
+        }
         prop_assert!(rule_holds(scan, &levels));
         let changed: Vec<_> = (0..levels.len()).filter(|&i| levels[i] != before[i]).collect();
         prop_assert_eq!(changed.len(), usize::from(!held));
@@ -361,7 +440,7 @@ fn parity_fixup_skips_clipped_ac_and_breaks_dc_ties() {
     let scan = level_grid(&small_block()).unwrap().scan();
     let holds = |l: &[i32]| Ok(rule_holds(scan, l));
     let mut fix = |dq: &mut [i32]| {
-        let rates = Some(&mut ApproxCoeffRates);
+        let rates = Some((&mut ApproxCoeffRates, QuantizedSpan::End(16)));
         let buffers = (&mut levels[..], dq);
         hide_parity(holds, &small_block(), &target, rates, 0, buffers)
     };
@@ -428,7 +507,7 @@ fn rejects_invalid_blocks() {
         b.log2_width = width;
         assert!(
             rdoq(
-                &SimdKernels,
+                (&SimdKernels, crate::test_simd_backend()),
                 &b,
                 &[0; 16][..n],
                 &mut ApproxCoeffRates,
@@ -526,7 +605,12 @@ fn rdoq_lowers_rd_cost_on_natural_residuals() {
                 let residual = rng.block(1 << log2_w, 1 << log2_h);
                 let mut coeffs = vec![0; residual.len()];
                 SimdKernels
-                    .forward_transform_2d(&forward, &residual, &mut coeffs)
+                    .forward_transform_2d(
+                        crate::test_simd_backend(),
+                        &forward,
+                        &residual,
+                        &mut coeffs,
+                    )
                     .unwrap();
                 let (dz, dz_dq) = quantize(&b, 96, &coeffs);
                 let (nearest, nearest_dq) = quantize(&b, 128, &coeffs);

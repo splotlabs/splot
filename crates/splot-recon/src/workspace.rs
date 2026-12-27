@@ -835,19 +835,17 @@ fn validate_write_source_with<T: ReconSample>(
         .checked_mul(dst_st)
         .and_then(|s| s.checked_add(rc.x()))
         .ok_or(ovf("current-frame workspace global target row offset"))?;
-    if max >= T::MAX_VALUE
-        || src_st == rc.width() && !crate::sample_range::samples_exceed_with(be, &src[..exp], max)
-    {
+    if max >= T::MAX_VALUE {
         return Ok(());
+    }
+    if src_st == rc.width() {
+        return crate::sample_range::check_samples_with(be, &src[..exp], max, pl, |i| {
+            base0 + i / src_st * dst_st + i % src_st
+        });
     }
     for row in 0..rc.height() {
         let srow = &src[row * src_st..row * src_st + rc.width()];
-        if crate::sample_range::samples_exceed_with(be, srow, max) {
-            let base = base0 + row * dst_st;
-            for (col, &s) in srow.iter().enumerate() {
-                check_sample(pl, base + col, s, max)?;
-            }
-        }
+        crate::sample_range::check_samples_with(be, srow, max, pl, |i| base0 + row * dst_st + i)?;
     }
     Ok(())
 }

@@ -6,25 +6,52 @@
 use std::sync::Arc;
 
 use splot_core::headers::frame::FrameHeaderCore;
-use splot_core::types::{EmbeddedLayerId, TemporalLayerId};
+use splot_core::types::{EmbeddedLayerId, ObuType, TemporalLayerId};
 
 use crate::encoder::CodedFrame;
-use crate::encoder_syntax::{EncoderReferences, IntraTileSyntax, PartitionNode};
+use crate::encoder_syntax::{
+    EncoderReferences, IntraTileSyntax, PartitionNode, SettledFrame, share_settled,
+};
 use crate::error::{Error, Result, coding};
+use crate::gop::GopFrame;
+use crate::rate_control::FrameType;
 use crate::tile_writer::{PartitionTree, TileWriterError};
 
-/// The references of a frame. A frame that refreshes a slot makes the state
-/// that the frames after it code against.
+/// The references of a frame: the committed frames, and with [`Self::after`]
+/// the frames of its wave that it references.
 pub(crate) struct CodedState {
     pub(crate) references: EncoderReferences,
     /// The intra superblocks of the frame in each reference slot.
     pub(crate) slot_intra: [Option<Arc<IntraCells>>; 16],
     /// The last show-existing hash. Repeats of one slot come in display order.
     pub(crate) shown_hash: Option<(u32, Vec<u8>)>,
+    pub(crate) restricted_switch_open: bool,
+    switch_olk_open: bool,
 }
 
+/// The `(mlayer, tlayer)` of a frame.
+pub(crate) type FrameLayers = (EmbeddedLayerId, TemporalLayerId);
+
 /// The header and the layers of a frame that a [`CodedState`] stores.
-pub(crate) type StoredFrame = (FrameHeaderCore, (EmbeddedLayerId, TemporalLayerId));
+pub(crate) type StoredFrame = (FrameHeaderCore, FrameLayers);
+
+/// What the slots keep of a coded frame.
+pub(crate) struct SlotFrame {
+    settled: SettledFrame,
+    layers: FrameLayers,
+    cells: Option<Arc<IntraCells>>,
+}
+
+impl SlotFrame {
+    /// The same frame; the two share all samples.
+    pub(crate) fn share(&self) -> Self {
+        Self {
+            settled: share_settled(&self.settled),
+            layers: self.layers,
+            cells: self.cells.clone(),
+        }
+    }
+}
 
 /// What the committed frames leave for the next ones besides references.
 #[derive(Clone, Default)]
@@ -42,12 +69,29 @@ pub(crate) struct PastFrames {
     pub(crate) warp_gate: crate::warp::WarpGate,
 }
 
+impl PastFrames {
+    /// Adds the frame `plan`, which codes after them.
+    pub(crate) fn plan(&mut self, plan: &GopFrame) {
+        let index = self.frames;
+        self.frames += 1;
+        if plan.is_random_access() {
+            self.random_access = index;
+        }
+        if plan.frame_type == FrameType::Key {
+            self.key_frames = self.key_frames.wrapping_add(1);
+            self.presentation.key(plan.display_index);
+        }
+    }
+}
+
 impl CodedState {
     pub(crate) fn new(references: EncoderReferences) -> Self {
         Self {
             references,
             slot_intra: Default::default(),
             shown_hash: None,
+            restricted_switch_open: false,
+            switch_olk_open: false,
         }
     }
 
@@ -66,31 +110,64 @@ impl CodedState {
         }
     }
 
-    /// Stores `frame`, which coded against `self`, in the slots it refreshes.
-    pub(crate) fn store(&mut self, frame: &mut CodedFrame) -> Result<FrameHeaderCore> {
-        let (core, initial, cdfs, ccso_blocks, layers, hashes) =
+    /// What the slots keep of `frame`, which coded against `self`.
+    pub(crate) fn settle(&self, frame: &mut CodedFrame) -> Result<SlotFrame> {
+        let (core, initial, cdfs, ccso_blocks, layers, hashes, error) =
             frame.reference.take().ok_or(Error::Unsupported {
                 what: "a frame committed twice",
             })?;
-        let refreshed = core.refresh_frame_flags.unwrap_or(u32::MAX);
-        self.refresh_slots(refreshed, frame.intra_cells.as_ref());
-        self.references
-            .update(
-                &core,
-                frame.recon.share(),
-                &initial,
-                &cdfs,
-                &ccso_blocks,
-                layers,
-            )
+        let settled = self
+            .references
+            .settled(core, frame.recon.share(), &initial, &cdfs, &ccso_blocks)
             .map_err(coding("reference update"))?;
-        if let (Some(hashes), Some(cache)) = (
-            hashes,
-            self.references.ref_slot_cache(refreshed.trailing_zeros()),
-        ) {
-            let _ = cache.source_hashes.set(hashes);
+        if let Some(hashes) = hashes {
+            let _ = settled.6.source_hashes.set(hashes);
         }
+        if let Some(error) = error {
+            let _ = settled.6.source_error.set(error);
+        }
+        Ok(SlotFrame {
+            settled,
+            layers,
+            cells: frame.intra_cells.clone(),
+        })
+    }
+
+    /// Stores `frame`, which coded against the references that it names in
+    /// `self`, in the slots it refreshes.
+    pub(crate) fn store(&mut self, frame: &mut CodedFrame) -> Result<Arc<FrameHeaderCore>> {
+        let frame = match frame.settled.take() {
+            Some(frame) => frame.share(),
+            None => self.settle(frame)?,
+        };
+        let core = Arc::clone(&frame.settled.3);
+        self.refresh(frame)?;
         Ok(core)
+    }
+
+    fn refresh(&mut self, frame: SlotFrame) -> Result<()> {
+        let core = &frame.settled.3;
+        match core.obu_type {
+            ObuType::Switch if core.restricted_prediction_switch == Some(true) => {
+                self.restricted_switch_open = true;
+                self.switch_olk_open = false;
+            }
+            ObuType::ClosedLoopKey | ObuType::RasFrame => {
+                self.restricted_switch_open = false;
+                self.switch_olk_open = false;
+            }
+            ObuType::OpenLoopKey => self.switch_olk_open = true,
+            ty if self.switch_olk_open && ty.is_regular_frame() => {
+                self.restricted_switch_open = false;
+                self.switch_olk_open = false;
+            }
+            _ => {}
+        }
+        let mask = core.refresh_frame_flags.unwrap_or(u32::MAX);
+        self.refresh_slots(mask, frame.cells.as_ref());
+        self.references
+            .store(frame.settled, frame.layers)
+            .map_err(coding("reference update"))
     }
 
     /// The same state, which changes on its own; the two share all samples.
@@ -99,15 +176,19 @@ impl CodedState {
             references: self.references.fork().map_err(coding("reference fork"))?,
             slot_intra: self.slot_intra.clone(),
             shown_hash: self.shown_hash.clone(),
+            restricted_switch_open: self.restricted_switch_open,
+            switch_olk_open: self.switch_olk_open,
         })
     }
 
-    /// [`Self::store`] into a new state, while other frames read `self`.
-    pub(crate) fn after(&self, frame: &mut CodedFrame) -> Result<(Self, FrameHeaderCore)> {
+    /// The state after `frames`, in coding order.
+    pub(crate) fn after<'a>(&self, frames: impl Iterator<Item = &'a SlotFrame>) -> Result<Self> {
         let mut next = self.fork()?;
         next.shown_hash = None;
-        let stored = next.store(frame)?;
-        Ok((next, stored))
+        for frame in frames {
+            next.refresh(frame.share())?;
+        }
+        Ok(next)
     }
 }
 

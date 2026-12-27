@@ -13,19 +13,17 @@ use crate::encoder_syntax::{
     tile_count, tx_log2,
 };
 use crate::headers::{
-    EncoderStreamParams, EncoderToolFlags, FrameFilmGrain, FrameFilterParams, FrameTiles, SeqTiles,
+    EncoderStreamParams, EncoderToolFlags, FrameFilterParams, FrameTiles, SeqTiles,
     build_encoder_sequence_header,
 };
 #[cfg(test)]
 use splot_core::headers::frame::FrameHeaderCore;
-use splot_core::headers::frame::{
-    FrameSize, InterpolationFilter, RESTRICTED_ORDER_HINT, TipGlobalMv,
-};
+use splot_core::headers::frame::{FrameSize, RESTRICTED_ORDER_HINT};
 use splot_core::headers::sequence::{
     BitDepthIdc, CdefOnSkipTxfm, ChromaFormatIdc, LcrId, SequenceHeader, SuperblockSize,
 };
 use splot_core::types::ExtendedLayerId;
-use splot_parallel::{Background, WorkerPool};
+use splot_parallel::{Background, ThreadCount, WorkerPool};
 use splot_recon::{
     BitDepth, CCTX_MTX, DequantBlockParams, PixelFormat, PlaneId, secondary_transform_layout,
 };
@@ -39,16 +37,14 @@ use crate::encoder::{CodedFrame, FrameCoder};
 pub(crate) use crate::error::coding;
 use crate::error::{Error, Result};
 use crate::frame::{SourceFrame, by_depth};
-use crate::gop::{self, GopFrame, TipFrameChoice};
+use crate::gop::{self, GopFrame};
 use crate::grain;
 use crate::intrabc::BvSearch;
-use crate::kernels::rdoq::{CoeffRates, RdoqBlock, hide_parity, rdoq};
+use crate::kernels::rdoq::{CoeffRates, QuantizedSpan, RdoqBlock, hide_parity, rdoq};
 use crate::kernels::tcq::{TcqScratch, tcq};
 use crate::kernels::{ForwardTransform2d, Quantizer, kernels};
 use crate::level::removal_timing_obu;
-use crate::loop_filter::{
-    CodedTile, FilteredFrame, FirstPass, FrameDecisions, finish_frame, frame_sse,
-};
+use crate::loop_filter::{CodedTile, FilteredFrame, FirstPass, FrameDecisions, finish_frame};
 use crate::mode_decision::refine_tree;
 use crate::motion_search::MotionSearch;
 use crate::padded_source::Source;
@@ -125,7 +121,7 @@ pub(crate) struct IntraFrameCoder {
     /// Film grain estimation, slot table, and prepared per-wave decisions.
     grain: grain::GrainSession,
     /// Active § 5.13 user-defined quantizer matrices (`quant_matrices == 4`).
-    user_qm: Option<user_qm::UserQmConfig>,
+    user_qm: Option<Arc<user_qm::UserQmConfig>>,
     /// What the committed frames leave besides their references.
     pub(crate) past: PastFrames,
     /// Source frame and base qindex cached for reference slot 0 when BRU is on.
@@ -259,7 +255,7 @@ impl IntraFrameCoder {
                     );
                     (bits != 8).then_some(bits)
                 },
-                explicit_ref_frame_map: preset.explicit_refs > 0,
+                explicit_ref_frame_map: !config.single_picture,
                 seq_tiles: match config.tiles {
                     TileLayout::Auto | TileLayout::Uniform { .. } if preset.seq_tile_info > 0 => {
                         let size = (config.width, config.height);
@@ -301,7 +297,13 @@ impl IntraFrameCoder {
     /// A coder of `config` with the search limits of `preset`.
     #[cfg(test)]
     pub(crate) fn with_preset(config: &Config, preset: &PresetParams) -> Result<Self> {
-        Self::from_preset(config, preset, worker_pool(config, None)?, 0)
+        Self::from_preset(
+            config,
+            preset,
+            worker_pool(config, None)?,
+            0,
+            crate::simd_backend(),
+        )
     }
 
     #[cold]
@@ -311,9 +313,11 @@ impl IntraFrameCoder {
         preset: &PresetParams,
         pool: Option<WorkerPool>,
         seq_header_id: u8,
+        backend: Option<splot_core::simd::SimdBackend>,
     ) -> Result<Self> {
         let params = Self::stream_params(config, preset, seq_header_id)?;
-        let (sequence, references) = sequence_state(&params)?;
+        let (sequence, references) = sequence_state(&params, backend)?;
+        let grain = grain::GrainSession::new(config, references.backend);
         let xlayer = ExtendedLayerId::from_bits(config.extended_layer);
         let pre_seq_obus = crate::content::pre_sequence_obus(
             config.atlas,
@@ -349,8 +353,8 @@ impl IntraFrameCoder {
             global_motion: [None; splot_core::headers::frame::REFS_PER_FRAME],
             window: PlannedWindow::default(),
             shown_existing: 0,
-            grain: grain::GrainSession::new(config),
-            user_qm,
+            grain,
+            user_qm: user_qm.map(Arc::new),
             past: PastFrames::default(),
             slot0_source: None,
             cancel: crate::cancel::CancelToken::default(),
@@ -370,53 +374,46 @@ impl FrameCoder for IntraFrameCoder {
     /// The DAG has the frames in reverse order, so that with few threads the
     /// frames that others wait for start first.
     fn encode_wave(&self, wave: &[(&SourceFrame, GopFrame, u16)]) -> Result<Vec<CodedFrame>> {
-        let refreshes = |index: usize| wave[index].1.refresh_frame_flags != 0;
-        let parents: Vec<Option<usize>> = (0..wave.len())
-            .scan(None, |last, index| {
-                let parent = *last;
-                if refreshes(index) {
-                    *last = Some(index);
-                }
-                Some(parent)
+        let waits: Vec<Vec<usize>> = (0..wave.len())
+            .map(|index| {
+                gop::frames_before(
+                    wave[..index].iter().map(|(_, plan, _)| plan),
+                    &wave[index].1,
+                )
             })
             .collect();
+        let refreshes = |index: usize| wave[index].1.refresh_frame_flags != 0;
         let coded: Vec<OnceLock<CodedFrame>> = wave.iter().map(|_| OnceLock::new()).collect();
         let missing = || Error::Unsupported {
             what: "a frame coded before its references",
         };
         let code = |index: usize| -> Result<()> {
             let (source, plan, qp) = &wave[index];
-            let state = match parents[index] {
-                None => &self.state,
-                Some(parent) => {
-                    let next = coded[parent].get().and_then(|frame| frame.next.as_ref());
-                    &next.ok_or_else(missing)?.0
-                }
-            };
-            let quant = self.superblock_quant(plan, source, *qp);
-            let mut frame = self.code_frame(state, source, plan, *qp, &quant)?;
-            if (plan.show_frame || plan.implicit_output)
-                && let Some(hash) = self.frame_metadata.0.decoded_frame_hash
-            {
-                let layers = (self.xlayer, plan.mlayer, plan.tlayer);
-                let obu = by_depth!(&frame.recon, recon => hash.obu(recon, &self.sequence, layers));
-                frame.temporal_unit.extend(obu?);
-            }
-            if parents[index + 1..].contains(&Some(index)) {
-                frame.next = Some(state.after(&mut frame)?);
+            let before: Vec<_> = waits[index]
+                .iter()
+                .map(|&frame| coded[frame].get()?.settled.as_deref())
+                .collect::<Option<_>>()
+                .ok_or_else(missing)?;
+            let after = (!before.is_empty())
+                .then(|| self.state.after(before.into_iter()))
+                .transpose()?;
+            let state = after.as_ref().unwrap_or(&self.state);
+            let mut frame = self.code_planned(state, source, plan, *qp)?;
+            if waits.iter().any(|before| before.contains(&index)) {
+                frame.settled = Some(Arc::new(state.settle(&mut frame)?));
             }
             let _ = coded[index].set(frame);
             Ok(())
         };
         if let Some(pool) = &self.pool {
             let index = |node: usize| wave.len() - 1 - node;
-            let waits: Vec<usize> = (0..wave.len())
-                .map(|node| usize::from(parents[index(node)].is_some()))
+            let waiting: Vec<usize> = (0..wave.len())
+                .map(|node| waits[index(node)].len())
                 .collect();
-            let parents = &parents;
+            let waits = &waits;
             pool.run_dag(
-                &waits,
-                |node| (0..node).filter(move |&next| parents[index(next)] == Some(index(node))),
+                &waiting,
+                |node| (0..node).filter(move |&next| waits[index(next)].contains(&index(node))),
                 |node| WorkerPool::urgent(refreshes(index(node)), || code(index(node))),
                 || Ok(()),
                 missing,
@@ -478,13 +475,7 @@ impl FrameCoder for IntraFrameCoder {
         if let Some(inactive) = frame.bru_inactive.take() {
             return bru::commit_bru_inactive(self, inactive, frame.recon.share());
         }
-        let core = match frame.next.take() {
-            Some((state, stored)) => {
-                self.state = state;
-                stored
-            }
-            None => self.state.store(frame)?,
-        };
+        let core = self.state.store(frame)?;
         let refreshed = core.refresh_frame_flags.unwrap_or(u32::MAX);
         if let Some(bru_source) = frame.bru_source.take().filter(|_| refreshed & 1 == 1) {
             self.slot0_source = Some(bru_source);
@@ -576,7 +567,8 @@ impl FrameCoder for IntraFrameCoder {
                 });
             };
             let layers = (self.xlayer, mlayer, tlayer);
-            let obu = by_depth!(&recon, recon => hash.obu(recon, &self.sequence, layers))?;
+            let obu =
+                by_depth!(&recon, recon => hash.obu(refs.backend, recon, &self.sequence, layers))?;
             unit.extend_from_slice(&obu);
             self.state.shown_hash = Some((slot, obu));
         }
@@ -599,11 +591,10 @@ impl FrameCoder for IntraFrameCoder {
     fn start_sequence(&mut self, first: grain::GrainInput<'_>) -> Result<()> {
         let mut tools = self.params.tools;
         if self.preset.cfl_filter {
-            tools.cfl_ds_filter = cfl_ds_filter(first.frame);
+            tools.cfl_ds_filter = cfl_ds_filter(self.state.references.backend, first.frame);
         }
         if tools.single_picture && tools.film_grain {
-            tools.film_grain =
-                grain::estimate_with_original(first, self.chroma, self.grain.modes())?.is_some();
+            tools.film_grain = self.grain.estimate(first, self.chroma)?.is_some();
         }
         self.set_tools(tools)
     }
@@ -641,15 +632,15 @@ impl FrameCoder for IntraFrameCoder {
     }
 }
 
-/// The workers of an encoder of `config`, which do `background` while they are
-/// free; `None` with one thread.
+/// The workers of an encoder of `config`, which do the [`Background`] while they
+/// are free, that many of them; `None` with one thread.
 pub(crate) fn worker_pool(
     config: &Config,
-    background: Option<Background>,
+    background: Option<(ThreadCount, Background)>,
 ) -> Result<Option<WorkerPool>> {
     (config.threads.resolve().get() > 1)
         .then(|| match background {
-            Some(background) => WorkerPool::with_background(config.threads, background),
+            Some((threads, background)) => WorkerPool::with_background(threads, background),
             None => WorkerPool::new(config.threads),
         })
         .transpose()
@@ -673,34 +664,25 @@ pub(crate) fn sequence_view(params: &EncoderStreamParams) -> Result<SequenceHead
 }
 
 /// The sequence header of the stream and empty references.
-fn sequence_state(params: &EncoderStreamParams) -> Result<(SequenceHeader, EncoderReferences)> {
+fn sequence_state(
+    params: &EncoderStreamParams,
+    backend: Option<splot_core::simd::SimdBackend>,
+) -> Result<(SequenceHeader, EncoderReferences)> {
     let sequence = sequence_view(params)?;
-    let references = EncoderReferences::new(&sequence).map_err(coding("reference buffer"))?;
+    let references =
+        EncoderReferences::with_backend(&sequence, backend).map_err(coding("reference buffer"))?;
     Ok((sequence, references))
 }
 
-impl IntraFrameCoder {
-    /// A coder for the frames from the closed-loop key frame `key` on, which
-    /// read no frame before it. `self` goes on as if it had coded `key` too.
-    #[cold]
-    pub(crate) fn start_section(&mut self, config: &Config, key: &GopFrame) -> Result<Self> {
-        let tools = self.params.tools;
-        let pool = self.pool.clone();
-        let mut coder = Self::from_preset(config, &self.preset, pool, tools.seq_header_id)?;
-        coder.set_tools(tools)?;
-        coder.cancel = self.cancel.clone();
-        coder.progress = self.progress.clone();
-        self.past.frames = key.frame_index;
-        coder.past = self.past.clone();
-        self.past.random_access = key.frame_index;
-        self.past.key_frames = self.past.key_frames.wrapping_add(1);
-        self.past.presentation.key(key.display_index);
-        Ok(coder)
-    }
+mod fork;
+mod tip_output;
+#[cfg(test)]
+pub(crate) use tip_output::TIP_OUTPUT_FORCED;
 
+impl IntraFrameCoder {
     /// Whether the coded blocks of a frame decide on the tools of later ones.
     pub(crate) const fn gates_warp(&self) -> bool {
-        self.preset.warp > 1
+        self.preset.warp > 2
     }
 
     /// Rebuilds the sequence with `tools`; call it before the first frame.
@@ -709,7 +691,8 @@ impl IntraFrameCoder {
     fn set_tools(&mut self, tools: EncoderToolFlags) -> Result<()> {
         if tools != self.params.tools {
             self.params.tools = tools;
-            let (sequence, references) = sequence_state(&self.params)?;
+            let (sequence, references) =
+                sequence_state(&self.params, Some(self.state.references.backend))?;
             (self.sequence, self.state) = (sequence, CodedState::new(references));
             self.pre_seq_obus = crate::content::pre_sequence_obus(
                 self.atlas,
@@ -730,34 +713,25 @@ impl IntraFrameCoder {
         })
     }
 
+    /// The importance of the blocks of `plan`, unless `src` has another size
+    /// than the lookahead frames.
+    fn importance(&self, plan: &GopFrame, src: &SourceFrame) -> Option<tpl::FrameImportance<'_>> {
+        let max_size = (self.params.width, self.params.height);
+        crate::resize::frame_size_override(src, max_size)
+            .is_none()
+            .then(|| self.window.importance.frame(plan.display_index))?
+    }
+
     /// The `(qindex offset, lambda log2 Q8)` of each superblock of `plan`
     fn superblock_quant(&self, plan: &GopFrame, src: &SourceFrame, qindex: u16) -> Vec<(i16, i16)> {
-        let resized =
-            crate::resize::frame_size_override(src, (self.params.width, self.params.height))
-                .is_some();
-        let importance = (!resized)
-            .then(|| self.window.importance.frames.get(&plan.display_index))
-            .flatten();
-        if importance.is_none() && self.preset.ssim_aq == 0 {
-            return Vec::new();
-        }
         let grid = self.superblock_grid(plan, src);
-        let (blocks, strength) = (self.window.importance.grid, self.window.importance.strength);
-        let mut quant = importance.map_or_else(
-            || vec![(0, 0); grid.0 * grid.1],
-            |logs| tpl::superblock_quant(logs, blocks, grid, strength),
-        );
-        if self.preset.ssim_aq > 0 {
-            let boost = tpl::ssim_lambda_log2(src, grid, self.preset.ssim_aq, Some(qindex));
-            for (sb_quant, lambda_log2) in quant.iter_mut().zip(boost) {
-                *sb_quant = tpl::quant_of(i32::from(sb_quant.1) + lambda_log2);
-            }
-        }
-        if tpl::snap_delta_q_grid(&mut quant, self.preset.delta_q_res) {
-            quant
-        } else {
-            Vec::new()
-        }
+        tpl::superblock_quant(
+            self.state.references.backend,
+            self.importance(plan, src),
+            (src, qindex),
+            grid,
+            &self.preset,
+        )
     }
 
     /// The `(columns, rows, luma side)` of the superblocks of `plan` at `source`'s size.
@@ -766,8 +740,7 @@ impl IntraFrameCoder {
         plan: &GopFrame,
         source: &SourceFrame,
     ) -> (usize, usize, usize) {
-        let intra = plan.frame_type == FrameType::Key || plan.intra_only;
-        let sb_size = self.sequence.frame_sb_size(intra);
+        let sb_size = self.sequence.frame_sb_size(plan.is_intra());
         let sb = 4 * splot_core::tile::num_4x4_blocks_wide(sb_size) as usize;
         let size = source.plane_sizes()[0];
         (size.width().div_ceil(sb), size.height().div_ceil(sb), sb)
@@ -814,7 +787,7 @@ impl IntraFrameCoder {
     pub(crate) const fn preset_context(&self, plan: &GopFrame, qindex: u32) -> PresetContext {
         PresetContext {
             resolution: ResolutionClass::of(self.params.width, self.params.height),
-            frame: FrameKind::of(plan.frame_type, plan.layer, plan.refresh_frame_flags),
+            frame: FrameKind::of(plan.is_intra(), plan.layer, plan.refresh_frame_flags),
             coeff: CoeffLevel::of(qindex),
         }
     }
@@ -840,8 +813,11 @@ impl IntraFrameCoder {
         }
         let single = self.params.tools.single_picture;
         tools.0.allow_tcq = self.preset.tcq.at(context) && !single;
-        if plan.frame_type == FrameType::Inter && !plan.intra_only {
-            tools.0.allow_intrabc = self.preset.intrabc_inter;
+        let post_restricted_switch = state.restricted_switch_open
+            && (self.params.tools.opfl_refine || self.params.tools.refinemv);
+        if !plan.is_intra() {
+            tools.0.allow_intrabc = self.preset.intrabc_inter
+                && !(post_restricted_switch && self.params.tools.refmvbank);
         }
         let ids = (1u32 << self.preset.long_term_id_bits) - 1;
         if plan.frame_type == FrameType::Key && ids > 0 && !single {
@@ -850,8 +826,9 @@ impl IntraFrameCoder {
         tools.0.disable_cdf_update = self.preset.disable_cdf_update;
         tools.0.disable_cross_frame_cdf_init = self.preset.primary_default_cdfs;
         tools.0.choose_primary_ref_frame = self.preset.primary_ref_choose;
-        tools.0.allow_bawp = !self.window.steady_frames.contains(&plan.display_index);
-        let user_qm = self.user_qm.as_ref();
+        tools.0.allow_bawp =
+            !self.window.steady_frames.contains(&plan.display_index) && !post_restricted_switch;
+        let user_qm = self.user_qm.as_deref();
         let frame_qm = user_qm::frame_qm_level(user_qm, &self.preset, qindex, self.bit_depth);
         tools.0.qm_level = frame_qm;
         if qindex == 0 {
@@ -865,10 +842,7 @@ impl IntraFrameCoder {
         {
             tools.2.7 = self.global_motion;
         }
-        if plan.frame_type == FrameType::Inter
-            && !plan.intra_only
-            && tools.0.frame_size.is_none()
-            && !self.window.global_models.is_empty()
+        if !plan.is_intra() && tools.0.frame_size.is_none() && !self.window.global_models.is_empty()
         {
             let probe = plan.header(
                 &self.sequence,
@@ -886,11 +860,11 @@ impl IntraFrameCoder {
                 max_size,
             );
         }
-        tools.2.6 &= if self.preset.warp > 1 {
-            self.past.warp_gate.allows(plan.layer)
-        } else {
-            self.preset.global_motion == 0
-                || crate::global_motion::turns(&self.window.global_models, plan.display_index)
+        let turns = crate::global_motion::turns(&self.window.global_models, plan.display_index);
+        tools.2.6 &= match self.preset.warp {
+            0..=1 => turns,
+            2 => true,
+            _ => self.past.warp_gate.allows(plan.layer),
         };
         tools.0.delta_q_res = (!sb_quant.is_empty()).then_some(self.preset.delta_q_res);
         let segments = if self.preset.segmentation > 0 {
@@ -1040,6 +1014,29 @@ impl IntraFrameCoder {
         let padded = Source::for_tile(source, self.chroma, first.syntax());
         let lambda = Lambda::from_qindex(qindex, self.bit_depth).map_err(coding("lambda"))?;
         let lambda = lambda.with_scale_pct(u16::from(self.preset.lambda_pct));
+        let tip_output = match tools.2.3 {
+            Some(tip)
+                if self.params.tools.tip_output
+                    && plan.refresh_frame_flags == 0
+                    && plan.show_frame =>
+            {
+                let tip = self.tip_output(
+                    state,
+                    &padded,
+                    plan,
+                    (tip, film_grain, tools.0.frame_size),
+                    &[&removal, grain_obu, &self.frame_obus(plan)?].concat(),
+                    (&core, qindex, lambda),
+                )?;
+                if self.preset.tip_output >= 100 && tip.keeps_quality(state, &core) {
+                    let (columns, rows, _) = self.superblock_grid(plan, source);
+                    self.progress.superblocks(columns * rows);
+                    return Ok(tip.frame);
+                }
+                Some(tip)
+            }
+            _ => None,
+        };
         let open_loop = match &core.inter {
             Some(inter) if tools.0.frame_size.is_none() && !self.window.open_loop.is_empty() => {
                 crate::resize::collect_unscaled_open_loop(
@@ -1052,7 +1049,7 @@ impl IntraFrameCoder {
             }
             _ => Vec::new(),
         };
-        let motion = MotionSearch::new_cached(
+        let mut motion = MotionSearch::new_cached(
             first.syntax(),
             &padded,
             (&self.preset, context),
@@ -1061,6 +1058,9 @@ impl IntraFrameCoder {
             Some(&state.references),
         )
         .map_err(coding("motion search"))?;
+        if let Some(motion) = motion.as_mut().filter(|_| self.preset.warp == 2 && !turns) {
+            motion.warp_bits = crate::warp::STEADY_BITS;
+        }
         let fast_md_level = self.preset.fast_md.at(context);
         let inter_ibc = core
             .inter
@@ -1069,7 +1069,8 @@ impl IntraFrameCoder {
         let want_bv = core.allow_intrabc == Some(true)
             || (inter_ibc
                 && (fast_md_level < 2 || (context.frame != FrameKind::Leaf && qindex < 160)));
-        let bv_search = want_bv.then(|| BvSearch::of_source(&padded, sb));
+        let bv_search =
+            want_bv.then(|| BvSearch::with_backend(state.references.backend, &padded, sb));
         let (padded, motion, bv_search) = (&padded, motion.as_ref(), bv_search.as_ref());
         let (bit_depth, preset) = (self.bit_depth, &self.preset);
         let sb_cols = mi_cols.div_ceil(sb / 4);
@@ -1082,11 +1083,17 @@ impl IntraFrameCoder {
                 what: "superblock offsets or segments that do not cover the superblock grid",
             });
         }
+        let single_pass = fast_md_level >= 2
+            && self.preset.fast_partition.at(context) >= 4
+            && bru_modes.is_none();
         let publishes = self.preset.ref_intra_margin != u8::MAX;
+        let skips_intra = publishes
+            && plan.frame_type == FrameType::Inter
+            && (single_pass || self.preset.intra_gate.at(context) == u8::MAX);
         let frame_size = (mi_cols * 4, mi_rows * 4);
         let reference_intra = plan
             .primary_slot
-            .filter(|_| plan.frame_type == FrameType::Inter && publishes)
+            .filter(|_| skips_intra)
             .and_then(|slot| state.slot_intra.get(slot as usize)?.clone())
             .filter(|cells| {
                 (cells.cols, cells.rows) == (frame_size.0.div_ceil(8), frame_size.1.div_ceil(8))
@@ -1099,13 +1106,12 @@ impl IntraFrameCoder {
         }
         let intra = std::sync::Mutex::new(Vec::new());
         let trace = crate::trace::FrameCollector::new(self.trace.as_ref(), plan.display_index);
-        let single_pass = fast_md_level >= 2
-            && self.preset.fast_partition.at(context) >= 4
-            && bru_modes.is_none();
         let may_replay =
             crate::loop_filter::may_need_tile_replay(&self.sequence, &self.preset, context, qindex);
         let open_loop_slice = motion.map_or(&[][..], MotionSearch::open_loop);
+        let guide = self.preset.guide(context);
         let fast_inputs = crate::fast_md::FastMdInputs {
+            guide: guide.as_ref(),
             preset,
             context,
             motion,
@@ -1117,9 +1123,9 @@ impl IntraFrameCoder {
                     .flatten()
                     .all(|(display, reference)| display.abs_diff(reference) > 1)
             }),
-            bawp: core.inter_tail.as_ref().is_some_and(|tail| tail.allow_bawp),
         };
         let wavefront = self.preset.wavefront && !single_pass && bru_params.is_none();
+        let importance = self.importance(plan, source);
         let search = |writer: &mut KeyFrameTileWriter, coder: &mut SourceResidualCoder| {
             self.cancel.check()?;
             let root = writer.next_superblock_root().ok_or(Error::Unsupported {
@@ -1137,6 +1143,7 @@ impl IntraFrameCoder {
             let (lambda, target, block_qindex) = crate::fast_md::resolve_superblock_quant(
                 writer.syntax_mut(),
                 coder,
+                (root, sb),
                 &self.preset,
                 tools.0.segmentation.as_ref(),
                 sb_quant.get(index).copied(),
@@ -1189,6 +1196,7 @@ impl IntraFrameCoder {
         let new_coder = || {
             let mut coder =
                 SourceResidualCoder::new(padded.subsampling(), qindex, bit_depth, preset, lambda);
+            coder.importance = importance.map(|f| tpl::SuperblockImportance::new(f, lambda));
             coder.intrabc = bv_search;
             coder.context = context;
             coder.opfl_refine_type = tools.2.5;
@@ -1302,214 +1310,56 @@ impl IntraFrameCoder {
             bru_params.zip(bru_tile_active.as_deref()),
         )?;
         let source_hashes = (self.hashes_sources && plan.refresh_frame_flags != 0)
-            .then(|| SourceHashTables::new(source, preset))
+            .then(|| SourceHashTables::new(state.references.backend, source, preset))
             .flatten()
             .map(Arc::new);
         let layers = (plan.mlayer, plan.tlayer);
+        let recon = SharedRecon::new(recon);
+        let source_error = (self.params.tools.tip_output && plan.refresh_frame_flags != 0)
+            .then(|| tip_output::frame_error(state, padded, &recon))
+            .transpose()?;
+        let reference = (
+            core,
+            initial,
+            cdfs,
+            ccso_blocks,
+            layers,
+            source_hashes,
+            source_error,
+        );
         let coded = CodedFrame {
             temporal_unit,
-            recon: SharedRecon::new(recon),
+            recon,
             frame_type: plan.frame_type,
             display_index: plan.display_index,
-            next: None,
-            reference: Some((core, initial, cdfs, ccso_blocks, layers, source_hashes)),
+            settled: None,
+            reference: Some(reference),
             tip_output: None,
             bru_inactive: None,
             bru_source: (self.params.tools.bru && plan.refresh_frame_flags & 1 == 1)
                 .then(|| (Arc::new(source.clone()), qindex)),
             intra_cells,
             trace: trace.map(crate::trace::FrameCollector::finish),
-            warp: (plan.frame_type == crate::rate_control::FrameType::Inter).then_some(
-                crate::warp::WarpUse {
-                    layer: plan.layer,
-                    enabled: tools.2.6,
-                    leaves: warp_leaves,
-                },
-            ),
+            warp: (!plan.is_intra()).then_some(crate::warp::WarpUse {
+                layer: plan.layer,
+                enabled: tools.2.6,
+                leaves: warp_leaves,
+            }),
             #[cfg(test)]
             global_leaves,
         };
-        let coded = match tools.2.3 {
-            Some(tip)
-                if self.params.tools.tip_output
-                    && plan.refresh_frame_flags == 0
-                    && plan.show_frame =>
-            {
-                self.tip_output_frame(
-                    state,
-                    padded,
-                    plan,
-                    (qindex, tip, film_grain, tools.0.frame_size),
-                    grain_obu,
-                    &coded,
-                )?
-                .unwrap_or(coded)
+        if let Some(tip) = tip_output {
+            let error = match source_error {
+                Some(error) => error,
+                None => tip_output::frame_error(state, padded, &coded.recon)?,
+            };
+            let normal = tip_output::frame_cost(error, coded.temporal_unit.len(), lambda);
+            if tip.cost * 100 <= normal * u128::from(self.preset.tip_output) {
+                return Ok(tip.frame);
             }
-            _ => coded,
-        };
+        }
         Ok(coded)
     }
-
-    /// The frame `plan`, coded normally at `qindex` with TIP choice `tip`
-    fn tip_output_frame(
-        &self,
-        state: &CodedState,
-        source: &Source,
-        plan: &GopFrame,
-        (qindex, tip, film_grain, frame_size): (
-            u32,
-            TipFrameChoice,
-            Option<FrameFilmGrain>,
-            Option<FrameSize>,
-        ),
-        grain_obu: &[u8],
-        coded: &CodedFrame,
-    ) -> Result<Option<CodedFrame>> {
-        let ref_frame_idx = coded
-            .reference
-            .as_ref()
-            .and_then(|(core, ..)| core.inter.as_ref())
-            .map(|inter| &inter.ref_frame_idx[..])
-            .ok_or(Error::Unsupported {
-                what: "a TIP frame without references",
-            })?;
-        let lambda = Lambda::from_qindex(qindex, self.bit_depth).map_err(coding("lambda"))?;
-        let lambda = lambda.with_scale_pct(u16::from(self.preset.lambda_pct));
-        let cost = |recon: &SharedRecon, bytes: usize| {
-            let pair = source.as_ref().zip(recon.as_ref());
-            let sse = by_depth!(pair.map_err(coding("frame error"))?, (source, recon) => {
-                frame_sse(source.views(), recon)?
-            });
-            let distortion = sse.into_iter().sum();
-            let rate = Bits((bytes as u64 * 8) << Bits::FRAC_BITS);
-            Ok::<_, Error>(RdCost { distortion, rate }.cost(lambda))
-        };
-        let trial = |(mv, filter, deblocking, hole_fill): (
-            TipGlobalMv,
-            Option<InterpolationFilter>,
-            bool,
-            bool,
-        )| {
-            let choice = TipFrameChoice {
-                weight: tip.weight,
-                hole_fill,
-            };
-            let (core, temporal_unit) = plan.tip_output_unit(
-                &self.sequence,
-                &state.references,
-                ref_frame_idx,
-                (choice, film_grain, self.preset.plane_delta_q(), frame_size),
-                (
-                    self.multi_frame_header,
-                    &[
-                        &removal_timing_obu(
-                            &self.params.tools,
-                            plan,
-                            self.past.random_access,
-                            self.xlayer,
-                        )?[..],
-                        grain_obu,
-                        &self.frame_obus(plan)?,
-                    ]
-                    .concat(),
-                    self.xlayer,
-                ),
-                (qindex, mv, filter, deblocking),
-            )?;
-            let (core, frame) = state
-                .references
-                .tip_output(&core)
-                .map_err(coding("TIP output"))?;
-            let frame = SharedRecon::new(frame);
-            let tip_cost = cost(&frame, temporal_unit.len())?;
-            Ok::<_, Error>((
-                tip_cost,
-                (mv, filter, deblocking, hole_fill),
-                (core, temporal_unit, frame),
-            ))
-        };
-        let finish = |(tip, _, (core, temporal_unit, recon)): (u128, _, (_, Vec<u8>, _))| {
-            let normal = cost(&coded.recon, coded.temporal_unit.len())?;
-            Ok(
-                (tip * 100 <= normal * u128::from(self.preset.tip_output)).then(|| CodedFrame {
-                    temporal_unit,
-                    recon,
-                    frame_type: plan.frame_type,
-                    display_index: plan.display_index,
-                    reference: None,
-                    next: None,
-                    tip_output: Some(core),
-                    bru_inactive: None,
-                    bru_source: None,
-                    warp: None,
-                    intra_cells: None,
-                    trace: None,
-                    #[cfg(test)]
-                    global_leaves: 0,
-                }),
-            )
-        };
-        let zero = TipGlobalMv::default();
-        #[cfg(test)]
-        if let Some((mv, filter, deblock)) = TIP_OUTPUT_FORCED.get() {
-            return finish(trial((mv, filter, deblock, tip.hole_fill))?);
-        }
-        let initial_hole_fill = !self.preset.tip_hole_fill_choose && tip.hole_fill;
-        let mut best = trial((zero, None, false, initial_hole_fill))?;
-        let keep = |best: &mut (u128, _, _), candidate: (u128, _, _)| {
-            if candidate.0 < best.0 {
-                *best = candidate;
-            }
-        };
-        if self.preset.tip_hole_fill_choose {
-            keep(&mut best, trial((zero, None, false, true))?);
-        }
-        let hole_fill = best.1.3;
-        if self.preset.tip_output_search >= 1 {
-            for filter in [
-                InterpolationFilter::Eighttap,
-                InterpolationFilter::EighttapSmooth,
-            ] {
-                keep(&mut best, trial((zero, Some(filter), false, hole_fill))?);
-            }
-        }
-        if self.preset.tip_output_search >= 2 {
-            let filter = best.1.1;
-            let mut axis = |mv: fn(i32) -> TipGlobalMv| -> Result<i32> {
-                let mut pick = (best.0, 0);
-                for step in [-2, -1, 1, 2] {
-                    let candidate = trial((mv(step), filter, false, hole_fill))?;
-                    if candidate.0 < pick.0 {
-                        pick = (candidate.0, step);
-                    }
-                    keep(&mut best, candidate);
-                }
-                Ok(pick.1)
-            };
-            let row = axis(|step| TipGlobalMv::new(step, 0))?;
-            let col = axis(|step| TipGlobalMv::new(0, step))?;
-            if row != 0 && col != 0 {
-                keep(
-                    &mut best,
-                    trial((TipGlobalMv::new(row, col), filter, false, hole_fill))?,
-                );
-            }
-            if self.params.tools.df_sub_pu {
-                let (mv, filter, _, hole_fill) = best.1;
-                keep(&mut best, trial((mv, filter, true, hole_fill))?);
-            }
-        }
-        finish(best)
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// The `(TipGlobalMv, TipInterpFilter, TIP deblocking)` every TIP output
-    /// frame on this thread codes instead of the searched one.
-    pub(crate) static TIP_OUTPUT_FORCED: core::cell::Cell<
-        Option<(TipGlobalMv, Option<InterpolationFilter>, bool)>,
-    > = const { core::cell::Cell::new(None) };
 }
 
 /// The `(frame, reference)` display indices of each list reference of
@@ -1580,11 +1430,13 @@ pub(crate) struct SourceResidualCoder<'a> {
     pub(crate) bit_depth: BitDepth,
     preset: &'a PresetParams,
     pub(crate) lambda: Lambda,
+    /// The importance of the blocks of the superblock, in a frame that has it.
+    pub(crate) importance: Option<tpl::SuperblockImportance<'a>>,
     /// A deadzone candidate trial, used when `full_trials` is 0 or to rank
     /// (MDS1): quantize with the deadzone and code `DCT_DCT`.
     pub(crate) candidate: bool,
-    /// A mode trial of the search: a block that hides the other parity moves
-    /// its scan index 0 level instead of pricing every move.
+    /// A mode trial that prices plain levels: a block that hides the other
+    /// parity moves its scan index 0 level instead of pricing every move.
     pub(crate) trial: bool,
     /// Price TCQ blocks as plain levels ([`IntraTileSyntax::set_scalar_trial`]).
     pub(crate) scalar: bool,
@@ -1599,7 +1451,8 @@ pub(crate) struct SourceResidualCoder<'a> {
     levels_buf: Vec<i32>,
     /// The buffer of a type that lost its search, for the levels of the next type.
     lost_levels: Vec<i32>,
-    /// The rate without the type of the block quantized last, when RDOQ finds it.
+    /// The rate without the type of the block quantized last, when RDOQ or the
+    /// trellis finds it.
     pub(crate) rdoq_rate: Option<Bits>,
     /// The U and V coefficients of a CCTX trial.
     pub(crate) pair: [Vec<i32>; 2],
@@ -1621,6 +1474,8 @@ pub(crate) struct SourceResidualCoder<'a> {
     pub(crate) trace: Option<crate::trace::SearchTrace>,
     /// Per-superblock scratch buffers reused across the superblock searches.
     pub(crate) trial_scratch: crate::mode_decision::TrialScratch,
+    /// The buffers of the first partition pass, reused in the same way.
+    pub(crate) first_pass: Option<crate::fast_md::FirstPass>,
 }
 
 impl<'a> SourceResidualCoder<'a> {
@@ -1646,6 +1501,7 @@ impl<'a> SourceResidualCoder<'a> {
             bit_depth,
             preset,
             lambda,
+            importance: None,
             candidate: false,
             trial: false,
             scalar: false,
@@ -1670,6 +1526,7 @@ impl<'a> SourceResidualCoder<'a> {
             cancel: None,
             trace: None,
             trial_scratch: crate::mode_decision::TrialScratch::default(),
+            first_pass: None,
         }
     }
 }
@@ -1693,6 +1550,14 @@ thread_local! {
 }
 
 impl ResidualCoder for SourceResidualCoder<'_> {
+    fn start_leaf(&mut self, leaf: &LeafBlock) -> core::result::Result<(), TileWriterError> {
+        if let Some(importance) = &self.importance {
+            let lambda = importance.leaf_lambda(crate::mode_decision::leaf_rect(leaf)?);
+            self.set_quantizer(self.qindex, lambda);
+        }
+        Ok(())
+    }
+
     fn prefers_dct_only(&self) -> bool {
         self.fast_zero_cache
             .prefers_dct_only(self.lossless, (self.preset, self.context))
@@ -1775,7 +1640,10 @@ impl ResidualCoder for SourceResidualCoder<'_> {
             tx_choice::record_tx_evals(1);
             let decision = self.code_type(syntax, &dct_tx)?;
             let dct_eob = self.fast_zero_cache.take_last_eob();
-            if tx_choice::tx_eob_skip_accepts(plan.eob_skip, eob(&dct_tx, &decision.levels)?) {
+            if tx_choice::tx_eob_skip_accepts(
+                plan.eob_skip,
+                eob(syntax.samples.backend(), &dct_tx, &decision.levels)?,
+            ) {
                 #[cfg(test)]
                 tx_choice::record_eob_skip();
                 self.scalar = scalar;
@@ -1814,7 +1682,7 @@ impl ResidualCoder for SourceResidualCoder<'_> {
                 (d, self.fast_zero_cache.take_last_eob())
             };
             let ist = plan.ist_sets > 0
-                && known_eob(&tx, &decision.levels, cand_eob)? > 1
+                && known_eob(syntax.samples.backend(), &tx, &decision.levels, cand_eob)? > 1
                 && syntax.ist_coded(&tx, plan.ist_probe)?;
             if plan.offered.len() == 1 && !ist {
                 self.scalar = scalar;
@@ -1957,7 +1825,7 @@ impl ResidualCoder for SourceResidualCoder<'_> {
         let least_energy = rotated.first().map(|&(_, _, cctx)| cctx);
         for (u_levels, v_levels, cctx) in rotated {
             let coded = TransformBlock { cctx, ..*u };
-            if !syntax.cctx_coded(&coded, eob(&coded, &u_levels)?) {
+            if !syntax.cctx_coded(&coded, eob(syntax.samples.backend(), &coded, &u_levels)?) {
                 continue;
             }
             let current_best = match best_cost {
@@ -2058,7 +1926,12 @@ impl SourceResidualCoder<'_> {
                 }
                 let out = &mut secondary[..coeffs.len()];
                 kernels()
-                    .forward_ist(&secondary_transform_layout(&params)?, coeffs, out)
+                    .forward_ist(
+                        syntax.samples.backend(),
+                        &secondary_transform_layout(&params)?,
+                        coeffs,
+                        out,
+                    )
                     .map_err(kernel)?;
                 coeffs = out;
             }
@@ -2103,7 +1976,8 @@ impl SourceResidualCoder<'_> {
             self.forward(v, syntax, false, [residual, v_coeffs], &mut v_made)?;
         u_coeffs.truncate(u_forward.coeff_width() * u_forward.coeff_height());
         v_coeffs.truncate(v_forward.coeff_width() * v_forward.coeff_height());
-        let [uu, vv, uv] = kernels().cctx_stats(u_coeffs, v_coeffs);
+        let backend = syntax.samples.backend();
+        let [uu, vv, uv] = kernels().cctx_stats(backend, u_coeffs, v_coeffs);
         let energy = |[c, s]: [i32; 2]| {
             let (c, s) = (i128::from(c), i128::from(s));
             s * s * i128::from(uu) + c * c * i128::from(vv) - 2 * c * s * i128::from(uv)
@@ -2127,7 +2001,7 @@ impl SourceResidualCoder<'_> {
                 u_coeffs.clone_from(plain_u);
                 v_coeffs.clone_from(plain_v);
             }
-            kernels().cctx_rotate(u_coeffs, v_coeffs, CCTX_MTX[index]);
+            kernels().cctx_rotate(backend, u_coeffs, v_coeffs, CCTX_MTX[index]);
             let cctx =
                 u8::try_from(index + 1).map_err(|_| TileWriterError::Unsupported("CCTX type"))?;
             let coded = TransformBlock { cctx, ..*u };
@@ -2162,7 +2036,7 @@ impl SourceResidualCoder<'_> {
         levels: [&[i32]; 2],
         cctx: Option<()>,
     ) -> core::result::Result<u128, TileWriterError> {
-        let u_eob = eob(u, levels[0])?;
+        let u_eob = eob(syntax.samples.backend(), u, levels[0])?;
         let (distortion, v_eob) = if let Some(()) = cctx {
             let [u_residual, v_residual] = syntax.cctx_residuals([u, v], levels)?;
             (
@@ -2171,7 +2045,7 @@ impl SourceResidualCoder<'_> {
                 None,
             )
         } else {
-            let v_eob = eob(v, levels[1])?;
+            let v_eob = eob(syntax.samples.backend(), v, levels[1])?;
             (
                 self.coded_sse(syntax, u, levels[0], u_eob)?
                     + self.coded_sse(syntax, v, levels[1], v_eob)?,
@@ -2199,11 +2073,20 @@ impl SourceResidualCoder<'_> {
         let mut user_4x4 = [0u8; 16];
         let block = self.rdoq_block(tx, params, forward, &mut user_4x4)?;
         let lambda_q8 = self.coeff_lambda_q8(tx)? * TCQ_LAMBDA_PERCENT / 100;
-        self.rdoq_rate = None;
         out.resize(coeffs.len(), 0);
         let (rows, trellis) = &mut self.rates;
+        let backend = syntax.samples.backend();
         let mut rates = CdfCoeffRates::new(syntax, tx, rows);
-        let eob = tcq(&block, coeffs, (&mut rates, trellis), lambda_q8, out).map_err(kernel)?;
+        let (eob, rate) = tcq(
+            backend,
+            &block,
+            coeffs,
+            (&mut rates, trellis),
+            lambda_q8,
+            out,
+        )
+        .map_err(kernel)?;
+        self.rdoq_rate = rate.map(|rate| rates.with_dc_sign(rate, out[0]));
         if eob == 0 {
             out.clear();
         }
@@ -2271,10 +2154,11 @@ impl SourceResidualCoder<'_> {
         let dst = &mut levels[..len];
         let (rows, _) = &mut self.rates;
         self.rdoq_rate = None;
+        let backend = syntax.samples.backend();
         let span = if use_rdoq {
             let mut rates = CdfCoeffRates::new(syntax, tx, rows);
             rdoq(
-                kernels(),
+                (kernels(), backend),
                 &block,
                 coeffs,
                 &mut rates,
@@ -2288,7 +2172,7 @@ impl SourceResidualCoder<'_> {
             })
         } else {
             let quantizer = block.quantizer(rounding_q8).map_err(kernel)?;
-            kernels().quantize_levels(&quantizer, coeffs, dst)
+            kernels().quantize_levels(backend, &quantizer, coeffs, dst)
         }
         .map_err(kernel)?;
         if span >= ParityHiding::MIN_AC as usize && parity.is_some() {
@@ -2298,7 +2182,14 @@ impl SourceResidualCoder<'_> {
             hide(
                 parity,
                 (&block, coeffs, lambda_q8),
-                rate_owner.as_mut(),
+                rate_owner.as_mut().map(|rates| {
+                    let info = if use_rdoq {
+                        QuantizedSpan::End(span)
+                    } else {
+                        QuantizedSpan::Nonzero(backend, span)
+                    };
+                    (rates, info)
+                }),
                 (dst, dequant),
             )?;
         }
@@ -2431,6 +2322,7 @@ impl SourceResidualCoder<'_> {
                 let block = <&[i32; 16]>::try_from(res_in)
                     .map_err(|_| TileWriterError::Shape("a lossless block that is not 4x4"))?;
                 coeffs_out.copy_from_slice(&crate::kernels::forward_lossless_4x4(
+                    syntax.samples.backend(),
                     block,
                     syntax.dpcm(tx),
                 ));
@@ -2438,7 +2330,7 @@ impl SourceResidualCoder<'_> {
             return Ok(made);
         }
         kernels()
-            .forward_transform_2d(&made.1, res_in, coeffs_out)
+            .forward_transform_2d(syntax.samples.backend(), &made.1, res_in, coeffs_out)
             .map_err(kernel)?;
         Ok(made)
     }
@@ -2447,7 +2339,7 @@ impl SourceResidualCoder<'_> {
 pub(crate) fn hide<R: CoeffRates>(
     parity: Option<ParityHiding>,
     (block, coeffs, lambda_q8): (&RdoqBlock<'_>, &[i32], u64),
-    rates: Option<&mut R>,
+    rates: Option<(&mut R, QuantizedSpan)>,
     (levels, dequant): (&mut [i32], &mut [i32]),
 ) -> core::result::Result<i128, TileWriterError> {
     let Some(parity) = parity else {

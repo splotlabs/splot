@@ -33,24 +33,27 @@ pub(crate) struct EstimateResidualCoder<'a, 'b> {
 }
 
 impl ResidualCoder for EstimateResidualCoder<'_, '_> {
+    fn prefers_dct_only(&self) -> bool {
+        true
+    }
+
+    fn take_last_eob(&mut self) -> Option<usize> {
+        Some(0)
+    }
+
     fn code(
         &mut self,
         syntax: &mut IntraTileSyntax,
         tx: &TransformBlock,
     ) -> core::result::Result<TransformDecision, TileWriterError> {
-        let size = tx_log2(tx.tx_size)?;
         if self.planes.contains(&tx.plane) {
+            let size = tx_log2(tx.tx_size)?;
             let mut skipped = syntax.samples.block_sse(tx)?;
             let satd = syntax.samples.block_satd(tx)?;
-            let lambda = if tx.plane == 0 {
-                self.lambda
-            } else {
-                self.chroma_lambda
-            };
-            let tx_overhead = (3 * lambda.sse_per_bit_q16()) >> 16;
+            let lambda = [self.lambda, self.chroma_lambda][usize::from(tx.plane != 0)];
             let coded = lambda
                 .residual_estimate(satd, size)
-                .saturating_add(tx_overhead);
+                .saturating_add((3 * lambda.sse_per_bit_q16()) >> 16);
             if self.psy_rd > 0 && tx.plane == 0 {
                 skipped += syntax.samples.block_ac_loss(tx, self.psy_rd)?;
             }
@@ -61,7 +64,7 @@ impl ResidualCoder for EstimateResidualCoder<'_, '_> {
             tx_type: tx.tx_type,
             ist: tx.ist,
             cctx: 0,
-            levels: vec![0; 1 << (size.0.min(5) + size.1.min(5))],
+            levels: Vec::new(),
         })
     }
 
@@ -93,9 +96,7 @@ pub(crate) fn uses_estimate(
 ) -> bool {
     preset.estimate_residual.at(coder.context)
         && !syntax.dpcm_allowed()
-        && !preset.palette
-        && !preset.fsc
-        && !preset.idtx_intra
+        && !(preset.palette || preset.fsc || preset.idtx_intra)
         && coder.intrabc.is_none()
         && !syntax.intrabc_local_area()
 }
@@ -157,9 +158,10 @@ impl TrialCoder<'_, '_> {
         prediction: InterPrediction,
     ) -> Result<Option<u64>> {
         let (w, h) = leaf.dimensions()?;
-        let rate_scale = if w.min(h) >= 8 { 8 } else { 4 };
-        let score = self.luma_score(leaf, prediction)?;
-        Ok(score.map(|(satd, bits)| satd + rate_scale * motion.bits_cost(bits)))
+        let scale = if w.min(h) >= 8 { 8 } else { 4 };
+        Ok(self
+            .luma_score(leaf, prediction)?
+            .map(|(satd, bits)| satd + scale * motion.bits_cost(bits)))
     }
 
     /// The highest intra luma SATD that still competes with the `inter`

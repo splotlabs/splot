@@ -7,11 +7,15 @@
 
 use std::sync::Arc;
 
+use splot_core::simd::SimdBackend;
 use splot_recon::{PlaneSize, PlaneSlice, ReconSample};
 
 use crate::frame::{SourceFrame, SourcePlanes};
 use crate::hme::Plane;
-use crate::kernels::{BlockDims, kernels};
+use crate::kernels::hash::{
+    UNIFORM_8X8, hash_col_4, hash_col_8, hash_row_4, hash_row_8, uniform_factor_4x4,
+};
+use crate::kernels::{BlockDims, sad_with};
 use crate::preset::PresetParams;
 
 const HASH_BUCKETS: usize = 1 << 14;
@@ -30,19 +34,54 @@ struct HashEntry {
 
 struct DenseHashes {
     hashes: Vec<u32>,
+    /// One bit per column, rounded up to words at each row.
+    nonuniform: Vec<u16>,
     cols: usize,
     rows: usize,
 }
 
 impl DenseHashes {
     fn get(&self, x: usize, y: usize) -> Option<u32> {
-        (x < self.cols && y < self.rows).then(|| self.hashes[y * self.cols + x])
+        (x < self.cols
+            && y < self.rows
+            && self.nonuniform[y * self.cols.div_ceil(16) + x / 16] & (1 << (x % 16)) != 0)
+            .then(|| self.hashes[y * self.cols + x])
+    }
+
+    /// Keep raster order even when a bucket needs thinning.
+    #[expect(
+        clippy::inline_always,
+        reason = "keep bucket operations inside the mask traversal"
+    )]
+    #[inline(always)]
+    fn visit(&self, mut visit: impl FnMut(usize, usize, u32)) {
+        let words = self.cols.div_ceil(16);
+        for (y, (row, masks)) in self
+            .hashes
+            .chunks(self.cols.max(1))
+            .zip(self.nonuniform.chunks(words.max(1)))
+            .enumerate()
+        {
+            for (i, (bucket, &mask)) in row.chunks(16).zip(masks).enumerate() {
+                let mut bits = mask;
+                if bits == u16::MAX {
+                    for (offset, &h) in bucket.iter().enumerate() {
+                        visit(i * 16 + offset, y, h);
+                    }
+                    continue;
+                }
+                while bits != 0 {
+                    let offset = bits.trailing_zeros() as usize;
+                    visit(i * 16 + offset, y, bucket[offset]);
+                    bits &= bits - 1;
+                }
+            }
+        }
     }
 }
 
 struct BlockHashTable {
     side: usize,
-    uniform_factor: u32,
     offsets: Vec<u32>,
     entries: Vec<HashEntry>,
 }
@@ -66,6 +105,7 @@ struct RefHashTables {
 /// Block hashes of a source frame and the hash tables of its unscaled
 /// references, for screen-content inter motion search.
 pub(crate) struct InterHashIndex {
+    backend: Option<SimdBackend>,
     source8: DenseHashes,
     source4: Option<DenseHashes>,
     refs: Vec<Option<RefHashTables>>,
@@ -76,56 +116,10 @@ fn hash_bucket(hash: u32) -> usize {
     ((hash.wrapping_mul(0x9E37_79B9) >> 18) as usize) & HASH_BUCKET_MASK
 }
 
-pub(crate) fn uniform_factor_8x8() -> u32 {
-    let ones = [1u16; 8];
-    let mut r = [0u32; 1];
-    kernels().row_hashes(&ones, &mut r);
-    let mut out = [0u32; 1];
-    kernels().column_hashes([&r; 8], &mut out);
-    out[0]
-}
-
-pub(crate) fn hash_row_4<T: ReconSample>(row: &[T], out: &mut [u32]) {
-    let count = row.len().saturating_sub(3).min(out.len());
-    for (x, dst) in out[..count].iter_mut().enumerate() {
-        let (a, b, c, d) = (
-            u32::from(row[x].to_u16()),
-            u32::from(row[x + 1].to_u16()),
-            u32::from(row[x + 2].to_u16()),
-            u32::from(row[x + 3].to_u16()),
-        );
-        *dst = a
-            .wrapping_add(b.wrapping_mul(0x9E37_79B1))
-            .wrapping_add(c.wrapping_mul(0x6C07_8965))
-            .wrapping_add(d.wrapping_mul(0x2545_F491));
-    }
-}
-
-pub(crate) fn hash_col_4(rows: [&[u32]; 4], out: &mut [u32]) {
-    let count = rows
-        .iter()
-        .map(|r| r.len())
-        .min()
-        .unwrap_or(0)
-        .min(out.len());
-    for x in 0..count {
-        out[x] = rows[0][x]
-            .wrapping_add(rows[1][x].wrapping_mul(0x85EB_CA77))
-            .wrapping_add(rows[2][x].wrapping_mul(0xC2B2_AE3D))
-            .wrapping_add(rows[3][x].wrapping_mul(0x27D4_EB2F));
-    }
-}
-
-pub(crate) fn uniform_factor_4x4() -> u32 {
-    let ones = [1u16; 4];
-    let mut r = [0u32; 1];
-    hash_row_4(&ones, &mut r);
-    let mut out = [0u32; 1];
-    hash_col_4([&r; 4], &mut out);
-    out[0]
-}
-
-fn compute_hashes<T: ReconSample>(
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn compute_hashes<S: fearless_simd::Simd, T: ReconSample>(
+    simd: S,
     plane: PlaneSlice<'_, T>,
     side: usize,
     y_step: usize,
@@ -139,46 +133,74 @@ fn compute_hashes<T: ReconSample>(
     if cols == 0 || rows == 0 {
         return DenseHashes {
             hashes: Vec::new(),
+            nonuniform: Vec::new(),
             cols: 0,
             rows: 0,
         };
     }
     let mut hashes = vec![0u32; cols * rows];
+    let words = cols.div_ceil(16);
+    let mut nonuniform = vec![0u16; words * rows];
+    let factor = if side == 8 {
+        UNIFORM_8X8
+    } else {
+        uniform_factor_4x4()
+    };
     let mut ring = vec![0u32; cols * side];
     for y in 0..plane.height() {
         let slot = (y % side) * cols;
         row_fn(plane.row(y), &mut ring[slot..slot + cols]);
         if y + 1 >= side {
             let top = y + 1 - side;
-            if y_step > 1 && !top.is_multiple_of(y_step) {
-                continue;
+            let row = &mut hashes[top * cols..][..cols];
+            if top.is_multiple_of(y_step) {
+                let mut ptrs: [&[u32]; 8] = [&[]; 8];
+                for (j, ptr) in ptrs[..side].iter_mut().enumerate() {
+                    let s = ((top + j) % side) * cols;
+                    *ptr = &ring[s..s + cols];
+                }
+                col_fn(&ptrs[..side], row);
             }
-            let mut ptrs: [&[u32]; 8] = [&[]; 8];
-            for (j, ptr) in ptrs[..side].iter_mut().enumerate() {
-                let s = ((top + j) % side) * cols;
-                *ptr = &ring[s..s + cols];
-            }
-            col_fn(&ptrs[..side], &mut hashes[top * cols..][..cols]);
+            crate::kernels::hash::mark_nonuniform(
+                simd,
+                plane.row(top),
+                row,
+                factor,
+                &mut nonuniform[top * words..][..words],
+            );
         }
     }
-    DenseHashes { hashes, cols, rows }
+    DenseHashes {
+        hashes,
+        nonuniform,
+        cols,
+        rows,
+    }
 }
 
-fn hashes_8x8<T: ReconSample>(plane: PlaneSlice<'_, T>, y_step: usize) -> DenseHashes {
-    let k = kernels();
-    compute_hashes(
-        plane,
+fn hashes_8x8<T: ReconSample>(
+    backend: Option<SimdBackend>,
+    plane: PlaneSlice<'_, T>,
+    y_step: usize,
+) -> DenseHashes {
+    crate::kernels::encode_simd!(backend, simd => compute_hashes(
+        simd, plane,
         8,
         y_step,
-        |row, out| k.row_hashes(row, out),
-        |rows, out| k.column_hashes(core::array::from_fn(|i| rows[i]), out),
-    )
+        |row, out| hash_row_8(simd, row, out),
+        |rows, out| hash_col_8(simd, core::array::from_fn(|i| rows[i]), out),
+    ))
 }
 
-fn hashes_4x4<T: ReconSample>(plane: PlaneSlice<'_, T>) -> DenseHashes {
-    compute_hashes(plane, 4, 1, hash_row_4, |rows, out| {
-        hash_col_4(core::array::from_fn(|i| rows[i]), out);
-    })
+fn hashes_4x4<T: ReconSample>(
+    backend: Option<SimdBackend>,
+    plane: PlaneSlice<'_, T>,
+) -> DenseHashes {
+    crate::kernels::encode_simd!(backend, simd => compute_hashes(
+        simd, plane, 4, 1,
+        |row, out| hash_row_4(simd, row, out),
+        |rows, out| hash_col_4(simd, core::array::from_fn(|i| rows[i]), out),
+    ))
 }
 
 /// Whether the positions of `plane` fit in a [`HashEntry`].
@@ -191,72 +213,67 @@ impl SourceHashTables {
     /// The tables of the 8x8 luma blocks of `frame`, and of its 4x4 blocks
     /// when a frame of `preset` searches them; `None` for a frame that is not
     /// [`hashable`].
-    pub(crate) fn new(frame: &SourceFrame, preset: &PresetParams) -> Option<Self> {
+    pub(crate) fn new(
+        backend: SimdBackend,
+        frame: &SourceFrame,
+        preset: &PresetParams,
+    ) -> Option<Self> {
         let build_4x4 = preset.fast_me.values().iter().any(|&level| level <= 1)
             && preset.min_block_log2.values().iter().any(|&log2| log2 <= 2);
         match frame.planes() {
-            SourcePlanes::Eight(planes) => Self::of_luma(frame.views(planes)[0]?, build_4x4),
-            SourcePlanes::Ten(planes) => Self::of_luma(frame.views(planes)[0]?, build_4x4),
+            SourcePlanes::Eight(planes) => {
+                Self::of_luma(Some(backend), frame.views(planes)[0]?, build_4x4)
+            }
+            SourcePlanes::Ten(planes) => {
+                Self::of_luma(Some(backend), frame.views(planes)[0]?, build_4x4)
+            }
         }
     }
 
     pub(crate) fn of_luma<T: ReconSample>(
+        backend: Option<SimdBackend>,
         plane: PlaneSlice<'_, T>,
         build_4x4: bool,
     ) -> Option<Self> {
         hashable(plane).then(|| {
-            let scratch = &mut HashBuildScratch::new();
-            let mut table = |hashes: &DenseHashes, side, uniform_factor| {
-                BlockHashTable::build(plane, hashes, side, uniform_factor, scratch)
-            };
+            let mut buckets = vec![Bucket::default(); HASH_BUCKETS];
+            let mut table =
+                |hashes: &DenseHashes, side| BlockHashTable::build(hashes, side, &mut buckets);
             Self {
-                hash8: table(&hashes_8x8(plane, 1), 8, uniform_factor_8x8()),
-                hash4: build_4x4.then(|| table(&hashes_4x4(plane), 4, uniform_factor_4x4())),
+                hash8: table(&hashes_8x8(backend, plane, 1), 8),
+                hash4: build_4x4.then(|| table(&hashes_4x4(backend, plane), 4)),
             }
         })
     }
 }
 
-struct HashBuildScratch {
-    raw_counts: Vec<u32>,
-    seen: Vec<u32>,
-    write_pos: Vec<u32>,
-}
-
-impl HashBuildScratch {
-    fn new() -> Self {
-        Self {
-            raw_counts: vec![0u32; HASH_BUCKETS],
-            seen: vec![0u32; HASH_BUCKETS],
-            write_pos: vec![0u32; HASH_BUCKETS],
-        }
-    }
+#[derive(Clone, Copy, Default)]
+struct Bucket {
+    /// Population on the first pass, then its excess over the bucket limit.
+    count: u32,
+    /// For an oversubscribed bucket this starts each step at
+    /// LIMIT − 1 + written × population − seen × LIMIT.
+    /// A balance below LIMIT therefore selects exactly the next target.
+    balance: u32,
+    pos: u32,
 }
 
 impl BlockHashTable {
-    fn build<T: ReconSample>(
-        plane: PlaneSlice<'_, T>,
-        dense: &DenseHashes,
-        side: usize,
-        uniform_factor: u32,
-        scratch: &mut HashBuildScratch,
-    ) -> Self {
-        scratch.raw_counts.fill(0);
-        let raw_counts = &mut scratch.raw_counts;
-        for y in 0..dense.rows {
-            let row = plane.row(y);
-            let hrow = &dense.hashes[y * dense.cols..][..dense.cols];
-            for (&h, &sample) in hrow.iter().zip(&row[..dense.cols]) {
-                if h != u32::from(sample.to_u16()).wrapping_mul(uniform_factor) {
-                    raw_counts[hash_bucket(h)] += 1;
-                }
-            }
-        }
+    fn build(dense: &DenseHashes, side: usize, buckets: &mut [Bucket]) -> Self {
+        const LIMIT: u32 = MAX_BUCKET_ENTRIES as u32;
+        buckets.fill(Bucket::default());
+        dense.visit(
+            #[inline(always)]
+            |_, _, h| buckets[hash_bucket(h)].count += 1,
+        );
         let mut offsets = vec![0u32; HASH_BUCKETS + 1];
         let mut total = 0u32;
-        for (b, &cnt) in raw_counts.iter().enumerate() {
-            offsets[b] = total;
-            total += cnt.min(MAX_BUCKET_ENTRIES as u32);
+        for (start, q) in offsets.iter_mut().zip(&mut *buckets) {
+            *start = total;
+            q.pos = total;
+            q.balance = LIMIT - 1;
+            total += q.count.min(LIMIT);
+            q.count = q.count.saturating_sub(LIMIT);
         }
         offsets[HASH_BUCKETS] = total;
         let mut entries = vec![
@@ -266,45 +283,24 @@ impl BlockHashTable {
             };
             total as usize
         ];
-        scratch.seen.fill(0);
-        scratch.write_pos.copy_from_slice(&offsets[..HASH_BUCKETS]);
-        let (seen, write_pos) = (&mut scratch.seen, &mut scratch.write_pos);
-        for y in 0..dense.rows {
-            let row = plane.row(y);
-            let hrow = &dense.hashes[y * dense.cols..][..dense.cols];
-            for x in 0..dense.cols {
-                let h = hrow[x];
-                if h == u32::from(row[x].to_u16()).wrapping_mul(uniform_factor) {
-                    continue;
-                }
-                let b = hash_bucket(h);
-                let raw = raw_counts[b];
-                let pos = write_pos[b];
-                if raw <= MAX_BUCKET_ENTRIES as u32 {
-                    entries[pos as usize] = HashEntry {
+        dense.visit(
+            #[inline(always)]
+            |x, y, h| {
+                let q = &mut buckets[hash_bucket(h)];
+                if q.balance < LIMIT {
+                    entries[q.pos as usize] = HashEntry {
                         hash: h,
                         packed_xy: (x as u32) | ((y as u32) << 16),
                     };
-                    write_pos[b] = pos + 1;
+                    q.pos += 1;
+                    q.balance += q.count;
                 } else {
-                    let w = pos - offsets[b];
-                    let s = seen[b];
-                    seen[b] = s + 1;
-                    if w < MAX_BUCKET_ENTRIES as u32
-                        && u64::from(s) * MAX_BUCKET_ENTRIES as u64 >= u64::from(w) * u64::from(raw)
-                    {
-                        entries[pos as usize] = HashEntry {
-                            hash: h,
-                            packed_xy: (x as u32) | ((y as u32) << 16),
-                        };
-                        write_pos[b] = pos + 1;
-                    }
+                    q.balance -= LIMIT;
                 }
-            }
-        }
+            },
+        );
         Self {
             side,
-            uniform_factor,
             offsets,
             entries,
         }
@@ -317,20 +313,17 @@ impl BlockHashTable {
     }
 }
 
-fn dominant_frame_mvs<T: ReconSample>(
-    source: PlaneSlice<'_, T>,
+fn dominant_frame_mvs(
     src8: &DenseHashes,
     hash8: &BlockHashTable,
 ) -> ([(i32, i32); MAX_DOMINANT_MVS], usize) {
     let mut votes = [(0i32, 0i32, 0u16); 32];
     let mut nvotes = 0usize;
     for sy in (0..src8.rows).step_by(16) {
-        let row = source.row(sy);
         for sx in (0..src8.cols).step_by(16) {
-            let hash = src8.hashes[sy * src8.cols + sx];
-            if hash == u32::from(row[sx].to_u16()).wrapping_mul(hash8.uniform_factor) {
+            let Some(hash) = src8.get(sx, sy) else {
                 continue;
-            }
+            };
             let matches = || hash8.bucket(hash).iter().filter(|e| e.hash == hash);
             if matches().count() > 4 {
                 continue;
@@ -368,6 +361,7 @@ impl InterHashIndex {
     /// for a reference without them. With `fast`, only the first reference and
     /// the even rows of the source are hashed.
     pub(crate) fn build<T: ReconSample>(
+        backend: Option<SimdBackend>,
         source: &Plane<T>,
         tables: impl IntoIterator<Item = Option<Arc<SourceHashTables>>>,
         search_4x4: bool,
@@ -377,13 +371,13 @@ impl InterHashIndex {
         if !hashable(source) {
             return None;
         }
-        let source8 = hashes_8x8(source, if fast { 2 } else { 1 });
+        let source8 = hashes_8x8(backend, source, if fast { 2 } else { 1 });
         let refs = tables
             .into_iter()
             .enumerate()
             .map(|(idx, tables)| {
                 let tables = tables.filter(|_| !(fast && idx > 0))?;
-                let (dominant, dominant_len) = dominant_frame_mvs(source, &source8, &tables.hash8);
+                let (dominant, dominant_len) = dominant_frame_mvs(&source8, &tables.hash8);
                 Some(RefHashTables {
                     tables,
                     dominant,
@@ -392,8 +386,9 @@ impl InterHashIndex {
             })
             .collect();
         Some(Self {
+            backend,
             source8,
-            source4: search_4x4.then(|| hashes_4x4(source)),
+            source4: search_4x4.then(|| hashes_4x4(backend, source)),
             refs,
         })
     }
@@ -417,19 +412,24 @@ impl InterHashIndex {
         let (left, top, width, height) = block;
         let dims = BlockDims::new(width, height).ok()?;
         let src_ptr = source.block(left as i32, top as i32, width, height)?;
-        let k = kernels();
+        let score = |dx, dy| {
+            let pred = ref_plane.block(left as i32 + dx, top as i32 + dy, width, height)?;
+            let sad = sad_with(
+                self.backend,
+                (src_ptr, source.stride),
+                (pred, ref_plane.stride),
+                dims,
+            );
+            Some((u64::from(sad) + rate(dx * FULL, dy * FULL), sad))
+        };
         let mut best: Option<((i32, i32), u64, u32)> = None;
         for &(dx, dy) in &rt.dominant[..rt.dominant_len] {
-            if let Some(pred_ptr) =
-                ref_plane.block(left as i32 + dx, top as i32 + dy, width, height)
+            if let Some((cost, sad)) = score(dx, dy)
+                && best.is_none_or(|(_, bc, _)| cost < bc)
             {
-                let sad = k.sad(src_ptr, source.stride, pred_ptr, ref_plane.stride, dims);
-                let cost = u64::from(sad) + rate(dx * FULL, dy * FULL);
-                if best.is_none_or(|(_, bc, _)| cost < bc) {
-                    best = Some(((dx, dy), cost, sad));
-                    if sad == 0 {
-                        return best;
-                    }
+                best = Some(((dx, dy), cost, sad));
+                if sad == 0 {
+                    return best;
                 }
             }
         }
@@ -438,36 +438,19 @@ impl InterHashIndex {
             return best;
         }
         if width >= 8 && height >= 8 {
-            lookup_table(
-                source,
-                ref_plane,
-                &rt.tables.hash8,
-                &self.source8,
-                block,
-                dims,
-                src_ptr,
-                rate,
-                &mut best,
-            );
+            lookup_table(&rt.tables.hash8, &self.source8, block, &score, &mut best);
         } else if let (Some(h4), Some(s4)) = (&rt.tables.hash4, &self.source4) {
-            lookup_table(
-                source, ref_plane, h4, s4, block, dims, src_ptr, rate, &mut best,
-            );
+            lookup_table(h4, s4, block, &score, &mut best);
         }
         best
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "hash table lookup helper")]
-fn lookup_table<T: ReconSample>(
-    source: &Plane<T>,
-    ref_plane: &Plane<T>,
+fn lookup_table(
     table: &BlockHashTable,
     src_hashes: &DenseHashes,
     (left, top, width, height): (usize, usize, usize, usize),
-    dims: BlockDims,
-    src_ptr: &[T],
-    rate: &impl Fn(i32, i32) -> u64,
+    score: &impl Fn(i32, i32) -> Option<(u64, u32)>,
     best: &mut Option<((i32, i32), u64, u32)>,
 ) {
     let side = table.side;
@@ -495,12 +478,6 @@ fn lookup_table<T: ReconSample>(
         let Some(h) = src_hashes.get(sx, sy) else {
             continue;
         };
-        let Some(&sample) = source.row(sy).get(sx) else {
-            continue;
-        };
-        if h == u32::from(sample.to_u16()).wrapping_mul(table.uniform_factor) {
-            continue;
-        }
         let matches = table.bucket(h).iter().filter(|e| e.hash == h).count();
         if matches == 0 {
             continue;
@@ -537,14 +514,10 @@ fn lookup_table<T: ReconSample>(
             break;
         }
     }
-    let k = kernels();
     for &(dx, dy) in &cands[..ncands] {
-        let Some(pred_ptr) = ref_plane.block(left as i32 + dx, top as i32 + dy, width, height)
-        else {
+        let Some((cost, sad)) = score(dx, dy) else {
             continue;
         };
-        let sad = k.sad(src_ptr, source.stride, pred_ptr, ref_plane.stride, dims);
-        let cost = u64::from(sad) + rate(dx * FULL, dy * FULL);
         if best.is_none_or(|(_, bc, _)| cost < bc) {
             *best = Some(((dx, dy), cost, sad));
             if sad == 0 {
@@ -563,72 +536,71 @@ const DRAWN_COLOURS: usize = 8;
 const DRAWN_RANGE_8BIT: u16 = 48;
 /// A luma range at most this (in 8-bit steps) is flat.
 const FLAT_RANGE_8BIT: u16 = 8;
-/// The share of drawn blocks among the blocks that are not flat, in 1/64,
-/// that marks screen content: measured at least 5.4/64 on 34 screen clips and
-/// screenshots, at most 2.4/64 on 86 camera, animation and game clips.
-const SCREEN_SHARE_64: usize = 4;
+/// The share of drawn blocks among the blocks that are not flat, in 1/64, from
+/// which a frame is screen content and below which it is natural: measured at
+/// least 5.4/64 on 34 screen clips and screenshots, at most 2.4/64 on 86
+/// camera, animation and game clips.
+const SCREEN_SHARES_64: (usize, usize) = (4, 3);
+/// Screen content draws at least one block of this many: a title on black
+/// draws fewer.
+const DRAWN_AREA: usize = 32;
+/// Natural content has at least one block of this many that is not flat.
+const TEXTURED_AREA: usize = 8;
 
 /// Whether `frame` looks like screen content by the luma of its whole 8x8
-/// blocks.
-pub(crate) fn is_screen_content(frame: &SourceFrame) -> bool {
-    let Some(luma) = frame.plane_sizes().first() else {
-        return false;
-    };
+/// blocks; `None` when it shows too little of either kind.
+pub(crate) fn is_screen_content(backend: Option<SimdBackend>, frame: &SourceFrame) -> Option<bool> {
+    let luma = frame.plane_sizes().first()?;
     let scale = frame.bit_depth().max_sample().count_ones() - 8;
     match frame.planes() {
-        SourcePlanes::Eight([(samples, _), ..]) => looks_drawn(samples, *luma, scale),
-        SourcePlanes::Ten([(samples, _), ..]) => looks_drawn(samples, *luma, scale),
+        SourcePlanes::Eight([(samples, _), ..]) => looks_drawn(backend, samples, *luma, scale),
+        SourcePlanes::Ten([(samples, _), ..]) => looks_drawn(backend, samples, *luma, scale),
     }
 }
 
 /// [`is_screen_content`] of luma `samples` of `8 + scale` bits.
-fn looks_drawn<T: ReconSample>(samples: &[T], size: PlaneSize, scale: u32) -> bool {
+fn looks_drawn<T: ReconSample>(
+    backend: Option<SimdBackend>,
+    samples: &[T],
+    size: PlaneSize,
+    scale: u32,
+) -> Option<bool> {
     let (width, height) = (size.width(), size.height());
-    let mut block = [T::default(); BLOCK * BLOCK];
-    let (mut textured, mut drawn) = (0usize, 0usize);
-    for y in (0..height / BLOCK * BLOCK).step_by(BLOCK) {
-        for x in (0..width / BLOCK * BLOCK).step_by(BLOCK) {
-            for (dy, dst) in block.chunks_exact_mut(BLOCK).enumerate() {
-                let at = (y + dy) * width + x;
-                if let Some(src) = samples.get(at..at + BLOCK) {
-                    dst.copy_from_slice(src);
-                }
-            }
-            let (colours, range) = kernels().block_colours(&block, DRAWN_COLOURS);
-            if range > FLAT_RANGE_8BIT << scale {
-                textured += 1;
-                let far_apart = range >= DRAWN_RANGE_8BIT << scale;
-                drawn += usize::from(colours <= DRAWN_COLOURS && far_apart);
+    let (textured, drawn) = crate::kernels::encode_simd!(backend, simd => {
+        let (mut textured, mut drawn) = (0usize, 0usize);
+        for y in (0..height / BLOCK * BLOCK).step_by(BLOCK) {
+            for x in (0..width / BLOCK * BLOCK).step_by(BLOCK) {
+                let (colours, range) = crate::kernels::screen_block(
+                    simd, &samples[y * width + x..], width, DRAWN_COLOURS, DRAWN_RANGE_8BIT << scale,
+                );
+                textured += usize::from(range > FLAT_RANGE_8BIT << scale);
+                drawn += usize::from(colours <= DRAWN_COLOURS);
             }
         }
+        (textured, drawn)
+    });
+    let blocks = (width / BLOCK) * (height / BLOCK);
+    let (screen, natural) = SCREEN_SHARES_64;
+    if drawn > 0 && drawn * DRAWN_AREA >= blocks && drawn * 64 >= textured * screen {
+        Some(true)
+    } else {
+        (textured * TEXTURED_AREA >= blocks && drawn * 64 < textured * natural).then_some(false)
     }
-    textured > 0 && drawn * 64 >= textured * SCREEN_SHARE_64
 }
 
 /// The complexity and the least complexity
 /// ([`crate::FramePlanInfo::complexity`]) of `frame` as a key frame of screen
 /// content: one for each 16x16 samples, plus the luma differences between
 /// neighbours, across and down, in 8-bit steps and each at most 16.
-pub(crate) fn key_complexity(frame: &SourceFrame) -> (u64, u64) {
-    let scale = frame.bit_depth().max_sample().count_ones() - 8;
+pub(crate) fn key_complexity(backend: Option<SimdBackend>, frame: &SourceFrame) -> (u64, u64) {
     match frame.planes() {
-        SourcePlanes::Eight([(luma, width), ..]) => luma_contrast(luma, width, scale),
-        SourcePlanes::Ten([(luma, width), ..]) => luma_contrast(luma, width, scale),
+        SourcePlanes::Eight([(luma, width), ..]) => {
+            crate::kernels::luma_contrast(backend, luma, width)
+        }
+        SourcePlanes::Ten([(luma, width), ..]) => {
+            crate::kernels::luma_contrast(backend, luma, width)
+        }
     }
-}
-
-/// [`key_complexity`] of rows of `width` luma samples of `8 + scale` bits.
-fn luma_contrast<T: ReconSample>(luma: &[T], width: usize, scale: u32) -> (u64, u64) {
-    let contrast = |a: &[T], b: &[T]| -> u64 {
-        let pairs = a.iter().zip(b);
-        pairs
-            .map(|(a, b)| u64::from((a.to_u16().abs_diff(b.to_u16()) >> scale).min(16)))
-            .sum()
-    };
-    let rows = luma.chunks_exact(width);
-    let across: u64 = rows.map(|row| contrast(row, &row[1..])).sum();
-    let least = (luma.len() / 256) as u64;
-    (least + across + contrast(luma, &luma[width..]), least)
 }
 
 #[cfg(test)]
@@ -644,6 +616,65 @@ mod tests {
     use crate::preset::Preset;
     use crate::{BitDepth, Encoder, PixelFormat};
 
+    #[test]
+    fn hashes_keep_raster_order_across_masks_and_bucket_limits() {
+        fn check<T: ReconSample>() {
+            let backend = crate::simd_backend();
+            let mut buckets = vec![Bucket::default(); HASH_BUCKETS];
+            for w in 8..=40 {
+                let (stride, h) = (w + 5, 37);
+                let samples = (0..stride * h)
+                    .map(|i| {
+                        let (x, y) = (i % stride, i / stride);
+                        let value = match y {
+                            0..=9 => 1,
+                            10..=25 => ((x + y) & 1) as u16,
+                            _ => noise(x, y),
+                        };
+                        T::try_from_u16(value * if T::MAX_VALUE == 255 { 1 } else { 4 }).unwrap()
+                    })
+                    .collect::<Vec<_>>();
+                let plane = PlaneSlice::from_strided(&samples, stride, w, h).unwrap();
+                for (dense, side, factor) in [
+                    (hashes_4x4(backend, plane), 4, uniform_factor_4x4()),
+                    (hashes_8x8(backend, plane, 1), 8, UNIFORM_8X8),
+                    (hashes_8x8(backend, plane, 2), 8, UNIFORM_8X8),
+                ] {
+                    let mut raw = Vec::new();
+                    for y in 0..dense.rows {
+                        for x in 0..dense.cols {
+                            let hash = dense.hashes[y * dense.cols + x];
+                            let first = u32::from(samples[y * stride + x].to_u16());
+                            let keep = hash != first.wrapping_mul(factor);
+                            assert_eq!(dense.get(x, y), keep.then_some(hash));
+                            if keep {
+                                raw.push((hash, (x | (y << 16)) as u32));
+                            }
+                        }
+                    }
+                    raw.sort_by_key(|&(hash, _)| hash_bucket(hash));
+                    let table = BlockHashTable::build(&dense, side, &mut buckets);
+                    let mut total = 0;
+                    for group in raw.chunk_by(|a, b| hash_bucket(a.0) == hash_bucket(b.0)) {
+                        let found = table.bucket(group[0].0);
+                        let kept = group.len().min(MAX_BUCKET_ENTRIES);
+                        assert_eq!(found.len(), kept);
+                        for (i, e) in found.iter().enumerate() {
+                            assert_eq!(
+                                (e.hash, e.packed_xy),
+                                group[(i * group.len()).div_ceil(kept)]
+                            );
+                        }
+                        total += kept;
+                    }
+                    assert_eq!(table.entries.len(), total);
+                }
+            }
+        }
+        check::<u8>();
+        check::<u16>();
+    }
+
     fn frame(bit_depth: BitDepth, luma: impl Fn(usize, usize) -> u16) -> SourceFrame {
         let mut config = Config::new(64, 32);
         config.bit_depth = bit_depth;
@@ -654,32 +685,86 @@ mod tests {
     }
 
     #[test]
-    fn text_on_a_flat_page_is_screen_content() {
-        for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
-            let scale = bit_depth.max_sample() / 255;
-            let text = frame(bit_depth, |x, y| {
-                if (x * 7 + y * 3) % 11 < 3 {
-                    20 * scale
-                } else {
-                    230 * scale
-                }
-            });
-            assert!(is_screen_content(&text), "{bit_depth:?}");
+    fn contrast_counts_each_edge_once_in_eight_bit_steps() {
+        for (depth, jump, cost) in [
+            (BitDepth::Eight, 255, 16),
+            (BitDepth::Ten, 63, 15),
+            (BitDepth::Ten, 1023, 16),
+        ] {
+            let frame = frame(depth, |x, y| if (x + y) % 2 == 0 { 0 } else { jump });
+            assert_eq!(
+                key_complexity(crate::simd_backend(), &frame),
+                (8 + cost * (63 * 32 + 64 * 31), 8)
+            );
         }
     }
 
+    fn text(x: usize, y: usize) -> u16 {
+        if (x * 7 + y * 3) % 11 < 3 { 20 } else { 230 }
+    }
+
+    fn noise(x: usize, y: usize) -> u16 {
+        ((x * 37 + y * 91 + x * y * 13) % 97) as u16 + 60
+    }
+
+    /// The frames have 32 blocks: the area of each content is a number of them.
     #[test]
-    fn camera_texture_and_flat_frames_are_not() {
-        let noise = frame(BitDepth::Eight, |x, y| {
-            ((x * 37 + y * 91 + x * y * 13) % 97) as u16 + 60
-        });
-        assert!(!is_screen_content(&noise));
-        assert!(!is_screen_content(&frame(BitDepth::Ten, |_, _| 512)));
-        for (bit_depth, scale) in [(BitDepth::Eight, 1), (BitDepth::Ten, 4)] {
-            let stretched = frame(bit_depth, |x, y| {
-                (((x + 3 * y) % 7) as u16 * 2 + 100) * scale
+    fn a_frame_shows_its_content_from_the_least_area_on() {
+        let split =
+            |blocks: usize, first: fn(usize, usize) -> u16, rest: fn(usize, usize) -> u16| {
+                move |x: usize, y: usize| {
+                    if y / 8 * 8 + x / 8 < blocks {
+                        first(x, y)
+                    } else {
+                        rest(x, y)
+                    }
+                }
+            };
+        let blank = |_, _| 16;
+        let stretched = |x, y| ((x + 3 * y) % 7) as u16 * 2 + 100;
+        for (name, luma, expected) in [
+            ("a page", split(32, text, blank), Some(true)),
+            ("text on black", split(1, text, blank), Some(true)),
+            ("text in a picture", split(2, text, noise), Some(true)),
+            ("less text in a picture", split(1, text, noise), Some(false)),
+            ("camera", split(32, noise, blank), Some(false)),
+            ("camera on black", split(4, noise, blank), Some(false)),
+            ("less camera on black", split(3, noise, blank), None),
+            (
+                "steps of few colours",
+                split(32, stretched, blank),
+                Some(false),
+            ),
+            ("blank", split(0, text, blank), None),
+        ] {
+            for (bit_depth, scale) in [(BitDepth::Eight, 1), (BitDepth::Ten, 4)] {
+                let frame = frame(bit_depth, |x, y| luma(x, y) * scale);
+                assert_eq!(
+                    is_screen_content(crate::simd_backend(), &frame),
+                    expected,
+                    "{name} {bit_depth:?}"
+                );
+            }
+        }
+    }
+
+    /// The letters of a title cover less than the least area.
+    #[test]
+    fn a_title_on_black_shows_no_content() {
+        let config = Config::new(128, 128);
+        let letters = |x: usize, y: usize| (56..64).contains(&y) && (32..80).contains(&x);
+        for (rows, expected) in [(1, None), (2, Some(true))] {
+            let luma = (0..128 * 128).map(|i| match (i % 128, i / 128) {
+                (x, y) if letters(x, y) || rows == 2 && letters(x, y.wrapping_sub(8)) => text(x, y),
+                _ => 16,
             });
-            assert!(!is_screen_content(&stretched), "{bit_depth:?}");
+            let planes = [luma.collect(), vec![128; 64 * 64], vec![128; 64 * 64]];
+            let frame = SourceFrame::new(&config, 0, planes).unwrap();
+            assert_eq!(
+                is_screen_content(crate::simd_backend(), &frame),
+                expected,
+                "{rows} rows"
+            );
         }
     }
 
@@ -727,24 +812,17 @@ mod tests {
     fn the_encoder_enables_fsc_for_screen_content() {
         let lossy = RateControlMode::ConstantQp { qp: 120 };
         let lossless = RateControlMode::ConstantQp { qp: 0 };
-        let text = frame(BitDepth::Ten, |x, y| {
-            if (x * 7 + y * 3) % 11 < 3 { 80 } else { 920 }
-        });
+        let text = frame(BitDepth::Ten, |x, y| 4 * text(x, y));
         let seq = encoded_sequence(text.clone(), lossy, &[]);
         assert!(seq.transform_quant_entropy.enable_fsc);
         assert_eq!(seq.inter.seq_max_bvp_drl_bits_minus_1, 2);
         let seq = encoded_sequence(text.clone(), lossy, &[("fsc", "0"), ("intrabc_drl", "0")]);
         assert!(!seq.transform_quant_entropy.enable_fsc);
         assert_eq!(seq.inter.seq_max_bvp_drl_bits_minus_1, 0);
-        let seq = encoded_sequence(text.clone(), lossy, &[("screen_detect", "0")]);
-        assert!(!seq.transform_quant_entropy.enable_fsc);
-        assert_eq!(seq.inter.seq_max_bvp_drl_bits_minus_1, 0);
         let seq = encoded_sequence(text, lossless, &[]);
         assert!(seq.transform_quant_entropy.enable_fsc);
         assert_eq!(seq.inter.seq_max_bvp_drl_bits_minus_1, 2);
-        let noise = frame(BitDepth::Eight, |x, y| {
-            ((x * 37 + y * 91 + x * y * 13) % 97) as u16 + 60
-        });
+        let noise = frame(BitDepth::Eight, noise);
         let seq = encoded_sequence(noise.clone(), lossy, &[]);
         assert!(!seq.transform_quant_entropy.enable_fsc);
         assert_eq!(seq.inter.seq_max_bvp_drl_bits_minus_1, 0);
@@ -760,14 +838,10 @@ mod tests {
     #[test]
     fn p0_screen_detection_clears_extended_sdp() {
         let lossy = RateControlMode::ConstantQp { qp: 120 };
-        let text = frame(BitDepth::Eight, |x, y| {
-            if (x * 7 + y * 3) % 11 < 3 { 20 } else { 230 }
-        });
+        let text = frame(BitDepth::Eight, text);
         let seq = encoded_sequence_at(text, 0, lossy, &[]);
         assert!(!seq.partition.enable_extended_sdp);
-        let noise = frame(BitDepth::Eight, |x, y| {
-            ((x * 37 + y * 91 + x * y * 13) % 97) as u16 + 60
-        });
+        let noise = frame(BitDepth::Eight, noise);
         let seq = encoded_sequence_at(noise, 0, lossy, &[]);
         assert!(seq.partition.enable_extended_sdp);
     }

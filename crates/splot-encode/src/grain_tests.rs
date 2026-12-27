@@ -877,9 +877,9 @@ fn denoise_residual_fit_matches_source_noise_and_rejects_clean_texture() {
             out
         });
         let noisy = SourceFrame::new(&cfg, 0, planes).unwrap();
-        let cancel = crate::CancelToken::default();
-        let denoised = denoise(&noisy, core::num::NonZeroU8::new(20).unwrap(), &cancel).unwrap();
-        let model = estimate_with_original(GrainInput::new(&denoised, Some(&noisy)), chroma, modes)
+        let denoised = denoise::denoised_frame(&noisy, 20);
+        let input = GrainInput::new(&denoised, Some(&noisy));
+        let model = estimate_with_original(crate::test_simd_backend(), input, chroma, modes)
             .unwrap()
             .expect("noisy residual must produce a film grain model");
         assert!(model.num_y_points > 0, "{chroma:?} {bit_depth:?}");
@@ -929,14 +929,9 @@ fn denoise_residual_fit_matches_source_noise_and_rejects_clean_texture() {
         buf
     });
     let clean_textured = SourceFrame::new(&cfg, 0, planes).unwrap();
-    let cancel = crate::CancelToken::default();
-    let denoised = denoise(
-        &clean_textured,
-        core::num::NonZeroU8::new(20).unwrap(),
-        &cancel,
-    )
-    .unwrap();
+    let denoised = denoise::denoised_frame(&clean_textured, 20);
     let model = estimate_with_original(
+        crate::test_simd_backend(),
         GrainInput::new(&denoised, Some(&clean_textured)),
         cfg.chroma,
         modes,

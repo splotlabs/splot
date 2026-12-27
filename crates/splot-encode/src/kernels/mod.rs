@@ -13,28 +13,35 @@
 //! `splot-recon` § 7.15.4 inverse transform and § 7.14.4 dequantizer: their
 //! outputs use the scale that those decoder processes expect.
 
+pub(crate) const STATIC_BASELINE: bool = {
+    #[cfg(target_arch = "x86_64")]
+    {
+        matches!(
+            fearless_simd::Level::baseline(),
+            fearless_simd::Level::Avx2(_) | fearless_simd::Level::Avx512(_)
+        )
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        matches!(
+            fearless_simd::Level::baseline(),
+            fearless_simd::Level::Neon(_)
+        )
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        false
+    }
+};
+
 macro_rules! encode_simd {
-    ($simd:ident => $body:expr) => {{
-        const STATIC_BASELINE: bool = {
-            #[cfg(target_arch = "x86_64")]
-            {
-                matches!(
-                    fearless_simd::Level::baseline(),
-                    fearless_simd::Level::Avx2(_) | fearless_simd::Level::Avx512(_)
-                )
-            }
-            #[cfg(target_arch = "aarch64")]
-            {
-                matches!(fearless_simd::Level::baseline(), fearless_simd::Level::Neon(_))
-            }
-            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-            {
-                false
-            }
-        };
-        if STATIC_BASELINE {
+    ($simd:ident => $body:expr) => {
+        crate::kernels::encode_simd!(crate::simd_backend(), $simd => $body)
+    };
+    ($backend:expr, $simd:ident => $body:expr) => {{
+        if crate::kernels::STATIC_BASELINE {
             fearless_simd::dispatch!(fearless_simd::Level::baseline(), $simd => $body)
-        } else if let Some(__be) = crate::simd_backend() {
+        } else if let Some(__be) = $backend {
             splot_core::with_simd!(__be, $simd => $body)
         } else {
             fearless_simd::dispatch!(fearless_simd::Level::baseline(), $simd => $body)
@@ -52,7 +59,8 @@ pub(crate) mod compound;
 mod distortion;
 mod forward_transform;
 pub(crate) mod gdf;
-mod hash;
+mod gradient;
+pub(crate) mod hash;
 pub(crate) mod ist;
 pub(crate) mod motion;
 mod quantize;
@@ -61,14 +69,20 @@ pub(crate) mod tcq;
 pub(crate) mod temporal_filter;
 pub(crate) mod wiener;
 
-pub(crate) use distortion::{abs_diff_row, intra_costs, intra_costs8x8, moments8x8, satd8x8};
+pub(crate) use colours::{colour_runs, screen_block};
+pub(crate) use distortion::{
+    abs_diff_row, copy_moments, intra_costs, intra_costs8x8, line_variances, luma_contrast,
+    luma_values, match_gain, moments8x8, read_column, sad_row_with, sad_with, satd_with,
+    satd8x8_with, scale_samples, scaled_sad, source_intra, sse_block, sse_rows,
+};
 use fearless_simd::{
     Bytes as _, Simd, SimdBase as _, SimdCombine as _, SimdFrom as _, SimdNarrow as _,
     SimdWiden as _,
 };
 use fearless_simd::{i16x8, i32x4, i32x8, u8x16, u16x8, u16x16, u16x32, u32x4, u32x8, u64x2};
 pub(crate) use forward_transform::{ForwardTransform2d, forward_lossless_4x4};
-pub(crate) use quantize::{Quantizer, limited_energy};
+pub(crate) use gradient::gradient_products;
+pub(crate) use quantize::{Quantizer, limited_energy, residual_energy};
 use splot_recon::{ReconSample, SecondaryTransformLayout};
 
 /// Loads the final 16 samples of `row` in `u16` lanes (zero-padded below when shorter).
@@ -695,10 +709,9 @@ define_encoder_kernels! {
 
     /// Sum of squared differences.
     fn sse<T>(
-        src: &[T],
-        src_stride: usize,
-        pred: &[T],
-        pred_stride: usize,
+        backend: Option<splot_core::simd::SimdBackend>,
+        src: (&[T], usize),
+        pred: (&[T], usize),
         dims: BlockDims,
     ) -> u64 => (distortion::sse_scalar, distortion::sse_simd);
 
@@ -709,11 +722,11 @@ define_encoder_kernels! {
     /// to `0..=max`, over the top left `visible` samples of a block of `dims`
     /// with at most 32,768 samples. `residual` is row-major.
     fn residual_sse<T>(
+        backend: Option<splot_core::simd::SimdBackend>,
         src: (&[T], usize),
         pred: (&[T], usize),
         residual: &[i32],
-        dims: BlockDims,
-        visible: (usize, usize),
+        area: (BlockDims, (usize, usize)),
         max: u16,
     ) -> u64 => (distortion::residual_sse_scalar, distortion::residual_sse_simd);
 
@@ -731,10 +744,9 @@ define_encoder_kernels! {
     /// The row-major `src - pred` of the block into `out` (`width * height`
     /// values).
     fn residual<T>(
-        src: &[T],
-        src_stride: usize,
-        pred: &[T],
-        pred_stride: usize,
+        backend: Option<splot_core::simd::SimdBackend>,
+        src: (&[T], usize),
+        pred: (&[T], usize),
         dims: BlockDims,
         out: &mut [i32],
     ) => (distortion::residual_scalar, distortion::residual_simd);
@@ -746,6 +758,7 @@ define_encoder_kernels! {
     /// Returns [`KernelError::BufferLength`] if a buffer length does not match
     /// `tx`.
     fn forward_transform_2d(
+        backend: splot_core::simd::SimdBackend,
         tx: &ForwardTransform2d,
         residual: &[i32],
         coeffs: &mut [i32],
@@ -758,6 +771,7 @@ define_encoder_kernels! {
     /// Returns [`KernelError::BufferLength`] if `coeffs` and `levels` differ in
     /// length.
     fn quantize_levels(
+        backend: splot_core::simd::SimdBackend,
         quantizer: &Quantizer,
         coeffs: &[i32],
         levels: &mut [i32],
@@ -772,6 +786,7 @@ define_encoder_kernels! {
     /// Returns [`KernelError::BufferLength`] if the three buffers differ in
     /// length.
     fn quantize(
+        backend: splot_core::simd::SimdBackend,
         quantizer: &Quantizer,
         coeffs: &[i32],
         levels: &mut [i32],
@@ -785,6 +800,7 @@ define_encoder_kernels! {
     /// Returns [`KernelError::BufferLength`] if the three buffers differ in
     /// length.
     fn quantize_error(
+        backend: splot_core::simd::SimdBackend,
         quantizer: &Quantizer,
         coeffs: &[i32],
         levels: &mut [i32],
@@ -798,6 +814,7 @@ define_encoder_kernels! {
     /// Returns [`KernelError::BufferLength`] if a buffer misses a position of
     /// `layout`.
     fn forward_ist(
+        backend:splot_core::simd::SimdBackend,
         layout: &SecondaryTransformLayout,
         primary: &[i32],
         coeffs: &mut [i32],
@@ -807,6 +824,7 @@ define_encoder_kernels! {
     /// predictions, with the per-sample `d·e` and `e²` into `de` and `ee`
     /// ([`compound::terms_simd`]).
     fn compound_terms<T>(
+        backend: splot_core::simd::SimdBackend,
         s: (&[T], usize),
         preds: (&[T], &[T]),
         dims: BlockDims,
@@ -815,12 +833,18 @@ define_encoder_kernels! {
     ) -> [i64; 4] => (compound::terms_scalar, compound::terms_simd);
 
     /// `[Σm·de, Σm·ee, Σm²·ee]` of a blend mask ([`compound::mask_moments_simd`]).
-    fn mask_moments(mask: &[u8], de: &[i32], ee: &[i32]) -> [i64; 3]
+    fn mask_moments(
+        backend: splot_core::simd::SimdBackend,
+        mask: &[u8],
+        de: &[i32],
+        ee: &[i32],
+    ) -> [i64; 3]
         => (compound::mask_moments_scalar, compound::mask_moments_simd);
 
     /// The mask moments of each mask in `cells` over the sums of the terms
     /// `(de, ee)` of a block in 8x8 cells ([`compound::wedge_moments_simd`]).
     fn wedge_moments(
+        backend: splot_core::simd::SimdBackend,
         cells: &[[u8; compound::CELLS]],
         size: (usize, usize),
         terms: (&[i32], &[i32]),
@@ -829,25 +853,37 @@ define_encoder_kernels! {
 
     /// The difference-weighted mask of two predictions
     /// ([`compound::diff_mask_simd`]).
-    fn diff_mask<T>(p0: &[T], p1: &[T], shift: u32, out: &mut [u8])
+    fn diff_mask<T>(
+        backend: splot_core::simd::SimdBackend,
+        p0: &[T],
+        p1: &[T],
+        shift: u32,
+        out: &mut [u8],
+    )
         => (compound::diff_mask_scalar, compound::diff_mask_simd);
 
     /// `[Σ u², Σ v², Σ u·v]` of U and V coefficients ([`cctx::stats_simd`]).
-    fn cctx_stats(u: &[i32], v: &[i32]) -> [i64; 3] => (cctx::stats_scalar, cctx::stats_simd);
+    fn cctx_stats(backend: splot_core::simd::SimdBackend, u: &[i32], v: &[i32]) -> [i64; 3]
+        => (cctx::stats_scalar, cctx::stats_simd);
 
     /// The forward cross-chroma rotation `[cos, sin]` of U and V
     /// coefficients in place ([`cctx::rotate_simd`]).
-    fn cctx_rotate(u: &mut [i32], v: &mut [i32], rotation: [i32; 2])
+    fn cctx_rotate(
+        backend: splot_core::simd::SimdBackend,
+        u: &mut [i32],
+        v: &mut [i32],
+        rotation: [i32; 2],
+    )
         => (cctx::rotate_scalar, cctx::rotate_simd);
-
-    /// `(min(distinct values, limit + 1), max - min)` of `block`
-    /// ([`colours::colours_simd`]).
-    fn block_colours<T>(block: &[T], limit: usize) -> (usize, u16)
-        => (colours::colours_scalar, colours::colours_simd);
 
     /// The index of the color of `colors`, ascending and at most 8, nearest
     /// each sample of `samples` into `out` ([`colours::nearest_simd`]).
-    fn nearest_colours<T>(samples: &[T], colors: &[u16], out: &mut [u8])
+    fn nearest_colours<T>(
+        backend: splot_core::simd::SimdBackend,
+        samples: &[T],
+        colors: &[u16],
+        out: &mut [u8],
+    )
         => (colours::nearest_scalar, colours::nearest_simd);
 
     /// The hash of each eight-sample run of `row` into `out`
@@ -860,37 +896,7 @@ define_encoder_kernels! {
         => (hash::column_hashes_scalar, hash::column_hashes_simd);
 
     /// Least-squares residuals of the three CfL filters over both chroma planes.
-    fn cfl_costs(frame: &crate::frame::SourceFrame) -> [u128; 3] => (cfl::costs_scalar, cfl::costs);
-
-    /// The 8x8 SADs of a block grid at four horizontal positions
-    /// ([`motion::sad8x8_x4_simd`]).
-    fn sad8x8_x4(
-        src: (&[u8], usize),
-        refs: (&[u8], usize),
-        cols: usize,
-        out: &mut [[u32; motion::WAYS]],
-    ) => (motion::sad8x8_x4_scalar, motion::sad8x8_x4_simd);
-
-    /// The 2x2 sums of a grid of four-position SADs ([`motion::sad_quads_simd`]).
-    fn sad_quads(
-        input: &[[u32; motion::WAYS]],
-        cols: usize,
-        out: &mut [[u32; motion::WAYS]],
-    ) => (motion::sad_quads_scalar, motion::sad_quads_simd);
-
-    /// Keeps each block's best of four positions ([`motion::keep_best_simd`]).
-    fn keep_best(sads: &[[u32; motion::WAYS]], mv: [i16; 2], best: &mut [motion::Motion])
-        => (motion::keep_best_scalar, motion::keep_best_simd);
-
-    /// Adds `weight` times each sample of `pred` to `accum`
-    /// ([`temporal_filter::accumulate_simd`]).
-    fn tf_accumulate<T>(pred: &[T], weight: u32, accum: &mut [u32])
-        => (temporal_filter::accumulate_scalar, temporal_filter::accumulate_simd);
-
-    /// The rounded quotients of `accum` by `count`
-    /// ([`temporal_filter::normalize_simd`]).
-    fn tf_normalize<T>(accum: &[u32], count: u32, out: &mut [T])
-        => (temporal_filter::normalize_scalar, temporal_filter::normalize_simd);
+    fn cfl_costs(backend: splot_core::simd::SimdBackend,frame: &crate::frame::SourceFrame) -> [u128; 3] => (cfl::costs_scalar, cfl::costs);
 }
 
 /// Row lengths that end in every remainder of a group of `lanes`, with rows

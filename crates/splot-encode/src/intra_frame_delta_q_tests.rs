@@ -324,18 +324,33 @@ fn ssim_tuned_streams_decode_to_the_encoder_recon_on_any_thread_count() {
     assert!(stream(2).0 == units, "2");
 }
 
-/// `Tune::Ssim` and `Tune::Vq` with the temporal model at a wavefront preset
-/// write the same bytes on any thread count.
+/// `Tune::Ssim` and `Tune::Vq` with the temporal model, and a strength that
+/// moves the lambda of leaves but no superblock qindex in the search with trials
+/// and in the single pass, write the same bytes on any thread count.
 #[test]
 fn tuned_wavefront_streams_are_thread_count_invariant() {
-    each_case([crate::Tune::Ssim, crate::Tune::Vq], |tune| {
+    let cases = [
+        (crate::Tune::Ssim, 9, 100),
+        (crate::Tune::Vq, 9, 100),
+        (crate::Tune::Psnr, 8, 4),
+        (crate::Tune::Psnr, 10, 4),
+    ];
+    each_case(cases, |(tune, preset, strength)| {
         let config = Config {
             tune,
-            ..config(136, 136, BitDepth::Eight, 9, 0)
+            ..config(136, 136, BitDepth::Eight, preset, 0)
         };
-        let stream = |threads| tpl_stream_of(config.clone(), 100, threads, half_flat_frame);
-        let (units, ..) = stream(1);
-        assert!(stream(2).0 == units, "{tune:?}: 2 threads");
+        let stream =
+            |strength, threads| tpl_stream_of(config.clone(), strength, threads, half_flat_frame);
+        let (units, _, tools) = stream(strength, 1);
+        assert!(
+            stream(strength, 2).0 == units,
+            "{tune:?} {preset}: 2 threads"
+        );
+        if tune == crate::Tune::Psnr {
+            assert!(tools.iter().all(|t| !t[0]), "{tools:?}");
+            assert!(stream(0, 1).0 != units, "{preset}: no leaf moves");
+        }
     });
 }
 
@@ -379,7 +394,12 @@ fn offsets_that_snap_to_zero_code_no_delta_q() {
             frames: [(plan.display_index, logs.clone())].into(),
         });
         let quant = coder.superblock_quant(&plan, &synthetic_frame(&config, 1), 128);
-        let model = crate::tpl::superblock_quant(&logs, grid, (4, 3, 64), strength);
+        let importance = crate::tpl::FrameImportance {
+            logs: &logs,
+            grid,
+            strength,
+        };
+        let model = importance.superblock_quant((4, 3, 64));
         let snaps_to_zero = model.iter().all(|&(offset, _)| offset.abs() <= 1);
         assert_eq!(quant.is_empty(), snaps_to_zero, "{strength}: {model:?}");
         (empty, coded) = (empty || snaps_to_zero, coded || !snaps_to_zero);
@@ -391,9 +411,7 @@ fn offsets_that_snap_to_zero_code_no_delta_q() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_delta_q_frames_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (bit_depth, preset, qp) in [(BitDepth::Eight, 9, 200), (BitDepth::Ten, 6, 240)] {
         let config = config(200, 136, bit_depth, preset, qp);
         let (units, recon, _) = delta_q_stream(config.clone(), 2);
@@ -499,9 +517,7 @@ fn plane_delta_q_streams_decode_alike_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_plane_delta_q_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for chroma in [PixelFormat::Yuv420, PixelFormat::Yuv444] {
         for d in PLANE_DELTAS {
             let (units, expected, _) = plane_delta_stream(chroma, d, 1);
@@ -524,7 +540,7 @@ fn tpl_pyramid_superblock_delta_q_decodes_to_recon_across_threads() {
             c.threads = crate::ThreadCount::from(threads);
             let coder = IntraFrameCoder::new(&c).unwrap();
             let mut encoder =
-                Encoder::with_coder_tpl_pyramid(c.clone(), Box::new(coder), 2).unwrap();
+                Encoder::with_coder_tpl_pyramid(c.clone(), Box::new(coder), true).unwrap();
             let mut units = Vec::new();
             for index in 0..18 {
                 let frame = crate::lookahead::tests::frame(&c, index, index as usize * 2, 0);

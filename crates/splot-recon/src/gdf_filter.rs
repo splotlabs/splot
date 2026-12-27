@@ -679,31 +679,29 @@ fn add_residuals<S: Simd, O: IntraLaneSample>(
     output: &mut [O],
     block: &GdfRunConfig,
 ) {
-    splot_core::in_scope!(simd, {
-        if let Some(output) = O::u8_slice_mut(output) {
-            let (residual_pairs, residuals) = residuals.as_chunks::<32>();
-            let (output_pairs, output) = output.as_chunks_mut::<32>();
-            for (residuals, output) in residual_pairs.iter().zip(output_pairs) {
-                let samples = (u8x32::from_slice(simd, output) ^ 0x80).bitcast::<i8x32<S>>();
-                let sum = samples.saturating_add(i8x32::from_slice(simd, residuals));
-                (sum.bitcast::<u8x32<S>>() ^ 0x80).store_slice(output);
-            }
-            if let (Some(residuals), Some(output)) =
-                (residuals.first_chunk::<16>(), output.first_chunk_mut())
-            {
-                let samples = (u8x16::from_slice(simd, output) ^ 0x80).bitcast::<i8x16<S>>();
-                let sum = samples.saturating_add(i8x16::from_slice(simd, residuals));
-                (sum.bitcast::<u8x16<S>>() ^ 0x80).store_array(output);
-            }
-        } else {
-            let (residuals, _) = residuals.as_chunks::<16>();
-            let (output, _) = output.as_chunks_mut::<16>();
-            for (residuals, output) in residuals.iter().zip(output) {
-                let (low, high) = simd.widen_i8x16(i8x16::from_slice(simd, residuals));
-                apply_residuals(simd, simd.combine_i16x8(low, high), output, block);
-            }
+    if let Some(output) = O::u8_slice_mut(output) {
+        let (residual_pairs, residuals) = residuals.as_chunks::<32>();
+        let (output_pairs, output) = output.as_chunks_mut::<32>();
+        for (residuals, output) in residual_pairs.iter().zip(output_pairs) {
+            let samples = (u8x32::from_slice(simd, output) ^ 0x80).bitcast::<i8x32<S>>();
+            let sum = samples.saturating_add(i8x32::from_slice(simd, residuals));
+            (sum.bitcast::<u8x32<S>>() ^ 0x80).store_slice(output);
         }
-    });
+        if let (Some(residuals), Some(output)) =
+            (residuals.first_chunk::<16>(), output.first_chunk_mut())
+        {
+            let samples = (u8x16::from_slice(simd, output) ^ 0x80).bitcast::<i8x16<S>>();
+            let sum = samples.saturating_add(i8x16::from_slice(simd, residuals));
+            (sum.bitcast::<u8x16<S>>() ^ 0x80).store_array(output);
+        }
+    } else {
+        let (residuals, _) = residuals.as_chunks::<16>();
+        let (output, _) = output.as_chunks_mut::<16>();
+        for (residuals, output) in residuals.iter().zip(output) {
+            let (low, high) = simd.widen_i8x16(i8x16::from_slice(simd, residuals));
+            apply_residuals(simd, simd.combine_i16x8(low, high), output, block);
+        }
+    }
 }
 
 struct ErrorRows<'a>([&'a mut [i8; 16]; 2], &'a [i8; 1 << 16]);
@@ -823,17 +821,17 @@ fn pair_gradients<S: Simd>(
     });
     let first = gradients(simd, [a, b, c]);
     let second = gradients(simd, [b, c, d]);
-    core::array::from_fn(|pair| {
-        let d = 2 * pair;
-        let (a, b) = (first[d] + second[d], first[d + 1] + second[d + 1]);
-        let (a, b) = (a.pairwise_dot_product(1), b.pairwise_dot_product(1));
-        let (low, high) = if cfg!(target_endian = "little") {
-            (a, b)
-        } else {
-            (b, a)
-        };
-        ((low & 0xffff) | (high << 16)).bitcast()
-    })
+    splot_core::simd::lanes_from_fn(
+        #[inline(always)]
+        |pair| {
+            let d = 2 * pair;
+            let low = (first[d] + second[d]).pairwise_dot_product(1);
+            let high = (first[d + 1] + second[d + 1]).pairwise_dot_product(1);
+            #[cfg(target_endian = "big")]
+            let (low, high) = (high, low);
+            ((low & 0xffff) | (high << 16)).bitcast()
+        },
+    )
 }
 
 #[inline(never)]
@@ -1055,24 +1053,26 @@ fn apply_pair<S: Simd, O: IntraLaneSample>(
     errs: [&[i8]; 2],
     block: &GdfRunConfig,
 ) -> Option<()> {
-    let (top, bot) = out
-        .get_mut(start..)?
-        .split_at_mut_checked(block.base_stride)?;
-    let mut rows = [top.get_mut(..run)?, bot.get_mut(..run)?];
-    for (row, err) in rows.iter_mut().zip(errs) {
-        add_residuals(simd, err, row, block);
-    }
-    if full < run {
-        let max = i32::from(O::MAX_VALUE).clamp(0, block.max_sample) as u16;
-        let ends = rows.map(|row| &mut row[full..]);
-        let errors = errs.map(|err| &err[full..]);
-        match run - full {
-            2 => add_ends::<S, O, 2>(simd, ends, errors, max)?,
-            4 | 6 => add_ends::<S, O, 4>(simd, ends, errors, max)?,
-            _ => add_ends::<S, O, 8>(simd, ends, errors, max)?,
+    splot_core::in_scope!(simd, {
+        let (top, bot) = out
+            .get_mut(start..)?
+            .split_at_mut_checked(block.base_stride)?;
+        let mut rows = [top.get_mut(..run)?, bot.get_mut(..run)?];
+        for (row, err) in rows.iter_mut().zip(errs) {
+            add_residuals(simd, err, row, block);
         }
-    }
-    Some(())
+        if full < run {
+            let max = i32::from(O::MAX_VALUE).clamp(0, block.max_sample) as u16;
+            let ends = rows.map(|row| &mut row[full..]);
+            let errors = errs.map(|err| &err[full..]);
+            match run - full {
+                2 => add_ends::<S, O, 2>(simd, ends, errors, max)?,
+                4 | 6 => add_ends::<S, O, 4>(simd, ends, errors, max)?,
+                _ => add_ends::<S, O, 8>(simd, ends, errors, max)?,
+            }
+        }
+        Some(())
+    })
 }
 
 #[cfg(test)]

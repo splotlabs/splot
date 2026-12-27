@@ -29,7 +29,10 @@ pub(crate) enum Artifact {
 
 pub(crate) fn check_binary_size(root: &Path, artifact: Option<Artifact>) -> Result<()> {
     let budgets: Budgets = load_toml(&root.join(BUDGET_REL))?;
-    let target = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
+    let mut target = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
+    if target == "x86_64-linux" && !cfg!(target_feature = "avx2") {
+        target.push_str("-portable");
+    }
     if artifact != Some(Artifact::Capi) {
         let cli = crate::conformance::build_splot_binary(root, &["--release"])?;
         check_artifact("splot", &cli, budgets.budget.get(&target).copied(), &target)?;
@@ -46,12 +49,8 @@ pub(crate) fn check_binary_size(root: &Path, artifact: Option<Artifact>) -> Resu
             std::env::consts::DLL_PREFIX,
             std::env::consts::DLL_SUFFIX
         ));
-        check_artifact(
-            "libsplot_capi",
-            &capi,
-            budgets.capi_budget.get(&target).copied(),
-            &target,
-        )?;
+        let limit = budgets.capi_budget.get(&target).copied();
+        check_artifact("libsplot_capi", &capi, limit, &target)?;
     }
     Ok(())
 }

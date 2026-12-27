@@ -168,9 +168,7 @@ fn the_facade_codes_region_type_where_the_decoder_reads_it() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_extended_sdp_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (level, chroma) in [1, 2]
         .into_iter()
         .flat_map(|level| FORMATS.map(|chroma| (level, chroma)))

@@ -566,9 +566,7 @@ fn restricted_switch_frames_restrict_every_older_slot() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_switch_streams_from_the_start_and_from_the_ras_frame() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for case in SWITCH_CASES {
         let qp = RateControlMode::ConstantQp { qp: 150 };
         let (config, packets, expected) = switch_stream(case, qp, 1, &[]);
@@ -609,9 +607,7 @@ fn avm_decodes_switch_streams_from_the_start_and_from_the_ras_frame() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_restricted_switch_streams_of_natural_content() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let cases = [
         (PixelFormat::Yuv420, BitDepth::Eight, 2u8, 1usize),
         (PixelFormat::Yuv420, BitDepth::Eight, 1u8, 2usize),
@@ -656,11 +652,14 @@ fn avm_decodes_restricted_switch_streams_of_natural_content() {
                     inter.opfl_refine_type.is_some_and(|refine| refine > 0)
                         && inter.order_hints[..count].contains(&RESTRICTED_ORDER_HINT)
                 })
-                && core.inter_tail.as_ref().is_some_and(|tail| tail.allow_bawp)
+                && core
+                    .inter_tail
+                    .as_ref()
+                    .is_some_and(|tail| !tail.allow_bawp)
         });
         assert!(
             post_switch_exercises,
-            "{chroma:?} {bit_depth:?} sf={switch_frames}: no post-switch frame exercised BAWP + OPFL + restricted slot"
+            "{chroma:?} {bit_depth:?} sf={switch_frames}: no post-switch frame exercised OPFL + restricted slot with BAWP disabled"
         );
         let name = format!(
             "restricted-natural-{}-{}-sf{switch_frames}",
@@ -675,4 +674,49 @@ fn avm_decodes_restricted_switch_streams_of_natural_content() {
         let avm = avm_decode(&avmdec, &units, (cfg.width, cfg.height), bit_depth, &name);
         assert!(avm == expected, "{name}: AVM output differs");
     }
+}
+
+#[test]
+fn restricted_switch_disables_bawp_when_refinement_is_on() {
+    let run = |extra: &[(&str, &str)]| {
+        let mut cfg = config(64, 64, BitDepth::Eight, 6, 128);
+        cfg.preset_overrides = [
+            ("switch_frames", "1"),
+            ("switch_type", "2"),
+            ("bawp", "true"),
+        ]
+        .into_iter()
+        .chain(extra.iter().copied())
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+        let (units, expected, frames) = planned_stream(&cfg, 9, natural_frame);
+        let bytes = units.concat();
+        assert_same_samples(&decode(&bytes), &expected, "restricted-switch-bawp");
+        frames
+    };
+    let with_refine = run(&[("opfl", "true"), ("refinemv", "true")]);
+    let switch_at = with_refine
+        .iter()
+        .position(|(plan, ..)| plan.switch.is_some())
+        .unwrap();
+    assert!(
+        with_refine[switch_at + 1..]
+            .iter()
+            .all(|(_, core, ..)| { core.inter_tail.as_ref().is_none_or(|tail| !tail.allow_bawp) })
+    );
+    let without_refine = run(&[
+        ("opfl", "false"),
+        ("opfl_refine_choose", "false"),
+        ("refinemv", "false"),
+        ("tip_refinemv", "false"),
+    ]);
+    let switch_at = without_refine
+        .iter()
+        .position(|(plan, ..)| plan.switch.is_some())
+        .unwrap();
+    assert!(
+        without_refine[switch_at + 1..]
+            .iter()
+            .any(|(_, core, ..)| { core.inter_tail.as_ref().is_some_and(|tail| tail.allow_bawp) })
+    );
 }

@@ -170,7 +170,8 @@ impl SourceResidualCoder<'_> {
             return Ok(None);
         }
         let mut key = DefaultHasher::new();
-        (tx.x, tx.y, tx.tx_size, self.qindex).hash(&mut key);
+        (tx.x, tx.y, tx.tx_size).hash(&mut key);
+        (self.qindex, self.lambda.sse_per_bit_q16()).hash(&mut key);
         (syntax.leaf_is_inter(), self.trial).hash(&mut key);
         (plan.keep, plan.ist_sets).hash(&mut key);
         plan.offered.iter().for_each(|&t| key.write_u8(t as u8));
@@ -199,7 +200,11 @@ impl SourceResidualCoder<'_> {
             return Ok(None);
         }
         let decision = self.code(syntax, &tx)?;
-        let coded = codes_type(syntax, &tx, eob(&tx, &decision.levels)?)?;
+        let coded = codes_type(
+            syntax,
+            &tx,
+            eob(syntax.samples.backend(), &tx, &decision.levels)?,
+        )?;
         #[cfg(test)]
         TYPE_MEMO_HITS.set(TYPE_MEMO_HITS.get() + usize::from(coded));
         Ok(coded.then_some(decision))
@@ -308,38 +313,28 @@ pub(crate) fn decode_residual(
     let (transform_scratch, dequant) = dequant
         .split_first_chunk_mut()
         .ok_or(TileWriterError::Shape("a short transform buffer"))?;
-    let backend = crate::simd_backend().ok_or(splot_recon::ReconError::ArithmeticOverflow {
-        context: "SIMD backend",
-    })?;
+    let backend = syntax.samples.backend();
     let secondary = syntax.secondary_transform(tx)?;
-    if !tcq || levels.is_empty() {
+    let mut run = |quant: &[i32]| {
         transform_block_residual_with(
             backend,
-            levels,
+            quant,
             &params,
             &transform,
             secondary.as_ref(),
             (dequant, transform_scratch),
             residual,
-        )?;
-        return Ok(());
+        )
+        .map_err(TileWriterError::from)
+    };
+    if !tcq || levels.is_empty() {
+        return run(levels);
     }
     let mut quant_buf = core::mem::take(&mut syntax.residual.quant);
     let res = syntax
         .decoder_quant_into(tx, levels, known_eob, &mut quant_buf)
         .map_err(TileWriterError::from)
-        .and_then(|quant| {
-            transform_block_residual_with(
-                backend,
-                quant,
-                &params,
-                &transform,
-                secondary.as_ref(),
-                (dequant, transform_scratch),
-                residual,
-            )
-            .map_err(TileWriterError::from)
-        });
+        .and_then(run);
     syntax.residual.quant = quant_buf;
     res
 }

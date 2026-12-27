@@ -7,7 +7,8 @@
 //! blocks are squares, and three motion vectors compete too.
 
 use super::first_pass::{
-    FirstPass, LEVEL_COST, LEVEL_DISTORTION, MAX_SIDE, Pass, coefficient_unit, sample_unit,
+    Costed, FirstPass, LEVEL_COST, LEVEL_DISTORTION, MAX_SIDE, Pass, coefficient_unit, halves,
+    sample_unit,
 };
 use super::*;
 use crate::encoder_syntax::{LumaRect, PALETTE_COLORS};
@@ -59,8 +60,6 @@ const SINGLE_PASS_PALETTES: Palettes = Palettes {
 };
 /// The vector of a block that does not move, in the first reference.
 const STILL: WholeVector = (0, (0, 0));
-
-type Costed<T> = core::result::Result<T, TileWriterError>;
 
 /// The palettes that the pass prices.
 struct Palettes {
@@ -125,7 +124,7 @@ impl ScreenTree {
         {
             return Ok(None);
         }
-        let buffers = buffers.get_or_insert_with(|| FirstPass::new(coder.bit_depth, true));
+        let buffers = buffers.get_or_insert_with(|| FirstPass::new(coder.bit_depth));
         let single_pass = preset.fast_md.at(context) >= 2;
         let palettes = if single_pass {
             &SINGLE_PASS_PALETTES
@@ -162,14 +161,6 @@ struct Search<'a> {
     copies: Option<&'a BvSearch>,
     palettes: Option<&'static Palettes>,
     tree: ScreenTree,
-}
-
-/// The halves of `(x, y, w, h)` under `partition`.
-fn halves((x, y, w, h): LumaRect, partition: Partition) -> [LumaRect; 2] {
-    match partition {
-        Partition::Horz => [(x, y, w, h / 2), (x, y + h / 2, w, h / 2)],
-        _ => [(x, y, w / 2, h), (x + w / 2, y, w / 2, h)],
-    }
 }
 
 impl Search<'_> {
@@ -334,7 +325,7 @@ impl Search<'_> {
                 })
                 .sum();
             if loss + rate < best {
-                let map = search.map_counted(&palette);
+                let map = search.map_counted(self.pass.syntax.samples.backend(), &palette);
                 let bits = self
                     .pass
                     .syntax

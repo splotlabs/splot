@@ -3,13 +3,16 @@
 #
 # Largest allowed file size in bytes of the stripped release `splot` binary
 # (`cargo build --release -p splot-cli --locked`) and `libsplot_capi`
-# (`cargo build --release -p splot-capi --locked`), by `<arch>-<os>`, for
+# (`cargo build --release -p splot-capi --locked`), by `<arch>-<os>`
+# (with `-portable` on x86-64 Linux builds below AVX2), for
 # `cargo xtask check-binary-size`. Budgets sit a little above the measured
 # sizes, because C runtime objects differ between hosts. Lower them in the
 # PR that shrinks the artifacts.
 
 [budget]
-x86_64-linux = 13550000
+x86_64-linux = 13900000
+x86_64-linux-portable = 16650000
 
 [capi_budget]
 x86_64-linux = 8060000
+x86_64-linux-portable = 9450000

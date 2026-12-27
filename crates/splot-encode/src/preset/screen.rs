@@ -4,7 +4,7 @@
 use super::levels::frames_sd;
 use super::{LeafRefine, Levels, PRESETS, PresetParams};
 
-/// The rows of a sequence whose first frame looks like screen content: the
+/// The rows of a sequence that starts with screen content: the
 /// `PRESETS` row in `natural` with the screen-content tools on and extended SDP
 /// off. p0 and p1 search every chroma partition: merges of their luma tree cost
 /// 5% of the bits on 4:4:4 content. `none_breakout` off: it ends blocks before
@@ -89,6 +89,11 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             tpl_delta_q: 0,
             tf_frames: Levels::all(0),
             tx_type_model_keep: Levels::all(0),
+            tcq: if fast {
+                Levels::all(false)
+            } else {
+                natural.tcq
+            },
             cctx: true,
             cfl_zero_alpha: i == 0,
             df_sub_pu: i == 0,
@@ -143,7 +148,7 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
                 _ => 2,
             },
             auto_tiles: false,
-            warp: [2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0][i],
+            warp: [3, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0][i],
             global_motion: [2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0][i],
             global_motion_predict: i == 0,
             bawp: !fast,
@@ -151,8 +156,12 @@ pub(crate) static SCREEN_PRESETS: [PresetParams; 11] = {
             leaf_refine: Levels::all(LeafRefine::Off),
             estimate_residual: Levels::all(false),
             newmv_ref_margin: Levels::all(if fast { 0 } else { 255 }),
-            tpl_pyramid: if fast { 0 } else { natural.tpl_pyramid },
-            bitrate_mini_gop_size: PRESETS[i].bitrate_mini_gop_size,
+            tpl_pyramid: !fast && natural.tpl_pyramid,
+            bitrate_mini_gop_size: if i <= 8 {
+                PRESETS[i].mini_gop_size
+            } else {
+                PRESETS[i].bitrate_mini_gop_size
+            },
             ssim_aq: 0,
             mds0_budgets: Levels::all(match i {
                 0..=5 => [255; 3],

@@ -813,6 +813,7 @@ fn sign_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
         visible_max_level(false, plane),
         visible_max_level(true, plane),
     );
+    let use_run = nonzero.len() > 2;
     let (mut end, mut run, mut level_sum) = (0, symbols.bypass_run(), 0u32);
     let lf_end = facts.lf_end.min(eob);
     let scan_order = LUMA && block.scan_order;
@@ -839,7 +840,11 @@ fn sign_pass<const CLASS: usize, const LUMA: bool, const TCQ: bool>(
             sign
         } else {
             annotate!(symbols, "coeff_sign", "", [0; 3]);
-            symbols.read_bool_in(&mut run)
+            if use_run {
+                symbols.read_bool_in(&mut run)
+            } else {
+                symbols.read_bool_trusted()
+            }
         };
         let magnitude = if level + u32::from(TCQ) < max_level {
             level_sum += level;

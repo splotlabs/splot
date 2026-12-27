@@ -22,8 +22,6 @@ pub use metadata::{
 pub use table::PRESETS;
 
 #[cfg(test)]
-use crate::rate_control::FrameType;
-#[cfg(test)]
 use levels::{frames_high, frames_sd};
 pub(crate) use screen::SCREEN_PRESETS;
 
@@ -61,7 +59,7 @@ pub struct PresetParams {
     /// `NONE` leaf codes no coefficient, or when its distortion per sample
     /// is at most `(level * sqrt(lambda) / 16)^2` and its rate per sample
     /// at most `level / 256` bits, per frame kind; `0` is off. `1` at
-    /// p0-p6, `4` at p7-p10.
+    /// p0-p3, `4` at p4-p10.
     pub none_breakout: Levels<u8>,
     /// The largest log2 luma area (`log2 w + log2 h`) of a block whose
     /// `NONE` leaf with no coefficient ends the search under
@@ -91,15 +89,15 @@ pub struct PresetParams {
     /// in every row: its gain per CPU does not beat the next slower row.
     pub parity_hiding: bool,
     /// The frames that quantize with TCQ (`allow_tcq`); they code no parity
-    /// hiding. Key and base frames at p0-p7.
+    /// hiding. Key and base frames.
     pub tcq: Levels<bool>,
     /// The final trial of each leaf in the partition search runs the TCQ
     /// trellis; off, it prices TCQ blocks as plain levels and only the frame
-    /// write runs the trellis. Mode trials always price plain levels.
+    /// write runs the trellis.
     pub tcq_search_trellis: bool,
-    /// The luma transform-type search and the luma trial before the chroma
-    /// search run the TCQ trellis; off, they price TCQ blocks as plain
-    /// levels. On from p0 to p6. It acts on the TCQ frames only (key and
+    /// The full mode trials, the luma transform-type search and the luma trial
+    /// before the chroma search run the TCQ trellis; off, they price TCQ blocks
+    /// as plain levels. On from p0 to p8. It acts on the TCQ frames only (key and
     /// base).
     pub tcq_type_trellis: bool,
     /// The candidates of a mode, transform-partition or leaf choice that
@@ -115,16 +113,16 @@ pub struct PresetParams {
     /// Luma transform-type search depth: depth `d` tries the first `2 * d +
     /// 1` types a block offers, most probable first. `0` codes every intra
     /// luma block with `DCT_DCT` and signals no type (`reduced_tx_set =
-    /// 2`). `8` at p0. A `fast_md` 1 search of the tree tries none, so
-    /// at p4 and p5 the `3` of the key frame acts only in `leaf_refine`.
+    /// 2`). `8` at p0 to p6. A `fast_md` 1 search of the tree tries
+    /// none, so on key frames of p4 and p5 it acts only in `leaf_refine`.
     pub tx_type_depth: Levels<u8>,
     /// Luma types per block that get the exact trial: `0` tries every offered
     /// type; `k` ranks the offered types by the plain deadzone levels (error in
     /// the coefficient domain plus their frozen rate) and tries the best `k`.
     /// `1` codes the type whose coefficients cost least in the price of the
     /// first partition pass, without a trial, and looks at no other type when
-    /// `DCT_DCT` costs at most ten levels. `2` at p6 and for the inter frames
-    /// of p4 and p5, `1` at p10.
+    /// `DCT_DCT` costs at most ten levels. `2` for the inter frames of p6 and
+    /// for the middle and leaf frames of p4 and p5, `1` at p9 and p10.
     pub tx_type_model_keep: Levels<u8>,
     /// Residual-guided luma transform-type early exit (`0..=2`): `0` disables
     /// early exit; `1` evaluates `DCT_DCT` first when offered and skips the
@@ -145,9 +143,10 @@ pub struct PresetParams {
     /// block with its largest transform (`TX_MODE_LARGEST`). At p8 on key
     /// frames only, off from p9.
     pub tx_partition_search: Levels<bool>,
-    /// Full-pel motion search radius in luma samples. The search clamps it
-    /// to 32 samples at its coarsest (quarter) level, so values from 128 up
-    /// search alike.
+    /// Full-pel motion search radius in luma samples. The pyramid search
+    /// clamps it to 32 samples at its coarsest (quarter) level, so values from
+    /// 128 up search alike; the search from the seeds takes at most 8 steps
+    /// of 2 samples.
     pub motion_range: Levels<u16>,
     /// Open-loop motion estimation of the lookahead: the radius of the
     /// quarter-resolution search against the adjacent frame, in quarter
@@ -159,8 +158,9 @@ pub struct PresetParams {
     /// natural content costs much more time.
     pub hme_range: u8,
     /// Open-loop motion estimation of the lookahead: the radius, in luma
-    /// samples, of the full-resolution search around the coarse vector; the
-    /// search around the zero vector covers half of it.
+    /// samples, of the full-resolution search around the coarse vector, less
+    /// where the coarse match is good; the search around the zero vector covers
+    /// half of it.
     pub me_range: u8,
     /// Open-loop seeds of the RD motion search: a leaf with lookahead motion
     /// against its reference also starts from the open-loop vectors of its
@@ -170,13 +170,16 @@ pub struct PresetParams {
     pub me_seeds: u8,
     /// Compound skip by open-loop SAD: a leaf skips the compound search
     /// when one reference with lookahead motion predicts its square with a
-    /// mean open-loop SAD per sample of at most this value / 16. `0` is
-    /// off. 16 at p0-p2 and 24 at p3-p10; with screen tools 16 up to p4.
+    /// mean open-loop SAD per sample of at most this value / 16. In the
+    /// single pass such a leaf skips the TIP candidates too. `0` is off.
+    /// Off at p0, 16 at p1 and p2, 24 at p3-p10; with screen tools 16 up to p4.
     pub compound_skip_sad: u8,
-    /// Open-loop HME and coarse-pyramid reference pruning margin, in 1/16:
-    /// references whose coarse SAD exceeds `best_sad + (best_sad * margin) / 16`
-    /// skip inter search and compound pairs, while always keeping the best past
-    /// and best future references when available. `0` is off.
+    /// Reference pruning margin, in 1/16: references whose least SAD at their
+    /// lookahead, global and stack vectors exceeds
+    /// `best_sad + (best_sad * margin) / 16` skip inter search and compound
+    /// pairs, while always keeping the best past and best future references
+    /// when available. `0` is off, but the staged search then takes 6, or 4
+    /// from `fast_me` 2.
     pub hme_ref_prune: u8,
     /// `NEWMV` reference pruning, per frame kind: when a leaf has more than
     /// two references, only the two whose `GLOBALMV` and `NEARMV`
@@ -187,10 +190,10 @@ pub struct PresetParams {
     /// Sub-pel refinement depth: `0` full-pel, `1` half, `2` quarter, `3` eighth.
     pub subpel_depth: u8,
     /// Fast motion search level (`0..=3`), per frame kind: `0` keeps the full
-    /// pyramid and 8-neighbour sub-pel search; `1` omits half/quarter pyramids
-    /// when `motion_range <= 16` and uses 4-cardinal plus 1 winning diagonal
-    /// sub-pel refinement; `2` omits coarse pyramids unconditionally and runs
-    /// bounded 3-step small-diamond full-pel plus 4-cardinal half-pel search;
+    /// pyramid and 8-neighbour sub-pel search; `1` omits the half and quarter
+    /// pyramids, searches from the seeds and uses 4-cardinal plus 1 winning
+    /// diagonal sub-pel refinement; `2` runs a bounded 3-step small-diamond
+    /// full-pel plus 4-cardinal half-pel search;
     /// in the single pass from `fast_md` 2, `1` and `2` alike add the diagonals
     /// beside the winning direction;
     /// `3` runs a 1-step full-pel cross around the best seed and at most 2
@@ -233,26 +236,30 @@ pub struct PresetParams {
     pub lookahead_frames: u8,
     /// The pyramid layers below the base that later frames may reference; the
     /// frames under them are coded in display order and refresh no slot. A
-    /// limit also plans two mini-GOPs as one run, which the lookahead then
-    /// holds, so that the last frames of a mini-GOP and the base frame of the
-    /// next are coded in parallel. It applies to the constant-quality modes
-    /// without temporal layers, open-loop keys, switch frames or repeats. `255` sets
-    /// no limit. `1` at p10, whose wall time counts more than its rate.
+    /// limit also keeps the frames of one layer independent of each other
+    /// and plans the mini-GOPs that the lookahead holds, at least two, as one
+    /// run, so that their frames are coded in parallel. It applies to the
+    /// constant-quality modes without temporal layers, open-loop keys, switch
+    /// frames or repeats. `255` sets no limit.
     pub reference_layers: u8,
     /// Strength in percent of the block-level temporal model: each
     /// superblock's qindex and lambda move with the importance of its
-    /// lookahead blocks over the frame's, coded as `delta_q`. `0` is off.
-    /// `60` in every row, off in the screen-content rows, where the moves
-    /// only cost bitrate.
+    /// lookahead blocks over the frame's, coded as `delta_q`, and each leaf's
+    /// lambda with that of its blocks over the superblock's. `0` is off.
+    /// `80` at p0-p9, `60` at p10, off in the screen-content rows, where the
+    /// moves only cost bitrate.
     pub tpl_delta_q: u8,
-    /// Adaptive mini-GOP sizing, DPB multi-ref TPL, and pyramid QP level (`0..=2`, `0` off).
-    /// From `1`, a mini-GOP of more than 2 frames can grow to 16, so the encoder
-    /// queues 24 frames, or 32 when `reference_layers` overlaps two mini-GOPs.
-    pub tpl_pyramid: u8,
+    /// Adaptive mini-GOP sizing, and a temporal model that searches every reference
+    /// of the decoded picture buffer. A mini-GOP of more than 2 frames can grow to 32, so the encoder
+    /// queues 48 frames, or 64 when `reference_layers` overlaps two mini-GOPs. VBR and
+    /// CBR stop at 16, with half of these queues. It gets shorter, down to 8 frames, while
+    /// inter prediction fails in a third of its base frame. Screen content goes down
+    /// to 4 frames and allows half of that: pages that scroll gain from it.
+    pub tpl_pyramid: bool,
     /// SSIM adaptive quantization in percent: each superblock moves its
     /// lambda and qindex by this share of the SSIM weight of its 16x16 luma
-    /// blocks against the frame (`tpl::ssim_lambda_log2`). `10` at p0-p6,
-    /// `0` in p7-p10 and `SCREEN_PRESETS`; `Tune::Ssim` and `Tune::Vq` set 30.
+    /// blocks against the frame (`tpl::ssim_lambda_log2`). `0` in every
+    /// row; `Tune::Ssim` and `Tune::Vq` set 30.
     pub ssim_aq: u8,
     /// Segmentation (§ 5.18.7.1), `0..=2`: `0` off; `1` codes a source
     /// activity map of 4 `SEG_LVL_ALT_Q` segments; `2` enables
@@ -303,12 +310,12 @@ pub struct PresetParams {
     /// row.
     pub compound_refs: u8,
     /// `jmvd_scale_mode` values a `JOINT_NEWMV` candidate tries, `1..=5`
-    /// (`JOINT_NEWMV_SCALE_FACTOR_CNT`, § 3). `5` at p0; `1` (scale 0 only)
-    /// in p1..p10.
+    /// (`JOINT_NEWMV_SCALE_FACTOR_CNT`, § 3). `1` (scale 0 only)
+    /// in every row.
     pub jmvd_scales: u8,
     /// Same-reference compound pairs also try `NEAR_NEWMV` and `NEW_NEWMV`
-    /// (§ 5.20.7.6 `compound_mode_same_refs`), not only `NEAR_NEARMV`. Off
-    /// in every row.
+    /// (§ 5.20.7.6 `compound_mode_same_refs`), not only `NEAR_NEARMV`. On
+    /// at p0; off in p1..p10.
     pub same_ref_modes: bool,
     /// With adaptive MVD (`mvd_tools[0]`), each compound `NEWMV` trial also
     /// tries `use_amvd` (§ 5.20.7.6 `allow_amvd_mode`), `JOINT_NEWMV` with
@@ -321,10 +328,10 @@ pub struct PresetParams {
     pub tip_amvd: bool,
     /// With `warp`, the best `WARPMV` of a leaf also tries each smooth-mask
     /// `warp_inter_intra` mode (§ 5.20.7.15), and at `2` each wedge, by luma
-    /// SATD, `0..=2`. `2` at p0; `0` in p1..p10.
+    /// SATD, `0..=2`. `0` in every row.
     pub warp_interintra: u8,
     /// With `warp`, each compound `NEW_NEWMV` trial also tries
-    /// `use_local_warp` (§ 5.20.7.14). On at p0; off in p1..p10.
+    /// `use_local_warp` (§ 5.20.7.14). Off in every row.
     pub compound_local_warp: bool,
     /// Inter frames start from the saved CDFs of a reference frame instead of
     /// the default CDFs, and the sequence enables CDF averaging.
@@ -409,10 +416,10 @@ pub struct PresetParams {
     /// `0..=max_tlayer_id`. Single-picture streams refuse values above `0`
     /// (`seq_lcr_id` is inferred `0`, § 5.4.1). `0` in every row.
     pub layer_records: u8,
-    /// Explicit reference maps (§ 5.4.6, § 5.18.2), `0..=8`: `0` off; `1` the
-    /// sequence sets `explicit_ref_frame_map` and frames keep the default map;
-    /// `n` above `1` makes inter frames code their map with at most `n - 1`
-    /// references, the first of the default map.
+    /// Explicit reference maps (§ 5.18.2), `0..=8`: `n` above `1` makes inter
+    /// frames code their map with at most `n - 1` references, the first of the
+    /// default map. `0` and `1` keep the default map, except for the frames that
+    /// must not reference a held frame, such as one of another scene.
     pub explicit_refs: u8,
     /// Sequence tile info (§ 5.4.2), `0..=3`: `0` off; `1` the sequence codes
     /// the tile layout and frames reuse it (`allow_tile_info_change = 0`); `2`
@@ -459,7 +466,7 @@ pub struct PresetParams {
     /// coarser block precisions, and coarse differences derive one sign.
     pub mvd_tools: [bool; 3],
     /// Extended partitions: `0` off, `1` adds `HORZ_3` and `VERT_3`, `2` also
-    /// the uneven 4-way shapes. `2` at p0; `0` in p1..p10.
+    /// the uneven 4-way shapes. `0` in every row.
     pub ext_partitions: u8,
     /// A three-way shape is tried only when the `NONE` cost is within this
     /// margin, in 1/256, of the best cost so far; `255` always tries it. `8`
@@ -469,55 +476,71 @@ pub struct PresetParams {
     /// axis costs within this margin, in 1/256, of the best; `255` always. `4`
     /// at p0; `0` in p1..p10.
     pub ext_four_way_margin: u8,
-    /// Two-pass partition decision: an inter-frame superblock with
-    /// lookahead motion takes first-pass levels from the open-loop motion
-    /// alone, and searches a block only within this many binary partition
-    /// levels of them; `255` searches every partition. At p7, frames of at
+    /// Two-pass partition decision: a superblock takes levels from a first pass,
+    /// and searches a block only within this many binary partition levels of
+    /// them; `255` searches every partition. With `fast_md` above 0 the first
+    /// pass of lossy camera content codes one transform per block; elsewhere it
+    /// reads the open-loop motion alone. A frame without lookahead motion has
+    /// levels only with `fast_partition` above 0. At p7, frames of at
     /// most 480p search 1 level on mid frames, with `mds0_budgets` 2,1,1 on
     /// inter frames and `leaf_reuse` 2 on leaf frames; larger frames lose
     /// with these cells. With screen tools, `0` gives each 64x64 superblock of
     /// a lossy frame the cheapest tree of a first pass that prices intra
     /// blocks, copies, palettes, and in inter frames motion vectors.
     pub pd_window: Levels<u8>,
-    /// The first pass charges each square this many bits besides its
+    /// Guided partition search: each superblock is searched with the quick
+    /// trials of [`Self::fast_md`] `1` first, and the search of the preset then
+    /// tries only shapes that cost at most this many percent more than the best
+    /// shape of their block there; `0` is off. On at p0 on key, base and mid frames; off on its
+    /// leaf frames, in p1..p10 and with screen tools.
+    pub guide_margin: Levels<u8>,
+    /// The first pass charges each block this many bits besides its
     /// residual.
     pub pd0_leaf_bits: u8,
-    /// Open-loop adaptive partition depth floor, per frame kind (`0..=32`,
-    /// `0` off): during the first partition pass (`pd_window != 255`), a
-    /// square of side at least 16 whose open-loop SAD per sample and quadrant
-    /// spread stay below this QP-scaled threshold clamps its cell floor so the
-    /// guided search does not split below that square.
+    /// Partition depth floor, per frame kind (`0..=32`, `0` off): the guided
+    /// search does not split below a square of side at least 16 that the first
+    /// pass (`pd_window != 255`) finds flat. A first pass with transforms calls a
+    /// square flat that costs at most 16 leaves without a residual, at every
+    /// level above `0`. A first pass from open-loop motion compares the SAD per
+    /// sample and the spread of the quadrants with this QP-scaled threshold.
     pub hme_depth_floor: Levels<u8>,
     /// Fast partition search level, per frame kind (`0..=4`, `0` off):
-    /// `1` adds an open-loop spatial-variance first pass on frames without
-    /// lookahead motion (defaulting `pd_window == 255` to `2`) and enforces
-    /// early exit when `NONE` beats `SPLIT`; `2` codes a quadtree under
-    /// first-pass guidance and merges coded quadrants into `HORZ` and `VERT`;
-    /// `3` also prunes `HORZ` and `VERT` whenever `NONE` or `SPLIT` is codable;
-    /// `4` codes a direct single-pass open-loop quadtree without speculative
-    /// split trials. With screen tools `3` keeps the shape that the screen
-    /// content prefers and `2` keeps both halvings of a square; a first pass of
-    /// `pd_window` 0 replaces the level in lossy frames. At p5 and p6 the key
-    /// and base frames take `1` above the [`CoeffLevel::High`] limit, and `2`
-    /// and `3` up to it.
+    /// `1` adds a first pass to frames without lookahead motion (defaulting
+    /// `pd_window == 255` to `2`) and enforces early exit when `NONE` beats
+    /// `SPLIT`; `2` codes a quadtree under first-pass guidance and merges coded
+    /// quadrants into `HORZ` and `VERT`; `3` merges them into one of the two, the
+    /// cut of a first pass with transforms (`pd_window`) or else `HORZ`, and
+    /// merges nothing without such a pass; `4` codes the tree of the first pass
+    /// without speculative split trials. With screen tools `3` keeps the shape
+    /// that the screen content prefers and `2` keeps both halvings of a square; a
+    /// first pass of `pd_window` 0 replaces the level in lossy frames. At p5 and
+    /// p6 the key and base frames take `1` above the [`CoeffLevel::High`] limit,
+    /// and `2` and `3` up to it.
     pub fast_partition: Levels<u8>,
     /// Reference statistics: a leaf of an inter frame skips the intra search
     /// when no intra leaf of its primary reference covers its collocated
-    /// area grown by this many 8x8 cells; `255` is off.
+    /// area grown by this many 8x8 cells; `255` is off. It serves the
+    /// searches that try intra in each leaf: those with an `intra_gate` of
+    /// `255`, and the single pass of `fast_partition` 4.
     pub ref_intra_margin: u8,
     /// Inter-first leaf decision, per frame kind: an inter leaf searches
     /// intra only when the lowest SATD of a few non-angular and cardinal
     /// luma modes is within this margin, in 1/16, of its lowest inter
-    /// prediction cost; `255` searches every mode first.
+    /// prediction cost; `255` searches every mode first. `255` at p1 and
+    /// p2, for the key and leaf frames of p0, and for the base frames of p3
+    /// and p4, whose errors each later frame of the mini-GOP takes over.
     pub intra_gate: Levels<u8>,
-    /// Chroma searches DC, the luma mode and CFL with derived alphas only.
+    /// Chroma searches DC, the luma mode and CFL with derived alphas only. Off
+    /// for the key frames of p5 and p6, where `leaf_refine` searches them all.
     pub chroma_fast: Levels<bool>,
     /// The leaves of the chosen partition tree are searched again and keep the
     /// choice with the lowest cost at final quality. The search is the full
     /// one, but an inter frame with an `intra_gate` below `255` searches the
-    /// staged list and the compounds. A frame coded in a single pass has no
-    /// tree to refine. `All` at p2-p4, for mid and leaf frames at p1, and for
-    /// key frames at p5; `Splits` for the other frames at p5 and at p6.
+    /// staged list and the compounds, and all intra modes only when an intra
+    /// mode has the lowest cost. A frame coded in a single pass has no
+    /// tree to refine. `All` at p2-p4, for inter frames at p1, for leaf
+    /// frames at p0, and for key frames at p5 and p6; `Splits` for the other
+    /// frames at p5 and p6, and for key frames at p7.
     pub leaf_refine: Levels<LeafRefine>,
     /// The partition and mode search costs each candidate by the SATD of its
     /// prediction and its exact mode rate, with source samples as the
@@ -585,6 +608,10 @@ pub struct PresetParams {
     /// The CDEF search also tries every `CdefDamping` `3..=6`, not only the
     /// one derived from the qindex, and keeps the lowest RD cost.
     pub cdef_damping_search: bool,
+    /// Refine greedy CDEF strength sets with coordinate descent, majority-first
+    /// set-0 ordering (§ 5.20.10.1 `cdef_index0`), and exact § 5.18.7.10 header
+    /// bit pricing.
+    pub cdef_refine: bool,
     /// `CdefOnSkipTxfm` (§ 5.4.10): `0` `CDEF_ON_SKIP_TXFM_ADAPTIVE`, where
     /// [`Self::cdef_on_skip`] chooses per frame; `1` `ALWAYS_ON`, where CDEF
     /// filters skipped transform blocks and `cdef_on_skip` has no effect; `2`
@@ -619,7 +646,7 @@ pub struct PresetParams {
     /// p0; off in p1..p10.
     pub intra_ist_rd: bool,
     /// A chroma pair in a leaf's final trial tries the CCTX rotation that
-    /// leaves V the least energy; off disables `enable_cctx`. On at p0-p7.
+    /// leaves V the least energy; off disables `enable_cctx`. On at p0-p9.
     pub cctx: bool,
     /// CCTX rotations a chroma pair compares by RD, least V energy first; `1`
     /// tries the best one only when it leaves less than the smaller plain
@@ -629,8 +656,8 @@ pub struct PresetParams {
     /// directions; off disables `enable_mhccp`. On at p0.
     pub mhccp: bool,
     /// The winning luma mode of an intra leaf gets one RD trial with
-    /// `fsc_mode`; off disables `enable_fsc`. Off in every row: it pays only
-    /// on screen content, whose preset rows turn it on.
+    /// `fsc_mode`; off disables `enable_fsc`. On at p0 and in the
+    /// screen-content rows.
     pub fsc: bool,
     /// Without `fsc`, `enable_idtx_intra` (§ 5.4.8): the winning luma mode of
     /// an intra leaf gets one RD trial with `fsc_mode`, which then codes a
@@ -661,23 +688,22 @@ pub struct PresetParams {
     /// `lossless_inter_tx` gives it the 4x4 type choice and the
     /// `lossless_tx_size` trial (§ 5.20.6.1, § 5.20.8.2). Off in `PRESETS`, on in `SCREEN_PRESETS`.
     pub lossless_intrabc: bool,
-    /// The first frame switches the sequence to the screen-content row of
-    /// its preset (screen IntraBC, FSC, palette, integer MV, lossless tools)
-    /// when it looks like screen content.
-    pub screen_detect: bool,
     /// Compare the best intra luma mode with `DC_PRED` palettes of 2 to 8
     /// frequent luma values. Only `SCREEN_PRESETS` enables palette trials by
     /// default. With `integer_mv` on, `allow_screen_content_tools` stays set
     /// even when palette search is off (§ 5.18.3.3).
     pub palette: bool,
+    /// Try all palette sizes `2..=8` up to 128 distinct luma values and add
+    /// neighbor `PaletteCache`-snapped candidates (§ 5.20.8.1) in RD.
+    pub palette_rdo: bool,
     /// Key and `intra_only` frames code `allow_intrabc`, and each leaf of
     /// at most 64x64 (other than 64x64) gets an RD trial of the closest
-    /// earlier copy of its luma that the block hashes find. Off in every
-    /// row: it pays only on screen content, whose preset rows turn it on.
+    /// earlier copy of its luma that the block hashes find. On at p0 and in
+    /// the screen-content rows.
     pub intrabc: bool,
     /// With `intrabc`, key and `intra_only` frames also code
     /// `allow_local_intrabc = 1`, and the copy may come from the local area
-    /// (§ 6.19.7.12). Off in `PRESETS`, on in `SCREEN_PRESETS`.
+    /// (§ 6.19.7.12). On at p0 and in `SCREEN_PRESETS`.
     pub intrabc_local: bool,
     /// Inter frames code `allow_intrabc = 1` with the local area only
     /// (§ 5.18.3.4), and their intra leaves get an IntraBC RD trial, also
@@ -686,25 +712,25 @@ pub struct PresetParams {
     pub intrabc_inter: bool,
     /// `seq_max_bvp_drl_bits_minus_1`, `0..=2`: IntraBC leaves pick the
     /// nearest reference at `0`, or minimize coded syntax rate over
-    /// `intrabc_drl + 2` references at `1..=2`. 0 in `PRESETS`, 2 in
-    /// `SCREEN_PRESETS`.
+    /// `intrabc_drl + 2` references at `1..=2`. 2 at p0 and in
+    /// `SCREEN_PRESETS`, else 0.
     pub intrabc_drl: u8,
     /// With `intrabc`, leaves under 8 samples on a side, chroma-offset
     /// leaves among them, get an RD trial of the best copy at or within 4
-    /// samples of a reference block vector. Off in `PRESETS`, on in
+    /// samples of a reference block vector. On at p0 and in
     /// `SCREEN_PRESETS`.
     pub intrabc_small: bool,
     /// With `intrabc`, the best whole-sample copy of a leaf gets a
     /// half-sample and then a quarter-sample refinement step, priced
     /// against the `BILINEAR` prediction from the source, and the leaf codes
-    /// `intrabc_precision = 1` for a fractional vector. Off in every row,
-    /// the screen-content rows too: not measured.
+    /// `intrabc_precision = 1` for a fractional vector. On at p0; not
+    /// measured in the other rows.
     pub intrabc_subpel: bool,
     /// With `intrabc`, each IntraBC candidate of a key-frame leaf gets a
     /// twin with `morph_pred = 1`, the § 7.13.3.26 brightness-adapted luma
     /// copy, and the leaf's RD trial picks one. Needs `bawp`, whose
-    /// `enable_bawp` lets frames code `morph_pred`. Off in every row, the
-    /// screen-content rows too: not measured.
+    /// `enable_bawp` lets frames code `morph_pred`. On at p0; not measured in
+    /// the other rows.
     pub intrabc_morph: bool,
     /// Inter frames code `force_integer_mv = 1`: whole-sample motion vectors
     /// and a whole-sample motion search. Off in every row: it pays only on
@@ -717,7 +743,7 @@ pub struct PresetParams {
     /// chroma plane when that plane's SATD is lowest there (§ 5.20.7.32).
     pub cfl_zero_alpha: bool,
     /// Compete explicit CFL zero-alpha variants `(alpha_u, alpha_v)`, `(0, alpha_v)`,
-    /// and `(alpha_u, 0)` in RD and rank chroma modes by SATD plus syntax rate (§ 5.20.5.6, § 5.20.7.32).
+    /// and `(alpha_u, 0)` in RD and rank chroma modes by SATD plus syntax rate (§ 5.20.5.6, § 5.20.7.32). On at p0.
     pub cfl_rdo: bool,
     /// The DIP prediction with the lowest SATD gets one RD trial when it
     /// beats the best angular SATD; off disables `enable_dip`. On at p0.
@@ -725,6 +751,9 @@ pub struct PresetParams {
     /// DIP predictions by SATD that get an RD trial: `1` gives the best one
     /// a trial when it beats the best angular SATD; more drop that gate.
     pub dip_trials: u8,
+    /// Rank luma base, angle-delta, and DIP shortlist candidates by SATD plus
+    /// exact mode syntax rate (§ 5.20.5.5, § 5.20.7.9).
+    pub intra_rate_rank: bool,
     /// Leaves wider or taller than 64 also try inter, skip-mode and compound
     /// predictions; off, they code intra only.
     pub large_inter: bool,
@@ -737,8 +766,8 @@ pub struct PresetParams {
     /// 2 at p8, off from p9: each pair costs one filter-chain run.
     pub gdf_candidates: u8,
     /// The CDEF search also tries the frame with CDEF on skipped transform
-    /// blocks (`cdef_on_skip_txfm_frame_enable`) and keeps the cheaper. On
-    /// at p0; off in p1..p10.
+    /// blocks (`cdef_on_skip_txfm_frame_enable`) and keeps the cheaper. Off
+    /// in every row.
     pub cdef_on_skip: bool,
     /// With `loop_filter_search`, deblocking also moves the vertical and then
     /// the horizontal luma `DfDeltaQ` alone, or turns one direction off,
@@ -772,7 +801,9 @@ pub struct PresetParams {
     /// shown non-reference frame with a TIP reference pair codes an
     /// `OBU_REGULAR_TIP` `TIP_FRAME_AS_OUTPUT` frame when the RD cost of
     /// the TIP output times 100 is at most this value times the RD cost of
-    /// the frame coded normally; `0` is off. `100` in every row.
+    /// the frame coded normally; `0` is off. From `100` a TIP output with the
+    /// quality of its two references skips the normal frame. `100` in every
+    /// row.
     pub tip_output: u8,
     /// TIP output frame search, `0..=2`: `0` codes zero global MV, the sharp
     /// filter and no TIP deblocking; `1` also tries the regular and smooth
@@ -815,19 +846,20 @@ pub struct PresetParams {
     pub optflow_typed_rank: bool,
     /// Decoder-side vector refinement (`enable_refinemv`): compound blocks
     /// with a past and a future reference may code `use_refinemv`. On at
-    /// p0-p7.
+    /// p0-p8.
     pub refinemv: bool,
     /// TIP refinement (`enable_tip_refinemv`): with `tip` and `opfl` or
     /// `refinemv`, TIP blocks and TIP output frames refine their projected
     /// vectors, and frames with a past and a future reference code no TIP
-    /// weight; the `tip = 2` weight search is skipped. On at p0-p7.
+    /// weight; the `tip = 2` weight search is skipped. On at p0-p8.
     pub tip_refinemv: bool,
     /// Warped motion (`seq_enabled_motion_modes` `LOCALWARP`, `DELTAWARP`,
-    /// `EXTENDWARP`), `0..=2`: inter frames code `allow_warpmv_mode`, at `1`
-    /// with `global_motion` where the content turns or zooms, at `2` in a
-    /// layer that picks warp. A leaf gives this many warp models of its best
-    /// translational reference an RD trial when their luma SATD plus rate
-    /// beats its `NEWMV`. `2` at p0, `1` at p1-p7, `0` from p8.
+    /// `EXTENDWARP`), `0..=4`: inter frames code `allow_warpmv_mode`, at `1`
+    /// where `global_motion` finds that content turns/zooms, at `2` also in
+    /// other frames for leaves with a residual, at `3..=4` by layer gate. Each
+    /// leaf trials one model beating its `NEWMV`, two from `3`; `4` adds
+    /// multi-step and high-precision `DELTAWARP` (§ 5.20.7.7). `3` at p0, `2`
+    /// at p1-p6, `1` at p7, `0` from p8.
     pub warp: u8,
     /// Global motion (`enable_global_motion`), `0..=2`: inter frames code
     /// `use_global_motion` with the models the lookahead estimates; `2`
@@ -854,8 +886,8 @@ pub struct PresetParams {
     /// best wedge inter-intra, to the RD trials. On at p0; off in p1..p10.
     pub interintra: bool,
     /// With `interintra`, the leaf also tries its best wedge inter-intra
-    /// (`wedge_interintra`, § 5.20.7.15) in the RD trials, `0..=1`. `1` at p0;
-    /// `0` in p1..p10.
+    /// (`wedge_interintra`, § 5.20.7.15) in the RD trials, `0..=1`. `0`
+    /// in every row.
     pub interintra_search: u8,
     /// Block adaptive weighted prediction (`enable_bawp`; `allow_bawp` in the
     /// inter frames whose brightness differs from their references): the
@@ -893,8 +925,9 @@ pub struct PresetParams {
     /// planes, and its distortion per luma sample is at most
     /// `(level / 64) * lambda`.
     pub skip_early_breakout: Levels<u8>,
-    /// Fast mode decision level per frame kind (`0..=3`; `0` is off). At p1,
-    /// key and base frames take the full decision.
+    /// Fast mode decision level per frame kind (`0..=3`; `0` is off). Key
+    /// frames at p0 and p1 and the base and mid frames of p0 take the full
+    /// decision.
     pub fast_md: Levels<u8>,
     /// Psychovisual RD in percent: the trial distortion of a luma block
     /// adds its AC-energy loss (`TileSamples::block_ac_loss`). `0` in every row;
@@ -906,12 +939,30 @@ pub struct PresetParams {
     /// writer codes them in raster order with the exact CDFs. Superblock
     /// qindex targets stay on the `delta_q_res` steps of `base_q_idx`,
     /// where each row starts. Off searches in raster order from the exact
-    /// running CDFs. On at p1-p10 and in every row of `SCREEN_PRESETS`.
+    /// running CDFs. On in every row.
     pub wavefront: bool,
     /// [`crate::TileLayout::Auto`] codes up to four tiles by the frame size.
     /// Off in the screen-content rows, where tiles cost 2 to 19% bitrate, and
     /// in lossless coding. On at p8-p10.
     pub auto_tiles: bool,
+}
+
+impl PresetParams {
+    /// The preset of the first search of a superblock in `context`, `None`
+    /// without a [`Self::guide_margin`]: quick trials of each block in the
+    /// partition limits of this preset, without the screen content tools.
+    pub(crate) fn guide(&self, context: PresetContext) -> Option<Self> {
+        (self.guide_margin.at(context) > 0).then_some(Self {
+            guide_margin: Levels::all(0),
+            fast_md: Levels::all(1),
+            extended_sdp: 0,
+            same_ref_modes: false,
+            fsc: false,
+            idtx_intra: false,
+            intrabc: false,
+            ..*self
+        })
+    }
 }
 
 /// A speed preset, `0..=10`.

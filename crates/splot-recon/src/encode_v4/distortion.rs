@@ -1,20 +1,22 @@
 // SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0
 // SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 
-//! Pure-L1 `x86-64-v4` AVX-512 encoder distortion kernels (`satd`, `sad`, `residual`, `sad_row`),
+//! Pure-L1 `x86-64-v4` AVX-512 encoder distortion kernels (`satd`, `sad_row`),
 //! all `zmul = 0` so Skylake-SP stays at full AVX2 turbo frequency.
 
 use splot_core::simd::SimdBackend;
+
+use crate::ReconSample;
 
 /// 4-tile 8x8 Hadamard SATD using pure L1 ZMM ops (`zmul = 0`) for 8/10-bit blocks
 /// (`width >= 32`, `width % 32 == 0`, `height % 8 == 0`); returns `None` for another shape or
 /// with V4 disabled. The caller must ensure that no sample is above 1023: the lanes are 16-bit.
 #[inline]
-pub fn satd_8x8_block_v4(
+pub fn satd_8x8_block_v4<T: ReconSample>(
     backend: Option<SimdBackend>,
-    src: &[u16],
+    src: &[T],
     src_stride: usize,
-    pred: &[u16],
+    pred: &[T],
     pred_stride: usize,
     width: usize,
     height: usize,
@@ -28,97 +30,17 @@ pub fn satd_8x8_block_v4(
         && pred_stride >= width
         && let Some(v4) = backend.and_then(SimdBackend::avx512_v4)
     {
-        return crate::avx512_v4::encode_satd_8x8_block(
-            v4,
-            src,
-            src_stride,
-            pred,
-            pred_stride,
-            width,
-            height,
-        );
+        let size = (src_stride, pred_stride, width, height);
+        if let (Some(src), Some(pred)) = (T::u8_slice(src), T::u8_slice(pred)) {
+            return crate::avx512_v4::encode_satd_8x8_block_u8(v4, src, pred, size);
+        }
+        if let (Some(src), Some(pred)) = (T::u16_slice(src), T::u16_slice(pred)) {
+            return crate::avx512_v4::encode_satd_8x8_block_u16(v4, src, pred, size);
+        }
     }
     #[cfg(not(target_arch = "x86_64"))]
     let _ = (backend, src, src_stride, pred, pred_stride, width, height);
     None
-}
-
-/// 32-sample ZMM SAD (`zmul = 0`) for strided `u16` blocks (exact for all `u16` values).
-#[inline]
-pub fn sad_u16_v4(
-    backend: Option<SimdBackend>,
-    src: &[u16],
-    src_stride: usize,
-    pred: &[u16],
-    pred_stride: usize,
-    width: usize,
-    height: usize,
-) -> Option<u32> {
-    #[cfg(target_arch = "x86_64")]
-    if ((width >= 32 && width.is_multiple_of(32)) || (width == 16 && height >= 4))
-        && src_stride >= width
-        && pred_stride >= width
-        && let Some(v4) = backend.and_then(SimdBackend::avx512_v4)
-    {
-        return crate::avx512_v4::encode_sad_u16(
-            v4,
-            src,
-            src_stride,
-            pred,
-            pred_stride,
-            width,
-            height,
-        );
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = (backend, src, src_stride, pred, pred_stride, width, height);
-    None
-}
-
-/// 16-sample ZMM `u16 -> i32` residual (`src - pred`, `zmul = 0`) for strided blocks (`width >= 32`).
-#[inline]
-pub fn residual_u16_v4(
-    backend: Option<SimdBackend>,
-    src: &[u16],
-    src_stride: usize,
-    pred: &[u16],
-    pred_stride: usize,
-    dims: (usize, usize),
-    out: &mut [i32],
-) -> bool {
-    let (width, height) = dims;
-    #[cfg(target_arch = "x86_64")]
-    if width >= 32
-        && width.is_multiple_of(32)
-        && height > 0
-        && src_stride >= width
-        && pred_stride >= width
-        && out.len() >= width * height
-        && let Some(v4) = backend.and_then(SimdBackend::avx512_v4)
-    {
-        return crate::avx512_v4::encode_residual_u16(
-            v4,
-            src,
-            src_stride,
-            pred,
-            pred_stride,
-            width,
-            height,
-            out,
-        );
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = (
-        backend,
-        src,
-        src_stride,
-        pred,
-        pred_stride,
-        width,
-        height,
-        out,
-    );
-    false
 }
 
 /// 16-candidate-per-ZMM SAD (`zmul = 0`) for 4-wide candidate rows (`candidates >= 16`).
@@ -228,13 +150,38 @@ fn hadamard_quad_v4(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-pub(crate) fn satd_8x8_block_v4_impl(
+pub(crate) fn satd_8x8_block_v4_u8(
+    src: &[u8],
+    pred: &[u8],
+    size: (usize, usize, usize, usize),
+) -> Option<u64> {
+    use core::arch::x86_64::_mm512_cvtepu8_epi16;
+    satd_8x8_block(src, pred, size, |lanes| {
+        _mm512_cvtepu8_epi16(crate::avx512_v4::load_u8x32(lanes))
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+pub(crate) fn satd_8x8_block_v4_u16(
     src: &[u16],
-    src_stride: usize,
     pred: &[u16],
-    pred_stride: usize,
-    width: usize,
-    height: usize,
+    size: (usize, usize, usize, usize),
+) -> Option<u64> {
+    satd_8x8_block(src, pred, size, |lanes| {
+        crate::avx512_v4::load_u16x32(lanes)
+    })
+}
+
+/// SATD of 32-column groups whose samples `load` widens to 16-bit lanes.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn satd_8x8_block<T>(
+    src: &[T],
+    pred: &[T],
+    (src_stride, pred_stride, width, height): (usize, usize, usize, usize),
+    load: impl Fn(&[T; 32]) -> core::arch::x86_64::__m512i,
 ) -> Option<u64> {
     use core::arch::x86_64::*;
     if height == 0
@@ -246,266 +193,20 @@ pub(crate) fn satd_8x8_block_v4_impl(
     {
         return None;
     }
-    let req_s = (height - 1).checked_mul(src_stride)?.checked_add(width)?;
-    let req_p = (height - 1).checked_mul(pred_stride)?.checked_add(width)?;
-    let src = src.get(..req_s)?;
-    let pred = pred.get(..req_p)?;
-    let zero = _mm512_setzero_si512();
     let mask16 = _mm512_set1_epi32(0xffff);
-    let mut acc32 = zero;
-    let mut row = 0;
-    while row < height {
-        let s0 = src
-            .get(row * src_stride..row * src_stride + width)?
-            .as_chunks::<32>()
-            .0;
-        let s1 = src
-            .get((row + 1) * src_stride..(row + 1) * src_stride + width)?
-            .as_chunks::<32>()
-            .0;
-        let s2 = src
-            .get((row + 2) * src_stride..(row + 2) * src_stride + width)?
-            .as_chunks::<32>()
-            .0;
-        let s3 = src
-            .get((row + 3) * src_stride..(row + 3) * src_stride + width)?
-            .as_chunks::<32>()
-            .0;
-        let s4 = src
-            .get((row + 4) * src_stride..(row + 4) * src_stride + width)?
-            .as_chunks::<32>()
-            .0;
-        let s5 = src
-            .get((row + 5) * src_stride..(row + 5) * src_stride + width)?
-            .as_chunks::<32>()
-            .0;
-        let s6 = src
-            .get((row + 6) * src_stride..(row + 6) * src_stride + width)?
-            .as_chunks::<32>()
-            .0;
-        let s7 = src
-            .get((row + 7) * src_stride..(row + 7) * src_stride + width)?
-            .as_chunks::<32>()
-            .0;
-        let p0 = pred
-            .get(row * pred_stride..row * pred_stride + width)?
-            .as_chunks::<32>()
-            .0;
-        let p1 = pred
-            .get((row + 1) * pred_stride..(row + 1) * pred_stride + width)?
-            .as_chunks::<32>()
-            .0;
-        let p2 = pred
-            .get((row + 2) * pred_stride..(row + 2) * pred_stride + width)?
-            .as_chunks::<32>()
-            .0;
-        let p3 = pred
-            .get((row + 3) * pred_stride..(row + 3) * pred_stride + width)?
-            .as_chunks::<32>()
-            .0;
-        let p4 = pred
-            .get((row + 4) * pred_stride..(row + 4) * pred_stride + width)?
-            .as_chunks::<32>()
-            .0;
-        let p5 = pred
-            .get((row + 5) * pred_stride..(row + 5) * pred_stride + width)?
-            .as_chunks::<32>()
-            .0;
-        let p6 = pred
-            .get((row + 6) * pred_stride..(row + 6) * pred_stride + width)?
-            .as_chunks::<32>()
-            .0;
-        let p7 = pred
-            .get((row + 7) * pred_stride..(row + 7) * pred_stride + width)?
-            .as_chunks::<32>()
-            .0;
-        let groups = s0
-            .len()
-            .min(s1.len())
-            .min(s2.len())
-            .min(s3.len())
-            .min(s4.len())
-            .min(s5.len())
-            .min(s6.len())
-            .min(s7.len())
-            .min(p0.len())
-            .min(p1.len())
-            .min(p2.len())
-            .min(p3.len())
-            .min(p4.len())
-            .min(p5.len())
-            .min(p6.len())
-            .min(p7.len());
-        for c in 0..groups {
-            let a0 = crate::avx512_v4::load_u16x32(&s0[c]);
-            let b0 = crate::avx512_v4::load_u16x32(&p0[c]);
-            let a1 = crate::avx512_v4::load_u16x32(&s1[c]);
-            let b1 = crate::avx512_v4::load_u16x32(&p1[c]);
-            let a2 = crate::avx512_v4::load_u16x32(&s2[c]);
-            let b2 = crate::avx512_v4::load_u16x32(&p2[c]);
-            let a3 = crate::avx512_v4::load_u16x32(&s3[c]);
-            let b3 = crate::avx512_v4::load_u16x32(&p3[c]);
-            let a4 = crate::avx512_v4::load_u16x32(&s4[c]);
-            let b4 = crate::avx512_v4::load_u16x32(&p4[c]);
-            let a5 = crate::avx512_v4::load_u16x32(&s5[c]);
-            let b5 = crate::avx512_v4::load_u16x32(&p5[c]);
-            let a6 = crate::avx512_v4::load_u16x32(&s6[c]);
-            let b6 = crate::avx512_v4::load_u16x32(&p6[c]);
-            let a7 = crate::avx512_v4::load_u16x32(&s7[c]);
-            let b7 = crate::avx512_v4::load_u16x32(&p7[c]);
-            let rows = [
-                _mm512_sub_epi16(a0, b0),
-                _mm512_sub_epi16(a1, b1),
-                _mm512_sub_epi16(a2, b2),
-                _mm512_sub_epi16(a3, b3),
-                _mm512_sub_epi16(a4, b4),
-                _mm512_sub_epi16(a5, b5),
-                _mm512_sub_epi16(a6, b6),
-                _mm512_sub_epi16(a7, b7),
-            ];
+    let mut acc32 = _mm512_setzero_si512();
+    for row in (0..height).step_by(8) {
+        for col in (0..width).step_by(32) {
+            let mut rows = [_mm512_setzero_si512(); 8];
+            for (y, diff) in rows.iter_mut().enumerate() {
+                let a = src.get((row + y) * src_stride + col..)?.first_chunk()?;
+                let b = pred.get((row + y) * pred_stride + col..)?.first_chunk()?;
+                *diff = _mm512_sub_epi16(load(a), load(b));
+            }
             acc32 = _mm512_add_epi32(acc32, hadamard_quad_v4(rows, mask16));
         }
-        row += 8;
     }
     Some(2 * super::reduce_add_u32x16(acc32))
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-pub(crate) fn sad_u16_v4_impl(
-    src: &[u16],
-    src_stride: usize,
-    pred: &[u16],
-    pred_stride: usize,
-    width: usize,
-    height: usize,
-) -> Option<u32> {
-    use core::arch::x86_64::*;
-    if height == 0 || width == 0 || src_stride < width || pred_stride < width {
-        return None;
-    }
-    let req_s = (height - 1).checked_mul(src_stride)?.checked_add(width)?;
-    let req_p = (height - 1).checked_mul(pred_stride)?.checked_add(width)?;
-    let src = src.get(..req_s)?;
-    let pred = pred.get(..req_p)?;
-    let mask16 = _mm512_set1_epi32(0xffff);
-    let mut acc = _mm512_setzero_si512();
-    let pair_sum = |a, b| {
-        let diff = _mm512_sub_epi16(_mm512_max_epu16(a, b), _mm512_min_epu16(a, b));
-        _mm512_add_epi32(
-            _mm512_and_si512(diff, mask16),
-            _mm512_srli_epi32::<16>(diff),
-        )
-    };
-    if width == 32 {
-        for y in 0..height {
-            let a = crate::avx512_v4::load_u16x32(src.get(y * src_stride..)?.first_chunk::<32>()?);
-            let b =
-                crate::avx512_v4::load_u16x32(pred.get(y * pred_stride..)?.first_chunk::<32>()?);
-            acc = _mm512_add_epi32(acc, pair_sum(a, b));
-        }
-    } else if width.is_multiple_of(32) {
-        for y in 0..height {
-            let sbase = y * src_stride;
-            let pbase = y * pred_stride;
-            let (sc, _) = src.get(sbase..sbase + width)?.as_chunks::<32>();
-            let (pc, _) = pred.get(pbase..pbase + width)?.as_chunks::<32>();
-            let groups = sc.len().min(pc.len());
-            for i in 0..groups {
-                let a = crate::avx512_v4::load_u16x32(&sc[i]);
-                let b = crate::avx512_v4::load_u16x32(&pc[i]);
-                acc = _mm512_add_epi32(acc, pair_sum(a, b));
-            }
-        }
-    } else if width == 16 {
-        let mut y = 0;
-        while y + 2 <= height {
-            let a0 = crate::avx512_v4::load_u16x16(src.get(y * src_stride..)?.first_chunk::<16>()?);
-            let a1 = crate::avx512_v4::load_u16x16(
-                src.get((y + 1) * src_stride..)?.first_chunk::<16>()?,
-            );
-            let b0 =
-                crate::avx512_v4::load_u16x16(pred.get(y * pred_stride..)?.first_chunk::<16>()?);
-            let b1 = crate::avx512_v4::load_u16x16(
-                pred.get((y + 1) * pred_stride..)?.first_chunk::<16>()?,
-            );
-            let a = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(a0), a1);
-            let b = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(b0), b1);
-            acc = _mm512_add_epi32(acc, pair_sum(a, b));
-            y += 2;
-        }
-        if y < height {
-            let a0 = crate::avx512_v4::load_u16x16(src.get(y * src_stride..)?.first_chunk::<16>()?);
-            let b0 =
-                crate::avx512_v4::load_u16x16(pred.get(y * pred_stride..)?.first_chunk::<16>()?);
-            let a = _mm512_zextsi256_si512(a0);
-            let b = _mm512_zextsi256_si512(b0);
-            acc = _mm512_add_epi32(acc, pair_sum(a, b));
-        }
-    } else {
-        return None;
-    }
-    Some(super::reduce_add_u32x16(acc) as u32)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-pub(crate) fn residual_u16_v4_impl(
-    src: &[u16],
-    src_stride: usize,
-    pred: &[u16],
-    pred_stride: usize,
-    width: usize,
-    height: usize,
-    out: &mut [i32],
-) -> bool {
-    use core::arch::x86_64::*;
-    if height == 0
-        || width < 16
-        || !width.is_multiple_of(16)
-        || src_stride < width
-        || pred_stride < width
-    {
-        return false;
-    }
-    let (Some(total), Some(req_s), Some(req_p)) = (
-        width.checked_mul(height),
-        (height - 1)
-            .checked_mul(src_stride)
-            .and_then(|v| v.checked_add(width)),
-        (height - 1)
-            .checked_mul(pred_stride)
-            .and_then(|v| v.checked_add(width)),
-    ) else {
-        return false;
-    };
-    let (Some(src), Some(pred), Some(out)) =
-        (src.get(..req_s), pred.get(..req_p), out.get_mut(..total))
-    else {
-        return false;
-    };
-    for y in 0..height {
-        let sbase = y * src_stride;
-        let pbase = y * pred_stride;
-        let obase = y * width;
-        let (Some(sr), Some(pr), Some(or)) = (
-            src.get(sbase..sbase + width),
-            pred.get(pbase..pbase + width),
-            out.get_mut(obase..obase + width),
-        ) else {
-            return false;
-        };
-        let (sc, _) = sr.as_chunks::<16>();
-        let (pc, _) = pr.as_chunks::<16>();
-        let (oc, _) = or.as_chunks_mut::<16>();
-        let groups = sc.len().min(pc.len()).min(oc.len());
-        for i in 0..groups {
-            let va = _mm512_cvtepu16_epi32(crate::avx512_v4::load_u16x16(&sc[i]));
-            let vb = _mm512_cvtepu16_epi32(crate::avx512_v4::load_u16x16(&pc[i]));
-            crate::avx512_v4::store_i32x16(&mut oc[i], _mm512_sub_epi32(va, vb));
-        }
-    }
-    true
 }
 
 #[cfg(target_arch = "x86_64")]

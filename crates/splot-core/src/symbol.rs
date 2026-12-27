@@ -1503,6 +1503,9 @@ impl<'a> SymbolDecoder<'a> {
     /// Reads `bits` (at most [`MAX_LITERAL_BITS`]) bypass bits in one division, see [`BypassRun`].
     #[inline]
     fn read_bypass_bits(&mut self, bits: u32) -> u32 {
+        if bits == 1 {
+            return u32::from(self.read_bool_raw());
+        }
         #[cfg(feature = "entropy-observation")]
         let before = self.observe_entropy.then(|| self.entropy_state());
         let dividend = self.scaled_bypass_value(bits);

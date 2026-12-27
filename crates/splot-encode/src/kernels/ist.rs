@@ -8,10 +8,11 @@
 //! `256 * (x >> 8) + (x & 255)` and recombine the dot products before rounding.
 
 use fearless_simd::{
-    Simd as _, SimdBase as _, SimdCombine as _, SimdIntWiden as _, SimdWiden as _, i8x16, i16x16,
-    i32x8,
+    Simd, SimdBase as _, SimdCombine as _, SimdIntWiden as _, SimdSplit as _, SimdWiden as _,
+    i8x16, i16x16, i32x8,
 };
 
+use splot_core::simd::SimdBackend;
 use splot_recon::SecondaryTransformLayout as Layout;
 use splot_recon::math::round2_signed_i32;
 
@@ -45,6 +46,7 @@ fn gather(layout: &Layout, coeffs: &[i32], x: &mut [i32; 48]) -> Result<(), Kern
 /// Returns [`KernelError::BufferLength`] if a buffer misses a layout position.
 #[cfg(test)]
 pub(crate) fn forward_scalar(
+    _: SimdBackend,
     layout: &Layout,
     primary: &[i32],
     coeffs: &mut [i32],
@@ -66,6 +68,7 @@ pub(crate) fn forward_scalar(
 /// # Errors
 /// Returns [`KernelError::BufferLength`] if a buffer misses a layout position.
 pub(crate) fn forward_simd(
+    backend: SimdBackend,
     layout: &Layout,
     primary: &[i32],
     coeffs: &mut [i32],
@@ -73,7 +76,7 @@ pub(crate) fn forward_simd(
     let mut x = [0; 48];
     gather(layout, primary, &mut x)?;
     zeroed(primary, coeffs)?;
-    project(layout, &x, |i, v| coeffs[i] = v);
+    project(backend, layout, &x, |i, v| coeffs[i] = v);
     Ok(())
 }
 
@@ -92,46 +95,107 @@ fn zeroed(primary: &[i32], coeffs: &mut [i32]) -> Result<(), KernelError> {
 }
 
 /// The sum of squares of the rounded outputs without writing the transformed block.
-pub(crate) fn energy(layout: &Layout, coeffs: &[i32]) -> Result<u64, KernelError> {
+pub(crate) fn energy(
+    backend: SimdBackend,
+    layout: &Layout,
+    coeffs: &[i32],
+) -> Result<u64, KernelError> {
     let mut x = [0; 48];
     gather(layout, coeffs, &mut x)?;
     let mut cost = 0;
-    project(layout, &x, |_, v| {
+    project(backend, layout, &x, |_, v| {
         cost += u64::from(v.unsigned_abs()).pow(2);
     });
     Ok(cost)
 }
 
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn reduce4<S: Simd>([a, b, c, d]: [i32x8<S>; 4]) -> [i32; 4] {
+    let half = {
+        #[inline(always)]
+        |v: i32x8<S>| {
+            let (lo, hi) = v.split();
+            lo + hi
+        }
+    };
+    let (ab0, ab1) = half(a).deinterleave(half(b));
+    let (cd0, cd1) = half(c).deinterleave(half(d));
+    let (even, odd) = (ab0 + ab1).deinterleave(cd0 + cd1);
+    (even + odd).to_array()
+}
+
 #[inline]
-fn project(layout: &Layout, x: &[i32; 48], mut emit: impl FnMut(usize, i32)) {
-    super::encode_simd!(simd => {
-        let split = layout.bound > 1 << 15;
-        let mut packed = [(i16x16::splat(simd, 0), i16x16::splat(simd, 0)); 3];
-        for (pair, v) in packed.iter_mut().zip(x[..layout.width].chunks_exact(LANES)) {
+fn project_spec<S: Simd, const CHUNKS: usize, const SPLIT: bool>(
+    simd: S,
+    layout: &Layout,
+    x: &[i32; 48],
+    mut emit: impl FnMut(usize, i32),
+) {
+    splot_core::in_scope!(simd, {
+        let mut packed = [(i16x16::splat(simd, 0), i16x16::splat(simd, 0)); CHUNKS];
+        for (pair, v) in packed.iter_mut().zip(x.chunks_exact(LANES)) {
             let a = i32x8::from_slice(simd, &v[..8]);
             let b = i32x8::from_slice(simd, &v[8..]);
-            if split {
+            if SPLIT {
                 pair.0 = simd.relaxed_narrow_i32x8(a >> 8, b >> 8);
                 pair.1 = simd.relaxed_narrow_i32x8(a & 255, b & 255);
             } else {
                 pair.0 = simd.relaxed_narrow_i32x8(a, b);
             }
         }
-        let rows = layout.kernel.chunks_exact(layout.width);
-        for (&pos, row) in layout.inputs.iter().zip(rows) {
-            let mut acc = i32x8::splat(simd, 0);
-            for (k, &(high, low)) in row.chunks_exact(LANES).zip(&packed) {
-                let (lo, hi) = i8x16::from_slice(simd, k).widen();
-                let w = lo.combine(hi);
-                let dot = high.pairwise_dot_product(w);
-                acc += if split {
-                    (dot << 8) + low.pairwise_dot_product(w)
+        let width = CHUNKS * LANES;
+        let row_dot = {
+            #[inline(always)]
+            |row: &[i8]| {
+                let mut hi_acc = i32x8::splat(simd, 0);
+                let mut lo_acc = i32x8::splat(simd, 0);
+                for chunk in 0..CHUNKS {
+                    let (lo, hi) =
+                        i8x16::from_slice(simd, &row[chunk * LANES..(chunk + 1) * LANES]).widen();
+                    let w = lo.combine(hi);
+                    hi_acc += packed[chunk].0.pairwise_dot_product(w);
+                    if SPLIT {
+                        lo_acc += packed[chunk].1.pairwise_dot_product(w);
+                    }
+                }
+                if SPLIT {
+                    (hi_acc << 8) + lo_acc
                 } else {
-                    dot
-                };
+                    hi_acc
+                }
             }
-            emit(usize::from(pos), round2_signed_i32(acc.reduce_sum(), 7));
+        };
+        let (groups, tail_pos) = layout.inputs[..layout.n].as_chunks::<4>();
+        let mut row_groups = layout.kernel.chunks_exact(4 * width);
+        for (pos4, chunk) in groups.iter().zip(row_groups.by_ref()) {
+            let mut acc = [i32x8::splat(simd, 0); 4];
+            for (slot, row) in acc.iter_mut().zip(chunk.chunks_exact(width)) {
+                *slot = row_dot(row);
+            }
+            for (&pos, sum) in pos4.iter().zip(reduce4(acc)) {
+                emit(usize::from(pos), round2_signed_i32(sum, 7));
+            }
         }
+        for (&pos, row) in tail_pos
+            .iter()
+            .zip(row_groups.remainder().chunks_exact(width))
+        {
+            emit(
+                usize::from(pos),
+                round2_signed_i32(row_dot(row).reduce_sum(), 7),
+            );
+        }
+    });
+}
+
+#[inline]
+fn project(backend: SimdBackend, layout: &Layout, x: &[i32; 48], emit: impl FnMut(usize, i32)) {
+    super::encode_simd!(Some(backend), simd => match (layout.width, layout.bound > 1 << 15) {
+        (16, false) => project_spec::<_, 1, false>(simd, layout, x, emit),
+        (16, true) => project_spec::<_, 1, true>(simd, layout, x, emit),
+        (_, false) => project_spec::<_, 3, false>(simd, layout, x, emit),
+        (_, true) => project_spec::<_, 3, true>(simd, layout, x, emit),
     });
 }
 
@@ -186,10 +250,10 @@ mod tests {
             let layout = secondary_transform_layout(&params).unwrap();
             let primary = &seed[..params.w * params.h];
             let [mut scalar, mut simd] = [vec![7; primary.len()], vec![9; primary.len()]];
-            forward_scalar(&layout, primary, &mut scalar).unwrap();
+            forward_scalar(crate::test_simd_backend(),&layout, primary, &mut scalar).unwrap();
             let expected = scalar.iter().map(|&v| i64::from(v).pow(2)).sum::<i64>();
-            prop_assert_eq!(energy(&layout, primary).unwrap(), expected.unsigned_abs());
-            forward_simd(&layout, primary, &mut simd).unwrap();
+            prop_assert_eq!(energy(crate::test_simd_backend(),&layout, primary).unwrap(), expected.unsigned_abs());
+            forward_simd(crate::test_simd_backend(),&layout, primary, &mut simd).unwrap();
             prop_assert_eq!(scalar, simd);
         }
 
@@ -214,7 +278,7 @@ mod tests {
             )
             .unwrap();
             let primary = coeffs.clone();
-            forward_simd(&layout, &primary, &mut coeffs).unwrap();
+            forward_simd(crate::test_simd_backend(),&layout, &primary, &mut coeffs).unwrap();
             let leak = forward.iter().map(|v| v.abs()).sum::<i32>() / 64;
             for (r, &pos) in layout.inputs[..layout.n].iter().enumerate() {
                 let error = (coeffs[usize::from(pos)] - forward[r]).abs();
@@ -238,12 +302,17 @@ mod tests {
         .unwrap();
         let mut coeffs = [19; 64];
         assert!(matches!(
-            energy(&layout, &coeffs[..16]),
+            energy(crate::test_simd_backend(), &layout, &coeffs[..16]),
             Err(KernelError::BufferLength { .. })
         ));
         for (primary, out) in [(16, 16), (64, 16), (16, 64)] {
             assert!(matches!(
-                forward_simd(&layout, &[3; 64][..primary], &mut coeffs[..out]),
+                forward_simd(
+                    crate::test_simd_backend(),
+                    &layout,
+                    &[3; 64][..primary],
+                    &mut coeffs[..out]
+                ),
                 Err(KernelError::BufferLength { .. })
             ));
         }

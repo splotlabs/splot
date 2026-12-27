@@ -11,9 +11,10 @@ use std::path::PathBuf;
 use crate::ivf::IvfWriter;
 use crate::y4m::{Y4mHeader, Y4mReader};
 use crate::{
-    BitDepth, ChromaSamplePosition, Config, ContentLightLevel, CroppingWindow, Encoder,
-    FilmGrainBlockSize, FirstPass, FrameHash, LevelIdx, MAX_FRAME_DIMENSION, MasteringDisplay,
-    Packet, Preset, ProfileIdc, Progress, RateControlMode, ThreadCount, Tier, TileLayout, Tune,
+    BitDepth, ChromaSamplePosition, Config, ContentClass, ContentLightLevel, CroppingWindow,
+    Encoder, FilmGrainBlockSize, FirstPass, FrameHash, LevelIdx, MAX_FRAME_DIMENSION,
+    MasteringDisplay, Packet, Preset, ProfileIdc, Progress, RateControlMode, ThreadCount, Tier,
+    TileLayout, Tune,
 };
 
 /// The preset overrides of `--low-delay`.
@@ -98,6 +99,9 @@ pub struct CliEncodeRequest {
     pub banding_hints: Option<PathBuf>,
     pub frame_hash: Option<FrameHash>,
     pub keyint: NonZeroU32,
+    pub min_keyint: Option<NonZeroU32>,
+    pub scene_cut: bool,
+    pub content_class: ContentClass,
     pub sequence_change: Vec<(u64, u32, u32)>,
     pub stats: bool,
 }
@@ -637,6 +641,9 @@ pub fn run(
     config.tile_groups = req.tile_groups;
     config.disable_loopfilters_across_tiles = req.disable_loopfilters_across_tiles;
     config.keyint = req.keyint;
+    config.min_keyint = req.min_keyint;
+    config.scene_cut = req.scene_cut;
+    config.content_class = req.content_class;
     config.resize_denominator = req.resize_denominator;
     config.resize_schedule.clone_from(&req.resize_schedule);
     config.bridge_frames = req.bridge_frames;
@@ -774,7 +781,9 @@ pub fn run(
         let frame = if active.width == header.width && active.height == header.height {
             frame
         } else {
-            frame.resized(active).map_err(|e| e.to_string())?
+            frame
+                .resized_with(encoder.backend(), active)
+                .map_err(|e| e.to_string())?
         };
         encoder.send_frame(frame).map_err(|e| e.to_string())?;
         while let Some(packet) = encoder.receive_packet().map_err(|e| e.to_string())? {

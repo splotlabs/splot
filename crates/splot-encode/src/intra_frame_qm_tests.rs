@@ -154,9 +154,7 @@ fn qm_level_rises_with_qindex_inside_its_band() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_qm_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     for (case, quant_matrices, _) in CASES {
         let (units, recon, _) = qm_stream(case, quant_matrices, 1);
         let avm = avm_decode(&avmdec, &[units], (136, 72), case.1, "qm");
@@ -341,7 +339,8 @@ fn builtin_as_user_pair(
         PixelFormat::Monochrome => ChromaFormatIdc::Monochrome,
     };
     let obu = crate::user_qm::builtin_as_user_obu(level, chroma_idc);
-    user_coder.user_qm = Some(crate::user_qm::UserQmConfig::from_obu(level, obu).unwrap());
+    let user_qm = crate::user_qm::UserQmConfig::from_obu(level, obu).unwrap();
+    user_coder.user_qm = Some(std::sync::Arc::new(user_qm));
     let (user_units, user_recon, _, _) =
         super::carry::planned_stream_of(&cfg, user_coder, panning_frame, qp);
     assert_eq!(parsed_qm_obus(&user_units).len(), 1);
@@ -377,9 +376,7 @@ fn builtin_as_user_qm_matches_part1_builtin_stream_byte_for_byte() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_user_qm_streams_like_splot() {
-    let Some(avmdec) = avm_decoder() else {
-        return;
-    };
+    let avmdec = required_avm_decoder();
     let cases = [
         (PixelFormat::Yuv420, BitDepth::Eight, 160u16),
         (PixelFormat::Yuv422, BitDepth::Ten, 220),

@@ -235,6 +235,21 @@ pub const TILE_LAYOUTS: &[VariantDescription] = &[
     ),
 ];
 
+/// The content classes.
+pub const CONTENT_CLASSES: &[VariantDescription] = &[
+    variant(
+        "auto",
+        &[],
+        "Look at the source at each key frame and scene cut.",
+    ),
+    variant("screen", &[], "Use the preset row for screen content."),
+    variant(
+        "natural",
+        &[],
+        "Use the preset row for camera content and animation.",
+    ),
+];
+
 /// The supported tune values.
 pub const TUNES: &[VariantDescription] = &[
     variant("psnr", &[], "Use squared error."),
@@ -360,6 +375,13 @@ config_options! {
         "The encoder limits the number of groups to the number of coded tiles.";
     disable_loopfilters_across_tiles, Setting, ValueShape::Boolean, "Stop the in-loop filters at tile edges.";
     keyint, Setting, integer(1, U32_MAX, "frames"), "Set the key-frame interval.";
+    min_keyint, Setting, ValueShape::Optional(&integer(1, U32_MAX, "frames")),
+        "Set the fewest frames from a key frame to a key frame at a scene cut.",
+        "Requires scene_cut and a value up to keyint; refused with single picture. When absent, the encoder uses 16, or 1 with temporal layers and where the content class changes.";
+    scene_cut, Setting, ValueShape::Boolean, "Start a key frame at each scene cut.",
+        "When off, key frames start only every keyint frames and on request.";
+    content_class, Setting, ValueShape::Choice(CONTENT_CLASSES), "Select the preset row for screen or natural content.",
+        "Auto decides from the source at each closed-loop key frame and each scene cut that may start one.";
     resize_denominator, Setting, ValueShape::Optional(&integer(
         *Config::RESIZE_DENOMINATORS.start() as u64, *Config::RESIZE_DENOMINATORS.end() as u64, "",
     )), "Encode each axis at eight divided by this value.", "Lossless coding requires the original size.";
