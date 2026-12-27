@@ -98,6 +98,7 @@ impl GeneralIntraResidualPlan {
         leaf: LeafContext,
     ) -> core::result::Result<(), GeneralIntraResidualError> {
         let (plane, coeffs) = self.unit_coeffs(
+            samples.backend(),
             (index, quant, eob),
             LumaCoeffBlock::new(
                 plane_tx_type,
@@ -128,6 +129,7 @@ impl GeneralIntraResidualPlan {
     ) -> core::result::Result<(), GeneralIntraResidualError> {
         let block = |unit, tool| {
             self.unit_coeffs(
+                samples.backend(),
                 unit,
                 LumaCoeffBlock {
                     tool,
@@ -243,18 +245,12 @@ impl GeneralIntraResidualPlan {
 
     fn unit_coeffs(
         &self,
+        backend: splot_core::simd::SimdBackend,
         (index, quant, eob): (usize, &[i32], usize),
         mut coeffs: LumaCoeffBlock,
     ) -> core::result::Result<(ResidualPlanePlan, LumaCoeffBlock), GeneralIntraResidualError> {
         let plane = self.unit(index)?;
-        let coded = if eob == 0 {
-            0
-        } else {
-            quant
-                .iter()
-                .rposition(|&q| q != 0)
-                .map_or(0, |last| (last + 1).next_multiple_of(32).min(quant.len()))
-        };
+        let coded = crate::kernels::rdoq::coded_len(backend, quant, eob);
         coeffs.eob = eob as u16;
         coeffs.quant_start = 0;
         coeffs.quant_len = coded as u16;

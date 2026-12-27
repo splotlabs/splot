@@ -28,6 +28,26 @@ const TYPES: [TxType; 6] = [
 ];
 
 #[test]
+fn raster_prefix_preserves_partial_groups() {
+    let backend = crate::test_simd_backend();
+    for n in (0..=96).chain([127, 128, 255, 256, 512, 1024]) {
+        let mut levels = vec![0; n + 1];
+        for i in 0..=n {
+            levels[i] = if i % 2 == 0 { i32::MIN } else { i32::MAX };
+            let prefix = &levels[..n];
+            let end = if i < n { i + 1 } else { 0 };
+            assert_eq!(super::raster_end(backend, prefix), end);
+            assert_eq!(
+                super::coded_len(backend, prefix, 1),
+                end.next_multiple_of(32).min(n)
+            );
+            assert_eq!(super::coded_len(backend, prefix, 0), 0);
+            levels[i] = 0;
+        }
+    }
+}
+
+#[test]
 fn syntax_end_matches_the_reverse_scan() {
     use crate::encoder_syntax::{Ist, block_eob, coefficient_scan};
     let backend = crate::test_simd_backend();
@@ -46,17 +66,27 @@ fn syntax_end_matches_the_reverse_scan() {
             let scan = coefficient_scan(&tx).unwrap();
             let n = scan.len();
             let mut levels = vec![0; n + 1];
+            let check = |v: &[i32]| {
+                let expected = scan
+                    .iter()
+                    .rposition(|&p| v.get(usize::from(p)).is_some_and(|&q| q != 0))
+                    .map_or(0, |i| i + 1);
+                assert_eq!(block_eob(backend, &tx, v).unwrap(), expected);
+            };
             for i in 0..=n {
                 levels[i] = if i % 2 == 0 { i32::MIN } else { i32::MAX };
                 for prefix in [0, i, i + 1, n, n + 1] {
-                    let v = &levels[..prefix];
-                    let expected = scan
-                        .iter()
-                        .rposition(|&p| v.get(usize::from(p)).is_some_and(|&q| q != 0))
-                        .map_or(0, |i| i + 1);
-                    assert_eq!(block_eob(backend, &tx, v).unwrap(), expected);
+                    check(&levels[..prefix]);
                 }
                 levels[i] = 0;
+            }
+            if n <= 32 {
+                for i in (0..n).step_by(2) {
+                    levels[i] = 1;
+                }
+                for prefix in 0..=n {
+                    check(&levels[..prefix]);
+                }
             }
         }
     }

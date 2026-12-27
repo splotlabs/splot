@@ -144,8 +144,7 @@ fn short_rank<S: Simd>(simd: S, shape: usize, ty: TxType, levels: &[i32]) -> usi
     let load = {
         #[inline(always)]
         |k: usize| {
-            let (a, b) = i32x16::from_slice(simd, &levels[k..k + 16]).split();
-            let mask = a.saturating_narrow(b).simd_ne(0).to_vector();
+            let mask = nonzero(simd, &levels[k..k + 16]).to_vector();
             i16x16::from_slice(simd, &order[k..k + 16]) & mask
         }
     };
@@ -156,21 +155,80 @@ fn short_rank<S: Simd>(simd: S, shape: usize, ty: TxType, levels: &[i32]) -> usi
     result.reduce_max() as usize
 }
 
+/// The adjusted raster prefix including the last nonzero level.
+#[inline]
+pub(crate) fn raster_end(backend: SimdBackend, levels: &[i32]) -> usize {
+    if levels.last().is_some_and(|&q| q != 0) {
+        return levels.len();
+    }
+    crate::kernels::encode_simd!(Some(backend),simd=>last_level(simd,levels))
+}
+
+/// The reconstruction buffer keeps the last partial group in full.
+#[inline]
+pub(crate) fn coded_len(backend: SimdBackend, levels: &[i32], eob: usize) -> usize {
+    if eob == 0 {
+        return 0;
+    }
+    if levels.len() <= 32 && levels.first().is_some_and(|&q| q != 0) {
+        return levels.len();
+    }
+    raster_end(backend, levels)
+        .next_multiple_of(32)
+        .min(levels.len())
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "keep the mask in the calling SIMD scope"
+)]
+#[inline(always)]
+fn nonzero<S: Simd>(simd: S, group: &[i32]) -> fearless_simd::mask16x16<S> {
+    let (a, b) = i32x16::from_slice(simd, group).split();
+    a.saturating_narrow(b).simd_ne(0)
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn last_level<S: Simd>(simd: S, levels: &[i32]) -> usize {
+    let width = |mask: u32| (32 - mask.leading_zeros()) as usize;
+    let bits = {
+        #[inline(always)]
+        |group: &[i32; 16]| nonzero(simd, group).to_bitmask() as u32
+    };
+    let (groups, tail) = levels.as_chunks::<16>();
+    if !tail.is_empty() {
+        let mut pad = [0; 16];
+        crate::kernels::copy_short(&mut pad[..tail.len()], tail);
+        let mask = bits(&pad);
+        if mask != 0 {
+            return groups.len() * 16 + width(mask);
+        }
+    }
+    let (pairs, last) = groups.as_chunks::<2>();
+    if let Some(group) = last.first() {
+        let mask = bits(group);
+        if mask != 0 {
+            return pairs.len() * 32 + width(mask);
+        }
+    }
+    for (i, [a, b]) in pairs.iter().enumerate().rev() {
+        let mask = bits(a) | (bits(b) << 16);
+        if mask != 0 {
+            return i * 32 + width(mask);
+        }
+    }
+    0
+}
+
 #[expect(clippy::inline_always, reason = "retain SIMD target features")]
 #[inline(always)]
 fn last_rank<S: Simd>(simd: S, levels: &[i32], ranks: &[u16], mut left: Option<usize>) -> usize {
-    let mask = {
-        #[inline(always)]
-        |group| {
-            let (low, upper) = i32x16::load_array_ref(simd, group).split();
-            low.saturating_narrow(upper).simd_ne(0)
-        }
-    };
     let mut high = u16x16::splat(simd, 0);
     let (groups, tail) = levels.as_chunks::<16>();
     let rows = ranks.as_chunks::<16>().0;
     for (group, positions) in groups.iter().zip(rows) {
-        let keep = mask(group);
+        let keep = nonzero(simd, group);
         let candidates = keep.to_vector().cast_unsigned() & u16x16::load_array_ref(simd, positions);
         high = high.max(candidates);
         if let Some(count) = &mut left {
@@ -184,7 +242,7 @@ fn last_rank<S: Simd>(simd: S, levels: &[i32], ranks: &[u16], mut left: Option<u
         let mut last = [0; 16];
         last[..tail.len()].copy_from_slice(tail);
         let positions = u16x16::load_array_ref(simd, &rows[groups.len()]);
-        high = high.max(mask(&last).to_vector().cast_unsigned() & positions);
+        high = high.max(nonzero(simd, &last).to_vector().cast_unsigned() & positions);
     }
     high.reduce_max() as usize
 }
