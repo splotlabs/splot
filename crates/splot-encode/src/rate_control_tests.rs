@@ -1013,5 +1013,91 @@ fn vbr_codes_costly_grain_again() {
     assert_same_samples(&decode(&stream.units.concat()), &stream.expected, "grain");
 }
 
+/// A still screen page that starts scrolling at 6 lines a frame: VBR and CBR
+/// stay within 3 dB of CRF 28 at its rate, meet the rate within 10%, and CBR
+/// has no decoder buffer underflow.
+#[test]
+fn screen_still_and_scroll_vbr_and_cbr_match_crf() {
+    let mut base = Config::new(320, 240);
+    base.preset = Preset::new(8).unwrap();
+    base.keyint = core::num::NonZeroU32::new(240).unwrap();
+    let count = 96u64;
+    let page = |cfg: &Config, index: u64| {
+        let mut planes = frame(cfg, index, 0, 0)
+            .samples()
+            .map(|p| vec![128; p.len()]);
+        let shift = index.saturating_sub(48) as usize * 6;
+        for (at, luma) in planes[0].iter_mut().enumerate() {
+            let (x, y) = (at % 320, at / 320 + shift);
+            let row = y / 12;
+            let bg = if row % 2 == 0 { 236 } else { 226 };
+            let glyph = ((x / 7 * 37 + row * 101 + 1) as u32).wrapping_mul(2_654_435_761);
+            let dot = glyph >> (4 + (y % 12 / 2 * 3 + x % 7 / 2 * 2) % 24) & 3;
+            *luma = if y % 12 < 9 && x % 7 < 5 && dot != 0 {
+                match dot {
+                    1 => 24,
+                    2 => 72,
+                    _ => 136,
+                }
+            } else {
+                bg
+            };
+        }
+        SourceFrame::new(cfg, index, planes).unwrap()
+    };
+    let run = |mode| {
+        let mut cfg = base.clone();
+        cfg.rate_control = mode;
+        let mut enc = Encoder::new(cfg.clone()).unwrap();
+        let (mut units, mut bits, mut psnr_sum, mut n) = (Vec::new(), 0u64, 0.0f64, 0u64);
+        for i in 0..=count {
+            if i == count {
+                enc.flush().unwrap();
+            } else {
+                enc.send_frame(page(&cfg, i)).unwrap();
+            }
+            while let Some(pkt) = enc.receive_packet().unwrap() {
+                bits += pkt.data.len() as u64 * 8;
+                for s in &pkt.stats {
+                    psnr_sum += s.psnr_y.min(60.0);
+                    n += 1;
+                }
+                units.push(pkt.data);
+            }
+        }
+        let kbps = (bits as f64 * 30.0 / count as f64 / 1000.0).round() as u32;
+        (units, kbps, psnr_sum / n.max(1) as f64)
+    };
+    let (crf_units, crf_kbps, crf_psnr) = run(RateControlMode::Crf { crf: 28 });
+    let target = crf_kbps.max(1);
+    let buffer = (4000u32, 2000u32);
+    assert!(underflows(&crf_units, u64::from(target), (4000, 2000)).is_empty());
+    let (_, vbr_kbps, vbr_psnr) = run(RateControlMode::Vbr {
+        bitrate_kbps: target,
+    });
+    assert!(
+        vbr_psnr + 3.0 >= crf_psnr,
+        "VBR {vbr_psnr:.2} dB vs CRF {crf_psnr:.2} dB at {target} kbps (actual {vbr_kbps})"
+    );
+    assert!(
+        vbr_kbps.abs_diff(target) * 10 <= target,
+        "VBR rate {vbr_kbps} vs {target}"
+    );
+    let (cbr_units, cbr_kbps, cbr_psnr) = run(RateControlMode::Cbr {
+        bitrate_kbps: target,
+        buffer_ms: buffer.0,
+        initial_ms: buffer.1,
+    });
+    assert!(
+        cbr_psnr + 3.0 >= crf_psnr,
+        "CBR {cbr_psnr:.2} dB vs CRF {crf_psnr:.2} dB at {target} kbps (actual {cbr_kbps})"
+    );
+    assert!(
+        cbr_kbps.abs_diff(target) * 10 <= target,
+        "CBR rate {cbr_kbps} vs {target}"
+    );
+    assert!(underflows(&cbr_units, u64::from(target), (4000, 2000)).is_empty());
+}
+
 #[path = "rate_control_padding_tests.rs"]
 mod padding;
