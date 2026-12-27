@@ -156,12 +156,12 @@ fn short_rank<S: Simd>(simd: S, shape: usize, ty: TxType, levels: &[i32]) -> usi
 }
 
 /// The adjusted raster prefix including the last nonzero level.
-#[inline]
+#[inline(never)]
 pub(crate) fn raster_end(backend: SimdBackend, levels: &[i32]) -> usize {
     if levels.last().is_some_and(|&q| q != 0) {
         return levels.len();
     }
-    crate::kernels::encode_simd!(Some(backend),simd=>last_level(simd,levels))
+    crate::kernels::encode_simd!(Some(backend), simd => last_level(simd, levels))
 }
 
 /// The reconstruction buffer keeps the last partial group in full.
@@ -173,9 +173,28 @@ pub(crate) fn coded_len(backend: SimdBackend, levels: &[i32], eob: usize) -> usi
     if levels.len() <= 32 && levels.first().is_some_and(|&q| q != 0) {
         return levels.len();
     }
+    if levels.len().is_multiple_of(32) {
+        if levels.last().is_some_and(|&q| q != 0) {
+            return levels.len();
+        }
+        return crate::kernels::encode_simd!(Some(backend), simd => whole_groups(simd, levels));
+    }
     raster_end(backend, levels)
         .next_multiple_of(32)
         .min(levels.len())
+}
+
+#[expect(clippy::inline_always, reason = "retain SIMD target features")]
+#[inline(always)]
+fn whole_groups<S: Simd>(simd: S, levels: &[i32]) -> usize {
+    let groups = levels.as_chunks::<16>().0.as_chunks::<2>().0;
+    for (i, [a, b]) in groups.iter().enumerate().rev() {
+        let combined = i32x16::load_array_ref(simd, a) | i32x16::load_array_ref(simd, b);
+        if simd.any_true_mask32x16(combined.simd_ne(0)) {
+            return (i + 1) * 32;
+        }
+    }
+    0
 }
 
 #[expect(

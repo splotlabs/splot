@@ -45,6 +45,26 @@ fn raster_prefix_preserves_partial_groups() {
             levels[i] = 0;
         }
     }
+    let mut levels = [0; 160];
+    for i in [3, 19, 34, 47, 53, 62, 70, 97] {
+        levels[i] = if i % 2 == 0 { -7 } else { 5 };
+    }
+    for (n, end) in [
+        (16, 4usize),
+        (32, 20),
+        (52, 48),
+        (64, 63),
+        (96, 71),
+        (99, 98),
+        (160, 98),
+    ] {
+        let prefix = &levels[..n];
+        assert_eq!(super::raster_end(backend, prefix), end);
+        assert_eq!(
+            super::coded_len(backend, prefix, 8),
+            end.next_multiple_of(32).min(n)
+        );
+    }
 }
 
 #[test]
