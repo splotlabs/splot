@@ -79,6 +79,10 @@ impl<'a, T: ReconSample> LumaPair<'a, T> {
             bit_depth: current.bit_depth(),
         })
     }
+
+    fn sad(&self, src: &[T], other: (&[T], usize), dims: BlockDims) -> u64 {
+        u64::from(sad_with(Some(self.backend), (src, self.width), other, dims))
+    }
 }
 
 /// The kept `gm_params` of the frames `(current, reference)` of one sequence,
@@ -262,12 +266,7 @@ fn block_sad<T: ReconSample>(
             let reference = frames
                 .reference
                 .get(ry as usize * frames.width + rx as usize..)?;
-            return Some(u64::from(sad_with(
-                Some(frames.backend),
-                (src, frames.width),
-                (reference, frames.width),
-                dims,
-            )));
+            return Some(frames.sad(src, (reference, frames.width), dims));
         }
     }
     let view = PlaneSlice::from_contiguous(frames.reference, frames.width, frames.height).ok()?;
@@ -286,12 +285,7 @@ fn block_sad<T: ReconSample>(
         bit_depth: frames.bit_depth,
     };
     subpel_predict_block_strided_into_with(frames.backend, &view, &params, predicted, side).ok()?;
-    Some(u64::from(sad_with(
-        Some(frames.backend),
-        (src, frames.width),
-        (predicted, side),
-        dims,
-    )))
+    Some(frames.sad(src, (predicted, side), dims))
 }
 
 /// The luma SAD of the decoder's block warp with `params` over the cost grid;
@@ -319,12 +313,8 @@ fn warp_sad<T: ReconSample>(frames: &LumaPair<'_, T>, params: &[i32; 6]) -> Opti
         for x in (0..frames.width.saturating_sub(7)).step_by(COST_GRID) {
             warp.predict_clipped_into_with(frames.backend, &view, [x, y, 8, 8], &mut predicted, 8)
                 .ok()?;
-            sad += u64::from(sad_with(
-                Some(frames.backend),
-                (&frames.current[y * frames.width + x..], frames.width),
-                (&predicted, 8),
-                BlockDims::SQUARE_8,
-            ));
+            let src = &frames.current[y * frames.width + x..];
+            sad += frames.sad(src, (&predicted, 8), BlockDims::SQUARE_8);
         }
     }
     Some(sad)
