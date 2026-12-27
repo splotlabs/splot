@@ -86,7 +86,7 @@ ffmpeg -v error -i camera.mov -f yuv4mpegpipe - | splot encode - --crf 28 -o cam
 
 On a terminal, `encode` and `decode` show a live status line on standard error:
 time, progress, speed, time left and bitrate, and for `encode` the mean quantizer
-and PSNR. `--progress off` hides it. `--progress on` shows it always, also in a
+and XPSNR. `--progress off` hides it. `--progress on` shows it always, also in a
 log file or when `decode` writes the video to standard output.
 
 ## Decode. Every frame.

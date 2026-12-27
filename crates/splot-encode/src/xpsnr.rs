@@ -39,7 +39,8 @@ pub(crate) struct Activity {
 
 impl Activity {
     /// The activity of `frame` after `history`: the frame before it and the one
-    /// before that. A frame of another format counts as missing.
+    /// before that. A frame of another format counts as missing, and so does the
+    /// one before it.
     pub(crate) fn new(
         backend: Option<SimdBackend>,
         frame: &SourceFrame,
@@ -60,7 +61,9 @@ impl Activity {
         } else {
             by_depth!(frame.depth_views(), views => {
                 let luma = views[0].ok_or(Error::ReconSizeMismatch)?;
-                activity_sums(backend, luma, history.map(|past| past_luma(frame, past)), filter)
+                let [last, older] = history.map(|past| past_luma(frame, past));
+                let older = last.and(older);
+                activity_sums(backend, luma, [last, older], filter)
             })
         };
         Ok(Self { size, block, sums })

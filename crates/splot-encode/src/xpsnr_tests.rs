@@ -253,3 +253,25 @@ fn frames_of_other_formats_are_errors() {
         assert_eq!(quality.xpsnr[0], f64::INFINITY);
     }
 }
+
+/// A frame of another size ends the history, also when the first size returns.
+#[test]
+fn a_size_change_starts_a_new_history() {
+    let pair = |case: &Case, index| {
+        let config = case.config();
+        case.planes(index)
+            .map(|planes| SourceFrame::new(&config, 0, planes).unwrap())
+    };
+    let measure = |frames: &[(&Case, u32)]| {
+        let mut evaluator = Evaluator::new((60, 1));
+        let qualities = frames.iter().map(|&(case, index)| {
+            let [source, decoded] = pair(case, index);
+            evaluator.frame(source, &decoded).unwrap()
+        });
+        qualities.last()
+    };
+    let (first, small) = (&CASES[0], &CASES[6]);
+    let changed = measure(&[(first, 0), (small, 0), (first, 1)]);
+    assert_eq!(changed, measure(&[(first, 1)]));
+    assert_ne!(changed, measure(&[(first, 0), (first, 1)]));
+}
