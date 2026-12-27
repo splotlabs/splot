@@ -227,7 +227,7 @@ pub(crate) struct EncodeArgs {
     /// Start a new coded video sequence at input frame FRAME with dimensions WxH; repeat with strictly increasing frame indices > 0. Dimension changes require `--output-format annexb`.
     #[arg(long, value_name = "FRAME:WxH", value_parser = parse_sequence_change)]
     sequence_change: Vec<(u64, u32, u32)>,
-    /// Print `frame,pts,qp,bits,psnr_y,psnr_u,psnr_v` CSV lines to stdout.
+    /// Print `frame,pts,qp,bits,psnr_y,psnr_u,psnr_v,xpsnr_y,xpsnr_u,xpsnr_v` CSV lines to stdout.
     #[arg(long)]
     stats: bool,
     /// Live status line on standard error: `auto` shows it on a terminal unless `--stats` prints there too, `on` always (one line every 10 seconds in a file or pipe), `off` never.
@@ -287,7 +287,8 @@ macro_rules! build_req {
 /// Gives `meter` the numbers of each pass and packet.
 fn event_observer(meter: &Meter, args: &EncodeArgs) -> impl FnMut(EncodeEvent<'_>) {
     let (name, two_pass) = (args.input.display().to_string(), args.two_pass);
-    let (shared, mut coded, mut quantizers, mut noise) = (meter.shared(), 0.0, 0.0, 0.0);
+    let (shared, mut coded, mut quantizers) = (meter.shared(), 0.0, 0.0);
+    let (mut measured, mut noise) = (0.0, 0.0);
     move |event| match event {
         EncodeEvent::Pass {
             analysis,
@@ -322,12 +323,15 @@ fn event_observer(meter: &Meter, args: &EncodeArgs) -> impl FnMut(EncodeEvent<'_
             for frame in &packet.stats {
                 coded += 1.0;
                 quantizers += f64::from(frame.qp);
-                noise += 10f64.powf(-frame.psnr_y / 10.0);
+                if !frame.xpsnr_y.is_nan() {
+                    measured += 1.0;
+                    noise += 10f64.powf(-frame.xpsnr_y / 20.0);
+                }
             }
             let status = &mut shared.lock().status;
             status.frames += 1;
             status.bytes += packet.data.len() as u64;
-            status.quality = Some((quantizers / coded, -10.0 * (noise / coded).log10()));
+            status.quality = Some((quantizers / coded, -20.0 * (noise / measured).log10()));
         }
     }
 }

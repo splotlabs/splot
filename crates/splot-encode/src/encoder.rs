@@ -16,6 +16,7 @@ use crate::encoder_syntax::{FrameStart, SharedRecon, TileEnd};
 use crate::headers::encode_padding_obu_in_xlayer;
 use splot_core::headers::frame::FrameHeaderCore;
 use splot_core::types::ExtendedLayerId;
+use splot_recon::PlaneId;
 
 use crate::cancel::CancelToken;
 use crate::config::{Config, ContentClass, RateControlMode};
@@ -25,19 +26,19 @@ use crate::gop::{self, GopFrame, GopPlanner, GopStep, ShowExistingFlags};
 use crate::grain::GrainInput;
 use crate::intra_frame::IntraFrameCoder;
 use crate::lookahead::Lookahead;
-use crate::loop_filter::frame_sse;
 use crate::preset::{FrameKind, PresetContext, PresetParams, ResolutionClass};
 use crate::progress::Progress;
 use crate::rate_control::{
     Cbr, ConstantQp, Crf, DecoderBuffer, FramePlanInfo, FrameType, RateController, Vbr, coarser,
     max_qindex,
 };
-use crate::stats::{FrameStats, psnr};
+use crate::stats::FrameStats;
 use crate::tpl;
 use crate::trace::{
     Capture, CommittedFrame, DecisionTrace, DecisionTraceRequest, DecisionTraceStop, FrameAttempt,
     FrameOutcome, FrameSpec, FrameTrace,
 };
+use crate::xpsnr::{Activity, Quality};
 
 /// One AV2 temporal unit.
 #[derive(Debug, Clone, PartialEq)]
@@ -286,6 +287,8 @@ pub struct Encoder {
     /// Pre-denoise source frames matching `pending` when
     /// [`Config::denoise_noise_level`] is above 0; empty otherwise.
     pending_originals: VecDeque<SourceFrame>,
+    /// The last two frames sent, the latest one first.
+    recent: [Option<Arc<SourceFrame>>; 2],
     /// The last frame of the last coded mini-GOP, the past reference that the
     /// lookahead's motion search of the next window reads.
     last_coded: Option<Arc<SourceFrame>>,
@@ -472,6 +475,7 @@ impl Encoder {
             stats_sink: None,
             pending: VecDeque::new(),
             pending_originals: VecDeque::new(),
+            recent: [None, None],
             last_coded: None,
             last_coded_original: None,
             planner: row.planner,
@@ -632,7 +636,7 @@ impl Encoder {
             Some(coded) => frame.resized_with(backend, coded)?,
             None => frame,
         };
-        let (frame, original) =
+        let (mut frame, original) =
             if let Some(level) = core::num::NonZeroU8::new(self.config.denoise_noise_level) {
                 let denoised = crate::grain::denoise(backend, &frame, level, &self.cancel)?;
                 (denoised, Some(frame))
@@ -644,7 +648,17 @@ impl Encoder {
         {
             self.swap_rows();
         }
-        self.queue(Arc::new(frame), original)
+        let history = self.recent.each_ref().map(Option::as_deref);
+        frame.activity = Some(Activity::new(
+            backend,
+            &frame,
+            history,
+            self.config.frame_rate,
+        )?);
+        let frame = Arc::new(frame);
+        self.recent.rotate_right(1);
+        self.recent[0] = Some(Arc::clone(&frame));
+        self.queue(frame, original)
     }
 
     /// Whether the first of `frames` that shows its content shows the one of the
@@ -1769,20 +1783,21 @@ fn frame_stats(
     qp: u16,
     coded: &CodedFrame,
 ) -> Result<FrameStats> {
-    let bit_depth = source.bit_depth();
     let pair = source.depth_views().zip(coded.recon.as_ref());
-    let sse = by_depth!(pair.map_err(coding("frame error"))?, (source, recon) => {
-        frame_sse(backend, source, recon)?
+    let quality = by_depth!(pair.map_err(coding("frame error"))?, (planes, recon) => {
+        let recon = [PlaneId::Y, PlaneId::U, PlaneId::V].map(|id| Some(recon.plane(id)?.as_plane_ref()));
+        Quality::of_planes(backend, source.activity.as_ref(), source.bit_depth(), planes, recon)?
     });
-    let sizes = source.plane_sizes();
-    let samples = |p: usize| sizes.get(p).map_or(0, |size| size.width() * size.height());
-    let [psnr_y, psnr_u, psnr_v] = core::array::from_fn(|p| psnr(sse[p], samples(p), bit_depth));
+    let ([xpsnr_y, xpsnr_u, xpsnr_v], [psnr_y, psnr_u, psnr_v]) = (quality.xpsnr, quality.psnr);
     Ok(FrameStats {
         frame_index: plan.frame_index,
         display_index: plan.display_index,
         pts: source.pts(),
         qp,
         bits: coded.temporal_unit.len() as u64 * 8,
+        xpsnr_y,
+        xpsnr_u,
+        xpsnr_v,
         psnr_y,
         psnr_u,
         psnr_v,

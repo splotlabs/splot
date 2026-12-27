@@ -716,7 +716,11 @@ pub fn run(
     let mut writer = None;
     let mut stdout = io::stdout().lock();
     if req.stats {
-        writeln!(stdout, "frame,pts,qp,bits,psnr_y,psnr_u,psnr_v").map_err(|e| e.to_string())?;
+        writeln!(
+            stdout,
+            "frame,pts,qp,bits,psnr_y,psnr_u,psnr_v,xpsnr_y,xpsnr_u,xpsnr_v"
+        )
+        .map_err(|e| e.to_string())?;
     }
     let mut emit_packet = |packet: &Packet| -> Result<(), String> {
         let sink = if let Some(output) = &mut writer {
@@ -742,8 +746,17 @@ pub fn run(
             for s in &packet.stats {
                 writeln!(
                     stdout,
-                    "{},{},{},{},{:.4},{:.4},{:.4}",
-                    s.frame_index, s.pts, s.qp, s.bits, s.psnr_y, s.psnr_u, s.psnr_v
+                    "{},{},{},{},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4}",
+                    s.frame_index,
+                    s.pts,
+                    s.qp,
+                    s.bits,
+                    s.psnr_y,
+                    s.psnr_u,
+                    s.psnr_v,
+                    s.xpsnr_y,
+                    s.xpsnr_u,
+                    s.xpsnr_v
                 )
                 .map_err(|e| e.to_string())?;
             }
