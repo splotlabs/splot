@@ -133,12 +133,6 @@ pub enum Tune {
     Xpsnr,
     /// PSNR: each squared error has the same weight.
     Psnr,
-    /// SSIM: `ssim_aq` in place of `xpsnr_aq`, so superblocks move their lambda
-    /// and qindex with the variance of their 8x8 luma blocks.
-    Ssim,
-    /// Visual quality: `ssim_aq` and `psy_rd`, so trials also keep the AC
-    /// energy of the source.
-    Vq,
 }
 
 impl Tune {
@@ -148,8 +142,6 @@ impl Tune {
         match self {
             Self::Xpsnr => &[],
             Self::Psnr => &[("xpsnr_aq", "0")],
-            Self::Ssim => &[("ssim_aq", "30")],
-            Self::Vq => &[("ssim_aq", "30"), ("psy_rd", "50")],
         }
     }
 }
@@ -1202,8 +1194,7 @@ impl Config {
     /// `row` with [`Tune::overrides`] of [`Self::tune`], then
     /// [`Self::FAST_DECODE`] (when [`Self::fast_decode`]), then
     /// [`Self::preset_overrides`] applied, checked by
-    /// [`PresetParams::validate`]. A block has one perceptual weight: the last of
-    /// `ssim_aq` and `xpsnr_aq` that gets a value above 0 sets the other to 0.
+    /// [`PresetParams::validate`].
     #[cfg(test)]
     pub(crate) fn override_preset(&self, row: &PresetParams) -> Result<PresetParams> {
         self.apply_preset(row, false, |_, _| {})
@@ -1216,24 +1207,12 @@ impl Config {
         mut record: impl FnMut(&'static str, PresetOrigin),
     ) -> Result<PresetParams> {
         let mut row = *row;
-        let mut set = |row: &mut PresetParams, name: &str, value: &str, origin| {
-            let field = row.set_field(name, value)?;
-            record(field, origin);
-            if field == "ssim_aq" && row.ssim_aq > 0 {
-                row.xpsnr_aq = 0;
-                record("xpsnr_aq", origin);
-            } else if field == "xpsnr_aq" && row.xpsnr_aq > 0 {
-                row.ssim_aq = 0;
-                record("ssim_aq", origin);
-            }
-            Ok::<_, Error>(field)
-        };
         for (name, value) in self.tune.overrides() {
-            set(&mut row, name, value, PresetOrigin::Tune)?;
+            record(row.set_field(name, value)?, PresetOrigin::Tune);
         }
         if self.fast_decode {
             for (name, value) in Self::FAST_DECODE {
-                set(&mut row, name, value, PresetOrigin::FastDecode)?;
+                record(row.set_field(name, value)?, PresetOrigin::FastDecode);
             }
         }
         let mut explicit_intrabc_inter = false;
@@ -1242,7 +1221,8 @@ impl Config {
             if self.is_lossless() && PresetParams::lossless_refuses(name, value) {
                 return Err(Error::LosslessWith { what: name.clone() });
             }
-            let field = set(&mut row, name, value, PresetOrigin::Explicit)?;
+            let field = row.set_field(name, value)?;
+            record(field, PresetOrigin::Explicit);
             explicit_intrabc_inter |= field == "intrabc_inter";
             explicit_bitrate_mini_gop |= field == "bitrate_mini_gop_size";
         }

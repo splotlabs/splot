@@ -75,14 +75,6 @@ fn check_block<T: ReconSample>((w, h): (usize, usize), (sa, sb): (usize, usize),
         let satd = ScalarKernels.satd(a.0, sa, b.0, sb, dims);
         assert_eq!(super::satd_with(crate::simd_backend(), a, b, dims), satd);
     }
-    if w >= 16 && h >= 8 {
-        assert_eq!(
-            crate::kernels::encode_simd!(simd => super::moments8x8_pair(simd, a.0, sa)),
-            [0, 8].map(|x| {
-                crate::kernels::encode_simd!(simd => super::moments8x8(simd, &a.0[x..], sa))
-            })
-        );
-    }
 }
 
 fn check_sad_row<T: ReconSample>(

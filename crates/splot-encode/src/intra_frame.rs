@@ -712,15 +712,9 @@ impl IntraFrameCoder {
     }
 
     /// The `(qindex offset, lambda log2 Q8)` of each superblock of `plan`
-    fn superblock_quant(&self, plan: &GopFrame, src: &SourceFrame, qindex: u16) -> Vec<(i16, i16)> {
+    fn superblock_quant(&self, plan: &GopFrame, src: &SourceFrame) -> Vec<(i16, i16)> {
         let grid = self.superblock_grid(plan, src);
-        tpl::superblock_quant(
-            self.state.references.backend,
-            self.importance(plan, src),
-            (src, qindex),
-            grid,
-            &self.preset,
-        )
+        tpl::superblock_quant(self.importance(plan, src), grid, &self.preset)
     }
 
     /// The `(columns, rows, luma side)` of the superblocks of `plan` at `source`'s size.

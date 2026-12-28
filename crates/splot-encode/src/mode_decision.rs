@@ -267,11 +267,7 @@ impl<'a, 'b> TrialCoder<'a, 'b> {
         self.coded = walk.coded;
         let mut distortion = 0;
         for tx in blocks.iter().filter(|tx| planes.contains(&tx.plane)) {
-            let samples = &self.syntax.samples;
-            distortion += samples.block_sse(tx)?;
-            if self.preset.psy_rd > 0 && tx.plane == 0 {
-                distortion += samples.block_ac_loss(tx, self.preset.psy_rd)?;
-            }
+            distortion += self.syntax.samples.block_sse(tx)?;
         }
         Ok(RdCost {
             distortion,
