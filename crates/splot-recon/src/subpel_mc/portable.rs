@@ -321,6 +321,7 @@ fn scaled_with<S: Simd>(
             - origin
             + NUM_TAPS as i32;
         let first_column = origin - 3;
+        let inner_col = first_column.clamp(first_x, last_x) as usize;
         let left = (first_x - first_column).clamp(0, span);
         let right = (last_x + 1 - first_column).clamp(left, span);
         let (Ok(span), Ok(left), Ok(right)) = (
@@ -359,9 +360,6 @@ fn scaled_with<S: Simd>(
                 usize::try_from(col)
                     .ok()
                     .map_or(0, |col| ref_samples.sample_i16(row_base + col))
-            };
-            let Ok(inner_col) = usize::try_from(first_column + left as i32) else {
-                return;
             };
             line[..left].fill(edge(first_x));
             line[right..span].fill(edge(last_x));
