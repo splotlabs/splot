@@ -103,8 +103,8 @@ impl Activity {
             .blocks()
             .map(|([spatial, temporal], samples, filtered)| {
                 let activity = if filtered > 0 {
-                    let spatial = spatial as f64 / filtered as f64;
-                    (spatial + 2.0 * temporal as f64 / samples as f64).max(least)
+                    let spatial = spatial as f64 / f64::from(filtered);
+                    (spatial + 2.0 * temporal as f64 / f64::from(samples)).max(least)
                 } else {
                     1.0
                 };
@@ -117,7 +117,7 @@ impl Activity {
 
     /// The spatial and the temporal sum of each block, its samples, and those of
     /// them that the spatial filter reaches.
-    fn blocks(&self) -> impl Iterator<Item = ([u64; 2], u64, u64)> {
+    fn blocks(&self) -> impl Iterator<Item = ([u64; 2], u32, u32)> {
         let (width, height) = self.size;
         let coarse = width * height > MAX_FINE_SAMPLES;
         let reach = if coarse { 2 } else { 1 };
@@ -125,7 +125,7 @@ impl Activity {
             let length = self.block.min(end - start);
             let first = if start == 0 { reach } else { 0 };
             let last = if start + length == end { reach } else { 0 };
-            (length as u64, length.saturating_sub(first + last) as u64)
+            (length as u32, length.saturating_sub(first + last) as u32)
         };
         let columns = width.div_ceil(self.block.max(1));
         self.sums.iter().enumerate().map(move |(at, &sums)| {
@@ -175,8 +175,8 @@ impl Activity {
             let mut weights = self
                 .blocks()
                 .map(|([spatial, temporal], samples, filtered)| {
-                    let spatial = spatial * 256 / filtered.max(1);
-                    let temporal = temporal * 256 / samples.max(1) * 4;
+                    let spatial = spatial * 256 / u64::from(filtered.max(1));
+                    let temporal = temporal * 256 / u64::from(samples.max(1)) * 4;
                     ((1 << 32) / (spatial + temporal).max(least)) as u32
                 })
                 .collect::<Vec<_>>();
