@@ -1432,10 +1432,10 @@ fearless_simd::kernel!(
             Sink::Add { dst, stride } => (dst, stride, None),
             Sink::Residual(residual) => (&mut [][..], 0, Some(residual)),
         };
-        if w > 8
-            && let Some(value) = shape.flat_residual(coeffs, dequant, crate::BitDepth::Eight)
-        {
+        if let Some(value) = shape.flat_residual(coeffs, dequant, crate::BitDepth::Eight) {
             match residual {
+                None if w == 4 => add_flat::<4>(value, h, (dst, stride)),
+                None if w == 8 => add_flat::<8>(value, h, (dst, stride)),
                 None if w == 16 => add_flat::<16>(value, h, (dst, stride)),
                 None => add_flat::<32>(value, h, (dst, stride)),
                 Some(residual) => put_flat(t, value, residual),
