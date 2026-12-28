@@ -276,7 +276,7 @@ inter_fns! {
         let global = |r| is_global_mv_candidate(state.core, r, block.bw4, block.bh4);
         let (resolved, local_warp, global_mv) = match &syntax.motion {
             InterMotionSyntax::Single(s) => (resolve_single(block, syntax, s, state), false, [!s.tip_ref && s.mode == SINGLE_MODE_GLOBALMV && global(block.ref_frame0), false]),
-            InterMotionSyntax::Warp(w) => (warp_motion(block, syntax, w, state)?, true, [false; 2]),
+            InterMotionSyntax::Warp(w) => (warp_motion(block, syntax, w, || single_mv_stack(block, false, w.use_temporal_first, state, usize::from(w.ref_mv_idx)), state)?, true, [false; 2]),
             InterMotionSyntax::Compound(c) => (compound_motion(block, syntax, c, || compound_candidate(block, c, state), state)?, c.local_warp, if c.is_global() { [block.ref_frame0, c.ref_frame1].map(global) } else { [false; 2] }),
             InterMotionSyntax::Bru => (ResolvedInterBlock { mv: [MotionVector::ZERO; 2], warp_params: [None; 2], blend: syntax.blend }, false, [false; 2]),
         };
@@ -326,8 +326,8 @@ inter_fns! {
             _ => add_mv_clamped(if use_amvd { pred_mv } else { lowered_pred_mv(precision, pred_mv) }, single.mvd),
         }
     };
-    /// The § 7.12 motion and § 7.13.3 model of a warp block, before the warp bank update; the encoder facade calls it too.
-    pub fn warp_motion(block: &MvBlockContext, syntax: &InterBlockSyntax, warp: &WarpMotionSyntax, state: &MvResolutionState<'_>) -> Result<ResolvedInterBlock> => {
+    /// The § 7.12 motion and § 7.13.3 model of a warp block over the `stack` of its reference, before the warp bank update; the encoder facade calls it too.
+    pub fn warp_motion(block: &MvBlockContext, syntax: &InterBlockSyntax, warp: &WarpMotionSyntax, stack: impl FnOnce() -> MvStack, state: &MvResolutionState<'_>) -> Result<ResolvedInterBlock> => {
         let (mv, params) = match &warp.source {
             WarpModelSource::Candidate => {
                 let base_prec = if warp.mvd.is_some() { state.frame_precision } else { MV_PRECISION_EIGHTH_PEL };
@@ -339,8 +339,7 @@ inter_fns! {
                 (mv, params)
             }
             source => {
-                let global_mv = global_motion_mv(state.core, block.ref_frame0, block, state.frame_precision);
-                let stack = find_mv_stack_upto(state.grid, block, global_mv, state.bank(), (state.drl_reorder, warp.use_temporal_first), (state.temporal, state.order_hints), usize::from(warp.ref_mv_idx));
+                let stack = stack();
                 let mv = add_mv_clamped(lowered_pred_mv(syntax.precision, stack.candidate(usize::from(warp.ref_mv_idx))), warp.mvd.unwrap_or(MotionVector::ZERO));
                 (mv, warp_newmv_model(source, warp, block, &stack, mv, state)?)
             }
