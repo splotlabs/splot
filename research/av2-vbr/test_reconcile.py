@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 import unittest
 
-from reconcile import replay
+from reconcile import blend, replay
 
 EXAMPLE = """title frames=3 bits=3000 mass=2 floor=0 excess=0
 admit next=0 count=2 forecast=3 committed=0 active=0 available=3000 minimum=0 missing=0
@@ -16,6 +16,20 @@ settle committed=2984 packets=2984 active=0 remaining=0 overdraw=0
 
 
 class TestReplay(unittest.TestCase):
+    def test_blend(self):
+        for i in range(5):
+            mode = str(i)
+            self.assertEqual(blend([0, 0], mode), [1, 1])
+            self.assertEqual(blend([], mode), [])
+            weights = blend([1, 9], mode)
+            self.assertEqual(weights, blend([9, 1], mode)[::-1])
+            self.assertEqual(weights[0] * 10, sum(weights) * (5 - i))
+            wide = blend([0, 2**64 - 1, 1], mode)
+            self.assertLess(max(wide), 2**64)
+            self.assertEqual(min(wide) == 0, i == 4)
+        with self.assertRaises(ValueError):
+            blend([1], "5")
+
     def apply(self, log):
         meta = {
             "fps": "1",

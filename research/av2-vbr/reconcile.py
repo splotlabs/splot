@@ -21,17 +21,30 @@ def expect(log, **expected):
             raise ValueError(f"{k} expected {v} got {log.get(k)} in {log}")
 
 
+def blend(weights, mode):
+    if mode == "probe":
+        return weights
+    if mode not in ("uniform", "0", "1", "2", "3", "4"):
+        raise ValueError("unrecognized weights")
+    total = sum(weights)
+    if not total or mode in ("uniform", "0"):
+        return [1] * len(weights)
+    if mode == "4":
+        return weights
+    ratio = Fraction(int(mode), 4)
+    n = len(weights)
+    shares = (ratio * w / total + (1 - ratio) / n for w in weights)
+    mass = [int(x * 4 * n * total) for x in shares]
+    divisor = 1 << max(0, max(mass).bit_length() - 64)
+    return [max(1, x // divisor) for x in mass]
+
+
 def replay(metadata, first, last, log):
     fps = Fraction(metadata["fps"])
     rate, period = metadata["target_kbps"], metadata["keyint"]
     rules = metadata["experiment"]
     mean = min(CAP, max(1, rate * 1000 * fps.denominator // fps.numerator))
-    weights = [r["bits"] for r in first]
-    mode = rules.get("SPLOT_RND_WEIGHTS", "probe")
-    if mode == "uniform":
-        weights = [1] * len(weights)
-    elif mode != "probe":
-        raise ValueError("unrecognized weights")
+    weights = blend([r["bits"] for r in first], rules.get("SPLOT_RND_WEIGHTS", "probe"))
     if rules["SPLOT_RND_ALLOC"] == "floor":
         minimum = [
             40 if not w else max(40, mean if i % period == 0 else mean // 8)
