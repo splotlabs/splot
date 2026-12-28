@@ -1052,12 +1052,7 @@ fn inputs_fit(t: Avx2, coeffs: &[i32], dequant: Option<&FlatDequant>) -> bool {
     for chunk in chunks {
         peak = peak.max(i32x8::load_array_ref(t, chunk).abs().bitcast::<u32x8<_>>());
     }
-    let largest = peak.reduce_max();
-    let level = match dequant {
-        Some(dq) => (u64::from(largest) * u64::from(dq.dc.max(dq.ac)) + 4) >> (3 + dq.denom_shift),
-        None => u64::from(largest),
-    };
-    i16::try_from(level).is_ok()
+    FlatDequant::inputs_fit(peak.reduce_max(), dequant)
 }
 
 #[inline]
