@@ -69,7 +69,7 @@ You choose the trade-off:
 | Constant quality        | `--crf 20` (the default; 1–63, higher is smaller), `--max-bitrate 4000` (kbps) caps it |
 | A target bitrate        | `--bitrate 2000` (kbps), `--rc cbr` for streaming |
 | A fixed quantizer       | `--qp 80` (every frame)            |
-| More speed              | `--preset 10` (0 is best, 10 is fastest, 6 is the default) |
+| More speed              | `--preset 10` (0 is best, 10 is fastest, 5 is the default) |
 | Low latency             | `--low-delay` (one packet per frame) |
 | Natural film look       | `--film-grain`                     |
 | HDR and colour tags     | `--color-primaries 9 --transfer-characteristics 16 --matrix-coefficients 9` |

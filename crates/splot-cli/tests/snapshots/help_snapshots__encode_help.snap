@@ -33,7 +33,7 @@ Options:
       --two-pass
           Two-pass VBR: a first pass at half size and constant qindex reads the input once more and sets each frame's share of the budget. Needs a file input
       --preset <PRESET>
-          Speed preset: 0 is the slowest and best, 10 the fastest [default: 6]
+          Speed preset: 0 is the slowest and best, 10 the fastest [default: 5]
       --preset-set <FIELD=VALUE>
           Overrides one field of the preset, as FIELD=VALUE; repeat for more fields. It wins over the screen-content switch. Flags take 0, 1, false or true; a per-frame-kind field (`intra_modes`, `tcq`, `tf_frames`, `tf_strength`) takes one value or four comma-separated values for key, base, mid and leaf frames; `mvd_tools` takes three comma-separated flags. An unknown FIELD lists the valid names
       --low-delay

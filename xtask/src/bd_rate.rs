@@ -51,7 +51,13 @@ type Row = (
     [u32; 4],
     &'static [(Clip, usize)],
 );
-const ROWS: [Row; 7] = [
+const ROWS: [Row; 8] = [
+    (
+        "crf-p5",
+        "--preset 5 --crf",
+        CRF,
+        &[(SKY, 17), (PEOPLE, 33), (SHORE, 17)],
+    ),
     (
         "crf-p6",
         "--preset 6 --crf",
