@@ -15,9 +15,9 @@ fn intra_facts_and_segment_id_state() {
         (3, 0, 3), (2, 7, 5), (2, 1, 0), (1, 1, 2), (5, 1, 5), (1, 6, 7), (2, 6, 5), (3, 6, 4),
     ];
     for (r, c) in [(0, 4), (4, 0)] {
-        ok! { matches!(TileIntraFactsState::new_for_tile(0..r, 0..c, 16), Err(TileIntraFactsStateError::EmptyDimensions { .. })); }
+        ok! { matches!(TileIntraFactsState::new_for_tile(0..r, 0..c, 16, Vec::new()), Err(TileIntraFactsStateError::EmptyDimensions { .. })); }
     }
-    ok! { matches!(TileIntraFactsState::new_for_tile(0..4, 0..4, 0), Err(TileIntraFactsStateError::EmptySuperblockSize)); }
+    ok! { matches!(TileIntraFactsState::new_for_tile(0..4, 0..4, 0, Vec::new()), Err(TileIntraFactsStateError::EmptySuperblockSize)); }
 
     let mut seg = TileSegmentIdState::new_for_tile(16..20, 32..37, None).unwrap();
     seg.record_block(17, 34, 2, 2, 7);
@@ -33,7 +33,10 @@ fn intra_facts_and_segment_id_state() {
     }
 
     eqs! { seg.predictor_and_ctx(18, 35, true, true) => (7, 2); }
-    let mut st = TileIntraFactsState::new_for_tile(0..4, 0..4, WHOLE_TILE).unwrap();
+    let mut st = TileIntraFactsState::new_for_tile(0..4, 0..4, WHOLE_TILE, Vec::new()).unwrap();
+    let kept = vec![CollocatedLuma::IntraBc; 99];
+    let next = TileIntraFactsState::new_for_tile(0..4, 0..4, WHOLE_TILE, kept);
+    assert_eq!(next.unwrap(), st);
     let dc = IntraJointMode::DC;
     let mk = |d, fsc| {
         let facts = IntraFacts::luma(dc, IntraYMode::Dc, d, fsc, MrlSelection::Disabled);

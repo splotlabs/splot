@@ -8,13 +8,14 @@ use super::lr_syntax::read_loop_restoration_for_call;
 use super::state_publication::{DecodedLeafPublication, publish_intra_leaf_state};
 use super::{
     BLOCK_8X32, BLOCK_64X64, BLOCK_128X128, BlockSize, CALL_CFL_ALLOWED_IN_SDP, CALL_HAS_PARENT,
-    CALL_PARENT_64X64, ChildCallSink, ChromaRefGeometry, DecodeBlockFrontier, DecodeBlockPart,
-    DecodeLimitName, DecodeLimits, DecodeTileWorkUnit, GeneralIntraLeafMode, PartitionAllowedInput,
-    PartitionContextInput, PartitionDecisionMemo, PartitionTreeType as T, PartitionType as P,
-    ROOT_HAS_CHROMA, SquareSplitContextInput, SymbolDecoder, TileIntraFactsState, TileMiSizeState,
-    TilePartitionBounds, TilePartitionCall, TilePartitionFrameFacts,
-    TilePartitionTraversalError as E, call_in_frame, checked_mul, child_calls, child_calls_into,
-    derive_memo_facts, ensure_supported_traversal_frame, h_partition_midsize, partition_subsize,
+    CALL_PARENT_64X64, ChildCallSink, ChromaRefGeometry, CollocatedLuma, DecodeBlockFrontier,
+    DecodeBlockPart, DecodeLimitName, DecodeLimits, DecodeTileWorkUnit, GeneralIntraLeafMode,
+    PartitionAllowedInput, PartitionContextInput, PartitionDecisionMemo, PartitionTreeType as T,
+    PartitionType as P, ROOT_HAS_CHROMA, SquareSplitContextInput, SymbolDecoder,
+    TileIntraFactsState, TileMiSizeState, TilePartitionBounds, TilePartitionCall,
+    TilePartitionFrameFacts, TilePartitionTraversalError as E, call_in_frame, checked_mul,
+    child_calls, child_calls_into, derive_memo_facts, ensure_supported_traversal_frame,
+    h_partition_midsize, partition_subsize,
 };
 
 const INTER_SDP_MAX_BLOCK_SIZE: usize = 64;
@@ -59,6 +60,8 @@ pub_structs! {
         pub(crate) unit_filters: Vec<WienerNsLrUnitFilter>,
         /// Partition facts and the frame-level inputs that they hold for.
         pub(crate) partition_memo: Option<(PartitionAllowedInput, Box<PartitionDecisionMemo>)>,
+        pub(crate) mi_sizes: Option<TileMiSizeState>,
+        pub(crate) collocated: Vec<CollocatedLuma>,
     }
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub struct SdpPartitionState {
@@ -205,8 +208,10 @@ impl GeneralIntraPartitionTreeCursor {
         };
         pub(crate) fn into_storage(self) -> TileTraversalStorage {
             let TreeWalker { lr_activity, intra_facts, partition_memo, .. } = self.walker;
-            intra_facts.recycle();
-            TileTraversalStorage { active_source_blocks: lr_activity.active_source_blocks, unit_filters: lr_activity.unit_filters, partition_memo: Some(partition_memo) }
+            TileTraversalStorage {
+                active_source_blocks: lr_activity.active_source_blocks, unit_filters: lr_activity.unit_filters, partition_memo: Some(partition_memo),
+                mi_sizes: Some(self.mi_size_state), collocated: intra_facts.into_cells(),
+            }
         }
     }
 
@@ -233,9 +238,13 @@ impl GeneralIntraPartitionTreeCursor {
         let tile_cols =
             wu.mi_col_range().start as usize..(wu.mi_col_range().end as usize).min(frame.mi_cols);
         let sb_size4 = frame.sb_size.num_4x4_wide().max(1);
-        let mi_size_state =
-            TileMiSizeState::new_for_tile(tile_rows.clone(), tile_cols.clone(), frame.sb_size)?;
-        let intra_facts = frame.intra_facts(tile_rows, tile_cols)?;
+        let mi_size_state = TileMiSizeState::new_for_tile(
+            tile_rows.clone(),
+            tile_cols.clone(),
+            frame.sb_size,
+            storage.mi_sizes,
+        )?;
+        let intra_facts = frame.intra_facts(tile_rows, tile_cols, storage.collocated)?;
         let step_max = limits
             .threshold(DecodeLimitName::MaxTilePartitionSteps)
             .max_value()
@@ -978,7 +987,7 @@ mod row_cursor_tests {
         };
         ok! { res.is_err() && (calls, pubd) == (2, vec![1]); }
 
-        let ifs = TileIntraFactsState::new_for_tile(0..16, 0..16, WHOLE_TILE).unwrap();
+        let ifs = TileIntraFactsState::new_for_tile(0..16, 0..16, WHOLE_TILE, Vec::new()).unwrap();
         let b64 = BlockSize::new(BLOCK_64X64).unwrap();
         let bad =
             TilePartitionCall::root(7, 11, b64, ROOT_HAS_CHROMA).with_tree_type(T::ChromaPart);
