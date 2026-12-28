@@ -40,7 +40,8 @@ const CLIPS: [Clip; 5] = [SKY, PEOPLE, SHORE, DRIVE, SCREEN];
 const SOURCE_FRAMES: usize = 65;
 const SCROLL: Clip = ("Scroll", "scroll.y4m", "");
 const SCROLL_FRAMES: usize = 96;
-const SCROLL_KBPS: [u32; 4] = [48, 96, 192, 384];
+/// The quality of this clip jumps by 6 to 9 dB between 155 and 192 kb/s. No target lies there.
+const SCROLL_KBPS: [u32; 4] = [48, 96, 224, 384];
 type Clips = &'static [(Clip, usize)];
 const P5_P6_CLIPS: Clips = &[(SKY, 17), (PEOPLE, 33), (SHORE, 17)];
 const P6_CBR: Clips = &[(DRIVE, 17), (PEOPLE, 33)];
@@ -718,45 +719,42 @@ fn bd_rate(anchor: &[(f64, f64)], test: &[(f64, f64)]) -> Option<(f64, f64, f64)
     if hi <= lo || hi - lo < 0.5 * (hi_a.max(hi_t) - lo_a.min(lo_t)) {
         return None;
     }
-    let center = lo.midpoint(hi);
-    let mean = |pts: &[(f64, f64)], min: f64, max: f64| -> Option<f64> {
-        let scale = (center - min).max(max - center);
-        let [constant, _, quadratic, _] = cubic_fit(pts, center, scale)?;
-        let radius = (hi - lo) / (2.0 * scale);
-        Some(constant + quadratic * radius.powi(2) / 3.0)
+    let mean = |points: &[(f64, f64)]| {
+        let mut knots: Vec<_> = points.iter().map(|&(r, q)| (q, r.ln())).collect();
+        knots.sort_by(|a, b| a.0.total_cmp(&b.0));
+        pchip_mean(&knots, lo, hi)
     };
-    let rate = (mean(test, lo_t, hi_t)? - mean(anchor, lo_a, hi_a)?).exp_m1() * 100.0;
+    let rate = (mean(test) - mean(anchor)).exp_m1() * 100.0;
     rate.is_finite().then_some((rate, lo, hi))
 }
 
-fn cubic_fit(points: &[(f64, f64)], center: f64, scale: f64) -> Option<[f64; 4]> {
-    let mut m = [[0.0f64; 5]; 4];
-    for &(rate, quality) in points {
-        let p = (quality - center) / scale;
-        let y = rate.ln();
-        for (i, row) in m.iter_mut().enumerate() {
-            for (j, cell) in row.iter_mut().take(4).enumerate() {
-                *cell += p.powi((i + j) as i32);
-            }
-            row[4] += y * p.powi(i as i32);
+/// Mean between `lo` and `hi` of the piecewise cubic Hermite curve through `knots`, which rise
+/// in both coordinates. The slopes of Fritsch and Butland keep the curve monotone, and
+/// Simpson's rule is exact for each piece.
+fn pchip_mean(knots: &[(f64, f64)], lo: f64, hi: f64) -> f64 {
+    let step = |&[(x, y), (z, w)]: &[(f64, f64); 2]| (z - x, (w - y) / (z - x));
+    let steps: Vec<_> = knots.array_windows().map(step).collect();
+    let end = |(h, m), (i, n)| f64::max(((2.0 * h + i) * m - h * n) / (h + i), 0.0);
+    let inner = |&[(h, m), (i, n)]: &[(f64, f64); 2]| {
+        3.0 * (h + i) / ((h + 2.0 * i) / m + (2.0 * h + i) / n)
+    };
+    let last = steps.len() - 1;
+    let mut slopes = vec![end(steps[0], steps[1])];
+    slopes.extend(steps.array_windows().map(inner));
+    slopes.push(end(steps[last], steps[last - 1]));
+    let mut area = 0.0;
+    for (&[(x, y), (z, w)], &[s, e]) in knots.array_windows().zip(slopes.array_windows()) {
+        let (from, to) = (x.max(lo), z.min(hi));
+        let at = |q: f64| {
+            let (t, u) = ((q - x) / (z - x), (z - q) / (z - x));
+            u * u * (y * (1.0 + 2.0 * t) + s * (q - x))
+                + t * t * (w * (1.0 + 2.0 * u) - e * (z - q))
+        };
+        if from < to {
+            area += (to - from) / 6.0 * (at(from) + 4.0 * at(from.midpoint(to)) + at(to));
         }
     }
-    for col in 0..4 {
-        let pivot = (col..4).max_by(|&a, &b| m[a][col].abs().total_cmp(&m[b][col].abs()))?;
-        m.swap(col, pivot);
-        if m[col][col].abs() < 1e-12 {
-            return None;
-        }
-        for row in 0..4 {
-            if row != col {
-                let (factor, pivot_row) = (m[row][col] / m[col][col], m[col]);
-                for (cell, &p) in m[row].iter_mut().zip(&pivot_row) {
-                    *cell -= factor * p;
-                }
-            }
-        }
-    }
-    Some([0, 1, 2, 3].map(|i| m[i][4] / m[i][i]))
+    area / (hi - lo)
 }
 
 #[cfg(test)]
@@ -986,11 +984,11 @@ mod tests {
         assert!(bd_rate(&close, &repeated).is_none());
         let exact = [close[0], close[1], close[2], (205.0, f64::INFINITY)];
         assert!(bd_rate(&close, &exact).is_none());
-        let anchor = [0.0, 1.0, 2.0, 3.0].map(|x: f64| (x.exp(), x));
-        let test = [1.0, 2.0, 3.0, 4.0].map(|x: f64| ((x + 0.03 * (x - 2.0).powi(2)).exp(), x));
+        let anchor = [(49.0, 18.0), (98.0, 22.6), (193.0, 39.7), (384.0, 48.6)];
+        let test = [(49.0, 16.0), (98.0, 23.0), (193.0, 40.0), (384.0, 48.6)];
         let (delta, lo, hi) = bd_rate(&anchor, &test).unwrap();
-        assert_eq!((lo, hi), (1.0, 3.0));
-        assert!((delta - 0.01_f64.exp_m1() * 100.0).abs() < 1e-6);
+        assert_eq!((lo, hi), (18.0, 48.6));
+        assert!((delta + 0.803_603_005).abs() < 1e-6, "not PCHIP: {delta}%");
         let anchor = [(100.0, 30.0), (200.0, 33.0), (400.0, 36.0), (800.0, 39.0)];
         let (rate, _, _) = bd_rate(&anchor, &anchor.map(|(r, p)| (r * 0.9, p))).unwrap();
         assert!(
