@@ -363,22 +363,9 @@ pub(super) fn predict_window<T: ReconSample, P: ReconSample>(
 mod avx2 {
     use core::arch::x86_64::*;
 
-    use fearless_simd::{SimdBase as _, SimdFrom as _, u8x16, u16x8, u16x16};
+    use fearless_simd::{SimdBase as _, SimdFrom as _, u16x8, u16x16};
 
-    use super::{Plan, lanes_at};
-
-    #[inline]
-    fn word_shuf(tap: i8, [a, lo, hi]: [i8; 3]) -> [u8; 16] {
-        let mut out = [0u8; 16];
-        let mut lane = 0;
-        while lane < 8 {
-            let idx = ((lane as i8) + tap + a).clamp(lo, hi) as u8;
-            out[2 * lane] = 2 * idx;
-            out[2 * lane + 1] = 2 * idx + 1;
-            lane += 1;
-        }
-        out
-    }
+    use super::{Plan, generic::word_indices, lanes_at};
 
     fearless_simd::kernel!(
         #[inline(never)]
@@ -395,14 +382,11 @@ mod avx2 {
             let rw = _mm256_set1_epi16(h_phase as i16);
             let vw = _mm256_set1_epi16((v_phase << 11) as i16);
             let c8 = _mm256_set1_epi16(8);
-            let shuf01_l = _mm256_set_m128i(
-                u8x16::load_array(tok, word_shuf(0, plan.taps[1][0])).into(),
-                u8x16::load_array(tok, word_shuf(0, plan.taps[0][0])).into(),
-            );
-            let shuf01_r = _mm256_set_m128i(
-                u8x16::load_array(tok, word_shuf(1, plan.taps[1][1])).into(),
-                u8x16::load_array(tok, word_shuf(1, plan.taps[0][1])).into(),
-            );
+            let mask = |group: usize, tap: usize| -> __m128i {
+                word_indices(tok, tap as i8, plan.taps[group][tap]).into()
+            };
+            let shuf01_l = _mm256_set_m128i(mask(1, 0), mask(0, 0));
+            let shuf01_r = _mm256_set_m128i(mask(1, 1), mask(0, 1));
             let load8 = |at: u32| -> __m128i {
                 lanes_at::<u16, 8>(source, at).map_or(_mm_setzero_si128(), |c| {
                     u16x8::load_array_ref(tok, c).into()
@@ -449,8 +433,7 @@ mod avx2 {
             let rw128 = _mm256_castsi256_si128(rw);
             let vw128 = _mm256_castsi256_si128(vw);
             let c8_128 = _mm256_castsi256_si128(c8);
-            let shuf2_l: __m128i = u8x16::load_array(tok, word_shuf(0, plan.taps[2][0])).into();
-            let shuf2_r: __m128i = u8x16::load_array(tok, word_shuf(1, plan.taps[2][1])).into();
+            let (shuf2_l, shuf2_r) = (mask(2, 0), mask(2, 1));
             let horiz8 = |row: u32| -> __m128i {
                 let l = _mm_shuffle_epi8(load8(plan.at(row, 2, 0)), shuf2_l);
                 let r = _mm_shuffle_epi8(load8(plan.at(row, 2, 1)), shuf2_r);
@@ -496,6 +479,14 @@ pub(super) mod generic {
 
     const WORD_TAPS: [i8; 16] = [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7];
 
+    #[inline]
+    pub(super) fn word_indices<S: Simd>(simd: S, tap: i8, [a, lo, hi]: [i8; 3]) -> u8x16<S> {
+        let pairs = lanes(simd, WORD_TAPS, [a + tap, lo, hi]).bitcast::<u8x16<S>>();
+        let odd = u8x16::load_array(simd, [0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1]);
+        pairs + pairs + odd
+    }
+
+    #[inline]
     fn lanes<S: Simd>(simd: S, pattern: [i8; 16], [a, lo, hi]: [i8; 3]) -> i8x16<S> {
         (i8x16::load_array(simd, pattern) + a)
             .max(i8x16::splat(simd, lo))
@@ -573,16 +564,7 @@ pub(super) mod generic {
             return;
         };
         let indices: [[u8x16<S>; 2]; 3] = core::array::from_fn(|group| {
-            core::array::from_fn(|tap| {
-                let pairs = lanes(
-                    simd,
-                    WORD_TAPS.map(|j| j + tap as i8),
-                    plan.taps[group][tap],
-                )
-                .bitcast::<u8x16<S>>();
-                let odd = u8x16::load_array(simd, core::array::from_fn(|lane| (lane % 2) as u8));
-                (pairs + pairs) + odd
-            })
+            core::array::from_fn(|tap| word_indices(simd, tap as i8, plan.taps[group][tap]))
         });
         let load = |at: u32| {
             super::lanes_at::<_, 8>(source, at)
