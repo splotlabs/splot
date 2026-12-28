@@ -6,6 +6,66 @@ use crate::{Config, Error, Result};
 
 pub(crate) struct Fixed(pub u16);
 
+pub(crate) struct ReusedCosts {
+    prior: Option<Box<super::Vbr>>,
+    q: u16,
+    report: bool,
+}
+
+impl ReusedCosts {
+    pub(crate) fn new(config: &Config) -> Result<Option<Self>> {
+        let mode = std::env::var("SPLOT_RND_ANALYSIS");
+        let bad = Error::Unsupported {
+            what: "lookahead test requires untraced aligned VBR with no opening model",
+        };
+        let price = match mode.as_deref() {
+            Ok("encode") | Err(_) => return Ok(None),
+            Ok("prior") => true,
+            Ok("lookahead") => false,
+            _ => return Err(bad),
+        };
+        let RateControlMode::Vbr { bitrate_kbps } = config.rate_control else {
+            return Err(bad);
+        };
+        if std::env::var("SPLOT_RND_PLAN").as_deref() != Ok("aligned")
+            || std::env::var_os("SPLOT_OBSERVE").is_some()
+            || std::env::var_os("SPLOT_RND_OPEN").is_some()
+        {
+            return Err(bad);
+        }
+        Ok(Some(Self {
+            q: qp(config)?,
+            prior: if price {
+                Some(Box::new(super::Vbr::new(bitrate_kbps, config.frame_rate)?))
+            } else {
+                None
+            },
+            report: std::env::var_os("SPLOT_RND_COST_LOG").is_some(),
+        }))
+    }
+
+    pub(crate) fn weight(&self, info: &super::FramePlanInfo) -> u64 {
+        let weight = self
+            .prior
+            .as_ref()
+            .map_or(info.complexity, |vbr| vbr.predict(info, self.q))
+            .clamp(1, u64::MAX - 1);
+        if self.report {
+            eprintln!(
+                "cost display={} index={} kind={:?} layer={} screen={} complexity={} minimum={} weight={weight}",
+                info.display_index,
+                info.frame_index,
+                info.frame_type,
+                info.layer,
+                info.is_screen,
+                info.complexity,
+                info.min_complexity
+            );
+        }
+        weight
+    }
+}
+
 impl super::RateController for Fixed {
     fn frame_qp(&mut self, _: &super::FramePlanInfo) -> u16 {
         self.0

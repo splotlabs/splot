@@ -890,6 +890,69 @@ impl Encoder {
         self.next_packet().map_err(|error| self.fail(error))
     }
 
+    pub(crate) fn estimate_groups(
+        &mut self,
+        costs: &crate::rate_control::probe::ReusedCosts,
+        weights: &mut [u64],
+    ) -> Result<()> {
+        let ended = self.state == State::Flushed;
+        let missing = || Error::Unsupported {
+            what: "invalid lookahead coverage",
+        };
+        loop {
+            self.cancel.check()?;
+            if self.row.overlap || self.coding.is_some() {
+                return Err(missing());
+            }
+            let queued = self.pending.len();
+            if !ended && queued < self.row.lookahead_frames {
+                return Ok(());
+            }
+            self.planner.set_window(self.row.lookahead_frames);
+            let key = self.planner.next_display() == self.planner.next_key();
+            let scene = self.config.scene_cut
+                && self.config.min_keyint.is_none()
+                && self.planner.starts_scene();
+            if (key || scene) && self.needs_other_row() {
+                self.change_row()?;
+                continue;
+            }
+            let Some(len) = self.planner.next_len(queued, ended) else {
+                if ended && queued != 0 {
+                    return Err(missing());
+                }
+                return Ok(());
+            };
+            self.start_mini_gop(len)?;
+            let mut run = self.coding.take().ok_or_else(missing)?;
+            for step in &run.steps {
+                let (display, weight) = match step {
+                    GopStep::Code(frame) => {
+                        let info = plan_info(&self.window, frame).ok_or_else(missing)?;
+                        (frame.display_index, costs.weight(&info))
+                    }
+                    GopStep::ShowExisting {
+                        display_index,
+                        order_hint: Some(_),
+                        ..
+                    } => (*display_index, 0),
+                    GopStep::ShowExisting { .. } => continue,
+                };
+                let entry = weights.get_mut(display as usize).ok_or_else(missing)?;
+                if *entry != u64::MAX {
+                    return Err(missing());
+                }
+                *entry = weight;
+            }
+            self.pending_outputs.clear();
+            run.position = run.steps.len();
+            if self.next_wave_of(run).is_some() {
+                return Err(missing());
+            }
+            self.progress.set_frames(self.planner.next_display());
+        }
+    }
+
     fn next_packet(&mut self) -> Result<Option<Packet>> {
         while self.ready.is_empty() {
             let ended = self.state == State::Flushed;

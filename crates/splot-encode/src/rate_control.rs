@@ -1330,6 +1330,7 @@ impl DecoderBuffer {
 pub struct FirstPass {
     pub(crate) encoder: crate::Encoder,
     bits: Vec<u64>,
+    costs: Option<probe::ReusedCosts>,
 }
 
 impl FirstPass {
@@ -1341,6 +1342,7 @@ impl FirstPass {
         Ok(Self {
             encoder: crate::Encoder::analysis(config)?,
             bits: Vec::new(),
+            costs: probe::ReusedCosts::new(config)?,
         })
     }
 
@@ -1358,7 +1360,8 @@ impl FirstPass {
     /// A coding error while draining accepted frames stops the pass.
     pub fn send_frame(&mut self, frame: crate::SourceFrame) -> Result<()> {
         self.encoder.send_frame(frame)?;
-        self.bits.push(0);
+        self.bits
+            .push(if self.costs.is_some() { u64::MAX } else { 0 });
         self.drain()
     }
 
@@ -1374,6 +1377,11 @@ impl FirstPass {
     ) -> Result<(Vec<u64>, Option<Box<crate::observation::Observations>>)> {
         self.encoder.flush()?;
         self.drain()?;
+        if self.costs.is_some() && self.bits.contains(&u64::MAX) {
+            return Err(Error::Unsupported {
+                what: "missing lookahead weight",
+            });
+        }
         let rows = self.encoder.observed()?;
         if let Some(rows) = &rows {
             rows.check_bits(&self.bits)?;
@@ -1382,6 +1390,12 @@ impl FirstPass {
     }
 
     fn drain(&mut self) -> Result<()> {
+        if let Some(model) = &self.costs {
+            return self
+                .encoder
+                .estimate_groups(model, &mut self.bits)
+                .map_err(|error| self.encoder.fail(error));
+        }
         while let Some(packet) = self.encoder.receive_packet()? {
             for stats in packet.stats {
                 let Some(bits) = usize::try_from(stats.display_index)
