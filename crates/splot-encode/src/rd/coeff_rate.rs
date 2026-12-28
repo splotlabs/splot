@@ -211,6 +211,37 @@ pub(crate) struct RowCaches {
     base: [RowCosts<BASE_SYMBOLS>; 1 << u8::BITS],
     /// By [`br_index`].
     br: [RowCosts<BR_SYMBOLS>; BR_ROWS],
+    /// The `coeff_base` rows of the trellis in context order, by band and `2 * symbol + quantizer`.
+    base_bands: [BandCosts<{ 2 * BASE_SYMBOLS }>; BASE_BANDS.len()],
+    /// The `coeff_br` rows of the trellis, by symbol; the last entry is the cost of no symbol.
+    br_bands: [BandCosts<{ BR_SYMBOLS + 1 }>; BR_BANDS],
+}
+
+/// The costs of the rows of consecutive contexts, one vector over the contexts for each symbol.
+/// The last lane is not a context: its high byte is always zero.
+#[derive(Clone, Copy, Debug)]
+#[repr(C, align(16))]
+pub(crate) struct BandCosts<const N: usize>(pub(crate) [[u16; BAND_LANES]; N]);
+
+/// The lanes of a [`BandCosts`] vector.
+const BAND_LANES: usize = 8;
+/// The cost of the first symbols of a row without a price; no symbol costs that much.
+pub(crate) const UNPRICED: u16 = u16::MAX;
+
+impl<const N: usize> BandCosts<N> {
+    /// Drops the prices, which the first `rows` vectors tell.
+    fn clear(&mut self, rows: usize) {
+        let mut unpriced = [UNPRICED; BAND_LANES];
+        unpriced[BAND_LANES - 1] = 0;
+        self.0[..rows].fill(unpriced);
+    }
+
+    /// Sets the costs in context `lane`, those of symbol `s` in the vector `first + stride * s`.
+    fn set(&mut self, lane: usize, costs: &[u32], (first, stride): (usize, usize)) {
+        for (row, &cost) in self.0[first..].iter_mut().step_by(stride).zip(costs) {
+            row[lane] = cost.min(u32::from(UNPRICED) - 1) as u16;
+        }
+    }
 }
 
 /// The symbol costs of one row, valid in one generation.
@@ -236,6 +267,8 @@ impl Default for RowCaches {
             dc_signs: None,
             base: [RowCosts::UNPRICED; 1 << u8::BITS],
             br: [RowCosts::UNPRICED; BR_ROWS],
+            base_bands: [BandCosts([[0; BAND_LANES]; 2 * BASE_SYMBOLS]); BASE_BANDS.len()],
+            br_bands: [BandCosts([[0; BAND_LANES]; BR_SYMBOLS + 1]); BR_BANDS],
         }
     }
 }
@@ -248,7 +281,7 @@ impl RowCaches {
 }
 
 /// The contexts of the low-frequency `coeff_base` rows, the first of a plane type.
-pub(crate) const LF_CONTEXTS: usize = 33;
+const LF_CONTEXTS: usize = 33;
 /// The `coeff_base` contexts of both regions, which the hidden-parity ones follow.
 const VISIBLE_CONTEXTS: usize = LF_CONTEXTS + 20;
 /// The first `coeff_base_eob` row in [`RowCaches::base`].
@@ -257,6 +290,13 @@ const EOB_ROWS: usize = 2 * (VISIBLE_CONTEXTS + 5);
 const BR_LF_CONTEXTS: usize = 14;
 /// The `coeff_br` rows, rounded up to a power of two.
 const BR_ROWS: usize = 32;
+/// The first context of the `coeff_base` bands of luma after the first diagonal, as in
+/// [`CdfCoeffRates::luma_base`].
+const BASE_BANDS: [usize; 5] = [9, 16, LF_CONTEXTS, LF_CONTEXTS + 5, LF_CONTEXTS + 10];
+/// The contexts of a `coeff_br` band.
+const BR_BAND: usize = 7;
+/// The `coeff_br` bands of luma: low-frequency DC, low-frequency AC and high-frequency.
+const BR_BANDS: usize = 3;
 
 /// The place of a `coeff_base` row in [`RowCaches::base`]: twice its context,
 /// high-frequency contexts after low-frequency ones, plus its TCQ quantizer.
@@ -288,6 +328,8 @@ impl<'a> CdfCoeffRates<'a> {
             rows.eob = None;
             rows.dc_signs = None;
             rows.block = block;
+            rows.base_bands.iter_mut().for_each(|band| band.clear(2));
+            rows.br_bands.iter_mut().for_each(|band| band.clear(1));
         }
         let was_recording = syntax.set_cdf_journal_recording(false);
         Self {
@@ -357,6 +399,50 @@ impl<'a> CdfCoeffRates<'a> {
             None => CoeffBaseSelection::Lf { ctx },
         };
         self.price_base(index, selection, quantizer);
+    }
+
+    /// The costs of the `coeff_base` symbols in band `band` of [`BASE_BANDS`]. A row that is
+    /// [`UNPRICED`] needs [`Self::price_base_band`] first.
+    #[inline]
+    pub(crate) fn base_band(&self, band: usize) -> &BandCosts<{ 2 * BASE_SYMBOLS }> {
+        &self.rows.base_bands[band]
+    }
+
+    /// Prices the rows `used` of band `band`, by twice the context in the band plus the quantizer.
+    #[cold]
+    pub(crate) fn price_base_band(&mut self, band: usize, used: [u8; TCQ_STATES]) {
+        for row in used {
+            let (lane, quantizer) = (usize::from(row / 2), usize::from(row % 2));
+            if self.rows.base_bands[band].0[quantizer][lane] == UNPRICED {
+                let index = 2 * (BASE_BANDS[band] + lane) + quantizer;
+                let costs = self.luma_base([index as u8; TCQ_STATES])[index].costs;
+                self.rows.base_bands[band].set(lane, &costs, (quantizer, 2));
+            }
+        }
+    }
+
+    /// The costs of the `coeff_br` symbols in band `band`: the rows from `band * 7` on in
+    /// [`br_index`] order. A row that is [`UNPRICED`] needs [`Self::price_br_band`] first.
+    #[inline]
+    pub(crate) fn br_band(&self, band: usize) -> &BandCosts<{ BR_SYMBOLS + 1 }> {
+        &self.rows.br_bands[band]
+    }
+
+    /// Prices the rows of the contexts `used` of band `band`.
+    #[cold]
+    pub(crate) fn price_br_band(&mut self, band: usize, used: [u8; TCQ_STATES]) {
+        for lane in used.map(usize::from) {
+            if self.rows.br_bands[band].0[0][lane] != UNPRICED {
+                continue;
+            }
+            let index = band * BR_BAND + lane;
+            let (is_lf, ctx) = match index.checked_sub(BR_LF_CONTEXTS) {
+                Some(ctx) => (false, ctx),
+                None => (true, index),
+            };
+            let costs = *self.br_in(is_lf, ctx);
+            self.rows.br_bands[band].set(lane, &costs, (0, 1));
+        }
     }
 
     /// The costs of the levels of a last coefficient at scan index `c`; index 0
