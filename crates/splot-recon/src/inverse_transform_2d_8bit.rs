@@ -53,6 +53,17 @@ pub struct FlatDequant {
 }
 
 impl FlatDequant {
+    #[cfg(target_arch = "x86_64")]
+    fn inputs_fit(largest: u32, scale: Option<&Self>) -> bool {
+        let level = match scale {
+            Some(dq) => {
+                (u64::from(largest) * u64::from(dq.dc.max(dq.ac)) + 4) >> (3 + dq.denom_shift)
+            }
+            None => u64::from(largest),
+        };
+        i16::try_from(level).is_ok()
+    }
+
     /// The flat dequantization by the `dc_quant` and `ac_quant` quantizers and `dq_denom`, or `None` when `dq_denom` is not a power of two.
     #[must_use]
     pub const fn new(dc_quant: u32, ac_quant: u32, dq_denom: u32) -> Option<Self> {

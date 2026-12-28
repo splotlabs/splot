@@ -108,6 +108,12 @@ struct Input512 {
 }
 
 impl Input512 {
+    const UNIT: FlatDequant = FlatDequant {
+        dc: 8,
+        ac: 8,
+        denom_shift: 0,
+    };
+
     #[inline]
     #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
     fn new(dq: &FlatDequant, rescale: bool) -> Self {
@@ -155,50 +161,38 @@ impl Input512 {
 
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn stage_v4(coeffs: &[i32], input: Input512, staged: &mut [i32]) {
+fn stage_v4<const CHECK: bool>(coeffs: &[i32], input: Input512, staged: &mut [i32]) -> u32 {
     let mut quant = input.dc;
-    let pairs = coeffs.len() / 32;
-    for i in 0..pairs {
-        let base = 32 * i;
-        let a = input.level(load_i32x16_or_zero(coeffs, base), quant);
-        let b = input.level(load_i32x16_or_zero(coeffs, base + 16), input.ac);
+    let mut peak = _mm512_setzero_si512();
+    let (pairs, last) = coeffs.as_chunks::<16>().0.as_chunks::<2>();
+    for (i, [x, y]) in pairs.iter().enumerate() {
+        let a = load_i32x16(x);
+        let b = load_i32x16(y);
+        if CHECK {
+            let pair = _mm512_max_epu32(_mm512_abs_epi32(a), _mm512_abs_epi32(b));
+            peak = _mm512_max_epu32(peak, pair);
+        }
+        let packed = input.pack32(input.level(a, quant), input.level(b, input.ac));
         quant = input.ac;
-        store_i32x16_at(staged, 16 * i, input.pack32(a, b));
+        store_i32x16_at(staged, 16 * i, packed);
     }
-    let mut written = 16 * pairs;
-    if coeffs.len() - 32 * pairs >= 16 {
-        let a = input.level(load_i32x16_or_zero(coeffs, 32 * pairs), quant);
-        store_i32x8_at(staged, written, input.pack16(a));
+    let mut written = 16 * pairs.len();
+    if let Some(row) = last.first() {
+        let a = load_i32x16(row);
+        if CHECK {
+            peak = _mm512_max_epu32(peak, _mm512_abs_epi32(a));
+        }
+        store_i32x8_at(staged, written, input.pack16(input.level(a, quant)));
         written += 8;
     }
     let zero = _mm256_setzero_si256();
     store_i32x8_at(staged, written, zero);
     store_i32x8_at(staged, written + 8, zero);
-}
-
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn inputs_fit_v4(coeffs: &[i32], dequant: Option<&FlatDequant>) -> bool {
-    let mut largest = _mm512_setzero_si512();
-    let chunks = coeffs.len() / 16;
-    for i in 0..chunks {
-        let v = _mm512_abs_epi32(load_i32x16_or_zero(coeffs, 16 * i));
-        largest = _mm512_max_epu32(largest, v);
+    if CHECK {
+        _mm512_reduce_max_epu32(peak)
+    } else {
+        0
     }
-    let rem = coeffs.len() - 16 * chunks;
-    if rem > 0 {
-        let mut tail = [0i32; 16];
-        for i in 0..rem {
-            tail[i] = coeffs[16 * chunks + i];
-        }
-        largest = _mm512_max_epu32(largest, _mm512_abs_epi32(load_i32x16(&tail)));
-    }
-    let max_u32 = _mm512_reduce_max_epu32(largest);
-    let level = match dequant {
-        Some(dq) => (u64::from(max_u32) * u64::from(dq.dc.max(dq.ac)) + 4) >> (3 + dq.denom_shift),
-        None => u64::from(max_u32),
-    };
-    i16::try_from(level).is_ok()
 }
 
 #[inline]
@@ -535,7 +529,13 @@ fn rows_v4<const CHECK_SAT: bool>(
 
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn stage_rows8_v4(coeffs: &[i32], h: usize, w: usize, rescale: bool, staged: &mut [i32]) -> usize {
+fn stage_rows8_v4(
+    coeffs: &[i32],
+    shape: &InverseTransformAdd,
+    staged: &mut [i32],
+) -> (usize, bool) {
+    let (w, h, rescale) = (shape.w(), shape.h(), shape.rescale);
+    let mut bits = _mm256_setzero_si256();
     let coded = (coeffs.len() / 8).min(h);
     let mul = _mm256_set1_epi32(2896);
     let bias = _mm256_set1_epi32(1 << 11);
@@ -543,6 +543,7 @@ fn stage_rows8_v4(coeffs: &[i32], h: usize, w: usize, rescale: bool, staged: &mu
     let row_words = w / 2;
     for r in 0..coded {
         let mut v = load_i32x8_or_zero(coeffs, 8 * r);
+        bits = _mm256_or_si256(bits, _mm256_abs_epi32(v));
         if rescale {
             v = _mm256_srai_epi32::<12>(_mm256_add_epi32(_mm256_mullo_epi32(v, mul), bias));
         }
@@ -557,7 +558,10 @@ fn stage_rows8_v4(coeffs: &[i32], h: usize, w: usize, rescale: bool, staged: &mu
     if w == 32 {
         store_i32x8_at(staged, coded * row_words + 8, zero);
     }
-    coded
+    (
+        coded,
+        _mm256_testz_si256(bits, _mm256_set1_epi32(!32767)) != 0,
+    )
 }
 
 #[inline]
@@ -844,7 +848,7 @@ fn cols_v4<const OUT: u8>(
     tile: &mut [i32; 512],
     residual: &mut [i32],
 ) {
-    let passes = (mask, u32::from(shape.col_shift), 1usize << shape.w_log2);
+    let passes = (mask, u32::from(shape.col_shift), shape.w());
     macro_rules! pass {
         ($m:literal, $hm:literal, $kind:expr, $k:expr, $scale:expr) => {
             col_pass_v4::<$m, $hm, { $kind }, OUT>(($k, $scale), pairs, passes, tile, residual)
@@ -988,7 +992,7 @@ fn add_low_dct_u8_v4(
     dst: &mut [u8],
     stride: usize,
 ) {
-    let (w, h) = (1usize << shape.w_log2, 1usize << shape.h_log2);
+    let (w, h) = (shape.w(), shape.h());
     let weights: &[[u32; 3]] = match h {
         8 => &tables::LOW8,
         16 => &tables::LOW16,
@@ -1042,7 +1046,7 @@ fn add_low_dct_u16_v4(
     stride: usize,
     max: i16,
 ) {
-    let (w, h) = (1usize << shape.w_log2, 1usize << shape.h_log2);
+    let (w, h) = (shape.w(), shape.h());
     let weights: &[[u32; 3]] = match h {
         8 => &tables::LOW8,
         16 => &tables::LOW16,
@@ -1555,7 +1559,7 @@ fn transform_i32_v4(
     out: &mut I32Out<'_>,
     scratch: &mut [i32; 32 * 32],
 ) -> bool {
-    let (w, h) = (1usize << shape.w_log2, 1usize << shape.h_log2);
+    let (w, h) = (shape.w(), shape.h());
     if w < 16 {
         return false;
     }
@@ -1872,7 +1876,7 @@ pub(crate) fn transform_u8_v4(
     stride: usize,
     scratch: &mut [i32; 32 * 32],
 ) -> bool {
-    let (w, h) = (1usize << shape.w_log2, 1usize << shape.h_log2);
+    let (w, h) = (shape.w(), shape.h());
     if w < 16 {
         return false;
     }
@@ -1888,17 +1892,12 @@ pub(crate) fn transform_u8_v4(
         return false;
     };
     let mask = if rows8 {
-        let coded = stage_rows8_v4(coeffs, h, w, shape.rescale, staged);
+        let (coded, _) = stage_rows8_v4(coeffs, shape, staged);
         rows_v4::<false>(shape, staged, coded, pairs).unwrap_or(0)
     } else {
-        let unit = FlatDequant {
-            dc: 8,
-            ac: 8,
-            denom_shift: 0,
-        };
-        let input = Input512::new(dequant.as_ref().unwrap_or(&unit), shape.rescale);
+        let input = Input512::new(dequant.as_ref().unwrap_or(&Input512::UNIT), shape.rescale);
         let coded = coeffs.len() >> shape.w_log2;
-        stage_v4(coeffs, input, staged);
+        stage_v4::<false>(coeffs, input, staged);
         rows_v4::<false>(shape, staged, coded, pairs).unwrap_or(0)
     };
     if mask == 0 {
@@ -1929,7 +1928,7 @@ pub(crate) fn transform_residual_v4(
     residual: &mut [i32],
     scratch: &mut [i32; 32 * 32],
 ) -> bool {
-    let (w, h) = (1usize << shape.w_log2, 1usize << shape.h_log2);
+    let (w, h) = (shape.w(), shape.h());
     if w < 16 {
         return false;
     }
@@ -1956,14 +1955,9 @@ pub(crate) fn transform_residual_v4(
     let Some((pairs, staged)) = scratch.split_first_chunk_mut::<{ 16 * 32 }>() else {
         return false;
     };
-    let unit = FlatDequant {
-        dc: 8,
-        ac: 8,
-        denom_shift: 0,
-    };
-    let input = Input512::new(dequant.as_ref().unwrap_or(&unit), shape.rescale);
+    let input = Input512::new(dequant.as_ref().unwrap_or(&Input512::UNIT), shape.rescale);
     let coded = coeffs.len() >> shape.w_log2;
-    stage_v4(coeffs, input, staged);
+    stage_v4::<false>(coeffs, input, staged);
     let mask = rows_v4::<false>(shape, staged, coded, pairs).unwrap_or(0);
     if mask == 0 {
         residual.fill(0);
@@ -1986,7 +1980,7 @@ pub(crate) fn transform_words_v4(
     (dst, stride, bit_depth): (&mut [u16], usize, BitDepth),
     scratch: &mut [i32; 32 * 32],
 ) -> bool {
-    let (w, h) = (1usize << shape.w_log2, 1usize << shape.h_log2);
+    let (w, h) = (shape.w(), shape.h());
     if w < 16 {
         return false;
     }
@@ -1999,24 +1993,19 @@ pub(crate) fn transform_words_v4(
         }
         return true;
     }
-    if inputs_fit_v4(coeffs, dequant.as_ref())
-        && let Some((pairs, staged)) = scratch.split_first_chunk_mut::<{ 16 * 32 }>()
-    {
-        let mask_opt = if rows8 {
-            let coded = stage_rows8_v4(coeffs, h, w, shape.rescale, staged);
-            rows_v4::<true>(shape, staged, coded, pairs)
+    if let Some((pairs, staged)) = scratch.split_first_chunk_mut::<{ 16 * 32 }>() {
+        let coded = if rows8 {
+            let (n, fits) = stage_rows8_v4(coeffs, shape, staged);
+            fits.then_some(n)
         } else {
-            let unit = FlatDequant {
-                dc: 8,
-                ac: 8,
-                denom_shift: 0,
-            };
-            let input = Input512::new(dequant.as_ref().unwrap_or(&unit), shape.rescale);
-            let coded = coeffs.len() >> shape.w_log2;
-            stage_v4(coeffs, input, staged);
-            rows_v4::<true>(shape, staged, coded, pairs)
+            let input = Input512::new(dequant.as_ref().unwrap_or(&Input512::UNIT), shape.rescale);
+            let largest = stage_v4::<true>(coeffs, input, staged);
+            FlatDequant::inputs_fit(largest, dequant.as_ref())
+                .then_some(coeffs.len() >> shape.w_log2)
         };
-        if let Some(mask) = mask_opt {
+        if let Some(coded) = coded
+            && let Some(mask) = rows_v4::<true>(shape, staged, coded, pairs)
+        {
             if mask == 0 {
                 return true;
             }
