@@ -456,14 +456,6 @@ impl Vbr {
             self.spend(stats.bits, self.frame_bits);
             return None;
         };
-        if std::env::var_os("SPLOT_RC_TRACE").is_some() {
-            let prior = self.model_q8[usize::from(frame.is_screen)][class(&frame)];
-            let planned = with_offset(self.base, frame.qindex_offset, frame.bit_depth);
-            eprintln!("RCframe {} {} {:?} {} {} {} {} {} {} {} {} {} {} {:?}",
-                stats.frame_index, frame.display_index, frame.frame_type, frame.layer,
-                frame.complexity, frame.min_complexity, planned, stats.qp, budget,
-                self.predict(&frame, planned), stats.bits, self.drift, self.excess, prior);
-        }
         self.spend(stats.bits, budget);
         if frame.frame_index == 0 && frame.frame_type == FrameType::Key && !frame.is_screen {
             self.opening_complexity = frame.complexity;
@@ -758,60 +750,18 @@ impl RateController for Vbr {
         } else {
             frames.max(self.horizon)
         };
-        let study = std::env::var("SPLOT_RC_TRIAL").unwrap_or_default();
-        let trial = study.as_str();
-        let trace = std::env::var_os("SPLOT_RC_TRACE").is_some();
-        let cbr = self.horizon == 1;
-        let terminal = first.is_some_and(|f| end >= f.group_end);
-        let old = matches!(trial, "" | "head" | "reserve");
-        let conservative = matches!(trial, "limit" | "mixed" | "quiet" | "gather" | "select");
-        let keep_open = conservative || matches!(trial, "tail" | "release" | "early" | "cold");
-        let default_drift = if ending {
-            i128::from(self.drift).min(i128::from(self.excess).max(0))
-        } else {
-            i128::from(self.drift)
-        };
-        let mut drift = if old || keep_open {
-            self.window_drift(window, ending)
-        } else {
-            default_drift
-        };
-        if cbr && !ending && self.drift > 0 && self.excess > 0 && self.opening_complexity > 0
-            && let Some(f) = first
-            && f.frame_index == 1 && f.display_index >= self.debt_end && frames > VBR_HORIZON_FRAMES
-            && f.group_end.saturating_sub(end) >= VBR_HORIZON_FRAMES as u64
-            && window.iter().all(|f| f.frame_type == FrameType::Inter)
-        {
-            let debt = i128::from(self.drift.min(self.excess));
-            let flat = window.iter().filter(|f| is_flat(f)).count() as u64;
-            let work = window.iter().filter(|f| f.layer == 0).count() as u128 * u128::from(f.complexity);
-            let remaining = i128::from(f.group_end.saturating_sub(1)).clamp(1, i128::from(frames) * 2);
-            let charge = debt * i128::from(frames) / remaining;
-            let bound = default_drift - debt + charge;
-            match trial {
-                "early" => drift = default_drift - debt / 4,
-                "cold" => drift = bound,
-                "mixed" if flat > 0 && flat < frames as u64 => drift = default_drift - debt / 4,
-                "quiet" if flat > 0 => drift = bound,
-                "select" if work < u128::from(self.opening_complexity) => {
-                    drift = default_drift;
-                }
-                "gather" if work < u128::from(self.opening_complexity) => {
-                    drift = default_drift - debt / 4;
-                }
-                _ => {}
-            }
-        }
+        let drift = self.window_drift(window, ending);
         let repaid = drift * i128::from(frames) / i128::from(horizon.max(1));
         let budget = target
             .saturating_sub(repaid as i64)
             .clamp(target / 4, target.saturating_mul(2));
+        let (loan, key_limit) = self.opening_credit(window, frames, end);
         let max = first.map_or(1, |info| max_qindex(info.bit_depth));
         let inter = first.is_some_and(|f| f.frame_type == FrameType::Inter);
         let buffer_high = self.horizon == 1 && self.drift < -self.drift_limits.0 / 2;
         let min = if inter && !is_first && !buffer_high {
             let credit = -self.drift.min(0);
-            let limit = if old && self.horizon == 1 && frames > 1 {
+            let limit = if self.horizon == 1 && frames > 1 {
                 self.drift_limits.0.min(target)
             } else {
                 self.drift_limits.0
@@ -823,91 +773,19 @@ impl RateController for Vbr {
         } else {
             1
         };
-        let prev_end = self.debt_end;
-        let (mut loan, mut key_limit) = self.opening_credit(window, frames, end);
-        let layered = window.iter().any(|f| f.layer > 0);
-        let old_fit = first_fitting_qindex(1, max, |base| {
-            window.iter().try_fold(budget as u64, |left, f| {
-                let q = with_offset(base, f.qindex_offset, f.bit_depth);
-                left.checked_sub(self.predict(f, q))
-            }).is_some()
-        });
-        if loan > 0 && let Some(key) = first {
-            let q = with_offset(old_fit, key.qindex_offset, key.bit_depth);
-            let key_cost = self.predict(key, q);
-            let flat = window.iter().skip(1).filter(|f| is_flat(f)).count();
-            let enough = match trial {
-                "third" => key_cost.saturating_mul(3) > budget as u64,
-                "two" => key_cost.saturating_mul(3) > 2 * budget as u64,
-                "hold" => key_cost.saturating_mul(2) > budget as u64 || flat > 0,
-                "ip" => !layered && key_cost.saturating_mul(2) > budget as u64,
-                "limit" | "mixed" | "quiet" | "gather" | "select" => {
-                    !layered && key_cost.saturating_mul(2) > budget as u64
-                        || frames >= OPENING_FRAMES && (key_cost.saturating_mul(2) > budget as u64 || flat > 0)
-                }
-                "span" => key_cost.saturating_mul(2) > budget as u64,
-                "twelve" => {
-                    key_limit = self.frame_bits.saturating_mul(4);
-                    false
-                }
-                "none" => true,
-                _ => cbr && !old && !keep_open,
-            };
-            if trace {
-                eprintln!("RCestimate {frames} {budget} {key_cost} {old_fit} {layered} {flat} {loan} {enough}");
-            }
-            if enough {
-                loan = 0;
-                self.debt_end = prev_end;
-            }
-        }
-        let desired = if loan == 0 {
-            old_fit
-        } else {
-            first_fitting_qindex(1, max, |base| {
-                let debit = |left: u64, info: &FramePlanInfo| {
-                    let qindex = with_offset(base, info.qindex_offset, info.bit_depth);
-                    let bits = self.predict(info, qindex);
-                    let left = if info.frame_index == 0 && bits <= key_limit {
-                        left.saturating_add(loan)
-                    } else {
-                        left
-                    };
-                    left.checked_sub(bits)
+        self.base = first_fitting_qindex(min, max, |base| {
+            let debit = |left: u64, info: &FramePlanInfo| {
+                let qindex = with_offset(base, info.qindex_offset, info.bit_depth);
+                let bits = self.predict(info, qindex);
+                let left = if info.frame_index == 0 && bits <= key_limit {
+                    left.saturating_add(loan)
+                } else {
+                    left
                 };
-                window.iter().try_fold(budget as u64, debit).is_some()
-            })
-        };
-        let mut release = 0;
-        if cbr && inter && frames > 1 && min > desired
-            && first.is_some_and(|f| f.frame_index > 1)
-            && window.iter().all(|f| f.frame_type == FrameType::Inter)
-        {
-            let gap = min - desired;
-            let cost = window.iter().fold(0u64, |s, f| {
-                let q = with_offset(min, f.qindex_offset, f.bit_depth);
-                s.saturating_add(self.predict(f, q))
-            });
-            let risk = cost.saturating_mul(100) / (budget as u64).max(1);
-            release = match trial {
-                "ease" | "release" | "select" => (gap / 4).min(10),
-                "strong" => (gap / 2).min(12),
-                "final" | "tail" if terminal => (gap / 4).min(10),
-                "press" | "gather" if risk < 60 => (gap / 4).min(8),
-                "fade" if self.drift > 0 => (gap / 3).min(8),
-                _ => 0,
+                left.checked_sub(bits)
             };
-            if trace {
-                eprintln!("RCestimate gap {gap} {cost} {risk} {release}");
-            }
-        }
-        if trace {
-            eprintln!(
-                "RCwindow {start} {frames} {ending} {target} {budget} {} {} {} {min} {desired} {release} {terminal}",
-                self.base, self.drift, self.excess
-            );
-        }
-        self.base = desired.max(min - release);
+            window.iter().try_fold(budget as u64, debit).is_some()
+        });
     }
 
     fn frame_qp(&mut self, info: &FramePlanInfo) -> u16 {
@@ -1000,9 +878,14 @@ impl Cbr {
 
 impl RateController for Cbr {
     fn plan_window(&mut self, window: &[FramePlanInfo]) {
-        self.reserve_key = !matches!(std::env::var("SPLOT_RC_TRIAL").as_deref(), Ok("head") | Ok("none")) && window.first().is_some_and(|f| {
-            f.frame_index == 0 && f.frame_type == FrameType::Key && !f.is_screen
-        }) && window.iter().any(|f| f.layer > 0);
+        self.reserve_key = window.split_first().is_some_and(|(key, rest)| {
+            key.frame_index == 0
+                && key.frame_type == FrameType::Key
+                && !key.is_screen
+                && rest
+                    .first()
+                    .is_some_and(|f| f.display_index > 1 && !is_flat(f))
+        });
         self.vbr.plan_window(window);
     }
 
@@ -1033,15 +916,13 @@ impl RateController for Cbr {
         qindex
     }
 
-    /// Keep a frame period plus its next refill available to the first
-    /// bundled temporal unit. The key can still take at least half the room.
+    /// A bundled inter unit can need more than the first refill, even at
+    /// MaxQ. Leave it another period if the key has room to spare.
     fn frame_limit(&self, info: &FramePlanInfo) -> Option<u64> {
-        if self.reserve_key && info.frame_index == 0 {
-            let used = (self.buffer_bits as i64 / 2 + self.vbr.drift).max(0) as u64;
-            let left = self.buffer_bits.saturating_sub(used);
-            return Some(left - (left / 2).min(self.vbr.frame_bits));
-        }
-        None
+        (self.reserve_key && info.frame_index == 0).then(|| {
+            let room = (self.vbr.drift_limits.0 - self.vbr.drift) as u64;
+            (room - (room / 2).min(self.vbr.frame_bits)).max(1)
+        })
     }
 
     fn window_base_qindex(&self) -> Option<u16> {

@@ -242,6 +242,41 @@ fn a_base_only_plan_leaves_more_for_inter_frames() {
 }
 
 #[test]
+fn an_active_hidden_anchor_keeps_room_after_the_key() {
+    let key = plan(0, FrameType::Key, 0);
+    let anchor = FramePlanInfo {
+        display_index: 16,
+        ..plan(1, FrameType::Inter, 0)
+    };
+    let mut cbr = Cbr::new(50, (1000, 500), (30, 1)).unwrap();
+    cbr.plan_window(&[key, anchor]);
+    let room = cbr.frame_limit(&key).unwrap();
+    assert_eq!(room, 25_000 - 50_000 / 30);
+    assert!(25_000 - room + 50_000 / 30 >= 1_784);
+    assert_eq!(cbr.frame_limit(&anchor), None);
+    let mut small = Cbr::new(50, (1000, 20), (30, 1)).unwrap();
+    small.plan_window(&[key, anchor]);
+    assert_eq!(small.frame_limit(&key), Some(500));
+
+    let mut empty = Cbr::new(50, (1000, 0), (30, 1)).unwrap();
+    empty.plan_window(&[key, anchor]);
+    assert_eq!(empty.frame_limit(&key), Some(1));
+
+    let mut still = anchor;
+    still.complexity = still.min_complexity;
+    for next in [still, plan(1, FrameType::Inter, 0)] {
+        cbr.plan_window(&[key, next]);
+        assert_eq!(cbr.frame_limit(&key), None);
+    }
+    let screen = FramePlanInfo {
+        is_screen: true,
+        ..key
+    };
+    cbr.plan_window(&[screen, anchor]);
+    assert_eq!(cbr.frame_limit(&screen), None);
+}
+
+#[test]
 fn short_cbr_credit_yields_to_a_burst_of_motion() {
     for bit_depth in [BitDepth::Eight, BitDepth::Ten] {
         let mut cbr = Cbr::new(200, (500, 250), (30, 1)).unwrap();

@@ -98,8 +98,8 @@ def measure(job):
     num, den = map(int, next(k for k in header if k.startswith("F"))[1:].split(":"))
     env = os.environ.copy()
     trace = job in tracing
-    exe = base if variant == "base" else head
-    if variant != "base":
+    exe = bins.get(variant, study)
+    if variant not in bins:
         env["SPLOT_RC_TRIAL"] = variant
         if trace:
             env["SPLOT_RC_TRACE"] = "1"
@@ -385,7 +385,333 @@ def generated():
         sources[name] = dst
 
 
-print("Checking requested rates and decoded quality with the release CLIs.", flush=True)
+
+# Use a throwaway clone for instrumented and experimental code only.
+trial_regions = [
+    ("        self.spend(stats.bits, budget);\n", r'''        if std::env::var_os("SPLOT_RC_TRACE").is_some() {
+            let prior = self.model_q8[usize::from(frame.is_screen)][class(&frame)];
+            let planned = with_offset(self.base, frame.qindex_offset, frame.bit_depth);
+            eprintln!("RCframe {} {} {:?} {} {} {} {} {} {} {} {} {} {} {:?}",
+                stats.frame_index, frame.display_index, frame.frame_type, frame.layer,
+                frame.complexity, frame.min_complexity, planned, stats.qp, budget,
+                self.predict(&frame, planned), stats.bits, self.drift, self.excess, prior);
+        }
+        self.spend(stats.bits, budget);
+'''),
+    ("        let horizon = if ending {\n            frames\n        } else if start < self.debt_end {\n            frames.max(VBR_DEBT_FRAMES)\n        } else {\n            frames.max(self.horizon)\n        };\n        let drift = self.window_drift(window, ending);\n        let repaid = drift * i128::from(frames) / i128::from(horizon.max(1));\n        let budget = target\n            .saturating_sub(repaid as i64)\n            .clamp(target / 4, target.saturating_mul(2));\n        let (loan, key_limit) = self.opening_credit(window, frames, end);\n        let max = first.map_or(1, |info| max_qindex(info.bit_depth));\n        let inter = first.is_some_and(|f| f.frame_type == FrameType::Inter);\n        let buffer_high = self.horizon == 1 && self.drift < -self.drift_limits.0 / 2;\n        let min = if inter && !is_first && !buffer_high {\n            let credit = -self.drift.min(0);\n            let limit = if self.horizon == 1 && frames > 1 {\n                self.drift_limits.0.min(target)\n            } else {\n                self.drift_limits.0\n            };\n            let extra = credit.min(limit) * i64::from(INTER_QINDEX_DROP) / limit.max(1);\n            self.base\n                .saturating_sub(INTER_QINDEX_DROP + extra as u16)\n                .clamp(1, max)\n        } else {\n            1\n        };\n        self.base = first_fitting_qindex(min, max, |base| {\n            let debit = |left: u64, info: &FramePlanInfo| {\n                let qindex = with_offset(base, info.qindex_offset, info.bit_depth);\n                let bits = self.predict(info, qindex);\n                let left = if info.frame_index == 0 && bits <= key_limit {\n                    left.saturating_add(loan)\n                } else {\n                    left\n                };\n                left.checked_sub(bits)\n            };\n            window.iter().try_fold(budget as u64, debit).is_some()\n        });\n    }\n\n", r'''        let horizon = if ending {
+            frames
+        } else if start < self.debt_end {
+            frames.max(VBR_DEBT_FRAMES)
+        } else {
+            frames.max(self.horizon)
+        };
+        let study = std::env::var("SPLOT_RC_TRIAL").unwrap_or_default();
+        let trial = match study.as_str() {
+            "before" | "alone" => "none",
+            "head" | "" => "head",
+            "prior" => "reserve",
+            "lightkey" => "early",
+            "plain" | "least" | "light" | "early4" | "early8" | "mix4" | "soft" | "push" | "both" | "refs" | "firm" | "layers" | "shape" | "direct" | "damp" | "response" | "strict" | "wide" | "shield" | "repay" | "borrow" => "limit",
+            
+            method => method,
+        };
+        let trace = std::env::var_os("SPLOT_RC_TRACE").is_some();
+        let cbr = self.horizon == 1;
+        let terminal = first.is_some_and(|f| end >= f.group_end);
+        let old = matches!(trial, "" | "head" | "reserve");
+        let conservative = matches!(trial, "limit" | "mixed" | "quiet" | "gather" | "select");
+        let keep_open = conservative || matches!(trial, "tail" | "release" | "early" | "cold");
+        let default_drift = if ending {
+            i128::from(self.drift).min(i128::from(self.excess).max(0))
+        } else {
+            i128::from(self.drift)
+        };
+        let mut drift = if old || keep_open {
+            self.window_drift(window, ending)
+        } else {
+            default_drift
+        };
+        if cbr && !ending && self.drift > 0 && self.excess > 0 && self.opening_complexity > 0
+            && let Some(f) = first
+            && f.frame_index == 1 && f.display_index >= self.debt_end && frames > VBR_HORIZON_FRAMES
+            && f.group_end.saturating_sub(end) >= VBR_HORIZON_FRAMES as u64
+            && window.iter().all(|f| f.frame_type == FrameType::Inter)
+        {
+            let debt = i128::from(self.drift.min(self.excess));
+            let flat = window.iter().filter(|f| is_flat(f)).count() as u64;
+            let work = window.iter().filter(|f| f.layer == 0).count() as u128 * u128::from(f.complexity);
+            let remaining = i128::from(f.group_end.saturating_sub(1)).clamp(1, i128::from(frames) * 2);
+            let charge = debt * i128::from(frames) / remaining;
+            let bound = default_drift - debt + charge;
+            match trial {
+                "early" => drift = default_drift - debt / 4,
+                "cold" => drift = bound,
+                "mixed" if flat > 0 && flat < frames as u64 => drift = default_drift - debt / 4,
+                "quiet" if flat > 0 => drift = bound,
+                "select" if work < u128::from(self.opening_complexity) => {
+                    drift = default_drift;
+                }
+                "gather" if work < u128::from(self.opening_complexity) => {
+                    drift = default_drift - debt / 4;
+                }
+                _ => {}
+            }
+        }
+        let repaid = drift * i128::from(frames) / i128::from(horizon.max(1));
+        let budget = target
+            .saturating_sub(repaid as i64)
+            .clamp(target / 4, target.saturating_mul(2));
+        let max = first.map_or(1, |info| max_qindex(info.bit_depth));
+        let inter = first.is_some_and(|f| f.frame_type == FrameType::Inter);
+        let buffer_high = self.horizon == 1 && self.drift < -self.drift_limits.0 / 2;
+        let min = if inter && !is_first && !buffer_high {
+            let credit = -self.drift.min(0);
+            let limit = if old && self.horizon == 1 && frames > 1 {
+                self.drift_limits.0.min(target)
+            } else {
+                self.drift_limits.0
+            };
+            let extra = credit.min(limit) * i64::from(INTER_QINDEX_DROP) / limit.max(1);
+            self.base
+                .saturating_sub(INTER_QINDEX_DROP + extra as u16)
+                .clamp(1, max)
+        } else {
+            1
+        };
+        let prev_end = self.debt_end;
+        let (mut loan, mut key_limit) = self.opening_credit(window, frames, end);
+        let layered = window.iter().any(|f| f.layer > 0);
+        let old_fit = first_fitting_qindex(1, max, |base| {
+            window.iter().try_fold(budget as u64, |left, f| {
+                let q = with_offset(base, f.qindex_offset, f.bit_depth);
+                left.checked_sub(self.predict(f, q))
+            }).is_some()
+        });
+        if loan > 0 && let Some(key) = first {
+            let q = with_offset(old_fit, key.qindex_offset, key.bit_depth);
+            let key_cost = self.predict(key, q);
+            let flat = window.iter().skip(1).filter(|f| is_flat(f)).count();
+            let enough = match trial {
+                "basic" => key_cost < 2 * self.frame_bits || (!layered && key_cost.saturating_mul(2) > budget as u64),
+                "sixth" => key_cost.saturating_mul(2) < 3 * self.frame_bits || (!layered && key_cost.saturating_mul(2) > budget as u64),
+                "narrow" => key_cost < 2 * self.frame_bits || key_cost.saturating_mul(2) > budget as u64,
+                "smoothrun" | "softkey" => {
+                    let unit = self.frame_bits.max(1);
+                    let low = key_cost.saturating_mul(2).saturating_sub(3 * unit).min(unit);
+                    let high = if layered && trial == "smoothrun" {
+                        unit
+                    } else {
+                        (5 * unit).saturating_sub(key_cost).min(unit)
+                    };
+                    let share = low.min(high);
+                    loan = (u128::from(loan) * u128::from(share) / u128::from(unit)) as u64;
+                    let cap = self.frame_bits * frames as u64;
+                    key_limit = (cap + loan) / if layered { 2 } else { 4 };
+                    loan == 0
+                }
+                "lighter" => {
+                    if key_cost < 2 * self.frame_bits {
+                        loan /= 2;
+                        key_limit = (self.frame_bits * frames as u64 + loan) / if layered { 2 } else { 4 };
+                    }
+                    !layered && key_cost.saturating_mul(2) > budget as u64
+                }
+                "third" => key_cost.saturating_mul(3) > budget as u64,
+                "two" => key_cost.saturating_mul(3) > 2 * budget as u64,
+                "hold" => key_cost.saturating_mul(2) > budget as u64 || flat > 0,
+                "ip" => !layered && key_cost.saturating_mul(2) > budget as u64,
+                "limit" | "mixed" | "quiet" | "gather" | "select" => {
+                    !layered && key_cost.saturating_mul(2) > budget as u64
+                        || frames >= OPENING_FRAMES && (key_cost.saturating_mul(2) > budget as u64 || flat > 0)
+                }
+                "span" => key_cost.saturating_mul(2) > budget as u64,
+                "twelve" => {
+                    key_limit = self.frame_bits.saturating_mul(4);
+                    false
+                }
+                "none" => true,
+                _ => cbr && !old && !keep_open,
+            };
+            if trace {
+                eprintln!("RCestimate {frames} {budget} {key_cost} {old_fit} {layered} {flat} {loan} {enough}");
+            }
+            if enough {
+                loan = 0;
+                self.debt_end = prev_end;
+            }
+        }
+        let desired = if loan == 0 {
+            old_fit
+        } else {
+            first_fitting_qindex(1, max, |base| {
+                let debit = |left: u64, info: &FramePlanInfo| {
+                    let qindex = with_offset(base, info.qindex_offset, info.bit_depth);
+                    let bits = self.predict(info, qindex);
+                    let left = if info.frame_index == 0 && bits <= key_limit {
+                        left.saturating_add(loan)
+                    } else {
+                        left
+                    };
+                    left.checked_sub(bits)
+                };
+                window.iter().try_fold(budget as u64, debit).is_some()
+            })
+        };
+        let mut release = 0;
+        if cbr && inter && frames > 1 && min > desired
+            && first.is_some_and(|f| f.frame_index > 1)
+            && window.iter().all(|f| f.frame_type == FrameType::Inter)
+        {
+            let gap = min - desired;
+            let cost = window.iter().fold(0u64, |s, f| {
+                let q = with_offset(min, f.qindex_offset, f.bit_depth);
+                s.saturating_add(self.predict(f, q))
+            });
+            let risk = cost.saturating_mul(100) / (budget as u64).max(1);
+            release = match trial {
+                "ease" | "release" | "select" => (gap / 4).min(10),
+                "strong" => (gap / 2).min(12),
+                "final" | "tail" if terminal => (gap / 4).min(10),
+                "press" | "gather" if risk < 60 => (gap / 4).min(8),
+                "fade" if self.drift > 0 => (gap / 3).min(8),
+                _ => 0,
+            };
+            if trace {
+                eprintln!("RCestimate gap {gap} {cost} {risk} {release}");
+            }
+        }
+        if trace {
+            eprintln!(
+                "RCwindow {start} {frames} {ending} {target} {budget} {} {} {} {min} {desired} {release} {terminal}",
+                self.base, self.drift, self.excess
+            );
+        }
+        self.base = desired.max(min - release);
+    }
+
+'''),
+    ("    reserve_key: bool,\n}\n\n", r'''    reserve_key: bool,
+    left: Vec<FramePlanInfo>,
+    length: usize,
+}
+
+'''),
+    ("            reserve_key: false,\n        })\n    }\n}\n\n", r'''            reserve_key: false,
+            left: Vec::new(),
+            length: 0,
+        })
+    }
+}
+
+'''),
+    ("        self.vbr.plan_window(window);\n    }\n\n", r'''        self.vbr.plan_window(window);
+        self.left.clear();
+        let method = std::env::var("SPLOT_RC_TRIAL").unwrap_or_default();
+        let trial = method.as_str();
+        let end = window.iter().map(|f| f.display_index.saturating_add(1)).max().unwrap_or(0);
+        let close = window.first().is_some_and(|f| {
+            !f.is_screen && f.frame_index > 1 && end >= f.group_end
+        }) && window.iter().all(|f| f.frame_type == FrameType::Inter)
+            && window.iter().any(|f| f.layer > 0) && window.len() > 1;
+        if !close || trial.is_empty() || matches!(trial, "head" | "direct" | "tail" | "release" | "alone" | "lightkey" | "prior") {
+            return;
+        }
+        let fine = match trial {
+            "early4" | "push" | "mix4" | "refs" | "shape" | "firm" => 4,
+            "early8" | "both" => 8,
+            _ => 0,
+        };
+        if fine > 0 {
+            let frame = self.vbr.frame_bits;
+            let target = i64::try_from(window.len()).unwrap_or(i64::MAX).saturating_mul(frame as i64);
+            let budget = target.saturating_sub(self.vbr.drift).max(0) as u64;
+            let estimate = window.iter().fold(0u64, |sum, f| {
+                let q = with_offset(self.vbr.base, f.qindex_offset, f.bit_depth);
+                sum.saturating_add(self.vbr.predict(f, q))
+            });
+            let delta = log2_q8(budget.saturating_add(frame)) - log2_q8(estimate.saturating_add(frame));
+            let amount = (delta * fine / 256).clamp(0, 10) as u16;
+            self.vbr.base = self.vbr.base.saturating_sub(amount).max(1);
+        }
+        if !matches!(trial, "early4" | "early8") {
+            self.left.extend(window.iter().rev().copied());
+            self.length = self.left.len();
+        }
+    }
+
+'''),
+    ("        let mut qindex = self.vbr.frame_qp(info);\n", r'''        let mut qindex = self.vbr.frame_qp(info);
+        if self.left.last().is_some_and(|f| f.frame_index == info.frame_index) {
+            let method = std::env::var("SPLOT_RC_TRIAL").unwrap_or_default();
+            let trial = method.as_str();
+            let n = self.left.len();
+            let frame = self.vbr.frame_bits;
+            let spent = self.vbr.drift.saturating_add(self.pending);
+            let budget = (n as i64).saturating_mul(frame as i64).saturating_sub(spent).max(0) as u64;
+            let estimate = self.left.iter().fold(0u64, |sum, f| {
+                let q = with_offset(self.vbr.base, f.qindex_offset, f.bit_depth);
+                sum.saturating_add(self.vbr.predict(f, q))
+            });
+            let (strength, floor, limit) = match trial {
+                "least" => (2, 0, 3),
+                "light" | "mix4" => (4, 0, 4),
+                "plain" | "before" => (6, 0, 6),
+                "soft" | "push" => (4, 1, 4),
+                "firm" | "response" => (10, 1, 8),
+                "wide" => (12, 2, 10),
+                "shield" => (12, 4, 10),
+                "shape" | "refs" | "layers" if info.layer > 2 => (4, 1, 4),
+                _ => (8, 1, 6),
+            };
+            let margin = frame.saturating_mul(floor);
+            let delta = log2_q8(estimate.saturating_add(margin)) - log2_q8(budget.saturating_add(margin));
+            let mut shift = (delta * strength / 256).clamp(-limit, limit) as i16;
+            if matches!(trial,"borrow"|"shape") {
+                shift = shift.min(0);
+            }
+            if matches!(trial,"repay") {
+                shift = shift.max(0);
+            }
+            if trial == "strict" && info.layer > 2 {
+                shift = 0;
+            }
+            if n < self.length {
+                qindex = qindex.saturating_add_signed(shift).clamp(1, max_qindex(info.bit_depth));
+                if std::env::var_os("SPLOT_RC_TRACE").is_some() {
+                    eprintln!("RCwave {} {n} {spent} {budget} {estimate} {shift} {qindex}", info.frame_index);
+                }
+            }
+            self.left.pop();
+        }
+'''),
+]
+
+
+def build_trials():
+    with tempfile.TemporaryDirectory(dir=out) as folder:
+        src = Path(folder)
+        with subprocess.Popen(["git", "archive", "--format=tar", "HEAD"], stdout=subprocess.PIPE) as archive:
+            subprocess.run(["tar", "-xf", "-", "-C", src], stdin=archive.stdout, check=True)
+        if archive.returncode:
+            raise RuntimeError("git archive failed")
+        path = src / "crates/splot-encode/src/rate_control.rs"
+        text = path.read_text()
+        for old, new in trial_regions:
+            assert text.count(old) == 1, old[:80]
+            text = text.replace(old, new)
+        path.write_text(text)
+        target = src / "target"
+        subprocess.run(["cargo", "build", "--release", "-p", "splot-cli", "--locked",
+                        "--target-dir", target], cwd=src, check=True)
+        dest = out / "splot-development"
+        shutil.copy2(target / "release" / "splot", dest)
+        print("RCbinary", "development", digest(path), digest(dest), flush=True)
+        return dest
+
+
+study = build_trials()
+
+print("Checking closed-loop response and reference quality.", flush=True)
 ffmpeg = ffmpeg_tool()
 small = work / "lanczos.y4m"
 camera = work / "driving-66.y4m"
@@ -411,7 +737,7 @@ panel = {
     "dota": "DOTA2_1920x1080_60_8bit_420_qp110_130f.ivf",
     "ocean": "Noise_Ocean_1920x1080_60fps_filmgrain_qp135_130f.ivf"
 }
-compressed(panel, ())
+compressed(panel, ("aerial", "bees", "ocean"))
 generated()
 
 import http.client
@@ -500,11 +826,11 @@ def calibrate(clips, lengths, preset, rc, variants, traces):
         test((d[0], rc, preset, d[3], d[-1]["target"]), order, traces if d[4] in (28, 40) else ())
 
 
-variants = "base head reserve ease final strong press fade early cold limit mixed quiet gather select tail release"
+variants = "base head direct tail alone before early4 early8 light damp response wide push firm refs shape strict"
 test(("lanczos", "cbr", 6, 49, 692), variants, variants.split())
 modes["multi"] = ("cbr", ["--keyint", "32"], 1000, 500)
 compressed({"trees": "TreesAndGrass_1920_1080_30fps_8bit_qp135_130f.ivf"}, ["trees"])
-test(("trees", "multi", 6, 129, 50), "base head reserve limit select", ("base", "head", "reserve", "select"))
+test(("trees", "multi", 6, 129, 50), "base head direct", ("base", "head", "direct"))
 batch("opening")
 new = {
     "dance": "RitualDance_1920x1080_60fps_10bit_420_qp135_600f.ivf",
@@ -520,22 +846,22 @@ for key, sample in new.items():
 extras = []
 for k in ("news", "hall", "tempete"):
     try:
-        raw_sample(k, k + "_cif.y4m")
+        raw_sample(k, "y4m/" + k + "_cif.y4m")
         extras.append(k)
     except Exception as err:
         print("RCmissing", k, str(err)[:110])
 
+
 for label, keys in [("primary", list(dev)+list(panel)), ("extended", list(new)+extras)]:
-    calibrate([k for k in keys if k in sources], [33, 49], 6, "cbr", variants, ("head", "ease", "limit", "select"))
+    calibrate([k for k in keys if k in sources], [33, 49], 6, "cbr", variants, ("direct", "damp", "firm"))
     batch(label)
-for c in ("change", "cuts", "static"):
-    for n in (33, 49, 129):
-        for t in (150, 360, 800):
-            test((c, "multi", 6, n, t), "base head limit mixed quiet gather select tail release")
-batch("boundary")
-fast = "base head ip span third two hold twelve"
+for c, target in [("aerial", 257), ("bees", 173), ("ocean", 33), ("change", 646), ("cuts", 145)]:
+    for t in (target//2, target, 2*target):
+        test((c, "multi", 6, 129, t), "base head direct light damp push refs response")
+batch("multi")
+fast = "base head basic sixth smoothrun softkey lighter narrow"
 for p in (8, 10):
-    calibrate([k for k in ("aerial", "d", "dance") if k in sources], [49], p, "vbr", fast, ("head", "hold"))
+    calibrate([k for k in ("aerial", "d", "dance") if k in sources], [49], p, "vbr", fast, ("basic", "smoothrun"))
 batch("depth")
 fetch([roller])
 sources["roller"] = work / "roller-33.y4m"
@@ -543,7 +869,8 @@ decode(roller, sources["roller"], 33)
 for c in ("drive", "roller"):
     for p in (8, 10):
         for t in (1000, 2500, 5000, 10000):
-            test((c, "vbr", p, 33, t), fast, ("head", "span") if t == 2500 else ())
-        test((c, "cbr", p, 33, 2500), "base head reserve limit select", ("head",))
+            variants = "basic smoothrun" if p == 8 else "basic sixth smoothrun lighter"
+            test((c, "vbr", p, 33, t), variants, ("basic", "smoothrun"))
 batch("highdepth")
+
 print("RCcomplete", flush=True)
