@@ -330,15 +330,8 @@ const CHECK_MARGIN: usize = 16;
 
 /// The luma rectangle `(x, y, width, height)` of the 4x4 `rows` x `cols`,
 /// widened by `margin` samples on each side and clipped at the origin.
-fn cell_area(
-    rows: &Range<usize>,
-    cols: &Range<usize>,
-    margin: usize,
-) -> (usize, usize, usize, usize) {
-    let (x, y) = (
-        (cols.start * 4).saturating_sub(margin),
-        (rows.start * 4).saturating_sub(margin),
-    );
+fn cell_area(rows: &Range<usize>, cols: &Range<usize>, margin: usize) -> super::LumaRect {
+    let [x, y] = [cols.start, rows.start].map(|start| (start * 4).saturating_sub(margin));
     (x, y, cols.end * 4 + margin - x, rows.end * 4 + margin - y)
 }
 
@@ -834,19 +827,9 @@ impl IntraTileSyntax {
         (rows, cols): (&Range<usize>, &Range<usize>),
         margin: usize,
     ) -> Result<Saved> {
-        let mut samples = samples.save(cell_area(rows, cols, margin), [true; 3], None)?;
-        let (state, (sub_x, _)) = (&self.recon.block_decoded, self.subsampling());
+        let state = &self.recon.block_decoded;
         let first = [cols.start, rows.start].map(|cell| cell - cell % state.sb_size4());
-        samples.keep_cells(|plane, x4, y4| {
-            let sub_x = if plane == 0 { 0 } else { sub_x };
-            let row = y4.checked_sub(first[1] >> state.sub_y(plane));
-            let row = row.filter(|&row| row < state.plane_rows(plane));
-            let col = x4.checked_sub(first[0] >> sub_x);
-            let col = col.filter(|&col| col < state.sb_size4() >> sub_x);
-            let cell = row.zip(col);
-            cell.is_none_or(|(row, col)| state.raw_rows(plane)[row] >> col & 1 != 0)
-        });
-        Ok(samples)
+        samples.save_coded(cell_area(rows, cols, margin), state, first)
     }
 }
 
