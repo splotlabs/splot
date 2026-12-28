@@ -34,6 +34,50 @@ fn plan(frame_index: u64, frame_type: FrameType, offset: i16) -> FramePlanInfo {
 }
 
 #[test]
+fn weighted_motion_model_respects_quiet_windows_key_resets_and_repeated_rows() {
+    for policy in [Opening::Legacy, Opening::Residual, Opening::Transition] {
+        let mut vbr = Vbr::new(100, (30, 1)).unwrap().with_first_pass(&[1; 12]);
+        vbr.opening = policy;
+        let screen = |i, kind| FramePlanInfo {
+            is_screen: true,
+            ..plan(i, kind, 0)
+        };
+        let key = |i| screen(i, FrameType::Key);
+        let motion = |i| screen(i, FrameType::Inter);
+        let flat = |i| FramePlanInfo {
+            complexity: 1_000,
+            ..motion(i)
+        };
+        vbr.plan_window(&[key(0), flat(1), motion(2)]);
+        assert!(!vbr.screen_motion);
+        vbr.plan_window(&[
+            FramePlanInfo {
+                repeated_rows: true,
+                ..motion(2)
+            },
+            motion(3),
+        ]);
+        assert!(!vbr.screen_motion);
+        vbr.plan_window(&[motion(3), motion(4)]);
+        assert_eq!(vbr.screen_motion, policy == Opening::Transition);
+        vbr.plan_window(&[key(5), flat(6)]);
+        assert!(!vbr.screen_motion);
+        vbr.plan_window(&[key(7), motion(8)]);
+        assert_eq!(vbr.screen_motion, policy != Opening::Legacy);
+        vbr.plan_window(&[
+            FramePlanInfo {
+                repeated_rows: true,
+                ..key(9)
+            },
+            motion(10),
+        ]);
+        assert!(!vbr.screen_motion);
+        vbr.plan_window(&[motion(11)]);
+        assert!(!vbr.screen_motion);
+    }
+}
+
+#[test]
 fn crf_adds_the_offset_and_clamps() {
     let mut crf = Crf { crf: 30 };
     assert_eq!(crf.frame_qp(&plan(0, FrameType::Inter, -20)), 100);

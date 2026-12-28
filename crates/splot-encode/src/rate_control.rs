@@ -91,6 +91,10 @@ pub trait RateController {
         true
     }
     #[doc(hidden)]
+    fn sample_screen_rows(&self) -> bool {
+        false
+    }
+    #[doc(hidden)]
     fn estimate(&self, _frame: &FramePlanInfo, _q: u16) -> (u64, u64) {
         (0, 0)
     }
@@ -903,6 +907,9 @@ impl RateController for Vbr {
     fn reconciled(&self) -> bool {
         self.ledger.as_deref().is_none_or(ledger::Ledger::settled)
     }
+    fn sample_screen_rows(&self) -> bool {
+        self.opening == Opening::Transition && !self.screen_motion
+    }
     fn estimate(&self, frame: &FramePlanInfo, q: u16) -> (u64, u64) {
         (self.budget(frame.display_index), self.predict(frame, q))
     }
@@ -920,14 +927,25 @@ impl RateController for Vbr {
             self.is_screen = first.is_screen;
             self.planned_end = 0;
         }
-        if first.frame_type == FrameType::Key {
+        let key = first.frame_type == FrameType::Key;
+        if key || (first.is_screen && self.sample_screen_rows() && detailed_inter(first)) {
             self.screen_motion = first.is_screen
                 && !first.repeated_rows
-                && self.single_pass_vbr()
+                && (self.single_pass_vbr()
+                    || matches!(self.opening, Opening::Residual | Opening::Transition))
                 && !rest.is_empty()
                 && rest.iter().all(detailed_inter);
-            if self.screen_motion {
+            if self.screen_motion && key {
                 self.screen_key_limit = self.frame_bits * SCREEN_KEY_HORIZON_FRAMES;
+            }
+            if self.log_window && first.is_screen {
+                eprintln!(
+                    "screen-model index={} key={key} repeat={} residual={} n={}",
+                    first.display_index,
+                    first.repeated_rows,
+                    self.screen_motion,
+                    window.len()
+                );
             }
         }
         let is_first = self.planned_end == 0;

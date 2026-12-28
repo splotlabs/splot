@@ -1223,7 +1223,8 @@ impl Encoder {
         let mut sources = self.pending.iter().take(planned);
         let repeated_rows = is_screen
             && matches!(self.config.rate_control, RateControlMode::Vbr { .. })
-            && plan.first().is_some_and(GopFrame::is_intra)
+            && (plan.first().is_some_and(GopFrame::is_intra)
+                || self.rate_control.sample_screen_rows())
             && sources.all(|f| f.mostly_repeated_rows());
         let window: Vec<FramePlanInfo> = plan
             .iter()

@@ -14,6 +14,8 @@ pub(super) enum Opening {
     Step(u16),
     Guard(u16),
     Motion(u16),
+    Residual,
+    Transition,
 }
 
 fn equivalent(probe: u64, trial: u64, elastic: bool) -> u64 {
@@ -61,6 +63,8 @@ impl Opening {
             Ok("elastic") => Self::Guard(q(true)),
             Ok("motion") => Self::Motion(q(false)),
             Ok("joint") => Self::Motion(q(true)),
+            Ok("residual") => Self::Residual,
+            Ok("transition") => Self::Transition,
             _ => {
                 return Err(Error::Unsupported {
                     what: "unknown opening experiment",
