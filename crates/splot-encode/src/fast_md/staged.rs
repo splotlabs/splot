@@ -735,16 +735,16 @@ fn inter_shortlist(
 
     if w.min(h) >= 8
         && best_single_satd > area
-        && let Some((rf, modes, raw_cost, _)) = best_single
+        && let Some((rf, modes, _, scaled_cost)) = best_single
     {
         if inputs.preset.warp > 0 {
             let warp_mv = searched_mvs
                 .get(rf)
                 .and_then(|x| *x)
                 .map_or(modes.mv, |(m, _)| m);
-            let beat = slots.best_comp.map_or(raw_cost, |comp| {
-                raw_cost.min(comp.satd + (comp.cost - comp.satd) / rate_scale)
-            });
+            let beat = slots
+                .best_comp
+                .map_or(scaled_cost, |comp| scaled_cost.min(comp.cost));
             let warps = crate::warp::search(syntax, motion, leaf, (rf, warp_mv, beat), 1)?;
             if let Some(&(_, wpred)) = warps.first()
                 && let Some(satd) = luma_prediction_satd(syntax, leaf, wpred)?

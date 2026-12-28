@@ -647,7 +647,7 @@ impl<'a> TrialCoder<'a, '_> {
                         InterPrediction::Single(coded),
                         &mut filter,
                     )?;
-                    let cost = cost + motion.bits_cost(filter.bits);
+                    let cost = cost + motion.satd_bits_cost(leaf.dimensions()?, filter.bits);
                     bases.push((cost, found, coded));
                 }
             }
@@ -944,12 +944,13 @@ impl<'a> TrialCoder<'a, '_> {
         if codable(priced.map_err(Into::into))?.is_none() {
             return Ok(None);
         }
-        let rate = motion.bits_cost(sink.bits);
+        let rect = leaf_rect(leaf)?;
+        let rate = motion.satd_bits_cost((rect.2, rect.3), sink.bits);
         let satd = motion.prediction_satd(
             self.syntax,
             &[(modes.ref_frame, modes.mv)],
             InterpolationFilter::EightTap,
-            leaf_rect(leaf)?,
+            rect,
         )?;
         Ok(Some(satd + rate))
     }
@@ -961,6 +962,7 @@ impl<'a> TrialCoder<'a, '_> {
         let Some(motion) = self.motion else {
             return Ok(());
         };
+        let dims = leaf.dimensions()?;
         let mut best: Option<(u64, InterpolationFilter)> = None;
         for filter in INTERP_FILTERS {
             let candidate = with_filter(*prediction, filter);
@@ -972,7 +974,7 @@ impl<'a> TrialCoder<'a, '_> {
                 return Ok(());
             }
             let satd = filter_satd(self.syntax, motion, leaf, candidate)?;
-            let cost = satd.unwrap_or(0) + motion.bits_cost(sink.bits);
+            let cost = satd.unwrap_or(0) + motion.satd_bits_cost(dims, sink.bits);
             if best.is_none_or(|(best_cost, _)| cost < best_cost) {
                 best = Some((cost, filter));
             }
@@ -1317,7 +1319,7 @@ impl<'a> TrialCoder<'a, '_> {
                 let mut sink = RateSink::adapting();
                 self.syntax
                     .price_inter_modes(leaf, InterPrediction::Compound(trial), &mut sink)?;
-                cost += motion.bits_cost(sink.bits);
+                cost += motion.satd_bits_cost(leaf.dimensions()?, sink.bits);
             }
             let optflow_sse = if self.preset.optflow_typed_rank
                 && self.coder.opfl_refine_type == crate::gop::REFINE_SWITCHABLE
@@ -1513,7 +1515,7 @@ impl<'a> TrialCoder<'a, '_> {
             self.syntax.price_inter_modes(leaf, prediction, &mut sink)?;
             self.syntax
                 .price_interp_filter(leaf, prediction, &mut sink)?;
-            let cost = satd + motion.bits_cost(sink.bits);
+            let cost = satd + motion.satd_bits_cost(leaf.dimensions()?, sink.bits);
             let cost = if variant.refinemv {
                 cost.saturating_mul(100) / REFINEMV_MARGIN_PCT
             } else {

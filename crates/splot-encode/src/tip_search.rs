@@ -177,8 +177,9 @@ impl TrialCoder<'_, '_> {
         motion: &MotionSearch,
         prediction: InterPrediction,
     ) -> Result<Option<u64>> {
+        let dims = leaf.dimensions()?;
         Ok(self
             .luma_score(leaf, prediction)?
-            .map(|(satd, bits)| satd + motion.bits_cost(bits)))
+            .map(|(satd, bits)| satd + motion.satd_bits_cost(dims, bits)))
     }
 }

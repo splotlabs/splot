@@ -182,7 +182,10 @@ impl TrialCoder<'_, '_> {
         let sse = self.syntax.samples.blocks_sse(&blocks)?;
         let mut sink = RateSink::adapting();
         self.syntax.price_inter_modes(leaf, prediction, &mut sink)?;
-        Ok(Some((satd + motion.bits_cost(sink.bits), sse)))
+        Ok(Some((
+            satd + motion.satd_bits_cost(leaf.dimensions()?, sink.bits),
+            sse,
+        )))
     }
 
     /// The list-1 vector of a same-reference `NEW_NEWMV` whose list 0 is
@@ -247,7 +250,8 @@ impl TrialCoder<'_, '_> {
             {
                 continue;
             }
-            let cost = satd.saturating_add(motion.bits_cost(single_sink.bits));
+            let cost =
+                satd.saturating_add(motion.satd_bits_cost((rect.2, rect.3), single_sink.bits));
             if best_single.is_none_or(|(best_cost, _)| cost < best_cost) {
                 best_single = Some((cost, satd));
             }
@@ -336,7 +340,8 @@ impl TrialCoder<'_, '_> {
         {
             return Ok(None);
         }
-        let compound_cost = pair_satd.saturating_add(motion.bits_cost(compound_sink.bits));
+        let compound_cost =
+            pair_satd.saturating_add(motion.satd_bits_cost((rect.2, rect.3), compound_sink.bits));
         let accepted = compound_cost < single_cost;
         #[cfg(test)]
         SAME_REF_PARTNER_STATS.set({
@@ -398,7 +403,7 @@ impl TrialCoder<'_, '_> {
             return Ok(None);
         }
         Ok(Some((
-            satd.saturating_add(motion.bits_cost(sink.bits)),
+            satd.saturating_add(motion.satd_bits_cost((rect.2, rect.3), sink.bits)),
             mvs,
             snapped,
         )))
@@ -515,7 +520,7 @@ impl TrialCoder<'_, '_> {
             return Ok(());
         }
         let bits = sink.bits;
-        let rate_cost = motion.bits_cost(bits);
+        let rate_cost = motion.satd_bits_cost(leaf.dimensions()?, bits);
         if let Some(pos) = ranked
             .iter()
             .position(|(_, seen, other)| *seen == mvs && other.refs == trial.refs)

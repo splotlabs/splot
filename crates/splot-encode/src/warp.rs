@@ -202,7 +202,10 @@ impl Scorer<'_, '_> {
         }
         let mut sink = RateSink::adapting();
         self.syntax.price_warp(self.leaf, motion, &mut sink)?;
-        Ok(satd + self.motion.bits_cost(sink.bits))
+        Ok(satd
+            + self
+                .motion
+                .satd_bits_cost(self.leaf.dimensions()?, sink.bits))
     }
 
     /// Moves the vector of the cheapest `WARP_NEWMV` candidate by one

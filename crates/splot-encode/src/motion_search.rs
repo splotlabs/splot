@@ -930,7 +930,7 @@ impl MotionSearch {
                 planes.decoded_satd(decoded, &[(ref_frame, cand)], filter, block, false)
             })?
         };
-        let cost = satd + self.rate(cand, pred);
+        let cost = satd + self.satd_rate((block.2, block.3), cand, pred);
         if cost < best.0 {
             *best = (cost, cand);
             planes::promote_probe(uncached);
@@ -1162,6 +1162,31 @@ impl MotionSearch {
             planes.decoded_satd(&decoded, lists, filter, block, true)
         })?
         .0)
+    }
+
+    /// Unnormalized 2D Walsh-Hadamard tile side matching `kernels::distortion::satd`.
+    #[inline]
+    pub(crate) const fn satd_rate_scale(w: usize, h: usize) -> u64 {
+        if w < 8 || h < 8 { 4 } else { 8 }
+    }
+
+    /// The cost of `bits` in raw `satd()` units.
+    #[inline]
+    pub(crate) fn satd_bits_cost(&self, (w, h): (usize, usize), bits: Bits) -> u64 {
+        self.bits_cost(bits)
+            .saturating_mul(Self::satd_rate_scale(w, h))
+    }
+
+    /// The motion vector rate in raw `satd()` units.
+    #[inline]
+    pub(crate) fn satd_rate(
+        &self,
+        (w, h): (usize, usize),
+        mv: MotionVector,
+        pred: MotionVector,
+    ) -> u64 {
+        self.rate(mv, pred)
+            .saturating_mul(Self::satd_rate_scale(w, h))
     }
 
     /// The cost of `bits` in SAD units.
