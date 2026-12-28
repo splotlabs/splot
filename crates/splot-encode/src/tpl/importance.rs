@@ -71,16 +71,6 @@ impl FrameImportance<'_> {
         (-above * i32::from(self.strength) / 100).clamp(-MAX_LOG2, MAX_LOG2)
     }
 
-    /// The lambda move in Q8 octaves of the `inner` luma rectangle inside the
-    /// `outer` one with the source: an error that is more visible takes a
-    /// smaller lambda.
-    fn source_log2(&self, inner: Rectangle, outer: Rectangle) -> i32 {
-        self.source.map_or(0, |(source, strength)| {
-            let above = source.log2(inner).zip(source.log2(outer));
-            above.map_or(0, |(inner, outer)| (outer - inner) * strength / 100)
-        })
-    }
-
     /// The `(qindex offset, lambda log2 Q8)` of each superblock of a
     /// `(sb_cols, sb_rows)` grid of `sb_luma` samples. A superblock moves by
     /// the weighted mean of its blocks less that of the frame, so that the
@@ -105,7 +95,8 @@ impl FrameImportance<'_> {
 pub(crate) struct SuperblockImportance<'a> {
     frame: FrameImportance<'a>,
     sum: (i64, i64),
-    superblock: Rectangle,
+    /// The source of `frame`, with the `log2` of its weight in the superblock.
+    source: Option<(&'a Activity, i32, i32)>,
     lambda: Lambda,
 }
 
@@ -114,7 +105,7 @@ impl<'a> SuperblockImportance<'a> {
         Self {
             frame,
             sum: (0, 0),
-            superblock: (0, 0, 0, 0),
+            source: None,
             lambda,
         }
     }
@@ -122,15 +113,22 @@ impl<'a> SuperblockImportance<'a> {
     /// Moves to the `superblock` luma rectangle, which codes at `lambda`.
     pub(crate) fn start(&mut self, superblock: Rectangle, lambda: Lambda) {
         (self.sum, self.lambda) = (self.frame.sum(superblock), lambda);
-        self.superblock = superblock;
+        let source = self.frame.source;
+        self.source = source.and_then(|(source, strength)| {
+            let log2 = source.log2(superblock)?;
+            Some((source, strength, log2))
+        });
     }
 
     /// The lambda of the leaf at the luma rectangle `leaf`: it moves with its
     /// blocks around the superblock as the superblock does around the frame.
     pub(crate) fn leaf_lambda(&self, leaf: Rectangle) -> Lambda {
         let importance = self.frame.lambda_log2(self.frame.sum(leaf), self.sum);
-        let source = self.frame.source_log2(leaf, self.superblock);
-        self.lambda.scaled(importance + source)
+        let source = self.source.and_then(|(source, strength, superblock)| {
+            let log2 = source.log2(leaf)?;
+            Some((superblock - log2) * strength / 100)
+        });
+        self.lambda.scaled(importance + source.unwrap_or(0))
     }
 }
 
