@@ -130,9 +130,12 @@ fn background_frames_do_not_change_the_packets() {
         config.rate_control = RateControlMode::Vbr { bitrate_kbps: 300 };
     };
     let grain = |config: &mut Config| config.film_grain = true;
+    let updates = |config: &mut Config| {
+        (config.film_grain, config.film_grain_update) = (true, true);
+    };
     let same = |_: &mut Config| ();
     let long = |config: &mut Config| config.keyint = Config::DEFAULT_KEYINT;
-    let cases: [Case<'_>; 9] = [
+    let cases: [Case<'_>; 10] = [
         ("overlapping mini-GOPs", 10, &[], &same),
         ("many mini-GOPs", 8, &[("mini_gop_size", "4")], &long),
         ("crf", 8, &[], &crf),
@@ -142,6 +145,7 @@ fn background_frames_do_not_change_the_packets() {
         ("temporal layers", 10, &[("max_tlayer_id", "2")], &same),
         ("bitrate", 10, &[], &bitrate),
         ("film grain", 10, &[], &grain),
+        ("film grain updates", 8, &SHORT, &updates),
     ];
     for (name, preset, overrides, change) in cases {
         let mut config = config(preset, overrides);

@@ -434,7 +434,7 @@ pub struct Config {
     pub tier: Option<Tier>,
     /// Film grain: every key frame codes a grain model fitted to the noise of
     /// its source (none under a threshold), and every output frame applies it
-    /// (§ 5.14, § 5.18.10.1). Off by default; TIP output frames stay off.
+    /// (§ 5.14, § 5.18.10.1). Off by default.
     pub film_grain: bool,
     /// Frequency-domain Wiener pre-denoiser strength (`0..=50`, `0` = off).
     /// Values `1..=50` denoise each input frame before coding and temporal
