@@ -123,7 +123,7 @@ inter_structs! {
         pub(super) allow_extra_ibc_range: bool, pub(super) bru_inactive: bool,
     }
     struct ScheduledRow[T: ReconSample] {
-        row: ReconRow, surface: Option<splot_recon::OwnedFrameRect<T>>, surface_written: bool, precomputed: bool, temporal: Range<usize>,
+        row: ReconRow, surface: Option<splot_recon::OwnedFrameRect<T>>, surface_written: bool, motion_folded: bool,
     }
     #[cfg_attr(test, derive(Default))]
     pub(crate) struct InterReconScratchPool[T: ReconSample] {
