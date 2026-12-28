@@ -340,18 +340,15 @@ pub(super) fn sad_offsets(
         if out.len() < least_offsets(dims.width()) {
             return false;
         }
-        if dims == BlockDims::SQUARE_8
-            && out.len() >= 18
-            && let Some(v4) = backend.and_then(SimdBackend::avx512_v4)
-            && splot_recon::encode_v4::motion::sad8x8_row_v4(v4, src, refs, out)
-        {
-            return true;
+        let size = (dims.width(), dims.height());
+        if let Some(v4) = backend.and_then(SimdBackend::avx512_v4) {
+            return splot_recon::encode_v4::motion::sad_offsets_v4(v4, src, refs, size, out);
         }
         super::encode_simd!(backend, simd => {
             let Some(t) = simd.level().as_avx2() else {
                 return false;
             };
-            match (dims.width(), dims.height()) {
+            match size {
                 (4, 4) => byte_offsets::<4, 4>(t, src, refs, out),
                 (4, 8) => byte_offsets::<4, 8>(t, src, refs, out),
                 (4, 16) => byte_offsets::<4, 16>(t, src, refs, out),

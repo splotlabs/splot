@@ -68,18 +68,19 @@ pub fn fast_bilinear_sad_v4(
     None
 }
 
-/// Byte SAD at nine or more horizontal offsets. Returns false without writing for
-/// shorter outputs, short planes or strides over 2²⁴. Each group selects reference
-/// dwords `[0,1,1,2]` and `[1,2,2,3]` for the two halves of each eight-byte row.
+/// SADs at consecutive horizontal offsets on small byte blocks. Returns false
+/// without writing for unsupported dimensions, short slices or strides over 2²⁴.
+/// For width four, selecting dwords `[2,3,3,3]` gives offsets 8 through 12 in the first five lanes.
 #[cfg(target_arch = "x86_64")]
 #[inline]
-pub fn sad8x8_row_v4(
+pub fn sad_offsets_v4(
     v4: splot_core::simd::Avx512V4,
     src: (&[u8], usize),
     refs: (&[u8], usize),
+    dims: (usize, usize),
     out: &mut [u32],
 ) -> bool {
-    crate::avx512_v4::encode_sad8x8_row(v4, src, refs, out)
+    crate::avx512_v4::encode_sad_offsets(v4, src, refs, dims, out)
 }
 
 /// Eight- or four-block ZMM `vpsadbw` HME 8x8 x 4-offset SAD (`zmul = 0`, `cols >= 4`).
@@ -425,8 +426,9 @@ pub(crate) fn fast_bilinear_sad_v4_impl(
 }
 
 #[cfg(target_arch = "x86_64")]
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-pub(crate) fn sad8x8_row_v4_impl(
+fn sad8x8_row_v4_impl(
     (src, ss): (&[u8], usize),
     (refs, rs): (&[u8], usize),
     out: &mut [u32],
@@ -479,6 +481,132 @@ pub(crate) fn sad8x8_row_v4_impl(
             return true;
         }
         x = (x + 8).min(last);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+pub(crate) fn sad_offsets_v4_impl(
+    source: (&[u8], usize),
+    reference: (&[u8], usize),
+    dims: (usize, usize),
+    out: &mut [u32],
+) -> bool {
+    if dims == (8, 8) {
+        return sad8x8_row_v4_impl(source, reference, out);
+    }
+    match dims {
+        (4, 4) => offsets::<4, 4, 1>(source, reference, out),
+        (4, 8) => offsets::<4, 8, 2>(source, reference, out),
+        (4, 16) => offsets::<4, 16, 4>(source, reference, out),
+        (4, 32) => offsets::<4, 32, 8>(source, reference, out),
+        (8, 4) => offsets::<8, 4, 1>(source, reference, out),
+        (8, 16) => offsets::<8, 16, 4>(source, reference, out),
+        (16, 4) => offsets::<16, 4, 2>(source, reference, out),
+        (16, 8) => offsets::<16, 8, 4>(source, reference, out),
+        (32, 4) => offsets::<32, 4, 4>(source, reference, out),
+        _ => false,
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
+fn offsets<const W: usize, const H: usize, const G: usize>(
+    (src, ss): (&[u8], usize),
+    (refs, rs): (&[u8], usize),
+    out: &mut [u32],
+) -> bool {
+    use crate::avx512_v4::{load_u8x16, store_u32x8};
+    use core::arch::x86_64::*;
+    const { assert!(W * H <= 256 && W.div_ceil(8) * H == G * 4 && H.is_multiple_of(4)) };
+    let need = if W == 4 { 13 } else { 9 };
+    if ss > 1 << 24
+        || rs > 1 << 24
+        || out.len() < need
+        || src.len() < (H - 1) * ss + W
+        || refs.len() < (H - 1) * rs + out.len() + W - 1
+    {
+        return false;
+    }
+    let join = |a, b, c, d| {
+        let pair = |lo, hi| _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo), hi);
+        _mm512_inserti64x4::<1>(_mm512_castsi256_si512(pair(a, b)), pair(c, d))
+    };
+    let cols = W.div_ceil(8);
+    let src = &src[..(H - 1) * ss + W];
+    let groups: [_; G] = splot_core::simd::lanes_from_fn(
+        #[inline(always)]
+        |i| {
+            let y = i / cols * 4;
+            let row = |r: usize| {
+                let p = &src[r * ss + i % cols * 8..];
+                if W == 4 {
+                    _mm_set1_epi32(i32::from_le_bytes(p.as_chunks().0[0]))
+                } else {
+                    _mm_set1_epi64x(i64::from_le_bytes(p.as_chunks().0[0]))
+                }
+            };
+            join(row(y), row(y + 1), row(y + 2), row(y + 3))
+        },
+    );
+    let costs = |sums| {
+        let q = _mm256_add_epi16(
+            _mm512_castsi512_si256(sums),
+            _mm512_extracti64x4_epi64::<1>(sums),
+        );
+        _mm256_cvtepu16_epi32(_mm_add_epi16(
+            _mm256_castsi256_si128(q),
+            _mm256_extracti128_si256::<1>(q),
+        ))
+    };
+    let last = out.len() - need;
+    let mut x = 0;
+    loop {
+        let rows = &refs[x..][..(H - 1) * rs + cols * 8 + 8];
+        let dst = &mut out[x..][..need];
+        let mut sums = [_mm512_setzero_si512(); 2];
+        let mut end = _mm512_setzero_si512();
+        let refs4: [_; G] = splot_core::simd::lanes_from_fn(
+            #[inline(always)]
+            |i| {
+                let y = i / cols * 4;
+                let row = |r: usize| load_u8x16(&rows[r * rs + i % cols * 8..].as_chunks().0[0]);
+                join(row(y), row(y + 1), row(y + 2), row(y + 3))
+            },
+        );
+        for (a, b) in groups.into_iter().zip(refs4) {
+            let lo = _mm512_dbsad_epu8::<0x94>(_mm512_shuffle_epi32::<0>(a), b);
+            if W == 4 {
+                let hi = _mm512_dbsad_epu8::<0xfe>(a, b);
+                sums[0] = _mm512_add_epi16(sums[0], lo);
+                sums[1] = _mm512_add_epi16(sums[1], hi);
+            } else {
+                let hi = _mm512_dbsad_epu8::<0xe9>(_mm512_shuffle_epi32::<0x55>(a), b);
+                sums[0] = _mm512_add_epi16(sums[0], _mm512_add_epi16(lo, hi));
+                if x == last {
+                    end = _mm512_add_epi32(end, _mm512_sad_epu8(a, b));
+                }
+            }
+        }
+        let head = costs(sums[0]);
+        store_u32x8(&mut dst.as_chunks_mut().0[0], head);
+        if W == 4 {
+            let tail = _mm256_alignr_epi32::<5>(costs(sums[1]), head);
+            store_u32x8(&mut dst[5..].as_chunks_mut().0[0], tail);
+        } else if x == last {
+            let q = _mm256_add_epi32(
+                _mm512_castsi512_si256(end),
+                _mm512_extracti64x4_epi64::<1>(end),
+            );
+            let p = _mm_add_epi32(_mm256_castsi256_si128(q), _mm256_extracti128_si256::<1>(q));
+            let tail = _mm_extract_epi32::<2>(p) as u32;
+            dst[8] = tail;
+        }
+        if x == last {
+            return true;
+        }
+        x = (x + if W == 4 { 13 } else { 8 }).min(last);
     }
 }
 
