@@ -195,14 +195,23 @@ fn check_tables_single_ref_and_scaled(be: SimdBackend) {
                 );
             }
         }
-        for xy in [[512, 0], [0, 512]] {
-            let mut prm = full_pel_params(InterpolationFilter::Bilinear, 65, 3, 0, 0, 32, 32);
+        for (w, xy) in [
+            (65, [512, 0]),
+            (65, [0, 512]),
+            (24, [256, 768]),
+            (31, [512, 0]),
+            (31, [0, 512]),
+        ] {
+            let mut prm = full_pel_params(InterpolationFilter::Bilinear, w, 3, 0, 0, 32, 32);
             [prm.start_x, prm.start_y] = xy;
-            let mut out = [0u8; 65 * 3];
-            strided_into(be, &v8, &prm, &mut out, 65).unwrap();
+            let mut out = vec![0u8; w * 3];
+            strided_into(be, &v8, &prm, &mut out, w).unwrap();
+            let expected = reference_subpel(&w8, 32, 32, &prm);
+            assert!(out.into_iter().map(u16::from).eq(expected));
+            prm.bit_depth = BitDepth::Ten;
             assert_eq!(
-                out.map(u16::from).as_slice(),
-                reference_subpel(&w8, 32, 32, &prm)
+                pred_block(be, &v16, &prm).unwrap(),
+                reference_subpel(&s16, 32, 32, &prm)
             );
         }
         let narrow = [2, 4].map(|w| [2, 4, 6, 8, 16, 34].map(|h| (w, h)));
