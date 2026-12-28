@@ -12,7 +12,17 @@ from report import rd_pair
 from tables import save
 
 KEYS = ["source", "content", "preset", "threads", "keyint"]
-MATCH = ["title_id", "input_sha256", "frames", "fps", "depth", "width", "height", "keys", "scorer_sha256"]
+MATCH = [
+    "title_id",
+    "input_sha256",
+    "frames",
+    "fps",
+    "depth",
+    "width",
+    "height",
+    "keys",
+    "scorer_sha256",
+]
 METRICS = ("xpsnr_y", "xpsnr_611", "psnr_y")
 SUMMARY = [
     *KEYS,
@@ -97,16 +107,33 @@ def compare(anchor, test, base_arm, passes, expected):
                     yield {**row, "metric": metric, "invalid": str(err)}
 
 
+def join_receipts(rows, receipts):
+    verification = {}
+    for r in receipts:
+        key = (r["id"], r["ivf_sha256"], r["frames"])
+        if key in verification or not r["raw_sha256"]:
+            raise ValueError(f"duplicate or missing decoder record {key[0]}")
+        verification[key] = r["raw_sha256"]
+    for r in rows:
+        digest = verification.get((r["id"], r["ivf_sha256"], r["frames"]))
+        if not digest or r.get("raw_sha256") and r["raw_sha256"] != digest:
+            raise ValueError(f"unverified {r['id']}")
+        r["raw_sha256"] = digest
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("out", type=Path)
     cli.add_argument("base", type=Path)
     cli.add_argument("test", type=Path)
     cli.add_argument("--anchor", default="stock")
+    cli.add_argument("--receipts", type=Path)
     cli.add_argument("--passes", default="2")
     cli.add_argument("--rates", default="250,500,1000,2000")
     args = cli.parse_args()
     base, test = map(read_csv, (args.base, args.test))
+    if args.receipts:
+        join_receipts(base, read_csv(args.receipts))
     rates = list(map(int, args.rates.split(",")))
     rows = list(
         itertools.chain.from_iterable(

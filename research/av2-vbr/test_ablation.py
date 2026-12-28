@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: 2026 Bartosz Tomczyk <bartekplus@gmail.com>
 import unittest
 
-from ablation import compare
+from ablation import compare, join_receipts
 
 
 def curve(name=""):
@@ -42,6 +42,15 @@ def curve(name=""):
 
 
 class Comparison(unittest.TestCase):
+    def test_require_the_actual_decoder_receipt(self):
+        fix = {"id": "title", "frames": "130", "ivf_sha256": "a", "raw_sha256": "b"}
+        base = [{**fix, "raw_sha256": ""}]
+        join_receipts(base, [fix])
+        self.assertEqual(base[0], fix)
+        for records in ([fix, fix], [], [{**fix, "ivf_sha256": "c"}], [{**fix, "raw_sha256": "c"}]):
+            with self.assertRaises(ValueError):
+                join_receipts(base, records)
+
     def compare(self, rows):
         return list(compare(curve(), rows, "stock", 2, [48, 96, 192, 384]))
 

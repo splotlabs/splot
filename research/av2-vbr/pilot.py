@@ -21,9 +21,29 @@ CAMERA = {
 }
 HOLD = "1e0fb93e4d9cc4635e01a326a1385ff93db7c8d6375f2eccef23816ec8f7ad88"
 TOOLS = {"splot": "splot-stock", "avmdec": "avmdec", "frame_score": "frame-score"}
+RAW = {
+    "ParkJoy": (
+        "ParkJoy_480x270_50.y4m",
+        "61bcf5d853f548bfdf75e5925582b9ef95ad1e60e9792bf4e0bb275c024d3826",
+        "cal",
+    ),
+    "SparksElevator": (
+        "SparksElevator_480x270p_5994_10bit.y4m",
+        "f40e8b7b3ee6597a2ec7e9d71a67255da6ec4e1f7864ed5ab0c1dcb539c366d7",
+        "cal",
+    ),
+    "RedKayak": (
+        "RedKayak_360_2997.y4m",
+        "01f2123abceaff05e2cf4ff945db331bce36d8f787e213d67094f37a2f5b2ac9",
+        "dev",
+    ),
+}
 
 
 def source(args, title):
+    if title in RAW and args.masters:
+        filename, sha, split = RAW[title]
+        return args.masters / filename, sha, title, split
     if title in SAMPLES:
         return (args.lab / "inputs" / (title + ".y4m"), SAMPLES[title], title, "dev")
     if title in CAMERA:
@@ -63,7 +83,7 @@ def matrix(args):
         ):
             raise ValueError("invalid pilot")
         for rate in args.rates or (
-            [250, 500, 1000, 2000] if title in CAMERA else [48, 96, 192, 384]
+            [250, 500, 1000, 2000] if title in CAMERA or title in RAW else [48, 96, 192, 384]
         ):
             ident = f"{title}-{content}-p{preset}-r{rate}-{passes}p-k{k}-t{n}"
             params = {
@@ -150,6 +170,7 @@ if __name__ == "__main__":
     parser.add_argument("--lab", type=Path, default=Path(os.environ.get("LAB", ".")))
     parser.add_argument("--stock", type=Path, default=Path(os.environ.get("RUN", ".")) / "stock")
     parser.add_argument("--patterns", type=Path)
+    parser.add_argument("--masters", type=Path)
     parser.add_argument("--presets", type=numbers, default=[8])
     parser.add_argument("--rates", type=numbers)
     parser.add_argument("--threads", type=numbers, default=[1])
