@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use crate::encoder::{CodedFrame, FrameCoder};
+use crate::encoder::CodedFrame;
 use crate::encoder_syntax::{IntraMode, ReconFrame, SharedRecon, TileRecon, frame_workspace};
 use crate::frame::{by_depth, sample_type, visible_planes};
 use crate::gop::{GopFrame, GopPlanner, GopStep};
@@ -17,7 +17,6 @@ use crate::preset::{PRESETS, PresetParams};
 use crate::{
     Config, Encoder, Packet, PixelFormat, Preset, RateControlMode, SourceFrame, SourcePlanes,
 };
-use crate::{Result, grain};
 use splot_core::annexb::parse_annex_b_obus_partial;
 use splot_core::bitio::BitReader;
 use splot_core::headers::frame::{
@@ -344,116 +343,98 @@ pub(crate) fn raw_bytes<'a>(
 type LayeredRecons = BTreeMap<(u64, u8), Vec<u8>>;
 type LayerAttempts = Vec<(u64, u8, u16)>;
 
-/// Records encoder recon bytes keyed by `(display_index, mlayer_id)` and
-/// every `(display_index, mlayer_id, qp)` coding attempt.
-struct LayeredRecording {
-    coder: Box<dyn FrameCoder + Send>,
-    bit_depth: BitDepth,
-    recons: Arc<Mutex<LayeredRecons>>,
-    attempts: Arc<Mutex<LayerAttempts>>,
+/// Reads each coding of a frame that the encoder is about to commit, or to code again, with a
+/// coder in the state before the frames that code with it.
+pub(crate) type Tap =
+    Box<dyn FnMut(&IntraFrameCoder, &SourceFrame, &GopFrame, u16, &CodedFrame) + Send>;
+
+impl CodedFrame {
+    pub(crate) fn header(&self) -> &FrameHeaderCore {
+        let coded = self.reference.as_ref().map(|reference| &reference.0);
+        let settled = self.settled.as_ref().map(|settled| settled.header());
+        let header = coded.or(settled).or(self.tip_output.as_ref());
+        header.expect("a coded frame has a header")
+    }
 }
 
-impl FrameCoder for LayeredRecording {
-    fn encode_wave(&self, wave: &[(&SourceFrame, GopFrame, u16)]) -> Result<Vec<CodedFrame>> {
-        let coded = self.coder.encode_wave(wave)?;
-        for ((_, plan, qp), frame) in wave.iter().zip(&coded) {
-            let recon = recon_bytes(frame, self.bit_depth);
-            self.recons
-                .lock()
-                .unwrap()
-                .insert((plan.display_index, plan.mlayer.get()), recon);
-            self.attempts
-                .lock()
-                .unwrap()
-                .push((plan.display_index, plan.mlayer.get(), *qp));
+/// Stands for the coding of frames in tests of the plan.
+#[derive(Clone, Copy)]
+pub(crate) struct FakeFrames {
+    /// The index of the frame that fails.
+    pub(crate) fail_at: Option<u64>,
+}
+
+impl FakeFrames {
+    /// The frame index and qp as the frame's OBUs (after `0xd0` when the frame opens a unit)
+    /// and a recon that is the source plus one.
+    pub(crate) fn code(
+        self,
+        source: &SourceFrame,
+        plan: &GopFrame,
+        qp: u16,
+    ) -> crate::error::Result<CodedFrame> {
+        if self.fail_at == Some(plan.frame_index) {
+            return Err(crate::Error::Unsupported { what: "test" });
         }
-        Ok(coded)
+        let planes = source
+            .samples()
+            .map(|plane| plane.into_iter().map(|s| s + 1).collect());
+        let recon = crate::encoder_syntax::ReconFrame::of_words(
+            source.bit_depth(),
+            crate::PixelFormat::Yuv420,
+            source.plane_sizes()[0].width(),
+            planes,
+        );
+        let mut temporal_unit = Vec::from_iter(plan.opens_temporal_unit.then_some(0xd0));
+        temporal_unit.extend([plan.frame_index as u8, qp as u8]);
+        Ok(CodedFrame {
+            temporal_unit,
+            recon: crate::encoder_syntax::SharedRecon::new(recon),
+            frame_type: plan.frame_type,
+            display_index: plan.display_index,
+            reference: None,
+            settled: None,
+            tip_output: None,
+            bru_inactive: None,
+            bru_source: None,
+            warp: None,
+            intra_cells: None,
+            trace: None,
+            global_leaves: 0,
+        })
     }
 
-    fn commit(&mut self, frame: &mut CodedFrame) -> Result<()> {
-        self.coder.commit(frame)
-    }
-
-    fn start_wave(&mut self, first: &GopFrame) -> Result<()> {
-        self.coder.start_wave(first)
-    }
-
-    fn show_existing_frame(
-        &mut self,
+    pub(crate) fn show(
         slot: u32,
         order_hint: Option<u32>,
         flags: crate::gop::ShowExistingFlags,
-        display_index: u64,
-    ) -> Result<Vec<u8>> {
-        self.coder
-            .show_existing_frame(slot, order_hint, flags, display_index)
-    }
-
-    fn set_block_importance(&mut self, importance: crate::tpl::BlockImportance) {
-        self.coder.set_block_importance(importance);
-    }
-
-    fn pool(&self) -> Option<splot_parallel::WorkerPool> {
-        self.coder.pool()
-    }
-
-    fn wants_global_motion(&self) -> bool {
-        self.coder.wants_global_motion()
-    }
-
-    fn set_global_motion(&mut self, models: crate::global_motion::GlobalModels) {
-        self.coder.set_global_motion(models);
-    }
-
-    fn set_open_loop_motion(&mut self, motion: crate::lookahead::OpenLoopMotion) {
-        self.coder.set_open_loop_motion(motion);
-    }
-
-    fn set_steady_frames(&mut self, frames: Vec<u64>) {
-        self.coder.set_steady_frames(frames);
-    }
-
-    fn start_sequence(&mut self, first: grain::GrainInput<'_>) -> Result<()> {
-        self.coder.start_sequence(first)
-    }
-
-    fn plan_grain(&mut self, step: &GopStep, input: grain::GrainInput<'_>) -> Result<()> {
-        self.coder.plan_grain(step, input)
-    }
-
-    fn set_decision_trace(&mut self, spec: Option<crate::trace::FrameSpec>) {
-        self.coder.set_decision_trace(spec);
-    }
-
-    fn set_sequence_start(&mut self, next_frame: u64, display_index: u64) {
-        self.coder.set_sequence_start(next_frame, display_index);
-    }
-
-    fn emit_bridges(
-        &mut self,
-        plan: &mut GopFrame,
-        target: splot_core::headers::frame::FrameSize,
-        protected_slots: u32,
-    ) -> Result<Vec<u8>> {
-        self.coder.emit_bridges(plan, target, protected_slots)
+    ) -> Vec<u8> {
+        let mut unit = Vec::from_iter(flags.opens_temporal_unit.then_some(0xd0));
+        unit.extend([0x5e, slot as u8]);
+        unit.extend(order_hint.map(|hint| hint as u8));
+        unit
     }
 }
 
+/// The encoder recon bytes keyed by `(display_index, mlayer_id)` and every
+/// `(display_index, mlayer_id, qp)` coding attempt.
 pub(crate) fn encode_layers_with_attempts(
     cfg: &Config,
     frames: impl IntoIterator<Item = SourceFrame>,
 ) -> (Vec<Packet>, LayeredRecons, LayerAttempts) {
-    let recons = Arc::default();
-    let attempts = Arc::default();
+    let recons: Arc<Mutex<LayeredRecons>> = Arc::default();
+    let attempts: Arc<Mutex<LayerAttempts>> = Arc::default();
+    let (bit_depth, seen) = (cfg.bit_depth, (Arc::clone(&recons), Arc::clone(&attempts)));
     let encoder = Encoder::new(cfg.clone()).unwrap();
-    let mut encoder = encoder.with_wrapped_coders(|coder| {
-        Box::new(LayeredRecording {
-            coder,
-            bit_depth: cfg.bit_depth,
-            recons: Arc::clone(&recons),
-            attempts: Arc::clone(&attempts),
-        })
-    });
+    let mut encoder = encoder.with_tap(Box::new(move |_, _, plan, qp, frame| {
+        let (display_index, mlayer) = (plan.display_index, plan.mlayer.get());
+        let recon = recon_bytes(frame, bit_depth);
+        seen.0
+            .lock()
+            .unwrap()
+            .insert((display_index, mlayer), recon);
+        seen.1.lock().unwrap().push((display_index, mlayer, qp));
+    }));
     let mut packets = Vec::new();
     for frame in frames {
         encoder.send_frame(frame).unwrap();
@@ -585,11 +566,7 @@ pub(crate) fn encode_ippp_with_recon(
         } else {
             Vec::new()
         };
-        let mut coded = coder
-            .encode_wave(&[(coded_source, plan, qp)])
-            .unwrap()
-            .pop()
-            .unwrap();
+        let mut coded = coder.code_planned(coded_source, &plan, qp).unwrap();
         coder.commit(&mut coded).unwrap();
         recons.push(recon_bytes(&coded, config.bit_depth));
         units.push(if bridges.is_empty() {

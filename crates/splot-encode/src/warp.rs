@@ -405,7 +405,6 @@ impl WarpGate {
 mod tests {
     use super::*;
     use crate::config::{Config, RateControlMode};
-    use crate::encoder::FrameCoder;
     use crate::frame::SourceFrame;
     use crate::test_support::{
         assert_same_samples, avm_decode, decode, encode_units, required_avm_decoder,
@@ -517,10 +516,9 @@ mod tests {
         };
         let mut coder = crate::intra_frame::IntraFrameCoder::with_preset(&cfg, &preset).unwrap();
         let frame0 = gentle_zoom_frame(&cfg, 0);
-        let mut wave = coder
-            .encode_wave(&[(&frame0, crate::gop::plan(0, cfg.keyint), 80)])
-            .unwrap();
-        coder.commit(&mut wave[0]).unwrap();
+        let key = crate::gop::plan(0, cfg.keyint);
+        let mut coded = coder.code_planned(&frame0, &key, 80).unwrap();
+        coder.commit(&mut coded).unwrap();
         let plan = crate::gop::plan(1, cfg.keyint);
         let core = plan
             .header(

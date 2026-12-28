@@ -40,10 +40,7 @@ pub(crate) enum BruPrepared {
 #[cold]
 #[inline(never)]
 pub(crate) fn prepare_bru_frame(
-    (coder, state): (
-        &crate::intra_frame::IntraFrameCoder,
-        &crate::intra_frame::CodedState,
-    ),
+    coder: &crate::intra_frame::IntraFrameCoder,
     source: &SourceFrame,
     plan: &GopFrame,
     qindex: u32,
@@ -53,7 +50,7 @@ pub(crate) fn prepare_bru_frame(
     match plan_bru_frame(
         source,
         plan,
-        &state.references,
+        &coder.state.references,
         coder.slot0_source.as_ref(),
         coder.superblock_grid(plan, source),
         (qindex, coder.bit_depth, coder.chroma),
@@ -64,7 +61,7 @@ pub(crate) fn prepare_bru_frame(
         }),
         BruFramePlan::Inactive => Ok(BruPrepared::Inactive(Box::new(code_bru_inactive_frame(
             &coder.sequence,
-            &state.references,
+            &coder.state.references,
             plan,
             (qindex, tools.0),
             (key_obus, coder.xlayer),
@@ -72,7 +69,7 @@ pub(crate) fn prepare_bru_frame(
         BruFramePlan::Active { sb_modes, sb_cols } => {
             let params = resolve_bru_active(
                 &coder.sequence,
-                &state.references,
+                &coder.state.references,
                 plan,
                 (qindex, source.plane_sizes()[0], coder.chroma),
                 (&sb_modes, sb_cols),

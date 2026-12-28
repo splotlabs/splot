@@ -104,102 +104,71 @@ fn avm_decodes_32_frame_mini_gops_like_splot() {
     assert!(avm == stream.recon, "AVM output differs");
 }
 
-/// Two mini-GOPs coded as one wave, where frames start as soon as their
-/// references are coded, give the bytes of the same frames coded one by one,
-/// which also see the frames that they do not reference.
+/// The frames of overlapping mini-GOPs, which start as soon as their references are coded, give
+/// the bytes of the same frames coded one by one, which also see the frames that they do not
+/// reference.
 #[test]
-fn a_wave_of_two_mini_gops_codes_as_its_frames_one_by_one() {
-    let units = |layers: u8, threads: usize, whole: bool| {
-        let mut config = config(160, 64, BitDepth::Eight, 8, 160);
-        config.threads = crate::ThreadCount::from(threads);
-        let mut coder = IntraFrameCoder::new(&config).unwrap();
-        let mut planner = crate::gop::GopPlanner::new(config.keyint, 8)
-            .with_reference_layers(layers)
-            .with_free_siblings(true);
-        let mut units = Vec::new();
-        for lens in [&[1][..], &[8, 8]] {
-            let plans: Vec<GopFrame> = lens
-                .iter()
-                .flat_map(|&len| planner.plan(len).unwrap())
-                .filter_map(|step| match step {
-                    crate::gop::GopStep::Code(plan) => Some(plan),
-                    crate::gop::GopStep::ShowExisting { .. } => None,
-                })
-                .collect();
-            let sources: Vec<SourceFrame> = plans
-                .iter()
-                .map(|plan| pan_frame(&config, plan.display_index as u32))
-                .collect();
-            let jobs: Vec<_> = sources
-                .iter()
-                .zip(plans)
-                .map(|(s, p)| (s, p, 160))
-                .collect();
-            for wave in jobs.chunks(if whole { jobs.len() } else { 1 }) {
-                for mut frame in coder.encode_wave(wave).unwrap() {
-                    coder.commit(&mut frame).unwrap();
-                    units.push(frame.temporal_unit);
-                }
-            }
-        }
-        units
-    };
+fn frames_of_overlapping_mini_gops_code_as_one_by_one() {
     each_case([1, 2], |layers| {
-        let one_by_one = units(layers, 1, false);
-        assert_eq!(one_by_one.len(), 17);
         for threads in [1, 3] {
-            let wave = units(layers, threads, true);
-            assert!(wave == one_by_one, "{layers} layers, {threads} threads");
+            let mut config = config(160, 64, BitDepth::Eight, 8, 160);
+            config.threads = crate::ThreadCount::from(threads);
+            let layers = ("reference_layers".into(), format!("{layers}"));
+            config.preset_overrides.push(layers.clone());
+            let mut alone = None;
+            let tap: Tap = Box::new(move |coder, source, plan, qp, frame| {
+                let alone = alone.get_or_insert_with(|| coder.fork().unwrap());
+                alone.window = coder.window.clone();
+                let mut coded = alone.code_planned(source, plan, qp).unwrap();
+                let same = coded.temporal_unit == frame.temporal_unit;
+                assert!(same, "{layers:?}, {threads} threads: {plan:?}");
+                alone.commit(&mut coded).unwrap();
+            });
+            let mut encoder = Encoder::new(config.clone()).unwrap().with_tap(tap);
+            for index in 0..17 {
+                encoder.send_frame(pan_frame(&config, index)).unwrap();
+            }
+            encoder.flush().unwrap();
+            let units = core::iter::from_fn(|| encoder.receive_packet().unwrap());
+            assert_eq!(units.count(), 17);
         }
     });
 }
 
-/// Codes with [`IntraFrameCoder`] and records the frames of each wave.
-struct WaveRecording {
-    coder: IntraFrameCoder,
-    costs: Vec<u64>,
-    seen: Arc<std::sync::Mutex<Vec<Vec<u64>>>>,
-}
-
-impl FrameCoder for WaveRecording {
-    fn encode_wave(&self, wave: &[(&SourceFrame, GopFrame, u16)]) -> Result<Vec<CodedFrame>> {
-        let frames: Vec<u64> = wave.iter().map(|(_, plan, _)| plan.display_index).collect();
-        for (_, plan, _) in wave {
-            let (frame, top) = (plan.display_index, plan.layer == 0);
-            assert_eq!(self.costs.contains(&frame), top, "{:?}", self.costs);
+/// Codes the frames of `make` in the waves that a decision trace asks for, and gives the units,
+/// the encoder recon and, for each wave, what `of` finds in its frames.
+fn wave_stream_of(
+    config: &Config,
+    count: u32,
+    make: &dyn Fn(&Config, u32) -> SourceFrame,
+    of: fn(&IntraFrameCoder, &GopFrame) -> Option<u64>,
+) -> (Vec<Vec<u8>>, Vec<u8>, Vec<Vec<u64>>) {
+    type Seen = (BTreeMap<u64, Vec<u8>>, BTreeMap<u64, Vec<u64>>);
+    let seen: Arc<Mutex<Seen>> = Arc::default();
+    let (tapped, bit_depth) = (Arc::clone(&seen), config.bit_depth);
+    let encoder = Encoder::new(config.clone()).unwrap();
+    let mut encoder = encoder.with_tap(Box::new(move |coder, _, plan, _, frame| {
+        let mut seen = tapped.lock().unwrap();
+        seen.0
+            .insert(plan.display_index, recon_bytes(frame, bit_depth));
+        let wave = seen.1.entry(coder.past.frames).or_default();
+        wave.extend(of(coder, plan));
+    }));
+    encoder.start_decision_trace(crate::trace::DecisionTraceRequest::new(0..0, 1, 1));
+    let mut units = Vec::new();
+    for index in 0..=count {
+        if index == count {
+            encoder.flush().unwrap();
+        } else {
+            encoder.send_frame(make(config, index)).unwrap();
         }
-        self.seen.lock().unwrap().push(frames);
-        self.coder.encode_wave(wave)
+        while let Some(packet) = encoder.receive_packet().unwrap() {
+            units.push(packet.data);
+        }
     }
-
-    fn commit(&mut self, frame: &mut CodedFrame) -> Result<()> {
-        self.coder.commit(frame)
-    }
-
-    fn start_wave(&mut self, first: &GopFrame) -> Result<()> {
-        self.coder.start_wave(first)
-    }
-
-    fn show_existing_frame(
-        &mut self,
-        slot: u32,
-        order_hint: Option<u32>,
-        flags: crate::gop::ShowExistingFlags,
-        display_index: u64,
-    ) -> Result<Vec<u8>> {
-        self.coder
-            .show_existing_frame(slot, order_hint, flags, display_index)
-    }
-
-    fn set_steady_frames(&mut self, frames: Vec<u64>) {
-        self.coder.set_steady_frames(frames);
-    }
-
-    fn set_block_importance(&mut self, importance: crate::tpl::BlockImportance) {
-        self.costs = importance.frames.keys().copied().collect();
-        assert!(self.costs.len() <= 4, "{:?}", self.costs);
-        self.coder.set_block_importance(importance);
-    }
+    let (recon, waves) = core::mem::take(&mut *seen.lock().unwrap());
+    let recon = recon.into_values().flatten().collect();
+    (units, recon, waves.into_values().collect())
 }
 
 /// Under `reference_layers` the frames between two base frames code with the
@@ -239,84 +208,15 @@ fn coded_waves(warp: &str) -> Vec<Vec<u64>> {
         ]
         .map(|(k, v)| (k.into(), v.into())),
     );
-    let waves: Arc<std::sync::Mutex<Vec<Vec<u64>>>> = Arc::default();
-    let coder = WaveRecording {
-        coder: IntraFrameCoder::new(&config).unwrap(),
-        costs: Vec::new(),
-        seen: Arc::clone(&waves),
+    let of = |coder: &IntraFrameCoder, plan: &GopFrame| {
+        let costs = &coder.window.importance.frames;
+        let is_known = costs.contains_key(&plan.display_index);
+        assert_eq!(is_known, plan.layer == 0, "{:?}", costs.keys());
+        assert!(costs.len() <= 4, "{:?}", costs.keys());
+        Some(plan.display_index)
     };
-    let mut encoder = Encoder::with_coder(config.clone(), Box::new(coder)).unwrap();
-    for index in 0..34 {
-        encoder.send_frame(pan_frame(&config, 2 * index)).unwrap();
-    }
-    encoder.flush().unwrap();
-    while encoder.receive_packet().unwrap().is_some() {}
-    waves.lock().unwrap().clone()
-}
-
-struct PyramidRecorder {
-    coder: IntraFrameCoder,
-    bit_depth: BitDepth,
-    recon: Arc<std::sync::Mutex<std::collections::BTreeMap<u64, Vec<u8>>>>,
-    /// The base frames of each wave.
-    bases: Arc<std::sync::Mutex<Vec<Vec<u64>>>>,
-}
-
-impl FrameCoder for PyramidRecorder {
-    fn encode_wave(&self, wave: &[(&SourceFrame, GopFrame, u16)]) -> Result<Vec<CodedFrame>> {
-        let coded = self.coder.encode_wave(wave)?;
-        let bases = wave.iter().filter(|(_, plan, _)| plan.layer == 0);
-        let bases = bases.map(|(_, plan, _)| plan.display_index).collect();
-        self.bases.lock().unwrap().push(bases);
-        let mut recon = self.recon.lock().unwrap();
-        for ((_, plan, _), frame) in wave.iter().zip(&coded) {
-            recon.insert(plan.display_index, recon_bytes(frame, self.bit_depth));
-        }
-        Ok(coded)
-    }
-
-    fn commit(&mut self, frame: &mut CodedFrame) -> Result<()> {
-        self.coder.commit(frame)
-    }
-
-    fn start_wave(&mut self, first: &GopFrame) -> Result<()> {
-        self.coder.start_wave(first)
-    }
-
-    fn show_existing_frame(
-        &mut self,
-        slot: u32,
-        order_hint: Option<u32>,
-        flags: crate::gop::ShowExistingFlags,
-        display_index: u64,
-    ) -> Result<Vec<u8>> {
-        self.coder
-            .show_existing_frame(slot, order_hint, flags, display_index)
-    }
-
-    fn set_block_importance(&mut self, importance: crate::tpl::BlockImportance) {
-        self.coder.set_block_importance(importance);
-    }
-
-    fn set_steady_frames(&mut self, frames: Vec<u64>) {
-        self.coder.set_steady_frames(frames);
-    }
-
-    fn set_global_motion(&mut self, models: crate::global_motion::GlobalModels) {
-        self.coder.set_global_motion(models);
-    }
-
-    fn wants_global_motion(&self) -> bool {
-        self.coder.wants_global_motion()
-    }
-
-    fn set_open_loop_motion(&mut self, motion: crate::lookahead::OpenLoopMotion) {
-        self.coder.set_open_loop_motion(motion);
-    }
-
-    fn pool(&self) -> Option<splot_parallel::WorkerPool> {
-        self.coder.pool()
-    }
+    let frames = |config: &Config, index| pan_frame(config, 2 * index);
+    wave_stream_of(&config, 34, &frames, of).2
 }
 
 fn pyramid_stream(
@@ -328,36 +228,9 @@ fn pyramid_stream(
     config.threads = crate::ThreadCount::from(threads);
     config
         .preset_overrides
-        .push(("tpl_delta_q".into(), "100".into()));
-    let recon: Arc<std::sync::Mutex<std::collections::BTreeMap<u64, Vec<u8>>>> = Arc::default();
-    let bases: Arc<std::sync::Mutex<Vec<Vec<u64>>>> = Arc::default();
-    let coder = PyramidRecorder {
-        coder: IntraFrameCoder::new(&config).unwrap(),
-        bit_depth: config.bit_depth,
-        recon: Arc::clone(&recon),
-        bases: Arc::clone(&bases),
-    };
-    let mut encoder =
-        Encoder::with_coder_tpl_pyramid(config.clone(), Box::new(coder), true).unwrap();
-    let mut units = Vec::new();
-    for index in 0..count {
-        encoder.send_frame(make(&config, index)).unwrap();
-        while let Some(packet) = encoder.receive_packet().unwrap() {
-            units.push(packet.data);
-        }
-    }
-    encoder.flush().unwrap();
-    while let Some(packet) = encoder.receive_packet().unwrap() {
-        units.push(packet.data);
-    }
-    let recon = recon
-        .lock()
-        .unwrap()
-        .values()
-        .flat_map(|bytes| bytes.iter().copied())
-        .collect();
-    let bases = bases.lock().unwrap().clone();
-    (units, recon, bases)
+        .extend([("tpl_delta_q", "100"), ("tpl_pyramid", "1")].map(|(k, v)| (k.into(), v.into())));
+    let of = |_: &IntraFrameCoder, plan: &GopFrame| (plan.layer == 0).then_some(plan.display_index);
+    wave_stream_of(&config, count, make, of)
 }
 
 /// A pan with a scene cut at frame 27.

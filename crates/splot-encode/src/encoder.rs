@@ -22,7 +22,7 @@ use crate::cancel::CancelToken;
 use crate::config::{Config, ContentClass, RateControlMode};
 use crate::error::{Error, Result, coding};
 use crate::frame::{SourceFrame, by_depth};
-use crate::gop::{self, GopFrame, GopPlanner, GopStep, ShowExistingFlags};
+use crate::gop::{GopFrame, GopPlanner, GopStep, ShowExistingFlags};
 use crate::grain::GrainInput;
 use crate::intra_frame::IntraFrameCoder;
 use crate::lookahead::Lookahead;
@@ -34,10 +34,7 @@ use crate::rate_control::{
 };
 use crate::stats::FrameStats;
 use crate::tpl;
-use crate::trace::{
-    Capture, CommittedFrame, DecisionTrace, DecisionTraceRequest, DecisionTraceStop, FrameAttempt,
-    FrameOutcome, FrameSpec, FrameTrace,
-};
+use crate::trace::{Capture, DecisionTrace, DecisionTraceRequest, DecisionTraceStop, FrameTrace};
 use crate::xpsnr::{Activity, Quality};
 
 /// One AV2 temporal unit.
@@ -99,7 +96,7 @@ pub(crate) type CodedReference = (
     Option<u64>,
 );
 
-/// The output of a [`FrameCoder`] for one frame.
+/// The output of an [`IntraFrameCoder`] for one frame.
 pub(crate) struct CodedFrame {
     /// The frame's OBUs, after a temporal delimiter when the plan opens a
     /// temporal unit; a key frame also repeats the sequence header.
@@ -110,13 +107,12 @@ pub(crate) struct CodedFrame {
     pub(crate) frame_type: FrameType,
     /// The display index of the frame's plan.
     pub(crate) display_index: u64,
-    /// What [`FrameCoder::commit`] stores.
+    /// What [`IntraFrameCoder::commit`] stores.
     pub(crate) reference: Option<CodedReference>,
-    /// What the slots keep of `reference`, which it took, when another frame of
-    /// the wave coded against the frame.
+    /// What the slots keep of `reference`, which it took.
     pub(crate) settled: Option<Arc<crate::coded_state::SlotFrame>>,
     /// The header of a `TIP_FRAME_AS_OUTPUT` frame, which
-    /// [`FrameCoder::commit`] records in place of `reference`.
+    /// [`IntraFrameCoder::commit`] records in place of `reference`.
     pub(crate) tip_output: Option<FrameHeaderCore>,
     /// The header and layers of a whole-frame inactive BRU frame
     /// (`use_bru = 1, bru_inactive = 1`), committed in place of `reference`.
@@ -136,86 +132,10 @@ pub(crate) struct CodedFrame {
     pub(crate) global_leaves: usize,
 }
 
-/// Codes the frames and show-existing frames of the plan, in coding order.
-pub(crate) trait FrameCoder {
-    /// Starts the sequence at coding index `next_frame` and `display_index`.
-    fn set_sequence_start(&mut self, _next_frame: u64, _display_index: u64) {}
-    /// Codes each `(source, plan, qp)` of one wave, in coding order, against the
-    /// committed references and the frames before it in the wave; a frame starts
-    /// when its references are coded.
-    fn encode_wave(&self, wave: &[(&SourceFrame, GopFrame, u16)]) -> Result<Vec<CodedFrame>>;
-    /// Stores a frame of [`Self::encode_wave`] in the references, in coding order.
-    fn commit(&mut self, frame: &mut CodedFrame) -> Result<()>;
-    /// A temporal delimiter (when `opens_temporal_unit`), the metadata OBUs of
-    /// the output frame `display_index` and the show-existing frame that
-    /// outputs the frame in `slot`, with the explicit `order_hint` when given,
-    /// as an `OBU_LEADING_SEF` when `leading`.
-    fn show_existing_frame(
-        &mut self,
-        slot: u32,
-        order_hint: Option<u32>,
-        flags: ShowExistingFlags,
-        display_index: u64,
-    ) -> Result<Vec<u8>>;
-    /// Makes the reference changes the decoder makes at the header of
-    /// `first`, the first frame of a wave, before the wave codes: the end of
-    /// the leading frames of an open-loop key frame at a regular frame
-    /// (§ 5.18.1) and the restricted references of a restricted switch frame
-    /// (§ 5.18.2).
-    fn start_wave(&mut self, first: &GopFrame) -> Result<()>;
-    /// Emits `OBU_BRIDGE_FRAME`s (plus a leading temporal delimiter when
-    /// `plan.opens_temporal_unit`) before coding a down-scaled inter frame.
-    fn emit_bridges(
-        &mut self,
-        _plan: &mut GopFrame,
-        _target: splot_core::headers::frame::FrameSize,
-        _protected_slots: u32,
-    ) -> Result<Vec<u8>> {
-        Ok(Vec::new())
-    }
-    /// Fits the sequence to `first`, the first frame in display order, before
-    /// any frame is coded.
-    fn start_sequence(&mut self, _first: GrainInput<'_>) -> Result<()> {
-        Ok(())
-    }
-    /// Plans the film grain of `step` from its source before a filter, which would smooth the
-    /// noise. The steps come in coding order.
-    fn plan_grain(&mut self, _step: &GopStep, _input: GrainInput<'_>) -> Result<()> {
-        Ok(())
-    }
-    /// Receives the block importances of the next frames to code, which
-    /// replace the previous ones.
-    fn set_block_importance(&mut self, _importance: tpl::BlockImportance) {}
-    /// Whether the coder codes global motion models.
-    fn wants_global_motion(&self) -> bool {
-        false
-    }
-    /// Receives the global motion models of the next frames to code, which
-    /// replace the previous ones.
-    fn set_global_motion(&mut self, _models: crate::global_motion::GlobalModels) {}
-    /// Receives the open-loop motion of the next frames to code, which
-    /// replaces the previous one.
-    fn set_open_loop_motion(&mut self, _motion: crate::lookahead::OpenLoopMotion) {}
-    /// Receives the display indices of the next frames to code that need no
-    /// BAWP, which replace the previous ones.
-    fn set_steady_frames(&mut self, _frames: Vec<u64>) {}
-    /// The worker pool the coder runs on, which the lookahead shares.
-    fn pool(&self) -> Option<splot_parallel::WorkerPool> {
-        None
-    }
-    /// The coder whose frames can go on the line of [`flight`]; `None` codes waves.
-    fn as_intra(&mut self) -> Option<&mut IntraFrameCoder> {
-        None
-    }
-    /// Receives what the next frames collect for the decision trace.
-    fn set_decision_trace(&mut self, _trace: Option<FrameSpec>) {}
-}
-
-/// The mini-GOPs in coding: [`Encoder::receive_packet`] codes them one wave at a
-/// time. With [`RowSettings::overlap`] the frames after the last base frame code
-/// in one wave with the next mini-GOPs. The steps of a whole mini-GOP go on the
-/// line of [`flight`] where the frames code in the background; it stays here as
-/// long as in the waves, so that the next plan is the same.
+/// The mini-GOPs in coding: [`Encoder::receive_packet`] takes them one wave at a
+/// time. With [`RowSettings::overlap`] the frames after the last base frame are
+/// of one wave with the next mini-GOPs. The steps of a whole mini-GOP go on the
+/// line of [`flight`] at once unless their plan needs earlier results.
 struct MiniGop {
     frames: Vec<Arc<SourceFrame>>,
     /// Pre-denoise source frames matching `frames` when
@@ -230,6 +150,9 @@ struct MiniGop {
     launched: usize,
 }
 
+/// An input frame and its original, if [`Config::denoise_noise_level`] is above 0.
+type InputFrame<'a> = (&'a Arc<SourceFrame>, Option<&'a SourceFrame>);
+
 impl MiniGop {
     fn steps_left(&self) -> &[GopStep] {
         self.steps.get(self.position..).unwrap_or(&[])
@@ -240,8 +163,8 @@ impl MiniGop {
     fn input<'a>(
         &'a self,
         display_index: u64,
-        last: Option<GrainInput<'a>>,
-    ) -> Result<GrainInput<'a>> {
+        last: Option<InputFrame<'a>>,
+    ) -> Result<InputFrame<'a>> {
         if let Some(last) = last.filter(|_| display_index + 1 == self.first) {
             return Ok(last);
         }
@@ -252,7 +175,7 @@ impl MiniGop {
             what: "a plan outside its mini-GOP",
         })?;
         let original = index.and_then(|index| self.originals.get(index));
-        Ok(GrainInput::new(frame, original))
+        Ok((frame, original))
     }
 
     /// The first frame in display order that is not coded and output.
@@ -285,7 +208,7 @@ pub struct Encoder {
     config: Config,
     /// [`Config::coded`] when the configuration resizes its frames.
     resized: Option<Config>,
-    coder: Box<dyn FrameCoder + Send>,
+    coder: IntraFrameCoder,
     rate_control: Box<dyn RateController + Send>,
     custom_rate_control: bool,
     stats_sink: Option<StatsSink>,
@@ -323,6 +246,8 @@ pub struct Encoder {
     last_qindex: Option<u16>,
     /// The decoder buffer of [`RateControlMode::CappedCrf`] and [`RateControlMode::Cbr`].
     buffer: Option<DecoderBuffer>,
+    #[cfg(test)]
+    tap: Option<crate::test_support::Tap>,
     /// The mini-GOP whose next wave [`Self::receive_packet`] codes.
     coding: Option<MiniGop>,
     /// The OBUs of the frames coded since the last emitted packet.
@@ -418,55 +343,6 @@ impl Encoder {
         ))
     }
 
-    /// The encoder with `wrap` around the frame coder of each preset row.
-    #[cfg(test)]
-    pub(crate) fn with_wrapped_coders(
-        mut self,
-        wrap: impl Fn(Box<dyn FrameCoder + Send>) -> Box<dyn FrameCoder + Send>,
-    ) -> Self {
-        self.coder = wrap(self.coder);
-        self.other = self.other.map(|mut row| {
-            row.coder = wrap(row.coder);
-            row
-        });
-        self
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_coder(config: Config, coder: Box<dyn FrameCoder + Send>) -> Result<Self> {
-        let params = config.override_preset(config.preset.params())?;
-        let tpl_pyramid = effective_tpl_pyramid(&config, &params, false);
-        Self::with_coder_tpl_pyramid(config, coder, tpl_pyramid)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn with_coder_tpl_pyramid(
-        config: Config,
-        coder: Box<dyn FrameCoder + Send>,
-        tpl_pyramid: bool,
-    ) -> Result<Self> {
-        let rate_control = rate_controller(&config)?;
-        let params = config.override_preset(config.preset.params())?;
-        let resized = config.resized();
-        let handles = (CancelToken::default(), Progress::default());
-        let row = RowSetup::new(
-            (&config, resized.as_ref().unwrap_or(&config)),
-            &params,
-            coder,
-            (false, tpl_pyramid),
-            (&handles.0, None),
-            crate::simd_backend(),
-        )?;
-        let rate_control = (rate_control, false);
-        Ok(Self::with_rows(
-            (config, [params; 2]),
-            resized,
-            (row, None),
-            rate_control,
-            handles,
-        ))
-    }
-
     #[cold]
     fn with_rows(
         (config, presets): (Config, [PresetParams; 2]),
@@ -496,6 +372,8 @@ impl Encoder {
             steady_frames: Vec::new(),
             last_qindex: None,
             buffer: DecoderBuffer::new(&config),
+            #[cfg(test)]
+            tap: None,
             resized,
             config,
             coder: row.coder,
@@ -910,8 +788,9 @@ impl Encoder {
             if waiting.is_some() {
                 self.extend_run(ended)?;
             }
-            if let Some(mini_gop) = self.coding.take() {
-                self.coding = self.code_wave(mini_gop)?;
+            if let Some(mut mini_gop) = self.coding.take() {
+                self.launch(&mut mini_gop)?;
+                self.coding = self.next_wave_of(mini_gop);
             } else {
                 self.planner.set_window(self.row.lookahead_frames);
                 let key = self.planner.next_key() == self.planner.next_display();
@@ -1227,8 +1106,7 @@ impl Encoder {
     }
 
     /// Plans the next `len` queued frames, the next frames of the plan, as
-    /// the mini-GOP that [`Self::code_wave`] codes after the frames left in
-    /// [`Self::coding`].
+    /// the mini-GOP that codes after the frames left in [`Self::coding`].
     fn start_mini_gop(&mut self, mut len: usize) -> Result<()> {
         if self.row.dynamic_mini_gop
             && len > 4
@@ -1349,189 +1227,6 @@ impl Encoder {
         Ok(())
     }
 
-    /// Codes the next wave of `mini_gop` into ready packets and returns the
-    /// mini-GOP while it has more waves.
-    fn code_wave(&mut self, mut mini_gop: MiniGop) -> Result<Option<MiniGop>> {
-        if self.launch(&mut mini_gop)? {
-            return Ok(self.next_wave_of(mini_gop));
-        }
-        let wave = gop::next_wave(mini_gop.steps_left(), self.row.overlap);
-        let mut planned = Vec::new();
-        for step in wave {
-            if let GopStep::Code(plan) = *step {
-                planned.push((plan, self.frame_qp(&plan)?));
-            }
-        }
-        let mut filtered = self.temporal_filter(&planned, &mini_gop.frames, mini_gop.first);
-        self.cancel.check()?;
-        let wave_resized = if self.config.resize_schedule.is_empty() {
-            crate::resize::WaveResized::default()
-        } else {
-            let last = self.last_coded.as_deref();
-            let last = last.map(|last| GrainInput::new(last, self.last_coded_original.as_ref()));
-            let input = |display_index| mini_gop.input(display_index, last);
-            crate::resize::WaveResized::build(
-                self.lookahead.backend,
-                &self.config,
-                wave,
-                &planned,
-                &mut filtered,
-                |display_index| Ok(input(display_index)?.frame),
-                |display_index| input(display_index).ok()?.original,
-            )?
-        };
-        self.plan_grain(&mini_gop, wave, &wave_resized)?;
-        let raw_source = |display_index: u64| -> Result<&SourceFrame> {
-            match wave_resized.raw(display_index) {
-                Some(frame) => Ok(frame),
-                None => Ok(mini_gop.input(display_index, None)?.frame),
-            }
-        };
-        let mut jobs = Vec::new();
-        for (&(plan, qp), filtered) in planned.iter().zip(&filtered) {
-            let raw = raw_source(plan.display_index)?;
-            let frame = filtered.as_ref().unwrap_or(raw);
-            jobs.push((frame, plan, qp));
-        }
-        if let Some((_, first, _)) = jobs.first() {
-            self.coder.start_wave(first)?;
-        }
-        self.coder
-            .set_decision_trace(self.trace.as_ref().and_then(Capture::spec));
-        let mut parallel_coded = if self.config.bridge_frames {
-            None
-        } else {
-            Some(self.coder.encode_wave(&jobs)?.into_iter())
-        };
-        let mut next_job = 0usize;
-        for (done, step) in wave.iter().enumerate() {
-            let left = mini_gop.steps_left().get(done..).unwrap_or(&[]);
-            match *step {
-                GopStep::Code(_) => {
-                    let (coded_source, mut plan, qp) =
-                        jobs.get(next_job).copied().ok_or(Error::Unsupported {
-                            what: "a wave with fewer coded frames than planned",
-                        })?;
-                    next_job += 1;
-                    let (bridge_prefix, coded) = if let Some(iter) = parallel_coded.as_mut() {
-                        (
-                            Vec::new(),
-                            iter.next().ok_or(Error::Unsupported {
-                                what: "a wave with fewer coded frames than planned",
-                            })?,
-                        )
-                    } else {
-                        let size = coded_source.plane_sizes()[0];
-                        let protected = crate::bridge::protected_sef_slots(
-                            plan.refresh_frame_flags,
-                            left.get(1..).unwrap_or(&[]),
-                            self.planner.pending_sef_slot(),
-                        );
-                        let bridges = self.coder.emit_bridges(
-                            &mut plan,
-                            splot_core::headers::frame::FrameSize::new(
-                                size.width() as u32,
-                                size.height() as u32,
-                            ),
-                            protected,
-                        )?;
-                        let mut coded = self
-                            .coder
-                            .encode_wave(&[(coded_source, plan, qp)])?
-                            .pop()
-                            .ok_or(Error::Unsupported {
-                                what: "a wave with fewer coded frames than planned",
-                            })?;
-                        prepend_bytes(&bridges, &mut coded.temporal_unit);
-                        (bridges, coded)
-                    };
-                    let (mut later, crosses) = frames_later_in_unit(left);
-                    if crosses {
-                        later.0 += self.planner.next_hidden_before_flush(
-                            self.pending.len(),
-                            self.state == State::Flushed,
-                        );
-                    }
-                    let room = self.frame_room(&plan, later);
-                    let (qp, mut coded) =
-                        self.fit_room((coded_source, plan, qp), coded, room, &bridge_prefix)?;
-                    let frame = raw_source(plan.display_index)?;
-                    let committed = FrameOutcome::Committed(CommittedFrame {
-                        frame_type: coded.frame_type,
-                        packet: self.packets,
-                        offset: self.tu_data.len(),
-                        tip_output: coded.tip_output.is_some(),
-                    });
-                    self.coder.commit(&mut coded)?;
-                    let coded_stats =
-                        frame_stats(self.lookahead.backend, frame, &plan, qp, &coded)?;
-                    if plan.mlayer == splot_core::types::EmbeddedLayerId::BASE {
-                        self.last_qindex = Some(qp);
-                    }
-                    self.record(&plan, &coded_stats);
-                    if let Some(capture) = &mut self.trace {
-                        let attempt = |plan| FrameAttempt {
-                            plan,
-                            pts: frame.pts(),
-                            attempt: 0,
-                            qindex: u32::from(qp),
-                            bits: coded_stats.bits,
-                            buffer_room_bits: room,
-                            outcome: committed,
-                        };
-                        let info = plan_info(&self.window, &plan);
-                        capture.frame(info.map(attempt), coded.trace.take());
-                    }
-                    self.output_frame(step, coded_stats, coded.temporal_unit)?;
-                }
-                GopStep::ShowExisting {
-                    slot,
-                    display_index,
-                    order_hint,
-                    leading,
-                    opens_temporal_unit,
-                } => {
-                    self.emit_show_existing(
-                        slot,
-                        order_hint,
-                        ShowExistingFlags {
-                            leading,
-                            opens_temporal_unit,
-                        },
-                        display_index,
-                    )?;
-                }
-            }
-        }
-        self.progress.set_frames(self.frames_coded);
-        mini_gop.position += wave.len();
-        Ok(self.next_wave_of(mini_gop))
-    }
-
-    /// Plans the film grain of `steps`, which are the next ones of `mini_gop`, whose frames of a
-    /// scheduled size are in `resized`.
-    fn plan_grain(
-        &mut self,
-        mini_gop: &MiniGop,
-        steps: &[GopStep],
-        resized: &crate::resize::WaveResized,
-    ) -> Result<()> {
-        if !self.config.film_grain_enabled() {
-            return Ok(());
-        }
-        let last = self.last_coded.as_deref();
-        let last = last.map(|last| GrainInput::new(last, self.last_coded_original.as_ref()));
-        for step in steps {
-            let display_index = step.display_index();
-            let input = match resized.raw(display_index) {
-                Some(frame) => GrainInput::new(frame, resized.original(display_index)),
-                None => mini_gop.input(display_index, last)?,
-            };
-            self.coder.plan_grain(step, input)?;
-        }
-        Ok(())
-    }
-
     /// `mini_gop` while it has more waves; else keeps what the next one reads.
     fn next_wave_of(&mut self, mut mini_gop: MiniGop) -> Option<MiniGop> {
         if mini_gop.position < mini_gop.steps.len() {
@@ -1552,51 +1247,6 @@ impl Encoder {
         let info = plan_info(&self.window, plan);
         let limit = info.and_then(|info| self.rate_control.frame_limit(&info));
         buffer.into_iter().chain(limit).min()
-    }
-
-    /// `coded`, the frame `plan` coded from `source` at `qp`, with its qindex;
-    /// while it takes more than `room` bits below `MaxQ`, the frame coded again
-    /// at a [`coarser`] qindex. A new coding reruns the frame coder only (mode
-    /// decision, loop filters and entropy coding) with the lookahead motion,
-    /// TPL and filtered source of the first.
-    fn fit_room(
-        &mut self,
-        (source, plan, mut qp): (&SourceFrame, GopFrame, u16),
-        mut coded: CodedFrame,
-        room: Option<u64>,
-        bridge_prefix: &[u8],
-    ) -> Result<(u16, CodedFrame)> {
-        let mut tries = vec![(qp, coded.temporal_unit.len() as u64 * 8)];
-        while let Some(next) = room.and_then(|room| coarser(&tries, room, self.config.bit_depth)) {
-            if let Some(capture) = &mut self.trace {
-                let attempt = |plan| FrameAttempt {
-                    plan,
-                    pts: source.pts(),
-                    attempt: 0,
-                    qindex: u32::from(qp),
-                    bits: coded.temporal_unit.len() as u64 * 8,
-                    buffer_room_bits: room,
-                    outcome: FrameOutcome::Recoded,
-                };
-                capture.frame(plan_info(&self.window, &plan).map(attempt), None);
-                self.coder.set_decision_trace(capture.spec());
-            }
-            qp = next;
-            self.progress.rewind_frame(self.frames_coded);
-            coded =
-                self.coder
-                    .encode_wave(&[(source, plan, qp)])?
-                    .pop()
-                    .ok_or(Error::Unsupported {
-                        what: "a frame coded again without its result",
-                    })?;
-            prepend_bytes(bridge_prefix, &mut coded.temporal_unit);
-            tries.push((qp, coded.temporal_unit.len() as u64 * 8));
-        }
-        if let Some(buffer) = &mut self.buffer {
-            buffer.add(coded.temporal_unit.len() as u64 * 8);
-        }
-        Ok((qp, coded))
     }
 
     /// The temporally filtered source of each `(plan, qp)` of a wave of the
@@ -1761,7 +1411,7 @@ struct RowSettings {
     dynamic_mini_gop: bool,
     /// Whether the waves of two mini-GOPs overlap; see [`overlaps`].
     overlap: bool,
-    /// The frames that code while the encoder plans.
+    /// The frames that are planned and not output.
     flight: Flight,
     /// The preset's `global_motion` estimator level.
     global_motion: u8,
@@ -1773,22 +1423,21 @@ struct RowSettings {
 
 /// The parts of an [`Encoder`] that depend on the preset row of the sequence.
 struct RowSetup {
-    coder: Box<dyn FrameCoder + Send>,
+    coder: IntraFrameCoder,
     planner: GopPlanner,
     lookahead: Lookahead,
     settings: RowSettings,
 }
 
 impl RowSetup {
-    /// With `shared`, the line that the pool of `coder` codes, the frames code there
-    /// when they are [`flight::independent`].
+    /// The frames code on the line `shared`, whose background work the pool of `coder` does.
     #[cold]
     fn new(
         (config, coded): (&Config, &Config),
         params: &PresetParams,
-        coder: Box<dyn FrameCoder + Send>,
+        coder: IntraFrameCoder,
         (custom_rate_control, tpl_pyramid): (bool, bool),
-        (cancel, shared): (&CancelToken, Option<Arc<flight::Shared>>),
+        (cancel, shared): (&CancelToken, Arc<flight::Shared>),
         backend: Option<splot_core::simd::SimdBackend>,
     ) -> Result<Self> {
         let key = PresetContext {
@@ -1801,7 +1450,7 @@ impl RowSetup {
         lookahead.cancel = cancel.clone();
         let lookahead_frames = lookahead_frames(config, params, custom_rate_control, tpl_pyramid);
         let held = flight::held_frames(config, params, custom_rate_control)?;
-        let shared = shared.filter(|_| flight::independent(config, params, custom_rate_control));
+        let ahead = flight::independent(config, params, custom_rate_control);
         Ok(Self {
             coder,
             planner: gop_planner_with_pyramid(config, params, custom_rate_control, tpl_pyramid)?,
@@ -1819,7 +1468,7 @@ impl RowSetup {
                     tpl_pyramid,
                 ),
                 overlap: overlaps(config, params, custom_rate_control),
-                flight: Flight::new((shared, lookahead_frames + held), cancel, pool),
+                flight: Flight::new((shared, ahead, lookahead_frames + held), cancel, pool),
                 global_motion: params.global_motion,
                 temporal_filter: [FrameKind::Key, FrameKind::Base].map(|frame| {
                     let context = PresetContext { frame, ..key };
@@ -1843,11 +1492,7 @@ fn row_setups(
     (cancel, progress): &(CancelToken, Progress),
 ) -> Result<(RowSetup, Option<Box<RowSetup>>)> {
     let flight = Arc::<flight::Shared>::default();
-    let flies = [normal, screen]
-        .iter()
-        .any(|params| flight::independent(config, params, custom_rate_control));
-    let background = flies.then(|| flight.background());
-    let pool = crate::intra_frame::worker_pool(config, background)?;
+    let pool = crate::intra_frame::worker_pool(config, Some(flight.background()))?;
     let setup = |params: &PresetParams, is_screen| {
         let mut coder =
             IntraFrameCoder::from_preset(coded, params, pool.clone(), seq_header_id, backend)?;
@@ -1858,9 +1503,9 @@ fn row_setups(
         let mut setup = RowSetup::new(
             (config, coded),
             params,
-            Box::new(coder),
+            coder,
             rate_control,
-            (cancel, Some(Arc::clone(&flight))),
+            (cancel, Arc::clone(&flight)),
             backend,
         )?;
         setup.lookahead.is_screen = is_screen;

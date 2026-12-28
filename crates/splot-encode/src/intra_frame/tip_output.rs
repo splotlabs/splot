@@ -69,7 +69,6 @@ impl IntraFrameCoder {
     /// TIP choice and the references of its header `core`.
     pub(super) fn tip_output(
         &self,
-        state: &CodedState,
         source: &Source,
         plan: &GopFrame,
         (tip, film_grain, frame_size): (TipFrameChoice, Option<FrameFilmGrain>, Option<FrameSize>),
@@ -91,18 +90,19 @@ impl IntraFrameCoder {
             };
             let (core, temporal_unit) = plan.tip_output_unit(
                 &self.sequence,
-                &state.references,
+                &self.state.references,
                 ref_frame_idx,
                 (choice, film_grain, self.preset.plane_delta_q(), frame_size),
                 (self.multi_frame_header, metadata, self.xlayer),
                 (qindex, mv, filter, deblocking),
             )?;
-            let (core, recon) = state
+            let (core, recon) = self
+                .state
                 .references
                 .tip_output(&core)
                 .map_err(coding("TIP output"))?;
             let recon = SharedRecon::new(recon);
-            let error = frame_error(state, source, &recon)?;
+            let error = frame_error(&self.state, source, &recon)?;
             let tip = TipOutput {
                 error,
                 cost: frame_cost(error, temporal_unit.len(), lambda),
