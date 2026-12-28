@@ -49,8 +49,7 @@ inter_structs! {
     pub(crate) struct TipOutputScratch { bands: Vec<TipBandSlot>, rows: Vec<(usize, usize)> }
     #[derive(Debug)]
     struct TipBandSlot {
-        /// The first strip of each motion band counts the strips that finished.
-        finished: AtomicUsize, rect: splot_recon::PlaneRect,
+        rect: splot_recon::PlaneRect,
         bounds: std::sync::OnceLock<super::row_gate::RowReferenceBounds>,
         work: parking_lot::Mutex<TipOutputBand>,
     }
@@ -211,9 +210,8 @@ impl<T: ReconSample> TipOutputStages<T> {
                     if let Some(slot) = output.bands.get_mut(output.rows.len()) {
                         slot.rect = rect;
                         slot.bounds.take();
-                        *slot.finished.get_mut() = 0;
                     } else {
-                        output.bands.push(TipBandSlot { finished: AtomicUsize::new(0), rect, bounds: std::sync::OnceLock::new(), work: parking_lot::Mutex::default() });
+                        output.bands.push(TipBandSlot { rect, bounds: std::sync::OnceLock::new(), work: parking_lot::Mutex::default() });
                     }
                     output.rows.push((strip_y, strip_end));
                 }
@@ -251,21 +249,11 @@ impl<T: ReconSample> TipOutputStages<T> {
             });
         fn fold(&self, index: usize, records: &[TemporalMotionBlock]) -> Result<Option<TemporalMotionField>> => {
             match &self.motion {
-                TipMotion::Inline(field) => {
-                    let mut field = field.lock();
-                    field.as_mut().ok_or(DecodeHeaderStateError::IncompleteTipOutput)?.record_blocks(records);
-                    if self.folded.fetch_add(1, Ordering::AcqRel) + 1 == self.band_count() { return Ok(field.take()); }
-                }
-                TipMotion::Scheduled { handle, .. } => {
-                    let band = index / self.parts;
-                    let first = band * self.parts;
-                    let strips = self.parts.min(self.band_count() - first);
-                    handle.fold_band(band, records)?;
-                    if self.output.bands[first].finished.fetch_add(1, Ordering::AcqRel) + 1 == strips { handle.publish_builder_band(band); }
-                    if self.folded.fetch_add(1, Ordering::AcqRel) + 1 == self.band_count() { handle.publish_whole_from_bands(); }
-                }
+                TipMotion::Inline(field) => field.lock().as_mut().ok_or(DecodeHeaderStateError::IncompleteTipOutput)?.record_blocks(records),
+                TipMotion::Scheduled { handle, .. } => handle.fold_unit(index / self.parts, records)?,
             }
-            Ok(None)
+            let last = self.folded.fetch_add(1, Ordering::AcqRel) + 1 == self.band_count();
+            Ok(match &self.motion { TipMotion::Inline(field) if last => field.lock().take(), _ => None })
         };
         pub(crate) fn band(&self, backend: splot_core::simd::SimdBackend, index: usize, sequence: &SequenceHeader, core: &FrameHeaderCore, reference: &InterReferenceState<T>) -> Result<Option<TemporalMotionField>> => {
             let slot = self.output.bands.get(index).filter(|_| index < self.band_count()).ok_or(DecodeHeaderStateError::InvalidInterTipPredictionState)?;

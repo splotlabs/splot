@@ -261,6 +261,7 @@ test_fns! {
         first.record_blocks(&[clear, marked]).unwrap();
         assert_eq!(TemporalMotionCell::load(first.row(0).unwrap()[0]).mvs.map(uncompress_tmvp_mv), [mv(8, -12); 2]);
         first.record_blocks(&[marked, clear]).unwrap();
+        assert_eq!(first.row(0).unwrap()[0], STORED_EMPTY);
         assert_eq!(first.row(0).unwrap().as_ptr(), addr);
 
         let l40 = MotionFieldLayout::new(40, 8, 16).unwrap();
@@ -628,15 +629,15 @@ test_fns! {
         let metas = [Some(s0.metadata()), Some(s1.metadata())];
         let mut gc = TemporalMvContext::empty();
         let gplan = begin_banded(&mut gc, l_gate, 2, false, &[0, 1], &ref_state(&[true, true], &[3, 1]), (&metas, &[Some(l_gate), Some(l_gate)]));
-        let handles = [s0, s1].map(|f| { let h = MotionFieldHandle::pending_with_layout(l_gate); h.begin_bands(f.metadata()).unwrap(); Some(h) });
+        let handles = [s0, s1].map(|f| { let h = MotionFieldHandle::pending_with_layout(l_gate); h.begin_units(f, 4, 1).unwrap(); Some(h) });
         let reads: Vec<_> = gplan.requirements(1).collect();
         assert!(!reads.is_empty() && reads.iter().all(|&(_, r)| r == 1));
-        for nb in [0, 2, 3] { for h in handles.iter().flatten() { h.publish_builder_band(nb); } }
+        for nb in [0, 2, 3] { for h in handles.iter().flatten() { h.fold_unit(nb, &[]).unwrap(); } }
         assert!(!gplan.sources_settled(1, &handles));
         let (last, rest) = reads.split_last().unwrap();
-        for &(slot, r) in rest { handles[slot].as_ref().unwrap().publish_builder_band(r); }
+        for &(slot, r) in rest { handles[slot].as_ref().unwrap().fold_unit(r, &[]).unwrap(); }
         assert!(!gplan.sources_settled(1, &handles));
-        handles[last.0].as_ref().unwrap().publish_builder_band(last.1);
+        handles[last.0].as_ref().unwrap().fold_unit(last.1, &[]).unwrap();
         assert!(gplan.sources_settled(1, &handles));
 
         let buffers = crate::support::decode_buffers::DecodeBuffers::new();
