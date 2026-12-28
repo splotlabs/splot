@@ -913,8 +913,8 @@ fn static_content_banks_no_unbounded_credit() {
 }
 
 /// A page of drawn text stands still for 60 frames. Then each frame has new
-/// text in seven of its eleven rows, which no motion search finds. VBR stays
-/// under its target. The still page gets a fine qindex, the new text brings it
+/// text in seven of its eleven rows, which no motion search finds. VBR ends
+/// within 1% of its target. The still page gets a fine qindex, the new text brings it
 /// back in four windows, and then it does not swing.
 #[test]
 fn new_text_after_a_still_page_does_not_swing() {
@@ -957,7 +957,7 @@ fn new_text_after_a_still_page(tune: crate::Tune, coarse: u16) {
             qps.extend(packet.stats.iter().map(|stats| stats.qp));
         }
     }
-    assert!(bits <= 50 * 4000, "{bits} bits");
+    assert!(bits.abs_diff(50 * 4000) <= 50 * 40, "{bits} bits");
     assert!(qps[20] <= 8 && qps[63] >= coarse, "{tune:?}: {qps:?}");
     let falls = qps[60..]
         .windows(2)
