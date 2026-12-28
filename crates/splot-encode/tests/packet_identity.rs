@@ -9,7 +9,7 @@ use std::num::NonZeroU32;
 
 use splot_decode::{DataProps, Decoder, DecoderSettings, SendStatus};
 use splot_encode::{
-    Config, Encoder, FirstPass, Packet, Preset, RateControlMode, SourceFrame, SourcePlanes,
+    Config, Encoder, Error, FirstPass, Packet, Preset, RateControlMode, SourceFrame, SourcePlanes,
     ThreadCount,
 };
 
@@ -42,7 +42,7 @@ fn pts(index: u64) -> u64 {
     100 - index / 3 % 4
 }
 
-fn source(config: &Config, index: u64, repeat: bool) -> SourceFrame {
+fn source(config: &Config, index: u64, repeat: bool, requests: &[u64]) -> SourceFrame {
     let width = config.width as usize;
     let luma: Vec<u8> = (0..width * 64)
         .map(|at| level(index, repeat) + (at % width / 8 + at / width / 8) as u8 % 2)
@@ -53,7 +53,12 @@ fn source(config: &Config, index: u64, repeat: bool) -> SourceFrame {
         (&*chroma, width / 2),
         (&*chroma, width / 2),
     ];
-    SourceFrame::from_u8(config, pts(index), planes).unwrap()
+    let frame = SourceFrame::from_u8(config, pts(index), planes).unwrap();
+    if requests.contains(&index) {
+        frame.with_key_frame()
+    } else {
+        frame
+    }
 }
 
 /// Decodes `packets` and returns the submitted display index and the visible
@@ -171,14 +176,7 @@ fn packets_identify_their_frames_and_honour_requests() {
                 (delay, reorder),
                 "{context}"
             );
-            let input = |index| {
-                let frame = source(&config, index, repeat);
-                if requests.contains(&index) {
-                    frame.with_key_frame()
-                } else {
-                    frame
-                }
-            };
+            let input = |index| source(&config, index, repeat, requests);
             let mut packets = Vec::new();
             let mut longest = 0;
             for index in 0..FRAMES {
@@ -244,13 +242,8 @@ fn a_reconfiguration_continues_the_identity() {
     let after = config(96, &[("implicit_output", "true")]);
     let mut encoder = Encoder::new(before.clone()).unwrap();
     for index in 0..11 {
-        let frame = source(&before, index, false);
         encoder
-            .send_frame(if index == 10 {
-                frame.with_key_frame()
-            } else {
-                frame
-            })
+            .send_frame(source(&before, index, false, &[10]))
             .unwrap();
     }
     let mut packets = vec![encoder.receive_packet().unwrap().unwrap()];
@@ -258,13 +251,8 @@ fn a_reconfiguration_continues_the_identity() {
     assert_eq!(packets.len(), 11, "the old sequence is complete");
     assert_eq!(encoder.packet_delay().reorder, 3);
     for index in 11..FRAMES {
-        let frame = source(&after, index, false);
         encoder
-            .send_frame(if index == 11 {
-                frame.with_key_frame()
-            } else {
-                frame
-            })
+            .send_frame(source(&after, index, false, &[11]))
             .unwrap();
     }
     encoder.flush().unwrap();
@@ -282,7 +270,7 @@ fn the_first_pass_does_not_depend_on_the_pts() {
     let bits = |repeated: bool| {
         let mut pass = FirstPass::new(&config).unwrap();
         for index in 0..FRAMES {
-            let frame = source(&config, index, false);
+            let frame = source(&config, index, false, &[]);
             let SourcePlanes::Eight(planes) = frame.planes() else {
                 panic!("the configuration has 8 bits");
             };
@@ -293,4 +281,71 @@ fn the_first_pass_does_not_depend_on_the_pts() {
         pass.finish().unwrap()
     };
     assert_eq!(bits(true), bits(false));
+}
+
+#[test]
+fn rejected_frames_do_not_change_first_pass_sizes() {
+    let wrong = source(&config(96, &[]), 0, false, &[]);
+    let mut config = config(
+        64,
+        &[("bitrate_mini_gop_size", "4"), ("sef_repeat", "true")],
+    );
+    config.rate_control = RateControlMode::Vbr { bitrate_kbps: 200 };
+    let input = |index| source(&config, index, true, &REQUESTS);
+    let mut encoder = Encoder::new(config.first_pass_config().unwrap()).unwrap();
+    for index in 0..FRAMES {
+        encoder.send_frame(input(index)).unwrap();
+    }
+    encoder.flush().unwrap();
+    assert!(matches!(
+        encoder.send_frame(input(FRAMES)),
+        Err(Error::SendAfterFlush)
+    ));
+    let mut expected = [0; FRAMES as usize];
+    let (mut hidden, mut display_only) = (false, false);
+    while let Some(packet) = encoder.receive_packet().unwrap() {
+        hidden |= packet.stats.len() > 1;
+        display_only |= packet.stats.is_empty();
+        for stats in packet.stats {
+            expected[stats.display_index as usize] += stats.bits;
+        }
+    }
+    assert!(hidden && display_only && expected.contains(&0));
+    for threads in [1, 4] {
+        let mut settings = config.clone();
+        settings.threads = ThreadCount::from(threads);
+        for reject in [&[][..], &[0, 10, FRAMES - 1, FRAMES]] {
+            let mut pass = FirstPass::new(&settings).unwrap();
+            for index in 0..=FRAMES {
+                if reject.contains(&index) {
+                    assert!(matches!(
+                        pass.send_frame(wrong.clone()),
+                        Err(Error::FrameConfigMismatch)
+                    ));
+                }
+                if index < FRAMES {
+                    pass.send_frame(input(index)).unwrap();
+                }
+            }
+            assert_eq!(
+                pass.finish().unwrap(),
+                expected,
+                "{threads} threads, rejected at {reject:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_rejected_second_picture_keeps_the_first_pass_complete() {
+    let mut config = config(64, &[("mini_gop_size", "1"), ("lookahead_frames", "1")]);
+    config.single_picture = true;
+    let mut pass = FirstPass::new(&config).unwrap();
+    pass.send_frame(source(&config, 0, false, &[])).unwrap();
+    assert!(pass.progress().frames() >= 1.0);
+    assert!(matches!(
+        pass.send_frame(source(&config, 1, false, &[])),
+        Err(Error::SecondSinglePicture)
+    ));
+    assert!(matches!(pass.finish().unwrap().as_slice(), [bits] if *bits > 0));
 }

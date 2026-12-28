@@ -313,10 +313,59 @@ pub(super) fn register(depth: BitDepth) {
 }
 
 fn sample_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T]) {
+    activity_cases(depth, source, prediction);
     distortion_cases(depth, source, prediction);
     block8_cases(depth, source, prediction);
     bilinear_cases(depth, source, prediction);
     diff_masks(depth, source, prediction);
+}
+
+fn activity_cases<T: ReconSample>(depth: BitDepth, source: &[T], prediction: &[T]) {
+    use crate::kernels::activity::{ActivityFilter, activity_sums, tests::scalar};
+    use splot_recon::PlaneSlice;
+    let backend = crate::simd_backend();
+    for (width, height, block, coarse, second_order) in [
+        (64, 48, 4, false, false),
+        (128, 64, 12, false, true),
+        (119, 65, 16, false, true),
+        (128, 64, 96, true, false),
+        (119, 65, 96, true, true),
+    ] {
+        let len = width * height;
+        let inputs = [&source[..len], &prediction[..len], &source[257..257 + len]];
+        let [frame, last, older] =
+            inputs.map(|v| PlaneSlice::from_contiguous(v, width, height).unwrap());
+        let filter = ActivityFilter {
+            block,
+            coarse,
+            second_order,
+        };
+        let kind = if coarse { "coarse" } else { "fine" };
+        let order = if second_order { 2 } else { 1 };
+        let name = format!("activity/{kind}/{width}x{height}/order-{order}");
+        let workload = Workload::new(
+            depth,
+            &name,
+            "activity-sums",
+            format_args!(
+                r#""shape":[{width},{height}],"pixels":{len},"block":{block},"coarse":{coarse},"temporal_order":{order},"seeds":[1,7],"history_offset":257"#
+            ),
+            || {
+                fingerprint(
+                    inputs
+                        .into_iter()
+                        .flatten()
+                        .flat_map(|v| v.to_u16().to_le_bytes()),
+                )
+            },
+        );
+        workload.entry(
+            "encoder-activity-sums",
+            || (),
+            |()| scalar((width, height), inputs.map(Some), filter),
+            |()| activity_sums(backend, frame, [Some(last), Some(older)], filter),
+        );
+    }
 }
 
 fn sample_words<'a, T: ReconSample>(
