@@ -802,7 +802,7 @@ fn the_mini_gop_size_sets_the_packet_delay() -> Result<()> {
     }
     let mut config = Config::new(16, 16);
     config.rate_control = RateControlMode::Vbr { bitrate_kbps: 200 };
-    config.preset_overrides = ["mini_gop_size", "bitrate_mini_gop_size"]
+    config.preset_overrides = ["lookahead_frames", "mini_gop_size", "bitrate_mini_gop_size"]
         .map(|field| (field.to_owned(), "32".to_owned()))
         .to_vec();
     let delay = Encoder::new(config)?.packet_delay().frames;

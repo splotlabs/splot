@@ -1236,7 +1236,7 @@ impl Config {
         if screen_row && !row.intrabc_local && !explicit_intrabc_inter {
             row.intrabc_inter = false;
         }
-        if screen_row && !explicit_bitrate_mini_gop {
+        if !explicit_bitrate_mini_gop {
             row.bitrate_mini_gop_size = row.bitrate_mini_gop_size.min(row.mini_gop_size);
         }
         if self.is_lossless() {

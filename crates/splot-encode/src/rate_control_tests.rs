@@ -1253,7 +1253,7 @@ fn two_pass_vbr_follows_the_first_pass() {
     assert_eq!(first.coded().width, 48);
     assert_eq!(
         first.preset_overrides.last().unwrap(),
-        &("mini_gop_size".to_owned(), "2".to_owned())
+        &("mini_gop_size".to_owned(), "8".to_owned())
     );
     let pass = |threads: usize| {
         let mut config = config.clone();

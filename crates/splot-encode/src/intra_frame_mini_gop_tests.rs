@@ -38,8 +38,7 @@ fn long_mini_gops_decode_to_the_encoder_recon_on_any_thread_count() {
     assert!(stream(&config, 1, true).units == long.units, "bulk");
     config.rate_control = RateControlMode::Vbr { bitrate_kbps: 200 };
     let vbr = stream(&config, 1, false);
-    let pairs: Vec<u64> = (0..34).step_by(2).chain([33]).collect();
-    assert_eq!(vbr.bases, pairs);
+    assert_eq!(vbr.bases, [0, 8, 16, 24, 32, 33]);
 }
 
 /// [`pan_frame`] whose right half is a luma ramp that turns and moves each
