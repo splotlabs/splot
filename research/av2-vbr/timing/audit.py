@@ -32,7 +32,7 @@ def check_pair(path, names, scores, result, jobs):
     last_end = None
     for phase in ("aa", "ab"):
         data = {"a": [], "b": []}
-        for pair, order in enumerate(("ab", "ab", "ba", "ab", "ba")):
+        for pair, order in enumerate((("a", "b"), ("a", "b"), ("b", "a"), ("a", "b"), ("b", "a"))):
             for side in order:
                 folder = path / f"{batch}-{phase}-{pair}-{side}"
                 receipt = load(folder / "trial.json")
