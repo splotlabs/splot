@@ -12,7 +12,6 @@ use splot_core::symbol::Symbol;
 
 use super::cdf::block_context::{IntraJointMode, IntraYMode, MrlSelection};
 use crate::support::decode_buffers::SegmentIdCellPool;
-use crate::support::reusable_scratch::{recycle_pooled_vec, take_pooled_vec};
 use crate::tile::SbRowWindow;
 
 pub const PALETTE_MAX_SIZE: usize = 8;
@@ -161,7 +160,7 @@ impl<T: Copy + Default> MiGrid<T> {
         empty: impl FnOnce(usize, usize) -> E,
         overflow: impl FnOnce(&'static str, usize, usize) -> E,
         alloc: impl FnOnce(TryReserveError) -> E,
-        take_cells: impl FnOnce(usize) -> Vec<T>,
+        mut cells: Vec<T>,
         precheck: Result<(), E>,
     ) -> Result<Self, E> {
         let (rows, cols) = (
@@ -177,7 +176,6 @@ impl<T: Copy + Default> MiGrid<T> {
             .plane_rows()
             .checked_mul(cols)
             .ok_or_else(|| overflow("mi_rows * mi_cols", rows, cols))?;
-        let mut cells = take_cells(len);
         cells.clear();
         cells.try_reserve_exact(len).map_err(alloc)?;
         cells.resize(len, T::default());
@@ -194,7 +192,7 @@ impl<T: Copy + Default> MiGrid<T> {
 }
 
 macro_rules! mi_grid_new_for_tile {
-    ($err:ident, $rows:expr, $cols:expr, $sb_h4:expr, $precheck:expr $(,)?) => {
+    ($err:ident, $rows:expr, $cols:expr, $sb_h4:expr, $cells:expr, $precheck:expr $(,)?) => {
         MiGrid::new_for_tile(
             ($rows, $cols),
             $sb_h4,
@@ -205,7 +203,7 @@ macro_rules! mi_grid_new_for_tile {
                 right,
             },
             |source| $err::Allocation { source },
-            take_pooled_vec,
+            $cells,
             $precheck,
         )
     };
@@ -343,11 +341,13 @@ impl TileIntraFactsState {
         rows: Range<usize>,
         cols: Range<usize>,
         sb_size4: usize,
+        cells: Vec<CollocatedLuma>,
     ) -> Result<Self, TileIntraFactsStateError> {
         let pre = (sb_size4 != 0)
             .then_some(())
             .ok_or(TileIntraFactsStateError::EmptySuperblockSize);
-        let grid = mi_grid_new_for_tile!(TileIntraFactsStateError, rows, cols, sb_size4, pre)?;
+        let grid =
+            mi_grid_new_for_tile!(TileIntraFactsStateError, rows, cols, sb_size4, cells, pre)?;
         Ok(Self { grid })
     }
     pub_getters! {
@@ -356,21 +356,14 @@ impl TileIntraFactsState {
         "Mutable backing MI grid." fn grid_mut(&mut self) -> &mut MiGrid<CollocatedLuma> => &mut self.grid;
     }
     crate_getters! {
-        pub(crate) fn disabled() -> Self => Self { grid: MiGrid::empty() };
+        pub(crate) fn disabled(cells: Vec<CollocatedLuma>) -> Self => Self { grid: MiGrid { cells, ..MiGrid::empty() } };
         pub(crate) fn y_mode_facts_at(&self, r: usize, c: usize) -> Option<TileIntraYModeFacts> => match self.grid.cell(r, c)? {
             CollocatedLuma::Absent => None,
             CollocatedLuma::IntraBc => Some(TileIntraYModeFacts { y_mode: IntraYMode::Dc, angle_delta_y: 0 }),
             CollocatedLuma::Intra(y_mode, angle_delta_y, _) => Some(TileIntraYModeFacts { y_mode, angle_delta_y }),
         };
         pub(crate) fn window_violated(&self) -> bool => self.grid.window_violated();
-        pub(crate) fn recycle(self) => recycle_pooled_vec(self.grid.into_cells());
-    }
-}
-
-impl Drop for TileSegmentIdState {
-    fn drop(&mut self) {
-        recycle_pooled_vec(core::mem::take(&mut self.grid.cells));
-        recycle_pooled_vec(core::mem::take(&mut self.predicted.cells));
+        pub(crate) fn into_cells(self) -> Vec<CollocatedLuma> => self.grid.into_cells();
     }
 }
 
@@ -386,6 +379,7 @@ impl TileSegmentIdState {
                 mi_rows.clone(),
                 mi_cols.clone(),
                 height,
+                Vec::new(),
                 Ok(())
             )
         };
@@ -476,26 +470,22 @@ impl FrameSegmentIdMap {
     pub_getters! { "Frame MI dimensions." fn dimensions(&self) -> (usize, usize) => (self.mi_rows, self.mi_cols); }
 
     fn ensure_pooled_cells(&mut self, count: usize) {
-        if self.cells.capacity() == 0 && count > 0 {
-            self.cells = self
-                .cell_pool
-                .as_deref()
-                .and_then(|p| p.lock().pop())
-                .unwrap_or_else(|| take_pooled_vec(count));
+        if self.cells.capacity() == 0
+            && count > 0
+            && let Some(pool) = self.cell_pool.as_deref()
+        {
+            self.cells = pool.lock().pop().unwrap_or_default();
         }
     }
 
     pub(crate) fn clear_empty(&mut self) {
         (self.mi_rows, self.mi_cols) = (0, 0);
         let mut cells = core::mem::take(&mut self.cells);
-        if cells.capacity() == 0 {
-            return;
-        }
-        if let Some(pool) = self.cell_pool.as_deref() {
+        if cells.capacity() != 0
+            && let Some(pool) = self.cell_pool.as_deref()
+        {
             cells.clear();
             pool.lock().push(cells);
-        } else {
-            recycle_pooled_vec(cells);
         }
     }
 

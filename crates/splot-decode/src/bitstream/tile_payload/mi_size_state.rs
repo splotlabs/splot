@@ -8,7 +8,6 @@ use std::ops::Range;
 
 use super::intra_joint_modes::{IntraFacts, IntraNeighbours, LumaPalette, PALETTE_MAX_SIZE};
 use super::partition_size::BlockSize;
-use crate::support::reusable_scratch::{PooledSlot, recycle_pooled_vec, take_pooled_vec};
 
 const PLANE_COUNT: usize = 2;
 const LUMA_PLANE: usize = 0;
@@ -41,7 +40,7 @@ const _: () = {
 pub_structs! {
     #[derive(Clone, Copy)]
     pub struct UvEdges { above: u8, left: u8 }
-    #[derive(Debug, Eq, PartialEq)]
+    #[derive(Clone, Debug, Eq, PartialEq)]
     pub struct TileMiSizeState {
         origin_row: usize, origin_col: usize, rows: usize, above_len: usize, above_stride: usize,
         tile_rows: usize, tile_cols: usize, sb_size4: usize,
@@ -114,16 +113,21 @@ impl TileMiSizeState {
         rr: Range<usize>,
         cr: Range<usize>,
         sb_size: BlockSize,
+        kept: Option<Self>,
     ) -> Result<Self, TileMiSizeStateError> {
         let (mi_rows, mi_cols) = (
             rr.end.saturating_sub(rr.start),
             cr.end.saturating_sub(cr.start),
         );
         let alloc = Self::allocation(mi_rows, mi_cols, sb_size)?;
-        let mut above = take_pooled_vec::<u8>(alloc.entry_count);
+        let (mut above, mut above_facts, mut palettes) = kept
+            .map(|kept| (kept.above, kept.above_facts, kept.palettes))
+            .unwrap_or_default();
+        above.clear();
+        above_facts.clear();
+        palettes.clear();
         above.try_reserve_exact(alloc.entry_count)?;
         above.resize(alloc.entry_count, CLEAR_PARTITION_CONTEXT);
-        let mut above_facts = take_pooled_vec::<IntraFacts>(alloc.padded_cols);
         above_facts.try_reserve_exact(alloc.padded_cols)?;
         above_facts.resize(alloc.padded_cols, IntraFacts::NONE);
         Ok(Self {
@@ -139,7 +143,7 @@ impl TileMiSizeState {
             above,
             left_facts: [IntraFacts::NONE; SB_ROW_SPAN],
             above_facts,
-            palettes: take_pooled_vec(0),
+            palettes,
         })
     }
 
@@ -395,30 +399,6 @@ crate_getters! {
     }
     #[cfg(test)] fn partition_context_above(i: usize) -> Option<u8> => PARTITION_CONTEXT_ABOVE.get(i).copied();
     #[cfg(test)] fn partition_context_left(i: usize) -> Option<u8> => PARTITION_CONTEXT_LEFT.get(i).copied();
-}
-
-impl Clone for TileMiSizeState {
-    fn clone(&self) -> Self {
-        fn copy_line<T: Copy + PooledSlot>(src: &[T]) -> Vec<T> {
-            let mut l = take_pooled_vec(src.len());
-            l.extend_from_slice(src);
-            l
-        }
-        Self {
-            above: copy_line(&self.above),
-            above_facts: copy_line(&self.above_facts),
-            palettes: copy_line(&self.palettes),
-            ..*self
-        }
-    }
-}
-
-impl Drop for TileMiSizeState {
-    fn drop(&mut self) {
-        recycle_pooled_vec(core::mem::take(&mut self.above));
-        recycle_pooled_vec(core::mem::take(&mut self.above_facts));
-        recycle_pooled_vec(core::mem::take(&mut self.palettes));
-    }
 }
 
 #[cfg(test)]

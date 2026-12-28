@@ -1163,8 +1163,6 @@ pub use find_mv_stack::{
     FixedStack, MotionFieldLayout, OwnedTrajectoryFields, OwnedTrajectoryScratch,
     StoredTemporalCell, TemporalMotionBlock, TemporalMotionField, TemporalMvContext,
 };
-#[cfg(debug_assertions)]
-pub use find_mv_stack::{RefMvBank, WarpParamBank};
 pub use frame_products::{
     CcsoGridHandle, FrameCdfHandle, FrameProductWriters, FrameProducts, SegmentIdMapHandle,
 };
