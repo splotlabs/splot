@@ -509,8 +509,7 @@ fn a_change_over_several_frames_starts_at_most_one_key_frame() -> Result<()> {
         config.preset = Preset::new(preset)?;
         config.rate_control = rate_control;
         for (case, content, pan, keys) in cases {
-            let is_short = preset == 10 || rate_control == vbr;
-            let keys = if is_short && pan == 0 { &[0] } else { keys };
+            let keys = if preset == 10 && pan == 0 { &[0] } else { keys };
             let content = |pts| shot(&config, pts, pan * pts as usize, content(pts));
             let each = cut_stream(&config, &content, 1)?;
             assert_eq!(each.0, keys, "preset {preset} {case}");
@@ -783,7 +782,8 @@ fn custom_rate_controller_gets_each_reference_before_the_next_wave() -> Result<(
 }
 
 /// The lookahead sets the packet delay: 64 frames where a mini-GOP can grow to
-/// 32, else two and a half mini-GOPs.
+/// 32, else two and a half mini-GOPs. With a bitrate every preset looks 58 frames
+/// ahead, past the next key too.
 #[test]
 fn the_mini_gop_size_sets_the_packet_delay() -> Result<()> {
     for (preset, expected) in [(6, 63), (10, 19)] {
@@ -791,6 +791,46 @@ fn the_mini_gop_size_sets_the_packet_delay() -> Result<()> {
         config.preset = Preset::new(preset)?;
         let delay = Encoder::new(config)?.packet_delay().frames;
         assert_eq!(delay, expected, "preset {preset}");
+    }
+    for (preset, keyint) in (0..=Preset::MAX).flat_map(|preset| [(preset, 119), (preset, 23)]) {
+        let mut config = Config::new(16, 16);
+        config.preset = Preset::new(preset)?;
+        config.keyint = core::num::NonZeroU32::MIN.saturating_add(keyint);
+        config.rate_control = RateControlMode::Vbr { bitrate_kbps: 200 };
+        let delay = Encoder::new(config)?.packet_delay().frames;
+        assert_eq!(delay, 57, "VBR, preset {preset}");
+    }
+    Ok(())
+}
+
+/// With a target bitrate the rate controller sees each frame of the lookahead,
+/// past two mini-GOPs and past key frames, with the end of its own key group.
+#[test]
+fn a_target_bitrate_plans_the_whole_lookahead() -> Result<()> {
+    let bitrate_kbps = 200;
+    let cbr = RateControlMode::Cbr {
+        bitrate_kbps,
+        buffer_ms: 1000,
+        initial_ms: 500,
+    };
+    for (mode, preset) in [RateControlMode::Vbr { bitrate_kbps }, cbr]
+        .into_iter()
+        .flat_map(|mode| [5, 7, 9].map(|preset| (mode, preset)))
+    {
+        let mut config = Config::new(4, 4);
+        config.rate_control = mode;
+        config.preset = Preset::new(preset)?;
+        config.keyint = core::num::NonZeroU32::MIN.saturating_add(39);
+        let lookahead = ("lookahead_frames".to_owned(), "60".to_owned());
+        config.preset_overrides.push(lookahead);
+        let mut encoder = Encoder::new(config)?;
+        for pts in 0..60 {
+            let next = frame(&encoder, pts)?;
+            encoder.send_frame(next)?;
+        }
+        assert!(encoder.receive_packet()?.is_some());
+        let ends = |end| encoder.window.iter().filter(|f| f.group_end == end).count();
+        assert_eq!((ends(40), ends(80)), (40, 20), "{mode}, preset {preset}");
     }
     Ok(())
 }

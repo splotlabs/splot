@@ -32,6 +32,25 @@ fn plan(frame_index: u64, frame_type: FrameType, offset: i16) -> FramePlanInfo {
     }
 }
 
+/// A key ahead in the window costs the frames before it only the window's share
+/// of its group. With a first pass each frame has a budget of its own.
+#[test]
+fn a_key_ahead_shares_its_cost_with_its_group() {
+    let base = |group_end, first_pass: &[u64]| {
+        let mut vbr = Vbr::new(200, (30, 1)).unwrap().with_first_pass(first_pass);
+        let mut window: Vec<_> = (0..16).map(|i| plan(i, FrameType::Inter, 0)).collect();
+        window[8] = FramePlanInfo {
+            complexity: 400_000,
+            group_end,
+            ..plan(8, FrameType::Key, 0)
+        };
+        vbr.plan_window(&window);
+        vbr.base
+    };
+    assert!(base(128, &[]) < base(16, &[]));
+    assert_eq!(base(128, &[1; 16]), base(16, &[1; 16]));
+}
+
 #[test]
 fn crf_adds_the_offset_and_clamps() {
     let mut crf = Crf { crf: 30 };
@@ -164,35 +183,17 @@ fn short_cbr_stream_keeps_spending_after_an_expensive_key() {
     }
 }
 
+/// With almost no budget even the frames with a negative offset reach MaxQ.
 #[test]
-fn the_opening_key_borrows_only_when_the_reference_can_live_on() {
-    let q = |len, bit_depth, group_end, first_pass: &[u64]| {
-        let mut frames = vec![FramePlanInfo {
-            bit_depth,
-            group_end,
-            complexity: 150_000,
-            ..plan(0, FrameType::Key, -20)
-        }];
-        frames.extend((1..len).map(|i| FramePlanInfo {
-            bit_depth,
-            group_end,
-            ..plan(i, FrameType::Inter, 0)
-        }));
-        let mut vbr = Vbr::new(60, (30, 1)).unwrap().with_first_pass(first_pass);
-        vbr.plan_window(&frames);
-        vbr.frame_qp(&frames[0])
-    };
-    let ten = BitDepth::Ten;
-    let closed = q(8, ten, 8, &[]);
-    for end in [8, 9, 17, 24, 25, 31] {
-        assert_eq!(q(8, ten, end, &[]), closed);
-    }
-    let open = q(8, ten, 32, &[]);
-    assert!(open < closed);
-    assert_eq!(open, q(8, ten, u64::MAX, &[]));
-    assert_eq!(q(8, ten, u64::MAX, &[1; 8]), closed);
-    for (n, depth) in [(1, ten), (24, ten), (32, ten), (8, BitDepth::Eight)] {
-        assert_eq!(q(n, depth, u64::MAX, &[]), q(n, depth, n, &[]));
+fn a_negative_offset_does_not_keep_a_frame_below_the_maximum() {
+    for is_screen in [false, true] {
+        let mut vbr = Vbr::new(1, (30, 1)).unwrap();
+        let mut window = [plan(0, FrameType::Inter, 0), plan(1, FrameType::Inter, -38)];
+        for info in &mut window {
+            (info.is_screen, info.complexity) = (is_screen, 50_000_000);
+        }
+        vbr.plan_window(&window);
+        assert_eq!(window.map(|info| vbr.frame_qp(&info)), [255; 2]);
     }
 }
 
@@ -212,6 +213,7 @@ fn cbr_spreads_opening_debt_only_while_the_stream_continues() {
                 .map(|i| FramePlanInfo {
                     bit_depth,
                     group_end,
+                    complexity: 90_000,
                     ..plan(i, FrameType::Inter, 0)
                 })
                 .collect();
@@ -241,6 +243,7 @@ fn a_base_only_plan_leaves_more_for_inter_frames() {
         frames[0].qindex_offset = -20;
         frames[1].layer = layer;
         frames[7].frame_type = second;
+        frames[7].group_end = 64;
         let mut vbr = Vbr::new(60, (30, 1)).unwrap();
         vbr.plan_window(&frames);
         vbr.frame_qp(&frames[0])
@@ -600,19 +603,19 @@ fn input_length_guides_the_first_key_without_truncating_the_stream() {
     };
     let stream = encode_config(&config, source);
     let first = stream.stats[0].qp;
-    for n in [8, FRAMES] {
+    let queued = |n| {
         let mut queued = Encoder::new(config.clone()).unwrap();
         for i in 0..n {
             queued.send_frame(source(&config, i)).unwrap();
         }
         queued.flush().unwrap();
-        let packet = queued.receive_packet().unwrap().unwrap();
-        assert_eq!(packet.stats[0].qp, first);
-    }
+        queued.receive_packet().unwrap().unwrap().stats[0].qp
+    };
+    assert_eq!(queued(FRAMES), first);
+    assert!(queued(8) > first);
     config.frame_count_hint = Some(8);
     let short = encode_config(&config, source);
     assert_eq!(short.units.len(), FRAMES as usize);
-    assert!(short.stats[0].qp > first);
 }
 
 /// `key_qindex_boost` lowers the key frames' qindex in CRF mode by its

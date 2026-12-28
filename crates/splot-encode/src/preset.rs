@@ -232,7 +232,7 @@ pub struct PresetParams {
     pub bitrate_mini_gop_size: u8,
     /// Frames the lookahead analyses before the next mini-GOP is coded, at
     /// least `mini_gop_size`; scene cuts and the temporal model see this
-    /// far. 8 in every row.
+    /// far. 8 in every row. Longer mini-GOPs and a target bitrate raise it.
     pub lookahead_frames: u8,
     /// The pyramid layers below the base that later frames may reference; the
     /// frames under them are coded in display order and refresh no slot. A
