@@ -886,7 +886,7 @@ pub struct Cbr {
     buffer_bits: u64,
     /// The predicted drift of the frames of this wave that have a qindex.
     pending: i64,
-    reserve_key: bool,
+    key_reserve: u64,
     /// Inter pictures after the anchor in a closing plan, in reverse coding order.
     tail: Vec<FramePlanInfo>,
 }
@@ -917,7 +917,7 @@ impl Cbr {
             vbr,
             buffer_bits,
             pending: 0,
-            reserve_key: false,
+            key_reserve: 0,
             tail: Vec::new(),
         })
     }
@@ -944,14 +944,18 @@ impl Cbr {
 
 impl RateController for Cbr {
     fn plan_window(&mut self, window: &[FramePlanInfo]) {
-        self.reserve_key = window.split_first().is_some_and(|(key, rest)| {
-            key.frame_index == 0
-                && key.frame_type == FrameType::Key
-                && !key.is_screen
-                && rest
-                    .first()
-                    .is_some_and(|f| f.display_index > 1 && !is_flat(f))
-        });
+        self.key_reserve = 0;
+        if let [key, anchor, ..] = window
+            && key.frame_index == 0
+            && key.frame_type == FrameType::Key
+            && !key.is_screen
+            && anchor.display_index > 1
+            && !is_flat(anchor)
+        {
+            let hidden = window[1..].iter().take_while(|f| f.display_index > 1);
+            let reserve = (hidden.count() as u64).saturating_mul(256);
+            self.key_reserve = self.vbr.frame_bits.max(reserve);
+        }
         self.vbr.plan_window(window);
         self.tail.clear();
         let closing = window.first().is_some_and(|first| {
@@ -1007,11 +1011,12 @@ impl RateController for Cbr {
     }
 
     /// A bundled inter unit can need more than the first refill, even at
-    /// MaxQ. Leave it another period if the key has room to spare.
+    /// MaxQ. Budget one extra period or 32 bytes per hidden picture for
+    /// small streams where headers alone take much of the refill.
     fn frame_limit(&self, info: &FramePlanInfo) -> Option<u64> {
-        (self.reserve_key && info.frame_index == 0).then(|| {
+        (self.key_reserve > 0 && info.frame_index == 0).then(|| {
             let room = (self.vbr.drift_limits.0 - self.vbr.drift) as u64;
-            (room - (room / 2).min(self.vbr.frame_bits)).max(1)
+            (room - (room / 2).min(self.key_reserve)).max(1)
         })
     }
 

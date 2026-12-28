@@ -54,30 +54,30 @@ pub(super) enum Pass {
 }
 
 impl Pass {
-    pub(super) const fn of(dim: InverseTransform2dDim, len: usize) -> Option<Self> {
+    pub(super) const fn of(dim: InverseTransform2dDim, log2_len: u32) -> Self {
         use InverseTransform1dType::{Adst, Dct, Ddtx, Fddt, Fdst};
         use InverseTransform2dDim::{Identity, Kernel};
-        Some(match (dim, len) {
-            (Identity, 4) => Self::Identity4,
-            (Identity, 8) => Self::Identity8,
-            (Identity, 16) => Self::Identity16,
-            (Identity, 32) => Self::Identity32,
-            (Kernel(Dct), 4) => Self::Dct4,
-            (Kernel(Adst), 4) => Self::Adst4,
-            (Kernel(Fdst | Ddtx | Fddt), 4) => Self::Fdst4,
-            (Kernel(Dct), 8) => Self::Dct8,
-            (Kernel(Adst), 8) => Self::Adst8,
-            (Kernel(Fdst), 8) => Self::Fdst8,
-            (Kernel(Ddtx), 8) => Self::Ddtx8,
-            (Kernel(Fddt), 8) => Self::Fddt8,
-            (Kernel(Dct), 16) => Self::Dct16,
-            (Kernel(Adst), 16) => Self::Adst16,
-            (Kernel(Fdst), 16) => Self::Fdst16,
-            (Kernel(Ddtx), 16) => Self::Ddtx16,
-            (Kernel(Fddt), 16) => Self::Fddt16,
-            (Kernel(_), 32) => Self::Dct32,
-            _ => return None,
-        })
+        use Pass::{
+            Adst4, Adst8, Adst16, Dct4, Dct8, Dct16, Dct32, Ddtx8, Ddtx16, Fddt8, Fddt16, Fdst4,
+            Fdst8, Fdst16, Identity4, Identity8, Identity16, Identity32,
+        };
+        const PASSES: [[Pass; 4]; 6] = [
+            [Dct4, Dct8, Dct16, Dct32],
+            [Adst4, Adst8, Adst16, Dct32],
+            [Fdst4, Fdst8, Fdst16, Dct32],
+            [Fdst4, Ddtx8, Ddtx16, Dct32],
+            [Fdst4, Fddt8, Fddt16, Dct32],
+            [Identity4, Identity8, Identity16, Identity32],
+        ];
+        let row = match dim {
+            Kernel(Dct) => 0,
+            Kernel(Adst) => 1,
+            Kernel(Fdst) => 2,
+            Kernel(Ddtx) => 3,
+            Kernel(Fddt) => 4,
+            Identity => 5,
+        };
+        PASSES[row][(log2_len - 2) as usize]
     }
 
     pub(super) const fn is_dct(self) -> bool {
@@ -1039,22 +1039,20 @@ fn col_rows<const M: usize, const HM: usize, const KIND: u8, const OUT: u8>(
 #[inline]
 #[target_feature(enable = "avx2")]
 fn inputs_fit(t: Avx2, coeffs: &[i32], dequant: Option<&FlatDequant>) -> bool {
+    use fearless_simd::prelude::*;
     let (chunks, rest) = coeffs.as_chunks::<8>();
-    let mut tail = [0i32; 8];
-    for (slot, &coeff) in tail.iter_mut().zip(rest) {
-        *slot = coeff;
+    let mut peak = u32x8::splat(t, 0);
+    if !rest.is_empty() {
+        let Ok(last) = <&[i32; 4]>::try_from(rest) else {
+            return false;
+        };
+        let row = i32x4::load_array_ref(t, last);
+        peak = t.combine_i32x4(row, row).abs().bitcast::<u32x8<_>>();
     }
-    let mut largest = _mm256_abs_epi32(i32x8::load_array(t, tail).into());
     for chunk in chunks {
-        let lanes = _mm256_abs_epi32(i32x8::load_array_ref(t, chunk).into());
-        largest = _mm256_max_epu32(largest, lanes);
+        peak = peak.max(i32x8::load_array_ref(t, chunk).abs().bitcast::<u32x8<_>>());
     }
-    let halves = _mm_max_epu32(
-        _mm256_castsi256_si128(largest),
-        _mm256_extracti128_si256::<1>(largest),
-    );
-    let pairs = _mm_max_epu32(halves, _mm_shuffle_epi32::<0x4E>(halves));
-    let largest = _mm_cvtsi128_si32(_mm_max_epu32(pairs, _mm_shuffle_epi32::<0x55>(pairs))) as u32;
+    let largest = peak.reduce_max();
     let level = match dequant {
         Some(dq) => (u64::from(largest) * u64::from(dq.dc.max(dq.ac)) + 4) >> (3 + dq.denom_shift),
         None => u64::from(largest),

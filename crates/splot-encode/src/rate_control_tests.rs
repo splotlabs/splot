@@ -287,6 +287,17 @@ fn an_active_hidden_anchor_keeps_room_after_the_key() {
     assert_eq!(room, 25_000 - 50_000 / 30);
     assert!(25_000 - room + 50_000 / 30 >= 1_784);
     assert_eq!(cbr.frame_limit(&anchor), None);
+
+    let mut bundled = [anchor; 6];
+    bundled[0] = key;
+    for (i, frame) in bundled[1..].iter_mut().enumerate() {
+        frame.frame_index = i as u64 + 1;
+        frame.display_index = 16 >> i;
+    }
+    let mut tiny = Cbr::new(11, (1000, 500), (30_000, 1001)).unwrap();
+    tiny.plan_window(&bundled);
+    assert!(5_500 - tiny.frame_limit(&key).unwrap() + 367 >= 856);
+
     let mut small = Cbr::new(50, (1000, 20), (30, 1)).unwrap();
     small.plan_window(&[key, anchor]);
     assert_eq!(small.frame_limit(&key), Some(500));

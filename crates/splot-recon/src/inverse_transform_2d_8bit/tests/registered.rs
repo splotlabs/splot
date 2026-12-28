@@ -65,6 +65,60 @@ fn scalar_residual(tx: Transform8, coefs: &[i32]) -> Vec<i32> {
     out
 }
 
+#[test]
+fn signed_input_limit_matches_the_unpacked_transform() {
+    let (_, backend) = crate::kernel_backend::policy_and_backend();
+    let depth = BitDepth::Ten;
+    let mut seed = 0x74ca_1319;
+    let mut scratch = [[0; 1024]; 2];
+    for log in 2..=5 {
+        let w = 1usize << log;
+        let shape = InverseTransformAdd::new(0, log, log, false).unwrap();
+        let stride = w + 3;
+        let size = (w - 1) * stride + w;
+        let mut coeffs = vec![0; 3 * w];
+        for v in [
+            32_767, -32_768, 32_768, -32_769, 131_071, -131_072, 4681, -4682,
+        ] {
+            for at in [0, w - 1, w, 3 * w - 1] {
+                coeffs[at] = v;
+                for dq in [None, FlatDequant::new(192, 224, 4)] {
+                    let scaled: Vec<_> = coeffs
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &q)| {
+                            dq.map_or(q, |_| {
+                                dequant_coefficient(q, if i == 0 { 192 } else { 224 }, 4, depth)
+                            })
+                        })
+                        .collect();
+                    let mut expected: Vec<u16> = (0..size + 2)
+                        .map(|_| (crate::lcg_next(&mut seed) % 1024) as u16)
+                        .collect();
+                    let mut got = expected.clone();
+                    let residual = scalar_residual(shape.transform8(None, depth), &scaled);
+                    crate::transform_reference::add_samples(
+                        &mut expected,
+                        (1, w, stride),
+                        1023,
+                        &residual,
+                    );
+                    assert!(shape.add_with(
+                        backend,
+                        &coeffs,
+                        (dq, depth),
+                        &mut got[1..=size],
+                        stride,
+                        &mut scratch
+                    ));
+                    assert_eq!(got, expected, "w={w} lane={at} value={v} dq={dq:?}");
+                }
+                coeffs[at] = 0;
+            }
+        }
+    }
+}
+
 fn mk_fix<'a>(
     (wl, desc, imp): (&'a str, &'a str, &'a str),
     fp: u64,
