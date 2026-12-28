@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::Result;
 use super::leaf_reuse::{SearchedLeaves, SharedLeaves, usable};
-use crate::encoder_syntax::{LeafBlock, PartitionNode, SyntaxSnapshot};
+use crate::encoder_syntax::{Block, PartitionNode, SyntaxSnapshot};
 use crate::fast_md::ShapeCosts;
 use crate::placed::Placed;
 use crate::rd::Lambda;
@@ -28,8 +28,8 @@ pub(super) const LEVEL_BITS: u32 = CHILD_BITS + 4;
 /// The limit of a shape that no cost and no budget ends.
 pub(super) const NO_LIMIT: u128 = u128::MAX;
 
-/// A node by its key, the extended-shape mode and the chroma tree that it is in.
-pub(super) type NodeKey = (u64, bool, u128);
+/// A node, the extended-shape mode and the chroma tree that it is in.
+pub(super) type NodeKey = (PartitionNode, bool, u128);
 
 /// What all searches of one superblock share.
 pub(super) struct SharedSearch {
@@ -40,7 +40,7 @@ pub(super) struct SharedSearch {
     pub(super) margin: Option<u8>,
     pub(super) types: Arc<SharedTypes>,
     /// What the visits of each node found, each with the place where it ended.
-    pub(super) visits: Mutex<Placed<NodeKey, (PartitionNode, Arc<Seen>)>>,
+    pub(super) visits: Mutex<Placed<NodeKey, Arc<Seen>>>,
     pub(super) leaves: SharedLeaves,
     /// How many shapes were searched again.
     pub(super) repeated: AtomicUsize,
@@ -48,11 +48,9 @@ pub(super) struct SharedSearch {
 }
 
 impl SharedSearch {
-    /// What the last visit of `node` before `place` found.
-    pub(super) fn seen(&self, (node, key, place): Visit) -> Option<Arc<Seen>> {
-        let visits = lock(&self.visits);
-        let last = visits.last_before(place, key, |(at, _)| *at == node);
-        last.map(|(_, seen)| Arc::clone(seen))
+    /// What the last visit of a node before `place` found.
+    pub(super) fn seen(&self, (node, place): Visit) -> Option<Arc<Seen>> {
+        lock(&self.visits).last_before(place, node).cloned()
     }
 
     /// Drops what a search with the places `range` found.
@@ -184,7 +182,7 @@ pub(super) struct ShapeResult {
 #[derive(Default)]
 pub(super) struct Reads {
     pub(super) visits: Vec<(Visit, Option<Arc<Seen>>)>,
-    pub(super) leaves: Vec<(LeafBlock, u128, Option<LeafChoice>)>,
+    pub(super) leaves: Vec<(Block, u128, Option<LeafChoice>)>,
     /// What the task took of the limit of each fork above, from the nearest one.
     pub(super) limits: Vec<Limit>,
     /// The shapes whose limits decided about a [`Bound`].
@@ -277,7 +275,8 @@ impl Fork {
     pub(super) fn close(&self, shared: &SharedSearch) {
         self.closed.store(true, Ordering::Relaxed);
         for (shape, state) in lock(&self.states).iter_mut().enumerate() {
-            if state.result.take().is_some() || state.stage != Stage::Done {
+            let ran = matches!(state.stage, Stage::Running | Stage::Repeated);
+            if state.result.take().is_some() || ran {
                 shared.drop_places(&self.at.places(shape));
             }
         }
@@ -294,8 +293,8 @@ pub(super) fn inside(node: PartitionNode, outer: PartitionNode) -> bool {
     outer.row4() <= node.row4() && outer.col4() <= node.col4() && to.0 <= from.0 && to.1 <= from.1
 }
 
-/// A node with its key and the place that visits it.
-pub(super) type Visit = (PartitionNode, NodeKey, u128);
+/// A node and the place that visits it.
+pub(super) type Visit = (NodeKey, u128);
 
 /// What a search waits for.
 #[derive(Clone)]
@@ -433,13 +432,13 @@ impl ShapeSearch {
                 now => *seen == now,
             })
             && leaves.all(|(leaf, place, choice)| {
-                let now = shared.leaves.choice(leaf, *place);
+                let now = shared.leaves.choice(*leaf, *place);
                 now.is_none_or(|now| *choice == usable(now, reuse))
             })
     }
 
     /// The first shape before this search that can still make the visit before `visit`.
-    pub(super) fn first_visit(&self, &(node, (.., chroma), _): &Visit) -> Option<Above> {
+    pub(super) fn first_visit(&self, &((node, _, chroma), _): &Visit) -> Option<Above> {
         let mut above = self.above().filter(|at| at.fork.at.chroma == chroma);
         above.find_map(|at| {
             let shape = at.fork.first_visit(node, at.shape)?;

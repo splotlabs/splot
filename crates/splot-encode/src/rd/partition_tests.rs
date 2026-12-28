@@ -142,10 +142,6 @@ impl<F: Fn(Rect) -> RdCost> PartitionSearch for Synthetic<F> {
         })
     }
 
-    fn key(&self, (x, y, w, h): Rect) -> u64 {
-        u64::from(x) << 48 | u64::from(y) << 32 | u64::from(w) << 16 | u64::from(h)
-    }
-
     fn block_log2(&self, (_, _, w, h): Rect) -> Result<(u32, u32), Self::Error> {
         Ok((w, h))
     }

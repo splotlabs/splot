@@ -19,7 +19,7 @@
 
 use core::cell::RefCell;
 use core::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::samples::Saved;
 use super::{EncoderSyntaxError, IntraTileSyntax, PartitionNode, Result};
@@ -365,6 +365,16 @@ struct Buffers {
     samples: Option<Saved>,
 }
 
+/// The unused buffers for the snapshots that a facade lends to other threads.
+#[derive(Clone, Default)]
+pub(super) struct Lent(Arc<Mutex<Vec<Buffers>>>);
+
+impl Lent {
+    fn lock(&self) -> MutexGuard<'_, Vec<Buffers>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 std::thread_local! {
     static SPARE_BUFFERS: RefCell<Vec<Buffers>> = const { RefCell::new(Vec::new()) };
 }
@@ -441,8 +451,8 @@ struct Region {
     /// The palettes before the node; [`Buffers::palettes`] follow them.
     palettes: usize,
     buffers: Buffers,
-    /// Whether another thread drops this region, so no thread keeps its buffers.
-    lent: bool,
+    /// Where the buffers go when another thread drops this region.
+    home: Option<Lent>,
     inter: super::inter::InterSnapshot,
     /// The segment counters and active leaf segment.
     segment: super::segment::SegmentSnapshot,
@@ -450,12 +460,14 @@ struct Region {
 
 impl Drop for Region {
     fn drop(&mut self) {
-        if self.lent {
-            return;
-        }
         let mut buffers = core::mem::take(&mut self.buffers);
         buffers.clear();
-        let _ = SPARE_BUFFERS.try_with(|spare| spare.borrow_mut().push(buffers));
+        match &self.home {
+            Some(home) => home.lock().push(buffers),
+            None => {
+                let _ = SPARE_BUFFERS.try_with(|spare| spare.borrow_mut().push(buffers));
+            }
+        }
     }
 }
 
@@ -502,8 +514,16 @@ impl IntraTileSyntax {
         start: &SyntaxSnapshot,
         node: PartitionNode,
     ) -> Result<SyntaxSnapshot> {
+        self.save_since(start, node, Buffers::take())
+    }
+
+    fn save_since(
+        &mut self,
+        start: &SyntaxSnapshot,
+        node: PartitionNode,
+        mut buffers: Buffers,
+    ) -> Result<SyntaxSnapshot> {
         self.check_live(start)?;
-        let mut buffers = Buffers::take();
         self.journal
             .rows_since(&mut self.cdfs, start.mark, &mut buffers.rows)?;
         self.save(node, start.mark, buffers, Some(start))
@@ -518,9 +538,10 @@ impl IntraTileSyntax {
         start: &SyntaxSnapshot,
         node: PartitionNode,
     ) -> Result<SyntaxSnapshot> {
-        let mut end = self.snapshot_since(start, node)?;
+        let buffers = self.lent.lock().pop().unwrap_or_default();
+        let mut end = self.save_since(start, node, buffers)?;
         if let Some(region) = Arc::get_mut(&mut end.region) {
-            region.lent = true;
+            region.home = Some(self.lent.clone());
         }
         Ok(end)
     }
@@ -692,7 +713,7 @@ impl IntraTileSyntax {
                 cols,
                 palettes,
                 buffers,
-                lent: false,
+                home: None,
                 inter: self.inter_snapshot((x, y, w, h), since.map(|start| &start.region.inter)),
                 segment: self.segment_snapshot(),
             }),

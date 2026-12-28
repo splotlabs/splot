@@ -259,8 +259,9 @@ fn a_repeat_leaf_codes_its_searched_choice_or_searches_again() {
         )?[0];
         assert_eq!(via_horz, via_vert);
         let (first, second) = (syntax.leaf(via_horz)?, syntax.leaf(via_vert)?);
-        assert!(first.same_block(&second));
-        assert!(!first.same_block(&syntax.leaf(top_left(syntax, root, 16))?));
+        assert_eq!(first.block(), second.block());
+        let other = syntax.leaf(top_left(syntax, root, 16))?;
+        assert_ne!(first.block(), other.block());
         let motion = MotionSearch::new(
             syntax,
             &syntax.samples.source(),

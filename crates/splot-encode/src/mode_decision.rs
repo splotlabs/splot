@@ -10,6 +10,7 @@
 //! rolls trials back with facade snapshots; the symbol encoder never sees a
 //! trial.
 
+use core::hash::{Hash, Hasher};
 use core::ops::Range;
 use std::sync::Arc;
 
@@ -1694,10 +1695,10 @@ impl<'a> TrialCoder<'a, '_> {
     /// The partitions of each node of the luma `tree` at `node`, by key.
     fn record_luma(&mut self, node: PartitionNode, tree: &PartitionTree) -> Result<()> {
         let PartitionTree::Split { kind, children } = tree else {
-            self.luma.insert(self.key(node), Partition::None);
+            self.luma.insert(node_hash(node), Partition::None);
             return Ok(());
         };
-        self.luma.insert(self.key(node), *kind);
+        self.luma.insert(node_hash(node), *kind);
         for (child, tree) in self.syntax.children(node, *kind)?.into_iter().zip(children) {
             self.record_luma(child, tree)?;
         }
@@ -1891,6 +1892,12 @@ pub(crate) fn node_hash(node: PartitionNode) -> u64 {
     (node.row4() as u64) << 40 | (node.col4() as u64) << 16 | (w as u64) << 8 | h as u64
 }
 
+impl Hash for PartitionNode {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(node_hash(*self));
+    }
+}
+
 /// Whether `tree` can be coded again after other blocks. One with an IntraBC leaf always can only
 /// in a frame without the local area, whose vectors depend on what is coded before the leaf.
 pub(crate) fn replays(syntax: &IntraTileSyntax, tree: &PartitionTree) -> bool {
@@ -1955,7 +1962,7 @@ impl PartitionSearch for TrialCoder<'_, '_> {
             }
         }
         if node.is_chroma_part() && !self.luma.is_empty() && self.preset.sdp_chroma_search == 0 {
-            let luma = self.luma.get(&self.key(node)).copied();
+            let luma = self.luma.get(&node_hash(node)).copied();
             let merges = |&(p, _): &(Partition, _)| p == Partition::None || Some(p) == luma;
             allowed.retain(merges);
             if allowed.is_empty() {
@@ -1984,10 +1991,6 @@ impl PartitionSearch for TrialCoder<'_, '_> {
 
     fn children(&self, node: PartitionNode, partition: Partition) -> Result<Vec<PartitionNode>> {
         Ok(self.syntax.children(node, partition)?)
-    }
-
-    fn key(&self, node: PartitionNode) -> u64 {
-        node_hash(node)
     }
 
     fn block_log2(&self, node: PartitionNode) -> Result<(u32, u32)> {
@@ -2104,6 +2107,7 @@ impl<'b> SharesShapes<'b> for TrialCoder<'_, 'b> {
             luma: &self.luma,
             costs: None,
             reuse,
+            least: 0,
             search: &mut self.shape_search,
         }
     }
@@ -2403,7 +2407,7 @@ impl TrialCoder<'_, '_> {
 impl TrialCoder<'_, '_> {
     /// Records `choice` as the searched choice of `leaf`.
     pub(crate) fn remember_leaf(&mut self, leaf: LeafBlock, choice: LeafChoice) {
-        self.parts().keep_leaf(leaf, choice);
+        self.parts().keep_leaf(&leaf, choice);
     }
 }
 
