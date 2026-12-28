@@ -5,12 +5,12 @@
 import argparse
 import csv
 import datetime
-import fcntl
 import itertools
 import json
 import math
 import re
 import sys
+from contextlib import nullcontext
 from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
@@ -391,10 +391,9 @@ def validate_manifest(plan, manifest, info):
     return tools
 
 
-def prepare(plan, manifest, scores, info):
-    tools = validate_manifest(plan, manifest, info)
+def verified_jobs(plan, manifest):
     jobs = manifest["points"]
-    known, rows = {}, {}
+    known = {}
     for name in sorted(jobs):
         params = jobs[name]
         path = Path(params["source"]).resolve()
@@ -403,8 +402,15 @@ def prepare(plan, manifest, scores, info):
             known[path] = dict(campaign.y4m(path), input_sha256=sha)
         if known[path]["input_sha256"] != params["input_sha256"]:
             raise ValueError("source aliases disagree")
-        build = plan["builds"][params["binary"]]
-        row = verify_score(scores / name, params, known[path], build["binary_sha256"], tools)
+        yield name, params, known[path], plan["builds"][params["binary"]]
+
+
+def prepare(plan, manifest, scores, info):
+    tools = validate_manifest(plan, manifest, info)
+    rows = {}
+    for name, params, meta, build in verified_jobs(plan, manifest):
+        path = Path(params["source"]).resolve()
+        row = verify_score(scores / name, params, meta, build["binary_sha256"], tools)
         row.update(
             setting=params["setting"],
             source_sha=build["revision"],
@@ -448,33 +454,72 @@ def trial(folder, job, score):
     return info
 
 
-def paired(folder, names, jobs, scores, machine):
-    folder.mkdir()
-    attempts, gaps = [], set()
-    for attempt in range(3):
-        receipt = {"attempt": attempt, "faults": []}
-        attempts.append(receipt)
-        for phase in ("aa", "ab"):
-            rows = []
-            for index, side in schedule():
-                name = names[int(phase == "ab" and side == "b")]
-                path = folder / f"{attempt}-{phase}-{index}-{side}"
+def measure_attempt(folder, attempt, names, jobs, scores, machine, fresh):
+    gaps = set()
+    receipt = {"attempt": attempt, "faults": []}
+    for phase in ("aa", "ab"):
+        rows = []
+        for index, side in schedule():
+            name = names[int(phase == "ab" and side == "b")]
+            path = folder / f"{attempt}-{phase}-{index}-{side}"
+            if fresh:
                 values = trial(path, jobs[name], scores[name])
-                if not rows and phase == "aa":
-                    initial = values["before"]
-                for key in ("before", "after"):
-                    gaps.update(host.missing(machine, values[key]))
-                    receipt["faults"].extend(host.drift(initial, values[key]))
-                if receipt["faults"]:
-                    break
-                rows.append(dict(values, pair=index, side=side))
+            else:
+                record = path / "trial.json"
+                if not record.is_file():
+                    return None
+                values = load(record)
+                if "error" in values:
+                    raise ValueError("trial failed during interrupted measurement")
+                if "ivf_sha256" not in values:
+                    return None
+                if values["point"] != name or any(
+                    values[k] != scores[name][k] for k in ("exe_sha256", "ivf_sha256")
+                ):
+                    raise ValueError("archived attempt changed encoder or stream")
+
+            if not rows and phase == "aa":
+                initial = values["before"]
+            for key in ("before", "after"):
+                gaps.update(host.missing(machine, values[key]))
+                receipt["faults"].extend(host.drift(initial, values[key]))
             if receipt["faults"]:
                 break
-            receipt[phase] = medians(rows)
-            if phase == "aa" and receipt["aa"]["aa_noise"] > 0.03 + 1e-12:
-                receipt["faults"].append("A/A noise exceeds 3%")
-                break
-        campaign.write_json(folder / f"attempt-{attempt}.json", receipt)
+            rows.append(dict(values, pair=index, side=side))
+        if receipt["faults"]:
+            break
+        receipt[phase] = medians(rows)
+        if phase == "aa" and receipt["aa"]["aa_noise"] > 0.03 + 1e-12:
+            receipt["faults"].append("A/A noise exceeds 3%")
+            break
+    return dict(receipt, gaps=sorted(gaps))
+
+
+def paired(folder, names, jobs, scores, machine, journal=None):
+    folder.mkdir(exist_ok=bool(journal))
+    attempts, gaps = [], set()
+    for attempt in range(3):
+        path = folder / f"attempt-{attempt}.json"
+        roots = [
+            folder / f"{attempt}-{phase}-{index}-{side}"
+            for phase in ("aa", "ab")
+            for index, side in schedule()
+        ]
+        key = f"{folder.name}-{attempt}"
+        if journal and journal.pending(key, path):
+            # A stop after all trials must retain the batch, including a failed A/A.
+            complete = measure_attempt(folder, attempt, names, jobs, scores, machine, False)
+            if complete is not None:
+                campaign.write_json(path, complete)
+        batch = journal.unit(key, [*roots, path], path) if journal else nullcontext(True)
+        with batch as fresh:
+            receipt = measure_attempt(folder, attempt, names, jobs, scores, machine, fresh)
+            if fresh:
+                campaign.write_json(path, receipt)
+            elif receipt != load(path):
+                raise ValueError("archived attempt differs from trial receipts")
+        attempts.append(receipt)
+        gaps.update(receipt["gaps"])
         if not receipt["faults"]:
             costs = receipt["ab"]
             results = {}
@@ -491,6 +536,9 @@ def paired(folder, names, jobs, scores, machine):
 
 
 def main():
+    import audit
+    import checkpoint
+
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("plan", type=Path)
     cli.add_argument("manifest", type=Path)
@@ -498,7 +546,10 @@ def main():
     cli.add_argument("out", type=Path)
     cli.add_argument("--plan-sha256", required=True)
     cli.add_argument("--check-only", action="store_true")
+    checkpoint.options(cli)
     args = cli.parse_args()
+    if args.check_only and (args.resume or args.restart_interrupted):
+        raise ValueError("preflight uses a fresh directory")
     verify_input(args.plan, args.plan_sha256)
     plan = load(args.plan)
     if plan["mode"] == "no-go":
@@ -506,8 +557,20 @@ def main():
     verify_input(args.manifest, plan["manifest_sha256"])
     manifest = load(args.manifest)
     info = host.inventory()
-    args.out.mkdir(parents=True)
-    campaign.write_json(
+    if args.resume:
+        if not (args.out / "verified.json").is_file() or (args.out / "invalid.json").exists():
+            raise ValueError("no successful preflight to resume")
+        if any(
+            (args.out / str(i) / "pair.json").is_file()
+            and "blocked" in load(args.out / str(i) / "pair.json")
+            for i in range(len(plan["pairs"]))
+        ):
+            raise ValueError("blocked pair cannot be resumed")
+        started = load(args.out / "request.json")["started"]
+    else:
+        started = now()
+        args.out.mkdir(parents=True)
+    checkpoint.retain(
         args.out / "request.json",
         {
             "plan": plan,
@@ -515,39 +578,59 @@ def main():
             "plan_sha256": args.plan_sha256,
             "hardware": info,
             "harness_sha256": frozen.sources(),
-            "started": now(),
+            "started": started,
             "schema": 1,
         },
     )
     try:
         scores = prepare(plan, manifest, args.scores, info)
-        campaign.write_json(args.out / "verified.json", scores)
+        traces = (args.scores / ".diagnostic-checkpoints").exists()
+        for name, row in scores.items():
+            folder = args.scores / name
+            if (
+                row["engine"] == "splot"
+                and (traces or (folder / "latency.raw").exists())
+                and not (folder / "latency.json").is_file()
+            ):
+                raise ValueError(f"{name}: unfinished diagnostic stage")
+        checkpoint.retain(args.out / "verified.json", scores)
     except Exception as error:
-        campaign.write_json(args.out / "invalid.json", {"reason": str(error)})
+        if not args.resume:
+            campaign.write_json(args.out / "invalid.json", {"reason": str(error)})
         raise
     if args.check_only:
         print("Checked inputs and receipts. No timing jobs ran.")
         return
+    journal = checkpoint.Journal(
+        args, args.out, "timing", info, verified=digest(args.out / "verified.json")
+    )
     results = []
     for index, names in enumerate(plan["pairs"]):
         folder = args.out / str(index)
         try:
-            result = paired(folder, names, manifest["points"], scores, info)
+            result = paired(folder, names, manifest["points"], scores, info, journal)
+            if "blocked" not in result:
+                audit.check_pair(folder, names, scores, result, manifest["points"])
         except (ValueError, KeyError, OSError, TimeoutError) as error:
+            if args.resume:
+                raise
             result = {"blocked": str(error)}
         result["names"] = names
-        campaign.write_json(folder / "pair.json", result)
+        checkpoint.retain(folder / "pair.json", result)
         print(index, names, result.get("blocked", "timed"), flush=True)
         results.append(result)
     for source, sha in {(j["source"], j["input_sha256"]) for j in manifest["points"].values()}:
         verify_input(source, sha)
     reduced = reduce_pairs(results)
-    campaign.write_json(args.out / "summary.json", dict(**reduced, pairs=results, ended=now()))
+    summary = args.out / "summary.json"
+    ended = load(summary)["ended"] if args.resume and summary.exists() else now()
+    checkpoint.retain(summary, dict(**reduced, pairs=results, ended=ended))
     if any("blocked" in entry for entry in results):
         raise SystemExit("Incomplete timing campaign. See blocked pairs.")
 
 
 if __name__ == "__main__":
-    with Path(__file__).open() as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    import checkpoint
+
+    with checkpoint.lock():
         main()

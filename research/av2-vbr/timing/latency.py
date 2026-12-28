@@ -3,11 +3,11 @@
 """Collect separate Splot latency receipts or audit them against untraced scores."""
 
 import argparse
-import fcntl
 import os
 import time
 from pathlib import Path
 
+import checkpoint
 import events
 import host
 import native
@@ -211,7 +211,11 @@ def main():
     mode = cli.add_mutually_exclusive_group()
     mode.add_argument("--check-only", action="store_true")
     mode.add_argument("--audit", action="store_true")
+    checkpoint.options(cli)
     args = cli.parse_args()
+    full_run = args.plan_dir and not (args.point or args.audit or args.check_only)
+    if (args.resume or args.restart_interrupted) and not full_run:
+        raise ValueError("resume requires the full diagnostic plan")
     host.check_environment()
     info = host.inventory()
     jobs = points(args, info)
@@ -234,15 +238,45 @@ def main():
     if args.check_only or args.audit:
         print(len(jobs), "points checked, no encodes")
         return
-    for folder, _, _ in jobs:
-        if (folder / "latency.raw").exists() or (folder / "latency.json").exists():
-            raise ValueError(f"{folder}: stale diagnostic evidence, choose fresh points")
+    if not args.resume:
+        for folder, _, _ in jobs:
+            if (folder / "latency.raw").exists() or (folder / "latency.json").exists():
+                raise ValueError(f"{folder}: stale diagnostic evidence, choose fresh points")
+    if full_run:
+        journal = checkpoint.Journal(
+            args,
+            args.scores,
+            "diagnostic",
+            info,
+            probes=by_sha,
+            scored={folder.name: row["scored_sha256"] for folder, _, row in jobs},
+        )
     for folder, job, score in jobs:
-        summary = diagnose(folder, job, score, by_sha[score["exe_sha256"]], info)
+        probe = by_sha[score["exe_sha256"]]
+        if full_run:
+            raw = folder / "latency.raw"
+            receipt = folder / "latency.json"
+            last = raw / TRIALS[-1] / "trial.json"
+            if (
+                journal.pending(folder.name, receipt)
+                and last.is_file()
+                and "trace_sha256" in load(last)
+            ):
+                verify_input(job["source"], score["input_sha256"])
+                verify_input(probe["probe"], probe["instrumented_exe_sha256"])
+                campaign.write_json(receipt, replay(folder, job, score))
+            with journal.unit(folder.name, [raw, receipt], receipt) as fresh:
+                if fresh:
+                    summary = diagnose(folder, job, score, probe, info)
+                else:
+                    summary = replay(folder, job, score)
+                    if summary != load(receipt) or load(raw / "request.json")["binding"] != probe:
+                        raise ValueError("changed diagnostic receipt or probe")
+        else:
+            summary = diagnose(folder, job, score, probe, info)
         print(folder, summary["runtime_simd"], summary["measurement_gaps"], flush=True)
 
 
 if __name__ == "__main__":
-    with Path(native.__file__).open() as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with checkpoint.lock():
         main()

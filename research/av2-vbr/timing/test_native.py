@@ -126,7 +126,7 @@ class TimingFixture(unittest.TestCase):
 
 class TimingTests(TimingFixture):
     def test_external_launch_without_pythonpath(self):
-        for script in ("audit", "instrument", "latency", "native", "sanity", "setup_plan"):
+        for script in ("audit", "instrument", "latency", "native", "sanity", "score", "setup_plan"):
             path = Path(__file__).resolve().with_name(f"{script}.py")
             check = subprocess.run(
                 [sys.executable, "-E", "-B", "-S", path, "--help"],
