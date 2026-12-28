@@ -11,6 +11,7 @@ use super::*;
 #[test]
 fn preset_overrides_win_over_tune_and_fast_decode() -> Result<()> {
     let mut config = Config::new(64, 64);
+    config.tune = Tune::Psnr;
     let psnr = config.override_preset(config.preset.params())?;
     config.tune = Tune::Ssim;
     config.fast_decode = true;
@@ -31,13 +32,26 @@ fn preset_overrides_win_over_tune_and_fast_decode() -> Result<()> {
     Ok(())
 }
 
-/// `xpsnr_aq` replaces `ssim_aq` in the row of each content class.
+/// The row of each content class has one perceptual weight, `(xpsnr_aq, ssim_aq)`:
+/// that of the default tune, of the tune, or of the last override.
 #[test]
-fn xpsnr_aq_replaces_ssim_aq() -> Result<()> {
-    for (value, expected) in [("50", (50, 0)), ("0", (0, 30))] {
+fn a_row_has_one_perceptual_weight() -> Result<()> {
+    for (tune, overrides, expected) in [
+        (Tune::default(), &[][..], (50, 0)),
+        (Tune::Psnr, &[], (0, 0)),
+        (Tune::Ssim, &[], (0, 30)),
+        (Tune::Vq, &[], (0, 30)),
+        (Tune::Xpsnr, &[("ssim_aq", "25")], (0, 25)),
+        (Tune::Xpsnr, &[("ssim_aq", "0")], (50, 0)),
+        (Tune::Ssim, &[("xpsnr_aq", "40")], (40, 0)),
+        (Tune::Ssim, &[("xpsnr_aq", "0")], (0, 30)),
+    ] {
         let mut config = Config::new(64, 64);
-        config.tune = Tune::Ssim;
-        config.preset_overrides = vec![("xpsnr_aq".to_owned(), value.to_owned())];
+        config.tune = tune;
+        config.preset_overrides = overrides
+            .iter()
+            .map(|&(name, value)| (name.to_owned(), value.to_owned()))
+            .collect();
         let resolved = config.resolve()?;
         for row in [resolved.normal, resolved.screen.unwrap()] {
             assert_eq!((row.params.xpsnr_aq, row.params.ssim_aq), expected);

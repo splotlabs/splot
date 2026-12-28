@@ -110,7 +110,7 @@ fn every_field_is_monotone_from_slow_to_fast() {
         assert!(fast.bitrate_mini_gop_size <= slow.bitrate_mini_gop_size);
         assert!(fast.lookahead_frames <= slow.lookahead_frames);
         assert!(fast.tpl_delta_q <= slow.tpl_delta_q);
-        assert!(fast.ssim_aq <= slow.ssim_aq);
+        assert!(fast.xpsnr_aq <= slow.xpsnr_aq);
         assert!(fast.segmentation <= slow.segmentation);
         assert!(fast.psy_rd <= slow.psy_rd);
         assert!(at_most(&fast.tf_frames, &slow.tf_frames));

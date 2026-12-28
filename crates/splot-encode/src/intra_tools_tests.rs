@@ -1888,7 +1888,7 @@ fn ac_energy_loss_charges_lost_texture() {
 /// with the same bytes on 1, 2 and 8 threads; `psy_rd` changes the stream.
 #[test]
 fn vq_tuned_frames_decode_to_the_encoder_recon_on_any_thread_count() {
-    let vq = preset_with(|p| (p.ssim_aq, p.psy_rd) = (30, 50));
+    let vq = preset_with(|p| (p.xpsnr_aq, p.ssim_aq, p.psy_rd) = (0, 30, 50));
     let case = (1, PixelFormat::Yuv420, BitDepth::Ten);
     let (units, recon, _) = tool_stream(case, vq);
     assert_same_samples(&decode(&units.concat()), &recon, "vq");
@@ -1899,7 +1899,7 @@ fn vq_tuned_frames_decode_to_the_encoder_recon_on_any_thread_count() {
             "{threads}"
         );
     }
-    let aq_only = preset_with(|p| p.ssim_aq = 30);
+    let aq_only = preset_with(|p| (p.xpsnr_aq, p.ssim_aq) = (0, 30));
     assert_ne!(tool_stream(case, aq_only).0, units);
 }
 
@@ -1907,7 +1907,10 @@ fn vq_tuned_frames_decode_to_the_encoder_recon_on_any_thread_count() {
 #[test]
 #[ignore = "needs an AVM decoder build at SPLOT_AVM_DECODER"]
 fn avm_decodes_vq_tuned_frames_like_splot() {
-    assert_avm_decodes(preset_with(|p| (p.ssim_aq, p.psy_rd) = (30, 50)), "vq");
+    assert_avm_decodes(
+        preset_with(|p| (p.xpsnr_aq, p.ssim_aq, p.psy_rd) = (0, 30, 50)),
+        "vq",
+    );
 }
 
 /// Lowering `chroma_lambda_pct` lowers chroma distortion on 4:2:0 and 4:4:4

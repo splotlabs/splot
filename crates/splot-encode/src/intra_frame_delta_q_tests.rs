@@ -254,8 +254,9 @@ pub(super) fn tpl_stream_of(
     )
 }
 
-/// The temporal model's superblock qindex and lambda change the stream, which
-/// decodes to the encoder recon in mini-GOPs at both superblock sizes, every
+/// Without a perceptual weight, the temporal model's superblock qindex and
+/// lambda change the stream, which decodes to the encoder recon in mini-GOPs at
+/// both superblock sizes, every
 /// chroma format, with the same bytes on 1, 2 and 8 threads. Some
 /// frames code `delta_q_present` and some do not, and every loop filter
 /// codes in some frame.
@@ -272,6 +273,7 @@ fn tpl_delta_q_streams_decode_to_the_encoder_recon_on_any_thread_count() {
         |(index, (preset, bit_depth, qp, sb128))| {
             let mut config = config(200, 136, bit_depth, preset, qp);
             config.chroma = CHROMAS[index];
+            config.tune = crate::Tune::Psnr;
             if sb128 {
                 config
                     .preset_overrides
@@ -309,12 +311,12 @@ pub(super) fn half_flat_frame(config: &Config, index: u32) -> SourceFrame {
 /// `Tune::Ssim` alone (the temporal model off) moves superblock qindex and
 /// lambda: frames code `delta_q_present`, every loop filter codes in some
 /// frame, the stream decodes to the encoder recon with the same bytes on 1,
-/// 2 and 8 threads, and `ssim_aq = 0` codes no `delta_q_present`.
+/// 2 and 8 threads, and `Tune::Psnr` codes no `delta_q_present`.
 #[test]
 fn ssim_tuned_streams_decode_to_the_encoder_recon_on_any_thread_count() {
     let mut config = config(136, 136, BitDepth::Ten, 9, 0);
     let mut off = config.clone();
-    off.preset_overrides.push(("ssim_aq".into(), "0".into()));
+    off.tune = crate::Tune::Psnr;
     let (_, _, psnr) = tpl_stream_of(off, 0, 1, half_flat_frame);
     assert!(psnr.iter().all(|t| !t[0]), "{psnr:?}");
     config.tune = crate::Tune::Ssim;
@@ -460,13 +462,10 @@ fn tuned_wavefront_streams_are_thread_count_invariant() {
         (crate::Tune::Psnr, 10, 4),
     ];
     each_case(cases, |(tune, preset, strength)| {
-        let mut config = Config {
+        let config = Config {
             tune,
             ..config(136, 136, BitDepth::Eight, preset, 0)
         };
-        if tune == crate::Tune::Psnr {
-            config.preset_overrides.push(("ssim_aq".into(), "0".into()));
-        }
         let stream =
             |strength, threads| tpl_stream_of(config.clone(), strength, threads, half_flat_frame);
         let (units, _, tools) = stream(strength, 1);
@@ -506,7 +505,7 @@ fn sb256_sequences_use_the_128_grid_for_intra_frames() {
 #[test]
 fn offsets_that_snap_to_zero_code_no_delta_q() {
     let mut config = config(200, 136, BitDepth::Eight, 9, 150);
-    config.preset_overrides.push(("ssim_aq".into(), "0".into()));
+    config.tune = crate::Tune::Psnr;
     let half_step = 1i16 << (config.preset.params().delta_q_res - 1);
     let mut coder = IntraFrameCoder::new(&config).unwrap();
     let plan = crate::gop::plan(1, config.keyint);

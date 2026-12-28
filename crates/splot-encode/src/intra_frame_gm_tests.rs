@@ -453,7 +453,7 @@ fn global_motion_predict_changes_only_the_parameter_bits() {
 #[test]
 fn global_motion_predict_can_keep_normal_frame_over_tip_output() {
     let case = (160, 96, 6, 117);
-    let extra = [("ssim_aq", "0"), ("delta_q_res", "1")];
+    let extra = [("xpsnr_aq", "0"), ("delta_q_res", "1")];
     let plain = estimated_stream_frames(case, (2, false), 1, &extra, super::warp::zooming_frame);
     let predict = estimated_stream_frames(case, (2, true), 1, &extra, super::warp::zooming_frame);
     assert_eq!(plain.counts, (7, 23, 0));

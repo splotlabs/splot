@@ -128,11 +128,12 @@ Speed and tuning:
           Quality metric to tune for
 
           Possible values:
-          - psnr: The values of the preset, without a change
-          - ssim: Structural similarity: more weight on it (ssim_aq=30)
-          - vq:   Visual quality: as ssim, and keep the texture (psy_rd=50)
+          - xpsnr: The errors that a viewer sees, with the weights of XPSNR
+          - psnr:  The same weight for each error, for PSNR tests (xpsnr_aq=0)
+          - ssim:  Structural similarity (ssim_aq=30)
+          - vq:    Visual quality: as ssim, and keep the texture (psy_rd=50)
           
-          [default: psnr]
+          [default: xpsnr]
 
       --content <TYPE>
           Type of the content; it selects the values of the preset

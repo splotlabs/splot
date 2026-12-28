@@ -182,7 +182,7 @@ const P5_TOOL_OVERRIDES: [(&str, &str); 30] = [
     ("compound_types", "1"),
     ("cdef_pairs", "0"),
     ("tpl_pyramid", "0"),
-    ("ssim_aq", "0"),
+    ("xpsnr_aq", "0"),
     ("light_leaf", "255"),
     ("fast_md", "0"),
     ("full_trials", "0"),
