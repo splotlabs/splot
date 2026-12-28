@@ -190,17 +190,22 @@ fn satd_8x8_block<T>(
         || !width.is_multiple_of(32)
         || src_stride < width
         || pred_stride < width
+        || src_stride > usize::MAX / 8
+        || pred_stride > usize::MAX / 8
     {
         return None;
     }
     let mask16 = _mm512_set1_epi32(0xffff);
     let mut acc32 = _mm512_setzero_si512();
+    let (src_span, pred_span) = (7 * src_stride + 32, 7 * pred_stride + 32);
     for row in (0..height).step_by(8) {
         for col in (0..width).step_by(32) {
+            let src = src.get(row * src_stride + col..)?.get(..src_span)?;
+            let pred = pred.get(row * pred_stride + col..)?.get(..pred_span)?;
             let mut rows = [_mm512_setzero_si512(); 8];
             for (y, diff) in rows.iter_mut().enumerate() {
-                let a = src.get((row + y) * src_stride + col..)?.first_chunk()?;
-                let b = pred.get((row + y) * pred_stride + col..)?.first_chunk()?;
+                let a = src.get(y * src_stride..)?.first_chunk()?;
+                let b = pred.get(y * pred_stride..)?.first_chunk()?;
                 *diff = _mm512_sub_epi16(load(a), load(b));
             }
             acc32 = _mm512_add_epi32(acc32, hadamard_quad_v4(rows, mask16));

@@ -38,7 +38,7 @@ use splot_recon::{BitDepth, PlaneId, PlaneSize, ReconSample};
 
 use crate::frame::{SourceFrame, SourcePlanes};
 use crate::gop::GopFrame;
-use crate::kernels::moments8x8;
+use crate::kernels::{moments8x8, moments8x8_pair};
 use crate::lookahead::{BLOCK, BlockMotion, Lookahead};
 use crate::rate_control::FrameType;
 use crate::rd::log2_q8;
@@ -639,7 +639,11 @@ pub(crate) fn ssim_lambda_log2(
 ) -> Vec<i32> {
     let (sb_cols, sb_rows, _) = grid;
     let size = source.plane_sizes()[0];
-    if strength == 0 || size.width() < SSIM_BLOCK || size.height() < SSIM_BLOCK {
+    if strength == 0
+        || (qindex.is_some() && sb_cols * sb_rows < 2)
+        || size.width() < SSIM_BLOCK
+        || size.height() < SSIM_BLOCK
+    {
         return vec![0; sb_cols * sb_rows];
     }
     let depth_shift = source.bit_depth().bits() - 8;
@@ -691,7 +695,18 @@ fn ssim_scores<T: ReconSample>(
             let (row, col) = (index / sb_cols * per_sb, index % sb_cols * per_sb);
             sb_vals.clear();
             for r in row..(row + per_sb).min(rows) {
-                for c in col..(col + per_sb).min(cols) {
+                let end_c = (col + per_sb).min(cols);
+                let mut c = col;
+                while c + 1 < end_c {
+                    let at = (r * width + c) * SSIM_BLOCK;
+                    let block = luma.get(at..).unwrap_or_default();
+                    for (sum, squares) in moments8x8_pair(simd, block, width) {
+                        let variance = (64 * squares - sum * sum) >> shift;
+                        sb_vals.push(variance.min(MAX_SSIM_TWICE_VAR_Q4) as u16);
+                    }
+                    c += 2;
+                }
+                if c < end_c {
                     let at = (r * width + c) * SSIM_BLOCK;
                     let block = luma.get(at..).unwrap_or_default();
                     let (sum, squares) = moments8x8(simd, block, width);
@@ -701,10 +716,21 @@ fn ssim_scores<T: ReconSample>(
             }
             let len = sb_vals.len();
             scores.push((len != 0).then(|| {
-                sb_vals.select_nth_unstable(len / 2);
-                sb_vals[..=len / 2].sort_unstable();
-                let log = |i: usize| i64::from(log2_q8(u32::from(sb_vals[i]) + 936));
-                (log(len / 4) + 2 * log(len * 3 / 8) + log(len / 2)) / 4
+                let log = |v: u16| i64::from(log2_q8(u32::from(v) + 936));
+                let (i2, i3, i4) = (len / 4, len * 3 / 8, len / 2);
+                let (lo, &mut v4, _) = sb_vals.select_nth_unstable(i4);
+                let (lo, v3) = if i3 < lo.len() {
+                    let (prefix, &mut v, _) = lo.select_nth_unstable(i3);
+                    (prefix, v)
+                } else {
+                    (lo, v4)
+                };
+                let v2 = if i2 < lo.len() {
+                    *lo.select_nth_unstable(i2).1
+                } else {
+                    v3
+                };
+                (log(v2) + 2 * log(v3) + log(v4)) / 4
             }));
         }
     });

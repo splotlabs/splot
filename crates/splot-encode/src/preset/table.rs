@@ -548,7 +548,7 @@ preset_table! {
         "Adaptive mini-GOP sizing, and a temporal model that searches every reference of the decoded picture buffer."
         tpl_pyramid:           [ true,  true,  true,  true,  true,  true,  true,  true,  true,  true, false],
         "Strength of variance-based adaptive quantization, in percent." [0, 200]
-        ssim_aq:               [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
+        ssim_aq:               [   25,    25,    25,    25,    25,    25,    25,    25,    25,    25,    25],
         "Enable segmentation (1: 4-seg ALT_Q; 2: ext seg, SKIP/GLOBALMV, temporal, per-seg QM). Lossless requires 0." [0, 2]
         segmentation:          [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "Number of neighboring frames per side for temporal filtering. Zero disables it." [0, 8]
@@ -560,7 +560,7 @@ preset_table! {
                                [4, 4, 4, 4, 4, 4, 4, 4, 0, 0, 0],
                                [0; 11], [0; 11], [0; 11]]),
         "Log2 step size for superblock quantizer offsets." [0, 3]
-        delta_q_res:           [    1,     1,     1,     1,     1,     1,     1,     1,     1,     1,     1],
+        delta_q_res:           [    2,     2,     2,     2,     2,     2,     2,     2,     2,     2,     2],
         "Luma DC quantizer offset, in qindex units. Lossless mode requires zero."
         y_dc_delta_q:          [    0,     0,     0,     0,     0,     0,     0,     0,     0,     0,     0],
         "U plane quantizer offset, in qindex units. Lossless mode requires zero."
